@@ -1,0 +1,44 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Sagittarius</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header>
+    <div class="brand">Sagittarius</div>
+    <div id="status" class="status">connecting…</div>
+    <div class="toolbar">
+      <select id="mode">
+        <option value="agent">agent</option>
+        <option value="plan">plan</option>
+        <option value="ask">ask</option>
+        <option value="debug">debug</option>
+      </select>
+      <button type="button" id="btn-workspaces">Workspaces</button>
+      <button type="button" id="btn-sessions">Sessions</button>
+      <button type="button" id="btn-settings">Settings</button>
+      <label class="think"><input type="checkbox" id="show-think"> Thinking</label>
+    </div>
+  </header>
+  <main>
+    <aside id="sidebar" hidden>
+      <h2 id="sidebar-title"></h2>
+      <div id="sidebar-body"></div>
+    </aside>
+    <section id="chat"></section>
+  </main>
+  <div id="confirm" class="card" hidden></div>
+  <footer>
+    <div id="drop" class="drop">Drop images here or paste into the composer</div>
+    <textarea id="input" rows="3" placeholder="Message, /slash, or paste an image"></textarea>
+    <div class="row">
+      <input type="file" id="files" accept="image/png,image/jpeg,image/webp,image/gif" multiple>
+      <button type="button" id="send">Send</button>
+    </div>
+  </footer>
+  <script src="app.js"></script>
+</body>
+</html>

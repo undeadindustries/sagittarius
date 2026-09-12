@@ -46,6 +46,28 @@ func TestApplySettingValueEditAndSubagents(t *testing.T) {
 	}
 }
 
+func TestApplySettingValueServeAndPrompt(t *testing.T) {
+	s := &config.Settings{}
+	if err := applySettingValue(s, "sagittarius.serve.enabled", "true"); err != nil {
+		t.Fatalf("apply serve.enabled: %v", err)
+	}
+	if !config.ServeEnabled(s, nil) {
+		t.Fatal("serve.enabled did not enable")
+	}
+	if err := applySettingValue(s, "sagittarius.prompt.maxImageBytes", "4096"); err != nil {
+		t.Fatalf("apply maxImageBytes: %v", err)
+	}
+	if got := config.MaxImageBytes(s, nil); got != 4096 {
+		t.Fatalf("maxImageBytes = %d", got)
+	}
+	if err := clearSettingValue(s, "sagittarius.serve.enabled"); err != nil {
+		t.Fatal(err)
+	}
+	if config.ServeEnabled(s, nil) {
+		t.Fatal("serve.enabled still on after clear")
+	}
+}
+
 // The two classes are separate switches on purpose: enabling research must
 // never hand the model a write-capable child, so each key has to land in its
 // own block and clear independently.

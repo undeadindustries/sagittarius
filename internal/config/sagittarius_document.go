@@ -28,6 +28,8 @@ var reservedSagittariusKeys = map[string]struct{}{
 	"contextLimitPreferDiscovered": {},
 	"scriptToolEnabled":            {},
 	"scratchpadEnabled":            {},
+	"serve":                        {},
+	"prompt":                       {},
 	"chat":                         {},
 }
 
@@ -857,6 +859,84 @@ func marshalEditConfig(cfg *SagittariusEditConfig) ([]byte, error) {
 	return json.Marshal(obj)
 }
 
+func unmarshalServeConfig(raw json.RawMessage) (*SagittariusServeConfig, error) {
+	var obj map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &obj); err != nil {
+		return nil, err
+	}
+	cfg := &SagittariusServeConfig{Extra: make(map[string]json.RawMessage)}
+	for key, val := range obj {
+		switch key {
+		case "enabled":
+			if err := json.Unmarshal(val, &cfg.Enabled); err != nil {
+				return nil, err
+			}
+		default:
+			cfg.Extra[key] = val
+		}
+	}
+	if len(cfg.Extra) == 0 {
+		cfg.Extra = nil
+	}
+	return cfg, nil
+}
+
+func marshalServeConfig(cfg *SagittariusServeConfig) ([]byte, error) {
+	if cfg == nil {
+		return nil, nil
+	}
+	obj := make(map[string]any)
+	if cfg.Enabled != nil {
+		obj["enabled"] = cfg.Enabled
+	}
+	for k, v := range cfg.Extra {
+		obj[k] = v
+	}
+	if len(obj) == 0 {
+		return nil, nil
+	}
+	return json.Marshal(obj)
+}
+
+func unmarshalPromptConfig(raw json.RawMessage) (*SagittariusPromptConfig, error) {
+	var obj map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &obj); err != nil {
+		return nil, err
+	}
+	cfg := &SagittariusPromptConfig{Extra: make(map[string]json.RawMessage)}
+	for key, val := range obj {
+		switch key {
+		case "maxImageBytes":
+			if err := json.Unmarshal(val, &cfg.MaxImageBytes); err != nil {
+				return nil, err
+			}
+		default:
+			cfg.Extra[key] = val
+		}
+	}
+	if len(cfg.Extra) == 0 {
+		cfg.Extra = nil
+	}
+	return cfg, nil
+}
+
+func marshalPromptConfig(cfg *SagittariusPromptConfig) ([]byte, error) {
+	if cfg == nil {
+		return nil, nil
+	}
+	obj := make(map[string]any)
+	if cfg.MaxImageBytes != nil {
+		obj["maxImageBytes"] = cfg.MaxImageBytes
+	}
+	for k, v := range cfg.Extra {
+		obj[k] = v
+	}
+	if len(obj) == 0 {
+		return nil, nil
+	}
+	return json.Marshal(obj)
+}
+
 func marshalSymbolsConfig(cfg *SagittariusSymbolsConfig) (json.RawMessage, error) {
 	if cfg == nil {
 		return nil, nil
@@ -1031,6 +1111,18 @@ func unmarshalSagittarius(raw json.RawMessage) (*SagittariusSettings, error) {
 				return nil, fmt.Errorf("decode sagittarius.scratchpadEnabled: %w", err)
 			}
 			s.ScratchpadEnabled = &b
+		case "serve":
+			sv, err := unmarshalServeConfig(val)
+			if err != nil {
+				return nil, fmt.Errorf("decode sagittarius.serve: %w", err)
+			}
+			s.Serve = sv
+		case "prompt":
+			pr, err := unmarshalPromptConfig(val)
+			if err != nil {
+				return nil, fmt.Errorf("decode sagittarius.prompt: %w", err)
+			}
+			s.Prompt = pr
 		case "chat":
 			c, err := unmarshalChatConfig(val)
 			if err != nil {
@@ -1196,6 +1288,24 @@ func marshalSagittarius(s *SagittariusSettings) (json.RawMessage, error) {
 	}
 	if err := add("scratchpadEnabled", s.ScratchpadEnabled); err != nil {
 		return nil, err
+	}
+	if s.Serve != nil {
+		b, err := marshalServeConfig(s.Serve)
+		if err != nil {
+			return nil, err
+		}
+		if len(b) > 0 {
+			obj["serve"] = b
+		}
+	}
+	if s.Prompt != nil {
+		b, err := marshalPromptConfig(s.Prompt)
+		if err != nil {
+			return nil, err
+		}
+		if len(b) > 0 {
+			obj["prompt"] = b
+		}
 	}
 	if s.Chat != nil {
 		b, err := marshalChatConfig(s.Chat)

@@ -156,6 +156,17 @@ func (a *App) HandleInput(ctx context.Context, input string) (<-chan ui.StreamEv
 	return a.runner.RunTurn(ctx, input)
 }
 
+// HandlePrompt implements ui.PromptApp. Slash and bang stay text-only.
+func (a *App) HandlePrompt(ctx context.Context, prompt ui.Prompt) (<-chan ui.StreamEvent, error) {
+	if len(prompt.Images) == 0 {
+		return a.HandleInput(ctx, prompt.Text)
+	}
+	if slash.IsBangInput(prompt.Text) || slash.IsSlashInput(prompt.Text) {
+		return a.HandleInput(ctx, prompt.Text)
+	}
+	return a.runner.RunTurnParts(ctx, prompt)
+}
+
 // ToolkitReport delegates to the hooks implementation to satisfy the TUI toolkitScanner interface.
 func (a *App) ToolkitReport() string {
 	return a.deps.Hooks.ToolkitReport()
@@ -1006,9 +1017,9 @@ func (h *appHooks) AgentList() []agents.Definition {
 
 // ListSessions lists sessions for the current working directory.
 func (h *appHooks) ListSessions() ([]session.SessionInfo, error) {
-	projectRoot, err := os.Getwd()
-	if err != nil {
-		return nil, fmt.Errorf("resolve working directory: %w", err)
+	projectRoot := h.WorkDir()
+	if projectRoot == "" {
+		return nil, fmt.Errorf("resolve working directory: workspace root is empty")
 	}
 	chatsDir, err := session.ChatsDir(projectRoot)
 	if err != nil {
@@ -1051,9 +1062,9 @@ func (h *appHooks) WriteRequestDebug() (string, error) {
 	if err != nil {
 		return "", err
 	}
-	wd, err := os.Getwd()
-	if err != nil {
-		return "", fmt.Errorf("resolve working directory: %w", err)
+	wd := h.WorkDir()
+	if wd == "" {
+		return "", fmt.Errorf("resolve working directory: workspace root is empty")
 	}
 	name := fmt.Sprintf("sagittarius-request-%s.json", time.Now().Format("20060102-150405"))
 	path := filepath.Join(wd, name)
@@ -1415,9 +1426,9 @@ func (h *appHooks) WorkDir() string {
 // checkpointsDir resolves the per-project checkpoints directory
 // (~/.sagittarius/tmp/<slug>/chats/checkpoints).
 func (h *appHooks) checkpointsDir() (string, error) {
-	wd, err := os.Getwd()
-	if err != nil {
-		return "", fmt.Errorf("resolve working directory: %w", err)
+	wd := h.WorkDir()
+	if wd == "" {
+		return "", fmt.Errorf("resolve working directory: workspace root is empty")
 	}
 	dir, err := session.ChatsDir(wd)
 	if err != nil {

@@ -1,6 +1,7 @@
 package provider
 
 import (
+	"encoding/base64"
 	"encoding/json"
 	"strconv"
 	"strings"
@@ -9,6 +10,13 @@ import (
 
 	"github.com/undeadindustries/sagittarius/internal/config"
 )
+
+func dataURL(mime string, data []byte) string {
+	if mime == "" {
+		mime = "application/octet-stream"
+	}
+	return "data:" + mime + ";base64," + base64.StdEncoding.EncodeToString(data)
+}
 
 // MessagesToGenaiContents converts provider messages to Gemini Content values.
 func MessagesToGenaiContents(messages []Message) []*genai.Content {
@@ -37,6 +45,8 @@ func partsToGenai(parts []Part) []*genai.Part {
 	for _, part := range parts {
 		var gp *genai.Part
 		switch {
+		case part.InlineData != nil && len(part.InlineData.Data) > 0:
+			gp = genai.NewPartFromBytes(part.InlineData.Data, part.InlineData.MIMEType)
 		case part.Text != "":
 			gp = genai.NewPartFromText(part.Text)
 		case part.FunctionCall != nil:
@@ -332,11 +342,17 @@ func messageToOpenAIMessages(msg Message, legacyCounter *int, legacyIDs map[stri
 	}
 
 	var textParts []string
+	var imageParts []openAIContentPart
 	var toolCalls []openAIToolCall
 	var out []OpenAIMessage
 
 	for _, part := range msg.Parts {
 		switch {
+		case part.InlineData != nil && len(part.InlineData.Data) > 0:
+			imageParts = append(imageParts, openAIContentPart{
+				Type:     "image_url",
+				ImageURL: &openAIImageURL{URL: dataURL(part.InlineData.MIMEType, part.InlineData.Data)},
+			})
 		case part.FunctionResponse != nil:
 			rawID := part.FunctionResponse.CallID
 			if rawID == "" {
@@ -390,13 +406,22 @@ func messageToOpenAIMessages(msg Message, legacyCounter *int, legacyIDs map[stri
 		return out
 	}
 
-	if len(textParts) > 0 {
+	if len(textParts) > 0 || len(imageParts) > 0 {
 		joined := strings.Join(textParts, "")
 		role := OpenAIRoleUser
 		if msg.Role == RoleModel {
 			role = OpenAIRoleAssistant
 		}
-		out = append(out, OpenAIMessage{Role: role, Content: &joined})
+		if len(imageParts) == 0 {
+			out = append(out, OpenAIMessage{Role: role, Content: &joined})
+			return out
+		}
+		parts := make([]openAIContentPart, 0, len(imageParts)+1)
+		if joined != "" {
+			parts = append(parts, openAIContentPart{Type: "text", Text: joined})
+		}
+		parts = append(parts, imageParts...)
+		out = append(out, OpenAIMessage{Role: role, Parts: parts})
 	}
 	return out
 }

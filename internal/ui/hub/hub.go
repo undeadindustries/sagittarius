@@ -39,6 +39,7 @@ type Hub struct {
 type queuedTurn struct {
 	ctx         context.Context
 	input       string
+	prompt      *ui.Prompt
 	originator  ui.UI
 	attribution string
 	eventCh     chan ui.StreamEvent
@@ -68,6 +69,13 @@ func (h *Hub) AddChild(child ui.UI, attribution string) {
 		UI:          child,
 		Attribution: attribution,
 	})
+}
+
+// SetApp publishes the real App before Run so attach/serve children can bind.
+func (h *Hub) SetApp(app ui.App) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.realApp = app
 }
 
 // Close stops the background worker.
@@ -192,6 +200,13 @@ func (p *childAppProxy) HandleInput(ctx context.Context, input string) (<-chan u
 	return p.hub.submitInput(ctx, input, p.originator, p.attribution)
 }
 
+func (p *childAppProxy) HandlePrompt(ctx context.Context, prompt ui.Prompt) (<-chan ui.StreamEvent, error) {
+	if prompt.Text != "" && len(prompt.Images) == 0 {
+		return p.hub.submitInput(ctx, prompt.Text, p.originator, p.attribution)
+	}
+	return p.hub.submitPrompt(ctx, prompt, p.originator, p.attribution)
+}
+
 func (h *Hub) submitInput(ctx context.Context, input string, originator ui.UI, attribution string) (<-chan ui.StreamEvent, error) {
 	h.mu.RLock()
 	app := h.realApp
@@ -216,7 +231,35 @@ func (h *Hub) submitInput(ctx context.Context, input string, originator ui.UI, a
 		return nil, ErrQueueFull
 	}
 
-	// Wait for turn to be picked up by worker and started or rejected
+	return h.awaitTurn(ctx, turn)
+}
+
+func (h *Hub) submitPrompt(ctx context.Context, prompt ui.Prompt, originator ui.UI, attribution string) (<-chan ui.StreamEvent, error) {
+	h.mu.RLock()
+	app := h.realApp
+	h.mu.RUnlock()
+	if app == nil {
+		return nil, ui.ErrNotRunning
+	}
+	p := prompt
+	turn := &queuedTurn{
+		ctx:         ctx,
+		input:       prompt.Text,
+		prompt:      &p,
+		originator:  originator,
+		attribution: attribution,
+		eventCh:     make(chan ui.StreamEvent, 100),
+		errCh:       make(chan error, 1),
+	}
+	select {
+	case h.queue <- turn:
+	default:
+		return nil, ErrQueueFull
+	}
+	return h.awaitTurn(ctx, turn)
+}
+
+func (h *Hub) awaitTurn(ctx context.Context, turn *queuedTurn) (<-chan ui.StreamEvent, error) {
 	select {
 	case <-ctx.Done():
 		return nil, ctx.Err()
@@ -274,8 +317,18 @@ func (h *Hub) executeTurn(turn *queuedTurn) {
 		}
 	}
 
-	// 2. Call real App.HandleInput
-	streamCh, err := app.HandleInput(turn.ctx, turn.input)
+	// 2. Call real App.HandleInput / HandlePrompt
+	var streamCh <-chan ui.StreamEvent
+	var err error
+	if turn.prompt != nil {
+		if pa, ok := app.(ui.PromptApp); ok {
+			streamCh, err = pa.HandlePrompt(turn.ctx, *turn.prompt)
+		} else {
+			streamCh, err = app.HandleInput(turn.ctx, turn.input)
+		}
+	} else {
+		streamCh, err = app.HandleInput(turn.ctx, turn.input)
+	}
 	if err != nil {
 		turn.errCh <- err
 		return
@@ -284,8 +337,10 @@ func (h *Hub) executeTurn(turn *queuedTurn) {
 	// Turn accepted and started
 	turn.errCh <- nil
 
-	// 3. Drain streamCh, send to originator via turn.eventCh, and tee to other children
+	// 3. Drain streamCh, send to originator via turn.eventCh, and tee to other children.
+	// Confirm/ask use a shared first-reply-wins channel so N clients settle as one.
 	for ev := range streamCh {
+		ev = shareInteractiveReply(ev, children)
 		turn.eventCh <- ev
 
 		for _, c := range children {
@@ -295,4 +350,79 @@ func (h *Hub) executeTurn(turn *queuedTurn) {
 		}
 	}
 	close(turn.eventCh)
+}
+
+func shareInteractiveReply(ev ui.StreamEvent, children []Child) ui.StreamEvent {
+	n := len(children)
+	if n < 2 {
+		return ev
+	}
+	switch ev.Type {
+	case ui.StreamToolConfirm:
+		if ev.ConfirmReply == nil {
+			return ev
+		}
+		orig := ev.ConfirmReply
+		shared := make(chan ui.ConfirmDecision, n)
+		ev.ConfirmReply = shared
+		go firstConfirmWins(shared, orig, children)
+	case ui.StreamAskUser:
+		if ev.AskReply == nil {
+			return ev
+		}
+		orig := ev.AskReply
+		shared := make(chan ui.AskAnswer, n)
+		ev.AskReply = shared
+		go firstAskWins(shared, orig, children)
+	}
+	return ev
+}
+
+// InteractiveSettler is implemented by protocol UIs that must cancel a
+// losing confirm/ask request after another client answers.
+type InteractiveSettler interface {
+	SettleInteractive(kind, decision string)
+}
+
+func firstConfirmWins(in <-chan ui.ConfirmDecision, out chan<- ui.ConfirmDecision, children []Child) {
+	d, ok := <-in
+	if !ok {
+		return
+	}
+	select {
+	case out <- d:
+	default:
+	}
+	decision := "deny"
+	switch d {
+	case ui.ConfirmOnce:
+		decision = "once"
+	case ui.ConfirmSession:
+		decision = "session"
+	}
+	for _, c := range children {
+		if s, ok := c.UI.(InteractiveSettler); ok {
+			s.SettleInteractive("confirm", decision)
+		}
+	}
+	for range in {
+	}
+}
+
+func firstAskWins(in <-chan ui.AskAnswer, out chan<- ui.AskAnswer, children []Child) {
+	d, ok := <-in
+	if !ok {
+		return
+	}
+	select {
+	case out <- d:
+	default:
+	}
+	for _, c := range children {
+		if s, ok := c.UI.(InteractiveSettler); ok {
+			s.SettleInteractive("ask", "")
+		}
+	}
+	for range in {
+	}
 }

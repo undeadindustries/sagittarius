@@ -124,9 +124,28 @@ type SagittariusSettings struct {
 	// ScratchpadEnabled toggles the update_scratchpad working-memory tool
 	// (default on).
 	ScratchpadEnabled *bool `json:"scratchpadEnabled,omitempty"`
+	// Serve configures the TUI attach socket (opt-in; --serve also enables it).
+	Serve *SagittariusServeConfig `json:"serve,omitempty"`
+	// Prompt configures multimodal prompt limits.
+	Prompt *SagittariusPromptConfig `json:"prompt,omitempty"`
 	// Chat configures external chat integrations (Google Chat, etc.).
 	Chat  *SagittariusChatConfig     `json:"chat,omitempty"`
 	Extra map[string]json.RawMessage `json:"-"`
+}
+
+// SagittariusServeConfig configures the per-session Unix attach socket.
+type SagittariusServeConfig struct {
+	// Enabled, when true, makes the TUI listen for GUI attach without --serve.
+	// Default false.
+	Enabled *bool                      `json:"enabled,omitempty"`
+	Extra   map[string]json.RawMessage `json:"-"`
+}
+
+// SagittariusPromptConfig configures multimodal prompt admission.
+type SagittariusPromptConfig struct {
+	// MaxImageBytes caps a single inline image. Nil means 5 MiB.
+	MaxImageBytes *int                       `json:"maxImageBytes,omitempty"`
+	Extra         map[string]json.RawMessage `json:"-"`
 }
 
 // SagittariusChatConfig configures external chat platform bridges.

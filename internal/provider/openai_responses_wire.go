@@ -19,8 +19,9 @@ type responsesInputItem struct {
 }
 
 type responsesInputContent struct {
-	Type string `json:"type"`
-	Text string `json:"text"`
+	Type     string `json:"type"`
+	Text     string `json:"text,omitempty"`
+	ImageURL string `json:"image_url,omitempty"`
 }
 
 // responsesTool is a flat function tool declaration for /v1/responses.
@@ -176,9 +177,15 @@ func messageToResponsesInput(msg Message, legacyCounter *int, legacyIDs map[stri
 
 	var items []responsesInputItem
 	var textParts []string
+	var imageParts []responsesInputContent
 
 	for _, part := range msg.Parts {
 		switch {
+		case part.InlineData != nil && len(part.InlineData.Data) > 0:
+			imageParts = append(imageParts, responsesInputContent{
+				Type:     "input_image",
+				ImageURL: dataURL(part.InlineData.MIMEType, part.InlineData.Data),
+			})
 		case part.FunctionResponse != nil:
 			rawID := part.FunctionResponse.CallID
 			if rawID == "" {
@@ -212,14 +219,18 @@ func messageToResponsesInput(msg Message, legacyCounter *int, legacyIDs map[stri
 		}
 	}
 
-	if len(textParts) > 0 {
+	if len(textParts) > 0 || len(imageParts) > 0 {
+		content := make([]responsesInputContent, 0, len(imageParts)+1)
+		if joined := strings.Join(textParts, ""); joined != "" {
+			content = append(content, responsesInputContent{Type: textType, Text: joined})
+		}
+		if role == "user" {
+			content = append(content, imageParts...)
+		}
 		items = append(items, responsesInputItem{
-			Type: "message",
-			Role: role,
-			Content: []responsesInputContent{{
-				Type: textType,
-				Text: strings.Join(textParts, ""),
-			}},
+			Type:    "message",
+			Role:    role,
+			Content: content,
 		})
 	}
 	return items

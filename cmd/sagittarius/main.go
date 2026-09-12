@@ -20,16 +20,14 @@ import (
 	"github.com/undeadindustries/sagittarius/internal/agent"
 	"github.com/undeadindustries/sagittarius/internal/config"
 	"github.com/undeadindustries/sagittarius/internal/credentials"
-	"github.com/undeadindustries/sagittarius/internal/goal"
 	gcapi "github.com/undeadindustries/sagittarius/internal/googlechat"
-	"github.com/undeadindustries/sagittarius/internal/grill"
-	"github.com/undeadindustries/sagittarius/internal/hooks"
+	"github.com/undeadindustries/sagittarius/internal/host"
 	"github.com/undeadindustries/sagittarius/internal/modes"
 	"github.com/undeadindustries/sagittarius/internal/provider"
 	"github.com/undeadindustries/sagittarius/internal/selfupdate"
+	"github.com/undeadindustries/sagittarius/internal/server"
 	"github.com/undeadindustries/sagittarius/internal/session"
 	"github.com/undeadindustries/sagittarius/internal/slash"
-	"github.com/undeadindustries/sagittarius/internal/snapshot"
 	"github.com/undeadindustries/sagittarius/internal/storage"
 	"github.com/undeadindustries/sagittarius/internal/tools"
 	"github.com/undeadindustries/sagittarius/internal/ui"
@@ -54,9 +52,21 @@ func main() {
 
 func run(args []string) int {
 	args = normalizeResumeArgs(args)
+	if code, handled := dispatchSubcommand(args); handled {
+		return code
+	}
 
 	fs := flag.NewFlagSet("sagittarius", flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
+	fs.Usage = func() {
+		fmt.Fprintln(os.Stderr, "Usage: sagittarius [flags]")
+		fmt.Fprintln(os.Stderr, "       sagittarius serve --stdio [--root PATH] [--yolo] [--resume ID]")
+		fmt.Fprintln(os.Stderr, "       sagittarius attach --stdio [SID|latest]")
+		fmt.Fprintln(os.Stderr, "       sagittarius gui [--remote user@host] [--root PATH] [--attach SID] [--open]")
+		fmt.Fprintln(os.Stderr, "       sagittarius sessions [--json] [--prune] [--root PATH]")
+		fmt.Fprintln(os.Stderr, "       sagittarius protocol schema|conformance")
+		fs.PrintDefaults()
+	}
 
 	showVersion := fs.Bool("version", false, "print version and exit")
 	showVersionShort := fs.Bool("v", false, "print version and exit")
@@ -88,6 +98,7 @@ func run(args []string) int {
 	readOnlyFlag := fs.Bool("read-only", false, "force the agent into a read-only inspection posture")
 	googleChatFlag := fs.Bool("google-chat", false, "attach Google Chat bridge alongside TUI")
 	googleChatOnlyFlag := fs.Bool("google-chat-only", false, "run headless Google Chat bridge without TUI")
+	serveFlag := fs.Bool("serve", false, "listen for GUI attach on a per-session Unix socket")
 
 	if err := fs.Parse(args); err != nil {
 		return 2
@@ -197,6 +208,7 @@ func run(args []string) int {
 		logVerbose:    *logVerbose,
 		readOnly:      readOnlyFlag,
 		googleChat:    *googleChatFlag,
+		listenAttach:  *serveFlag,
 	}
 
 	googleChat := *googleChatFlag
@@ -745,7 +757,7 @@ func runInteractive(screenReader bool, debug bool, opts runnerOptions) int {
 	// Resume-after-unclean-exit banner: only on a fresh interactive launch (not
 	// --resume, which already restored a conversation, and not onboarding).
 	if notice == "" && opts.resume == "" && !needsOnboarding {
-		if wd, _ := os.Getwd(); wd != "" {
+		if wd := runner.WorkDir(); wd != "" {
 			notice = computeResumeOffer(wd, sessID)
 		}
 	}
@@ -778,6 +790,34 @@ func runInteractive(screenReader bool, debug bool, opts runnerOptions) int {
 		RenameNudge:               renameNudge,
 		InitialScrollback:         historyToScrollback(runner.History()),
 	})
+
+	if opts.listenAttach || config.ServeEnabled(docs.Merged(), nil) {
+		children := []hub.Child{{UI: termUI, Attribution: "(via Terminal) "}}
+		if opts.googleChat {
+			if opts.approvalMode == agent.ApprovalYolo {
+				fmt.Fprintln(os.Stderr, "sagittarius: yolo approval is refused when Google Chat is enabled")
+				return 2
+			}
+			gcUI, gcErr := buildGoogleChatUI(ctx, docs)
+			if gcErr != nil {
+				writeStartupError(gcErr)
+				return 1
+			}
+			children = append(children, hub.Child{UI: gcUI, Attribution: "(via Google Chat) "})
+		}
+		compositeUI := hub.New(children...)
+		compositeUI.SetApp(app)
+		defer compositeUI.Close()
+		server.ListenAttachOnHub(ctx, compositeUI, app, runner.WorkDir(), sessID)
+		if err := compositeUI.Run(ctx, app); err != nil {
+			if ctx.Err() != nil {
+				return 0
+			}
+			slog.Error("interactive session failed", "error", err)
+			return 1
+		}
+		return 0
+	}
 
 	resolvedChat := config.ResolveGoogleChat(docs.Global, docs.Project)
 	if opts.googleChat || resolvedChat.Enabled {
@@ -907,7 +947,10 @@ type runnerOptions struct {
 	// transcript written to disk for bug reports (see openVerboseChatLog).
 	logVerbose bool
 	readOnly   *bool
-	googleChat bool
+	// root overrides the workspace directory. Empty means os.Getwd.
+	root         string
+	googleChat   bool
+	listenAttach bool
 }
 
 // buildRunner constructs a Runner, optionally loading a resumed session.
@@ -915,315 +958,24 @@ type runnerOptions struct {
 // baseProviderID is the canonical provider id that was active before any mode-driven
 // startup override; callers should seed App.BaseProviderID with it.
 func buildRunner(ctx context.Context, opts runnerOptions) (*agent.Runner, *config.Documents, *agent.Runtime, string, string, error) {
-	modelOverride := opts.modelOverride
-	interactive := opts.interactive
-	resume := opts.resume
-
-	wd, _ := os.Getwd() // empty on failure — LoadDocuments degrades gracefully
-	docs, err := config.LoadDocuments(wd)
-	if err != nil {
-		return nil, nil, nil, "", "", err
+	root := strings.TrimSpace(opts.root)
+	if root == "" {
+		root, _ = os.Getwd()
 	}
-
-	// Clean up any stale mode overrides (e.g. from older unqualified configs)
-	// on startup. This ensures the UI doesn't show invalid "gemini - qwen"
-	// states when the user launches.
-	if provider.PruneModeOverrides(docs.Global) {
-		_ = docs.Save(config.ScopeGlobal)
-	}
-	if docs.Project != nil {
-		if provider.PruneModeOverrides(docs.Project) {
-			_ = docs.Save(config.ScopeProject)
-		}
-	}
-
-	// settings is the merged view (project wins); dialogs still mutate docs.Global.
-	settings := docs.Merged()
-
-	needsSetup := interactive && agent.NeedsProviderSetup(ctx, settings)
-
-	// Resolve the initial mode early — before endpoint/generator — so that a
-	// provider-qualified mode override drives the endpoint and generator build
-	// from the start. This fixes the startup-routing gap where headless and
-	// fresh interactive launches would use the wrong backend when a mode with
-	// a provider override was selected.
-	initialMode := modes.DefaultFromSettings(settings)
-	if opts.modeOverride != nil {
-		initialMode = *opts.modeOverride
-	}
-	baseProviderID := config.NormalizeProviderID(settings.ActiveProvider())
-	if !needsSetup {
-		if modeProvider, _ := modes.ResolveModeOverride(initialMode, settings.Sagittarius); modeProvider != "" {
-			modeProvider = config.NormalizeProviderID(modeProvider)
-			if modeProvider != baseProviderID {
-				// Switch in-memory only (never persisted) so endpoint + generator
-				// reflect the mode's provider at startup without touching settings.json.
-				_ = provider.SetActiveProvider(settings, modeProvider)
-			}
-		}
-	}
-
-	var endpoint provider.EndpointConfig
-	var endpointErr error
-	if !needsSetup {
-		endpoint, endpointErr = provider.ResolveEndpointConfig(settings)
-		if endpointErr != nil {
-			return nil, nil, nil, "", "", endpointErr
-		}
-	}
-
-	model := agent.PlaceholderModel()
-	if !needsSetup {
-		model = endpoint.Model
-	}
-	modelPinned := modelOverride != ""
-	if modelOverride != "" {
-		model = modelOverride
-	}
-
-	gen, genErr := provider.NewContentGenerator(ctx, settings)
-	if genErr != nil {
-		if !needsSetup && (!interactive || !errors.Is(genErr, credentials.ErrAPIKeyMissing)) {
-			return nil, nil, nil, "", "", genErr
-		}
-	}
-
-	sessID := persistentSessionID()
-
-	allowFix := config.VerifyAllowFix(settings, nil)
-	symbolsEnabled, symbolsPreferGopls := resolveSymbolsFlags(settings)
-	webSearchEnabled, webFetchEnabled := resolveWebFlags(ctx, settings)
-
-	spillDir := ""
-	if tmpDir, tmpErr := storage.ProjectTmpDir(wd); tmpErr == nil {
-		spillDir = filepath.Join(tmpDir, "spill")
-	}
-
-	runtime, err := agent.NewRuntime(ctx, agent.RuntimeConfig{
-		Settings:                 settings,
-		ClientName:               "sagittarius",
-		ClientVersion:            version.String(),
-		Trusted:                  true,
-		AllowFix:                 allowFix,
-		EditEnabled:              config.EditEnabled(settings, nil),
-		ResearchSubagentsEnabled: config.ResearchSubagentsEnabled(settings, nil),
-		CodingSubagentsEnabled:   config.CodingSubagentsEnabled(settings, nil),
-		PruneToolSchemas:         config.PruneToolSchemasEnabled(settings, nil),
-		SymbolsEnabled:           symbolsEnabled,
-		SymbolsPreferGopls:       symbolsPreferGopls,
-		WebSearchEnabled:         webSearchEnabled,
-		WebFetchEnabled:          webFetchEnabled,
-		SpillDir:                 spillDir,
-		ScriptToolEnabled:        config.ScriptToolEnabled(settings, nil),
-		ScratchpadEnabled:        config.ScratchpadEnabled(settings, nil),
+	sess, err := host.Open(ctx, host.Options{
+		Root:          root,
+		Interactive:   opts.interactive,
+		ModelOverride: opts.modelOverride,
+		Resume:        opts.resume,
+		ApprovalMode:  opts.approvalMode,
+		ModeOverride:  opts.modeOverride,
+		LogVerbose:    opts.logVerbose,
+		ReadOnly:      opts.readOnly,
 	})
 	if err != nil {
 		return nil, nil, nil, "", "", err
 	}
-
-	// Resolve session (resume or fresh).
-	var sessRecorder *session.Recorder
-	var initialHistory []provider.Message
-	var initialGrants []string
-	var initialGoal *goal.Snapshot
-	var initialGrill *grill.Snapshot
-	var initialConstraints []string
-	var initialReadOnly *bool
-	var initialScratchpad string
-
-	projectRoot := wd
-	if projectRoot == "" {
-		// A failed working-directory lookup is fatal when the user explicitly
-		// asked to resume — silently starting a fresh session would discard the
-		// request. Otherwise it only disables recording, which we log and skip.
-		if resume != "" {
-			_ = runtime.Close()
-			return nil, nil, nil, "", "", fmt.Errorf("resume session: resolve working directory: cannot determine cwd")
-		}
-		slog.Warn("session recording disabled: cannot determine working directory")
-	}
-	if projectRoot != "" && resume != "" {
-		chatsDir, cdErr := session.ChatsDir(projectRoot)
-		if cdErr != nil {
-			_ = runtime.Close()
-			return nil, nil, nil, "", "", fmt.Errorf("resume session: %w", cdErr)
-		}
-		sel := session.NewSelector(chatsDir, sessID)
-		result, selErr := sel.ResolveSession(resume)
-		if selErr != nil {
-			_ = runtime.Close()
-			return nil, nil, nil, "", "", fmt.Errorf("resume session: %w", selErr)
-		}
-		if id := strings.TrimSpace(result.Record.SessionID); id != "" {
-			sessID = id
-		}
-		slog.Info("resuming session", "info", result.DisplayInfo)
-		initialHistory = session.ConvertToProviderHistory(result.Record)
-		initialGrants = result.Record.SessionGrants
-		initialGoal = result.Record.Goal
-		initialGrill = result.Record.Grill
-		initialConstraints = result.Record.Constraints
-		initialReadOnly = result.Record.ReadOnly
-		initialScratchpad = result.Record.Scratchpad
-		mgr, mgrErr := session.NewManagerForResume(projectRoot, sessID, result)
-		if mgrErr != nil {
-			slog.Warn("session recording disabled: cannot open recorder for resumed session", "err", mgrErr)
-		} else {
-			sessRecorder = mgr.Recorder()
-		}
-	} else if projectRoot != "" {
-		hash := session.ProjectHash(projectRoot)
-		chatsDir, cdErr := session.ChatsDir(projectRoot)
-		if cdErr != nil {
-			slog.Warn("session recording disabled: cannot resolve chats dir", "err", cdErr)
-		} else {
-			sessRecorder = session.NewRecorder(chatsDir, sessID, hash, "main")
-		}
-	}
-
-	// Resolve project-boundary + snapshot policy from the already-merged settings.
-	boundary, snapMgr := resolveBoundaryAndSnapshots(settings, projectRoot, sessID)
-
-	// Resolve read-only posture overrides (CLI flag beats config setting beats resume)
-	if opts.readOnly != nil && *opts.readOnly {
-		ro := true
-		initialReadOnly = &ro
-	} else if initialReadOnly == nil {
-		ro := config.ResolveReadOnly(settings, false)
-		if ro {
-			initialReadOnly = &ro
-		}
-	}
-
-	if sessRecorder != nil && initialReadOnly != nil {
-		_ = sessRecorder.SetReadOnly(*initialReadOnly)
-	}
-
-	// Acquire the session liveness lock so a later launch can tell this running
-	// process apart from an abandoned session. Best-effort: a nil release means
-	// we are simply not registered as the live holder (the process still runs).
-	var livenessRelease func()
-	if projectRoot != "" {
-		if tmpDir, err := storage.ProjectTmpDir(projectRoot); err == nil {
-			livenessRelease = session.Acquire(tmpDir, session.LivenessInfo{SessionID: sessID})
-		}
-	}
-
-	// --log-verbose is opt-in and rarely used (bug reports only); a failure to
-	// open the transcript file is never fatal to the run.
-	var verboseLog *os.File
-	if opts.logVerbose {
-		verboseLog, err = openVerboseChatLog(sessID)
-		if err != nil {
-			slog.Warn("verbose chat logging disabled", "error", err)
-			verboseLog = nil
-		}
-	}
-
-	globalHome, _ := storage.EnsureGlobalHome()
-	plansDir := filepath.Join(wd, "docs", "plans")
-	hooksReg := hooks.NewRegistry(globalHome, wd, plansDir)
-	var globalHooks, projectHooks *config.HooksConfig
-	if docs.Global != nil {
-		globalHooks = docs.Global.GetHooks()
-	}
-	if docs.Project != nil {
-		projectHooks = docs.Project.GetHooks()
-	}
-	hooksReg.LoadConfig(globalHooks, projectHooks)
-
-	runnerCfg := agent.RunnerConfig{
-		Runtime:              runtime,
-		Generator:            gen,
-		Model:                model,
-		Interactive:          interactive,
-		ApprovalMode:         opts.approvalMode,
-		SessionRecorder:      sessRecorder,
-		InitialHistory:       initialHistory,
-		InitialSessionGrants: initialGrants,
-		InitialGoal:          initialGoal,
-		InitialGrill:         initialGrill,
-		InitialConstraints:   initialConstraints,
-		InitialReadOnly:      initialReadOnly,
-		InitialScratchpad:    initialScratchpad,
-		Settings:             settings,
-		InitialMode:          initialMode,
-		ModelPinned:          modelPinned,
-		ProjectBoundary:      boundary,
-		Snapshotter:          snapMgr,
-		AllowFix:             allowFix,
-		LivenessRelease:      livenessRelease,
-		HooksRegistry:        hooksReg,
-		SpillDir:             spillDir,
-		ScriptToolEnabled:    config.ScriptToolEnabled(settings, nil),
-	}
-	// Assign only when non-nil: a nil *os.File stored in the io.WriteCloser
-	// field would be a non-nil interface wrapping a nil pointer, breaking the
-	// nil-safety contract verboseLog.go relies on.
-	if verboseLog != nil {
-		runnerCfg.VerboseLog = verboseLog
-	}
-	runner, err := agent.NewRunner(runnerCfg)
-	if err != nil {
-		if verboseLog != nil {
-			_ = verboseLog.Close()
-		}
-		_ = runtime.Close()
-		return nil, nil, nil, "", "", err
-	}
-	// Build the context manager after the runner so its summarizer reads the
-	// runner's live (mode-resolved) model rather than the startup default.
-	runner.SetContextManager(agent.NewContextManager(settings, gen,
-		runner.CompressionModel,
-		runner.ActiveProviderID,
-		func() string { return runner.InteractionMode().String() },
-		sessID,
-		runner.RecordUsage,
-		runner.OnWillCompress))
-	if reg := runtime.Registry(); reg != nil {
-		runner.SetRegistry(reg)
-	}
-	if genErr != nil {
-		runner.SetGeneratorError(genErr)
-	}
-
-	startSource := "startup"
-	if resume != "" {
-		startSource = "resume"
-	}
-	_, _ = runner.FireHookEvent(ctx, hooks.EventSessionStart, startSource, func(inp *hooks.HookInput) {
-		inp.SessionStartSource = startSource
-	}, nil)
-
-	return runner, docs, runtime, sessID, baseProviderID, nil
-}
-
-// resolveBoundaryAndSnapshots reads the boundary + snapshot policy from the
-// already-merged settings and constructs the per-session snapshot manager.
-// projectRoot may be "" (working dir unknown), in which case snapshots are
-// disabled and the merged boundary flag still applies.
-func resolveBoundaryAndSnapshots(merged *config.Settings, projectRoot, sessID string) (bool, *snapshot.Manager) {
-	boundary := config.ProjectBoundaryEnforced(merged, nil)
-
-	if projectRoot == "" || !config.SnapshotsEnabled(merged, nil) {
-		return boundary, nil
-	}
-
-	mgr, err := snapshot.NewManager(projectRoot, sessID, snapshot.Options{
-		MaxFileBytes: config.SnapshotMaxFileBytes(merged, nil),
-	})
-	if err != nil {
-		slog.Warn("file snapshots disabled", "error", err)
-		return boundary, nil
-	}
-	return boundary, mgr
-}
-
-// resolveSymbolsFlags reads the find_symbol tool flags from the already-merged
-// settings. Both default to true (feature on).
-func resolveSymbolsFlags(merged *config.Settings) (enabled, preferGopls bool) {
-	return config.SymbolsEnabled(merged, nil),
-		config.SymbolsPreferGopls(merged, nil)
+	return sess.Runner, sess.Docs, sess.Runtime, sess.SessionID, sess.BaseProviderID, nil
 }
 
 // resolveWebFlags reads the web-tool flags from the already-merged settings.
@@ -1326,19 +1078,6 @@ func sessionLabel(info *session.SessionInfo) string {
 		id = id[:8]
 	}
 	return fmt.Sprintf("%q", id)
-}
-
-// persistentSessionID returns a stable per-process identifier.
-// It is reused for context-manager state, session file naming, and offload dirs.
-// persistentSessionID returns the session id used for recording and snapshots.
-// SAGITTARIUS_SESSION_ID pins it across separate invocations so a headless write
-// and a later `--slash /diff` or `--slash /undo` (or a resumed session) share the
-// same snapshot index. When unset it defaults to a per-process id.
-func persistentSessionID() string {
-	if id := strings.TrimSpace(os.Getenv("SAGITTARIUS_SESSION_ID")); id != "" {
-		return id
-	}
-	return fmt.Sprintf("sagittarius-%d", os.Getpid())
 }
 
 func runSelfUpdate() int {

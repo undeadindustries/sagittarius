@@ -23,6 +23,7 @@ import (
 	"github.com/undeadindustries/sagittarius/internal/hooks"
 	"github.com/undeadindustries/sagittarius/internal/modes"
 	"github.com/undeadindustries/sagittarius/internal/prompt"
+	"github.com/undeadindustries/sagittarius/internal/promptimg"
 	"github.com/undeadindustries/sagittarius/internal/provider"
 	"github.com/undeadindustries/sagittarius/internal/session"
 	"github.com/undeadindustries/sagittarius/internal/snapshot"
@@ -872,11 +873,19 @@ func setProviderInstanceModel(prov *config.ProvidersSettings, providerID, model 
 
 // RunTurn handles one user message and streams assistant output events.
 func (r *Runner) RunTurn(ctx context.Context, userInput string) (<-chan ui.StreamEvent, error) {
-	userInput = strings.TrimSpace(userInput)
-	if userInput == "" {
+	return r.RunTurnParts(ctx, ui.Prompt{Text: userInput})
+}
+
+// RunTurnParts handles a structured prompt (text plus optional images).
+func (r *Runner) RunTurnParts(ctx context.Context, prompt ui.Prompt) (<-chan ui.StreamEvent, error) {
+	userInput := strings.TrimSpace(prompt.Text)
+	if userInput == "" && len(prompt.Images) == 0 {
 		ch := make(chan ui.StreamEvent, 1)
 		close(ch)
 		return ch, nil
+	}
+	if userInput == "" {
+		userInput = "(image)"
 	}
 
 	if _, err := r.generator(); err != nil {
@@ -901,6 +910,9 @@ func (r *Runner) RunTurn(ctx context.Context, userInput string) (<-chan ui.Strea
 	// instructions. A resolution failure (missing file, directory, binary,
 	// outside workspace, unknown skill) aborts the turn with a surfaced error
 	// rather than silently dropping context.
+	userInput, extraImgs := pullImageMentions(r.workspace, userInput)
+	prompt.Images = append(prompt.Images, extraImgs...)
+
 	parts, err := atmention.Expand(r.workspace, userInput, r.skillResolver())
 	if err != nil {
 		r.turnActive.Store(false)
@@ -909,6 +921,20 @@ func (r *Runner) RunTurn(ctx context.Context, userInput string) (<-chan ui.Strea
 		ch <- ui.StreamEvent{Type: ui.StreamDone}
 		close(ch)
 		return ch, nil
+	}
+	for _, img := range prompt.Images {
+		if err := promptimg.Validate(img.MIMEType, len(img.Data)); err != nil {
+			r.turnActive.Store(false)
+			ch := make(chan ui.StreamEvent, 2)
+			ch <- ui.StreamEvent{Type: ui.StreamError, Err: err}
+			ch <- ui.StreamEvent{Type: ui.StreamDone}
+			close(ch)
+			return ch, nil
+		}
+		parts = append(parts, provider.Part{InlineData: &provider.InlineData{
+			MIMEType: img.MIMEType,
+			Data:     img.Data,
+		}})
 	}
 
 	r.verboseLog.LogTurnStart(userInput)
@@ -948,7 +974,14 @@ func (r *Runner) RunTurn(ctx context.Context, userInput string) (<-chan ui.Strea
 	r.hookTurnIndex++
 	r.historyMu.Unlock()
 	if r.sessionRecorder != nil {
-		r.sessionRecorder.RecordUserMessage(userInput)
+		recordParts := []provider.Part{{Text: userInput}}
+		for _, img := range prompt.Images {
+			recordParts = append(recordParts, provider.Part{InlineData: &provider.InlineData{
+				MIMEType: img.MIMEType,
+				Data:     img.Data,
+			}})
+		}
+		r.sessionRecorder.RecordUserParts(recordParts)
 	}
 
 	out := make(chan ui.StreamEvent, 8)

@@ -14,6 +14,24 @@ type App interface {
 	HandleInput(ctx context.Context, input string) (<-chan StreamEvent, error)
 }
 
+// Prompt is a structured user turn (text plus optional images).
+type Prompt struct {
+	Text   string
+	Images []Image
+}
+
+// Image is an in-memory image attached to a prompt.
+type Image struct {
+	MIMEType string
+	Data     []byte
+}
+
+// PromptApp optionally accepts a structured prompt. Apps that do not implement
+// it fall back to HandleInput(p.Text).
+type PromptApp interface {
+	HandlePrompt(ctx context.Context, prompt Prompt) (<-chan StreamEvent, error)
+}
+
 // BangInputWriter writes keystrokes into an in-flight user `!` PTY.
 // Implemented by the agent App; TUI stubs may omit it.
 type BangInputWriter interface {

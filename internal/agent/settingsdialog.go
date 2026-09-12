@@ -314,6 +314,21 @@ func listSettings(docs *config.Documents, scope config.SettingScope) []settingsd
 			DefaultValue: fmtBool(config.ScratchpadEnabled(nil, nil)),
 			Kind:         settingsdialog.KindBool,
 		}, scratchpadEnabled(scopeSettings), scratchpadEnabled(global), scratchpadEnabled(project)),
+		{Label: "Session protocol", Kind: settingsdialog.KindHeader},
+		row(settingsdialog.SettingEntry{
+			Key:          "sagittarius.serve.enabled",
+			Label:        "Listen for GUI attach",
+			Description:  "Open a per-session Unix socket so sagittarius gui --attach can join this TUI (same as --serve; default off)",
+			DefaultValue: fmtBool(config.ServeEnabled(nil, nil)),
+			Kind:         settingsdialog.KindBool,
+		}, serveEnabledValue(scopeSettings), serveEnabledValue(global), serveEnabledValue(project)),
+		row(settingsdialog.SettingEntry{
+			Key:          "sagittarius.prompt.maxImageBytes",
+			Label:        "Max image bytes",
+			Description:  "Largest inline image accepted on session/prompt (default 5 MiB)",
+			DefaultValue: strconv.Itoa(config.MaxImageBytes(nil, nil)),
+			Kind:         settingsdialog.KindInt,
+		}, promptMaxImageBytesValue(scopeSettings), promptMaxImageBytesValue(global), promptMaxImageBytesValue(project)),
 		{Label: "Google Chat", Kind: settingsdialog.KindHeader},
 		row(settingsdialog.SettingEntry{
 			Key:          "sagittarius.chat.googleChat.enabled",
@@ -668,6 +683,21 @@ func applySettingValue(s *config.Settings, key, value string) error {
 			s.Sagittarius = &config.SagittariusSettings{}
 		}
 		s.Sagittarius.ScratchpadEnabled = &b
+	case "sagittarius.serve.enabled":
+		b, err := strconv.ParseBool(value)
+		if err != nil {
+			return fmt.Errorf("must be true/false: %w", err)
+		}
+		ensureServe(s).Enabled = &b
+	case "sagittarius.prompt.maxImageBytes":
+		n, err := strconv.Atoi(value)
+		if err != nil {
+			return fmt.Errorf("maxImageBytes must be an integer: %w", err)
+		}
+		if n <= 0 {
+			return fmt.Errorf("maxImageBytes must be > 0")
+		}
+		ensurePrompt(s).MaxImageBytes = &n
 	case "sagittarius.chat.googleChat.enabled":
 		b, err := strconv.ParseBool(value)
 		if err != nil {
@@ -885,6 +915,14 @@ func clearSettingValue(s *config.Settings, key string) error {
 	case "sagittarius.scratchpadEnabled":
 		if s.Sagittarius != nil {
 			s.Sagittarius.ScratchpadEnabled = nil
+		}
+	case "sagittarius.serve.enabled":
+		if s.Sagittarius != nil && s.Sagittarius.Serve != nil {
+			s.Sagittarius.Serve.Enabled = nil
+		}
+	case "sagittarius.prompt.maxImageBytes":
+		if s.Sagittarius != nil && s.Sagittarius.Prompt != nil {
+			s.Sagittarius.Prompt.MaxImageBytes = nil
 		}
 	case "sagittarius.chat.googleChat.enabled":
 		if gc := gcOf(s); gc != nil {
@@ -1250,6 +1288,40 @@ func scratchpadEnabled(s *config.Settings) string {
 		return fmtPtrBool(sag.ScratchpadEnabled)
 	}
 	return ""
+}
+
+func serveEnabledValue(s *config.Settings) string {
+	if sag := sagOf(s); sag != nil && sag.Serve != nil {
+		return fmtPtrBool(sag.Serve.Enabled)
+	}
+	return ""
+}
+
+func promptMaxImageBytesValue(s *config.Settings) string {
+	if sag := sagOf(s); sag != nil && sag.Prompt != nil && sag.Prompt.MaxImageBytes != nil {
+		return strconv.Itoa(*sag.Prompt.MaxImageBytes)
+	}
+	return ""
+}
+
+func ensureServe(s *config.Settings) *config.SagittariusServeConfig {
+	if s.Sagittarius == nil {
+		s.Sagittarius = &config.SagittariusSettings{}
+	}
+	if s.Sagittarius.Serve == nil {
+		s.Sagittarius.Serve = &config.SagittariusServeConfig{}
+	}
+	return s.Sagittarius.Serve
+}
+
+func ensurePrompt(s *config.Settings) *config.SagittariusPromptConfig {
+	if s.Sagittarius == nil {
+		s.Sagittarius = &config.SagittariusSettings{}
+	}
+	if s.Sagittarius.Prompt == nil {
+		s.Sagittarius.Prompt = &config.SagittariusPromptConfig{}
+	}
+	return s.Sagittarius.Prompt
 }
 
 func gcOf(s *config.Settings) *config.SagittariusGoogleChatConfig {

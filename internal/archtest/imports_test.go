@@ -6,6 +6,7 @@ import (
 	"go/parser"
 	"go/token"
 	"io/fs"
+	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -107,6 +108,65 @@ func TestAgentAndSlashHaveNoCharm(t *testing.T) {
 
 // TestGoogleChatLeafBoundary asserts that internal/googlechat is a strict leaf
 // package and never imports internal/agent or internal/ui.
+func TestNoCharmInProtocolStack(t *testing.T) {
+	root := moduleRoot(t)
+	fset := token.NewFileSet()
+	for _, pkg := range []string{"internal/protocol", "internal/server", "internal/client", "internal/gui", "internal/host"} {
+		dir := filepath.Join(root, filepath.FromSlash(pkg))
+		if _, err := os.Stat(dir); err != nil {
+			continue
+		}
+		_ = filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
+			if err != nil || d.IsDir() || !strings.HasSuffix(path, ".go") {
+				return err
+			}
+			f, err := parser.ParseFile(fset, path, nil, parser.ImportsOnly)
+			if err != nil {
+				t.Errorf("parse %s: %v", path, err)
+				return nil
+			}
+			for _, imp := range f.Imports {
+				if strings.HasPrefix(strings.Trim(imp.Path.Value, `"`), charmPrefix) {
+					rel, _ := filepath.Rel(root, path)
+					t.Errorf("%s must not import charm (%s)", pkg, filepath.ToSlash(rel))
+				}
+			}
+			return nil
+		})
+	}
+}
+
+func TestProtocolLeafBoundary(t *testing.T) {
+	root := moduleRoot(t)
+	fset := token.NewFileSet()
+	dir := filepath.Join(root, "internal", "protocol")
+
+	err := filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() || !strings.HasSuffix(path, ".go") {
+			return nil
+		}
+		f, err := parser.ParseFile(fset, path, nil, parser.ImportsOnly)
+		if err != nil {
+			t.Errorf("parse %s: %v", path, err)
+			return nil
+		}
+		for _, imp := range f.Imports {
+			ipath := strings.Trim(imp.Path.Value, `"`)
+			if strings.Contains(ipath, "/internal/agent") || strings.Contains(ipath, "/internal/ui") {
+				rel, _ := filepath.Rel(root, path)
+				t.Errorf("internal/protocol must not import %s (found in %s)", ipath, filepath.ToSlash(rel))
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("walk internal/protocol: %v", err)
+	}
+}
+
 func TestGoogleChatLeafBoundary(t *testing.T) {
 	root := moduleRoot(t)
 	fset := token.NewFileSet()

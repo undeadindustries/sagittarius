@@ -2,6 +2,7 @@ package session
 
 import (
 	"bufio"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -163,6 +164,15 @@ func buildProviderParts(parts []Part) []provider.Part {
 				Response: coerceResponseMap(p.FunctionResponse.Response),
 			}
 			out = append(out, provider.Part{FunctionResponse: &resp})
+		case p.InlineData != nil && p.InlineData.Data != "":
+			raw, err := base64.StdEncoding.DecodeString(p.InlineData.Data)
+			if err != nil {
+				continue
+			}
+			out = append(out, provider.Part{InlineData: &provider.InlineData{
+				MIMEType: p.InlineData.MIMEType,
+				Data:     raw,
+			}})
 		}
 	}
 	return out
@@ -285,6 +295,11 @@ func providerPartsToParts(parts []provider.Part) []Part {
 				ID:       p.FunctionResponse.CallID,
 				Name:     p.FunctionResponse.Name,
 				Response: p.FunctionResponse.Response,
+			}})
+		case p.InlineData != nil && len(p.InlineData.Data) > 0:
+			out = append(out, Part{InlineData: &InlineDataPart{
+				MIMEType: p.InlineData.MIMEType,
+				Data:     base64.StdEncoding.EncodeToString(p.InlineData.Data),
 			}})
 		}
 	}

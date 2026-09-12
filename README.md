@@ -160,6 +160,7 @@ Interactive shortcuts, headless flags, and slash commands for the same features 
 | **Full chat transcript for bug reports** | — | `--log-verbose` (every request/response/tool result to `~/.sagittarius/logs/chat-verbose-<session>.log`; works with or without `--debug`) |
 | **Google Chat bridge (TUI + DM)** | — | `--google-chat` (attaches 1:1 Google Chat DM alongside the TUI; see [docs/google-chat.md](docs/google-chat.md)) |
 | **Google Chat daemon (no TTY)** | — | `--google-chat-only` (runs headless bridge under systemd or screen) |
+| **Session protocol / GUI** | — | `serve --stdio`, `attach --stdio`, `gui`, `sessions --json`, `--serve` (see [docs/protocol/v0.md](docs/protocol/v0.md)) |
 | **Screen-reader TUI** | — | `--screen-reader` |
 | **Version** | — | `--version`, `-v` |
 | **Git worktree** (stub) | — | `--worktree`, `-w` |

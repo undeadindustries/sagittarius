@@ -15,12 +15,20 @@ type Part struct {
 	Text             string
 	FunctionCall     *ToolCall
 	FunctionResponse *FunctionResponse
+	// InlineData is an in-memory image (or other binary) attached to a user turn.
+	InlineData *InlineData
 	// ThoughtSignature is Gemini-only metadata: an opaque, encrypted handle for
 	// the model's reasoning attached to a model part (text or functionCall).
 	// Gemini 3 requires it to be replayed verbatim on model functionCall parts
 	// within the active tool-calling turn, otherwise the API returns a 400.
 	// Other providers ignore this field.
 	ThoughtSignature []byte
+}
+
+// InlineData is raw bytes plus a MIME type (png/jpeg/webp/gif).
+type InlineData struct {
+	MIMEType string
+	Data     []byte
 }
 
 // FunctionResponse carries the result of a tool invocation back to the model.

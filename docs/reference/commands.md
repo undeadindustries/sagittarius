@@ -8,6 +8,20 @@ This document mirrors the fork reference (`gemini-cli/docs/reference/commands.md
 for the subset implemented in Sagittarius. Commands not listed here are deferred
 to later phases — see [Deferred commands](#deferred-commands).
 
+## Session protocol CLI
+
+These are reserved subcommands (parsed before flags). See [docs/protocol/v0.md](../protocol/v0.md).
+
+| Command | Purpose |
+|---------|---------|
+| `sagittarius serve --stdio [--root PATH] [--yolo] [--resume ID]` | Speak the session protocol on stdin/stdout. No `--root` waits for `workspace/open`. |
+| `sagittarius attach --stdio [SID\|latest]` | Byte-bridge stdin/stdout to a live session Unix socket. |
+| `sagittarius gui [--remote user@host] [--root PATH] [--attach SID] [--open] [--yolo]` | Localhost browser host (token in the URL). Spawns `serve` or `ssh … serve/attach`. |
+| `sagittarius sessions [--json] [--prune] [--root PATH]` | List sessions (join `session.Probe`). `--prune` removes only `ProbeFree` sockets. |
+| `sagittarius protocol schema\|conformance` | Print the v1 schema, or run the conformance harness. |
+
+`--serve` on the TUI (or `sagittarius.serve.enabled`) opens the attach socket. Yolo is allowed on `serve`/`attach`/`gui`; it is still refused when Google Chat is on.
+
 ## User shell (`!` / `/run`)
 
 - **Description:** Run a shell command in this session without sending it to the model.
@@ -739,6 +753,7 @@ exercise it. See [agent-testing.md](../agent-testing.md) for end-to-end recipes.
 | `--read-only` | Start with the durable read-only inspection posture set (see [`/readonly`](#readonly)). Independent of `--mode`; lift it in-session with `/readonly off` or by switching to agent or debug. |
 | `--google-chat` | Attach Google Chat DM bridge alongside the TUI; multiplexes turns via an internal hub. Refuses `--yolo`. See [docs/google-chat.md](../google-chat.md). |
 | `--google-chat-only` | Run headless Google Chat bridge without a terminal (for systemd or screen daemons). Refuses `--yolo`. |
+| `--serve` | Listen for GUI attach on a per-session Unix socket (same as `sagittarius.serve.enabled`). |
 | `--slash <command>` | Run a single slash command headlessly (e.g. `--slash "/mode show"`, `--slash "/diff"`, `--slash "/undo"`) and exit. Mutually exclusive with `-p`. Commands that open an interactive dialog (bare `/providers`, `/models`) print a message and exit 2. |
 | `-d`, `--debug` | Raise `slog`'s level to debug for operational log lines (interactive: `~/.sagittarius/logs/sagittarius.log`; headless: stderr). Independent of `--log-verbose` below. |
 | `--log-verbose` | Write a full, human-readable transcript of every request sent to the model, every response, and every tool result to `~/.sagittarius/logs/chat-verbose-<session>.log`. Works with or without `--debug`, in interactive, headless (`-p`), and `--slash` runs. Intended for attaching to bug reports; rarely needed otherwise. Appends across `--resume` of the same session; a failure to open the file is a non-fatal warning, not a startup error. |

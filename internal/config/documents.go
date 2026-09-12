@@ -586,6 +586,8 @@ func mergeSagittarius(global, project *SagittariusSettings) *SagittariusSettings
 	merged.ContextLimitPreferDiscovered = overlayPtr(global.ContextLimitPreferDiscovered, project.ContextLimitPreferDiscovered)
 	merged.ScriptToolEnabled = overlayPtr(global.ScriptToolEnabled, project.ScriptToolEnabled)
 	merged.ScratchpadEnabled = overlayPtr(global.ScratchpadEnabled, project.ScratchpadEnabled)
+	merged.Serve = mergeServeConfig(global.Serve, project.Serve)
+	merged.Prompt = mergePromptConfig(global.Prompt, project.Prompt)
 	merged.Modes = mergeModes(global.Modes, project.Modes)
 	merged.Subagents = mergeSubagents(global.Subagents, project.Subagents)
 	merged.MCP = mergeMCPConfig(global.MCP, project.MCP)
@@ -741,6 +743,32 @@ func mergeEditConfig(global, project *SagittariusEditConfig) *SagittariusEditCon
 	}
 	merged := *global
 	merged.Enabled = overlayPtr(global.Enabled, project.Enabled)
+	return &merged
+}
+
+func mergeServeConfig(global, project *SagittariusServeConfig) *SagittariusServeConfig {
+	if project == nil {
+		return global
+	}
+	if global == nil {
+		return project
+	}
+	merged := *global
+	merged.Enabled = overlayPtr(global.Enabled, project.Enabled)
+	merged.Extra = mergeRaw(global.Extra, project.Extra)
+	return &merged
+}
+
+func mergePromptConfig(global, project *SagittariusPromptConfig) *SagittariusPromptConfig {
+	if project == nil {
+		return global
+	}
+	if global == nil {
+		return project
+	}
+	merged := *global
+	merged.MaxImageBytes = overlayPtr(global.MaxImageBytes, project.MaxImageBytes)
+	merged.Extra = mergeRaw(global.Extra, project.Extra)
 	return &merged
 }
 

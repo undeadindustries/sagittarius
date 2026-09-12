@@ -55,6 +55,19 @@ func ProjectSlug(projectRoot string) (string, error) {
 	return reg.shortID(projectRoot)
 }
 
+// ListProjects returns the path→slug map from projects.json. Missing file is empty.
+func ListProjects() (map[string]string, error) {
+	reg, err := newProjectRegistry()
+	if err != nil {
+		return nil, err
+	}
+	data := reg.load()
+	if data.Projects == nil {
+		return map[string]string{}, nil
+	}
+	return data.Projects, nil
+}
+
 // ProjectTmpDir returns ~/.sagittarius/tmp/<slug> for projectRoot.
 func ProjectTmpDir(projectRoot string) (string, error) {
 	slug, err := ProjectSlug(projectRoot)

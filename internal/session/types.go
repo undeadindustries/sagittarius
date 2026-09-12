@@ -31,6 +31,13 @@ type Part struct {
 	Text             string            `json:"text,omitempty"`
 	FunctionCall     *FunctionCallPart `json:"functionCall,omitempty"`
 	FunctionResponse *FuncResponsePart `json:"functionResponse,omitempty"`
+	InlineData       *InlineDataPart   `json:"inlineData,omitempty"`
+}
+
+// InlineDataPart is a base64-encoded image stored in session JSONL.
+type InlineDataPart struct {
+	MIMEType string `json:"mimeType"`
+	Data     string `json:"data"`
 }
 
 // FunctionCallPart carries a tool invocation.
