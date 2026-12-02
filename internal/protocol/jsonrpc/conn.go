@@ -129,6 +129,12 @@ func New(rw io.ReadWriteCloser, opts ...Option) *Conn {
 }
 
 // Handle registers a handler for method.
+//
+// Notification handlers run one at a time on a single FIFO worker to preserve
+// wire order, and the read loop blocks once that worker's queue is full. A
+// notification handler must therefore return promptly and never wait on a Call
+// response or on a consumer that may stop reading; hand slow work to another
+// goroutine.
 func (c *Conn) Handle(method string, h Handler) {
 	c.handlersMu.Lock()
 	defer c.handlersMu.Unlock()

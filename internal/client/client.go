@@ -200,7 +200,8 @@ func (c *Client) OnEvent(fn func(protocol.Event)) func() {
 	}
 }
 
-// SubscribeSession subscribes fn to events matching sessionID.
+// SubscribeSession subscribes fn to events matching sessionID. fn runs on the
+// connection's notification worker and must not block (see jsonrpc.Conn.Handle).
 func (c *Client) SubscribeSession(sessionID string, fn func(protocol.Event)) func() {
 	if fn == nil || sessionID == "" {
 		return func() {}

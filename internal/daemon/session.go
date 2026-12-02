@@ -24,7 +24,12 @@ import (
 	"github.com/undeadindustries/sagittarius/internal/ui"
 )
 
-const defaultConfirmTimeout = 300 * time.Second
+const (
+	defaultConfirmTimeout = 300 * time.Second
+	// subscriberDrainTimeout bounds how long Close waits for each attached
+	// client to receive the final session_closed event.
+	subscriberDrainTimeout = time.Second
+)
 
 type pendingInteraction struct {
 	payload      protocol.InteractionPayload
@@ -48,20 +53,30 @@ type managedSession struct {
 	onSessionDead  func(sessionID string)
 	onTurnEnd      func()
 
-	// opMu serializes App-level mutations (RebuildRunner, InvokeOperation) per
-	// session so concurrent settings/set or ops/invoke RPCs never race on App
-	// fields while keeping ms.mu non-blocking for event streaming.
+	// opMu serializes App-level mutations (RebuildRunner, InvokeOperation) and
+	// turn starts per session so a rebuild never swaps the runner under a turn
+	// that is starting, while keeping ms.mu non-blocking for event streaming.
 	opMu sync.Mutex
+	// builtGlobalVer and builtProjectVer record the settings versions the
+	// runner was last built from (guarded by opMu) so a store change event and
+	// the RPC writer that caused it do not both rebuild.
+	builtGlobalVer  uint64
+	builtProjectVer uint64
 
-	mu           sync.Mutex
-	closed       bool
-	ring         *eventRing
-	subSeq       atomic.Uint64
-	subs         map[uint64]*subscriber
-	connSubs     map[*jsonrpc.Conn]uint64
-	interactions map[string]*pendingInteraction
-	activeTurnID string
-	turnCancel   context.CancelFunc
+	// lastActive is the UnixNano time of the most recent emitted event, used to
+	// pick a deterministic "latest" live session per root.
+	lastActive atomic.Int64
+
+	mu             sync.Mutex
+	closed         bool
+	ring           *eventRing
+	subSeq         atomic.Uint64
+	subs           map[uint64]*subscriber
+	connSubs       map[*jsonrpc.Conn]uint64
+	interactions   map[string]*pendingInteraction
+	activeTurnID   string
+	turnCancel     context.CancelFunc
+	rebuildPending bool
 }
 
 type sessionParams struct {
@@ -85,7 +100,7 @@ func newManagedSession(p sessionParams) *managedSession {
 	if timeout <= 0 {
 		timeout = defaultConfirmTimeout
 	}
-	return &managedSession{
+	ms := &managedSession{
 		id:             p.eng.SessionID,
 		eng:            p.eng,
 		app:            p.app,
@@ -103,6 +118,12 @@ func newManagedSession(p sessionParams) *managedSession {
 		connSubs:       make(map[*jsonrpc.Conn]uint64),
 		interactions:   make(map[string]*pendingInteraction),
 	}
+	if p.eng.Docs != nil {
+		ms.builtGlobalVer = p.eng.Docs.GlobalVersion()
+		ms.builtProjectVer = p.eng.Docs.ProjectVersion()
+	}
+	ms.lastActive.Store(time.Now().UnixNano())
+	return ms
 }
 
 func (ms *managedSession) Handle() protocol.SessionHandle {
@@ -255,6 +276,7 @@ func (ms *managedSession) emit(ev protocol.Event) protocol.Event {
 	}
 	ev.SessionID = ms.id
 	sequenced := ms.ring.Append(ev)
+	ms.lastActive.Store(time.Now().UnixNano())
 	subs := make([]*subscriber, 0, len(ms.subs))
 	for _, sub := range ms.subs {
 		subs = append(subs, sub)
@@ -273,28 +295,17 @@ func (ms *managedSession) StartPrompt(blocks []protocol.ContentBlock) (string, e
 		return "", err
 	}
 
-	ms.mu.Lock()
-	if ms.closed {
-		ms.mu.Unlock()
-		return "", &jsonrpc.RPCError{Code: protocol.ErrCodeUnknownSession, Message: "session is closed"}
-	}
-	if ms.activeTurnID != "" {
-		ms.mu.Unlock()
-		return "", &jsonrpc.RPCError{Code: protocol.ErrCodeTurnInProgress, Message: "a turn is already in progress"}
-	}
-	turnID := "turn-" + uuid.NewString()
-	turnCtx, turnCancel := context.WithCancel(ms.ctx)
-	ms.activeTurnID = turnID
-	ms.turnCancel = turnCancel
-	ms.mu.Unlock()
-
-	go ms.runSupervisedTurn(turnCtx, turnCancel, turnID, func(ctx context.Context) (<-chan ui.StreamEvent, error) {
+	ms.opMu.Lock()
+	defer ms.opMu.Unlock()
+	return ms.startTurnOpLocked(func(ctx context.Context) (<-chan ui.StreamEvent, error) {
 		return ms.app.HandlePrompt(ctx, prompt)
 	})
-	return turnID, nil
 }
 
-func (ms *managedSession) startFollowUpTurn(submitPrompt string) (string, error) {
+// startTurnOpLocked claims the session's single turn slot and launches start
+// under the supervisor. The caller must hold opMu so Rebuild cannot observe
+// "no active turn" and then swap the runner while this turn is starting.
+func (ms *managedSession) startTurnOpLocked(start func(context.Context) (<-chan ui.StreamEvent, error)) (string, error) {
 	ms.mu.Lock()
 	if ms.closed {
 		ms.mu.Unlock()
@@ -310,9 +321,7 @@ func (ms *managedSession) startFollowUpTurn(submitPrompt string) (string, error)
 	ms.turnCancel = turnCancel
 	ms.mu.Unlock()
 
-	go ms.runSupervisedTurn(turnCtx, turnCancel, turnID, func(ctx context.Context) (<-chan ui.StreamEvent, error) {
-		return ms.eng.Runner.RunTurn(ctx, submitPrompt)
-	})
+	go ms.runSupervisedTurn(turnCtx, turnCancel, turnID, start)
 	return turnID, nil
 }
 
@@ -322,16 +331,31 @@ func (ms *managedSession) runSupervisedTurn(
 	turnID string,
 	start func(context.Context) (<-chan ui.StreamEvent, error),
 ) {
+	// The runner signals completion by closing its channel and does not always
+	// send StreamDone first (several error paths just return), so turn_done is
+	// guaranteed here exactly once per turn.
+	turnDoneSent := false
+	emitTurnDone := func() {
+		if turnDoneSent {
+			return
+		}
+		turnDoneSent = true
+		ms.emit(protocol.Event{TurnID: turnID, Type: protocol.EventTurnDone})
+	}
+
 	defer func() {
+		r := recover()
 		turnCancel()
 		ms.mu.Lock()
 		if ms.activeTurnID == turnID {
 			ms.activeTurnID = ""
 			ms.turnCancel = nil
 		}
+		rebuild := ms.rebuildPending && r == nil
+		ms.rebuildPending = false
 		ms.mu.Unlock()
 
-		if r := recover(); r != nil {
+		if r != nil {
 			stack := string(debug.Stack())
 			ms.logger.Error("session turn panicked; isolating crash to session",
 				"panic", fmt.Sprint(r),
@@ -342,10 +366,14 @@ func (ms *managedSession) runSupervisedTurn(
 				Type:   protocol.EventError,
 				Text:   fmt.Sprintf("internal session crash: %v", r),
 			})
+			emitTurnDone()
 			_ = ms.Close("panic")
 			if ms.onSessionDead != nil {
 				ms.onSessionDead(ms.id)
 			}
+		}
+		if rebuild {
+			go ms.rebuildForSettings(ms.ctx, rebuildForce)
 		}
 		if ms.onTurnEnd != nil {
 			ms.onTurnEnd()
@@ -364,13 +392,18 @@ func (ms *managedSession) runSupervisedTurn(
 			Text:    err.Error(),
 			IsError: true,
 		})
-		ms.emit(protocol.Event{TurnID: turnID, Type: protocol.EventTurnDone})
+		emitTurnDone()
 		return
 	}
 
 	for ev := range events {
+		if ev.Type == ui.StreamDone {
+			emitTurnDone()
+			continue
+		}
 		ms.handleStreamEvent(turnCtx, turnID, ev)
 	}
+	emitTurnDone()
 	st := ms.app.Status()
 	ms.emit(protocol.Event{
 		TurnID: turnID,
@@ -449,8 +482,6 @@ func (ms *managedSession) handleStreamEvent(turnCtx context.Context, turnID stri
 		ms.registerConfirmInteraction(turnCtx, turnID, ev)
 	case ui.StreamAskUser:
 		ms.registerAskInteraction(turnCtx, turnID, ev)
-	case ui.StreamDone:
-		ms.emit(protocol.Event{TurnID: turnID, Type: protocol.EventTurnDone})
 	}
 }
 
@@ -638,13 +669,52 @@ func (ms *managedSession) CancelTurn(turnID string) {
 	}
 }
 
-func (ms *managedSession) Rebuild(ctx context.Context) {
+// rebuildTarget names the settings tier and version a rebuild must reflect.
+// A zero version forces the rebuild regardless of what was last built.
+type rebuildTarget struct {
+	scope   config.SettingScope
+	version uint64
+}
+
+var rebuildForce = rebuildTarget{}
+
+// rebuildForSettings rebuilds the runner so it picks up a settings change. It
+// skips the rebuild when the runner already reflects target.version, and
+// defers it to the end of the active turn instead of swapping the runner
+// mid-turn.
+func (ms *managedSession) rebuildForSettings(ctx context.Context, target rebuildTarget) {
 	ms.opMu.Lock()
 	defer ms.opMu.Unlock()
-	if ms.HasActiveTurn() {
+
+	if target.version != 0 {
+		built := ms.builtGlobalVer
+		if target.scope == config.ScopeProject {
+			built = ms.builtProjectVer
+		}
+		if built >= target.version {
+			return
+		}
+	}
+
+	ms.mu.Lock()
+	if ms.closed {
+		ms.mu.Unlock()
 		return
 	}
-	_, _, _ = ms.app.RebuildRunner(ctx)
+	if ms.activeTurnID != "" {
+		ms.rebuildPending = true
+		ms.mu.Unlock()
+		return
+	}
+	ms.mu.Unlock()
+
+	globalVer, projectVer := ms.eng.Docs.Refresh()
+	if _, _, err := ms.app.RebuildRunner(ctx); err != nil {
+		ms.logger.Warn("rebuild runner after settings change failed", "error", err)
+		return
+	}
+	ms.builtGlobalVer = globalVer
+	ms.builtProjectVer = projectVer
 }
 
 func (ms *managedSession) InvokeOperation(ctx context.Context, path []string, args string) (protocol.OpsInvokeResult, error) {
@@ -679,7 +749,10 @@ func (ms *managedSession) InvokeOperation(ctx context.Context, path []string, ar
 		ms.emit(protocol.Event{Type: protocol.EventInfo, Text: out.Messages + "\n"})
 	}
 	if res.SubmitPrompt != "" {
-		tid, err := ms.startFollowUpTurn(res.SubmitPrompt)
+		submit := res.SubmitPrompt
+		tid, err := ms.startTurnOpLocked(func(ctx context.Context) (<-chan ui.StreamEvent, error) {
+			return ms.eng.Runner.RunTurn(ctx, submit)
+		})
 		if err != nil {
 			return out, err
 		}
@@ -705,17 +778,25 @@ func (ms *managedSession) Close(reason string) error {
 		return nil
 	}
 	cancel := ms.turnCancel
-	pendingIDs := make([]string, 0, len(ms.interactions))
-	for id := range ms.interactions {
-		pendingIDs = append(pendingIDs, id)
+	type pendingRef struct {
+		id   string
+		kind string
+	}
+	pending := make([]pendingRef, 0, len(ms.interactions))
+	for id, pi := range ms.interactions {
+		pending = append(pending, pendingRef{id: id, kind: pi.payload.Kind})
 	}
 	ms.mu.Unlock()
 
 	if cancel != nil {
 		cancel()
 	}
-	for _, id := range pendingIDs {
-		_ = ms.resolveConfirm(id, protocol.DecisionDeny, "closed")
+	for _, p := range pending {
+		if p.kind == protocol.InteractionAsk {
+			_ = ms.resolveAsk(p.id, protocol.AskAnswerPayload{Index: -1}, "closed")
+			continue
+		}
+		_ = ms.resolveConfirm(p.id, protocol.DecisionDeny, "closed")
 	}
 
 	ms.emit(protocol.Event{
@@ -733,11 +814,11 @@ func (ms *managedSession) Close(reason string) error {
 	clear(ms.connSubs)
 	ms.mu.Unlock()
 
-	// Brief yield so subscriber pumps flush session_closed before teardown.
-	time.Sleep(10 * time.Millisecond)
+	var drained sync.WaitGroup
 	for _, sub := range subs {
-		sub.Close()
+		drained.Go(func() { sub.Drain(subscriberDrainTimeout) })
 	}
+	drained.Wait()
 	ms.cancel()
 	return ms.eng.Close()
 }

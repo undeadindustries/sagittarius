@@ -31,6 +31,11 @@ var ErrDaemonAlreadyRunning = errors.New("daemon: already running on socket")
 // the daemon's effective UID.
 var ErrPeerUIDMismatch = errors.New("daemon: permission denied (peer uid mismatch)")
 
+// ErrUnsupportedPlatform indicates the host OS cannot verify socket peer
+// credentials, so the daemon refuses to listen rather than accept any local
+// user.
+var ErrUnsupportedPlatform = errors.New("daemon: unsupported platform (no socket peer credential check)")
+
 // ResolveSocketPath returns the canonical Unix domain socket path for the
 // current user's daemon, falling back to a short UID-scoped directory under
 // os.TempDir() when the primary path would exceed unixSocketPathLimit.
@@ -65,6 +70,9 @@ func ResolveSocketPath() (string, error) {
 // returned; if a stale socket inode remains from a crashed process, it is
 // replaced cleanly.
 func Listen(path string) (net.Listener, error) {
+	if !peerCredSupported {
+		return nil, fmt.Errorf("%w: %s", ErrUnsupportedPlatform, runtime.GOOS)
+	}
 	path = strings.TrimSpace(path)
 	if path == "" {
 		return nil, errors.New("daemon: socket path is required")

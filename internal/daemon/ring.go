@@ -120,12 +120,14 @@ type subscriber struct {
 	coalesceWindow time.Duration
 	onStalled      func(subID uint64)
 
-	mu      sync.Mutex
-	queue   []protocol.Event
-	stalled bool
-	closed  bool
-	wake    chan struct{}
-	stopCh  chan struct{}
+	mu       sync.Mutex
+	queue    []protocol.Event
+	stalled  bool
+	closed   bool
+	draining bool
+	wake     chan struct{}
+	stopCh   chan struct{}
+	doneCh   chan struct{}
 }
 
 func newSubscriber(id uint64, sessionID string, conn *jsonrpc.Conn, maxQueue int, coalesceWindow time.Duration, onStalled func(uint64)) *subscriber {
@@ -144,6 +146,7 @@ func newSubscriber(id uint64, sessionID string, conn *jsonrpc.Conn, maxQueue int
 		onStalled:      onStalled,
 		wake:           make(chan struct{}, 1),
 		stopCh:         make(chan struct{}),
+		doneCh:         make(chan struct{}),
 	}
 	go s.pump()
 	return s
@@ -151,7 +154,7 @@ func newSubscriber(id uint64, sessionID string, conn *jsonrpc.Conn, maxQueue int
 
 func (s *subscriber) Enqueue(ev protocol.Event) (stalledNow bool) {
 	s.mu.Lock()
-	if s.closed || s.stalled {
+	if s.closed || s.stalled || s.draining {
 		s.mu.Unlock()
 		return false
 	}
@@ -219,7 +222,30 @@ func (s *subscriber) Close() {
 	s.mu.Unlock()
 }
 
+// Drain stops accepting events and waits up to timeout for the pump to deliver
+// what is already queued before closing. Session teardown uses it so the final
+// session_closed event reaches clients instead of racing subscriber shutdown.
+func (s *subscriber) Drain(timeout time.Duration) {
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return
+	}
+	s.draining = true
+	s.signalWakeLocked()
+	s.mu.Unlock()
+
+	timer := time.NewTimer(timeout)
+	select {
+	case <-s.doneCh:
+	case <-timer.C:
+	}
+	timer.Stop()
+	s.Close()
+}
+
 func (s *subscriber) pump() {
+	defer close(s.doneCh)
 	for {
 		select {
 		case <-s.stopCh:
@@ -230,7 +256,11 @@ func (s *subscriber) pump() {
 		for {
 			s.mu.Lock()
 			if s.closed || len(s.queue) == 0 {
+				exit := s.closed || s.draining
 				s.mu.Unlock()
+				if exit {
+					return
+				}
 				break
 			}
 			head := s.queue[0]
@@ -238,7 +268,8 @@ func (s *subscriber) pump() {
 				len(s.queue) == 1 &&
 				isCoalescableDelta(head.Type) &&
 				len(head.Text) < defaultCoalesceMaxBytes &&
-				!s.stalled
+				!s.stalled &&
+				!s.draining
 			s.mu.Unlock()
 
 			if needDelay {
@@ -253,7 +284,11 @@ func (s *subscriber) pump() {
 
 			s.mu.Lock()
 			if s.closed || len(s.queue) == 0 {
+				exit := s.closed || s.draining
 				s.mu.Unlock()
+				if exit {
+					return
+				}
 				break
 			}
 			ev := s.queue[0]

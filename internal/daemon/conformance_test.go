@@ -48,6 +48,11 @@ func startConformanceMockLLM(t *testing.T) *httptest.Server {
 			}
 		}
 
+		if strings.Contains(lastUser, "PROVIDER_REJECT") {
+			http.Error(w, `{"error":{"message":"rejected by mock provider"}}`, http.StatusBadRequest)
+			return
+		}
+
 		w.Header().Set("Content-Type", "text/event-stream")
 		w.WriteHeader(http.StatusOK)
 
@@ -652,5 +657,134 @@ func TestProtocolV2SessionPanicIsolationAndConcurrentSettings(t *testing.T) {
 	})
 	if !client.IsRPCErrorCode(err, protocol.ErrCodeSettingsConflict) {
 		t.Fatalf("stale IfVersion error = %v, want code %d (settings_conflict)", err, protocol.ErrCodeSettingsConflict)
+	}
+}
+
+// TestProtocolV2TurnDoneAfterProviderError verifies a turn that fails inside
+// the runner (which ends its stream without StreamDone) still emits exactly
+// one turn_done, so attached clients never wait forever.
+func TestProtocolV2TurnDoneAfterProviderError(t *testing.T) {
+	sockPath, _ := setupConformanceDaemon(t, daemon.ServerOptions{CoalesceWindow: 5 * time.Millisecond})
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	cli := dialInitializedClient(t, ctx, sockPath, "error-client")
+	sess, err := cli.SessionNew(ctx, protocol.SessionNewParams{Root: t.TempDir(), Yolo: true})
+	if err != nil {
+		t.Fatalf("SessionNew: %v", err)
+	}
+
+	var turnDones atomic.Int32
+	sawError := make(chan struct{}, 1)
+	done := make(chan struct{}, 4)
+	cli.SubscribeSession(sess.SessionID, func(ev protocol.Event) {
+		switch ev.Type {
+		case protocol.EventError:
+			select {
+			case sawError <- struct{}{}:
+			default:
+			}
+		case protocol.EventTurnDone:
+			turnDones.Add(1)
+			done <- struct{}{}
+		}
+	})
+	if _, err := cli.SessionAttach(ctx, sess.SessionID, 0); err != nil {
+		t.Fatalf("SessionAttach: %v", err)
+	}
+
+	if _, err := cli.Prompt(ctx, sess.SessionID, []protocol.ContentBlock{{
+		Type: protocol.ContentText,
+		Text: "PROVIDER_REJECT please",
+	}}); err != nil {
+		t.Fatalf("Prompt: %v", err)
+	}
+	select {
+	case <-done:
+	case <-ctx.Done():
+		t.Fatal("turn_done never arrived after a provider error")
+	}
+	select {
+	case <-sawError:
+	default:
+		t.Fatal("expected an error event before turn_done")
+	}
+
+	// The session must accept the next turn, and the failed turn must not have
+	// produced a duplicate turn_done.
+	if _, err := cli.Prompt(ctx, sess.SessionID, []protocol.ContentBlock{{
+		Type: protocol.ContentText,
+		Text: "recovered",
+	}}); err != nil {
+		t.Fatalf("Prompt after failed turn: %v", err)
+	}
+	select {
+	case <-done:
+	case <-ctx.Done():
+		t.Fatal("second turn did not complete")
+	}
+	if got := turnDones.Load(); got != 2 {
+		t.Fatalf("turn_done count = %d, want 2 (one per turn)", got)
+	}
+}
+
+// TestProtocolV2ResumeLatestPicksMostRecentlyActive verifies session/resume
+// with ref "latest" on a root that has several live sessions returns the one
+// with the most recent activity, not an arbitrary map entry.
+func TestProtocolV2ResumeLatestPicksMostRecentlyActive(t *testing.T) {
+	sockPath, _ := setupConformanceDaemon(t, daemon.ServerOptions{CoalesceWindow: 5 * time.Millisecond})
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	cli := dialInitializedClient(t, ctx, sockPath, "resume-client")
+	repo := t.TempDir()
+	older, err := cli.SessionNew(ctx, protocol.SessionNewParams{Root: repo, Yolo: true})
+	if err != nil {
+		t.Fatalf("SessionNew(older): %v", err)
+	}
+	if _, err := cli.SessionNew(ctx, protocol.SessionNewParams{Root: repo, Yolo: true}); err != nil {
+		t.Fatalf("SessionNew(newer): %v", err)
+	}
+
+	done := make(chan struct{}, 1)
+	cli.SubscribeSession(older.SessionID, func(ev protocol.Event) {
+		if ev.Type == protocol.EventTurnDone {
+			done <- struct{}{}
+		}
+	})
+	if _, err := cli.SessionAttach(ctx, older.SessionID, 0); err != nil {
+		t.Fatalf("SessionAttach: %v", err)
+	}
+	if _, err := cli.Prompt(ctx, older.SessionID, []protocol.ContentBlock{{Type: protocol.ContentText, Text: "touch"}}); err != nil {
+		t.Fatalf("Prompt: %v", err)
+	}
+	select {
+	case <-done:
+	case <-ctx.Done():
+		t.Fatal("turn did not complete")
+	}
+
+	for i := range 5 {
+		got, err := cli.SessionResume(ctx, protocol.SessionResumeParams{Root: repo})
+		if err != nil {
+			t.Fatalf("SessionResume #%d: %v", i, err)
+		}
+		if got.SessionID != older.SessionID {
+			t.Fatalf("SessionResume #%d = %s, want most recently active %s", i, got.SessionID, older.SessionID)
+		}
+	}
+}
+
+// TestProtocolV2OpsListRequiresSession verifies ops/list rejects a missing
+// sessionId instead of returning an empty list that looks like "no operations".
+func TestProtocolV2OpsListRequiresSession(t *testing.T) {
+	sockPath, _ := setupConformanceDaemon(t, daemon.ServerOptions{})
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	cli := dialInitializedClient(t, ctx, sockPath, "ops-client")
+	_, err := cli.OpsList(ctx, "")
+	if !client.IsRPCErrorCode(err, protocol.ErrCodeUnknownSession) {
+		t.Fatalf("OpsList(\"\") err = %v, want code %d", err, protocol.ErrCodeUnknownSession)
 	}
 }

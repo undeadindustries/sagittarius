@@ -6,14 +6,14 @@ import (
 	"fmt"
 	"io/fs"
 	"net"
-	"os"
 	"runtime"
 )
 
+// peerCredSupported is false here: without a kernel peer-UID check the socket
+// would accept any local user, so Listen refuses to start.
+const peerCredSupported = false
+
 func peerUID(_ net.Conn) (int, error) {
-	if runtime.GOOS == "windows" {
-		return os.Geteuid(), nil
-	}
 	return -1, fmt.Errorf("peer credentials unsupported on %s", runtime.GOOS)
 }
 

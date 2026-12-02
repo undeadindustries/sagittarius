@@ -304,6 +304,7 @@ func (s *Server) onSettingsChanged(ev config.ChangeEvent) {
 	}
 	s.mu.Unlock()
 
+	target := rebuildTarget{scope: ev.Scope, version: ev.Version}
 	for _, ms := range sessions {
 		ms.emit(protocol.Event{
 			Type:        protocol.EventSettingsChanged,
@@ -311,6 +312,10 @@ func (s *Server) onSettingsChanged(ev config.ChangeEvent) {
 			Root:        ev.Root,
 			SettingsVer: ev.Version,
 		})
+		// Store notifications run synchronously on the writer's goroutine,
+		// which may be a slash operation holding this session's opMu, so the
+		// rebuild must not run inline.
+		go ms.rebuildForSettings(ms.ctx, target)
 	}
 }
 
@@ -691,12 +696,9 @@ func (s *Server) handleSessionResume(ctx context.Context, raw json.RawMessage) (
 		return existing.Handle(), nil
 	}
 	if strings.TrimSpace(in.Ref) == session.ResumeLatest && strings.TrimSpace(in.Root) != "" {
-		cleanRoot := filepath.Clean(in.Root)
-		for _, ms := range s.sessions {
-			if ms.eng.Root == cleanRoot {
-				s.mu.Unlock()
-				return ms.Handle(), nil
-			}
+		if latest := s.latestLiveSessionLocked(filepath.Clean(in.Root)); latest != nil {
+			s.mu.Unlock()
+			return latest.Handle(), nil
 		}
 	}
 	s.mu.Unlock()
@@ -714,6 +716,24 @@ func (s *Server) handleSessionResume(ctx context.Context, raw json.RawMessage) (
 		return nil, err
 	}
 	return ms.Handle(), nil
+}
+
+// latestLiveSessionLocked returns the most recently active live session on
+// root, or nil. Ties break on session ID so the choice never depends on map
+// iteration order. The caller must hold s.mu.
+func (s *Server) latestLiveSessionLocked(root string) *managedSession {
+	var best *managedSession
+	var bestAt int64
+	for _, ms := range s.sessions {
+		if ms.eng.Root != root {
+			continue
+		}
+		at := ms.lastActive.Load()
+		if best == nil || at > bestAt || (at == bestAt && ms.id > best.id) {
+			best, bestAt = ms, at
+		}
+	}
+	return best
 }
 
 type openManagedParams struct {
@@ -984,25 +1004,28 @@ func (s *Server) handleInteractionRespond(_ context.Context, raw json.RawMessage
 func (s *Server) handleOpsList(_ context.Context, raw json.RawMessage) (any, error) {
 	var in protocol.SessionIDParams
 	if len(raw) > 0 {
-		_ = json.Unmarshal(raw, &in)
+		if err := json.Unmarshal(raw, &in); err != nil {
+			return nil, &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: err.Error()}
+		}
+	}
+	// Operations depend on per-session state (mode, MCP servers, skills), so an
+	// empty list for a missing sessionId would be indistinguishable from "no
+	// operations"; lookupSession rejects it explicitly.
+	ms, err := s.lookupSession(in.SessionID)
+	if err != nil {
+		return nil, err
 	}
 	var ops []protocol.OperationDescriptor
-	if strings.TrimSpace(in.SessionID) != "" {
-		ms, err := s.lookupSession(in.SessionID)
-		if err != nil {
-			return nil, err
-		}
-		for _, op := range ms.app.SlashOperations() {
-			ops = append(ops, protocol.OperationDescriptor{
-				Op:          strings.Join(op.Path, " "),
-				Path:        op.Path,
-				Description: op.Description,
-				Args:        op.Args,
-				Interactive: op.Interactive,
-				MidTurn:     op.MidTurn,
-				Hidden:      op.Hidden,
-			})
-		}
+	for _, op := range ms.app.SlashOperations() {
+		ops = append(ops, protocol.OperationDescriptor{
+			Op:          strings.Join(op.Path, " "),
+			Path:        op.Path,
+			Description: op.Description,
+			Args:        op.Args,
+			Interactive: op.Interactive,
+			MidTurn:     op.MidTurn,
+			Hidden:      op.Hidden,
+		})
 	}
 	return protocol.OpsListResult{Operations: ops}, nil
 }
@@ -1181,7 +1204,7 @@ func (s *Server) handleSettingsSet(ctx context.Context, raw json.RawMessage) (an
 		}
 		return nil, err
 	}
-	s.rebuildMatchingSessions(ctx, scope, docs.WorkDir())
+	s.rebuildMatchingSessions(ctx, rebuildTarget{scope: scope, version: ver}, docs.WorkDir())
 	return protocol.SettingsWriteResult{Version: ver}, nil
 }
 
@@ -1207,21 +1230,25 @@ func (s *Server) handleSettingsClear(ctx context.Context, raw json.RawMessage) (
 		}
 		return nil, err
 	}
-	s.rebuildMatchingSessions(ctx, scope, docs.WorkDir())
+	s.rebuildMatchingSessions(ctx, rebuildTarget{scope: scope, version: ver}, docs.WorkDir())
 	return protocol.SettingsWriteResult{Version: ver}, nil
 }
 
-func (s *Server) rebuildMatchingSessions(ctx context.Context, scope config.SettingScope, root string) {
+// rebuildMatchingSessions rebuilds affected sessions before the settings RPC
+// replies, so a client that writes a setting and immediately prompts uses the
+// new configuration. The asynchronous store-change rebuild then sees the
+// version already applied and skips.
+func (s *Server) rebuildMatchingSessions(ctx context.Context, target rebuildTarget, root string) {
 	s.mu.Lock()
 	list := make([]*managedSession, 0, len(s.sessions))
 	for _, ms := range s.sessions {
-		if scope == config.ScopeGlobal || ms.eng.Root == root {
+		if target.scope == config.ScopeGlobal || ms.eng.Root == root {
 			list = append(list, ms)
 		}
 	}
 	s.mu.Unlock()
 
 	for _, ms := range list {
-		ms.Rebuild(ctx)
+		ms.rebuildForSettings(ctx, target)
 	}
 }

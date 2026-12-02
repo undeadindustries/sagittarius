@@ -10,6 +10,9 @@ import (
 	"syscall"
 )
 
+// peerCredSupported reports that SO_PEERCRED is available for VerifyPeerUID.
+const peerCredSupported = true
+
 func peerUID(conn net.Conn) (int, error) {
 	uc, ok := conn.(*net.UnixConn)
 	if !ok {

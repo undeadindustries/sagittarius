@@ -10,12 +10,15 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/undeadindustries/sagittarius/internal/client"
 	"github.com/undeadindustries/sagittarius/internal/daemon"
 	"github.com/undeadindustries/sagittarius/internal/protocol"
+	"github.com/undeadindustries/sagittarius/internal/ui"
 )
 
 func startMockLLM(t *testing.T) *httptest.Server {
@@ -41,12 +44,14 @@ func startMockLLM(t *testing.T) *httptest.Server {
 	return srv
 }
 
-func TestAttachedAppPromptSlashAndInMemoryCompletion(t *testing.T) {
+// startAttachTestDaemon serves an in-memory daemon whose only provider is the
+// mock LLM at llmURL, and returns an initialized client plus a new session.
+func startAttachTestDaemon(t *testing.T, ctx context.Context, llmURL string) (*client.Client, *protocol.SessionHandle) {
+	t.Helper()
 	home := t.TempDir()
 	t.Setenv("SAGITTARIUS_HOME", home)
 	t.Setenv("CLIENT_TEST_KEY", "test-key")
 
-	llm := startMockLLM(t)
 	sagDir := filepath.Join(home, ".sagittarius")
 	if err := os.MkdirAll(sagDir, 0o700); err != nil {
 		t.Fatal(err)
@@ -65,7 +70,7 @@ func TestAttachedAppPromptSlashAndInMemoryCompletion(t *testing.T) {
     }
   },
   "sagittarius": { "sessions": { "autoTitle": "off" } }
-}`, llm.URL+"/v1")
+}`, llmURL+"/v1")
 	if err := os.WriteFile(filepath.Join(sagDir, "settings.json"), []byte(settings), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -77,26 +82,29 @@ func TestAttachedAppPromptSlashAndInMemoryCompletion(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewServer: %v", err)
 	}
-	defer func() { _ = srv.Close() }()
-
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
+	t.Cleanup(func() { _ = srv.Close() })
 
 	c1, c2 := net.Pipe()
 	go srv.ServeStream(ctx, c1)
 	cli := client.New(c2)
 	go func() { _ = cli.Serve(ctx) }()
-	defer func() { _ = cli.Close() }()
+	t.Cleanup(func() { _ = cli.Close() })
 
 	if _, err := cli.Initialize(ctx, protocol.PeerInfo{Name: "test-tui", Version: "1"}); err != nil {
 		t.Fatalf("Initialize: %v", err)
 	}
-
-	repo := t.TempDir()
-	handle, err := cli.SessionNew(ctx, protocol.SessionNewParams{Root: repo, Yolo: true})
+	handle, err := cli.SessionNew(ctx, protocol.SessionNewParams{Root: t.TempDir(), Yolo: true})
 	if err != nil {
 		t.Fatalf("SessionNew: %v", err)
 	}
+	return cli, handle
+}
+
+func TestAttachedAppPromptSlashAndInMemoryCompletion(t *testing.T) {
+	llm := startMockLLM(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	cli, handle := startAttachTestDaemon(t, ctx, llm.URL)
 
 	app, _, err := client.AttachSession(ctx, cli, handle.SessionID, "tui-1", nil)
 	if err != nil {
@@ -134,5 +142,122 @@ func TestAttachedAppPromptSlashAndInMemoryCompletion(t *testing.T) {
 	}
 	if !strings.Contains(reply.String(), "attached reply ok") {
 		t.Fatalf("prompt output = %q, want attached reply ok", reply.String())
+	}
+}
+
+// blockingUI is a ui.UI whose render and status calls block until release is
+// closed, standing in for a stalled Bubble Tea program or a slow Google Chat
+// request.
+type blockingUI struct {
+	release chan struct{}
+	entered chan struct{}
+	once    sync.Once
+	renders atomic.Int64
+}
+
+func (b *blockingUI) wait() {
+	b.once.Do(func() { close(b.entered) })
+	<-b.release
+}
+
+func (b *blockingUI) Run(context.Context, ui.App) error { return ui.ErrNotRunning }
+func (b *blockingUI) RenderStream(ui.StreamEvent) error {
+	b.wait()
+	b.renders.Add(1)
+	return nil
+}
+func (b *blockingUI) SetStatus(ui.StatusBar) error { b.wait(); return nil }
+func (b *blockingUI) PromptInput() (string, error) { return "", ui.ErrNotRunning }
+func (b *blockingUI) ShowError(error) error        { return nil }
+
+// startChattyMockLLM streams chunks deltas per reply, alternating reasoning
+// and text so the daemon cannot coalesce them, so one turn produces more
+// notifications than the JSON-RPC notification queue holds.
+func startChattyMockLLM(t *testing.T, chunks int) *httptest.Server {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		for i := range chunks {
+			finish := any(nil)
+			if i == chunks-1 {
+				finish = "stop"
+			}
+			delta := map[string]any{"role": "assistant", "content": "x"}
+			if i%2 == 0 {
+				delta = map[string]any{"role": "assistant", "reasoning_content": "r"}
+			}
+			chunk, _ := json.Marshal(map[string]any{
+				"id":     "c-chatty",
+				"object": "chat.completion.chunk",
+				"choices": []map[string]any{{
+					"index":         0,
+					"delta":         delta,
+					"finish_reason": finish,
+				}},
+			})
+			_, _ = fmt.Fprintf(w, "data: %s\n\n", chunk)
+			// Trickle like a real model so the daemon's per-subscriber queue
+			// keeps draining and the backlog builds up on the client instead.
+			if f, ok := w.(http.Flusher); ok {
+				f.Flush()
+			}
+			time.Sleep(chattyChunkDelay)
+		}
+		_, _ = fmt.Fprint(w, "data: [DONE]\n\n")
+		if f, ok := w.(http.Flusher); ok {
+			f.Flush()
+		}
+	}))
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+const chattyChunkDelay = 200 * time.Microsecond
+
+// TestAttachedAppBlockedUIDoesNotStallCalls verifies that a target UI which
+// stops consuming events cannot wedge the client connection: other RPCs still
+// complete while thousands of events for another client's turn arrive.
+func TestAttachedAppBlockedUIDoesNotStallCalls(t *testing.T) {
+	const deltas = 3000
+	llm := startChattyMockLLM(t, deltas)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	cli, handle := startAttachTestDaemon(t, ctx, llm.URL)
+
+	blocked := &blockingUI{release: make(chan struct{}), entered: make(chan struct{})}
+	app, _, err := client.AttachSession(ctx, cli, handle.SessionID, "tui-blocked", blocked)
+	if err != nil {
+		t.Fatalf("AttachSession: %v", err)
+	}
+	defer app.Close()
+	defer close(blocked.release)
+
+	// A turn started by "another client" streams to the target UI, not to a
+	// turn channel owned by this app.
+	if _, err := cli.Prompt(ctx, handle.SessionID, []protocol.ContentBlock{{Type: protocol.ContentText, Text: "go"}}); err != nil {
+		t.Fatalf("Prompt: %v", err)
+	}
+	select {
+	case <-blocked.entered:
+	case <-ctx.Done():
+		t.Fatal("target UI never received an event")
+	}
+
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		callCtx, callCancel := context.WithTimeout(ctx, 2*time.Second)
+		snap, err := cli.SessionSnapshot(callCtx, handle.SessionID)
+		callCancel()
+		if err != nil {
+			t.Fatalf("SessionSnapshot while UI is blocked: %v", err)
+		}
+		if snap.ActiveTurn == "" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("turn did not finish while UI was blocked")
+		}
+		time.Sleep(20 * time.Millisecond)
 	}
 }

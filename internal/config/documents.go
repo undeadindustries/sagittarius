@@ -160,19 +160,28 @@ func (d *Documents) ProjectVersion() uint64 {
 	return d.projectStore.Version()
 }
 
-func (d *Documents) refreshFromStores() {
+// Refresh reloads this view from its backing stores and returns the store
+// versions it now reflects. Store subscribers run in no fixed order, so a
+// caller that rebuilds from Merged() after a change event calls Refresh first
+// to be sure it builds from (and records) the committed versions.
+func (d *Documents) Refresh() (globalVer, projectVer uint64) {
+	return d.refreshFromStores()
+}
+
+func (d *Documents) refreshFromStores() (globalVer, projectVer uint64) {
 	if d == nil {
-		return
+		return 0, 0
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if d.globalStore != nil {
-		d.Global, _ = d.globalStore.Snapshot()
+		d.Global, globalVer = d.globalStore.Snapshot()
 	}
 	if d.projectStore != nil {
-		d.Project, _ = d.projectStore.Snapshot()
+		d.Project, projectVer = d.projectStore.Snapshot()
 	}
 	d.merged = mergeSettings(d.Global, d.Project)
+	return globalVer, projectVer
 }
 
 // Save writes the specified scope's Settings to disk and reloads Merged.

@@ -7,10 +7,24 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"time"
 
 	"github.com/undeadindustries/sagittarius/internal/protocol"
 	"github.com/undeadindustries/sagittarius/internal/slash"
 	"github.com/undeadindustries/sagittarius/internal/ui"
+)
+
+const (
+	// deliveryQueueCap bounds events buffered for a slow consumer. Past it,
+	// non-terminal events are dropped and a resync is scheduled instead of
+	// growing memory without limit.
+	deliveryQueueCap = 8192
+	// turnStreamBuffer is the channel buffer handed to the TUI per turn.
+	turnStreamBuffer = 64
+	// backgroundRPCTimeout bounds resync and ops-refresh calls that run off
+	// any caller's context.
+	backgroundRPCTimeout = 10 * time.Second
 )
 
 // AttachedApp adapts a daemon-managed Protocol v2 session to ui.App,
@@ -23,13 +37,29 @@ type AttachedApp struct {
 	clientID  string
 	targetUI  ui.UI
 	unsub     func()
+	closeOnce sync.Once
 
 	mu          sync.Mutex
 	latestSeq   uint64
 	activeTurn  string
 	turnOut     chan ui.StreamEvent
+	openOuts    map[chan ui.StreamEvent]struct{}
 	cachedOps   []protocol.OperationDescriptor
 	statusCache ui.StatusBar
+
+	// Events reach the TUI through an ordered queue drained by one goroutine.
+	// onEvent runs on the JSON-RPC notification worker; blocking it on a slow
+	// consumer (a full turn channel, Bubble Tea's unbuffered Send, a Google Chat
+	// HTTP call) would stall the connection's read loop and every pending Call.
+	deliverMu   sync.Mutex
+	deliverQ    []func()
+	needResync  bool
+	deliverWake chan struct{}
+	deliverStop chan struct{}
+	deliverDone chan struct{}
+
+	opsRefreshing atomic.Bool
+	opsDirty      atomic.Bool
 }
 
 // AttachSession subscribes client to sessionID, prefetches slash operations
@@ -40,7 +70,10 @@ func AttachSession(ctx context.Context, c *Client, sessionID, clientID string, t
 	if err != nil {
 		return nil, nil, err
 	}
-	opsRes, _ := c.OpsList(ctx, sessionID)
+	opsRes, err := c.OpsList(ctx, sessionID)
+	if err != nil {
+		return nil, nil, fmt.Errorf("list session operations: %w", err)
+	}
 
 	app := &AttachedApp{
 		client:    c,
@@ -48,30 +81,173 @@ func AttachSession(ctx context.Context, c *Client, sessionID, clientID string, t
 		clientID:  clientID,
 		targetUI:  targetUI,
 		latestSeq: snap.LatestSeq,
+		openOuts:  make(map[chan ui.StreamEvent]struct{}),
 		statusCache: ui.StatusBar{
 			Mode:   snap.Session.Status.Mode,
 			Left:   snap.Session.Status.Left,
 			Right:  snap.Session.Status.Right,
 			Detail: snap.Session.Status.Detail,
 		},
+		cachedOps:   opsRes.Operations,
+		deliverWake: make(chan struct{}, 1),
+		deliverStop: make(chan struct{}),
+		deliverDone: make(chan struct{}),
 	}
-	if opsRes != nil {
-		app.cachedOps = opsRes.Operations
-	}
+	go app.runDelivery()
 
 	app.unsub = c.SubscribeSession(sessionID, app.onEvent)
 	if _, err := c.SessionAttach(ctx, sessionID, snap.LatestSeq); err != nil {
-		app.unsub()
+		app.Close()
 		return nil, nil, err
 	}
 	return app, snap, nil
 }
 
-// Close detaches the subscription from the client.
+// Close detaches the subscription, stops event delivery, and closes any turn
+// stream still open so a consumer ranging over it does not wait forever.
 func (a *AttachedApp) Close() {
-	if a.unsub != nil {
-		a.unsub()
+	a.closeOnce.Do(func() {
+		if a.unsub != nil {
+			a.unsub()
+		}
+		close(a.deliverStop)
+		<-a.deliverDone
+
+		a.mu.Lock()
+		outs := make([]chan ui.StreamEvent, 0, len(a.openOuts))
+		for out := range a.openOuts {
+			outs = append(outs, out)
+		}
+		clear(a.openOuts)
+		a.turnOut = nil
+		a.activeTurn = ""
+		a.mu.Unlock()
+		for _, out := range outs {
+			close(out)
+		}
+	})
+}
+
+// enqueue appends fn to the ordered delivery queue. When the queue is full,
+// non-terminal deliveries are dropped and a resync is scheduled; terminal ones
+// (turn end, session close) are always kept so turn streams still close.
+func (a *AttachedApp) enqueue(fn func(), mustKeep bool) {
+	a.deliverMu.Lock()
+	if len(a.deliverQ) >= deliveryQueueCap && !mustKeep {
+		a.needResync = true
+	} else {
+		a.deliverQ = append(a.deliverQ, fn)
 	}
+	a.deliverMu.Unlock()
+	select {
+	case a.deliverWake <- struct{}{}:
+	default:
+	}
+}
+
+func (a *AttachedApp) runDelivery() {
+	defer close(a.deliverDone)
+	for {
+		select {
+		case <-a.deliverStop:
+			return
+		case <-a.deliverWake:
+		}
+		for {
+			a.deliverMu.Lock()
+			if len(a.deliverQ) == 0 {
+				resync := a.needResync
+				a.needResync = false
+				a.deliverMu.Unlock()
+				if !resync {
+					break
+				}
+				a.resync()
+				continue
+			}
+			fn := a.deliverQ[0]
+			a.deliverQ[0] = nil
+			a.deliverQ = a.deliverQ[1:]
+			a.deliverMu.Unlock()
+
+			fn()
+			select {
+			case <-a.deliverStop:
+				return
+			default:
+			}
+		}
+	}
+}
+
+// deliver hands one event to the active turn stream, or to the target UI when
+// no turn from this client is streaming. It runs only on the delivery
+// goroutine.
+func (a *AttachedApp) deliver(out chan ui.StreamEvent, tUI ui.UI, ev ui.StreamEvent, terminal bool) {
+	if out != nil {
+		select {
+		case out <- ev:
+		case <-a.deliverStop:
+			return
+		}
+		if terminal {
+			a.closeOut(out)
+		}
+		return
+	}
+	if tUI != nil && !terminal {
+		_ = tUI.RenderStream(ev)
+	}
+}
+
+func (a *AttachedApp) closeOut(out chan ui.StreamEvent) {
+	a.mu.Lock()
+	_, open := a.openOuts[out]
+	delete(a.openOuts, out)
+	a.mu.Unlock()
+	if open {
+		close(out)
+	}
+}
+
+// refreshOpsAsync re-fetches the slash-operation list after events that can
+// change it (turn end, slash operations, settings changes) so completion stays
+// current for long-lived attachments. Overlapping triggers coalesce into one
+// extra fetch.
+func (a *AttachedApp) refreshOpsAsync() {
+	a.opsDirty.Store(true)
+	if !a.opsRefreshing.CompareAndSwap(false, true) {
+		return
+	}
+	go func() {
+		for {
+			for a.opsDirty.Swap(false) {
+				if !a.fetchOps() {
+					a.opsRefreshing.Store(false)
+					return
+				}
+			}
+			a.opsRefreshing.Store(false)
+			// A trigger that landed after the last Swap but before the Store
+			// lost its CAS; pick it up here.
+			if !a.opsDirty.Load() || !a.opsRefreshing.CompareAndSwap(false, true) {
+				return
+			}
+		}
+	}()
+}
+
+func (a *AttachedApp) fetchOps() bool {
+	ctx, cancel := context.WithTimeout(context.Background(), backgroundRPCTimeout)
+	defer cancel()
+	res, err := a.client.OpsList(ctx, a.sessionID)
+	if err != nil || res == nil {
+		return false
+	}
+	a.mu.Lock()
+	a.cachedOps = res.Operations
+	a.mu.Unlock()
+	return true
 }
 
 // Status returns the most recently observed status bar for seeding TUI startup.
@@ -148,21 +324,24 @@ func (a *AttachedApp) HandlePrompt(ctx context.Context, prompt ui.Prompt) (<-cha
 		return ch, nil
 	}
 
-	out := make(chan ui.StreamEvent, 64)
+	out := make(chan ui.StreamEvent, turnStreamBuffer)
 	a.mu.Lock()
 	if a.turnOut != nil {
 		a.mu.Unlock()
 		return nil, errors.New("a turn is already in progress")
 	}
 	a.turnOut = out
+	a.openOuts[out] = struct{}{}
 	a.mu.Unlock()
 
 	turnID, err := a.client.Prompt(ctx, a.sessionID, blocks)
 	if err != nil {
 		a.mu.Lock()
-		a.turnOut = nil
+		if a.turnOut == out {
+			a.turnOut = nil
+		}
 		a.mu.Unlock()
-		close(out)
+		a.enqueue(func() { a.closeOut(out) }, true)
 		return nil, err
 	}
 
@@ -187,6 +366,7 @@ func (a *AttachedApp) invokeSlash(ctx context.Context, line string) (<-chan ui.S
 	out := make(chan ui.StreamEvent, 16)
 	go func() {
 		defer close(out)
+		defer a.refreshOpsAsync()
 		raw := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(line), "/"))
 		fields := strings.Fields(raw)
 		if len(fields) == 0 {
@@ -273,66 +453,96 @@ func (a *AttachedApp) onEvent(ev protocol.Event) {
 			Detail: ev.Status.Detail,
 		}
 	}
-	if ev.Type == protocol.EventTurnDone || ev.Type == protocol.EventSessionClosed {
+	terminal := ev.Type == protocol.EventTurnDone || ev.Type == protocol.EventSessionClosed
+	if terminal {
 		a.turnOut = nil
 		a.activeTurn = ""
 	}
 	a.mu.Unlock()
 
-	if ev.Type == protocol.EventStatus && ev.Status != nil {
-		if tUI != nil {
-			_ = tUI.SetStatus(ui.StatusBar{
+	switch ev.Type {
+	case protocol.EventStatus:
+		if ev.Status != nil && tUI != nil {
+			st := ui.StatusBar{
 				Mode:   ev.Status.Mode,
 				Left:   ev.Status.Left,
 				Right:  ev.Status.Right,
 				Detail: ev.Status.Detail,
-			})
+			}
+			a.enqueue(func() { _ = tUI.SetStatus(st) }, false)
 		}
 		return
-	}
-
-	if ev.Type == protocol.EventResyncRequired {
-		go a.resync()
+	case protocol.EventResyncRequired:
+		a.deliverMu.Lock()
+		a.needResync = true
+		a.deliverMu.Unlock()
+		a.enqueue(func() {}, true)
 		return
+	case protocol.EventTurnDone, protocol.EventSettingsChanged:
+		a.refreshOpsAsync()
 	}
 
 	mapped, ok := a.toStreamEvent(ev)
 	if !ok {
 		return
 	}
-
-	if out != nil {
-		out <- mapped
-		if ev.Type == protocol.EventTurnDone || ev.Type == protocol.EventSessionClosed {
-			close(out)
-		}
-		return
-	}
-	if tUI != nil && ev.Type != protocol.EventTurnDone {
-		_ = tUI.RenderStream(mapped)
-	}
+	a.enqueue(func() { a.deliver(out, tUI, mapped, terminal) }, terminal)
 }
 
+// resync rebuilds this client's view after the daemon dropped its event
+// subscription (or local delivery overflowed): it re-attaches at the current
+// sequence, redraws the transcript, re-presents pending approvals and
+// questions, and ends this client's turn stream if that turn finished while
+// events were being dropped. It runs only on the delivery goroutine.
 func (a *AttachedApp) resync() {
-	snap, err := a.client.SessionSnapshot(context.Background(), a.sessionID)
+	ctx, cancel := context.WithTimeout(context.Background(), backgroundRPCTimeout)
+	defer cancel()
+	snap, err := a.client.SessionSnapshot(ctx, a.sessionID)
 	if err != nil {
 		return
 	}
-	_, _ = a.client.SessionAttach(context.Background(), a.sessionID, snap.LatestSeq)
-	if a.targetUI == nil {
+	if _, err := a.client.SessionAttach(ctx, a.sessionID, snap.LatestSeq); err != nil {
 		return
 	}
-	_ = a.targetUI.RenderStream(ui.StreamEvent{Type: ui.StreamClearScrollback})
-	for _, entry := range snap.Transcript {
-		role := ui.ScrollbackUser
-		if entry.Role == "assistant" {
-			role = ui.ScrollbackAssistant
+
+	a.mu.Lock()
+	if snap.LatestSeq > a.latestSeq {
+		a.latestSeq = snap.LatestSeq
+	}
+	out := a.turnOut
+	tUI := a.targetUI
+	turnEnded := out != nil && a.activeTurn != "" && snap.ActiveTurn != a.activeTurn
+	if turnEnded {
+		a.turnOut = nil
+		a.activeTurn = ""
+	}
+	a.mu.Unlock()
+
+	if tUI != nil {
+		_ = tUI.RenderStream(ui.StreamEvent{Type: ui.StreamClearScrollback})
+		for _, entry := range snap.Transcript {
+			role := ui.ScrollbackUser
+			if entry.Role == "assistant" {
+				role = ui.ScrollbackAssistant
+			}
+			_ = tUI.RenderStream(ui.StreamEvent{
+				Type:           ui.StreamScrollback,
+				ScrollbackRole: role,
+				Text:           entry.Text,
+			})
 		}
-		_ = a.targetUI.RenderStream(ui.StreamEvent{
-			Type:           ui.StreamScrollback,
-			ScrollbackRole: role,
-			Text:           entry.Text,
-		})
+	}
+
+	if turnEnded {
+		a.deliver(out, tUI, ui.StreamEvent{Type: ui.StreamDone}, true)
+		out = nil
+	}
+	for i := range snap.Pending {
+		pending := snap.Pending[i]
+		mapped, ok := a.toStreamEvent(protocol.Event{Type: protocol.EventInteractionRequest, Interaction: &pending})
+		if ok {
+			a.deliver(out, tUI, mapped, false)
+		}
 	}
 }
 

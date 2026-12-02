@@ -11,6 +11,10 @@ import (
 	"unsafe"
 )
 
+// peerCredSupported reports that LOCAL_PEERCRED is available for
+// VerifyPeerUID.
+const peerCredSupported = true
+
 const (
 	darwinSOLLocal      = 0
 	darwinLocalPeerCred = 0x001
