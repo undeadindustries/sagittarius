@@ -1,6 +1,7 @@
 package bubbletea
 
 import (
+	"path/filepath"
 	"regexp"
 	"strings"
 	"testing"
@@ -77,5 +78,21 @@ func TestWelcomeContextualHintsShownWhenSet(t *testing.T) {
 	}
 	if !strings.Contains(out, "/chat rename") {
 		t.Errorf("rename nudge missing when session is untitled:\n%s", out)
+	}
+}
+
+func TestWelcomeShortenMemoryPathUsesOptionsWorkDir(t *testing.T) {
+	processDir := t.TempDir()
+	projectDir := t.TempDir()
+	t.Chdir(processDir)
+
+	memPath := filepath.Join(projectDir, "AGENTS.md")
+	out := welcomeText(ui.Options{
+		Version:           "1.0",
+		WorkDir:           projectDir,
+		LoadedMemoryFiles: []string{memPath},
+	}, theme.Greyscale())
+	if !strings.Contains(out, "./AGENTS.md") {
+		t.Fatalf("welcome memory line did not shorten against Options.WorkDir:\n%s", out)
 	}
 }

@@ -475,16 +475,20 @@ func (m *Manager) appendIndexLocked(c change) {
 // root must be canonicalized the same way or relPath rejects every capture when
 // the working directory is reached through a symlink.
 func canonicalRoot(projectRoot string) (string, error) {
-	abs, err := filepath.Abs(projectRoot)
-	if err != nil {
-		return "", fmt.Errorf("snapshot: resolve project root: %w", err)
+	projectRoot = strings.TrimSpace(projectRoot)
+	if projectRoot == "" {
+		return "", fmt.Errorf("snapshot: project root is required")
 	}
-	real, err := filepath.EvalSymlinks(abs)
+	if !filepath.IsAbs(projectRoot) {
+		return "", fmt.Errorf("snapshot: project root %q must be an absolute path", projectRoot)
+	}
+	clean := filepath.Clean(projectRoot)
+	real, err := filepath.EvalSymlinks(clean)
 	if err != nil {
 		if !os.IsNotExist(err) {
 			return "", fmt.Errorf("snapshot: eval symlinks: %w", err)
 		}
-		real = abs
+		real = clean
 	}
 	return real, nil
 }

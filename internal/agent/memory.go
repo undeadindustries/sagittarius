@@ -66,18 +66,14 @@ func DiscoverMemoryFiles(startDir string) ([]string, error) {
 }
 
 func discoverMemoryFiles(startDir string) ([]memoryFile, error) {
-	if strings.TrimSpace(startDir) == "" {
-		var err error
-		startDir, err = os.Getwd()
-		if err != nil {
-			return nil, fmt.Errorf("discover system instruction: %w", err)
-		}
+	startDir = strings.TrimSpace(startDir)
+	if startDir == "" {
+		return nil, fmt.Errorf("discover system instruction: start directory is required")
 	}
-
-	startDir, err := filepath.Abs(startDir)
-	if err != nil {
-		return nil, fmt.Errorf("discover system instruction: %w", err)
+	if !filepath.IsAbs(startDir) {
+		return nil, fmt.Errorf("discover system instruction: start directory %q must be an absolute path", startDir)
 	}
+	startDir = filepath.Clean(startDir)
 
 	var files []memoryFile
 
@@ -204,12 +200,7 @@ func formatMemorySection(f memoryFile) string {
 }
 
 func samePath(a, b string) bool {
-	absA, errA := filepath.Abs(a)
-	absB, errB := filepath.Abs(b)
-	if errA != nil || errB != nil {
-		return filepath.Clean(a) == filepath.Clean(b)
-	}
-	return absA == absB
+	return sameMemoryFile(a, b)
 }
 
 // memoryLine is one bullet, optionally dated.

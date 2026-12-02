@@ -298,3 +298,30 @@ func TestSnapshotUndoFailurePreservesStack(t *testing.T) {
 		t.Fatalf("content = %q, want original after retry", string(data))
 	}
 }
+
+func TestNewManagerRejectsEmptyAndRelativeRoot(t *testing.T) {
+	t.Setenv("SAGITTARIUS_HOME", t.TempDir())
+
+	cases := []struct {
+		name        string
+		root        string
+		errContains string
+	}{
+		{name: "empty", root: "", errContains: "required"},
+		{name: "whitespace", root: "   ", errContains: "required"},
+		{name: "dot", root: ".", errContains: "absolute path"},
+		{name: "relative", root: "relative/project", errContains: "absolute path"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			mgr, err := NewManager(tc.root, "sess", Options{})
+			if err == nil {
+				t.Fatalf("NewManager(%q) = %v, want error containing %q", tc.root, mgr, tc.errContains)
+			}
+			if !strings.Contains(err.Error(), tc.errContains) {
+				t.Fatalf("NewManager(%q) error = %q, want substring %q", tc.root, err.Error(), tc.errContains)
+			}
+		})
+	}
+}

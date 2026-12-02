@@ -60,7 +60,10 @@ func newProjectRegistry() (*projectRegistry, error) {
 // shortID returns the slug for projectPath, generating and persisting one on
 // first use. The update is guarded by a lock file for cross-process safety.
 func (r *projectRegistry) shortID(projectPath string) (string, error) {
-	normalized := r.normalizePath(projectPath)
+	normalized, err := r.normalizePath(projectPath)
+	if err != nil {
+		return "", err
+	}
 	if err := os.MkdirAll(filepath.Dir(r.registryPath), 0o700); err != nil {
 		return "", fmt.Errorf("create registry dir: %w", err)
 	}
@@ -139,7 +142,8 @@ func (r *projectRegistry) verifySlugOwnership(slug, projectPath string) bool {
 			}
 			return false
 		}
-		if r.normalizePath(strings.TrimSpace(string(raw))) != projectPath {
+		ownerNorm, normErr := r.normalizePath(string(raw))
+		if normErr != nil || ownerNorm != projectPath {
 			return false
 		}
 	}
@@ -158,7 +162,8 @@ func (r *projectRegistry) findExistingSlugForPath(projectPath string) string {
 			if err != nil {
 				continue
 			}
-			if r.normalizePath(strings.TrimSpace(string(raw))) == projectPath {
+			ownerNorm, normErr := r.normalizePath(string(raw))
+			if normErr == nil && ownerNorm == projectPath {
 				if err := r.ensureOwnershipMarkers(entry.Name(), projectPath); err == nil {
 					return entry.Name()
 				}
@@ -203,7 +208,8 @@ func (r *projectRegistry) diskCollision(slug, projectPath string) bool {
 		if err != nil {
 			continue
 		}
-		if r.normalizePath(strings.TrimSpace(string(raw))) != projectPath {
+		ownerNorm, normErr := r.normalizePath(string(raw))
+		if normErr != nil || ownerNorm != projectPath {
 			return true
 		}
 	}
@@ -219,7 +225,8 @@ func (r *projectRegistry) ensureOwnershipMarkers(slug, projectPath string) error
 		marker := filepath.Join(slugDir, projectRootFile)
 		raw, err := os.ReadFile(marker)
 		if err == nil {
-			if r.normalizePath(strings.TrimSpace(string(raw))) == projectPath {
+			ownerNorm, normErr := r.normalizePath(string(raw))
+			if normErr == nil && ownerNorm == projectPath {
 				continue
 			}
 			return &collisionError{slug: slug, owner: strings.TrimSpace(string(raw))}
@@ -234,15 +241,19 @@ func (r *projectRegistry) ensureOwnershipMarkers(slug, projectPath string) error
 	return nil
 }
 
-func (r *projectRegistry) normalizePath(p string) string {
-	abs, err := filepath.Abs(p)
-	if err != nil {
-		abs = filepath.Clean(p)
+func (r *projectRegistry) normalizePath(p string) (string, error) {
+	p = strings.TrimSpace(p)
+	if p == "" {
+		return "", fmt.Errorf("project registry: project path is required")
 	}
+	if !filepath.IsAbs(p) {
+		return "", fmt.Errorf("project registry: project path %q must be an absolute path", p)
+	}
+	clean := filepath.Clean(p)
 	if runtime.GOOS == "windows" {
-		abs = strings.ToLower(abs)
+		clean = strings.ToLower(clean)
 	}
-	return abs
+	return clean, nil
 }
 
 func (r *projectRegistry) slugify(text string) string {

@@ -978,6 +978,7 @@ func runInteractive(screenReader bool, debug bool, opts runnerOptions) int {
 		ToolkitChecklistDismissed: uiCfg.ToolkitChecklistDismissed,
 		ShowThinking:              uiCfg.ShowThinking,
 		NeedsOnboarding:           needsOnboarding,
+		WorkDir:                   runner.WorkDir(),
 		LoadedMemoryFiles:         runner.LoadedMemoryFiles(),
 		ResumeHint:                resumeHint,
 		RenameNudge:               renameNudge,
@@ -1133,7 +1134,10 @@ func buildRunner(ctx context.Context, opts runnerOptions) (*agent.Runner, *confi
 	interactive := opts.interactive
 	resume := opts.resume
 
-	wd, _ := os.Getwd() // empty on failure — LoadDocuments degrades gracefully
+	wd, err := os.Getwd()
+	if err != nil {
+		return nil, nil, nil, "", "", fmt.Errorf("resolve working directory: %w", err)
+	}
 	docs, err := config.LoadDocuments(wd)
 	if err != nil {
 		return nil, nil, nil, "", "", err
@@ -1228,6 +1232,7 @@ func buildRunner(ctx context.Context, opts runnerOptions) (*agent.Runner, *confi
 	skillsEnabled := config.SkillsEnabled(settings, nil)
 	runtime, err := agent.NewRuntime(ctx, agent.RuntimeConfig{
 		Settings:                 settings,
+		WorkDir:                  wd,
 		ClientName:               "sagittarius",
 		ClientVersion:            version.String(),
 		Trusted:                  true,
@@ -1380,6 +1385,7 @@ func buildRunner(ctx context.Context, opts runnerOptions) (*agent.Runner, *confi
 		Runtime:              runtime,
 		Generator:            gen,
 		Model:                model,
+		WorkDir:              wd,
 		Interactive:          interactive,
 		ApprovalMode:         opts.approvalMode,
 		SessionRecorder:      sessRecorder,

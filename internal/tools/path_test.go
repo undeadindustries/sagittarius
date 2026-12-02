@@ -118,3 +118,28 @@ func TestResolvePathSymlinks(t *testing.T) {
 		})
 	}
 }
+
+func TestNewWorkspaceRejectsEmptyAndRelativeInput(t *testing.T) {
+	cases := []struct {
+		name        string
+		input       string
+		errContains string
+	}{
+		{name: "empty", input: "", errContains: "required"},
+		{name: "whitespace", input: "   ", errContains: "required"},
+		{name: "dot", input: ".", errContains: "absolute path"},
+		{name: "relative", input: "repo/sub", errContains: "absolute path"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ws, err := NewWorkspace(tc.input)
+			if err == nil {
+				t.Fatalf("NewWorkspace(%q) = %v, want error containing %q", tc.input, ws, tc.errContains)
+			}
+			if !strings.Contains(err.Error(), tc.errContains) {
+				t.Fatalf("NewWorkspace(%q) error = %q, want substring %q", tc.input, err.Error(), tc.errContains)
+			}
+		})
+	}
+}

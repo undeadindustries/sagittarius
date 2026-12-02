@@ -468,10 +468,6 @@ func TestAGENTSMDInjection(t *testing.T) {
 		t.Fatalf("WriteFile: %v", err)
 	}
 
-	prevGetWorkDir := getWorkDir
-	getWorkDir = func() (string, error) { return projectDir, nil }
-	t.Cleanup(func() { getWorkDir = prevGetWorkDir })
-
 	gen := &fakeGenerator{
 		batches: [][]provider.StreamResponse{{{Done: true}}},
 	}

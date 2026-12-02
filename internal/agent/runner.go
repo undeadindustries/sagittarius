@@ -518,13 +518,9 @@ func NewRunner(cfg RunnerConfig) (*Runner, error) {
 		return nil, fmt.Errorf("agent runner: model is required")
 	}
 
-	workDir := cfg.WorkDir
-	if strings.TrimSpace(workDir) == "" {
-		var err error
-		workDir, err = defaultWorkDir()
-		if err != nil {
-			return nil, err
-		}
+	workDir := strings.TrimSpace(cfg.WorkDir)
+	if workDir == "" {
+		return nil, fmt.Errorf("agent runner: work directory is required")
 	}
 
 	memory, err := DiscoverSystemInstruction(workDir)
@@ -3734,17 +3730,6 @@ func (r *Runner) storeLastRequest(req *provider.GenerateRequest) {
 	r.lastRequest = req
 	r.lastRequestMu.Unlock()
 }
-
-func defaultWorkDir() (string, error) {
-	wd, err := getWorkDir()
-	if err != nil {
-		return "", fmt.Errorf("resolve work dir: %w", err)
-	}
-	return wd, nil
-}
-
-// getWorkDir is overridden in tests.
-var getWorkDir = os.Getwd
 
 func (r *Runner) agentKind() string {
 	if r.sessionRecorder != nil {

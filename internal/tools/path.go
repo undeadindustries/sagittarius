@@ -30,21 +30,23 @@ type Workspace struct {
 }
 
 // NewWorkspace resolves and validates workDir as the trusted workspace root.
+// workDir must be a non-empty absolute path so resolution never depends on the
+// process working directory.
 func NewWorkspace(workDir string) (*Workspace, error) {
 	workDir = strings.TrimSpace(workDir)
 	if workDir == "" {
 		return nil, fmt.Errorf("workspace: work directory is required")
 	}
-	abs, err := filepath.Abs(workDir)
-	if err != nil {
-		return nil, fmt.Errorf("workspace: resolve path: %w", err)
+	if !filepath.IsAbs(workDir) {
+		return nil, fmt.Errorf("workspace: work directory %q must be an absolute path", workDir)
 	}
-	real, err := filepath.EvalSymlinks(abs)
+	clean := filepath.Clean(workDir)
+	real, err := filepath.EvalSymlinks(clean)
 	if err != nil {
 		if !os.IsNotExist(err) {
 			return nil, fmt.Errorf("workspace: eval symlinks: %w", err)
 		}
-		real = abs
+		real = clean
 	}
 	info, err := os.Stat(real)
 	if err != nil {

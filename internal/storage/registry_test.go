@@ -3,6 +3,7 @@ package storage
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -101,5 +102,40 @@ func TestProjectSlugCollisionGetsSuffix(t *testing.T) {
 	}
 	if slugA != "shared" || slugB != "shared-1" {
 		t.Fatalf("slugs = %q, %q; want shared, shared-1", slugA, slugB)
+	}
+}
+
+func TestProjectSlugRejectsEmptyAndRelativeInput(t *testing.T) {
+	t.Setenv("SAGITTARIUS_HOME", t.TempDir())
+	reg, err := newProjectRegistry()
+	if err != nil {
+		t.Fatalf("newProjectRegistry: %v", err)
+	}
+
+	cases := []struct {
+		name        string
+		path        string
+		errContains string
+	}{
+		{name: "empty", path: "", errContains: "required"},
+		{name: "whitespace", path: "   ", errContains: "required"},
+		{name: "dot", path: ".", errContains: "absolute path"},
+		{name: "relative", path: "work/repo", errContains: "absolute path"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got, err := reg.normalizePath(tc.path); err == nil {
+				t.Fatalf("normalizePath(%q) = %q, want error containing %q", tc.path, got, tc.errContains)
+			} else if !strings.Contains(err.Error(), tc.errContains) {
+				t.Fatalf("normalizePath(%q) error = %q, want substring %q", tc.path, err.Error(), tc.errContains)
+			}
+
+			if slug, err := ProjectSlug(tc.path); err == nil {
+				t.Fatalf("ProjectSlug(%q) = %q, want error containing %q", tc.path, slug, tc.errContains)
+			} else if !strings.Contains(err.Error(), tc.errContains) {
+				t.Fatalf("ProjectSlug(%q) error = %q, want substring %q", tc.path, err.Error(), tc.errContains)
+			}
+		})
 	}
 }

@@ -3,6 +3,7 @@
 package archtest
 
 import (
+	"go/ast"
 	"go/parser"
 	"go/token"
 	"io/fs"
@@ -135,6 +136,80 @@ func TestGoogleChatLeafBoundary(t *testing.T) {
 	})
 	if err != nil {
 		t.Fatalf("walk internal/googlechat: %v", err)
+	}
+}
+
+// TestNoGetwdBelowCmd enforces that non-test production files outside cmd/
+// never reference os.Getwd (either called directly or stored as a function
+// value). Multi-project hosts pass explicit workspace roots instead.
+func TestNoGetwdBelowCmd(t *testing.T) {
+	root := moduleRoot(t)
+	fset := token.NewFileSet()
+
+	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() {
+			switch d.Name() {
+			case ".git", "vendor", "testdata", "node_modules":
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if !strings.HasSuffix(path, ".go") || strings.HasSuffix(path, "_test.go") {
+			return nil
+		}
+		rel, err := filepath.Rel(root, path)
+		if err != nil {
+			return err
+		}
+		rel = filepath.ToSlash(rel)
+		if strings.HasPrefix(rel, "cmd/") || strings.HasPrefix(rel, "tests/") {
+			return nil
+		}
+
+		f, err := parser.ParseFile(fset, path, nil, 0)
+		if err != nil {
+			t.Errorf("parse %s: %v", rel, err)
+			return nil
+		}
+
+		osAliases := map[string]bool{}
+		for _, imp := range f.Imports {
+			if strings.Trim(imp.Path.Value, `"`) != "os" {
+				continue
+			}
+			switch {
+			case imp.Name == nil:
+				osAliases["os"] = true
+			case imp.Name.Name == ".":
+				t.Errorf("dot import of \"os\" is forbidden in %s", rel)
+			case imp.Name.Name != "_":
+				osAliases[imp.Name.Name] = true
+			}
+		}
+		if len(osAliases) == 0 {
+			return nil
+		}
+
+		ast.Inspect(f, func(n ast.Node) bool {
+			sel, ok := n.(*ast.SelectorExpr)
+			if !ok || sel.Sel == nil || sel.Sel.Name != "Getwd" {
+				return true
+			}
+			ident, ok := sel.X.(*ast.Ident)
+			if !ok || !osAliases[ident.Name] {
+				return true
+			}
+			pos := fset.Position(sel.Pos())
+			t.Errorf("forbidden %s.Getwd reference at %s:%d: pass an explicit workspace root instead", ident.Name, rel, pos.Line)
+			return true
+		})
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("walk module: %v", err)
 	}
 }
 

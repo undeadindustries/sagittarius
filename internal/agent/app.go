@@ -1237,19 +1237,16 @@ func (h *appHooks) ListSessions() ([]session.SessionInfo, error) {
 }
 
 // projectRoot is the workspace the session list and switcher read from. It is
-// the runner's workdir, not the process cwd, so the list and ResumeSession can
-// never disagree about which project's sessions they are looking at.
+// projectRoot resolves the session's workspace directory from the runner. It
+// never falls back to the process cwd so multi-project hosts cannot mix up
+// projects across sessions.
 func (h *appHooks) projectRoot() (string, error) {
 	if h.app != nil && h.app.runner != nil {
-		if wd := h.app.runner.WorkDir(); strings.TrimSpace(wd) != "" {
+		if wd := strings.TrimSpace(h.app.runner.WorkDir()); wd != "" {
 			return wd, nil
 		}
 	}
-	wd, err := os.Getwd()
-	if err != nil {
-		return "", fmt.Errorf("resolve working directory: %w", err)
-	}
-	return wd, nil
+	return "", fmt.Errorf("no workspace available")
 }
 
 // currentSessionID is the id the runner is recording to right now. The startup
@@ -1325,13 +1322,13 @@ func (h *appHooks) WriteRequestDebug() (string, error) {
 	if h.app == nil || h.app.runner == nil {
 		return "", fmt.Errorf("runner not available")
 	}
-	data, err := h.app.runner.DebugRequest()
+	wd, err := h.projectRoot()
 	if err != nil {
 		return "", err
 	}
-	wd, err := os.Getwd()
+	data, err := h.app.runner.DebugRequest()
 	if err != nil {
-		return "", fmt.Errorf("resolve working directory: %w", err)
+		return "", err
 	}
 	name := fmt.Sprintf("sagittarius-request-%s.json", time.Now().Format("20060102-150405"))
 	path := filepath.Join(wd, name)
@@ -1700,11 +1697,11 @@ func (h *appHooks) WorkDir() string {
 }
 
 // checkpointsDir resolves the per-project checkpoints directory
-// (~/.sagittarius/tmp/<slug>/chats/checkpoints).
+// (~/.sagittarius/tmp/<slug>/chats/checkpoints) from the runner's workspace.
 func (h *appHooks) checkpointsDir() (string, error) {
-	wd, err := os.Getwd()
+	wd, err := h.projectRoot()
 	if err != nil {
-		return "", fmt.Errorf("resolve working directory: %w", err)
+		return "", err
 	}
 	dir, err := session.ChatsDir(wd)
 	if err != nil {

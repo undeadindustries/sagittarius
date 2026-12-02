@@ -3,7 +3,7 @@ package agent
 import (
 	"context"
 	"fmt"
-	"os"
+	"strings"
 
 	"github.com/undeadindustries/sagittarius/internal/agents"
 	"github.com/undeadindustries/sagittarius/internal/bgproc"
@@ -75,14 +75,11 @@ type RuntimeConfig struct {
 }
 
 // NewRuntime constructs and performs an initial tool catalog reload.
+// cfg.WorkDir is required and must be an absolute workspace path.
 func NewRuntime(ctx context.Context, cfg RuntimeConfig) (*Runtime, error) {
-	workDir := cfg.WorkDir
+	workDir := strings.TrimSpace(cfg.WorkDir)
 	if workDir == "" {
-		var err error
-		workDir, err = os.Getwd()
-		if err != nil {
-			return nil, fmt.Errorf("runtime workdir: %w", err)
-		}
+		return nil, fmt.Errorf("runtime workdir: work directory is required")
 	}
 	ws, err := tools.NewWorkspace(workDir)
 	if err != nil {

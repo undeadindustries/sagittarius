@@ -45,6 +45,9 @@ type Options struct {
 	// NeedsOnboarding opens the first-run provider setup overlay before the
 	// first chat turn when no provider or API key is configured.
 	NeedsOnboarding bool
+	// WorkDir is the session's workspace root directory, used to render loaded
+	// memory paths relative to the workspace without reading the process cwd.
+	WorkDir string
 	// LoadedMemoryFiles are the AGENTS.md paths that contributed to the system
 	// instruction; shown on the welcome banner so the user knows what context
 	// was loaded. Empty omits the line.

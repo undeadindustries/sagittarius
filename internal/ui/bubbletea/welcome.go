@@ -76,7 +76,7 @@ func renderLoadedMemory(opts ui.Options, th theme.Theme) string {
 	}
 	shortened := make([]string, 0, len(opts.LoadedMemoryFiles))
 	for _, p := range opts.LoadedMemoryFiles {
-		shortened = append(shortened, shortenMemoryPath(p))
+		shortened = append(shortened, shortenMemoryPath(p, opts.WorkDir))
 	}
 	noun := "file"
 	if len(shortened) != 1 {
@@ -87,12 +87,15 @@ func renderLoadedMemory(opts ui.Options, th theme.Theme) string {
 	return th.Secondary.Render(line)
 }
 
-// shortenMemoryPath renders an absolute memory path compactly: paths under the
-// current directory become "./…" and paths under the home directory become
-// "~/…"; otherwise the absolute path is returned unchanged.
-func shortenMemoryPath(p string) string {
-	if cwd, err := os.Getwd(); err == nil {
-		if rel, err := filepath.Rel(cwd, p); err == nil && !strings.HasPrefix(rel, "..") {
+// shortenMemoryPath renders an absolute memory path compactly: paths under
+// workDir become "./…" and paths under the home directory become "~/…";
+// otherwise the absolute path is returned unchanged.
+func shortenMemoryPath(p, workDir string) string {
+	if cwd := strings.TrimSpace(workDir); cwd != "" {
+		if rel, err := filepath.Rel(cwd, p); err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			if rel == "." {
+				return "."
+			}
 			return "./" + rel
 		}
 	}
