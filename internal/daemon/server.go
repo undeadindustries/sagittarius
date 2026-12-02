@@ -1222,8 +1222,6 @@ func (s *Server) rebuildMatchingSessions(ctx context.Context, scope config.Setti
 	s.mu.Unlock()
 
 	for _, ms := range list {
-		if !ms.HasActiveTurn() {
-			_, _, _ = ms.app.RebuildRunner(ctx)
-		}
+		ms.Rebuild(ctx)
 	}
 }

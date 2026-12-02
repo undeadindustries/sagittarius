@@ -56,6 +56,7 @@ func dialInMemoryServer(t *testing.T, ctx context.Context, srv *daemon.Server) *
 func TestRefcountedProjectLSPPoolAndVersionSkewRestart(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("SAGITTARIUS_HOME", home)
+	t.Setenv("SAGITTARIUS_FORCE_FILE_STORAGE", "true")
 	t.Setenv("DAEMON_TEST_KEY", "test-secret")
 	seedDaemonSettings(t, home)
 

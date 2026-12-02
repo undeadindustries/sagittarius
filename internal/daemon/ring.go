@@ -180,7 +180,7 @@ func (s *subscriber) Enqueue(ev protocol.Event) (stalledNow bool) {
 		s.signalWakeLocked()
 		s.mu.Unlock()
 		if s.onStalled != nil {
-			s.onStalled(s.id)
+			go s.onStalled(s.id)
 		}
 		return true
 	}
@@ -189,6 +189,18 @@ func (s *subscriber) Enqueue(ev protocol.Event) (stalledNow bool) {
 	s.signalWakeLocked()
 	s.mu.Unlock()
 	return false
+}
+
+func (s *subscriber) SeedReplay(events []protocol.Event) {
+	if len(events) == 0 {
+		return
+	}
+	s.mu.Lock()
+	if !s.closed && !s.stalled {
+		s.queue = append(s.queue, events...)
+		s.signalWakeLocked()
+	}
+	s.mu.Unlock()
 }
 
 func (s *subscriber) signalWakeLocked() {

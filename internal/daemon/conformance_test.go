@@ -1,0 +1,656 @@
+package daemon_test
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"fmt"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"golang.org/x/sync/errgroup"
+
+	"github.com/undeadindustries/sagittarius/internal/client"
+	"github.com/undeadindustries/sagittarius/internal/daemon"
+	"github.com/undeadindustries/sagittarius/internal/protocol"
+)
+
+func startConformanceMockLLM(t *testing.T) *httptest.Server {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Messages []struct {
+				Role    string          `json:"role"`
+				Content json.RawMessage `json:"content"`
+			} `json:"messages"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+
+		sawTool := false
+		lastUser := ""
+		for i := len(body.Messages) - 1; i >= 0; i-- {
+			if body.Messages[i].Role == "user" {
+				lastUser = string(body.Messages[i].Content)
+				for j := i + 1; j < len(body.Messages); j++ {
+					if body.Messages[j].Role == "tool" {
+						sawTool = true
+					}
+				}
+				break
+			}
+		}
+
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+
+		emit := func(chunk map[string]any) {
+			b, _ := json.Marshal(chunk)
+			_, _ = fmt.Fprintf(w, "data: %s\n\n", b)
+		}
+
+		switch {
+		case !sawTool && strings.Contains(lastUser, "WRITE_FILE:"):
+			target := "out.txt"
+			if idx := strings.Index(lastUser, "WRITE_FILE:"); idx >= 0 {
+				fields := strings.Fields(lastUser[idx+len("WRITE_FILE:"):])
+				if len(fields) > 0 {
+					target = strings.Trim(fields[0], `"`)
+				}
+			}
+			args, _ := json.Marshal(map[string]string{
+				"file_path": target,
+				"content":   "approved-payload\n",
+			})
+			emit(map[string]any{
+				"id":     "m-tool",
+				"object": "chat.completion.chunk",
+				"choices": []map[string]any{{
+					"index": 0,
+					"delta": map[string]any{
+						"role": "assistant",
+						"tool_calls": []map[string]any{{
+							"index": 0,
+							"id":    "call_write_1",
+							"type":  "function",
+							"function": map[string]any{
+								"name":      "write_file",
+								"arguments": string(args),
+							},
+						}},
+					},
+					"finish_reason": "tool_calls",
+				}},
+			})
+		default:
+			emit(map[string]any{
+				"id":     "m-text",
+				"object": "chat.completion.chunk",
+				"choices": []map[string]any{{
+					"index":         0,
+					"delta":         map[string]any{"role": "assistant", "content": "healthy reply for " + lastUser},
+					"finish_reason": "stop",
+				}},
+			})
+		}
+		_, _ = fmt.Fprint(w, "data: [DONE]\n\n")
+		if f, ok := w.(http.Flusher); ok {
+			f.Flush()
+		}
+	}))
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+func setupConformanceDaemon(t *testing.T, opts daemon.ServerOptions) (string, *daemon.Server) {
+	t.Helper()
+	home := t.TempDir()
+	t.Setenv("SAGITTARIUS_HOME", home)
+	t.Setenv("SAGITTARIUS_FORCE_FILE_STORAGE", "true")
+	t.Setenv("CONF_API_KEY", "test-conf-key")
+
+	llm := startConformanceMockLLM(t)
+	sagDir := filepath.Join(home, ".sagittarius")
+	if err := os.MkdirAll(sagDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	settings := fmt.Sprintf(`{
+  "providers": {
+    "active": "mock",
+    "custom": {
+      "mock": {
+        "displayName": "Mock",
+        "baseUrl": %q,
+        "apiKeyEnvVar": "CONF_API_KEY",
+        "wireFormat": "openai-chat",
+        "defaultModel": "conf-model"
+      }
+    }
+  },
+  "sagittarius": {
+    "sessions": { "autoTitle": "off" },
+    "verify": { "autoCheckAfterWrite": false }
+  }
+}`, llm.URL+"/v1")
+	if err := os.WriteFile(filepath.Join(sagDir, "settings.json"), []byte(settings), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	sockDir, err := os.MkdirTemp("", "sag-conf-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+	sockPath := filepath.Join(sockDir, "daemon.sock")
+
+	opts.SocketPath = sockPath
+	opts.SkipLoginShellEnv = true
+	srv, err := daemon.NewServer(opts)
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	ln, err := daemon.Listen(sockPath)
+	if err != nil {
+		t.Fatalf("Listen: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_ = srv.ServeListener(ctx, ln)
+	}()
+	t.Cleanup(func() {
+		cancel()
+		_ = srv.Close()
+		<-done
+	})
+	return sockPath, srv
+}
+
+func dialInitializedClient(t *testing.T, ctx context.Context, sockPath, name string) *client.Client {
+	t.Helper()
+	cli, err := client.Dial(ctx, sockPath)
+	if err != nil {
+		t.Fatalf("Dial(%s): %v", name, err)
+	}
+	t.Cleanup(func() { _ = cli.Close() })
+	if _, err := cli.Initialize(ctx, protocol.PeerInfo{Name: name, Version: "2.0-test"}); err != nil {
+		t.Fatalf("Initialize(%s): %v", name, err)
+	}
+	return cli
+}
+
+// TestProtocolV2MultiClientApprovalFirstWinsAndTimeoutDenies verifies two
+// clients attached to one session both receive interaction_request, the first
+// responder wins while the second gets already_resolved (-32007), both receive
+// interaction_resolved, and an unanswered request denies on timeout.
+func TestProtocolV2MultiClientApprovalFirstWinsAndTimeoutDenies(t *testing.T) {
+	sockPath, _ := setupConformanceDaemon(t, daemon.ServerOptions{
+		ConfirmTimeout: 250 * time.Millisecond,
+		CoalesceWindow: 5 * time.Millisecond,
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	cliA := dialInitializedClient(t, ctx, sockPath, "gui-client")
+	cliB := dialInitializedClient(t, ctx, sockPath, "tui-client")
+
+	repo := t.TempDir()
+	sess, err := cliA.SessionNew(ctx, protocol.SessionNewParams{Root: repo, Approval: "default"})
+	if err != nil {
+		t.Fatalf("SessionNew: %v", err)
+	}
+
+	reqA := make(chan protocol.InteractionPayload, 4)
+	resA := make(chan protocol.Event, 4)
+	doneA := make(chan struct{}, 4)
+	cliA.SubscribeSession(sess.SessionID, func(ev protocol.Event) {
+		switch ev.Type {
+		case protocol.EventInteractionRequest:
+			if ev.Interaction != nil {
+				reqA <- *ev.Interaction
+			}
+		case protocol.EventInteractionResolved:
+			resA <- ev
+		case protocol.EventTurnDone:
+			doneA <- struct{}{}
+		}
+	})
+
+	reqB := make(chan protocol.InteractionPayload, 4)
+	resB := make(chan protocol.Event, 4)
+	cliB.SubscribeSession(sess.SessionID, func(ev protocol.Event) {
+		switch ev.Type {
+		case protocol.EventInteractionRequest:
+			if ev.Interaction != nil {
+				reqB <- *ev.Interaction
+			}
+		case protocol.EventInteractionResolved:
+			resB <- ev
+		}
+	})
+
+	if _, err := cliA.SessionAttach(ctx, sess.SessionID, 0); err != nil {
+		t.Fatalf("SessionAttach A: %v", err)
+	}
+	if _, err := cliB.SessionAttach(ctx, sess.SessionID, 0); err != nil {
+		t.Fatalf("SessionAttach B: %v", err)
+	}
+
+	// Turn 1: client A approves first; client B's competing response gets -32007.
+	if _, err := cliA.Prompt(ctx, sess.SessionID, []protocol.ContentBlock{{
+		Type: protocol.ContentText,
+		Text: "WRITE_FILE: approved.txt",
+	}}); err != nil {
+		t.Fatalf("Prompt 1: %v", err)
+	}
+
+	var ia, ib protocol.InteractionPayload
+	select {
+	case ia = <-reqA:
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for interaction_request on client A")
+	}
+	select {
+	case ib = <-reqB:
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for interaction_request on client B")
+	}
+	if ia.InteractionID != ib.InteractionID {
+		t.Fatalf("mismatched interaction IDs: %q vs %q", ia.InteractionID, ib.InteractionID)
+	}
+
+	if err := cliA.RespondInteraction(ctx, protocol.InteractionRespondParams{
+		SessionID:     sess.SessionID,
+		InteractionID: ia.InteractionID,
+		Decision:      protocol.DecisionOnce,
+		ClientID:      "gui-client",
+	}); err != nil {
+		t.Fatalf("first RespondInteraction failed: %v", err)
+	}
+
+	err = cliB.RespondInteraction(ctx, protocol.InteractionRespondParams{
+		SessionID:     sess.SessionID,
+		InteractionID: ib.InteractionID,
+		Decision:      protocol.DecisionDeny,
+		ClientID:      "tui-client",
+	})
+	if !client.IsRPCErrorCode(err, protocol.ErrCodeAlreadyResolved) {
+		t.Fatalf("second RespondInteraction err = %v, want code %d (already_resolved)", err, protocol.ErrCodeAlreadyResolved)
+	}
+
+	for name, ch := range map[string]<-chan protocol.Event{"A": resA, "B": resB} {
+		select {
+		case resolved := <-ch:
+			if resolved.Decision != protocol.DecisionOnce || resolved.AnsweredBy != "gui-client" {
+				t.Fatalf("client %s interaction_resolved = %+v", name, resolved)
+			}
+		case <-ctx.Done():
+			t.Fatalf("timed out waiting for interaction_resolved on client %s", name)
+		}
+	}
+
+	select {
+	case <-doneA:
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for turn 1 completion")
+	}
+	if _, err := os.Stat(filepath.Join(repo, "approved.txt")); err != nil {
+		t.Fatalf("approved.txt was not written: %v", err)
+	}
+
+	// Turn 2: neither client answers -> 250ms deadline denies fail-closed.
+	if _, err := cliA.Prompt(ctx, sess.SessionID, []protocol.ContentBlock{{
+		Type: protocol.ContentText,
+		Text: "WRITE_FILE: denied-by-timeout.txt",
+	}}); err != nil {
+		t.Fatalf("Prompt 2: %v", err)
+	}
+	<-reqA
+	<-reqB
+
+	select {
+	case resolved := <-resA:
+		if resolved.Decision != protocol.DecisionDeny || resolved.AnsweredBy != "timeout" {
+			t.Fatalf("timeout resolution = %+v, want deny by timeout", resolved)
+		}
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for timeout auto-deny")
+	}
+	select {
+	case <-doneA:
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for turn 2 completion")
+	}
+	if _, err := os.Stat(filepath.Join(repo, "denied-by-timeout.txt")); !os.IsNotExist(err) {
+		t.Fatal("denied-by-timeout.txt must not exist when approval timed out")
+	}
+}
+
+// TestProtocolV2ReconnectReplayAndStalledClientResync verifies (1) a client
+// reconnecting with afterSeq receives exact missed events in monotonic order,
+// and (2) a stalled subscriber whose queue overflows gets resync_required
+// without blocking a fast subscriber and recovers via session/snapshot.
+func TestProtocolV2ReconnectReplayAndStalledClientResync(t *testing.T) {
+	sockPath, srv := setupConformanceDaemon(t, daemon.ServerOptions{
+		SubQueueCap:    3,
+		CoalesceWindow: 0,
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	fast := dialInitializedClient(t, ctx, sockPath, "fast-client")
+	repo := t.TempDir()
+	sess, err := fast.SessionNew(ctx, protocol.SessionNewParams{Root: repo, Yolo: true})
+	if err != nil {
+		t.Fatalf("SessionNew: %v", err)
+	}
+
+	var fastMu sync.Mutex
+	var fastEvents []protocol.Event
+	turnDone := make(chan struct{}, 8)
+	fast.SubscribeSession(sess.SessionID, func(ev protocol.Event) {
+		fastMu.Lock()
+		fastEvents = append(fastEvents, ev)
+		fastMu.Unlock()
+		if ev.Type == protocol.EventTurnDone {
+			turnDone <- struct{}{}
+		}
+	})
+	if _, err := fast.SessionAttach(ctx, sess.SessionID, 0); err != nil {
+		t.Fatalf("SessionAttach(fast): %v", err)
+	}
+
+	// Attach a synchronous net.Pipe() peer (zero kernel socket buffer) that
+	// stops reading immediately after session/attach so the first outbound
+	// Notify blocks its pump and the next >SubQueueCap (3) events overflow its
+	// queue and trigger resync_required without blocking fast.
+	srvPipe, slowPipe := net.Pipe()
+	go srv.ServeStream(ctx, srvPipe)
+	defer func() {
+		_ = slowPipe.Close()
+		_ = srvPipe.Close()
+	}()
+
+	slowReader := bufio.NewReader(slowPipe)
+	sendSlow := func(id int, method string, params any) {
+		p, _ := json.Marshal(params)
+		line := fmt.Sprintf(`{"jsonrpc":"2.0","id":%d,"method":%q,"params":%s}`+"\n", id, method, p)
+		doneW := make(chan error, 1)
+		go func() {
+			_, wErr := slowPipe.Write([]byte(line))
+			doneW <- wErr
+		}()
+		if _, rErr := slowReader.ReadString('\n'); rErr != nil {
+			t.Fatalf("slowReader: %v", rErr)
+		}
+		if wErr := <-doneW; wErr != nil {
+			t.Fatalf("slowPipe write: %v", wErr)
+		}
+	}
+	sendSlow(1, protocol.MethodInitialize, protocol.InitializeParams{
+		ProtocolVersions: []int{protocol.ProtocolVersion},
+		Client:           protocol.PeerInfo{Name: "slow", Version: "1"},
+	})
+	sendSlow(2, protocol.MethodSessionAttach, protocol.SessionAttachParams{
+		SessionID: sess.SessionID,
+		AfterSeq:  0,
+	})
+
+	// Stop reading from slowPipe while emitting > SubQueueCap events.
+	for range 6 {
+		if _, err := fast.OpsInvoke(ctx, protocol.OpsInvokeParams{
+			SessionID: sess.SessionID,
+			Path:      []string{"mode", "show"},
+		}); err != nil {
+			t.Fatalf("OpsInvoke: %v", err)
+		}
+	}
+
+	// Fast client is completely unblocked; run a real prompt turn to populate
+	// transcript and advance seq.
+	if _, err := fast.Prompt(ctx, sess.SessionID, []protocol.ContentBlock{{
+		Type: protocol.ContentText,
+		Text: "hello replay world",
+	}}); err != nil {
+		t.Fatalf("Prompt: %v", err)
+	}
+	select {
+	case <-turnDone:
+	case <-ctx.Done():
+		t.Fatal("fast client blocked by slow subscriber")
+	}
+
+	// Resume reading from slowPipe: after the single blocked in-flight frame,
+	// the next frame must be resync_required.
+	sawResync := false
+	_ = slowPipe.SetReadDeadline(time.Now().Add(2 * time.Second))
+	for range 10 {
+		line, rErr := slowReader.ReadString('\n')
+		if strings.Contains(line, `"type":"resync_required"`) {
+			sawResync = true
+			break
+		}
+		if rErr != nil {
+			break
+		}
+	}
+	if !sawResync {
+		t.Fatal("expected stalled subscriber to receive resync_required event")
+	}
+
+	// Verify SessionSnapshot recovers the full conversation transcript.
+	snap, err := fast.SessionSnapshot(ctx, sess.SessionID)
+	if err != nil {
+		t.Fatalf("SessionSnapshot: %v", err)
+	}
+	if len(snap.Transcript) < 2 {
+		t.Fatalf("Snapshot transcript = %+v, want user + assistant turns", snap.Transcript)
+	}
+
+	// Verify reconnect with afterSeq replays missed events in strict monotonic order.
+	fastMu.Lock()
+	checkpointSeq := fastEvents[2].Seq
+	fastMu.Unlock()
+
+	reconnected := dialInitializedClient(t, ctx, sockPath, "reconnected-client")
+	var replayed []protocol.Event
+	var repMu sync.Mutex
+	reconnected.SubscribeSession(sess.SessionID, func(ev protocol.Event) {
+		repMu.Lock()
+		replayed = append(replayed, ev)
+		repMu.Unlock()
+	})
+	attachRes, err := reconnected.SessionAttach(ctx, sess.SessionID, checkpointSeq)
+	if err != nil {
+		t.Fatalf("SessionAttach(reconnect): %v", err)
+	}
+	if attachRes.ResyncRequired || attachRes.ReplayedEvents == 0 {
+		t.Fatalf("unexpected attach result: %+v", attachRes)
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		repMu.Lock()
+		n := len(replayed)
+		repMu.Unlock()
+		if n >= attachRes.ReplayedEvents {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	repMu.Lock()
+	defer repMu.Unlock()
+	if len(replayed) < attachRes.ReplayedEvents {
+		t.Fatalf("received %d replayed events, want %d", len(replayed), attachRes.ReplayedEvents)
+	}
+	prev := checkpointSeq
+	for _, ev := range replayed {
+		if ev.Seq <= prev {
+			t.Fatalf("non-monotonic replay seq: got %d after %d", ev.Seq, prev)
+		}
+		prev = ev.Seq
+	}
+}
+
+// TestProtocolV2SessionPanicIsolationAndConcurrentSettings verifies a panic in
+// one session's turn is recovered without affecting a sibling session, and
+// concurrent settings/set calls preserve both updates and enforce ifVersion.
+func TestProtocolV2SessionPanicIsolationAndConcurrentSettings(t *testing.T) {
+	var crashSessionID atomic.Value
+	sockPath, _ := setupConformanceDaemon(t, daemon.ServerOptions{
+		CoalesceWindow: 5 * time.Millisecond,
+		BeforeTurnHook: func(sessionID string) {
+			if target, _ := crashSessionID.Load().(string); target != "" && sessionID == target {
+				panic("simulated session panic")
+			}
+		},
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	cliA := dialInitializedClient(t, ctx, sockPath, "client-a")
+	cliB := dialInitializedClient(t, ctx, sockPath, "client-b")
+
+	repoCrash := t.TempDir()
+	repoHealthy := t.TempDir()
+
+	sessCrash, err := cliA.SessionNew(ctx, protocol.SessionNewParams{Root: repoCrash, Yolo: true})
+	if err != nil {
+		t.Fatalf("SessionNew(crash): %v", err)
+	}
+	sessHealthy, err := cliB.SessionNew(ctx, protocol.SessionNewParams{Root: repoHealthy, Yolo: true})
+	if err != nil {
+		t.Fatalf("SessionNew(healthy): %v", err)
+	}
+	crashSessionID.Store(sessCrash.SessionID)
+
+	crashClosed := make(chan struct{}, 1)
+	cliA.SubscribeSession(sessCrash.SessionID, func(ev protocol.Event) {
+		if ev.Type == protocol.EventSessionClosed {
+			select {
+			case crashClosed <- struct{}{}:
+			default:
+			}
+		}
+	})
+	healthyText := make(chan string, 4)
+	healthyDone := make(chan struct{}, 1)
+	settingsNotified := make(chan protocol.Event, 8)
+	cliB.SubscribeSession(sessHealthy.SessionID, func(ev protocol.Event) {
+		switch ev.Type {
+		case protocol.EventText:
+			healthyText <- ev.Text
+		case protocol.EventTurnDone:
+			healthyDone <- struct{}{}
+		case protocol.EventSettingsChanged:
+			settingsNotified <- ev
+		}
+	})
+
+	if _, err := cliA.SessionAttach(ctx, sessCrash.SessionID, 0); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cliB.SessionAttach(ctx, sessHealthy.SessionID, 0); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Crash session A -> daemon catches panic and closes session A cleanly.
+	if _, err := cliA.Prompt(ctx, sessCrash.SessionID, []protocol.ContentBlock{{
+		Type: protocol.ContentText,
+		Text: "trigger crash",
+	}}); err != nil {
+		t.Fatalf("Prompt(crash): %v", err)
+	}
+	select {
+	case <-crashClosed:
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for panicked session to emit session_closed")
+	}
+
+	// 2. Sibling session B continues serving turns normally.
+	if _, err := cliB.Prompt(ctx, sessHealthy.SessionID, []protocol.ContentBlock{{
+		Type: protocol.ContentText,
+		Text: "still alive",
+	}}); err != nil {
+		t.Fatalf("Prompt(healthy) after sibling panic: %v", err)
+	}
+	select {
+	case <-healthyDone:
+	case <-ctx.Done():
+		t.Fatal("healthy session did not complete turn")
+	}
+	var collected strings.Builder
+	for len(healthyText) > 0 {
+		collected.WriteString(<-healthyText)
+	}
+	if !strings.Contains(collected.String(), "healthy reply") {
+		t.Fatalf("healthy output = %q", collected.String())
+	}
+
+	// 3. Concurrent settings/set from cliA and cliB both persist without lost
+	// updates, emit settings_changed, and enforce stale ifVersion (-32008).
+	initialGet, err := cliA.SettingsGet(ctx, "global", "")
+	if err != nil {
+		t.Fatalf("SettingsGet: %v", err)
+	}
+
+	var g errgroup.Group
+	g.Go(func() error {
+		_, sErr := cliA.SettingsSet(ctx, protocol.SettingsSetParams{
+			Scope: "global",
+			Key:   "ui.theme",
+			Value: "greyscale",
+		})
+		return sErr
+	})
+	g.Go(func() error {
+		_, sErr := cliB.SettingsSet(ctx, protocol.SettingsSetParams{
+			Scope: "global",
+			Key:   "sagittarius.maxToolRounds",
+			Value: "55",
+		})
+		return sErr
+	})
+	if err := g.Wait(); err != nil {
+		t.Fatalf("concurrent SettingsSet failed: %v", err)
+	}
+
+	select {
+	case <-settingsNotified:
+	case <-ctx.Done():
+		t.Fatal("expected settings_changed event on attached session")
+	}
+
+	afterGet, err := cliA.SettingsGet(ctx, "global", "")
+	if err != nil {
+		t.Fatalf("SettingsGet(after): %v", err)
+	}
+	vals := map[string]string{}
+	for _, r := range afterGet.Rows {
+		if r.Key != "" {
+			vals[r.Key] = r.Value
+		}
+	}
+	if vals["ui.theme"] != "greyscale" || vals["sagittarius.maxToolRounds"] != "55" {
+		t.Fatalf("concurrent settings write lost an update: theme=%q rounds=%q", vals["ui.theme"], vals["sagittarius.maxToolRounds"])
+	}
+
+	_, err = cliA.SettingsSet(ctx, protocol.SettingsSetParams{
+		Scope:     "global",
+		Key:       "ui.theme",
+		Value:     "default",
+		IfVersion: initialGet.Version,
+	})
+	if !client.IsRPCErrorCode(err, protocol.ErrCodeSettingsConflict) {
+		t.Fatalf("stale IfVersion error = %v, want code %d (settings_conflict)", err, protocol.ErrCodeSettingsConflict)
+	}
+}

@@ -48,6 +48,11 @@ type managedSession struct {
 	onSessionDead  func(sessionID string)
 	onTurnEnd      func()
 
+	// opMu serializes App-level mutations (RebuildRunner, InvokeOperation) per
+	// session so concurrent settings/set or ops/invoke RPCs never race on App
+	// fields while keeping ms.mu non-blocking for event streaming.
+	opMu sync.Mutex
+
 	mu           sync.Mutex
 	closed       bool
 	ring         *eventRing
@@ -163,9 +168,7 @@ func (ms *managedSession) Attach(conn *jsonrpc.Conn, afterSeq uint64) protocol.S
 	})
 
 	if !resync {
-		for _, ev := range replayed {
-			sub.Enqueue(ev)
-		}
+		sub.SeedReplay(replayed)
 		ms.subs[subID] = sub
 		ms.connSubs[conn] = subID
 	} else {
@@ -635,7 +638,18 @@ func (ms *managedSession) CancelTurn(turnID string) {
 	}
 }
 
+func (ms *managedSession) Rebuild(ctx context.Context) {
+	ms.opMu.Lock()
+	defer ms.opMu.Unlock()
+	if ms.HasActiveTurn() {
+		return
+	}
+	_, _, _ = ms.app.RebuildRunner(ctx)
+}
+
 func (ms *managedSession) InvokeOperation(ctx context.Context, path []string, args string) (protocol.OpsInvokeResult, error) {
+	ms.opMu.Lock()
+	defer ms.opMu.Unlock()
 	res := ms.app.InvokeOperation(ctx, path, args)
 	if res.Err != nil {
 		return protocol.OpsInvokeResult{}, res.Err

@@ -89,7 +89,13 @@ type Conn struct {
 	pending   map[string]chan rpcResponse
 	nextID    atomic.Int64
 
-	closed atomic.Bool
+	notifyCh chan notifyTask
+	closed   atomic.Bool
+}
+
+type notifyTask struct {
+	handler Handler
+	params  json.RawMessage
 }
 
 type rpcEnvelope struct {
@@ -114,6 +120,7 @@ func New(rw io.ReadWriteCloser, opts ...Option) *Conn {
 		sem:           make(chan struct{}, DefaultMaxConcurrentHandlers),
 		handlers:      make(map[string]Handler),
 		pending:       make(map[string]chan rpcResponse),
+		notifyCh:      make(chan notifyTask, 1024),
 	}
 	for _, opt := range opts {
 		opt(c)
@@ -131,7 +138,33 @@ func (c *Conn) Handle(method string, h Handler) {
 // Serve reads NDJSON frames until ctx is cancelled, the peer closes (returning
 // io.EOF), or an unrecoverable stream error occurs.
 func (c *Conn) Serve(ctx context.Context) error {
-	defer c.failAllPending(io.EOF)
+	notifyDone := make(chan struct{})
+	stopNotify := make(chan struct{})
+	go func() {
+		defer close(notifyDone)
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-stopNotify:
+				for {
+					select {
+					case t := <-c.notifyCh:
+						_, _ = t.handler(ctx, t.params)
+					default:
+						return
+					}
+				}
+			case t := <-c.notifyCh:
+				_, _ = t.handler(ctx, t.params)
+			}
+		}
+	}()
+	defer func() {
+		close(stopNotify)
+		<-notifyDone
+		c.failAllPending(io.EOF)
+	}()
 	r := bufio.NewReaderSize(c.rw, 64*1024)
 	for {
 		if err := ctx.Err(); err != nil {
@@ -234,6 +267,18 @@ func (c *Conn) handleIncoming(ctx context.Context, msg rpcEnvelope) error {
 		})
 	}
 
+	// Notifications are dispatched through a single FIFO worker goroutine so
+	// sequenced event streams arrive in exact wire order without blocking the
+	// reader loop from processing RPC responses.
+	if isNotification {
+		select {
+		case c.notifyCh <- notifyTask{handler: h, params: msg.Params}:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+
 	select {
 	case c.sem <- struct{}{}:
 	case <-ctx.Done():
@@ -243,9 +288,6 @@ func (c *Conn) handleIncoming(ctx context.Context, msg rpcEnvelope) error {
 	go func() {
 		defer func() { <-c.sem }()
 		result, err := h(ctx, msg.Params)
-		if isNotification {
-			return
-		}
 		if err != nil {
 			var rpcErr *RPCError
 			if errors.As(err, &rpcErr) {
