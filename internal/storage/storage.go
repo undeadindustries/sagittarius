@@ -67,3 +67,18 @@ func ProjectTmpDir(projectRoot string) (string, error) {
 	}
 	return filepath.Join(base, slug), nil
 }
+
+// ListProjects returns a copy of the registered projectRoot -> slug map stored
+// in ~/.sagittarius/projects.json.
+func ListProjects() (map[string]string, error) {
+	reg, err := newProjectRegistry()
+	if err != nil {
+		return nil, err
+	}
+	data := reg.load()
+	out := make(map[string]string, len(data.Projects))
+	for root, slug := range data.Projects {
+		out[root] = slug
+	}
+	return out, nil
+}

@@ -1,0 +1,1229 @@
+package daemon
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"net"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"slices"
+	"sort"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/undeadindustries/sagittarius/internal/agent"
+	"github.com/undeadindustries/sagittarius/internal/config"
+	"github.com/undeadindustries/sagittarius/internal/credentials"
+	"github.com/undeadindustries/sagittarius/internal/engine"
+	"github.com/undeadindustries/sagittarius/internal/modes"
+	"github.com/undeadindustries/sagittarius/internal/protocol"
+	"github.com/undeadindustries/sagittarius/internal/protocol/jsonrpc"
+	"github.com/undeadindustries/sagittarius/internal/provider"
+	"github.com/undeadindustries/sagittarius/internal/session"
+	"github.com/undeadindustries/sagittarius/internal/storage"
+	"github.com/undeadindustries/sagittarius/internal/tools"
+	"github.com/undeadindustries/sagittarius/internal/ui"
+	"github.com/undeadindustries/sagittarius/internal/version"
+)
+
+// ServerOptions configures a daemon Server.
+type ServerOptions struct {
+	SocketPath     string
+	Logger         *slog.Logger
+	RingMaxEvents  int
+	RingMaxBytes   int
+	SubQueueCap    int
+	CoalesceWindow time.Duration
+	ConfirmTimeout time.Duration
+	// ExpectedPeerUID overrides os.Geteuid() in tests; negative disables
+	// override and uses os.Geteuid().
+	ExpectedPeerUID int
+	// SkipLoginShellEnv uses os.Environ() instead of spawning $SHELL -ilc (used
+	// by fast unit tests).
+	SkipLoginShellEnv bool
+	// SkewCheckFunc, when non-nil, reports whether the on-disk binary has been
+	// replaced since daemon startup.
+	SkewCheckFunc func() bool
+	// OnIdleRestart is called once when version skew or shutdown(whenIdle=true)
+	// drains to zero active turns. Nil defaults to stopping the server.
+	OnIdleRestart func()
+	// BeforeTurnHook is an optional test hook run inside each turn's recover
+	// boundary before executing the turn.
+	BeforeTurnHook func(sessionID string)
+}
+
+// Server is the per-user multi-session daemon supervisor and Protocol v2 host.
+type Server struct {
+	opts      ServerOptions
+	logger    *slog.Logger
+	startedAt time.Time
+	homeDir   string
+	expectedU int
+
+	storeReg *config.StoreRegistry
+	envCache *tools.EnvCache
+	lspPools *projectLSPPools
+
+	exePath string
+	exeHash [32]byte
+	hasHash bool
+
+	mu             sync.Mutex
+	ln             net.Listener
+	sessions       map[string]*managedSession
+	conns          map[*jsonrpc.Conn]struct{}
+	restartPending bool
+	idleShutdown   bool
+	closed         atomic.Bool
+	doneCh         chan struct{}
+}
+
+// NewServer constructs a daemon Server ready to Serve on a Listener or Conn.
+func NewServer(opts ServerOptions) (*Server, error) {
+	logger := opts.Logger
+	if logger == nil {
+		logger = slog.Default()
+	}
+	home, err := storage.EnsureGlobalHome()
+	if err != nil {
+		return nil, err
+	}
+	storeReg, err := config.NewStoreRegistry(nil)
+	if err != nil {
+		return nil, err
+	}
+	expectedUID := os.Geteuid()
+	if opts.ExpectedPeerUID > 0 {
+		expectedUID = opts.ExpectedPeerUID
+	}
+	if opts.CoalesceWindow == 0 {
+		opts.CoalesceWindow = defaultCoalesceWindow
+	}
+
+	envCache := tools.NewEnvCache()
+	if opts.SkipLoginShellEnv {
+		envCache = &tools.EnvCache{}
+	}
+
+	_ = tools.SweepStaleShellArtifacts("", 0)
+
+	s := &Server{
+		opts:      opts,
+		logger:    logger,
+		startedAt: time.Now().UTC(),
+		homeDir:   home,
+		expectedU: expectedUID,
+		storeReg:  storeReg,
+		envCache:  envCache,
+		lspPools:  newProjectLSPPools(),
+		sessions:  make(map[string]*managedSession),
+		conns:     make(map[*jsonrpc.Conn]struct{}),
+		doneCh:    make(chan struct{}),
+	}
+
+	if exe, exeErr := os.Executable(); exeErr == nil {
+		if sum, hErr := hashFile(exe); hErr == nil {
+			s.exePath = exe
+			s.exeHash = sum
+			s.hasHash = true
+		}
+	}
+
+	storeReg.Subscribe(s.onSettingsChanged)
+	return s, nil
+}
+
+func hashFile(path string) ([32]byte, error) {
+	var zero [32]byte
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return zero, err
+	}
+	return sha256.Sum256(data), nil
+}
+
+// ListenAndServe binds opts.SocketPath (or ResolveSocketPath when empty) and
+// serves connections until ctx is cancelled or Shutdown completes.
+func (s *Server) ListenAndServe(ctx context.Context) error {
+	sockPath := strings.TrimSpace(s.opts.SocketPath)
+	if sockPath == "" {
+		var err error
+		sockPath, err = ResolveSocketPath()
+		if err != nil {
+			return err
+		}
+		s.opts.SocketPath = sockPath
+	}
+	ln, err := Listen(sockPath)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		_ = ln.Close()
+		_ = os.Remove(sockPath)
+	}()
+	return s.ServeListener(ctx, ln)
+}
+
+// ServeListener accepts connections on ln, enforcing peer-UID checks on every
+// Unix socket client before reading protocol frames.
+func (s *Server) ServeListener(ctx context.Context, ln net.Listener) error {
+	s.mu.Lock()
+	s.ln = ln
+	s.mu.Unlock()
+
+	go func() {
+		select {
+		case <-ctx.Done():
+			_ = s.Close()
+		case <-s.doneCh:
+		}
+	}()
+
+	for {
+		rawConn, err := ln.Accept()
+		if err != nil {
+			if s.closed.Load() || ctx.Err() != nil || errors.Is(err, net.ErrClosed) {
+				return nil
+			}
+			return err
+		}
+		go s.serveRawConn(ctx, rawConn)
+	}
+}
+
+func (s *Server) serveRawConn(ctx context.Context, rawConn net.Conn) {
+	if _, isUnix := rawConn.(*net.UnixConn); isUnix {
+		if err := VerifyPeerUID(rawConn, s.expectedU); err != nil {
+			s.logger.Warn("rejected unauthorized socket peer", "error", err)
+			deny := fmt.Sprintf(`{"jsonrpc":"2.0","id":null,"error":{"code":%d,"message":%q}}`+"\n",
+				protocol.ErrCodePermissionDenied, err.Error())
+			_, _ = io.WriteString(rawConn, deny)
+			_ = rawConn.Close()
+			return
+		}
+	}
+	s.ServeStream(ctx, rawConn)
+}
+
+// ServeStream serves Protocol v2 on an already-authenticated byte stream (used
+// by in-process pipes and stdio bridges).
+func (s *Server) ServeStream(ctx context.Context, rw io.ReadWriteCloser) {
+	conn := jsonrpc.New(rw, jsonrpc.WithMaxFrameBytes(protocol.MaxFrameBytes))
+	s.registerHandlers(conn)
+
+	s.mu.Lock()
+	if s.closed.Load() {
+		s.mu.Unlock()
+		_ = conn.Close()
+		return
+	}
+	s.conns[conn] = struct{}{}
+	s.mu.Unlock()
+
+	defer func() {
+		s.detachConnFromAllSessions(conn)
+		s.mu.Lock()
+		delete(s.conns, conn)
+		s.mu.Unlock()
+		_ = conn.Close()
+	}()
+
+	_ = conn.Serve(ctx)
+}
+
+// Close tears down the listener, active connections, managed sessions, and
+// refcounted LSP pools idempotently.
+func (s *Server) Close() error {
+	if s.closed.Swap(true) {
+		return nil
+	}
+	close(s.doneCh)
+
+	s.mu.Lock()
+	ln := s.ln
+	conns := make([]*jsonrpc.Conn, 0, len(s.conns))
+	for c := range s.conns {
+		conns = append(conns, c)
+	}
+	sessions := make([]*managedSession, 0, len(s.sessions))
+	for id, ms := range s.sessions {
+		sessions = append(sessions, ms)
+		delete(s.sessions, id)
+	}
+	s.mu.Unlock()
+
+	if ln != nil {
+		_ = ln.Close()
+	}
+	for _, ms := range sessions {
+		_ = ms.Close("daemon_shutdown")
+	}
+	for _, c := range conns {
+		_ = c.Close()
+	}
+	s.lspPools.CloseAll()
+	return nil
+}
+
+// ActiveLSPPoolCount reports how many per-project LSP pools are currently held
+// (for tests).
+func (s *Server) ActiveLSPPoolCount() int {
+	return s.lspPools.ActiveCount()
+}
+
+func (s *Server) detachConnFromAllSessions(conn *jsonrpc.Conn) {
+	s.mu.Lock()
+	sessions := make([]*managedSession, 0, len(s.sessions))
+	for _, ms := range s.sessions {
+		sessions = append(sessions, ms)
+	}
+	s.mu.Unlock()
+
+	for _, ms := range sessions {
+		ms.Detach(conn)
+	}
+}
+
+func (s *Server) onSettingsChanged(ev config.ChangeEvent) {
+	s.mu.Lock()
+	sessions := make([]*managedSession, 0, len(s.sessions))
+	for _, ms := range s.sessions {
+		if ev.Scope == config.ScopeGlobal || ms.eng.Root == ev.Root {
+			sessions = append(sessions, ms)
+		}
+	}
+	s.mu.Unlock()
+
+	for _, ms := range sessions {
+		ms.emit(protocol.Event{
+			Type:        protocol.EventSettingsChanged,
+			Scope:       ev.Scope.String(),
+			Root:        ev.Root,
+			SettingsVer: ev.Version,
+		})
+	}
+}
+
+func (s *Server) checkBinarySkew() bool {
+	if s.opts.SkewCheckFunc != nil {
+		if s.opts.SkewCheckFunc() {
+			s.mu.Lock()
+			s.restartPending = true
+			s.mu.Unlock()
+		}
+	} else if s.hasHash && s.exePath != "" {
+		if cur, err := hashFile(s.exePath); err == nil && cur != s.exeHash {
+			s.mu.Lock()
+			s.restartPending = true
+			s.mu.Unlock()
+		}
+	}
+	s.mu.Lock()
+	pending := s.restartPending
+	s.mu.Unlock()
+	if pending {
+		s.maybeDrainIdle()
+	}
+	return pending
+}
+
+func (s *Server) activeCounts() (sessions, turns int) {
+	s.mu.Lock()
+	list := make([]*managedSession, 0, len(s.sessions))
+	for _, ms := range s.sessions {
+		list = append(list, ms)
+	}
+	s.mu.Unlock()
+
+	sessions = len(list)
+	for _, ms := range list {
+		if ms.HasActiveTurn() {
+			turns++
+		}
+	}
+	return sessions, turns
+}
+
+func (s *Server) maybeDrainIdle() {
+	_, turns := s.activeCounts()
+	if turns > 0 {
+		return
+	}
+	s.mu.Lock()
+	shouldTrigger := s.restartPending || s.idleShutdown
+	s.restartPending = false
+	s.idleShutdown = false
+	s.mu.Unlock()
+	if !shouldTrigger {
+		return
+	}
+	if s.opts.OnIdleRestart != nil {
+		go s.opts.OnIdleRestart()
+		return
+	}
+	go func() { _ = s.Close() }()
+}
+
+func (s *Server) descriptor() protocol.DaemonDescriptor {
+	skew := s.checkBinarySkew()
+	sessCount, turnCount := s.activeCounts()
+	return protocol.DaemonDescriptor{
+		Version:        version.String(),
+		Commit:         version.Commit,
+		PID:            os.Getpid(),
+		StartedAt:      s.startedAt.Format(time.RFC3339),
+		Home:           s.homeDir,
+		SocketPath:     s.opts.SocketPath,
+		ActiveSessions: sessCount,
+		ActiveTurns:    turnCount,
+		RestartPending: skew,
+	}
+}
+
+func (s *Server) registerHandlers(conn *jsonrpc.Conn) {
+	conn.Handle(protocol.MethodInitialize, s.handleInitialize)
+	conn.Handle(protocol.MethodDaemonInfo, s.handleDaemonInfo)
+	conn.Handle(protocol.MethodDaemonShutdown, s.handleDaemonShutdown)
+
+	conn.Handle(protocol.MethodProjectList, s.handleProjectList)
+	conn.Handle(protocol.MethodProjectOpen, s.handleProjectOpen)
+	conn.Handle(protocol.MethodProjectCreate, s.handleProjectCreate)
+
+	conn.Handle(protocol.MethodSessionList, s.handleSessionList)
+	conn.Handle(protocol.MethodSessionNew, s.handleSessionNew)
+	conn.Handle(protocol.MethodSessionResume, s.handleSessionResume)
+	conn.Handle(protocol.MethodSessionAttach, func(ctx context.Context, raw json.RawMessage) (any, error) {
+		return s.handleSessionAttach(ctx, conn, raw)
+	})
+	conn.Handle(protocol.MethodSessionDetach, func(ctx context.Context, raw json.RawMessage) (any, error) {
+		return s.handleSessionDetach(ctx, conn, raw)
+	})
+	conn.Handle(protocol.MethodSessionClose, s.handleSessionClose)
+	conn.Handle(protocol.MethodSessionSnapshot, s.handleSessionSnapshot)
+
+	conn.Handle(protocol.MethodSessionPrompt, s.handleSessionPrompt)
+	conn.Handle(protocol.MethodSessionCancel, s.handleSessionCancel)
+	conn.Handle(protocol.MethodInteractionRespond, s.handleInteractionRespond)
+
+	conn.Handle(protocol.MethodOpsList, s.handleOpsList)
+	conn.Handle(protocol.MethodOpsInvoke, s.handleOpsInvoke)
+	conn.Handle(protocol.MethodComplete, s.handleComplete)
+
+	conn.Handle(protocol.MethodSettingsSchema, s.handleSettingsSchema)
+	conn.Handle(protocol.MethodSettingsGet, s.handleSettingsGet)
+	conn.Handle(protocol.MethodSettingsSet, s.handleSettingsSet)
+	conn.Handle(protocol.MethodSettingsClear, s.handleSettingsClear)
+}
+
+func (s *Server) handleInitialize(ctx context.Context, raw json.RawMessage) (any, error) {
+	var in protocol.InitializeParams
+	if len(raw) > 0 {
+		if err := json.Unmarshal(raw, &in); err != nil {
+			return nil, &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: err.Error()}
+		}
+	}
+	if len(in.ProtocolVersions) > 0 && !slices.Contains(in.ProtocolVersions, protocol.ProtocolVersion) {
+		return nil, &jsonrpc.RPCError{
+			Code:    protocol.ErrCodeVersionMismatch,
+			Message: fmt.Sprintf("unsupported protocol versions %v; daemon speaks v%d", in.ProtocolVersions, protocol.ProtocolVersion),
+		}
+	}
+	return protocol.InitializeResult{
+		ProtocolVersion: protocol.ProtocolVersion,
+		Daemon:          s.descriptor(),
+		Capabilities: protocol.Capabilities{
+			Images:     true,
+			Operations: true,
+			Settings:   true,
+			ToolHost:   true,
+			Overlays:   true,
+		},
+		CredentialBackend: credentials.DescribeStorage(ctx),
+		HostOS:            runtime.GOOS,
+		HostArch:          runtime.GOARCH,
+	}, nil
+}
+
+func (s *Server) handleDaemonInfo(_ context.Context, _ json.RawMessage) (any, error) {
+	return s.descriptor(), nil
+}
+
+func (s *Server) handleDaemonShutdown(_ context.Context, raw json.RawMessage) (any, error) {
+	var in protocol.DaemonShutdownParams
+	if len(raw) > 0 {
+		if err := json.Unmarshal(raw, &in); err != nil {
+			return nil, &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: err.Error()}
+		}
+	}
+	if in.WhenIdle {
+		_, turns := s.activeCounts()
+		if turns > 0 {
+			s.mu.Lock()
+			s.idleShutdown = true
+			s.mu.Unlock()
+			return protocol.DaemonShutdownResult{ShuttingDown: false, RestartPending: true}, nil
+		}
+	}
+	go func() {
+		time.Sleep(15 * time.Millisecond)
+		_ = s.Close()
+	}()
+	return protocol.DaemonShutdownResult{ShuttingDown: true}, nil
+}
+
+func (s *Server) handleProjectList(_ context.Context, _ json.RawMessage) (any, error) {
+	projects, err := storage.ListProjects()
+	if err != nil {
+		return nil, err
+	}
+	roots := make([]string, 0, len(projects))
+	for root := range projects {
+		roots = append(roots, root)
+	}
+	sort.Strings(roots)
+	out := make([]protocol.ProjectRef, 0, len(roots))
+	for _, root := range roots {
+		count := 0
+		if chatsDir, cErr := session.ChatsDir(root); cErr == nil {
+			if infos, lErr := session.ListSessions(chatsDir, ""); lErr == nil {
+				count = len(infos)
+			}
+		}
+		out = append(out, protocol.ProjectRef{
+			Root:     root,
+			Slug:     projects[root],
+			Sessions: count,
+		})
+	}
+	return protocol.ProjectListResult{Projects: out}, nil
+}
+
+func (s *Server) handleProjectOpen(_ context.Context, raw json.RawMessage) (any, error) {
+	var in protocol.ProjectOpenParams
+	if err := json.Unmarshal(raw, &in); err != nil {
+		return nil, &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: err.Error()}
+	}
+	root := strings.TrimSpace(in.Root)
+	if root == "" || !filepath.IsAbs(root) {
+		return nil, &jsonrpc.RPCError{Code: protocol.ErrCodeWorkspaceReq, Message: "project root must be a non-empty absolute path"}
+	}
+	info, err := os.Stat(root)
+	if err != nil {
+		return nil, err
+	}
+	if !info.IsDir() {
+		return nil, fmt.Errorf("project/open: %q is not a directory", root)
+	}
+	slug, err := storage.ProjectSlug(root)
+	if err != nil {
+		return nil, err
+	}
+	count := 0
+	if chatsDir, cErr := session.ChatsDir(root); cErr == nil {
+		if infos, lErr := session.ListSessions(chatsDir, ""); lErr == nil {
+			count = len(infos)
+		}
+	}
+	return protocol.ProjectRef{Root: filepath.Clean(root), Slug: slug, Sessions: count}, nil
+}
+
+func (s *Server) handleProjectCreate(ctx context.Context, raw json.RawMessage) (any, error) {
+	var in protocol.ProjectCreateParams
+	if err := json.Unmarshal(raw, &in); err != nil {
+		return nil, &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: err.Error()}
+	}
+	path := strings.TrimSpace(in.Path)
+	if path == "" || !filepath.IsAbs(path) {
+		return nil, &jsonrpc.RPCError{Code: protocol.ErrCodeWorkspaceReq, Message: "project path must be a non-empty absolute path"}
+	}
+	clean := filepath.Clean(path)
+	if err := os.MkdirAll(clean, 0o755); err != nil {
+		return nil, fmt.Errorf("project/create: %w", err)
+	}
+	if in.GitInit {
+		cmd := exec.CommandContext(ctx, "git", "init", "-q", clean)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			return nil, fmt.Errorf("git init: %w: %s", err, strings.TrimSpace(string(out)))
+		}
+	}
+	slug, err := storage.ProjectSlug(clean)
+	if err != nil {
+		return nil, err
+	}
+	return protocol.ProjectRef{Root: clean, Slug: slug, Sessions: 0}, nil
+}
+
+func (s *Server) handleSessionList(_ context.Context, raw json.RawMessage) (any, error) {
+	var in protocol.SessionListParams
+	if len(raw) > 0 {
+		if err := json.Unmarshal(raw, &in); err != nil {
+			return nil, &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: err.Error()}
+		}
+	}
+
+	projects := map[string]string{}
+	if root := strings.TrimSpace(in.Root); root != "" {
+		if !filepath.IsAbs(root) {
+			return nil, &jsonrpc.RPCError{Code: protocol.ErrCodeWorkspaceReq, Message: "root must be an absolute path"}
+		}
+		slug, err := storage.ProjectSlug(root)
+		if err != nil {
+			return nil, err
+		}
+		projects[filepath.Clean(root)] = slug
+	} else {
+		var err error
+		projects, err = storage.ListProjects()
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	s.mu.Lock()
+	liveIDs := make(map[string]*managedSession, len(s.sessions))
+	for id, ms := range s.sessions {
+		liveIDs[id] = ms
+	}
+	s.mu.Unlock()
+
+	seen := make(map[string]bool)
+	var out []protocol.SessionSummary
+	roots := make([]string, 0, len(projects))
+	for r := range projects {
+		roots = append(roots, r)
+	}
+	sort.Strings(roots)
+
+	for _, projRoot := range roots {
+		slug := projects[projRoot]
+		chatsDir, err := session.ChatsDir(projRoot)
+		if err != nil {
+			continue
+		}
+		infos, err := session.ListSessions(chatsDir, "")
+		if err != nil {
+			continue
+		}
+		tmpDir, _ := storage.ProjectTmpDir(projRoot)
+		for _, info := range infos {
+			seen[info.ID] = true
+			_, inDaemon := liveIDs[info.ID]
+			live := inDaemon
+			if !live && tmpDir != "" {
+				st, _ := session.Probe(tmpDir, info.ID)
+				live = st == session.ProbeLive
+			}
+			out = append(out, protocol.SessionSummary{
+				SessionID: info.ID,
+				Slug:      slug,
+				Root:      projRoot,
+				Title:     info.DisplayName,
+				Branch:    info.Branch,
+				Live:      live,
+				Updated:   info.LastUpdated,
+			})
+		}
+	}
+
+	// Include newly created daemon sessions that have not yet written a user
+	// turn to JSONL.
+	for id, ms := range liveIDs {
+		if seen[id] {
+			continue
+		}
+		if in.Root != "" && filepath.Clean(in.Root) != ms.eng.Root {
+			continue
+		}
+		slug, _ := storage.ProjectSlug(ms.eng.Root)
+		out = append(out, protocol.SessionSummary{
+			SessionID: id,
+			Slug:      slug,
+			Root:      ms.eng.Root,
+			Model:     ms.eng.Runner.Model(),
+			Live:      true,
+		})
+	}
+	return protocol.SessionListResult{Sessions: out}, nil
+}
+
+func (s *Server) handleSessionNew(ctx context.Context, raw json.RawMessage) (any, error) {
+	var in protocol.SessionNewParams
+	if err := json.Unmarshal(raw, &in); err != nil {
+		return nil, &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: err.Error()}
+	}
+	ms, err := s.openManagedSession(ctx, openManagedParams{
+		root:     in.Root,
+		mode:     in.Mode,
+		model:    in.Model,
+		approval: in.Approval,
+		yolo:     in.Yolo,
+		readOnly: in.ReadOnly,
+	})
+	if err != nil {
+		return nil, err
+	}
+	return ms.Handle(), nil
+}
+
+func (s *Server) handleSessionResume(ctx context.Context, raw json.RawMessage) (any, error) {
+	var in protocol.SessionResumeParams
+	if err := json.Unmarshal(raw, &in); err != nil {
+		return nil, &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: err.Error()}
+	}
+	if strings.TrimSpace(in.Ref) == "" {
+		in.Ref = session.ResumeLatest
+	}
+	// If the requested session is already live in this daemon, return its
+	// handle directly so multiple clients share one managedSession.
+	s.mu.Lock()
+	if existing, ok := s.sessions[strings.TrimSpace(in.Ref)]; ok {
+		s.mu.Unlock()
+		return existing.Handle(), nil
+	}
+	if strings.TrimSpace(in.Ref) == session.ResumeLatest && strings.TrimSpace(in.Root) != "" {
+		cleanRoot := filepath.Clean(in.Root)
+		for _, ms := range s.sessions {
+			if ms.eng.Root == cleanRoot {
+				s.mu.Unlock()
+				return ms.Handle(), nil
+			}
+		}
+	}
+	s.mu.Unlock()
+
+	ms, err := s.openManagedSession(ctx, openManagedParams{
+		root:     in.Root,
+		resume:   in.Ref,
+		mode:     in.Mode,
+		model:    in.Model,
+		approval: in.Approval,
+		yolo:     in.Yolo,
+		readOnly: in.ReadOnly,
+	})
+	if err != nil {
+		return nil, err
+	}
+	return ms.Handle(), nil
+}
+
+type openManagedParams struct {
+	root     string
+	resume   string
+	mode     string
+	model    string
+	approval string
+	yolo     bool
+	readOnly bool
+}
+
+func (s *Server) openManagedSession(ctx context.Context, p openManagedParams) (*managedSession, error) {
+	root := strings.TrimSpace(p.root)
+	if root == "" || !filepath.IsAbs(root) {
+		return nil, &jsonrpc.RPCError{Code: protocol.ErrCodeWorkspaceReq, Message: "workspace root must be a non-empty absolute path"}
+	}
+	cleanRoot := filepath.Clean(root)
+
+	approvalMode := agent.ApprovalDefault
+	if p.yolo {
+		approvalMode = agent.ApprovalYolo
+	} else if raw := strings.TrimSpace(p.approval); raw != "" {
+		parsed, err := agent.ParseApprovalMode(raw)
+		if err != nil {
+			return nil, &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: err.Error()}
+		}
+		approvalMode = parsed
+	}
+
+	var modeOverride *modes.Mode
+	if raw := strings.TrimSpace(p.mode); raw != "" {
+		parsed, err := modes.ParseMode(raw)
+		if err != nil {
+			return nil, &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: err.Error()}
+		}
+		modeOverride = &parsed
+	}
+
+	var readOnlyPtr *bool
+	if p.readOnly {
+		ro := true
+		readOnlyPtr = &ro
+	}
+
+	var host tools.Host
+	var hostEnv []string
+	if s.opts.SkipLoginShellEnv {
+		host = tools.LocalHost{}
+		hostEnv, _ = host.Env(ctx)
+	} else {
+		hostEnv, _ = s.envCache.Get(ctx, cleanRoot)
+		host = s.envCache.HostFor(cleanRoot)
+	}
+
+	pool, releasePool := s.lspPools.Acquire(cleanRoot, hostEnv)
+
+	engSess, err := engine.OpenSession(ctx, engine.Options{
+		Root:          cleanRoot,
+		SessionID:     engine.NewSessionID(),
+		Interactive:   true,
+		ModelOverride: p.model,
+		Resume:        p.resume,
+		ApprovalMode:  approvalMode,
+		ModeOverride:  modeOverride,
+		ReadOnly:      readOnlyPtr,
+		Host:          host,
+		StoreRegistry: s.storeReg,
+		LSPPool:       pool,
+		OnClose:       releasePool,
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	activeID := config.NormalizeProviderID(engSess.Runner.ActiveProviderID())
+	provLabel := config.ProviderDisplayID(activeID)
+	if provLabel == "" && engSess.Docs != nil {
+		if ep, epErr := provider.ResolveEndpointConfig(engSess.Docs.Merged()); epErr == nil {
+			provLabel = config.ProviderDisplayID(ep.ProviderID)
+		}
+	}
+	if provLabel == "" {
+		provLabel = "Setup required"
+	}
+	runtimeProv := engine.StartupRuntimeProviderID(engSess.Docs, activeID, engSess.BaseProviderID)
+
+	app := agent.NewApp(agent.AppConfig{
+		Runner:            engSess.Runner,
+		Runtime:           engSess.Runtime,
+		ProviderLabel:     provLabel,
+		Model:             engSess.Runner.Model(),
+		Loader:            engSess.Docs.Loader(),
+		Settings:          engSess.Docs.Global,
+		Documents:         engSess.Docs,
+		SessionID:         engSess.SessionID,
+		BaseProviderID:    engSess.BaseProviderID,
+		RuntimeProviderID: runtimeProv,
+	})
+
+	slug, _ := storage.ProjectSlug(engSess.Root)
+	sessLogger := s.logger.With("session", engSess.SessionID, "project", slug)
+
+	ms := newManagedSession(sessionParams{
+		eng:            engSess,
+		app:            app,
+		parentCtx:      context.Background(),
+		logger:         sessLogger,
+		ringMaxEvents:  s.opts.RingMaxEvents,
+		ringMaxBytes:   s.opts.RingMaxBytes,
+		subQueueCap:    s.opts.SubQueueCap,
+		coalesceWindow: s.opts.CoalesceWindow,
+		confirmTimeout: s.opts.ConfirmTimeout,
+		beforeTurnHook: s.opts.BeforeTurnHook,
+		onSessionDead: func(deadID string) {
+			s.mu.Lock()
+			delete(s.sessions, deadID)
+			s.mu.Unlock()
+		},
+		onTurnEnd: s.maybeDrainIdle,
+	})
+
+	s.mu.Lock()
+	if existing, dup := s.sessions[ms.id]; dup {
+		s.mu.Unlock()
+		_ = ms.Close("duplicate_resume")
+		return existing, nil
+	}
+	s.sessions[ms.id] = ms
+	s.mu.Unlock()
+
+	return ms, nil
+}
+
+func (s *Server) lookupSession(sessionID string) (*managedSession, error) {
+	sessionID = strings.TrimSpace(sessionID)
+	if sessionID == "" {
+		return nil, &jsonrpc.RPCError{Code: protocol.ErrCodeUnknownSession, Message: "sessionId is required"}
+	}
+	s.mu.Lock()
+	ms, ok := s.sessions[sessionID]
+	s.mu.Unlock()
+	if !ok {
+		return nil, &jsonrpc.RPCError{Code: protocol.ErrCodeUnknownSession, Message: fmt.Sprintf("unknown session %q", sessionID)}
+	}
+	return ms, nil
+}
+
+func (s *Server) handleSessionAttach(_ context.Context, conn *jsonrpc.Conn, raw json.RawMessage) (any, error) {
+	var in protocol.SessionAttachParams
+	if err := json.Unmarshal(raw, &in); err != nil {
+		return nil, &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: err.Error()}
+	}
+	ms, err := s.lookupSession(in.SessionID)
+	if err != nil {
+		return nil, err
+	}
+	return ms.Attach(conn, in.AfterSeq), nil
+}
+
+func (s *Server) handleSessionDetach(_ context.Context, conn *jsonrpc.Conn, raw json.RawMessage) (any, error) {
+	var in protocol.SessionIDParams
+	if err := json.Unmarshal(raw, &in); err != nil {
+		return nil, &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: err.Error()}
+	}
+	ms, err := s.lookupSession(in.SessionID)
+	if err != nil {
+		return nil, err
+	}
+	ms.Detach(conn)
+	return map[string]bool{"ok": true}, nil
+}
+
+func (s *Server) handleSessionClose(_ context.Context, raw json.RawMessage) (any, error) {
+	var in protocol.SessionIDParams
+	if err := json.Unmarshal(raw, &in); err != nil {
+		return nil, &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: err.Error()}
+	}
+	s.mu.Lock()
+	ms, ok := s.sessions[strings.TrimSpace(in.SessionID)]
+	if ok {
+		delete(s.sessions, ms.id)
+	}
+	s.mu.Unlock()
+	if !ok {
+		return nil, &jsonrpc.RPCError{Code: protocol.ErrCodeUnknownSession, Message: fmt.Sprintf("unknown session %q", in.SessionID)}
+	}
+	_ = ms.Close("closed")
+	return map[string]bool{"ok": true}, nil
+}
+
+func (s *Server) handleSessionSnapshot(_ context.Context, raw json.RawMessage) (any, error) {
+	var in protocol.SessionIDParams
+	if err := json.Unmarshal(raw, &in); err != nil {
+		return nil, &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: err.Error()}
+	}
+	ms, err := s.lookupSession(in.SessionID)
+	if err != nil {
+		return nil, err
+	}
+	return ms.Snapshot(), nil
+}
+
+func (s *Server) handleSessionPrompt(_ context.Context, raw json.RawMessage) (any, error) {
+	var in protocol.PromptParams
+	if err := json.Unmarshal(raw, &in); err != nil {
+		return nil, &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: err.Error()}
+	}
+	ms, err := s.lookupSession(in.SessionID)
+	if err != nil {
+		return nil, err
+	}
+	turnID, err := ms.StartPrompt(in.Content)
+	if err != nil {
+		return nil, err
+	}
+	return protocol.PromptResult{TurnID: turnID}, nil
+}
+
+func (s *Server) handleSessionCancel(_ context.Context, raw json.RawMessage) (any, error) {
+	var in protocol.CancelParams
+	if err := json.Unmarshal(raw, &in); err != nil {
+		return nil, &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: err.Error()}
+	}
+	ms, err := s.lookupSession(in.SessionID)
+	if err != nil {
+		return nil, err
+	}
+	ms.CancelTurn(in.TurnID)
+	return map[string]bool{"ok": true}, nil
+}
+
+func (s *Server) handleInteractionRespond(_ context.Context, raw json.RawMessage) (any, error) {
+	var in protocol.InteractionRespondParams
+	if err := json.Unmarshal(raw, &in); err != nil {
+		return nil, &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: err.Error()}
+	}
+	if strings.TrimSpace(in.InteractionID) == "" {
+		return nil, &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: "interactionId is required"}
+	}
+	if strings.TrimSpace(in.SessionID) != "" {
+		ms, err := s.lookupSession(in.SessionID)
+		if err != nil {
+			return nil, err
+		}
+		if err := ms.RespondInteraction(in); err != nil {
+			return nil, err
+		}
+		return protocol.InteractionRespondResult{OK: true}, nil
+	}
+
+	s.mu.Lock()
+	list := make([]*managedSession, 0, len(s.sessions))
+	for _, ms := range s.sessions {
+		list = append(list, ms)
+	}
+	s.mu.Unlock()
+
+	for _, ms := range list {
+		err := ms.RespondInteraction(in)
+		if err == nil {
+			return protocol.InteractionRespondResult{OK: true}, nil
+		}
+	}
+	return nil, &jsonrpc.RPCError{Code: protocol.ErrCodeAlreadyResolved, Message: "interaction already resolved or unknown"}
+}
+
+func (s *Server) handleOpsList(_ context.Context, raw json.RawMessage) (any, error) {
+	var in protocol.SessionIDParams
+	if len(raw) > 0 {
+		_ = json.Unmarshal(raw, &in)
+	}
+	var ops []protocol.OperationDescriptor
+	if strings.TrimSpace(in.SessionID) != "" {
+		ms, err := s.lookupSession(in.SessionID)
+		if err != nil {
+			return nil, err
+		}
+		for _, op := range ms.app.SlashOperations() {
+			ops = append(ops, protocol.OperationDescriptor{
+				Op:          strings.Join(op.Path, " "),
+				Path:        op.Path,
+				Description: op.Description,
+				Args:        op.Args,
+				Interactive: op.Interactive,
+				MidTurn:     op.MidTurn,
+				Hidden:      op.Hidden,
+			})
+		}
+	}
+	return protocol.OpsListResult{Operations: ops}, nil
+}
+
+func (s *Server) handleOpsInvoke(ctx context.Context, raw json.RawMessage) (any, error) {
+	var in protocol.OpsInvokeParams
+	if err := json.Unmarshal(raw, &in); err != nil {
+		return nil, &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: err.Error()}
+	}
+	ms, err := s.lookupSession(in.SessionID)
+	if err != nil {
+		return nil, err
+	}
+	path := in.Path
+	if len(path) == 0 && strings.TrimSpace(in.Op) != "" {
+		trimmed := strings.TrimPrefix(strings.TrimSpace(in.Op), "/")
+		path = strings.Fields(trimmed)
+	}
+	if len(path) == 0 {
+		return nil, &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: "op or path is required"}
+	}
+	return ms.InvokeOperation(ctx, path, in.Args)
+}
+
+func (s *Server) handleComplete(_ context.Context, raw json.RawMessage) (any, error) {
+	var in protocol.CompleteParams
+	if err := json.Unmarshal(raw, &in); err != nil {
+		return nil, &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: err.Error()}
+	}
+	ms, err := s.lookupSession(in.SessionID)
+	if err != nil {
+		return nil, err
+	}
+	var comps ui.Completions
+	if in.Cursor > 0 && !strings.HasPrefix(strings.TrimSpace(in.Input), "/") {
+		comps = ms.app.CompleteMention(in.Input, in.Cursor)
+	} else {
+		comps = ms.app.Complete(in.Input)
+	}
+	items := make([]protocol.CompleteItem, 0, len(comps.Items))
+	for _, it := range comps.Items {
+		items = append(items, protocol.CompleteItem{
+			Label:       it.Label,
+			Description: it.Description,
+			Insert:      it.Insert,
+			AppendSpace: it.AppendSpace,
+		})
+	}
+	return protocol.CompleteResult{Items: items, ReplaceFrom: comps.ReplaceFrom}, nil
+}
+
+func parseSettingScope(raw string) (config.SettingScope, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", "global":
+		return config.ScopeGlobal, nil
+	case "project":
+		return config.ScopeProject, nil
+	default:
+		return config.ScopeGlobal, &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: fmt.Sprintf("unknown scope %q (want global or project)", raw)}
+	}
+}
+
+func (s *Server) openSettingsDocs(scope config.SettingScope, root string) (*config.Documents, func(), error) {
+	root = strings.TrimSpace(root)
+	if scope == config.ScopeProject {
+		if root == "" || !filepath.IsAbs(root) {
+			return nil, nil, &jsonrpc.RPCError{Code: protocol.ErrCodeWorkspaceReq, Message: "project scope requires an absolute root"}
+		}
+	}
+	docs, rel, err := s.storeReg.OpenDocuments(root)
+	if err != nil {
+		return nil, nil, err
+	}
+	if scope == config.ScopeProject && !docs.ProjectAvailable() {
+		rel()
+		return nil, nil, &jsonrpc.RPCError{Code: protocol.ErrCodeWorkspaceReq, Message: config.ErrNoProjectScope.Error()}
+	}
+	return docs, rel, nil
+}
+
+func (s *Server) handleSettingsSchema(_ context.Context, _ json.RawMessage) (any, error) {
+	docs, rel, err := s.storeReg.OpenDocuments("")
+	if err != nil {
+		return nil, err
+	}
+	defer rel()
+
+	schema := config.SettingsSchema(docs)
+	rows := make([]protocol.SettingSchemaRow, 0, len(schema))
+	for _, d := range schema {
+		rows = append(rows, protocol.SettingSchemaRow{
+			Key:          d.Key,
+			Label:        d.Label,
+			Description:  d.Description,
+			DefaultValue: d.DefaultValue,
+			Kind:         d.Kind.String(),
+			Choices:      d.Choices,
+			ReadOnly:     d.ReadOnly,
+		})
+	}
+	return protocol.SettingsSchemaResult{Rows: rows}, nil
+}
+
+func (s *Server) handleSettingsGet(ctx context.Context, raw json.RawMessage) (any, error) {
+	var in protocol.SettingsGetParams
+	if len(raw) > 0 {
+		if err := json.Unmarshal(raw, &in); err != nil {
+			return nil, &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: err.Error()}
+		}
+	}
+	scope, err := parseSettingScope(in.Scope)
+	if err != nil {
+		return nil, err
+	}
+	docs, rel, err := s.openSettingsDocs(scope, in.Root)
+	if err != nil {
+		return nil, err
+	}
+	defer rel()
+
+	entries := agent.ListScopedSettings(ctx, docs, scope)
+	rows := make([]protocol.SettingValueRow, 0, len(entries))
+	for _, e := range entries {
+		val := e.Value
+		if e.Kind == config.KindSecret {
+			val = ""
+		}
+		rows = append(rows, protocol.SettingValueRow{
+			Key:          e.Key,
+			Label:        e.Label,
+			Description:  e.Description,
+			Kind:         e.Kind.String(),
+			Value:        val,
+			DefaultValue: e.DefaultValue,
+			MergedValue:  e.MergedValue,
+			Inherited:    e.Inherited,
+			DefinedHere:  e.DefinedHere,
+			Choices:      e.Choices,
+			ReadOnly:     e.ReadOnly,
+			StatusText:   e.StatusText,
+		})
+	}
+
+	ver := docs.GlobalVersion()
+	if scope == config.ScopeProject {
+		ver = docs.ProjectVersion()
+	}
+	return protocol.SettingsGetResult{
+		Scope:            scope.String(),
+		Root:             docs.WorkDir(),
+		Version:          ver,
+		ProjectAvailable: docs.ProjectAvailable(),
+		Rows:             rows,
+	}, nil
+}
+
+func (s *Server) handleSettingsSet(ctx context.Context, raw json.RawMessage) (any, error) {
+	var in protocol.SettingsSetParams
+	if err := json.Unmarshal(raw, &in); err != nil {
+		return nil, &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: err.Error()}
+	}
+	scope, err := parseSettingScope(in.Scope)
+	if err != nil {
+		return nil, err
+	}
+	docs, rel, err := s.openSettingsDocs(scope, in.Root)
+	if err != nil {
+		return nil, err
+	}
+	defer rel()
+
+	ver, err := agent.ApplyScopedSetting(ctx, docs, scope, in.IfVersion, in.Key, in.Value)
+	if err != nil {
+		if errors.Is(err, config.ErrSettingsConflict) {
+			return nil, &jsonrpc.RPCError{Code: protocol.ErrCodeSettingsConflict, Message: err.Error()}
+		}
+		return nil, err
+	}
+	s.rebuildMatchingSessions(ctx, scope, docs.WorkDir())
+	return protocol.SettingsWriteResult{Version: ver}, nil
+}
+
+func (s *Server) handleSettingsClear(ctx context.Context, raw json.RawMessage) (any, error) {
+	var in protocol.SettingsClearParams
+	if err := json.Unmarshal(raw, &in); err != nil {
+		return nil, &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: err.Error()}
+	}
+	scope, err := parseSettingScope(in.Scope)
+	if err != nil {
+		return nil, err
+	}
+	docs, rel, err := s.openSettingsDocs(scope, in.Root)
+	if err != nil {
+		return nil, err
+	}
+	defer rel()
+
+	ver, err := agent.ClearScopedSetting(ctx, docs, scope, in.IfVersion, in.Key)
+	if err != nil {
+		if errors.Is(err, config.ErrSettingsConflict) {
+			return nil, &jsonrpc.RPCError{Code: protocol.ErrCodeSettingsConflict, Message: err.Error()}
+		}
+		return nil, err
+	}
+	s.rebuildMatchingSessions(ctx, scope, docs.WorkDir())
+	return protocol.SettingsWriteResult{Version: ver}, nil
+}
+
+func (s *Server) rebuildMatchingSessions(ctx context.Context, scope config.SettingScope, root string) {
+	s.mu.Lock()
+	list := make([]*managedSession, 0, len(s.sessions))
+	for _, ms := range s.sessions {
+		if scope == config.ScopeGlobal || ms.eng.Root == root {
+			list = append(list, ms)
+		}
+	}
+	s.mu.Unlock()
+
+	for _, ms := range list {
+		if !ms.HasActiveTurn() {
+			_, _, _ = ms.app.RebuildRunner(ctx)
+		}
+	}
+}

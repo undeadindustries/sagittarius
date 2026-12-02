@@ -675,6 +675,29 @@ func (a *App) cycleModel(ctx context.Context, step int) (<-chan ui.StreamEvent, 
 	return out, nil
 }
 
+// SlashOperations returns the flattened list of built-in slash operations.
+func (a *App) SlashOperations() []slash.Operation {
+	if a == nil || a.processor == nil {
+		return nil
+	}
+	return a.processor.Registry().Operations()
+}
+
+// InvokeOperation executes a slash operation directly by its canonical path
+// without parsing a leading slash string.
+func (a *App) InvokeOperation(ctx context.Context, path []string, args string) slash.Result {
+	return a.processor.Invoke(ctx, path, args, a.deps)
+}
+
+// RebuildRunner refreshes the runner and tool catalog from the current
+// Documents snapshot.
+func (a *App) RebuildRunner(ctx context.Context) (string, string, error) {
+	if a == nil || a.deps.Hooks == nil {
+		return "", "", fmt.Errorf("app not initialized")
+	}
+	return a.deps.Hooks.RebuildRunner(ctx)
+}
+
 func (a *App) handleSlash(ctx context.Context, input string) (<-chan ui.StreamEvent, error) {
 	out := make(chan ui.StreamEvent, 8)
 	go func() {
