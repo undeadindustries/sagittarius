@@ -266,6 +266,7 @@ func TestNoCharmIn20Packages(t *testing.T) {
 
 	for _, pkg := range []string{
 		"internal/engine",
+		"internal/daemon",
 		"internal/protocol",
 		"internal/client",
 		"desktop",
