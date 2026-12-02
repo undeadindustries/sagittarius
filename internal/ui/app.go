@@ -14,6 +14,24 @@ type App interface {
 	HandleInput(ctx context.Context, input string) (<-chan StreamEvent, error)
 }
 
+// Image is a validated in-memory image attached to a structured user Prompt.
+type Image struct {
+	MIMEType string
+	Data     []byte
+}
+
+// Prompt represents a structured user turn carrying text and optional images.
+type Prompt struct {
+	Text   string
+	Images []Image
+}
+
+// PromptApp optionally handles structured multimodal prompts; callers fall
+// back to HandleInput(prompt.Text) when an App does not implement PromptApp.
+type PromptApp interface {
+	HandlePrompt(ctx context.Context, prompt Prompt) (<-chan StreamEvent, error)
+}
+
 // ShellInputWriter writes keystrokes into an in-flight shell PTY and manages
 // focus state to suspend auto-backgrounding timers while interactive.
 // Implemented by the agent App; TUI stubs may omit it.

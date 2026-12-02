@@ -1,6 +1,7 @@
 package provider
 
 import (
+	"encoding/base64"
 	"encoding/json"
 	"strconv"
 	"strings"
@@ -9,6 +10,13 @@ import (
 
 	"github.com/undeadindustries/sagittarius/internal/config"
 )
+
+func dataURL(mime string, data []byte) string {
+	if mime == "" {
+		mime = "application/octet-stream"
+	}
+	return "data:" + mime + ";base64," + base64.StdEncoding.EncodeToString(data)
+}
 
 // MessagesToGenaiContents converts provider messages to Gemini Content values.
 func MessagesToGenaiContents(messages []Message) []*genai.Content {
@@ -37,6 +45,8 @@ func partsToGenai(parts []Part) []*genai.Part {
 	for _, part := range parts {
 		var gp *genai.Part
 		switch {
+		case part.InlineData != nil && len(part.InlineData.Data) > 0:
+			gp = genai.NewPartFromBytes(part.InlineData.Data, part.InlineData.MIMEType)
 		case part.Text != "":
 			gp = genai.NewPartFromText(part.Text)
 		case part.FunctionCall != nil:
@@ -505,6 +515,7 @@ func messageToOpenAIMessages(msg Message, legacyCounter *int, pairer *toolCallPa
 	}
 
 	var textParts []string
+	var imageParts []openAIContentPart
 	var reasoningParts []string
 	var toolCalls []openAIToolCall
 	var out []OpenAIMessage
@@ -514,6 +525,11 @@ func messageToOpenAIMessages(msg Message, legacyCounter *int, pairer *toolCallPa
 			reasoningParts = append(reasoningParts, part.Reasoning)
 		}
 		switch {
+		case part.InlineData != nil && len(part.InlineData.Data) > 0:
+			imageParts = append(imageParts, openAIContentPart{
+				Type:     "image_url",
+				ImageURL: &openAIImageURL{URL: dataURL(part.InlineData.MIMEType, part.InlineData.Data)},
+			})
 		case part.FunctionResponse != nil:
 			fr := part.FunctionResponse
 			rawID := pairer.resolve(fr.Name, fr.CallID, "call_"+fr.Name)
@@ -565,18 +581,32 @@ func messageToOpenAIMessages(msg Message, legacyCounter *int, pairer *toolCallPa
 		return out
 	}
 
-	if len(textParts) > 0 || reasoningContent != nil {
-		var content *string
-		if joined := strings.Join(textParts, ""); joined != "" {
-			content = &joined
-		}
+	if len(textParts) > 0 || len(imageParts) > 0 || reasoningContent != nil {
+		joined := strings.Join(textParts, "")
 		role := OpenAIRoleUser
 		if msg.Role == RoleModel {
 			role = OpenAIRoleAssistant
 		}
+		if len(imageParts) == 0 {
+			var content *string
+			if joined != "" {
+				content = &joined
+			}
+			out = append(out, OpenAIMessage{
+				Role:             role,
+				Content:          content,
+				ReasoningContent: reasoningContent,
+			})
+			return out
+		}
+		parts := make([]openAIContentPart, 0, len(imageParts)+1)
+		if joined != "" {
+			parts = append(parts, openAIContentPart{Type: "text", Text: joined})
+		}
+		parts = append(parts, imageParts...)
 		out = append(out, OpenAIMessage{
 			Role:             role,
-			Content:          content,
+			Parts:            parts,
 			ReasoningContent: reasoningContent,
 		})
 	}

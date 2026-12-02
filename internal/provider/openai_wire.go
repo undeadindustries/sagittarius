@@ -25,12 +25,91 @@ const (
 )
 
 // OpenAIMessage is one message in an OpenAI chat completions request.
+// Content stays a string for text-only turns so existing session wire bodies
+// do not change; Parts is emitted as a content array when images are present.
 type OpenAIMessage struct {
+	Role             OpenAIRole          `json:"role"`
+	Content          *string             `json:"content,omitempty"`
+	Parts            []openAIContentPart `json:"-"`
+	ReasoningContent *string             `json:"reasoning_content,omitempty"`
+	ToolCalls        []openAIToolCall    `json:"tool_calls,omitempty"`
+	ToolCallID       string              `json:"tool_call_id,omitempty"`
+}
+
+type openAIContentPart struct {
+	Type     string          `json:"type"`
+	Text     string          `json:"text,omitempty"`
+	ImageURL *openAIImageURL `json:"image_url,omitempty"`
+}
+
+type openAIImageURL struct {
+	URL string `json:"url"`
+}
+
+type openAIMessageWire struct {
 	Role             OpenAIRole       `json:"role"`
-	Content          *string          `json:"content,omitempty"`
+	Content          json.RawMessage  `json:"content,omitempty"`
 	ReasoningContent *string          `json:"reasoning_content,omitempty"`
 	ToolCalls        []openAIToolCall `json:"tool_calls,omitempty"`
 	ToolCallID       string           `json:"tool_call_id,omitempty"`
+}
+
+// MarshalJSON emits content as a JSON string when Parts is empty and as an
+// array of content parts when Parts is populated, preserving ReasoningContent.
+func (m OpenAIMessage) MarshalJSON() ([]byte, error) {
+	var content json.RawMessage
+	switch {
+	case len(m.Parts) > 0:
+		b, err := json.Marshal(m.Parts)
+		if err != nil {
+			return nil, err
+		}
+		content = b
+	case m.Content != nil:
+		b, err := json.Marshal(*m.Content)
+		if err != nil {
+			return nil, err
+		}
+		content = b
+	}
+	return json.Marshal(openAIMessageWire{
+		Role:             m.Role,
+		Content:          content,
+		ReasoningContent: m.ReasoningContent,
+		ToolCalls:        m.ToolCalls,
+		ToolCallID:       m.ToolCallID,
+	})
+}
+
+// UnmarshalJSON decodes OpenAIMessage from either string or array content.
+func (m *OpenAIMessage) UnmarshalJSON(data []byte) error {
+	var w openAIMessageWire
+	if err := json.Unmarshal(data, &w); err != nil {
+		return err
+	}
+	m.Role = w.Role
+	m.ReasoningContent = w.ReasoningContent
+	m.ToolCalls = w.ToolCalls
+	m.ToolCallID = w.ToolCallID
+	m.Content = nil
+	m.Parts = nil
+	if len(w.Content) == 0 || string(w.Content) == "null" {
+		return nil
+	}
+	if w.Content[0] == '"' {
+		var s string
+		if err := json.Unmarshal(w.Content, &s); err != nil {
+			return err
+		}
+		m.Content = &s
+		return nil
+	}
+	var parts []openAIContentPart
+	if err := json.Unmarshal(w.Content, &parts); err != nil {
+		return err
+	}
+	m.Parts = parts
+	return nil
 }
 
 type openAIToolCall struct {

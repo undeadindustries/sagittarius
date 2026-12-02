@@ -25,6 +25,7 @@ import (
 	"github.com/undeadindustries/sagittarius/internal/hooks"
 	"github.com/undeadindustries/sagittarius/internal/modes"
 	"github.com/undeadindustries/sagittarius/internal/prompt"
+	"github.com/undeadindustries/sagittarius/internal/promptimg"
 	"github.com/undeadindustries/sagittarius/internal/provider"
 	"github.com/undeadindustries/sagittarius/internal/session"
 	"github.com/undeadindustries/sagittarius/internal/snapshot"
@@ -1145,11 +1146,20 @@ func setProviderInstanceModel(prov *config.ProvidersSettings, providerID, model 
 
 // RunTurn handles one user message and streams assistant output events.
 func (r *Runner) RunTurn(ctx context.Context, userInput string) (<-chan ui.StreamEvent, error) {
-	userInput = strings.TrimSpace(userInput)
-	if userInput == "" {
+	return r.RunTurnParts(ctx, ui.Prompt{Text: userInput})
+}
+
+// RunTurnParts handles one structured user turn (text plus optional inline
+// images) and streams assistant output events.
+func (r *Runner) RunTurnParts(ctx context.Context, promptIn ui.Prompt) (<-chan ui.StreamEvent, error) {
+	userInput := strings.TrimSpace(promptIn.Text)
+	if userInput == "" && len(promptIn.Images) == 0 {
 		ch := make(chan ui.StreamEvent, 1)
 		close(ch)
 		return ch, nil
+	}
+	if userInput == "" {
+		userInput = "(image)"
 	}
 
 	if _, err := r.generator(); err != nil {
@@ -1168,21 +1178,15 @@ func (r *Runner) RunTurn(ctx context.Context, userInput string) (<-chan ui.Strea
 		return ch, nil
 	}
 
-	// Expand "@path" and "@skill:name" references into the message parts sent to
-	// the model. The scrollback and session history keep the raw text the user
-	// typed; only the model-bound parts gain the injected file content and skill
-	// instructions. A resolution failure (missing file, directory, binary,
-	// outside workspace, unknown skill) aborts the turn with a surfaced error
-	// rather than silently dropping context.
-	//
-	// Subagent prompts are model-generated, not typed into the composer, so
-	// mention expansion must not run on them: a code sample containing a
-	// decorator like @pytest.fixture would otherwise be read as a file
-	// reference and abort the child's turn before it starts.
 	var parts []provider.Part
+	images := append([]ui.Image(nil), promptIn.Images...)
 	if r.isSubagent() {
 		parts = []provider.Part{{Text: userInput}}
 	} else {
+		var extraImgs []ui.Image
+		userInput, extraImgs = pullImageMentions(r.workspace, userInput)
+		images = append(images, extraImgs...)
+
 		var err error
 		parts, err = atmention.Expand(r.workspace, userInput, r.skillResolver())
 		if err != nil {
@@ -1193,6 +1197,22 @@ func (r *Runner) RunTurn(ctx context.Context, userInput string) (<-chan ui.Strea
 			close(ch)
 			return ch, nil
 		}
+	}
+
+	for _, img := range images {
+		normMIME := promptimg.NormalizeMIME(img.MIMEType)
+		if err := promptimg.Validate(normMIME, len(img.Data)); err != nil {
+			r.turnActive.Store(false)
+			ch := make(chan ui.StreamEvent, 2)
+			ch <- ui.StreamEvent{Type: ui.StreamError, Err: err}
+			ch <- ui.StreamEvent{Type: ui.StreamDone}
+			close(ch)
+			return ch, nil
+		}
+		parts = append(parts, provider.Part{InlineData: &provider.InlineData{
+			MIMEType: normMIME,
+			Data:     img.Data,
+		}})
 	}
 
 	r.verboseLog.LogTurnStart(userInput)
@@ -1239,7 +1259,19 @@ func (r *Runner) RunTurn(ctx context.Context, userInput string) (<-chan ui.Strea
 	r.hookTurnIndex++
 	r.historyMu.Unlock()
 	if r.sessionRecorder != nil {
-		r.sessionRecorder.RecordUserMessage(userInput)
+		if len(images) == 0 {
+			r.sessionRecorder.RecordUserMessage(userInput)
+		} else {
+			recordParts := make([]provider.Part, 0, len(images)+1)
+			recordParts = append(recordParts, provider.Part{Text: userInput})
+			for _, img := range images {
+				recordParts = append(recordParts, provider.Part{InlineData: &provider.InlineData{
+					MIMEType: promptimg.NormalizeMIME(img.MIMEType),
+					Data:     img.Data,
+				}})
+			}
+			r.sessionRecorder.RecordUserParts(recordParts)
+		}
 	}
 
 	out := make(chan ui.StreamEvent, 8)

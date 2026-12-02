@@ -170,6 +170,14 @@ func (a *App) HandleInput(ctx context.Context, input string) (<-chan ui.StreamEv
 	return a.runner.RunTurn(ctx, input)
 }
 
+// HandlePrompt implements ui.PromptApp for multimodal turns.
+func (a *App) HandlePrompt(ctx context.Context, prompt ui.Prompt) (<-chan ui.StreamEvent, error) {
+	if len(prompt.Images) == 0 || slash.IsBangInput(prompt.Text) || slash.IsSlashInput(prompt.Text) {
+		return a.HandleInput(ctx, prompt.Text)
+	}
+	return a.runner.RunTurnParts(ctx, prompt)
+}
+
 // ToolkitReport delegates to the hooks implementation to satisfy the TUI toolkitScanner interface.
 func (a *App) ToolkitReport() string {
 	return a.deps.Hooks.ToolkitReport()

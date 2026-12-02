@@ -24,6 +24,9 @@ type Part struct {
 	Reasoning        string
 	FunctionCall     *ToolCall
 	FunctionResponse *FunctionResponse
+	// InlineData carries an in-memory binary attachment (png, jpeg, webp, gif)
+	// on a user turn.
+	InlineData *InlineData
 	// ThoughtSignature carries provider-opaque reasoning metadata that must
 	// round-trip unchanged on model turns: Gemini thoughtSignature bytes and
 	// Anthropic thinking block signature strings.
@@ -31,6 +34,12 @@ type Part struct {
 	// RedactedThinking carries the opaque data payload of an Anthropic
 	// redacted_thinking block so it round-trips unmodified in tool loops.
 	RedactedThinking string
+}
+
+// InlineData is raw binary payload paired with its validated MIME type.
+type InlineData struct {
+	MIMEType string
+	Data     []byte
 }
 
 // FunctionResponse carries the result of a tool invocation back to the model.

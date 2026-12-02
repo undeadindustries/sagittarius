@@ -235,12 +235,20 @@ func (r *Recorder) rotateLocked(newSessionID, filename string) {
 
 // RecordUserMessage appends a user message to the session file.
 func (r *Recorder) RecordUserMessage(text string) {
+	r.RecordUserParts([]provider.Part{{Text: text}})
+}
+
+// RecordUserParts appends a user turn containing text and/or inline images.
+func (r *Recorder) RecordUserParts(parts []provider.Part) {
+	if r == nil {
+		return
+	}
 	r.record(MessageRecord{
 		ID:        newID(),
 		Timestamp: now(),
 		Type:      MessageTypeUser,
 		Origin:    "user",
-		Content:   textParts(text),
+		Content:   providerPartsToParts(parts),
 	})
 }
 

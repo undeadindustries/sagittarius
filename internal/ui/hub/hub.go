@@ -39,6 +39,7 @@ type Hub struct {
 type queuedTurn struct {
 	ctx         context.Context
 	input       string
+	prompt      *ui.Prompt
 	originator  ui.UI
 	attribution string
 	eventCh     chan ui.StreamEvent
@@ -189,10 +190,18 @@ type childAppProxy struct {
 }
 
 func (p *childAppProxy) HandleInput(ctx context.Context, input string) (<-chan ui.StreamEvent, error) {
-	return p.hub.submitInput(ctx, input, p.originator, p.attribution)
+	return p.hub.submitTurn(ctx, input, nil, p.originator, p.attribution)
 }
 
-func (h *Hub) submitInput(ctx context.Context, input string, originator ui.UI, attribution string) (<-chan ui.StreamEvent, error) {
+func (p *childAppProxy) HandlePrompt(ctx context.Context, prompt ui.Prompt) (<-chan ui.StreamEvent, error) {
+	if len(prompt.Images) == 0 {
+		return p.hub.submitTurn(ctx, prompt.Text, nil, p.originator, p.attribution)
+	}
+	cp := prompt
+	return p.hub.submitTurn(ctx, prompt.Text, &cp, p.originator, p.attribution)
+}
+
+func (h *Hub) submitTurn(ctx context.Context, input string, prompt *ui.Prompt, originator ui.UI, attribution string) (<-chan ui.StreamEvent, error) {
 	h.mu.RLock()
 	app := h.realApp
 	h.mu.RUnlock()
@@ -204,6 +213,7 @@ func (h *Hub) submitInput(ctx context.Context, input string, originator ui.UI, a
 	turn := &queuedTurn{
 		ctx:         ctx,
 		input:       input,
+		prompt:      prompt,
 		originator:  originator,
 		attribution: attribution,
 		eventCh:     make(chan ui.StreamEvent, 100),
@@ -274,8 +284,18 @@ func (h *Hub) executeTurn(turn *queuedTurn) {
 		}
 	}
 
-	// 2. Call real App.HandleInput
-	streamCh, err := app.HandleInput(turn.ctx, turn.input)
+	// 2. Call real App.HandlePrompt / HandleInput
+	var streamCh <-chan ui.StreamEvent
+	var err error
+	if turn.prompt != nil {
+		if pa, ok := app.(ui.PromptApp); ok {
+			streamCh, err = pa.HandlePrompt(turn.ctx, *turn.prompt)
+		} else {
+			streamCh, err = app.HandleInput(turn.ctx, turn.input)
+		}
+	} else {
+		streamCh, err = app.HandleInput(turn.ctx, turn.input)
+	}
 	if err != nil {
 		turn.errCh <- err
 		return

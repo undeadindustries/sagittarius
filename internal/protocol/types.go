@@ -1,0 +1,409 @@
+package protocol
+
+// PeerInfo identifies a client or daemon implementation.
+type PeerInfo struct {
+	Name    string `json:"name"`
+	Version string `json:"version"`
+}
+
+// DaemonDescriptor describes the running daemon instance.
+type DaemonDescriptor struct {
+	Version        string `json:"version"`
+	Commit         string `json:"commit,omitempty"`
+	PID            int    `json:"pid"`
+	StartedAt      string `json:"startedAt"`
+	Home           string `json:"home"`
+	SocketPath     string `json:"socketPath,omitempty"`
+	ActiveSessions int    `json:"activeSessions"`
+	ActiveTurns    int    `json:"activeTurns"`
+	RestartPending bool   `json:"restartPending,omitempty"`
+}
+
+// Capabilities advertises optional protocol features supported by a peer.
+type Capabilities struct {
+	Images     bool `json:"images,omitempty"`
+	Operations bool `json:"operations,omitempty"`
+	Settings   bool `json:"settings,omitempty"`
+	ToolHost   bool `json:"toolHost,omitempty"`
+	Overlays   bool `json:"overlays,omitempty"`
+}
+
+// InitializeParams is sent by the client as the first request on a connection.
+type InitializeParams struct {
+	ProtocolVersions []int        `json:"protocolVersions"`
+	Client           PeerInfo     `json:"client"`
+	Capabilities     Capabilities `json:"capabilities"`
+}
+
+// InitializeResult is returned by the daemon from initialize.
+type InitializeResult struct {
+	ProtocolVersion   int              `json:"protocolVersion"`
+	Daemon            DaemonDescriptor `json:"daemon"`
+	Capabilities      Capabilities     `json:"capabilities"`
+	CredentialBackend string           `json:"credentialBackend,omitempty"`
+	HostOS            string           `json:"hostOS"`
+	HostArch          string           `json:"hostArch"`
+}
+
+// DaemonShutdownParams configures daemon/shutdown.
+type DaemonShutdownParams struct {
+	WhenIdle bool `json:"whenIdle,omitempty"`
+}
+
+// DaemonShutdownResult reports whether the daemon shut down immediately or
+// scheduled an idle shutdown/re-exec.
+type DaemonShutdownResult struct {
+	ShuttingDown   bool `json:"shuttingDown"`
+	RestartPending bool `json:"restartPending,omitempty"`
+}
+
+// ProjectRef describes one registered workspace project.
+type ProjectRef struct {
+	Root     string `json:"root"`
+	Slug     string `json:"slug,omitempty"`
+	Sessions int    `json:"sessions"`
+}
+
+// ProjectListResult is the reply to project/list.
+type ProjectListResult struct {
+	Projects []ProjectRef `json:"projects"`
+}
+
+// ProjectOpenParams validates and registers a workspace directory.
+type ProjectOpenParams struct {
+	Root string `json:"root"`
+}
+
+// ProjectCreateParams creates a workspace directory (with optional git init).
+type ProjectCreateParams struct {
+	Path    string `json:"path"`
+	GitInit bool   `json:"gitInit,omitempty"`
+}
+
+// SessionSummary describes a persisted or live session in session/list.
+type SessionSummary struct {
+	SessionID string `json:"sessionId"`
+	Slug      string `json:"slug,omitempty"`
+	Root      string `json:"root,omitempty"`
+	Title     string `json:"title,omitempty"`
+	Branch    string `json:"branch,omitempty"`
+	Model     string `json:"model,omitempty"`
+	Live      bool   `json:"live"`
+	Updated   string `json:"updated,omitempty"`
+}
+
+// SessionListParams filters session/list.
+type SessionListParams struct {
+	Root  string `json:"root,omitempty"`
+	Scope string `json:"scope,omitempty"`
+}
+
+// SessionListResult is the reply to session/list.
+type SessionListResult struct {
+	Sessions []SessionSummary `json:"sessions"`
+}
+
+// SessionNewParams opens a fresh managed session in the daemon.
+type SessionNewParams struct {
+	Root     string `json:"root"`
+	Mode     string `json:"mode,omitempty"`
+	Model    string `json:"model,omitempty"`
+	Approval string `json:"approval,omitempty"`
+	Yolo     bool   `json:"yolo,omitempty"`
+	ReadOnly bool   `json:"readOnly,omitempty"`
+}
+
+// SessionResumeParams opens or attaches to a prior session in Root.
+type SessionResumeParams struct {
+	Root     string `json:"root"`
+	Ref      string `json:"ref"`
+	Mode     string `json:"mode,omitempty"`
+	Model    string `json:"model,omitempty"`
+	Approval string `json:"approval,omitempty"`
+	Yolo     bool   `json:"yolo,omitempty"`
+	ReadOnly bool   `json:"readOnly,omitempty"`
+}
+
+// StatusSnapshot mirrors ui.StatusBar over the wire.
+type StatusSnapshot struct {
+	Mode   string `json:"mode"`
+	Left   string `json:"left,omitempty"`
+	Right  string `json:"right,omitempty"`
+	Detail string `json:"detail,omitempty"`
+}
+
+// SessionHandle describes an opened or resumed managed session.
+type SessionHandle struct {
+	SessionID         string         `json:"sessionId"`
+	Root              string         `json:"root"`
+	Mode              string         `json:"mode"`
+	Model             string         `json:"model,omitempty"`
+	Provider          string         `json:"provider,omitempty"`
+	Yolo              bool           `json:"yolo,omitempty"`
+	NeedsOnboarding   bool           `json:"needsOnboarding,omitempty"`
+	Notice            string         `json:"notice,omitempty"`
+	LoadedMemoryFiles []string       `json:"loadedMemoryFiles,omitempty"`
+	Status            StatusSnapshot `json:"status"`
+	LatestSeq         uint64         `json:"latestSeq"`
+}
+
+// SessionAttachParams subscribes the connection to a live session's event
+// stream, replaying events strictly after AfterSeq.
+type SessionAttachParams struct {
+	SessionID string `json:"sessionId"`
+	AfterSeq  uint64 `json:"afterSeq,omitempty"`
+}
+
+// SessionAttachResult confirms attachment and reports the replay/live cursor.
+type SessionAttachResult struct {
+	Session        SessionHandle        `json:"session"`
+	ReplayedEvents int                  `json:"replayedEvents"`
+	ResyncRequired bool                 `json:"resyncRequired,omitempty"`
+	Pending        []InteractionPayload `json:"pending,omitempty"`
+}
+
+// SessionIDParams identifies a single session for detach, close, snapshot, or
+// ops/list.
+type SessionIDParams struct {
+	SessionID string `json:"sessionId"`
+}
+
+// TranscriptEntry represents one historical message block in session/snapshot.
+type TranscriptEntry struct {
+	Role string `json:"role"`
+	Text string `json:"text"`
+}
+
+// SessionSnapshotResult returns full resynchronization state for a session when
+// a client connects fresh or receives resync_required.
+type SessionSnapshotResult struct {
+	Session    SessionHandle        `json:"session"`
+	LatestSeq  uint64               `json:"latestSeq"`
+	ActiveTurn string               `json:"activeTurn,omitempty"`
+	Transcript []TranscriptEntry    `json:"transcript"`
+	Pending    []InteractionPayload `json:"pending,omitempty"`
+}
+
+// ContentBlock is one multimodal prompt item (text, image, or resource).
+type ContentBlock struct {
+	Type     string `json:"type"`
+	Text     string `json:"text,omitempty"`
+	MIMEType string `json:"mimeType,omitempty"`
+	Data     string `json:"data,omitempty"`
+	URI      string `json:"uri,omitempty"`
+}
+
+// PromptParams starts a non-blocking turn on SessionID.
+type PromptParams struct {
+	SessionID string         `json:"sessionId"`
+	Content   []ContentBlock `json:"content"`
+}
+
+// PromptResult returns immediately once the turn is accepted.
+type PromptResult struct {
+	TurnID string `json:"turnId"`
+}
+
+// CancelParams cancels the active turn (or specific TurnID) on SessionID.
+type CancelParams struct {
+	SessionID string `json:"sessionId"`
+	TurnID    string `json:"turnId,omitempty"`
+}
+
+// AskOption describes one structured choice in an ask_user interaction.
+type AskOption struct {
+	Label       string `json:"label"`
+	Description string `json:"description,omitempty"`
+}
+
+// InteractionPayload carries a pending confirmation or ask_user prompt.
+type InteractionPayload struct {
+	InteractionID string      `json:"interactionId"`
+	Kind          string      `json:"kind"`
+	ToolName      string      `json:"toolName,omitempty"`
+	ToolCallID    string      `json:"toolCallId,omitempty"`
+	Text          string      `json:"text,omitempty"`
+	Diff          string      `json:"diff,omitempty"`
+	Question      string      `json:"question,omitempty"`
+	Options       []AskOption `json:"options,omitempty"`
+	Recommended   int         `json:"recommended,omitempty"`
+	Deadline      string      `json:"deadline"`
+}
+
+// AskAnswerPayload carries a user's answer to an ask_user interaction.
+type AskAnswerPayload struct {
+	Index int    `json:"index"`
+	Text  string `json:"text"`
+}
+
+// InteractionRespondParams submits a client's answer to a pending interaction.
+type InteractionRespondParams struct {
+	SessionID     string            `json:"sessionId,omitempty"`
+	InteractionID string            `json:"interactionId"`
+	Decision      string            `json:"decision,omitempty"`
+	Answer        *AskAnswerPayload `json:"answer,omitempty"`
+	ClientID      string            `json:"clientId,omitempty"`
+}
+
+// InteractionRespondResult acknowledges the winning response.
+type InteractionRespondResult struct {
+	OK bool `json:"ok"`
+}
+
+// OperationDescriptor describes one callable slash operation returned by
+// ops/list.
+type OperationDescriptor struct {
+	Op          string   `json:"op"`
+	Path        []string `json:"path"`
+	Description string   `json:"description"`
+	Args        string   `json:"args,omitempty"`
+	Interactive bool     `json:"interactive,omitempty"`
+	MidTurn     bool     `json:"midTurn,omitempty"`
+	Hidden      bool     `json:"hidden,omitempty"`
+}
+
+// OpsListResult is the reply to ops/list.
+type OpsListResult struct {
+	Operations []OperationDescriptor `json:"operations"`
+}
+
+// OpsInvokeParams invokes a slash operation by canonical space/slash path.
+type OpsInvokeParams struct {
+	SessionID string   `json:"sessionId"`
+	Op        string   `json:"op,omitempty"`
+	Path      []string `json:"path,omitempty"`
+	Args      string   `json:"args,omitempty"`
+}
+
+// OpsInvokeResult returns the synchronous outcome of an operation invocation.
+type OpsInvokeResult struct {
+	Handled    bool   `json:"handled"`
+	Messages   string `json:"messages,omitempty"`
+	OpenDialog string `json:"openDialog,omitempty"`
+	Quit       bool   `json:"quit,omitempty"`
+	TurnID     string `json:"turnId,omitempty"`
+	ThemeName  string `json:"themeName,omitempty"`
+	Clipboard  string `json:"clipboard,omitempty"`
+}
+
+// CompleteParams requests slash or @mention completions for Input at Cursor.
+type CompleteParams struct {
+	SessionID string `json:"sessionId"`
+	Input     string `json:"input"`
+	Cursor    int    `json:"cursor,omitempty"`
+}
+
+// CompleteItem is one completion suggestion.
+type CompleteItem struct {
+	Label       string `json:"label"`
+	Description string `json:"description,omitempty"`
+	Insert      string `json:"insert"`
+	AppendSpace bool   `json:"appendSpace,omitempty"`
+}
+
+// CompleteResult is the reply to complete.
+type CompleteResult struct {
+	Items       []CompleteItem `json:"items"`
+	ReplaceFrom int            `json:"replaceFrom"`
+}
+
+// SettingSchemaRow describes one curated setting from settings/schema.
+type SettingSchemaRow struct {
+	Key          string   `json:"key,omitempty"`
+	Label        string   `json:"label"`
+	Description  string   `json:"description,omitempty"`
+	DefaultValue string   `json:"defaultValue,omitempty"`
+	Kind         string   `json:"kind"`
+	Choices      []string `json:"choices,omitempty"`
+	ReadOnly     bool     `json:"readOnly,omitempty"`
+}
+
+// SettingsSchemaResult is the reply to settings/schema.
+type SettingsSchemaResult struct {
+	Rows []SettingSchemaRow `json:"rows"`
+}
+
+// SettingsGetParams requests scoped setting values for Scope ("global" or
+// "project").
+type SettingsGetParams struct {
+	Scope string `json:"scope"`
+	Root  string `json:"root,omitempty"`
+}
+
+// SettingValueRow pairs schema metadata with current scope values.
+type SettingValueRow struct {
+	Key          string   `json:"key,omitempty"`
+	Label        string   `json:"label"`
+	Description  string   `json:"description,omitempty"`
+	Kind         string   `json:"kind"`
+	Value        string   `json:"value,omitempty"`
+	DefaultValue string   `json:"defaultValue,omitempty"`
+	MergedValue  string   `json:"mergedValue,omitempty"`
+	Inherited    bool     `json:"inherited,omitempty"`
+	DefinedHere  bool     `json:"definedHere,omitempty"`
+	Choices      []string `json:"choices,omitempty"`
+	ReadOnly     bool     `json:"readOnly,omitempty"`
+	StatusText   string   `json:"statusText,omitempty"`
+}
+
+// SettingsGetResult returns the current version and rows for the requested
+// scope.
+type SettingsGetResult struct {
+	Scope            string            `json:"scope"`
+	Root             string            `json:"root,omitempty"`
+	Version          uint64            `json:"version"`
+	ProjectAvailable bool              `json:"projectAvailable"`
+	Rows             []SettingValueRow `json:"rows"`
+}
+
+// SettingsSetParams writes a single setting (or write-only secret) with
+// optional optimistic version guard IfVersion.
+type SettingsSetParams struct {
+	Scope     string `json:"scope"`
+	Root      string `json:"root,omitempty"`
+	Key       string `json:"key"`
+	Value     string `json:"value"`
+	IfVersion uint64 `json:"ifVersion,omitempty"`
+}
+
+// SettingsClearParams removes a single setting from Scope with optional
+// optimistic version guard IfVersion.
+type SettingsClearParams struct {
+	Scope     string `json:"scope"`
+	Root      string `json:"root,omitempty"`
+	Key       string `json:"key"`
+	IfVersion uint64 `json:"ifVersion,omitempty"`
+}
+
+// SettingsWriteResult returns the new version after settings/set or
+// settings/clear.
+type SettingsWriteResult struct {
+	Version uint64 `json:"version"`
+}
+
+// Event is the single sequenced notification payload emitted on NotifyEvent.
+type Event struct {
+	SessionID string `json:"sessionId,omitempty"`
+	Seq       uint64 `json:"seq,omitempty"`
+	TurnID    string `json:"turnId,omitempty"`
+	Type      string `json:"type"`
+
+	Text           string              `json:"text,omitempty"`
+	ToolName       string              `json:"toolName,omitempty"`
+	ToolCallID     string              `json:"toolCallId,omitempty"`
+	Badge          string              `json:"badge,omitempty"`
+	ExitCode       *int                `json:"exitCode,omitempty"`
+	IsError        bool                `json:"isError,omitempty"`
+	Diff           string              `json:"diff,omitempty"`
+	ScrollbackRole string              `json:"scrollbackRole,omitempty"`
+	Dialog         string              `json:"dialog,omitempty"`
+	Status         *StatusSnapshot     `json:"status,omitempty"`
+	Interaction    *InteractionPayload `json:"interaction,omitempty"`
+	InteractionID  string              `json:"interactionId,omitempty"`
+	Decision       string              `json:"decision,omitempty"`
+	AnsweredBy     string              `json:"by,omitempty"`
+	Scope          string              `json:"scope,omitempty"`
+	Root           string              `json:"root,omitempty"`
+	SettingsVer    uint64              `json:"settingsVersion,omitempty"`
+	ProcID         string              `json:"procId,omitempty"`
+}

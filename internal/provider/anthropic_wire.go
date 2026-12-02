@@ -1,6 +1,7 @@
 package provider
 
 import (
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"log/slog"
@@ -57,10 +58,18 @@ type anthropicOutputConfig struct {
 	Effort string `json:"effort,omitempty"`
 }
 
+type anthropicImageSource struct {
+	Type      string `json:"type"`
+	MediaType string `json:"media_type"`
+	Data      string `json:"data"`
+}
+
 type anthropicContentBlock struct {
 	Type string `json:"type"`
 	// Text is used by type="text".
 	Text string `json:"text,omitempty"`
+	// Source is used by type="image".
+	Source *anthropicImageSource `json:"source,omitempty"`
 	// Thinking and Signature are used by type="thinking". Pointer lets an
 	// omitted-display thinking block serialize an explicit empty "thinking": "".
 	Thinking  *string `json:"thinking,omitempty"`
@@ -358,17 +367,17 @@ func messagesToAnthropicMessages(messages []Message, keepReasoningHistory bool) 
 			continue
 		}
 		hasFR := false
-		hasText := false
+		hasUserContent := false
 		for _, p := range msg.Parts {
 			if p.FunctionResponse != nil {
 				hasFR = true
 				break
 			}
-			if strings.TrimSpace(p.Text) != "" {
-				hasText = true
+			if strings.TrimSpace(p.Text) != "" || (p.InlineData != nil && len(p.InlineData.Data) > 0) {
+				hasUserContent = true
 			}
 		}
-		if !hasFR && hasText {
+		if !hasFR && hasUserContent {
 			lastUserTextIdx = i
 		}
 	}
@@ -411,6 +420,20 @@ func messagesToAnthropicMessages(messages []Message, keepReasoningHistory bool) 
 					texts = append(texts, anthropicContentBlock{
 						Type: "text",
 						Text: part.Text,
+					})
+				}
+				if part.InlineData != nil && len(part.InlineData.Data) > 0 {
+					mediaType := part.InlineData.MIMEType
+					if mediaType == "" {
+						mediaType = "image/png"
+					}
+					texts = append(texts, anthropicContentBlock{
+						Type: "image",
+						Source: &anthropicImageSource{
+							Type:      "base64",
+							MediaType: mediaType,
+							Data:      base64.StdEncoding.EncodeToString(part.InlineData.Data),
+						},
 					})
 				}
 			}

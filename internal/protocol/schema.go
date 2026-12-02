@@ -1,0 +1,157 @@
+package protocol
+
+import (
+	"encoding/json"
+	"reflect"
+	"sort"
+	"strings"
+)
+
+// GenerateSchema produces the canonical JSON Schema (Draft 2020-12) for the
+// Protocol v2 wire types using only the Go standard library.
+func GenerateSchema() ([]byte, error) {
+	roots := []any{
+		InitializeParams{},
+		InitializeResult{},
+		DaemonDescriptor{},
+		DaemonShutdownParams{},
+		DaemonShutdownResult{},
+		ProjectListResult{},
+		ProjectOpenParams{},
+		ProjectCreateParams{},
+		SessionListParams{},
+		SessionListResult{},
+		SessionNewParams{},
+		SessionResumeParams{},
+		SessionHandle{},
+		SessionAttachParams{},
+		SessionAttachResult{},
+		SessionIDParams{},
+		SessionSnapshotResult{},
+		ContentBlock{},
+		PromptParams{},
+		PromptResult{},
+		CancelParams{},
+		InteractionPayload{},
+		InteractionRespondParams{},
+		InteractionRespondResult{},
+		OpsListResult{},
+		OpsInvokeParams{},
+		OpsInvokeResult{},
+		CompleteParams{},
+		CompleteResult{},
+		SettingsSchemaResult{},
+		SettingsGetParams{},
+		SettingsGetResult{},
+		SettingsSetParams{},
+		SettingsClearParams{},
+		SettingsWriteResult{},
+		Event{},
+	}
+
+	defs := make(map[string]any)
+	visited := make(map[reflect.Type]bool)
+	for _, r := range roots {
+		buildStructDefs(reflect.TypeOf(r), defs, visited)
+	}
+
+	doc := map[string]any{
+		"$schema":         "https://json-schema.org/draft/2020-12/schema",
+		"$id":             "https://undeadindustries.com/sagittarius/protocol/v2.json",
+		"title":           "Sagittarius Session and ToolHost Protocol v2",
+		"protocolVersion": ProtocolVersion,
+		"$defs":           defs,
+	}
+	b, err := json.MarshalIndent(doc, "", "  ")
+	if err != nil {
+		return nil, err
+	}
+	return append(b, '\n'), nil
+}
+
+func buildStructDefs(t reflect.Type, defs map[string]any, visited map[reflect.Type]bool) {
+	for t.Kind() == reflect.Pointer || t.Kind() == reflect.Slice {
+		t = t.Elem()
+	}
+	if t.Kind() != reflect.Struct || t.Name() == "" || visited[t] {
+		return
+	}
+	visited[t] = true
+
+	props := make(map[string]any)
+	var required []string
+
+	for i := range t.NumField() {
+		f := t.Field(i)
+		if !f.IsExported() {
+			continue
+		}
+		jsonName, omitEmpty, skip := parseJSONTag(f)
+		if skip {
+			continue
+		}
+		props[jsonName] = schemaForType(f.Type, defs, visited)
+		if !omitEmpty && f.Type.Kind() != reflect.Pointer {
+			required = append(required, jsonName)
+		}
+	}
+	sort.Strings(required)
+
+	obj := map[string]any{
+		"type":                 "object",
+		"additionalProperties": false,
+		"properties":           props,
+	}
+	if len(required) > 0 {
+		obj["required"] = required
+	}
+	defs[t.Name()] = obj
+}
+
+func schemaForType(t reflect.Type, defs map[string]any, visited map[reflect.Type]bool) map[string]any {
+	for t.Kind() == reflect.Pointer {
+		t = t.Elem()
+	}
+	switch t.Kind() {
+	case reflect.String:
+		return map[string]any{"type": "string"}
+	case reflect.Bool:
+		return map[string]any{"type": "boolean"}
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
+		reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
+		return map[string]any{"type": "integer"}
+	case reflect.Float32, reflect.Float64:
+		return map[string]any{"type": "number"}
+	case reflect.Slice:
+		return map[string]any{
+			"type":  "array",
+			"items": schemaForType(t.Elem(), defs, visited),
+		}
+	case reflect.Struct:
+		if t.Name() != "" {
+			buildStructDefs(t, defs, visited)
+			return map[string]any{"$ref": "#/$defs/" + t.Name()}
+		}
+		return map[string]any{"type": "object"}
+	default:
+		return map[string]any{}
+	}
+}
+
+func parseJSONTag(f reflect.StructField) (name string, omitEmpty, skip bool) {
+	tag := f.Tag.Get("json")
+	if tag == "-" {
+		return "", false, true
+	}
+	parts := strings.Split(tag, ",")
+	name = parts[0]
+	if name == "" {
+		name = f.Name
+	}
+	for _, opt := range parts[1:] {
+		if opt == "omitempty" {
+			omitEmpty = true
+		}
+	}
+	return name, omitEmpty, false
+}

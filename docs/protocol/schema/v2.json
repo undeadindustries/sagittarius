@@ -1,0 +1,1137 @@
+{
+  "$defs": {
+    "AskAnswerPayload": {
+      "additionalProperties": false,
+      "properties": {
+        "index": {
+          "type": "integer"
+        },
+        "text": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "index",
+        "text"
+      ],
+      "type": "object"
+    },
+    "AskOption": {
+      "additionalProperties": false,
+      "properties": {
+        "description": {
+          "type": "string"
+        },
+        "label": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "label"
+      ],
+      "type": "object"
+    },
+    "CancelParams": {
+      "additionalProperties": false,
+      "properties": {
+        "sessionId": {
+          "type": "string"
+        },
+        "turnId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "sessionId"
+      ],
+      "type": "object"
+    },
+    "Capabilities": {
+      "additionalProperties": false,
+      "properties": {
+        "images": {
+          "type": "boolean"
+        },
+        "operations": {
+          "type": "boolean"
+        },
+        "overlays": {
+          "type": "boolean"
+        },
+        "settings": {
+          "type": "boolean"
+        },
+        "toolHost": {
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    },
+    "CompleteItem": {
+      "additionalProperties": false,
+      "properties": {
+        "appendSpace": {
+          "type": "boolean"
+        },
+        "description": {
+          "type": "string"
+        },
+        "insert": {
+          "type": "string"
+        },
+        "label": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "insert",
+        "label"
+      ],
+      "type": "object"
+    },
+    "CompleteParams": {
+      "additionalProperties": false,
+      "properties": {
+        "cursor": {
+          "type": "integer"
+        },
+        "input": {
+          "type": "string"
+        },
+        "sessionId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "input",
+        "sessionId"
+      ],
+      "type": "object"
+    },
+    "CompleteResult": {
+      "additionalProperties": false,
+      "properties": {
+        "items": {
+          "items": {
+            "$ref": "#/$defs/CompleteItem"
+          },
+          "type": "array"
+        },
+        "replaceFrom": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "items",
+        "replaceFrom"
+      ],
+      "type": "object"
+    },
+    "ContentBlock": {
+      "additionalProperties": false,
+      "properties": {
+        "data": {
+          "type": "string"
+        },
+        "mimeType": {
+          "type": "string"
+        },
+        "text": {
+          "type": "string"
+        },
+        "type": {
+          "type": "string"
+        },
+        "uri": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "type"
+      ],
+      "type": "object"
+    },
+    "DaemonDescriptor": {
+      "additionalProperties": false,
+      "properties": {
+        "activeSessions": {
+          "type": "integer"
+        },
+        "activeTurns": {
+          "type": "integer"
+        },
+        "commit": {
+          "type": "string"
+        },
+        "home": {
+          "type": "string"
+        },
+        "pid": {
+          "type": "integer"
+        },
+        "restartPending": {
+          "type": "boolean"
+        },
+        "socketPath": {
+          "type": "string"
+        },
+        "startedAt": {
+          "type": "string"
+        },
+        "version": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "activeSessions",
+        "activeTurns",
+        "home",
+        "pid",
+        "startedAt",
+        "version"
+      ],
+      "type": "object"
+    },
+    "DaemonShutdownParams": {
+      "additionalProperties": false,
+      "properties": {
+        "whenIdle": {
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    },
+    "DaemonShutdownResult": {
+      "additionalProperties": false,
+      "properties": {
+        "restartPending": {
+          "type": "boolean"
+        },
+        "shuttingDown": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "shuttingDown"
+      ],
+      "type": "object"
+    },
+    "Event": {
+      "additionalProperties": false,
+      "properties": {
+        "badge": {
+          "type": "string"
+        },
+        "by": {
+          "type": "string"
+        },
+        "decision": {
+          "type": "string"
+        },
+        "dialog": {
+          "type": "string"
+        },
+        "diff": {
+          "type": "string"
+        },
+        "exitCode": {
+          "type": "integer"
+        },
+        "interaction": {
+          "$ref": "#/$defs/InteractionPayload"
+        },
+        "interactionId": {
+          "type": "string"
+        },
+        "isError": {
+          "type": "boolean"
+        },
+        "procId": {
+          "type": "string"
+        },
+        "root": {
+          "type": "string"
+        },
+        "scope": {
+          "type": "string"
+        },
+        "scrollbackRole": {
+          "type": "string"
+        },
+        "seq": {
+          "type": "integer"
+        },
+        "sessionId": {
+          "type": "string"
+        },
+        "settingsVersion": {
+          "type": "integer"
+        },
+        "status": {
+          "$ref": "#/$defs/StatusSnapshot"
+        },
+        "text": {
+          "type": "string"
+        },
+        "toolCallId": {
+          "type": "string"
+        },
+        "toolName": {
+          "type": "string"
+        },
+        "turnId": {
+          "type": "string"
+        },
+        "type": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "type"
+      ],
+      "type": "object"
+    },
+    "InitializeParams": {
+      "additionalProperties": false,
+      "properties": {
+        "capabilities": {
+          "$ref": "#/$defs/Capabilities"
+        },
+        "client": {
+          "$ref": "#/$defs/PeerInfo"
+        },
+        "protocolVersions": {
+          "items": {
+            "type": "integer"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "capabilities",
+        "client",
+        "protocolVersions"
+      ],
+      "type": "object"
+    },
+    "InitializeResult": {
+      "additionalProperties": false,
+      "properties": {
+        "capabilities": {
+          "$ref": "#/$defs/Capabilities"
+        },
+        "credentialBackend": {
+          "type": "string"
+        },
+        "daemon": {
+          "$ref": "#/$defs/DaemonDescriptor"
+        },
+        "hostArch": {
+          "type": "string"
+        },
+        "hostOS": {
+          "type": "string"
+        },
+        "protocolVersion": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "capabilities",
+        "daemon",
+        "hostArch",
+        "hostOS",
+        "protocolVersion"
+      ],
+      "type": "object"
+    },
+    "InteractionPayload": {
+      "additionalProperties": false,
+      "properties": {
+        "deadline": {
+          "type": "string"
+        },
+        "diff": {
+          "type": "string"
+        },
+        "interactionId": {
+          "type": "string"
+        },
+        "kind": {
+          "type": "string"
+        },
+        "options": {
+          "items": {
+            "$ref": "#/$defs/AskOption"
+          },
+          "type": "array"
+        },
+        "question": {
+          "type": "string"
+        },
+        "recommended": {
+          "type": "integer"
+        },
+        "text": {
+          "type": "string"
+        },
+        "toolCallId": {
+          "type": "string"
+        },
+        "toolName": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "deadline",
+        "interactionId",
+        "kind"
+      ],
+      "type": "object"
+    },
+    "InteractionRespondParams": {
+      "additionalProperties": false,
+      "properties": {
+        "answer": {
+          "$ref": "#/$defs/AskAnswerPayload"
+        },
+        "clientId": {
+          "type": "string"
+        },
+        "decision": {
+          "type": "string"
+        },
+        "interactionId": {
+          "type": "string"
+        },
+        "sessionId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "interactionId"
+      ],
+      "type": "object"
+    },
+    "InteractionRespondResult": {
+      "additionalProperties": false,
+      "properties": {
+        "ok": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "ok"
+      ],
+      "type": "object"
+    },
+    "OperationDescriptor": {
+      "additionalProperties": false,
+      "properties": {
+        "args": {
+          "type": "string"
+        },
+        "description": {
+          "type": "string"
+        },
+        "hidden": {
+          "type": "boolean"
+        },
+        "interactive": {
+          "type": "boolean"
+        },
+        "midTurn": {
+          "type": "boolean"
+        },
+        "op": {
+          "type": "string"
+        },
+        "path": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "description",
+        "op",
+        "path"
+      ],
+      "type": "object"
+    },
+    "OpsInvokeParams": {
+      "additionalProperties": false,
+      "properties": {
+        "args": {
+          "type": "string"
+        },
+        "op": {
+          "type": "string"
+        },
+        "path": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "sessionId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "sessionId"
+      ],
+      "type": "object"
+    },
+    "OpsInvokeResult": {
+      "additionalProperties": false,
+      "properties": {
+        "clipboard": {
+          "type": "string"
+        },
+        "handled": {
+          "type": "boolean"
+        },
+        "messages": {
+          "type": "string"
+        },
+        "openDialog": {
+          "type": "string"
+        },
+        "quit": {
+          "type": "boolean"
+        },
+        "themeName": {
+          "type": "string"
+        },
+        "turnId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "handled"
+      ],
+      "type": "object"
+    },
+    "OpsListResult": {
+      "additionalProperties": false,
+      "properties": {
+        "operations": {
+          "items": {
+            "$ref": "#/$defs/OperationDescriptor"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "operations"
+      ],
+      "type": "object"
+    },
+    "PeerInfo": {
+      "additionalProperties": false,
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "version": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "version"
+      ],
+      "type": "object"
+    },
+    "ProjectCreateParams": {
+      "additionalProperties": false,
+      "properties": {
+        "gitInit": {
+          "type": "boolean"
+        },
+        "path": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "path"
+      ],
+      "type": "object"
+    },
+    "ProjectListResult": {
+      "additionalProperties": false,
+      "properties": {
+        "projects": {
+          "items": {
+            "$ref": "#/$defs/ProjectRef"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "projects"
+      ],
+      "type": "object"
+    },
+    "ProjectOpenParams": {
+      "additionalProperties": false,
+      "properties": {
+        "root": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "root"
+      ],
+      "type": "object"
+    },
+    "ProjectRef": {
+      "additionalProperties": false,
+      "properties": {
+        "root": {
+          "type": "string"
+        },
+        "sessions": {
+          "type": "integer"
+        },
+        "slug": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "root",
+        "sessions"
+      ],
+      "type": "object"
+    },
+    "PromptParams": {
+      "additionalProperties": false,
+      "properties": {
+        "content": {
+          "items": {
+            "$ref": "#/$defs/ContentBlock"
+          },
+          "type": "array"
+        },
+        "sessionId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "content",
+        "sessionId"
+      ],
+      "type": "object"
+    },
+    "PromptResult": {
+      "additionalProperties": false,
+      "properties": {
+        "turnId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "turnId"
+      ],
+      "type": "object"
+    },
+    "SessionAttachParams": {
+      "additionalProperties": false,
+      "properties": {
+        "afterSeq": {
+          "type": "integer"
+        },
+        "sessionId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "sessionId"
+      ],
+      "type": "object"
+    },
+    "SessionAttachResult": {
+      "additionalProperties": false,
+      "properties": {
+        "pending": {
+          "items": {
+            "$ref": "#/$defs/InteractionPayload"
+          },
+          "type": "array"
+        },
+        "replayedEvents": {
+          "type": "integer"
+        },
+        "resyncRequired": {
+          "type": "boolean"
+        },
+        "session": {
+          "$ref": "#/$defs/SessionHandle"
+        }
+      },
+      "required": [
+        "replayedEvents",
+        "session"
+      ],
+      "type": "object"
+    },
+    "SessionHandle": {
+      "additionalProperties": false,
+      "properties": {
+        "latestSeq": {
+          "type": "integer"
+        },
+        "loadedMemoryFiles": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "mode": {
+          "type": "string"
+        },
+        "model": {
+          "type": "string"
+        },
+        "needsOnboarding": {
+          "type": "boolean"
+        },
+        "notice": {
+          "type": "string"
+        },
+        "provider": {
+          "type": "string"
+        },
+        "root": {
+          "type": "string"
+        },
+        "sessionId": {
+          "type": "string"
+        },
+        "status": {
+          "$ref": "#/$defs/StatusSnapshot"
+        },
+        "yolo": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "latestSeq",
+        "mode",
+        "root",
+        "sessionId",
+        "status"
+      ],
+      "type": "object"
+    },
+    "SessionIDParams": {
+      "additionalProperties": false,
+      "properties": {
+        "sessionId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "sessionId"
+      ],
+      "type": "object"
+    },
+    "SessionListParams": {
+      "additionalProperties": false,
+      "properties": {
+        "root": {
+          "type": "string"
+        },
+        "scope": {
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "SessionListResult": {
+      "additionalProperties": false,
+      "properties": {
+        "sessions": {
+          "items": {
+            "$ref": "#/$defs/SessionSummary"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "sessions"
+      ],
+      "type": "object"
+    },
+    "SessionNewParams": {
+      "additionalProperties": false,
+      "properties": {
+        "approval": {
+          "type": "string"
+        },
+        "mode": {
+          "type": "string"
+        },
+        "model": {
+          "type": "string"
+        },
+        "readOnly": {
+          "type": "boolean"
+        },
+        "root": {
+          "type": "string"
+        },
+        "yolo": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "root"
+      ],
+      "type": "object"
+    },
+    "SessionResumeParams": {
+      "additionalProperties": false,
+      "properties": {
+        "approval": {
+          "type": "string"
+        },
+        "mode": {
+          "type": "string"
+        },
+        "model": {
+          "type": "string"
+        },
+        "readOnly": {
+          "type": "boolean"
+        },
+        "ref": {
+          "type": "string"
+        },
+        "root": {
+          "type": "string"
+        },
+        "yolo": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "ref",
+        "root"
+      ],
+      "type": "object"
+    },
+    "SessionSnapshotResult": {
+      "additionalProperties": false,
+      "properties": {
+        "activeTurn": {
+          "type": "string"
+        },
+        "latestSeq": {
+          "type": "integer"
+        },
+        "pending": {
+          "items": {
+            "$ref": "#/$defs/InteractionPayload"
+          },
+          "type": "array"
+        },
+        "session": {
+          "$ref": "#/$defs/SessionHandle"
+        },
+        "transcript": {
+          "items": {
+            "$ref": "#/$defs/TranscriptEntry"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "latestSeq",
+        "session",
+        "transcript"
+      ],
+      "type": "object"
+    },
+    "SessionSummary": {
+      "additionalProperties": false,
+      "properties": {
+        "branch": {
+          "type": "string"
+        },
+        "live": {
+          "type": "boolean"
+        },
+        "model": {
+          "type": "string"
+        },
+        "root": {
+          "type": "string"
+        },
+        "sessionId": {
+          "type": "string"
+        },
+        "slug": {
+          "type": "string"
+        },
+        "title": {
+          "type": "string"
+        },
+        "updated": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "live",
+        "sessionId"
+      ],
+      "type": "object"
+    },
+    "SettingSchemaRow": {
+      "additionalProperties": false,
+      "properties": {
+        "choices": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "defaultValue": {
+          "type": "string"
+        },
+        "description": {
+          "type": "string"
+        },
+        "key": {
+          "type": "string"
+        },
+        "kind": {
+          "type": "string"
+        },
+        "label": {
+          "type": "string"
+        },
+        "readOnly": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "kind",
+        "label"
+      ],
+      "type": "object"
+    },
+    "SettingValueRow": {
+      "additionalProperties": false,
+      "properties": {
+        "choices": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "defaultValue": {
+          "type": "string"
+        },
+        "definedHere": {
+          "type": "boolean"
+        },
+        "description": {
+          "type": "string"
+        },
+        "inherited": {
+          "type": "boolean"
+        },
+        "key": {
+          "type": "string"
+        },
+        "kind": {
+          "type": "string"
+        },
+        "label": {
+          "type": "string"
+        },
+        "mergedValue": {
+          "type": "string"
+        },
+        "readOnly": {
+          "type": "boolean"
+        },
+        "statusText": {
+          "type": "string"
+        },
+        "value": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "kind",
+        "label"
+      ],
+      "type": "object"
+    },
+    "SettingsClearParams": {
+      "additionalProperties": false,
+      "properties": {
+        "ifVersion": {
+          "type": "integer"
+        },
+        "key": {
+          "type": "string"
+        },
+        "root": {
+          "type": "string"
+        },
+        "scope": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "key",
+        "scope"
+      ],
+      "type": "object"
+    },
+    "SettingsGetParams": {
+      "additionalProperties": false,
+      "properties": {
+        "root": {
+          "type": "string"
+        },
+        "scope": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "scope"
+      ],
+      "type": "object"
+    },
+    "SettingsGetResult": {
+      "additionalProperties": false,
+      "properties": {
+        "projectAvailable": {
+          "type": "boolean"
+        },
+        "root": {
+          "type": "string"
+        },
+        "rows": {
+          "items": {
+            "$ref": "#/$defs/SettingValueRow"
+          },
+          "type": "array"
+        },
+        "scope": {
+          "type": "string"
+        },
+        "version": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "projectAvailable",
+        "rows",
+        "scope",
+        "version"
+      ],
+      "type": "object"
+    },
+    "SettingsSchemaResult": {
+      "additionalProperties": false,
+      "properties": {
+        "rows": {
+          "items": {
+            "$ref": "#/$defs/SettingSchemaRow"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "rows"
+      ],
+      "type": "object"
+    },
+    "SettingsSetParams": {
+      "additionalProperties": false,
+      "properties": {
+        "ifVersion": {
+          "type": "integer"
+        },
+        "key": {
+          "type": "string"
+        },
+        "root": {
+          "type": "string"
+        },
+        "scope": {
+          "type": "string"
+        },
+        "value": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "key",
+        "scope",
+        "value"
+      ],
+      "type": "object"
+    },
+    "SettingsWriteResult": {
+      "additionalProperties": false,
+      "properties": {
+        "version": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "version"
+      ],
+      "type": "object"
+    },
+    "StatusSnapshot": {
+      "additionalProperties": false,
+      "properties": {
+        "detail": {
+          "type": "string"
+        },
+        "left": {
+          "type": "string"
+        },
+        "mode": {
+          "type": "string"
+        },
+        "right": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "mode"
+      ],
+      "type": "object"
+    },
+    "TranscriptEntry": {
+      "additionalProperties": false,
+      "properties": {
+        "role": {
+          "type": "string"
+        },
+        "text": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "role",
+        "text"
+      ],
+      "type": "object"
+    }
+  },
+  "$id": "https://undeadindustries.com/sagittarius/protocol/v2.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "protocolVersion": 2,
+  "title": "Sagittarius Session and ToolHost Protocol v2"
+}

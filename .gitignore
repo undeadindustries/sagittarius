@@ -39,6 +39,7 @@ coverage.html
 *.json
 !internal/config/testdata/*.json
 !internal/trajectory/testdata/*.json
+!docs/protocol/schema/*.json
 
 # Sagittarius runtime (if we add local state later)
 .sagittarius/
