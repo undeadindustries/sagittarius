@@ -19,6 +19,7 @@ import (
 	"github.com/undeadindustries/sagittarius/internal/goal"
 	"github.com/undeadindustries/sagittarius/internal/grill"
 	"github.com/undeadindustries/sagittarius/internal/hooks"
+	"github.com/undeadindustries/sagittarius/internal/lsp"
 	"github.com/undeadindustries/sagittarius/internal/modes"
 	"github.com/undeadindustries/sagittarius/internal/provider"
 	"github.com/undeadindustries/sagittarius/internal/session"
@@ -58,6 +59,16 @@ type Options struct {
 	// Host abstracts filesystem, process, and environment access for tools,
 	// snapshots, and child servers. Nil defaults to tools.LocalHost.
 	Host tools.Host
+	// StoreRegistry, when non-nil, binds session Documents to the daemon's
+	// shared GlobalStore and per-project ProjectStore so concurrent writes
+	// across sessions never lose updates.
+	StoreRegistry *config.StoreRegistry
+	// LSPPool, when non-nil, shares an externally refcounted project LSP pool
+	// across sessions on the same workspace.
+	LSPPool *lsp.Pool
+	// OnClose is invoked once at the end of Session.Close() (and on partial
+	// startup failure) so callers can release refcounted project resources.
+	OnClose func()
 }
 
 // Session bundles a constructed Runner, Runtime, and settings Documents for one
@@ -70,8 +81,10 @@ type Session struct {
 	BaseProviderID string
 	Root           string
 
-	closeOnce sync.Once
-	closeErr  error
+	docsRelease func()
+	onClose     func()
+	closeOnce   sync.Once
+	closeErr    error
 }
 
 // Close releases the runner (firing SessionEnd, dropping liveness, and closing
@@ -92,6 +105,12 @@ func (s *Session) Close() error {
 			if err := s.Runtime.Close(); err != nil && first == nil {
 				first = err
 			}
+		}
+		if s.docsRelease != nil {
+			s.docsRelease()
+		}
+		if s.onClose != nil {
+			s.onClose()
 		}
 		s.closeErr = first
 	})
@@ -122,9 +141,29 @@ func OpenSession(ctx context.Context, opts Options) (*Session, error) {
 		return nil, fmt.Errorf("open session: session id is required")
 	}
 
-	docs, err := config.LoadDocuments(root)
+	abortEarly := func() {
+		if opts.OnClose != nil {
+			opts.OnClose()
+		}
+	}
+
+	var docs *config.Documents
+	var docsRelease func()
+	var err error
+	if opts.StoreRegistry != nil {
+		docs, docsRelease, err = opts.StoreRegistry.OpenDocuments(root)
+	} else {
+		docs, err = config.LoadDocuments(root)
+	}
 	if err != nil {
+		abortEarly()
 		return nil, err
+	}
+	releaseDocs := func() {
+		if docsRelease != nil {
+			docsRelease()
+		}
+		abortEarly()
 	}
 
 	// Clean up any stale (provider, model) pins on startup. Project pins are
@@ -174,6 +213,7 @@ func OpenSession(ctx context.Context, opts Options) (*Session, error) {
 	if !needsSetup {
 		endpoint, err = provider.ResolveEndpointConfig(effectiveSettings)
 		if err != nil {
+			releaseDocs()
 			return nil, err
 		}
 	}
@@ -191,6 +231,7 @@ func OpenSession(ctx context.Context, opts Options) (*Session, error) {
 	gen, genErr := provider.NewContentGenerator(ctx, effectiveSettings)
 	if genErr != nil {
 		if !needsSetup && (!opts.Interactive || !errors.Is(genErr, credentials.ErrAPIKeyMissing)) {
+			releaseDocs()
 			return nil, genErr
 		}
 	}
@@ -215,6 +256,7 @@ func OpenSession(ctx context.Context, opts Options) (*Session, error) {
 		Settings:                 settings,
 		WorkDir:                  root,
 		Host:                     host,
+		LSPPool:                  opts.LSPPool,
 		ClientName:               "sagittarius",
 		ClientVersion:            version.String(),
 		Trusted:                  true,
@@ -233,6 +275,7 @@ func OpenSession(ctx context.Context, opts Options) (*Session, error) {
 		SkillsEnabled:            &skillsEnabled,
 	})
 	if err != nil {
+		releaseDocs()
 		return nil, err
 	}
 
@@ -246,6 +289,7 @@ func OpenSession(ctx context.Context, opts Options) (*Session, error) {
 			_ = verboseLog.Close()
 		}
 		_ = runtime.Close()
+		releaseDocs()
 	}
 
 	var sessRecorder *session.Recorder
@@ -420,6 +464,8 @@ func OpenSession(ctx context.Context, opts Options) (*Session, error) {
 		SessionID:      sessID,
 		BaseProviderID: baseProviderID,
 		Root:           runner.WorkDir(),
+		docsRelease:    docsRelease,
+		onClose:        opts.OnClose,
 	}, nil
 }
 

@@ -51,6 +51,8 @@ func TestNeedsProviderSetup(t *testing.T) {
 
 func withEmptyCredentials(t *testing.T, fn func(t *testing.T)) {
 	t.Helper()
+	t.Setenv("GEMINI_API_KEY", "")
+	t.Setenv("GOOGLE_API_KEY", "")
 	credentials.SetStoreFactoryForTesting(func(string) credentials.Store {
 		return stubCredentialStore{}
 	})

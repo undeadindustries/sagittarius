@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/user"
 	"path/filepath"
 	"sync"
 
@@ -28,15 +29,15 @@ const (
 // fileStore implements Store using an AES-256-GCM encrypted JSON file.
 // Format mirrors fork FileKeychain for cross-tool compatibility.
 type fileStore struct {
-	service string
-	path    string
-	key     []byte
+	service    string
+	path       string
+	key        []byte
+	legacyKeys [][]byte
 }
 
 var (
-	sharedFileStore     *fileStore
-	sharedFileStoreErr  error
-	sharedFileStoreOnce sync.Once
+	fileStoreCfgMu  sync.Mutex
+	sharedFileStore *fileStore
 	// fileStoreMu serializes access to the shared on-disk credentials file.
 	// fileStore instances are created per call (sharedEncryptedFileStore returns
 	// a fresh struct sharing the same path), so the guard must be package-global,
@@ -49,66 +50,118 @@ var (
 
 // SetCredentialsPathForTesting overrides ~/.sagittarius/sagittarius-credentials.json for tests.
 func SetCredentialsPathForTesting(path string) {
+	fileStoreCfgMu.Lock()
+	defer fileStoreCfgMu.Unlock()
 	credentialsPathForTesting = path
 	sharedFileStore = nil
-	sharedFileStoreErr = nil
-	sharedFileStoreOnce = sync.Once{}
+}
+
+func resetSharedFileStore() {
+	fileStoreCfgMu.Lock()
+	defer fileStoreCfgMu.Unlock()
+	credentialsPathForTesting = ""
+	sharedFileStore = nil
 }
 
 func sharedEncryptedFileStore(service string) (*fileStore, error) {
-	sharedFileStoreOnce.Do(func() {
+	fileStoreCfgMu.Lock()
+	cached := sharedFileStore
+	testPath := credentialsPathForTesting
+	fileStoreCfgMu.Unlock()
+
+	if cached == nil {
 		var path string
-		if credentialsPathForTesting != "" {
-			path = credentialsPathForTesting
+		if testPath != "" {
+			path = testPath
 		} else {
 			dir, err := config.ResolveSagittariusDir()
 			if err != nil {
-				sharedFileStoreErr = fmt.Errorf("resolve gemini dir: %w", err)
-				return
+				return nil, fmt.Errorf("resolve sagittarius dir: %w", err)
 			}
 			path = filepath.Join(dir, fileCredentialsName)
 		}
-		key, err := deriveFileEncryptionKey()
+		primaryKey, legacyKeys, err := deriveFileEncryptionKeys()
 		if err != nil {
-			sharedFileStoreErr = err
-			return
+			return nil, err
 		}
-		sharedFileStore = &fileStore{
-			path: path,
-			key:  key,
+		built := &fileStore{
+			path:       path,
+			key:        primaryKey,
+			legacyKeys: legacyKeys,
 		}
-	})
-	if sharedFileStoreErr != nil {
-		return nil, sharedFileStoreErr
+		fileStoreCfgMu.Lock()
+		if sharedFileStore == nil && credentialsPathForTesting == testPath {
+			sharedFileStore = built
+		}
+		if sharedFileStore != nil {
+			cached = sharedFileStore
+		} else {
+			cached = built
+		}
+		fileStoreCfgMu.Unlock()
 	}
+
 	return &fileStore{
-		service: service,
-		path:    sharedFileStore.path,
-		key:     sharedFileStore.key,
+		service:    service,
+		path:       cached.path,
+		key:        cached.key,
+		legacyKeys: cached.legacyKeys,
 	}, nil
 }
 
-func deriveFileEncryptionKey() ([]byte, error) {
+// deriveFileEncryptionKeys derives the primary key from os/user (stable under
+// launchd/systemd where $USER may be unset) plus fallback keys from legacy
+// environment/home-directory salts so existing credential files continue to
+// decrypt seamlessly.
+func deriveFileEncryptionKeys() ([]byte, [][]byte, error) {
 	hostname, err := os.Hostname()
 	if err != nil {
-		return nil, fmt.Errorf("hostname: %w", err)
+		return nil, nil, fmt.Errorf("hostname: %w", err)
 	}
-	user, err := currentUsername()
+	candidates := candidateUsernames()
+	if len(candidates) == 0 {
+		return nil, nil, errors.New("credentials: cannot determine current user")
+	}
+	primary, err := deriveSaltKey(hostname, candidates[0])
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	salt := hostname + "-" + user + "-" + scryptSaltSuffix
+	var fallbacks [][]byte
+	for _, alt := range candidates[1:] {
+		if k, kErr := deriveSaltKey(hostname, alt); kErr == nil {
+			fallbacks = append(fallbacks, k)
+		}
+	}
+	return primary, fallbacks, nil
+}
+
+func deriveSaltKey(hostname, username string) ([]byte, error) {
+	salt := hostname + "-" + username + "-" + scryptSaltSuffix
 	return scrypt.Key([]byte(scryptPassword), []byte(salt), 16384, 8, 1, 32)
 }
 
-func currentUsername() (string, error) {
-	if u := os.Getenv("USER"); u != "" {
-		return u, nil
+func candidateUsernames() []string {
+	var list []string
+	add := func(v string) {
+		if v == "" {
+			return
+		}
+		for _, existing := range list {
+			if existing == v {
+				return
+			}
+		}
+		list = append(list, v)
 	}
-	if u := os.Getenv("USERNAME"); u != "" {
-		return u, nil
+	if u, err := user.Current(); err == nil && u != nil {
+		add(u.Username)
 	}
-	return os.UserHomeDir()
+	add(os.Getenv("USER"))
+	add(os.Getenv("USERNAME"))
+	if home, err := os.UserHomeDir(); err == nil {
+		add(home)
+	}
+	return list
 }
 
 func (f *fileStore) Get(_ context.Context, account string) (string, error) {
@@ -183,6 +236,15 @@ func (f *fileStore) loadData() (map[string]map[string]string, error) {
 		return nil, fmt.Errorf("read credentials file: %w", err)
 	}
 	plain, err := decryptFilePayload(raw, f.key)
+	if err != nil {
+		for _, legacyKey := range f.legacyKeys {
+			if p, lErr := decryptFilePayload(raw, legacyKey); lErr == nil {
+				plain = p
+				err = nil
+				break
+			}
+		}
+	}
 	if err != nil {
 		return nil, fmt.Errorf("decrypt credentials at %s: %w", f.path, err)
 	}

@@ -17,13 +17,14 @@ import (
 
 // Runtime wires MCP, skills, extensions, and the tool catalog for one session.
 type Runtime struct {
-	Catalog  *Catalog
-	Agents   *agents.Registry
-	Settings *config.Settings
-	BgMgr    *bgproc.Manager
-	LSPPool  *lsp.Pool
-	workDir  string
-	host     tools.Host
+	Catalog     *Catalog
+	Agents      *agents.Registry
+	Settings    *config.Settings
+	BgMgr       *bgproc.Manager
+	LSPPool     *lsp.Pool
+	ownsLSPPool bool
+	workDir     string
+	host        tools.Host
 	// fileState is shared by the parent runner and every subagent it launches,
 	// so a write by one is visible as staleness to the others.
 	fileState *tools.FileStateRegistry
@@ -50,9 +51,13 @@ func (r *Runtime) FileState() *tools.FileStateRegistry {
 
 // RuntimeConfig configures session-scoped MCP/skills/extensions services.
 type RuntimeConfig struct {
-	Settings      *config.Settings
-	WorkDir       string
-	Host          tools.Host
+	Settings *config.Settings
+	WorkDir  string
+	Host     tools.Host
+	// LSPPool, when non-nil, shares an externally refcounted project LSP pool
+	// across sessions on the same workspace; Runtime.Close leaves its lifecycle
+	// to the caller.
+	LSPPool       *lsp.Pool
 	ClientName    string
 	ClientVersion string
 	Trusted       bool
@@ -130,15 +135,22 @@ func NewRuntime(ctx context.Context, cfg RuntimeConfig) (*Runtime, error) {
 	if _, err := catalog.Reload(ctx); err != nil {
 		return nil, fmt.Errorf("initial tool reload: %w", err)
 	}
+	pool := cfg.LSPPool
+	ownsPool := false
+	if pool == nil {
+		pool = lsp.NewPoolWithEnv(hostEnv)
+		ownsPool = true
+	}
 	rt := &Runtime{
-		Catalog:   catalog,
-		Agents:    agents.NewRegistry(ws.Root(), cfg.Trusted),
-		Settings:  cfg.Settings,
-		BgMgr:     bgMgr,
-		LSPPool:   lsp.NewPoolWithEnv(hostEnv),
-		workDir:   ws.Root(),
-		host:      ws.Host(),
-		fileState: tools.NewFileStateRegistry(),
+		Catalog:     catalog,
+		Agents:      agents.NewRegistry(ws.Root(), cfg.Trusted),
+		Settings:    cfg.Settings,
+		BgMgr:       bgMgr,
+		LSPPool:     pool,
+		ownsLSPPool: ownsPool,
+		workDir:     ws.Root(),
+		host:        ws.Host(),
+		fileState:   tools.NewFileStateRegistry(),
 	}
 	if _, err := rt.Agents.Reload(ctx, extLoader.ActiveAgents()); err != nil {
 		return nil, fmt.Errorf("initial agent reload: %w", err)
@@ -218,7 +230,7 @@ func (r *Runtime) Close() error {
 	if r.BgMgr != nil {
 		_ = r.BgMgr.Close()
 	}
-	if r.LSPPool != nil {
+	if r.LSPPool != nil && r.ownsLSPPool {
 		r.LSPPool.Close()
 	}
 	if r.Catalog == nil {

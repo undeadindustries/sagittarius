@@ -92,10 +92,7 @@ func ResetForTesting() {
 	apiKeyCache.mu.Lock()
 	apiKeyCache.ttl = defaultCacheTTL
 	apiKeyCache.mu.Unlock()
-	credentialsPathForTesting = ""
-	sharedFileStore = nil
-	sharedFileStoreErr = nil
-	sharedFileStoreOnce = sync.Once{}
+	resetSharedFileStore()
 }
 
 func activeBackend(ctx context.Context, service string) Store {

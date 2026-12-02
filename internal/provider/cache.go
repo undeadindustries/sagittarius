@@ -33,6 +33,12 @@ type generatorCacheKey struct {
 }
 
 // GeneratorCache is a session-scoped cache of ContentGenerator instances.
+//
+// Concurrency & ownership invariant: GeneratorCache MUST stay per-session and
+// MUST NEVER be shared across sessions in a daemon, because stateful adapters
+// such as OpenAIResponsesGenerator store conversation-scoped state
+// (lastResponseID) on the cached generator instance.
+//
 // Its primary purpose is eliminating the repeated client initialisation cost
 // (DNS lookup + TLS handshake + genai.NewClient) incurred every time
 // RebuildRunner is called — most visibly during /mode switches that involve a

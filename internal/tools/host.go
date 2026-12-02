@@ -112,12 +112,23 @@ type LocalHost struct {
 	// or tests to supply an isolated environment snapshot without mutating
 	// process-global environment variables.
 	BaseEnv []string
+	// EnvFunc dynamically supplies the environment slice when non-nil (for
+	// example from a refreshable per-project login-shell EnvCache).
+	EnvFunc func(ctx context.Context) ([]string, error)
 }
 
-// Env returns a defensive copy of BaseEnv when configured, or os.Environ().
+// Env returns the environment from EnvFunc when set, a defensive copy of
+// BaseEnv when configured, or os.Environ().
 func (h LocalHost) Env(ctx context.Context) ([]string, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
+	}
+	if h.EnvFunc != nil {
+		env, err := h.EnvFunc(ctx)
+		if err != nil {
+			return nil, err
+		}
+		return slices.Clone(env), nil
 	}
 	if h.BaseEnv != nil {
 		return slices.Clone(h.BaseEnv), nil

@@ -52,9 +52,11 @@ type Documents struct {
 	// Save → recompute merged) and the merged pointer swap/read, so concurrent
 	// MutateGlobal calls from background tea.Cmd goroutines cannot interleave on
 	// Global's map or lose the merged recompute.
-	mu      sync.RWMutex
-	workDir string
-	loader  *Loader
+	mu           sync.RWMutex
+	workDir      string
+	loader       *Loader
+	globalStore  *GlobalStore
+	projectStore *ProjectStore
 }
 
 // LoadDocuments loads both settings files for workDir (may be "") and returns
@@ -140,8 +142,70 @@ func (d *Documents) ProjectAvailable() bool {
 	return d != nil && d.workDir != ""
 }
 
+// GlobalVersion returns the monotonic version of the global settings tier (1+
+// when backed by a GlobalStore, or 0 for standalone Documents).
+func (d *Documents) GlobalVersion() uint64 {
+	if d == nil || d.globalStore == nil {
+		return 0
+	}
+	return d.globalStore.Version()
+}
+
+// ProjectVersion returns the monotonic version of the project settings tier (1+
+// when backed by a ProjectStore, or 0 when unavailable or standalone).
+func (d *Documents) ProjectVersion() uint64 {
+	if d == nil || d.projectStore == nil {
+		return 0
+	}
+	return d.projectStore.Version()
+}
+
+func (d *Documents) refreshFromStores() {
+	if d == nil {
+		return
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.globalStore != nil {
+		d.Global, _ = d.globalStore.Snapshot()
+	}
+	if d.projectStore != nil {
+		d.Project, _ = d.projectStore.Snapshot()
+	}
+	d.merged = mergeSettings(d.Global, d.Project)
+}
+
 // Save writes the specified scope's Settings to disk and reloads Merged.
 func (d *Documents) Save(scope SettingScope) error {
+	if scope == ScopeGlobal && d.globalStore != nil {
+		d.mu.RLock()
+		snap, err := cloneSettingsSnapshot(d.Global)
+		d.mu.RUnlock()
+		if err != nil {
+			return err
+		}
+		_, _, err = d.globalStore.Mutate(0, func(dst *Settings) error {
+			*dst = *snap
+			return nil
+		})
+		return err
+	}
+	if scope == ScopeProject && d.projectStore != nil {
+		d.mu.RLock()
+		snap, err := cloneSettingsSnapshot(d.Project)
+		gSnap := d.Global
+		d.mu.RUnlock()
+		if err != nil {
+			return err
+		}
+		_, _, err = d.projectStore.Mutate(0, gSnap, func(dst, _ *Settings) error {
+			if snap != nil {
+				*dst = *snap
+			}
+			return nil
+		})
+		return err
+	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	return d.saveLocked(scope)
@@ -166,37 +230,74 @@ func (d *Documents) saveLocked(scope SettingScope) error {
 }
 
 // MutateGlobal applies fn to the global document, persists it, and refreshes
-// Merged. It is the single entry point for global scalar settings writes, so a
-// write can never leave Merged stale (the root cause of the dual-scope bugs).
-// The mutate→save→recompute sequence runs under the lock so concurrent callers
-// (e.g. background Ctrl+T/Alt+T persists) cannot interleave on Global's map.
+// Merged. When backed by a shared GlobalStore, fn runs against the store's
+// latest committed snapshot so concurrent sessions never overwrite each other's
+// writes.
 func (d *Documents) MutateGlobal(fn func(*Settings) error) error {
+	return d.MutateGlobalIfVersion(0, fn)
+}
+
+// MutateGlobalIfVersion is MutateGlobal with an optional optimistic concurrency
+// check (ifVersion == 0 disables the version check).
+func (d *Documents) MutateGlobalIfVersion(ifVersion uint64, fn func(*Settings) error) error {
 	if fn == nil {
 		return fmt.Errorf("mutate global settings: nil mutator")
+	}
+	if d.globalStore != nil {
+		snap, _, err := d.globalStore.Mutate(ifVersion, fn)
+		if err != nil {
+			return err
+		}
+		d.mu.Lock()
+		d.Global = snap
+		d.merged = mergeSettings(d.Global, d.Project)
+		d.mu.Unlock()
+		return nil
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if err := fn(d.Global); err != nil {
 		return err
 	}
-	return d.saveLocked(ScopeGlobal) // saveLocked recomputes merged
+	return d.saveLocked(ScopeGlobal)
 }
 
 // MutateProject is MutateGlobal for the project tier: fn edits the project
-// document (created empty if absent), which is then saved and merged under one
-// lock. It returns ErrNoProjectScope when the session has no project tier, so
-// a project-scoped dialog save can never silently land in the global file.
-// fn receives the global document read-only, for lookups (such as custom
-// provider definitions) that must not be copied into the project file.
+// document (created empty if absent), which is then saved and merged.
 func (d *Documents) MutateProject(fn func(project, global *Settings) error) error {
+	return d.MutateProjectIfVersion(0, fn)
+}
+
+// MutateProjectIfVersion is MutateProject with an optional optimistic
+// concurrency check (ifVersion == 0 disables the version check).
+func (d *Documents) MutateProjectIfVersion(ifVersion uint64, fn func(project, global *Settings) error) error {
 	if fn == nil {
 		return fmt.Errorf("mutate project settings: nil mutator")
 	}
-	d.mu.Lock()
-	defer d.mu.Unlock()
 	if d.workDir == "" {
 		return fmt.Errorf("save project settings: %w", ErrNoProjectScope)
 	}
+	if d.projectStore != nil {
+		var gSnap *Settings
+		if d.globalStore != nil {
+			gSnap, _ = d.globalStore.Snapshot()
+		} else {
+			d.mu.RLock()
+			gSnap = d.Global
+			d.mu.RUnlock()
+		}
+		snap, _, err := d.projectStore.Mutate(ifVersion, gSnap, fn)
+		if err != nil {
+			return err
+		}
+		d.mu.Lock()
+		d.Project = snap
+		d.merged = mergeSettings(d.Global, d.Project)
+		d.mu.Unlock()
+		return nil
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
 	wasNil := d.Project == nil
 	if wasNil {
 		d.Project = &Settings{Raw: map[string]json.RawMessage{}}
@@ -214,6 +315,9 @@ func (d *Documents) MutateProject(fn func(project, global *Settings) error) erro
 // creates the project directory if needed. If d.Project is nil a new empty
 // Settings is initialised first.
 func (d *Documents) SaveProject() error {
+	if d.projectStore != nil {
+		return d.Save(ScopeProject)
+	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if err := d.saveProjectLocked(); err != nil {
@@ -224,37 +328,7 @@ func (d *Documents) SaveProject() error {
 }
 
 func (d *Documents) saveProjectLocked() error {
-	if d.workDir == "" {
-		return fmt.Errorf("save project settings: %w", ErrNoProjectScope)
-	}
-	if d.Project == nil {
-		d.Project = &Settings{Raw: map[string]json.RawMessage{}}
-	}
-	path := ResolveProjectSettingsPath(d.workDir)
-	out, err := encodeSettingsDocument(d.Project)
-	if err != nil {
-		return err
-	}
-	found, err := FindSecretFields(out)
-	if err != nil {
-		return err
-	}
-	if len(found) > 0 {
-		return fmt.Errorf("%w: %v", ErrSecretsInSettings, found)
-	}
-	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return fmt.Errorf("create project settings dir %q: %w", dir, err)
-	}
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, out, 0o600); err != nil {
-		return fmt.Errorf("write temp project settings %q: %w", tmp, err)
-	}
-	if err := os.Rename(tmp, path); err != nil {
-		_ = os.Remove(tmp)
-		return fmt.Errorf("rename project settings file: %w", err)
-	}
-	return nil
+	return writeProjectSettingsAtomic(d.workDir, d.Project)
 }
 
 // ReloadMerged recomputes Merged from the current in-memory Global and Project.
