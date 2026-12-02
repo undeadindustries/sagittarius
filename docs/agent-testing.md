@@ -149,6 +149,18 @@ concurrent sessions under `-race` and checks checkpoints, debug dumps,
 `MEMORY.md`, spill files, snapshots, session JSONLs, and LSP working directories
 for isolation.
 
+## Daemon and Protocol v2 testing (`internal/daemon`, `internal/client`)
+
+To exercise the per-user daemon and Protocol v2 over a local Unix socket, see
+[`protocol/v2.md`](protocol/v2.md) and the conformance suite in
+`internal/daemon/conformance_test.go`:
+
+```bash
+SAGITTARIUS_DAEMON_SOCKET=/tmp/sag-test.sock sagittarius daemon status
+SAGITTARIUS_DAEMON_SOCKET=/tmp/sag-test.sock sagittarius --attach
+SAGITTARIUS_DAEMON_SOCKET=/tmp/sag-test.sock sagittarius daemon stop
+```
+
 ## Running the E2E harness
 
 The end-to-end suite lives in [`tests/e2e/`](../tests/e2e) and drives the
