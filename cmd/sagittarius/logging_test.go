@@ -6,6 +6,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/undeadindustries/sagittarius/internal/engine"
 )
 
 // TestConfigureInteractiveLoggingWritesToFile verifies the interactive log
@@ -62,9 +64,9 @@ func TestOpenVerboseChatLog(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("SAGITTARIUS_HOME", home)
 
-	f, err := openVerboseChatLog("sess-123")
+	f, err := engine.OpenVerboseChatLog("sess-123")
 	if err != nil {
-		t.Fatalf("openVerboseChatLog: %v", err)
+		t.Fatalf("OpenVerboseChatLog: %v", err)
 	}
 	if _, err := f.WriteString("first line\n"); err != nil {
 		t.Fatalf("write: %v", err)
@@ -86,9 +88,9 @@ func TestOpenVerboseChatLog(t *testing.T) {
 	}
 
 	// Reopening the same session must append, not truncate.
-	f2, err := openVerboseChatLog("sess-123")
+	f2, err := engine.OpenVerboseChatLog("sess-123")
 	if err != nil {
-		t.Fatalf("second openVerboseChatLog: %v", err)
+		t.Fatalf("second OpenVerboseChatLog: %v", err)
 	}
 	if _, err := f2.WriteString("second line\n"); err != nil {
 		t.Fatalf("write: %v", err)

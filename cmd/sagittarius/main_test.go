@@ -13,6 +13,7 @@ import (
 	"github.com/undeadindustries/sagittarius/internal/agent"
 	"github.com/undeadindustries/sagittarius/internal/config"
 	"github.com/undeadindustries/sagittarius/internal/credentials"
+	"github.com/undeadindustries/sagittarius/internal/engine"
 	"github.com/undeadindustries/sagittarius/internal/modes"
 	"github.com/undeadindustries/sagittarius/internal/provider"
 	"github.com/undeadindustries/sagittarius/internal/session"
@@ -142,7 +143,7 @@ func TestRunSlashHelp(t *testing.T) {
 	withEmptyCredentials(t)
 
 	out := captureStdout(t, func() {
-		if code := runSlash("/help", runnerOptions{}); code != 0 {
+		if code := runSlash("/help", runnerOptions{root: t.TempDir()}); code != 0 {
 			t.Fatalf("runSlash(/help) = %d, want 0", code)
 		}
 	})
@@ -158,7 +159,7 @@ func TestRunSlashModeShow(t *testing.T) {
 	withEmptyCredentials(t)
 
 	out := captureStdout(t, func() {
-		if code := runSlash("/mode show", runnerOptions{}); code != 0 {
+		if code := runSlash("/mode show", runnerOptions{root: t.TempDir()}); code != 0 {
 			t.Fatalf("runSlash(/mode show) = %d, want 0", code)
 		}
 	})
@@ -222,19 +223,22 @@ func TestBuildRunnerAllowsMissingProviderWhenInteractive(t *testing.T) {
 	t.Setenv("SAGITTARIUS_HOME", home)
 	withEmptyCredentials(t)
 
-	runner, docs, runtime, sessID, _, err := buildRunner(context.Background(), runnerOptions{interactive: true})
+	sess, err := openCLISession(context.Background(), runnerOptions{
+		root:        t.TempDir(),
+		interactive: true,
+	})
 	if err != nil {
-		t.Fatalf("buildRunner: %v", err)
+		t.Fatalf("openCLISession: %v", err)
 	}
-	defer func() { _ = runtime.Close() }()
+	defer func() { _ = sess.Close() }()
 
-	if !agent.NeedsProviderSetup(context.Background(), docs.Merged()) {
+	if !agent.NeedsProviderSetup(context.Background(), sess.Docs.Merged()) {
 		t.Fatal("expected setup to be needed with empty settings")
 	}
-	if runner.Model() != agent.PlaceholderModel() {
-		t.Fatalf("model = %q, want placeholder %q", runner.Model(), agent.PlaceholderModel())
+	if sess.Runner.Model() != agent.PlaceholderModel() {
+		t.Fatalf("model = %q, want placeholder %q", sess.Runner.Model(), agent.PlaceholderModel())
 	}
-	if sessID == "" {
+	if sess.SessionID == "" {
 		t.Fatal("expected non-empty session ID")
 	}
 }
@@ -242,7 +246,6 @@ func TestBuildRunnerAllowsMissingProviderWhenInteractive(t *testing.T) {
 func TestBuildRunnerResumeUsesResumedSessionID(t *testing.T) {
 	home := t.TempDir()
 	project := t.TempDir()
-	t.Chdir(project)
 	t.Setenv("SAGITTARIUS_HOME", home)
 	withoutEnv(t, "SAGITTARIUS_SESSION_ID")
 	withEmptyCredentials(t)
@@ -255,19 +258,20 @@ func TestBuildRunnerResumeUsesResumedSessionID(t *testing.T) {
 	rec := session.NewRecorder(chatsDir, resumedID, session.ProjectHash(project), "main")
 	rec.RecordUserMessage("hello from prior session")
 
-	runner, _, runtime, sessID, _, err := buildRunner(context.Background(), runnerOptions{
+	sess, err := openCLISession(context.Background(), runnerOptions{
+		root:        project,
 		interactive: true,
 		resume:      session.ResumeLatest,
 	})
 	if err != nil {
-		t.Fatalf("buildRunner: %v", err)
+		t.Fatalf("openCLISession: %v", err)
 	}
-	defer func() { _ = runtime.Close() }()
+	defer func() { _ = sess.Close() }()
 
-	if sessID != resumedID {
-		t.Fatalf("session ID = %q, want resumed %q", sessID, resumedID)
+	if sess.SessionID != resumedID {
+		t.Fatalf("session ID = %q, want resumed %q", sess.SessionID, resumedID)
 	}
-	if !runner.SnapshotEnabled() {
+	if !sess.Runner.SnapshotEnabled() {
 		t.Fatal("expected snapshots enabled for resumed session")
 	}
 }
@@ -501,9 +505,9 @@ func TestResolveCLIModelOverride(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			gotProv, gotMod := resolveCLIModelOverride(s, tc.base, tc.raw)
+			gotProv, gotMod := engine.ResolveCLIModelOverride(s, tc.base, tc.raw)
 			if gotProv != tc.wantProv || gotMod != tc.wantMod {
-				t.Fatalf("resolveCLIModelOverride(%q, %q) = (%q, %q), want (%q, %q)",
+				t.Fatalf("ResolveCLIModelOverride(%q, %q) = (%q, %q), want (%q, %q)",
 					tc.base, tc.raw, gotProv, gotMod, tc.wantProv, tc.wantMod)
 			}
 		})
@@ -572,42 +576,42 @@ func TestBuildRunnerPreservesProjectPinsAndRespectsCLIModel(t *testing.T) {
 	}
 
 	planMode := modes.ModePlan
-	runner, docs, rt, _, _, err := buildRunner(context.Background(), runnerOptions{
+	sess, err := openCLISession(context.Background(), runnerOptions{
+		root:          projDir,
 		modelOverride: "gemini-4-argon",
 		modeOverride:  &planMode,
 	})
 	if err != nil {
-		t.Fatalf("buildRunner(-m gemini-4-argon --mode plan): %v", err)
+		t.Fatalf("openCLISession(-m gemini-4-argon --mode plan): %v", err)
 	}
-	_ = runner.Close()
-	_ = rt.Close()
+	_ = sess.Close()
 
-	if got := runner.ActiveProviderID(); got != string(config.BuiltInGeminiAPIKey) {
+	if got := sess.Runner.ActiveProviderID(); got != string(config.BuiltInGeminiAPIKey) {
 		t.Fatalf("ActiveProviderID = %q, want gemini-apikey (CLI -m must beat plan's anthropic provider override)", got)
 	}
-	if got := runner.Model(); got != "gemini-4-argon" {
+	if got := sess.Runner.Model(); got != "gemini-4-argon" {
 		t.Fatalf("Model = %q, want gemini-4-argon", got)
 	}
-	if docs.Project.Sagittarius.Modes.Plan.Model != "claude-sonnet-4-6" {
-		t.Fatalf("startup pruning destroyed valid project plan pin: %+v", docs.Project.Sagittarius.Modes.Plan)
+	if sess.Docs.Project.Sagittarius.Modes.Plan.Model != "claude-sonnet-4-6" {
+		t.Fatalf("startup pruning destroyed valid project plan pin: %+v", sess.Docs.Project.Sagittarius.Modes.Plan)
 	}
-	if docs.Project.Sagittarius.Modes.Ask.Model != "gemini-4-argon" {
-		t.Fatalf("startup pruning destroyed valid project ask pin: %+v", docs.Project.Sagittarius.Modes.Ask)
+	if sess.Docs.Project.Sagittarius.Modes.Ask.Model != "gemini-4-argon" {
+		t.Fatalf("startup pruning destroyed valid project ask pin: %+v", sess.Docs.Project.Sagittarius.Modes.Ask)
 	}
 
-	runner2, _, rt2, _, _, err := buildRunner(context.Background(), runnerOptions{
+	sess2, err := openCLISession(context.Background(), runnerOptions{
+		root:          projDir,
 		modelOverride: "anthropic/claude-sonnet-4-6",
 	})
 	if err != nil {
-		t.Fatalf("buildRunner(-m anthropic/claude-sonnet-4-6): %v", err)
+		t.Fatalf("openCLISession(-m anthropic/claude-sonnet-4-6): %v", err)
 	}
-	_ = runner2.Close()
-	_ = rt2.Close()
+	_ = sess2.Close()
 
-	if got := runner2.ActiveProviderID(); got != "anthropic" {
+	if got := sess2.Runner.ActiveProviderID(); got != "anthropic" {
 		t.Fatalf("ActiveProviderID = %q, want anthropic", got)
 	}
-	if got := runner2.Model(); got != "claude-sonnet-4-6" {
+	if got := sess2.Runner.Model(); got != "claude-sonnet-4-6" {
 		t.Fatalf("Model = %q, want claude-sonnet-4-6", got)
 	}
 }
@@ -653,28 +657,26 @@ func TestBuildRunnerCLIQualifiedModelSkipsOnboardingWhenBaseLacksKey(t *testing.
 		t.Fatal(err)
 	}
 
-	runner, docs, rt, _, baseProviderID, err := buildRunner(context.Background(), runnerOptions{
+	sess, err := openCLISession(context.Background(), runnerOptions{
+		root:          projDir,
 		interactive:   true,
 		modelOverride: "anthropic/claude-opus-5-5",
 	})
 	if err != nil {
-		t.Fatalf("buildRunner: %v", err)
+		t.Fatalf("openCLISession: %v", err)
 	}
-	defer func() {
-		_ = runner.Close()
-		_ = rt.Close()
-	}()
+	defer func() { _ = sess.Close() }()
 
-	if startupNeedsOnboarding(context.Background(), docs, runner) {
-		t.Fatal("startupNeedsOnboarding = true, want false when CLI-selected anthropic provider has a valid key")
+	if engine.StartupNeedsOnboarding(context.Background(), sess.Docs, sess.Runner) {
+		t.Fatal("StartupNeedsOnboarding = true, want false when CLI-selected anthropic provider has a valid key")
 	}
-	if got := runner.ActiveProviderID(); got != "anthropic" {
+	if got := sess.Runner.ActiveProviderID(); got != "anthropic" {
 		t.Fatalf("ActiveProviderID = %q, want anthropic", got)
 	}
-	if got := runner.Model(); got != "claude-opus-5-5" {
+	if got := sess.Runner.Model(); got != "claude-opus-5-5" {
 		t.Fatalf("Model = %q, want claude-opus-5-5 (unsplit provider prefix leaked)", got)
 	}
-	if got := startupRuntimeProviderID(docs, runner.ActiveProviderID(), baseProviderID); got != "anthropic" {
-		t.Fatalf("startupRuntimeProviderID = %q, want anthropic", got)
+	if got := engine.StartupRuntimeProviderID(sess.Docs, sess.Runner.ActiveProviderID(), sess.BaseProviderID); got != "anthropic" {
+		t.Fatalf("StartupRuntimeProviderID = %q, want anthropic", got)
 	}
 }

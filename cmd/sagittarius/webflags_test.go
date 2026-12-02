@@ -8,6 +8,7 @@ import (
 
 	"github.com/undeadindustries/sagittarius/internal/config"
 	"github.com/undeadindustries/sagittarius/internal/credentials"
+	"github.com/undeadindustries/sagittarius/internal/engine"
 )
 
 // memStore is an in-memory credentials.Store so resolveWebFlags can be exercised
@@ -74,7 +75,7 @@ func useStoredGeminiKey(t *testing.T, key string) {
 func TestResolveWebFlagsDefaultsOnWithoutKey(t *testing.T) {
 	useStoredGeminiKey(t, "")
 
-	searchEnabled, fetchEnabled := resolveWebFlags(context.Background(), &config.Settings{})
+	searchEnabled, fetchEnabled := engine.ResolveWebFlags(context.Background(), &config.Settings{})
 	if !searchEnabled {
 		t.Error("search should default on even without a Gemini key")
 	}
@@ -89,7 +90,7 @@ func TestResolveWebFlagsExplicitSettingWins(t *testing.T) {
 	useStoredGeminiKey(t, "")
 	off := false
 
-	searchEnabled, _ := resolveWebFlags(context.Background(), &config.Settings{
+	searchEnabled, _ := engine.ResolveWebFlags(context.Background(), &config.Settings{
 		Sagittarius: &config.SagittariusSettings{
 			Web: &config.SagittariusWebConfig{SearchEnabled: &off},
 		},

@@ -20,16 +20,13 @@ import (
 	"github.com/undeadindustries/sagittarius/internal/agent"
 	"github.com/undeadindustries/sagittarius/internal/config"
 	"github.com/undeadindustries/sagittarius/internal/credentials"
-	"github.com/undeadindustries/sagittarius/internal/goal"
+	"github.com/undeadindustries/sagittarius/internal/engine"
 	gcapi "github.com/undeadindustries/sagittarius/internal/googlechat"
-	"github.com/undeadindustries/sagittarius/internal/grill"
-	"github.com/undeadindustries/sagittarius/internal/hooks"
 	"github.com/undeadindustries/sagittarius/internal/modes"
 	"github.com/undeadindustries/sagittarius/internal/provider"
 	"github.com/undeadindustries/sagittarius/internal/selfupdate"
 	"github.com/undeadindustries/sagittarius/internal/session"
 	"github.com/undeadindustries/sagittarius/internal/slash"
-	"github.com/undeadindustries/sagittarius/internal/snapshot"
 	"github.com/undeadindustries/sagittarius/internal/storage"
 	"github.com/undeadindustries/sagittarius/internal/tools"
 	"github.com/undeadindustries/sagittarius/internal/trajectory"
@@ -117,33 +114,37 @@ func run(args []string) int {
 		slog.SetLogLoggerLevel(slog.LevelDebug)
 	}
 
+	// Resolve the process working directory once at CLI entry; every downstream
+	// helper and engine.OpenSession receives the explicit path.
+	workDir, cwdErr := os.Getwd()
+
 	// Worktree flag: stub — check experimental gate but don't execute.
 	worktree := strings.TrimSpace(*worktreeFlag)
 	if worktree == "" {
 		worktree = strings.TrimSpace(*worktreeShort)
 	}
 	if worktree != "" {
-		return runWorktreeStub(worktree)
+		return runWorktreeStub(workDir, worktree)
 	}
 
 	// --list-sessions: print and exit.
 	if *listSessions {
-		return runListSessions()
+		return runListSessions(workDir, cwdErr)
 	}
 
 	// --delete-session: delete and exit.
 	if *deleteSession != "" {
-		return runDeleteSession(*deleteSession)
+		return runDeleteSession(workDir, cwdErr, *deleteSession)
 	}
 
 	// --export-atif: export session trajectory and exit.
 	if *exportAtifFlag != "" {
-		return runExportATIF(*exportAtifFlag, *atifOutFlag, !*noRedactFlag)
+		return runExportATIF(workDir, cwdErr, *exportAtifFlag, *atifOutFlag, !*noRedactFlag)
 	}
 
 	// --analyze-trajectory: analyze ATIF trajectory and exit.
 	if *analyzeTrajectoryFlag != "" {
-		return runAnalyzeTrajectory(*analyzeTrajectoryFlag, *compareFlag, outputFormat(strings.ToLower(strings.TrimSpace(*outputFmt))))
+		return runAnalyzeTrajectory(workDir, cwdErr, *analyzeTrajectoryFlag, *compareFlag, outputFormat(strings.ToLower(strings.TrimSpace(*outputFmt))))
 	}
 
 	query := strings.TrimSpace(*prompt)
@@ -219,6 +220,8 @@ func run(args []string) int {
 	}
 
 	opts := runnerOptions{
+		root:           workDir,
+		rootErr:        cwdErr,
 		modelOverride:  modelOverride,
 		resume:         resume,
 		approvalMode:   approvalMode,
@@ -251,6 +254,10 @@ func run(args []string) int {
 	if *selfUpdate {
 		return runSelfUpdate()
 	}
+
+	// Sweep stale shell log/pid artifacts once per CLI invocation rather than
+	// repeating the directory scan on every session construction.
+	_ = tools.SweepStaleShellArtifacts("", 0)
 
 	// --google-chat-only: run headless Google Chat bridge without requiring a TTY.
 	if googleChatOnly {
@@ -334,11 +341,10 @@ func shouldRunInteractive(fs *flag.FlagSet) bool {
 	return term.IsTerminal(int(os.Stdin.Fd())) && term.IsTerminal(int(os.Stdout.Fd()))
 }
 
-// runListSessions prints all sessions for the current project and exits.
-func runListSessions() int {
-	projectRoot, err := os.Getwd()
-	if err != nil {
-		fmt.Fprintln(os.Stderr, "sagittarius: cannot determine working directory:", err)
+// runListSessions prints all sessions for projectRoot and exits.
+func runListSessions(projectRoot string, cwdErr error) int {
+	if projectRoot == "" {
+		fmt.Fprintln(os.Stderr, "sagittarius: cannot determine working directory:", cwdErr)
 		return 1
 	}
 	chatsDir, err := session.ChatsDir(projectRoot)
@@ -356,10 +362,9 @@ func runListSessions() int {
 }
 
 // runDeleteSession deletes a session by id or index and exits.
-func runDeleteSession(identifier string) int {
-	projectRoot, err := os.Getwd()
-	if err != nil {
-		fmt.Fprintln(os.Stderr, "sagittarius: cannot determine working directory:", err)
+func runDeleteSession(projectRoot string, cwdErr error, identifier string) int {
+	if projectRoot == "" {
+		fmt.Fprintln(os.Stderr, "sagittarius: cannot determine working directory:", cwdErr)
 		return 1
 	}
 	chatsDir, err := session.ChatsDir(projectRoot)
@@ -387,12 +392,11 @@ func runDeleteSession(identifier string) int {
 	return 0
 }
 
-func exportSessionATIF(sessionID, outPath string, redactSecrets bool) error {
-	wd, err := os.Getwd()
-	if err != nil {
-		return fmt.Errorf("resolve cwd: %w", err)
+func exportSessionATIF(projectRoot, sessionID, outPath string, redactSecrets bool) error {
+	if projectRoot == "" {
+		return fmt.Errorf("resolve cwd: working directory is required")
 	}
-	chatsDir, err := session.ChatsDir(wd)
+	chatsDir, err := session.ChatsDir(projectRoot)
 	if err != nil {
 		return fmt.Errorf("resolve chats dir: %w", err)
 	}
@@ -425,7 +429,7 @@ func exportSessionATIF(sessionID, outPath string, redactSecrets bool) error {
 		return nil
 	}
 	if !filepath.IsAbs(outPath) {
-		outPath = filepath.Join(wd, outPath)
+		outPath = filepath.Join(projectRoot, outPath)
 	}
 	if err := os.WriteFile(outPath, b, 0644); err != nil {
 		return fmt.Errorf("write atif: %w", err)
@@ -433,13 +437,12 @@ func exportSessionATIF(sessionID, outPath string, redactSecrets bool) error {
 	return nil
 }
 
-func runExportATIF(identifier, outPath string, redactSecrets bool) int {
-	wd, err := os.Getwd()
-	if err != nil {
-		fmt.Fprintln(os.Stderr, "sagittarius:", err)
+func runExportATIF(projectRoot string, cwdErr error, identifier, outPath string, redactSecrets bool) int {
+	if projectRoot == "" {
+		fmt.Fprintln(os.Stderr, "sagittarius:", cwdErr)
 		return 1
 	}
-	chatsDir, err := session.ChatsDir(wd)
+	chatsDir, err := session.ChatsDir(projectRoot)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "sagittarius:", err)
 		return 1
@@ -452,7 +455,7 @@ func runExportATIF(identifier, outPath string, redactSecrets bool) int {
 		return 1
 	}
 
-	if err := exportSessionATIF(res.Record.SessionID, outPath, redactSecrets); err != nil {
+	if err := exportSessionATIF(projectRoot, res.Record.SessionID, outPath, redactSecrets); err != nil {
 		fmt.Fprintln(os.Stderr, "sagittarius: export atif:", err)
 		return 1
 	}
@@ -462,8 +465,8 @@ func runExportATIF(identifier, outPath string, redactSecrets bool) int {
 	return 0
 }
 
-func runAnalyzeTrajectory(target, compareTarget string, fmt_ outputFormat) int {
-	trajA, err := loadOrResolveTrajectory(target)
+func runAnalyzeTrajectory(projectRoot string, cwdErr error, target, compareTarget string, fmt_ outputFormat) int {
+	trajA, err := loadOrResolveTrajectory(projectRoot, cwdErr, target)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "sagittarius: analyze:", err)
 		return 1
@@ -472,7 +475,7 @@ func runAnalyzeTrajectory(target, compareTarget string, fmt_ outputFormat) int {
 	analysisA := trajectory.Analyze(trajA)
 
 	if compareTarget != "" {
-		trajB, err := loadOrResolveTrajectory(compareTarget)
+		trajB, err := loadOrResolveTrajectory(projectRoot, cwdErr, compareTarget)
 		if err != nil {
 			fmt.Fprintln(os.Stderr, "sagittarius: compare target:", err)
 			return 1
@@ -502,7 +505,7 @@ func runAnalyzeTrajectory(target, compareTarget string, fmt_ outputFormat) int {
 	return 0
 }
 
-func loadOrResolveTrajectory(target string) (*trajectory.Trajectory, error) {
+func loadOrResolveTrajectory(projectRoot string, cwdErr error, target string) (*trajectory.Trajectory, error) {
 	// Try loading as file first
 	if b, err := os.ReadFile(target); err == nil {
 		var traj trajectory.Trajectory
@@ -512,11 +515,13 @@ func loadOrResolveTrajectory(target string) (*trajectory.Trajectory, error) {
 	}
 
 	// Try resolving as session ID or index
-	wd, err := os.Getwd()
-	if err != nil {
-		return nil, fmt.Errorf("resolve cwd: %w", err)
+	if projectRoot == "" {
+		if cwdErr != nil {
+			return nil, fmt.Errorf("resolve cwd: %w", cwdErr)
+		}
+		return nil, fmt.Errorf("resolve cwd: working directory is required")
 	}
-	chatsDir, err := session.ChatsDir(wd)
+	chatsDir, err := session.ChatsDir(projectRoot)
 	if err != nil {
 		return nil, fmt.Errorf("resolve chats dir: %w", err)
 	}
@@ -533,9 +538,8 @@ func loadOrResolveTrajectory(target string) (*trajectory.Trajectory, error) {
 // runWorktreeStub handles the --worktree flag. It checks the experimental gate
 // in settings and fails with a clear error if the feature is not enabled.
 // Full git worktree setup is deferred to a later phase (AD-020).
-func runWorktreeStub(name string) int {
-	wd, _ := os.Getwd()
-	docs, err := config.LoadDocuments(wd)
+func runWorktreeStub(projectRoot, name string) int {
+	docs, err := config.LoadDocuments(projectRoot)
 	if err != nil {
 		writeStartupError(err)
 		return 1
@@ -573,16 +577,15 @@ func runHeadless(prompt string, opts runnerOptions, fmt_ outputFormat) int {
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer cancel()
 
-	runner, docs, runtime, sessID, baseProviderID, err := buildRunner(ctx, opts)
+	sess, err := openCLISession(ctx, opts)
 	if err != nil {
 		writeStartupError(err)
 		return 1
 	}
-	defer func() { _ = runtime.Close() }()
-	defer func() { _ = runner.Close() }()
+	defer func() { _ = sess.Close() }()
 
 	if slash.IsBangInput(prompt) {
-		app := newCLIApp(runner, docs, runtime, sessID, baseProviderID)
+		app := newCLIApp(sess)
 		events, err := app.HandleInput(ctx, prompt)
 		if err != nil {
 			fmt.Fprintln(os.Stderr, err.Error())
@@ -601,11 +604,11 @@ func runHeadless(prompt string, opts runnerOptions, fmt_ outputFormat) int {
 	exitCode := 0
 	switch fmt_ {
 	case outputFormatJSON:
-		exitCode = runHeadlessJSON(ctx, runner, prompt, false)
+		exitCode = runHeadlessJSON(ctx, sess.Runner, prompt, false)
 	case outputFormatStreamJSON:
-		exitCode = runHeadlessJSON(ctx, runner, prompt, true)
+		exitCode = runHeadlessJSON(ctx, sess.Runner, prompt, true)
 	default:
-		if err := runner.RunHeadless(ctx, prompt, os.Stdout); err != nil {
+		if err := sess.Runner.RunHeadless(ctx, prompt, os.Stdout); err != nil {
 			if errors.Is(err, context.Canceled) {
 				return 130
 			}
@@ -615,7 +618,7 @@ func runHeadless(prompt string, opts runnerOptions, fmt_ outputFormat) int {
 	}
 
 	if opts.atifOut != "" {
-		if err := exportSessionATIF(sessID, opts.atifOut, !opts.noRedact); err != nil {
+		if err := exportSessionATIF(sess.Root, sess.SessionID, opts.atifOut, !opts.noRedact); err != nil {
 			fmt.Fprintf(os.Stderr, "sagittarius: failed to export ATIF trajectory: %v\n", err)
 		}
 	}
@@ -634,15 +637,14 @@ func runSlash(command string, opts runnerOptions) int {
 		command = "/" + command
 	}
 
-	runner, docs, runtime, sessID, baseProviderID, err := buildRunner(ctx, opts)
+	sess, err := openCLISession(ctx, opts)
 	if err != nil {
 		writeStartupError(err)
 		return 1
 	}
-	defer func() { _ = runtime.Close() }()
-	defer func() { _ = runner.Close() }()
+	defer func() { _ = sess.Close() }()
 
-	app := newCLIApp(runner, docs, runtime, sessID, baseProviderID)
+	app := newCLIApp(sess)
 
 	events, err := app.HandleInput(ctx, command)
 	if err != nil {
@@ -685,30 +687,30 @@ func runHeadlessJSON(ctx context.Context, runner *agent.Runner, prompt string, s
 	return consumeHeadlessJSON(ctx, events, streaming)
 }
 
-func newCLIApp(runner *agent.Runner, docs *config.Documents, runtime *agent.Runtime, sessID, baseProviderID string) *agent.App {
+func newCLIApp(sess *engine.Session) *agent.App {
 	providerLabel := "ready"
-	activeID := config.NormalizeProviderID(runner.ActiveProviderID())
+	activeID := config.NormalizeProviderID(sess.Runner.ActiveProviderID())
 	if activeID != "" {
 		providerLabel = config.ProviderDisplayID(activeID)
-	} else if docs != nil {
-		if endpoint, epErr := provider.ResolveEndpointConfig(docs.Merged()); epErr == nil {
+	} else if sess.Docs != nil {
+		if endpoint, epErr := provider.ResolveEndpointConfig(sess.Docs.Merged()); epErr == nil {
 			providerLabel = config.ProviderDisplayID(endpoint.ProviderID)
 		}
 	}
-	runtimeProviderID := startupRuntimeProviderID(docs, activeID, baseProviderID)
+	runtimeProviderID := engine.StartupRuntimeProviderID(sess.Docs, activeID, sess.BaseProviderID)
 	cfg := agent.AppConfig{
-		Runner:            runner,
-		Runtime:           runtime,
+		Runner:            sess.Runner,
+		Runtime:           sess.Runtime,
 		ProviderLabel:     providerLabel,
-		Model:             runner.Model(),
-		SessionID:         sessID,
-		BaseProviderID:    baseProviderID,
+		Model:             sess.Runner.Model(),
+		SessionID:         sess.SessionID,
+		BaseProviderID:    sess.BaseProviderID,
 		RuntimeProviderID: runtimeProviderID,
 	}
-	if docs != nil {
-		cfg.Loader = docs.Loader()
-		cfg.Settings = docs.Global
-		cfg.Documents = docs
+	if sess.Docs != nil {
+		cfg.Loader = sess.Docs.Loader()
+		cfg.Settings = sess.Docs.Global
+		cfg.Documents = sess.Docs
 	}
 	return agent.NewApp(cfg)
 }
@@ -847,53 +849,26 @@ func configureInteractiveLogging(debug bool) {
 	slog.SetDefault(slog.New(slog.NewTextHandler(w, &slog.HandlerOptions{Level: level})))
 }
 
-// openVerboseChatLog opens (creating if needed) the --log-verbose transcript
-// file for sessionID under ~/.sagittarius/logs/, appending across resumes of
-// the same session. Distinct from configureInteractiveLogging's
-// sagittarius.log: this file is a full record of every request sent to the
-// model and every response/tool result received (see internal/agent/verboselog.go),
-// not operational log lines, so it stays separate and human-readable even when
-// --debug is off.
-func openVerboseChatLog(sessionID string) (*os.File, error) {
-	dir, err := storage.EnsureGlobalHome()
-	if err != nil {
-		return nil, fmt.Errorf("resolve sagittarius home: %w", err)
-	}
-	logsDir := filepath.Join(dir, "logs")
-	if err := os.MkdirAll(logsDir, 0o700); err != nil {
-		return nil, fmt.Errorf("create logs dir: %w", err)
-	}
-	name := strings.TrimSpace(sessionID)
-	if name == "" {
-		name = time.Now().Format("20060102-150405")
-	}
-	path := filepath.Join(logsDir, fmt.Sprintf("chat-verbose-%s.log", name))
-	f, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
-	if err != nil {
-		return nil, fmt.Errorf("open %s: %w", path, err)
-	}
-	// Best-effort header line: this is a debug transcript, so a write
-	// failure here must not abort startup.
-	_, _ = fmt.Fprintf(f, "\n########## sagittarius --log-verbose started %s (session %s) ##########\n",
-		time.Now().Format(time.RFC3339), sessionID)
-	return f, nil
-}
-
 func runInteractive(screenReader bool, debug bool, opts runnerOptions) int {
 	configureInteractiveLogging(debug)
 
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer cancel()
 
-	runner, docs, runtime, sessID, baseProviderID, err := buildRunner(ctx, opts)
+	sess, err := openCLISession(ctx, opts)
 	if err != nil {
 		writeStartupError(err)
 		return 1
 	}
-	defer func() { _ = runtime.Close() }()
-	defer func() { _ = runner.Close() }()
+	defer func() { _ = sess.Close() }()
 
-	needsOnboarding := startupNeedsOnboarding(ctx, docs, runner)
+	runner := sess.Runner
+	docs := sess.Docs
+	runtime := sess.Runtime
+	sessID := sess.SessionID
+	baseProviderID := sess.BaseProviderID
+
+	needsOnboarding := engine.StartupNeedsOnboarding(ctx, docs, runner)
 
 	providerLabel := "Setup required"
 	runtimeProviderID := ""
@@ -901,7 +876,7 @@ func runInteractive(screenReader bool, debug bool, opts runnerOptions) int {
 		activeID := config.NormalizeProviderID(runner.ActiveProviderID())
 		if activeID != "" {
 			providerLabel = config.ProviderDisplayID(activeID)
-			runtimeProviderID = startupRuntimeProviderID(docs, activeID, baseProviderID)
+			runtimeProviderID = engine.StartupRuntimeProviderID(docs, activeID, baseProviderID)
 		} else {
 			endpoint, endpointErr := provider.ResolveEndpointConfig(docs.Merged())
 			if endpointErr != nil {
@@ -936,9 +911,7 @@ func runInteractive(screenReader bool, debug bool, opts runnerOptions) int {
 	// Resume-after-unclean-exit banner: only on a fresh interactive launch (not
 	// --resume, which already restored a conversation, and not onboarding).
 	if notice == "" && opts.resume == "" && !needsOnboarding {
-		if wd, _ := os.Getwd(); wd != "" {
-			notice = computeResumeOffer(wd, sessID)
-		}
+		notice = computeResumeOffer(sess.Root, sessID)
 	}
 
 	// Contextual startup hints: a rename nudge only when the (resumed) session
@@ -1052,17 +1025,22 @@ func runGoogleChatOnly(debug bool, opts runnerOptions) int {
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer cancel()
 
-	runner, docs, runtime, sessID, baseProviderID, err := buildRunner(ctx, opts)
+	sess, err := openCLISession(ctx, opts)
 	if err != nil {
 		writeStartupError(err)
 		return 1
 	}
-	defer func() { _ = runtime.Close() }()
-	defer func() { _ = runner.Close() }()
+	defer func() { _ = sess.Close() }()
+
+	runner := sess.Runner
+	docs := sess.Docs
+	runtime := sess.Runtime
+	sessID := sess.SessionID
+	baseProviderID := sess.BaseProviderID
 
 	activeID := config.NormalizeProviderID(runner.ActiveProviderID())
 	providerLabel := config.ProviderDisplayID(activeID)
-	runtimeProviderID := startupRuntimeProviderID(docs, activeID, baseProviderID)
+	runtimeProviderID := engine.StartupRuntimeProviderID(docs, activeID, baseProviderID)
 	if providerLabel == "" {
 		endpoint, endpointErr := provider.ResolveEndpointConfig(docs.Merged())
 		if endpointErr != nil {
@@ -1104,20 +1082,16 @@ func runGoogleChatOnly(debug bool, opts runnerOptions) int {
 	return 0
 }
 
-// runnerOptions carries the resolved CLI inputs buildRunner needs. Zero values
-// are valid: empty modelOverride/resume disable those features, approvalMode
-// defaults to ApprovalDefault, and a nil modeOverride falls back to the settings
-// default mode.
+// runnerOptions carries the resolved CLI inputs openCLISession needs.
 type runnerOptions struct {
-	modelOverride string
-	interactive   bool
-	resume        string
-	approvalMode  agent.ApprovalMode
-	modeOverride  *modes.Mode
-	// logVerbose enables --log-verbose: a full request/response/tool-result
-	// transcript written to disk for bug reports (see openVerboseChatLog).
-	logVerbose bool
-	// screenOverride is --screen for this process. Empty uses ui.screen.
+	root           string
+	rootErr        error
+	modelOverride  string
+	interactive    bool
+	resume         string
+	approvalMode   agent.ApprovalMode
+	modeOverride   *modes.Mode
+	logVerbose     bool
 	screenOverride string
 	readOnly       *bool
 	googleChat     bool
@@ -1125,446 +1099,24 @@ type runnerOptions struct {
 	noRedact       bool
 }
 
-// buildRunner constructs a Runner, optionally loading a resumed session.
-// The returned session ID keys snapshots, context-manager state, and UI telemetry.
-// baseProviderID is the canonical provider id that was active before any mode-driven
-// startup override; callers should seed App.BaseProviderID with it.
-func buildRunner(ctx context.Context, opts runnerOptions) (*agent.Runner, *config.Documents, *agent.Runtime, string, string, error) {
-	modelOverride := opts.modelOverride
-	interactive := opts.interactive
-	resume := opts.resume
-
-	wd, err := os.Getwd()
-	if err != nil {
-		return nil, nil, nil, "", "", fmt.Errorf("resolve working directory: %w", err)
-	}
-	docs, err := config.LoadDocuments(wd)
-	if err != nil {
-		return nil, nil, nil, "", "", err
-	}
-
-	// Clean up any stale (provider, model) pins (e.g. from older unqualified configs)
-	// on startup. Project pins are validated against docs.Merged() so pins to
-	// global custom providers or global curated activeModels are preserved.
-	if provider.PruneModelOverrides(docs.Global) {
-		_ = docs.Save(config.ScopeGlobal)
-	}
-	if docs.ProjectAvailable() && docs.Project != nil {
-		if provider.PruneModelOverridesAgainst(docs.Project, docs.Merged()) {
-			_ = docs.Save(config.ScopeProject)
+func openCLISession(ctx context.Context, opts runnerOptions) (*engine.Session, error) {
+	if strings.TrimSpace(opts.root) == "" {
+		if opts.rootErr != nil {
+			return nil, fmt.Errorf("resolve working directory: %w", opts.rootErr)
 		}
+		return nil, fmt.Errorf("resolve working directory: workspace root is required")
 	}
-
-	// settings is the merged view (project wins); dialogs still mutate docs.Global.
-	settings := docs.Merged()
-
-	// Resolve the initial mode and any CLI --model / mode-provider override
-	// before checking NeedsProviderSetup, so `-m <provider>/<model>` targeting
-	// a configured provider skips onboarding even when persisted providers.active
-	// has no API key (or is unset).
-	initialMode := modes.DefaultFromSettings(settings)
-	if opts.modeOverride != nil {
-		initialMode = *opts.modeOverride
-	}
-	baseProviderID := config.NormalizeProviderID(settings.ActiveProvider())
-	effectiveSettings := settings
-	cliModel := ""
-	if modelOverride != "" {
-		// An explicit --model / -m pins the startup model and takes
-		// precedence over a mode's provider override so the model is never
-		// sent to a different provider's endpoint.
-		cliProv, resolvedCLIModel := resolveCLIModelOverride(settings, baseProviderID, modelOverride)
-		cliModel = resolvedCLIModel
-		if cliProv != "" && cliProv != baseProviderID {
-			effectiveSettings = provider.WithActiveProvider(settings, cliProv)
-			if baseProviderID == "" {
-				baseProviderID = cliProv
-			}
-		}
-	} else if modeProvider, _ := modes.ResolveModeOverride(initialMode, settings.Sagittarius); modeProvider != "" {
-		modeProvider = config.NormalizeProviderID(modeProvider)
-		if modeProvider != baseProviderID {
-			// Apply on a shallow copy so docs.Global / docs.Merged() are
-			// never mutated in place by a mode's temporary provider.
-			effectiveSettings = provider.WithActiveProvider(settings, modeProvider)
-		}
-	}
-
-	needsSetup := interactive && agent.NeedsProviderSetup(ctx, effectiveSettings)
-
-	var endpoint provider.EndpointConfig
-	var endpointErr error
-	if !needsSetup {
-		endpoint, endpointErr = provider.ResolveEndpointConfig(effectiveSettings)
-		if endpointErr != nil {
-			return nil, nil, nil, "", "", endpointErr
-		}
-	}
-
-	providerDefaultModel := agent.PlaceholderModel()
-	if !needsSetup {
-		providerDefaultModel = endpoint.Model
-	}
-	model := providerDefaultModel
-	modelPinned := !needsSetup && cliModel != ""
-	if modelPinned {
-		model = cliModel
-	}
-
-	gen, genErr := provider.NewContentGenerator(ctx, effectiveSettings)
-	if genErr != nil {
-		if !needsSetup && (!interactive || !errors.Is(genErr, credentials.ErrAPIKeyMissing)) {
-			return nil, nil, nil, "", "", genErr
-		}
-	}
-
-	sessID := persistentSessionID()
-
-	allowFix := config.VerifyAllowFix(settings, nil)
-	symbolsEnabled, symbolsPreferGopls := resolveSymbolsFlags(settings)
-	webSearchEnabled, webFetchEnabled := resolveWebFlags(ctx, settings)
-
-	spillDir := ""
-	if tmpDir, tmpErr := storage.ProjectTmpDir(wd); tmpErr == nil {
-		spillDir = filepath.Join(tmpDir, "spill")
-	}
-
-	skillsEnabled := config.SkillsEnabled(settings, nil)
-	runtime, err := agent.NewRuntime(ctx, agent.RuntimeConfig{
-		Settings:                 settings,
-		WorkDir:                  wd,
-		ClientName:               "sagittarius",
-		ClientVersion:            version.String(),
-		Trusted:                  true,
-		AllowFix:                 allowFix,
-		EditEnabled:              config.EditEnabled(settings, nil),
-		ResearchSubagentsEnabled: config.ResearchSubagentsEnabled(settings, nil),
-		CodingSubagentsEnabled:   config.CodingSubagentsEnabled(settings, nil),
-		PruneToolSchemas:         config.PruneToolSchemasEnabled(settings, nil),
-		SymbolsEnabled:           symbolsEnabled,
-		SymbolsPreferGopls:       symbolsPreferGopls,
-		WebSearchEnabled:         webSearchEnabled,
-		WebFetchEnabled:          webFetchEnabled,
-		SpillDir:                 spillDir,
-		ScriptToolEnabled:        config.ScriptToolEnabled(settings, nil),
-		ScratchpadEnabled:        config.ScratchpadEnabled(settings, nil),
-		SkillsEnabled:            &skillsEnabled,
+	return engine.OpenSession(ctx, engine.Options{
+		Root:          opts.root,
+		SessionID:     persistentSessionID(),
+		Interactive:   opts.interactive,
+		ModelOverride: opts.modelOverride,
+		Resume:        opts.resume,
+		ApprovalMode:  opts.approvalMode,
+		ModeOverride:  opts.modeOverride,
+		ReadOnly:      opts.readOnly,
+		LogVerbose:    opts.logVerbose,
 	})
-	if err != nil {
-		return nil, nil, nil, "", "", err
-	}
-
-	// Resolve session (resume or fresh).
-	var sessRecorder *session.Recorder
-	var initialHistory []provider.Message
-	var initialGrants []string
-	var initialGoal *goal.Snapshot
-	var initialGrill *grill.Snapshot
-	var initialConstraints []string
-	var initialReadOnly *bool
-	var initialScratchpad string
-
-	projectRoot := wd
-	if projectRoot == "" {
-		// A failed working-directory lookup is fatal when the user explicitly
-		// asked to resume — silently starting a fresh session would discard the
-		// request. Otherwise it only disables recording, which we log and skip.
-		if resume != "" {
-			_ = runtime.Close()
-			return nil, nil, nil, "", "", fmt.Errorf("resume session: resolve working directory: cannot determine cwd")
-		}
-		slog.Warn("session recording disabled: cannot determine working directory")
-	}
-	if projectRoot != "" && resume != "" {
-		chatsDir, cdErr := session.ChatsDir(projectRoot)
-		if cdErr != nil {
-			_ = runtime.Close()
-			return nil, nil, nil, "", "", fmt.Errorf("resume session: %w", cdErr)
-		}
-		sel := session.NewSelector(chatsDir, sessID)
-		result, selErr := sel.ResolveSession(resume)
-		if selErr != nil {
-			_ = runtime.Close()
-			return nil, nil, nil, "", "", fmt.Errorf("resume session: %w", selErr)
-		}
-		if id := strings.TrimSpace(result.Record.SessionID); id != "" {
-			sessID = id
-		}
-		slog.Info("resuming session", "info", result.DisplayInfo)
-		initialHistory = session.ConvertToProviderHistory(result.Record)
-		initialGrants = result.Record.SessionGrants
-		initialGoal = result.Record.Goal
-		initialGrill = result.Record.Grill
-		initialConstraints = result.Record.Constraints
-		initialReadOnly = result.Record.ReadOnly
-		initialScratchpad = result.Record.Scratchpad
-		effectivePreset := ""
-		if effectiveSettings != nil {
-			effectivePreset = config.EffectiveSystemPromptID(effectiveSettings, effectiveSettings.ActiveProvider(), model)
-		}
-		mgr, mgrErr := session.NewManagerForResumeWithConfig(projectRoot, sessID, result, session.RecorderConfig{
-			AgentVersion:  version.String(),
-			PersonaPreset: effectivePreset,
-		})
-		if mgrErr != nil {
-			slog.Warn("session recording disabled: cannot open recorder for resumed session", "err", mgrErr)
-		} else {
-			sessRecorder = mgr.Recorder()
-		}
-	} else if projectRoot != "" {
-		hash := session.ProjectHash(projectRoot)
-		chatsDir, cdErr := session.ChatsDir(projectRoot)
-		if cdErr != nil {
-			slog.Warn("session recording disabled: cannot resolve chats dir", "err", cdErr)
-		} else {
-			preset := ""
-			if effectiveSettings != nil {
-				preset = config.EffectiveSystemPromptID(effectiveSettings, effectiveSettings.ActiveProvider(), model)
-			}
-			sessRecorder = session.NewRecorderWithConfig(chatsDir, sessID, hash, "main", session.RecorderConfig{
-				AgentVersion:  version.String(),
-				PersonaPreset: preset,
-			})
-		}
-	}
-
-	// Resolve project-boundary + snapshot policy from the already-merged settings.
-	boundary, snapMgr := resolveBoundaryAndSnapshots(settings, projectRoot, sessID)
-
-	// Resolve read-only posture overrides (CLI flag beats config setting beats resume)
-	if opts.readOnly != nil && *opts.readOnly {
-		ro := true
-		initialReadOnly = &ro
-	} else if initialReadOnly == nil {
-		ro := config.ResolveReadOnly(settings, false)
-		if ro {
-			initialReadOnly = &ro
-		}
-	}
-
-	if sessRecorder != nil && initialReadOnly != nil {
-		_ = sessRecorder.SetReadOnly(*initialReadOnly)
-	}
-
-	// Acquire the session liveness lock so a later launch can tell this running
-	// process apart from an abandoned session. Best-effort: a nil release means
-	// we are simply not registered as the live holder (the process still runs).
-	var livenessRelease func()
-	var livenessDir string
-	if projectRoot != "" {
-		if tmpDir, err := storage.ProjectTmpDir(projectRoot); err == nil {
-			livenessDir = tmpDir
-			livenessRelease = session.Acquire(tmpDir, session.LivenessInfo{SessionID: sessID})
-		}
-	}
-
-	// --log-verbose is opt-in and rarely used (bug reports only); a failure to
-	// open the transcript file is never fatal to the run.
-	var verboseLog *os.File
-	if opts.logVerbose {
-		verboseLog, err = openVerboseChatLog(sessID)
-		if err != nil {
-			slog.Warn("verbose chat logging disabled", "error", err)
-			verboseLog = nil
-		}
-	}
-
-	globalHome, _ := storage.EnsureGlobalHome()
-	plansDir := filepath.Join(wd, "docs", "plans")
-	hooksReg := hooks.NewRegistry(globalHome, wd, plansDir)
-	var globalHooks, projectHooks *config.HooksConfig
-	if docs.Global != nil {
-		globalHooks = docs.Global.GetHooks()
-	}
-	if docs.Project != nil {
-		projectHooks = docs.Project.GetHooks()
-	}
-	hooksReg.LoadConfig(globalHooks, projectHooks)
-
-	runnerCfg := agent.RunnerConfig{
-		Runtime:              runtime,
-		Generator:            gen,
-		Model:                model,
-		WorkDir:              wd,
-		Interactive:          interactive,
-		ApprovalMode:         opts.approvalMode,
-		SessionRecorder:      sessRecorder,
-		InitialHistory:       initialHistory,
-		InitialSessionGrants: initialGrants,
-		InitialGoal:          initialGoal,
-		InitialGrill:         initialGrill,
-		InitialConstraints:   initialConstraints,
-		InitialReadOnly:      initialReadOnly,
-		InitialScratchpad:    initialScratchpad,
-		Settings:             effectiveSettings,
-		InitialMode:          initialMode,
-		ModelPinned:          modelPinned,
-		ProviderDefaultModel: providerDefaultModel,
-		ProjectBoundary:      boundary,
-		Snapshotter:          snapMgr,
-		AllowFix:             allowFix,
-		LivenessRelease:      livenessRelease,
-		LivenessDir:          livenessDir,
-		LivenessKey:          sessID,
-		HooksRegistry:        hooksReg,
-		SpillDir:             spillDir,
-		ScriptToolEnabled:    config.ScriptToolEnabled(settings, nil),
-	}
-	// Assign only when non-nil: a nil *os.File stored in the io.WriteCloser
-	// field would be a non-nil interface wrapping a nil pointer, breaking the
-	// nil-safety contract verboseLog.go relies on.
-	if verboseLog != nil {
-		runnerCfg.VerboseLog = verboseLog
-	}
-	runner, err := agent.NewRunner(runnerCfg)
-	if err != nil {
-		if verboseLog != nil {
-			_ = verboseLog.Close()
-		}
-		_ = runtime.Close()
-		return nil, nil, nil, "", "", err
-	}
-	// Build the context manager after the runner so its summarizer reads the
-	// runner's live (mode-resolved) model rather than the startup default.
-	runner.SetContextManager(agent.NewContextManager(effectiveSettings, gen,
-		runner.Model,
-		runner.CompressionModel,
-		runner.ActiveProviderID,
-		func() string { return runner.InteractionMode().String() },
-		sessID,
-		runner.RecordUsage,
-		runner.OnWillCompress))
-	if reg := runtime.Registry(); reg != nil {
-		runner.SetRegistry(reg)
-	}
-	if genErr != nil {
-		runner.SetGeneratorError(genErr)
-	}
-
-	startSource := "startup"
-	if resume != "" {
-		startSource = "resume"
-	}
-	_, _ = runner.FireHookEvent(ctx, hooks.EventSessionStart, startSource, func(inp *hooks.HookInput) {
-		inp.SessionStartSource = startSource
-	}, nil)
-
-	return runner, docs, runtime, sessID, baseProviderID, nil
-}
-
-// startupNeedsOnboarding checks whether interactive onboarding is required
-// against the runner's effective startup provider (accounting for CLI
-// `--model <provider>/<model>` and mode-provider overrides) rather than raw
-// docs.Merged().
-func startupNeedsOnboarding(ctx context.Context, docs *config.Documents, runner *agent.Runner) bool {
-	var effective *config.Settings
-	if docs != nil {
-		effective = docs.Merged()
-	}
-	if runner != nil {
-		if activeID := config.NormalizeProviderID(runner.ActiveProviderID()); activeID != "" {
-			effective = provider.WithActiveProvider(effective, activeID)
-		}
-	}
-	return agent.NeedsProviderSetup(ctx, effective)
-}
-
-// startupRuntimeProviderID returns activeID when the live startup provider
-// differs from either baseProviderID or the persisted active provider in docs,
-// so App.effectiveSettings() keeps routing to the CLI/mode-selected provider.
-func startupRuntimeProviderID(docs *config.Documents, activeID, baseProviderID string) string {
-	activeID = config.NormalizeProviderID(activeID)
-	if activeID == "" {
-		return ""
-	}
-	persistedActive := ""
-	if docs != nil && docs.Merged() != nil {
-		persistedActive = config.NormalizeProviderID(docs.Merged().ActiveProvider())
-	}
-	if activeID != config.NormalizeProviderID(baseProviderID) || activeID != persistedActive {
-		return activeID
-	}
-	return ""
-}
-
-// resolveCLIModelOverride parses a CLI --model / -m value into a canonical
-// provider id and model name. It supports `<provider>/<model>` qualification
-// (e.g. `anthropic/claude-opus-5-5` or `gemini/gemini-4-carbon`) while keeping
-// slash-bearing model ids on the active provider (e.g. OpenRouter's
-// `anthropic/claude-opus-5.5`) intact when they match the active provider.
-func resolveCLIModelOverride(settings *config.Settings, baseProviderID, raw string) (providerID, model string) {
-	raw = strings.TrimSpace(raw)
-	if raw == "" {
-		return baseProviderID, ""
-	}
-	prefix, rest, hasSlash := strings.Cut(raw, "/")
-	if !hasSlash || prefix == "" || rest == "" {
-		return baseProviderID, raw
-	}
-
-	pairs := provider.AllActiveModels(settings)
-	baseNorm := config.NormalizeProviderID(baseProviderID)
-	// First, if the full slash-bearing string is already an active model on the
-	// current provider (typical for OpenRouter), do not split it.
-	for _, p := range pairs {
-		if config.NormalizeProviderID(p.ProviderID) == baseNorm && p.Model == raw {
-			return baseNorm, raw
-		}
-	}
-	// Next, match `<provider>/<model>` against any curated active pair.
-	for _, p := range pairs {
-		if (p.DisplayID == prefix || p.ProviderID == prefix) && p.Model == rest {
-			return config.NormalizeProviderID(p.ProviderID), p.Model
-		}
-	}
-	// Finally, if the prefix names a configured provider (built-in or custom)
-	// and the active provider is not an OpenRouter-style slash aggregator,
-	// route to that provider.
-	if baseNorm != "openrouter" {
-		if _, ok := config.LookupBuiltInProvider(prefix); ok {
-			return config.NormalizeProviderID(prefix), rest
-		}
-		normPrefix := config.NormalizeProviderID(prefix)
-		if settings != nil && settings.Providers != nil {
-			if _, ok := settings.Providers.Custom[normPrefix]; ok {
-				return normPrefix, rest
-			}
-		}
-	}
-	return baseNorm, raw
-}
-
-// resolveBoundaryAndSnapshots reads the boundary + snapshot policy from the
-// already-merged settings and constructs the per-session snapshot manager.
-// projectRoot may be "" (working dir unknown), in which case snapshots are
-// disabled and the merged boundary flag still applies.
-func resolveBoundaryAndSnapshots(merged *config.Settings, projectRoot, sessID string) (bool, *snapshot.Manager) {
-	boundary := config.ProjectBoundaryEnforced(merged, nil)
-
-	if projectRoot == "" || !config.SnapshotsEnabled(merged, nil) {
-		return boundary, nil
-	}
-
-	mgr, err := snapshot.NewManager(projectRoot, sessID, snapshot.Options{
-		MaxFileBytes: config.SnapshotMaxFileBytes(merged, nil),
-	})
-	if err != nil {
-		slog.Warn("file snapshots disabled", "error", err)
-		return boundary, nil
-	}
-	return boundary, mgr
-}
-
-// resolveSymbolsFlags reads the find_symbol tool flags from the already-merged
-// settings. Both default to true (feature on).
-func resolveSymbolsFlags(merged *config.Settings) (enabled, preferGopls bool) {
-	return config.SymbolsEnabled(merged, nil),
-		config.SymbolsPreferGopls(merged, nil)
-}
-
-// resolveWebFlags reads the web-tool flags from the already-merged settings.
-func resolveWebFlags(_ context.Context, merged *config.Settings) (searchEnabled, fetchEnabled bool) {
-	return config.WebSearchEnabled(merged, nil), config.WebFetchEnabled(merged, nil)
 }
 
 // resumeWindow bounds how long ago the most recent session may have been
