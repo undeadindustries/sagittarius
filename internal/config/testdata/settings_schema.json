@@ -44,6 +44,17 @@
     "kind": "header"
   },
   {
+    "key": "ui.launch",
+    "label": "Launch surface",
+    "kind": "enum",
+    "defaultValue": "auto",
+    "choices": [
+      "auto",
+      "tui",
+      "gui"
+    ]
+  },
+  {
     "key": "ui.theme",
     "label": "Theme",
     "kind": "enum",

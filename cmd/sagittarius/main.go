@@ -22,6 +22,7 @@ import (
 	"github.com/undeadindustries/sagittarius/internal/credentials"
 	"github.com/undeadindustries/sagittarius/internal/engine"
 	gcapi "github.com/undeadindustries/sagittarius/internal/googlechat"
+	"github.com/undeadindustries/sagittarius/internal/launcher"
 	"github.com/undeadindustries/sagittarius/internal/modes"
 	"github.com/undeadindustries/sagittarius/internal/provider"
 	"github.com/undeadindustries/sagittarius/internal/selfupdate"
@@ -51,6 +52,15 @@ func main() {
 }
 
 func run(args []string) int {
+	if len(args) > 0 && args[0] == "daemon" {
+		return runDaemonCommand(args[1:])
+	}
+	forceSubcmdGUI := false
+	if len(args) > 0 && args[0] == "gui" {
+		forceSubcmdGUI = true
+		args = args[1:]
+	}
+
 	args = normalizeResumeArgs(args)
 
 	fs := flag.NewFlagSet("sagittarius", flag.ContinueOnError)
@@ -79,6 +89,9 @@ func run(args []string) int {
 	// Phase 13: session management flags.
 	resumeFlag := fs.String("resume", "", "resume a session by id, index, or 'latest' (omit value for latest)")
 	resumeShort := fs.String("r", "", "shorthand for --resume")
+	attachFlag := fs.String("attach", "", "attach TUI to the per-user daemon session by id or 'latest' (omit value for latest)")
+	tuiFlag := fs.Bool("tui", false, "force interactive terminal UI mode (override GUI auto-launch)")
+	guiFlag := fs.Bool("gui", false, "open session in the Sagittarius desktop GUI")
 	listSessions := fs.Bool("list-sessions", false, "list available sessions for the current project and exit")
 	deleteSession := fs.String("delete-session", "", "delete a session by id or index and exit")
 	outputFmt := fs.String("output-format", "text", "headless output format: text|json|stream-json")
@@ -296,6 +309,65 @@ func run(args []string) int {
 		return 2
 	}
 
+	forceGUI := *guiFlag || forceSubcmdGUI
+	if *tuiFlag && forceGUI {
+		fmt.Fprintln(os.Stderr, "sagittarius: cannot use both --tui and --gui together")
+		return 2
+	}
+
+	if attachRef := strings.TrimSpace(*attachFlag); attachRef != "" {
+		if forceGUI {
+			fmt.Fprintln(os.Stderr, "sagittarius: cannot use both --attach and --gui together")
+			return 2
+		}
+		if !shouldRunInteractive(fs) {
+			fmt.Fprintln(os.Stderr, "sagittarius: --attach requires a terminal (stdin and stdout must be TTYs)")
+			return 1
+		}
+		opts.interactive = true
+		return runAttach(attachRef, *screenReader, *debug || *debugShort, opts)
+	}
+
+	var uiLaunchPref string
+	if docs, dErr := config.LoadDocuments(workDir); dErr == nil && docs.Merged() != nil {
+		uiLaunchPref = docs.Merged().UI().Launch
+	}
+	probe := launcher.ProbeHost()
+	// Google Chat alongside TUI requires in-process TUI unless explicitly --gui.
+	forceTUI := *tuiFlag || googleChat || *screenReader
+	surface, surfErr := launcher.ResolveSurface(forceTUI, forceGUI, os.Getenv(launcher.EnvSagittariusUI), uiLaunchPref, probe)
+	if surfErr != nil {
+		fmt.Fprintln(os.Stderr, "sagittarius:", surfErr)
+		return 2
+	}
+
+	if surface == launcher.SurfaceGUI && (forceGUI || shouldRunInteractive(fs)) {
+		if strings.TrimSpace(workDir) == "" {
+			fmt.Fprintln(os.Stderr, "sagittarius: cannot determine working directory:", cwdErr)
+			return 1
+		}
+		modeStr := ""
+		if modeOverride != nil {
+			modeStr = modeOverride.String()
+		}
+		ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt)
+		defer cancel()
+		if _, err := launcher.LaunchDesktop(ctx, launcher.HandOffRequest{
+			DesktopBinary: probe.DesktopBinary,
+			WorkDir:       workDir,
+			Resume:        resume,
+			ModelOverride: modelOverride,
+			Mode:          modeStr,
+			Approval:      string(approvalMode),
+			Yolo:          yolo,
+			ReadOnly:      *readOnlyFlag,
+		}); err != nil {
+			fmt.Fprintln(os.Stderr, "sagittarius:", err)
+			return 1
+		}
+		return 0
+	}
+
 	// With --resume but no prompt: open interactive mode on the resumed session.
 	if shouldRunInteractive(fs) {
 		opts.interactive = true
@@ -307,13 +379,9 @@ func run(args []string) int {
 	return 1
 }
 
-// normalizeResumeArgs rewrites a bare --resume/-r (one with no value: either the
-// last argument or immediately followed by another flag) into the explicit
-// --resume=latest form. The stdlib flag package cannot express an optional-value
-// flag, so without this a bare --resume would either fail parsing or swallow the
-// next token. The space-separated value forms the fork accepts (`-r 1`,
-// `--resume <uuid>`, `-r latest "query"`) are left untouched for normal parsing.
-// Arguments after a "--" terminator are copied verbatim.
+// normalizeResumeArgs rewrites bare --resume/-r and bare --attach (with no
+// value: either last argument or immediately followed by another flag) into
+// explicit =latest form. Arguments after a "--" terminator are copied verbatim.
 func normalizeResumeArgs(args []string) []string {
 	out := make([]string, 0, len(args))
 	for i := 0; i < len(args); i++ {
@@ -322,7 +390,7 @@ func normalizeResumeArgs(args []string) []string {
 			out = append(out, args[i:]...)
 			break
 		}
-		if a == "--resume" || a == "-r" {
+		if a == "--resume" || a == "-r" || a == "--attach" {
 			bare := i == len(args)-1 || strings.HasPrefix(args[i+1], "-")
 			if bare {
 				out = append(out, a+"="+session.ResumeLatest)

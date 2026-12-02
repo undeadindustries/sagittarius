@@ -269,6 +269,7 @@ func TestNoCharmIn20Packages(t *testing.T) {
 		"internal/daemon",
 		"internal/protocol",
 		"internal/client",
+		"internal/launcher",
 		"desktop",
 	} {
 		dir := filepath.Join(root, filepath.FromSlash(pkg))

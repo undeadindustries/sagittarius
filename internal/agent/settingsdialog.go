@@ -125,6 +125,8 @@ func readSettingScopeValue(s *config.Settings, activeProviderID, key string) str
 		return sagPreferDiscovered(s)
 	case "sagittarius.defaultMode":
 		return sagDefaultMode(s)
+	case "ui.launch":
+		return uiLaunch(s)
 	case "ui.theme":
 		return projectUITheme(s)
 	case "ui.screen":
@@ -319,6 +321,8 @@ func applySettingValue(s *config.Settings, key, value string) error {
 			s.Sagittarius = &config.SagittariusSettings{}
 		}
 		s.Sagittarius.DefaultMode = value
+	case "ui.launch":
+		return s.SetUILaunch(value)
 	case "ui.theme":
 		if err := s.SetUITheme(value); err != nil {
 			return err
@@ -738,6 +742,8 @@ func clearSettingValue(s *config.Settings, key string) error {
 		if s.Sagittarius != nil {
 			s.Sagittarius.DefaultMode = ""
 		}
+	case "ui.launch":
+		return s.SetUILaunch("")
 	case "ui.theme":
 		if err := s.SetUITheme(""); err != nil {
 			return err
@@ -1011,6 +1017,13 @@ func uiScreen(s *config.Settings) string {
 		return ""
 	}
 	return s.UI().Screen
+}
+
+func uiLaunch(s *config.Settings) string {
+	if s == nil {
+		return ""
+	}
+	return s.UI().Launch
 }
 
 func uiMouse(s *config.Settings) string {

@@ -20,6 +20,32 @@ const (
 // first because it is the default.
 var ValidUIScreens = []string{UIScreenFullscreen, UIScreenInline, UIScreenAuto}
 
+// Launch-surface values for ui.launch (AD-202). Empty means auto (prefer GUI
+// when an installed desktop app and local display are present, otherwise TUI).
+const (
+	UILaunchAuto = "auto"
+	UILaunchTUI  = "tui"
+	UILaunchGUI  = "gui"
+)
+
+// ValidUILaunches is the /settings choice list for ui.launch.
+var ValidUILaunches = []string{UILaunchAuto, UILaunchTUI, UILaunchGUI}
+
+// ParseUILaunch normalizes a ui.launch or SAGITTARIUS_UI value. Empty means
+// auto.
+func ParseUILaunch(raw string) (string, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", UILaunchAuto:
+		return UILaunchAuto, nil
+	case UILaunchTUI, "cli":
+		return UILaunchTUI, nil
+	case UILaunchGUI, "desktop":
+		return UILaunchGUI, nil
+	default:
+		return "", fmt.Errorf("ui.launch must be auto, tui, or gui")
+	}
+}
+
 // ParseUIScreen normalizes a ui.screen value. Empty means fullscreen. Anything
 // else that is not auto or inline is an error.
 func ParseUIScreen(raw string) (string, error) {
@@ -46,6 +72,9 @@ type UISettings struct {
 	// means fullscreen. A change applies on the next launch. /screen changes
 	// the running session without writing this key.
 	Screen string `json:"screen,omitempty"`
+	// Launch selects the default interactive surface: auto (GUI when installed
+	// on a local display, else TUI), tui, or gui (AD-202).
+	Launch string `json:"launch,omitempty"`
 	// Mouse is the persisted in-app mouse preference for full-screen sessions.
 	// Nil means the default (on). A false value starts the next full-screen
 	// session with the terminal's own selection.
@@ -87,6 +116,7 @@ func (s *Settings) UI() UISettings {
 	_ = json.Unmarshal(raw, &ui)
 	ui.Theme = strings.TrimSpace(ui.Theme)
 	ui.Screen = strings.ToLower(strings.TrimSpace(ui.Screen))
+	ui.Launch = strings.ToLower(strings.TrimSpace(ui.Launch))
 	return ui
 }
 
@@ -216,6 +246,27 @@ func (s *Settings) SetUIScreen(name string) error {
 			return fmt.Errorf("encode ui screen: %w", err)
 		}
 		ui["screen"] = encoded
+		return nil
+	})
+}
+
+// SetUILaunch records the preferred interactive launch surface under ui.launch.
+// Empty or "auto" clears the key (auto is the implicit default).
+func (s *Settings) SetUILaunch(name string) error {
+	parsed, err := ParseUILaunch(name)
+	if err != nil {
+		return err
+	}
+	return s.mutateUISection(func(ui map[string]json.RawMessage) error {
+		if parsed == UILaunchAuto {
+			delete(ui, "launch")
+			return nil
+		}
+		encoded, err := json.Marshal(parsed)
+		if err != nil {
+			return fmt.Errorf("encode ui launch: %w", err)
+		}
+		ui["launch"] = encoded
 		return nil
 	})
 }

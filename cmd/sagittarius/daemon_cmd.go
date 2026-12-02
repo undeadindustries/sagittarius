@@ -1,0 +1,157 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"os"
+	"os/signal"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/undeadindustries/sagittarius/internal/client"
+	"github.com/undeadindustries/sagittarius/internal/daemon"
+	"github.com/undeadindustries/sagittarius/internal/storage"
+)
+
+func runDaemonCommand(args []string) int {
+	sub := "run"
+	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
+		sub = strings.ToLower(strings.TrimSpace(args[0]))
+		args = args[1:]
+	}
+
+	fs := flag.NewFlagSet("sagittarius daemon "+sub, flag.ContinueOnError)
+	fs.SetOutput(os.Stderr)
+	socketFlag := fs.String("socket", "", "override Unix domain socket path")
+	whenIdleFlag := fs.Bool("when-idle", false, "wait for in-flight turns to finish before stopping")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+
+	sockPath := strings.TrimSpace(*socketFlag)
+	if sockPath == "" {
+		var err error
+		sockPath, err = daemon.ResolveSocketPath()
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "sagittarius daemon:", err)
+			return 1
+		}
+	}
+
+	switch sub {
+	case "run", "start":
+		return runDaemonForeground(sockPath)
+	case "status":
+		return runDaemonStatus(sockPath)
+	case "stop":
+		return runDaemonStop(sockPath, *whenIdleFlag)
+	case "install":
+		return runDaemonInstall()
+	case "uninstall":
+		return runDaemonUninstall()
+	default:
+		fmt.Fprintf(os.Stderr, "sagittarius daemon: unknown subcommand %q (expected run|status|stop|install|uninstall)\n", sub)
+		return 2
+	}
+}
+
+func runDaemonForeground(sockPath string) int {
+	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer cancel()
+
+	srv, err := daemon.NewServer(daemon.ServerOptions{
+		SocketPath: sockPath,
+	})
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "sagittarius daemon:", err)
+		return 1
+	}
+	defer func() { _ = srv.Close() }()
+
+	if err := srv.ListenAndServe(ctx); err != nil {
+		if errors.Is(err, daemon.ErrDaemonAlreadyRunning) {
+			return 0
+		}
+		fmt.Fprintln(os.Stderr, "sagittarius daemon:", err)
+		return 1
+	}
+	return 0
+}
+
+func runDaemonStatus(sockPath string) int {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+
+	cli, err := client.Dial(ctx, sockPath)
+	if err != nil {
+		fmt.Printf("stopped (socket %s)\n", sockPath)
+		return 1
+	}
+	defer func() { _ = cli.Close() }()
+
+	info, err := cli.DaemonInfo(ctx)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "sagittarius daemon status:", err)
+		return 1
+	}
+	fmt.Printf("running pid=%d version=%s sessions=%d active_turns=%d socket=%s\n",
+		info.PID, info.Version, info.ActiveSessions, info.ActiveTurns, sockPath)
+	return 0
+}
+
+func runDaemonStop(sockPath string, whenIdle bool) int {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+
+	cli, err := client.Dial(ctx, sockPath)
+	if err != nil {
+		fmt.Printf("daemon is not running (%s)\n", sockPath)
+		return 0
+	}
+	defer func() { _ = cli.Close() }()
+
+	res, err := cli.DaemonShutdown(ctx, whenIdle)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "sagittarius daemon stop:", err)
+		return 1
+	}
+	if res.ShuttingDown {
+		fmt.Println("Stopped sagittarius daemon.")
+	} else if res.RestartPending {
+		fmt.Println("Scheduled daemon shutdown once active turns finish.")
+	}
+	return 0
+}
+
+func runDaemonInstall() int {
+	exe, err := os.Executable()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "sagittarius daemon install:", err)
+		return 1
+	}
+	home, err := storage.EnsureGlobalHome()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "sagittarius daemon install:", err)
+		return 1
+	}
+	unitPath, err := daemon.InstallUserService(exe, home)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "sagittarius daemon install:", err)
+		return 1
+	}
+	fmt.Printf("Installed user service manifest at %s\n", unitPath)
+	return 0
+}
+
+func runDaemonUninstall() int {
+	unitPath, err := daemon.UninstallUserService()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "sagittarius daemon uninstall:", err)
+		return 1
+	}
+	fmt.Printf("Removed user service manifest %s\n", unitPath)
+	return 0
+}

@@ -244,14 +244,10 @@ func (d *Documents) MutateGlobalIfVersion(ifVersion uint64, fn func(*Settings) e
 		return fmt.Errorf("mutate global settings: nil mutator")
 	}
 	if d.globalStore != nil {
-		snap, _, err := d.globalStore.Mutate(ifVersion, fn)
-		if err != nil {
+		if _, _, err := d.globalStore.Mutate(ifVersion, fn); err != nil {
 			return err
 		}
-		d.mu.Lock()
-		d.Global = snap
-		d.merged = mergeSettings(d.Global, d.Project)
-		d.mu.Unlock()
+		d.refreshFromStores()
 		return nil
 	}
 	d.mu.Lock()
@@ -286,14 +282,10 @@ func (d *Documents) MutateProjectIfVersion(ifVersion uint64, fn func(project, gl
 			gSnap = d.Global
 			d.mu.RUnlock()
 		}
-		snap, _, err := d.projectStore.Mutate(ifVersion, gSnap, fn)
-		if err != nil {
+		if _, _, err := d.projectStore.Mutate(ifVersion, gSnap, fn); err != nil {
 			return err
 		}
-		d.mu.Lock()
-		d.Project = snap
-		d.merged = mergeSettings(d.Global, d.Project)
-		d.mu.Unlock()
+		d.refreshFromStores()
 		return nil
 	}
 	d.mu.Lock()

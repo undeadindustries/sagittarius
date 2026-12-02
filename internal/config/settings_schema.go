@@ -131,6 +131,14 @@ func SettingsSchema(docs *Documents) []SettingDescriptor {
 
 		{Label: "UI", Kind: KindHeader},
 		{
+			Key:          "ui.launch",
+			Label:        "Launch surface",
+			Description:  "auto, tui, or gui. auto opens the desktop app when installed on a local display and falls back to the terminal UI (--tui / --gui / SAGITTARIUS_UI override).",
+			DefaultValue: UILaunchAuto,
+			Kind:         KindEnum,
+			Choices:      slices.Clone(ValidUILaunches),
+		},
+		{
 			Key:          "ui.theme",
 			Label:        "Theme",
 			Description:  "Color theme: default (purple) or greyscale",
