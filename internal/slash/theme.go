@@ -45,6 +45,7 @@ func themeCommand() Command {
 				Handler:     func(ctx *Context) Result { return setTheme(ctx, themeGreyscale) },
 			},
 		},
+		Args:    "[show|default|greyscale]",
 		Handler: handleThemeRoot,
 	}
 }

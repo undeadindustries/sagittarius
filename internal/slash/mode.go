@@ -40,9 +40,11 @@ func modeCommand() Command {
 			{
 				Name:        "settings",
 				Description: "Edit mode overrides (alias for /modes)",
+				Interactive: true,
 				Handler:     func(_ *Context) Result { return DialogResult(DialogModes) },
 			},
 		},
+		Args:    "[show|set <mode>|agent|plan|ask|debug]",
 		Handler: handleModeRoot,
 	}
 }

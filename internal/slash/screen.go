@@ -42,6 +42,7 @@ func screenCommand() Command {
 				Handler:     showScreen,
 			},
 		},
+		Args:    "[fullscreen|inline|show|help]",
 		Handler: handleScreenRoot,
 	}
 }

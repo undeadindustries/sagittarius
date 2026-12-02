@@ -10,12 +10,13 @@ func grillCommand() Command {
 	return Command{
 		Name:        "grill",
 		Description: "Socratic interrogation mode: the agent interviews you about a topic",
+		Args:        "[<topic>|status|pause|resume|done|clear]",
 		Handler:     handleGrill,
 		SubCommands: []Command{
-			{Name: "start", Description: "Start a new grill session", Handler: handleGrillStart},
-			{Name: "status", Description: "Show the current grill session", Handler: handleGrillStatus},
-			{Name: "pause", Description: "Pause the active grill session", Handler: handleGrillPause},
-			{Name: "resume", Description: "Resume a paused grill session", Handler: handleGrillResume},
+			{Name: "start", Description: "Start a new grill session", Args: "<topic>", Handler: handleGrillStart},
+			{Name: "status", Description: "Show the current grill session", MidTurn: true, Handler: handleGrillStatus},
+			{Name: "pause", Description: "Pause the active grill session", Args: "[<note>]", MidTurn: true, Handler: handleGrillPause},
+			{Name: "resume", Description: "Resume a paused grill session", Args: "[<note>]", Handler: handleGrillResume},
 			{Name: "done", Description: "Finish interrogation and generate the spec", Handler: handleGrillDone},
 			{Name: "finish", Description: "Alias for done", Handler: handleGrillDone},
 			{Name: "clear", Description: "Cancel the grill session", Handler: handleGrillClear},

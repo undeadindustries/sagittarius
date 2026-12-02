@@ -2,9 +2,21 @@ package slash
 
 import (
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 )
+
+// Operation is a flattened, UI-independent descriptor for one slash command or
+// subcommand in a Registry.
+type Operation struct {
+	Path        []string
+	Description string
+	Args        string
+	Interactive bool
+	MidTurn     bool
+	Hidden      bool
+}
 
 // Registry holds the built-in slash command tree.
 type Registry struct {
@@ -49,6 +61,65 @@ func (r *Registry) Lookup(path []string) *Command {
 		current = found.SubCommands
 	}
 	return matched
+}
+
+// LookupExact resolves path to the exact command node matching every segment
+// (including hidden scripting subcommands), returning nil if any segment does
+// not match. canonicalPath returns each matched command's canonical Name.
+func (r *Registry) LookupExact(path []string) (*Command, []string) {
+	if r == nil || len(path) == 0 {
+		return nil, nil
+	}
+	current := r.commands
+	canonical := make([]string, 0, len(path))
+	var matched *Command
+	for i, part := range path {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			return nil, nil
+		}
+		found := lookupCommand(current, part)
+		if found == nil {
+			return nil, nil
+		}
+		matched = found
+		canonical = append(canonical, found.Name)
+		if i < len(path)-1 {
+			current = found.SubCommands
+		}
+	}
+	return matched, canonical
+}
+
+// Operations returns a flattened, deterministically sorted slice containing
+// every command and subcommand registered in r.
+func (r *Registry) Operations() []Operation {
+	if r == nil {
+		return nil
+	}
+	var out []Operation
+	var walk func(prefix []string, cmds []Command)
+	walk = func(prefix []string, cmds []Command) {
+		for _, cmd := range cmds {
+			p := append(slices.Clone(prefix), cmd.Name)
+			out = append(out, Operation{
+				Path:        p,
+				Description: cmd.Description,
+				Args:        cmd.Args,
+				Interactive: cmd.Interactive,
+				MidTurn:     cmd.MidTurn,
+				Hidden:      cmd.Hidden,
+			})
+			if len(cmd.SubCommands) > 0 {
+				walk(p, cmd.SubCommands)
+			}
+		}
+	}
+	walk(nil, r.commands)
+	sort.Slice(out, func(i, j int) bool {
+		return strings.ToLower(strings.Join(out[i].Path, " ")) < strings.ToLower(strings.Join(out[j].Path, " "))
+	})
+	return out
 }
 
 // RenderHelp returns a text table of commands and subcommands for /help.

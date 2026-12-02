@@ -36,9 +36,11 @@ func reasoningCommand() Command {
 			{
 				Name:        "save",
 				Description: "Alias for /reasoning <level> — save providers.<active>.models.<model>.reasoningEffort",
+				Args:        "<level>",
 				Handler:     handleReasoningSave,
 			},
 		}, levels...),
+		Args:    "[show|clear|adaptive|save <level>|<level>]",
 		Handler: handleReasoningRoot,
 	}
 }

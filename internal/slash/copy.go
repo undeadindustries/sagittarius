@@ -17,6 +17,7 @@ func copyCommand() Command {
 			{
 				Name:        "code",
 				Description: "Copy fenced code from the last reply (default last block, or N / all)",
+				Args:        "[N|all]",
 				Handler:     handleCopyCode,
 			},
 		},

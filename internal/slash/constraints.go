@@ -18,11 +18,13 @@ func constraintsCommand() Command {
 			{
 				Name:        "add",
 				Description: "Add a standing constraint: /constraints add <text>",
+				Args:        "<text>",
 				Handler:     handleConstraintsAdd,
 			},
 			{
 				Name:        "list",
 				Description: "List active standing constraints",
+				MidTurn:     true,
 				Handler:     handleConstraintsList,
 			},
 			{

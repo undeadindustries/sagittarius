@@ -13,10 +13,12 @@ func scratchpadCommand() Command {
 	return Command{
 		Name:        "scratchpad",
 		Description: "Show or clear the model's working-memory note (show/clear)",
+		MidTurn:     true,
 		SubCommands: []Command{
 			{
 				Name:        "show",
 				Description: "Show the current working-memory note",
+				MidTurn:     true,
 				Handler:     handleScratchpadShow,
 			},
 			{

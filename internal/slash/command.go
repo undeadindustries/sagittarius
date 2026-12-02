@@ -4,6 +4,15 @@ package slash
 type Command struct {
 	Name        string
 	Description string
+	// Args is an optional short usage hint for arguments accepted after the
+	// command path (e.g. "<tag> [force]").
+	Args string
+	// Interactive marks commands whose bare invocation (no arguments) opens an
+	// interactive UI dialog overlay rather than completing synchronously.
+	Interactive bool
+	// MidTurn marks read-only or control commands safe to execute while a model
+	// turn is in flight.
+	MidTurn     bool
 	Hidden      bool
 	SubCommands []Command
 	// Handler executes the command when no deeper subcommand matches.

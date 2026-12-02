@@ -41,6 +41,7 @@ func mouseCommand() Command {
 				Handler:     func(ctx *Context) Result { return handleMouseShow() },
 			},
 		},
+		Args:    "[on|off|toggle|show]",
 		Handler: handleMouseRoot,
 	}
 }

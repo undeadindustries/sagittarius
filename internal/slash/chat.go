@@ -40,11 +40,14 @@ func chatCommand() Command {
 			{
 				Name:        "save",
 				Description: "Save the current conversation as a named checkpoint",
+				Args:        "<tag> [force]",
 				Handler:     handleChatSave,
 			},
 			{
 				Name:        "resume",
 				Description: "Switch session or restore a checkpoint; no argument opens the menu",
+				Args:        "[<n|id|tag>]",
+				Interactive: true,
 				Handler:     handleChatResume,
 				ArgComplete: tagComplete,
 				OptionalArg: true,
@@ -52,6 +55,8 @@ func chatCommand() Command {
 			{
 				Name:        "load",
 				Description: "Alias for /chat resume",
+				Args:        "[<n|id|tag>]",
+				Interactive: true,
 				Handler:     handleChatResume,
 				ArgComplete: tagComplete,
 				OptionalArg: true,
@@ -59,12 +64,14 @@ func chatCommand() Command {
 			{
 				Name:        "delete",
 				Description: "Delete a saved checkpoint",
+				Args:        "<tag>",
 				Handler:     handleChatDelete,
 				ArgComplete: tagComplete,
 			},
 			{
 				Name:        "rename",
 				Description: "Set the current session's title shown in session lists",
+				Args:        "<title>",
 				Handler:     handleChatRename,
 			},
 			{
@@ -75,11 +82,13 @@ func chatCommand() Command {
 			{
 				Name:        "debug",
 				Description: "Write the most recent provider request to a JSON file (works mid-turn)",
+				MidTurn:     true,
 				Handler:     handleChatDebug,
 			},
 			{
 				Name:        "share",
 				Description: "Write the conversation to a Markdown or JSON file",
+				Args:        "[<file.md|file.json>]",
 				Handler:     handleChatShare,
 			},
 		},

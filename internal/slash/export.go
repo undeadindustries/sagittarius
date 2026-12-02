@@ -14,9 +14,11 @@ func exportCommand() Command {
 			{
 				Name:        "atif",
 				Description: "Export the current session as a Harbor ATIF v1.7 trajectory JSON (/export atif [path])",
+				Args:        "[<path>]",
 				Handler:     handleExportATIF,
 			},
 		},
+		Args: "atif [<path>]",
 		Handler: func(ctx *Context) Result {
 			args := strings.TrimSpace(ctx.Args)
 			if args == "" {

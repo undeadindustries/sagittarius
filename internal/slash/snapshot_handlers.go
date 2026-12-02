@@ -10,6 +10,7 @@ func diffCommand() Command {
 	return Command{
 		Name:        "diff",
 		Description: "Show file changes made this session (optionally /diff <path> to filter)",
+		Args:        "[<path>]",
 		Handler:     handleDiff,
 	}
 }
@@ -18,6 +19,7 @@ func undoCommand() Command {
 	return Command{
 		Name:        "undo",
 		Description: "Revert the last file change (/undo <n> reverts the last n)",
+		Args:        "[<n>]",
 		Handler:     handleUndo,
 	}
 }

@@ -29,6 +29,7 @@ func settingsCommand() Command {
 	return Command{
 		Name:        "settings",
 		Description: "Browse and edit global and project settings",
+		Interactive: true,
 		Handler:     func(_ *Context) Result { return DialogResult(DialogSettings) },
 	}
 }
@@ -86,6 +87,7 @@ func providerCommand() Command {
 	return Command{
 		Name:        "providers",
 		Description: "Manage providers — edit connections, API keys, and activate models per provider",
+		Interactive: true,
 		Handler:     handleProviders,
 	}
 }
@@ -101,6 +103,8 @@ func modelCommand() Command {
 	return Command{
 		Name:        "model",
 		Description: "Pick the current {Provider}/{Model} — opens a picker, or takes {provider}/{model} (add --project to save it for this project only)",
+		Args:        "[--project] [<provider>/<model>]",
+		Interactive: true,
 		Handler:     handleModelPick,
 		ArgComplete: func(deps Deps, argPrefix string) []string {
 			flag := ""
@@ -199,6 +203,7 @@ func modelsCommand() Command {
 	return Command{
 		Name:        "models",
 		Description: "Edit per-model settings (temperature, context limit, reasoning effort) — opens an interactive menu",
+		Interactive: true,
 		Handler:     handleModels,
 	}
 }
@@ -207,6 +212,8 @@ func systemPromptCommand() Command {
 	return Command{
 		Name:        "system-prompt",
 		Description: "Set or clear the system prompt (project or global). Opens a picker, or accepts a preset id, custom prompt name, or 'clear' with optional --global/--project",
+		Args:        "[<preset|custom|clear>] [--global|--project]",
+		Interactive: true,
 		Handler:     handleSystemPrompt,
 		ArgComplete: systemPromptArgComplete,
 	}
@@ -306,17 +313,22 @@ func modesCommand() Command {
 	return Command{
 		Name:        "modes",
 		Description: "Edit mode overrides (assign a {Provider}/{Model} to a mode or clear to default) — opens an interactive menu",
+		Interactive: true,
 		SubCommands: []Command{
 			{
 				Name:        "override",
 				Hidden:      true, // headless/scripting; bare /modes opens the interactive editor
 				Description: "Set a mode routing override headlessly (scope: global|project; default project)",
+				Args:        "<agent|plan|ask|debug> <Provider/Model> [global|project]",
+				Interactive: true,
 				Handler:     handleModesOverride,
 			},
 			{
 				Name:        "clear",
 				Hidden:      true,
 				Description: "Clear a mode routing override headlessly",
+				Args:        "<agent|plan|ask|debug> [global|project]",
+				Interactive: true,
 				Handler:     handleModesClear,
 			},
 		},
@@ -440,6 +452,7 @@ func memoryCommand() Command {
 			{
 				Name:        "add",
 				Description: "Add a memory entry: /memory add [--project] <text> (default global MEMORY.md)",
+				Args:        "[--project] <text>",
 				Handler:     handleMemoryAdd,
 			},
 			{
@@ -450,11 +463,13 @@ func memoryCommand() Command {
 			{
 				Name:        "remove",
 				Description: "Remove a memory entry: /memory remove <number> (see /memory list)",
+				Args:        "<number>",
 				Handler:     handleMemoryRemove,
 			},
 			{
 				Name:        "compact",
 				Description: "Preview a model-driven merge of MEMORY.md: /memory compact [--project]|apply|abort",
+				Args:        "[--project|apply|abort]",
 				Handler:     handleMemoryCompact,
 			},
 			{
@@ -637,6 +652,7 @@ func mcpCommand() Command {
 	return Command{
 		Name:        "mcp",
 		Description: "Manage MCP servers (add, edit, remove, reload) — opens an interactive wizard",
+		Interactive: true,
 		SubCommands: []Command{
 			{
 				Name:        "list",
@@ -654,6 +670,7 @@ func mcpCommand() Command {
 				// but an unregistered entry point is undiscoverable there.
 				Name:        "settings",
 				Description: "Open the interactive MCP server manager (same as bare /mcp)",
+				Interactive: true,
 				Handler:     handleMCP,
 			},
 		},
@@ -670,6 +687,7 @@ func toolsCommand() Command {
 	return Command{
 		Name:        "tools",
 		Description: "Browse the effective tool inventory (built-ins + MCP) — opens an interactive view",
+		Interactive: true,
 		SubCommands: []Command{
 			{
 				Name:        "list",
@@ -924,11 +942,13 @@ func hooksCommand() Command {
 			{
 				Name:        "enable",
 				Description: "Enable a specific hook by name or key",
+				Args:        "<name>",
 				Handler:     handleHooksEnable,
 			},
 			{
 				Name:        "disable",
 				Description: "Disable a specific hook by name or key",
+				Args:        "<name>",
 				Handler:     handleHooksDisable,
 			},
 			{
@@ -949,11 +969,13 @@ func hooksCommand() Command {
 			{
 				Name:        "test",
 				Description: "Test-run a hook by name or key",
+				Args:        "<name>",
 				Handler:     handleHooksTest,
 			},
 			{
 				Name:        "trust",
 				Description: "Trust a project hook by name or key",
+				Args:        "<name>",
 				Handler:     handleHooksTrust,
 			},
 			{

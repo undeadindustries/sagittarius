@@ -9,6 +9,7 @@ func subagentsCommand() Command {
 	return Command{
 		Name:        "subagents",
 		Description: "Route subagents to a {Provider}/{Model} pair per slot (default, research, coding, reviewer, utility) — opens an interactive menu",
+		Interactive: true,
 		SubCommands: []Command{
 			{
 				Name:        "show",
@@ -19,18 +20,23 @@ func subagentsCommand() Command {
 				Name:        "set",
 				Hidden:      true, // headless/scripting; bare /subagents opens the interactive editor
 				Description: "Pin a routing slot headlessly (scope: global|project; default project)",
+				Args:        "<default|research|coding|reviewer|utility> <Provider/Model> [global|project]",
+				Interactive: true,
 				Handler:     handleSubagentsSet,
 			},
 			{
 				Name:        "clear",
 				Hidden:      true,
 				Description: "Clear a routing slot pin headlessly",
+				Args:        "<default|research|coding|reviewer|utility> [global|project]",
+				Interactive: true,
 				Handler:     handleSubagentsClear,
 			},
 			{
 				Name:        "reset",
 				Hidden:      true,
 				Description: "Clear every routing pin in scope headlessly",
+				Args:        "[global|project]",
 				Handler:     handleSubagentsReset,
 			},
 		},

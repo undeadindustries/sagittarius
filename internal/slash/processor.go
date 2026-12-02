@@ -119,6 +119,33 @@ func (p *Processor) Registry() *Registry {
 	return p.registry
 }
 
+// Invoke dispatches a slash command directly by its command path and raw
+// argument string without parsing a leading slash command line, allowing
+// protocol and programmatic callers to execute operations without a UI.
+func (p *Processor) Invoke(ctx context.Context, path []string, args string, deps Deps) Result {
+	cmd, canonical := p.registry.LookupExact(path)
+	if cmd == nil {
+		joined := "/" + strings.Join(path, " ")
+		return Result{
+			Handled:  true,
+			Messages: []string{fmt.Sprintf("Unknown command: %s\nRun /help for available commands.", strings.TrimSpace(joined))},
+		}
+	}
+	if cmd.Handler == nil {
+		return Result{
+			Handled:  true,
+			Messages: []string{usageHint(Parsed{Command: cmd, Path: canonical})},
+		}
+	}
+	cmdCtx := &Context{
+		Ctx:  ctx,
+		Deps: deps,
+		Args: strings.TrimSpace(args),
+		Path: canonical,
+	}
+	return cmd.Handler(cmdCtx)
+}
+
 // Process handles a slash command line. Non-slash input returns Handled=false.
 func (p *Processor) Process(ctx context.Context, input string, deps Deps) Result {
 	if !IsSlashInput(input) {
@@ -133,20 +160,7 @@ func (p *Processor) Process(ctx context.Context, input string, deps Deps) Result
 		}
 	}
 
-	if parsed.Command.Handler == nil {
-		return Result{
-			Handled:  true,
-			Messages: []string{usageHint(parsed)},
-		}
-	}
-
-	cmdCtx := &Context{
-		Ctx:  ctx,
-		Deps: deps,
-		Args: parsed.Args,
-		Path: parsed.Path,
-	}
-	return parsed.Command.Handler(cmdCtx)
+	return p.Invoke(ctx, parsed.Path, parsed.Args, deps)
 }
 
 func usageHint(parsed Parsed) string {
