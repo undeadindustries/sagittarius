@@ -7,11 +7,14 @@ import (
 	"go/parser"
 	"go/token"
 	"io/fs"
+	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
 )
+
+const modulePrefix = "github.com/undeadindustries/sagittarius/"
 
 // charmPrefix is the import-path prefix for the charm UI libraries (bubbletea,
 // bubbles, lipgloss, x/vt, x/ansi, …). The TUI seam keeps these out of the
@@ -211,6 +214,152 @@ func TestNoGetwdBelowCmd(t *testing.T) {
 	if err != nil {
 		t.Fatalf("walk module: %v", err)
 	}
+}
+
+// TestProtocolImportsOnlyStdlibAndSelf asserts that internal/protocol/... (when
+// present) depends only on the Go standard library and internal/protocol/...
+func TestProtocolImportsOnlyStdlibAndSelf(t *testing.T) {
+	root := moduleRoot(t)
+	dir := filepath.Join(root, "internal", "protocol")
+	if _, err := os.Stat(dir); os.IsNotExist(err) {
+		return
+	}
+
+	fset := token.NewFileSet()
+	const selfPrefix = modulePrefix + "internal/protocol"
+	err := filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() || !strings.HasSuffix(path, ".go") {
+			return nil
+		}
+		f, err := parser.ParseFile(fset, path, nil, parser.ImportsOnly)
+		if err != nil {
+			t.Errorf("parse %s: %v", path, err)
+			return nil
+		}
+		rel, _ := filepath.Rel(root, path)
+		rel = filepath.ToSlash(rel)
+		for _, imp := range f.Imports {
+			ipath := strings.Trim(imp.Path.Value, `"`)
+			if isStdlibImport(ipath) {
+				continue
+			}
+			if ipath == selfPrefix || strings.HasPrefix(ipath, selfPrefix+"/") {
+				continue
+			}
+			t.Errorf("internal/protocol must import only stdlib or itself; found %q in %s", ipath, rel)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("walk internal/protocol: %v", err)
+	}
+}
+
+// TestNoCharmIn20Packages enforces that internal/engine, internal/protocol,
+// internal/client, and desktop/ never import Charm TUI packages.
+func TestNoCharmIn20Packages(t *testing.T) {
+	root := moduleRoot(t)
+	fset := token.NewFileSet()
+
+	for _, pkg := range []string{
+		"internal/engine",
+		"internal/protocol",
+		"internal/client",
+		"desktop",
+	} {
+		dir := filepath.Join(root, filepath.FromSlash(pkg))
+		if _, err := os.Stat(dir); os.IsNotExist(err) {
+			continue
+		}
+		err := filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
+			if err != nil {
+				return err
+			}
+			if d.IsDir() {
+				if d.Name() == "node_modules" || d.Name() == "testdata" {
+					return filepath.SkipDir
+				}
+				return nil
+			}
+			if !strings.HasSuffix(path, ".go") {
+				return nil
+			}
+			f, err := parser.ParseFile(fset, path, nil, parser.ImportsOnly)
+			if err != nil {
+				t.Errorf("parse %s: %v", path, err)
+				return nil
+			}
+			for _, imp := range f.Imports {
+				ipath := strings.Trim(imp.Path.Value, `"`)
+				if strings.HasPrefix(ipath, charmPrefix) {
+					rel, _ := filepath.Rel(root, path)
+					t.Errorf("%s must not import charm (%s in %s)", pkg, ipath, filepath.ToSlash(rel))
+				}
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("walk %s: %v", pkg, err)
+		}
+	}
+}
+
+// TestDesktopProtocolClientSeam enforces that desktop/ is a pure protocol
+// client and never imports internal/agent, internal/tools, or internal/ui.
+func TestDesktopProtocolClientSeam(t *testing.T) {
+	root := moduleRoot(t)
+	dir := filepath.Join(root, "desktop")
+	if _, err := os.Stat(dir); os.IsNotExist(err) {
+		return
+	}
+
+	forbidden := []string{
+		modulePrefix + "internal/agent",
+		modulePrefix + "internal/tools",
+		modulePrefix + "internal/ui",
+	}
+	fset := token.NewFileSet()
+	err := filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() {
+			if d.Name() == "node_modules" || d.Name() == "testdata" {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if !strings.HasSuffix(path, ".go") {
+			return nil
+		}
+		f, err := parser.ParseFile(fset, path, nil, parser.ImportsOnly)
+		if err != nil {
+			t.Errorf("parse %s: %v", path, err)
+			return nil
+		}
+		rel, _ := filepath.Rel(root, path)
+		rel = filepath.ToSlash(rel)
+		for _, imp := range f.Imports {
+			ipath := strings.Trim(imp.Path.Value, `"`)
+			for _, bad := range forbidden {
+				if ipath == bad || strings.HasPrefix(ipath, bad+"/") {
+					t.Errorf("desktop/ must not import %q (found in %s)", ipath, rel)
+				}
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("walk desktop/: %v", err)
+	}
+}
+
+func isStdlibImport(importPath string) bool {
+	first, _, _ := strings.Cut(importPath, "/")
+	return !strings.Contains(first, ".")
 }
 
 func allowedCharmFile(rel string) bool {

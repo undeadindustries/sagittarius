@@ -9,6 +9,7 @@ import (
 	"os"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -214,6 +215,12 @@ func (t *shellTool) run(ctx context.Context, command string, explicitBackground 
 	pid := ptyProc.PID()
 	term := vt.NewEmulator(80, 24)
 	term.SetScrollbackSize(100)
+	var termMu sync.Mutex
+	renderTerm := func() string {
+		termMu.Lock()
+		defer termMu.Unlock()
+		return renderEmulator(term)
+	}
 	var isDone atomic.Bool
 
 	ioDone := make(chan struct{})
@@ -249,7 +256,9 @@ func (t *shellTool) run(ctx context.Context, command string, explicitBackground 
 					}
 				}
 				if !isDone.Load() {
+					termMu.Lock()
 					_, _ = term.Write(buf[:n])
+					termMu.Unlock()
 				}
 			}
 			if err != nil {
@@ -284,7 +293,7 @@ func (t *shellTool) run(ctx context.Context, command string, explicitBackground 
 				case <-tailCtx.Done():
 					return
 				case <-ticker.C:
-					sink(renderEmulator(term))
+					sink(renderTerm())
 				}
 			}
 		}()
@@ -297,7 +306,7 @@ func (t *shellTool) run(ctx context.Context, command string, explicitBackground 
 			tailCancel()
 		}
 		if sink != nil {
-			sink(renderEmulator(term))
+			sink(renderTerm())
 		}
 		t.captureJobs(jobsPath, command, logPath)
 		return t.completedResult(logPath, exitErr, storedErr(&logWriteErr))
