@@ -1,0 +1,387 @@
+[
+  {
+    "label": "General",
+    "kind": "header"
+  },
+  {
+    "key": "sagittarius.maxToolRounds",
+    "label": "Max tool rounds",
+    "kind": "int",
+    "defaultValue": "100"
+  },
+  {
+    "key": "sagittarius.contextLimitPreferDiscovered",
+    "label": "Prefer discovered context limits",
+    "kind": "bool",
+    "defaultValue": "false"
+  },
+  {
+    "key": "sagittarius.defaultMode",
+    "label": "Default interaction mode",
+    "kind": "enum",
+    "defaultValue": "agent",
+    "choices": [
+      "agent",
+      "plan",
+      "ask",
+      "debug"
+    ]
+  },
+  {
+    "key": "providers.openai.reasoningHistory",
+    "label": "Reasoning history (active provider)",
+    "kind": "enum",
+    "defaultValue": "auto",
+    "choices": [
+      "auto",
+      "keep",
+      "keep-all",
+      "none"
+    ]
+  },
+  {
+    "label": "UI",
+    "kind": "header"
+  },
+  {
+    "key": "ui.theme",
+    "label": "Theme",
+    "kind": "enum",
+    "defaultValue": "default",
+    "choices": [
+      "default",
+      "greyscale"
+    ]
+  },
+  {
+    "key": "ui.screen",
+    "label": "Screen layout",
+    "kind": "enum",
+    "defaultValue": "fullscreen",
+    "choices": [
+      "fullscreen",
+      "inline",
+      "auto"
+    ]
+  },
+  {
+    "key": "ui.mouse",
+    "label": "Mouse selection",
+    "kind": "bool",
+    "defaultValue": "true"
+  },
+  {
+    "key": "ui.showThinking",
+    "label": "Show thinking box",
+    "kind": "bool",
+    "defaultValue": "false"
+  },
+  {
+    "key": "ui.hideBanner",
+    "label": "Hide launch banner",
+    "kind": "bool",
+    "defaultValue": "false"
+  },
+  {
+    "key": "ui.toolkitChecklistDismissed",
+    "label": "Dismiss toolkit checklist",
+    "kind": "bool",
+    "defaultValue": "false"
+  },
+  {
+    "key": "ui.escapeAtOnPaste",
+    "label": "Escape @ on paste",
+    "kind": "bool",
+    "defaultValue": "false"
+  },
+  {
+    "label": "Secrets",
+    "kind": "header"
+  },
+  {
+    "key": "secrets.braveApiKey",
+    "label": "Brave Search API key",
+    "kind": "secret"
+  },
+  {
+    "label": "Security",
+    "kind": "header"
+  },
+  {
+    "key": "security.projectBoundary.enforce",
+    "label": "Project boundary",
+    "kind": "bool",
+    "defaultValue": "false"
+  },
+  {
+    "label": "Snapshots",
+    "kind": "header"
+  },
+  {
+    "key": "sagittarius.snapshots.enabled",
+    "label": "Snapshots enabled",
+    "kind": "bool",
+    "defaultValue": "true"
+  },
+  {
+    "key": "sagittarius.snapshots.maxFileBytes",
+    "label": "Snapshot max file size",
+    "kind": "int",
+    "defaultValue": "2097152"
+  },
+  {
+    "label": "Verify",
+    "kind": "header"
+  },
+  {
+    "key": "sagittarius.verify.allowFix",
+    "label": "Allow fix mode",
+    "kind": "bool",
+    "defaultValue": "false"
+  },
+  {
+    "key": "sagittarius.verify.suggestAfterWrite",
+    "label": "Suggest verify after write",
+    "kind": "bool",
+    "defaultValue": "false"
+  },
+  {
+    "key": "sagittarius.verify.autoCheckAfterWrite",
+    "label": "Auto-check after write",
+    "kind": "bool",
+    "defaultValue": "true"
+  },
+  {
+    "key": "sagittarius.verify.autoCheckModuleWide",
+    "label": "Auto-check module-wide",
+    "kind": "bool",
+    "defaultValue": "false"
+  },
+  {
+    "key": "sagittarius.verify.autoCheckTimeoutSeconds",
+    "label": "Auto-check timeout (sec)",
+    "kind": "int",
+    "defaultValue": "60"
+  },
+  {
+    "key": "sagittarius.verify.repoLocalTools",
+    "label": "Repo-local tools policy",
+    "kind": "enum",
+    "defaultValue": "prompt",
+    "choices": [
+      "prompt",
+      "allow",
+      "deny"
+    ]
+  },
+  {
+    "key": "sagittarius.verify.editLoopThreshold",
+    "label": "Edit loop threshold",
+    "kind": "int",
+    "defaultValue": "3"
+  },
+  {
+    "label": "Goal",
+    "kind": "header"
+  },
+  {
+    "key": "sagittarius.goal.maxTurns",
+    "label": "Max goal turns",
+    "kind": "int",
+    "defaultValue": "25"
+  },
+  {
+    "key": "sagittarius.goal.evaluatorProvider",
+    "label": "Evaluator provider",
+    "kind": "string"
+  },
+  {
+    "key": "sagittarius.goal.evaluatorModel",
+    "label": "Evaluator model",
+    "kind": "string"
+  },
+  {
+    "key": "sagittarius.goal.evaluatorTimeout",
+    "label": "Evaluator timeout (sec)",
+    "kind": "int",
+    "defaultValue": "120"
+  },
+  {
+    "label": "Subagents",
+    "kind": "header"
+  },
+  {
+    "key": "sagittarius.subagents.research.enabled",
+    "label": "Research subagents (task)",
+    "kind": "bool",
+    "defaultValue": "false"
+  },
+  {
+    "key": "sagittarius.subagents.coding.enabled",
+    "label": "Coding subagents (code_task)",
+    "kind": "bool",
+    "defaultValue": "false"
+  },
+  {
+    "key": "sagittarius.subagents.reviewer.enabled",
+    "label": "Batch review after code_task",
+    "kind": "bool",
+    "defaultValue": "false"
+  },
+  {
+    "key": "sagittarius.subagents.reviewer.maxFixRounds",
+    "label": "Batch review fix rounds",
+    "kind": "int",
+    "defaultValue": "1"
+  },
+  {
+    "key": "sagittarius.subagents.maxAttempts",
+    "label": "Subagent max attempts",
+    "kind": "int",
+    "defaultValue": "2"
+  },
+  {
+    "key": "sagittarius.subagents.maxConcurrent",
+    "label": "Subagent max concurrent",
+    "kind": "int",
+    "defaultValue": "8"
+  },
+  {
+    "key": "sagittarius.subagents.enabled",
+    "label": "Subagents (deprecated alias)",
+    "kind": "bool",
+    "defaultValue": "false"
+  },
+  {
+    "key": "sagittarius.scriptToolEnabled",
+    "label": "Script collapsing (run_script)",
+    "kind": "bool",
+    "defaultValue": "false"
+  },
+  {
+    "key": "sagittarius.scratchpadEnabled",
+    "label": "Scratchpad (update_scratchpad)",
+    "kind": "bool",
+    "defaultValue": "true"
+  },
+  {
+    "key": "sagittarius.skillsEnabled",
+    "label": "Skills (activate_skill)",
+    "kind": "bool",
+    "defaultValue": "true"
+  },
+  {
+    "label": "Google Chat",
+    "kind": "header"
+  },
+  {
+    "key": "sagittarius.chat.googleChat.enabled",
+    "label": "Google Chat bridge enabled",
+    "kind": "bool",
+    "defaultValue": "false"
+  },
+  {
+    "key": "sagittarius.chat.googleChat.spaceId",
+    "label": "Google Chat space ID",
+    "kind": "string"
+  },
+  {
+    "key": "sagittarius.chat.googleChat.authorizedUsers",
+    "label": "Authorized users",
+    "kind": "string"
+  },
+  {
+    "key": "sagittarius.chat.googleChat.projectId",
+    "label": "GCP project ID",
+    "kind": "string"
+  },
+  {
+    "key": "sagittarius.chat.googleChat.subscriptionId",
+    "label": "Pub/Sub subscription ID",
+    "kind": "string"
+  },
+  {
+    "key": "sagittarius.chat.googleChat.credentialsFile",
+    "label": "Credentials file path",
+    "kind": "string"
+  },
+  {
+    "key": "sagittarius.chat.googleChat.maxResultRunes",
+    "label": "Max result runes",
+    "kind": "int",
+    "defaultValue": "2000"
+  },
+  {
+    "key": "sagittarius.chat.googleChat.confirmTimeout",
+    "label": "Confirmation timeout (sec)",
+    "kind": "int",
+    "defaultValue": "300"
+  },
+  {
+    "label": "Sessions",
+    "kind": "header"
+  },
+  {
+    "key": "sagittarius.sessions.autoTitle",
+    "label": "Auto-title sessions",
+    "kind": "enum",
+    "defaultValue": "prompt",
+    "choices": [
+      "prompt",
+      "auto",
+      "off"
+    ]
+  },
+  {
+    "key": "sagittarius.sessions.recordReasoning",
+    "label": "Record reasoning text",
+    "kind": "bool",
+    "defaultValue": "false"
+  },
+  {
+    "label": "Memory",
+    "kind": "header"
+  },
+  {
+    "key": "sagittarius.memory.maxRunes",
+    "label": "Memory cap (runes per file)",
+    "kind": "int",
+    "defaultValue": "8192"
+  },
+  {
+    "label": "Edit Tool",
+    "kind": "header"
+  },
+  {
+    "key": "sagittarius.edit.enabled",
+    "label": "Edit file (edit)",
+    "kind": "bool",
+    "defaultValue": "true"
+  },
+  {
+    "label": "Symbols",
+    "kind": "header"
+  },
+  {
+    "key": "sagittarius.symbols.enabled",
+    "label": "Symbol navigation (find_symbol)",
+    "kind": "bool",
+    "defaultValue": "true"
+  },
+  {
+    "key": "sagittarius.symbols.preferGopls",
+    "label": "Prefer gopls for Go",
+    "kind": "bool",
+    "defaultValue": "true"
+  },
+  {
+    "label": "MCP",
+    "kind": "header"
+  },
+  {
+    "key": "sagittarius.mcp.pruneToolSchemas",
+    "label": "Prune tool schemas",
+    "kind": "bool",
+    "defaultValue": "true"
+  }
+]

@@ -10,20 +10,17 @@ import (
 	"github.com/undeadindustries/sagittarius/internal/config"
 )
 
-// SettingKind classifies the type of a setting for editing.
-type SettingKind int
+// SettingKind aliases config.SettingKind so the settings dialog and protocol
+// schema share one definition without churning existing dialog code.
+type SettingKind = config.SettingKind
 
 const (
-	KindHeader SettingKind = iota // section header, not editable
-	KindBool
-	KindInt
-	KindString
-	KindEnum
-	// KindSecret is a credential held in the OS keychain (or the encrypted file
-	// fallback), never in settings.json. It is write-only from the dialog's
-	// side: the value is masked while typing, never read back into the editor,
-	// and never echoed in a status line.
-	KindSecret
+	KindHeader = config.KindHeader // section header, not editable
+	KindBool   = config.KindBool
+	KindInt    = config.KindInt
+	KindString = config.KindString
+	KindEnum   = config.KindEnum
+	KindSecret = config.KindSecret
 )
 
 // SettingEntry is one row in the settings list.

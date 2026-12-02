@@ -9,14 +9,11 @@ import (
 
 	"github.com/undeadindustries/sagittarius/internal/config"
 	"github.com/undeadindustries/sagittarius/internal/credentials"
-	"github.com/undeadindustries/sagittarius/internal/goal"
-	"github.com/undeadindustries/sagittarius/internal/modes"
 	"github.com/undeadindustries/sagittarius/internal/provider"
-	"github.com/undeadindustries/sagittarius/internal/tools"
 	"github.com/undeadindustries/sagittarius/internal/ui/settingsdialog"
 )
 
-const defaultGoalMaxTurns = 25
+const braveAPIKeySetting = config.BraveAPIKeySettingKey
 
 // SettingsDialogDeps returns the side-effect adapter the /settings browser uses.
 func (a *App) SettingsDialogDeps() settingsdialog.Deps {
@@ -26,12 +23,6 @@ func (a *App) SettingsDialogDeps() settingsdialog.Deps {
 type settingsDialogDeps struct{ baseDialogDeps }
 
 func (d *settingsDialogDeps) docs() *config.Documents { return d.app.docs }
-
-// braveAPIKeySetting is the /settings row for the Brave Search key. It is a
-// credential, not a settings.json field: the dotted key only addresses the row
-// and its value is routed to the credentials layer. No config namespace is
-// named, so hand-writing it into settings.json cannot look like it would work.
-const braveAPIKeySetting = "secrets.braveApiKey"
 
 // ListSettings returns the curated settings list with values drawn from the
 // given scope (not merged). DefinedHere is true when the key exists in that
@@ -86,405 +77,151 @@ func listSettings(docs *config.Documents, scope config.SettingScope) []settingsd
 	if scope == config.ScopeProject {
 		scopeSettings = project
 	}
-
-	row := func(e settingsdialog.SettingEntry, scopePresent, globalPresent, projectPresent string) settingsdialog.SettingEntry {
-		e.DefinedHere = docs.IsDefined(scope, e.Key)
-		if e.DefinedHere {
-			e.Value = scopePresent
-		}
-		switch {
-		case docs.IsDefined(config.ScopeProject, e.Key):
-			e.MergedValue = projectPresent
-		case docs.IsDefined(config.ScopeGlobal, e.Key):
-			e.MergedValue = globalPresent
-		}
-		e.Inherited = e.Value == "" && e.MergedValue != ""
-		return e
-	}
-
 	if global == nil {
 		global = &config.Settings{}
 	}
 
-	return []settingsdialog.SettingEntry{
-		{Label: "General", Kind: settingsdialog.KindHeader},
-		row(settingsdialog.SettingEntry{
-			Key:          "sagittarius.maxToolRounds",
-			Label:        "Max tool rounds",
-			Description:  "Maximum number of tool-use rounds per turn (0 = unlimited)",
-			DefaultValue: strconv.Itoa(config.ResolveMaxToolRounds(nil, tools.MaxToolRounds)),
-			Kind:         settingsdialog.KindInt,
-		}, sagMaxRounds(scopeSettings), sagMaxRounds(global), sagMaxRounds(project)),
-		row(settingsdialog.SettingEntry{
-			Key:          "sagittarius.contextLimitPreferDiscovered",
-			Label:        "Prefer discovered context limits",
-			Description:  "Ignore manual pins and use API-reported limits (context_length)",
-			DefaultValue: fmtBool(config.ResolveContextLimitPreferDiscovered(nil)),
-			Kind:         settingsdialog.KindBool,
-		}, sagPreferDiscovered(scopeSettings), sagPreferDiscovered(global), sagPreferDiscovered(project)),
-		row(settingsdialog.SettingEntry{
-			Key:          "sagittarius.defaultMode",
-			Label:        "Default interaction mode",
-			Description:  "Interaction mode a new session starts in (compiled-in fallback is agent)",
-			DefaultValue: modes.DefaultFromSettings(nil).String(),
-			Kind:         settingsdialog.KindEnum,
-			Choices:      []string{"agent", "plan", "ask", "debug"},
-		}, sagDefaultMode(scopeSettings), sagDefaultMode(global), sagDefaultMode(project)),
-		row(settingsdialog.SettingEntry{
-			Key:          activeProviderReasoningHistoryKey(docs),
-			Label:        "Reasoning history (active provider)",
-			Description:  "Replay assistant reasoning_content on openai-chat and prune older reasoning turns (auto, keep, keep-all, none)",
-			DefaultValue: string(config.ReasoningHistoryAuto),
-			Kind:         settingsdialog.KindEnum,
-			Choices:      config.ValidReasoningHistoryPolicies,
-		}, providerReasoningHistory(scopeSettings, activeProviderIDForSettings(docs)),
-			providerReasoningHistory(global, activeProviderIDForSettings(docs)),
-			providerReasoningHistory(project, activeProviderIDForSettings(docs))),
+	activeProvID := config.ActiveProviderIDForSettings(docs)
+	schema := config.SettingsSchema(docs)
+	entries := make([]settingsdialog.SettingEntry, 0, len(schema))
+	for _, desc := range schema {
+		entry := settingsdialog.SettingEntry{
+			Key:          desc.Key,
+			Label:        desc.Label,
+			Description:  desc.Description,
+			DefaultValue: desc.DefaultValue,
+			Kind:         desc.Kind,
+			Choices:      desc.Choices,
+			ReadOnly:     desc.ReadOnly,
+		}
+		if desc.Kind == settingsdialog.KindHeader || desc.Kind == settingsdialog.KindSecret {
+			entries = append(entries, entry)
+			continue
+		}
+		entry.DefinedHere = docs.IsDefined(scope, desc.Key)
+		if entry.DefinedHere {
+			entry.Value = readSettingScopeValue(scopeSettings, activeProvID, desc.Key)
+		}
+		switch {
+		case docs.IsDefined(config.ScopeProject, desc.Key):
+			entry.MergedValue = readSettingScopeValue(project, activeProvID, desc.Key)
+		case docs.IsDefined(config.ScopeGlobal, desc.Key):
+			entry.MergedValue = readSettingScopeValue(global, activeProvID, desc.Key)
+		}
+		entry.Inherited = entry.Value == "" && entry.MergedValue != ""
+		entries = append(entries, entry)
+	}
+	return entries
+}
 
-		{Label: "UI", Kind: settingsdialog.KindHeader},
-		row(settingsdialog.SettingEntry{
-			Key:          "ui.theme",
-			Label:        "Theme",
-			Description:  "Color theme: default (purple) or greyscale",
-			DefaultValue: "default",
-			Kind:         settingsdialog.KindEnum,
-			Choices:      []string{"default", "greyscale"},
-		}, scopeSettings.UI().Theme, global.UI().Theme, projectUITheme(project)),
-		row(settingsdialog.SettingEntry{
-			Key:          "ui.screen",
-			Label:        "Screen layout",
-			Description:  "fullscreen, inline, or auto. fullscreen is the default. auto is inline over SSH unless the terminal allows OSC 52, and full screen locally. /screen changes this session. This setting applies on the next launch.",
-			DefaultValue: config.UIScreenFullscreen,
-			Kind:         settingsdialog.KindEnum,
-			Choices:      config.ValidUIScreens,
-		}, uiScreen(scopeSettings), uiScreen(global), uiScreen(project)),
-		row(settingsdialog.SettingEntry{
-			Key:          "ui.mouse",
-			Label:        "Mouse selection",
-			Description:  "Start full-screen sessions with in-app drag selection. Off uses the terminal's own selection. Applies on next launch.",
-			DefaultValue: "true",
-			Kind:         settingsdialog.KindBool,
-		}, uiMouse(scopeSettings), uiMouse(global), uiMouse(project)),
-		row(settingsdialog.SettingEntry{
-			Key:          "ui.showThinking",
-			Label:        "Show thinking box",
-			Description:  "Show the reasoning/thinking box when the model supports it",
-			DefaultValue: fmtBool(config.ResolveShowThinking(nil, "", "")),
-			Kind:         settingsdialog.KindBool,
-		}, uiBool(scopeSettings, "showThinking"), uiBool(global, "showThinking"), uiBool(project, "showThinking")),
-		row(settingsdialog.SettingEntry{
-			Key:          "ui.hideBanner",
-			Label:        "Hide launch banner",
-			Description:  "Suppress the ASCII art banner at startup",
-			DefaultValue: "false",
-			Kind:         settingsdialog.KindBool,
-		}, uiBool(scopeSettings, "hideBanner"), uiBool(global, "hideBanner"), uiBool(project, "hideBanner")),
-		row(settingsdialog.SettingEntry{
-			Key:          "ui.toolkitChecklistDismissed",
-			Label:        "Dismiss toolkit checklist",
-			Description:  "Never show the host toolkit checklist on startup",
-			DefaultValue: "false",
-			Kind:         settingsdialog.KindBool,
-		}, uiBool(scopeSettings, "toolkitChecklistDismissed"), uiBool(global, "toolkitChecklistDismissed"), uiBool(project, "toolkitChecklistDismissed")),
-		row(settingsdialog.SettingEntry{
-			Key:          "ui.escapeAtOnPaste",
-			Label:        "Escape @ on paste",
-			Description:  "Auto-escape @ to \\@ when pasting into composer to prevent unwanted file expansion",
-			DefaultValue: "false",
-			Kind:         settingsdialog.KindBool,
-		}, uiBool(scopeSettings, "escapeAtOnPaste"), uiBool(global, "escapeAtOnPaste"), uiBool(project, "escapeAtOnPaste")),
-
-		{Label: "Secrets", Kind: settingsdialog.KindHeader},
-		{
-			Key:         braveAPIKeySetting,
-			Label:       "Brave Search API key",
-			Description: "Key for the Brave Search backend of google_web_search. Stored in the OS keychain (encrypted file fallback), never in settings.json. " + credentials.EnvBraveAPIKey + " overrides it.",
-			Kind:        settingsdialog.KindSecret,
-		},
-
-		{Label: "Security", Kind: settingsdialog.KindHeader},
-		row(settingsdialog.SettingEntry{
-			Key:          "security.projectBoundary.enforce",
-			Label:        "Project boundary",
-			Description:  "Prevent file writes and risky shell commands outside the project root",
-			DefaultValue: fmtBool(config.ProjectBoundaryEnforced(nil, nil)),
-			Kind:         settingsdialog.KindBool,
-		}, boundaryEnforce(scopeSettings), boundaryEnforce(global), boundaryEnforce(project)),
-
-		{Label: "Snapshots", Kind: settingsdialog.KindHeader},
-		row(settingsdialog.SettingEntry{
-			Key:          "sagittarius.snapshots.enabled",
-			Label:        "Snapshots enabled",
-			Description:  "Capture file snapshots before write_file for /diff and /undo",
-			DefaultValue: fmtBool(config.SnapshotsEnabled(nil, nil)),
-			Kind:         settingsdialog.KindBool,
-		}, snapEnabled(scopeSettings), snapEnabled(global), snapEnabled(project)),
-		row(settingsdialog.SettingEntry{
-			Key:          "sagittarius.snapshots.maxFileBytes",
-			Label:        "Snapshot max file size",
-			Description:  "Maximum file size to snapshot (bytes; 0 = no limit)",
-			DefaultValue: strconv.Itoa(config.SnapshotMaxFileBytes(nil, nil)),
-			Kind:         settingsdialog.KindInt,
-		}, snapMaxBytes(scopeSettings), snapMaxBytes(global), snapMaxBytes(project)),
-
-		{Label: "Verify", Kind: settingsdialog.KindHeader},
-		row(settingsdialog.SettingEntry{
-			Key:          "sagittarius.verify.allowFix",
-			Label:        "Allow fix mode",
-			Description:  "Allow run_project_checks to apply auto-fixes (mutates files)",
-			DefaultValue: fmtBool(config.VerifyAllowFix(nil, nil)),
-			Kind:         settingsdialog.KindBool,
-		}, verifyAllowFix(scopeSettings), verifyAllowFix(global), verifyAllowFix(project)),
-		row(settingsdialog.SettingEntry{
-			Key:          "sagittarius.verify.suggestAfterWrite",
-			Label:        "Suggest verify after write",
-			Description:  "Emit a one-line hint to run checks after write_file edits",
-			DefaultValue: fmtBool(config.VerifySuggestAfterWrite(nil, nil)),
-			Kind:         settingsdialog.KindBool,
-		}, verifySuggest(scopeSettings), verifySuggest(global), verifySuggest(project)),
-		row(settingsdialog.SettingEntry{
-			Key:          "sagittarius.verify.autoCheckAfterWrite",
-			Label:        "Auto-check after write",
-			Description:  "Automatically run read-only lint/format checks on files after edits",
-			DefaultValue: fmtBool(config.VerifyAutoCheckAfterWrite(nil, nil)),
-			Kind:         settingsdialog.KindBool,
-		}, verifyAutoCheck(scopeSettings), verifyAutoCheck(global), verifyAutoCheck(project)),
-		row(settingsdialog.SettingEntry{
-			Key:          "sagittarius.verify.autoCheckModuleWide",
-			Label:        "Auto-check module-wide",
-			Description:  "Include whole-module checks (vet, tsc) in automatic post-write checks",
-			DefaultValue: fmtBool(config.VerifyAutoCheckModuleWide(nil, nil)),
-			Kind:         settingsdialog.KindBool,
-		}, verifyModuleWide(scopeSettings), verifyModuleWide(global), verifyModuleWide(project)),
-		row(settingsdialog.SettingEntry{
-			Key:          "sagittarius.verify.autoCheckTimeoutSeconds",
-			Label:        "Auto-check timeout (sec)",
-			Description:  "Maximum time allowed for post-write checks before aborting",
-			DefaultValue: strconv.Itoa(config.VerifyAutoCheckTimeoutSeconds(nil, nil)),
-			Kind:         settingsdialog.KindInt,
-		}, verifyTimeout(scopeSettings), verifyTimeout(global), verifyTimeout(project)),
-		row(settingsdialog.SettingEntry{
-			Key:          "sagittarius.verify.repoLocalTools",
-			Label:        "Repo-local tools policy",
-			Description:  "Policy for running repo-local linters (e.g. node_modules/.bin)",
-			DefaultValue: string(config.VerifyRepoLocalTools(nil, nil)),
-			Kind:         settingsdialog.KindEnum,
-			Choices:      []string{"prompt", "allow", "deny"},
-		}, verifyRepoLocal(scopeSettings), verifyRepoLocal(global), verifyRepoLocal(project)),
-		row(settingsdialog.SettingEntry{
-			Key:          "sagittarius.verify.editLoopThreshold",
-			Label:        "Edit loop threshold",
-			Description:  "Number of failing edits to a single file before triggering a stop-and-re-evaluate nudge (0 to disable)",
-			DefaultValue: strconv.Itoa(config.VerifyEditLoopThreshold(nil, nil)),
-			Kind:         settingsdialog.KindInt,
-		}, verifyEditLoop(scopeSettings), verifyEditLoop(global), verifyEditLoop(project)),
-
-		{Label: "Goal", Kind: settingsdialog.KindHeader},
-		row(settingsdialog.SettingEntry{
-			Key:          "sagittarius.goal.maxTurns",
-			Label:        "Max goal turns",
-			Description:  "Cap on autonomous /goal loop iterations (default 25)",
-			DefaultValue: strconv.Itoa(defaultGoalMaxTurns),
-			Kind:         settingsdialog.KindInt,
-		}, goalMaxTurns(scopeSettings), goalMaxTurns(global), goalMaxTurns(project)),
-		row(settingsdialog.SettingEntry{
-			Key:         "sagittarius.goal.evaluatorProvider",
-			Label:       "Evaluator provider",
-			Description: "Provider for the /goal judge. Prefer a different family from the worker — same-family models share self-approval. Empty uses the worker.",
-			Kind:        settingsdialog.KindString,
-		}, goalEvalProvider(scopeSettings), goalEvalProvider(global), goalEvalProvider(project)),
-		row(settingsdialog.SettingEntry{
-			Key:         "sagittarius.goal.evaluatorModel",
-			Label:       "Evaluator model",
-			Description: "Model that judges goal completion. Prefer a different family from your worker — it catches self-approval a same-family model shares. Stronger helps; empty means the worker grades its own work.",
-			Kind:        settingsdialog.KindString,
-		}, goalEvalModel(scopeSettings), goalEvalModel(global), goalEvalModel(project)),
-		row(settingsdialog.SettingEntry{
-			Key:          "sagittarius.goal.evaluatorTimeout",
-			Label:        "Evaluator timeout (sec)",
-			Description:  "Cap on the judge's tool loop (default 120)",
-			DefaultValue: strconv.Itoa(goal.DefaultEvaluatorTimeoutSeconds),
-			Kind:         settingsdialog.KindInt,
-		}, goalEvalTimeout(scopeSettings), goalEvalTimeout(global), goalEvalTimeout(project)),
-
-		{Label: "Subagents", Kind: settingsdialog.KindHeader},
-		row(settingsdialog.SettingEntry{
-			Key:          "sagittarius.subagents.research.enabled",
-			Label:        "Research subagents (task)",
-			Description:  "Enable the task tool for launching read-only context-isolated research subagents (default off)",
-			DefaultValue: fmtBool(config.ResearchSubagentsEnabled(nil, nil)),
-			Kind:         settingsdialog.KindBool,
-		}, subResearchEnabled(scopeSettings), subResearchEnabled(global), subResearchEnabled(project)),
-		row(settingsdialog.SettingEntry{
-			Key:          "sagittarius.subagents.coding.enabled",
-			Label:        "Coding subagents (code_task)",
-			Description:  "Enable the code_task tool for launching write-capable subagents. Each declares the paths it may write and siblings run in parallel, so a wrong lease is a wrong edit (default off)",
-			DefaultValue: fmtBool(config.CodingSubagentsEnabled(nil, nil)),
-			Kind:         settingsdialog.KindBool,
-		}, subCodingEnabled(scopeSettings), subCodingEnabled(global), subCodingEnabled(project)),
-		row(settingsdialog.SettingEntry{
-			Key:          "sagittarius.subagents.reviewer.enabled",
-			Label:        "Batch review after code_task",
-			Description:  "After a code_task batch changes files, one reviewer child checks every sibling's diff against the shared contract — the cross-file seams no per-child view can see. Adds one child run per batch (default: on when coding subagents are on)",
-			DefaultValue: fmtBool(config.ReviewSubagentsEnabled(nil, nil)),
-			Kind:         settingsdialog.KindBool,
-		}, subReviewerEnabled(scopeSettings), subReviewerEnabled(global), subReviewerEnabled(project)),
-		row(settingsdialog.SettingEntry{
-			Key:          "sagittarius.subagents.reviewer.maxFixRounds",
-			Label:        "Batch review fix rounds",
-			Description:  "How many automatic fix-and-re-review rounds follow a failed batch review before the parent must fix the findings itself (0 = review only, default 1, max 3)",
-			DefaultValue: strconv.Itoa(config.ResolveSubagentMaxFixRounds(nil, config.DefaultSubagentMaxFixRounds)),
-			Kind:         settingsdialog.KindInt,
-		}, subMaxFixRounds(scopeSettings), subMaxFixRounds(global), subMaxFixRounds(project)),
-		row(settingsdialog.SettingEntry{
-			Key:          "sagittarius.subagents.maxAttempts",
-			Label:        "Subagent max attempts",
-			Description:  "How many times the same task may be delegated per session before the parent must finish it directly (0 = unlimited, default 2)",
-			DefaultValue: strconv.Itoa(config.ResolveSubagentMaxAttempts(nil, config.DefaultSubagentMaxAttempts)),
-			Kind:         settingsdialog.KindInt,
-		}, subMaxAttempts(scopeSettings), subMaxAttempts(global), subMaxAttempts(project)),
-		row(settingsdialog.SettingEntry{
-			Key:          "sagittarius.subagents.maxConcurrent",
-			Label:        "Subagent max concurrent",
-			Description:  "How many subagents run at once (1 = serial, default 8)",
-			DefaultValue: strconv.Itoa(config.ResolveSubagentMaxConcurrent(nil, config.DefaultSubagentMaxConcurrent)),
-			Kind:         settingsdialog.KindInt,
-		}, subMaxConcurrent(scopeSettings), subMaxConcurrent(global), subMaxConcurrent(project)),
-		row(settingsdialog.SettingEntry{
-			Key:          "sagittarius.subagents.enabled",
-			Label:        "Subagents (deprecated alias)",
-			Description:  "Old single switch. It now only stands in for research subagents when the research row above is unset, and never enables coding subagents",
-			DefaultValue: fmtBool(false),
-			Kind:         settingsdialog.KindBool,
-		}, subEnabled(scopeSettings), subEnabled(global), subEnabled(project)),
-		row(settingsdialog.SettingEntry{
-			Key:          "sagittarius.scriptToolEnabled",
-			Label:        "Script collapsing (run_script)",
-			Description:  "Enable run_script to batch read-only tools in one turn (default off)",
-			DefaultValue: fmtBool(config.ScriptToolEnabled(nil, nil)),
-			Kind:         settingsdialog.KindBool,
-		}, scriptEnabled(scopeSettings), scriptEnabled(global), scriptEnabled(project)),
-		row(settingsdialog.SettingEntry{
-			Key:          "sagittarius.scratchpadEnabled",
-			Label:        "Scratchpad (update_scratchpad)",
-			Description:  "Let the model keep a short working note that survives context compression. Costs about 1k tokens per request once it has written one (default on)",
-			DefaultValue: fmtBool(config.ScratchpadEnabled(nil, nil)),
-			Kind:         settingsdialog.KindBool,
-		}, scratchpadEnabled(scopeSettings), scratchpadEnabled(global), scratchpadEnabled(project)),
-		row(settingsdialog.SettingEntry{
-			Key:          "sagittarius.skillsEnabled",
-			Label:        "Skills (activate_skill)",
-			Description:  "Advertise discovered skills to the model and allow @skill: mentions (default on)",
-			DefaultValue: fmtBool(config.SkillsEnabled(nil, nil)),
-			Kind:         settingsdialog.KindBool,
-		}, skillsEnabled(scopeSettings), skillsEnabled(global), skillsEnabled(project)),
-		{Label: "Google Chat", Kind: settingsdialog.KindHeader},
-		row(settingsdialog.SettingEntry{
-			Key:          "sagittarius.chat.googleChat.enabled",
-			Label:        "Google Chat bridge enabled",
-			Description:  "Enable the Google Chat DM bridge (default false; requires Pub/Sub pull and ADC)",
-			DefaultValue: "false",
-			Kind:         settingsdialog.KindBool,
-		}, gcEnabled(scopeSettings), gcEnabled(global), gcEnabled(project)),
-		row(settingsdialog.SettingEntry{
-			Key:         "sagittarius.chat.googleChat.spaceId",
-			Label:       "Google Chat space ID",
-			Description: "Resource name of the 1:1 DM space (e.g. spaces/AAAA...)",
-			Kind:        settingsdialog.KindString,
-		}, gcSpaceID(scopeSettings), gcSpaceID(global), gcSpaceID(project)),
-		row(settingsdialog.SettingEntry{
-			Key:         "sagittarius.chat.googleChat.authorizedUsers",
-			Label:       "Authorized users",
-			Description: "Comma-separated list of allowed user resource names or emails (e.g. users/12345, rob@undeadindustries.com)",
-			Kind:        settingsdialog.KindString,
-		}, gcAuthorizedUsers(scopeSettings), gcAuthorizedUsers(global), gcAuthorizedUsers(project)),
-		row(settingsdialog.SettingEntry{
-			Key:         "sagittarius.chat.googleChat.projectId",
-			Label:       "GCP project ID",
-			Description: "Google Cloud Project ID hosting the Pub/Sub subscription",
-			Kind:        settingsdialog.KindString,
-		}, gcProjectID(scopeSettings), gcProjectID(global), gcProjectID(project)),
-		row(settingsdialog.SettingEntry{
-			Key:         "sagittarius.chat.googleChat.subscriptionId",
-			Label:       "Pub/Sub subscription ID",
-			Description: "Pub/Sub pull subscription ID receiving Google Chat events",
-			Kind:        settingsdialog.KindString,
-		}, gcSubscriptionID(scopeSettings), gcSubscriptionID(global), gcSubscriptionID(project)),
-		row(settingsdialog.SettingEntry{
-			Key:         "sagittarius.chat.googleChat.credentialsFile",
-			Label:       "Credentials file path",
-			Description: "Optional path to service-account JSON credentials (empty falls back to ADC)",
-			Kind:        settingsdialog.KindString,
-		}, gcCredentialsFile(scopeSettings), gcCredentialsFile(global), gcCredentialsFile(project)),
-		row(settingsdialog.SettingEntry{
-			Key:          "sagittarius.chat.googleChat.maxResultRunes",
-			Label:        "Max result runes",
-			Description:  "Cap on tool execution output runes before posting to chat (default 2000)",
-			DefaultValue: strconv.Itoa(config.DefaultGoogleChatMaxResultRunes),
-			Kind:         settingsdialog.KindInt,
-		}, gcMaxResultRunes(scopeSettings), gcMaxResultRunes(global), gcMaxResultRunes(project)),
-		row(settingsdialog.SettingEntry{
-			Key:          "sagittarius.chat.googleChat.confirmTimeout",
-			Label:        "Confirmation timeout (sec)",
-			Description:  "Seconds before an interactive card approval times out and denies (default 300)",
-			DefaultValue: strconv.Itoa(config.DefaultGoogleChatConfirmTimeout),
-			Kind:         settingsdialog.KindInt,
-		}, gcConfirmTimeout(scopeSettings), gcConfirmTimeout(global), gcConfirmTimeout(project)),
-		{Label: "Sessions", Kind: settingsdialog.KindHeader},
-		row(settingsdialog.SettingEntry{
-			Key:          "sagittarius.sessions.autoTitle",
-			Label:        "Auto-title sessions",
-			Description:  "Title the conversation after the first exchange: prompt (confirm), auto (silent), or off",
-			DefaultValue: string(config.SessionsAutoTitle(nil, nil)),
-			Kind:         settingsdialog.KindEnum,
-			Choices:      []string{"prompt", "auto", "off"},
-		}, sessAutoTitle(scopeSettings), sessAutoTitle(global), sessAutoTitle(project)),
-		row(settingsdialog.SettingEntry{
-			Key:          "sagittarius.sessions.recordReasoning",
-			Label:        "Record reasoning text",
-			Description:  "Persist full model reasoning/thinking text to session JSONL (default false; token counts are always recorded)",
-			DefaultValue: fmtBool(config.SessionsRecordReasoning(nil, nil)),
-			Kind:         settingsdialog.KindBool,
-		}, sessRecordReasoning(scopeSettings), sessRecordReasoning(global), sessRecordReasoning(project)),
-		{Label: "Memory", Kind: settingsdialog.KindHeader},
-		row(settingsdialog.SettingEntry{
-			Key:          "sagittarius.memory.maxRunes",
-			Label:        "Memory cap (runes per file)",
-			Description:  "Ceiling for each MEMORY.md, which is sent on every request (0 = unlimited). Nothing is ever deleted to make room; an add at the ceiling is refused",
-			DefaultValue: strconv.Itoa(config.DefaultMemoryMaxRunes),
-			Kind:         settingsdialog.KindInt,
-		}, memMaxRunes(scopeSettings), memMaxRunes(global), memMaxRunes(project)),
-		{Label: "Edit Tool", Kind: settingsdialog.KindHeader},
-		row(settingsdialog.SettingEntry{
-			Key:          "sagittarius.edit.enabled",
-			Label:        "Edit file (edit)",
-			Description:  "Register the edit tool (default on; off to fall back to full write_file only)",
-			DefaultValue: fmtBool(config.EditEnabled(nil, nil)),
-			Kind:         settingsdialog.KindBool,
-		}, editEnabled(scopeSettings), editEnabled(global), editEnabled(project)),
-		{Label: "Symbols", Kind: settingsdialog.KindHeader},
-		row(settingsdialog.SettingEntry{
-			Key:          "sagittarius.symbols.enabled",
-			Label:        "Symbol navigation (find_symbol)",
-			Description:  "Register the find_symbol code-navigation tool (default on; off to use an external MCP)",
-			DefaultValue: fmtBool(config.SymbolsEnabled(nil, nil)),
-			Kind:         settingsdialog.KindBool,
-		}, symbolsEnabled(scopeSettings), symbolsEnabled(global), symbolsEnabled(project)),
-		row(settingsdialog.SettingEntry{
-			Key:          "sagittarius.symbols.preferGopls",
-			Label:        "Prefer gopls for Go",
-			Description:  "Note gopls MCP tools in find_symbol's description on Go modules (prompt-only)",
-			DefaultValue: fmtBool(config.SymbolsPreferGopls(nil, nil)),
-			Kind:         settingsdialog.KindBool,
-		}, symbolsPreferGopls(scopeSettings), symbolsPreferGopls(global), symbolsPreferGopls(project)),
-		{Label: "MCP", Kind: settingsdialog.KindHeader},
-		row(settingsdialog.SettingEntry{
-			Key:          "sagittarius.mcp.pruneToolSchemas",
-			Label:        "Prune tool schemas",
-			Description:  "Truncate descriptions of MCP tools sent to the model to save tokens",
-			DefaultValue: fmtBool(config.PruneToolSchemasEnabled(nil, nil)),
-			Kind:         settingsdialog.KindBool,
-		}, pruneSchemas(scopeSettings), pruneSchemas(global), pruneSchemas(project)),
+func readSettingScopeValue(s *config.Settings, activeProviderID, key string) string {
+	if s == nil {
+		return ""
+	}
+	switch key {
+	case "sagittarius.maxToolRounds":
+		return sagMaxRounds(s)
+	case "sagittarius.contextLimitPreferDiscovered":
+		return sagPreferDiscovered(s)
+	case "sagittarius.defaultMode":
+		return sagDefaultMode(s)
+	case "ui.theme":
+		return projectUITheme(s)
+	case "ui.screen":
+		return uiScreen(s)
+	case "ui.mouse":
+		return uiMouse(s)
+	case "ui.showThinking":
+		return uiBool(s, "showThinking")
+	case "ui.hideBanner":
+		return uiBool(s, "hideBanner")
+	case "ui.toolkitChecklistDismissed":
+		return uiBool(s, "toolkitChecklistDismissed")
+	case "ui.escapeAtOnPaste":
+		return uiBool(s, "escapeAtOnPaste")
+	case "security.projectBoundary.enforce":
+		return boundaryEnforce(s)
+	case "sagittarius.snapshots.enabled":
+		return snapEnabled(s)
+	case "sagittarius.snapshots.maxFileBytes":
+		return snapMaxBytes(s)
+	case "sagittarius.verify.allowFix":
+		return verifyAllowFix(s)
+	case "sagittarius.verify.suggestAfterWrite":
+		return verifySuggest(s)
+	case "sagittarius.verify.autoCheckAfterWrite":
+		return verifyAutoCheck(s)
+	case "sagittarius.verify.autoCheckModuleWide":
+		return verifyModuleWide(s)
+	case "sagittarius.verify.autoCheckTimeoutSeconds":
+		return verifyTimeout(s)
+	case "sagittarius.verify.repoLocalTools":
+		return verifyRepoLocal(s)
+	case "sagittarius.verify.editLoopThreshold":
+		return verifyEditLoop(s)
+	case "sagittarius.goal.maxTurns":
+		return goalMaxTurns(s)
+	case "sagittarius.goal.evaluatorProvider":
+		return goalEvalProvider(s)
+	case "sagittarius.goal.evaluatorModel":
+		return goalEvalModel(s)
+	case "sagittarius.goal.evaluatorTimeout":
+		return goalEvalTimeout(s)
+	case "sagittarius.subagents.research.enabled":
+		return subResearchEnabled(s)
+	case "sagittarius.subagents.coding.enabled":
+		return subCodingEnabled(s)
+	case "sagittarius.subagents.reviewer.enabled":
+		return subReviewerEnabled(s)
+	case "sagittarius.subagents.reviewer.maxFixRounds":
+		return subMaxFixRounds(s)
+	case "sagittarius.subagents.maxAttempts":
+		return subMaxAttempts(s)
+	case "sagittarius.subagents.maxConcurrent":
+		return subMaxConcurrent(s)
+	case "sagittarius.subagents.enabled":
+		return subEnabled(s)
+	case "sagittarius.scriptToolEnabled":
+		return scriptEnabled(s)
+	case "sagittarius.scratchpadEnabled":
+		return scratchpadEnabled(s)
+	case "sagittarius.skillsEnabled":
+		return skillsEnabled(s)
+	case "sagittarius.chat.googleChat.enabled":
+		return gcEnabled(s)
+	case "sagittarius.chat.googleChat.spaceId":
+		return gcSpaceID(s)
+	case "sagittarius.chat.googleChat.authorizedUsers":
+		return gcAuthorizedUsers(s)
+	case "sagittarius.chat.googleChat.projectId":
+		return gcProjectID(s)
+	case "sagittarius.chat.googleChat.subscriptionId":
+		return gcSubscriptionID(s)
+	case "sagittarius.chat.googleChat.credentialsFile":
+		return gcCredentialsFile(s)
+	case "sagittarius.chat.googleChat.maxResultRunes":
+		return gcMaxResultRunes(s)
+	case "sagittarius.chat.googleChat.confirmTimeout":
+		return gcConfirmTimeout(s)
+	case "sagittarius.sessions.autoTitle":
+		return sessAutoTitle(s)
+	case "sagittarius.sessions.recordReasoning":
+		return sessRecordReasoning(s)
+	case "sagittarius.memory.maxRunes":
+		return memMaxRunes(s)
+	case "sagittarius.edit.enabled":
+		return editEnabled(s)
+	case "sagittarius.symbols.enabled":
+		return symbolsEnabled(s)
+	case "sagittarius.symbols.preferGopls":
+		return symbolsPreferGopls(s)
+	case "sagittarius.mcp.pruneToolSchemas":
+		return pruneSchemas(s)
+	default:
+		if _, ok := parseProviderReasoningHistoryKey(key); ok {
+			return providerReasoningHistory(s, activeProviderID)
+		}
+		return ""
 	}
 }
 
@@ -1176,19 +913,6 @@ func clearSettingValue(s *config.Settings, key string) error {
 		return fmt.Errorf("unknown setting key %q", key)
 	}
 	return nil
-}
-
-func activeProviderIDForSettings(docs *config.Documents) string {
-	if docs != nil && docs.Merged() != nil {
-		if id := config.NormalizeProviderID(docs.Merged().ActiveProvider()); id != "" {
-			return id
-		}
-	}
-	return string(config.BuiltInOpenAI)
-}
-
-func activeProviderReasoningHistoryKey(docs *config.Documents) string {
-	return "providers." + activeProviderIDForSettings(docs) + ".reasoningHistory"
 }
 
 func parseProviderReasoningHistoryKey(key string) (string, bool) {
