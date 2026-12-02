@@ -1,0 +1,466 @@
+package client
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/undeadindustries/sagittarius/internal/daemon"
+	"github.com/undeadindustries/sagittarius/internal/protocol"
+	"github.com/undeadindustries/sagittarius/internal/protocol/jsonrpc"
+	"github.com/undeadindustries/sagittarius/internal/storage"
+	"github.com/undeadindustries/sagittarius/internal/version"
+)
+
+// DialOptions configures DialOrStartDaemon.
+type DialOptions struct {
+	SocketPath string
+	BinaryPath string
+	ClientName string
+	AutoSpawn  bool
+	Timeout    time.Duration
+}
+
+// Client speaks Protocol v2 over a bidirectional JSON-RPC 2.0 stream,
+// supporting multiplexed session subscriptions on a single connection.
+type Client struct {
+	conn *jsonrpc.Conn
+
+	subSeq  atomic.Uint64
+	subsMu  sync.RWMutex
+	allSubs map[uint64]func(protocol.Event)
+	bySess  map[string]map[uint64]func(protocol.Event)
+}
+
+// New constructs a Client over rw. Call Serve(ctx) in a goroutine before
+// issuing requests.
+func New(rw io.ReadWriteCloser) *Client {
+	c := &Client{
+		conn:    jsonrpc.New(rw, jsonrpc.WithMaxFrameBytes(protocol.MaxFrameBytes)),
+		allSubs: make(map[uint64]func(protocol.Event)),
+		bySess:  make(map[string]map[uint64]func(protocol.Event)),
+	}
+	c.conn.Handle(protocol.NotifyEvent, c.handleEvent)
+	return c
+}
+
+// Dial connects to an existing daemon Unix socket without auto-spawning.
+func Dial(ctx context.Context, socketPath string) (*Client, error) {
+	if strings.TrimSpace(socketPath) == "" {
+		var err error
+		socketPath, err = daemon.ResolveSocketPath()
+		if err != nil {
+			return nil, err
+		}
+	}
+	var d net.Dialer
+	rawConn, err := d.DialContext(ctx, "unix", socketPath)
+	if err != nil {
+		return nil, err
+	}
+	c := New(rawConn)
+	go func() { _ = c.Serve(context.Background()) }()
+	return c, nil
+}
+
+// DialOrStartDaemon connects to the user's daemon socket (auto-spawning
+// `sagittarius daemon --background` when AutoSpawn is true and no daemon is
+// listening) and completes the Protocol v2 initialize handshake.
+func DialOrStartDaemon(ctx context.Context, opts DialOptions) (*Client, *protocol.InitializeResult, error) {
+	sockPath := strings.TrimSpace(opts.SocketPath)
+	if sockPath == "" {
+		var err error
+		sockPath, err = daemon.ResolveSocketPath()
+		if err != nil {
+			return nil, nil, err
+		}
+	}
+	timeout := opts.Timeout
+	if timeout <= 0 {
+		timeout = 5 * time.Second
+	}
+	dialCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	clientName := opts.ClientName
+	if clientName == "" {
+		clientName = "sagittarius-cli"
+	}
+
+	c, err := Dial(dialCtx, sockPath)
+	if err != nil {
+		if !opts.AutoSpawn {
+			return nil, nil, err
+		}
+		if spawnErr := spawnDaemonBackground(opts.BinaryPath, sockPath); spawnErr != nil {
+			return nil, nil, fmt.Errorf("spawn daemon: %w (initial dial: %v)", spawnErr, err)
+		}
+		c, err = waitForDaemon(dialCtx, sockPath)
+		if err != nil {
+			return nil, nil, err
+		}
+	}
+
+	initRes, err := c.Initialize(dialCtx, protocol.PeerInfo{
+		Name:    clientName,
+		Version: version.String(),
+	})
+	if err != nil {
+		_ = c.Close()
+		return nil, nil, err
+	}
+	return c, initRes, nil
+}
+
+func spawnDaemonBackground(binaryPath, socketPath string) error {
+	bin := strings.TrimSpace(binaryPath)
+	if bin == "" {
+		exe, err := os.Executable()
+		if err != nil {
+			bin = "sagittarius"
+		} else {
+			bin = exe
+		}
+	}
+	args := []string{"daemon", "--socket", socketPath}
+	cmd := exec.Command(bin, args...)
+	cmd.Stdin = nil
+	if home, err := storage.EnsureGlobalHome(); err == nil {
+		logsDir := filepath.Join(home, "logs")
+		if mkErr := os.MkdirAll(logsDir, 0o700); mkErr == nil {
+			if logF, openErr := os.OpenFile(filepath.Join(logsDir, "daemon.log"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600); openErr == nil {
+				cmd.Stdout = logF
+				cmd.Stderr = logF
+				defer func() { _ = logF.Close() }()
+			}
+		}
+	}
+	detachDaemonProcess(cmd)
+	return cmd.Start()
+}
+
+func waitForDaemon(ctx context.Context, socketPath string) (*Client, error) {
+	backoff := 25 * time.Millisecond
+	var lastErr error
+	for {
+		c, err := Dial(ctx, socketPath)
+		if err == nil {
+			return c, nil
+		}
+		lastErr = err
+		timer := time.NewTimer(backoff)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			if lastErr != nil {
+				return nil, fmt.Errorf("wait for daemon at %s: %w", socketPath, lastErr)
+			}
+			return nil, ctx.Err()
+		case <-timer.C:
+		}
+		if backoff < 200*time.Millisecond {
+			backoff *= 2
+		}
+	}
+}
+
+// Serve runs the underlying JSON-RPC read loop until ctx ends or peer closes.
+func (c *Client) Serve(ctx context.Context) error {
+	return c.conn.Serve(ctx)
+}
+
+// Close closes the underlying connection.
+func (c *Client) Close() error {
+	return c.conn.Close()
+}
+
+// OnEvent subscribes fn to every notification event across all sessions.
+func (c *Client) OnEvent(fn func(protocol.Event)) func() {
+	if fn == nil {
+		return func() {}
+	}
+	id := c.subSeq.Add(1)
+	c.subsMu.Lock()
+	c.allSubs[id] = fn
+	c.subsMu.Unlock()
+	return func() {
+		c.subsMu.Lock()
+		delete(c.allSubs, id)
+		c.subsMu.Unlock()
+	}
+}
+
+// SubscribeSession subscribes fn to events matching sessionID.
+func (c *Client) SubscribeSession(sessionID string, fn func(protocol.Event)) func() {
+	if fn == nil || sessionID == "" {
+		return func() {}
+	}
+	id := c.subSeq.Add(1)
+	c.subsMu.Lock()
+	m := c.bySess[sessionID]
+	if m == nil {
+		m = make(map[uint64]func(protocol.Event))
+		c.bySess[sessionID] = m
+	}
+	m[id] = fn
+	c.subsMu.Unlock()
+	return func() {
+		c.subsMu.Lock()
+		if cur := c.bySess[sessionID]; cur != nil {
+			delete(cur, id)
+			if len(cur) == 0 {
+				delete(c.bySess, sessionID)
+			}
+		}
+		c.subsMu.Unlock()
+	}
+}
+
+func (c *Client) handleEvent(_ context.Context, raw json.RawMessage) (any, error) {
+	var ev protocol.Event
+	if err := json.Unmarshal(raw, &ev); err != nil {
+		return nil, err
+	}
+	c.subsMu.RLock()
+	callbacks := make([]func(protocol.Event), 0, len(c.allSubs)+len(c.bySess[ev.SessionID]))
+	for _, fn := range c.allSubs {
+		callbacks = append(callbacks, fn)
+	}
+	for _, fn := range c.bySess[ev.SessionID] {
+		callbacks = append(callbacks, fn)
+	}
+	c.subsMu.RUnlock()
+
+	for _, fn := range callbacks {
+		fn(ev)
+	}
+	return nil, nil
+}
+
+// Initialize negotiates Protocol v2 and returns the daemon's descriptor and
+// capabilities.
+func (c *Client) Initialize(ctx context.Context, peer protocol.PeerInfo) (*protocol.InitializeResult, error) {
+	var out protocol.InitializeResult
+	err := c.conn.Call(ctx, protocol.MethodInitialize, protocol.InitializeParams{
+		ProtocolVersions: []int{protocol.ProtocolVersion},
+		Client:           peer,
+		Capabilities: protocol.Capabilities{
+			Images:     true,
+			Operations: true,
+			Settings:   true,
+			Overlays:   true,
+		},
+	}, &out)
+	if err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// DaemonInfo queries daemon runtime telemetry.
+func (c *Client) DaemonInfo(ctx context.Context) (*protocol.DaemonDescriptor, error) {
+	var out protocol.DaemonDescriptor
+	if err := c.conn.Call(ctx, protocol.MethodDaemonInfo, struct{}{}, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// DaemonShutdown requests daemon shutdown (immediately or when idle).
+func (c *Client) DaemonShutdown(ctx context.Context, whenIdle bool) (*protocol.DaemonShutdownResult, error) {
+	var out protocol.DaemonShutdownResult
+	if err := c.conn.Call(ctx, protocol.MethodDaemonShutdown, protocol.DaemonShutdownParams{WhenIdle: whenIdle}, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// ProjectList lists registered workspaces.
+func (c *Client) ProjectList(ctx context.Context) (*protocol.ProjectListResult, error) {
+	var out protocol.ProjectListResult
+	if err := c.conn.Call(ctx, protocol.MethodProjectList, struct{}{}, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// ProjectOpen validates and registers a workspace root.
+func (c *Client) ProjectOpen(ctx context.Context, root string) (*protocol.ProjectRef, error) {
+	var out protocol.ProjectRef
+	if err := c.conn.Call(ctx, protocol.MethodProjectOpen, protocol.ProjectOpenParams{Root: root}, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// ProjectCreate creates a workspace directory and registers it.
+func (c *Client) ProjectCreate(ctx context.Context, path string, gitInit bool) (*protocol.ProjectRef, error) {
+	var out protocol.ProjectRef
+	if err := c.conn.Call(ctx, protocol.MethodProjectCreate, protocol.ProjectCreateParams{Path: path, GitInit: gitInit}, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// SessionList lists persisted and live sessions.
+func (c *Client) SessionList(ctx context.Context, root, scope string) (*protocol.SessionListResult, error) {
+	var out protocol.SessionListResult
+	if err := c.conn.Call(ctx, protocol.MethodSessionList, protocol.SessionListParams{Root: root, Scope: scope}, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// SessionNew creates a new managed session in the daemon.
+func (c *Client) SessionNew(ctx context.Context, p protocol.SessionNewParams) (*protocol.SessionHandle, error) {
+	var out protocol.SessionHandle
+	if err := c.conn.Call(ctx, protocol.MethodSessionNew, p, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// SessionResume opens or joins an existing session in the daemon.
+func (c *Client) SessionResume(ctx context.Context, p protocol.SessionResumeParams) (*protocol.SessionHandle, error) {
+	var out protocol.SessionHandle
+	if err := c.conn.Call(ctx, protocol.MethodSessionResume, p, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// SessionAttach attaches this connection to sessionID, replaying events after
+// afterSeq.
+func (c *Client) SessionAttach(ctx context.Context, sessionID string, afterSeq uint64) (*protocol.SessionAttachResult, error) {
+	var out protocol.SessionAttachResult
+	if err := c.conn.Call(ctx, protocol.MethodSessionAttach, protocol.SessionAttachParams{
+		SessionID: sessionID,
+		AfterSeq:  afterSeq,
+	}, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// SessionDetach unsubscribes this connection from sessionID's live events.
+func (c *Client) SessionDetach(ctx context.Context, sessionID string) error {
+	return c.conn.Call(ctx, protocol.MethodSessionDetach, protocol.SessionIDParams{SessionID: sessionID}, nil)
+}
+
+// SessionClose closes sessionID in the daemon.
+func (c *Client) SessionClose(ctx context.Context, sessionID string) error {
+	return c.conn.Call(ctx, protocol.MethodSessionClose, protocol.SessionIDParams{SessionID: sessionID}, nil)
+}
+
+// SessionSnapshot fetches full resync state for sessionID.
+func (c *Client) SessionSnapshot(ctx context.Context, sessionID string) (*protocol.SessionSnapshotResult, error) {
+	var out protocol.SessionSnapshotResult
+	if err := c.conn.Call(ctx, protocol.MethodSessionSnapshot, protocol.SessionIDParams{SessionID: sessionID}, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// Prompt submits a turn and returns its assigned turnId immediately.
+func (c *Client) Prompt(ctx context.Context, sessionID string, content []protocol.ContentBlock) (string, error) {
+	var out protocol.PromptResult
+	if err := c.conn.Call(ctx, protocol.MethodSessionPrompt, protocol.PromptParams{
+		SessionID: sessionID,
+		Content:   content,
+	}, &out); err != nil {
+		return "", err
+	}
+	return out.TurnID, nil
+}
+
+// Cancel cancels the active turn on sessionID.
+func (c *Client) Cancel(ctx context.Context, sessionID, turnID string) error {
+	return c.conn.Call(ctx, protocol.MethodSessionCancel, protocol.CancelParams{
+		SessionID: sessionID,
+		TurnID:    turnID,
+	}, nil)
+}
+
+// RespondInteraction submits an approval decision or ask_user answer.
+func (c *Client) RespondInteraction(ctx context.Context, p protocol.InteractionRespondParams) error {
+	return c.conn.Call(ctx, protocol.MethodInteractionRespond, p, nil)
+}
+
+// OpsList lists callable slash operations for sessionID.
+func (c *Client) OpsList(ctx context.Context, sessionID string) (*protocol.OpsListResult, error) {
+	var out protocol.OpsListResult
+	if err := c.conn.Call(ctx, protocol.MethodOpsList, protocol.SessionIDParams{SessionID: sessionID}, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// OpsInvoke executes a slash operation on sessionID.
+func (c *Client) OpsInvoke(ctx context.Context, p protocol.OpsInvokeParams) (*protocol.OpsInvokeResult, error) {
+	var out protocol.OpsInvokeResult
+	if err := c.conn.Call(ctx, protocol.MethodOpsInvoke, p, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// Complete requests slash or @mention completions.
+func (c *Client) Complete(ctx context.Context, p protocol.CompleteParams) (*protocol.CompleteResult, error) {
+	var out protocol.CompleteResult
+	if err := c.conn.Call(ctx, protocol.MethodComplete, p, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// SettingsSchema returns the daemon's curated settings schema.
+func (c *Client) SettingsSchema(ctx context.Context) (*protocol.SettingsSchemaResult, error) {
+	var out protocol.SettingsSchemaResult
+	if err := c.conn.Call(ctx, protocol.MethodSettingsSchema, struct{}{}, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// SettingsGet fetches scoped setting values and their current version.
+func (c *Client) SettingsGet(ctx context.Context, scope, root string) (*protocol.SettingsGetResult, error) {
+	var out protocol.SettingsGetResult
+	if err := c.conn.Call(ctx, protocol.MethodSettingsGet, protocol.SettingsGetParams{Scope: scope, Root: root}, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// SettingsSet writes one setting key (with optional optimistic IfVersion).
+func (c *Client) SettingsSet(ctx context.Context, p protocol.SettingsSetParams) (*protocol.SettingsWriteResult, error) {
+	var out protocol.SettingsWriteResult
+	if err := c.conn.Call(ctx, protocol.MethodSettingsSet, p, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// SettingsClear clears one setting key from scope.
+func (c *Client) SettingsClear(ctx context.Context, p protocol.SettingsClearParams) (*protocol.SettingsWriteResult, error) {
+	var out protocol.SettingsWriteResult
+	if err := c.conn.Call(ctx, protocol.MethodSettingsClear, p, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// IsRPCErrorCode reports whether err is a *jsonrpc.RPCError with code.
+func IsRPCErrorCode(err error, code int) bool {
+	var rpcErr *jsonrpc.RPCError
+	return errors.As(err, &rpcErr) && rpcErr.Code == code
+}
