@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"slices"
 	"strings"
 	"sync"
 
@@ -30,11 +31,14 @@ type Connector interface {
 type SDKConnector struct {
 	ClientName    string
 	ClientVersion string
+	// Env seeds stdio server subprocesses and ${VAR} URL/header expansion when
+	// non-nil; nil falls back to the process environment.
+	Env []string
 }
 
 // Connect establishes an MCP session for cfg.
 func (c *SDKConnector) Connect(ctx context.Context, cfg ServerConfig) (Session, error) {
-	transport, err := buildTransport(ctx, cfg)
+	transport, err := buildTransport(ctx, cfg, c.Env)
 	if err != nil {
 		return nil, err
 	}
@@ -54,19 +58,19 @@ func (c *SDKConnector) Connect(ctx context.Context, cfg ServerConfig) (Session, 
 	return session, nil
 }
 
-func buildTransport(ctx context.Context, cfg ServerConfig) (sdkmcp.Transport, error) {
+func buildTransport(ctx context.Context, cfg ServerConfig, baseEnv []string) (sdkmcp.Transport, error) {
 	if cfg.Disabled {
 		return nil, fmt.Errorf("server %q is disabled", cfg.Name)
 	}
 	if strings.TrimSpace(cfg.Command) != "" {
-		return buildStdioTransport(cfg)
+		return buildStdioTransport(cfg, baseEnv)
 	}
 	url := strings.TrimSpace(cfg.HTTPURL)
 	if url == "" {
 		url = strings.TrimSpace(cfg.URL)
 	}
 	if url != "" {
-		return buildHTTPTransport(ctx, cfg, url)
+		return buildHTTPTransport(ctx, cfg, url, baseEnv)
 	}
 	if strings.TrimSpace(cfg.TCP) != "" {
 		return nil, fmt.Errorf("server %q: tcp transport not supported in v1", cfg.Name)
@@ -74,20 +78,43 @@ func buildTransport(ctx context.Context, cfg ServerConfig) (sdkmcp.Transport, er
 	return nil, fmt.Errorf("server %q: no transport configured (need command or url/httpUrl)", cfg.Name)
 }
 
-func buildStdioTransport(cfg ServerConfig) (sdkmcp.Transport, error) {
-	cmd := exec.Command(cfg.Command, cfg.Args...)
+func buildStdioTransport(cfg ServerConfig, baseEnv []string) (sdkmcp.Transport, error) {
+	command := resolveInSlicePATH(cfg.Command, baseEnv)
+	cmd := exec.Command(command, cfg.Args...)
 	if cfg.Cwd != "" {
 		cmd.Dir = cfg.Cwd
 	}
-	if len(cfg.Env) > 0 {
+	if baseEnv != nil {
+		cmd.Env = append(slices.Clone(baseEnv), flattenEnv(cfg.Env)...)
+	} else if len(cfg.Env) > 0 {
 		cmd.Env = append(os.Environ(), flattenEnv(cfg.Env)...)
 	}
 	return &sdkmcp.CommandTransport{Command: cmd}, nil
 }
 
-func buildHTTPTransport(ctx context.Context, cfg ServerConfig, url string) (sdkmcp.Transport, error) {
-	url = ExpandEnvVars(url)
-	headers, err := ResolveHeaders(ctx, cfg.Name, cfg.Headers, credentials.ResolveMCPServerBearer, credentials.ResolveMCPServerHeader)
+func resolveInSlicePATH(command string, env []string) string {
+	if env == nil || command == "" || strings.ContainsAny(command, `/\`) {
+		return command
+	}
+	pathEnv, ok := lookupSliceEnv(env, "PATH")
+	if !ok {
+		return command
+	}
+	for _, dir := range strings.Split(pathEnv, string(os.PathListSeparator)) {
+		if dir == "" {
+			dir = "."
+		}
+		candidate := dir + string(os.PathSeparator) + command
+		if info, err := os.Stat(candidate); err == nil && !info.IsDir() && info.Mode()&0o111 != 0 {
+			return candidate
+		}
+	}
+	return command
+}
+
+func buildHTTPTransport(ctx context.Context, cfg ServerConfig, url string, baseEnv []string) (sdkmcp.Transport, error) {
+	url = ExpandEnvVarsWith(url, baseEnv)
+	headers, err := ResolveHeadersWithEnv(ctx, cfg.Name, cfg.Headers, baseEnv, credentials.ResolveMCPServerBearer, credentials.ResolveMCPServerHeader)
 	if err != nil {
 		return nil, fmt.Errorf("server %q: %w", cfg.Name, err)
 	}

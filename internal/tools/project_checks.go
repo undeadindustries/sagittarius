@@ -3,8 +3,7 @@ package tools
 import (
 	"context"
 	"fmt"
-	"os"
-	"os/exec"
+	"io"
 	"strings"
 	"time"
 
@@ -79,7 +78,8 @@ func (t *projectChecksTool) Execute(ctx context.Context, args map[string]any) (m
 		return nil, err
 	}
 
-	plan := checks.Detect(t.ws.Root(), fix)
+	host := t.ws.Host()
+	plan := checks.DetectWithStat(t.ws.Root(), fix, host.Stat)
 	if plan.Stack == "" {
 		return map[string]any{
 			"stack":   "",
@@ -91,6 +91,37 @@ func (t *projectChecksTool) Execute(ctx context.Context, args map[string]any) (m
 
 	runCtx, cancel := context.WithTimeout(ctx, projectChecksTimeout)
 	defer cancel()
+
+	env, err := host.Env(runCtx)
+	if err != nil {
+		return nil, fmt.Errorf("project checks env: %w", err)
+	}
+
+	runner := func(cctx context.Context, dir string, cenv []string, command string, argv []string, out io.Writer) (int, error) {
+		resolved, lookErr := host.LookPath(cenv, command)
+		if lookErr != nil {
+			return -1, lookErr
+		}
+		proc, startErr := host.Command(cctx, ProcessSpec{
+			Path:   resolved,
+			Args:   argv,
+			Dir:    dir,
+			Env:    cenv,
+			Stdout: out,
+			Stderr: out,
+		})
+		if startErr != nil {
+			return -1, startErr
+		}
+		waitErr := proc.Wait()
+		if waitErr == nil {
+			return 0, nil
+		}
+		if code, ok := ExitStatus(waitErr); ok {
+			return code, waitErr
+		}
+		return -1, waitErr
+	}
 
 	results := make([]any, 0, len(plan.Checks))
 	missing := make([]any, 0)
@@ -111,7 +142,7 @@ func (t *projectChecksTool) Execute(ctx context.Context, args map[string]any) (m
 				continue
 			}
 		}
-		if _, lookErr := exec.LookPath(check.Command); lookErr != nil {
+		if _, lookErr := host.LookPath(env, check.Command); lookErr != nil {
 			if !seenMissing[check.Command] {
 				seenMissing[check.Command] = true
 				missing = append(missing, map[string]any{
@@ -123,7 +154,7 @@ func (t *projectChecksTool) Execute(ctx context.Context, args map[string]any) (m
 		}
 
 		argv := checks.Argv(check, targets)
-		ok, exitCode, output := checks.Run(runCtx, t.ws.Root(), check, argv)
+		ok, exitCode, output := checks.RunWith(runCtx, t.ws.Root(), env, runner, check, argv)
 		if !ok {
 			allOK = false
 		}
@@ -156,7 +187,7 @@ func (t *projectChecksTool) isDir(rel string) bool {
 	if err != nil {
 		return false
 	}
-	info, err := os.Stat(abs)
+	info, err := t.ws.Host().Stat(abs)
 	return err == nil && info.IsDir()
 }
 

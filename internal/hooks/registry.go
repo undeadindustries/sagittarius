@@ -37,11 +37,17 @@ type Registry struct {
 
 // NewRegistry initializes an empty Registry.
 func NewRegistry(globalHome, projectRoot, plansDir string) *Registry {
+	return NewRegistryWithEnv(globalHome, projectRoot, plansDir, nil)
+}
+
+// NewRegistryWithEnv initializes an empty Registry whose hook subprocesses
+// inherit env (or os.Environ() when env is nil).
+func NewRegistryWithEnv(globalHome, projectRoot, plansDir string, env []string) *Registry {
 	return &Registry{
 		globalHome:    globalHome,
 		projectRoot:   projectRoot,
 		plansDir:      plansDir,
-		runner:        NewRunner(plansDir),
+		runner:        NewRunnerWithEnv(plansDir, env),
 		trustMgr:      NewTrustManager(globalHome),
 		globalEnabled: true,
 		disabledNames: make(map[string]bool),

@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -74,12 +75,45 @@ type diagParam struct {
 	} `json:"diagnostics"`
 }
 
+func resolveInEnvPATH(command string, env []string) string {
+	if env == nil || command == "" || strings.ContainsRune(command, filepath.Separator) {
+		return command
+	}
+	var pathEnv string
+	for _, entry := range env {
+		if after, ok := strings.CutPrefix(entry, "PATH="); ok {
+			pathEnv = after
+		}
+	}
+	for _, dir := range filepath.SplitList(pathEnv) {
+		if dir == "" {
+			dir = "."
+		}
+		candidate := filepath.Join(dir, command)
+		if info, err := os.Stat(candidate); err == nil && !info.IsDir() && info.Mode()&0o111 != 0 {
+			return candidate
+		}
+	}
+	return command
+}
+
 // Start launches the LSP server and sends the initialize request.
 func Start(ctx context.Context, rootDir, command string, args ...string) (*Client, error) {
+	return StartWithEnv(ctx, rootDir, nil, command, args...)
+}
+
+// StartWithEnv launches the LSP server with env (falling back to os.Environ()
+// when env is nil) and sends the initialize request.
+func StartWithEnv(ctx context.Context, rootDir string, env []string, command string, args ...string) (*Client, error) {
 	ctx, cancel := context.WithCancel(ctx)
-	cmd := exec.CommandContext(ctx, command, args...)
+	resolved := resolveInEnvPATH(command, env)
+	cmd := exec.CommandContext(ctx, resolved, args...)
 	cmd.Dir = rootDir
-	cmd.Env = os.Environ()
+	if env != nil {
+		cmd.Env = slices.Clone(env)
+	} else {
+		cmd.Env = os.Environ()
+	}
 
 	in, err := cmd.StdinPipe()
 	if err != nil {

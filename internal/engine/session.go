@@ -24,6 +24,7 @@ import (
 	"github.com/undeadindustries/sagittarius/internal/session"
 	"github.com/undeadindustries/sagittarius/internal/snapshot"
 	"github.com/undeadindustries/sagittarius/internal/storage"
+	"github.com/undeadindustries/sagittarius/internal/tools"
 	"github.com/undeadindustries/sagittarius/internal/version"
 )
 
@@ -54,6 +55,9 @@ type Options struct {
 	// LogVerbose writes a full request/response/tool transcript under
 	// ~/.sagittarius/logs/chat-verbose-<session>.log.
 	LogVerbose bool
+	// Host abstracts filesystem, process, and environment access for tools,
+	// snapshots, and child servers. Nil defaults to tools.LocalHost.
+	Host tools.Host
 }
 
 // Session bundles a constructed Runner, Runtime, and settings Documents for one
@@ -200,10 +204,17 @@ func OpenSession(ctx context.Context, opts Options) (*Session, error) {
 		spillDir = filepath.Join(tmpDir, "spill")
 	}
 
+	host := opts.Host
+	if host == nil {
+		host = tools.LocalHost{}
+	}
+	hostEnv, _ := host.Env(ctx)
+
 	skillsEnabled := config.SkillsEnabled(settings, nil)
 	runtime, err := agent.NewRuntime(ctx, agent.RuntimeConfig{
 		Settings:                 settings,
 		WorkDir:                  root,
+		Host:                     host,
 		ClientName:               "sagittarius",
 		ClientVersion:            version.String(),
 		Trusted:                  true,
@@ -299,7 +310,7 @@ func OpenSession(ctx context.Context, opts Options) (*Session, error) {
 		}
 	}
 
-	boundary, snapMgr := ResolveBoundaryAndSnapshots(settings, root, sessID)
+	boundary, snapMgr := ResolveBoundaryAndSnapshotsWithHost(settings, root, sessID, host)
 
 	if opts.ReadOnly != nil && *opts.ReadOnly {
 		ro := true
@@ -330,7 +341,7 @@ func OpenSession(ctx context.Context, opts Options) (*Session, error) {
 
 	globalHome, _ := storage.EnsureGlobalHome()
 	plansDir := filepath.Join(root, "docs", "plans")
-	hooksReg := hooks.NewRegistry(globalHome, root, plansDir)
+	hooksReg := hooks.NewRegistryWithEnv(globalHome, root, plansDir, hostEnv)
 	var globalHooks, projectHooks *config.HooksConfig
 	if docs.Global != nil {
 		globalHooks = docs.Global.GetHooks()
@@ -345,6 +356,7 @@ func OpenSession(ctx context.Context, opts Options) (*Session, error) {
 		Generator:            gen,
 		Model:                model,
 		WorkDir:              root,
+		Host:                 host,
 		Interactive:          opts.Interactive,
 		ApprovalMode:         opts.ApprovalMode,
 		SessionRecorder:      sessRecorder,
@@ -487,12 +499,19 @@ func ResolveCLIModelOverride(settings *config.Settings, baseProviderID, raw stri
 // ResolveBoundaryAndSnapshots reads the project-boundary and snapshot policy
 // from merged settings and constructs the per-session snapshot manager.
 func ResolveBoundaryAndSnapshots(merged *config.Settings, projectRoot, sessID string) (bool, *snapshot.Manager) {
+	return ResolveBoundaryAndSnapshotsWithHost(merged, projectRoot, sessID, nil)
+}
+
+// ResolveBoundaryAndSnapshotsWithHost is ResolveBoundaryAndSnapshots backed by
+// host for workspace file operations.
+func ResolveBoundaryAndSnapshotsWithHost(merged *config.Settings, projectRoot, sessID string, host tools.Host) (bool, *snapshot.Manager) {
 	boundary := config.ProjectBoundaryEnforced(merged, nil)
 	if projectRoot == "" || !config.SnapshotsEnabled(merged, nil) {
 		return boundary, nil
 	}
 	mgr, err := snapshot.NewManager(projectRoot, sessID, snapshot.Options{
 		MaxFileBytes: config.SnapshotMaxFileBytes(merged, nil),
+		FileSystem:   host,
 	})
 	if err != nil {
 		slog.Warn("file snapshots disabled", "error", err)

@@ -3,6 +3,7 @@ package tools
 import (
 	"context"
 	"errors"
+	"io"
 	"os"
 	"sync"
 )
@@ -15,7 +16,7 @@ var ErrPTYClosed = errors.New("pty: not attached")
 // runner attaches the master after Start and detaches when the process ends.
 type PTYStdin struct {
 	mu      sync.Mutex
-	f       *os.File
+	w       io.Writer
 	focused bool
 }
 
@@ -26,10 +27,10 @@ func (s *PTYStdin) Write(p []byte) (int, error) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.f == nil {
+	if s.w == nil {
 		return 0, ErrPTYClosed
 	}
-	return s.f.Write(p)
+	return s.w.Write(p)
 }
 
 // SetFocused sets whether the user is actively focused on this PTY card
@@ -53,18 +54,22 @@ func (s *PTYStdin) Focused() bool {
 	return s.focused
 }
 
-func (s *PTYStdin) attach(f *os.File) {
+func (s *PTYStdin) attachWriter(w io.Writer) {
 	if s == nil {
 		return
 	}
 	s.mu.Lock()
-	s.f = f
+	s.w = w
 	s.mu.Unlock()
 }
 
 // AttachForTesting attaches an arbitrary file handle for unit tests.
 func (s *PTYStdin) AttachForTesting(f *os.File) {
-	s.attach(f)
+	if f == nil {
+		s.detach()
+		return
+	}
+	s.attachWriter(f)
 }
 
 func (s *PTYStdin) detach() {
@@ -72,7 +77,7 @@ func (s *PTYStdin) detach() {
 		return
 	}
 	s.mu.Lock()
-	s.f = nil
+	s.w = nil
 	s.mu.Unlock()
 }
 

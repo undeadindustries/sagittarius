@@ -113,6 +113,7 @@ func (r *Runner) newSubagent(ctx context.Context, spec subagentSpec) (*subagent,
 		// child through mode resolution.
 		ModelPinned:       true,
 		WorkDir:           root,
+		Host:              r.workspace.Host(),
 		ApprovalMode:      spec.approval,
 		Interactive:       false,
 		SessionRecorder:   rec,

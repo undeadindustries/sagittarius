@@ -3,10 +3,8 @@ package agent
 import (
 	"bytes"
 	"context"
-	"errors"
 	"fmt"
-	"os"
-	"os/exec"
+	"slices"
 	"strings"
 	"time"
 
@@ -29,16 +27,28 @@ const (
 // not a capability we want to ship.
 type waitUntilTool struct {
 	workDir  string
+	host     tools.Host
 	runCheck func(ctx context.Context, command string) (exit int, output string, err error)
 	sleep    func(ctx context.Context, d time.Duration) error
 }
 
 func newWaitUntilTool(workDir string) *waitUntilTool {
-	return &waitUntilTool{workDir: workDir}
+	return &waitUntilTool{workDir: workDir, host: tools.LocalHost{}}
+}
+
+func newWaitUntilToolWithWorkspace(ws *tools.Workspace) *waitUntilTool {
+	if ws == nil {
+		return &waitUntilTool{host: tools.LocalHost{}}
+	}
+	return &waitUntilTool{workDir: ws.Root(), host: ws.Host()}
 }
 
 func registerWaitUntilTool(r *Runner, registry *tools.Registry) {
 	if r == nil || registry == nil || r.isSubagent() {
+		return
+	}
+	if r.workspace != nil {
+		registry.Register(newWaitUntilToolWithWorkspace(r.workspace))
 		return
 	}
 	registry.Register(newWaitUntilTool(r.workDir))
@@ -226,7 +236,7 @@ func (t *waitUntilTool) check(ctx context.Context, command string) (int, string,
 	if t.runCheck != nil {
 		return t.runCheck(ctx, command)
 	}
-	return runWaitCheck(ctx, t.workDir, command)
+	return runWaitCheck(ctx, t.host, t.workDir, command)
 }
 
 func (t *waitUntilTool) pause(ctx context.Context, d time.Duration) error {
@@ -319,23 +329,33 @@ func sleepCtx(ctx context.Context, d time.Duration) error {
 	}
 }
 
-func runWaitCheck(ctx context.Context, workDir, command string) (int, string, error) {
-	cmd := exec.CommandContext(ctx, "bash", "-c", command)
-	if workDir != "" {
-		cmd.Dir = workDir
+func runWaitCheck(ctx context.Context, host tools.Host, workDir, command string) (int, string, error) {
+	if host == nil {
+		host = tools.LocalHost{}
 	}
-	cmd.Env = append(os.Environ(), tools.NestedAgentEnvVar+"=1")
+	baseEnv, err := host.Env(ctx)
+	if err != nil {
+		return -1, "", err
+	}
+	env := append(slices.Clone(baseEnv), tools.NestedAgentEnvVar+"=1")
 	var buf bytes.Buffer
-	cmd.Stdout = &buf
-	cmd.Stderr = &buf
-	err := cmd.Run()
+	proc, err := host.Command(ctx, tools.ProcessSpec{
+		Path:   "bash",
+		Args:   []string{"-c", command},
+		Dir:    workDir,
+		Env:    env,
+		Stdout: &buf,
+		Stderr: &buf,
+	})
+	if err == nil {
+		err = proc.Wait()
+	}
 	output := capRunes(buf.String(), waitCheckOutputCap)
 	if err == nil {
 		return 0, output, nil
 	}
-	var exitErr *exec.ExitError
-	if errors.As(err, &exitErr) {
-		return exitErr.ExitCode(), output, nil
+	if code, ok := tools.ExitStatus(err); ok {
+		return code, output, nil
 	}
 	return -1, output, err
 }

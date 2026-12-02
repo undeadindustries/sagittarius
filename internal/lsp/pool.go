@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"slices"
 	"sync"
 	"time"
 
@@ -14,6 +15,7 @@ import (
 type Pool struct {
 	mu      sync.Mutex
 	clients map[string]*poolEntry
+	env     []string
 
 	// MaxClients limits how many language servers we keep alive.
 	MaxClients int
@@ -31,8 +33,15 @@ type poolEntry struct {
 
 // NewPool creates a new LSP client pool.
 func NewPool() *Pool {
+	return NewPoolWithEnv(nil)
+}
+
+// NewPoolWithEnv creates an LSP client pool whose spawned language servers
+// inherit env (or os.Environ() when env is nil).
+func NewPoolWithEnv(env []string) *Pool {
 	return &Pool{
 		clients:    make(map[string]*poolEntry),
+		env:        slices.Clone(env),
 		MaxClients: 3, // Reasonable default for a CLI
 	}
 }
@@ -61,9 +70,10 @@ func (p *Pool) GetOrCreate(ctx context.Context, rootDir string, spec *diagnostic
 
 	entry := &poolEntry{ready: make(chan struct{}), last: time.Now()}
 	p.clients[key] = entry
+	env := p.env
 	p.mu.Unlock()
 
-	client, err := Start(ctx, rootDir, spec.Command, spec.Args...)
+	client, err := StartWithEnv(ctx, rootDir, env, spec.Command, spec.Args...)
 	entry.client, entry.err = client, err
 	close(entry.ready)
 

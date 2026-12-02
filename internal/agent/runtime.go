@@ -23,9 +23,19 @@ type Runtime struct {
 	BgMgr    *bgproc.Manager
 	LSPPool  *lsp.Pool
 	workDir  string
+	host     tools.Host
 	// fileState is shared by the parent runner and every subagent it launches,
 	// so a write by one is visible as staleness to the others.
 	fileState *tools.FileStateRegistry
+}
+
+// Host returns the execution host configured on this runtime, or LocalHost
+// when r is nil or unset.
+func (r *Runtime) Host() tools.Host {
+	if r == nil || r.host == nil {
+		return tools.LocalHost{}
+	}
+	return r.host
 }
 
 // FileState returns the registry coordinating file access across the parent
@@ -42,6 +52,7 @@ func (r *Runtime) FileState() *tools.FileStateRegistry {
 type RuntimeConfig struct {
 	Settings      *config.Settings
 	WorkDir       string
+	Host          tools.Host
 	ClientName    string
 	ClientVersion string
 	Trusted       bool
@@ -81,16 +92,17 @@ func NewRuntime(ctx context.Context, cfg RuntimeConfig) (*Runtime, error) {
 	if workDir == "" {
 		return nil, fmt.Errorf("runtime workdir: work directory is required")
 	}
-	ws, err := tools.NewWorkspace(workDir)
+	ws, err := tools.NewWorkspace(workDir, cfg.Host)
 	if err != nil {
 		return nil, fmt.Errorf("runtime workspace: %w", err)
 	}
+	hostEnv, _ := ws.Host().Env(ctx)
 	extLoader := extensions.NewLoader()
 	skillMgr := skills.NewManager(ws.Root(), cfg.Trusted)
 	bgMgr := bgproc.NewManager()
 	catalog, err := NewCatalog(CatalogConfig{
 		Workspace:          ws,
-		MCP:                mcp.NewManager(mcp.ManagerConfig{ClientName: cfg.ClientName, ClientVersion: cfg.ClientVersion}),
+		MCP:                mcp.NewManager(mcp.ManagerConfig{ClientName: cfg.ClientName, ClientVersion: cfg.ClientVersion, Env: hostEnv}),
 		Skills:             skillMgr,
 		Extensions:         extLoader,
 		Settings:           cfg.Settings,
@@ -123,8 +135,9 @@ func NewRuntime(ctx context.Context, cfg RuntimeConfig) (*Runtime, error) {
 		Agents:    agents.NewRegistry(ws.Root(), cfg.Trusted),
 		Settings:  cfg.Settings,
 		BgMgr:     bgMgr,
-		LSPPool:   lsp.NewPool(),
+		LSPPool:   lsp.NewPoolWithEnv(hostEnv),
 		workDir:   ws.Root(),
+		host:      ws.Host(),
 		fileState: tools.NewFileStateRegistry(),
 	}
 	if _, err := rt.Agents.Reload(ctx, extLoader.ActiveAgents()); err != nil {

@@ -57,7 +57,7 @@ func (t *listDirectoryTool) Execute(ctx context.Context, args map[string]any) (m
 	if err != nil {
 		return nil, err
 	}
-	entries, err := os.ReadDir(abs)
+	entries, err := t.ws.Host().ReadDir(abs)
 	if err != nil {
 		return nil, fmt.Errorf("list directory: %w", err)
 	}

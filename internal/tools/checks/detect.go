@@ -6,6 +6,7 @@
 package checks
 
 import (
+	"io/fs"
 	"os"
 	"path/filepath"
 )
@@ -48,14 +49,27 @@ type Plan struct {
 // polyglot repos resolve to a single primary stack (callers can run additional
 // checks via the shell).
 func Detect(root string, fix bool) Plan {
+	return DetectWithStat(root, fix, os.Stat)
+}
+
+// DetectWithStat is Detect parameterized over stat so callers with a custom
+// filesystem/Host do not touch the local OS directly.
+func DetectWithStat(root string, fix bool, stat func(string) (fs.FileInfo, error)) Plan {
+	if stat == nil {
+		stat = os.Stat
+	}
+	has := func(name string) bool {
+		_, err := stat(filepath.Join(root, name))
+		return err == nil
+	}
 	switch {
-	case exists(root, "go.mod"):
+	case has("go.mod"):
 		return goPlan(fix)
-	case exists(root, "package.json"):
-		return nodePlan(root, fix)
-	case exists(root, "pyproject.toml"), exists(root, "requirements.txt"), exists(root, "setup.py"), exists(root, "setup.cfg"):
+	case has("package.json"):
+		return nodePlanWithStat(fix, has)
+	case has("pyproject.toml"), has("requirements.txt"), has("setup.py"), has("setup.cfg"):
 		return pythonPlan(fix)
-	case exists(root, "Cargo.toml"):
+	case has("Cargo.toml"):
 		return rustPlan(fix)
 	default:
 		return Plan{}
@@ -163,6 +177,13 @@ func goPlan(fix bool) Plan {
 }
 
 func nodePlan(root string, fix bool) Plan {
+	return nodePlanWithStat(fix, func(name string) bool {
+		_, err := os.Stat(filepath.Join(root, name))
+		return err == nil
+	})
+}
+
+func nodePlanWithStat(fix bool, has func(string) bool) Plan {
 	lint := Check{Name: "lint", Command: "eslint", Args: []string{"."}, FileScoped: true, Extensions: scriptExtensions}
 	if fix {
 		lint = Check{Name: "lint", Command: "eslint", Args: []string{"--fix", "."}, FileScoped: true, Extensions: scriptExtensions, Mutates: true}
@@ -173,7 +194,7 @@ func nodePlan(root string, fix bool) Plan {
 	}
 	plan := Plan{Stack: "node", Checks: []Check{lint, format}}
 	// Type check only when the project is configured for TypeScript.
-	if exists(root, "tsconfig.json") {
+	if has("tsconfig.json") {
 		plan.Checks = append(plan.Checks, Check{Name: "typecheck", Command: "tsc", Args: []string{"--noEmit"}})
 	}
 	return plan
@@ -211,9 +232,4 @@ func rustPlan(fix bool) Plan {
 			{Name: "test", Command: "cargo", Args: []string{"test"}},
 		},
 	}
-}
-
-func exists(root, name string) bool {
-	_, err := os.Stat(filepath.Join(root, name))
-	return err == nil
 }

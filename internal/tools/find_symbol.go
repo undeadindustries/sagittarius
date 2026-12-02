@@ -4,8 +4,6 @@ import (
 	"bytes"
 	"context"
 	"fmt"
-	"os"
-	"os/exec"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -46,7 +44,7 @@ type findSymbolTool struct {
 
 func newFindSymbolTool(ws *Workspace, preferGopls bool, spillDir string) Tool {
 	t := &findSymbolTool{ws: ws, preferGopls: preferGopls, spillDir: spillDir}
-	if _, err := os.Stat(filepath.Join(ws.Root(), "go.mod")); err == nil {
+	if _, err := ws.Host().Stat(filepath.Join(ws.Root(), "go.mod")); err == nil {
 		t.isGoModule = true
 	}
 	return t
@@ -144,7 +142,7 @@ func (t *findSymbolTool) Execute(ctx context.Context, args map[string]any) (map[
 
 	defs, refs := countKinds(tags)
 	matches := t.renderMatches(tags)
-	spill := maybeSpillOutput(matches, t.spillDir)
+	spill := maybeSpillOutputWithHost(t.ws.Host(), matches, t.spillDir)
 	result := map[string]any{
 		"symbol":        symbolQuery,
 		"matches":       spill.output,
@@ -186,7 +184,8 @@ func (t *findSymbolTool) resolveKind(args map[string]any, symbolQuery string) (s
 // itself; a directory is enumerated with ripgrep (which honors .gitignore) and
 // capped at findSymbolMaxScanFiles.
 func (t *findSymbolTool) collectFiles(ctx context.Context, searchPath string) ([]string, error) {
-	info, err := os.Stat(searchPath)
+	host := t.ws.Host()
+	info, err := host.Stat(searchPath)
 	if err != nil {
 		return nil, fmt.Errorf("find_symbol: stat path: %w", err)
 	}
@@ -194,18 +193,29 @@ func (t *findSymbolTool) collectFiles(ctx context.Context, searchPath string) ([
 		return []string{searchPath}, nil
 	}
 
-	rgPath, err := exec.LookPath("rg")
+	env, err := host.Env(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("find_symbol: env: %w", err)
+	}
+	rgPath, err := host.LookPath(env, "rg")
 	if err != nil {
 		return nil, fmt.Errorf("ripgrep (rg) not found in PATH. Please ask the user to install ripgrep to use find_symbol")
 	}
 
-	cmd := exec.CommandContext(ctx, rgPath, "--files", searchPath)
-	cmd.Dir = t.ws.Root()
 	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
-		if exitErr, ok := err.(*exec.ExitError); ok && exitErr.ExitCode() == 1 {
+	proc, err := host.Command(ctx, ProcessSpec{
+		Path:   rgPath,
+		Args:   []string{"--files", searchPath},
+		Dir:    t.ws.Root(),
+		Env:    env,
+		Stdout: &stdout,
+		Stderr: &stderr,
+	})
+	if err == nil {
+		err = proc.Wait()
+	}
+	if err != nil {
+		if code, ok := ExitStatus(err); ok && code == 1 {
 			return nil, nil // no files
 		}
 		if stderr.Len() > 0 {
@@ -232,6 +242,7 @@ func (t *findSymbolTool) collectFiles(ctx context.Context, searchPath string) ([
 // tagFiles parses each candidate and returns the matching tags plus the number
 // of files that produced usable symbols.
 func (t *findSymbolTool) tagFiles(ctx context.Context, files []string, symbolQuery, kind string) (int, []symbols.Tag) {
+	host := t.ws.Host()
 	lowerQuery := strings.ToLower(symbolQuery)
 	var scanned int
 	var out []symbols.Tag
@@ -239,11 +250,11 @@ func (t *findSymbolTool) tagFiles(ctx context.Context, files []string, symbolQue
 		if ctx.Err() != nil {
 			break
 		}
-		info, err := os.Stat(file)
+		info, err := host.Stat(file)
 		if err != nil || info.IsDir() || info.Size() > findSymbolMaxFileBytes {
 			continue
 		}
-		src, err := os.ReadFile(file)
+		src, err := host.ReadFile(file)
 		if err != nil {
 			continue
 		}

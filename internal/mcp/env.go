@@ -17,9 +17,21 @@ var (
 // Placeholders with a "secret:" prefix (e.g. ${secret:NAME}) are left untouched
 // for secret resolution.
 func ExpandEnvVars(s string) string {
+	return ExpandEnvVarsWith(s, nil)
+}
+
+// ExpandEnvVarsWith replaces ${VAR} placeholders in s using env when non-nil
+// (falling back to os.LookupEnv when env is nil).
+func ExpandEnvVarsWith(s string, env []string) string {
 	return envVarPattern.ReplaceAllStringFunc(s, func(match string) string {
 		name := strings.TrimSuffix(strings.TrimPrefix(match, "${"), "}")
 		if strings.HasPrefix(name, "secret:") {
+			return match
+		}
+		if env != nil {
+			if val, ok := lookupSliceEnv(env, name); ok {
+				return val
+			}
 			return match
 		}
 		if val, ok := os.LookupEnv(name); ok {
@@ -27,6 +39,19 @@ func ExpandEnvVars(s string) string {
 		}
 		return match
 	})
+}
+
+func lookupSliceEnv(env []string, key string) (string, bool) {
+	prefix := key + "="
+	found := false
+	val := ""
+	for _, entry := range env {
+		if after, ok := strings.CutPrefix(entry, prefix); ok {
+			val = after
+			found = true
+		}
+	}
+	return val, found
 }
 
 // ResolveHeaders expands env vars, resolves ${secret:NAME} references via
@@ -39,9 +64,22 @@ func ResolveHeaders(
 	bearerFn func(context.Context, string) (string, error),
 	headerFn func(context.Context, string, string) (string, error),
 ) (map[string]string, error) {
+	return ResolveHeadersWithEnv(ctx, serverName, headers, nil, bearerFn, headerFn)
+}
+
+// ResolveHeadersWithEnv is ResolveHeaders parameterized over env for ${VAR}
+// expansion.
+func ResolveHeadersWithEnv(
+	ctx context.Context,
+	serverName string,
+	headers map[string]string,
+	env []string,
+	bearerFn func(context.Context, string) (string, error),
+	headerFn func(context.Context, string, string) (string, error),
+) (map[string]string, error) {
 	out := make(map[string]string, len(headers)+1)
 	for k, v := range headers {
-		expanded := ExpandEnvVars(v)
+		expanded := ExpandEnvVarsWith(v, env)
 		if secretRefPattern.MatchString(expanded) {
 			var resolveErr error
 			resolved := secretRefPattern.ReplaceAllStringFunc(expanded, func(m string) string {

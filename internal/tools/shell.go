@@ -7,15 +7,13 @@ import (
 	"io"
 	"log/slog"
 	"os"
-	"os/exec"
+	"slices"
 	"strings"
 	"sync/atomic"
-	"syscall"
 	"time"
 
 	"github.com/charmbracelet/x/ansi"
 	"github.com/charmbracelet/x/vt"
-	"github.com/creack/pty"
 
 	"github.com/undeadindustries/sagittarius/internal/bgproc"
 	"github.com/undeadindustries/sagittarius/internal/provider"
@@ -166,6 +164,13 @@ func (t *shellTool) ExecuteUser(ctx context.Context, command string, sink ToolOu
 // The process is started under context.Background, not ctx, so a backgrounded
 // process outlives the agent turn; cancellation is handled explicitly below.
 func (t *shellTool) run(ctx context.Context, command string, explicitBackground bool, grace time.Duration, sink ToolOutputSink, stdin *PTYStdin) (map[string]any, error) {
+	host := t.ws.Host()
+	baseEnv, err := host.Env(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("shell: resolve host env: %w", err)
+	}
+	env := append(slices.Clone(baseEnv), NestedAgentEnvVar+"=1")
+
 	logFile, err := os.CreateTemp("", shellLogPattern)
 	if err != nil {
 		return nil, fmt.Errorf("shell: create log file: %w", err)
@@ -189,21 +194,24 @@ func (t *shellTool) run(ctx context.Context, command string, explicitBackground 
 
 	wrappedCommand := fmt.Sprintf(`trap 'jobs -p > %q' EXIT; %s`, jobsPath, command)
 
-	cmd := exec.Command("bash", "-c", wrappedCommand)
-	cmd.Dir = t.ws.Root()
-	cmd.Env = append(os.Environ(), NestedAgentEnvVar+"=1")
-
-	f, err := pty.StartWithSize(cmd, &pty.Winsize{Rows: 24, Cols: 80})
+	ptyProc, err := host.StartPTY(ctx, ProcessSpec{
+		Path: "bash",
+		Args: []string{"-c", wrappedCommand},
+		Dir:  t.ws.Root(),
+		Env:  env,
+		Rows: defaultPTYRows,
+		Cols: defaultPTYCols,
+	})
 	if err != nil {
 		_ = logFile.Close()
 		_ = os.Remove(logPath)
 		return nil, fmt.Errorf("shell pty failed: %w", err)
 	}
 
-	stdin.attach(f)
+	stdin.attachWriter(ptyProc)
 	defer stdin.detach()
 
-	pid := cmd.Process.Pid
+	pid := ptyProc.PID()
 	term := vt.NewEmulator(80, 24)
 	term.SetScrollbackSize(100)
 	var isDone atomic.Bool
@@ -222,7 +230,7 @@ func (t *shellTool) run(ctx context.Context, command string, explicitBackground 
 		var zeroReads int
 		var writeFailed bool
 		for {
-			n, err := f.Read(buf)
+			n, err := ptyProc.Read(buf)
 			if n == 0 && err == nil {
 				zeroReads++
 				if zeroReads >= maxZeroReads {
@@ -252,11 +260,11 @@ func (t *shellTool) run(ctx context.Context, command string, explicitBackground 
 
 	waitErr := make(chan error, 1)
 	go func() {
-		err := cmd.Wait()
+		err := ptyProc.Wait()
 		// Give the PTY read loop a brief moment to flush OS buffers before
 		// we close the master and potentially drop unread data.
 		time.Sleep(50 * time.Millisecond)
-		_ = f.Close() // Close PTY after wait to unblock Read
+		_ = ptyProc.Close() // Close PTY after wait to unblock Read
 		waitErr <- err
 		if backgrounded.Load() {
 			t.captureJobs(jobsPath, command, logPath)
@@ -300,8 +308,8 @@ func (t *shellTool) run(ctx context.Context, command string, explicitBackground 
 		if tailCancel != nil {
 			tailCancel()
 		}
-		_ = syscall.Kill(-pid, syscall.SIGKILL)
-		_ = f.Close()
+		_ = ptyProc.KillGroup()
+		_ = ptyProc.Close()
 		waitDrain(ioDone, logPath)
 		_ = os.Remove(logPath)
 		return nil, ctx.Err()
@@ -398,7 +406,7 @@ func (t *shellTool) completedResult(logPath string, waitErr, writeErr error) (ma
 	snapshot := readLogSnapshot(logPath)
 	_ = os.Remove(logPath)
 	output, errKey := applyLogWriteStatus(snapshot, writeErr)
-	spill := maybeSpillOutput(output, t.spillDir)
+	spill := maybeSpillOutputWithHost(t.ws.Host(), output, t.spillDir)
 	result := map[string]any{
 		"output":     spill.output,
 		"background": false,
@@ -408,8 +416,8 @@ func (t *shellTool) completedResult(logPath string, waitErr, writeErr error) (ma
 		result["error"] = errKey
 	}
 	if waitErr != nil {
-		if exitErr, ok := waitErr.(*exec.ExitError); ok {
-			result["exit_code"] = exitErr.ExitCode()
+		if code, ok := ExitStatus(waitErr); ok {
+			result["exit_code"] = code
 		} else {
 			return nil, fmt.Errorf("shell execution failed: %w", waitErr)
 		}

@@ -3,7 +3,6 @@ package tools
 import (
 	"context"
 	"fmt"
-	"os"
 	"strings"
 
 	"github.com/undeadindustries/sagittarius/internal/provider"
@@ -61,13 +60,13 @@ func (t *readFileTool) Execute(ctx context.Context, args map[string]any) (map[st
 	}
 	abs, err := t.ws.ResolvePath(path)
 	if err != nil {
-		spillAbs, ok := resolveSpillReadPath(path, t.spillDir)
+		spillAbs, ok := resolveSpillReadPathWithHost(t.ws.Host(), path, t.spillDir)
 		if !ok {
 			return nil, err
 		}
 		abs = spillAbs
 	}
-	data, err := os.ReadFile(abs)
+	data, err := t.ws.Host().ReadFile(abs)
 	if err != nil {
 		return nil, fmt.Errorf("read file: %w", err)
 	}

@@ -1,6 +1,7 @@
 package snapshot
 
 import (
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -323,5 +324,62 @@ func TestNewManagerRejectsEmptyAndRelativeRoot(t *testing.T) {
 				t.Fatalf("NewManager(%q) error = %q, want substring %q", tc.root, err.Error(), tc.errContains)
 			}
 		})
+	}
+}
+
+type recordingSnapshotFS struct {
+	osFS
+	ops []string
+}
+
+func (r *recordingSnapshotFS) ReadFile(p string) ([]byte, error) {
+	r.ops = append(r.ops, "ReadFile")
+	return r.osFS.ReadFile(p)
+}
+
+func (r *recordingSnapshotFS) WriteFile(p string, d []byte, perm fs.FileMode) error {
+	r.ops = append(r.ops, "WriteFile")
+	return r.osFS.WriteFile(p, d, perm)
+}
+
+func (r *recordingSnapshotFS) Remove(p string) error {
+	r.ops = append(r.ops, "Remove")
+	return r.osFS.Remove(p)
+}
+
+func (r *recordingSnapshotFS) Stat(p string) (fs.FileInfo, error) {
+	r.ops = append(r.ops, "Stat")
+	return r.osFS.Stat(p)
+}
+
+func (r *recordingSnapshotFS) MkdirAll(p string, perm fs.FileMode) error {
+	r.ops = append(r.ops, "MkdirAll")
+	return r.osFS.MkdirAll(p, perm)
+}
+
+func TestManagerRoutesWorkspaceOpsThroughFileSystem(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("SAGITTARIUS_HOME", t.TempDir())
+
+	recFS := &recordingSnapshotFS{}
+	mgr, err := NewManager(root, "fs-seam", Options{MaxFileBytes: 1024, FileSystem: recFS})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+
+	target := filepath.Join(root, "created.txt")
+	mgr.CaptureWrite(target)
+	writeFile(t, target, "created\n")
+	mgr.CommitWrite(target, "write_file")
+
+	if _, err := mgr.Undo(1); err != nil {
+		t.Fatalf("Undo: %v", err)
+	}
+
+	joined := strings.Join(recFS.ops, ",")
+	for _, want := range []string{"Stat", "ReadFile", "Remove"} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("FileSystem ops = %v, missing %s", recFS.ops, want)
+		}
 	}
 }

@@ -3,7 +3,9 @@ package tools
 import (
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -28,11 +30,15 @@ type spillResult struct {
 	totalLines int
 }
 
-func maybeSpillOutput(output, spillDir string) spillResult {
-	return maybeSpillOutputN(output, spillDir, maxModelOutputBytes)
+func maybeSpillOutputWithHost(h Host, output, spillDir string) spillResult {
+	return maybeSpillOutputNWithHost(h, output, spillDir, maxModelOutputBytes)
 }
 
 func maybeSpillOutputN(output, spillDir string, budget int) spillResult {
+	return maybeSpillOutputNWithHost(LocalHost{}, output, spillDir, budget)
+}
+
+func maybeSpillOutputNWithHost(h Host, output, spillDir string, budget int) spillResult {
 	if budget <= 0 {
 		budget = maxModelOutputBytes
 	}
@@ -42,7 +48,7 @@ func maybeSpillOutputN(output, spillDir string, budget int) spillResult {
 
 	head, tail, omitted := splitHeadTail(output, budget)
 	totalLines := countOutputLines(output)
-	path := writeSpillFile(spillDir, output)
+	path := writeSpillFile(h, spillDir, output)
 	marker := spillOmittedMarker(omitted, totalLines, path)
 	return spillResult{
 		output:     assemble(head, tail, marker),
@@ -105,42 +111,64 @@ func backgroundOmittedMarker(omitted, totalLines int, logPath string) string {
 	)
 }
 
-func writeSpillFile(spillDir, output string) string {
+func writeSpillFile(h Host, spillDir, output string) string {
 	if strings.TrimSpace(spillDir) == "" {
 		return ""
 	}
-	if err := os.MkdirAll(spillDir, spillDirPerm); err != nil {
+	if h == nil {
+		h = LocalHost{}
+	}
+	if err := h.MkdirAll(spillDir, spillDirPerm); err != nil {
 		return ""
 	}
 	path := filepath.Join(spillDir, newSpillFileName())
-	if err := writeExclusive(path, []byte(output)); err != nil {
+	if err := writeExclusiveWithHost(h, path, []byte(output)); err != nil {
 		return ""
 	}
 	return path
 }
 
 func writeExclusive(path string, data []byte) error {
-	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, spillFilePerm)
-	if err != nil {
+	return writeExclusiveWithHost(LocalHost{}, path, data)
+}
+
+func writeExclusiveWithHost(h Host, path string, data []byte) error {
+	if _, ok := h.(LocalHost); ok {
+		f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, spillFilePerm)
+		if err != nil {
+			return err
+		}
+		_, err = f.Write(data)
+		closeErr := f.Close()
+		if err != nil {
+			_ = os.Remove(path)
+			return err
+		}
+		if closeErr != nil {
+			_ = os.Remove(path)
+			return closeErr
+		}
+		return nil
+	}
+	if _, err := h.Lstat(path); err == nil {
+		return fs.ErrExist
+	} else if !errors.Is(err, fs.ErrNotExist) {
 		return err
 	}
-	_, err = f.Write(data)
-	closeErr := f.Close()
-	if err != nil {
-		_ = os.Remove(path)
-		return err
-	}
-	if closeErr != nil {
-		_ = os.Remove(path)
-		return closeErr
-	}
-	return nil
+	return h.WriteFile(path, data, spillFilePerm)
 }
 
 // resolveSpillReadPath reports whether path is a spill artifact this process
 // created: an absolute path whose parent is exactly spillDir, whose name
 // matches the generated pattern, and which is a regular file (not a symlink).
 func resolveSpillReadPath(path, spillDir string) (string, bool) {
+	return resolveSpillReadPathWithHost(LocalHost{}, path, spillDir)
+}
+
+func resolveSpillReadPathWithHost(h Host, path, spillDir string) (string, bool) {
+	if h == nil {
+		h = LocalHost{}
+	}
 	spillDir = strings.TrimSpace(spillDir)
 	if spillDir == "" {
 		return "", false
@@ -161,7 +189,7 @@ func resolveSpillReadPath(path, spillDir string) (string, bool) {
 	if len(name) <= len(spillFilePrefix)+len(spillFileSuffix) {
 		return "", false
 	}
-	info, err := os.Lstat(clean)
+	info, err := h.Lstat(clean)
 	if err != nil {
 		return "", false
 	}

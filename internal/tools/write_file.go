@@ -3,7 +3,6 @@ package tools
 import (
 	"context"
 	"fmt"
-	"os"
 	"path/filepath"
 
 	"github.com/undeadindustries/sagittarius/internal/diff"
@@ -64,10 +63,10 @@ func (t *writeFileTool) Execute(ctx context.Context, args map[string]any) (map[s
 	if err != nil {
 		return nil, err
 	}
-	if err := os.MkdirAll(filepath.Dir(abs), 0o755); err != nil {
+	if err := t.ws.Host().MkdirAll(filepath.Dir(abs), 0o755); err != nil {
 		return nil, fmt.Errorf("create parent directories: %w", err)
 	}
-	if err := os.WriteFile(abs, []byte(content), 0o644); err != nil {
+	if err := t.ws.Host().WriteFile(abs, []byte(content), 0o644); err != nil {
 		return nil, fmt.Errorf("write file: %w", err)
 	}
 	return map[string]any{

@@ -2,8 +2,9 @@ package tools
 
 import (
 	"context"
+	"errors"
 	"fmt"
-	"os"
+	"io/fs"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -87,17 +88,18 @@ func (t *editTool) Execute(ctx context.Context, args map[string]any) (map[string
 		return nil, fmt.Errorf("old_string and new_string are identical; no changes to make")
 	}
 
-	contentBytes, err := os.ReadFile(absPath)
+	host := t.ws.Host()
+	contentBytes, err := host.ReadFile(absPath)
 	if err != nil {
-		if os.IsNotExist(err) {
+		if errors.Is(err, fs.ErrNotExist) {
 			if oldStr != "" {
 				return nil, fmt.Errorf("file %q does not exist, but old_string is not empty. To create a new file, old_string must be empty", relPath)
 			}
 			// Create new file
-			if err := os.MkdirAll(filepath.Dir(absPath), 0o755); err != nil {
+			if err := host.MkdirAll(filepath.Dir(absPath), 0o755); err != nil {
 				return nil, fmt.Errorf("create parent directories: %w", err)
 			}
-			if err := os.WriteFile(absPath, []byte(newStr), 0o644); err != nil {
+			if err := host.WriteFile(absPath, []byte(newStr), 0o644); err != nil {
 				return nil, fmt.Errorf("failed to write new file: %w", err)
 			}
 			return map[string]any{
@@ -136,7 +138,7 @@ func (t *editTool) Execute(ctx context.Context, args map[string]any) (map[string
 		newContent = strings.Replace(content, matchedOld, newStr, 1)
 	}
 
-	if err := os.WriteFile(absPath, []byte(newContent), 0o644); err != nil {
+	if err := host.WriteFile(absPath, []byte(newContent), 0o644); err != nil {
 		return nil, fmt.Errorf("failed to write file: %w", err)
 	}
 

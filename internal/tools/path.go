@@ -1,7 +1,9 @@
 package tools
 
 import (
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -24,15 +26,17 @@ var (
 	}
 )
 
-// Workspace is the trusted root directory for path validation.
+// Workspace is the trusted root directory and execution host for path
+// validation and tool I/O.
 type Workspace struct {
 	root string
+	host Host
 }
 
 // NewWorkspace resolves and validates workDir as the trusted workspace root.
 // workDir must be a non-empty absolute path so resolution never depends on the
-// process working directory.
-func NewWorkspace(workDir string) (*Workspace, error) {
+// process working directory. An optional Host overrides LocalHost.
+func NewWorkspace(workDir string, hosts ...Host) (*Workspace, error) {
 	workDir = strings.TrimSpace(workDir)
 	if workDir == "" {
 		return nil, fmt.Errorf("workspace: work directory is required")
@@ -40,27 +44,42 @@ func NewWorkspace(workDir string) (*Workspace, error) {
 	if !filepath.IsAbs(workDir) {
 		return nil, fmt.Errorf("workspace: work directory %q must be an absolute path", workDir)
 	}
+	var h Host
+	if len(hosts) > 0 && hosts[0] != nil {
+		h = hosts[0]
+	} else {
+		h = LocalHost{}
+	}
 	clean := filepath.Clean(workDir)
-	real, err := filepath.EvalSymlinks(clean)
+	real, err := h.EvalSymlinks(clean)
 	if err != nil {
-		if !os.IsNotExist(err) {
+		if !errors.Is(err, fs.ErrNotExist) {
 			return nil, fmt.Errorf("workspace: eval symlinks: %w", err)
 		}
 		real = clean
 	}
-	info, err := os.Stat(real)
+	info, err := h.Stat(real)
 	if err != nil {
 		return nil, fmt.Errorf("workspace: stat root: %w", err)
 	}
 	if !info.IsDir() {
 		return nil, fmt.Errorf("workspace: %s is not a directory", real)
 	}
-	return &Workspace{root: real}, nil
+	return &Workspace{root: real, host: h}, nil
 }
 
 // Root returns the absolute trusted workspace path.
 func (w *Workspace) Root() string {
 	return w.root
+}
+
+// Host returns the workspace's execution host, defaulting to LocalHost when
+// uninitialized.
+func (w *Workspace) Host() Host {
+	if w == nil || w.host == nil {
+		return LocalHost{}
+	}
+	return w.host
 }
 
 // ResolvePath resolves a user-supplied path relative to the workspace root.
@@ -82,7 +101,7 @@ func (w *Workspace) ResolvePath(pathStr string) (string, error) {
 		return "", fmt.Errorf("path %q is outside the trusted workspace", pathStr)
 	}
 
-	real, err := resolveExistingPrefix(abs)
+	real, err := resolveExistingPrefix(w.Host(), abs)
 	if err != nil {
 		return "", fmt.Errorf("resolve symlinks: %w", err)
 	}
@@ -98,10 +117,10 @@ func (w *Workspace) ResolvePath(pathStr string) (string, error) {
 // For paths where the target does not exist, it finds the deepest existing ancestor,
 // resolves symlinks on that ancestor, appends the remaining non-existent components,
 // and repeats until all existing symlink components have been fully resolved.
-func resolveExistingPrefix(abs string) (string, error) {
+func resolveExistingPrefix(h Host, abs string) (string, error) {
 	current := abs
 	for range 255 {
-		next, changed, err := resolveOneExistingPrefix(current)
+		next, changed, err := resolveOneExistingPrefix(h, current)
 		if err != nil {
 			return "", err
 		}
@@ -113,12 +132,12 @@ func resolveExistingPrefix(abs string) (string, error) {
 	return "", fmt.Errorf("excessive symlink hops or path resolution loop in %q", abs)
 }
 
-func resolveOneExistingPrefix(target string) (string, bool, error) {
+func resolveOneExistingPrefix(h Host, target string) (string, bool, error) {
 	cur := target
 	var rest string
 	for {
-		if _, err := os.Lstat(cur); err == nil {
-			realCur, err := filepath.EvalSymlinks(cur)
+		if _, err := h.Lstat(cur); err == nil {
+			realCur, err := h.EvalSymlinks(cur)
 			if err != nil {
 				return "", false, err
 			}

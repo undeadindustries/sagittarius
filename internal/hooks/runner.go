@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -23,13 +24,21 @@ const (
 
 // Runner executes command hooks.
 type Runner struct {
-	// PlansDir is optional path to plans directory for $GEMINI_PLANS_DIR
+	// PlansDir is optional path to plans directory for $GEMINI_PLANS_DIR.
 	PlansDir string
+	// Env seeds child hook environments when non-nil; nil falls back to
+	// os.Environ().
+	Env []string
 }
 
-// NewRunner creates a new hook runner.
+// NewRunner creates a new hook runner inheriting the process environment.
 func NewRunner(plansDir string) *Runner {
 	return &Runner{PlansDir: plansDir}
+}
+
+// NewRunnerWithEnv creates a new hook runner seeded with env.
+func NewRunnerWithEnv(plansDir string, env []string) *Runner {
+	return &Runner{PlansDir: plansDir, Env: slices.Clone(env)}
 }
 
 // ExecuteHook executes a single hook configuration.
@@ -71,7 +80,11 @@ func (r *Runner) ExecuteHook(ctx context.Context, config HookConfig, event HookE
 	}
 
 	// Environment setup
-	cmd.Env = os.Environ()
+	baseEnv := r.Env
+	if baseEnv == nil {
+		baseEnv = os.Environ()
+	}
+	cmd.Env = slices.Clone(baseEnv)
 	cmd.Env = append(cmd.Env,
 		"GEMINI_PROJECT_DIR="+input.CWD,
 		"GEMINI_CWD="+input.CWD,

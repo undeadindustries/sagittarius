@@ -17,7 +17,9 @@ package snapshot
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"sort"
@@ -29,12 +31,35 @@ import (
 	"github.com/undeadindustries/sagittarius/internal/storage"
 )
 
+// FileSystem abstracts the workspace file operations needed to capture and
+// restore file snapshots without importing internal/tools.
+type FileSystem interface {
+	ReadFile(path string) ([]byte, error)
+	WriteFile(path string, data []byte, perm fs.FileMode) error
+	Remove(path string) error
+	Stat(path string) (fs.FileInfo, error)
+	MkdirAll(path string, perm fs.FileMode) error
+}
+
+type osFS struct{}
+
+func (osFS) ReadFile(path string) ([]byte, error) { return os.ReadFile(path) }
+func (osFS) WriteFile(path string, data []byte, perm fs.FileMode) error {
+	return os.WriteFile(path, data, perm)
+}
+func (osFS) Remove(path string) error                     { return os.Remove(path) }
+func (osFS) Stat(path string) (fs.FileInfo, error)        { return os.Stat(path) }
+func (osFS) MkdirAll(path string, perm fs.FileMode) error { return os.MkdirAll(path, perm) }
+
 // Options configures a Manager.
 type Options struct {
 	// MaxFileBytes caps the size of file content captured per snapshot. Files
 	// larger than this are recorded as metadata only (diff/undo unavailable).
 	// Non-positive falls back to config.DefaultSnapshotMaxFileBytes.
 	MaxFileBytes int
+	// FileSystem overrides local OS file operations for workspace files when
+	// non-nil (satisfied by tools.Host).
+	FileSystem FileSystem
 }
 
 // change records one write_file mutation.
@@ -54,6 +79,7 @@ type Manager struct {
 	root         string
 	indexPath    string
 	maxFileBytes int
+	fs           FileSystem
 
 	mu      sync.Mutex
 	pending map[string]captured // absPath -> state captured before the write
@@ -90,10 +116,15 @@ func NewManager(projectRoot, sessionID string, opts Options) (*Manager, error) {
 	if max <= 0 {
 		max = config.DefaultSnapshotMaxFileBytes
 	}
+	fsys := opts.FileSystem
+	if fsys == nil {
+		fsys = osFS{}
+	}
 	m := &Manager{
 		root:         root,
 		indexPath:    filepath.Join(snapDir, sanitizeSessionID(sessionID)+".jsonl"),
 		maxFileBytes: max,
+		fs:           fsys,
 		pending:      make(map[string]captured),
 		firstBefore:  make(map[string]string),
 		firstExisted: make(map[string]bool),
@@ -398,15 +429,15 @@ func (m *Manager) rewriteIndexLocked() {
 func (m *Manager) restore(c change) error {
 	abs := filepath.Join(m.root, filepath.FromSlash(c.Rel))
 	if !c.Existed {
-		if err := os.Remove(abs); err != nil && !os.IsNotExist(err) {
+		if err := m.fs.Remove(abs); err != nil && !errors.Is(err, fs.ErrNotExist) {
 			return err
 		}
 		return nil
 	}
-	if err := os.MkdirAll(filepath.Dir(abs), 0o755); err != nil {
+	if err := m.fs.MkdirAll(filepath.Dir(abs), 0o755); err != nil {
 		return err
 	}
-	return os.WriteFile(abs, []byte(c.Before), 0o644)
+	return m.fs.WriteFile(abs, []byte(c.Before), 0o644)
 }
 
 // recomputeTracking refreshes the per-file diff state after an undo: it points
@@ -427,7 +458,7 @@ func (m *Manager) recomputeTracking(rel string) {
 // readCapped reads absPath, reporting whether it existed and whether it was
 // skipped for exceeding the size cap. Skipped/missing files yield "".
 func (m *Manager) readCapped(absPath string) (content string, existed bool, skipped bool) {
-	info, err := os.Stat(absPath)
+	info, err := m.fs.Stat(absPath)
 	if err != nil {
 		return "", false, false
 	}
@@ -437,7 +468,7 @@ func (m *Manager) readCapped(absPath string) (content string, existed bool, skip
 	if info.Size() > int64(m.maxFileBytes) {
 		return "", true, true
 	}
-	data, err := os.ReadFile(absPath)
+	data, err := m.fs.ReadFile(absPath)
 	if err != nil {
 		return "", true, false
 	}

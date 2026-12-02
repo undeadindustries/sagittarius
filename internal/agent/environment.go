@@ -1,17 +1,17 @@
 package agent
 
 import (
+	"bytes"
 	"context"
-	"errors"
 	"fmt"
 	"log/slog"
-	"os"
-	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
 	"github.com/undeadindustries/sagittarius/internal/prompt"
+	"github.com/undeadindustries/sagittarius/internal/tools"
 )
 
 const (
@@ -35,28 +35,36 @@ const (
 // system prompt is the provider's cache prefix. Git failures leave the git
 // fields empty; the snapshot never fails.
 func captureEnvironment(ctx context.Context, workDir string) prompt.Environment {
+	return captureEnvironmentWithHost(ctx, workDir, tools.LocalHost{})
+}
+
+func captureEnvironmentWithHost(ctx context.Context, workDir string, host tools.Host) prompt.Environment {
+	if host == nil {
+		host = tools.LocalHost{}
+	}
 	env := prompt.Environment{
 		Date:    time.Now().Format(envDateLayout),
 		WorkDir: workDir,
 	}
-	if shell := strings.TrimSpace(os.Getenv("SHELL")); shell != "" {
-		env.Shell = filepath.Base(shell)
+	baseEnv, _ := host.Env(ctx)
+	if shell, ok := lookupEnvSlice(baseEnv, "SHELL"); ok && strings.TrimSpace(shell) != "" {
+		env.Shell = filepath.Base(strings.TrimSpace(shell))
 	}
-	if workDir == "" || !isGitRepo(workDir) {
+	if workDir == "" || !isGitRepoWithHost(workDir, host) {
 		return env
 	}
 
 	ctx, cancel := context.WithTimeout(ctx, envGitTimeout)
 	defer cancel()
 
-	status, err := runEnvGit(ctx, workDir, "status", "--short", "--branch")
+	status, err := runEnvGit(ctx, host, baseEnv, workDir, "status", "--short", "--branch")
 	if err != nil {
 		slog.Debug("environment snapshot: git status failed", "dir", workDir, "err", err)
 		return env
 	}
 	env.Branch, env.Status = splitBranchStatus(status)
 
-	commits, err := runEnvGit(ctx, workDir, "log", "--oneline", fmt.Sprintf("-%d", envRecentCommits))
+	commits, err := runEnvGit(ctx, host, baseEnv, workDir, "log", "--oneline", fmt.Sprintf("-%d", envRecentCommits))
 	if err != nil {
 		// A repository with no commits yet fails here; branch and status still help.
 		slog.Debug("environment snapshot: git log failed", "dir", workDir, "err", err)
@@ -66,20 +74,46 @@ func captureEnvironment(ctx context.Context, workDir string) prompt.Environment 
 	return env
 }
 
-// runEnvGit runs one read-only git command in dir and returns its stdout.
-func runEnvGit(ctx context.Context, dir string, args ...string) (string, error) {
-	full := append([]string{"-C", dir, "--no-optional-locks"}, args...)
-	cmd := exec.CommandContext(ctx, "git", full...)
-	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0", "LC_ALL=C")
-	out, err := cmd.Output()
+// runEnvGit runs one read-only git command in dir via host and returns stdout.
+func runEnvGit(ctx context.Context, host tools.Host, baseEnv []string, dir string, args ...string) (string, error) {
+	gitPath, err := host.LookPath(baseEnv, "git")
 	if err != nil {
-		var exitErr *exec.ExitError
-		if errors.As(err, &exitErr) && len(exitErr.Stderr) > 0 {
-			return "", fmt.Errorf("git %s: %w: %s", args[0], err, strings.TrimSpace(string(exitErr.Stderr)))
+		return "", fmt.Errorf("git %s: %w", args[0], err)
+	}
+	full := append([]string{"-C", dir, "--no-optional-locks"}, args...)
+	env := append(slices.Clone(baseEnv), "GIT_TERMINAL_PROMPT=0", "LC_ALL=C")
+	var stdout, stderr bytes.Buffer
+	proc, err := host.Command(ctx, tools.ProcessSpec{
+		Path:   gitPath,
+		Args:   full,
+		Dir:    dir,
+		Env:    env,
+		Stdout: &stdout,
+		Stderr: &stderr,
+	})
+	if err == nil {
+		err = proc.Wait()
+	}
+	if err != nil {
+		if stderr.Len() > 0 {
+			return "", fmt.Errorf("git %s: %w: %s", args[0], err, strings.TrimSpace(stderr.String()))
 		}
 		return "", fmt.Errorf("git %s: %w", args[0], err)
 	}
-	return string(out), nil
+	return stdout.String(), nil
+}
+
+func lookupEnvSlice(env []string, key string) (string, bool) {
+	prefix := key + "="
+	found := false
+	val := ""
+	for _, entry := range env {
+		if after, ok := strings.CutPrefix(entry, prefix); ok {
+			val = after
+			found = true
+		}
+	}
+	return val, found
 }
 
 // splitBranchStatus parses `git status --short --branch`: the "## " header

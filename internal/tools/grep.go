@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"fmt"
-	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -113,7 +112,12 @@ func (t *grepTool) Execute(ctx context.Context, args map[string]any) (map[string
 		searchPath = resolved
 	}
 
-	rgPath, err := exec.LookPath("rg")
+	host := t.ws.Host()
+	env, err := host.Env(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("grep env: %w", err)
+	}
+	rgPath, err := host.LookPath(env, "rg")
 	if err != nil {
 		return nil, fmt.Errorf("ripgrep (rg) not found in PATH. Please ask the user to install ripgrep to use this search feature")
 	}
@@ -178,13 +182,18 @@ func (t *grepTool) Execute(ctx context.Context, args map[string]any) (map[string
 	runCtx, cancel := context.WithTimeout(ctx, grepTimeout)
 	defer cancel()
 
-	cmd := exec.CommandContext(runCtx, rgPath, rgArgs...)
-	cmd.Dir = t.ws.Root()
-
 	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-	err = cmd.Run()
+	proc, err := host.Command(runCtx, ProcessSpec{
+		Path:   rgPath,
+		Args:   rgArgs,
+		Dir:    t.ws.Root(),
+		Env:    env,
+		Stdout: &stdout,
+		Stderr: &stderr,
+	})
+	if err == nil {
+		err = proc.Wait()
+	}
 
 	output := strings.TrimSpace(stdout.String())
 	if output == "" && err == nil {
@@ -192,7 +201,7 @@ func (t *grepTool) Execute(ctx context.Context, args map[string]any) (map[string
 	}
 
 	if err != nil {
-		if exitErr, ok := err.(*exec.ExitError); ok && exitErr.ExitCode() == 1 {
+		if code, ok := ExitStatus(err); ok && code == 1 {
 			return map[string]any{
 				"pattern": pattern,
 				"matches": "(no matches)",
@@ -221,7 +230,7 @@ func (t *grepTool) Execute(ctx context.Context, args map[string]any) (map[string
 	}
 
 	matches := strings.Join(relOutput, "\n")
-	spill := maybeSpillOutput(matches, t.spillDir)
+	spill := maybeSpillOutputWithHost(host, matches, t.spillDir)
 	result := map[string]any{
 		"pattern": pattern,
 		"matches": spill.output,

@@ -44,6 +44,9 @@ type ManagerConfig struct {
 	ClientVersion    string
 	Connector        Connector
 	PruneToolSchemas bool
+	// Env seeds stdio server subprocesses and ${VAR} expansion when Connector
+	// is nil.
+	Env []string
 }
 
 // NewManager constructs an MCP manager with the default SDK connector.
@@ -53,6 +56,7 @@ func NewManager(cfg ManagerConfig) *Manager {
 		connector = &SDKConnector{
 			ClientName:    cfg.ClientName,
 			ClientVersion: cfg.ClientVersion,
+			Env:           slices.Clone(cfg.Env),
 		}
 	}
 	prune := &atomic.Bool{}

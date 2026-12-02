@@ -2,14 +2,17 @@ package diagnostics
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
+	"io/fs"
 	"log/slog"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/undeadindustries/sagittarius/internal/tools/checks"
@@ -78,6 +81,9 @@ type Options struct {
 	// resolved repo-local path. Nil denies repo-local tools without
 	// prompting.
 	ApproveRepoLocal func(tool, path string) bool
+	// Env supplies the environment (notably PATH) used to resolve and run
+	// diagnostic check commands. Nil falls back to os.Environ().
+	Env []string
 }
 
 // Diagnoser is the interface for querying diagnostics (implemented by LSP
@@ -118,32 +124,23 @@ type Language struct {
 	Server       *ServerSpec
 }
 
-// lookPathCache avoids stat-ing the PATH on every write.
-var lookPathCache sync.Map // string -> string (path) or error (stored as struct struct{err error})
-
 type lookPathResult struct {
 	path string
 	err  error
 }
 
-func cachedLookPath(file string) (string, error) {
-	if val, ok := lookPathCache.Load(file); ok {
-		res := val.(lookPathResult)
-		return res.path, res.err
-	}
-	path, err := exec.LookPath(file)
-	lookPathCache.Store(file, lookPathResult{path: path, err: err})
-	return path, err
-}
-
 // toolResolver resolves check binaries on PATH for the lifetime of one
-// Collect run, applying the repo-local approval policy and memoizing prompt
-// decisions per command so the user is asked at most once per run.
+// Collect run, keying lookups by a SHA-256 hash of the active PATH and
+// applying the repo-local approval policy with per-command memoization.
 type toolResolver struct {
-	wsRoot  string
-	policy  RepoLocalPolicy
-	approve func(tool, path string) bool
-	decided map[string]bool
+	wsRoot   string
+	policy   RepoLocalPolicy
+	approve  func(tool, path string) bool
+	decided  map[string]bool
+	env      []string
+	pathEnv  string
+	pathHash string
+	cache    map[string]lookPathResult
 }
 
 func newToolResolver(opts Options) *toolResolver {
@@ -151,12 +148,106 @@ func newToolResolver(opts Options) *toolResolver {
 	if policy == "" {
 		policy = RepoLocalPrompt
 	}
-	return &toolResolver{
-		wsRoot:  opts.Root,
-		policy:  policy,
-		approve: opts.ApproveRepoLocal,
-		decided: make(map[string]bool),
+	pathEnv, hasPath := lookupEnvVar(opts.Env, "PATH")
+	if opts.Env == nil && !hasPath {
+		pathEnv = os.Getenv("PATH")
 	}
+	sum := sha256.Sum256([]byte(pathEnv))
+	return &toolResolver{
+		wsRoot:   opts.Root,
+		policy:   policy,
+		approve:  opts.ApproveRepoLocal,
+		decided:  make(map[string]bool),
+		env:      opts.Env,
+		pathEnv:  pathEnv,
+		pathHash: hex.EncodeToString(sum[:]),
+		cache:    make(map[string]lookPathResult),
+	}
+}
+
+func (tr *toolResolver) lookPath(file string) (string, error) {
+	key := tr.pathHash + "\x00" + file
+	if res, ok := tr.cache[key]; ok {
+		return res.path, res.err
+	}
+	path, err := lookPathInPATH(tr.pathEnv, tr.env, file)
+	tr.cache[key] = lookPathResult{path: path, err: err}
+	return path, err
+}
+
+func lookupEnvVar(env []string, key string) (string, bool) {
+	prefix := key + "="
+	found := false
+	val := ""
+	for _, entry := range env {
+		if after, ok := strings.CutPrefix(entry, prefix); ok {
+			val = after
+			found = true
+		}
+	}
+	return val, found
+}
+
+func lookPathInPATH(pathEnv string, env []string, file string) (string, error) {
+	if file == "" {
+		return "", &exec.Error{Name: file, Err: exec.ErrNotFound}
+	}
+	if strings.ContainsRune(file, filepath.Separator) || (runtime.GOOS == "windows" && strings.ContainsRune(file, '/')) {
+		if err := isExecutableFile(file); err != nil {
+			return "", &exec.Error{Name: file, Err: err}
+		}
+		return file, nil
+	}
+	for _, dir := range filepath.SplitList(pathEnv) {
+		if dir == "" {
+			dir = "."
+		}
+		candidate := filepath.Join(dir, file)
+		if runtime.GOOS == "windows" {
+			if found, ok := findWindowsExecutable(candidate, env); ok {
+				return found, nil
+			}
+			continue
+		}
+		if isExecutableFile(candidate) == nil {
+			return candidate, nil
+		}
+	}
+	return "", &exec.Error{Name: file, Err: exec.ErrNotFound}
+}
+
+func isExecutableFile(path string) error {
+	info, err := os.Stat(path)
+	if err != nil {
+		return err
+	}
+	if info.IsDir() {
+		return fs.ErrPermission
+	}
+	if runtime.GOOS != "windows" && info.Mode()&0o111 == 0 {
+		return fs.ErrPermission
+	}
+	return nil
+}
+
+func findWindowsExecutable(candidate string, env []string) (string, bool) {
+	pathExt, ok := lookupEnvVar(env, "PATHEXT")
+	if !ok || pathExt == "" {
+		pathExt = ".COM;.EXE;.BAT;.CMD"
+	}
+	if filepath.Ext(candidate) != "" && isExecutableFile(candidate) == nil {
+		return candidate, true
+	}
+	for _, ext := range strings.Split(pathExt, ";") {
+		if ext == "" {
+			continue
+		}
+		withExt := candidate + ext
+		if isExecutableFile(withExt) == nil {
+			return withExt, true
+		}
+	}
+	return "", false
 }
 
 // resolve checks preconditions and resolves the command on the PATH, gating
@@ -166,7 +257,7 @@ func (tr *toolResolver) resolve(root string, t Tool) (*Tool, error) {
 		return nil, nil // Not an error, just skip silently
 	}
 
-	path, err := cachedLookPath(t.Command)
+	path, err := tr.lookPath(t.Command)
 	if err == nil {
 		if tr.isRepoLocal(path) && !tr.approved(t.Command, path) {
 			return nil, nil // policy-denied, not a missing tool
@@ -655,7 +746,7 @@ func Collect(ctx context.Context, opts Options) (Report, error) {
 			}
 			argv := append(slices.Clone(tool.Args), relPaths...)
 
-			ok, _, output := checks.Run(runCtx, runDir, cc, argv)
+			ok, _, output := checks.RunWithEnv(runCtx, runDir, opts.Env, cc, argv)
 			if !ok {
 				r.Findings = append(r.Findings, Finding{
 					Tool:     tool.Name,
@@ -691,7 +782,7 @@ func Collect(ctx context.Context, opts Options) (Report, error) {
 					FailOnOutput: tool.FailOnOutput,
 				}
 
-				ok, _, output := checks.Run(runCtx, runDir, cc, tool.Args) // Module checks don't get relPaths
+				ok, _, output := checks.RunWithEnv(runCtx, runDir, opts.Env, cc, tool.Args) // Module checks don't get relPaths
 				if !ok {
 					r.Findings = append(r.Findings, Finding{
 						Tool:     tool.Name,

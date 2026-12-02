@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 	"time"
 )
@@ -54,11 +55,7 @@ func withFakeBin(t *testing.T) string {
 	return bin
 }
 
-func clearLookPathCache(names ...string) {
-	for _, n := range names {
-		lookPathCache.Delete(n)
-	}
-}
+func clearLookPathCache(_ ...string) {}
 
 func TestToolResolverResolve(t *testing.T) {
 	bin := withFakeBin(t)
@@ -671,5 +668,48 @@ func TestFindRootStopsOutsideWorkspace(t *testing.T) {
 	got = findRoot(nestedInside, wsRoot, []string{"pyproject.toml"})
 	if got != wsRoot {
 		t.Fatalf("findRoot inside wsRoot = %q, want %q", got, wsRoot)
+	}
+}
+
+func TestCollectUsesOptionsEnvPATH(t *testing.T) {
+	ws := t.TempDir()
+	if err := os.WriteFile(filepath.Join(ws, "pyproject.toml"), []byte("[project]\nname = \"demo\"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	pyFile := filepath.Join(ws, "app.py")
+	if err := os.WriteFile(pyFile, []byte("x = 1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	isolatedBin := t.TempDir()
+	script := "#!/bin/sh\nif [ \"$DIAG_ENV_MARKER\" != \"expected\" ]; then\n  echo \"app.py:1:1: missing env marker\"\n  exit 1\nfi\necho \"app.py:1:1: custom ruff triggered\"\nexit 1\n"
+	if err := os.WriteFile(filepath.Join(isolatedBin, "ruff"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// Process PATH is pointed at an empty directory; only Options.Env carries isolatedBin.
+	t.Setenv("PATH", t.TempDir())
+
+	rep, err := Collect(context.Background(), Options{
+		Root:            ws,
+		Paths:           []string{"app.py"},
+		Timeout:         10 * time.Second,
+		RepoLocalPolicy: RepoLocalAllow,
+		Env:             []string{"PATH=" + isolatedBin + ":/bin:/usr/bin", "DIAG_ENV_MARKER=expected"},
+	})
+	if err != nil {
+		t.Fatalf("Collect: %v", err)
+	}
+	found := false
+	for _, f := range rep.Findings {
+		if strings.Contains(f.Message, "custom ruff triggered") {
+			found = true
+		}
+		if strings.Contains(f.Message, "missing env marker") {
+			t.Fatalf("check child did not inherit Options.Env: %+v", f)
+		}
+	}
+	if !found {
+		t.Fatalf("expected custom ruff finding from Options.Env PATH, got findings=%+v missing=%+v", rep.Findings, rep.MissingTools)
 	}
 }

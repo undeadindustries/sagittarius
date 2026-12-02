@@ -84,6 +84,7 @@ type RunnerConfig struct {
 	Generator    provider.ContentGenerator
 	Model        string
 	WorkDir      string
+	Host         tools.Host
 	ApprovalMode ApprovalMode
 	// Interactive enables TUI confirmation prompts; headless mode sets false.
 	Interactive bool
@@ -537,7 +538,11 @@ func NewRunner(cfg RunnerConfig) (*Runner, error) {
 		mode = ApprovalDefault
 	}
 
-	ws, err := tools.NewWorkspace(workDir)
+	host := cfg.Host
+	if host == nil && cfg.Runtime != nil {
+		host = cfg.Runtime.Host()
+	}
+	ws, err := tools.NewWorkspace(workDir, host)
 	if err != nil {
 		return nil, fmt.Errorf("agent runner: workspace: %w", err)
 	}
@@ -2404,7 +2409,7 @@ func containsString(list []string, target string) bool {
 func (r *Runner) environment() *prompt.Environment {
 	r.envOnce.Do(func() {
 		if r.env == nil {
-			env := captureEnvironment(context.Background(), r.workDir)
+			env := captureEnvironmentWithHost(context.Background(), r.workDir, r.workspace.Host())
 			r.env = &env
 		}
 	})
@@ -2412,9 +2417,16 @@ func (r *Runner) environment() *prompt.Environment {
 }
 
 func isGitRepo(dir string) bool {
+	return isGitRepoWithHost(dir, tools.LocalHost{})
+}
+
+func isGitRepoWithHost(dir string, host tools.Host) bool {
+	if host == nil {
+		host = tools.LocalHost{}
+	}
 	dir = strings.TrimSpace(dir)
 	for dir != "" {
-		if _, err := os.Stat(filepath.Join(dir, ".git")); err == nil {
+		if _, err := host.Stat(filepath.Join(dir, ".git")); err == nil {
 			return true
 		}
 		parent := filepath.Dir(dir)
