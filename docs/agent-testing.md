@@ -118,8 +118,36 @@ Bubble Tea. Instead, run a paired workflow:
    index under `~/.sagittarius/tmp/<slug>/snapshots/<sessionId>.jsonl`, and any
    `settings.json` changes.
 
-No code automation is required — the headless flags above cover everything an
+No code automation is required: the headless flags above cover everything an
 agent needs to drive and verify on its own.
+
+## In-process session testing (`internal/engine`)
+
+Every CLI entry point (`-p`, `--slash`, interactive TUI, and Google Chat) constructs
+its session through `engine.OpenSession(ctx, engine.Options)`. No package below
+`cmd/sagittarius` calls `os.Getwd`: callers pass an explicit, absolute `Root`
+directory, a `SessionID` (generated with `engine.NewSessionID()` in multi-session
+hosts), and an optional `tools.Host` (defaulting to `tools.LocalHost`).
+
+Go tests can open two or more independent repository sessions inside a single
+process without changing the process working directory:
+
+```go
+sess, err := engine.OpenSession(ctx, engine.Options{
+    Root:         repoDir,
+    SessionID:    engine.NewSessionID(),
+    ApprovalMode: agent.ApprovalYolo,
+})
+if err != nil {
+    t.Fatal(err)
+}
+defer sess.Close()
+```
+
+See `internal/engine/isolation_test.go` for a reference test that drives
+concurrent sessions under `-race` and checks checkpoints, debug dumps,
+`MEMORY.md`, spill files, snapshots, session JSONLs, and LSP working directories
+for isolation.
 
 ## Running the E2E harness
 
@@ -140,7 +168,7 @@ scripts/smoke-e2e.sh --mock  # mock
 
 Live mode discovers configured providers (Gemini, OpenAI, OpenAI Responses) via
 the same credential resolution the binary uses, and **skips** providers without
-a usable key — it fails only when the script finds zero keys. Control cost by
+a usable key: it fails only when the script finds zero keys. Control cost by
 overriding the per-provider model:
 
 ```bash
