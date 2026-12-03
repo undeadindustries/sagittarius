@@ -428,6 +428,8 @@ func (s *Server) registerHandlers(conn *jsonrpc.Conn) {
 	conn.Handle(protocol.MethodSettingsGet, s.handleSettingsGet)
 	conn.Handle(protocol.MethodSettingsSet, s.handleSettingsSet)
 	conn.Handle(protocol.MethodSettingsClear, s.handleSettingsClear)
+
+	s.registerOverlayHandlers(conn)
 }
 
 func (s *Server) handleInitialize(ctx context.Context, raw json.RawMessage) (any, error) {

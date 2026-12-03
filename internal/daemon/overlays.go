@@ -1,0 +1,1174 @@
+package daemon
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/undeadindustries/sagittarius/internal/config"
+	"github.com/undeadindustries/sagittarius/internal/ui/mcpdialog"
+	"github.com/undeadindustries/sagittarius/internal/ui/modesdialog"
+	"github.com/undeadindustries/sagittarius/pkg/protocol"
+	"github.com/undeadindustries/sagittarius/pkg/protocol/jsonrpc"
+)
+
+func (s *Server) registerOverlayHandlers(conn *jsonrpc.Conn) {
+	conn.Handle(protocol.MethodSessionYolo, s.handleSessionYolo)
+	conn.Handle(protocol.MethodShellInput, s.handleShellInput)
+	conn.Handle(protocol.MethodSubagentCancel, s.handleSubagentCancel)
+
+	conn.Handle(protocol.MethodProvidersList, s.handleProvidersList)
+	conn.Handle(protocol.MethodProvidersSwitch, s.handleProvidersSwitch)
+	conn.Handle(protocol.MethodProvidersSaveCustom, s.handleProvidersSaveCustom)
+	conn.Handle(protocol.MethodProvidersRemoveCustom, s.handleProvidersRemoveCustom)
+	conn.Handle(protocol.MethodProvidersSecret, s.handleProvidersSecret)
+	conn.Handle(protocol.MethodProvidersSetting, s.handleProvidersSetting)
+	conn.Handle(protocol.MethodProvidersDiscover, s.handleProvidersDiscover)
+	conn.Handle(protocol.MethodProvidersCurate, s.handleProvidersCurate)
+	conn.Handle(protocol.MethodProvidersTest, s.handleProvidersTest)
+
+	conn.Handle(protocol.MethodOnboardingPrepare, s.handleOnboardingPrepare)
+	conn.Handle(protocol.MethodOnboardingComplete, s.handleOnboardingComplete)
+
+	conn.Handle(protocol.MethodModelsList, s.handleModelsList)
+	conn.Handle(protocol.MethodModelsSelect, s.handleModelsSelect)
+	conn.Handle(protocol.MethodModelsSetting, s.handleModelsSetting)
+	conn.Handle(protocol.MethodReasoningCycle, s.handleReasoningCycle)
+
+	conn.Handle(protocol.MethodModesGet, s.handleModesGet)
+	conn.Handle(protocol.MethodModesSet, s.handleModesSet)
+
+	conn.Handle(protocol.MethodMCPList, s.handleMCPList)
+	conn.Handle(protocol.MethodMCPSave, s.handleMCPSave)
+	conn.Handle(protocol.MethodMCPRemove, s.handleMCPRemove)
+	conn.Handle(protocol.MethodMCPToggle, s.handleMCPToggle)
+	conn.Handle(protocol.MethodMCPReload, s.handleMCPReload)
+
+	conn.Handle(protocol.MethodToolsList, s.handleToolsList)
+	conn.Handle(protocol.MethodToolsToggle, s.handleToolsToggle)
+	conn.Handle(protocol.MethodToolsReload, s.handleToolsReload)
+
+	conn.Handle(protocol.MethodPromptsList, s.handlePromptsList)
+	conn.Handle(protocol.MethodPromptsGet, s.handlePromptsGet)
+	conn.Handle(protocol.MethodPromptsSelect, s.handlePromptsSelect)
+	conn.Handle(protocol.MethodPromptsSave, s.handlePromptsSave)
+	conn.Handle(protocol.MethodPromptsDelete, s.handlePromptsDelete)
+
+	conn.Handle(protocol.MethodBgProcList, s.handleBgProcList)
+	conn.Handle(protocol.MethodBgProcOutput, s.handleBgProcOutput)
+	conn.Handle(protocol.MethodBgProcKill, s.handleBgProcKill)
+}
+
+func (ms *managedSession) statusSnapshot() protocol.StatusSnapshot {
+	st := ms.app.Status()
+	return protocol.StatusSnapshot{
+		Mode:   st.Mode,
+		Left:   st.Left,
+		Right:  st.Right,
+		Detail: st.Detail,
+	}
+}
+
+func (ms *managedSession) emitCurrentStatus() protocol.StatusSnapshot {
+	snap := ms.statusSnapshot()
+	cp := snap
+	ms.emit(protocol.Event{
+		Type:   protocol.EventStatus,
+		Status: &cp,
+	})
+	return snap
+}
+
+// withIdleOp serializes App-level dialog mutations against turn starts and
+// settings rebuilds, rejecting mutations that swap the runner while a turn is
+// in progress and recording the updated settings versions afterwards.
+func (ms *managedSession) withIdleOp(fn func() error) error {
+	ms.opMu.Lock()
+	defer ms.opMu.Unlock()
+
+	if ms.HasActiveTurn() {
+		return &jsonrpc.RPCError{
+			Code:    protocol.ErrCodeTurnInProgress,
+			Message: "cannot modify session configuration while a turn is in progress",
+		}
+	}
+	if err := fn(); err != nil {
+		return err
+	}
+	if ms.eng.Docs != nil {
+		ms.builtGlobalVer = ms.eng.Docs.GlobalVersion()
+		ms.builtProjectVer = ms.eng.Docs.ProjectVersion()
+	}
+	ms.emitCurrentStatus()
+	return nil
+}
+
+func resolveEffectiveScope(raw string, projectAvailable bool) (config.SettingScope, error) {
+	if strings.TrimSpace(raw) == "" {
+		if projectAvailable {
+			return config.ScopeProject, nil
+		}
+		return config.ScopeGlobal, nil
+	}
+	scope, err := parseSettingScope(raw)
+	if err != nil {
+		return config.ScopeGlobal, err
+	}
+	if scope == config.ScopeProject && !projectAvailable {
+		return config.ScopeGlobal, &jsonrpc.RPCError{
+			Code:    protocol.ErrCodeWorkspaceReq,
+			Message: config.ErrNoProjectScope.Error(),
+		}
+	}
+	return scope, nil
+}
+
+func (s *Server) handleSessionYolo(_ context.Context, raw json.RawMessage) (any, error) {
+	var in protocol.SessionIDParams
+	if err := json.Unmarshal(raw, &in); err != nil {
+		return nil, &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: err.Error()}
+	}
+	ms, err := s.lookupSession(in.SessionID)
+	if err != nil {
+		return nil, err
+	}
+	ms.opMu.Lock()
+	mode, yolo, err := ms.app.ToggleYolo()
+	var st protocol.StatusSnapshot
+	if err == nil {
+		st = ms.emitCurrentStatus()
+	}
+	ms.opMu.Unlock()
+	if err != nil {
+		return nil, err
+	}
+	return protocol.SessionYoloResult{Mode: mode, Yolo: yolo, Status: st}, nil
+}
+
+func (s *Server) handleShellInput(_ context.Context, raw json.RawMessage) (any, error) {
+	var in protocol.ShellInputParams
+	if err := json.Unmarshal(raw, &in); err != nil {
+		return nil, &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: err.Error()}
+	}
+	if strings.TrimSpace(in.ToolCallID) == "" {
+		return nil, &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: "toolCallId is required"}
+	}
+	ms, err := s.lookupSession(in.SessionID)
+	if err != nil {
+		return nil, err
+	}
+	if in.Focus != nil {
+		ms.app.SetShellFocus(in.ToolCallID, *in.Focus)
+	}
+	if in.Data != "" {
+		if err := ms.app.WriteShellInput(in.ToolCallID, []byte(in.Data)); err != nil {
+			return nil, err
+		}
+	}
+	return protocol.OKResult{OK: true}, nil
+}
+
+func (s *Server) handleSubagentCancel(_ context.Context, raw json.RawMessage) (any, error) {
+	var in protocol.SubagentCancelParams
+	if err := json.Unmarshal(raw, &in); err != nil {
+		return nil, &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: err.Error()}
+	}
+	ms, err := s.lookupSession(in.SessionID)
+	if err != nil {
+		return nil, err
+	}
+	ok := ms.app.CancelSubagent(strings.TrimSpace(in.ToolCallID))
+	return protocol.OKResult{OK: ok}, nil
+}
+
+func (s *Server) handleProvidersList(_ context.Context, raw json.RawMessage) (any, error) {
+	var in protocol.SessionIDParams
+	if err := json.Unmarshal(raw, &in); err != nil {
+		return nil, &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: err.Error()}
+	}
+	ms, err := s.lookupSession(in.SessionID)
+	if err != nil {
+		return nil, err
+	}
+
+	ms.opMu.Lock()
+	defer ms.opMu.Unlock()
+
+	deps := ms.app.ProviderDialogDeps()
+	projAvail := deps.ProjectAvailable()
+	entries := deps.ListProviders()
+	items := make([]protocol.ProviderItem, 0, len(entries))
+	for _, e := range entries {
+		var projSettings map[string]string
+		if projAvail {
+			projSettings = deps.ProviderSettings(e.ID, config.ScopeProject)
+		}
+		items = append(items, protocol.ProviderItem{
+			ID:                   e.ID,
+			DisplayID:            e.DisplayID,
+			DisplayName:          e.DisplayName,
+			WireFormat:           string(e.WireFormat),
+			IsCustom:             e.IsCustom,
+			IsActive:             e.IsActive,
+			Model:                e.Model,
+			CurrentModel:         deps.CurrentModel(e.ID),
+			ValidSettingKeys:     deps.ValidSettingKeys(e.ID),
+			EffectiveSettings:    deps.EffectiveProviderSettings(e.ID),
+			GlobalSettings:       deps.ProviderSettings(e.ID, config.ScopeGlobal),
+			ProjectSettings:      projSettings,
+			ActiveModels:         deps.ActiveModels(e.ID),
+			SystemPromptPresetID: deps.SystemPromptPresetID(e.ID),
+		})
+	}
+
+	presets := make([]protocol.ProviderPresetItem, 0, len(config.ProviderPresets))
+	for _, p := range config.ProviderPresets {
+		presets = append(presets, protocol.ProviderPresetItem{
+			ID:                  p.ID,
+			DisplayName:         p.DisplayName,
+			BaseURL:             p.BaseURL,
+			APIKeyEnvVar:        p.APIKeyEnvVar,
+			WireFormat:          string(p.WireFormat),
+			DefaultModel:        p.DefaultModel,
+			DefaultContextLimit: p.DefaultContextLimit,
+			Note:                p.Note,
+		})
+	}
+
+	return protocol.ProvidersListResult{
+		ActiveProviderID: deps.ActiveProviderID(),
+		ProjectAvailable: projAvail,
+		Providers:        items,
+		Presets:          presets,
+	}, nil
+}
+
+func (s *Server) handleProvidersSwitch(ctx context.Context, raw json.RawMessage) (any, error) {
+	var in protocol.ProvidersSwitchParams
+	if err := json.Unmarshal(raw, &in); err != nil {
+		return nil, &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: err.Error()}
+	}
+	ms, err := s.lookupSession(in.SessionID)
+	if err != nil {
+		return nil, err
+	}
+	deps := ms.app.ProviderDialogDeps()
+	scope, err := resolveEffectiveScope(in.Scope, deps.ProjectAvailable())
+	if err != nil {
+		return nil, err
+	}
+	if err := ms.withIdleOp(func() error {
+		return deps.SwitchProvider(ctx, in.ProviderID, scope)
+	}); err != nil {
+		return nil, err
+	}
+	return ms.statusSnapshot(), nil
+}
+
+func (s *Server) handleProvidersSaveCustom(ctx context.Context, raw json.RawMessage) (any, error) {
+	var in protocol.ProvidersSaveCustomParams
+	if err := json.Unmarshal(raw, &in); err != nil {
+		return nil, &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: err.Error()}
+	}
+	ms, err := s.lookupSession(in.SessionID)
+	if err != nil {
+		return nil, err
+	}
+	deps := ms.app.ProviderDialogDeps()
+	id := strings.TrimSpace(in.ProviderID)
+
+	if err := ms.withIdleOp(func() error {
+		if in.IsNew {
+			if id == "" {
+				id = deps.GenerateProviderID(in.BaseURL)
+			}
+			wf := config.WireFormat(strings.TrimSpace(in.WireFormat))
+			if wf == "" {
+				wf = config.WireFormatOpenAIChat
+			}
+			var ctxLimPtr *int
+			if in.DefaultContextLimit > 0 {
+				lim := in.DefaultContextLimit
+				ctxLimPtr = &lim
+			}
+			def := config.CustomProviderDefinition{
+				DisplayName:         strings.TrimSpace(in.DisplayName),
+				BaseURL:             strings.TrimSpace(in.BaseURL),
+				APIKeyEnvVar:        strings.TrimSpace(in.APIKeyEnvVar),
+				WireFormat:          wf,
+				DefaultModel:        strings.TrimSpace(in.DefaultModel),
+				DefaultContextLimit: ctxLimPtr,
+			}
+			return deps.AddCustomProvider(ctx, id, def, in.APIKey)
+		}
+		if id == "" {
+			return &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: "providerId is required"}
+		}
+		updates := [][2]string{
+			{"displayName", in.DisplayName},
+			{"baseUrl", in.BaseURL},
+			{"apiKeyEnvVar", in.APIKeyEnvVar},
+			{"wireFormat", in.WireFormat},
+			{"defaultModel", in.DefaultModel},
+		}
+		for _, kv := range updates {
+			if strings.TrimSpace(kv[1]) == "" {
+				continue
+			}
+			if uErr := deps.UpdateCustomDefinition(ctx, id, kv[0], kv[1]); uErr != nil {
+				return uErr
+			}
+		}
+		if strings.TrimSpace(in.APIKey) != "" {
+			if kErr := deps.SetAPIKey(ctx, id, in.APIKey); kErr != nil {
+				return kErr
+			}
+		}
+		return nil
+	}); err != nil {
+		return nil, err
+	}
+	return protocol.ProvidersSaveCustomResult{ProviderID: id}, nil
+}
+
+func (s *Server) handleProvidersRemoveCustom(ctx context.Context, raw json.RawMessage) (any, error) {
+	var in protocol.ProvidersRemoveCustomParams
+	if err := json.Unmarshal(raw, &in); err != nil {
+		return nil, &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: err.Error()}
+	}
+	ms, err := s.lookupSession(in.SessionID)
+	if err != nil {
+		return nil, err
+	}
+	if err := ms.withIdleOp(func() error {
+		return ms.app.ProviderDialogDeps().RemoveCustomProvider(ctx, in.ProviderID)
+	}); err != nil {
+		return nil, err
+	}
+	return protocol.OKResult{OK: true}, nil
+}
+
+func (s *Server) handleProvidersSecret(ctx context.Context, raw json.RawMessage) (any, error) {
+	var in protocol.ProvidersSecretParams
+	if err := json.Unmarshal(raw, &in); err != nil {
+		return nil, &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: err.Error()}
+	}
+	ms, err := s.lookupSession(in.SessionID)
+	if err != nil {
+		return nil, err
+	}
+	deps := ms.app.ProviderDialogDeps()
+	var info string
+	if err := ms.withIdleOp(func() error {
+		switch strings.ToLower(strings.TrimSpace(in.Kind)) {
+		case "", "apikey", "api_key":
+			return deps.SetAPIKey(ctx, in.ProviderID, in.Value)
+		case "serviceaccount", "service_account":
+			if in.Clear {
+				return deps.ClearServiceAccountKey(ctx, in.ProviderID)
+			}
+			var sErr error
+			info, sErr = deps.SetServiceAccountKey(ctx, in.ProviderID, in.Value)
+			return sErr
+		default:
+			return &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: fmt.Sprintf("unknown secret kind %q", in.Kind)}
+		}
+	}); err != nil {
+		return nil, err
+	}
+	return protocol.OKResult{OK: true, Info: info}, nil
+}
+
+func (s *Server) handleProvidersSetting(ctx context.Context, raw json.RawMessage) (any, error) {
+	var in protocol.ProvidersSettingParams
+	if err := json.Unmarshal(raw, &in); err != nil {
+		return nil, &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: err.Error()}
+	}
+	ms, err := s.lookupSession(in.SessionID)
+	if err != nil {
+		return nil, err
+	}
+	deps := ms.app.ProviderDialogDeps()
+	defaultScope := config.ScopeGlobal
+	if strings.TrimSpace(in.Scope) != "" {
+		var sErr error
+		defaultScope, sErr = resolveEffectiveScope(in.Scope, deps.ProjectAvailable())
+		if sErr != nil {
+			return nil, sErr
+		}
+	}
+	var info string
+	if err := ms.withIdleOp(func() error {
+		switch {
+		case in.ResetAll:
+			return deps.ResetSettings(ctx, in.ProviderID, defaultScope)
+		case strings.TrimSpace(in.SystemPromptPreset) != "":
+			var pErr error
+			info, pErr = deps.ApplySystemPromptPreset(ctx, in.ProviderID, in.SystemPromptPreset, defaultScope)
+			return pErr
+		case in.Clear:
+			return deps.ClearSetting(ctx, in.ProviderID, in.Key, defaultScope)
+		case in.Key == "model":
+			return deps.SetModel(ctx, in.ProviderID, in.Value, defaultScope)
+		default:
+			return deps.ApplySetting(ctx, in.ProviderID, in.Key, in.Value, defaultScope)
+		}
+	}); err != nil {
+		return nil, err
+	}
+	return protocol.OKResult{OK: true, Info: info}, nil
+}
+
+func (s *Server) handleProvidersDiscover(ctx context.Context, raw json.RawMessage) (any, error) {
+	var in protocol.ProvidersIDParams
+	if err := json.Unmarshal(raw, &in); err != nil {
+		return nil, &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: err.Error()}
+	}
+	ms, err := s.lookupSession(in.SessionID)
+	if err != nil {
+		return nil, err
+	}
+	deps := ms.app.ProviderDialogDeps()
+	models, err := deps.DiscoverModels(ctx, in.ProviderID)
+	if err != nil {
+		return nil, err
+	}
+	ms.opMu.Lock()
+	active := deps.ActiveModels(in.ProviderID)
+	cur := deps.CurrentModel(in.ProviderID)
+	ms.opMu.Unlock()
+	return protocol.ProvidersDiscoverResult{
+		Models:       models,
+		ActiveModels: active,
+		CurrentModel: cur,
+	}, nil
+}
+
+func (s *Server) handleProvidersCurate(ctx context.Context, raw json.RawMessage) (any, error) {
+	var in protocol.ProvidersCurateParams
+	if err := json.Unmarshal(raw, &in); err != nil {
+		return nil, &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: err.Error()}
+	}
+	ms, err := s.lookupSession(in.SessionID)
+	if err != nil {
+		return nil, err
+	}
+	deps := ms.app.ProviderDialogDeps()
+	scope := config.ScopeGlobal
+	if strings.TrimSpace(in.Scope) != "" {
+		var sErr error
+		scope, sErr = resolveEffectiveScope(in.Scope, deps.ProjectAvailable())
+		if sErr != nil {
+			return nil, sErr
+		}
+	}
+	if err := ms.withIdleOp(func() error {
+		return deps.SetActiveModels(ctx, in.ProviderID, in.Models, scope)
+	}); err != nil {
+		return nil, err
+	}
+	return protocol.OKResult{OK: true}, nil
+}
+
+func (s *Server) handleProvidersTest(ctx context.Context, raw json.RawMessage) (any, error) {
+	var in protocol.ProvidersIDParams
+	if err := json.Unmarshal(raw, &in); err != nil {
+		return nil, &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: err.Error()}
+	}
+	ms, err := s.lookupSession(in.SessionID)
+	if err != nil {
+		return nil, err
+	}
+	summary, err := ms.app.ProviderDialogDeps().TestConnection(ctx, in.ProviderID)
+	if err != nil {
+		return nil, err
+	}
+	return protocol.ProvidersTestResult{Summary: summary}, nil
+}
+
+func (s *Server) handleOnboardingPrepare(ctx context.Context, raw json.RawMessage) (any, error) {
+	var in protocol.OnboardingPrepareParams
+	if err := json.Unmarshal(raw, &in); err != nil {
+		return nil, &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: err.Error()}
+	}
+	ms, err := s.lookupSession(in.SessionID)
+	if err != nil {
+		return nil, err
+	}
+	deps := ms.app.OnboardingDialogDeps()
+	var providerID string
+	if err := ms.withIdleOp(func() error {
+		var pErr error
+		switch strings.ToLower(strings.TrimSpace(in.Kind)) {
+		case "gemini", "gemini-apikey":
+			providerID, pErr = deps.PrepareGemini(ctx, in.APIKey)
+		case "vertex", "gemini-vertex":
+			providerID, pErr = deps.PrepareVertex(ctx, in.ServiceAccountJSON, in.Project)
+		case "preset":
+			providerID, pErr = deps.PreparePreset(ctx, in.PresetID, in.APIKey)
+		case "custom":
+			providerID, pErr = deps.PrepareCustom(ctx, in.BaseURL, in.APIKey)
+		default:
+			return &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: fmt.Sprintf("unknown onboarding kind %q", in.Kind)}
+		}
+		return pErr
+	}); err != nil {
+		return nil, err
+	}
+	return protocol.OnboardingPrepareResult{ProviderID: providerID}, nil
+}
+
+func (s *Server) handleOnboardingComplete(ctx context.Context, raw json.RawMessage) (any, error) {
+	var in protocol.OnboardingCompleteParams
+	if err := json.Unmarshal(raw, &in); err != nil {
+		return nil, &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: err.Error()}
+	}
+	ms, err := s.lookupSession(in.SessionID)
+	if err != nil {
+		return nil, err
+	}
+	if err := ms.withIdleOp(func() error {
+		return ms.app.OnboardingDialogDeps().CompleteSetup(ctx, in.ProviderID, in.Model)
+	}); err != nil {
+		return nil, err
+	}
+	return ms.Handle(), nil
+}
+
+func (s *Server) handleModelsList(_ context.Context, raw json.RawMessage) (any, error) {
+	var in protocol.SessionIDParams
+	if err := json.Unmarshal(raw, &in); err != nil {
+		return nil, &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: err.Error()}
+	}
+	ms, err := s.lookupSession(in.SessionID)
+	if err != nil {
+		return nil, err
+	}
+	ms.opMu.Lock()
+	defer ms.opMu.Unlock()
+
+	pickDeps := ms.app.ModelPickDialogDeps()
+	cfgDeps := ms.app.ModelsDialogDeps()
+	projAvail := pickDeps.ProjectAvailable()
+	entries := pickDeps.AllActiveModels()
+
+	items := make([]protocol.ActiveModelItem, 0, len(entries))
+	for _, e := range entries {
+		var projSettings map[string]string
+		if projAvail {
+			projSettings = cfgDeps.GetModelSettings(e.ProviderID, e.Model, config.ScopeProject)
+		}
+		efforts, defEffort, known := cfgDeps.ReasoningOptions(e.ProviderID, e.Model)
+		items = append(items, protocol.ActiveModelItem{
+			ProviderID:       e.ProviderID,
+			DisplayID:        e.DisplayID,
+			DisplayName:      e.DisplayName,
+			Model:            e.Model,
+			SwitchWarning:    pickDeps.ModelSwitchWarning(e.ProviderID, e.Model),
+			GlobalSettings:   cfgDeps.GetModelSettings(e.ProviderID, e.Model, config.ScopeGlobal),
+			ProjectSettings:  projSettings,
+			CapabilityHint:   cfgDeps.ReasoningCapabilityHint(e.ProviderID, e.Model),
+			ReasoningEfforts: efforts,
+			DefaultEffort:    defEffort,
+			ReasoningKnown:   known,
+		})
+	}
+	return protocol.ModelsListResult{
+		CurrentProviderID: pickDeps.CurrentProviderID(),
+		CurrentModel:      pickDeps.CurrentModel(),
+		ProjectAvailable:  projAvail,
+		Models:            items,
+	}, nil
+}
+
+func (s *Server) handleModelsSelect(ctx context.Context, raw json.RawMessage) (any, error) {
+	var in protocol.ModelsSelectParams
+	if err := json.Unmarshal(raw, &in); err != nil {
+		return nil, &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: err.Error()}
+	}
+	ms, err := s.lookupSession(in.SessionID)
+	if err != nil {
+		return nil, err
+	}
+	deps := ms.app.ModelPickDialogDeps()
+	scope, err := resolveEffectiveScope(in.Scope, deps.ProjectAvailable())
+	if err != nil {
+		return nil, err
+	}
+	var notice string
+	if err := ms.withIdleOp(func() error {
+		if sErr := deps.SelectCurrentModel(ctx, in.ProviderID, in.Model, scope); sErr != nil {
+			return sErr
+		}
+		notice = deps.ContextFitNotice()
+		return nil
+	}); err != nil {
+		return nil, err
+	}
+	return protocol.ModelsSelectResult{Notice: notice, Session: ms.Handle()}, nil
+}
+
+func (s *Server) handleModelsSetting(ctx context.Context, raw json.RawMessage) (any, error) {
+	var in protocol.ModelsSettingParams
+	if err := json.Unmarshal(raw, &in); err != nil {
+		return nil, &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: err.Error()}
+	}
+	ms, err := s.lookupSession(in.SessionID)
+	if err != nil {
+		return nil, err
+	}
+	deps := ms.app.ModelsDialogDeps()
+	scope := config.ScopeGlobal
+	if strings.TrimSpace(in.Scope) != "" {
+		var sErr error
+		scope, sErr = resolveEffectiveScope(in.Scope, deps.ProjectAvailable())
+		if sErr != nil {
+			return nil, sErr
+		}
+	}
+	if err := ms.withIdleOp(func() error {
+		if in.Clear {
+			return deps.ClearModelSetting(ctx, in.ProviderID, in.Model, in.Key, scope)
+		}
+		return deps.SetModelSetting(ctx, in.ProviderID, in.Model, in.Key, in.Value, scope)
+	}); err != nil {
+		return nil, err
+	}
+	return protocol.OKResult{OK: true}, nil
+}
+
+func (s *Server) handleReasoningCycle(_ context.Context, raw json.RawMessage) (any, error) {
+	var in protocol.SessionIDParams
+	if err := json.Unmarshal(raw, &in); err != nil {
+		return nil, &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: err.Error()}
+	}
+	ms, err := s.lookupSession(in.SessionID)
+	if err != nil {
+		return nil, err
+	}
+	var level, desc string
+	if err := ms.withIdleOp(func() error {
+		var cErr error
+		level, desc, cErr = ms.app.CycleReasoningEffort()
+		return cErr
+	}); err != nil {
+		return nil, err
+	}
+	return protocol.ReasoningCycleResult{
+		Level:       level,
+		Description: desc,
+		Status:      ms.statusSnapshot(),
+	}, nil
+}
+
+func (s *Server) handleModesGet(_ context.Context, raw json.RawMessage) (any, error) {
+	var in protocol.SessionIDParams
+	if err := json.Unmarshal(raw, &in); err != nil {
+		return nil, &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: err.Error()}
+	}
+	ms, err := s.lookupSession(in.SessionID)
+	if err != nil {
+		return nil, err
+	}
+	ms.opMu.Lock()
+	defer ms.opMu.Unlock()
+
+	mDeps := ms.app.ModesDialogDeps()
+	subDeps := ms.app.SubagentsDialogDeps()
+
+	var header string
+	if hp, ok := subDeps.(modesdialog.HeaderProvider); ok {
+		header = hp.Header()
+	}
+	modeItems := make([]protocol.ModeRouteItem, 0, 4)
+	for _, m := range mDeps.ListModes() {
+		modeItems = append(modeItems, protocol.ModeRouteItem{
+			Slot:     m.Mode,
+			Provider: m.Provider,
+			Model:    m.Model,
+		})
+	}
+	subItems := make([]protocol.ModeRouteItem, 0, 4)
+	for _, m := range subDeps.ListModes() {
+		subItems = append(subItems, protocol.ModeRouteItem{
+			Slot:     m.Mode,
+			Provider: m.Provider,
+			Model:    m.Model,
+		})
+	}
+	choices := mDeps.AllActiveModels()
+	activeChoices := make([]protocol.ModeModelChoice, 0, len(choices))
+	for _, c := range choices {
+		activeChoices = append(activeChoices, protocol.ModeModelChoice{
+			ProviderID: c.ProviderID,
+			DisplayID:  c.DisplayID,
+			Model:      c.Model,
+			IsClear:    c.IsClear,
+		})
+	}
+	return protocol.ModesGetResult{
+		ProjectAvailable: mDeps.ProjectAvailable(),
+		SubagentsHeader:  header,
+		Modes:            modeItems,
+		Subagents:        subItems,
+		ActiveModels:     activeChoices,
+	}, nil
+}
+
+func (s *Server) handleModesSet(ctx context.Context, raw json.RawMessage) (any, error) {
+	var in protocol.ModesSetParams
+	if err := json.Unmarshal(raw, &in); err != nil {
+		return nil, &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: err.Error()}
+	}
+	ms, err := s.lookupSession(in.SessionID)
+	if err != nil {
+		return nil, err
+	}
+	deps := ms.app.ModesDialogDeps()
+	if strings.EqualFold(strings.TrimSpace(in.Target), "subagents") {
+		deps = ms.app.SubagentsDialogDeps()
+	}
+	scope, err := resolveEffectiveScope(in.Scope, deps.ProjectAvailable())
+	if err != nil {
+		return nil, err
+	}
+	var info string
+	if err := ms.withIdleOp(func() error {
+		switch {
+		case in.ResetAll:
+			r, ok := deps.(modesdialog.Resetter)
+			if !ok {
+				return &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: "resetAll is only supported for subagents"}
+			}
+			var rErr error
+			info, rErr = r.ResetAllOverrides(ctx, scope)
+			return rErr
+		case in.Clear:
+			return deps.ClearModeOverride(ctx, in.Slot, scope)
+		default:
+			return deps.SetModeOverride(ctx, in.Slot, in.ProviderID, in.Model, scope)
+		}
+	}); err != nil {
+		return nil, err
+	}
+	return protocol.OKResult{OK: true, Info: info}, nil
+}
+
+func (s *Server) handleMCPList(_ context.Context, raw json.RawMessage) (any, error) {
+	var in protocol.SessionIDParams
+	if err := json.Unmarshal(raw, &in); err != nil {
+		return nil, &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: err.Error()}
+	}
+	ms, err := s.lookupSession(in.SessionID)
+	if err != nil {
+		return nil, err
+	}
+	ms.opMu.Lock()
+	defer ms.opMu.Unlock()
+
+	deps := ms.app.MCPDialogDeps()
+	entries := deps.ListServers()
+	items := make([]protocol.MCPServerItem, 0, len(entries))
+	for _, e := range entries {
+		var formPtr *protocol.MCPServerForm
+		if e.Editable {
+			if f, ok := deps.GetServer(e.Name); ok {
+				formPtr = &protocol.MCPServerForm{
+					Name:        f.Name,
+					Transport:   f.Transport,
+					Command:     f.Command,
+					Args:        f.Args,
+					URL:         f.URL,
+					Env:         f.Env,
+					Headers:     f.Headers,
+					Timeout:     f.Timeout,
+					Description: f.Description,
+					Trust:       f.Trust,
+					Disabled:    f.Disabled,
+				}
+			}
+		}
+		items = append(items, protocol.MCPServerItem{
+			Name:      e.Name,
+			Transport: e.Transport,
+			Detail:    e.Detail,
+			Status:    e.Status,
+			ToolCount: e.ToolCount,
+			Disabled:  e.Disabled,
+			Editable:  e.Editable,
+			Source:    e.Source,
+			Scope:     e.Scope.String(),
+			Form:      formPtr,
+		})
+	}
+	return protocol.MCPListResult{
+		ProjectAvailable: deps.ProjectAvailable(),
+		Servers:          items,
+	}, nil
+}
+
+func (s *Server) handleMCPSave(ctx context.Context, raw json.RawMessage) (any, error) {
+	var in protocol.MCPSaveParams
+	if err := json.Unmarshal(raw, &in); err != nil {
+		return nil, &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: err.Error()}
+	}
+	ms, err := s.lookupSession(in.SessionID)
+	if err != nil {
+		return nil, err
+	}
+	deps := ms.app.MCPDialogDeps()
+	scope, err := resolveEffectiveScope(in.Scope, deps.ProjectAvailable())
+	if err != nil {
+		return nil, err
+	}
+	form := mcpdialog.ServerForm{
+		Name:        in.Form.Name,
+		Transport:   in.Form.Transport,
+		Command:     in.Form.Command,
+		Args:        in.Form.Args,
+		URL:         in.Form.URL,
+		Env:         in.Form.Env,
+		Headers:     in.Form.Headers,
+		Bearer:      in.Form.Bearer,
+		Timeout:     in.Form.Timeout,
+		Description: in.Form.Description,
+		Trust:       in.Form.Trust,
+		Disabled:    in.Form.Disabled,
+	}
+	if err := ms.withIdleOp(func() error {
+		return deps.SaveServer(ctx, in.OriginalName, form, scope)
+	}); err != nil {
+		return nil, err
+	}
+	return protocol.OKResult{OK: true}, nil
+}
+
+func (s *Server) handleMCPRemove(ctx context.Context, raw json.RawMessage) (any, error) {
+	var in protocol.MCPNameParams
+	if err := json.Unmarshal(raw, &in); err != nil {
+		return nil, &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: err.Error()}
+	}
+	ms, err := s.lookupSession(in.SessionID)
+	if err != nil {
+		return nil, err
+	}
+	if err := ms.withIdleOp(func() error {
+		return ms.app.MCPDialogDeps().RemoveServer(ctx, in.Name)
+	}); err != nil {
+		return nil, err
+	}
+	return protocol.OKResult{OK: true}, nil
+}
+
+func (s *Server) handleMCPToggle(ctx context.Context, raw json.RawMessage) (any, error) {
+	var in protocol.MCPToggleParams
+	if err := json.Unmarshal(raw, &in); err != nil {
+		return nil, &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: err.Error()}
+	}
+	ms, err := s.lookupSession(in.SessionID)
+	if err != nil {
+		return nil, err
+	}
+	if err := ms.withIdleOp(func() error {
+		return ms.app.MCPDialogDeps().SetDisabled(ctx, in.Name, in.Disabled)
+	}); err != nil {
+		return nil, err
+	}
+	return protocol.OKResult{OK: true}, nil
+}
+
+func (s *Server) handleMCPReload(ctx context.Context, raw json.RawMessage) (any, error) {
+	var in protocol.SessionIDParams
+	if err := json.Unmarshal(raw, &in); err != nil {
+		return nil, &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: err.Error()}
+	}
+	ms, err := s.lookupSession(in.SessionID)
+	if err != nil {
+		return nil, err
+	}
+	var status string
+	if err := ms.withIdleOp(func() error {
+		var rErr error
+		status, rErr = ms.app.MCPDialogDeps().Reload(ctx)
+		return rErr
+	}); err != nil {
+		return nil, err
+	}
+	return protocol.OKResult{OK: true, Info: status}, nil
+}
+
+func (s *Server) handleToolsList(ctx context.Context, raw json.RawMessage) (any, error) {
+	var in protocol.SessionIDParams
+	if err := json.Unmarshal(raw, &in); err != nil {
+		return nil, &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: err.Error()}
+	}
+	ms, err := s.lookupSession(in.SessionID)
+	if err != nil {
+		return nil, err
+	}
+	ms.opMu.Lock()
+	defer ms.opMu.Unlock()
+
+	deps := ms.app.ToolsDialogDeps()
+	builtins := deps.BuiltinTools()
+	bItems := make([]protocol.BuiltinToolItem, 0, len(builtins))
+	for _, b := range builtins {
+		bItems = append(bItems, protocol.BuiltinToolItem{
+			Name:        b.Name,
+			Description: b.Description,
+			Source:      b.Source,
+		})
+	}
+	groups := deps.ServerTools(ctx)
+	gItems := make([]protocol.MCPToolGroup, 0, len(groups))
+	for _, g := range groups {
+		tools := make([]protocol.MCPToolItem, 0, len(g.Tools))
+		for _, t := range g.Tools {
+			tools = append(tools, protocol.MCPToolItem{
+				Name:             t.Name,
+				WireName:         t.WireName,
+				Description:      t.Description,
+				Enabled:          t.Enabled,
+				ReadOnly:         t.ReadOnly,
+				ReadOnlyFromHint: t.ReadOnlyFromHint,
+			})
+		}
+		gItems = append(gItems, protocol.MCPToolGroup{
+			Server: g.Server,
+			Status: g.Status,
+			Err:    g.Err,
+			Scope:  g.Scope.String(),
+			Tools:  tools,
+		})
+	}
+	return protocol.ToolsListResult{Builtins: bItems, Servers: gItems}, nil
+}
+
+func (s *Server) handleToolsToggle(ctx context.Context, raw json.RawMessage) (any, error) {
+	var in protocol.ToolsToggleParams
+	if err := json.Unmarshal(raw, &in); err != nil {
+		return nil, &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: err.Error()}
+	}
+	ms, err := s.lookupSession(in.SessionID)
+	if err != nil {
+		return nil, err
+	}
+	deps := ms.app.ToolsDialogDeps()
+	if err := ms.withIdleOp(func() error {
+		if in.Enabled != nil {
+			if tErr := deps.SetToolEnabled(ctx, in.Server, in.Tool, *in.Enabled); tErr != nil {
+				return tErr
+			}
+		}
+		if in.ReadOnly != nil {
+			if rErr := deps.SetToolReadOnly(ctx, in.Server, in.Tool, *in.ReadOnly); rErr != nil {
+				return rErr
+			}
+		}
+		return nil
+	}); err != nil {
+		return nil, err
+	}
+	return protocol.OKResult{OK: true}, nil
+}
+
+func (s *Server) handleToolsReload(ctx context.Context, raw json.RawMessage) (any, error) {
+	var in protocol.SessionIDParams
+	if err := json.Unmarshal(raw, &in); err != nil {
+		return nil, &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: err.Error()}
+	}
+	ms, err := s.lookupSession(in.SessionID)
+	if err != nil {
+		return nil, err
+	}
+	if err := ms.withIdleOp(func() error {
+		return ms.app.ToolsDialogDeps().ReloadTools(ctx)
+	}); err != nil {
+		return nil, err
+	}
+	return protocol.OKResult{OK: true}, nil
+}
+
+func (s *Server) handlePromptsList(_ context.Context, raw json.RawMessage) (any, error) {
+	var in protocol.SessionIDParams
+	if err := json.Unmarshal(raw, &in); err != nil {
+		return nil, &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: err.Error()}
+	}
+	ms, err := s.lookupSession(in.SessionID)
+	if err != nil {
+		return nil, err
+	}
+	ms.opMu.Lock()
+	defer ms.opMu.Unlock()
+
+	deps := ms.app.SystemPromptDialogDeps()
+	custom, err := deps.ListCustomPrompts()
+	if err != nil {
+		return nil, err
+	}
+	if custom == nil {
+		custom = []string{}
+	}
+	sorted := config.SortedSystemPromptPresets()
+	presets := make([]protocol.SystemPromptPresetItem, 0, len(sorted))
+	for _, p := range sorted {
+		presets = append(presets, protocol.SystemPromptPresetItem{
+			ID:          p.ID,
+			Label:       p.Label,
+			Personality: p.Personality,
+			Variant:     p.Variant,
+		})
+	}
+	return protocol.PromptsListResult{
+		CurrentID:        deps.CurrentPresetID(),
+		ProjectAvailable: deps.ProjectAvailable(),
+		Presets:          presets,
+		CustomNames:      custom,
+	}, nil
+}
+
+func (s *Server) handlePromptsGet(_ context.Context, raw json.RawMessage) (any, error) {
+	var in protocol.PromptsGetParams
+	if err := json.Unmarshal(raw, &in); err != nil {
+		return nil, &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: err.Error()}
+	}
+	ms, err := s.lookupSession(in.SessionID)
+	if err != nil {
+		return nil, err
+	}
+	body, err := ms.app.SystemPromptDialogDeps().LoadCustomPrompt(in.Name)
+	if err != nil {
+		return nil, err
+	}
+	return protocol.PromptsGetResult{Name: in.Name, Body: body}, nil
+}
+
+func (s *Server) handlePromptsSelect(ctx context.Context, raw json.RawMessage) (any, error) {
+	var in protocol.PromptsSelectParams
+	if err := json.Unmarshal(raw, &in); err != nil {
+		return nil, &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: err.Error()}
+	}
+	ms, err := s.lookupSession(in.SessionID)
+	if err != nil {
+		return nil, err
+	}
+	deps := ms.app.SystemPromptDialogDeps()
+	scope, err := resolveEffectiveScope(in.Scope, deps.ProjectAvailable())
+	if err != nil {
+		return nil, err
+	}
+	var info string
+	if err := ms.withIdleOp(func() error {
+		var aErr error
+		info, aErr = deps.ApplyPreset(ctx, in.PresetID, scope)
+		return aErr
+	}); err != nil {
+		return nil, err
+	}
+	return protocol.PromptsSelectResult{Info: info, Status: ms.statusSnapshot()}, nil
+}
+
+func (s *Server) handlePromptsSave(ctx context.Context, raw json.RawMessage) (any, error) {
+	var in protocol.PromptsSaveParams
+	if err := json.Unmarshal(raw, &in); err != nil {
+		return nil, &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: err.Error()}
+	}
+	ms, err := s.lookupSession(in.SessionID)
+	if err != nil {
+		return nil, err
+	}
+	deps := ms.app.SystemPromptDialogDeps()
+	var info string
+	if err := ms.withIdleOp(func() error {
+		var pErr error
+		switch {
+		case strings.TrimSpace(in.RenameFrom) != "":
+			info, pErr = deps.RenameCustomPrompt(ctx, in.RenameFrom, in.Name)
+		case strings.TrimSpace(in.ImportPath) != "":
+			info, pErr = deps.ImportCustomPrompt(ctx, in.Name, in.ImportPath, in.Create)
+		default:
+			info, pErr = deps.SaveCustomPrompt(ctx, in.Name, in.Body, in.Create)
+		}
+		return pErr
+	}); err != nil {
+		return nil, err
+	}
+	return protocol.OKResult{OK: true, Info: info}, nil
+}
+
+func (s *Server) handlePromptsDelete(ctx context.Context, raw json.RawMessage) (any, error) {
+	var in protocol.PromptsDeleteParams
+	if err := json.Unmarshal(raw, &in); err != nil {
+		return nil, &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: err.Error()}
+	}
+	ms, err := s.lookupSession(in.SessionID)
+	if err != nil {
+		return nil, err
+	}
+	var info string
+	if err := ms.withIdleOp(func() error {
+		var dErr error
+		info, dErr = ms.app.SystemPromptDialogDeps().DeleteCustomPrompt(ctx, in.Name)
+		return dErr
+	}); err != nil {
+		return nil, err
+	}
+	return protocol.OKResult{OK: true, Info: info}, nil
+}
+
+func (s *Server) handleBgProcList(_ context.Context, raw json.RawMessage) (any, error) {
+	var in protocol.SessionIDParams
+	if err := json.Unmarshal(raw, &in); err != nil {
+		return nil, &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: err.Error()}
+	}
+	ms, err := s.lookupSession(in.SessionID)
+	if err != nil {
+		return nil, err
+	}
+	procs := ms.app.ListBackgroundProcesses()
+	items := make([]protocol.BgProcItem, 0, len(procs))
+	for _, p := range procs {
+		items = append(items, protocol.BgProcItem{
+			PID:       p.PID,
+			PGID:      p.PGID,
+			Command:   p.Command,
+			StartedAt: p.StartedAt.UTC().Format(time.RFC3339),
+			Status:    string(p.Status),
+			ExitCode:  p.ExitCode,
+			LogPath:   p.LogPath,
+		})
+	}
+	return protocol.BgProcListResult{Processes: items}, nil
+}
+
+func (s *Server) handleBgProcOutput(_ context.Context, raw json.RawMessage) (any, error) {
+	var in protocol.BgProcPIDParams
+	if err := json.Unmarshal(raw, &in); err != nil {
+		return nil, &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: err.Error()}
+	}
+	ms, err := s.lookupSession(in.SessionID)
+	if err != nil {
+		return nil, err
+	}
+	return protocol.BgProcOutputResult{
+		PID:    in.PID,
+		Output: ms.app.BackgroundProcessOutput(in.PID),
+	}, nil
+}
+
+func (s *Server) handleBgProcKill(_ context.Context, raw json.RawMessage) (any, error) {
+	var in protocol.BgProcPIDParams
+	if err := json.Unmarshal(raw, &in); err != nil {
+		return nil, &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: err.Error()}
+	}
+	ms, err := s.lookupSession(in.SessionID)
+	if err != nil {
+		return nil, err
+	}
+	if err := ms.app.KillBackgroundProcess(in.PID); err != nil {
+		return nil, err
+	}
+	return protocol.OKResult{OK: true}, nil
+}

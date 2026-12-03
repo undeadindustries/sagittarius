@@ -22,10 +22,19 @@ type onboardingDeps struct {
 	inner *providerDialogDeps
 }
 
-// settings is the global document: first-run setup writes it in place and
-// saves through loader, so it must never be the merged view.
-func (d *onboardingDeps) settings() *config.Settings { return d.inner.app.deps.Settings }
-func (d *onboardingDeps) loader() *config.Loader     { return d.inner.app.deps.Loader }
+// settings returns the current global snapshot for read-only inspection; all
+// mutations go through persistGlobal so Documents.Merged and shared stores stay
+// synchronized.
+func (d *onboardingDeps) settings() *config.Settings {
+	if d.inner.app.docs != nil && d.inner.app.docs.Global != nil {
+		return d.inner.app.docs.Global
+	}
+	return d.inner.app.deps.Settings
+}
+
+func (d *onboardingDeps) persistGlobal(fn func(*config.Settings) error) error {
+	return d.inner.app.persistGlobal(fn)
+}
 
 func (d *onboardingDeps) PrepareGemini(ctx context.Context, apiKey string) (string, error) {
 	apiKey = strings.TrimSpace(apiKey)
@@ -35,7 +44,9 @@ func (d *onboardingDeps) PrepareGemini(ctx context.Context, apiKey string) (stri
 	if err := credentials.SetProviderAPIKey(ctx, geminiProviderID, apiKey); err != nil {
 		return "", err
 	}
-	if err := provider.SaveActiveProvider(d.loader(), d.settings(), geminiProviderID); err != nil {
+	if err := d.persistGlobal(func(s *config.Settings) error {
+		return provider.SetActiveProvider(s, geminiProviderID)
+	}); err != nil {
 		return "", err
 	}
 	return geminiProviderID, nil
@@ -57,12 +68,14 @@ func (d *onboardingDeps) PrepareVertex(ctx context.Context, serviceAccountJSON, 
 			project = sa.ProjectID
 		}
 	}
-	if project != "" {
-		if err := provider.ApplyProviderSetting(d.settings(), id, "project", project); err != nil {
-			return "", err
+	if err := d.persistGlobal(func(s *config.Settings) error {
+		if project != "" {
+			if err := provider.ApplyProviderSetting(s, id, "project", project); err != nil {
+				return err
+			}
 		}
-	}
-	if err := provider.SaveActiveProvider(d.loader(), d.settings(), id); err != nil {
+		return provider.SetActiveProvider(s, id)
+	}); err != nil {
 		return "", err
 	}
 	return id, nil
@@ -73,17 +86,20 @@ func (d *onboardingDeps) PreparePreset(ctx context.Context, presetID, apiKey str
 	if apiKey == "" {
 		return "", fmt.Errorf("API key is required")
 	}
-	id, err := ensurePresetProvider(d.settings(), presetID)
-	if err != nil {
-		return "", err
-	}
-	if err := d.loader().Save(d.settings()); err != nil {
+	var id string
+	if err := d.persistGlobal(func(s *config.Settings) error {
+		var pErr error
+		id, pErr = ensurePresetProvider(s, presetID)
+		return pErr
+	}); err != nil {
 		return "", err
 	}
 	if err := credentials.SetProviderAPIKey(ctx, id, apiKey); err != nil {
 		return "", err
 	}
-	if err := provider.SaveActiveProvider(d.loader(), d.settings(), id); err != nil {
+	if err := d.persistGlobal(func(s *config.Settings) error {
+		return provider.SetActiveProvider(s, id)
+	}); err != nil {
 		return "", err
 	}
 	return id, nil
@@ -98,22 +114,24 @@ func (d *onboardingDeps) PrepareCustom(ctx context.Context, baseURL, apiKey stri
 	if apiKey == "" {
 		return "", fmt.Errorf("API key is required")
 	}
-	id := claimCustomProviderID(d.settings(), baseURL)
-	def := config.CustomProviderDefinition{
-		DisplayName: "Custom",
-		BaseURL:     baseURL,
-		WireFormat:  config.WireFormatOpenAIChat,
-	}
-	if err := provider.AddCustomProvider(d.settings(), id, def); err != nil {
-		return "", err
-	}
-	if err := d.loader().Save(d.settings()); err != nil {
+	var id string
+	if err := d.persistGlobal(func(s *config.Settings) error {
+		id = claimCustomProviderID(s, baseURL)
+		def := config.CustomProviderDefinition{
+			DisplayName: "Custom",
+			BaseURL:     baseURL,
+			WireFormat:  config.WireFormatOpenAIChat,
+		}
+		return provider.AddCustomProvider(s, id, def)
+	}); err != nil {
 		return "", err
 	}
 	if err := credentials.SetProviderAPIKey(ctx, id, apiKey); err != nil {
 		return "", fmt.Errorf("provider added but key save failed: %w", err)
 	}
-	if err := provider.SaveActiveProvider(d.loader(), d.settings(), id); err != nil {
+	if err := d.persistGlobal(func(s *config.Settings) error {
+		return provider.SetActiveProvider(s, id)
+	}); err != nil {
 		return "", err
 	}
 	return id, nil
@@ -130,14 +148,16 @@ func (d *onboardingDeps) CompleteSetup(ctx context.Context, providerID, model st
 		return fmt.Errorf("provider and model are required")
 	}
 	infos, discovered := discoverReasoningInfosIfNeeded(ctx, d.settings(), providerID, []string{model})
-	if err := provider.SetProviderModel(d.settings(), providerID, model); err != nil {
-		return err
-	}
-	if err := provider.SetActiveModels(d.settings(), providerID, []string{model}); err != nil {
-		return err
-	}
-	applyReasoningInfos(d.settings(), providerID, []string{model}, infos, discovered)
-	if err := d.loader().Save(d.settings()); err != nil {
+	if err := d.persistGlobal(func(s *config.Settings) error {
+		if err := provider.SetProviderModel(s, providerID, model); err != nil {
+			return err
+		}
+		if err := provider.SetActiveModels(s, providerID, []string{model}); err != nil {
+			return err
+		}
+		applyReasoningInfos(s, providerID, []string{model}, infos, discovered)
+		return nil
+	}); err != nil {
 		return err
 	}
 	_, _, err := d.inner.app.selectLiveModel(ctx, providerID, model, config.ScopeGlobal)

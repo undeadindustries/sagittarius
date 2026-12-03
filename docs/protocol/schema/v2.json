@@ -1,5 +1,59 @@
 {
   "$defs": {
+    "ActiveModelItem": {
+      "additionalProperties": false,
+      "properties": {
+        "capabilityHint": {
+          "type": "string"
+        },
+        "defaultEffort": {
+          "type": "string"
+        },
+        "displayId": {
+          "type": "string"
+        },
+        "displayName": {
+          "type": "string"
+        },
+        "globalSettings": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": "object"
+        },
+        "model": {
+          "type": "string"
+        },
+        "projectSettings": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": "object"
+        },
+        "providerId": {
+          "type": "string"
+        },
+        "reasoningEfforts": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "reasoningKnown": {
+          "type": "boolean"
+        },
+        "switchWarning": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "displayId",
+        "displayName",
+        "model",
+        "providerId"
+      ],
+      "type": "object"
+    },
     "AskAnswerPayload": {
       "additionalProperties": false,
       "properties": {
@@ -28,6 +82,105 @@
       },
       "required": [
         "label"
+      ],
+      "type": "object"
+    },
+    "BgProcItem": {
+      "additionalProperties": false,
+      "properties": {
+        "command": {
+          "type": "string"
+        },
+        "exitCode": {
+          "type": "integer"
+        },
+        "logPath": {
+          "type": "string"
+        },
+        "pgid": {
+          "type": "integer"
+        },
+        "pid": {
+          "type": "integer"
+        },
+        "startedAt": {
+          "type": "string"
+        },
+        "status": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "command",
+        "exitCode",
+        "pid",
+        "startedAt",
+        "status"
+      ],
+      "type": "object"
+    },
+    "BgProcListResult": {
+      "additionalProperties": false,
+      "properties": {
+        "processes": {
+          "items": {
+            "$ref": "#/$defs/BgProcItem"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "processes"
+      ],
+      "type": "object"
+    },
+    "BgProcOutputResult": {
+      "additionalProperties": false,
+      "properties": {
+        "output": {
+          "type": "string"
+        },
+        "pid": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "output",
+        "pid"
+      ],
+      "type": "object"
+    },
+    "BgProcPIDParams": {
+      "additionalProperties": false,
+      "properties": {
+        "pid": {
+          "type": "integer"
+        },
+        "sessionId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "pid",
+        "sessionId"
+      ],
+      "type": "object"
+    },
+    "BuiltinToolItem": {
+      "additionalProperties": false,
+      "properties": {
+        "description": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "source": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "name"
       ],
       "type": "object"
     },
@@ -425,6 +578,510 @@
       ],
       "type": "object"
     },
+    "MCPListResult": {
+      "additionalProperties": false,
+      "properties": {
+        "projectAvailable": {
+          "type": "boolean"
+        },
+        "servers": {
+          "items": {
+            "$ref": "#/$defs/MCPServerItem"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "projectAvailable",
+        "servers"
+      ],
+      "type": "object"
+    },
+    "MCPNameParams": {
+      "additionalProperties": false,
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "sessionId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "sessionId"
+      ],
+      "type": "object"
+    },
+    "MCPSaveParams": {
+      "additionalProperties": false,
+      "properties": {
+        "form": {
+          "$ref": "#/$defs/MCPServerForm"
+        },
+        "originalName": {
+          "type": "string"
+        },
+        "scope": {
+          "type": "string"
+        },
+        "sessionId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "form",
+        "sessionId"
+      ],
+      "type": "object"
+    },
+    "MCPServerForm": {
+      "additionalProperties": false,
+      "properties": {
+        "args": {
+          "type": "string"
+        },
+        "bearer": {
+          "type": "string"
+        },
+        "command": {
+          "type": "string"
+        },
+        "description": {
+          "type": "string"
+        },
+        "disabled": {
+          "type": "boolean"
+        },
+        "env": {
+          "type": "string"
+        },
+        "headers": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "timeout": {
+          "type": "string"
+        },
+        "transport": {
+          "type": "string"
+        },
+        "trust": {
+          "type": "boolean"
+        },
+        "url": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "transport"
+      ],
+      "type": "object"
+    },
+    "MCPServerItem": {
+      "additionalProperties": false,
+      "properties": {
+        "detail": {
+          "type": "string"
+        },
+        "disabled": {
+          "type": "boolean"
+        },
+        "editable": {
+          "type": "boolean"
+        },
+        "form": {
+          "$ref": "#/$defs/MCPServerForm"
+        },
+        "name": {
+          "type": "string"
+        },
+        "scope": {
+          "type": "string"
+        },
+        "source": {
+          "type": "string"
+        },
+        "status": {
+          "type": "string"
+        },
+        "toolCount": {
+          "type": "integer"
+        },
+        "transport": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "disabled",
+        "editable",
+        "name",
+        "toolCount",
+        "transport"
+      ],
+      "type": "object"
+    },
+    "MCPToggleParams": {
+      "additionalProperties": false,
+      "properties": {
+        "disabled": {
+          "type": "boolean"
+        },
+        "name": {
+          "type": "string"
+        },
+        "sessionId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "disabled",
+        "name",
+        "sessionId"
+      ],
+      "type": "object"
+    },
+    "MCPToolGroup": {
+      "additionalProperties": false,
+      "properties": {
+        "err": {
+          "type": "string"
+        },
+        "scope": {
+          "type": "string"
+        },
+        "server": {
+          "type": "string"
+        },
+        "status": {
+          "type": "string"
+        },
+        "tools": {
+          "items": {
+            "$ref": "#/$defs/MCPToolItem"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "server",
+        "tools"
+      ],
+      "type": "object"
+    },
+    "MCPToolItem": {
+      "additionalProperties": false,
+      "properties": {
+        "description": {
+          "type": "string"
+        },
+        "enabled": {
+          "type": "boolean"
+        },
+        "name": {
+          "type": "string"
+        },
+        "readOnly": {
+          "type": "boolean"
+        },
+        "readOnlyFromHint": {
+          "type": "boolean"
+        },
+        "wireName": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "enabled",
+        "name",
+        "readOnly",
+        "wireName"
+      ],
+      "type": "object"
+    },
+    "ModeModelChoice": {
+      "additionalProperties": false,
+      "properties": {
+        "displayId": {
+          "type": "string"
+        },
+        "isClear": {
+          "type": "boolean"
+        },
+        "model": {
+          "type": "string"
+        },
+        "providerId": {
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "ModeRouteItem": {
+      "additionalProperties": false,
+      "properties": {
+        "model": {
+          "type": "string"
+        },
+        "provider": {
+          "type": "string"
+        },
+        "slot": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "slot"
+      ],
+      "type": "object"
+    },
+    "ModelsListResult": {
+      "additionalProperties": false,
+      "properties": {
+        "currentModel": {
+          "type": "string"
+        },
+        "currentProviderId": {
+          "type": "string"
+        },
+        "models": {
+          "items": {
+            "$ref": "#/$defs/ActiveModelItem"
+          },
+          "type": "array"
+        },
+        "projectAvailable": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "models",
+        "projectAvailable"
+      ],
+      "type": "object"
+    },
+    "ModelsSelectParams": {
+      "additionalProperties": false,
+      "properties": {
+        "model": {
+          "type": "string"
+        },
+        "providerId": {
+          "type": "string"
+        },
+        "scope": {
+          "type": "string"
+        },
+        "sessionId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "model",
+        "providerId",
+        "sessionId"
+      ],
+      "type": "object"
+    },
+    "ModelsSelectResult": {
+      "additionalProperties": false,
+      "properties": {
+        "notice": {
+          "type": "string"
+        },
+        "session": {
+          "$ref": "#/$defs/SessionHandle"
+        }
+      },
+      "required": [
+        "session"
+      ],
+      "type": "object"
+    },
+    "ModelsSettingParams": {
+      "additionalProperties": false,
+      "properties": {
+        "clear": {
+          "type": "boolean"
+        },
+        "key": {
+          "type": "string"
+        },
+        "model": {
+          "type": "string"
+        },
+        "providerId": {
+          "type": "string"
+        },
+        "scope": {
+          "type": "string"
+        },
+        "sessionId": {
+          "type": "string"
+        },
+        "value": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "key",
+        "model",
+        "providerId",
+        "sessionId"
+      ],
+      "type": "object"
+    },
+    "ModesGetResult": {
+      "additionalProperties": false,
+      "properties": {
+        "activeModels": {
+          "items": {
+            "$ref": "#/$defs/ModeModelChoice"
+          },
+          "type": "array"
+        },
+        "modes": {
+          "items": {
+            "$ref": "#/$defs/ModeRouteItem"
+          },
+          "type": "array"
+        },
+        "projectAvailable": {
+          "type": "boolean"
+        },
+        "subagents": {
+          "items": {
+            "$ref": "#/$defs/ModeRouteItem"
+          },
+          "type": "array"
+        },
+        "subagentsHeader": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "activeModels",
+        "modes",
+        "projectAvailable",
+        "subagents"
+      ],
+      "type": "object"
+    },
+    "ModesSetParams": {
+      "additionalProperties": false,
+      "properties": {
+        "clear": {
+          "type": "boolean"
+        },
+        "model": {
+          "type": "string"
+        },
+        "providerId": {
+          "type": "string"
+        },
+        "resetAll": {
+          "type": "boolean"
+        },
+        "scope": {
+          "type": "string"
+        },
+        "sessionId": {
+          "type": "string"
+        },
+        "slot": {
+          "type": "string"
+        },
+        "target": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "sessionId",
+        "target"
+      ],
+      "type": "object"
+    },
+    "OKResult": {
+      "additionalProperties": false,
+      "properties": {
+        "info": {
+          "type": "string"
+        },
+        "ok": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "ok"
+      ],
+      "type": "object"
+    },
+    "OnboardingCompleteParams": {
+      "additionalProperties": false,
+      "properties": {
+        "model": {
+          "type": "string"
+        },
+        "providerId": {
+          "type": "string"
+        },
+        "sessionId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "model",
+        "providerId",
+        "sessionId"
+      ],
+      "type": "object"
+    },
+    "OnboardingPrepareParams": {
+      "additionalProperties": false,
+      "properties": {
+        "apiKey": {
+          "type": "string"
+        },
+        "baseUrl": {
+          "type": "string"
+        },
+        "kind": {
+          "type": "string"
+        },
+        "presetId": {
+          "type": "string"
+        },
+        "project": {
+          "type": "string"
+        },
+        "serviceAccountJson": {
+          "type": "string"
+        },
+        "sessionId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "kind",
+        "sessionId"
+      ],
+      "type": "object"
+    },
+    "OnboardingPrepareResult": {
+      "additionalProperties": false,
+      "properties": {
+        "providerId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "providerId"
+      ],
+      "type": "object"
+    },
     "OperationDescriptor": {
       "additionalProperties": false,
       "properties": {
@@ -634,6 +1291,524 @@
       },
       "required": [
         "turnId"
+      ],
+      "type": "object"
+    },
+    "PromptsDeleteParams": {
+      "additionalProperties": false,
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "sessionId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "sessionId"
+      ],
+      "type": "object"
+    },
+    "PromptsGetParams": {
+      "additionalProperties": false,
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "sessionId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "sessionId"
+      ],
+      "type": "object"
+    },
+    "PromptsGetResult": {
+      "additionalProperties": false,
+      "properties": {
+        "body": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "body",
+        "name"
+      ],
+      "type": "object"
+    },
+    "PromptsListResult": {
+      "additionalProperties": false,
+      "properties": {
+        "currentId": {
+          "type": "string"
+        },
+        "customNames": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "presets": {
+          "items": {
+            "$ref": "#/$defs/SystemPromptPresetItem"
+          },
+          "type": "array"
+        },
+        "projectAvailable": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "customNames",
+        "presets",
+        "projectAvailable"
+      ],
+      "type": "object"
+    },
+    "PromptsSaveParams": {
+      "additionalProperties": false,
+      "properties": {
+        "body": {
+          "type": "string"
+        },
+        "create": {
+          "type": "boolean"
+        },
+        "importPath": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "renameFrom": {
+          "type": "string"
+        },
+        "sessionId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "sessionId"
+      ],
+      "type": "object"
+    },
+    "PromptsSelectParams": {
+      "additionalProperties": false,
+      "properties": {
+        "presetId": {
+          "type": "string"
+        },
+        "scope": {
+          "type": "string"
+        },
+        "sessionId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "sessionId"
+      ],
+      "type": "object"
+    },
+    "PromptsSelectResult": {
+      "additionalProperties": false,
+      "properties": {
+        "info": {
+          "type": "string"
+        },
+        "status": {
+          "$ref": "#/$defs/StatusSnapshot"
+        }
+      },
+      "required": [
+        "status"
+      ],
+      "type": "object"
+    },
+    "ProviderItem": {
+      "additionalProperties": false,
+      "properties": {
+        "activeModels": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "currentModel": {
+          "type": "string"
+        },
+        "displayId": {
+          "type": "string"
+        },
+        "displayName": {
+          "type": "string"
+        },
+        "effectiveSettings": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": "object"
+        },
+        "globalSettings": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": "object"
+        },
+        "id": {
+          "type": "string"
+        },
+        "isActive": {
+          "type": "boolean"
+        },
+        "isCustom": {
+          "type": "boolean"
+        },
+        "model": {
+          "type": "string"
+        },
+        "projectSettings": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": "object"
+        },
+        "systemPromptPresetId": {
+          "type": "string"
+        },
+        "validSettingKeys": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "wireFormat": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "displayId",
+        "displayName",
+        "id",
+        "isActive",
+        "isCustom",
+        "wireFormat"
+      ],
+      "type": "object"
+    },
+    "ProviderPresetItem": {
+      "additionalProperties": false,
+      "properties": {
+        "apiKeyEnvVar": {
+          "type": "string"
+        },
+        "baseUrl": {
+          "type": "string"
+        },
+        "defaultContextLimit": {
+          "type": "integer"
+        },
+        "defaultModel": {
+          "type": "string"
+        },
+        "displayName": {
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "note": {
+          "type": "string"
+        },
+        "wireFormat": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "baseUrl",
+        "displayName",
+        "id",
+        "wireFormat"
+      ],
+      "type": "object"
+    },
+    "ProvidersCurateParams": {
+      "additionalProperties": false,
+      "properties": {
+        "models": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "providerId": {
+          "type": "string"
+        },
+        "scope": {
+          "type": "string"
+        },
+        "sessionId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "models",
+        "providerId",
+        "sessionId"
+      ],
+      "type": "object"
+    },
+    "ProvidersDiscoverResult": {
+      "additionalProperties": false,
+      "properties": {
+        "activeModels": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "currentModel": {
+          "type": "string"
+        },
+        "models": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "models"
+      ],
+      "type": "object"
+    },
+    "ProvidersIDParams": {
+      "additionalProperties": false,
+      "properties": {
+        "providerId": {
+          "type": "string"
+        },
+        "sessionId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "providerId",
+        "sessionId"
+      ],
+      "type": "object"
+    },
+    "ProvidersListResult": {
+      "additionalProperties": false,
+      "properties": {
+        "activeProviderId": {
+          "type": "string"
+        },
+        "presets": {
+          "items": {
+            "$ref": "#/$defs/ProviderPresetItem"
+          },
+          "type": "array"
+        },
+        "projectAvailable": {
+          "type": "boolean"
+        },
+        "providers": {
+          "items": {
+            "$ref": "#/$defs/ProviderItem"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "presets",
+        "projectAvailable",
+        "providers"
+      ],
+      "type": "object"
+    },
+    "ProvidersRemoveCustomParams": {
+      "additionalProperties": false,
+      "properties": {
+        "providerId": {
+          "type": "string"
+        },
+        "sessionId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "providerId",
+        "sessionId"
+      ],
+      "type": "object"
+    },
+    "ProvidersSaveCustomParams": {
+      "additionalProperties": false,
+      "properties": {
+        "apiKey": {
+          "type": "string"
+        },
+        "apiKeyEnvVar": {
+          "type": "string"
+        },
+        "baseUrl": {
+          "type": "string"
+        },
+        "defaultContextLimit": {
+          "type": "integer"
+        },
+        "defaultModel": {
+          "type": "string"
+        },
+        "displayName": {
+          "type": "string"
+        },
+        "isNew": {
+          "type": "boolean"
+        },
+        "providerId": {
+          "type": "string"
+        },
+        "sessionId": {
+          "type": "string"
+        },
+        "wireFormat": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "sessionId"
+      ],
+      "type": "object"
+    },
+    "ProvidersSaveCustomResult": {
+      "additionalProperties": false,
+      "properties": {
+        "providerId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "providerId"
+      ],
+      "type": "object"
+    },
+    "ProvidersSecretParams": {
+      "additionalProperties": false,
+      "properties": {
+        "clear": {
+          "type": "boolean"
+        },
+        "kind": {
+          "type": "string"
+        },
+        "providerId": {
+          "type": "string"
+        },
+        "sessionId": {
+          "type": "string"
+        },
+        "value": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "kind",
+        "providerId",
+        "sessionId"
+      ],
+      "type": "object"
+    },
+    "ProvidersSettingParams": {
+      "additionalProperties": false,
+      "properties": {
+        "clear": {
+          "type": "boolean"
+        },
+        "key": {
+          "type": "string"
+        },
+        "providerId": {
+          "type": "string"
+        },
+        "resetAll": {
+          "type": "boolean"
+        },
+        "scope": {
+          "type": "string"
+        },
+        "sessionId": {
+          "type": "string"
+        },
+        "systemPromptPreset": {
+          "type": "string"
+        },
+        "value": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "providerId",
+        "sessionId"
+      ],
+      "type": "object"
+    },
+    "ProvidersSwitchParams": {
+      "additionalProperties": false,
+      "properties": {
+        "providerId": {
+          "type": "string"
+        },
+        "scope": {
+          "type": "string"
+        },
+        "sessionId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "providerId",
+        "sessionId"
+      ],
+      "type": "object"
+    },
+    "ProvidersTestResult": {
+      "additionalProperties": false,
+      "properties": {
+        "summary": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "summary"
+      ],
+      "type": "object"
+    },
+    "ReasoningCycleResult": {
+      "additionalProperties": false,
+      "properties": {
+        "description": {
+          "type": "string"
+        },
+        "level": {
+          "type": "string"
+        },
+        "status": {
+          "$ref": "#/$defs/StatusSnapshot"
+        }
+      },
+      "required": [
+        "description",
+        "level",
+        "status"
       ],
       "type": "object"
     },
@@ -892,6 +2067,26 @@
       ],
       "type": "object"
     },
+    "SessionYoloResult": {
+      "additionalProperties": false,
+      "properties": {
+        "mode": {
+          "type": "string"
+        },
+        "status": {
+          "$ref": "#/$defs/StatusSnapshot"
+        },
+        "yolo": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "mode",
+        "status",
+        "yolo"
+      ],
+      "type": "object"
+    },
     "SettingSchemaRow": {
       "additionalProperties": false,
       "properties": {
@@ -1095,6 +2290,28 @@
       ],
       "type": "object"
     },
+    "ShellInputParams": {
+      "additionalProperties": false,
+      "properties": {
+        "data": {
+          "type": "string"
+        },
+        "focus": {
+          "type": "boolean"
+        },
+        "sessionId": {
+          "type": "string"
+        },
+        "toolCallId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "sessionId",
+        "toolCallId"
+      ],
+      "type": "object"
+    },
     "StatusSnapshot": {
       "additionalProperties": false,
       "properties": {
@@ -1113,6 +2330,94 @@
       },
       "required": [
         "mode"
+      ],
+      "type": "object"
+    },
+    "SubagentCancelParams": {
+      "additionalProperties": false,
+      "properties": {
+        "sessionId": {
+          "type": "string"
+        },
+        "toolCallId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "sessionId",
+        "toolCallId"
+      ],
+      "type": "object"
+    },
+    "SystemPromptPresetItem": {
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "label": {
+          "type": "string"
+        },
+        "personality": {
+          "type": "string"
+        },
+        "variant": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "label",
+        "personality",
+        "variant"
+      ],
+      "type": "object"
+    },
+    "ToolsListResult": {
+      "additionalProperties": false,
+      "properties": {
+        "builtins": {
+          "items": {
+            "$ref": "#/$defs/BuiltinToolItem"
+          },
+          "type": "array"
+        },
+        "servers": {
+          "items": {
+            "$ref": "#/$defs/MCPToolGroup"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "builtins",
+        "servers"
+      ],
+      "type": "object"
+    },
+    "ToolsToggleParams": {
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "readOnly": {
+          "type": "boolean"
+        },
+        "server": {
+          "type": "string"
+        },
+        "sessionId": {
+          "type": "string"
+        },
+        "tool": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "server",
+        "sessionId",
+        "tool"
       ],
       "type": "object"
     },

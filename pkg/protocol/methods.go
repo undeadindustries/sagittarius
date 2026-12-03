@@ -42,6 +42,51 @@ const (
 	MethodSettingsGet    = "settings/get"
 	MethodSettingsSet    = "settings/set"
 	MethodSettingsClear  = "settings/clear"
+
+	MethodSessionYolo    = "session/yolo"
+	MethodShellInput     = "shell/input"
+	MethodSubagentCancel = "subagent/cancel"
+
+	MethodProvidersList         = "providers/list"
+	MethodProvidersSwitch       = "providers/switch"
+	MethodProvidersSaveCustom   = "providers/save_custom"
+	MethodProvidersRemoveCustom = "providers/remove_custom"
+	MethodProvidersSecret       = "providers/secret"
+	MethodProvidersSetting      = "providers/setting"
+	MethodProvidersDiscover     = "providers/discover"
+	MethodProvidersCurate       = "providers/curate"
+	MethodProvidersTest         = "providers/test"
+
+	MethodOnboardingPrepare  = "onboarding/prepare"
+	MethodOnboardingComplete = "onboarding/complete"
+
+	MethodModelsList     = "models/list"
+	MethodModelsSelect   = "models/select"
+	MethodModelsSetting  = "models/setting"
+	MethodReasoningCycle = "reasoning/cycle"
+
+	MethodModesGet = "modes/get"
+	MethodModesSet = "modes/set"
+
+	MethodMCPList   = "mcp/list"
+	MethodMCPSave   = "mcp/save"
+	MethodMCPRemove = "mcp/remove"
+	MethodMCPToggle = "mcp/toggle"
+	MethodMCPReload = "mcp/reload"
+
+	MethodToolsList   = "tools/list"
+	MethodToolsToggle = "tools/toggle"
+	MethodToolsReload = "tools/reload"
+
+	MethodPromptsList   = "prompts/list"
+	MethodPromptsGet    = "prompts/get"
+	MethodPromptsSelect = "prompts/select"
+	MethodPromptsSave   = "prompts/save"
+	MethodPromptsDelete = "prompts/delete"
+
+	MethodBgProcList   = "bgproc/list"
+	MethodBgProcOutput = "bgproc/output"
+	MethodBgProcKill   = "bgproc/kill"
 )
 
 // ToolHost RPC methods (used by Phase 4 remote SSH proxy).

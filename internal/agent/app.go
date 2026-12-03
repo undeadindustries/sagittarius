@@ -508,6 +508,32 @@ func (a *App) SetShellFocus(callID string, on bool) {
 	a.runner.SetShellFocus(callID, on)
 }
 
+// ListBackgroundProcesses returns tracked background processes for the /bg
+// overlay and Protocol v2 bgproc/list handler.
+func (a *App) ListBackgroundProcesses() []bgproc.Process {
+	if a == nil || a.runtime == nil || a.runtime.BgMgr == nil {
+		return nil
+	}
+	return a.runtime.BgMgr.List()
+}
+
+// KillBackgroundProcess terminates a tracked background process group by PID.
+func (a *App) KillBackgroundProcess(pid int) error {
+	if a == nil || a.runtime == nil || a.runtime.BgMgr == nil {
+		return fmt.Errorf("background manager not available")
+	}
+	return a.runtime.BgMgr.Kill(pid)
+}
+
+// BackgroundProcessOutput returns the tail log output of a tracked background
+// process by PID.
+func (a *App) BackgroundProcessOutput(pid int) string {
+	if a == nil || a.runtime == nil || a.runtime.BgMgr == nil {
+		return ""
+	}
+	return a.runtime.BgMgr.Output(pid)
+}
+
 func (a *App) CycleTheme() (string, error) {
 	s := a.effectiveSettings()
 	if s == nil {

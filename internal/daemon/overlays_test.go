@@ -1,0 +1,334 @@
+package daemon_test
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/undeadindustries/sagittarius/internal/daemon"
+	"github.com/undeadindustries/sagittarius/pkg/client"
+	"github.com/undeadindustries/sagittarius/pkg/protocol"
+)
+
+func startOverlayMockServer(t *testing.T) *httptest.Server {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/models"):
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": []map[string]any{
+					{"id": "mock-alpha"},
+					{"id": "mock-beta"},
+				},
+			})
+			return
+		default:
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			chunk, _ := json.Marshal(map[string]any{
+				"id":     "c-ov",
+				"object": "chat.completion.chunk",
+				"choices": []map[string]any{{
+					"index":         0,
+					"delta":         map[string]any{"role": "assistant", "content": "ok"},
+					"finish_reason": "stop",
+				}},
+			})
+			_, _ = fmt.Fprintf(w, "data: %s\n\ndata: [DONE]\n\n", chunk)
+			if f, ok := w.(http.Flusher); ok {
+				f.Flush()
+			}
+		}
+	}))
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+func TestOverlayRPCConformance(t *testing.T) {
+	llm := startOverlayMockServer(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+	defer cancel()
+
+	home := t.TempDir()
+	t.Setenv("SAGITTARIUS_HOME", home)
+	t.Setenv("OVERLAY_TEST_KEY", "test-key")
+
+	srv, err := daemon.NewServer(daemon.ServerOptions{
+		SkipLoginShellEnv: true,
+		CoalesceWindow:    5 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	t.Cleanup(func() { _ = srv.Close() })
+
+	c1, c2 := net.Pipe()
+	go srv.ServeStream(ctx, c1)
+	cli := client.New(c2)
+	go func() { _ = cli.Serve(ctx) }()
+	t.Cleanup(func() { _ = cli.Close() })
+
+	if _, err := cli.Initialize(ctx, protocol.PeerInfo{Name: "desktop-test", Version: "1"}); err != nil {
+		t.Fatalf("Initialize: %v", err)
+	}
+
+	root := t.TempDir()
+	// Create project settings dir so project scope is available.
+	if err := os.MkdirAll(filepath.Join(root, ".sagittarius"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, ".sagittarius", "settings.json"), []byte("{}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	sess, err := cli.SessionNew(ctx, protocol.SessionNewParams{Root: root})
+	if err != nil {
+		t.Fatalf("SessionNew: %v", err)
+	}
+	if !sess.NeedsOnboarding {
+		t.Fatal("fresh home without credentials should report NeedsOnboarding=true")
+	}
+
+	t.Run("onboarding prepare, discover, and complete", func(t *testing.T) {
+		prep, err := cli.OnboardingPrepare(ctx, protocol.OnboardingPrepareParams{
+			SessionID: sess.SessionID,
+			Kind:      "custom",
+			BaseURL:   llm.URL + "/v1",
+			APIKey:    "test-secret-key",
+		})
+		if err != nil {
+			t.Fatalf("OnboardingPrepare: %v", err)
+		}
+		if prep.ProviderID == "" {
+			t.Fatal("OnboardingPrepare returned empty providerId")
+		}
+
+		disc, err := cli.ProvidersDiscover(ctx, sess.SessionID, prep.ProviderID)
+		if err != nil {
+			t.Fatalf("ProvidersDiscover: %v", err)
+		}
+		if len(disc.Models) != 2 || disc.Models[0] != "mock-alpha" {
+			t.Fatalf("ProvidersDiscover = %+v, want [mock-alpha mock-beta]", disc)
+		}
+
+		updated, err := cli.OnboardingComplete(ctx, protocol.OnboardingCompleteParams{
+			SessionID:  sess.SessionID,
+			ProviderID: prep.ProviderID,
+			Model:      "mock-alpha",
+		})
+		if err != nil {
+			t.Fatalf("OnboardingComplete: %v", err)
+		}
+		if updated.NeedsOnboarding || updated.Model != "mock-alpha" {
+			t.Fatalf("OnboardingComplete handle = %+v, want NeedsOnboarding=false Model=mock-alpha", updated)
+		}
+	})
+
+	t.Run("providers list, custom add/curate/test/switch/remove", func(t *testing.T) {
+		saved, err := cli.ProvidersSaveCustom(ctx, protocol.ProvidersSaveCustomParams{
+			SessionID:    sess.SessionID,
+			ProviderID:   "local-vllm",
+			DisplayName:  "Local vLLM",
+			BaseURL:      llm.URL + "/v1",
+			APIKeyEnvVar: "OVERLAY_TEST_KEY",
+			WireFormat:   "openai-chat",
+			DefaultModel: "mock-alpha",
+			IsNew:        true,
+		})
+		if err != nil || saved.ProviderID != "local-vllm" {
+			t.Fatalf("ProvidersSaveCustom = %+v, err=%v", saved, err)
+		}
+
+		if err := cli.ProvidersCurate(ctx, protocol.ProvidersCurateParams{
+			SessionID:  sess.SessionID,
+			ProviderID: "local-vllm",
+			Scope:      "global",
+			Models:     []string{"mock-alpha", "mock-beta"},
+		}); err != nil {
+			t.Fatalf("ProvidersCurate: %v", err)
+		}
+
+		disc, err := cli.ProvidersDiscover(ctx, sess.SessionID, "local-vllm")
+		if err != nil || len(disc.Models) != 2 {
+			t.Fatalf("ProvidersDiscover(local-vllm) = %+v, err=%v", disc, err)
+		}
+
+		if _, err := cli.ProvidersTest(ctx, sess.SessionID, "local-vllm"); err == nil || !strings.Contains(err.Error(), "Vertex AI") {
+			t.Fatalf("ProvidersTest(non-vertex) err = %v, want Vertex AI guard", err)
+		}
+
+		if _, err := cli.ProvidersSwitch(ctx, protocol.ProvidersSwitchParams{
+			SessionID:  sess.SessionID,
+			ProviderID: "local-vllm",
+			Scope:      "global",
+		}); err != nil {
+			t.Fatalf("ProvidersSwitch: %v", err)
+		}
+
+		list, err := cli.ProvidersList(ctx, sess.SessionID)
+		if err != nil {
+			t.Fatalf("ProvidersList: %v", err)
+		}
+		if list.ActiveProviderID != "local-vllm" || len(list.Presets) == 0 {
+			t.Fatalf("ProvidersList = %+v", list)
+		}
+	})
+
+	t.Run("models list, select, per-model setting, and reasoning cycle", func(t *testing.T) {
+		mList, err := cli.ModelsList(ctx, sess.SessionID)
+		if err != nil || len(mList.Models) < 2 {
+			t.Fatalf("ModelsList = %+v, err=%v", mList, err)
+		}
+
+		sel, err := cli.ModelsSelect(ctx, protocol.ModelsSelectParams{
+			SessionID:  sess.SessionID,
+			ProviderID: "local-vllm",
+			Model:      "mock-beta",
+			Scope:      "project",
+		})
+		if err != nil || sel.Session.Model != "mock-beta" {
+			t.Fatalf("ModelsSelect = %+v, err=%v", sel, err)
+		}
+
+		if err := cli.ModelsSetting(ctx, protocol.ModelsSettingParams{
+			SessionID:  sess.SessionID,
+			ProviderID: "local-vllm",
+			Model:      "mock-beta",
+			Scope:      "global",
+			Key:        "temperature",
+			Value:      "0.3",
+		}); err != nil {
+			t.Fatalf("ModelsSetting: %v", err)
+		}
+
+		cyc, err := cli.ReasoningCycle(ctx, sess.SessionID)
+		if err != nil || cyc.Description == "" {
+			t.Fatalf("ReasoningCycle = %+v, err=%v", cyc, err)
+		}
+	})
+
+	t.Run("modes and subagents routing", func(t *testing.T) {
+		if _, err := cli.ModesSet(ctx, protocol.ModesSetParams{
+			SessionID:  sess.SessionID,
+			Target:     "modes",
+			Slot:       "plan",
+			ProviderID: "local-vllm",
+			Model:      "mock-alpha",
+			Scope:      "project",
+		}); err != nil {
+			t.Fatalf("ModesSet(modes): %v", err)
+		}
+		if _, err := cli.ModesSet(ctx, protocol.ModesSetParams{
+			SessionID:  sess.SessionID,
+			Target:     "subagents",
+			Slot:       "coding",
+			ProviderID: "local-vllm",
+			Model:      "mock-alpha",
+			Scope:      "project",
+		}); err != nil {
+			t.Fatalf("ModesSet(subagents): %v", err)
+		}
+
+		got, err := cli.ModesGet(ctx, sess.SessionID)
+		if err != nil {
+			t.Fatalf("ModesGet: %v", err)
+		}
+		foundPlan := false
+		for _, m := range got.Modes {
+			if m.Slot == "plan" && m.Model == "mock-alpha" {
+				foundPlan = true
+			}
+		}
+		if !foundPlan {
+			t.Fatalf("ModesGet missing plan override: %+v", got.Modes)
+		}
+
+		if _, err := cli.ModesSet(ctx, protocol.ModesSetParams{
+			SessionID: sess.SessionID,
+			Target:    "subagents",
+			Scope:     "project",
+			ResetAll:  true,
+		}); err != nil {
+			t.Fatalf("ModesSet(resetAll subagents): %v", err)
+		}
+	})
+
+	t.Run("mcp servers and tools inventory", func(t *testing.T) {
+		if err := cli.MCPSave(ctx, protocol.MCPSaveParams{
+			SessionID: sess.SessionID,
+			Scope:     "project",
+			Form: protocol.MCPServerForm{
+				Name:      "demo-mcp",
+				Transport: "stdio",
+				Command:   "true",
+				Disabled:  true,
+			},
+		}); err != nil {
+			t.Fatalf("MCPSave: %v", err)
+		}
+		mcpList, err := cli.MCPList(ctx, sess.SessionID)
+		if err != nil || len(mcpList.Servers) != 1 || mcpList.Servers[0].Name != "demo-mcp" {
+			t.Fatalf("MCPList = %+v, err=%v", mcpList, err)
+		}
+		toolsList, err := cli.ToolsList(ctx, sess.SessionID)
+		if err != nil || len(toolsList.Builtins) == 0 {
+			t.Fatalf("ToolsList = %+v, err=%v", toolsList, err)
+		}
+		if err := cli.MCPRemove(ctx, sess.SessionID, "demo-mcp"); err != nil {
+			t.Fatalf("MCPRemove: %v", err)
+		}
+	})
+
+	t.Run("system prompts CRUD and selection", func(t *testing.T) {
+		if _, err := cli.PromptsSave(ctx, protocol.PromptsSaveParams{
+			SessionID: sess.SessionID,
+			Name:      "reviewer-custom",
+			Body:      "Review carefully and cite line numbers.",
+			Create:    true,
+		}); err != nil {
+			t.Fatalf("PromptsSave: %v", err)
+		}
+		bodyRes, err := cli.PromptsGet(ctx, sess.SessionID, "reviewer-custom")
+		if err != nil || !strings.Contains(bodyRes.Body, "cite line numbers") {
+			t.Fatalf("PromptsGet = %+v, err=%v", bodyRes, err)
+		}
+		if _, err := cli.PromptsSelect(ctx, protocol.PromptsSelectParams{
+			SessionID: sess.SessionID,
+			PresetID:  "reviewer-custom",
+			Scope:     "project",
+		}); err != nil {
+			t.Fatalf("PromptsSelect: %v", err)
+		}
+		pList, err := cli.PromptsList(ctx, sess.SessionID)
+		if err != nil || pList.CurrentID != "reviewer-custom" {
+			t.Fatalf("PromptsList = %+v, err=%v", pList, err)
+		}
+		if _, err := cli.PromptsDelete(ctx, sess.SessionID, "reviewer-custom"); err != nil {
+			t.Fatalf("PromptsDelete: %v", err)
+		}
+	})
+
+	t.Run("yolo toggle and background process list", func(t *testing.T) {
+		y1, err := cli.SessionYolo(ctx, sess.SessionID)
+		if err != nil || !y1.Yolo {
+			t.Fatalf("SessionYolo(on) = %+v, err=%v", y1, err)
+		}
+		y2, err := cli.SessionYolo(ctx, sess.SessionID)
+		if err != nil || y2.Yolo {
+			t.Fatalf("SessionYolo(off) = %+v, err=%v", y2, err)
+		}
+		bg, err := cli.BgProcList(ctx, sess.SessionID)
+		if err != nil || len(bg.Processes) != 0 {
+			t.Fatalf("BgProcList = %+v, err=%v", bg, err)
+		}
+	})
+}
