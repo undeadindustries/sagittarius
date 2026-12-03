@@ -145,6 +145,11 @@ type SessionHandle struct {
 	LoadedMemoryFiles []string       `json:"loadedMemoryFiles,omitempty"`
 	Status            StatusSnapshot `json:"status"`
 	LatestSeq         uint64         `json:"latestSeq"`
+	// Created is true when this session/new or session/resume call opened the
+	// session in the daemon, and false when it returned a session that was
+	// already live. A caller that fails after opening uses it to close only
+	// sessions it owns, never one another client is using.
+	Created bool `json:"created,omitempty"`
 }
 
 // SessionAttachParams subscribes the connection to a live session's event

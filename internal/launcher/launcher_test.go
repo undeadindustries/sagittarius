@@ -1,11 +1,119 @@
 package launcher_test
 
 import (
+	"context"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/undeadindustries/sagittarius/internal/client"
+	"github.com/undeadindustries/sagittarius/internal/daemon"
 	"github.com/undeadindustries/sagittarius/internal/launcher"
+	"github.com/undeadindustries/sagittarius/internal/protocol"
 )
+
+// startTestDaemon serves a daemon on a short temp socket and returns its path.
+func startTestDaemon(t *testing.T) string {
+	t.Helper()
+	t.Setenv("SAGITTARIUS_HOME", t.TempDir())
+	t.Setenv("SAGITTARIUS_FORCE_FILE_STORAGE", "true")
+
+	sockDir, err := os.MkdirTemp("", "sag-launch-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+	sockPath := filepath.Join(sockDir, "daemon.sock")
+
+	srv, err := daemon.NewServer(daemon.ServerOptions{SocketPath: sockPath, SkipLoginShellEnv: true})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	ln, err := daemon.Listen(sockPath)
+	if err != nil {
+		t.Fatalf("Listen: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_ = srv.ServeListener(ctx, ln)
+	}()
+	t.Cleanup(func() {
+		cancel()
+		_ = srv.Close()
+		<-done
+	})
+	return sockPath
+}
+
+func liveSessionIDs(t *testing.T, ctx context.Context, cli *client.Client, root string) map[string]bool {
+	t.Helper()
+	res, err := cli.SessionList(ctx, root, "")
+	if err != nil {
+		t.Fatalf("SessionList: %v", err)
+	}
+	out := map[string]bool{}
+	for _, s := range res.Sessions {
+		if s.Live {
+			out[s.SessionID] = true
+		}
+	}
+	return out
+}
+
+// TestLaunchDesktopStartFailureClosesOnlyOwnedSession verifies a desktop
+// binary that fails to start does not leave a session it created running in
+// the daemon, while a session that was already live (shared with another
+// client) stays open.
+func TestLaunchDesktopStartFailureClosesOnlyOwnedSession(t *testing.T) {
+	sockPath := startTestDaemon(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	cli, err := client.Dial(ctx, sockPath)
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
+	}
+	defer func() { _ = cli.Close() }()
+	if _, err := cli.Initialize(ctx, protocol.PeerInfo{Name: "launcher-test", Version: "1"}); err != nil {
+		t.Fatalf("Initialize: %v", err)
+	}
+
+	root := t.TempDir()
+	missingBinary := filepath.Join(t.TempDir(), "sagittarius-desktop-missing")
+
+	_, err = launcher.LaunchDesktop(ctx, launcher.HandOffRequest{
+		DesktopBinary: missingBinary,
+		SocketPath:    sockPath,
+		WorkDir:       root,
+	})
+	if err == nil || !strings.Contains(err.Error(), "launch desktop app") {
+		t.Fatalf("LaunchDesktop(new) error = %v, want launch failure", err)
+	}
+	if live := liveSessionIDs(t, ctx, cli, root); len(live) != 0 {
+		t.Fatalf("created session left running after failed launch: %v", live)
+	}
+
+	shared, err := cli.SessionNew(ctx, protocol.SessionNewParams{Root: root})
+	if err != nil {
+		t.Fatalf("SessionNew(shared): %v", err)
+	}
+	_, err = launcher.LaunchDesktop(ctx, launcher.HandOffRequest{
+		DesktopBinary: missingBinary,
+		SocketPath:    sockPath,
+		WorkDir:       root,
+		Resume:        shared.SessionID,
+	})
+	if err == nil {
+		t.Fatal("LaunchDesktop(resume) succeeded with a missing binary")
+	}
+	if live := liveSessionIDs(t, ctx, cli, root); !live[shared.SessionID] {
+		t.Fatalf("shared session %s was closed by a failed launch; live = %v", shared.SessionID, live)
+	}
+}
 
 func TestResolveSurfaceMatrix(t *testing.T) {
 	t.Parallel()

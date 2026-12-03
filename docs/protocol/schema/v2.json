@@ -680,6 +680,9 @@
     "SessionHandle": {
       "additionalProperties": false,
       "properties": {
+        "created": {
+          "type": "boolean"
+        },
         "latestSeq": {
           "type": "integer"
         },

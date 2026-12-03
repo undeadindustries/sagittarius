@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"time"
 
 	"github.com/undeadindustries/sagittarius/internal/client"
 	"github.com/undeadindustries/sagittarius/internal/config"
@@ -34,6 +35,10 @@ const (
 	// EnvAssumeDisplay forces HasDisplay=true in headless CI tests exercising
 	// the GUI launcher hand-off.
 	EnvAssumeDisplay = "SAGITTARIUS_ASSUME_DISPLAY"
+
+	// orphanCloseTimeout bounds the cleanup call after a failed desktop start,
+	// which runs even when the caller's context is already done.
+	orphanCloseTimeout = 5 * time.Second
 )
 
 // EnvProbe captures host environment signals consulted by ResolveSurface.
@@ -245,7 +250,24 @@ func LaunchDesktop(ctx context.Context, req HandOffRequest) (*protocol.SessionHa
 	cmd.Stderr = nil
 	detachDesktopProcess(cmd)
 	if err := cmd.Start(); err != nil {
-		return nil, fmt.Errorf("launch desktop app %q: %w", req.DesktopBinary, err)
+		startErr := fmt.Errorf("launch desktop app %q: %w", req.DesktopBinary, err)
+		return nil, closeOrphanedSession(ctx, cli, handle, startErr)
 	}
 	return handle, nil
+}
+
+// closeOrphanedSession closes a session this launch opened when the desktop app
+// it was opened for never started, so the daemon does not keep an unattached
+// session (and its LSP pool) alive. A session that was already live belongs to
+// other clients and is left alone.
+func closeOrphanedSession(ctx context.Context, cli *client.Client, handle *protocol.SessionHandle, cause error) error {
+	if !handle.Created {
+		return cause
+	}
+	closeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), orphanCloseTimeout)
+	defer cancel()
+	if err := cli.SessionClose(closeCtx, handle.SessionID); err != nil {
+		return errors.Join(cause, fmt.Errorf("close orphaned session %s: %w", handle.SessionID, err))
+	}
+	return cause
 }

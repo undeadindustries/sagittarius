@@ -666,7 +666,7 @@ func (s *Server) handleSessionNew(ctx context.Context, raw json.RawMessage) (any
 	if err := json.Unmarshal(raw, &in); err != nil {
 		return nil, &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: err.Error()}
 	}
-	ms, err := s.openManagedSession(ctx, openManagedParams{
+	ms, created, err := s.openManagedSession(ctx, openManagedParams{
 		root:     in.Root,
 		mode:     in.Mode,
 		model:    in.Model,
@@ -677,7 +677,9 @@ func (s *Server) handleSessionNew(ctx context.Context, raw json.RawMessage) (any
 	if err != nil {
 		return nil, err
 	}
-	return ms.Handle(), nil
+	h := ms.Handle()
+	h.Created = created
+	return h, nil
 }
 
 func (s *Server) handleSessionResume(ctx context.Context, raw json.RawMessage) (any, error) {
@@ -703,7 +705,7 @@ func (s *Server) handleSessionResume(ctx context.Context, raw json.RawMessage) (
 	}
 	s.mu.Unlock()
 
-	ms, err := s.openManagedSession(ctx, openManagedParams{
+	ms, created, err := s.openManagedSession(ctx, openManagedParams{
 		root:     in.Root,
 		resume:   in.Ref,
 		mode:     in.Mode,
@@ -715,7 +717,9 @@ func (s *Server) handleSessionResume(ctx context.Context, raw json.RawMessage) (
 	if err != nil {
 		return nil, err
 	}
-	return ms.Handle(), nil
+	h := ms.Handle()
+	h.Created = created
+	return h, nil
 }
 
 // latestLiveSessionLocked returns the most recently active live session on
@@ -746,10 +750,13 @@ type openManagedParams struct {
 	readOnly bool
 }
 
-func (s *Server) openManagedSession(ctx context.Context, p openManagedParams) (*managedSession, error) {
+// openManagedSession opens an engine session and registers it. The bool is
+// false when a concurrent resume of the same session won the race and the
+// already-registered session is returned instead.
+func (s *Server) openManagedSession(ctx context.Context, p openManagedParams) (*managedSession, bool, error) {
 	root := strings.TrimSpace(p.root)
 	if root == "" || !filepath.IsAbs(root) {
-		return nil, &jsonrpc.RPCError{Code: protocol.ErrCodeWorkspaceReq, Message: "workspace root must be a non-empty absolute path"}
+		return nil, false, &jsonrpc.RPCError{Code: protocol.ErrCodeWorkspaceReq, Message: "workspace root must be a non-empty absolute path"}
 	}
 	cleanRoot := filepath.Clean(root)
 
@@ -759,7 +766,7 @@ func (s *Server) openManagedSession(ctx context.Context, p openManagedParams) (*
 	} else if raw := strings.TrimSpace(p.approval); raw != "" {
 		parsed, err := agent.ParseApprovalMode(raw)
 		if err != nil {
-			return nil, &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: err.Error()}
+			return nil, false, &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: err.Error()}
 		}
 		approvalMode = parsed
 	}
@@ -768,7 +775,7 @@ func (s *Server) openManagedSession(ctx context.Context, p openManagedParams) (*
 	if raw := strings.TrimSpace(p.mode); raw != "" {
 		parsed, err := modes.ParseMode(raw)
 		if err != nil {
-			return nil, &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: err.Error()}
+			return nil, false, &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: err.Error()}
 		}
 		modeOverride = &parsed
 	}
@@ -806,7 +813,7 @@ func (s *Server) openManagedSession(ctx context.Context, p openManagedParams) (*
 		OnClose:       releasePool,
 	})
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 
 	activeID := config.NormalizeProviderID(engSess.Runner.ActiveProviderID())
@@ -860,12 +867,12 @@ func (s *Server) openManagedSession(ctx context.Context, p openManagedParams) (*
 	if existing, dup := s.sessions[ms.id]; dup {
 		s.mu.Unlock()
 		_ = ms.Close("duplicate_resume")
-		return existing, nil
+		return existing, false, nil
 	}
 	s.sessions[ms.id] = ms
 	s.mu.Unlock()
 
-	return ms, nil
+	return ms, true, nil
 }
 
 func (s *Server) lookupSession(sessionID string) (*managedSession, error) {
