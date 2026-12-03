@@ -40,7 +40,7 @@ build: $(BINARY)
 
 $(BINARY): go.mod go.sum $(GO_SOURCES)
 	@mkdir -p $(BIN_DIR)
-	$(GO) build -tags '$(BUILD_TAGS)' $(LDFLAGS) -o $(BINARY) ./cmd/sagittarius
+	CGO_ENABLED=0 $(GO) build -tags '$(BUILD_TAGS)' $(LDFLAGS) -o $(BINARY) ./cmd/sagittarius
 
 test:
 	$(GO) test -tags '$(BUILD_TAGS)' ./...

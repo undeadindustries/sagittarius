@@ -32,9 +32,10 @@ const (
 // LaunchFlags holds startup arguments passed by internal/launcher.LaunchDesktop
 // or a direct CLI invocation of the desktop binary.
 type LaunchFlags struct {
-	SocketPath string `json:"socketPath,omitempty"`
-	SessionID  string `json:"sessionId,omitempty"`
-	WorkDir    string `json:"workDir,omitempty"`
+	SocketPath     string `json:"socketPath,omitempty"`
+	SessionID      string `json:"sessionId,omitempty"`
+	WorkDir        string `json:"workDir,omitempty"`
+	SmokeBootstrap bool   `json:"-"`
 }
 
 // ParseLaunchFlags parses --socket, --session, and --cwd while ignoring macOS
@@ -54,6 +55,7 @@ func ParseLaunchFlags(args []string) LaunchFlags {
 	fs.StringVar(&out.SocketPath, "socket", "", "daemon Unix socket path")
 	fs.StringVar(&out.SessionID, "session", "", "initial session ID to attach")
 	fs.StringVar(&out.WorkDir, "cwd", "", "initial workspace root")
+	fs.BoolVar(&out.SmokeBootstrap, "smoke-bootstrap", false, "verify daemon bootstrap/attach and exit")
 	_ = fs.Parse(filtered)
 
 	out.SocketPath = strings.TrimSpace(out.SocketPath)

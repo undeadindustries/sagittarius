@@ -1,9 +1,12 @@
 package main
 
 import (
+	"context"
+	"encoding/json"
 	"fmt"
 	"log/slog"
 	"os"
+	"time"
 
 	"github.com/wailsapp/wails/v3/pkg/application"
 	"github.com/wailsapp/wails/v3/pkg/services/notifications"
@@ -15,8 +18,47 @@ import (
 // desktop builds.
 var BuildVersion = "dev"
 
+func runSmokeBootstrap(launch LaunchFlags) int {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	svc := bridge.New(launch, BuildVersion)
+	defer func() { _ = svc.Close() }()
+
+	boot, err := svc.Bootstrap(ctx)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "smoke bootstrap:", err)
+		return 1
+	}
+	summary := map[string]any{
+		"protocolVersion": boot.Init.ProtocolVersion,
+		"projects":        len(boot.Projects),
+		"sessions":        len(boot.Sessions),
+	}
+	if launch.SessionID != "" {
+		attachRes, aErr := svc.SessionAttach(ctx, launch.SessionID, 0)
+		if aErr != nil {
+			fmt.Fprintln(os.Stderr, "smoke attach:", aErr)
+			return 1
+		}
+		opsRes, oErr := svc.OpsList(ctx, launch.SessionID)
+		if oErr != nil {
+			fmt.Fprintln(os.Stderr, "smoke ops/list:", oErr)
+			return 1
+		}
+		summary["attachedSession"] = attachRes.Session.SessionID
+		summary["yolo"] = attachRes.Session.Yolo
+		summary["opsCount"] = len(opsRes.Operations)
+	}
+	_ = json.NewEncoder(os.Stdout).Encode(summary)
+	return 0
+}
+
 func main() {
 	launch := ParseLaunchFlags(os.Args[1:])
+	if launch.SmokeBootstrap {
+		os.Exit(runSmokeBootstrap(launch))
+	}
 
 	assets, err := assetOptions()
 	if err != nil {
