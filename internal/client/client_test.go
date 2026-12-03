@@ -145,6 +145,126 @@ func TestAttachedAppPromptSlashAndInMemoryCompletion(t *testing.T) {
 	}
 }
 
+// startToolCallMockLLM asks for one write_file call on the first round of a
+// turn and replies with text once the tool result is in the history.
+func startToolCallMockLLM(t *testing.T) *httptest.Server {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Messages []struct {
+				Role string `json:"role"`
+			} `json:"messages"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		sawTool := len(body.Messages) > 0 && body.Messages[len(body.Messages)-1].Role == "tool"
+
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		delta := map[string]any{"role": "assistant", "content": "done"}
+		finish := "stop"
+		if !sawTool {
+			args, _ := json.Marshal(map[string]string{"file_path": "shared.txt", "content": "x\n"})
+			delta = map[string]any{
+				"role": "assistant",
+				"tool_calls": []map[string]any{{
+					"index":    0,
+					"id":       "call_shared_1",
+					"type":     "function",
+					"function": map[string]any{"name": "write_file", "arguments": string(args)},
+				}},
+			}
+			finish = "tool_calls"
+		}
+		chunk, _ := json.Marshal(map[string]any{
+			"id":      "c-tool",
+			"object":  "chat.completion.chunk",
+			"choices": []map[string]any{{"index": 0, "delta": delta, "finish_reason": finish}},
+		})
+		_, _ = fmt.Fprintf(w, "data: %s\n\ndata: [DONE]\n\n", chunk)
+		if f, ok := w.(http.Flusher); ok {
+			f.Flush()
+		}
+	}))
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+// TestAttachedAppPromptAnsweredByAnotherClient verifies that when another
+// client answers an approval this TUI is showing, the TUI's turn stream gets a
+// StreamPromptResolved naming who answered, the turn still completes, and a
+// late local answer is not sent.
+func TestAttachedAppPromptAnsweredByAnotherClient(t *testing.T) {
+	llm := startToolCallMockLLM(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	cli, _ := startAttachTestDaemon(t, ctx, llm.URL)
+
+	sess, err := cli.SessionNew(ctx, protocol.SessionNewParams{Root: t.TempDir(), Approval: "default"})
+	if err != nil {
+		t.Fatalf("SessionNew: %v", err)
+	}
+	app, _, err := client.AttachSession(ctx, cli, sess.SessionID, "tui-local", nil)
+	if err != nil {
+		t.Fatalf("AttachSession: %v", err)
+	}
+	defer app.Close()
+
+	requests := make(chan string, 1)
+	cli.SubscribeSession(sess.SessionID, func(ev protocol.Event) {
+		if ev.Type == protocol.EventInteractionRequest && ev.Interaction != nil {
+			requests <- ev.Interaction.InteractionID
+		}
+	})
+
+	turn, err := app.HandleInput(ctx, "write it")
+	if err != nil {
+		t.Fatalf("HandleInput: %v", err)
+	}
+
+	var confirm, resolved ui.StreamEvent
+	sawDone := false
+	for ev := range turn {
+		switch ev.Type {
+		case ui.StreamToolConfirm:
+			confirm = ev
+			var id string
+			select {
+			case id = <-requests:
+			case <-ctx.Done():
+				t.Fatal("no interaction_request seen by the other subscriber")
+			}
+			if err := cli.RespondInteraction(ctx, protocol.InteractionRespondParams{
+				SessionID:     sess.SessionID,
+				InteractionID: id,
+				Decision:      protocol.DecisionOnce,
+				ClientID:      "gui-other",
+			}); err != nil {
+				t.Fatalf("RespondInteraction(other client): %v", err)
+			}
+		case ui.StreamPromptResolved:
+			resolved = ev
+			// A late local answer must be dropped, not sent: the buffered
+			// channel accepts it and nothing else should happen.
+			confirm.ConfirmReply <- ui.ConfirmDeny
+		case ui.StreamDone:
+			sawDone = true
+		}
+	}
+
+	if confirm.ConfirmReply == nil {
+		t.Fatal("TUI never received StreamToolConfirm")
+	}
+	if resolved.Type != ui.StreamPromptResolved {
+		t.Fatal("TUI never received StreamPromptResolved after another client answered")
+	}
+	if resolved.ResolvedDecision != ui.ConfirmOnce || !strings.Contains(resolved.Text, "gui-other") {
+		t.Fatalf("StreamPromptResolved = %+v, want approved once by gui-other", resolved)
+	}
+	if !sawDone {
+		t.Fatal("turn stream closed without StreamDone")
+	}
+}
+
 // blockingUI is a ui.UI whose render and status calls block until release is
 // closed, standing in for a stalled Bubble Tea program or a slow Google Chat
 // request.

@@ -1441,6 +1441,37 @@ func (m *model) sendAskAnswer(a ui.AskAnswer) {
 	m.syncViewportContent()
 }
 
+// dismissResolvedPrompt drops a pending confirmation or question that was
+// answered outside this TUI (another client on the same daemon session, or a
+// timeout). Without it the composer keeps intercepting keys for a prompt whose
+// answer would be rejected, and the card stays stuck on its inline menu.
+func (m *model) dismissResolvedPrompt(ev ui.StreamEvent) {
+	if m.confirmReply == nil && m.askReply == nil {
+		return
+	}
+	m.confirmReply = nil
+	m.confirmChoice = 0
+	m.askReply = nil
+	m.askChoice = 0
+	m.askOtherMode = false
+	m.status.Left = ""
+	if c := m.activeCard; c != nil {
+		switch {
+		case c.phase == toolConfirming && c.toolName == wireContinueAgent:
+			m.settleContinueCard(ev.ResolvedDecision)
+		case c.phase == toolConfirming || c.phase == toolAsking:
+			c.phase = toolRunning
+			c.body = ""
+			c.diff = ""
+		}
+	}
+	if ev.Text != "" {
+		m.addBlock(roleInfo, ev.Text)
+	}
+	m.setWorkingLabel(m.busyLabel())
+	m.syncViewportContent()
+}
+
 // clearAskState drops any pending grill-mode ask_user question without sending a
 // reply. Called when a turn ends (StreamDone/StreamError) so a cancelled or
 // failed ask_user does not leave the composer stuck intercepting keystrokes for
@@ -2603,6 +2634,8 @@ func (m *model) handleStreamGen(gen uint64, ev ui.StreamEvent) (tea.Model, tea.C
 		m.status.Left = "answer question"
 		m.followBottom = true
 		m.syncViewportContent()
+	case ui.StreamPromptResolved:
+		m.dismissResolvedPrompt(ev)
 	case ui.StreamToolResult:
 		if c := m.toolCardFor(ev); c != nil {
 			c.body = ev.Text

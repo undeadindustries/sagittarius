@@ -61,6 +61,12 @@ const (
 	// retire it, or the display keeps claiming the model is thinking after it
 	// has been told to stop.
 	StreamThinkingBudget
+	// StreamPromptResolved tells the UI that the pending StreamToolConfirm or
+	// StreamAskUser prompt was answered elsewhere (another client attached to
+	// the same daemon session, or a timeout), so it must stop waiting for local
+	// input. Text is a short note for the scrollback; ResolvedDecision carries
+	// the decision for a tool confirmation.
+	StreamPromptResolved
 )
 
 // AskOption is one selectable answer for a StreamAskUser prompt.
@@ -165,6 +171,9 @@ type StreamEvent struct {
 	AskRecommended int
 	// AskReply is set for StreamAskUser; the TUI sends the user's answer here.
 	AskReply chan AskAnswer
+	// ResolvedDecision is set for StreamPromptResolved when the resolved
+	// prompt was a tool confirmation.
+	ResolvedDecision ConfirmDecision
 }
 
 // SidebarAsker answers a question without disturbing the in-flight turn.

@@ -46,6 +46,10 @@ type AttachedApp struct {
 	openOuts    map[chan ui.StreamEvent]struct{}
 	cachedOps   []protocol.OperationDescriptor
 	statusCache ui.StatusBar
+	// prompts maps an open interaction ID to the channel that releases its
+	// reply goroutine when the daemon reports it resolved (by any client or a
+	// timeout) before this TUI answers. Nil after Close.
+	prompts map[string]openPrompt
 
 	// Events reach the TUI through an ordered queue drained by one goroutine.
 	// onEvent runs on the JSON-RPC notification worker; blocking it on a slow
@@ -82,6 +86,7 @@ func AttachSession(ctx context.Context, c *Client, sessionID, clientID string, t
 		targetUI:  targetUI,
 		latestSeq: snap.LatestSeq,
 		openOuts:  make(map[chan ui.StreamEvent]struct{}),
+		prompts:   make(map[string]openPrompt),
 		statusCache: ui.StatusBar{
 			Mode:   snap.Session.Status.Mode,
 			Left:   snap.Session.Status.Left,
@@ -121,6 +126,10 @@ func (a *AttachedApp) Close() {
 		clear(a.openOuts)
 		a.turnOut = nil
 		a.activeTurn = ""
+		for _, p := range a.prompts {
+			close(p.release)
+		}
+		a.prompts = nil
 		a.mu.Unlock()
 		for _, out := range outs {
 			close(out)
@@ -480,6 +489,11 @@ func (a *AttachedApp) onEvent(ev protocol.Event) {
 		return
 	case protocol.EventTurnDone, protocol.EventSettingsChanged:
 		a.refreshOpsAsync()
+	case protocol.EventInteractionResolved:
+		if mapped, ok := a.promptResolved(ev); ok {
+			a.enqueue(func() { a.deliver(out, tUI, mapped, false) }, false)
+		}
+		return
 	}
 
 	mapped, ok := a.toStreamEvent(ev)
@@ -603,6 +617,7 @@ func (a *AttachedApp) toStreamEvent(ev protocol.Event) (ui.StreamEvent, bool) {
 			return ui.StreamEvent{}, false
 		}
 		in := ev.Interaction
+		release := a.openPrompt(in.InteractionID, in.Kind)
 		if in.Kind == protocol.InteractionAsk {
 			replyCh := make(chan ui.AskAnswer, 1)
 			opts := make([]ui.AskOption, 0, len(in.Options))
@@ -610,8 +625,16 @@ func (a *AttachedApp) toStreamEvent(ev protocol.Event) (ui.StreamEvent, bool) {
 				opts = append(opts, ui.AskOption{Label: o.Label, Description: o.Description})
 			}
 			go func(id string) {
-				ans := <-replyCh
-				_ = a.client.RespondInteraction(context.Background(), protocol.InteractionRespondParams{
+				var ans ui.AskAnswer
+				select {
+				case ans = <-replyCh:
+				case <-release:
+					return
+				}
+				if !a.takePrompt(id, release) {
+					return
+				}
+				a.respond(protocol.InteractionRespondParams{
 					SessionID:     a.sessionID,
 					InteractionID: id,
 					Answer:        &protocol.AskAnswerPayload{Index: ans.Index, Text: ans.Text},
@@ -628,7 +651,15 @@ func (a *AttachedApp) toStreamEvent(ev protocol.Event) (ui.StreamEvent, bool) {
 		}
 		replyCh := make(chan ui.ConfirmDecision, 1)
 		go func(id string) {
-			d := <-replyCh
+			var d ui.ConfirmDecision
+			select {
+			case d = <-replyCh:
+			case <-release:
+				return
+			}
+			if !a.takePrompt(id, release) {
+				return
+			}
 			dec := protocol.DecisionDeny
 			switch d {
 			case ui.ConfirmOnce:
@@ -636,7 +667,7 @@ func (a *AttachedApp) toStreamEvent(ev protocol.Event) (ui.StreamEvent, bool) {
 			case ui.ConfirmSession:
 				dec = protocol.DecisionSession
 			}
-			_ = a.client.RespondInteraction(context.Background(), protocol.InteractionRespondParams{
+			a.respond(protocol.InteractionRespondParams{
 				SessionID:     a.sessionID,
 				InteractionID: id,
 				Decision:      dec,
@@ -655,5 +686,118 @@ func (a *AttachedApp) toStreamEvent(ev protocol.Event) (ui.StreamEvent, bool) {
 		return ui.StreamEvent{Type: ui.StreamDone}, true
 	default:
 		return ui.StreamEvent{}, false
+	}
+}
+
+// openPrompt is an interaction this client is showing and has not answered.
+type openPrompt struct {
+	kind    string
+	release chan struct{}
+}
+
+// openPrompt registers interactionID as shown and returns the channel that
+// releases its reply goroutine. A re-presented prompt (after resync) replaces
+// and releases the earlier registration. After Close it returns an already
+// closed channel so no reply goroutine outlives the app.
+func (a *AttachedApp) openPrompt(interactionID, kind string) chan struct{} {
+	release := make(chan struct{})
+	a.mu.Lock()
+	if a.prompts == nil {
+		a.mu.Unlock()
+		close(release)
+		return release
+	}
+	if prev, ok := a.prompts[interactionID]; ok {
+		close(prev.release)
+	}
+	a.prompts[interactionID] = openPrompt{kind: kind, release: release}
+	a.mu.Unlock()
+	return release
+}
+
+// takePrompt claims interactionID for a local answer. It returns false when
+// the prompt was already resolved or re-presented, so the stale answer is not
+// sent.
+func (a *AttachedApp) takePrompt(interactionID string, release chan struct{}) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	p, ok := a.prompts[interactionID]
+	if !ok || p.release != release {
+		return false
+	}
+	delete(a.prompts, interactionID)
+	return true
+}
+
+// respond sends a local answer. already_resolved is expected when another
+// client answers in the same instant and needs no handling.
+func (a *AttachedApp) respond(p protocol.InteractionRespondParams) {
+	ctx, cancel := context.WithTimeout(context.Background(), backgroundRPCTimeout)
+	defer cancel()
+	_ = a.client.RespondInteraction(ctx, p)
+}
+
+// promptResolved releases the reply goroutine for a prompt resolved by the
+// daemon and, when the answer did not come from this client, returns a
+// StreamPromptResolved event so the UI stops waiting for local input.
+func (a *AttachedApp) promptResolved(ev protocol.Event) (ui.StreamEvent, bool) {
+	a.mu.Lock()
+	p, open := a.prompts[ev.InteractionID]
+	if open {
+		delete(a.prompts, ev.InteractionID)
+		close(p.release)
+	}
+	a.mu.Unlock()
+	if !open || ev.AnsweredBy == a.clientID {
+		return ui.StreamEvent{}, false
+	}
+	out := ui.StreamEvent{
+		Type: ui.StreamPromptResolved,
+		Text: resolvedPromptNote(p.kind, ev.Decision, ev.AnsweredBy),
+	}
+	if p.kind != protocol.InteractionAsk {
+		out.ResolvedDecision = confirmDecisionFromWire(ev.Decision)
+	}
+	return out, true
+}
+
+func confirmDecisionFromWire(decision string) ui.ConfirmDecision {
+	switch decision {
+	case protocol.DecisionOnce:
+		return ui.ConfirmOnce
+	case protocol.DecisionSession:
+		return ui.ConfirmSession
+	default:
+		return ui.ConfirmDeny
+	}
+}
+
+// resolvedPromptNote describes, for the scrollback, who answered a prompt this
+// client was showing. Cancellation and session close need no note: the turn
+// ends on its own right after.
+func resolvedPromptNote(kind, decision, by string) string {
+	isAsk := kind == protocol.InteractionAsk
+	switch by {
+	case "canceled", "closed":
+		return ""
+	case "timeout":
+		if isAsk {
+			return "No answer before the deadline, so the question was skipped."
+		}
+		return "No answer before the deadline, so the tool call was denied."
+	}
+	if isAsk {
+		if decision == "" {
+			return fmt.Sprintf("Question answered by %s.", by)
+		}
+		return fmt.Sprintf("Question answered by %s: %s", by, decision)
+	}
+	switch decision {
+	case protocol.DecisionOnce:
+		return fmt.Sprintf("Tool call approved once by %s.", by)
+	case protocol.DecisionSession:
+		return fmt.Sprintf("Tool call approved for this session by %s.", by)
+	default:
+		return fmt.Sprintf("Tool call denied by %s.", by)
 	}
 }

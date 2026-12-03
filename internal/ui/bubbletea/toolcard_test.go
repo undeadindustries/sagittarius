@@ -478,6 +478,93 @@ func TestStreamToolConfirmWithoutPriorStartCreatesCard(t *testing.T) {
 	}
 }
 
+// TestStreamPromptResolvedDismissesPendingPrompt verifies a prompt answered by
+// another attached client stops intercepting keys, settles the card, and that
+// a later keypress sends nothing to the stale reply channel.
+func TestStreamPromptResolvedDismissesPendingPrompt(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name      string
+		prompt    func(m *model, confirm chan ui.ConfirmDecision, ask chan ui.AskAnswer)
+		decision  ui.ConfirmDecision
+		wantPhase toolPhase
+	}{
+		{
+			name: "tool confirmation resumes running",
+			prompt: func(m *model, confirm chan ui.ConfirmDecision, _ chan ui.AskAnswer) {
+				m.handleStream(ui.StreamEvent{Type: ui.StreamToolStart, ToolName: "write_file", ToolCallID: "c1"})
+				m.handleStream(ui.StreamEvent{Type: ui.StreamToolConfirm, ToolName: "write_file", ToolCallID: "c1", Diff: sampleDiff, ConfirmReply: confirm})
+			},
+			decision:  ui.ConfirmOnce,
+			wantPhase: toolRunning,
+		},
+		{
+			name: "continue prompt denied elsewhere settles as error",
+			prompt: func(m *model, confirm chan ui.ConfirmDecision, _ chan ui.AskAnswer) {
+				m.handleStream(ui.StreamEvent{Type: ui.StreamToolConfirm, ToolName: wireContinueAgent, Text: "Continue?", ConfirmReply: confirm})
+			},
+			decision:  ui.ConfirmDeny,
+			wantPhase: toolError,
+		},
+		{
+			name: "ask_user question resumes running",
+			prompt: func(m *model, _ chan ui.ConfirmDecision, ask chan ui.AskAnswer) {
+				m.handleStream(ui.StreamEvent{Type: ui.StreamToolStart, ToolName: "ask_user", ToolCallID: "a1"})
+				m.handleStream(ui.StreamEvent{
+					Type:        ui.StreamAskUser,
+					ToolName:    "ask_user",
+					ToolCallID:  "a1",
+					AskQuestion: "Which?",
+					AskOptions:  []ui.AskOption{{Label: "A"}, {Label: "B"}},
+					AskReply:    ask,
+				})
+			},
+			wantPhase: toolRunning,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			m := newTestModel()
+			confirm := make(chan ui.ConfirmDecision, 1)
+			ask := make(chan ui.AskAnswer, 1)
+			tc.prompt(m, confirm, ask)
+			if m.confirmReply == nil && m.askReply == nil {
+				t.Fatal("prompt was not pending before resolution")
+			}
+
+			m.handleStream(ui.StreamEvent{
+				Type:             ui.StreamPromptResolved,
+				Text:             "Answered by gui-other.",
+				ResolvedDecision: tc.decision,
+			})
+
+			if m.confirmReply != nil || m.askReply != nil {
+				t.Fatal("prompt still pending after StreamPromptResolved")
+			}
+			if m.status.Left != "" {
+				t.Errorf("status.Left = %q, want cleared", m.status.Left)
+			}
+			if m.activeCard == nil {
+				t.Fatal("no active card after resolution")
+			}
+			if m.activeCard.phase != tc.wantPhase {
+				t.Fatalf("card phase = %v, want %v", m.activeCard.phase, tc.wantPhase)
+			}
+
+			m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("1")})
+			m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+			select {
+			case d := <-confirm:
+				t.Fatalf("stale confirm reply sent after resolution: %v", d)
+			case a := <-ask:
+				t.Fatalf("stale ask reply sent after resolution: %+v", a)
+			default:
+			}
+		})
+	}
+}
+
 func TestStreamToolConfirmContinueDenySettlesError(t *testing.T) {
 	t.Parallel()
 	m := newTestModel()
