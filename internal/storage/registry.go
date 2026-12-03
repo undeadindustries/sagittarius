@@ -27,7 +27,10 @@ const (
 var slugStripRe = regexp.MustCompile(`[^a-z0-9]+`)
 
 // registryData is the on-disk projects.json shape: absolute path -> slug.
+// Version records which one-time migrations have run; older binaries ignore
+// and drop the field, which only makes the idempotent migration run again.
 type registryData struct {
+	Version  int               `json:"version,omitempty"`
 	Projects map[string]string `json:"projects"`
 }
 
@@ -36,6 +39,7 @@ type registryData struct {
 // ProjectRegistry (packages/core/src/config/projectRegistry.ts).
 type projectRegistry struct {
 	registryPath string
+	tmpDir       string // ~/.sagittarius/tmp, parent of tmp/<slug>/chats
 	baseDirs     []string
 }
 
@@ -54,6 +58,7 @@ func newProjectRegistry() (*projectRegistry, error) {
 	}
 	return &projectRegistry{
 		registryPath: filepath.Join(dir, projectsFileName),
+		tmpDir:       tmp,
 		baseDirs:     []string{tmp, history},
 	}, nil
 }
@@ -76,11 +81,22 @@ func (r *projectRegistry) shortID(projectPath string) (string, error) {
 	defer release()
 
 	data := r.load()
+	dirty := false
+	if data.Version < registryVersionAliasesMerged {
+		r.mergeAliasSlugs(&data)
+		data.Version = registryVersionAliasesMerged
+		dirty = true
+	}
 
 	if slug, ok := data.Projects[normalized]; ok {
 		if r.verifySlugOwnership(slug, normalized) {
 			if err := r.ensureOwnershipMarkers(slug, normalized); err != nil {
 				return "", err
+			}
+			if dirty {
+				if err := r.save(data); err != nil {
+					return "", err
+				}
 			}
 			return slug, nil
 		}
@@ -258,9 +274,10 @@ func (r *projectRegistry) normalizePath(p string) (string, error) {
 // daemon session matching) must agree on one spelling of a directory, or a
 // project reached through a symlink (macOS /var -> /private/var, a symlinked
 // checkout) splits its state across two slugs. A root that does not exist yet
-// falls back to its cleaned form so callers can still register it; ownership
-// markers written under an older, unresolved spelling resolve to the same key,
-// which keeps existing slugs.
+// falls back to its cleaned form so callers can still register it. Ownership
+// markers written under an older, unresolved spelling resolve to the same key.
+// When the old behavior had already split one directory across two slugs,
+// mergeAliasSlugs links the stranded chats into the surviving slug.
 func CanonicalRoot(p string) (string, error) {
 	p = strings.TrimSpace(p)
 	if p == "" {

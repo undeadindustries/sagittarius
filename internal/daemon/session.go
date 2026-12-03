@@ -58,8 +58,9 @@ type managedSession struct {
 	// that is starting, while keeping ms.mu non-blocking for event streaming.
 	opMu sync.Mutex
 	// builtGlobalVer and builtProjectVer record the settings versions the
-	// runner was last built from (guarded by opMu) so a store change event and
-	// the RPC writer that caused it do not both rebuild.
+	// runner was last built from (guarded by opMu) so duplicate store change
+	// events skip redundant rebuilds. Only paths that actually Refresh and
+	// rebuild may advance them; see withIdleOp.
 	builtGlobalVer  uint64
 	builtProjectVer uint64
 

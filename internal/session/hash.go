@@ -23,5 +23,5 @@ func ChatsDir(projectRoot string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return filepath.Join(tmpDir, "chats"), nil
+	return filepath.Join(tmpDir, storage.ChatsDirName), nil
 }

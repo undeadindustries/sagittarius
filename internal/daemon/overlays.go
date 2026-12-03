@@ -83,7 +83,13 @@ func (ms *managedSession) emitCurrentStatus() protocol.StatusSnapshot {
 
 // withIdleOp serializes App-level dialog mutations against turn starts and
 // settings rebuilds, rejecting mutations that swap the runner while a turn is
-// in progress and recording the updated settings versions afterwards.
+// in progress.
+//
+// It deliberately never advances builtGlobalVer/builtProjectVer: fn may save
+// settings without rebuilding the runner, or another writer may bump a store
+// between fn's rebuild and its return. Marking those versions as built would
+// make the queued rebuildForSettings skip and leave the runner on stale
+// settings. The cost is at most one redundant rebuild after a dialog write.
 func (ms *managedSession) withIdleOp(fn func() error) error {
 	ms.opMu.Lock()
 	defer ms.opMu.Unlock()
@@ -96,10 +102,6 @@ func (ms *managedSession) withIdleOp(fn func() error) error {
 	}
 	if err := fn(); err != nil {
 		return err
-	}
-	if ms.eng.Docs != nil {
-		ms.builtGlobalVer = ms.eng.Docs.GlobalVersion()
-		ms.builtProjectVer = ms.eng.Docs.ProjectVersion()
 	}
 	ms.emitCurrentStatus()
 	return nil
