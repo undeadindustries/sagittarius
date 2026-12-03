@@ -314,6 +314,12 @@ func ClearProviderSetting(settings *config.Settings, providerID, key string) err
 		cfg.BaseURL = ""
 	case "workspaceId":
 		cfg.WorkspaceID = ""
+	case "project":
+		cfg.Project = ""
+	case "location":
+		cfg.Location = ""
+	case "credentialsFile":
+		cfg.CredentialsFile = ""
 	case "promptMode":
 		cfg.PromptMode = ""
 	case "personality":

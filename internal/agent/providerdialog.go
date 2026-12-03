@@ -97,7 +97,10 @@ func (a *App) scopeDocument(scope config.SettingScope) *config.Settings {
 // connectionSettingKeys decide where requests and the API key go. They are
 // global-only (the merge ignores them in a project file), so a project-scoped
 // edit of one is written globally rather than saved where it has no effect.
-var connectionSettingKeys = map[string]bool{"baseUrl": true, "wireFormat": true, "workspaceId": true}
+var connectionSettingKeys = map[string]bool{
+	"baseUrl": true, "wireFormat": true, "workspaceId": true,
+	"project": true, "location": true, "credentialsFile": true,
+}
 
 // settingScope routes key to the global tier when it is a connection field.
 func settingScope(key string, scope config.SettingScope) config.SettingScope {
@@ -299,6 +302,9 @@ func discoverModelInfos(ctx context.Context, settings *config.Settings, id strin
 			}
 		}
 		return ""
+	}
+	if endpoint.Vertex != nil {
+		return provider.DiscoverVertexModels(ctx, endpoint.Vertex)
 	}
 	if endpoint.WireFormat == config.WireFormatGemini {
 		return provider.DiscoverGeminiModels(ctx, resolveBearer(), nil)

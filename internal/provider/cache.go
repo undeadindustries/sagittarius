@@ -30,6 +30,9 @@ type generatorCacheKey struct {
 	useResponseChaining  bool
 	systemPromptOverride string
 	toolsEnabled         bool
+	// vertex is a hash of the Vertex AI inputs (stored key, key file,
+	// project, location, ADC environment); empty for other providers.
+	vertex string
 }
 
 // GeneratorCache is a session-scoped cache of ContentGenerator instances.
@@ -82,8 +85,10 @@ func (c *GeneratorCache) GetOrCreate(ctx context.Context, settings *config.Setti
 	// incorporated into the key. Errors are intentionally ignored here: if the
 	// key is missing or invalid, NewContentGenerator will fail and surface the
 	// error with proper context — we don't want to suppress that.
-	var bearer string
-	if key, kErr := resolveAPIKey(ctx, endpoint.ProviderID); kErr == nil {
+	var bearer, vertex string
+	if endpoint.Vertex != nil {
+		vertex = vertexCacheIdentity(ctx, endpoint.Vertex)
+	} else if key, kErr := resolveAPIKey(ctx, endpoint.ProviderID); kErr == nil {
 		bearer = key
 	}
 
@@ -101,6 +106,7 @@ func (c *GeneratorCache) GetOrCreate(ctx context.Context, settings *config.Setti
 		useResponseChaining:  endpoint.UseResponseChaining,
 		systemPromptOverride: endpoint.SystemPromptOverride,
 		toolsEnabled:         endpoint.ToolsEnabled,
+		vertex:               vertex,
 	}
 
 	c.mu.Lock()

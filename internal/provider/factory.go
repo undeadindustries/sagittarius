@@ -26,6 +26,9 @@ func NewContentGenerator(ctx context.Context, settings *config.Settings) (Conten
 
 	switch endpoint.WireFormat {
 	case config.WireFormatGemini:
+		if endpoint.Vertex != nil {
+			return newGeminiVertexGenerator(ctx, endpoint)
+		}
 		return newGeminiGenerator(ctx, settings, endpoint)
 	case config.WireFormatOpenAIChat:
 		return newOpenAIChatGenerator(ctx, settings, endpoint)

@@ -202,15 +202,18 @@ func TestParityProviderList(t *testing.T) {
 		t.Fatal("slash registry missing 'models' command")
 	}
 
-	// Gemini is the only native built-in (it needs the genai SDK, has no base
-	// URL, and uses GEMINI_API_KEY/GOOGLE_API_KEY). OpenAI + OpenAI-Responses and
-	// the other big-name providers are now preset templates that produce ordinary
-	// providers.custom entries (see internal/config/provider_presets.go).
-	if _, ok := config.LookupBuiltInProvider("gemini-apikey"); !ok {
-		t.Error("built-in provider \"gemini-apikey\" missing from config.BuiltInProviders")
+	// The genai-SDK providers are the only native built-ins (no base URL, SDK
+	// clients): Gemini with GEMINI_API_KEY/GOOGLE_API_KEY, and Vertex AI with
+	// Google Cloud credentials. OpenAI + OpenAI-Responses and the other big-name
+	// providers are preset templates that produce ordinary providers.custom
+	// entries (see internal/config/provider_presets.go).
+	for _, id := range []string{"gemini-apikey", "gemini-vertex"} {
+		if _, ok := config.LookupBuiltInProvider(id); !ok {
+			t.Errorf("built-in provider %q missing from config.BuiltInProviders", id)
+		}
 	}
-	if len(config.BuiltInProviders) != 1 {
-		t.Errorf("config.BuiltInProviders has %d entries, want 1 (gemini-apikey only)",
+	if len(config.BuiltInProviders) != 2 {
+		t.Errorf("config.BuiltInProviders has %d entries, want 2 (gemini-apikey, gemini-vertex)",
 			len(config.BuiltInProviders))
 	}
 	// openai + openai-responses + anthropic must remain resolvable as presets.

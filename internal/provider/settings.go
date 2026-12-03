@@ -553,11 +553,17 @@ func InstanceConfig(settings *config.Settings, providerID string) *config.Provid
 // configured default model so /models is never empty for a usable provider.
 func ActiveModelsFor(settings *config.Settings, providerID string) []string {
 	id := config.NormalizeProviderID(providerID)
-	if inst := providerInstance(settings, id); inst != nil && len(inst.ActiveModels) > 0 {
+	inst := providerInstance(settings, id)
+	if inst != nil && len(inst.ActiveModels) > 0 {
 		out := make([]string, len(inst.ActiveModels))
 		copy(out, inst.ActiveModels)
 		SortModelIDs(out)
 		return out
+	}
+	// Vertex AI needs a Google Cloud project, so unlike the Gemini default it
+	// is not offered in model pickers until the user has configured it.
+	if inst == nil && id == string(config.BuiltInGeminiVertex) {
+		return nil
 	}
 	endpoint, err := ResolveEndpointForProvider(settings, id)
 	if err != nil {
@@ -586,6 +592,15 @@ func InstanceSettingValues(settings *config.Settings, providerID string) map[str
 	}
 	if inst.WorkspaceID != "" {
 		out["workspaceId"] = inst.WorkspaceID
+	}
+	if inst.Project != "" {
+		out["project"] = inst.Project
+	}
+	if inst.Location != "" {
+		out["location"] = inst.Location
+	}
+	if inst.CredentialsFile != "" {
+		out["credentialsFile"] = inst.CredentialsFile
 	}
 	if inst.PromptMode != "" {
 		out["promptMode"] = string(inst.PromptMode)
@@ -700,6 +715,22 @@ func assignInstanceSetting(cfg *config.ProviderInstanceConfig, key, value string
 			return err
 		}
 		cfg.WorkspaceID = strings.TrimSpace(value)
+	case "project":
+		if err := ValidateVertexProject(value); err != nil {
+			return err
+		}
+		cfg.Project = value
+	case "location":
+		if err := ValidateVertexLocation(value); err != nil {
+			return err
+		}
+		cfg.Location = value
+	case "credentialsFile":
+		path, err := ExpandCredentialsPath(value)
+		if err != nil {
+			return err
+		}
+		cfg.CredentialsFile = path
 	case "promptMode":
 		mode := config.PromptMode(value)
 		if mode != config.PromptModeLite && mode != config.PromptModeFull {

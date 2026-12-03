@@ -50,6 +50,14 @@ type ProviderInstanceConfig struct {
 	UseResponseChaining  *bool               `json:"useResponseChaining,omitempty"`
 	WireFormat           WireFormat          `json:"wireFormat,omitempty"`
 	WorkspaceID          string              `json:"workspaceId,omitempty"`
+	// Project, Location, and CredentialsFile configure the Vertex AI provider
+	// (gemini-vertex): the Google Cloud project billed for requests, the
+	// Vertex location ("global" or a region), and an optional path to a
+	// service-account key file. All three are connection fields, so they are
+	// global-only.
+	Project         string `json:"project,omitempty"`
+	Location        string `json:"location,omitempty"`
+	CredentialsFile string `json:"credentialsFile,omitempty"`
 	// ShowThinking reveals the model reasoning box for this provider. Nil
 	// inherits the global ui.showThinking; per-model entries can override it.
 	ShowThinking *bool `json:"showThinking,omitempty"`

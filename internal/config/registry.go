@@ -66,10 +66,11 @@ type BuiltInProvider struct {
 }
 
 // BuiltInProviders maps built-in provider ids to their registry defaults.
-// Gemini is the only native built-in: it needs the genai SDK, has no base URL,
-// and uses GEMINI_API_KEY/GOOGLE_API_KEY. Every other known provider (OpenAI,
-// OpenRouter, Anthropic, …) is a ProviderPreset template that materializes an
-// ordinary providers.custom.<id> definition (AD-072).
+// The genai-SDK providers are the only native built-ins because they have no
+// base URL: Gemini (GEMINI_API_KEY/GOOGLE_API_KEY) and Vertex AI (Google Cloud
+// credentials). Every other known provider (OpenAI, OpenRouter, Anthropic, …)
+// is a ProviderPreset template that materializes an ordinary
+// providers.custom.<id> definition (AD-072).
 var BuiltInProviders = map[BuiltInProviderID]BuiltInProvider{
 	BuiltInGeminiAPIKey: {
 		ID:                  BuiltInGeminiAPIKey,
@@ -81,7 +82,22 @@ var BuiltInProviders = map[BuiltInProviderID]BuiltInProvider{
 		DefaultContextLimit: 1_048_576,
 		RequiresAPIKey:      true,
 	},
+	BuiltInGeminiVertex: {
+		ID:                  BuiltInGeminiVertex,
+		DisplayName:         "Vertex AI",
+		DefaultBaseURL:      "",
+		APIKeyEnvVar:        "",
+		WireFormat:          WireFormatGemini,
+		DefaultModel:        "gemini-2.5-pro",
+		DefaultContextLimit: 1_048_576,
+		RequiresAPIKey:      false,
+	},
 }
+
+// VertexDefaultLocation is the Vertex AI location used when neither settings
+// nor GOOGLE_CLOUD_LOCATION name one. "global" serves current Gemini models
+// without pinning requests to a single region.
+const VertexDefaultLocation = "global"
 
 // LookupBuiltInProvider returns the registry entry for id, or false if unknown.
 func LookupBuiltInProvider(id string) (BuiltInProvider, bool) {
@@ -121,6 +137,8 @@ func NormalizeProviderID(id string) string {
 	switch strings.ToLower(strings.TrimSpace(id)) {
 	case "gemini":
 		return string(BuiltInGeminiAPIKey)
+	case "vertex", "vertex-ai", "vertexai":
+		return string(BuiltInGeminiVertex)
 	default:
 		return strings.TrimSpace(id)
 	}
@@ -128,8 +146,11 @@ func NormalizeProviderID(id string) string {
 
 // ProviderDisplayID returns the short id shown in /providers list and completion.
 func ProviderDisplayID(canonicalID string) string {
-	if canonicalID == string(BuiltInGeminiAPIKey) {
+	switch canonicalID {
+	case string(BuiltInGeminiAPIKey):
 		return "gemini"
+	case string(BuiltInGeminiVertex):
+		return "vertex"
 	}
 	return canonicalID
 }
@@ -271,8 +292,15 @@ func ProviderWireFormat(id string, custom *CustomProviderDefinition) WireFormat 
 	return ""
 }
 
+// vertexSettingKeys are the Vertex AI connection keys, editable only for
+// gemini-vertex on top of the Gemini wire-format keys.
+var vertexSettingKeys = []string{"project", "location", "credentialsFile"}
+
 // ValidSettingKeysForProvider returns the editable leaf keys for a provider id,
 // resolving its wire format from the registry or custom definition.
 func ValidSettingKeysForProvider(id string, custom *CustomProviderDefinition) []string {
+	if NormalizeProviderID(id) == string(BuiltInGeminiVertex) {
+		return append(append([]string(nil), vertexSettingKeys...), geminiSettingKeys...)
+	}
 	return ValidSettingKeys(ProviderWireFormat(id, custom))
 }

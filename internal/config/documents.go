@@ -628,26 +628,41 @@ func mergeProviders(global, project *ProvidersSettings) *ProvidersSettings {
 // with whatever repository was cloned, so letting it set baseUrl or wireFormat
 // would let that repository redirect the user's credentials.
 func stripProjectConnection(providerID string, inst *ProviderInstanceConfig) *ProviderInstanceConfig {
-	if inst == nil || (inst.BaseURL == "" && inst.WireFormat == "" && inst.WorkspaceID == "") {
+	if !hasConnectionFields(inst) {
 		return inst
 	}
 	out := *inst
-	if out.BaseURL != "" {
-		slog.Warn("ignoring project settings field; connection fields are global-only",
-			"provider", providerID, "field", "baseUrl")
-		out.BaseURL = ""
+	for _, f := range []struct {
+		name  string
+		value *string
+	}{
+		{"baseUrl", &out.BaseURL},
+		{"workspaceId", &out.WorkspaceID},
+		{"project", &out.Project},
+		{"location", &out.Location},
+		{"credentialsFile", &out.CredentialsFile},
+	} {
+		if *f.value != "" {
+			slog.Warn("ignoring project settings field; connection fields are global-only",
+				"provider", providerID, "field", f.name)
+			*f.value = ""
+		}
 	}
 	if out.WireFormat != "" {
 		slog.Warn("ignoring project settings field; connection fields are global-only",
 			"provider", providerID, "field", "wireFormat")
 		out.WireFormat = ""
 	}
-	if out.WorkspaceID != "" {
-		slog.Warn("ignoring project settings field; connection fields are global-only",
-			"provider", providerID, "field", "workspaceId")
-		out.WorkspaceID = ""
-	}
 	return &out
+}
+
+// hasConnectionFields reports whether inst sets any field that decides where
+// requests go or which credentials sign them. A project file may point a Vertex
+// provider at an attacker's project or key file just as easily as it could
+// redirect a baseUrl, so the Vertex fields are connection fields too.
+func hasConnectionFields(inst *ProviderInstanceConfig) bool {
+	return inst != nil && (inst.BaseURL != "" || inst.WireFormat != "" || inst.WorkspaceID != "" ||
+		inst.Project != "" || inst.Location != "" || inst.CredentialsFile != "")
 }
 
 // stripProjectConnectionRaw is stripProjectConnection for a still-encoded
@@ -659,7 +674,7 @@ func stripProjectConnectionRaw(providerID string, raw json.RawMessage) (json.Raw
 		slog.Warn("ignoring undecodable project provider block", "provider", providerID, "error", err)
 		return nil, false
 	}
-	if inst.BaseURL == "" && inst.WireFormat == "" && inst.WorkspaceID == "" {
+	if !hasConnectionFields(&inst) {
 		return raw, true
 	}
 	out, err := json.Marshal(stripProjectConnection(providerID, &inst))

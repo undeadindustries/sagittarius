@@ -46,6 +46,18 @@ type EndpointConfig struct {
 	Temperature          *float64
 	SystemPromptOverride string
 	ToolsEnabled         bool
+	// Vertex holds the Vertex AI connection settings; nil for every provider
+	// except gemini-vertex.
+	Vertex *VertexEndpoint
+}
+
+// VertexEndpoint is the configured (not yet resolved) Vertex AI connection.
+// Empty Project or Location fall back to the environment and the
+// service-account key at generator build time.
+type VertexEndpoint struct {
+	Project         string
+	Location        string
+	CredentialsFile string
 }
 
 // ExtractServerRoot normalizes a provider URL to a server root suitable for
@@ -208,6 +220,10 @@ func geminiEndpointConfig(
 	providerID string,
 	def config.BuiltInProvider,
 ) (EndpointConfig, error) {
+	// providers.active may hold an alias ("gemini", "vertex"); the Vertex
+	// branch and instance lookup must see the canonical id or an aliased
+	// Vertex selection would silently fall back to the API-key backend.
+	providerID = config.NormalizeProviderID(providerID)
 	inst := providerInstance(settings, providerID)
 	wireFormat := def.WireFormat
 	if inst != nil && inst.WireFormat != "" {
@@ -217,6 +233,15 @@ func geminiEndpointConfig(
 	if inst != nil && inst.Model != "" {
 		model = inst.Model
 	}
+	var vertex *VertexEndpoint
+	if providerID == string(config.BuiltInGeminiVertex) {
+		vertex = &VertexEndpoint{}
+		if inst != nil {
+			vertex.Project = strings.TrimSpace(inst.Project)
+			vertex.Location = strings.TrimSpace(inst.Location)
+			vertex.CredentialsFile = strings.TrimSpace(inst.CredentialsFile)
+		}
+	}
 	return withStallTimeouts(EndpointConfig{
 		ProviderID:      providerID,
 		Model:           model,
@@ -225,6 +250,7 @@ func geminiEndpointConfig(
 		RequiresAPIKey:  def.RequiresAPIKey,
 		ToolCallParsing: resolveToolCallParsing(inst),
 		ToolsEnabled:    resolveToolsEnabled(inst),
+		Vertex:          vertex,
 	}, inst), nil
 }
 

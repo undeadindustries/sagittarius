@@ -94,6 +94,9 @@ type GeminiConfig struct {
 	Model    string
 	Timeout  time.Duration
 	Streamer geminiStreamer
+	// Client is a pre-built genai client (the Vertex AI backend builds one
+	// with Google credentials). When set, APIKey is ignored.
+	Client *genai.Client
 	// ProviderID names the provider in stall errors. FirstTokenTimeout
 	// bounds the wait for the first chunk; zero disables it.
 	ProviderID        string
@@ -102,6 +105,9 @@ type GeminiConfig struct {
 
 // NewGeminiGenerator constructs a GeminiGenerator backed by the official genai SDK.
 func NewGeminiGenerator(ctx context.Context, cfg GeminiConfig) (*GeminiGenerator, error) {
+	if cfg.Streamer == nil && cfg.Client != nil {
+		cfg.Streamer = newGeminiStreamerFromClient(cfg.Client)
+	}
 	if cfg.Streamer == nil {
 		if cfg.APIKey == "" {
 			return nil, fmt.Errorf("gemini generator: api key is required")

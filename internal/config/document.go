@@ -11,7 +11,6 @@ var reservedProviderKeys = map[string]struct{}{
 	"openai":           {},
 	"gemini-apikey":    {},
 	"gemini-oauth":     {},
-	"gemini-vertex":    {},
 	"openai-responses": {},
 }
 
@@ -52,6 +51,9 @@ func unmarshalProviderInstance(raw json.RawMessage) (*ProviderInstanceConfig, er
 		"useResponseChaining": func(b json.RawMessage) error { return json.Unmarshal(b, &cfg.UseResponseChaining) },
 		"wireFormat":          func(b json.RawMessage) error { return json.Unmarshal(b, &cfg.WireFormat) },
 		"workspaceId":         func(b json.RawMessage) error { return json.Unmarshal(b, &cfg.WorkspaceID) },
+		"project":             func(b json.RawMessage) error { return json.Unmarshal(b, &cfg.Project) },
+		"location":            func(b json.RawMessage) error { return json.Unmarshal(b, &cfg.Location) },
+		"credentialsFile":     func(b json.RawMessage) error { return json.Unmarshal(b, &cfg.CredentialsFile) },
 		"toolOutputMaskingEnabled": func(b json.RawMessage) error {
 			return json.Unmarshal(b, &cfg.ToolOutputMaskingEnabled)
 		},
@@ -124,6 +126,9 @@ func marshalProviderInstance(cfg *ProviderInstanceConfig) (json.RawMessage, erro
 		{"useResponseChaining", cfg.UseResponseChaining},
 		{"wireFormat", cfg.WireFormat},
 		{"workspaceId", cfg.WorkspaceID},
+		{"project", cfg.Project},
+		{"location", cfg.Location},
+		{"credentialsFile", cfg.CredentialsFile},
 		{"toolOutputMaskingEnabled", cfg.ToolOutputMaskingEnabled},
 		{"toolOutputMaskingProtectionFraction", cfg.ToolOutputMaskingProtectionFraction},
 		{"toolOutputMaskingPrunableFraction", cfg.ToolOutputMaskingPrunableFraction},

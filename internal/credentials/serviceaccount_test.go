@@ -169,6 +169,18 @@ func TestVertexServiceAccountRejectsInvalidBeforeStoring(t *testing.T) {
 	}
 }
 
+func TestGeminiEnvKeysNeverResolveForVertex(t *testing.T) {
+	t.Cleanup(LockTestGlobals())
+	ctx := testContext(t)
+	useMemoryStores(t)
+	withEnv(t, "GEMINI_API_KEY", "gemini-key")
+	withEnv(t, "GOOGLE_API_KEY", "google-key")
+
+	if key, err := ResolveProviderAPIKey(ctx, string(config.BuiltInGeminiVertex)); err == nil {
+		t.Fatalf("Vertex resolved an API key %q from the Gemini environment", key)
+	}
+}
+
 // tooBigStore behaves like a macOS keychain that rejects oversized entries.
 type tooBigStore struct{ memoryStore }
 
