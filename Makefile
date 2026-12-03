@@ -47,8 +47,11 @@ test:
 
 # e2e runs the live end-to-end suite against real providers using cheap models.
 # Requires at least one provider API key (Gemini, OpenAI). Makes billable calls.
+# SAGITTARIUS_TEST_REAL_CREDENTIALS lets the test binary read the developer's
+# keychain and credentials file to discover keys; every other test run is
+# isolated from them. Subprocesses still get a throwaway SAGITTARIUS_HOME.
 e2e: $(BINARY)
-	SAGITTARIUS_E2E_LIVE=1 SAGITTARIUS_BIN=$(abspath $(BINARY)) $(GO) test -count=1 ./tests/e2e/...
+	SAGITTARIUS_E2E_LIVE=1 SAGITTARIUS_TEST_REAL_CREDENTIALS=1 SAGITTARIUS_BIN=$(abspath $(BINARY)) $(GO) test -count=1 ./tests/e2e/...
 
 # e2e-mock runs the same scenario table against an in-process mock; no keys.
 e2e-mock: $(BINARY)

@@ -3,6 +3,7 @@ package provider
 import (
 	"context"
 	"errors"
+	"os"
 	"testing"
 	"time"
 
@@ -29,13 +30,23 @@ func geminiLiveModel() string {
 	return ep.Model
 }
 
+// envGeminiLive opts into TestGeminiThoughtSignatureLive, which reads the
+// developer's real settings and API key and makes a billable call.
+const envGeminiLive = "SAGITTARIUS_E2E_GEMINI"
+
 // TestGeminiThoughtSignatureLive reproduces the multi-step tool-calling flow
 // that triggered the 400 "missing thought_signature" error. It uses the API
-// key stored by the app (env -> keychain/file store) and is skipped when no
-// key is configured.
+// key stored by the app (env -> keychain/file store) and is skipped unless
+// opted in, or when no key is configured.
 //
-// Run with: go test ./internal/provider -run TestGeminiThoughtSignatureLive -v -count=1
+// Run with:
+//
+//	SAGITTARIUS_E2E_GEMINI=1 SAGITTARIUS_TEST_REAL_CREDENTIALS=1 \
+//	go test ./internal/provider -run TestGeminiThoughtSignatureLive -v -count=1
 func TestGeminiThoughtSignatureLive(t *testing.T) {
+	if os.Getenv(envGeminiLive) != "1" {
+		t.Skipf("set %s=1 and SAGITTARIUS_TEST_REAL_CREDENTIALS=1 to run (billable)", envGeminiLive)
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 

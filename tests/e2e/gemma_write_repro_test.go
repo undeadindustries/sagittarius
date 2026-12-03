@@ -188,9 +188,10 @@ func TestE2E_MockGemmaWriteFileWireLog(t *testing.T) {
 // output, and records whether the file was fixed without writing an ejection
 // marker back to disk.
 //
-// Run (uses your ~/.sagittarius credentials and makes a billable API call):
+// Run (uses your stored credentials and makes a billable API call):
 //
-//	SAGITTARIUS_E2E_GEMMA_WRITE=1 go test -v ./tests/e2e/ -run LiveGemmaWriteFileRepro -timeout 3m
+//	SAGITTARIUS_E2E_GEMMA_WRITE=1 SAGITTARIUS_TEST_REAL_CREDENTIALS=1 \
+//	go test -v ./tests/e2e/ -run LiveGemmaWriteFileRepro -timeout 3m
 func TestE2E_LiveGemmaWriteFileRepro(t *testing.T) {
 	if mockMode() {
 		t.Skip("mock mode: live Gemma repro skipped")
@@ -216,6 +217,7 @@ func TestE2E_LiveGemmaWriteFileRepro(t *testing.T) {
 
 	session := fmt.Sprintf("gemma-write-repro-%d", os.Getpid())
 	env := append(os.Environ(),
+		"SAGITTARIUS_HOME="+liveHome(t),
 		"SAGITTARIUS_SESSION_ID="+session,
 		"GEMINI_PROVIDER=openrouter",
 	)

@@ -61,6 +61,10 @@ func TestWritesSinceFiltersToOwnReads(t *testing.T) {
 	r.RecordRead("parent", "/repo/a.go")
 	r.RecordRead("parent", "/repo/b.go")
 	start := time.Now()
+	// macOS time.Now has microsecond resolution; without this the writes can
+	// share start's timestamp and fail WritesSince's strict After check.
+	for !time.Now().After(start) {
+	}
 
 	r.RecordWrite("child", "/repo/a.go")
 	r.RecordWrite("child", "/repo/unread.go")

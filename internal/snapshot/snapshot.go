@@ -76,7 +76,10 @@ type change struct {
 
 // Manager tracks per-session file changes.
 type Manager struct {
-	root         string
+	root string
+	// spelledRoot is projectRoot as the caller passed it (cleaned). Paths built
+	// from that spelling instead of a symlink-resolved one still map into root.
+	spelledRoot  string
 	indexPath    string
 	maxFileBytes int
 	fs           FileSystem
@@ -122,6 +125,7 @@ func NewManager(projectRoot, sessionID string, opts Options) (*Manager, error) {
 	}
 	m := &Manager{
 		root:         root,
+		spelledRoot:  filepath.Clean(strings.TrimSpace(projectRoot)),
 		indexPath:    filepath.Join(snapDir, sanitizeSessionID(sessionID)+".jsonl"),
 		maxFileBytes: max,
 		fs:           fsys,
@@ -476,7 +480,17 @@ func (m *Manager) readCapped(absPath string) (content string, existed bool, skip
 }
 
 func (m *Manager) relPath(absPath string) (string, bool) {
-	rel, err := filepath.Rel(m.root, absPath)
+	if rel, ok := relUnder(m.root, absPath); ok {
+		return rel, true
+	}
+	if m.spelledRoot != m.root {
+		return relUnder(m.spelledRoot, absPath)
+	}
+	return "", false
+}
+
+func relUnder(root, absPath string) (string, bool) {
+	rel, err := filepath.Rel(root, absPath)
 	if err != nil {
 		return "", false
 	}
@@ -506,22 +520,11 @@ func (m *Manager) appendIndexLocked(c change) {
 // root must be canonicalized the same way or relPath rejects every capture when
 // the working directory is reached through a symlink.
 func canonicalRoot(projectRoot string) (string, error) {
-	projectRoot = strings.TrimSpace(projectRoot)
-	if projectRoot == "" {
-		return "", fmt.Errorf("snapshot: project root is required")
-	}
-	if !filepath.IsAbs(projectRoot) {
-		return "", fmt.Errorf("snapshot: project root %q must be an absolute path", projectRoot)
-	}
-	clean := filepath.Clean(projectRoot)
-	real, err := filepath.EvalSymlinks(clean)
+	root, err := storage.CanonicalRoot(projectRoot)
 	if err != nil {
-		if !os.IsNotExist(err) {
-			return "", fmt.Errorf("snapshot: eval symlinks: %w", err)
-		}
-		real = clean
+		return "", fmt.Errorf("snapshot: project root: %w", err)
 	}
-	return real, nil
+	return root, nil
 }
 
 func sanitizeSessionID(id string) string {

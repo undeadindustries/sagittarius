@@ -358,11 +358,31 @@ func TestProtocolV2ReconnectReplayAndStalledClientResync(t *testing.T) {
 		t.Fatalf("SessionNew: %v", err)
 	}
 
+	// SubQueueCap applies to every subscriber, so the fast client can overflow
+	// too when its pump is briefly descheduled. It then recovers like a real
+	// client: re-attach after the last seq it saw (replay ring) and drop
+	// replayed duplicates.
 	var fastMu sync.Mutex
 	var fastEvents []protocol.Event
+	var fastLastSeq uint64
 	turnDone := make(chan struct{}, 8)
+	fastResync := make(chan struct{}, 1)
 	fast.SubscribeSession(sess.SessionID, func(ev protocol.Event) {
+		if ev.Type == protocol.EventResyncRequired {
+			select {
+			case fastResync <- struct{}{}:
+			default:
+			}
+			return
+		}
 		fastMu.Lock()
+		if ev.Seq != 0 && ev.Seq <= fastLastSeq {
+			fastMu.Unlock()
+			return
+		}
+		if ev.Seq != 0 {
+			fastLastSeq = ev.Seq
+		}
 		fastEvents = append(fastEvents, ev)
 		fastMu.Unlock()
 		if ev.Type == protocol.EventTurnDone {
@@ -427,10 +447,21 @@ func TestProtocolV2ReconnectReplayAndStalledClientResync(t *testing.T) {
 	}}); err != nil {
 		t.Fatalf("Prompt: %v", err)
 	}
-	select {
-	case <-turnDone:
-	case <-ctx.Done():
-		t.Fatal("fast client blocked by slow subscriber")
+waitTurn:
+	for {
+		select {
+		case <-turnDone:
+			break waitTurn
+		case <-fastResync:
+			fastMu.Lock()
+			after := fastLastSeq
+			fastMu.Unlock()
+			if _, err := fast.SessionAttach(ctx, sess.SessionID, after); err != nil {
+				t.Fatalf("SessionAttach(fast resync): %v", err)
+			}
+		case <-ctx.Done():
+			t.Fatal("fast client blocked by slow subscriber")
+		}
 	}
 
 	// Resume reading from slowPipe: after the single blocked in-flight frame,

@@ -134,7 +134,10 @@ func OpenSession(ctx context.Context, opts Options) (*Session, error) {
 	if !filepath.IsAbs(root) {
 		return nil, fmt.Errorf("open session: workspace root %q must be an absolute path", root)
 	}
-	root = filepath.Clean(root)
+	root, err := storage.CanonicalRoot(root)
+	if err != nil {
+		return nil, fmt.Errorf("open session: %w", err)
+	}
 
 	sessID := strings.TrimSpace(opts.SessionID)
 	if sessID == "" {
@@ -149,7 +152,6 @@ func OpenSession(ctx context.Context, opts Options) (*Session, error) {
 
 	var docs *config.Documents
 	var docsRelease func()
-	var err error
 	if opts.StoreRegistry != nil {
 		docs, docsRelease, err = opts.StoreRegistry.OpenDocuments(root)
 	} else {

@@ -13,8 +13,12 @@ import (
 )
 
 func TestListenPermissionsLiveConflictAndPeerCredentials(t *testing.T) {
-	base := filepath.Join(os.TempDir(), "sag-sock-test-"+strings.ReplaceAll(t.Name(), "/", "_"))
-	_ = os.RemoveAll(base)
+	// A short prefix keeps the socket under the 104-byte sun_path limit even
+	// with macOS's long per-user $TMPDIR.
+	base, err := os.MkdirTemp("", "sag-sock-*")
+	if err != nil {
+		t.Fatal(err)
+	}
 	t.Cleanup(func() { _ = os.RemoveAll(base) })
 
 	sockPath := filepath.Join(base, "run", "daemon.sock")

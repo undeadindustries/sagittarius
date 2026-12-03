@@ -134,6 +134,8 @@ func mockEnv(home, sessionID string) []string {
 		"PATH=" + os.Getenv("PATH"),
 		"HOME=" + home,
 		"SAGITTARIUS_HOME=" + home,
+		// The macOS login keychain ignores HOME; keep mock runs off it.
+		"SAGITTARIUS_FORCE_FILE_STORAGE=true",
 		"OPENAI_API_KEY=mock-key",
 		"TERM=dumb",
 		"NO_COLOR=1",

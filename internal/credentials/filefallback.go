@@ -74,6 +74,9 @@ func sharedEncryptedFileStore(service string) (*fileStore, error) {
 		if testPath != "" {
 			path = testPath
 		} else {
+			if testsIsolatedFromRealCredentials() && os.Getenv("SAGITTARIUS_HOME") == "" {
+				return nil, errors.New("credentials: test binary must set SAGITTARIUS_HOME (or SetCredentialsPathForTesting) instead of using the real home")
+			}
 			dir, err := config.ResolveSagittariusDir()
 			if err != nil {
 				return nil, fmt.Errorf("resolve sagittarius dir: %w", err)

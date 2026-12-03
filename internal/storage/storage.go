@@ -68,8 +68,12 @@ func ProjectTmpDir(projectRoot string) (string, error) {
 	return filepath.Join(base, slug), nil
 }
 
-// ListProjects returns a copy of the registered projectRoot -> slug map stored
-// in ~/.sagittarius/projects.json.
+// ListProjects returns the registered projects as canonical projectRoot ->
+// slug. projects.json can hold several spellings of one directory (entries
+// written before roots were symlink-resolved), so keys are collapsed to their
+// CanonicalRoot; callers listing projects then see each directory once. When
+// two spellings carry different slugs, the entry stored under the canonical
+// spelling wins because that is the slug ProjectSlug returns today.
 func ListProjects() (map[string]string, error) {
 	reg, err := newProjectRegistry()
 	if err != nil {
@@ -77,8 +81,18 @@ func ListProjects() (map[string]string, error) {
 	}
 	data := reg.load()
 	out := make(map[string]string, len(data.Projects))
+	exact := make(map[string]bool, len(data.Projects))
 	for root, slug := range data.Projects {
-		out[root] = slug
+		canonical, cErr := reg.normalizePath(root)
+		if cErr != nil {
+			canonical = root
+		}
+		isExact := canonical == root
+		if prev, ok := out[canonical]; ok && (exact[canonical] || (!isExact && prev < slug)) {
+			continue
+		}
+		out[canonical] = slug
+		exact[canonical] = isExact
 	}
 	return out, nil
 }

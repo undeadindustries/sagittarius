@@ -192,3 +192,26 @@ make e2e
 A plain `go test ./...` neither runs live scenarios (they require
 `SAGITTARIUS_E2E_LIVE=1`, set by `make e2e`) nor the mock scenarios (they require
 `SAGITTARIUS_E2E_MOCK=1`), so the default test run never makes network calls.
+
+## Tests and your own Sagittarius setup
+
+Tests are safe to run on a machine where you also use Sagittarius. They never
+read or write your real `~/.sagittarius` or your OS keychain:
+
+- Inside a `go test` binary, credentials always use the encrypted file store,
+  never the OS keychain. The macOS login keychain ignores `HOME`, so this is the
+  only reliable way to keep tests away from your stored keys. The file store
+  refuses to run in a test unless `SAGITTARIUS_HOME` points somewhere else.
+- Tests set `SAGITTARIUS_HOME` to a temp directory. New tests that touch
+  settings, sessions, or credentials must do the same.
+- Live E2E runs give each subprocess a temp `SAGITTARIUS_HOME` that holds copies
+  of your `settings.json` and credentials file. Your real `projects.json` never
+  picks up temp work directories.
+- `make e2e` sets `SAGITTARIUS_TEST_REAL_CREDENTIALS=1` so the test binary can
+  find the keys you have stored. Set it yourself when you run a live test by
+  hand, for example
+  `SAGITTARIUS_E2E_GEMINI=1 SAGITTARIUS_TEST_REAL_CREDENTIALS=1 go test ./internal/provider -run TestGeminiThoughtSignatureLive -v`.
+
+Project roots are resolved through symlinks (`storage.CanonicalRoot`). On macOS,
+`t.TempDir()` sits under `/var`, which links to `/private/var`, so compare paths
+against the resolved form (`filepath.EvalSymlinks`) in tests.

@@ -518,9 +518,9 @@ func (s *Server) handleProjectOpen(_ context.Context, raw json.RawMessage) (any,
 	if err := json.Unmarshal(raw, &in); err != nil {
 		return nil, &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: err.Error()}
 	}
-	root := strings.TrimSpace(in.Root)
-	if root == "" || !filepath.IsAbs(root) {
-		return nil, &jsonrpc.RPCError{Code: protocol.ErrCodeWorkspaceReq, Message: "project root must be a non-empty absolute path"}
+	root, err := canonicalProjectRoot(in.Root, "project root")
+	if err != nil {
+		return nil, err
 	}
 	info, err := os.Stat(root)
 	if err != nil {
@@ -539,7 +539,7 @@ func (s *Server) handleProjectOpen(_ context.Context, raw json.RawMessage) (any,
 			count = len(infos)
 		}
 	}
-	return protocol.ProjectRef{Root: filepath.Clean(root), Slug: slug, Sessions: count}, nil
+	return protocol.ProjectRef{Root: root, Slug: slug, Sessions: count}, nil
 }
 
 func (s *Server) handleProjectCreate(ctx context.Context, raw json.RawMessage) (any, error) {
@@ -561,11 +561,15 @@ func (s *Server) handleProjectCreate(ctx context.Context, raw json.RawMessage) (
 			return nil, fmt.Errorf("git init: %w: %s", err, strings.TrimSpace(string(out)))
 		}
 	}
-	slug, err := storage.ProjectSlug(clean)
+	root, err := canonicalProjectRoot(clean, "project path")
 	if err != nil {
 		return nil, err
 	}
-	return protocol.ProjectRef{Root: clean, Slug: slug, Sessions: 0}, nil
+	slug, err := storage.ProjectSlug(root)
+	if err != nil {
+		return nil, err
+	}
+	return protocol.ProjectRef{Root: root, Slug: slug, Sessions: 0}, nil
 }
 
 func (s *Server) handleSessionList(_ context.Context, raw json.RawMessage) (any, error) {
@@ -577,15 +581,18 @@ func (s *Server) handleSessionList(_ context.Context, raw json.RawMessage) (any,
 	}
 
 	projects := map[string]string{}
-	if root := strings.TrimSpace(in.Root); root != "" {
-		if !filepath.IsAbs(root) {
-			return nil, &jsonrpc.RPCError{Code: protocol.ErrCodeWorkspaceReq, Message: "root must be an absolute path"}
+	filterRoot := ""
+	if strings.TrimSpace(in.Root) != "" {
+		root, err := canonicalProjectRoot(in.Root, "root")
+		if err != nil {
+			return nil, err
 		}
 		slug, err := storage.ProjectSlug(root)
 		if err != nil {
 			return nil, err
 		}
-		projects[filepath.Clean(root)] = slug
+		projects[root] = slug
+		filterRoot = root
 	} else {
 		var err error
 		projects, err = storage.ListProjects()
@@ -646,7 +653,7 @@ func (s *Server) handleSessionList(_ context.Context, raw json.RawMessage) (any,
 		if seen[id] {
 			continue
 		}
-		if in.Root != "" && filepath.Clean(in.Root) != ms.eng.Root {
+		if filterRoot != "" && filterRoot != ms.eng.Root {
 			continue
 		}
 		slug, _ := storage.ProjectSlug(ms.eng.Root)
@@ -697,13 +704,19 @@ func (s *Server) handleSessionResume(ctx context.Context, raw json.RawMessage) (
 		s.mu.Unlock()
 		return existing.Handle(), nil
 	}
+	s.mu.Unlock()
 	if strings.TrimSpace(in.Ref) == session.ResumeLatest && strings.TrimSpace(in.Root) != "" {
-		if latest := s.latestLiveSessionLocked(filepath.Clean(in.Root)); latest != nil {
-			s.mu.Unlock()
+		root, err := canonicalProjectRoot(in.Root, "workspace root")
+		if err != nil {
+			return nil, err
+		}
+		s.mu.Lock()
+		latest := s.latestLiveSessionLocked(root)
+		s.mu.Unlock()
+		if latest != nil {
 			return latest.Handle(), nil
 		}
 	}
-	s.mu.Unlock()
 
 	ms, created, err := s.openManagedSession(ctx, openManagedParams{
 		root:     in.Root,
@@ -740,6 +753,22 @@ func (s *Server) latestLiveSessionLocked(root string) *managedSession {
 	return best
 }
 
+// canonicalProjectRoot validates a client-supplied root and resolves it with
+// storage.CanonicalRoot. Live sessions are keyed by the engine's canonical
+// root, so a client naming the same directory through a symlink must still
+// find them. what names the field in the workspace_required error.
+func canonicalProjectRoot(raw, what string) (string, error) {
+	root := strings.TrimSpace(raw)
+	if root == "" || !filepath.IsAbs(root) {
+		return "", &jsonrpc.RPCError{Code: protocol.ErrCodeWorkspaceReq, Message: what + " must be a non-empty absolute path"}
+	}
+	canonical, err := storage.CanonicalRoot(root)
+	if err != nil {
+		return "", fmt.Errorf("%s: %w", what, err)
+	}
+	return canonical, nil
+}
+
 type openManagedParams struct {
 	root     string
 	resume   string
@@ -754,11 +783,10 @@ type openManagedParams struct {
 // false when a concurrent resume of the same session won the race and the
 // already-registered session is returned instead.
 func (s *Server) openManagedSession(ctx context.Context, p openManagedParams) (*managedSession, bool, error) {
-	root := strings.TrimSpace(p.root)
-	if root == "" || !filepath.IsAbs(root) {
-		return nil, false, &jsonrpc.RPCError{Code: protocol.ErrCodeWorkspaceReq, Message: "workspace root must be a non-empty absolute path"}
+	cleanRoot, err := canonicalProjectRoot(p.root, "workspace root")
+	if err != nil {
+		return nil, false, err
 	}
-	cleanRoot := filepath.Clean(root)
 
 	approvalMode := agent.ApprovalDefault
 	if p.yolo {

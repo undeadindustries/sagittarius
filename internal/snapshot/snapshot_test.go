@@ -229,7 +229,11 @@ func TestUnifiedDiffIdentical(t *testing.T) {
 // the scheduler produces are tracked even when the project is opened via a
 // symlinked working directory.
 func TestSnapshotRootCanonicalized(t *testing.T) {
-	realDir := t.TempDir()
+	// t.TempDir can itself sit under a symlink (macOS /var -> /private/var).
+	realDir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatalf("EvalSymlinks: %v", err)
+	}
 	link := filepath.Join(t.TempDir(), "link")
 	if err := os.Symlink(realDir, link); err != nil {
 		t.Skipf("symlinks unsupported: %v", err)

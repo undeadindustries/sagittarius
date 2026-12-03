@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -242,18 +243,41 @@ func (r *projectRegistry) ensureOwnershipMarkers(slug, projectPath string) error
 }
 
 func (r *projectRegistry) normalizePath(p string) (string, error) {
+	canonical, err := CanonicalRoot(p)
+	if err != nil {
+		return "", fmt.Errorf("project registry: %w", err)
+	}
+	if runtime.GOOS == "windows" {
+		canonical = strings.ToLower(canonical)
+	}
+	return canonical, nil
+}
+
+// CanonicalRoot returns the absolute, symlink-resolved form of a project root.
+// Every per-project key (registry slug, chats, snapshots, spill, liveness lock,
+// daemon session matching) must agree on one spelling of a directory, or a
+// project reached through a symlink (macOS /var -> /private/var, a symlinked
+// checkout) splits its state across two slugs. A root that does not exist yet
+// falls back to its cleaned form so callers can still register it; ownership
+// markers written under an older, unresolved spelling resolve to the same key,
+// which keeps existing slugs.
+func CanonicalRoot(p string) (string, error) {
 	p = strings.TrimSpace(p)
 	if p == "" {
-		return "", fmt.Errorf("project registry: project path is required")
+		return "", errors.New("project path is required")
 	}
 	if !filepath.IsAbs(p) {
-		return "", fmt.Errorf("project registry: project path %q must be an absolute path", p)
+		return "", fmt.Errorf("project path %q must be an absolute path", p)
 	}
 	clean := filepath.Clean(p)
-	if runtime.GOOS == "windows" {
-		clean = strings.ToLower(clean)
+	resolved, err := filepath.EvalSymlinks(clean)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return clean, nil
+		}
+		return "", fmt.Errorf("resolve project path %q: %w", clean, err)
 	}
-	return clean, nil
+	return resolved, nil
 }
 
 func (r *projectRegistry) slugify(text string) string {
