@@ -1,0 +1,10 @@
+:root {
+  --sag-bg-sidebar: #14171c;
+  --sag-bg-main: #0f1115;
+  --sag-border: #262b35;
+}
+html, body, .sag-shell {
+  height: 100%;
+  margin: 0;
+  background-color: var(--sag-bg-main);
+}

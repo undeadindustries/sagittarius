@@ -34,7 +34,7 @@ LDFLAGS := -ldflags "-X $(MODULE)/internal/version.Version=$(VERSION) \
 # coverage matches what ships.
 BUILD_TAGS := grammar_set_core
 
-.PHONY: build test vet lint race clean tools vulncheck e2e e2e-mock prompt-eval release-snapshot atif-smoke atif-harbor-validate harbor-binary bench-smoke
+.PHONY: build test vet lint race clean tools vulncheck e2e e2e-mock prompt-eval release-snapshot atif-smoke atif-harbor-validate harbor-binary bench-smoke desktop-frontend desktop-build desktop-test desktop-app
 
 build: $(BINARY)
 
@@ -120,5 +120,30 @@ bench-smoke: harbor-binary
 	@traj=$$(find $(BENCH_JOBS) -path '*/agent/trajectory.json' | head -n 1); \
 		test -n "$$traj" || { echo "agent/trajectory.json was not written"; exit 1; }; \
 		uv run --with harbor python integrations/harbor/validate_fixture.py "$$traj"
+
+DESKTOP_BIN := $(BIN_DIR)/sagittarius-desktop
+DESKTOP_APP := $(BIN_DIR)/Sagittarius.app
+DESKTOP_LDFLAGS := -ldflags "-X main.BuildVersion=$(VERSION) -extldflags '-Wl,-platform_version,macos,13.0,13.0'"
+
+desktop-frontend:
+	npm --prefix desktop/frontend run typecheck
+	npm --prefix desktop/frontend run build
+
+desktop-build: desktop-frontend
+	@mkdir -p $(BIN_DIR)
+	MACOSX_DEPLOYMENT_TARGET=13.0 CGO_ENABLED=1 $(GO) build -C desktop $(DESKTOP_LDFLAGS) -o $(abspath $(DESKTOP_BIN)) .
+
+desktop-test: desktop-frontend
+	MACOSX_DEPLOYMENT_TARGET=13.0 CGO_ENABLED=1 $(GO) test -C desktop -race ./...
+
+desktop-app: desktop-build
+	@rm -rf $(DESKTOP_APP)
+	@mkdir -p $(DESKTOP_APP)/Contents/MacOS $(DESKTOP_APP)/Contents/Resources
+	@cp desktop/Info.plist $(DESKTOP_APP)/Contents/Info.plist
+	@cp $(DESKTOP_BIN) $(DESKTOP_APP)/Contents/MacOS/Sagittarius
+	@if command -v codesign >/dev/null 2>&1; then \
+		codesign --force --deep --sign - $(DESKTOP_APP); \
+	fi
+
 
 

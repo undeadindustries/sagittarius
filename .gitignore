@@ -40,6 +40,11 @@ coverage.html
 !internal/config/testdata/*.json
 !internal/trajectory/testdata/*.json
 !docs/protocol/schema/v2.json
+!desktop/frontend/*.json
+
+# Desktop frontend build outputs & dependencies
+desktop/frontend/node_modules/
+desktop/frontend/dist/
 
 # Sagittarius runtime (if we add local state later)
 .sagittarius/

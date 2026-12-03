@@ -1,0 +1,175 @@
+package main
+
+import (
+	"fmt"
+	"runtime"
+
+	"github.com/wailsapp/wails/v3/pkg/application"
+	"github.com/wailsapp/wails/v3/pkg/services/notifications"
+
+	"github.com/undeadindustries/sagittarius/desktop/internal/bridge"
+)
+
+func setupApplicationMenu(app *application.App, win *application.WebviewWindow) {
+	menu := app.NewMenu()
+
+	if runtime.GOOS == "darwin" {
+		appSub := menu.AddSubmenu("Sagittarius")
+		appSub.Add("About Sagittarius").OnClick(func(_ *application.Context) {
+			app.Menu.ShowAbout()
+		})
+		appSub.AddSeparator()
+		appSub.Add("Settings...").SetAccelerator("CmdOrCtrl+,").OnClick(func(_ *application.Context) {
+			focusAndEmitMenu(app, win, "open-settings")
+		})
+		appSub.Add("Providers...").SetAccelerator("CmdOrCtrl+Shift+P").OnClick(func(_ *application.Context) {
+			focusAndEmitMenu(app, win, "open-providers")
+		})
+		appSub.AddSeparator()
+		appSub.Add("Hide Sagittarius").SetAccelerator("CmdOrCtrl+H").OnClick(func(_ *application.Context) {
+			app.Hide()
+		})
+		appSub.Add("Quit Sagittarius").SetAccelerator("CmdOrCtrl+Q").OnClick(func(_ *application.Context) {
+			app.Quit()
+		})
+	}
+
+	fileMenu := menu.AddSubmenu("File")
+	fileMenu.Add("New Session").SetAccelerator("CmdOrCtrl+N").OnClick(func(_ *application.Context) {
+		focusAndEmitMenu(app, win, "new-session")
+	})
+	fileMenu.Add("Open Project...").SetAccelerator("CmdOrCtrl+O").OnClick(func(_ *application.Context) {
+		focusAndEmitMenu(app, win, "open-project")
+	})
+	fileMenu.Add("Resume Session...").SetAccelerator("CmdOrCtrl+Shift+R").OnClick(func(_ *application.Context) {
+		focusAndEmitMenu(app, win, "open-sessions")
+	})
+	fileMenu.AddSeparator()
+	fileMenu.Add("Command Palette...").SetAccelerator("CmdOrCtrl+K").OnClick(func(_ *application.Context) {
+		focusAndEmitMenu(app, win, "command-palette")
+	})
+	if runtime.GOOS != "darwin" {
+		fileMenu.AddSeparator()
+		fileMenu.Add("Settings...").SetAccelerator("CmdOrCtrl+,").OnClick(func(_ *application.Context) {
+			focusAndEmitMenu(app, win, "open-settings")
+		})
+		fileMenu.Add("Quit").SetAccelerator("CmdOrCtrl+Q").OnClick(func(_ *application.Context) {
+			app.Quit()
+		})
+	}
+
+	menu.Append(application.NewMenuFromItems(application.NewEditMenu()))
+
+	sessionMenu := menu.AddSubmenu("Session")
+	sessionMenu.Add("Switch Model...").SetAccelerator("CmdOrCtrl+M").OnClick(func(_ *application.Context) {
+		focusAndEmitMenu(app, win, "open-model-picker")
+	})
+	sessionMenu.Add("Per-Model Settings...").OnClick(func(_ *application.Context) {
+		focusAndEmitMenu(app, win, "open-models")
+	})
+	sessionMenu.Add("Mode & Subagent Routing...").OnClick(func(_ *application.Context) {
+		focusAndEmitMenu(app, win, "open-modes")
+	})
+	sessionMenu.Add("System Prompts...").OnClick(func(_ *application.Context) {
+		focusAndEmitMenu(app, win, "open-prompts")
+	})
+	sessionMenu.Add("MCP Servers...").OnClick(func(_ *application.Context) {
+		focusAndEmitMenu(app, win, "open-mcp")
+	})
+	sessionMenu.Add("Tools Inventory...").OnClick(func(_ *application.Context) {
+		focusAndEmitMenu(app, win, "open-tools")
+	})
+	sessionMenu.Add("Background Processes...").OnClick(func(_ *application.Context) {
+		focusAndEmitMenu(app, win, "open-bgproc")
+	})
+	sessionMenu.AddSeparator()
+	sessionMenu.Add("Cycle Reasoning Effort").SetAccelerator("Alt+R").OnClick(func(_ *application.Context) {
+		focusAndEmitMenu(app, win, "cycle-reasoning")
+	})
+	sessionMenu.Add("Toggle Session Yolo").SetAccelerator("Alt+Y").OnClick(func(_ *application.Context) {
+		focusAndEmitMenu(app, win, "toggle-yolo")
+	})
+	sessionMenu.Add("Cancel Active Turn").OnClick(func(_ *application.Context) {
+		focusAndEmitMenu(app, win, "cancel-turn")
+	})
+
+	menu.Append(application.NewMenuFromItems(application.NewViewMenu()))
+	menu.Append(application.NewMenuFromItems(application.NewWindowMenu()))
+
+	app.Menu.SetApplicationMenu(menu)
+}
+
+func setupSystemTray(app *application.App, win *application.WebviewWindow) func(pendingCount int) {
+	tray := app.SystemTray.New()
+	icon := buildTrayTemplateIcon()
+	if runtime.GOOS == "darwin" {
+		tray.SetTemplateIcon(icon)
+	} else {
+		tray.SetIcon(icon)
+	}
+	tray.SetTooltip("Sagittarius")
+
+	trayMenu := app.NewMenu()
+	statusItem := trayMenu.Add("No pending approvals")
+	statusItem.SetEnabled(false)
+	trayMenu.AddSeparator()
+	trayMenu.Add("Show Sagittarius").OnClick(func(_ *application.Context) {
+		win.Show()
+		win.Focus()
+	})
+	trayMenu.Add("New Session").OnClick(func(_ *application.Context) {
+		focusAndEmitMenu(app, win, "new-session")
+	})
+	trayMenu.Add("Command Palette...").OnClick(func(_ *application.Context) {
+		focusAndEmitMenu(app, win, "command-palette")
+	})
+	trayMenu.AddSeparator()
+	trayMenu.Add("Quit Sagittarius").OnClick(func(_ *application.Context) {
+		app.Quit()
+	})
+	tray.SetMenu(trayMenu)
+
+	return func(pendingCount int) {
+		application.InvokeAsync(func() {
+			if pendingCount > 0 {
+				tray.SetLabel(fmt.Sprintf("%d", pendingCount))
+				statusItem.SetLabel(fmt.Sprintf("%d approval(s) waiting", pendingCount))
+				tray.SetTooltip(fmt.Sprintf("Sagittarius (%d pending)", pendingCount))
+			} else {
+				tray.SetLabel("")
+				statusItem.SetLabel("No pending approvals")
+				tray.SetTooltip("Sagittarius")
+			}
+			trayMenu.Update()
+		})
+	}
+}
+
+func setupNotificationClicks(app *application.App, win *application.WebviewWindow, notifSvc *notifications.NotificationService) {
+	if notifSvc == nil {
+		return
+	}
+	notifSvc.OnNotificationResponse(func(result notifications.NotificationResult) {
+		if result.Error != nil {
+			return
+		}
+		sid, _ := result.Response.UserInfo["sessionId"].(string)
+		application.InvokeAsync(func() {
+			win.Show()
+			win.Focus()
+			if sid != "" {
+				app.Event.Emit(bridge.EventLaunchHandOff, LaunchFlags{SessionID: sid})
+			}
+		})
+	})
+}
+
+func focusAndEmitMenu(app *application.App, win *application.WebviewWindow, action string) {
+	if win != nil {
+		win.Show()
+		win.Focus()
+	}
+	if app != nil {
+		app.Event.Emit(bridge.EventMenuAction, action)
+	}
+}

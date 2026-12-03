@@ -375,8 +375,9 @@ func TestDesktopProtocolClientSeam(t *testing.T) {
 	}
 
 	const (
-		protoPrefix  = modulePrefix + "pkg/protocol"
-		clientPrefix = modulePrefix + "pkg/client"
+		protoPrefix   = modulePrefix + "pkg/protocol"
+		clientPrefix  = modulePrefix + "pkg/client"
+		desktopPrefix = modulePrefix + "desktop"
 	)
 	fset := token.NewFileSet()
 	err := filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
@@ -405,10 +406,11 @@ func TestDesktopProtocolClientSeam(t *testing.T) {
 				continue
 			}
 			if ipath == protoPrefix || strings.HasPrefix(ipath, protoPrefix+"/") ||
-				ipath == clientPrefix || strings.HasPrefix(ipath, clientPrefix+"/") {
+				ipath == clientPrefix || strings.HasPrefix(ipath, clientPrefix+"/") ||
+				ipath == desktopPrefix || strings.HasPrefix(ipath, desktopPrefix+"/") {
 				continue
 			}
-			t.Errorf("desktop/ may import only pkg/protocol or pkg/client from %s; found %q in %s", strings.TrimSuffix(modulePrefix, "/"), ipath, rel)
+			t.Errorf("desktop/ may import only pkg/protocol, pkg/client, or desktop/... from %s; found %q in %s", strings.TrimSuffix(modulePrefix, "/"), ipath, rel)
 		}
 		return nil
 	})
