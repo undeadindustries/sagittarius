@@ -1,0 +1,81 @@
+// Safe DOM construction helpers. Every text insertion uses textContent or Text
+// nodes — never innerHTML — so untrusted model/tool output cannot inject HTML
+// or scripts into the WebView.
+
+export interface ElementProps {
+  className?: string;
+  id?: string;
+  text?: string;
+  title?: string;
+  attrs?: Record<string, string>;
+}
+
+export function el<K extends keyof HTMLElementTagNameMap>(
+  tag: K,
+  props?: ElementProps,
+  children?: readonly (Node | string)[],
+): HTMLElementTagNameMap[K] {
+  const node = document.createElement(tag);
+  if (props) {
+    if (props.className) node.className = props.className;
+    if (props.id) node.id = props.id;
+    if (props.text !== undefined) node.textContent = props.text;
+    if (props.title) node.title = props.title;
+    if (props.attrs) {
+      for (const [k, v] of Object.entries(props.attrs)) {
+        node.setAttribute(k, v);
+      }
+    }
+  }
+  if (children) {
+    for (const child of children) {
+      if (typeof child === "string") {
+        node.appendChild(document.createTextNode(child));
+      } else {
+        node.appendChild(child);
+      }
+    }
+  }
+  return node;
+}
+
+export function btn(
+  label: string,
+  className: string,
+  onClick: (ev: MouseEvent) => void,
+  attrs?: Record<string, string>,
+): HTMLButtonElement {
+  const b = el("button", {
+    className,
+    text: label,
+    attrs: { type: "button", ...(attrs ?? {}) },
+  });
+  b.addEventListener("click", onClick);
+  return b;
+}
+
+export function clearNode(node: Element): void {
+  while (node.firstChild) {
+    node.removeChild(node.firstChild);
+  }
+}
+
+export function formatError(err: unknown): string {
+  if (err instanceof Error) {
+    return err.message;
+  }
+  if (typeof err === "string") {
+    return err;
+  }
+  try {
+    return JSON.stringify(err);
+  } catch {
+    return String(err);
+  }
+}
+
+export function shortPath(fullPath: string): string {
+  const parts = fullPath.replace(/\/+$/, "").split("/");
+  const last = parts[parts.length - 1];
+  return last && last.length > 0 ? last : fullPath;
+}

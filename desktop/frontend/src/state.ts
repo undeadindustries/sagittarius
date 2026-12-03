@@ -1,0 +1,388 @@
+import type {
+  DaemonEvent,
+  InteractionPayload,
+  SessionHandle,
+  SessionSnapshotResult,
+  StatusSnapshot,
+} from "./types.ts";
+
+export interface ToolCallView {
+  id: string;
+  toolName: string;
+  badge: string;
+  state: "running" | "done" | "error";
+  output: string;
+  resultText: string;
+  diff: string;
+  exitCode?: number;
+  isShell: boolean;
+  isSubagent: boolean;
+}
+
+export type TranscriptItem =
+  | { kind: "user"; id: string; text: string; imageCount: number }
+  | { kind: "assistant"; id: string; turnId: string; reasoning: string; text: string }
+  | { kind: "tool"; id: string; turnId: string; tool: ToolCallView }
+  | { kind: "info"; id: string; text: string }
+  | { kind: "error"; id: string; text: string }
+  | { kind: "diff"; id: string; text: string };
+
+export interface ResolvedInteractionNote {
+  interactionId: string;
+  decision: string;
+  by: string;
+}
+
+export interface SessionViewState {
+  handle: SessionHandle;
+  latestSeq: number;
+  activeTurnId: string;
+  items: TranscriptItem[];
+  pendingInteractions: InteractionPayload[];
+  resolvedNotes: ResolvedInteractionNote[];
+  needsResync: boolean;
+  nextLocalId: number;
+}
+
+export interface EventSideEffects {
+  resyncSessionId?: string;
+  openDialog?: string;
+  copyToClipboard?: string;
+  themeChanged?: string;
+  sessionClosed?: string;
+  settingsChanged?: boolean;
+}
+
+export function createSessionState(handle: SessionHandle): SessionViewState {
+  return {
+    handle: { ...handle, status: { ...handle.status } },
+    latestSeq: handle.latestSeq,
+    activeTurnId: "",
+    items: [],
+    pendingInteractions: [],
+    resolvedNotes: [],
+    needsResync: false,
+    nextLocalId: 1,
+  };
+}
+
+export function applySnapshotToSession(
+  prev: SessionViewState | undefined,
+  snap: SessionSnapshotResult,
+): SessionViewState {
+  const next = createSessionState(snap.session);
+  next.latestSeq = snap.latestSeq;
+  next.activeTurnId = snap.activeTurn ?? "";
+  next.pendingInteractions = snap.pending ? [...snap.pending] : [];
+  next.nextLocalId = (prev?.nextLocalId ?? 1) + 1;
+
+  for (const entry of snap.transcript) {
+    const id = `snap-${next.nextLocalId++}`;
+    if (entry.role === "assistant") {
+      next.items.push({
+        kind: "assistant",
+        id,
+        turnId: "",
+        reasoning: "",
+        text: entry.text,
+      });
+    } else if (entry.role === "info") {
+      next.items.push({ kind: "info", id, text: entry.text });
+    } else {
+      next.items.push({ kind: "user", id, text: entry.text, imageCount: 0 });
+    }
+  }
+  return next;
+}
+
+export function appendLocalUserTurn(
+  state: SessionViewState,
+  text: string,
+  imageCount: number,
+  turnId: string,
+): void {
+  state.activeTurnId = turnId;
+  state.items.push({
+    kind: "user",
+    id: `local-${state.nextLocalId++}`,
+    text,
+    imageCount,
+  });
+}
+
+function findOrCreateStreamingAssistant(
+  state: SessionViewState,
+  turnId: string,
+): Extract<TranscriptItem, { kind: "assistant" }> {
+  const last = state.items[state.items.length - 1];
+  if (last && last.kind === "assistant" && last.turnId === turnId) {
+    return last;
+  }
+  const created: Extract<TranscriptItem, { kind: "assistant" }> = {
+    kind: "assistant",
+    id: `asst-${state.nextLocalId++}`,
+    turnId,
+    reasoning: "",
+    text: "",
+  };
+  state.items.push(created);
+  return created;
+}
+
+function findToolItem(
+  state: SessionViewState,
+  toolCallId: string,
+): Extract<TranscriptItem, { kind: "tool" }> | undefined {
+  for (let i = state.items.length - 1; i >= 0; i--) {
+    const it = state.items[i];
+    if (it && it.kind === "tool" && it.tool.id === toolCallId) {
+      return it;
+    }
+  }
+  return undefined;
+}
+
+function updateStatus(handle: SessionHandle, status: StatusSnapshot): void {
+  handle.status = { ...status };
+  if (status.mode) {
+    handle.mode = status.mode;
+  }
+}
+
+export function applyDaemonEvent(
+  state: SessionViewState,
+  ev: DaemonEvent,
+): EventSideEffects {
+  const effects: EventSideEffects = {};
+
+  if (ev.type === "resync_required") {
+    state.needsResync = true;
+    if (ev.sessionId) {
+      effects.resyncSessionId = ev.sessionId;
+    }
+    return effects;
+  }
+
+  if (ev.seq !== undefined && ev.seq > 0) {
+    if (ev.seq <= state.latestSeq) {
+      return effects;
+    }
+    state.latestSeq = ev.seq;
+  }
+
+  const turnId = ev.turnId ?? state.activeTurnId;
+  if (ev.turnId && state.activeTurnId === "" && ev.type !== "turn_done") {
+    state.activeTurnId = ev.turnId;
+  }
+
+  switch (ev.type) {
+    case "text": {
+      if (ev.text) {
+        const block = findOrCreateStreamingAssistant(state, turnId);
+        block.text += ev.text;
+      }
+      break;
+    }
+    case "reasoning": {
+      if (ev.text) {
+        const block = findOrCreateStreamingAssistant(state, turnId);
+        block.reasoning += ev.text;
+      }
+      break;
+    }
+    case "tool_start": {
+      const callId = ev.toolCallId || `tool-${state.nextLocalId++}`;
+      const name = ev.toolName || "tool";
+      const existing = findToolItem(state, callId);
+      if (existing) {
+        if (ev.badge) existing.tool.badge = ev.badge;
+      } else {
+        const toolView: ToolCallView = {
+          id: callId,
+          toolName: name,
+          badge: ev.badge ?? "",
+          state: "running",
+          output: ev.text ?? "",
+          resultText: "",
+          diff: ev.diff ?? "",
+          isShell: name === "run_shell_command" || callId.startsWith("bang-"),
+          isSubagent: name === "task" || name === "code_task",
+        };
+        state.items.push({
+          kind: "tool",
+          id: `tool-item-${callId}`,
+          turnId,
+          tool: toolView,
+        });
+      }
+      break;
+    }
+    case "tool_output":
+    case "shell_output": {
+      const callId = ev.toolCallId ?? ev.procId ?? "";
+      const existing = callId ? findToolItem(state, callId) : undefined;
+      if (existing) {
+        // Shell emulator frames replace the rendered screen snapshot cleanly.
+        if (existing.tool.isShell && ev.type === "tool_output") {
+          existing.tool.output = ev.text ?? "";
+        } else {
+          existing.tool.output += ev.text ?? "";
+        }
+        if (ev.badge) existing.tool.badge = ev.badge;
+      }
+      break;
+    }
+    case "tool_result": {
+      const callId = ev.toolCallId ?? "";
+      const existing = callId ? findToolItem(state, callId) : undefined;
+      if (existing) {
+        existing.tool.state = ev.isError ? "error" : "done";
+        if (ev.text) existing.tool.resultText = ev.text;
+        if (ev.diff) existing.tool.diff = ev.diff;
+        if (ev.badge) existing.tool.badge = ev.badge;
+        if (ev.exitCode !== undefined) existing.tool.exitCode = ev.exitCode;
+      }
+      break;
+    }
+    case "info": {
+      const trimmed = (ev.text ?? "").trim();
+      if (trimmed) {
+        state.items.push({
+          kind: "info",
+          id: `info-${state.nextLocalId++}`,
+          text: trimmed,
+        });
+      }
+      break;
+    }
+    case "error": {
+      const trimmed = (ev.text ?? "").trim();
+      if (trimmed) {
+        state.items.push({
+          kind: "error",
+          id: `err-${state.nextLocalId++}`,
+          text: trimmed,
+        });
+      }
+      break;
+    }
+    case "scrollback_reset": {
+      state.items = [];
+      break;
+    }
+    case "scrollback": {
+      const text = ev.text ?? "";
+      if (
+        text.includes("--- ") &&
+        text.includes("+++ ") &&
+        text.includes("@@")
+      ) {
+        state.items.push({
+          kind: "diff",
+          id: `diff-${state.nextLocalId++}`,
+          text,
+        });
+      } else if (ev.scrollbackRole === "assistant") {
+        state.items.push({
+          kind: "assistant",
+          id: `sb-${state.nextLocalId++}`,
+          turnId: "",
+          reasoning: "",
+          text,
+        });
+      } else {
+        state.items.push({
+          kind: "info",
+          id: `sb-${state.nextLocalId++}`,
+          text,
+        });
+      }
+      break;
+    }
+    case "status": {
+      if (ev.status) {
+        updateStatus(state.handle, ev.status);
+      }
+      break;
+    }
+    case "interaction_request": {
+      if (ev.interaction) {
+        const id = ev.interaction.interactionId;
+        const idx = state.pendingInteractions.findIndex(
+          (p) => p.interactionId === id,
+        );
+        if (idx >= 0) {
+          state.pendingInteractions[idx] = ev.interaction;
+        } else {
+          state.pendingInteractions.push(ev.interaction);
+        }
+      }
+      break;
+    }
+    case "interaction_resolved": {
+      const id = ev.interactionId ?? "";
+      state.pendingInteractions = state.pendingInteractions.filter(
+        (p) => p.interactionId !== id,
+      );
+      if (id) {
+        state.resolvedNotes.push({
+          interactionId: id,
+          decision: ev.decision ?? "",
+          by: ev.by ?? "",
+        });
+        const by = ev.by ?? "";
+        if (by && by !== "canceled" && by !== "closed") {
+          state.items.push({
+            kind: "info",
+            id: `res-${state.nextLocalId++}`,
+            text: `Interaction settled (${ev.decision || "resolved"} by ${by}).`,
+          });
+        }
+      }
+      break;
+    }
+    case "turn_done": {
+      state.activeTurnId = "";
+      for (const item of state.items) {
+        if (item.kind === "tool" && item.tool.state === "running") {
+          item.tool.state = "done";
+        }
+      }
+      break;
+    }
+    case "open_dialog": {
+      if (ev.dialog) {
+        effects.openDialog = ev.dialog;
+      }
+      break;
+    }
+    case "copy_to_clipboard": {
+      if (ev.text !== undefined) {
+        effects.copyToClipboard = ev.text;
+      }
+      break;
+    }
+    case "theme_changed": {
+      if (ev.text) {
+        effects.themeChanged = ev.text;
+      }
+      break;
+    }
+    case "settings_changed": {
+      effects.settingsChanged = true;
+      break;
+    }
+    case "session_closed": {
+      state.activeTurnId = "";
+      state.pendingInteractions = [];
+      if (ev.sessionId) {
+        effects.sessionClosed = ev.sessionId;
+      }
+      break;
+    }
+    default:
+      break;
+  }
+
+  return effects;
+}

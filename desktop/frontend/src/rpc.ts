@@ -1,0 +1,402 @@
+import { Call, Events } from "@wailsio/runtime";
+import type {
+  ActiveModelItem,
+  BgProcListResult,
+  BgProcOutputResult,
+  BootstrapResult,
+  CompleteResult,
+  ContentBlock,
+  DaemonDescriptor,
+  DaemonEvent,
+  LaunchFlags,
+  MCPListResult,
+  MCPServerForm,
+  ModelsListResult,
+  ModelsSelectResult,
+  ModesGetResult,
+  OKResult,
+  OpsInvokeParams,
+  OpsInvokeResult,
+  OpsListResult,
+  ProjectListResult,
+  ProjectRef,
+  PromptsGetResult,
+  PromptsListResult,
+  PromptsSelectResult,
+  ProvidersDiscoverResult,
+  ProvidersListResult,
+  ProvidersTestResult,
+  ReasoningCycleResult,
+  SessionAttachResult,
+  SessionHandle,
+  SessionListResult,
+  SessionSnapshotResult,
+  SessionYoloResult,
+  SettingsGetResult,
+  SettingsWriteResult,
+  StatusSnapshot,
+  ToolsListResult,
+} from "./types.ts";
+
+const SERVICE_PREFIX =
+  "github.com/undeadindustries/sagittarius/desktop/internal/bridge.Service";
+
+async function invoke<T>(method: string, ...args: unknown[]): Promise<T> {
+  const result: unknown = await Call.ByName(`${SERVICE_PREFIX}.${method}`, ...args);
+  return result as T;
+}
+
+export const rpc = {
+  bootstrap(): Promise<BootstrapResult> {
+    return invoke<BootstrapResult>("Bootstrap");
+  },
+  daemonInfo(): Promise<DaemonDescriptor> {
+    return invoke<DaemonDescriptor>("DaemonInfo");
+  },
+  pickProjectFolder(): Promise<string> {
+    return invoke<string>("PickProjectFolder");
+  },
+  pickPromptImages(): Promise<ContentBlock[] | null> {
+    return invoke<ContentBlock[] | null>("PickPromptImages");
+  },
+  copyText(text: string): Promise<void> {
+    return invoke<void>("CopyText", text);
+  },
+  requestNotificationPermission(): Promise<boolean> {
+    return invoke<boolean>("RequestNotificationPermission");
+  },
+
+  projectList(): Promise<ProjectListResult> {
+    return invoke<ProjectListResult>("ProjectList");
+  },
+  projectOpen(root: string): Promise<ProjectRef> {
+    return invoke<ProjectRef>("ProjectOpen", root);
+  },
+  projectCreate(path: string, gitInit: boolean): Promise<ProjectRef> {
+    return invoke<ProjectRef>("ProjectCreate", path, gitInit);
+  },
+
+  sessionList(root = "", scope = ""): Promise<SessionListResult> {
+    return invoke<SessionListResult>("SessionList", root, scope);
+  },
+  sessionNew(params: {
+    root: string;
+    mode?: string;
+    model?: string;
+    approval?: string;
+    yolo?: boolean;
+    readOnly?: boolean;
+  }): Promise<SessionHandle> {
+    return invoke<SessionHandle>("SessionNew", params);
+  },
+  sessionResume(params: {
+    root: string;
+    ref: string;
+    mode?: string;
+    model?: string;
+    approval?: string;
+    yolo?: boolean;
+    readOnly?: boolean;
+  }): Promise<SessionHandle> {
+    return invoke<SessionHandle>("SessionResume", params);
+  },
+  sessionAttach(sessionId: string, afterSeq: number): Promise<SessionAttachResult> {
+    return invoke<SessionAttachResult>("SessionAttach", sessionId, afterSeq);
+  },
+  sessionDetach(sessionId: string): Promise<void> {
+    return invoke<void>("SessionDetach", sessionId);
+  },
+  sessionClose(sessionId: string): Promise<void> {
+    return invoke<void>("SessionClose", sessionId);
+  },
+  sessionSnapshot(sessionId: string): Promise<SessionSnapshotResult> {
+    return invoke<SessionSnapshotResult>("SessionSnapshot", sessionId);
+  },
+  sessionYolo(sessionId: string): Promise<SessionYoloResult> {
+    return invoke<SessionYoloResult>("SessionYolo", sessionId);
+  },
+
+  prompt(sessionId: string, content: ContentBlock[]): Promise<string> {
+    return invoke<string>("Prompt", sessionId, content);
+  },
+  cancel(sessionId: string, turnId = ""): Promise<void> {
+    return invoke<void>("Cancel", sessionId, turnId);
+  },
+  respondInteraction(params: {
+    sessionId: string;
+    interactionId: string;
+    decision?: string;
+    answer?: { index: number; text: string };
+  }): Promise<void> {
+    return invoke<void>("RespondInteraction", params);
+  },
+  shellInput(params: {
+    sessionId: string;
+    toolCallId: string;
+    data?: string;
+    focus?: boolean;
+  }): Promise<void> {
+    return invoke<void>("ShellInput", params);
+  },
+  subagentCancel(sessionId: string, toolCallId: string): Promise<OKResult> {
+    return invoke<OKResult>("SubagentCancel", sessionId, toolCallId);
+  },
+
+  opsList(sessionId: string): Promise<OpsListResult> {
+    return invoke<OpsListResult>("OpsList", sessionId);
+  },
+  opsInvoke(params: OpsInvokeParams): Promise<OpsInvokeResult> {
+    return invoke<OpsInvokeResult>("OpsInvoke", params);
+  },
+  complete(sessionId: string, input: string, cursor: number): Promise<CompleteResult> {
+    return invoke<CompleteResult>("Complete", { sessionId, input, cursor });
+  },
+
+  settingsGet(scope: string, root: string): Promise<SettingsGetResult> {
+    return invoke<SettingsGetResult>("SettingsGet", scope, root);
+  },
+  settingsSet(params: {
+    scope: string;
+    root?: string;
+    key: string;
+    value: string;
+    ifVersion?: number;
+  }): Promise<SettingsWriteResult> {
+    return invoke<SettingsWriteResult>("SettingsSet", params);
+  },
+  settingsClear(params: {
+    scope: string;
+    root?: string;
+    key: string;
+    ifVersion?: number;
+  }): Promise<SettingsWriteResult> {
+    return invoke<SettingsWriteResult>("SettingsClear", params);
+  },
+
+  providersList(sessionId: string): Promise<ProvidersListResult> {
+    return invoke<ProvidersListResult>("ProvidersList", sessionId);
+  },
+  providersSwitch(params: {
+    sessionId: string;
+    providerId: string;
+    scope?: string;
+  }): Promise<StatusSnapshot> {
+    return invoke<StatusSnapshot>("ProvidersSwitch", params);
+  },
+  providersSaveCustom(params: {
+    sessionId: string;
+    providerId?: string;
+    displayName?: string;
+    baseUrl?: string;
+    apiKeyEnvVar?: string;
+    wireFormat?: string;
+    defaultModel?: string;
+    defaultContextLimit?: number;
+    apiKey?: string;
+    isNew?: boolean;
+  }): Promise<{ providerId: string }> {
+    return invoke<{ providerId: string }>("ProvidersSaveCustom", params);
+  },
+  providersRemoveCustom(sessionId: string, providerId: string): Promise<void> {
+    return invoke<void>("ProvidersRemoveCustom", sessionId, providerId);
+  },
+  providersSecret(params: {
+    sessionId: string;
+    providerId: string;
+    kind: "apiKey" | "serviceAccount";
+    value?: string;
+    clear?: boolean;
+  }): Promise<OKResult> {
+    return invoke<OKResult>("ProvidersSecret", params);
+  },
+  providersSetting(params: {
+    sessionId: string;
+    providerId: string;
+    scope?: string;
+    key?: string;
+    value?: string;
+    clear?: boolean;
+    resetAll?: boolean;
+    systemPromptPreset?: string;
+  }): Promise<OKResult> {
+    return invoke<OKResult>("ProvidersSetting", params);
+  },
+  providersDiscover(
+    sessionId: string,
+    providerId: string,
+  ): Promise<ProvidersDiscoverResult> {
+    return invoke<ProvidersDiscoverResult>("ProvidersDiscover", sessionId, providerId);
+  },
+  providersCurate(params: {
+    sessionId: string;
+    providerId: string;
+    scope?: string;
+    models: string[];
+  }): Promise<void> {
+    return invoke<void>("ProvidersCurate", params);
+  },
+  providersTest(sessionId: string, providerId: string): Promise<ProvidersTestResult> {
+    return invoke<ProvidersTestResult>("ProvidersTest", sessionId, providerId);
+  },
+
+  onboardingPrepare(params: {
+    sessionId: string;
+    kind: "gemini" | "vertex" | "preset" | "custom";
+    presetId?: string;
+    apiKey?: string;
+    baseUrl?: string;
+    serviceAccountJson?: string;
+    project?: string;
+  }): Promise<{ providerId: string }> {
+    return invoke<{ providerId: string }>("OnboardingPrepare", params);
+  },
+  onboardingComplete(params: {
+    sessionId: string;
+    providerId: string;
+    model: string;
+  }): Promise<SessionHandle> {
+    return invoke<SessionHandle>("OnboardingComplete", params);
+  },
+
+  modelsList(sessionId: string): Promise<ModelsListResult> {
+    return invoke<ModelsListResult>("ModelsList", sessionId);
+  },
+  modelsSelect(params: {
+    sessionId: string;
+    providerId: string;
+    model: string;
+    scope?: string;
+  }): Promise<ModelsSelectResult> {
+    return invoke<ModelsSelectResult>("ModelsSelect", params);
+  },
+  modelsSetting(params: {
+    sessionId: string;
+    providerId: string;
+    model: string;
+    scope?: string;
+    key: string;
+    value?: string;
+    clear?: boolean;
+  }): Promise<void> {
+    return invoke<void>("ModelsSetting", params);
+  },
+  reasoningCycle(sessionId: string): Promise<ReasoningCycleResult> {
+    return invoke<ReasoningCycleResult>("ReasoningCycle", sessionId);
+  },
+
+  modesGet(sessionId: string): Promise<ModesGetResult> {
+    return invoke<ModesGetResult>("ModesGet", sessionId);
+  },
+  modesSet(params: {
+    sessionId: string;
+    target: "modes" | "subagents";
+    slot?: string;
+    providerId?: string;
+    model?: string;
+    scope?: string;
+    clear?: boolean;
+    resetAll?: boolean;
+  }): Promise<OKResult> {
+    return invoke<OKResult>("ModesSet", params);
+  },
+
+  mcpList(sessionId: string): Promise<MCPListResult> {
+    return invoke<MCPListResult>("MCPList", sessionId);
+  },
+  mcpSave(params: {
+    sessionId: string;
+    originalName?: string;
+    scope?: string;
+    form: MCPServerForm;
+  }): Promise<void> {
+    return invoke<void>("MCPSave", params);
+  },
+  mcpRemove(sessionId: string, name: string): Promise<void> {
+    return invoke<void>("MCPRemove", sessionId, name);
+  },
+  mcpToggle(sessionId: string, name: string, disabled: boolean): Promise<void> {
+    return invoke<void>("MCPToggle", { sessionId, name, disabled });
+  },
+  mcpReload(sessionId: string): Promise<OKResult> {
+    return invoke<OKResult>("MCPReload", sessionId);
+  },
+
+  toolsList(sessionId: string): Promise<ToolsListResult> {
+    return invoke<ToolsListResult>("ToolsList", sessionId);
+  },
+  toolsToggle(params: {
+    sessionId: string;
+    server: string;
+    tool: string;
+    enabled?: boolean;
+    readOnly?: boolean;
+  }): Promise<void> {
+    return invoke<void>("ToolsToggle", params);
+  },
+  toolsReload(sessionId: string): Promise<void> {
+    return invoke<void>("ToolsReload", sessionId);
+  },
+
+  promptsList(sessionId: string): Promise<PromptsListResult> {
+    return invoke<PromptsListResult>("PromptsList", sessionId);
+  },
+  promptsGet(sessionId: string, name: string): Promise<PromptsGetResult> {
+    return invoke<PromptsGetResult>("PromptsGet", sessionId, name);
+  },
+  promptsSelect(params: {
+    sessionId: string;
+    presetId?: string;
+    scope?: string;
+  }): Promise<PromptsSelectResult> {
+    return invoke<PromptsSelectResult>("PromptsSelect", params);
+  },
+  promptsSave(params: {
+    sessionId: string;
+    name: string;
+    body?: string;
+    importPath?: string;
+    create?: boolean;
+    renameFrom?: string;
+  }): Promise<OKResult> {
+    return invoke<OKResult>("PromptsSave", params);
+  },
+  promptsDelete(sessionId: string, name: string): Promise<OKResult> {
+    return invoke<OKResult>("PromptsDelete", sessionId, name);
+  },
+
+  bgProcList(sessionId: string): Promise<BgProcListResult> {
+    return invoke<BgProcListResult>("BgProcList", sessionId);
+  },
+  bgProcOutput(sessionId: string, pid: number): Promise<BgProcOutputResult> {
+    return invoke<BgProcOutputResult>("BgProcOutput", sessionId, pid);
+  },
+  bgProcKill(sessionId: string, pid: number): Promise<void> {
+    return invoke<void>("BgProcKill", sessionId, pid);
+  },
+
+  onDaemonEvent(cb: (ev: DaemonEvent) => void): () => void {
+    return Events.On("sagittarius:event", (wailsEv) => {
+      const data: unknown = wailsEv.data;
+      if (data && typeof data === "object") {
+        cb(data as DaemonEvent);
+      }
+    });
+  },
+  onLaunchHandOff(cb: (flags: LaunchFlags) => void): () => void {
+    return Events.On("sagittarius:handoff", (wailsEv) => {
+      const data: unknown = wailsEv.data;
+      if (data && typeof data === "object") {
+        cb(data as LaunchFlags);
+      }
+    });
+  },
+  onMenuAction(cb: (action: string) => void): () => void {
+    return Events.On("sagittarius:menu", (wailsEv) => {
+      if (typeof wailsEv.data === "string") {
+        cb(wailsEv.data);
+      }
+    });
+  },
+};
+
+export type { ActiveModelItem };

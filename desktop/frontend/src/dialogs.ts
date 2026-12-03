@@ -1,0 +1,1598 @@
+import {
+  renderOnboardingBody,
+  renderProvidersBody,
+  renderScopeBar,
+} from "./dialogs_providers.ts";
+import { btn, clearNode, el, formatError, shortPath } from "./dom.ts";
+import { rpc } from "./rpc.ts";
+import type { MCPServerForm } from "./types.ts";
+import type { DialogName, WorkspaceController } from "./workspace.ts";
+
+const PER_MODEL_KEYS = [
+  "temperature",
+  "contextLimit",
+  "reasoningEffort",
+  "reasoningHistory",
+  "showThinking",
+  "thinkingBudgetTokens",
+  "hardThinkingBudget",
+] as const;
+
+export class DialogController {
+  private readonly dialogEl: HTMLDialogElement;
+  private readonly titleEl: HTMLElement;
+  private readonly bodyEl: HTMLElement;
+  private workspace: WorkspaceController | null = null;
+
+  constructor() {
+    this.titleEl = el("h2", { id: "sag-modal-title", className: "h6 mb-0 fw-semibold" });
+    this.bodyEl = el("div", { className: "sag-dialog-body" });
+
+    const header = el(
+      "div",
+      {
+        className:
+          "d-flex align-items-center justify-content-between px-3 py-2 border-bottom border-secondary",
+      },
+      [
+        this.titleEl,
+        btn(
+          "Close (Esc)",
+          "btn btn-sm btn-outline-secondary py-0",
+          () => this.close(),
+          { "aria-label": "Close dialog" },
+        ),
+      ],
+    );
+
+    this.dialogEl = el(
+      "dialog",
+      {
+        className: "sag-dialog shadow-lg",
+        attrs: { "aria-labelledby": "sag-modal-title" },
+      },
+      [header, this.bodyEl],
+    );
+    document.body.appendChild(this.dialogEl);
+  }
+
+  public bindWorkspace(ws: WorkspaceController): void {
+    this.workspace = ws;
+  }
+
+  public close(): void {
+    if (this.dialogEl.open) {
+      this.dialogEl.close();
+    }
+  }
+
+  public open(name: DialogName): void {
+    const ws = this.workspace;
+    if (!ws) return;
+
+    clearNode(this.bodyEl);
+    this.bodyEl.appendChild(
+      el("div", { className: "text-secondary small py-2", text: "Loading..." }),
+    );
+    if (!this.dialogEl.open) {
+      this.dialogEl.showModal();
+    }
+
+    const cur = ws.getActiveSession();
+    const sid = cur?.handle.sessionId ?? "";
+
+    const requireSession = (): boolean => {
+      if (!sid) {
+        clearNode(this.bodyEl);
+        this.bodyEl.appendChild(
+          el("div", {
+            className: "alert alert-warning small mb-0",
+            text: "Open a project session first.",
+          }),
+        );
+        return false;
+      }
+      return true;
+    };
+
+    switch (name) {
+      case "command-palette":
+        this.titleEl.textContent = "Command Palette";
+        this.renderCommandPalette(ws);
+        break;
+      case "settings":
+        this.titleEl.textContent = "Settings";
+        void this.renderSettings(ws);
+        break;
+      case "onboarding":
+        this.titleEl.textContent = "First-Run Provider Setup";
+        if (requireSession()) {
+          void renderOnboardingBody(this.bodyEl, sid, ws, () => this.close());
+        }
+        break;
+      case "providers":
+        this.titleEl.textContent = "Providers & Credentials";
+        if (requireSession()) {
+          void renderProvidersBody(this.bodyEl, sid, ws);
+        }
+        break;
+      case "model-picker":
+        this.titleEl.textContent = "Switch Active Model";
+        if (requireSession()) {
+          void this.renderModelPicker(sid, ws);
+        }
+        break;
+      case "models":
+        this.titleEl.textContent = "Per-Model Settings";
+        if (requireSession()) {
+          void this.renderModelsSettings(sid);
+        }
+        break;
+      case "modes":
+        this.titleEl.textContent = "Interaction Mode Routing";
+        if (requireSession()) {
+          void this.renderModesAndSubagents(sid, ws, "modes");
+        }
+        break;
+      case "subagents":
+        this.titleEl.textContent = "Subagent Slot Routing";
+        if (requireSession()) {
+          void this.renderModesAndSubagents(sid, ws, "subagents");
+        }
+        break;
+      case "mcp":
+        this.titleEl.textContent = "MCP Servers";
+        if (requireSession()) {
+          void this.renderMCP(sid);
+        }
+        break;
+      case "tools":
+        this.titleEl.textContent = "Tools Inventory";
+        if (requireSession()) {
+          void this.renderTools(sid);
+        }
+        break;
+      case "prompts":
+        this.titleEl.textContent = "System Prompts";
+        if (requireSession()) {
+          void this.renderPrompts(sid, ws);
+        }
+        break;
+      case "bgproc":
+        this.titleEl.textContent = "Background Processes";
+        if (requireSession()) {
+          void this.renderBgProc(sid);
+        }
+        break;
+      case "sessions":
+        this.titleEl.textContent = "Resume or Switch Session";
+        void this.renderSessions(ws);
+        break;
+      case "new-project":
+        this.titleEl.textContent = "Create New Workspace";
+        this.renderNewProject(ws);
+        break;
+    }
+  }
+
+  private renderCommandPalette(ws: WorkspaceController): void {
+    clearNode(this.bodyEl);
+    const ops = ws.getOperations().filter((o) => !o.hidden);
+
+    const filterId = "cmd-palette-filter";
+    const filterInput = el("input", {
+      id: filterId,
+      className: "form-control form-control-sm bg-dark text-light border-secondary mb-2",
+      attrs: {
+        type: "search",
+        placeholder: "Filter slash commands or type `/op args`...",
+      },
+    });
+    const listWrap = el("div", { className: "list-group" });
+
+    const guiActions: Array<{ label: string; desc: string; run: () => void }> = [
+      {
+        label: "Open Project Directory...",
+        desc: "Choose a local folder and open a session (⌘O)",
+        run: () => {
+          this.close();
+          void ws.pickAndOpenProject();
+        },
+      },
+      {
+        label: "New Session",
+        desc: "Open a fresh session in the current project (⌘N)",
+        run: () => {
+          this.close();
+          void ws.createNewSession();
+        },
+      },
+      {
+        label: "Providers & Credentials...",
+        desc: "Manage Gemini, Vertex AI, Anthropic, OpenAI, and custom providers",
+        run: () => this.open("providers"),
+      },
+      {
+        label: "Per-Model Settings...",
+        desc: "Configure temperature, contextLimit, and reasoningEffort per model",
+        run: () => this.open("models"),
+      },
+      {
+        label: "Mode & Subagent Routing...",
+        desc: "Assign models per mode (agent, plan, ask, debug) or subagent slot",
+        run: () => this.open("modes"),
+      },
+      {
+        label: "System Prompts...",
+        desc: "Switch built-in presets or create/edit custom prompts",
+        run: () => this.open("prompts"),
+      },
+      {
+        label: "MCP Servers...",
+        desc: "Add, edit, toggle, or reload Model Context Protocol servers",
+        run: () => this.open("mcp"),
+      },
+      {
+        label: "Tools Inventory...",
+        desc: "Inspect built-in tools and toggle MCP tools",
+        run: () => this.open("tools"),
+      },
+      {
+        label: "Background Processes...",
+        desc: "Inspect logs or kill background shell processes",
+        run: () => this.open("bgproc"),
+      },
+    ];
+
+    const renderRows = (): void => {
+      clearNode(listWrap);
+      const q = filterInput.value.trim().toLowerCase();
+
+      for (const act of guiActions) {
+        if (
+          q &&
+          !act.label.toLowerCase().includes(q) &&
+          !act.desc.toLowerCase().includes(q)
+        ) {
+          continue;
+        }
+        const item = el(
+          "button",
+          {
+            className:
+              "list-group-item list-group-item-action bg-dark text-light border-secondary d-flex justify-content-between align-items-center",
+            attrs: { type: "button" },
+          },
+          [
+            el("span", { className: "fw-medium", text: act.label }),
+            el("span", { className: "small text-secondary", text: act.desc }),
+          ],
+        );
+        item.addEventListener("click", act.run);
+        listWrap.appendChild(item);
+      }
+
+      for (const op of ops) {
+        const slashLabel = `/${op.op}`;
+        if (
+          q &&
+          !slashLabel.toLowerCase().includes(q) &&
+          !op.description.toLowerCase().includes(q)
+        ) {
+          continue;
+        }
+        const row = el(
+          "button",
+          {
+            className:
+              "list-group-item list-group-item-action bg-dark text-light border-secondary d-flex justify-content-between align-items-center gap-2",
+            attrs: { type: "button" },
+          },
+          [
+            el("div", undefined, [
+              el("code", { className: "text-info me-2", text: slashLabel }),
+              ...(op.args
+                ? [el("span", { className: "small text-secondary font-monospace", text: op.args })]
+                : []),
+            ]),
+            el("span", { className: "small text-secondary text-truncate", text: op.description }),
+          ],
+        );
+        row.addEventListener("click", () => {
+          this.close();
+          void ws.invokeSlashOp(op.op, "");
+        });
+        listWrap.appendChild(row);
+      }
+    };
+
+    filterInput.addEventListener("input", renderRows);
+    filterInput.addEventListener("keydown", (ev) => {
+      if (ev.key === "Enter") {
+        const raw = filterInput.value.trim();
+        if (raw.startsWith("/")) {
+          ev.preventDefault();
+          this.close();
+          const body = raw.slice(1).trim();
+          const sp = body.indexOf(" ");
+          const op = sp >= 0 ? body.slice(0, sp) : body;
+          const args = sp >= 0 ? body.slice(sp + 1).trim() : "";
+          void ws.invokeSlashOp(op, args);
+        }
+      }
+    });
+
+    this.bodyEl.append(
+      el("label", { className: "visually-hidden", text: "Filter commands", attrs: { for: filterId } }),
+      filterInput,
+      listWrap,
+    );
+    renderRows();
+    filterInput.focus();
+  }
+
+  private async renderSettings(ws: WorkspaceController): Promise<void> {
+    let scope: "global" | "project" = "global";
+    const root = ws.getActiveRoot();
+
+    const load = async (flash = "", isErr = false): Promise<void> => {
+      clearNode(this.bodyEl);
+      let res;
+      try {
+        res = await rpc.settingsGet(scope, root);
+      } catch (e) {
+        if (scope === "project") {
+          scope = "global";
+          res = await rpc.settingsGet("global", root);
+        } else {
+          this.bodyEl.appendChild(
+            el("div", { className: "alert alert-danger small", text: formatError(e) }),
+          );
+          return;
+        }
+      }
+
+      if (flash) {
+        this.bodyEl.appendChild(
+          el("div", {
+            className: isErr ? "alert alert-danger py-2 small" : "alert alert-info py-2 small",
+            text: flash,
+          }),
+        );
+      }
+
+      this.bodyEl.appendChild(
+        renderScopeBar(scope, res.projectAvailable, (next) => {
+          scope = next;
+          void load();
+        }),
+      );
+
+      const filterId = "settings-search";
+      const search = el("input", {
+        id: filterId,
+        className: "form-control form-control-sm bg-dark text-light border-secondary mb-3",
+        attrs: { type: "search", placeholder: "Search settings..." },
+      });
+      const rowsContainer = el("div");
+      const version = res.version;
+
+      const renderFiltered = (): void => {
+        clearNode(rowsContainer);
+        const q = search.value.trim().toLowerCase();
+        for (const r of res.rows) {
+          if (!r.key) {
+            if (!q) {
+              rowsContainer.appendChild(
+                el("h3", {
+                  className: "h6 text-info mt-3 mb-2 border-bottom border-secondary pb-1",
+                  text: r.label,
+                }),
+              );
+            }
+            continue;
+          }
+          if (
+            q &&
+            !r.key.toLowerCase().includes(q) &&
+            !r.label.toLowerCase().includes(q) &&
+            !(r.description ?? "").toLowerCase().includes(q)
+          ) {
+            continue;
+          }
+
+          const key = r.key;
+          const ctrlId = `set-${key.replace(/[^a-zA-Z0-9_-]/g, "-")}`;
+          let controlWrap: HTMLElement;
+
+          if (r.readOnly) {
+            controlWrap = el("span", {
+              className: "small text-secondary font-monospace",
+              text: r.mergedValue || r.value || r.defaultValue || "",
+            });
+          } else if (r.kind === "bool" || r.kind === "boolean") {
+            const curBool = (r.mergedValue || r.value || r.defaultValue) === "true";
+            controlWrap = el("div", { className: "d-flex gap-1" }, [
+              btn(
+                curBool ? "Enabled" : "Disabled",
+                curBool ? "btn btn-sm btn-success" : "btn btn-sm btn-outline-secondary",
+                () => {
+                  void rpc
+                    .settingsSet({
+                      scope,
+                      root,
+                      key,
+                      value: curBool ? "false" : "true",
+                      ifVersion: version,
+                    })
+                    .then(() => load(`Updated ${key}.`))
+                    .catch((e) => load(formatError(e), true));
+                },
+              ),
+              ...(r.definedHere
+                ? [
+                    btn("Reset", "btn btn-sm btn-link text-secondary py-0", () => {
+                      void rpc
+                        .settingsClear({ scope, root, key, ifVersion: version })
+                        .then(() => load(`Reset ${key}.`))
+                        .catch((e) => load(formatError(e), true));
+                    }),
+                  ]
+                : []),
+            ]);
+          } else if (r.choices && r.choices.length > 0) {
+            const sel = el(
+              "select",
+              {
+                id: ctrlId,
+                className: "form-select form-select-sm bg-black text-light border-secondary",
+              },
+              r.choices.map((ch) =>
+                el("option", {
+                  text: ch,
+                  attrs: {
+                    value: ch,
+                    ...(ch === (r.value || r.mergedValue || r.defaultValue)
+                      ? { selected: "selected" }
+                      : {}),
+                  },
+                }),
+              ),
+            );
+            sel.addEventListener("change", () => {
+              void rpc
+                .settingsSet({ scope, root, key, value: sel.value, ifVersion: version })
+                .then(() => load(`Updated ${key}.`))
+                .catch((e) => load(formatError(e), true));
+            });
+            controlWrap = el("div", { className: "d-flex gap-1 align-items-center" }, [
+              sel,
+              ...(r.definedHere
+                ? [
+                    btn("Reset", "btn btn-sm btn-outline-secondary", () => {
+                      void rpc
+                        .settingsClear({ scope, root, key, ifVersion: version })
+                        .then(() => load(`Reset ${key}.`))
+                        .catch((e) => load(formatError(e), true));
+                    }),
+                  ]
+                : []),
+            ]);
+          } else {
+            const isSecret = r.kind === "secret";
+            const inp = el("input", {
+              id: ctrlId,
+              className: "form-control form-control-sm bg-black text-light border-secondary font-monospace",
+              attrs: {
+                type: isSecret ? "password" : "text",
+                value: isSecret ? "" : r.value ?? "",
+                placeholder: isSecret
+                  ? r.statusText || "write-only credential"
+                  : r.mergedValue || r.defaultValue || "",
+              },
+            });
+            controlWrap = el("div", { className: "d-flex gap-1" }, [
+              inp,
+              btn("Save", "btn btn-sm btn-outline-light", () => {
+                void rpc
+                  .settingsSet({ scope, root, key, value: inp.value, ifVersion: version })
+                  .then(() => load(`Saved ${key}.`))
+                  .catch((e) => load(formatError(e), true));
+              }),
+              ...(r.definedHere || isSecret
+                ? [
+                    btn("Clear", "btn btn-sm btn-outline-secondary", () => {
+                      void rpc
+                        .settingsClear({ scope, root, key, ifVersion: version })
+                        .then(() => load(`Cleared ${key}.`))
+                        .catch((e) => load(formatError(e), true));
+                    }),
+                  ]
+                : []),
+            ]);
+          }
+
+          rowsContainer.appendChild(
+            el("div", { className: "border-bottom border-secondary-subtle py-2" }, [
+              el("div", { className: "d-flex justify-content-between align-items-start gap-3" }, [
+                el("div", { className: "flex-grow-1" }, [
+                  el("label", {
+                    className: "fw-medium small d-block",
+                    text: r.label,
+                    attrs: { for: ctrlId },
+                  }),
+                  el("code", { className: "small text-secondary", text: key }),
+                  ...(r.description
+                    ? [el("div", { className: "small text-secondary", text: r.description })]
+                    : []),
+                ]),
+                el("div", { className: "w-50" }, [controlWrap]),
+              ]),
+            ]),
+          );
+        }
+      };
+
+      search.addEventListener("input", renderFiltered);
+      this.bodyEl.append(
+        el("label", { className: "visually-hidden", text: "Search settings", attrs: { for: filterId } }),
+        search,
+        rowsContainer,
+      );
+      renderFiltered();
+    };
+
+    await load();
+  }
+
+  private async renderModelPicker(
+    sessionId: string,
+    ws: WorkspaceController,
+  ): Promise<void> {
+    clearNode(this.bodyEl);
+    const data = await rpc.modelsList(sessionId);
+    let scope: "global" | "project" = data.projectAvailable ? "project" : "global";
+
+    const scopeContainer = el("div");
+    const refreshScope = (): void => {
+      clearNode(scopeContainer);
+      scopeContainer.appendChild(
+        renderScopeBar(scope, data.projectAvailable, (next) => {
+          scope = next;
+          refreshScope();
+        }),
+      );
+    };
+    refreshScope();
+
+    const filterId = "model-pick-filter";
+    const filterInput = el("input", {
+      id: filterId,
+      className: "form-control form-control-sm bg-dark text-light border-secondary mb-2",
+      attrs: { type: "search", placeholder: "Filter provider or model..." },
+    });
+    const warnBox = el("div");
+    const list = el("div", { className: "list-group" });
+
+    const selectModel = (providerId: string, model: string): void => {
+      void rpc
+        .modelsSelect({ sessionId, providerId, model, scope })
+        .then((res) => {
+          ws.applySessionHandleUpdate(
+            res.session,
+            res.notice || `Model → ${providerId} / ${model}`,
+          );
+          this.close();
+        })
+        .catch((e) => {
+          clearNode(warnBox);
+          warnBox.appendChild(
+            el("div", { className: "alert alert-danger small py-2", text: formatError(e) }),
+          );
+        });
+    };
+
+    const renderList = (): void => {
+      clearNode(list);
+      const q = filterInput.value.trim().toLowerCase();
+      for (const m of data.models) {
+        const label = `${m.displayId} / ${m.model}`;
+        if (q && !label.toLowerCase().includes(q) && !m.displayName.toLowerCase().includes(q)) {
+          continue;
+        }
+        const isCurrent =
+          m.providerId === data.currentProviderId && m.model === data.currentModel;
+        const item = el(
+          "button",
+          {
+            className:
+              "list-group-item list-group-item-action bg-dark text-light border-secondary d-flex justify-content-between align-items-center",
+            attrs: { type: "button" },
+          },
+          [
+            el("span", { className: "font-monospace small", text: label }),
+            ...(isCurrent
+              ? [el("span", { className: "badge text-bg-success", text: "Current" })]
+              : []),
+          ],
+        );
+        item.addEventListener("click", () => {
+          if (m.switchWarning) {
+            clearNode(warnBox);
+            warnBox.appendChild(
+              el(
+                "div",
+                { className: "alert alert-warning small d-flex justify-content-between align-items-center gap-2" },
+                [
+                  el("span", { text: m.switchWarning }),
+                  btn("Confirm Switch", "btn btn-sm btn-warning", () =>
+                    selectModel(m.providerId, m.model),
+                  ),
+                ],
+              ),
+            );
+            return;
+          }
+          selectModel(m.providerId, m.model);
+        });
+        list.appendChild(item);
+      }
+      if (data.models.length === 0) {
+        list.appendChild(
+          el("div", {
+            className: "text-secondary small p-2",
+            text: "No active models configured. Open Providers to discover and curate models.",
+          }),
+        );
+      }
+    };
+
+    filterInput.addEventListener("input", renderList);
+    this.bodyEl.append(
+      scopeContainer,
+      warnBox,
+      el("label", { className: "visually-hidden", text: "Filter models", attrs: { for: filterId } }),
+      filterInput,
+      list,
+    );
+    renderList();
+    filterInput.focus();
+  }
+
+  private async renderModelsSettings(sessionId: string): Promise<void> {
+    let scope: "global" | "project" = "global";
+    let selectedIndex = 0;
+
+    const load = async (flash = "", isErr = false): Promise<void> => {
+      clearNode(this.bodyEl);
+      const data = await rpc.modelsList(sessionId);
+      if (!data.projectAvailable) scope = "global";
+      if (selectedIndex >= data.models.length) selectedIndex = 0;
+
+      if (flash) {
+        this.bodyEl.appendChild(
+          el("div", {
+            className: isErr ? "alert alert-danger py-2 small" : "alert alert-info py-2 small",
+            text: flash,
+          }),
+        );
+      }
+
+      this.bodyEl.appendChild(
+        renderScopeBar(scope, data.projectAvailable, (next) => {
+          scope = next;
+          void load();
+        }),
+      );
+
+      if (data.models.length === 0) {
+        this.bodyEl.appendChild(
+          el("p", { className: "text-secondary small", text: "No active models configured." }),
+        );
+        return;
+      }
+
+      const selId = "per-model-select";
+      const modelSel = el(
+        "select",
+        {
+          id: selId,
+          className: "form-select form-select-sm bg-dark text-light border-secondary font-monospace mb-3",
+        },
+        data.models.map((m, idx) =>
+          el("option", {
+            text: `${m.displayId} / ${m.model}`,
+            attrs: {
+              value: String(idx),
+              ...(idx === selectedIndex ? { selected: "selected" } : {}),
+            },
+          }),
+        ),
+      );
+      modelSel.addEventListener("change", () => {
+        selectedIndex = Number(modelSel.value) || 0;
+        void load();
+      });
+
+      this.bodyEl.append(
+        el("label", { className: "form-label small", text: "Target Model", attrs: { for: selId } }),
+        modelSel,
+      );
+
+      const target = data.models[selectedIndex];
+      if (!target) return;
+
+      if (target.capabilityHint) {
+        this.bodyEl.appendChild(
+          el("div", {
+            className: "alert alert-secondary py-2 small",
+            text: `Reasoning capability: ${target.capabilityHint}`,
+          }),
+        );
+      }
+
+      const vals =
+        scope === "project" ? target.projectSettings ?? {} : target.globalSettings ?? {};
+      const inherited = scope === "project" ? target.globalSettings ?? {} : {};
+
+      for (const key of PER_MODEL_KEYS) {
+        const inputId = `pm-${key}`;
+        const inp = el("input", {
+          id: inputId,
+          className: "form-control form-control-sm bg-black text-light border-secondary font-monospace",
+          attrs: {
+            type: "text",
+            value: vals[key] ?? "",
+            placeholder: inherited[key]
+              ? `global: ${inherited[key]}`
+              : key === "reasoningEffort" && (target.reasoningEfforts?.length ?? 0) > 0
+                ? `options: ${(target.reasoningEfforts ?? []).join(", ")}`
+                : "(inherit)",
+          },
+        });
+        this.bodyEl.appendChild(
+          el("div", { className: "row g-2 align-items-center mb-2" }, [
+            el("div", { className: "col-4" }, [
+              el("label", {
+                className: "col-form-label col-form-label-sm font-monospace",
+                text: key,
+                attrs: { for: inputId },
+              }),
+            ]),
+            el("div", { className: "col-5" }, [inp]),
+            el("div", { className: "col-3 d-flex gap-1" }, [
+              btn("Set", "btn btn-sm btn-outline-light", () => {
+                void rpc
+                  .modelsSetting({
+                    sessionId,
+                    providerId: target.providerId,
+                    model: target.model,
+                    scope,
+                    key,
+                    value: inp.value,
+                  })
+                  .then(() => load(`Saved ${key}.`))
+                  .catch((e) => load(formatError(e), true));
+              }),
+              btn("Reset", "btn btn-sm btn-outline-secondary", () => {
+                void rpc
+                  .modelsSetting({
+                    sessionId,
+                    providerId: target.providerId,
+                    model: target.model,
+                    scope,
+                    key,
+                    clear: true,
+                  })
+                  .then(() => load(`Cleared ${key}.`))
+                  .catch((e) => load(formatError(e), true));
+              }),
+            ]),
+          ]),
+        );
+      }
+    };
+
+    await load();
+  }
+
+  private async renderModesAndSubagents(
+    sessionId: string,
+    ws: WorkspaceController,
+    initialTab: "modes" | "subagents",
+  ): Promise<void> {
+    let tab = initialTab;
+    let scope: "global" | "project" = "project";
+
+    const load = async (flash = "", isErr = false): Promise<void> => {
+      clearNode(this.bodyEl);
+      const data = await rpc.modesGet(sessionId);
+      if (!data.projectAvailable) scope = "global";
+
+      const tabBar = el("div", { className: "btn-group btn-group-sm mb-3" }, [
+        btn(
+          "Interaction Modes",
+          tab === "modes" ? "btn btn-info" : "btn btn-outline-secondary",
+          () => {
+            tab = "modes";
+            void load();
+          },
+        ),
+        btn(
+          "Subagent Slots",
+          tab === "subagents" ? "btn btn-info" : "btn btn-outline-secondary",
+          () => {
+            tab = "subagents";
+            void load();
+          },
+        ),
+      ]);
+      this.bodyEl.appendChild(tabBar);
+
+      if (flash) {
+        this.bodyEl.appendChild(
+          el("div", {
+            className: isErr ? "alert alert-danger py-2 small" : "alert alert-info py-2 small",
+            text: flash,
+          }),
+        );
+      }
+
+      this.bodyEl.appendChild(
+        renderScopeBar(scope, data.projectAvailable, (next) => {
+          scope = next;
+          void load();
+        }),
+      );
+
+      if (tab === "subagents" && data.subagentsHeader) {
+        this.bodyEl.appendChild(
+          el("div", { className: "alert alert-secondary py-2 small", text: data.subagentsHeader }),
+        );
+      }
+
+      const rows = tab === "modes" ? data.modes : data.subagents;
+      const choices = data.activeModels.filter((c) => !c.isClear);
+
+      for (const row of rows) {
+        const selId = `route-${tab}-${row.slot}`;
+        const curVal = row.provider && row.model ? `${row.provider}:::${row.model}` : "";
+        const sel = el(
+          "select",
+          {
+            id: selId,
+            className: "form-select form-select-sm bg-black text-light border-secondary font-monospace",
+          },
+          [
+            el("option", {
+              text: "(use default)",
+              attrs: { value: "", ...(curVal === "" ? { selected: "selected" } : {}) },
+            }),
+            ...choices.map((c) => {
+              const val = `${c.providerId ?? ""}:::${c.model ?? ""}`;
+              return el("option", {
+                text: `${c.displayId ?? c.providerId} / ${c.model}`,
+                attrs: { value: val, ...(val === curVal ? { selected: "selected" } : {}) },
+              });
+            }),
+          ],
+        );
+        sel.addEventListener("change", () => {
+          if (!sel.value) {
+            void rpc
+              .modesSet({ sessionId, target: tab, slot: row.slot, scope, clear: true })
+              .then(() => ws.refreshActiveSessionSnapshot())
+              .then(() => load(`Cleared ${row.slot} override.`))
+              .catch((e) => load(formatError(e), true));
+            return;
+          }
+          const [providerId = "", model = ""] = sel.value.split(":::");
+          void rpc
+            .modesSet({ sessionId, target: tab, slot: row.slot, providerId, model, scope })
+            .then(() => ws.refreshActiveSessionSnapshot())
+            .then(() => load(`Updated ${row.slot} → ${providerId}/${model}.`))
+            .catch((e) => load(formatError(e), true));
+        });
+
+        this.bodyEl.appendChild(
+          el("div", { className: "row g-2 align-items-center mb-2" }, [
+            el("div", { className: "col-4" }, [
+              el("label", {
+                className: "col-form-label col-form-label-sm fw-semibold font-monospace",
+                text: row.slot,
+                attrs: { for: selId },
+              }),
+            ]),
+            el("div", { className: "col-8" }, [sel]),
+          ]),
+        );
+      }
+
+      if (tab === "subagents") {
+        this.bodyEl.appendChild(
+          el("div", { className: "mt-3" }, [
+            btn("Reset All Subagent Overrides in Scope", "btn btn-sm btn-outline-warning", () => {
+              void rpc
+                .modesSet({ sessionId, target: "subagents", scope, resetAll: true })
+                .then((r) => load(r.info || "Reset subagent overrides."))
+                .catch((e) => load(formatError(e), true));
+            }),
+          ]),
+        );
+      }
+    };
+
+    await load();
+  }
+
+  private async renderMCP(sessionId: string): Promise<void> {
+    let scope: "global" | "project" = "project";
+    let editingOriginal = "";
+    let editingForm: MCPServerForm | null = null;
+
+    const load = async (flash = "", isErr = false): Promise<void> => {
+      clearNode(this.bodyEl);
+      const data = await rpc.mcpList(sessionId);
+      if (!data.projectAvailable) scope = "global";
+
+      if (flash) {
+        this.bodyEl.appendChild(
+          el("div", {
+            className: isErr ? "alert alert-danger py-2 small" : "alert alert-info py-2 small",
+            text: flash,
+          }),
+        );
+      }
+
+      this.bodyEl.appendChild(
+        el("div", { className: "d-flex justify-content-between align-items-center mb-3" }, [
+          btn("+ Add MCP Server", "btn btn-sm btn-primary", () => {
+            editingOriginal = "";
+            editingForm = { name: "", transport: "stdio" };
+            void load();
+          }),
+          btn("Reload All Servers", "btn btn-sm btn-outline-info", () => {
+            void rpc
+              .mcpReload(sessionId)
+              .then((r) => load(r.info || "Reloaded MCP servers."))
+              .catch((e) => load(formatError(e), true));
+          }),
+        ]),
+      );
+
+      const list = el("div", { className: "list-group mb-3" });
+      for (const srv of data.servers) {
+        list.appendChild(
+          el(
+            "div",
+            {
+              className:
+                "list-group-item bg-dark text-light border-secondary d-flex flex-wrap justify-content-between align-items-center gap-2",
+            },
+            [
+              el("div", undefined, [
+                el("span", { className: "fw-semibold me-2", text: srv.name }),
+                el("span", { className: "badge text-bg-secondary me-1", text: srv.transport }),
+                ...(srv.scope
+                  ? [el("span", { className: "badge text-bg-dark border border-secondary me-1", text: srv.scope })]
+                  : []),
+                el("span", {
+                  className: "small text-secondary font-monospace",
+                  text: `${srv.status || "idle"} · ${srv.toolCount} tools`,
+                }),
+              ]),
+              el("div", { className: "d-flex gap-1" }, [
+                ...(srv.editable
+                  ? [
+                      btn(
+                        srv.disabled ? "Enable" : "Disable",
+                        srv.disabled ? "btn btn-sm btn-outline-success" : "btn btn-sm btn-outline-warning",
+                        () => {
+                          void rpc
+                            .mcpToggle(sessionId, srv.name, !srv.disabled)
+                            .then(() => load(`Updated ${srv.name}.`))
+                            .catch((e) => load(formatError(e), true));
+                        },
+                      ),
+                      btn("Edit", "btn btn-sm btn-outline-light", () => {
+                        editingOriginal = srv.name;
+                        editingForm = srv.form ? { ...srv.form } : { name: srv.name, transport: srv.transport };
+                        if (srv.scope === "global" || srv.scope === "project") {
+                          scope = srv.scope;
+                        }
+                        void load();
+                      }),
+                      btn("Remove", "btn btn-sm btn-outline-danger", () => {
+                        void rpc
+                          .mcpRemove(sessionId, srv.name)
+                          .then(() => load(`Removed ${srv.name}.`))
+                          .catch((e) => load(formatError(e), true));
+                      }),
+                    ]
+                  : [el("span", { className: "small text-secondary", text: "Extension (read-only)" })]),
+              ]),
+            ],
+          ),
+        );
+      }
+      if (data.servers.length === 0) {
+        list.appendChild(
+          el("div", { className: "text-secondary small p-2", text: "No MCP servers configured." }),
+        );
+      }
+      this.bodyEl.appendChild(list);
+
+      if (editingForm) {
+        const f = editingForm;
+        const formBox = el("section", { className: "border border-secondary rounded p-3 bg-dark" });
+        formBox.appendChild(
+          renderScopeBar(scope, data.projectAvailable, (next) => {
+            scope = next;
+            void load();
+          }),
+        );
+
+        const mkInput = (id: string, label: string, val: string, placeholder = "", type = "text"): HTMLInputElement => {
+          const inp = el("input", {
+            id,
+            className: "form-control form-control-sm bg-black text-light border-secondary mb-2 font-monospace",
+            attrs: { type, value: val, placeholder },
+          });
+          formBox.append(el("label", { className: "form-label small mb-1", text: label, attrs: { for: id } }), inp);
+          return inp;
+        };
+
+        const nameInp = mkInput("mcp-name", "Server Name", f.name, "filesystem");
+        const transSel = el(
+          "select",
+          { id: "mcp-trans", className: "form-select form-select-sm bg-black text-light border-secondary mb-2" },
+          ["stdio", "http", "sse"].map((t) =>
+            el("option", { text: t, attrs: { value: t, ...(f.transport === t ? { selected: "selected" } : {}) } }),
+          ),
+        );
+        formBox.append(
+          el("label", { className: "form-label small mb-1", text: "Transport", attrs: { for: "mcp-trans" } }),
+          transSel,
+        );
+        const cmdInp = mkInput("mcp-cmd", "Command (stdio)", f.command ?? "", "npx");
+        const argsInp = mkInput("mcp-args", "Args (space-separated)", f.args ?? "", "-y @modelcontextprotocol/server-filesystem .");
+        const urlInp = mkInput("mcp-url", "URL (http/sse)", f.url ?? "", "https://example.com/mcp");
+        const envInp = mkInput("mcp-env", "Env (K=V, comma-separated)", f.env ?? "");
+        const hdrInp = mkInput("mcp-hdr", "Headers (K=V, comma-separated)", f.headers ?? "");
+        const bearerInp = mkInput("mcp-bearer", "Bearer Token (write-only credential)", "", "optional secret token", "password");
+        const timeoutInp = mkInput("mcp-timeout", "Timeout (ms or duration)", f.timeout ?? "");
+        const descInp = mkInput("mcp-desc", "Description", f.description ?? "");
+
+        const trustCb = el("input", { id: "mcp-trust", className: "form-check-input me-2", attrs: { type: "checkbox" } });
+        trustCb.checked = Boolean(f.trust);
+        formBox.appendChild(
+          el("div", { className: "form-check mb-3" }, [
+            trustCb,
+            el("label", { className: "form-check-label small", text: "Trust server (skip tool confirmation)", attrs: { for: "mcp-trust" } }),
+          ]),
+        );
+
+        formBox.appendChild(
+          el("div", { className: "d-flex gap-2" }, [
+            btn("Save Server", "btn btn-sm btn-success", () => {
+              void rpc
+                .mcpSave({
+                  sessionId,
+                  originalName: editingOriginal,
+                  scope,
+                  form: {
+                    name: nameInp.value.trim(),
+                    transport: transSel.value,
+                    command: cmdInp.value.trim(),
+                    args: argsInp.value.trim(),
+                    url: urlInp.value.trim(),
+                    env: envInp.value.trim(),
+                    headers: hdrInp.value.trim(),
+                    bearer: bearerInp.value,
+                    timeout: timeoutInp.value.trim(),
+                    description: descInp.value.trim(),
+                    trust: trustCb.checked,
+                    disabled: Boolean(f.disabled),
+                  },
+                })
+                .then(() => {
+                  editingForm = null;
+                  return load("Saved MCP server.");
+                })
+                .catch((e) => load(formatError(e), true));
+            }),
+            btn("Cancel", "btn btn-sm btn-outline-secondary", () => {
+              editingForm = null;
+              void load();
+            }),
+          ]),
+        );
+        this.bodyEl.appendChild(formBox);
+      }
+    };
+
+    await load();
+  }
+
+  private async renderTools(sessionId: string): Promise<void> {
+    const load = async (flash = "", isErr = false): Promise<void> => {
+      clearNode(this.bodyEl);
+      const data = await rpc.toolsList(sessionId);
+
+      if (flash) {
+        this.bodyEl.appendChild(
+          el("div", {
+            className: isErr ? "alert alert-danger py-2 small" : "alert alert-info py-2 small",
+            text: flash,
+          }),
+        );
+      }
+
+      this.bodyEl.appendChild(
+        el("div", { className: "d-flex justify-content-between align-items-center mb-3" }, [
+          btn("Manage MCP Servers", "btn btn-sm btn-outline-light", () => this.open("mcp")),
+          btn("Refresh Discovery", "btn btn-sm btn-outline-info", () => {
+            void rpc
+              .toolsReload(sessionId)
+              .then(() => load("Refreshed MCP tools."))
+              .catch((e) => load(formatError(e), true));
+          }),
+        ]),
+      );
+
+      this.bodyEl.appendChild(el("h3", { className: "h6 text-info mb-2", text: "Built-in & Skill Tools (Read-Only)" }));
+      const builtList = el("div", { className: "list-group mb-3" });
+      for (const b of data.builtins) {
+        builtList.appendChild(
+          el("div", { className: "list-group-item bg-dark text-light border-secondary py-1" }, [
+            el("code", { className: "me-2 text-light", text: b.name }),
+            el("span", { className: "small text-secondary", text: b.description ?? "" }),
+          ]),
+        );
+      }
+      this.bodyEl.appendChild(builtList);
+
+      this.bodyEl.appendChild(el("h3", { className: "h6 text-info mb-2", text: "MCP Tools" }));
+      if (data.servers.length === 0) {
+        this.bodyEl.appendChild(
+          el("p", { className: "text-secondary small", text: "No MCP servers configured." }),
+        );
+        return;
+      }
+
+      for (const g of data.servers) {
+        const sec = el("section", { className: "border border-secondary rounded p-2 mb-2 bg-dark" });
+        sec.appendChild(
+          el("div", { className: "fw-semibold small mb-2" }, [
+            el("span", { text: `${g.server} (${g.status || "idle"})` }),
+            ...(g.err ? [el("span", { className: "text-danger ms-2", text: g.err })] : []),
+          ]),
+        );
+        for (const t of g.tools) {
+          sec.appendChild(
+            el("div", { className: "d-flex justify-content-between align-items-center border-top border-secondary-subtle py-1 gap-2" }, [
+              el("div", { className: "min-w-0" }, [
+                el("code", { className: "small", text: t.name }),
+                ...(t.description
+                  ? [el("div", { className: "small text-secondary text-truncate", text: t.description })]
+                  : []),
+              ]),
+              el("div", { className: "d-flex gap-1" }, [
+                btn(
+                  t.enabled ? "Enabled" : "Disabled",
+                  t.enabled ? "btn btn-sm btn-success py-0" : "btn btn-sm btn-outline-secondary py-0",
+                  () => {
+                    void rpc
+                      .toolsToggle({ sessionId, server: g.server, tool: t.name, enabled: !t.enabled })
+                      .then(() => load())
+                      .catch((e) => load(formatError(e), true));
+                  },
+                ),
+                btn(
+                  t.readOnlyFromHint ? "RO (hint)" : t.readOnly ? "Read-Only" : "Read/Write",
+                  t.readOnly ? "btn btn-sm btn-outline-info py-0" : "btn btn-sm btn-outline-secondary py-0",
+                  () => {
+                    if (t.readOnlyFromHint) return;
+                    void rpc
+                      .toolsToggle({ sessionId, server: g.server, tool: t.name, readOnly: !t.readOnly })
+                      .then(() => load())
+                      .catch((e) => load(formatError(e), true));
+                  },
+                ),
+              ]),
+            ]),
+          );
+        }
+        this.bodyEl.appendChild(sec);
+      }
+    };
+
+    await load();
+  }
+
+  private async renderPrompts(
+    sessionId: string,
+    ws: WorkspaceController,
+  ): Promise<void> {
+    let scope: "global" | "project" = "project";
+    let editingName = "";
+    let editingBody = "";
+    let isCreating = false;
+
+    const load = async (flash = "", isErr = false): Promise<void> => {
+      clearNode(this.bodyEl);
+      const data = await rpc.promptsList(sessionId);
+      if (!data.projectAvailable) scope = "global";
+
+      if (flash) {
+        this.bodyEl.appendChild(
+          el("div", {
+            className: isErr ? "alert alert-danger py-2 small" : "alert alert-info py-2 small",
+            text: flash,
+          }),
+        );
+      }
+
+      this.bodyEl.appendChild(
+        renderScopeBar(scope, data.projectAvailable, (next) => {
+          scope = next;
+          void load();
+        }),
+      );
+
+      this.bodyEl.appendChild(
+        el("div", { className: "d-flex justify-content-between align-items-center mb-2" }, [
+          el("span", {
+            className: "small text-secondary font-monospace",
+            text: `Active: ${data.currentId || "(default)"}`,
+          }),
+          el("div", { className: "d-flex gap-1" }, [
+            btn("Clear Scope Override", "btn btn-sm btn-outline-secondary", () => {
+              void rpc
+                .promptsSelect({ sessionId, presetId: "", scope })
+                .then((r) => {
+                  void ws.refreshActiveSessionSnapshot();
+                  return load(r.info || "Cleared system prompt override.");
+                })
+                .catch((e) => load(formatError(e), true));
+            }),
+            btn("+ New Custom Prompt", "btn btn-sm btn-primary", () => {
+              isCreating = true;
+              editingName = "";
+              editingBody = "";
+              void load();
+            }),
+          ]),
+        ]),
+      );
+
+      const list = el("div", { className: "list-group mb-3" });
+      for (const pr of data.presets) {
+        const active = data.currentId === pr.id;
+        list.appendChild(
+          el(
+            "div",
+            {
+              className:
+                "list-group-item bg-dark text-light border-secondary d-flex justify-content-between align-items-center",
+            },
+            [
+              el("div", undefined, [
+                el("span", { className: "fw-medium me-2", text: pr.label }),
+                el("code", { className: "small text-info", text: pr.id }),
+              ]),
+              btn(
+                active ? "Selected" : "Select",
+                active ? "btn btn-sm btn-success" : "btn btn-sm btn-outline-light",
+                () => {
+                  void rpc
+                    .promptsSelect({ sessionId, presetId: pr.id, scope })
+                    .then((r) => {
+                      void ws.refreshActiveSessionSnapshot();
+                      return load(r.info || `Selected ${pr.id}.`);
+                    })
+                    .catch((e) => load(formatError(e), true));
+                },
+              ),
+            ],
+          ),
+        );
+      }
+
+      for (const cname of data.customNames) {
+        const active = data.currentId === cname;
+        list.appendChild(
+          el(
+            "div",
+            {
+              className:
+                "list-group-item bg-dark text-light border-secondary d-flex justify-content-between align-items-center",
+            },
+            [
+              el("div", undefined, [
+                el("code", { className: "text-warning me-2", text: cname }),
+                el("span", { className: "badge text-bg-secondary", text: "custom" }),
+              ]),
+              el("div", { className: "d-flex gap-1" }, [
+                btn(
+                  active ? "Selected" : "Select",
+                  active ? "btn btn-sm btn-success" : "btn btn-sm btn-outline-light",
+                  () => {
+                    void rpc
+                      .promptsSelect({ sessionId, presetId: cname, scope })
+                      .then((r) => {
+                        void ws.refreshActiveSessionSnapshot();
+                        return load(r.info || `Selected ${cname}.`);
+                      })
+                      .catch((e) => load(formatError(e), true));
+                  },
+                ),
+                btn("Edit", "btn btn-sm btn-outline-info", () => {
+                  void rpc
+                    .promptsGet(sessionId, cname)
+                    .then((res) => {
+                      isCreating = false;
+                      editingName = res.name;
+                      editingBody = res.body;
+                      return load();
+                    })
+                    .catch((e) => load(formatError(e), true));
+                }),
+                btn("Delete", "btn btn-sm btn-outline-danger", () => {
+                  void rpc
+                    .promptsDelete(sessionId, cname)
+                    .then((r) => load(r.info || `Deleted ${cname}.`))
+                    .catch((e) => load(formatError(e), true));
+                }),
+              ]),
+            ],
+          ),
+        );
+      }
+      this.bodyEl.appendChild(list);
+
+      if (isCreating || editingName) {
+        const nameInp = el("input", {
+          id: "cp-name",
+          className: "form-control form-control-sm bg-black text-light border-secondary mb-2 font-monospace",
+          attrs: { type: "text", value: editingName, placeholder: "prompt-name" },
+        });
+        const bodyArea = el("textarea", {
+          id: "cp-body",
+          className: "form-control form-control-sm bg-black text-light border-secondary mb-2 font-monospace",
+          attrs: { rows: "6", placeholder: "Custom system prompt instructions..." },
+        });
+        bodyArea.value = editingBody;
+
+        this.bodyEl.appendChild(
+          el("section", { className: "border border-secondary rounded p-3 bg-dark" }, [
+            el("label", { className: "form-label small", text: "Prompt Name", attrs: { for: "cp-name" } }),
+            nameInp,
+            el("label", { className: "form-label small", text: "Prompt Body", attrs: { for: "cp-body" } }),
+            bodyArea,
+            el("div", { className: "d-flex gap-2" }, [
+              btn("Save Custom Prompt", "btn btn-sm btn-success", () => {
+                const newName = nameInp.value.trim();
+                const savePromise =
+                  !isCreating && editingName && newName !== editingName
+                    ? rpc
+                        .promptsSave({ sessionId, name: newName, renameFrom: editingName })
+                        .then(() => rpc.promptsSave({ sessionId, name: newName, body: bodyArea.value }))
+                    : rpc.promptsSave({
+                        sessionId,
+                        name: newName,
+                        body: bodyArea.value,
+                        create: isCreating,
+                      });
+                void savePromise
+                  .then((r) => {
+                    isCreating = false;
+                    editingName = "";
+                    return load(r.info || `Saved ${newName}.`);
+                  })
+                  .catch((e) => load(formatError(e), true));
+              }),
+              btn("Cancel", "btn btn-sm btn-outline-secondary", () => {
+                isCreating = false;
+                editingName = "";
+                void load();
+              }),
+            ]),
+          ]),
+        );
+      }
+    };
+
+    await load();
+  }
+
+  private async renderBgProc(sessionId: string): Promise<void> {
+    let selectedPid = 0;
+
+    const load = async (flash = "", isErr = false): Promise<void> => {
+      clearNode(this.bodyEl);
+      const data = await rpc.bgProcList(sessionId);
+
+      if (flash) {
+        this.bodyEl.appendChild(
+          el("div", {
+            className: isErr ? "alert alert-danger py-2 small" : "alert alert-info py-2 small",
+            text: flash,
+          }),
+        );
+      }
+
+      this.bodyEl.appendChild(
+        el("div", { className: "d-flex justify-content-end mb-2" }, [
+          btn("Refresh", "btn btn-sm btn-outline-info", () => {
+            void load();
+          }),
+        ]),
+      );
+
+      if (data.processes.length === 0) {
+        this.bodyEl.appendChild(
+          el("p", { className: "text-secondary small", text: "No background processes in this session." }),
+        );
+        return;
+      }
+
+      const list = el("div", { className: "list-group mb-3" });
+      for (const p of data.processes) {
+        list.appendChild(
+          el(
+            "div",
+            {
+              className:
+                "list-group-item bg-dark text-light border-secondary d-flex justify-content-between align-items-center gap-2",
+            },
+            [
+              el("div", { className: "min-w-0" }, [
+                el("code", { className: "text-info me-2", text: `PID ${p.pid}` }),
+                el("span", {
+                  className:
+                    p.status === "running"
+                      ? "badge text-bg-success me-2"
+                      : "badge text-bg-secondary me-2",
+                  text: p.status === "running" ? "running" : `exited (${p.exitCode})`,
+                }),
+                el("span", { className: "small font-monospace text-truncate", text: p.command }),
+              ]),
+              el("div", { className: "d-flex gap-1" }, [
+                btn("Logs", "btn btn-sm btn-outline-light", () => {
+                  selectedPid = p.pid;
+                  void load();
+                }),
+                ...(p.status === "running"
+                  ? [
+                      btn("Kill", "btn btn-sm btn-outline-danger", () => {
+                        void rpc
+                          .bgProcKill(sessionId, p.pid)
+                          .then(() => load(`Terminated PID ${p.pid}.`))
+                          .catch((e) => load(formatError(e), true));
+                      }),
+                    ]
+                  : []),
+              ]),
+            ],
+          ),
+        );
+      }
+      this.bodyEl.appendChild(list);
+
+      if (selectedPid > 0) {
+        const out = await rpc.bgProcOutput(sessionId, selectedPid);
+        this.bodyEl.appendChild(
+          el("section", undefined, [
+            el("h3", { className: "h6 small text-secondary", text: `Tail Log — PID ${selectedPid}` }),
+            el("pre", {
+              className: "sag-pty-screen font-monospace",
+              text: out.output || "(empty output)",
+            }),
+          ]),
+        );
+      }
+    };
+
+    await load();
+  }
+
+  private async renderSessions(ws: WorkspaceController): Promise<void> {
+    clearNode(this.bodyEl);
+    await ws.refreshLists();
+    const sessions = ws.getSessionSummaries();
+
+    const filterId = "sess-pick-filter";
+    const filter = el("input", {
+      id: filterId,
+      className: "form-control form-control-sm bg-dark text-light border-secondary mb-2",
+      attrs: { type: "search", placeholder: "Filter sessions by title, branch, or project..." },
+    });
+    const list = el("div", { className: "list-group" });
+
+    const render = (): void => {
+      clearNode(list);
+      const q = filter.value.trim().toLowerCase();
+      for (const s of sessions) {
+        const hay = `${s.title ?? ""} ${s.root ?? ""} ${s.branch ?? ""} ${s.sessionId}`.toLowerCase();
+        if (q && !hay.includes(q)) continue;
+        const item = el(
+          "button",
+          {
+            className:
+              "list-group-item list-group-item-action bg-dark text-light border-secondary d-flex justify-content-between align-items-center",
+            attrs: { type: "button" },
+          },
+          [
+            el("div", { className: "min-w-0" }, [
+              el("div", { className: "fw-medium text-truncate", text: s.title || s.sessionId }),
+              el("div", {
+                className: "small text-secondary font-monospace text-truncate",
+                text: [s.root ? shortPath(s.root) : "", s.branch, s.updated]
+                  .filter(Boolean)
+                  .join(" · "),
+              }),
+            ]),
+            ...(s.live ? [el("span", { className: "badge text-bg-success", text: "Live" })] : []),
+          ],
+        );
+        item.addEventListener("click", () => {
+          if (!s.root) return;
+          this.close();
+          void ws.resumeAndActivate(s.root, s.sessionId);
+        });
+        list.appendChild(item);
+      }
+    };
+
+    filter.addEventListener("input", render);
+    this.bodyEl.append(
+      el("label", { className: "visually-hidden", text: "Filter sessions", attrs: { for: filterId } }),
+      filter,
+      list,
+    );
+    render();
+    filter.focus();
+  }
+
+  private renderNewProject(ws: WorkspaceController): void {
+    clearNode(this.bodyEl);
+    const pathInp = el("input", {
+      id: "new-proj-path",
+      className: "form-control form-control-sm bg-black text-light border-secondary font-monospace mb-2",
+      attrs: { type: "text", placeholder: "/absolute/path/to/new-project" },
+    });
+    const gitCb = el("input", {
+      id: "new-proj-git",
+      className: "form-check-input me-2",
+      attrs: { type: "checkbox" },
+    });
+    gitCb.checked = true;
+    const errBox = el("div");
+
+    this.bodyEl.append(
+      errBox,
+      el("label", { className: "form-label small", text: "Workspace Directory Path", attrs: { for: "new-proj-path" } }),
+      pathInp,
+      el("div", { className: "form-check mb-3" }, [
+        gitCb,
+        el("label", { className: "form-check-label small", text: "Initialize Git repository (git init)", attrs: { for: "new-proj-git" } }),
+      ]),
+      btn("Create & Open Workspace", "btn btn-sm btn-primary", () => {
+        void rpc
+          .projectCreate(pathInp.value.trim(), gitCb.checked)
+          .then((proj) => {
+            this.close();
+            return ws.openAndSelectProject(proj.root);
+          })
+          .catch((e) => {
+            clearNode(errBox);
+            errBox.appendChild(
+              el("div", { className: "alert alert-danger py-2 small", text: formatError(e) }),
+            );
+          });
+      }),
+    );
+    pathInp.focus();
+  }
+}

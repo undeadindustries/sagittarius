@@ -134,6 +134,7 @@ desktop-build: desktop-frontend
 	MACOSX_DEPLOYMENT_TARGET=13.0 CGO_ENABLED=1 $(GO) build -C desktop $(DESKTOP_LDFLAGS) -o $(abspath $(DESKTOP_BIN)) .
 
 desktop-test: desktop-frontend
+	npm --prefix desktop/frontend test
 	MACOSX_DEPLOYMENT_TARGET=13.0 CGO_ENABLED=1 $(GO) test -C desktop -race ./...
 
 desktop-app: desktop-build

@@ -1,0 +1,445 @@
+// Wire types mirroring pkg/protocol and desktop/internal/bridge.
+
+export interface DaemonDescriptor {
+  version: string;
+  commit?: string;
+  pid: number;
+  startedAt: string;
+  home: string;
+  socketPath?: string;
+  activeSessions: number;
+  activeTurns: number;
+  restartPending?: boolean;
+}
+
+export interface Capabilities {
+  images?: boolean;
+  operations?: boolean;
+  settings?: boolean;
+  toolHost?: boolean;
+  overlays?: boolean;
+}
+
+export interface InitializeResult {
+  protocolVersion: number;
+  daemon: DaemonDescriptor;
+  capabilities: Capabilities;
+  credentialBackend?: string;
+  hostOS: string;
+  hostArch: string;
+}
+
+export interface ProjectRef {
+  root: string;
+  slug?: string;
+  sessions: number;
+}
+
+export interface ProjectListResult {
+  projects: ProjectRef[];
+}
+
+export interface SessionSummary {
+  sessionId: string;
+  slug?: string;
+  root?: string;
+  title?: string;
+  branch?: string;
+  model?: string;
+  live: boolean;
+  updated?: string;
+}
+
+export interface SessionListResult {
+  sessions: SessionSummary[];
+}
+
+export interface StatusSnapshot {
+  mode: string;
+  left?: string;
+  right?: string;
+  detail?: string;
+}
+
+export interface SessionHandle {
+  sessionId: string;
+  root: string;
+  mode: string;
+  model?: string;
+  provider?: string;
+  yolo?: boolean;
+  needsOnboarding?: boolean;
+  notice?: string;
+  loadedMemoryFiles?: string[];
+  status: StatusSnapshot;
+  latestSeq: number;
+  created?: boolean;
+}
+
+export interface AskOption {
+  label: string;
+  description?: string;
+}
+
+export interface InteractionPayload {
+  interactionId: string;
+  kind: "confirm" | "ask" | string;
+  toolName?: string;
+  toolCallId?: string;
+  text?: string;
+  diff?: string;
+  question?: string;
+  options?: AskOption[];
+  recommended?: number;
+  deadline: string;
+}
+
+export interface SessionAttachResult {
+  session: SessionHandle;
+  replayedEvents: number;
+  resyncRequired?: boolean;
+  pending?: InteractionPayload[];
+}
+
+export interface TranscriptEntry {
+  role: string;
+  text: string;
+}
+
+export interface SessionSnapshotResult {
+  session: SessionHandle;
+  latestSeq: number;
+  activeTurn?: string;
+  transcript: TranscriptEntry[];
+  pending?: InteractionPayload[];
+}
+
+export interface ContentBlock {
+  type: "text" | "image" | "resource";
+  text?: string;
+  mimeType?: string;
+  data?: string;
+  uri?: string;
+}
+
+export interface OperationDescriptor {
+  op: string;
+  path: string[];
+  description: string;
+  args?: string;
+  interactive?: boolean;
+  midTurn?: boolean;
+  hidden?: boolean;
+}
+
+export interface OpsListResult {
+  operations: OperationDescriptor[];
+}
+
+export interface OpsInvokeParams {
+  sessionId: string;
+  op?: string;
+  path?: string[];
+  args?: string;
+}
+
+export interface OpsInvokeResult {
+  handled: boolean;
+  messages?: string;
+  openDialog?: string;
+  quit?: boolean;
+  turnId?: string;
+  themeName?: string;
+  clipboard?: string;
+}
+
+export interface CompleteItem {
+  label: string;
+  description?: string;
+  insert: string;
+  appendSpace?: boolean;
+}
+
+export interface CompleteResult {
+  items: CompleteItem[];
+  replaceFrom: number;
+}
+
+export interface SettingValueRow {
+  key?: string;
+  label: string;
+  description?: string;
+  kind: string;
+  value?: string;
+  defaultValue?: string;
+  mergedValue?: string;
+  inherited?: boolean;
+  definedHere?: boolean;
+  choices?: string[];
+  readOnly?: boolean;
+  statusText?: string;
+}
+
+export interface SettingsGetResult {
+  scope: string;
+  root?: string;
+  version: number;
+  projectAvailable: boolean;
+  rows: SettingValueRow[];
+}
+
+export interface SettingsWriteResult {
+  version: number;
+}
+
+export interface OKResult {
+  ok: boolean;
+  info?: string;
+}
+
+export interface SessionYoloResult {
+  mode: string;
+  yolo: boolean;
+  status: StatusSnapshot;
+}
+
+export interface ProviderPresetItem {
+  id: string;
+  displayName: string;
+  baseUrl: string;
+  apiKeyEnvVar?: string;
+  wireFormat: string;
+  defaultModel?: string;
+  defaultContextLimit?: number;
+  note?: string;
+}
+
+export interface ProviderItem {
+  id: string;
+  displayId: string;
+  displayName: string;
+  wireFormat: string;
+  isCustom: boolean;
+  isActive: boolean;
+  model?: string;
+  currentModel?: string;
+  validSettingKeys?: string[];
+  effectiveSettings?: Record<string, string>;
+  globalSettings?: Record<string, string>;
+  projectSettings?: Record<string, string>;
+  activeModels?: string[];
+  systemPromptPresetId?: string;
+}
+
+export interface ProvidersListResult {
+  activeProviderId?: string;
+  projectAvailable: boolean;
+  providers: ProviderItem[];
+  presets: ProviderPresetItem[];
+}
+
+export interface ProvidersDiscoverResult {
+  models: string[];
+  activeModels?: string[];
+  currentModel?: string;
+}
+
+export interface ProvidersTestResult {
+  summary: string;
+}
+
+export interface ActiveModelItem {
+  providerId: string;
+  displayId: string;
+  displayName: string;
+  model: string;
+  switchWarning?: string;
+  globalSettings?: Record<string, string>;
+  projectSettings?: Record<string, string>;
+  capabilityHint?: string;
+  reasoningEfforts?: string[];
+  defaultEffort?: string;
+  reasoningKnown?: boolean;
+}
+
+export interface ModelsListResult {
+  currentProviderId?: string;
+  currentModel?: string;
+  projectAvailable: boolean;
+  models: ActiveModelItem[];
+}
+
+export interface ModelsSelectResult {
+  notice?: string;
+  session: SessionHandle;
+}
+
+export interface ReasoningCycleResult {
+  level: string;
+  description: string;
+  status: StatusSnapshot;
+}
+
+export interface ModeRouteItem {
+  slot: string;
+  provider?: string;
+  model?: string;
+}
+
+export interface ModeModelChoice {
+  providerId?: string;
+  displayId?: string;
+  model?: string;
+  isClear?: boolean;
+}
+
+export interface ModesGetResult {
+  projectAvailable: boolean;
+  subagentsHeader?: string;
+  modes: ModeRouteItem[];
+  subagents: ModeRouteItem[];
+  activeModels: ModeModelChoice[];
+}
+
+export interface MCPServerForm {
+  name: string;
+  transport: string;
+  command?: string;
+  args?: string;
+  url?: string;
+  env?: string;
+  headers?: string;
+  bearer?: string;
+  timeout?: string;
+  description?: string;
+  trust?: boolean;
+  disabled?: boolean;
+}
+
+export interface MCPServerItem {
+  name: string;
+  transport: string;
+  detail?: string;
+  status?: string;
+  toolCount: number;
+  disabled: boolean;
+  editable: boolean;
+  source?: string;
+  scope?: string;
+  form?: MCPServerForm;
+}
+
+export interface MCPListResult {
+  projectAvailable: boolean;
+  servers: MCPServerItem[];
+}
+
+export interface BuiltinToolItem {
+  name: string;
+  description?: string;
+  source?: string;
+}
+
+export interface MCPToolItem {
+  name: string;
+  wireName: string;
+  description?: string;
+  enabled: boolean;
+  readOnly: boolean;
+  readOnlyFromHint?: boolean;
+}
+
+export interface MCPToolGroup {
+  server: string;
+  status?: string;
+  err?: string;
+  scope?: string;
+  tools: MCPToolItem[];
+}
+
+export interface ToolsListResult {
+  builtins: BuiltinToolItem[];
+  servers: MCPToolGroup[];
+}
+
+export interface SystemPromptPresetItem {
+  id: string;
+  label: string;
+  personality: string;
+  variant: string;
+}
+
+export interface PromptsListResult {
+  currentId?: string;
+  projectAvailable: boolean;
+  presets: SystemPromptPresetItem[];
+  customNames: string[];
+}
+
+export interface PromptsGetResult {
+  name: string;
+  body: string;
+}
+
+export interface PromptsSelectResult {
+  info?: string;
+  status: StatusSnapshot;
+}
+
+export interface BgProcItem {
+  pid: number;
+  pgid?: number;
+  command: string;
+  startedAt: string;
+  status: string;
+  exitCode: number;
+  logPath?: string;
+}
+
+export interface BgProcListResult {
+  processes: BgProcItem[];
+}
+
+export interface BgProcOutputResult {
+  pid: number;
+  output: string;
+}
+
+export interface DaemonEvent {
+  sessionId?: string;
+  seq?: number;
+  turnId?: string;
+  type: string;
+  text?: string;
+  toolName?: string;
+  toolCallId?: string;
+  badge?: string;
+  exitCode?: number;
+  isError?: boolean;
+  diff?: string;
+  scrollbackRole?: string;
+  dialog?: string;
+  status?: StatusSnapshot;
+  interaction?: InteractionPayload;
+  interactionId?: string;
+  decision?: string;
+  by?: string;
+  scope?: string;
+  root?: string;
+  settingsVersion?: number;
+  procId?: string;
+}
+
+export interface LaunchFlags {
+  socketPath?: string;
+  sessionId?: string;
+  workDir?: string;
+}
+
+export interface BootstrapResult {
+  init: InitializeResult;
+  projects: ProjectRef[];
+  sessions: SessionSummary[];
+  initialLaunch: LaunchFlags;
+  clientId: string;
+}

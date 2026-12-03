@@ -1,10 +1,24 @@
 import "bootstrap";
-import { Call, Events } from "@wailsio/runtime";
+import { DialogController } from "./dialogs.ts";
+import { WorkspaceController } from "./workspace.ts";
 
-void Call;
-void Events;
+function boot(): void {
+  const rootEl = document.getElementById("app-root");
+  if (!rootEl) {
+    throw new Error("missing #app-root container");
+  }
 
-const root = document.getElementById("app-root");
-if (root) {
-  root.textContent = "Sagittarius Desktop loading...";
+  const dialogs = new DialogController();
+  const workspace = new WorkspaceController(rootEl, {
+    openDialog: (name) => dialogs.open(name),
+  });
+  dialogs.bindWorkspace(workspace);
+
+  void workspace.start();
+}
+
+if (document.readyState === "loading") {
+  document.addEventListener("DOMContentLoaded", boot);
+} else {
+  boot();
 }
