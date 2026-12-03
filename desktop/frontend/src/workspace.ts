@@ -900,33 +900,20 @@ export class WorkspaceController {
 
   private renderSidebar(): void {
     clearNode(this.sidebarHostEl);
-    const hostLabel = this.initInfo
-      ? `Local Host (${this.initInfo.hostOS}/${this.initInfo.hostArch})`
-      : "Local Host";
+    // Only the local host exists until SSH remotes land (Phase 4), so the
+    // header is a compact wordmark; daemon details live in the tooltip.
+    const connected = this.initInfo !== null && this.initInfo !== undefined;
     const daemonMeta = this.initInfo
-      ? `daemon pid ${this.initInfo.daemon.pid} · ${this.initInfo.daemon.version}`
-      : "connecting...";
-
-    const hostSelectId = "host-switcher-select";
-    const hostSelect = el(
-      "select",
-      {
-        id: hostSelectId,
-        className: "form-select form-select-sm bg-dark text-light border-secondary",
-        attrs: { "aria-label": "Target execution host" },
-      },
-      [
-        el("option", { text: hostLabel, attrs: { value: "local", selected: "selected" } }),
-        el("option", {
-          text: "SSH Remote Hosts (Phase 4)",
-          attrs: { value: "ssh", disabled: "disabled" },
-        }),
-      ],
-    );
+      ? `Local (${this.initInfo.hostOS}/${this.initInfo.hostArch}) · daemon pid ${this.initInfo.daemon.pid} · ${this.initInfo.daemon.version}`
+      : "Connecting to daemon…";
     this.sidebarHostEl.append(
-      el("h2", { className: "h6 mb-1 fw-semibold", text: "Hosts & Workspaces" }),
-      hostSelect,
-      el("div", { className: "text-secondary small mt-1 font-monospace", text: daemonMeta }),
+      el("div", { className: "sag-brand", title: daemonMeta }, [
+        el("span", {
+          className: connected ? "sag-status-dot sag-status-dot-ok" : "sag-status-dot",
+          attrs: { "aria-hidden": "true" },
+        }),
+        el("span", { className: "sag-brand-name sag-gradient-text", text: "Sagittarius" }),
+      ]),
     );
 
     clearNode(this.sidebarListEl);
