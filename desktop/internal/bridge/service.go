@@ -27,6 +27,9 @@ const (
 	EventDaemonNotification = "sagittarius:event"
 	EventLaunchHandOff      = "sagittarius:handoff"
 	EventMenuAction         = "sagittarius:menu"
+	// EventDaemonReconnected fires after a lost daemon connection is re-established
+	// so the frontend can resync attached sessions it may have missed events for.
+	EventDaemonReconnected = "sagittarius:reconnected"
 )
 
 // LaunchFlags holds startup arguments passed by internal/launcher.LaunchDesktop
@@ -38,12 +41,36 @@ type LaunchFlags struct {
 	SmokeBootstrap bool   `json:"-"`
 }
 
+// macOS-injected launch arguments that are not ours to parse.
+const (
+	macPSNArgPrefix         = "-psn_"
+	macDocRevisionsDebugArg = "-NSDocumentRevisionsDebugMode"
+)
+
+// LaunchUsage lists the only arguments the desktop binary accepts. It is
+// printed when ParseLaunchFlags rejects an invocation.
+const LaunchUsage = "usage: Sagittarius [--socket PATH] [--session ID] [--cwd DIR]"
+
 // ParseLaunchFlags parses --socket, --session, and --cwd while ignoring macOS
-// LaunchServices process-serial-number arguments (-psn_*).
-func ParseLaunchFlags(args []string) LaunchFlags {
+// LaunchServices process-serial-number arguments (-psn_*) and Xcode's
+// "-NSDocumentRevisionsDebugMode YES" pair.
+//
+// Parsing is strict on purpose: unknown flags and positional arguments are
+// errors. The desktop binary used to ignore them, so when it was mistakenly
+// exec'd as `<app> daemon --socket ...` it booted another GUI that handed off
+// to the first instance and spawned again, an unbounded process storm. The
+// caller must exit non-zero on error before creating the Wails application.
+func ParseLaunchFlags(args []string) (LaunchFlags, error) {
 	filtered := make([]string, 0, len(args))
-	for _, a := range args {
-		if strings.HasPrefix(a, "-psn_") || strings.HasPrefix(a, "-NSDocumentRevisionsDebugMode") {
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		switch {
+		case strings.HasPrefix(a, macPSNArgPrefix):
+			continue
+		case a == macDocRevisionsDebugArg:
+			i++ // skip its YES/NO value too
+			continue
+		case strings.HasPrefix(a, macDocRevisionsDebugArg+"="):
 			continue
 		}
 		filtered = append(filtered, a)
@@ -56,12 +83,17 @@ func ParseLaunchFlags(args []string) LaunchFlags {
 	fs.StringVar(&out.SessionID, "session", "", "initial session ID to attach")
 	fs.StringVar(&out.WorkDir, "cwd", "", "initial workspace root")
 	fs.BoolVar(&out.SmokeBootstrap, "smoke-bootstrap", false, "verify daemon bootstrap/attach and exit")
-	_ = fs.Parse(filtered)
+	if err := fs.Parse(filtered); err != nil {
+		return LaunchFlags{}, fmt.Errorf("parse desktop launch flags: %w", err)
+	}
+	if fs.NArg() > 0 {
+		return LaunchFlags{}, fmt.Errorf("unexpected argument %q: the desktop app does not take subcommands", fs.Arg(0))
+	}
 
 	out.SocketPath = strings.TrimSpace(out.SocketPath)
 	out.SessionID = strings.TrimSpace(out.SessionID)
 	out.WorkDir = strings.TrimSpace(out.WorkDir)
-	return out
+	return out, nil
 }
 
 // ToAdditionalData encodes f for Wails SingleInstanceOptions hand-off.
@@ -80,9 +112,19 @@ func (f LaunchFlags) ToAdditionalData() map[string]string {
 }
 
 // LaunchFlagsFromSecondInstance extracts LaunchFlags from Wails single-instance
-// IPC data.
-func LaunchFlagsFromSecondInstance(args []string, workingDir string, data map[string]string) LaunchFlags {
-	parsed := ParseLaunchFlags(args)
+// IPC data. Wails passes the second process's full os.Args (argv[0] included),
+// so it is stripped before parsing; unparseable args are ignored in favour of
+// AdditionalData. There is deliberately no working-directory fallback: a
+// Finder or Dock re-open arrives with cwd "/" and must only focus the window,
+// never open "/" as a project.
+func LaunchFlagsFromSecondInstance(args []string, data map[string]string) LaunchFlags {
+	var parsed LaunchFlags
+	if len(args) > 1 {
+		if p, err := ParseLaunchFlags(args[1:]); err == nil {
+			parsed = p
+		}
+	}
+	parsed.SmokeBootstrap = false
 	if v := strings.TrimSpace(data["socket"]); v != "" {
 		parsed.SocketPath = v
 	}
@@ -91,9 +133,6 @@ func LaunchFlagsFromSecondInstance(args []string, workingDir string, data map[st
 	}
 	if v := strings.TrimSpace(data["cwd"]); v != "" {
 		parsed.WorkDir = v
-	}
-	if parsed.WorkDir == "" {
-		parsed.WorkDir = strings.TrimSpace(workingDir)
 	}
 	return parsed
 }
@@ -123,11 +162,29 @@ type BootstrapResult struct {
 	ClientID      string                    `json:"clientId"`
 }
 
+// Daemon connection tuning. Every frontend RPC funnels through ensureClient,
+// so a failing dial must be shared (singleflight) and rate-limited (backoff);
+// otherwise N parallel RPCs become N daemon spawns per refresh.
+const (
+	daemonDialTimeout  = 8 * time.Second
+	dialBackoffInitial = time.Second
+	dialBackoffMax     = 30 * time.Second
+)
+
+// errServiceClosed is returned by RPCs issued after Close (app shutdown).
+var errServiceClosed = errors.New("desktop bridge is shut down")
+
+// dialFunc connects to (or starts) the daemon and completes initialize. It is
+// a field so tests can substitute a counting fake for client.DialOrStartDaemon.
+type dialFunc func(ctx context.Context, opts client.DialOptions) (*client.Client, *protocol.InitializeResult, error)
+
 // Service is the Wails-bound Go service (`github.com/undeadindustries/sagittarius/desktop/internal/bridge.Service`)
 // exposing Protocol v2 daemon operations and native OS pickers to the frontend.
 type Service struct {
 	version  string
 	clientID string
+	dial     dialFunc
+	now      func() time.Time
 
 	mu          sync.Mutex
 	launchFlags LaunchFlags
@@ -136,6 +193,15 @@ type Service struct {
 	initRes     *protocol.InitializeResult
 	unsubEvents func()
 	host        Host
+
+	// Connection lifecycle, guarded by mu.
+	dialing         chan struct{} // non-nil while one goroutine dials; closed when it finishes
+	gen             uint64        // bumped on socket change and Close; stale dials are discarded
+	dialFailures    int
+	lastDialErr     error
+	nextDialAt      time.Time
+	connectedBefore bool
+	closed          bool
 
 	pendingMu        sync.Mutex
 	pendingApprovals map[string]string // interactionId -> sessionId
@@ -149,6 +215,8 @@ func New(launch LaunchFlags, version string) *Service {
 	return &Service{
 		version:          version,
 		clientID:         fmt.Sprintf("desktop-%d", os.Getpid()),
+		dial:             client.DialOrStartDaemon,
+		now:              time.Now,
 		launchFlags:      launch,
 		socketPath:       launch.SocketPath,
 		pendingApprovals: make(map[string]string),
@@ -165,20 +233,20 @@ func (s *Service) AttachHost(h Host) {
 // AttachClientForTest injects a pre-connected Protocol v2 client for unit tests.
 func (s *Service) AttachClientForTest(cli *client.Client, initRes protocol.InitializeResult) {
 	s.mu.Lock()
-	s.cli = cli
+	stale, staleUnsub := s.detachClientLocked()
 	cp := initRes
-	s.initRes = &cp
-	s.unsubEvents = cli.OnEvent(s.onDaemonEvent)
+	s.installClientLocked(cli, &cp)
 	s.mu.Unlock()
+	closeDetachedClient(stale, staleUnsub)
 }
 
 // Close closes the underlying daemon client connection cleanly on app exit.
+// The Service is unusable afterwards; in-flight dials are discarded.
 func (s *Service) Close() error {
 	s.mu.Lock()
-	unsub := s.unsubEvents
-	cli := s.cli
-	s.unsubEvents = nil
-	s.cli = nil
+	s.closed = true
+	s.gen++
+	cli, unsub := s.detachClientLocked()
 	s.mu.Unlock()
 
 	if unsub != nil {
@@ -194,20 +262,22 @@ func (s *Service) Close() error {
 // open or focus the handed-off session.
 func (s *Service) HandleSecondInstance(flags LaunchFlags) {
 	s.mu.Lock()
+	var (
+		stale      *client.Client
+		staleUnsub func()
+	)
 	if flags.SocketPath != "" && flags.SocketPath != s.socketPath {
-		if s.unsubEvents != nil {
-			s.unsubEvents()
-			s.unsubEvents = nil
-		}
-		if s.cli != nil {
-			_ = s.cli.Close()
-			s.cli = nil
-		}
+		stale, staleUnsub = s.detachClientLocked()
 		s.socketPath = flags.SocketPath
+		s.gen++
+		s.resetDialBackoffLocked()
 	}
 	s.launchFlags = flags
 	host := s.host
 	s.mu.Unlock()
+
+	// Close the old connection outside mu: Close does socket I/O.
+	closeDetachedClient(stale, staleUnsub)
 
 	if host != nil {
 		host.ShowAndFocusWindow()
@@ -215,47 +285,143 @@ func (s *Service) HandleSecondInstance(flags LaunchFlags) {
 	}
 }
 
+// ensureClient returns the live daemon client, dialing (and auto-spawning the
+// daemon) only when there is none. Concurrent callers share one in-flight
+// dial, and failures back off exponentially (1s doubling to 30s) so a broken
+// install cannot turn frontend refreshes into a spawn storm. Liveness comes
+// from Client.Done rather than a per-RPC probe round-trip.
 func (s *Service) ensureClient(ctx context.Context) (*client.Client, *protocol.InitializeResult, error) {
-	s.mu.Lock()
-	existing := s.cli
-	existingInit := s.initRes
-	sockPath := s.socketPath
-	s.mu.Unlock()
-
-	if existing != nil && existingInit != nil {
-		probeCtx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
-		_, err := existing.DaemonInfo(probeCtx)
-		cancel()
-		if err == nil {
-			return existing, existingInit, nil
+	for {
+		s.mu.Lock()
+		if s.closed {
+			s.mu.Unlock()
+			return nil, nil, errServiceClosed
 		}
-		_ = s.Close()
-	}
+		if s.cli != nil {
+			select {
+			case <-s.cli.Done():
+				stale, staleUnsub := s.detachClientLocked()
+				s.mu.Unlock()
+				closeDetachedClient(stale, staleUnsub)
+				continue
+			default:
+				cli, initRes := s.cli, s.initRes
+				s.mu.Unlock()
+				return cli, initRes, nil
+			}
+		}
+		if wait := s.dialing; wait != nil {
+			s.mu.Unlock()
+			select {
+			case <-wait:
+				continue
+			case <-ctx.Done():
+				return nil, nil, fmt.Errorf("wait for daemon connection: %w", ctx.Err())
+			}
+		}
+		if now := s.now(); now.Before(s.nextDialAt) {
+			retryIn := s.nextDialAt.Sub(now).Round(100 * time.Millisecond)
+			lastErr := s.lastDialErr
+			s.mu.Unlock()
+			return nil, nil, fmt.Errorf("daemon unavailable; retrying in %s: %w", retryIn, lastErr)
+		}
 
-	cli, initRes, err := client.DialOrStartDaemon(ctx, client.DialOptions{
+		done := make(chan struct{})
+		s.dialing = done
+		gen := s.gen
+		sockPath := s.socketPath
+		s.mu.Unlock()
+
+		cli, initRes, err := s.dialDaemon(sockPath)
+
+		s.mu.Lock()
+		s.dialing = nil
+		close(done)
+		if gen != s.gen || s.closed {
+			// Socket changed or app shut down mid-dial: discard and retry
+			// (the retry returns errServiceClosed after Close).
+			s.mu.Unlock()
+			if cli != nil {
+				_ = cli.Close() // stale connection; nothing useful to report
+			}
+			continue
+		}
+		if err != nil {
+			s.dialFailures++
+			s.lastDialErr = err
+			s.nextDialAt = s.now().Add(dialBackoff(s.dialFailures))
+			s.mu.Unlock()
+			return nil, nil, fmt.Errorf("connect to sagittarius daemon: %w", err)
+		}
+		reconnected := s.connectedBefore
+		s.installClientLocked(cli, initRes)
+		s.resetDialBackoffLocked()
+		host := s.host
+		s.mu.Unlock()
+
+		if reconnected && host != nil {
+			host.EmitEvent(EventDaemonReconnected, nil)
+		}
+		return cli, initRes, nil
+	}
+}
+
+// dialDaemon runs one dial on a context detached from the caller: the result
+// is shared by every waiter, so one frontend RPC cancelling must not abort the
+// connection the others are waiting on.
+func (s *Service) dialDaemon(sockPath string) (*client.Client, *protocol.InitializeResult, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), daemonDialTimeout)
+	defer cancel()
+	return s.dial(ctx, client.DialOptions{
 		SocketPath:    sockPath,
 		ClientName:    "sagittarius-desktop",
 		ClientVersion: s.version,
 		AutoSpawn:     true,
-		Timeout:       8 * time.Second,
+		Timeout:       daemonDialTimeout,
 	})
-	if err != nil {
-		return nil, nil, err
-	}
+}
 
-	s.mu.Lock()
-	if s.cli != nil {
-		curCli, curInit := s.cli, s.initRes
-		s.mu.Unlock()
-		_ = cli.Close()
-		return curCli, curInit, nil
+// dialBackoff returns the wait after the n-th consecutive failed dial.
+func dialBackoff(failures int) time.Duration {
+	d := dialBackoffInitial
+	for i := 1; i < failures && d < dialBackoffMax; i++ {
+		d *= 2
 	}
+	return min(d, dialBackoffMax)
+}
+
+// installClientLocked makes cli the active connection. Caller holds s.mu.
+func (s *Service) installClientLocked(cli *client.Client, initRes *protocol.InitializeResult) {
 	s.cli = cli
 	s.initRes = initRes
 	s.unsubEvents = cli.OnEvent(s.onDaemonEvent)
-	s.mu.Unlock()
+	s.connectedBefore = true
+}
 
-	return cli, initRes, nil
+// detachClientLocked clears the active connection and returns it so the
+// caller can close it after releasing s.mu. Caller holds s.mu.
+func (s *Service) detachClientLocked() (*client.Client, func()) {
+	cli, unsub := s.cli, s.unsubEvents
+	s.cli, s.initRes, s.unsubEvents = nil, nil, nil
+	return cli, unsub
+}
+
+// resetDialBackoffLocked forgets prior dial failures. Caller holds s.mu.
+func (s *Service) resetDialBackoffLocked() {
+	s.dialFailures = 0
+	s.lastDialErr = nil
+	s.nextDialAt = time.Time{}
+}
+
+// closeDetachedClient unsubscribes and closes a connection detached by
+// detachClientLocked. Must be called without s.mu held.
+func closeDetachedClient(cli *client.Client, unsub func()) {
+	if unsub != nil {
+		unsub()
+	}
+	if cli != nil {
+		_ = cli.Close() // already detached/dead; a close error changes nothing
+	}
 }
 
 func (s *Service) onDaemonEvent(ev protocol.Event) {

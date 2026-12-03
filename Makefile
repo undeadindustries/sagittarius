@@ -125,7 +125,15 @@ DESKTOP_BIN := $(BIN_DIR)/sagittarius-desktop
 DESKTOP_APP := $(BIN_DIR)/Sagittarius.app
 DESKTOP_LDFLAGS := -ldflags "-X main.BuildVersion=$(VERSION) -extldflags '-Wl,-platform_version,macos,13.0,13.0'"
 
-desktop-frontend:
+DESKTOP_HELPER := $(DESKTOP_APP)/Contents/Helpers/sagittarius
+DESKTOP_ICNS := $(BIN_DIR)/Sagittarius.icns
+# npm ci writes this hidden lockfile; it is the stamp for an up-to-date install.
+DESKTOP_NODE_STAMP := desktop/frontend/node_modules/.package-lock.json
+
+$(DESKTOP_NODE_STAMP): desktop/frontend/package-lock.json
+	npm --prefix desktop/frontend ci
+
+desktop-frontend: $(DESKTOP_NODE_STAMP)
 	npm --prefix desktop/frontend run typecheck
 	npm --prefix desktop/frontend run build
 
@@ -137,14 +145,23 @@ desktop-test: desktop-frontend
 	npm --prefix desktop/frontend test
 	MACOSX_DEPLOYMENT_TARGET=13.0 CGO_ENABLED=1 $(GO) test -C desktop -race ./...
 
-desktop-app: desktop-build
+$(DESKTOP_ICNS): desktop/internal/appicon/appicon.go desktop/internal/appicon/icns.go desktop/cmd/genicon/main.go
+	$(GO) run -C desktop ./cmd/genicon -icns $(abspath $(DESKTOP_ICNS))
+
+# The bundle ships the CLI at Contents/Helpers/sagittarius so the GUI can
+# auto-spawn a daemon of the same build. It must never live in Contents/MacOS:
+# APFS is case-insensitive, so MacOS/sagittarius would alias the GUI's own
+# MacOS/Sagittarius executable (the AD-212 self-spawn storm).
+desktop-app: desktop-build $(BINARY) $(DESKTOP_ICNS)
 	@rm -rf $(DESKTOP_APP)
-	@mkdir -p $(DESKTOP_APP)/Contents/MacOS $(DESKTOP_APP)/Contents/Resources
+	@mkdir -p $(DESKTOP_APP)/Contents/MacOS $(DESKTOP_APP)/Contents/Resources $(DESKTOP_APP)/Contents/Helpers
 	@cp desktop/Info.plist $(DESKTOP_APP)/Contents/Info.plist
 	@cp $(DESKTOP_BIN) $(DESKTOP_APP)/Contents/MacOS/Sagittarius
+	@cp $(BINARY) $(DESKTOP_HELPER)
+	@cp $(DESKTOP_ICNS) $(DESKTOP_APP)/Contents/Resources/Sagittarius.icns
+	@test "$$($(DESKTOP_HELPER) --daemon-protocol)" = "2" || { echo "bundled CLI failed the daemon protocol probe"; exit 1; }
 	@if command -v codesign >/dev/null 2>&1; then \
-		codesign --force --deep --sign - $(DESKTOP_APP); \
+		codesign --force --sign - $(DESKTOP_HELPER) && \
+		codesign --force --sign - $(DESKTOP_APP) && \
+		codesign --verify --strict $(DESKTOP_APP); \
 	fi
-
-
-

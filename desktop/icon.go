@@ -5,8 +5,34 @@ import (
 	"image"
 	"image/color"
 	"image/png"
+	"log/slog"
 	"math"
+	"os"
+	"path/filepath"
+	"strings"
+
+	"github.com/undeadindustries/sagittarius/desktop/internal/appicon"
 )
+
+// dockIconSize is the PNG edge used when the binary runs outside a bundle.
+const dockIconSize = 512
+
+// dockIcon returns the full-colour application icon for the Dock, or nil when
+// running inside Sagittarius.app, whose Info.plist CFBundleIconFile already
+// supplies it (setting one at runtime would override the bundle's .icns and
+// cost a render on every launch). The menu-bar template icon is monochrome by
+// design and must never be used here.
+func dockIcon() []byte {
+	if exe, err := os.Executable(); err == nil && strings.HasSuffix(filepath.Dir(exe), ".app/Contents/MacOS") {
+		return nil
+	}
+	raw, err := appicon.PNG(dockIconSize)
+	if err != nil {
+		slog.Warn("render dock icon", "err", err)
+		return nil
+	}
+	return raw
+}
 
 // buildTrayTemplateIcon generates a clean 36x36 monochrome bow-and-arrow
 // template PNG for the macOS menu bar (alpha-only black pixels so macOS

@@ -3,6 +3,8 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"flag"
 	"fmt"
 	"log/slog"
 	"os"
@@ -55,7 +57,17 @@ func runSmokeBootstrap(launch LaunchFlags) int {
 }
 
 func main() {
-	launch := ParseLaunchFlags(os.Args[1:])
+	launch, err := ParseLaunchFlags(os.Args[1:])
+	if err != nil {
+		// Exit before application.New: a rejected invocation must never reach
+		// the Wails single-instance hand-off (see bridge.ParseLaunchFlags).
+		fmt.Fprintln(os.Stderr, "sagittarius-desktop:", err)
+		fmt.Fprintln(os.Stderr, bridge.LaunchUsage)
+		if errors.Is(err, flag.ErrHelp) {
+			os.Exit(0)
+		}
+		os.Exit(2)
+	}
 	if launch.SmokeBootstrap {
 		os.Exit(runSmokeBootstrap(launch))
 	}
@@ -72,7 +84,7 @@ func main() {
 	app := application.New(application.Options{
 		Name:        "Sagittarius",
 		Description: "Sagittarius Desktop Client",
-		Icon:        buildTrayTemplateIcon(),
+		Icon:        dockIcon(),
 		Assets:      assets,
 		LogLevel:    slog.LevelWarn,
 		Services: []application.Service{
@@ -83,7 +95,7 @@ func main() {
 			UniqueID:       "com.undeadindustries.sagittarius",
 			AdditionalData: launch.ToAdditionalData(),
 			OnSecondInstanceLaunch: func(data application.SecondInstanceData) {
-				flags := LaunchFlagsFromSecondInstance(data.Args, data.WorkingDir, data.AdditionalData)
+				flags := LaunchFlagsFromSecondInstance(data.Args, data.AdditionalData)
 				svc.HandleSecondInstance(flags)
 			},
 		},

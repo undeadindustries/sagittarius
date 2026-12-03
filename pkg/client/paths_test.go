@@ -1,12 +1,17 @@
 package client_test
 
 import (
+	"context"
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
 	"github.com/undeadindustries/sagittarius/pkg/client"
+	"github.com/undeadindustries/sagittarius/pkg/protocol"
 )
 
 func TestDefaultSocketPathHonorsOverrideAndLengthCap(t *testing.T) {
@@ -39,12 +44,36 @@ func TestDefaultSocketPathHonorsOverrideAndLengthCap(t *testing.T) {
 }
 
 func TestResolveCLIBinaryHonorsEnvOverride(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell-script CLI stub requires a POSIX shell")
+	}
 	bin := filepath.Join(t.TempDir(), "sagittarius-custom")
-	if err := os.WriteFile(bin, []byte("#!/bin/sh\n"), 0o755); err != nil {
+	script := fmt.Sprintf("#!/bin/sh\nif [ \"$1\" = %q ]; then echo %d; exit 0; fi\nexit 2\n",
+		client.DaemonProtocolFlag, protocol.ProtocolVersion)
+	if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("SAGITTARIUS_BIN", bin)
-	if got := client.ResolveCLIBinary(); got != bin {
+	got, err := client.ResolveCLIBinary(context.Background())
+	if err != nil {
+		t.Fatalf("ResolveCLIBinary: %v", err)
+	}
+	if got != bin {
 		t.Fatalf("ResolveCLIBinary = %q, want %q", got, bin)
+	}
+}
+
+func TestResolveCLIBinaryRejectsLegacyOverride(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell-script CLI stub requires a POSIX shell")
+	}
+	bin := filepath.Join(t.TempDir(), "sagittarius-legacy")
+	// A pre-daemon CLI: unknown flags exit 2 without doing anything.
+	if err := os.WriteFile(bin, []byte("#!/bin/sh\nexit 2\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("SAGITTARIUS_BIN", bin)
+	if got, err := client.ResolveCLIBinary(context.Background()); !errors.Is(err, client.ErrNoDaemonCLI) {
+		t.Fatalf("ResolveCLIBinary = %q, %v; want ErrNoDaemonCLI", got, err)
 	}
 }

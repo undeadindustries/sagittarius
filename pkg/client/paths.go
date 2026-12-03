@@ -1,12 +1,18 @@
 package client
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
+	"time"
+
+	"github.com/undeadindustries/sagittarius/pkg/protocol"
 )
 
 const (
@@ -14,11 +20,41 @@ const (
 	// 104, Linux is 108).
 	UnixSocketPathLimit = 104
 
+	// DaemonProtocolFlag makes a CLI print the Protocol version its `daemon`
+	// subcommand serves, then exit. Clients probe a candidate CLI with it
+	// before spawning `<cli> daemon`: a legacy CLI without daemon support
+	// rejects the unknown flag and exits non-zero without side effects,
+	// whereas spawning `daemon` on it would run "daemon" as a headless LLM
+	// prompt.
+	DaemonProtocolFlag = "--daemon-protocol"
+
 	sagittariusDirName = ".sagittarius"
 	socketFileName     = "daemon.sock"
 	socketEnvOverride  = "SAGITTARIUS_DAEMON_SOCKET"
 	cliBinEnvOverride  = "SAGITTARIUS_BIN"
+	cliBaseName        = "sagittarius"
+
+	// macOSHelpersDirName is the bundle directory (sibling of Contents/MacOS)
+	// where Sagittarius.app ships its CLI. A separate directory is required:
+	// APFS is case-insensitive by default, so Contents/MacOS/sagittarius would
+	// alias the GUI executable Contents/MacOS/Sagittarius.
+	macOSHelpersDirName = "Helpers"
+
+	// cliProbeTimeout bounds the DaemonProtocolFlag probe so a wedged
+	// candidate binary cannot stall daemon auto-spawn.
+	cliProbeTimeout = 5 * time.Second
+	// cliProbeWaitDelay bounds how long the probe waits for inherited pipes
+	// after the candidate exits or is killed.
+	cliProbeWaitDelay = time.Second
 )
+
+// ErrNoDaemonCLI reports that no candidate CLI binary can safely serve
+// `sagittarius daemon` for this client.
+var ErrNoDaemonCLI = errors.New("client: no compatible sagittarius CLI found to start the daemon")
+
+// errCandidateIsSelf reports a candidate that is the running executable
+// itself (for example via a case-insensitive filesystem alias).
+var errCandidateIsSelf = errors.New("candidate is the running executable")
 
 // DefaultSocketPath returns the canonical Unix domain socket path for the
 // current user's daemon, falling back to a short UID-scoped directory under
@@ -49,44 +85,141 @@ func DefaultSocketPath() (string, error) {
 	return fallback, nil
 }
 
-// ResolveCLIBinary locates the `sagittarius` CLI executable used to spawn a
-// background daemon when a non-CLI client (such as Sagittarius.app) connects
-// with AutoSpawn enabled. Case-sensitive matching avoids mistaking the macOS
-// GUI binary (`Sagittarius.app/Contents/MacOS/Sagittarius`) for the CLI.
-func ResolveCLIBinary() string {
-	if override := strings.TrimSpace(os.Getenv(cliBinEnvOverride)); override != "" && isExecutableFile(override) {
-		return override
+// CLIProbe vets a candidate CLI path, returning nil only when the binary can
+// serve this client's Protocol version via `daemon`.
+type CLIProbe func(ctx context.Context, path string) error
+
+// ResolveCLIBinary locates the `sagittarius` CLI used to spawn a background
+// daemon. It exists because non-CLI clients (Sagittarius.app) must find a CLI
+// that is (a) not themselves, since re-executing the GUI with `daemon` spawns
+// another GUI, and (b) new enough to serve Protocol v2, since a legacy CLI
+// treats `daemon` as a prompt. Every candidate except the running CLI itself
+// is vetted with os.SameFile and a DaemonProtocolFlag probe.
+func ResolveCLIBinary(ctx context.Context) (string, error) {
+	exe, err := os.Executable()
+	if err != nil {
+		exe = ""
 	}
-	if exe, err := os.Executable(); err == nil && exe != "" {
-		base := filepath.Base(exe)
-		if base == "sagittarius" || base == "sagittarius.exe" {
-			return exe
+	return resolveCLIBinary(ctx, exe, os.Getenv(cliBinEnvOverride), ProbeDaemonCLI)
+}
+
+// resolveCLIBinary is the pure resolution core behind ResolveCLIBinary,
+// parameterized on the executable path, override, and probe for tests.
+func resolveCLIBinary(ctx context.Context, exe, override string, probe CLIProbe) (string, error) {
+	if override = strings.TrimSpace(override); override != "" {
+		if err := vetCLICandidate(ctx, exe, override, probe); err != nil {
+			return "", fmt.Errorf("%w: %s=%s: %w", ErrNoDaemonCLI, cliBinEnvOverride, override, err)
 		}
-		siblingName := "sagittarius"
-		if runtime.GOOS == "windows" {
-			siblingName = "sagittarius.exe"
+		return override, nil
+	}
+	// The running process is the CLI itself; it serves its own Protocol.
+	// The comparison is deliberately case-sensitive so the macOS GUI binary
+	// "Sagittarius" never matches.
+	if exe != "" && isCLIBaseName(filepath.Base(exe)) {
+		return exe, nil
+	}
+	var rejected []string
+	for _, candidate := range cliCandidates(exe) {
+		if err := vetCLICandidate(ctx, exe, candidate, probe); err != nil {
+			if !errors.Is(err, os.ErrNotExist) {
+				rejected = append(rejected, fmt.Sprintf("%s (%v)", candidate, err))
+			}
+			continue
 		}
-		sibling := filepath.Join(filepath.Dir(exe), siblingName)
-		if isExecutableFile(sibling) {
-			return sibling
+		return candidate, nil
+	}
+	if len(rejected) == 0 {
+		return "", ErrNoDaemonCLI
+	}
+	return "", fmt.Errorf("%w; rejected: %s", ErrNoDaemonCLI, strings.Join(rejected, "; "))
+}
+
+// cliCandidates lists de-duplicated CLI locations in priority order: the
+// macOS bundle helper, an executable sibling, PATH, then well-known installs.
+func cliCandidates(exe string) []string {
+	name := cliBaseName
+	if runtime.GOOS == "windows" {
+		name += ".exe"
+	}
+	var out []string
+	if exe != "" {
+		dir := filepath.Dir(exe)
+		out = append(out,
+			filepath.Join(filepath.Dir(dir), macOSHelpersDirName, name),
+			filepath.Join(dir, name),
+		)
+	}
+	if p, err := exec.LookPath(name); err == nil && p != "" {
+		if abs, absErr := filepath.Abs(p); absErr == nil {
+			p = abs
 		}
+		out = append(out, p)
 	}
-	if p, err := exec.LookPath("sagittarius"); err == nil && p != "" {
-		return p
-	}
-	candidates := []string{
-		"/opt/homebrew/bin/sagittarius",
-		"/usr/local/bin/sagittarius",
-	}
+	out = append(out, "/opt/homebrew/bin/"+name, "/usr/local/bin/"+name)
 	if home, err := resolveUserHome(); err == nil && home != "" {
-		candidates = append(candidates, filepath.Join(home, sagittariusDirName, "bin", "sagittarius"))
+		out = append(out, filepath.Join(home, sagittariusDirName, "bin", name))
 	}
-	for _, c := range candidates {
-		if isExecutableFile(c) {
-			return c
+	seen := make(map[string]struct{}, len(out))
+	deduped := out[:0]
+	for _, c := range out {
+		c = filepath.Clean(c)
+		if _, dup := seen[c]; dup {
+			continue
+		}
+		seen[c] = struct{}{}
+		deduped = append(deduped, c)
+	}
+	return deduped
+}
+
+// vetCLICandidate rejects missing or non-executable files, the running
+// executable itself (case-insensitive aliases and hard links included) unless
+// the running executable is the CLI, and binaries that fail the Protocol
+// probe.
+func vetCLICandidate(ctx context.Context, exe, candidate string, probe CLIProbe) error {
+	info, err := os.Stat(candidate)
+	if err != nil {
+		return err
+	}
+	if info.IsDir() || (runtime.GOOS != "windows" && info.Mode()&0o111 == 0) {
+		return errors.New("not an executable file")
+	}
+	if exe != "" && !isCLIBaseName(filepath.Base(exe)) {
+		if self, selfErr := os.Stat(exe); selfErr == nil && os.SameFile(self, info) {
+			return errCandidateIsSelf
 		}
 	}
-	return "sagittarius"
+	if probe == nil {
+		return nil
+	}
+	return probe(ctx, candidate)
+}
+
+// ProbeDaemonCLI runs `<path> --daemon-protocol` and requires it to print
+// protocol.ProtocolVersion. Legacy CLIs exit non-zero on the unknown flag.
+func ProbeDaemonCLI(ctx context.Context, path string) error {
+	ctx, cancel := context.WithTimeout(ctx, cliProbeTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, path, DaemonProtocolFlag)
+	cmd.Stdin = nil
+	cmd.Stderr = nil
+	cmd.WaitDelay = cliProbeWaitDelay
+	out, err := cmd.Output()
+	if err != nil {
+		return fmt.Errorf("probe %s: CLI predates the daemon (upgrade it): %w", DaemonProtocolFlag, err)
+	}
+	got, err := strconv.Atoi(strings.TrimSpace(string(out)))
+	if err != nil {
+		return fmt.Errorf("probe %s: unexpected output %q: %w", DaemonProtocolFlag, strings.TrimSpace(string(out)), err)
+	}
+	if got != protocol.ProtocolVersion {
+		return fmt.Errorf("probe %s: CLI serves protocol %d, client needs %d", DaemonProtocolFlag, got, protocol.ProtocolVersion)
+	}
+	return nil
+}
+
+func isCLIBaseName(base string) bool {
+	return base == cliBaseName || base == cliBaseName+".exe"
 }
 
 func resolveUserHome() (string, error) {
@@ -106,15 +239,4 @@ func ensureGlobalHome() (string, error) {
 		return "", fmt.Errorf("create sagittarius home %q: %w", dir, err)
 	}
 	return dir, nil
-}
-
-func isExecutableFile(path string) bool {
-	info, err := os.Stat(path)
-	if err != nil || info.IsDir() {
-		return false
-	}
-	if runtime.GOOS == "windows" {
-		return true
-	}
-	return info.Mode()&0o111 != 0
 }

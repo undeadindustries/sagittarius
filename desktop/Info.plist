@@ -8,6 +8,8 @@
 	<string>Sagittarius</string>
 	<key>CFBundleExecutable</key>
 	<string>Sagittarius</string>
+	<key>CFBundleIconFile</key>
+	<string>Sagittarius</string>
 	<key>CFBundleIdentifier</key>
 	<string>com.undeadindustries.sagittarius</string>
 	<key>CFBundleInfoDictionaryVersion</key>

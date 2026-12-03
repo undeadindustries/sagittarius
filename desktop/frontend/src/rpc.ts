@@ -397,6 +397,12 @@ export const rpc = {
       }
     });
   },
+  /** Fires after the Go bridge re-establishes a lost daemon connection. */
+  onReconnected(cb: () => void): () => void {
+    return Events.On("sagittarius:reconnected", () => {
+      cb();
+    });
+  },
 };
 
 export type { ActiveModelItem };

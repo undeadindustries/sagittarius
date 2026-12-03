@@ -144,6 +144,9 @@ export class WorkspaceController {
     rpc.onMenuAction((action) => {
       void this.handleMenuAction(action);
     });
+    rpc.onReconnected(() => {
+      void this.handleDaemonReconnected();
+    });
 
     try {
       const boot = await rpc.bootstrap();
@@ -369,8 +372,7 @@ export class WorkspaceController {
     }
 
     await this.refreshOperations(handle.sessionId);
-    this.renderedCache.clear();
-    this.renderedSessionId = handle.sessionId;
+    this.resetTranscriptView();
     this.scheduleRender();
 
     if (state.handle.needsOnboarding) {
@@ -385,12 +387,23 @@ export class WorkspaceController {
       this.sessions.set(sessionId, updated);
       await rpc.sessionAttach(sessionId, snap.latestSeq);
       if (sessionId === this.activeSessionId) {
-        this.renderedCache.clear();
+        this.resetTranscriptView();
         this.scheduleRender();
       }
     } catch (err) {
       this.showToast(`Session resync failed: ${formatError(err)}`, true);
     }
+  }
+
+  /**
+   * Forces the next render to rebuild the transcript DOM from state. Clearing
+   * only renderedCache left the old nodes in place, so a resync or re-attach
+   * appended a second copy of every item; resetting renderedSessionId makes
+   * renderTranscript clear the container and the cache together.
+   */
+  private resetTranscriptView(): void {
+    this.renderedSessionId = "";
+    this.renderedCache.clear();
   }
 
   private async refreshOperations(sessionId: string): Promise<void> {
@@ -441,7 +454,7 @@ export class WorkspaceController {
       this.sessions.delete(effects.sessionClosed);
       if (this.activeSessionId === effects.sessionClosed) {
         this.activeSessionId = "";
-        this.renderedCache.clear();
+        this.resetTranscriptView();
       }
       void this.refreshLists();
     }
@@ -453,8 +466,45 @@ export class WorkspaceController {
   }
 
   private async handleLaunchHandOff(flags: LaunchFlags): Promise<void> {
+    // A Dock/Finder re-open carries no session or workspace: the Go side has
+    // already focused the window, so do nothing else (no RPCs, no "/" project).
+    if (!flags.sessionId && !flags.workDir) return;
     await this.refreshLists();
     await this.openInitialSession(flags);
+  }
+
+  /**
+   * Re-establishes event streams after the bridge reconnects to the daemon.
+   * Attachments are per-connection, so every tracked session is re-snapshotted
+   * and re-attached; sessions the daemon no longer has (it restarted) are
+   * dropped with one notice instead of one error toast each.
+   */
+  private async handleDaemonReconnected(): Promise<void> {
+    const lost: string[] = [];
+    for (const sessionId of [...this.sessions.keys()]) {
+      try {
+        const snap = await rpc.sessionSnapshot(sessionId);
+        this.sessions.set(
+          sessionId,
+          applySnapshotToSession(this.sessions.get(sessionId), snap),
+        );
+        await rpc.sessionAttach(sessionId, snap.latestSeq);
+      } catch {
+        lost.push(sessionId);
+        this.sessions.delete(sessionId);
+      }
+    }
+    if (lost.includes(this.activeSessionId)) {
+      this.activeSessionId = "";
+    }
+    this.resetTranscriptView();
+    this.scheduleRender();
+    await this.refreshLists();
+    if (lost.length > 0) {
+      this.showToast(
+        `Reconnected to the daemon; ${lost.length} session(s) are no longer live. Resume them from the sidebar.`,
+      );
+    }
   }
 
   private async handleMenuAction(action: string): Promise<void> {
@@ -1044,6 +1094,9 @@ export class WorkspaceController {
       clearNode(this.transcriptItemsEl);
       clearNode(this.interactionsEl);
       this.renderedCache.clear();
+      // The welcome card now occupies the container; force a full rebuild
+      // when any session (even the previous one) becomes active again.
+      this.renderedSessionId = "";
       this.transcriptItemsEl.appendChild(
         el("section", { className: "text-center py-5 text-secondary" }, [
           el("h2", { className: "h5 text-light mb-2", text: "Welcome to Sagittarius" }),

@@ -36,6 +36,8 @@ import (
 	"github.com/undeadindustries/sagittarius/internal/ui/googlechat"
 	"github.com/undeadindustries/sagittarius/internal/ui/hub"
 	"github.com/undeadindustries/sagittarius/internal/version"
+	"github.com/undeadindustries/sagittarius/pkg/client"
+	"github.com/undeadindustries/sagittarius/pkg/protocol"
 )
 
 // outputFormat controls the headless output encoding.
@@ -68,6 +70,7 @@ func run(args []string) int {
 
 	showVersion := fs.Bool("version", false, "print version and exit")
 	showVersionShort := fs.Bool("v", false, "print version and exit")
+	daemonProtocol := fs.Bool(strings.TrimPrefix(client.DaemonProtocolFlag, "--"), false, "print the daemon protocol version this binary serves and exit (used by the desktop app to vet the CLI)")
 	selfUpdate := fs.Bool("self-update", false, "download and install the latest update, then exit")
 	screenReader := fs.Bool("screen-reader", false, "plain terminal mode for screen readers (reduced TUI)")
 	screenFlag := fs.String("screen", "", "terminal layout for this run: fullscreen|inline|auto (default: ui.screen, or fullscreen)")
@@ -110,6 +113,13 @@ func run(args []string) int {
 
 	if err := fs.Parse(args); err != nil {
 		return 2
+	}
+
+	// Answer the capability probe before any filesystem side effect so the
+	// probe stays cheap and pure.
+	if *daemonProtocol {
+		fmt.Println(protocol.ProtocolVersion)
+		return 0
 	}
 
 	// Ensure the global home (~/.sagittarius) exists on first run. Best-effort:

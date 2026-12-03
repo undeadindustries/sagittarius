@@ -38,6 +38,9 @@ type Client struct {
 	subsMu  sync.RWMutex
 	allSubs map[uint64]func(protocol.Event)
 	bySess  map[string]map[uint64]func(protocol.Event)
+
+	done     chan struct{}
+	doneOnce sync.Once
 }
 
 // New constructs a Client over rw. Call Serve(ctx) in a goroutine before
@@ -47,6 +50,7 @@ func New(rw io.ReadWriteCloser) *Client {
 		conn:    jsonrpc.New(rw, jsonrpc.WithMaxFrameBytes(protocol.MaxFrameBytes)),
 		allSubs: make(map[uint64]func(protocol.Event)),
 		bySess:  make(map[string]map[uint64]func(protocol.Event)),
+		done:    make(chan struct{}),
 	}
 	c.conn.Handle(protocol.NotifyEvent, c.handleEvent)
 	return c
@@ -104,7 +108,7 @@ func DialOrStartDaemon(ctx context.Context, opts DialOptions) (*Client, *protoco
 		if !opts.AutoSpawn {
 			return nil, nil, err
 		}
-		if spawnErr := spawnDaemonBackground(opts.BinaryPath, sockPath); spawnErr != nil {
+		if spawnErr := spawnDaemonBackground(dialCtx, opts.BinaryPath, sockPath); spawnErr != nil {
 			return nil, nil, fmt.Errorf("spawn daemon: %w (initial dial: %v)", spawnErr, err)
 		}
 		c, err = waitForDaemon(dialCtx, sockPath)
@@ -124,15 +128,33 @@ func DialOrStartDaemon(ctx context.Context, opts DialOptions) (*Client, *protoco
 	return c, initRes, nil
 }
 
-func spawnDaemonBackground(binaryPath, socketPath string) error {
-	bin := strings.TrimSpace(binaryPath)
-	if bin == "" {
-		bin = ResolveCLIBinary()
+// spawnDaemonBackground starts `<cli> daemon --socket socketPath` detached
+// from this process. An explicit binaryPath is vetted exactly like the
+// SAGITTARIUS_BIN override so no caller can re-exec itself or a legacy CLI.
+func spawnDaemonBackground(ctx context.Context, binaryPath, socketPath string) error {
+	var (
+		bin string
+		err error
+	)
+	if explicit := strings.TrimSpace(binaryPath); explicit != "" {
+		exe, exeErr := os.Executable()
+		if exeErr != nil {
+			exe = ""
+		}
+		bin, err = resolveCLIBinary(ctx, exe, explicit, ProbeDaemonCLI)
+	} else {
+		bin, err = ResolveCLIBinary(ctx)
+	}
+	if err != nil {
+		return err
 	}
 	args := []string{"daemon", "--socket", socketPath}
 	cmd := exec.Command(bin, args...)
 	cmd.Stdin = nil
 	if home, err := ensureGlobalHome(); err == nil {
+		// Run from the Sagittarius home rather than inheriting the caller's
+		// cwd (which is "/" for Finder-launched apps).
+		cmd.Dir = home
 		logsDir := filepath.Join(home, "logs")
 		if mkErr := os.MkdirAll(logsDir, 0o700); mkErr == nil {
 			if logF, openErr := os.OpenFile(filepath.Join(logsDir, "daemon.log"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600); openErr == nil {
@@ -143,7 +165,13 @@ func spawnDaemonBackground(binaryPath, socketPath string) error {
 		}
 	}
 	detachDaemonProcess(cmd)
-	return cmd.Start()
+	if err := cmd.Start(); err != nil {
+		return fmt.Errorf("start %s daemon: %w", bin, err)
+	}
+	// Reap the child if it exits while we live so it never lingers as a
+	// zombie; its exit status is reported via the socket dial, not here.
+	go func() { _ = cmd.Wait() }()
+	return nil
 }
 
 func waitForDaemon(ctx context.Context, socketPath string) (*Client, error) {
@@ -171,9 +199,19 @@ func waitForDaemon(ctx context.Context, socketPath string) (*Client, error) {
 	}
 }
 
-// Serve runs the underlying JSON-RPC read loop until ctx ends or peer closes.
+// Serve runs the underlying JSON-RPC read loop until ctx ends or peer closes,
+// then closes Done so holders of a cached Client can detect a dead connection
+// without a probe round-trip.
 func (c *Client) Serve(ctx context.Context) error {
-	return c.conn.Serve(ctx)
+	err := c.conn.Serve(ctx)
+	c.doneOnce.Do(func() { close(c.done) })
+	return err
+}
+
+// Done is closed once the connection's read loop has ended (peer closed,
+// Close called, or stream error). A Client whose Done is closed is unusable.
+func (c *Client) Done() <-chan struct{} {
+	return c.done
 }
 
 // Close closes the underlying connection.

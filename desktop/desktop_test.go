@@ -15,23 +15,76 @@ import (
 func TestParseLaunchFlagsAndMacPSNIgnore(t *testing.T) {
 	t.Parallel()
 
-	got := ParseLaunchFlags([]string{
+	got, err := ParseLaunchFlags([]string{
 		"-psn_0_123456",
+		"-NSDocumentRevisionsDebugMode", "YES",
 		"--socket", "/tmp/sag.sock",
 		"--session", "sess-42",
 		"--cwd", "/tmp/project",
 	})
+	if err != nil {
+		t.Fatalf("ParseLaunchFlags: %v", err)
+	}
 	if got.SocketPath != "/tmp/sag.sock" || got.SessionID != "sess-42" || got.WorkDir != "/tmp/project" {
 		t.Fatalf("ParseLaunchFlags = %+v", got)
 	}
 
+	// Wails hands over the second process's full os.Args (argv[0] included);
+	// AdditionalData wins over parsed args.
 	second := LaunchFlagsFromSecondInstance(
-		[]string{"--session", "fallback"},
-		"/tmp/fallback-dir",
+		[]string{"/Applications/Sagittarius.app/Contents/MacOS/Sagittarius", "--session", "fallback"},
 		got.ToAdditionalData(),
 	)
 	if second != got {
 		t.Fatalf("LaunchFlagsFromSecondInstance = %+v, want %+v", second, got)
+	}
+}
+
+// TestParseLaunchFlagsRejectsForeignInvocations guards the runaway spawn
+// loop: the GUI exec'd as a daemon must fail fast, not boot another GUI.
+func TestParseLaunchFlagsRejectsForeignInvocations(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name string
+		args []string
+	}{
+		{"daemon subcommand", []string{"daemon", "--socket", "/tmp/s.sock"}},
+		{"unknown flag", []string{"--yolo"}},
+		{"trailing positional", []string{"--session", "s1", "extra"}},
+		{"missing flag value", []string{"--socket"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			if got, err := ParseLaunchFlags(tc.args); err == nil {
+				t.Fatalf("ParseLaunchFlags(%q) = %+v, want error", tc.args, got)
+			}
+		})
+	}
+}
+
+// TestSecondInstanceWithoutFlagsIsFocusOnly verifies a Finder/Dock re-open
+// (cwd "/", no args) yields empty flags so the frontend only focuses.
+func TestSecondInstanceWithoutFlagsIsFocusOnly(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name string
+		args []string
+	}{
+		{"no args", nil},
+		{"argv0 only", []string{"/Applications/Sagittarius.app/Contents/MacOS/Sagittarius"}},
+		{"psn only", []string{"Sagittarius", "-psn_0_42"}},
+		{"garbage args ignored", []string{"Sagittarius", "daemon", "--socket", "/tmp/x"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			if got := LaunchFlagsFromSecondInstance(tc.args, map[string]string{}); got != (LaunchFlags{}) {
+				t.Fatalf("LaunchFlagsFromSecondInstance(%q) = %+v, want zero", tc.args, got)
+			}
+		})
 	}
 }
 
