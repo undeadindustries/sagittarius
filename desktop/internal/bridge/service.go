@@ -154,13 +154,15 @@ type Host interface {
 }
 
 // BootstrapResult returns the initial daemon handshake, project/session lists,
-// and CLI hand-off flags when the frontend boots.
+// persisted desktop UI state, and CLI hand-off flags when the frontend boots.
 type BootstrapResult struct {
 	Init          protocol.InitializeResult `json:"init"`
 	Projects      []protocol.ProjectRef     `json:"projects"`
 	Sessions      []protocol.SessionSummary `json:"sessions"`
 	InitialLaunch LaunchFlags               `json:"initialLaunch"`
 	ClientID      string                    `json:"clientId"`
+	UIState       DesktopUIState            `json:"uiState"`
+	UserHome      string                    `json:"userHome,omitempty"`
 }
 
 // Daemon connection tuning. Every frontend RPC funnels through ensureClient,
@@ -206,6 +208,8 @@ type Service struct {
 
 	pendingMu        sync.Mutex
 	pendingApprovals map[string]string // interactionId -> sessionId
+
+	uiStateMu sync.Mutex
 }
 
 // New constructs a Service seeded with initial CLI launch flags.
@@ -555,13 +559,42 @@ func (s *Service) Bootstrap(ctx context.Context) (*BootstrapResult, error) {
 	s.launchFlags.SessionID = ""
 	s.mu.Unlock()
 
+	userHome, _ := os.UserHomeDir()
 	return &BootstrapResult{
 		Init:          *initRes,
 		Projects:      projRes.Projects,
 		Sessions:      sessRes.Sessions,
 		InitialLaunch: launch,
 		ClientID:      s.clientID,
+		UIState:       s.loadUIState(),
+		UserHome:      userHome,
 	}, nil
+}
+
+func (s *Service) loadUIState() DesktopUIState {
+	s.uiStateMu.Lock()
+	defer s.uiStateMu.Unlock()
+	path, err := desktopUIStatePath()
+	if err != nil {
+		return DesktopUIState{CollapsedProjects: []string{}}
+	}
+	st, err := loadUIStateFromPath(path)
+	if err != nil {
+		return DesktopUIState{CollapsedProjects: []string{}}
+	}
+	return st
+}
+
+// SaveUIState atomically persists desktop presentation state (such as collapsed
+// sidebar project groups) to ~/.sagittarius/desktop-ui.json.
+func (s *Service) SaveUIState(state DesktopUIState) error {
+	s.uiStateMu.Lock()
+	defer s.uiStateMu.Unlock()
+	path, err := desktopUIStatePath()
+	if err != nil {
+		return err
+	}
+	return saveUIStateToPath(path, state)
 }
 
 // PickProjectFolder opens the native OS directory chooser.

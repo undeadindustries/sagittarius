@@ -1,4 +1,14 @@
-import { btn, clearNode, el, formatError, shortPath } from "./dom.ts";
+import { btn, clearNode, el, formatError } from "./dom.ts";
+import {
+  configuredModelEffort,
+  describeSystemPrompt,
+  formatEffortLabel,
+  formatMetricsSummary,
+  formatProjectLabel,
+  formatSessionSubtitle,
+  groupPromptPresets,
+  modelEffortOptions,
+} from "./format.ts";
 import { renderMarkdownInto, renderUnifiedDiff } from "./markdown.ts";
 import { rpc } from "./rpc.ts";
 import { TranscriptReconciler, type TranscriptEntry } from "./transcript.ts";
@@ -10,14 +20,17 @@ import {
   type TranscriptItem,
 } from "./state.ts";
 import type {
+  ActiveModelItem,
   BootstrapResult,
   CompleteItem,
   ContentBlock,
   DaemonEvent,
   InteractionPayload,
   LaunchFlags,
+  ModelsListResult,
   OperationDescriptor,
   ProjectRef,
+  PromptsListResult,
   SessionAttachResult,
   SessionHandle,
   SessionSummary,
@@ -50,7 +63,9 @@ export class WorkspaceController {
   private readonly callbacks: WorkspaceCallbacks;
 
   private initInfo: BootstrapResult["init"] | null = null;
+  private userHome = "";
   private projects: ProjectRef[] = [];
+  private collapsedProjects = new Set<string>();
   private sessionSummaries: SessionSummary[] = [];
   private sessions = new Map<string, SessionViewState>();
   private activeSessionId = "";
@@ -58,6 +73,10 @@ export class WorkspaceController {
   /** Monotonic counter so only the newest attachAndActivate commits focus. */
   private attachGeneration = 0;
   private operations: OperationDescriptor[] = [];
+
+  private openPopover: "model" | "prompt" | null = null;
+  private popoverModelsData: ModelsListResult | null = null;
+  private popoverPromptsData: PromptsListResult | null = null;
 
   private attachedImages: ContentBlock[] = [];
   private completions: CompleteItem[] = [];
@@ -72,7 +91,6 @@ export class WorkspaceController {
   private sidebarHostEl!: HTMLElement;
   private sidebarListEl!: HTMLElement;
   private topbarEl!: HTMLElement;
-  private yoloBannerEl!: HTMLElement;
   private transcriptEl!: HTMLElement;
   private transcriptItemsEl!: HTMLElement;
   private interactionsEl!: HTMLElement;
@@ -118,6 +136,10 @@ export class WorkspaceController {
     return this.sessionSummaries;
   }
 
+  public getCredentialBackend(): string {
+    return this.initInfo?.credentialBackend ?? "";
+  }
+
   public showToast(msg: string, isError = false): void {
     clearNode(this.toastBannerEl);
     if (!msg) {
@@ -153,6 +175,8 @@ export class WorkspaceController {
     try {
       const boot = await rpc.bootstrap();
       this.initInfo = boot.init;
+      this.userHome = boot.userHome ?? "";
+      this.collapsedProjects = new Set(boot.uiState?.collapsedProjects ?? []);
       this.projects = boot.projects ?? [];
       this.sessionSummaries = boot.sessions ?? [];
       this.renderSidebar();
@@ -300,7 +324,6 @@ export class WorkspaceController {
     try {
       const res = await rpc.reasoningCycle(cur.handle.sessionId);
       cur.handle.status = res.status;
-      this.showToast(res.description);
       this.scheduleRender();
     } catch (err) {
       this.showToast(formatError(err), true);
@@ -680,12 +703,6 @@ export class WorkspaceController {
       className:
         "sag-topbar sag-titlebar-drag d-flex flex-wrap align-items-center justify-content-between gap-2",
     });
-    this.yoloBannerEl = el("div", {
-      className:
-        "sag-yolo-banner d-flex align-items-center justify-content-between gap-2",
-      attrs: { role: "status", "aria-live": "polite" },
-    });
-    this.yoloBannerEl.hidden = true;
 
     this.toastBannerEl = el("div", { attrs: { role: "alert" } });
     this.toastBannerEl.hidden = true;
@@ -714,7 +731,7 @@ export class WorkspaceController {
     this.completionsEl.hidden = true;
 
     this.attachmentsEl = el("div", {
-      className: "d-flex flex-wrap gap-2 mb-2",
+      className: "sag-attachments",
     });
     this.attachmentsEl.hidden = true;
 
@@ -765,8 +782,7 @@ export class WorkspaceController {
     });
 
     this.statusFooterEl = el("div", {
-      className:
-        "d-flex flex-wrap align-items-center justify-content-between gap-2 mt-2 small text-secondary font-monospace",
+      className: "sag-composer-bar",
     });
 
     const composerFooter = el("footer", { className: "sag-composer-wrap" }, [
@@ -786,7 +802,6 @@ export class WorkspaceController {
 
     const workspace = el("div", { className: "sag-workspace" }, [
       this.topbarEl,
-      this.yoloBannerEl,
       this.toastBannerEl,
       this.transcriptEl,
       composerFooter,
@@ -807,6 +822,15 @@ export class WorkspaceController {
   }
 
   private bindGlobalShortcuts(): void {
+    document.addEventListener("mousedown", (ev) => {
+      if (!this.openPopover) return;
+      const target = ev.target;
+      if (target instanceof Element && target.closest(".sag-popover-anchor")) {
+        return;
+      }
+      this.closePopover();
+    });
+
     window.addEventListener("keydown", (ev) => {
       const meta = ev.metaKey || ev.ctrlKey;
       if (meta && ev.key.toLowerCase() === "k") {
@@ -840,6 +864,11 @@ export class WorkspaceController {
         return;
       }
       if (ev.key === "Escape" && !document.querySelector("dialog[open]")) {
+        if (this.openPopover) {
+          ev.preventDefault();
+          this.closePopover();
+          return;
+        }
         if (!this.completionsEl.hidden) {
           this.hideCompletions();
           return;
@@ -913,50 +942,62 @@ export class WorkspaceController {
 
     for (const proj of this.projects) {
       const groupSessions = this.sessionSummaries.filter((s) => s.root === proj.root);
-      const header = el(
-        "div",
+      const collapsed = this.collapsedProjects.has(proj.root);
+      const projLabel = formatProjectLabel(proj.root, this.userHome);
+
+      const toggleBtn = el(
+        "button",
         {
-          className:
-            "d-flex align-items-center justify-content-between px-1 mb-1",
+          className: "sag-project-toggle",
+          title: proj.root,
+          attrs: {
+            type: "button",
+            "aria-expanded": collapsed ? "false" : "true",
+          },
         },
         [
-          el(
-            "span",
-            {
-              className: "fw-semibold small text-truncate",
-              title: proj.root,
-              text: shortPath(proj.root),
-            },
-          ),
-          btn(
-            "+ New",
-            "btn btn-sm btn-link text-info text-decoration-none py-0 px-1",
-            () => {
-              void this.createNewSession(proj.root);
-            },
-            { "aria-label": `New session in ${shortPath(proj.root)}` },
-          ),
+          el("span", {
+            className: "sag-project-chevron",
+            text: collapsed ? "▸" : "▾",
+            attrs: { "aria-hidden": "true" },
+          }),
+          el("span", {
+            className: "fw-semibold small text-truncate",
+            text: projLabel,
+          }),
+          el("span", {
+            className: "sag-project-count",
+            text: `(${groupSessions.length})`,
+          }),
         ],
       );
+      toggleBtn.addEventListener("click", () => {
+        this.toggleProjectCollapsed(proj.root);
+      });
 
-      const list = el("div", { className: "d-flex flex-column gap-1" });
-      for (const s of groupSessions.slice(0, 12)) {
-        const isCurrent = s.sessionId === this.activeSessionId;
-        const localState = this.sessions.get(s.sessionId);
-        const isBusy = Boolean(localState?.activeTurnId);
-        const titleText = s.title || s.sessionId.slice(0, 8);
-
-        const rowBtn = el(
-          "button",
-          {
-            className: "sag-session-btn flex-grow-1 text-truncate",
-            title: `${titleText} (${s.sessionId})`,
-            attrs: {
-              type: "button",
-              ...(isCurrent ? { "aria-current": "true" } : {}),
-            },
+      const header = el("div", { className: "sag-project-header" }, [
+        toggleBtn,
+        btn(
+          "+ New",
+          "btn btn-sm btn-link text-info text-decoration-none py-0 px-1 flex-shrink-0",
+          () => {
+            void this.createNewSession(proj.root);
           },
-          [
+          { "aria-label": `New session in ${projLabel}` },
+        ),
+      ]);
+
+      const sectionChildren: HTMLElement[] = [header];
+      if (!collapsed) {
+        const list = el("div", { className: "d-flex flex-column gap-1" });
+        for (const s of groupSessions.slice(0, 12)) {
+          const isCurrent = s.sessionId === this.activeSessionId;
+          const localState = this.sessions.get(s.sessionId);
+          const isBusy = Boolean(localState?.activeTurnId);
+          const titleText = s.title || s.sessionId.slice(0, 8);
+          const subText = formatSessionSubtitle(s);
+
+          const rowContent: HTMLElement[] = [
             el("div", { className: "d-flex align-items-center gap-2" }, [
               s.live
                 ? el("span", {
@@ -974,40 +1015,70 @@ export class WorkspaceController {
                 text: isBusy ? `${titleText} (running)` : titleText,
               }),
             ]),
-            el("div", {
-              className: "text-secondary small text-truncate font-monospace",
-              text: [s.branch, s.model].filter(Boolean).join(" · ") || s.sessionId.slice(0, 8),
-            }),
-          ],
-        );
-        rowBtn.addEventListener("click", () => {
-          void this.resumeAndActivate(proj.root, s.sessionId);
-        });
+          ];
+          if (subText) {
+            rowContent.push(
+              el("div", {
+                className: "text-secondary small text-truncate font-monospace",
+                text: subText,
+              }),
+            );
+          }
 
-        const rowWrap = el("div", { className: "d-flex align-items-center gap-1" }, [rowBtn]);
-        if (s.live) {
-          rowWrap.appendChild(
-            btn(
-              "×",
-              "btn btn-sm btn-link text-secondary text-decoration-none px-1 py-0",
-              (ev) => {
-                ev.stopPropagation();
-                void rpc
-                  .sessionClose(s.sessionId)
-                  .then(() => this.refreshLists())
-                  .catch((e) => this.showToast(formatError(e), true));
+          const rowBtn = el(
+            "button",
+            {
+              className: "sag-session-btn flex-grow-1 text-truncate",
+              title: `${titleText} (${s.sessionId})`,
+              attrs: {
+                type: "button",
+                ...(isCurrent ? { "aria-current": "true" } : {}),
               },
-              { "aria-label": `Close live session ${titleText}`, title: "Close live session" },
-            ),
+            },
+            rowContent,
           );
+          rowBtn.addEventListener("click", () => {
+            void this.resumeAndActivate(proj.root, s.sessionId);
+          });
+
+          const rowWrap = el("div", { className: "d-flex align-items-center gap-1" }, [rowBtn]);
+          if (s.live) {
+            rowWrap.appendChild(
+              btn(
+                "×",
+                "btn btn-sm btn-link text-secondary text-decoration-none px-1 py-0",
+                (ev) => {
+                  ev.stopPropagation();
+                  void rpc
+                    .sessionClose(s.sessionId)
+                    .then(() => this.refreshLists())
+                    .catch((e) => this.showToast(formatError(e), true));
+                },
+                { "aria-label": `Close live session ${titleText}`, title: "Close live session" },
+              ),
+            );
+          }
+          list.appendChild(rowWrap);
         }
-        list.appendChild(rowWrap);
+        sectionChildren.push(list);
       }
 
       this.sidebarListEl.appendChild(
-        el("section", { className: "sag-project-group" }, [header, list]),
+        el("section", { className: "sag-project-group" }, sectionChildren),
       );
     }
+  }
+
+  private toggleProjectCollapsed(root: string): void {
+    if (this.collapsedProjects.has(root)) {
+      this.collapsedProjects.delete(root);
+    } else {
+      this.collapsedProjects.add(root);
+    }
+    this.renderSidebar();
+    void rpc
+      .saveUIState({ collapsedProjects: [...this.collapsedProjects] })
+      .catch(() => undefined);
   }
 
   private renderTopbarAndBanners(): void {
@@ -1017,7 +1088,7 @@ export class WorkspaceController {
     const titleWrap = el("div", { className: "d-flex flex-column min-w-0" }, [
       el("h1", {
         className: "h6 mb-0 fw-semibold text-truncate",
-        text: cur ? shortPath(cur.handle.root) : "Sagittarius",
+        text: cur ? formatProjectLabel(cur.handle.root, this.userHome) : "Sagittarius",
       }),
       el("span", {
         className: "text-secondary small font-monospace text-truncate",
@@ -1028,53 +1099,6 @@ export class WorkspaceController {
     const controls = el("div", {
       className: "d-flex flex-wrap align-items-center gap-2 sag-no-drag",
     });
-
-    if (cur) {
-      const modeGroup = el("div", {
-        className: "btn-group btn-group-sm",
-        attrs: { role: "group", "aria-label": "Interaction mode" },
-      });
-      for (const m of ["agent", "plan", "ask", "debug"]) {
-        const active = cur.handle.mode.toLowerCase() === m;
-        modeGroup.appendChild(
-          btn(
-            m,
-            active ? "btn btn-primary" : "btn btn-outline-secondary",
-            () => {
-              void this.invokeSlashOp("mode", m);
-            },
-            { "aria-pressed": active ? "true" : "false" },
-          ),
-        );
-      }
-
-      const modelLabel = [cur.handle.provider, cur.handle.model]
-        .filter(Boolean)
-        .join(" / ") || "Select Model";
-
-      controls.append(
-        modeGroup,
-        btn(modelLabel, "btn btn-sm btn-outline-info font-monospace", () => {
-          this.callbacks.openDialog("model-picker");
-        }),
-        btn(
-          "Effort",
-          "btn btn-sm btn-outline-secondary",
-          () => {
-            void this.cycleReasoning();
-          },
-          { title: "Cycle reasoning effort (Alt+R)" },
-        ),
-        btn(
-          cur.handle.yolo ? "Yolo: ON" : "Yolo: Off",
-          cur.handle.yolo ? "btn btn-sm btn-danger" : "btn btn-sm btn-outline-secondary",
-          () => {
-            void this.toggleYolo();
-          },
-          { title: "Toggle session yolo auto-approval (Alt+Y)" },
-        ),
-      );
-    }
 
     controls.append(
       btn(
@@ -1094,23 +1118,6 @@ export class WorkspaceController {
     );
 
     this.topbarEl.append(titleWrap, controls);
-
-    // Persistent YOLO banner (AD-202 requirement).
-    clearNode(this.yoloBannerEl);
-    if (cur?.handle.yolo) {
-      this.yoloBannerEl.hidden = false;
-      this.yoloBannerEl.append(
-        el("span", {
-          className: "fw-semibold",
-          text: "WARNING: YOLO MODE ACTIVE — Tools run without approval prompts (project boundaries and mode gates remain enforced).",
-        }),
-        btn("Disable Yolo (Alt+Y)", "btn btn-sm btn-outline-light py-0", () => {
-          void this.toggleYolo();
-        }),
-      );
-    } else {
-      this.yoloBannerEl.hidden = true;
-    }
   }
 
   private renderTranscriptAndInteractions(): void {
@@ -1586,20 +1593,591 @@ export class WorkspaceController {
 
     clearNode(this.statusFooterEl);
     if (cur) {
-      const st = cur.handle.status;
-      const leftText = [st.left, st.detail].filter(Boolean).join(" · ");
-      const rightText = [
-        st.right,
-        this.initInfo?.credentialBackend
-          ? `keys: ${this.initInfo.credentialBackend}`
-          : "",
-      ]
-        .filter(Boolean)
-        .join(" · ");
-      this.statusFooterEl.append(
-        el("span", { text: leftText || `mode: ${cur.handle.mode}` }),
-        el("span", { text: rightText }),
+      const controls = el("div", { className: "sag-composer-controls" });
+
+      // 1. Interaction mode selector (agent | plan | ask | debug)
+      const modeGroup = el("div", {
+        className: "sag-mode-pills",
+        attrs: { role: "group", "aria-label": "Interaction mode" },
+      });
+      for (const m of ["agent", "plan", "ask", "debug"]) {
+        const active = cur.handle.mode.toLowerCase() === m;
+        modeGroup.appendChild(
+          btn(
+            m,
+            "sag-mode-pill",
+            () => {
+              this.closePopover();
+              void this.invokeSlashOp("mode", m);
+            },
+            { "aria-pressed": active ? "true" : "false" },
+          ),
+        );
+      }
+
+      // 2. Model + Effort cascading option box (Antigravity-style)
+      const modelAnchor = this.buildModelPopoverAnchor(cur);
+
+      // 3. System Prompt + Normal/Lite cascading option box
+      const promptAnchor = this.buildPromptPopoverAnchor(cur);
+
+      // 4. Yolo toggle pill (no alert banner when active)
+      const yoloBtn = btn(
+        cur.handle.yolo ? "Yolo: ON" : "Yolo",
+        "sag-yolo-pill",
+        () => {
+          this.closePopover();
+          void this.toggleYolo();
+        },
+        {
+          "aria-pressed": cur.handle.yolo ? "true" : "false",
+          title: "Toggle session yolo auto-approval (Alt+Y)",
+        },
       );
+
+      controls.append(modeGroup, modelAnchor, promptAnchor, yoloBtn);
+
+      // Right side: live tokens, context %, speed, and cost telemetry
+      const met = formatMetricsSummary(cur.handle.status.metrics);
+      const metricsEl = el("div", {
+        className: "sag-metrics-strip font-monospace",
+        text: met.text,
+        ...(met.title ? { title: met.title } : {}),
+      });
+
+      this.statusFooterEl.append(controls, metricsEl);
+    }
+  }
+
+  private closePopover(): void {
+    if (!this.openPopover) return;
+    this.openPopover = null;
+    this.renderComposerControls();
+  }
+
+  private togglePopover(kind: "model" | "prompt"): void {
+    const cur = this.getActiveSession();
+    if (!cur) return;
+    if (this.openPopover === kind) {
+      this.closePopover();
+      return;
+    }
+    this.openPopover = kind;
+    const sid = cur.handle.sessionId;
+    if (kind === "model") {
+      this.popoverModelsData = null;
+      this.renderComposerControls();
+      void rpc
+        .modelsList(sid)
+        .then((data) => {
+          if (this.openPopover !== "model" || this.activeSessionId !== sid) return;
+          this.popoverModelsData = data;
+          this.renderComposerControls();
+        })
+        .catch((err) => {
+          this.closePopover();
+          this.showToast(`Load models failed: ${formatError(err)}`, true);
+        });
+    } else {
+      this.popoverPromptsData = null;
+      this.renderComposerControls();
+      void rpc
+        .promptsList(sid)
+        .then((data) => {
+          if (this.openPopover !== "prompt" || this.activeSessionId !== sid) return;
+          this.popoverPromptsData = data;
+          this.renderComposerControls();
+        })
+        .catch((err) => {
+          this.closePopover();
+          this.showToast(`Load system prompts failed: ${formatError(err)}`, true);
+        });
+    }
+  }
+
+  private buildModelPopoverAnchor(cur: SessionViewState): HTMLElement {
+    const isOpen = this.openPopover === "model";
+    const modelName = cur.handle.model || cur.handle.provider || "Select Model";
+    const effortLabel = formatEffortLabel(cur.handle.status.reasoningEffort);
+    const fullTitle = [cur.handle.provider, cur.handle.model]
+      .filter(Boolean)
+      .join(" / ");
+
+    const triggerChildren: HTMLElement[] = [
+      el("span", { text: modelName }),
+    ];
+    if (effortLabel) {
+      triggerChildren.push(
+        el("span", { className: "sag-trigger-sub", text: effortLabel }),
+      );
+    }
+    triggerChildren.push(
+      el("span", {
+        className: "sag-trigger-caret",
+        text: "⌄",
+        attrs: { "aria-hidden": "true" },
+      }),
+    );
+
+    const trigger = el(
+      "button",
+      {
+        className: "sag-quiet-trigger",
+        title: fullTitle
+          ? `Model: ${fullTitle}${effortLabel ? ` (${effortLabel})` : ""} — click to switch model or reasoning effort`
+          : "Select model and reasoning effort",
+        attrs: {
+          type: "button",
+          "aria-haspopup": "menu",
+          "aria-expanded": isOpen ? "true" : "false",
+        },
+      },
+      triggerChildren,
+    );
+    trigger.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      this.togglePopover("model");
+    });
+
+    const anchorChildren: HTMLElement[] = [trigger];
+    if (isOpen) {
+      anchorChildren.push(this.buildModelPopoverMenu(cur));
+    }
+    return el("div", { className: "sag-popover-anchor" }, anchorChildren);
+  }
+
+  private buildModelPopoverMenu(cur: SessionViewState): HTMLElement {
+    const menu = el("div", {
+      className: "sag-popover-menu",
+      attrs: { role: "menu", "aria-label": "Select model and reasoning effort" },
+    });
+    const data = this.popoverModelsData;
+    if (!data) {
+      menu.appendChild(
+        el("div", { className: "sag-popover-heading", text: "Loading models..." }),
+      );
+      return menu;
+    }
+
+    const submenuHost = el("div", { className: "sag-popover-submenu" });
+    submenuHost.hidden = true;
+    const rowEls: Array<{ key: string; row: HTMLButtonElement }> = [];
+
+    const showEffortSubmenu = (item: ActiveModelItem, rowKey: string): void => {
+      const options = modelEffortOptions(item);
+      for (const r of rowEls) {
+        r.row.classList.toggle("sag-popover-row-open", r.key === rowKey && options.length > 0);
+      }
+      if (options.length === 0) {
+        submenuHost.hidden = true;
+        return;
+      }
+      clearNode(submenuHost);
+      submenuHost.hidden = false;
+      submenuHost.appendChild(
+        el("div", { className: "sag-popover-heading", text: "Thinking effort" }),
+      );
+
+      const isCurrentModel =
+        item.providerId === data.currentProviderId && item.model === data.currentModel;
+      const pinned = configuredModelEffort(item);
+      const activeEffort =
+        pinned ||
+        (isCurrentModel ? (cur.handle.status.reasoningEffort ?? "").trim() : "");
+
+      for (const opt of options) {
+        const optLabel = opt === "" ? "Default" : formatEffortLabel(opt);
+        const selected =
+          opt === ""
+            ? pinned === ""
+            : activeEffort.toLowerCase() === opt.toLowerCase();
+        const optBtn = el(
+          "button",
+          {
+            className: "sag-popover-row",
+            attrs: { type: "button", role: "menuitemradio", "aria-checked": selected ? "true" : "false" },
+          },
+          [
+            el("span", { text: optLabel }),
+            ...(selected
+              ? [el("span", { className: "sag-popover-check", text: "✓" })]
+              : []),
+          ],
+        );
+        optBtn.addEventListener("click", (ev) => {
+          ev.stopPropagation();
+          void this.selectEffortFromPopover(cur, data, item, opt);
+        });
+        submenuHost.appendChild(optBtn);
+      }
+    };
+
+    if (data.models.length === 0) {
+      menu.appendChild(
+        el("div", {
+          className: "sag-popover-heading",
+          text: "No active models configured.",
+        }),
+      );
+    } else {
+      for (const item of data.models) {
+        const rowKey = `${item.providerId}::${item.model}`;
+        const isCurrent =
+          item.providerId === data.currentProviderId && item.model === data.currentModel;
+        const effortOpts = modelEffortOptions(item);
+        const itemEffort = formatEffortLabel(
+          configuredModelEffort(item) ||
+            (isCurrent ? cur.handle.status.reasoningEffort : ""),
+        );
+
+        const mainParts: HTMLElement[] = [
+          el("span", { className: "sag-popover-row-label", text: item.model }),
+        ];
+        if (itemEffort) {
+          mainParts.push(el("span", { className: "sag-trigger-sub", text: itemEffort }));
+        }
+
+        const metaParts: HTMLElement[] = [];
+        if (isCurrent) {
+          metaParts.push(el("span", { className: "sag-popover-check", text: "✓" }));
+        }
+        if (effortOpts.length > 0) {
+          metaParts.push(el("span", { text: "›", attrs: { "aria-hidden": "true" } }));
+        }
+
+        const row = el(
+          "button",
+          {
+            className: "sag-popover-row",
+            title: `${item.displayId} / ${item.model}`,
+            attrs: { type: "button", role: "menuitem" },
+          },
+          [
+            el("span", { className: "sag-popover-row-main" }, mainParts),
+            el("span", { className: "sag-popover-row-meta" }, metaParts),
+          ],
+        );
+        row.addEventListener("mouseenter", () => {
+          showEffortSubmenu(item, rowKey);
+        });
+        row.addEventListener("focus", () => {
+          showEffortSubmenu(item, rowKey);
+        });
+        row.addEventListener("click", (ev) => {
+          ev.stopPropagation();
+          void this.selectModelFromPopover(cur, data, item);
+        });
+        rowEls.push({ key: rowKey, row });
+        menu.appendChild(row);
+      }
+    }
+
+    menu.appendChild(el("div", { className: "sag-popover-divider" }));
+    const manageRow = el(
+      "button",
+      {
+        className: "sag-popover-row",
+        attrs: { type: "button", role: "menuitem" },
+      },
+      [el("span", { className: "sag-trigger-sub", text: "Manage Models & Providers…" })],
+    );
+    manageRow.addEventListener("mouseenter", () => {
+      submenuHost.hidden = true;
+    });
+    manageRow.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      this.closePopover();
+      this.callbacks.openDialog("models");
+    });
+    menu.appendChild(manageRow);
+    menu.appendChild(submenuHost);
+
+    return menu;
+  }
+
+  private async selectModelFromPopover(
+    cur: SessionViewState,
+    data: ModelsListResult,
+    item: ActiveModelItem,
+  ): Promise<void> {
+    const scope: "global" | "project" = data.projectAvailable ? "project" : "global";
+    this.closePopover();
+    try {
+      const res = await rpc.modelsSelect({
+        sessionId: cur.handle.sessionId,
+        providerId: item.providerId,
+        model: item.model,
+        scope,
+      });
+      this.applySessionHandleUpdate(res.session, res.notice);
+    } catch (err) {
+      this.showToast(`Switch model failed: ${formatError(err)}`, true);
+    }
+  }
+
+  private async selectEffortFromPopover(
+    cur: SessionViewState,
+    data: ModelsListResult,
+    item: ActiveModelItem,
+    effort: string,
+  ): Promise<void> {
+    const sid = cur.handle.sessionId;
+    const isCurrent =
+      item.providerId === data.currentProviderId && item.model === data.currentModel;
+    this.closePopover();
+    try {
+      if (!isCurrent) {
+        const scope: "global" | "project" = data.projectAvailable ? "project" : "global";
+        const sel = await rpc.modelsSelect({
+          sessionId: sid,
+          providerId: item.providerId,
+          model: item.model,
+          scope,
+        });
+        cur.handle = { ...sel.session, status: { ...sel.session.status } };
+      }
+      await rpc.modelsSetting({
+        sessionId: sid,
+        providerId: item.providerId,
+        model: item.model,
+        scope: "global",
+        key: "reasoningEffort",
+        value: effort,
+        clear: effort === "",
+      });
+      const snap = await rpc.sessionSnapshot(sid);
+      const live = this.sessions.get(sid);
+      if (live) {
+        live.handle = snap.session;
+        this.scheduleRender();
+      }
+    } catch (err) {
+      this.showToast(`Set reasoning effort failed: ${formatError(err)}`, true);
+    }
+  }
+
+  private buildPromptPopoverAnchor(cur: SessionViewState): HTMLElement {
+    const isOpen = this.openPopover === "prompt";
+    const desc = describeSystemPrompt(
+      cur.handle.status.systemPromptId,
+      cur.handle.status.detail,
+    );
+
+    const triggerChildren: HTMLElement[] = [
+      el("span", { text: desc.label }),
+    ];
+    if (desc.variant === "lite") {
+      triggerChildren.push(el("span", { className: "sag-trigger-sub", text: "Lite" }));
+    } else if (desc.variant === "custom") {
+      triggerChildren.push(el("span", { className: "sag-trigger-sub", text: "Custom" }));
+    }
+    triggerChildren.push(
+      el("span", {
+        className: "sag-trigger-caret",
+        text: "⌄",
+        attrs: { "aria-hidden": "true" },
+      }),
+    );
+
+    const trigger = el(
+      "button",
+      {
+        className: "sag-quiet-trigger",
+        title: `System Prompt: ${desc.label}${desc.variant === "lite" ? " (Lite)" : desc.variant === "custom" ? " (Custom)" : " (Normal)"}`,
+        attrs: {
+          type: "button",
+          "aria-haspopup": "menu",
+          "aria-expanded": isOpen ? "true" : "false",
+        },
+      },
+      triggerChildren,
+    );
+    trigger.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      this.togglePopover("prompt");
+    });
+
+    const anchorChildren: HTMLElement[] = [trigger];
+    if (isOpen) {
+      anchorChildren.push(this.buildPromptPopoverMenu(cur));
+    }
+    return el("div", { className: "sag-popover-anchor" }, anchorChildren);
+  }
+
+  private buildPromptPopoverMenu(cur: SessionViewState): HTMLElement {
+    const menu = el("div", {
+      className: "sag-popover-menu",
+      attrs: { role: "menu", "aria-label": "Select system prompt" },
+    });
+    const data = this.popoverPromptsData;
+    if (!data) {
+      menu.appendChild(
+        el("div", { className: "sag-popover-heading", text: "Loading prompts..." }),
+      );
+      return menu;
+    }
+
+    const submenuHost = el("div", { className: "sag-popover-submenu" });
+    submenuHost.hidden = true;
+    const currentId = (data.currentId || cur.handle.status.systemPromptId || "").trim();
+    const groups = groupPromptPresets(data.presets);
+    const rowEls: Array<{ personality: string; row: HTMLButtonElement }> = [];
+
+    const showVariantSubmenu = (group: (typeof groups)[number]): void => {
+      for (const r of rowEls) {
+        r.row.classList.toggle("sag-popover-row-open", r.personality === group.personality);
+      }
+      clearNode(submenuHost);
+      submenuHost.hidden = false;
+      submenuHost.appendChild(
+        el("div", { className: "sag-popover-heading", text: "Prompt size" }),
+      );
+
+      const variants: Array<{ label: string; id: string }> = [
+        { label: "Normal", id: group.normalId },
+        { label: "Lite", id: group.liteId },
+      ].filter((v) => v.id !== "");
+
+      for (const v of variants) {
+        const selected = currentId.toLowerCase() === v.id.toLowerCase();
+        const optBtn = el(
+          "button",
+          {
+            className: "sag-popover-row",
+            attrs: { type: "button", role: "menuitemradio", "aria-checked": selected ? "true" : "false" },
+          },
+          [
+            el("span", { text: v.label }),
+            ...(selected
+              ? [el("span", { className: "sag-popover-check", text: "✓" })]
+              : []),
+          ],
+        );
+        optBtn.addEventListener("click", (ev) => {
+          ev.stopPropagation();
+          void this.selectPromptFromPopover(cur, data, v.id);
+        });
+        submenuHost.appendChild(optBtn);
+      }
+    };
+
+    for (const g of groups) {
+      const isNormal = currentId.toLowerCase() === g.normalId.toLowerCase();
+      const isLite = currentId.toLowerCase() === g.liteId.toLowerCase();
+      const isActive = isNormal || isLite;
+
+      const mainParts: HTMLElement[] = [
+        el("span", { className: "sag-popover-row-label", text: g.label }),
+      ];
+      if (isLite) {
+        mainParts.push(el("span", { className: "sag-trigger-sub", text: "Lite" }));
+      } else if (isNormal) {
+        mainParts.push(el("span", { className: "sag-trigger-sub", text: "Normal" }));
+      }
+
+      const metaParts: HTMLElement[] = [];
+      if (isActive) {
+        metaParts.push(el("span", { className: "sag-popover-check", text: "✓" }));
+      }
+      metaParts.push(el("span", { text: "›", attrs: { "aria-hidden": "true" } }));
+
+      const row = el(
+        "button",
+        {
+          className: "sag-popover-row",
+          attrs: { type: "button", role: "menuitem" },
+        },
+        [
+          el("span", { className: "sag-popover-row-main" }, mainParts),
+          el("span", { className: "sag-popover-row-meta" }, metaParts),
+        ],
+      );
+      row.addEventListener("mouseenter", () => {
+        showVariantSubmenu(g);
+      });
+      row.addEventListener("focus", () => {
+        showVariantSubmenu(g);
+      });
+      row.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        const targetId = isLite ? g.liteId : g.normalId || g.liteId;
+        if (targetId) {
+          void this.selectPromptFromPopover(cur, data, targetId);
+        }
+      });
+      rowEls.push({ personality: g.personality, row });
+      menu.appendChild(row);
+    }
+
+    if (data.customNames.length > 0) {
+      menu.appendChild(el("div", { className: "sag-popover-divider" }));
+      menu.appendChild(el("div", { className: "sag-popover-heading", text: "Custom prompts" }));
+      for (const cname of data.customNames) {
+        const isActive = currentId === cname;
+        const row = el(
+          "button",
+          {
+            className: "sag-popover-row",
+            attrs: { type: "button", role: "menuitem" },
+          },
+          [
+            el("span", { className: "sag-popover-row-label", text: cname }),
+            ...(isActive
+              ? [el("span", { className: "sag-popover-check", text: "✓" })]
+              : []),
+          ],
+        );
+        row.addEventListener("mouseenter", () => {
+          submenuHost.hidden = true;
+        });
+        row.addEventListener("click", (ev) => {
+          ev.stopPropagation();
+          void this.selectPromptFromPopover(cur, data, cname);
+        });
+        menu.appendChild(row);
+      }
+    }
+
+    menu.appendChild(el("div", { className: "sag-popover-divider" }));
+    const manageRow = el(
+      "button",
+      {
+        className: "sag-popover-row",
+        attrs: { type: "button", role: "menuitem" },
+      },
+      [el("span", { className: "sag-trigger-sub", text: "Manage Custom Prompts…" })],
+    );
+    manageRow.addEventListener("mouseenter", () => {
+      submenuHost.hidden = true;
+    });
+    manageRow.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      this.closePopover();
+      this.callbacks.openDialog("prompts");
+    });
+    menu.appendChild(manageRow);
+    menu.appendChild(submenuHost);
+
+    return menu;
+  }
+
+  private async selectPromptFromPopover(
+    cur: SessionViewState,
+    data: PromptsListResult,
+    presetId: string,
+  ): Promise<void> {
+    const scope: "global" | "project" = data.projectAvailable ? "project" : "global";
+    this.closePopover();
+    try {
+      const res = await rpc.promptsSelect({
+        sessionId: cur.handle.sessionId,
+        presetId,
+        scope,
+      });
+      cur.handle.status = res.status;
+      this.scheduleRender();
+    } catch (err) {
+      this.showToast(`Select system prompt failed: ${formatError(err)}`, true);
     }
   }
 

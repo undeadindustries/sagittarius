@@ -368,6 +368,23 @@ export class DialogController {
         }),
       );
 
+      const credBackend = ws.getCredentialBackend();
+      if (credBackend) {
+        this.bodyEl.appendChild(
+          el(
+            "div",
+            {
+              className:
+                "d-flex justify-content-between align-items-center small text-secondary bg-dark border border-secondary-subtle rounded px-2 py-1 mb-2",
+            },
+            [
+              el("span", { text: "Credential storage" }),
+              el("code", { className: "text-light", text: credBackend }),
+            ],
+          ),
+        );
+      }
+
       const filterId = "settings-search";
       const search = el("input", {
         id: filterId,

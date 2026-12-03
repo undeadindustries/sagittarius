@@ -147,6 +147,12 @@ function updateStatus(handle: SessionHandle, status: StatusSnapshot): void {
   if (status.mode) {
     handle.mode = status.mode;
   }
+  if (status.provider) {
+    handle.provider = status.provider;
+  }
+  if (status.model) {
+    handle.model = status.model;
+  }
 }
 
 export function applyDaemonEvent(

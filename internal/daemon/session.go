@@ -128,7 +128,6 @@ func newManagedSession(p sessionParams) *managedSession {
 }
 
 func (ms *managedSession) Handle() protocol.SessionHandle {
-	st := ms.app.Status()
 	activeID := config.NormalizeProviderID(ms.eng.Runner.ActiveProviderID())
 	provLabel := config.ProviderDisplayID(activeID)
 	needsOnboarding := engine.StartupNeedsOnboarding(ms.ctx, ms.eng.Docs, ms.eng.Runner)
@@ -148,13 +147,8 @@ func (ms *managedSession) Handle() protocol.SessionHandle {
 		NeedsOnboarding:   needsOnboarding,
 		Notice:            notice,
 		LoadedMemoryFiles: ms.eng.Runner.LoadedMemoryFiles(),
-		Status: protocol.StatusSnapshot{
-			Mode:   st.Mode,
-			Left:   st.Left,
-			Right:  st.Right,
-			Detail: st.Detail,
-		},
-		LatestSeq: ms.ring.LatestSeq(),
+		Status:            ms.statusSnapshot(),
+		LatestSeq:         ms.ring.LatestSeq(),
 	}
 }
 
@@ -405,16 +399,11 @@ func (ms *managedSession) runSupervisedTurn(
 		ms.handleStreamEvent(turnCtx, turnID, ev)
 	}
 	emitTurnDone()
-	st := ms.app.Status()
+	snap := ms.statusSnapshot()
 	ms.emit(protocol.Event{
 		TurnID: turnID,
 		Type:   protocol.EventStatus,
-		Status: &protocol.StatusSnapshot{
-			Mode:   st.Mode,
-			Left:   st.Left,
-			Right:  st.Right,
-			Detail: st.Detail,
-		},
+		Status: &snap,
 	})
 }
 
@@ -759,15 +748,10 @@ func (ms *managedSession) InvokeOperation(ctx context.Context, path []string, ar
 		}
 		out.TurnID = tid
 	}
-	st := ms.app.Status()
+	snap := ms.statusSnapshot()
 	ms.emit(protocol.Event{
-		Type: protocol.EventStatus,
-		Status: &protocol.StatusSnapshot{
-			Mode:   st.Mode,
-			Left:   st.Left,
-			Right:  st.Right,
-			Detail: st.Detail,
-		},
+		Type:   protocol.EventStatus,
+		Status: &snap,
 	})
 	return out, nil
 }

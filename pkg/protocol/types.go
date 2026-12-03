@@ -124,12 +124,40 @@ type SessionResumeParams struct {
 	ReadOnly bool   `json:"readOnly,omitempty"`
 }
 
-// StatusSnapshot mirrors ui.StatusBar over the wire.
+// SessionMetricsSnapshot carries live token, context, decode-rate, and cost
+// telemetry for a session so UI clients can render the same footer stats as
+// the in-process TUI.
+type SessionMetricsSnapshot struct {
+	LastInputTokens   int     `json:"lastInputTokens,omitempty"`
+	LastOutputTokens  int     `json:"lastOutputTokens,omitempty"`
+	LastCachedTokens  int     `json:"lastCachedTokens,omitempty"`
+	LastCacheHitPct   int     `json:"lastCacheHitPct,omitempty"`
+	LastCacheReported bool    `json:"lastCacheReported,omitempty"`
+	LastCostUSD       float64 `json:"lastCostUsd,omitempty"`
+	LastCostKnown     bool    `json:"lastCostKnown,omitempty"`
+	InputTokens       int     `json:"inputTokens,omitempty"`
+	OutputTokens      int     `json:"outputTokens,omitempty"`
+	CachedTokens      int     `json:"cachedTokens,omitempty"`
+	SessionCostUSD    float64 `json:"sessionCostUsd,omitempty"`
+	SessionCostKnown  bool    `json:"sessionCostKnown,omitempty"`
+	ContextTokens     int     `json:"contextTokens,omitempty"`
+	ContextLimit      int     `json:"contextLimit,omitempty"`
+	ContextPct        int     `json:"contextPct,omitempty"`
+	TokensPerSec      float64 `json:"tokensPerSec,omitempty"`
+}
+
+// StatusSnapshot mirrors ui.StatusBar plus structured live session state over
+// the wire so GUI and remote clients never need to scrape display strings.
 type StatusSnapshot struct {
-	Mode   string `json:"mode"`
-	Left   string `json:"left,omitempty"`
-	Right  string `json:"right,omitempty"`
-	Detail string `json:"detail,omitempty"`
+	Mode            string                  `json:"mode"`
+	Left            string                  `json:"left,omitempty"`
+	Right           string                  `json:"right,omitempty"`
+	Detail          string                  `json:"detail,omitempty"`
+	Provider        string                  `json:"provider,omitempty"`
+	Model           string                  `json:"model,omitempty"`
+	ReasoningEffort string                  `json:"reasoningEffort,omitempty"`
+	SystemPromptID  string                  `json:"systemPromptId,omitempty"`
+	Metrics         *SessionMetricsSnapshot `json:"metrics,omitempty"`
 }
 
 // SessionHandle describes an opened or resumed managed session.

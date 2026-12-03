@@ -63,12 +63,63 @@ func (s *Server) registerOverlayHandlers(conn *jsonrpc.Conn) {
 
 func (ms *managedSession) statusSnapshot() protocol.StatusSnapshot {
 	st := ms.app.Status()
-	return protocol.StatusSnapshot{
-		Mode:   st.Mode,
-		Left:   st.Left,
-		Right:  st.Right,
-		Detail: st.Detail,
+	cs := ms.app.ComposerStatus()
+	provLabel := ""
+	modelName := ""
+	if ms.eng != nil && ms.eng.Runner != nil {
+		activeID := config.NormalizeProviderID(ms.eng.Runner.ActiveProviderID())
+		provLabel = config.ProviderDisplayID(activeID)
+		modelName = ms.eng.Runner.Model()
 	}
+	promptID := ""
+	if deps := ms.app.SystemPromptDialogDeps(); deps != nil {
+		promptID = deps.CurrentPresetID()
+	}
+
+	snap := protocol.StatusSnapshot{
+		Mode:            st.Mode,
+		Left:            st.Left,
+		Right:           st.Right,
+		Detail:          st.Detail,
+		Provider:        provLabel,
+		Model:           modelName,
+		ReasoningEffort: cs.ReasoningEffort,
+		SystemPromptID:  promptID,
+	}
+
+	stats := ms.app.SessionMetrics()
+	ctxPct := stats.ContextPercent()
+	hasMetrics := stats.LastInputTokens > 0 || stats.LastOutputTokens > 0 ||
+		stats.InputTokens > 0 || stats.OutputTokens > 0 ||
+		stats.ContextLimit > 0 || stats.TokensPerSec > 0 ||
+		stats.LastCostKnown || stats.ShowSessionCostInFooter()
+	if hasMetrics {
+		cachePct := stats.LastCacheHitPercent()
+		m := &protocol.SessionMetricsSnapshot{
+			LastInputTokens:   stats.LastInputTokens,
+			LastOutputTokens:  stats.LastOutputTokens,
+			LastCachedTokens:  stats.LastCachedTokens,
+			LastCacheReported: cachePct >= 0,
+			LastCostUSD:       stats.LastCostUSD,
+			LastCostKnown:     stats.LastCostKnown,
+			InputTokens:       stats.InputTokens,
+			OutputTokens:      stats.OutputTokens,
+			CachedTokens:      stats.CachedTokens,
+			SessionCostUSD:    stats.SessionCostUSD,
+			SessionCostKnown:  stats.ShowSessionCostInFooter(),
+			ContextTokens:     stats.ContextTokens,
+			ContextLimit:      stats.ContextLimit,
+			TokensPerSec:      stats.TokensPerSec,
+		}
+		if cachePct >= 0 {
+			m.LastCacheHitPct = cachePct
+		}
+		if ctxPct >= 0 {
+			m.ContextPct = ctxPct
+		}
+		snap.Metrics = m
+	}
+	return snap
 }
 
 func (ms *managedSession) emitCurrentStatus() protocol.StatusSnapshot {

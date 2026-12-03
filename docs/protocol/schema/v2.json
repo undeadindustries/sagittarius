@@ -1943,6 +1943,60 @@
       ],
       "type": "object"
     },
+    "SessionMetricsSnapshot": {
+      "additionalProperties": false,
+      "properties": {
+        "cachedTokens": {
+          "type": "integer"
+        },
+        "contextLimit": {
+          "type": "integer"
+        },
+        "contextPct": {
+          "type": "integer"
+        },
+        "contextTokens": {
+          "type": "integer"
+        },
+        "inputTokens": {
+          "type": "integer"
+        },
+        "lastCacheHitPct": {
+          "type": "integer"
+        },
+        "lastCacheReported": {
+          "type": "boolean"
+        },
+        "lastCachedTokens": {
+          "type": "integer"
+        },
+        "lastCostKnown": {
+          "type": "boolean"
+        },
+        "lastCostUsd": {
+          "type": "number"
+        },
+        "lastInputTokens": {
+          "type": "integer"
+        },
+        "lastOutputTokens": {
+          "type": "integer"
+        },
+        "outputTokens": {
+          "type": "integer"
+        },
+        "sessionCostKnown": {
+          "type": "boolean"
+        },
+        "sessionCostUsd": {
+          "type": "number"
+        },
+        "tokensPerSec": {
+          "type": "number"
+        }
+      },
+      "type": "object"
+    },
     "SessionNewParams": {
       "additionalProperties": false,
       "properties": {
@@ -2321,10 +2375,25 @@
         "left": {
           "type": "string"
         },
+        "metrics": {
+          "$ref": "#/$defs/SessionMetricsSnapshot"
+        },
         "mode": {
           "type": "string"
         },
+        "model": {
+          "type": "string"
+        },
+        "provider": {
+          "type": "string"
+        },
+        "reasoningEffort": {
+          "type": "string"
+        },
         "right": {
+          "type": "string"
+        },
+        "systemPromptId": {
           "type": "string"
         }
       },

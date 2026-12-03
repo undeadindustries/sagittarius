@@ -54,11 +54,35 @@ export interface SessionListResult {
   sessions: SessionSummary[];
 }
 
+export interface SessionMetricsSnapshot {
+  lastInputTokens?: number;
+  lastOutputTokens?: number;
+  lastCachedTokens?: number;
+  lastCacheHitPct?: number;
+  lastCacheReported?: boolean;
+  lastCostUsd?: number;
+  lastCostKnown?: boolean;
+  inputTokens?: number;
+  outputTokens?: number;
+  cachedTokens?: number;
+  sessionCostUsd?: number;
+  sessionCostKnown?: boolean;
+  contextTokens?: number;
+  contextLimit?: number;
+  contextPct?: number;
+  tokensPerSec?: number;
+}
+
 export interface StatusSnapshot {
   mode: string;
   left?: string;
   right?: string;
   detail?: string;
+  provider?: string;
+  model?: string;
+  reasoningEffort?: string;
+  systemPromptId?: string;
+  metrics?: SessionMetricsSnapshot;
 }
 
 export interface SessionHandle {
@@ -436,10 +460,16 @@ export interface LaunchFlags {
   workDir?: string;
 }
 
+export interface DesktopUIState {
+  collapsedProjects: string[];
+}
+
 export interface BootstrapResult {
   init: InitializeResult;
   projects: ProjectRef[];
   sessions: SessionSummary[];
   initialLaunch: LaunchFlags;
   clientId: string;
+  uiState?: DesktopUIState;
+  userHome?: string;
 }

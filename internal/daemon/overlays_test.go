@@ -214,6 +214,9 @@ func TestOverlayRPCConformance(t *testing.T) {
 		if err != nil || cyc.Description == "" {
 			t.Fatalf("ReasoningCycle = %+v, err=%v", cyc, err)
 		}
+		if cyc.Status.ReasoningEffort != cyc.Level || cyc.Status.Model == "" {
+			t.Fatalf("ReasoningCycle status = %+v, want effort=%q and non-empty model", cyc.Status, cyc.Level)
+		}
 	})
 
 	t.Run("modes and subagents routing", func(t *testing.T) {
@@ -301,12 +304,16 @@ func TestOverlayRPCConformance(t *testing.T) {
 		if err != nil || !strings.Contains(bodyRes.Body, "cite line numbers") {
 			t.Fatalf("PromptsGet = %+v, err=%v", bodyRes, err)
 		}
-		if _, err := cli.PromptsSelect(ctx, protocol.PromptsSelectParams{
+		selRes, err := cli.PromptsSelect(ctx, protocol.PromptsSelectParams{
 			SessionID: sess.SessionID,
 			PresetID:  "reviewer-custom",
 			Scope:     "project",
-		}); err != nil {
+		})
+		if err != nil {
 			t.Fatalf("PromptsSelect: %v", err)
+		}
+		if selRes.Status.SystemPromptID != "reviewer-custom" {
+			t.Fatalf("PromptsSelect status.SystemPromptID = %q, want reviewer-custom", selRes.Status.SystemPromptID)
 		}
 		pList, err := cli.PromptsList(ctx, sess.SessionID)
 		if err != nil || pList.CurrentID != "reviewer-custom" {

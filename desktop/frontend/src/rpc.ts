@@ -8,6 +8,7 @@ import type {
   ContentBlock,
   DaemonDescriptor,
   DaemonEvent,
+  DesktopUIState,
   LaunchFlags,
   MCPListResult,
   MCPServerForm,
@@ -49,6 +50,9 @@ async function invoke<T>(method: string, ...args: unknown[]): Promise<T> {
 export const rpc = {
   bootstrap(): Promise<BootstrapResult> {
     return invoke<BootstrapResult>("Bootstrap");
+  },
+  saveUIState(state: DesktopUIState): Promise<void> {
+    return invoke<void>("SaveUIState", state);
   },
   daemonInfo(): Promise<DaemonDescriptor> {
     return invoke<DaemonDescriptor>("DaemonInfo");

@@ -218,12 +218,21 @@ func providerModelLabel(providerDisplay, model string) string {
 	}
 }
 
+// providerDisplayLabel returns the current provider's display id under statusMu
+// so concurrent RebuildRunner and SessionMetrics calls stay race-free.
+func (a *App) providerDisplayLabel() string {
+	a.statusMu.RLock()
+	defer a.statusMu.RUnlock()
+	return a.providerDisplay
+}
+
 // SessionMetrics implements ui.MetricsProvider, exposing live session telemetry
 // for the footer and exit summary. Provider/session identifiers come from the
 // app; counts and token estimates come from the runner.
 func (a *App) SessionMetrics() ui.SessionStats {
+	prov := a.providerDisplayLabel()
 	if a.runner == nil {
-		return ui.SessionStats{SessionID: a.sessionID, Provider: a.providerDisplay}
+		return ui.SessionStats{SessionID: a.sessionID, Provider: prov}
 	}
 	stats := a.runner.Stats()
 	// Prefer the recorder's live session ID: after /clear or /chat resume the
@@ -234,7 +243,7 @@ func (a *App) SessionMetrics() ui.SessionStats {
 	} else {
 		stats.SessionID = a.sessionID
 	}
-	stats.Provider = a.providerDisplay
+	stats.Provider = prov
 	return stats
 }
 
@@ -869,7 +878,6 @@ func (h *appHooks) RebuildRunner(ctx context.Context) (string, string, error) {
 	// the /model picker and the user-facing "{provider} - {model}" format.
 	label := config.ProviderDisplayID(endpoint.ProviderID)
 
-	h.app.providerDisplay = label
 	next := ui.StatusBar{
 		Left:   workspaceLeft(h.app.runner),
 		Right:  providerModelLabel(label, resolvedModel),
@@ -877,6 +885,7 @@ func (h *appHooks) RebuildRunner(ctx context.Context) (string, string, error) {
 		Mode:   h.app.runner.InteractionMode().String(),
 	}
 	h.app.statusMu.Lock()
+	h.app.providerDisplay = label
 	h.app.status = next
 	h.app.statusMu.Unlock()
 	return label, resolvedModel, nil
