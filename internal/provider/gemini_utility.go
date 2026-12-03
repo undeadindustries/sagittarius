@@ -11,9 +11,14 @@ import (
 	"github.com/undeadindustries/sagittarius/internal/credentials"
 )
 
-// defaultUtilityModel is the web-tool model when the caller names none: cheap,
-// fast, and available on both the Gemini API and Vertex AI.
+// defaultUtilityModel is the web-tool model on the Gemini API when the caller
+// names none: cheap and fast.
 const defaultUtilityModel = "gemini-2.5-flash"
+
+// vertexUtilityModel is the web-tool model on the Vertex AI fallback. It
+// differs from defaultUtilityModel because Vertex projects in the global
+// location could not call gemini-2.5-flash when this was verified.
+const vertexUtilityModel = "gemini-3.5-flash"
 
 // ErrGeminiRequired is returned when a Gemini-native web tool is invoked but no
 // Gemini API key is configured.
@@ -88,7 +93,7 @@ func NewWebUtilityClient(ctx context.Context, settings *config.Settings, model s
 		return nil, fmt.Errorf("%w (Vertex AI fallback: %v)", ErrGeminiRequired, cErr)
 	}
 	if model == "" {
-		model = defaultUtilityModel
+		model = vertexUtilityModel
 	}
 	return &GeminiUtilityClient{client: gc, model: model}, nil
 }

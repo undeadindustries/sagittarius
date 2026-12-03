@@ -322,12 +322,20 @@ Screen reader mode stays in the plain terminal and refuses the switch.
 - **Description:** Manage provider connections — edit definitions, API keys, and
   activate models per provider.
 - **Menu-first:** `/providers` opens directly at a provider list (the native
-  Gemini built-in first, then custom providers alphabetically). Select a provider
+  built-ins first, then custom providers alphabetically). Select a provider
   to open its edit sheet. Press `a` to add a provider; press `x` on a custom
   provider to open a delete confirmation screen (`y` or Enter confirms, Esc
-  cancels). Gemini is the only native built-in and cannot be deleted. OpenAI,
+  cancels). The native built-ins are **Gemini** (API key) and **Vertex AI**
+  (Google Cloud credentials). You cannot delete them. OpenAI,
   OpenAI-Responses, OpenRouter, and the other big-name providers are **templates**
   that create ordinary custom providers you can edit or remove.
+- **Vertex AI edit sheet:** replaces **Set API key** with **Paste service
+  account key (JSON)**, **Use key file or gcloud login instead (remove stored
+  key)**, and **Test connection**, plus `project`, `location`, and
+  `credentialsFile` rows. These rows always save globally. Test connection
+  sends a free `countTokens` request and names the missing step (API not
+  enabled, missing `roles/aiplatform.user`, or model not available). See
+  [Vertex AI](../vertex-ai.md).
 - **Adding a provider (`a`) — template picker:** pressing `a` first shows a list
   of provider **templates** (OpenAI, OpenAI-Responses, OpenRouter, Anthropic,
   DeepSeek, xAI, z.ai, Groq, Together, Mistral, Fireworks) plus a **Custom Local (blank)**

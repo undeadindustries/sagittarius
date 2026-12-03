@@ -61,7 +61,7 @@ func buildChoices() []onboardChoice {
 		label: "Gemini — Google AI API key",
 	}, onboardChoice{
 		kind:         choiceKindVertex,
-		label:        "Vertex AI — Google Cloud (Gemini Enterprise, service account or gcloud login)",
+		label:        "Vertex AI (Google Cloud, Gemini Enterprise): service account or gcloud login",
 		defaultModel: config.BuiltInProviders[config.BuiltInGeminiVertex].DefaultModel,
 	})
 	for _, p := range config.ProviderPresets {

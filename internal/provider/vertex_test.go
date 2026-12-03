@@ -308,8 +308,8 @@ func TestWebUtilityClientFallsBackToVertex(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Vertex fallback: %v", err)
 	}
-	if client == nil || client.model != defaultUtilityModel {
-		t.Fatalf("client = %+v, want default utility model", client)
+	if client == nil || client.model != vertexUtilityModel {
+		t.Fatalf("client = %+v, want the Vertex utility model", client)
 	}
 }
 

@@ -83,12 +83,15 @@ var BuiltInProviders = map[BuiltInProviderID]BuiltInProvider{
 		RequiresAPIKey:      true,
 	},
 	BuiltInGeminiVertex: {
-		ID:                  BuiltInGeminiVertex,
-		DisplayName:         "Vertex AI",
-		DefaultBaseURL:      "",
-		APIKeyEnvVar:        "",
-		WireFormat:          WireFormatGemini,
-		DefaultModel:        "gemini-2.5-pro",
+		ID:             BuiltInGeminiVertex,
+		DisplayName:    "Vertex AI",
+		DefaultBaseURL: "",
+		APIKeyEnvVar:   "",
+		WireFormat:     WireFormatGemini,
+		// Vertex projects cannot always call older Gemini ids in the global
+		// location (gemini-2.5-pro returned NOT_FOUND on a Gemini Enterprise
+		// project); gemini-3.5-flash was verified there.
+		DefaultModel:        "gemini-3.5-flash",
 		DefaultContextLimit: 1_048_576,
 		RequiresAPIKey:      false,
 	},
