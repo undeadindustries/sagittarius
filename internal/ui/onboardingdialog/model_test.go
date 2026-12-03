@@ -10,10 +10,12 @@ import (
 )
 
 type fakeDeps struct {
-	preparedID string
-	presetID   string
-	models     []string
-	complete   struct {
+	preparedID    string
+	presetID      string
+	vertexKey     string
+	vertexProject string
+	models        []string
+	complete      struct {
 		providerID string
 		model      string
 	}
@@ -21,6 +23,12 @@ type fakeDeps struct {
 
 func (f *fakeDeps) PrepareGemini(_ context.Context, _ string) (string, error) {
 	f.preparedID = "gemini-apikey"
+	return f.preparedID, nil
+}
+
+func (f *fakeDeps) PrepareVertex(_ context.Context, key, project string) (string, error) {
+	f.vertexKey, f.vertexProject = key, project
+	f.preparedID = string(config.BuiltInGeminiVertex)
 	return f.preparedID, nil
 }
 
@@ -82,15 +90,18 @@ func TestSubmitAPIKeyDiscoversModels(t *testing.T) {
 }
 
 // TestChooseListIncludesPresets verifies the connect-method list offers Gemini,
-// every preset, and the custom flow.
+// Vertex AI, every preset, and the custom flow.
 func TestChooseListIncludesPresets(t *testing.T) {
 	t.Parallel()
 	m := New(context.Background(), &fakeDeps{})
-	if len(m.choices) != len(config.ProviderPresets)+2 {
-		t.Fatalf("choices = %d, want %d (gemini + presets + custom)", len(m.choices), len(config.ProviderPresets)+2)
+	if len(m.choices) != len(config.ProviderPresets)+3 {
+		t.Fatalf("choices = %d, want %d (gemini + vertex + presets + custom)", len(m.choices), len(config.ProviderPresets)+3)
 	}
 	if m.choices[0].kind != choiceKindGemini {
 		t.Fatal("first choice should be Gemini")
+	}
+	if m.choices[1].kind != choiceKindVertex {
+		t.Fatal("second choice should be Vertex AI")
 	}
 	if last := m.choices[len(m.choices)-1]; last.kind != choiceKindCustom {
 		t.Fatal("last choice should be Custom")
@@ -130,6 +141,46 @@ func TestSelectPresetPreparesByID(t *testing.T) {
 	}
 	if next.targetID != "openrouter" {
 		t.Fatalf("targetID = %q, want openrouter", next.targetID)
+	}
+}
+
+// TestVertexOnboardingKeyThenProject verifies the Vertex flow collects an
+// optional key and a project, then hands both to PrepareVertex and discovers.
+func TestVertexOnboardingKeyThenProject(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name, key, project string
+	}{
+		{name: "pasted key and explicit project", key: `{"type":"service_account"}`, project: "team-gemini-enterprise"},
+		{name: "gcloud login, project from environment", key: "", project: ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			deps := &fakeDeps{models: []string{"gemini-2.5-pro"}}
+			m := New(context.Background(), deps)
+			m.cursor = 1
+			m, _ = m.activate()
+			if m.screen != screenVertexKey {
+				t.Fatalf("screen = %v, want Vertex key step", m.screen)
+			}
+			m.input.SetValue(tc.key)
+			m, _ = m.activate()
+			if m.screen != screenVertexProject {
+				t.Fatalf("screen = %v, want project step", m.screen)
+			}
+			m.input.SetValue(tc.project)
+			next, cmd := m.activate()
+			if cmd == nil || next.screen != screenModels {
+				t.Fatalf("screen = %v cmd nil = %v, want discovery", next.screen, cmd == nil)
+			}
+			if deps.vertexKey != tc.key || deps.vertexProject != tc.project {
+				t.Fatalf("PrepareVertex(%q, %q), want (%q, %q)", deps.vertexKey, deps.vertexProject, tc.key, tc.project)
+			}
+			if next.vertexKey != "" {
+				t.Fatal("pasted key kept in dialog state after setup")
+			}
+		})
 	}
 }
 

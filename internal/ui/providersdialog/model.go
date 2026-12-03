@@ -32,6 +32,7 @@ const (
 	screenRemove
 	screenModels
 	screenModelsAdd
+	screenSetServiceAccount
 )
 
 // editKind classifies an editable row on the edit sheet.
@@ -48,7 +49,14 @@ const (
 	editToggleBool                 // boolean override toggled in place (enableTools)
 	editResetAll                   // reset all instance overrides
 	editBack
+	editServiceAccount // paste a Vertex AI service-account key
+	editUseADC         // drop the stored key; use the key file or ADC
+	editTestConnection // check credentials, project, role, and model
 )
+
+// vertexProviderID is the canonical id of the Vertex AI provider, whose edit
+// sheet signs in with Google credentials instead of an API key.
+var vertexProviderID = string(config.BuiltInGeminiVertex)
 
 type editItem struct {
 	label string
@@ -125,6 +133,15 @@ type modelsLoadedMsg struct {
 type addResultMsg struct {
 	id  string
 	err error
+}
+
+// credentialResultMsg carries the outcome of an off-Update Vertex credential
+// action (save key, clear key, test connection): keychain and network calls
+// must never run on the Bubble Tea loop.
+type credentialResultMsg struct {
+	id   string
+	info string
+	err  error
 }
 
 // removeResultMsg carries the outcome of an off-Update RemoveCustomProvider
@@ -307,6 +324,8 @@ func (m Model) Update(msg tea.Msg) (Model, tea.Cmd) {
 		return m.handleAddResult(msg)
 	case removeResultMsg:
 		return m.handleRemoveResult(msg)
+	case credentialResultMsg:
+		return m.handleCredentialResult(msg), nil
 	case modelsLoadedMsg:
 		return m.handleModelsLoaded(msg), nil
 	case scopedialog.ScopeChangedMsg:
@@ -402,7 +421,7 @@ func (m *Model) initChecked() {
 func (m Model) handleKey(msg tea.KeyMsg) (Model, tea.Cmd) {
 	// Text-entry screens consume keys for the input buffer.
 	switch m.screen {
-	case screenEditField, screenSetKey, screenModelsAdd:
+	case screenEditField, screenSetKey, screenModelsAdd, screenSetServiceAccount:
 		return m.handleTextEntryKey(msg)
 	case screenAdd:
 		return m.handleAddKey(msg)
@@ -767,6 +786,13 @@ func (m Model) handleRemoveResult(msg removeResultMsg) (Model, tea.Cmd) {
 
 func (m Model) buildEditItems(p ProviderEntry) []editItem {
 	items := []editItem{{label: "Set API key", kind: editAPIKey}}
+	if p.ID == vertexProviderID {
+		items = []editItem{
+			{label: "Paste service account key (JSON)", kind: editServiceAccount},
+			{label: "Use key file or gcloud login instead (remove stored key)", kind: editUseADC},
+			{label: "Test connection", kind: editTestConnection},
+		}
+	}
 	items = append(items, editItem{label: "Manage models (activate/deactivate)", kind: editModel, key: "model"})
 
 	if p.IsCustom {
@@ -822,6 +848,22 @@ func (m Model) selectEdit() (Model, tea.Cmd) {
 		m.cursor = 0
 	case editAPIKey:
 		return m.enterSetKey(), nil
+	case editServiceAccount:
+		m.input = freshSecretInput(m.th)
+		m.screen = screenSetServiceAccount
+		m.syncInputWidth()
+		return m, nil
+	case editUseADC:
+		return m.runCredentialAction("Removing stored key…", func(ctx context.Context) (string, error) {
+			if err := m.deps.ClearServiceAccountKey(ctx, m.targetID); err != nil {
+				return "", err
+			}
+			return "Stored key removed. Vertex AI now uses the key file setting or Application Default Credentials.", nil
+		})
+	case editTestConnection:
+		return m.runCredentialAction("Testing connection…", func(ctx context.Context) (string, error) {
+			return m.deps.TestConnection(ctx, m.targetID)
+		})
 	case editModel:
 		// Open the activation screen for this provider: discover its models and
 		// let the user activate/deactivate the curated set. The live model is then
@@ -962,6 +1004,36 @@ func (m Model) selectPicker() (Model, tea.Cmd) {
 	return m, nil
 }
 
+// runCredentialAction runs fn off the Update loop with the spinner showing
+// pending, and returns to the edit sheet when credentialResultMsg arrives.
+func (m Model) runCredentialAction(pending string, fn func(context.Context) (string, error)) (Model, tea.Cmd) {
+	m.saving = true
+	m.info = pending
+	m.errMsg = ""
+	m.screen = screenEdit
+	ctx, id := m.ctx, m.targetID
+	run := func() tea.Msg {
+		info, err := fn(ctx)
+		return credentialResultMsg{id: id, info: info, err: err}
+	}
+	return m, tea.Batch(m.spin.Tick, run)
+}
+
+func (m Model) handleCredentialResult(msg credentialResultMsg) Model {
+	m.saving = false
+	m.info = ""
+	if msg.err != nil {
+		m.errMsg = msg.err.Error()
+	} else {
+		m.info = msg.info
+		m.status = msg.info
+	}
+	if msg.id == m.targetID {
+		m.refreshEditItems()
+	}
+	return m
+}
+
 func (m Model) enterSetKey() Model {
 	m.input = freshSecretInput(m.th)
 	m.screen = screenSetKey
@@ -1037,6 +1109,16 @@ func (m Model) handleTextEntryKey(msg tea.KeyMsg) (Model, tea.Cmd) {
 
 func (m Model) commitTextEntry() (Model, tea.Cmd) {
 	value := strings.TrimSpace(m.input.Value())
+	if m.screen == screenSetServiceAccount {
+		if value == "" {
+			m.errMsg = "Paste the service account key JSON first."
+			return m, nil
+		}
+		m.input.Blur()
+		return m.runCredentialAction("Saving key…", func(ctx context.Context) (string, error) {
+			return m.deps.SetServiceAccountKey(ctx, m.targetID, value)
+		})
+	}
 	if m.screen == screenSetKey {
 		if value == "" {
 			m.errMsg = "API key cannot be empty."

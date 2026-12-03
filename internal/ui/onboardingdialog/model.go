@@ -27,6 +27,8 @@ const (
 	screenCustomKey
 	screenModels
 	screenManualModel
+	screenVertexKey
+	screenVertexProject
 )
 
 type choiceKind int
@@ -35,6 +37,7 @@ const (
 	choiceKindGemini choiceKind = iota
 	choiceKindPreset
 	choiceKindCustom
+	choiceKindVertex
 )
 
 // onboardChoice is one row on the connect-method screen: Gemini (native), a
@@ -56,6 +59,10 @@ func buildChoices() []onboardChoice {
 	choices = append(choices, onboardChoice{
 		kind:  choiceKindGemini,
 		label: "Gemini — Google AI API key",
+	}, onboardChoice{
+		kind:         choiceKindVertex,
+		label:        "Vertex AI — Google Cloud (Gemini Enterprise, service account or gcloud login)",
+		defaultModel: config.BuiltInProviders[config.BuiltInGeminiVertex].DefaultModel,
 	})
 	for _, p := range config.ProviderPresets {
 		choices = append(choices, onboardChoice{
@@ -101,6 +108,9 @@ type Model struct {
 	cursor    int
 	targetID  string
 	customURL string
+	// vertexKey holds the pasted service-account JSON between the key and
+	// project steps; it is cleared once handed to PrepareVertex.
+	vertexKey string
 	// defaultModel carries the chosen preset's default so the model step can
 	// offer it when discovery returns nothing.
 	defaultModel string
@@ -252,10 +262,17 @@ func (m Model) moveCursor(delta int) Model {
 
 func (m Model) back() Model {
 	switch m.screen {
-	case screenAPIKey, screenCustomURL:
+	case screenAPIKey, screenCustomURL, screenVertexKey:
 		m.screen = screenChoose
 		m.errMsg = ""
+		m.vertexKey = ""
 		m.input.Blur()
+	case screenVertexProject:
+		m.screen = screenVertexKey
+		m.errMsg = ""
+		m.input = freshSecretInput(m.th)
+		m.info = vertexKeyInfo
+		m.syncInputWidth()
 	case screenCustomKey:
 		m.screen = screenCustomURL
 		m.errMsg = ""
@@ -289,6 +306,10 @@ func (m Model) activate() (Model, tea.Cmd) {
 			m.screen = screenAPIKey
 			m.input = freshSecretInput(m.th)
 			m.info = "Paste your Gemini API key (from Google AI Studio)."
+		case choiceKindVertex:
+			m.screen = screenVertexKey
+			m.input = freshSecretInput(m.th)
+			m.info = vertexKeyInfo
 		case choiceKindPreset:
 			m.screen = screenAPIKey
 			m.input = freshSecretInput(m.th)
@@ -317,6 +338,22 @@ func (m Model) activate() (Model, tea.Cmd) {
 		return m, nil
 	case screenCustomKey:
 		return m.submitCustomKey()
+	case screenVertexKey:
+		m.vertexKey = strings.TrimSpace(m.input.Value())
+		m.screen = screenVertexProject
+		m.input = freshInput(m.th, "project id (e.g. team-gemini-enterprise)")
+		m.info = "Google Cloud project to bill. Leave blank to use the key's project or GOOGLE_CLOUD_PROJECT."
+		m.errMsg = ""
+		m.syncInputWidth()
+		return m, nil
+	case screenVertexProject:
+		id, err := m.deps.PrepareVertex(m.ctx, m.vertexKey, strings.TrimSpace(m.input.Value()))
+		if err != nil {
+			m.errMsg = err.Error()
+			return m, nil
+		}
+		m.vertexKey = ""
+		return m.beginDiscover(id)
 	case screenModels:
 		return m.selectModel()
 	case screenManualModel:
@@ -339,6 +376,10 @@ func (m Model) submitManualModel() (Model, tea.Cmd) {
 	m.done = true
 	return m, nil
 }
+
+// vertexKeyInfo explains the Vertex AI sign-in choices on the key step.
+const vertexKeyInfo = "Paste a service account key (JSON) with the Vertex AI User role, " +
+	"or leave blank and press Enter to use gcloud auth application-default login."
 
 // presetKeyInfo builds the API-key prompt for the chosen preset, appending its
 // caveat note when present.

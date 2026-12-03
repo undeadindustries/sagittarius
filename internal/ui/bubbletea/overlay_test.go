@@ -122,6 +122,13 @@ func (stubDialogDeps) ClearSetting(context.Context, string, string, config.Setti
 }
 func (stubDialogDeps) ResetSettings(context.Context, string, config.SettingScope) error { return nil }
 func (stubDialogDeps) GenerateProviderID(string) string                                 { return "" }
+func (stubDialogDeps) SetServiceAccountKey(context.Context, string, string) (string, error) {
+	return "", nil
+}
+func (stubDialogDeps) ClearServiceAccountKey(context.Context, string) error { return nil }
+func (stubDialogDeps) TestConnection(context.Context, string) (string, error) {
+	return "", nil
+}
 
 func newDialogModel() *model {
 	app := dialogApp{deps: stubDialogDeps{}, modelsDeps: stubModelsDeps{}}

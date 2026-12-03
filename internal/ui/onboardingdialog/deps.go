@@ -8,6 +8,10 @@ import (
 // Implementations live in the agent layer.
 type Deps interface {
 	PrepareGemini(ctx context.Context, apiKey string) (providerID string, err error)
+	// PrepareVertex sets up the Vertex AI provider. serviceAccountJSON may be
+	// empty to sign in with Application Default Credentials; project may be
+	// empty to use the key's project or GOOGLE_CLOUD_PROJECT.
+	PrepareVertex(ctx context.Context, serviceAccountJSON, project string) (providerID string, err error)
 	// PreparePreset provisions a provider from a config.ProviderPreset id
 	// (openrouter, anthropic, …), stores the key, and returns the resolved id.
 	PreparePreset(ctx context.Context, presetID, apiKey string) (providerID string, err error)

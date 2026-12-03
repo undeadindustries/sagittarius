@@ -43,7 +43,7 @@ func (m Model) screenBody() string {
 	switch m.screen {
 	case screenChoose:
 		return m.renderChoose()
-	case screenAPIKey, screenCustomURL, screenCustomKey, screenManualModel:
+	case screenAPIKey, screenCustomURL, screenCustomKey, screenManualModel, screenVertexKey, screenVertexProject:
 		return m.renderInputScreen()
 	case screenModels:
 		return m.renderModels()
@@ -87,6 +87,10 @@ func (m Model) renderInputScreen() string {
 		title = "API key / bearer token"
 	case screenManualModel:
 		title = "Model name"
+	case screenVertexKey:
+		title = "Service account key (optional)"
+	case screenVertexProject:
+		title = "Google Cloud project"
 	}
 	return m.th.Primary.Render(title) + "\n\n" + m.input.View()
 }
@@ -129,7 +133,7 @@ func (m Model) footerHint() string {
 	switch m.screen {
 	case screenChoose:
 		return "↑/↓ select · Enter continue · Ctrl+C quit"
-	case screenAPIKey, screenCustomURL, screenCustomKey, screenManualModel:
+	case screenAPIKey, screenCustomURL, screenCustomKey, screenManualModel, screenVertexKey, screenVertexProject:
 		return "Enter submit · Esc back · Ctrl+C quit"
 	case screenModels:
 		if m.loading {

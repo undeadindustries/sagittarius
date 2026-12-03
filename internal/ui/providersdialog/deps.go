@@ -91,4 +91,14 @@ type Deps interface {
 	// GenerateProviderID returns a collision-free provider id auto-derived from
 	// the given base URL. Used by the add wizard to suggest an id.
 	GenerateProviderID(baseURL string) string
+	// SetServiceAccountKey validates and stores a pasted Vertex AI
+	// service-account key (OS keychain, never settings.json) and returns an
+	// info line naming the account and project.
+	SetServiceAccountKey(ctx context.Context, id, raw string) (string, error)
+	// ClearServiceAccountKey removes the stored key so Vertex AI falls back to
+	// the key file setting or Application Default Credentials.
+	ClearServiceAccountKey(ctx context.Context, id string) error
+	// TestConnection checks that a provider's credentials and settings work
+	// (network call) and returns a one-line summary.
+	TestConnection(ctx context.Context, id string) (string, error)
 }

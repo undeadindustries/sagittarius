@@ -39,6 +39,7 @@ type fakeDeps struct {
 	project     bool
 	projectByID map[string]map[string]string
 	scopes      []config.SettingScope
+	testErr     error
 }
 
 func newFakeDeps() *fakeDeps {
@@ -111,6 +112,9 @@ func (f *fakeDeps) ProviderSettings(id string, scope config.SettingScope) map[st
 	return map[string]string{}
 }
 func (f *fakeDeps) ValidSettingKeys(id string) []string {
+	if id == vertexProviderID {
+		return config.ValidSettingKeysForProvider(id, nil)
+	}
 	for _, p := range f.providers {
 		if p.ID == id {
 			return config.ValidSettingKeys(p.WireFormat)
@@ -159,6 +163,20 @@ func (f *fakeDeps) ResetSettings(_ context.Context, id string, scope config.Sett
 	return nil
 }
 func (f *fakeDeps) GenerateProviderID(_ string) string { return "auto-id" }
+func (f *fakeDeps) SetServiceAccountKey(_ context.Context, id, raw string) (string, error) {
+	f.keys[id] = raw
+	return "Saved key for sa@example.iam.gserviceaccount.com.", nil
+}
+func (f *fakeDeps) ClearServiceAccountKey(_ context.Context, id string) error {
+	delete(f.keys, id)
+	return nil
+}
+func (f *fakeDeps) TestConnection(_ context.Context, _ string) (string, error) {
+	if f.testErr != nil {
+		return "", f.testErr
+	}
+	return "Connected as sa@example.iam.gserviceaccount.com to project team-gemini-enterprise (global).", nil
+}
 
 func key(s string) tea.KeyMsg {
 	switch s {
@@ -221,6 +239,111 @@ func runAsync(m Model, cmd tea.Cmd) (Model, tea.Cmd) {
 	}
 	run(cmd)
 	return m, last
+}
+
+// openVertexSheet adds a Vertex AI row and opens its edit sheet.
+func openVertexSheet(t *testing.T, deps *fakeDeps) Model {
+	t.Helper()
+	deps.providers = append(deps.providers, ProviderEntry{
+		ID: vertexProviderID, DisplayID: "vertex", DisplayName: "Vertex AI", WireFormat: config.WireFormatGemini,
+	})
+	m := New(context.Background(), deps)
+	for i := 0; i < len(deps.providers)-1; i++ {
+		m, _ = send(m, key("down"))
+	}
+	m, _ = send(m, key("enter"))
+	if m.screen != screenEdit || m.targetID != vertexProviderID {
+		t.Fatalf("screen %d target %q, want Vertex edit sheet", m.screen, m.targetID)
+	}
+	return m
+}
+
+func TestVertexEditSheetRows(t *testing.T) {
+	m := openVertexSheet(t, newFakeDeps())
+	var kinds []editKind
+	keys := map[string]bool{}
+	for _, it := range m.editItems {
+		kinds = append(kinds, it.kind)
+		keys[it.key] = true
+		if it.kind == editAPIKey {
+			t.Fatal("Vertex AI sheet must not offer Set API key")
+		}
+	}
+	for _, want := range []editKind{editServiceAccount, editUseADC, editTestConnection} {
+		found := false
+		for _, k := range kinds {
+			found = found || k == want
+		}
+		if !found {
+			t.Errorf("missing row kind %d", want)
+		}
+	}
+	for _, k := range []string{"project", "location", "credentialsFile"} {
+		if !keys[k] {
+			t.Errorf("missing %s row", k)
+		}
+	}
+	view := m.SetSize(120, 40).View()
+	if !strings.Contains(view, "roles/aiplatform.user") {
+		t.Errorf("Vertex sheet does not name the required role:\n%s", view)
+	}
+}
+
+func TestVertexPasteKeyAndTestConnection(t *testing.T) {
+	deps := newFakeDeps()
+	m := openVertexSheet(t, deps)
+
+	if !cursorTo(&m, editServiceAccount, "") {
+		t.Fatalf("edit sheet has no %s row", "editServiceAccount")
+	}
+	m, _ = send(m, key("enter"))
+	if m.screen != screenSetServiceAccount {
+		t.Fatalf("screen = %d, want paste screen", m.screen)
+	}
+	m, _ = send(m, key("enter"))
+	if m.errMsg == "" {
+		t.Fatal("empty paste accepted")
+	}
+	m, _ = send(m, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune(`{"type":"service_account"}`)})
+	m, cmd := send(m, key("enter"))
+	if !m.saving {
+		t.Fatal("saving the key must run off the Update loop")
+	}
+	m, _ = runAsync(m, cmd)
+	if deps.keys[vertexProviderID] != `{"type":"service_account"}` {
+		t.Fatalf("stored key = %q", deps.keys[vertexProviderID])
+	}
+	if m.screen != screenEdit || m.saving || !strings.Contains(m.info, "Saved key") {
+		t.Fatalf("after save: screen %d saving %v info %q", m.screen, m.saving, m.info)
+	}
+
+	if !cursorTo(&m, editTestConnection, "") {
+		t.Fatalf("edit sheet has no %s row", "editTestConnection")
+	}
+	m, cmd = send(m, key("enter"))
+	m, _ = runAsync(m, cmd)
+	if !strings.Contains(m.info, "team-gemini-enterprise") || m.errMsg != "" {
+		t.Fatalf("test connection info %q err %q", m.info, m.errMsg)
+	}
+
+	deps.testErr = errors.New("grant roles/aiplatform.user")
+	m, cmd = send(m, key("enter"))
+	m, _ = runAsync(m, cmd)
+	if !strings.Contains(m.errMsg, "roles/aiplatform.user") {
+		t.Fatalf("test connection error not shown: %q", m.errMsg)
+	}
+
+	if !cursorTo(&m, editUseADC, "") {
+		t.Fatalf("edit sheet has no %s row", "editUseADC")
+	}
+	m, cmd = send(m, key("enter"))
+	m, _ = runAsync(m, cmd)
+	if _, ok := deps.keys[vertexProviderID]; ok {
+		t.Fatal("stored key not removed")
+	}
+	if !strings.Contains(m.info, "Application Default Credentials") {
+		t.Fatalf("ADC info = %q", m.info)
+	}
 }
 
 // TestDialogOpensAtProviderList verifies the dialog opens directly at the

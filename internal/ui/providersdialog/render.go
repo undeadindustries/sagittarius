@@ -46,7 +46,7 @@ const framePaddingCols = 2
 
 func (m Model) footerHint() string {
 	switch m.screen {
-	case screenEditField, screenSetKey, screenModelsAdd:
+	case screenEditField, screenSetKey, screenModelsAdd, screenSetServiceAccount:
 		return "Enter to save • Esc to cancel"
 	case screenEditPick:
 		return "↑/↓ move • Enter edit • a add • x remove custom • Esc close"
@@ -90,6 +90,10 @@ func (m Model) screenBody() string {
 		return m.renderTextEntry(fmt.Sprintf("Set API key for %s\n(Paste your key, then Enter — field starts blank)", config.ProviderDisplayID(m.targetID)))
 	case screenModelsAdd:
 		return m.renderTextEntry("Add model name")
+	case screenSetServiceAccount:
+		return m.renderTextEntry(m.wrap("Paste the service account key JSON for Vertex AI, then press Enter.\n" +
+			"Create one in the Google Cloud console under IAM > Service Accounts > Keys. " +
+			"It is stored in your OS keychain, never in settings.json."))
 	case screenAddTemplate:
 		return m.renderAddTemplate()
 	case screenAdd:
@@ -149,6 +153,10 @@ func (m Model) renderProviderList(entries []ProviderEntry) string {
 func (m Model) renderEdit() string {
 	dim := m.th.Dim
 	header := fmt.Sprintf("Editing %s (%s)\n\n", config.ProviderDisplayID(m.targetID), m.targetWire)
+	if m.targetID == vertexProviderID {
+		header = fmt.Sprintf("Editing %s (Google Cloud)\n", config.ProviderDisplayID(m.targetID)) +
+			dim.Render(m.wrap(vertexSetupHelp)) + "\n\n"
+	}
 	values := m.deps.ProviderSettings(m.targetID, m.scope())
 	var inherited map[string]string
 	projectView := m.scopeScreen() && m.scope() == config.ScopeProject
@@ -190,13 +198,22 @@ func (m Model) renderEdit() string {
 // connection fields a project file is not allowed to change.
 func globalOnlyItem(item editItem) bool {
 	switch item.kind {
-	case editAPIKey, editDefn, editWireDefn:
+	case editAPIKey, editDefn, editWireDefn, editServiceAccount, editUseADC:
 		return true
 	case editOverride:
-		return item.key == "baseUrl" || item.key == "wireFormat" || item.key == "workspaceId"
+		switch item.key {
+		case "baseUrl", "wireFormat", "workspaceId", "project", "location", "credentialsFile":
+			return true
+		}
 	}
 	return false
 }
+
+// vertexSetupHelp is the one-time setup a Google Cloud project needs before
+// Vertex AI requests succeed. Test connection names whichever step is missing.
+const vertexSetupHelp = "Needs the Vertex AI API enabled in the project and the Vertex AI User role " +
+	"(roles/aiplatform.user) for the signing account. Sign in with a pasted service account key, " +
+	"a key file (credentialsFile), or gcloud auth application-default login. Location defaults to global."
 
 // presetLabel returns the display label for the provider's current system prompt
 // preset, or "custom" when its personality/variant matches no preset.

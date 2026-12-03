@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 	"fmt"
+	"os"
 	"sort"
 	"strconv"
 	"strings"
@@ -458,12 +459,112 @@ func (d *providerDialogDeps) ApplySetting(ctx context.Context, id, key, value st
 	if d.app == nil {
 		return fmt.Errorf("settings not loaded")
 	}
+	if key == "credentialsFile" && strings.TrimSpace(value) != "" {
+		if err := validateCredentialsFile(value); err != nil {
+			return err
+		}
+	}
 	if err := d.app.persistScope(settingScope(key, scope), func(s *config.Settings) error {
 		return provider.ApplyProviderSetting(s, id, key, value)
 	}); err != nil {
 		return err
 	}
 	return d.rebuildIfActive(ctx, id)
+}
+
+// validateCredentialsFile checks a service-account key file before its path is
+// saved, so a typo or the wrong JSON fails here instead of on the next turn.
+func validateCredentialsFile(value string) error {
+	path, err := provider.ExpandCredentialsPath(value)
+	if err != nil {
+		return err
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return fmt.Errorf("read credentials file: %w", err)
+	}
+	if _, err := credentials.ParseServiceAccountJSON(raw); err != nil {
+		return fmt.Errorf("credentials file %s: %w", path, err)
+	}
+	return nil
+}
+
+// SetServiceAccountKey stores a pasted Vertex AI service-account key in the OS
+// keychain. When no project is configured it saves the key's project globally,
+// which also makes Vertex AI show up in model pickers.
+func (d *providerDialogDeps) SetServiceAccountKey(ctx context.Context, id, raw string) (string, error) {
+	if d.app == nil {
+		return "", fmt.Errorf("settings not loaded")
+	}
+	if config.NormalizeProviderID(id) != string(config.BuiltInGeminiVertex) {
+		return "", fmt.Errorf("service account keys apply to Vertex AI only")
+	}
+	sa, err := credentials.SetVertexServiceAccountJSON(ctx, raw)
+	if err != nil {
+		return "", err
+	}
+	project := provider.InstanceSettingValues(d.settings(), id)["project"]
+	if project == "" {
+		if err := d.app.persistGlobal(func(s *config.Settings) error {
+			return provider.ApplyProviderSetting(s, id, "project", sa.ProjectID)
+		}); err != nil {
+			return "", fmt.Errorf("key saved, but setting project failed: %w", err)
+		}
+		project = sa.ProjectID
+	}
+	if err := d.rebuildIfActive(ctx, id); err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("Saved key for %s. Project: %s. Run Test connection to check access.", sa.ClientEmail, project), nil
+}
+
+// ClearServiceAccountKey removes the stored key so Vertex AI uses the key file
+// setting or Application Default Credentials.
+func (d *providerDialogDeps) ClearServiceAccountKey(ctx context.Context, id string) error {
+	if err := credentials.DeleteVertexServiceAccountJSON(ctx); err != nil {
+		return err
+	}
+	return d.rebuildIfActive(ctx, id)
+}
+
+// TestConnection checks the Vertex AI credentials, project access, IAM role,
+// and model availability without generating output.
+func (d *providerDialogDeps) TestConnection(ctx context.Context, id string) (string, error) {
+	endpoint, err := provider.ResolveEndpointForProvider(d.settings(), id)
+	if err != nil {
+		return "", err
+	}
+	if endpoint.Vertex == nil {
+		return "", fmt.Errorf("connection test is available for Vertex AI only")
+	}
+	res, err := provider.TestVertexConnection(ctx, endpoint.Vertex, endpoint.Model)
+	if err != nil {
+		return "", err
+	}
+	summary := res.Summary()
+	if res.Source == provider.VertexSourceFile {
+		if warn := looseKeyFileWarning(endpoint.Vertex.CredentialsFile); warn != "" {
+			summary += " " + warn
+		}
+	}
+	return summary, nil
+}
+
+// keyFilePermissionMask covers group and other permission bits.
+const keyFilePermissionMask = 0o077
+
+// looseKeyFileWarning flags a key file other local users can read. It warns
+// rather than refuses, because some setups (shared CI images) need it.
+func looseKeyFileWarning(path string) string {
+	path, err := provider.ExpandCredentialsPath(path)
+	if err != nil || path == "" {
+		return ""
+	}
+	info, err := os.Stat(path)
+	if err != nil || info.Mode().Perm()&keyFilePermissionMask == 0 {
+		return ""
+	}
+	return fmt.Sprintf("Warning: %s is readable by other users; run chmod 600 on it.", path)
 }
 
 func (d *providerDialogDeps) UpdateCustomDefinition(ctx context.Context, id, field, value string) error {

@@ -41,6 +41,33 @@ func (d *onboardingDeps) PrepareGemini(ctx context.Context, apiKey string) (stri
 	return geminiProviderID, nil
 }
 
+// PrepareVertex stores an optional service-account key, records the project
+// (explicit, else the key's), and makes Vertex AI the active provider. With no
+// key it relies on Application Default Credentials; model discovery then
+// reports any missing credential, project, or role.
+func (d *onboardingDeps) PrepareVertex(ctx context.Context, serviceAccountJSON, project string) (string, error) {
+	id := string(config.BuiltInGeminiVertex)
+	project = strings.TrimSpace(project)
+	if strings.TrimSpace(serviceAccountJSON) != "" {
+		sa, err := credentials.SetVertexServiceAccountJSON(ctx, serviceAccountJSON)
+		if err != nil {
+			return "", err
+		}
+		if project == "" {
+			project = sa.ProjectID
+		}
+	}
+	if project != "" {
+		if err := provider.ApplyProviderSetting(d.settings(), id, "project", project); err != nil {
+			return "", err
+		}
+	}
+	if err := provider.SaveActiveProvider(d.loader(), d.settings(), id); err != nil {
+		return "", err
+	}
+	return id, nil
+}
+
 func (d *onboardingDeps) PreparePreset(ctx context.Context, presetID, apiKey string) (string, error) {
 	apiKey = strings.TrimSpace(apiKey)
 	if apiKey == "" {
