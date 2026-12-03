@@ -92,6 +92,10 @@ export class WorkspaceController {
   private sidebarListEl!: HTMLElement;
   private topbarEl!: HTMLElement;
   private transcriptEl!: HTMLElement;
+  private loadingEl!: HTMLElement;
+  private loadingLabelEl!: HTMLElement;
+  /** Number of in-flight session opens; the overlay shows while > 0. */
+  private loadingCount = 0;
   private transcriptItemsEl!: HTMLElement;
   private interactionsEl!: HTMLElement;
   private attachmentsEl!: HTMLElement;
@@ -226,23 +230,52 @@ export class WorkspaceController {
       await this.pickAndOpenProject();
       return;
     }
+    const done = this.beginLoading("Starting new session…");
     try {
       const handle = await rpc.sessionNew({ root: targetRoot });
       await this.attachAndActivate(handle);
       await this.refreshLists();
     } catch (err) {
       this.showToast(`New session failed: ${formatError(err)}`, true);
+    } finally {
+      done();
     }
   }
 
   public async resumeAndActivate(root: string, ref: string): Promise<void> {
+    const done = this.beginLoading("Loading session…");
     try {
       const handle = await rpc.sessionResume({ root, ref });
       await this.attachAndActivate(handle);
       await this.refreshLists();
     } catch (err) {
       this.showToast(`Resume session failed: ${formatError(err)}`, true);
+    } finally {
+      done();
     }
+  }
+
+  /**
+   * Shows the loading overlay until the returned callback runs. Opening a
+   * session spins up an engine in the daemon and can take seconds, so the
+   * user needs feedback that the click registered. Counted so overlapping
+   * opens don't hide it early; the callback is idempotent.
+   */
+  private beginLoading(label: string): () => void {
+    this.loadingCount++;
+    this.loadingLabelEl.textContent = label;
+    this.loadingEl.classList.add("sag-loading-visible");
+    this.loadingEl.setAttribute("aria-hidden", "false");
+    let finished = false;
+    return () => {
+      if (finished) return;
+      finished = true;
+      this.loadingCount = Math.max(0, this.loadingCount - 1);
+      if (this.loadingCount === 0) {
+        this.loadingEl.classList.remove("sag-loading-visible");
+        this.loadingEl.setAttribute("aria-hidden", "true");
+      }
+    };
   }
 
   public async invokeSlashOp(op: string, args = ""): Promise<void> {
@@ -800,11 +833,27 @@ export class WorkspaceController {
       this.statusFooterEl,
     ]);
 
+    this.loadingLabelEl = el("span", { className: "sag-loading-label", text: "Loading…" });
+    this.loadingEl = el(
+      "div",
+      {
+        className: "sag-loading",
+        attrs: { role: "status", "aria-live": "polite", "aria-hidden": "true" },
+      },
+      [
+        el("div", { className: "sag-loading-card" }, [
+          el("span", { className: "sag-spinner", attrs: { "aria-hidden": "true" } }),
+          this.loadingLabelEl,
+        ]),
+      ],
+    );
+
     const workspace = el("div", { className: "sag-workspace" }, [
       this.topbarEl,
       this.toastBannerEl,
       this.transcriptEl,
       composerFooter,
+      this.loadingEl,
     ]);
 
     // Support drag-and-drop image attachments onto workspace.
