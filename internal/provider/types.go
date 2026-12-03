@@ -225,4 +225,8 @@ type StreamResponse struct {
 	// stop, a blocked prompt). It is empty for a normal finish, so a non-empty
 	// value always warrants telling the user; see FinishNotice.
 	FinishReason string
+	// RetryNotice carries a short user-facing status line emitted when a
+	// provider adapter retries a dropped or 5xx request before any output
+	// reached the stream. The runner surfaces it as StreamInfo and logs it.
+	RetryNotice string
 }

@@ -2,6 +2,7 @@ package provider
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"strings"
@@ -84,6 +85,7 @@ type GeminiGenerator struct {
 	timeout           time.Duration
 	providerID        string
 	firstTokenTimeout time.Duration
+	retryBackoffs     []time.Duration
 }
 
 // GeminiConfig holds runtime options for a GeminiGenerator.
@@ -152,126 +154,140 @@ func (g *GeminiGenerator) GenerateContentStream(
 
 	go func() {
 		defer close(ch)
-
-		streamCtx := ctx
-		if g.timeout > 0 {
-			var cancel context.CancelFunc
-			streamCtx, cancel = context.WithTimeout(ctx, g.timeout)
-			defer cancel()
-		}
-		// The genai SDK hides when response headers arrive, so only the
-		// first-output budget applies; it starts with the request.
-		guard := newStallGuard(streamCtx, g.providerID, 0, g.firstTokenTimeout)
-		defer guard.stop()
-		guard.headersReceived()
-		streamCtx = guard.ctx
-		// reportStall sends the stall error on the caller's context: streamCtx
-		// is already canceled, so sendOrDone on it would drop the message.
-		reportStall := func() bool {
-			if stall := guard.classify(nil); stall != nil {
-				sendOrDone(ctx, ch, StreamResponse{Error: stall})
-				return true
-			}
-			return false
-		}
-
-		stream := g.streamer.GenerateContentStream(streamCtx, model, contents, cfg)
-		var lastUsageMeta *genai.GenerateContentResponseUsageMetadata
-		var syntheticCallCounter int
-		var finishReason string
-		acc := newModelPartsAccumulator()
-		for resp, err := range stream {
-			if err != nil {
-				if reportStall() {
-					return
-				}
-				sendOrDone(streamCtx, ch, StreamResponse{Error: MapAPIError(err)})
+		err := runWithPreOutputRetry(ctx, g.providerID, ch, g.retryBackoffs, func() preOutputAttempt {
+			return g.streamOnce(ctx, model, contents, cfg, ch)
+		})
+		if err != nil {
+			var stall *StallError
+			if errors.As(err, &stall) {
+				sendOrDone(ctx, ch, StreamResponse{Error: err})
 				return
 			}
-			if resp == nil {
-				continue
-			}
-			if geminiHasModelOutput(resp) {
-				guard.firstOutput()
-			}
-
-			// Assign synthetic IDs to Gemini tool calls that lack them, so that
-			// the model parts and emitted ToolCalls have matching IDs. This allows
-			// the history to be safely passed to OpenAI/Mistral providers later.
-			if len(resp.Candidates) > 0 && resp.Candidates[0] != nil && resp.Candidates[0].Content != nil {
-				for _, p := range resp.Candidates[0].Content.Parts {
-					if p != nil && p.FunctionCall != nil && p.FunctionCall.ID == "" {
-						p.FunctionCall.ID = fmt.Sprintf("call_%s_%d", p.FunctionCall.Name, syntheticCallCounter)
-						syntheticCallCounter++
-					}
-				}
-			}
-
-			if resp.UsageMetadata != nil {
-				lastUsageMeta = resp.UsageMetadata
-			}
-			if reason := abnormalGeminiFinish(resp); reason != "" {
-				finishReason = reason
-			}
-
-			// Accumulate the full model turn (text + functionCall parts with
-			// their thoughtSignatures) so the runner can store it verbatim for
-			// Gemini 3 multi-step tool calling.
-			acc.add(resp)
-
-			// Emit reasoning deltas for thought parts and text deltas for answer
-			// parts separately, so the UI thinking box receives the right stream.
-			// We iterate parts directly instead of using resp.Text() because that
-			// helper silently skips thought parts.
-			if len(resp.Candidates) > 0 && resp.Candidates[0] != nil && resp.Candidates[0].Content != nil {
-				for _, p := range resp.Candidates[0].Content.Parts {
-					if p == nil {
-						continue
-					}
-					if p.Thought && p.Text != "" {
-						if !sendOrDone(streamCtx, ch, StreamResponse{ReasoningDelta: p.Text}) {
-							return
-						}
-					} else if !p.Thought && p.Text != "" {
-						if !sendOrDone(streamCtx, ch, StreamResponse{TextDelta: p.Text}) {
-							return
-						}
-					}
-				}
-			}
-			if calls := ToolCallsFromGenaiResponse(resp); len(calls) > 0 {
-				if !sendOrDone(streamCtx, ch, StreamResponse{ToolCalls: calls}) {
-					return
-				}
-			}
+			sendOrDone(ctx, ch, StreamResponse{Error: MapAPIError(err)})
 		}
-		if reportStall() {
-			return
-		}
-		// Emit provider-reported usage before Done (cost is not available from
-		// the Gemini API natively so CostKnown remains false). The complete
-		// model parts ride on the same chunk so the runner records the turn
-		// with its thought signatures intact.
-		final := StreamResponse{ModelParts: acc.parts(), FinishReason: finishReason}
-		if lastUsageMeta != nil {
-			final.Usage = &Usage{
-				InputTokens:       int(lastUsageMeta.PromptTokenCount),
-				OutputTokens:      int(lastUsageMeta.CandidatesTokenCount),
-				CachedTokens:      int(lastUsageMeta.CachedContentTokenCount),
-				CachedReported:    true,
-				ReasoningTokens:   int(lastUsageMeta.ThoughtsTokenCount),
-				ReasoningSeparate: true,
-			}
-		}
-		if final.Usage != nil || len(final.ModelParts) > 0 || final.FinishReason != "" {
-			if !sendOrDone(streamCtx, ch, final) {
-				return
-			}
-		}
-		sendOrDone(streamCtx, ch, StreamResponse{Done: true})
 	}()
 
 	return ch, nil
+}
+
+func (g *GeminiGenerator) streamOnce(
+	ctx context.Context,
+	model string,
+	contents []*genai.Content,
+	cfg *genai.GenerateContentConfig,
+	ch chan<- StreamResponse,
+) preOutputAttempt {
+	streamCtx := ctx
+	if g.timeout > 0 {
+		var cancel context.CancelFunc
+		streamCtx, cancel = context.WithTimeout(ctx, g.timeout)
+		defer cancel()
+	}
+	// The genai SDK hides when response headers arrive, so only the
+	// first-output budget applies; it starts with the request.
+	guard := newStallGuard(streamCtx, g.providerID, 0, g.firstTokenTimeout)
+	defer guard.stop()
+	guard.headersReceived()
+	streamCtx = guard.ctx
+
+	stream := g.streamer.GenerateContentStream(streamCtx, model, contents, cfg)
+	var lastUsageMeta *genai.GenerateContentResponseUsageMetadata
+	var syntheticCallCounter int
+	var finishReason string
+	emitted := false
+	acc := newModelPartsAccumulator()
+	for resp, err := range stream {
+		if err != nil {
+			if stall := guard.classify(nil); stall != nil {
+				return preOutputAttempt{emitted: emitted, err: stall}
+			}
+			return preOutputAttempt{emitted: emitted, err: err}
+		}
+		if resp == nil {
+			continue
+		}
+		if geminiHasModelOutput(resp) {
+			guard.firstOutput()
+		}
+
+		// Assign synthetic IDs to Gemini tool calls that lack them, so that
+		// the model parts and emitted ToolCalls have matching IDs. This allows
+		// the history to be safely passed to OpenAI/Mistral providers later.
+		if len(resp.Candidates) > 0 && resp.Candidates[0] != nil && resp.Candidates[0].Content != nil {
+			for _, p := range resp.Candidates[0].Content.Parts {
+				if p != nil && p.FunctionCall != nil && p.FunctionCall.ID == "" {
+					p.FunctionCall.ID = fmt.Sprintf("call_%s_%d", p.FunctionCall.Name, syntheticCallCounter)
+					syntheticCallCounter++
+				}
+			}
+		}
+
+		if resp.UsageMetadata != nil {
+			lastUsageMeta = resp.UsageMetadata
+		}
+		if reason := abnormalGeminiFinish(resp); reason != "" {
+			finishReason = reason
+		}
+
+		// Accumulate the full model turn (text + functionCall parts with
+		// their thoughtSignatures) so the runner can store it verbatim for
+		// Gemini 3 multi-step tool calling.
+		acc.add(resp)
+
+		// Emit reasoning deltas for thought parts and text deltas for answer
+		// parts separately, so the UI thinking box receives the right stream.
+		// We iterate parts directly instead of using resp.Text() because that
+		// helper silently skips thought parts.
+		if len(resp.Candidates) > 0 && resp.Candidates[0] != nil && resp.Candidates[0].Content != nil {
+			for _, p := range resp.Candidates[0].Content.Parts {
+				if p == nil {
+					continue
+				}
+				if p.Thought && p.Text != "" {
+					emitted = true
+					if !sendOrDone(streamCtx, ch, StreamResponse{ReasoningDelta: p.Text}) {
+						return preOutputAttempt{emitted: emitted}
+					}
+				} else if !p.Thought && p.Text != "" {
+					emitted = true
+					if !sendOrDone(streamCtx, ch, StreamResponse{TextDelta: p.Text}) {
+						return preOutputAttempt{emitted: emitted}
+					}
+				}
+			}
+		}
+		if calls := ToolCallsFromGenaiResponse(resp); len(calls) > 0 {
+			emitted = true
+			if !sendOrDone(streamCtx, ch, StreamResponse{ToolCalls: calls}) {
+				return preOutputAttempt{emitted: emitted}
+			}
+		}
+	}
+	if stall := guard.classify(nil); stall != nil {
+		return preOutputAttempt{emitted: emitted, err: stall}
+	}
+	// Emit provider-reported usage before Done (cost is not available from
+	// the Gemini API natively so CostKnown remains false). The complete
+	// model parts ride on the same chunk so the runner records the turn
+	// with its thought signatures intact.
+	final := StreamResponse{ModelParts: acc.parts(), FinishReason: finishReason}
+	if lastUsageMeta != nil {
+		final.Usage = &Usage{
+			InputTokens:       int(lastUsageMeta.PromptTokenCount),
+			OutputTokens:      int(lastUsageMeta.CandidatesTokenCount),
+			CachedTokens:      int(lastUsageMeta.CachedContentTokenCount),
+			CachedReported:    true,
+			ReasoningTokens:   int(lastUsageMeta.ThoughtsTokenCount),
+			ReasoningSeparate: true,
+		}
+	}
+	if final.Usage != nil || len(final.ModelParts) > 0 || final.FinishReason != "" {
+		if !sendOrDone(streamCtx, ch, final) {
+			return preOutputAttempt{emitted: emitted}
+		}
+	}
+	sendOrDone(streamCtx, ch, StreamResponse{Done: true})
+	return preOutputAttempt{emitted: emitted}
 }
 
 // geminiHasModelOutput reports whether a stream chunk carries text, reasoning,

@@ -2862,6 +2862,14 @@ func (r *Runner) consumeStream(
 				}
 				return fail(resp.Error)
 			}
+			if resp.RetryNotice != "" {
+				if r.sessionRecorder != nil {
+					r.sessionRecorder.RecordEvent("provider_retry", map[string]any{
+						"message": resp.RetryNotice,
+					})
+				}
+				r.verboseLog.LogInfo(resp.RetryNotice)
+			}
 			if streamChunkHasContent(resp) {
 				now := time.Now()
 				if res.FirstChunkAt.IsZero() {

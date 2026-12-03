@@ -15,10 +15,7 @@ import (
 )
 
 const (
-	maxAnthropicPreStreamRetries = 2
-	anthropicRetryBackoffFirst   = 500 * time.Millisecond
-	anthropicRetryBackoffSecond  = time.Second
-	anthropicMaxRetryAfter       = 10 * time.Second
+	anthropicMaxRetryAfter = 10 * time.Second
 )
 
 // AnthropicGenerator streams content from the native Anthropic Messages API.
@@ -37,6 +34,7 @@ type AnthropicGenerator struct {
 	providerID           string
 	connectTimeout       time.Duration
 	firstTokenTimeout    time.Duration
+	retryBackoffs        []time.Duration
 }
 
 // AnthropicConfig holds runtime options for an AnthropicGenerator.
@@ -161,46 +159,28 @@ func (g *AnthropicGenerator) buildRequestPlan(req *GenerateRequest, model string
 
 func (g *AnthropicGenerator) streamWithRetry(ctx context.Context, plan AnthropicRequestPlan, body []byte, ch chan<- StreamResponse) error {
 	fallbackUsed := false
-	for attempt := 0; ; attempt++ {
+	return runWithPreOutputRetry(ctx, g.providerID, ch, g.retryBackoffs, func() preOutputAttempt {
 		beta := ""
 		if plan.IncludeBindingBeta {
 			beta = AnthropicThinkingBindingBeta
 		}
-		retryAfter, retryable, thinkingErrBody, err := g.streamOnce(ctx, body, beta, ch)
-		if err == nil {
-			return nil
-		}
+		res, thinkingErrBody := g.streamOnce(ctx, body, beta, ch)
 		if thinkingErrBody != "" && !fallbackUsed {
 			if nextPlan, changed := stripAnthropicThinkingForFallback(plan, thinkingErrBody); changed {
-				nextBody, mErr := json.Marshal(nextPlan.Body)
-				if mErr == nil {
+				if nextBody, mErr := json.Marshal(nextPlan.Body); mErr == nil {
 					plan = nextPlan
 					body = nextBody
 					fallbackUsed = true
-					attempt-- // fallback doesn't consume a 429/529 backoff slot
-					continue
+					nextBeta := ""
+					if plan.IncludeBindingBeta {
+						nextBeta = AnthropicThinkingBindingBeta
+					}
+					res, _ = g.streamOnce(ctx, body, nextBeta, ch)
 				}
 			}
 		}
-		if !retryable || attempt >= maxAnthropicPreStreamRetries {
-			return err
-		}
-		wait := retryAfter
-		if wait <= 0 {
-			if attempt == 0 {
-				wait = anthropicRetryBackoffFirst
-			} else {
-				wait = anthropicRetryBackoffSecond
-			}
-		}
-		timer := time.NewTimer(wait)
-		select {
-		case <-ctx.Done():
-			timer.Stop()
-			return ctx.Err()
-		case <-timer.C:
-		}
-	}
+		return res
+	})
 }
 
 func (g *AnthropicGenerator) streamOnce(
@@ -208,7 +188,7 @@ func (g *AnthropicGenerator) streamOnce(
 	body []byte,
 	betaHeader string,
 	ch chan<- StreamResponse,
-) (retryAfter time.Duration, retryable bool, thinkingErrBody string, err error) {
+) (res preOutputAttempt, thinkingErrBody string) {
 	streamCtx := ctx
 	if g.timeout > 0 {
 		var cancel context.CancelFunc
@@ -217,13 +197,13 @@ func (g *AnthropicGenerator) streamOnce(
 	}
 	guard := newStallGuard(streamCtx, g.providerID, g.connectTimeout, g.firstTokenTimeout)
 	defer guard.stop()
-	defer func() { err = guard.classify(err) }()
+	defer func() { res.err = guard.classify(res.err) }()
 	streamCtx = guard.ctx
 
 	guard.armConnect()
 	resp, err := postAnthropicSSE(streamCtx, g.client, g.url, g.bearer, g.workspaceID, betaHeader, body)
 	if err != nil {
-		return 0, false, "", err
+		return preOutputAttempt{err: err}, ""
 	}
 	defer func() { _ = resp.Body.Close() }()
 	guard.headersReceived()
@@ -232,25 +212,29 @@ func (g *AnthropicGenerator) streamOnce(
 		preview := readBodyPreview(resp.Body, 2048)
 		mapped := mapHTTPError(resp.StatusCode, preview)
 		if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == 529 {
-			return parseRetryAfterHeader(resp.Header.Get("Retry-After")), true, "", mapped
+			return preOutputAttempt{
+				retryable:  true,
+				retryAfter: parseRetryAfterHeader(resp.Header.Get("Retry-After")),
+				err:        mapped,
+			}, ""
 		}
 		if isAnthropicThinkingBindingError(resp.StatusCode, preview) {
-			return 0, false, preview, mapped
+			return preOutputAttempt{err: mapped}, preview
 		}
-		return 0, false, "", mapped
+		return preOutputAttempt{err: mapped}, ""
 	}
 
 	contentType := resp.Header.Get("Content-Type")
 	if !isSSEContentType(contentType) {
 		preview := readBodyPreview(resp.Body, 2048)
-		return 0, false, "", fmt.Errorf("provider at %s returned unexpected Content-Type %q (expected text/event-stream). Body preview: %s",
-			g.url, contentType, preview)
+		return preOutputAttempt{err: fmt.Errorf("provider at %s returned unexpected Content-Type %q (expected text/event-stream). Body preview: %s",
+			g.url, contentType, preview)}, ""
 	}
 
 	state := NewAnthropicSseMapperState()
 	emittedVisible := false
 	err = scanAnthropicSSE(resp.Body, state, guard.firstOutput, func(chunk StreamResponse) bool {
-		if chunk.TextDelta != "" || chunk.ReasoningDelta != "" || len(chunk.ToolCalls) > 0 {
+		if chunkEmitsVisibleOutput(chunk) {
 			emittedVisible = true
 		}
 		return sendOrDone(streamCtx, ch, chunk)
@@ -259,9 +243,14 @@ func (g *AnthropicGenerator) streamOnce(
 		// An SSE overloaded_error before any visible output is equivalent to a
 		// pre-stream HTTP 529 and is safe to retry cleanly without duplicating
 		// deltas to the consumer.
-		return parseRetryAfterHeader(resp.Header.Get("Retry-After")), true, "", err
+		return preOutputAttempt{
+			emitted:    false,
+			retryable:  true,
+			retryAfter: parseRetryAfterHeader(resp.Header.Get("Retry-After")),
+			err:        err,
+		}, ""
 	}
-	return 0, false, "", err
+	return preOutputAttempt{emitted: emittedVisible, err: err}, ""
 }
 
 func postAnthropicSSE(

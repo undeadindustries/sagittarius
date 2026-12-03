@@ -30,6 +30,7 @@ type OpenAIChatGenerator struct {
 	providerID        string
 	connectTimeout    time.Duration
 	firstTokenTimeout time.Duration
+	retryBackoffs     []time.Duration
 }
 
 // OpenAIChatConfig holds runtime options for an OpenAIChatGenerator.
@@ -127,7 +128,10 @@ func (g *OpenAIChatGenerator) GenerateContentStream(
 	ch := make(chan StreamResponse)
 	go func() {
 		defer close(ch)
-		if err := g.streamOnce(ctx, body, requireArgs, ch); err != nil {
+		err := runWithPreOutputRetry(ctx, g.providerID, ch, g.retryBackoffs, func() preOutputAttempt {
+			return g.streamOnce(ctx, body, requireArgs, ch)
+		})
+		if err != nil {
 			ch <- StreamResponse{Error: err}
 		}
 	}()
@@ -139,7 +143,7 @@ func (g *OpenAIChatGenerator) streamOnce(
 	body []byte,
 	requireArgs map[string]bool,
 	ch chan<- StreamResponse,
-) (err error) {
+) (res preOutputAttempt) {
 	streamCtx := ctx
 	if g.timeout > 0 {
 		var cancel context.CancelFunc
@@ -148,42 +152,46 @@ func (g *OpenAIChatGenerator) streamOnce(
 	}
 	guard := newStallGuard(streamCtx, g.providerID, g.connectTimeout, g.firstTokenTimeout)
 	defer guard.stop()
-	defer func() { err = guard.classify(err) }()
+	defer func() { res.err = guard.classify(res.err) }()
 	streamCtx = guard.ctx
 
 	guard.armConnect()
 	resp, err := postSSE(streamCtx, g.client, g.url, g.bearer, body)
 	if err != nil {
-		return err
+		return preOutputAttempt{err: err}
 	}
 	defer func() { _ = resp.Body.Close() }()
 	guard.headersReceived()
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return mapHTTPError(resp.StatusCode, readBodyPreview(resp.Body, 2048))
+		return preOutputAttempt{err: mapHTTPError(resp.StatusCode, readBodyPreview(resp.Body, 2048))}
 	}
 
 	contentType := resp.Header.Get("Content-Type")
 	if !isSSEContentType(contentType) {
 		preview := readBodyPreview(resp.Body, 2048)
-		return fmt.Errorf("provider at %s returned unexpected Content-Type %q (expected text/event-stream). Body preview: %s",
-			g.url, contentType, preview)
+		return preOutputAttempt{err: fmt.Errorf("provider at %s returned unexpected Content-Type %q (expected text/event-stream). Body preview: %s",
+			g.url, contentType, preview)}
 	}
 
+	emitted := false
 	parse := sseParseConfig{parseMode: g.toolCallParsing, requireArgs: requireArgs, onOutput: guard.firstOutput}
 	needsRetry, parseErr := parseSSEStreamObserved(resp.Body, parse, func(chunk StreamResponse) bool {
+		if chunkEmitsVisibleOutput(chunk) {
+			emitted = true
+		}
 		return sendOrDone(streamCtx, ch, chunk)
 	})
 	if parseErr != nil {
-		return parseErr
+		return preOutputAttempt{emitted: emitted, err: parseErr}
 	}
 	if needsRetry {
 		// A non-streaming reply sends headers only after the whole generation,
 		// so neither stall budget applies to it.
 		guard.firstOutput()
-		return g.retryNonStreaming(streamCtx, body, ch)
+		return preOutputAttempt{emitted: emitted, err: g.retryNonStreaming(streamCtx, body, ch)}
 	}
-	return nil
+	return preOutputAttempt{emitted: emitted}
 }
 
 func (g *OpenAIChatGenerator) retryNonStreaming(ctx context.Context, streamBody []byte, ch chan<- StreamResponse) error {

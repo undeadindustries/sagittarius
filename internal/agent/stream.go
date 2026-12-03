@@ -12,6 +12,12 @@ func MapStreamResponse(resp provider.StreamResponse) []ui.StreamEvent {
 	}
 
 	var events []ui.StreamEvent
+	if resp.RetryNotice != "" {
+		events = append(events, ui.StreamEvent{
+			Type: ui.StreamInfo,
+			Text: resp.RetryNotice,
+		})
+	}
 	if resp.ReasoningDelta != "" {
 		events = append(events, ui.StreamEvent{
 			Type: ui.StreamReasoningDelta,

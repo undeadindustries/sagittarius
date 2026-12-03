@@ -27,6 +27,21 @@ var ErrProviderOverloaded = errors.New("provider overloaded")
 // ErrPayloadTooLarge indicates the provider rejected the request with HTTP 413.
 var ErrPayloadTooLarge = errors.New("request payload too large")
 
+// httpStatusError preserves the numeric HTTP status code from non-2xx
+// responses that do not map to a sentinel error, so retry logic can distinguish
+// transient 5xx responses from permanent 4xx rejections without parsing strings.
+type httpStatusError struct {
+	Status  int
+	Message string
+}
+
+func (e *httpStatusError) Error() string {
+	if e.Message != "" {
+		return fmt.Sprintf("provider request failed (HTTP %d): %s", e.Status, e.Message)
+	}
+	return fmt.Sprintf("provider request failed: HTTP %d", e.Status)
+}
+
 // IsContextOverflow reports whether err indicates the request exceeded the
 // provider's context window.
 func IsContextOverflow(err error) bool {
@@ -168,10 +183,7 @@ func mapHTTPError(status int, body string) error {
 	if isOverflowMessage(lower) {
 		return fmt.Errorf("%w: %s", ErrContextOverflow, msg)
 	}
-	if msg != "" {
-		return fmt.Errorf("provider request failed (HTTP %d): %s", status, msg)
-	}
-	return fmt.Errorf("provider request failed: HTTP %d", status)
+	return &httpStatusError{Status: status, Message: msg}
 }
 
 func mapHTTPTransportError(err error) error {

@@ -48,6 +48,7 @@ type OpenAIResponsesGenerator struct {
 	providerID        string
 	connectTimeout    time.Duration
 	firstTokenTimeout time.Duration
+	retryBackoffs     []time.Duration
 }
 
 // OpenAIResponsesConfig holds runtime options for an OpenAIResponsesGenerator.
@@ -125,8 +126,23 @@ func (g *OpenAIResponsesGenerator) GenerateContentStream(
 	ch := make(chan StreamResponse)
 	go func() {
 		defer close(ch)
-		err := g.streamOnce(ctx, body, ch)
-		if err = g.retryWithoutSummary(ctx, req, model, err, ch); err != nil {
+		summaryFallbackUsed := false
+		err := runWithPreOutputRetry(ctx, g.providerID, ch, g.retryBackoffs, func() preOutputAttempt {
+			res := g.streamOnce(ctx, body, ch)
+			if !summaryFallbackUsed {
+				var rejected *reasoningSummaryRejectedError
+				if errors.As(res.err, &rejected) {
+					g.summaryUnsupported.Store(true)
+					summaryFallbackUsed = true
+					if nextBody, buildErr := g.buildRequestBody(req, model, true); buildErr == nil {
+						body = nextBody
+						res = g.streamOnce(ctx, body, ch)
+					}
+				}
+			}
+			return res
+		})
+		if err != nil {
 			if g.useResponseChaining {
 				g.setLastResponseID("")
 			}
@@ -134,32 +150,6 @@ func (g *OpenAIResponsesGenerator) GenerateContentStream(
 		}
 	}()
 	return ch, nil
-}
-
-// retryWithoutSummary reissues a request that the endpoint rejected solely for
-// carrying reasoning.summary, returning the outcome of that second attempt. Any
-// other error passes through untouched.
-//
-// This is safe to retry because the rejection is an HTTP status read before the
-// SSE body, so no chunk has reached the consumer and nothing is duplicated. Only
-// one retry is possible: the rebuilt body omits the field that was rejected.
-func (g *OpenAIResponsesGenerator) retryWithoutSummary(
-	ctx context.Context,
-	req *GenerateRequest,
-	model string,
-	err error,
-	ch chan<- StreamResponse,
-) error {
-	var rejected *reasoningSummaryRejectedError
-	if !errors.As(err, &rejected) {
-		return err
-	}
-	g.summaryUnsupported.Store(true)
-	body, buildErr := g.buildRequestBody(req, model, true)
-	if buildErr != nil {
-		return err // report the server's rejection, not a secondary encode failure
-	}
-	return g.streamOnce(ctx, body, ch)
 }
 
 // setLastResponseID stores the trailing Responses API response id for chaining.
@@ -185,7 +175,7 @@ func (g *OpenAIResponsesGenerator) lastID() string {
 	return g.lastResponseID
 }
 
-func (g *OpenAIResponsesGenerator) streamOnce(ctx context.Context, body []byte, ch chan<- StreamResponse) (err error) {
+func (g *OpenAIResponsesGenerator) streamOnce(ctx context.Context, body []byte, ch chan<- StreamResponse) (res preOutputAttempt) {
 	streamCtx := ctx
 	if g.timeout > 0 {
 		var cancel context.CancelFunc
@@ -194,13 +184,13 @@ func (g *OpenAIResponsesGenerator) streamOnce(ctx context.Context, body []byte, 
 	}
 	guard := newStallGuard(streamCtx, g.providerID, g.connectTimeout, g.firstTokenTimeout)
 	defer guard.stop()
-	defer func() { err = guard.classify(err) }()
+	defer func() { res.err = guard.classify(res.err) }()
 	streamCtx = guard.ctx
 
 	guard.armConnect()
 	resp, err := postSSE(streamCtx, g.client, g.url, g.bearer, body)
 	if err != nil {
-		return err
+		return preOutputAttempt{err: err}
 	}
 	defer func() { _ = resp.Body.Close() }()
 	guard.headersReceived()
@@ -209,29 +199,33 @@ func (g *OpenAIResponsesGenerator) streamOnce(ctx context.Context, body []byte, 
 		preview := readBodyPreview(resp.Body, 2048)
 		mapped := mapHTTPError(resp.StatusCode, preview)
 		if g.rejectedSummary(resp.StatusCode, preview) {
-			return &reasoningSummaryRejectedError{err: mapped}
+			return preOutputAttempt{err: &reasoningSummaryRejectedError{err: mapped}}
 		}
-		return mapped
+		return preOutputAttempt{err: mapped}
 	}
 
 	contentType := resp.Header.Get("Content-Type")
 	if !isSSEContentType(contentType) {
 		preview := readBodyPreview(resp.Body, 2048)
-		return fmt.Errorf("provider at %s returned unexpected Content-Type %q (expected text/event-stream). Body preview: %s",
-			g.url, contentType, preview)
+		return preOutputAttempt{err: fmt.Errorf("provider at %s returned unexpected Content-Type %q (expected text/event-stream). Body preview: %s",
+			g.url, contentType, preview)}
 	}
 
+	emitted := false
 	state := NewResponsesSseMapperState()
 	err = scanResponsesSSE(resp.Body, state, guard.firstOutput, func(chunk StreamResponse) bool {
+		if chunkEmitsVisibleOutput(chunk) {
+			emitted = true
+		}
 		return sendOrDone(streamCtx, ch, chunk)
 	})
 	if err != nil {
-		return err
+		return preOutputAttempt{emitted: emitted, err: err}
 	}
 	if state.Completed && state.ResponseID != "" && g.useResponseChaining {
 		g.setLastResponseID(state.ResponseID)
 	}
-	return nil
+	return preOutputAttempt{emitted: emitted}
 }
 
 // reasoningSummaryRejectedError marks a pre-stream client error the server
