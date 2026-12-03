@@ -7,7 +7,6 @@ import (
 	"os"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 )
 
@@ -121,7 +120,7 @@ func (m *Manager) reapOnce() {
 		if !ok || p.Status != StatusRunning {
 			continue
 		}
-		if syscall.Kill(pid, 0) != nil {
+		if !processAlive(pid) {
 			p.markExited()
 			if p.LogPath != "" {
 				m.exitedWithLog = append(m.exitedWithLog, pid)
@@ -256,10 +255,7 @@ func (m *Manager) Kill(pid int) error {
 	if status != StatusRunning {
 		return nil
 	}
-	if pgid > 0 {
-		return syscall.Kill(-pgid, syscall.SIGKILL)
-	}
-	return syscall.Kill(pid, syscall.SIGKILL)
+	return killProcess(pid, pgid)
 }
 
 // Output reads the tail (last tailBytes) of the log file for the given process.

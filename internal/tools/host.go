@@ -12,7 +12,6 @@ import (
 	"runtime"
 	"slices"
 	"strings"
-	"syscall"
 
 	"github.com/creack/pty"
 )
@@ -299,7 +298,7 @@ func (p *localPTYProcess) KillGroup() error {
 	if pid <= 0 {
 		return nil
 	}
-	return syscall.Kill(-pid, syscall.SIGKILL)
+	return killProcessGroup(pid)
 }
 
 func lookupEnvSlice(env []string, key string) (string, bool) {
