@@ -113,7 +113,7 @@ func NewCatalog(cfg CatalogConfig) (*Catalog, error) {
 		// registry skips google_web_search when the client is nil and web_fetch
 		// falls back to its key-free Go HTTP path. Log at debug so the reason is
 		// still recoverable when a user asks why search is absent.
-		client, err := provider.NewGeminiUtilityClient(context.Background(),
+		client, err := provider.NewWebUtilityClient(context.Background(), cfg.Settings,
 			config.WebUtilityModel(cfg.Settings, nil))
 		if err != nil {
 			slog.Debug("web tools: gemini utility client unavailable", "error", err)

@@ -18,7 +18,11 @@ import (
 	"google.golang.org/genai"
 
 	"github.com/undeadindustries/sagittarius/internal/config"
+	creds "github.com/undeadindustries/sagittarius/internal/credentials"
 )
+
+// credentialsMissing stands in for a Gemini API key that is not configured.
+var credentialsMissing = creds.ErrAPIKeyMissing
 
 func testServiceAccountJSON(t *testing.T, project, email string) []byte {
 	t.Helper()
@@ -283,6 +287,29 @@ func TestVertexEndpointResolution(t *testing.T) {
 	gemini, err := ResolveEndpointForProvider(s, "gemini")
 	if err != nil || gemini.Vertex != nil {
 		t.Fatalf("gemini-apikey endpoint must not carry Vertex settings: %+v, %v", gemini, err)
+	}
+}
+
+func TestWebUtilityClientFallsBackToVertex(t *testing.T) {
+	stubVertexSources(t, testServiceAccountJSON(t, "key-project", "sa@key-project.iam.gserviceaccount.com"), nil)
+	prevKey := resolveAPIKey
+	resolveAPIKey = func(context.Context, string) (string, error) { return "", credentialsMissing }
+	t.Cleanup(func() { resolveAPIKey = prevKey })
+
+	noVertex := &config.Settings{Providers: &config.ProvidersSettings{}}
+	if _, err := NewWebUtilityClient(context.Background(), noVertex, ""); !errors.Is(err, ErrGeminiRequired) {
+		t.Fatalf("no Gemini key and no Vertex block: err = %v, want ErrGeminiRequired", err)
+	}
+
+	withVertex := &config.Settings{Providers: &config.ProvidersSettings{Extra: map[string]json.RawMessage{
+		string(config.BuiltInGeminiVertex): json.RawMessage(`{"project":"team-gemini-enterprise"}`),
+	}}}
+	client, err := NewWebUtilityClient(context.Background(), withVertex, "")
+	if err != nil {
+		t.Fatalf("Vertex fallback: %v", err)
+	}
+	if client == nil || client.model != defaultUtilityModel {
+		t.Fatalf("client = %+v, want default utility model", client)
 	}
 }
 

@@ -11,6 +11,10 @@ import (
 	"github.com/undeadindustries/sagittarius/internal/credentials"
 )
 
+// defaultUtilityModel is the web-tool model when the caller names none: cheap,
+// fast, and available on both the Gemini API and Vertex AI.
+const defaultUtilityModel = "gemini-2.5-flash"
+
 // ErrGeminiRequired is returned when a Gemini-native web tool is invoked but no
 // Gemini API key is configured.
 var ErrGeminiRequired = errors.New("a Gemini API key is required to use this capability")
@@ -41,7 +45,7 @@ func NewGeminiUtilityClient(ctx context.Context, model string) (*GeminiUtilityCl
 	}
 
 	if model == "" {
-		model = "gemini-2.5-flash" // safe default, can be overridden by caller
+		model = defaultUtilityModel
 	}
 
 	client, err := genai.NewClient(ctx, &genai.ClientConfig{
@@ -56,6 +60,37 @@ func NewGeminiUtilityClient(ctx context.Context, model string) (*GeminiUtilityCl
 		client: client,
 		model:  model,
 	}, nil
+}
+
+// NewWebUtilityClient builds the client for the web tools. A Gemini API key
+// wins when configured; otherwise a configured Vertex AI provider is used, so
+// a Google Cloud-only setup still gets google_web_search and model-assisted
+// web_fetch. It returns ErrGeminiRequired when neither is available.
+func NewWebUtilityClient(ctx context.Context, settings *config.Settings, model string) (*GeminiUtilityClient, error) {
+	client, err := NewGeminiUtilityClient(ctx, model)
+	if !errors.Is(err, ErrGeminiRequired) {
+		return client, err
+	}
+	vertexID := string(config.BuiltInGeminiVertex)
+	if settings.ProviderInstance(vertexID) == nil {
+		return nil, err
+	}
+	endpoint, epErr := ResolveEndpointForProvider(settings, vertexID)
+	if epErr != nil {
+		return nil, fmt.Errorf("%w (Vertex AI fallback: %v)", ErrGeminiRequired, epErr)
+	}
+	conn, cErr := ResolveVertexConnection(ctx, endpoint.Vertex)
+	if cErr != nil {
+		return nil, fmt.Errorf("%w (Vertex AI fallback: %v)", ErrGeminiRequired, cErr)
+	}
+	gc, cErr := conn.NewClient(ctx)
+	if cErr != nil {
+		return nil, fmt.Errorf("%w (Vertex AI fallback: %v)", ErrGeminiRequired, cErr)
+	}
+	if model == "" {
+		model = defaultUtilityModel
+	}
+	return &GeminiUtilityClient{client: gc, model: model}, nil
 }
 
 func (c *GeminiUtilityClient) generateContent(ctx context.Context, model string, contents []*genai.Content, cfg *genai.GenerateContentConfig) (*genai.GenerateContentResponse, error) {
