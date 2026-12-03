@@ -585,3 +585,122 @@ dialog.sag-dialog::backdrop {
   overflow-y: auto;
   padding: 1rem 1.25rem;
 }
+
+/* ── TUI palette (mirrors internal/ui/theme Default) ─────────────────────── */
+:root {
+  --sag-purple: #9b7ede;
+  --sag-purple-light: #d7afff;
+  --sag-purple-deep: #6c5ce7;
+  --sag-purple-dim: #5f5290;
+  --sag-blue: #87afff;
+  --sag-teal: #5fd7af;
+  --sag-green: #5fd787;
+  --sag-yellow: #ffd75f;
+  --sag-red: #ff5f87;
+  --sag-title-gradient: linear-gradient(90deg, #4796e4, #847ace, #c3677f);
+  --sag-accent: var(--sag-purple);
+  --sag-bg-sidebar: #13121a;
+  --sag-bg-main: #0e0d14;
+  --sag-bg-surface: #18161f;
+  --sag-bg-elevated: #211e2b;
+  --sag-border: #2c2838;
+}
+
+[data-sag-theme="greyscale"] {
+  --sag-purple: #d4d4d4;
+  --sag-purple-light: #e5e5e5;
+  --sag-purple-deep: #555555;
+  --sag-purple-dim: #444444;
+  --sag-blue: #d4d4d4;
+  --sag-teal: #d4d4d4;
+  --sag-green: #d4d4d4;
+  --sag-yellow: #d4d4d4;
+  --sag-red: #d4d4d4;
+  --sag-title-gradient: linear-gradient(90deg, #d4d4d4, #d4d4d4);
+  --sag-bg-sidebar: #161616;
+  --sag-bg-main: #101010;
+  --sag-bg-surface: #1c1c1c;
+  --sag-bg-elevated: #242424;
+  --sag-border: #333333;
+  --sag-accent: #d4d4d4;
+}
+
+.sag-gradient-text,
+.sag-metrics-strip,
+.sag-trigger-model > span:first-child {
+  background: var(--sag-title-gradient);
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+}
+
+.sag-metrics-strip { font-weight: 500; }
+
+/* Per-mode pills: soft tinted gradient fill + matching glow */
+.sag-mode-pill[data-mode="agent"] { --mode-c: var(--sag-purple); }
+.sag-mode-pill[data-mode="plan"]  { --mode-c: var(--sag-blue); }
+.sag-mode-pill[data-mode="ask"]   { --mode-c: var(--sag-teal); }
+.sag-mode-pill[data-mode="debug"] { --mode-c: var(--sag-yellow); }
+
+.sag-mode-pill:hover { color: var(--mode-c, var(--bs-body-color)); }
+
+.sag-mode-pill[aria-pressed="true"] {
+  color: var(--mode-c);
+  background: linear-gradient(
+    135deg,
+    color-mix(in srgb, var(--mode-c) 30%, transparent),
+    color-mix(in srgb, var(--mode-c) 10%, transparent)
+  );
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--mode-c) 45%, transparent),
+    0 0 10px color-mix(in srgb, var(--mode-c) 18%, transparent);
+  font-weight: 600;
+}
+
+.sag-trigger-model { font-weight: 600; }
+.sag-trigger-prompt > span:first-child { color: var(--sag-purple-light); }
+
+.sag-quiet-trigger:hover,
+.sag-quiet-trigger[aria-expanded="true"] {
+  background: linear-gradient(135deg, rgba(155, 126, 222, 0.14), rgba(71, 150, 228, 0.06));
+  border-color: var(--sag-purple-dim);
+}
+
+.sag-mode-pills { border-color: var(--sag-border); }
+
+.sag-composer-bar {
+  border-top: 1px solid transparent;
+  border-image: var(--sag-title-gradient) 1;
+  border-image-slice: 1 0 0 0;
+  padding-top: 0.45rem;
+}
+
+.sag-popover-menu,
+.sag-popover-submenu {
+  background: linear-gradient(160deg, #1d1a28, #15131c);
+  border-color: var(--sag-purple-dim);
+}
+.sag-popover-row:hover,
+.sag-popover-row:focus-visible,
+.sag-popover-row.sag-popover-row-open {
+  background: linear-gradient(90deg, rgba(155, 126, 222, 0.22), rgba(155, 126, 222, 0.06));
+}
+.sag-popover-check { color: var(--sag-purple-light); }
+
+.sag-yolo-pill[aria-pressed="true"] {
+  color: var(--sag-red);
+  background: linear-gradient(135deg, rgba(255, 95, 135, 0.25), rgba(255, 95, 135, 0.08));
+  border-color: rgba(255, 95, 135, 0.5);
+}
+
+.sag-project-chevron { font-size: 0.9rem; color: var(--sag-purple); }
+.sag-project-count { color: var(--sag-purple-dim); }
+
+.sag-session-btn[aria-current="true"],
+.sag-session-btn.active {
+  background: linear-gradient(90deg, rgba(108, 92, 231, 0.32), rgba(108, 92, 231, 0.05));
+  box-shadow: inset 2px 0 0 var(--sag-purple);
+}
+
+.sag-msg-user {
+  border-left: 2px solid var(--sag-purple);
+}

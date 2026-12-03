@@ -1610,7 +1610,7 @@ export class WorkspaceController {
               this.closePopover();
               void this.invokeSlashOp("mode", m);
             },
-            { "aria-pressed": active ? "true" : "false" },
+            { "aria-pressed": active ? "true" : "false", "data-mode": m },
           ),
         );
       }
@@ -1722,7 +1722,7 @@ export class WorkspaceController {
     const trigger = el(
       "button",
       {
-        className: "sag-quiet-trigger",
+        className: "sag-quiet-trigger sag-trigger-model",
         title: fullTitle
           ? `Model: ${fullTitle}${effortLabel ? ` (${effortLabel})` : ""} — click to switch model or reasoning effort`
           : "Select model and reasoning effort",
@@ -1982,7 +1982,7 @@ export class WorkspaceController {
     const trigger = el(
       "button",
       {
-        className: "sag-quiet-trigger",
+        className: "sag-quiet-trigger sag-trigger-prompt",
         title: `System Prompt: ${desc.label}${desc.variant === "lite" ? " (Lite)" : desc.variant === "custom" ? " (Custom)" : " (Normal)"}`,
         attrs: {
           type: "button",
