@@ -20,6 +20,7 @@ import (
 
 	"github.com/undeadindustries/sagittarius/pkg/client"
 	"github.com/undeadindustries/sagittarius/pkg/protocol"
+	"github.com/undeadindustries/sagittarius/pkg/protocol/jsonrpc"
 )
 
 // Event names emitted from Go to the WebView frontend.
@@ -584,8 +585,11 @@ func (s *Service) PickPromptImages() ([]protocol.ContentBlock, error) {
 		return nil, errors.New("host UI not initialized")
 	}
 	paths, err := host.PickImageFiles()
-	if err != nil || len(paths) == 0 {
-		return nil, nil
+	if err != nil {
+		return nil, fmt.Errorf("pick images: %w", err)
+	}
+	if len(paths) == 0 {
+		return nil, nil // the user cancelled the chooser
 	}
 	return ReadImageBlocks(paths)
 }
@@ -741,13 +745,20 @@ func (s *Service) SessionDetach(ctx context.Context, sessionID string) error {
 	return cli.SessionDetach(ctx, sessionID)
 }
 
+// SessionClose closes sessionID on the daemon. Pending approvals are cleared
+// only once the session is known to be gone (success or unknown session): a
+// transport failure leaves the session and its prompts alive, so the tray
+// badge and notifications must keep pointing at them.
 func (s *Service) SessionClose(ctx context.Context, sessionID string) error {
 	cli, _, err := s.ensureClient(ctx)
 	if err != nil {
 		return err
 	}
-	s.clearSessionApprovals(sessionID)
-	return cli.SessionClose(ctx, sessionID)
+	err = cli.SessionClose(ctx, sessionID)
+	if err == nil || hasRPCCode(err, protocol.ErrCodeUnknownSession) {
+		s.clearSessionApprovals(sessionID)
+	}
+	return err
 }
 
 func (s *Service) SessionSnapshot(ctx context.Context, sessionID string) (*protocol.SessionSnapshotResult, error) {
@@ -791,6 +802,10 @@ func (s *Service) Cancel(ctx context.Context, sessionID, turnID string) error {
 	return cli.Cancel(ctx, sessionID, turnID)
 }
 
+// RespondInteraction answers a pending approval or question. The local pending
+// entry is cleared only when the daemon accepted the answer or reports the
+// interaction as already gone; on a transport failure the prompt is still
+// live and the user must be able to retry from the tray or notification.
 func (s *Service) RespondInteraction(ctx context.Context, p protocol.InteractionRespondParams) error {
 	cli, _, err := s.ensureClient(ctx)
 	if err != nil {
@@ -800,10 +815,24 @@ func (s *Service) RespondInteraction(ctx context.Context, p protocol.Interaction
 		p.ClientID = s.clientID
 	}
 	err = cli.RespondInteraction(ctx, p)
-	if p.InteractionID != "" {
+	if p.InteractionID != "" && interactionSettled(err) {
 		s.clearPendingApproval(p.InteractionID)
 	}
 	return err
+}
+
+// interactionSettled reports whether a RespondInteraction outcome means the
+// interaction no longer exists on the daemon.
+func interactionSettled(err error) bool {
+	return err == nil ||
+		hasRPCCode(err, protocol.ErrCodeAlreadyResolved) ||
+		hasRPCCode(err, protocol.ErrCodeUnknownSession)
+}
+
+// hasRPCCode reports whether err carries a JSON-RPC error object with code.
+func hasRPCCode(err error, code int) bool {
+	var rpcErr *jsonrpc.RPCError
+	return errors.As(err, &rpcErr) && rpcErr.Code == code
 }
 
 func (s *Service) ShellInput(ctx context.Context, p protocol.ShellInputParams) error {

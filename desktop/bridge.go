@@ -2,6 +2,7 @@ package main
 
 import (
 	"errors"
+	"fmt"
 	"strings"
 
 	"github.com/wailsapp/wails/v3/pkg/application"
@@ -56,9 +57,11 @@ func (h *wailsHost) PickDirectory(title, button string) (string, error) {
 	if h.window != nil {
 		dlg.AttachToWindow(h.window)
 	}
+	// Wails v3.1.0 reports a cancelled chooser as ("", nil), so any error here
+	// is a real failure (dialog could not open) that the UI must surface.
 	path, err := dlg.PromptForSingleSelection()
 	if err != nil {
-		return "", nil
+		return "", fmt.Errorf("open directory chooser: %w", err)
 	}
 	return strings.TrimSpace(path), nil
 }
@@ -76,9 +79,10 @@ func (h *wailsHost) PickImageFiles() ([]string, error) {
 	if h.window != nil {
 		dlg.AttachToWindow(h.window)
 	}
+	// A cancelled chooser returns (nil, nil); see PickDirectory.
 	paths, err := dlg.PromptForMultipleSelection()
 	if err != nil {
-		return nil, nil
+		return nil, fmt.Errorf("open image chooser: %w", err)
 	}
 	return paths, nil
 }

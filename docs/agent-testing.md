@@ -173,6 +173,10 @@ make e2e
 # Key-free, deterministic mock mode.
 make e2e-mock
 
+# macOS only: build Sagittarius.app and run the desktop tests. A missing
+# bundle fails here instead of skipping (SAGITTARIUS_E2E_REQUIRE_DESKTOP=1).
+make e2e-desktop
+
 # Or via the script (adds an up-front key check in live mode).
 scripts/smoke-e2e.sh         # live
 scripts/smoke-e2e.sh --mock  # mock

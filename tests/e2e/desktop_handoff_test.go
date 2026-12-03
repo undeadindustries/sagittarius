@@ -22,10 +22,7 @@ func TestE2E_MockDesktopAppBootstrapHandOff(t *testing.T) {
 	}
 
 	cliBin := sagittariusBin(t)
-	desktopExe := filepath.Join(filepath.Dir(cliBin), "Sagittarius.app", "Contents", "MacOS", "Sagittarius")
-	if _, err := os.Stat(desktopExe); err != nil {
-		t.Skipf("desktop app bundle not built at %s (run make desktop-app)", desktopExe)
-	}
+	desktopExe := requireDesktopBundle(t, cliBin)
 
 	srv := mockChatServer(t, mockModel, "gui-smoke.txt", "ok")
 	home := mockHome(t, srv.URL, mockModel)

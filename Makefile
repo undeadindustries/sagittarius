@@ -34,7 +34,7 @@ LDFLAGS := -ldflags "-X $(MODULE)/internal/version.Version=$(VERSION) \
 # coverage matches what ships.
 BUILD_TAGS := grammar_set_core
 
-.PHONY: build test vet lint race clean tools vulncheck e2e e2e-mock prompt-eval release-snapshot atif-smoke atif-harbor-validate harbor-binary bench-smoke desktop-frontend desktop-build desktop-test desktop-app
+.PHONY: build test vet lint race clean tools vulncheck e2e e2e-mock e2e-desktop prompt-eval release-snapshot atif-smoke atif-harbor-validate harbor-binary bench-smoke desktop-frontend desktop-build desktop-test desktop-app
 
 build: $(BINARY)
 
@@ -56,6 +56,11 @@ e2e: $(BINARY)
 # e2e-mock runs the same scenario table against an in-process mock; no keys.
 e2e-mock: $(BINARY)
 	SAGITTARIUS_E2E_MOCK=1 SAGITTARIUS_BIN=$(abspath $(BINARY)) $(GO) test -count=1 ./tests/e2e/...
+
+# e2e-desktop builds Sagittarius.app and runs the desktop E2E tests with the
+# bundle required, so a missing bundle fails instead of skipping (AD-212).
+e2e-desktop: desktop-app
+	SAGITTARIUS_E2E_MOCK=1 SAGITTARIUS_E2E_REQUIRE_DESKTOP=1 SAGITTARIUS_BIN=$(abspath $(BINARY)) $(GO) test -count=1 -run 'TestE2E_MockDesktop' ./tests/e2e/...
 
 # prompt-eval runs the graded prompt A/B testing harness.
 prompt-eval: $(BINARY)

@@ -910,11 +910,16 @@ func (s *Server) handleToolsList(ctx context.Context, raw json.RawMessage) (any,
 	if err != nil {
 		return nil, err
 	}
-	ms.opMu.Lock()
-	defer ms.opMu.Unlock()
-
+	// BuiltinTools reads catalog flags that settings rebuilds mutate, so it runs
+	// under opMu. ServerTools issues tools/list RPCs to every connected MCP
+	// server and must not hold opMu: a slow server would block turn starts and
+	// every dialog mutation. The MCP manager pointer is fixed for the App's
+	// lifetime and snapshots its own state under its internal lock.
 	deps := ms.app.ToolsDialogDeps()
+	ms.opMu.Lock()
 	builtins := deps.BuiltinTools()
+	ms.opMu.Unlock()
+
 	bItems := make([]protocol.BuiltinToolItem, 0, len(builtins))
 	for _, b := range builtins {
 		bItems = append(bItems, protocol.BuiltinToolItem{

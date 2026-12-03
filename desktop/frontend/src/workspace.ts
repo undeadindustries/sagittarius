@@ -1,6 +1,7 @@
 import { btn, clearNode, el, formatError, shortPath } from "./dom.ts";
 import { renderMarkdownInto, renderUnifiedDiff } from "./markdown.ts";
 import { rpc } from "./rpc.ts";
+import { TranscriptReconciler, type TranscriptEntry } from "./transcript.ts";
 import {
   appendLocalUserTurn,
   applyDaemonEvent,
@@ -17,6 +18,7 @@ import type {
   LaunchFlags,
   OperationDescriptor,
   ProjectRef,
+  SessionAttachResult,
   SessionHandle,
   SessionSummary,
 } from "./types.ts";
@@ -43,11 +45,6 @@ export interface WorkspaceCallbacks {
 
 const MAX_IMAGE_BYTES = 5 * 1024 * 1024;
 
-interface RenderedItemCache {
-  node: HTMLElement;
-  signature: string;
-}
-
 export class WorkspaceController {
   private readonly rootEl: HTMLElement;
   private readonly callbacks: WorkspaceCallbacks;
@@ -58,6 +55,8 @@ export class WorkspaceController {
   private sessions = new Map<string, SessionViewState>();
   private activeSessionId = "";
   private activeRoot = "";
+  /** Monotonic counter so only the newest attachAndActivate commits focus. */
+  private attachGeneration = 0;
   private operations: OperationDescriptor[] = [];
 
   private attachedImages: ContentBlock[] = [];
@@ -67,8 +66,7 @@ export class WorkspaceController {
   private completeSeq = 0;
 
   private renderQueued = false;
-  private renderedCache = new Map<string, RenderedItemCache>();
-  private renderedSessionId = "";
+  private transcript!: TranscriptReconciler<HTMLElement>;
 
   // Persistent layout nodes so focus and scroll position are preserved across updates.
   private sidebarHostEl!: HTMLElement;
@@ -90,6 +88,10 @@ export class WorkspaceController {
     this.rootEl = rootEl;
     this.callbacks = callbacks;
     this.mountSkeleton();
+    this.transcript = new TranscriptReconciler<HTMLElement>(
+      this.transcriptItemsEl,
+      () => clearNode(this.transcriptItemsEl),
+    );
     this.bindGlobalShortcuts();
   }
 
@@ -267,8 +269,14 @@ export class WorkspaceController {
   }
 
   public async pickAndOpenProject(): Promise<void> {
-    const folder = await rpc.pickProjectFolder();
-    if (!folder) return;
+    let folder: string;
+    try {
+      folder = await rpc.pickProjectFolder();
+    } catch (err) {
+      this.showToast(`Open project failed: ${formatError(err)}`, true);
+      return;
+    }
+    if (!folder) return; // the user cancelled the chooser
     await this.openAndSelectProject(folder);
   }
 
@@ -351,18 +359,27 @@ export class WorkspaceController {
     await this.createNewSession(root);
   }
 
+  /**
+   * Snapshots and attaches handle's session, then activates it. Activation is
+   * committed last and only by the newest call: a slow attach from an earlier
+   * click must not steal focus from a session the user picked afterwards, and
+   * a failed snapshot or attach must leave the previously active session (and
+   * its transcript) in place instead of pointing the view at a dead session.
+   */
   private async attachAndActivate(handle: SessionHandle): Promise<void> {
-    this.activeRoot = handle.root;
-    this.activeSessionId = handle.sessionId;
-
-    const snap = await rpc.sessionSnapshot(handle.sessionId);
-    const state = applySnapshotToSession(
-      this.sessions.get(handle.sessionId),
-      snap,
-    );
-    this.sessions.set(handle.sessionId, state);
-
-    const attachRes = await rpc.sessionAttach(handle.sessionId, snap.latestSeq);
+    const gen = ++this.attachGeneration;
+    const wasTracked = this.sessions.has(handle.sessionId);
+    let state: SessionViewState;
+    let attachRes: SessionAttachResult;
+    try {
+      const snap = await rpc.sessionSnapshot(handle.sessionId);
+      state = applySnapshotToSession(this.sessions.get(handle.sessionId), snap);
+      this.sessions.set(handle.sessionId, state);
+      attachRes = await rpc.sessionAttach(handle.sessionId, snap.latestSeq);
+    } catch (err) {
+      if (!wasTracked) this.sessions.delete(handle.sessionId);
+      throw err;
+    }
     state.handle = attachRes.session;
     if (attachRes.pending) {
       state.pendingInteractions = [...attachRes.pending];
@@ -370,6 +387,14 @@ export class WorkspaceController {
     if (attachRes.resyncRequired) {
       await this.resyncSession(handle.sessionId);
     }
+
+    if (gen !== this.attachGeneration) {
+      // A newer activation won; keep this session attached in the background.
+      this.renderSidebar();
+      return;
+    }
+    this.activeRoot = handle.root;
+    this.activeSessionId = handle.sessionId;
 
     await this.refreshOperations(handle.sessionId);
     this.resetTranscriptView();
@@ -396,14 +421,11 @@ export class WorkspaceController {
   }
 
   /**
-   * Forces the next render to rebuild the transcript DOM from state. Clearing
-   * only renderedCache left the old nodes in place, so a resync or re-attach
-   * appended a second copy of every item; resetting renderedSessionId makes
-   * renderTranscript clear the container and the cache together.
+   * Forces the next render to rebuild the transcript DOM from state, so a
+   * resync or re-attach never appends a second copy of every item.
    */
   private resetTranscriptView(): void {
-    this.renderedSessionId = "";
-    this.renderedCache.clear();
+    this.transcript.reset();
   }
 
   private async refreshOperations(sessionId: string): Promise<void> {
@@ -419,9 +441,12 @@ export class WorkspaceController {
 
   private handleDaemonEvent(ev: DaemonEvent): void {
     if (ev.type === "settings_changed") {
-      if (this.activeSessionId) {
-        void rpc.sessionSnapshot(this.activeSessionId).then((snap) => {
-          const cur = this.sessions.get(this.activeSessionId);
+      // Capture the session now: the user may switch sessions before the
+      // snapshot resolves, and its handle must not land on the new one.
+      const sid = this.activeSessionId;
+      if (sid) {
+        void rpc.sessionSnapshot(sid).then((snap) => {
+          const cur = this.sessions.get(sid);
           if (cur) {
             cur.handle = snap.session;
             this.scheduleRender();
@@ -1093,10 +1118,9 @@ export class WorkspaceController {
     if (!cur) {
       clearNode(this.transcriptItemsEl);
       clearNode(this.interactionsEl);
-      this.renderedCache.clear();
       // The welcome card now occupies the container; force a full rebuild
       // when any session (even the previous one) becomes active again.
-      this.renderedSessionId = "";
+      this.transcript.reset();
       this.transcriptItemsEl.appendChild(
         el("section", { className: "text-center py-5 text-secondary" }, [
           el("h2", { className: "h5 text-light mb-2", text: "Welcome to Sagittarius" }),
@@ -1118,66 +1142,49 @@ export class WorkspaceController {
         this.transcriptEl.clientHeight <
       90;
 
-    if (this.renderedSessionId !== cur.handle.sessionId) {
-      clearNode(this.transcriptItemsEl);
-      this.renderedCache.clear();
-      this.renderedSessionId = cur.handle.sessionId;
-    }
-
-    // Remove stale DOM nodes (e.g. after /clear).
-    const validIds = new Set<string>();
-    if (cur.handle.needsOnboarding) validIds.add("__onboarding__");
-    if (cur.handle.notice) validIds.add("__notice__");
-    for (const item of cur.items) validIds.add(item.id);
-
-    for (const [id, entry] of this.renderedCache.entries()) {
-      if (!validIds.has(id)) {
-        entry.node.remove();
-        this.renderedCache.delete(id);
-      }
-    }
-
+    const sessionId = cur.handle.sessionId;
+    const entries: TranscriptEntry<HTMLElement>[] = [];
+    // Banners prepend in this order, so the notice ends up above onboarding.
     if (cur.handle.needsOnboarding) {
-      this.upsertBannerCard(
-        "__onboarding__",
-        "onboarding",
-        "Provider Setup Required",
-        "Configure Gemini, Vertex AI, Anthropic, OpenAI, OpenRouter, or a local server to start chatting.",
-        "Configure Provider",
-        () => this.callbacks.openDialog("onboarding"),
-      );
+      entries.push({
+        id: "__onboarding__",
+        signature: "onboarding",
+        prepend: true,
+        build: () =>
+          this.buildBannerCard(
+            "Provider Setup Required",
+            "Configure Gemini, Vertex AI, Anthropic, OpenAI, OpenRouter, or a local server to start chatting.",
+            "Configure Provider",
+            () => this.callbacks.openDialog("onboarding"),
+          ),
+      });
     }
-    if (cur.handle.notice) {
-      this.upsertBannerCard(
-        "__notice__",
-        cur.handle.notice,
-        "Provider Notice",
-        cur.handle.notice,
-        "Open Providers",
-        () => this.callbacks.openDialog("providers"),
-      );
+    const notice = cur.handle.notice;
+    if (notice) {
+      entries.push({
+        id: "__notice__",
+        signature: notice,
+        prepend: true,
+        build: () =>
+          this.buildBannerCard("Provider Notice", notice, "Open Providers", () =>
+            this.callbacks.openDialog("providers"),
+          ),
+      });
     }
-
     for (const item of cur.items) {
-      const sig = this.itemSignature(item);
-      const cached = this.renderedCache.get(item.id);
-      if (cached && cached.signature === sig) {
-        continue;
-      }
-      const built = this.buildTranscriptItemNode(cur.handle.sessionId, item);
-      if (cached) {
-        cached.node.replaceWith(built);
-      } else {
-        this.transcriptItemsEl.appendChild(built);
-      }
-      this.renderedCache.set(item.id, { node: built, signature: sig });
+      entries.push({
+        id: item.id,
+        signature: this.itemSignature(item),
+        build: () => this.buildTranscriptItemNode(sessionId, item),
+      });
     }
+    this.transcript.reconcile(sessionId, entries);
 
     // Render pending approvals and ask_user prompts.
     clearNode(this.interactionsEl);
     for (const p of cur.pendingInteractions) {
       this.interactionsEl.appendChild(
-        this.buildInteractionCard(cur.handle.sessionId, p),
+        this.buildInteractionCard(sessionId, p),
       );
     }
 
@@ -1186,17 +1193,13 @@ export class WorkspaceController {
     }
   }
 
-  private upsertBannerCard(
-    id: string,
-    sig: string,
+  private buildBannerCard(
     title: string,
     body: string,
     actionLabel: string,
     onAction: () => void,
-  ): void {
-    const cached = this.renderedCache.get(id);
-    if (cached && cached.signature === sig) return;
-    const card = el(
+  ): HTMLElement {
+    return el(
       "div",
       {
         className:
@@ -1210,12 +1213,6 @@ export class WorkspaceController {
         btn(actionLabel, "btn btn-sm btn-warning", onAction),
       ],
     );
-    if (cached) {
-      cached.node.replaceWith(card);
-    } else {
-      this.transcriptItemsEl.prepend(card);
-    }
-    this.renderedCache.set(id, { node: card, signature: sig });
   }
 
   private itemSignature(item: TranscriptItem): string {
