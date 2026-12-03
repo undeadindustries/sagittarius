@@ -149,7 +149,7 @@ concurrent sessions under `-race` and checks checkpoints, debug dumps,
 `MEMORY.md`, spill files, snapshots, session JSONLs, and LSP working directories
 for isolation.
 
-## Daemon and Protocol v2 testing (`internal/daemon`, `internal/client`)
+## Daemon and Protocol v2 testing (`internal/daemon`, `pkg/client`, `internal/client`)
 
 To exercise the per-user daemon and Protocol v2 over a local Unix socket, see
 [`protocol/v2.md`](protocol/v2.md) and the conformance suite in

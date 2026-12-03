@@ -18,9 +18,9 @@ import (
 
 	"golang.org/x/sync/errgroup"
 
-	"github.com/undeadindustries/sagittarius/internal/client"
 	"github.com/undeadindustries/sagittarius/internal/daemon"
-	"github.com/undeadindustries/sagittarius/internal/protocol"
+	"github.com/undeadindustries/sagittarius/pkg/client"
+	"github.com/undeadindustries/sagittarius/pkg/protocol"
 )
 
 func startConformanceMockLLM(t *testing.T) *httptest.Server {

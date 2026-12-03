@@ -17,11 +17,11 @@ import (
 	"github.com/undeadindustries/sagittarius/internal/config"
 	"github.com/undeadindustries/sagittarius/internal/engine"
 	"github.com/undeadindustries/sagittarius/internal/promptimg"
-	"github.com/undeadindustries/sagittarius/internal/protocol"
-	"github.com/undeadindustries/sagittarius/internal/protocol/jsonrpc"
 	"github.com/undeadindustries/sagittarius/internal/provider"
 	"github.com/undeadindustries/sagittarius/internal/slash"
 	"github.com/undeadindustries/sagittarius/internal/ui"
+	"github.com/undeadindustries/sagittarius/pkg/protocol"
+	"github.com/undeadindustries/sagittarius/pkg/protocol/jsonrpc"
 )
 
 const (

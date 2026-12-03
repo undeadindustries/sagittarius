@@ -8,10 +8,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/undeadindustries/sagittarius/internal/client"
 	"github.com/undeadindustries/sagittarius/internal/daemon"
 	"github.com/undeadindustries/sagittarius/internal/launcher"
-	"github.com/undeadindustries/sagittarius/internal/protocol"
+	"github.com/undeadindustries/sagittarius/pkg/client"
+	"github.com/undeadindustries/sagittarius/pkg/protocol"
 )
 
 // startTestDaemon serves a daemon on a short temp socket and returns its path.

@@ -10,9 +10,10 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/undeadindustries/sagittarius/internal/protocol"
 	"github.com/undeadindustries/sagittarius/internal/slash"
 	"github.com/undeadindustries/sagittarius/internal/ui"
+	pkgclient "github.com/undeadindustries/sagittarius/pkg/client"
+	"github.com/undeadindustries/sagittarius/pkg/protocol"
 )
 
 const (
@@ -32,7 +33,7 @@ const (
 // drive a remote or local daemon session with zero Charm dependencies in
 // internal/client.
 type AttachedApp struct {
-	client    *Client
+	client    *pkgclient.Client
 	sessionID string
 	clientID  string
 	targetUI  ui.UI
@@ -69,7 +70,7 @@ type AttachedApp struct {
 // AttachSession subscribes client to sessionID, prefetches slash operations
 // for non-blocking TUI completion, and returns a ready AttachedApp plus
 // initial snapshot metadata.
-func AttachSession(ctx context.Context, c *Client, sessionID, clientID string, targetUI ui.UI) (*AttachedApp, *protocol.SessionSnapshotResult, error) {
+func AttachSession(ctx context.Context, c *pkgclient.Client, sessionID, clientID string, targetUI ui.UI) (*AttachedApp, *protocol.SessionSnapshotResult, error) {
 	snap, err := c.SessionSnapshot(ctx, sessionID)
 	if err != nil {
 		return nil, nil, err

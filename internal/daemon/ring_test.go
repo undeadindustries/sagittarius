@@ -7,8 +7,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/undeadindustries/sagittarius/internal/protocol"
-	"github.com/undeadindustries/sagittarius/internal/protocol/jsonrpc"
+	"github.com/undeadindustries/sagittarius/pkg/protocol"
+	"github.com/undeadindustries/sagittarius/pkg/protocol/jsonrpc"
 )
 
 // TestSubscriberDrainDeliversQueuedEvents verifies Drain flushes events that

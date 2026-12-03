@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/undeadindustries/sagittarius/internal/client"
+	"github.com/undeadindustries/sagittarius/pkg/client"
 )
 
 func TestE2E_MockDaemonAutoSpawnStatusLauncherAndStop(t *testing.T) {

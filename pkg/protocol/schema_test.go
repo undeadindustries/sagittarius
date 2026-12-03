@@ -7,7 +7,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/undeadindustries/sagittarius/internal/protocol"
+	"github.com/undeadindustries/sagittarius/pkg/protocol"
 )
 
 func TestGenerateSchemaMatchesCommittedV2(t *testing.T) {

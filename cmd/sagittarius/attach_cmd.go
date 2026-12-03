@@ -9,13 +9,14 @@ import (
 	"strings"
 
 	"github.com/undeadindustries/sagittarius/internal/agent"
-	"github.com/undeadindustries/sagittarius/internal/client"
+	tuiclient "github.com/undeadindustries/sagittarius/internal/client"
 	"github.com/undeadindustries/sagittarius/internal/config"
-	"github.com/undeadindustries/sagittarius/internal/protocol"
 	"github.com/undeadindustries/sagittarius/internal/session"
 	"github.com/undeadindustries/sagittarius/internal/ui"
 	"github.com/undeadindustries/sagittarius/internal/ui/bubbletea"
 	"github.com/undeadindustries/sagittarius/internal/version"
+	"github.com/undeadindustries/sagittarius/pkg/client"
+	"github.com/undeadindustries/sagittarius/pkg/protocol"
 )
 
 func runAttach(attachRef string, screenReader, debug bool, opts runnerOptions) int {
@@ -30,8 +31,9 @@ func runAttach(attachRef string, screenReader, debug bool, opts runnerOptions) i
 	}
 
 	cli, _, err := client.DialOrStartDaemon(ctx, client.DialOptions{
-		ClientName: "sagittarius-tui-attach",
-		AutoSpawn:  true,
+		ClientName:    "sagittarius-tui-attach",
+		ClientVersion: version.String(),
+		AutoSpawn:     true,
 	})
 	if err != nil {
 		writeStartupError(err)
@@ -145,7 +147,7 @@ func runAttach(attachRef string, screenReader, debug bool, opts runnerOptions) i
 		InitialScrollback:         scrollback,
 	})
 
-	attachedApp, _, err := client.AttachSession(ctx, cli, handle.SessionID, fmt.Sprintf("tui-%d", os.Getpid()), termUI)
+	attachedApp, _, err := tuiclient.AttachSession(ctx, cli, handle.SessionID, fmt.Sprintf("tui-%d", os.Getpid()), termUI)
 	if err != nil {
 		writeStartupError(err)
 		return 1

@@ -11,9 +11,9 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/undeadindustries/sagittarius/internal/client"
 	"github.com/undeadindustries/sagittarius/internal/daemon"
 	"github.com/undeadindustries/sagittarius/internal/storage"
+	"github.com/undeadindustries/sagittarius/pkg/client"
 )
 
 func runDaemonCommand(args []string) int {

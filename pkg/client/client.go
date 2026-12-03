@@ -15,20 +15,18 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/undeadindustries/sagittarius/internal/daemon"
-	"github.com/undeadindustries/sagittarius/internal/protocol"
-	"github.com/undeadindustries/sagittarius/internal/protocol/jsonrpc"
-	"github.com/undeadindustries/sagittarius/internal/storage"
-	"github.com/undeadindustries/sagittarius/internal/version"
+	"github.com/undeadindustries/sagittarius/pkg/protocol"
+	"github.com/undeadindustries/sagittarius/pkg/protocol/jsonrpc"
 )
 
 // DialOptions configures DialOrStartDaemon.
 type DialOptions struct {
-	SocketPath string
-	BinaryPath string
-	ClientName string
-	AutoSpawn  bool
-	Timeout    time.Duration
+	SocketPath    string
+	BinaryPath    string
+	ClientName    string
+	ClientVersion string
+	AutoSpawn     bool
+	Timeout       time.Duration
 }
 
 // Client speaks Protocol v2 over a bidirectional JSON-RPC 2.0 stream,
@@ -58,7 +56,7 @@ func New(rw io.ReadWriteCloser) *Client {
 func Dial(ctx context.Context, socketPath string) (*Client, error) {
 	if strings.TrimSpace(socketPath) == "" {
 		var err error
-		socketPath, err = daemon.ResolveSocketPath()
+		socketPath, err = DefaultSocketPath()
 		if err != nil {
 			return nil, err
 		}
@@ -74,13 +72,13 @@ func Dial(ctx context.Context, socketPath string) (*Client, error) {
 }
 
 // DialOrStartDaemon connects to the user's daemon socket (auto-spawning
-// `sagittarius daemon --background` when AutoSpawn is true and no daemon is
-// listening) and completes the Protocol v2 initialize handshake.
+// `sagittarius daemon` when AutoSpawn is true and no daemon is listening) and
+// completes the Protocol v2 initialize handshake.
 func DialOrStartDaemon(ctx context.Context, opts DialOptions) (*Client, *protocol.InitializeResult, error) {
 	sockPath := strings.TrimSpace(opts.SocketPath)
 	if sockPath == "" {
 		var err error
-		sockPath, err = daemon.ResolveSocketPath()
+		sockPath, err = DefaultSocketPath()
 		if err != nil {
 			return nil, nil, err
 		}
@@ -95,6 +93,10 @@ func DialOrStartDaemon(ctx context.Context, opts DialOptions) (*Client, *protoco
 	clientName := opts.ClientName
 	if clientName == "" {
 		clientName = "sagittarius-cli"
+	}
+	clientVersion := strings.TrimSpace(opts.ClientVersion)
+	if clientVersion == "" {
+		clientVersion = "dev"
 	}
 
 	c, err := Dial(dialCtx, sockPath)
@@ -113,7 +115,7 @@ func DialOrStartDaemon(ctx context.Context, opts DialOptions) (*Client, *protoco
 
 	initRes, err := c.Initialize(dialCtx, protocol.PeerInfo{
 		Name:    clientName,
-		Version: version.String(),
+		Version: clientVersion,
 	})
 	if err != nil {
 		_ = c.Close()
@@ -125,17 +127,12 @@ func DialOrStartDaemon(ctx context.Context, opts DialOptions) (*Client, *protoco
 func spawnDaemonBackground(binaryPath, socketPath string) error {
 	bin := strings.TrimSpace(binaryPath)
 	if bin == "" {
-		exe, err := os.Executable()
-		if err != nil {
-			bin = "sagittarius"
-		} else {
-			bin = exe
-		}
+		bin = ResolveCLIBinary()
 	}
 	args := []string{"daemon", "--socket", socketPath}
 	cmd := exec.Command(bin, args...)
 	cmd.Stdin = nil
-	if home, err := storage.EnsureGlobalHome(); err == nil {
+	if home, err := ensureGlobalHome(); err == nil {
 		logsDir := filepath.Join(home, "logs")
 		if mkErr := os.MkdirAll(logsDir, 0o700); mkErr == nil {
 			if logF, openErr := os.OpenFile(filepath.Join(logsDir, "daemon.log"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600); openErr == nil {

@@ -2,5 +2,5 @@
 // types, method names, error codes, and stdlib JSON Schema generator.
 //
 // Architectural boundary: this package and its subpackages import only the Go
-// standard library and internal/protocol/... (enforced by internal/archtest).
+// standard library and pkg/protocol/... (enforced by internal/archtest).
 package protocol

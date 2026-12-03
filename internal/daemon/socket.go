@@ -11,15 +11,13 @@ import (
 	"strings"
 	"time"
 
-	"github.com/undeadindustries/sagittarius/internal/storage"
+	pkgclient "github.com/undeadindustries/sagittarius/pkg/client"
 )
 
 const (
 	// unixSocketPathLimit is the conservative sun_path ceiling (macOS is 104,
 	// Linux is 108).
-	unixSocketPathLimit = 104
-	socketFileName      = "daemon.sock"
-	socketEnvOverride   = "SAGITTARIUS_DAEMON_SOCKET"
+	unixSocketPathLimit = pkgclient.UnixSocketPathLimit
 	dialProbeTimeout    = 400 * time.Millisecond
 )
 
@@ -40,29 +38,7 @@ var ErrUnsupportedPlatform = errors.New("daemon: unsupported platform (no socket
 // current user's daemon, falling back to a short UID-scoped directory under
 // os.TempDir() when the primary path would exceed unixSocketPathLimit.
 func ResolveSocketPath() (string, error) {
-	if override := strings.TrimSpace(os.Getenv(socketEnvOverride)); override != "" {
-		return filepath.Clean(override), nil
-	}
-	if runtime.GOOS == "linux" {
-		if xdg := strings.TrimSpace(os.Getenv("XDG_RUNTIME_DIR")); xdg != "" && filepath.IsAbs(xdg) {
-			candidate := filepath.Join(xdg, "sagittarius", socketFileName)
-			if len(candidate) < unixSocketPathLimit {
-				return candidate, nil
-			}
-		}
-	}
-	home, err := storage.EnsureGlobalHome()
-	if err == nil && home != "" {
-		candidate := filepath.Join(home, "run", socketFileName)
-		if len(candidate) < unixSocketPathLimit {
-			return candidate, nil
-		}
-	}
-	fallback := filepath.Join(os.TempDir(), fmt.Sprintf("sagittarius-%d", os.Geteuid()), socketFileName)
-	if len(fallback) >= unixSocketPathLimit {
-		return "", fmt.Errorf("daemon: fallback socket path %q exceeds %d bytes", fallback, unixSocketPathLimit)
-	}
-	return fallback, nil
+	return pkgclient.DefaultSocketPath()
 }
 
 // Listen creates a 0600 Unix domain socket inside a verified 0700 directory.

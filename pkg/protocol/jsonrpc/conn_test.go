@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/undeadindustries/sagittarius/internal/protocol/jsonrpc"
+	"github.com/undeadindustries/sagittarius/pkg/protocol/jsonrpc"
 )
 
 func TestConnBidirectionalCallNotifyAndOversizedFrameRecovery(t *testing.T) {

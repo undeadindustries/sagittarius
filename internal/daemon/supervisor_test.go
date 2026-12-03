@@ -11,8 +11,8 @@ import (
 	"time"
 
 	"github.com/undeadindustries/sagittarius/internal/daemon"
-	"github.com/undeadindustries/sagittarius/internal/protocol"
-	"github.com/undeadindustries/sagittarius/internal/protocol/jsonrpc"
+	"github.com/undeadindustries/sagittarius/pkg/protocol"
+	"github.com/undeadindustries/sagittarius/pkg/protocol/jsonrpc"
 )
 
 func seedDaemonSettings(t *testing.T, home string) {

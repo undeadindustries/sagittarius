@@ -17,8 +17,9 @@ import (
 
 	"github.com/undeadindustries/sagittarius/internal/client"
 	"github.com/undeadindustries/sagittarius/internal/daemon"
-	"github.com/undeadindustries/sagittarius/internal/protocol"
 	"github.com/undeadindustries/sagittarius/internal/ui"
+	pkgclient "github.com/undeadindustries/sagittarius/pkg/client"
+	"github.com/undeadindustries/sagittarius/pkg/protocol"
 )
 
 func startMockLLM(t *testing.T) *httptest.Server {
@@ -46,7 +47,7 @@ func startMockLLM(t *testing.T) *httptest.Server {
 
 // startAttachTestDaemon serves an in-memory daemon whose only provider is the
 // mock LLM at llmURL, and returns an initialized client plus a new session.
-func startAttachTestDaemon(t *testing.T, ctx context.Context, llmURL string) (*client.Client, *protocol.SessionHandle) {
+func startAttachTestDaemon(t *testing.T, ctx context.Context, llmURL string) (*pkgclient.Client, *protocol.SessionHandle) {
 	t.Helper()
 	home := t.TempDir()
 	t.Setenv("SAGITTARIUS_HOME", home)
@@ -86,7 +87,7 @@ func startAttachTestDaemon(t *testing.T, ctx context.Context, llmURL string) (*c
 
 	c1, c2 := net.Pipe()
 	go srv.ServeStream(ctx, c1)
-	cli := client.New(c2)
+	cli := pkgclient.New(c2)
 	go func() { _ = cli.Serve(ctx) }()
 	t.Cleanup(func() { _ = cli.Close() })
 

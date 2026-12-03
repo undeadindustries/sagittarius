@@ -14,10 +14,11 @@ import (
 	"strings"
 	"time"
 
-	"github.com/undeadindustries/sagittarius/internal/client"
 	"github.com/undeadindustries/sagittarius/internal/config"
 	"github.com/undeadindustries/sagittarius/internal/daemon"
-	"github.com/undeadindustries/sagittarius/internal/protocol"
+	"github.com/undeadindustries/sagittarius/internal/version"
+	"github.com/undeadindustries/sagittarius/pkg/client"
+	"github.com/undeadindustries/sagittarius/pkg/protocol"
 )
 
 // Surface identifies the interactive frontend chosen for a CLI launch.
@@ -206,9 +207,10 @@ func LaunchDesktop(ctx context.Context, req HandOffRequest) (*protocol.SessionHa
 	}
 
 	cli, _, err := client.DialOrStartDaemon(ctx, client.DialOptions{
-		SocketPath: sockPath,
-		ClientName: "sagittarius-launcher",
-		AutoSpawn:  true,
+		SocketPath:    sockPath,
+		ClientName:    "sagittarius-launcher",
+		ClientVersion: version.String(),
+		AutoSpawn:     true,
 	})
 	if err != nil {
 		return nil, err
