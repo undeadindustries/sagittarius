@@ -38,6 +38,10 @@ type BuiltInProviderID string
 
 const (
 	BuiltInGeminiAPIKey BuiltInProviderID = "gemini-apikey"
+	// BuiltInGeminiVertex is Gemini through Vertex AI (Google Cloud, including
+	// Gemini Enterprise projects). It signs in with Google credentials rather
+	// than an API key.
+	BuiltInGeminiVertex BuiltInProviderID = "gemini-vertex"
 	// BuiltInOpenAI and BuiltInOpenAIResponses are no longer native built-ins
 	// (they were collapsed into the ProviderPresets templates, AD-072). The ids
 	// are retained because they remain the canonical settings.json ids for the
