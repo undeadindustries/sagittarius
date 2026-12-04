@@ -93,6 +93,68 @@ func Dial(ctx context.Context, socketPath string) (*Client, error) {
 	return c, nil
 }
 
+// DialStream wraps an arbitrary bidirectional stream (for example `ssh host
+// sagittarius daemon bridge` stdio), starts the background read loop, and
+// performs the Protocol v2 initialize handshake.
+func DialStream(ctx context.Context, rw io.ReadWriteCloser, peer protocol.PeerInfo) (*Client, *protocol.InitializeResult, error) {
+	if rw == nil {
+		return nil, nil, errors.New("client: stream is nil")
+	}
+	if peer.Name == "" {
+		peer.Name = "sagittarius-client"
+	}
+	if peer.Version == "" {
+		peer.Version = "dev"
+	}
+	c := New(rw)
+	go func() { _ = c.Serve(context.Background()) }()
+	initRes, err := c.Initialize(ctx, peer)
+	if err != nil {
+		_ = c.Close()
+		return nil, nil, err
+	}
+	return c, initRes, nil
+}
+
+// DialRawDaemonConn connects to the user's Unix daemon socket (auto-spawning
+// `sagittarius daemon` if not yet running) and returns the raw un-handshaked
+// net.Conn so `sagittarius daemon bridge` can pipe stdio end-to-end.
+func DialRawDaemonConn(ctx context.Context, socketPath, binaryPath string) (net.Conn, error) {
+	sockPath := strings.TrimSpace(socketPath)
+	if sockPath == "" {
+		var err error
+		sockPath, err = DefaultSocketPath()
+		if err != nil {
+			return nil, err
+		}
+	}
+	var d net.Dialer
+	conn, err := d.DialContext(ctx, "unix", sockPath)
+	if err == nil {
+		return conn, nil
+	}
+	if spawnErr := spawnDaemonBackground(ctx, binaryPath, sockPath); spawnErr != nil {
+		return nil, fmt.Errorf("spawn daemon: %w (initial dial: %v)", spawnErr, err)
+	}
+	backoff := 20 * time.Millisecond
+	for {
+		conn, err = d.DialContext(ctx, "unix", sockPath)
+		if err == nil {
+			return conn, nil
+		}
+		timer := time.NewTimer(backoff)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return nil, fmt.Errorf("wait for daemon socket %s: %w", sockPath, err)
+		case <-timer.C:
+		}
+		if backoff < 200*time.Millisecond {
+			backoff *= 2
+		}
+	}
+}
+
 // DialOrStartDaemon connects to the user's daemon socket (auto-spawning
 // `sagittarius daemon` when AutoSpawn is true and no daemon is listening) and
 // completes the Protocol v2 initialize handshake.
@@ -662,4 +724,14 @@ func (c *Client) SettingsClear(ctx context.Context, p protocol.SettingsClearPara
 func IsRPCErrorCode(err error, code int) bool {
 	var rpcErr *jsonrpc.RPCError
 	return errors.As(err, &rpcErr) && rpcErr.Code == code
+}
+
+// CallRaw invokes an arbitrary JSON-RPC method on the underlying connection and
+// returns the raw JSON result payload.
+func (c *Client) CallRaw(ctx context.Context, method string, params any) (json.RawMessage, error) {
+	var raw json.RawMessage
+	if err := c.conn.Call(ctx, method, params, &raw); err != nil {
+		return nil, err
+	}
+	return raw, nil
 }

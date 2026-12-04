@@ -687,6 +687,9 @@ func runWorktreeStub(projectRoot, name string) int {
 }
 
 func runHeadless(prompt string, opts runnerOptions, fmt_ outputFormat) int {
+	if opts.sshTarget != nil && opts.sshTarget.Profile.BrainRemote.Enabled {
+		return runBrainRemoteHeadless(prompt, opts, fmt_)
+	}
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer cancel()
 
@@ -743,6 +746,9 @@ func runHeadless(prompt string, opts runnerOptions, fmt_ outputFormat) int {
 // commands that open an interactive TUI dialog (e.g. bare /providers, /models)
 // cannot run without a terminal: they print a clear message and exit 2.
 func runSlash(command string, opts runnerOptions) int {
+	if opts.sshTarget != nil && opts.sshTarget.Profile.BrainRemote.Enabled {
+		return runBrainRemoteSlash(command, opts)
+	}
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer cancel()
 
@@ -963,6 +969,9 @@ func configureInteractiveLogging(debug bool) {
 }
 
 func runInteractive(screenReader bool, debug bool, opts runnerOptions) int {
+	if opts.sshTarget != nil && opts.sshTarget.Profile.BrainRemote.Enabled {
+		return runBrainRemoteInteractive(screenReader, debug, opts)
+	}
 	configureInteractiveLogging(debug)
 
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt)

@@ -111,16 +111,33 @@ func BuildRemoteProxyCommand(proxyPath, remoteRoot string) (string, error) {
 
 // BuildRemoteBridgeCommand constructs the POSIX shell command executed on the
 // remote host to attach stdio to the remote user's `sagittarius daemon bridge`.
-func BuildRemoteBridgeCommand(proxyPath string) (string, error) {
+func BuildRemoteBridgeCommand(proxyPath string, extraArgs ...string) (string, error) {
+	var tail strings.Builder
+	for _, arg := range extraArgs {
+		if strings.TrimSpace(arg) == "" {
+			continue
+		}
+		q, err := ShellQuote(arg)
+		if err != nil {
+			return "", fmt.Errorf("quote bridge arg: %w", err)
+		}
+		tail.WriteByte(' ')
+		tail.WriteString(q)
+	}
+	suffix := tail.String()
+
 	custom := strings.TrimSpace(proxyPath)
 	if custom != "" && !strings.HasPrefix(custom, "local:") {
 		quotedBin, qErr := ShellQuote(custom)
 		if qErr != nil {
 			return "", fmt.Errorf("quote proxy path: %w", qErr)
 		}
-		return fmt.Sprintf("exec %s daemon bridge", quotedBin), nil
+		return fmt.Sprintf("exec %s daemon bridge%s", quotedBin, suffix), nil
 	}
-	return `if [ -x "$HOME/.sagittarius/bin/sagittarius" ]; then exec "$HOME/.sagittarius/bin/sagittarius" daemon bridge; else exec sagittarius daemon bridge; fi`, nil
+	return fmt.Sprintf(
+		`if [ -x "$HOME/.sagittarius/bin/sagittarius" ]; then exec "$HOME/.sagittarius/bin/sagittarius" daemon bridge%s; else exec sagittarius daemon bridge%s; fi`,
+		suffix, suffix,
+	), nil
 }
 
 // SSHDialOptions configures one `ssh` subprocess invocation.

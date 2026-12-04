@@ -10,12 +10,15 @@ import (
 	"os/signal"
 	"sort"
 	"strings"
+	"time"
 
 	"golang.org/x/term"
 
+	"github.com/undeadindustries/sagittarius/internal/agent"
 	"github.com/undeadindustries/sagittarius/internal/config"
 	"github.com/undeadindustries/sagittarius/internal/remote"
 	"github.com/undeadindustries/sagittarius/internal/version"
+	"github.com/undeadindustries/sagittarius/pkg/client"
 	"github.com/undeadindustries/sagittarius/pkg/protocol"
 )
 
@@ -48,7 +51,7 @@ func runRemoteCommand(args []string) int {
 func printRemoteUsage() {
 	fmt.Fprintln(os.Stderr, `Usage:
   sagittarius remote list [--json]
-  sagittarius remote add <id> <ssh-dest> [--port N] [--label NAME] [--default-root /abs/path] [--proxy-path PATH] [--provisioning ask|never]
+  sagittarius remote add <id> <ssh-dest> [--port N] [--label NAME] [--default-root /abs/path] [--proxy-path PATH] [--provisioning ask|never] [--brain-remote [--yes]]
   sagittarius remote remove <id>
   sagittarius remote test <id-or-ssh> [--json]
   sagittarius remote provision <id-or-ssh> [--yes] [--proxy-binary /local/path]`)
@@ -142,6 +145,9 @@ func runRemoteAdd(args []string) int {
 	defaultRoot := fs.String("default-root", "", "default remote workspace path")
 	proxyPath := fs.String("proxy-path", "", "remote binary path or local:<path> override")
 	provisioning := fs.String("provisioning", "", "binary provisioning policy: ask|never")
+	brainRemote := fs.Bool("brain-remote", false, "enable opt-in brain-remote daemon mode for this host")
+	yes := fs.Bool("yes", false, "record explicit per-host consent when --brain-remote is set")
+	yesShort := fs.Bool("y", false, "shorthand for --yes")
 
 	// Allow flags either before or after positional <id> <ssh-dest>.
 	pos, flagArgs := splitPositionalAndFlags(args, map[string]bool{
@@ -186,6 +192,13 @@ func runRemoteAdd(args []string) int {
 		prof.ProxyPath = strings.TrimSpace(*proxyPath)
 		if strings.TrimSpace(*provisioning) != "" {
 			prof.Provisioning = strings.ToLower(strings.TrimSpace(*provisioning))
+		}
+		if *brainRemote {
+			prof.BrainRemote.Enabled = true
+			if *yes || *yesShort {
+				prof.BrainRemote.ConsentVersion = config.CurrentBrainRemoteConsentVersion
+				prof.BrainRemote.ConsentedAt = time.Now().UTC().Format(time.RFC3339)
+			}
 		}
 		return s.SetRemoteHost(id, prof)
 	})
@@ -455,6 +468,238 @@ func openRemoteHostLease(ctx context.Context, target remote.ResolvedTarget, prox
 		_ = pool.Close()
 	}
 	return lease, cleanup, nil
+}
+
+func ensureCLIBrainRemoteConsent(target *remote.ResolvedTarget, interactive bool) error {
+	if target == nil || !target.Profile.BrainRemote.Enabled {
+		return nil
+	}
+	if target.Profile.BrainRemote.HasValidConsent() {
+		return nil
+	}
+	isTTY := interactive && term.IsTerminal(int(os.Stdin.Fd()))
+	if !isTTY {
+		return fmt.Errorf(
+			"%w for host %q (run `sagittarius remote add %s %s --brain-remote --yes` or accept interactively)",
+			remote.ErrBrainConsentRequired,
+			target.Workspace.HostID,
+			target.Workspace.HostID,
+			target.Profile.SSH,
+		)
+	}
+	fmt.Fprintf(
+		os.Stderr,
+		"Brain-remote mode runs the full Sagittarius daemon on %s (%s) using that host's own credentials, settings, and sessions.\nRecord consent (v%d) for host %q and continue? [y/N]: ",
+		target.Workspace.HostID,
+		target.Profile.SSH,
+		config.CurrentBrainRemoteConsentVersion,
+		target.Workspace.HostID,
+	)
+	line, _ := bufio.NewReader(os.Stdin).ReadString('\n')
+	ans := strings.ToLower(strings.TrimSpace(line))
+	if ans != "y" && ans != "yes" {
+		return fmt.Errorf("%w: declined by user", remote.ErrBrainConsentRequired)
+	}
+	target.Profile.BrainRemote.ConsentVersion = config.CurrentBrainRemoteConsentVersion
+	target.Profile.BrainRemote.ConsentedAt = time.Now().UTC().Format(time.RFC3339)
+	if gs, err := config.NewGlobalStore(nil); err == nil {
+		_, _, _ = gs.Mutate(0, func(s *config.Settings) error {
+			return s.SetRemoteHost(target.Workspace.HostID, target.Profile)
+		})
+	}
+	return nil
+}
+
+func openBrainRemoteSessionHandle(
+	ctx context.Context,
+	cli *client.Client,
+	root string,
+	opts runnerOptions,
+) (*protocol.SessionHandle, error) {
+	modeStr := ""
+	if opts.modeOverride != nil {
+		modeStr = opts.modeOverride.String()
+	}
+	yolo := opts.approvalMode == agent.ApprovalYolo
+	approvalStr := string(opts.approvalMode)
+	readOnly := opts.readOnly != nil && *opts.readOnly
+
+	if ref := strings.TrimSpace(opts.resume); ref != "" {
+		return cli.SessionResume(ctx, protocol.SessionResumeParams{
+			Root:     root,
+			Ref:      ref,
+			Mode:     modeStr,
+			Model:    opts.modelOverride,
+			Approval: approvalStr,
+			Yolo:     yolo,
+			ReadOnly: readOnly,
+		})
+	}
+	return cli.SessionNew(ctx, protocol.SessionNewParams{
+		Root:     root,
+		Mode:     modeStr,
+		Model:    opts.modelOverride,
+		Approval: approvalStr,
+		Yolo:     yolo,
+		ReadOnly: readOnly,
+	})
+}
+
+func runBrainRemoteHeadless(prompt string, opts runnerOptions, fmt_ outputFormat) int {
+	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt)
+	defer cancel()
+
+	if err := ensureCLIBrainRemoteConsent(opts.sshTarget, false); err != nil {
+		writeStartupError(err)
+		return 1
+	}
+
+	cli, _, stream, err := remote.DialBrainRemote(ctx, remote.BrainDialOptions{
+		HostID:        opts.sshTarget.Workspace.HostID,
+		Profile:       opts.sshTarget.Profile,
+		ClientName:    "sagittarius-cli-headless",
+		ClientVersion: version.String(),
+		BatchMode:     true,
+	})
+	if err != nil {
+		writeStartupError(err)
+		return 1
+	}
+	defer func() {
+		_ = cli.Close()
+		_ = stream.Close()
+	}()
+
+	handle, err := openBrainRemoteSessionHandle(ctx, cli, opts.sshTarget.Workspace.Root, opts)
+	if err != nil {
+		writeStartupError(err)
+		return 1
+	}
+
+	doneCh := make(chan protocol.Event, 1)
+	var textOut strings.Builder
+	var lastErr string
+	unsub := cli.SubscribeSession(handle.SessionID, func(ev protocol.Event) {
+		switch ev.Type {
+		case protocol.EventText:
+			if fmt_ == outputFormatText {
+				_, _ = os.Stdout.WriteString(ev.Text)
+			}
+			textOut.WriteString(ev.Text)
+		case protocol.EventError:
+			lastErr = ev.Text
+		case protocol.EventInteractionRequest:
+			if ev.Interaction != nil {
+				dec := protocol.DecisionDeny
+				if opts.approvalMode == agent.ApprovalYolo {
+					dec = protocol.DecisionSession
+				}
+				go func(iid string) {
+					_ = cli.RespondInteraction(ctx, protocol.InteractionRespondParams{
+						SessionID:     handle.SessionID,
+						InteractionID: iid,
+						Decision:      dec,
+					})
+				}(ev.Interaction.InteractionID)
+			}
+		case protocol.EventTurnDone:
+			select {
+			case doneCh <- ev:
+			default:
+			}
+		}
+		if fmt_ == outputFormatStreamJSON {
+			b, _ := json.Marshal(ev)
+			fmt.Println(string(b))
+		}
+	})
+	defer unsub()
+
+	if _, err := cli.SessionAttach(ctx, handle.SessionID, 0); err != nil {
+		writeStartupError(err)
+		return 1
+	}
+	defer func() { _ = cli.SessionDetach(context.Background(), handle.SessionID) }()
+
+	if _, err := cli.Prompt(ctx, handle.SessionID, []protocol.ContentBlock{{Type: protocol.ContentText, Text: prompt}}); err != nil {
+		fmt.Fprintln(os.Stderr, err.Error())
+		return 1
+	}
+
+	select {
+	case <-ctx.Done():
+		return 130
+	case <-cli.Done():
+		fmt.Fprintln(os.Stderr, "sagittarius: remote daemon connection closed before turn completed")
+		return 1
+	case <-doneCh:
+	}
+
+	if fmt_ == outputFormatText && !strings.HasSuffix(textOut.String(), "\n") && textOut.Len() > 0 {
+		fmt.Println()
+	}
+	if fmt_ == outputFormatJSON {
+		b, _ := json.MarshalIndent(map[string]any{
+			"sessionId": handle.SessionID,
+			"response":  textOut.String(),
+			"error":     lastErr,
+		}, "", "  ")
+		fmt.Println(string(b))
+	}
+	if lastErr != "" {
+		fmt.Fprintln(os.Stderr, lastErr)
+		return 1
+	}
+	return 0
+}
+
+func runBrainRemoteSlash(command string, opts runnerOptions) int {
+	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt)
+	defer cancel()
+
+	if err := ensureCLIBrainRemoteConsent(opts.sshTarget, false); err != nil {
+		writeStartupError(err)
+		return 1
+	}
+	cli, _, stream, err := remote.DialBrainRemote(ctx, remote.BrainDialOptions{
+		HostID:        opts.sshTarget.Workspace.HostID,
+		Profile:       opts.sshTarget.Profile,
+		ClientName:    "sagittarius-cli-slash",
+		ClientVersion: version.String(),
+		BatchMode:     true,
+	})
+	if err != nil {
+		writeStartupError(err)
+		return 1
+	}
+	defer func() {
+		_ = cli.Close()
+		_ = stream.Close()
+	}()
+
+	handle, err := openBrainRemoteSessionHandle(ctx, cli, opts.sshTarget.Workspace.Root, opts)
+	if err != nil {
+		writeStartupError(err)
+		return 1
+	}
+	trimmed := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(command), "/"))
+	fields := strings.Fields(trimmed)
+	if len(fields) == 0 {
+		return 2
+	}
+	res, err := cli.OpsInvoke(ctx, protocol.OpsInvokeParams{
+		SessionID: handle.SessionID,
+		Op:        fields[0],
+		Args:      strings.TrimSpace(strings.TrimPrefix(trimmed, fields[0])),
+	})
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err.Error())
+		return 1
+	}
+	if res.Messages != "" {
+		fmt.Println(res.Messages)
+	}
+	return 0
 }
 
 // splitPositionalAndFlags separates positional arguments from flags so Go's

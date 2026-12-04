@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -32,6 +33,8 @@ func TestMain(m *testing.M) {
 		os.Exit(runDaemonFakeProxy(os.Args[1:]))
 	case "fake-mcp":
 		os.Exit(runDaemonFakeMCP())
+	case "fake-remote-daemon":
+		os.Exit(runDaemonFakeRemoteServer(os.Args[1:]))
 	}
 	os.Exit(m.Run())
 }
@@ -87,6 +90,9 @@ func runDaemonFakeProxy(args []string) int {
 		fmt.Println(`{"version":"dev","commit":"fake"}`)
 		return 0
 	}
+	if len(args) >= 2 && args[0] == "daemon" && args[1] == "bridge" {
+		return runDaemonFakeBridge(args[2:])
+	}
 	if len(args) == 0 || args[0] != "proxy" {
 		fmt.Fprintf(os.Stderr, "fake-proxy: unexpected args %v\n", args)
 		return 2
@@ -132,6 +138,68 @@ func runDaemonFakeMCP() int {
 		}, nil, nil
 	})
 	if err := srv.Run(context.Background(), &sdkmcp.StdioTransport{}); err != nil {
+		return 1
+	}
+	return 0
+}
+
+func runDaemonFakeBridge(args []string) int {
+	var sockPath string
+	for i := 0; i < len(args); i++ {
+		if args[i] == "--socket" && i+1 < len(args) {
+			sockPath = args[i+1]
+			i++
+		}
+	}
+	if sockPath == "" {
+		fmt.Fprintln(os.Stderr, "fake-bridge: missing --socket")
+		return 2
+	}
+	conn, err := net.DialTimeout("unix", sockPath, 3*time.Second)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "fake-bridge:", err)
+		return 1
+	}
+	defer func() { _ = conn.Close() }()
+
+	doneOut := make(chan struct{})
+	go func() {
+		defer close(doneOut)
+		_, _ = io.Copy(os.Stdout, conn)
+	}()
+	_, _ = io.Copy(conn, os.Stdin)
+	if uc, ok := conn.(*net.UnixConn); ok {
+		_ = uc.CloseWrite()
+	} else {
+		_ = conn.Close()
+	}
+	<-doneOut
+	return 0
+}
+
+func runDaemonFakeRemoteServer(args []string) int {
+	var sockPath string
+	for i := 0; i < len(args); i++ {
+		if args[i] == "--socket" && i+1 < len(args) {
+			sockPath = args[i+1]
+			i++
+		}
+	}
+	if sockPath == "" {
+		fmt.Fprintln(os.Stderr, "fake-remote-daemon: missing --socket")
+		return 2
+	}
+	srv, err := daemon.NewServer(daemon.ServerOptions{
+		SocketPath:        sockPath,
+		SkipLoginShellEnv: true,
+	})
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "fake-remote-daemon:", err)
+		return 1
+	}
+	defer func() { _ = srv.Close() }()
+	if err := srv.ListenAndServe(context.Background()); err != nil {
+		fmt.Fprintln(os.Stderr, "fake-remote-daemon:", err)
 		return 1
 	}
 	return 0

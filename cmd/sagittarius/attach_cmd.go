@@ -11,6 +11,7 @@ import (
 	"github.com/undeadindustries/sagittarius/internal/agent"
 	tuiclient "github.com/undeadindustries/sagittarius/internal/client"
 	"github.com/undeadindustries/sagittarius/internal/config"
+	"github.com/undeadindustries/sagittarius/internal/remote"
 	"github.com/undeadindustries/sagittarius/internal/session"
 	"github.com/undeadindustries/sagittarius/internal/ui"
 	"github.com/undeadindustries/sagittarius/internal/ui/bubbletea"
@@ -18,6 +19,45 @@ import (
 	"github.com/undeadindustries/sagittarius/pkg/client"
 	"github.com/undeadindustries/sagittarius/pkg/protocol"
 )
+
+func runBrainRemoteInteractive(screenReader, debug bool, opts runnerOptions) int {
+	configureInteractiveLogging(debug)
+
+	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt)
+	defer cancel()
+
+	if err := ensureCLIBrainRemoteConsent(opts.sshTarget, true); err != nil {
+		writeStartupError(err)
+		return 1
+	}
+
+	cli, _, stream, err := remote.DialBrainRemote(ctx, remote.BrainDialOptions{
+		HostID:        opts.sshTarget.Workspace.HostID,
+		Profile:       opts.sshTarget.Profile,
+		ClientName:    "sagittarius-tui-brain-remote",
+		ClientVersion: version.String(),
+		BatchMode:     false,
+	})
+	if err != nil {
+		writeStartupError(err)
+		return 1
+	}
+	defer func() {
+		_ = cli.Close()
+		_ = stream.Close()
+	}()
+
+	handle, err := openBrainRemoteSessionHandle(ctx, cli, opts.sshTarget.Workspace.Root, opts)
+	if err != nil {
+		writeStartupError(err)
+		return 1
+	}
+	handle.HostID = opts.sshTarget.Workspace.HostID
+	handle.Status.HostID = opts.sshTarget.Workspace.HostID
+	handle.Status.BrainRemote = true
+
+	return runAttachedTUIWithHandle(ctx, cli, handle, screenReader, opts)
+}
 
 func runAttach(attachRef string, screenReader, debug bool, opts runnerOptions) int {
 	configureInteractiveLogging(debug)
@@ -28,6 +68,10 @@ func runAttach(attachRef string, screenReader, debug bool, opts runnerOptions) i
 	attachRoot := opts.root
 	attachHostID := ""
 	if opts.sshTarget != nil {
+		if err := ensureCLIBrainRemoteConsent(opts.sshTarget, true); err != nil {
+			writeStartupError(err)
+			return 1
+		}
 		attachRoot = opts.sshTarget.Workspace.Root
 		attachHostID = opts.sshTarget.Workspace.HostID
 		if opts.sshTarget.Ephemeral {
@@ -109,6 +153,10 @@ func runAttach(attachRef string, screenReader, debug bool, opts runnerOptions) i
 		return 1
 	}
 
+	return runAttachedTUIWithHandle(ctx, cli, handle, screenReader, opts)
+}
+
+func runAttachedTUIWithHandle(ctx context.Context, cli *client.Client, handle *protocol.SessionHandle, screenReader bool, opts runnerOptions) int {
 	uiDocsRoot := handle.Root
 	if handle.HostID != "" {
 		uiDocsRoot = ""

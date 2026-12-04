@@ -68,6 +68,9 @@ type ServerOptions struct {
 	SSHBinary string
 	// SSHBaseEnv overrides os.Environ() before scrubbing when spawning `ssh`.
 	SSHBaseEnv []string
+	// BrainExtraArgs appends optional arguments (such as `--socket <path>` in
+	// tests) to `sagittarius daemon bridge` when dialing brain-remote hosts.
+	BrainExtraArgs []string
 	// ProvisionFunc installs or upgrades the remote sagittarius binary after
 	// explicit confirmation.
 	ProvisionFunc func(ctx context.Context, hostID string, prof config.RemoteHostProfile) (protocol.RemoteProvisionResult, error)
@@ -106,14 +109,16 @@ type Server struct {
 	bgCancel context.CancelFunc
 	bgWg     sync.WaitGroup
 
-	mu             sync.Mutex
-	ln             net.Listener
-	sessions       map[string]*managedSession
-	conns          map[*jsonrpc.Conn]struct{}
-	restartPending bool
-	idleShutdown   bool
-	closed         atomic.Bool
-	doneCh         chan struct{}
+	mu              sync.Mutex
+	ln              net.Listener
+	sessions        map[string]*managedSession
+	proxiedSessions map[string]*proxiedRemoteSession
+	brainPeers      map[string]*brainRemotePeer
+	conns           map[*jsonrpc.Conn]struct{}
+	restartPending  bool
+	idleShutdown    bool
+	closed          atomic.Bool
+	doneCh          chan struct{}
 }
 
 // NewServer constructs a daemon Server ready to Serve on a Listener or Conn.
@@ -147,19 +152,21 @@ func NewServer(opts ServerOptions) (*Server, error) {
 
 	bgCtx, bgCancel := context.WithCancel(context.Background())
 	s := &Server{
-		opts:      opts,
-		logger:    logger,
-		startedAt: time.Now().UTC(),
-		homeDir:   home,
-		expectedU: expectedUID,
-		storeReg:  storeReg,
-		envCache:  envCache,
-		lspPools:  newProjectLSPPools(),
-		bgCtx:     bgCtx,
-		bgCancel:  bgCancel,
-		sessions:  make(map[string]*managedSession),
-		conns:     make(map[*jsonrpc.Conn]struct{}),
-		doneCh:    make(chan struct{}),
+		opts:            opts,
+		logger:          logger,
+		startedAt:       time.Now().UTC(),
+		homeDir:         home,
+		expectedU:       expectedUID,
+		storeReg:        storeReg,
+		envCache:        envCache,
+		lspPools:        newProjectLSPPools(),
+		bgCtx:           bgCtx,
+		bgCancel:        bgCancel,
+		sessions:        make(map[string]*managedSession),
+		proxiedSessions: make(map[string]*proxiedRemoteSession),
+		brainPeers:      make(map[string]*brainRemotePeer),
+		conns:           make(map[*jsonrpc.Conn]struct{}),
+		doneCh:          make(chan struct{}),
 	}
 	s.remotePool = remote.NewPool(remote.PoolOptions{
 		BatchMode:     true,
@@ -305,6 +312,16 @@ func (s *Server) Close() error {
 		sessions = append(sessions, ms)
 		delete(s.sessions, id)
 	}
+	proxied := make([]*proxiedRemoteSession, 0, len(s.proxiedSessions))
+	for id, ps := range s.proxiedSessions {
+		proxied = append(proxied, ps)
+		delete(s.proxiedSessions, id)
+	}
+	peers := make([]*brainRemotePeer, 0, len(s.brainPeers))
+	for id, peer := range s.brainPeers {
+		peers = append(peers, peer)
+		delete(s.brainPeers, id)
+	}
 	s.mu.Unlock()
 
 	if ln != nil {
@@ -312,6 +329,12 @@ func (s *Server) Close() error {
 	}
 	for _, ms := range sessions {
 		_ = ms.Close("daemon_shutdown")
+	}
+	for _, ps := range proxied {
+		_ = ps.closeLocal()
+	}
+	for _, peer := range peers {
+		_ = peer.Close()
 	}
 	for _, c := range conns {
 		_ = c.Close()
@@ -471,10 +494,17 @@ func (s *Server) detachConnFromAllSessions(conn *jsonrpc.Conn) {
 	for _, ms := range s.sessions {
 		sessions = append(sessions, ms)
 	}
+	proxied := make([]*proxiedRemoteSession, 0, len(s.proxiedSessions))
+	for _, ps := range s.proxiedSessions {
+		proxied = append(proxied, ps)
+	}
 	s.mu.Unlock()
 
 	for _, ms := range sessions {
 		ms.Detach(conn)
+	}
+	for _, ps := range proxied {
+		ps.Detach(conn)
 	}
 }
 
@@ -532,11 +562,20 @@ func (s *Server) activeCounts() (sessions, turns int) {
 	for _, ms := range s.sessions {
 		list = append(list, ms)
 	}
+	proxied := make([]*proxiedRemoteSession, 0, len(s.proxiedSessions))
+	for _, ps := range s.proxiedSessions {
+		proxied = append(proxied, ps)
+	}
 	s.mu.Unlock()
 
-	sessions = len(list)
+	sessions = len(list) + len(proxied)
 	for _, ms := range list {
 		if ms.HasActiveTurn() {
+			turns++
+		}
+	}
+	for _, ps := range proxied {
+		if ps.HasActiveTurn() {
 			turns++
 		}
 	}
@@ -603,13 +642,13 @@ func (s *Server) registerHandlers(conn *jsonrpc.Conn) {
 	conn.Handle(protocol.MethodSessionClose, s.handleSessionClose)
 	conn.Handle(protocol.MethodSessionSnapshot, s.handleSessionSnapshot)
 
-	conn.Handle(protocol.MethodSessionPrompt, s.handleSessionPrompt)
-	conn.Handle(protocol.MethodSessionCancel, s.handleSessionCancel)
-	conn.Handle(protocol.MethodInteractionRespond, s.handleInteractionRespond)
+	s.registerSessionAware(conn, protocol.MethodSessionPrompt, s.handleSessionPrompt)
+	s.registerSessionAware(conn, protocol.MethodSessionCancel, s.handleSessionCancel)
+	s.registerSessionAware(conn, protocol.MethodInteractionRespond, s.handleInteractionRespond)
 
-	conn.Handle(protocol.MethodOpsList, s.handleOpsList)
-	conn.Handle(protocol.MethodOpsInvoke, s.handleOpsInvoke)
-	conn.Handle(protocol.MethodComplete, s.handleComplete)
+	s.registerSessionAware(conn, protocol.MethodOpsList, s.handleOpsList)
+	s.registerSessionAware(conn, protocol.MethodOpsInvoke, s.handleOpsInvoke)
+	s.registerSessionAware(conn, protocol.MethodComplete, s.handleComplete)
 
 	conn.Handle(protocol.MethodSettingsSchema, s.handleSettingsSchema)
 	conn.Handle(protocol.MethodSettingsGet, s.handleSettingsGet)
@@ -726,6 +765,24 @@ func (s *Server) handleProjectOpen(ctx context.Context, raw json.RawMessage) (an
 			return nil, pErr
 		}
 		ws.HostID = resolvedID
+		if prof.BrainRemote.Enabled {
+			peer, bErr := s.getBrainPeer(ctx, ws.HostID, prof)
+			if bErr != nil {
+				return nil, bErr
+			}
+			ref, oErr := peer.cli.ProjectOpen(ctx, ws.Root)
+			if oErr != nil {
+				return nil, oErr
+			}
+			if rws, wErr := storage.NewRemoteWorkspace(ws.HostID, ref.Root); wErr == nil {
+				ws = rws
+			}
+			slug, sErr := storage.ProjectSlug(ws.Key())
+			if sErr != nil {
+				return nil, sErr
+			}
+			return protocol.ProjectRef{Root: ws.Root, HostID: ws.HostID, Slug: slug, Sessions: ref.Sessions}, nil
+		}
 		resolvedRoot, rErr := remote.ResolveRemoteDir(ctx, s.probeOpts(prof), ws.Root)
 		if rErr != nil {
 			return nil, rErr
@@ -770,6 +827,24 @@ func (s *Server) handleProjectCreate(ctx context.Context, raw json.RawMessage) (
 			return nil, err
 		}
 		ws.HostID = resolvedID
+		if prof.BrainRemote.Enabled {
+			peer, bErr := s.getBrainPeer(ctx, ws.HostID, prof)
+			if bErr != nil {
+				return nil, bErr
+			}
+			ref, cErr := peer.cli.ProjectCreate(ctx, ws.Root, in.GitInit)
+			if cErr != nil {
+				return nil, cErr
+			}
+			if rws, wErr := storage.NewRemoteWorkspace(ws.HostID, ref.Root); wErr == nil {
+				ws = rws
+			}
+			slug, sErr := storage.ProjectSlug(ws.Key())
+			if sErr != nil {
+				return nil, sErr
+			}
+			return protocol.ProjectRef{Root: ws.Root, HostID: ws.HostID, Slug: slug, Sessions: ref.Sessions}, nil
+		}
 		resolvedRoot, err := remote.CreateRemoteDir(ctx, s.probeOpts(prof), ws.Root, in.GitInit)
 		if err != nil {
 			return nil, err
@@ -807,7 +882,7 @@ func (s *Server) handleProjectCreate(ctx context.Context, raw json.RawMessage) (
 	return protocol.ProjectRef{Root: root, Slug: slug, Sessions: 0}, nil
 }
 
-func (s *Server) handleSessionList(_ context.Context, raw json.RawMessage) (any, error) {
+func (s *Server) handleSessionList(ctx context.Context, raw json.RawMessage) (any, error) {
 	var in protocol.SessionListParams
 	if len(raw) > 0 {
 		if err := json.Unmarshal(raw, &in); err != nil {
@@ -824,8 +899,16 @@ func (s *Server) handleSessionList(_ context.Context, raw json.RawMessage) (any,
 			return nil, err
 		}
 		if ws.IsRemote() {
-			if _, resolvedID, pErr := s.lookupRemoteProfile(ws.HostID); pErr == nil {
+			prof, resolvedID, pErr := s.lookupRemoteProfile(ws.HostID)
+			if pErr == nil {
 				ws.HostID = resolvedID
+				if prof.BrainRemote.Enabled {
+					remoteSessions, bErr := s.listBrainRemoteSessions(ctx, ws.HostID, ws.Root, in.Scope, prof)
+					if bErr != nil {
+						return nil, bErr
+					}
+					return protocol.SessionListResult{Sessions: remoteSessions}, nil
+				}
 			}
 		}
 		key := ws.Key()
@@ -843,8 +926,16 @@ func (s *Server) handleSessionList(_ context.Context, raw json.RawMessage) (any,
 			return nil, err
 		}
 		if filterHostOnly != "" {
-			if _, resolvedID, pErr := s.lookupRemoteProfile(filterHostOnly); pErr == nil {
+			prof, resolvedID, pErr := s.lookupRemoteProfile(filterHostOnly)
+			if pErr == nil {
 				filterHostOnly = resolvedID
+				if prof.BrainRemote.Enabled {
+					remoteSessions, bErr := s.listBrainRemoteSessions(ctx, filterHostOnly, "", in.Scope, prof)
+					if bErr != nil {
+						return nil, bErr
+					}
+					return protocol.SessionListResult{Sessions: remoteSessions}, nil
+				}
 			}
 		}
 		for k, slug := range allProjects {
@@ -862,6 +953,10 @@ func (s *Server) handleSessionList(_ context.Context, raw json.RawMessage) (any,
 	liveIDs := make(map[string]*managedSession, len(s.sessions))
 	for id, ms := range s.sessions {
 		liveIDs[id] = ms
+	}
+	proxiedLive := make(map[string]*proxiedRemoteSession, len(s.proxiedSessions))
+	for id, ps := range s.proxiedSessions {
+		proxiedLive[id] = ps
 	}
 	s.mu.Unlock()
 
@@ -938,6 +1033,34 @@ func (s *Server) handleSessionList(_ context.Context, raw json.RawMessage) (any,
 			Updated:   updated,
 		})
 	}
+	for id, ps := range proxiedLive {
+		if seen[id] {
+			continue
+		}
+		psKey := ps.ws.Key()
+		if filterKey != "" && filterKey != psKey {
+			continue
+		}
+		if filterHostOnly != "" && ps.ws.HostID != filterHostOnly {
+			continue
+		}
+		h := ps.Handle()
+		slug, _ := storage.ProjectSlug(psKey)
+		updated := ""
+		if ts := ps.lastActive.Load(); ts > 0 {
+			updated = time.Unix(0, ts).UTC().Format(time.RFC3339Nano)
+		}
+		out = append(out, protocol.SessionSummary{
+			SessionID: id,
+			Slug:      slug,
+			Root:      ps.ws.Root,
+			HostID:    ps.ws.HostID,
+			Title:     "Remote chat",
+			Model:     h.Model,
+			Live:      true,
+			Updated:   updated,
+		})
+	}
 	return protocol.SessionListResult{Sessions: out}, nil
 }
 
@@ -946,7 +1069,7 @@ func (s *Server) handleSessionNew(ctx context.Context, raw json.RawMessage) (any
 	if err := json.Unmarshal(raw, &in); err != nil {
 		return nil, &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: err.Error()}
 	}
-	ms, created, err := s.openManagedSession(ctx, openManagedParams{
+	p := openManagedParams{
 		root:     in.Root,
 		hostID:   in.HostID,
 		mode:     in.Mode,
@@ -954,7 +1077,24 @@ func (s *Server) handleSessionNew(ctx context.Context, raw json.RawMessage) (any
 		approval: in.Approval,
 		yolo:     in.Yolo,
 		readOnly: in.ReadOnly,
-	})
+	}
+	if ws, wErr := s.resolveWorkspaceArg(in.HostID, in.Root, "workspace root"); wErr == nil && ws.IsRemote() {
+		prof, resolvedID, pErr := s.lookupRemoteProfile(ws.HostID)
+		if pErr != nil {
+			return nil, pErr
+		}
+		ws.HostID = resolvedID
+		if prof.BrainRemote.Enabled {
+			ps, created, bErr := s.openBrainRemoteSession(ctx, ws, prof, p)
+			if bErr != nil {
+				return nil, bErr
+			}
+			h := ps.Handle()
+			h.Created = created
+			return h, nil
+		}
+	}
+	ms, created, err := s.openManagedSession(ctx, p)
 	if err != nil {
 		return nil, err
 	}
@@ -978,8 +1118,12 @@ func (s *Server) handleSessionResume(ctx context.Context, raw json.RawMessage) (
 		s.mu.Unlock()
 		return existing.Handle(), nil
 	}
+	if existingProxied, ok := s.proxiedSessions[strings.TrimSpace(in.Ref)]; ok {
+		s.mu.Unlock()
+		return existingProxied.Handle(), nil
+	}
 	s.mu.Unlock()
-	if strings.TrimSpace(in.Ref) == session.ResumeLatest && strings.TrimSpace(in.Root) != "" {
+	if isLatestSessionRef(in.Ref) && strings.TrimSpace(in.Root) != "" {
 		ws, err := s.resolveWorkspaceArg(in.HostID, in.Root, "workspace root")
 		if err != nil {
 			return nil, err
@@ -991,13 +1135,17 @@ func (s *Server) handleSessionResume(ctx context.Context, raw json.RawMessage) (
 		}
 		s.mu.Lock()
 		latest := s.latestLiveSessionLocked(ws.Key())
+		latestProxied := s.latestProxiedSessionLocked(ws.Key())
 		s.mu.Unlock()
 		if latest != nil {
 			return latest.Handle(), nil
 		}
+		if latestProxied != nil {
+			return latestProxied.Handle(), nil
+		}
 	}
 
-	ms, created, err := s.openManagedSession(ctx, openManagedParams{
+	p := openManagedParams{
 		root:     in.Root,
 		hostID:   in.HostID,
 		resume:   in.Ref,
@@ -1006,7 +1154,25 @@ func (s *Server) handleSessionResume(ctx context.Context, raw json.RawMessage) (
 		approval: in.Approval,
 		yolo:     in.Yolo,
 		readOnly: in.ReadOnly,
-	})
+	}
+	if ws, wErr := s.resolveWorkspaceArg(in.HostID, in.Root, "workspace root"); wErr == nil && ws.IsRemote() {
+		prof, resolvedID, pErr := s.lookupRemoteProfile(ws.HostID)
+		if pErr != nil {
+			return nil, pErr
+		}
+		ws.HostID = resolvedID
+		if prof.BrainRemote.Enabled {
+			ps, created, bErr := s.openBrainRemoteSession(ctx, ws, prof, p)
+			if bErr != nil {
+				return nil, bErr
+			}
+			h := ps.Handle()
+			h.Created = created
+			return h, nil
+		}
+	}
+
+	ms, created, err := s.openManagedSession(ctx, p)
 	if err != nil {
 		return nil, err
 	}
@@ -1244,6 +1410,9 @@ func (s *Server) handleSessionAttach(_ context.Context, conn *jsonrpc.Conn, raw 
 	if err := json.Unmarshal(raw, &in); err != nil {
 		return nil, &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: err.Error()}
 	}
+	if ps := s.lookupProxiedSession(in.SessionID); ps != nil {
+		return ps.Attach(conn, in.AfterSeq), nil
+	}
 	ms, err := s.lookupSession(in.SessionID)
 	if err != nil {
 		return nil, err
@@ -1256,6 +1425,10 @@ func (s *Server) handleSessionDetach(_ context.Context, conn *jsonrpc.Conn, raw 
 	if err := json.Unmarshal(raw, &in); err != nil {
 		return nil, &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: err.Error()}
 	}
+	if ps := s.lookupProxiedSession(in.SessionID); ps != nil {
+		ps.Detach(conn)
+		return map[string]bool{"ok": true}, nil
+	}
 	ms, err := s.lookupSession(in.SessionID)
 	if err != nil {
 		return nil, err
@@ -1264,17 +1437,27 @@ func (s *Server) handleSessionDetach(_ context.Context, conn *jsonrpc.Conn, raw 
 	return map[string]bool{"ok": true}, nil
 }
 
-func (s *Server) handleSessionClose(_ context.Context, raw json.RawMessage) (any, error) {
+func (s *Server) handleSessionClose(ctx context.Context, raw json.RawMessage) (any, error) {
 	var in protocol.SessionIDParams
 	if err := json.Unmarshal(raw, &in); err != nil {
 		return nil, &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: err.Error()}
 	}
+	sid := strings.TrimSpace(in.SessionID)
 	s.mu.Lock()
-	ms, ok := s.sessions[strings.TrimSpace(in.SessionID)]
+	ms, ok := s.sessions[sid]
 	if ok {
 		delete(s.sessions, ms.id)
 	}
+	ps, okProxied := s.proxiedSessions[sid]
+	if okProxied {
+		delete(s.proxiedSessions, ps.id)
+	}
 	s.mu.Unlock()
+	if okProxied {
+		_ = ps.closeLocal()
+		_ = ps.peer.cli.SessionClose(ctx, sid)
+		return map[string]bool{"ok": true}, nil
+	}
 	if !ok {
 		return nil, &jsonrpc.RPCError{Code: protocol.ErrCodeUnknownSession, Message: fmt.Sprintf("unknown session %q", in.SessionID)}
 	}
@@ -1282,10 +1465,13 @@ func (s *Server) handleSessionClose(_ context.Context, raw json.RawMessage) (any
 	return map[string]bool{"ok": true}, nil
 }
 
-func (s *Server) handleSessionSnapshot(_ context.Context, raw json.RawMessage) (any, error) {
+func (s *Server) handleSessionSnapshot(ctx context.Context, raw json.RawMessage) (any, error) {
 	var in protocol.SessionIDParams
 	if err := json.Unmarshal(raw, &in); err != nil {
 		return nil, &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: err.Error()}
+	}
+	if ps := s.lookupProxiedSession(in.SessionID); ps != nil {
+		return ps.Snapshot(ctx)
 	}
 	ms, err := s.lookupSession(in.SessionID)
 	if err != nil {
@@ -1543,6 +1729,9 @@ func (s *Server) handleSettingsGet(ctx context.Context, raw json.RawMessage) (an
 			return nil, &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: err.Error()}
 		}
 	}
+	if res, handled, fwdErr := s.maybeForwardBrainRemoteSettings(ctx, protocol.MethodSettingsGet, in.Scope, in.HostID, in.Root, raw); handled {
+		return res, fwdErr
+	}
 	scope, err := parseSettingScope(in.Scope)
 	if err != nil {
 		return nil, err
@@ -1595,6 +1784,9 @@ func (s *Server) handleSettingsSet(ctx context.Context, raw json.RawMessage) (an
 	if err := json.Unmarshal(raw, &in); err != nil {
 		return nil, &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: err.Error()}
 	}
+	if res, handled, fwdErr := s.maybeForwardBrainRemoteSettings(ctx, protocol.MethodSettingsSet, in.Scope, in.HostID, in.Root, raw); handled {
+		return res, fwdErr
+	}
 	scope, err := parseSettingScope(in.Scope)
 	if err != nil {
 		return nil, err
@@ -1620,6 +1812,9 @@ func (s *Server) handleSettingsClear(ctx context.Context, raw json.RawMessage) (
 	var in protocol.SettingsClearParams
 	if err := json.Unmarshal(raw, &in); err != nil {
 		return nil, &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: err.Error()}
+	}
+	if res, handled, fwdErr := s.maybeForwardBrainRemoteSettings(ctx, protocol.MethodSettingsClear, in.Scope, in.HostID, in.Root, raw); handled {
+		return res, fwdErr
 	}
 	scope, err := parseSettingScope(in.Scope)
 	if err != nil {

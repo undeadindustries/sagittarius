@@ -1,0 +1,749 @@
+package daemon
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"sort"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/undeadindustries/sagittarius/internal/config"
+	"github.com/undeadindustries/sagittarius/internal/remote"
+	"github.com/undeadindustries/sagittarius/internal/session"
+	"github.com/undeadindustries/sagittarius/internal/storage"
+	"github.com/undeadindustries/sagittarius/internal/version"
+	"github.com/undeadindustries/sagittarius/pkg/client"
+	"github.com/undeadindustries/sagittarius/pkg/protocol"
+	"github.com/undeadindustries/sagittarius/pkg/protocol/jsonrpc"
+)
+
+type brainRemotePeer struct {
+	hostID string
+	ready  chan struct{}
+
+	cli    *client.Client
+	stream *remote.SSHStream
+	err    error
+
+	closeOnce sync.Once
+}
+
+func (p *brainRemotePeer) alive() bool {
+	select {
+	case <-p.ready:
+		if p.err != nil || p.cli == nil {
+			return false
+		}
+		select {
+		case <-p.cli.Done():
+			return false
+		default:
+			return true
+		}
+	default:
+		// Dial still in flight.
+		return true
+	}
+}
+
+func (p *brainRemotePeer) Close() error {
+	var firstErr error
+	p.closeOnce.Do(func() {
+		select {
+		case <-p.ready:
+		default:
+			return
+		}
+		if p.cli != nil {
+			if err := p.cli.Close(); err != nil && firstErr == nil {
+				firstErr = err
+			}
+		}
+		if p.stream != nil {
+			if err := p.stream.Close(); err != nil && firstErr == nil {
+				firstErr = err
+			}
+		}
+	})
+	return firstErr
+}
+
+type proxiedRemoteSession struct {
+	id             string
+	ws             storage.Workspace
+	peer           *brainRemotePeer
+	ring           *eventRing
+	subQueueCap    int
+	coalesceWindow time.Duration
+	unsub          func()
+	onSessionDead  func(string)
+
+	mu           sync.Mutex
+	handle       protocol.SessionHandle
+	activeTurnID string
+	hostStateVal string
+	pending      map[string]protocol.InteractionPayload
+	subSeq       atomic.Uint64
+	subs         map[uint64]*subscriber
+	connSubs     map[*jsonrpc.Conn]uint64
+	lastActive   atomic.Int64
+	closed       bool
+}
+
+func newProxiedRemoteSession(
+	peer *brainRemotePeer,
+	handle protocol.SessionHandle,
+	ws storage.Workspace,
+	ringMaxEvents, ringMaxBytes, subQueueCap int,
+	coalesceWindow time.Duration,
+	onDead func(string),
+) *proxiedRemoteSession {
+	stampBrainRemoteHandle(&handle, ws.HostID, string(remote.StateReady))
+	ps := &proxiedRemoteSession{
+		id:             handle.SessionID,
+		ws:             ws,
+		peer:           peer,
+		ring:           newEventRing(ringMaxEvents, ringMaxBytes),
+		subQueueCap:    subQueueCap,
+		coalesceWindow: coalesceWindow,
+		onSessionDead:  onDead,
+		handle:         handle,
+		hostStateVal:   string(remote.StateReady),
+		pending:        make(map[string]protocol.InteractionPayload),
+		subs:           make(map[uint64]*subscriber),
+		connSubs:       make(map[*jsonrpc.Conn]uint64),
+	}
+	ps.lastActive.Store(time.Now().UnixNano())
+	ps.unsub = peer.cli.SubscribeSession(ps.id, ps.onRemoteEvent)
+	return ps
+}
+
+func stampBrainRemoteStatus(st *protocol.StatusSnapshot, hostID, hostState string) {
+	if st == nil {
+		return
+	}
+	st.HostID = hostID
+	if hostState != "" {
+		st.HostState = hostState
+	} else if st.HostState == "" {
+		st.HostState = string(remote.StateReady)
+	}
+	st.BrainRemote = true
+}
+
+func stampBrainRemoteHandle(h *protocol.SessionHandle, hostID, hostState string) {
+	if h == nil {
+		return
+	}
+	h.HostID = hostID
+	stampBrainRemoteStatus(&h.Status, hostID, hostState)
+}
+
+func (ps *proxiedRemoteSession) hostState() string {
+	ps.mu.Lock()
+	defer ps.mu.Unlock()
+	return ps.hostStateVal
+}
+
+func (ps *proxiedRemoteSession) setHostState(state, errMsg string) {
+	ps.mu.Lock()
+	if ps.closed {
+		ps.mu.Unlock()
+		return
+	}
+	ps.hostStateVal = state
+	stampBrainRemoteStatus(&ps.handle.Status, ps.ws.HostID, state)
+	stCopy := ps.handle.Status
+	ps.mu.Unlock()
+
+	ps.emitLocal(protocol.Event{
+		SessionID: ps.id,
+		Type:      protocol.EventRemoteState,
+		HostID:    ps.ws.HostID,
+		Root:      ps.ws.Root,
+		HostState: state,
+		Text:      errMsg,
+	})
+	ps.emitLocal(protocol.Event{
+		SessionID: ps.id,
+		Type:      protocol.EventStatus,
+		Status:    &stCopy,
+	})
+}
+
+func (ps *proxiedRemoteSession) Handle() protocol.SessionHandle {
+	ps.mu.Lock()
+	h := ps.handle
+	ps.mu.Unlock()
+	h.LatestSeq = ps.ring.LatestSeq()
+	stampBrainRemoteHandle(&h, ps.ws.HostID, h.Status.HostState)
+	return h
+}
+
+func (ps *proxiedRemoteSession) updateHandle(h protocol.SessionHandle) {
+	ps.mu.Lock()
+	state := ps.hostStateVal
+	stampBrainRemoteHandle(&h, ps.ws.HostID, state)
+	ps.handle = h
+	ps.mu.Unlock()
+	ps.lastActive.Store(time.Now().UnixNano())
+}
+
+func (ps *proxiedRemoteSession) HasActiveTurn() bool {
+	ps.mu.Lock()
+	defer ps.mu.Unlock()
+	return ps.activeTurnID != ""
+}
+
+func (ps *proxiedRemoteSession) onRemoteEvent(ev protocol.Event) {
+	ps.lastActive.Store(time.Now().UnixNano())
+
+	ps.mu.Lock()
+	if ps.closed {
+		ps.mu.Unlock()
+		return
+	}
+	state := ps.hostStateVal
+	if ev.Status != nil {
+		cp := *ev.Status
+		stampBrainRemoteStatus(&cp, ps.ws.HostID, state)
+		ev.Status = &cp
+		ps.handle.Status = cp
+		if cp.Mode != "" {
+			ps.handle.Mode = cp.Mode
+		}
+		if cp.Model != "" {
+			ps.handle.Model = cp.Model
+		}
+		if cp.Provider != "" {
+			ps.handle.Provider = cp.Provider
+		}
+	}
+	if ev.TurnID != "" && ev.Type != protocol.EventTurnDone {
+		ps.activeTurnID = ev.TurnID
+	}
+	switch ev.Type {
+	case protocol.EventTurnDone:
+		ps.activeTurnID = ""
+	case protocol.EventInteractionRequest:
+		if ev.Interaction != nil && ev.Interaction.InteractionID != "" {
+			ps.pending[ev.Interaction.InteractionID] = *ev.Interaction
+		}
+	case protocol.EventInteractionResolved:
+		if ev.InteractionID != "" {
+			delete(ps.pending, ev.InteractionID)
+		}
+	}
+	ps.mu.Unlock()
+
+	ps.emitLocal(ev)
+
+	if ev.Type == protocol.EventSessionClosed {
+		_ = ps.closeLocal()
+		if ps.onSessionDead != nil {
+			ps.onSessionDead(ps.id)
+		}
+	}
+}
+
+func (ps *proxiedRemoteSession) emitLocal(ev protocol.Event) {
+	ev.SessionID = ps.id
+	seqEv := ps.ring.Append(ev)
+
+	ps.mu.Lock()
+	if ps.closed {
+		ps.mu.Unlock()
+		return
+	}
+	subs := make([]*subscriber, 0, len(ps.subs))
+	for _, sub := range ps.subs {
+		subs = append(subs, sub)
+	}
+	ps.mu.Unlock()
+
+	for _, sub := range subs {
+		sub.Enqueue(seqEv)
+	}
+}
+
+func (ps *proxiedRemoteSession) Attach(conn *jsonrpc.Conn, afterSeq uint64) protocol.SessionAttachResult {
+	ps.mu.Lock()
+	if prevID, exists := ps.connSubs[conn]; exists {
+		if oldSub, ok := ps.subs[prevID]; ok {
+			oldSub.Close()
+			delete(ps.subs, prevID)
+		}
+		delete(ps.connSubs, conn)
+	}
+
+	replayed, _, resync := ps.ring.ReplayAfter(afterSeq)
+	pending := make([]protocol.InteractionPayload, 0, len(ps.pending))
+	for _, item := range ps.pending {
+		pending = append(pending, item)
+	}
+	sort.Slice(pending, func(i, j int) bool {
+		return pending[i].InteractionID < pending[j].InteractionID
+	})
+
+	subID := ps.subSeq.Add(1)
+	sub := newSubscriber(subID, ps.id, conn, ps.subQueueCap, ps.coalesceWindow, func(stalledID uint64) {
+		ps.mu.Lock()
+		if cur, ok := ps.subs[stalledID]; ok {
+			delete(ps.subs, stalledID)
+			if ps.connSubs[cur.conn] == stalledID {
+				delete(ps.connSubs, cur.conn)
+			}
+		}
+		ps.mu.Unlock()
+	})
+	if !resync {
+		sub.SeedReplay(replayed)
+		ps.subs[subID] = sub
+		ps.connSubs[conn] = subID
+	} else {
+		sub.Close()
+	}
+	ps.mu.Unlock()
+
+	return protocol.SessionAttachResult{
+		Session:        ps.Handle(),
+		ReplayedEvents: len(replayed),
+		ResyncRequired: resync,
+		Pending:        pending,
+	}
+}
+
+func (ps *proxiedRemoteSession) Detach(conn *jsonrpc.Conn) {
+	ps.mu.Lock()
+	id, ok := ps.connSubs[conn]
+	var sub *subscriber
+	if ok {
+		sub = ps.subs[id]
+		delete(ps.subs, id)
+		delete(ps.connSubs, conn)
+	}
+	ps.mu.Unlock()
+	if sub != nil {
+		sub.Close()
+	}
+}
+
+func (ps *proxiedRemoteSession) Snapshot(ctx context.Context) (*protocol.SessionSnapshotResult, error) {
+	snap, err := ps.peer.cli.SessionSnapshot(ctx, ps.id)
+	if err != nil {
+		return nil, err
+	}
+	state := ps.hostState()
+	stampBrainRemoteHandle(&snap.Session, ps.ws.HostID, state)
+	latest := ps.ring.LatestSeq()
+	snap.LatestSeq = latest
+	snap.Session.LatestSeq = latest
+	ps.updateHandle(snap.Session)
+	return snap, nil
+}
+
+func (ps *proxiedRemoteSession) forwardRPC(ctx context.Context, method string, raw json.RawMessage) (any, error) {
+	ps.lastActive.Store(time.Now().UnixNano())
+	res, err := ps.peer.cli.CallRaw(ctx, method, raw)
+	if err != nil {
+		return nil, err
+	}
+	state := ps.hostState()
+	switch method {
+	case protocol.MethodSessionPrompt:
+		var pr protocol.PromptResult
+		if json.Unmarshal(res, &pr) == nil && pr.TurnID != "" {
+			ps.mu.Lock()
+			ps.activeTurnID = pr.TurnID
+			ps.mu.Unlock()
+		}
+	case protocol.MethodProvidersSwitch:
+		var st protocol.StatusSnapshot
+		if json.Unmarshal(res, &st) == nil {
+			stampBrainRemoteStatus(&st, ps.ws.HostID, state)
+			return st, nil
+		}
+	case protocol.MethodSessionYolo:
+		var yr protocol.SessionYoloResult
+		if json.Unmarshal(res, &yr) == nil {
+			stampBrainRemoteStatus(&yr.Status, ps.ws.HostID, state)
+			return yr, nil
+		}
+	case protocol.MethodOnboardingComplete:
+		var h protocol.SessionHandle
+		if json.Unmarshal(res, &h) == nil {
+			stampBrainRemoteHandle(&h, ps.ws.HostID, state)
+			ps.updateHandle(h)
+			return h, nil
+		}
+	case protocol.MethodModelsSelect:
+		var mr protocol.ModelsSelectResult
+		if json.Unmarshal(res, &mr) == nil {
+			stampBrainRemoteHandle(&mr.Session, ps.ws.HostID, state)
+			ps.updateHandle(mr.Session)
+			return mr, nil
+		}
+	case protocol.MethodReasoningCycle:
+		var rr protocol.ReasoningCycleResult
+		if json.Unmarshal(res, &rr) == nil {
+			stampBrainRemoteStatus(&rr.Status, ps.ws.HostID, state)
+			return rr, nil
+		}
+	case protocol.MethodPromptsSelect:
+		var pr protocol.PromptsSelectResult
+		if json.Unmarshal(res, &pr) == nil {
+			stampBrainRemoteStatus(&pr.Status, ps.ws.HostID, state)
+			return pr, nil
+		}
+	}
+	return res, nil
+}
+
+func (ps *proxiedRemoteSession) closeLocal() error {
+	ps.mu.Lock()
+	if ps.closed {
+		ps.mu.Unlock()
+		return nil
+	}
+	ps.closed = true
+	subs := make([]*subscriber, 0, len(ps.subs))
+	for id, sub := range ps.subs {
+		subs = append(subs, sub)
+		delete(ps.subs, id)
+	}
+	ps.connSubs = make(map[*jsonrpc.Conn]uint64)
+	ps.mu.Unlock()
+
+	if ps.unsub != nil {
+		ps.unsub()
+	}
+	for _, sub := range subs {
+		sub.Drain(50 * time.Millisecond)
+	}
+	return nil
+}
+
+func requireBrainRemoteConsent(hostID string, prof config.RemoteHostProfile) error {
+	if prof.BrainRemote.HasValidConsent() {
+		return nil
+	}
+	return &jsonrpc.RPCError{
+		Code: protocol.ErrCodeConsentRequired,
+		Message: fmt.Sprintf(
+			"brain-remote mode on host %q requires explicit per-host consent (consent version %d)",
+			hostID,
+			config.CurrentBrainRemoteConsentVersion,
+		),
+	}
+}
+
+func (s *Server) getBrainPeer(ctx context.Context, hostID string, prof config.RemoteHostProfile) (*brainRemotePeer, error) {
+	if err := requireBrainRemoteConsent(hostID, prof); err != nil {
+		return nil, err
+	}
+
+	s.mu.Lock()
+	if s.closed.Load() {
+		s.mu.Unlock()
+		return nil, fmt.Errorf("daemon is shutting down")
+	}
+	if s.brainPeers == nil {
+		s.brainPeers = make(map[string]*brainRemotePeer)
+	}
+	existing := s.brainPeers[hostID]
+	if existing != nil && existing.alive() {
+		s.mu.Unlock()
+		select {
+		case <-existing.ready:
+			if existing.err != nil {
+				return nil, existing.err
+			}
+			return existing, nil
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+
+	peer := &brainRemotePeer{
+		hostID: hostID,
+		ready:  make(chan struct{}),
+	}
+	s.brainPeers[hostID] = peer
+	s.mu.Unlock()
+
+	cli, _, stream, err := remote.DialBrainRemote(ctx, remote.BrainDialOptions{
+		HostID:          hostID,
+		Profile:         prof,
+		ClientName:      "sagittarius-daemon-proxy",
+		ClientVersion:   version.String(),
+		BatchMode:       true,
+		SSHBinary:       s.opts.SSHBinary,
+		BaseEnv:         s.opts.SSHBaseEnv,
+		ExtraRemoteArgs: s.opts.BrainExtraArgs,
+	})
+	if err != nil {
+		peer.err = &jsonrpc.RPCError{
+			Code:    protocol.ErrCodeHostUnavailable,
+			Message: fmt.Sprintf("brain-remote connect %q: %v", hostID, err),
+		}
+		close(peer.ready)
+		s.mu.Lock()
+		if s.brainPeers[hostID] == peer {
+			delete(s.brainPeers, hostID)
+		}
+		s.mu.Unlock()
+		return nil, peer.err
+	}
+
+	peer.cli = cli
+	peer.stream = stream
+	close(peer.ready)
+
+	s.spawnBackground(func(bgCtx context.Context) {
+		select {
+		case <-cli.Done():
+		case <-bgCtx.Done():
+			return
+		}
+		s.mu.Lock()
+		if s.brainPeers[hostID] == peer {
+			delete(s.brainPeers, hostID)
+		}
+		var affected []*proxiedRemoteSession
+		for _, ps := range s.proxiedSessions {
+			if ps.peer == peer {
+				affected = append(affected, ps)
+			}
+		}
+		s.mu.Unlock()
+		for _, ps := range affected {
+			ps.setHostState(string(remote.StateDown), "remote daemon bridge disconnected")
+		}
+	})
+	return peer, nil
+}
+
+func (s *Server) lookupProxiedSession(sessionID string) *proxiedRemoteSession {
+	sessionID = strings.TrimSpace(sessionID)
+	if sessionID == "" {
+		return nil
+	}
+	s.mu.Lock()
+	ps := s.proxiedSessions[sessionID]
+	s.mu.Unlock()
+	return ps
+}
+
+func (s *Server) latestProxiedSessionLocked(workspaceKey string) *proxiedRemoteSession {
+	var best *proxiedRemoteSession
+	var bestAt int64
+	for _, ps := range s.proxiedSessions {
+		if ps.ws.Key() != workspaceKey {
+			continue
+		}
+		at := ps.lastActive.Load()
+		if best == nil || at > bestAt || (at == bestAt && ps.id > best.id) {
+			best, bestAt = ps, at
+		}
+	}
+	return best
+}
+
+func (s *Server) ensureProxiedSession(ctx context.Context, peer *brainRemotePeer, h protocol.SessionHandle, ws storage.Workspace) (*proxiedRemoteSession, error) {
+	s.mu.Lock()
+	if s.proxiedSessions == nil {
+		s.proxiedSessions = make(map[string]*proxiedRemoteSession)
+	}
+	if existing, ok := s.proxiedSessions[h.SessionID]; ok && existing.peer == peer && !existing.closed {
+		s.mu.Unlock()
+		existing.updateHandle(h)
+		return existing, nil
+	}
+	s.mu.Unlock()
+
+	ps := newProxiedRemoteSession(
+		peer,
+		h,
+		ws,
+		s.opts.RingMaxEvents,
+		s.opts.RingMaxBytes,
+		s.opts.SubQueueCap,
+		s.opts.CoalesceWindow,
+		func(deadID string) {
+			s.mu.Lock()
+			delete(s.proxiedSessions, deadID)
+			s.mu.Unlock()
+		},
+	)
+	if _, err := peer.cli.SessionAttach(ctx, h.SessionID, 0); err != nil {
+		_ = ps.closeLocal()
+		return nil, err
+	}
+
+	s.mu.Lock()
+	if existing, ok := s.proxiedSessions[h.SessionID]; ok && existing.peer == peer && !existing.closed {
+		s.mu.Unlock()
+		_ = ps.closeLocal()
+		existing.updateHandle(h)
+		return existing, nil
+	}
+	s.proxiedSessions[h.SessionID] = ps
+	s.mu.Unlock()
+	return ps, nil
+}
+
+func (s *Server) openBrainRemoteSession(ctx context.Context, ws storage.Workspace, prof config.RemoteHostProfile, p openManagedParams) (*proxiedRemoteSession, bool, error) {
+	peer, err := s.getBrainPeer(ctx, ws.HostID, prof)
+	if err != nil {
+		return nil, false, err
+	}
+
+	var handle *protocol.SessionHandle
+	if strings.TrimSpace(p.resume) != "" {
+		handle, err = peer.cli.SessionResume(ctx, protocol.SessionResumeParams{
+			Root:     ws.Root,
+			Ref:      p.resume,
+			Mode:     p.mode,
+			Model:    p.model,
+			Approval: p.approval,
+			Yolo:     p.yolo,
+			ReadOnly: p.readOnly,
+		})
+	} else {
+		handle, err = peer.cli.SessionNew(ctx, protocol.SessionNewParams{
+			Root:     ws.Root,
+			Mode:     p.mode,
+			Model:    p.model,
+			Approval: p.approval,
+			Yolo:     p.yolo,
+			ReadOnly: p.readOnly,
+		})
+	}
+	if err != nil {
+		return nil, false, err
+	}
+	if resolvedWs, wErr := storage.NewRemoteWorkspace(ws.HostID, handle.Root); wErr == nil {
+		ws = resolvedWs
+	}
+	_, _ = storage.ProjectSlug(ws.Key())
+
+	created := handle.Created
+	ps, err := s.ensureProxiedSession(ctx, peer, *handle, ws)
+	if err != nil {
+		return nil, false, err
+	}
+	return ps, created, nil
+}
+
+// registerSessionAware wraps local so any request carrying a sessionId owned by
+// a brain-remote proxiedRemoteSession is forwarded transparently to the remote
+// host's daemon.
+func (s *Server) registerSessionAware(conn *jsonrpc.Conn, method string, local jsonrpc.Handler) {
+	conn.Handle(method, func(ctx context.Context, raw json.RawMessage) (any, error) {
+		if len(raw) > 0 {
+			var probe struct {
+				SessionID string `json:"sessionId"`
+			}
+			if json.Unmarshal(raw, &probe) == nil && strings.TrimSpace(probe.SessionID) != "" {
+				if ps := s.lookupProxiedSession(probe.SessionID); ps != nil {
+					return ps.forwardRPC(ctx, method, raw)
+				}
+			}
+		}
+		res, err := local(ctx, raw)
+		if err != nil && method == protocol.MethodInteractionRespond && client.IsRPCErrorCode(err, protocol.ErrCodeAlreadyResolved) {
+			s.mu.Lock()
+			proxied := make([]*proxiedRemoteSession, 0, len(s.proxiedSessions))
+			for _, ps := range s.proxiedSessions {
+				proxied = append(proxied, ps)
+			}
+			s.mu.Unlock()
+			for _, ps := range proxied {
+				if fwdRes, fwdErr := ps.forwardRPC(ctx, method, raw); fwdErr == nil {
+					return fwdRes, nil
+				}
+			}
+		}
+		return res, err
+	})
+}
+
+func (s *Server) listBrainRemoteSessions(ctx context.Context, hostID, root, scope string, prof config.RemoteHostProfile) ([]protocol.SessionSummary, error) {
+	peer, err := s.getBrainPeer(ctx, hostID, prof)
+	if err != nil {
+		return nil, err
+	}
+	res, err := peer.cli.SessionList(ctx, root, scope)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]protocol.SessionSummary, 0, len(res.Sessions))
+	for _, item := range res.Sessions {
+		item.HostID = hostID
+		if item.Root != "" {
+			if ws, wErr := storage.NewRemoteWorkspace(hostID, item.Root); wErr == nil {
+				if slug, sErr := storage.ProjectSlug(ws.Key()); sErr == nil {
+					item.Slug = slug
+				}
+			}
+		}
+		out = append(out, item)
+	}
+	return out, nil
+}
+
+func (s *Server) maybeForwardBrainRemoteSettings(ctx context.Context, method, rawScope, rawHostID, rawRoot string, raw json.RawMessage) (any, bool, error) {
+	if strings.TrimSpace(rawHostID) == "" && !storage.IsRemoteWorkspaceKey(rawRoot) {
+		return nil, false, nil
+	}
+	ws, err := s.resolveWorkspaceArg(rawHostID, rawRoot, "root")
+	if err != nil {
+		return nil, false, nil
+	}
+	if !ws.IsRemote() {
+		return nil, false, nil
+	}
+	prof, resolvedID, err := s.lookupRemoteProfile(ws.HostID)
+	if err != nil {
+		return nil, true, err
+	}
+	if !prof.BrainRemote.Enabled {
+		return nil, false, nil
+	}
+	ws.HostID = resolvedID
+	peer, err := s.getBrainPeer(ctx, ws.HostID, prof)
+	if err != nil {
+		return nil, true, err
+	}
+
+	var payload map[string]any
+	if err := json.Unmarshal(raw, &payload); err != nil {
+		return nil, true, &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: err.Error()}
+	}
+	delete(payload, "hostId")
+	if strings.TrimSpace(rawScope) == "" || strings.EqualFold(strings.TrimSpace(rawScope), "global") {
+		payload["root"] = ""
+	} else {
+		payload["root"] = ws.Root
+	}
+	resBytes, err := peer.cli.CallRaw(ctx, method, payload)
+	if err != nil {
+		return nil, true, err
+	}
+	if method == protocol.MethodSettingsGet {
+		var sg protocol.SettingsGetResult
+		if json.Unmarshal(resBytes, &sg) == nil {
+			sg.HostID = ws.HostID
+			return sg, true, nil
+		}
+	}
+	return resBytes, true, nil
+}
+
+func isLatestSessionRef(ref string) bool {
+	trimmed := strings.TrimSpace(ref)
+	return trimmed == "" || trimmed == session.ResumeLatest
+}

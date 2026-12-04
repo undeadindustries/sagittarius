@@ -5,11 +5,15 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
+	"net"
 	"os"
 	"os/signal"
 	"strings"
 	"syscall"
 	"time"
+
+	"golang.org/x/term"
 
 	"github.com/undeadindustries/sagittarius/internal/daemon"
 	"github.com/undeadindustries/sagittarius/internal/storage"
@@ -52,8 +56,10 @@ func runDaemonCommand(args []string) int {
 		return runDaemonInstall()
 	case "uninstall":
 		return runDaemonUninstall()
+	case "bridge":
+		return runDaemonBridge(sockPath)
 	default:
-		fmt.Fprintf(os.Stderr, "sagittarius daemon: unknown subcommand %q (expected run|status|stop|install|uninstall)\n", sub)
+		fmt.Fprintf(os.Stderr, "sagittarius daemon: unknown subcommand %q (expected run|status|stop|install|uninstall|bridge)\n", sub)
 		return 2
 	}
 }
@@ -153,5 +159,41 @@ func runDaemonUninstall() int {
 		return 1
 	}
 	fmt.Printf("Removed user service manifest %s\n", unitPath)
+	return 0
+}
+
+// runDaemonBridge pipes stdin/stdout to the user's Unix daemon socket (starting
+// the daemon if needed) so `ssh <host> sagittarius daemon bridge` gives remote
+// Protocol v2 clients peer-UID-authenticated access without opening any TCP port.
+func runDaemonBridge(sockPath string) int {
+	if term.IsTerminal(int(os.Stdin.Fd())) {
+		fmt.Fprintln(os.Stderr, "sagittarius daemon bridge: stdin is a terminal; expected an SSH stdio pipe")
+		return 2
+	}
+	dialCtx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	exe, _ := os.Executable()
+	conn, err := client.DialRawDaemonConn(dialCtx, sockPath, exe)
+	cancel()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "sagittarius daemon bridge:", err)
+		return 1
+	}
+	defer func() { _ = conn.Close() }()
+
+	doneOut := make(chan struct{})
+	go func() {
+		defer close(doneOut)
+		_, _ = io.Copy(os.Stdout, conn)
+	}()
+
+	_, _ = io.Copy(conn, os.Stdin)
+	if cw, ok := conn.(interface{ CloseWrite() error }); ok {
+		_ = cw.CloseWrite()
+	} else if uc, ok := conn.(*net.UnixConn); ok {
+		_ = uc.CloseWrite()
+	} else {
+		_ = conn.Close()
+	}
+	<-doneOut
 	return 0
 }

@@ -135,6 +135,15 @@ func (s *Server) handleRemoteList(_ context.Context, _ json.RawMessage) (any, er
 			}
 		}
 	}
+	s.mu.Lock()
+	for id, peer := range s.brainPeers {
+		if peer != nil && peer.alive() {
+			if _, exists := poolStates[id]; !exists {
+				poolStates[id] = remote.StateEvent{HostID: id, State: remote.StateReady}
+			}
+		}
+	}
+	s.mu.Unlock()
 
 	ids := make([]string, 0, len(hosts))
 	for id := range hosts {
