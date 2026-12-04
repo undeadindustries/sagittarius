@@ -513,6 +513,17 @@ export function applyDaemonEvent(
       effects.settingsChanged = true;
       break;
     }
+    case "remote_state": {
+      if (ev.hostId) {
+        state.handle.hostId = ev.hostId;
+        state.handle.status = {
+          ...state.handle.status,
+          hostId: ev.hostId,
+          ...(ev.hostState !== undefined ? { hostState: ev.hostState } : {}),
+        };
+      }
+      break;
+    }
     case "session_closed": {
       state.activeTurnId = "";
       state.turnStartedAtMs = 0;

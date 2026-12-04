@@ -7,6 +7,7 @@ import {
   effectiveModelEffortLabel,
   formatEffortLabel,
   formatEffortMenuOption,
+  formatHostStateBadge,
   formatLoadedContextSummary,
   formatMetricsSummary,
   formatProjectLabel,
@@ -16,9 +17,11 @@ import {
   looksLikeUnifiedDiff,
   modelEffortOptions,
   planReconnectRecovery,
+  projectWorkspaceKey,
   sortSessionsNewestFirst,
   spinnerColorHex,
 } from "../src/format.ts";
+import { applyDaemonEvent, createSessionState } from "../src/state.ts";
 
 test("formatProjectLabel collapses user home to ~ and keeps basenames otherwise", () => {
   assert.equal(formatProjectLabel("/Users/dev", "/Users/dev"), "~");
@@ -347,4 +350,50 @@ test("formatLoadedContextSummary splits AGENTS.md from MEMORY.md and shortens to
   const disabled = formatLoadedContextSummary([], 12, true, "/Users/dev", "/Users/dev");
   assert.equal(disabled.text, "skills: off");
   assert.equal(disabled.title, "");
+});
+
+test("projectWorkspaceKey and formatHostStateBadge format local vs SSH hosts accessibly", () => {
+  assert.equal(projectWorkspaceKey(undefined, "/Users/dev/src/app"), "/Users/dev/src/app");
+  assert.equal(projectWorkspaceKey("", "/Users/dev/src/app"), "/Users/dev/src/app");
+  assert.equal(projectWorkspaceKey("dgx", "/home/rob/src/app"), "ssh://dgx/home/rob/src/app");
+
+  assert.equal(formatHostStateBadge(undefined, "ready"), null);
+  assert.deepEqual(formatHostStateBadge("dgx", "ready", false), {
+    label: "ssh:dgx",
+    dotClass: "sag-status-dot sag-status-dot-ok",
+    toneClass: "text-info",
+    stateWord: "connected",
+  });
+  assert.deepEqual(formatHostStateBadge("dgx", "reconnecting", false), {
+    label: "ssh:dgx · reconnecting",
+    dotClass: "sag-status-dot sag-status-dot-warn",
+    toneClass: "text-warning",
+    stateWord: "reconnecting",
+  });
+  assert.deepEqual(formatHostStateBadge("dgx", "down", true), {
+    label: "ssh:dgx · disconnected · brain-remote",
+    dotClass: "sag-status-dot sag-status-dot-err",
+    toneClass: "text-danger",
+    stateWord: "disconnected",
+  });
+});
+
+test("applyDaemonEvent updates remote_state on SessionViewState", () => {
+  const st = createSessionState({
+    sessionId: "sess-rem-1",
+    root: "/home/rob/proj",
+    hostId: "dgx",
+    mode: "agent",
+    status: { mode: "agent", hostId: "dgx", hostState: "ready" },
+    latestSeq: 1,
+  });
+  applyDaemonEvent(st, {
+    sessionId: "sess-rem-1",
+    seq: 2,
+    type: "remote_state",
+    hostId: "dgx",
+    hostState: "reconnecting",
+  });
+  assert.equal(st.handle.status.hostState, "reconnecting");
+  assert.equal(st.handle.hostId, "dgx");
 });

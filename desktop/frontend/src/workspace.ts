@@ -6,6 +6,7 @@ import {
   effectiveModelEffortLabel,
   formatEffortLabel,
   formatEffortMenuOption,
+  formatHostStateBadge,
   formatLoadedContextSummary,
   formatMetricsSummary,
   formatProjectLabel,
@@ -15,6 +16,7 @@ import {
   looksLikeUnifiedDiff,
   modelEffortOptions,
   planReconnectRecovery,
+  projectWorkspaceKey,
   sortSessionsNewestFirst,
   spinnerColorHex,
 } from "./format.ts";
@@ -45,6 +47,7 @@ import type {
   OperationDescriptor,
   ProjectRef,
   PromptsListResult,
+  RemoteHostItem,
   SessionAttachResult,
   SessionHandle,
   SessionSummary,
@@ -64,7 +67,9 @@ export type DialogName =
   | "prompts"
   | "bgproc"
   | "sessions"
-  | "new-project";
+  | "new-project"
+  | "remote-hosts"
+  | "remote-browse";
 
 export interface WorkspaceCallbacks {
   openDialog: (name: DialogName) => void;
@@ -79,11 +84,16 @@ export class WorkspaceController {
   private initInfo: BootstrapResult["init"] | null = null;
   private userHome = "";
   private projects: ProjectRef[] = [];
+  private remoteHosts: RemoteHostItem[] = [];
+  private sshAliases: string[] = [];
   private collapsedProjects = new Set<string>();
   private sessionSummaries: SessionSummary[] = [];
   private sessions = new Map<string, SessionViewState>();
   private activeSessionId = "";
   private activeRoot = "";
+  private activeHostId = "";
+  private selectedHostFilter = "";
+  private pendingBrowseHostId = "";
   /** Monotonic counter so only the newest attachAndActivate commits focus. */
   private attachGeneration = 0;
   private operations: OperationDescriptor[] = [];
@@ -151,6 +161,49 @@ export class WorkspaceController {
     return this.projects[0]?.root ?? "";
   }
 
+  public getActiveHostId(): string {
+    const cur = this.getActiveSession();
+    if (cur) return cur.handle.hostId ?? "";
+    if (this.activeRoot) return this.activeHostId;
+    return this.projects[0]?.hostId ?? "";
+  }
+
+  public getRemoteHosts(): RemoteHostItem[] {
+    return this.remoteHosts;
+  }
+
+  public getSSHAliases(): string[] {
+    return this.sshAliases;
+  }
+
+  public setRemoteHosts(hosts: RemoteHostItem[], aliases?: string[]): void {
+    this.remoteHosts = hosts;
+    if (aliases !== undefined) {
+      this.sshAliases = aliases;
+    }
+    this.renderSidebar();
+  }
+
+  public getPendingBrowseHostId(): string {
+    return this.pendingBrowseHostId || this.getSelectedRemoteHostId();
+  }
+
+  public getSelectedRemoteHostId(): string {
+    if (this.selectedHostFilter && this.selectedHostFilter !== "local") {
+      return this.selectedHostFilter;
+    }
+    return this.getActiveHostId();
+  }
+
+  public openRemoteHostsDialog(): void {
+    this.callbacks.openDialog("remote-hosts");
+  }
+
+  public openRemoteBrowseDialog(hostId = ""): void {
+    this.pendingBrowseHostId = hostId;
+    this.callbacks.openDialog("remote-browse");
+  }
+
   public getOperations(): OperationDescriptor[] {
     return this.operations;
   }
@@ -206,6 +259,8 @@ export class WorkspaceController {
       this.collapsedProjects = new Set(boot.uiState?.collapsedProjects ?? []);
       this.projects = boot.projects ?? [];
       this.sessionSummaries = boot.sessions ?? [];
+      this.remoteHosts = boot.remoteHosts ?? [];
+      this.sshAliases = boot.sshAliases ?? [];
       this.renderSidebar();
 
       // Request notification authorization non-blockingly so unfocused approvals alert.
@@ -219,12 +274,17 @@ export class WorkspaceController {
 
   public async refreshLists(): Promise<void> {
     try {
-      const [projRes, sessRes] = await Promise.all([
+      const [projRes, sessRes, remRes] = await Promise.all([
         rpc.projectList(),
         rpc.sessionList("", ""),
+        rpc.remoteList().catch(() => null),
       ]);
       this.projects = projRes.projects ?? [];
       this.sessionSummaries = sessRes.sessions ?? [];
+      if (remRes) {
+        this.remoteHosts = remRes.hosts ?? [];
+        this.sshAliases = remRes.sshAliases ?? [];
+      }
       this.renderSidebar();
     } catch (err) {
       this.showToast(`Refresh failed: ${formatError(err)}`, true);
@@ -236,19 +296,22 @@ export class WorkspaceController {
     await this.resyncSession(this.activeSessionId);
   }
 
-  public async openAndSelectProject(root: string): Promise<void> {
+  public async openAndSelectProject(root: string, hostId = ""): Promise<void> {
     try {
-      const proj = await rpc.projectOpen(root);
+      const proj = await rpc.projectOpen(root, hostId);
+      const effHost = proj.hostId ?? hostId;
       this.activeRoot = proj.root;
+      this.activeHostId = effHost;
       await this.refreshLists();
-      await this.createOrResumeInRoot(proj.root, false);
+      await this.createOrResumeInRoot(proj.root, false, effHost);
     } catch (err) {
       this.showToast(`Open project failed: ${formatError(err)}`, true);
     }
   }
 
-  public async createNewSession(root?: string): Promise<void> {
+  public async createNewSession(root?: string, hostId?: string): Promise<void> {
     const targetRoot = root || this.getActiveRoot();
+    const targetHostId = hostId !== undefined ? hostId : root ? "" : this.getActiveHostId();
     if (!targetRoot) {
       await this.pickAndOpenProject();
       return;
@@ -256,7 +319,10 @@ export class WorkspaceController {
     const done = this.beginLoading("Starting new session…");
     let activated = false;
     try {
-      const handle = await rpc.sessionNew({ root: targetRoot });
+      const handle = await rpc.sessionNew({
+        root: targetRoot,
+        ...(targetHostId ? { hostId: targetHostId } : {}),
+      });
       await this.attachAndActivate(handle);
       activated = true;
     } catch (err) {
@@ -269,11 +335,15 @@ export class WorkspaceController {
     }
   }
 
-  public async resumeAndActivate(root: string, ref: string): Promise<void> {
+  public async resumeAndActivate(root: string, ref: string, hostId = ""): Promise<void> {
     const done = this.beginLoading("Loading session…");
     let activated = false;
     try {
-      const handle = await rpc.sessionResume({ root, ref });
+      const handle = await rpc.sessionResume({
+        root,
+        ref,
+        ...(hostId ? { hostId } : {}),
+      });
       await this.attachAndActivate(handle);
       activated = true;
     } catch (err) {
@@ -367,6 +437,10 @@ export class WorkspaceController {
   }
 
   public async pickAndOpenProject(): Promise<void> {
+    if (this.selectedHostFilter && this.selectedHostFilter !== "local") {
+      this.openRemoteBrowseDialog(this.selectedHostFilter);
+      return;
+    }
     let folder: string;
     try {
       folder = await rpc.pickProjectFolder();
@@ -444,8 +518,9 @@ export class WorkspaceController {
         (s) => s.sessionId === launch.sessionId,
       );
       const root = launch.workDir || matched?.root || this.projects[0]?.root || "";
+      const hostId = matched?.hostId ?? "";
       if (root) {
-        await this.resumeAndActivate(root, launch.sessionId);
+        await this.resumeAndActivate(root, launch.sessionId, hostId);
         return;
       }
     }
@@ -455,21 +530,29 @@ export class WorkspaceController {
     }
     const firstLive = this.sessionSummaries.find((s) => s.live && s.root);
     if (firstLive?.root) {
-      await this.resumeAndActivate(firstLive.root, firstLive.sessionId);
+      await this.resumeAndActivate(firstLive.root, firstLive.sessionId, firstLive.hostId ?? "");
       return;
     }
     const firstProj = this.projects[0];
     if (firstProj) {
-      await this.createOrResumeInRoot(firstProj.root, true);
+      await this.createOrResumeInRoot(firstProj.root, true, firstProj.hostId ?? "");
       return;
     }
     this.scheduleRender();
   }
 
-  private async createOrResumeInRoot(root: string, preferLatest: boolean): Promise<void> {
+  private async createOrResumeInRoot(
+    root: string,
+    preferLatest: boolean,
+    hostId = "",
+  ): Promise<void> {
     if (preferLatest) {
       try {
-        const resumed = await rpc.sessionResume({ root, ref: "latest" });
+        const resumed = await rpc.sessionResume({
+          root,
+          ref: "latest",
+          ...(hostId ? { hostId } : {}),
+        });
         await this.attachAndActivate(resumed);
         void this.refreshLists();
         return;
@@ -477,7 +560,7 @@ export class WorkspaceController {
         // Fall through to opening a fresh session when none exists on disk.
       }
     }
-    await this.createNewSession(root);
+    await this.createNewSession(root, hostId);
   }
 
   /**
@@ -515,6 +598,7 @@ export class WorkspaceController {
       return;
     }
     this.activeRoot = handle.root;
+    this.activeHostId = handle.hostId ?? "";
     this.activeSessionId = handle.sessionId;
 
     await this.refreshOperations(handle.sessionId);
@@ -575,6 +659,18 @@ export class WorkspaceController {
         }).catch(() => undefined);
       }
       return;
+    }
+
+    if (ev.type === "remote_state" && ev.hostId) {
+      const hostItem = this.remoteHosts.find((h) => h.id === ev.hostId);
+      if (hostItem) {
+        if (ev.hostState !== undefined) hostItem.state = ev.hostState;
+        if (ev.text !== undefined) hostItem.lastError = ev.text;
+      }
+      if (!ev.sessionId) {
+        this.renderSidebar();
+        return;
+      }
     }
 
     const sid = ev.sessionId ?? "";
@@ -1149,13 +1245,11 @@ export class WorkspaceController {
 
   private renderSidebar(): void {
     clearNode(this.sidebarHostEl);
-    // Only the local host exists until SSH remotes land (Phase 4), so the
-    // header is a compact wordmark; daemon details live in the tooltip.
     const connected = this.initInfo !== null && this.initInfo !== undefined;
     const daemonMeta = this.initInfo
       ? `Local (${this.initInfo.hostOS}/${this.initInfo.hostArch}) · daemon pid ${this.initInfo.daemon.pid} · ${this.initInfo.daemon.version}`
       : "Connecting to daemon…";
-    this.sidebarHostEl.append(
+    const brandRow = el("div", { className: "d-flex align-items-center justify-content-between gap-2" }, [
       el("div", { className: "sag-brand", title: daemonMeta }, [
         el("span", {
           className: connected ? "sag-status-dot sag-status-dot-ok" : "sag-status-dot",
@@ -1163,31 +1257,136 @@ export class WorkspaceController {
         }),
         el("span", { className: "sag-brand-name sag-gradient-text", text: "Sagittarius" }),
       ]),
-    );
+      btn(
+        "SSH…",
+        "btn btn-sm btn-link text-secondary text-decoration-none py-0 px-1 small",
+        () => this.openRemoteHostsDialog(),
+        { title: "Manage Remote SSH Hosts", "aria-label": "Manage Remote SSH Hosts" },
+      ),
+    ]);
+    this.sidebarHostEl.appendChild(brandRow);
+
+    if (this.remoteHosts.length > 0) {
+      const switcher = el("div", {
+        className: "sag-host-switcher",
+        attrs: { role: "group", "aria-label": "Filter workspaces by host" },
+      });
+      const makeChip = (filterVal: string, labelText: string, dotCls = ""): HTMLButtonElement => {
+        const active = this.selectedHostFilter === filterVal;
+        const chip = el(
+          "button",
+          {
+            className: "sag-host-chip",
+            attrs: {
+              type: "button",
+              "aria-pressed": active ? "true" : "false",
+            },
+          },
+          [
+            ...(dotCls
+              ? [el("span", { className: dotCls, attrs: { "aria-hidden": "true" } })]
+              : []),
+            el("span", { className: "text-truncate", text: labelText }),
+          ],
+        );
+        chip.addEventListener("click", () => {
+          this.selectedHostFilter = filterVal;
+          this.renderSidebar();
+        });
+        return chip;
+      };
+      switcher.append(
+        makeChip("", "All"),
+        makeChip("local", "Local"),
+      );
+      for (const h of this.remoteHosts) {
+        const badge = formatHostStateBadge(h.id, h.state, h.brainRemoteEnabled);
+        switcher.appendChild(
+          makeChip(h.id, h.label || h.id, badge ? badge.dotClass : "sag-status-dot"),
+        );
+      }
+      this.sidebarHostEl.appendChild(switcher);
+    }
 
     clearNode(this.sidebarListEl);
-    if (this.projects.length === 0) {
+    const filteredProjects = this.projects.filter((p) => {
+      const hid = p.hostId ?? "";
+      if (!this.selectedHostFilter) return true;
+      if (this.selectedHostFilter === "local") return hid === "";
+      return hid === this.selectedHostFilter;
+    });
+
+    if (filteredProjects.length === 0) {
+      const isRemoteFilter = Boolean(this.selectedHostFilter && this.selectedHostFilter !== "local");
       this.sidebarListEl.appendChild(
-        el("p", {
-          className: "text-secondary small px-2 py-3 mb-0",
-          text: "No workspaces opened yet. Click Open Project to begin.",
-        }),
+        el("div", { className: "px-2 py-3" }, [
+          el("p", {
+            className: "text-secondary small mb-2",
+            text: isRemoteFilter
+              ? `No remote workspaces opened on ${this.selectedHostFilter} yet.`
+              : "No workspaces opened yet. Click Open Project to begin.",
+          }),
+          ...(isRemoteFilter
+            ? [
+                btn("Browse Remote Folder…", "btn btn-sm btn-outline-info", () => {
+                  this.openRemoteBrowseDialog(this.selectedHostFilter);
+                }),
+              ]
+            : []),
+        ]),
       );
       return;
     }
 
-    for (const proj of this.projects) {
+    let lastGroupHost = "__none__";
+    const sortedProjects = [...filteredProjects].sort((a, b) => {
+      const ha = a.hostId ?? "";
+      const hb = b.hostId ?? "";
+      if (ha !== hb) {
+        if (!ha) return -1;
+        if (!hb) return 1;
+        return ha.localeCompare(hb);
+      }
+      return a.root.localeCompare(b.root);
+    });
+
+    for (const proj of sortedProjects) {
+      const projHostId = proj.hostId ?? "";
+      if (this.remoteHosts.length > 0 && projHostId !== lastGroupHost) {
+        lastGroupHost = projHostId;
+        const hostMeta = projHostId ? this.remoteHosts.find((h) => h.id === projHostId) : undefined;
+        const groupTitle = projHostId
+          ? `SSH · ${hostMeta?.label || projHostId}`
+          : "Local";
+        const groupHeader = el("div", { className: "sag-host-section-label" }, [
+          el("span", { className: "text-truncate", text: groupTitle }),
+          ...(projHostId
+            ? [
+                btn(
+                  "Browse…",
+                  "btn btn-sm btn-link text-info text-decoration-none p-0 small",
+                  () => this.openRemoteBrowseDialog(projHostId),
+                ),
+              ]
+            : []),
+        ]);
+        this.sidebarListEl.appendChild(groupHeader);
+      }
+
+      const projKey = projectWorkspaceKey(projHostId, proj.root);
       const sorted = sortSessionsNewestFirst(
-        this.sessionSummaries.filter((s) => s.root === proj.root),
+        this.sessionSummaries.filter(
+          (s) => (s.hostId ?? "") === projHostId && s.root === proj.root,
+        ),
       );
-      const collapsed = this.collapsedProjects.has(proj.root);
-      const projLabel = formatProjectLabel(proj.root, this.userHome);
+      const collapsed = this.collapsedProjects.has(projKey);
+      const projLabel = formatProjectLabel(proj.root, projHostId ? "" : this.userHome);
 
       const toggleBtn = el(
         "button",
         {
           className: "sag-project-toggle",
-          title: proj.root,
+          title: projKey,
           attrs: {
             type: "button",
             "aria-expanded": collapsed ? "false" : "true",
@@ -1210,7 +1409,7 @@ export class WorkspaceController {
         ],
       );
       toggleBtn.addEventListener("click", () => {
-        this.toggleProjectCollapsed(proj.root);
+        this.toggleProjectCollapsed(projKey);
       });
 
       const header = el("div", { className: "sag-project-header" }, [
@@ -1219,7 +1418,7 @@ export class WorkspaceController {
           "+ New",
           "btn btn-sm btn-link text-info text-decoration-none py-0 px-1 flex-shrink-0",
           () => {
-            void this.createNewSession(proj.root);
+            void this.createNewSession(proj.root, projHostId);
           },
           { "aria-label": `New session in ${projLabel}` },
         ),
@@ -1227,7 +1426,7 @@ export class WorkspaceController {
 
       const sectionChildren: HTMLElement[] = [header];
       if (!collapsed) {
-        const isExpanded = this.expandedProjectLists.has(proj.root);
+        const isExpanded = this.expandedProjectLists.has(projKey);
         const visible = isExpanded ? [...sorted] : sorted.slice(0, 12);
         if (!isExpanded && sorted.length > 12 && this.activeSessionId) {
           const activeHidden = sorted
@@ -1287,7 +1486,7 @@ export class WorkspaceController {
             rowContent,
           );
           rowBtn.addEventListener("click", () => {
-            void this.resumeAndActivate(proj.root, s.sessionId);
+            void this.resumeAndActivate(proj.root, s.sessionId, projHostId);
           });
 
           const rowWrap = el("div", { className: "d-flex align-items-center gap-1" }, [rowBtn]);
@@ -1315,10 +1514,10 @@ export class WorkspaceController {
               isExpanded ? "Show recent 12" : `Show all (${sorted.length})`,
               "sag-show-more-btn",
               () => {
-                if (this.expandedProjectLists.has(proj.root)) {
-                  this.expandedProjectLists.delete(proj.root);
+                if (this.expandedProjectLists.has(projKey)) {
+                  this.expandedProjectLists.delete(projKey);
                 } else {
-                  this.expandedProjectLists.add(proj.root);
+                  this.expandedProjectLists.add(projKey);
                 }
                 this.renderSidebar();
               },
@@ -1349,15 +1548,19 @@ export class WorkspaceController {
   private renderTopbarAndBanners(): void {
     clearNode(this.topbarEl);
     const cur = this.getActiveSession();
+    const curHostId = cur?.handle.hostId ?? cur?.handle.status.hostId ?? "";
+    const subtitleText = cur
+      ? projectWorkspaceKey(curHostId, cur.handle.root)
+      : "Open a project to start a session";
 
     const titleWrap = el("div", { className: "d-flex flex-column min-w-0" }, [
       el("h1", {
         className: "h6 mb-0 fw-semibold text-truncate",
-        text: cur ? formatProjectLabel(cur.handle.root, this.userHome) : "Sagittarius",
+        text: cur ? formatProjectLabel(cur.handle.root, curHostId ? "" : this.userHome) : "Sagittarius",
       }),
       el("span", {
         className: "text-secondary small font-monospace text-truncate",
-        text: cur ? cur.handle.root : "Open a project to start a session",
+        text: subtitleText,
       }),
     ]);
 
@@ -1634,6 +1837,16 @@ export class WorkspaceController {
           leadingGlyph,
           el("span", { className: "fw-semibold text-light", text: t.displayName }),
         ];
+        const toolHostId = cur?.handle.hostId ?? cur?.handle.status.hostId ?? "";
+        if (toolHostId) {
+          headerLeft.push(
+            el("span", {
+              className: "sag-host-tool-badge font-monospace",
+              text: `ssh:${toolHostId}`,
+              title: `Executed on remote host ${toolHostId}`,
+            }),
+          );
+        }
         if (t.mcpServer) {
           headerLeft.push(
             el("span", {
@@ -1921,6 +2134,26 @@ export class WorkspaceController {
       this.postureStripEl.hidden = true;
     } else {
       const postureBadges: HTMLElement[] = [];
+      const hostBadge = formatHostStateBadge(
+        cur.handle.hostId ?? cur.handle.status.hostId,
+        cur.handle.status.hostState,
+        Boolean(cur.handle.status.brainRemote),
+      );
+      if (hostBadge) {
+        postureBadges.push(
+          el(
+            "span",
+            {
+              className: `sag-posture-badge d-inline-flex align-items-center gap-1 font-monospace ${hostBadge.toneClass}`,
+              title: `Remote SSH connection (${hostBadge.stateWord})`,
+            },
+            [
+              el("span", { className: hostBadge.dotClass, attrs: { "aria-hidden": "true" } }),
+              el("span", { text: hostBadge.label }),
+            ],
+          ),
+        );
+      }
       if (cur.handle.status.readOnly) {
         postureBadges.push(
           el("span", {

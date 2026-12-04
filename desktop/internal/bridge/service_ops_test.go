@@ -175,3 +175,25 @@ func TestPickPromptImagesSurfacesChooserErrors(t *testing.T) {
 		})
 	}
 }
+
+func TestRemoteBridgePassthroughs(t *testing.T) {
+	t.Parallel()
+	ctx, svc := newOpsFixture(t, protocol.MethodRemoteList,
+		replyWith(protocol.RemoteListResult{
+			Hosts: []protocol.RemoteHostItem{{ID: "dgx", SSH: "rob@dgx", State: "ready"}},
+		}, 0))
+	res, err := svc.RemoteList(ctx)
+	if err != nil {
+		t.Fatalf("RemoteList: %v", err)
+	}
+	if len(res.Hosts) != 1 || res.Hosts[0].ID != "dgx" {
+		t.Fatalf("RemoteList = %+v", res)
+	}
+
+	ctx2, svc2 := newOpsFixture(t, protocol.MethodProjectOpen,
+		replyWith(protocol.ProjectRef{Root: "/home/rob/app", HostID: "dgx", Slug: "dgx-app"}, 0))
+	proj, err := svc2.ProjectOpenWithHost(ctx2, "dgx", "/home/rob/app")
+	if err != nil || proj.HostID != "dgx" {
+		t.Fatalf("ProjectOpenWithHost = %+v, err=%v", proj, err)
+	}
+}

@@ -159,6 +159,8 @@ type BootstrapResult struct {
 	Init          protocol.InitializeResult `json:"init"`
 	Projects      []protocol.ProjectRef     `json:"projects"`
 	Sessions      []protocol.SessionSummary `json:"sessions"`
+	RemoteHosts   []protocol.RemoteHostItem `json:"remoteHosts,omitempty"`
+	SSHAliases    []string                  `json:"sshAliases,omitempty"`
 	InitialLaunch LaunchFlags               `json:"initialLaunch"`
 	ClientID      string                    `json:"clientId"`
 	UIState       DesktopUIState            `json:"uiState"`
@@ -555,6 +557,12 @@ func (s *Service) Bootstrap(ctx context.Context) (*BootstrapResult, error) {
 	if err != nil {
 		return nil, err
 	}
+	var remoteHosts []protocol.RemoteHostItem
+	var sshAliases []string
+	if remRes, rErr := cli.RemoteList(ctx); rErr == nil && remRes != nil {
+		remoteHosts = remRes.Hosts
+		sshAliases = remRes.SSHAliases
+	}
 
 	s.mu.Lock()
 	launch := s.launchFlags
@@ -566,6 +574,8 @@ func (s *Service) Bootstrap(ctx context.Context) (*BootstrapResult, error) {
 		Init:          *initRes,
 		Projects:      projRes.Projects,
 		Sessions:      sessRes.Sessions,
+		RemoteHosts:   remoteHosts,
+		SSHAliases:    sshAliases,
 		InitialLaunch: launch,
 		ClientID:      s.clientID,
 		UIState:       s.loadUIState(),
@@ -716,19 +726,27 @@ func (s *Service) ProjectList(ctx context.Context) (*protocol.ProjectListResult,
 }
 
 func (s *Service) ProjectOpen(ctx context.Context, root string) (*protocol.ProjectRef, error) {
+	return s.ProjectOpenWithHost(ctx, "", root)
+}
+
+func (s *Service) ProjectOpenWithHost(ctx context.Context, hostID, root string) (*protocol.ProjectRef, error) {
 	cli, _, err := s.ensureClient(ctx)
 	if err != nil {
 		return nil, err
 	}
-	return cli.ProjectOpen(ctx, root)
+	return cli.ProjectOpenWithHost(ctx, hostID, root)
 }
 
 func (s *Service) ProjectCreate(ctx context.Context, path string, gitInit bool) (*protocol.ProjectRef, error) {
+	return s.ProjectCreateWithHost(ctx, "", path, gitInit)
+}
+
+func (s *Service) ProjectCreateWithHost(ctx context.Context, hostID, path string, gitInit bool) (*protocol.ProjectRef, error) {
 	cli, _, err := s.ensureClient(ctx)
 	if err != nil {
 		return nil, err
 	}
-	return cli.ProjectCreate(ctx, path, gitInit)
+	return cli.ProjectCreateWithHost(ctx, hostID, path, gitInit)
 }
 
 func (s *Service) SessionList(ctx context.Context, root, scope string) (*protocol.SessionListResult, error) {
@@ -919,11 +937,15 @@ func (s *Service) SettingsSchema(ctx context.Context) (*protocol.SettingsSchemaR
 }
 
 func (s *Service) SettingsGet(ctx context.Context, scope, root string) (*protocol.SettingsGetResult, error) {
+	return s.SettingsGetWithHost(ctx, scope, "", root)
+}
+
+func (s *Service) SettingsGetWithHost(ctx context.Context, scope, hostID, root string) (*protocol.SettingsGetResult, error) {
 	cli, _, err := s.ensureClient(ctx)
 	if err != nil {
 		return nil, err
 	}
-	return cli.SettingsGet(ctx, scope, root)
+	return cli.SettingsGetWithHost(ctx, scope, hostID, root)
 }
 
 func (s *Service) SettingsSet(ctx context.Context, p protocol.SettingsSetParams) (*protocol.SettingsWriteResult, error) {
@@ -1204,4 +1226,52 @@ func (s *Service) BgProcKill(ctx context.Context, sessionID string, pid int) err
 		return err
 	}
 	return cli.BgProcKill(ctx, sessionID, pid)
+}
+
+func (s *Service) RemoteList(ctx context.Context) (*protocol.RemoteListResult, error) {
+	cli, _, err := s.ensureClient(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return cli.RemoteList(ctx)
+}
+
+func (s *Service) RemoteSave(ctx context.Context, p protocol.RemoteSaveParams) (*protocol.RemoteHostItem, error) {
+	cli, _, err := s.ensureClient(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return cli.RemoteSave(ctx, p)
+}
+
+func (s *Service) RemoteRemove(ctx context.Context, id string) error {
+	cli, _, err := s.ensureClient(ctx)
+	if err != nil {
+		return err
+	}
+	return cli.RemoteRemove(ctx, id)
+}
+
+func (s *Service) RemoteTest(ctx context.Context, id string) (*protocol.RemoteTestResult, error) {
+	cli, _, err := s.ensureClient(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return cli.RemoteTest(ctx, id)
+}
+
+func (s *Service) RemoteProvision(ctx context.Context, id string, confirm bool) (*protocol.RemoteProvisionResult, error) {
+	cli, _, err := s.ensureClient(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return cli.RemoteProvision(ctx, id, confirm)
+}
+
+func (s *Service) RemoteBrowse(ctx context.Context, id, path string) (*protocol.RemoteBrowseResult, error) {
+	cli, _, err := s.ensureClient(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return cli.RemoteBrowse(ctx, id, path)
 }

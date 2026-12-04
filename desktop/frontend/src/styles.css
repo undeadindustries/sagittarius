@@ -947,3 +947,65 @@ dialog.sag-dialog::backdrop {
 .sag-show-more-btn:hover {
   color: var(--sag-purple-light);
 }
+
+.sag-status-dot-warn {
+  background-color: #ffd43b;
+}
+
+.sag-status-dot-err {
+  background-color: #ff6b6b;
+}
+
+.sag-host-switcher {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.3rem;
+  margin-top: 0.45rem;
+}
+
+.sag-host-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3rem;
+  padding: 0.14rem 0.45rem;
+  font-size: 0.72rem;
+  border-radius: 999px;
+  border: 1px solid var(--sag-border);
+  background: var(--sag-bg-surface);
+  color: var(--bs-secondary-color);
+  cursor: pointer;
+}
+
+.sag-host-chip:hover {
+  color: var(--bs-body-color);
+  border-color: var(--sag-purple-light, var(--sag-accent));
+}
+
+.sag-host-chip[aria-pressed="true"] {
+  color: var(--bs-body-color);
+  background: var(--sag-bg-elevated);
+  border-color: var(--sag-accent);
+}
+
+.sag-host-section-label {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.35rem;
+  padding: 0.35rem 0.25rem 0.15rem;
+  font-size: 0.68rem;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--bs-secondary-color);
+}
+
+.sag-host-tool-badge {
+  font-size: 0.7rem;
+  padding: 0.05rem 0.35rem;
+  border-radius: 0.25rem;
+  background: rgba(77, 171, 247, 0.14);
+  border: 1px solid rgba(77, 171, 247, 0.3);
+  color: #79c0ff;
+}

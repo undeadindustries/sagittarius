@@ -590,3 +590,72 @@ export function formatLoadedContextSummary(
     files,
   };
 }
+
+/**
+ * Computes a collision-free sidebar/UI state key for a local or SSH workspace.
+ * Local workspaces return their plain path so existing persisted UI state keys
+ * stay byte-for-byte compatible.
+ */
+export function projectWorkspaceKey(hostId: string | undefined, root: string): string {
+  const h = (hostId ?? "").trim();
+  if (!h) {
+    return root;
+  }
+  const cleanRoot = root.startsWith("/") ? root : `/${root}`;
+  return `ssh://${h}${cleanRoot}`;
+}
+
+export interface HostStateBadge {
+  label: string;
+  dotClass: string;
+  toneClass: string;
+  stateWord: string;
+}
+
+/**
+ * Formats an accessible SSH host badge (pairing status text with colour tokens
+ * so connection health is never communicated by colour alone).
+ */
+export function formatHostStateBadge(
+  hostId: string | undefined,
+  hostState: string | undefined,
+  brainRemote = false,
+): HostStateBadge | null {
+  const id = (hostId ?? "").trim();
+  if (!id) {
+    return null;
+  }
+  const st = (hostState ?? "").trim().toLowerCase();
+  const modeSuffix = brainRemote ? " · brain-remote" : "";
+  switch (st) {
+    case "reconnecting":
+    case "connecting":
+      return {
+        label: `ssh:${id} · ${st}${modeSuffix}`,
+        dotClass: "sag-status-dot sag-status-dot-warn",
+        toneClass: "text-warning",
+        stateWord: st,
+      };
+    case "down":
+      return {
+        label: `ssh:${id} · disconnected${modeSuffix}`,
+        dotClass: "sag-status-dot sag-status-dot-err",
+        toneClass: "text-danger",
+        stateWord: "disconnected",
+      };
+    case "ready":
+      return {
+        label: `ssh:${id}${modeSuffix}`,
+        dotClass: "sag-status-dot sag-status-dot-ok",
+        toneClass: "text-info",
+        stateWord: "connected",
+      };
+    default:
+      return {
+        label: `ssh:${id}${modeSuffix}`,
+        dotClass: "sag-status-dot",
+        toneClass: "text-secondary",
+        stateWord: st || "idle",
+      };
+  }
+}

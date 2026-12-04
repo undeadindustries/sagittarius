@@ -31,6 +31,7 @@ export interface InitializeResult {
 
 export interface ProjectRef {
   root: string;
+  hostId?: string;
   slug?: string;
   sessions: number;
 }
@@ -43,6 +44,7 @@ export interface SessionSummary {
   sessionId: string;
   slug?: string;
   root?: string;
+  hostId?: string;
   title?: string;
   branch?: string;
   model?: string;
@@ -91,12 +93,16 @@ export interface StatusSnapshot {
   goalStatus?: string;
   grillStatus?: string;
   titleNotice?: string;
+  hostId?: string;
+  hostState?: string;
+  brainRemote?: boolean;
   metrics?: SessionMetricsSnapshot;
 }
 
 export interface SessionHandle {
   sessionId: string;
   root: string;
+  hostId?: string;
   mode: string;
   model?: string;
   provider?: string;
@@ -216,6 +222,7 @@ export interface SettingValueRow {
 export interface SettingsGetResult {
   scope: string;
   root?: string;
+  hostId?: string;
   version: number;
   projectAvailable: boolean;
   rows: SettingValueRow[];
@@ -461,6 +468,74 @@ export interface DaemonEvent {
   root?: string;
   settingsVersion?: number;
   procId?: string;
+  hostId?: string;
+  hostState?: string;
+}
+
+export interface RemoteHostItem {
+  id: string;
+  ssh: string;
+  port?: number;
+  label?: string;
+  defaultRoot?: string;
+  proxyPath?: string;
+  provisioning?: string;
+  brainRemoteEnabled?: boolean;
+  brainRemoteConsented?: boolean;
+  state?: string;
+  lastError?: string;
+  remoteOS?: string;
+  remoteArch?: string;
+  remoteVersion?: string;
+}
+
+export interface RemoteListResult {
+  hosts: RemoteHostItem[];
+  sshAliases?: string[];
+}
+
+export interface RemoteSaveParams {
+  id: string;
+  ssh: string;
+  port?: number;
+  label?: string;
+  defaultRoot?: string;
+  proxyPath?: string;
+  provisioning?: string;
+  brainRemoteEnabled?: boolean;
+  grantBrainConsent?: boolean;
+}
+
+export interface RemoteTestResult {
+  ok: boolean;
+  os?: string;
+  arch?: string;
+  home?: string;
+  remoteBinaryPath?: string;
+  remoteVersion?: string;
+  clientVersion?: string;
+  needsProvision?: boolean;
+  provisionSource?: string;
+  error?: string;
+}
+
+export interface RemoteProvisionResult {
+  ok: boolean;
+  installedPath?: string;
+  version?: string;
+  method?: string;
+}
+
+export interface RemoteDirEntry {
+  name: string;
+  path: string;
+  isDir: boolean;
+}
+
+export interface RemoteBrowseResult {
+  path: string;
+  home?: string;
+  entries: RemoteDirEntry[];
 }
 
 export interface LaunchFlags {
@@ -477,6 +552,8 @@ export interface BootstrapResult {
   init: InitializeResult;
   projects: ProjectRef[];
   sessions: SessionSummary[];
+  remoteHosts?: RemoteHostItem[];
+  sshAliases?: string[];
   initialLaunch: LaunchFlags;
   clientId: string;
   uiState?: DesktopUIState;

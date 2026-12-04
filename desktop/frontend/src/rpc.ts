@@ -29,6 +29,12 @@ import type {
   ProvidersListResult,
   ProvidersTestResult,
   ReasoningCycleResult,
+  RemoteBrowseResult,
+  RemoteHostItem,
+  RemoteListResult,
+  RemoteProvisionResult,
+  RemoteSaveParams,
+  RemoteTestResult,
   SessionAttachResult,
   SessionHandle,
   SessionListResult,
@@ -74,10 +80,16 @@ export const rpc = {
   projectList(): Promise<ProjectListResult> {
     return invoke<ProjectListResult>("ProjectList");
   },
-  projectOpen(root: string): Promise<ProjectRef> {
+  projectOpen(root: string, hostId = ""): Promise<ProjectRef> {
+    if (hostId) {
+      return invoke<ProjectRef>("ProjectOpenWithHost", hostId, root);
+    }
     return invoke<ProjectRef>("ProjectOpen", root);
   },
-  projectCreate(path: string, gitInit: boolean): Promise<ProjectRef> {
+  projectCreate(path: string, gitInit: boolean, hostId = ""): Promise<ProjectRef> {
+    if (hostId) {
+      return invoke<ProjectRef>("ProjectCreateWithHost", hostId, path, gitInit);
+    }
     return invoke<ProjectRef>("ProjectCreate", path, gitInit);
   },
 
@@ -86,6 +98,7 @@ export const rpc = {
   },
   sessionNew(params: {
     root: string;
+    hostId?: string;
     mode?: string;
     model?: string;
     approval?: string;
@@ -96,6 +109,7 @@ export const rpc = {
   },
   sessionResume(params: {
     root: string;
+    hostId?: string;
     ref: string;
     mode?: string;
     model?: string;
@@ -157,12 +171,16 @@ export const rpc = {
     return invoke<CompleteResult>("Complete", { sessionId, input, cursor });
   },
 
-  settingsGet(scope: string, root: string): Promise<SettingsGetResult> {
+  settingsGet(scope: string, root: string, hostId = ""): Promise<SettingsGetResult> {
+    if (hostId) {
+      return invoke<SettingsGetResult>("SettingsGetWithHost", scope, hostId, root);
+    }
     return invoke<SettingsGetResult>("SettingsGet", scope, root);
   },
   settingsSet(params: {
     scope: string;
     root?: string;
+    hostId?: string;
     key: string;
     value: string;
     ifVersion?: number;
@@ -172,10 +190,30 @@ export const rpc = {
   settingsClear(params: {
     scope: string;
     root?: string;
+    hostId?: string;
     key: string;
     ifVersion?: number;
   }): Promise<SettingsWriteResult> {
     return invoke<SettingsWriteResult>("SettingsClear", params);
+  },
+
+  remoteList(): Promise<RemoteListResult> {
+    return invoke<RemoteListResult>("RemoteList");
+  },
+  remoteSave(params: RemoteSaveParams): Promise<RemoteHostItem> {
+    return invoke<RemoteHostItem>("RemoteSave", params);
+  },
+  remoteRemove(id: string): Promise<void> {
+    return invoke<void>("RemoteRemove", id);
+  },
+  remoteTest(id: string): Promise<RemoteTestResult> {
+    return invoke<RemoteTestResult>("RemoteTest", id);
+  },
+  remoteProvision(id: string, confirm: boolean): Promise<RemoteProvisionResult> {
+    return invoke<RemoteProvisionResult>("RemoteProvision", id, confirm);
+  },
+  remoteBrowse(id: string, path = ""): Promise<RemoteBrowseResult> {
+    return invoke<RemoteBrowseResult>("RemoteBrowse", id, path);
   },
 
   providersList(sessionId: string): Promise<ProvidersListResult> {

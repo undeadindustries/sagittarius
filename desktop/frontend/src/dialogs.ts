@@ -3,6 +3,7 @@ import {
   renderProvidersBody,
   renderScopeBar,
 } from "./dialogs_providers.ts";
+import { renderRemoteBrowseBody, renderRemoteHostsBody } from "./dialogs_remote.ts";
 import { btn, clearNode, el, formatError, shortPath } from "./dom.ts";
 import { rpc } from "./rpc.ts";
 import type { MCPServerForm } from "./types.ts";
@@ -172,6 +173,21 @@ export class DialogController {
         this.titleEl.textContent = "Create New Workspace";
         this.renderNewProject(ws);
         break;
+      case "remote-hosts":
+        this.titleEl.textContent = "Remote SSH Hosts";
+        void renderRemoteHostsBody(this.bodyEl, ws, (hostId) => {
+          ws.openRemoteBrowseDialog(hostId);
+        });
+        break;
+      case "remote-browse":
+        this.titleEl.textContent = "Open Remote Project (SSH)";
+        void renderRemoteBrowseBody(
+          this.bodyEl,
+          ws,
+          ws.getPendingBrowseHostId(),
+          () => this.close(),
+        );
+        break;
     }
   }
 
@@ -198,6 +214,18 @@ export class DialogController {
           this.close();
           void ws.pickAndOpenProject();
         },
+      },
+      {
+        label: "Open Remote Project (SSH)...",
+        desc: "Browse a directory on a configured SSH remote host",
+        run: () => {
+          ws.openRemoteBrowseDialog(ws.getSelectedRemoteHostId());
+        },
+      },
+      {
+        label: "Remote SSH Hosts...",
+        desc: "Add, test, or provision remote Linux/macOS SSH hosts",
+        run: () => this.open("remote-hosts"),
       },
       {
         label: "New Session",
@@ -334,12 +362,14 @@ export class DialogController {
   private async renderSettings(ws: WorkspaceController): Promise<void> {
     let scope: "global" | "project" = "global";
     const root = ws.getActiveRoot();
+    const hostId = ws.getActiveHostId();
+    const hostField = hostId ? { hostId } : {};
 
     const load = async (flash = "", isErr = false): Promise<void> => {
       clearNode(this.bodyEl);
       let res;
       try {
-        res = await rpc.settingsGet(scope, root);
+        res = await rpc.settingsGet(scope, root, scope === "project" ? hostId : "");
       } catch (e) {
         if (scope === "project") {
           scope = "global";
@@ -438,6 +468,7 @@ export class DialogController {
                     .settingsSet({
                       scope,
                       root,
+                      ...(scope === "project" ? hostField : {}),
                       key,
                       value: curBool ? "false" : "true",
                       ifVersion: version,
@@ -450,7 +481,13 @@ export class DialogController {
                 ? [
                     btn("Reset", "btn btn-sm btn-link text-secondary py-0", () => {
                       void rpc
-                        .settingsClear({ scope, root, key, ifVersion: version })
+                        .settingsClear({
+                          scope,
+                          root,
+                          ...(scope === "project" ? hostField : {}),
+                          key,
+                          ifVersion: version,
+                        })
                         .then(() => load(`Reset ${key}.`))
                         .catch((e) => load(formatError(e), true));
                     }),
@@ -478,7 +515,14 @@ export class DialogController {
             );
             sel.addEventListener("change", () => {
               void rpc
-                .settingsSet({ scope, root, key, value: sel.value, ifVersion: version })
+                .settingsSet({
+                  scope,
+                  root,
+                  ...(scope === "project" ? hostField : {}),
+                  key,
+                  value: sel.value,
+                  ifVersion: version,
+                })
                 .then(() => load(`Updated ${key}.`))
                 .catch((e) => load(formatError(e), true));
             });
@@ -488,7 +532,13 @@ export class DialogController {
                 ? [
                     btn("Reset", "btn btn-sm btn-outline-secondary", () => {
                       void rpc
-                        .settingsClear({ scope, root, key, ifVersion: version })
+                        .settingsClear({
+                          scope,
+                          root,
+                          ...(scope === "project" ? hostField : {}),
+                          key,
+                          ifVersion: version,
+                        })
                         .then(() => load(`Reset ${key}.`))
                         .catch((e) => load(formatError(e), true));
                     }),
@@ -512,7 +562,14 @@ export class DialogController {
               inp,
               btn("Save", "btn btn-sm btn-outline-light", () => {
                 void rpc
-                  .settingsSet({ scope, root, key, value: inp.value, ifVersion: version })
+                  .settingsSet({
+                    scope,
+                    root,
+                    ...(scope === "project" ? hostField : {}),
+                    key,
+                    value: inp.value,
+                    ifVersion: version,
+                  })
                   .then(() => load(`Saved ${key}.`))
                   .catch((e) => load(formatError(e), true));
               }),
@@ -520,7 +577,13 @@ export class DialogController {
                 ? [
                     btn("Clear", "btn btn-sm btn-outline-secondary", () => {
                       void rpc
-                        .settingsClear({ scope, root, key, ifVersion: version })
+                        .settingsClear({
+                          scope,
+                          root,
+                          ...(scope === "project" ? hostField : {}),
+                          key,
+                          ifVersion: version,
+                        })
                         .then(() => load(`Cleared ${key}.`))
                         .catch((e) => load(formatError(e), true));
                     }),
@@ -1545,7 +1608,12 @@ export class DialogController {
               el("div", { className: "fw-medium text-truncate", text: s.title || s.sessionId }),
               el("div", {
                 className: "small text-secondary font-monospace text-truncate",
-                text: [s.root ? shortPath(s.root) : "", s.branch, s.updated]
+                text: [
+                  s.hostId ? `ssh:${s.hostId}` : "",
+                  s.root ? shortPath(s.root) : "",
+                  s.branch,
+                  s.updated,
+                ]
                   .filter(Boolean)
                   .join(" · "),
               }),
@@ -1556,7 +1624,7 @@ export class DialogController {
         item.addEventListener("click", () => {
           if (!s.root) return;
           this.close();
-          void ws.resumeAndActivate(s.root, s.sessionId);
+          void ws.resumeAndActivate(s.root, s.sessionId, s.hostId ?? "");
         });
         list.appendChild(item);
       }
@@ -1574,6 +1642,27 @@ export class DialogController {
 
   private renderNewProject(ws: WorkspaceController): void {
     clearNode(this.bodyEl);
+    const hosts = ws.getRemoteHosts();
+    const initialHost = ws.getSelectedRemoteHostId();
+    const hostSel = el(
+      "select",
+      {
+        id: "new-proj-host",
+        className: "form-select form-select-sm bg-black text-light border-secondary mb-2",
+      },
+      [
+        el("option", {
+          text: "Local (this Mac)",
+          attrs: { value: "", ...(initialHost === "" ? { selected: "selected" } : {}) },
+        }),
+        ...hosts.map((h) =>
+          el("option", {
+            text: `SSH: ${h.label || h.id} (${h.ssh})`,
+            attrs: { value: h.id, ...(initialHost === h.id ? { selected: "selected" } : {}) },
+          }),
+        ),
+      ],
+    );
     const pathInp = el("input", {
       id: "new-proj-path",
       className: "form-control form-control-sm bg-black text-light border-secondary font-monospace mb-2",
@@ -1589,6 +1678,12 @@ export class DialogController {
 
     this.bodyEl.append(
       errBox,
+      ...(hosts.length > 0
+        ? [
+            el("label", { className: "form-label small", text: "Target Host", attrs: { for: "new-proj-host" } }),
+            hostSel,
+          ]
+        : []),
       el("label", { className: "form-label small", text: "Workspace Directory Path", attrs: { for: "new-proj-path" } }),
       pathInp,
       el("div", { className: "form-check mb-3" }, [
@@ -1596,11 +1691,12 @@ export class DialogController {
         el("label", { className: "form-check-label small", text: "Initialize Git repository (git init)", attrs: { for: "new-proj-git" } }),
       ]),
       btn("Create & Open Workspace", "btn btn-sm btn-primary", () => {
+        const chosenHost = hosts.length > 0 ? hostSel.value : "";
         void rpc
-          .projectCreate(pathInp.value.trim(), gitCb.checked)
+          .projectCreate(pathInp.value.trim(), gitCb.checked, chosenHost)
           .then((proj) => {
             this.close();
-            return ws.openAndSelectProject(proj.root);
+            return ws.openAndSelectProject(proj.root, proj.hostId ?? chosenHost);
           })
           .catch((e) => {
             clearNode(errBox);
