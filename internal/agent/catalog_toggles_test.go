@@ -1,12 +1,16 @@
 package agent
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
+	sdkmcp "github.com/modelcontextprotocol/go-sdk/mcp"
+
 	"github.com/undeadindustries/sagittarius/internal/config"
+	"github.com/undeadindustries/sagittarius/internal/mcp"
 	"github.com/undeadindustries/sagittarius/internal/skills"
 	"github.com/undeadindustries/sagittarius/internal/tools"
 )
@@ -377,5 +381,81 @@ func TestRunnerSystemPromptGatesSkillsSection(t *testing.T) {
 	}
 	if !sawDisabled {
 		t.Fatalf("expected skills-turned-off error for @skill:python3, got %+v", events)
+	}
+}
+
+type fakeCatalogMCPSession struct {
+	tools  []*sdkmcp.Tool
+	closed bool
+}
+
+func (f *fakeCatalogMCPSession) ListTools(context.Context, *sdkmcp.ListToolsParams) (*sdkmcp.ListToolsResult, error) {
+	return &sdkmcp.ListToolsResult{Tools: f.tools}, nil
+}
+
+func (f *fakeCatalogMCPSession) CallTool(context.Context, *sdkmcp.CallToolParams) (*sdkmcp.CallToolResult, error) {
+	return &sdkmcp.CallToolResult{}, nil
+}
+
+func (f *fakeCatalogMCPSession) Close() error {
+	f.closed = true
+	return nil
+}
+
+type fakeCatalogMCPConnector struct {
+	sess *fakeCatalogMCPSession
+}
+
+func (f *fakeCatalogMCPConnector) Connect(context.Context, mcp.ServerConfig) (mcp.Session, error) {
+	return f.sess, nil
+}
+
+func TestCatalogReloadDisconnectsRemovedLastMCPServer(t *testing.T) {
+	sess := &fakeCatalogMCPSession{
+		tools: []*sdkmcp.Tool{
+			{Name: "ping", Description: "ping tool", InputSchema: map[string]any{"type": "object"}},
+		},
+	}
+	mgr := mcp.NewManager(mcp.ManagerConfig{Connector: &fakeCatalogMCPConnector{sess: sess}})
+
+	withServer := &config.Settings{}
+	if err := withServer.SetMCPServer("demo", config.MCPServerConfig{Command: "mock"}); err != nil {
+		t.Fatalf("SetMCPServer: %v", err)
+	}
+
+	cat := newToggleCatalog(t, CatalogConfig{MCP: mgr, Settings: withServer})
+	reg, err := cat.Reload(t.Context())
+	if err != nil {
+		t.Fatalf("initial Reload: %v", err)
+	}
+	if _, ok := reg.Lookup("mcp_demo_ping"); !ok {
+		t.Fatal("expected mcp_demo_ping in registry after connecting demo server")
+	}
+
+	// Removing the last MCP server and calling Reload must close the old session,
+	// clear MCP states, and return a non-nil registry without mcp_demo_ping.
+	empty := &config.Settings{}
+	cat.SetSettings(empty)
+	regAfter, err := cat.Reload(t.Context())
+	if err != nil {
+		t.Fatalf("Reload after removing last server: %v", err)
+	}
+	if regAfter == nil {
+		t.Fatal("Reload must return a non-nil registry even when zero MCP servers remain")
+	}
+	if !sess.closed {
+		t.Fatal("expected removed MCP server session to be closed")
+	}
+	if states := cat.MCPManager().States(); len(states) != 0 {
+		t.Fatalf("expected 0 MCP states after removing last server, got %d", len(states))
+	}
+	if _, ok := regAfter.Lookup("mcp_demo_ping"); ok {
+		t.Fatal("mcp_demo_ping remained in registry after removing last server")
+	}
+
+	// WarmMCP on a zero-server settings document remains a fast (nil, nil) no-op.
+	warmReg, err := cat.WarmMCP(t.Context())
+	if err != nil || warmReg != nil {
+		t.Fatalf("WarmMCP with zero servers = (%v, %v), want (nil, nil)", warmReg, err)
 	}
 }

@@ -161,6 +161,7 @@ type StatusSnapshot struct {
 	SkillCount      int                     `json:"skillCount,omitempty"`
 	SkillsDisabled  bool                    `json:"skillsDisabled,omitempty"`
 	ReadOnly        bool                    `json:"readOnly,omitempty"`
+	WarmingUp       bool                    `json:"warmingUp,omitempty"`
 	GoalStatus      string                  `json:"goalStatus,omitempty"`
 	GrillStatus     string                  `json:"grillStatus,omitempty"`
 	TitleNotice     string                  `json:"titleNotice,omitempty"`

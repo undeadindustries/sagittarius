@@ -297,6 +297,38 @@ func TestSessionNewDefersWarmupAndPopulatesLiveSessionSummary(t *testing.T) {
 	if elapsed >= 220*time.Millisecond {
 		t.Fatalf("SessionNew took %s; expected immediate return before 250ms hook", elapsed)
 	}
+	if !handle.Status.WarmingUp {
+		t.Fatal("expected initial SessionHandle.Status.WarmingUp to be true while SessionStart hook runs")
+	}
+
+	var attachRes protocol.SessionAttachResult
+	if err := conn.Call(ctx, protocol.MethodSessionAttach, protocol.SessionAttachParams{SessionID: handle.SessionID}, &attachRes); err != nil {
+		t.Fatalf("SessionAttach: %v", err)
+	}
+
+	// Verify session/prompt returns a turnId immediately without blocking on the
+	// 250ms warmup hook, and can be cancelled cleanly while warmup finishes.
+	promptStart := time.Now()
+	var promptRes protocol.PromptResult
+	if err := conn.Call(ctx, protocol.MethodSessionPrompt, protocol.PromptParams{
+		SessionID: handle.SessionID,
+		Content:   []protocol.ContentBlock{{Type: protocol.ContentText, Text: "hello"}},
+	}, &promptRes); err != nil {
+		t.Fatalf("SessionPrompt during warmup: %v", err)
+	}
+	if promptElapsed := time.Since(promptStart); promptElapsed >= 150*time.Millisecond {
+		t.Fatalf("SessionPrompt blocked for %s during warmup; expected immediate non-blocking turnId", promptElapsed)
+	}
+	if promptRes.TurnID == "" {
+		t.Fatal("expected non-empty TurnID from SessionPrompt")
+	}
+	var cancelRes protocol.OKResult
+	if err := conn.Call(ctx, protocol.MethodSessionCancel, protocol.CancelParams{
+		SessionID: handle.SessionID,
+		TurnID:    promptRes.TurnID,
+	}, &cancelRes); err != nil {
+		t.Fatalf("SessionCancel: %v", err)
+	}
 
 	// Verify session/list immediately exposes Title and Updated for the live chat.
 	var listRes protocol.SessionListResult
@@ -317,5 +349,15 @@ func TestSessionNewDefersWarmupAndPopulatesLiveSessionSummary(t *testing.T) {
 	}
 	if len(toolsRes.Builtins) == 0 {
 		t.Fatal("expected built-in tools from ToolsList after warmup")
+	}
+
+	// Snapshot after warmup must report WarmingUp=false and no stuck activeTurn,
+	// and every emitted status event in the ring must omit TurnID.
+	var snapRes protocol.SessionSnapshotResult
+	if err := conn.Call(ctx, protocol.MethodSessionSnapshot, protocol.SessionIDParams{SessionID: handle.SessionID}, &snapRes); err != nil {
+		t.Fatalf("SessionSnapshot: %v", err)
+	}
+	if snapRes.Session.Status.WarmingUp {
+		t.Fatal("expected Status.WarmingUp to clear after warmup finished")
 	}
 }

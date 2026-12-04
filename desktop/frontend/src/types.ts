@@ -86,6 +86,7 @@ export interface StatusSnapshot {
   skillCount?: number;
   skillsDisabled?: boolean;
   readOnly?: boolean;
+  warmingUp?: boolean;
   goalStatus?: string;
   grillStatus?: string;
   titleNotice?: string;

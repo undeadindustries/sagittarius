@@ -22,6 +22,20 @@ class FakeNode {
     node.parent = parent;
     this.parent = null;
   }
+  before(node) {
+    const parent = this.parent;
+    assert.ok(parent, `before on detached node ${this.label}`);
+    const idx = parent.children.indexOf(this);
+    parent.children.splice(idx, 0, node);
+    node.parent = parent;
+  }
+  after(node) {
+    const parent = this.parent;
+    assert.ok(parent, `after on detached node ${this.label}`);
+    const idx = parent.children.indexOf(this);
+    parent.children.splice(idx + 1, 0, node);
+    node.parent = parent;
+  }
 }
 
 class FakeContainer {
@@ -102,4 +116,34 @@ test("banners prepend above the conversation", () => {
     entry("u1", "a"),
   ]);
   assert.deepEqual(container.labels(), ["__notice__@n1", "__onboarding__@onboarding", "u1@a"]);
+});
+
+test("toggling previously skipped rows inserts them in position instead of at the bottom", () => {
+  const { container, rec, entry } = setup();
+  // Initially showThinking is off: reasoning-only rows a0 and a1 are omitted.
+  rec.reconcile("s1", [
+    entry("__notice__", "n1", { prepend: true }),
+    entry("u1", "u"),
+    entry("tool1", "t"),
+    entry("a2", "final"),
+  ]);
+  assert.deepEqual(container.labels(), ["__notice__@n1", "u1@u", "tool1@t", "a2@final"]);
+
+  // Turning showThinking on exposes a0 at the start (below banners) and a1 mid-turn.
+  rec.reconcile("s1", [
+    entry("__notice__", "n1", { prepend: true }),
+    entry("a0", "think0"),
+    entry("u1", "u"),
+    entry("a1", "think1"),
+    entry("tool1", "t"),
+    entry("a2", "final"),
+  ]);
+  assert.deepEqual(container.labels(), [
+    "__notice__@n1",
+    "a0@think0",
+    "u1@u",
+    "a1@think1",
+    "tool1@t",
+    "a2@final",
+  ]);
 });

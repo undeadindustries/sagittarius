@@ -2416,6 +2416,9 @@
         },
         "titleNotice": {
           "type": "string"
+        },
+        "warmingUp": {
+          "type": "boolean"
         }
       },
       "required": [

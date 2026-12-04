@@ -3,6 +3,7 @@ package daemon
 import (
 	"context"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"log/slog"
 	"runtime/debug"
@@ -131,8 +132,11 @@ func newManagedSession(p sessionParams) *managedSession {
 	} else {
 		warmupFn := p.eng.Warmup
 		go func() {
-			defer close(ms.warmupDone)
+			var closeOnce sync.Once
+			markWarm := func() { closeOnce.Do(func() { close(ms.warmupDone) }) }
+			defer markWarm()
 			warmupFn(ms.ctx)
+			markWarm()
 			if ms.ctx.Err() != nil {
 				return
 			}
@@ -145,6 +149,18 @@ func newManagedSession(p sessionParams) *managedSession {
 		}()
 	}
 	return ms
+}
+
+func (ms *managedSession) isWarmingUp() bool {
+	if ms == nil || ms.warmupDone == nil {
+		return false
+	}
+	select {
+	case <-ms.warmupDone:
+		return false
+	default:
+		return true
+	}
 }
 
 // waitWarmup blocks until deferred MCP discovery and SessionStart hooks finish
@@ -338,20 +354,49 @@ func (ms *managedSession) emit(ev protocol.Event) protocol.Event {
 	return sequenced
 }
 
-func (ms *managedSession) StartPrompt(ctx context.Context, blocks []protocol.ContentBlock) (string, error) {
+func (ms *managedSession) StartPrompt(_ context.Context, blocks []protocol.ContentBlock) (string, error) {
 	prompt, err := decodePromptBlocks(blocks)
 	if err != nil {
-		return "", err
-	}
-	if err := ms.waitWarmup(ctx); err != nil {
 		return "", err
 	}
 
 	ms.opMu.Lock()
 	defer ms.opMu.Unlock()
-	return ms.startTurnOpLocked(func(ctx context.Context) (<-chan ui.StreamEvent, error) {
-		return ms.app.HandlePrompt(ctx, prompt)
+	return ms.startTurnOpLocked(func(turnCtx context.Context) (<-chan ui.StreamEvent, error) {
+		if err := ms.waitWarmup(turnCtx); err != nil {
+			return nil, err
+		}
+		ms.opMu.Lock()
+		defer ms.opMu.Unlock()
+		ms.refreshIfStaleLocked(turnCtx)
+		return ms.app.HandlePrompt(turnCtx, prompt)
 	})
+}
+
+// refreshIfStaleLocked applies any settings change that landed while warmup
+// was still in flight before the turn starts. Caller must hold opMu.
+func (ms *managedSession) refreshIfStaleLocked(ctx context.Context) {
+	if ms.eng == nil || ms.eng.Docs == nil {
+		return
+	}
+	needRebuild := ms.builtGlobalVer < ms.eng.Docs.GlobalVersion() ||
+		ms.builtProjectVer < ms.eng.Docs.ProjectVersion()
+	ms.mu.Lock()
+	if ms.rebuildPending {
+		ms.rebuildPending = false
+		needRebuild = true
+	}
+	ms.mu.Unlock()
+	if !needRebuild {
+		return
+	}
+	globalVer, projectVer := ms.eng.Docs.Refresh()
+	if _, _, err := ms.app.RebuildRunner(ctx); err != nil {
+		ms.logger.Warn("rebuild runner before turn failed", "error", err)
+		return
+	}
+	ms.builtGlobalVer = globalVer
+	ms.builtProjectVer = projectVer
 }
 
 // startTurnOpLocked claims the session's single turn slot and launches start
@@ -438,13 +483,17 @@ func (ms *managedSession) runSupervisedTurn(
 
 	events, err := start(turnCtx)
 	if err != nil {
-		ms.emit(protocol.Event{
-			TurnID:  turnID,
-			Type:    protocol.EventError,
-			Text:    err.Error(),
-			IsError: true,
-		})
+		userCanceled := errors.Is(err, context.Canceled) && turnCtx.Err() != nil && ms.ctx.Err() == nil
+		if !userCanceled {
+			ms.emit(protocol.Event{
+				TurnID:  turnID,
+				Type:    protocol.EventError,
+				Text:    err.Error(),
+				IsError: true,
+			})
+		}
 		emitTurnDone()
+		ms.emitCurrentStatus()
 		return
 	}
 
@@ -456,12 +505,7 @@ func (ms *managedSession) runSupervisedTurn(
 		ms.handleStreamEvent(turnCtx, turnID, ev)
 	}
 	emitTurnDone()
-	snap := ms.statusSnapshot()
-	ms.emit(protocol.Event{
-		TurnID: turnID,
-		Type:   protocol.EventStatus,
-		Status: &snap,
-	})
+	ms.emitCurrentStatus()
 }
 
 func (ms *managedSession) handleStreamEvent(turnCtx context.Context, turnID string, ev ui.StreamEvent) {

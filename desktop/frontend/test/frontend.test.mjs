@@ -9,9 +9,11 @@ import {
   sanitizeHref,
 } from "../src/markdown.ts";
 import {
+  activateTurn,
   applyDaemonEvent,
   applySnapshotToSession,
   createSessionState,
+  effectiveShowThinking,
 } from "../src/state.ts";
 
 test("sanitizeHref blocks javascript, data, and file URLs", () => {
@@ -296,4 +298,73 @@ test("InputHistory navigates prompts while preserving active drafts and deduping
   assert.equal(h.down("first prompt"), "second prompt edited");
   assert.equal(h.down("second prompt edited"), "working draft");
   assert.equal(h.down("working draft"), null);
+});
+
+test("post-turn status event and late RPC completion never re-activate a finished turn", () => {
+  const state = createSessionState({
+    sessionId: "s-done",
+    root: "/tmp/proj",
+    mode: "agent",
+    status: { mode: "agent" },
+    latestSeq: 0,
+  });
+
+  applyDaemonEvent(state, {
+    sessionId: "s-done",
+    seq: 1,
+    turnId: "turn-1",
+    type: "text",
+    text: "Done.",
+  }, 1000);
+  assert.equal(state.activeTurnId, "turn-1");
+
+  applyDaemonEvent(state, {
+    sessionId: "s-done",
+    seq: 2,
+    turnId: "turn-1",
+    type: "turn_done",
+  }, 1100);
+  assert.equal(state.activeTurnId, "");
+
+  // Post-turn status event carrying the finished turnId must not resurrect activeTurnId.
+  applyDaemonEvent(state, {
+    sessionId: "s-done",
+    seq: 3,
+    turnId: "turn-1",
+    type: "status",
+    status: { mode: "agent" },
+  }, 1110);
+  assert.equal(state.activeTurnId, "");
+
+  // A late prompt/opsInvoke Promise resolving after turn_done must not resurrect it either.
+  activateTurn(state, "turn-1", 1120);
+  assert.equal(state.activeTurnId, "");
+});
+
+test("effectiveShowThinking preserves session override across snapshots with model overrides", () => {
+  let state = createSessionState({
+    sessionId: "s-think",
+    root: "/tmp/proj",
+    mode: "agent",
+    status: { mode: "agent", showThinking: false },
+    latestSeq: 0,
+  });
+  assert.equal(effectiveShowThinking(state), false);
+
+  state.showThinkingOverride = true;
+  assert.equal(effectiveShowThinking(state), true);
+
+  // Snapshot returns showThinking: false from a per-model override; session latch still wins.
+  state = applySnapshotToSession(state, {
+    session: {
+      sessionId: "s-think",
+      root: "/tmp/proj",
+      mode: "agent",
+      status: { mode: "agent", showThinking: false },
+      latestSeq: 2,
+    },
+    latestSeq: 2,
+    transcript: [],
+  });
+  assert.equal(effectiveShowThinking(state), true);
 });

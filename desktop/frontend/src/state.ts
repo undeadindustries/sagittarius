@@ -42,6 +42,10 @@ export interface SessionViewState {
   handle: SessionHandle;
   latestSeq: number;
   activeTurnId: string;
+  completedTurnIds: Set<string>;
+  showThinkingOverride: boolean | null;
+  pendingOpLabel: string;
+  pendingOpStartedAtMs: number;
   turnStartedAtMs: number;
   lastTextDeltaAtMs: number;
   stepThinking: string;
@@ -50,6 +54,36 @@ export interface SessionViewState {
   resolvedNotes: ResolvedInteractionNote[];
   needsResync: boolean;
   nextLocalId: number;
+}
+
+const MAX_COMPLETED_TURN_IDS = 64;
+
+function recordCompletedTurn(state: SessionViewState, turnId: string): void {
+  if (!turnId) return;
+  if (state.completedTurnIds.has(turnId)) {
+    state.completedTurnIds.delete(turnId);
+  }
+  state.completedTurnIds.add(turnId);
+  while (state.completedTurnIds.size > MAX_COMPLETED_TURN_IDS) {
+    const oldest = state.completedTurnIds.values().next().value;
+    if (oldest === undefined) break;
+    state.completedTurnIds.delete(oldest);
+  }
+}
+
+function isTurnStreamEvent(type: string): boolean {
+  switch (type) {
+    case "text":
+    case "reasoning":
+    case "thinking_budget":
+    case "tool_start":
+    case "tool_output":
+    case "tool_result":
+    case "interaction_request":
+      return true;
+    default:
+      return false;
+  }
 }
 
 export interface EventSideEffects {
@@ -66,6 +100,10 @@ export function createSessionState(handle: SessionHandle): SessionViewState {
     handle: { ...handle, status: { ...handle.status } },
     latestSeq: handle.latestSeq,
     activeTurnId: "",
+    completedTurnIds: new Set<string>(),
+    showThinkingOverride: null,
+    pendingOpLabel: "",
+    pendingOpStartedAtMs: 0,
     turnStartedAtMs: 0,
     lastTextDeltaAtMs: 0,
     stepThinking: "",
@@ -77,6 +115,10 @@ export function createSessionState(handle: SessionHandle): SessionViewState {
   };
 }
 
+export function effectiveShowThinking(state: SessionViewState): boolean {
+  return state.showThinkingOverride ?? Boolean(state.handle.status.showThinking);
+}
+
 export function applySnapshotToSession(
   prev: SessionViewState | undefined,
   snap: SessionSnapshotResult,
@@ -84,6 +126,8 @@ export function applySnapshotToSession(
   const next = createSessionState(snap.session);
   next.latestSeq = snap.latestSeq;
   next.activeTurnId = snap.activeTurn ?? "";
+  next.completedTurnIds = new Set<string>(prev?.completedTurnIds ?? []);
+  next.showThinkingOverride = prev?.showThinkingOverride ?? null;
   next.turnStartedAtMs = next.activeTurnId ? Date.now() : 0;
   next.pendingInteractions = snap.pending ? [...snap.pending] : [];
   next.nextLocalId = (prev?.nextLocalId ?? 1) + 1;
@@ -107,6 +151,42 @@ export function applySnapshotToSession(
   return next;
 }
 
+export function activateTurn(
+  state: SessionViewState,
+  turnId: string,
+  nowMs = Date.now(),
+): void {
+  if (!turnId || state.completedTurnIds.has(turnId)) {
+    return;
+  }
+  state.activeTurnId = turnId;
+  state.turnStartedAtMs = nowMs;
+  state.lastTextDeltaAtMs = 0;
+  state.stepThinking = "";
+}
+
+export function appendOptimisticUserItem(
+  state: SessionViewState,
+  text: string,
+  imageCount: number,
+): string {
+  const id = `local-${state.nextLocalId++}`;
+  state.items.push({
+    kind: "user",
+    id,
+    text,
+    imageCount,
+  });
+  return id;
+}
+
+export function removeTranscriptItem(state: SessionViewState, id: string): void {
+  const idx = state.items.findIndex((it) => it.id === id);
+  if (idx >= 0) {
+    state.items.splice(idx, 1);
+  }
+}
+
 export function appendLocalUserTurn(
   state: SessionViewState,
   text: string,
@@ -114,16 +194,8 @@ export function appendLocalUserTurn(
   turnId: string,
   nowMs = Date.now(),
 ): void {
-  state.activeTurnId = turnId;
-  state.turnStartedAtMs = nowMs;
-  state.lastTextDeltaAtMs = 0;
-  state.stepThinking = "";
-  state.items.push({
-    kind: "user",
-    id: `local-${state.nextLocalId++}`,
-    text,
-    imageCount,
-  });
+  appendOptimisticUserItem(state, text, imageCount);
+  activateTurn(state, turnId, nowMs);
 }
 
 function findOrCreateStreamingAssistant(
@@ -194,7 +266,12 @@ export function applyDaemonEvent(
   }
 
   const turnId = ev.turnId ?? state.activeTurnId;
-  if (ev.turnId && state.activeTurnId === "" && ev.type !== "turn_done") {
+  if (
+    ev.turnId &&
+    state.activeTurnId === "" &&
+    isTurnStreamEvent(ev.type) &&
+    !state.completedTurnIds.has(ev.turnId)
+  ) {
     state.activeTurnId = ev.turnId;
     state.turnStartedAtMs = nowMs;
   }
@@ -397,10 +474,16 @@ export function applyDaemonEvent(
       break;
     }
     case "turn_done": {
-      state.activeTurnId = "";
-      state.turnStartedAtMs = 0;
-      state.lastTextDeltaAtMs = 0;
-      state.stepThinking = "";
+      const doneId = ev.turnId || state.activeTurnId;
+      if (doneId) {
+        recordCompletedTurn(state, doneId);
+      }
+      if (!ev.turnId || ev.turnId === state.activeTurnId) {
+        state.activeTurnId = "";
+        state.turnStartedAtMs = 0;
+        state.lastTextDeltaAtMs = 0;
+        state.stepThinking = "";
+      }
       for (const item of state.items) {
         if (item.kind === "tool" && item.tool.state === "running") {
           item.tool.state = "done";

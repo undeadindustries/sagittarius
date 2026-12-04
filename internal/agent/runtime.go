@@ -203,7 +203,7 @@ func (r *Runtime) WarmMCP(ctx context.Context) (*tools.Registry, error) {
 	if r == nil || r.Catalog == nil {
 		return nil, fmt.Errorf("runtime catalog unavailable")
 	}
-	return r.Catalog.ReloadMCP(ctx)
+	return r.Catalog.WarmMCP(ctx)
 }
 
 // RebuildToolRegistry re-applies MCP tool include/exclude filters from the

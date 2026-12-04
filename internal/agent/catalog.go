@@ -306,10 +306,24 @@ func (c *Catalog) ReloadLocal(ctx context.Context) (*tools.Registry, error) {
 	return c.BuildRegistry(), nil
 }
 
-// ReloadMCP connects configured MCP servers and returns a freshly assembled
-// registry once discovery completes. Returns (nil, nil) when no MCP servers
-// are configured so callers can skip redundant runner rebuilds.
+// ReloadMCP reconnects configured MCP servers (or tears down existing ones when
+// none remain) and returns a freshly assembled registry.
 func (c *Catalog) ReloadMCP(ctx context.Context) (*tools.Registry, error) {
+	servers, err := c.mergeMCPServers()
+	if err != nil {
+		return nil, err
+	}
+	if err := c.mcp.Reload(ctx, servers, config.PruneToolSchemasEnabled(c.settings, nil)); err != nil {
+		return nil, fmt.Errorf("reload mcp: %w", err)
+	}
+	return c.BuildRegistry(), nil
+}
+
+// WarmMCP performs initial MCP server discovery for a deferred-warmup runtime.
+// Unlike ReloadMCP, a fresh runtime has no prior MCP connections to tear down,
+// so it returns (nil, nil) when no servers are configured to skip a redundant
+// runner registry swap.
+func (c *Catalog) WarmMCP(ctx context.Context) (*tools.Registry, error) {
 	servers, err := c.mergeMCPServers()
 	if err != nil {
 		return nil, err
@@ -318,7 +332,7 @@ func (c *Catalog) ReloadMCP(ctx context.Context) (*tools.Registry, error) {
 		return nil, nil
 	}
 	if err := c.mcp.Reload(ctx, servers, config.PruneToolSchemasEnabled(c.settings, nil)); err != nil {
-		return nil, fmt.Errorf("reload mcp: %w", err)
+		return nil, fmt.Errorf("warm mcp: %w", err)
 	}
 	return c.BuildRegistry(), nil
 }

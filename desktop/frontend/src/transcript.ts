@@ -9,6 +9,8 @@
 export interface ChildLike<N> {
   remove(): void;
   replaceWith(node: N): void;
+  before(node: N): void;
+  after(node: N): void;
 }
 
 /** The container surface the reconciler touches; DOM elements satisfy it. */
@@ -76,18 +78,51 @@ export class TranscriptReconciler<N extends ChildLike<N>> {
       }
     }
 
-    for (const e of entries) {
+    let prevNormalNode: N | null = null;
+    for (let i = 0; i < entries.length; i++) {
+      const e = entries[i];
+      if (!e) continue;
       const cached = this.cache.get(e.id);
-      if (cached && cached.signature === e.signature) continue;
+      if (cached && cached.signature === e.signature) {
+        if (!e.prepend) {
+          prevNormalNode = cached.node;
+        }
+        continue;
+      }
       const built = e.build();
       if (cached) {
         cached.node.replaceWith(built);
       } else if (e.prepend) {
         this.container.prepend(built);
+      } else if (prevNormalNode !== null) {
+        prevNormalNode.after(built);
       } else {
-        this.container.appendChild(built);
+        const nextCached = this.findNextCachedNormalNode(entries, i + 1);
+        if (nextCached !== null) {
+          nextCached.before(built);
+        } else {
+          this.container.appendChild(built);
+        }
       }
       this.cache.set(e.id, { node: built, signature: e.signature });
+      if (!e.prepend) {
+        prevNormalNode = built;
+      }
     }
+  }
+
+  private findNextCachedNormalNode(
+    entries: readonly TranscriptEntry<N>[],
+    startIdx: number,
+  ): N | null {
+    for (let j = startIdx; j < entries.length; j++) {
+      const candidate = entries[j];
+      if (!candidate || candidate.prepend) continue;
+      const hit = this.cache.get(candidate.id);
+      if (hit) {
+        return hit.node;
+      }
+    }
+    return null;
   }
 }

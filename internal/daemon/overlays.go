@@ -89,6 +89,7 @@ func (ms *managedSession) statusSnapshot() protocol.StatusSnapshot {
 		SkillCount:      cs.SkillCount,
 		SkillsDisabled:  cs.SkillsDisabled,
 		ReadOnly:        cs.ReadOnlyPosture,
+		WarmingUp:       ms.isWarmingUp(),
 		TitleNotice:     strings.ReplaceAll(cs.TitleAnnouncementText, "Ctrl+E rename", "/chat rename"),
 	}
 	if cs.GoalActive {

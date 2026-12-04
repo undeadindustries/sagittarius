@@ -20,9 +20,12 @@ import { renderMarkdownInto, renderUnifiedDiff } from "./markdown.ts";
 import { rpc } from "./rpc.ts";
 import { TranscriptReconciler, type TranscriptEntry } from "./transcript.ts";
 import {
-  appendLocalUserTurn,
+  activateTurn,
+  appendOptimisticUserItem,
   applyDaemonEvent,
   applySnapshotToSession,
+  effectiveShowThinking,
+  removeTranscriptItem,
   type SessionViewState,
   type TranscriptItem,
 } from "./state.ts";
@@ -307,10 +310,17 @@ export class WorkspaceController {
     const cur = this.getActiveSession();
     if (!cur) return;
 
-    if (op.trim().replace(/^\//, "") === "screen") {
+    const cleanOp = op.trim().replace(/^\//, "");
+    if (cleanOp === "screen") {
       this.showToast("Screen mode (/screen) applies to the terminal UI only.");
       return;
     }
+
+    cur.pendingOpLabel = cur.handle.status.warmingUp
+      ? "Connecting MCP servers…"
+      : `Running /${cleanOp}…`;
+    cur.pendingOpStartedAtMs = Date.now();
+    this.scheduleRender();
 
     try {
       const res = await rpc.opsInvoke({
@@ -326,18 +336,18 @@ export class WorkspaceController {
         this.applyTheme(res.themeName);
       }
       if (res.turnId) {
-        cur.activeTurnId = res.turnId;
-        cur.turnStartedAtMs = Date.now();
-        cur.lastTextDeltaAtMs = 0;
-        cur.stepThinking = "";
+        activateTurn(cur, res.turnId);
       }
       if (res.openDialog) {
         this.mapServerDialog(res.openDialog);
       }
       await this.refreshOperations(cur.handle.sessionId);
-      this.scheduleRender();
     } catch (err) {
       this.showToast(formatError(err), true);
+    } finally {
+      cur.pendingOpLabel = "";
+      cur.pendingOpStartedAtMs = 0;
+      this.scheduleRender();
     }
   }
 
@@ -386,11 +396,9 @@ export class WorkspaceController {
 
     const cur = this.getActiveSession();
     if (!cur) return;
-    const prev = Boolean(cur.handle.status.showThinking);
-    const next = !prev;
-    for (const st of this.sessions.values()) {
-      st.handle.status.showThinking = next;
-    }
+    const prevOverride = cur.showThinkingOverride;
+    const next = !effectiveShowThinking(cur);
+    cur.showThinkingOverride = next;
     this.scheduleRender();
     try {
       await rpc.settingsSet({
@@ -399,9 +407,7 @@ export class WorkspaceController {
         value: next ? "true" : "false",
       });
     } catch (err) {
-      for (const st of this.sessions.values()) {
-        st.handle.status.showThinking = prev;
-      }
+      cur.showThinkingOverride = prevOverride;
       this.scheduleRender();
       this.showToast(`Toggle thinking failed: ${formatError(err)}`, true);
     }
@@ -1067,7 +1073,7 @@ export class WorkspaceController {
 
   private syncSpinnerTimer(): void {
     const cur = this.getActiveSession();
-    const active = Boolean(cur?.activeTurnId);
+    const active = Boolean(cur && (cur.activeTurnId || cur.pendingOpLabel));
     if (active && this.spinnerTimer === null) {
       this.spinnerTimer = window.setInterval(() => {
         this.updateLiveSpinners();
@@ -1093,16 +1099,27 @@ export class WorkspaceController {
     }
 
     const cur = this.getActiveSession();
-    if (!cur || !cur.activeTurnId) {
+    if (!cur || (!cur.activeTurnId && !cur.pendingOpLabel)) {
       this.workingEl.hidden = true;
       return;
     }
+
+    if (!cur.activeTurnId && cur.pendingOpLabel) {
+      const started = cur.pendingOpStartedAtMs || nowMs;
+      const secs = Math.max(0, Math.floor((nowMs - started) / 1000));
+      this.workingGlyphEl.textContent = frame;
+      this.workingGlyphEl.style.color = color;
+      this.workingTextEl.textContent = `${cur.pendingOpLabel} (${secs}s)`;
+      this.workingEl.hidden = false;
+      return;
+    }
+
     const hasPending = cur.pendingInteractions.length > 0;
     const hasRunningTool = cur.items.some(
       (it) => it.kind === "tool" && it.tool.state === "running",
     );
     const showingLiveThinking =
-      Boolean(cur.handle.status.showThinking) && cur.stepThinking !== "";
+      effectiveShowThinking(cur) && cur.stepThinking !== "";
     const activelyStreamingText =
       cur.lastTextDeltaAtMs > 0 && nowMs - cur.lastTextDeltaAtMs < 400;
 
@@ -1113,9 +1130,11 @@ export class WorkspaceController {
 
     const label = cur.stepThinking
       ? "Thinking…"
-      : cur.handle.status.goalStatus
-        ? "Pursuing goal…"
-        : "Working…";
+      : cur.handle.status.warmingUp
+        ? "Connecting MCP servers…"
+        : cur.handle.status.goalStatus
+          ? "Pursuing goal…"
+          : "Working…";
     const started = cur.turnStartedAtMs || nowMs;
     const secs = Math.max(0, Math.floor((nowMs - started) / 1000));
 
@@ -1421,11 +1440,12 @@ export class WorkspaceController {
           ),
       });
     }
+    const showThinking = effectiveShowThinking(cur);
     for (const item of cur.items) {
       if (
         item.kind === "assistant" &&
         !item.text &&
-        !(Boolean(cur.handle.status.showThinking) && Boolean(item.reasoning))
+        !(showThinking && Boolean(item.reasoning))
       ) {
         continue;
       }
@@ -1477,7 +1497,7 @@ export class WorkspaceController {
       case "user":
         return `u:${item.text.length}:${item.imageCount}`;
       case "assistant": {
-        const showThinking = Boolean(cur.handle.status.showThinking);
+        const showThinking = effectiveShowThinking(cur);
         const lastItem = cur.items[cur.items.length - 1];
         const isActivelyThinking = Boolean(
           cur.activeTurnId && cur.stepThinking && lastItem?.id === item.id,
@@ -1523,7 +1543,7 @@ export class WorkspaceController {
 
       case "assistant": {
         const children: HTMLElement[] = [];
-        const showThinking = Boolean(cur.handle.status.showThinking);
+        const showThinking = effectiveShowThinking(cur);
         const lastItem = cur.items[cur.items.length - 1];
         const isActivelyThinking = Boolean(
           cur.activeTurnId && cur.stepThinking && lastItem?.id === item.id,
@@ -1907,6 +1927,15 @@ export class WorkspaceController {
           }),
         );
       }
+      if (cur.handle.status.warmingUp) {
+        postureBadges.push(
+          el("span", {
+            className: "sag-posture-badge text-info",
+            text: "Starting MCP…",
+            title: "Connecting MCP servers and running SessionStart hooks in the background",
+          }),
+        );
+      }
       if (cur.handle.status.goalStatus) {
         postureBadges.push(
           el("span", {
@@ -2037,7 +2066,7 @@ export class WorkspaceController {
         },
       );
 
-      const showThinking = Boolean(cur.handle.status.showThinking);
+      const showThinking = effectiveShowThinking(cur);
       const thinkingBtn = btn(
         showThinking ? "Thinking: ON" : "Thinking",
         "sag-thinking-pill",
@@ -2860,7 +2889,7 @@ export class WorkspaceController {
       return;
     }
 
-    if (cur.activeTurnId) {
+    if (cur.activeTurnId || cur.pendingOpLabel) {
       this.showToast("A turn is already in progress. Cancel or wait for it to finish.", true);
       return;
     }
@@ -2874,16 +2903,31 @@ export class WorkspaceController {
 
     this.composerInput.value = "";
     this.attachedImages = [];
-    this.renderComposerControls();
+    const startedAtMs = Date.now();
+    const userItemId = appendOptimisticUserItem(
+      cur,
+      trimmed || "(image)",
+      imgs.length,
+    );
+    cur.pendingOpLabel = cur.handle.status.warmingUp
+      ? "Connecting MCP servers…"
+      : "Sending…";
+    cur.pendingOpStartedAtMs = startedAtMs;
+    this.scheduleRender();
 
     try {
       const turnId = await rpc.prompt(cur.handle.sessionId, blocks);
-      appendLocalUserTurn(cur, trimmed || "(image)", imgs.length, turnId);
+      cur.pendingOpLabel = "";
+      cur.pendingOpStartedAtMs = 0;
+      activateTurn(cur, turnId, startedAtMs);
       this.scheduleRender();
     } catch (err) {
+      cur.pendingOpLabel = "";
+      cur.pendingOpStartedAtMs = 0;
+      removeTranscriptItem(cur, userItemId);
       this.composerInput.value = raw;
       this.attachedImages = imgs;
-      this.renderComposerControls();
+      this.scheduleRender();
       this.showToast(`Prompt failed: ${formatError(err)}`, true);
     }
   }
