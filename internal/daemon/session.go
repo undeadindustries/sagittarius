@@ -80,11 +80,15 @@ type managedSession struct {
 	activeTurnID   string
 	turnCancel     context.CancelFunc
 	rebuildPending bool
+	leasedRoot     string
+	hostStateVal   string
 }
 
 type sessionParams struct {
 	eng            *engine.Session
 	app            *agent.App
+	leasedRoot     string
+	hostState      string
 	parentCtx      context.Context
 	logger         *slog.Logger
 	ringMaxEvents  int
@@ -120,12 +124,22 @@ func newManagedSession(p sessionParams) *managedSession {
 		subs:           make(map[uint64]*subscriber),
 		connSubs:       make(map[*jsonrpc.Conn]uint64),
 		interactions:   make(map[string]*pendingInteraction),
+		leasedRoot:     p.leasedRoot,
+		hostStateVal:   p.hostState,
 	}
 	if p.eng.Docs != nil {
 		ms.builtGlobalVer = p.eng.Docs.GlobalVersion()
 		ms.builtProjectVer = p.eng.Docs.ProjectVersion()
 	}
 	ms.lastActive.Store(time.Now().UnixNano())
+	if p.eng != nil && p.eng.Docs != nil && p.eng.Docs.Project != nil {
+		if ignored := config.AuditDisallowedProjectSettings(p.eng.Docs.Project); len(ignored) > 0 {
+			ms.emit(protocol.Event{
+				Type: protocol.EventInfo,
+				Text: fmt.Sprintf("Ignored disallowed global-only project settings (%s).", strings.Join(ignored, ", ")),
+			})
+		}
+	}
 	ms.warmupDone = make(chan struct{})
 	if p.eng == nil || p.eng.Warmup == nil {
 		close(ms.warmupDone)
@@ -197,6 +211,28 @@ func (ms *managedSession) liveTitle() string {
 	return "New chat"
 }
 
+func (ms *managedSession) workspaceKey() string {
+	if ms == nil || ms.eng == nil {
+		return ""
+	}
+	if key := ms.eng.Workspace.Key(); key != "" {
+		return key
+	}
+	return ms.eng.Root
+}
+
+func (ms *managedSession) hostState() string {
+	ms.mu.Lock()
+	defer ms.mu.Unlock()
+	return ms.hostStateVal
+}
+
+func (ms *managedSession) setHostState(state string) {
+	ms.mu.Lock()
+	ms.hostStateVal = state
+	ms.mu.Unlock()
+}
+
 func (ms *managedSession) Handle() protocol.SessionHandle {
 	activeID := config.NormalizeProviderID(ms.eng.Runner.ActiveProviderID())
 	provLabel := config.ProviderDisplayID(activeID)
@@ -210,6 +246,7 @@ func (ms *managedSession) Handle() protocol.SessionHandle {
 	return protocol.SessionHandle{
 		SessionID:         ms.id,
 		Root:              ms.eng.Root,
+		HostID:            ms.eng.Workspace.HostID,
 		Mode:              ms.eng.Runner.InteractionMode().String(),
 		Model:             ms.eng.Runner.Model(),
 		Provider:          provLabel,

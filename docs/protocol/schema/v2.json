@@ -3197,6 +3197,9 @@
     "SettingsClearParams": {
       "additionalProperties": false,
       "properties": {
+        "hostId": {
+          "type": "string"
+        },
         "ifVersion": {
           "type": "integer"
         },
@@ -3219,6 +3222,9 @@
     "SettingsGetParams": {
       "additionalProperties": false,
       "properties": {
+        "hostId": {
+          "type": "string"
+        },
         "root": {
           "type": "string"
         },
@@ -3234,6 +3240,9 @@
     "SettingsGetResult": {
       "additionalProperties": false,
       "properties": {
+        "hostId": {
+          "type": "string"
+        },
         "projectAvailable": {
           "type": "boolean"
         },
@@ -3279,6 +3288,9 @@
     "SettingsSetParams": {
       "additionalProperties": false,
       "properties": {
+        "hostId": {
+          "type": "string"
+        },
         "ifVersion": {
           "type": "integer"
         },

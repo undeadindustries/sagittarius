@@ -379,8 +379,9 @@ type SettingsSchemaResult struct {
 // SettingsGetParams requests scoped setting values for Scope ("global" or
 // "project").
 type SettingsGetParams struct {
-	Scope string `json:"scope"`
-	Root  string `json:"root,omitempty"`
+	Scope  string `json:"scope"`
+	Root   string `json:"root,omitempty"`
+	HostID string `json:"hostId,omitempty"`
 }
 
 // SettingValueRow pairs schema metadata with current scope values.
@@ -404,6 +405,7 @@ type SettingValueRow struct {
 type SettingsGetResult struct {
 	Scope            string            `json:"scope"`
 	Root             string            `json:"root,omitempty"`
+	HostID           string            `json:"hostId,omitempty"`
 	Version          uint64            `json:"version"`
 	ProjectAvailable bool              `json:"projectAvailable"`
 	Rows             []SettingValueRow `json:"rows"`
@@ -414,6 +416,7 @@ type SettingsGetResult struct {
 type SettingsSetParams struct {
 	Scope     string `json:"scope"`
 	Root      string `json:"root,omitempty"`
+	HostID    string `json:"hostId,omitempty"`
 	Key       string `json:"key"`
 	Value     string `json:"value"`
 	IfVersion uint64 `json:"ifVersion,omitempty"`
@@ -424,6 +427,7 @@ type SettingsSetParams struct {
 type SettingsClearParams struct {
 	Scope     string `json:"scope"`
 	Root      string `json:"root,omitempty"`
+	HostID    string `json:"hostId,omitempty"`
 	Key       string `json:"key"`
 	IfVersion uint64 `json:"ifVersion,omitempty"`
 }

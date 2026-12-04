@@ -26,6 +26,7 @@ import (
 	"github.com/undeadindustries/sagittarius/internal/engine"
 	"github.com/undeadindustries/sagittarius/internal/modes"
 	"github.com/undeadindustries/sagittarius/internal/provider"
+	"github.com/undeadindustries/sagittarius/internal/remote"
 	"github.com/undeadindustries/sagittarius/internal/session"
 	"github.com/undeadindustries/sagittarius/internal/storage"
 	"github.com/undeadindustries/sagittarius/internal/tools"
@@ -62,6 +63,14 @@ type ServerOptions struct {
 	// BeforeTurnHook is an optional test hook run inside each turn's recover
 	// boundary before executing the turn.
 	BeforeTurnHook func(sessionID string)
+	// SSHBinary overrides the system `ssh` binary path (used by deterministic
+	// fake-ssh tests).
+	SSHBinary string
+	// SSHBaseEnv overrides os.Environ() before scrubbing when spawning `ssh`.
+	SSHBaseEnv []string
+	// ProvisionFunc installs or upgrades the remote sagittarius binary after
+	// explicit confirmation.
+	ProvisionFunc func(ctx context.Context, hostID string, prof config.RemoteHostProfile) (protocol.RemoteProvisionResult, error)
 }
 
 const (
@@ -84,9 +93,10 @@ type Server struct {
 	homeDir   string
 	expectedU int
 
-	storeReg *config.StoreRegistry
-	envCache *tools.EnvCache
-	lspPools *projectLSPPools
+	storeReg   *config.StoreRegistry
+	envCache   *tools.EnvCache
+	lspPools   *projectLSPPools
+	remotePool *remote.Pool
 
 	exePath string
 	exeHash [32]byte
@@ -151,6 +161,13 @@ func NewServer(opts ServerOptions) (*Server, error) {
 		conns:     make(map[*jsonrpc.Conn]struct{}),
 		doneCh:    make(chan struct{}),
 	}
+	s.remotePool = remote.NewPool(remote.PoolOptions{
+		BatchMode:     true,
+		ClientVersion: version.String(),
+		SSHBinary:     opts.SSHBinary,
+		BaseEnv:       opts.SSHBaseEnv,
+		OnStateChange: s.onRemoteStateChange,
+	})
 
 	if exe, exeErr := os.Executable(); exeErr == nil {
 		if sum, hErr := hashFile(exe); hErr == nil {
@@ -300,6 +317,9 @@ func (s *Server) Close() error {
 		_ = c.Close()
 	}
 	s.lspPools.CloseAll()
+	if s.remotePool != nil {
+		_ = s.remotePool.Close()
+	}
 	s.bgWg.Wait()
 	return nil
 }
@@ -368,7 +388,7 @@ func (s *Server) PrewarmRegisteredProjects() {
 }
 
 func (s *Server) warmProjectEnvAsync(root string) {
-	if s.opts.SkipLoginShellEnv || strings.TrimSpace(root) == "" {
+	if s.opts.SkipLoginShellEnv || strings.TrimSpace(root) == "" || storage.IsRemoteWorkspaceKey(root) {
 		return
 	}
 	s.spawnBackground(func(ctx context.Context) {
@@ -390,6 +410,9 @@ func recentProjectRootsForPrewarm(limit int) []string {
 	}
 	candidates := make([]candidate, 0, len(projects))
 	for root := range projects {
+		if storage.IsRemoteWorkspaceKey(root) {
+			continue
+		}
 		info, sErr := os.Stat(root)
 		if sErr != nil || !info.IsDir() {
 			continue
@@ -459,7 +482,7 @@ func (s *Server) onSettingsChanged(ev config.ChangeEvent) {
 	s.mu.Lock()
 	sessions := make([]*managedSession, 0, len(s.sessions))
 	for _, ms := range s.sessions {
-		if ev.Scope == config.ScopeGlobal || ms.eng.Root == ev.Root {
+		if ev.Scope == config.ScopeGlobal || ms.workspaceKey() == ev.Root || ms.eng.Root == ev.Root {
 			sessions = append(sessions, ms)
 		}
 	}
@@ -594,6 +617,7 @@ func (s *Server) registerHandlers(conn *jsonrpc.Conn) {
 	conn.Handle(protocol.MethodSettingsClear, s.handleSettingsClear)
 
 	s.registerOverlayHandlers(conn)
+	s.registerRemoteHandlers(conn)
 }
 
 func (s *Server) handleInitialize(ctx context.Context, raw json.RawMessage) (any, error) {
@@ -660,62 +684,102 @@ func (s *Server) handleProjectList(_ context.Context, _ json.RawMessage) (any, e
 	if err != nil {
 		return nil, err
 	}
-	roots := make([]string, 0, len(projects))
-	for root := range projects {
-		roots = append(roots, root)
+	keys := make([]string, 0, len(projects))
+	for key := range projects {
+		keys = append(keys, key)
 	}
-	sort.Strings(roots)
-	out := make([]protocol.ProjectRef, 0, len(roots))
-	for _, root := range roots {
+	sort.Strings(keys)
+	out := make([]protocol.ProjectRef, 0, len(keys))
+	for _, key := range keys {
+		ws, pErr := storage.ParseWorkspace(key)
+		if pErr != nil {
+			ws = storage.Workspace{Root: key}
+		}
 		count := 0
-		if chatsDir, cErr := session.ChatsDir(root); cErr == nil {
+		if chatsDir, cErr := session.ChatsDir(key); cErr == nil {
 			if infos, lErr := session.ListSessions(chatsDir, ""); lErr == nil {
 				count = len(infos)
 			}
 		}
 		out = append(out, protocol.ProjectRef{
-			Root:     root,
-			Slug:     projects[root],
+			Root:     ws.Root,
+			HostID:   ws.HostID,
+			Slug:     projects[key],
 			Sessions: count,
 		})
 	}
 	return protocol.ProjectListResult{Projects: out}, nil
 }
 
-func (s *Server) handleProjectOpen(_ context.Context, raw json.RawMessage) (any, error) {
+func (s *Server) handleProjectOpen(ctx context.Context, raw json.RawMessage) (any, error) {
 	var in protocol.ProjectOpenParams
 	if err := json.Unmarshal(raw, &in); err != nil {
 		return nil, &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: err.Error()}
 	}
-	root, err := canonicalProjectRoot(in.Root, "project root")
+	ws, err := s.resolveWorkspaceArg(in.HostID, in.Root, "project root")
 	if err != nil {
 		return nil, err
 	}
-	info, err := os.Stat(root)
+	if ws.IsRemote() {
+		prof, resolvedID, pErr := s.lookupRemoteProfile(ws.HostID)
+		if pErr != nil {
+			return nil, pErr
+		}
+		ws.HostID = resolvedID
+		resolvedRoot, rErr := remote.ResolveRemoteDir(ctx, s.probeOpts(prof), ws.Root)
+		if rErr != nil {
+			return nil, rErr
+		}
+		ws.Root = resolvedRoot
+	} else {
+		info, sErr := os.Stat(ws.Root)
+		if sErr != nil {
+			return nil, sErr
+		}
+		if !info.IsDir() {
+			return nil, fmt.Errorf("project/open: %q is not a directory", ws.Root)
+		}
+	}
+	wsKey := ws.Key()
+	slug, err := storage.ProjectSlug(wsKey)
 	if err != nil {
 		return nil, err
 	}
-	if !info.IsDir() {
-		return nil, fmt.Errorf("project/open: %q is not a directory", root)
-	}
-	slug, err := storage.ProjectSlug(root)
-	if err != nil {
-		return nil, err
-	}
-	s.warmProjectEnvAsync(root)
+	s.warmProjectEnvAsync(wsKey)
 	count := 0
-	if chatsDir, cErr := session.ChatsDir(root); cErr == nil {
+	if chatsDir, cErr := session.ChatsDir(wsKey); cErr == nil {
 		if infos, lErr := session.ListSessions(chatsDir, ""); lErr == nil {
 			count = len(infos)
 		}
 	}
-	return protocol.ProjectRef{Root: root, Slug: slug, Sessions: count}, nil
+	return protocol.ProjectRef{Root: ws.Root, HostID: ws.HostID, Slug: slug, Sessions: count}, nil
 }
 
 func (s *Server) handleProjectCreate(ctx context.Context, raw json.RawMessage) (any, error) {
 	var in protocol.ProjectCreateParams
 	if err := json.Unmarshal(raw, &in); err != nil {
 		return nil, &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: err.Error()}
+	}
+	if strings.TrimSpace(in.HostID) != "" || storage.IsRemoteWorkspaceKey(in.Path) {
+		ws, err := s.resolveWorkspaceArg(in.HostID, in.Path, "project path")
+		if err != nil {
+			return nil, err
+		}
+		prof, resolvedID, err := s.lookupRemoteProfile(ws.HostID)
+		if err != nil {
+			return nil, err
+		}
+		ws.HostID = resolvedID
+		resolvedRoot, err := remote.CreateRemoteDir(ctx, s.probeOpts(prof), ws.Root, in.GitInit)
+		if err != nil {
+			return nil, err
+		}
+		ws.Root = resolvedRoot
+		slug, err := storage.ProjectSlug(ws.Key())
+		if err != nil {
+			return nil, err
+		}
+		return protocol.ProjectRef{Root: ws.Root, HostID: ws.HostID, Slug: slug, Sessions: 0}, nil
 	}
 	path := strings.TrimSpace(in.Path)
 	if path == "" || !filepath.IsAbs(path) {
@@ -752,23 +816,45 @@ func (s *Server) handleSessionList(_ context.Context, raw json.RawMessage) (any,
 	}
 
 	projects := map[string]string{}
-	filterRoot := ""
+	filterKey := ""
+	filterHostOnly := strings.TrimSpace(in.HostID)
 	if strings.TrimSpace(in.Root) != "" {
-		root, err := canonicalProjectRoot(in.Root, "root")
+		ws, err := s.resolveWorkspaceArg(in.HostID, in.Root, "root")
 		if err != nil {
 			return nil, err
 		}
-		slug, err := storage.ProjectSlug(root)
+		if ws.IsRemote() {
+			if _, resolvedID, pErr := s.lookupRemoteProfile(ws.HostID); pErr == nil {
+				ws.HostID = resolvedID
+			}
+		}
+		key := ws.Key()
+		slug, err := storage.ProjectSlug(key)
 		if err != nil {
 			return nil, err
 		}
-		projects[root] = slug
-		filterRoot = root
+		projects[key] = slug
+		filterKey = key
+		filterHostOnly = ""
 	} else {
 		var err error
-		projects, err = storage.ListProjects()
+		allProjects, err := storage.ListProjects()
 		if err != nil {
 			return nil, err
+		}
+		if filterHostOnly != "" {
+			if _, resolvedID, pErr := s.lookupRemoteProfile(filterHostOnly); pErr == nil {
+				filterHostOnly = resolvedID
+			}
+		}
+		for k, slug := range allProjects {
+			if filterHostOnly != "" {
+				ws, _ := storage.ParseWorkspace(k)
+				if ws.HostID != filterHostOnly {
+					continue
+				}
+			}
+			projects[k] = slug
 		}
 	}
 
@@ -781,15 +867,19 @@ func (s *Server) handleSessionList(_ context.Context, raw json.RawMessage) (any,
 
 	seen := make(map[string]bool)
 	var out []protocol.SessionSummary
-	roots := make([]string, 0, len(projects))
-	for r := range projects {
-		roots = append(roots, r)
+	keys := make([]string, 0, len(projects))
+	for k := range projects {
+		keys = append(keys, k)
 	}
-	sort.Strings(roots)
+	sort.Strings(keys)
 
-	for _, projRoot := range roots {
-		slug := projects[projRoot]
-		chatsDir, err := session.ChatsDir(projRoot)
+	for _, projKey := range keys {
+		ws, pErr := storage.ParseWorkspace(projKey)
+		if pErr != nil {
+			ws = storage.Workspace{Root: projKey}
+		}
+		slug := projects[projKey]
+		chatsDir, err := session.ChatsDir(projKey)
 		if err != nil {
 			continue
 		}
@@ -797,7 +887,7 @@ func (s *Server) handleSessionList(_ context.Context, raw json.RawMessage) (any,
 		if err != nil {
 			continue
 		}
-		tmpDir, _ := storage.ProjectTmpDir(projRoot)
+		tmpDir, _ := storage.ProjectTmpDir(projKey)
 		for _, info := range infos {
 			seen[info.ID] = true
 			_, inDaemon := liveIDs[info.ID]
@@ -809,7 +899,8 @@ func (s *Server) handleSessionList(_ context.Context, raw json.RawMessage) (any,
 			out = append(out, protocol.SessionSummary{
 				SessionID: info.ID,
 				Slug:      slug,
-				Root:      projRoot,
+				Root:      ws.Root,
+				HostID:    ws.HostID,
 				Title:     info.DisplayName,
 				Branch:    info.Branch,
 				Live:      live,
@@ -824,10 +915,14 @@ func (s *Server) handleSessionList(_ context.Context, raw json.RawMessage) (any,
 		if seen[id] {
 			continue
 		}
-		if filterRoot != "" && filterRoot != ms.eng.Root {
+		msKey := ms.workspaceKey()
+		if filterKey != "" && filterKey != msKey {
 			continue
 		}
-		slug, _ := storage.ProjectSlug(ms.eng.Root)
+		if filterHostOnly != "" && ms.eng.Workspace.HostID != filterHostOnly {
+			continue
+		}
+		slug, _ := storage.ProjectSlug(msKey)
 		updated := ""
 		if ts := ms.lastActive.Load(); ts > 0 {
 			updated = time.Unix(0, ts).UTC().Format(time.RFC3339Nano)
@@ -836,6 +931,7 @@ func (s *Server) handleSessionList(_ context.Context, raw json.RawMessage) (any,
 			SessionID: id,
 			Slug:      slug,
 			Root:      ms.eng.Root,
+			HostID:    ms.eng.Workspace.HostID,
 			Title:     ms.liveTitle(),
 			Model:     ms.eng.Runner.Model(),
 			Live:      true,
@@ -852,6 +948,7 @@ func (s *Server) handleSessionNew(ctx context.Context, raw json.RawMessage) (any
 	}
 	ms, created, err := s.openManagedSession(ctx, openManagedParams{
 		root:     in.Root,
+		hostID:   in.HostID,
 		mode:     in.Mode,
 		model:    in.Model,
 		approval: in.Approval,
@@ -883,12 +980,17 @@ func (s *Server) handleSessionResume(ctx context.Context, raw json.RawMessage) (
 	}
 	s.mu.Unlock()
 	if strings.TrimSpace(in.Ref) == session.ResumeLatest && strings.TrimSpace(in.Root) != "" {
-		root, err := canonicalProjectRoot(in.Root, "workspace root")
+		ws, err := s.resolveWorkspaceArg(in.HostID, in.Root, "workspace root")
 		if err != nil {
 			return nil, err
 		}
+		if ws.IsRemote() {
+			if _, resolvedID, pErr := s.lookupRemoteProfile(ws.HostID); pErr == nil {
+				ws.HostID = resolvedID
+			}
+		}
 		s.mu.Lock()
-		latest := s.latestLiveSessionLocked(root)
+		latest := s.latestLiveSessionLocked(ws.Key())
 		s.mu.Unlock()
 		if latest != nil {
 			return latest.Handle(), nil
@@ -897,6 +999,7 @@ func (s *Server) handleSessionResume(ctx context.Context, raw json.RawMessage) (
 
 	ms, created, err := s.openManagedSession(ctx, openManagedParams{
 		root:     in.Root,
+		hostID:   in.HostID,
 		resume:   in.Ref,
 		mode:     in.Mode,
 		model:    in.Model,
@@ -913,13 +1016,13 @@ func (s *Server) handleSessionResume(ctx context.Context, raw json.RawMessage) (
 }
 
 // latestLiveSessionLocked returns the most recently active live session on
-// root, or nil. Ties break on session ID so the choice never depends on map
-// iteration order. The caller must hold s.mu.
-func (s *Server) latestLiveSessionLocked(root string) *managedSession {
+// workspaceKey, or nil. Ties break on session ID so the choice never depends
+// on map iteration order. The caller must hold s.mu.
+func (s *Server) latestLiveSessionLocked(workspaceKey string) *managedSession {
 	var best *managedSession
 	var bestAt int64
 	for _, ms := range s.sessions {
-		if ms.eng.Root != root {
+		if ms.workspaceKey() != workspaceKey {
 			continue
 		}
 		at := ms.lastActive.Load()
@@ -948,6 +1051,7 @@ func canonicalProjectRoot(raw, what string) (string, error) {
 
 type openManagedParams struct {
 	root     string
+	hostID   string
 	resume   string
 	mode     string
 	model    string
@@ -960,7 +1064,7 @@ type openManagedParams struct {
 // false when a concurrent resume of the same session won the race and the
 // already-registered session is returned instead.
 func (s *Server) openManagedSession(ctx context.Context, p openManagedParams) (*managedSession, bool, error) {
-	cleanRoot, err := canonicalProjectRoot(p.root, "workspace root")
+	ws, err := s.resolveWorkspaceArg(p.hostID, p.root, "workspace root")
 	if err != nil {
 		return nil, false, err
 	}
@@ -993,18 +1097,55 @@ func (s *Server) openManagedSession(ctx context.Context, p openManagedParams) (*
 
 	var host tools.Host
 	var hostEnv []string
-	if s.opts.SkipLoginShellEnv {
+	var releaseLease func()
+	leasedRoot := ws.Root
+	initialHostState := ""
+
+	if ws.IsRemote() {
+		prof, resolvedID, pErr := s.lookupRemoteProfile(ws.HostID)
+		if pErr != nil {
+			return nil, false, pErr
+		}
+		ws.HostID = resolvedID
+		gSnap, _ := s.storeReg.Global().Snapshot()
+		policy := protocol.HostPolicy{
+			BoundaryEnforced: config.ProjectBoundaryEnforced(gSnap, nil),
+		}
+		lease, lErr := s.remotePool.Acquire(ctx, remote.AcquireRequest{
+			HostID:  ws.HostID,
+			Root:    ws.Root,
+			Profile: prof,
+			Policy:  policy,
+		})
+		if lErr != nil {
+			return nil, false, lErr
+		}
+		host = lease
+		releaseLease = lease.Release
+		initialHostState = string(lease.State().State)
+		hostEnv, _ = lease.Env(ctx)
+	} else if s.opts.SkipLoginShellEnv {
 		host = tools.LocalHost{}
 		hostEnv, _ = host.Env(ctx)
 	} else {
-		hostEnv, _ = s.envCache.Get(ctx, cleanRoot)
-		host = s.envCache.HostFor(cleanRoot)
+		hostEnv, _ = s.envCache.Get(ctx, ws.Root)
+		host = s.envCache.HostFor(ws.Root)
 	}
 
-	pool, releasePool := s.lspPools.Acquire(cleanRoot, hostEnv)
+	pool, releasePool := s.lspPools.Acquire(ws.Key(), hostEnv)
+	var closeOnce sync.Once
+	onClose := func() {
+		closeOnce.Do(func() {
+			releasePool()
+			if releaseLease != nil {
+				releaseLease()
+			}
+		})
+	}
 
 	engSess, err := engine.OpenSession(ctx, engine.Options{
-		Root:          cleanRoot,
+		Root:          ws.Root,
+		Workspace:     ws,
 		SessionID:     engine.NewSessionID(),
 		Interactive:   true,
 		ModelOverride: p.model,
@@ -1015,10 +1156,11 @@ func (s *Server) openManagedSession(ctx context.Context, p openManagedParams) (*
 		Host:          host,
 		StoreRegistry: s.storeReg,
 		LSPPool:       pool,
-		OnClose:       releasePool,
+		OnClose:       onClose,
 		DeferWarmup:   true,
 	})
 	if err != nil {
+		onClose()
 		return nil, false, err
 	}
 
@@ -1047,12 +1189,14 @@ func (s *Server) openManagedSession(ctx context.Context, p openManagedParams) (*
 		RuntimeProviderID: runtimeProv,
 	})
 
-	slug, _ := storage.ProjectSlug(engSess.Root)
+	slug, _ := storage.ProjectSlug(engSess.Workspace.Key())
 	sessLogger := s.logger.With("session", engSess.SessionID, "project", slug)
 
 	ms := newManagedSession(sessionParams{
 		eng:            engSess,
 		app:            app,
+		leasedRoot:     leasedRoot,
+		hostState:      initialHostState,
 		parentCtx:      context.Background(),
 		logger:         sessLogger,
 		ringMaxEvents:  s.opts.RingMaxEvents,
@@ -1301,22 +1445,72 @@ func parseSettingScope(raw string) (config.SettingScope, error) {
 	}
 }
 
-func (s *Server) openSettingsDocs(scope config.SettingScope, root string) (*config.Documents, func(), error) {
-	root = strings.TrimSpace(root)
-	if scope == config.ScopeProject {
-		if root == "" || !filepath.IsAbs(root) {
-			return nil, nil, &jsonrpc.RPCError{Code: protocol.ErrCodeWorkspaceReq, Message: "project scope requires an absolute root"}
+func (s *Server) openSettingsDocs(ctx context.Context, scope config.SettingScope, rawHostID, rawRoot string) (*config.Documents, storage.Workspace, func(), error) {
+	rawHostID = strings.TrimSpace(rawHostID)
+	rawRoot = strings.TrimSpace(rawRoot)
+	if rawRoot == "" && rawHostID == "" {
+		if scope == config.ScopeProject {
+			return nil, storage.Workspace{}, nil, &jsonrpc.RPCError{Code: protocol.ErrCodeWorkspaceReq, Message: "project scope requires an absolute root"}
+		}
+		docs, rel, err := s.storeReg.OpenDocuments("")
+		return docs, storage.Workspace{}, rel, err
+	}
+
+	ws, err := s.resolveWorkspaceArg(rawHostID, rawRoot, "root")
+	if err != nil {
+		if scope == config.ScopeGlobal {
+			docs, rel, gErr := s.storeReg.OpenDocuments("")
+			return docs, storage.Workspace{}, rel, gErr
+		}
+		return nil, storage.Workspace{}, nil, err
+	}
+
+	var rel func()
+	var docs *config.Documents
+	if ws.IsRemote() {
+		prof, resolvedID, pErr := s.lookupRemoteProfile(ws.HostID)
+		if pErr != nil {
+			return nil, storage.Workspace{}, nil, pErr
+		}
+		ws.HostID = resolvedID
+		gSnap, _ := s.storeReg.Global().Snapshot()
+		policy := protocol.HostPolicy{
+			BoundaryEnforced: config.ProjectBoundaryEnforced(gSnap, nil),
+		}
+		lease, lErr := s.remotePool.Acquire(ctx, remote.AcquireRequest{
+			HostID:  ws.HostID,
+			Root:    ws.Root,
+			Profile: prof,
+			Policy:  policy,
+		})
+		if lErr != nil {
+			return nil, storage.Workspace{}, nil, lErr
+		}
+		if resolved, eErr := lease.EvalSymlinks(ws.Root); eErr == nil && strings.TrimSpace(resolved) != "" {
+			ws.Root = resolved
+		}
+		var docsRel func()
+		docs, docsRel, err = s.storeReg.OpenDocumentsWithHost(ws.Key(), ws.Root, ws.HostID, lease)
+		if err != nil {
+			lease.Release()
+			return nil, storage.Workspace{}, nil, err
+		}
+		rel = func() {
+			docsRel()
+			lease.Release()
+		}
+	} else {
+		docs, rel, err = s.storeReg.OpenDocuments(ws.Root)
+		if err != nil {
+			return nil, storage.Workspace{}, nil, err
 		}
 	}
-	docs, rel, err := s.storeReg.OpenDocuments(root)
-	if err != nil {
-		return nil, nil, err
-	}
+
 	if scope == config.ScopeProject && !docs.ProjectAvailable() {
 		rel()
-		return nil, nil, &jsonrpc.RPCError{Code: protocol.ErrCodeWorkspaceReq, Message: config.ErrNoProjectScope.Error()}
+		return nil, storage.Workspace{}, nil, &jsonrpc.RPCError{Code: protocol.ErrCodeWorkspaceReq, Message: config.ErrNoProjectScope.Error()}
 	}
-	return docs, rel, nil
+	return docs, ws, rel, nil
 }
 
 func (s *Server) handleSettingsSchema(_ context.Context, _ json.RawMessage) (any, error) {
@@ -1353,7 +1547,7 @@ func (s *Server) handleSettingsGet(ctx context.Context, raw json.RawMessage) (an
 	if err != nil {
 		return nil, err
 	}
-	docs, rel, err := s.openSettingsDocs(scope, in.Root)
+	docs, ws, rel, err := s.openSettingsDocs(ctx, scope, in.HostID, in.Root)
 	if err != nil {
 		return nil, err
 	}
@@ -1389,6 +1583,7 @@ func (s *Server) handleSettingsGet(ctx context.Context, raw json.RawMessage) (an
 	return protocol.SettingsGetResult{
 		Scope:            scope.String(),
 		Root:             docs.WorkDir(),
+		HostID:           ws.HostID,
 		Version:          ver,
 		ProjectAvailable: docs.ProjectAvailable(),
 		Rows:             rows,
@@ -1404,7 +1599,7 @@ func (s *Server) handleSettingsSet(ctx context.Context, raw json.RawMessage) (an
 	if err != nil {
 		return nil, err
 	}
-	docs, rel, err := s.openSettingsDocs(scope, in.Root)
+	docs, ws, rel, err := s.openSettingsDocs(ctx, scope, in.HostID, in.Root)
 	if err != nil {
 		return nil, err
 	}
@@ -1417,7 +1612,7 @@ func (s *Server) handleSettingsSet(ctx context.Context, raw json.RawMessage) (an
 		}
 		return nil, err
 	}
-	s.rebuildMatchingSessions(ctx, rebuildTarget{scope: scope, version: ver}, docs.WorkDir())
+	s.rebuildMatchingSessions(ctx, rebuildTarget{scope: scope, version: ver}, ws.Key())
 	return protocol.SettingsWriteResult{Version: ver}, nil
 }
 
@@ -1430,7 +1625,7 @@ func (s *Server) handleSettingsClear(ctx context.Context, raw json.RawMessage) (
 	if err != nil {
 		return nil, err
 	}
-	docs, rel, err := s.openSettingsDocs(scope, in.Root)
+	docs, ws, rel, err := s.openSettingsDocs(ctx, scope, in.HostID, in.Root)
 	if err != nil {
 		return nil, err
 	}
@@ -1443,7 +1638,7 @@ func (s *Server) handleSettingsClear(ctx context.Context, raw json.RawMessage) (
 		}
 		return nil, err
 	}
-	s.rebuildMatchingSessions(ctx, rebuildTarget{scope: scope, version: ver}, docs.WorkDir())
+	s.rebuildMatchingSessions(ctx, rebuildTarget{scope: scope, version: ver}, ws.Key())
 	return protocol.SettingsWriteResult{Version: ver}, nil
 }
 
@@ -1451,11 +1646,11 @@ func (s *Server) handleSettingsClear(ctx context.Context, raw json.RawMessage) (
 // replies, so a client that writes a setting and immediately prompts uses the
 // new configuration. The asynchronous store-change rebuild then sees the
 // version already applied and skips.
-func (s *Server) rebuildMatchingSessions(ctx context.Context, target rebuildTarget, root string) {
+func (s *Server) rebuildMatchingSessions(ctx context.Context, target rebuildTarget, wsKey string) {
 	s.mu.Lock()
 	list := make([]*managedSession, 0, len(s.sessions))
 	for _, ms := range s.sessions {
-		if target.scope == config.ScopeGlobal || ms.eng.Root == root {
+		if target.scope == config.ScopeGlobal || ms.workspaceKey() == wsKey || ms.eng.Root == wsKey {
 			list = append(list, ms)
 		}
 	}

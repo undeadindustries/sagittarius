@@ -3,6 +3,7 @@ package config
 import (
 	"encoding/json"
 	"fmt"
+	"sort"
 	"strings"
 )
 
@@ -196,4 +197,59 @@ func enforceRemoteProjectMCPHostOnly(proj *Settings) *Settings {
 		_ = cp.writeMCPServers(servers)
 	}
 	return cp
+}
+
+// AuditDisallowedProjectSettings returns human-readable descriptions of any
+// global-only fields (AD-174 connection fields, custom providers, or
+// remoteHosts) present in a project-scoped settings document that were ignored.
+func AuditDisallowedProjectSettings(proj *Settings) []string {
+	if proj == nil {
+		return nil
+	}
+	var findings []string
+	if proj.Raw != nil {
+		if raw, ok := proj.Raw["remoteHosts"]; ok && len(raw) > 0 && string(raw) != "null" {
+			findings = append(findings, "remoteHosts")
+		}
+	}
+	if p := proj.Providers; p != nil {
+		if len(p.Custom) > 0 {
+			findings = append(findings, "providers.custom")
+		}
+		checkInst := func(id string, inst *ProviderInstanceConfig) {
+			if inst == nil {
+				return
+			}
+			for _, pair := range []struct {
+				name string
+				val  string
+			}{
+				{"baseUrl", inst.BaseURL},
+				{"wireFormat", string(inst.WireFormat)},
+				{"workspaceId", inst.WorkspaceID},
+				{"project", inst.Project},
+				{"location", inst.Location},
+				{"credentialsFile", inst.CredentialsFile},
+			} {
+				if strings.TrimSpace(pair.val) != "" {
+					findings = append(findings, fmt.Sprintf("providers.%s.%s", id, pair.name))
+				}
+			}
+		}
+		checkInst("gemini-apikey", p.GeminiAPIKey)
+		checkInst("openai", p.OpenAI)
+		checkInst("openai-responses", p.OpenAIResponses)
+		extraKeys := make([]string, 0, len(p.Extra))
+		for k := range p.Extra {
+			extraKeys = append(extraKeys, k)
+		}
+		sort.Strings(extraKeys)
+		for _, k := range extraKeys {
+			var inst ProviderInstanceConfig
+			if err := json.Unmarshal(p.Extra[k], &inst); err == nil {
+				checkInst(k, &inst)
+			}
+		}
+	}
+	return findings
 }

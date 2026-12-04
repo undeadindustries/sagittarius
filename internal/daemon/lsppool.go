@@ -5,6 +5,7 @@ import (
 	"sync"
 
 	"github.com/undeadindustries/sagittarius/internal/lsp"
+	"github.com/undeadindustries/sagittarius/internal/storage"
 )
 
 type refcountedPool struct {
@@ -26,7 +27,10 @@ func newProjectLSPPools() *projectLSPPools {
 }
 
 func (m *projectLSPPools) Acquire(root string, env []string) (*lsp.Pool, func()) {
-	clean := filepath.Clean(root)
+	clean := root
+	if !storage.IsRemoteWorkspaceKey(root) {
+		clean = filepath.Clean(root)
+	}
 	m.mu.Lock()
 	entry, ok := m.pools[clean]
 	if !ok {

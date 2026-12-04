@@ -1,0 +1,318 @@
+package daemon
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/undeadindustries/sagittarius/internal/config"
+	"github.com/undeadindustries/sagittarius/internal/remote"
+	"github.com/undeadindustries/sagittarius/internal/storage"
+	"github.com/undeadindustries/sagittarius/internal/version"
+	"github.com/undeadindustries/sagittarius/pkg/protocol"
+	"github.com/undeadindustries/sagittarius/pkg/protocol/jsonrpc"
+)
+
+func (s *Server) registerRemoteHandlers(conn *jsonrpc.Conn) {
+	conn.Handle(protocol.MethodRemoteList, s.handleRemoteList)
+	conn.Handle(protocol.MethodRemoteSave, s.handleRemoteSave)
+	conn.Handle(protocol.MethodRemoteRemove, s.handleRemoteRemove)
+	conn.Handle(protocol.MethodRemoteTest, s.handleRemoteTest)
+	conn.Handle(protocol.MethodRemoteProvision, s.handleRemoteProvision)
+	conn.Handle(protocol.MethodRemoteBrowse, s.handleRemoteBrowse)
+}
+
+func (s *Server) onRemoteStateChange(ev remote.StateEvent) {
+	s.mu.Lock()
+	var matched []*managedSession
+	conns := make([]*jsonrpc.Conn, 0, len(s.conns))
+	for c := range s.conns {
+		conns = append(conns, c)
+	}
+	for _, ms := range s.sessions {
+		if ms.eng.Workspace.HostID == ev.HostID && (ms.leasedRoot == ev.Root || ms.eng.Root == ev.Root) {
+			matched = append(matched, ms)
+		}
+	}
+	s.mu.Unlock()
+
+	stateStr := string(ev.State)
+	for _, ms := range matched {
+		ms.setHostState(stateStr)
+		ms.emit(protocol.Event{
+			Type:      protocol.EventRemoteState,
+			HostID:    ev.HostID,
+			Root:      ms.eng.Root,
+			HostState: stateStr,
+			Text:      ev.LastError,
+		})
+		ms.emitCurrentStatus()
+	}
+
+	// Also push connection-level remote_state to unattached daemon clients (for
+	// example Desktop's sidebar host indicator when no session is attached).
+	if len(matched) == 0 && len(conns) > 0 {
+		evMsg := protocol.Event{
+			Type:      protocol.EventRemoteState,
+			HostID:    ev.HostID,
+			Root:      ev.Root,
+			HostState: stateStr,
+			Text:      ev.LastError,
+		}
+		for _, c := range conns {
+			_ = c.Notify(context.Background(), protocol.NotifyEvent, evMsg)
+		}
+	}
+}
+
+func (s *Server) resolveWorkspaceArg(rawHostID, rawRoot, what string) (storage.Workspace, error) {
+	hostID := strings.TrimSpace(rawHostID)
+	root := strings.TrimSpace(rawRoot)
+	if hostID == "" && !storage.IsRemoteWorkspaceKey(root) {
+		canonical, err := canonicalProjectRoot(root, what)
+		if err != nil {
+			return storage.Workspace{}, err
+		}
+		return storage.Workspace{Root: canonical}, nil
+	}
+	if storage.IsRemoteWorkspaceKey(root) {
+		ws, err := storage.ParseWorkspace(root)
+		if err != nil {
+			return storage.Workspace{}, &jsonrpc.RPCError{Code: protocol.ErrCodeWorkspaceReq, Message: fmt.Sprintf("%s: %v", what, err)}
+		}
+		if hostID != "" && hostID != ws.HostID {
+			return storage.Workspace{}, &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: fmt.Sprintf("conflicting hostId %q and %q", hostID, ws.HostID)}
+		}
+		return ws, nil
+	}
+	ws, err := storage.NewRemoteWorkspace(hostID, root)
+	if err != nil {
+		return storage.Workspace{}, &jsonrpc.RPCError{Code: protocol.ErrCodeWorkspaceReq, Message: fmt.Sprintf("%s: %v", what, err)}
+	}
+	return ws, nil
+}
+
+func (s *Server) lookupRemoteProfile(hostOrAlias string) (config.RemoteHostProfile, string, error) {
+	id := strings.TrimSpace(hostOrAlias)
+	gSnap, _ := s.storeReg.Global().Snapshot()
+	prof, _, err := remote.ResolveHostProfile(id, gSnap)
+	if err != nil {
+		return config.RemoteHostProfile{}, "", &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: err.Error()}
+	}
+	return prof, id, nil
+}
+
+func (s *Server) probeOpts(prof config.RemoteHostProfile) remote.ProbeOptions {
+	return remote.ProbeOptions{
+		Profile:       prof,
+		ClientVersion: version.String(),
+		BatchMode:     true,
+		SSHBinary:     s.opts.SSHBinary,
+		BaseEnv:       s.opts.SSHBaseEnv,
+	}
+}
+
+func (s *Server) handleRemoteList(_ context.Context, _ json.RawMessage) (any, error) {
+	gSnap, _ := s.storeReg.Global().Snapshot()
+	var hosts map[string]config.RemoteHostProfile
+	if gSnap != nil {
+		var err error
+		hosts, err = gSnap.RemoteHosts()
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	poolStates := make(map[string]remote.StateEvent)
+	if s.remotePool != nil {
+		for _, st := range s.remotePool.HostSnapshot() {
+			prev, exists := poolStates[st.HostID]
+			if !exists || statePriority(st.State) > statePriority(prev.State) {
+				poolStates[st.HostID] = st
+			}
+		}
+	}
+
+	ids := make([]string, 0, len(hosts))
+	for id := range hosts {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+
+	items := make([]protocol.RemoteHostItem, 0, len(ids))
+	for _, id := range ids {
+		items = append(items, remoteHostItemFromProfile(id, hosts[id], poolStates[id]))
+	}
+	aliases := remote.DiscoverSSHAliases("")
+	return protocol.RemoteListResult{
+		Hosts:      items,
+		SSHAliases: aliases,
+	}, nil
+}
+
+func statePriority(st remote.ConnState) int {
+	switch st {
+	case remote.StateDown:
+		return 4
+	case remote.StateReconnecting:
+		return 3
+	case remote.StateConnecting:
+		return 2
+	case remote.StateReady:
+		return 1
+	default:
+		return 0
+	}
+}
+
+func remoteHostItemFromProfile(id string, prof config.RemoteHostProfile, st remote.StateEvent) protocol.RemoteHostItem {
+	state := string(st.State)
+	if state == "" {
+		state = string(remote.StateIdle)
+	}
+	return protocol.RemoteHostItem{
+		ID:                   id,
+		SSH:                  prof.SSH,
+		Port:                 prof.Port,
+		Label:                prof.Label,
+		DefaultRoot:          prof.DefaultRoot,
+		ProxyPath:            prof.ProxyPath,
+		Provisioning:         prof.EffectiveProvisioning(),
+		BrainRemoteEnabled:   prof.BrainRemote.Enabled,
+		BrainRemoteConsented: prof.BrainRemote.HasValidConsent(),
+		State:                state,
+		LastError:            st.LastError,
+		RemoteOS:             st.RemoteOS,
+		RemoteArch:           st.RemoteArch,
+		RemoteVersion:        st.RemoteVersion,
+	}
+}
+
+func (s *Server) handleRemoteSave(_ context.Context, raw json.RawMessage) (any, error) {
+	var in protocol.RemoteSaveParams
+	if err := json.Unmarshal(raw, &in); err != nil {
+		return nil, &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: err.Error()}
+	}
+	sshDest := strings.TrimSpace(in.SSH)
+	if err := remote.ValidateSSHDestination(sshDest); err != nil {
+		return nil, &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: err.Error()}
+	}
+	id := strings.TrimSpace(in.ID)
+	if id == "" {
+		id = remote.DeriveHostID(sshDest)
+	}
+	defaultRoot := strings.TrimSpace(in.DefaultRoot)
+	if defaultRoot != "" {
+		if !strings.HasPrefix(defaultRoot, "/") {
+			return nil, &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: "defaultRoot must be an absolute remote path"}
+		}
+		defaultRoot = remote.CleanRemotePath(defaultRoot)
+	}
+
+	var savedProf config.RemoteHostProfile
+	_, _, err := s.storeReg.Global().Mutate(0, func(gs *config.Settings) error {
+		existing, _ := gs.RemoteHosts()
+		prof := existing[id]
+		prof.SSH = sshDest
+		prof.Port = in.Port
+		prof.Label = strings.TrimSpace(in.Label)
+		prof.DefaultRoot = defaultRoot
+		prof.ProxyPath = strings.TrimSpace(in.ProxyPath)
+		if strings.TrimSpace(in.Provisioning) != "" {
+			prof.Provisioning = strings.ToLower(strings.TrimSpace(in.Provisioning))
+		}
+		if in.BrainRemoteEnabled != nil {
+			prof.BrainRemote.Enabled = *in.BrainRemoteEnabled
+			if !*in.BrainRemoteEnabled {
+				prof.BrainRemote.ConsentedAt = ""
+				prof.BrainRemote.ConsentVersion = 0
+			}
+		}
+		if in.GrantBrainConsent {
+			prof.BrainRemote.ConsentedAt = time.Now().UTC().Format(time.RFC3339)
+			prof.BrainRemote.ConsentVersion = config.CurrentBrainRemoteConsentVersion
+		}
+		if err := gs.SetRemoteHost(id, prof); err != nil {
+			return err
+		}
+		savedProf = prof
+		return nil
+	})
+	if err != nil {
+		return nil, &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: err.Error()}
+	}
+	return remoteHostItemFromProfile(id, savedProf, remote.StateEvent{}), nil
+}
+
+func (s *Server) handleRemoteRemove(_ context.Context, raw json.RawMessage) (any, error) {
+	var in protocol.RemoteIDParams
+	if err := json.Unmarshal(raw, &in); err != nil {
+		return nil, &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: err.Error()}
+	}
+	id := strings.TrimSpace(in.ID)
+	if id == "" {
+		return nil, &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: "id is required"}
+	}
+	_, _, err := s.storeReg.Global().Mutate(0, func(gs *config.Settings) error {
+		return gs.RemoveRemoteHost(id)
+	})
+	if err != nil {
+		return nil, err
+	}
+	return protocol.OKResult{OK: true}, nil
+}
+
+func (s *Server) handleRemoteTest(ctx context.Context, raw json.RawMessage) (any, error) {
+	var in protocol.RemoteIDParams
+	if err := json.Unmarshal(raw, &in); err != nil {
+		return nil, &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: err.Error()}
+	}
+	prof, _, err := s.lookupRemoteProfile(in.ID)
+	if err != nil {
+		return nil, err
+	}
+	res, _ := remote.ProbeHost(ctx, s.probeOpts(prof))
+	return res, nil
+}
+
+func (s *Server) handleRemoteBrowse(ctx context.Context, raw json.RawMessage) (any, error) {
+	var in protocol.RemoteBrowseParams
+	if err := json.Unmarshal(raw, &in); err != nil {
+		return nil, &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: err.Error()}
+	}
+	prof, _, err := s.lookupRemoteProfile(in.ID)
+	if err != nil {
+		return nil, err
+	}
+	return remote.BrowseRemoteDir(ctx, s.probeOpts(prof), in.Path)
+}
+
+func (s *Server) handleRemoteProvision(ctx context.Context, raw json.RawMessage) (any, error) {
+	var in protocol.RemoteProvisionParams
+	if err := json.Unmarshal(raw, &in); err != nil {
+		return nil, &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: err.Error()}
+	}
+	if !in.Confirm {
+		return nil, &jsonrpc.RPCError{
+			Code:    protocol.ErrCodePermissionDenied,
+			Message: "remote provisioning requires explicit user confirmation (confirm=true)",
+		}
+	}
+	prof, id, err := s.lookupRemoteProfile(in.ID)
+	if err != nil {
+		return nil, err
+	}
+	if prof.EffectiveProvisioning() == config.ProvisioningNever {
+		return nil, &jsonrpc.RPCError{
+			Code:    protocol.ErrCodePermissionDenied,
+			Message: fmt.Sprintf("provisioning is disabled (`provisioning: never`) for host %q", id),
+		}
+	}
+	if s.opts.ProvisionFunc != nil {
+		return s.opts.ProvisionFunc(ctx, id, prof)
+	}
+	return nil, &jsonrpc.RPCError{Code: jsonrpc.ErrInternal, Message: "remote provisioner not configured"}
+}
