@@ -338,4 +338,36 @@ func TestOverlayRPCConformance(t *testing.T) {
 			t.Fatalf("BgProcList = %+v, err=%v", bg, err)
 		}
 	})
+
+	t.Run("showThinking status snapshot updates on settings change", func(t *testing.T) {
+		if _, err := cli.SettingsSet(ctx, protocol.SettingsSetParams{
+			Scope: "global",
+			Key:   "ui.showThinking",
+			Value: "true",
+		}); err != nil {
+			t.Fatalf("SettingsSet(ui.showThinking=true): %v", err)
+		}
+		snapTrue, err := cli.SessionSnapshot(ctx, sess.SessionID)
+		if err != nil {
+			t.Fatalf("SessionSnapshot(true): %v", err)
+		}
+		if !snapTrue.Session.Status.ShowThinking {
+			t.Fatalf("Status.ShowThinking = false after SettingsSet true, want true")
+		}
+
+		if _, err := cli.SettingsSet(ctx, protocol.SettingsSetParams{
+			Scope: "global",
+			Key:   "ui.showThinking",
+			Value: "false",
+		}); err != nil {
+			t.Fatalf("SettingsSet(ui.showThinking=false): %v", err)
+		}
+		snapFalse, err := cli.SessionSnapshot(ctx, sess.SessionID)
+		if err != nil {
+			t.Fatalf("SessionSnapshot(false): %v", err)
+		}
+		if snapFalse.Session.Status.ShowThinking {
+			t.Fatalf("Status.ShowThinking = true after SettingsSet false, want false")
+		}
+	})
 }

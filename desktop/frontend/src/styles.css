@@ -36,6 +36,10 @@ body {
   font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", system-ui, sans-serif;
 }
 
+[hidden] {
+  display: none !important;
+}
+
 .sag-shell {
   display: grid;
   grid-template-columns: 18.5rem minmax(0, 1fr);
@@ -771,4 +775,96 @@ dialog.sag-dialog::backdrop {
 @keyframes sag-spin { to { transform: rotate(360deg); } }
 @media (prefers-reduced-motion: reduce) {
   .sag-spinner { animation-duration: 2.4s; }
+}
+
+.sag-toast-banner {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+}
+
+.sag-working-row {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  padding: 0.35rem 0.2rem 0.75rem 0.2rem;
+  font-size: 0.86rem;
+  color: var(--bs-secondary-color);
+}
+
+.sag-braille-glyph {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-weight: 700;
+  display: inline-block;
+  width: 1.1ch;
+  text-align: center;
+}
+
+.sag-thinking-pill {
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: 0.45rem;
+  padding: 0.2rem 0.5rem;
+  font-size: 0.78rem;
+  color: var(--bs-secondary-color);
+  cursor: pointer;
+  transition: background-color 120ms ease, color 120ms ease, border-color 120ms ease;
+}
+
+.sag-thinking-pill:hover {
+  background-color: rgba(255, 255, 255, 0.07);
+  color: var(--bs-body-color);
+}
+
+.sag-thinking-pill[aria-pressed="true"] {
+  color: var(--sag-purple-light);
+  background: linear-gradient(135deg, rgba(155, 126, 222, 0.25), rgba(155, 126, 222, 0.08));
+  border-color: rgba(155, 126, 222, 0.5);
+  font-weight: 500;
+}
+
+.sag-tool-summary {
+  color: var(--bs-secondary-color);
+  background: rgba(255, 255, 255, 0.04);
+  padding: 0.08rem 0.4rem;
+  border-radius: 0.25rem;
+  font-size: 0.78rem;
+  max-width: 34rem;
+}
+
+.sag-mcp-badge {
+  color: var(--sag-teal);
+  font-size: 0.76rem;
+}
+
+.sag-posture-strip {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.4rem;
+  margin-bottom: 0.45rem;
+  font-size: 0.75rem;
+}
+
+.sag-posture-badge {
+  border: 1px solid var(--sag-border);
+  border-radius: 999px;
+  padding: 0.1rem 0.5rem;
+  background: var(--sag-bg-main);
+  color: var(--bs-secondary-color);
+}
+
+.sag-show-more-btn {
+  width: 100%;
+  text-align: left;
+  background: transparent;
+  border: 0;
+  padding: 0.25rem 0.55rem;
+  font-size: 0.76rem;
+  color: var(--bs-secondary-color);
+  cursor: pointer;
+}
+
+.sag-show-more-btn:hover {
+  color: var(--sag-purple-light);
 }

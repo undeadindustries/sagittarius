@@ -231,3 +231,91 @@ func TestServerCloseCancelsInFlightPrewarmPromptly(t *testing.T) {
 		t.Fatal("Server.Close hung waiting for cancelled pre-warmer")
 	}
 }
+
+func TestSessionNewDefersWarmupAndPopulatesLiveSessionSummary(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("SAGITTARIUS_HOME", home)
+	t.Setenv("SAGITTARIUS_FORCE_FILE_STORAGE", "true")
+	t.Setenv("DAEMON_TEST_KEY", "test-secret")
+
+	marker := filepath.Join(home, "hook-finished.marker")
+	sagDir := filepath.Join(home, ".sagittarius")
+	if err := os.MkdirAll(sagDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	settings := fmt.Sprintf(`{
+  "providers": {
+    "active": "local",
+    "custom": {
+      "local": {
+        "displayName": "Local",
+        "baseUrl": "http://127.0.0.1:9/v1",
+        "apiKeyEnvVar": "DAEMON_TEST_KEY",
+        "wireFormat": "openai-chat",
+        "defaultModel": "test-model"
+      }
+    }
+  },
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "sleep 0.25 && touch '%s'",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  }
+}`, marker)
+	if err := os.WriteFile(filepath.Join(sagDir, "settings.json"), []byte(settings), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	srv, err := daemon.NewServer(daemon.ServerOptions{
+		SkipLoginShellEnv: true,
+		CoalesceWindow:    5 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	defer func() { _ = srv.Close() }()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	conn := dialInMemoryServer(t, ctx, srv)
+
+	work := t.TempDir()
+	start := time.Now()
+	var handle protocol.SessionHandle
+	if err := conn.Call(ctx, protocol.MethodSessionNew, protocol.SessionNewParams{Root: work}, &handle); err != nil {
+		t.Fatalf("SessionNew: %v", err)
+	}
+	elapsed := time.Since(start)
+	if elapsed >= 220*time.Millisecond {
+		t.Fatalf("SessionNew took %s; expected immediate return before 250ms hook", elapsed)
+	}
+
+	// Verify session/list immediately exposes Title and Updated for the live chat.
+	var listRes protocol.SessionListResult
+	if err := conn.Call(ctx, protocol.MethodSessionList, protocol.SessionListParams{}, &listRes); err != nil {
+		t.Fatalf("SessionList: %v", err)
+	}
+	if len(listRes.Sessions) != 1 || listRes.Sessions[0].Title != "New chat" || listRes.Sessions[0].Updated == "" {
+		t.Fatalf("unexpected live SessionList summary: %+v", listRes.Sessions)
+	}
+
+	// tools/list must wait until deferred SessionStart / MCP warmup completes.
+	var toolsRes protocol.ToolsListResult
+	if err := conn.Call(ctx, protocol.MethodToolsList, protocol.SessionIDParams{SessionID: handle.SessionID}, &toolsRes); err != nil {
+		t.Fatalf("ToolsList: %v", err)
+	}
+	if _, statErr := os.Stat(marker); statErr != nil {
+		t.Fatalf("expected SessionStart marker %q to exist once ToolsList returns: %v", marker, statErr)
+	}
+	if len(toolsRes.Builtins) == 0 {
+		t.Fatal("expected built-in tools from ToolsList after warmup")
+	}
+}

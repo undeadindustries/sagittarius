@@ -124,15 +124,20 @@ func resolveLoginShell() string {
 // EnvCache caches per-project login-shell environment snapshots for a daemon
 // host, collapsing concurrent captures per project with singleflight.
 type EnvCache struct {
-	mu      sync.RWMutex
-	entries map[string][]string
-	group   singleflight.Group
-	capture func(ctx context.Context, dir string) ([]string, error)
+	mu                    sync.RWMutex
+	entries               map[string][]string
+	group                 singleflight.Group
+	capture               func(ctx context.Context, dir string) ([]string, error)
+	shareBaseWithoutEnvrc bool
+	baseDir               string
 }
 
-// NewEnvCache constructs an empty EnvCache using CaptureLoginEnv.
+// NewEnvCache constructs an empty EnvCache using CaptureLoginEnv that shares
+// a single base login-shell snapshot across workspaces without a .envrc file.
 func NewEnvCache() *EnvCache {
-	return NewEnvCacheWithCapture(CaptureLoginEnv)
+	c := NewEnvCacheWithCapture(CaptureLoginEnv)
+	c.shareBaseWithoutEnvrc = true
+	return c
 }
 
 // NewEnvCacheWithCapture constructs an EnvCache backed by a custom capture
@@ -148,11 +153,52 @@ func NewEnvCacheWithCapture(capture func(ctx context.Context, dir string) ([]str
 	}
 }
 
+func newSharedEnvCacheWithCapture(baseDir string, capture func(ctx context.Context, dir string) ([]string, error)) *EnvCache {
+	c := NewEnvCacheWithCapture(capture)
+	c.shareBaseWithoutEnvrc = true
+	c.baseDir = filepath.Clean(strings.TrimSpace(baseDir))
+	return c
+}
+
+func (c *EnvCache) effectiveCacheKey(root string) string {
+	clean := filepath.Clean(strings.TrimSpace(root))
+	if !c.shareBaseWithoutEnvrc || hasEnvrc(clean) {
+		return clean
+	}
+	if base := c.baseLoginDir(); base != "" {
+		return base
+	}
+	return clean
+}
+
+func (c *EnvCache) baseLoginDir() string {
+	if c.baseDir != "" {
+		return c.baseDir
+	}
+	home, err := os.UserHomeDir()
+	if err != nil || strings.TrimSpace(home) == "" {
+		return ""
+	}
+	clean := filepath.Clean(home)
+	if info, sErr := os.Stat(clean); sErr == nil && info.IsDir() {
+		return clean
+	}
+	return ""
+}
+
+func hasEnvrc(dir string) bool {
+	if dir == "" || dir == "." {
+		return false
+	}
+	info, err := os.Stat(filepath.Join(dir, ".envrc"))
+	return err == nil && !info.IsDir()
+}
+
 // Get returns the cached environment snapshot for root, capturing one on the
 // first call. Concurrent misses for the same root share one capture via
 // singleflight + double-checked locking.
 func (c *EnvCache) Get(ctx context.Context, root string) ([]string, error) {
-	key := filepath.Clean(strings.TrimSpace(root))
+	key := c.effectiveCacheKey(root)
 	c.mu.RLock()
 	if cached, ok := c.entries[key]; ok {
 		c.mu.RUnlock()
@@ -175,7 +221,7 @@ func (c *EnvCache) Get(ctx context.Context, root string) ([]string, error) {
 
 // Refresh forces a fresh login-shell capture for root and updates the cache.
 func (c *EnvCache) Refresh(ctx context.Context, root string) ([]string, error) {
-	key := filepath.Clean(strings.TrimSpace(root))
+	key := c.effectiveCacheKey(root)
 	val, err, _ := c.group.Do("refresh:"+key, func() (any, error) {
 		return c.captureAndStore(ctx, key)
 	})

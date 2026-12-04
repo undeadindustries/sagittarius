@@ -1,15 +1,21 @@
 import { btn, clearNode, el, formatError } from "./dom.ts";
 import {
+  brailleSpinnerFrame,
   configuredModelEffort,
   describeSystemPrompt,
   formatEffortLabel,
   formatMetricsSummary,
   formatProjectLabel,
   formatSessionSubtitle,
+  formatToolDisplay,
   groupPromptPresets,
+  looksLikeUnifiedDiff,
   modelEffortOptions,
   planReconnectRecovery,
+  sortSessionsNewestFirst,
+  spinnerColorHex,
 } from "./format.ts";
+import { InputHistory } from "./history.ts";
 import { renderMarkdownInto, renderUnifiedDiff } from "./markdown.ts";
 import { rpc } from "./rpc.ts";
 import { TranscriptReconciler, type TranscriptEntry } from "./transcript.ts";
@@ -85,6 +91,11 @@ export class WorkspaceController {
   private completionReplaceFrom = 0;
   private completionIndex = 0;
   private completeSeq = 0;
+  private expandedProjectLists = new Set<string>();
+  private readonly inputHistory = new InputHistory();
+  private spinnerTimer: number | null = null;
+  private lastThinkingToggleAt = 0;
+  private announcedTitles = new Map<string, string>();
 
   private renderQueued = false;
   private transcript!: TranscriptReconciler<HTMLElement>;
@@ -99,7 +110,11 @@ export class WorkspaceController {
   /** Number of in-flight session opens; the overlay shows while > 0. */
   private loadingCount = 0;
   private transcriptItemsEl!: HTMLElement;
+  private workingEl!: HTMLElement;
+  private workingGlyphEl!: HTMLElement;
+  private workingTextEl!: HTMLElement;
   private interactionsEl!: HTMLElement;
+  private postureStripEl!: HTMLElement;
   private attachmentsEl!: HTMLElement;
   private completionsEl!: HTMLElement;
   private composerInput!: HTMLTextAreaElement;
@@ -154,8 +169,8 @@ export class WorkspaceController {
     }
     this.toastBannerEl.hidden = false;
     this.toastBannerEl.className = isError
-      ? "alert alert-danger py-1 px-3 mb-0 rounded-0 small d-flex justify-content-between align-items-center"
-      : "alert alert-info py-1 px-3 mb-0 rounded-0 small d-flex justify-content-between align-items-center";
+      ? "alert alert-danger py-1 px-3 mb-0 rounded-0 small sag-toast-banner"
+      : "alert alert-info py-1 px-3 mb-0 rounded-0 small sag-toast-banner";
     this.toastBannerEl.append(
       el("span", { text: msg }),
       btn("Dismiss", "btn btn-sm btn-link text-reset py-0", () => {
@@ -233,27 +248,35 @@ export class WorkspaceController {
       return;
     }
     const done = this.beginLoading("Starting new session…");
+    let activated = false;
     try {
       const handle = await rpc.sessionNew({ root: targetRoot });
       await this.attachAndActivate(handle);
-      await this.refreshLists();
+      activated = true;
     } catch (err) {
       this.showToast(`New session failed: ${formatError(err)}`, true);
     } finally {
       done();
     }
+    if (activated) {
+      void this.refreshLists();
+    }
   }
 
   public async resumeAndActivate(root: string, ref: string): Promise<void> {
     const done = this.beginLoading("Loading session…");
+    let activated = false;
     try {
       const handle = await rpc.sessionResume({ root, ref });
       await this.attachAndActivate(handle);
-      await this.refreshLists();
+      activated = true;
     } catch (err) {
       this.showToast(`Resume session failed: ${formatError(err)}`, true);
     } finally {
       done();
+    }
+    if (activated) {
+      void this.refreshLists();
     }
   }
 
@@ -304,6 +327,9 @@ export class WorkspaceController {
       }
       if (res.turnId) {
         cur.activeTurnId = res.turnId;
+        cur.turnStartedAtMs = Date.now();
+        cur.lastTextDeltaAtMs = 0;
+        cur.stepThinking = "";
       }
       if (res.openDialog) {
         this.mapServerDialog(res.openDialog);
@@ -350,6 +376,34 @@ export class WorkspaceController {
       this.scheduleRender();
     } catch (err) {
       this.showToast(`Toggle yolo failed: ${formatError(err)}`, true);
+    }
+  }
+
+  public async toggleShowThinking(): Promise<void> {
+    const now = Date.now();
+    if (now - this.lastThinkingToggleAt < 120) return;
+    this.lastThinkingToggleAt = now;
+
+    const cur = this.getActiveSession();
+    if (!cur) return;
+    const prev = Boolean(cur.handle.status.showThinking);
+    const next = !prev;
+    for (const st of this.sessions.values()) {
+      st.handle.status.showThinking = next;
+    }
+    this.scheduleRender();
+    try {
+      await rpc.settingsSet({
+        scope: "global",
+        key: "ui.showThinking",
+        value: next ? "true" : "false",
+      });
+    } catch (err) {
+      for (const st of this.sessions.values()) {
+        st.handle.status.showThinking = prev;
+      }
+      this.scheduleRender();
+      this.showToast(`Toggle thinking failed: ${formatError(err)}`, true);
     }
   }
 
@@ -408,7 +462,7 @@ export class WorkspaceController {
       try {
         const resumed = await rpc.sessionResume({ root, ref: "latest" });
         await this.attachAndActivate(resumed);
-        await this.refreshLists();
+        void this.refreshLists();
         return;
       } catch {
         // Fall through to opening a fresh session when none exists on disk.
@@ -540,7 +594,19 @@ export class WorkspaceController {
         this.resetTranscriptView();
       }
       void this.refreshLists();
+    } else if (ev.type === "turn_done") {
+      void this.refreshLists();
     }
+
+    const titleNotice = (state.handle.status.titleNotice ?? "").trim();
+    if (titleNotice && titleNotice !== this.announcedTitles.get(sid)) {
+      this.announcedTitles.set(sid, titleNotice);
+      if (sid === this.activeSessionId) {
+        this.showToast(titleNotice, false);
+        void this.refreshLists();
+      }
+    }
+
     if (sid === this.activeSessionId) {
       this.scheduleRender();
     } else {
@@ -660,6 +726,9 @@ export class WorkspaceController {
       case "toggle-yolo":
         await this.toggleYolo();
         break;
+      case "toggle-thinking":
+        await this.toggleShowThinking();
+        break;
       case "cancel-turn":
         await this.cancelActiveTurn();
         break;
@@ -768,6 +837,20 @@ export class WorkspaceController {
     this.transcriptItemsEl = el("div", {
       attrs: { "aria-live": "polite" },
     });
+    this.workingGlyphEl = el("span", {
+      className: "sag-braille-glyph",
+      attrs: { "aria-hidden": "true" },
+    });
+    this.workingTextEl = el("span");
+    this.workingEl = el(
+      "div",
+      {
+        className: "sag-working-row",
+        attrs: { role: "status", "aria-live": "polite" },
+      },
+      [this.workingGlyphEl, this.workingTextEl],
+    );
+    this.workingEl.hidden = true;
     this.interactionsEl = el("div", {
       attrs: { "aria-live": "assertive" },
     });
@@ -778,7 +861,7 @@ export class WorkspaceController {
         className: "sag-transcript",
         attrs: { tabindex: "-1" },
       },
-      [this.transcriptItemsEl, this.interactionsEl],
+      [this.transcriptItemsEl, this.workingEl, this.interactionsEl],
     );
 
     // Composer footer
@@ -787,6 +870,9 @@ export class WorkspaceController {
       attrs: { role: "listbox", "aria-label": "Input completions" },
     });
     this.completionsEl.hidden = true;
+
+    this.postureStripEl = el("div", { className: "sag-posture-strip" });
+    this.postureStripEl.hidden = true;
 
     this.attachmentsEl = el("div", {
       className: "sag-attachments",
@@ -845,6 +931,7 @@ export class WorkspaceController {
 
     const composerFooter = el("footer", { className: "sag-composer-wrap" }, [
       this.completionsEl,
+      this.postureStripEl,
       this.attachmentsEl,
       composerLabel,
       el("div", { className: "d-flex gap-2 align-items-end" }, [
@@ -937,6 +1024,11 @@ export class WorkspaceController {
         void this.toggleYolo();
         return;
       }
+      if (ev.ctrlKey && !ev.metaKey && !ev.altKey && ev.code === "KeyT") {
+        ev.preventDefault();
+        void this.toggleShowThinking();
+        return;
+      }
       if (ev.key === "Escape" && !document.querySelector("dialog[open]")) {
         if (this.openPopover) {
           ev.preventDefault();
@@ -970,6 +1062,67 @@ export class WorkspaceController {
     this.renderTopbarAndBanners();
     this.renderTranscriptAndInteractions();
     this.renderComposerControls();
+    this.syncSpinnerTimer();
+  }
+
+  private syncSpinnerTimer(): void {
+    const cur = this.getActiveSession();
+    const active = Boolean(cur?.activeTurnId);
+    if (active && this.spinnerTimer === null) {
+      this.spinnerTimer = window.setInterval(() => {
+        this.updateLiveSpinners();
+      }, 80);
+    } else if (!active && this.spinnerTimer !== null) {
+      window.clearInterval(this.spinnerTimer);
+      this.spinnerTimer = null;
+    }
+    this.updateLiveSpinners();
+  }
+
+  private updateLiveSpinners(nowMs = Date.now()): void {
+    const greyscale =
+      document.documentElement.getAttribute("data-sag-theme") === "greyscale";
+    const frame = brailleSpinnerFrame(nowMs);
+    const color = spinnerColorHex(nowMs, greyscale);
+
+    for (const node of this.transcriptItemsEl.querySelectorAll(".sag-live-braille")) {
+      node.textContent = frame;
+      if (node instanceof HTMLElement) {
+        node.style.color = color;
+      }
+    }
+
+    const cur = this.getActiveSession();
+    if (!cur || !cur.activeTurnId) {
+      this.workingEl.hidden = true;
+      return;
+    }
+    const hasPending = cur.pendingInteractions.length > 0;
+    const hasRunningTool = cur.items.some(
+      (it) => it.kind === "tool" && it.tool.state === "running",
+    );
+    const showingLiveThinking =
+      Boolean(cur.handle.status.showThinking) && cur.stepThinking !== "";
+    const activelyStreamingText =
+      cur.lastTextDeltaAtMs > 0 && nowMs - cur.lastTextDeltaAtMs < 400;
+
+    if (hasPending || hasRunningTool || showingLiveThinking || activelyStreamingText) {
+      this.workingEl.hidden = true;
+      return;
+    }
+
+    const label = cur.stepThinking
+      ? "Thinking…"
+      : cur.handle.status.goalStatus
+        ? "Pursuing goal…"
+        : "Working…";
+    const started = cur.turnStartedAtMs || nowMs;
+    const secs = Math.max(0, Math.floor((nowMs - started) / 1000));
+
+    this.workingGlyphEl.textContent = frame;
+    this.workingGlyphEl.style.color = color;
+    this.workingTextEl.textContent = `${label} (${secs}s · Esc to stop)`;
+    this.workingEl.hidden = false;
   }
 
   private renderSidebar(): void {
@@ -1002,7 +1155,9 @@ export class WorkspaceController {
     }
 
     for (const proj of this.projects) {
-      const groupSessions = this.sessionSummaries.filter((s) => s.root === proj.root);
+      const sorted = sortSessionsNewestFirst(
+        this.sessionSummaries.filter((s) => s.root === proj.root),
+      );
       const collapsed = this.collapsedProjects.has(proj.root);
       const projLabel = formatProjectLabel(proj.root, this.userHome);
 
@@ -1028,7 +1183,7 @@ export class WorkspaceController {
           }),
           el("span", {
             className: "sag-project-count",
-            text: `(${groupSessions.length})`,
+            text: `(${sorted.length})`,
           }),
         ],
       );
@@ -1050,12 +1205,23 @@ export class WorkspaceController {
 
       const sectionChildren: HTMLElement[] = [header];
       if (!collapsed) {
+        const isExpanded = this.expandedProjectLists.has(proj.root);
+        const visible = isExpanded ? [...sorted] : sorted.slice(0, 12);
+        if (!isExpanded && sorted.length > 12 && this.activeSessionId) {
+          const activeHidden = sorted
+            .slice(12)
+            .find((s) => s.sessionId === this.activeSessionId);
+          if (activeHidden) {
+            visible.push(activeHidden);
+          }
+        }
+
         const list = el("div", { className: "d-flex flex-column gap-1" });
-        for (const s of groupSessions.slice(0, 12)) {
+        for (const s of visible) {
           const isCurrent = s.sessionId === this.activeSessionId;
           const localState = this.sessions.get(s.sessionId);
           const isBusy = Boolean(localState?.activeTurnId);
-          const titleText = s.title || s.sessionId.slice(0, 8);
+          const titleText = s.title || "New chat";
           const subText = formatSessionSubtitle(s);
 
           const rowContent: HTMLElement[] = [
@@ -1120,6 +1286,22 @@ export class WorkspaceController {
             );
           }
           list.appendChild(rowWrap);
+        }
+        if (sorted.length > 12) {
+          list.appendChild(
+            btn(
+              isExpanded ? "Show recent 12" : `Show all (${sorted.length})`,
+              "sag-show-more-btn",
+              () => {
+                if (this.expandedProjectLists.has(proj.root)) {
+                  this.expandedProjectLists.delete(proj.root);
+                } else {
+                  this.expandedProjectLists.add(proj.root);
+                }
+                this.renderSidebar();
+              },
+            ),
+          );
         }
         sectionChildren.push(list);
       }
@@ -1240,10 +1422,17 @@ export class WorkspaceController {
       });
     }
     for (const item of cur.items) {
+      if (
+        item.kind === "assistant" &&
+        !item.text &&
+        !(Boolean(cur.handle.status.showThinking) && Boolean(item.reasoning))
+      ) {
+        continue;
+      }
       entries.push({
         id: item.id,
-        signature: this.itemSignature(item),
-        build: () => this.buildTranscriptItemNode(sessionId, item),
+        signature: this.itemSignature(cur, item),
+        build: () => this.buildTranscriptItemNode(cur, item),
       });
     }
     this.transcript.reconcile(sessionId, entries);
@@ -1283,14 +1472,20 @@ export class WorkspaceController {
     );
   }
 
-  private itemSignature(item: TranscriptItem): string {
+  private itemSignature(cur: SessionViewState, item: TranscriptItem): string {
     switch (item.kind) {
       case "user":
         return `u:${item.text.length}:${item.imageCount}`;
-      case "assistant":
-        return `a:${item.reasoning.length}:${item.text.length}`;
+      case "assistant": {
+        const showThinking = Boolean(cur.handle.status.showThinking);
+        const lastItem = cur.items[cur.items.length - 1];
+        const isActivelyThinking = Boolean(
+          cur.activeTurnId && cur.stepThinking && lastItem?.id === item.id,
+        );
+        return `a:${showThinking ? 1 : 0}:${isActivelyThinking ? 1 : 0}:${item.reasoning.length}:${item.text.length}`;
+      }
       case "tool":
-        return `t:${item.tool.state}:${item.tool.badge}:${item.tool.output.length}:${item.tool.resultText.length}:${item.tool.diff.length}:${item.tool.exitCode ?? ""}`;
+        return `t:${item.tool.state}:${item.tool.badge}:${item.tool.summary}:${item.tool.liveStatus}:${item.tool.output.length}:${item.tool.resultText.length}:${item.tool.diff.length}:${item.tool.exitCode ?? ""}`;
       case "info":
       case "error":
       case "diff":
@@ -1299,9 +1494,10 @@ export class WorkspaceController {
   }
 
   private buildTranscriptItemNode(
-    sessionId: string,
+    cur: SessionViewState,
     item: TranscriptItem,
   ): HTMLElement {
+    const sessionId = cur.handle.sessionId;
     switch (item.kind) {
       case "user": {
         const header = el(
@@ -1327,28 +1523,54 @@ export class WorkspaceController {
 
       case "assistant": {
         const children: HTMLElement[] = [];
-        if (item.reasoning) {
-          const details = el("details", { className: "sag-thinking-box" }, [
-            el("summary", {
-              className: "fw-medium text-info",
-              text: "Reasoning / Thinking",
-            }),
-            el("pre", { className: "sag-thinking-pre font-monospace", text: item.reasoning }),
-          ]);
+        const showThinking = Boolean(cur.handle.status.showThinking);
+        const lastItem = cur.items[cur.items.length - 1];
+        const isActivelyThinking = Boolean(
+          cur.activeTurnId && cur.stepThinking && lastItem?.id === item.id,
+        );
+        if (showThinking && item.reasoning) {
+          const nowMs = Date.now();
+          const greyscale =
+            document.documentElement.getAttribute("data-sag-theme") === "greyscale";
+          const summaryContent: HTMLElement[] = isActivelyThinking
+            ? [
+                (() => {
+                  const glyph = el("span", {
+                    className: "sag-braille-glyph sag-live-braille me-1",
+                    text: brailleSpinnerFrame(nowMs),
+                    attrs: { "aria-hidden": "true" },
+                  });
+                  glyph.style.color = spinnerColorHex(nowMs, greyscale);
+                  return glyph;
+                })(),
+                el("span", { text: "Thinking" }),
+              ]
+            : [el("span", { text: "Thought process" })];
+          const details = el(
+            "details",
+            { className: "sag-thinking-box", attrs: { open: "" } },
+            [
+              el("summary", { className: "fw-medium text-info" }, summaryContent),
+              el("pre", { className: "sag-thinking-pre font-monospace", text: item.reasoning }),
+            ],
+          );
           children.push(details);
         }
-        const mdBody = el("div");
         if (item.text) {
+          const mdBody = el("div");
           renderMarkdownInto(mdBody, item.text, (code) => {
             void rpc.copyText(code);
           });
+          children.push(mdBody);
         }
-        children.push(mdBody);
         return el("article", { className: "sag-msg-assistant" }, children);
       }
 
       case "tool": {
         const t = item.tool;
+        const nowMs = Date.now();
+        const greyscale =
+          document.documentElement.getAttribute("data-sag-theme") === "greyscale";
         const stateLabel =
           t.state === "running"
             ? "Running"
@@ -1361,6 +1583,59 @@ export class WorkspaceController {
             : t.state === "error"
               ? "badge text-bg-danger"
               : "badge text-bg-success";
+
+        const leadingGlyph =
+          t.state === "running"
+            ? (() => {
+                const g = el("span", {
+                  className: "sag-braille-glyph sag-live-braille",
+                  text: brailleSpinnerFrame(nowMs),
+                  attrs: { "aria-hidden": "true" },
+                });
+                g.style.color = spinnerColorHex(nowMs, greyscale);
+                return g;
+              })()
+            : t.state === "error"
+              ? el("span", {
+                  className: "text-danger fw-bold",
+                  text: "✗",
+                  attrs: { "aria-hidden": "true" },
+                })
+              : el("span", {
+                  className: "text-success fw-bold",
+                  text: "✓",
+                  attrs: { "aria-hidden": "true" },
+                });
+
+        const headerLeft: HTMLElement[] = [
+          leadingGlyph,
+          el("span", { className: "fw-semibold text-light", text: t.displayName }),
+        ];
+        if (t.mcpServer) {
+          headerLeft.push(
+            el("span", {
+              className: "sag-mcp-badge font-monospace",
+              text: `(${t.mcpServer})`,
+            }),
+          );
+        }
+        if (t.badge) {
+          headerLeft.push(
+            el("span", {
+              className: "text-secondary small font-monospace",
+              text: `(${t.badge})`,
+            }),
+          );
+        }
+        if (t.summary) {
+          headerLeft.push(
+            el("code", {
+              className: "sag-tool-summary text-truncate",
+              title: t.summary,
+              text: t.summary,
+            }),
+          );
+        }
 
         const headerRight: HTMLElement[] = [
           el("span", { className: badgeClass, text: stateLabel }),
@@ -1377,25 +1652,26 @@ export class WorkspaceController {
           "div",
           { className: "d-flex align-items-center justify-content-between gap-2" },
           [
-            el("div", { className: "d-flex align-items-center gap-2 min-w-0" }, [
-              el("code", { className: "fw-semibold text-light", text: t.toolName }),
-              ...(t.badge
-                ? [
-                    el("span", {
-                      className: "text-secondary small text-truncate font-monospace",
-                      text: t.badge,
-                    }),
-                  ]
-                : []),
-            ]),
-            el("div", { className: "d-flex align-items-center gap-2" }, headerRight),
+            el("div", { className: "d-flex align-items-center gap-2 min-w-0 flex-wrap" }, headerLeft),
+            el("div", { className: "d-flex align-items-center gap-2 flex-shrink-0" }, headerRight),
           ],
         );
 
         const cardChildren: HTMLElement[] = [header];
 
-        if (t.diff) {
-          cardChildren.push(renderUnifiedDiff(t.diff));
+        if (t.isSubagent && t.state === "running" && t.liveStatus) {
+          cardChildren.push(
+            el("div", {
+              className: "small text-secondary font-monospace mt-1 text-truncate",
+              text: t.liveStatus,
+            }),
+          );
+        }
+
+        const diffText =
+          t.diff || (looksLikeUnifiedDiff(t.resultText) ? t.resultText : "");
+        if (diffText) {
+          cardChildren.push(renderUnifiedDiff(diffText));
         }
 
         if (t.isShell && (t.output || t.state === "running")) {
@@ -1453,19 +1729,22 @@ export class WorkspaceController {
               ]),
             );
           }
-        } else if (t.output || t.resultText) {
-          const outText = [t.output, t.resultText].filter(Boolean).join("\n");
-          const details = el("details", { className: "mt-2" }, [
-            el("summary", {
-              className: "small text-secondary",
-              text: `Output (${outText.split("\n").length} lines)`,
-            }),
-            el("pre", {
-              className: "sag-pty-screen font-monospace mt-1 mb-0",
-              text: outText,
-            }),
-          ]);
-          cardChildren.push(details);
+        } else {
+          const remainingResult = diffText === t.resultText ? "" : t.resultText;
+          const outText = [t.output, remainingResult].filter(Boolean).join("\n");
+          if (outText) {
+            const details = el("details", { className: "mt-2" }, [
+              el("summary", {
+                className: "small text-secondary",
+                text: `Output (${outText.split("\n").length} lines)`,
+              }),
+              el("pre", {
+                className: "sag-pty-screen font-monospace mt-1 mb-0",
+                text: outText,
+              }),
+            ]);
+            cardChildren.push(details);
+          }
         }
 
         return el(
@@ -1570,11 +1849,14 @@ export class WorkspaceController {
         .catch((e) => this.showToast(formatError(e), true));
     };
 
+    const confirmLabel = p.toolName
+      ? formatToolDisplay(p.toolName).displayName
+      : "tool";
     const children: HTMLElement[] = [
       el("div", { className: "d-flex justify-content-between align-items-center mb-1" }, [
         el("h3", {
           className: "h6 fw-semibold text-warning mb-0",
-          text: `Approval Required: ${p.toolName || "tool"}`,
+          text: `Approval Required: ${confirmLabel}`,
         }),
         el("span", {
           className: "text-secondary small font-monospace",
@@ -1610,6 +1892,65 @@ export class WorkspaceController {
     const busy = Boolean(cur?.activeTurnId);
     this.cancelBtn.hidden = !busy;
     this.sendBtn.disabled = !cur;
+
+    clearNode(this.postureStripEl);
+    if (!cur) {
+      this.postureStripEl.hidden = true;
+    } else {
+      const postureBadges: HTMLElement[] = [];
+      if (cur.handle.status.readOnly) {
+        postureBadges.push(
+          el("span", {
+            className: "sag-posture-badge text-warning",
+            text: "Read-only",
+            title: "Session is in read-only mode",
+          }),
+        );
+      }
+      if (cur.handle.status.goalStatus) {
+        postureBadges.push(
+          el("span", {
+            className: "sag-posture-badge text-info",
+            text: cur.handle.status.goalStatus,
+          }),
+        );
+      }
+      if (cur.handle.status.grillStatus) {
+        postureBadges.push(
+          el("span", {
+            className: "sag-posture-badge text-info",
+            text: cur.handle.status.grillStatus,
+          }),
+        );
+      }
+      const memFiles = cur.handle.loadedMemoryFiles ?? [];
+      const skillCount = cur.handle.status.skillCount ?? 0;
+      const skillsDisabled = Boolean(cur.handle.status.skillsDisabled);
+      const ctxParts: string[] = [];
+      if (memFiles.length > 0) {
+        ctxParts.push(`${memFiles.length} AGENTS.md`);
+      }
+      if (skillsDisabled) {
+        ctxParts.push("skills: off");
+      } else if (skillCount > 0) {
+        ctxParts.push(`${skillCount} skill${skillCount === 1 ? "" : "s"}`);
+      }
+      if (ctxParts.length > 0) {
+        postureBadges.push(
+          el("span", {
+            className: "sag-posture-badge",
+            text: ctxParts.join(" · "),
+            ...(memFiles.length > 0 ? { title: memFiles.join("\n") } : {}),
+          }),
+        );
+      }
+      if (postureBadges.length === 0) {
+        this.postureStripEl.hidden = true;
+      } else {
+        this.postureStripEl.hidden = false;
+        this.postureStripEl.append(...postureBadges);
+      }
+    }
 
     clearNode(this.attachmentsEl);
     if (this.attachedImages.length === 0) {
@@ -1682,7 +2023,7 @@ export class WorkspaceController {
       // 3. System Prompt + Normal/Lite cascading option box
       const promptAnchor = this.buildPromptPopoverAnchor(cur);
 
-      // 4. Yolo toggle pill (no alert banner when active)
+      // 4. Yolo toggle pill & Show-Thinking toggle pill
       const yoloBtn = btn(
         cur.handle.yolo ? "Yolo: ON" : "Yolo",
         "sag-yolo-pill",
@@ -1696,7 +2037,21 @@ export class WorkspaceController {
         },
       );
 
-      controls.append(modeGroup, modelAnchor, promptAnchor, yoloBtn);
+      const showThinking = Boolean(cur.handle.status.showThinking);
+      const thinkingBtn = btn(
+        showThinking ? "Thinking: ON" : "Thinking",
+        "sag-thinking-pill",
+        () => {
+          this.closePopover();
+          void this.toggleShowThinking();
+        },
+        {
+          "aria-pressed": showThinking ? "true" : "false",
+          title: "Toggle reasoning display (Ctrl+T)",
+        },
+      );
+
+      controls.append(modeGroup, modelAnchor, promptAnchor, yoloBtn, thinkingBtn);
 
       // Right side: live tokens, context %, speed, and cost telemetry
       const met = formatMetricsSummary(cur.handle.status.metrics);
@@ -2357,6 +2712,44 @@ export class WorkspaceController {
       }
     }
 
+    if (
+      !ev.isComposing &&
+      !ev.metaKey &&
+      !ev.ctrlKey &&
+      !ev.altKey &&
+      !ev.shiftKey
+    ) {
+      const val = this.composerInput.value;
+      const start = this.composerInput.selectionStart ?? 0;
+      const end = this.composerInput.selectionEnd ?? 0;
+      if (
+        ev.key === "ArrowUp" &&
+        start === end &&
+        !val.slice(0, start).includes("\n")
+      ) {
+        const prev = this.inputHistory.up(val);
+        if (prev !== null) {
+          ev.preventDefault();
+          this.composerInput.value = prev;
+          this.composerInput.setSelectionRange(prev.length, prev.length);
+          return;
+        }
+      }
+      if (
+        ev.key === "ArrowDown" &&
+        start === end &&
+        !val.slice(end).includes("\n")
+      ) {
+        const next = this.inputHistory.down(val);
+        if (next !== null) {
+          ev.preventDefault();
+          this.composerInput.value = next;
+          this.composerInput.setSelectionRange(next.length, next.length);
+          return;
+        }
+      }
+    }
+
     if (ev.key === "Enter" && !ev.shiftKey) {
       ev.preventDefault();
       void this.submitComposer();
@@ -2428,6 +2821,9 @@ export class WorkspaceController {
     if (!trimmed && this.attachedImages.length === 0) return;
 
     this.hideCompletions();
+    if (trimmed) {
+      this.inputHistory.record(trimmed);
+    }
 
     // Slash commands without attached images route through ops/invoke!
     if (trimmed.startsWith("/") && this.attachedImages.length === 0) {

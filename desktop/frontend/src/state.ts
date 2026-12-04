@@ -1,3 +1,4 @@
+import { formatToolDisplay, looksLikeUnifiedDiff } from "./format.ts";
 import type {
   DaemonEvent,
   InteractionPayload,
@@ -9,7 +10,11 @@ import type {
 export interface ToolCallView {
   id: string;
   toolName: string;
+  displayName: string;
+  mcpServer: string;
   badge: string;
+  summary: string;
+  liveStatus: string;
   state: "running" | "done" | "error";
   output: string;
   resultText: string;
@@ -37,6 +42,9 @@ export interface SessionViewState {
   handle: SessionHandle;
   latestSeq: number;
   activeTurnId: string;
+  turnStartedAtMs: number;
+  lastTextDeltaAtMs: number;
+  stepThinking: string;
   items: TranscriptItem[];
   pendingInteractions: InteractionPayload[];
   resolvedNotes: ResolvedInteractionNote[];
@@ -58,6 +66,9 @@ export function createSessionState(handle: SessionHandle): SessionViewState {
     handle: { ...handle, status: { ...handle.status } },
     latestSeq: handle.latestSeq,
     activeTurnId: "",
+    turnStartedAtMs: 0,
+    lastTextDeltaAtMs: 0,
+    stepThinking: "",
     items: [],
     pendingInteractions: [],
     resolvedNotes: [],
@@ -73,6 +84,7 @@ export function applySnapshotToSession(
   const next = createSessionState(snap.session);
   next.latestSeq = snap.latestSeq;
   next.activeTurnId = snap.activeTurn ?? "";
+  next.turnStartedAtMs = next.activeTurnId ? Date.now() : 0;
   next.pendingInteractions = snap.pending ? [...snap.pending] : [];
   next.nextLocalId = (prev?.nextLocalId ?? 1) + 1;
 
@@ -100,8 +112,12 @@ export function appendLocalUserTurn(
   text: string,
   imageCount: number,
   turnId: string,
+  nowMs = Date.now(),
 ): void {
   state.activeTurnId = turnId;
+  state.turnStartedAtMs = nowMs;
+  state.lastTextDeltaAtMs = 0;
+  state.stepThinking = "";
   state.items.push({
     kind: "user",
     id: `local-${state.nextLocalId++}`,
@@ -158,6 +174,7 @@ function updateStatus(handle: SessionHandle, status: StatusSnapshot): void {
 export function applyDaemonEvent(
   state: SessionViewState,
   ev: DaemonEvent,
+  nowMs = Date.now(),
 ): EventSideEffects {
   const effects: EventSideEffects = {};
 
@@ -179,6 +196,7 @@ export function applyDaemonEvent(
   const turnId = ev.turnId ?? state.activeTurnId;
   if (ev.turnId && state.activeTurnId === "" && ev.type !== "turn_done") {
     state.activeTurnId = ev.turnId;
+    state.turnStartedAtMs = nowMs;
   }
 
   switch (ev.type) {
@@ -186,6 +204,8 @@ export function applyDaemonEvent(
       if (ev.text) {
         const block = findOrCreateStreamingAssistant(state, turnId);
         block.text += ev.text;
+        state.lastTextDeltaAtMs = nowMs;
+        state.stepThinking = "";
       }
       break;
     }
@@ -193,26 +213,57 @@ export function applyDaemonEvent(
       if (ev.text) {
         const block = findOrCreateStreamingAssistant(state, turnId);
         block.reasoning += ev.text;
+        state.stepThinking += ev.text;
+      }
+      break;
+    }
+    case "thinking_budget": {
+      state.stepThinking = "";
+      const lastItem = state.items[state.items.length - 1];
+      if (
+        lastItem &&
+        lastItem.kind === "assistant" &&
+        lastItem.turnId === turnId &&
+        lastItem.text === ""
+      ) {
+        state.items.pop();
+      }
+      const trimmedBudget = (ev.text ?? "").trim();
+      if (trimmedBudget) {
+        state.items.push({
+          kind: "info",
+          id: `info-${state.nextLocalId++}`,
+          text: trimmedBudget,
+        });
       }
       break;
     }
     case "tool_start": {
+      state.stepThinking = "";
       const callId = ev.toolCallId || `tool-${state.nextLocalId++}`;
       const name = ev.toolName || "tool";
+      const disp = formatToolDisplay(name, callId);
       const existing = findToolItem(state, callId);
       if (existing) {
         if (ev.badge) existing.tool.badge = ev.badge;
+        if (!existing.tool.summary && ev.text) {
+          existing.tool.summary = ev.text.trim();
+        }
       } else {
         const toolView: ToolCallView = {
           id: callId,
           toolName: name,
+          displayName: disp.displayName,
+          mcpServer: disp.mcpServer,
           badge: ev.badge ?? "",
+          summary: (ev.text ?? "").trim(),
+          liveStatus: "",
           state: "running",
-          output: ev.text ?? "",
+          output: "",
           resultText: "",
           diff: ev.diff ?? "",
-          isShell: name === "run_shell_command" || callId.startsWith("bang-"),
-          isSubagent: name === "task" || name === "code_task",
+          isShell: disp.isShell,
+          isSubagent: disp.isSubagent,
         };
         state.items.push({
           kind: "tool",
@@ -228,8 +279,10 @@ export function applyDaemonEvent(
       const callId = ev.toolCallId ?? ev.procId ?? "";
       const existing = callId ? findToolItem(state, callId) : undefined;
       if (existing) {
-        // Shell emulator frames replace the rendered screen snapshot cleanly.
-        if (existing.tool.isShell && ev.type === "tool_output") {
+        if (existing.tool.isSubagent && ev.type === "tool_output") {
+          existing.tool.liveStatus = (ev.text ?? "").trim();
+        } else if (existing.tool.isShell && ev.type === "tool_output") {
+          // Shell emulator frames replace the rendered screen snapshot cleanly.
           existing.tool.output = ev.text ?? "";
         } else {
           existing.tool.output += ev.text ?? "";
@@ -278,11 +331,7 @@ export function applyDaemonEvent(
     }
     case "scrollback": {
       const text = ev.text ?? "";
-      if (
-        text.includes("--- ") &&
-        text.includes("+++ ") &&
-        text.includes("@@")
-      ) {
+      if (looksLikeUnifiedDiff(text)) {
         state.items.push({
           kind: "diff",
           id: `diff-${state.nextLocalId++}`,
@@ -349,6 +398,9 @@ export function applyDaemonEvent(
     }
     case "turn_done": {
       state.activeTurnId = "";
+      state.turnStartedAtMs = 0;
+      state.lastTextDeltaAtMs = 0;
+      state.stepThinking = "";
       for (const item of state.items) {
         if (item.kind === "tool" && item.tool.state === "running") {
           item.tool.state = "done";
@@ -380,6 +432,9 @@ export function applyDaemonEvent(
     }
     case "session_closed": {
       state.activeTurnId = "";
+      state.turnStartedAtMs = 0;
+      state.lastTextDeltaAtMs = 0;
+      state.stepThinking = "";
       state.pendingInteractions = [];
       if (ev.sessionId) {
         effects.sessionClosed = ev.sessionId;

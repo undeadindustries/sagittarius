@@ -88,6 +88,10 @@ type RuntimeConfig struct {
 	ScratchpadEnabled bool
 	// SkillsEnabled toggles agent skills altogether (default true when nil).
 	SkillsEnabled *bool
+	// DeferMCP skips blocking on MCP server connections during NewRuntime so
+	// daemon callers can populate local tools first and finish MCP discovery
+	// asynchronously via WarmMCP.
+	DeferMCP bool
 }
 
 // NewRuntime constructs and performs an initial tool catalog reload.
@@ -132,8 +136,14 @@ func NewRuntime(ctx context.Context, cfg RuntimeConfig) (*Runtime, error) {
 	if err != nil {
 		return nil, err
 	}
-	if _, err := catalog.Reload(ctx); err != nil {
-		return nil, fmt.Errorf("initial tool reload: %w", err)
+	if cfg.DeferMCP {
+		if _, err := catalog.ReloadLocal(ctx); err != nil {
+			return nil, fmt.Errorf("initial local tool reload: %w", err)
+		}
+	} else {
+		if _, err := catalog.Reload(ctx); err != nil {
+			return nil, fmt.Errorf("initial tool reload: %w", err)
+		}
 	}
 	pool := cfg.LSPPool
 	ownsPool := false
@@ -185,6 +195,15 @@ func (r *Runtime) ReloadTools(ctx context.Context) (*tools.Registry, error) {
 		return nil, fmt.Errorf("runtime catalog unavailable")
 	}
 	return r.Catalog.Reload(ctx)
+}
+
+// WarmMCP connects configured MCP servers and returns an updated tool registry
+// when MCP servers were present, or nil when none are configured.
+func (r *Runtime) WarmMCP(ctx context.Context) (*tools.Registry, error) {
+	if r == nil || r.Catalog == nil {
+		return nil, fmt.Errorf("runtime catalog unavailable")
+	}
+	return r.Catalog.ReloadMCP(ctx)
 }
 
 // RebuildToolRegistry re-applies MCP tool include/exclude filters from the

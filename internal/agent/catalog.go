@@ -287,18 +287,38 @@ func (c *Catalog) RebuildRegistryWithFilters() (*tools.Registry, error) {
 
 // Reload refreshes extensions, MCP servers, skills, and returns an assembled registry.
 func (c *Catalog) Reload(ctx context.Context) (*tools.Registry, error) {
+	if _, err := c.ReloadLocal(ctx); err != nil {
+		return nil, err
+	}
+	return c.ReloadMCP(ctx)
+}
+
+// ReloadLocal refreshes local extensions and skills without connecting to
+// external MCP servers. Callers using deferred warmup use it to make built-in
+// and skill tools available immediately, then follow up with ReloadMCP.
+func (c *Catalog) ReloadLocal(ctx context.Context) (*tools.Registry, error) {
 	if err := c.extensions.Reload(c.settings); err != nil {
 		return nil, fmt.Errorf("reload extensions: %w", err)
 	}
+	if err := c.skills.Discover(ctx, c.extensions.ActiveSkills()); err != nil {
+		return nil, fmt.Errorf("reload skills: %w", err)
+	}
+	return c.BuildRegistry(), nil
+}
+
+// ReloadMCP connects configured MCP servers and returns a freshly assembled
+// registry once discovery completes. Returns (nil, nil) when no MCP servers
+// are configured so callers can skip redundant runner rebuilds.
+func (c *Catalog) ReloadMCP(ctx context.Context) (*tools.Registry, error) {
 	servers, err := c.mergeMCPServers()
 	if err != nil {
 		return nil, err
 	}
+	if len(servers) == 0 {
+		return nil, nil
+	}
 	if err := c.mcp.Reload(ctx, servers, config.PruneToolSchemasEnabled(c.settings, nil)); err != nil {
 		return nil, fmt.Errorf("reload mcp: %w", err)
-	}
-	if err := c.skills.Discover(ctx, c.extensions.ActiveSkills()); err != nil {
-		return nil, fmt.Errorf("reload skills: %w", err)
 	}
 	return c.BuildRegistry(), nil
 }

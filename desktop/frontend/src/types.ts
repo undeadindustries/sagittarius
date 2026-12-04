@@ -82,6 +82,13 @@ export interface StatusSnapshot {
   model?: string;
   reasoningEffort?: string;
   systemPromptId?: string;
+  showThinking?: boolean;
+  skillCount?: number;
+  skillsDisabled?: boolean;
+  readOnly?: boolean;
+  goalStatus?: string;
+  grillStatus?: string;
+  titleNotice?: string;
   metrics?: SessionMetricsSnapshot;
 }
 

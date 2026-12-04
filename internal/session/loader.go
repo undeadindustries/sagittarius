@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -178,8 +179,21 @@ type sessionLoad struct {
 	hasUOrA bool
 }
 
+type cachedSessionInfo struct {
+	modTimeNano int64
+	size        int64
+	load        sessionLoad // IsCurrentSession is computed per caller
+}
+
+var (
+	sessionInfoCacheMu sync.RWMutex
+	sessionInfoCache   = make(map[string]cachedSessionInfo)
+)
+
 // ListSessions returns all valid sessions in chatsDir sorted by StartTime (oldest first).
 // Corrupted files and files with no user/assistant messages are silently skipped.
+// Parsed metadata is cached in memory keyed by (path, mtime, size) so repeated
+// daemon project/list and session/list scans skip re-parsing unchanged files.
 func ListSessions(chatsDir, currentSessionID string) ([]SessionInfo, error) {
 	entries, err := os.ReadDir(chatsDir)
 	if err != nil {
@@ -202,7 +216,14 @@ func ListSessions(chatsDir, currentSessionID string) ([]SessionInfo, error) {
 			continue
 		}
 
-		sl, err := loadSessionInfo(filepath.Join(chatsDir, name), currentSessionID)
+		fullPath := filepath.Join(chatsDir, name)
+		fi, iErr := e.Info()
+		var sl *sessionLoad
+		if iErr == nil {
+			sl, err = loadSessionInfoCached(fullPath, fi.ModTime().UnixNano(), fi.Size(), currentSessionID)
+		} else {
+			sl, err = loadSessionInfo(fullPath, currentSessionID)
+		}
 		if err != nil {
 			slog.Debug("session: skipping corrupted file", "file", name, "err", err)
 			continue
@@ -227,6 +248,51 @@ func ListSessions(chatsDir, currentSessionID string) ([]SessionInfo, error) {
 		infos[i] = sl.info
 	}
 	return infos, nil
+}
+
+func loadSessionInfoCached(filePath string, modTimeNano, size int64, currentSessionID string) (*sessionLoad, error) {
+	sessionInfoCacheMu.RLock()
+	cached, ok := sessionInfoCache[filePath]
+	sessionInfoCacheMu.RUnlock()
+	if ok && cached.modTimeNano == modTimeNano && cached.size == size {
+		sl := cached.load
+		sl.info.IsCurrentSession = isCurrentSessionMatch(sl.info.ID, sl.info.FileName, currentSessionID)
+		return &sl, nil
+	}
+
+	sl, err := loadSessionInfo(filePath, "")
+	if err != nil {
+		return nil, err
+	}
+
+	sessionInfoCacheMu.Lock()
+	sessionInfoCache[filePath] = cachedSessionInfo{
+		modTimeNano: modTimeNano,
+		size:        size,
+		load:        *sl,
+	}
+	sessionInfoCacheMu.Unlock()
+
+	out := *sl
+	out.info.IsCurrentSession = isCurrentSessionMatch(out.info.ID, out.info.FileName, currentSessionID)
+	return &out, nil
+}
+
+// isCurrentSessionMatch checks whether metadata ID or filename matches currentSessionID.
+// Prefer an exact match on the parsed metadata session id. The legacy filename
+// substring check was unsound because deriveFileKey substitutes a random hex key
+// for non-UUID ids, so keep the filename fallback only for legacy files.
+func isCurrentSessionMatch(metaID, fileName, currentSessionID string) bool {
+	if currentSessionID == "" {
+		return false
+	}
+	if metaID == currentSessionID {
+		return true
+	}
+	if len(currentSessionID) >= 8 {
+		return strings.Contains(fileName, currentSessionID[:8])
+	}
+	return false
 }
 
 // loadSessionInfo performs a fast metadata-only scan of a JSONL file.
@@ -308,19 +374,7 @@ func loadSessionInfo(filePath, currentSessionID string) (*sessionLoad, error) {
 	baseName := strings.TrimSuffix(filepath.Base(filePath), filepath.Ext(filePath))
 	fileName := filepath.Base(filePath)
 
-	// Prefer an exact match on the parsed metadata session id. The legacy
-	// filename substring check was unsound: the default id is "sagittarius-<pid>"
-	// while deriveFileKey substitutes a random hex key for non-UUID ids, so the
-	// filename never contains the id and the match always failed. Keep the
-	// filename fallback for files whose metadata predates reliable SessionID.
-	isCurrentSession := false
-	if currentSessionID != "" {
-		if meta.SessionID == currentSessionID {
-			isCurrentSession = true
-		} else if len(currentSessionID) >= 8 {
-			isCurrentSession = strings.Contains(fileName, currentSessionID[:8])
-		}
-	}
+	isCurrentSession := isCurrentSessionMatch(meta.SessionID, fileName, currentSessionID)
 
 	displayName := cleanMessage(firstUserMsg)
 	if meta.Summary != "" {
@@ -354,6 +408,9 @@ func loadSessionInfo(filePath, currentSessionID string) (*sessionLoad, error) {
 // DeleteSession removes the session file from chatsDir.
 func DeleteSession(chatsDir, fileName string) error {
 	target := filepath.Join(chatsDir, fileName)
+	sessionInfoCacheMu.Lock()
+	delete(sessionInfoCache, target)
+	sessionInfoCacheMu.Unlock()
 	if err := os.Remove(target); err != nil && !os.IsNotExist(err) {
 		return fmt.Errorf("session: delete %s: %w", fileName, err)
 	}

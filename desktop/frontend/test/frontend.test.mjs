@@ -1,9 +1,11 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { InputHistory } from "../src/history.ts";
 import {
   parseInlineTokens,
   parseMarkdownBlocks,
   parseUnifiedDiff,
+  renderMathInProse,
   sanitizeHref,
 } from "../src/markdown.ts";
 import {
@@ -177,4 +179,121 @@ test("applyDaemonEvent handles streaming, seq dedupe, approvals, resync, and tur
   });
   assert.equal(state.latestSeq, 20);
   assert.equal(state.items.length, 2);
+});
+
+test("renderMathInProse converts math in prose and protects code, links, currency, and shell vars", () => {
+  assert.equal(renderMathInProse("$\\alpha + \\beta = \\frac{1}{2}$"), "α + β = ½");
+  assert.equal(renderMathInProse("$\\sqrt[3]{8}$ and $\\sum_{i=1}^n x_i$"), "∛8 and ∑ᵢ₌₁ⁿ xᵢ");
+  assert.equal(renderMathInProse("use `echo $HOME` and costs $50 today or $100"), "use `echo $HOME` and costs $50 today or $100");
+  assert.equal(renderMathInProse("price $100$"), "price $100$");
+  assert.equal(renderMathInProse("export $PATH and $HOME"), "export $PATH and $HOME");
+  assert.equal(
+    renderMathInProse("if ($new && !empty($last_customer_thread)) {"),
+    "if ($new && !empty($last_customer_thread)) {",
+  );
+  assert.equal(renderMathInProse("C:\\Users\\dev"), "C:\\Users\\dev");
+
+  const tokens = parseInlineTokens("Go [docs $A \\rightarrow B$](https://example.com/$a/$b)");
+  assert.deepEqual(tokens, [
+    { kind: "text", text: "Go " },
+    { kind: "link", label: "docs A → B", href: "https://example.com/$a/$b" },
+  ]);
+});
+
+test("applyDaemonEvent preserves tool summary, tracks stepThinking, and handles thinking_budget", () => {
+  const state = createSessionState({
+    sessionId: "s-2",
+    root: "/Users/dev/repo",
+    mode: "agent",
+    status: { mode: "agent", showThinking: true },
+    latestSeq: 0,
+  });
+
+  // Reasoning tracked in stepThinking and cleared on thinking_budget + text.
+  applyDaemonEvent(state, { sessionId: "s-2", seq: 1, turnId: "t-1", type: "reasoning", text: "draft " }, 1000);
+  assert.equal(state.stepThinking, "draft ");
+  assert.equal(state.turnStartedAtMs, 1000);
+
+  applyDaemonEvent(state, {
+    sessionId: "s-2",
+    seq: 2,
+    turnId: "t-1",
+    type: "thinking_budget",
+    text: "Thinking budget reached; retrying.",
+  }, 1100);
+  assert.equal(state.stepThinking, "");
+  assert.equal(state.items.length, 1);
+  assert.equal(state.items[0]?.kind, "info");
+
+  // Shell tool_start saves command in summary and leaves output empty so tool_output replaces screen cleanly.
+  applyDaemonEvent(state, {
+    sessionId: "s-2",
+    seq: 3,
+    turnId: "t-1",
+    type: "tool_start",
+    toolCallId: "call-sh",
+    toolName: "run_shell_command",
+    text: "go test ./...",
+  }, 1200);
+  applyDaemonEvent(state, {
+    sessionId: "s-2",
+    seq: 4,
+    turnId: "t-1",
+    type: "tool_output",
+    toolCallId: "call-sh",
+    text: "PASS\n",
+  }, 1300);
+
+  const shellItem = state.items.find((it) => it.kind === "tool" && it.tool.id === "call-sh");
+  assert.equal(shellItem?.kind, "tool");
+  if (shellItem?.kind === "tool") {
+    assert.equal(shellItem.tool.displayName, "Shell");
+    assert.equal(shellItem.tool.summary, "go test ./...");
+    assert.equal(shellItem.tool.output, "PASS\n");
+    assert.equal(shellItem.tool.isShell, true);
+  }
+
+  // Subagent tool_output updates liveStatus without touching summary.
+  applyDaemonEvent(state, {
+    sessionId: "s-2",
+    seq: 5,
+    turnId: "t-1",
+    type: "tool_start",
+    toolCallId: "call-rev",
+    toolName: "batch_review",
+    text: "Review changed files",
+  }, 1400);
+  applyDaemonEvent(state, {
+    sessionId: "s-2",
+    seq: 6,
+    turnId: "t-1",
+    type: "tool_output",
+    toolCallId: "call-rev",
+    text: "Checking internal/daemon/overlays.go",
+  }, 1500);
+  const revItem = state.items.find((it) => it.kind === "tool" && it.tool.id === "call-rev");
+  assert.equal(revItem?.kind, "tool");
+  if (revItem?.kind === "tool") {
+    assert.equal(revItem.tool.displayName, "Review");
+    assert.equal(revItem.tool.isSubagent, true);
+    assert.equal(revItem.tool.summary, "Review changed files");
+    assert.equal(revItem.tool.liveStatus, "Checking internal/daemon/overlays.go");
+    assert.equal(revItem.tool.output, "");
+  }
+});
+
+test("InputHistory navigates prompts while preserving active drafts and deduping repeats", () => {
+  const h = new InputHistory();
+  assert.equal(h.up("draft"), null);
+
+  h.record("first prompt");
+  h.record("second prompt");
+  h.record("second prompt"); // consecutive duplicate ignored
+
+  assert.equal(h.up("working draft"), "second prompt");
+  assert.equal(h.up("second prompt edited"), "first prompt");
+  assert.equal(h.up("first prompt"), null);
+  assert.equal(h.down("first prompt"), "second prompt edited");
+  assert.equal(h.down("second prompt edited"), "working draft");
+  assert.equal(h.down("working draft"), null);
 });

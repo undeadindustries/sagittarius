@@ -2372,6 +2372,12 @@
         "detail": {
           "type": "string"
         },
+        "goalStatus": {
+          "type": "string"
+        },
+        "grillStatus": {
+          "type": "string"
+        },
         "left": {
           "type": "string"
         },
@@ -2387,13 +2393,28 @@
         "provider": {
           "type": "string"
         },
+        "readOnly": {
+          "type": "boolean"
+        },
         "reasoningEffort": {
           "type": "string"
         },
         "right": {
           "type": "string"
         },
+        "showThinking": {
+          "type": "boolean"
+        },
+        "skillCount": {
+          "type": "integer"
+        },
+        "skillsDisabled": {
+          "type": "boolean"
+        },
         "systemPromptId": {
+          "type": "string"
+        },
+        "titleNotice": {
           "type": "string"
         }
       },

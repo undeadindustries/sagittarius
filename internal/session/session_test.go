@@ -777,6 +777,48 @@ func TestCleanExitRoundTrip(t *testing.T) {
 	}
 }
 
+func TestListSessionsCacheInvalidatesOnUpdate(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	hash := session.ProjectHash(dir)
+	const id = "cache-invalidation-test"
+	rec := session.NewRecorder(dir, id, hash, "main")
+	rec.RecordUserMessage("initial prompt before rename")
+
+	infos, err := session.ListSessions(dir, id)
+	if err != nil {
+		t.Fatalf("ListSessions first call: %v", err)
+	}
+	if len(infos) != 1 {
+		t.Fatalf("first call len = %d, want 1", len(infos))
+	}
+	if infos[0].DisplayName != "initial prompt before rename" || !infos[0].IsCurrentSession {
+		t.Fatalf("unexpected initial SessionInfo: %+v", infos[0])
+	}
+
+	// Verify per-caller IsCurrentSession does not leak from cache across IDs.
+	otherInfos, err := session.ListSessions(dir, "other-session")
+	if err != nil {
+		t.Fatalf("ListSessions second caller: %v", err)
+	}
+	if otherInfos[0].IsCurrentSession {
+		t.Fatalf("cached IsCurrentSession leaked true for different currentSessionID")
+	}
+
+	// Mutating the file via SetSummary changes size/mtime and must invalidate cache.
+	if err := rec.SetSummary("Renamed Title"); err != nil {
+		t.Fatalf("SetSummary: %v", err)
+	}
+	updatedInfos, err := session.ListSessions(dir, id)
+	if err != nil {
+		t.Fatalf("ListSessions after SetSummary: %v", err)
+	}
+	if updatedInfos[0].DisplayName != "Renamed Title" {
+		t.Fatalf("DisplayName after update = %q, want %q", updatedInfos[0].DisplayName, "Renamed Title")
+	}
+}
+
 // extractText pulls plain text from session.Part slice (test helper).
 func extractText(parts []session.Part) string {
 	var sb strings.Builder

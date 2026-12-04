@@ -89,6 +89,9 @@ func setupApplicationMenu(app *application.App, win *application.WebviewWindow) 
 	sessionMenu.Add("Toggle Session Yolo").SetAccelerator("Alt+Y").OnClick(func(_ *application.Context) {
 		focusAndEmitMenu(app, win, "toggle-yolo")
 	})
+	sessionMenu.Add("Toggle Show Thinking").SetAccelerator("Ctrl+T").OnClick(func(_ *application.Context) {
+		focusAndEmitMenu(app, win, "toggle-thinking")
+	})
 	sessionMenu.Add("Cancel Active Turn").OnClick(func(_ *application.Context) {
 		focusAndEmitMenu(app, win, "cancel-turn")
 	})

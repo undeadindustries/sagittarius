@@ -299,3 +299,157 @@ export function planReconnectRecovery(params: {
   }
   return { action: "none", root: "", sessionId: "", toast };
 }
+
+/**
+ * Returns a copy of sessions sorted newest-first for sidebar display.
+ * Unsaved live sessions sort first, then descending by updated timestamp,
+ * with deterministic live and sessionId tie-breakers.
+ */
+export function sortSessionsNewestFirst(
+  sessions: readonly SessionSummary[],
+): SessionSummary[] {
+  const rank = (s: SessionSummary): number => {
+    if (s.live && !s.updated) {
+      return Number.POSITIVE_INFINITY;
+    }
+    const parsed = Date.parse(s.updated ?? "");
+    return Number.isNaN(parsed) ? 0 : parsed;
+  };
+  return [...sessions].sort((a, b) => {
+    const ra = rank(a);
+    const rb = rank(b);
+    if (ra !== rb) {
+      return rb - ra;
+    }
+    if (a.live !== b.live) {
+      return a.live ? -1 : 1;
+    }
+    return a.sessionId.localeCompare(b.sessionId);
+  });
+}
+
+export interface ToolDisplayInfo {
+  displayName: string;
+  mcpServer: string;
+  isSubagent: boolean;
+  isShell: boolean;
+}
+
+const TOOL_DISPLAY_NAMES: Readonly<Record<string, string>> = {
+  run_shell_command: "Shell",
+  shell: "Shell",
+  run_shell: "Shell",
+  write_file: "Write file",
+  edit: "Edit file",
+  read_file: "Read file",
+  list_directory: "List directory",
+  grep_search: "Search",
+  grep: "Search",
+  search_file_content: "Search",
+  run_project_checks: "Project checks",
+  google_web_search: "Web search",
+  web_fetch: "Web fetch",
+  ask_user: "Question",
+  continue_agent: "Continue",
+  task: "Research subagent",
+  code_task: "Coding subagent",
+  batch_review: "Review",
+  batch_fix: "Fix",
+  scratchpad: "Scratchpad",
+  session_search: "Search conversation",
+  wait_until: "Wait",
+  find_symbol: "Find symbol",
+  activate_skill: "Activate skill",
+  save_memory: "Save memory",
+};
+
+/**
+ * Maps a wire tool name and call ID to its human-friendly TUI display label,
+ * MCP server badge (if prefixed with mcp_<server>_), and role flags.
+ */
+export function formatToolDisplay(
+  wireName: string,
+  callId = "",
+): ToolDisplayInfo {
+  if (wireName.startsWith("mcp_")) {
+    const rest = wireName.slice("mcp_".length);
+    const sep = rest.indexOf("_");
+    if (sep > 0 && sep + 1 < rest.length) {
+      return {
+        displayName: rest.slice(sep + 1),
+        mcpServer: rest.slice(0, sep),
+        isSubagent: false,
+        isShell: false,
+      };
+    }
+  }
+  const displayName = TOOL_DISPLAY_NAMES[wireName] ?? (wireName || "tool");
+  const isShell =
+    wireName === "run_shell_command" ||
+    wireName === "shell" ||
+    wireName === "run_shell" ||
+    callId.startsWith("bang-");
+  const isSubagent =
+    wireName === "task" ||
+    wireName === "code_task" ||
+    wireName === "batch_review" ||
+    wireName === "batch_fix";
+  return { displayName, mcpServer: "", isSubagent, isShell };
+}
+
+/**
+ * Reports whether text looks like a git-style unified diff (has ---, +++, and @@ lines).
+ */
+export function looksLikeUnifiedDiff(text: string): boolean {
+  if (!text) return false;
+  const lines = text.replace(/\r\n/g, "\n").split("\n");
+  let hasMinus = false;
+  let hasPlus = false;
+  let hasHunk = false;
+  for (const line of lines) {
+    if (line.startsWith("--- ")) hasMinus = true;
+    else if (line.startsWith("+++ ")) hasPlus = true;
+    else if (line.startsWith("@@")) hasHunk = true;
+    if (hasMinus && hasPlus && hasHunk) return true;
+  }
+  return false;
+}
+
+const BRAILLE_FRAMES = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"] as const;
+
+const SPINNER_STOPS: ReadonlyArray<readonly [number, number, number]> = [
+  [0x9b, 0x7e, 0xde],
+  [0x87, 0xaf, 0xff],
+  [0x5f, 0xd7, 0xaf],
+  [0x5f, 0xd7, 0x87],
+  [0xff, 0xd7, 0x5f],
+  [0xff, 0x5f, 0x87],
+];
+
+/**
+ * Returns the current MiniDot Braille spinner glyph cycling every 80ms.
+ */
+export function brailleSpinnerFrame(nowMs: number): string {
+  const idx = Math.floor(Math.max(0, nowMs) / 80) % BRAILLE_FRAMES.length;
+  return BRAILLE_FRAMES[idx] ?? "⠋";
+}
+
+/**
+ * Interpolates the 6-stop TUI spinner gradient over a 4s cycle (or returns
+ * neutral grey under the greyscale theme).
+ */
+export function spinnerColorHex(nowMs: number, greyscale = false): string {
+  if (greyscale) return "#d4d4d4";
+  const periodMs = 4000;
+  const phase = ((Math.max(0, nowMs) % periodMs) / periodMs) * SPINNER_STOPS.length;
+  const i0 = Math.floor(phase) % SPINNER_STOPS.length;
+  const i1 = (i0 + 1) % SPINNER_STOPS.length;
+  const t = phase - Math.floor(phase);
+  const c0 = SPINNER_STOPS[i0] ?? [0x9b, 0x7e, 0xde];
+  const c1 = SPINNER_STOPS[i1] ?? [0x87, 0xaf, 0xff];
+  const r = Math.round(c0[0] + (c1[0] - c0[0]) * t);
+  const g = Math.round(c0[1] + (c1[1] - c0[1]) * t);
+  const b = Math.round(c0[2] + (c1[2] - c0[2]) * t);
+  const toHex = (n: number): string => n.toString(16).padStart(2, "0");
+  return `#${toHex(r)}${toHex(g)}${toHex(b)}`;
+}

@@ -115,3 +115,49 @@ func TestEnvCacheCancelledCaptureDoesNotPoisonCache(t *testing.T) {
 		t.Fatalf("expected fresh capture on uncancelled retry, got %v", env)
 	}
 }
+
+func TestEnvCacheSharesBaseEnvUnlessEnvrcPresent(t *testing.T) {
+	var (
+		calls atomic.Int32
+		dirs  []string
+	)
+	baseDir := t.TempDir()
+	projPlainA := t.TempDir()
+	projPlainB := t.TempDir()
+	projDirenv := t.TempDir()
+	if err := os.WriteFile(filepath.Join(projDirenv, ".envrc"), []byte("export DIRENV_SET=1\n"), 0o600); err != nil {
+		t.Fatalf("write .envrc: %v", err)
+	}
+
+	cache := newSharedEnvCacheWithCapture(baseDir, func(_ context.Context, dir string) ([]string, error) {
+		n := calls.Add(1)
+		dirs = append(dirs, dir)
+		return []string{"CAPTURED_DIR=" + dir, "CALL=" + strconv.Itoa(int(n))}, nil
+	})
+
+	envA, err := cache.Get(context.Background(), projPlainA)
+	if err != nil {
+		t.Fatalf("Get plain A: %v", err)
+	}
+	envB, err := cache.Get(context.Background(), projPlainB)
+	if err != nil {
+		t.Fatalf("Get plain B: %v", err)
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("capture calls after two plain dirs = %d, want 1 (dirs=%v)", calls.Load(), dirs)
+	}
+	if !slices.Contains(envA, "CAPTURED_DIR="+baseDir) || !slices.Contains(envB, "CAPTURED_DIR="+baseDir) {
+		t.Fatalf("plain dirs should share baseDir capture: envA=%v envB=%v", envA, envB)
+	}
+
+	envD, err := cache.Get(context.Background(), projDirenv)
+	if err != nil {
+		t.Fatalf("Get direnv: %v", err)
+	}
+	if calls.Load() != 2 {
+		t.Fatalf("capture calls after .envrc dir = %d, want 2", calls.Load())
+	}
+	if !slices.Contains(envD, "CAPTURED_DIR="+projDirenv) {
+		t.Fatalf(".envrc dir should receive its own capture, got %v", envD)
+	}
+}

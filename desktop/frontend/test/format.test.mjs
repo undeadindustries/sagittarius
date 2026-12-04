@@ -1,14 +1,19 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  brailleSpinnerFrame,
   describeSystemPrompt,
   formatEffortLabel,
   formatMetricsSummary,
   formatProjectLabel,
   formatSessionSubtitle,
+  formatToolDisplay,
   groupPromptPresets,
+  looksLikeUnifiedDiff,
   modelEffortOptions,
   planReconnectRecovery,
+  sortSessionsNewestFirst,
+  spinnerColorHex,
 } from "../src/format.ts";
 
 test("formatProjectLabel collapses user home to ~ and keeps basenames otherwise", () => {
@@ -189,4 +194,80 @@ test("planReconnectRecovery stays silent on hiccups and auto-restores lost activ
       },
     },
   );
+});
+
+test("sortSessionsNewestFirst puts unsaved live chats and newest timestamps first", () => {
+  const input = [
+    { sessionId: "old-aug", updated: "2026-08-24T10:00:00Z", live: false },
+    { sessionId: "oct", updated: "2026-10-14T10:00:00Z", live: false },
+    { sessionId: "dec-live", updated: "2026-12-04T08:00:00Z", live: true },
+    { sessionId: "unsaved-live", live: true },
+    { sessionId: "tie-b", updated: "2026-12-04T08:00:00Z", live: false },
+    { sessionId: "tie-a", updated: "2026-12-04T08:00:00Z", live: false },
+  ];
+  const sorted = sortSessionsNewestFirst(input);
+  assert.deepEqual(
+    sorted.map((s) => s.sessionId),
+    ["unsaved-live", "dec-live", "tie-a", "tie-b", "oct", "old-aug"],
+  );
+  // Input array must remain untouched.
+  assert.equal(input[0]?.sessionId, "old-aug");
+});
+
+test("formatToolDisplay maps built-ins, MCP servers, shell, and subagents", () => {
+  assert.deepEqual(formatToolDisplay("write_file"), {
+    displayName: "Write file",
+    mcpServer: "",
+    isSubagent: false,
+    isShell: false,
+  });
+  assert.deepEqual(formatToolDisplay("edit"), {
+    displayName: "Edit file",
+    mcpServer: "",
+    isSubagent: false,
+    isShell: false,
+  });
+  assert.deepEqual(formatToolDisplay("run_shell_command"), {
+    displayName: "Shell",
+    mcpServer: "",
+    isSubagent: false,
+    isShell: true,
+  });
+  assert.deepEqual(formatToolDisplay("batch_review"), {
+    displayName: "Review",
+    mcpServer: "",
+    isSubagent: true,
+    isShell: false,
+  });
+  assert.deepEqual(formatToolDisplay("batch_fix"), {
+    displayName: "Fix",
+    mcpServer: "",
+    isSubagent: true,
+    isShell: false,
+  });
+  assert.deepEqual(formatToolDisplay("mcp_gam_users_list"), {
+    displayName: "users_list",
+    mcpServer: "gam",
+    isSubagent: false,
+    isShell: false,
+  });
+  assert.equal(formatToolDisplay("custom_op", "bang-1").isShell, true);
+});
+
+test("looksLikeUnifiedDiff detects git unified diffs cleanly", () => {
+  assert.equal(
+    looksLikeUnifiedDiff("--- a/main.go\n+++ b/main.go\n@@ -1 +1 @@\n-a\n+b"),
+    true,
+  );
+  assert.equal(looksLikeUnifiedDiff("Saved file main.go\nAll good."), false);
+  assert.equal(looksLikeUnifiedDiff(""), false);
+});
+
+test("brailleSpinnerFrame and spinnerColorHex cycle cleanly", () => {
+  assert.equal(brailleSpinnerFrame(0), "⠋");
+  assert.equal(brailleSpinnerFrame(80), "⠙");
+  assert.equal(brailleSpinnerFrame(800), "⠋");
+  assert.match(spinnerColorHex(0, false), /^#[0-9a-f]{6}$/);
+  assert.match(spinnerColorHex(1500, false), /^#[0-9a-f]{6}$/);
+  assert.equal(spinnerColorHex(1500, true), "#d4d4d4");
 });

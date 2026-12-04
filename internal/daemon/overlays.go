@@ -85,6 +85,17 @@ func (ms *managedSession) statusSnapshot() protocol.StatusSnapshot {
 		Model:           modelName,
 		ReasoningEffort: cs.ReasoningEffort,
 		SystemPromptID:  promptID,
+		ShowThinking:    cs.ShowThinking,
+		SkillCount:      cs.SkillCount,
+		SkillsDisabled:  cs.SkillsDisabled,
+		ReadOnly:        cs.ReadOnlyPosture,
+		TitleNotice:     strings.ReplaceAll(cs.TitleAnnouncementText, "Ctrl+E rename", "/chat rename"),
+	}
+	if cs.GoalActive {
+		snap.GoalStatus = cs.GoalStatusText
+	}
+	if cs.GrillActive {
+		snap.GrillStatus = cs.GrillStatusText
 	}
 
 	stats := ms.app.SessionMetrics()
@@ -142,6 +153,9 @@ func (ms *managedSession) emitCurrentStatus() protocol.StatusSnapshot {
 // make the queued rebuildForSettings skip and leave the runner on stale
 // settings. The cost is at most one redundant rebuild after a dialog write.
 func (ms *managedSession) withIdleOp(fn func() error) error {
+	if err := ms.waitWarmup(ms.ctx); err != nil {
+		return err
+	}
 	ms.opMu.Lock()
 	defer ms.opMu.Unlock()
 
@@ -809,13 +823,16 @@ func (s *Server) handleModesSet(ctx context.Context, raw json.RawMessage) (any, 
 	return protocol.OKResult{OK: true, Info: info}, nil
 }
 
-func (s *Server) handleMCPList(_ context.Context, raw json.RawMessage) (any, error) {
+func (s *Server) handleMCPList(ctx context.Context, raw json.RawMessage) (any, error) {
 	var in protocol.SessionIDParams
 	if err := json.Unmarshal(raw, &in); err != nil {
 		return nil, &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: err.Error()}
 	}
 	ms, err := s.lookupSession(in.SessionID)
 	if err != nil {
+		return nil, err
+	}
+	if err := ms.waitWarmup(ctx); err != nil {
 		return nil, err
 	}
 	ms.opMu.Lock()
@@ -959,6 +976,9 @@ func (s *Server) handleToolsList(ctx context.Context, raw json.RawMessage) (any,
 	}
 	ms, err := s.lookupSession(in.SessionID)
 	if err != nil {
+		return nil, err
+	}
+	if err := ms.waitWarmup(ctx); err != nil {
 		return nil, err
 	}
 	// BuiltinTools reads catalog flags that settings rebuilds mutate, so it runs

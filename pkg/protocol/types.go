@@ -157,6 +157,13 @@ type StatusSnapshot struct {
 	Model           string                  `json:"model,omitempty"`
 	ReasoningEffort string                  `json:"reasoningEffort,omitempty"`
 	SystemPromptID  string                  `json:"systemPromptId,omitempty"`
+	ShowThinking    bool                    `json:"showThinking,omitempty"`
+	SkillCount      int                     `json:"skillCount,omitempty"`
+	SkillsDisabled  bool                    `json:"skillsDisabled,omitempty"`
+	ReadOnly        bool                    `json:"readOnly,omitempty"`
+	GoalStatus      string                  `json:"goalStatus,omitempty"`
+	GrillStatus     string                  `json:"grillStatus,omitempty"`
+	TitleNotice     string                  `json:"titleNotice,omitempty"`
 	Metrics         *SessionMetricsSnapshot `json:"metrics,omitempty"`
 }
 

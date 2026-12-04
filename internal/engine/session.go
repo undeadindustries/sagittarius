@@ -69,6 +69,10 @@ type Options struct {
 	// OnClose is invoked once at the end of Session.Close() (and on partial
 	// startup failure) so callers can release refcounted project resources.
 	OnClose func()
+	// DeferWarmup skips blocking on external MCP discovery and SessionStart
+	// hooks inside OpenSession, returning a Session.Warmup hook that daemon
+	// hosts run in the background before the first turn or MCP/tool query.
+	DeferWarmup bool
 }
 
 // Session bundles a constructed Runner, Runtime, and settings Documents for one
@@ -80,6 +84,10 @@ type Session struct {
 	SessionID      string
 	BaseProviderID string
 	Root           string
+	// Warmup finishes deferred MCP discovery and SessionStart hooks when
+	// OpenSession was called with DeferWarmup. Idempotent and safe to omit
+	// when DeferWarmup is false.
+	Warmup func(ctx context.Context)
 
 	docsRelease func()
 	onClose     func()
@@ -275,6 +283,7 @@ func OpenSession(ctx context.Context, opts Options) (*Session, error) {
 		ScriptToolEnabled:        config.ScriptToolEnabled(settings, nil),
 		ScratchpadEnabled:        config.ScratchpadEnabled(settings, nil),
 		SkillsEnabled:            &skillsEnabled,
+		DeferMCP:                 opts.DeferWarmup,
 	})
 	if err != nil {
 		releaseDocs()
@@ -455,9 +464,27 @@ func OpenSession(ctx context.Context, opts Options) (*Session, error) {
 	if opts.Resume != "" {
 		startSource = "resume"
 	}
-	_, _ = runner.FireHookEvent(ctx, hooks.EventSessionStart, startSource, func(inp *hooks.HookInput) {
-		inp.SessionStartSource = startSource
-	}, nil)
+
+	var warmupFn func(context.Context)
+	if opts.DeferWarmup {
+		var warmupOnce sync.Once
+		warmupFn = func(wctx context.Context) {
+			warmupOnce.Do(func() {
+				if reg, wErr := runtime.WarmMCP(wctx); wErr == nil && reg != nil && wctx.Err() == nil {
+					runner.SetRegistry(reg)
+				}
+				if wctx.Err() == nil {
+					_, _ = runner.FireHookEvent(wctx, hooks.EventSessionStart, startSource, func(inp *hooks.HookInput) {
+						inp.SessionStartSource = startSource
+					}, nil)
+				}
+			})
+		}
+	} else {
+		_, _ = runner.FireHookEvent(ctx, hooks.EventSessionStart, startSource, func(inp *hooks.HookInput) {
+			inp.SessionStartSource = startSource
+		}, nil)
+	}
 
 	return &Session{
 		Runner:         runner,
@@ -466,6 +493,7 @@ func OpenSession(ctx context.Context, opts Options) (*Session, error) {
 		SessionID:      sessID,
 		BaseProviderID: baseProviderID,
 		Root:           runner.WorkDir(),
+		Warmup:         warmupFn,
 		docsRelease:    docsRelease,
 		onClose:        opts.OnClose,
 	}, nil

@@ -52,6 +52,7 @@ type managedSession struct {
 	beforeTurnHook func(sessionID string)
 	onSessionDead  func(sessionID string)
 	onTurnEnd      func()
+	warmupDone     chan struct{}
 
 	// opMu serializes App-level mutations (RebuildRunner, InvokeOperation) and
 	// turn starts per session so a rebuild never swaps the runner under a turn
@@ -124,7 +125,60 @@ func newManagedSession(p sessionParams) *managedSession {
 		ms.builtProjectVer = p.eng.Docs.ProjectVersion()
 	}
 	ms.lastActive.Store(time.Now().UnixNano())
+	ms.warmupDone = make(chan struct{})
+	if p.eng == nil || p.eng.Warmup == nil {
+		close(ms.warmupDone)
+	} else {
+		warmupFn := p.eng.Warmup
+		go func() {
+			defer close(ms.warmupDone)
+			warmupFn(ms.ctx)
+			if ms.ctx.Err() != nil {
+				return
+			}
+			ms.mu.Lock()
+			closed := ms.closed
+			ms.mu.Unlock()
+			if !closed {
+				ms.emitCurrentStatus()
+			}
+		}()
+	}
 	return ms
+}
+
+// waitWarmup blocks until deferred MCP discovery and SessionStart hooks finish
+// so turns, settings rebuilds, and MCP/tool listings observe a complete runtime.
+// Callers must invoke waitWarmup BEFORE acquiring opMu.
+func (ms *managedSession) waitWarmup(ctx context.Context) error {
+	if ms == nil || ms.warmupDone == nil {
+		return nil
+	}
+	var msDone <-chan struct{}
+	if ms.ctx != nil {
+		msDone = ms.ctx.Done()
+	}
+	var reqDone <-chan struct{}
+	if ctx != nil {
+		reqDone = ctx.Done()
+	}
+	select {
+	case <-ms.warmupDone:
+		return nil
+	case <-msDone:
+		return &jsonrpc.RPCError{Code: protocol.ErrCodeUnknownSession, Message: "session is closed"}
+	case <-reqDone:
+		return ctx.Err()
+	}
+}
+
+func (ms *managedSession) liveTitle() string {
+	if ms.eng != nil && ms.eng.Runner != nil {
+		if s := strings.TrimSpace(ms.eng.Runner.SessionSummary()); s != "" {
+			return s
+		}
+	}
+	return "New chat"
 }
 
 func (ms *managedSession) Handle() protocol.SessionHandle {
@@ -284,9 +338,12 @@ func (ms *managedSession) emit(ev protocol.Event) protocol.Event {
 	return sequenced
 }
 
-func (ms *managedSession) StartPrompt(blocks []protocol.ContentBlock) (string, error) {
+func (ms *managedSession) StartPrompt(ctx context.Context, blocks []protocol.ContentBlock) (string, error) {
 	prompt, err := decodePromptBlocks(blocks)
 	if err != nil {
+		return "", err
+	}
+	if err := ms.waitWarmup(ctx); err != nil {
 		return "", err
 	}
 
@@ -673,6 +730,9 @@ var rebuildForce = rebuildTarget{}
 // defers it to the end of the active turn instead of swapping the runner
 // mid-turn.
 func (ms *managedSession) rebuildForSettings(ctx context.Context, target rebuildTarget) {
+	if err := ms.waitWarmup(ctx); err != nil {
+		return
+	}
 	ms.opMu.Lock()
 	defer ms.opMu.Unlock()
 
@@ -708,6 +768,9 @@ func (ms *managedSession) rebuildForSettings(ctx context.Context, target rebuild
 }
 
 func (ms *managedSession) InvokeOperation(ctx context.Context, path []string, args string) (protocol.OpsInvokeResult, error) {
+	if err := ms.waitWarmup(ctx); err != nil {
+		return protocol.OpsInvokeResult{}, err
+	}
 	ms.opMu.Lock()
 	defer ms.opMu.Unlock()
 	res := ms.app.InvokeOperation(ctx, path, args)
@@ -804,7 +867,12 @@ func (ms *managedSession) Close(reason string) error {
 		drained.Go(func() { sub.Drain(subscriberDrainTimeout) })
 	}
 	drained.Wait()
-	ms.cancel()
+	if ms.cancel != nil {
+		ms.cancel()
+	}
+	if ms.warmupDone != nil {
+		<-ms.warmupDone
+	}
 	return ms.eng.Close()
 }
 

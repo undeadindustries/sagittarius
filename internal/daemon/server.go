@@ -332,6 +332,14 @@ func (s *Server) PrewarmRegisteredProjects() {
 	}
 	s.spawnBackground(func(ctx context.Context) {
 		roots := recentProjectRootsForPrewarm(maxPrewarmProjects)
+		if s.opts.EnvCaptureFunc == nil {
+			if home, err := os.UserHomeDir(); err == nil && strings.TrimSpace(home) != "" {
+				cleanHome := filepath.Clean(home)
+				if info, sErr := os.Stat(cleanHome); sErr == nil && info.IsDir() && !slices.Contains(roots, cleanHome) {
+					roots = append([]string{cleanHome}, roots...)
+				}
+			}
+		}
 		if len(roots) == 0 {
 			return
 		}
@@ -820,12 +828,18 @@ func (s *Server) handleSessionList(_ context.Context, raw json.RawMessage) (any,
 			continue
 		}
 		slug, _ := storage.ProjectSlug(ms.eng.Root)
+		updated := ""
+		if ts := ms.lastActive.Load(); ts > 0 {
+			updated = time.Unix(0, ts).UTC().Format(time.RFC3339Nano)
+		}
 		out = append(out, protocol.SessionSummary{
 			SessionID: id,
 			Slug:      slug,
 			Root:      ms.eng.Root,
+			Title:     ms.liveTitle(),
 			Model:     ms.eng.Runner.Model(),
 			Live:      true,
+			Updated:   updated,
 		})
 	}
 	return protocol.SessionListResult{Sessions: out}, nil
@@ -1002,6 +1016,7 @@ func (s *Server) openManagedSession(ctx context.Context, p openManagedParams) (*
 		StoreRegistry: s.storeReg,
 		LSPPool:       pool,
 		OnClose:       releasePool,
+		DeferWarmup:   true,
 	})
 	if err != nil {
 		return nil, false, err
@@ -1135,7 +1150,7 @@ func (s *Server) handleSessionSnapshot(_ context.Context, raw json.RawMessage) (
 	return ms.Snapshot(), nil
 }
 
-func (s *Server) handleSessionPrompt(_ context.Context, raw json.RawMessage) (any, error) {
+func (s *Server) handleSessionPrompt(ctx context.Context, raw json.RawMessage) (any, error) {
 	var in protocol.PromptParams
 	if err := json.Unmarshal(raw, &in); err != nil {
 		return nil, &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: err.Error()}
@@ -1144,7 +1159,7 @@ func (s *Server) handleSessionPrompt(_ context.Context, raw json.RawMessage) (an
 	if err != nil {
 		return nil, err
 	}
-	turnID, err := ms.StartPrompt(in.Content)
+	turnID, err := ms.StartPrompt(ctx, in.Content)
 	if err != nil {
 		return nil, err
 	}
