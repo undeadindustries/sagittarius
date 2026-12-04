@@ -35,17 +35,17 @@ LDFLAGS := -ldflags "-X $(MODULE)/internal/version.Version=$(VERSION) \
 BUILD_TAGS := grammar_set_core
 VERSION_STAMP := $(BIN_DIR)/.version-stamp
 
-.PHONY: build test vet lint race clean tools vulncheck e2e e2e-mock e2e-desktop prompt-eval release-snapshot atif-smoke atif-harbor-validate harbor-binary bench-smoke desktop-frontend desktop-build desktop-test desktop-app version-stamp
+.PHONY: build test vet lint race clean tools vulncheck e2e e2e-mock e2e-desktop prompt-eval release-snapshot atif-smoke atif-harbor-validate harbor-binary bench-smoke desktop-frontend desktop-build desktop-test desktop-app FORCE
 
 build: $(BINARY)
 
-version-stamp:
+FORCE:
+
+$(VERSION_STAMP): FORCE
 	@mkdir -p $(BIN_DIR)
 	@want="$(VERSION) $(COMMIT)"; \
 	cur=$$(cat $(VERSION_STAMP) 2>/dev/null || true); \
 	if [ "$$cur" != "$$want" ]; then printf '%s' "$$want" > $(VERSION_STAMP); fi
-
-$(VERSION_STAMP): version-stamp
 
 $(BINARY): go.mod go.sum $(GO_SOURCES) $(VERSION_STAMP)
 	@mkdir -p $(BIN_DIR)
