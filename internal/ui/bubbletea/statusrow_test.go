@@ -51,6 +51,12 @@ func TestContextSummaryOmitsZero(t *testing.T) {
 	if got := contextSummary(0, 1); got != "1 skill" {
 		t.Fatalf("summary = %q", got)
 	}
+	if got := contextSummaryFiles([]string{"/srv/proj/AGENTS.md", "/home/u/.sagittarius/MEMORY.md", "/srv/proj/.sagittarius/MEMORY.md"}, 117); got != "1 AGENTS.md file · 2 memory · 117 skills" {
+		t.Fatalf("mixed summary = %q", got)
+	}
+	if got := contextSummaryFiles([]string{"/home/u/.sagittarius/MEMORY.md"}, 4); got != "1 memory · 4 skills" {
+		t.Fatalf("memory-only summary = %q", got)
+	}
 }
 
 func TestRenderStatusRowShowsHintsAndCountsNotPolicy(t *testing.T) {

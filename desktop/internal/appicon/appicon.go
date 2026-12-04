@@ -30,9 +30,17 @@ const (
 )
 
 var (
-	plateTop    = color.NRGBA{R: 0x5B, G: 0x3F, B: 0xD0, A: 0xFF}
-	plateBottom = color.NRGBA{R: 0x1B, G: 0x14, B: 0x46, A: 0xFF}
-	glyphInk    = color.NRGBA{R: 0xFF, G: 0xFF, B: 0xFF, A: 0xFF}
+	plateTop     = color.NRGBA{R: 0x1C, G: 0x15, B: 0x33, A: 0xFF}
+	plateBottom  = color.NRGBA{R: 0x0B, G: 0x09, B: 0x14, A: 0xFF}
+	ambientGlow  = color.NRGBA{R: 0x6D, G: 0x28, B: 0xD9, A: 0xFF}
+	rimHighlight = color.NRGBA{R: 0xA7, G: 0x8B, B: 0xFA, A: 0xFF}
+
+	// Three-stop TUI brand gradient from arrow tail (lavender-violet) through
+	// crossbar/shaft (soft orchid) to arrowhead (sky-cyan).
+	glyphStopTail = color.NRGBA{R: 0xA7, G: 0x8B, B: 0xFA, A: 0xFF}
+	glyphStopMid  = color.NRGBA{R: 0xF0, G: 0xAB, B: 0xFC, A: 0xFF}
+	glyphStopHead = color.NRGBA{R: 0x67, G: 0xE8, B: 0xF9, A: 0xFF}
+	glyphCoreTint = color.NRGBA{R: 0xFF, G: 0xFF, B: 0xFF, A: 0xFF}
 )
 
 // segment is a capsule stroke in glyph-grid units.
@@ -61,14 +69,45 @@ func Render(size int) (*image.NRGBA, error) {
 			// Sample at the pixel centre, in canvas units.
 			x := (float64(px) + 0.5) * unitsPerPixel
 			y := (float64(py) + 0.5) * unitsPerPixel
-			plateCov := coverage(roundedRectSDF(x-canvasUnits/2, y-canvasUnits/2, half, plateRadius), unitsPerPixel)
+			plateDist := roundedRectSDF(x-canvasUnits/2, y-canvasUnits/2, half, plateRadius)
+			plateCov := coverage(plateDist, unitsPerPixel)
 			if plateCov == 0 {
 				continue
 			}
 			t := (y - plateInset) / (canvasUnits - 2*plateInset)
 			c := lerp(plateTop, plateBottom, clamp01(t))
-			if g := coverage(glyphSDF(x, y), unitsPerPixel); g > 0 {
-				c = lerp(c, glyphInk, g)
+
+			// Soft ambient violet glow behind the upper-right half of the plate.
+			glowDist := math.Hypot(x-548.0, y-476.0)
+			if glowDist < 380.0 {
+				w := 1.0 - glowDist/380.0
+				c = lerp(c, ambientGlow, 0.18*w*w)
+			}
+
+			// Subtle inner bevel highlight around the squircle rim.
+			if plateDist > -12.0 && plateDist <= 0.5 {
+				rim := clamp01(1.0 + plateDist/12.0)
+				c = lerp(c, rimHighlight, 0.16*rim*rim)
+			}
+
+			gx := (x-canvasUnits/2)/glyphScale + glyphCenterX
+			gy := (y-canvasUnits/2)/glyphScale + glyphCenterY
+			arrowCol := glyphGradient(gx, gy)
+			gDist := glyphSDFGrid(gx, gy)
+
+			// Soft outer bloom around the arrow strokes.
+			if gDist > 0 && gDist < 46.0 {
+				b := 1.0 - gDist/46.0
+				c = lerp(c, arrowCol, 0.24*b*b)
+			}
+
+			if g := coverage(gDist, unitsPerPixel); g > 0 {
+				ink := arrowCol
+				if gDist < -8.0 {
+					core := clamp01((-gDist - 8.0) / 18.0)
+					ink = lerp(ink, glyphCoreTint, 0.14*core)
+				}
+				c = lerp(c, ink, g)
 			}
 			c.A = uint8(math.Round(255 * plateCov))
 			img.SetNRGBA(px, py, c)
@@ -100,11 +139,23 @@ func roundedRectSDF(x, y, half, r float64) float64 {
 	return outside + inside - r
 }
 
-// glyphSDF is the signed distance from canvas point (x, y) to the glyph.
-func glyphSDF(x, y float64) float64 {
-	// Canvas -> glyph grid, centring the glyph bounding box on the canvas.
-	gx := (x-canvasUnits/2)/glyphScale + glyphCenterX
-	gy := (y-canvasUnits/2)/glyphScale + glyphCenterY
+// glyphGradient interpolates the 3-stop TUI gradient along the main arrow
+// axis from tail (7, 29) to tip (28, 8).
+func glyphGradient(gx, gy float64) color.NRGBA {
+	const (
+		x0, y0 = 7.0, 29.0
+		dx, dy = 21.0, -21.0
+		lenSq  = dx*dx + dy*dy
+	)
+	u := clamp01(((gx-x0)*dx + (gy-y0)*dy) / lenSq)
+	if u <= 0.5 {
+		return lerp(glyphStopTail, glyphStopMid, u*2.0)
+	}
+	return lerp(glyphStopMid, glyphStopHead, (u-0.5)*2.0)
+}
+
+// glyphSDFGrid is the signed distance in canvas units from glyph-grid point (gx, gy).
+func glyphSDFGrid(gx, gy float64) float64 {
 	best := math.Inf(1)
 	for _, s := range glyph {
 		best = math.Min(best, capsuleSDF(gx, gy, s))

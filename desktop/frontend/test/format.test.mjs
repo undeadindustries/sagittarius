@@ -4,6 +4,7 @@ import {
   brailleSpinnerFrame,
   describeSystemPrompt,
   formatEffortLabel,
+  formatLoadedContextSummary,
   formatMetricsSummary,
   formatProjectLabel,
   formatSessionSubtitle,
@@ -270,4 +271,38 @@ test("brailleSpinnerFrame and spinnerColorHex cycle cleanly", () => {
   assert.match(spinnerColorHex(0, false), /^#[0-9a-f]{6}$/);
   assert.match(spinnerColorHex(1500, false), /^#[0-9a-f]{6}$/);
   assert.equal(spinnerColorHex(1500, true), "#d4d4d4");
+});
+
+test("formatLoadedContextSummary splits AGENTS.md from MEMORY.md and shortens tooltip paths", () => {
+  const mixed = formatLoadedContextSummary(
+    [
+      "/Users/dev/src/yie/AGENTS.md",
+      "/Users/dev/.sagittarius/MEMORY.md",
+      "/Users/dev/src/yie/.sagittarius/MEMORY.md",
+    ],
+    117,
+    false,
+    "/Users/dev/src/yie",
+    "/Users/dev",
+  );
+  assert.equal(mixed.text, "1 AGENTS.md · 2 memory · 117 skills");
+  assert.equal(
+    mixed.title,
+    "./AGENTS.md\n~/.sagittarius/MEMORY.md\n./.sagittarius/MEMORY.md",
+  );
+
+  // When working directly in userHome (~), ~/.sagittarius/MEMORY.md uses ~/.
+  const homeOnly = formatLoadedContextSummary(
+    ["/Users/dev/.sagittarius/MEMORY.md"],
+    4,
+    false,
+    "/Users/dev",
+    "/Users/dev",
+  );
+  assert.equal(homeOnly.text, "1 memory · 4 skills");
+  assert.equal(homeOnly.title, "~/.sagittarius/MEMORY.md");
+
+  const disabled = formatLoadedContextSummary([], 12, true, "/Users/dev", "/Users/dev");
+  assert.equal(disabled.text, "skills: off");
+  assert.equal(disabled.title, "");
 });

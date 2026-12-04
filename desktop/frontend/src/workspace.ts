@@ -4,6 +4,7 @@ import {
   configuredModelEffort,
   describeSystemPrompt,
   formatEffortLabel,
+  formatLoadedContextSummary,
   formatMetricsSummary,
   formatProjectLabel,
   formatSessionSubtitle,
@@ -1955,21 +1956,19 @@ export class WorkspaceController {
       const memFiles = cur.handle.loadedMemoryFiles ?? [];
       const skillCount = cur.handle.status.skillCount ?? 0;
       const skillsDisabled = Boolean(cur.handle.status.skillsDisabled);
-      const ctxParts: string[] = [];
-      if (memFiles.length > 0) {
-        ctxParts.push(`${memFiles.length} AGENTS.md`);
-      }
-      if (skillsDisabled) {
-        ctxParts.push("skills: off");
-      } else if (skillCount > 0) {
-        ctxParts.push(`${skillCount} skill${skillCount === 1 ? "" : "s"}`);
-      }
-      if (ctxParts.length > 0) {
+      const ctxSummary = formatLoadedContextSummary(
+        memFiles,
+        skillCount,
+        skillsDisabled,
+        cur.handle.root,
+        this.userHome,
+      );
+      if (ctxSummary.text) {
         postureBadges.push(
           el("span", {
             className: "sag-posture-badge",
-            text: ctxParts.join(" · "),
-            ...(memFiles.length > 0 ? { title: memFiles.join("\n") } : {}),
+            text: ctxSummary.text,
+            ...(ctxSummary.title ? { title: ctxSummary.title } : {}),
           }),
         );
       }

@@ -7,25 +7,19 @@ import (
 	"image/png"
 	"log/slog"
 	"math"
-	"os"
-	"path/filepath"
-	"strings"
 
 	"github.com/undeadindustries/sagittarius/desktop/internal/appicon"
 )
 
-// dockIconSize is the PNG edge used when the binary runs outside a bundle.
+// dockIconSize is the PNG edge passed to NSApplication for the live Dock tile.
 const dockIconSize = 512
 
-// dockIcon returns the full-colour application icon for the Dock, or nil when
-// running inside Sagittarius.app, whose Info.plist CFBundleIconFile already
-// supplies it (setting one at runtime would override the bundle's .icns and
-// cost a render on every launch). The menu-bar template icon is monochrome by
-// design and must never be used here.
+// dockIcon renders the full-colour gradient Dock icon at startup. Setting the
+// NSApplication icon explicitly alongside the bundled Sagittarius.icns ensures
+// macOS LaunchServices caches and Dark-Icon auto-bleaching never flatten the
+// gradient arrow to plain white while the app is running. The menu-bar
+// template icon is monochrome by design and is only used for the system tray.
 func dockIcon() []byte {
-	if exe, err := os.Executable(); err == nil && strings.HasSuffix(filepath.Dir(exe), ".app/Contents/MacOS") {
-		return nil
-	}
 	raw, err := appicon.PNG(dockIconSize)
 	if err != nil {
 		slog.Warn("render dock icon", "err", err)

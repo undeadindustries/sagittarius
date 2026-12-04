@@ -453,3 +453,77 @@ export function spinnerColorHex(nowMs: number, greyscale = false): string {
   const toHex = (n: number): string => n.toString(16).padStart(2, "0");
   return `#${toHex(r)}${toHex(g)}${toHex(b)}`;
 }
+
+/**
+ * Shortens an absolute context/memory file path for compact tooltip display:
+ * paths inside a non-home workspace become "./…", and paths under the user's
+ * home directory become "~/…".
+ */
+export function shortenContextPath(
+  filePath: string,
+  root: string,
+  userHome: string,
+): string {
+  const normFile = filePath.replace(/\\/g, "/");
+  const normRoot = root.replace(/\\/g, "/").replace(/\/+$/, "");
+  const normHome = userHome.replace(/\\/g, "/").replace(/\/+$/, "");
+
+  if (
+    normRoot &&
+    normRoot !== normHome &&
+    normFile.startsWith(`${normRoot}/`)
+  ) {
+    return `./${normFile.slice(normRoot.length + 1)}`;
+  }
+  if (normHome && normFile.startsWith(`${normHome}/`)) {
+    return `~/${normFile.slice(normHome.length + 1)}`;
+  }
+  return filePath;
+}
+
+/**
+ * Formats the posture strip summary for loaded AGENTS.md instruction files,
+ * MEMORY.md fact files, and discovered skills, separating instruction files
+ * from memory files instead of calling all of them "AGENTS.md".
+ */
+export function formatLoadedContextSummary(
+  loadedFiles: readonly string[],
+  skillCount: number,
+  skillsDisabled: boolean,
+  root: string,
+  userHome: string,
+): FormattedMetrics {
+  let agentsCount = 0;
+  let memoryCount = 0;
+  for (const p of loadedFiles) {
+    const norm = p.replace(/\\/g, "/");
+    const base = norm.slice(norm.lastIndexOf("/") + 1);
+    if (base.toUpperCase() === "MEMORY.MD") {
+      memoryCount++;
+    } else if (base) {
+      agentsCount++;
+    }
+  }
+
+  const parts: string[] = [];
+  if (agentsCount > 0) {
+    parts.push(`${agentsCount} AGENTS.md`);
+  }
+  if (memoryCount > 0) {
+    parts.push(`${memoryCount} memory`);
+  }
+  if (skillsDisabled) {
+    parts.push("skills: off");
+  } else if (skillCount > 0) {
+    parts.push(`${skillCount} skill${skillCount === 1 ? "" : "s"}`);
+  }
+
+  const title = loadedFiles
+    .map((p) => shortenContextPath(p, root, userHome))
+    .join("\n");
+
+  return {
+    text: parts.join(" · "),
+    title,
+  };
+}

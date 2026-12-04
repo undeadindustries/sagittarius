@@ -2,6 +2,7 @@ package bubbletea
 
 import (
 	"fmt"
+	"path/filepath"
 	"strings"
 
 	"github.com/charmbracelet/lipgloss"
@@ -65,12 +66,38 @@ func approvalHint(mode string) string {
 }
 
 // contextSummary builds the right side of the status row: counts of loaded
-// AGENTS.md files and available skills, omitting zero counts (mirrors
-// gemini-cli's ContextSummaryDisplay). Returns "" when there is nothing to show.
-func contextSummary(memoryFiles, skillCount int) string {
+// AGENTS.md files and available skills, omitting zero counts.
+func contextSummary(agentsFiles, skillCount int) string {
+	return formatContextSummaryCounts(agentsFiles, 0, skillCount)
+}
+
+// contextSummaryFiles splits loaded system-instruction paths into AGENTS.md
+// standards vs MEMORY.md fact files so MEMORY.md files are not mislabeled as
+// AGENTS.md.
+func contextSummaryFiles(loadedFiles []string, skillCount int) string {
+	agentsCount, memoryCount := countLoadedFileKinds(loadedFiles)
+	return formatContextSummaryCounts(agentsCount, memoryCount, skillCount)
+}
+
+func countLoadedFileKinds(loadedFiles []string) (agentsCount, memoryCount int) {
+	for _, p := range loadedFiles {
+		base := filepath.Base(p)
+		if strings.EqualFold(base, "MEMORY.md") {
+			memoryCount++
+		} else if base != "" && base != "." {
+			agentsCount++
+		}
+	}
+	return agentsCount, memoryCount
+}
+
+func formatContextSummaryCounts(agentsFiles, memoryFiles, skillCount int) string {
 	var parts []string
+	if agentsFiles > 0 {
+		parts = append(parts, fmt.Sprintf("%d AGENTS.md %s", agentsFiles, plural(agentsFiles, "file", "files")))
+	}
 	if memoryFiles > 0 {
-		parts = append(parts, fmt.Sprintf("%d AGENTS.md %s", memoryFiles, plural(memoryFiles, "file", "files")))
+		parts = append(parts, fmt.Sprintf("%d memory", memoryFiles))
 	}
 	if skillCount > 0 {
 		parts = append(parts, fmt.Sprintf("%d %s", skillCount, plural(skillCount, "skill", "skills")))
@@ -216,9 +243,9 @@ func (m *model) statusRowParts() (left, right string) {
 		m.titleAnnouncement = cs.TitleAnnouncementText
 	}
 
-	right = contextSummary(len(m.opts.LoadedMemoryFiles), 0)
+	right = contextSummaryFiles(m.opts.LoadedMemoryFiles, 0)
 	if ok {
-		right = contextSummary(len(m.opts.LoadedMemoryFiles), cs.SkillCount)
+		right = contextSummaryFiles(m.opts.LoadedMemoryFiles, cs.SkillCount)
 		right = prependStatus(right, cs.GoalStatusText)
 		right = prependStatus(right, cs.GrillStatusText)
 		if !m.titleDismissed {

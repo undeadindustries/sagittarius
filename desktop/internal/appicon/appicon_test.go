@@ -25,15 +25,27 @@ func TestRenderPlateGlyphAndTransparentCorners(t *testing.T) {
 		}
 	}
 
-	// At full size the glyph centre line must be white ink on the plate.
+	// At full size the plate is dark obsidian-violet while the arrow transitions
+	// from lavender/orchid through the shaft to cyan at the tip.
 	img, err := Render(1024)
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Upper-left interior of the plate (away from the diagonal arrow) stays dark.
+	plateSample := img.NRGBAAt(240, 240)
+	if plateSample.R > 0x45 || plateSample.G > 0x35 || plateSample.B > 0x65 {
+		t.Fatalf("plate sample = %+v, want dark obsidian-violet background", plateSample)
+	}
 	// Midpoint of the main arrow shaft (7,29)-(28,8) is grid (17.5,18.5),
-	// which maps to the canvas centre.
-	if c := img.NRGBAAt(512, 512); c.R < 0xF0 || c.G < 0xF0 || c.B < 0xF0 {
-		t.Fatalf("glyph centre colour = %+v, want white ink", c)
+	// which maps to the canvas centre (soft orchid stop).
+	mid := img.NRGBAAt(512, 512)
+	if mid.R < 0xD0 || mid.B < 0xD0 || mid.R <= plateSample.R+0x80 {
+		t.Fatalf("glyph centre colour = %+v, want bright orchid gradient stop", mid)
+	}
+	// Arrowhead at grid (28, 8) maps to (512 + 10.5*22, 512 - 10.5*22) = (743, 281) (cyan stop).
+	tip := img.NRGBAAt(743, 281)
+	if tip.G < 0xC0 || tip.B < 0xD0 || tip.B <= tip.R {
+		t.Fatalf("glyph tip colour = %+v, want luminous cyan gradient stop", tip)
 	}
 }
 

@@ -67,9 +67,8 @@ func welcomeText(opts ui.Options, th theme.Theme) string {
 	return strings.Join(sections, "\n\n") + "\n\n"
 }
 
-// renderLoadedMemory reports which AGENTS.md files were loaded into the system
-// instruction (e.g. "Loaded 2 AGENTS.md files: ~/.sagittarius/AGENTS.md,
-// ./AGENTS.md"). It returns "" when none were loaded.
+// renderLoadedMemory reports which AGENTS.md and MEMORY.md files were loaded
+// into the system instruction. It returns "" when none were loaded.
 func renderLoadedMemory(opts ui.Options, th theme.Theme) string {
 	if len(opts.LoadedMemoryFiles) == 0 {
 		return ""
@@ -78,12 +77,17 @@ func renderLoadedMemory(opts ui.Options, th theme.Theme) string {
 	for _, p := range opts.LoadedMemoryFiles {
 		shortened = append(shortened, shortenMemoryPath(p, opts.WorkDir))
 	}
-	noun := "file"
-	if len(shortened) != 1 {
-		noun = "files"
+	agentsCount, memoryCount := countLoadedFileKinds(opts.LoadedMemoryFiles)
+	var summary string
+	switch {
+	case agentsCount > 0 && memoryCount == 0:
+		summary = fmt.Sprintf("%d AGENTS.md %s", agentsCount, plural(agentsCount, "file", "files"))
+	case agentsCount == 0 && memoryCount > 0:
+		summary = fmt.Sprintf("%d memory %s", memoryCount, plural(memoryCount, "file", "files"))
+	default:
+		summary = fmt.Sprintf("%d AGENTS.md + %d memory", agentsCount, memoryCount)
 	}
-	line := fmt.Sprintf("Loaded %d AGENTS.md %s: %s",
-		len(shortened), noun, strings.Join(shortened, ", "))
+	line := fmt.Sprintf("Loaded %s: %s", summary, strings.Join(shortened, ", "))
 	return th.Secondary.Render(line)
 }
 
