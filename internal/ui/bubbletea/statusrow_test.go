@@ -551,3 +551,27 @@ func TestFooterSettingsSkillsOff(t *testing.T) {
 		t.Fatalf("narrow skills-on line at width %d = %q, want mouse: on kept", narrowWidth, narrowOn)
 	}
 }
+
+func TestStatusRowShowsRemoteSSHBadge(t *testing.T) {
+	t.Parallel()
+	appReady := statusApp{cs: ui.ComposerStatus{
+		RemoteHostID:    "dgx",
+		RemoteHostState: "ready",
+		SkillCount:      5,
+	}}
+	m := newModel(ui.Options{ThemeName: "greyscale"}, appReady, NewTerminal(ui.Options{}))
+	_, right := m.statusRowParts()
+	if !strings.Contains(right, "[ssh:dgx]") {
+		t.Fatalf("status row right = %q, want [ssh:dgx]", right)
+	}
+
+	appReconnecting := statusApp{cs: ui.ComposerStatus{
+		RemoteHostID:    "dgx",
+		RemoteHostState: "reconnecting",
+	}}
+	m2 := newModel(ui.Options{ThemeName: "greyscale"}, appReconnecting, NewTerminal(ui.Options{}))
+	_, right2 := m2.statusRowParts()
+	if !strings.Contains(right2, "[ssh:dgx · reconnecting]") {
+		t.Fatalf("status row right = %q, want [ssh:dgx · reconnecting]", right2)
+	}
+}

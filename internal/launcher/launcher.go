@@ -185,6 +185,7 @@ type HandOffRequest struct {
 	DesktopBinary string
 	SocketPath    string
 	WorkDir       string
+	HostID        string
 	Resume        string
 	ModelOverride string
 	Mode          string
@@ -221,6 +222,7 @@ func LaunchDesktop(ctx context.Context, req HandOffRequest) (*protocol.SessionHa
 	if strings.TrimSpace(req.Resume) != "" {
 		handle, err = cli.SessionResume(ctx, protocol.SessionResumeParams{
 			Root:     req.WorkDir,
+			HostID:   req.HostID,
 			Ref:      req.Resume,
 			Mode:     req.Mode,
 			Model:    req.ModelOverride,
@@ -231,6 +233,7 @@ func LaunchDesktop(ctx context.Context, req HandOffRequest) (*protocol.SessionHa
 	} else {
 		handle, err = cli.SessionNew(ctx, protocol.SessionNewParams{
 			Root:     req.WorkDir,
+			HostID:   req.HostID,
 			Mode:     req.Mode,
 			Model:    req.ModelOverride,
 			Approval: req.Approval,

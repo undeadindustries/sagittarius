@@ -171,6 +171,12 @@ type ComposerStatus struct {
 	// shows "skills: off" only then; when skills are on, the status row's skill
 	// count already speaks for them.
 	SkillsDisabled bool
+	// RemoteHostID names the SSH remote host profile when the session's workspace
+	// executes on a remote host (empty for local sessions).
+	RemoteHostID string
+	// RemoteHostState reports the live SSH link state ("ready", "reconnecting",
+	// "down", "connecting") for a remote workspace.
+	RemoteHostState string
 }
 
 // ComposerStatusProvider is an optional capability the TUI uses to render the

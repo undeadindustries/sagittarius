@@ -246,6 +246,7 @@ func (m *model) statusRowParts() (left, right string) {
 	right = contextSummaryFiles(m.opts.LoadedMemoryFiles, 0)
 	if ok {
 		right = contextSummaryFiles(m.opts.LoadedMemoryFiles, cs.SkillCount)
+		right = prependStatus(right, formatRemoteHostBadge(cs.RemoteHostID, cs.RemoteHostState))
 		right = prependStatus(right, cs.GoalStatusText)
 		right = prependStatus(right, cs.GrillStatusText)
 		if !m.titleDismissed {
@@ -274,6 +275,20 @@ func (m *model) statusRowParts() (left, right string) {
 		right = prependStatus(right, "Ask while waiting")
 	}
 	return left, right
+}
+
+// formatRemoteHostBadge formats the SSH remote workspace badge shown in the
+// composer status row (e.g. "[ssh:devbox]" or "[ssh:devbox · reconnecting]").
+func formatRemoteHostBadge(hostID, state string) string {
+	hostID = strings.TrimSpace(hostID)
+	if hostID == "" {
+		return ""
+	}
+	st := strings.TrimSpace(strings.ToLower(state))
+	if st == "" || st == "ready" || st == "idle" {
+		return "[ssh:" + hostID + "]"
+	}
+	return fmt.Sprintf("[ssh:%s · %s]", hostID, st)
 }
 
 // prependStatus joins a status-row segment (goal/grill indicator) ahead of the

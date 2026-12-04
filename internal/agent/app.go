@@ -67,6 +67,9 @@ type AppConfig struct {
 	// RuntimeProviderID is the temporary mode-override provider active at
 	// startup when it differs from BaseProviderID.
 	RuntimeProviderID string
+	// RemoteHostState optionally returns the live SSH connection state for remote
+	// workspaces so the TUI composer status row reflects drops/reconnects.
+	RemoteHostState func() string
 }
 
 // App implements the optional ui.Completer, ui.MentionCompleter, and
@@ -116,7 +119,8 @@ type App struct {
 	switchNotice      string
 	// mentions is the lazily-built "@path" completion index over the runner's
 	// workspace. nil until the first CompleteMention call.
-	mentions *atmention.Index
+	mentions        *atmention.Index
+	remoteHostState func() string
 }
 
 // NewApp wraps runner for interactive use and exposes footer metadata.
@@ -141,6 +145,7 @@ func NewApp(cfg AppConfig) *App {
 		baseProviderID:    config.NormalizeProviderID(cfg.BaseProviderID),
 		runtimeProviderID: config.NormalizeProviderID(cfg.RuntimeProviderID),
 		providerDisplay:   cfg.ProviderLabel,
+		remoteHostState:   cfg.RemoteHostState,
 		status: ui.StatusBar{
 			Left:  workspaceLeft(cfg.Runner),
 			Right: providerModelLabel(cfg.ProviderLabel, cfg.Model),
@@ -285,6 +290,14 @@ func (a *App) ComposerStatus() ui.ComposerStatus {
 		cs.ShowThinking = config.ResolveShowThinking(s, providerID, model)
 		cs.EscapeAtOnPaste = s.UI().EscapeAtOnPaste
 		cs.ReasoningEffort = a.liveReasoningEffort(s)
+	}
+	if a.docs != nil && a.docs.HostID() != "" {
+		cs.RemoteHostID = a.docs.HostID()
+		if a.remoteHostState != nil {
+			cs.RemoteHostState = a.remoteHostState()
+		} else {
+			cs.RemoteHostState = "ready"
+		}
 	}
 	return cs
 }

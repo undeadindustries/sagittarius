@@ -25,7 +25,15 @@ func runAttach(attachRef string, screenReader, debug bool, opts runnerOptions) i
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer cancel()
 
-	if strings.TrimSpace(opts.root) == "" {
+	attachRoot := opts.root
+	attachHostID := ""
+	if opts.sshTarget != nil {
+		attachRoot = opts.sshTarget.Workspace.Root
+		attachHostID = opts.sshTarget.Workspace.HostID
+		if opts.sshTarget.Ephemeral {
+			ensureEphemeralRemoteSaved(*opts.sshTarget)
+		}
+	} else if strings.TrimSpace(attachRoot) == "" {
 		fmt.Fprintln(os.Stderr, "sagittarius: cannot determine working directory:", opts.rootErr)
 		return 1
 	}
@@ -54,7 +62,8 @@ func runAttach(attachRef string, screenReader, debug bool, opts runnerOptions) i
 	switch {
 	case ref == "" || ref == session.ResumeLatest:
 		handle, err = cli.SessionResume(ctx, protocol.SessionResumeParams{
-			Root:     opts.root,
+			Root:     attachRoot,
+			HostID:   attachHostID,
 			Ref:      session.ResumeLatest,
 			Mode:     modeStr,
 			Model:    opts.modelOverride,
@@ -64,7 +73,8 @@ func runAttach(attachRef string, screenReader, debug bool, opts runnerOptions) i
 		})
 		if err != nil {
 			handle, err = cli.SessionNew(ctx, protocol.SessionNewParams{
-				Root:     opts.root,
+				Root:     attachRoot,
+				HostID:   attachHostID,
 				Mode:     modeStr,
 				Model:    opts.modelOverride,
 				Approval: approvalStr,
@@ -74,7 +84,8 @@ func runAttach(attachRef string, screenReader, debug bool, opts runnerOptions) i
 		}
 	case strings.EqualFold(ref, "new"):
 		handle, err = cli.SessionNew(ctx, protocol.SessionNewParams{
-			Root:     opts.root,
+			Root:     attachRoot,
+			HostID:   attachHostID,
 			Mode:     modeStr,
 			Model:    opts.modelOverride,
 			Approval: approvalStr,
@@ -83,7 +94,8 @@ func runAttach(attachRef string, screenReader, debug bool, opts runnerOptions) i
 		})
 	default:
 		handle, err = cli.SessionResume(ctx, protocol.SessionResumeParams{
-			Root:     opts.root,
+			Root:     attachRoot,
+			HostID:   attachHostID,
 			Ref:      ref,
 			Mode:     modeStr,
 			Model:    opts.modelOverride,
@@ -97,7 +109,11 @@ func runAttach(attachRef string, screenReader, debug bool, opts runnerOptions) i
 		return 1
 	}
 
-	docs, _ := config.LoadDocuments(handle.Root)
+	uiDocsRoot := handle.Root
+	if handle.HostID != "" {
+		uiDocsRoot = ""
+	}
+	docs, _ := config.LoadDocuments(uiDocsRoot)
 	var uiCfg config.UISettings
 	if docs != nil && docs.Merged() != nil {
 		uiCfg = docs.Merged().UI()

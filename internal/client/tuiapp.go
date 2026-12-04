@@ -47,6 +47,7 @@ type AttachedApp struct {
 	openOuts    map[chan ui.StreamEvent]struct{}
 	cachedOps   []protocol.OperationDescriptor
 	statusCache ui.StatusBar
+	statusSnap  protocol.StatusSnapshot
 	// prompts maps an open interaction ID to the channel that releases its
 	// reply goroutine when the daemon reports it resolved (by any client or a
 	// timeout) before this TUI answers. Nil after Close.
@@ -94,6 +95,7 @@ func AttachSession(ctx context.Context, c *pkgclient.Client, sessionID, clientID
 			Right:  snap.Session.Status.Right,
 			Detail: snap.Session.Status.Detail,
 		},
+		statusSnap:  snap.Session.Status,
 		cachedOps:   opsRes.Operations,
 		deliverWake: make(chan struct{}, 1),
 		deliverStop: make(chan struct{}),
@@ -462,6 +464,10 @@ func (a *AttachedApp) onEvent(ev protocol.Event) {
 			Right:  ev.Status.Right,
 			Detail: ev.Status.Detail,
 		}
+		a.statusSnap = *ev.Status
+	} else if ev.Type == protocol.EventRemoteState && ev.HostID != "" {
+		a.statusSnap.HostID = ev.HostID
+		a.statusSnap.HostState = ev.HostState
 	}
 	terminal := ev.Type == protocol.EventTurnDone || ev.Type == protocol.EventSessionClosed
 	if terminal {
@@ -524,6 +530,7 @@ func (a *AttachedApp) resync() {
 	if snap.LatestSeq > a.latestSeq {
 		a.latestSeq = snap.LatestSeq
 	}
+	a.statusSnap = snap.Session.Status
 	out := a.turnOut
 	tUI := a.targetUI
 	turnEnded := out != nil && a.activeTurn != "" && snap.ActiveTurn != a.activeTurn
@@ -800,5 +807,26 @@ func resolvedPromptNote(kind, decision, by string) string {
 		return fmt.Sprintf("Tool call approved for this session by %s.", by)
 	default:
 		return fmt.Sprintf("Tool call denied by %s.", by)
+	}
+}
+
+// ComposerStatus implements ui.ComposerStatusProvider for attached TUI sessions.
+func (a *AttachedApp) ComposerStatus() ui.ComposerStatus {
+	a.mu.Lock()
+	st := a.statusSnap
+	a.mu.Unlock()
+	return ui.ComposerStatus{
+		SkillCount:            st.SkillCount,
+		SkillsDisabled:        st.SkillsDisabled,
+		ShowThinking:          st.ShowThinking,
+		ReasoningEffort:       st.ReasoningEffort,
+		ReadOnlyPosture:       st.ReadOnly,
+		GoalActive:            st.GoalStatus != "",
+		GoalStatusText:        st.GoalStatus,
+		GrillActive:           st.GrillStatus != "",
+		GrillStatusText:       st.GrillStatus,
+		TitleAnnouncementText: st.TitleNotice,
+		RemoteHostID:          st.HostID,
+		RemoteHostState:       st.HostState,
 	}
 }

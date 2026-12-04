@@ -25,6 +25,7 @@ import (
 	"github.com/undeadindustries/sagittarius/internal/launcher"
 	"github.com/undeadindustries/sagittarius/internal/modes"
 	"github.com/undeadindustries/sagittarius/internal/provider"
+	"github.com/undeadindustries/sagittarius/internal/remote"
 	"github.com/undeadindustries/sagittarius/internal/selfupdate"
 	"github.com/undeadindustries/sagittarius/internal/session"
 	"github.com/undeadindustries/sagittarius/internal/slash"
@@ -59,6 +60,9 @@ func run(args []string) int {
 	}
 	if len(args) > 0 && args[0] == "proxy" {
 		return runProxyCommand(args[1:])
+	}
+	if len(args) > 0 && args[0] == "remote" {
+		return runRemoteCommand(args[1:])
 	}
 	if len(args) > 0 && args[0] == "version" {
 		return runVersionCommand(args[1:])
@@ -99,6 +103,8 @@ func run(args []string) int {
 	resumeFlag := fs.String("resume", "", "resume a session by id, index, or 'latest' (omit value for latest)")
 	resumeShort := fs.String("r", "", "shorthand for --resume")
 	attachFlag := fs.String("attach", "", "attach TUI to the per-user daemon session by id or 'latest' (omit value for latest)")
+	sshFlag := fs.String("ssh", "", "open a remote workspace over SSH: <profile-or-host>[:/abs/path]")
+	proxyBinaryFlag := fs.String("proxy-binary", "", "local cross-compiled sagittarius binary to upload when provisioning a remote host")
 	tuiFlag := fs.Bool("tui", false, "force interactive terminal UI mode (override GUI auto-launch)")
 	guiFlag := fs.Bool("gui", false, "open session in the Sagittarius desktop GUI")
 	listSessions := fs.Bool("list-sessions", false, "list available sessions for the current project and exit")
@@ -147,6 +153,18 @@ func run(args []string) int {
 	// helper and engine.OpenSession receives the explicit path.
 	workDir, cwdErr := os.Getwd()
 
+	var sshTarget *remote.ResolvedTarget
+	sessionWorkspaceKey := workDir
+	if strings.TrimSpace(*sshFlag) != "" {
+		resolved, err := resolveCLISSHTarget(*sshFlag, *proxyBinaryFlag)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "sagittarius:", err)
+			return 2
+		}
+		sshTarget = &resolved
+		sessionWorkspaceKey = resolved.Workspace.Key()
+	}
+
 	// Worktree flag: stub — check experimental gate but don't execute.
 	worktree := strings.TrimSpace(*worktreeFlag)
 	if worktree == "" {
@@ -158,22 +176,22 @@ func run(args []string) int {
 
 	// --list-sessions: print and exit.
 	if *listSessions {
-		return runListSessions(workDir, cwdErr)
+		return runListSessions(sessionWorkspaceKey, cwdErr)
 	}
 
 	// --delete-session: delete and exit.
 	if *deleteSession != "" {
-		return runDeleteSession(workDir, cwdErr, *deleteSession)
+		return runDeleteSession(sessionWorkspaceKey, cwdErr, *deleteSession)
 	}
 
 	// --export-atif: export session trajectory and exit.
 	if *exportAtifFlag != "" {
-		return runExportATIF(workDir, cwdErr, *exportAtifFlag, *atifOutFlag, !*noRedactFlag)
+		return runExportATIF(sessionWorkspaceKey, cwdErr, *exportAtifFlag, *atifOutFlag, !*noRedactFlag)
 	}
 
 	// --analyze-trajectory: analyze ATIF trajectory and exit.
 	if *analyzeTrajectoryFlag != "" {
-		return runAnalyzeTrajectory(workDir, cwdErr, *analyzeTrajectoryFlag, *compareFlag, outputFormat(strings.ToLower(strings.TrimSpace(*outputFmt))))
+		return runAnalyzeTrajectory(sessionWorkspaceKey, cwdErr, *analyzeTrajectoryFlag, *compareFlag, outputFormat(strings.ToLower(strings.TrimSpace(*outputFmt))))
 	}
 
 	query := strings.TrimSpace(*prompt)
@@ -251,6 +269,8 @@ func run(args []string) int {
 	opts := runnerOptions{
 		root:           workDir,
 		rootErr:        cwdErr,
+		sshTarget:      sshTarget,
+		proxyBinary:    strings.TrimSpace(*proxyBinaryFlag),
 		modelOverride:  modelOverride,
 		resume:         resume,
 		approvalMode:   approvalMode,
@@ -358,7 +378,15 @@ func run(args []string) int {
 	}
 
 	if surface == launcher.SurfaceGUI && (forceGUI || shouldRunInteractive(fs)) {
-		if strings.TrimSpace(workDir) == "" {
+		guiWorkDir := workDir
+		guiHostID := ""
+		if sshTarget != nil {
+			guiWorkDir = sshTarget.Workspace.Root
+			guiHostID = sshTarget.Workspace.HostID
+			if sshTarget.Ephemeral {
+				ensureEphemeralRemoteSaved(*sshTarget)
+			}
+		} else if strings.TrimSpace(guiWorkDir) == "" {
 			fmt.Fprintln(os.Stderr, "sagittarius: cannot determine working directory:", cwdErr)
 			return 1
 		}
@@ -370,7 +398,8 @@ func run(args []string) int {
 		defer cancel()
 		if _, err := launcher.LaunchDesktop(ctx, launcher.HandOffRequest{
 			DesktopBinary: probe.DesktopBinary,
-			WorkDir:       workDir,
+			WorkDir:       guiWorkDir,
+			HostID:        guiHostID,
 			Resume:        resume,
 			ModelOverride: modelOverride,
 			Mode:          modeStr,
@@ -661,7 +690,7 @@ func runHeadless(prompt string, opts runnerOptions, fmt_ outputFormat) int {
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer cancel()
 
-	sess, err := openCLISession(ctx, opts)
+	sess, err := openCLISessionWithState(ctx, &opts)
 	if err != nil {
 		writeStartupError(err)
 		return 1
@@ -702,7 +731,7 @@ func runHeadless(prompt string, opts runnerOptions, fmt_ outputFormat) int {
 	}
 
 	if opts.atifOut != "" {
-		if err := exportSessionATIF(sess.Root, sess.SessionID, opts.atifOut, !opts.noRedact); err != nil {
+		if err := exportSessionATIF(sess.Workspace.Key(), sess.SessionID, opts.atifOut, !opts.noRedact); err != nil {
 			fmt.Fprintf(os.Stderr, "sagittarius: failed to export ATIF trajectory: %v\n", err)
 		}
 	}
@@ -721,7 +750,7 @@ func runSlash(command string, opts runnerOptions) int {
 		command = "/" + command
 	}
 
-	sess, err := openCLISession(ctx, opts)
+	sess, err := openCLISessionWithState(ctx, &opts)
 	if err != nil {
 		writeStartupError(err)
 		return 1
@@ -939,7 +968,7 @@ func runInteractive(screenReader bool, debug bool, opts runnerOptions) int {
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer cancel()
 
-	sess, err := openCLISession(ctx, opts)
+	sess, err := openCLISessionWithState(ctx, &opts)
 	if err != nil {
 		writeStartupError(err)
 		return 1
@@ -983,6 +1012,7 @@ func runInteractive(screenReader bool, debug bool, opts runnerOptions) int {
 		BaseProviderID:    baseProviderID,
 		RuntimeProviderID: runtimeProviderID,
 		ScreenReader:      screenReader,
+		RemoteHostState:   opts.remoteStateFn,
 	})
 
 	var notice string
@@ -995,7 +1025,7 @@ func runInteractive(screenReader bool, debug bool, opts runnerOptions) int {
 	// Resume-after-unclean-exit banner: only on a fresh interactive launch (not
 	// --resume, which already restored a conversation, and not onboarding).
 	if notice == "" && opts.resume == "" && !needsOnboarding {
-		notice = computeResumeOffer(sess.Root, sessID)
+		notice = computeResumeOffer(sess.Workspace.Key(), sessID)
 	}
 
 	// Contextual startup hints: a rename nudge only when the (resumed) session
@@ -1109,7 +1139,7 @@ func runGoogleChatOnly(debug bool, opts runnerOptions) int {
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer cancel()
 
-	sess, err := openCLISession(ctx, opts)
+	sess, err := openCLISessionWithState(ctx, &opts)
 	if err != nil {
 		writeStartupError(err)
 		return 1
@@ -1170,6 +1200,9 @@ func runGoogleChatOnly(debug bool, opts runnerOptions) int {
 type runnerOptions struct {
 	root           string
 	rootErr        error
+	sshTarget      *remote.ResolvedTarget
+	proxyBinary    string
+	remoteStateFn  func() string
 	modelOverride  string
 	interactive    bool
 	resume         string
@@ -1184,6 +1217,38 @@ type runnerOptions struct {
 }
 
 func openCLISession(ctx context.Context, opts runnerOptions) (*engine.Session, error) {
+	return openCLISessionWithState(ctx, &opts)
+}
+
+func openCLISessionWithState(ctx context.Context, opts *runnerOptions) (*engine.Session, error) {
+	if opts.sshTarget != nil {
+		lease, cleanup, err := openRemoteHostLease(ctx, *opts.sshTarget, opts.proxyBinary, opts.interactive)
+		if err != nil {
+			return nil, err
+		}
+		opts.remoteStateFn = func() string {
+			return string(lease.State().State)
+		}
+		sess, err := engine.OpenSession(ctx, engine.Options{
+			Root:          opts.sshTarget.Workspace.Root,
+			Workspace:     opts.sshTarget.Workspace,
+			SessionID:     persistentSessionID(),
+			Interactive:   opts.interactive,
+			ModelOverride: opts.modelOverride,
+			Resume:        opts.resume,
+			ApprovalMode:  opts.approvalMode,
+			ModeOverride:  opts.modeOverride,
+			ReadOnly:      opts.readOnly,
+			LogVerbose:    opts.logVerbose,
+			Host:          lease,
+			OnClose:       cleanup,
+		})
+		if err != nil {
+			cleanup()
+			return nil, err
+		}
+		return sess, nil
+	}
 	if strings.TrimSpace(opts.root) == "" {
 		if opts.rootErr != nil {
 			return nil, fmt.Errorf("resolve working directory: %w", opts.rootErr)

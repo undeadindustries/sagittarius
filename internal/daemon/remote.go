@@ -314,5 +314,12 @@ func (s *Server) handleRemoteProvision(ctx context.Context, raw json.RawMessage)
 	if s.opts.ProvisionFunc != nil {
 		return s.opts.ProvisionFunc(ctx, id, prof)
 	}
-	return nil, &jsonrpc.RPCError{Code: jsonrpc.ErrInternal, Message: "remote provisioner not configured"}
+	return remote.Provision(ctx, remote.ProvisionOptions{
+		Profile:       prof,
+		Confirm:       true,
+		ClientVersion: version.String(),
+		BatchMode:     true,
+		SSHBinary:     s.opts.SSHBinary,
+		BaseEnv:       s.opts.SSHBaseEnv,
+	})
 }
