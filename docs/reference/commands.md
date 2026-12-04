@@ -1017,6 +1017,10 @@ exercise it. See [agent-testing.md](../agent-testing.md) for end-to-end recipes.
 | `--google-chat-only` | Run headless Google Chat bridge without a terminal (for systemd or screen daemons). Refuses `--yolo`. |
 | `--slash <command>` | Run a single slash command headlessly (e.g. `--slash "/mode show"`, `--slash "/diff"`, `--slash "/undo"`) and exit. Mutually exclusive with `-p`. Commands that open an interactive dialog (bare `/providers`, `/models`) print a message and exit 2. |
 | `--screen <fullscreen\|inline\|auto>` | Terminal layout for this run. `fullscreen` is the default. `auto` is full screen locally, and inline scrollback over SSH unless the terminal is known to allow OSC 52. Overrides `ui.screen` for this process. See [Screen layout](#screen-layout). |
+| `--ssh <host-or-profile>[:/abs/path]` | Open a remote workspace over OpenSSH (`sagittarius proxy` on the target host, or `sagittarius daemon bridge` when `brainRemote` is enabled and consented). Works with interactive TUI, `--gui`, `--attach`, `-p`, and `--slash`. See [remote.md](../remote.md). |
+| `--proxy-binary <path>` | Local cross-compiled `sagittarius` binary to upload when provisioning a remote host during development builds. |
+| `--attach [id\|latest\|new]` | Attach the interactive TUI to a session managed by the per-user daemon (`sagittarius daemon`). |
+| `--tui` / `--gui` | Force the interactive terminal UI (`--tui`) or hand off to the `Sagittarius.app` desktop GUI (`--gui`). |
 | `-d`, `--debug` | Raise `slog`'s level to debug for operational log lines (interactive: `~/.sagittarius/logs/sagittarius.log`; headless: stderr). Independent of `--log-verbose` below. |
 | `--log-verbose` | Write a full, human-readable transcript of every request sent to the model, every response, and every tool result to `~/.sagittarius/logs/chat-verbose-<session>.log`. Works with or without `--debug`, in interactive, headless (`-p`), and `--slash` runs. Intended for attaching to bug reports; rarely needed otherwise. Appends across `--resume` of the same session; a failure to open the file is a non-fatal warning, not a startup error. |
 
@@ -1033,6 +1037,29 @@ The `stream-json` format emits these line types:
 `SAGITTARIUS_SESSION_ID` pins the session id across invocations so a headless
 write and a later `--slash "/diff"` or `--slash "/undo"` share the same snapshot
 history (see [snapshots-and-undo.md](../snapshots-and-undo.md)).
+
+## Subcommands
+
+### `sagittarius remote`
+
+Manage SSH remote host profiles and provision remote `sagittarius` binaries (see [remote.md](../remote.md)):
+
+- `sagittarius remote list [--json]`: List saved profiles in `remoteHosts` and host aliases discovered from `~/.ssh/config`.
+- `sagittarius remote add <id> <ssh-dest> [--port N] [--label NAME] [--default-root /abs/path] [--proxy-path PATH] [--provisioning ask|never] [--brain-remote [--yes]]`: Save or update a global remote host profile.
+- `sagittarius remote remove <id>`: Delete a saved remote host profile.
+- `sagittarius remote test <id-or-ssh> [--json]`: Probe SSH reachability, remote OS/architecture, `$HOME`, and remote `sagittarius` binary version.
+- `sagittarius remote provision <id-or-ssh> [--yes] [--proxy-binary /local/path]`: Install or update `~/.sagittarius/bin/sagittarius` on the remote host with SHA-256 verification.
+
+### `sagittarius daemon`
+
+Control the local per-user Protocol v2 multi-session daemon:
+
+- `sagittarius daemon [run|status|stop|install|uninstall] [--socket <path>] [--when-idle]`
+- `sagittarius daemon bridge [--socket <path>]`: Pipe non-TTY SSH stdio to the user's Unix daemon socket for consented brain-remote sessions without opening a TCP listener.
+
+### `sagittarius proxy`
+
+Internal stdio RPC server invoked on remote hosts by `sagittarius --ssh` (`sagittarius proxy --root /abs/path`). Confines workspace filesystem access with `os.Root` and manages remote PTY/process groups.
 
 ## Deferred commands
 

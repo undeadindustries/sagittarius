@@ -241,7 +241,7 @@ func TestBrainRemote_ConsentEnforcementAndEndToEndDaemonBridge(t *testing.T) {
 	_, _, _, directErr := remote.DialBrainRemote(ctx, remote.BrainDialOptions{
 		HostID: "dgx",
 		Profile: config.RemoteHostProfile{
-			SSH:         "rob@dgx",
+			SSH:         "alice@buildbox",
 			BrainRemote: config.BrainRemoteConfig{Enabled: true},
 		},
 		SSHBinary: sshScript,
@@ -255,7 +255,7 @@ func TestBrainRemote_ConsentEnforcementAndEndToEndDaemonBridge(t *testing.T) {
 	brTrue := true
 	if _, err := cli.RemoteSave(ctx, protocol.RemoteSaveParams{
 		ID:                 "dgx",
-		SSH:                "rob@dgx",
+		SSH:                "alice@buildbox",
 		BrainRemoteEnabled: &brTrue,
 		GrantBrainConsent:  false,
 	}); err != nil {
@@ -277,7 +277,7 @@ func TestBrainRemote_ConsentEnforcementAndEndToEndDaemonBridge(t *testing.T) {
 	// 5. Record explicit per-host consent and open a brain-remote session.
 	if _, err := cli.RemoteSave(ctx, protocol.RemoteSaveParams{
 		ID:                 "dgx",
-		SSH:                "rob@dgx",
+		SSH:                "alice@buildbox",
 		BrainRemoteEnabled: &brTrue,
 		GrantBrainConsent:  true,
 	}); err != nil {

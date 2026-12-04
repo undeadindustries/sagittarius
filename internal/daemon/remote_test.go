@@ -493,13 +493,13 @@ func TestDaemonRemoteSession_TurnDiffUndoAD174AndPlacements(t *testing.T) {
 	// 1. Save remote host profile, list it, test it, create & browse remote project.
 	saved, err := cli.RemoteSave(ctx, protocol.RemoteSaveParams{
 		ID:    "dgx",
-		SSH:   "rob@dgx-spark",
-		Label: "DGX Spark",
+		SSH:   "alice@buildbox",
+		Label: "Build Host",
 	})
 	if err != nil {
 		t.Fatalf("RemoteSave: %v", err)
 	}
-	if saved.ID != "dgx" || saved.SSH != "rob@dgx-spark" {
+	if saved.ID != "dgx" || saved.SSH != "alice@buildbox" {
 		t.Fatalf("saved = %+v", saved)
 	}
 

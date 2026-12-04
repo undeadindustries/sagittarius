@@ -12,7 +12,7 @@ func TestRemoteSubcommands_AddListRemoveAndSSHTargetResolution(t *testing.T) {
 	t.Setenv("SAGITTARIUS_HOME", home)
 	t.Setenv("SAGITTARIUS_FORCE_FILE_STORAGE", "true")
 
-	if code := run([]string{"remote", "add", "dgx", "rob@dgx-spark", "--port", "2222", "--default-root", "/home/rob/src/app"}); code != 0 {
+	if code := run([]string{"remote", "add", "dgx", "alice@buildbox", "--port", "2222", "--default-root", "/srv/app"}); code != 0 {
 		t.Fatalf("remote add exited with %d", code)
 	}
 	if code := run([]string{"remote", "list", "--json"}); code != 0 {
@@ -23,7 +23,7 @@ func TestRemoteSubcommands_AddListRemoveAndSSHTargetResolution(t *testing.T) {
 	if err != nil {
 		t.Fatalf("resolveCLISSHTarget(dgx): %v", err)
 	}
-	if target.Workspace.HostID != "dgx" || target.Workspace.Root != "/home/rob/src/app" {
+	if target.Workspace.HostID != "dgx" || target.Workspace.Root != "/srv/app" {
 		t.Fatalf("resolved workspace = %+v", target.Workspace)
 	}
 	if target.Profile.Port != 2222 || target.Profile.ProxyPath != "local:/tmp/local-proxy" {

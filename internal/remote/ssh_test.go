@@ -213,7 +213,7 @@ func TestBuildSSHArgs_BlocksOptionInjection(t *testing.T) {
 		t.Fatal("expected option-like destination to be rejected")
 	}
 	argv, err := remote.BuildSSHArgs(remote.SSHDialOptions{
-		Destination:   "rob@dgx",
+		Destination:   "alice@buildbox",
 		Port:          2222,
 		RemoteCommand: "sagittarius proxy --root '/work'",
 		BatchMode:     true,
@@ -223,7 +223,7 @@ func TestBuildSSHArgs_BlocksOptionInjection(t *testing.T) {
 		t.Fatalf("BuildSSHArgs: %v", err)
 	}
 	ddIdx := slices.Index(argv, "--")
-	if ddIdx < 0 || ddIdx+2 >= len(argv) || argv[ddIdx+1] != "rob@dgx" {
+	if ddIdx < 0 || ddIdx+2 >= len(argv) || argv[ddIdx+1] != "alice@buildbox" {
 		t.Fatalf("expected '--' immediately before destination, got %v", argv)
 	}
 }
@@ -248,15 +248,15 @@ Host !bad *.wild
 
 	s := &config.Settings{}
 	_ = s.SetRemoteHost("dgx", config.RemoteHostProfile{
-		SSH:         "rob@10.0.0.5",
-		DefaultRoot: "/home/rob/src/sagittarius",
+		SSH:         "alice@10.0.0.5",
+		DefaultRoot: "/srv/src/sagittarius",
 	})
 
 	resolved, err := remote.ParseSSHTarget("dgx", s)
 	if err != nil {
 		t.Fatalf("ParseSSHTarget(dgx): %v", err)
 	}
-	if resolved.Workspace.Key() != "ssh://dgx/home/rob/src/sagittarius" || resolved.Ephemeral {
+	if resolved.Workspace.Key() != "ssh://dgx/srv/src/sagittarius" || resolved.Ephemeral {
 		t.Fatalf("unexpected resolved profile target: %+v", resolved)
 	}
 
@@ -353,7 +353,7 @@ func TestPool_FakeSSH_RefcountSecretScrubAndAutoReconnect(t *testing.T) {
 		HostID: "devbox",
 		Root:   remoteProj,
 		Profile: config.RemoteHostProfile{
-			SSH:           "rob@devbox",
+			SSH:           "alice@devbox",
 			ControlMaster: &f,
 		},
 		Policy: protocol.HostPolicy{BoundaryEnforced: true},

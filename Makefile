@@ -35,7 +35,7 @@ LDFLAGS := -ldflags "-X $(MODULE)/internal/version.Version=$(VERSION) \
 BUILD_TAGS := grammar_set_core
 VERSION_STAMP := $(BIN_DIR)/.version-stamp
 
-.PHONY: build test vet lint race clean tools vulncheck e2e e2e-mock e2e-desktop prompt-eval release-snapshot atif-smoke atif-harbor-validate harbor-binary bench-smoke desktop-frontend desktop-build desktop-test desktop-app FORCE
+.PHONY: build test vet lint race clean tools vulncheck e2e e2e-mock e2e-ssh e2e-desktop prompt-eval release-snapshot atif-smoke atif-harbor-validate harbor-binary bench-smoke desktop-frontend desktop-build desktop-test desktop-app FORCE
 
 build: $(BINARY)
 
@@ -65,6 +65,11 @@ e2e: $(BINARY)
 # e2e-mock runs the same scenario table against an in-process mock; no keys.
 e2e-mock: $(BINARY)
 	SAGITTARIUS_E2E_MOCK=1 SAGITTARIUS_BIN=$(abspath $(BINARY)) $(GO) test -count=1 ./tests/e2e/...
+
+# e2e-ssh runs the live OpenSSH E2E test against SAGITTARIUS_E2E_SSH (default: localhost).
+SAGITTARIUS_E2E_SSH ?= localhost
+e2e-ssh: $(BINARY)
+	SAGITTARIUS_E2E_SSH=$(SAGITTARIUS_E2E_SSH) SAGITTARIUS_BIN=$(abspath $(BINARY)) $(GO) test -v -count=1 -run 'TestE2E_LiveSSH' ./tests/e2e/...
 
 # e2e-desktop builds Sagittarius.app and runs the desktop E2E tests with the
 # bundle required, so a missing bundle fails instead of skipping (AD-212).
