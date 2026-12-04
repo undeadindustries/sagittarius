@@ -1,0 +1,638 @@
+package remote
+
+import (
+	"context"
+	"errors"
+	"io/fs"
+	"sync"
+	"time"
+
+	"github.com/undeadindustries/sagittarius/internal/config"
+	"github.com/undeadindustries/sagittarius/internal/symbols"
+	"github.com/undeadindustries/sagittarius/internal/toolhost"
+	"github.com/undeadindustries/sagittarius/internal/tools"
+	"github.com/undeadindustries/sagittarius/pkg/protocol"
+)
+
+// ConnState describes the lifecycle state of a pooled remote SSH ToolHost.
+type ConnState string
+
+const (
+	StateIdle         ConnState = "idle"
+	StateConnecting   ConnState = "connecting"
+	StateReady        ConnState = "ready"
+	StateReconnecting ConnState = "reconnecting"
+	StateDown         ConnState = "down"
+)
+
+const (
+	initialReconnectDelay = 200 * time.Millisecond
+	maxReconnectDelay     = 5 * time.Second
+	maxReconnectAttempts  = 5
+)
+
+// StateEvent reports a transition in a remote host entry's connection state.
+type StateEvent struct {
+	HostID        string
+	Root          string
+	State         ConnState
+	LastError     string
+	RemoteOS      string
+	RemoteArch    string
+	RemoteVersion string
+}
+
+// PoolOptions configures a remote ToolHost connection Pool.
+type PoolOptions struct {
+	BatchMode     bool
+	SSHBinary     string
+	ControlDir    string
+	ClientVersion string
+	BaseEnv       []string
+	OnStateChange func(StateEvent)
+}
+
+// AcquireRequest describes a workspace connection requested from Pool.Acquire.
+type AcquireRequest struct {
+	HostID  string
+	Root    string
+	Profile config.RemoteHostProfile
+	Policy  protocol.HostPolicy
+}
+
+// Pool manages refcounted SSH `sagittarius proxy` connections keyed by
+// `(hostID, cleanRoot)` so multiple sessions on the same remote project share
+// one multiplexed JSON-RPC link and automatically reconnect after transient
+// network drops.
+type Pool struct {
+	opts PoolOptions
+
+	mu      sync.Mutex
+	entries map[string]*poolEntry
+	closed  bool
+}
+
+type poolEntry struct {
+	pool    *Pool
+	key     string
+	hostID  string
+	root    string
+	profile config.RemoteHostProfile
+	policy  protocol.HostPolicy
+
+	mu            sync.Mutex
+	cond          *sync.Cond
+	refs          int
+	state         ConnState
+	lastErr       string
+	remoteOS      string
+	remoteArch    string
+	remoteVersion string
+	host          *toolhost.RemoteHost
+	stream        *SSHStream
+	reconnecting  bool
+	closed        bool
+}
+
+// NewPool constructs an empty remote ToolHost connection pool.
+func NewPool(opts PoolOptions) *Pool {
+	return &Pool{
+		opts:    opts,
+		entries: make(map[string]*poolEntry),
+	}
+}
+
+func poolKey(hostID, root string) string {
+	return hostID + "\x00" + CleanRemotePath(root)
+}
+
+// HostSnapshot returns the most recent state for every active or cached host ID.
+func (p *Pool) HostSnapshot() map[string]StateEvent {
+	p.mu.Lock()
+	entries := make([]*poolEntry, 0, len(p.entries))
+	for _, e := range p.entries {
+		entries = append(entries, e)
+	}
+	p.mu.Unlock()
+
+	out := make(map[string]StateEvent, len(entries))
+	for _, e := range entries {
+		ev := e.snapshot()
+		prev, exists := out[ev.HostID]
+		if !exists || ev.State == StateReady || prev.State == StateIdle {
+			out[ev.HostID] = ev
+		}
+	}
+	return out
+}
+
+// Acquire returns a refcounted Lease implementing tools.Host for req. Calling
+// Lease.Release decrements the reference count and closes the SSH link when the
+// last session on `(hostID, root)` closes.
+func (p *Pool) Acquire(ctx context.Context, req AcquireRequest) (*Lease, error) {
+	cleanRoot := CleanRemotePath(req.Root)
+	key := poolKey(req.HostID, cleanRoot)
+
+	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		return nil, errors.New("remote pool is closed")
+	}
+	e, ok := p.entries[key]
+	if !ok {
+		e = &poolEntry{
+			pool:    p,
+			key:     key,
+			hostID:  req.HostID,
+			root:    cleanRoot,
+			profile: req.Profile,
+			policy:  req.Policy,
+			state:   StateIdle,
+		}
+		e.cond = sync.NewCond(&e.mu)
+		p.entries[key] = e
+	}
+	e.mu.Lock()
+	e.refs++
+	e.profile = req.Profile
+	e.policy = req.Policy
+	e.mu.Unlock()
+	p.mu.Unlock()
+
+	if _, err := e.ensureConnected(ctx); err != nil {
+		p.releaseEntry(e)
+		return nil, err
+	}
+
+	return &Lease{entry: e}, nil
+}
+
+// Close tears down all pooled SSH connections immediately.
+func (p *Pool) Close() error {
+	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		return nil
+	}
+	p.closed = true
+	entries := make([]*poolEntry, 0, len(p.entries))
+	for k, e := range p.entries {
+		entries = append(entries, e)
+		delete(p.entries, k)
+	}
+	p.mu.Unlock()
+
+	for _, e := range entries {
+		e.shutdown()
+	}
+	return nil
+}
+
+func (p *Pool) releaseEntry(e *poolEntry) {
+	e.mu.Lock()
+	e.refs--
+	remaining := e.refs
+	e.mu.Unlock()
+	if remaining > 0 {
+		return
+	}
+
+	p.mu.Lock()
+	e.mu.Lock()
+	if e.refs <= 0 && !e.closed {
+		e.closed = true
+		delete(p.entries, e.key)
+		e.mu.Unlock()
+		p.mu.Unlock()
+		e.shutdown()
+		return
+	}
+	e.mu.Unlock()
+	p.mu.Unlock()
+}
+
+func (e *poolEntry) snapshot() StateEvent {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return StateEvent{
+		HostID:        e.hostID,
+		Root:          e.root,
+		State:         e.state,
+		LastError:     e.lastErr,
+		RemoteOS:      e.remoteOS,
+		RemoteArch:    e.remoteArch,
+		RemoteVersion: e.remoteVersion,
+	}
+}
+
+func (e *poolEntry) notifyState() {
+	if e.pool.opts.OnStateChange == nil {
+		return
+	}
+	ev := e.snapshot()
+	e.pool.opts.OnStateChange(ev)
+}
+
+func (e *poolEntry) shutdown() {
+	e.mu.Lock()
+	e.closed = true
+	rh := e.host
+	st := e.stream
+	e.host = nil
+	e.stream = nil
+	e.state = StateIdle
+	e.cond.Broadcast()
+	e.mu.Unlock()
+
+	if rh != nil {
+		_ = rh.Close()
+	}
+	if st != nil {
+		_ = st.Close()
+	}
+}
+
+func (e *poolEntry) ensureConnected(ctx context.Context) (*toolhost.RemoteHost, error) {
+	e.mu.Lock()
+	for e.reconnecting && !e.closed {
+		if ctx.Err() != nil {
+			e.mu.Unlock()
+			return nil, ctx.Err()
+		}
+		done := make(chan struct{})
+		go func() {
+			select {
+			case <-ctx.Done():
+				e.mu.Lock()
+				e.cond.Broadcast()
+				e.mu.Unlock()
+			case <-done:
+			}
+		}()
+		e.cond.Wait()
+		close(done)
+	}
+	if e.closed {
+		e.mu.Unlock()
+		return nil, toolhost.ErrHostUnavailable
+	}
+	if e.host != nil && e.state == StateReady {
+		rh := e.host
+		e.mu.Unlock()
+		return rh, nil
+	}
+
+	e.reconnecting = true
+	e.state = StateConnecting
+	e.mu.Unlock()
+	e.notifyState()
+
+	rh, st, err := e.dialOnce(ctx)
+
+	e.mu.Lock()
+	e.reconnecting = false
+	if err != nil {
+		e.state = StateDown
+		e.lastErr = err.Error()
+		e.cond.Broadcast()
+		e.mu.Unlock()
+		e.notifyState()
+		return nil, err
+	}
+	info, _ := rh.Info(ctx)
+	e.host = rh
+	e.stream = st
+	e.state = StateReady
+	e.lastErr = ""
+	e.remoteOS = info.OS
+	e.remoteArch = info.Arch
+	e.remoteVersion = rh.HostVersion()
+	e.cond.Broadcast()
+	e.mu.Unlock()
+	e.notifyState()
+	go e.watchHost(rh)
+	return rh, nil
+}
+
+func (e *poolEntry) watchHost(rh *toolhost.RemoteHost) {
+	<-rh.Done()
+	e.handleUnexpectedDrop(rh, rh.ServeErr())
+}
+
+func (e *poolEntry) dialOnce(ctx context.Context) (*toolhost.RemoteHost, *SSHStream, error) {
+	e.mu.Lock()
+	prof := e.profile
+	policy := e.policy
+	e.mu.Unlock()
+
+	remoteCmd, err := BuildRemoteProxyCommand(prof.ProxyPath, e.root)
+	if err != nil {
+		return nil, nil, err
+	}
+	controlMaster := true
+	if prof.ControlMaster != nil {
+		controlMaster = *prof.ControlMaster
+	}
+
+	// Process context is background-scoped so the ssh tunnel outlives the
+	// caller's short open/connect context.
+	stream, err := StartSSH(context.Background(), SSHDialOptions{
+		Destination:   prof.SSH,
+		Port:          prof.Port,
+		RemoteCommand: remoteCmd,
+		BatchMode:     e.pool.opts.BatchMode,
+		ControlMaster: controlMaster,
+		ControlDir:    e.pool.opts.ControlDir,
+		SSHBinary:     e.pool.opts.SSHBinary,
+		BaseEnv:       e.pool.opts.BaseEnv,
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+
+	rh, err := toolhost.Connect(ctx, stream, toolhost.RemoteOptions{
+		HostID:        e.hostID,
+		ClientVersion: e.pool.opts.ClientVersion,
+		Policy:        policy,
+	})
+	if err != nil {
+		_ = stream.Close()
+		return nil, nil, stream.FormatError(err)
+	}
+	return rh, stream, nil
+}
+
+func (e *poolEntry) handleUnexpectedDrop(dropped *toolhost.RemoteHost, dropErr error) {
+	e.mu.Lock()
+	if e.closed || e.host != dropped {
+		e.mu.Unlock()
+		return
+	}
+	oldStream := e.stream
+	e.host = nil
+	e.stream = nil
+	if e.reconnecting {
+		e.mu.Unlock()
+		if oldStream != nil {
+			_ = oldStream.Close()
+		}
+		return
+	}
+	e.reconnecting = true
+	e.state = StateReconnecting
+	if dropErr != nil {
+		e.lastErr = dropErr.Error()
+	}
+	e.mu.Unlock()
+
+	if oldStream != nil {
+		_ = oldStream.Close()
+	}
+	e.notifyState()
+
+	go e.reconnectLoop()
+}
+
+func (e *poolEntry) reconnectLoop() {
+	delay := initialReconnectDelay
+	for attempt := 1; attempt <= maxReconnectAttempts; attempt++ {
+		e.mu.Lock()
+		closed := e.closed
+		e.mu.Unlock()
+		if closed {
+			return
+		}
+		if attempt > 1 {
+			time.Sleep(delay)
+			delay = min(delay*2, maxReconnectDelay)
+		}
+
+		dialCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		rh, st, err := e.dialOnce(dialCtx)
+		cancel()
+		if err == nil {
+			info, _ := rh.Info(context.Background())
+			e.mu.Lock()
+			if e.closed {
+				e.mu.Unlock()
+				_ = rh.Close()
+				_ = st.Close()
+				return
+			}
+			e.host = rh
+			e.stream = st
+			e.reconnecting = false
+			e.state = StateReady
+			e.lastErr = ""
+			e.remoteOS = info.OS
+			e.remoteArch = info.Arch
+			e.remoteVersion = rh.HostVersion()
+			e.cond.Broadcast()
+			e.mu.Unlock()
+			e.notifyState()
+			go e.watchHost(rh)
+			return
+		}
+
+		e.mu.Lock()
+		e.lastErr = err.Error()
+		e.mu.Unlock()
+	}
+
+	e.mu.Lock()
+	e.reconnecting = false
+	e.state = StateDown
+	e.cond.Broadcast()
+	e.mu.Unlock()
+	e.notifyState()
+}
+
+// Lease is a refcounted handle to a pooled remote ToolHost implementing
+// tools.Host and its optional accelerator interfaces.
+type Lease struct {
+	entry       *poolEntry
+	releaseOnce sync.Once
+}
+
+// Release decrements the pool reference count for this workspace.
+func (l *Lease) Release() {
+	if l == nil || l.entry == nil {
+		return
+	}
+	l.releaseOnce.Do(func() {
+		l.entry.pool.releaseEntry(l.entry)
+	})
+}
+
+// State returns the current connection state snapshot of the underlying host.
+func (l *Lease) State() StateEvent {
+	if l == nil || l.entry == nil {
+		return StateEvent{State: StateDown}
+	}
+	return l.entry.snapshot()
+}
+
+func (l *Lease) activeHost(ctx context.Context) (*toolhost.RemoteHost, error) {
+	if l == nil || l.entry == nil {
+		return nil, toolhost.ErrHostUnavailable
+	}
+	return l.entry.ensureConnected(ctx)
+}
+
+func (l *Lease) activeHostDefault() (*toolhost.RemoteHost, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	return l.activeHost(ctx)
+}
+
+func (l *Lease) Info(ctx context.Context) (tools.HostInfo, error) {
+	h, err := l.activeHost(ctx)
+	if err != nil {
+		return tools.HostInfo{}, err
+	}
+	return h.Info(ctx)
+}
+
+func (l *Lease) Env(ctx context.Context) ([]string, error) {
+	h, err := l.activeHost(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return h.Env(ctx)
+}
+
+func (l *Lease) LookPath(env []string, name string) (string, error) {
+	h, err := l.activeHostDefault()
+	if err != nil {
+		return "", err
+	}
+	return h.LookPath(env, name)
+}
+
+func (l *Lease) ReadFile(path string) ([]byte, error) {
+	h, err := l.activeHostDefault()
+	if err != nil {
+		return nil, err
+	}
+	return h.ReadFile(path)
+}
+
+func (l *Lease) ReadFileRange(path string, offset int64, length int) ([]byte, error) {
+	h, err := l.activeHostDefault()
+	if err != nil {
+		return nil, err
+	}
+	return h.ReadFileRange(path, offset, length)
+}
+
+func (l *Lease) WriteFile(path string, data []byte, perm fs.FileMode) error {
+	h, err := l.activeHostDefault()
+	if err != nil {
+		return err
+	}
+	return h.WriteFile(path, data, perm)
+}
+
+func (l *Lease) Stat(path string) (fs.FileInfo, error) {
+	h, err := l.activeHostDefault()
+	if err != nil {
+		return nil, err
+	}
+	return h.Stat(path)
+}
+
+func (l *Lease) Lstat(path string) (fs.FileInfo, error) {
+	h, err := l.activeHostDefault()
+	if err != nil {
+		return nil, err
+	}
+	return h.Lstat(path)
+}
+
+func (l *Lease) ReadDir(path string) ([]fs.DirEntry, error) {
+	h, err := l.activeHostDefault()
+	if err != nil {
+		return nil, err
+	}
+	return h.ReadDir(path)
+}
+
+func (l *Lease) MkdirAll(path string, perm fs.FileMode) error {
+	h, err := l.activeHostDefault()
+	if err != nil {
+		return err
+	}
+	return h.MkdirAll(path, perm)
+}
+
+func (l *Lease) Remove(path string) error {
+	h, err := l.activeHostDefault()
+	if err != nil {
+		return err
+	}
+	return h.Remove(path)
+}
+
+func (l *Lease) Rename(oldPath, newPath string) error {
+	h, err := l.activeHostDefault()
+	if err != nil {
+		return err
+	}
+	return h.Rename(oldPath, newPath)
+}
+
+func (l *Lease) EvalSymlinks(path string) (string, error) {
+	h, err := l.activeHostDefault()
+	if err != nil {
+		return "", err
+	}
+	return h.EvalSymlinks(path)
+}
+
+func (l *Lease) WalkFiles(ctx context.Context, root string, skipDirs map[string]bool, maxEntries int) ([]string, error) {
+	h, err := l.activeHost(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return h.WalkFiles(ctx, root, skipDirs, maxEntries)
+}
+
+func (l *Lease) FindSymbols(ctx context.Context, searchPath, symbolQuery, kind string, maxResults int) (int, []symbols.Tag, bool, error) {
+	h, err := l.activeHost(ctx)
+	if err != nil {
+		return 0, nil, false, err
+	}
+	return h.FindSymbols(ctx, searchPath, symbolQuery, kind, maxResults)
+}
+
+func (l *Lease) ProcessAlive(pid int) bool {
+	h, err := l.activeHostDefault()
+	if err != nil {
+		return false
+	}
+	return h.ProcessAlive(pid)
+}
+
+func (l *Lease) KillProcess(pid, pgid int) error {
+	h, err := l.activeHostDefault()
+	if err != nil {
+		return err
+	}
+	return h.KillProcess(pid, pgid)
+}
+
+func (l *Lease) Command(ctx context.Context, spec tools.ProcessSpec) (tools.Process, error) {
+	h, err := l.activeHost(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return h.Command(ctx, spec)
+}
+
+func (l *Lease) StartPTY(ctx context.Context, spec tools.ProcessSpec) (tools.PTYProcess, error) {
+	h, err := l.activeHost(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return h.StartPTY(ctx, spec)
+}

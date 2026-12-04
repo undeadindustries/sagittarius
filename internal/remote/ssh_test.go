@@ -1,0 +1,481 @@
+package remote_test
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/undeadindustries/sagittarius/internal/config"
+	"github.com/undeadindustries/sagittarius/internal/remote"
+	"github.com/undeadindustries/sagittarius/internal/toolhost"
+	"github.com/undeadindustries/sagittarius/internal/tools"
+	"github.com/undeadindustries/sagittarius/pkg/protocol"
+)
+
+// TestMain intercepts synthetic fake-ssh and fake-sagittarius-proxy invocations
+// when the test binary re-executes itself.
+func TestMain(m *testing.M) {
+	switch os.Getenv("SAGITTARIUS_TEST_ROLE") {
+	case "fake-ssh":
+		os.Exit(runFakeSSHHelper(os.Args[1:]))
+	case "fake-proxy":
+		os.Exit(runFakeProxyHelper(os.Args[1:]))
+	}
+	os.Exit(m.Run())
+}
+
+func runFakeSSHHelper(args []string) int {
+	// Parse ssh flags until `--`, then `<dest>` and `<remoteCmd>`.
+	idx := slices.Index(args, "--")
+	if idx < 0 || idx+2 >= len(args) {
+		fmt.Fprintf(os.Stderr, "fake-ssh: malformed args %v\n", args)
+		return 255
+	}
+	dest := args[idx+1]
+	remoteCmd := strings.Join(args[idx+2:], " ")
+
+	if pidLog := os.Getenv("FAKE_SSH_PID_LOG"); pidLog != "" {
+		f, err := os.OpenFile(pidLog, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+		if err == nil {
+			_, _ = fmt.Fprintf(f, "%d %s\n", os.Getpid(), dest)
+			_ = f.Close()
+		}
+	}
+	if envDump := os.Getenv("FAKE_SSH_ENV_JSON"); envDump != "" {
+		b, _ := json.Marshal(os.Environ())
+		_ = os.WriteFile(envDump, b, 0o600)
+	}
+
+	remoteHome := os.Getenv("FAKE_SSH_REMOTE_HOME")
+	cmd := exec.Command("sh", "-c", remoteCmd)
+	env := os.Environ()
+	if remoteHome != "" {
+		env = append(env, "HOME="+remoteHome)
+	}
+	// Re-arm helper role so `$HOME/.sagittarius/bin/sagittarius` runs fake-proxy.
+	env = append(env, "SAGITTARIUS_TEST_ROLE=fake-proxy")
+	cmd.Env = env
+	cmd.Stderr = os.Stderr
+
+	// Relay stdin/stdout through fake-ssh pipes (rather than sharing parent pipe
+	// FDs directly) so killing fake-ssh severs both ends like a real SSH socket.
+	childIn, err := cmd.StdinPipe()
+	if err != nil {
+		return 1
+	}
+	childOut, err := cmd.StdoutPipe()
+	if err != nil {
+		return 1
+	}
+	if err := cmd.Start(); err != nil {
+		return 1
+	}
+	go func() {
+		_, _ = io.Copy(childIn, os.Stdin)
+		_ = childIn.Close()
+	}()
+	_, _ = io.Copy(os.Stdout, childOut)
+	if err := cmd.Wait(); err != nil {
+		if cmd.ProcessState != nil {
+			return cmd.ProcessState.ExitCode()
+		}
+		return 1
+	}
+	return 0
+}
+
+func runFakeProxyHelper(args []string) int {
+	if len(args) == 0 || args[0] != "proxy" {
+		fmt.Fprintf(os.Stderr, "fake-proxy: expected 'proxy', got %v\n", args)
+		return 2
+	}
+	var root string
+	for i := 1; i < len(args); i++ {
+		if args[i] == "--root" && i+1 < len(args) {
+			root = args[i+1]
+			i++
+		}
+	}
+	if root == "" {
+		fmt.Fprintln(os.Stderr, "fake-proxy: missing --root")
+		return 2
+	}
+	srv, err := toolhost.NewServer(toolhost.ServerOptions{
+		Root:        root,
+		HomeDir:     os.Getenv("HOME"),
+		BaseEnv:     os.Environ(),
+		HostVersion: "v2.0.0-fake",
+	})
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "fake-proxy:", err)
+		return 1
+	}
+	defer func() { _ = srv.Close() }()
+	rw := struct {
+		*os.File
+	}{os.Stdin}
+	_ = rw
+	if err := srv.Serve(context.Background(), stdioPair{r: os.Stdin, w: os.Stdout}); err != nil {
+		return 1
+	}
+	return 0
+}
+
+type stdioPair struct {
+	r *os.File
+	w *os.File
+}
+
+func (s stdioPair) Read(p []byte) (int, error)  { return s.r.Read(p) }
+func (s stdioPair) Write(p []byte) (int, error) { return s.w.Write(p) }
+func (s stdioPair) Close() error                { return s.w.Close() }
+
+func writeFakeSSHWrapper(t *testing.T, scriptPath, remoteHome, pidLog, envDump string) {
+	t.Helper()
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable: %v", err)
+	}
+	script := fmt.Sprintf(`#!/bin/sh
+export SAGITTARIUS_TEST_ROLE=fake-ssh
+export FAKE_SSH_REMOTE_HOME=%q
+export FAKE_SSH_PID_LOG=%q
+export FAKE_SSH_ENV_JSON=%q
+exec %q "$@"
+`, remoteHome, pidLog, envDump, exe)
+	if err := os.WriteFile(scriptPath, []byte(script), 0o755); err != nil {
+		t.Fatalf("write fake-ssh wrapper: %v", err)
+	}
+
+	// Install fake remote `~/.sagittarius/bin/sagittarius` pointing at test binary.
+	binDir := filepath.Join(remoteHome, ".sagittarius", "bin")
+	if err := os.MkdirAll(binDir, 0o700); err != nil {
+		t.Fatalf("MkdirAll remote bin: %v", err)
+	}
+	proxyLauncher := fmt.Sprintf("#!/bin/sh\nexport SAGITTARIUS_TEST_ROLE=fake-proxy\nexec %q \"$@\"\n", exe)
+	if err := os.WriteFile(filepath.Join(binDir, "sagittarius"), []byte(proxyLauncher), 0o755); err != nil {
+		t.Fatalf("write fake remote sagittarius: %v", err)
+	}
+}
+
+func TestScrubbedSSHEnv_NeverLeaksSecrets(t *testing.T) {
+	dirty := []string{
+		"HOME=/Users/alice",
+		"USER=alice",
+		"PATH=/usr/bin:/bin",
+		"SSH_AUTH_SOCK=/tmp/agent.sock",
+		"LANG=en_US.UTF-8",
+		"LC_CTYPE=UTF-8",
+		"OPENAI_API_KEY=sk-live-secret-123",
+		"GEMINI_API_KEY=AIzaSySecret",
+		"ANTHROPIC_API_KEY=sk-ant-secret",
+		"OPENROUTER_API_KEY=sk-or-secret",
+		"GOOGLE_APPLICATION_CREDENTIALS=/secret/sa.json",
+		"BRAVE_API_KEY=bsa-secret",
+	}
+	clean := remote.ScrubbedSSHEnv(dirty)
+	joined := strings.Join(clean, "\n")
+	for _, secret := range []string{
+		"OPENAI_API_KEY", "sk-live-secret-123",
+		"GEMINI_API_KEY", "AIzaSySecret",
+		"ANTHROPIC_API_KEY", "sk-ant-secret",
+		"OPENROUTER_API_KEY", "GOOGLE_APPLICATION_CREDENTIALS", "BRAVE_API_KEY",
+	} {
+		if strings.Contains(joined, secret) {
+			t.Fatalf("ScrubbedSSHEnv leaked %q:\n%s", secret, joined)
+		}
+	}
+	for _, keep := range []string{"HOME=/Users/alice", "SSH_AUTH_SOCK=/tmp/agent.sock", "LC_CTYPE=UTF-8"} {
+		if !slices.Contains(clean, keep) {
+			t.Fatalf("ScrubbedSSHEnv dropped expected entry %q: %v", keep, clean)
+		}
+	}
+}
+
+func TestBuildSSHArgs_BlocksOptionInjection(t *testing.T) {
+	if _, err := remote.BuildSSHArgs(remote.SSHDialOptions{
+		Destination:   "-oProxyCommand=evil",
+		RemoteCommand: "true",
+	}); err == nil {
+		t.Fatal("expected option-like destination to be rejected")
+	}
+	argv, err := remote.BuildSSHArgs(remote.SSHDialOptions{
+		Destination:   "rob@dgx",
+		Port:          2222,
+		RemoteCommand: "sagittarius proxy --root '/work'",
+		BatchMode:     true,
+		ControlMaster: false,
+	})
+	if err != nil {
+		t.Fatalf("BuildSSHArgs: %v", err)
+	}
+	ddIdx := slices.Index(argv, "--")
+	if ddIdx < 0 || ddIdx+2 >= len(argv) || argv[ddIdx+1] != "rob@dgx" {
+		t.Fatalf("expected '--' immediately before destination, got %v", argv)
+	}
+}
+
+func TestParseSSHTargetAndDiscoverAliases(t *testing.T) {
+	tmpHome := t.TempDir()
+	sshDir := filepath.Join(tmpHome, ".ssh")
+	_ = os.MkdirAll(sshDir, 0o700)
+	_ = os.WriteFile(filepath.Join(sshDir, "config"), []byte(`
+# comment
+Host *
+  ServerAliveInterval 30
+Host dgx spark-box
+  HostName 10.0.0.5
+Host !bad *.wild
+`), 0o600)
+
+	aliases := remote.DiscoverSSHAliases(tmpHome)
+	if !slices.Equal(aliases, []string{"dgx", "spark-box"}) {
+		t.Fatalf("DiscoverSSHAliases = %v, want [dgx spark-box]", aliases)
+	}
+
+	s := &config.Settings{}
+	_ = s.SetRemoteHost("dgx", config.RemoteHostProfile{
+		SSH:         "rob@10.0.0.5",
+		DefaultRoot: "/home/rob/src/sagittarius",
+	})
+
+	resolved, err := remote.ParseSSHTarget("dgx", s)
+	if err != nil {
+		t.Fatalf("ParseSSHTarget(dgx): %v", err)
+	}
+	if resolved.Workspace.Key() != "ssh://dgx/home/rob/src/sagittarius" || resolved.Ephemeral {
+		t.Fatalf("unexpected resolved profile target: %+v", resolved)
+	}
+
+	adhoc, err := remote.ParseSSHTarget("alice@dev.example.com:/srv/app", s)
+	if err != nil {
+		t.Fatalf("ParseSSHTarget(adhoc): %v", err)
+	}
+	if !adhoc.Ephemeral || adhoc.Workspace.HostID != "dev.example.com" || adhoc.Workspace.Root != "/srv/app" {
+		t.Fatalf("unexpected adhoc target: %+v", adhoc)
+	}
+}
+
+func FuzzShellQuote(f *testing.F) {
+	if runtime.GOOS == "windows" {
+		f.Skip("POSIX sh quoting fuzz test")
+	}
+	for _, seed := range []string{
+		"",
+		"simple",
+		"/path/with spaces/and'single'quotes",
+		"$(touch /tmp/pwned)",
+		"`id`",
+		"line1\nline2\t$HOME\"double\"\\",
+	} {
+		f.Add(seed)
+	}
+	f.Fuzz(func(t *testing.T, input string) {
+		quoted, err := remote.ShellQuote(input)
+		if strings.ContainsRune(input, 0) {
+			if err == nil {
+				t.Fatalf("ShellQuote accepted NUL byte in %q", input)
+			}
+			return
+		}
+		if err != nil {
+			t.Fatalf("ShellQuote(%q) unexpected error: %v", input, err)
+		}
+		var out bytes.Buffer
+		cmd := exec.Command("sh", "-c", "printf '%s' "+quoted)
+		cmd.Stdout = &out
+		if runErr := cmd.Run(); runErr != nil {
+			t.Fatalf("sh failed for quoted %q: %v", quoted, runErr)
+		}
+		if out.String() != input {
+			t.Fatalf("round-trip mismatch: got %q, want %q", out.String(), input)
+		}
+	})
+}
+
+func TestPool_FakeSSH_RefcountSecretScrubAndAutoReconnect(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX fake-ssh shim test")
+	}
+
+	tmp := t.TempDir()
+	remoteHome := filepath.Join(tmp, "remote-home")
+	remoteProj := filepath.Join(remoteHome, "repo")
+	if err := os.MkdirAll(remoteProj, 0o755); err != nil {
+		t.Fatalf("MkdirAll remoteProj: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(remoteProj, "greeting.txt"), []byte("hello over fake-ssh"), 0o644); err != nil {
+		t.Fatalf("seed greeting: %v", err)
+	}
+
+	fakeSSH := filepath.Join(tmp, "fake-ssh.sh")
+	pidLog := filepath.Join(tmp, "pids.log")
+	envDump := filepath.Join(tmp, "env.json")
+	writeFakeSSHWrapper(t, fakeSSH, remoteHome, pidLog, envDump)
+
+	var (
+		statesMu sync.Mutex
+		states   []remote.ConnState
+	)
+	pool := remote.NewPool(remote.PoolOptions{
+		BatchMode:     true,
+		SSHBinary:     fakeSSH,
+		ControlDir:    filepath.Join(tmp, "cm"),
+		ClientVersion: "v2.0.0-fake",
+		BaseEnv: append(os.Environ(),
+			"OPENAI_API_KEY=sk-must-not-leak",
+			"ANTHROPIC_API_KEY=sk-ant-must-not-leak",
+		),
+		OnStateChange: func(ev remote.StateEvent) {
+			statesMu.Lock()
+			states = append(states, ev.State)
+			statesMu.Unlock()
+		},
+	})
+	defer func() { _ = pool.Close() }()
+
+	ctx := context.Background()
+	f := false
+	req := remote.AcquireRequest{
+		HostID: "devbox",
+		Root:   remoteProj,
+		Profile: config.RemoteHostProfile{
+			SSH:           "rob@devbox",
+			ControlMaster: &f,
+		},
+		Policy: protocol.HostPolicy{BoundaryEnforced: true},
+	}
+
+	lease1, err := pool.Acquire(ctx, req)
+	if err != nil {
+		t.Fatalf("Acquire 1: %v", err)
+	}
+	lease2, err := pool.Acquire(ctx, req)
+	if err != nil {
+		t.Fatalf("Acquire 2: %v", err)
+	}
+
+	// Both leases share a single fake-ssh child process.
+	pids := readLoggedPIDs(t, pidLog)
+	if len(pids) != 1 {
+		t.Fatalf("expected 1 ssh process for 2 leases, got %v", pids)
+	}
+
+	// Verify child ssh process never received provider API keys.
+	rawEnv, err := os.ReadFile(envDump)
+	if err != nil {
+		t.Fatalf("read env dump: %v", err)
+	}
+	if strings.Contains(string(rawEnv), "sk-must-not-leak") || strings.Contains(string(rawEnv), "OPENAI_API_KEY") {
+		t.Fatalf("fake-ssh child received provider secret: %s", string(rawEnv))
+	}
+
+	got, err := lease1.ReadFile(filepath.Join(remoteProj, "greeting.txt"))
+	if err != nil || string(got) != "hello over fake-ssh" {
+		t.Fatalf("lease1.ReadFile = %q, %v", got, err)
+	}
+
+	// Start a long-lived remote PTY process so we can verify zero orphans on drop.
+	sleeper, err := lease1.StartPTY(ctx, tools.ProcessSpec{
+		Path: "sh",
+		Args: []string{"-c", "echo READY; exec sleep 30"},
+		Dir:  remoteProj,
+		Rows: 24,
+		Cols: 80,
+	})
+	if err != nil {
+		t.Fatalf("lease1.StartPTY(sleep): %v", err)
+	}
+	readyBuf := make([]byte, 64)
+	if _, err := sleeper.Read(readyBuf); err != nil {
+		t.Fatalf("read sleeper PTY: %v", err)
+	}
+	remoteChildPID := sleeper.PID()
+	if remoteChildPID <= 0 {
+		t.Fatalf("invalid sleeper pid %d", remoteChildPID)
+	}
+
+	// Kill the active fake-ssh process to simulate a network drop; pool must
+	// transition through StateReconnecting -> StateReady, serve lease2, and
+	// remote proxy must tear down the spawned process group (no orphans).
+	if err := syscall.Kill(pids[0], syscall.SIGKILL); err != nil {
+		t.Fatalf("kill fake-ssh %d: %v", pids[0], err)
+	}
+
+	orphanDead := false
+	orphanDeadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(orphanDeadline) {
+		if kErr := syscall.Kill(remoteChildPID, 0); kErr != nil {
+			orphanDead = true
+			break
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+	if !orphanDead {
+		_ = syscall.Kill(remoteChildPID, syscall.SIGKILL)
+		t.Fatalf("remote child process %d survived ssh disconnect (orphan!)", remoteChildPID)
+	}
+
+	deadline := time.Now().Add(5 * time.Second)
+	var recovered bool
+	for time.Now().Before(deadline) {
+		data, rErr := lease2.ReadFile(filepath.Join(remoteProj, "greeting.txt"))
+		if rErr == nil && string(data) == "hello over fake-ssh" && len(readLoggedPIDs(t, pidLog)) >= 2 {
+			recovered = true
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if !recovered {
+		t.Fatalf("pool did not auto-reconnect after ssh drop; states=%v", states)
+	}
+
+	statesMu.Lock()
+	sawReconnecting := slices.Contains(states, remote.StateReconnecting)
+	statesMu.Unlock()
+	if !sawReconnecting {
+		t.Fatalf("expected StateReconnecting in transitions, got %v", states)
+	}
+
+	// Releasing lease1 keeps the link alive; releasing lease2 tears it down.
+	lease1.Release()
+	if st := lease2.State(); st.State != remote.StateReady {
+		t.Fatalf("state after releasing 1 of 2 leases = %s, want ready", st.State)
+	}
+	lease2.Release()
+	if snap := pool.HostSnapshot(); len(snap) != 0 {
+		t.Fatalf("expected empty pool snapshot after last release, got %+v", snap)
+	}
+}
+
+func readLoggedPIDs(t *testing.T, pidLog string) []int {
+	t.Helper()
+	b, err := os.ReadFile(pidLog)
+	if err != nil {
+		return nil
+	}
+	var out []int
+	for _, line := range strings.Split(strings.TrimSpace(string(b)), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) == 0 {
+			continue
+		}
+		if pid, pErr := strconv.Atoi(fields[0]); pErr == nil && pid > 0 {
+			out = append(out, pid)
+		}
+	}
+	return out
+}

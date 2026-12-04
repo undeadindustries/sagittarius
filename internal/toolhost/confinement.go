@@ -87,11 +87,22 @@ func isRootEscapeError(err error) bool {
 }
 
 // confinedMount pairs an absolute base directory with its kernel-confined
-// *os.Root handle.
+// *os.Root handle. aliases holds both the symlink-resolved path and the
+// caller's cleaned logical path (for example /var/... vs /private/var/... on
+// macOS or /home/... vs /mnt/home/... on cluster nodes).
 type confinedMount struct {
-	abs      string
-	root     *os.Root
-	readOnly bool
+	abs       string
+	aliases   []string
+	root      *os.Root
+	readOnly  bool
+	workspace bool
+}
+
+func mountAliases(logical, canonical string) []string {
+	if logical == "" || logical == canonical {
+		return []string{canonical}
+	}
+	return []string{canonical, logical}
 }
 
 // sandbox enforces workspace and scratch-directory confinement using os.Root.
@@ -104,7 +115,8 @@ type sandbox struct {
 }
 
 func openSandbox(wsRoot, homeDir string, enforce bool, extraAllowedRoots []string) (*sandbox, error) {
-	cleanWS, err := filepath.EvalSymlinks(filepath.Clean(wsRoot))
+	logicalWS := filepath.Clean(wsRoot)
+	cleanWS, err := filepath.EvalSymlinks(logicalWS)
 	if err != nil {
 		return nil, fmt.Errorf("toolhost: eval workspace root %q: %w", wsRoot, err)
 	}
@@ -120,7 +132,12 @@ func openSandbox(wsRoot, homeDir string, enforce bool, extraAllowedRoots []strin
 	if err != nil {
 		return nil, fmt.Errorf("toolhost: open os.Root %q: %w", cleanWS, err)
 	}
-	mounts := []confinedMount{{abs: cleanWS, root: wsOSRoot}}
+	mounts := []confinedMount{{
+		abs:       cleanWS,
+		aliases:   mountAliases(logicalWS, cleanWS),
+		root:      wsOSRoot,
+		workspace: true,
+	}}
 
 	closeMounts := func() {
 		for _, m := range mounts {
@@ -133,10 +150,15 @@ func openSandbox(wsRoot, homeDir string, enforce bool, extraAllowedRoots []strin
 			filepath.Join(homeDir, ".sagittarius", "tmp"),
 			filepath.Join(homeDir, ".sagittarius", "cache", "skills"),
 		} {
-			if err := os.MkdirAll(sub, 0o700); err == nil {
-				if realSub, rErr := filepath.EvalSymlinks(sub); rErr == nil {
+			logicalSub := filepath.Clean(sub)
+			if err := os.MkdirAll(logicalSub, 0o700); err == nil {
+				if realSub, rErr := filepath.EvalSymlinks(logicalSub); rErr == nil {
 					if r, oErr := os.OpenRoot(realSub); oErr == nil {
-						mounts = append(mounts, confinedMount{abs: realSub, root: r})
+						mounts = append(mounts, confinedMount{
+							abs:     realSub,
+							aliases: mountAliases(logicalSub, realSub),
+							root:    r,
+						})
 					}
 				}
 			}
@@ -147,7 +169,8 @@ func openSandbox(wsRoot, homeDir string, enforce bool, extraAllowedRoots []strin
 		if strings.TrimSpace(rawExtra) == "" {
 			continue
 		}
-		realExtra, rErr := filepath.EvalSymlinks(filepath.Clean(rawExtra))
+		logicalExtra := filepath.Clean(rawExtra)
+		realExtra, rErr := filepath.EvalSymlinks(logicalExtra)
 		if rErr != nil {
 			continue
 		}
@@ -156,7 +179,11 @@ func openSandbox(wsRoot, homeDir string, enforce bool, extraAllowedRoots []strin
 			closeMounts()
 			return nil, fmt.Errorf("toolhost: open allowed root %q: %w", realExtra, oErr)
 		}
-		mounts = append(mounts, confinedMount{abs: realExtra, root: r})
+		mounts = append(mounts, confinedMount{
+			abs:     realExtra,
+			aliases: mountAliases(logicalExtra, realExtra),
+			root:    r,
+		})
 	}
 
 	return &sandbox{
@@ -195,14 +222,19 @@ func (s *sandbox) resolveMount(targetPath string, write bool) (*os.Root, string,
 	}
 
 	for _, m := range s.mounts {
-		rel, ok := relWithin(m.abs, abs)
-		if !ok {
-			continue
+		for _, alias := range m.aliases {
+			rel, ok := relWithin(alias, abs)
+			if !ok {
+				continue
+			}
+			if write && m.readOnly {
+				return nil, "", rpcPermDenied(fmt.Sprintf("path %q is read-only", targetPath))
+			}
+			if write && m.workspace && isProtectedHostWrite(m.abs, filepath.Join(m.abs, rel), s.protectedGlobs) {
+				return nil, "", rpcPermDenied(fmt.Sprintf("writing to protected path %q is not allowed", targetPath))
+			}
+			return m.root, rel, nil
 		}
-		if write && m.readOnly {
-			return nil, "", rpcPermDenied(fmt.Sprintf("path %q is read-only", targetPath))
-		}
-		return m.root, rel, nil
 	}
 
 	// Permit read-only access to exact ancestor AGENTS.md files between homeDir
@@ -220,6 +252,9 @@ func (s *sandbox) resolveMount(targetPath string, write bool) (*os.Root, string,
 
 func (s *sandbox) isAllowedAncestorDir(dir string) bool {
 	cleanDir := filepath.Clean(dir)
+	if realDir, err := filepath.EvalSymlinks(cleanDir); err == nil {
+		cleanDir = realDir
+	}
 	if _, ok := relWithin(cleanDir, s.wsRoot); !ok {
 		return false
 	}

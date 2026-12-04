@@ -47,6 +47,7 @@ type RemoteHost struct {
 	rw         io.ReadWriteCloser
 	cancelConn context.CancelFunc
 	serveDone  chan struct{}
+	serveErr   error
 
 	hostID        string
 	hostVersion   string
@@ -87,10 +88,11 @@ func Connect(ctx context.Context, rw io.ReadWriteCloser, opts RemoteOptions) (*R
 	conn.Handle(protocol.NotifyEvent, rh.handleNotify)
 
 	go func() {
-		defer close(rh.serveDone)
 		serveErr := conn.Serve(connCtx)
+		rh.serveErr = serveErr
 		rh.closed.Store(true)
 		rh.abortAllProcs(ErrHostUnavailable)
+		close(rh.serveDone)
 		if opts.OnDisconnect != nil && connCtx.Err() == nil {
 			opts.OnDisconnect(serveErr)
 		}
@@ -135,6 +137,19 @@ func (h *RemoteHost) Close() error {
 	h.abortAllProcs(ErrHostUnavailable)
 	<-h.serveDone
 	return closeErr
+}
+
+// Done returns a channel that closes when the underlying JSON-RPC connection
+// terminates (either via Close or an unexpected stream EOF/error).
+func (h *RemoteHost) Done() <-chan struct{} {
+	return h.serveDone
+}
+
+// ServeErr returns the error that terminated the JSON-RPC stream. Valid only
+// after Done() has closed.
+func (h *RemoteHost) ServeErr() error {
+	<-h.serveDone
+	return h.serveErr
 }
 
 // HostVersion returns the version string reported by the remote proxy.
