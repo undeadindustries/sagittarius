@@ -1,0 +1,356 @@
+package protocol
+
+// ToolHostChunkBytes is the maximum raw byte slice carried in one host/fs.read
+// or host/fs.writeChunk call (1 MiB, keeping base64 JSON well below the 8 MiB
+// NDJSON frame cap).
+const ToolHostChunkBytes = 1024 * 1024
+
+// ToolHostStreamCreditBytes is the initial per-stream byte window granted to a
+// remote process before backpressure pauses host-side pipe/PTY draining.
+const ToolHostStreamCreditBytes = 1024 * 1024
+
+// ToolHost capability identifiers advertised in HostInitializeResult.
+const (
+	HostCapFSWalk      = "fs.walk"
+	HostCapSymbolsFind = "symbols.find"
+	HostCapProcPTY     = "proc.pty"
+)
+
+// HostPolicy conveys client-configured workspace boundary rules to the proxy
+// server. The proxy applies these only as a ceiling and never widens its own
+// --root confinement.
+type HostPolicy struct {
+	BoundaryEnforced bool     `json:"boundaryEnforced"`
+	AllowedRoots     []string `json:"allowedRoots,omitempty"`
+	ProtectedGlobs   []string `json:"protectedGlobs,omitempty"`
+}
+
+// HostInfoPayload describes the remote host OS, user home, and tool presence.
+type HostInfoPayload struct {
+	OS       string `json:"os"`
+	Arch     string `json:"arch"`
+	Kernel   string `json:"kernel,omitempty"`
+	Hostname string `json:"hostname,omitempty"`
+	Shell    string `json:"shell,omitempty"`
+	Home     string `json:"home,omitempty"`
+	TempDir  string `json:"tempDir,omitempty"`
+	User     string `json:"user,omitempty"`
+	Root     string `json:"root,omitempty"`
+	HasGit   bool   `json:"hasGit,omitempty"`
+	HasRg    bool   `json:"hasRg,omitempty"`
+}
+
+// HostInitializeParams opens a ToolHost session on `sagittarius proxy`.
+type HostInitializeParams struct {
+	Role             string     `json:"role"`
+	ProtocolVersions []int      `json:"protocolVersions"`
+	ClientVersion    string     `json:"clientVersion,omitempty"`
+	Policy           HostPolicy `json:"policy"`
+}
+
+// HostInitializeResult is returned by `sagittarius proxy` on host/initialize.
+type HostInitializeResult struct {
+	ProtocolVersion int             `json:"protocolVersion"`
+	HostVersion     string          `json:"hostVersion"`
+	Capabilities    []string        `json:"capabilities,omitempty"`
+	Info            HostInfoPayload `json:"info"`
+}
+
+// HostEnvResult returns the remote login-shell environment snapshot.
+type HostEnvResult struct {
+	Env []string `json:"env"`
+}
+
+// HostLookPathParams resolves an executable name against Env on the remote host.
+type HostLookPathParams struct {
+	Env  []string `json:"env,omitempty"`
+	Name string   `json:"name"`
+}
+
+// HostLookPathResult returns the resolved executable path.
+type HostLookPathResult struct {
+	Path string `json:"path"`
+}
+
+// HostPathParams names a single filesystem path on the remote host.
+type HostPathParams struct {
+	Path string `json:"path"`
+}
+
+// HostFileInfo serializes fs.FileInfo across JSON-RPC.
+type HostFileInfo struct {
+	Name    string `json:"name"`
+	Size    int64  `json:"size"`
+	Mode    uint32 `json:"mode"`
+	ModUnix int64  `json:"modUnix"`
+	ModNano int64  `json:"modNano,omitempty"`
+	IsDir   bool   `json:"isDir"`
+	Symlink bool   `json:"symlink,omitempty"`
+}
+
+// HostReadDirResult returns directory entries for host/fs.readDir.
+type HostReadDirResult struct {
+	Entries []HostFileInfo `json:"entries"`
+}
+
+// HostEvalSymlinksResult returns the symlink-resolved path.
+type HostEvalSymlinksResult struct {
+	Path string `json:"path"`
+}
+
+// HostReadParams reads a bounded chunk of Path starting at Offset.
+type HostReadParams struct {
+	Path   string `json:"path"`
+	Offset int64  `json:"offset,omitempty"`
+	Length int    `json:"length"`
+}
+
+// HostReadResult returns up to Length bytes and whether EOF was reached.
+type HostReadResult struct {
+	Data []byte `json:"data,omitempty"`
+	EOF  bool   `json:"eof"`
+}
+
+// HostWriteBeginParams starts a staged atomic write to Path with Mode.
+type HostWriteBeginParams struct {
+	Path string `json:"path"`
+	Mode uint32 `json:"mode"`
+}
+
+// HostWriteBeginResult returns the UploadID handle for subsequent chunks.
+type HostWriteBeginResult struct {
+	UploadID string `json:"uploadId"`
+}
+
+// HostWriteChunkParams appends Data to an open staged upload.
+type HostWriteChunkParams struct {
+	UploadID string `json:"uploadId"`
+	Data     []byte `json:"data,omitempty"`
+}
+
+// HostUploadIDParams commits or aborts a staged upload.
+type HostUploadIDParams struct {
+	UploadID string `json:"uploadId"`
+}
+
+// HostMkdirAllParams creates Path and parents with Mode.
+type HostMkdirAllParams struct {
+	Path string `json:"path"`
+	Mode uint32 `json:"mode"`
+}
+
+// HostRenameParams renames OldPath to NewPath atomically on the remote host.
+type HostRenameParams struct {
+	OldPath string `json:"oldPath"`
+	NewPath string `json:"newPath"`
+}
+
+// HostWalkParams requests a batched workspace file walk on the remote host.
+type HostWalkParams struct {
+	Root       string   `json:"root"`
+	SkipDirs   []string `json:"skipDirs,omitempty"`
+	MaxEntries int      `json:"maxEntries,omitempty"`
+}
+
+// HostWalkResult returns forward-slashed paths relative to Root.
+type HostWalkResult struct {
+	Files []string `json:"files"`
+}
+
+// HostSymbolTag mirrors symbols.Tag across JSON-RPC without importing internal/symbols.
+type HostSymbolTag struct {
+	Name     string `json:"name"`
+	Kind     string `json:"kind"`
+	Category string `json:"category,omitempty"`
+	Language string `json:"language,omitempty"`
+	Path     string `json:"path"`
+	Line     int    `json:"line"`
+	Column   int    `json:"column,omitempty"`
+}
+
+// HostSymbolsFindParams runs tree-sitter symbol extraction on the remote host.
+type HostSymbolsFindParams struct {
+	SearchPath string `json:"searchPath"`
+	Symbol     string `json:"symbol,omitempty"`
+	Kind       string `json:"kind,omitempty"`
+	MaxResults int    `json:"maxResults,omitempty"`
+}
+
+// HostSymbolsFindResult returns extracted symbol tags.
+type HostSymbolsFindResult struct {
+	ScannedFiles int             `json:"scannedFiles"`
+	Tags         []HostSymbolTag `json:"tags"`
+	Truncated    bool            `json:"truncated,omitempty"`
+}
+
+// HostProcStartParams spawns a non-PTY or PTY child process on the remote host.
+type HostProcStartParams struct {
+	ProcID     string   `json:"procId,omitempty"`
+	Path       string   `json:"path"`
+	Args       []string `json:"args,omitempty"`
+	Dir        string   `json:"dir,omitempty"`
+	Env        []string `json:"env,omitempty"`
+	PTY        bool     `json:"pty,omitempty"`
+	Rows       uint16   `json:"rows,omitempty"`
+	Cols       uint16   `json:"cols,omitempty"`
+	StdinOpen  bool     `json:"stdinOpen,omitempty"`
+	CaptureOut bool     `json:"captureOut,omitempty"`
+	CaptureErr bool     `json:"captureErr,omitempty"`
+}
+
+// HostProcStartResult returns the proxy-assigned ProcID and OS PID.
+type HostProcStartResult struct {
+	ProcID string `json:"procId"`
+	PID    int    `json:"pid"`
+}
+
+// HostProcWriteParams writes stdin/PTY input bytes to ProcID.
+type HostProcWriteParams struct {
+	ProcID string `json:"procId"`
+	Data   []byte `json:"data"`
+}
+
+// HostProcIDParams targets an active remote process by ProcID.
+type HostProcIDParams struct {
+	ProcID string `json:"procId"`
+}
+
+// HostProcResizeParams updates the terminal dimensions of a PTY process.
+type HostProcResizeParams struct {
+	ProcID string `json:"procId"`
+	Rows   uint16 `json:"rows"`
+	Cols   uint16 `json:"cols"`
+}
+
+// HostProcSignalParams sends a signal (or signal 0 liveness probe) to a
+// proxy-tracked ProcID or raw OS PID/PGID.
+type HostProcSignalParams struct {
+	ProcID string `json:"procId,omitempty"`
+	PID    int    `json:"pid,omitempty"`
+	PGID   int    `json:"pgid,omitempty"`
+	Signal int    `json:"signal"`
+	Group  bool   `json:"group,omitempty"`
+}
+
+// HostProcSignalResult reports liveness for signal-0 probes and general acknowledgement.
+type HostProcSignalResult struct {
+	OK    bool `json:"ok"`
+	Alive bool `json:"alive,omitempty"`
+}
+
+// HostProcWaitResult returns the final exit status once ProcID terminates.
+type HostProcWaitResult struct {
+	ExitCode int    `json:"exitCode"`
+	Error    string `json:"error,omitempty"`
+}
+
+// HostProcAckParams replenishes flow-control credit for Stream ("stdout",
+// "stderr", or "pty") on ProcID.
+type HostProcAckParams struct {
+	ProcID string `json:"procId"`
+	Stream string `json:"stream"`
+	Bytes  int    `json:"bytes"`
+}
+
+// HostEvent is emitted by `sagittarius proxy` on NotifyEvent ("event") for
+// streaming process output and exit notifications.
+type HostEvent struct {
+	Type     string `json:"type"`
+	ProcID   string `json:"procId"`
+	Stream   string `json:"stream,omitempty"`
+	Data     []byte `json:"data,omitempty"`
+	ExitCode int    `json:"exitCode,omitempty"`
+}
+
+// RemoteHostItem describes one configured SSH host profile (plus optional
+// discovered ~/.ssh/config aliases) in daemon remote/list responses.
+type RemoteHostItem struct {
+	ID                   string `json:"id"`
+	SSH                  string `json:"ssh"`
+	Port                 int    `json:"port,omitempty"`
+	Label                string `json:"label,omitempty"`
+	DefaultRoot          string `json:"defaultRoot,omitempty"`
+	ProxyPath            string `json:"proxyPath,omitempty"`
+	Provisioning         string `json:"provisioning,omitempty"`
+	BrainRemoteEnabled   bool   `json:"brainRemoteEnabled,omitempty"`
+	BrainRemoteConsented bool   `json:"brainRemoteConsented,omitempty"`
+	State                string `json:"state,omitempty"` // "idle" | "connecting" | "ready" | "reconnecting" | "down"
+	LastError            string `json:"lastError,omitempty"`
+	RemoteOS             string `json:"remoteOS,omitempty"`
+	RemoteArch           string `json:"remoteArch,omitempty"`
+	RemoteVersion        string `json:"remoteVersion,omitempty"`
+}
+
+// RemoteListResult returns configured remote host profiles and discovered SSH
+// config aliases.
+type RemoteListResult struct {
+	Hosts      []RemoteHostItem `json:"hosts"`
+	SSHAliases []string         `json:"sshAliases,omitempty"`
+}
+
+// RemoteSaveParams creates or updates a remote host profile in global settings.
+type RemoteSaveParams struct {
+	ID                 string `json:"id"`
+	SSH                string `json:"ssh"`
+	Port               int    `json:"port,omitempty"`
+	Label              string `json:"label,omitempty"`
+	DefaultRoot        string `json:"defaultRoot,omitempty"`
+	ProxyPath          string `json:"proxyPath,omitempty"`
+	Provisioning       string `json:"provisioning,omitempty"`
+	BrainRemoteEnabled *bool  `json:"brainRemoteEnabled,omitempty"`
+	GrantBrainConsent  bool   `json:"grantBrainConsent,omitempty"`
+}
+
+// RemoteIDParams identifies a remote host profile by ID.
+type RemoteIDParams struct {
+	ID string `json:"id"`
+}
+
+// RemoteTestResult reports connectivity, OS/arch, and remote binary probe status.
+type RemoteTestResult struct {
+	OK               bool   `json:"ok"`
+	OS               string `json:"os,omitempty"`
+	Arch             string `json:"arch,omitempty"`
+	Home             string `json:"home,omitempty"`
+	RemoteBinaryPath string `json:"remoteBinaryPath,omitempty"`
+	RemoteVersion    string `json:"remoteVersion,omitempty"`
+	ClientVersion    string `json:"clientVersion,omitempty"`
+	NeedsProvision   bool   `json:"needsProvision,omitempty"`
+	ProvisionSource  string `json:"provisionSource,omitempty"`
+	Error            string `json:"error,omitempty"`
+}
+
+// RemoteProvisionParams installs or updates the remote sagittarius binary after
+// explicit user confirmation.
+type RemoteProvisionParams struct {
+	ID      string `json:"id"`
+	Confirm bool   `json:"confirm"`
+}
+
+// RemoteProvisionResult reports the installed binary location and version.
+type RemoteProvisionResult struct {
+	OK            bool   `json:"ok"`
+	InstalledPath string `json:"installedPath,omitempty"`
+	Version       string `json:"version,omitempty"`
+	Method        string `json:"method,omitempty"`
+}
+
+// RemoteBrowseParams lists directories at Path on host ID (empty Path = remote $HOME).
+type RemoteBrowseParams struct {
+	ID   string `json:"id"`
+	Path string `json:"path,omitempty"`
+}
+
+// RemoteDirEntry describes one entry returned by remote/browse.
+type RemoteDirEntry struct {
+	Name  string `json:"name"`
+	Path  string `json:"path"`
+	IsDir bool   `json:"isDir"`
+}
+
+// RemoteBrowseResult returns the resolved directory path and child entries.
+type RemoteBrowseResult struct {
+	Path    string           `json:"path"`
+	Home    string           `json:"home,omitempty"`
+	Entries []RemoteDirEntry `json:"entries"`
+}

@@ -1,0 +1,1313 @@
+package toolhost
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"log/slog"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"slices"
+	"sort"
+	"strings"
+	"sync"
+	"sync/atomic"
+
+	"github.com/creack/pty"
+
+	"github.com/undeadindustries/sagittarius/internal/tools"
+	"github.com/undeadindustries/sagittarius/internal/version"
+	"github.com/undeadindustries/sagittarius/pkg/protocol"
+	"github.com/undeadindustries/sagittarius/pkg/protocol/jsonrpc"
+)
+
+const (
+	streamReadChunkBytes = 32 * 1024
+)
+
+// ServerOptions configures a ToolHost proxy Server.
+type ServerOptions struct {
+	// Root is the required workspace directory this proxy serves.
+	Root string
+	// HomeDir overrides os.UserHomeDir() for scratch/skill-cache mounts in tests.
+	HomeDir string
+	// AllowUnconfined permits a client policy with BoundaryEnforced=false to
+	// access paths outside Root. False by default (`sagittarius proxy` always
+	// enforces os.Root confinement unless explicitly started unconfined).
+	AllowUnconfined bool
+	// AllowedRoots lists additional confined directories permitted by the host.
+	AllowedRoots []string
+	// BaseEnv overrides login-shell capture when non-nil (for fast unit tests).
+	BaseEnv []string
+	// HostVersion overrides version.String() in initialize responses.
+	HostVersion string
+}
+
+// Server serves the Protocol v2 `host/*` RPC surface over a single JSON-RPC
+// connection (typically `ssh` stdio).
+type Server struct {
+	opts     ServerOptions
+	sandbox  *sandbox
+	envCache *tools.EnvCache
+	local    tools.LocalHost
+	ws       *tools.Workspace
+
+	policyMu sync.RWMutex
+	initDone bool
+
+	uploadsMu sync.Mutex
+	uploads   map[string]*stagedUpload
+
+	procsMu sync.Mutex
+	procs   map[string]*managedProc
+	nextSeq atomic.Uint64
+}
+
+type stagedUpload struct {
+	root    *os.Root // nil only when unconfined
+	tmpPath string   // rel to root when root != nil, else abs
+	dstPath string   // rel to root when root != nil, else abs
+	mode    fs.FileMode
+	file    *os.File
+}
+
+type creditStream struct {
+	mu     sync.Mutex
+	cond   *sync.Cond
+	credit int
+	closed bool
+}
+
+func newCreditStream(initial int) *creditStream {
+	cs := &creditStream{credit: initial}
+	cs.cond = sync.NewCond(&cs.mu)
+	return cs
+}
+
+func (c *creditStream) take(maxBytes int) (int, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for c.credit <= 0 && !c.closed {
+		c.cond.Wait()
+	}
+	if c.closed {
+		return 0, false
+	}
+	n := min(maxBytes, c.credit)
+	c.credit -= n
+	return n, true
+}
+
+func (c *creditStream) grant(n int) {
+	if n <= 0 {
+		return
+	}
+	c.mu.Lock()
+	c.credit += n
+	c.cond.Broadcast()
+	c.mu.Unlock()
+}
+
+func (c *creditStream) close() {
+	c.mu.Lock()
+	c.closed = true
+	c.cond.Broadcast()
+	c.mu.Unlock()
+}
+
+type managedProc struct {
+	id      string
+	pid     int
+	isPTY   bool
+	ptyFile *os.File
+	stdinW  io.WriteCloser
+	cmd     *exec.Cmd
+
+	streams map[string]*creditStream
+
+	stdinMu sync.Mutex
+
+	doneCh   chan struct{}
+	exitCode int
+	waitErr  error
+}
+
+// NewServer constructs a confined ToolHost Server rooted at opts.Root.
+func NewServer(opts ServerOptions) (*Server, error) {
+	if strings.TrimSpace(opts.Root) == "" {
+		return nil, errors.New("toolhost: workspace root is required")
+	}
+	home := strings.TrimSpace(opts.HomeDir)
+	if home == "" {
+		home, _ = os.UserHomeDir()
+	}
+	sbx, err := openSandbox(opts.Root, home, true, opts.AllowedRoots)
+	if err != nil {
+		return nil, err
+	}
+	if len(sbx.mounts) > 0 {
+		sweepStaleTempFiles(sbx.mounts[0].root)
+	}
+
+	var envCache *tools.EnvCache
+	var local tools.LocalHost
+	if opts.BaseEnv != nil {
+		local = tools.LocalHost{BaseEnv: slices.Clone(opts.BaseEnv)}
+	} else {
+		envCache = tools.NewEnvCache()
+		local = envCache.HostFor(sbx.wsRoot)
+	}
+	ws, err := tools.NewWorkspace(sbx.wsRoot, local)
+	if err != nil {
+		_ = sbx.Close()
+		return nil, err
+	}
+
+	return &Server{
+		opts:     opts,
+		sandbox:  sbx,
+		envCache: envCache,
+		local:    local,
+		ws:       ws,
+		uploads:  make(map[string]*stagedUpload),
+		procs:    make(map[string]*managedProc),
+	}, nil
+}
+
+// Root returns the canonical workspace root served by s.
+func (s *Server) Root() string {
+	return s.sandbox.wsRoot
+}
+
+// Close releases os.Root descriptors, aborts uncommitted uploads, and kills
+// any remaining child process groups.
+func (s *Server) Close() error {
+	s.cleanupAll()
+	return s.sandbox.Close()
+}
+
+// Serve binds ToolHost RPC handlers onto rw and serves until ctx is cancelled
+// or rw reaches EOF, cleaning up all uploads and child process groups before
+// returning.
+func (s *Server) Serve(ctx context.Context, rw io.ReadWriteCloser) error {
+	conn := jsonrpc.New(rw)
+	s.registerHandlers(conn)
+	defer s.cleanupAll()
+	err := conn.Serve(ctx)
+	if errors.Is(err, io.EOF) {
+		return nil
+	}
+	return err
+}
+
+func (s *Server) cleanupAll() {
+	s.uploadsMu.Lock()
+	uploads := s.uploads
+	s.uploads = make(map[string]*stagedUpload)
+	s.uploadsMu.Unlock()
+	for _, up := range uploads {
+		abortUpload(up)
+	}
+
+	s.procsMu.Lock()
+	procs := make([]*managedProc, 0, len(s.procs))
+	for _, p := range s.procs {
+		procs = append(procs, p)
+	}
+	s.procsMu.Unlock()
+
+	for _, p := range procs {
+		for _, cs := range p.streams {
+			cs.close()
+		}
+		if p.stdinW != nil {
+			_ = p.stdinW.Close()
+		}
+		if p.ptyFile != nil {
+			_ = p.ptyFile.Close()
+		}
+		killProcessGroupHard(p.pid)
+	}
+}
+
+func abortUpload(up *stagedUpload) {
+	if up == nil {
+		return
+	}
+	if up.file != nil {
+		_ = up.file.Close()
+	}
+	if up.root != nil {
+		_ = up.root.Remove(up.tmpPath)
+	} else if up.tmpPath != "" {
+		_ = os.Remove(up.tmpPath)
+	}
+}
+
+func (s *Server) registerHandlers(conn *jsonrpc.Conn) {
+	wrap := func(method string, fn jsonrpc.Handler) {
+		conn.Handle(method, func(ctx context.Context, raw json.RawMessage) (res any, err error) {
+			defer func() {
+				if rec := recover(); rec != nil {
+					slog.Error("toolhost handler panic recovered", "method", method, "panic", rec)
+					err = &jsonrpc.RPCError{
+						Code:    jsonrpc.ErrInternal,
+						Message: fmt.Sprintf("internal proxy panic in %s", method),
+					}
+				}
+			}()
+			return fn(ctx, raw)
+		})
+	}
+
+	wrap(protocol.MethodInitialize, s.handleInitialize)
+	wrap(protocol.MethodHostInitialize, s.handleInitialize)
+	wrap(protocol.MethodHostInfo, s.handleInfo)
+	wrap(protocol.MethodHostEnv, s.handleEnv)
+	wrap(protocol.MethodHostEnvRefresh, s.handleEnvRefresh)
+	wrap(protocol.MethodHostLookPath, s.handleLookPath)
+	wrap(protocol.MethodHostFSStat, s.handleStat)
+	wrap(protocol.MethodHostFSLstat, s.handleLstat)
+	wrap(protocol.MethodHostFSReadDir, s.handleReadDir)
+	wrap(protocol.MethodHostFSEvalSymlinks, s.handleEvalSymlinks)
+	wrap(protocol.MethodHostFSRead, s.handleRead)
+	wrap(protocol.MethodHostFSWriteBegin, s.handleWriteBegin)
+	wrap(protocol.MethodHostFSWriteChunk, s.handleWriteChunk)
+	wrap(protocol.MethodHostFSWriteCommit, s.handleWriteCommit)
+	wrap(protocol.MethodHostFSWriteAbort, s.handleWriteAbort)
+	wrap(protocol.MethodHostFSMkdirAll, s.handleMkdirAll)
+	wrap(protocol.MethodHostFSRemove, s.handleRemove)
+	wrap(protocol.MethodHostFSRename, s.handleRename)
+	wrap(protocol.MethodHostFSWalk, s.handleWalk)
+	wrap(protocol.MethodHostSymbolsFind, s.handleSymbolsFind)
+	wrap(protocol.MethodHostProcStart, func(ctx context.Context, raw json.RawMessage) (any, error) {
+		return s.handleProcStart(ctx, conn, raw)
+	})
+	wrap(protocol.MethodHostProcWrite, s.handleProcWrite)
+	wrap(protocol.MethodHostProcCloseStdin, s.handleProcCloseStdin)
+	wrap(protocol.MethodHostProcResize, s.handleProcResize)
+	wrap(protocol.MethodHostProcSignal, s.handleProcSignal)
+	wrap(protocol.MethodHostProcWait, s.handleProcWait)
+	wrap(protocol.MethodHostProcAck, s.handleProcAck)
+}
+
+func decodeParams[T any](raw json.RawMessage) (T, error) {
+	var v T
+	if len(raw) == 0 || string(raw) == "null" {
+		return v, nil
+	}
+	if err := json.Unmarshal(raw, &v); err != nil {
+		return v, &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: err.Error()}
+	}
+	return v, nil
+}
+
+func (s *Server) handleInitialize(ctx context.Context, raw json.RawMessage) (any, error) {
+	in, err := decodeParams[protocol.HostInitializeParams](raw)
+	if err != nil {
+		return nil, err
+	}
+	if len(in.ProtocolVersions) > 0 && !slices.Contains(in.ProtocolVersions, protocol.ProtocolVersion) {
+		return nil, &jsonrpc.RPCError{
+			Code:    protocol.ErrCodeVersionMismatch,
+			Message: fmt.Sprintf("unsupported protocol versions %v (host supports %d)", in.ProtocolVersions, protocol.ProtocolVersion),
+		}
+	}
+
+	s.policyMu.Lock()
+	if s.opts.AllowUnconfined && !in.Policy.BoundaryEnforced {
+		s.sandbox.enforce = false
+	} else {
+		s.sandbox.enforce = true
+	}
+	s.sandbox.protectedGlobs = slices.Clone(in.Policy.ProtectedGlobs)
+	s.initDone = true
+	s.policyMu.Unlock()
+
+	info, err := s.hostInfoPayload(ctx)
+	if err != nil {
+		return nil, err
+	}
+	hv := strings.TrimSpace(s.opts.HostVersion)
+	if hv == "" {
+		hv = version.String()
+	}
+	return protocol.HostInitializeResult{
+		ProtocolVersion: protocol.ProtocolVersion,
+		HostVersion:     hv,
+		Capabilities: []string{
+			protocol.HostCapFSWalk,
+			protocol.HostCapSymbolsFind,
+			protocol.HostCapProcPTY,
+		},
+		Info: info,
+	}, nil
+}
+
+func (s *Server) hostInfoPayload(ctx context.Context) (protocol.HostInfoPayload, error) {
+	info, err := s.local.Info(ctx)
+	if err != nil {
+		return protocol.HostInfoPayload{}, err
+	}
+	home := s.sandbox.homeDir
+	if home == "" {
+		home = info.Home
+	}
+	return protocol.HostInfoPayload{
+		OS:       runtime.GOOS,
+		Arch:     runtime.GOARCH,
+		Hostname: info.Hostname,
+		Shell:    info.Shell,
+		Home:     home,
+		TempDir:  filepath.Join(home, ".sagittarius", "tmp"),
+		User:     info.User,
+		Root:     s.sandbox.wsRoot,
+		HasGit:   info.HasGit,
+		HasRg:    info.HasRg,
+	}, nil
+}
+
+func (s *Server) handleInfo(ctx context.Context, _ json.RawMessage) (any, error) {
+	return s.hostInfoPayload(ctx)
+}
+
+func (s *Server) handleEnv(ctx context.Context, _ json.RawMessage) (any, error) {
+	env, err := s.local.Env(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return protocol.HostEnvResult{Env: env}, nil
+}
+
+func (s *Server) handleEnvRefresh(ctx context.Context, _ json.RawMessage) (any, error) {
+	if s.envCache != nil {
+		env, err := s.envCache.Refresh(ctx, s.sandbox.wsRoot)
+		if err != nil {
+			return nil, err
+		}
+		return protocol.HostEnvResult{Env: env}, nil
+	}
+	return s.handleEnv(ctx, nil)
+}
+
+func (s *Server) handleLookPath(_ context.Context, raw json.RawMessage) (any, error) {
+	in, err := decodeParams[protocol.HostLookPathParams](raw)
+	if err != nil {
+		return nil, err
+	}
+	p, err := s.local.LookPath(in.Env, in.Name)
+	if err != nil {
+		return nil, classifyFSError("lookPath", in.Name, fs.ErrNotExist)
+	}
+	return protocol.HostLookPathResult{Path: p}, nil
+}
+
+func toHostFileInfo(fi fs.FileInfo) protocol.HostFileInfo {
+	return protocol.HostFileInfo{
+		Name:    fi.Name(),
+		Size:    fi.Size(),
+		Mode:    uint32(fi.Mode()),
+		ModUnix: fi.ModTime().Unix(),
+		ModNano: int64(fi.ModTime().Nanosecond()),
+		IsDir:   fi.IsDir(),
+		Symlink: fi.Mode()&fs.ModeSymlink != 0,
+	}
+}
+
+func (s *Server) handleStat(_ context.Context, raw json.RawMessage) (any, error) {
+	in, err := decodeParams[protocol.HostPathParams](raw)
+	if err != nil {
+		return nil, err
+	}
+	s.policyMu.RLock()
+	r, rel, err := s.sandbox.resolveMount(in.Path, false)
+	s.policyMu.RUnlock()
+	if err != nil {
+		return nil, err
+	}
+	var fi fs.FileInfo
+	if r != nil {
+		fi, err = r.Stat(rel)
+	} else {
+		fi, err = os.Stat(rel)
+	}
+	if err != nil {
+		return nil, classifyFSError("stat", in.Path, err)
+	}
+	return toHostFileInfo(fi), nil
+}
+
+func (s *Server) handleLstat(_ context.Context, raw json.RawMessage) (any, error) {
+	in, err := decodeParams[protocol.HostPathParams](raw)
+	if err != nil {
+		return nil, err
+	}
+	s.policyMu.RLock()
+	r, rel, err := s.sandbox.resolveMount(in.Path, false)
+	s.policyMu.RUnlock()
+	if err != nil {
+		return nil, err
+	}
+	var fi fs.FileInfo
+	if r != nil {
+		fi, err = r.Lstat(rel)
+	} else {
+		fi, err = os.Lstat(rel)
+	}
+	if err != nil {
+		return nil, classifyFSError("lstat", in.Path, err)
+	}
+	return toHostFileInfo(fi), nil
+}
+
+func (s *Server) handleReadDir(_ context.Context, raw json.RawMessage) (any, error) {
+	in, err := decodeParams[protocol.HostPathParams](raw)
+	if err != nil {
+		return nil, err
+	}
+	s.policyMu.RLock()
+	r, rel, err := s.sandbox.resolveMount(in.Path, false)
+	s.policyMu.RUnlock()
+	if err != nil {
+		return nil, err
+	}
+
+	var entries []fs.DirEntry
+	if r != nil {
+		f, oErr := r.Open(rel)
+		if oErr != nil {
+			return nil, classifyFSError("readDir", in.Path, oErr)
+		}
+		entries, err = f.ReadDir(-1)
+		_ = f.Close()
+		if err != nil {
+			return nil, classifyFSError("readDir", in.Path, err)
+		}
+		sort.Slice(entries, func(i, j int) bool { return entries[i].Name() < entries[j].Name() })
+	} else {
+		entries, err = os.ReadDir(rel)
+		if err != nil {
+			return nil, classifyFSError("readDir", in.Path, err)
+		}
+	}
+
+	out := make([]protocol.HostFileInfo, 0, len(entries))
+	for _, d := range entries {
+		fi, iErr := d.Info()
+		if iErr != nil {
+			out = append(out, protocol.HostFileInfo{
+				Name:    d.Name(),
+				Mode:    uint32(d.Type()),
+				IsDir:   d.IsDir(),
+				Symlink: d.Type()&fs.ModeSymlink != 0,
+			})
+			continue
+		}
+		out = append(out, toHostFileInfo(fi))
+	}
+	return protocol.HostReadDirResult{Entries: out}, nil
+}
+
+func (s *Server) handleEvalSymlinks(_ context.Context, raw json.RawMessage) (any, error) {
+	in, err := decodeParams[protocol.HostPathParams](raw)
+	if err != nil {
+		return nil, err
+	}
+	s.policyMu.RLock()
+	r, rel, err := s.sandbox.resolveMount(in.Path, false)
+	mounts := s.sandbox.mounts
+	s.policyMu.RUnlock()
+	if err != nil {
+		return nil, err
+	}
+
+	if r != nil {
+		var mountAbs string
+		for _, m := range mounts {
+			if m.root == r {
+				mountAbs = m.abs
+				break
+			}
+		}
+		if rel == "." {
+			return protocol.HostEvalSymlinksResult{Path: mountAbs}, nil
+		}
+		// Confined Stat verifies every symlink component stays inside mountAbs.
+		if _, sErr := r.Stat(rel); sErr != nil {
+			return nil, classifyFSError("evalSymlinks", in.Path, sErr)
+		}
+		resolved, eErr := filepath.EvalSymlinks(filepath.Join(mountAbs, rel))
+		if eErr != nil {
+			return nil, classifyFSError("evalSymlinks", in.Path, eErr)
+		}
+		if _, ok := relWithin(mountAbs, resolved); !ok {
+			return nil, rpcPermDenied(fmt.Sprintf("evalSymlinks %q resolved outside confined root", in.Path))
+		}
+		return protocol.HostEvalSymlinksResult{Path: resolved}, nil
+	}
+
+	resolved, eErr := filepath.EvalSymlinks(rel)
+	if eErr != nil {
+		return nil, classifyFSError("evalSymlinks", in.Path, eErr)
+	}
+	return protocol.HostEvalSymlinksResult{Path: resolved}, nil
+}
+
+func (s *Server) handleRead(_ context.Context, raw json.RawMessage) (any, error) {
+	in, err := decodeParams[protocol.HostReadParams](raw)
+	if err != nil {
+		return nil, err
+	}
+	length := in.Length
+	if length <= 0 || length > protocol.ToolHostChunkBytes {
+		length = protocol.ToolHostChunkBytes
+	}
+	if in.Offset < 0 {
+		return nil, &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: "negative offset"}
+	}
+
+	s.policyMu.RLock()
+	r, rel, err := s.sandbox.resolveMount(in.Path, false)
+	s.policyMu.RUnlock()
+	if err != nil {
+		return nil, err
+	}
+
+	var f *os.File
+	if r != nil {
+		f, err = r.Open(rel)
+	} else {
+		f, err = os.Open(rel)
+	}
+	if err != nil {
+		return nil, classifyFSError("read", in.Path, err)
+	}
+	defer func() { _ = f.Close() }()
+
+	fi, sErr := f.Stat()
+	if sErr == nil && fi.IsDir() {
+		return nil, classifyFSError("read", in.Path, fs.ErrInvalid)
+	}
+	if in.Offset > 0 {
+		if _, err := f.Seek(in.Offset, io.SeekStart); err != nil {
+			return nil, classifyFSError("seek", in.Path, err)
+		}
+	}
+
+	buf := make([]byte, length+1)
+	n, rErr := io.ReadFull(f, buf)
+	if rErr != nil && !errors.Is(rErr, io.EOF) && !errors.Is(rErr, io.ErrUnexpectedEOF) {
+		return nil, classifyFSError("read", in.Path, rErr)
+	}
+	eof := n <= length
+	if n > length {
+		n = length
+	}
+	return protocol.HostReadResult{
+		Data: buf[:n],
+		EOF:  eof,
+	}, nil
+}
+
+func newUploadID() string {
+	var b [12]byte
+	_, _ = rand.Read(b[:])
+	return hex.EncodeToString(b[:])
+}
+
+func (s *Server) resolveConfinedWriteRel(r *os.Root, rel, origPath string) (string, error) {
+	if r == nil {
+		return rel, nil
+	}
+	s.policyMu.RLock()
+	wsRoot := s.sandbox.wsRoot
+	globs := slices.Clone(s.sandbox.protectedGlobs)
+	var mountAbs string
+	for _, m := range s.sandbox.mounts {
+		if m.root == r {
+			mountAbs = m.abs
+			break
+		}
+	}
+	s.policyMu.RUnlock()
+
+	lfi, lErr := r.Lstat(rel)
+	if lErr != nil {
+		if isRootEscapeError(lErr) {
+			return "", rpcPermDenied(fmt.Sprintf("write %s: path escapes confined root", origPath))
+		}
+		return rel, nil
+	}
+	if lfi.Mode()&fs.ModeSymlink == 0 {
+		return rel, nil
+	}
+	// Symlink destination exists: verify via confined r.Stat that all hops stay
+	// inside r, then resolve to the underlying intra-root target and re-check
+	// protected write rules so a symlink to .git/hooks cannot bypass them.
+	if _, sErr := r.Stat(rel); sErr != nil {
+		if isRootEscapeError(sErr) {
+			return "", rpcPermDenied(fmt.Sprintf("write %s: symlink escapes confined root", origPath))
+		}
+		linkTarget, rlErr := r.Readlink(rel)
+		if rlErr != nil {
+			return "", classifyFSError("write", origPath, sErr)
+		}
+		cand := linkTarget
+		if !filepath.IsAbs(cand) {
+			cand = filepath.Join(mountAbs, filepath.Dir(rel), cand)
+		}
+		cand = filepath.Clean(cand)
+		candRel, ok := relWithin(mountAbs, cand)
+		if !ok {
+			return "", rpcPermDenied(fmt.Sprintf("write %s: dangling symlink escapes confined root", origPath))
+		}
+		if isProtectedHostWrite(wsRoot, cand, globs) {
+			return "", rpcPermDenied(fmt.Sprintf("writing to protected path %q is not allowed", origPath))
+		}
+		return candRel, nil
+	}
+	resolved, eErr := filepath.EvalSymlinks(filepath.Join(mountAbs, rel))
+	if eErr != nil {
+		return "", classifyFSError("write", origPath, eErr)
+	}
+	resolvedRel, ok := relWithin(mountAbs, resolved)
+	if !ok {
+		return "", rpcPermDenied(fmt.Sprintf("write %s: symlink resolved outside confined root", origPath))
+	}
+	if isProtectedHostWrite(wsRoot, resolved, globs) {
+		return "", rpcPermDenied(fmt.Sprintf("writing to protected path %q is not allowed", origPath))
+	}
+	return resolvedRel, nil
+}
+
+func (s *Server) handleWriteBegin(_ context.Context, raw json.RawMessage) (any, error) {
+	in, err := decodeParams[protocol.HostWriteBeginParams](raw)
+	if err != nil {
+		return nil, err
+	}
+	s.policyMu.RLock()
+	r, rel, err := s.sandbox.resolveMount(in.Path, true)
+	s.policyMu.RUnlock()
+	if err != nil {
+		return nil, err
+	}
+	if r != nil {
+		rel, err = s.resolveConfinedWriteRel(r, rel, in.Path)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	mode := fs.FileMode(in.Mode) & fs.ModePerm
+	if mode == 0 {
+		mode = 0o644
+	}
+	id := newUploadID()
+	tmpName := ".sag-tmp-" + id
+	var tmpPath string
+	var f *os.File
+	if r != nil {
+		parent := filepath.Dir(rel)
+		if parent == "." {
+			tmpPath = tmpName
+		} else {
+			tmpPath = filepath.Join(parent, tmpName)
+		}
+		f, err = r.OpenFile(tmpPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, mode)
+	} else {
+		tmpPath = filepath.Join(filepath.Dir(rel), tmpName)
+		f, err = os.OpenFile(tmpPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, mode)
+	}
+	if err != nil {
+		return nil, classifyFSError("writeBegin", in.Path, err)
+	}
+
+	s.uploadsMu.Lock()
+	s.uploads[id] = &stagedUpload{
+		root:    r,
+		tmpPath: tmpPath,
+		dstPath: rel,
+		mode:    mode,
+		file:    f,
+	}
+	s.uploadsMu.Unlock()
+	return protocol.HostWriteBeginResult{UploadID: id}, nil
+}
+
+func (s *Server) handleWriteChunk(_ context.Context, raw json.RawMessage) (any, error) {
+	in, err := decodeParams[protocol.HostWriteChunkParams](raw)
+	if err != nil {
+		return nil, err
+	}
+	s.uploadsMu.Lock()
+	up, ok := s.uploads[in.UploadID]
+	s.uploadsMu.Unlock()
+	if !ok {
+		return nil, &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: "unknown uploadId"}
+	}
+	if len(in.Data) > 0 {
+		if _, wErr := up.file.Write(in.Data); wErr != nil {
+			return nil, classifyFSError("writeChunk", up.dstPath, wErr)
+		}
+	}
+	return protocol.OKResult{OK: true}, nil
+}
+
+func (s *Server) handleWriteCommit(_ context.Context, raw json.RawMessage) (any, error) {
+	in, err := decodeParams[protocol.HostUploadIDParams](raw)
+	if err != nil {
+		return nil, err
+	}
+	s.uploadsMu.Lock()
+	up, ok := s.uploads[in.UploadID]
+	if ok {
+		delete(s.uploads, in.UploadID)
+	}
+	s.uploadsMu.Unlock()
+	if !ok {
+		return nil, &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: "unknown uploadId"}
+	}
+
+	if syncErr := up.file.Sync(); syncErr != nil {
+		abortUpload(up)
+		return nil, classifyFSError("writeCommit", up.dstPath, syncErr)
+	}
+	if closeErr := up.file.Close(); closeErr != nil {
+		up.file = nil
+		abortUpload(up)
+		return nil, classifyFSError("writeCommit", up.dstPath, closeErr)
+	}
+	up.file = nil
+
+	if up.root != nil {
+		finalDst, dErr := s.resolveConfinedWriteRel(up.root, up.dstPath, up.dstPath)
+		if dErr != nil {
+			abortUpload(up)
+			return nil, dErr
+		}
+		_ = up.root.Chmod(up.tmpPath, up.mode)
+		if rErr := up.root.Rename(up.tmpPath, finalDst); rErr != nil {
+			abortUpload(up)
+			return nil, classifyFSError("writeCommit", finalDst, rErr)
+		}
+	} else {
+		_ = os.Chmod(up.tmpPath, up.mode)
+		if rErr := os.Rename(up.tmpPath, up.dstPath); rErr != nil {
+			abortUpload(up)
+			return nil, classifyFSError("writeCommit", up.dstPath, rErr)
+		}
+	}
+	return protocol.OKResult{OK: true}, nil
+}
+
+func (s *Server) handleWriteAbort(_ context.Context, raw json.RawMessage) (any, error) {
+	in, err := decodeParams[protocol.HostUploadIDParams](raw)
+	if err != nil {
+		return nil, err
+	}
+	s.uploadsMu.Lock()
+	up, ok := s.uploads[in.UploadID]
+	if ok {
+		delete(s.uploads, in.UploadID)
+	}
+	s.uploadsMu.Unlock()
+	if ok {
+		abortUpload(up)
+	}
+	return protocol.OKResult{OK: true}, nil
+}
+
+func (s *Server) handleMkdirAll(_ context.Context, raw json.RawMessage) (any, error) {
+	in, err := decodeParams[protocol.HostMkdirAllParams](raw)
+	if err != nil {
+		return nil, err
+	}
+	s.policyMu.RLock()
+	r, rel, err := s.sandbox.resolveMount(in.Path, true)
+	s.policyMu.RUnlock()
+	if err != nil {
+		return nil, err
+	}
+	mode := fs.FileMode(in.Mode) & fs.ModePerm
+	if mode == 0 {
+		mode = 0o755
+	}
+	if r != nil {
+		if rel == "." {
+			return protocol.OKResult{OK: true}, nil
+		}
+		err = r.MkdirAll(rel, mode)
+	} else {
+		err = os.MkdirAll(rel, mode)
+	}
+	if err != nil {
+		return nil, classifyFSError("mkdirAll", in.Path, err)
+	}
+	return protocol.OKResult{OK: true}, nil
+}
+
+func (s *Server) handleRemove(_ context.Context, raw json.RawMessage) (any, error) {
+	in, err := decodeParams[protocol.HostPathParams](raw)
+	if err != nil {
+		return nil, err
+	}
+	s.policyMu.RLock()
+	r, rel, err := s.sandbox.resolveMount(in.Path, true)
+	s.policyMu.RUnlock()
+	if err != nil {
+		return nil, err
+	}
+	if r != nil {
+		if rel == "." {
+			return nil, rpcPermDenied("cannot remove confined root directory")
+		}
+		err = r.Remove(rel)
+	} else {
+		err = os.Remove(rel)
+	}
+	if err != nil {
+		return nil, classifyFSError("remove", in.Path, err)
+	}
+	return protocol.OKResult{OK: true}, nil
+}
+
+func (s *Server) handleRename(_ context.Context, raw json.RawMessage) (any, error) {
+	in, err := decodeParams[protocol.HostRenameParams](raw)
+	if err != nil {
+		return nil, err
+	}
+	s.policyMu.RLock()
+	oldRoot, oldRel, err := s.sandbox.resolveMount(in.OldPath, true)
+	if err == nil {
+		var newRoot *os.Root
+		var newRel string
+		newRoot, newRel, err = s.sandbox.resolveMount(in.NewPath, true)
+		s.policyMu.RUnlock()
+		if err != nil {
+			return nil, err
+		}
+		if oldRoot != nil || newRoot != nil {
+			if oldRoot != newRoot || oldRel == "." || newRel == "." {
+				return nil, rpcPermDenied("rename across confined roots is not allowed")
+			}
+			if rErr := oldRoot.Rename(oldRel, newRel); rErr != nil {
+				return nil, classifyFSError("rename", in.NewPath, rErr)
+			}
+			return protocol.OKResult{OK: true}, nil
+		}
+		if rErr := os.Rename(oldRel, newRel); rErr != nil {
+			return nil, classifyFSError("rename", in.NewPath, rErr)
+		}
+		return protocol.OKResult{OK: true}, nil
+	}
+	s.policyMu.RUnlock()
+	return nil, err
+}
+
+func (s *Server) handleWalk(ctx context.Context, raw json.RawMessage) (any, error) {
+	in, err := decodeParams[protocol.HostWalkParams](raw)
+	if err != nil {
+		return nil, err
+	}
+	target := in.Root
+	if strings.TrimSpace(target) == "" {
+		target = s.sandbox.wsRoot
+	}
+	s.policyMu.RLock()
+	r, rel, err := s.sandbox.resolveMount(target, false)
+	mounts := s.sandbox.mounts
+	s.policyMu.RUnlock()
+	if err != nil {
+		return nil, err
+	}
+	walkRoot := rel
+	if r != nil {
+		for _, m := range mounts {
+			if m.root == r {
+				walkRoot = filepath.Join(m.abs, rel)
+				break
+			}
+		}
+	}
+	skip := make(map[string]bool, len(in.SkipDirs))
+	for _, d := range in.SkipDirs {
+		skip[d] = true
+	}
+	files, err := s.local.WalkFiles(ctx, walkRoot, skip, in.MaxEntries)
+	if err != nil {
+		return nil, classifyFSError("walk", target, err)
+	}
+	return protocol.HostWalkResult{Files: files}, nil
+}
+
+func (s *Server) handleSymbolsFind(ctx context.Context, raw json.RawMessage) (any, error) {
+	in, err := decodeParams[protocol.HostSymbolsFindParams](raw)
+	if err != nil {
+		return nil, err
+	}
+	s.policyMu.RLock()
+	r, rel, err := s.sandbox.resolveMount(in.SearchPath, false)
+	mounts := s.sandbox.mounts
+	s.policyMu.RUnlock()
+	if err != nil {
+		return nil, err
+	}
+	searchAbs := rel
+	if r != nil {
+		for _, m := range mounts {
+			if m.root == r {
+				searchAbs = filepath.Join(m.abs, rel)
+				break
+			}
+		}
+	}
+	scanned, tags, truncated, err := tools.FindSymbolsLocal(ctx, s.ws, searchAbs, in.Symbol, in.Kind, in.MaxResults)
+	if err != nil {
+		return nil, err
+	}
+	wireTags := make([]protocol.HostSymbolTag, len(tags))
+	for i, t := range tags {
+		wireTags[i] = protocol.HostSymbolTag{
+			Name:     t.Name,
+			Kind:     t.Kind,
+			Category: t.Category,
+			Language: t.Language,
+			Path:     t.Path,
+			Line:     t.Line,
+			Column:   t.Column,
+		}
+	}
+	return protocol.HostSymbolsFindResult{
+		ScannedFiles: scanned,
+		Tags:         wireTags,
+		Truncated:    truncated,
+	}, nil
+}
+
+func (s *Server) handleProcStart(ctx context.Context, conn *jsonrpc.Conn, raw json.RawMessage) (any, error) {
+	in, err := decodeParams[protocol.HostProcStartParams](raw)
+	if err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(in.Path) == "" {
+		return nil, &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: "process path is required"}
+	}
+	workDir := strings.TrimSpace(in.Dir)
+	if workDir == "" {
+		workDir = s.sandbox.wsRoot
+	} else {
+		s.policyMu.RLock()
+		r, rel, rErr := s.sandbox.resolveMount(workDir, false)
+		mounts := s.sandbox.mounts
+		s.policyMu.RUnlock()
+		if rErr != nil {
+			return nil, rErr
+		}
+		if r != nil {
+			for _, m := range mounts {
+				if m.root == r {
+					workDir = filepath.Join(m.abs, rel)
+					break
+				}
+			}
+		} else {
+			workDir = rel
+		}
+	}
+
+	env := in.Env
+	if len(env) == 0 {
+		env, _ = s.local.Env(ctx)
+	}
+	resolvedPath := in.Path
+	if !strings.ContainsRune(resolvedPath, filepath.Separator) {
+		if lp, lErr := s.local.LookPath(env, resolvedPath); lErr == nil {
+			resolvedPath = lp
+		}
+	}
+
+	procID := strings.TrimSpace(in.ProcID)
+	if procID == "" {
+		procID = fmt.Sprintf("p-%d", s.nextSeq.Add(1))
+	}
+	s.procsMu.Lock()
+	if _, dup := s.procs[procID]; dup {
+		s.procsMu.Unlock()
+		return nil, &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: fmt.Sprintf("duplicate procId %q", procID)}
+	}
+	s.procsMu.Unlock()
+
+	cmd := exec.Command(resolvedPath, in.Args...)
+	cmd.Dir = workDir
+	cmd.Env = slices.Clone(env)
+
+	mp := &managedProc{
+		id:      procID,
+		isPTY:   in.PTY,
+		cmd:     cmd,
+		streams: make(map[string]*creditStream),
+		doneCh:  make(chan struct{}),
+	}
+
+	var drainWG sync.WaitGroup
+	streamReader := func(streamName string, rc io.ReadCloser) {
+		cs := newCreditStream(protocol.ToolHostStreamCreditBytes)
+		mp.streams[streamName] = cs
+		drainWG.Add(1)
+		go func() {
+			defer drainWG.Done()
+			defer func() { _ = rc.Close() }()
+			buf := make([]byte, streamReadChunkBytes)
+			for {
+				allowance, ok := cs.take(streamReadChunkBytes)
+				if !ok {
+					return
+				}
+				n, rErr := rc.Read(buf[:allowance])
+				if n > 0 {
+					_ = conn.Notify(context.Background(), protocol.NotifyEvent, protocol.HostEvent{
+						Type:   protocol.EventHostProcOutput,
+						ProcID: procID,
+						Stream: streamName,
+						Data:   slices.Clone(buf[:n]),
+					})
+				}
+				if n < allowance {
+					cs.grant(allowance - n)
+				}
+				if rErr != nil {
+					return
+				}
+			}
+		}()
+	}
+
+	if in.PTY {
+		rows := in.Rows
+		if rows == 0 {
+			rows = 24
+		}
+		cols := in.Cols
+		if cols == 0 {
+			cols = 80
+		}
+		f, startErr := pty.StartWithSize(cmd, &pty.Winsize{Rows: rows, Cols: cols})
+		if startErr != nil {
+			return nil, classifyFSError("proc.start", in.Path, startErr)
+		}
+		mp.ptyFile = f
+		mp.stdinW = f
+		mp.pid = cmd.Process.Pid
+		streamReader("pty", io.NopCloser(f))
+	} else {
+		configureProcGroup(cmd)
+		if in.StdinOpen {
+			stdinPipe, pErr := cmd.StdinPipe()
+			if pErr != nil {
+				return nil, pErr
+			}
+			mp.stdinW = stdinPipe
+		}
+		var outPipe, errPipe io.ReadCloser
+		if in.CaptureOut {
+			var pErr error
+			outPipe, pErr = cmd.StdoutPipe()
+			if pErr != nil {
+				return nil, pErr
+			}
+		}
+		if in.CaptureErr {
+			var pErr error
+			errPipe, pErr = cmd.StderrPipe()
+			if pErr != nil {
+				return nil, pErr
+			}
+		}
+		if startErr := cmd.Start(); startErr != nil {
+			return nil, classifyFSError("proc.start", in.Path, startErr)
+		}
+		mp.pid = cmd.Process.Pid
+		if outPipe != nil {
+			streamReader("stdout", outPipe)
+		}
+		if errPipe != nil {
+			streamReader("stderr", errPipe)
+		}
+	}
+
+	s.procsMu.Lock()
+	s.procs[procID] = mp
+	s.procsMu.Unlock()
+
+	go func() {
+		wErr := cmd.Wait()
+		if mp.ptyFile != nil {
+			// Closing the PTY master unblocks any pending Read in the drain loop.
+			_ = mp.ptyFile.Close()
+		}
+		drainWG.Wait()
+		code := 0
+		if wErr != nil {
+			if c, ok := tools.ExitStatus(wErr); ok {
+				code = c
+			} else {
+				code = -1
+			}
+		}
+		mp.exitCode = code
+		mp.waitErr = wErr
+		close(mp.doneCh)
+		_ = conn.Notify(context.Background(), protocol.NotifyEvent, protocol.HostEvent{
+			Type:     protocol.EventHostProcExit,
+			ProcID:   procID,
+			ExitCode: code,
+		})
+	}()
+
+	return protocol.HostProcStartResult{
+		ProcID: procID,
+		PID:    mp.pid,
+	}, nil
+}
+
+func (s *Server) lookupProc(procID string) (*managedProc, error) {
+	s.procsMu.Lock()
+	mp, ok := s.procs[procID]
+	s.procsMu.Unlock()
+	if !ok {
+		return nil, &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: fmt.Sprintf("unknown procId %q", procID)}
+	}
+	return mp, nil
+}
+
+func (s *Server) handleProcWrite(_ context.Context, raw json.RawMessage) (any, error) {
+	in, err := decodeParams[protocol.HostProcWriteParams](raw)
+	if err != nil {
+		return nil, err
+	}
+	mp, err := s.lookupProc(in.ProcID)
+	if err != nil {
+		return nil, err
+	}
+	mp.stdinMu.Lock()
+	w := mp.stdinW
+	var wErr error
+	if w == nil {
+		wErr = os.ErrClosed
+	} else if len(in.Data) > 0 {
+		_, wErr = w.Write(in.Data)
+	}
+	mp.stdinMu.Unlock()
+	if wErr != nil {
+		return nil, classifyFSError("proc.write", in.ProcID, wErr)
+	}
+	return protocol.OKResult{OK: true}, nil
+}
+
+func (s *Server) handleProcCloseStdin(_ context.Context, raw json.RawMessage) (any, error) {
+	in, err := decodeParams[protocol.HostProcIDParams](raw)
+	if err != nil {
+		return nil, err
+	}
+	mp, err := s.lookupProc(in.ProcID)
+	if err != nil {
+		return nil, err
+	}
+	mp.stdinMu.Lock()
+	if mp.stdinW != nil && !mp.isPTY {
+		_ = mp.stdinW.Close()
+		mp.stdinW = nil
+	}
+	mp.stdinMu.Unlock()
+	return protocol.OKResult{OK: true}, nil
+}
+
+func (s *Server) handleProcResize(_ context.Context, raw json.RawMessage) (any, error) {
+	in, err := decodeParams[protocol.HostProcResizeParams](raw)
+	if err != nil {
+		return nil, err
+	}
+	mp, err := s.lookupProc(in.ProcID)
+	if err != nil {
+		return nil, err
+	}
+	if !mp.isPTY || mp.ptyFile == nil {
+		return nil, &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: "process is not a PTY"}
+	}
+	if err := pty.Setsize(mp.ptyFile, &pty.Winsize{Rows: in.Rows, Cols: in.Cols}); err != nil {
+		return nil, err
+	}
+	return protocol.OKResult{OK: true}, nil
+}
+
+func (s *Server) handleProcSignal(_ context.Context, raw json.RawMessage) (any, error) {
+	in, err := decodeParams[protocol.HostProcSignalParams](raw)
+	if err != nil {
+		return nil, err
+	}
+	pid := in.PID
+	pgid := in.PGID
+	if in.ProcID != "" {
+		mp, lErr := s.lookupProc(in.ProcID)
+		if lErr != nil {
+			return nil, lErr
+		}
+		pid = mp.pid
+		pgid = mp.pid
+	}
+	alive, sigErr := signalProcess(pid, pgid, in.Signal, in.Group)
+	if sigErr != nil {
+		return nil, sigErr
+	}
+	return protocol.HostProcSignalResult{OK: true, Alive: alive}, nil
+}
+
+func (s *Server) handleProcWait(ctx context.Context, raw json.RawMessage) (any, error) {
+	in, err := decodeParams[protocol.HostProcIDParams](raw)
+	if err != nil {
+		return nil, err
+	}
+	mp, err := s.lookupProc(in.ProcID)
+	if err != nil {
+		return nil, err
+	}
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-mp.doneCh:
+	}
+
+	s.procsMu.Lock()
+	delete(s.procs, in.ProcID)
+	s.procsMu.Unlock()
+
+	res := protocol.HostProcWaitResult{ExitCode: mp.exitCode}
+	if mp.waitErr != nil && mp.exitCode == -1 {
+		res.Error = mp.waitErr.Error()
+	}
+	return res, nil
+}
+
+func (s *Server) handleProcAck(_ context.Context, raw json.RawMessage) (any, error) {
+	in, err := decodeParams[protocol.HostProcAckParams](raw)
+	if err != nil {
+		return nil, err
+	}
+	s.procsMu.Lock()
+	mp, ok := s.procs[in.ProcID]
+	s.procsMu.Unlock()
+	if !ok {
+		return protocol.OKResult{OK: true}, nil
+	}
+	if cs, exists := mp.streams[in.Stream]; exists {
+		cs.grant(in.Bytes)
+	}
+	return protocol.OKResult{OK: true}, nil
+}

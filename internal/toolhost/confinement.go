@@ -1,0 +1,300 @@
+package toolhost
+
+import (
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"path"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/undeadindustries/sagittarius/internal/tools"
+	"github.com/undeadindustries/sagittarius/pkg/protocol"
+	"github.com/undeadindustries/sagittarius/pkg/protocol/jsonrpc"
+)
+
+const staleTempFileAge = time.Hour
+
+// errorKind tags filesystem error classifications in RPCError.Data so
+// RemoteHost maps wire errors back to fs.ErrNotExist / fs.ErrPermission /
+// fs.ErrExist / fs.ErrInvalid accurately.
+type errorData struct {
+	Kind string `json:"kind,omitempty"`
+}
+
+func rpcPermDenied(msg string) *jsonrpc.RPCError {
+	return &jsonrpc.RPCError{
+		Code:    protocol.ErrCodePermissionDenied,
+		Message: msg,
+		Data:    errorData{Kind: "permission"},
+	}
+}
+
+func classifyFSError(op, p string, err error) error {
+	if err == nil {
+		return nil
+	}
+	var rpcErr *jsonrpc.RPCError
+	if errors.As(err, &rpcErr) {
+		return rpcErr
+	}
+	// Go's os.Root surfaces path/symlink escapes with "path escapes from parent".
+	if isRootEscapeError(err) {
+		return rpcPermDenied(fmt.Sprintf("%s %s: path escapes confined workspace root", op, p))
+	}
+	switch {
+	case errors.Is(err, fs.ErrPermission):
+		return &jsonrpc.RPCError{
+			Code:    protocol.ErrCodePermissionDenied,
+			Message: err.Error(),
+			Data:    errorData{Kind: "permission"},
+		}
+	case errors.Is(err, fs.ErrNotExist):
+		return &jsonrpc.RPCError{
+			Code:    jsonrpc.ErrInternal,
+			Message: err.Error(),
+			Data:    errorData{Kind: "not_exist"},
+		}
+	case errors.Is(err, fs.ErrExist):
+		return &jsonrpc.RPCError{
+			Code:    jsonrpc.ErrInternal,
+			Message: err.Error(),
+			Data:    errorData{Kind: "exist"},
+		}
+	case errors.Is(err, fs.ErrInvalid):
+		return &jsonrpc.RPCError{
+			Code:    jsonrpc.ErrInvalidParams,
+			Message: err.Error(),
+			Data:    errorData{Kind: "invalid"},
+		}
+	default:
+		return &jsonrpc.RPCError{
+			Code:    jsonrpc.ErrInternal,
+			Message: err.Error(),
+		}
+	}
+}
+
+func isRootEscapeError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "path escapes from parent") ||
+		strings.Contains(msg, "invalid path")
+}
+
+// confinedMount pairs an absolute base directory with its kernel-confined
+// *os.Root handle.
+type confinedMount struct {
+	abs      string
+	root     *os.Root
+	readOnly bool
+}
+
+// sandbox enforces workspace and scratch-directory confinement using os.Root.
+type sandbox struct {
+	wsRoot         string
+	homeDir        string
+	enforce        bool
+	protectedGlobs []string
+	mounts         []confinedMount
+}
+
+func openSandbox(wsRoot, homeDir string, enforce bool, extraAllowedRoots []string) (*sandbox, error) {
+	cleanWS, err := filepath.EvalSymlinks(filepath.Clean(wsRoot))
+	if err != nil {
+		return nil, fmt.Errorf("toolhost: eval workspace root %q: %w", wsRoot, err)
+	}
+	info, err := os.Stat(cleanWS)
+	if err != nil {
+		return nil, fmt.Errorf("toolhost: stat workspace root %q: %w", cleanWS, err)
+	}
+	if !info.IsDir() {
+		return nil, fmt.Errorf("toolhost: workspace root %q is not a directory", cleanWS)
+	}
+
+	wsOSRoot, err := os.OpenRoot(cleanWS)
+	if err != nil {
+		return nil, fmt.Errorf("toolhost: open os.Root %q: %w", cleanWS, err)
+	}
+	mounts := []confinedMount{{abs: cleanWS, root: wsOSRoot}}
+
+	closeMounts := func() {
+		for _, m := range mounts {
+			_ = m.root.Close()
+		}
+	}
+
+	if strings.TrimSpace(homeDir) != "" {
+		for _, sub := range []string{
+			filepath.Join(homeDir, ".sagittarius", "tmp"),
+			filepath.Join(homeDir, ".sagittarius", "cache", "skills"),
+		} {
+			if err := os.MkdirAll(sub, 0o700); err == nil {
+				if realSub, rErr := filepath.EvalSymlinks(sub); rErr == nil {
+					if r, oErr := os.OpenRoot(realSub); oErr == nil {
+						mounts = append(mounts, confinedMount{abs: realSub, root: r})
+					}
+				}
+			}
+		}
+	}
+
+	for _, rawExtra := range extraAllowedRoots {
+		if strings.TrimSpace(rawExtra) == "" {
+			continue
+		}
+		realExtra, rErr := filepath.EvalSymlinks(filepath.Clean(rawExtra))
+		if rErr != nil {
+			continue
+		}
+		r, oErr := os.OpenRoot(realExtra)
+		if oErr != nil {
+			closeMounts()
+			return nil, fmt.Errorf("toolhost: open allowed root %q: %w", realExtra, oErr)
+		}
+		mounts = append(mounts, confinedMount{abs: realExtra, root: r})
+	}
+
+	return &sandbox{
+		wsRoot:  cleanWS,
+		homeDir: strings.TrimSpace(homeDir),
+		enforce: enforce,
+		mounts:  mounts,
+	}, nil
+}
+
+func (s *sandbox) Close() error {
+	var first error
+	for _, m := range s.mounts {
+		if err := m.root.Close(); err != nil && first == nil {
+			first = err
+		}
+	}
+	return first
+}
+
+// resolveMount maps targetPath onto an open (*os.Root, relPath) pair.
+// When write is true, protected paths (.sagittarius/snapshots, .git/hooks,
+// .git/config, and policy ProtectedGlobs) are always rejected.
+func (s *sandbox) resolveMount(targetPath string, write bool) (*os.Root, string, error) {
+	if strings.TrimSpace(targetPath) == "" || strings.ContainsRune(targetPath, 0) {
+		return nil, "", rpcPermDenied("invalid empty or NUL-containing path")
+	}
+	abs := targetPath
+	if !filepath.IsAbs(abs) {
+		abs = filepath.Join(s.wsRoot, abs)
+	}
+	abs = filepath.Clean(abs)
+
+	if write && isProtectedHostWrite(s.wsRoot, abs, s.protectedGlobs) {
+		return nil, "", rpcPermDenied(fmt.Sprintf("writing to protected path %q is not allowed", targetPath))
+	}
+
+	for _, m := range s.mounts {
+		rel, ok := relWithin(m.abs, abs)
+		if !ok {
+			continue
+		}
+		if write && m.readOnly {
+			return nil, "", rpcPermDenied(fmt.Sprintf("path %q is read-only", targetPath))
+		}
+		return m.root, rel, nil
+	}
+
+	// Permit read-only access to exact ancestor AGENTS.md files between homeDir
+	// and wsRoot so upward standards discovery works without exposing sibling
+	// directories or dotfiles.
+	if !write && filepath.Base(abs) == "AGENTS.md" && s.isAllowedAncestorDir(filepath.Dir(abs)) {
+		return nil, abs, nil
+	}
+
+	if !s.enforce {
+		return nil, abs, nil
+	}
+	return nil, "", rpcPermDenied(fmt.Sprintf("path %q is outside confined workspace root %q", targetPath, s.wsRoot))
+}
+
+func (s *sandbox) isAllowedAncestorDir(dir string) bool {
+	cleanDir := filepath.Clean(dir)
+	if _, ok := relWithin(cleanDir, s.wsRoot); !ok {
+		return false
+	}
+	if s.homeDir != "" {
+		cleanHome := filepath.Clean(s.homeDir)
+		if realHome, err := filepath.EvalSymlinks(cleanHome); err == nil {
+			cleanHome = realHome
+		}
+		if _, ok := relWithin(cleanHome, cleanDir); !ok {
+			return false
+		}
+	}
+	return true
+}
+
+func isProtectedHostWrite(wsRoot, absPath string, extraGlobs []string) bool {
+	if tools.IsProtectedWritePath(wsRoot, absPath) {
+		return true
+	}
+	rel, ok := relWithin(wsRoot, absPath)
+	if !ok {
+		return false
+	}
+	slashRel := filepath.ToSlash(rel)
+	if slashRel == ".git/config" || strings.HasPrefix(slashRel, ".git/hooks/") || slashRel == ".git/hooks" {
+		return true
+	}
+	for _, g := range extraGlobs {
+		g = strings.TrimSpace(g)
+		if g == "" {
+			continue
+		}
+		if matched, _ := path.Match(g, slashRel); matched {
+			return true
+		}
+	}
+	return false
+}
+
+func relWithin(base, target string) (string, bool) {
+	rel, err := filepath.Rel(base, target)
+	if err != nil {
+		return "", false
+	}
+	if rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+		return "", false
+	}
+	return rel, true
+}
+
+// sweepStaleTempFiles removes orphaned `.sag-tmp-*` staged write files inside
+// root older than staleTempFileAge.
+func sweepStaleTempFiles(r *os.Root) {
+	if r == nil {
+		return
+	}
+	cutoff := time.Now().Add(-staleTempFileAge)
+	_ = fs.WalkDir(r.FS(), ".", func(p string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return nil
+		}
+		if d.IsDir() {
+			if p != "." && (d.Name() == ".git" || d.Name() == "node_modules" || d.Name() == "vendor") {
+				return fs.SkipDir
+			}
+			return nil
+		}
+		if !strings.HasPrefix(d.Name(), ".sag-tmp-") {
+			return nil
+		}
+		info, err := r.Lstat(p)
+		if err != nil || !info.Mode().IsRegular() || info.ModTime().After(cutoff) {
+			return nil
+		}
+		_ = r.Remove(p)
+		return nil
+	})
+}

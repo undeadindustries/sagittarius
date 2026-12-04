@@ -390,6 +390,12 @@
         "exitCode": {
           "type": "integer"
         },
+        "hostId": {
+          "type": "string"
+        },
+        "hostState": {
+          "type": "string"
+        },
         "interaction": {
           "$ref": "#/$defs/InteractionPayload"
         },
@@ -441,6 +447,691 @@
       },
       "required": [
         "type"
+      ],
+      "type": "object"
+    },
+    "HostEnvResult": {
+      "additionalProperties": false,
+      "properties": {
+        "env": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "env"
+      ],
+      "type": "object"
+    },
+    "HostEvalSymlinksResult": {
+      "additionalProperties": false,
+      "properties": {
+        "path": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "path"
+      ],
+      "type": "object"
+    },
+    "HostEvent": {
+      "additionalProperties": false,
+      "properties": {
+        "data": {
+          "contentEncoding": "base64",
+          "type": "string"
+        },
+        "exitCode": {
+          "type": "integer"
+        },
+        "procId": {
+          "type": "string"
+        },
+        "stream": {
+          "type": "string"
+        },
+        "type": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "procId",
+        "type"
+      ],
+      "type": "object"
+    },
+    "HostFileInfo": {
+      "additionalProperties": false,
+      "properties": {
+        "isDir": {
+          "type": "boolean"
+        },
+        "modNano": {
+          "type": "integer"
+        },
+        "modUnix": {
+          "type": "integer"
+        },
+        "mode": {
+          "type": "integer"
+        },
+        "name": {
+          "type": "string"
+        },
+        "size": {
+          "type": "integer"
+        },
+        "symlink": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "isDir",
+        "modUnix",
+        "mode",
+        "name",
+        "size"
+      ],
+      "type": "object"
+    },
+    "HostInfoPayload": {
+      "additionalProperties": false,
+      "properties": {
+        "arch": {
+          "type": "string"
+        },
+        "hasGit": {
+          "type": "boolean"
+        },
+        "hasRg": {
+          "type": "boolean"
+        },
+        "home": {
+          "type": "string"
+        },
+        "hostname": {
+          "type": "string"
+        },
+        "kernel": {
+          "type": "string"
+        },
+        "os": {
+          "type": "string"
+        },
+        "root": {
+          "type": "string"
+        },
+        "shell": {
+          "type": "string"
+        },
+        "tempDir": {
+          "type": "string"
+        },
+        "user": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "arch",
+        "os"
+      ],
+      "type": "object"
+    },
+    "HostInitializeParams": {
+      "additionalProperties": false,
+      "properties": {
+        "clientVersion": {
+          "type": "string"
+        },
+        "policy": {
+          "$ref": "#/$defs/HostPolicy"
+        },
+        "protocolVersions": {
+          "items": {
+            "type": "integer"
+          },
+          "type": "array"
+        },
+        "role": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "policy",
+        "protocolVersions",
+        "role"
+      ],
+      "type": "object"
+    },
+    "HostInitializeResult": {
+      "additionalProperties": false,
+      "properties": {
+        "capabilities": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "hostVersion": {
+          "type": "string"
+        },
+        "info": {
+          "$ref": "#/$defs/HostInfoPayload"
+        },
+        "protocolVersion": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "hostVersion",
+        "info",
+        "protocolVersion"
+      ],
+      "type": "object"
+    },
+    "HostLookPathParams": {
+      "additionalProperties": false,
+      "properties": {
+        "env": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "name": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "type": "object"
+    },
+    "HostLookPathResult": {
+      "additionalProperties": false,
+      "properties": {
+        "path": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "path"
+      ],
+      "type": "object"
+    },
+    "HostMkdirAllParams": {
+      "additionalProperties": false,
+      "properties": {
+        "mode": {
+          "type": "integer"
+        },
+        "path": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "mode",
+        "path"
+      ],
+      "type": "object"
+    },
+    "HostPathParams": {
+      "additionalProperties": false,
+      "properties": {
+        "path": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "path"
+      ],
+      "type": "object"
+    },
+    "HostPolicy": {
+      "additionalProperties": false,
+      "properties": {
+        "allowedRoots": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "boundaryEnforced": {
+          "type": "boolean"
+        },
+        "protectedGlobs": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "boundaryEnforced"
+      ],
+      "type": "object"
+    },
+    "HostProcAckParams": {
+      "additionalProperties": false,
+      "properties": {
+        "bytes": {
+          "type": "integer"
+        },
+        "procId": {
+          "type": "string"
+        },
+        "stream": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "bytes",
+        "procId",
+        "stream"
+      ],
+      "type": "object"
+    },
+    "HostProcIDParams": {
+      "additionalProperties": false,
+      "properties": {
+        "procId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "procId"
+      ],
+      "type": "object"
+    },
+    "HostProcResizeParams": {
+      "additionalProperties": false,
+      "properties": {
+        "cols": {
+          "type": "integer"
+        },
+        "procId": {
+          "type": "string"
+        },
+        "rows": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "cols",
+        "procId",
+        "rows"
+      ],
+      "type": "object"
+    },
+    "HostProcSignalParams": {
+      "additionalProperties": false,
+      "properties": {
+        "group": {
+          "type": "boolean"
+        },
+        "pgid": {
+          "type": "integer"
+        },
+        "pid": {
+          "type": "integer"
+        },
+        "procId": {
+          "type": "string"
+        },
+        "signal": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "signal"
+      ],
+      "type": "object"
+    },
+    "HostProcSignalResult": {
+      "additionalProperties": false,
+      "properties": {
+        "alive": {
+          "type": "boolean"
+        },
+        "ok": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "ok"
+      ],
+      "type": "object"
+    },
+    "HostProcStartParams": {
+      "additionalProperties": false,
+      "properties": {
+        "args": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "captureErr": {
+          "type": "boolean"
+        },
+        "captureOut": {
+          "type": "boolean"
+        },
+        "cols": {
+          "type": "integer"
+        },
+        "dir": {
+          "type": "string"
+        },
+        "env": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "path": {
+          "type": "string"
+        },
+        "procId": {
+          "type": "string"
+        },
+        "pty": {
+          "type": "boolean"
+        },
+        "rows": {
+          "type": "integer"
+        },
+        "stdinOpen": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "path"
+      ],
+      "type": "object"
+    },
+    "HostProcStartResult": {
+      "additionalProperties": false,
+      "properties": {
+        "pid": {
+          "type": "integer"
+        },
+        "procId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "pid",
+        "procId"
+      ],
+      "type": "object"
+    },
+    "HostProcWaitResult": {
+      "additionalProperties": false,
+      "properties": {
+        "error": {
+          "type": "string"
+        },
+        "exitCode": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "exitCode"
+      ],
+      "type": "object"
+    },
+    "HostProcWriteParams": {
+      "additionalProperties": false,
+      "properties": {
+        "data": {
+          "contentEncoding": "base64",
+          "type": "string"
+        },
+        "procId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "data",
+        "procId"
+      ],
+      "type": "object"
+    },
+    "HostReadDirResult": {
+      "additionalProperties": false,
+      "properties": {
+        "entries": {
+          "items": {
+            "$ref": "#/$defs/HostFileInfo"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "entries"
+      ],
+      "type": "object"
+    },
+    "HostReadParams": {
+      "additionalProperties": false,
+      "properties": {
+        "length": {
+          "type": "integer"
+        },
+        "offset": {
+          "type": "integer"
+        },
+        "path": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "length",
+        "path"
+      ],
+      "type": "object"
+    },
+    "HostReadResult": {
+      "additionalProperties": false,
+      "properties": {
+        "data": {
+          "contentEncoding": "base64",
+          "type": "string"
+        },
+        "eof": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "eof"
+      ],
+      "type": "object"
+    },
+    "HostRenameParams": {
+      "additionalProperties": false,
+      "properties": {
+        "newPath": {
+          "type": "string"
+        },
+        "oldPath": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "newPath",
+        "oldPath"
+      ],
+      "type": "object"
+    },
+    "HostSymbolTag": {
+      "additionalProperties": false,
+      "properties": {
+        "category": {
+          "type": "string"
+        },
+        "column": {
+          "type": "integer"
+        },
+        "kind": {
+          "type": "string"
+        },
+        "language": {
+          "type": "string"
+        },
+        "line": {
+          "type": "integer"
+        },
+        "name": {
+          "type": "string"
+        },
+        "path": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "kind",
+        "line",
+        "name",
+        "path"
+      ],
+      "type": "object"
+    },
+    "HostSymbolsFindParams": {
+      "additionalProperties": false,
+      "properties": {
+        "kind": {
+          "type": "string"
+        },
+        "maxResults": {
+          "type": "integer"
+        },
+        "searchPath": {
+          "type": "string"
+        },
+        "symbol": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "searchPath"
+      ],
+      "type": "object"
+    },
+    "HostSymbolsFindResult": {
+      "additionalProperties": false,
+      "properties": {
+        "scannedFiles": {
+          "type": "integer"
+        },
+        "tags": {
+          "items": {
+            "$ref": "#/$defs/HostSymbolTag"
+          },
+          "type": "array"
+        },
+        "truncated": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "scannedFiles",
+        "tags"
+      ],
+      "type": "object"
+    },
+    "HostUploadIDParams": {
+      "additionalProperties": false,
+      "properties": {
+        "uploadId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "uploadId"
+      ],
+      "type": "object"
+    },
+    "HostWalkParams": {
+      "additionalProperties": false,
+      "properties": {
+        "maxEntries": {
+          "type": "integer"
+        },
+        "root": {
+          "type": "string"
+        },
+        "skipDirs": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "root"
+      ],
+      "type": "object"
+    },
+    "HostWalkResult": {
+      "additionalProperties": false,
+      "properties": {
+        "files": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "files"
+      ],
+      "type": "object"
+    },
+    "HostWriteBeginParams": {
+      "additionalProperties": false,
+      "properties": {
+        "mode": {
+          "type": "integer"
+        },
+        "path": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "mode",
+        "path"
+      ],
+      "type": "object"
+    },
+    "HostWriteBeginResult": {
+      "additionalProperties": false,
+      "properties": {
+        "uploadId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "uploadId"
+      ],
+      "type": "object"
+    },
+    "HostWriteChunkParams": {
+      "additionalProperties": false,
+      "properties": {
+        "data": {
+          "contentEncoding": "base64",
+          "type": "string"
+        },
+        "uploadId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "uploadId"
       ],
       "type": "object"
     },
@@ -1208,6 +1899,9 @@
         "gitInit": {
           "type": "boolean"
         },
+        "hostId": {
+          "type": "string"
+        },
         "path": {
           "type": "string"
         }
@@ -1235,6 +1929,9 @@
     "ProjectOpenParams": {
       "additionalProperties": false,
       "properties": {
+        "hostId": {
+          "type": "string"
+        },
         "root": {
           "type": "string"
         }
@@ -1247,6 +1944,9 @@
     "ProjectRef": {
       "additionalProperties": false,
       "properties": {
+        "hostId": {
+          "type": "string"
+        },
         "root": {
           "type": "string"
         },
@@ -1812,6 +2512,261 @@
       ],
       "type": "object"
     },
+    "RemoteBrowseParams": {
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "path": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id"
+      ],
+      "type": "object"
+    },
+    "RemoteBrowseResult": {
+      "additionalProperties": false,
+      "properties": {
+        "entries": {
+          "items": {
+            "$ref": "#/$defs/RemoteDirEntry"
+          },
+          "type": "array"
+        },
+        "home": {
+          "type": "string"
+        },
+        "path": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "entries",
+        "path"
+      ],
+      "type": "object"
+    },
+    "RemoteDirEntry": {
+      "additionalProperties": false,
+      "properties": {
+        "isDir": {
+          "type": "boolean"
+        },
+        "name": {
+          "type": "string"
+        },
+        "path": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "isDir",
+        "name",
+        "path"
+      ],
+      "type": "object"
+    },
+    "RemoteHostItem": {
+      "additionalProperties": false,
+      "properties": {
+        "brainRemoteConsented": {
+          "type": "boolean"
+        },
+        "brainRemoteEnabled": {
+          "type": "boolean"
+        },
+        "defaultRoot": {
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "label": {
+          "type": "string"
+        },
+        "lastError": {
+          "type": "string"
+        },
+        "port": {
+          "type": "integer"
+        },
+        "provisioning": {
+          "type": "string"
+        },
+        "proxyPath": {
+          "type": "string"
+        },
+        "remoteArch": {
+          "type": "string"
+        },
+        "remoteOS": {
+          "type": "string"
+        },
+        "remoteVersion": {
+          "type": "string"
+        },
+        "ssh": {
+          "type": "string"
+        },
+        "state": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "ssh"
+      ],
+      "type": "object"
+    },
+    "RemoteIDParams": {
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id"
+      ],
+      "type": "object"
+    },
+    "RemoteListResult": {
+      "additionalProperties": false,
+      "properties": {
+        "hosts": {
+          "items": {
+            "$ref": "#/$defs/RemoteHostItem"
+          },
+          "type": "array"
+        },
+        "sshAliases": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "hosts"
+      ],
+      "type": "object"
+    },
+    "RemoteProvisionParams": {
+      "additionalProperties": false,
+      "properties": {
+        "confirm": {
+          "type": "boolean"
+        },
+        "id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "confirm",
+        "id"
+      ],
+      "type": "object"
+    },
+    "RemoteProvisionResult": {
+      "additionalProperties": false,
+      "properties": {
+        "installedPath": {
+          "type": "string"
+        },
+        "method": {
+          "type": "string"
+        },
+        "ok": {
+          "type": "boolean"
+        },
+        "version": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "ok"
+      ],
+      "type": "object"
+    },
+    "RemoteSaveParams": {
+      "additionalProperties": false,
+      "properties": {
+        "brainRemoteEnabled": {
+          "type": "boolean"
+        },
+        "defaultRoot": {
+          "type": "string"
+        },
+        "grantBrainConsent": {
+          "type": "boolean"
+        },
+        "id": {
+          "type": "string"
+        },
+        "label": {
+          "type": "string"
+        },
+        "port": {
+          "type": "integer"
+        },
+        "provisioning": {
+          "type": "string"
+        },
+        "proxyPath": {
+          "type": "string"
+        },
+        "ssh": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "ssh"
+      ],
+      "type": "object"
+    },
+    "RemoteTestResult": {
+      "additionalProperties": false,
+      "properties": {
+        "arch": {
+          "type": "string"
+        },
+        "clientVersion": {
+          "type": "string"
+        },
+        "error": {
+          "type": "string"
+        },
+        "home": {
+          "type": "string"
+        },
+        "needsProvision": {
+          "type": "boolean"
+        },
+        "ok": {
+          "type": "boolean"
+        },
+        "os": {
+          "type": "string"
+        },
+        "provisionSource": {
+          "type": "string"
+        },
+        "remoteBinaryPath": {
+          "type": "string"
+        },
+        "remoteVersion": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "ok"
+      ],
+      "type": "object"
+    },
     "SessionAttachParams": {
       "additionalProperties": false,
       "properties": {
@@ -1857,6 +2812,9 @@
       "properties": {
         "created": {
           "type": "boolean"
+        },
+        "hostId": {
+          "type": "string"
         },
         "latestSeq": {
           "type": "integer"
@@ -1919,6 +2877,9 @@
     "SessionListParams": {
       "additionalProperties": false,
       "properties": {
+        "hostId": {
+          "type": "string"
+        },
         "root": {
           "type": "string"
         },
@@ -2003,6 +2964,9 @@
         "approval": {
           "type": "string"
         },
+        "hostId": {
+          "type": "string"
+        },
         "mode": {
           "type": "string"
         },
@@ -2028,6 +2992,9 @@
       "additionalProperties": false,
       "properties": {
         "approval": {
+          "type": "string"
+        },
+        "hostId": {
           "type": "string"
         },
         "mode": {
@@ -2091,6 +3058,9 @@
       "additionalProperties": false,
       "properties": {
         "branch": {
+          "type": "string"
+        },
+        "hostId": {
           "type": "string"
         },
         "live": {
@@ -2369,6 +3339,9 @@
     "StatusSnapshot": {
       "additionalProperties": false,
       "properties": {
+        "brainRemote": {
+          "type": "boolean"
+        },
         "defaultReasoningEffort": {
           "type": "string"
         },
@@ -2379,6 +3352,12 @@
           "type": "string"
         },
         "grillStatus": {
+          "type": "string"
+        },
+        "hostId": {
+          "type": "string"
+        },
+        "hostState": {
           "type": "string"
         },
         "left": {

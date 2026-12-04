@@ -1,0 +1,295 @@
+package toolhost_test
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io/fs"
+	"net"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strconv"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/undeadindustries/sagittarius/internal/toolhost"
+	"github.com/undeadindustries/sagittarius/internal/tools"
+	"github.com/undeadindustries/sagittarius/internal/tools/hosttest"
+	"github.com/undeadindustries/sagittarius/pkg/protocol"
+	"github.com/undeadindustries/sagittarius/pkg/protocol/jsonrpc"
+)
+
+func setupPipeToolHost(t *testing.T) (string, *toolhost.Server, *toolhost.RemoteHost) {
+	t.Helper()
+	base := t.TempDir()
+	home := filepath.Join(base, "home")
+	wsRoot := filepath.Join(home, "proj")
+	if err := os.MkdirAll(wsRoot, 0o755); err != nil {
+		t.Fatalf("MkdirAll wsRoot: %v", err)
+	}
+	realRoot, err := filepath.EvalSymlinks(wsRoot)
+	if err != nil {
+		t.Fatalf("EvalSymlinks wsRoot: %v", err)
+	}
+
+	srv, err := toolhost.NewServer(toolhost.ServerOptions{
+		Root:        realRoot,
+		HomeDir:     home,
+		BaseEnv:     os.Environ(),
+		HostVersion: "v2.0.0-test",
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+
+	clientConn, serverConn := net.Pipe()
+	ctx, cancel := context.WithCancel(context.Background())
+
+	serveDone := make(chan struct{})
+	go func() {
+		defer close(serveDone)
+		_ = srv.Serve(ctx, serverConn)
+		_ = serverConn.Close()
+	}()
+
+	rh, err := toolhost.Connect(ctx, clientConn, toolhost.RemoteOptions{
+		HostID:        "pipe-host",
+		ClientVersion: "v2.0.0-test",
+		Policy:        protocol.HostPolicy{BoundaryEnforced: true},
+	})
+	if err != nil {
+		cancel()
+		_ = clientConn.Close()
+		_ = srv.Close()
+		t.Fatalf("Connect: %v", err)
+	}
+
+	t.Cleanup(func() {
+		_ = rh.Close()
+		cancel()
+		_ = clientConn.Close()
+		<-serveDone
+		_ = srv.Close()
+	})
+	return realRoot, srv, rh
+}
+
+func TestConformance_LocalHost(t *testing.T) {
+	hosttest.RunSuite(t, func(t *testing.T) (string, tools.Host) {
+		root := t.TempDir()
+		real, err := filepath.EvalSymlinks(root)
+		if err != nil {
+			t.Fatalf("EvalSymlinks: %v", err)
+		}
+		return real, tools.LocalHost{}
+	})
+}
+
+func TestConformance_RemoteHostOverPipe(t *testing.T) {
+	hosttest.RunSuite(t, func(t *testing.T) (string, tools.Host) {
+		root, _, rh := setupPipeToolHost(t)
+		return root, rh
+	})
+}
+
+func TestServerConfinement_BlocksTraversalSymlinkEscapeAndProtectedPaths(t *testing.T) {
+	root, _, rh := setupPipeToolHost(t)
+
+	outsideDir := t.TempDir()
+	outsideSecret := filepath.Join(outsideDir, "secret.txt")
+	if err := os.WriteFile(outsideSecret, []byte("TOP_SECRET"), 0o600); err != nil {
+		t.Fatalf("seed outside secret: %v", err)
+	}
+
+	t.Run("dotdot_traversal_refused", func(t *testing.T) {
+		_, err := rh.ReadFile(filepath.Join(root, "..", "..", "secret.txt"))
+		if !errors.Is(err, fs.ErrPermission) {
+			t.Fatalf("ReadFile(..) = %v, want fs.ErrPermission", err)
+		}
+		if err := rh.WriteFile(outsideSecret, []byte("pwned"), 0o600); !errors.Is(err, fs.ErrPermission) {
+			t.Fatalf("WriteFile(outside) = %v, want fs.ErrPermission", err)
+		}
+	})
+
+	if runtime.GOOS != "windows" {
+		t.Run("symlink_inside_root_pointing_outside_refused", func(t *testing.T) {
+			escapeLink := filepath.Join(root, "escape-link")
+			if err := os.Symlink(outsideSecret, escapeLink); err != nil {
+				t.Fatalf("os.Symlink: %v", err)
+			}
+			if _, err := rh.ReadFile(escapeLink); !errors.Is(err, fs.ErrPermission) {
+				t.Fatalf("ReadFile(escape-link) = %v, want fs.ErrPermission", err)
+			}
+			if _, err := rh.Stat(escapeLink); !errors.Is(err, fs.ErrPermission) {
+				t.Fatalf("Stat(escape-link) = %v, want fs.ErrPermission", err)
+			}
+			if _, err := rh.EvalSymlinks(escapeLink); !errors.Is(err, fs.ErrPermission) {
+				t.Fatalf("EvalSymlinks(escape-link) = %v, want fs.ErrPermission", err)
+			}
+			if err := rh.WriteFile(escapeLink, []byte("overwrite"), 0o600); !errors.Is(err, fs.ErrPermission) {
+				t.Fatalf("WriteFile(escape-link) = %v, want fs.ErrPermission", err)
+			}
+
+			// Symlink inside root pointing to a protected .git/hooks target must also be refused.
+			_ = os.MkdirAll(filepath.Join(root, ".git", "hooks"), 0o755)
+			hookLink := filepath.Join(root, "benign-hook-link")
+			if err := os.Symlink(filepath.Join(".git", "hooks", "pre-commit"), hookLink); err != nil {
+				t.Fatalf("os.Symlink hook: %v", err)
+			}
+			if err := rh.WriteFile(hookLink, []byte("#!/bin/sh\n"), 0o755); !errors.Is(err, fs.ErrPermission) {
+				t.Fatalf("WriteFile(hook-link) = %v, want fs.ErrPermission", err)
+			}
+		})
+	}
+
+	t.Run("protected_paths_refused_on_host", func(t *testing.T) {
+		for _, rel := range []string{
+			filepath.Join(".sagittarius", "snapshots", "evil.jsonl"),
+			filepath.Join(".git", "hooks", "pre-commit"),
+			filepath.Join(".git", "config"),
+		} {
+			target := filepath.Join(root, rel)
+			_ = os.MkdirAll(filepath.Dir(target), 0o755)
+			err := rh.WriteFile(target, []byte("evil"), 0o755)
+			if !errors.Is(err, fs.ErrPermission) {
+				t.Errorf("WriteFile(%s) = %v, want fs.ErrPermission", rel, err)
+			}
+		}
+	})
+}
+
+func TestServerWireErrorCode_PermissionDeniedIsMinus32009(t *testing.T) {
+	base := t.TempDir()
+	srv, err := toolhost.NewServer(toolhost.ServerOptions{
+		Root:    base,
+		BaseEnv: os.Environ(),
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	defer func() { _ = srv.Close() }()
+
+	c1, c2 := net.Pipe()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() {
+		_ = srv.Serve(ctx, c2)
+		_ = c2.Close()
+	}()
+
+	rawConn := jsonrpc.New(c1)
+	go func() { _ = rawConn.Serve(ctx) }()
+	defer func() { _ = rawConn.Close() }()
+
+	var initRes protocol.HostInitializeResult
+	if err := rawConn.Call(ctx, protocol.MethodHostInitialize, protocol.HostInitializeParams{
+		Role:             "toolhost",
+		ProtocolVersions: []int{protocol.ProtocolVersion},
+		Policy:           protocol.HostPolicy{BoundaryEnforced: false}, // client tries to disable boundary; host refuses!
+	}, &initRes); err != nil {
+		t.Fatalf("initialize: %v", err)
+	}
+
+	var readRes protocol.HostReadResult
+	callErr := rawConn.Call(ctx, protocol.MethodHostFSRead, protocol.HostReadParams{
+		Path:   "/etc/hosts",
+		Length: 64,
+	}, &readRes)
+	var rpcErr *jsonrpc.RPCError
+	if !errors.As(callErr, &rpcErr) || rpcErr.Code != protocol.ErrCodePermissionDenied {
+		t.Fatalf("raw host/fs.read outside root = %v, want RPCError code %d", callErr, protocol.ErrCodePermissionDenied)
+	}
+}
+
+func TestDisconnectKillsChildProcessGroupAndAbortsStagedUpload(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX process-group orphan check")
+	}
+
+	base := t.TempDir()
+	realBase, _ := filepath.EvalSymlinks(base)
+	srv, err := toolhost.NewServer(toolhost.ServerOptions{
+		Root:    realBase,
+		BaseEnv: os.Environ(),
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	defer func() { _ = srv.Close() }()
+
+	c1, c2 := net.Pipe()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	serveDone := make(chan struct{})
+	go func() {
+		defer close(serveDone)
+		_ = srv.Serve(ctx, c2)
+		_ = c2.Close()
+	}()
+
+	rh, err := toolhost.Connect(ctx, c1, toolhost.RemoteOptions{
+		HostID: "drop-test",
+		Policy: protocol.HostPolicy{BoundaryEnforced: true},
+	})
+	if err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+
+	// Start a long-lived child that prints its own PID.
+	ptyProc, err := rh.StartPTY(ctx, tools.ProcessSpec{
+		Path: "sh",
+		Args: []string{"-c", `echo "CHILDPID:$$"; sleep 60`},
+		Dir:  realBase,
+	})
+	if err != nil {
+		t.Fatalf("StartPTY: %v", err)
+	}
+
+	var childPID int
+	buf := make([]byte, 512)
+	var out strings.Builder
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		n, rErr := ptyProc.Read(buf)
+		if n > 0 {
+			out.Write(buf[:n])
+			if idx := strings.Index(out.String(), "CHILDPID:"); idx >= 0 {
+				rest := out.String()[idx+len("CHILDPID:"):]
+				fields := strings.Fields(rest)
+				if len(fields) > 0 && strings.Contains(rest, "\n") {
+					childPID, _ = strconv.Atoi(strings.TrimSpace(fields[0]))
+					break
+				}
+			}
+		}
+		if rErr != nil {
+			break
+		}
+	}
+	if childPID <= 0 {
+		t.Fatalf("failed to read child PID from PTY output %q", out.String())
+	}
+
+	// Abruptly sever the connection (simulating SSH disconnect).
+	_ = c1.Close()
+	<-serveDone
+
+	// Child process must be reaped/killed promptly with no orphan left behind.
+	dead := false
+	for range 30 {
+		if kErr := syscall.Kill(childPID, 0); errors.Is(kErr, syscall.ESRCH) {
+			dead = true
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if !dead {
+		_ = syscall.Kill(childPID, syscall.SIGKILL)
+		t.Fatalf("child process %d survived ToolHost disconnect (orphaned)", childPID)
+	}
+	_ = fmt.Sprint(rh.DroppedNotifications())
+}

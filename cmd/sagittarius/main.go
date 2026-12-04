@@ -57,6 +57,12 @@ func run(args []string) int {
 	if len(args) > 0 && args[0] == "daemon" {
 		return runDaemonCommand(args[1:])
 	}
+	if len(args) > 0 && args[0] == "proxy" {
+		return runProxyCommand(args[1:])
+	}
+	if len(args) > 0 && args[0] == "version" {
+		return runVersionCommand(args[1:])
+	}
 	forceSubcmdGUI := false
 	if len(args) > 0 && args[0] == "gui" {
 		forceSubcmdGUI = true

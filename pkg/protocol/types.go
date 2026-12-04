@@ -60,6 +60,7 @@ type DaemonShutdownResult struct {
 // ProjectRef describes one registered workspace project.
 type ProjectRef struct {
 	Root     string `json:"root"`
+	HostID   string `json:"hostId,omitempty"`
 	Slug     string `json:"slug,omitempty"`
 	Sessions int    `json:"sessions"`
 }
@@ -71,12 +72,14 @@ type ProjectListResult struct {
 
 // ProjectOpenParams validates and registers a workspace directory.
 type ProjectOpenParams struct {
-	Root string `json:"root"`
+	Root   string `json:"root"`
+	HostID string `json:"hostId,omitempty"`
 }
 
 // ProjectCreateParams creates a workspace directory (with optional git init).
 type ProjectCreateParams struct {
 	Path    string `json:"path"`
+	HostID  string `json:"hostId,omitempty"`
 	GitInit bool   `json:"gitInit,omitempty"`
 }
 
@@ -85,6 +88,7 @@ type SessionSummary struct {
 	SessionID string `json:"sessionId"`
 	Slug      string `json:"slug,omitempty"`
 	Root      string `json:"root,omitempty"`
+	HostID    string `json:"hostId,omitempty"`
 	Title     string `json:"title,omitempty"`
 	Branch    string `json:"branch,omitempty"`
 	Model     string `json:"model,omitempty"`
@@ -94,8 +98,9 @@ type SessionSummary struct {
 
 // SessionListParams filters session/list.
 type SessionListParams struct {
-	Root  string `json:"root,omitempty"`
-	Scope string `json:"scope,omitempty"`
+	Root   string `json:"root,omitempty"`
+	HostID string `json:"hostId,omitempty"`
+	Scope  string `json:"scope,omitempty"`
 }
 
 // SessionListResult is the reply to session/list.
@@ -106,6 +111,7 @@ type SessionListResult struct {
 // SessionNewParams opens a fresh managed session in the daemon.
 type SessionNewParams struct {
 	Root     string `json:"root"`
+	HostID   string `json:"hostId,omitempty"`
 	Mode     string `json:"mode,omitempty"`
 	Model    string `json:"model,omitempty"`
 	Approval string `json:"approval,omitempty"`
@@ -116,6 +122,7 @@ type SessionNewParams struct {
 // SessionResumeParams opens or attaches to a prior session in Root.
 type SessionResumeParams struct {
 	Root     string `json:"root"`
+	HostID   string `json:"hostId,omitempty"`
 	Ref      string `json:"ref"`
 	Mode     string `json:"mode,omitempty"`
 	Model    string `json:"model,omitempty"`
@@ -166,6 +173,9 @@ type StatusSnapshot struct {
 	GoalStatus             string                  `json:"goalStatus,omitempty"`
 	GrillStatus            string                  `json:"grillStatus,omitempty"`
 	TitleNotice            string                  `json:"titleNotice,omitempty"`
+	HostID                 string                  `json:"hostId,omitempty"`
+	HostState              string                  `json:"hostState,omitempty"`
+	BrainRemote            bool                    `json:"brainRemote,omitempty"`
 	Metrics                *SessionMetricsSnapshot `json:"metrics,omitempty"`
 }
 
@@ -173,6 +183,7 @@ type StatusSnapshot struct {
 type SessionHandle struct {
 	SessionID         string         `json:"sessionId"`
 	Root              string         `json:"root"`
+	HostID            string         `json:"hostId,omitempty"`
 	Mode              string         `json:"mode"`
 	Model             string         `json:"model,omitempty"`
 	Provider          string         `json:"provider,omitempty"`
@@ -448,4 +459,6 @@ type Event struct {
 	Root           string              `json:"root,omitempty"`
 	SettingsVer    uint64              `json:"settingsVersion,omitempty"`
 	ProcID         string              `json:"procId,omitempty"`
+	HostID         string              `json:"hostId,omitempty"`
+	HostState      string              `json:"hostState,omitempty"`
 }

@@ -87,6 +87,46 @@ func GenerateSchema() ([]byte, error) {
 		BgProcListResult{},
 		BgProcPIDParams{},
 		BgProcOutputResult{},
+		HostInitializeParams{},
+		HostInitializeResult{},
+		HostEnvResult{},
+		HostLookPathParams{},
+		HostLookPathResult{},
+		HostPathParams{},
+		HostFileInfo{},
+		HostReadDirResult{},
+		HostEvalSymlinksResult{},
+		HostReadParams{},
+		HostReadResult{},
+		HostWriteBeginParams{},
+		HostWriteBeginResult{},
+		HostWriteChunkParams{},
+		HostUploadIDParams{},
+		HostMkdirAllParams{},
+		HostRenameParams{},
+		HostWalkParams{},
+		HostWalkResult{},
+		HostSymbolTag{},
+		HostSymbolsFindParams{},
+		HostSymbolsFindResult{},
+		HostProcStartParams{},
+		HostProcStartResult{},
+		HostProcWriteParams{},
+		HostProcIDParams{},
+		HostProcResizeParams{},
+		HostProcSignalParams{},
+		HostProcSignalResult{},
+		HostProcWaitResult{},
+		HostProcAckParams{},
+		HostEvent{},
+		RemoteListResult{},
+		RemoteSaveParams{},
+		RemoteIDParams{},
+		RemoteTestResult{},
+		RemoteProvisionParams{},
+		RemoteProvisionResult{},
+		RemoteBrowseParams{},
+		RemoteBrowseResult{},
 		Event{},
 	}
 
@@ -164,6 +204,12 @@ func schemaForType(t reflect.Type, defs map[string]any, visited map[reflect.Type
 	case reflect.Float32, reflect.Float64:
 		return map[string]any{"type": "number"}
 	case reflect.Slice:
+		if t.Elem().Kind() == reflect.Uint8 {
+			return map[string]any{
+				"type":            "string",
+				"contentEncoding": "base64",
+			}
+		}
 		return map[string]any{
 			"type":  "array",
 			"items": schemaForType(t.Elem(), defs, visited),

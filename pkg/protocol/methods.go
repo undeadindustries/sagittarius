@@ -87,29 +87,43 @@ const (
 	MethodBgProcList   = "bgproc/list"
 	MethodBgProcOutput = "bgproc/output"
 	MethodBgProcKill   = "bgproc/kill"
+
+	MethodRemoteList      = "remote/list"
+	MethodRemoteSave      = "remote/save"
+	MethodRemoteRemove    = "remote/remove"
+	MethodRemoteTest      = "remote/test"
+	MethodRemoteProvision = "remote/provision"
+	MethodRemoteBrowse    = "remote/browse"
 )
 
-// ToolHost RPC methods (used by Phase 4 remote SSH proxy).
+// ToolHost RPC methods (used by Phase 4 remote SSH `sagittarius proxy`).
 const (
-	MethodHostEnv            = "host/env"
+	MethodHostInitialize     = "host/initialize"
 	MethodHostInfo           = "host/info"
-	MethodHostFSRead         = "host/fs.read"
-	MethodHostFSWrite        = "host/fs.write"
-	MethodHostFSEdit         = "host/fs.edit"
+	MethodHostEnv            = "host/env"
+	MethodHostEnvRefresh     = "host/env.refresh"
+	MethodHostLookPath       = "host/lookPath"
 	MethodHostFSStat         = "host/fs.stat"
-	MethodHostFSList         = "host/fs.list"
-	MethodHostShellStart     = "host/shell.start"
-	MethodHostShellInput     = "host/shell.input"
-	MethodHostShellResize    = "host/shell.resize"
-	MethodHostShellKill      = "host/shell.kill"
-	MethodHostShellWait      = "host/shell.wait"
-	MethodHostGrep           = "host/grep"
+	MethodHostFSLstat        = "host/fs.lstat"
+	MethodHostFSReadDir      = "host/fs.readDir"
+	MethodHostFSEvalSymlinks = "host/fs.evalSymlinks"
+	MethodHostFSRead         = "host/fs.read"
+	MethodHostFSWriteBegin   = "host/fs.writeBegin"
+	MethodHostFSWriteChunk   = "host/fs.writeChunk"
+	MethodHostFSWriteCommit  = "host/fs.writeCommit"
+	MethodHostFSWriteAbort   = "host/fs.writeAbort"
+	MethodHostFSMkdirAll     = "host/fs.mkdirAll"
+	MethodHostFSRemove       = "host/fs.remove"
+	MethodHostFSRename       = "host/fs.rename"
+	MethodHostFSWalk         = "host/fs.walk"
 	MethodHostSymbolsFind    = "host/symbols.find"
-	MethodHostChecksRun      = "host/checks.run"
-	MethodHostLSPDiagnostics = "host/lsp.diagnostics"
-	MethodHostSnapshotDiff   = "host/snapshot.diff"
-	MethodHostSnapshotUndo   = "host/snapshot.undo"
-	MethodHostHooksRun       = "host/hooks.run"
+	MethodHostProcStart      = "host/proc.start"
+	MethodHostProcWrite      = "host/proc.write"
+	MethodHostProcCloseStdin = "host/proc.closeStdin"
+	MethodHostProcResize     = "host/proc.resize"
+	MethodHostProcSignal     = "host/proc.signal"
+	MethodHostProcWait       = "host/proc.wait"
+	MethodHostProcAck        = "host/proc.ack"
 )
 
 // Daemon-to-client notification method.
@@ -128,6 +142,9 @@ const (
 	ErrCodeAlreadyResolved  = -32007
 	ErrCodeSettingsConflict = -32008
 	ErrCodePermissionDenied = -32009
+	ErrCodeHostUnavailable  = -32010
+	ErrCodeHostVersionSkew  = -32011
+	ErrCodeConsentRequired  = -32012
 )
 
 // ContentBlock types (MCP/ACP-aligned).
@@ -160,6 +177,9 @@ const (
 	EventOpenDialog          = "open_dialog"
 	EventCopyToClipboard     = "copy_to_clipboard"
 	EventThemeChanged        = "theme_changed"
+	EventHostProcOutput      = "proc_output"
+	EventHostProcExit        = "proc_exit"
+	EventRemoteState         = "remote_state"
 )
 
 // Interaction kinds and confirmation decisions.
