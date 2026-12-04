@@ -81,6 +81,7 @@ export interface StatusSnapshot {
   provider?: string;
   model?: string;
   reasoningEffort?: string;
+  defaultReasoningEffort?: string;
   systemPromptId?: string;
   showThinking?: boolean;
   skillCount?: number;

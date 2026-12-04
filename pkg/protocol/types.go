@@ -149,23 +149,24 @@ type SessionMetricsSnapshot struct {
 // StatusSnapshot mirrors ui.StatusBar plus structured live session state over
 // the wire so GUI and remote clients never need to scrape display strings.
 type StatusSnapshot struct {
-	Mode            string                  `json:"mode"`
-	Left            string                  `json:"left,omitempty"`
-	Right           string                  `json:"right,omitempty"`
-	Detail          string                  `json:"detail,omitempty"`
-	Provider        string                  `json:"provider,omitempty"`
-	Model           string                  `json:"model,omitempty"`
-	ReasoningEffort string                  `json:"reasoningEffort,omitempty"`
-	SystemPromptID  string                  `json:"systemPromptId,omitempty"`
-	ShowThinking    bool                    `json:"showThinking,omitempty"`
-	SkillCount      int                     `json:"skillCount,omitempty"`
-	SkillsDisabled  bool                    `json:"skillsDisabled,omitempty"`
-	ReadOnly        bool                    `json:"readOnly,omitempty"`
-	WarmingUp       bool                    `json:"warmingUp,omitempty"`
-	GoalStatus      string                  `json:"goalStatus,omitempty"`
-	GrillStatus     string                  `json:"grillStatus,omitempty"`
-	TitleNotice     string                  `json:"titleNotice,omitempty"`
-	Metrics         *SessionMetricsSnapshot `json:"metrics,omitempty"`
+	Mode                   string                  `json:"mode"`
+	Left                   string                  `json:"left,omitempty"`
+	Right                  string                  `json:"right,omitempty"`
+	Detail                 string                  `json:"detail,omitempty"`
+	Provider               string                  `json:"provider,omitempty"`
+	Model                  string                  `json:"model,omitempty"`
+	ReasoningEffort        string                  `json:"reasoningEffort,omitempty"`
+	DefaultReasoningEffort string                  `json:"defaultReasoningEffort,omitempty"`
+	SystemPromptID         string                  `json:"systemPromptId,omitempty"`
+	ShowThinking           bool                    `json:"showThinking,omitempty"`
+	SkillCount             int                     `json:"skillCount,omitempty"`
+	SkillsDisabled         bool                    `json:"skillsDisabled,omitempty"`
+	ReadOnly               bool                    `json:"readOnly,omitempty"`
+	WarmingUp              bool                    `json:"warmingUp,omitempty"`
+	GoalStatus             string                  `json:"goalStatus,omitempty"`
+	GrillStatus            string                  `json:"grillStatus,omitempty"`
+	TitleNotice            string                  `json:"titleNotice,omitempty"`
+	Metrics                *SessionMetricsSnapshot `json:"metrics,omitempty"`
 }
 
 // SessionHandle describes an opened or resumed managed session.

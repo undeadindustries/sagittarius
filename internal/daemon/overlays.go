@@ -66,10 +66,25 @@ func (ms *managedSession) statusSnapshot() protocol.StatusSnapshot {
 	cs := ms.app.ComposerStatus()
 	provLabel := ""
 	modelName := ""
+	activeID := ""
 	if ms.eng != nil && ms.eng.Runner != nil {
-		activeID := config.NormalizeProviderID(ms.eng.Runner.ActiveProviderID())
+		activeID = config.NormalizeProviderID(ms.eng.Runner.ActiveProviderID())
 		provLabel = config.ProviderDisplayID(activeID)
 		modelName = ms.eng.Runner.Model()
+	}
+	defaultEffort := ""
+	if cs.ReasoningEffort == "" && modelName != "" {
+		if cfgDeps := ms.app.ModelsDialogDeps(); cfgDeps != nil {
+			_, defEffort, known := cfgDeps.ReasoningOptions(activeID, modelName)
+			if defEffort != "" {
+				defaultEffort = defEffort
+			} else if known {
+				hint := strings.ToLower(cfgDeps.ReasoningCapabilityHint(activeID, modelName))
+				if strings.Contains(hint, "adaptive") || strings.Contains(hint, "dynamic") {
+					defaultEffort = "auto"
+				}
+			}
+		}
 	}
 	promptID := ""
 	if deps := ms.app.SystemPromptDialogDeps(); deps != nil {
@@ -77,20 +92,21 @@ func (ms *managedSession) statusSnapshot() protocol.StatusSnapshot {
 	}
 
 	snap := protocol.StatusSnapshot{
-		Mode:            st.Mode,
-		Left:            st.Left,
-		Right:           st.Right,
-		Detail:          st.Detail,
-		Provider:        provLabel,
-		Model:           modelName,
-		ReasoningEffort: cs.ReasoningEffort,
-		SystemPromptID:  promptID,
-		ShowThinking:    cs.ShowThinking,
-		SkillCount:      cs.SkillCount,
-		SkillsDisabled:  cs.SkillsDisabled,
-		ReadOnly:        cs.ReadOnlyPosture,
-		WarmingUp:       ms.isWarmingUp(),
-		TitleNotice:     strings.ReplaceAll(cs.TitleAnnouncementText, "Ctrl+E rename", "/chat rename"),
+		Mode:                   st.Mode,
+		Left:                   st.Left,
+		Right:                  st.Right,
+		Detail:                 st.Detail,
+		Provider:               provLabel,
+		Model:                  modelName,
+		ReasoningEffort:        cs.ReasoningEffort,
+		DefaultReasoningEffort: defaultEffort,
+		SystemPromptID:         promptID,
+		ShowThinking:           cs.ShowThinking,
+		SkillCount:             cs.SkillCount,
+		SkillsDisabled:         cs.SkillsDisabled,
+		ReadOnly:               cs.ReadOnlyPosture,
+		WarmingUp:              ms.isWarmingUp(),
+		TitleNotice:            strings.ReplaceAll(cs.TitleAnnouncementText, "Ctrl+E rename", "/chat rename"),
 	}
 	if cs.GoalActive {
 		snap.GoalStatus = cs.GoalStatusText

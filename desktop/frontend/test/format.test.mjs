@@ -2,8 +2,11 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   brailleSpinnerFrame,
+  defaultModelEffortLabel,
   describeSystemPrompt,
+  effectiveModelEffortLabel,
   formatEffortLabel,
+  formatEffortMenuOption,
   formatLoadedContextSummary,
   formatMetricsSummary,
   formatProjectLabel,
@@ -121,6 +124,40 @@ test("modelEffortOptions and formatEffortLabel handle known and unknown models",
     }),
     [],
   );
+
+  const geminiDynamic = {
+    providerId: "gemini-apikey",
+    displayId: "gemini",
+    displayName: "Gemini",
+    model: "gemini-4-hydrogen",
+    capabilityHint:
+      "adaptive (dynamic thinking) — decides depth per turn; pin a level or disable with 'none'",
+    reasoningEfforts: ["minimal", "low", "medium", "high", "xhigh"],
+    reasoningKnown: true,
+  };
+  assert.equal(defaultModelEffortLabel(geminiDynamic), "Auto");
+  assert.equal(effectiveModelEffortLabel(geminiDynamic), "Auto");
+  assert.equal(formatEffortMenuOption("", geminiDynamic), "Default (Auto)");
+  assert.equal(formatEffortMenuOption("xhigh", geminiDynamic), "XHigh");
+
+  const opusDefault = {
+    providerId: "anthropic",
+    displayId: "anthropic",
+    displayName: "Anthropic",
+    model: "claude-opus-5-5",
+    defaultEffort: "medium",
+    reasoningEfforts: ["low", "medium", "high", "xhigh", "max"],
+    reasoningKnown: true,
+  };
+  assert.equal(defaultModelEffortLabel(opusDefault), "Medium");
+  assert.equal(effectiveModelEffortLabel(opusDefault), "Medium");
+  assert.equal(formatEffortMenuOption("", opusDefault), "Default (Medium)");
+
+  const opusPinned = {
+    ...opusDefault,
+    globalSettings: { reasoningEffort: "low" },
+  };
+  assert.equal(effectiveModelEffortLabel(opusPinned), "Low");
 });
 
 test("planReconnectRecovery stays silent on hiccups and auto-restores lost active chats", () => {
@@ -290,6 +327,11 @@ test("formatLoadedContextSummary splits AGENTS.md from MEMORY.md and shortens to
     mixed.title,
     "./AGENTS.md\n~/.sagittarius/MEMORY.md\n./.sagittarius/MEMORY.md",
   );
+  assert.deepEqual(mixed.files, [
+    { kind: "AGENTS", shortPath: "./AGENTS.md" },
+    { kind: "MEMORY", shortPath: "~/.sagittarius/MEMORY.md" },
+    { kind: "MEMORY", shortPath: "./.sagittarius/MEMORY.md" },
+  ]);
 
   // When working directly in userHome (~), ~/.sagittarius/MEMORY.md uses ~/.
   const homeOnly = formatLoadedContextSummary(

@@ -2369,6 +2369,9 @@
     "StatusSnapshot": {
       "additionalProperties": false,
       "properties": {
+        "defaultReasoningEffort": {
+          "type": "string"
+        },
         "detail": {
           "type": "string"
         },

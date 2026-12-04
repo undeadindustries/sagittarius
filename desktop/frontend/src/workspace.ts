@@ -3,7 +3,9 @@ import {
   brailleSpinnerFrame,
   configuredModelEffort,
   describeSystemPrompt,
+  effectiveModelEffortLabel,
   formatEffortLabel,
+  formatEffortMenuOption,
   formatLoadedContextSummary,
   formatMetricsSummary,
   formatProjectLabel,
@@ -1964,13 +1966,41 @@ export class WorkspaceController {
         this.userHome,
       );
       if (ctxSummary.text) {
-        postureBadges.push(
-          el("span", {
-            className: "sag-posture-badge",
-            text: ctxSummary.text,
-            ...(ctxSummary.title ? { title: ctxSummary.title } : {}),
-          }),
-        );
+        const badgeEl = el("span", {
+          className: "sag-posture-badge",
+          text: ctxSummary.text,
+        });
+        if (ctxSummary.files.length > 0) {
+          const tipChildren: HTMLElement[] = [
+            el("div", {
+              className: "sag-context-tooltip-heading",
+              text: "Loaded context files",
+            }),
+            ...ctxSummary.files.map((f) =>
+              el("div", { className: "sag-context-tooltip-row" }, [
+                el("span", {
+                  className:
+                    f.kind === "MEMORY"
+                      ? "sag-context-kind sag-context-kind-memory"
+                      : "sag-context-kind",
+                  text: f.kind,
+                }),
+                el("span", {
+                  className: "font-monospace text-truncate text-light",
+                  text: f.shortPath,
+                }),
+              ]),
+            ),
+          ];
+          postureBadges.push(
+            el("span", { className: "sag-context-badge-wrap" }, [
+              badgeEl,
+              el("div", { className: "sag-context-tooltip" }, tipChildren),
+            ]),
+          );
+        } else {
+          postureBadges.push(badgeEl);
+        }
       }
       if (postureBadges.length === 0) {
         this.postureStripEl.hidden = true;
@@ -2142,7 +2172,9 @@ export class WorkspaceController {
   private buildModelPopoverAnchor(cur: SessionViewState): HTMLElement {
     const isOpen = this.openPopover === "model";
     const modelName = cur.handle.model || cur.handle.provider || "Select Model";
-    const effortLabel = formatEffortLabel(cur.handle.status.reasoningEffort);
+    const effortLabel = formatEffortLabel(
+      cur.handle.status.reasoningEffort || cur.handle.status.defaultReasoningEffort,
+    );
     const fullTitle = [cur.handle.provider, cur.handle.model]
       .filter(Boolean)
       .join(" / ");
@@ -2230,10 +2262,10 @@ export class WorkspaceController {
         (isCurrentModel ? (cur.handle.status.reasoningEffort ?? "").trim() : "");
 
       for (const opt of options) {
-        const optLabel = opt === "" ? "Default" : formatEffortLabel(opt);
+        const optLabel = formatEffortMenuOption(opt, item);
         const selected =
           opt === ""
-            ? pinned === ""
+            ? activeEffort === ""
             : activeEffort.toLowerCase() === opt.toLowerCase();
         const optBtn = el(
           "button",
@@ -2264,14 +2296,16 @@ export class WorkspaceController {
         }),
       );
     } else {
+      const distinctProviders = new Set(data.models.map((m) => m.providerId)).size;
       for (const item of data.models) {
         const rowKey = `${item.providerId}::${item.model}`;
         const isCurrent =
           item.providerId === data.currentProviderId && item.model === data.currentModel;
         const effortOpts = modelEffortOptions(item);
-        const itemEffort = formatEffortLabel(
-          configuredModelEffort(item) ||
-            (isCurrent ? cur.handle.status.reasoningEffort : ""),
+        const itemEffort = effectiveModelEffortLabel(
+          item,
+          cur.handle.status.reasoningEffort,
+          isCurrent,
         );
 
         const mainParts: HTMLElement[] = [
@@ -2279,6 +2313,8 @@ export class WorkspaceController {
         ];
         if (itemEffort) {
           mainParts.push(el("span", { className: "sag-trigger-sub", text: itemEffort }));
+        } else if (distinctProviders > 1 && item.displayId) {
+          mainParts.push(el("span", { className: "sag-trigger-sub", text: item.displayId }));
         }
 
         const metaParts: HTMLElement[] = [];
@@ -2293,7 +2329,6 @@ export class WorkspaceController {
           "button",
           {
             className: "sag-popover-row",
-            title: `${item.displayId} / ${item.model}`,
             attrs: { type: "button", role: "menuitem" },
           },
           [

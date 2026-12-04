@@ -186,6 +186,57 @@ export function configuredModelEffort(item: ActiveModelItem): string {
   return (item.globalSettings?.["reasoningEffort"] ?? "").trim();
 }
 
+/**
+ * Returns the formatted label for a model's built-in unpinned default
+ * reasoning effort (e.g. "Medium", "High", or "Auto" for adaptive/dynamic
+ * models such as Gemini), or "" when unknown/not applicable.
+ */
+export function defaultModelEffortLabel(item: ActiveModelItem): string {
+  const def = (item.defaultEffort ?? "").trim();
+  if (def) {
+    return formatEffortLabel(def);
+  }
+  const hint = (item.capabilityHint ?? "").toLowerCase();
+  if (hint.includes("adaptive") || hint.includes("dynamic")) {
+    return "Auto";
+  }
+  return "";
+}
+
+/**
+ * Returns the effective reasoning effort label to display alongside a model
+ * row: explicit pin wins, falling back to the model's default/adaptive label.
+ */
+export function effectiveModelEffortLabel(
+  item: ActiveModelItem,
+  statusEffort?: string,
+  isCurrent = false,
+): string {
+  const pinned =
+    configuredModelEffort(item) ||
+    (isCurrent ? (statusEffort ?? "").trim() : "");
+  if (pinned) {
+    return formatEffortLabel(pinned);
+  }
+  return defaultModelEffortLabel(item);
+}
+
+/**
+ * Formats an option row inside the Thinking effort submenu, annotating
+ * "Default" with the model's built-in default (e.g. "Default (Medium)" or
+ * "Default (Auto)").
+ */
+export function formatEffortMenuOption(
+  opt: string,
+  item: ActiveModelItem,
+): string {
+  if (opt !== "") {
+    return formatEffortLabel(opt);
+  }
+  const def = defaultModelEffortLabel(item);
+  return def ? `Default (${def})` : "Default";
+}
+
 export function describeSystemPrompt(
   promptId: string | undefined,
   detail: string | undefined,
@@ -481,6 +532,17 @@ export function shortenContextPath(
   return filePath;
 }
 
+export interface ContextFileItem {
+  kind: "AGENTS" | "MEMORY";
+  shortPath: string;
+}
+
+export interface FormattedContextSummary {
+  text: string;
+  title: string;
+  files: ContextFileItem[];
+}
+
 /**
  * Formats the posture strip summary for loaded AGENTS.md instruction files,
  * MEMORY.md fact files, and discovered skills, separating instruction files
@@ -492,16 +554,20 @@ export function formatLoadedContextSummary(
   skillsDisabled: boolean,
   root: string,
   userHome: string,
-): FormattedMetrics {
+): FormattedContextSummary {
   let agentsCount = 0;
   let memoryCount = 0;
+  const files: ContextFileItem[] = [];
   for (const p of loadedFiles) {
     const norm = p.replace(/\\/g, "/");
     const base = norm.slice(norm.lastIndexOf("/") + 1);
+    const short = shortenContextPath(p, root, userHome);
     if (base.toUpperCase() === "MEMORY.MD") {
       memoryCount++;
+      files.push({ kind: "MEMORY", shortPath: short });
     } else if (base) {
       agentsCount++;
+      files.push({ kind: "AGENTS", shortPath: short });
     }
   }
 
@@ -518,12 +584,9 @@ export function formatLoadedContextSummary(
     parts.push(`${skillCount} skill${skillCount === 1 ? "" : "s"}`);
   }
 
-  const title = loadedFiles
-    .map((p) => shortenContextPath(p, root, userHome))
-    .join("\n");
-
   return {
     text: parts.join(" · "),
-    title,
+    title: files.map((f) => f.shortPath).join("\n"),
+    files,
   };
 }

@@ -381,6 +381,8 @@ body {
   font-size: 0.76rem;
   color: var(--bs-secondary-color);
   white-space: nowrap;
+  cursor: default;
+  user-select: none;
 }
 
 .sag-transcript {
@@ -790,6 +792,8 @@ dialog.sag-dialog::backdrop {
   padding: 0.35rem 0.2rem 0.75rem 0.2rem;
   font-size: 0.86rem;
   color: var(--bs-secondary-color);
+  cursor: default;
+  user-select: none;
 }
 
 .sag-braille-glyph {
@@ -844,6 +848,8 @@ dialog.sag-dialog::backdrop {
   gap: 0.4rem;
   margin-bottom: 0.45rem;
   font-size: 0.75rem;
+  cursor: default;
+  user-select: none;
 }
 
 .sag-posture-badge {
@@ -852,6 +858,79 @@ dialog.sag-dialog::backdrop {
   padding: 0.1rem 0.5rem;
   background: var(--sag-bg-main);
   color: var(--bs-secondary-color);
+  cursor: default;
+  user-select: none;
+}
+
+.sag-context-badge-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  cursor: default;
+  user-select: none;
+}
+
+.sag-context-badge-wrap:hover > .sag-posture-badge {
+  border-color: var(--sag-purple-dim);
+  color: var(--bs-body-color);
+}
+
+.sag-context-tooltip {
+  position: absolute;
+  bottom: calc(100% + 0.4rem);
+  left: 0;
+  min-width: 15rem;
+  max-width: min(32rem, 80vw);
+  padding: 0.45rem 0.65rem;
+  border-radius: 0.55rem;
+  background-color: var(--sag-bg-elevated);
+  border: 1px solid var(--sag-border);
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.55);
+  z-index: var(--z-popup);
+  pointer-events: none;
+  opacity: 0;
+  visibility: hidden;
+  transform: translateY(3px);
+  transition: opacity 110ms ease, transform 110ms ease, visibility 110ms ease;
+}
+
+.sag-context-badge-wrap:hover > .sag-context-tooltip {
+  opacity: 1;
+  visibility: visible;
+  transform: translateY(0);
+}
+
+.sag-context-tooltip-heading {
+  font-size: 0.68rem;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--bs-secondary-color);
+  margin-bottom: 0.3rem;
+}
+
+.sag-context-tooltip-row {
+  display: flex;
+  align-items: center;
+  gap: 0.45rem;
+  padding: 0.12rem 0;
+  font-size: 0.75rem;
+  white-space: nowrap;
+}
+
+.sag-context-kind {
+  font-size: 0.65rem;
+  font-weight: 600;
+  padding: 0.04rem 0.32rem;
+  border-radius: 0.25rem;
+  background: rgba(155, 126, 222, 0.18);
+  color: var(--sag-purple-light);
+  flex-shrink: 0;
+}
+
+.sag-context-kind-memory {
+  background: rgba(95, 215, 175, 0.16);
+  color: var(--sag-teal);
 }
 
 .sag-show-more-btn {
