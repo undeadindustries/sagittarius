@@ -20,14 +20,16 @@ type mockHost struct {
 	mu            sync.Mutex
 	focused       bool
 	events        []string
+	eventPayloads []any
 	notifications []string
 	removedNotifs []string
 	trayCounts    []int
 }
 
-func (m *mockHost) EmitEvent(name string, _ any) {
+func (m *mockHost) EmitEvent(name string, data any) {
 	m.mu.Lock()
 	m.events = append(m.events, name)
+	m.eventPayloads = append(m.eventPayloads, data)
 	m.mu.Unlock()
 }
 

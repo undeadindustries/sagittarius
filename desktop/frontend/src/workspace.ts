@@ -8,6 +8,7 @@ import {
   formatSessionSubtitle,
   groupPromptPresets,
   modelEffortOptions,
+  planReconnectRecovery,
 } from "./format.ts";
 import { renderMarkdownInto, renderUnifiedDiff } from "./markdown.ts";
 import { rpc } from "./rpc.ts";
@@ -25,6 +26,7 @@ import type {
   CompleteItem,
   ContentBlock,
   DaemonEvent,
+  InitializeResult,
   InteractionPayload,
   LaunchFlags,
   ModelsListResult,
@@ -172,8 +174,8 @@ export class WorkspaceController {
     rpc.onMenuAction((action) => {
       void this.handleMenuAction(action);
     });
-    rpc.onReconnected(() => {
-      void this.handleDaemonReconnected();
+    rpc.onReconnected((initInfo) => {
+      void this.handleDaemonReconnected(initInfo);
     });
 
     try {
@@ -556,11 +558,18 @@ export class WorkspaceController {
 
   /**
    * Re-establishes event streams after the bridge reconnects to the daemon.
-   * Attachments are per-connection, so every tracked session is re-snapshotted
-   * and re-attached; sessions the daemon no longer has (it restarted) are
-   * dropped with one notice instead of one error toast each.
+   * Transient socket hiccups re-attach silently; if the daemon restarted, the
+   * active chat is reloaded automatically from disk without stranding the pane.
    */
-  private async handleDaemonReconnected(): Promise<void> {
+  private async handleDaemonReconnected(initInfo?: InitializeResult): Promise<void> {
+    if (initInfo) {
+      this.initInfo = initInfo;
+    }
+    const prevActiveId = this.activeSessionId;
+    const prevActiveState = prevActiveId ? this.sessions.get(prevActiveId) : undefined;
+    const prevActiveRoot = prevActiveState?.handle.root || this.activeRoot;
+    const wasBusy = Boolean(prevActiveState?.activeTurnId);
+
     const lost: string[] = [];
     for (const sessionId of [...this.sessions.keys()]) {
       try {
@@ -575,16 +584,32 @@ export class WorkspaceController {
         this.sessions.delete(sessionId);
       }
     }
+
+    await this.refreshLists();
+
+    const plan = planReconnectRecovery({
+      prevActiveId,
+      prevActiveRoot,
+      wasBusy,
+      lostSessionIds: lost,
+      summaries: this.sessionSummaries,
+    });
+
     if (lost.includes(this.activeSessionId)) {
       this.activeSessionId = "";
     }
-    this.resetTranscriptView();
-    this.scheduleRender();
-    await this.refreshLists();
-    if (lost.length > 0) {
-      this.showToast(
-        `Reconnected to the daemon; ${lost.length} session(s) are no longer live. Resume them from the sidebar.`,
-      );
+
+    if (plan.action === "resume") {
+      await this.resumeAndActivate(plan.root, plan.sessionId);
+    } else if (plan.action === "new") {
+      await this.createNewSession(plan.root);
+    } else {
+      this.resetTranscriptView();
+      this.scheduleRender();
+    }
+
+    if (plan.toast) {
+      this.showToast(plan.toast.message, plan.toast.isError);
     }
   }
 

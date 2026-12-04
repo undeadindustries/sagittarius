@@ -9,6 +9,7 @@ import type {
   DaemonDescriptor,
   DaemonEvent,
   DesktopUIState,
+  InitializeResult,
   LaunchFlags,
   MCPListResult,
   MCPServerForm,
@@ -402,9 +403,14 @@ export const rpc = {
     });
   },
   /** Fires after the Go bridge re-establishes a lost daemon connection. */
-  onReconnected(cb: () => void): () => void {
-    return Events.On("sagittarius:reconnected", () => {
-      cb();
+  onReconnected(cb: (initInfo?: InitializeResult) => void): () => void {
+    return Events.On("sagittarius:reconnected", (wailsEv) => {
+      const data: unknown = wailsEv.data;
+      if (data && typeof data === "object") {
+        cb(data as InitializeResult);
+      } else {
+        cb(undefined);
+      }
     });
   },
 };

@@ -1335,7 +1335,18 @@ func runSelfUpdate() int {
 		return 1
 	}
 
-	fmt.Printf("Successfully installed %s. Restart sagittarius to use it.\n", res.Version)
+	notifyCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	daemonStatus := client.NotifyDaemonUpdated(notifyCtx, "", targetPath)
+	cancel()
+
+	switch daemonStatus {
+	case client.DaemonUpdateRestarted:
+		fmt.Printf("Successfully installed %s and restarted the background daemon.\n", res.Version)
+	case client.DaemonUpdateScheduled:
+		fmt.Printf("Successfully installed %s. The background daemon will restart once active turns finish.\n", res.Version)
+	default:
+		fmt.Printf("Successfully installed %s. Restart sagittarius to use it.\n", res.Version)
+	}
 	return 0
 }
 

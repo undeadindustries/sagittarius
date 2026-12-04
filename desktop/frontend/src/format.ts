@@ -243,3 +243,59 @@ export function groupPromptPresets(
   }
   return [...byPersonality.values()];
 }
+
+export interface ReconnectRecoveryPlan {
+  action: "none" | "resume" | "new";
+  root: string;
+  sessionId: string;
+  toast: { message: string; isError: boolean } | null;
+}
+
+/**
+ * Decides how the desktop UI recovers after reconnecting to the daemon.
+ * Transient socket hiccups where no sessions were lost stay silent; daemon
+ * restarts automatically reload the active chat (or open a fresh one if it had
+ * no persisted turns yet) and emit one plain-English notice.
+ */
+export function planReconnectRecovery(params: {
+  prevActiveId: string;
+  prevActiveRoot: string;
+  wasBusy: boolean;
+  lostSessionIds: readonly string[];
+  summaries: readonly SessionSummary[];
+}): ReconnectRecoveryPlan {
+  const { prevActiveId, prevActiveRoot, wasBusy, lostSessionIds, summaries } = params;
+  if (lostSessionIds.length === 0 || !prevActiveId || !lostSessionIds.includes(prevActiveId)) {
+    return { action: "none", root: "", sessionId: "", toast: null };
+  }
+
+  const persisted = summaries.find((s) => s.sessionId === prevActiveId);
+  const targetRoot = (persisted?.root || prevActiveRoot).trim();
+  const toast = wasBusy
+    ? {
+        message: "Connection to the background daemon was lost mid-reply; reloaded your current chat.",
+        isError: true,
+      }
+    : {
+        message: "Background daemon restarted; reloaded your current chat.",
+        isError: false,
+      };
+
+  if (persisted && targetRoot) {
+    return {
+      action: "resume",
+      root: targetRoot,
+      sessionId: prevActiveId,
+      toast,
+    };
+  }
+  if (targetRoot) {
+    return {
+      action: "new",
+      root: targetRoot,
+      sessionId: "",
+      toast,
+    };
+  }
+  return { action: "none", root: "", sessionId: "", toast };
+}

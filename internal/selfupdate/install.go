@@ -2,13 +2,20 @@ package selfupdate
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 )
+
+// ErrAppBundleTarget reports an attempt to overwrite an executable inside a
+// signed macOS .app bundle, which would break code signing and leave the GUI
+// executable out of sync with its helper CLI.
+var ErrAppBundleTarget = errors.New("cannot self-update inside a macOS .app bundle; update Sagittarius.app (or via Homebrew) instead")
 
 type CheckResult struct {
 	Available bool
@@ -18,7 +25,8 @@ type CheckResult struct {
 }
 
 type InstallResult struct {
-	Version string
+	Version      string
+	DaemonStatus string
 }
 
 // CurrentExecutablePath returns the resolved path to the running executable.
@@ -38,6 +46,9 @@ func CurrentExecutablePath() (string, error) {
 // It writes a temporary file in the same directory as targetPath to ensure
 // os.Rename can be an atomic cross-filesystem operation.
 func ReplaceBinary(newBinaryPath, targetPath string) error {
+	if isMacAppBundlePath(targetPath) {
+		return ErrAppBundleTarget
+	}
 	dir := filepath.Dir(targetPath)
 	tmpf, err := os.CreateTemp(dir, ".sagittarius-new-*")
 	if err != nil {
@@ -91,6 +102,9 @@ type InstallOptions struct {
 
 // Install orchestrates the full download, verify, extract, and replace sequence.
 func Install(ctx context.Context, opts InstallOptions) (*InstallResult, error) {
+	if isMacAppBundlePath(opts.TargetPath) {
+		return nil, ErrAppBundleTarget
+	}
 	rel, err := CheckLatest(ctx, opts.Repo)
 	if err != nil {
 		return nil, fmt.Errorf("check latest: %w", err)
@@ -183,4 +197,20 @@ func downloadFile(ctx context.Context, url, path string) error {
 		return err
 	}
 	return nil
+}
+
+// isMacAppBundlePath reports whether path sits inside a `<Name>.app/Contents/...`
+// bundle directory, where in-place binary replacement would invalidate the
+// bundle signature and leave the GUI binary out of sync.
+func isMacAppBundlePath(path string) bool {
+	if strings.TrimSpace(path) == "" {
+		return false
+	}
+	parts := strings.Split(filepath.ToSlash(filepath.Clean(path)), "/")
+	for i := 0; i+1 < len(parts); i++ {
+		if strings.HasSuffix(strings.ToLower(parts[i]), ".app") && strings.EqualFold(parts[i+1], "Contents") {
+			return true
+		}
+	}
+	return false
 }

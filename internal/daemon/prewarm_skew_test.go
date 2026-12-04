@@ -1,0 +1,233 @@
+package daemon_test
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/undeadindustries/sagittarius/internal/daemon"
+	"github.com/undeadindustries/sagittarius/internal/session"
+	"github.com/undeadindustries/sagittarius/internal/storage"
+	"github.com/undeadindustries/sagittarius/pkg/protocol"
+)
+
+func TestInitializeReportsBinarySkewWithoutClosingMidHandshake(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("SAGITTARIUS_HOME", home)
+	t.Setenv("SAGITTARIUS_FORCE_FILE_STORAGE", "true")
+	t.Setenv("DAEMON_TEST_KEY", "test-secret")
+	seedDaemonSettings(t, home)
+
+	var restarted atomic.Bool
+	srv, err := daemon.NewServer(daemon.ServerOptions{
+		SkipLoginShellEnv: true,
+		CoalesceWindow:    5 * time.Millisecond,
+		SkewCheckFunc:     func() bool { return true },
+		OnIdleRestart:     func() { restarted.Store(true) },
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	defer func() { _ = srv.Close() }()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	conn := dialInMemoryServer(t, ctx, srv)
+
+	var initRes protocol.InitializeResult
+	if err := conn.Call(ctx, protocol.MethodInitialize, protocol.InitializeParams{
+		ProtocolVersions: []int{protocol.ProtocolVersion},
+		Client:           protocol.PeerInfo{Name: "test", Version: "v0.30.0"},
+	}, &initRes); err != nil {
+		t.Fatalf("Initialize: %v", err)
+	}
+	if !initRes.Daemon.RestartPending {
+		t.Fatal("expected InitializeResult.Daemon.RestartPending = true when binary skewed")
+	}
+
+	// Follow-up Bootstrap RPCs (project/list, session/list) must complete cleanly
+	// without EOF or premature idle restart.
+	var projRes protocol.ProjectListResult
+	if err := conn.Call(ctx, protocol.MethodProjectList, struct{}{}, &projRes); err != nil {
+		t.Fatalf("ProjectList after skewed Initialize: %v", err)
+	}
+	var sessRes protocol.SessionListResult
+	if err := conn.Call(ctx, protocol.MethodSessionList, protocol.SessionListParams{}, &sessRes); err != nil {
+		t.Fatalf("SessionList after skewed Initialize: %v", err)
+	}
+	if restarted.Load() {
+		t.Fatal("Initialize must not trigger OnIdleRestart before client decides rotation")
+	}
+}
+
+func TestPrewarmRegisteredProjectsCapsCountConcurrencyAndAwaitsClose(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("SAGITTARIUS_HOME", home)
+	t.Setenv("SAGITTARIUS_FORCE_FILE_STORAGE", "true")
+	t.Setenv("DAEMON_TEST_KEY", "test-secret")
+	seedDaemonSettings(t, home)
+
+	// Register 15 real projects plus 1 missing directory; touch newest chat in
+	// project #14 so it must be selected ahead of older directories.
+	const totalProjects = 15
+	roots := make([]string, totalProjects)
+	baseTime := time.Now().Add(-2 * time.Hour)
+	for i := range totalProjects {
+		dir := filepath.Join(t.TempDir(), fmt.Sprintf("proj-%02d", i))
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		canon, err := storage.CanonicalRoot(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		roots[i] = canon
+		if _, err := storage.ProjectSlug(canon); err != nil {
+			t.Fatal(err)
+		}
+		ts := baseTime.Add(time.Duration(i) * time.Minute)
+		_ = os.Chtimes(canon, ts, ts)
+	}
+	// Register a deleted directory and verify it is skipped.
+	goneDir := filepath.Join(t.TempDir(), "gone")
+	if err := os.MkdirAll(goneDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	goneCanon, _ := storage.CanonicalRoot(goneDir)
+	_, _ = storage.ProjectSlug(goneCanon)
+	_ = os.RemoveAll(goneCanon)
+
+	// Give project #0 the freshest chat mtime so it jumps into the top-12 set.
+	if chatsDir, err := session.ChatsDir(roots[0]); err == nil {
+		_ = os.MkdirAll(chatsDir, 0o700)
+		chatFile := filepath.Join(chatsDir, "session-fresh.jsonl")
+		if err := os.WriteFile(chatFile, []byte("{}\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		fresh := time.Now().Add(time.Minute)
+		_ = os.Chtimes(chatFile, fresh, fresh)
+	}
+
+	var (
+		inFlight    atomic.Int32
+		maxInFlight atomic.Int32
+		mu          sync.Mutex
+		captured    = make(map[string]int)
+		allDone     = make(chan struct{})
+	)
+
+	srv, err := daemon.NewServer(daemon.ServerOptions{
+		CoalesceWindow: 5 * time.Millisecond,
+		EnvCaptureFunc: func(ctx context.Context, dir string) ([]string, error) {
+			cur := inFlight.Add(1)
+			for {
+				prev := maxInFlight.Load()
+				if cur <= prev || maxInFlight.CompareAndSwap(prev, cur) {
+					break
+				}
+			}
+			defer inFlight.Add(-1)
+
+			select {
+			case <-time.After(15 * time.Millisecond):
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+			mu.Lock()
+			captured[dir]++
+			n := len(captured)
+			mu.Unlock()
+			if n == 12 {
+				select {
+				case <-allDone:
+				default:
+					close(allDone)
+				}
+			}
+			return []string{"PATH=/usr/bin:/bin", "PREWARMED=" + dir}, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+
+	srv.PrewarmRegisteredProjects()
+
+	select {
+	case <-allDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for 12 prewarm captures")
+	}
+
+	if err := srv.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if got := inFlight.Load(); got != 0 {
+		t.Fatalf("in-flight captures after Close = %d, want 0", got)
+	}
+	if got := maxInFlight.Load(); got > 2 {
+		t.Fatalf("max concurrent prewarm captures = %d, want <= 2", got)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(captured) != 12 {
+		t.Fatalf("captured project count = %d, want 12", len(captured))
+	}
+	if captured[roots[0]] != 1 {
+		t.Fatalf("expected project #0 with freshest chat to be prewarmed, captured=%v", captured)
+	}
+	if captured[goneCanon] != 0 {
+		t.Fatalf("deleted project directory should be skipped, got %d", captured[goneCanon])
+	}
+}
+
+func TestServerCloseCancelsInFlightPrewarmPromptly(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("SAGITTARIUS_HOME", home)
+	t.Setenv("SAGITTARIUS_FORCE_FILE_STORAGE", "true")
+	t.Setenv("DAEMON_TEST_KEY", "test-secret")
+	seedDaemonSettings(t, home)
+
+	dir := t.TempDir()
+	canon, err := storage.CanonicalRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := storage.ProjectSlug(canon); err != nil {
+		t.Fatal(err)
+	}
+
+	started := make(chan struct{})
+	srv, err := daemon.NewServer(daemon.ServerOptions{
+		CoalesceWindow: 5 * time.Millisecond,
+		EnvCaptureFunc: func(ctx context.Context, _ string) ([]string, error) {
+			close(started)
+			<-ctx.Done()
+			return nil, ctx.Err()
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+
+	srv.PrewarmRegisteredProjects()
+	<-started
+
+	done := make(chan error, 1)
+	go func() { done <- srv.Close() }()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Server.Close hung waiting for cancelled pre-warmer")
+	}
+}

@@ -335,9 +335,10 @@ func (s *Service) ensureClient(ctx context.Context) (*client.Client, *protocol.I
 		s.dialing = done
 		gen := s.gen
 		sockPath := s.socketPath
+		preserveLive := s.launchFlags.SessionID != ""
 		s.mu.Unlock()
 
-		cli, initRes, err := s.dialDaemon(sockPath)
+		cli, initRes, err := s.dialDaemon(sockPath, preserveLive)
 
 		s.mu.Lock()
 		s.dialing = nil
@@ -365,7 +366,7 @@ func (s *Service) ensureClient(ctx context.Context) (*client.Client, *protocol.I
 		s.mu.Unlock()
 
 		if reconnected && host != nil {
-			host.EmitEvent(EventDaemonReconnected, nil)
+			host.EmitEvent(EventDaemonReconnected, initRes)
 		}
 		return cli, initRes, nil
 	}
@@ -374,15 +375,16 @@ func (s *Service) ensureClient(ctx context.Context) (*client.Client, *protocol.I
 // dialDaemon runs one dial on a context detached from the caller: the result
 // is shared by every waiter, so one frontend RPC cancelling must not abort the
 // connection the others are waiting on.
-func (s *Service) dialDaemon(sockPath string) (*client.Client, *protocol.InitializeResult, error) {
+func (s *Service) dialDaemon(sockPath string, preserveLiveSession bool) (*client.Client, *protocol.InitializeResult, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), daemonDialTimeout)
 	defer cancel()
 	return s.dial(ctx, client.DialOptions{
-		SocketPath:    sockPath,
-		ClientName:    "sagittarius-desktop",
-		ClientVersion: s.version,
-		AutoSpawn:     true,
-		Timeout:       daemonDialTimeout,
+		SocketPath:          sockPath,
+		ClientName:          "sagittarius-desktop",
+		ClientVersion:       s.version,
+		AutoSpawn:           true,
+		PreserveLiveSession: preserveLiveSession,
+		Timeout:             daemonDialTimeout,
 	})
 }
 

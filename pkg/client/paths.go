@@ -218,6 +218,52 @@ func ProbeDaemonCLI(ctx context.Context, path string) error {
 	return nil
 }
 
+// ProbeCLIVersion runs `<path> --version` and returns its normalized build
+// version so DialOrStartDaemon can confirm a candidate binary differs from an
+// already-running daemon before rotating it.
+func ProbeCLIVersion(ctx context.Context, path string) (string, error) {
+	ctx, cancel := context.WithTimeout(ctx, cliProbeTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, path, "--version")
+	cmd.Stdin = nil
+	cmd.Stderr = nil
+	cmd.WaitDelay = cliProbeWaitDelay
+	out, err := cmd.Output()
+	if err != nil {
+		return "", fmt.Errorf("probe --version: %w", err)
+	}
+	return NormalizeBuildVersion(string(out)), nil
+}
+
+// NormalizeBuildVersion strips `version.String()` build metadata (" (commit ...)")
+// and optional "sagittarius " prefixes so CLI and desktop versions compare on
+// their shared semantic/describe tag.
+func NormalizeBuildVersion(raw string) string {
+	v := strings.TrimSpace(raw)
+	if idx := strings.IndexByte(v, '\n'); idx >= 0 {
+		v = strings.TrimSpace(v[:idx])
+	}
+	if strings.HasPrefix(strings.ToLower(v), "sagittarius ") {
+		v = strings.TrimSpace(v[len("sagittarius "):])
+	}
+	if idx := strings.Index(v, " (commit "); idx >= 0 {
+		v = strings.TrimSpace(v[:idx])
+	}
+	return v
+}
+
+// VersionsCompatible reports whether a client and daemon build version match.
+// Empty or "dev" versions on either peer are treated as compatible so local
+// `go run` and test binaries do not churn background daemons.
+func VersionsCompatible(clientVersion, daemonVersion string) bool {
+	cv := NormalizeBuildVersion(clientVersion)
+	dv := NormalizeBuildVersion(daemonVersion)
+	if cv == "" || cv == "dev" || dv == "" || dv == "dev" {
+		return true
+	}
+	return cv == dv
+}
+
 func isCLIBaseName(base string) bool {
 	return base == cliBaseName || base == cliBaseName+".exe"
 }

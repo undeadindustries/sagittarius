@@ -26,8 +26,26 @@ type DialOptions struct {
 	ClientName    string
 	ClientVersion string
 	AutoSpawn     bool
-	Timeout       time.Duration
+	// PreserveLiveSession skips idle version-mismatch daemon rotation when the
+	// caller is attaching to a specific in-memory session ID (for example a
+	// `sagittarius --gui` handoff before its first turn is persisted).
+	PreserveLiveSession bool
+	Timeout             time.Duration
 }
+
+// DaemonUpdateStatus describes how NotifyDaemonUpdated handled a running
+// local daemon after an on-disk binary upgrade.
+type DaemonUpdateStatus string
+
+const (
+	// DaemonUpdateNotRunning indicates no local daemon was listening.
+	DaemonUpdateNotRunning DaemonUpdateStatus = "not_running"
+	// DaemonUpdateRestarted indicates an idle daemon was stopped and replaced.
+	DaemonUpdateRestarted DaemonUpdateStatus = "restarted"
+	// DaemonUpdateScheduled indicates active turns were in flight and the
+	// daemon will shut down automatically once they finish.
+	DaemonUpdateScheduled DaemonUpdateStatus = "scheduled"
+)
 
 // Client speaks Protocol v2 over a bidirectional JSON-RPC 2.0 stream,
 // supporting multiplexed session subscriptions on a single connection.
@@ -104,6 +122,7 @@ func DialOrStartDaemon(ctx context.Context, opts DialOptions) (*Client, *protoco
 	}
 
 	c, err := Dial(dialCtx, sockPath)
+	spawnedFresh := false
 	if err != nil {
 		if !opts.AutoSpawn {
 			return nil, nil, err
@@ -115,39 +134,160 @@ func DialOrStartDaemon(ctx context.Context, opts DialOptions) (*Client, *protoco
 		if err != nil {
 			return nil, nil, err
 		}
+		spawnedFresh = true
 	}
 
-	initRes, err := c.Initialize(dialCtx, protocol.PeerInfo{
+	peer := protocol.PeerInfo{
 		Name:    clientName,
 		Version: clientVersion,
-	})
+	}
+	initRes, err := c.Initialize(dialCtx, peer)
 	if err != nil {
 		_ = c.Close()
 		return nil, nil, err
 	}
+
+	if !spawnedFresh && opts.AutoSpawn && !opts.PreserveLiveSession {
+		if rotated, rotRes, rotErr := maybeRotateDaemon(dialCtx, c, initRes, opts, sockPath, peer); rotErr == nil && rotated != nil {
+			return rotated, rotRes, nil
+		}
+	}
 	return c, initRes, nil
+}
+
+// maybeRotateDaemon replaces an idle outdated daemon at most once per
+// DialOrStartDaemon call, or schedules a graceful when-idle shutdown when
+// active turns are running. If no better replacement binary is available, the
+// existing connection is kept intact rather than stranding the caller.
+func maybeRotateDaemon(
+	ctx context.Context,
+	cur *Client,
+	initRes *protocol.InitializeResult,
+	opts DialOptions,
+	sockPath string,
+	peer protocol.PeerInfo,
+) (*Client, *protocol.InitializeResult, error) {
+	skewed := initRes.Daemon.RestartPending
+	verMismatch := !VersionsCompatible(peer.Version, initRes.Daemon.Version)
+	if !skewed && !verMismatch {
+		return nil, nil, nil
+	}
+	if initRes.Daemon.ActiveTurns > 0 {
+		_, _ = cur.DaemonShutdown(ctx, true)
+		return nil, nil, nil
+	}
+
+	bin, err := resolveSpawnBinary(ctx, opts.BinaryPath)
+	if err != nil {
+		return nil, nil, err
+	}
+	if !skewed {
+		candVer, pErr := ProbeCLIVersion(ctx, bin)
+		if pErr != nil || candVer == "" || candVer == "dev" || candVer == NormalizeBuildVersion(initRes.Daemon.Version) {
+			return nil, nil, nil
+		}
+	}
+
+	sdRes, err := cur.DaemonShutdown(ctx, false)
+	if err != nil || !sdRes.ShuttingDown {
+		return nil, nil, err
+	}
+	waitClientAndSocketClosed(ctx, cur, sockPath)
+
+	if err := startDaemonProcess(bin, sockPath); err != nil {
+		return nil, nil, err
+	}
+	next, err := waitForDaemon(ctx, sockPath)
+	if err != nil {
+		return nil, nil, err
+	}
+	nextInit, err := next.Initialize(ctx, peer)
+	if err != nil {
+		_ = next.Close()
+		return nil, nil, err
+	}
+	return next, nextInit, nil
+}
+
+// NotifyDaemonUpdated informs a running local daemon that the CLI binary on
+// disk has been updated. Idle daemons are shut down and (when newBinaryPath is
+// non-empty and the caller is not the daemon process itself) immediately
+// respawned so background caches warm right away; busy daemons are scheduled
+// to exit cleanly as soon as active turns complete.
+func NotifyDaemonUpdated(ctx context.Context, socketPath, newBinaryPath string) DaemonUpdateStatus {
+	sockPath := strings.TrimSpace(socketPath)
+	if sockPath == "" {
+		var err error
+		sockPath, err = DefaultSocketPath()
+		if err != nil {
+			return DaemonUpdateNotRunning
+		}
+	}
+	c, err := Dial(ctx, sockPath)
+	if err != nil {
+		return DaemonUpdateNotRunning
+	}
+
+	if info, iErr := c.DaemonInfo(ctx); iErr == nil && info.PID == os.Getpid() {
+		// Called from /update install inside the daemon itself: schedule the
+		// shutdown asynchronously so the in-flight slash RPC can reply first.
+		_ = c.Close()
+		go func(sp string) {
+			time.Sleep(100 * time.Millisecond)
+			bgCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			if selfCli, dErr := Dial(bgCtx, sp); dErr == nil {
+				_, _ = selfCli.DaemonShutdown(bgCtx, true)
+				_ = selfCli.Close()
+			}
+		}(sockPath)
+		return DaemonUpdateScheduled
+	}
+
+	res, err := c.DaemonShutdown(ctx, true)
+	if err != nil {
+		_ = c.Close()
+		return DaemonUpdateNotRunning
+	}
+	if !res.ShuttingDown {
+		_ = c.Close()
+		return DaemonUpdateScheduled
+	}
+	waitClientAndSocketClosed(ctx, c, sockPath)
+
+	if bin := strings.TrimSpace(newBinaryPath); bin != "" {
+		if spawnErr := spawnDaemonBackground(ctx, bin, sockPath); spawnErr == nil {
+			if fresh, wErr := waitForDaemon(ctx, sockPath); wErr == nil {
+				_ = fresh.Close()
+			}
+		}
+	}
+	return DaemonUpdateRestarted
+}
+
+func resolveSpawnBinary(ctx context.Context, binaryPath string) (string, error) {
+	if explicit := strings.TrimSpace(binaryPath); explicit != "" {
+		exe, exeErr := os.Executable()
+		if exeErr != nil {
+			exe = ""
+		}
+		return resolveCLIBinary(ctx, exe, explicit, ProbeDaemonCLI)
+	}
+	return ResolveCLIBinary(ctx)
 }
 
 // spawnDaemonBackground starts `<cli> daemon --socket socketPath` detached
 // from this process. An explicit binaryPath is vetted exactly like the
 // SAGITTARIUS_BIN override so no caller can re-exec itself or a legacy CLI.
 func spawnDaemonBackground(ctx context.Context, binaryPath, socketPath string) error {
-	var (
-		bin string
-		err error
-	)
-	if explicit := strings.TrimSpace(binaryPath); explicit != "" {
-		exe, exeErr := os.Executable()
-		if exeErr != nil {
-			exe = ""
-		}
-		bin, err = resolveCLIBinary(ctx, exe, explicit, ProbeDaemonCLI)
-	} else {
-		bin, err = ResolveCLIBinary(ctx)
-	}
+	bin, err := resolveSpawnBinary(ctx, binaryPath)
 	if err != nil {
 		return err
 	}
+	return startDaemonProcess(bin, socketPath)
+}
+
+func startDaemonProcess(bin, socketPath string) error {
 	args := []string{"daemon", "--socket", socketPath}
 	cmd := exec.Command(bin, args...)
 	cmd.Stdin = nil
@@ -172,6 +312,29 @@ func spawnDaemonBackground(ctx context.Context, binaryPath, socketPath string) e
 	// zombie; its exit status is reported via the socket dial, not here.
 	go func() { _ = cmd.Wait() }()
 	return nil
+}
+
+func waitClientAndSocketClosed(ctx context.Context, c *Client, socketPath string) {
+	select {
+	case <-c.Done():
+	case <-ctx.Done():
+	}
+	_ = c.Close()
+
+	for {
+		probe, err := net.DialTimeout("unix", socketPath, 100*time.Millisecond)
+		if err != nil {
+			return
+		}
+		_ = probe.Close()
+		timer := time.NewTimer(15 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return
+		case <-timer.C:
+		}
+	}
 }
 
 func waitForDaemon(ctx context.Context, socketPath string) (*Client, error) {

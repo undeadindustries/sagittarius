@@ -37,6 +37,7 @@ import (
 	"github.com/undeadindustries/sagittarius/internal/trajectory"
 	"github.com/undeadindustries/sagittarius/internal/ui"
 	"github.com/undeadindustries/sagittarius/internal/version"
+	"github.com/undeadindustries/sagittarius/pkg/client"
 )
 
 // AppConfig wires the interactive agent loop with slash command support.
@@ -2707,6 +2708,9 @@ func (h *appHooks) InstallUpdate(ctx context.Context) (*selfupdate.InstallResult
 			return s.SetUIUpdateCheckedAt(time.Now())
 		})
 	}
+	notifyCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	res.DaemonStatus = string(client.NotifyDaemonUpdated(notifyCtx, "", targetPath))
+	cancel()
 	return res, nil
 }
 

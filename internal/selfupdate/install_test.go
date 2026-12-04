@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -113,6 +114,34 @@ func TestReplaceBinaryPermissionError(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected error replacing binary in readonly dir")
 	}
-	// We might not get a permission error on CreateTemp if it's running as root,
-	// but normally it should fail. Let's just ensure it returns an error.
+}
+
+func TestInstallAndReplaceRejectMacAppBundlePaths(t *testing.T) {
+	dir := t.TempDir()
+	helper := filepath.Join(dir, "Sagittarius.app", "Contents", "Helpers", "sagittarius")
+	if err := os.MkdirAll(filepath.Dir(helper), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(helper, []byte("bundled"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	newBin := filepath.Join(dir, "new-sagittarius")
+	if err := os.WriteFile(newBin, []byte("replacement"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := ReplaceBinary(newBin, helper); !errors.Is(err, ErrAppBundleTarget) {
+		t.Fatalf("ReplaceBinary err = %v, want ErrAppBundleTarget", err)
+	}
+	if _, err := Install(context.Background(), InstallOptions{
+		Repo:           "fake/repo",
+		CurrentVersion: "v0.9.0",
+		TargetPath:     helper,
+	}); !errors.Is(err, ErrAppBundleTarget) {
+		t.Fatalf("Install err = %v, want ErrAppBundleTarget", err)
+	}
+	got, _ := os.ReadFile(helper)
+	if string(got) != "bundled" {
+		t.Fatalf("bundle helper was mutated despite rejection: %q", string(got))
+	}
 }

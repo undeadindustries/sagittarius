@@ -88,3 +88,30 @@ func TestEnvCacheSingleflightAndRefresh(t *testing.T) {
 		t.Fatalf("HostFor.Env = %v, want GEN=2", fromHost)
 	}
 }
+
+func TestEnvCacheCancelledCaptureDoesNotPoisonCache(t *testing.T) {
+	var calls atomic.Int32
+	cache := NewEnvCacheWithCapture(func(ctx context.Context, dir string) ([]string, error) {
+		n := calls.Add(1)
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return []string{"CAPTURED_DIR=" + dir, "CALL=" + strconv.Itoa(int(n))}, nil
+	})
+
+	root := t.TempDir()
+	cancelledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	if _, err := cache.Get(cancelledCtx, root); err == nil {
+		t.Fatal("expected cancelled capture error")
+	}
+
+	env, err := cache.Get(context.Background(), root)
+	if err != nil {
+		t.Fatalf("second Get after cancellation: %v", err)
+	}
+	if !slices.Contains(env, "CALL=2") {
+		t.Fatalf("expected fresh capture on uncancelled retry, got %v", env)
+	}
+}

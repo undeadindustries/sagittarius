@@ -21,9 +21,16 @@ func updateCommand() Command {
 					if res == nil {
 						return Result{Handled: true, Err: fmt.Errorf("update not available or skipped")}
 					}
+					msg := fmt.Sprintf("Installed %s. Restart sagittarius to use it.", res.Version)
+					switch res.DaemonStatus {
+					case "restarted":
+						msg = fmt.Sprintf("Installed %s and restarted the background daemon.", res.Version)
+					case "scheduled":
+						msg = fmt.Sprintf("Installed %s. The background daemon will restart once active turns finish.", res.Version)
+					}
 					return Result{
 						Handled:  true,
-						Messages: []string{fmt.Sprintf("Installed %s. Restart sagittarius to use it.", res.Version)},
+						Messages: []string{msg},
 					}
 				},
 			},

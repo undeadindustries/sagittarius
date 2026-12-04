@@ -142,8 +142,12 @@ func TestEnsureClientRedialsDeadConnectionAndSignalsReconnect(t *testing.T) {
 	host := &mockHost{}
 	svc.AttachHost(host)
 	svc.SetDialForTest(func(context.Context, client.DialOptions) (*client.Client, *protocol.InitializeResult, error) {
-		init := &protocol.InitializeResult{ProtocolVersion: protocol.ProtocolVersion}
-		if dials.Add(1) == 1 {
+		n := dials.Add(1)
+		init := &protocol.InitializeResult{
+			ProtocolVersion: protocol.ProtocolVersion,
+			Daemon:          protocol.DaemonDescriptor{Version: "v0.30.0", PID: int(1000 + n)},
+		}
+		if n == 1 {
 			return first, init, nil
 		}
 		return second, init, nil
@@ -172,9 +176,33 @@ func TestEnsureClientRedialsDeadConnectionAndSignalsReconnect(t *testing.T) {
 	}
 	host.mu.Lock()
 	events := append([]string(nil), host.events...)
+	payloads := append([]any(nil), host.eventPayloads...)
 	host.mu.Unlock()
 	if len(events) != 1 || events[0] != bridge.EventDaemonReconnected {
 		t.Fatalf("host events = %v, want exactly one %q", events, bridge.EventDaemonReconnected)
+	}
+	initPayload, ok := payloads[0].(*protocol.InitializeResult)
+	if !ok || initPayload == nil || initPayload.Daemon.PID != 1002 {
+		t.Fatalf("reconnect event payload = %#v, want InitializeResult with PID 1002", payloads[0])
+	}
+}
+
+func TestEnsureClientForwardsPreserveLiveSessionDuringHandOff(t *testing.T) {
+	t.Parallel()
+
+	cli, _ := pipeClient(t)
+	var gotOpts client.DialOptions
+	svc := bridge.New(bridge.LaunchFlags{SessionID: "sess-handoff"}, "v0.30.0")
+	svc.SetDialForTest(func(_ context.Context, opts client.DialOptions) (*client.Client, *protocol.InitializeResult, error) {
+		gotOpts = opts
+		return cli, &protocol.InitializeResult{ProtocolVersion: protocol.ProtocolVersion}, nil
+	}, nil)
+
+	if _, err := svc.EnsureClientForTest(context.Background()); err != nil {
+		t.Fatalf("EnsureClientForTest: %v", err)
+	}
+	if !gotOpts.PreserveLiveSession {
+		t.Fatal("expected PreserveLiveSession=true when LaunchFlags.SessionID is set")
 	}
 }
 

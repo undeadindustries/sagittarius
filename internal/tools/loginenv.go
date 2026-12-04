@@ -19,9 +19,10 @@ import (
 )
 
 const (
-	loginEnvTimeout = 5 * time.Second
-	loginEnvMarker  = "__SAGITTARIUS_ENV_START__"
-	loginEnvScript  = `printf '__SAGITTARIUS_ENV_START__\000'; awk 'BEGIN{for(k in ENVIRON) printf "%s=%s%c", k, ENVIRON[k], 0}'`
+	loginEnvTimeout   = 5 * time.Second
+	loginEnvWaitDelay = time.Second
+	loginEnvMarker    = "__SAGITTARIUS_ENV_START__"
+	loginEnvScript    = `printf '__SAGITTARIUS_ENV_START__\000'; awk 'BEGIN{for(k in ENVIRON) printf "%s=%s%c", k, ENVIRON[k], 0}'`
 )
 
 // CaptureLoginEnv spawns an interactive login shell ($SHELL -ilc ...) in dir
@@ -48,6 +49,7 @@ func captureLoginEnvWithShell(ctx context.Context, shellPath, dir string) ([]str
 	var stdout bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = nil
+	cmd.WaitDelay = loginEnvWaitDelay
 
 	err := cmd.Run()
 	parsed, ok := parseNullDelimitedEnvAfterMarker(stdout.Bytes())
@@ -130,9 +132,19 @@ type EnvCache struct {
 
 // NewEnvCache constructs an empty EnvCache using CaptureLoginEnv.
 func NewEnvCache() *EnvCache {
+	return NewEnvCacheWithCapture(CaptureLoginEnv)
+}
+
+// NewEnvCacheWithCapture constructs an EnvCache backed by a custom capture
+// function (used by daemon pre-warm tests to avoid spawning real login shells).
+// A nil capture defaults to CaptureLoginEnv.
+func NewEnvCacheWithCapture(capture func(ctx context.Context, dir string) ([]string, error)) *EnvCache {
+	if capture == nil {
+		capture = CaptureLoginEnv
+	}
 	return &EnvCache{
 		entries: make(map[string][]string),
-		capture: CaptureLoginEnv,
+		capture: capture,
 	}
 }
 
@@ -172,7 +184,15 @@ func (c *EnvCache) Refresh(ctx context.Context, root string) ([]string, error) {
 }
 
 func (c *EnvCache) captureAndStore(ctx context.Context, key string) ([]string, error) {
+	if c.capture == nil {
+		return os.Environ(), nil
+	}
 	env, capErr := c.capture(ctx, key)
+	if ctx.Err() != nil && capErr != nil {
+		// Do not poison the cache with fallback os.Environ() when a caller or
+		// background pre-warmer cancelled ctx mid-capture.
+		return os.Environ(), capErr
+	}
 	if len(env) == 0 {
 		env = os.Environ()
 	}

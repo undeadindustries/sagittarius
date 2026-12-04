@@ -33,12 +33,21 @@ LDFLAGS := -ldflags "-X $(MODULE)/internal/version.Version=$(VERSION) \
 # release build (.goreleaser.yaml) uses the same tag. Tests use it too so
 # coverage matches what ships.
 BUILD_TAGS := grammar_set_core
+VERSION_STAMP := $(BIN_DIR)/.version-stamp
 
-.PHONY: build test vet lint race clean tools vulncheck e2e e2e-mock e2e-desktop prompt-eval release-snapshot atif-smoke atif-harbor-validate harbor-binary bench-smoke desktop-frontend desktop-build desktop-test desktop-app
+.PHONY: build test vet lint race clean tools vulncheck e2e e2e-mock e2e-desktop prompt-eval release-snapshot atif-smoke atif-harbor-validate harbor-binary bench-smoke desktop-frontend desktop-build desktop-test desktop-app version-stamp
 
 build: $(BINARY)
 
-$(BINARY): go.mod go.sum $(GO_SOURCES)
+version-stamp:
+	@mkdir -p $(BIN_DIR)
+	@want="$(VERSION) $(COMMIT)"; \
+	cur=$$(cat $(VERSION_STAMP) 2>/dev/null || true); \
+	if [ "$$cur" != "$$want" ]; then printf '%s' "$$want" > $(VERSION_STAMP); fi
+
+$(VERSION_STAMP): version-stamp
+
+$(BINARY): go.mod go.sum $(GO_SOURCES) $(VERSION_STAMP)
 	@mkdir -p $(BIN_DIR)
 	CGO_ENABLED=0 $(GO) build -tags '$(BUILD_TAGS)' $(LDFLAGS) -o $(BINARY) ./cmd/sagittarius
 

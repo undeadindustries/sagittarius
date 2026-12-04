@@ -50,6 +50,9 @@ type ServerOptions struct {
 	// SkipLoginShellEnv uses os.Environ() instead of spawning $SHELL -ilc (used
 	// by fast unit tests).
 	SkipLoginShellEnv bool
+	// EnvCaptureFunc overrides tools.CaptureLoginEnv when SkipLoginShellEnv is
+	// false (used by pre-warm tests to avoid spawning real login shells).
+	EnvCaptureFunc func(ctx context.Context, dir string) ([]string, error)
 	// SkewCheckFunc, when non-nil, reports whether the on-disk binary has been
 	// replaced since daemon startup.
 	SkewCheckFunc func() bool
@@ -60,6 +63,18 @@ type ServerOptions struct {
 	// boundary before executing the turn.
 	BeforeTurnHook func(sessionID string)
 }
+
+const (
+	// maxPrewarmProjects bounds how many registered workspaces warm their
+	// login-shell environment at daemon startup so historical projects.json
+	// entries cannot trigger unbounded shell startups.
+	maxPrewarmProjects = 12
+	// prewarmConcurrency bounds concurrent login-shell captures during startup.
+	prewarmConcurrency = 2
+	// shutdownReplyGrace lets an in-flight JSON-RPC response flush before the
+	// daemon closes its listener and active connections.
+	shutdownReplyGrace = 15 * time.Millisecond
+)
 
 // Server is the per-user multi-session daemon supervisor and Protocol v2 host.
 type Server struct {
@@ -76,6 +91,10 @@ type Server struct {
 	exePath string
 	exeHash [32]byte
 	hasHash bool
+
+	bgCtx    context.Context
+	bgCancel context.CancelFunc
+	bgWg     sync.WaitGroup
 
 	mu             sync.Mutex
 	ln             net.Listener
@@ -109,13 +128,14 @@ func NewServer(opts ServerOptions) (*Server, error) {
 		opts.CoalesceWindow = defaultCoalesceWindow
 	}
 
-	envCache := tools.NewEnvCache()
+	envCache := tools.NewEnvCacheWithCapture(opts.EnvCaptureFunc)
 	if opts.SkipLoginShellEnv {
 		envCache = &tools.EnvCache{}
 	}
 
 	_ = tools.SweepStaleShellArtifacts("", 0)
 
+	bgCtx, bgCancel := context.WithCancel(context.Background())
 	s := &Server{
 		opts:      opts,
 		logger:    logger,
@@ -125,6 +145,8 @@ func NewServer(opts ServerOptions) (*Server, error) {
 		storeReg:  storeReg,
 		envCache:  envCache,
 		lspPools:  newProjectLSPPools(),
+		bgCtx:     bgCtx,
+		bgCancel:  bgCancel,
 		sessions:  make(map[string]*managedSession),
 		conns:     make(map[*jsonrpc.Conn]struct{}),
 		doneCh:    make(chan struct{}),
@@ -180,6 +202,10 @@ func (s *Server) ServeListener(ctx context.Context, ln net.Listener) error {
 	s.mu.Lock()
 	s.ln = ln
 	s.mu.Unlock()
+
+	if !s.opts.SkipLoginShellEnv {
+		s.PrewarmRegisteredProjects()
+	}
 
 	go func() {
 		select {
@@ -241,15 +267,17 @@ func (s *Server) ServeStream(ctx context.Context, rw io.ReadWriteCloser) {
 	_ = conn.Serve(ctx)
 }
 
-// Close tears down the listener, active connections, managed sessions, and
-// refcounted LSP pools idempotently.
+// Close tears down the listener, active connections, managed sessions,
+// background env pre-warmers, and refcounted LSP pools idempotently.
 func (s *Server) Close() error {
+	s.mu.Lock()
 	if s.closed.Swap(true) {
+		s.mu.Unlock()
 		return nil
 	}
 	close(s.doneCh)
+	s.bgCancel()
 
-	s.mu.Lock()
 	ln := s.ln
 	conns := make([]*jsonrpc.Conn, 0, len(s.conns))
 	for c := range s.conns {
@@ -272,7 +300,132 @@ func (s *Server) Close() error {
 		_ = c.Close()
 	}
 	s.lspPools.CloseAll()
+	s.bgWg.Wait()
 	return nil
+}
+
+// spawnBackground runs fn in a tracked goroutine tied to the Server lifecycle.
+// Synchronizing s.closed and s.bgWg.Add under s.mu guarantees Add never races
+// Close's s.bgWg.Wait.
+func (s *Server) spawnBackground(fn func(context.Context)) {
+	s.mu.Lock()
+	if s.closed.Load() {
+		s.mu.Unlock()
+		return
+	}
+	s.bgWg.Add(1)
+	ctx := s.bgCtx
+	s.mu.Unlock()
+
+	go func() {
+		defer s.bgWg.Done()
+		fn(ctx)
+	}()
+}
+
+// PrewarmRegisteredProjects captures login-shell environments in the background
+// for the most recently active registered projects so the first session/new or
+// session/resume in each workspace does not block on $SHELL -ilc startup.
+func (s *Server) PrewarmRegisteredProjects() {
+	if s.opts.SkipLoginShellEnv {
+		return
+	}
+	s.spawnBackground(func(ctx context.Context) {
+		roots := recentProjectRootsForPrewarm(maxPrewarmProjects)
+		if len(roots) == 0 {
+			return
+		}
+		ch := make(chan string, len(roots))
+		for _, r := range roots {
+			ch <- r
+		}
+		close(ch)
+
+		workers := min(prewarmConcurrency, len(roots))
+		var wg sync.WaitGroup
+		wg.Add(workers)
+		for range workers {
+			go func() {
+				defer wg.Done()
+				for root := range ch {
+					if ctx.Err() != nil {
+						return
+					}
+					_, _ = s.envCache.Get(ctx, root)
+				}
+			}()
+		}
+		wg.Wait()
+	})
+}
+
+func (s *Server) warmProjectEnvAsync(root string) {
+	if s.opts.SkipLoginShellEnv || strings.TrimSpace(root) == "" {
+		return
+	}
+	s.spawnBackground(func(ctx context.Context) {
+		_, _ = s.envCache.Get(ctx, root)
+	})
+}
+
+func recentProjectRootsForPrewarm(limit int) []string {
+	if limit <= 0 {
+		return nil
+	}
+	projects, err := storage.ListProjects()
+	if err != nil || len(projects) == 0 {
+		return nil
+	}
+	type candidate struct {
+		root    string
+		modTime time.Time
+	}
+	candidates := make([]candidate, 0, len(projects))
+	for root := range projects {
+		info, sErr := os.Stat(root)
+		if sErr != nil || !info.IsDir() {
+			continue
+		}
+		candidates = append(candidates, candidate{
+			root:    root,
+			modTime: latestProjectActivity(root, info.ModTime()),
+		})
+	}
+	sort.Slice(candidates, func(i, j int) bool {
+		if !candidates[i].modTime.Equal(candidates[j].modTime) {
+			return candidates[i].modTime.After(candidates[j].modTime)
+		}
+		return candidates[i].root < candidates[j].root
+	})
+	if len(candidates) > limit {
+		candidates = candidates[:limit]
+	}
+	out := make([]string, len(candidates))
+	for i, c := range candidates {
+		out[i] = c.root
+	}
+	return out
+}
+
+func latestProjectActivity(root string, fallback time.Time) time.Time {
+	best := fallback
+	chatsDir, err := session.ChatsDir(root)
+	if err != nil {
+		return best
+	}
+	entries, err := os.ReadDir(chatsDir)
+	if err != nil {
+		return best
+	}
+	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
+		}
+		if fi, iErr := entry.Info(); iErr == nil && fi.ModTime().After(best) {
+			best = fi.ModTime()
+		}
+	}
+	return best
 }
 
 // ActiveLSPPoolCount reports how many per-project LSP pools are currently held
@@ -319,7 +472,7 @@ func (s *Server) onSettingsChanged(ev config.ChangeEvent) {
 	}
 }
 
-func (s *Server) checkBinarySkew() bool {
+func (s *Server) checkBinarySkew(drainIfIdle bool) bool {
 	if s.opts.SkewCheckFunc != nil {
 		if s.opts.SkewCheckFunc() {
 			s.mu.Lock()
@@ -336,7 +489,7 @@ func (s *Server) checkBinarySkew() bool {
 	s.mu.Lock()
 	pending := s.restartPending
 	s.mu.Unlock()
-	if pending {
+	if pending && drainIfIdle {
 		s.maybeDrainIdle()
 	}
 	return pending
@@ -376,11 +529,14 @@ func (s *Server) maybeDrainIdle() {
 		go s.opts.OnIdleRestart()
 		return
 	}
-	go func() { _ = s.Close() }()
+	go func() {
+		time.Sleep(shutdownReplyGrace)
+		_ = s.Close()
+	}()
 }
 
-func (s *Server) descriptor() protocol.DaemonDescriptor {
-	skew := s.checkBinarySkew()
+func (s *Server) descriptor(drainIfIdle bool) protocol.DaemonDescriptor {
+	skew := s.checkBinarySkew(drainIfIdle)
 	sessCount, turnCount := s.activeCounts()
 	return protocol.DaemonDescriptor{
 		Version:        version.String(),
@@ -445,9 +601,12 @@ func (s *Server) handleInitialize(ctx context.Context, raw json.RawMessage) (any
 			Message: fmt.Sprintf("unsupported protocol versions %v; daemon speaks v%d", in.ProtocolVersions, protocol.ProtocolVersion),
 		}
 	}
+	// Report RestartPending without self-closing mid-handshake so connecting
+	// clients can complete Initialize and coordinate a clean daemon rotation
+	// instead of receiving an abrupt EOF.
 	return protocol.InitializeResult{
 		ProtocolVersion: protocol.ProtocolVersion,
-		Daemon:          s.descriptor(),
+		Daemon:          s.descriptor(false),
 		Capabilities: protocol.Capabilities{
 			Images:     true,
 			Operations: true,
@@ -462,7 +621,7 @@ func (s *Server) handleInitialize(ctx context.Context, raw json.RawMessage) (any
 }
 
 func (s *Server) handleDaemonInfo(_ context.Context, _ json.RawMessage) (any, error) {
-	return s.descriptor(), nil
+	return s.descriptor(true), nil
 }
 
 func (s *Server) handleDaemonShutdown(_ context.Context, raw json.RawMessage) (any, error) {
@@ -482,7 +641,7 @@ func (s *Server) handleDaemonShutdown(_ context.Context, raw json.RawMessage) (a
 		}
 	}
 	go func() {
-		time.Sleep(15 * time.Millisecond)
+		time.Sleep(shutdownReplyGrace)
 		_ = s.Close()
 	}()
 	return protocol.DaemonShutdownResult{ShuttingDown: true}, nil
@@ -535,6 +694,7 @@ func (s *Server) handleProjectOpen(_ context.Context, raw json.RawMessage) (any,
 	if err != nil {
 		return nil, err
 	}
+	s.warmProjectEnvAsync(root)
 	count := 0
 	if chatsDir, cErr := session.ChatsDir(root); cErr == nil {
 		if infos, lErr := session.ListSessions(chatsDir, ""); lErr == nil {
@@ -571,6 +731,7 @@ func (s *Server) handleProjectCreate(ctx context.Context, raw json.RawMessage) (
 	if err != nil {
 		return nil, err
 	}
+	s.warmProjectEnvAsync(root)
 	return protocol.ProjectRef{Root: root, Slug: slug, Sessions: 0}, nil
 }
 

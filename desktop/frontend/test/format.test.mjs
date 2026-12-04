@@ -8,12 +8,13 @@ import {
   formatSessionSubtitle,
   groupPromptPresets,
   modelEffortOptions,
+  planReconnectRecovery,
 } from "../src/format.ts";
 
 test("formatProjectLabel collapses user home to ~ and keeps basenames otherwise", () => {
-  assert.equal(formatProjectLabel("/Users/robs", "/Users/robs"), "~");
-  assert.equal(formatProjectLabel("/Users/robs/", "/Users/robs"), "~");
-  assert.equal(formatProjectLabel("/Users/robs/src/yie", "/Users/robs"), "yie");
+  assert.equal(formatProjectLabel("/Users/dev", "/Users/dev"), "~");
+  assert.equal(formatProjectLabel("/Users/dev/", "/Users/dev"), "~");
+  assert.equal(formatProjectLabel("/Users/dev/src/app", "/Users/dev"), "app");
 });
 
 test("formatSessionSubtitle never slices default CLI session IDs into 'sagittar'", () => {
@@ -113,5 +114,79 @@ test("modelEffortOptions and formatEffortLabel handle known and unknown models",
       reasoningEfforts: [],
     }),
     [],
+  );
+});
+
+test("planReconnectRecovery stays silent on hiccups and auto-restores lost active chats", () => {
+  // 1. Transient socket hiccup where all sessions survived -> silent no-op.
+  assert.deepEqual(
+    planReconnectRecovery({
+      prevActiveId: "sess-1",
+      prevActiveRoot: "/workspace/app",
+      wasBusy: false,
+      lostSessionIds: [],
+      summaries: [{ sessionId: "sess-1", root: "/workspace/app", live: true }],
+    }),
+    { action: "none", root: "", sessionId: "", toast: null },
+  );
+
+  // 2. Daemon restart while idle on a persisted chat -> auto-resume + info toast.
+  assert.deepEqual(
+    planReconnectRecovery({
+      prevActiveId: "sess-1",
+      prevActiveRoot: "/workspace/app",
+      wasBusy: false,
+      lostSessionIds: ["sess-1", "sess-2"],
+      summaries: [{ sessionId: "sess-1", root: "/workspace/app", live: false }],
+    }),
+    {
+      action: "resume",
+      root: "/workspace/app",
+      sessionId: "sess-1",
+      toast: {
+        message: "Background daemon restarted; reloaded your current chat.",
+        isError: false,
+      },
+    },
+  );
+
+  // 3. Daemon restart mid-reply -> auto-resume + error toast.
+  assert.deepEqual(
+    planReconnectRecovery({
+      prevActiveId: "sess-1",
+      prevActiveRoot: "/workspace/app",
+      wasBusy: true,
+      lostSessionIds: ["sess-1"],
+      summaries: [{ sessionId: "sess-1", root: "/workspace/app", live: false }],
+    }),
+    {
+      action: "resume",
+      root: "/workspace/app",
+      sessionId: "sess-1",
+      toast: {
+        message: "Connection to the background daemon was lost mid-reply; reloaded your current chat.",
+        isError: true,
+      },
+    },
+  );
+
+  // 4. Daemon restart on an unsaved empty chat -> open fresh chat in same root.
+  assert.deepEqual(
+    planReconnectRecovery({
+      prevActiveId: "sess-unsaved",
+      prevActiveRoot: "/workspace/app",
+      wasBusy: false,
+      lostSessionIds: ["sess-unsaved"],
+      summaries: [],
+    }),
+    {
+      action: "new",
+      root: "/workspace/app",
+      sessionId: "",
+      toast: {
+        message: "Background daemon restarted; reloaded your current chat.",
+        isError: false,
+      },
+    },
   );
 });
