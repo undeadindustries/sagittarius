@@ -65,7 +65,18 @@ type HookConfig struct {
 	Description string            `json:"description,omitempty"`
 	Timeout     int               `json:"timeout,omitempty"` // seconds, matching gemini-cli and Claude Code
 	Source      ConfigSource      `json:"source,omitempty"`
+	RunsOn      string            `json:"runsOn,omitempty"` // "client" | "host"
 	Env         map[string]string `json:"env,omitempty"`
+}
+
+// EffectiveRunsOn returns "host" for project-scoped hooks or when RunsOn is
+// explicitly "host"; otherwise "client". A project hook never runs on the
+// client machine in a remote session.
+func (c HookConfig) EffectiveRunsOn() string {
+	if c.Source == SourceProject || c.RunsOn == "host" {
+		return "host"
+	}
+	return "client"
 }
 
 // Key returns a unique identifier string for this hook config.

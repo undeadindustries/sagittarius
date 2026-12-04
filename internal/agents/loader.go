@@ -1,12 +1,27 @@
 package agents
 
 import (
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
 )
+
+// FS abstracts read-only filesystem operations for agent definition discovery
+// so project-scoped agents can be loaded through tools.Host without importing
+// internal/tools.
+type FS interface {
+	ReadDir(path string) ([]fs.DirEntry, error)
+	ReadFile(path string) ([]byte, error)
+}
+
+type osFS struct{}
+
+func (osFS) ReadDir(path string) ([]fs.DirEntry, error) { return os.ReadDir(path) }
+func (osFS) ReadFile(path string) ([]byte, error)       { return os.ReadFile(path) }
 
 // Definition is a discovered local agent markdown definition (stub parity).
 type Definition struct {
@@ -19,11 +34,19 @@ type Definition struct {
 
 var frontmatterRegex = regexp.MustCompile(`(?s)^---\r?\n(.*?)\r?\n---`)
 
-// LoadFromDirectory reads .md agent files from dir (non-recursive).
+// LoadFromDirectory reads .md agent files from dir (non-recursive) on the local filesystem.
 func LoadFromDirectory(dir string) ([]Definition, []error) {
-	entries, err := os.ReadDir(dir)
+	return LoadFromDirectoryWithFS(dir, osFS{})
+}
+
+// LoadFromDirectoryWithFS reads .md agent files from dir using fsys.
+func LoadFromDirectoryWithFS(dir string, fsys FS) ([]Definition, []error) {
+	if fsys == nil {
+		fsys = osFS{}
+	}
+	entries, err := fsys.ReadDir(dir)
 	if err != nil {
-		if os.IsNotExist(err) {
+		if errors.Is(err, fs.ErrNotExist) {
 			return nil, nil
 		}
 		return nil, []error{fmt.Errorf("list agents dir %q: %w", dir, err)}
@@ -35,7 +58,7 @@ func LoadFromDirectory(dir string) ([]Definition, []error) {
 			continue
 		}
 		path := filepath.Join(dir, entry.Name())
-		def, err := loadFromFile(path)
+		def, err := loadFromFileWithFS(path, fsys)
 		if err != nil {
 			errs = append(errs, err)
 			continue
@@ -47,8 +70,8 @@ func LoadFromDirectory(dir string) ([]Definition, []error) {
 	return agents, errs
 }
 
-func loadFromFile(path string) (*Definition, error) {
-	data, err := os.ReadFile(path)
+func loadFromFileWithFS(path string, fsys FS) (*Definition, error) {
+	data, err := fsys.ReadFile(path)
 	if err != nil {
 		return nil, fmt.Errorf("read agent %q: %w", path, err)
 	}

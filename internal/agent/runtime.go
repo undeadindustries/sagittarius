@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 	"fmt"
+	"os"
 	"strings"
 
 	"github.com/undeadindustries/sagittarius/internal/agents"
@@ -106,12 +107,23 @@ func NewRuntime(ctx context.Context, cfg RuntimeConfig) (*Runtime, error) {
 		return nil, fmt.Errorf("runtime workspace: %w", err)
 	}
 	hostEnv, _ := ws.Host().Env(ctx)
+	var clientEnv []string
+	if !isDefaultLocalHost(ws.Host()) {
+		clientEnv = os.Environ()
+	}
 	extLoader := extensions.NewLoader()
-	skillMgr := skills.NewManager(ws.Root(), cfg.Trusted)
-	bgMgr := bgproc.NewManager()
+	skillMgr := skills.NewManagerWithFS(ws.Root(), cfg.Trusted, ws.Host())
+	skillMgr.SetSyncer(newHostSkillSyncer(ws.Host()))
+	bgMgr := bgproc.NewManagerWithOps(newHostBgProcOps(ws.Host()))
 	catalog, err := NewCatalog(CatalogConfig{
-		Workspace:          ws,
-		MCP:                mcp.NewManager(mcp.ManagerConfig{ClientName: cfg.ClientName, ClientVersion: cfg.ClientVersion, Env: hostEnv}),
+		Workspace: ws,
+		MCP: mcp.NewManager(mcp.ManagerConfig{
+			ClientName:       cfg.ClientName,
+			ClientVersion:    cfg.ClientVersion,
+			Env:              hostEnv,
+			ClientEnv:        clientEnv,
+			HostStdioStarter: newHostMCPStdioStarter(ws.Host(), ws.Root()),
+		}),
 		Skills:             skillMgr,
 		Extensions:         extLoader,
 		Settings:           cfg.Settings,
@@ -148,12 +160,12 @@ func NewRuntime(ctx context.Context, cfg RuntimeConfig) (*Runtime, error) {
 	pool := cfg.LSPPool
 	ownsPool := false
 	if pool == nil {
-		pool = lsp.NewPoolWithEnv(hostEnv)
+		pool = NewHostLSPPool(ws.Host(), hostEnv)
 		ownsPool = true
 	}
 	rt := &Runtime{
 		Catalog:     catalog,
-		Agents:      agents.NewRegistry(ws.Root(), cfg.Trusted),
+		Agents:      agents.NewRegistryWithFS(ws.Root(), cfg.Trusted, ws.Host()),
 		Settings:    cfg.Settings,
 		BgMgr:       bgMgr,
 		LSPPool:     pool,

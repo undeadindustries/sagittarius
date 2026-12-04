@@ -298,8 +298,10 @@ type Runner struct {
 	// env is the session-start environment snapshot, set at most once under
 	// envOnce and never mutated afterwards, so every prompt rebuild renders
 	// identical bytes.
-	env     *prompt.Environment
-	envOnce sync.Once
+	env        *prompt.Environment
+	envOnce    sync.Once
+	hostOSOnce sync.Once
+	cachedOS   string
 	// newSubagentGenerator builds a child's generator. Never nil after
 	// construction.
 	newSubagentGenerator SubagentGeneratorFunc
@@ -525,15 +527,6 @@ func NewRunner(cfg RunnerConfig) (*Runner, error) {
 		return nil, fmt.Errorf("agent runner: work directory is required")
 	}
 
-	memory, err := DiscoverSystemInstruction(workDir)
-	if err != nil {
-		return nil, fmt.Errorf("agent runner: %w", err)
-	}
-	memoryFiles, err := DiscoverMemoryFiles(workDir)
-	if err != nil {
-		return nil, fmt.Errorf("agent runner: %w", err)
-	}
-
 	mode := cfg.ApprovalMode
 	if mode == "" {
 		mode = ApprovalDefault
@@ -546,6 +539,15 @@ func NewRunner(cfg RunnerConfig) (*Runner, error) {
 	ws, err := tools.NewWorkspace(workDir, host)
 	if err != nil {
 		return nil, fmt.Errorf("agent runner: workspace: %w", err)
+	}
+
+	memory, err := DiscoverSystemInstructionWithHost(ws.Root(), ws.Host())
+	if err != nil {
+		return nil, fmt.Errorf("agent runner: %w", err)
+	}
+	memoryFiles, err := DiscoverMemoryFilesWithHost(ws.Root(), ws.Host())
+	if err != nil {
+		return nil, fmt.Errorf("agent runner: %w", err)
 	}
 	registry := tools.NewBuiltinRegistry(ws,
 		tools.WithAllowFix(cfg.AllowFix),
@@ -601,7 +603,7 @@ func NewRunner(cfg RunnerConfig) (*Runner, error) {
 		subagentAttempts:      make(map[string]int),
 		subagentCancels:       make(map[string]context.CancelCauseFunc),
 		shellStdins:           make(map[string]*tools.PTYStdin),
-		goplsHintPending:      needsGoplsHint(cfg.Settings, ws.Root()),
+		goplsHintPending:      needsGoplsHintWithHost(cfg.Settings, ws.Root(), ws.Host()),
 		loadedMemoryFiles:     memoryFiles,
 		initialSessionGrants:  cfg.InitialSessionGrants,
 		verboseLog:            newVerboseLog(cfg.VerboseLog),
@@ -2127,7 +2129,7 @@ func (r *Runner) flushDirtyMemoryIfNeeded() {
 	if !dirty {
 		return
 	}
-	memory, err := DiscoverSystemInstruction(r.workDir)
+	memory, err := DiscoverSystemInstructionWithHost(r.workDir, r.hostOrLocal())
 	if err != nil {
 		slog.Warn("system: failed to reload dirty memory at rebuild point", "error", err)
 		return
@@ -2220,6 +2222,16 @@ func (r *Runner) takeCustomPromptNotice() string {
 	return n
 }
 
+// SystemPrompt returns the runner's currently composed system instruction.
+func (r *Runner) SystemPrompt() string {
+	if r == nil {
+		return ""
+	}
+	r.modelMu.RLock()
+	defer r.modelMu.RUnlock()
+	return r.system
+}
+
 // ActiveCustomPrompt returns the name of the custom prompt in the current
 // system instruction, or "" when a built-in prompt is in use (including the
 // fallback after a failed load).
@@ -2284,8 +2296,8 @@ func (r *Runner) rebuildBasePrompt() {
 		},
 		ToolNames:      toolNames,
 		Interactive:    r.interactive,
-		IsGitRepo:      isGitRepo(r.workDir),
-		OS:             runtime.GOOS,
+		IsGitRepo:      isGitRepoWithHost(r.workDir, r.hostOrLocal()),
+		OS:             r.hostOS(),
 		EditEnabled:    containsString(toolNames, tools.EditToolName),
 		SymbolsEnabled: containsString(toolNames, tools.FindSymbolToolName),
 		MemoryEnabled:  containsString(toolNames, tools.SaveMemoryToolName),
@@ -2438,18 +2450,42 @@ func containsString(list []string, target string) bool {
 // environment returns the session's environment snapshot, capturing it on
 // first use. Later rebuilds (memory flush, model switch) reuse it so the
 // system prompt, which is the provider cache prefix, stays byte-identical.
+// Host returns the execution Host bound to this runner, or LocalHost when unset.
+func (r *Runner) Host() tools.Host {
+	return r.hostOrLocal()
+}
+
+func (r *Runner) hostOrLocal() tools.Host {
+	if r != nil && r.workspace != nil {
+		return r.workspace.Host()
+	}
+	if r != nil && r.runtime != nil {
+		return r.runtime.Host()
+	}
+	return tools.LocalHost{}
+}
+
+func (r *Runner) hostOS() string {
+	r.hostOSOnce.Do(func() {
+		r.cachedOS = runtime.GOOS
+		h := r.hostOrLocal()
+		if !isDefaultLocalHost(h) {
+			if info, err := h.Info(context.Background()); err == nil && strings.TrimSpace(info.OS) != "" {
+				r.cachedOS = strings.TrimSpace(info.OS)
+			}
+		}
+	})
+	return r.cachedOS
+}
+
 func (r *Runner) environment() *prompt.Environment {
 	r.envOnce.Do(func() {
 		if r.env == nil {
-			env := captureEnvironmentWithHost(context.Background(), r.workDir, r.workspace.Host())
+			env := captureEnvironmentWithHost(context.Background(), r.workDir, r.hostOrLocal())
 			r.env = &env
 		}
 	})
 	return r.env
-}
-
-func isGitRepo(dir string) bool {
-	return isGitRepoWithHost(dir, tools.LocalHost{})
 }
 
 func isGitRepoWithHost(dir string, host tools.Host) bool {
@@ -3574,10 +3610,17 @@ const goplsHint = "This is a Go project. For richer diagnostics and navigation, 
 // needsGoplsHint reports whether the workspace is a Go module (go.mod at root)
 // with no gopls MCP server configured, in which case the startup hint applies.
 func needsGoplsHint(settings *config.Settings, root string) bool {
+	return needsGoplsHintWithHost(settings, root, nil)
+}
+
+func needsGoplsHintWithHost(settings *config.Settings, root string, host tools.Host) bool {
 	if root == "" {
 		return false
 	}
-	if _, err := os.Stat(filepath.Join(root, "go.mod")); err != nil {
+	if host == nil {
+		host = tools.LocalHost{}
+	}
+	if _, err := host.Stat(filepath.Join(root, "go.mod")); err != nil {
 		return false
 	}
 	servers, err := settings.MCPServers()

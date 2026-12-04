@@ -29,6 +29,7 @@ type ServerConfig struct {
 	// modes, regardless of what the server's annotations claim (or omit).
 	ReadOnlyTools []string
 	Disabled      bool
+	RunsOn        string // "client" (default) | "host"
 }
 
 // FromSettings converts a config.MCPServerConfig into a runtime ServerConfig.
@@ -63,6 +64,7 @@ func FromSettings(name string, cfg config.MCPServerConfig) ServerConfig {
 		ExcludeTools:  append([]string(nil), cfg.ExcludeTools...),
 		ReadOnlyTools: append([]string(nil), cfg.ReadOnlyTools...),
 		Disabled:      disabled,
+		RunsOn:        cfg.RunsOn,
 	}
 }
 

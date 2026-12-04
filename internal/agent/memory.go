@@ -1,7 +1,12 @@
 package agent
 
 import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -10,6 +15,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/undeadindustries/sagittarius/internal/config"
+	"github.com/undeadindustries/sagittarius/internal/tools"
 )
 
 const (
@@ -39,7 +45,13 @@ type memoryFile struct {
 // Sagittarius-owned MEMORY.md files for the system prompt. AGENTS.md files
 // come first; MEMORY.md files are appended last and framed as reference.
 func DiscoverSystemInstruction(startDir string) (string, error) {
-	files, err := discoverMemoryFiles(startDir)
+	return DiscoverSystemInstructionWithHost(startDir, nil)
+}
+
+// DiscoverSystemInstructionWithHost loads global standards/memory from the
+// local client and project standards/memory from host (defaulting to LocalHost).
+func DiscoverSystemInstructionWithHost(startDir string, host tools.Host) (string, error) {
+	files, err := discoverMemoryFilesWithHost(startDir, host)
 	if err != nil {
 		return "", err
 	}
@@ -54,7 +66,13 @@ func DiscoverSystemInstruction(startDir string) (string, error) {
 // to the system instruction (global AGENTS.md, project AGENTS.md walk, then
 // the two MEMORY.md files). Only files with non-empty content are included.
 func DiscoverMemoryFiles(startDir string) ([]string, error) {
-	files, err := discoverMemoryFiles(startDir)
+	return DiscoverMemoryFilesWithHost(startDir, nil)
+}
+
+// DiscoverMemoryFilesWithHost returns the ordered paths of global (client) and
+// project (host) standards/memory files contributing to the system instruction.
+func DiscoverMemoryFilesWithHost(startDir string, host tools.Host) ([]string, error) {
+	files, err := discoverMemoryFilesWithHost(startDir, host)
 	if err != nil {
 		return nil, err
 	}
@@ -65,7 +83,10 @@ func DiscoverMemoryFiles(startDir string) ([]string, error) {
 	return paths, nil
 }
 
-func discoverMemoryFiles(startDir string) ([]memoryFile, error) {
+func discoverMemoryFilesWithHost(startDir string, host tools.Host) ([]memoryFile, error) {
+	if host == nil {
+		host = tools.LocalHost{}
+	}
 	startDir = strings.TrimSpace(startDir)
 	if startDir == "" {
 		return nil, fmt.Errorf("discover system instruction: start directory is required")
@@ -81,16 +102,16 @@ func discoverMemoryFiles(startDir string) ([]memoryFile, error) {
 	if err != nil {
 		return nil, err
 	}
-	if content, ok := readMemoryFile(globalAgents); ok {
+	if content, ok := readMemoryFileWithHost(tools.LocalHost{}, globalAgents); ok {
 		files = append(files, memoryFile{path: globalAgents, content: content})
 	}
 
-	projectPaths, err := discoverProjectMemoryPaths(startDir)
+	projectPaths, err := discoverProjectMemoryPathsWithHost(startDir, host)
 	if err != nil {
 		return nil, err
 	}
 	for _, path := range projectPaths {
-		content, ok := readMemoryFile(path)
+		content, ok := readMemoryFileWithHost(host, path)
 		if !ok {
 			continue
 		}
@@ -101,11 +122,11 @@ func discoverMemoryFiles(startDir string) ([]memoryFile, error) {
 	if err != nil {
 		return nil, err
 	}
-	if content, ok := readMemoryFile(globalMem); ok {
+	if content, ok := readMemoryFileWithHost(tools.LocalHost{}, globalMem); ok {
 		files = append(files, memoryFile{path: globalMem, content: content, fromMemory: true})
 	}
-	if projectMem, ok := distinctProjectMemoryPath(startDir, globalMem); ok {
-		if content, ok := readMemoryFile(projectMem); ok {
+	if projectMem, ok := distinctProjectMemoryPathWithHost(startDir, globalMem, host); ok {
+		if content, ok := readMemoryFileWithHost(host, projectMem); ok {
 			files = append(files, memoryFile{path: projectMem, content: content, fromMemory: true})
 		}
 	}
@@ -113,16 +134,22 @@ func discoverMemoryFiles(startDir string) ([]memoryFile, error) {
 	return files, nil
 }
 
-// distinctProjectMemoryPath returns workDir's project MEMORY.md path, or false
-// when there is no separate project tier. Launched from the home directory,
-// <workDir>/.sagittarius is the global ~/.sagittarius, so the "project" file
-// is the global one; treating it as a second source injected every entry
-// twice, listed it twice, and made /memory remove indices ambiguous.
-func distinctProjectMemoryPath(workDir, globalPath string) (string, bool) {
+// distinctProjectMemoryPathWithHost returns workDir's project MEMORY.md path,
+// or false when there is no separate project tier. On a remote Host, workDir's
+// .sagittarius/MEMORY.md lives on the remote machine and is always distinct
+// from the client's global ~/.sagittarius/MEMORY.md unless workDir equals the
+// remote home directory AND brain-remote were sharing it (brain-local never
+// loads remote global MEMORY.md).
+func distinctProjectMemoryPathWithHost(workDir, globalPath string, host tools.Host) (string, bool) {
 	if strings.TrimSpace(workDir) == "" {
 		return "", false
 	}
 	projectPath := config.ProjectMemoryPath(workDir)
+	if host != nil && !isDefaultLocalHost(host) {
+		if info, err := host.Info(context.Background()); err == nil && info.IsRemote {
+			return projectPath, true
+		}
+	}
 	if sameMemoryFile(projectPath, globalPath) {
 		return "", false
 	}
@@ -141,9 +168,27 @@ func sameMemoryFile(a, b string) bool {
 }
 
 func discoverProjectMemoryPaths(startDir string) ([]string, error) {
-	homeDir, err := config.ResolveHome()
-	if err != nil {
-		return nil, fmt.Errorf("resolve home dir: %w", err)
+	return discoverProjectMemoryPathsWithHost(startDir, nil)
+}
+
+func discoverProjectMemoryPathsWithHost(startDir string, host tools.Host) ([]string, error) {
+	if host == nil {
+		host = tools.LocalHost{}
+	}
+	var stopHome string
+	isRemote := false
+	if !isDefaultLocalHost(host) {
+		if info, err := host.Info(context.Background()); err == nil && info.IsRemote {
+			isRemote = true
+			stopHome = strings.TrimSpace(info.Home)
+		}
+	}
+	if !isRemote {
+		homeDir, err := config.ResolveHome()
+		if err != nil {
+			return nil, fmt.Errorf("resolve home dir: %w", err)
+		}
+		stopHome = homeDir
 	}
 
 	var paths []string
@@ -151,14 +196,14 @@ func discoverProjectMemoryPaths(startDir string) ([]string, error) {
 	current := startDir
 
 	for {
-		if path := agentsFileInDir(current); path != "" {
+		if path := agentsFileInDirWithHost(host, current); path != "" {
 			if _, ok := seen[path]; !ok {
 				seen[path] = struct{}{}
 				paths = append([]string{path}, paths...)
 			}
 		}
 
-		if samePath(current, homeDir) {
+		if stopHome != "" && (filepath.Clean(current) == filepath.Clean(stopHome) || (!isRemote && samePath(current, stopHome))) {
 			break
 		}
 
@@ -172,16 +217,16 @@ func discoverProjectMemoryPaths(startDir string) ([]string, error) {
 	return paths, nil
 }
 
-func agentsFileInDir(dir string) string {
+func agentsFileInDirWithHost(host tools.Host, dir string) string {
 	agentsPath := filepath.Join(dir, config.AgentsFileName)
-	if _, err := os.Stat(agentsPath); err == nil {
+	if _, err := host.Stat(agentsPath); err == nil {
 		return agentsPath
 	}
 	return ""
 }
 
-func readMemoryFile(path string) (string, bool) {
-	data, err := os.ReadFile(path)
+func readMemoryFileWithHost(host tools.Host, path string) (string, bool) {
+	data, err := host.ReadFile(path)
 	if err != nil {
 		return "", false
 	}
@@ -248,6 +293,7 @@ type AddMemoryResult struct {
 type memorySource struct {
 	Scope config.SettingScope
 	Path  string
+	Host  tools.Host
 }
 
 func writeMemoryPath(scope config.SettingScope, workDir string) (string, error) {
@@ -260,19 +306,30 @@ func writeMemoryPath(scope config.SettingScope, workDir string) (string, error) 
 	return config.ResolveGlobalMemoryPath()
 }
 
+func memoryHostForScope(scope config.SettingScope, projectHost tools.Host) tools.Host {
+	if scope == config.ScopeProject && projectHost != nil {
+		return projectHost
+	}
+	return tools.LocalHost{}
+}
+
 // memorySources lists the MEMORY.md files /memory reads and writes, global
 // first. AGENTS.md is deliberately absent: it is user-authored, and the
 // memory subsystem neither reads, edits, nor deletes it.
-func memorySources(workDir string) ([]memorySource, error) {
+func memorySources(workDir string, projectHost tools.Host) ([]memorySource, error) {
 	globalMem, err := config.ResolveGlobalMemoryPath()
 	if err != nil {
 		return nil, err
 	}
 	sources := []memorySource{
-		{Scope: config.ScopeGlobal, Path: globalMem},
+		{Scope: config.ScopeGlobal, Path: globalMem, Host: tools.LocalHost{}},
 	}
-	if projectMem, ok := distinctProjectMemoryPath(workDir, globalMem); ok {
-		sources = append(sources, memorySource{Scope: config.ScopeProject, Path: projectMem})
+	if projectMem, ok := distinctProjectMemoryPathWithHost(workDir, globalMem, projectHost); ok {
+		sources = append(sources, memorySource{
+			Scope: config.ScopeProject,
+			Path:  projectMem,
+			Host:  memoryHostForScope(config.ScopeProject, projectHost),
+		})
 	}
 	return sources, nil
 }
@@ -287,6 +344,11 @@ func MemoryFilePath(scope config.SettingScope, workDir string) (string, error) {
 // scope's MEMORY.md, creating the file and its parent directory if needed.
 // maxRunes is the per-file ceiling (0 = unlimited). It never writes AGENTS.md.
 func AddMemory(scope config.SettingScope, workDir, text string, maxRunes int) (AddMemoryResult, error) {
+	return AddMemoryWithHost(scope, workDir, text, maxRunes, nil)
+}
+
+// AddMemoryWithHost is AddMemory using projectHost for project-scoped writes.
+func AddMemoryWithHost(scope config.SettingScope, workDir, text string, maxRunes int, projectHost tools.Host) (AddMemoryResult, error) {
 	clean := sanitizeMemoryText(text)
 	if clean == "" {
 		return AddMemoryResult{}, fmt.Errorf("memory text must not be empty")
@@ -295,10 +357,11 @@ func AddMemory(scope config.SettingScope, workDir, text string, maxRunes int) (A
 	if err != nil {
 		return AddMemoryResult{}, err
 	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+	targetHost := memoryHostForScope(scope, projectHost)
+	if err := targetHost.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return AddMemoryResult{}, fmt.Errorf("memory: create %s: %w", filepath.Dir(path), err)
 	}
-	original, err := readFileIfExists(path)
+	original, err := readFileIfExistsWithHost(targetHost, path)
 	if err != nil {
 		return AddMemoryResult{}, err
 	}
@@ -309,11 +372,11 @@ func AddMemory(scope config.SettingScope, workDir, text string, maxRunes int) (A
 	if maxRunes > 0 && runes > maxRunes {
 		return AddMemoryResult{}, &MemoryCapError{Path: path, Runes: runes, MaxRunes: maxRunes}
 	}
-	if err := writeFileAtomic(path, rendered); err != nil {
+	if err := writeFileAtomicWithHost(targetHost, path, rendered); err != nil {
 		return AddMemoryResult{}, err
 	}
 	result := AddMemoryResult{Path: path}
-	if scope == config.ScopeProject {
+	if scope == config.ScopeProject && isDefaultLocalHost(projectHost) {
 		if globalPath, gerr := config.ResolveGlobalMemoryPath(); gerr == nil && sameMemoryFile(path, globalPath) {
 			result.Warning = "no separate project memory here (the home directory uses the global one); saved globally"
 		}
@@ -333,14 +396,19 @@ func AddMemory(scope config.SettingScope, workDir, text string, maxRunes int) (A
 // ListMemories returns every entry across the MEMORY.md files, global then
 // project, with each file's rune usage against maxRunes.
 func ListMemories(workDir string, maxRunes int) ([]MemoryEntry, []MemoryFileStat, error) {
-	sources, err := memorySources(workDir)
+	return ListMemoriesWithHost(workDir, maxRunes, nil)
+}
+
+// ListMemoriesWithHost is ListMemories reading project MEMORY.md via projectHost.
+func ListMemoriesWithHost(workDir string, maxRunes int, projectHost tools.Host) ([]MemoryEntry, []MemoryFileStat, error) {
+	sources, err := memorySources(workDir, projectHost)
 	if err != nil {
 		return nil, nil, err
 	}
 	var entries []MemoryEntry
 	var stats []MemoryFileStat
 	for _, src := range sources {
-		content, err := readFileIfExists(src.Path)
+		content, err := readFileIfExistsWithHost(src.Host, src.Path)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -370,16 +438,21 @@ func ListMemories(workDir string, maxRunes int) ([]MemoryEntry, []MemoryFileStat
 // re-reading files fresh so a hand-edit between /memory list and /memory
 // remove is respected. It returns the removed text.
 func RemoveMemory(workDir string, index int) (string, error) {
+	return RemoveMemoryWithHost(workDir, index, nil)
+}
+
+// RemoveMemoryWithHost is RemoveMemory operating on project MEMORY.md via projectHost.
+func RemoveMemoryWithHost(workDir string, index int, projectHost tools.Host) (string, error) {
 	if index < 1 {
 		return "", fmt.Errorf("memory index must be 1 or greater")
 	}
-	sources, err := memorySources(workDir)
+	sources, err := memorySources(workDir, projectHost)
 	if err != nil {
 		return "", err
 	}
 	total := 0
 	for _, src := range sources {
-		content, err := readFileIfExists(src.Path)
+		content, err := readFileIfExistsWithHost(src.Host, src.Path)
 		if err != nil {
 			return "", err
 		}
@@ -391,7 +464,7 @@ func RemoveMemory(workDir string, index int) (string, error) {
 		localIdx := index - total - 1
 		removed := entries[localIdx]
 		entries = append(entries[:localIdx:localIdx], entries[localIdx+1:]...)
-		if err := writeFileAtomic(src.Path, renderMemoryOnlyFile(entries)); err != nil {
+		if err := writeFileAtomicWithHost(src.Host, src.Path, renderMemoryOnlyFile(entries)); err != nil {
 			return "", err
 		}
 		return removed.Text, nil
@@ -471,10 +544,13 @@ func renderMemoryOnlyFile(entries []memoryLine) string {
 	return strings.Join(out, "\n") + "\n"
 }
 
-func readFileIfExists(path string) (string, error) {
-	data, err := os.ReadFile(path)
+func readFileIfExistsWithHost(host tools.Host, path string) (string, error) {
+	if host == nil {
+		host = tools.LocalHost{}
+	}
+	data, err := host.ReadFile(path)
 	if err != nil {
-		if os.IsNotExist(err) {
+		if errors.Is(err, fs.ErrNotExist) {
 			return "", nil
 		}
 		return "", fmt.Errorf("read %s: %w", path, err)
@@ -482,22 +558,37 @@ func readFileIfExists(path string) (string, error) {
 	return string(data), nil
 }
 
-func writeFileAtomic(path, content string) error {
-	dir := filepath.Dir(path)
-	tmp, err := os.CreateTemp(dir, ".memory-md-*.tmp")
-	if err != nil {
-		return fmt.Errorf("memory: create temp file: %w", err)
+func writeFileAtomicWithHost(host tools.Host, path, content string) error {
+	if host == nil || isDefaultLocalHost(host) {
+		dir := filepath.Dir(path)
+		tmp, err := os.CreateTemp(dir, ".memory-md-*.tmp")
+		if err != nil {
+			return fmt.Errorf("memory: create temp file: %w", err)
+		}
+		tmpPath := tmp.Name()
+		defer func() { _ = os.Remove(tmpPath) }()
+		if _, err := tmp.WriteString(content); err != nil {
+			_ = tmp.Close()
+			return fmt.Errorf("memory: write temp file: %w", err)
+		}
+		if err := tmp.Close(); err != nil {
+			return fmt.Errorf("memory: close temp file: %w", err)
+		}
+		if err := os.Rename(tmpPath, path); err != nil {
+			return fmt.Errorf("memory: rename temp file: %w", err)
+		}
+		return nil
 	}
-	tmpPath := tmp.Name()
-	defer func() { _ = os.Remove(tmpPath) }()
-	if _, err := tmp.WriteString(content); err != nil {
-		_ = tmp.Close()
+	dir := filepath.Dir(path)
+	var b [8]byte
+	_, _ = rand.Read(b[:])
+	tmpPath := filepath.Join(dir, ".memory-md-"+hex.EncodeToString(b[:])+".tmp")
+	if err := host.WriteFile(tmpPath, []byte(content), 0o600); err != nil {
+		_ = host.Remove(tmpPath)
 		return fmt.Errorf("memory: write temp file: %w", err)
 	}
-	if err := tmp.Close(); err != nil {
-		return fmt.Errorf("memory: close temp file: %w", err)
-	}
-	if err := os.Rename(tmpPath, path); err != nil {
+	if err := host.Rename(tmpPath, path); err != nil {
+		_ = host.Remove(tmpPath)
 		return fmt.Errorf("memory: rename temp file: %w", err)
 	}
 	return nil

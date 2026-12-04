@@ -1,8 +1,9 @@
 package atmention
 
 import (
+	"errors"
 	"fmt"
-	"os"
+	"io/fs"
 	"path/filepath"
 	"strings"
 	"unicode"
@@ -34,9 +35,9 @@ func resolveMention(ws *tools.Workspace, path string) (resolved, bool, error) {
 		}
 		return resolved{}, false, err
 	}
-	info, err := os.Stat(abs)
+	info, err := ws.Host().Stat(abs)
 	if err != nil {
-		if os.IsNotExist(err) {
+		if errors.Is(err, fs.ErrNotExist) {
 			if !looksLikeFilePath(path) {
 				return resolved{}, false, nil
 			}

@@ -7,6 +7,7 @@ import (
 	"io"
 	"log/slog"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -178,18 +179,25 @@ func (t *shellTool) run(ctx context.Context, command string, explicitBackground 
 	}
 	logPath := logFile.Name()
 
-	jobsFile, err := os.CreateTemp("", jobsPidPattern)
-	if err != nil {
+	jobsDir := t.spillDir
+	if jobsDir == "" {
+		if info, infoErr := host.Info(ctx); infoErr == nil && info.TempDir != "" {
+			jobsDir = info.TempDir
+		} else {
+			jobsDir = os.TempDir()
+		}
+	}
+	_ = host.MkdirAll(jobsDir, 0o700)
+	jobsPath := filepath.Join(jobsDir, newJobsFileName())
+	if err := host.WriteFile(jobsPath, nil, 0o600); err != nil {
 		_ = logFile.Close()
 		_ = os.Remove(logPath)
 		return nil, fmt.Errorf("shell: create jobs file: %w", err)
 	}
-	jobsPath := jobsFile.Name()
-	_ = jobsFile.Close()
 	var backgrounded atomic.Bool
 	defer func() {
 		if !backgrounded.Load() {
-			_ = os.Remove(jobsPath)
+			_ = host.Remove(jobsPath)
 		}
 	}()
 
@@ -277,7 +285,7 @@ func (t *shellTool) run(ctx context.Context, command string, explicitBackground 
 		waitErr <- err
 		if backgrounded.Load() {
 			t.captureJobs(jobsPath, command, logPath)
-			_ = os.Remove(jobsPath)
+			_ = host.Remove(jobsPath)
 		}
 	}()
 
@@ -392,7 +400,7 @@ func (t *shellTool) captureJobs(jobsPath, command, logPath string) {
 	if t.bgMgr == nil {
 		return
 	}
-	data, err := os.ReadFile(jobsPath)
+	data, err := t.ws.Host().ReadFile(jobsPath)
 	if err != nil {
 		return
 	}

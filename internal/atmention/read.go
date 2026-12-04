@@ -4,9 +4,9 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
-	"io"
-	"os"
 	"unicode/utf8"
+
+	"github.com/undeadindustries/sagittarius/internal/tools"
 )
 
 const (
@@ -43,10 +43,14 @@ func capString(s string, budget int) (string, bool) {
 	return s[:cut], true
 }
 
-// readCapped reads up to min(perFileCap, budget) bytes from abs. It reports
-// truncation when the file is larger than the cap, and rejects files containing
-// NUL bytes as binary. budget is the remaining combined byte allowance.
-func readCapped(abs string, budget int) (content string, truncated bool, err error) {
+// readCapped reads up to min(perFileCap, budget) bytes from abs via host. It
+// reports truncation when the file is larger than the cap, and rejects files
+// containing NUL bytes as binary. budget is the remaining combined byte
+// allowance.
+func readCapped(host tools.Host, abs string, budget int) (content string, truncated bool, err error) {
+	if host == nil {
+		host = tools.LocalHost{}
+	}
 	limit := perFileCap
 	if budget < limit {
 		limit = budget
@@ -55,19 +59,19 @@ func readCapped(abs string, budget int) (content string, truncated bool, err err
 		return "", true, nil
 	}
 
-	f, err := os.Open(abs)
-	if err != nil {
-		return "", false, err
+	var data []byte
+	if rr, ok := host.(tools.RangeReader); ok {
+		data, err = rr.ReadFileRange(abs, 0, limit+1)
+		if err != nil {
+			return "", false, fmt.Errorf("read: %w", err)
+		}
+	} else {
+		data, err = host.ReadFile(abs)
+		if err != nil {
+			return "", false, fmt.Errorf("read: %w", err)
+		}
 	}
-	defer func() { _ = f.Close() }()
-
-	buf := make([]byte, limit+1)
-	n, err := io.ReadFull(f, buf)
-	if err != nil && err != io.ErrUnexpectedEOF && err != io.EOF {
-		return "", false, fmt.Errorf("read: %w", err)
-	}
-	data := buf[:n]
-	if n > limit {
+	if len(data) > limit {
 		data = data[:limit]
 		truncated = true
 	}

@@ -62,7 +62,7 @@ func (t *saveMemoryTool) Execute(ctx context.Context, args map[string]any) (map[
 	scope := parseMemoryScopeArg(args)
 
 	maxRunes := memoryMaxRunes(t.runner)
-	result, err := AddMemory(scope, t.runner.workDir, text, maxRunes)
+	result, err := AddMemoryWithHost(scope, t.runner.workDir, text, maxRunes, t.runner.hostOrLocal())
 	if err != nil {
 		return nil, fmt.Errorf("save memory: %w", err)
 	}

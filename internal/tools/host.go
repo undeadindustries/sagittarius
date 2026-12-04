@@ -8,12 +8,15 @@ import (
 	"io/fs"
 	"os"
 	"os/exec"
+	"os/user"
 	"path/filepath"
 	"runtime"
 	"slices"
 	"strings"
 
 	"github.com/creack/pty"
+
+	"github.com/undeadindustries/sagittarius/internal/symbols"
 )
 
 const (
@@ -48,6 +51,55 @@ type PTYProcess interface {
 	Wait() error
 	ExitCode() int
 	KillGroup() error
+}
+
+// PTYResizer is an optional interface implemented by PTYProcess values that can
+// update the terminal window size of a live pseudo-terminal.
+type PTYResizer interface {
+	Resize(rows, cols uint16) error
+}
+
+// HostInfo describes the target operating system, user directories, and key
+// tool presence of a Host. It drives prompt environment rendering, toolkit
+// scans, and host-side temp/spill path selection without probing local globals.
+type HostInfo struct {
+	OS       string
+	Arch     string
+	Kernel   string
+	Hostname string
+	Shell    string
+	Home     string
+	TempDir  string
+	User     string
+	HasGit   bool
+	HasRg    bool
+	IsRemote bool
+	HostID   string
+}
+
+// RangeReader is an optional Host capability for reading a bounded byte prefix
+// or slice of a file without transferring the entire file over a remote link.
+type RangeReader interface {
+	ReadFileRange(path string, offset int64, length int) ([]byte, error)
+}
+
+// Walker is an optional Host accelerator that walks a workspace directory tree
+// in a single batched call instead of issuing O(dirs) ReadDir round trips.
+type Walker interface {
+	WalkFiles(ctx context.Context, root string, skipDirs map[string]bool, maxEntries int) ([]string, error)
+}
+
+// SymbolFinder is an optional Host accelerator that runs tree-sitter symbol
+// extraction next to the files in a single RPC.
+type SymbolFinder interface {
+	FindSymbols(ctx context.Context, searchPath, symbolQuery, kind string, maxResults int) (scannedFiles int, tags []symbols.Tag, truncated bool, err error)
+}
+
+// ProcessProbe is an optional Host capability for checking and signaling
+// backgrounded PIDs on the execution host.
+type ProcessProbe interface {
+	ProcessAlive(pid int) bool
+	KillProcess(pid, pgid int) error
 }
 
 // ExitCoder is implemented by errors carrying a child process exit code,
@@ -89,6 +141,7 @@ func ExitStatus(err error) (int, bool) {
 // tools so the same tool implementations run against LocalHost today and a
 // remote protocol host in Phase 4.
 type Host interface {
+	Info(ctx context.Context) (HostInfo, error)
 	Env(ctx context.Context) ([]string, error)
 	LookPath(env []string, name string) (string, error)
 	ReadFile(path string) ([]byte, error)
@@ -114,6 +167,96 @@ type LocalHost struct {
 	// EnvFunc dynamically supplies the environment slice when non-nil (for
 	// example from a refreshable per-project login-shell EnvCache).
 	EnvFunc func(ctx context.Context) ([]string, error)
+}
+
+// Info inspects the local operating system and active Host environment.
+func (h LocalHost) Info(ctx context.Context) (HostInfo, error) {
+	env, err := h.Env(ctx)
+	if err != nil {
+		return HostInfo{}, err
+	}
+	hostname, _ := os.Hostname()
+	home, ok := lookupEnvSlice(env, "HOME")
+	if !ok || home == "" {
+		home, _ = os.UserHomeDir()
+	}
+	shell, _ := lookupEnvSlice(env, "SHELL")
+	username, ok := lookupEnvSlice(env, "USER")
+	if (!ok || username == "") && runtime.GOOS != "windows" {
+		if u, uErr := user.Current(); uErr == nil {
+			username = u.Username
+		}
+	}
+	_, gitErr := h.LookPath(env, "git")
+	_, rgErr := h.LookPath(env, "rg")
+	return HostInfo{
+		OS:       runtime.GOOS,
+		Arch:     runtime.GOARCH,
+		Hostname: hostname,
+		Shell:    shell,
+		Home:     home,
+		TempDir:  os.TempDir(),
+		User:     username,
+		HasGit:   gitErr == nil,
+		HasRg:    rgErr == nil,
+	}, nil
+}
+
+// ReadFileRange reads at most length bytes starting at offset from path.
+func (LocalHost) ReadFileRange(path string, offset int64, length int) ([]byte, error) {
+	if length <= 0 {
+		return nil, nil
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = f.Close() }()
+	if offset > 0 {
+		if _, err := f.Seek(offset, io.SeekStart); err != nil {
+			return nil, err
+		}
+	}
+	buf := make([]byte, length)
+	n, err := io.ReadFull(f, buf)
+	if err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) {
+		return nil, err
+	}
+	return buf[:n], nil
+}
+
+// WalkFiles enumerates workspace-relative forward-slashed file paths under root,
+// skipping directories in skipDirs and stopping at maxEntries.
+func (LocalHost) WalkFiles(ctx context.Context, root string, skipDirs map[string]bool, maxEntries int) ([]string, error) {
+	stopErr := errors.New("max entries reached")
+	var out []string
+	err := filepath.WalkDir(root, func(p string, d fs.DirEntry, walkErr error) error {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if walkErr != nil {
+			return nil
+		}
+		if d.IsDir() {
+			if p != root && skipDirs[d.Name()] {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		rel, relErr := filepath.Rel(root, p)
+		if relErr != nil {
+			return nil
+		}
+		out = append(out, filepath.ToSlash(rel))
+		if maxEntries > 0 && len(out) >= maxEntries {
+			return stopErr
+		}
+		return nil
+	})
+	if err != nil && !errors.Is(err, stopErr) {
+		return nil, err
+	}
+	return out, nil
 }
 
 // Env returns the environment from EnvFunc when set, a defensive copy of
@@ -299,6 +442,13 @@ func (p *localPTYProcess) KillGroup() error {
 		return nil
 	}
 	return killProcessGroup(pid)
+}
+
+func (p *localPTYProcess) Resize(rows, cols uint16) error {
+	if p == nil || p.pty == nil {
+		return os.ErrClosed
+	}
+	return pty.Setsize(p.pty, &pty.Winsize{Rows: rows, Cols: cols})
 }
 
 func lookupEnvSlice(env []string, key string) (string, bool) {

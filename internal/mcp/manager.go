@@ -47,6 +47,10 @@ type ManagerConfig struct {
 	// Env seeds stdio server subprocesses and ${VAR} expansion when Connector
 	// is nil.
 	Env []string
+	// ClientEnv optionally overrides Env for runsOn: "client" servers.
+	ClientEnv []string
+	// HostStdioStarter launches runsOn: "host" stdio servers on the workspace Host.
+	HostStdioStarter StdioProcessStarter
 }
 
 // NewManager constructs an MCP manager with the default SDK connector.
@@ -54,9 +58,11 @@ func NewManager(cfg ManagerConfig) *Manager {
 	connector := cfg.Connector
 	if connector == nil {
 		connector = &SDKConnector{
-			ClientName:    cfg.ClientName,
-			ClientVersion: cfg.ClientVersion,
-			Env:           slices.Clone(cfg.Env),
+			ClientName:       cfg.ClientName,
+			ClientVersion:    cfg.ClientVersion,
+			Env:              slices.Clone(cfg.Env),
+			ClientEnv:        slices.Clone(cfg.ClientEnv),
+			HostStdioStarter: cfg.HostStdioStarter,
 		}
 	}
 	prune := &atomic.Bool{}

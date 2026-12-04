@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"os"
 	"sort"
 	"strings"
 	"sync"
@@ -20,6 +19,8 @@ type Manager struct {
 	skills          []Definition
 	active          map[string]struct{}
 	workDir         string
+	projectFS       FS
+	syncer          func(skill Definition, dir string) (string, error)
 	trusted         bool
 	enabled         bool
 	extensionSkills []Definition
@@ -27,12 +28,35 @@ type Manager struct {
 
 // NewManager constructs a skill manager for workDir with skills enabled by default.
 func NewManager(workDir string, trusted bool) *Manager {
-	return &Manager{
-		workDir: workDir,
-		trusted: trusted,
-		enabled: true,
-		active:  make(map[string]struct{}),
+	return NewManagerWithFS(workDir, trusted, nil)
+}
+
+// NewManagerWithFS constructs a skill manager whose workspace-local skills are
+// read via projectFS (falling back to the local OS when nil), while user/global
+// skills continue to load from the client's local filesystem.
+func NewManagerWithFS(workDir string, trusted bool, projectFS FS) *Manager {
+	if projectFS == nil {
+		projectFS = osFS{}
 	}
+	return &Manager{
+		workDir:   workDir,
+		projectFS: projectFS,
+		trusted:   trusted,
+		enabled:   true,
+		active:    make(map[string]struct{}),
+	}
+}
+
+// SetSyncer installs an optional callback invoked on ActivateContent / Content
+// for non-project skills (such as syncing client-global skill scripts to a
+// remote host cache and returning the remote directory path).
+func (m *Manager) SetSyncer(fn func(skill Definition, dir string) (string, error)) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	m.syncer = fn
+	m.mu.Unlock()
 }
 
 // SetEnabled toggles whether the manager exposes any discovered skills.
@@ -85,12 +109,14 @@ func (m *Manager) Discover(ctx context.Context, extensionSkills []Definition) er
 		}
 	}
 	if m.trusted {
-		if skills, err := LoadFromDir(ProjectSkillsDir(m.workDir)); err == nil {
+		if skills, err := LoadFromDirWithFS(ProjectSkillsDir(m.workDir), m.projectFS); err == nil {
+			markProjectScoped(skills)
 			ordered = append(ordered, skills)
 		} else {
 			slog.Warn("project skills discovery failed", "error", err)
 		}
-		if skills, err := LoadFromDir(ProjectAgentSkillsDir(m.workDir)); err == nil {
+		if skills, err := LoadFromDirWithFS(ProjectAgentSkillsDir(m.workDir), m.projectFS); err == nil {
+			markProjectScoped(skills)
 			ordered = append(ordered, skills)
 		} else {
 			slog.Warn("project agent skills discovery failed", "error", err)
@@ -197,7 +223,20 @@ func (m *Manager) Content(name string) (string, error) {
 		return "", m.notFoundError(name)
 	}
 	dir := skillDir(skill.Location)
-	resources, _ := folderListing(dir)
+	var fsys FS = osFS{}
+	if skill.ProjectScoped && m.projectFS != nil {
+		fsys = m.projectFS
+	}
+	resources, _ := folderListingWithFS(dir, fsys)
+	body := skill.Body
+	m.mu.RLock()
+	syncer := m.syncer
+	m.mu.RUnlock()
+	if !skill.ProjectScoped && syncer != nil {
+		if syncedDir, syncErr := syncer(*skill, dir); syncErr == nil && syncedDir != "" {
+			resources = strings.TrimRight(resources, "\n") + fmt.Sprintf("\n  [remote_skill_dir: %s]", syncedDir)
+		}
+	}
 	return fmt.Sprintf(`<activated_skill name="%s">
   <instructions>
     %s
@@ -206,7 +245,7 @@ func (m *Manager) Content(name string) (string, error) {
   <available_resources>
     %s
   </available_resources>
-</activated_skill>`, skill.Name, skill.Body, resources), nil
+</activated_skill>`, skill.Name, body, resources), nil
 }
 
 // ActivateContent returns XML-wrapped skill instructions for the model and
@@ -261,8 +300,17 @@ func skillDir(location string) string {
 	return strings.TrimRight(dir, "/\\")
 }
 
-func folderListing(dir string) (string, error) {
-	entries, err := os.ReadDir(dir)
+func markProjectScoped(defs []Definition) {
+	for i := range defs {
+		defs[i].ProjectScoped = true
+	}
+}
+
+func folderListingWithFS(dir string, fsys FS) (string, error) {
+	if fsys == nil {
+		fsys = osFS{}
+	}
+	entries, err := fsys.ReadDir(dir)
 	if err != nil {
 		return "", err
 	}

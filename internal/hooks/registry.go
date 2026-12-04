@@ -20,12 +20,27 @@ type HookInfo struct {
 	Trusted     bool          `json:"trusted"`
 	Timeout     int           `json:"timeout"`
 	Description string        `json:"description,omitempty"`
+	RunsOn      string        `json:"runsOn,omitempty"`
+}
+
+// RegistryOptions configures a hook Registry with optional client vs host
+// command executors and trust workspace key.
+type RegistryOptions struct {
+	GlobalHome   string
+	ProjectRoot  string
+	WorkspaceKey string
+	PlansDir     string
+	Env          []string
+	ClientEnv    []string
+	ClientExec   CommandExec
+	HostExec     CommandExec
 }
 
 // Registry manages loaded hook definitions, trust status, and execution.
 type Registry struct {
 	globalHome    string
 	projectRoot   string
+	trustKey      string
 	plansDir      string
 	runner        *Runner
 	trustMgr      *TrustManager
@@ -43,12 +58,32 @@ func NewRegistry(globalHome, projectRoot, plansDir string) *Registry {
 // NewRegistryWithEnv initializes an empty Registry whose hook subprocesses
 // inherit env (or os.Environ() when env is nil).
 func NewRegistryWithEnv(globalHome, projectRoot, plansDir string, env []string) *Registry {
+	return NewRegistryWithOptions(RegistryOptions{
+		GlobalHome:  globalHome,
+		ProjectRoot: projectRoot,
+		PlansDir:    plansDir,
+		Env:         env,
+	})
+}
+
+// NewRegistryWithOptions constructs a Registry with explicit client/host
+// executors and workspace trust key.
+func NewRegistryWithOptions(opts RegistryOptions) *Registry {
+	trustKey := opts.WorkspaceKey
+	if trustKey == "" {
+		trustKey = opts.ProjectRoot
+	}
+	runner := NewRunnerWithEnv(opts.PlansDir, opts.Env)
+	runner.ClientEnv = opts.ClientEnv
+	runner.ClientExec = opts.ClientExec
+	runner.HostExec = opts.HostExec
 	return &Registry{
-		globalHome:    globalHome,
-		projectRoot:   projectRoot,
-		plansDir:      plansDir,
-		runner:        NewRunnerWithEnv(plansDir, env),
-		trustMgr:      NewTrustManager(globalHome),
+		globalHome:    opts.GlobalHome,
+		projectRoot:   opts.ProjectRoot,
+		trustKey:      trustKey,
+		plansDir:      opts.PlansDir,
+		runner:        runner,
+		trustMgr:      NewTrustManager(opts.GlobalHome),
 		globalEnabled: true,
 		disabledNames: make(map[string]bool),
 		events:        make(map[HookEventName][]HookDefinition),
@@ -107,6 +142,7 @@ func (r *Registry) LoadConfig(globalCfg, projectCfg *config.HooksConfig) {
 						Description: h.Description,
 						Timeout:     h.Timeout,
 						Source:      source,
+						RunsOn:      h.RunsOn,
 						Env:         h.Env,
 					}
 					if hc.Type == "" {
@@ -135,7 +171,7 @@ func (r *Registry) FireEvent(ctx context.Context, event HookEventName, target st
 		return nil, nil
 	}
 	defs := r.events[event]
-	projectRoot := r.projectRoot
+	trustKey := r.trustKey
 	disabledMap := make(map[string]bool, len(r.disabledNames))
 	for k, v := range r.disabledNames {
 		disabledMap[k] = v
@@ -159,7 +195,7 @@ func (r *Registry) FireEvent(ctx context.Context, event HookEventName, target st
 			if disabledMap[h.Key()] {
 				continue
 			}
-			if !r.trustMgr.IsTrusted(projectRoot, h) {
+			if !r.trustMgr.IsTrusted(trustKey, h) {
 				// Untrusted project hook skipped
 				allResults = append(allResults, ExecutionResult{
 					HookConfig: h,
@@ -206,7 +242,7 @@ func (r *Registry) ListHooks() []HookInfo {
 		for _, d := range defs {
 			for _, h := range d.Hooks {
 				enabled := r.globalEnabled && !r.disabledNames[h.Key()]
-				trusted := r.trustMgr.IsTrusted(r.projectRoot, h)
+				trusted := r.trustMgr.IsTrusted(r.trustKey, h)
 				list = append(list, HookInfo{
 					Event:       evt,
 					Matcher:     d.Matcher,
@@ -218,6 +254,7 @@ func (r *Registry) ListHooks() []HookInfo {
 					Trusted:     trusted,
 					Timeout:     h.Timeout,
 					Description: h.Description,
+					RunsOn:      h.EffectiveRunsOn(),
 				})
 			}
 		}
@@ -284,13 +321,13 @@ func (r *Registry) TrustNamed(name string) error {
 	if !ok {
 		return fmt.Errorf("hook %q not found", name)
 	}
-	return r.trustMgr.TrustHook(r.projectRoot, h)
+	return r.trustMgr.TrustHook(r.trustKey, h)
 }
 
 // TrustAll records every loaded project hook in the trust store.
 func (r *Registry) TrustAll() error {
 	r.mu.RLock()
-	root := r.projectRoot
+	root := r.trustKey
 	var list []HookConfig
 	for _, defs := range r.events {
 		for _, d := range defs {

@@ -1,0 +1,199 @@
+package config
+
+import (
+	"encoding/json"
+	"fmt"
+	"strings"
+)
+
+const (
+	// ProvisioningAsk prompts before installing or upgrading sagittarius on a remote host.
+	ProvisioningAsk = "ask"
+	// ProvisioningNever disables remote binary installation for a host profile.
+	ProvisioningNever = "never"
+
+	// CurrentBrainRemoteConsentVersion is bumped if the security boundary of
+	// brain-remote execution changes, requiring fresh user consent.
+	CurrentBrainRemoteConsentVersion = 1
+)
+
+// BrainRemoteConfig records per-host opt-in and explicit user consent for
+// attaching directly to the remote host's daemon (using only the remote host's
+// own credentials).
+type BrainRemoteConfig struct {
+	Enabled        bool   `json:"enabled,omitempty"`
+	ConsentedAt    string `json:"consentedAt,omitempty"`
+	ConsentVersion int    `json:"consentVersion,omitempty"`
+}
+
+// HasValidConsent reports whether c enables brain-remote mode and carries a
+// consent record for CurrentBrainRemoteConsentVersion.
+func (c BrainRemoteConfig) HasValidConsent() bool {
+	return c.Enabled && strings.TrimSpace(c.ConsentedAt) != "" && c.ConsentVersion >= CurrentBrainRemoteConsentVersion
+}
+
+// RemoteHostProfile configures an SSH remote host in global settings.json under
+// top-level "remoteHosts". Secrets are never stored here; authentication is
+// delegated to the system ssh client and ssh-agent.
+type RemoteHostProfile struct {
+	// SSH is the ssh destination ("[user@]host" or ~/.ssh/config Host alias).
+	SSH string `json:"ssh"`
+	// Port optionally overrides the SSH port when > 0.
+	Port int `json:"port,omitempty"`
+	// Label is an optional human-friendly display name in the UI.
+	Label string `json:"label,omitempty"`
+	// DefaultRoot is an optional default remote workspace path.
+	DefaultRoot string `json:"defaultRoot,omitempty"`
+	// ProxyPath overrides the remote sagittarius binary path (default
+	// ~/.sagittarius/bin/sagittarius) or points dev builds at a local
+	// cross-compiled binary when prefixed with "local:".
+	ProxyPath string `json:"proxyPath,omitempty"`
+	// Provisioning is "ask" (default) or "never".
+	Provisioning string `json:"provisioning,omitempty"`
+	// ControlMaster controls managed OpenSSH connection multiplexing (nil = true).
+	ControlMaster *bool `json:"controlMaster,omitempty"`
+	// BrainRemote holds opt-in state and consent metadata for remote-daemon mode.
+	BrainRemote BrainRemoteConfig `json:"brainRemote,omitempty"`
+	// Settings holds optional per-host settings overrides layered between
+	// client global settings and remote project .sagittarius/settings.json.
+	Settings json.RawMessage `json:"settings,omitempty"`
+}
+
+// EffectiveProvisioning returns "never" when configured, otherwise "ask".
+func (p RemoteHostProfile) EffectiveProvisioning() string {
+	if strings.EqualFold(strings.TrimSpace(p.Provisioning), ProvisioningNever) {
+		return ProvisioningNever
+	}
+	return ProvisioningAsk
+}
+
+// RemoteHosts decodes top-level "remoteHosts" from s.
+func (s *Settings) RemoteHosts() (map[string]RemoteHostProfile, error) {
+	if s == nil || s.Raw == nil {
+		return nil, nil
+	}
+	raw, ok := s.Raw["remoteHosts"]
+	if !ok || len(raw) == 0 {
+		return nil, nil
+	}
+	var hosts map[string]RemoteHostProfile
+	if err := json.Unmarshal(raw, &hosts); err != nil {
+		return nil, fmt.Errorf("decode remoteHosts: %w", err)
+	}
+	return hosts, nil
+}
+
+// SetRemoteHost inserts or updates a host profile under top-level "remoteHosts".
+func (s *Settings) SetRemoteHost(id string, profile RemoteHostProfile) error {
+	if s == nil {
+		return fmt.Errorf("set remote host: nil settings")
+	}
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return fmt.Errorf("remote host id must not be empty")
+	}
+	if strings.ContainsAny(id, " \t\n/\\") || strings.Contains(id, "..") {
+		return fmt.Errorf("remote host id %q contains invalid characters", id)
+	}
+	profile.SSH = strings.TrimSpace(profile.SSH)
+	if profile.SSH == "" {
+		return fmt.Errorf("remote host %q requires an ssh destination", id)
+	}
+	if prov := strings.TrimSpace(profile.Provisioning); prov != "" &&
+		!strings.EqualFold(prov, ProvisioningAsk) && !strings.EqualFold(prov, ProvisioningNever) {
+		return fmt.Errorf("remote host %q provisioning must be %q or %q", id, ProvisioningAsk, ProvisioningNever)
+	}
+	hosts, err := s.RemoteHosts()
+	if err != nil {
+		return err
+	}
+	if hosts == nil {
+		hosts = make(map[string]RemoteHostProfile)
+	}
+	hosts[id] = profile
+	return s.writeRemoteHosts(hosts)
+}
+
+// RemoveRemoteHost deletes id from top-level "remoteHosts" (no-op if absent).
+func (s *Settings) RemoveRemoteHost(id string) error {
+	if s == nil {
+		return fmt.Errorf("remove remote host: nil settings")
+	}
+	hosts, err := s.RemoteHosts()
+	if err != nil {
+		return err
+	}
+	if _, ok := hosts[id]; !ok {
+		return nil
+	}
+	delete(hosts, id)
+	return s.writeRemoteHosts(hosts)
+}
+
+func (s *Settings) writeRemoteHosts(hosts map[string]RemoteHostProfile) error {
+	if s.Raw == nil {
+		s.Raw = make(map[string]json.RawMessage)
+	}
+	if len(hosts) == 0 {
+		delete(s.Raw, "remoteHosts")
+		return nil
+	}
+	b, err := json.Marshal(hosts)
+	if err != nil {
+		return fmt.Errorf("encode remoteHosts: %w", err)
+	}
+	s.Raw["remoteHosts"] = b
+	return nil
+}
+
+func hostProfileSettingsOverlay(global *Settings, hostID string) *Settings {
+	if global == nil || strings.TrimSpace(hostID) == "" {
+		return nil
+	}
+	hosts, err := global.RemoteHosts()
+	if err != nil || len(hosts) == 0 {
+		return nil
+	}
+	prof, ok := hosts[hostID]
+	if !ok || len(prof.Settings) == 0 {
+		return nil
+	}
+	cleaned, _, err := StripSecretsFromDocument(prof.Settings)
+	if err != nil {
+		return nil
+	}
+	decoded, err := decodeSettingsDocument(cleaned)
+	if err != nil {
+		return nil
+	}
+	return decoded
+}
+
+// enforceRemoteProjectMCPHostOnly ensures MCP servers declared in a remote
+// project's .sagittarius/settings.json can never force runsOn: "client" to
+// spawn a local process on the user's workstation.
+func enforceRemoteProjectMCPHostOnly(proj *Settings) *Settings {
+	if proj == nil || proj.Raw == nil {
+		return proj
+	}
+	servers, err := proj.MCPServers()
+	if err != nil || len(servers) == 0 {
+		return proj
+	}
+	cp, err := cloneSettingsSnapshot(proj)
+	if err != nil || cp == nil {
+		return proj
+	}
+	changed := false
+	for name, cfg := range servers {
+		if !strings.EqualFold(strings.TrimSpace(cfg.RunsOn), "host") {
+			cfg.RunsOn = "host"
+			servers[name] = cfg
+			changed = true
+		}
+	}
+	if changed {
+		_ = cp.writeMCPServers(servers)
+	}
+	return cp
+}

@@ -36,6 +36,7 @@ func (f fakeFileInfo) Sys() any           { return nil }
 
 type fakeHost struct {
 	mu       sync.Mutex
+	root     string
 	env      []string
 	binaries map[string]string
 	files    map[string]fakeFileEntry
@@ -54,6 +55,7 @@ type fakeHost struct {
 func newFakeHost(root string) *fakeHost {
 	root = filepath.Clean(root)
 	return &fakeHost{
+		root:     root,
 		env:      []string{"PATH=/fake/bin", "CUSTOM_TOKEN=host-secret"},
 		binaries: map[string]string{"rg": "/fake/bin/rg", "bash": "/fake/bin/bash"},
 		files: map[string]fakeFileEntry{
@@ -77,6 +79,27 @@ func (h *fakeHost) hasCall(prefix string) bool {
 		}
 	}
 	return false
+}
+
+func (h *fakeHost) Info(_ context.Context) (HostInfo, error) {
+	h.record("Info")
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	_, hasGit := h.binaries["git"]
+	_, hasRg := h.binaries["rg"]
+	return HostInfo{
+		OS:       "linux",
+		Arch:     "amd64",
+		Hostname: "fakehost",
+		Shell:    "/fake/bin/bash",
+		Home:     "/home/fake",
+		TempDir:  filepath.Join(h.root, ".tmp"),
+		User:     "fake",
+		HasGit:   hasGit,
+		HasRg:    hasRg,
+		IsRemote: true,
+		HostID:   "fake",
+	}, nil
 }
 
 func (h *fakeHost) Env(_ context.Context) ([]string, error) {

@@ -21,12 +21,35 @@ import (
 	"github.com/undeadindustries/sagittarius/internal/diagnostics"
 )
 
+// ProcessHandle represents a started LSP server subprocess, either local or
+// bridged over a remote Host.
+type ProcessHandle struct {
+	Stdin  io.WriteCloser
+	Stdout io.ReadCloser
+	Wait   func() error
+	Kill   func() error
+}
+
+// StartProcessFunc launches an LSP server process in rootDir with env.
+type StartProcessFunc func(ctx context.Context, rootDir string, env []string, command string, args []string) (*ProcessHandle, error)
+
+// ReadFileFunc reads workspace file contents for textDocument/didOpen and didChange.
+type ReadFileFunc func(path string) ([]byte, error)
+
+// ClientOptions configures StartWithOptions.
+type ClientOptions struct {
+	Env          []string
+	StartProcess StartProcessFunc
+	ReadFile     ReadFileFunc
+}
+
 // Client is a generic JSON-RPC over stdio LSP client.
 type Client struct {
-	cmd    *exec.Cmd
-	in     io.WriteCloser
-	out    io.ReadCloser
-	cancel context.CancelFunc
+	proc     *ProcessHandle
+	in       io.WriteCloser
+	out      io.ReadCloser
+	cancel   context.CancelFunc
+	readFile ReadFileFunc
 
 	reqID atomic.Int64
 
@@ -105,42 +128,35 @@ func Start(ctx context.Context, rootDir, command string, args ...string) (*Clien
 // StartWithEnv launches the LSP server with env (falling back to os.Environ()
 // when env is nil) and sends the initialize request.
 func StartWithEnv(ctx context.Context, rootDir string, env []string, command string, args ...string) (*Client, error) {
-	ctx, cancel := context.WithCancel(ctx)
-	resolved := resolveInEnvPATH(command, env)
-	cmd := exec.CommandContext(ctx, resolved, args...)
-	cmd.Dir = rootDir
-	if env != nil {
-		cmd.Env = slices.Clone(env)
-	} else {
-		cmd.Env = os.Environ()
-	}
+	return StartWithOptions(ctx, rootDir, ClientOptions{Env: env}, command, args...)
+}
 
-	in, err := cmd.StdinPipe()
+// StartWithOptions launches an LSP server using opts (falling back to local
+// os/exec and os.ReadFile when StartProcess/ReadFile are nil).
+func StartWithOptions(ctx context.Context, rootDir string, opts ClientOptions, command string, args ...string) (*Client, error) {
+	procCtx, cancel := context.WithCancel(context.Background())
+	starter := opts.StartProcess
+	if starter == nil {
+		starter = startLocalProcess
+	}
+	proc, err := starter(procCtx, rootDir, opts.Env, command, args)
 	if err != nil {
 		cancel()
 		return nil, err
 	}
-	out, err := cmd.StdoutPipe()
-	if err != nil {
-		cancel()
-		return nil, err
-	}
-
-	// We discard stderr or log it if needed, some servers spam it.
-	cmd.Stderr = io.Discard
-
-	if err := cmd.Start(); err != nil {
-		cancel()
-		return nil, err
+	readFile := opts.ReadFile
+	if readFile == nil {
+		readFile = os.ReadFile
 	}
 
 	rootURI := "file://" + filepath.ToSlash(rootDir)
 
 	c := &Client{
-		cmd:         cmd,
-		in:          in,
-		out:         out,
+		proc:        proc,
+		in:          proc.Stdin,
+		out:         proc.Stdout,
 		cancel:      cancel,
+		readFile:    readFile,
 		pending:     make(map[int64]chan *responseMsg),
 		diags:       make(map[string][]diagnostics.Finding),
 		docVersions: make(map[string]int),
@@ -177,6 +193,40 @@ func StartWithEnv(ctx context.Context, rootDir string, env []string, command str
 	return c, nil
 }
 
+func startLocalProcess(ctx context.Context, rootDir string, env []string, command string, args []string) (*ProcessHandle, error) {
+	resolved := resolveInEnvPATH(command, env)
+	cmd := exec.CommandContext(ctx, resolved, args...)
+	cmd.Dir = rootDir
+	if env != nil {
+		cmd.Env = slices.Clone(env)
+	} else {
+		cmd.Env = os.Environ()
+	}
+	in, err := cmd.StdinPipe()
+	if err != nil {
+		return nil, err
+	}
+	out, err := cmd.StdoutPipe()
+	if err != nil {
+		return nil, err
+	}
+	cmd.Stderr = io.Discard
+	if err := cmd.Start(); err != nil {
+		return nil, err
+	}
+	return &ProcessHandle{
+		Stdin:  in,
+		Stdout: out,
+		Wait:   cmd.Wait,
+		Kill: func() error {
+			if cmd.Process != nil {
+				return cmd.Process.Kill()
+			}
+			return nil
+		},
+	}, nil
+}
+
 // closeTimeout bounds how long Close waits for the server to exit on its own
 // after a shutdown/exit handshake before force-killing the process.
 const closeTimeout = 2 * time.Second
@@ -195,14 +245,23 @@ func (c *Client) Close() error {
 	_ = c.in.Close()
 
 	waitErr := make(chan error, 1)
-	go func() { waitErr <- c.cmd.Wait() }()
+	go func() {
+		if c.proc != nil && c.proc.Wait != nil {
+			waitErr <- c.proc.Wait()
+			return
+		}
+		waitErr <- nil
+	}()
 
 	select {
 	case err := <-waitErr:
 		c.cancel()
 		return err
 	case <-time.After(closeTimeout):
-		c.cancel() // force-kill: cancels the CommandContext the process was started with
+		c.cancel()
+		if c.proc != nil && c.proc.Kill != nil {
+			_ = c.proc.Kill()
+		}
 		return <-waitErr
 	}
 }
@@ -428,7 +487,11 @@ func (c *Client) Diagnostics(ctx context.Context, absPaths []string) ([]diagnost
 	// already cleared diags[uri] for its own wait, resurrecting a stale
 	// finding that the earlier round's edit had already fixed.
 	for i, uri := range uris {
-		b, err := os.ReadFile(absPaths[i])
+		readFn := c.readFile
+		if readFn == nil {
+			readFn = os.ReadFile
+		}
+		b, err := readFn(absPaths[i])
 		if err != nil {
 			continue
 		}

@@ -49,7 +49,8 @@ func (r *Runner) PreviewMemoryCompact(ctx context.Context, scope config.SettingS
 	if err != nil {
 		return "", err
 	}
-	original, err := readFileIfExists(path)
+	targetHost := memoryHostForScope(scope, r.hostOrLocal())
+	original, err := readFileIfExistsWithHost(targetHost, path)
 	if err != nil {
 		return "", err
 	}
@@ -102,7 +103,8 @@ func (r *Runner) ApplyMemoryCompact(ctx context.Context) (string, error) {
 	if proposal == nil {
 		return "", fmt.Errorf("no compaction is pending; run /memory compact first")
 	}
-	if err := writeFileAtomic(proposal.Path, proposal.Rendered); err != nil {
+	targetHost := memoryHostForScope(proposal.Scope, r.hostOrLocal())
+	if err := writeFileAtomicWithHost(targetHost, proposal.Path, proposal.Rendered); err != nil {
 		return "", err
 	}
 	if err := r.ReloadSystemInstruction(); err != nil {

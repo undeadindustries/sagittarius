@@ -321,6 +321,8 @@ func TestNoCharmIn20Packages(t *testing.T) {
 	for _, pkg := range []string{
 		"internal/engine",
 		"internal/daemon",
+		"internal/toolhost",
+		"internal/remote",
 		"pkg/protocol",
 		"pkg/client",
 		"internal/client",
@@ -416,6 +418,151 @@ func TestDesktopProtocolClientSeam(t *testing.T) {
 	})
 	if err != nil {
 		t.Fatalf("walk desktop/: %v", err)
+	}
+}
+
+// TestRemoteAndToolHostCredentialIsolation enforces that internal/toolhost and
+// internal/remote never import internal/credentials, internal/provider, or
+// internal/agent, keeping API keys and provider logic strictly off the proxy
+// and SSH transport import graphs.
+func TestRemoteAndToolHostCredentialIsolation(t *testing.T) {
+	root := moduleRoot(t)
+	fset := token.NewFileSet()
+	forbidden := []string{
+		modulePrefix + "internal/credentials",
+		modulePrefix + "internal/provider",
+		modulePrefix + "internal/agent",
+	}
+	for _, pkg := range []string{"internal/toolhost", "internal/remote"} {
+		dir := filepath.Join(root, filepath.FromSlash(pkg))
+		if _, err := os.Stat(dir); os.IsNotExist(err) {
+			continue
+		}
+		err := filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
+			if err != nil {
+				return err
+			}
+			if d.IsDir() || !strings.HasSuffix(path, ".go") {
+				return nil
+			}
+			f, err := parser.ParseFile(fset, path, nil, parser.ImportsOnly)
+			if err != nil {
+				t.Errorf("parse %s: %v", path, err)
+				return nil
+			}
+			rel, _ := filepath.Rel(root, path)
+			rel = filepath.ToSlash(rel)
+			for _, imp := range f.Imports {
+				ipath := strings.Trim(imp.Path.Value, `"`)
+				for _, bad := range forbidden {
+					if ipath == bad || strings.HasPrefix(ipath, bad+"/") {
+						t.Errorf("%s must not import %s (found in %s)", pkg, ipath, rel)
+					}
+				}
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("walk %s: %v", pkg, err)
+		}
+	}
+}
+
+// TestWorkspacePackagesDoNotBypassHost ensures workspace-facing packages do not
+// introduce direct os/exec/filepath.Walk* calls outside explicit local-fallback
+// adapters, preventing silent regressions on remote SSH workspaces.
+func TestWorkspacePackagesDoNotBypassHost(t *testing.T) {
+	root := moduleRoot(t)
+	fset := token.NewFileSet()
+
+	inspectedDirs := []string{
+		"internal/atmention",
+		"internal/skills",
+		"internal/agents",
+		"internal/hooks",
+		"internal/lsp",
+		"internal/mcp",
+		"internal/diagnostics",
+		"internal/tools/checks",
+	}
+	allowedFallbackFiles := map[string]bool{
+		"internal/skills/loader.go":       true, // osFS local default
+		"internal/agents/loader.go":       true, // osFS local default
+		"internal/hooks/runner.go":        true, // localCommandExec default
+		"internal/hooks/trust.go":         true, // client-local trust file
+		"internal/lsp/client.go":          true, // startLocalProcess default
+		"internal/mcp/client.go":          true, // client-local stdio transport
+		"internal/diagnostics/collect.go": true, // osProbeFS local default
+		"internal/tools/checks/detect.go": true, // DetectWithStat os.Stat default
+		"internal/tools/checks/run.go":    true, // defaultCommandRunner fallback
+	}
+	forbiddenOS := map[string]bool{
+		"ReadFile": true, "WriteFile": true, "ReadDir": true,
+		"Stat": true, "Lstat": true, "Open": true, "OpenFile": true, "Create": true,
+	}
+	forbiddenExec := map[string]bool{
+		"Command": true, "CommandContext": true,
+	}
+	forbiddenFilepath := map[string]bool{
+		"Walk": true, "WalkDir": true,
+	}
+
+	for _, pkg := range inspectedDirs {
+		dir := filepath.Join(root, filepath.FromSlash(pkg))
+		err := filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
+			if err != nil {
+				return err
+			}
+			if d.IsDir() {
+				if d.Name() == "testdata" {
+					return filepath.SkipDir
+				}
+				return nil
+			}
+			if !strings.HasSuffix(path, ".go") || strings.HasSuffix(path, "_test.go") {
+				return nil
+			}
+			rel, _ := filepath.Rel(root, path)
+			rel = filepath.ToSlash(rel)
+			if allowedFallbackFiles[rel] {
+				return nil
+			}
+			f, err := parser.ParseFile(fset, path, nil, 0)
+			if err != nil {
+				t.Errorf("parse %s: %v", rel, err)
+				return nil
+			}
+			ast.Inspect(f, func(n ast.Node) bool {
+				sel, ok := n.(*ast.SelectorExpr)
+				if !ok || sel.Sel == nil {
+					return true
+				}
+				ident, ok := sel.X.(*ast.Ident)
+				if !ok {
+					return true
+				}
+				pos := fset.Position(sel.Pos())
+				switch ident.Name {
+				case "os":
+					if forbiddenOS[sel.Sel.Name] {
+						t.Errorf("direct os.%s in %s:%d bypasses tools.Host; route workspace I/O through Host/FS", sel.Sel.Name, rel, pos.Line)
+					}
+				case "exec":
+					if forbiddenExec[sel.Sel.Name] {
+						t.Errorf("direct exec.%s in %s:%d bypasses tools.Host; route subprocesses through Host", sel.Sel.Name, rel, pos.Line)
+					}
+				case "filepath":
+					if forbiddenFilepath[sel.Sel.Name] {
+						t.Errorf("direct filepath.%s in %s:%d bypasses tools.Host; use tools.Walker or Host.ReadDir", sel.Sel.Name, rel, pos.Line)
+					}
+				}
+				return true
+			})
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("walk %s: %v", pkg, err)
+		}
 	}
 }
 

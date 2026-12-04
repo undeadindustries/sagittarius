@@ -50,6 +50,27 @@ func captureEnvironmentWithHost(ctx context.Context, workDir string, host tools.
 	if shell, ok := lookupEnvSlice(baseEnv, "SHELL"); ok && strings.TrimSpace(shell) != "" {
 		env.Shell = filepath.Base(strings.TrimSpace(shell))
 	}
+	if !isDefaultLocalHost(host) {
+		if info, err := host.Info(ctx); err == nil {
+			if env.Shell == "" && strings.TrimSpace(info.Shell) != "" {
+				env.Shell = filepath.Base(strings.TrimSpace(info.Shell))
+			}
+			if info.IsRemote {
+				label := strings.TrimSpace(info.HostID)
+				if label == "" {
+					label = strings.TrimSpace(info.Hostname)
+				}
+				if label == "" {
+					label = "remote"
+				}
+				if info.OS != "" && info.Arch != "" {
+					env.Host = fmt.Sprintf("%s (%s/%s)", label, info.OS, info.Arch)
+				} else {
+					env.Host = label
+				}
+			}
+		}
+	}
 	if workDir == "" || !isGitRepoWithHost(workDir, host) {
 		return env
 	}

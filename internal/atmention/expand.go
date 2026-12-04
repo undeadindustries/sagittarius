@@ -155,7 +155,7 @@ func expandFiles(ws *tools.Workspace, mentions []mention, budget *int) (string, 
 		if !found {
 			continue
 		}
-		content, truncated, err := readCapped(ref.abs, *budget)
+		content, truncated, err := readCapped(ws.Host(), ref.abs, *budget)
 		if err != nil {
 			return "", fmt.Errorf("@%s: %w", m.name, err)
 		}

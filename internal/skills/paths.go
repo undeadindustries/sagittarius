@@ -1,7 +1,6 @@
 package skills
 
 import (
-	"os"
 	"path/filepath"
 
 	"github.com/undeadindustries/sagittarius/internal/config"
@@ -35,8 +34,16 @@ func ProjectAgentSkillsDir(workDir string) string {
 	return filepath.Join(workDir, ".agents", "skills")
 }
 
-// DirExists reports whether path is an existing directory.
+// DirExists reports whether path is an existing local directory.
 func DirExists(path string) bool {
-	info, err := os.Stat(path)
+	return DirExistsWithFS(path, osFS{})
+}
+
+// DirExistsWithFS reports whether path is an existing directory in fsys.
+func DirExistsWithFS(path string, fsys FS) bool {
+	if fsys == nil {
+		fsys = osFS{}
+	}
+	info, err := fsys.Stat(path)
 	return err == nil && info.IsDir()
 }

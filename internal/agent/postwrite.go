@@ -41,9 +41,11 @@ func (r *Runner) runPostWriteChecks(ctx context.Context, emit func(ui.StreamEven
 		diagnoser = lsp.NewPoolDiagnoser(r.runtime.LSPPool)
 	}
 
-	var hostEnv []string
-	if r.workspace != nil {
-		hostEnv, _ = r.workspace.Host().Env(ctx)
+	host := r.hostOrLocal()
+	hostEnv, _ := host.Env(ctx)
+	var probeFS diagnostics.ProbeFS
+	if !isDefaultLocalHost(host) {
+		probeFS = host
 	}
 
 	opts := diagnostics.Options{
@@ -55,6 +57,8 @@ func (r *Runner) runPostWriteChecks(ctx context.Context, emit func(ui.StreamEven
 		RepoLocalPolicy:  diagnostics.RepoLocalPolicy(config.VerifyRepoLocalTools(settings, nil)),
 		ApproveRepoLocal: r.approveRepoLocal(ctx, emit),
 		Env:              hostEnv,
+		FS:               probeFS,
+		Runner:           newHostCheckRunner(host),
 	}
 
 	report, err := diagnostics.Collect(ctx, opts)

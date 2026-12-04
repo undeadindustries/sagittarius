@@ -32,6 +32,10 @@ type MCPServerConfig struct {
 	// trusted server — the MCP spec is explicit that annotations are hints and
 	// must not drive tool-use decisions for servers you have not vouched for.
 	ReadOnlyTools []string `json:"readOnlyTools,omitempty"`
+	// RunsOn selects where a stdio MCP server runs in remote SSH sessions:
+	// "client" (default for global entries) or "host" (stdio only; enforced for
+	// remote project entries so a remote repo never spawns a local process).
+	RunsOn string `json:"runsOn,omitempty"`
 }
 
 // MCPServers returns configured MCP servers from settings Raw passthrough.

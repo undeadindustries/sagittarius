@@ -1,12 +1,29 @@
 package skills
 
 import (
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
 )
+
+// FS abstracts read-only filesystem operations for skill discovery so
+// workspace skills can be read through tools.Host without importing
+// internal/tools.
+type FS interface {
+	ReadFile(path string) ([]byte, error)
+	Stat(path string) (fs.FileInfo, error)
+	ReadDir(path string) ([]fs.DirEntry, error)
+}
+
+type osFS struct{}
+
+func (osFS) ReadFile(path string) ([]byte, error)       { return os.ReadFile(path) }
+func (osFS) Stat(path string) (fs.FileInfo, error)      { return os.Stat(path) }
+func (osFS) ReadDir(path string) ([]fs.DirEntry, error) { return os.ReadDir(path) }
 
 // Definition describes a discovered agent skill from SKILL.md.
 type Definition struct {
@@ -17,15 +34,29 @@ type Definition struct {
 	Disabled      bool
 	IsBuiltin     bool
 	ExtensionName string
+	// ProjectScoped marks skills discovered inside the workspace rather than
+	// user/global directories so resource listings and remote script sync know
+	// which filesystem owns Location.
+	ProjectScoped bool
 }
 
 var frontmatterRegex = regexp.MustCompile(`(?s)^---\r?\n(.*?)\r?\n---(?:\r?\n(.*))?$`)
 
-// LoadFromDir discovers SKILL.md files under dir (root and one level deep).
+// LoadFromDir discovers SKILL.md files under dir (root and one level deep) on
+// the local filesystem.
 func LoadFromDir(dir string) ([]Definition, error) {
-	info, err := os.Stat(dir)
+	return LoadFromDirWithFS(dir, osFS{})
+}
+
+// LoadFromDirWithFS discovers SKILL.md files under dir (root and one level
+// deep) using fsys (defaulting to the local OS when nil).
+func LoadFromDirWithFS(dir string, fsys FS) ([]Definition, error) {
+	if fsys == nil {
+		fsys = osFS{}
+	}
+	info, err := fsys.Stat(dir)
 	if err != nil {
-		if os.IsNotExist(err) {
+		if errors.Is(err, fs.ErrNotExist) {
 			return nil, nil
 		}
 		return nil, fmt.Errorf("stat skills dir %q: %w", dir, err)
@@ -36,10 +67,10 @@ func LoadFromDir(dir string) ([]Definition, error) {
 
 	var files []string
 	rootSkill := filepath.Join(dir, "SKILL.md")
-	if _, err := os.Stat(rootSkill); err == nil {
+	if _, err := fsys.Stat(rootSkill); err == nil {
 		files = append(files, rootSkill)
 	}
-	entries, err := os.ReadDir(dir)
+	entries, err := fsys.ReadDir(dir)
 	if err != nil {
 		return nil, fmt.Errorf("read skills dir %q: %w", dir, err)
 	}
@@ -48,14 +79,14 @@ func LoadFromDir(dir string) ([]Definition, error) {
 		// symlink as ModeSymlink, so IsDir would skip a linked skill directory.
 		// The Stat below follows links and fails on non-directories anyway.
 		candidate := filepath.Join(dir, entry.Name(), "SKILL.md")
-		if _, err := os.Stat(candidate); err == nil {
+		if _, err := fsys.Stat(candidate); err == nil {
 			files = append(files, candidate)
 		}
 	}
 
 	var out []Definition
 	for _, file := range files {
-		def, err := LoadFromFile(file)
+		def, err := LoadFromFileWithFS(file, fsys)
 		if err != nil {
 			continue
 		}
@@ -66,9 +97,17 @@ func LoadFromDir(dir string) ([]Definition, error) {
 	return out, nil
 }
 
-// LoadFromFile parses a single SKILL.md file.
+// LoadFromFile parses a single SKILL.md file from the local filesystem.
 func LoadFromFile(path string) (*Definition, error) {
-	data, err := os.ReadFile(path)
+	return LoadFromFileWithFS(path, osFS{})
+}
+
+// LoadFromFileWithFS parses a single SKILL.md file using fsys.
+func LoadFromFileWithFS(path string, fsys FS) (*Definition, error) {
+	if fsys == nil {
+		fsys = osFS{}
+	}
+	data, err := fsys.ReadFile(path)
 	if err != nil {
 		return nil, fmt.Errorf("read skill file %q: %w", path, err)
 	}

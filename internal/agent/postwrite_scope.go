@@ -1,7 +1,6 @@
 package agent
 
 import (
-	"os"
 	"path/filepath"
 	"regexp"
 	"strconv"
@@ -144,7 +143,7 @@ func (r *Runner) sessionChangedLines() changedLinesFunc {
 		}
 		res := result{}
 		if base := r.snap.SessionBaseline(rel); base.Captured {
-			if current, err := os.ReadFile(filepath.Join(r.workDir, filepath.FromSlash(rel))); err == nil {
+			if current, err := r.hostOrLocal().ReadFile(filepath.Join(r.workDir, filepath.FromSlash(rel))); err == nil {
 				res.lines, res.known = diff.ChangedLines(base.Content, string(current))
 			}
 		}

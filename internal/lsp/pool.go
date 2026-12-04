@@ -11,11 +11,21 @@ import (
 	"github.com/undeadindustries/sagittarius/internal/diagnostics"
 )
 
+// PoolOptions configures an LSP client Pool.
+type PoolOptions struct {
+	Env          []string
+	StartProcess StartProcessFunc
+	ReadFile     ReadFileFunc
+	MaxClients   int
+}
+
 // Pool manages a collection of LSP clients, keyed by root directory and command.
 type Pool struct {
-	mu      sync.Mutex
-	clients map[string]*poolEntry
-	env     []string
+	mu           sync.Mutex
+	clients      map[string]*poolEntry
+	env          []string
+	startProcess StartProcessFunc
+	readFile     ReadFileFunc
 
 	// MaxClients limits how many language servers we keep alive.
 	MaxClients int
@@ -39,10 +49,21 @@ func NewPool() *Pool {
 // NewPoolWithEnv creates an LSP client pool whose spawned language servers
 // inherit env (or os.Environ() when env is nil).
 func NewPoolWithEnv(env []string) *Pool {
+	return NewPoolWithOptions(PoolOptions{Env: env})
+}
+
+// NewPoolWithOptions creates an LSP client pool with custom process and file hooks.
+func NewPoolWithOptions(opts PoolOptions) *Pool {
+	maxClients := opts.MaxClients
+	if maxClients <= 0 {
+		maxClients = 3
+	}
 	return &Pool{
-		clients:    make(map[string]*poolEntry),
-		env:        slices.Clone(env),
-		MaxClients: 3, // Reasonable default for a CLI
+		clients:      make(map[string]*poolEntry),
+		env:          slices.Clone(opts.Env),
+		startProcess: opts.StartProcess,
+		readFile:     opts.ReadFile,
+		MaxClients:   maxClients,
 	}
 }
 
@@ -70,10 +91,14 @@ func (p *Pool) GetOrCreate(ctx context.Context, rootDir string, spec *diagnostic
 
 	entry := &poolEntry{ready: make(chan struct{}), last: time.Now()}
 	p.clients[key] = entry
-	env := p.env
+	cOpts := ClientOptions{
+		Env:          p.env,
+		StartProcess: p.startProcess,
+		ReadFile:     p.readFile,
+	}
 	p.mu.Unlock()
 
-	client, err := StartWithEnv(ctx, rootDir, env, spec.Command, spec.Args...)
+	client, err := StartWithOptions(ctx, rootDir, cOpts, spec.Command, spec.Args...)
 	entry.client, entry.err = client, err
 	close(entry.ready)
 

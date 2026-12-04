@@ -1,7 +1,7 @@
 package atmention
 
 import (
-	"io/fs"
+	"context"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -223,7 +223,7 @@ func (idx *Index) files() []string {
 
 	if startRefresh {
 		go func() {
-			files := walkFiles(idx.ws.Root())
+			files := walkFiles(idx.ws.Host(), idx.ws.Root())
 			idx.mu.Lock()
 			idx.cached = files
 			idx.cachedAt = time.Now()
@@ -235,29 +235,51 @@ func (idx *Index) files() []string {
 }
 
 // walkFiles lists workspace-relative file paths (forward-slashed), skipping
-// well-known noise directories and stopping after maxIndexEntries.
-func walkFiles(root string) []string {
+// well-known noise directories and stopping after maxIndexEntries. When host
+// implements tools.Walker (LocalHost and remote ToolHost accelerators), it
+// runs in a single call; otherwise it walks via host.ReadDir.
+func walkFiles(host tools.Host, root string) []string {
+	if host == nil {
+		host = tools.LocalHost{}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if walker, ok := host.(tools.Walker); ok {
+		files, err := walker.WalkFiles(ctx, root, skipDirs, maxIndexEntries)
+		if err == nil {
+			return files
+		}
+	}
 	var out []string
-	_ = filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+	var walkDir func(absDir, relPrefix string)
+	walkDir = func(absDir, relPrefix string) {
+		if ctx.Err() != nil || len(out) >= maxIndexEntries {
+			return
+		}
+		entries, err := host.ReadDir(absDir)
 		if err != nil {
-			return nil
+			return
 		}
-		if d.IsDir() {
-			if path != root && skipDirs[d.Name()] {
-				return filepath.SkipDir
+		for _, d := range entries {
+			if len(out) >= maxIndexEntries {
+				return
 			}
-			return nil
+			name := d.Name()
+			rel := name
+			if relPrefix != "" {
+				rel = relPrefix + "/" + name
+			}
+			if d.IsDir() {
+				if skipDirs[name] {
+					continue
+				}
+				walkDir(filepath.Join(absDir, name), rel)
+				continue
+			}
+			out = append(out, rel)
 		}
-		rel, relErr := filepath.Rel(root, path)
-		if relErr != nil {
-			return nil
-		}
-		out = append(out, filepath.ToSlash(rel))
-		if len(out) >= maxIndexEntries {
-			return filepath.SkipAll
-		}
-		return nil
-	})
+	}
+	walkDir(root, "")
 	return out
 }
 

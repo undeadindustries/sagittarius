@@ -28,6 +28,7 @@ type HookExecConfig struct {
 	Description string            `json:"description,omitempty"`
 	Timeout     int               `json:"timeout,omitempty"` // seconds, matching gemini-cli and Claude Code
 	Source      string            `json:"source,omitempty"`
+	RunsOn      string            `json:"runsOn,omitempty"` // "client" | "host"
 	Env         map[string]string `json:"env,omitempty"`
 }
 

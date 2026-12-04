@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"log/slog"
 	"maps"
-	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -982,7 +981,7 @@ func (s *Scheduler) mutationDiff(name string, args map[string]any) string {
 		return ""
 	}
 	before := ""
-	if b, readErr := os.ReadFile(abs); readErr == nil {
+	if b, readErr := s.workspace.Host().ReadFile(abs); readErr == nil {
 		before = string(b)
 	}
 

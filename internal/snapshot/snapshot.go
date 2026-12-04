@@ -60,6 +60,10 @@ type Options struct {
 	// FileSystem overrides local OS file operations for workspace files when
 	// non-nil (satisfied by tools.Host).
 	FileSystem FileSystem
+	// WorkspaceKey overrides projectRoot when resolving the client-side
+	// ~/.sagittarius/tmp/<slug>/snapshots directory (for example
+	// "ssh://<host>/<root>"), keeping remote and local sessions isolated.
+	WorkspaceKey string
 }
 
 // change records one write_file mutation.
@@ -103,11 +107,15 @@ type captured struct {
 // NewManager constructs a Manager rooted at projectRoot. The session index is
 // created under ~/.sagittarius/tmp/<slug>/snapshots/<sessionID>.jsonl.
 func NewManager(projectRoot, sessionID string, opts Options) (*Manager, error) {
-	root, err := canonicalRoot(projectRoot)
+	root, err := canonicalRootWithFS(projectRoot, opts.FileSystem)
 	if err != nil {
 		return nil, err
 	}
-	tmp, err := storage.ProjectTmpDir(root)
+	tmpKey := strings.TrimSpace(opts.WorkspaceKey)
+	if tmpKey == "" {
+		tmpKey = root
+	}
+	tmp, err := storage.ProjectTmpDir(tmpKey)
 	if err != nil {
 		return nil, fmt.Errorf("snapshot: resolve tmp dir: %w", err)
 	}
@@ -519,7 +527,27 @@ func (m *Manager) appendIndexLocked(c change) {
 // Workspace.ResolvePath (which returns EvalSymlinks'd paths), so the snapshot
 // root must be canonicalized the same way or relPath rejects every capture when
 // the working directory is reached through a symlink.
-func canonicalRoot(projectRoot string) (string, error) {
+func canonicalRootWithFS(projectRoot string, fsys FileSystem) (string, error) {
+	if fsys != nil {
+		if resolver, ok := fsys.(interface{ EvalSymlinks(string) (string, error) }); ok {
+			p := strings.TrimSpace(projectRoot)
+			if p == "" {
+				return "", errors.New("snapshot: project root: project path is required")
+			}
+			if !filepath.IsAbs(p) {
+				return "", fmt.Errorf("snapshot: project root: project path %q must be an absolute path", p)
+			}
+			clean := filepath.Clean(p)
+			resolved, err := resolver.EvalSymlinks(clean)
+			if err != nil {
+				if errors.Is(err, fs.ErrNotExist) {
+					return clean, nil
+				}
+				return "", fmt.Errorf("snapshot: project root: %w", err)
+			}
+			return resolved, nil
+		}
+	}
 	root, err := storage.CanonicalRoot(projectRoot)
 	if err != nil {
 		return "", fmt.Errorf("snapshot: project root: %w", err)

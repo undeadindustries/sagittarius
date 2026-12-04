@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -22,6 +23,10 @@ const (
 	MaxParallelHooks   = 8
 )
 
+// CommandExec executes `sh -c cmdStr` in dir with env, feeding stdin and
+// capturing stdout/stderr, returning (exitCode, error).
+type CommandExec func(ctx context.Context, dir string, env []string, cmdStr string, stdin io.Reader, stdout, stderr io.Writer) (int, error)
+
 // Runner executes command hooks.
 type Runner struct {
 	// PlansDir is optional path to plans directory for $GEMINI_PLANS_DIR.
@@ -29,6 +34,12 @@ type Runner struct {
 	// Env seeds child hook environments when non-nil; nil falls back to
 	// os.Environ().
 	Env []string
+	// ClientEnv optionally overrides Env for hooks that execute on the client.
+	ClientEnv []string
+	// ClientExec runs hooks whose EffectiveRunsOn() == "client" (defaults to local os/exec).
+	ClientExec CommandExec
+	// HostExec runs hooks whose EffectiveRunsOn() == "host" (defaults to ClientExec / local os/exec).
+	HostExec CommandExec
 }
 
 // NewRunner creates a new hook runner inheriting the process environment.
@@ -74,18 +85,18 @@ func (r *Runner) ExecuteHook(ctx context.Context, config HookConfig, event HookE
 	defer cancel()
 
 	cmdStr := expandCommand(config.Command, input, r.PlansDir)
-	cmd := exec.CommandContext(execCtx, "sh", "-c", cmdStr)
-	if input.CWD != "" {
-		cmd.Dir = input.CWD
-	}
+	runsOnHost := config.EffectiveRunsOn() == "host"
 
 	// Environment setup
 	baseEnv := r.Env
+	if !runsOnHost && r.ClientEnv != nil {
+		baseEnv = r.ClientEnv
+	}
 	if baseEnv == nil {
 		baseEnv = os.Environ()
 	}
-	cmd.Env = slices.Clone(baseEnv)
-	cmd.Env = append(cmd.Env,
+	cmdEnv := slices.Clone(baseEnv)
+	cmdEnv = append(cmdEnv,
 		"GEMINI_PROJECT_DIR="+input.CWD,
 		"GEMINI_CWD="+input.CWD,
 		"GEMINI_PLANS_DIR="+r.PlansDir,
@@ -96,51 +107,28 @@ func (r *Runner) ExecuteHook(ctx context.Context, config HookConfig, event HookE
 		"SAGITTARIUS_SESSION_ID="+input.SessionID,
 	)
 	for k, v := range config.Env {
-		cmd.Env = append(cmd.Env, k+"="+v)
+		cmdEnv = append(cmdEnv, k+"="+v)
 	}
 
-	// Process group & cancellation behavior
-	setSysProcAttr(cmd)
-	cmd.WaitDelay = 5 * time.Second
-
-	// Pipes
-	stdinPipe, err := cmd.StdinPipe()
-	if err != nil {
-		return ExecutionResult{
-			HookConfig: config,
-			EventName:  event,
-			Success:    false,
-			Error:      fmt.Errorf("stdin pipe error: %w", err),
-			Duration:   time.Since(start),
-		}
-	}
+	var inputBuf bytes.Buffer
+	_ = json.NewEncoder(&inputBuf).Encode(input)
 
 	var stdoutBuf, stderrBuf limitedBuffer
 	stdoutBuf.cap = MaxHookOutputBytes
 	stderrBuf.cap = MaxHookOutputBytes
-	cmd.Stdout = &stdoutBuf
-	cmd.Stderr = &stderrBuf
 
-	if err := cmd.Start(); err != nil {
-		return ExecutionResult{
-			HookConfig: config,
-			EventName:  event,
-			Success:    false,
-			Error:      fmt.Errorf("start command error: %w", err),
-			Duration:   time.Since(start),
-		}
+	execFn := r.ClientExec
+	if runsOnHost && r.HostExec != nil {
+		execFn = r.HostExec
+	}
+	if execFn == nil {
+		execFn = localCommandExec
 	}
 
-	// Write JSON input to stdin
-	go func() {
-		defer func() { _ = stdinPipe.Close() }()
-		_ = json.NewEncoder(stdinPipe).Encode(input)
-	}()
-
-	waitErr := cmd.Wait()
+	exitCode, waitErr := execFn(execCtx, input.CWD, cmdEnv, cmdStr, &inputBuf, &stdoutBuf, &stderrBuf)
 	duration := time.Since(start)
 
-	if execCtx.Err() == context.DeadlineExceeded {
+	if errors.Is(execCtx.Err(), context.DeadlineExceeded) {
 		return ExecutionResult{
 			HookConfig: config,
 			EventName:  event,
@@ -153,21 +141,16 @@ func (r *Runner) ExecuteHook(ctx context.Context, config HookConfig, event HookE
 		}
 	}
 
-	exitCode := ExitCodeSuccess
-	if waitErr != nil {
-		if exitErr, ok := waitErr.(*exec.ExitError); ok {
-			exitCode = exitErr.ExitCode()
-		} else {
-			return ExecutionResult{
-				HookConfig: config,
-				EventName:  event,
-				Success:    false,
-				Error:      waitErr,
-				Stdout:     stdoutBuf.String(),
-				Stderr:     stderrBuf.String(),
-				ExitCode:   -1,
-				Duration:   duration,
-			}
+	if waitErr != nil && exitCode == -1 {
+		return ExecutionResult{
+			HookConfig: config,
+			EventName:  event,
+			Success:    false,
+			Error:      waitErr,
+			Stdout:     stdoutBuf.String(),
+			Stderr:     stderrBuf.String(),
+			ExitCode:   -1,
+			Duration:   duration,
 		}
 	}
 
@@ -187,6 +170,31 @@ func (r *Runner) ExecuteHook(ctx context.Context, config HookConfig, event HookE
 		ExitCode:     exitCode,
 		Duration:     duration,
 	}
+}
+
+func localCommandExec(ctx context.Context, dir string, env []string, cmdStr string, stdin io.Reader, stdout, stderr io.Writer) (int, error) {
+	cmd := exec.CommandContext(ctx, "sh", "-c", cmdStr)
+	if dir != "" {
+		cmd.Dir = dir
+	}
+	cmd.Env = env
+	setSysProcAttr(cmd)
+	cmd.WaitDelay = 5 * time.Second
+	cmd.Stdin = stdin
+	cmd.Stdout = stdout
+	cmd.Stderr = stderr
+	if err := cmd.Start(); err != nil {
+		return -1, fmt.Errorf("start command error: %w", err)
+	}
+	waitErr := cmd.Wait()
+	if waitErr == nil {
+		return ExitCodeSuccess, nil
+	}
+	var exitErr interface{ ExitCode() int }
+	if errors.As(waitErr, &exitErr) {
+		return exitErr.ExitCode(), waitErr
+	}
+	return -1, waitErr
 }
 
 // ExecuteHooksParallel executes multiple hooks concurrently with bounded concurrency.

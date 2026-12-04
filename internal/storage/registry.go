@@ -191,7 +191,11 @@ func (r *projectRegistry) findExistingSlugForPath(projectPath string) string {
 }
 
 func (r *projectRegistry) claimNewSlug(projectPath string, existing map[string]string) (string, error) {
-	base := r.slugify(filepath.Base(projectPath))
+	slugSource := filepath.Base(projectPath)
+	if ws, err := ParseWorkspace(projectPath); err == nil && ws.IsRemote() {
+		slugSource = ws.SlugBase()
+	}
+	base := r.slugify(slugSource)
 	taken := make(map[string]struct{}, len(existing))
 	for _, v := range existing {
 		taken[v] = struct{}{}
@@ -259,6 +263,13 @@ func (r *projectRegistry) ensureOwnershipMarkers(slug, projectPath string) error
 }
 
 func (r *projectRegistry) normalizePath(p string) (string, error) {
+	if IsRemoteWorkspaceKey(p) {
+		ws, err := ParseWorkspace(p)
+		if err != nil {
+			return "", fmt.Errorf("project registry: %w", err)
+		}
+		return ws.Key(), nil
+	}
 	canonical, err := CanonicalRoot(p)
 	if err != nil {
 		return "", fmt.Errorf("project registry: %w", err)
@@ -269,7 +280,8 @@ func (r *projectRegistry) normalizePath(p string) (string, error) {
 	return canonical, nil
 }
 
-// CanonicalRoot returns the absolute, symlink-resolved form of a project root.
+// CanonicalRoot returns the absolute, symlink-resolved form of a project root,
+// or the normalized "ssh://<host>/<root>" key when p is a remote workspace key.
 // Every per-project key (registry slug, chats, snapshots, spill, liveness lock,
 // daemon session matching) must agree on one spelling of a directory, or a
 // project reached through a symlink (macOS /var -> /private/var, a symlinked
@@ -282,6 +294,13 @@ func CanonicalRoot(p string) (string, error) {
 	p = strings.TrimSpace(p)
 	if p == "" {
 		return "", errors.New("project path is required")
+	}
+	if IsRemoteWorkspaceKey(p) {
+		ws, err := ParseWorkspace(p)
+		if err != nil {
+			return "", err
+		}
+		return ws.Key(), nil
 	}
 	if !filepath.IsAbs(p) {
 		return "", fmt.Errorf("project path %q must be an absolute path", p)

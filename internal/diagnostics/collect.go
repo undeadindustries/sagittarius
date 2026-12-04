@@ -65,6 +65,27 @@ const (
 	RepoLocalDeny RepoLocalPolicy = "deny"
 )
 
+// ProbeFS abstracts read-only file and PATH lookups for diagnostics collection
+// so remote workspaces execute probes on the remote Host instead of inspecting
+// the client machine's filesystem. tools.Host satisfies ProbeFS directly.
+type ProbeFS interface {
+	Stat(path string) (fs.FileInfo, error)
+	ReadFile(path string) ([]byte, error)
+	LookPath(env []string, name string) (string, error)
+}
+
+type osProbeFS struct{}
+
+func (osProbeFS) Stat(path string) (fs.FileInfo, error) { return os.Stat(path) }
+func (osProbeFS) ReadFile(path string) ([]byte, error)  { return os.ReadFile(path) }
+func (osProbeFS) LookPath(env []string, name string) (string, error) {
+	pathEnv, hasPath := lookupEnvVar(env, "PATH")
+	if env == nil && !hasPath {
+		pathEnv = os.Getenv("PATH")
+	}
+	return lookPathInPATH(pathEnv, env, name)
+}
+
 // Options configure the behavior of a diagnostics run.
 type Options struct {
 	Root       string
@@ -84,6 +105,12 @@ type Options struct {
 	// Env supplies the environment (notably PATH) used to resolve and run
 	// diagnostic check commands. Nil falls back to os.Environ().
 	Env []string
+	// FS overrides local file and PATH probes when non-nil (for example a
+	// remote tools.Host).
+	FS ProbeFS
+	// Runner overrides subprocess execution for file and module checks when
+	// non-nil.
+	Runner checks.CommandRunner
 }
 
 // Diagnoser is the interface for querying diagnostics (implemented by LSP
@@ -96,22 +123,24 @@ type Diagnoser interface {
 
 // Tool represents an external binary check (linter or formatter).
 type Tool struct {
-	Name         string
-	Command      string
-	Args         []string
-	FailOnOutput bool
-	Severity     Severity
-	Precondition func(root string) bool
-	Fallback     *Tool
-	InstallHint  string
+	Name           string
+	Command        string
+	Args           []string
+	FailOnOutput   bool
+	Severity       Severity
+	Precondition   func(root string) bool
+	PreconditionFS func(root string, fsys ProbeFS) bool
+	Fallback       *Tool
+	InstallHint    string
 }
 
 // ServerSpec describes an LSP server for a language.
 type ServerSpec struct {
-	Command      string
-	Args         []string
-	Precondition func(root string) bool
-	InstallHint  string
+	Command        string
+	Args           []string
+	Precondition   func(root string) bool
+	PreconditionFS func(root string, fsys ProbeFS) bool
+	InstallHint    string
 }
 
 // Language defines the tooling registry entry for a file extension.
@@ -138,7 +167,7 @@ type toolResolver struct {
 	approve  func(tool, path string) bool
 	decided  map[string]bool
 	env      []string
-	pathEnv  string
+	fsys     ProbeFS
 	pathHash string
 	cache    map[string]lookPathResult
 }
@@ -148,8 +177,12 @@ func newToolResolver(opts Options) *toolResolver {
 	if policy == "" {
 		policy = RepoLocalPrompt
 	}
+	fsys := opts.FS
+	if fsys == nil {
+		fsys = osProbeFS{}
+	}
 	pathEnv, hasPath := lookupEnvVar(opts.Env, "PATH")
-	if opts.Env == nil && !hasPath {
+	if opts.Env == nil && !hasPath && opts.FS == nil {
 		pathEnv = os.Getenv("PATH")
 	}
 	sum := sha256.Sum256([]byte(pathEnv))
@@ -159,7 +192,7 @@ func newToolResolver(opts Options) *toolResolver {
 		approve:  opts.ApproveRepoLocal,
 		decided:  make(map[string]bool),
 		env:      opts.Env,
-		pathEnv:  pathEnv,
+		fsys:     fsys,
 		pathHash: hex.EncodeToString(sum[:]),
 		cache:    make(map[string]lookPathResult),
 	}
@@ -170,7 +203,7 @@ func (tr *toolResolver) lookPath(file string) (string, error) {
 	if res, ok := tr.cache[key]; ok {
 		return res.path, res.err
 	}
-	path, err := lookPathInPATH(tr.pathEnv, tr.env, file)
+	path, err := tr.fsys.LookPath(tr.env, file)
 	tr.cache[key] = lookPathResult{path: path, err: err}
 	return path, err
 }
@@ -253,7 +286,10 @@ func findWindowsExecutable(candidate string, env []string) (string, bool) {
 // resolve checks preconditions and resolves the command on the PATH, gating
 // repo-local binaries behind the configured RepoLocalPolicy.
 func (tr *toolResolver) resolve(root string, t Tool) (*Tool, error) {
-	if t.Precondition != nil && !t.Precondition(root) {
+	if t.PreconditionFS != nil && !t.PreconditionFS(root, tr.fsys) {
+		return nil, nil // Not an error, just skip silently
+	}
+	if t.PreconditionFS == nil && t.Precondition != nil && !t.Precondition(root) {
 		return nil, nil // Not an error, just skip silently
 	}
 
@@ -307,13 +343,22 @@ func (tr *toolResolver) approved(command, path string) bool {
 
 // exists is a helper for preconditions.
 func exists(root, name string) bool {
-	_, err := os.Stat(filepath.Join(root, name))
+	return existsFS(osProbeFS{}, root, name)
+}
+
+func existsFS(fsys ProbeFS, root, name string) bool {
+	if fsys == nil {
+		fsys = osProbeFS{}
+	}
+	_, err := fsys.Stat(filepath.Join(root, name))
 	return err == nil
 }
 
-// fileContains reports whether the named file in root contains the substring.
-func fileContains(root, name, substr string) bool {
-	data, err := os.ReadFile(filepath.Join(root, name))
+func fileContainsFS(fsys ProbeFS, root, name, substr string) bool {
+	if fsys == nil {
+		fsys = osProbeFS{}
+	}
+	data, err := fsys.ReadFile(filepath.Join(root, name))
 	if err != nil {
 		return false
 	}
@@ -322,10 +367,25 @@ func fileContains(root, name, substr string) bool {
 
 // hasMypyConfig checks if mypy is explicitly configured in the project.
 func hasMypyConfig(root string) bool {
-	return exists(root, "mypy.ini") ||
-		exists(root, ".mypy.ini") ||
-		fileContains(root, "pyproject.toml", "[tool.mypy]") ||
-		fileContains(root, "setup.cfg", "[mypy]")
+	return hasMypyConfigFS(root, osProbeFS{})
+}
+
+func hasMypyConfigFS(root string, fsys ProbeFS) bool {
+	return existsFS(fsys, root, "mypy.ini") ||
+		existsFS(fsys, root, ".mypy.ini") ||
+		fileContainsFS(fsys, root, "pyproject.toml", "[tool.mypy]") ||
+		fileContainsFS(fsys, root, "setup.cfg", "[mypy]")
+}
+
+func anyExistsFS(names ...string) func(string, ProbeFS) bool {
+	return func(root string, fsys ProbeFS) bool {
+		for _, n := range names {
+			if existsFS(fsys, root, n) {
+				return true
+			}
+		}
+		return false
+	}
 }
 
 // Registry exposes the internal language registry for documentation or tests.
@@ -359,7 +419,7 @@ var registry = []Language{
 		FileChecks: []Tool{
 			{Name: "ruff", Command: "ruff", Args: []string{"check"}, Severity: SeverityWarning, InstallHint: "pip install ruff", Fallback: &Tool{Name: "py_compile", Command: "python3", Args: []string{"-m", "py_compile"}, Severity: SeverityError, InstallHint: "install python"}},
 			{Name: "ruff format", Command: "ruff", Args: []string{"format", "--check"}, Severity: SeverityStyle, InstallHint: "pip install ruff"},
-			{Name: "mypy", Command: "mypy", Args: []string{}, Severity: SeverityError, Precondition: hasMypyConfig, InstallHint: "pip install mypy"},
+			{Name: "mypy", Command: "mypy", Args: []string{}, Severity: SeverityError, Precondition: hasMypyConfig, PreconditionFS: hasMypyConfigFS, InstallHint: "pip install mypy"},
 		},
 		Server: &ServerSpec{
 			Command:     "pyright",
@@ -373,17 +433,18 @@ var registry = []Language{
 		FileChecks: []Tool{
 			{Name: "eslint", Command: "eslint", Args: []string{}, Severity: SeverityWarning, Precondition: func(root string) bool {
 				return exists(root, "eslint.config.js") || exists(root, ".eslintrc.js") || exists(root, ".eslintrc.json")
-			}, InstallHint: "npm install eslint", Fallback: &Tool{Name: "node check", Command: "node", Args: []string{"--check"}, Severity: SeverityError, InstallHint: "install nodejs"}},
-			{Name: "prettier", Command: "prettier", Args: []string{"--check"}, Severity: SeverityStyle, Precondition: func(root string) bool { return exists(root, ".prettierrc") || exists(root, ".prettierrc.json") }, InstallHint: "npm install --save-dev prettier"},
+			}, PreconditionFS: anyExistsFS("eslint.config.js", ".eslintrc.js", ".eslintrc.json"), InstallHint: "npm install eslint", Fallback: &Tool{Name: "node check", Command: "node", Args: []string{"--check"}, Severity: SeverityError, InstallHint: "install nodejs"}},
+			{Name: "prettier", Command: "prettier", Args: []string{"--check"}, Severity: SeverityStyle, Precondition: func(root string) bool { return exists(root, ".prettierrc") || exists(root, ".prettierrc.json") }, PreconditionFS: anyExistsFS(".prettierrc", ".prettierrc.json"), InstallHint: "npm install --save-dev prettier"},
 		},
 		ModuleChecks: []Tool{
-			{Name: "tsc", Command: "tsc", Args: []string{"--noEmit"}, Severity: SeverityError, Precondition: func(root string) bool { return exists(root, "tsconfig.json") }, InstallHint: "npm install --save-dev typescript"},
+			{Name: "tsc", Command: "tsc", Args: []string{"--noEmit"}, Severity: SeverityError, Precondition: func(root string) bool { return exists(root, "tsconfig.json") }, PreconditionFS: anyExistsFS("tsconfig.json"), InstallHint: "npm install --save-dev typescript"},
 		},
 		Server: &ServerSpec{
-			Command:      "typescript-language-server",
-			Args:         []string{"--stdio"},
-			Precondition: func(root string) bool { return exists(root, "package.json") || exists(root, "tsconfig.json") },
-			InstallHint:  "npm install -g typescript-language-server typescript",
+			Command:        "typescript-language-server",
+			Args:           []string{"--stdio"},
+			Precondition:   func(root string) bool { return exists(root, "package.json") || exists(root, "tsconfig.json") },
+			PreconditionFS: anyExistsFS("package.json", "tsconfig.json"),
+			InstallHint:    "npm install -g typescript-language-server typescript",
 		},
 	},
 	{
@@ -393,14 +454,15 @@ var registry = []Language{
 		FileChecks: []Tool{
 			{Name: "eslint", Command: "eslint", Args: []string{}, Severity: SeverityWarning, Precondition: func(root string) bool {
 				return exists(root, "eslint.config.js") || exists(root, ".eslintrc.js") || exists(root, ".eslintrc.json")
-			}, InstallHint: "npm install eslint", Fallback: &Tool{Name: "node check", Command: "node", Args: []string{"--check"}, Severity: SeverityError, InstallHint: "install nodejs"}},
-			{Name: "prettier", Command: "prettier", Args: []string{"--check"}, Severity: SeverityStyle, Precondition: func(root string) bool { return exists(root, ".prettierrc") || exists(root, ".prettierrc.json") }, InstallHint: "npm install --save-dev prettier"},
+			}, PreconditionFS: anyExistsFS("eslint.config.js", ".eslintrc.js", ".eslintrc.json"), InstallHint: "npm install eslint", Fallback: &Tool{Name: "node check", Command: "node", Args: []string{"--check"}, Severity: SeverityError, InstallHint: "install nodejs"}},
+			{Name: "prettier", Command: "prettier", Args: []string{"--check"}, Severity: SeverityStyle, Precondition: func(root string) bool { return exists(root, ".prettierrc") || exists(root, ".prettierrc.json") }, PreconditionFS: anyExistsFS(".prettierrc", ".prettierrc.json"), InstallHint: "npm install --save-dev prettier"},
 		},
 		Server: &ServerSpec{
-			Command:      "typescript-language-server",
-			Args:         []string{"--stdio"},
-			Precondition: func(root string) bool { return exists(root, "package.json") },
-			InstallHint:  "npm install -g typescript-language-server typescript",
+			Command:        "typescript-language-server",
+			Args:           []string{"--stdio"},
+			Precondition:   func(root string) bool { return exists(root, "package.json") },
+			PreconditionFS: anyExistsFS("package.json"),
+			InstallHint:    "npm install -g typescript-language-server typescript",
 		},
 	},
 	{
@@ -425,7 +487,7 @@ var registry = []Language{
 		RootMarkers: []string{"compile_commands.json", "compile_flags.txt", "CMakeLists.txt", "Makefile"},
 		FileChecks: []Tool{
 			{Name: "clang-format", Command: "clang-format", Args: []string{"--dry-run", "-Werror"}, Severity: SeverityStyle, InstallHint: "install clang-format"},
-			{Name: "clang-tidy", Command: "clang-tidy", Args: []string{}, Severity: SeverityWarning, Precondition: func(root string) bool { return exists(root, "compile_commands.json") }, InstallHint: "install clang-tidy"},
+			{Name: "clang-tidy", Command: "clang-tidy", Args: []string{}, Severity: SeverityWarning, Precondition: func(root string) bool { return exists(root, "compile_commands.json") }, PreconditionFS: anyExistsFS("compile_commands.json"), InstallHint: "install clang-tidy"},
 		},
 		Server: &ServerSpec{
 			Command: "clangd",
@@ -473,8 +535,8 @@ var registry = []Language{
 			{Name: "php syntax", Command: "php", Args: []string{"-l"}, Severity: SeverityError, InstallHint: "install php"},
 			{Name: "php-cs-fixer", Command: "php-cs-fixer", Args: []string{"fix", "--dry-run", "--diff"}, Severity: SeverityStyle, Precondition: func(root string) bool {
 				return exists(root, ".php-cs-fixer.dist.php") || exists(root, ".php-cs-fixer.php")
-			}, InstallHint: "composer require --dev friendsofphp/php-cs-fixer"},
-			{Name: "phpcs", Command: "phpcs", Args: []string{}, Severity: SeverityWarning, Precondition: func(root string) bool { return exists(root, "phpcs.xml") || exists(root, "phpcs.xml.dist") }, InstallHint: "composer require --dev squizlabs/php_codesniffer"},
+			}, PreconditionFS: anyExistsFS(".php-cs-fixer.dist.php", ".php-cs-fixer.php"), InstallHint: "composer require --dev friendsofphp/php-cs-fixer"},
+			{Name: "phpcs", Command: "phpcs", Args: []string{}, Severity: SeverityWarning, Precondition: func(root string) bool { return exists(root, "phpcs.xml") || exists(root, "phpcs.xml.dist") }, PreconditionFS: anyExistsFS("phpcs.xml", "phpcs.xml.dist"), InstallHint: "composer require --dev squizlabs/php_codesniffer"},
 		},
 		Server: &ServerSpec{
 			Command:      "intelephense",
@@ -496,7 +558,7 @@ var registry = []Language{
 		Extensions:  []string{".rb"},
 		RootMarkers: []string{"Gemfile"},
 		FileChecks: []Tool{
-			{Name: "rubocop", Command: "rubocop", Args: []string{}, Severity: SeverityWarning, Precondition: func(root string) bool { return exists(root, ".rubocop.yml") }, InstallHint: "gem install rubocop", Fallback: &Tool{Name: "ruby syntax", Command: "ruby", Args: []string{"-c"}, Severity: SeverityError, InstallHint: "install ruby"}},
+			{Name: "rubocop", Command: "rubocop", Args: []string{}, Severity: SeverityWarning, Precondition: func(root string) bool { return exists(root, ".rubocop.yml") }, PreconditionFS: anyExistsFS(".rubocop.yml"), InstallHint: "gem install rubocop", Fallback: &Tool{Name: "ruby syntax", Command: "ruby", Args: []string{"-c"}, Severity: SeverityError, InstallHint: "install ruby"}},
 		},
 		Server: &ServerSpec{
 			Command:      "solargraph",
@@ -533,7 +595,7 @@ var registry = []Language{
 		RootMarkers: []string{".git"},
 		FileChecks: []Tool{
 			{Name: "yamllint", Command: "yamllint", Args: []string{}, Severity: SeverityWarning, InstallHint: "pip install yamllint"},
-			{Name: "ansible-lint", Command: "ansible-lint", Args: []string{}, Severity: SeverityWarning, Precondition: func(root string) bool { return exists(root, "ansible.cfg") }, InstallHint: "pip install ansible-lint"},
+			{Name: "ansible-lint", Command: "ansible-lint", Args: []string{}, Severity: SeverityWarning, Precondition: func(root string) bool { return exists(root, "ansible.cfg") }, PreconditionFS: anyExistsFS("ansible.cfg"), InstallHint: "pip install ansible-lint"},
 		},
 	},
 	{
@@ -573,8 +635,8 @@ var registry = []Language{
 		Extensions:  []string{".tf"},
 		RootMarkers: []string{".terraform"},
 		FileChecks: []Tool{
-			{Name: "terraform validate", Command: "terraform", Args: []string{"validate"}, Severity: SeverityError, Precondition: func(root string) bool { return exists(root, ".terraform") }, InstallHint: "install terraform"},
-			{Name: "tflint", Command: "tflint", Args: []string{}, Severity: SeverityWarning, Precondition: func(root string) bool { return exists(root, ".tflint.hcl") }, InstallHint: "install tflint"},
+			{Name: "terraform validate", Command: "terraform", Args: []string{"validate"}, Severity: SeverityError, Precondition: func(root string) bool { return exists(root, ".terraform") }, PreconditionFS: anyExistsFS(".terraform"), InstallHint: "install terraform"},
+			{Name: "tflint", Command: "tflint", Args: []string{}, Severity: SeverityWarning, Precondition: func(root string) bool { return exists(root, ".tflint.hcl") }, PreconditionFS: anyExistsFS(".tflint.hcl"), InstallHint: "install tflint"},
 		},
 	},
 }
@@ -600,6 +662,13 @@ func FindLanguage(path string) *Language {
 // findRoot walks up from startDir looking for root markers.
 // Stops at wsRoot if provided, or the filesystem root.
 func findRoot(startDir, wsRoot string, markers []string) string {
+	return findRootFS(osProbeFS{}, startDir, wsRoot, markers)
+}
+
+func findRootFS(fsys ProbeFS, startDir, wsRoot string, markers []string) string {
+	if fsys == nil {
+		fsys = osProbeFS{}
+	}
 	dir := filepath.Clean(startDir)
 	if wsRoot != "" {
 		wsRoot = filepath.Clean(wsRoot)
@@ -611,7 +680,7 @@ func findRoot(startDir, wsRoot string, markers []string) string {
 
 	for {
 		for _, m := range markers {
-			if exists(dir, m) {
+			if existsFS(fsys, dir, m) {
 				return dir
 			}
 		}
@@ -641,6 +710,7 @@ func Collect(ctx context.Context, opts Options) (Report, error) {
 	var r Report
 	seenMissing := make(map[string]bool)
 	tr := newToolResolver(opts)
+	fsys := tr.fsys
 
 	// Group files by directory and language
 	type runTarget struct {
@@ -657,7 +727,7 @@ func Collect(ctx context.Context, opts Options) (Report, error) {
 			absPath = filepath.Join(opts.Root, p)
 		}
 		absPath = filepath.Clean(absPath)
-		if _, err := os.Stat(absPath); err != nil {
+		if _, err := fsys.Stat(absPath); err != nil {
 			continue
 		}
 		lang := FindLanguage(absPath)
@@ -666,7 +736,7 @@ func Collect(ctx context.Context, opts Options) (Report, error) {
 		}
 
 		dir := filepath.Dir(absPath)
-		root := findRoot(dir, opts.Root, lang.RootMarkers)
+		root := findRootFS(fsys, dir, opts.Root, lang.RootMarkers)
 
 		key := fmt.Sprintf("%s:%s", lang.ID, root)
 		if root == "" {
@@ -746,7 +816,7 @@ func Collect(ctx context.Context, opts Options) (Report, error) {
 			}
 			argv := append(slices.Clone(tool.Args), relPaths...)
 
-			ok, _, output := checks.RunWithEnv(runCtx, runDir, opts.Env, cc, argv)
+			ok, _, output := checks.RunWith(runCtx, runDir, opts.Env, opts.Runner, cc, argv)
 			if !ok {
 				r.Findings = append(r.Findings, Finding{
 					Tool:     tool.Name,
@@ -782,7 +852,7 @@ func Collect(ctx context.Context, opts Options) (Report, error) {
 					FailOnOutput: tool.FailOnOutput,
 				}
 
-				ok, _, output := checks.RunWithEnv(runCtx, runDir, opts.Env, cc, tool.Args) // Module checks don't get relPaths
+				ok, _, output := checks.RunWith(runCtx, runDir, opts.Env, opts.Runner, cc, tool.Args) // Module checks don't get relPaths
 				if !ok {
 					r.Findings = append(r.Findings, Finding{
 						Tool:     tool.Name,

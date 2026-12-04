@@ -3,6 +3,7 @@ package mcp
 import (
 	"context"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"os/exec"
@@ -14,6 +15,11 @@ import (
 
 	"github.com/undeadindustries/sagittarius/internal/credentials"
 )
+
+// StdioProcessStarter starts a stdio MCP server process on a remote or custom
+// Host and returns its stdin/stdout streams. Closing either stream tears down
+// the remote process.
+type StdioProcessStarter func(ctx context.Context, command string, args []string, cwd string, env []string) (io.ReadCloser, io.WriteCloser, error)
 
 // Session abstracts an MCP client session for testing and production.
 type Session interface {
@@ -34,11 +40,22 @@ type SDKConnector struct {
 	// Env seeds stdio server subprocesses and ${VAR} URL/header expansion when
 	// non-nil; nil falls back to the process environment.
 	Env []string
+	// ClientEnv optionally overrides Env for runsOn: "client" servers when Env
+	// holds the remote host's environment.
+	ClientEnv []string
+	// HostStdioStarter launches runsOn: "host" stdio servers over the session's
+	// execution Host. When nil, stdio servers run locally via exec.Command.
+	HostStdioStarter StdioProcessStarter
 }
 
 // Connect establishes an MCP session for cfg.
 func (c *SDKConnector) Connect(ctx context.Context, cfg ServerConfig) (Session, error) {
-	transport, err := buildTransport(ctx, cfg, c.Env)
+	runsOnHost := strings.EqualFold(strings.TrimSpace(cfg.RunsOn), "host")
+	baseEnv := c.Env
+	if !runsOnHost && c.ClientEnv != nil {
+		baseEnv = c.ClientEnv
+	}
+	transport, err := buildTransport(ctx, cfg, baseEnv, c.HostStdioStarter)
 	if err != nil {
 		return nil, err
 	}
@@ -58,12 +75,29 @@ func (c *SDKConnector) Connect(ctx context.Context, cfg ServerConfig) (Session, 
 	return session, nil
 }
 
-func buildTransport(ctx context.Context, cfg ServerConfig, baseEnv []string) (sdkmcp.Transport, error) {
+func buildTransport(ctx context.Context, cfg ServerConfig, baseEnv []string, hostStarter StdioProcessStarter) (sdkmcp.Transport, error) {
 	if cfg.Disabled {
 		return nil, fmt.Errorf("server %q is disabled", cfg.Name)
 	}
+	runsOnHost := strings.EqualFold(strings.TrimSpace(cfg.RunsOn), "host")
 	if strings.TrimSpace(cfg.Command) != "" {
+		if runsOnHost && hostStarter != nil {
+			var env []string
+			if baseEnv != nil {
+				env = append(slices.Clone(baseEnv), flattenEnvWithBase(cfg.Env, baseEnv)...)
+			} else if len(cfg.Env) > 0 {
+				env = append(os.Environ(), flattenEnv(cfg.Env)...)
+			}
+			r, w, err := hostStarter(ctx, cfg.Command, cfg.Args, cfg.Cwd, env)
+			if err != nil {
+				return nil, fmt.Errorf("server %q (host stdio): %w", cfg.Name, err)
+			}
+			return &sdkmcp.IOTransport{Reader: r, Writer: w}, nil
+		}
 		return buildStdioTransport(cfg, baseEnv)
+	}
+	if runsOnHost && hostStarter != nil {
+		return nil, fmt.Errorf("server %q: runsOn \"host\" supports stdio command servers only in Phase 4", cfg.Name)
 	}
 	url := strings.TrimSpace(cfg.HTTPURL)
 	if url == "" {
@@ -155,6 +189,14 @@ func flattenEnv(env map[string]string) []string {
 	out := make([]string, 0, len(env))
 	for k, v := range env {
 		out = append(out, k+"="+ExpandEnvVars(v))
+	}
+	return out
+}
+
+func flattenEnvWithBase(env map[string]string, baseEnv []string) []string {
+	out := make([]string, 0, len(env))
+	for k, v := range env {
+		out = append(out, k+"="+ExpandEnvVarsWith(v, baseEnv))
 	}
 	return out
 }

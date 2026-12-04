@@ -4,9 +4,31 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 )
+
+// ProjectFS abstracts filesystem reads and atomic writes for a project's
+// .sagittarius/settings.json so remote workspaces can read and persist project
+// settings through tools.Host without importing internal/tools.
+type ProjectFS interface {
+	ReadFile(path string) ([]byte, error)
+	WriteFile(path string, data []byte, perm fs.FileMode) error
+	MkdirAll(path string, perm fs.FileMode) error
+	Remove(path string) error
+	Rename(oldPath, newPath string) error
+}
+
+type osProjectFS struct{}
+
+func (osProjectFS) ReadFile(path string) ([]byte, error) { return os.ReadFile(path) }
+func (osProjectFS) WriteFile(path string, data []byte, perm fs.FileMode) error {
+	return os.WriteFile(path, data, perm)
+}
+func (osProjectFS) MkdirAll(path string, perm fs.FileMode) error { return os.MkdirAll(path, perm) }
+func (osProjectFS) Remove(path string) error                     { return os.Remove(path) }
+func (osProjectFS) Rename(oldPath, newPath string) error         { return os.Rename(oldPath, newPath) }
 
 // Loader reads and writes settings.json with fork-compatible paths and behavior.
 type Loader struct {
@@ -131,10 +153,19 @@ func (l *Loader) Reload() (*Settings, error) {
 // connection fields (baseUrl, wireFormat) and custom provider definitions are
 // never taken from the project tier.
 func LoadProjectSettings(workDir string) (*Settings, error) {
+	return LoadProjectSettingsWithFS(workDir, nil)
+}
+
+// LoadProjectSettingsWithFS reads <workDir>/.sagittarius/settings.json through
+// pfs (or the local OS when nil).
+func LoadProjectSettingsWithFS(workDir string, pfs ProjectFS) (*Settings, error) {
+	if pfs == nil {
+		pfs = osProjectFS{}
+	}
 	path := ResolveProjectSettingsPath(workDir)
-	raw, err := os.ReadFile(path)
+	raw, err := pfs.ReadFile(path)
 	if err != nil {
-		if os.IsNotExist(err) {
+		if errors.Is(err, fs.ErrNotExist) {
 			return nil, nil
 		}
 		return nil, fmt.Errorf("read project settings %q: %w", path, err)

@@ -41,6 +41,15 @@ type Process struct {
 // reaperInterval is how often the single reaper polls tracked PIDs for exit.
 const reaperInterval = time.Second
 
+// ProcessOps supplies host-specific liveness probing, termination, and log
+// cleanup hooks when backgrounded processes execute on a remote Host. Nil
+// functions fall back to the local operating system.
+type ProcessOps struct {
+	Alive  func(pid int) bool
+	Kill   func(pid, pgid int) error
+	Remove func(path string) error
+}
+
 // Manager tracks processes backgrounded during a session.
 type Manager struct {
 	mu        sync.RWMutex
@@ -48,6 +57,7 @@ type Manager struct {
 	ordered   []int
 	// exitedWithLog is a FIFO of PIDs whose logs we still hold after exit.
 	exitedWithLog []int
+	ops           ProcessOps
 
 	// One reaper goroutine watches every tracked PID, started lazily on the
 	// first Register and cancelled by Close — replacing the previous
@@ -57,11 +67,26 @@ type Manager struct {
 	once sync.Once
 }
 
-// NewManager creates a new background process manager.
+// NewManager creates a new background process manager backed by local OS primitives.
 func NewManager() *Manager {
+	return NewManagerWithOps(ProcessOps{})
+}
+
+// NewManagerWithOps creates a background process manager with custom host process operations.
+func NewManagerWithOps(ops ProcessOps) *Manager {
+	if ops.Alive == nil {
+		ops.Alive = processAlive
+	}
+	if ops.Kill == nil {
+		ops.Kill = killProcess
+	}
+	if ops.Remove == nil {
+		ops.Remove = os.Remove
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	return &Manager{
 		processes: make(map[int]*Process),
+		ops:       ops,
 		ctx:       ctx,
 		stop:      cancel,
 	}
@@ -120,7 +145,7 @@ func (m *Manager) reapOnce() {
 		if !ok || p.Status != StatusRunning {
 			continue
 		}
-		if !processAlive(pid) {
+		if !m.ops.Alive(pid) {
 			p.markExited()
 			if p.LogPath != "" {
 				m.exitedWithLog = append(m.exitedWithLog, pid)
@@ -129,7 +154,7 @@ func (m *Manager) reapOnce() {
 	}
 	evict = m.evictExcessLogsLocked()
 	m.mu.Unlock()
-	removeLogs(evict)
+	m.removeLogs(evict)
 }
 
 func (m *Manager) evictExcessLogsLocked() []string {
@@ -169,12 +194,12 @@ func (m *Manager) logPathInUseLocked(path string, excludePID int) bool {
 	return false
 }
 
-func removeLogs(paths []string) {
+func (m *Manager) removeLogs(paths []string) {
 	for _, path := range paths {
 		if path == "" {
 			continue
 		}
-		_ = os.Remove(path)
+		_ = m.ops.Remove(path)
 	}
 }
 
@@ -208,7 +233,7 @@ func (m *Manager) Close() error {
 	}
 	m.exitedWithLog = nil
 	m.mu.Unlock()
-	removeLogs(paths)
+	m.removeLogs(paths)
 	return nil
 }
 
@@ -255,7 +280,7 @@ func (m *Manager) Kill(pid int) error {
 	if status != StatusRunning {
 		return nil
 	}
-	return killProcess(pid, pgid)
+	return m.ops.Kill(pid, pgid)
 }
 
 // Output reads the tail (last tailBytes) of the log file for the given process.

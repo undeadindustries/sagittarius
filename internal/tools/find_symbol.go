@@ -124,20 +124,23 @@ func (t *findSymbolTool) Execute(ctx context.Context, args map[string]any) (map[
 	runCtx, cancel := context.WithTimeout(ctx, findSymbolTimeout)
 	defer cancel()
 
-	files, scanErr := t.collectFiles(runCtx, searchPath)
-	if scanErr != nil {
-		return nil, scanErr
-	}
-
-	scannedFiles, tags := t.tagFiles(runCtx, files, symbolQuery, kind)
-	if err := runCtx.Err(); err != nil {
-		return nil, err
-	}
-
-	sortTags(tags)
-	truncated := len(tags) > maxResults
-	if truncated {
-		tags = tags[:maxResults]
+	var (
+		scannedFiles int
+		tags         []symbols.Tag
+		truncated    bool
+	)
+	if finder, ok := t.ws.Host().(SymbolFinder); ok {
+		var findErr error
+		scannedFiles, tags, truncated, findErr = finder.FindSymbols(runCtx, searchPath, symbolQuery, kind, maxResults)
+		if findErr != nil {
+			return nil, findErr
+		}
+	} else {
+		var findErr error
+		scannedFiles, tags, truncated, findErr = FindSymbolsLocal(runCtx, t.ws, searchPath, symbolQuery, kind, maxResults)
+		if findErr != nil {
+			return nil, findErr
+		}
 	}
 
 	defs, refs := countKinds(tags)
@@ -159,6 +162,27 @@ func (t *findSymbolTool) Execute(ctx context.Context, args map[string]any) (map[
 		}
 	}
 	return result, nil
+}
+
+// FindSymbolsLocal runs tree-sitter symbol collection directly against ws.Host()
+// so both local execution and the remote ToolHost proxy server share one
+// implementation.
+func FindSymbolsLocal(ctx context.Context, ws *Workspace, searchPath, symbolQuery, kind string, maxResults int) (int, []symbols.Tag, bool, error) {
+	helper := &findSymbolTool{ws: ws}
+	files, scanErr := helper.collectFiles(ctx, searchPath)
+	if scanErr != nil {
+		return 0, nil, false, scanErr
+	}
+	scannedFiles, tags := helper.tagFiles(ctx, files, symbolQuery, kind)
+	if err := ctx.Err(); err != nil {
+		return 0, nil, false, err
+	}
+	sortTags(tags)
+	truncated := maxResults > 0 && len(tags) > maxResults
+	if truncated {
+		tags = tags[:maxResults]
+	}
+	return scannedFiles, tags, truncated, nil
 }
 
 // resolveKind reads the kind parameter. When no symbol is given the tool acts as

@@ -21,16 +21,31 @@ type ReloadSummary struct {
 
 // Registry discovers local agent definitions (execution deferred to Phase 13+).
 type Registry struct {
-	mu       sync.RWMutex
-	workDir  string
-	trusted  bool
-	agents   []Definition
-	previous map[string]struct{}
+	mu        sync.RWMutex
+	workDir   string
+	projectFS FS
+	trusted   bool
+	agents    []Definition
+	previous  map[string]struct{}
 }
 
 // NewRegistry constructs an agent registry for workDir.
 func NewRegistry(workDir string, trusted bool) *Registry {
-	return &Registry{workDir: workDir, trusted: trusted, previous: make(map[string]struct{})}
+	return NewRegistryWithFS(workDir, trusted, nil)
+}
+
+// NewRegistryWithFS constructs an agent registry whose workspace-local agent
+// definitions are read via projectFS (defaulting to the local OS when nil).
+func NewRegistryWithFS(workDir string, trusted bool, projectFS FS) *Registry {
+	if projectFS == nil {
+		projectFS = osFS{}
+	}
+	return &Registry{
+		workDir:   workDir,
+		projectFS: projectFS,
+		trusted:   trusted,
+		previous:  make(map[string]struct{}),
+	}
 }
 
 // Reload rescans user and project agent directories plus extension agents.
@@ -56,7 +71,7 @@ func (r *Registry) Reload(ctx context.Context, extensionAgents []Definition) (Re
 	}
 	if r.trusted {
 		projectAgents := filepath.Join(r.workDir, config.SagittariusDir, "agents")
-		agents, loadErrs := LoadFromDirectory(projectAgents)
+		agents, loadErrs := LoadFromDirectoryWithFS(projectAgents, r.projectFS)
 		collected = append(collected, agents...)
 		for _, e := range loadErrs {
 			errors = append(errors, e.Error())

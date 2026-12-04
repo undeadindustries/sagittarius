@@ -54,6 +54,8 @@ type Documents struct {
 	// Global's map or lose the merged recompute.
 	mu           sync.RWMutex
 	workDir      string
+	hostID       string
+	projectFS    ProjectFS
 	loader       *Loader
 	globalStore  *GlobalStore
 	projectStore *ProjectStore
@@ -63,6 +65,15 @@ type Documents struct {
 // a Documents with a pre-computed Merged view. A missing project file is not
 // an error — Project will be nil and Merged == Global.
 func LoadDocuments(workDir string) (*Documents, error) {
+	return LoadDocumentsWithHost(workDir, "", nil)
+}
+
+// LoadDocumentsWithHost loads client global settings plus project settings for
+// workDir via pfs (local OS when nil). When hostID is non-empty, the host
+// profile's settings overrides from Global are layered between Global and
+// Project (client global -> host profile -> remote project), and remote
+// project MCP entries are forced to runsOn: "host".
+func LoadDocumentsWithHost(workDir, hostID string, pfs ProjectFS) (*Documents, error) {
 	loader, err := NewLoader()
 	if err != nil {
 		return nil, fmt.Errorf("load documents: %w", err)
@@ -75,15 +86,16 @@ func LoadDocuments(workDir string) (*Documents, error) {
 		global = &Settings{Raw: map[string]json.RawMessage{}}
 	}
 
+	hostID = strings.TrimSpace(hostID)
 	var project *Settings
-	if workDir != "" && sameSettingsFile(ResolveProjectSettingsPath(workDir), loader.Path()) {
+	if hostID == "" && workDir != "" && pfs == nil && sameSettingsFile(ResolveProjectSettingsPath(workDir), loader.Path()) {
 		// Launched from the home directory: <workDir>/.sagittarius/settings.json
 		// is the global file. Loading it again as a project tier would let a
 		// "project" save and a global save overwrite each other's changes.
 		workDir = ""
 	}
 	if workDir != "" {
-		project, err = LoadProjectSettings(workDir)
+		project, err = LoadProjectSettingsWithFS(workDir, pfs)
 		if err != nil {
 			slog.Warn("could not load project settings", "error", err)
 			project = nil
@@ -91,12 +103,14 @@ func LoadDocuments(workDir string) (*Documents, error) {
 	}
 
 	d := &Documents{
-		Global:  global,
-		Project: project,
-		workDir: workDir,
-		loader:  loader,
+		Global:    global,
+		Project:   project,
+		workDir:   workDir,
+		hostID:    hostID,
+		projectFS: pfs,
+		loader:    loader,
 	}
-	d.merged = mergeSettings(global, project)
+	d.merged = d.computeMergedLocked()
 	return d, nil
 }
 
@@ -180,7 +194,7 @@ func (d *Documents) refreshFromStores() (globalVer, projectVer uint64) {
 	if d.projectStore != nil {
 		d.Project, projectVer = d.projectStore.Snapshot()
 	}
-	d.merged = mergeSettings(d.Global, d.Project)
+	d.merged = d.computeMergedLocked()
 	return globalVer, projectVer
 }
 
@@ -234,7 +248,7 @@ func (d *Documents) saveLocked(scope SettingScope) error {
 	default:
 		return fmt.Errorf("unknown scope %d", scope)
 	}
-	d.merged = mergeSettings(d.Global, d.Project)
+	d.merged = d.computeMergedLocked()
 	return nil
 }
 
@@ -324,12 +338,12 @@ func (d *Documents) SaveProject() error {
 	if err := d.saveProjectLocked(); err != nil {
 		return err
 	}
-	d.merged = mergeSettings(d.Global, d.Project)
+	d.merged = d.computeMergedLocked()
 	return nil
 }
 
 func (d *Documents) saveProjectLocked() error {
-	return writeProjectSettingsAtomic(d.workDir, d.Project)
+	return writeProjectSettingsAtomicWithFS(d.workDir, d.Project, d.projectFS)
 }
 
 // ReloadMerged recomputes Merged from the current in-memory Global and Project.
@@ -338,7 +352,29 @@ func (d *Documents) saveProjectLocked() error {
 func (d *Documents) ReloadMerged() {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	d.merged = mergeSettings(d.Global, d.Project)
+	d.merged = d.computeMergedLocked()
+}
+
+// HostID returns the remote host profile id associated with d, or "" for local workspaces.
+func (d *Documents) HostID() string {
+	if d == nil {
+		return ""
+	}
+	return d.hostID
+}
+
+func (d *Documents) computeMergedLocked() *Settings {
+	base := d.Global
+	if d.hostID != "" {
+		if hostSettings := hostProfileSettingsOverlay(d.Global, d.hostID); hostSettings != nil {
+			base = mergeSettings(base, hostSettings)
+		}
+	}
+	proj := d.Project
+	if d.hostID != "" && proj != nil {
+		proj = enforceRemoteProjectMCPHostOnly(proj)
+	}
+	return mergeSettings(base, proj)
 }
 
 // TargetSettings returns the mutable *Settings for the given scope. For
@@ -528,6 +564,9 @@ func mergeRaw(global, project map[string]json.RawMessage) map[string]json.RawMes
 	}
 	for k, v := range project {
 		switch k {
+		case "remoteHosts":
+			slog.Warn("ignoring project settings field; remoteHosts is global-only")
+			continue
 		case "mcpServers":
 			merged[k] = mergeMCPServersRaw(global[k], v)
 		case "hooks":

@@ -133,6 +133,7 @@ type Environment struct {
 	// included because it would change the prompt on every rebuild.
 	Date          string
 	WorkDir       string
+	Host          string
 	Shell         string
 	Branch        string
 	Status        string
@@ -161,6 +162,7 @@ func renderEnvironment(opts Options) string {
 		}
 	}
 	addField("Working directory", env.WorkDir)
+	addField("Host", env.Host)
 	addField("OS", osLabel(opts.OS))
 	addField("Shell", env.Shell)
 	if inRepo {

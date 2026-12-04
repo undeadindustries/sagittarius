@@ -11,6 +11,7 @@ type ScanConfig struct {
 	Settings *config.Settings
 	WebReady bool
 	GOOS     string
+	LookPath func(file string) (string, error)
 }
 
 // Report holds the result of a toolkit scan.
@@ -33,6 +34,10 @@ type ItemResult struct {
 
 // Scan checks the host for the items defined in the Catalog.
 func Scan(cfg ScanConfig) Report {
+	lp := cfg.LookPath
+	if lp == nil {
+		lp = lookPath
+	}
 	var rep Report
 	for _, g := range Catalog() {
 		if g.SkipIf != nil && g.SkipIf(cfg) {
@@ -47,7 +52,7 @@ func Scan(cfg ScanConfig) Report {
 				installed = it.DetectFunc(cfg)
 			} else {
 				for _, cmd := range it.Commands {
-					if _, err := lookPath(cmd); err == nil {
+					if _, err := lp(cmd); err == nil {
 						installed = true
 						break
 					}

@@ -1,11 +1,14 @@
 package tools
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 )
@@ -161,12 +164,29 @@ func logWriteErrorMessage(err error) string {
 	return fmt.Sprintf("shell log write failed: %v", err)
 }
 
+func newJobsFileName() string {
+	var b [12]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return fmt.Sprintf("sagittarius-jobs-%d.pid", time.Now().UnixNano())
+	}
+	return "sagittarius-jobs-" + hex.EncodeToString(b[:]) + ".pid"
+}
+
 // SweepStaleShellArtifacts removes sagittarius-shell-*.log and
 // sagittarius-jobs-*.pid files in dir whose mtime is older than olderThan.
 // Live logs are written continuously, so their mtime stays fresh; idle logs
 // older than a day are orphans. dir empty means os.TempDir(); olderThan <= 0
 // means 24h. Best-effort: individual remove errors are skipped.
 func SweepStaleShellArtifacts(dir string, olderThan time.Duration) int {
+	return SweepStaleShellArtifactsWithHost(LocalHost{}, dir, olderThan)
+}
+
+// SweepStaleShellArtifactsWithHost removes stale shell log and job files in dir
+// through h instead of touching the local OS directly.
+func SweepStaleShellArtifactsWithHost(h Host, dir string, olderThan time.Duration) int {
+	if h == nil {
+		h = LocalHost{}
+	}
 	if dir == "" {
 		dir = os.TempDir()
 	}
@@ -174,19 +194,18 @@ func SweepStaleShellArtifacts(dir string, olderThan time.Duration) int {
 		olderThan = staleArtifactAge
 	}
 	cutoff := time.Now().Add(-olderThan)
-	n := sweepGlob(filepath.Join(dir, shellLogPattern), cutoff)
-	n += sweepGlob(filepath.Join(dir, jobsPidPattern), cutoff)
-	return n
-}
-
-func sweepGlob(pattern string, cutoff time.Time) int {
-	matches, err := filepath.Glob(pattern)
+	entries, err := h.ReadDir(dir)
 	if err != nil {
 		return 0
 	}
 	removed := 0
-	for _, path := range matches {
-		info, err := os.Lstat(path)
+	for _, entry := range entries {
+		name := entry.Name()
+		if !matchesShellArtifact(name) {
+			continue
+		}
+		full := filepath.Join(dir, name)
+		info, err := h.Lstat(full)
 		if err != nil {
 			continue
 		}
@@ -196,9 +215,16 @@ func sweepGlob(pattern string, cutoff time.Time) int {
 		if info.ModTime().After(cutoff) {
 			continue
 		}
-		if err := os.Remove(path); err == nil {
+		if err := h.Remove(full); err == nil {
 			removed++
 		}
 	}
 	return removed
+}
+
+func matchesShellArtifact(name string) bool {
+	if strings.HasPrefix(name, "sagittarius-shell-") && strings.HasSuffix(name, ".log") {
+		return true
+	}
+	return strings.HasPrefix(name, "sagittarius-jobs-") && strings.HasSuffix(name, ".pid")
 }

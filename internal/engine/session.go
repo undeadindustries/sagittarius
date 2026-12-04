@@ -4,8 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"log/slog"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -33,8 +35,12 @@ var newRunner = agent.NewRunner
 
 // Options configures OpenSession. Root and SessionID are required.
 type Options struct {
-	// Root is the workspace root directory. Must be non-empty and absolute.
+	// Root is the workspace root directory (or "ssh://<host>/<root>" URI).
+	// Either Root or Workspace.Root is required.
 	Root string
+	// Workspace optionally supplies a structured local or remote workspace
+	// identity (HostID + Root). When set, Workspace takes precedence over Root.
+	Workspace storage.Workspace
 	// SessionID uniquely identifies this session for recording, snapshots,
 	// context-manager state, and liveness locks. Resuming an existing session
 	// replaces SessionID with the resumed record's SessionID.
@@ -84,6 +90,7 @@ type Session struct {
 	SessionID      string
 	BaseProviderID string
 	Root           string
+	Workspace      storage.Workspace
 	// Warmup finishes deferred MCP discovery and SessionStart hooks when
 	// OpenSession was called with DeferWarmup. Idempotent and safe to omit
 	// when DeferWarmup is false.
@@ -135,17 +142,58 @@ func NewSessionID() string {
 // resumed conversation. On any error all partially acquired resources (runtime,
 // liveness lock, verbose transcript file) are released before returning.
 func OpenSession(ctx context.Context, opts Options) (*Session, error) {
-	root := strings.TrimSpace(opts.Root)
-	if root == "" {
-		return nil, fmt.Errorf("open session: workspace root is required")
+	wsIdent := opts.Workspace
+	if strings.TrimSpace(wsIdent.Root) == "" {
+		rawRoot := strings.TrimSpace(opts.Root)
+		if rawRoot == "" {
+			return nil, fmt.Errorf("open session: workspace root is required")
+		}
+		parsed, err := storage.ParseWorkspace(rawRoot)
+		if err != nil {
+			return nil, fmt.Errorf("open session: workspace root %q: %w", rawRoot, err)
+		}
+		wsIdent = parsed
+	} else if wsIdent.IsRemote() {
+		normalized, err := storage.NewRemoteWorkspace(wsIdent.HostID, wsIdent.Root)
+		if err != nil {
+			return nil, fmt.Errorf("open session: %w", err)
+		}
+		wsIdent = normalized
 	}
-	if !filepath.IsAbs(root) {
-		return nil, fmt.Errorf("open session: workspace root %q must be an absolute path", root)
+
+	host := opts.Host
+	if host == nil {
+		host = tools.LocalHost{}
 	}
-	root, err := storage.CanonicalRoot(root)
-	if err != nil {
-		return nil, fmt.Errorf("open session: %w", err)
+	_, isLocalDefaultHost := host.(tools.LocalHost)
+
+	var root string
+	var err error
+	if !wsIdent.IsRemote() && isLocalDefaultHost {
+		if !filepath.IsAbs(wsIdent.Root) {
+			return nil, fmt.Errorf("open session: workspace root %q must be an absolute path", wsIdent.Root)
+		}
+		root, err = storage.CanonicalRoot(wsIdent.Root)
+		if err != nil {
+			return nil, fmt.Errorf("open session: %w", err)
+		}
+		wsIdent.Root = root
+	} else {
+		clean := filepath.Clean(wsIdent.Root)
+		if wsIdent.IsRemote() {
+			clean = path.Clean("/" + strings.TrimPrefix(wsIdent.Root, "/"))
+		}
+		resolved, evalErr := host.EvalSymlinks(clean)
+		if evalErr != nil {
+			if !errors.Is(evalErr, fs.ErrNotExist) {
+				return nil, fmt.Errorf("open session: resolve workspace root %q: %w", clean, evalErr)
+			}
+			resolved = clean
+		}
+		root = resolved
+		wsIdent.Root = root
 	}
+	workspaceKey := wsIdent.Key()
 
 	sessID := strings.TrimSpace(opts.SessionID)
 	if sessID == "" {
@@ -158,12 +206,24 @@ func OpenSession(ctx context.Context, opts Options) (*Session, error) {
 		}
 	}
 
+	var projectFS config.ProjectFS
+	if wsIdent.IsRemote() || !isLocalDefaultHost {
+		projectFS = host
+	}
 	var docs *config.Documents
 	var docsRelease func()
 	if opts.StoreRegistry != nil {
-		docs, docsRelease, err = opts.StoreRegistry.OpenDocuments(root)
+		if wsIdent.IsRemote() || projectFS != nil {
+			docs, docsRelease, err = opts.StoreRegistry.OpenDocumentsWithHost(workspaceKey, root, wsIdent.HostID, projectFS)
+		} else {
+			docs, docsRelease, err = opts.StoreRegistry.OpenDocuments(root)
+		}
 	} else {
-		docs, err = config.LoadDocuments(root)
+		if wsIdent.IsRemote() || projectFS != nil {
+			docs, err = config.LoadDocumentsWithHost(root, wsIdent.HostID, projectFS)
+		} else {
+			docs, err = config.LoadDocuments(root)
+		}
 	}
 	if err != nil {
 		abortEarly()
@@ -250,16 +310,17 @@ func OpenSession(ctx context.Context, opts Options) (*Session, error) {
 	symbolsEnabled, symbolsPreferGopls := ResolveSymbolsFlags(settings)
 	webSearchEnabled, webFetchEnabled := ResolveWebFlags(ctx, settings)
 
+	hostEnv, _ := host.Env(ctx)
+	hostInfo, _ := host.Info(ctx)
+
 	spillDir := ""
-	if tmpDir, tmpErr := storage.ProjectTmpDir(root); tmpErr == nil {
+	if (wsIdent.IsRemote() || hostInfo.IsRemote) && strings.TrimSpace(hostInfo.Home) != "" {
+		if slug, sErr := storage.ProjectSlug(workspaceKey); sErr == nil {
+			spillDir = path.Join(strings.TrimSpace(hostInfo.Home), ".sagittarius", "tmp", slug, "spill")
+		}
+	} else if tmpDir, tmpErr := storage.ProjectTmpDir(workspaceKey); tmpErr == nil {
 		spillDir = filepath.Join(tmpDir, "spill")
 	}
-
-	host := opts.Host
-	if host == nil {
-		host = tools.LocalHost{}
-	}
-	hostEnv, _ := host.Env(ctx)
 
 	skillsEnabled := config.SkillsEnabled(settings, nil)
 	runtime, err := agent.NewRuntime(ctx, agent.RuntimeConfig{
@@ -313,7 +374,7 @@ func OpenSession(ctx context.Context, opts Options) (*Session, error) {
 	var initialScratchpad string
 
 	if opts.Resume != "" {
-		chatsDir, cdErr := session.ChatsDir(root)
+		chatsDir, cdErr := session.ChatsDir(workspaceKey)
 		if cdErr != nil {
 			cleanupPartial()
 			return nil, fmt.Errorf("resume session: %w", cdErr)
@@ -339,7 +400,7 @@ func OpenSession(ctx context.Context, opts Options) (*Session, error) {
 		if effectiveSettings != nil {
 			effectivePreset = config.EffectiveSystemPromptID(effectiveSettings, effectiveSettings.ActiveProvider(), model)
 		}
-		mgr, mgrErr := session.NewManagerForResumeWithConfig(root, sessID, result, session.RecorderConfig{
+		mgr, mgrErr := session.NewManagerForResumeWithConfig(workspaceKey, sessID, result, session.RecorderConfig{
 			AgentVersion:  version.String(),
 			PersonaPreset: effectivePreset,
 		})
@@ -349,8 +410,8 @@ func OpenSession(ctx context.Context, opts Options) (*Session, error) {
 			sessRecorder = mgr.Recorder()
 		}
 	} else {
-		hash := session.ProjectHash(root)
-		chatsDir, cdErr := session.ChatsDir(root)
+		hash := session.ProjectHash(workspaceKey)
+		chatsDir, cdErr := session.ChatsDir(workspaceKey)
 		if cdErr != nil {
 			slog.Warn("session recording disabled: cannot resolve chats dir", "err", cdErr)
 		} else {
@@ -365,7 +426,7 @@ func OpenSession(ctx context.Context, opts Options) (*Session, error) {
 		}
 	}
 
-	boundary, snapMgr := ResolveBoundaryAndSnapshotsWithHost(settings, root, sessID, host)
+	boundary, snapMgr := ResolveBoundaryAndSnapshotsWithWorkspace(settings, root, workspaceKey, sessID, host)
 
 	if opts.ReadOnly != nil && *opts.ReadOnly {
 		ro := true
@@ -381,7 +442,7 @@ func OpenSession(ctx context.Context, opts Options) (*Session, error) {
 	}
 
 	var livenessDir string
-	if tmpDir, tmpErr := storage.ProjectTmpDir(root); tmpErr == nil {
+	if tmpDir, tmpErr := storage.ProjectTmpDir(workspaceKey); tmpErr == nil {
 		livenessDir = tmpDir
 		livenessRelease = session.Acquire(tmpDir, session.LivenessInfo{SessionID: sessID})
 	}
@@ -396,7 +457,22 @@ func OpenSession(ctx context.Context, opts Options) (*Session, error) {
 
 	globalHome, _ := storage.EnsureGlobalHome()
 	plansDir := filepath.Join(root, "docs", "plans")
-	hooksReg := hooks.NewRegistryWithEnv(globalHome, root, plansDir, hostEnv)
+	if wsIdent.IsRemote() {
+		plansDir = path.Join(root, "docs", "plans")
+	}
+	var clientEnv []string
+	if !isLocalDefaultHost {
+		clientEnv = os.Environ()
+	}
+	hooksReg := hooks.NewRegistryWithOptions(hooks.RegistryOptions{
+		GlobalHome:   globalHome,
+		ProjectRoot:  root,
+		WorkspaceKey: workspaceKey,
+		PlansDir:     plansDir,
+		Env:          hostEnv,
+		ClientEnv:    clientEnv,
+		HostExec:     agent.NewHostHookExec(host),
+	})
 	var globalHooks, projectHooks *config.HooksConfig
 	if docs.Global != nil {
 		globalHooks = docs.Global.GetHooks()
@@ -493,6 +569,7 @@ func OpenSession(ctx context.Context, opts Options) (*Session, error) {
 		SessionID:      sessID,
 		BaseProviderID: baseProviderID,
 		Root:           runner.WorkDir(),
+		Workspace:      storage.Workspace{HostID: wsIdent.HostID, Root: runner.WorkDir()},
 		Warmup:         warmupFn,
 		docsRelease:    docsRelease,
 		onClose:        opts.OnClose,
@@ -581,6 +658,13 @@ func ResolveBoundaryAndSnapshots(merged *config.Settings, projectRoot, sessID st
 // ResolveBoundaryAndSnapshotsWithHost is ResolveBoundaryAndSnapshots backed by
 // host for workspace file operations.
 func ResolveBoundaryAndSnapshotsWithHost(merged *config.Settings, projectRoot, sessID string, host tools.Host) (bool, *snapshot.Manager) {
+	return ResolveBoundaryAndSnapshotsWithWorkspace(merged, projectRoot, "", sessID, host)
+}
+
+// ResolveBoundaryAndSnapshotsWithWorkspace resolves boundary enforcement and
+// initializes snapshot tracking using workspaceKey for client-side storage when
+// non-empty and host for workspace file reads/restores.
+func ResolveBoundaryAndSnapshotsWithWorkspace(merged *config.Settings, projectRoot, workspaceKey, sessID string, host tools.Host) (bool, *snapshot.Manager) {
 	boundary := config.ProjectBoundaryEnforced(merged, nil)
 	if projectRoot == "" || !config.SnapshotsEnabled(merged, nil) {
 		return boundary, nil
@@ -588,6 +672,7 @@ func ResolveBoundaryAndSnapshotsWithHost(merged *config.Settings, projectRoot, s
 	mgr, err := snapshot.NewManager(projectRoot, sessID, snapshot.Options{
 		MaxFileBytes: config.SnapshotMaxFileBytes(merged, nil),
 		FileSystem:   host,
+		WorkspaceKey: workspaceKey,
 	})
 	if err != nil {
 		slog.Warn("file snapshots disabled", "error", err)

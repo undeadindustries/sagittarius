@@ -910,7 +910,7 @@ func (h *appHooks) AddMemory(ctx context.Context, text string, scope config.Sett
 	if h.app == nil || h.app.runner == nil {
 		return "", fmt.Errorf("runner not available")
 	}
-	result, err := AddMemory(scope, h.app.runner.WorkDir(), text, memoryMaxRunes(h.app.runner))
+	result, err := AddMemoryWithHost(scope, h.app.runner.WorkDir(), text, memoryMaxRunes(h.app.runner), h.app.runner.Host())
 	if err != nil {
 		return "", err
 	}
@@ -928,7 +928,7 @@ func (h *appHooks) ListMemories() ([]slash.MemoryEntry, []slash.MemoryUsage, err
 	if h.app == nil || h.app.runner == nil {
 		return nil, nil, fmt.Errorf("runner not available")
 	}
-	entries, stats, err := ListMemories(h.app.runner.WorkDir(), memoryMaxRunes(h.app.runner))
+	entries, stats, err := ListMemoriesWithHost(h.app.runner.WorkDir(), memoryMaxRunes(h.app.runner), h.app.runner.Host())
 	if err != nil {
 		return nil, nil, err
 	}
@@ -949,7 +949,7 @@ func (h *appHooks) RemoveMemory(ctx context.Context, index int) (string, error) 
 	if h.app == nil || h.app.runner == nil {
 		return "", fmt.Errorf("runner not available")
 	}
-	removed, err := RemoveMemory(h.app.runner.WorkDir(), index)
+	removed, err := RemoveMemoryWithHost(h.app.runner.WorkDir(), index, h.app.runner.Host())
 	if err != nil {
 		return "", err
 	}
@@ -2577,10 +2577,27 @@ func (h *appHooks) ToolkitReport() string {
 		webReady = false
 	}
 
+	goos := runtime.GOOS
+	var lookPathFn func(string) (string, error)
+	if h.app.runner != nil {
+		host := h.app.runner.Host()
+		if !isDefaultLocalHost(host) {
+			scanCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			if info, err := host.Info(scanCtx); err == nil && strings.TrimSpace(info.OS) != "" {
+				goos = strings.TrimSpace(info.OS)
+			}
+			hostEnv, _ := host.Env(scanCtx)
+			lookPathFn = func(cmd string) (string, error) {
+				return host.LookPath(hostEnv, cmd)
+			}
+		}
+	}
 	cfg := toolkit.ScanConfig{
 		Settings: effective,
 		WebReady: webReady,
-		GOOS:     runtime.GOOS,
+		GOOS:     goos,
+		LookPath: lookPathFn,
 	}
 	rep := toolkit.Scan(cfg)
 	return rep.RenderPlain()
@@ -2990,9 +3007,14 @@ func (r *Runner) Registry() *tools.Registry {
 // prompt file, then recomposes the system prompt (personality or custom prompt
 // + memory + mode suffix).
 func (r *Runner) ReloadSystemInstruction() error {
-	memory, err := DiscoverSystemInstruction(r.workDir)
+	memory, err := DiscoverSystemInstructionWithHost(r.workDir, r.hostOrLocal())
 	if err != nil {
 		return err
+	}
+	if files, fErr := DiscoverMemoryFilesWithHost(r.workDir, r.hostOrLocal()); fErr == nil {
+		r.modelMu.Lock()
+		r.loadedMemoryFiles = files
+		r.modelMu.Unlock()
 	}
 	r.prefixDet.noteExpectedBreak("memory-reload")
 	r.modelMu.Lock()
