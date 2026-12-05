@@ -317,7 +317,39 @@ type RemoteTestResult struct {
 	ClientVersion    string `json:"clientVersion,omitempty"`
 	NeedsProvision   bool   `json:"needsProvision,omitempty"`
 	ProvisionSource  string `json:"provisionSource,omitempty"`
-	Error            string `json:"error,omitempty"`
+	// RemoteSHA256 is the hex SHA-256 of the remote binary, when the host has
+	// sha256sum or shasum. It detects rebuilt dev binaries whose version string
+	// did not change.
+	RemoteSHA256 string `json:"remoteSha256,omitempty"`
+	// BinaryStatus is one of the RemoteBinary* constants; empty when the probe
+	// failed.
+	BinaryStatus string `json:"binaryStatus,omitempty"`
+	// Installable reports whether remote/provision can install a binary that
+	// matches this client (release download or a local build to upload).
+	Installable bool   `json:"installable,omitempty"`
+	Error       string `json:"error,omitempty"`
+}
+
+// Remote binary status values reported in RemoteTestResult.BinaryStatus and
+// RemoteSkewData.Reason.
+const (
+	RemoteBinaryMissing  = "missing"
+	RemoteBinaryOutdated = "outdated"
+	RemoteBinaryCurrent  = "current"
+)
+
+// RemoteSkewData is the Data payload of ErrCodeHostVersionSkew. Clients use it
+// to offer Install (when Installable) or, for outdated binaries, to continue
+// with the installed version via remote/acceptSkew.
+type RemoteSkewData struct {
+	HostID          string `json:"hostId"`
+	Reason          string `json:"reason"`
+	RemoteVersion   string `json:"remoteVersion,omitempty"`
+	ClientVersion   string `json:"clientVersion,omitempty"`
+	OS              string `json:"os,omitempty"`
+	Arch            string `json:"arch,omitempty"`
+	ProvisionSource string `json:"provisionSource,omitempty"`
+	Installable     bool   `json:"installable"`
 }
 
 // RemoteProvisionParams installs or updates the remote sagittarius binary after

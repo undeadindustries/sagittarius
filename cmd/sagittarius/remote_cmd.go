@@ -51,7 +51,7 @@ func runRemoteCommand(args []string) int {
 func printRemoteUsage() {
 	fmt.Fprintln(os.Stderr, `Usage:
   sagittarius remote list [--json]
-  sagittarius remote add <id> <ssh-dest> [--port N] [--label NAME] [--default-root /abs/path] [--proxy-path PATH] [--provisioning ask|never] [--brain-remote [--yes]]
+  sagittarius remote add <id> <ssh-dest> [--port N] [--label NAME] [--default-root /abs/path] [--proxy-path PATH] [--provisioning ask|auto|never] [--brain-remote [--yes]]
   sagittarius remote remove <id>
   sagittarius remote test <id-or-ssh> [--json]
   sagittarius remote provision <id-or-ssh> [--yes] [--proxy-binary /local/path]`)
@@ -144,7 +144,7 @@ func runRemoteAdd(args []string) int {
 	label := fs.String("label", "", "display label")
 	defaultRoot := fs.String("default-root", "", "default remote workspace path")
 	proxyPath := fs.String("proxy-path", "", "remote binary path or local:<path> override")
-	provisioning := fs.String("provisioning", "", "binary provisioning policy: ask|never")
+	provisioning := fs.String("provisioning", "", "binary provisioning policy: ask|auto|never")
 	brainRemote := fs.Bool("brain-remote", false, "enable opt-in brain-remote daemon mode for this host")
 	yes := fs.Bool("yes", false, "record explicit per-host consent when --brain-remote is set")
 	yesShort := fs.Bool("y", false, "shorthand for --yes")

@@ -1,10 +1,7 @@
 package remote
 
 import (
-	"bytes"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -52,6 +49,8 @@ type ProvisionOptions struct {
 	// UploadReaderHook optionally wraps the binary upload reader in tests (for
 	// example to simulate a mid-stream network truncation).
 	UploadReaderHook func(io.Reader) io.Reader
+	// LocalBuildResolver overrides ResolveLocalBuild for dev-build uploads.
+	LocalBuildResolver LocalBuildResolver
 }
 
 // Provision installs or updates ~/.sagittarius/bin/sagittarius on opts.Profile
@@ -65,7 +64,9 @@ type ProvisionOptions struct {
 //     back to downloading & caching on the client, verifying with
 //     selfupdate.VerifySHA256, streaming over SSH stdin, and verifying SHA-256
 //     again on the host before atomic rename.
-//  3. Dev build without a local binary override -> refused with an actionable hint.
+//  3. Dev build -> upload the matching local build (the running executable or a
+//     cross-compiled companion from `make remote-binaries`, see
+//     ResolveLocalBuild). When none exists, fail with the paths searched.
 func Provision(ctx context.Context, opts ProvisionOptions) (protocol.RemoteProvisionResult, error) {
 	if !opts.Confirm {
 		return protocol.RemoteProvisionResult{}, ErrConfirmRequired
@@ -87,6 +88,9 @@ func Provision(ctx context.Context, opts ProvisionOptions) (protocol.RemoteProvi
 		ControlDir:    opts.ControlDir,
 		SSHBinary:     opts.SSHBinary,
 		BaseEnv:       opts.BaseEnv,
+		// Provision only needs OS/arch from this probe; a no-op resolver skips
+		// hashing the local build twice.
+		LocalBuildResolver: func(string, string) (string, error) { return "", ErrLocalBuildNotFound },
 	})
 	if err != nil {
 		return protocol.RemoteProvisionResult{}, err
@@ -109,10 +113,14 @@ func Provision(ctx context.Context, opts ProvisionOptions) (protocol.RemoteProvi
 	}
 
 	if !IsReleaseTag(targetVer) {
-		return protocol.RemoteProvisionResult{}, fmt.Errorf(
-			"client version %q is a dev build with no published release archive; pass --proxy-binary <path> or set remoteHosts.<id>.proxyPath to \"local:<path>\"",
-			targetVer,
-		)
+		devBin, rErr := resolveLocalBuild(opts.LocalBuildResolver, probe.OS, probe.Arch, targetVer)
+		if rErr != nil {
+			return protocol.RemoteProvisionResult{}, fmt.Errorf(
+				"client version %q is a dev build with no published release archive and no local %s/%s build to upload: %w; run `make desktop-app` or `make remote-binaries`, pass --proxy-binary <path>, or set remoteHosts.<id>.proxyPath to \"local:<path>\"",
+				targetVer, probe.OS, probe.Arch, rErr,
+			)
+		}
+		return uploadVerifiedBinaryFile(ctx, opts, devBin, "upload-local-build")
 	}
 
 	tag := targetVer
@@ -344,18 +352,27 @@ printf 'PATH=%s\nVER=%s\n' "$HOME/.sagittarius/bin/sagittarius" "$ver"
 `
 
 func uploadVerifiedBinaryFile(ctx context.Context, opts ProvisionOptions, localBinPath, method string) (protocol.RemoteProvisionResult, error) {
-	data, err := os.ReadFile(localBinPath)
+	st, err := os.Stat(localBinPath)
 	if err != nil {
 		return protocol.RemoteProvisionResult{}, fmt.Errorf("read local binary %q: %w", localBinPath, err)
 	}
-	if len(data) == 0 {
-		return protocol.RemoteProvisionResult{}, fmt.Errorf("local binary %q is empty", localBinPath)
+	if !st.Mode().IsRegular() || st.Size() == 0 {
+		return protocol.RemoteProvisionResult{}, fmt.Errorf("local binary %q is empty or not a regular file", localBinPath)
 	}
-	sum := sha256.Sum256(data)
-	expectedHex := hex.EncodeToString(sum[:])
+	expectedHex, err := FileSHA256(localBinPath)
+	if err != nil {
+		return protocol.RemoteProvisionResult{}, fmt.Errorf("read local binary %q: %w", localBinPath, err)
+	}
 	if !hexSHA256Re.MatchString(expectedHex) {
 		return protocol.RemoteProvisionResult{}, fmt.Errorf("invalid sha256 digest %q", expectedHex)
 	}
+	// Stream from disk rather than buffering ~70 MB in the daemon. If the file
+	// changes after hashing, the host-side SHA-256 check rejects the upload.
+	f, err := os.Open(localBinPath)
+	if err != nil {
+		return protocol.RemoteProvisionResult{}, fmt.Errorf("open local binary %q: %w", localBinPath, err)
+	}
+	defer func() { _ = f.Close() }() // read-only handle; close error carries no data loss
 
 	qScript, err := ShellQuote(fixedUploadInstallScript)
 	if err != nil {
@@ -366,7 +383,7 @@ func uploadVerifiedBinaryFile(ctx context.Context, opts ProvisionOptions, localB
 		return protocol.RemoteProvisionResult{}, err
 	}
 
-	var r io.Reader = bytes.NewReader(data)
+	var r io.Reader = f
 	if opts.UploadReaderHook != nil {
 		r = opts.UploadReaderHook(r)
 	}
@@ -434,4 +451,24 @@ func downloadURLToFile(ctx context.Context, cli *http.Client, url, dst string) e
 		return err
 	}
 	return f.Close()
+}
+
+// resolveLocalBuild runs the injected resolver or ResolveLocalBuild and folds
+// the searched paths into the error so users know where to put a binary.
+func resolveLocalBuild(resolver LocalBuildResolver, goos, goarch, clientVersion string) (string, error) {
+	if resolver != nil {
+		p, err := resolver(goos, goarch)
+		if err != nil {
+			return "", fmt.Errorf("local build resolver: %w", err)
+		}
+		return p, nil
+	}
+	p, searched, err := ResolveLocalBuild(goos, goarch, clientVersion)
+	if err != nil {
+		if len(searched) > 0 {
+			return "", fmt.Errorf("%w (searched %s)", err, strings.Join(searched, ", "))
+		}
+		return "", err
+	}
+	return p, nil
 }

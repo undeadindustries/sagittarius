@@ -35,7 +35,7 @@ LDFLAGS := -ldflags "-X $(MODULE)/internal/version.Version=$(VERSION) \
 BUILD_TAGS := grammar_set_core
 VERSION_STAMP := $(BIN_DIR)/.version-stamp
 
-.PHONY: build test vet lint race clean tools vulncheck e2e e2e-mock e2e-ssh e2e-desktop prompt-eval release-snapshot atif-smoke atif-harbor-validate harbor-binary bench-smoke desktop-frontend desktop-build desktop-test desktop-app desktop-linux-dist FORCE
+.PHONY: build test vet lint race clean tools vulncheck e2e e2e-mock e2e-ssh e2e-desktop prompt-eval release-snapshot atif-smoke atif-harbor-validate harbor-binary bench-smoke desktop-frontend desktop-build desktop-test desktop-app desktop-linux-dist remote-binaries FORCE
 
 build: $(BINARY)
 
@@ -50,6 +50,22 @@ $(VERSION_STAMP): FORCE
 $(BINARY): go.mod go.sum $(GO_SOURCES) $(VERSION_STAMP)
 	@mkdir -p $(BIN_DIR)
 	CGO_ENABLED=0 $(GO) build -tags '$(BUILD_TAGS)' $(LDFLAGS) -o $(BINARY) ./cmd/sagittarius
+
+# Remote-host companions. Dev builds have no GitHub release to download, so
+# the daemon uploads a build of the same version to SSH hosts instead
+# (internal/remote ResolveLocalBuild looks in bin/remote/ and the .app
+# bundle's Contents/Resources/remote/). Same VERSION and LDFLAGS as $(BINARY)
+# so the version check accepts them; a stale companion is rejected, never
+# uploaded. darwin/arm64 hosts get the client binary itself.
+REMOTE_BIN_DIR := $(BIN_DIR)/remote
+REMOTE_PLATFORMS ?= linux-amd64 linux-arm64
+REMOTE_BINARIES := $(addprefix $(REMOTE_BIN_DIR)/sagittarius-,$(REMOTE_PLATFORMS))
+
+remote-binaries: $(REMOTE_BINARIES)
+
+$(REMOTE_BIN_DIR)/sagittarius-%: go.mod go.sum $(GO_SOURCES) $(VERSION_STAMP)
+	@mkdir -p $(REMOTE_BIN_DIR)
+	CGO_ENABLED=0 GOOS=$(word 1,$(subst -, ,$*)) GOARCH=$(word 2,$(subst -, ,$*)) $(GO) build -tags '$(BUILD_TAGS)' $(LDFLAGS) -o $@ ./cmd/sagittarius
 
 test:
 	$(GO) test -tags '$(BUILD_TAGS)' ./...
@@ -190,9 +206,13 @@ $(DESKTOP_ICNS): desktop/internal/appicon/appicon.go desktop/internal/appicon/ic
 # auto-spawn a daemon of the same build. It must never live in Contents/MacOS:
 # APFS is case-insensitive, so MacOS/sagittarius would alias the GUI's own
 # MacOS/Sagittarius executable (the AD-212 self-spawn storm).
-desktop-app: desktop-build $(BINARY) $(DESKTOP_ICNS)
+#
+# Contents/Resources/remote/ carries the remote-host companions so a dev
+# build can install itself on Linux SSH hosts (see remote-binaries).
+desktop-app: desktop-build $(BINARY) $(REMOTE_BINARIES) $(DESKTOP_ICNS)
 	@rm -rf $(DESKTOP_APP)
-	@mkdir -p $(DESKTOP_APP)/Contents/MacOS $(DESKTOP_APP)/Contents/Resources $(DESKTOP_APP)/Contents/Helpers
+	@mkdir -p $(DESKTOP_APP)/Contents/MacOS $(DESKTOP_APP)/Contents/Resources/remote $(DESKTOP_APP)/Contents/Helpers
+	@cp $(REMOTE_BINARIES) $(DESKTOP_APP)/Contents/Resources/remote/
 	@cp desktop/Info.plist $(DESKTOP_APP)/Contents/Info.plist
 	@cp $(DESKTOP_BIN) $(DESKTOP_APP)/Contents/MacOS/Sagittarius
 	@cp $(BINARY) $(DESKTOP_HELPER)

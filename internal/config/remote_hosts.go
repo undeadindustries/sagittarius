@@ -12,6 +12,10 @@ const (
 	ProvisioningAsk = "ask"
 	// ProvisioningNever disables remote binary installation for a host profile.
 	ProvisioningNever = "never"
+	// ProvisioningAuto installs or updates sagittarius on a remote host without
+	// asking whenever it is missing or does not match the client, the way
+	// editor remote servers keep themselves in sync.
+	ProvisioningAuto = "auto"
 
 	// CurrentBrainRemoteConsentVersion is bumped if the security boundary of
 	// brain-remote execution changes, requiring fresh user consent.
@@ -49,7 +53,7 @@ type RemoteHostProfile struct {
 	// ~/.sagittarius/bin/sagittarius) or points dev builds at a local
 	// cross-compiled binary when prefixed with "local:".
 	ProxyPath string `json:"proxyPath,omitempty"`
-	// Provisioning is "ask" (default) or "never".
+	// Provisioning is "ask" (default), "auto", or "never".
 	Provisioning string `json:"provisioning,omitempty"`
 	// ControlMaster controls managed OpenSSH connection multiplexing (nil = true).
 	ControlMaster *bool `json:"controlMaster,omitempty"`
@@ -60,10 +64,14 @@ type RemoteHostProfile struct {
 	Settings json.RawMessage `json:"settings,omitempty"`
 }
 
-// EffectiveProvisioning returns "never" when configured, otherwise "ask".
+// EffectiveProvisioning returns "never" or "auto" when configured, otherwise
+// "ask" (unknown values fail safe to asking).
 func (p RemoteHostProfile) EffectiveProvisioning() string {
-	if strings.EqualFold(strings.TrimSpace(p.Provisioning), ProvisioningNever) {
+	switch {
+	case strings.EqualFold(strings.TrimSpace(p.Provisioning), ProvisioningNever):
 		return ProvisioningNever
+	case strings.EqualFold(strings.TrimSpace(p.Provisioning), ProvisioningAuto):
+		return ProvisioningAuto
 	}
 	return ProvisioningAsk
 }
@@ -101,8 +109,9 @@ func (s *Settings) SetRemoteHost(id string, profile RemoteHostProfile) error {
 		return fmt.Errorf("remote host %q requires an ssh destination", id)
 	}
 	if prov := strings.TrimSpace(profile.Provisioning); prov != "" &&
-		!strings.EqualFold(prov, ProvisioningAsk) && !strings.EqualFold(prov, ProvisioningNever) {
-		return fmt.Errorf("remote host %q provisioning must be %q or %q", id, ProvisioningAsk, ProvisioningNever)
+		!strings.EqualFold(prov, ProvisioningAsk) && !strings.EqualFold(prov, ProvisioningNever) &&
+		!strings.EqualFold(prov, ProvisioningAuto) {
+		return fmt.Errorf("remote host %q provisioning must be %q, %q, or %q", id, ProvisioningAsk, ProvisioningAuto, ProvisioningNever)
 	}
 	hosts, err := s.RemoteHosts()
 	if err != nil {

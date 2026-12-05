@@ -151,3 +151,37 @@ func TestRemoteHostPrecedenceAndAD174Lockdown(t *testing.T) {
 		t.Fatalf("remote project MCP RunsOn = %q, want \"host\"", got)
 	}
 }
+
+func TestRemoteHostProvisioningPolicy(t *testing.T) {
+	t.Setenv("SAGITTARIUS_HOME", t.TempDir())
+	tests := []struct {
+		raw       string
+		want      string
+		wantValid bool
+	}{
+		{"", config.ProvisioningAsk, true},
+		{"ask", config.ProvisioningAsk, true},
+		{"AUTO", config.ProvisioningAuto, true},
+		{" never ", config.ProvisioningNever, true},
+		{"sometimes", config.ProvisioningAsk, false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.raw, func(t *testing.T) {
+			prof := config.RemoteHostProfile{SSH: "devbox", Provisioning: tc.raw}
+			if got := prof.EffectiveProvisioning(); got != tc.want {
+				t.Fatalf("EffectiveProvisioning(%q) = %q, want %q", tc.raw, got, tc.want)
+			}
+			loader, err := config.NewLoader()
+			if err != nil {
+				t.Fatalf("NewLoader: %v", err)
+			}
+			s, err := loader.Load()
+			if err != nil {
+				t.Fatalf("Load: %v", err)
+			}
+			if err := s.SetRemoteHost("devbox", prof); (err == nil) != tc.wantValid {
+				t.Fatalf("SetRemoteHost(provisioning=%q) err = %v, wantValid %v", tc.raw, err, tc.wantValid)
+			}
+		})
+	}
+}

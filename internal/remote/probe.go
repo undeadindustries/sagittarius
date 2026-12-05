@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"os"
 	"path"
 	"sort"
 	"strings"
@@ -20,10 +21,33 @@ type ProbeOptions struct {
 	ControlDir    string
 	SSHBinary     string
 	BaseEnv       []string
+	// LocalBuildResolver overrides ResolveLocalBuild when deciding whether a
+	// dev build can be uploaded and what its hash is.
+	LocalBuildResolver LocalBuildResolver
 }
 
+// Provision source values reported in RemoteTestResult.ProvisionSource.
+const (
+	provisionSourceLocalPrefix      = "local:"
+	provisionSourceLocalBuildPrefix = "local-build:"
+	provisionSourceRelease          = "github-release"
+	provisionSourceRemotePath       = "remote-path"
+	provisionSourceLocalRequired    = "local-binary-required"
+)
+
+// probeHashScript prints SHA=<hex> for $cand using whichever hasher exists.
+// An empty value (no hasher) makes callers fall back to version comparison.
+const probeHashScript = "  sha=$( (sha256sum \"$cand\" 2>/dev/null || shasum -a 256 \"$cand\" 2>/dev/null) | awk '{print $1}' || true)\n" +
+	"  printf 'SHA=%s\\n' \"$sha\"\n"
+
 // ProbeHost checks SSH reachability, remote OS/arch, $HOME, and any installed
-// sagittarius binary on opts.Profile.
+// sagittarius binary on opts.Profile, and classifies that binary as missing,
+// outdated, or current relative to the client.
+//
+// When a local upload source exists (`proxyPath: "local:..."` or, for dev
+// builds, ResolveLocalBuild), "outdated" means the SHA-256 differs, which
+// catches rebuilds that kept the same version string. Otherwise it falls back
+// to comparing version strings.
 func ProbeHost(ctx context.Context, opts ProbeOptions) (protocol.RemoteTestResult, error) {
 	prof := opts.Profile
 	if err := ValidateSSHDestination(prof.SSH); err != nil {
@@ -54,6 +78,7 @@ func ProbeHost(ctx context.Context, opts ProbeOptions) (protocol.RemoteTestResul
 		script.WriteString("  printf 'BIN=%s\\n' \"$cand\"\n")
 		script.WriteString("  ver=$(\"$cand\" version --json 2>/dev/null || \"$cand\" --version 2>/dev/null || true)\n")
 		script.WriteString("  printf 'VER=%s\\n' \"$ver\"\n")
+		script.WriteString(probeHashScript)
 		script.WriteString("fi\n")
 	} else {
 		script.WriteString("cand=\"${HOME:-}/.sagittarius/bin/sagittarius\"\n")
@@ -62,6 +87,7 @@ func ProbeHost(ctx context.Context, opts ProbeOptions) (protocol.RemoteTestResul
 		script.WriteString("  printf 'BIN=%s\\n' \"$cand\"\n")
 		script.WriteString("  ver=$(\"$cand\" version --json 2>/dev/null || \"$cand\" --version 2>/dev/null || true)\n")
 		script.WriteString("  printf 'VER=%s\\n' \"$ver\"\n")
+		script.WriteString(probeHashScript)
 		script.WriteString("fi\n")
 	}
 
@@ -115,24 +141,92 @@ func ProbeHost(ctx context.Context, opts ProbeOptions) (protocol.RemoteTestResul
 			res.RemoteBinaryPath = strings.TrimPrefix(line, "BIN=")
 		case strings.HasPrefix(line, "VER="):
 			res.RemoteVersion = parseVersionOutput(strings.TrimPrefix(line, "VER="))
+		case strings.HasPrefix(line, "SHA="):
+			if sum := strings.ToLower(strings.TrimPrefix(line, "SHA=")); hexSHA256Re.MatchString(sum) {
+				res.RemoteSHA256 = sum
+			}
 		}
 	}
 
-	switch {
-	case localUploadSource != "":
-		res.ProvisionSource = "local:" + localUploadSource
-	case IsReleaseTag(res.ClientVersion):
-		res.ProvisionSource = "github-release"
-	default:
-		res.ProvisionSource = "local-binary-required"
-	}
-
-	if res.RemoteBinaryPath == "" {
-		res.NeedsProvision = true
-	} else if res.ClientVersion != "" && res.ClientVersion != "dev" && res.RemoteVersion != "" && res.RemoteVersion != res.ClientVersion {
-		res.NeedsProvision = true
-	}
+	localSource := classifyProvisionSource(&res, opts, provisionInputs{localUpload: localUploadSource, remoteOverride: remoteOverride})
+	classifyBinaryStatus(&res, localSource)
 	return res, nil
+}
+
+// provisionInputs carries the parsed proxyPath override for classification.
+type provisionInputs struct {
+	localUpload    string
+	remoteOverride string
+}
+
+// classifyProvisionSource fills ProvisionSource and Installable and returns the
+// local file that would be uploaded ("" for release downloads or none).
+func classifyProvisionSource(res *protocol.RemoteTestResult, opts ProbeOptions, in provisionInputs) string {
+	switch {
+	case in.localUpload != "":
+		res.ProvisionSource = provisionSourceLocalPrefix + in.localUpload
+		if st, err := os.Stat(in.localUpload); err == nil && st.Mode().IsRegular() {
+			res.Installable = true
+			return in.localUpload
+		}
+		return ""
+	case in.remoteOverride != "":
+		// A user-managed remote path: provisioning installs to
+		// ~/.sagittarius/bin, which this profile would never execute.
+		res.ProvisionSource = provisionSourceRemotePath
+		return ""
+	case IsReleaseTag(res.ClientVersion):
+		res.ProvisionSource = provisionSourceRelease
+		res.Installable = true
+		return ""
+	}
+	if !supportedRemotePlatform(res.OS, res.Arch) {
+		res.ProvisionSource = provisionSourceLocalRequired
+		return ""
+	}
+	local, err := resolveLocalBuild(opts.LocalBuildResolver, res.OS, res.Arch, res.ClientVersion)
+	if err != nil || local == "" {
+		res.ProvisionSource = provisionSourceLocalRequired
+		return ""
+	}
+	res.ProvisionSource = provisionSourceLocalBuildPrefix + local
+	res.Installable = true
+	return local
+}
+
+// classifyBinaryStatus sets BinaryStatus and NeedsProvision. Hash comparison
+// wins when both sides are known; a "dev" client without a local source cannot
+// judge staleness, so only a missing binary needs provisioning.
+func classifyBinaryStatus(res *protocol.RemoteTestResult, localSource string) {
+	switch {
+	case res.RemoteBinaryPath == "":
+		res.BinaryStatus = protocol.RemoteBinaryMissing
+	case localSource != "" && res.RemoteSHA256 != "":
+		localSum, err := FileSHA256(localSource)
+		if err == nil && localSum != res.RemoteSHA256 {
+			res.BinaryStatus = protocol.RemoteBinaryOutdated
+		} else if err != nil && versionDiffers(res) {
+			res.BinaryStatus = protocol.RemoteBinaryOutdated
+		} else {
+			res.BinaryStatus = protocol.RemoteBinaryCurrent
+		}
+	case versionDiffers(res):
+		res.BinaryStatus = protocol.RemoteBinaryOutdated
+	default:
+		res.BinaryStatus = protocol.RemoteBinaryCurrent
+	}
+	res.NeedsProvision = res.BinaryStatus != protocol.RemoteBinaryCurrent
+}
+
+// versionDiffers compares stamped version strings, ignoring unstamped clients.
+func versionDiffers(res *protocol.RemoteTestResult) bool {
+	return res.ClientVersion != "" && res.ClientVersion != devVersion &&
+		res.RemoteVersion != "" && res.RemoteVersion != res.ClientVersion
+}
+
+// supportedRemotePlatform reports whether Provision can target goos/goarch.
+func supportedRemotePlatform(goos, goarch string) bool {
+	return (goos == "linux" || goos == "darwin") && (goarch == "amd64" || goarch == "arm64")
 }
 
 func validateRemoteAbsPath(raw string) (string, error) {

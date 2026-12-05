@@ -2788,10 +2788,48 @@
       ],
       "type": "object"
     },
+    "RemoteSkewData": {
+      "additionalProperties": false,
+      "properties": {
+        "arch": {
+          "type": "string"
+        },
+        "clientVersion": {
+          "type": "string"
+        },
+        "hostId": {
+          "type": "string"
+        },
+        "installable": {
+          "type": "boolean"
+        },
+        "os": {
+          "type": "string"
+        },
+        "provisionSource": {
+          "type": "string"
+        },
+        "reason": {
+          "type": "string"
+        },
+        "remoteVersion": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "hostId",
+        "installable",
+        "reason"
+      ],
+      "type": "object"
+    },
     "RemoteTestResult": {
       "additionalProperties": false,
       "properties": {
         "arch": {
+          "type": "string"
+        },
+        "binaryStatus": {
           "type": "string"
         },
         "clientVersion": {
@@ -2802,6 +2840,9 @@
         },
         "home": {
           "type": "string"
+        },
+        "installable": {
+          "type": "boolean"
         },
         "needsProvision": {
           "type": "boolean"
@@ -2816,6 +2857,9 @@
           "type": "string"
         },
         "remoteBinaryPath": {
+          "type": "string"
+        },
+        "remoteSha256": {
           "type": "string"
         },
         "remoteVersion": {

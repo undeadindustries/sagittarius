@@ -97,6 +97,9 @@ const (
 	MethodRemoteTest      = "remote/test"
 	MethodRemoteProvision = "remote/provision"
 	MethodRemoteBrowse    = "remote/browse"
+	// MethodRemoteAcceptSkew records, for the daemon's lifetime, that the user
+	// chose to keep an outdated remote binary for host id instead of updating.
+	MethodRemoteAcceptSkew = "remote/acceptSkew"
 )
 
 // ToolHost RPC methods (used by Phase 4 remote SSH `sagittarius proxy`).

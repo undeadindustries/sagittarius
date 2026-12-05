@@ -130,6 +130,7 @@ func GenerateSchema() ([]byte, error) {
 		RemoteTestResult{},
 		RemoteProvisionParams{},
 		RemoteProvisionResult{},
+		RemoteSkewData{},
 		RemoteBrowseParams{},
 		RemoteBrowseResult{},
 		Event{},
