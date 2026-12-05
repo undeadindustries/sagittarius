@@ -500,6 +500,10 @@ func newModel(opts ui.Options, app ui.App, term *Terminal) *model {
 	// Seed initial scrollback (e.g. from --resume) so the user can see the
 	// prior conversation immediately, not just have it silently in context.
 	for _, entry := range opts.InitialScrollback {
+		if entry.Plan != nil && entry.Role != ui.ScrollbackUser {
+			m.addPlanCardBlock(entry.Plan)
+			continue
+		}
 		m.addBlock(scrollbackRoleToRole(entry.Role), entry.Text)
 	}
 	if len(opts.InitialScrollback) > 0 {
@@ -2560,7 +2564,11 @@ func (m *model) handleStreamGen(gen uint64, ev ui.StreamEvent) (tea.Model, tea.C
 	case ui.StreamClearScrollback:
 		m.clearScrollbackBlocks()
 	case ui.StreamScrollback:
-		m.addBlock(scrollbackRoleToRole(ev.ScrollbackRole), ev.Text)
+		if ev.Plan != nil && ev.ScrollbackRole != ui.ScrollbackUser {
+			m.addPlanCardBlock(ev.Plan)
+		} else {
+			m.addBlock(scrollbackRoleToRole(ev.ScrollbackRole), ev.Text)
+		}
 	case ui.StreamCopyToClipboard:
 		cmd := m.copyToClipboard(ev.Text)
 		if m.stream != nil {
@@ -2636,9 +2644,27 @@ func (m *model) handleStreamGen(gen uint64, ev ui.StreamEvent) (tea.Model, tea.C
 		m.syncViewportContent()
 	case ui.StreamPromptResolved:
 		m.dismissResolvedPrompt(ev)
+	case ui.StreamPlanReady:
+		if ev.Plan != nil {
+			cardCopy := *ev.Plan
+			c := m.toolCardFor(ev)
+			if c == nil {
+				m.startToolCard(ev)
+				c = m.toolCardFor(ev)
+			}
+			if c != nil {
+				c.planCard = &cardCopy
+				c.displayName = "Plan"
+				c.summary = cardCopy.Path
+				c.phase = toolSuccess
+			}
+			m.syncViewportContent()
+		}
 	case ui.StreamToolResult:
 		if c := m.toolCardFor(ev); c != nil {
-			c.body = ev.Text
+			if c.planCard == nil || ev.IsError {
+				c.body = ev.Text
+			}
 			c.exitCode = ev.ExitCode
 			if ev.IsError {
 				c.phase = toolError
@@ -3403,6 +3429,11 @@ func (m *model) renderBlockLines(blk scrollBlock, width int) []scrollLine {
 	}
 	if blk.role == roleTaskGroup && blk.taskGroup != nil {
 		return framedScrollLines(m.renderTaskGroup(blk.taskGroup, width))
+	}
+	if blk.role == roleUser {
+		if chip, isProceed, ok := formatPlanResponseChip(blk.text); ok {
+			return m.renderPlanChipLines(chip, isProceed, width)
+		}
 	}
 
 	glyph, prefix, body := m.roleStyle(blk.role)

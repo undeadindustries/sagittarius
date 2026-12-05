@@ -16,6 +16,7 @@ import (
 	tuiclient "github.com/undeadindustries/sagittarius/internal/client"
 	"github.com/undeadindustries/sagittarius/internal/config"
 	"github.com/undeadindustries/sagittarius/internal/modes"
+	"github.com/undeadindustries/sagittarius/internal/planflow"
 	"github.com/undeadindustries/sagittarius/internal/remote"
 	"github.com/undeadindustries/sagittarius/internal/session"
 	"github.com/undeadindustries/sagittarius/internal/storage"
@@ -450,9 +451,20 @@ func runAttachedTUIWithHandle(ctx context.Context, cli *client.Client, handle *p
 	}
 	scrollback := make([]ui.ScrollbackEntry, 0, len(snap.Transcript))
 	for _, entry := range snap.Transcript {
+		if entry.Role == "plan" && entry.Plan != nil {
+			card := planflow.Card{
+				Path:    entry.Plan.Path,
+				Title:   entry.Plan.Title,
+				Summary: entry.Plan.Summary,
+			}
+			scrollback = append(scrollback, ui.ScrollbackEntry{Role: ui.ScrollbackInfo, Text: entry.Text, Plan: &card})
+			continue
+		}
 		role := ui.ScrollbackUser
 		if entry.Role == "assistant" {
 			role = ui.ScrollbackAssistant
+		} else if entry.Role == "info" {
+			role = ui.ScrollbackInfo
 		}
 		scrollback = append(scrollback, ui.ScrollbackEntry{Role: role, Text: entry.Text})
 	}

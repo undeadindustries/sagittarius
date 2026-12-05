@@ -109,6 +109,7 @@ const (
 type ScrollbackEntry struct {
 	Role ScrollbackRole
 	Text string
+	Plan *planflow.Card
 }
 
 // DialogKind identifies an interactive TUI dialog requested by the agent layer.

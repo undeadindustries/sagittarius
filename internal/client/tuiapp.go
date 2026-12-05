@@ -10,6 +10,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/undeadindustries/sagittarius/internal/planflow"
 	"github.com/undeadindustries/sagittarius/internal/slash"
 	"github.com/undeadindustries/sagittarius/internal/ui"
 	pkgclient "github.com/undeadindustries/sagittarius/pkg/client"
@@ -543,9 +544,25 @@ func (a *AttachedApp) resync() {
 	if tUI != nil {
 		_ = tUI.RenderStream(ui.StreamEvent{Type: ui.StreamClearScrollback})
 		for _, entry := range snap.Transcript {
+			if entry.Role == "plan" && entry.Plan != nil {
+				card := planflow.Card{
+					Path:    entry.Plan.Path,
+					Title:   entry.Plan.Title,
+					Summary: entry.Plan.Summary,
+				}
+				_ = tUI.RenderStream(ui.StreamEvent{
+					Type:           ui.StreamScrollback,
+					ScrollbackRole: ui.ScrollbackInfo,
+					Text:           entry.Text,
+					Plan:           &card,
+				})
+				continue
+			}
 			role := ui.ScrollbackUser
 			if entry.Role == "assistant" {
 				role = ui.ScrollbackAssistant
+			} else if entry.Role == "info" {
+				role = ui.ScrollbackInfo
 			}
 			_ = tUI.RenderStream(ui.StreamEvent{
 				Type:           ui.StreamScrollback,
@@ -607,6 +624,21 @@ func (a *AttachedApp) toStreamEvent(ev protocol.Event) (ui.StreamEvent, bool) {
 		return ui.StreamEvent{Type: ui.StreamThinkingBudget, Text: ev.Text}, true
 	case protocol.EventScrollbackReset:
 		return ui.StreamEvent{Type: ui.StreamClearScrollback}, true
+	case protocol.EventPlanReady:
+		if ev.Plan == nil {
+			return ui.StreamEvent{}, false
+		}
+		card := planflow.Card{
+			Path:    ev.Plan.Path,
+			Title:   ev.Plan.Title,
+			Summary: ev.Plan.Summary,
+		}
+		return ui.StreamEvent{
+			Type:       ui.StreamPlanReady,
+			ToolName:   ev.ToolName,
+			ToolCallID: ev.ToolCallID,
+			Plan:       &card,
+		}, true
 	case protocol.EventScrollback:
 		role := ui.ScrollbackUser
 		switch ev.ScrollbackRole {

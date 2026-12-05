@@ -7,6 +7,7 @@ import (
 	"github.com/charmbracelet/lipgloss"
 
 	"github.com/undeadindustries/sagittarius/internal/diff"
+	"github.com/undeadindustries/sagittarius/internal/planflow"
 	"github.com/undeadindustries/sagittarius/internal/ui"
 )
 
@@ -53,6 +54,10 @@ type toolCard struct {
 	askQuestion    string
 	askOptions     []ui.AskOption
 	askRecommended int
+
+	// planCard is set for present_plan invocations once StreamPlanReady lands,
+	// switching the card body to the bordered plan presentation view.
+	planCard *planflow.Card
 }
 
 // toolCardMaxBodyLines caps the live-output / result body height inside a card
@@ -118,6 +123,8 @@ func toolDisplayName(name string) string {
 		return "Web fetch"
 	case wireAskUser:
 		return "Question"
+	case wirePresentPlan:
+		return "Plan"
 	case wireContinueAgent:
 		return "Continue"
 	case wireTask:
@@ -152,7 +159,10 @@ func isSubagentTool(name string) bool {
 
 // wireAskUser is grill mode's structured-question tool (tools.AskUserToolName,
 // duplicated here per the package's existing wire-name decoupling convention).
-const wireAskUser = "ask_user"
+const (
+	wireAskUser     = "ask_user"
+	wirePresentPlan = "present_plan"
+)
 
 // parseMCPToolName splits a qualified MCP wire name (mcp_{server}_{tool}) into
 // its server and tool segments. The first underscore after the prefix separates
@@ -275,6 +285,9 @@ func (m *model) toolStatusGlyph(c *toolCard) string {
 // toolCardBody returns the inner body lines (already wrapped/truncated to inner
 // width) for the card's current phase.
 func (m *model) toolCardBody(c *toolCard, inner int) []string {
+	if c.planCard != nil && c.phase != toolError {
+		return m.renderPlanCardBody(c, inner)
+	}
 	switch c.phase {
 	case toolConfirming:
 		return m.toolConfirmBody(c, inner)

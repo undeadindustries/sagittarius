@@ -1498,6 +1498,21 @@ func historyToScrollback(history []provider.Message) []ui.ScrollbackEntry {
 	if len(history) == 0 {
 		return nil
 	}
+	byID := make(map[string]map[string]any)
+	var byOrder []map[string]any
+	for _, msg := range history {
+		for _, p := range msg.Parts {
+			if p.FunctionResponse != nil && p.FunctionResponse.Name == tools.PresentPlanToolName {
+				if p.FunctionResponse.CallID != "" {
+					byID[p.FunctionResponse.CallID] = p.FunctionResponse.Response
+				} else {
+					byOrder = append(byOrder, p.FunctionResponse.Response)
+				}
+			}
+		}
+	}
+	orderIdx := 0
+
 	entries := make([]ui.ScrollbackEntry, 0, len(history))
 	for _, msg := range history {
 		var text string
@@ -1509,14 +1524,35 @@ func historyToScrollback(history []provider.Message) []ui.ScrollbackEntry {
 				text += p.Text
 			}
 		}
-		if strings.TrimSpace(text) == "" {
-			continue
+		if strings.TrimSpace(text) != "" {
+			role := ui.ScrollbackUser
+			if msg.Role == provider.RoleModel {
+				role = ui.ScrollbackAssistant
+			}
+			entries = append(entries, ui.ScrollbackEntry{Role: role, Text: text})
 		}
-		role := ui.ScrollbackUser
 		if msg.Role == provider.RoleModel {
-			role = ui.ScrollbackAssistant
+			for _, p := range msg.Parts {
+				if p.FunctionCall == nil || p.FunctionCall.Name != tools.PresentPlanToolName {
+					continue
+				}
+				var resp map[string]any
+				if p.FunctionCall.ID != "" {
+					resp = byID[p.FunctionCall.ID]
+				} else if orderIdx < len(byOrder) {
+					resp = byOrder[orderIdx]
+					orderIdx++
+				}
+				if card, ok := agent.PlanCardFromCallAndResponse(p.FunctionCall, resp); ok {
+					cardCopy := card
+					entries = append(entries, ui.ScrollbackEntry{
+						Role: ui.ScrollbackInfo,
+						Text: cardCopy.Title,
+						Plan: &cardCopy,
+					})
+				}
+			}
 		}
-		entries = append(entries, ui.ScrollbackEntry{Role: role, Text: text})
 	}
 	return entries
 }
