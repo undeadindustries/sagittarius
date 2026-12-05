@@ -196,6 +196,8 @@ func TestAuthorizeMatrix(t *testing.T) {
 		{name: "prompt denied modes/set", ctx: tcpCtx(tlsca.CapPrompt), method: protocol.MethodModesSet, wantCode: protocol.ErrCodeCapabilityRequired},
 		{name: "prompt denied reasoning/cycle", ctx: tcpCtx(tlsca.CapPrompt), method: protocol.MethodReasoningCycle, wantCode: protocol.ErrCodeCapabilityRequired},
 		{name: "admin allows models/select", ctx: tcpCtx(tlsca.CapAdmin), method: protocol.MethodModelsSelect, wantCode: 0},
+		{name: "admin without approve denied admin slash on proxied brain-remote session", ctx: tcpCtx(tlsca.CapAdmin), method: protocol.MethodSessionPrompt, params: protocol.PromptParams{SessionID: "sess-remote", Content: []protocol.ContentBlock{{Type: protocol.ContentText, Text: "/hooks trust-all"}}}, wantCode: protocol.ErrCodeCapabilityRequired},
+		{name: "admin+approve allows admin slash on proxied brain-remote session", ctx: tcpCtx(tlsca.CapAdmin, tlsca.CapApprove), method: protocol.MethodSessionPrompt, params: protocol.PromptParams{SessionID: "sess-remote", Content: []protocol.ContentBlock{{Type: protocol.ContentText, Text: "/hooks trust-all"}}}, wantCode: 0},
 
 		// Finding 5: expired cert on live connection rejected immediately on next RPC.
 		{

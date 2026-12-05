@@ -237,24 +237,26 @@ func (s *Server) authorize(ctx context.Context, method string, raw json.RawMessa
 		}
 	}
 
-	need, err := s.requiredCapForCall(method, pol.cap, raw)
+	needed, err := s.requiredCapsForCall(method, pol.cap, raw)
 	if err != nil {
 		return err
 	}
-	if !p.hasCap(need) {
-		s.auditDenied(p, method, "missing capability "+string(need))
-		return &jsonrpc.RPCError{
-			Code:    protocol.ErrCodeCapabilityRequired,
-			Message: fmt.Sprintf("method %q requires capability %q (client cert %q has %v)", method, need, p.certName, tlsca.CapStrings(p.caps)),
+	for _, need := range needed {
+		if !p.hasCap(need) {
+			s.auditDenied(p, method, "missing capability "+string(need))
+			return &jsonrpc.RPCError{
+				Code:    protocol.ErrCodeCapabilityRequired,
+				Message: fmt.Sprintf("method %q requires capability %q (client cert %q has %v)", method, need, p.certName, tlsca.CapStrings(p.caps)),
+			}
 		}
 	}
-	if need == tlsca.CapApprove || need == tlsca.CapAdmin {
+	if slices.Contains(needed, tlsca.CapApprove) || slices.Contains(needed, tlsca.CapAdmin) {
 		s.logger.Info("tcp privileged rpc allowed",
 			"cert", p.certName,
 			"fingerprint", tlsca.ShortFingerprint(p.fingerprint),
 			"remote", p.remoteAddr,
 			"method", method,
-			"requiredCap", string(need),
+			"requiredCaps", tlsca.CapStrings(needed),
 		)
 	}
 	return nil
@@ -312,87 +314,92 @@ func (s *Server) auditDenied(p principal, method, reason string) {
 	)
 }
 
-func (s *Server) requiredCapForCall(method string, base tlsca.Cap, raw json.RawMessage) (tlsca.Cap, error) {
-	need := base
+func (s *Server) requiredCapsForCall(method string, base tlsca.Cap, raw json.RawMessage) ([]tlsca.Cap, error) {
+	needed := []tlsca.Cap{base}
+	require := func(c tlsca.Cap) {
+		if c != "" && !slices.Contains(needed, c) {
+			needed = append(needed, c)
+		}
+	}
 
 	switch method {
 	case protocol.MethodSessionNew:
 		var in protocol.SessionNewParams
 		if len(raw) > 0 {
 			if err := json.Unmarshal(raw, &in); err != nil {
-				return "", &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: err.Error()}
+				return nil, &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: err.Error()}
 			}
 		}
 		if in.Yolo || isElevatedApproval(in.Approval) || isRemoteWorkspaceRef(in.HostID, in.Root) {
-			need = elevateCap(need, tlsca.CapApprove)
+			require(tlsca.CapApprove)
 		}
 
 	case protocol.MethodSessionResume:
 		var in protocol.SessionResumeParams
 		if len(raw) > 0 {
 			if err := json.Unmarshal(raw, &in); err != nil {
-				return "", &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: err.Error()}
+				return nil, &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: err.Error()}
 			}
 		}
 		if in.Yolo || isElevatedApproval(in.Approval) || isRemoteWorkspaceRef(in.HostID, in.Root) {
-			need = elevateCap(need, tlsca.CapApprove)
+			require(tlsca.CapApprove)
 		}
 		if s.resumeTargetsElevatedOrRemoteSession(in) {
-			need = elevateCap(need, tlsca.CapApprove)
+			require(tlsca.CapApprove)
 		}
 
 	case protocol.MethodSessionList:
 		var in protocol.SessionListParams
 		if len(raw) > 0 {
 			if err := json.Unmarshal(raw, &in); err != nil {
-				return "", &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: err.Error()}
+				return nil, &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: err.Error()}
 			}
 		}
 		if isRemoteWorkspaceRef(in.HostID, in.Root) {
-			need = elevateCap(need, tlsca.CapApprove)
+			require(tlsca.CapApprove)
 		}
 
 	case protocol.MethodProjectOpen:
 		var in protocol.ProjectOpenParams
 		if len(raw) > 0 {
 			if err := json.Unmarshal(raw, &in); err != nil {
-				return "", &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: err.Error()}
+				return nil, &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: err.Error()}
 			}
 		}
 		if isRemoteWorkspaceRef(in.HostID, in.Root) {
-			need = elevateCap(need, tlsca.CapApprove)
+			require(tlsca.CapApprove)
 		}
 
 	case protocol.MethodSettingsGet:
 		var in protocol.SettingsGetParams
 		if len(raw) > 0 {
 			if err := json.Unmarshal(raw, &in); err != nil {
-				return "", &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: err.Error()}
+				return nil, &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: err.Error()}
 			}
 		}
 		if isRemoteWorkspaceRef(in.HostID, in.Root) {
-			need = elevateCap(need, tlsca.CapApprove)
+			require(tlsca.CapApprove)
 		}
 
 	case protocol.MethodSessionPrompt:
 		var in protocol.PromptParams
 		if len(raw) > 0 {
 			if err := json.Unmarshal(raw, &in); err != nil {
-				return "", &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: err.Error()}
+				return nil, &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: err.Error()}
 			}
 		}
 		prompt, err := decodePromptBlocks(in.Content)
 		if err != nil {
-			return "", err
+			return nil, err
 		}
 		// Prevent CapPrompt certs from executing raw host shell commands
 		// (`!cmd` / `/run cmd`) or admin slash commands (`/hooks`, `/mcp`, etc.)
 		// through session/prompt.
 		if slash.IsBangInput(prompt.Text) {
-			need = elevateCap(need, tlsca.CapAdmin)
+			require(tlsca.CapAdmin)
 		} else if slash.IsSlashInput(prompt.Text) {
 			if !isPromptSafeOp(nil, prompt.Text) {
-				need = elevateCap(need, tlsca.CapAdmin)
+				require(tlsca.CapAdmin)
 			}
 		}
 
@@ -400,53 +407,39 @@ func (s *Server) requiredCapForCall(method string, base tlsca.Cap, raw json.RawM
 		var in protocol.InteractionRespondParams
 		if len(raw) > 0 {
 			if err := json.Unmarshal(raw, &in); err != nil {
-				return "", &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: err.Error()}
+				return nil, &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: err.Error()}
 			}
 		}
-		// Only a verified local InteractionAsk may be answered with CapPrompt.
-		// Confirmations, proxied brain-remote interactions, and unknown IDs
-		// fail closed to CapApprove.
+		// Only a verified local non-remote InteractionAsk may be answered with
+		// CapPrompt. Confirmations, remote workspaces, proxied brain-remote
+		// interactions, and unknown IDs fail closed to CapApprove.
 		if kind, ok := s.lookupLocalInteractionKind(in.SessionID, in.InteractionID); ok && kind == protocol.InteractionAsk {
-			need = elevateCap(need, tlsca.CapPrompt)
+			require(tlsca.CapPrompt)
 		} else {
-			need = elevateCap(need, tlsca.CapApprove)
+			require(tlsca.CapApprove)
 		}
 
 	case protocol.MethodOpsInvoke:
 		var in protocol.OpsInvokeParams
 		if len(raw) > 0 {
 			if err := json.Unmarshal(raw, &in); err != nil {
-				return "", &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: err.Error()}
+				return nil, &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: err.Error()}
 			}
 		}
 		if isPromptSafeOp(in.Path, in.Op) {
-			need = tlsca.CapPrompt
+			needed = []tlsca.Cap{tlsca.CapPrompt}
 		} else {
-			need = tlsca.CapAdmin
+			needed = []tlsca.Cap{tlsca.CapAdmin}
 		}
 	}
 
 	// Any session-targeted RPC targeting a remote/brain-remote session or a
-	// live elevated-approval (yolo/autoEdit) session requires at least
-	// CapApprove (never downgrading CapAdmin).
+	// live elevated-approval (yolo/autoEdit) session also requires CapApprove,
+	// preserving CapAdmin orthogonality when both apply.
 	if floor := s.sessionTargetCapFloor(method, raw); floor != "" {
-		need = elevateCap(need, floor)
+		require(floor)
 	}
-	return need, nil
-}
-
-// elevateCap raises cur to floor without ever downgrading CapAdmin.
-func elevateCap(cur, floor tlsca.Cap) tlsca.Cap {
-	if cur == tlsca.CapAdmin || floor == tlsca.CapAdmin {
-		return tlsca.CapAdmin
-	}
-	if cur == tlsca.CapApprove || floor == tlsca.CapApprove {
-		return tlsca.CapApprove
-	}
-	if cur == tlsca.CapPrompt || floor == tlsca.CapPrompt {
-		return tlsca.CapPrompt
-	}
-	return tlsca.CapRead
+	return needed, nil
 }
 
 // isRemoteWorkspaceRef matches resolveWorkspaceArg 1:1: any non-empty hostId
@@ -580,7 +573,7 @@ func (s *Server) lookupLocalInteractionKind(sessionID, interactionID string) (st
 		s.mu.Lock()
 		ms := s.sessions[sid]
 		s.mu.Unlock()
-		if ms == nil {
+		if ms == nil || ms.isRemoteWorkspace() {
 			return "", false
 		}
 		return ms.PendingInteractionKind(interactionID)
@@ -589,7 +582,9 @@ func (s *Server) lookupLocalInteractionKind(sessionID, interactionID string) (st
 	s.mu.Lock()
 	list := make([]*managedSession, 0, len(s.sessions))
 	for _, ms := range s.sessions {
-		list = append(list, ms)
+		if !ms.isRemoteWorkspace() {
+			list = append(list, ms)
+		}
 	}
 	s.mu.Unlock()
 
