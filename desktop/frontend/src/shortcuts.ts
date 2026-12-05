@@ -14,7 +14,28 @@ export type ShortcutAction =
   | "open-project"
   | "cycle-reasoning"
   | "toggle-yolo"
-  | "toggle-thinking";
+  | "toggle-thinking"
+  | "mode-agent"
+  | "mode-plan"
+  | "mode-ask"
+  | "mode-debug"
+  | "cycle-mode"
+  | "next-model"
+  | "prev-model"
+  | "toggle-theme"
+  | "open-bgproc"
+  | "request-debug";
+
+/** Interaction modes in TUI cycle order (internal/modes.CycleMode). */
+export const MODE_CYCLE = ["agent", "plan", "ask", "debug"] as const;
+
+/** Alt+digit physical keys mapped to modes, matching TUI Alt+1..4. */
+const ALT_DIGIT_MODES: Record<string, ShortcutAction> = {
+  Digit1: "mode-agent",
+  Digit2: "mode-plan",
+  Digit3: "mode-ask",
+  Digit4: "mode-debug",
+};
 
 /** The KeyboardEvent fields the resolver reads. */
 export interface ShortcutKey {
@@ -28,10 +49,25 @@ export interface ShortcutKey {
 
 /**
  * Maps a key press to an action, or null to let it through. "Primary" is Cmd
- * on macOS and Ctrl elsewhere, matching the CmdOrCtrl menu accelerators;
- * Ctrl+T stays Ctrl on every platform to match the TUI binding.
+ * on macOS and Ctrl elsewhere, matching the CmdOrCtrl menu accelerators.
+ * TUI-derived bindings (Ctrl+T, Ctrl+/, Ctrl+B, ...) stay on the literal Ctrl
+ * key on every platform so terminal muscle memory carries over.
+ *
+ * Deliberate gaps versus the TUI:
+ *  - Shift+Tab is not bound: in a webview it moves keyboard focus, and
+ *    hijacking it breaks keyboard accessibility. Ctrl+Shift+M cycles modes.
+ *  - Ctrl+Shift+P (previous model) is macOS-only because Linux and Windows use
+ *    it for the Providers menu accelerator; Ctrl+Shift+/ works everywhere.
+ *  - On macOS, Ctrl+B inside a text field stays Cocoa's "back one character".
+ *
+ * Physical `code` is used for letter/digit bindings with Alt because macOS
+ * Option rewrites `key` (Option+1 types "¡").
  */
-export function shortcutAction(ev: ShortcutKey, isMac: boolean): ShortcutAction | null {
+export function shortcutAction(
+  ev: ShortcutKey,
+  isMac: boolean,
+  inTextField = false,
+): ShortcutAction | null {
   const primary = isMac ? ev.metaKey && !ev.ctrlKey : ev.ctrlKey && !ev.metaKey;
   const key = ev.key.toLowerCase();
   if (primary && !ev.altKey && !ev.shiftKey) {
@@ -41,12 +77,60 @@ export function shortcutAction(ev: ShortcutKey, isMac: boolean): ShortcutAction 
     if (key === "o") return "open-project";
   }
   const plainAlt = ev.altKey && !ev.metaKey && !ev.ctrlKey && !ev.shiftKey;
-  if (plainAlt && ev.code === "KeyR") return "cycle-reasoning";
-  if (plainAlt && ev.code === "KeyY") return "toggle-yolo";
-  if (ev.ctrlKey && !ev.metaKey && !ev.altKey && !ev.shiftKey && ev.code === "KeyT") {
-    return "toggle-thinking";
+  if (plainAlt) {
+    if (ev.code === "KeyR") return "cycle-reasoning";
+    if (ev.code === "KeyY") return "toggle-yolo";
+    if (ev.code === "KeyT") return "toggle-theme";
+    const mode = ALT_DIGIT_MODES[ev.code];
+    if (mode) return mode;
+  }
+  const ctrlOnly = ev.ctrlKey && !ev.metaKey && !ev.altKey;
+  if (ctrlOnly && !ev.shiftKey) {
+    if (ev.code === "KeyT") return "toggle-thinking";
+    if (ev.code === "Slash") return "next-model";
+    if (ev.code === "KeyB" && !(isMac && inTextField)) return "open-bgproc";
+  }
+  if (ctrlOnly && ev.shiftKey) {
+    if (ev.code === "KeyM") return "cycle-mode";
+    if (ev.code === "KeyD") return "request-debug";
+    if (ev.code === "Slash") return "prev-model";
+    if (ev.code === "KeyP" && isMac) return "prev-model";
   }
   return null;
+}
+
+/** Returns the mode after `current` in TUI cycle order; unknown modes go to agent. */
+export function nextMode(current: string): string {
+  const idx = MODE_CYCLE.indexOf(current.trim().toLowerCase() as (typeof MODE_CYCLE)[number]);
+  return MODE_CYCLE[(idx + 1) % MODE_CYCLE.length] ?? "agent";
+}
+
+/** The fields cycleModelTarget reads from a curated model entry. */
+export interface CyclableModel {
+  providerId: string;
+  model: string;
+}
+
+/**
+ * Picks the curated model `step` places from the active one, wrapping like the
+ * TUI's Ctrl+/ (forward) and Ctrl+Shift+P (back). When the active model is not
+ * in the list, forward starts at the first entry and back at the last. Returns
+ * null for an empty list or when the only entry is already active.
+ */
+export function cycleModelTarget<T extends CyclableModel>(
+  models: readonly T[],
+  currentProviderId: string | undefined,
+  currentModel: string | undefined,
+  step: 1 | -1,
+): T | null {
+  const n = models.length;
+  if (n === 0) return null;
+  const idx = models.findIndex(
+    (m) => m.providerId === currentProviderId && m.model === currentModel,
+  );
+  if (idx === -1) return (step > 0 ? models[0] : models[n - 1]) ?? null;
+  if (n === 1) return null;
+  return models[(((idx + step) % n) + n) % n] ?? null;
 }
 
 /** Window inside which a repeat of the same action counts as a duplicate. */

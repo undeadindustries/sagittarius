@@ -40,6 +40,8 @@ import { matchSlashOp, serverDialogTarget } from "./slashops.ts";
 import { ptyBytesForKey } from "./ptykeys.ts";
 import {
   clientIsMac,
+  cycleModelTarget,
+  nextMode,
   primaryShortcutLabel,
   ShortcutDeduper,
   shortcutAction,
@@ -954,9 +956,85 @@ export class WorkspaceController {
       case "cancel-turn":
         await this.cancelActiveTurn();
         break;
+      case "mode-agent":
+      case "mode-plan":
+      case "mode-ask":
+      case "mode-debug":
+        await this.switchModeShortcut(action.slice("mode-".length));
+        break;
+      case "cycle-mode": {
+        const cur = this.getActiveSession();
+        if (cur) await this.switchModeShortcut(nextMode(cur.handle.mode));
+        break;
+      }
+      case "next-model":
+        await this.cycleModel(1);
+        break;
+      case "prev-model":
+        await this.cycleModel(-1);
+        break;
+      case "toggle-theme": {
+        const grey = document.documentElement.getAttribute("data-sag-theme") === "greyscale";
+        await this.invokeSlashOp("theme", grey ? "default" : "greyscale");
+        break;
+      }
+      case "request-debug":
+        await this.invokeSlashOp("chat debug");
+        break;
       default:
         break;
     }
+  }
+
+  /**
+   * Reports whether the active session is mid-turn and, if so, tells the
+   * user. The TUI ignores mode and model keys while a turn runs because the
+   * switch would apply to the next request, not the one in flight.
+   */
+  private blockedMidTurn(what: string): boolean {
+    const cur = this.getActiveSession();
+    if (!cur?.activeTurnId) return false;
+    this.showToast(`Can't change ${what} while a turn is running.`);
+    return true;
+  }
+
+  /** Alt+1..4 and Ctrl+Shift+M: switch interaction mode like the TUI. */
+  private async switchModeShortcut(mode: string): Promise<void> {
+    const cur = this.getActiveSession();
+    if (!cur || this.blockedMidTurn("mode")) return;
+    if (cur.handle.mode.toLowerCase() === mode) return;
+    await this.invokeSlashOp("mode", mode);
+  }
+
+  /**
+   * Ctrl+/ and Ctrl+Shift+/: step through the curated model list, the GUI
+   * counterpart of the TUI's model cycle keys. Large-context switch warnings
+   * get a confirm because a keyboard switch is easy to trigger by accident.
+   */
+  private async cycleModel(step: 1 | -1): Promise<void> {
+    const cur = this.getActiveSession();
+    if (!cur || this.blockedMidTurn("model")) return;
+    let data: ModelsListResult;
+    try {
+      data = await rpc.modelsList(cur.handle.sessionId);
+    } catch (err) {
+      this.showToast(`Model list failed: ${formatError(err)}`, true);
+      return;
+    }
+    const target = cycleModelTarget(data.models, data.currentProviderId, data.currentModel, step);
+    if (!target) {
+      this.showToast("No other models to switch to. Activate more in Providers → Manage Models.");
+      return;
+    }
+    if (target.switchWarning) {
+      const ok = await confirmAction({
+        title: `Switch to ${target.model}?`,
+        body: target.switchWarning,
+        confirmLabel: "Switch",
+      });
+      if (!ok) return;
+    }
+    await this.selectModelFromPopover(cur, data, target);
   }
 
   private mapServerDialog(serverDialog: string): void {
@@ -1188,7 +1266,12 @@ export class WorkspaceController {
     });
 
     window.addEventListener("keydown", (ev) => {
-      const action = shortcutAction(ev, this.isMac);
+      const t = ev.target;
+      const inTextField =
+        t instanceof HTMLTextAreaElement ||
+        t instanceof HTMLInputElement ||
+        (t instanceof HTMLElement && t.isContentEditable);
+      const action = shortcutAction(ev, this.isMac, inTextField);
       if (action) {
         ev.preventDefault();
         void this.handleMenuAction(action);

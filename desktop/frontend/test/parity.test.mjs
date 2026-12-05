@@ -6,6 +6,8 @@ import {
   SHORTCUT_DEDUPE_MS,
   ShortcutDeduper,
   clientIsMac,
+  cycleModelTarget,
+  nextMode,
   primaryShortcutLabel,
   shortcutAction,
 } from "../src/shortcuts.ts";
@@ -75,6 +77,61 @@ test("shortcutAction uses Cmd on macOS and Ctrl elsewhere", () => {
   assert.equal(primaryShortcutLabel("K", false), "Ctrl+K");
   assert.equal(clientIsMac("Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0)"), true);
   assert.equal(clientIsMac("Mozilla/5.0 (X11; Linux x86_64)"), false);
+});
+
+test("shortcutAction maps TUI-derived bindings with platform exceptions", () => {
+  const ev = (key, code, mods = {}) => ({
+    key,
+    code,
+    metaKey: false,
+    ctrlKey: false,
+    altKey: false,
+    shiftKey: false,
+    ...mods,
+  });
+  const cases = [
+    // [name, event, isMac, inTextField, want]
+    ["Option+1 on mac uses code", ev("¡", "Digit1", { altKey: true }), true, false, "mode-agent"],
+    ["Alt+4 elsewhere", ev("4", "Digit4", { altKey: true }), false, false, "mode-debug"],
+    ["Alt+5 unbound", ev("5", "Digit5", { altKey: true }), false, false, null],
+    ["Alt+T theme", ev("†", "KeyT", { altKey: true }), true, false, "toggle-theme"],
+    ["Alt+Y yolo", ev("y", "KeyY", { altKey: true }), false, false, "toggle-yolo"],
+    ["Ctrl+/ next model", ev("/", "Slash", { ctrlKey: true }), true, true, "next-model"],
+    ["Ctrl+Shift+/ prev model", ev("?", "Slash", { ctrlKey: true, shiftKey: true }), false, false, "prev-model"],
+    ["Ctrl+Shift+P prev model on mac", ev("P", "KeyP", { ctrlKey: true, shiftKey: true }), true, false, "prev-model"],
+    ["Ctrl+Shift+P left to Providers elsewhere", ev("P", "KeyP", { ctrlKey: true, shiftKey: true }), false, false, null],
+    ["Ctrl+Shift+M cycle mode", ev("M", "KeyM", { ctrlKey: true, shiftKey: true }), false, false, "cycle-mode"],
+    ["Ctrl+Shift+D request debug", ev("D", "KeyD", { ctrlKey: true, shiftKey: true }), true, false, "request-debug"],
+    ["Ctrl+B outside text field", ev("b", "KeyB", { ctrlKey: true }), true, false, "open-bgproc"],
+    ["Ctrl+B in mac text field stays Cocoa", ev("b", "KeyB", { ctrlKey: true }), true, true, null],
+    ["Ctrl+B in text field elsewhere", ev("b", "KeyB", { ctrlKey: true }), false, true, "open-bgproc"],
+    ["Cmd+B unbound on mac", ev("b", "KeyB", { metaKey: true }), true, false, null],
+    ["Shift+Tab not hijacked", ev("Tab", "Tab", { shiftKey: true }), false, false, null],
+  ];
+  for (const [name, e, isMac, inText, want] of cases) {
+    assert.equal(shortcutAction(e, isMac, inText), want, name);
+  }
+});
+
+test("nextMode follows TUI cycle order and wraps", () => {
+  assert.equal(nextMode("agent"), "plan");
+  assert.equal(nextMode("plan"), "ask");
+  assert.equal(nextMode(" ASK "), "debug");
+  assert.equal(nextMode("debug"), "agent");
+  assert.equal(nextMode("custom"), "agent");
+});
+
+test("cycleModelTarget wraps and handles unknown or single entries", () => {
+  const m = (providerId, model) => ({ providerId, model });
+  const list = [m("a", "1"), m("a", "2"), m("b", "1")];
+  assert.deepEqual(cycleModelTarget(list, "a", "1", 1), m("a", "2"));
+  assert.deepEqual(cycleModelTarget(list, "b", "1", 1), m("a", "1"));
+  assert.deepEqual(cycleModelTarget(list, "a", "1", -1), m("b", "1"));
+  assert.deepEqual(cycleModelTarget(list, "x", "9", 1), m("a", "1"));
+  assert.deepEqual(cycleModelTarget(list, undefined, undefined, -1), m("b", "1"));
+  assert.equal(cycleModelTarget([], "a", "1", 1), null);
+  assert.equal(cycleModelTarget([m("a", "1")], "a", "1", 1), null);
+  assert.deepEqual(cycleModelTarget([m("a", "1")], "a", "2", 1), m("a", "1"));
 });
 
 test("ShortcutDeduper drops a repeat inside the window only", () => {
