@@ -1,8 +1,10 @@
 import type { QueuedPrompt } from "./composer.ts";
 import { formatToolDisplay, looksLikeUnifiedDiff } from "./format.ts";
+import { parsePlanResponse } from "./plan_card.ts";
 import type {
   DaemonEvent,
   InteractionPayload,
+  PlanCard,
   SessionHandle,
   SessionSnapshotResult,
   StatusSnapshot,
@@ -34,6 +36,9 @@ export type TranscriptItem =
   | { kind: "user"; id: string; text: string; imageCount: number }
   | { kind: "assistant"; id: string; turnId: string; reasoning: string; text: string }
   | { kind: "tool"; id: string; turnId: string; tool: ToolCallView }
+  | { kind: "plan"; id: string; turnId: string; toolCallId: string; plan: PlanCard }
+  | { kind: "plan_proceed"; id: string; plan: PlanCard; text: string }
+  | { kind: "plan_feedback"; id: string; plan: PlanCard; text: string }
   | { kind: "info"; id: string; text: string }
   | { kind: "error"; id: string; text: string }
   | { kind: "diff"; id: string; text: string };
@@ -94,6 +99,7 @@ function isTurnStreamEvent(type: string): boolean {
     case "tool_start":
     case "tool_output":
     case "tool_result":
+    case "plan_ready":
     case "interaction_request":
       return true;
     default:
@@ -108,6 +114,7 @@ export interface EventSideEffects {
   themeChanged?: string;
   sessionClosed?: string;
   settingsChanged?: boolean;
+  planReady?: { sessionId: string; path: string };
 }
 
 export function createSessionState(handle: SessionHandle): SessionViewState {
@@ -159,7 +166,29 @@ export function applySnapshotToSession(
 
   for (const entry of snap.transcript) {
     const id = `snap-${next.nextLocalId++}`;
-    if (entry.role === "assistant") {
+    if (entry.role === "plan" && entry.plan) {
+      next.items.push({
+        kind: "plan",
+        id,
+        turnId: "",
+        toolCallId: "",
+        plan: { ...entry.plan },
+      });
+    } else if (entry.role === "plan_proceed" && entry.plan) {
+      next.items.push({
+        kind: "plan_proceed",
+        id,
+        plan: { ...entry.plan },
+        text: entry.text,
+      });
+    } else if (entry.role === "plan_feedback" && entry.plan) {
+      next.items.push({
+        kind: "plan_feedback",
+        id,
+        plan: { ...entry.plan },
+        text: entry.text,
+      });
+    } else if (entry.role === "assistant") {
       next.items.push({
         kind: "assistant",
         id,
@@ -170,7 +199,17 @@ export function applySnapshotToSession(
     } else if (entry.role === "info") {
       next.items.push({ kind: "info", id, text: entry.text });
     } else {
-      next.items.push({ kind: "user", id, text: entry.text, imageCount: 0 });
+      const parsed = parsePlanResponse(entry.text);
+      if (parsed) {
+        next.items.push({
+          kind: parsed.kind === "feedback" ? "plan_feedback" : "plan_proceed",
+          id,
+          plan: parsed.card,
+          text: entry.text,
+        });
+      } else {
+        next.items.push({ kind: "user", id, text: entry.text, imageCount: 0 });
+      }
     }
   }
   return next;
@@ -433,6 +472,40 @@ export function applyDaemonEvent(
       }
       break;
     }
+    case "plan_ready": {
+      if (ev.plan) {
+        const callId = ev.toolCallId ?? "";
+        const planCopy: PlanCard = { ...ev.plan };
+        const replaceIdx = callId
+          ? state.items.findIndex(
+              (it) => it.kind === "tool" && it.tool.id === callId,
+            )
+          : -1;
+        if (replaceIdx >= 0) {
+          const prevItem = state.items[replaceIdx];
+          state.items[replaceIdx] = {
+            kind: "plan",
+            id: prevItem ? prevItem.id : `plan-${state.nextLocalId++}`,
+            turnId: ev.turnId ?? "",
+            toolCallId: callId,
+            plan: planCopy,
+          };
+        } else {
+          state.items.push({
+            kind: "plan",
+            id: `plan-${state.nextLocalId++}`,
+            turnId: ev.turnId ?? "",
+            toolCallId: callId,
+            plan: planCopy,
+          });
+        }
+        effects.planReady = {
+          sessionId: state.handle.sessionId,
+          path: planCopy.path,
+        };
+      }
+      break;
+    }
     case "tool_result": {
       const callId = ev.toolCallId ?? "";
       const existing = callId ? findToolItem(state, callId) : undefined;
@@ -473,7 +546,21 @@ export function applyDaemonEvent(
     }
     case "scrollback": {
       const text = ev.text ?? "";
-      if (looksLikeUnifiedDiff(text)) {
+      if (ev.scrollbackRole === "plan_proceed" && ev.plan) {
+        state.items.push({
+          kind: "plan_proceed",
+          id: `sb-${state.nextLocalId++}`,
+          plan: { ...ev.plan },
+          text,
+        });
+      } else if (ev.scrollbackRole === "plan_feedback" && ev.plan) {
+        state.items.push({
+          kind: "plan_feedback",
+          id: `sb-${state.nextLocalId++}`,
+          plan: { ...ev.plan },
+          text,
+        });
+      } else if (looksLikeUnifiedDiff(text)) {
         state.items.push({
           kind: "diff",
           id: `diff-${state.nextLocalId++}`,
@@ -488,14 +575,24 @@ export function applyDaemonEvent(
           text,
         });
       } else if (ev.scrollbackRole === "user") {
-        // Replayed user turns (/chat resume, /chat load) render as "You"
-        // bubbles, matching the TUI's scrollback.
-        state.items.push({
-          kind: "user",
-          id: `sb-${state.nextLocalId++}`,
-          text,
-          imageCount: 0,
-        });
+        const parsed = parsePlanResponse(text);
+        if (parsed) {
+          state.items.push({
+            kind: parsed.kind === "feedback" ? "plan_feedback" : "plan_proceed",
+            id: `sb-${state.nextLocalId++}`,
+            plan: parsed.card,
+            text,
+          });
+        } else {
+          // Replayed user turns (/chat resume, /chat load) render as "You"
+          // bubbles, matching the TUI's scrollback.
+          state.items.push({
+            kind: "user",
+            id: `sb-${state.nextLocalId++}`,
+            text,
+            imageCount: 0,
+          });
+        }
       } else {
         state.items.push({
           kind: "info",

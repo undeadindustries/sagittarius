@@ -20,6 +20,9 @@ import type {
   OpsInvokeParams,
   OpsInvokeResult,
   OpsListResult,
+  PlanGetResult,
+  PlanRespondParams,
+  PlanRespondResult,
   ProjectListResult,
   ProjectRef,
   PromptsGetResult,
@@ -360,6 +363,13 @@ export const rpc = {
     resetAll?: boolean;
   }): Promise<OKResult> {
     return invoke<OKResult>("ModesSet", params);
+  },
+
+  planGet(sessionId: string, path: string): Promise<PlanGetResult> {
+    return invoke<PlanGetResult>("PlanGet", sessionId, path);
+  },
+  planRespond(params: PlanRespondParams): Promise<PlanRespondResult> {
+    return invoke<PlanRespondResult>("PlanRespond", params);
   },
 
   mcpList(sessionId: string): Promise<MCPListResult> {

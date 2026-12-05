@@ -1,3 +1,4 @@
+import { DocPane } from "./doc_pane.ts";
 import { btn, clearNode, el, formatError } from "./dom.ts";
 import {
   combineQueued,
@@ -34,6 +35,14 @@ import {
 } from "./format.ts";
 import { InputHistory } from "./history.ts";
 import { renderMarkdownInto, renderUnifiedDiff } from "./markdown.ts";
+import {
+  pendingPlanItem,
+  planCardState,
+  shouldShortcutProceed,
+  type PlanCardStatus,
+} from "./plan_card.ts";
+import { toPayload, type DraftComment } from "./plan_comments.ts";
+import { PlanViewerTab } from "./plan_viewer.ts";
 import { openRowMenu, type RowMenuItem } from "./rowmenu.ts";
 import { parseSkewError, skewPrompt } from "./remote_status.ts";
 import { rpc } from "./rpc.ts";
@@ -207,6 +216,11 @@ export class WorkspaceController {
   private cancelBtn!: HTMLButtonElement;
   private statusFooterEl!: HTMLElement;
   private toastBannerEl!: HTMLElement;
+  private docPane!: DocPane;
+  /** Per-session open plan viewer tabs so switching sessions restores the right pane. */
+  private sessionDocTabs = new Map<string, { tabs: PlanViewerTab[]; activeId: string | null }>();
+  /** Draft inline comments keyed by `${sessionId}::${path}`. */
+  private planDrafts = new Map<string, DraftComment[]>();
 
   constructor(rootEl: HTMLElement, callbacks: WorkspaceCallbacks) {
     this.rootEl = rootEl;
@@ -812,6 +826,7 @@ export class WorkspaceController {
     this.activeRoot = handle.root;
     this.activeHostId = handle.hostId ?? "";
     this.activeSessionId = handle.sessionId;
+    this.restoreSessionDocPane(handle.sessionId);
 
     await this.refreshOperations(handle.sessionId);
     this.resetTranscriptView();
@@ -907,14 +922,19 @@ export class WorkspaceController {
     }
     if (effects.sessionClosed) {
       this.sessions.delete(effects.sessionClosed);
+      this.clearSessionDocPaneState(effects.sessionClosed);
       if (this.activeSessionId === effects.sessionClosed) {
         this.activeSessionId = "";
+        this.docPane.replaceTabs([], null);
         this.resetTranscriptView();
       }
       void this.refreshLists();
     } else if (ev.type === "turn_done") {
       void this.refreshLists();
       void this.drainQueue(state);
+    }
+    if (effects.planReady && effects.planReady.sessionId === this.activeSessionId) {
+      this.reloadOpenPlanTab(effects.planReady.sessionId, effects.planReady.path);
     }
 
     const titleNotice = (state.handle.status.titleNotice ?? "").trim();
@@ -1351,6 +1371,14 @@ export class WorkspaceController {
     });
 
     this.rootEl.append(sidebar, workspace);
+    this.docPane = new DocPane({
+      shell: this.rootEl,
+      onStateChange: (_open, activeTabId) => {
+        if (!this.activeSessionId) return;
+        const tabs = this.docPane.getTabs().filter((t): t is PlanViewerTab => t instanceof PlanViewerTab);
+        this.sessionDocTabs.set(this.activeSessionId, { tabs, activeId: activeTabId });
+      },
+    });
   }
 
   private bindGlobalShortcuts(): void {
@@ -1375,6 +1403,19 @@ export class WorkspaceController {
         void this.handleMenuAction(action);
         return;
       }
+      if (!inTextField && !document.querySelector("dialog[open]")) {
+        const cur = this.getActiveSession();
+        const pending = cur ? pendingPlanItem(cur.items) : null;
+        if (
+          cur &&
+          pending?.kind === "plan" &&
+          shouldShortcutProceed(ev, this.isMac, this.composerInput.value, true, cur.activeTurnId)
+        ) {
+          ev.preventDefault();
+          void this.respondToPlan(cur.handle.sessionId, pending.plan.path, "proceed");
+          return;
+        }
+      }
       if (ev.key === "Escape" && !document.querySelector("dialog[open]")) {
         if (this.openPopover) {
           ev.preventDefault();
@@ -1383,6 +1424,15 @@ export class WorkspaceController {
         }
         if (!this.completionsEl.hidden) {
           this.hideCompletions();
+          return;
+        }
+        const activePlanTab = this.getActivePlanViewer();
+        if (activePlanTab?.cancelOpenEditor()) {
+          ev.preventDefault();
+          return;
+        }
+        if (this.docPane.handleEscape()) {
+          ev.preventDefault();
           return;
         }
         const cur = this.getActiveSession();
@@ -1407,6 +1457,7 @@ export class WorkspaceController {
     this.renderSidebar();
     this.renderTopbarAndBanners();
     this.renderTranscriptAndInteractions();
+    this.syncActivePlanViewerStatus();
     this.renderComposerControls();
     this.syncSpinnerTimer();
     this.syncBgPollTimer();
@@ -2250,6 +2301,15 @@ export class WorkspaceController {
         const outputKey = isLiveShell(t) ? "live" : String(t.outputRev);
         return `t:${t.state}:${t.badge}:${t.summary}:${t.liveStatus}:${outputKey}:${t.resultText.length}:${t.diff.length}:${t.exitCode ?? ""}`;
       }
+      case "plan": {
+        const st = planCardState(item.id, cur.items);
+        const draftCount = this.getPlanDrafts(cur.handle.sessionId, item.plan.path).length;
+        const busy = cur.activeTurnId ? 1 : 0;
+        return `p:${st}:${busy}:${draftCount}:${item.plan.path}:${item.plan.title.length}:${(item.plan.summary ?? "").length}`;
+      }
+      case "plan_proceed":
+      case "plan_feedback":
+        return `${item.kind}:${item.plan.path}:${item.plan.title.length}:${item.plan.comments ?? 0}`;
       case "info":
       case "error":
       case "diff":
@@ -2496,6 +2556,13 @@ export class WorkspaceController {
           cardChildren,
         );
       }
+
+      case "plan":
+        return this.buildPlanCardNode(cur, item);
+
+      case "plan_proceed":
+      case "plan_feedback":
+        return this.buildPlanChipNode(cur, item);
 
       case "diff":
         return renderUnifiedDiff(item.text);
@@ -3689,6 +3756,18 @@ export class WorkspaceController {
       }
     }
 
+    const cur = this.getActiveSession();
+    const pending = cur ? pendingPlanItem(cur.items) : null;
+    if (
+      cur &&
+      pending?.kind === "plan" &&
+      shouldShortcutProceed(ev, this.isMac, this.composerInput.value, true, cur.activeTurnId)
+    ) {
+      ev.preventDefault();
+      void this.respondToPlan(cur.handle.sessionId, pending.plan.path, "proceed");
+      return;
+    }
+
     if (ev.key === "Enter" && !ev.shiftKey) {
       ev.preventDefault();
       void this.submitComposer();
@@ -3912,6 +3991,381 @@ export class WorkspaceController {
       (Number.parseFloat(cs.borderBottomWidth) || 0);
     ta.style.height = `${composerHeightPx(ta.scrollHeight, lineHeight, padding)}px`;
   }
+
+  private planDraftKey(sessionId: string, path: string): string {
+    return `${sessionId}::${path}`;
+  }
+
+  private planDraftStorageKey(sessionId: string, path: string): string {
+    return `sag.planDrafts.${sessionId}.${path}`;
+  }
+
+  private getPlanDrafts(sessionId: string, path: string): DraftComment[] {
+    const key = this.planDraftKey(sessionId, path);
+    const cached = this.planDrafts.get(key);
+    if (cached) return cached;
+    try {
+      const raw = window.localStorage.getItem(this.planDraftStorageKey(sessionId, path));
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) {
+          this.planDrafts.set(key, parsed as DraftComment[]);
+          return parsed as DraftComment[];
+        }
+      }
+    } catch {
+      // Ignore corrupt or unavailable localStorage.
+    }
+    return [];
+  }
+
+  private setPlanDrafts(sessionId: string, path: string, next: DraftComment[]): void {
+    const key = this.planDraftKey(sessionId, path);
+    if (next.length === 0) {
+      this.planDrafts.delete(key);
+      try {
+        window.localStorage.removeItem(this.planDraftStorageKey(sessionId, path));
+      } catch {
+        // Ignore storage errors.
+      }
+    } else {
+      this.planDrafts.set(key, next);
+      try {
+        window.localStorage.setItem(this.planDraftStorageKey(sessionId, path), JSON.stringify(next));
+      } catch {
+        // Ignore storage errors.
+      }
+    }
+    if (sessionId === this.activeSessionId) {
+      this.scheduleRender();
+    }
+  }
+
+  private clearSessionDocPaneState(sessionId: string): void {
+    const entry = this.sessionDocTabs.get(sessionId);
+    if (entry) {
+      for (const tab of entry.tabs) {
+        tab.dispose();
+      }
+      this.sessionDocTabs.delete(sessionId);
+    }
+    const prefix = `${sessionId}::`;
+    for (const k of Array.from(this.planDrafts.keys())) {
+      if (k.startsWith(prefix)) {
+        const planPath = k.slice(prefix.length);
+        this.planDrafts.delete(k);
+        try {
+          window.localStorage.removeItem(this.planDraftStorageKey(sessionId, planPath));
+        } catch {
+          // Ignore storage errors.
+        }
+      }
+    }
+  }
+
+  private restoreSessionDocPane(sessionId: string): void {
+    const saved = this.sessionDocTabs.get(sessionId);
+    if (!saved || saved.tabs.length === 0) {
+      this.docPane.replaceTabs([], null);
+      return;
+    }
+    this.docPane.replaceTabs(saved.tabs, saved.activeId);
+    this.syncActivePlanViewerStatus();
+  }
+
+  private getActivePlanViewer(): PlanViewerTab | null {
+    const activeId = this.docPane?.getActiveTabId();
+    if (!activeId) return null;
+    const found = this.docPane.getTabs().find((t) => t.id === activeId);
+    return found instanceof PlanViewerTab ? found : null;
+  }
+
+  private reloadOpenPlanTab(sessionId: string, path: string): void {
+    const entry = this.sessionDocTabs.get(sessionId);
+    const tab = entry?.tabs.find((t) => t.path === path);
+    if (tab) {
+      void tab.reload(true);
+    }
+  }
+
+  private planReadOnlyLabelForPath(cur: SessionViewState, path: string): string | null {
+    for (let i = cur.items.length - 1; i >= 0; i--) {
+      const it = cur.items[i];
+      if (it?.kind === "plan" && it.plan.path === path) {
+        const st = planCardState(it.id, cur.items);
+        if (st === "pending") return null;
+        return planStatusLabel(st);
+      }
+    }
+    return null;
+  }
+
+  private syncActivePlanViewerStatus(): void {
+    const cur = this.getActiveSession();
+    const viewer = this.getActivePlanViewer();
+    if (!cur || !viewer || viewer.sessionId !== cur.handle.sessionId) return;
+    const ro = this.planReadOnlyLabelForPath(cur, viewer.path);
+    viewer.setSessionStatus(ro, cur.activeTurnId !== "");
+  }
+
+  private openPlanInPane(cur: SessionViewState, path: string, title: string): void {
+    const sessionId = cur.handle.sessionId;
+    const tabId = `plan:${path}`;
+    const existing = this.docPane
+      .getTabs()
+      .find((t): t is PlanViewerTab => t instanceof PlanViewerTab && t.id === tabId);
+    if (existing) {
+      this.docPane.open(existing);
+      this.syncActivePlanViewerStatus();
+      return;
+    }
+
+    const viewer = new PlanViewerTab({
+      sessionId,
+      path,
+      initialTitle: title,
+      isMac: this.isMac,
+      readOnlyLabel: this.planReadOnlyLabelForPath(cur, path),
+      busy: cur.activeTurnId !== "",
+      getDrafts: () => this.getPlanDrafts(sessionId, path),
+      setDrafts: (next) => this.setPlanDrafts(sessionId, path, next),
+      onRespond: (action) => this.respondToPlan(sessionId, path, action),
+      onCopyCode: (code) => {
+        void rpc
+          .copyText(code)
+          .then(() => this.showToast("Copied to clipboard."))
+          .catch((e) => this.showToast(formatError(e), true));
+      },
+    });
+    this.docPane.open(viewer);
+  }
+
+  private async respondToPlan(
+    sessionId: string,
+    path: string,
+    action: "proceed" | "feedback",
+  ): Promise<void> {
+    const state = this.sessions.get(sessionId);
+    if (!state) return;
+    if (state.activeTurnId) {
+      this.showToast("Wait for the current turn to finish before responding to the plan.", true);
+      return;
+    }
+    const drafts = this.getPlanDrafts(sessionId, path);
+    const comments = toPayload(drafts);
+    if (action === "feedback" && comments.length === 0) {
+      this.showToast("Add at least one comment before sending feedback.", true);
+      return;
+    }
+
+    try {
+      const res = await rpc.planRespond({
+        sessionId,
+        path,
+        action,
+        comments: comments.length > 0 ? comments : undefined,
+      });
+      this.setPlanDrafts(sessionId, path, []);
+      if (res.mode) {
+        state.handle.mode = res.mode;
+        state.handle.status.mode = res.mode;
+      }
+      if (res.turnId) {
+        activateTurn(state, res.turnId);
+      }
+      this.scheduleRender();
+    } catch (err) {
+      this.showToast(`Plan ${action} failed: ${formatError(err)}`, true);
+    }
+  }
+
+  private buildPlanCardNode(
+    cur: SessionViewState,
+    item: Extract<TranscriptItem, { kind: "plan" }>,
+  ): HTMLElement {
+    const status = planCardState(item.id, cur.items);
+    const drafts = this.getPlanDrafts(cur.handle.sessionId, item.plan.path);
+    const summaryText = (item.plan.summary ?? "").trim();
+
+    const headerChildren: Node[] = [
+      createDocIconSvg("sag-plan-doc-icon"),
+      el("span", { className: "sag-plan-card-title", text: item.plan.title }),
+    ];
+
+    const bodyChildren: HTMLElement[] = [
+      el("div", { className: "sag-plan-card-header" }, headerChildren),
+    ];
+    if (summaryText) {
+      bodyChildren.push(
+        el("p", { className: "sag-plan-card-summary mb-0", text: summaryText }),
+      );
+    }
+
+    const openBtn = el(
+      "button",
+      {
+        className: "sag-plan-card-open",
+        attrs: {
+          type: "button",
+          title: `Open ${item.plan.path} in document pane`,
+        },
+      },
+      bodyChildren,
+    );
+    openBtn.addEventListener("click", () => {
+      this.openPlanInPane(cur, item.plan.path, item.plan.title);
+    });
+
+    const actionChildren: HTMLElement[] = [];
+    if (status === "pending") {
+      const shortcutHint = this.isMac ? "⌘↵" : "Ctrl+↵";
+      const proceedBtn = el(
+        "button",
+        {
+          className: "btn btn-primary btn-sm sag-plan-proceed-btn",
+          attrs: {
+            type: "button",
+            title:
+              drafts.length > 0
+                ? "Switch to agent mode and implement with your review comments"
+                : "Switch to agent mode and implement this plan",
+          },
+        },
+        [
+          el("span", { text: "Proceed" }),
+          el("span", { className: "sag-plan-kbd", text: shortcutHint }),
+        ],
+      ) as HTMLButtonElement;
+      proceedBtn.disabled = cur.activeTurnId !== "";
+      proceedBtn.addEventListener("click", () => {
+        void this.respondToPlan(cur.handle.sessionId, item.plan.path, "proceed");
+      });
+      actionChildren.push(proceedBtn);
+
+      if (drafts.length > 0) {
+        const commentBadge = btn(
+          `${drafts.length} ${drafts.length === 1 ? "comment" : "comments"}`,
+          "btn btn-sm btn-outline-secondary sag-plan-draft-badge",
+          () => this.openPlanInPane(cur, item.plan.path, item.plan.title),
+          { title: "Review draft comments in document pane" },
+        );
+        actionChildren.push(commentBadge);
+      }
+    } else {
+      actionChildren.push(
+        el("span", {
+          className: "sag-plan-status-pill",
+          text: planStatusLabel(status),
+        }),
+      );
+    }
+
+    return el(
+      "article",
+      {
+        className: `sag-plan-card is-${status}`,
+        attrs: { "aria-label": `Plan: ${item.plan.title}` },
+      },
+      [
+        openBtn,
+        el("div", { className: "sag-plan-card-actions" }, actionChildren),
+      ],
+    );
+  }
+
+  private buildPlanChipNode(
+    cur: SessionViewState,
+    item: Extract<TranscriptItem, { kind: "plan_proceed" | "plan_feedback" }>,
+  ): HTMLElement {
+    const isProceed = item.kind === "plan_proceed";
+    const count = item.plan.comments ?? 0;
+
+    const leadingGlyph = el("span", {
+      className: `sag-plan-chip-glyph ${isProceed ? "is-proceed" : "is-feedback"}`,
+      text: isProceed ? "✓" : "💬",
+      attrs: { "aria-hidden": "true" },
+    });
+
+    const leadText = isProceed
+      ? "Proceeded with"
+      : `Sent ${count} ${count === 1 ? "comment" : "comments"} on`;
+
+    const titleBtn = el(
+      "button",
+      {
+        className: "sag-plan-chip-link",
+        attrs: {
+          type: "button",
+          title: `Open ${item.plan.path}`,
+        },
+      },
+      [
+        createDocIconSvg("sag-plan-chip-doc-icon"),
+        el("span", { text: item.plan.title }),
+      ],
+    );
+    titleBtn.addEventListener("click", () => {
+      this.openPlanInPane(cur, item.plan.path, item.plan.title);
+    });
+
+    const chipChildren: HTMLElement[] = [
+      leadingGlyph,
+      el("span", { className: "sag-plan-chip-label", text: leadText }),
+      titleBtn,
+    ];
+    if (isProceed && count > 0) {
+      chipChildren.push(
+        el("span", {
+          className: "sag-plan-chip-meta",
+          text: `(${count} ${count === 1 ? "comment" : "comments"})`,
+        }),
+      );
+    }
+
+    return el("div", { className: "sag-plan-chip-row" }, [
+      el("div", { className: "sag-plan-chip" }, chipChildren),
+    ]);
+  }
+}
+
+function planStatusLabel(status: PlanCardStatus): string {
+  switch (status) {
+    case "proceeded":
+      return "Proceeded";
+    case "feedback":
+      return "Feedback sent";
+    case "superseded":
+      return "Superseded";
+    default:
+      return "Pending";
+  }
+}
+
+function createDocIconSvg(className: string): SVGSVGElement {
+  const ns = "http://www.w3.org/2000/svg";
+  const svg = document.createElementNS(ns, "svg");
+  svg.setAttribute("viewBox", "0 0 16 16");
+  svg.setAttribute("width", "15");
+  svg.setAttribute("height", "15");
+  svg.setAttribute("fill", "none");
+  svg.setAttribute("stroke", "currentColor");
+  svg.setAttribute("stroke-width", "1.4");
+  svg.setAttribute("stroke-linecap", "round");
+  svg.setAttribute("stroke-linejoin", "round");
+  svg.setAttribute("aria-hidden", "true");
+  svg.setAttribute("class", className);
+
+  const page = document.createElementNS(ns, "path");
+  page.setAttribute("d", "M4 2.25h5.25L12.75 5.75v8a1 1 0 0 1-1 1h-7.75a1 1 0 0 1-1-1v-10.5a1 1 0 0 1 1-1Z");
+  const fold = document.createElementNS(ns, "path");
+  fold.setAttribute("d", "M9.25 2.25v3.5h3.5");
+  const l1 = document.createElementNS(ns, "path");
+  l1.setAttribute("d", "M5.5 8.25h5");
+  const l2 = document.createElementNS(ns, "path");
+  l2.setAttribute("d", "M5.5 10.75h3.5");
+
+  svg.append(page, fold, l1, l2);
+  return svg;
 }
 
 function readFileAsBase64(file: File): Promise<string> {

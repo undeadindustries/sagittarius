@@ -1126,6 +1126,22 @@ func (s *Service) ModesSet(ctx context.Context, p protocol.ModesSetParams) (*pro
 	return cli.ModesSet(ctx, p)
 }
 
+func (s *Service) PlanGet(ctx context.Context, sessionID, planPath string) (*protocol.PlanGetResult, error) {
+	cli, _, err := s.ensureClient(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return cli.PlanGet(ctx, sessionID, planPath)
+}
+
+func (s *Service) PlanRespond(ctx context.Context, p protocol.PlanRespondParams) (*protocol.PlanRespondResult, error) {
+	cli, _, err := s.ensureClient(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return cli.PlanRespond(ctx, p)
+}
+
 func (s *Service) MCPList(ctx context.Context, sessionID string) (*protocol.MCPListResult, error) {
 	cli, _, err := s.ensureClient(ctx)
 	if err != nil {

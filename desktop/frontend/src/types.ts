@@ -145,9 +145,43 @@ export interface SessionAttachResult {
   pending?: InteractionPayload[];
 }
 
+export interface PlanCard {
+  path: string;
+  title: string;
+  summary?: string | undefined;
+  comments?: number | undefined;
+}
+
+export interface PlanGetResult {
+  path: string;
+  title: string;
+  content: string;
+  truncated?: boolean | undefined;
+}
+
+export interface PlanComment {
+  headingTrail?: string | undefined;
+  quote?: string | undefined;
+  body: string;
+  outdated?: boolean | undefined;
+}
+
+export interface PlanRespondParams {
+  sessionId: string;
+  path: string;
+  action: "proceed" | "feedback";
+  comments?: PlanComment[] | undefined;
+}
+
+export interface PlanRespondResult {
+  turnId: string;
+  mode: string;
+}
+
 export interface TranscriptEntry {
   role: string;
   text: string;
+  plan?: PlanCard | undefined;
 }
 
 export interface SessionSnapshotResult {
@@ -475,6 +509,7 @@ export interface DaemonEvent {
   procId?: string;
   hostId?: string;
   hostState?: string;
+  plan?: PlanCard | undefined;
 }
 
 export interface RemoteHostItem {

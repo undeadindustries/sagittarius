@@ -1141,7 +1141,7 @@ dialog.sag-dialog.sag-confirm-dialog {
   grid-template-columns: 18.5rem minmax(0, 1fr);
 }
 
-.sag-shell[data-pane="max"] > .sag-main {
+.sag-shell[data-pane="max"] > .sag-workspace {
   display: none;
 }
 
@@ -1293,6 +1293,400 @@ dialog.sag-dialog.sag-confirm-dialog {
 
 @media (prefers-reduced-motion: reduce) {
   .sag-pane-splitter::after {
+    transition: none;
+  }
+}
+
+/* ── Plan card, chips, viewer, and inline review comments ─────────────────── */
+
+.sag-plan-card {
+  background-color: var(--sag-bg-surface);
+  border: 1px solid var(--sag-border);
+  border-radius: 12px;
+  padding: 0.9rem 1rem 0.8rem;
+  margin: 0.6rem 0;
+  display: flex;
+  flex-direction: column;
+  gap: 0.7rem;
+}
+
+.sag-plan-card.is-superseded,
+.sag-plan-card.is-proceeded {
+  opacity: 0.82;
+}
+
+.sag-plan-card-open {
+  display: flex;
+  flex-direction: column;
+  gap: 0.45rem;
+  text-align: left;
+  background: transparent;
+  border: 0;
+  padding: 0;
+  color: inherit;
+  cursor: pointer;
+  width: 100%;
+  border-radius: 6px;
+}
+
+.sag-plan-card-open:hover .sag-plan-card-title,
+.sag-plan-card-open:focus-visible .sag-plan-card-title {
+  color: var(--sag-accent);
+}
+
+.sag-plan-card-open:focus-visible {
+  outline: 2px solid var(--sag-accent);
+  outline-offset: 4px;
+}
+
+.sag-plan-card-header {
+  display: flex;
+  align-items: center;
+  gap: 0.45rem;
+}
+
+.sag-plan-doc-icon {
+  flex-shrink: 0;
+  color: var(--bs-secondary-color);
+}
+
+.sag-plan-card-title {
+  font-weight: 600;
+  font-size: 0.98rem;
+  color: var(--bs-body-color);
+  transition: color 120ms ease;
+}
+
+.sag-plan-card-summary {
+  font-size: 0.9rem;
+  line-height: 1.48;
+  color: var(--bs-secondary-color);
+}
+
+.sag-plan-card-actions {
+  display: flex;
+  align-items: center;
+  gap: 0.55rem;
+  min-height: 2rem;
+}
+
+.sag-plan-proceed-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
+  border-radius: 999px;
+  padding: 0.32rem 0.9rem;
+  font-weight: 600;
+}
+
+.sag-plan-kbd {
+  font-size: 0.8em;
+  opacity: 0.82;
+  font-weight: 500;
+}
+
+.sag-plan-draft-badge {
+  border-radius: 999px;
+}
+
+.sag-plan-status-pill {
+  font-size: 0.8rem;
+  color: var(--bs-secondary-color);
+  padding: 0.15rem 0.55rem;
+  border-radius: 999px;
+  border: 1px solid var(--sag-border);
+  background-color: var(--sag-bg-elevated);
+}
+
+.sag-plan-chip-row {
+  margin: 0.55rem 0;
+}
+
+.sag-plan-chip {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+  max-width: 100%;
+  padding: 0.5rem 0.9rem;
+  border-radius: 999px;
+  background-color: var(--sag-bg-surface);
+  border: 1px solid var(--sag-border);
+  font-size: 0.9rem;
+}
+
+.sag-plan-chip-glyph {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 1.2rem;
+  height: 1.2rem;
+  border-radius: 50%;
+  font-size: 0.75rem;
+  flex-shrink: 0;
+}
+
+.sag-plan-chip-glyph.is-proceed {
+  border: 1px solid var(--bs-secondary-color);
+  color: var(--bs-body-color);
+}
+
+.sag-plan-chip-label {
+  color: var(--bs-body-color);
+  font-weight: 500;
+}
+
+.sag-plan-chip-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3rem;
+  background: transparent;
+  border: 0;
+  padding: 0;
+  color: var(--sag-accent);
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.sag-plan-chip-link:hover,
+.sag-plan-chip-link:focus-visible {
+  text-decoration: underline;
+}
+
+.sag-plan-chip-doc-icon {
+  flex-shrink: 0;
+}
+
+.sag-plan-chip-meta {
+  font-size: 0.82rem;
+  color: var(--bs-secondary-color);
+}
+
+/* Plan viewer inside the right-side document pane */
+
+.sag-plan-viewer {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  min-height: 0;
+}
+
+.sag-plan-viewer-scroll {
+  flex: 1 1 auto;
+  overflow-y: auto;
+  padding: 0.9rem 1.35rem 1.5rem;
+}
+
+.sag-plan-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  padding-bottom: 0.65rem;
+  margin-bottom: 0.8rem;
+  border-bottom: 1px solid var(--sag-border);
+}
+
+.sag-plan-meta-path {
+  font-size: 0.8rem;
+  color: var(--bs-secondary-color);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sag-plan-doc h1 {
+  font-size: 1.35rem;
+}
+
+.sag-plan-doc h2 {
+  font-size: 1.15rem;
+}
+
+.sag-plan-doc h3 {
+  font-size: 1.02rem;
+}
+
+.sag-plan-block {
+  position: relative;
+  border-radius: 6px;
+  padding: 0.15rem 2.2rem 0.15rem 0.45rem;
+  margin-left: -0.45rem;
+  transition: background-color 100ms ease;
+}
+
+.sag-plan-block:hover,
+.sag-plan-block:focus-within {
+  background-color: rgba(255, 255, 255, 0.035);
+}
+
+.sag-plan-block.has-comments {
+  border-left: 3px solid var(--sag-accent);
+  padding-left: 0.65rem;
+  margin-left: -0.65rem;
+}
+
+.sag-plan-gutter {
+  position: absolute;
+  top: 0.2rem;
+  right: 0.25rem;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 100ms ease;
+}
+
+.sag-plan-block:hover > .sag-plan-gutter,
+.sag-plan-block:focus-within > .sag-plan-gutter {
+  opacity: 1;
+  pointer-events: auto;
+}
+
+.sag-plan-gutter-tip {
+  display: none;
+  font-size: 0.72rem;
+  padding: 0.12rem 0.45rem;
+  border-radius: 6px;
+  background-color: var(--sag-bg-elevated);
+  border: 1px solid var(--sag-border);
+  color: var(--bs-body-color);
+  white-space: nowrap;
+  pointer-events: none;
+}
+
+.sag-plan-gutter:hover .sag-plan-gutter-tip,
+.sag-plan-gutter:focus-within .sag-plan-gutter-tip {
+  display: inline-block;
+}
+
+.sag-plan-add-btn {
+  width: 1.45rem;
+  height: 1.45rem;
+  border-radius: 6px;
+  border: 0;
+  background-color: var(--sag-accent);
+  color: #0b0e13;
+  font-weight: 700;
+  font-size: 0.95rem;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  padding: 0;
+}
+
+.sag-plan-add-btn:hover,
+.sag-plan-add-btn:focus-visible {
+  filter: brightness(1.1);
+}
+
+.sag-plan-comment-thread {
+  display: flex;
+  flex-direction: column;
+  gap: 0.45rem;
+  margin-top: 0.45rem;
+  margin-bottom: 0.35rem;
+}
+
+.sag-plan-comment,
+.sag-plan-comment-editor {
+  background-color: var(--sag-bg-surface);
+  border: 1px solid var(--sag-border);
+  border-radius: 8px;
+  padding: 0.55rem 0.7rem;
+  font-size: 0.85rem;
+}
+
+.sag-plan-comment-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.4rem;
+  margin-bottom: 0.3rem;
+}
+
+.sag-plan-comment-section {
+  font-size: 0.75rem;
+  color: var(--bs-secondary-color);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sag-plan-comment-quote {
+  margin: 0 0 0.4rem;
+  padding: 0.2rem 0.5rem;
+  border-left: 2px solid var(--sag-border);
+  color: var(--bs-secondary-color);
+  font-size: 0.8rem;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.sag-plan-comment-body {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  color: var(--bs-body-color);
+}
+
+.sag-plan-comment-textarea {
+  background-color: var(--sag-bg-main);
+  color: var(--bs-body-color);
+  border-color: var(--sag-border);
+  resize: vertical;
+}
+
+.sag-plan-outdated {
+  margin-top: 1.25rem;
+  padding-top: 0.9rem;
+  border-top: 1px dashed var(--sag-border);
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+}
+
+.sag-plan-outdated-title {
+  font-size: 0.9rem;
+  font-weight: 600;
+  margin: 0;
+}
+
+.sag-plan-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  padding: 0.65rem 1rem;
+  background-color: var(--sag-bg-sidebar);
+  border-top: 1px solid var(--sag-border);
+  flex-shrink: 0;
+}
+
+.sag-plan-footer-count {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+[data-sag-theme="greyscale"] .sag-plan-proceed-btn {
+  background-color: var(--sag-accent);
+  border-color: var(--sag-accent);
+  color: #101010;
+}
+
+[data-sag-theme="greyscale"] .sag-plan-add-btn {
+  background-color: var(--sag-accent);
+  color: #101010;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .sag-plan-card-title,
+  .sag-plan-block,
+  .sag-plan-gutter {
     transition: none;
   }
 }
