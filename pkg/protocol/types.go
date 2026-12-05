@@ -275,10 +275,61 @@ type SessionIDParams struct {
 	SessionID string `json:"sessionId"`
 }
 
+// PlanCard carries presentation metadata for a finished plan (EventPlanReady,
+// TranscriptEntry role "plan") or a plan review chip (roles "plan_proceed",
+// "plan_feedback").
+type PlanCard struct {
+	Path     string `json:"path"`
+	Title    string `json:"title"`
+	Summary  string `json:"summary,omitempty"`
+	Comments int    `json:"comments,omitempty"`
+}
+
+// PlanGetParams requests the Markdown contents of a plan file under docs/plans/.
+type PlanGetParams struct {
+	SessionID string `json:"sessionId"`
+	Path      string `json:"path"`
+}
+
+// PlanGetResult returns the rendered plan file content, capped at the daemon's
+// read limit (512 KiB).
+type PlanGetResult struct {
+	Path      string `json:"path"`
+	Title     string `json:"title"`
+	Content   string `json:"content"`
+	Truncated bool   `json:"truncated,omitempty"`
+}
+
+// PlanComment is one inline review note attached to a plan/respond call.
+type PlanComment struct {
+	HeadingTrail string `json:"headingTrail,omitempty"`
+	Quote        string `json:"quote,omitempty"`
+	Body         string `json:"body"`
+	Outdated     bool   `json:"outdated,omitempty"`
+}
+
+// PlanRespondParams submits either a "proceed" approval (auto-switching to
+// agent mode) or a "feedback" revision request (staying in plan mode).
+type PlanRespondParams struct {
+	SessionID string        `json:"sessionId"`
+	Path      string        `json:"path"`
+	Action    string        `json:"action"` // "proceed" | "feedback"
+	Comments  []PlanComment `json:"comments,omitempty"`
+}
+
+// PlanRespondResult reports the accepted turn and resulting interaction mode.
+type PlanRespondResult struct {
+	TurnID string `json:"turnId"`
+	Mode   string `json:"mode"`
+}
+
 // TranscriptEntry represents one historical message block in session/snapshot.
+// Role is one of "user", "assistant", "info", "plan", "plan_proceed", or
+// "plan_feedback". Plan is populated for the three plan roles.
 type TranscriptEntry struct {
-	Role string `json:"role"`
-	Text string `json:"text"`
+	Role string    `json:"role"`
+	Text string    `json:"text"`
+	Plan *PlanCard `json:"plan,omitempty"`
 }
 
 // SessionSnapshotResult returns full resynchronization state for a session when
@@ -519,4 +570,5 @@ type Event struct {
 	ProcID         string              `json:"procId,omitempty"`
 	HostID         string              `json:"hostId,omitempty"`
 	HostState      string              `json:"hostState,omitempty"`
+	Plan           *PlanCard           `json:"plan,omitempty"`
 }

@@ -179,6 +179,27 @@ func (c *Client) ModesGet(ctx context.Context, sessionID string) (*protocol.Mode
 	return &out, nil
 }
 
+// PlanGet reads a plan file under docs/plans/ via the session's ToolHost.
+func (c *Client) PlanGet(ctx context.Context, sessionID, planPath string) (*protocol.PlanGetResult, error) {
+	var out protocol.PlanGetResult
+	if err := c.conn.Call(ctx, protocol.MethodPlanGet, protocol.PlanGetParams{
+		SessionID: sessionID,
+		Path:      planPath,
+	}, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// PlanRespond submits a "proceed" or "feedback" response to a presented plan.
+func (c *Client) PlanRespond(ctx context.Context, params protocol.PlanRespondParams) (*protocol.PlanRespondResult, error) {
+	var out protocol.PlanRespondResult
+	if err := c.conn.Call(ctx, protocol.MethodPlanRespond, params, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
 // ModesSet sets, clears, or resets a mode or subagent routing override.
 func (c *Client) ModesSet(ctx context.Context, p protocol.ModesSetParams) (*protocol.OKResult, error) {
 	var out protocol.OKResult

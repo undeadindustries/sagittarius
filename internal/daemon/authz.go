@@ -170,6 +170,9 @@ var daemonMethodPolicies = map[string]methodPolicy{
 	protocol.MethodModesGet: {kind: policyCap, cap: tlsca.CapRead},
 	protocol.MethodModesSet: {kind: policyCap, cap: tlsca.CapAdmin},
 
+	protocol.MethodPlanGet:     {kind: policyCap, cap: tlsca.CapRead},
+	protocol.MethodPlanRespond: {kind: policyCap, cap: tlsca.CapPrompt},
+
 	protocol.MethodMCPList:   {kind: policyCap, cap: tlsca.CapRead},
 	protocol.MethodMCPSave:   {kind: policyCap, cap: tlsca.CapAdmin},
 	protocol.MethodMCPRemove: {kind: policyCap, cap: tlsca.CapAdmin},

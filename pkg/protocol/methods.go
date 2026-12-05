@@ -71,6 +71,9 @@ const (
 	MethodModesGet = "modes/get"
 	MethodModesSet = "modes/set"
 
+	MethodPlanGet     = "plan/get"
+	MethodPlanRespond = "plan/respond"
+
 	MethodMCPList   = "mcp/list"
 	MethodMCPSave   = "mcp/save"
 	MethodMCPRemove = "mcp/remove"
@@ -191,6 +194,7 @@ const (
 	EventHostProcOutput      = "proc_output"
 	EventHostProcExit        = "proc_exit"
 	EventRemoteState         = "remote_state"
+	EventPlanReady           = "plan_ready"
 )
 
 // Interaction kinds and confirmation decisions.

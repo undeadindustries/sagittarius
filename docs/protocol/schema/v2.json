@@ -424,6 +424,9 @@
         "isError": {
           "type": "boolean"
         },
+        "plan": {
+          "$ref": "#/$defs/PlanCard"
+        },
         "procId": {
           "type": "string"
         },
@@ -1912,6 +1915,130 @@
       "required": [
         "name",
         "version"
+      ],
+      "type": "object"
+    },
+    "PlanCard": {
+      "additionalProperties": false,
+      "properties": {
+        "comments": {
+          "type": "integer"
+        },
+        "path": {
+          "type": "string"
+        },
+        "summary": {
+          "type": "string"
+        },
+        "title": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "path",
+        "title"
+      ],
+      "type": "object"
+    },
+    "PlanComment": {
+      "additionalProperties": false,
+      "properties": {
+        "body": {
+          "type": "string"
+        },
+        "headingTrail": {
+          "type": "string"
+        },
+        "outdated": {
+          "type": "boolean"
+        },
+        "quote": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "body"
+      ],
+      "type": "object"
+    },
+    "PlanGetParams": {
+      "additionalProperties": false,
+      "properties": {
+        "path": {
+          "type": "string"
+        },
+        "sessionId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "path",
+        "sessionId"
+      ],
+      "type": "object"
+    },
+    "PlanGetResult": {
+      "additionalProperties": false,
+      "properties": {
+        "content": {
+          "type": "string"
+        },
+        "path": {
+          "type": "string"
+        },
+        "title": {
+          "type": "string"
+        },
+        "truncated": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "content",
+        "path",
+        "title"
+      ],
+      "type": "object"
+    },
+    "PlanRespondParams": {
+      "additionalProperties": false,
+      "properties": {
+        "action": {
+          "type": "string"
+        },
+        "comments": {
+          "items": {
+            "$ref": "#/$defs/PlanComment"
+          },
+          "type": "array"
+        },
+        "path": {
+          "type": "string"
+        },
+        "sessionId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "action",
+        "path",
+        "sessionId"
+      ],
+      "type": "object"
+    },
+    "PlanRespondResult": {
+      "additionalProperties": false,
+      "properties": {
+        "mode": {
+          "type": "string"
+        },
+        "turnId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "mode",
+        "turnId"
       ],
       "type": "object"
     },
@@ -3670,6 +3797,9 @@
     "TranscriptEntry": {
       "additionalProperties": false,
       "properties": {
+        "plan": {
+          "$ref": "#/$defs/PlanCard"
+        },
         "role": {
           "type": "string"
         },

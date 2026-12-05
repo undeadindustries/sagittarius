@@ -17,8 +17,8 @@ import (
 	"github.com/undeadindustries/sagittarius/internal/agent"
 	"github.com/undeadindustries/sagittarius/internal/config"
 	"github.com/undeadindustries/sagittarius/internal/engine"
+	"github.com/undeadindustries/sagittarius/internal/planflow"
 	"github.com/undeadindustries/sagittarius/internal/promptimg"
-	"github.com/undeadindustries/sagittarius/internal/provider"
 	"github.com/undeadindustries/sagittarius/internal/slash"
 	"github.com/undeadindustries/sagittarius/internal/ui"
 	"github.com/undeadindustries/sagittarius/pkg/protocol"
@@ -353,25 +353,7 @@ func (ms *managedSession) Snapshot() protocol.SessionSnapshotResult {
 	pending := ms.pendingInteractionsLocked()
 	ms.mu.Unlock()
 
-	hist := ms.eng.Runner.History()
-	transcript := make([]protocol.TranscriptEntry, 0, len(hist))
-	for _, msg := range hist {
-		var parts []string
-		for _, p := range msg.Parts {
-			if p.Text != "" {
-				parts = append(parts, p.Text)
-			}
-		}
-		joined := strings.TrimSpace(strings.Join(parts, "\n"))
-		if joined == "" {
-			continue
-		}
-		role := "user"
-		if msg.Role == provider.RoleModel {
-			role = "assistant"
-		}
-		transcript = append(transcript, protocol.TranscriptEntry{Role: role, Text: joined})
-	}
+	transcript := buildSnapshotTranscript(ms.eng.Runner.History())
 
 	return protocol.SessionSnapshotResult{
 		Session:    ms.Handle(),
@@ -640,6 +622,20 @@ func (ms *managedSession) handleStreamEvent(turnCtx context.Context, turnID stri
 		ms.registerConfirmInteraction(turnCtx, turnID, ev)
 	case ui.StreamAskUser:
 		ms.registerAskInteraction(turnCtx, turnID, ev)
+	case ui.StreamPlanReady:
+		if ev.Plan != nil {
+			ms.emit(protocol.Event{
+				TurnID:     turnID,
+				Type:       protocol.EventPlanReady,
+				ToolName:   ev.ToolName,
+				ToolCallID: ev.ToolCallID,
+				Plan: &protocol.PlanCard{
+					Path:    ev.Plan.Path,
+					Title:   ev.Plan.Title,
+					Summary: ev.Plan.Summary,
+				},
+			})
+		}
 	}
 }
 
@@ -927,6 +923,9 @@ func (ms *managedSession) InvokeOperation(ctx context.Context, path []string, ar
 	if res.SubmitPrompt != "" {
 		submit := res.SubmitPrompt
 		completeGrill := res.CompleteGrillAfter
+		if kind, card, count, ok := planflow.ParseResponse(submit); ok {
+			ms.emitPlanResponseScrollback(kind, card, count, submit)
+		}
 		tid, err := ms.startTurnOpLocked(func(ctx context.Context) (<-chan ui.StreamEvent, error) {
 			events, err := ms.eng.Runner.RunTurn(ctx, submit)
 			if err != nil || !completeGrill {

@@ -765,6 +765,8 @@ func (s *Server) registerHandlers(conn *jsonrpc.Conn) {
 	s.registerSessionAware(conn, protocol.MethodOpsList, s.handleOpsList)
 	s.registerSessionAware(conn, protocol.MethodOpsInvoke, s.handleOpsInvoke)
 	s.registerSessionAware(conn, protocol.MethodComplete, s.handleComplete)
+	s.registerSessionAware(conn, protocol.MethodPlanGet, s.handlePlanGet)
+	s.registerSessionAware(conn, protocol.MethodPlanRespond, s.handlePlanRespond)
 
 	s.registerGuarded(conn, protocol.MethodSettingsSchema, s.handleSettingsSchema)
 	s.registerGuarded(conn, protocol.MethodSettingsGet, s.handleSettingsGet)

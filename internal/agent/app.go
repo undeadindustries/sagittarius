@@ -2026,6 +2026,15 @@ func (h *appHooks) ForkSession() (string, string, error) {
 	return h.app.runner.ForkSession()
 }
 
+// SetInteractionMode switches the active interaction mode using the same
+// per-mode provider and model routing as the /mode slash command.
+func (a *App) SetInteractionMode(ctx context.Context, mode modes.Mode) (string, error) {
+	if a == nil || a.deps.Hooks == nil {
+		return "", fmt.Errorf("app hooks not initialized")
+	}
+	return a.deps.Hooks.SetInteractionMode(ctx, mode)
+}
+
 func (h *appHooks) SetInteractionMode(ctx context.Context, mode modes.Mode) (string, error) {
 	if h.app == nil || h.app.runner == nil {
 		return "", fmt.Errorf("runner not available")
