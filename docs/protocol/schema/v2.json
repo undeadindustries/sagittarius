@@ -331,6 +331,9 @@
         "startedAt": {
           "type": "string"
         },
+        "tcp": {
+          "$ref": "#/$defs/TCPListenerInfo"
+        },
         "version": {
           "type": "string"
         }
@@ -366,6 +369,22 @@
       },
       "required": [
         "shuttingDown"
+      ],
+      "type": "object"
+    },
+    "DaemonTLSReloadResult": {
+      "additionalProperties": false,
+      "properties": {
+        "closedConnections": {
+          "type": "integer"
+        },
+        "reloaded": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "closedConnections",
+        "reloaded"
       ],
       "type": "object"
     },
@@ -1176,6 +1195,9 @@
         "hostOS": {
           "type": "string"
         },
+        "principal": {
+          "$ref": "#/$defs/PrincipalInfo"
+        },
         "protocolVersion": {
           "type": "integer"
         }
@@ -1890,6 +1912,29 @@
       "required": [
         "name",
         "version"
+      ],
+      "type": "object"
+    },
+    "PrincipalInfo": {
+      "additionalProperties": false,
+      "properties": {
+        "capabilities": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "name": {
+          "type": "string"
+        },
+        "transport": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "capabilities",
+        "name",
+        "transport"
       ],
       "type": "object"
     },
@@ -3457,6 +3502,27 @@
         "label",
         "personality",
         "variant"
+      ],
+      "type": "object"
+    },
+    "TCPListenerInfo": {
+      "additionalProperties": false,
+      "properties": {
+        "active": {
+          "type": "boolean"
+        },
+        "error": {
+          "type": "string"
+        },
+        "listen": {
+          "type": "string"
+        },
+        "warnAllInterfaces": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "active"
       ],
       "type": "object"
     },

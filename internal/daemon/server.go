@@ -29,6 +29,7 @@ import (
 	"github.com/undeadindustries/sagittarius/internal/remote"
 	"github.com/undeadindustries/sagittarius/internal/session"
 	"github.com/undeadindustries/sagittarius/internal/storage"
+	"github.com/undeadindustries/sagittarius/internal/tlsca"
 	"github.com/undeadindustries/sagittarius/internal/tools"
 	"github.com/undeadindustries/sagittarius/internal/ui"
 	"github.com/undeadindustries/sagittarius/internal/version"
@@ -74,6 +75,14 @@ type ServerOptions struct {
 	// ProvisionFunc installs or upgrades the remote sagittarius binary after
 	// explicit confirmation.
 	ProvisionFunc func(ctx context.Context, hostID string, prof config.RemoteHostProfile) (protocol.RemoteProvisionResult, error)
+	// TCPConfig optionally overrides global daemon.tcp settings (used by tests).
+	TCPConfig *config.DaemonTCPSettings
+	// TLSStore optionally overrides the default <home>/daemon/tls store (used by tests).
+	TLSStore *tlsca.Store
+	// TCPHandshakeTimeout overrides the default 10s mTLS handshake deadline.
+	TCPHandshakeTimeout time.Duration
+	// MaxTCPConns overrides the default concurrent TCP connection cap (32).
+	MaxTCPConns int
 }
 
 const (
@@ -111,6 +120,11 @@ type Server struct {
 
 	mu              sync.Mutex
 	ln              net.Listener
+	tcpLn           net.Listener
+	tcpStatus       *protocol.TCPListenerInfo
+	tlsStore        *tlsca.Store
+	tlsReg          *tlsca.Registry
+	tcpConns        map[string][]*tcpConnEntry
 	sessions        map[string]*managedSession
 	proxiedSessions map[string]*proxiedRemoteSession
 	brainPeers      map[string]*brainRemotePeer
@@ -166,6 +180,7 @@ func NewServer(opts ServerOptions) (*Server, error) {
 		proxiedSessions: make(map[string]*proxiedRemoteSession),
 		brainPeers:      make(map[string]*brainRemotePeer),
 		conns:           make(map[*jsonrpc.Conn]struct{}),
+		tcpConns:        make(map[string][]*tcpConnEntry),
 		doneCh:          make(chan struct{}),
 	}
 	s.remotePool = remote.NewPool(remote.PoolOptions{
@@ -230,6 +245,7 @@ func (s *Server) ServeListener(ctx context.Context, ln net.Listener) error {
 	if !s.opts.SkipLoginShellEnv {
 		s.PrewarmRegisteredProjects()
 	}
+	s.startConfiguredTCPListener(ctx)
 
 	go func() {
 		select {
@@ -304,6 +320,7 @@ func (s *Server) Close() error {
 	s.bgCancel()
 
 	ln := s.ln
+	tcpLn := s.tcpLn
 	conns := make([]*jsonrpc.Conn, 0, len(s.conns))
 	for c := range s.conns {
 		conns = append(conns, c)
@@ -327,6 +344,9 @@ func (s *Server) Close() error {
 
 	if ln != nil {
 		_ = ln.Close()
+	}
+	if tcpLn != nil {
+		_ = tcpLn.Close()
 	}
 	for _, ms := range sessions {
 		_ = ms.Close("daemon_shutdown")
@@ -619,6 +639,7 @@ func (s *Server) descriptor(drainIfIdle bool) protocol.DaemonDescriptor {
 		ActiveSessions: sessCount,
 		ActiveTurns:    turnCount,
 		RestartPending: skew,
+		TCP:            s.tcpStatusCopy(),
 	}
 }
 
@@ -626,6 +647,7 @@ func (s *Server) registerHandlers(conn *jsonrpc.Conn) {
 	s.registerGuarded(conn, protocol.MethodInitialize, s.handleInitialize)
 	s.registerGuarded(conn, protocol.MethodDaemonInfo, s.handleDaemonInfo)
 	s.registerGuarded(conn, protocol.MethodDaemonShutdown, s.handleDaemonShutdown)
+	s.registerGuarded(conn, protocol.MethodDaemonTLSReload, s.handleDaemonTLSReload)
 
 	s.registerGuarded(conn, protocol.MethodProjectList, s.handleProjectList)
 	s.registerGuarded(conn, protocol.MethodProjectOpen, s.handleProjectOpen)
@@ -689,6 +711,7 @@ func (s *Server) handleInitialize(ctx context.Context, raw json.RawMessage) (any
 		CredentialBackend: credentials.DescribeStorage(ctx),
 		HostOS:            runtime.GOOS,
 		HostArch:          runtime.GOARCH,
+		Principal:         principalInfoFor(principalFrom(ctx)),
 	}, nil
 }
 

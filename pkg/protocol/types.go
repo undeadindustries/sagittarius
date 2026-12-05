@@ -6,17 +6,34 @@ type PeerInfo struct {
 	Version string `json:"version"`
 }
 
+// TCPListenerInfo summarizes the status of the opt-in TCP + mTLS listener.
+type TCPListenerInfo struct {
+	Listen            string `json:"listen,omitempty"`
+	Active            bool   `json:"active"`
+	Error             string `json:"error,omitempty"`
+	WarnAllInterfaces bool   `json:"warnAllInterfaces,omitempty"`
+}
+
+// PrincipalInfo describes the authenticated identity and granted capabilities
+// of the current client connection.
+type PrincipalInfo struct {
+	Transport    string   `json:"transport"`
+	Name         string   `json:"name"`
+	Capabilities []string `json:"capabilities"`
+}
+
 // DaemonDescriptor describes the running daemon instance.
 type DaemonDescriptor struct {
-	Version        string `json:"version"`
-	Commit         string `json:"commit,omitempty"`
-	PID            int    `json:"pid"`
-	StartedAt      string `json:"startedAt"`
-	Home           string `json:"home"`
-	SocketPath     string `json:"socketPath,omitempty"`
-	ActiveSessions int    `json:"activeSessions"`
-	ActiveTurns    int    `json:"activeTurns"`
-	RestartPending bool   `json:"restartPending,omitempty"`
+	Version        string           `json:"version"`
+	Commit         string           `json:"commit,omitempty"`
+	PID            int              `json:"pid"`
+	StartedAt      string           `json:"startedAt"`
+	Home           string           `json:"home"`
+	SocketPath     string           `json:"socketPath,omitempty"`
+	ActiveSessions int              `json:"activeSessions"`
+	ActiveTurns    int              `json:"activeTurns"`
+	RestartPending bool             `json:"restartPending,omitempty"`
+	TCP            *TCPListenerInfo `json:"tcp,omitempty"`
 }
 
 // Capabilities advertises optional protocol features supported by a peer.
@@ -43,6 +60,13 @@ type InitializeResult struct {
 	CredentialBackend string           `json:"credentialBackend,omitempty"`
 	HostOS            string           `json:"hostOS"`
 	HostArch          string           `json:"hostArch"`
+	Principal         *PrincipalInfo   `json:"principal,omitempty"`
+}
+
+// DaemonTLSReloadResult summarizes the effect of daemon/tls.reload.
+type DaemonTLSReloadResult struct {
+	Reloaded          bool `json:"reloaded"`
+	ClosedConnections int  `json:"closedConnections"`
 }
 
 // DaemonShutdownParams configures daemon/shutdown.

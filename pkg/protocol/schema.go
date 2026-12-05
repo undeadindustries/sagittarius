@@ -13,9 +13,12 @@ func GenerateSchema() ([]byte, error) {
 	roots := []any{
 		InitializeParams{},
 		InitializeResult{},
+		PrincipalInfo{},
 		DaemonDescriptor{},
+		TCPListenerInfo{},
 		DaemonShutdownParams{},
 		DaemonShutdownResult{},
+		DaemonTLSReloadResult{},
 		ProjectListResult{},
 		ProjectOpenParams{},
 		ProjectCreateParams{},
