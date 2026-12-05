@@ -41,7 +41,11 @@ type preOutputAttempt struct {
 	retryable bool
 	// retryAfter overrides the default backoff when positive (e.g. Retry-After).
 	retryAfter time.Duration
-	err        error
+	// onTransportRetry, when non-nil, is called before sleeping when a pre-output
+	// attempt fails with a transient transport error (e.g. to flush stale pooled
+	// keep-alive sockets after a VPN or Wi-Fi route change).
+	onTransportRetry func()
+	err              error
 }
 
 // runWithPreOutputRetry runs attemptFn and retries up to maxPreOutputRetries
@@ -63,11 +67,15 @@ func runWithPreOutputRetry(
 		if res.emitted || retry >= maxPreOutputRetries {
 			return res.err
 		}
-		if !res.retryable && !isTransientTransportError(res.err) {
+		isTransport := isTransientTransportError(res.err)
+		if !res.retryable && !isTransport {
 			return res.err
 		}
 		if ctx.Err() != nil {
 			return ctx.Err()
+		}
+		if isTransport && res.onTransportRetry != nil {
+			res.onTransportRetry()
 		}
 
 		notice := formatRetryNotice(providerID, retry+1, maxPreOutputRetries)

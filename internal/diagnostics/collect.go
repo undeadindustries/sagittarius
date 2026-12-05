@@ -39,6 +39,10 @@ type Finding struct {
 type Report struct {
 	Findings     []Finding
 	MissingTools []MissingTool
+	// ExecutionErrors records check timeouts or subprocess launch failures that
+	// prevented a check from evaluating the code (user-visible, never sent to the
+	// model as code defects).
+	ExecutionErrors []string
 }
 
 // MissingTool represents a tool that was required but not found or not approved.
@@ -422,7 +426,8 @@ var registry = []Language{
 			{Name: "mypy", Command: "mypy", Args: []string{}, Severity: SeverityError, Precondition: hasMypyConfig, PreconditionFS: hasMypyConfigFS, InstallHint: "pip install mypy"},
 		},
 		Server: &ServerSpec{
-			Command:     "pyright",
+			Command:     "pyright-langserver",
+			Args:        []string{"--stdio"},
 			InstallHint: "npm install -g pyright",
 		},
 	},
@@ -698,14 +703,34 @@ func findRootFS(fsys ProbeFS, startDir, wsRoot string, markers []string) string 
 	return ""
 }
 
+const maxLSPBudget = 15 * time.Second
+
+func lspSubContext(parent context.Context, totalTimeout time.Duration) (context.Context, context.CancelFunc) {
+	if totalTimeout <= 0 {
+		return context.WithTimeout(parent, maxLSPBudget)
+	}
+	budget := min(totalTimeout/3, maxLSPBudget)
+	if budget < 2*time.Second && totalTimeout >= 4*time.Second {
+		budget = 2 * time.Second
+	}
+	if budget <= 0 {
+		return context.WithCancel(parent)
+	}
+	return context.WithTimeout(parent, budget)
+}
+
 // Collect runs post-write diagnostics on the given files.
 func Collect(ctx context.Context, opts Options) (Report, error) {
 	if len(opts.Paths) == 0 {
 		return Report{}, nil
 	}
 
-	runCtx, cancel := context.WithTimeout(ctx, opts.Timeout)
-	defer cancel()
+	runCtx := ctx
+	var cancel context.CancelFunc
+	if opts.Timeout > 0 {
+		runCtx, cancel = context.WithTimeout(ctx, opts.Timeout)
+		defer cancel()
+	}
 
 	var r Report
 	seenMissing := make(map[string]bool)
@@ -763,10 +788,14 @@ func Collect(ctx context.Context, opts Options) (Report, error) {
 			runDir = t.Dir
 		}
 
-		// LSP diagnostics (if available) replace module checks.
+		// LSP diagnostics (if available) replace module checks. Cap LSP to a
+		// bounded slice of the overall timeout so a wedged language server can
+		// never starve fast CLI file checks like ruff or gofmt.
 		lspHandled := false
-		if opts.LSP != nil && t.Lang.Server != nil {
-			findings, err := opts.LSP.Diagnostics(runCtx, runDir, t.Files)
+		if opts.LSP != nil && t.Lang.Server != nil && runCtx.Err() == nil {
+			lspCtx, lspCancel := lspSubContext(runCtx, opts.Timeout)
+			findings, err := opts.LSP.Diagnostics(lspCtx, runDir, t.Files)
+			lspCancel()
 			if err == nil {
 				r.Findings = append(r.Findings, findings...)
 				lspHandled = true
@@ -777,6 +806,10 @@ func Collect(ctx context.Context, opts Options) (Report, error) {
 
 		// File checks (lint, format) always run
 		for _, check := range t.Lang.FileChecks {
+			if err := runCtx.Err(); err != nil {
+				r.ExecutionErrors = append(r.ExecutionErrors, fmt.Sprintf("[%s] check timed out before running (%v)", check.Name, err))
+				break
+			}
 			tool, err := tr.resolve(runDir, check)
 			if err != nil {
 				if !seenMissing[check.Command] {
@@ -816,8 +849,12 @@ func Collect(ctx context.Context, opts Options) (Report, error) {
 			}
 			argv := append(slices.Clone(tool.Args), relPaths...)
 
-			ok, _, output := checks.RunWith(runCtx, runDir, opts.Env, opts.Runner, cc, argv)
+			ok, exitCode, output := checks.RunWith(runCtx, runDir, opts.Env, opts.Runner, cc, argv)
 			if !ok {
+				if exitCode == -1 && (runCtx.Err() != nil || isExecutionTimeoutOutput(output)) {
+					r.ExecutionErrors = append(r.ExecutionErrors, fmt.Sprintf("[%s] %s", tool.Name, output))
+					continue
+				}
 				r.Findings = append(r.Findings, Finding{
 					Tool:     tool.Name,
 					Severity: tool.Severity,
@@ -829,6 +866,10 @@ func Collect(ctx context.Context, opts Options) (Report, error) {
 		// Module checks (vet, build) run if enabled and not subsumed by LSP
 		if opts.ModuleWide && !lspHandled && t.Root != "" {
 			for _, check := range t.Lang.ModuleChecks {
+				if err := runCtx.Err(); err != nil {
+					r.ExecutionErrors = append(r.ExecutionErrors, fmt.Sprintf("[%s] check timed out before running (%v)", check.Name, err))
+					break
+				}
 				tool, err := tr.resolve(runDir, check)
 				if err != nil {
 					if !seenMissing[check.Command] {
@@ -852,8 +893,12 @@ func Collect(ctx context.Context, opts Options) (Report, error) {
 					FailOnOutput: tool.FailOnOutput,
 				}
 
-				ok, _, output := checks.RunWith(runCtx, runDir, opts.Env, opts.Runner, cc, tool.Args) // Module checks don't get relPaths
+				ok, exitCode, output := checks.RunWith(runCtx, runDir, opts.Env, opts.Runner, cc, tool.Args) // Module checks don't get relPaths
 				if !ok {
+					if exitCode == -1 && (runCtx.Err() != nil || isExecutionTimeoutOutput(output)) {
+						r.ExecutionErrors = append(r.ExecutionErrors, fmt.Sprintf("[%s] %s", tool.Name, output))
+						continue
+					}
 					r.Findings = append(r.Findings, Finding{
 						Tool:     tool.Name,
 						Severity: tool.Severity,
@@ -865,4 +910,10 @@ func Collect(ctx context.Context, opts Options) (Report, error) {
 	}
 
 	return r, nil
+}
+
+func isExecutionTimeoutOutput(output string) bool {
+	lower := strings.ToLower(output)
+	return strings.Contains(lower, context.DeadlineExceeded.Error()) ||
+		strings.Contains(lower, context.Canceled.Error())
 }

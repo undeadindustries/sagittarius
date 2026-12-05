@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"net/http"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -13,6 +14,7 @@ import (
 
 	"cloud.google.com/go/auth"
 	"cloud.google.com/go/auth/credentials"
+	"cloud.google.com/go/auth/httptransport"
 	"google.golang.org/genai"
 
 	"github.com/undeadindustries/sagittarius/internal/config"
@@ -199,16 +201,42 @@ func serviceAccountConnection(sa creds.ServiceAccount, source string, opts *cred
 
 // NewClient builds a genai client on the Vertex AI backend for conn.
 func (conn VertexConnection) NewClient(ctx context.Context) (*genai.Client, error) {
+	client, _, err := conn.newClientWithHTTP(ctx)
+	return client, err
+}
+
+func (conn VertexConnection) newClientWithHTTP(ctx context.Context) (*genai.Client, *http.Client, error) {
+	var hc *http.Client
+	if conn.credentials != nil {
+		quotaProjectID, err := conn.credentials.QuotaProjectID(ctx)
+		if err != nil {
+			return nil, nil, fmt.Errorf("create Vertex AI client: resolve quota project: %w", err)
+		}
+		var hdr http.Header
+		if quotaProjectID != "" {
+			hdr = http.Header{"X-Goog-User-Project": []string{quotaProjectID}}
+		}
+		built, err := httptransport.NewClient(&httptransport.Options{
+			Credentials:      conn.credentials,
+			BaseRoundTripper: newProviderTransport(),
+			Headers:          hdr,
+		})
+		if err != nil {
+			return nil, nil, fmt.Errorf("create Vertex AI HTTP client: %w", err)
+		}
+		hc = built
+	}
 	client, err := genai.NewClient(ctx, &genai.ClientConfig{
 		Backend:     genai.BackendVertexAI,
 		Project:     conn.Project,
 		Location:    conn.Location,
 		Credentials: conn.credentials,
+		HTTPClient:  hc,
 	})
 	if err != nil {
-		return nil, fmt.Errorf("create Vertex AI client: %w", err)
+		return nil, nil, fmt.Errorf("create Vertex AI client: %w", err)
 	}
-	return client, nil
+	return client, hc, nil
 }
 
 // vertexCacheIdentity identifies the Vertex inputs for the generator cache
@@ -236,12 +264,13 @@ func newGeminiVertexGenerator(ctx context.Context, endpoint EndpointConfig) (Con
 	if err != nil {
 		return nil, err
 	}
-	client, err := conn.NewClient(ctx)
+	client, hc, err := conn.newClientWithHTTP(ctx)
 	if err != nil {
 		return nil, err
 	}
 	gen, err := NewGeminiGenerator(ctx, GeminiConfig{
 		Client:            client,
+		HTTPClient:        hc,
 		Model:             endpoint.Model,
 		Timeout:           endpoint.Timeout,
 		ProviderID:        endpoint.ProviderID,

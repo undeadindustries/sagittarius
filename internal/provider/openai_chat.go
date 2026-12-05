@@ -58,7 +58,7 @@ func NewOpenAIChatGenerator(cfg OpenAIChatConfig) (*OpenAIChatGenerator, error) 
 	}
 	client := cfg.HTTPClient
 	if client == nil {
-		client = &http.Client{}
+		client = newProviderHTTPClient()
 	}
 	parseMode := cfg.ToolCallParsing
 	if parseMode == "" {
@@ -129,7 +129,9 @@ func (g *OpenAIChatGenerator) GenerateContentStream(
 	go func() {
 		defer close(ch)
 		err := runWithPreOutputRetry(ctx, g.providerID, ch, g.retryBackoffs, func() preOutputAttempt {
-			return g.streamOnce(ctx, body, requireArgs, ch)
+			res := g.streamOnce(ctx, body, requireArgs, ch)
+			res.onTransportRetry = func() { closeIdleConnections(g.client) }
+			return res
 		})
 		if err != nil {
 			ch <- StreamResponse{Error: err}

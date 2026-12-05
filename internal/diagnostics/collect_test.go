@@ -713,3 +713,83 @@ func TestCollectUsesOptionsEnvPATH(t *testing.T) {
 		t.Fatalf("expected custom ruff finding from Options.Env PATH, got findings=%+v missing=%+v", rep.Findings, rep.MissingTools)
 	}
 }
+
+type slowStallingDiagnoser struct{}
+
+func (slowStallingDiagnoser) Diagnostics(ctx context.Context, _ string, _ []string) ([]Finding, error) {
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+func TestPythonServerSpecAndLSPBudgetIsolation(t *testing.T) {
+	lang := FindLanguage("tool.py")
+	if lang == nil || lang.Server == nil {
+		t.Fatal("expected python language ServerSpec")
+	}
+	if lang.Server.Command != "pyright-langserver" || len(lang.Server.Args) != 1 || lang.Server.Args[0] != "--stdio" {
+		t.Fatalf("python ServerSpec = %+v, want pyright-langserver --stdio", lang.Server)
+	}
+
+	ws := t.TempDir()
+	if err := os.WriteFile(filepath.Join(ws, "pyproject.toml"), []byte("[project]\nname = \"demo\"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(ws, "app.py"), []byte("x = 1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	binDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(binDir, "ruff"), []byte("#!/bin/sh\nif [ \"$1\" = \"check\" ]; then\n  echo \"app.py:1:1: F401 unused\"\n  exit 1\nfi\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// Even when the LSP server hangs until its sub-budget expires, ruff must
+	// still get remaining budget and run instead of failing with deadline exceeded.
+	rep, err := Collect(context.Background(), Options{
+		Root:            ws,
+		Paths:           []string{"app.py"},
+		Timeout:         3 * time.Second,
+		LSP:             slowStallingDiagnoser{},
+		RepoLocalPolicy: RepoLocalAllow,
+		Env:             []string{"PATH=" + binDir + ":/bin:/usr/bin"},
+	})
+	if err != nil {
+		t.Fatalf("Collect: %v", err)
+	}
+	if len(rep.ExecutionErrors) != 0 {
+		t.Fatalf("unexpected ExecutionErrors: %v", rep.ExecutionErrors)
+	}
+	if len(rep.Findings) != 1 || !strings.Contains(rep.Findings[0].Message, "F401") {
+		t.Fatalf("expected ruff F401 finding after LSP sub-budget timeout, got %+v", rep.Findings)
+	}
+}
+
+func TestCollectClassifiesCheckTimeoutsAsExecutionErrors(t *testing.T) {
+	ws := t.TempDir()
+	if err := os.WriteFile(filepath.Join(ws, "pyproject.toml"), []byte("[project]\nname = \"demo\"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(ws, "app.py"), []byte("x = 1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	binDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(binDir, "ruff"), []byte("#!/bin/sh\nsleep 5\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	rep, err := Collect(context.Background(), Options{
+		Root:            ws,
+		Paths:           []string{"app.py"},
+		Timeout:         150 * time.Millisecond,
+		RepoLocalPolicy: RepoLocalAllow,
+		Env:             []string{"PATH=" + binDir + ":/bin:/usr/bin"},
+	})
+	if err != nil {
+		t.Fatalf("Collect: %v", err)
+	}
+	if len(rep.Findings) != 0 {
+		t.Fatalf("timed-out check must not appear in model Findings, got %+v", rep.Findings)
+	}
+	if len(rep.ExecutionErrors) == 0 {
+		t.Fatalf("expected ExecutionErrors to record timed-out check")
+	}
+}

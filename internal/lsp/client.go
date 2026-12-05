@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -43,6 +44,10 @@ type ClientOptions struct {
 	ReadFile     ReadFileFunc
 }
 
+// ErrServerClosed indicates the LSP server closed its stdout stream before
+// replying to an in-flight request.
+var ErrServerClosed = errors.New("lsp: server closed connection")
+
 // Client is a generic JSON-RPC over stdio LSP client.
 type Client struct {
 	proc     *ProcessHandle
@@ -50,10 +55,12 @@ type Client struct {
 	out      io.ReadCloser
 	cancel   context.CancelFunc
 	readFile ReadFileFunc
+	doneCh   chan struct{}
 
 	reqID atomic.Int64
 
 	mu       sync.Mutex
+	closed   bool
 	pending  map[int64]chan *responseMsg
 	diags    map[string][]diagnostics.Finding
 	diagCond *sync.Cond
@@ -157,6 +164,7 @@ func StartWithOptions(ctx context.Context, rootDir string, opts ClientOptions, c
 		out:         proc.Stdout,
 		cancel:      cancel,
 		readFile:    readFile,
+		doneCh:      make(chan struct{}),
 		pending:     make(map[int64]chan *responseMsg),
 		diags:       make(map[string][]diagnostics.Finding),
 		docVersions: make(map[string]int),
@@ -298,11 +306,26 @@ func (c *Client) call(ctx context.Context, method string, params any) (json.RawM
 	select {
 	case <-ctx.Done():
 		return nil, ctx.Err()
+	case <-c.doneCh:
+		return nil, ErrServerClosed
 	case res := <-ch:
 		if res.Error != nil {
 			return nil, fmt.Errorf("lsp error: %s", string(*res.Error))
 		}
 		return res.Result, nil
+	}
+}
+
+// Alive reports whether the LSP server stdout read loop is still running.
+func (c *Client) Alive() bool {
+	if c == nil {
+		return false
+	}
+	select {
+	case <-c.doneCh:
+		return false
+	default:
+		return true
 	}
 }
 
@@ -322,6 +345,15 @@ func (c *Client) notify(method string, params any) error {
 }
 
 func (c *Client) readLoop() {
+	defer func() {
+		c.mu.Lock()
+		if !c.closed {
+			c.closed = true
+			close(c.doneCh)
+		}
+		c.diagCond.Broadcast()
+		c.mu.Unlock()
+	}()
 	reader := bufio.NewReader(c.out)
 	for {
 		// Read headers
@@ -531,12 +563,16 @@ func (c *Client) Diagnostics(ctx context.Context, absPaths []string) ([]diagnost
 	}()
 
 	c.mu.Lock()
-	for !c.allArrivedLocked(uris) && waitCtx.Err() == nil {
+	for !c.allArrivedLocked(uris) && waitCtx.Err() == nil && !c.closed {
 		c.diagCond.Wait()
 	}
+	dead := c.closed && !c.allArrivedLocked(uris)
 	findings := c.collectLocked(uris)
 	c.mu.Unlock()
 
+	if dead {
+		return findings, ErrServerClosed
+	}
 	return findings, nil
 }
 

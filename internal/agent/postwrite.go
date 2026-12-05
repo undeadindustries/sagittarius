@@ -75,7 +75,11 @@ func (r *Runner) runPostWriteChecks(ctx context.Context, emit func(ui.StreamEven
 	}
 
 	if len(modelFeedback) == 0 {
-		emit(ui.StreamEvent{Type: ui.StreamInfo, Text: "Checks passed."})
+		if len(report.ExecutionErrors) == 0 {
+			emit(ui.StreamEvent{Type: ui.StreamInfo, Text: "Checks passed."})
+		} else {
+			emit(ui.StreamEvent{Type: ui.StreamInfo, Text: "Post-write checks timed out; skipping automated lint feedback."})
+		}
 		for _, msg := range userFeedback {
 			emit(ui.StreamEvent{Type: ui.StreamInfo, Text: msg})
 		}
@@ -132,6 +136,10 @@ func classifyFindings(report diagnostics.Report) (modelFeedback, userFeedback []
 		} else {
 			userFeedback = append(userFeedback, fmt.Sprintf("Missing tool: %s", t.Name))
 		}
+	}
+
+	for _, execErr := range report.ExecutionErrors {
+		userFeedback = append(userFeedback, fmt.Sprintf("Check execution warning: %s", execErr))
 	}
 
 	return modelFeedback, userFeedback

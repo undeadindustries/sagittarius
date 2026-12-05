@@ -82,7 +82,14 @@ func (p *Pool) GetOrCreate(ctx context.Context, rootDir string, spec *diagnostic
 		entry.last = time.Now()
 		p.mu.Unlock()
 		<-entry.ready
-		return entry.client, entry.err
+		if entry.err == nil && entry.client != nil && entry.client.Alive() {
+			return entry.client, nil
+		}
+		// Evict a dead or failed pooled server so the next attempt respawns cleanly.
+		p.mu.Lock()
+		if p.clients[key] == entry {
+			delete(p.clients, key)
+		}
 	}
 
 	if len(p.clients) >= p.MaxClients {

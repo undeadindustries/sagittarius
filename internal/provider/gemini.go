@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"strings"
 	"time"
 
@@ -81,6 +82,7 @@ func (a *modelPartsAccumulator) parts() []Part {
 // GeminiGenerator streams content from the Gemini API (BackendGeminiAPI).
 type GeminiGenerator struct {
 	streamer          geminiStreamer
+	httpClient        *http.Client
 	model             string
 	timeout           time.Duration
 	providerID        string
@@ -90,10 +92,11 @@ type GeminiGenerator struct {
 
 // GeminiConfig holds runtime options for a GeminiGenerator.
 type GeminiConfig struct {
-	APIKey   string
-	Model    string
-	Timeout  time.Duration
-	Streamer geminiStreamer
+	APIKey     string
+	Model      string
+	Timeout    time.Duration
+	Streamer   geminiStreamer
+	HTTPClient *http.Client
 	// Client is a pre-built genai client (the Vertex AI backend builds one
 	// with Google credentials). When set, APIKey is ignored.
 	Client *genai.Client
@@ -105,6 +108,7 @@ type GeminiConfig struct {
 
 // NewGeminiGenerator constructs a GeminiGenerator backed by the official genai SDK.
 func NewGeminiGenerator(ctx context.Context, cfg GeminiConfig) (*GeminiGenerator, error) {
+	hc := cfg.HTTPClient
 	if cfg.Streamer == nil && cfg.Client != nil {
 		cfg.Streamer = newGeminiStreamerFromClient(cfg.Client)
 	}
@@ -112,9 +116,13 @@ func NewGeminiGenerator(ctx context.Context, cfg GeminiConfig) (*GeminiGenerator
 		if cfg.APIKey == "" {
 			return nil, fmt.Errorf("gemini generator: api key is required")
 		}
+		if hc == nil {
+			hc = newProviderHTTPClient()
+		}
 		client, err := genai.NewClient(ctx, &genai.ClientConfig{
-			Backend: genai.BackendGeminiAPI,
-			APIKey:  cfg.APIKey,
+			Backend:    genai.BackendGeminiAPI,
+			APIKey:     cfg.APIKey,
+			HTTPClient: hc,
 		})
 		if err != nil {
 			return nil, fmt.Errorf("create gemini client: %w", err)
@@ -129,6 +137,7 @@ func NewGeminiGenerator(ctx context.Context, cfg GeminiConfig) (*GeminiGenerator
 
 	return &GeminiGenerator{
 		streamer:          cfg.Streamer,
+		httpClient:        hc,
 		model:             cfg.Model,
 		timeout:           cfg.Timeout,
 		providerID:        cfg.ProviderID,
@@ -161,7 +170,9 @@ func (g *GeminiGenerator) GenerateContentStream(
 	go func() {
 		defer close(ch)
 		err := runWithPreOutputRetry(ctx, g.providerID, ch, g.retryBackoffs, func() preOutputAttempt {
-			return g.streamOnce(ctx, model, contents, cfg, ch)
+			res := g.streamOnce(ctx, model, contents, cfg, ch)
+			res.onTransportRetry = func() { closeIdleConnections(g.httpClient) }
+			return res
 		})
 		if err != nil {
 			var stall *StallError

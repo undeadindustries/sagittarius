@@ -79,7 +79,7 @@ func NewOpenAIResponsesGenerator(cfg OpenAIResponsesConfig) (*OpenAIResponsesGen
 	}
 	client := cfg.HTTPClient
 	if client == nil {
-		client = &http.Client{}
+		client = newProviderHTTPClient()
 	}
 	return &OpenAIResponsesGenerator{
 		client:               client,
@@ -140,6 +140,7 @@ func (g *OpenAIResponsesGenerator) GenerateContentStream(
 					}
 				}
 			}
+			res.onTransportRetry = func() { closeIdleConnections(g.client) }
 			return res
 		})
 		if err != nil {

@@ -2,6 +2,7 @@ package lsp
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -158,4 +159,26 @@ func TestClientDiagnosticsConcurrent(t *testing.T) {
 		}(i)
 	}
 	wg.Wait()
+}
+
+func TestStartFailsPromptlyOnNonLSPCommandEOF(t *testing.T) {
+	root := t.TempDir()
+	binDir := t.TempDir()
+	nonLSP := filepath.Join(binDir, "fake-batch-cli")
+	if err := os.WriteFile(nonLSP, []byte("#!/bin/sh\necho '0 errors, 0 warnings'\nexit 0\n"), 0o755); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	start := time.Now()
+	_, err := Start(ctx, root, nonLSP)
+	elapsed := time.Since(start)
+	if !errors.Is(err, ErrServerClosed) {
+		t.Fatalf("Start err = %v, want ErrServerClosed", err)
+	}
+	if elapsed > 2*time.Second {
+		t.Fatalf("Start took %v on immediate stdout EOF; expected prompt failure (<2s)", elapsed)
+	}
 }

@@ -65,7 +65,7 @@ func NewAnthropicGenerator(cfg AnthropicConfig) (*AnthropicGenerator, error) {
 	}
 	client := cfg.HTTPClient
 	if client == nil {
-		client = &http.Client{}
+		client = newProviderHTTPClient()
 	}
 	return &AnthropicGenerator{
 		client:               client,
@@ -179,6 +179,7 @@ func (g *AnthropicGenerator) streamWithRetry(ctx context.Context, plan Anthropic
 				}
 			}
 		}
+		res.onTransportRetry = func() { closeIdleConnections(g.client) }
 		return res
 	})
 }

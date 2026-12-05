@@ -10,8 +10,10 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -32,6 +34,18 @@ func TestIsTransientTransportError(t *testing.T) {
 		{name: "string unexpected EOF from SDK", err: errors.New(`doRequest: Post "https://example.com": unexpected EOF`), want: true},
 		{name: "url.Error wrapping io.EOF", err: &url.Error{Op: "Post", URL: "https://example.com", Err: io.EOF}, want: true},
 		{name: "net.OpError read reset", err: &net.OpError{Op: "read", Net: "tcp", Err: errors.New("connection reset by peer")}, want: true},
+		{
+			name: "genai wrapped IPv6 read EHOSTUNREACH on VPN route change",
+			err: fmt.Errorf(
+				"doRequest: error sending request: %w",
+				&url.Error{
+					Op:  "Post",
+					URL: "https://generativelanguage.googleapis.com/v1beta/models/gemini-4-carbon:streamGenerateContent?alt=sse",
+					Err: &net.OpError{Op: "read", Net: "tcp", Err: os.NewSyscallError("read", syscall.EHOSTUNREACH)},
+				},
+			),
+			want: true,
+		},
 		{name: "http2 GOAWAY", err: errors.New("http2: server sent GOAWAY and closed the connection"), want: true},
 		{name: "http2 stream error", err: errors.New("stream error: stream ID 7; INTERNAL_ERROR"), want: true},
 		{name: "HTTP 500", err: &httpStatusError{Status: 500, Message: "internal"}, want: true},
@@ -517,5 +531,77 @@ func TestHTTPAdaptersPreOutputRetry(t *testing.T) {
 				t.Fatalf("%s: text=%q attempts=%d notices=%d err=%v", mode, text, attempts.Load(), notices, gotErr)
 			}
 		})
+	}
+}
+
+func TestRunWithPreOutputRetryFlushesIdlePoolOnlyOnTransportErrors(t *testing.T) {
+	t.Parallel()
+
+	t.Run("transport error invokes onTransportRetry before retry", func(t *testing.T) {
+		t.Parallel()
+		var flushes atomic.Int32
+		var calls atomic.Int32
+		ch := make(chan StreamResponse, 4)
+
+		err := runWithPreOutputRetry(context.Background(), "gemini-apikey", ch, []time.Duration{time.Millisecond}, func() preOutputAttempt {
+			if calls.Add(1) == 1 {
+				return preOutputAttempt{
+					err: &net.OpError{Op: "read", Net: "tcp", Err: os.NewSyscallError("read", syscall.EHOSTUNREACH)},
+					onTransportRetry: func() {
+						flushes.Add(1)
+					},
+				}
+			}
+			return preOutputAttempt{}
+		})
+		if err != nil {
+			t.Fatalf("runWithPreOutputRetry: %v", err)
+		}
+		if flushes.Load() != 1 || calls.Load() != 2 {
+			t.Fatalf("flushes=%d calls=%d, want 1 and 2", flushes.Load(), calls.Load())
+		}
+	})
+
+	t.Run("explicit retryable rate-limit keeps warm pool intact", func(t *testing.T) {
+		t.Parallel()
+		var flushes atomic.Int32
+		var calls atomic.Int32
+		ch := make(chan StreamResponse, 4)
+
+		err := runWithPreOutputRetry(context.Background(), "anthropic", ch, []time.Duration{time.Millisecond}, func() preOutputAttempt {
+			if calls.Add(1) == 1 {
+				return preOutputAttempt{
+					retryable: true,
+					err:       ErrQuotaExceeded,
+					onTransportRetry: func() {
+						flushes.Add(1)
+					},
+				}
+			}
+			return preOutputAttempt{}
+		})
+		if err != nil {
+			t.Fatalf("runWithPreOutputRetry: %v", err)
+		}
+		if flushes.Load() != 0 || calls.Load() != 2 {
+			t.Fatalf("flushes=%d calls=%d, want 0 and 2", flushes.Load(), calls.Load())
+		}
+	})
+}
+
+func TestNewProviderTransportConfiguresHTTP2HealthPingsAndIdleTimeout(t *testing.T) {
+	t.Parallel()
+	tr := newProviderTransport()
+	if !tr.ForceAttemptHTTP2 {
+		t.Fatal("expected ForceAttemptHTTP2=true")
+	}
+	if tr.IdleConnTimeout != providerIdleConnTimeout {
+		t.Fatalf("IdleConnTimeout = %v, want %v", tr.IdleConnTimeout, providerIdleConnTimeout)
+	}
+	if tr.DialContext == nil {
+		t.Fatal("expected custom Happy Eyeballs DialContext")
+	}
+	if tr.HTTP2 == nil || tr.HTTP2.SendPingTimeout != providerH2SendPingTimeout || tr.HTTP2.PingTimeout != providerH2PingTimeout {
+		t.Fatalf("HTTP2 = %+v, want SendPingTimeout=%v PingTimeout=%v", tr.HTTP2, providerH2SendPingTimeout, providerH2PingTimeout)
 	}
 }

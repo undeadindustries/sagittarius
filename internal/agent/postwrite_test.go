@@ -83,6 +83,16 @@ func TestClassifyFindings(t *testing.T) {
 			wantModelMessages: 1,
 			wantUserMessages:  2,
 		},
+		{
+			name: "execution errors (timeouts) are user-visible only, never sent to model",
+			report: diagnostics.Report{ExecutionErrors: []string{
+				"[ruff] context deadline exceeded",
+				"[mypy] check timed out before running (context deadline exceeded)",
+			}},
+			wantModelMessages: 0,
+			wantUserMessages:  2,
+			wantUserContains:  "Check execution warning: [ruff] context deadline exceeded",
+		},
 	}
 
 	for _, tc := range cases {
