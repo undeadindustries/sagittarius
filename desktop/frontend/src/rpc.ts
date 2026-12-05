@@ -228,6 +228,9 @@ export const rpc = {
   remoteProvision(id: string, confirm: boolean): Promise<RemoteProvisionResult> {
     return invoke<RemoteProvisionResult>("RemoteProvision", id, confirm);
   },
+  remoteAcceptSkew(id: string): Promise<void> {
+    return invoke<void>("RemoteAcceptSkew", id);
+  },
   remoteBrowse(id: string, path = ""): Promise<RemoteBrowseResult> {
     return invoke<RemoteBrowseResult>("RemoteBrowse", id, path);
   },

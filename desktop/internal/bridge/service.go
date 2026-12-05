@@ -1294,6 +1294,16 @@ func (s *Service) RemoteProvision(ctx context.Context, id string, confirm bool) 
 	return cli.RemoteProvision(ctx, id, confirm)
 }
 
+// RemoteAcceptSkew tells the daemon to keep using an outdated remote binary
+// for this daemon lifetime, after the user declined to update it.
+func (s *Service) RemoteAcceptSkew(ctx context.Context, id string) error {
+	cli, _, err := s.ensureClient(ctx)
+	if err != nil {
+		return err
+	}
+	return cli.RemoteAcceptSkew(ctx, id)
+}
+
 func (s *Service) RemoteBrowse(ctx context.Context, id, path string) (*protocol.RemoteBrowseResult, error) {
 	cli, _, err := s.ensureClient(ctx)
 	if err != nil {

@@ -13,21 +13,37 @@ export interface ConfirmOptions {
   danger?: boolean;
 }
 
+/** One button in a chooseAction prompt. */
+export interface ChoiceButton {
+  id: string;
+  label: string;
+  /** Bootstrap button classes; defaults to an outline style. */
+  className?: string;
+}
+
+/** Options for a multi-choice prompt. */
+export interface ChooseOptions {
+  title: string;
+  body: string;
+  /** Buttons shown right of Cancel, in order. */
+  choices: ChoiceButton[];
+}
+
+const DEFAULT_CHOICE_CLASS = "btn btn-sm btn-outline-light";
+
 /**
- * Shows a modal and resolves true only when the user presses the confirm
- * button. Esc, the Cancel button, and closing the dialog all resolve false,
- * so callers fail safe.
+ * Shows a modal with Cancel plus the given buttons and resolves the id of the
+ * button pressed, or null on Esc, Cancel, or close, so callers fail safe.
+ * Cancel takes focus so a reflexive Enter never picks an action.
  */
-export function confirmAction(opts: ConfirmOptions): Promise<boolean> {
+export function chooseAction(opts: ChooseOptions): Promise<string | null> {
   return new Promise((resolve) => {
-    let confirmed = false;
-    const confirmBtn = btn(
-      opts.confirmLabel,
-      opts.danger ? "btn btn-sm btn-danger" : "btn btn-sm btn-primary",
-      () => {
-        confirmed = true;
+    let chosen: string | null = null;
+    const choiceBtns = opts.choices.map((c) =>
+      btn(c.label, c.className ?? DEFAULT_CHOICE_CLASS, () => {
+        chosen = c.id;
         dialog.close();
-      },
+      }),
     );
     const cancelBtn = btn("Cancel", "btn btn-sm btn-outline-secondary", () => {
       dialog.close();
@@ -42,19 +58,43 @@ export function confirmAction(opts: ConfirmOptions): Promise<boolean> {
         el("div", { className: "px-3 py-3" }, [
           el("h2", { id: "sag-confirm-title", className: "h6 fw-semibold mb-2", text: opts.title }),
           el("p", { className: "small mb-3 pre-wrap", text: opts.body }),
-          el("div", { className: "d-flex justify-content-end gap-2" }, [cancelBtn, confirmBtn]),
+          el("div", { className: "d-flex justify-content-end gap-2 flex-wrap" }, [
+            cancelBtn,
+            ...choiceBtns,
+          ]),
         ]),
       ],
     );
     dialog.addEventListener("close", () => {
       dialog.remove();
-      resolve(confirmed);
+      resolve(chosen);
     });
     document.body.appendChild(dialog);
     dialog.showModal();
-    // Focus Cancel so a reflexive Enter does not run a destructive action.
     cancelBtn.focus();
   });
+}
+
+const CONFIRM_CHOICE_ID = "confirm";
+
+/**
+ * Shows a modal and resolves true only when the user presses the confirm
+ * button. Esc, the Cancel button, and closing the dialog all resolve false,
+ * so callers fail safe.
+ */
+export async function confirmAction(opts: ConfirmOptions): Promise<boolean> {
+  const choice = await chooseAction({
+    title: opts.title,
+    body: opts.body,
+    choices: [
+      {
+        id: CONFIRM_CHOICE_ID,
+        label: opts.confirmLabel,
+        className: opts.danger ? "btn btn-sm btn-danger" : "btn btn-sm btn-primary",
+      },
+    ],
+  });
+  return choice === CONFIRM_CHOICE_ID;
 }
 
 /** Options for a single-line text prompt. */

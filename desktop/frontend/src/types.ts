@@ -521,7 +521,24 @@ export interface RemoteTestResult {
   clientVersion?: string;
   needsProvision?: boolean;
   provisionSource?: string;
+  remoteSha256?: string | undefined;
+  /** "missing" | "outdated" | "current"; absent when the probe failed. */
+  binaryStatus?: string | undefined;
+  /** True when Install can put a matching binary on the host. */
+  installable?: boolean | undefined;
   error?: string;
+}
+
+/** Data payload of the daemon's -32011 host version skew error. */
+export interface RemoteSkewData {
+  hostId: string;
+  reason: string;
+  remoteVersion?: string | undefined;
+  clientVersion?: string | undefined;
+  os?: string | undefined;
+  arch?: string | undefined;
+  provisionSource?: string | undefined;
+  installable: boolean;
 }
 
 export interface RemoteProvisionResult {

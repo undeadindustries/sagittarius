@@ -1,8 +1,90 @@
 import { btn, clearNode, el, formatError } from "./dom.ts";
 import { formatHostStateBadge } from "./format.ts";
+import { describeTestResult, type StatusTone } from "./remote_status.ts";
 import { rpc } from "./rpc.ts";
 import type { RemoteHostItem, RemoteTestResult } from "./types.ts";
 import type { WorkspaceController } from "./workspace.ts";
+
+/**
+ * Per-host Test / Install progress. It lives outside the list render so a
+ * reload (after Save, Remove, or Install) keeps each host's last result.
+ */
+type HostStatus =
+  | { kind: "testing" }
+  | { kind: "installing" }
+  | { kind: "result"; res: RemoteTestResult; note?: string | undefined }
+  | { kind: "error"; message: string };
+
+const TONE_ALERT_CLASS: Record<StatusTone, string> = {
+  success: "alert-success",
+  warning: "alert-warning",
+  danger: "alert-danger",
+};
+
+/** True while a Test or Install for the host is still running. */
+function isBusy(st: HostStatus | undefined): boolean {
+  return st?.kind === "testing" || st?.kind === "installing";
+}
+
+/**
+ * Renders a host's status card under its row. Results sit next to the button
+ * that produced them; a banner at the top of a scrolled modal goes unseen.
+ */
+function renderHostStatus(
+  slot: HTMLElement,
+  hostName: string,
+  st: HostStatus | undefined,
+  onInstall: () => void,
+): void {
+  clearNode(slot);
+  if (!st) return;
+  if (st.kind === "testing" || st.kind === "installing") {
+    slot.appendChild(
+      el("div", {
+        className: "alert alert-secondary py-2 small mb-0 mt-2",
+        attrs: { role: "status" },
+        text:
+          st.kind === "testing"
+            ? `Checking ${hostName} over SSH…`
+            : `Installing Sagittarius on ${hostName} and verifying it…`,
+      }),
+    );
+    return;
+  }
+  if (st.kind === "error") {
+    slot.appendChild(
+      el("div", {
+        className: "alert alert-danger py-2 small mb-0 mt-2 pre-wrap",
+        attrs: { role: "alert" },
+        text: st.message,
+      }),
+    );
+    return;
+  }
+  const sum = describeTestResult(st.res, hostName);
+  slot.appendChild(
+    el(
+      "div",
+      {
+        className: `alert ${TONE_ALERT_CLASS[sum.tone]} py-2 small mb-0 mt-2`,
+        attrs: { role: sum.tone === "success" ? "status" : "alert" },
+      },
+      [
+        ...(st.note ? [el("div", { className: "mb-1", text: st.note })] : []),
+        el("div", { className: "fw-semibold", text: sum.headline }),
+        ...sum.details.map((d) => el("div", { className: "font-monospace small", text: d })),
+        ...(sum.guidance ? [el("div", { className: "mt-1", text: sum.guidance })] : []),
+        ...(sum.canInstall
+          ? [
+              el("div", { className: "mt-2" }, [
+                btn(sum.installLabel, "btn btn-sm btn-warning py-0", onInstall),
+              ]),
+            ]
+          : []),
+      ],
+    ),
+  );
+}
 
 export async function renderRemoteHostsBody(
   bodyEl: HTMLElement,
@@ -10,11 +92,57 @@ export async function renderRemoteHostsBody(
   openBrowseForHost: (hostId: string) => void,
 ): Promise<void> {
   let editing: RemoteHostItem | null = null;
-  let probeMessage = "";
-  let probeError = false;
+  const hostStatus = new Map<string, HostStatus>();
+  const statusSlots = new Map<string, HTMLElement>();
+  const testButtons = new Map<string, HTMLButtonElement>();
+
+  const showStatus = (h: RemoteHostItem, st: HostStatus, scroll = true): void => {
+    hostStatus.set(h.id, st);
+    const slot = statusSlots.get(h.id);
+    const testBtn = testButtons.get(h.id);
+    if (testBtn) {
+      testBtn.disabled = isBusy(st);
+      testBtn.textContent = st.kind === "testing" ? "Testing…" : "Test";
+    }
+    if (!slot) return;
+    renderHostStatus(slot, h.label || h.id, st, () => {
+      void installOn(h);
+    });
+    if (scroll) slot.scrollIntoView({ block: "nearest", behavior: "smooth" });
+  };
+
+  const testHost = async (h: RemoteHostItem, note?: string): Promise<void> => {
+    showStatus(h, { kind: "testing" });
+    try {
+      const res = await rpc.remoteTest(h.id);
+      showStatus(h, { kind: "result", res, note });
+    } catch (e) {
+      showStatus(h, { kind: "error", message: formatError(e) });
+    }
+  };
+
+  const installOn = async (h: RemoteHostItem): Promise<void> => {
+    if (isBusy(hostStatus.get(h.id))) return;
+    showStatus(h, { kind: "installing" });
+    let note: string;
+    try {
+      const res = await rpc.remoteProvision(h.id, true);
+      note = `Installed ${res.version || "Sagittarius"} at ${res.installedPath || "~/.sagittarius/bin/sagittarius"}.`;
+    } catch (e) {
+      showStatus(h, { kind: "error", message: `Install failed: ${formatError(e)}` });
+      return;
+    }
+    // Re-test so the card shows what is actually on the host now.
+    await testHost(h, note);
+    await ws.refreshLists();
+    await load();
+    statusSlots.get(h.id)?.scrollIntoView({ block: "nearest" });
+  };
 
   const load = async (flash = "", isErr = false): Promise<void> => {
     clearNode(bodyEl);
+    statusSlots.clear();
+    testButtons.clear();
     let hosts: RemoteHostItem[] = [];
     let aliases: string[] = [];
     try {
@@ -37,17 +165,6 @@ export async function renderRemoteHostsBody(
         }),
       );
     }
-    if (probeMessage) {
-      bodyEl.appendChild(
-        el("div", {
-          className: probeError
-            ? "alert alert-warning py-2 small font-monospace"
-            : "alert alert-secondary py-2 small font-monospace",
-          text: probeMessage,
-        }),
-      );
-    }
-
     bodyEl.appendChild(
       el("p", {
         className: "small text-secondary mb-2",
@@ -92,17 +209,18 @@ export async function renderRemoteHostsBody(
         if (h.remoteOS && h.remoteArch) subParts.push(`${h.remoteOS}/${h.remoteArch}`);
         if (h.remoteVersion) subParts.push(h.remoteVersion);
 
+        const testBtn = btn("Test", "btn btn-sm btn-outline-light py-0", () => {
+          if (!isBusy(hostStatus.get(h.id))) void testHost(h);
+        });
+        testButtons.set(h.id, testBtn);
+        const statusSlot = el("div", { className: "w-100" });
+        statusSlots.set(h.id, statusSlot);
+
         const actions = el("div", { className: "d-flex flex-wrap gap-1 flex-shrink-0" }, [
           btn("Open Folder…", "btn btn-sm btn-outline-info py-0", () => {
             openBrowseForHost(h.id);
           }),
-          btn("Test", "btn btn-sm btn-outline-light py-0", () => {
-            void runTestAndMaybeProvision(bodyEl, h, (msg, err) => {
-              probeMessage = msg;
-              probeError = err;
-              void load();
-            });
-          }),
+          testBtn,
           btn("Edit", "btn btn-sm btn-outline-secondary py-0", () => {
             editing = h;
             void load();
@@ -137,9 +255,12 @@ export async function renderRemoteHostsBody(
                   : []),
               ]),
               actions,
+              statusSlot,
             ],
           ),
         );
+        const prior = hostStatus.get(h.id);
+        if (prior) showStatus(h, prior, false);
       }
       bodyEl.appendChild(list);
     }
@@ -207,28 +328,22 @@ export async function renderRemoteHostsBody(
         placeholder: "/home/user/projects (optional default path)",
       },
     });
+    const currentProvisioning = normalizeProvisioning(editing?.provisioning);
     const provSel = el(
       "select",
       {
         id: "rem-host-prov",
         className: "form-select form-select-sm bg-black text-light border-secondary",
       },
-      [
+      PROVISIONING_CHOICES.map(([value, text]) =>
         el("option", {
-          text: "Ask before installing/updating remote binary (default)",
+          text,
           attrs: {
-            value: "ask",
-            ...((editing?.provisioning ?? "ask") !== "never" ? { selected: "selected" } : {}),
+            value,
+            ...(value === currentProvisioning ? { selected: "selected" } : {}),
           },
         }),
-        el("option", {
-          text: "Never install remote binary automatically",
-          attrs: {
-            value: "never",
-            ...(editing?.provisioning === "never" ? { selected: "selected" } : {}),
-          },
-        }),
-      ],
+      ),
     );
 
     const brainRemoteCb = el("input", {
@@ -385,74 +500,16 @@ export async function renderRemoteHostsBody(
   await load();
 }
 
-async function runTestAndMaybeProvision(
-  containerEl: HTMLElement,
-  host: RemoteHostItem,
-  onDone: (msg: string, isErr: boolean) => void,
-): Promise<void> {
-  try {
-    const res = await rpc.remoteTest(host.id);
-    if (!res.ok) {
-      onDone(`SSH check failed for ${host.ssh}: ${res.error || "unreachable"}`, true);
-      return;
-    }
-    if (res.needsProvision && host.provisioning !== "never") {
-      renderProvisionConfirmBanner(containerEl, host, res, onDone);
-      return;
-    }
-    const binInfo = res.remoteBinaryPath
-      ? `${res.remoteBinaryPath} (${res.remoteVersion || "unknown"})`
-      : "missing";
-    onDone(`Connected to ${host.ssh} (${res.os}/${res.arch}) · binary: ${binInfo}`, false);
-  } catch (e) {
-    onDone(formatError(e), true);
-  }
-}
+/** Provisioning policies offered in the host form, in display order. */
+const PROVISIONING_CHOICES: ReadonlyArray<readonly [string, string]> = [
+  ["ask", "Ask before installing or updating (default)"],
+  ["auto", "Install or update automatically"],
+  ["never", "Never install; I manage the binary myself"],
+];
 
-export function renderProvisionConfirmBanner(
-  containerEl: HTMLElement,
-  host: RemoteHostItem,
-  probe: RemoteTestResult,
-  onSettled: (msg: string, isErr: boolean) => void,
-  onInstalled?: () => void,
-): void {
-  const targetBin = `${probe.home || "~"}/.sagittarius/bin/sagittarius`;
-  const reason = probe.remoteBinaryPath
-    ? `Installed version (${probe.remoteVersion || "unknown"}) differs from client (${probe.clientVersion || "current"}).`
-    : "Sagittarius is not yet installed on this remote host.";
-
-  const card = el("div", { className: "alert alert-warning small mb-3" }, [
-    el("div", { className: "fw-semibold mb-1", text: `Install Sagittarius on ${host.label || host.id}?` }),
-    el("div", { className: "mb-1", text: reason }),
-    el("div", {
-      className: "font-monospace small mb-2",
-      text: `Host: ${host.ssh} (${probe.os ?? "?"}/${probe.arch ?? "?"}) · Target: ${targetBin} · Source: ${probe.provisionSource ?? "github-release"} (SHA-256 verified)`,
-    }),
-    el("div", { className: "d-flex gap-2" }, [
-      btn("Install Verified Binary", "btn btn-sm btn-warning", () => {
-        card.textContent = "Installing and verifying SHA-256 checksum on remote host…";
-        void rpc
-          .remoteProvision(host.id, true)
-          .then((res) => {
-            onSettled(
-              `Installed ${res.version || "sagittarius"} at ${res.installedPath || targetBin} (${res.method || "verified"}).`,
-              false,
-            );
-            if (onInstalled) {
-              onInstalled();
-            }
-          })
-          .catch((e) => onSettled(`Provisioning failed: ${formatError(e)}`, true));
-      }),
-      btn("Skip", "btn btn-sm btn-outline-secondary", () => {
-        card.remove();
-        if (probe.remoteBinaryPath && onInstalled) {
-          onInstalled();
-        }
-      }),
-    ]),
-  ]);
-  containerEl.prepend(card);
+/** Maps a stored policy to a select value; empty or unknown means "ask". */
+function normalizeProvisioning(p: string | undefined): string {
+  return PROVISIONING_CHOICES.some(([v]) => v === p) ? (p as string) : "ask";
 }
 
 export async function renderRemoteBrowseBody(
@@ -491,7 +548,6 @@ export async function renderRemoteBrowseBody(
   let activeHostId = initialHost ? initialHost.id : "";
   let currentPath = initialHost?.defaultRoot ?? "";
 
-  const bannerSlot = el("div");
   const hostSel = el(
     "select",
     {
@@ -608,46 +664,18 @@ export async function renderRemoteBrowseBody(
     }
   });
 
+  // Install / update prompts come from the daemon's binary check, which
+  // WorkspaceController.openAndSelectProject turns into a dialog.
   const openSelected = async (): Promise<void> => {
     const target = pathInp.value.trim() || currentPath;
     if (!target) {
       return;
-    }
-    clearNode(bannerSlot);
-    const hostObj = hosts.find((h) => h.id === activeHostId);
-    if (hostObj && hostObj.provisioning !== "never") {
-      try {
-        const probe = await rpc.remoteTest(activeHostId);
-        if (probe.ok && probe.needsProvision) {
-          renderProvisionConfirmBanner(
-            bannerSlot,
-            hostObj,
-            probe,
-            (msg, isErr) => {
-              if (isErr) {
-                clearNode(bannerSlot);
-                bannerSlot.appendChild(
-                  el("div", { className: "alert alert-danger small py-2", text: msg }),
-                );
-              }
-            },
-            () => {
-              onOpened();
-              void ws.openAndSelectProject(target, activeHostId);
-            },
-          );
-          return;
-        }
-      } catch {
-        // Proceed to openAndSelectProject so the underlying error surfaces cleanly.
-      }
     }
     onOpened();
     await ws.openAndSelectProject(target, activeHostId);
   };
 
   bodyEl.append(
-    bannerSlot,
     el("div", { className: "mb-2" }, [
       el("label", { className: "form-label small mb-1", text: "Remote SSH Host", attrs: { for: "rem-browse-host" } }),
       hostSel,

@@ -10,7 +10,7 @@ import {
   queuedPreview,
   type QueuedPrompt,
 } from "./composer.ts";
-import { confirmAction, promptInput } from "./confirm.ts";
+import { chooseAction, confirmAction, promptInput, type ChoiceButton } from "./confirm.ts";
 import {
   brailleSpinnerFrame,
   configuredModelEffort,
@@ -35,6 +35,7 @@ import {
 import { InputHistory } from "./history.ts";
 import { renderMarkdownInto, renderUnifiedDiff } from "./markdown.ts";
 import { openRowMenu, type RowMenuItem } from "./rowmenu.ts";
+import { parseSkewError, skewPrompt } from "./remote_status.ts";
 import { rpc } from "./rpc.ts";
 import { matchSlashOp, serverDialogTarget } from "./slashops.ts";
 import { ptyBytesForKey } from "./ptykeys.ts";
@@ -73,6 +74,7 @@ import type {
   ProjectRef,
   PromptsListResult,
   RemoteHostItem,
+  RemoteSkewData,
   SessionAttachResult,
   SessionHandle,
   SessionSummary,
@@ -117,6 +119,21 @@ const BG_POLL_INTERVAL_MS = 5000;
 /** A shell tool still running owns a live PTY screen patched in place. */
 function isLiveShell(t: { isShell: boolean; state: string }): boolean {
   return t.isShell && t.state === "running";
+}
+
+/** chooseAction ids for the remote binary install/update prompt. */
+const SKEW_CHOICE_INSTALL = "install";
+const SKEW_CHOICE_KEEP = "keep";
+
+/**
+ * Raised when the user declines to install or update a remote host's binary.
+ * Callers treat it as a deliberate cancel, not a failure worth a toast.
+ */
+class RemoteSkewCancelled extends Error {
+  constructor() {
+    super("Remote binary install was cancelled.");
+    this.name = "RemoteSkewCancelled";
+  }
 }
 
 export class WorkspaceController {
@@ -364,13 +381,14 @@ export class WorkspaceController {
 
   public async openAndSelectProject(root: string, hostId = ""): Promise<void> {
     try {
-      const proj = await rpc.projectOpen(root, hostId);
+      const proj = await this.withRemoteBinaryCheck(() => rpc.projectOpen(root, hostId));
       const effHost = proj.hostId ?? hostId;
       this.activeRoot = proj.root;
       this.activeHostId = effHost;
       await this.refreshLists();
       await this.createOrResumeInRoot(proj.root, false, effHost);
     } catch (err) {
+      if (err instanceof RemoteSkewCancelled) return;
       this.showToast(`Open project failed: ${formatError(err)}`, true);
     }
   }
@@ -385,14 +403,18 @@ export class WorkspaceController {
     const done = this.beginLoading("Starting new session…");
     let activated = false;
     try {
-      const handle = await rpc.sessionNew({
-        root: targetRoot,
-        ...(targetHostId ? { hostId: targetHostId } : {}),
-      });
+      const handle = await this.withRemoteBinaryCheck(() =>
+        rpc.sessionNew({
+          root: targetRoot,
+          ...(targetHostId ? { hostId: targetHostId } : {}),
+        }),
+      );
       await this.attachAndActivate(handle);
       activated = true;
     } catch (err) {
-      this.showToast(`New session failed: ${formatError(err)}`, true);
+      if (!(err instanceof RemoteSkewCancelled)) {
+        this.showToast(`New session failed: ${formatError(err)}`, true);
+      }
     } finally {
       done();
     }
@@ -406,15 +428,19 @@ export class WorkspaceController {
     const done = this.beginLoading("Loading session…");
     let activated = false;
     try {
-      const handle = await rpc.sessionResume({
-        root,
-        ref,
-        ...(hostId ? { hostId } : {}),
-      });
+      const handle = await this.withRemoteBinaryCheck(() =>
+        rpc.sessionResume({
+          root,
+          ref,
+          ...(hostId ? { hostId } : {}),
+        }),
+      );
       await this.attachAndActivate(handle);
       activated = true;
     } catch (err) {
-      this.showToast(`Resume session failed: ${formatError(err)}`, true);
+      if (!(err instanceof RemoteSkewCancelled)) {
+        this.showToast(`Resume session failed: ${formatError(err)}`, true);
+      }
     } finally {
       done();
     }
@@ -430,8 +456,72 @@ export class WorkspaceController {
    * user needs feedback that the click registered. Counted so overlapping
    * opens don't hide it early; the callback is idempotent.
    */
+  /**
+   * Runs a daemon call that may connect to a remote host. When the daemon
+   * reports that the host's Sagittarius binary is missing or does not match
+   * this app, asks the user to install, update, or keep it, then retries the
+   * call once. Throws RemoteSkewCancelled when the user backs out so callers
+   * skip their error toast.
+   */
+  private async withRemoteBinaryCheck<T>(call: () => Promise<T>): Promise<T> {
+    try {
+      return await call();
+    } catch (err) {
+      const skew = parseSkewError(err);
+      if (!skew) throw err;
+      if (!(await this.resolveRemoteSkew(skew))) throw new RemoteSkewCancelled();
+      return await call();
+    }
+  }
+
+  /** Shows the install/update prompt for skew; resolves true when the caller should retry. */
+  private async resolveRemoteSkew(skew: RemoteSkewData): Promise<boolean> {
+    const host = this.remoteHosts.find((h) => h.id === skew.hostId);
+    const hostName = host?.label || skew.hostId;
+    const prompt = skewPrompt(skew, hostName);
+    const choices: ChoiceButton[] = [];
+    if (prompt.allowKeep) {
+      choices.push({ id: SKEW_CHOICE_KEEP, label: "Use installed version" });
+    }
+    if (prompt.installLabel) {
+      choices.push({
+        id: SKEW_CHOICE_INSTALL,
+        label: prompt.installLabel,
+        className: "btn btn-sm btn-primary",
+      });
+    }
+    const choice = await chooseAction({ title: prompt.title, body: prompt.body, choices });
+    if (choice === SKEW_CHOICE_INSTALL) {
+      const done = this.beginLoading(`Installing Sagittarius on ${hostName}…`);
+      try {
+        const res = await rpc.remoteProvision(skew.hostId, true);
+        this.showToast(`Installed ${res.version || "Sagittarius"} on ${hostName}.`);
+      } catch (err) {
+        this.showToast(`Install on ${hostName} failed: ${formatError(err)}`, true);
+        return false;
+      } finally {
+        done();
+      }
+      void this.refreshLists();
+      return true;
+    }
+    if (choice === SKEW_CHOICE_KEEP) {
+      try {
+        await rpc.remoteAcceptSkew(skew.hostId);
+        return true;
+      } catch (err) {
+        this.showToast(`Could not keep the installed version: ${formatError(err)}`, true);
+        return false;
+      }
+    }
+    return false;
+  }
+
   private beginLoading(label: string): () => void {
     this.loadingCount++;
+    // Nested work (an install prompt inside "Starting new session") restores
+    // the outer label when it finishes instead of leaving a stale one.
+    const previousLabel = this.loadingLabelEl.textContent ?? "";
     this.loadingLabelEl.textContent = label;
     this.loadingEl.classList.add("sag-loading-visible");
     this.loadingEl.setAttribute("aria-hidden", "false");
@@ -440,7 +530,9 @@ export class WorkspaceController {
       if (finished) return;
       finished = true;
       this.loadingCount = Math.max(0, this.loadingCount - 1);
-      if (this.loadingCount === 0) {
+      if (this.loadingCount > 0) {
+        this.loadingLabelEl.textContent = previousLabel;
+      } else {
         this.loadingEl.classList.remove("sag-loading-visible");
         this.loadingEl.setAttribute("aria-hidden", "true");
       }
@@ -526,6 +618,7 @@ export class WorkspaceController {
     try {
       folder = await rpc.pickProjectFolder();
     } catch (err) {
+      if (err instanceof RemoteSkewCancelled) return;
       this.showToast(`Open project failed: ${formatError(err)}`, true);
       return;
     }
@@ -662,16 +755,21 @@ export class WorkspaceController {
   ): Promise<void> {
     if (preferLatest) {
       try {
-        const resumed = await rpc.sessionResume({
-          root,
-          ref: "latest",
-          ...(hostId ? { hostId } : {}),
-        });
+        const resumed = await this.withRemoteBinaryCheck(() =>
+          rpc.sessionResume({
+            root,
+            ref: "latest",
+            ...(hostId ? { hostId } : {}),
+          }),
+        );
         await this.attachAndActivate(resumed);
         void this.refreshLists();
         return;
-      } catch {
-        // Fall through to opening a fresh session when none exists on disk.
+      } catch (err) {
+        // The user declined to install or update the remote binary, so a
+        // fresh session would hit the same prompt again.
+        if (err instanceof RemoteSkewCancelled) return;
+        // Otherwise fall through to a fresh session when none exists on disk.
       }
     }
     await this.createNewSession(root, hostId);
