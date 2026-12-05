@@ -13,7 +13,6 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
-	"syscall"
 	"testing"
 	"time"
 
@@ -283,14 +282,14 @@ func TestDisconnectKillsChildProcessGroupAndAbortsStagedUpload(t *testing.T) {
 	// Child process must be reaped/killed promptly with no orphan left behind.
 	dead := false
 	for range 30 {
-		if kErr := syscall.Kill(childPID, 0); errors.Is(kErr, syscall.ESRCH) {
+		if processGone(childPID) {
 			dead = true
 			break
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
 	if !dead {
-		_ = syscall.Kill(childPID, syscall.SIGKILL)
+		forceKill(childPID)
 		t.Fatalf("child process %d survived ToolHost disconnect (orphaned)", childPID)
 	}
 	_ = fmt.Sprint(rh.DroppedNotifications())

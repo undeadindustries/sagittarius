@@ -21,8 +21,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/creack/pty"
-
 	"github.com/undeadindustries/sagittarius/internal/tools"
 	"github.com/undeadindustries/sagittarius/internal/version"
 	"github.com/undeadindustries/sagittarius/pkg/protocol"
@@ -124,12 +122,12 @@ func (c *creditStream) close() {
 }
 
 type managedProc struct {
-	id      string
-	pid     int
-	isPTY   bool
-	ptyFile *os.File
-	stdinW  io.WriteCloser
-	cmd     *exec.Cmd
+	id     string
+	pid    int
+	isPTY  bool
+	pty    tools.PTYProcess
+	stdinW io.WriteCloser
+	cmd    *exec.Cmd
 
 	streams map[string]*creditStream
 
@@ -231,8 +229,8 @@ func (s *Server) cleanupAll() {
 		if p.stdinW != nil {
 			_ = p.stdinW.Close()
 		}
-		if p.ptyFile != nil {
-			_ = p.ptyFile.Close()
+		if p.pty != nil {
+			_ = p.pty.Close()
 		}
 		killProcessGroupHard(p.pid)
 	}
@@ -1061,6 +1059,9 @@ func (s *Server) handleProcStart(ctx context.Context, conn *jsonrpc.Conn, raw js
 	cmd := exec.Command(resolvedPath, in.Args...)
 	cmd.Dir = workDir
 	cmd.Env = slices.Clone(env)
+	// wait is replaced by the PTY's own Wait when the PTY path starts the
+	// process (cmd is then only a carrier for path/dir/env).
+	wait := cmd.Wait
 
 	mp := &managedProc{
 		id:      procID,
@@ -1119,14 +1120,24 @@ func (s *Server) handleProcStart(ctx context.Context, conn *jsonrpc.Conn, raw js
 		if cols == 0 {
 			cols = 80
 		}
-		f, startErr := pty.StartWithSize(cmd, &pty.Winsize{Rows: rows, Cols: cols})
+		// Reuse LocalHost.StartPTY so the proxy gets the same per-OS terminal
+		// (creack/pty on Unix, ConPTY in a kill-on-close job on Windows).
+		pp, startErr := s.local.StartPTY(ctx, tools.ProcessSpec{
+			Path: resolvedPath,
+			Args: in.Args,
+			Dir:  workDir,
+			Env:  cmd.Env,
+			Rows: rows,
+			Cols: cols,
+		})
 		if startErr != nil {
 			return nil, classifyFSError("proc.start", in.Path, startErr)
 		}
-		mp.ptyFile = f
-		mp.stdinW = f
-		mp.pid = cmd.Process.Pid
-		streamReader("pty", io.NopCloser(f))
+		mp.pty = pp
+		mp.stdinW = pp
+		mp.pid = pp.PID()
+		wait = pp.Wait
+		streamReader("pty", io.NopCloser(pp))
 	} else {
 		configureProcGroup(cmd)
 		if in.StdinOpen {
@@ -1191,13 +1202,13 @@ func (s *Server) handleProcStart(ctx context.Context, conn *jsonrpc.Conn, raw js
 	s.procsMu.Unlock()
 
 	go func() {
-		wErr := cmd.Wait()
+		wErr := wait()
 		drainDone := make(chan struct{})
 		go func() {
 			drainWG.Wait()
 			close(drainDone)
 		}()
-		if mp.ptyFile != nil {
+		if mp.pty != nil {
 			// Let the PTY reader drain any kernel-buffered output until natural
 			// EOF/EIO; only force-close the master if output goes idle after
 			// exit (for example, a background child holding the slave fd open).
@@ -1211,13 +1222,13 @@ func (s *Server) handleProcStart(ctx context.Context, conn *jsonrpc.Conn, raw js
 					break drainLoop
 				case <-ticker.C:
 					if time.Since(time.Unix(0, lastActivity.Load())) >= ptyDrainIdleGrace {
-						_ = mp.ptyFile.Close()
+						_ = mp.pty.Close()
 						break drainLoop
 					}
 				}
 			}
 			<-drainDone
-			_ = mp.ptyFile.Close()
+			_ = mp.pty.Close()
 		} else {
 			<-drainDone
 		}
@@ -1309,10 +1320,11 @@ func (s *Server) handleProcResize(_ context.Context, raw json.RawMessage) (any, 
 	if err != nil {
 		return nil, err
 	}
-	if !mp.isPTY || mp.ptyFile == nil {
+	resizer, ok := mp.pty.(tools.PTYResizer)
+	if !mp.isPTY || !ok {
 		return nil, &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: "process is not a PTY"}
 	}
-	if err := pty.Setsize(mp.ptyFile, &pty.Winsize{Rows: in.Rows, Cols: in.Cols}); err != nil {
+	if err := resizer.Resize(in.Rows, in.Cols); err != nil {
 		return nil, err
 	}
 	return protocol.OKResult{OK: true}, nil
