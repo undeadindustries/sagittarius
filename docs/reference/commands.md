@@ -525,7 +525,19 @@ again.
   fits. This applies to `Alt+1..4` and `Ctrl+Shift+M`, which route through the
   same switch.
 - **See also:** `/modes` to assign a `{Provider}/{Model}` override per mode
-  rather than switch which mode is active.
+  rather than switch which mode is active, and `/proceed` to approve a finished
+  plan and start implementing it.
+
+### `/proceed`
+
+- **Description:** Approve a plan under `docs/plans/` and start implementing it
+  in `agent` mode.
+- **Usage:** `/proceed` (uses the latest plan presented in the current session)
+  or `/proceed docs/plans/<file>.md` (validates the path and reads the title
+  from the plan file).
+- **Behavior:** Switches the session from `plan` mode to `agent` mode if needed
+  and submits the structured approval prompt so the agent reads and implements
+  the plan. Refuses while a turn is already running.
 
 ### `/modes`
 
@@ -1105,7 +1117,7 @@ Implemented: `/about`, `/agent`, `/ask`, `/chat`, `/clear`, `/compress`,
 `/constraints add|list|clear`,
 `/copy` (`code`), `/debug`, `/diff`, `/export atif`, `/goal`,
 `/grill`, `/init`, `/memory add|list|remove|reload`, `/mcp` (list, reload, add/edit/remove wizard),
-`/mode` (show, switch), `/modes` (override, clear headlessly), `/model`, `/models`, `/mouse`, `/plan`, `/reasoning`,
+`/mode` (show, switch), `/modes` (override, clear headlessly), `/model`, `/models`, `/mouse`, `/plan`, `/proceed`, `/reasoning`,
 `/resume`, `/screen` (fullscreen, inline), `/settings` (curated browser), `/skills` (list, reload), `/agents`
 (list, reload), `/stats`, `/subagents` (show, set, clear, reset headlessly),
 `/system-prompt`, `/theme`, `/tools` (list, desc,

@@ -16,7 +16,7 @@ policy** for destructive tools.
 | Mode | Purpose |
 |------|---------|
 | **agent** | Normal operation (default). Uses global default model, then provider default. |
-| **plan** | Read-only exploration plus plan writes under `docs/plans/`; shell and other writes blocked. Optional model override. |
+| **plan** | Read-only exploration plus plan writes under `docs/plans/` and the `present_plan` handoff tool; shell and other writes blocked. Optional model override. |
 | **ask** | Strict read-only: `read_file`, `grep_search`, `list_directory`, `activate_skill` only; no writes or shell. Optional model override. |
 | **debug** | Extra verbose structured logging via `slog`; optional model override. Full tool access (same as agent). |
 
@@ -118,6 +118,23 @@ Example:
 
 Use `/modes` (or `/mode settings`) to assign a `{Provider}/{Model}` override to
 any mode or clear an existing override via a TUI menu.
+
+## Plan review and `/proceed`
+
+In **plan** mode, the model writes its plan to `docs/plans/<slug>.md` and calls
+`present_plan` with the path, a short title, and a summary. `present_plan` is
+only available in plan mode.
+
+- **Desktop app:** renders a plan card with a **Proceed** button (`Cmd+Enter` /
+  `Ctrl+Enter` when the composer is empty). Clicking the card opens the plan in
+  the right-side document pane, where you can add inline comments on any section
+  or list item and either **Send feedback** (stays in plan mode so the model
+  revises the file and presents it again) or **Proceed** (switches to agent mode
+  and passes your comments as binding implementation notes). Comments are sent
+  as a user message and are never written into the plan file.
+- **TUI:** renders a bordered plan card with a `/proceed` hint. Run `/proceed`
+  (or `/proceed docs/plans/<file>.md`) to switch to agent mode and start
+  implementing, or reply with feedback in plain text to revise the plan first.
 
 `/help` lists `/mode`, `/modes`, and all subcommands.
 

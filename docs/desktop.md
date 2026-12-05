@@ -14,6 +14,7 @@ Most TUI slash commands work in the composer as-is. The window adds buttons for 
 - **Providers:** Save Key ignores blank input. Use **Clear Key** to remove a stored key. **Reset Settings to Defaults** drops every per-provider setting override.
 - **System prompts:** **Import File…** loads a Markdown or text file (64 KiB max) into the editor for review before you save. The file is read on your machine, so this also works for SSH sessions.
 - **Diff and Undo buttons** appear above the composer once the chat on screen has file edits. A resumed chat may not show them until the next edit; `/diff` and `/undo` still work.
+- **Plan review and document pane:** when the model calls `present_plan` in plan mode, the transcript shows a plan card with a **Proceed** button. Clicking the card opens the plan in a resizable right-side document pane (it switches to a slide-over drawer below 1100 px, remembers its width, and can be expanded to full width). Hover any heading, paragraph, list item, table, or code block to click **+** (or select text and press **C**) to attach a draft comment. Use **Send feedback** to revise the plan in plan mode, or **Proceed** to switch to agent mode with your comments included as binding notes. Draft comments survive session switches and re-anchor when the plan reloads.
 
 ### Keyboard shortcuts
 
@@ -35,7 +36,9 @@ Most TUI slash commands work in the composer as-is. The window adds buttons for 
 | Ctrl+T | Show or hide thinking |
 | Ctrl+B | Background tasks |
 | Ctrl+Shift+D | Save the last provider request to a JSON file (`/chat debug`) |
-| Esc | Stop the running turn |
+| Cmd+Enter | Proceed with the pending plan when the composer is empty (saves the active comment when typing in the plan pane) |
+| C | Comment on the hovered, focused, or selected section inside the plan document pane |
+| Esc | Cancel a plan comment draft, close the document pane, or stop the running turn |
 
 Mode and model keys do nothing while a turn is running, same as the TUI. A few TUI keys differ on purpose:
 
