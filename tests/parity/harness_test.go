@@ -7,9 +7,9 @@
 // # Environment variables
 //
 //   - SAGITTARIUS_PARITY_FORK=1 — opt in to tests that invoke the fork binary
-//     (requires Node + the fork at /home/rob/src/gemini-cli).
+//     (requires Node + the fork checkout).
 //   - SAGITTARIUS_BIN — path to the sagittarius binary (default: ../../bin/sagittarius).
-//   - SAGITTARIUS_FORK_DIR — path to the fork source dir (default: /home/rob/src/gemini-cli).
+//   - SAGITTARIUS_FORK_DIR — path to the fork source dir (default: ../gemini-cli relative to repo root).
 package parity_test
 
 import (
@@ -28,8 +28,8 @@ import (
 	"time"
 )
 
-// defaultForkDir is the frozen fork location.
-const defaultForkDir = "/home/rob/src/gemini-cli"
+// defaultForkDir is the sibling gemini-cli checkout relative to tests/parity.
+var defaultForkDir = filepath.Join("..", "..", "..", "gemini-cli")
 
 // defaultForkInvokeTimeout is generous due to npm/tsx transpile overhead (~4s+).
 const defaultForkInvokeTimeout = 90 * time.Second

@@ -152,7 +152,7 @@ export async function renderRemoteHostsBody(
       attrs: {
         type: "text",
         value: editing?.id ?? "",
-        placeholder: "dgx-spark (optional; derived from SSH host if blank)",
+        placeholder: "dev-server (optional; derived from SSH host if blank)",
         ...(editing ? { readonly: "readonly" } : {}),
       },
     });
@@ -177,7 +177,7 @@ export async function renderRemoteHostsBody(
       attrs: {
         type: "text",
         value: editing?.label ?? "",
-        placeholder: "DGX Spark (optional display label)",
+        placeholder: "Dev Server (optional display label)",
       },
     });
     const portInp = el("input", {
@@ -204,7 +204,7 @@ export async function renderRemoteHostsBody(
       attrs: {
         type: "text",
         value: editing?.defaultRoot ?? "",
-        placeholder: "/home/me/src (optional default path)",
+        placeholder: "/home/user/projects (optional default path)",
       },
     });
     const provSel = el(

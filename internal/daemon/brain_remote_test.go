@@ -127,10 +127,10 @@ func TestBrainRemote_ConsentEnforcementAndEndToEndDaemonBridge(t *testing.T) {
     "verify": { "autoCheckAfterWrite": false }
   },
   "providers": {
-    "active": "dgx-remote-prov",
+    "active": "remote-prov",
     "custom": {
-      "dgx-remote-prov": {
-        "displayName": "DGX Local vLLM",
+      "remote-prov": {
+        "displayName": "Remote vLLM",
         "wireFormat": "openai-chat",
         "baseUrl": %q,
         "apiKeyEnvVar": "REMOTE_ONLY_API_KEY",
@@ -239,7 +239,7 @@ func TestBrainRemote_ConsentEnforcementAndEndToEndDaemonBridge(t *testing.T) {
 
 	// 3. Direct DialBrainRemote without consent refuses with ErrBrainConsentRequired.
 	_, _, _, directErr := remote.DialBrainRemote(ctx, remote.BrainDialOptions{
-		HostID: "dgx",
+		HostID: "devbox",
 		Profile: config.RemoteHostProfile{
 			SSH:         "alice@buildbox",
 			BrainRemote: config.BrainRemoteConfig{Enabled: true},
@@ -254,7 +254,7 @@ func TestBrainRemote_ConsentEnforcementAndEndToEndDaemonBridge(t *testing.T) {
 	// before spawning ssh.
 	brTrue := true
 	if _, err := cli.RemoteSave(ctx, protocol.RemoteSaveParams{
-		ID:                 "dgx",
+		ID:                 "devbox",
 		SSH:                "alice@buildbox",
 		BrainRemoteEnabled: &brTrue,
 		GrantBrainConsent:  false,
@@ -263,7 +263,7 @@ func TestBrainRemote_ConsentEnforcementAndEndToEndDaemonBridge(t *testing.T) {
 	}
 
 	_, openErr := cli.SessionNew(ctx, protocol.SessionNewParams{
-		HostID: "dgx",
+		HostID: "devbox",
 		Root:   remoteWorkspace,
 		Yolo:   true,
 	})
@@ -276,7 +276,7 @@ func TestBrainRemote_ConsentEnforcementAndEndToEndDaemonBridge(t *testing.T) {
 
 	// 5. Record explicit per-host consent and open a brain-remote session.
 	if _, err := cli.RemoteSave(ctx, protocol.RemoteSaveParams{
-		ID:                 "dgx",
+		ID:                 "devbox",
 		SSH:                "alice@buildbox",
 		BrainRemoteEnabled: &brTrue,
 		GrantBrainConsent:  true,
@@ -285,14 +285,14 @@ func TestBrainRemote_ConsentEnforcementAndEndToEndDaemonBridge(t *testing.T) {
 	}
 
 	handle, err := cli.SessionNew(ctx, protocol.SessionNewParams{
-		HostID: "dgx",
+		HostID: "devbox",
 		Root:   remoteWorkspace,
 		Yolo:   true,
 	})
 	if err != nil {
 		t.Fatalf("SessionNew(brain-remote): %v", err)
 	}
-	if handle.HostID != "dgx" || !handle.Status.BrainRemote || handle.Status.HostID != "dgx" {
+	if handle.HostID != "devbox" || !handle.Status.BrainRemote || handle.Status.HostID != "devbox" {
 		t.Fatalf("unexpected SessionHandle stamping: %+v", handle)
 	}
 
@@ -315,8 +315,8 @@ func TestBrainRemote_ConsentEnforcementAndEndToEndDaemonBridge(t *testing.T) {
 	if err := json.Unmarshal(rawProv, &provList); err != nil {
 		t.Fatalf("unmarshal providers/list: %v", err)
 	}
-	if provList.ActiveProviderID != "dgx-remote-prov" {
-		t.Fatalf("expected activeProviderId dgx-remote-prov, got %q", provList.ActiveProviderID)
+	if provList.ActiveProviderID != "remote-prov" {
+		t.Fatalf("expected activeProviderId remote-prov, got %q", provList.ActiveProviderID)
 	}
 	for _, p := range provList.Providers {
 		if p.ID == "laptop-only-prov" {

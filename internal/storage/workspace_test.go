@@ -12,17 +12,17 @@ func TestWorkspaceIdentityAndSlugs(t *testing.T) {
 	t.Setenv("SAGITTARIUS_HOME", home)
 
 	t.Run("parse_and_key", func(t *testing.T) {
-		ws, err := storage.ParseWorkspace("ssh://dgx-spark//home/rob/src/app/../app/")
+		ws, err := storage.ParseWorkspace("ssh://dev-server//home/alice/src/app/../app/")
 		if err != nil {
 			t.Fatalf("ParseWorkspace: %v", err)
 		}
-		if !ws.IsRemote() || ws.HostID != "dgx-spark" || ws.Root != "/home/rob/src/app" {
+		if !ws.IsRemote() || ws.HostID != "dev-server" || ws.Root != "/home/alice/src/app" {
 			t.Fatalf("unexpected workspace: %+v", ws)
 		}
-		if got, want := ws.Key(), "ssh://dgx-spark/home/rob/src/app"; got != want {
+		if got, want := ws.Key(), "ssh://dev-server/home/alice/src/app"; got != want {
 			t.Fatalf("Key() = %q, want %q", got, want)
 		}
-		if got, want := ws.Display(), "dgx-spark:/home/rob/src/app"; got != want {
+		if got, want := ws.Display(), "dev-server:/home/alice/src/app"; got != want {
 			t.Fatalf("Display() = %q, want %q", got, want)
 		}
 	})
@@ -32,9 +32,9 @@ func TestWorkspaceIdentityAndSlugs(t *testing.T) {
 			"",
 			"relative/path",
 			"ssh://",
-			"ssh:///home/rob",
-			"ssh://bad..host/home/rob",
-			"ssh://bad space/home/rob",
+			"ssh:///home/alice",
+			"ssh://bad..host/home/alice",
+			"ssh://bad space/home/alice",
 		} {
 			if _, err := storage.ParseWorkspace(bad); err == nil {
 				t.Errorf("ParseWorkspace(%q) succeeded, want error", bad)

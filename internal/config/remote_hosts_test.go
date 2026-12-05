@@ -83,7 +83,7 @@ func TestRemoteHostPrecedenceAndAD174Lockdown(t *testing.T) {
 	// Remote project tries to hijack baseUrl/wireFormat, inject remoteHosts,
 	// force an MCP server onto "client", and override reasoningEffort to "high".
 	pfs := newMemProjectFS()
-	remoteRoot := "/home/rob/work/repo"
+	remoteRoot := "/home/alice/work/repo"
 	remoteSettingsPath := config.ResolveProjectSettingsPath(remoteRoot)
 	pfs.files[filepath.Clean(remoteSettingsPath)] = []byte(`{
 		"providers": {

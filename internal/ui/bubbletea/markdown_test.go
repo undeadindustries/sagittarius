@@ -145,7 +145,7 @@ func TestMarkdownTableAroundFences(t *testing.T) {
 }
 
 // reportedFenceBody is the class of line that used to be truncated at the
-// terminal edge (the GB10 benchmark draft). Words past column 80 — configured,
+// terminal edge (a wide-column draft). Words past column 80 — configured,
 // gemma4 — vanished from the scrollback.
 const reportedFenceBody = "" +
 	"    - Node 1 (gx10): SGLang serving Qwen/Qwen3.8-27B (BF16 weights, FP8 KV cache fp8_e4m3, DFlash 2 block-diffusion 8-token drafter, configured as a speculative decoder)\n" +

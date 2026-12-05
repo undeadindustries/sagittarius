@@ -23,8 +23,8 @@
 # Default (no fork required — mock servers only):
 go test ./tests/parity/
 
-# With live-fork comparison (requires Node + fork at /home/rob/src/gemini-cli):
-SAGITTARIUS_PARITY_FORK=1 go test -v ./tests/parity/
+# With live-fork comparison (requires Node + fork checkout, e.g. ../gemini-cli):
+SAGITTARIUS_PARITY_FORK=1 SAGITTARIUS_FORK_DIR=../gemini-cli go test -v ./tests/parity/
 ```
 
 ---
@@ -184,7 +184,7 @@ Flag accepted, experimental gate checked, but git worktree creation is not execu
 
 ### Fork bundle broken in this environment
 
-`/home/rob/src/gemini-cli/bundle/gemini.js` crashes: `HybridTokenStorage is not a constructor`. The fork must be invoked via `npm start --` (source run). This is why the live-fork tests use `npm start`.
+`<fork-dir>/bundle/gemini.js` crashes: `HybridTokenStorage is not a constructor`. The fork must be invoked via `npm start --` (source run). This is why the live-fork tests use `npm start`.
 
 ### Fork version delta
 

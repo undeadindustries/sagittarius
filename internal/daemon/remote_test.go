@@ -492,18 +492,18 @@ func TestDaemonRemoteSession_TurnDiffUndoAD174AndPlacements(t *testing.T) {
 
 	// 1. Save remote host profile, list it, test it, create & browse remote project.
 	saved, err := cli.RemoteSave(ctx, protocol.RemoteSaveParams{
-		ID:    "dgx",
+		ID:    "devbox",
 		SSH:   "alice@buildbox",
 		Label: "Build Host",
 	})
 	if err != nil {
 		t.Fatalf("RemoteSave: %v", err)
 	}
-	if saved.ID != "dgx" || saved.SSH != "alice@buildbox" {
+	if saved.ID != "devbox" || saved.SSH != "alice@buildbox" {
 		t.Fatalf("saved = %+v", saved)
 	}
 
-	testRes, err := cli.RemoteTest(ctx, "dgx")
+	testRes, err := cli.RemoteTest(ctx, "devbox")
 	if err != nil {
 		t.Fatalf("RemoteTest: %v", err)
 	}
@@ -512,15 +512,15 @@ func TestDaemonRemoteSession_TurnDiffUndoAD174AndPlacements(t *testing.T) {
 	}
 
 	remoteProjInput := filepath.Join(remoteHome, "workspace", "app")
-	createdProj, err := cli.ProjectCreateWithHost(ctx, "dgx", remoteProjInput, false)
+	createdProj, err := cli.ProjectCreateWithHost(ctx, "devbox", remoteProjInput, false)
 	if err != nil {
 		t.Fatalf("ProjectCreateWithHost: %v", err)
 	}
-	if createdProj.HostID != "dgx" {
-		t.Fatalf("createdProj.HostID = %q, want dgx", createdProj.HostID)
+	if createdProj.HostID != "devbox" {
+		t.Fatalf("createdProj.HostID = %q, want devbox", createdProj.HostID)
 	}
 
-	browsed, err := cli.RemoteBrowse(ctx, "dgx", filepath.Dir(createdProj.Root))
+	browsed, err := cli.RemoteBrowse(ctx, "devbox", filepath.Dir(createdProj.Root))
 	if err != nil {
 		t.Fatalf("RemoteBrowse: %v", err)
 	}
@@ -575,13 +575,13 @@ func TestDaemonRemoteSession_TurnDiffUndoAD174AndPlacements(t *testing.T) {
 	// 2. Open remote session with Yolo enabled.
 	handle, err := cli.SessionNew(ctx, protocol.SessionNewParams{
 		Root:   createdProj.Root,
-		HostID: "dgx",
+		HostID: "devbox",
 		Yolo:   true,
 	})
 	if err != nil {
 		t.Fatalf("SessionNew(remote): %v", err)
 	}
-	if handle.HostID != "dgx" || handle.Status.HostID != "dgx" || handle.Status.HostState != "ready" {
+	if handle.HostID != "devbox" || handle.Status.HostID != "devbox" || handle.Status.HostState != "ready" {
 		t.Fatalf("unexpected remote handle host metadata: %+v", handle)
 	}
 

@@ -236,27 +236,27 @@ func TestParseSSHTargetAndDiscoverAliases(t *testing.T) {
 # comment
 Host *
   ServerAliveInterval 30
-Host dgx spark-box
+Host devbox staging-box
   HostName 10.0.0.5
 Host !bad *.wild
 `), 0o600)
 
 	aliases := remote.DiscoverSSHAliases(tmpHome)
-	if !slices.Equal(aliases, []string{"dgx", "spark-box"}) {
-		t.Fatalf("DiscoverSSHAliases = %v, want [dgx spark-box]", aliases)
+	if !slices.Equal(aliases, []string{"devbox", "staging-box"}) {
+		t.Fatalf("DiscoverSSHAliases = %v, want [devbox staging-box]", aliases)
 	}
 
 	s := &config.Settings{}
-	_ = s.SetRemoteHost("dgx", config.RemoteHostProfile{
+	_ = s.SetRemoteHost("devbox", config.RemoteHostProfile{
 		SSH:         "alice@10.0.0.5",
 		DefaultRoot: "/srv/src/sagittarius",
 	})
 
-	resolved, err := remote.ParseSSHTarget("dgx", s)
+	resolved, err := remote.ParseSSHTarget("devbox", s)
 	if err != nil {
-		t.Fatalf("ParseSSHTarget(dgx): %v", err)
+		t.Fatalf("ParseSSHTarget(devbox): %v", err)
 	}
-	if resolved.Workspace.Key() != "ssh://dgx/srv/src/sagittarius" || resolved.Ephemeral {
+	if resolved.Workspace.Key() != "ssh://devbox/srv/src/sagittarius" || resolved.Ephemeral {
 		t.Fatalf("unexpected resolved profile target: %+v", resolved)
 	}
 

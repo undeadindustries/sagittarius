@@ -147,11 +147,11 @@ After=network.target
 
 [Service]
 Type=simple
-WorkingDirectory=/home/rob/src/my-project
-ExecStart=/home/rob/bin/sagittarius --google-chat-only
+WorkingDirectory=/home/user/my-project
+ExecStart=/usr/local/bin/sagittarius --google-chat-only
 Restart=always
 RestartSec=5
-Environment=PATH=/usr/local/bin:/usr/bin:/home/rob/bin
+Environment=PATH=/usr/local/bin:/usr/bin
 
 [Install]
 WantedBy=default.target

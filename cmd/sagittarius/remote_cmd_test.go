@@ -12,18 +12,18 @@ func TestRemoteSubcommands_AddListRemoveAndSSHTargetResolution(t *testing.T) {
 	t.Setenv("SAGITTARIUS_HOME", home)
 	t.Setenv("SAGITTARIUS_FORCE_FILE_STORAGE", "true")
 
-	if code := run([]string{"remote", "add", "dgx", "alice@buildbox", "--port", "2222", "--default-root", "/srv/app"}); code != 0 {
+	if code := run([]string{"remote", "add", "devbox", "alice@buildbox", "--port", "2222", "--default-root", "/srv/app"}); code != 0 {
 		t.Fatalf("remote add exited with %d", code)
 	}
 	if code := run([]string{"remote", "list", "--json"}); code != 0 {
 		t.Fatalf("remote list --json exited with %d", code)
 	}
 
-	target, err := resolveCLISSHTarget("dgx", "/tmp/local-proxy")
+	target, err := resolveCLISSHTarget("devbox", "/tmp/local-proxy")
 	if err != nil {
-		t.Fatalf("resolveCLISSHTarget(dgx): %v", err)
+		t.Fatalf("resolveCLISSHTarget(devbox): %v", err)
 	}
-	if target.Workspace.HostID != "dgx" || target.Workspace.Root != "/srv/app" {
+	if target.Workspace.HostID != "devbox" || target.Workspace.Root != "/srv/app" {
 		t.Fatalf("resolved workspace = %+v", target.Workspace)
 	}
 	if target.Profile.Port != 2222 || target.Profile.ProxyPath != "local:/tmp/local-proxy" {
@@ -58,12 +58,12 @@ func TestRemoteSubcommands_AddListRemoveAndSSHTargetResolution(t *testing.T) {
 		t.Fatalf("expected ephemeral host %q saved, got %+v", ephem.Workspace.HostID, hosts)
 	}
 
-	if code := run([]string{"remote", "remove", "dgx"}); code != 0 {
+	if code := run([]string{"remote", "remove", "devbox"}); code != 0 {
 		t.Fatalf("remote remove exited with %d", code)
 	}
 	loadedAfter, _ := loader.Load()
 	hostsAfter, _ := loadedAfter.RemoteHosts()
-	if _, ok := hostsAfter["dgx"]; ok {
-		t.Fatalf("expected dgx removed from %s, still present", filepath.Join(home, ".sagittarius", "settings.json"))
+	if _, ok := hostsAfter["devbox"]; ok {
+		t.Fatalf("expected devbox removed from %s, still present", filepath.Join(home, ".sagittarius", "settings.json"))
 	}
 }

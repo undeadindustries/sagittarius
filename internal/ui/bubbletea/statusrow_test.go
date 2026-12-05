@@ -555,23 +555,23 @@ func TestFooterSettingsSkillsOff(t *testing.T) {
 func TestStatusRowShowsRemoteSSHBadge(t *testing.T) {
 	t.Parallel()
 	appReady := statusApp{cs: ui.ComposerStatus{
-		RemoteHostID:    "dgx",
+		RemoteHostID:    "devbox",
 		RemoteHostState: "ready",
 		SkillCount:      5,
 	}}
 	m := newModel(ui.Options{ThemeName: "greyscale"}, appReady, NewTerminal(ui.Options{}))
 	_, right := m.statusRowParts()
-	if !strings.Contains(right, "[ssh:dgx]") {
-		t.Fatalf("status row right = %q, want [ssh:dgx]", right)
+	if !strings.Contains(right, "[ssh:devbox]") {
+		t.Fatalf("status row right = %q, want [ssh:devbox]", right)
 	}
 
 	appReconnecting := statusApp{cs: ui.ComposerStatus{
-		RemoteHostID:    "dgx",
+		RemoteHostID:    "devbox",
 		RemoteHostState: "reconnecting",
 	}}
 	m2 := newModel(ui.Options{ThemeName: "greyscale"}, appReconnecting, NewTerminal(ui.Options{}))
 	_, right2 := m2.statusRowParts()
-	if !strings.Contains(right2, "[ssh:dgx · reconnecting]") {
-		t.Fatalf("status row right = %q, want [ssh:dgx · reconnecting]", right2)
+	if !strings.Contains(right2, "[ssh:devbox · reconnecting]") {
+		t.Fatalf("status row right = %q, want [ssh:devbox · reconnecting]", right2)
 	}
 }

@@ -223,7 +223,7 @@ func TestOpenSession_RemoteHostSeamReadsRemoteMemorySkillsAndOS(t *testing.T) {
 
 	remoteHome := "/remote/home/alice"
 	remoteRoot := "/remote/home/alice/project"
-	host := newInMemRemoteHost("dgx", remoteHome, remoteRoot)
+	host := newInMemRemoteHost("devbox", remoteHome, remoteRoot)
 
 	// Seed remote AGENTS.md, remote project MEMORY.md, and a remote project skill.
 	_ = host.WriteFile(filepath.Join(remoteRoot, "AGENTS.md"), []byte("REMOTE_STANDARDS_MARKER"), 0o644)
@@ -233,7 +233,7 @@ func TestOpenSession_RemoteHostSeamReadsRemoteMemorySkillsAndOS(t *testing.T) {
 		"---\nname: remote-only\ndescription: Remote project skill\n---\nUse remote-only instructions.\n",
 	), 0o644)
 
-	wsIdent, err := storage.NewRemoteWorkspace("dgx", remoteRoot)
+	wsIdent, err := storage.NewRemoteWorkspace("devbox", remoteRoot)
 	if err != nil {
 		t.Fatalf("NewRemoteWorkspace: %v", err)
 	}
@@ -249,7 +249,7 @@ func TestOpenSession_RemoteHostSeamReadsRemoteMemorySkillsAndOS(t *testing.T) {
 	}
 	defer func() { _ = sess.Close() }()
 
-	if !sess.Workspace.IsRemote() || sess.Workspace.Key() != "ssh://dgx/remote/home/alice/project" {
+	if !sess.Workspace.IsRemote() || sess.Workspace.Key() != "ssh://devbox/remote/home/alice/project" {
 		t.Fatalf("unexpected Session.Workspace: %+v", sess.Workspace)
 	}
 
@@ -257,7 +257,7 @@ func TestOpenSession_RemoteHostSeamReadsRemoteMemorySkillsAndOS(t *testing.T) {
 	for _, want := range []string{
 		"REMOTE_STANDARDS_MARKER",
 		"remote-memory-fact",
-		"Host: dgx (linux/arm64)",
+		"Host: devbox (linux/arm64)",
 		"OS: Linux",
 	} {
 		if !strings.Contains(sysPrompt, want) {
