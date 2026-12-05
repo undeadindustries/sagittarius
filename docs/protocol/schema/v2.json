@@ -3148,6 +3148,9 @@
         "model": {
           "type": "string"
         },
+        "recordId": {
+          "type": "string"
+        },
         "root": {
           "type": "string"
         },
@@ -3433,6 +3436,9 @@
         "brainRemote": {
           "type": "boolean"
         },
+        "branch": {
+          "type": "string"
+        },
         "defaultReasoningEffort": {
           "type": "string"
         },
@@ -3454,6 +3460,12 @@
         "left": {
           "type": "string"
         },
+        "loadedMemoryFiles": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
         "metrics": {
           "$ref": "#/$defs/SessionMetricsSnapshot"
         },
@@ -3474,6 +3486,9 @@
         },
         "right": {
           "type": "string"
+        },
+        "runningBgProcs": {
+          "type": "integer"
         },
         "showThinking": {
           "type": "boolean"

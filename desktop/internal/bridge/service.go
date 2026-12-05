@@ -146,6 +146,9 @@ type Host interface {
 	IsWindowFocused() bool
 	PickDirectory(title, button string) (string, error)
 	PickImageFiles() ([]string, error)
+	// PickTextFile opens a single-file chooser for Markdown or text; a
+	// cancelled chooser returns ("", nil).
+	PickTextFile(title, button string) (string, error)
 	SetClipboardText(text string) error
 	RequestNotificationAuth() (bool, error)
 	SendNotification(id, title, body, sessionID string)

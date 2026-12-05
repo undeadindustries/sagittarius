@@ -10,7 +10,7 @@ import {
   queuedPreview,
   type QueuedPrompt,
 } from "./composer.ts";
-import { confirmAction } from "./confirm.ts";
+import { confirmAction, promptInput } from "./confirm.ts";
 import {
   brailleSpinnerFrame,
   configuredModelEffort,
@@ -34,6 +34,7 @@ import {
 } from "./format.ts";
 import { InputHistory } from "./history.ts";
 import { renderMarkdownInto, renderUnifiedDiff } from "./markdown.ts";
+import { openRowMenu, type RowMenuItem } from "./rowmenu.ts";
 import { rpc } from "./rpc.ts";
 import { matchSlashOp, serverDialogTarget } from "./slashops.ts";
 import { ptyBytesForKey } from "./ptykeys.ts";
@@ -57,6 +58,7 @@ import {
 } from "./state.ts";
 import type {
   ActiveModelItem,
+  BgProcItem,
   BootstrapResult,
   CompleteItem,
   ContentBlock,
@@ -105,6 +107,10 @@ const ESCAPE_AT_ON_PASTE_KEY = "ui.escapeAtOnPaste";
 const CANCEL_LABEL_STOP = "Stop";
 const CANCEL_LABEL_STOPPING = "Stopping…";
 const CANCEL_LABEL_FORCE = "Force Stop";
+/** Mirrors sessionTitleMaxRunes in internal/slash/chat.go (the daemon truncates too). */
+const SESSION_TITLE_MAX_CHARS = 80;
+/** How often the BG pill re-checks running background processes. */
+const BG_POLL_INTERVAL_MS = 5000;
 
 /** A shell tool still running owns a live PTY screen patched in place. */
 function isLiveShell(t: { isShell: boolean; state: string }): boolean {
@@ -144,6 +150,8 @@ export class WorkspaceController {
   private expandedProjectLists = new Set<string>();
   private readonly inputHistory = new InputHistory();
   private spinnerTimer: number | null = null;
+  /** Polls bgproc/list while the BG pill shows; see syncBgPollTimer. */
+  private bgPollTimer: number | null = null;
   /** Collapses the menu accelerator + keydown double fire into one run. */
   private readonly shortcutDeduper = new ShortcutDeduper();
   /** Labels and modifier routing follow the GUI's OS, not the daemon host's. */
@@ -391,7 +399,8 @@ export class WorkspaceController {
     }
   }
 
-  public async resumeAndActivate(root: string, ref: string, hostId = ""): Promise<void> {
+  /** Resumes (or re-attaches) a session and makes it active. Resolves true on success. */
+  public async resumeAndActivate(root: string, ref: string, hostId = ""): Promise<boolean> {
     const done = this.beginLoading("Loading session…");
     let activated = false;
     try {
@@ -410,6 +419,7 @@ export class WorkspaceController {
     if (activated) {
       void this.refreshLists();
     }
+    return activated;
   }
 
   /**
@@ -442,6 +452,10 @@ export class WorkspaceController {
     const cleanOp = op.trim().replace(/^\//, "");
     if (cleanOp === "screen") {
       this.showToast("Screen mode (/screen) applies to the terminal UI only.");
+      return;
+    }
+    if (cleanOp === "mouse") {
+      this.showToast("Mouse capture (/mouse) applies to the terminal UI only. The desktop app always supports selection and scrolling.");
       return;
     }
 
@@ -1214,6 +1228,41 @@ export class WorkspaceController {
     this.renderTranscriptAndInteractions();
     this.renderComposerControls();
     this.syncSpinnerTimer();
+    this.syncBgPollTimer();
+  }
+
+  /**
+   * The daemon emits status on turn and settings changes, not when a
+   * background process exits on its own, so the BG pill would stay stale
+   * while the session is idle. Poll only while the pill is visible; the
+   * timer stops as soon as the count reaches zero or the session changes.
+   */
+  private syncBgPollTimer(): void {
+    const cur = this.getActiveSession();
+    const wanted = (cur?.handle.status.runningBgProcs ?? 0) > 0;
+    if (wanted && this.bgPollTimer === null) {
+      this.bgPollTimer = window.setInterval(() => {
+        const active = this.getActiveSession();
+        if (!active) return;
+        void rpc
+          .bgProcList(active.handle.sessionId)
+          .then((res) => this.noteBgProcs(active.handle.sessionId, res.processes))
+          .catch(() => undefined); // transient; the next tick or status event retries
+      }, BG_POLL_INTERVAL_MS);
+    } else if (!wanted && this.bgPollTimer !== null) {
+      window.clearInterval(this.bgPollTimer);
+      this.bgPollTimer = null;
+    }
+  }
+
+  /** Updates the BG pill count from a fresh bgproc/list result. */
+  public noteBgProcs(sessionId: string, processes: readonly BgProcItem[]): void {
+    const state = this.sessions.get(sessionId);
+    if (!state) return;
+    const running = processes.filter((p) => p.status === "running").length;
+    if ((state.handle.status.runningBgProcs ?? 0) === running) return;
+    state.handle.status = { ...state.handle.status, runningBgProcs: running };
+    this.scheduleRender();
   }
 
   private syncSpinnerTimer(): void {
@@ -1472,6 +1521,9 @@ export class WorkspaceController {
           },
           { "aria-label": `New session in ${projLabel}` },
         ),
+        this.rowMenuButton(`Project actions for ${projLabel}`, (anchor) => {
+          this.openProjectMenu(anchor, proj.root, projHostId, projLabel);
+        }),
       ]);
 
       const sectionChildren: HTMLElement[] = [header];
@@ -1539,23 +1591,12 @@ export class WorkspaceController {
             void this.resumeAndActivate(proj.root, s.sessionId, projHostId);
           });
 
-          const rowWrap = el("div", { className: "d-flex align-items-center gap-1" }, [rowBtn]);
-          if (s.live) {
-            rowWrap.appendChild(
-              btn(
-                "×",
-                "btn btn-sm btn-link text-secondary text-decoration-none px-1 py-0",
-                (ev) => {
-                  ev.stopPropagation();
-                  void rpc
-                    .sessionClose(s.sessionId)
-                    .then(() => this.refreshLists())
-                    .catch((e) => this.showToast(formatError(e), true));
-                },
-                { "aria-label": `Close live session ${titleText}`, title: "Close live session" },
-              ),
-            );
-          }
+          const rowWrap = el("div", { className: "sag-session-row d-flex align-items-center gap-1" }, [
+            rowBtn,
+            this.rowMenuButton(`Actions for ${titleText}`, (anchor) => {
+              this.openSessionMenu(anchor, proj.root, projHostId, s);
+            }),
+          ]);
           list.appendChild(rowWrap);
         }
         if (sorted.length > 12) {
@@ -1583,6 +1624,147 @@ export class WorkspaceController {
     }
   }
 
+  /** Builds the "⋯" trigger shared by session rows and project headers. */
+  private rowMenuButton(label: string, open: (anchor: HTMLElement) => void): HTMLButtonElement {
+    const trigger = btn(
+      "⋯",
+      "sag-row-menu-trigger btn btn-sm btn-link text-secondary text-decoration-none px-1 py-0 flex-shrink-0",
+      (ev) => {
+        ev.stopPropagation();
+        open(trigger);
+      },
+      { "aria-label": label, title: label, "aria-haspopup": "menu", "aria-expanded": "false" },
+    );
+    return trigger;
+  }
+
+  /**
+   * Makes the sidebar row's session active, resuming it when needed, so
+   * slash-backed actions (rename, export) run against the right chat.
+   */
+  private async activateSummary(root: string, hostId: string, s: SessionSummary): Promise<boolean> {
+    if (this.activeSessionId === s.sessionId) return true;
+    return this.resumeAndActivate(root, s.sessionId, hostId);
+  }
+
+  private openSessionMenu(
+    anchor: HTMLElement,
+    root: string,
+    hostId: string,
+    s: SessionSummary,
+  ): void {
+    const title = s.title || "New chat";
+    const items: RowMenuItem[] = [
+      {
+        label: "Rename…",
+        onSelect: () => void this.renameSession(root, hostId, s),
+      },
+      {
+        label: "Export trajectory (ATIF)",
+        onSelect: () => {
+          void this.activateSummary(root, hostId, s).then((ok) => {
+            if (ok) return this.invokeSlashOp("export atif");
+            return undefined;
+          });
+        },
+      },
+    ];
+    if (s.live) {
+      items.push({
+        label: "Close",
+        onSelect: () => {
+          void rpc
+            .sessionClose(s.sessionId)
+            .then(() => this.refreshLists())
+            .catch((e) => this.showToast(formatError(e), true));
+        },
+      });
+    }
+    items.push({
+      label: "Delete…",
+      danger: true,
+      onSelect: () => void this.deleteSession(root, hostId, s, title),
+    });
+    openRowMenu(anchor, items);
+  }
+
+  private async renameSession(root: string, hostId: string, s: SessionSummary): Promise<void> {
+    const next = await promptInput({
+      title: "Rename chat",
+      label: "Title",
+      initial: s.title ?? "",
+      confirmLabel: "Rename",
+      maxLength: SESSION_TITLE_MAX_CHARS,
+    });
+    if (next === null) return;
+    if (!(await this.activateSummary(root, hostId, s))) return;
+    await this.invokeSlashOp("chat rename", next);
+    await this.refreshLists();
+  }
+
+  private async deleteSession(
+    root: string,
+    hostId: string,
+    s: SessionSummary,
+    title: string,
+  ): Promise<void> {
+    const ok = await confirmAction({
+      title: "Delete chat?",
+      body: s.live
+        ? `"${title}" is open. It will be closed, then its saved history deleted. This can't be undone.`
+        : `"${title}" and its saved history will be deleted. This can't be undone.`,
+      confirmLabel: "Delete",
+      danger: true,
+    });
+    if (!ok) return;
+    try {
+      if (s.live) await rpc.sessionClose(s.sessionId);
+      await rpc.sessionDelete(root, s.recordId ?? s.sessionId, hostId);
+      this.showToast("Chat deleted.");
+    } catch (err) {
+      this.showToast(`Delete failed: ${formatError(err)}`, true);
+    }
+    await this.refreshLists();
+  }
+
+  private openProjectMenu(anchor: HTMLElement, root: string, hostId: string, label: string): void {
+    openRowMenu(anchor, [
+      {
+        label: "New chat",
+        onSelect: () => void this.createNewSession(root, hostId),
+      },
+      {
+        label: "Remove from list…",
+        danger: true,
+        onSelect: () => void this.forgetProject(root, hostId, label),
+      },
+    ]);
+  }
+
+  private async forgetProject(root: string, hostId: string, label: string): Promise<void> {
+    const ok = await confirmAction({
+      title: "Remove project from list?",
+      body: `${label} will disappear from the sidebar. Its files and saved chats stay where they are, and opening the folder again brings them back. Close any open chats in it first.`,
+      confirmLabel: "Remove",
+      danger: true,
+    });
+    if (!ok) return;
+    try {
+      await rpc.projectForget(root, hostId);
+    } catch (err) {
+      this.showToast(`Remove failed: ${formatError(err)}`, true);
+      return;
+    }
+    const key = projectWorkspaceKey(hostId, root);
+    this.expandedProjectLists.delete(key);
+    if (this.collapsedProjects.delete(key)) {
+      void rpc
+        .saveUIState({ collapsedProjects: [...this.collapsedProjects] })
+        .catch(() => undefined);
+    }
+    await this.refreshLists();
+  }
+
   private toggleProjectCollapsed(root: string): void {
     if (this.collapsedProjects.has(root)) {
       this.collapsedProjects.delete(root);
@@ -1608,10 +1790,21 @@ export class WorkspaceController {
         className: "h6 mb-0 fw-semibold text-truncate",
         text: cur ? formatProjectLabel(cur.handle.root, curHostId ? "" : this.userHome) : "Sagittarius",
       }),
-      el("span", {
-        className: "text-secondary small font-monospace text-truncate",
-        text: subtitleText,
-      }),
+      el("div", { className: "d-flex align-items-center gap-2 min-w-0" }, [
+        el("span", {
+          className: "text-secondary small font-monospace text-truncate",
+          text: subtitleText,
+        }),
+        ...(cur?.handle.status.branch
+          ? [
+              el("span", {
+                className: "sag-branch-badge small font-monospace text-truncate flex-shrink-0",
+                text: `⎇ ${cur.handle.status.branch}`,
+                title: `Git branch: ${cur.handle.status.branch}`,
+              }),
+            ]
+          : []),
+      ]),
     ]);
 
     const controls = el("div", {
@@ -2432,7 +2625,23 @@ export class WorkspaceController {
           }),
         );
       }
-      const memFiles = cur.handle.loadedMemoryFiles ?? [];
+      const bgCount = cur.handle.status.runningBgProcs ?? 0;
+      if (bgCount > 0) {
+        postureBadges.push(
+          btn(
+            `BG (${bgCount})`,
+            "sag-posture-badge sag-bg-pill text-info",
+            () => this.callbacks.openDialog("bgproc"),
+            {
+              title: "Background processes running. Click to view logs or stop them (Ctrl+B)",
+              "aria-label": `${bgCount} background processes running`,
+            },
+          ),
+        );
+      }
+      // The status snapshot carries the live list (refreshed after /memory
+      // reload); the handle's copy is only the value at open time.
+      const memFiles = cur.handle.status.loadedMemoryFiles ?? cur.handle.loadedMemoryFiles ?? [];
       const skillCount = cur.handle.status.skillCount ?? 0;
       const skillsDisabled = Boolean(cur.handle.status.skillsDisabled);
       const ctxSummary = formatLoadedContextSummary(

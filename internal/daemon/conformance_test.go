@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -21,6 +22,7 @@ import (
 	"github.com/undeadindustries/sagittarius/internal/daemon"
 	"github.com/undeadindustries/sagittarius/pkg/client"
 	"github.com/undeadindustries/sagittarius/pkg/protocol"
+	"github.com/undeadindustries/sagittarius/pkg/protocol/jsonrpc"
 )
 
 func startConformanceMockLLM(t *testing.T) *httptest.Server {
@@ -868,9 +870,11 @@ func TestProtocolV2ClearKeepsOneSessionListEntry(t *testing.T) {
 		t.Fatalf("SessionList: %v", err)
 	}
 	var matches, live int
+	var recordID string
 	for _, s := range list.Sessions {
 		if s.SessionID == sess.SessionID {
 			matches++
+			recordID = s.RecordID
 		}
 		if s.Live {
 			live++
@@ -879,6 +883,11 @@ func TestProtocolV2ClearKeepsOneSessionListEntry(t *testing.T) {
 	if matches != 1 || live != 1 {
 		t.Fatalf("session list = %+v, want exactly one live entry under handle %s", list.Sessions, sess.SessionID)
 	}
+	// /clear rotated the record, so the live row must name the new record;
+	// session/delete after close targets it, not the handle.
+	if recordID == "" || recordID == sess.SessionID {
+		t.Fatalf("live entry recordId = %q, want the rotated record (handle %s)", recordID, sess.SessionID)
+	}
 
 	got, err := cli.SessionResume(ctx, protocol.SessionResumeParams{Root: repo, Ref: sess.SessionID})
 	if err != nil {
@@ -886,5 +895,71 @@ func TestProtocolV2ClearKeepsOneSessionListEntry(t *testing.T) {
 	}
 	if got.SessionID != sess.SessionID || got.Created {
 		t.Fatalf("SessionResume(handle) = %+v, want the existing live session", got)
+	}
+}
+
+// TestProtocolV2StatusReportsBranch checks the desktop topbar's branch badge
+// source: a local workspace's .git/HEAD branch rides on the status snapshot
+// and on the live session list row, and no background processes are counted.
+func TestProtocolV2StatusReportsBranch(t *testing.T) {
+	sockPath, _ := setupConformanceDaemon(t, daemon.ServerOptions{CoalesceWindow: 5 * time.Millisecond})
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	repo := t.TempDir()
+	const branch = "feature/status-branch"
+	if err := os.MkdirAll(filepath.Join(repo, ".git"), 0o755); err != nil {
+		t.Fatalf("mkdir .git: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, ".git", "HEAD"), []byte("ref: refs/heads/"+branch+"\n"), 0o600); err != nil {
+		t.Fatalf("write HEAD: %v", err)
+	}
+
+	cli := dialInitializedClient(t, ctx, sockPath, "branch-client")
+	sess, err := cli.SessionNew(ctx, protocol.SessionNewParams{Root: repo, Yolo: true})
+	if err != nil {
+		t.Fatalf("SessionNew: %v", err)
+	}
+	if sess.Status.Branch != branch {
+		t.Fatalf("status branch = %q, want %q", sess.Status.Branch, branch)
+	}
+	if sess.Status.RunningBgProcs != 0 {
+		t.Fatalf("runningBgProcs = %d, want 0", sess.Status.RunningBgProcs)
+	}
+	list, err := cli.SessionListFiltered(ctx, protocol.SessionListParams{Root: repo})
+	if err != nil {
+		t.Fatalf("SessionList: %v", err)
+	}
+	for _, s := range list.Sessions {
+		if s.SessionID == sess.SessionID && s.Branch != branch {
+			t.Fatalf("live row branch = %q, want %q", s.Branch, branch)
+		}
+	}
+}
+
+// TestProtocolV2ProvidersSecretRejectsBlankKey guards the desktop "Save Key"
+// button: a blank submission must fail rather than silently delete the stored
+// key (SetAPIKey treats "" as delete). Clearing goes through clear=true.
+func TestProtocolV2ProvidersSecretRejectsBlankKey(t *testing.T) {
+	sockPath, _ := setupConformanceDaemon(t, daemon.ServerOptions{CoalesceWindow: 5 * time.Millisecond})
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	cli := dialInitializedClient(t, ctx, sockPath, "secret-client")
+	sess, err := cli.SessionNew(ctx, protocol.SessionNewParams{Root: t.TempDir(), Yolo: true})
+	if err != nil {
+		t.Fatalf("SessionNew: %v", err)
+	}
+	_, err = cli.ProvidersSecret(ctx, protocol.ProvidersSecretParams{
+		SessionID: sess.SessionID, ProviderID: "openai", Kind: "apiKey", Value: "   ",
+	})
+	var rpcErr *jsonrpc.RPCError
+	if !errors.As(err, &rpcErr) || rpcErr.Code != jsonrpc.ErrInvalidParams {
+		t.Fatalf("blank key err = %v, want invalid params", err)
+	}
+	if _, err := cli.ProvidersSecret(ctx, protocol.ProvidersSecretParams{
+		SessionID: sess.SessionID, ProviderID: "openai", Kind: "apiKey", Clear: true,
+	}); err != nil {
+		t.Fatalf("clear key: %v", err)
 	}
 }

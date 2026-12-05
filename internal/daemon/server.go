@@ -1110,10 +1110,13 @@ func (s *Server) handleSessionList(ctx context.Context, raw json.RawMessage) (an
 		}
 		tmpDir, _ := storage.ProjectTmpDir(projKey)
 		for _, info := range infos {
-			listID, live := info.ID, false
+			listID, live, recordID := info.ID, false, ""
 			if owner, ok := byRecord[info.ID]; ok {
 				listID, live = owner.id, true
 				seen[owner.id] = true
+				if owner.id != info.ID {
+					recordID = info.ID
+				}
 			} else if _, handleTaken := liveIDs[info.ID]; handleTaken {
 				// The live handle that started this record has rotated to
 				// another record (/clear, /chat fork) and is listed under
@@ -1136,6 +1139,7 @@ func (s *Server) handleSessionList(ctx context.Context, raw json.RawMessage) (an
 				Branch:    info.Branch,
 				Live:      live,
 				Updated:   info.LastUpdated,
+				RecordID:  recordID,
 			})
 		}
 	}
@@ -1158,8 +1162,18 @@ func (s *Server) handleSessionList(ctx context.Context, raw json.RawMessage) (an
 		if ts := ms.lastActive.Load(); ts > 0 {
 			updated = time.Unix(0, ts).UTC().Format(time.RFC3339Nano)
 		}
+		recordID := ms.recordID()
+		if recordID == id {
+			recordID = ""
+		}
+		branch := ""
+		if ms.eng.Workspace.HostID == "" {
+			branch = session.CurrentBranch(ms.eng.Root)
+		}
 		out = append(out, protocol.SessionSummary{
 			SessionID: id,
+			RecordID:  recordID,
+			Branch:    branch,
 			Slug:      slug,
 			Root:      ms.eng.Root,
 			HostID:    ms.eng.Workspace.HostID,

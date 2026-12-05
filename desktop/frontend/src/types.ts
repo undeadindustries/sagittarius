@@ -50,6 +50,8 @@ export interface SessionSummary {
   model?: string;
   live: boolean;
   updated?: string;
+  /** Saved chat a live session writes when it differs from sessionId. */
+  recordId?: string;
 }
 
 export interface SessionListResult {
@@ -97,6 +99,9 @@ export interface StatusSnapshot {
   hostState?: string;
   brainRemote?: boolean;
   metrics?: SessionMetricsSnapshot;
+  branch?: string;
+  runningBgProcs?: number;
+  loadedMemoryFiles?: string[];
 }
 
 export interface SessionHandle {

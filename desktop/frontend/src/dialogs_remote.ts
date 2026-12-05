@@ -189,6 +189,15 @@ export async function renderRemoteHostsBody(
         placeholder: "22",
       },
     });
+    const proxyPathInp = el("input", {
+      id: "rem-host-proxy",
+      className: "form-control form-control-sm bg-black text-light border-secondary font-monospace",
+      attrs: {
+        type: "text",
+        value: editing?.proxyPath ?? "",
+        placeholder: "optional: remote binary path, or local:/path/to/binary to upload",
+      },
+    });
     const defaultRootInp = el("input", {
       id: "rem-host-root",
       className: "form-control form-control-sm bg-black text-light border-secondary font-monospace",
@@ -299,7 +308,7 @@ export async function renderRemoteHostsBody(
           ...(port !== undefined ? { port } : {}),
           label: labelInp.value.trim(),
           defaultRoot: defaultRootInp.value.trim(),
-          ...(editing?.proxyPath ? { proxyPath: editing.proxyPath } : {}),
+          proxyPath: proxyPathInp.value.trim(),
           provisioning: provSel.value,
           brainRemoteEnabled: brainRemoteCb.checked,
           grantBrainConsent: brainRemoteCb.checked && consentCb.checked,
@@ -339,6 +348,10 @@ export async function renderRemoteHostsBody(
           el("label", { className: "form-label small mb-1", text: "Default Remote Path", attrs: { for: "rem-host-root" } }),
           defaultRootInp,
         ]),
+      ]),
+      el("div", { className: "mb-2" }, [
+        el("label", { className: "form-label small mb-1", text: "Sagittarius Binary Path", attrs: { for: "rem-host-proxy" } }),
+        proxyPathInp,
       ]),
       el("div", { className: "mb-2" }, [
         el("label", { className: "form-label small mb-1", text: "Binary Provisioning", attrs: { for: "rem-host-prov" } }),

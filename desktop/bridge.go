@@ -87,6 +87,27 @@ func (h *wailsHost) PickImageFiles() ([]string, error) {
 	return paths, nil
 }
 
+func (h *wailsHost) PickTextFile(title, button string) (string, error) {
+	if h.app == nil {
+		return "", errors.New("application not initialized")
+	}
+	dlg := h.app.Dialog.OpenFile().
+		SetTitle(title).
+		SetButtonText(button).
+		CanChooseDirectories(false).
+		CanChooseFiles(true).
+		AddFilter("Markdown or text", "*.md;*.markdown;*.txt")
+	if h.window != nil {
+		dlg.AttachToWindow(h.window)
+	}
+	// A cancelled chooser returns ("", nil); see PickDirectory.
+	path, err := dlg.PromptForSingleSelection()
+	if err != nil {
+		return "", fmt.Errorf("open file chooser: %w", err)
+	}
+	return strings.TrimSpace(path), nil
+}
+
 func (h *wailsHost) SetClipboardText(text string) error {
 	if h.app == nil {
 		return errors.New("application not initialized")

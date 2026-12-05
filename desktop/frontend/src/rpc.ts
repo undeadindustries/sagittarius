@@ -70,6 +70,10 @@ export const rpc = {
   pickPromptImages(): Promise<ContentBlock[] | null> {
     return invoke<ContentBlock[] | null>("PickPromptImages");
   },
+  /** Reads a chosen Markdown/text file on this machine; empty body = cancelled. */
+  pickPromptFile(): Promise<{ name: string; body: string }> {
+    return invoke<{ name: string; body: string }>("PickPromptFile");
+  },
   copyText(text: string): Promise<void> {
     return invoke<void>("CopyText", text);
   },
@@ -131,6 +135,14 @@ export const rpc = {
   },
   sessionClose(sessionId: string): Promise<void> {
     return invoke<void>("SessionClose", sessionId);
+  },
+  /** Deletes a saved (not live) chat by exact ID. Requires admin capability. */
+  sessionDelete(root: string, sessionId: string, hostId = ""): Promise<OKResult> {
+    return invoke<OKResult>("SessionDelete", hostId, root, sessionId);
+  },
+  /** Drops a project from the sidebar list; its chats stay on disk. */
+  projectForget(root: string, hostId = ""): Promise<OKResult> {
+    return invoke<OKResult>("ProjectForget", hostId, root);
   },
   sessionSnapshot(sessionId: string): Promise<SessionSnapshotResult> {
     return invoke<SessionSnapshotResult>("SessionSnapshot", sessionId);

@@ -56,3 +56,76 @@ export function confirmAction(opts: ConfirmOptions): Promise<boolean> {
     cancelBtn.focus();
   });
 }
+
+/** Options for a single-line text prompt. */
+export interface PromptInputOptions {
+  title: string;
+  label: string;
+  initial: string;
+  confirmLabel: string;
+  /** Maximum accepted length; the input enforces it. */
+  maxLength: number;
+}
+
+/**
+ * Shows a modal with one text input and resolves the trimmed value when the
+ * user submits a non-empty string, or null on cancel. Replaces
+ * window.prompt, which WKWebView ignores for the same reason as confirm.
+ */
+export function promptInput(opts: PromptInputOptions): Promise<string | null> {
+  return new Promise((resolve) => {
+    let result: string | null = null;
+    const input = el("input", {
+      id: "sag-prompt-input",
+      className: "form-control form-control-sm",
+      attrs: { type: "text", maxlength: String(opts.maxLength), autocomplete: "off" },
+    });
+    input.value = opts.initial;
+    const okBtn = el("button", {
+      className: "btn btn-sm btn-primary",
+      text: opts.confirmLabel,
+      attrs: { type: "submit" },
+    });
+    const sync = (): void => {
+      okBtn.disabled = input.value.trim() === "";
+    };
+    input.addEventListener("input", sync);
+    sync();
+    const cancelBtn = btn("Cancel", "btn btn-sm btn-outline-secondary", () => {
+      dialog.close();
+    });
+    const form = el("form", { className: "px-3 py-3" }, [
+      el("h2", { id: "sag-prompt-title", className: "h6 fw-semibold mb-2", text: opts.title }),
+      el("label", {
+        className: "form-label small text-secondary",
+        text: opts.label,
+        attrs: { for: "sag-prompt-input" },
+      }),
+      input,
+      el("div", { className: "d-flex justify-content-end gap-2 mt-3" }, [cancelBtn, okBtn]),
+    ]);
+    form.addEventListener("submit", (ev) => {
+      ev.preventDefault();
+      const value = input.value.trim();
+      if (!value) return;
+      result = value;
+      dialog.close();
+    });
+    const dialog = el(
+      "dialog",
+      {
+        className: "sag-dialog sag-confirm-dialog shadow-lg",
+        attrs: { "aria-labelledby": "sag-prompt-title" },
+      },
+      [form],
+    );
+    dialog.addEventListener("close", () => {
+      dialog.remove();
+      resolve(result);
+    });
+    document.body.appendChild(dialog);
+    dialog.showModal();
+    input.focus();
+    input.select();
+  });
+}

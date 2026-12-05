@@ -7,7 +7,9 @@ import (
 	"strings"
 	"time"
 
+	"github.com/undeadindustries/sagittarius/internal/bgproc"
 	"github.com/undeadindustries/sagittarius/internal/config"
+	"github.com/undeadindustries/sagittarius/internal/session"
 	"github.com/undeadindustries/sagittarius/internal/ui/mcpdialog"
 	"github.com/undeadindustries/sagittarius/internal/ui/modesdialog"
 	"github.com/undeadindustries/sagittarius/pkg/protocol"
@@ -109,6 +111,21 @@ func (ms *managedSession) statusSnapshot() protocol.StatusSnapshot {
 		TitleNotice:            strings.ReplaceAll(cs.TitleAnnouncementText, "Ctrl+E rename", "/chat rename"),
 		HostID:                 ms.eng.Workspace.HostID,
 		HostState:              ms.hostState(),
+	}
+	if ms.eng != nil {
+		if ms.eng.Workspace.HostID == "" {
+			// .git/HEAD is read from the local filesystem, so remote roots
+			// would resolve against the wrong machine.
+			snap.Branch = session.CurrentBranch(ms.eng.Root)
+		}
+		if ms.eng.Runner != nil {
+			snap.LoadedMemoryFiles = ms.eng.Runner.LoadedMemoryFiles()
+		}
+	}
+	for _, p := range ms.app.ListBackgroundProcesses() {
+		if p.Status == bgproc.StatusRunning {
+			snap.RunningBgProcs++
+		}
 	}
 	if cs.GoalActive {
 		snap.GoalStatus = cs.GoalStatusText
@@ -450,6 +467,15 @@ func (s *Server) handleProvidersSecret(ctx context.Context, raw json.RawMessage)
 	if err := ms.withIdleOp(func() error {
 		switch strings.ToLower(strings.TrimSpace(in.Kind)) {
 		case "", "apikey", "api_key":
+			if in.Clear {
+				// SetAPIKey deletes the stored key when given "".
+				return deps.SetAPIKey(ctx, in.ProviderID, "")
+			}
+			// Reject blank values instead of letting them clear the key: an
+			// empty field submitted by accident must not erase a credential.
+			if strings.TrimSpace(in.Value) == "" {
+				return &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: "API key cannot be empty; use clear to remove the stored key"}
+			}
 			return deps.SetAPIKey(ctx, in.ProviderID, in.Value)
 		case "serviceaccount", "service_account":
 			if in.Clear {

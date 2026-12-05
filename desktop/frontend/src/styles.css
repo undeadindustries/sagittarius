@@ -1068,3 +1068,61 @@ dialog.sag-dialog.sag-confirm-dialog {
   resize: none;
   overflow-y: auto;
 }
+
+/* Sidebar row action menus ("⋯"). Fixed so sidebar overflow cannot clip it. */
+.sag-row-menu-trigger {
+  opacity: 0;
+  line-height: 1;
+}
+.sag-session-row:hover .sag-row-menu-trigger,
+.sag-project-header:hover .sag-row-menu-trigger,
+.sag-row-menu-trigger:focus-visible,
+.sag-row-menu-trigger[aria-expanded="true"] {
+  opacity: 1;
+}
+.sag-row-menu {
+  position: fixed;
+  min-width: 12rem;
+  display: flex;
+  flex-direction: column;
+  padding: 0.3rem;
+  background: linear-gradient(160deg, #1d1a28, #15131c);
+  border: 1px solid var(--sag-purple-dim);
+  border-radius: 0.6rem;
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.55);
+  z-index: var(--z-popup);
+}
+.sag-row-menu-item {
+  background: transparent;
+  border: 0;
+  border-radius: 0.4rem;
+  padding: 0.38rem 0.6rem;
+  color: #e6edf3;
+  font-size: 0.84rem;
+  text-align: left;
+  cursor: pointer;
+}
+.sag-row-menu-item:hover,
+.sag-row-menu-item:focus-visible {
+  background: linear-gradient(90deg, rgba(155, 126, 222, 0.22), rgba(155, 126, 222, 0.06));
+  outline: none;
+}
+.sag-row-menu-danger {
+  color: var(--sag-red);
+}
+
+.sag-branch-badge {
+  max-width: 16rem;
+  padding: 0 0.4rem;
+  border: 1px solid var(--sag-purple-dim);
+  border-radius: 0.4rem;
+  color: var(--sag-purple-light);
+}
+
+.sag-bg-pill {
+  cursor: pointer;
+}
+.sag-bg-pill:hover,
+.sag-bg-pill:focus-visible {
+  border-color: var(--sag-purple-dim);
+}

@@ -1476,6 +1476,19 @@ export class DialogController {
                   })
                   .catch((e) => load(formatError(e), true));
               }),
+              // Loads a local file into the editor for review rather than
+              // saving straight away; Save still runs the daemon's checks.
+              btn("Import File…", "btn btn-sm btn-outline-info", () => {
+                void rpc
+                  .pickPromptFile()
+                  .then((picked) => {
+                    if (!picked.body) return; // chooser cancelled
+                    if (nameInp.value.trim() === "") nameInp.value = picked.name;
+                    bodyArea.value = picked.body;
+                    bodyArea.focus();
+                  })
+                  .catch((e) => load(formatError(e), true));
+              }),
               btn("Cancel", "btn btn-sm btn-outline-secondary", () => {
                 isCreating = false;
                 editingName = "";
@@ -1496,6 +1509,7 @@ export class DialogController {
     const load = async (flash = "", isErr = false): Promise<void> => {
       clearNode(this.bodyEl);
       const data = await rpc.bgProcList(sessionId);
+      this.workspace?.noteBgProcs(sessionId, data.processes);
 
       if (flash) {
         this.bodyEl.appendChild(

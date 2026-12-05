@@ -135,6 +135,10 @@ type SessionSummary struct {
 	Model     string `json:"model,omitempty"`
 	Live      bool   `json:"live"`
 	Updated   string `json:"updated,omitempty"`
+	// RecordID is the saved chat a live session is writing when it differs
+	// from SessionID (after /clear, /chat fork, or /chat resume inside the
+	// session). session/delete needs the record, not the handle.
+	RecordID string `json:"recordId,omitempty"`
 }
 
 // SessionListParams filters session/list.
@@ -218,6 +222,15 @@ type StatusSnapshot struct {
 	HostState              string                  `json:"hostState,omitempty"`
 	BrainRemote            bool                    `json:"brainRemote,omitempty"`
 	Metrics                *SessionMetricsSnapshot `json:"metrics,omitempty"`
+	// Branch is the git branch (or short SHA when detached) of a local
+	// workspace, read from .git/HEAD. Empty for remote hosts and non-repos.
+	Branch string `json:"branch,omitempty"`
+	// RunningBgProcs counts background processes still running, so clients
+	// can show an indicator only when there is something to manage.
+	RunningBgProcs int `json:"runningBgProcs,omitempty"`
+	// LoadedMemoryFiles mirrors SessionHandle.LoadedMemoryFiles so clients
+	// see /memory reload and runner rebuilds without re-fetching the handle.
+	LoadedMemoryFiles []string `json:"loadedMemoryFiles,omitempty"`
 }
 
 // SessionHandle describes an opened or resumed managed session.

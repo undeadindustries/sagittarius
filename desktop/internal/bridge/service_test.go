@@ -47,6 +47,7 @@ func (m *mockHost) IsWindowFocused() bool {
 
 func (m *mockHost) PickDirectory(_, _ string) (string, error) { return "", nil }
 func (m *mockHost) PickImageFiles() ([]string, error)         { return nil, nil }
+func (m *mockHost) PickTextFile(_, _ string) (string, error)  { return "", nil }
 func (m *mockHost) SetClipboardText(string) error             { return nil }
 func (m *mockHost) RequestNotificationAuth() (bool, error)    { return true, nil }
 

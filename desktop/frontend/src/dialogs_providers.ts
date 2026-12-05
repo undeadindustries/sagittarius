@@ -1,3 +1,4 @@
+import { confirmAction } from "./confirm.ts";
 import { btn, clearNode, el, formatError } from "./dom.ts";
 import { rpc } from "./rpc.ts";
 import type { ProviderItem, ProvidersListResult } from "./types.ts";
@@ -405,10 +406,31 @@ function buildProviderDetailSection(
       el("div", { className: "d-flex gap-2 mb-3" }, [
         keyInput,
         btn("Save Key", "btn btn-sm btn-outline-info", () => {
+          // The daemon rejects blank keys; check here too so an empty click
+          // gives an immediate hint instead of a round-trip error.
+          const value = keyInput.value.trim();
+          if (value === "") {
+            void reload("Enter an API key first. Use Clear Key to remove the stored one.", true);
+            return;
+          }
           void rpc
-            .providersSecret({ sessionId, providerId: p.id, kind: "apiKey", value: keyInput.value })
+            .providersSecret({ sessionId, providerId: p.id, kind: "apiKey", value })
             .then(() => reload(`Saved API key for ${p.displayName}.`))
             .catch((e) => reload(formatError(e), true));
+        }),
+        btn("Clear Key", "btn btn-sm btn-outline-danger", () => {
+          void confirmAction({
+            title: "Clear API key",
+            body: `Remove the stored API key for ${p.displayName}? An environment variable, if set, still applies.`,
+            confirmLabel: "Clear Key",
+            danger: true,
+          }).then((ok) => {
+            if (!ok) return;
+            return rpc
+              .providersSecret({ sessionId, providerId: p.id, kind: "apiKey", clear: true })
+              .then(() => reload(`Cleared stored API key for ${p.displayName}.`))
+              .catch((e) => reload(formatError(e), true));
+          });
         }),
       ]),
     );
@@ -449,6 +471,27 @@ function buildProviderDetailSection(
               .catch((e) => reload(formatError(e), true));
           }),
         ]),
+      ]),
+    );
+  }
+
+  if (keys.length > 0) {
+    sec.appendChild(
+      el("div", { className: "mb-2" }, [
+        btn("Reset Settings to Defaults", "btn btn-sm btn-outline-warning", () => {
+          void confirmAction({
+            title: "Reset provider settings",
+            body: `Clear every ${scope} setting override for ${p.displayName}? The model and API key are kept.`,
+            confirmLabel: "Reset",
+            danger: true,
+          }).then((ok) => {
+            if (!ok) return;
+            return rpc
+              .providersSetting({ sessionId, providerId: p.id, scope, resetAll: true })
+              .then(() => reload("Provider settings reset to defaults (model and API key kept)."))
+              .catch((e) => reload(formatError(e), true));
+          });
+        }),
       ]),
     );
   }
@@ -562,6 +605,16 @@ function buildAddProviderSection(
     className: "form-control form-control-sm bg-black text-light border-secondary mb-2 font-monospace",
     attrs: { type: "text", placeholder: "Default Model (optional)" },
   });
+  const envInp = el("input", {
+    id: "add-prov-env",
+    className: "form-control form-control-sm bg-black text-light border-secondary mb-2 font-monospace",
+    attrs: { type: "text", placeholder: "API key env var (optional, e.g. OPENROUTER_API_KEY)" },
+  });
+  const ctxInp = el("input", {
+    id: "add-prov-ctx",
+    className: "form-control form-control-sm bg-black text-light border-secondary mb-2 font-monospace",
+    attrs: { type: "number", min: "0", step: "1024", placeholder: "Default context limit in tokens (optional)" },
+  });
   const keyInp = el("input", {
     id: "add-prov-key",
     className: "form-control form-control-sm bg-black text-light border-secondary mb-2",
@@ -576,6 +629,8 @@ function buildAddProviderSection(
       urlInp.value = pr.baseUrl;
       wfSelect.value = pr.wireFormat;
       modelInp.value = pr.defaultModel ?? "";
+      envInp.value = pr.apiKeyEnvVar ?? "";
+      ctxInp.value = pr.defaultContextLimit ? String(pr.defaultContextLimit) : "";
     }
   });
 
@@ -593,17 +648,29 @@ function buildAddProviderSection(
       wfSelect,
       el("label", { className: "form-label small", text: "Default Model", attrs: { for: "add-prov-model" } }),
       modelInp,
+      el("label", { className: "form-label small", text: "API Key Env Var", attrs: { for: "add-prov-env" } }),
+      envInp,
+      el("label", { className: "form-label small", text: "Default Context Limit", attrs: { for: "add-prov-ctx" } }),
+      ctxInp,
       el("label", { className: "form-label small", text: "API Key", attrs: { for: "add-prov-key" } }),
       keyInp,
       btn("Add Provider", "btn btn-sm btn-primary", () => {
+        const ctxRaw = ctxInp.value.trim();
+        const ctxLimit = ctxRaw === "" ? 0 : Number(ctxRaw);
+        if (!Number.isInteger(ctxLimit) || ctxLimit < 0) {
+          void reload("Default context limit must be a whole number of tokens.", true);
+          return;
+        }
         void rpc
           .providersSaveCustom({
             sessionId,
             providerId: idInp.value,
             displayName: nameInp.value || "Custom",
             baseUrl: urlInp.value,
+            apiKeyEnvVar: envInp.value.trim(),
             wireFormat: wfSelect.value,
             defaultModel: modelInp.value,
+            ...(ctxLimit > 0 ? { defaultContextLimit: ctxLimit } : {}),
             apiKey: keyInp.value,
             isNew: true,
           })
