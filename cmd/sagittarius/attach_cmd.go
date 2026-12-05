@@ -461,9 +461,10 @@ func runAttachedTUIWithHandle(ctx context.Context, cli *client.Client, handle *p
 			continue
 		}
 		role := ui.ScrollbackUser
-		if entry.Role == "assistant" {
+		switch entry.Role {
+		case "assistant":
 			role = ui.ScrollbackAssistant
-		} else if entry.Role == "info" {
+		case "info":
 			role = ui.ScrollbackInfo
 		}
 		scrollback = append(scrollback, ui.ScrollbackEntry{Role: role, Text: entry.Text})

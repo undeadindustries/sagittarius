@@ -207,11 +207,9 @@ func (r *Registry) ListDeclarations() []provider.ToolDeclaration {
 }
 
 // ListDeclarationsForMode returns tool schemas visible to the model for the
-// given interaction mode (plan/ask hide write and shell tools).
+// given interaction mode (for example plan/ask hide shell tools, and
+// agent/debug/ask hide plan-only tools such as present_plan).
 func (r *Registry) ListDeclarationsForMode(mode modes.Mode) []provider.ToolDeclaration {
-	if mode == modes.ModeAgent || mode == modes.ModeDebug {
-		return r.ListDeclarations()
-	}
 	out := make([]provider.ToolDeclaration, 0, len(r.order))
 	for _, tool := range r.order {
 		if ToolValueVisibleInMode(mode, tool) {

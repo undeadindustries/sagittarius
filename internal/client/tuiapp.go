@@ -559,9 +559,10 @@ func (a *AttachedApp) resync() {
 				continue
 			}
 			role := ui.ScrollbackUser
-			if entry.Role == "assistant" {
+			switch entry.Role {
+			case "assistant":
 				role = ui.ScrollbackAssistant
-			} else if entry.Role == "info" {
+			case "info":
 				role = ui.ScrollbackInfo
 			}
 			_ = tUI.RenderStream(ui.StreamEvent{
