@@ -1,0 +1,103 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"strings"
+	"testing"
+
+	"github.com/undeadindustries/sagittarius/internal/config"
+	"github.com/undeadindustries/sagittarius/internal/remote"
+	"github.com/undeadindustries/sagittarius/pkg/protocol"
+)
+
+func TestRemoteBinaryCheck(t *testing.T) {
+	missing := protocol.RemoteTestResult{
+		OK: true, OS: "linux", Arch: "amd64", Home: "/home/dev", ClientVersion: "v1.2.3",
+		NeedsProvision: true, BinaryStatus: protocol.RemoteBinaryMissing,
+		Installable: true, ProvisionSource: "github-release",
+	}
+	outdated := missing
+	outdated.BinaryStatus = protocol.RemoteBinaryOutdated
+	outdated.RemoteBinaryPath = "/home/dev/.sagittarius/bin/sagittarius"
+	outdated.RemoteVersion = "v1.2.2"
+	current := protocol.RemoteTestResult{OK: true, ClientVersion: "v1.2.3", BinaryStatus: protocol.RemoteBinaryCurrent}
+	notInstallable := missing
+	notInstallable.Installable = false
+	notInstallable.ProvisionSource = "local-binary-required"
+
+	tests := []struct {
+		name          string
+		policy        string
+		tty           bool
+		stdin         string
+		probe         protocol.RemoteTestResult
+		probeErr      error
+		provisionErr  error
+		wantProbe     bool
+		wantProvision bool
+		wantErr       error
+		wantOut       string
+	}{
+		{name: "never skips probe", policy: config.ProvisioningNever, probe: missing},
+		{name: "current passes", probe: current, wantProbe: true},
+		{name: "probe error warns and continues", probe: protocol.RemoteTestResult{}, probeErr: errors.New("ssh down"), wantProbe: true, wantOut: "ssh down"},
+		{name: "ask tty yes installs", tty: true, stdin: "y\n", probe: missing, wantProbe: true, wantProvision: true, wantOut: "Install from github-release"},
+		{name: "ask tty no on missing fails", tty: true, stdin: "n\n", probe: missing, wantProbe: true, wantErr: errRemoteBinaryMissing},
+		{name: "ask tty no on outdated continues", tty: true, stdin: "\n", probe: outdated, wantProbe: true, wantOut: "Continuing with the installed version"},
+		{name: "ask tty eof is no", tty: true, stdin: "", probe: outdated, wantProbe: true, wantOut: "Update from"},
+		{name: "auto installs without prompt", policy: config.ProvisioningAuto, probe: outdated, wantProbe: true, wantProvision: true},
+		{name: "non tty missing fails with hint", probe: missing, wantProbe: true, wantErr: errRemoteBinaryMissing, wantOut: "remote provision devbox --yes"},
+		{name: "non tty outdated warns", probe: outdated, wantProbe: true, wantOut: "runs sagittarius v1.2.2"},
+		{name: "not installable missing fails with make hint", policy: config.ProvisioningAuto, probe: notInstallable, wantProbe: true, wantErr: errRemoteBinaryMissing, wantOut: "make remote-binaries"},
+		{name: "provision failure is returned", policy: config.ProvisioningAuto, probe: missing, provisionErr: errors.New("upload failed"), wantProbe: true, wantProvision: true, wantOut: "Installing"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var probed, provisioned bool
+			var out bytes.Buffer
+			check := remoteBinaryCheck{
+				probe: func(context.Context, remote.ProbeOptions) (protocol.RemoteTestResult, error) {
+					probed = true
+					return tc.probe, tc.probeErr
+				},
+				provision: func(_ context.Context, o remote.ProvisionOptions) (protocol.RemoteProvisionResult, error) {
+					provisioned = true
+					if !o.Confirm {
+						t.Error("provision called without Confirm")
+					}
+					return protocol.RemoteProvisionResult{OK: true, Version: "v1.2.3", InstalledPath: "/x"}, tc.provisionErr
+				},
+				in:            strings.NewReader(tc.stdin),
+				out:           &out,
+				isTTY:         tc.tty,
+				clientVersion: "v1.2.3",
+			}
+			prof := config.RemoteHostProfile{SSH: "dev@devbox", Provisioning: tc.policy}
+			err := check.run(context.Background(), "devbox", prof, "")
+
+			if probed != tc.wantProbe {
+				t.Errorf("probed = %v, want %v", probed, tc.wantProbe)
+			}
+			if provisioned != tc.wantProvision {
+				t.Errorf("provisioned = %v, want %v", provisioned, tc.wantProvision)
+			}
+			switch {
+			case tc.provisionErr != nil:
+				if !errors.Is(err, tc.provisionErr) {
+					t.Errorf("err = %v, want wrapping %v", err, tc.provisionErr)
+				}
+			case tc.wantErr != nil:
+				if !errors.Is(err, tc.wantErr) {
+					t.Errorf("err = %v, want %v", err, tc.wantErr)
+				}
+			case err != nil:
+				t.Errorf("unexpected err: %v", err)
+			}
+			if tc.wantOut != "" && !strings.Contains(out.String(), tc.wantOut) {
+				t.Errorf("output %q does not contain %q", out.String(), tc.wantOut)
+			}
+		})
+	}
+}

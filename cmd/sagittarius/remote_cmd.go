@@ -296,9 +296,18 @@ func runRemoteTest(args []string) int {
 	fmt.Printf("Host:    %s (%s/%s)\n", prof.SSH, res.OS, res.Arch)
 	fmt.Printf("Home:    %s\n", res.Home)
 	if res.RemoteBinaryPath == "" {
-		fmt.Printf("Binary:  missing (run `sagittarius remote provision %s`)\n", pos[0])
+		fmt.Printf("Binary:  missing\n")
 	} else {
 		fmt.Printf("Binary:  %s (%s)\n", res.RemoteBinaryPath, res.RemoteVersion)
+	}
+	fmt.Printf("Client:  %s\n", res.ClientVersion)
+	fmt.Printf("Status:  %s\n", firstNonBlank(res.BinaryStatus, "unknown"))
+	if res.NeedsProvision {
+		if res.Installable {
+			fmt.Printf("Install: %s (run `sagittarius remote provision %s`)\n", res.ProvisionSource, pos[0])
+		} else {
+			fmt.Printf("Install: unavailable. %s\n", notInstallableHint(res.ProvisionSource))
+		}
 	}
 	return 0
 }
@@ -357,9 +366,7 @@ func runRemoteProvision(args []string) int {
 		}
 		fmt.Fprintf(os.Stderr, "Install sagittarius (%s) on %s (%s/%s) at %s/.sagittarius/bin/sagittarius [source: %s]? [y/N]: ",
 			version.String(), prof.SSH, probe.OS, probe.Arch, probe.Home, src)
-		line, _ := bufio.NewReader(os.Stdin).ReadString('\n')
-		ans := strings.ToLower(strings.TrimSpace(line))
-		confirmed = ans == "y" || ans == "yes"
+		confirmed = readYes(os.Stdin)
 		if !confirmed {
 			fmt.Fprintln(os.Stderr, "Canceled.")
 			return 1
@@ -443,33 +450,21 @@ func openRemoteHostLease(ctx context.Context, target remote.ResolvedTarget, prox
 		Profile: target.Profile,
 		Policy:  policy,
 	}
-	lease, err := pool.Acquire(ctx, req)
-	if err != nil && isTTY && target.Profile.EffectiveProvisioning() == config.ProvisioningAsk {
-		probe, pErr := remote.ProbeHost(ctx, remote.ProbeOptions{
-			Profile:       target.Profile,
-			ClientVersion: version.Version,
-			BatchMode:     false,
-		})
-		if pErr == nil && probe.RemoteBinaryPath == "" {
-			fmt.Fprintf(os.Stderr, "Sagittarius is not installed on %s (%s/%s).\nInstall to %s/.sagittarius/bin/sagittarius now? [y/N]: ",
-				target.Profile.SSH, probe.OS, probe.Arch, probe.Home)
-			line, _ := bufio.NewReader(os.Stdin).ReadString('\n')
-			ans := strings.ToLower(strings.TrimSpace(line))
-			if ans == "y" || ans == "yes" {
-				if _, provErr := remote.Provision(ctx, remote.ProvisionOptions{
-					Profile:             target.Profile,
-					Confirm:             true,
-					ClientVersion:       version.Version,
-					LocalBinaryOverride: strings.TrimSpace(proxyBinOverride),
-					BatchMode:           false,
-				}); provErr == nil {
-					lease, err = pool.Acquire(ctx, req)
-				} else {
-					err = provErr
-				}
-			}
-		}
+	check := remoteBinaryCheck{
+		probe:         remote.ProbeHost,
+		provision:     remote.Provision,
+		in:            os.Stdin,
+		out:           os.Stderr,
+		isTTY:         isTTY,
+		clientVersion: version.Version,
 	}
+	if err := check.run(ctx, target.Workspace.HostID, target.Profile, proxyBinOverride); err != nil {
+		// Close only tears down an unused pool here; its error adds nothing
+		// to the binary-check failure being returned.
+		_ = pool.Close()
+		return nil, nil, err
+	}
+	lease, err := pool.Acquire(ctx, req)
 	if err != nil {
 		_ = pool.Close()
 		return nil, nil, err
