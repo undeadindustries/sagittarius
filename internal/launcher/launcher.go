@@ -94,15 +94,13 @@ func FindDesktopBinary() string {
 		}
 	}
 
-	if runtime.GOOS == "darwin" {
-		candidates := []string{"/Applications/Sagittarius.app/Contents/MacOS/Sagittarius"}
-		if home, err := os.UserHomeDir(); err == nil && home != "" {
-			candidates = append(candidates, filepath.Join(home, "Applications", "Sagittarius.app", "Contents", "MacOS", "Sagittarius"))
-		}
-		for _, c := range candidates {
-			if isExecutable(c) {
-				return c
-			}
+	home, homeErr := os.UserHomeDir()
+	if homeErr != nil {
+		home = ""
+	}
+	for _, c := range desktopCandidates(runtime.GOOS, home, os.Getenv) {
+		if isExecutable(c) {
+			return c
 		}
 	}
 
@@ -110,6 +108,48 @@ func FindDesktopBinary() string {
 		return p
 	}
 	return ""
+}
+
+// desktopCandidates lists well-known desktop install locations for goos in
+// preference order. Menu- and Explorer-launched processes get a minimal PATH,
+// so LookPath alone misses the locations our packages install to. getenv is
+// injected for tests.
+func desktopCandidates(goos, home string, getenv func(string) string) []string {
+	var out []string
+	switch goos {
+	case "darwin":
+		out = append(out, "/Applications/Sagittarius.app/Contents/MacOS/Sagittarius")
+		if home != "" {
+			out = append(out, filepath.Join(home, "Applications", "Sagittarius.app", "Contents", "MacOS", "Sagittarius"))
+		}
+	case "windows":
+		const exe = "sagittarius-desktop.exe"
+		if local := getenv("LOCALAPPDATA"); local != "" {
+			out = append(out, filepath.Join(local, "Programs", "Sagittarius", exe))
+		}
+		if pf := getenv("ProgramFiles"); pf != "" {
+			out = append(out, filepath.Join(pf, "Sagittarius", exe))
+		}
+	default:
+		out = append(out, "/usr/bin/sagittarius-desktop", "/usr/local/bin/sagittarius-desktop")
+		if home != "" {
+			out = append(out, filepath.Join(home, ".local", "bin", "sagittarius-desktop"))
+		}
+	}
+	return out
+}
+
+// desktopInstallHint names the install route for goos so the --gui error
+// tells the user what to run rather than only what is missing.
+func desktopInstallHint(goos string) string {
+	switch goos {
+	case "darwin":
+		return "install via `brew install --cask undeadindustries/tap/sagittarius`"
+	case "windows":
+		return "install sagittarius-desktop.exe from the GitHub release zip next to sagittarius.exe"
+	default:
+		return "install the sagittarius-desktop .deb or tar.gz from the GitHub release"
+	}
 }
 
 func isExecutable(path string) bool {
@@ -172,7 +212,7 @@ func ResolveSurface(forceTUI, forceGUI bool, envUI, settingsLaunch string, probe
 	}
 	if strings.TrimSpace(probe.DesktopBinary) == "" {
 		if explicitGUI {
-			return "", errors.New("sagittarius desktop app is not installed (install via `brew install --cask undeadindustries/tap/sagittarius` on macOS, or run with --tui)")
+			return "", fmt.Errorf("sagittarius desktop app is not installed (%s, or run with --tui)", desktopInstallHint(runtime.GOOS))
 		}
 		return SurfaceTUI, nil
 	}

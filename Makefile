@@ -35,7 +35,7 @@ LDFLAGS := -ldflags "-X $(MODULE)/internal/version.Version=$(VERSION) \
 BUILD_TAGS := grammar_set_core
 VERSION_STAMP := $(BIN_DIR)/.version-stamp
 
-.PHONY: build test vet lint race clean tools vulncheck e2e e2e-mock e2e-ssh e2e-desktop prompt-eval release-snapshot atif-smoke atif-harbor-validate harbor-binary bench-smoke desktop-frontend desktop-build desktop-test desktop-app FORCE
+.PHONY: build test vet lint race clean tools vulncheck e2e e2e-mock e2e-ssh e2e-desktop prompt-eval release-snapshot atif-smoke atif-harbor-validate harbor-binary bench-smoke desktop-frontend desktop-build desktop-test desktop-app desktop-linux-dist FORCE
 
 build: $(BINARY)
 
@@ -203,3 +203,18 @@ desktop-app: desktop-build $(BINARY) $(DESKTOP_ICNS)
 		codesign --force --sign - $(DESKTOP_APP) && \
 		codesign --verify --strict $(DESKTOP_APP); \
 	fi
+
+# desktop-linux-dist packages the Linux desktop release (.deb + .tar.gz) for
+# the host architecture. It must run on Linux because the GUI needs cgo
+# against GTK4/WebKitGTK 6 (or GTK3 with DESKTOP_TAGS=gtk3).
+LINUX_DIST_DIR := dist/linux
+LINUX_ICON_DIR := $(BIN_DIR)/linux-icons
+LINUX_ICON_SIZES := 64 128 256 512
+desktop-linux-dist: desktop-build $(BINARY)
+	@test "$(HOST_OS)" = "linux" || { echo "desktop-linux-dist must run on Linux (host is $(HOST_OS))"; exit 1; }
+	@for s in $(LINUX_ICON_SIZES); do \
+		$(GO) run -C desktop ./cmd/genicon -png $(abspath $(LINUX_ICON_DIR))/$$s.png -size $$s || exit 1; \
+	done
+	$(GO) run ./scripts/linuxpkg -cli $(BINARY) -desktop $(DESKTOP_BIN) \
+		-desktop-file packaging/linux/com.undeadindustries.sagittarius.desktop \
+		-icons $(LINUX_ICON_DIR) -version $(VERSION) -arch $$($(GO) env GOARCH) -out $(LINUX_DIST_DIR)

@@ -20,6 +20,10 @@ import (
 // desktop builds.
 var BuildVersion = "dev"
 
+// desktopAppID is the reverse-DNS identity shared by the single-instance
+// lock, the GTK application id, and the packaged Linux .desktop file.
+const desktopAppID = "com.undeadindustries.sagittarius"
+
 func runSmokeBootstrap(launch LaunchFlags) int {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -98,7 +102,7 @@ func main() {
 			application.NewService(notifSvc),
 		},
 		SingleInstance: &application.SingleInstanceOptions{
-			UniqueID:       "com.undeadindustries.sagittarius",
+			UniqueID:       desktopAppID,
 			AdditionalData: launch.ToAdditionalData(),
 			OnSecondInstanceLaunch: func(data application.SecondInstanceData) {
 				flags := LaunchFlagsFromSecondInstance(data.Args, data.AdditionalData)
@@ -107,6 +111,13 @@ func main() {
 		},
 		OnShutdown: func() {
 			_ = svc.Close()
+		},
+		// The GTK application id becomes the Wayland app_id, which must match
+		// the packaged .desktop file name for the dock icon and window grouping.
+		// Wails creates the GApplication NON_UNIQUE, so it does not compete
+		// with the SingleInstance D-Bus name of the same spelling.
+		Linux: application.LinuxOptions{
+			ApplicationID: desktopAppID,
 		},
 	})
 

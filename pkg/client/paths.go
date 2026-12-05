@@ -155,9 +155,12 @@ func cliCandidates(exe string) []string {
 		}
 		out = append(out, p)
 	}
-	out = append(out, "/opt/homebrew/bin/"+name, "/usr/local/bin/"+name)
-	if home, err := resolveUserHome(); err == nil && home != "" {
-		out = append(out, filepath.Join(home, sagittariusDirName, "bin", name))
+	home, homeErr := resolveUserHome()
+	if homeErr != nil {
+		home = ""
+	}
+	for _, dir := range platformCLIDirs(runtime.GOOS, home, os.Getenv) {
+		out = append(out, filepath.Join(dir, name))
 	}
 	seen := make(map[string]struct{}, len(out))
 	deduped := out[:0]
@@ -285,4 +288,33 @@ func ensureGlobalHome() (string, error) {
 		return "", fmt.Errorf("create sagittarius home %q: %w", dir, err)
 	}
 	return dir, nil
+}
+
+// platformCLIDirs lists the well-known install directories for the CLI on
+// goos, in preference order. GUI apps launched from a desktop menu inherit a
+// minimal PATH (launchd, systemd user sessions, Explorer), so LookPath alone
+// misses user-local installs; these directories cover the package managers
+// and installers Sagittarius ships through. getenv is injected for tests.
+func platformCLIDirs(goos, home string, getenv func(string) string) []string {
+	var dirs []string
+	switch goos {
+	case "windows":
+		if local := getenv("LOCALAPPDATA"); local != "" {
+			dirs = append(dirs, filepath.Join(local, "Programs", "Sagittarius"))
+		}
+		if pf := getenv("ProgramFiles"); pf != "" {
+			dirs = append(dirs, filepath.Join(pf, "Sagittarius"))
+		}
+	case "darwin":
+		dirs = append(dirs, "/opt/homebrew/bin", "/usr/local/bin")
+	default:
+		dirs = append(dirs, "/usr/bin", "/usr/local/bin")
+		if home != "" {
+			dirs = append(dirs, filepath.Join(home, ".local", "bin"))
+		}
+	}
+	if home != "" {
+		dirs = append(dirs, filepath.Join(home, sagittariusDirName, "bin"))
+	}
+	return dirs
 }

@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Version=1.5
+Name=Sagittarius
+GenericName=AI Coding Agent
+Comment=Terminal and desktop AI coding agent
+Exec=sagittarius-desktop
+Icon=com.undeadindustries.sagittarius
+Terminal=false
+Categories=Development;IDE;
+Keywords=ai;agent;coding;llm;terminal;
+StartupNotify=true
+StartupWMClass=com.undeadindustries.sagittarius
