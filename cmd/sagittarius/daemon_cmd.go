@@ -71,8 +71,14 @@ func runDaemonForeground(sockPath string) int {
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
 
+	idleExit, err := daemonIdleExitFromEnv()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "sagittarius daemon:", err)
+		return 1
+	}
 	srv, err := daemon.NewServer(daemon.ServerOptions{
-		SocketPath: sockPath,
+		SocketPath:    sockPath,
+		IdleExitAfter: idleExit,
 	})
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "sagittarius daemon:", err)
@@ -88,6 +94,29 @@ func runDaemonForeground(sockPath string) int {
 		return 1
 	}
 	return 0
+}
+
+// daemonIdleExitEnv names the opt-in idle timeout. It is an environment
+// variable rather than a flag because daemons are usually auto-spawned by a
+// client, and the environment is the one thing the spawner passes through.
+const daemonIdleExitEnv = "SAGITTARIUS_DAEMON_IDLE_EXIT"
+
+// daemonIdleExitFromEnv parses SAGITTARIUS_DAEMON_IDLE_EXIT (a Go duration
+// such as "30m"). Unset or empty means never exit for idleness. A malformed
+// value is an error so a typo cannot silently disable the timeout.
+func daemonIdleExitFromEnv() (time.Duration, error) {
+	raw := strings.TrimSpace(os.Getenv(daemonIdleExitEnv))
+	if raw == "" {
+		return 0, nil
+	}
+	d, err := time.ParseDuration(raw)
+	if err != nil {
+		return 0, fmt.Errorf("%s=%q: %w", daemonIdleExitEnv, raw, err)
+	}
+	if d < 0 {
+		return 0, fmt.Errorf("%s=%q: must not be negative", daemonIdleExitEnv, raw)
+	}
+	return d, nil
 }
 
 func runDaemonStatus(sockPath string) int {

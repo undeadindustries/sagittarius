@@ -51,13 +51,18 @@ func TestE2E_MockDaemonAutoSpawnStatusLauncherAndStop(t *testing.T) {
 	// 2. Launching `sagittarius --gui -y` auto-spawns the daemon, creates a yolo
 	// session in `work`, and hands `--socket` + `--session` + `--cwd` to the
 	// desktop binary.
+	// Register the stop before launching: --gui can spawn the daemon and
+	// still fail afterwards, and a detached daemon outlives the test. The
+	// explicit stop below makes this a no-op on the happy path.
+	t.Cleanup(func() {
+		if r := invoke(t, bin, work, env, "daemon", "stop", "--socket", sockPath); r.exitCode != 0 {
+			t.Logf("daemon stop: exit=%d stderr=%s", r.exitCode, r.stderr)
+		}
+	})
 	guiRun := invoke(t, bin, work, env, "--gui", "-y")
 	if guiRun.exitCode != 0 {
 		t.Fatalf("sagittarius --gui -y failed: exit=%d stderr=%s", guiRun.exitCode, guiRun.stderr)
 	}
-	t.Cleanup(func() {
-		_ = invoke(t, bin, work, env, "daemon", "stop", "--socket", sockPath)
-	})
 
 	// Wait briefly for the detached fake desktop script to flush argsLog.
 	var desktopArgs string

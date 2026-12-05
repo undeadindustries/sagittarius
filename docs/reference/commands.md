@@ -1059,6 +1059,8 @@ Control the local per-user Protocol v2 multi-session daemon:
 
 - `sagittarius daemon [run|status|stop|install|uninstall] [--socket <path>] [--when-idle]`
 - `install` writes a launchd agent on macOS, a systemd `--user` unit on Linux, or a `sagittarius-daemon.cmd` script in the Startup folder on Windows. None of them need administrator rights. See [desktop.md](../desktop.md#daemon-on-windows).
+- The daemon checks its socket every 10 seconds. If the socket file is deleted (for example, macOS clears `$TMPDIR` or Linux removes `XDG_RUNTIME_DIR` at logout) or another daemon takes over the path, it finishes running turns and exits. The next client starts a fresh daemon.
+- `SAGITTARIUS_DAEMON_IDLE_EXIT=<duration>` (for example `3h` or `30m`) makes the daemon exit once it has had no clients and no running turns for that long. It is off by default because sessions are meant to outlive the clients attached to them.
 - `sagittarius daemon bridge [--socket <path>]`: Pipe non-TTY SSH stdio to the user's Unix daemon socket for consented brain-remote sessions without opening a TCP listener.
 - `sagittarius daemon tls init [--name <ca>] [--san <host-or-ip>,...] [--force-rotate]`: Initialize the per-daemon local CA (private key stored in keychain/credentials), server certificate, and empty client registry. See [tcp-listener.md](../tcp-listener.md).
 - `sagittarius daemon tls enroll --name <client> --cap <read|prompt|approve|admin[,...]> (--csr <file> [--cert-out <file>] | --out <bundle>) [--days 365]`: Sign and pin a client certificate.

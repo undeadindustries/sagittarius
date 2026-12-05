@@ -139,6 +139,10 @@ func mockEnv(home, sessionID string) []string {
 		"OPENAI_API_KEY=mock-key",
 		"TERM=dumb",
 		"NO_COLOR=1",
+		// A daemon whose test died before its cleanup ran (timeout panic,
+		// Ctrl+C) keeps its socket dir, so the socket watchdog never fires.
+		// The idle exit reaps it once no client is left.
+		daemonIdleExitEnv + "=" + e2eDaemonIdleExit,
 	}
 	if sessionID != "" {
 		env = append(env, "SAGITTARIUS_SESSION_ID="+sessionID)
@@ -154,6 +158,15 @@ func skipUnlessMock(t *testing.T) {
 }
 
 const mockModel = "gpt-mock"
+
+const (
+	// daemonIdleExitEnv mirrors cmd/sagittarius; the e2e package drives the
+	// binary as a subprocess, so it cannot import the constant.
+	daemonIdleExitEnv = "SAGITTARIUS_DAEMON_IDLE_EXIT"
+	// e2eDaemonIdleExit is longer than any single test, so the idle exit
+	// only reaps daemons whose test never reached its cleanup.
+	e2eDaemonIdleExit = "2m"
+)
 
 func TestE2E_MockHeadlessRead(t *testing.T) {
 	skipUnlessMock(t)

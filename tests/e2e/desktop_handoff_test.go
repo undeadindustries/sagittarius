@@ -51,13 +51,17 @@ func TestE2E_MockDesktopAppBootstrapHandOff(t *testing.T) {
 		"SSH_CLIENT=",
 	)
 
+	// Register the stop before launching: --gui can spawn the daemon and
+	// still fail afterwards, and a detached daemon outlives the test.
+	t.Cleanup(func() {
+		if r := invoke(t, cliBin, work, env, "daemon", "stop", "--socket", sockPath); r.exitCode != 0 {
+			t.Logf("daemon stop: exit=%d stderr=%s", r.exitCode, r.stderr)
+		}
+	})
 	guiRun := invoke(t, cliBin, work, env, "--gui", "-y")
 	if guiRun.exitCode != 0 {
 		t.Fatalf("sagittarius --gui -y failed: exit=%d stderr=%s", guiRun.exitCode, guiRun.stderr)
 	}
-	t.Cleanup(func() {
-		_ = invoke(t, cliBin, work, env, "daemon", "stop", "--socket", sockPath)
-	})
 
 	var raw []byte
 	deadline := time.Now().Add(8 * time.Second)

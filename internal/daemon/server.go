@@ -83,6 +83,14 @@ type ServerOptions struct {
 	TCPHandshakeTimeout time.Duration
 	// MaxTCPConns overrides the default concurrent TCP connection cap (32).
 	MaxTCPConns int
+	// IdleExitAfter, when positive, stops a ListenAndServe daemon once it has
+	// had no connected clients and no running turn for this long. Zero (the
+	// default) keeps the daemon alive until stopped, because sessions are meant
+	// to outlive their clients.
+	IdleExitAfter time.Duration
+	// WatchInterval overrides how often the lifecycle watchdog checks the
+	// socket path and idle state (default 10s; tests use milliseconds).
+	WatchInterval time.Duration
 }
 
 const (
@@ -213,7 +221,10 @@ func hashFile(path string) ([32]byte, error) {
 }
 
 // ListenAndServe binds opts.SocketPath (or ResolveSocketPath when empty) and
-// serves connections until ctx is cancelled or Shutdown completes.
+// serves connections until ctx is cancelled or Shutdown completes. It also
+// runs the lifecycle watchdog, which drains and exits once the socket path no
+// longer leads to this process: clients can then never reach it again, and a
+// new daemon would be auto-spawned beside it.
 func (s *Server) ListenAndServe(ctx context.Context) error {
 	sockPath := strings.TrimSpace(s.opts.SocketPath)
 	if sockPath == "" {
@@ -228,10 +239,19 @@ func (s *Server) ListenAndServe(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	disableUnlinkOnClose(ln)
+	sock, err := newBoundSocket(sockPath)
+	if err != nil {
+		_ = ln.Close() // Already failing; the stat error is the one to report.
+		return fmt.Errorf("daemon: stat bound socket %q: %w", sockPath, err)
+	}
 	defer func() {
-		_ = ln.Close()
-		_ = os.Remove(sockPath)
+		_ = ln.Close() // Serving has ended; a close error changes nothing.
+		if rmErr := sock.removeIfOurs(); rmErr != nil {
+			s.logger.Warn("daemon socket cleanup failed", "socket", sockPath, "error", rmErr)
+		}
 	}()
+	go s.watchLifecycle(ctx, sock)
 	return s.ServeListener(ctx, ln)
 }
 
