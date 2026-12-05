@@ -104,11 +104,12 @@ func setupApplicationMenu(app *application.App, win *application.WebviewWindow) 
 
 func setupSystemTray(app *application.App, win *application.WebviewWindow) func(pendingCount int) {
 	tray := app.SystemTray.New()
-	icon := buildTrayTemplateIcon()
 	if runtime.GOOS == "darwin" {
-		tray.SetTemplateIcon(icon)
+		tray.SetTemplateIcon(buildTrayTemplateIcon())
 	} else {
-		tray.SetIcon(icon)
+		// Linux and Windows do not recolour template icons, so the black-only
+		// glyph would vanish on dark panels. Use the full-colour icon there.
+		tray.SetIcon(trayColorIcon())
 	}
 	tray.SetTooltip("Sagittarius")
 

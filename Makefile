@@ -142,7 +142,26 @@ bench-smoke: harbor-binary
 
 DESKTOP_BIN := $(BIN_DIR)/sagittarius-desktop
 DESKTOP_APP := $(BIN_DIR)/Sagittarius.app
+# HOST_OS picks per-platform desktop toolchain settings. macOS and Linux need
+# cgo (AppKit / GTK4+WebKitGTK 6); Windows Wails is pure Go. DESKTOP_TAGS=gtk3
+# builds against GTK3 + WebKit2GTK 4.1 for older distributions.
+HOST_OS := $(shell $(GO) env GOOS)
+DESKTOP_TAGS ?=
+DESKTOP_RACE := -race
+DESKTOP_TAGS_FLAG := $(if $(DESKTOP_TAGS),-tags $(DESKTOP_TAGS),)
+ifeq ($(HOST_OS),darwin)
+DESKTOP_ENV := MACOSX_DEPLOYMENT_TARGET=13.0 CGO_ENABLED=1
 DESKTOP_LDFLAGS := -ldflags "-X main.BuildVersion=$(VERSION) -extldflags '-Wl,-platform_version,macos,13.0,13.0'"
+else ifeq ($(HOST_OS),windows)
+DESKTOP_ENV := CGO_ENABLED=0
+# The race detector needs cgo, which the pure-Go Windows build turns off.
+DESKTOP_RACE :=
+DESKTOP_LDFLAGS := -ldflags "-X main.BuildVersion=$(VERSION) -H=windowsgui"
+DESKTOP_BIN := $(BIN_DIR)/sagittarius-desktop.exe
+else
+DESKTOP_ENV := CGO_ENABLED=1
+DESKTOP_LDFLAGS := -ldflags "-X main.BuildVersion=$(VERSION)"
+endif
 
 DESKTOP_HELPER := $(DESKTOP_APP)/Contents/Helpers/sagittarius
 DESKTOP_ICNS := $(BIN_DIR)/Sagittarius.icns
@@ -158,13 +177,13 @@ desktop-frontend: $(DESKTOP_NODE_STAMP)
 
 desktop-build: desktop-frontend
 	@mkdir -p $(BIN_DIR)
-	MACOSX_DEPLOYMENT_TARGET=13.0 CGO_ENABLED=1 $(GO) build -C desktop $(DESKTOP_LDFLAGS) -o $(abspath $(DESKTOP_BIN)) .
+	$(DESKTOP_ENV) $(GO) build -C desktop $(DESKTOP_TAGS_FLAG) $(DESKTOP_LDFLAGS) -o $(abspath $(DESKTOP_BIN)) .
 
 desktop-test: desktop-frontend
 	npm --prefix desktop/frontend test
-	MACOSX_DEPLOYMENT_TARGET=13.0 CGO_ENABLED=1 $(GO) test -C desktop -race ./...
+	$(DESKTOP_ENV) $(GO) test -C desktop $(DESKTOP_TAGS_FLAG) $(DESKTOP_RACE) ./...
 
-$(DESKTOP_ICNS): desktop/internal/appicon/appicon.go desktop/internal/appicon/icns.go desktop/cmd/genicon/main.go
+$(DESKTOP_ICNS): desktop/internal/appicon/appicon.go desktop/internal/appicon/icns.go desktop/internal/appicon/ico.go desktop/cmd/genicon/main.go
 	$(GO) run -C desktop ./cmd/genicon -icns $(abspath $(DESKTOP_ICNS))
 
 # The bundle ships the CLI at Contents/Helpers/sagittarius so the GUI can

@@ -28,6 +28,20 @@ func dockIcon() []byte {
 	return raw
 }
 
+// trayColorIconSize is large enough for HiDPI panels; the tray scales it down.
+const trayColorIconSize = 64
+
+// trayColorIcon renders the full-colour icon for Linux and Windows trays,
+// which show icons as-is rather than tinting a template to the panel theme.
+func trayColorIcon() []byte {
+	raw, err := appicon.PNG(trayColorIconSize)
+	if err != nil {
+		slog.Warn("render tray icon", "err", err)
+		return nil
+	}
+	return raw
+}
+
 // buildTrayTemplateIcon generates a clean 36x36 monochrome bow-and-arrow
 // template PNG for the macOS menu bar (alpha-only black pixels so macOS
 // automatically adapts it to light and dark menu bars).

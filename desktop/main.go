@@ -78,6 +78,12 @@ func main() {
 		os.Exit(1)
 	}
 
+	gpuPolicy, _, gpuErr := parseLinuxGPUPolicy(os.Getenv(linuxGPUEnv))
+	if gpuErr != nil {
+		// A bad override must not stop the app; fall back to Wails' default.
+		fmt.Fprintln(os.Stderr, "sagittarius-desktop:", gpuErr)
+	}
+
 	svc := bridge.New(launch, BuildVersion)
 	notifSvc := notifications.New()
 
@@ -116,6 +122,12 @@ func main() {
 		UseApplicationMenu: true,
 		Mac: application.MacWindow{
 			TitleBar: application.MacTitleBarHiddenInsetUnified,
+		},
+		// Linux has no bundle icon, so the window carries it for the taskbar
+		// and alt-tab switcher.
+		Linux: application.LinuxWindow{
+			Icon:             dockIcon(),
+			WebviewGpuPolicy: gpuPolicy,
 		},
 	})
 
