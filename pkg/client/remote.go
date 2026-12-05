@@ -128,3 +128,9 @@ func (c *Client) RemoteBrowse(ctx context.Context, id, path string) (*protocol.R
 	}
 	return &out, nil
 }
+
+// RemoteAcceptSkew keeps host id's outdated remote binary for the daemon's
+// lifetime, so the next open proceeds without the version-skew prompt.
+func (c *Client) RemoteAcceptSkew(ctx context.Context, id string) error {
+	return c.conn.Call(ctx, protocol.MethodRemoteAcceptSkew, protocol.RemoteIDParams{ID: id}, nil)
+}

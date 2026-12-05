@@ -450,6 +450,9 @@ func (s *Server) getBrainPeer(ctx context.Context, hostID string, prof config.Re
 	if err := requireBrainRemoteConsent(hostID, prof); err != nil {
 		return nil, err
 	}
+	if err := s.ensureRemoteBinary(ctx, hostID, prof); err != nil {
+		return nil, err
+	}
 
 	s.mu.Lock()
 	if s.closed.Load() {

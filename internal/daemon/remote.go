@@ -23,6 +23,7 @@ func (s *Server) registerRemoteHandlers(conn *jsonrpc.Conn) {
 	s.registerGuarded(conn, protocol.MethodRemoteTest, s.handleRemoteTest)
 	s.registerGuarded(conn, protocol.MethodRemoteProvision, s.handleRemoteProvision)
 	s.registerGuarded(conn, protocol.MethodRemoteBrowse, s.handleRemoteBrowse)
+	s.registerGuarded(conn, protocol.MethodRemoteAcceptSkew, s.handleRemoteAcceptSkew)
 }
 
 func (s *Server) onRemoteStateChange(ev remote.StateEvent) {
@@ -261,6 +262,7 @@ func (s *Server) handleRemoteSave(_ context.Context, raw json.RawMessage) (any, 
 		prevProf.Port != savedProf.Port {
 		s.evictBrainHost(id)
 	}
+	s.forgetRemoteHost(id)
 	return remoteHostItemFromProfile(id, savedProf, remote.StateEvent{}), nil
 }
 
@@ -280,6 +282,7 @@ func (s *Server) handleRemoteRemove(_ context.Context, raw json.RawMessage) (any
 		return nil, err
 	}
 	s.evictBrainHost(id)
+	s.forgetRemoteHost(id)
 	return protocol.OKResult{OK: true}, nil
 }
 
@@ -288,11 +291,19 @@ func (s *Server) handleRemoteTest(ctx context.Context, raw json.RawMessage) (any
 	if err := json.Unmarshal(raw, &in); err != nil {
 		return nil, &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: err.Error()}
 	}
-	prof, _, err := s.lookupRemoteProfile(in.ID)
+	prof, id, err := s.lookupRemoteProfile(in.ID)
 	if err != nil {
 		return nil, err
 	}
-	res, _ := remote.ProbeHost(ctx, s.probeOpts(prof))
+	// A probe error is already reported in res.OK/res.Error for the client.
+	res, _ := s.probeRemote(ctx, prof)
+	if res.OK {
+		if res.NeedsProvision {
+			s.uncheckRemoteHost(id)
+		} else {
+			s.markRemoteHostChecked(id)
+		}
+	}
 	return res, nil
 }
 
@@ -329,15 +340,5 @@ func (s *Server) handleRemoteProvision(ctx context.Context, raw json.RawMessage)
 			Message: fmt.Sprintf("provisioning is disabled (`provisioning: never`) for host %q", id),
 		}
 	}
-	if s.opts.ProvisionFunc != nil {
-		return s.opts.ProvisionFunc(ctx, id, prof)
-	}
-	return remote.Provision(ctx, remote.ProvisionOptions{
-		Profile:       prof,
-		Confirm:       true,
-		ClientVersion: version.Version,
-		BatchMode:     true,
-		SSHBinary:     s.opts.SSHBinary,
-		BaseEnv:       s.opts.SSHBaseEnv,
-	})
+	return s.provisionRemote(ctx, id, prof)
 }

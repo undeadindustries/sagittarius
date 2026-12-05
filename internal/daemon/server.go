@@ -76,6 +76,9 @@ type ServerOptions struct {
 	// ProvisionFunc installs or upgrades the remote sagittarius binary after
 	// explicit confirmation.
 	ProvisionFunc func(ctx context.Context, hostID string, prof config.RemoteHostProfile) (protocol.RemoteProvisionResult, error)
+	// ProbeFunc overrides remote.ProbeHost for remote/test and the pre-connect
+	// binary check (used by deterministic version-skew tests).
+	ProbeFunc func(ctx context.Context, opts remote.ProbeOptions) (protocol.RemoteTestResult, error)
 	// TCPConfig optionally overrides global daemon.tcp settings (used by tests).
 	TCPConfig *config.DaemonTCPSettings
 	// TLSStore optionally overrides the default <home>/daemon/tls store (used by tests).
@@ -140,6 +143,7 @@ type Server struct {
 	sessions        map[string]*managedSession
 	proxiedSessions map[string]*proxiedRemoteSession
 	brainPeers      map[string]*brainRemotePeer
+	remoteGate      remoteGate
 	conns           map[*jsonrpc.Conn]struct{}
 	restartPending  bool
 	idleShutdown    bool
@@ -1449,6 +1453,9 @@ func (s *Server) openManagedSession(ctx context.Context, p openManagedParams) (*
 			return nil, false, pErr
 		}
 		ws.HostID = resolvedID
+		if gErr := s.ensureRemoteBinary(ctx, ws.HostID, prof); gErr != nil {
+			return nil, false, gErr
+		}
 		gSnap, _ := s.storeReg.Global().Snapshot()
 		policy := protocol.HostPolicy{
 			BoundaryEnforced: config.ProjectBoundaryEnforced(gSnap, nil),

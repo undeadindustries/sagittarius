@@ -190,12 +190,13 @@ var daemonMethodPolicies = map[string]methodPolicy{
 	protocol.MethodBgProcOutput: {kind: policyCap, cap: tlsca.CapRead},
 	protocol.MethodBgProcKill:   {kind: policyCap, cap: tlsca.CapPrompt},
 
-	protocol.MethodRemoteList:      {kind: policyCap, cap: tlsca.CapRead},
-	protocol.MethodRemoteSave:      {kind: policyCap, cap: tlsca.CapAdmin},
-	protocol.MethodRemoteRemove:    {kind: policyCap, cap: tlsca.CapAdmin},
-	protocol.MethodRemoteTest:      {kind: policyCap, cap: tlsca.CapApprove},
-	protocol.MethodRemoteProvision: {kind: policyCap, cap: tlsca.CapAdmin},
-	protocol.MethodRemoteBrowse:    {kind: policyCap, cap: tlsca.CapApprove},
+	protocol.MethodRemoteList:       {kind: policyCap, cap: tlsca.CapRead},
+	protocol.MethodRemoteSave:       {kind: policyCap, cap: tlsca.CapAdmin},
+	protocol.MethodRemoteRemove:     {kind: policyCap, cap: tlsca.CapAdmin},
+	protocol.MethodRemoteTest:       {kind: policyCap, cap: tlsca.CapApprove},
+	protocol.MethodRemoteProvision:  {kind: policyCap, cap: tlsca.CapAdmin},
+	protocol.MethodRemoteBrowse:     {kind: policyCap, cap: tlsca.CapApprove},
+	protocol.MethodRemoteAcceptSkew: {kind: policyCap, cap: tlsca.CapApprove},
 }
 
 // registerGuarded registers method on conn wrapped in authorization middleware.
