@@ -546,6 +546,16 @@ func (c *Client) DaemonShutdown(ctx context.Context, whenIdle bool) (*protocol.D
 	return &out, nil
 }
 
+// DaemonTLSReload asks a running local daemon to reload its pinned client TLS
+// registry and immediately disconnect revoked or downgraded TCP clients.
+func (c *Client) DaemonTLSReload(ctx context.Context) (*protocol.DaemonTLSReloadResult, error) {
+	var out protocol.DaemonTLSReloadResult
+	if err := c.conn.Call(ctx, protocol.MethodDaemonTLSReload, struct{}{}, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
 // ProjectList lists registered workspaces.
 func (c *Client) ProjectList(ctx context.Context) (*protocol.ProjectListResult, error) {
 	var out protocol.ProjectListResult

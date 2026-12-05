@@ -26,6 +26,9 @@ func runDaemonCommand(args []string) int {
 		sub = strings.ToLower(strings.TrimSpace(args[0]))
 		args = args[1:]
 	}
+	if sub == "tls" {
+		return runDaemonTLSCommand(args)
+	}
 
 	fs := flag.NewFlagSet("sagittarius daemon "+sub, flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
@@ -59,7 +62,7 @@ func runDaemonCommand(args []string) int {
 	case "bridge":
 		return runDaemonBridge(sockPath)
 	default:
-		fmt.Fprintf(os.Stderr, "sagittarius daemon: unknown subcommand %q (expected run|status|stop|install|uninstall|bridge)\n", sub)
+		fmt.Fprintf(os.Stderr, "sagittarius daemon: unknown subcommand %q (expected run|status|stop|install|uninstall|bridge|tls)\n", sub)
 		return 2
 	}
 }
@@ -105,6 +108,16 @@ func runDaemonStatus(sockPath string) int {
 	}
 	fmt.Printf("running pid=%d version=%s sessions=%d active_turns=%d socket=%s\n",
 		info.PID, info.Version, info.ActiveSessions, info.ActiveTurns, sockPath)
+	if info.TCP != nil {
+		if info.TCP.Active {
+			fmt.Printf("tcp=active listen=%s\n", info.TCP.Listen)
+			if info.TCP.WarnAllInterfaces {
+				fmt.Fprintln(os.Stderr, "WARNING: TCP+mTLS listener is bound to all network interfaces (0.0.0.0 / ::)")
+			}
+		} else if info.TCP.Error != "" {
+			fmt.Printf("tcp=error listen=%s error=%s\n", info.TCP.Listen, info.TCP.Error)
+		}
+	}
 	return 0
 }
 

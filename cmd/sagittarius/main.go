@@ -64,6 +64,12 @@ func run(args []string) int {
 	if len(args) > 0 && args[0] == "remote" {
 		return runRemoteCommand(args[1:])
 	}
+	if len(args) > 0 && args[0] == "tls" {
+		return runClientTLSCommand(args[1:])
+	}
+	if len(args) > 0 && args[0] == "attach" {
+		return runAttachCommand(args[1:])
+	}
 	if len(args) > 0 && args[0] == "version" {
 		return runVersionCommand(args[1:])
 	}
@@ -103,6 +109,9 @@ func run(args []string) int {
 	resumeFlag := fs.String("resume", "", "resume a session by id, index, or 'latest' (omit value for latest)")
 	resumeShort := fs.String("r", "", "shorthand for --resume")
 	attachFlag := fs.String("attach", "", "attach TUI to the per-user daemon session by id or 'latest' (omit value for latest)")
+	tlsFlag := fs.String("tls", "", "connect to a remote daemon TCP+mTLS listener (host:port; requires --identity)")
+	identityFlag := fs.String("identity", "", "client TLS identity name under ~/.sagittarius/client-tls/<name> (used with --tls)")
+	tlsServerNameFlag := fs.String("tls-server-name", "", "override TLS SNI server name when using --tls")
 	sshFlag := fs.String("ssh", "", "open a remote workspace over SSH: <profile-or-host>[:/abs/path]")
 	proxyBinaryFlag := fs.String("proxy-binary", "", "local cross-compiled sagittarius binary to upload when provisioning a remote host")
 	tuiFlag := fs.Bool("tui", false, "force interactive terminal UI mode (override GUI auto-launch)")
@@ -270,6 +279,9 @@ func run(args []string) int {
 		root:           workDir,
 		rootErr:        cwdErr,
 		sshTarget:      sshTarget,
+		tlsAddr:        strings.TrimSpace(*tlsFlag),
+		tlsIdentity:    strings.TrimSpace(*identityFlag),
+		tlsServerName:  strings.TrimSpace(*tlsServerNameFlag),
 		proxyBinary:    strings.TrimSpace(*proxyBinaryFlag),
 		modelOverride:  modelOverride,
 		resume:         resume,
@@ -298,6 +310,49 @@ func run(args []string) int {
 	if (googleChat || googleChatOnly) && os.Getenv(tools.NestedAgentEnvVar) != "" {
 		fmt.Fprintln(os.Stderr, "sagittarius: refusing to start Google Chat bridge inside a sagittarius tool call")
 		return 2
+	}
+
+	if opts.tlsAddr != "" && opts.tlsIdentity == "" {
+		fmt.Fprintln(os.Stderr, "sagittarius: --identity is required when --tls is set")
+		return 2
+	}
+	if opts.tlsIdentity != "" && opts.tlsAddr == "" {
+		fmt.Fprintln(os.Stderr, "sagittarius: --identity requires --tls")
+		return 2
+	}
+	if opts.tlsAddr != "" {
+		if opts.sshTarget != nil {
+			fmt.Fprintln(os.Stderr, "sagittarius: --tls and --ssh are mutually exclusive")
+			return 2
+		}
+		if *guiFlag || forceSubcmdGUI {
+			fmt.Fprintln(os.Stderr, "sagittarius: --tls cannot be combined with --gui")
+			return 2
+		}
+		if googleChat || googleChatOnly {
+			fmt.Fprintln(os.Stderr, "sagittarius: --tls cannot be combined with Google Chat flags")
+			return 2
+		}
+		if strings.TrimSpace(*worktreeFlag) != "" || strings.TrimSpace(*worktreeShort) != "" {
+			fmt.Fprintln(os.Stderr, "sagittarius: --tls cannot be combined with --worktree")
+			return 2
+		}
+		if strings.TrimSpace(*slashFlag) != "" {
+			fmt.Fprintln(os.Stderr, "sagittarius: --tls cannot be combined with --slash")
+			return 2
+		}
+		if query != "" {
+			opts.interactive = false
+			opts.root = ""
+			return runAttachTLSHeadlessCommand(strings.TrimSpace(*attachFlag), query, *debug || *debugShort, opts)
+		}
+		if !shouldRunInteractive(fs) {
+			fmt.Fprintln(os.Stderr, "sagittarius: --tls requires a terminal (pass -p for a headless one-shot prompt)")
+			return 1
+		}
+		opts.interactive = true
+		opts.root = ""
+		return runAttach(strings.TrimSpace(*attachFlag), *screenReader, *debug || *debugShort, opts)
 	}
 
 	if *selfUpdate {
@@ -1213,6 +1268,9 @@ type runnerOptions struct {
 	root           string
 	rootErr        error
 	sshTarget      *remote.ResolvedTarget
+	tlsAddr        string
+	tlsIdentity    string
+	tlsServerName  string
 	proxyBinary    string
 	remoteStateFn  func() string
 	modelOverride  string
