@@ -144,6 +144,9 @@ the characters `¡`, `™`, `£`, `¢` as aliases for `Alt+1..4`, `†` for `Alt
 `®` for `Alt+R`, `¥` for `Alt+Y`, and `µ` for `Alt+M`, so the shortcuts work
 out of the box.
 
+The desktop app binds the same keys where a webview allows it. See
+[desktop.md](../desktop.md#keyboard-shortcuts) for the few that differ.
+
 ### Mouse scrolling and selection
 
 Mouse mode is **on by default** in the full-screen TUI (off in

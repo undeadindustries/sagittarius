@@ -4,6 +4,46 @@ The desktop app is a window around the same per-user daemon the TUI attaches to.
 
 It runs on macOS, Linux, and Windows.
 
+## Using the app
+
+Most TUI slash commands work in the composer as-is. The window adds buttons for the common ones:
+
+- **Session menu (⋯ on a chat row):** Rename, Export ATIF, Close, and Delete. Delete closes the chat first if it is open, then removes its saved history.
+- **Project menu (⋯ on a project row):** New chat, and Remove from list. Removing a project keeps its chats on disk, so opening the folder again brings them back.
+- **Status bar:** the git branch, a **BG (N)** pill while background processes are running (it opens the background task list), and a memory badge listing the loaded `AGENTS.md` and `MEMORY.md` files. The BG count refreshes every 5 seconds.
+- **Providers:** Save Key ignores blank input. Use **Clear Key** to remove a stored key. **Reset Settings to Defaults** drops every per-provider setting override.
+- **System prompts:** **Import File…** loads a Markdown or text file (64 KiB max) into the editor for review before you save. The file is read on your machine, so this also works for SSH sessions.
+- **Diff and Undo buttons** appear above the composer once the chat on screen has file edits. A resumed chat may not show them until the next edit; `/diff` and `/undo` still work.
+
+### Keyboard shortcuts
+
+"Cmd" means Cmd on macOS and Ctrl on Linux and Windows. Keys written as Ctrl are the literal Ctrl key everywhere, matching the TUI.
+
+| Keys | Action |
+| --- | --- |
+| Cmd+K | Command palette |
+| Cmd+N | New chat |
+| Cmd+O | Open project |
+| Cmd+, | Settings |
+| Alt+1 to Alt+4 | Switch to agent, plan, ask, or debug mode |
+| Ctrl+Shift+M | Next mode |
+| Ctrl+/ | Next model in your curated list |
+| Ctrl+Shift+/ | Previous model (Ctrl+Shift+P also works on macOS) |
+| Alt+R | Cycle reasoning effort |
+| Alt+Y | Toggle YOLO |
+| Alt+T | Switch between the default and greyscale themes |
+| Ctrl+T | Show or hide thinking |
+| Ctrl+B | Background tasks |
+| Ctrl+Shift+D | Save the last provider request to a JSON file (`/chat debug`) |
+| Esc | Stop the running turn |
+
+Mode and model keys do nothing while a turn is running, same as the TUI. A few TUI keys differ on purpose:
+
+- Shift+Tab moves keyboard focus as usual. Use Ctrl+Shift+M to cycle modes.
+- Ctrl+Shift+P opens Providers on Linux and Windows, so previous model is Ctrl+Shift+/ there.
+- On macOS, Ctrl+B inside a text box moves the cursor back one character. Click outside the composer first, or use the BG pill.
+- In a raw-mode shell pane, keys go to the shell, so Ctrl+B reaches tmux.
+
 ## macOS
 
 Build the bundle from source:
