@@ -360,6 +360,26 @@ func (ps *proxiedRemoteSession) forwardRPC(ctx context.Context, method string, r
 			ps.activeTurnID = pr.TurnID
 			ps.mu.Unlock()
 		}
+	case protocol.MethodPlanRespond:
+		var pr protocol.PlanRespondResult
+		if json.Unmarshal(res, &pr) == nil {
+			ps.mu.Lock()
+			if pr.TurnID != "" {
+				ps.activeTurnID = pr.TurnID
+			}
+			if pr.Mode != "" {
+				ps.handle.Mode = pr.Mode
+				ps.handle.Status.Mode = pr.Mode
+			}
+			ps.mu.Unlock()
+		}
+	case protocol.MethodOpsInvoke:
+		var oir protocol.OpsInvokeResult
+		if json.Unmarshal(res, &oir) == nil && oir.TurnID != "" {
+			ps.mu.Lock()
+			ps.activeTurnID = oir.TurnID
+			ps.mu.Unlock()
+		}
 	case protocol.MethodProvidersSwitch:
 		var st protocol.StatusSnapshot
 		if json.Unmarshal(res, &st) == nil {
@@ -692,11 +712,12 @@ func (s *Server) registerSessionAware(conn *jsonrpc.Conn, method string, local j
 		}
 		if len(raw) > 0 {
 			var probe struct {
-				SessionID string `json:"sessionId"`
+				SessionID string   `json:"sessionId"`
+				Path      []string `json:"path"`
 			}
 			if json.Unmarshal(raw, &probe) == nil && strings.TrimSpace(probe.SessionID) != "" {
 				if ps := s.lookupProxiedSession(probe.SessionID); ps != nil {
-					if method == protocol.MethodSessionPrompt {
+					if proxiedMethodStartsTurn(method, probe.Path) {
 						if err := s.checkCanStartTurn(); err != nil {
 							return nil, err
 						}
@@ -793,6 +814,17 @@ func (s *Server) maybeForwardBrainRemoteSettings(ctx context.Context, method, ra
 		}
 	}
 	return resBytes, true, nil
+}
+
+func proxiedMethodStartsTurn(method string, opPath []string) bool {
+	switch method {
+	case protocol.MethodSessionPrompt, protocol.MethodPlanRespond:
+		return true
+	case protocol.MethodOpsInvoke:
+		return len(opPath) > 0 && strings.EqualFold(strings.TrimSpace(opPath[0]), "proceed")
+	default:
+		return false
+	}
 }
 
 func isLatestSessionRef(ref string) bool {

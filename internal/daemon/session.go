@@ -443,14 +443,43 @@ func (ms *managedSession) refreshIfStaleLocked(ctx context.Context) {
 	ms.builtProjectVer = projectVer
 }
 
+// canStartTurnLocked verifies that the daemon is accepting new turns and that
+// this session is open and idle. Caller must hold opMu.
+func (ms *managedSession) canStartTurnLocked() error {
+	if ms.allowNewTurn != nil {
+		if err := ms.allowNewTurn(); err != nil {
+			return err
+		}
+	}
+	ms.mu.Lock()
+	closed := ms.closed
+	busy := ms.activeTurnID != ""
+	ms.mu.Unlock()
+	if closed {
+		return &jsonrpc.RPCError{Code: protocol.ErrCodeUnknownSession, Message: "session is closed"}
+	}
+	if busy {
+		return &jsonrpc.RPCError{Code: protocol.ErrCodeTurnInProgress, Message: "a turn is already in progress"}
+	}
+	return nil
+}
+
 // startTurnOpLocked claims the session's single turn slot and launches start
 // under the supervisor. The caller must hold opMu so Rebuild cannot observe
 // "no active turn" and then swap the runner while this turn is starting.
 func (ms *managedSession) startTurnOpLocked(start func(context.Context) (<-chan ui.StreamEvent, error)) (string, error) {
-	if ms.allowNewTurn != nil {
-		if err := ms.allowNewTurn(); err != nil {
-			return "", err
-		}
+	return ms.startTurnOpWithHookLocked(nil, start)
+}
+
+// startTurnOpWithHookLocked claims the turn slot under opMu, invokes onClaimed
+// synchronously (so scrollback chips land strictly after validation succeeds
+// and strictly before the turn's first streamed event), and spawns the turn.
+func (ms *managedSession) startTurnOpWithHookLocked(
+	onClaimed func(),
+	start func(context.Context) (<-chan ui.StreamEvent, error),
+) (string, error) {
+	if err := ms.canStartTurnLocked(); err != nil {
+		return "", err
 	}
 	ms.mu.Lock()
 	if ms.closed {
@@ -467,6 +496,9 @@ func (ms *managedSession) startTurnOpLocked(start func(context.Context) (<-chan 
 	ms.turnCancel = turnCancel
 	ms.mu.Unlock()
 
+	if onClaimed != nil {
+		onClaimed()
+	}
 	go ms.runSupervisedTurn(turnCtx, turnCancel, turnID, start)
 	return turnID, nil
 }
@@ -892,6 +924,12 @@ func (ms *managedSession) InvokeOperation(ctx context.Context, path []string, ar
 	}
 	ms.opMu.Lock()
 	defer ms.opMu.Unlock()
+	if len(path) > 0 && strings.EqualFold(strings.TrimSpace(path[0]), "proceed") {
+		if err := ms.canStartTurnLocked(); err != nil {
+			return protocol.OpsInvokeResult{}, err
+		}
+	}
+	prevMode := ms.eng.Runner.InteractionMode()
 	res := ms.app.InvokeOperation(ctx, path, args)
 	if res.Err != nil {
 		return protocol.OpsInvokeResult{}, res.Err
@@ -923,10 +961,13 @@ func (ms *managedSession) InvokeOperation(ctx context.Context, path []string, ar
 	if res.SubmitPrompt != "" {
 		submit := res.SubmitPrompt
 		completeGrill := res.CompleteGrillAfter
+		var onClaimed func()
 		if kind, card, count, ok := planflow.ParseResponse(submit); ok {
-			ms.emitPlanResponseScrollback(kind, card, count, submit)
+			onClaimed = func() {
+				ms.emitPlanResponseScrollback(kind, card, count, submit)
+			}
 		}
-		tid, err := ms.startTurnOpLocked(func(ctx context.Context) (<-chan ui.StreamEvent, error) {
+		tid, err := ms.startTurnOpWithHookLocked(onClaimed, func(ctx context.Context) (<-chan ui.StreamEvent, error) {
 			events, err := ms.eng.Runner.RunTurn(ctx, submit)
 			if err != nil || !completeGrill {
 				return events, err
@@ -934,6 +975,9 @@ func (ms *managedSession) InvokeOperation(ctx context.Context, path []string, ar
 			return runAfterStream(events, ms.app.CompleteGrillAfterSpec), nil
 		})
 		if err != nil {
+			if ms.eng.Runner.InteractionMode() != prevMode {
+				_, _ = ms.app.SetInteractionMode(ctx, prevMode)
+			}
 			return out, err
 		}
 		out.TurnID = tid

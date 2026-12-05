@@ -388,3 +388,242 @@ func TestPlanGetAndRespondRPC(t *testing.T) {
 		t.Errorf("live events missing plan scrollback chips (feedback=%v proceed=%v)", evFeedback, evProceed)
 	}
 }
+
+func TestPlanBusyAndDrainingGuards(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	inStream := make(chan struct{}, 2)
+	releaseStream := make(chan struct{})
+	llm := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/models") {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"data":[{"id":"mock-plan"}]}`))
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		if f, ok := w.(http.Flusher); ok {
+			f.Flush()
+		}
+		select {
+		case inStream <- struct{}{}:
+		default:
+		}
+		select {
+		case <-releaseStream:
+		case <-r.Context().Done():
+			return
+		}
+		chunk, _ := json.Marshal(map[string]any{
+			"id":     "c-busy",
+			"object": "chat.completion.chunk",
+			"choices": []map[string]any{{
+				"index":         0,
+				"delta":         map[string]any{"role": "assistant", "content": "done"},
+				"finish_reason": "stop",
+			}},
+		})
+		_, _ = fmt.Fprintf(w, "data: %s\n\ndata: [DONE]\n\n", chunk)
+		if f, ok := w.(http.Flusher); ok {
+			f.Flush()
+		}
+	}))
+	t.Cleanup(llm.Close)
+
+	t.Setenv("SAGITTARIUS_HOME", t.TempDir())
+	workDir := t.TempDir()
+	plansDir := filepath.Join(workDir, tools.PlansDirRelative)
+	if err := os.MkdirAll(plansDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(plansDir, "alpha.md"), []byte("# Alpha Plan\n\nBody.\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	srv, err := NewServer(ServerOptions{
+		SkipLoginShellEnv: true,
+		CoalesceWindow:    5 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	t.Cleanup(func() { _ = srv.Close() })
+
+	c1, c2 := net.Pipe()
+	go srv.ServeStream(ctx, c1)
+	cli := client.New(c2)
+	go func() { _ = cli.Serve(ctx) }()
+	t.Cleanup(func() { _ = cli.Close() })
+
+	if _, err := cli.Initialize(ctx, protocol.PeerInfo{Name: "plan-guard-test", Version: "1"}); err != nil {
+		t.Fatalf("Initialize: %v", err)
+	}
+	if _, err := cli.ProjectOpen(ctx, workDir); err != nil {
+		t.Fatalf("ProjectOpen: %v", err)
+	}
+	sessBusy, err := cli.SessionNew(ctx, protocol.SessionNewParams{Root: workDir})
+	if err != nil {
+		t.Fatalf("SessionNew(busy): %v", err)
+	}
+	prep, err := cli.OnboardingPrepare(ctx, protocol.OnboardingPrepareParams{
+		SessionID: sessBusy.SessionID,
+		Kind:      "custom",
+		BaseURL:   llm.URL + "/v1",
+		APIKey:    "test-key",
+	})
+	if err != nil {
+		t.Fatalf("OnboardingPrepare: %v", err)
+	}
+	if _, err := cli.OnboardingComplete(ctx, protocol.OnboardingCompleteParams{
+		SessionID:  sessBusy.SessionID,
+		ProviderID: prep.ProviderID,
+		Model:      "mock-plan",
+	}); err != nil {
+		t.Fatalf("OnboardingComplete: %v", err)
+	}
+
+	sessIdle, err := cli.SessionNew(ctx, protocol.SessionNewParams{Root: workDir})
+	if err != nil {
+		t.Fatalf("SessionNew(idle): %v", err)
+	}
+
+	var (
+		evMu      sync.Mutex
+		events    []protocol.Event
+		turnDones = make(chan string, 4)
+	)
+	cli.OnEvent(func(ev protocol.Event) {
+		evMu.Lock()
+		events = append(events, ev)
+		evMu.Unlock()
+		if ev.Type == protocol.EventTurnDone {
+			select {
+			case turnDones <- ev.TurnID:
+			default:
+			}
+		}
+	})
+	if _, err := cli.SessionAttach(ctx, sessBusy.SessionID, 0); err != nil {
+		t.Fatalf("SessionAttach(busy): %v", err)
+	}
+	if _, err := cli.SessionAttach(ctx, sessIdle.SessionID, 0); err != nil {
+		t.Fatalf("SessionAttach(idle): %v", err)
+	}
+
+	for _, sid := range []string{sessBusy.SessionID, sessIdle.SessionID} {
+		if _, err := cli.OpsInvoke(ctx, protocol.OpsInvokeParams{SessionID: sid, Path: []string{"mode"}, Args: "plan"}); err != nil {
+			t.Fatalf("/mode plan (%s): %v", sid, err)
+		}
+	}
+
+	// Start a streaming turn in sessBusy so it is mid-flight.
+	if _, err := cli.Prompt(ctx, sessBusy.SessionID, []protocol.ContentBlock{{
+		Type: protocol.ContentText, Text: "draft plan",
+	}}); err != nil {
+		t.Fatalf("Prompt(busy): %v", err)
+	}
+	select {
+	case <-inStream:
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for streaming turn to start")
+	}
+
+	// 1. /proceed via ops/invoke during an active plan turn MUST fail with
+	// TurnInProgress without switching sessBusy out of plan mode or emitting a chip.
+	_, err = cli.OpsInvoke(ctx, protocol.OpsInvokeParams{
+		SessionID: sessBusy.SessionID,
+		Path:      []string{"proceed"},
+		Args:      "docs/plans/alpha.md",
+	})
+	if !client.IsRPCErrorCode(err, protocol.ErrCodeTurnInProgress) {
+		t.Fatalf("OpsInvoke(/proceed) while busy err = %v, want ErrCodeTurnInProgress", err)
+	}
+	snapBusy, err := cli.SessionSnapshot(ctx, sessBusy.SessionID)
+	if err != nil {
+		t.Fatalf("SessionSnapshot(busy): %v", err)
+	}
+	if snapBusy.Session.Mode != "plan" {
+		t.Errorf("busy session mode escalated to %q during active turn, want plan", snapBusy.Session.Mode)
+	}
+
+	// 2. PlanRespond(proceed) while busy also fails with TurnInProgress and stays in plan mode.
+	_, err = cli.PlanRespond(ctx, protocol.PlanRespondParams{
+		SessionID: sessBusy.SessionID,
+		Path:      "docs/plans/alpha.md",
+		Action:    planflow.ActionProceed,
+	})
+	if !client.IsRPCErrorCode(err, protocol.ErrCodeTurnInProgress) {
+		t.Fatalf("PlanRespond(proceed) while busy err = %v, want ErrCodeTurnInProgress", err)
+	}
+
+	// 3. Put daemon into whenIdle draining while sessBusy is still in flight;
+	// sessIdle is idle, so PlanRespond and /proceed on sessIdle hit the draining
+	// gate and must preserve plan mode without emitting any scrollback chip.
+	sd, err := cli.DaemonShutdown(ctx, true)
+	if err != nil {
+		t.Fatalf("DaemonShutdown(whenIdle): %v", err)
+	}
+	if sd.ShuttingDown || !sd.RestartPending {
+		t.Fatalf("DaemonShutdown(whenIdle) = %+v, want RestartPending=true", sd)
+	}
+
+	_, err = cli.PlanRespond(ctx, protocol.PlanRespondParams{
+		SessionID: sessIdle.SessionID,
+		Path:      "docs/plans/alpha.md",
+		Action:    planflow.ActionProceed,
+	})
+	if !client.IsRPCErrorCode(err, protocol.ErrCodeDaemonDraining) {
+		t.Fatalf("PlanRespond while draining err = %v, want ErrCodeDaemonDraining", err)
+	}
+	_, err = cli.OpsInvoke(ctx, protocol.OpsInvokeParams{
+		SessionID: sessIdle.SessionID,
+		Path:      []string{"proceed"},
+		Args:      "docs/plans/alpha.md",
+	})
+	if !client.IsRPCErrorCode(err, protocol.ErrCodeDaemonDraining) {
+		t.Fatalf("OpsInvoke(/proceed) while draining err = %v, want ErrCodeDaemonDraining", err)
+	}
+	snapIdle, err := cli.SessionSnapshot(ctx, sessIdle.SessionID)
+	if err != nil {
+		t.Fatalf("SessionSnapshot(idle): %v", err)
+	}
+	if snapIdle.Session.Mode != "plan" {
+		t.Errorf("draining session mode mutated to %q, want plan", snapIdle.Session.Mode)
+	}
+
+	// Neither session may have emitted a phantom plan_proceed or plan_feedback chip.
+	evMu.Lock()
+	for _, ev := range events {
+		if ev.Type == protocol.EventScrollback && (ev.ScrollbackRole == "plan_proceed" || ev.ScrollbackRole == "plan_feedback") {
+			t.Errorf("unexpected phantom plan chip emitted on rejected request: %+v", ev)
+		}
+	}
+	evMu.Unlock()
+
+	close(releaseStream)
+	select {
+	case <-turnDones:
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for in-flight turn to finish")
+	}
+}
+
+func TestProxiedMethodStartsTurn(t *testing.T) {
+	t.Parallel()
+	if !proxiedMethodStartsTurn(protocol.MethodSessionPrompt, nil) {
+		t.Error("session/prompt must be classified as starting a turn")
+	}
+	if !proxiedMethodStartsTurn(protocol.MethodPlanRespond, nil) {
+		t.Error("plan/respond must be classified as starting a turn")
+	}
+	if !proxiedMethodStartsTurn(protocol.MethodOpsInvoke, []string{"proceed"}) {
+		t.Error("ops/invoke [proceed] must be classified as starting a turn")
+	}
+	if proxiedMethodStartsTurn(protocol.MethodOpsInvoke, []string{"mode"}) {
+		t.Error("ops/invoke [mode] must not be blocked by turn-draining check")
+	}
+	if proxiedMethodStartsTurn(protocol.MethodPlanGet, nil) {
+		t.Error("plan/get is read-only and must not be blocked by turn-draining check")
+	}
+}

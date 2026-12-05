@@ -211,9 +211,12 @@ type Hooks interface {
 	// ExportATIF exports the active session (and its subagent children) as an ATIF JSON trajectory.
 	ExportATIF(outPath string) (string, error)
 
-	// Plan review hooks (/proceed). LatestPlan returns the most recently
-	// presented plan from session history without I/O; ResolvePlanCard validates
-	// an explicit path under docs/plans/ through the session's ToolHost.
+	// Plan review hooks (/proceed). TurnActive reports whether a turn is in
+	// progress so /proceed refuses before switching modes. LatestPlan returns
+	// the most recently presented plan from session history without I/O;
+	// ResolvePlanCard validates an explicit path under docs/plans/ through the
+	// session's ToolHost.
+	TurnActive() bool
 	LatestPlan() (planflow.Card, bool)
 	ResolvePlanCard(planPath string) (planflow.Card, error)
 }

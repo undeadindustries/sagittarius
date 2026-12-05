@@ -221,6 +221,8 @@ export class WorkspaceController {
   private sessionDocTabs = new Map<string, { tabs: PlanViewerTab[]; activeId: string | null }>();
   /** Draft inline comments keyed by `${sessionId}::${path}`. */
   private planDrafts = new Map<string, DraftComment[]>();
+  /** Sessions with an in-flight plan/respond RPC, blocking double-submit before turnId arrives. */
+  private planRespondInFlight = new Set<string>();
 
   constructor(rootEl: HTMLElement, callbacks: WorkspaceCallbacks) {
     this.rootEl = rootEl;
@@ -843,6 +845,7 @@ export class WorkspaceController {
       const updated = applySnapshotToSession(this.sessions.get(sessionId), snap);
       this.sessions.set(sessionId, updated);
       await rpc.sessionAttach(sessionId, snap.latestSeq);
+      this.invalidateSessionPlanTabs(sessionId);
       if (sessionId === this.activeSessionId) {
         this.resetTranscriptView();
         this.scheduleRender();
@@ -933,7 +936,7 @@ export class WorkspaceController {
       void this.refreshLists();
       void this.drainQueue(state);
     }
-    if (effects.planReady && effects.planReady.sessionId === this.activeSessionId) {
+    if (effects.planReady) {
       this.reloadOpenPlanTab(effects.planReady.sessionId, effects.planReady.path);
     }
 
@@ -1409,7 +1412,13 @@ export class WorkspaceController {
         if (
           cur &&
           pending?.kind === "plan" &&
-          shouldShortcutProceed(ev, this.isMac, this.composerInput.value, true, cur.activeTurnId)
+          shouldShortcutProceed(
+            ev,
+            this.isMac,
+            this.composerInput.value,
+            true,
+            this.effectivePlanBusyId(cur),
+          )
         ) {
           ev.preventDefault();
           void this.respondToPlan(cur.handle.sessionId, pending.plan.path, "proceed");
@@ -3761,7 +3770,13 @@ export class WorkspaceController {
     if (
       cur &&
       pending?.kind === "plan" &&
-      shouldShortcutProceed(ev, this.isMac, this.composerInput.value, true, cur.activeTurnId)
+      shouldShortcutProceed(
+        ev,
+        this.isMac,
+        this.composerInput.value,
+        true,
+        this.effectivePlanBusyId(cur),
+      )
     ) {
       ev.preventDefault();
       void this.respondToPlan(cur.handle.sessionId, pending.plan.path, "proceed");
@@ -4042,6 +4057,7 @@ export class WorkspaceController {
   }
 
   private clearSessionDocPaneState(sessionId: string): void {
+    this.planRespondInFlight.delete(sessionId);
     const entry = this.sessionDocTabs.get(sessionId);
     if (entry) {
       for (const tab of entry.tabs) {
@@ -4083,9 +4099,33 @@ export class WorkspaceController {
   private reloadOpenPlanTab(sessionId: string, path: string): void {
     const entry = this.sessionDocTabs.get(sessionId);
     const tab = entry?.tabs.find((t) => t.path === path);
-    if (tab) {
+    if (!tab) return;
+    if (sessionId === this.activeSessionId && tab.isMounted()) {
       void tab.reload(true);
+    } else {
+      tab.markStale();
     }
+  }
+
+  private invalidateSessionPlanTabs(sessionId: string): void {
+    const entry = this.sessionDocTabs.get(sessionId);
+    if (!entry) return;
+    for (const tab of entry.tabs) {
+      if (sessionId === this.activeSessionId && tab.isMounted()) {
+        void tab.reload(true);
+      } else {
+        tab.markStale();
+      }
+    }
+  }
+
+  private isSessionPlanBusy(cur: SessionViewState): boolean {
+    return cur.activeTurnId !== "" || this.planRespondInFlight.has(cur.handle.sessionId);
+  }
+
+  private effectivePlanBusyId(cur: SessionViewState): string {
+    if (cur.activeTurnId !== "") return cur.activeTurnId;
+    return this.planRespondInFlight.has(cur.handle.sessionId) ? "plan-respond-pending" : "";
   }
 
   private planReadOnlyLabelForPath(cur: SessionViewState, path: string): string | null {
@@ -4105,7 +4145,7 @@ export class WorkspaceController {
     const viewer = this.getActivePlanViewer();
     if (!cur || !viewer || viewer.sessionId !== cur.handle.sessionId) return;
     const ro = this.planReadOnlyLabelForPath(cur, viewer.path);
-    viewer.setSessionStatus(ro, cur.activeTurnId !== "");
+    viewer.setSessionStatus(ro, this.isSessionPlanBusy(cur));
   }
 
   private openPlanInPane(cur: SessionViewState, path: string, title: string): void {
@@ -4126,7 +4166,7 @@ export class WorkspaceController {
       initialTitle: title,
       isMac: this.isMac,
       readOnlyLabel: this.planReadOnlyLabelForPath(cur, path),
-      busy: cur.activeTurnId !== "",
+      busy: this.isSessionPlanBusy(cur),
       getDrafts: () => this.getPlanDrafts(sessionId, path),
       setDrafts: (next) => this.setPlanDrafts(sessionId, path, next),
       onRespond: (action) => this.respondToPlan(sessionId, path, action),
@@ -4147,8 +4187,10 @@ export class WorkspaceController {
   ): Promise<void> {
     const state = this.sessions.get(sessionId);
     if (!state) return;
-    if (state.activeTurnId) {
-      this.showToast("Wait for the current turn to finish before responding to the plan.", true);
+    if (state.activeTurnId || this.planRespondInFlight.has(sessionId)) {
+      if (state.activeTurnId) {
+        this.showToast("Wait for the current turn to finish before responding to the plan.", true);
+      }
       return;
     }
     const drafts = this.getPlanDrafts(sessionId, path);
@@ -4158,6 +4200,9 @@ export class WorkspaceController {
       return;
     }
 
+    this.planRespondInFlight.add(sessionId);
+    this.syncActivePlanViewerStatus();
+    this.scheduleRender();
     try {
       const res = await rpc.planRespond({
         sessionId,
@@ -4173,9 +4218,12 @@ export class WorkspaceController {
       if (res.turnId) {
         activateTurn(state, res.turnId);
       }
-      this.scheduleRender();
     } catch (err) {
       this.showToast(`Plan ${action} failed: ${formatError(err)}`, true);
+    } finally {
+      this.planRespondInFlight.delete(sessionId);
+      this.syncActivePlanViewerStatus();
+      this.scheduleRender();
     }
   }
 
@@ -4236,7 +4284,7 @@ export class WorkspaceController {
           el("span", { className: "sag-plan-kbd", text: shortcutHint }),
         ],
       ) as HTMLButtonElement;
-      proceedBtn.disabled = cur.activeTurnId !== "";
+      proceedBtn.disabled = this.isSessionPlanBusy(cur);
       proceedBtn.addEventListener("click", () => {
         void this.respondToPlan(cur.handle.sessionId, item.plan.path, "proceed");
       });

@@ -140,12 +140,13 @@ export interface ProceedShortcutKey {
   ctrlKey: boolean;
   altKey: boolean;
   shiftKey: boolean;
+  repeat?: boolean;
 }
 
 /**
  * Returns true when Cmd+Enter (macOS) or Ctrl+Enter (other OSes) should fire
  * Proceed instead of submitting the composer: only when the composer is empty,
- * a plan card is pending, and no turn is running.
+ * a plan card is pending, the key is not auto-repeating, and no turn is running.
  */
 export function shouldShortcutProceed(
   ev: ProceedShortcutKey,
@@ -154,6 +155,7 @@ export function shouldShortcutProceed(
   hasPendingPlan: boolean,
   activeTurnId: string,
 ): boolean {
+  if (ev.repeat) return false;
   if (!hasPendingPlan || activeTurnId !== "") return false;
   if (composerValue.trim() !== "") return false;
   if (ev.key !== "Enter" || ev.altKey || ev.shiftKey) return false;

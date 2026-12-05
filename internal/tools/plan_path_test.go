@@ -128,3 +128,60 @@ func TestInteractionModePresentPlanGate(t *testing.T) {
 		t.Error("plan mode must reject bare root-level filename in write_file")
 	}
 }
+
+type rangeSpyHost struct {
+	LocalHost
+	readFileCalls  int
+	rangeCalls     int
+	lastRangeLimit int
+}
+
+func (s *rangeSpyHost) ReadFile(name string) ([]byte, error) {
+	s.readFileCalls++
+	return s.LocalHost.ReadFile(name)
+}
+
+func (s *rangeSpyHost) ReadFileRange(name string, offset int64, limit int) ([]byte, error) {
+	s.rangeCalls++
+	s.lastRangeLimit = limit
+	return s.LocalHost.ReadFileRange(name, offset, limit)
+}
+
+func TestReadFileCappedUsesRangeReaderAndUTF8Boundary(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	p := filepath.Join(dir, "plan.md")
+	// 3 ASCII bytes + 3-byte UTF-8 rune "✓" (0xE2 0x9C 0x93) + trailing text:
+	// cutting at 5 bytes lands mid-rune and must back up to byte 3.
+	raw := "abc✓defghij"
+	if err := os.WriteFile(p, []byte(raw), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	spy := &rangeSpyHost{}
+	got, truncated, err := ReadFileCapped(spy, p, 5)
+	if err != nil {
+		t.Fatalf("ReadFileCapped: %v", err)
+	}
+	if !truncated {
+		t.Fatal("expected truncated=true")
+	}
+	if got != "abc" {
+		t.Errorf("got %q, want %q (clean UTF-8 boundary)", got, "abc")
+	}
+	if spy.readFileCalls != 0 {
+		t.Errorf("ReadFile called %d times, want 0 when RangeReader is implemented", spy.readFileCalls)
+	}
+	if spy.rangeCalls != 1 || spy.lastRangeLimit != 6 {
+		t.Errorf("rangeCalls=%d lastRangeLimit=%d, want 1 and 6 (maxBytes+1)", spy.rangeCalls, spy.lastRangeLimit)
+	}
+
+	full, trunc2, err := ReadFileCapped(spy, p, 64)
+	if err != nil {
+		t.Fatalf("ReadFileCapped full: %v", err)
+	}
+	if trunc2 || full != raw {
+		t.Errorf("got (%q, %v), want (%q, false)", full, trunc2, raw)
+	}
+}

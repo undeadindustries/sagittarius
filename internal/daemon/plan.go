@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"io/fs"
 	"strings"
-	"unicode/utf8"
 
 	"github.com/undeadindustries/sagittarius/internal/agent"
 	"github.com/undeadindustries/sagittarius/internal/modes"
@@ -32,6 +31,9 @@ func (s *Server) handlePlanGet(ctx context.Context, raw json.RawMessage) (any, e
 }
 
 func (s *Server) handlePlanRespond(ctx context.Context, raw json.RawMessage) (any, error) {
+	if err := s.checkCanStartTurn(); err != nil {
+		return nil, err
+	}
 	var in protocol.PlanRespondParams
 	if err := json.Unmarshal(raw, &in); err != nil {
 		return nil, &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: err.Error()}
@@ -64,7 +66,7 @@ func (ms *managedSession) PlanGet(ctx context.Context, planPath string) (protoco
 			Message: err.Error(),
 		}
 	}
-	data, err := ws.Host().ReadFile(abs)
+	content, truncated, err := ws.ReadFileCapped(abs, planflow.MaxPlanViewBytes)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
 			return protocol.PlanGetResult{}, &jsonrpc.RPCError{
@@ -74,13 +76,6 @@ func (ms *managedSession) PlanGet(ctx context.Context, planPath string) (protoco
 		}
 		return protocol.PlanGetResult{}, fmt.Errorf("read plan %s: %w", rel, err)
 	}
-
-	truncated := false
-	if len(data) > planflow.MaxPlanViewBytes {
-		data = truncateUTF8Bytes(data, planflow.MaxPlanViewBytes)
-		truncated = true
-	}
-	content := string(data)
 
 	title := ms.planTitleForPath(rel)
 	if title == "" {
@@ -135,8 +130,8 @@ func (ms *managedSession) PlanRespond(ctx context.Context, in protocol.PlanRespo
 	}
 	title := ms.planTitleForPath(rel)
 	if title == "" {
-		if data, readErr := ws.Host().ReadFile(abs); readErr == nil {
-			title = planflow.ExtractTitleFromMarkdown(string(data), rel)
+		if head, _, readErr := ws.ReadFileCapped(abs, tools.PlanTitleScanBytes); readErr == nil {
+			title = planflow.ExtractTitleFromMarkdown(head, rel)
 		} else {
 			title = planflow.ExtractTitleFromMarkdown("", rel)
 		}
@@ -169,36 +164,28 @@ func (ms *managedSession) PlanRespond(ctx context.Context, in protocol.PlanRespo
 	ms.opMu.Lock()
 	defer ms.opMu.Unlock()
 
-	// Reject before mutating interaction mode if a turn is already active.
-	ms.mu.Lock()
-	closed := ms.closed
-	busy := ms.activeTurnID != ""
-	ms.mu.Unlock()
-	if closed {
-		return protocol.PlanRespondResult{}, &jsonrpc.RPCError{
-			Code:    protocol.ErrCodeUnknownSession,
-			Message: "session is closed",
-		}
-	}
-	if busy {
-		return protocol.PlanRespondResult{}, &jsonrpc.RPCError{
-			Code:    protocol.ErrCodeTurnInProgress,
-			Message: "a turn is already in progress",
-		}
+	// Reject before mutating interaction mode if draining, closed, or busy.
+	if err := ms.canStartTurnLocked(); err != nil {
+		return protocol.PlanRespondResult{}, err
 	}
 
-	if action == planflow.ActionProceed && ms.eng.Runner.InteractionMode() != modes.ModeAgent {
+	prevMode := ms.eng.Runner.InteractionMode()
+	if action == planflow.ActionProceed && prevMode != modes.ModeAgent {
 		if _, modeErr := ms.app.SetInteractionMode(ctx, modes.ModeAgent); modeErr != nil {
 			return protocol.PlanRespondResult{}, fmt.Errorf("switch to agent mode: %w", modeErr)
 		}
 	}
 
-	ms.emitPlanResponseScrollback(action, card, len(comments), prompt)
-
-	turnID, err := ms.startTurnOpLocked(func(turnCtx context.Context) (<-chan ui.StreamEvent, error) {
+	onClaimed := func() {
+		ms.emitPlanResponseScrollback(action, card, len(comments), prompt)
+	}
+	turnID, err := ms.startTurnOpWithHookLocked(onClaimed, func(turnCtx context.Context) (<-chan ui.StreamEvent, error) {
 		return ms.eng.Runner.RunTurn(turnCtx, prompt)
 	})
 	if err != nil {
+		if ms.eng.Runner.InteractionMode() != prevMode {
+			_, _ = ms.app.SetInteractionMode(ctx, prevMode)
+		}
 		return protocol.PlanRespondResult{}, err
 	}
 
@@ -323,17 +310,4 @@ func buildSnapshotTranscript(hist []provider.Message) []protocol.TranscriptEntry
 		}
 	}
 	return transcript
-}
-
-// truncateUTF8Bytes trims b to at most limit bytes without splitting a
-// multi-byte UTF-8 rune.
-func truncateUTF8Bytes(b []byte, limit int) []byte {
-	if len(b) <= limit {
-		return b
-	}
-	cut := limit
-	for cut > 0 && !utf8.RuneStart(b[cut]) {
-		cut--
-	}
-	return b[:cut]
 }

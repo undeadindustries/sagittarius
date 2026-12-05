@@ -2780,6 +2780,14 @@ func (h *appHooks) SaveModelReasoningEffort(providerID, model, level string) err
 	return h.app.saveModelReasoningEffort(providerID, model, level)
 }
 
+// TurnActive implements slash.Hooks.
+func (h *appHooks) TurnActive() bool {
+	if h.app == nil || h.app.runner == nil {
+		return false
+	}
+	return h.app.runner.TurnActive()
+}
+
 // LatestPlan implements slash.Hooks.
 func (h *appHooks) LatestPlan() (planflow.Card, bool) {
 	if h.app == nil || h.app.runner == nil {
@@ -2813,8 +2821,8 @@ func (h *appHooks) ResolvePlanCard(planPath string) (planflow.Card, error) {
 		}
 	}
 	title := ""
-	if data, readErr := ws.Host().ReadFile(abs); readErr == nil {
-		title = planflow.ExtractTitleFromMarkdown(string(data), rel)
+	if content, _, readErr := ws.ReadFileCapped(abs, tools.PlanTitleScanBytes); readErr == nil {
+		title = planflow.ExtractTitleFromMarkdown(content, rel)
 	} else {
 		title = planflow.ExtractTitleFromMarkdown("", rel)
 	}

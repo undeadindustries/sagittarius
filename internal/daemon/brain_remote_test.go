@@ -379,6 +379,31 @@ func TestBrainRemote_ConsentEnforcementAndEndToEndDaemonBridge(t *testing.T) {
 		t.Fatalf("timed out waiting for turn 2 to enter remote LLM")
 	}
 
+	// While the proxied turn is in flight, whenIdle shutdown puts the local
+	// daemon into draining; both plan/respond and ops/invoke [proceed] on the
+	// proxied session must be rejected locally with ErrCodeDaemonDraining.
+	sd, sdErr := cli.DaemonShutdown(ctx, true)
+	if sdErr != nil {
+		t.Fatalf("DaemonShutdown(whenIdle): %v", sdErr)
+	}
+	if !sd.RestartPending {
+		t.Fatalf("DaemonShutdown(whenIdle) = %+v, want RestartPending=true", sd)
+	}
+	if _, pErr := cli.PlanRespond(ctx, protocol.PlanRespondParams{
+		SessionID: handle.SessionID,
+		Path:      "docs/plans/x.md",
+		Action:    "proceed",
+	}); !client.IsRPCErrorCode(pErr, protocol.ErrCodeDaemonDraining) {
+		t.Fatalf("proxied PlanRespond while draining err = %v, want ErrCodeDaemonDraining", pErr)
+	}
+	if _, oErr := cli.OpsInvoke(ctx, protocol.OpsInvokeParams{
+		SessionID: handle.SessionID,
+		Path:      []string{"proceed"},
+		Args:      "docs/plans/x.md",
+	}); !client.IsRPCErrorCode(oErr, protocol.ErrCodeDaemonDraining) {
+		t.Fatalf("proxied OpsInvoke(/proceed) while draining err = %v, want ErrCodeDaemonDraining", oErr)
+	}
+
 	// Sever the laptop client and laptop daemon completely.
 	_ = cli.Close()
 	srvCancel()

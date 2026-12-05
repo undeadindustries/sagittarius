@@ -52,6 +52,7 @@ export class PlanViewerTab implements DocTab {
   private footerEl: HTMLDivElement | null = null;
 
   private loaded: PlanGetResult | null = null;
+  private stale = false;
   private loadError = "";
   private loading = false;
   private anchors: PlanAnchor[] = [];
@@ -59,7 +60,12 @@ export class PlanViewerTab implements DocTab {
   private activeEditor:
     | {
         mode: "new";
-        anchor: PlanAnchor;
+        anchor: PlanAnchor | null;
+        fallbackAnchor: {
+          blockKey: string;
+          ordinal: number;
+          headingTrail: string;
+        };
         quote: string;
         initialBody: string;
       }
@@ -103,12 +109,23 @@ export class PlanViewerTab implements DocTab {
 
     body.addEventListener("keydown", this.keydownHandler);
 
-    if (this.loaded) {
+    if (this.loaded && !this.stale) {
       this.renderDocument();
       this.renderFooter();
     } else {
-      void this.reload(false);
+      const preserve = this.loaded !== null;
+      this.stale = false;
+      void this.reload(preserve);
     }
+  }
+
+  public isMounted(): boolean {
+    return this.container !== null;
+  }
+
+  /** Marks cached content stale so the next mount re-fetches and re-anchors. */
+  public markStale(): void {
+    this.stale = true;
   }
 
   public refresh(): void {
@@ -124,16 +141,20 @@ export class PlanViewerTab implements DocTab {
     this.footerEl = null;
   }
 
-  /** Updates read-only / busy footer state without refecthing the file. */
+  /** Updates read-only / busy footer state without refetching the file. */
   public setSessionStatus(readOnlyLabel: string | null, busy: boolean): void {
-    const changed = this.readOnlyLabel !== readOnlyLabel || this.busy !== busy;
+    const readOnlyChanged = this.readOnlyLabel !== readOnlyLabel;
+    const busyChanged = this.busy !== busy;
     this.readOnlyLabel = readOnlyLabel;
     this.busy = busy;
     if (readOnlyLabel && this.activeEditor) {
       this.activeEditor = null;
     }
-    if (changed && this.container) {
+    if (!this.container) return;
+    if (readOnlyChanged) {
       this.renderDocument();
+      this.renderFooter();
+    } else if (busyChanged) {
       this.renderFooter();
     }
   }
@@ -157,13 +178,16 @@ export class PlanViewerTab implements DocTab {
     try {
       const res = await rpc.planGet(this.sessionId, this.path);
       this.loaded = res;
+      this.stale = false;
       this.title = res.title || this.title;
       const blocks = parseMarkdownBlocks(res.content);
       this.anchors = anchorsFor(blocks);
       const existing = this.getDrafts();
+      const reanchored = existing.length > 0 ? reanchor(existing, this.anchors) : existing;
       if (existing.length > 0) {
-        this.setDrafts(reanchor(existing, this.anchors));
+        this.setDrafts(reanchored);
       }
+      this.reanchorActiveEditor(reanchored);
     } catch (err) {
       this.loadError = formatError(err);
     } finally {
@@ -242,11 +266,58 @@ export class PlanViewerTab implements DocTab {
     this.activeEditor = {
       mode: "new",
       anchor,
+      fallbackAnchor: {
+        blockKey: anchor.blockKey,
+        ordinal: anchor.ordinal,
+        headingTrail: anchor.headingTrail,
+      },
       quote,
       initialBody: "",
     };
     this.renderDocument();
     this.focusEditorTextarea();
+  }
+
+  private reanchorActiveEditor(reanchoredDrafts: readonly DraftComment[]): void {
+    const editor = this.activeEditor;
+    if (!editor) return;
+    if (editor.mode === "edit") {
+      const matched = reanchoredDrafts.find((d) => d.id === editor.commentId);
+      editor.anchor =
+        matched && !matched.outdated
+          ? (this.anchors.find((a) => a.ordinal === matched.anchor.ordinal) ?? null)
+          : null;
+      return;
+    }
+    const [probed] = reanchor(
+      [
+        {
+          id: "__editor__",
+          anchor: {
+            blockKey: editor.fallbackAnchor.blockKey,
+            ordinal: editor.fallbackAnchor.ordinal,
+            headingTrail: editor.fallbackAnchor.headingTrail,
+            quote: editor.quote,
+          },
+          body: editor.initialBody,
+          outdated: false,
+        },
+      ],
+      this.anchors,
+    );
+    if (probed && !probed.outdated) {
+      const next = this.anchors.find((a) => a.ordinal === probed.anchor.ordinal) ?? null;
+      editor.anchor = next;
+      if (next) {
+        editor.fallbackAnchor = {
+          blockKey: next.blockKey,
+          ordinal: next.ordinal,
+          headingTrail: next.headingTrail,
+        };
+      }
+    } else {
+      editor.anchor = null;
+    }
   }
 
   private openEditComment(comment: DraftComment): void {
@@ -285,13 +356,13 @@ export class PlanViewerTab implements DocTab {
       drafts.push({
         id: `c-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
         anchor: {
-          blockKey: a.blockKey,
-          ordinal: a.ordinal,
-          headingTrail: a.headingTrail,
+          blockKey: a ? a.blockKey : editor.fallbackAnchor.blockKey,
+          ordinal: a ? a.ordinal : editor.fallbackAnchor.ordinal,
+          headingTrail: a ? a.headingTrail : editor.fallbackAnchor.headingTrail,
           quote: editor.quote,
         },
         body: trimmed,
-        outdated: false,
+        outdated: a === null,
       });
     } else {
       const idx = drafts.findIndex((d) => d.id === editor.commentId);
@@ -320,6 +391,13 @@ export class PlanViewerTab implements DocTab {
 
   private renderDocument(): void {
     if (!this.scrollEl) return;
+    const prevTa = this.scrollEl.querySelector<HTMLTextAreaElement>(".sag-plan-comment-textarea");
+    const hadEditorFocus = prevTa !== null && document.activeElement === prevTa;
+    const selStart = prevTa ? prevTa.selectionStart : null;
+    const selEnd = prevTa ? prevTa.selectionEnd : null;
+    if (prevTa && this.activeEditor) {
+      this.activeEditor.initialBody = prevTa.value;
+    }
     clearNode(this.scrollEl);
 
     // Path & status subheader
@@ -412,7 +490,9 @@ export class PlanViewerTab implements DocTab {
 
     // Outdated comments section at the bottom.
     const outdated = drafts.filter((d) => d.outdated);
-    if (outdated.length > 0) {
+    const hasUnanchoredNewEditor =
+      this.activeEditor?.mode === "new" && this.activeEditor.anchor === null;
+    if (outdated.length > 0 || hasUnanchoredNewEditor) {
       const section = el("section", { className: "sag-plan-outdated" }, [
         el("h4", {
           className: "sag-plan-outdated-title",
@@ -430,7 +510,24 @@ export class PlanViewerTab implements DocTab {
           section.appendChild(this.buildCommentCard(c, true));
         }
       }
+      if (hasUnanchoredNewEditor && this.activeEditor) {
+        section.appendChild(
+          this.buildCommentEditor(this.activeEditor.quote, this.activeEditor.initialBody),
+        );
+      }
       this.scrollEl.appendChild(section);
+    }
+
+    if (hadEditorFocus) {
+      const nextTa = this.scrollEl.querySelector<HTMLTextAreaElement>(".sag-plan-comment-textarea");
+      if (nextTa) {
+        nextTa.focus({ preventScroll: true });
+        const end = nextTa.value.length;
+        nextTa.setSelectionRange(
+          Math.min(selStart ?? end, end),
+          Math.min(selEnd ?? end, end),
+        );
+      }
     }
   }
 
@@ -485,7 +582,7 @@ export class PlanViewerTab implements DocTab {
     // Render existing comments + optional inline editor under this block.
     const showingNewHere =
       this.activeEditor?.mode === "new" &&
-      this.activeEditor.anchor.ordinal === anchor.ordinal;
+      this.activeEditor.anchor?.ordinal === anchor.ordinal;
     const showingEditHere =
       this.activeEditor?.mode === "edit" &&
       this.activeEditor.anchor?.ordinal === anchor.ordinal;
@@ -586,6 +683,9 @@ export class PlanViewerTab implements DocTab {
     );
 
     textarea.addEventListener("input", () => {
+      if (this.activeEditor) {
+        this.activeEditor.initialBody = textarea.value;
+      }
       saveBtn.disabled = textarea.value.trim() === "";
     });
     textarea.addEventListener("keydown", (ev: KeyboardEvent) => {

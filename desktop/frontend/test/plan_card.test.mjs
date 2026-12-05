@@ -101,6 +101,7 @@ test("shouldShortcutProceed fires only on primary+Enter with empty composer, pen
   assert.equal(shouldShortcutProceed(cmdEnter, true, "draft text", true, ""), false);
   assert.equal(shouldShortcutProceed(cmdEnter, true, "", false, ""), false);
   assert.equal(shouldShortcutProceed(cmdEnter, true, "", true, "turn-1"), false);
+  assert.equal(shouldShortcutProceed({ ...cmdEnter, repeat: true }, true, "", true, ""), false);
 });
 
 test("state.ts replaces present_plan tool card with plan item and restores snapshot roles", () => {

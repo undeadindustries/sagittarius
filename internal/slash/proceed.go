@@ -21,6 +21,9 @@ func handleProceed(ctx *Context) Result {
 	if ctx.Deps.Hooks == nil {
 		return ErrorResult(fmt.Errorf("proceed unavailable: session hooks are not configured"))
 	}
+	if ctx.Deps.Hooks.TurnActive() {
+		return ErrorResult(fmt.Errorf("a turn is already in progress; wait for it to finish before proceeding"))
+	}
 
 	rawArg := strings.TrimSpace(ctx.Args)
 	if len(rawArg) >= 2 && ((rawArg[0] == '"' && rawArg[len(rawArg)-1] == '"') ||

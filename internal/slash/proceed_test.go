@@ -100,4 +100,22 @@ func TestProceedCommand(t *testing.T) {
 			t.Errorf("mode must not change on error, got %v", hooks.setModeCalls)
 		}
 	})
+
+	t.Run("refuses while a turn is active without switching mode", func(t *testing.T) {
+		deps, _, hooks := testDeps(t, nil)
+		hooks.interactionMode = modes.ModePlan
+		hooks.turnActive = true
+		hooks.latestPlan = &planflow.Card{Path: "docs/plans/busy.md", Title: "Busy Plan"}
+		proc := slash.NewProcessor()
+		res := proc.Process(context.Background(), "/proceed", deps)
+		if res.Err == nil {
+			t.Fatal("expected error when turn is active")
+		}
+		if res.SubmitPrompt != "" {
+			t.Errorf("SubmitPrompt = %q, want empty when busy", res.SubmitPrompt)
+		}
+		if len(hooks.setModeCalls) != 0 {
+			t.Errorf("mode must not switch when busy, got %v", hooks.setModeCalls)
+		}
+	})
 }

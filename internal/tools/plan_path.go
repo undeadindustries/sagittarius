@@ -5,10 +5,56 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"unicode/utf8"
 )
 
 // PlansDirRelative is the workspace-relative directory for plan files.
 const PlansDirRelative = "docs/plans"
+
+// PlanTitleScanBytes caps how many leading bytes of a plan file are read when
+// scanning for its "# Title" Markdown heading.
+const PlanTitleScanBytes = 16 * 1024
+
+// ReadFileCapped reads at most maxBytes of abs through host, preferring
+// RangeReader.ReadFileRange(abs, 0, maxBytes+1) so remote SSH workspaces do not
+// transfer multi-megabyte files across ToolHost just to preview or scan a
+// header. When the file exceeds maxBytes, content is cut cleanly on a UTF-8
+// rune boundary and truncated is true.
+func ReadFileCapped(host Host, abs string, maxBytes int) (content string, truncated bool, err error) {
+	if host == nil {
+		host = LocalHost{}
+	}
+	if maxBytes <= 0 {
+		return "", true, nil
+	}
+	var data []byte
+	if rr, ok := host.(RangeReader); ok {
+		data, err = rr.ReadFileRange(abs, 0, maxBytes+1)
+	} else {
+		data, err = host.ReadFile(abs)
+	}
+	if err != nil {
+		return "", false, err
+	}
+	if len(data) > maxBytes {
+		cut := maxBytes
+		for cut > 0 && !utf8.RuneStart(data[cut]) {
+			cut--
+		}
+		data = data[:cut]
+		truncated = true
+	}
+	return string(data), truncated, nil
+}
+
+// ReadFileCapped reads at most maxBytes of abs through the workspace's Host,
+// using RangeReader when supported and truncating on a UTF-8 rune boundary.
+func (w *Workspace) ReadFileCapped(abs string, maxBytes int) (content string, truncated bool, err error) {
+	if w == nil {
+		return "", false, fmt.Errorf("bounded read requires a workspace")
+	}
+	return ReadFileCapped(w.Host(), abs, maxBytes)
+}
 
 // PlansDir returns the absolute plans directory under the workspace root.
 func PlansDir(workspaceRoot string) string {

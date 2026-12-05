@@ -52,6 +52,7 @@ type mockHooks struct {
 
 	latestPlan      *planflow.Card
 	resolvePlanCard func(path string) (planflow.Card, error)
+	turnActive      bool
 	// settingsRef backs EffectiveSettings() and SaveModelReasoningEffort().
 	settingsRef *config.Settings
 	loaderRef   *config.Loader
@@ -480,6 +481,9 @@ func (m *mockHooks) TrustAllHooks() error {
 }
 func (m *mockHooks) ExportATIF(outPath string) (string, error) {
 	return "/tmp/trajectory-mock.json", nil
+}
+func (m *mockHooks) TurnActive() bool {
+	return m.turnActive
 }
 func (m *mockHooks) LatestPlan() (planflow.Card, bool) {
 	if m.latestPlan == nil {

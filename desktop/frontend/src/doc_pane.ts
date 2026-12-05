@@ -172,6 +172,9 @@ export class DocPane {
       this.opener = document.activeElement;
     }
     const existingIdx = this.tabs.findIndex((t) => t.id === tab.id);
+    if (this.activeId && this.activeId !== tab.id) {
+      this.activeTab()?.dispose?.();
+    }
     if (existingIdx >= 0) {
       this.tabs[existingIdx]?.dispose?.();
       this.tabs[existingIdx] = tab;
@@ -290,6 +293,7 @@ export class DocPane {
         "sag-doc-tab-title",
         () => {
           if (this.activeId !== tab.id) {
+            this.activeTab()?.dispose?.();
             this.activeId = tab.id;
             this.renderHeaderAndBody();
             this.onStateChange?.(this.isOpen(), this.activeId);

@@ -1147,6 +1147,14 @@ func setProviderInstanceModel(prov *config.ProvidersSettings, providerID, model 
 	return nil
 }
 
+// TurnActive reports whether a turn (or session switch holding the turn guard)
+// is currently executing on r. Slash handlers such as /proceed consult this
+// before mutating session mode so an active plan turn cannot be escalated to
+// agent mode mid-flight.
+func (r *Runner) TurnActive() bool {
+	return r.turnActive.Load()
+}
+
 // RunTurn handles one user message and streams assistant output events.
 func (r *Runner) RunTurn(ctx context.Context, userInput string) (<-chan ui.StreamEvent, error) {
 	return r.RunTurnParts(ctx, ui.Prompt{Text: userInput})
