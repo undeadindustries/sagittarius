@@ -196,6 +196,12 @@ func discoverProjectMemoryPathsWithHost(startDir string, host tools.Host) ([]str
 	current := startDir
 
 	for {
+		isHome := stopHome != "" && (filepath.Clean(current) == filepath.Clean(stopHome) || (!isRemote && samePath(current, stopHome)))
+		if isHome && current != startDir {
+			// Home directory's ~/AGENTS.md is only loaded when the workspace
+			// itself is ~, never inherited into nested project subdirectories.
+			break
+		}
 		if path := agentsFileInDirWithHost(host, current); path != "" {
 			if _, ok := seen[path]; !ok {
 				seen[path] = struct{}{}
@@ -203,7 +209,7 @@ func discoverProjectMemoryPathsWithHost(startDir string, host tools.Host) ([]str
 			}
 		}
 
-		if stopHome != "" && (filepath.Clean(current) == filepath.Clean(stopHome) || (!isRemote && samePath(current, stopHome))) {
+		if isHome {
 			break
 		}
 

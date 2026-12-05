@@ -741,9 +741,9 @@ func TestDiscoverSystemInstruction_MemoryLastAndFramed(t *testing.T) {
 	}
 }
 
-// TestDiscoverProjectMemoryPaths_StopsAtHome pins the boundary fix: the
-// upward walk previously compared against ~/.sagittarius, which is never an
-// ancestor of a project, so it ran to filesystem root.
+// TestDiscoverProjectMemoryPaths_StopsAtHome pins the home-directory boundary:
+// nested projects under ~ must not inherit ~/AGENTS.md (or anything above ~),
+// while a workspace opened directly in ~ still loads ~/AGENTS.md.
 func TestDiscoverProjectMemoryPaths_StopsAtHome(t *testing.T) {
 	root := t.TempDir()
 	above := filepath.Join(root, "above")
@@ -763,26 +763,28 @@ func TestDiscoverProjectMemoryPaths_StopsAtHome(t *testing.T) {
 	write(home, "AT HOME")
 	write(workDir, "IN PROJECT")
 
+	// 1. Nested project under ~ must NOT inherit ~/AGENTS.md or anything above ~.
 	paths, err := discoverProjectMemoryPaths(workDir)
 	if err != nil {
-		t.Fatalf("discoverProjectMemoryPaths: %v", err)
+		t.Fatalf("discoverProjectMemoryPaths(workDir): %v", err)
 	}
-	want := []string{
-		filepath.Join(home, config.AgentsFileName),
+	wantNested := []string{
 		filepath.Join(workDir, config.AgentsFileName),
 	}
-	if len(paths) != len(want) {
-		t.Fatalf("paths = %#v, want %#v", paths, want)
+	if len(paths) != len(wantNested) || paths[0] != wantNested[0] {
+		t.Fatalf("nested paths = %#v, want %#v", paths, wantNested)
 	}
-	for i := range paths {
-		if paths[i] != want[i] {
-			t.Fatalf("paths[%d] = %q, want %q", i, paths[i], want[i])
-		}
+
+	// 2. Workspace opened directly in ~ SHOULD load ~/AGENTS.md, and still stop before above.
+	homePaths, err := discoverProjectMemoryPaths(home)
+	if err != nil {
+		t.Fatalf("discoverProjectMemoryPaths(home): %v", err)
 	}
-	for _, p := range paths {
-		if p == filepath.Join(above, config.AgentsFileName) {
-			t.Fatalf("walk escaped above the home directory: %#v", paths)
-		}
+	wantHome := []string{
+		filepath.Join(home, config.AgentsFileName),
+	}
+	if len(homePaths) != len(wantHome) || homePaths[0] != wantHome[0] {
+		t.Fatalf("home paths = %#v, want %#v", homePaths, wantHome)
 	}
 }
 
