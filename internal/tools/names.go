@@ -24,6 +24,10 @@ const (
 	// internal/agent, not NewBuiltinRegistry, but its name must be known here so
 	// the scheduler's read-only gate can special-case it).
 	AskUserToolName = "ask_user"
+	// PresentPlanToolName is the plan-mode handoff tool (registered by
+	// internal/agent, not NewBuiltinRegistry, so its name lives here for the
+	// scheduler's interaction-mode gate).
+	PresentPlanToolName = "present_plan"
 )
 
 const (
@@ -87,6 +91,10 @@ const (
 	ProjectChecksParamFix   = "fix"
 
 	ScriptParamScript = "script"
+
+	PresentPlanParamPath    = "path"
+	PresentPlanParamTitle   = "title"
+	PresentPlanParamSummary = "summary"
 )
 
 // legacyAliases maps alternate tool names to canonical wire names.

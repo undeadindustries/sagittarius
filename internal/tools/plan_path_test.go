@@ -1,0 +1,130 @@
+package tools
+
+import (
+	"os"
+	"path/filepath"
+	"runtime"
+	"testing"
+
+	"github.com/undeadindustries/sagittarius/internal/modes"
+)
+
+func TestWorkspaceResolvePlanPath(t *testing.T) {
+	t.Parallel()
+
+	root := t.TempDir()
+	plansDir := filepath.Join(root, PlansDirRelative)
+	if err := os.MkdirAll(plansDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	outside := t.TempDir()
+	outsideFile := filepath.Join(outside, "secret.md")
+	if err := os.WriteFile(outsideFile, []byte("secret"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	planFile := filepath.Join(plansDir, "alpha.md")
+	if err := os.WriteFile(planFile, []byte("# Alpha"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	ws, err := NewWorkspace(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	tests := []struct {
+		name    string
+		in      string
+		wantRel string
+		wantErr bool
+	}{
+		{name: "workspace relative", in: "docs/plans/alpha.md", wantRel: "docs/plans/alpha.md"},
+		{name: "bare filename", in: "alpha.md", wantRel: "docs/plans/alpha.md"},
+		{name: "absolute inside plans", in: planFile, wantRel: "docs/plans/alpha.md"},
+		{name: "new file under plans", in: "docs/plans/sub/new.md", wantRel: "docs/plans/sub/new.md"},
+		{name: "plans dir itself rejected", in: "docs/plans", wantErr: true},
+		{name: "empty rejected", in: "  ", wantErr: true},
+		{name: "traversal rejected", in: "../outside.md", wantErr: true},
+		{name: "traversal from plans rejected", in: "docs/plans/../../etc/passwd", wantErr: true},
+		{name: "other repo dir rejected", in: "src/main.go", wantErr: true},
+		{name: "absolute outside rejected", in: outsideFile, wantErr: true},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			_, rel, resolveErr := ws.ResolvePlanPath(tc.in)
+			if tc.wantErr {
+				if resolveErr == nil {
+					t.Fatalf("ResolvePlanPath(%q) succeeded with rel=%q, want error", tc.in, rel)
+				}
+				return
+			}
+			if resolveErr != nil {
+				t.Fatalf("ResolvePlanPath(%q): %v", tc.in, resolveErr)
+			}
+			if rel != tc.wantRel {
+				t.Errorf("rel = %q, want %q", rel, tc.wantRel)
+			}
+		})
+	}
+
+	if runtime.GOOS != "windows" {
+		t.Run("symlink escape rejected", func(t *testing.T) {
+			link := filepath.Join(plansDir, "escape.md")
+			if err := os.Symlink(outsideFile, link); err != nil {
+				t.Skipf("symlink unavailable: %v", err)
+			}
+			if _, rel, err := ws.ResolvePlanPath("docs/plans/escape.md"); err == nil {
+				t.Fatalf("expected symlink escape error, got rel=%q", rel)
+			}
+			if _, rel, err := ws.ResolvePlanPath("escape.md"); err == nil {
+				t.Fatalf("expected bare symlink escape error, got rel=%q", rel)
+			}
+		})
+	}
+}
+
+func TestInteractionModePresentPlanGate(t *testing.T) {
+	t.Parallel()
+
+	root := t.TempDir()
+	ws, err := NewWorkspace(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if !ToolVisibleInMode(modes.ModePlan, PresentPlanToolName) {
+		t.Error("present_plan should be visible in plan mode")
+	}
+	for _, m := range []modes.Mode{modes.ModeAgent, modes.ModeAsk, modes.ModeDebug} {
+		if ToolVisibleInMode(m, PresentPlanToolName) {
+			t.Errorf("present_plan should NOT be visible in %s mode", m)
+		}
+		allowed, reason := InteractionModeAllow(m, PresentPlanToolName, map[string]any{
+			PresentPlanParamPath: "docs/plans/a.md",
+		}, ws)
+		if allowed || reason == "" {
+			t.Errorf("%s mode should deny present_plan, got allowed=%v reason=%q", m, allowed, reason)
+		}
+	}
+
+	if allowed, reason := InteractionModeAllow(modes.ModePlan, PresentPlanToolName, map[string]any{
+		PresentPlanParamPath: "docs/plans/a.md",
+	}, ws); !allowed {
+		t.Errorf("plan mode should allow present_plan inside docs/plans, got reason=%q", reason)
+	}
+
+	if allowed, _ := InteractionModeAllow(modes.ModePlan, PresentPlanToolName, map[string]any{
+		PresentPlanParamPath: "src/main.go",
+	}, ws); allowed {
+		t.Error("plan mode should reject present_plan targeting outside docs/plans")
+	}
+
+	// Ensure write_file cannot write to workspace root using a bare filename.
+	if allowed, _ := InteractionModeAllow(modes.ModePlan, WriteFileToolName, map[string]any{
+		ParamFilePath:         "main.go",
+		WriteFileParamContent: "bad",
+	}, ws); allowed {
+		t.Error("plan mode must reject bare root-level filename in write_file")
+	}
+}

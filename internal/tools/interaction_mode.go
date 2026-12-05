@@ -95,13 +95,20 @@ func InteractionModeAllowTool(
 	args map[string]any,
 	ws *Workspace,
 ) (allowed bool, reason string) {
+	canonical := canonicalToolName(toolName)
+	if canonical == PresentPlanToolName {
+		if mode != modes.ModePlan {
+			return false, "present_plan is only available in plan mode"
+		}
+		return planModeAllow(canonical, args, ws, tool)
+	}
 	switch mode {
 	case modes.ModeAgent, modes.ModeDebug:
 		return true, ""
 	case modes.ModeAsk:
-		return askModeAllow(canonicalToolName(toolName), args, tool)
+		return askModeAllow(canonical, args, tool)
 	case modes.ModePlan:
-		return planModeAllow(canonicalToolName(toolName), args, ws, tool)
+		return planModeAllow(canonical, args, ws, tool)
 	default:
 		return true, ""
 	}
@@ -254,6 +261,18 @@ func planModeAllow(name string, args map[string]any, ws *Workspace, tool Tool) (
 			return false, err.Error()
 		}
 		if err := validatePlanWritePath(path, ws); err != nil {
+			return false, err.Error()
+		}
+		return true, ""
+	case PresentPlanToolName:
+		if args == nil {
+			return true, ""
+		}
+		path, err := stringArg(args, PresentPlanParamPath)
+		if err != nil {
+			return false, err.Error()
+		}
+		if err := validatePlanPresentPath(path, ws); err != nil {
 			return false, err.Error()
 		}
 		return true, ""

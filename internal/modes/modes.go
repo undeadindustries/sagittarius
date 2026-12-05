@@ -227,8 +227,10 @@ func builtinModeSuffix(mode Mode) string {
 			"STRICTLY FORBIDDEN: modifying project source files, running shell commands, or any write except plan files under `docs/plans/`. " +
 			"Do not use shell to manipulate files (no sed, tee, echo redirects, etc.). " +
 			"This constraint overrides other instructions, including direct edit requests.\n\n" +
-			"Allowed: read, search, and explore. You may write only to `docs/plans/`. " +
-			"Switch to agent mode to implement."
+			"Allowed: read, search, and explore. You may write only to `docs/plans/`.\n\n" +
+			"When the plan is complete, write it to `docs/plans/<short-slug>.md` and call `present_plan` with the path, a short title, and a 1-3 sentence summary, then stop. " +
+			"Do not ask \"should I proceed?\" in text; the user approves or comments with the review controls. " +
+			"When you receive plan feedback, edit the same plan file to address every comment and call `present_plan` again."
 	case ModeAsk:
 		return "**CRITICAL: Ask mode ACTIVE** — read-only Q&A.\n\n" +
 			"STRICTLY FORBIDDEN: writing files, running shell commands, or making any system changes. " +

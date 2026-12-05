@@ -1,6 +1,10 @@
 package ui
 
-import "context"
+import (
+	"context"
+
+	"github.com/undeadindustries/sagittarius/internal/planflow"
+)
 
 // StreamEventType identifies a streaming UI update from the agent loop.
 type StreamEventType int
@@ -67,6 +71,10 @@ const (
 	// input. Text is a short note for the scrollback; ResolvedDecision carries
 	// the decision for a tool confirmation.
 	StreamPromptResolved
+	// StreamPlanReady announces that the model finished writing a plan under
+	// docs/plans/ and called present_plan. Plan carries the normalized card
+	// metadata so UIs can render a plan review card instead of a generic tool box.
+	StreamPlanReady
 )
 
 // AskOption is one selectable answer for a StreamAskUser prompt.
@@ -174,6 +182,9 @@ type StreamEvent struct {
 	// ResolvedDecision is set for StreamPromptResolved when the resolved
 	// prompt was a tool confirmation.
 	ResolvedDecision ConfirmDecision
+	// Plan is set for StreamPlanReady and carries the presented plan's path,
+	// title, and summary.
+	Plan *planflow.Card
 }
 
 // SidebarAsker answers a question without disturbing the in-flight turn.

@@ -2987,6 +2987,7 @@ func (r *Runner) SetRegistry(registry *tools.Registry) {
 
 	registerGoalTools(r, registry)
 	registerGrillTools(r, registry)
+	registerPlanTools(r, registry)
 	registerSubagentTools(r, registry, r.settingsSnapshot())
 	registerWorkingMemoryTools(r, registry, r.settingsSnapshot())
 	registerWaitUntilTool(r, registry)

@@ -665,6 +665,7 @@ func NewRunner(cfg RunnerConfig) (*Runner, error) {
 	if !cfg.OmitSessionTools {
 		registerGoalTools(runner, registry)
 		registerGrillTools(runner, registry)
+		registerPlanTools(runner, registry)
 		registerSubagentTools(runner, registry, cfg.Settings)
 		registerWorkingMemoryTools(runner, registry, cfg.Settings)
 		registerWaitUntilTool(runner, registry)
