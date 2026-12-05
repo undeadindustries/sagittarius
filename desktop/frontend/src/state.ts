@@ -1,3 +1,4 @@
+import type { QueuedPrompt } from "./composer.ts";
 import { formatToolDisplay, looksLikeUnifiedDiff } from "./format.ts";
 import type {
   DaemonEvent,
@@ -59,6 +60,15 @@ export interface SessionViewState {
   resolvedNotes: ResolvedInteractionNote[];
   needsResync: boolean;
   nextLocalId: number;
+  /** Prompts typed while a turn ran; they flush as one turn on turn_done. */
+  queued: QueuedPrompt[];
+  /** When the user pressed Stop for the active turn (0 when not cancelling). */
+  cancelRequestedAtMs: number;
+  /**
+   * Turn the user force-stopped. The daemon may still be draining it, so its
+   * late stream events are dropped instead of reviving the busy state.
+   */
+  abandonedTurnId: string;
 }
 
 const MAX_COMPLETED_TURN_IDS = 64;
@@ -117,6 +127,9 @@ export function createSessionState(handle: SessionHandle): SessionViewState {
     resolvedNotes: [],
     needsResync: false,
     nextLocalId: 1,
+    queued: [],
+    cancelRequestedAtMs: 0,
+    abandonedTurnId: "",
   };
 }
 
@@ -130,7 +143,14 @@ export function applySnapshotToSession(
 ): SessionViewState {
   const next = createSessionState(snap.session);
   next.latestSeq = snap.latestSeq;
-  next.activeTurnId = snap.activeTurn ?? "";
+  const snapTurn = snap.activeTurn ?? "";
+  // Keep ignoring a force-stopped turn only while the daemon still runs it;
+  // once the snapshot shows it gone, its turn_done was missed, so forget it.
+  const prevAbandoned = prev?.abandonedTurnId ?? "";
+  next.abandonedTurnId = prevAbandoned && snapTurn === prevAbandoned ? prevAbandoned : "";
+  next.activeTurnId = snapTurn === next.abandonedTurnId ? "" : snapTurn;
+  next.cancelRequestedAtMs = next.activeTurnId ? (prev?.cancelRequestedAtMs ?? 0) : 0;
+  next.queued = prev ? [...prev.queued] : [];
   next.completedTurnIds = new Set<string>(prev?.completedTurnIds ?? []);
   next.showThinkingOverride = prev?.showThinkingOverride ?? null;
   next.turnStartedAtMs = next.activeTurnId ? Date.now() : 0;
@@ -168,6 +188,36 @@ export function activateTurn(
   state.turnStartedAtMs = nowMs;
   state.lastTextDeltaAtMs = 0;
   state.stepThinking = "";
+  state.cancelRequestedAtMs = 0;
+}
+
+/**
+ * Stops waiting for the active turn without the daemon's confirmation (the
+ * GUI counterpart of the TUI's second Esc). Running tool cards settle, and
+ * the turn's late events are ignored until its turn_done arrives. Returns
+ * false when no turn is active.
+ */
+export function abandonTurn(state: SessionViewState): boolean {
+  if (!state.activeTurnId) return false;
+  state.abandonedTurnId = state.activeTurnId;
+  recordCompletedTurn(state, state.activeTurnId);
+  state.activeTurnId = "";
+  state.turnStartedAtMs = 0;
+  state.lastTextDeltaAtMs = 0;
+  state.stepThinking = "";
+  state.cancelRequestedAtMs = 0;
+  state.pendingInteractions = [];
+  for (const item of state.items) {
+    if (item.kind === "tool" && item.tool.state === "running") {
+      item.tool.state = "error";
+    }
+  }
+  state.items.push({
+    kind: "info",
+    id: `abandon-${state.nextLocalId++}`,
+    text: "Stopped waiting for the turn.",
+  });
+  return true;
 }
 
 export function appendOptimisticUserItem(
@@ -268,6 +318,14 @@ export function applyDaemonEvent(
       return effects;
     }
     state.latestSeq = ev.seq;
+  }
+
+  if (
+    ev.turnId &&
+    ev.turnId === state.abandonedTurnId &&
+    isTurnStreamEvent(ev.type)
+  ) {
+    return effects;
   }
 
   const turnId = ev.turnId ?? state.activeTurnId;
@@ -494,6 +552,12 @@ export function applyDaemonEvent(
       if (doneId) {
         recordCompletedTurn(state, doneId);
       }
+      if (ev.turnId && ev.turnId === state.abandonedTurnId) {
+        // The force-stopped turn finally drained; nothing else to settle.
+        state.abandonedTurnId = "";
+        break;
+      }
+      state.cancelRequestedAtMs = 0;
       if (!ev.turnId || ev.turnId === state.activeTurnId) {
         state.activeTurnId = "";
         state.turnStartedAtMs = 0;

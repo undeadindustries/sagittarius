@@ -1009,3 +1009,62 @@ dialog.sag-dialog::backdrop {
   border: 1px solid rgba(77, 171, 247, 0.3);
   color: #79c0ff;
 }
+
+/* Composer queue pill: prompts typed while a turn runs (TUI parity). */
+.sag-queued {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  min-width: 0;
+  padding: 0.25rem 0.5rem;
+  margin-bottom: 0.4rem;
+  border: 1px dashed var(--sag-border);
+  border-radius: 0.5rem;
+  background: var(--sag-bg-main);
+}
+.sag-queued[hidden] {
+  display: none;
+}
+
+/* Clickable chips (Diff, Undo) share the posture badge look. */
+.sag-chip-btn {
+  cursor: pointer;
+  font-size: inherit;
+  line-height: inherit;
+}
+.sag-chip-btn:hover,
+.sag-chip-btn:focus-visible {
+  color: var(--bs-body-color);
+  border-color: var(--bs-secondary-color);
+}
+
+/* Copy button on assistant messages: hidden until hover or keyboard focus. */
+.sag-msg-assistant {
+  position: relative;
+}
+.sag-msg-copy {
+  position: absolute;
+  top: 0.35rem;
+  right: 0.5rem;
+  padding: 0 0.35rem;
+  font-size: 0.75rem;
+  color: var(--bs-secondary-color);
+  text-decoration: none;
+  opacity: 0;
+  transition: opacity 120ms ease-in-out;
+}
+.sag-msg-assistant:hover > .sag-msg-copy,
+.sag-msg-copy:focus-visible {
+  opacity: 1;
+}
+
+/* Confirm dialog (WKWebView ignores window.confirm). */
+dialog.sag-dialog.sag-confirm-dialog {
+  width: min(26rem, 92vw);
+}
+
+/* Auto-growing composer: JS sets the height; no manual resize handle. */
+#composer-input {
+  resize: none;
+  overflow-y: auto;
+}

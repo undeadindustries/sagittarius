@@ -1,5 +1,17 @@
 import { btn, clearNode, el, formatError } from "./dom.ts";
 import {
+  combineQueued,
+  composerHeightPx,
+  escapeAtSymbols,
+  forceStopAvailable,
+  formatDeadline,
+  FORCE_STOP_DELAY_MS,
+  hasFileEdits,
+  queuedPreview,
+  type QueuedPrompt,
+} from "./composer.ts";
+import { confirmAction } from "./confirm.ts";
+import {
   brailleSpinnerFrame,
   configuredModelEffort,
   describeSystemPrompt,
@@ -33,6 +45,7 @@ import {
 } from "./shortcuts.ts";
 import { TranscriptReconciler, type TranscriptEntry } from "./transcript.ts";
 import {
+  abandonTurn,
   activateTurn,
   appendOptimisticUserItem,
   applyDaemonEvent,
@@ -85,6 +98,13 @@ export interface WorkspaceCallbacks {
 
 const MAX_IMAGE_BYTES = 5 * 1024 * 1024;
 const PTY_WAITING_TEXT = "(waiting for terminal output...)";
+/** settings.json key for the TUI-shared paste @ escaping preference. */
+const ESCAPE_AT_ON_PASTE_KEY = "ui.escapeAtOnPaste";
+
+/** Stop button labels across the cancel → force-stop progression. */
+const CANCEL_LABEL_STOP = "Stop";
+const CANCEL_LABEL_STOPPING = "Stopping…";
+const CANCEL_LABEL_FORCE = "Force Stop";
 
 /** A shell tool still running owns a live PTY screen patched in place. */
 function isLiveShell(t: { isShell: boolean; state: string }): boolean {
@@ -131,6 +151,8 @@ export class WorkspaceController {
   /** Tool call IDs whose PTY input forwards every key instead of lines. */
   private readonly ptyRawMode = new Set<string>();
   private announcedTitles = new Map<string, string>();
+  /** Mirrors ui.escapeAtOnPaste so GUI paste matches the TUI. */
+  private escapeAtOnPaste = false;
 
   private renderQueued = false;
   private transcript!: TranscriptReconciler<HTMLElement>;
@@ -151,6 +173,7 @@ export class WorkspaceController {
   private interactionsEl!: HTMLElement;
   private postureStripEl!: HTMLElement;
   private attachmentsEl!: HTMLElement;
+  private queuedEl!: HTMLElement;
   private completionsEl!: HTMLElement;
   private composerInput!: HTMLTextAreaElement;
   private sendBtn!: HTMLButtonElement;
@@ -295,6 +318,7 @@ export class WorkspaceController {
       this.sshAliases = boot.sshAliases ?? [];
       this.renderSidebar();
 
+      void this.refreshUIPrefs();
       // Request notification authorization non-blockingly so unfocused approvals alert.
       void rpc.requestNotificationPermission().catch(() => undefined);
 
@@ -459,6 +483,9 @@ export class WorkspaceController {
       cur.pendingOpLabel = "";
       cur.pendingOpStartedAtMs = 0;
       this.scheduleRender();
+      // An op that started no turn would otherwise strand prompts queued
+      // while it ran; turn-starting ops drain on their turn_done instead.
+      if (!cur.activeTurnId) void this.drainQueue(cur);
     }
   }
 
@@ -539,10 +566,47 @@ export class WorkspaceController {
   public async cancelActiveTurn(): Promise<void> {
     const cur = this.getActiveSession();
     if (!cur || !cur.activeTurnId) return;
+    if (cur.cancelRequestedAtMs > 0) {
+      // Second Stop/Esc while the cancel drains: stop waiting (TUI double Esc).
+      this.forceStopTurn(cur);
+      return;
+    }
+    cur.cancelRequestedAtMs = Date.now();
+    this.scheduleRender();
+    // Re-render once the Force Stop threshold passes so the button relabels.
+    window.setTimeout(() => this.scheduleRender(), FORCE_STOP_DELAY_MS + 50);
     try {
       await rpc.cancel(cur.handle.sessionId, cur.activeTurnId);
     } catch (err) {
+      cur.cancelRequestedAtMs = 0;
+      this.scheduleRender();
       this.showToast(`Cancel failed: ${formatError(err)}`, true);
+    }
+  }
+
+  /**
+   * Gives up on a turn whose cancel has not drained. Queued prompts go back
+   * into the composer rather than being discarded, so nothing the user typed
+   * is lost; they decide whether to resend.
+   */
+  private forceStopTurn(cur: SessionViewState): void {
+    if (!abandonTurn(cur)) return;
+    const queued = combineQueued(cur.queued);
+    cur.queued = [];
+    if (queued && cur.handle.sessionId === this.activeSessionId) {
+      this.restoreToComposer(queued.text, queued.images);
+    }
+    this.scheduleRender();
+  }
+
+  /** Loads the ui.* preferences the composer honors (paste @ escaping). */
+  private async refreshUIPrefs(): Promise<void> {
+    try {
+      const res = await rpc.settingsGet("global", this.getActiveRoot());
+      const row = res.rows.find((r) => r.key === ESCAPE_AT_ON_PASTE_KEY);
+      this.escapeAtOnPaste = (row?.mergedValue ?? row?.value ?? "") === "true";
+    } catch {
+      // Non-fatal: keep the previous preference (default off, like the TUI).
     }
   }
 
@@ -680,6 +744,7 @@ export class WorkspaceController {
 
   private handleDaemonEvent(ev: DaemonEvent): void {
     if (ev.type === "settings_changed") {
+      void this.refreshUIPrefs();
       // Capture the session now: the user may switch sessions before the
       // snapshot resolves, and its handle must not land on the new one.
       const sid = this.activeSessionId;
@@ -735,6 +800,7 @@ export class WorkspaceController {
       void this.refreshLists();
     } else if (ev.type === "turn_done") {
       void this.refreshLists();
+      void this.drainQueue(state);
     }
 
     const titleNotice = (state.handle.status.titleNotice ?? "").trim();
@@ -986,6 +1052,12 @@ export class WorkspaceController {
     });
     this.attachmentsEl.hidden = true;
 
+    this.queuedEl = el("div", {
+      className: "sag-queued",
+      attrs: { role: "status", "aria-live": "polite" },
+    });
+    this.queuedEl.hidden = true;
+
     const composerLabel = el("label", {
       className: "visually-hidden",
       text: "Prompt or slash command",
@@ -1001,6 +1073,7 @@ export class WorkspaceController {
       },
     });
     this.composerInput.addEventListener("input", () => {
+      this.syncComposerHeight();
       this.onComposerInput();
     });
     this.composerInput.addEventListener("keydown", (ev) => {
@@ -1019,7 +1092,7 @@ export class WorkspaceController {
       { title: "Attach PNG, JPEG, WebP, or GIF image (max 5 MiB)" },
     );
     this.cancelBtn = btn(
-      "Stop",
+      CANCEL_LABEL_STOP,
       "btn btn-sm btn-outline-danger",
       () => {
         void this.cancelActiveTurn();
@@ -1040,6 +1113,7 @@ export class WorkspaceController {
       this.completionsEl,
       this.postureStripEl,
       this.attachmentsEl,
+      this.queuedEl,
       composerLabel,
       el("div", { className: "d-flex gap-2 align-items-end" }, [
         this.composerInput,
@@ -1168,6 +1242,10 @@ export class WorkspaceController {
         node.style.color = color;
       }
     }
+    for (const node of document.querySelectorAll<HTMLElement>(".sag-deadline")) {
+      node.textContent = formatDeadline(node.dataset["deadline"], nowMs);
+    }
+    this.renderCancelButton(this.getActiveSession());
 
     const cur = this.getActiveSession();
     if (!cur || (!cur.activeTurnId && !cur.pendingOpLabel)) {
@@ -1873,7 +1951,21 @@ export class WorkspaceController {
           renderMarkdownInto(mdBody, item.text, (code) => {
             void rpc.copyText(code);
           });
-          children.push(mdBody);
+          const text = item.text;
+          children.push(
+            btn(
+              "Copy",
+              "btn btn-sm btn-link sag-msg-copy",
+              () => {
+                void rpc
+                  .copyText(text)
+                  .then(() => this.showToast("Copied to clipboard."))
+                  .catch((e) => this.showToast(formatError(e), true));
+              },
+              { title: "Copy this response as Markdown", "aria-label": "Copy response" },
+            ),
+            mdBody,
+          );
         }
         return el("article", { className: "sag-msg-assistant" }, children);
       }
@@ -2102,16 +2194,34 @@ export class WorkspaceController {
       });
 
       return el("section", { className: "sag-interaction-card" }, [
-        el("h3", {
-          className: "h6 fw-semibold text-warning mb-1",
-          text: "Question from Sagittarius",
-        }),
+        el("div", { className: "d-flex justify-content-between align-items-center mb-1" }, [
+          el("h3", {
+            className: "h6 fw-semibold text-warning mb-0",
+            text: "Question from Sagittarius",
+          }),
+          deadlineSpan(p.deadline),
+        ]),
         el("p", { className: "mb-2", text: p.question || p.text || "" }),
         optionsWrap,
         el("div", { className: "d-flex gap-2 mt-2" }, [
           customLabel,
           customInput,
           btn("Reply", "btn btn-sm btn-outline-info", sendCustom),
+          btn(
+            "Skip",
+            "btn btn-sm btn-outline-secondary",
+            () => {
+              // index -1 with empty text is the daemon's skip/timeout answer.
+              void rpc
+                .respondInteraction({
+                  sessionId,
+                  interactionId: p.interactionId,
+                  answer: { index: -1, text: "" },
+                })
+                .catch((e) => this.showToast(formatError(e), true));
+            },
+            { title: "Skip this question and let the agent continue" },
+          ),
         ]),
       ]);
     }
@@ -2135,10 +2245,7 @@ export class WorkspaceController {
           className: "h6 fw-semibold text-warning mb-0",
           text: `Approval Required: ${confirmLabel}`,
         }),
-        el("span", {
-          className: "text-secondary small font-monospace",
-          text: p.deadline ? `Expires ${new Date(p.deadline).toLocaleTimeString()}` : "",
-        }),
+        deadlineSpan(p.deadline),
       ]),
     ];
     if (p.text) {
@@ -2164,17 +2271,113 @@ export class WorkspaceController {
     return el("section", { className: "sag-interaction-card" }, children);
   }
 
+  /**
+   * Relabels Stop through its cancel progression: Stop → Stopping… (disabled
+   * while the daemon drains the cancel) → Force Stop once FORCE_STOP_DELAY_MS
+   * passes, which abandons the turn client-side like the TUI's second Esc.
+   */
+  private renderCancelButton(cur: SessionViewState | undefined): void {
+    const requested = cur?.cancelRequestedAtMs ?? 0;
+    if (requested === 0) {
+      this.cancelBtn.textContent = CANCEL_LABEL_STOP;
+      this.cancelBtn.disabled = false;
+      this.cancelBtn.title = "Cancel active turn (Esc)";
+      return;
+    }
+    if (forceStopAvailable(requested, Date.now())) {
+      this.cancelBtn.textContent = CANCEL_LABEL_FORCE;
+      this.cancelBtn.disabled = false;
+      this.cancelBtn.title = "Stop waiting for this turn (Esc again)";
+      return;
+    }
+    this.cancelBtn.textContent = CANCEL_LABEL_STOPPING;
+    this.cancelBtn.disabled = true;
+    this.cancelBtn.title = "Waiting for the turn to stop";
+  }
+
+  /** Shows prompts queued behind the active turn, with Edit and Cancel. */
+  private renderQueuedPill(cur: SessionViewState | undefined): void {
+    clearNode(this.queuedEl);
+    if (!cur || cur.queued.length === 0) {
+      this.queuedEl.hidden = true;
+      return;
+    }
+    this.queuedEl.hidden = false;
+    this.queuedEl.append(
+      el("span", {
+        className: "badge text-bg-secondary",
+        text: `Queued (${cur.queued.length})`,
+      }),
+      el("span", {
+        className: "small text-secondary text-truncate flex-grow-1",
+        text: queuedPreview(cur.queued),
+      }),
+      btn(
+        "Edit",
+        "btn btn-sm btn-link text-decoration-none p-0",
+        () => this.editQueued(cur),
+        { title: "Move queued prompts back into the composer (Up)" },
+      ),
+      btn(
+        "Cancel",
+        "btn btn-sm btn-link text-danger text-decoration-none p-0",
+        () => {
+          cur.queued = [];
+          this.renderComposerControls();
+        },
+        { title: "Discard queued prompts" },
+      ),
+    );
+  }
+
+  /** /undo is destructive, so the chip asks first; the slash command does not. */
+  private async confirmUndo(): Promise<void> {
+    const ok = await confirmAction({
+      title: "Undo last file change?",
+      body: "This reverts the most recent file edit made in this session.",
+      confirmLabel: "Undo",
+      danger: true,
+    });
+    if (ok) await this.invokeSlashOp("undo");
+  }
+
   private renderComposerControls(): void {
     const cur = this.getActiveSession();
     const busy = Boolean(cur?.activeTurnId);
     this.cancelBtn.hidden = !busy;
     this.sendBtn.disabled = !cur;
+    this.sendBtn.textContent = busy || cur?.pendingOpLabel ? "Queue" : "Send";
+    this.sendBtn.title = busy
+      ? "Queue this prompt; it runs when the current turn finishes"
+      : "Send (Enter)";
+    this.renderCancelButton(cur);
+    this.renderQueuedPill(cur);
 
     clearNode(this.postureStripEl);
     if (!cur) {
       this.postureStripEl.hidden = true;
     } else {
       const postureBadges: HTMLElement[] = [];
+      if (!busy && hasFileEdits(cur.items)) {
+        postureBadges.push(
+          btn(
+            "Diff",
+            "btn btn-sm sag-posture-badge sag-chip-btn",
+            () => {
+              void this.invokeSlashOp("diff");
+            },
+            { title: "Show file changes made in this session (/diff)" },
+          ),
+          btn(
+            "Undo",
+            "btn btn-sm sag-posture-badge sag-chip-btn text-warning",
+            () => {
+              void this.confirmUndo();
+            },
+            { title: "Revert the most recent file edit (/undo)" },
+          ),
+        );
+      }
       const hostBadge = formatHostStateBadge(
         cur.handle.hostId ?? cur.handle.status.hostId,
         cur.handle.status.hostState,
@@ -3018,6 +3221,7 @@ export class WorkspaceController {
     const newPos = (prefix + insert).length;
     this.composerInput.setSelectionRange(newPos, newPos);
     this.composerInput.focus();
+    this.syncComposerHeight();
     this.hideCompletions();
   }
 
@@ -3064,11 +3268,18 @@ export class WorkspaceController {
         start === end &&
         !val.slice(0, start).includes("\n")
       ) {
+        const cur = this.getActiveSession();
+        if (val === "" && cur && cur.queued.length > 0) {
+          ev.preventDefault();
+          this.editQueued(cur);
+          return;
+        }
         const prev = this.inputHistory.up(val);
         if (prev !== null) {
           ev.preventDefault();
           this.composerInput.value = prev;
           this.composerInput.setSelectionRange(prev.length, prev.length);
+          this.syncComposerHeight();
           return;
         }
       }
@@ -3082,6 +3293,7 @@ export class WorkspaceController {
           ev.preventDefault();
           this.composerInput.value = next;
           this.composerInput.setSelectionRange(next.length, next.length);
+          this.syncComposerHeight();
           return;
         }
       }
@@ -3119,6 +3331,21 @@ export class WorkspaceController {
     if (imageFiles.length > 0) {
       ev.preventDefault();
       void this.attachBrowserFiles(imageFiles);
+      return;
+    }
+    // ui.escapeAtOnPaste: pasted logs and emails often contain "@" that would
+    // otherwise expand as @file mentions (TUI pastebuffer.go parity).
+    const text = ev.clipboardData?.getData("text/plain") ?? "";
+    if (this.escapeAtOnPaste && text.includes("@")) {
+      ev.preventDefault();
+      const ta = this.composerInput;
+      ta.setRangeText(
+        escapeAtSymbols(text),
+        ta.selectionStart ?? ta.value.length,
+        ta.selectionEnd ?? ta.value.length,
+        "end",
+      );
+      ta.dispatchEvent(new Event("input"));
     }
   }
 
@@ -3165,6 +3392,7 @@ export class WorkspaceController {
     // Slash commands without attached images route through ops/invoke!
     if (trimmed.startsWith("/") && this.attachedImages.length === 0) {
       this.composerInput.value = "";
+      this.syncComposerHeight();
       const withoutSlash = trimmed.slice(1).trim();
       if (!withoutSlash) return;
 
@@ -3173,25 +3401,44 @@ export class WorkspaceController {
       return;
     }
 
+    const imgs = [...this.attachedImages];
+    this.composerInput.value = "";
+    this.attachedImages = [];
+    this.syncComposerHeight();
+
+    // Busy session: queue like the TUI does. Queued prompts are joined into
+    // one follow-up turn when the current turn finishes (drainQueue).
     if (cur.activeTurnId || cur.pendingOpLabel) {
-      this.showToast("A turn is already in progress. Cancel or wait for it to finish.", true);
+      cur.queued.push({ text: trimmed, images: imgs });
+      this.renderComposerControls();
       return;
     }
 
-    const blocks: ContentBlock[] = [];
-    if (trimmed) {
-      blocks.push({ type: "text", text: trimmed });
-    }
-    const imgs = [...this.attachedImages];
-    blocks.push(...imgs);
+    await this.sendPrompt(cur, { text: trimmed, images: imgs }, raw);
+  }
 
-    this.composerInput.value = "";
-    this.attachedImages = [];
+  /**
+   * Starts a turn with an optimistic user bubble. rawComposer is the
+   * untrimmed composer text to restore on failure; queued sends pass null so
+   * a failed drain goes back to the front of the queue instead of clobbering
+   * whatever the user is typing now.
+   */
+  private async sendPrompt(
+    cur: SessionViewState,
+    prompt: QueuedPrompt,
+    rawComposer: string | null,
+  ): Promise<void> {
+    const blocks: ContentBlock[] = [];
+    if (prompt.text) {
+      blocks.push({ type: "text", text: prompt.text });
+    }
+    blocks.push(...prompt.images);
+
     const startedAtMs = Date.now();
     const userItemId = appendOptimisticUserItem(
       cur,
-      trimmed || "(image)",
-      imgs.length,
+      prompt.text || "(image)",
+      prompt.images.length,
     );
     cur.pendingOpLabel = cur.handle.status.warmingUp
       ? "Connecting MCP servers…"
@@ -3209,11 +3456,71 @@ export class WorkspaceController {
       cur.pendingOpLabel = "";
       cur.pendingOpStartedAtMs = 0;
       removeTranscriptItem(cur, userItemId);
-      this.composerInput.value = raw;
-      this.attachedImages = imgs;
+      if (rawComposer !== null && cur.handle.sessionId === this.activeSessionId) {
+        this.restoreToComposer(rawComposer, prompt.images);
+      } else {
+        cur.queued.unshift(prompt);
+      }
       this.scheduleRender();
       this.showToast(`Prompt failed: ${formatError(err)}`, true);
     }
+  }
+
+  /**
+   * Sends everything queued on a session as one turn once it is idle. Called
+   * after turn_done and after local slash ops finish, mirroring the TUI's
+   * flushQueue on StreamDone.
+   */
+  private async drainQueue(cur: SessionViewState): Promise<void> {
+    if (cur.queued.length === 0) return;
+    if (cur.activeTurnId || cur.pendingOpLabel) return;
+    const combined = combineQueued(cur.queued);
+    cur.queued = [];
+    if (!combined) return;
+    await this.sendPrompt(cur, combined, null);
+  }
+
+  /**
+   * Puts text and images back into the composer without losing what the
+   * user already typed: existing text is kept and the restored text is
+   * appended after a blank line.
+   */
+  private restoreToComposer(text: string, images: ContentBlock[]): void {
+    const existing = this.composerInput.value;
+    this.composerInput.value =
+      existing.trim() && text ? `${existing}\n\n${text}` : existing.trim() ? existing : text;
+    this.attachedImages.push(...images);
+    const end = this.composerInput.value.length;
+    this.composerInput.focus();
+    this.composerInput.setSelectionRange(end, end);
+    this.syncComposerHeight();
+    this.renderComposerControls();
+  }
+
+  /** Moves the queue into the composer for editing (Edit button, Up key). */
+  private editQueued(cur: SessionViewState): void {
+    const combined = combineQueued(cur.queued);
+    cur.queued = [];
+    if (combined) this.restoreToComposer(combined.text, combined.images);
+    this.renderComposerControls();
+  }
+
+  /**
+   * Grows the composer with its content between COMPOSER_MIN_ROWS and
+   * COMPOSER_MAX_ROWS so long prompts stay readable without a manual resize.
+   */
+  private syncComposerHeight(): void {
+    const ta = this.composerInput;
+    if (!ta) return;
+    ta.style.height = "auto";
+    const cs = getComputedStyle(ta);
+    const lineHeight = Number.parseFloat(cs.lineHeight) || 20;
+    const padding =
+      (Number.parseFloat(cs.paddingTop) || 0) +
+      (Number.parseFloat(cs.paddingBottom) || 0) +
+      (Number.parseFloat(cs.borderTopWidth) || 0) +
+      (Number.parseFloat(cs.borderBottomWidth) || 0);
+    ta.style.height = `${composerHeightPx(ta.scrollHeight, lineHeight, padding)}px`;
   }
 }
 
@@ -3227,5 +3534,18 @@ function readFileAsBase64(file: File): Promise<string> {
     };
     reader.onerror = () => reject(reader.error ?? new Error("file read failed"));
     reader.readAsDataURL(file);
+  });
+}
+
+/**
+ * A live "Expires in Xm Ys" countdown for interaction cards. The spinner tick
+ * (updateLiveSpinners) rewrites every .sag-deadline node from data-deadline,
+ * so the card itself never needs rebuilding as time passes.
+ */
+function deadlineSpan(deadline: string | undefined): HTMLElement {
+  return el("span", {
+    className: "sag-deadline text-secondary small font-monospace",
+    text: formatDeadline(deadline, Date.now()),
+    attrs: { "data-deadline": deadline ?? "" },
   });
 }
