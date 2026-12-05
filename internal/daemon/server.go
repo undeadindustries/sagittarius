@@ -371,11 +371,11 @@ func (s *Server) Close() error {
 // spawnBackground runs fn in a tracked goroutine tied to the Server lifecycle.
 // Synchronizing s.closed and s.bgWg.Add under s.mu guarantees Add never races
 // Close's s.bgWg.Wait.
-func (s *Server) spawnBackground(fn func(context.Context)) {
+func (s *Server) spawnBackground(fn func(context.Context)) bool {
 	s.mu.Lock()
 	if s.closed.Load() {
 		s.mu.Unlock()
-		return
+		return false
 	}
 	s.bgWg.Add(1)
 	ctx := s.bgCtx
@@ -385,6 +385,7 @@ func (s *Server) spawnBackground(fn func(context.Context)) {
 		defer s.bgWg.Done()
 		fn(ctx)
 	}()
+	return true
 }
 
 // PrewarmRegisteredProjects captures login-shell environments in the background
@@ -936,11 +937,13 @@ func (s *Server) handleSessionList(ctx context.Context, raw json.RawMessage) (an
 			}
 		}
 		key := ws.Key()
-		slug, err := storage.ProjectSlug(key)
+		allProjects, err := storage.ListProjects()
 		if err != nil {
 			return nil, err
 		}
-		projects[key] = slug
+		if slug, ok := allProjects[key]; ok {
+			projects[key] = slug
+		}
 		filterKey = key
 		filterHostOnly = ""
 	} else {

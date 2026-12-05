@@ -4,6 +4,7 @@ import (
 	"crypto"
 	"flag"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -161,6 +162,15 @@ func runClientTLSImport(args []string) int {
 			fmt.Fprintln(os.Stderr, "sagittarius tls import:", err)
 			return 1
 		}
+		if err := verifyKeyMatchesCert(keyPEM, certPEM); err != nil {
+			fmt.Fprintln(os.Stderr, "sagittarius tls import:", err)
+			return 1
+		}
+		caCert, err := tlsca.ParseCertificatePEM(caPEM)
+		if err != nil || !caCert.IsCA {
+			fmt.Fprintln(os.Stderr, "sagittarius tls import: bundle CA certificate is invalid")
+			return 1
+		}
 		if err := writeSecretFile0600(dstKey, keyPEM); err != nil {
 			fmt.Fprintln(os.Stderr, "sagittarius tls import: write key:", err)
 			return 1
@@ -215,6 +225,13 @@ func runClientTLSImport(args []string) int {
 func ensureClientTLSDir(dir string) error {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
+	}
+	info, err := os.Lstat(dir)
+	if err != nil {
+		return err
+	}
+	if info.Mode()&fs.ModeSymlink != 0 || !info.IsDir() {
+		return fmt.Errorf("client TLS path %q must be a real directory, not a symlink", dir)
 	}
 	if runtime.GOOS != "windows" {
 		if err := os.Chmod(dir, 0o700); err != nil {

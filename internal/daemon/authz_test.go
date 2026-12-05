@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/undeadindustries/sagittarius/internal/tlsca"
 	"github.com/undeadindustries/sagittarius/pkg/protocol"
@@ -84,20 +85,27 @@ func TestAuthorizeMatrix(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = srv.Close() })
 
-	// Seed a synthetic local managedSession with one confirm and one ask
-	// interaction so we can test interaction/respond authorization deterministically.
+	// Seed synthetic local, yolo, and proxied brain-remote sessions.
 	ms := &managedSession{
 		interactions: map[string]*pendingInteraction{
 			"int-ask":     {payload: protocol.InteractionPayload{Kind: protocol.InteractionAsk}},
 			"int-confirm": {payload: protocol.InteractionPayload{Kind: protocol.InteractionConfirm}},
 		},
 	}
+	yoloMS := &managedSession{
+		testElevatedApproval: true,
+	}
+	remotePS := &proxiedRemoteSession{id: "sess-remote"}
 	srv.mu.Lock()
 	srv.sessions["sess-1"] = ms
+	srv.sessions["sess-yolo"] = yoloMS
+	srv.proxiedSessions["sess-remote"] = remotePS
 	srv.mu.Unlock()
 	t.Cleanup(func() {
 		srv.mu.Lock()
 		delete(srv.sessions, "sess-1")
+		delete(srv.sessions, "sess-yolo")
+		delete(srv.proxiedSessions, "sess-remote")
 		srv.mu.Unlock()
 	})
 
@@ -154,8 +162,55 @@ func TestAuthorizeMatrix(t *testing.T) {
 		{name: "admin denied session/yolo without approve", ctx: tcpCtx(tlsca.CapAdmin), method: protocol.MethodSessionYolo, wantCode: protocol.ErrCodeCapabilityRequired},
 
 		{name: "read denied remote settings/get", ctx: tcpCtx(tlsca.CapRead), method: protocol.MethodSettingsGet, params: protocol.SettingsGetParams{HostID: "devbox"}, wantCode: protocol.ErrCodeCapabilityRequired},
+		{name: "read denied ssh:// URI settings/get", ctx: tcpCtx(tlsca.CapRead), method: protocol.MethodSettingsGet, params: protocol.SettingsGetParams{Root: "ssh://devbox/srv/app"}, wantCode: protocol.ErrCodeCapabilityRequired},
+		{name: "read denied remote session/list", ctx: tcpCtx(tlsca.CapRead), method: protocol.MethodSessionList, params: protocol.SessionListParams{HostID: "devbox"}, wantCode: protocol.ErrCodeCapabilityRequired},
+		{name: "read denied ssh:// URI session/list", ctx: tcpCtx(tlsca.CapRead), method: protocol.MethodSessionList, params: protocol.SessionListParams{Root: "ssh://devbox/srv/app"}, wantCode: protocol.ErrCodeCapabilityRequired},
+		{name: "prompt denied ssh:// URI session/new", ctx: tcpCtx(tlsca.CapPrompt), method: protocol.MethodSessionNew, params: protocol.SessionNewParams{Root: "ssh://devbox/srv/app"}, wantCode: protocol.ErrCodeCapabilityRequired},
+		{name: "prompt denied hostId=local session/new", ctx: tcpCtx(tlsca.CapPrompt), method: protocol.MethodSessionNew, params: protocol.SessionNewParams{HostID: "local", Root: "/tmp"}, wantCode: protocol.ErrCodeCapabilityRequired},
 		{name: "approve allows remote project/open", ctx: tcpCtx(tlsca.CapApprove), method: protocol.MethodProjectOpen, params: protocol.ProjectOpenParams{HostID: "devbox", Root: "/srv/app"}, wantCode: 0},
 		{name: "prompt denied project/create gitInit", ctx: tcpCtx(tlsca.CapPrompt), method: protocol.MethodProjectCreate, params: protocol.ProjectCreateParams{Path: "/tmp/p", GitInit: true}, wantCode: protocol.ErrCodeCapabilityRequired},
+		{name: "prompt denied project/create plain", ctx: tcpCtx(tlsca.CapPrompt), method: protocol.MethodProjectCreate, params: protocol.ProjectCreateParams{Path: "/tmp/p"}, wantCode: protocol.ErrCodeCapabilityRequired},
+		{name: "approve allows project/create", ctx: tcpCtx(tlsca.CapApprove), method: protocol.MethodProjectCreate, params: protocol.ProjectCreateParams{Path: "/tmp/p"}, wantCode: 0},
+
+		// Finding 1: session/prompt !cmd, /run, and admin slash commands require CapAdmin.
+		{name: "prompt allows plain session/prompt", ctx: tcpCtx(tlsca.CapPrompt), method: protocol.MethodSessionPrompt, params: protocol.PromptParams{SessionID: "sess-1", Content: []protocol.ContentBlock{{Type: protocol.ContentText, Text: "hello"}}}, wantCode: 0},
+		{name: "prompt allows safe /diff in session/prompt", ctx: tcpCtx(tlsca.CapPrompt), method: protocol.MethodSessionPrompt, params: protocol.PromptParams{SessionID: "sess-1", Content: []protocol.ContentBlock{{Type: protocol.ContentText, Text: "/diff"}}}, wantCode: 0},
+		{name: "prompt denied bang !id in session/prompt", ctx: tcpCtx(tlsca.CapPrompt), method: protocol.MethodSessionPrompt, params: protocol.PromptParams{SessionID: "sess-1", Content: []protocol.ContentBlock{{Type: protocol.ContentText, Text: "!id"}}}, wantCode: protocol.ErrCodeCapabilityRequired},
+		{name: "approve denied bang !id in session/prompt", ctx: tcpCtx(tlsca.CapApprove), method: protocol.MethodSessionPrompt, params: protocol.PromptParams{SessionID: "sess-1", Content: []protocol.ContentBlock{{Type: protocol.ContentText, Text: "!id"}}}, wantCode: protocol.ErrCodeCapabilityRequired},
+		{name: "prompt denied /run in session/prompt", ctx: tcpCtx(tlsca.CapPrompt), method: protocol.MethodSessionPrompt, params: protocol.PromptParams{SessionID: "sess-1", Content: []protocol.ContentBlock{{Type: protocol.ContentText, Text: "/run id"}}}, wantCode: protocol.ErrCodeCapabilityRequired},
+		{name: "prompt denied /hooks in session/prompt", ctx: tcpCtx(tlsca.CapPrompt), method: protocol.MethodSessionPrompt, params: protocol.PromptParams{SessionID: "sess-1", Content: []protocol.ContentBlock{{Type: protocol.ContentText, Text: "/hooks trust-all"}}}, wantCode: protocol.ErrCodeCapabilityRequired},
+		{name: "admin allows /hooks in session/prompt", ctx: tcpCtx(tlsca.CapAdmin), method: protocol.MethodSessionPrompt, params: protocol.PromptParams{SessionID: "sess-1", Content: []protocol.ContentBlock{{Type: protocol.ContentText, Text: "/hooks trust-all"}}}, wantCode: 0},
+
+		// Finding 3: targeting live yolo or proxied remote sessions + shell/input require CapApprove.
+		{name: "prompt denied session/prompt on live yolo session", ctx: tcpCtx(tlsca.CapPrompt), method: protocol.MethodSessionPrompt, params: protocol.PromptParams{SessionID: "sess-yolo", Content: []protocol.ContentBlock{{Type: protocol.ContentText, Text: "hi"}}}, wantCode: protocol.ErrCodeCapabilityRequired},
+		{name: "approve allows session/prompt on live yolo session", ctx: tcpCtx(tlsca.CapApprove), method: protocol.MethodSessionPrompt, params: protocol.PromptParams{SessionID: "sess-yolo", Content: []protocol.ContentBlock{{Type: protocol.ContentText, Text: "hi"}}}, wantCode: 0},
+		{name: "prompt denied session/resume targeting live yolo session", ctx: tcpCtx(tlsca.CapPrompt), method: protocol.MethodSessionResume, params: protocol.SessionResumeParams{Ref: "sess-yolo"}, wantCode: protocol.ErrCodeCapabilityRequired},
+		{name: "prompt denied session/prompt on proxied brain-remote session", ctx: tcpCtx(tlsca.CapPrompt), method: protocol.MethodSessionPrompt, params: protocol.PromptParams{SessionID: "sess-remote", Content: []protocol.ContentBlock{{Type: protocol.ContentText, Text: "hi"}}}, wantCode: protocol.ErrCodeCapabilityRequired},
+		{name: "read denied session/snapshot on proxied brain-remote session", ctx: tcpCtx(tlsca.CapRead), method: protocol.MethodSessionSnapshot, params: protocol.SessionIDParams{SessionID: "sess-remote"}, wantCode: protocol.ErrCodeCapabilityRequired},
+		{name: "approve allows session/prompt on proxied brain-remote session", ctx: tcpCtx(tlsca.CapApprove), method: protocol.MethodSessionPrompt, params: protocol.PromptParams{SessionID: "sess-remote", Content: []protocol.ContentBlock{{Type: protocol.ContentText, Text: "hi"}}}, wantCode: 0},
+		{name: "prompt denied shell/input", ctx: tcpCtx(tlsca.CapPrompt), method: protocol.MethodShellInput, params: protocol.ShellInputParams{SessionID: "sess-1", Data: "ls\n"}, wantCode: protocol.ErrCodeCapabilityRequired},
+		{name: "approve allows shell/input", ctx: tcpCtx(tlsca.CapApprove), method: protocol.MethodShellInput, params: protocol.ShellInputParams{SessionID: "sess-1", Data: "ls\n"}, wantCode: 0},
+
+		// Finding 4: global-persisting model/mode/reasoning mutations require CapAdmin.
+		{name: "prompt denied models/select", ctx: tcpCtx(tlsca.CapPrompt), method: protocol.MethodModelsSelect, wantCode: protocol.ErrCodeCapabilityRequired},
+		{name: "prompt denied modes/set", ctx: tcpCtx(tlsca.CapPrompt), method: protocol.MethodModesSet, wantCode: protocol.ErrCodeCapabilityRequired},
+		{name: "prompt denied reasoning/cycle", ctx: tcpCtx(tlsca.CapPrompt), method: protocol.MethodReasoningCycle, wantCode: protocol.ErrCodeCapabilityRequired},
+		{name: "admin allows models/select", ctx: tcpCtx(tlsca.CapAdmin), method: protocol.MethodModelsSelect, wantCode: 0},
+
+		// Finding 5: expired cert on live connection rejected immediately on next RPC.
+		{
+			name: "expired tcp principal denied on next rpc",
+			ctx: withPrincipal(context.Background(), principal{
+				transport:    transportTCP,
+				certName:     "expired-live",
+				fingerprint:  "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+				remoteAddr:   "127.0.0.1:54321",
+				caps:         tlsca.ExpandCaps([]tlsca.Cap{tlsca.CapAdmin}),
+				certNotAfter: time.Now().UTC().Add(-time.Second),
+			}),
+			method:   protocol.MethodDaemonInfo,
+			wantCode: protocol.ErrCodePermissionDenied,
+		},
 	}
 
 	for _, tc := range cases {

@@ -380,6 +380,20 @@ func TestTCPListener_CapabilitiesAuditIdentityAndLiveRevoke(t *testing.T) {
 		_ = cli.Close()
 		t.Fatal("expected revoked cert reconnect to fail")
 	}
+
+	// Finding 5: Revoking on disk WITHOUT calling ReloadTLSRegistry still
+	// rejects the very next RPC on an already-open connection and closes it.
+	if _, err := store.Revoke("reader", time.Now().UTC()); err != nil {
+		t.Fatalf("Revoke reader: %v", err)
+	}
+	if _, err := readCli.DaemonInfo(ctx); err == nil {
+		t.Fatal("expected next RPC on live conn to fail immediately after on-disk revoke")
+	}
+	select {
+	case <-readCli.Done():
+	case <-time.After(time.Second):
+		t.Fatal("live conn revoked on disk did not close after rejected RPC")
+	}
 }
 
 func TestTCPListener_SlowHandshakeDeadline(t *testing.T) {

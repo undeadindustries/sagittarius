@@ -70,18 +70,19 @@ type managedSession struct {
 	// pick a deterministic "latest" live session per root.
 	lastActive atomic.Int64
 
-	mu             sync.Mutex
-	closed         bool
-	ring           *eventRing
-	subSeq         atomic.Uint64
-	subs           map[uint64]*subscriber
-	connSubs       map[*jsonrpc.Conn]uint64
-	interactions   map[string]*pendingInteraction
-	activeTurnID   string
-	turnCancel     context.CancelFunc
-	rebuildPending bool
-	leasedRoot     string
-	hostStateVal   string
+	mu                   sync.Mutex
+	closed               bool
+	testElevatedApproval bool
+	ring                 *eventRing
+	subSeq               atomic.Uint64
+	subs                 map[uint64]*subscriber
+	connSubs             map[*jsonrpc.Conn]uint64
+	interactions         map[string]*pendingInteraction
+	activeTurnID         string
+	turnCancel           context.CancelFunc
+	rebuildPending       bool
+	leasedRoot           string
+	hostStateVal         string
 }
 
 type sessionParams struct {

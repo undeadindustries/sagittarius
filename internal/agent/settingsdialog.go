@@ -247,6 +247,9 @@ func (d *settingsDialogDeps) SetValue(ctx context.Context, scope config.SettingS
 	if key == braveAPIKeySetting {
 		return credentials.SetBraveAPIKey(ctx, value)
 	}
+	if scope == config.ScopeProject && config.IsGlobalOnlySettingKey(key) {
+		return fmt.Errorf("setting %q is global-only and cannot be set in project settings", key)
+	}
 	if d.app == nil || d.docs() == nil {
 		return fmt.Errorf("settings not loaded")
 	}
@@ -267,6 +270,9 @@ func (d *settingsDialogDeps) SetValue(ctx context.Context, scope config.SettingS
 func (d *settingsDialogDeps) ClearValue(ctx context.Context, scope config.SettingScope, key string) error {
 	if key == braveAPIKeySetting {
 		return credentials.DeleteBraveAPIKey(ctx)
+	}
+	if scope == config.ScopeProject && config.IsGlobalOnlySettingKey(key) {
+		return fmt.Errorf("setting %q is global-only and cannot be cleared in project settings", key)
 	}
 	if d.app == nil || d.docs() == nil {
 		return fmt.Errorf("settings not loaded")

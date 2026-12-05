@@ -18,10 +18,10 @@ Effective capabilities are the intersection of the capabilities embedded in the 
 
 | Capability | What it allows over TCP |
 | --- | --- |
-| `read` | `initialize`, `daemon/info`, `project/list`, `session/list\|attach\|detach\|snapshot`, `settings/schema\|get` (local), `*/list` read methods, `complete`, `bgproc/output`, and live event streams. |
-| `prompt` | `read` + `session/new\|resume` (default approval mode, local host only), `session/prompt\|cancel\|close`, answering `ask` interactions, `shell/input`, `subagent/cancel`, `models/select`, `modes/set`, `reasoning/cycle`, `bgproc/kill`, and safe session-local slash ops (`/diff`, `/undo`, `/compress`, `/clear`, `/stats`). |
-| `approve` | `prompt` + answering tool confirmation prompts, `session/yolo`, `session/new\|resume` with `yolo` or non-default approval mode, opening remote SSH/brain-remote workspaces, `remote/test`, and `remote/browse`. |
-| `admin` | `prompt` + mutating configuration (`settings/set\|clear`, `mcp/*`, `providers/*` including secrets, `prompts/save\|delete\|select`, `tools/toggle`, `remote/save\|remove\|provision`, `onboarding/*`), `daemon/shutdown`, and all other slash operations. |
+| `read` | `initialize`, `daemon/info`, `project/list`, `session/list\|attach\|detach\|snapshot` (local sessions), `settings/schema\|get` (local), `*/list` read methods, `complete`, `bgproc/output`, and live event streams. |
+| `prompt` | `read` + `session/new\|resume` (default approval mode, local host only), `session/prompt\|cancel\|close` (plain prompts and safe slash ops `/diff`, `/undo`, `/compress`, `/clear`, `/stats` on default-approval local sessions), answering local `ask` interactions, `subagent/cancel`, and `bgproc/kill`. |
+| `approve` | `prompt` + answering tool confirmation prompts, `session/yolo`, `shell/input`, `project/create`, `session/new\|resume` with `yolo` or non-default approval mode, targeting live `yolo`/remote/brain-remote sessions, opening remote SSH/brain-remote workspaces, `remote/test`, and `remote/browse`. |
+| `admin` | `prompt` + mutating configuration (`settings/set\|clear`, `mcp/*`, `providers/*` including secrets, `models/select\|setting`, `modes/set`, `reasoning/cycle`, `prompts/save\|delete\|select`, `tools/toggle`, `remote/save\|remove\|provision`, `onboarding/*`), `daemon/shutdown`, `!cmd` / `/run` shell shortcuts, and all other slash operations. |
 
 Over TCP, tool confirmations record the authenticated certificate name as the approver identity; client-supplied `clientId` values are ignored.
 

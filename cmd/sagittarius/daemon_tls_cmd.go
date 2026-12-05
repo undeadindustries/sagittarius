@@ -316,7 +316,10 @@ func runDaemonTLSRevoke(args []string) int {
 	if sockPath != "" {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		defer cancel()
-		if cli, dialErr := client.Dial(ctx, sockPath); dialErr == nil {
+		cli, dialErr := client.Dial(ctx, sockPath)
+		if dialErr != nil {
+			fmt.Fprintf(os.Stderr, "note: could not signal running daemon at %s (%v); new handshakes and RPCs will still reject the revoked cert\n", sockPath, dialErr)
+		} else {
 			defer func() { _ = cli.Close() }()
 			if res, rErr := cli.DaemonTLSReload(ctx); rErr == nil {
 				if res.Reloaded {

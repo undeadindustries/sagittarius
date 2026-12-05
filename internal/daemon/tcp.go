@@ -21,6 +21,7 @@ import (
 const (
 	defaultTCPHandshakeTimeout = 10 * time.Second
 	defaultMaxTCPConns         = 32
+	defaultMaxTCPHandshakes    = 16
 	tcpAcceptBackoffMin        = 5 * time.Millisecond
 	tcpAcceptBackoffMax        = 500 * time.Millisecond
 )
@@ -227,7 +228,10 @@ func (s *Server) serveTCPAcceptLoop(
 	maxConns int,
 	hsTimeout time.Duration,
 ) {
-	sem := make(chan struct{}, maxConns)
+	// Separate pre-auth handshake slots from authenticated active sessions so
+	// unauthenticated slowloris peers cannot starve legitimate mTLS clients.
+	hsSem := make(chan struct{}, defaultMaxTCPHandshakes)
+	activeSem := make(chan struct{}, maxConns)
 	backoff := tcpAcceptBackoffMin
 
 	for {
@@ -249,23 +253,24 @@ func (s *Server) serveTCPAcceptLoop(
 		}
 		backoff = tcpAcceptBackoffMin
 
-		// Enforce concurrent connection cap non-blockingly so a connection
-		// flood cannot stall the accept loop or exhaust file descriptors.
 		select {
-		case sem <- struct{}{}:
+		case hsSem <- struct{}{}:
 		default:
-			s.logger.Warn("rejected tcp connection: concurrency limit reached",
+			s.logger.Warn("rejected tcp connection: pre-auth handshake limit reached",
 				"remote", rawConn.RemoteAddr().String(),
-				"limit", maxConns,
+				"limit", defaultMaxTCPHandshakes,
 			)
 			_ = rawConn.Close()
 			continue
 		}
 
-		s.spawnBackground(func(connCtx context.Context) {
-			defer func() { <-sem }()
-			s.serveTCPConn(connCtx, rawConn, tlsCfg, reg, hsTimeout)
-		})
+		if !s.spawnBackground(func(connCtx context.Context) {
+			s.serveTCPConn(connCtx, rawConn, tlsCfg, reg, hsTimeout, hsSem, activeSem)
+		}) {
+			<-hsSem
+			_ = rawConn.Close()
+			return
+		}
 	}
 }
 
@@ -275,6 +280,8 @@ func (s *Server) serveTCPConn(
 	tlsCfg *tls.Config,
 	reg *tlsca.Registry,
 	hsTimeout time.Duration,
+	hsSem chan struct{},
+	activeSem chan struct{},
 ) {
 	remoteAddr := rawConn.RemoteAddr().String()
 	tlsConn := tls.Server(rawConn, tlsCfg)
@@ -283,6 +290,8 @@ func (s *Server) serveTCPConn(
 	_ = tlsConn.SetDeadline(time.Now().Add(hsTimeout))
 	err := tlsConn.HandshakeContext(hsCtx)
 	hsCancel()
+	// Release the pre-auth handshake slot immediately once the handshake ends.
+	<-hsSem
 	if err != nil {
 		s.logger.Warn("rejected tcp tls handshake", "remote", remoteAddr, "error", err)
 		_ = tlsConn.Close()
@@ -291,6 +300,18 @@ func (s *Server) serveTCPConn(
 	// Clear the handshake deadline so idle long-lived JSON-RPC sessions remain
 	// open until closed, cancelled, or revoked.
 	_ = tlsConn.SetDeadline(time.Time{})
+
+	select {
+	case activeSem <- struct{}{}:
+		defer func() { <-activeSem }()
+	default:
+		s.logger.Warn("rejected authenticated tcp connection: active session limit reached",
+			"remote", remoteAddr,
+			"limit", cap(activeSem),
+		)
+		_ = tlsConn.Close()
+		return
+	}
 
 	cs := tlsConn.ConnectionState()
 	if len(cs.PeerCertificates) == 0 {
@@ -323,11 +344,13 @@ func (s *Server) serveTCPConn(
 	}
 
 	p := principal{
-		transport:   transportTCP,
-		certName:    entry.Name,
-		fingerprint: fp,
-		remoteAddr:  remoteAddr,
-		caps:        effCaps,
+		transport:    transportTCP,
+		certName:     entry.Name,
+		fingerprint:  fp,
+		remoteAddr:   remoteAddr,
+		caps:         effCaps,
+		certCaps:     certCaps,
+		certNotAfter: leaf.NotAfter.UTC(),
 	}
 	s.logger.Info("tcp client authenticated",
 		"cert", p.certName,
@@ -347,6 +370,7 @@ func (s *Server) serveAuthenticatedTCPStream(
 	reg *tlsca.Registry,
 ) {
 	conn := jsonrpc.New(tlsConn, jsonrpc.WithMaxFrameBytes(protocol.MaxFrameBytes))
+	p.conn = conn
 	s.registerHandlers(conn)
 
 	entry := &tcpConnEntry{
