@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -66,24 +67,59 @@ func (t *shellTool) Name() string { return ShellToolName }
 
 func (t *shellTool) RequiresConfirmation() bool { return true }
 
+// Shell tool declaration text. The POSIX strings are the long-standing wire
+// contract and must stay byte-identical; the Windows strings describe the
+// PowerShell invocation built by windowsShellInvocation.
+const (
+	shellDescPOSIX = "Executes a given shell command as `bash -c <command>`. " +
+		"Command is executed as a subprocess that leads its own process group. " +
+		"For long-running processes that do not exit on their own (e.g. dev " +
+		"servers like `python3 -m http.server`, `npm run dev`, `node server.js`), " +
+		"set is_background=true: the command is started, observed briefly to catch " +
+		"immediate failures, then left running while the tool returns its PID and a " +
+		"log-file path. Do NOT append `&` yourself — use is_background instead. A " +
+		"foreground command that runs too long is automatically moved to the " +
+		"background so the turn is never blocked indefinitely."
+	shellCommandDescPOSIX = "Exact bash command to execute as `bash -c <command>`"
+
+	shellDescWindows = "Executes a given PowerShell command on Windows (`pwsh -NoProfile " +
+		"-NonInteractive`, or Windows PowerShell 5.1 when pwsh is not installed). " +
+		"Write PowerShell, not bash: use `;` or newlines between statements, " +
+		"`$env:NAME` for environment variables, and cmdlets such as Get-ChildItem, " +
+		"Get-Content, and Select-String. Native programs (git, go, npm) work as usual. " +
+		"Command is executed in its own job object, so the whole process tree is " +
+		"stopped on cancel. For long-running processes that do not exit on their own " +
+		"(e.g. dev servers like `npm run dev`, `node server.js`), set " +
+		"is_background=true: the command is started, observed briefly to catch " +
+		"immediate failures, then left running while the tool returns its PID and a " +
+		"log-file path. Do NOT use Start-Job, Start-Process, or `&` to background " +
+		"work yourself — use is_background instead. A foreground command that runs " +
+		"too long is automatically moved to the background so the turn is never " +
+		"blocked indefinitely."
+	shellCommandDescWindows = "Exact PowerShell command to execute"
+)
+
+func (t *shellTool) targetOS() string {
+	if t.ws == nil {
+		return runtime.GOOS
+	}
+	return hostTargetOS(t.ws.Host())
+}
+
 func (t *shellTool) Declaration() provider.ToolDeclaration {
+	desc, cmdDesc := shellDescPOSIX, shellCommandDescPOSIX
+	if t.targetOS() == targetOSWindows {
+		desc, cmdDesc = shellDescWindows, shellCommandDescWindows
+	}
 	return provider.ToolDeclaration{
-		Name: ShellToolName,
-		Description: "Executes a given shell command as `bash -c <command>`. " +
-			"Command is executed as a subprocess that leads its own process group. " +
-			"For long-running processes that do not exit on their own (e.g. dev " +
-			"servers like `python3 -m http.server`, `npm run dev`, `node server.js`), " +
-			"set is_background=true: the command is started, observed briefly to catch " +
-			"immediate failures, then left running while the tool returns its PID and a " +
-			"log-file path. Do NOT append `&` yourself — use is_background instead. A " +
-			"foreground command that runs too long is automatically moved to the " +
-			"background so the turn is never blocked indefinitely.",
+		Name:        ShellToolName,
+		Description: desc,
 		Parameters: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
 				ShellParamCommand: map[string]any{
 					"type":        "string",
-					"description": "Exact bash command to execute as `bash -c <command>`",
+					"description": cmdDesc,
 				},
 				ShellParamIsBackground: map[string]any{
 					"type": "boolean",
@@ -201,11 +237,20 @@ func (t *shellTool) run(ctx context.Context, command string, explicitBackground 
 		}
 	}()
 
-	wrappedCommand := fmt.Sprintf(`trap 'jobs -p > %q' EXIT; %s`, jobsPath, command)
+	var inv shellInvocation
+	if hostTargetOS(host) == targetOSWindows {
+		if inv, err = windowsShellInvocation(resolvePowerShell(host, env), command); err != nil {
+			_ = logFile.Close()
+			_ = os.Remove(logPath)
+			return nil, err
+		}
+	} else {
+		inv = posixShellInvocation(command, jobsPath)
+	}
 
 	ptyProc, err := host.StartPTY(ctx, ProcessSpec{
-		Path: "bash",
-		Args: []string{"-c", wrappedCommand},
+		Path: inv.Path,
+		Args: inv.Args,
 		Dir:  t.ws.Root(),
 		Env:  env,
 		Rows: defaultPTYRows,

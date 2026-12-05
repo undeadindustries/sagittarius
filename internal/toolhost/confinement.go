@@ -274,7 +274,9 @@ func isProtectedHostWrite(wsRoot, absPath string, extraGlobs []string) bool {
 	if tools.IsProtectedWritePath(wsRoot, absPath) {
 		return true
 	}
-	rel, ok := relWithin(wsRoot, absPath)
+	// Compare folded keys so `.GIT\Hooks`, `.git.\hooks`, or an ADS suffix
+	// cannot alias a protected path on NTFS or case-insensitive APFS.
+	rel, ok := relWithin(tools.GuardPathKey(wsRoot), tools.GuardPathKey(absPath))
 	if !ok {
 		return false
 	}
@@ -283,7 +285,7 @@ func isProtectedHostWrite(wsRoot, absPath string, extraGlobs []string) bool {
 		return true
 	}
 	for _, g := range extraGlobs {
-		g = strings.TrimSpace(g)
+		g = strings.ToLower(strings.TrimSpace(g))
 		if g == "" {
 			continue
 		}

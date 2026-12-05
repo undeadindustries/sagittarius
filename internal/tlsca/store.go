@@ -384,7 +384,7 @@ func (s *Store) Revoke(idOrName string, now time.Time) (ClientEntry, error) {
 }
 
 func ensureSecureDir(dir string) error {
-	if err := os.MkdirAll(dir, 0o700); err != nil {
+	if err := os.MkdirAll(dir, secureDirMode); err != nil {
 		return fmt.Errorf("tlsca: create dir %q: %w", dir, err)
 	}
 	info, err := os.Lstat(dir)
@@ -394,13 +394,14 @@ func ensureSecureDir(dir string) error {
 	if info.Mode()&fs.ModeSymlink != 0 || !info.IsDir() {
 		return fmt.Errorf("tlsca: %q must be a real directory, not a symlink", dir)
 	}
-	if runtime.GOOS != "windows" {
-		if err := os.Chmod(dir, 0o700); err != nil {
-			return fmt.Errorf("tlsca: chmod dir %q: %w", dir, err)
-		}
+	if err := restrictDirToOwner(dir); err != nil {
+		return fmt.Errorf("tlsca: restrict dir %q to owner: %w", dir, err)
 	}
 	return nil
 }
+
+// secureDirMode is the POSIX mode for directories holding private keys.
+const secureDirMode = 0o700
 
 func verifyStrictKeyFile(path string) error {
 	info, err := os.Lstat(path)

@@ -50,6 +50,9 @@ type fakeHost struct {
 	lastPTYSpec ProcessSpec
 	ptyOutput   string
 	ptyExitCode int
+
+	// goos overrides the reported HostInfo.OS; empty means "linux".
+	goos string
 }
 
 func newFakeHost(root string) *fakeHost {
@@ -87,8 +90,12 @@ func (h *fakeHost) Info(_ context.Context) (HostInfo, error) {
 	defer h.mu.Unlock()
 	_, hasGit := h.binaries["git"]
 	_, hasRg := h.binaries["rg"]
+	goos := h.goos
+	if goos == "" {
+		goos = "linux"
+	}
 	return HostInfo{
-		OS:       "linux",
+		OS:       goos,
 		Arch:     "amd64",
 		Hostname: "fakehost",
 		Shell:    "/fake/bin/bash",

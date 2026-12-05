@@ -21,8 +21,41 @@ type Snapshotter interface {
 // data lives under ~/.sagittarius (outside the workspace) but the in-repo
 // <root>/.sagittarius/snapshots path is guarded defensively.
 func IsProtectedWritePath(root, absPath string) bool {
-	protected := filepath.Join(root, SagittariusDirName, "snapshots")
-	return absPath == protected || isSubpath(protected, absPath)
+	protected := GuardPathKey(filepath.Join(root, SagittariusDirName, "snapshots"))
+	target := GuardPathKey(absPath)
+	return target == protected || isSubpath(protected, target)
+}
+
+// GuardPathKey folds a path into the spelling a protected-path guard must
+// compare, so filesystem aliasing cannot dodge an exact string match:
+//
+//   - case is folded, because NTFS and default APFS are case-insensitive and
+//     `.SAGITTARIUS\Snapshots` opens the same directory;
+//   - trailing dots and spaces are stripped from each component, because
+//     Win32 path normalisation drops them (`.git.\hooks` is `.git\hooks`);
+//   - anything from the first ':' in a component is dropped, because NTFS
+//     treats `name:stream` as an alternate data stream of `name`.
+//
+// The result is only for comparison, never for opening files. Folding on
+// case-sensitive filesystems as well makes a guard slightly broader there,
+// which is the safe direction.
+func GuardPathKey(p string) string {
+	p = filepath.Clean(p)
+	vol := filepath.VolumeName(p)
+	parts := strings.Split(p[len(vol):], string(filepath.Separator))
+	for i, part := range parts {
+		if part == "." || part == ".." {
+			continue
+		}
+		if idx := strings.IndexByte(part, ':'); idx >= 0 {
+			part = part[:idx]
+		}
+		if trimmed := strings.TrimRight(part, ". "); trimmed != "" {
+			part = trimmed
+		}
+		parts[i] = strings.ToLower(part)
+	}
+	return strings.ToLower(vol) + strings.Join(parts, string(filepath.Separator))
 }
 
 // SagittariusDirName is the per-project Sagittarius directory name.

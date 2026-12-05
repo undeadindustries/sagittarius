@@ -88,8 +88,11 @@ func classifySegment(tokens []string) (ShellVerdict, string) {
 		return VerdictReadOnly, ""
 	}
 
-	cmd := commandBase(tokens[0])
+	cmd := normalizeCommandName(tokens[0])
 	args := tokens[1:]
+	if cmd == powerShellCallOperator {
+		return classifySegment(args)
+	}
 
 	hasSudo := false
 	if cmd == "sudo" {
@@ -97,8 +100,15 @@ func classifySegment(tokens []string) (ShellVerdict, string) {
 		if len(args) == 0 {
 			return VerdictReadOnly, ""
 		}
-		cmd = commandBase(args[0])
+		cmd = normalizeCommandName(args[0])
 		args = args[1:]
+	}
+
+	if v, reason, ok := classifyWindowsCommand(cmd, args); ok {
+		if hasSudo && v == VerdictReadOnly {
+			return VerdictUnknown, "sudo prefix requires interactive confirmation for inspection"
+		}
+		return v, reason
 	}
 
 	// Default verdict for a recognized command is Unknown unless it matches a specific read-only pattern.

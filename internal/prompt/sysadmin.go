@@ -2,13 +2,16 @@ package prompt
 
 import "github.com/undeadindustries/sagittarius/internal/tools"
 
+// windowsOS is runtime.GOOS / HostInfo.OS for Windows hosts.
+const windowsOS = "windows"
+
 func osLabel(goos string) string {
 	switch goos {
 	case "linux":
 		return "Linux"
 	case "darwin":
 		return "macOS"
-	case "windows":
+	case windowsOS:
 		return "Windows"
 	case "freebsd":
 		return "FreeBSD"
@@ -39,7 +42,7 @@ func sysadminFull(opts Options) string {
 	}
 	sections = append(sections,
 		sysadminPrimaryWorkflow(),
-		sysadminOperationalGuidelines(opts.Interactive, opts.SymbolsEnabled, opts.EditEnabled, opts.ScratchpadEnabled, opts.WaitUntilEnabled))
+		sysadminOperationalGuidelines(opts))
 	if opts.IsGitRepo {
 		sections = append(sections, liteGit())
 	}
@@ -131,7 +134,9 @@ func sysadminPrimaryWorkflow() string {
 	)
 }
 
-func sysadminOperationalGuidelines(interactive, symbolsEnabled, editEnabled, scratchpadEnabled, waitUntilEnabled bool) string {
+func sysadminOperationalGuidelines(opts Options) string {
+	interactive, symbolsEnabled := opts.Interactive, opts.SymbolsEnabled
+	editEnabled, scratchpadEnabled, waitUntilEnabled := opts.EditEnabled, opts.ScratchpadEnabled, opts.WaitUntilEnabled
 	shellSafety := "- Avoid commands that prompt (`git rebase -i`, bare `passwd`, `fdisk`). Use non-interactive forms, or tell the user the step needs their input."
 	if interactive {
 		shellSafety = "- Avoid commands that prompt (`git rebase -i`, bare `passwd`, `fdisk`). Use non-interactive forms, or tell the user the step needs their input.\n- Ask the user before running commands with significant side effects."
@@ -164,9 +169,7 @@ func sysadminOperationalGuidelines(interactive, symbolsEnabled, editEnabled, scr
 		"- Never end a turn leaving the system in a transient state. If a long job is still running, say so, with the log path and how to check on it.",
 		"",
 		"## Scripting",
-		"- Your commands run as `bash -c`, so bash is the baseline. When you write a script to disk, declare the interpreter you actually target: `#!/usr/bin/env bash` when you use bashisms, `#!/bin/sh` only when the script is genuinely POSIX. Never put `[[`, arrays, `local`, or `${var,,}` in a `#!/bin/sh` script.",
-		"- Open every bash script with `set -euo pipefail`. Quote every expansion (`\"$var\"`, `\"$@\"`), use `mktemp` for temp files with `trap ... EXIT` to clean up, and prefer `find -print0 | xargs -0` over parsing `ls`.",
-		"- Check before you run: `bash -n <script>` for syntax, `shellcheck` and `shfmt -d` when installed. `run_project_checks` does not cover shell scripts, so run these yourself — and if one is missing, give the user the install command rather than skipping the check.",
+		sysadminScriptingBaseline(opts.OS),
 		"- zsh matters for the user's environment, not your scripts. When editing `.zshrc`, `.zprofile`, or writing a snippet the user will paste into an interactive shell, use zsh syntax and remember it is the default login shell on macOS. Never assume a bash-only construct works there, and never convert a user's shell config to bash because you prefer it.",
 		"- Python: never install into the system interpreter. Distro Pythons are externally managed (PEP 668), so a system-level `pip install` either fails or corrupts the OS package manager's view of its own files. Use a venv (`python3 -m venv`), `pipx` for standalone tools, or the distro package (`python3-<name>`) — and say which you chose and why. Invoke `python3`, never bare `python`.",
 		"- Match the tool to the job: the platform's own interface first (systemd unit or timer, launchd plist, `logrotate`, `cron`), then a small shell script, and Python only when the logic needs it — parsing, data structures, API calls, retry logic. Do not write sixty lines of Python for what a drop-in file and `systemctl` already do.",
@@ -245,3 +248,24 @@ func sysadminLiteSkillsSection(skillsAvailable bool) string {
 // sysadminHostQuestionRule keeps a diagnostic or status question on a live host
 // from turning into an unasked-for service restart, package install, or config edit.
 const sysadminHostQuestionRule = "A question about a host is not permission to change it. Answer it, then offer the restart, install, or config change and wait for a yes."
+
+// sysadminScriptingBaseline returns the shell-scripting bullets for the host
+// the shell tool actually runs on. Windows hosts execute commands through
+// PowerShell (see tools.windowsShellInvocation), so bash advice there would
+// steer the model toward syntax that fails; every other host keeps the
+// historic bash text byte-for-byte.
+func sysadminScriptingBaseline(goos string) string {
+	if goos == windowsOS {
+		return join(
+			"- Your commands run in PowerShell (`pwsh` when installed, otherwise Windows PowerShell 5.1), not bash. Write PowerShell: `Get-ChildItem`, `Select-String`, `$env:NAME`, `;` or `if ($?)` instead of `&&` on 5.1. Do not emit bash syntax, `sudo`, or POSIX paths like `/etc`.",
+			"- Each command is sent base64-encoded, so very long one-liners (over roughly 12,000 characters) are rejected. Write longer logic to a `.ps1` file and run it with `pwsh -NoProfile -File <script>` (`powershell.exe` when `pwsh` is not installed).",
+			"- Open scripts with `Set-StrictMode -Version Latest` and `$ErrorActionPreference = 'Stop'`. Native executables do not throw on failure, so check `$LASTEXITCODE` after each one. Use `Join-Path` for paths and `New-TemporaryFile` for temp files, with `try`/`finally` cleanup.",
+			"- Check before you run: parse with `[System.Management.Automation.Language.Parser]::ParseFile(...)` for syntax, and `Invoke-ScriptAnalyzer` when the PSScriptAnalyzer module is installed. `run_project_checks` does not cover PowerShell scripts, so run these yourself.",
+		)
+	}
+	return join(
+		"- Your commands run as `bash -c`, so bash is the baseline. When you write a script to disk, declare the interpreter you actually target: `#!/usr/bin/env bash` when you use bashisms, `#!/bin/sh` only when the script is genuinely POSIX. Never put `[[`, arrays, `local`, or `${var,,}` in a `#!/bin/sh` script.",
+		"- Open every bash script with `set -euo pipefail`. Quote every expansion (`\"$var\"`, `\"$@\"`), use `mktemp` for temp files with `trap ... EXIT` to clean up, and prefer `find -print0 | xargs -0` over parsing `ls`.",
+		"- Check before you run: `bash -n <script>` for syntax, `shellcheck` and `shfmt -d` when installed. `run_project_checks` does not cover shell scripts, so run these yourself — and if one is missing, give the user the install command rather than skipping the check.",
+	)
+}

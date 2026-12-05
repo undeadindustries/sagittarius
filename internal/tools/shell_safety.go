@@ -11,6 +11,9 @@ func IsDangerousCommand(command string) bool {
 	if len(args) == 0 {
 		return false
 	}
+	if containsPowerShellEval(args) {
+		return true
+	}
 	return isDangerousArgs(args)
 }
 
@@ -18,7 +21,13 @@ func isDangerousArgs(args []string) bool {
 	if len(args) == 0 {
 		return false
 	}
-	cmd := args[0]
+	cmd := normalizeCommandName(args[0])
+	if cmd == powerShellCallOperator {
+		return isDangerousArgs(args[1:])
+	}
+	if isDangerousWindowsArgs(cmd, args[1:]) {
+		return true
+	}
 
 	switch cmd {
 	case "rm":

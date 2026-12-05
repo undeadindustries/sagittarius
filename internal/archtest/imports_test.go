@@ -582,6 +582,9 @@ func TestInternalTLSCAImportsOnlyStdlibAndCredentials(t *testing.T) {
 	const (
 		selfPrefix = modulePrefix + "internal/tlsca"
 		credPrefix = modulePrefix + "internal/credentials"
+		// winsec is the Windows owner-only DACL leaf (stdlib + x/sys); tlsca
+		// needs it because NTFS ignores chmod 0700 on the key directory.
+		winsecPrefix = modulePrefix + "internal/winsec"
 	)
 
 	err := filepath.WalkDir(tlscaDir, func(path string, d fs.DirEntry, err error) error {
@@ -603,10 +606,10 @@ func TestInternalTLSCAImportsOnlyStdlibAndCredentials(t *testing.T) {
 			if unqErr != nil {
 				continue
 			}
-			if isStdlibImport(ipath) || ipath == credPrefix || ipath == selfPrefix || strings.HasPrefix(ipath, selfPrefix+"/") {
+			if isStdlibImport(ipath) || ipath == credPrefix || ipath == winsecPrefix || ipath == selfPrefix || strings.HasPrefix(ipath, selfPrefix+"/") {
 				continue
 			}
-			t.Errorf("internal/tlsca must import only stdlib or internal/credentials; found %q in %s", ipath, rel)
+			t.Errorf("internal/tlsca must import only stdlib, internal/credentials, or internal/winsec; found %q in %s", ipath, rel)
 		}
 		return nil
 	})

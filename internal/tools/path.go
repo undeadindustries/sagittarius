@@ -90,6 +90,11 @@ func (w *Workspace) ResolvePath(pathStr string) (string, error) {
 	if err := validatePathString(pathStr); err != nil {
 		return "", err
 	}
+	if hostTargetOS(w.Host()) == targetOSWindows {
+		if err := validateWindowsPath(pathStr); err != nil {
+			return "", err
+		}
+	}
 
 	abs := pathStr
 	if !filepath.IsAbs(pathStr) {
