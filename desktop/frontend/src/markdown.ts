@@ -823,6 +823,116 @@ function renderInlineInto(parent: HTMLElement, text: string): void {
   });
 }
 
+export interface RenderMarkdownBlockOptions {
+  /** Invoked for each rendered list item so document viewers can anchor per-item controls. */
+  decorateListItem?: (li: HTMLLIElement, itemIndex: number, itemText: string) => void;
+  /** Level offset applied to Markdown headings (defaults to 2 so transcript headings stay h3..h6). */
+  headingLevelOffset?: number;
+}
+
+/**
+ * Renders a single parsed MarkdownBlock into a detached DOM element using only
+ * safe DOM node construction (no innerHTML). Shared by the transcript renderer
+ * and the right-side plan document viewer.
+ */
+export function renderMarkdownBlock(
+  block: MarkdownBlock,
+  onCopy: (code: string) => void,
+  opts?: RenderMarkdownBlockOptions,
+): HTMLElement {
+  switch (block.kind) {
+    case "code": {
+      const copyButton = btn(
+        "Copy",
+        "btn btn-sm btn-outline-secondary py-0 px-2",
+        () => {
+          onCopy(block.code);
+          copyButton.textContent = "Copied";
+          window.setTimeout(() => {
+            copyButton.textContent = "Copy";
+          }, 1400);
+        },
+        { "aria-label": "Copy code block" },
+      );
+      const header = el(
+        "div",
+        {
+          className:
+            "sag-code-header d-flex align-items-center justify-content-between px-3 py-1",
+        },
+        [
+          el("span", {
+            className: "text-secondary small font-monospace",
+            text: block.lang || "code",
+          }),
+          copyButton,
+        ],
+      );
+      const pre = el("pre", { className: "sag-code-pre mb-0 p-3" }, [
+        el("code", { text: block.code }),
+      ]);
+      return el("div", { className: "sag-code-block my-2" }, [header, pre]);
+    }
+    case "heading": {
+      const offset = opts?.headingLevelOffset ?? 2;
+      const tagLevel = Math.max(1, Math.min(6, block.level + offset));
+      const tag = `h${tagLevel}` as "h1" | "h2" | "h3" | "h4" | "h5" | "h6";
+      const h = el(tag, { className: "mt-3 mb-2 fw-semibold" });
+      renderInlineInto(h, block.text);
+      return h;
+    }
+    case "hr":
+      return el("hr", { className: "my-3 border-secondary" });
+    case "blockquote": {
+      const bq = el("blockquote", {
+        className: "sag-blockquote ps-3 my-2 text-body-secondary",
+      });
+      renderInlineInto(bq, block.lines.join("\n"));
+      return bq;
+    }
+    case "list": {
+      const listEl = el(block.ordered ? "ol" : "ul", { className: "my-2 ps-4" });
+      for (let i = 0; i < block.items.length; i++) {
+        const itemText = block.items[i] ?? "";
+        const li = el("li", { className: "mb-1" });
+        renderInlineInto(li, itemText);
+        opts?.decorateListItem?.(li, i, itemText);
+        listEl.appendChild(li);
+      }
+      return listEl;
+    }
+    case "table": {
+      const theadRow = el("tr");
+      for (const hText of block.headers) {
+        const th = el("th", { attrs: { scope: "col" } });
+        renderInlineInto(th, hText);
+        theadRow.appendChild(th);
+      }
+      const tbody = el("tbody");
+      for (const row of block.rows) {
+        const tr = el("tr");
+        for (const cell of row) {
+          const td = el("td");
+          renderInlineInto(td, cell);
+          tr.appendChild(td);
+        }
+        tbody.appendChild(tr);
+      }
+      const table = el(
+        "table",
+        { className: "table table-sm table-bordered my-2 align-middle" },
+        [el("thead", undefined, [theadRow]), tbody],
+      );
+      return el("div", { className: "table-responsive" }, [table]);
+    }
+    case "paragraph": {
+      const p = el("p", { className: "mb-2" });
+      renderInlineInto(p, block.text);
+      return p;
+    }
+  }
+}
+
 export function renderMarkdownInto(
   container: HTMLElement,
   markdown: string,
@@ -831,102 +941,7 @@ export function renderMarkdownInto(
   clearNode(container);
   const blocks = parseMarkdownBlocks(markdown);
   for (const block of blocks) {
-    switch (block.kind) {
-      case "code": {
-        const copyButton = btn(
-          "Copy",
-          "btn btn-sm btn-outline-secondary py-0 px-2",
-          () => {
-            onCopy(block.code);
-            copyButton.textContent = "Copied";
-            window.setTimeout(() => {
-              copyButton.textContent = "Copy";
-            }, 1400);
-          },
-          { "aria-label": "Copy code block" },
-        );
-        const header = el(
-          "div",
-          {
-            className:
-              "sag-code-header d-flex align-items-center justify-content-between px-3 py-1",
-          },
-          [
-            el("span", {
-              className: "text-secondary small font-monospace",
-              text: block.lang || "code",
-            }),
-            copyButton,
-          ],
-        );
-        const pre = el("pre", { className: "sag-code-pre mb-0 p-3" }, [
-          el("code", { text: block.code }),
-        ]);
-        container.appendChild(el("div", { className: "sag-code-block my-2" }, [header, pre]));
-        break;
-      }
-      case "heading": {
-        // Clamp transcript headings to h3..h6 so page h1 and section h2 outline stays valid.
-        const tagLevel = Math.min(6, block.level + 2);
-        const tag = `h${tagLevel}` as "h3" | "h4" | "h5" | "h6";
-        const h = el(tag, { className: "mt-3 mb-2 fw-semibold" });
-        renderInlineInto(h, block.text);
-        container.appendChild(h);
-        break;
-      }
-      case "hr":
-        container.appendChild(el("hr", { className: "my-3 border-secondary" }));
-        break;
-      case "blockquote": {
-        const bq = el("blockquote", {
-          className: "sag-blockquote ps-3 my-2 text-body-secondary",
-        });
-        renderInlineInto(bq, block.lines.join("\n"));
-        container.appendChild(bq);
-        break;
-      }
-      case "list": {
-        const listEl = el(block.ordered ? "ol" : "ul", { className: "my-2 ps-4" });
-        for (const itemText of block.items) {
-          const li = el("li", { className: "mb-1" });
-          renderInlineInto(li, itemText);
-          listEl.appendChild(li);
-        }
-        container.appendChild(listEl);
-        break;
-      }
-      case "table": {
-        const theadRow = el("tr");
-        for (const hText of block.headers) {
-          const th = el("th", { attrs: { scope: "col" } });
-          renderInlineInto(th, hText);
-          theadRow.appendChild(th);
-        }
-        const tbody = el("tbody");
-        for (const row of block.rows) {
-          const tr = el("tr");
-          for (const cell of row) {
-            const td = el("td");
-            renderInlineInto(td, cell);
-            tr.appendChild(td);
-          }
-          tbody.appendChild(tr);
-        }
-        const table = el(
-          "table",
-          { className: "table table-sm table-bordered my-2 align-middle" },
-          [el("thead", undefined, [theadRow]), tbody],
-        );
-        container.appendChild(el("div", { className: "table-responsive" }, [table]));
-        break;
-      }
-      case "paragraph": {
-        const p = el("p", { className: "mb-2" });
-        renderInlineInto(p, block.text);
-        container.appendChild(p);
-        break;
-      }
-    }
+    container.appendChild(renderMarkdownBlock(block, onCopy));
   }
 }
 
