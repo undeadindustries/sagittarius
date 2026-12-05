@@ -41,7 +41,13 @@ If `sagittarius` is not yet installed on the remote host, install a SHA-256-veri
 sagittarius remote provision buildbox
 ```
 
-During local development (when the client version is `dev` or unreleased), upload a cross-compiled local binary instead:
+Development builds have no published release to download, so they upload a matching local build instead. `make remote-binaries` puts `linux-amd64` and `linux-arm64` companions in `bin/remote/` (override with `REMOTE_PLATFORMS`), and `make desktop-app` copies them into `Sagittarius.app/Contents/Resources/remote/`. Sagittarius looks for a companion in this order:
+
+1. The running executable, when it already targets the remote OS and architecture.
+2. `<exe dir>/remote/sagittarius-<os>-<arch>`.
+3. `<exe dir>/../Resources/remote/sagittarius-<os>-<arch>` (inside the app bundle).
+
+A companion is only used when its embedded build info matches the remote OS, architecture, and the client's version stamp. To upload a specific file instead:
 
 ```bash
 GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build -tags grammar_set_core -o /tmp/sagittarius-linux ./cmd/sagittarius
@@ -49,6 +55,26 @@ sagittarius remote provision buildbox --yes --proxy-binary /tmp/sagittarius-linu
 ```
 
 Every provisioning path verifies the SHA-256 digest on the remote host before atomically renaming the binary into place (`0700` directory, `0755` executable). Set `--provisioning never` on hosts managed exclusively by configuration management tools.
+
+### Keeping the remote binary current
+
+Before the first remote session on a host, Sagittarius checks the installed binary. It compares the version first, then the SHA-256 digest, so rebuilding the same version is still detected. The result is one of:
+
+- `current`: connect normally.
+- `outdated`: a different build is installed.
+- `missing`: nothing is installed yet.
+
+What happens next depends on the host's `provisioning` setting:
+
+| Setting | Missing binary | Outdated binary |
+| --- | --- | --- |
+| `ask` (default) | Prompt to install | Prompt to update, or keep the installed version |
+| `auto` | Install without asking | Update without asking |
+| `never` | No check; the connection fails if nothing is installed | No check; connect with the installed version |
+
+The daemon checks each host once per daemon lifetime. Choosing **Use installed version** also lasts until the daemon restarts. In the terminal, a non-interactive run never prompts. It prints the `sagittarius remote provision <id> --yes` command instead and fails only when the binary is missing.
+
+`sagittarius remote test <id>` and the desktop **Test** button report the client version, the remote version, the binary status, and where an install would come from (release download or local build). When no install source exists, they explain how to make one.
 
 ### 3. Open a remote session
 
@@ -122,11 +148,12 @@ Host profiles live under top-level `remoteHosts` in your client global `~/.sagit
 - `port`: Optional SSH port (`1` to `65535`).
 - `defaultRoot`: Default absolute remote directory when `--ssh <id>` omits `:/abs/path`.
 - `proxyPath`: Optional absolute path to `sagittarius` on the remote host, or `local:/abs/path` for local dev uploads.
-- `provisioning`: `"ask"` (default) or `"never"`.
+- `provisioning`: `"ask"` (default), `"auto"`, or `"never"`. See [Keeping the remote binary current](#keeping-the-remote-binary-current).
 - `controlMaster`: Reuses a managed OpenSSH multiplexing socket (`ControlMaster=auto`, `ControlPersist=10m`) under `~/.sagittarius/run/` (falling back to `/tmp/sag-ssh-<uid>/` when socket paths approach the 104-byte Unix domain socket limit).
 
 ## Troubleshooting
 
 - **SSH asks for a passphrase or host key confirmation in headless mode:** Non-interactive runs (`-p`, `--slash`, and background daemon sessions) set `-o BatchMode=yes` so SSH fails fast instead of hanging on a hidden prompt. Load your key into `ssh-agent` (`ssh-add`) and verify host keys once with `sagittarius remote test <id>`.
-- **Version mismatch warning on connect:** Run `sagittarius remote provision <id>` to update `~/.sagittarius/bin/sagittarius` on the remote host to match your client build.
+- **Version mismatch on connect:** Accept the update prompt, or run `sagittarius remote provision <id>` to update `~/.sagittarius/bin/sagittarius` on the remote host to match your client build.
+- **"dev build with no published release archive":** The client could not find a local companion build for the remote platform. Run `make remote-binaries` (or `make desktop-app` for the app bundle), or pass `--proxy-binary <path>`.
 - **Socket path too long on macOS or NFS homes:** Sagittarius automatically falls back to `/tmp/sag-ssh-<uid>/cm-%C` (`0700`) whenever `~/.sagittarius/run/cm-%C` exceeds 92 bytes.

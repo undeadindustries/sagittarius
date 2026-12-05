@@ -47,7 +47,7 @@ func (c remoteBinaryCheck) run(ctx context.Context, hostID string, prof config.R
 		BatchMode:     !c.isTTY,
 	})
 	if err != nil || !res.OK {
-		fmt.Fprintf(c.out, "warning: could not check the sagittarius binary on %s: %s\n", prof.SSH, firstNonBlank(errText(err), res.Error, "probe failed"))
+		c.printf("warning: could not check the sagittarius binary on %s: %s\n", prof.SSH, firstNonBlank(errText(err), res.Error, "probe failed"))
 		return nil
 	}
 	if !res.NeedsProvision {
@@ -59,19 +59,19 @@ func (c remoteBinaryCheck) run(ctx context.Context, hostID string, prof config.R
 	install := false
 	switch {
 	case !res.Installable:
-		fmt.Fprintf(c.out, "%s\n%s\n", summary, notInstallableHint(res.ProvisionSource))
+		c.printf("%s\n%s\n", summary, notInstallableHint(res.ProvisionSource))
 	case policy == config.ProvisioningAuto:
-		fmt.Fprintf(c.out, "%s\nInstalling from %s...\n", summary, res.ProvisionSource)
+		c.printf("%s\nInstalling from %s...\n", summary, res.ProvisionSource)
 		install = true
 	case c.isTTY:
 		verb := "Update"
 		if missing {
 			verb = "Install"
 		}
-		fmt.Fprintf(c.out, "%s\n%s from %s to %s/.sagittarius/bin/sagittarius? [y/N]: ", summary, verb, res.ProvisionSource, res.Home)
+		c.printf("%s\n%s from %s to %s/.sagittarius/bin/sagittarius? [y/N]: ", summary, verb, res.ProvisionSource, res.Home)
 		install = readYes(c.in)
 	default:
-		fmt.Fprintf(c.out, "%s\nRun `sagittarius remote provision %s --yes` to install a matching build.\n", summary, hostID)
+		c.printf("%s\nRun `sagittarius remote provision %s --yes` to install a matching build.\n", summary, hostID)
 	}
 
 	if install {
@@ -85,13 +85,13 @@ func (c remoteBinaryCheck) run(ctx context.Context, hostID string, prof config.R
 		if pErr != nil {
 			return fmt.Errorf("install sagittarius on %s: %w", prof.SSH, pErr)
 		}
-		fmt.Fprintf(c.out, "Installed %s at %s.\n", pres.Version, pres.InstalledPath)
+		c.printf("Installed %s at %s.\n", pres.Version, pres.InstalledPath)
 		return nil
 	}
 	if missing {
 		return fmt.Errorf("%w (%s)", errRemoteBinaryMissing, prof.SSH)
 	}
-	fmt.Fprintln(c.out, "Continuing with the installed version; remote tools may misbehave if the versions disagree.")
+	c.printf("Continuing with the installed version; remote tools may misbehave if the versions disagree.\n")
 	return nil
 }
 
@@ -145,4 +145,11 @@ func firstNonBlank(vals ...string) string {
 		}
 	}
 	return ""
+}
+
+// printf writes progress text for the user. These lines are advisory: a
+// failed write to the terminal must not abort the remote connection, so the
+// write error is intentionally dropped.
+func (c remoteBinaryCheck) printf(format string, args ...any) {
+	_, _ = fmt.Fprintf(c.out, format, args...)
 }
