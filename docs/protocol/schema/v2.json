@@ -1956,6 +1956,21 @@
       ],
       "type": "object"
     },
+    "ProjectForgetParams": {
+      "additionalProperties": false,
+      "properties": {
+        "hostId": {
+          "type": "string"
+        },
+        "root": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "root"
+      ],
+      "type": "object"
+    },
     "ProjectListResult": {
       "additionalProperties": false,
       "properties": {
@@ -2849,6 +2864,25 @@
       "required": [
         "replayedEvents",
         "session"
+      ],
+      "type": "object"
+    },
+    "SessionDeleteParams": {
+      "additionalProperties": false,
+      "properties": {
+        "hostId": {
+          "type": "string"
+        },
+        "root": {
+          "type": "string"
+        },
+        "sessionId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "root",
+        "sessionId"
       ],
       "type": "object"
     },

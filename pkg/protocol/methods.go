@@ -21,6 +21,7 @@ const (
 	MethodProjectList   = "project/list"
 	MethodProjectOpen   = "project/open"
 	MethodProjectCreate = "project/create"
+	MethodProjectForget = "project/forget"
 
 	MethodSessionList     = "session/list"
 	MethodSessionNew      = "session/new"
@@ -29,6 +30,7 @@ const (
 	MethodSessionDetach   = "session/detach"
 	MethodSessionClose    = "session/close"
 	MethodSessionSnapshot = "session/snapshot"
+	MethodSessionDelete   = "session/delete"
 
 	MethodSessionPrompt = "session/prompt"
 	MethodSessionCancel = "session/cancel"
@@ -148,6 +150,9 @@ const (
 	ErrCodeConsentRequired    = -32012
 	ErrCodeCapabilityRequired = -32013
 	ErrCodeDaemonDraining     = -32014
+	// ErrCodeSessionLive rejects a destructive call (session/delete,
+	// project/forget) whose target still has a live session; close it first.
+	ErrCodeSessionLive = -32015
 )
 
 // ContentBlock types (MCP/ACP-aligned).

@@ -197,3 +197,40 @@ func TestRemoteBridgePassthroughs(t *testing.T) {
 		t.Fatalf("ProjectOpenWithHost = %+v, err=%v", proj, err)
 	}
 }
+
+func TestSessionDeleteAndProjectForgetForwardParams(t *testing.T) {
+	t.Parallel()
+	gotDelete := make(chan protocol.SessionDeleteParams, 1)
+	ctx, svc := newOpsFixture(t, protocol.MethodSessionDelete,
+		func(_ context.Context, raw json.RawMessage) (any, error) {
+			var p protocol.SessionDeleteParams
+			if err := json.Unmarshal(raw, &p); err != nil {
+				return nil, err
+			}
+			gotDelete <- p
+			return protocol.OKResult{OK: true, Info: "deleted"}, nil
+		})
+	res, err := svc.SessionDelete(ctx, "devbox", "/home/dev/app", "abc-123")
+	if err != nil || !res.OK {
+		t.Fatalf("SessionDelete = %+v, err=%v", res, err)
+	}
+	want := protocol.SessionDeleteParams{Root: "/home/dev/app", HostID: "devbox", SessionID: "abc-123"}
+	if got := <-gotDelete; got != want {
+		t.Fatalf("SessionDelete params = %+v, want %+v", got, want)
+	}
+
+	ctx2, svc2 := newOpsFixture(t, protocol.MethodProjectForget,
+		replyWith(protocol.OKResult{OK: true}, 0))
+	res2, err := svc2.ProjectForget(ctx2, "", "/work/app")
+	if err != nil || !res2.OK {
+		t.Fatalf("ProjectForget = %+v, err=%v", res2, err)
+	}
+
+	ctx3, svc3 := newOpsFixture(t, protocol.MethodSessionDelete,
+		replyWith(nil, protocol.ErrCodeSessionLive))
+	_, err = svc3.SessionDelete(ctx3, "", "/work/app", "live-1")
+	var rpcErr *jsonrpc.RPCError
+	if !errors.As(err, &rpcErr) || rpcErr.Code != protocol.ErrCodeSessionLive {
+		t.Fatalf("SessionDelete live err = %v, want session_live", err)
+	}
+}

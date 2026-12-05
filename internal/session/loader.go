@@ -3,6 +3,7 @@ package session
 import (
 	"bufio"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
@@ -415,6 +416,45 @@ func DeleteSession(chatsDir, fileName string) error {
 		return fmt.Errorf("session: delete %s: %w", fileName, err)
 	}
 	return nil
+}
+
+// DeleteSessionByID removes every session file in chatsDir whose metadata
+// session ID equals sessionID exactly, and returns how many were removed.
+// ListSessions collapses files sharing one ID into the newest, so deleting
+// only the listed file would resurface an older copy under the same ID.
+// Matching is exact on purpose: unlike Selector.Find this never accepts a
+// list index or prefix, so a stale UI row cannot delete the wrong chat.
+func DeleteSessionByID(chatsDir, sessionID string) (int, error) {
+	sessionID = strings.TrimSpace(sessionID)
+	if sessionID == "" {
+		return 0, errors.New("session: delete: session id is required")
+	}
+	entries, err := os.ReadDir(chatsDir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return 0, nil
+		}
+		return 0, fmt.Errorf("session: read dir %s: %w", chatsDir, err)
+	}
+	removed := 0
+	for _, e := range entries {
+		name := e.Name()
+		if e.IsDir() || !strings.HasPrefix(name, SessionFilePrefix) {
+			continue
+		}
+		if !strings.HasSuffix(name, ".jsonl") && !strings.HasSuffix(name, ".json") {
+			continue
+		}
+		sl, lErr := loadSessionInfo(filepath.Join(chatsDir, name), "")
+		if lErr != nil || sl.info.ID != sessionID {
+			continue
+		}
+		if dErr := DeleteSession(chatsDir, name); dErr != nil {
+			return removed, dErr
+		}
+		removed++
+	}
+	return removed, nil
 }
 
 func applyMetaUpdate(dst, src *MetadataRecord) {

@@ -22,6 +22,8 @@ func GenerateSchema() ([]byte, error) {
 		ProjectListResult{},
 		ProjectOpenParams{},
 		ProjectCreateParams{},
+		ProjectForgetParams{},
+		SessionDeleteParams{},
 		SessionListParams{},
 		SessionListResult{},
 		SessionNewParams{},

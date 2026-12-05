@@ -739,6 +739,7 @@ func (s *Server) registerHandlers(conn *jsonrpc.Conn) {
 	s.registerGuarded(conn, protocol.MethodProjectList, s.handleProjectList)
 	s.registerGuarded(conn, protocol.MethodProjectOpen, s.handleProjectOpen)
 	s.registerGuarded(conn, protocol.MethodProjectCreate, s.handleProjectCreate)
+	s.registerGuarded(conn, protocol.MethodProjectForget, s.handleProjectForget)
 
 	s.registerGuarded(conn, protocol.MethodSessionList, s.handleSessionList)
 	s.registerGuarded(conn, protocol.MethodSessionNew, s.handleSessionNew)
@@ -750,6 +751,7 @@ func (s *Server) registerHandlers(conn *jsonrpc.Conn) {
 		return s.handleSessionDetach(ctx, conn, raw)
 	})
 	s.registerGuarded(conn, protocol.MethodSessionClose, s.handleSessionClose)
+	s.registerGuarded(conn, protocol.MethodSessionDelete, s.handleSessionDelete)
 	s.registerGuarded(conn, protocol.MethodSessionSnapshot, s.handleSessionSnapshot)
 
 	s.registerSessionAware(conn, protocol.MethodSessionPrompt, s.handleSessionPrompt)

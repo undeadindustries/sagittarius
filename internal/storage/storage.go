@@ -68,6 +68,21 @@ func ProjectTmpDir(projectRoot string) (string, error) {
 	return filepath.Join(base, slug), nil
 }
 
+// ForgetProject removes projectRoot from projects.json so it stops appearing
+// in project and session lists, and reports whether any entry was removed.
+// Every spelling that canonicalizes to the same directory is dropped, or
+// ListProjects would resurface the project under an alias. Nothing under
+// tmp/<slug> or history/<slug> is touched: the ownership markers stay, so a
+// later ProjectSlug for the same root rediscovers the old slug and its chats.
+// That keeps "remove from list" reversible by simply opening the folder again.
+func ForgetProject(projectRoot string) (bool, error) {
+	reg, err := newProjectRegistry()
+	if err != nil {
+		return false, err
+	}
+	return reg.forget(projectRoot)
+}
+
 // ListProjects returns the registered projects as canonical projectRoot ->
 // slug. projects.json can hold several spellings of one directory (entries
 // written before roots were symlink-resolved), so keys are collapsed to their

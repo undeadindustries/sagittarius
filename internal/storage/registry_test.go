@@ -139,3 +139,95 @@ func TestProjectSlugRejectsEmptyAndRelativeInput(t *testing.T) {
 		})
 	}
 }
+
+func TestForgetProjectRemovesEntryAndKeepsSlugRecoverable(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("SAGITTARIUS_HOME", home)
+
+	keep := filepath.Join(home, "keep")
+	drop := filepath.Join(home, "drop")
+	for _, dir := range []string{keep, drop} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", dir, err)
+		}
+	}
+	if _, err := ProjectSlug(keep); err != nil {
+		t.Fatalf("ProjectSlug keep: %v", err)
+	}
+	dropSlug, err := ProjectSlug(drop)
+	if err != nil {
+		t.Fatalf("ProjectSlug drop: %v", err)
+	}
+	chatsDir := filepath.Join(home, ".sagittarius", "tmp", dropSlug, "chats")
+	if err := os.MkdirAll(chatsDir, 0o755); err != nil {
+		t.Fatalf("mkdir chats: %v", err)
+	}
+
+	removed, err := ForgetProject(drop)
+	if err != nil || !removed {
+		t.Fatalf("ForgetProject = %v, %v; want true, nil", removed, err)
+	}
+	projects, err := ListProjects()
+	if err != nil {
+		t.Fatalf("ListProjects: %v", err)
+	}
+	canonKeep, _ := CanonicalRoot(keep)
+	canonDrop, _ := CanonicalRoot(drop)
+	if _, ok := projects[canonDrop]; ok {
+		t.Fatalf("forgotten project still listed: %v", projects)
+	}
+	if _, ok := projects[canonKeep]; !ok {
+		t.Fatalf("unrelated project dropped: %v", projects)
+	}
+	if _, err := os.Stat(chatsDir); err != nil {
+		t.Fatalf("chats dir must survive forget: %v", err)
+	}
+
+	again, err := ForgetProject(drop)
+	if err != nil || again {
+		t.Fatalf("second ForgetProject = %v, %v; want false, nil", again, err)
+	}
+
+	// Re-opening the folder rediscovers the original slug via its markers.
+	slug, err := ProjectSlug(drop)
+	if err != nil {
+		t.Fatalf("ProjectSlug after forget: %v", err)
+	}
+	if slug != dropSlug {
+		t.Fatalf("slug after forget = %q, want %q", slug, dropSlug)
+	}
+}
+
+func TestForgetProjectDropsAliasSpellings(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("SAGITTARIUS_HOME", home)
+
+	realDir := filepath.Join(home, "real")
+	if err := os.MkdirAll(realDir, 0o755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	link := filepath.Join(home, "link")
+	if err := os.Symlink(realDir, link); err != nil {
+		t.Skipf("symlink unsupported: %v", err)
+	}
+	slug, err := ProjectSlug(realDir)
+	if err != nil {
+		t.Fatalf("ProjectSlug: %v", err)
+	}
+	reg, err := newProjectRegistry()
+	if err != nil {
+		t.Fatalf("newProjectRegistry: %v", err)
+	}
+	data := reg.load()
+	data.Projects[link] = slug // legacy unresolved spelling
+	if err := reg.save(data); err != nil {
+		t.Fatalf("save: %v", err)
+	}
+
+	if removed, err := ForgetProject(link); err != nil || !removed {
+		t.Fatalf("ForgetProject(link) = %v, %v", removed, err)
+	}
+	if left := reg.load().Projects; len(left) != 0 {
+		t.Fatalf("alias entries left behind: %v", left)
+	}
+}

@@ -737,6 +737,26 @@ func (s *Service) ProjectOpenWithHost(ctx context.Context, hostID, root string) 
 	return cli.ProjectOpenWithHost(ctx, hostID, root)
 }
 
+// ProjectForget removes a project from the sidebar list. The daemon keeps its
+// chats on disk, so opening the folder again restores them.
+func (s *Service) ProjectForget(ctx context.Context, hostID, root string) (*protocol.OKResult, error) {
+	cli, _, err := s.ensureClient(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return cli.ProjectForget(ctx, protocol.ProjectForgetParams{Root: root, HostID: hostID})
+}
+
+// SessionDelete permanently deletes a saved session by exact ID. The daemon
+// refuses while the session is live, so callers close it first.
+func (s *Service) SessionDelete(ctx context.Context, hostID, root, sessionID string) (*protocol.OKResult, error) {
+	cli, _, err := s.ensureClient(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return cli.SessionDelete(ctx, protocol.SessionDeleteParams{Root: root, HostID: hostID, SessionID: sessionID})
+}
+
 func (s *Service) ProjectCreate(ctx context.Context, path string, gitInit bool) (*protocol.ProjectRef, error) {
 	return s.ProjectCreateWithHost(ctx, "", path, gitInit)
 }

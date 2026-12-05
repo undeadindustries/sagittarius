@@ -118,6 +118,40 @@ func (r *projectRegistry) shortID(projectPath string) (string, error) {
 	return slug, nil
 }
 
+// forget drops every registry key that canonicalizes to projectPath. It runs
+// under the registry lock so it cannot race a concurrent shortID write.
+func (r *projectRegistry) forget(projectPath string) (bool, error) {
+	normalized, err := r.normalizePath(projectPath)
+	if err != nil {
+		return false, err
+	}
+	release, err := r.acquireLock()
+	if err != nil {
+		return false, err
+	}
+	defer release()
+
+	data := r.load()
+	removed := false
+	for key := range data.Projects {
+		canonical, cErr := r.normalizePath(key)
+		if cErr != nil {
+			canonical = key
+		}
+		if canonical == normalized || key == normalized {
+			delete(data.Projects, key)
+			removed = true
+		}
+	}
+	if !removed {
+		return false, nil
+	}
+	if err := r.save(data); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
 func (r *projectRegistry) load() registryData {
 	raw, err := os.ReadFile(r.registryPath)
 	if err != nil {

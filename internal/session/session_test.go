@@ -330,6 +330,57 @@ func TestDeleteSession(t *testing.T) {
 	}
 }
 
+// TestDeleteSessionByID verifies exact-ID deletion removes every file that
+// shares the ID (so dedupe cannot resurrect an older copy) and nothing else.
+func TestDeleteSessionByID(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	hash := session.ProjectHash(dir)
+	target := session.NewRecorder(dir, "delete-me-1234", hash, "main")
+	target.RecordUserMessage("goodbye")
+	other := session.NewRecorder(dir, "keep-me-5678", hash, "main")
+	other.RecordUserMessage("stay")
+
+	raw, err := os.ReadFile(target.FilePath())
+	if err != nil {
+		t.Fatalf("read target: %v", err)
+	}
+	dup := filepath.Join(dir, "session-duplicate-copy.jsonl")
+	if err := os.WriteFile(dup, raw, 0o600); err != nil {
+		t.Fatalf("write duplicate: %v", err)
+	}
+
+	for _, bad := range []string{"", "  ", "delete-me", "1"} {
+		n, err := session.DeleteSessionByID(dir, bad)
+		if n != 0 {
+			t.Fatalf("DeleteSessionByID(%q) removed %d files; want 0", bad, n)
+		}
+		if strings.TrimSpace(bad) == "" && err == nil {
+			t.Fatalf("DeleteSessionByID(%q) should reject an empty id", bad)
+		}
+	}
+
+	n, err := session.DeleteSessionByID(dir, "delete-me-1234")
+	if err != nil {
+		t.Fatalf("DeleteSessionByID: %v", err)
+	}
+	if n != 2 {
+		t.Fatalf("removed %d files; want 2 (original + duplicate)", n)
+	}
+	infos, err := session.ListSessions(dir, "")
+	if err != nil {
+		t.Fatalf("ListSessions: %v", err)
+	}
+	if len(infos) != 1 || infos[0].ID != "keep-me-5678" {
+		t.Fatalf("remaining sessions = %+v; want only keep-me-5678", infos)
+	}
+
+	if n, err := session.DeleteSessionByID(filepath.Join(dir, "missing"), "x"); err != nil || n != 0 {
+		t.Fatalf("missing dir = %d, %v; want 0, nil", n, err)
+	}
+}
+
 // TestFormatSessionList verifies the human-readable output format.
 func TestFormatSessionList(t *testing.T) {
 	t.Parallel()

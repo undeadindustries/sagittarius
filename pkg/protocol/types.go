@@ -100,6 +100,23 @@ type ProjectOpenParams struct {
 	HostID string `json:"hostId,omitempty"`
 }
 
+// ProjectForgetParams is the payload for project/forget. It removes the
+// project from the registry only; chats and snapshots stay on disk and come
+// back when the folder is opened again.
+type ProjectForgetParams struct {
+	Root   string `json:"root"`
+	HostID string `json:"hostId,omitempty"`
+}
+
+// SessionDeleteParams is the payload for session/delete. SessionID must
+// match a saved session exactly (no index or prefix), and the session must
+// not be live.
+type SessionDeleteParams struct {
+	Root      string `json:"root"`
+	HostID    string `json:"hostId,omitempty"`
+	SessionID string `json:"sessionId"`
+}
+
 // ProjectCreateParams creates a workspace directory (with optional git init).
 type ProjectCreateParams struct {
 	Path    string `json:"path"`

@@ -31,6 +31,25 @@ func (c *Client) ProjectCreateWithHost(ctx context.Context, hostID, path string,
 	return &out, nil
 }
 
+// ProjectForget removes a local or remote project from the daemon's project
+// list. Its chats stay on disk and return when the folder is opened again.
+func (c *Client) ProjectForget(ctx context.Context, p protocol.ProjectForgetParams) (*protocol.OKResult, error) {
+	var out protocol.OKResult
+	if err := c.conn.Call(ctx, protocol.MethodProjectForget, p, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// SessionDelete permanently removes a saved, non-live session by exact ID.
+func (c *Client) SessionDelete(ctx context.Context, p protocol.SessionDeleteParams) (*protocol.OKResult, error) {
+	var out protocol.OKResult
+	if err := c.conn.Call(ctx, protocol.MethodSessionDelete, p, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
 // SessionListFiltered lists persisted and live sessions filtered by Root,
 // HostID, and/or Scope.
 func (c *Client) SessionListFiltered(ctx context.Context, p protocol.SessionListParams) (*protocol.SessionListResult, error) {
