@@ -12,6 +12,7 @@ builds:
     goos:
       - linux
       - darwin
+      - windows
     goarch:
       - amd64
       - arm64
@@ -25,8 +26,12 @@ builds:
       - -s -w -X github.com/undeadindustries/sagittarius/internal/version.Version={{.Version}} -X github.com/undeadindustries/sagittarius/internal/version.Commit={{.ShortCommit}} -X github.com/undeadindustries/sagittarius/internal/version.BuildDate={{.Date}}
 
 archives:
-  - format: tar.gz
+  - formats: [tar.gz]
     name_template: "sagittarius_{{.Version}}_{{.Os}}_{{.Arch}}"
+    # Windows users expect .zip; Explorer opens it without extra tools.
+    format_overrides:
+      - goos: windows
+        formats: [zip]
     files:
       - LICENSE
       - README.md

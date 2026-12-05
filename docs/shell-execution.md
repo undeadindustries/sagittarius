@@ -2,6 +2,10 @@
 
 Sagittarius implements a robust, feature-complete shell execution system designed for agentic AI usage, reaching parity with and exceeding `gemini-cli`.
 
+## Windows hosts
+
+On a Windows host the shell tool runs PowerShell (`pwsh`, or Windows PowerShell 5.1 when `pwsh` is missing) in a ConPTY pseudo-terminal instead of `bash -c` in a Unix PTY. Commands are passed with `-EncodedCommand`, so one command is limited to roughly 12,000 characters. The rest of this page describes the Unix behaviour; see [desktop.md](desktop.md#shell-commands-on-windows) for the Windows details.
+
 ## Features
 
 1. **PTY Emulation & Headless VT**

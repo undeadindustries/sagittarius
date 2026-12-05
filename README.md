@@ -41,7 +41,7 @@ brew install undeadindustries/tap/sagittarius
 
 ### GitHub Releases
 
-[GitHub Releases](https://github.com/undeadindustries/sagittarius/releases) has binaries for Linux and macOS (amd64 and arm64). This script finds your platform and the latest release, then installs into `/usr/local/bin`:
+[GitHub Releases](https://github.com/undeadindustries/sagittarius/releases) has binaries for Linux, macOS, and Windows (amd64 and arm64). Windows builds come as `.zip` files. On Linux or macOS, this script finds your platform and the latest release, then installs into `/usr/local/bin`:
 
 ```bash
 VERSION=$(curl -sS https://api.github.com/repos/undeadindustries/sagittarius/releases/latest \
@@ -65,6 +65,10 @@ The macOS binaries are not signed with an Apple Developer account, so Gatekeeper
 ```bash
 sudo xattr -d com.apple.quarantine /usr/local/bin/sagittarius
 ```
+
+### Desktop app
+
+There is also a desktop app for macOS, Linux (`.deb` and `.tar.gz`), and Windows (`.zip`). It runs your sessions in the same background daemon the TUI can attach to. See [docs/desktop.md](docs/desktop.md) for install steps, the Linux GPU switch, and how the shell works on Windows (PowerShell instead of bash).
 
 ### From source
 

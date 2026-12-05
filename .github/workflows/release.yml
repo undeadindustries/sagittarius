@@ -8,6 +8,11 @@ on:
 permissions:
   contents: write
 
+env:
+  GO_VERSION: "1.27.4"
+  NODE_VERSION: "24"
+  GO_TAGS: grammar_set_core
+
 jobs:
   release:
     name: Build & Release
@@ -21,14 +26,14 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@v5
         with:
-          go-version: "1.27.4"
+          go-version: ${{ env.GO_VERSION }}
           cache: true
 
       - name: Run tests
-        run: go test ./...
+        run: go test -tags "$GO_TAGS" ./...
 
       - name: Run vet
-        run: go vet ./...
+        run: go vet -tags "$GO_TAGS" ./...
 
       - name: Run GoReleaser
         uses: goreleaser/goreleaser-action@v6
@@ -39,3 +44,111 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           HOMEBREW_TAP_GITHUB_TOKEN: ${{ secrets.HOMEBREW_TAP_GITHUB_TOKEN }}
+
+  # The desktop GUI needs cgo against GTK4/WebKitGTK 6 on Linux, so each
+  # architecture builds natively. Assets are attached to the GoReleaser release.
+  desktop-linux:
+    name: Desktop (Linux ${{ matrix.arch }})
+    needs: release
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: true
+          cache-dependency-path: |
+            go.sum
+            desktop/go.sum
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: desktop/frontend/package-lock.json
+
+      - name: Install GTK4 and WebKitGTK 6
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libgtk-4-dev libwebkitgtk-6.0-dev
+
+      - name: Package
+        run: |
+          make desktop-linux-dist VERSION="${GITHUB_REF_NAME}"
+          (cd dist/linux && sha256sum -- * > "../SHA256SUMS-desktop-linux-${{ matrix.arch }}.txt")
+
+      - name: Upload to release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release upload "${GITHUB_REF_NAME}" dist/linux/* "dist/SHA256SUMS-desktop-linux-${{ matrix.arch }}.txt" --clobber
+
+  # Wails on Windows is pure Go, so both architectures cross-build on one runner.
+  desktop-windows:
+    name: Desktop (Windows)
+    needs: release
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: true
+          cache-dependency-path: |
+            go.sum
+            desktop/go.sum
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: desktop/frontend/package-lock.json
+
+      - name: Build frontend
+        run: |
+          npm --prefix desktop/frontend ci
+          npm --prefix desktop/frontend run build
+
+      - name: Build and zip
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          mkdir -p dist/windows
+          for arch in amd64 arm64; do
+            stage="stage/sagittarius-desktop_${version}_windows_${arch}"
+            mkdir -p "$stage"
+            GOOS=windows GOARCH="$arch" CGO_ENABLED=0 go build -tags "$GO_TAGS" \
+              -ldflags "-s -w -X github.com/undeadindustries/sagittarius/internal/version.Version=${version}" \
+              -o "$stage/sagittarius.exe" ./cmd/sagittarius
+            GOOS=windows GOARCH="$arch" CGO_ENABLED=0 go build -C desktop \
+              -ldflags "-s -w -H=windowsgui -X main.BuildVersion=${GITHUB_REF_NAME}" \
+              -o "../$stage/sagittarius-desktop.exe" .
+            cp LICENSE README.md "$stage/"
+            pwsh -NoProfile -Command "Compress-Archive -Path '$stage/*' -DestinationPath 'dist/windows/$(basename "$stage").zip'"
+          done
+          (cd dist/windows && sha256sum -- *.zip > SHA256SUMS-desktop-windows.txt)
+          ls -l dist/windows
+
+      - name: Upload to release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release upload "${GITHUB_REF_NAME}" dist/windows/*.zip dist/windows/SHA256SUMS-desktop-windows.txt --clobber

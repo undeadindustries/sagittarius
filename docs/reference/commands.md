@@ -1058,6 +1058,7 @@ Manage SSH remote host profiles and provision remote `sagittarius` binaries (see
 Control the local per-user Protocol v2 multi-session daemon:
 
 - `sagittarius daemon [run|status|stop|install|uninstall] [--socket <path>] [--when-idle]`
+- `install` writes a launchd agent on macOS, a systemd `--user` unit on Linux, or a `sagittarius-daemon.cmd` script in the Startup folder on Windows. None of them need administrator rights. See [desktop.md](../desktop.md#daemon-on-windows).
 - `sagittarius daemon bridge [--socket <path>]`: Pipe non-TTY SSH stdio to the user's Unix daemon socket for consented brain-remote sessions without opening a TCP listener.
 - `sagittarius daemon tls init [--name <ca>] [--san <host-or-ip>,...] [--force-rotate]`: Initialize the per-daemon local CA (private key stored in keychain/credentials), server certificate, and empty client registry. See [tcp-listener.md](../tcp-listener.md).
 - `sagittarius daemon tls enroll --name <client> --cap <read|prompt|approve|admin[,...]> (--csr <file> [--cert-out <file>] | --out <bundle>) [--days 365]`: Sign and pin a client certificate.
