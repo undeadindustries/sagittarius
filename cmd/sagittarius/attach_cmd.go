@@ -10,6 +10,8 @@ import (
 	"strings"
 	"time"
 
+	"golang.org/x/term"
+
 	"github.com/undeadindustries/sagittarius/internal/agent"
 	tuiclient "github.com/undeadindustries/sagittarius/internal/client"
 	"github.com/undeadindustries/sagittarius/internal/config"
@@ -23,7 +25,6 @@ import (
 	"github.com/undeadindustries/sagittarius/internal/version"
 	"github.com/undeadindustries/sagittarius/pkg/client"
 	"github.com/undeadindustries/sagittarius/pkg/protocol"
-	"golang.org/x/term"
 )
 
 func runBrainRemoteInteractive(screenReader, debug bool, opts runnerOptions) int {
