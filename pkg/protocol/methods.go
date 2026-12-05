@@ -14,8 +14,9 @@ const DefaultMaxImageBytes = 5 * 1024 * 1024
 const (
 	MethodInitialize = "initialize"
 
-	MethodDaemonInfo     = "daemon/info"
-	MethodDaemonShutdown = "daemon/shutdown"
+	MethodDaemonInfo      = "daemon/info"
+	MethodDaemonShutdown  = "daemon/shutdown"
+	MethodDaemonTLSReload = "daemon/tls.reload"
 
 	MethodProjectList   = "project/list"
 	MethodProjectOpen   = "project/open"
@@ -133,18 +134,19 @@ const (
 
 // Application JSON-RPC error codes.
 const (
-	ErrCodeVersionMismatch  = -32001
-	ErrCodeUnknownSession   = -32002
-	ErrCodeWorkspaceReq     = -32003
-	ErrCodeTurnInProgress   = -32004
-	ErrCodeInvalidImage     = -32005
-	ErrCodeFrameTooLarge    = -32006
-	ErrCodeAlreadyResolved  = -32007
-	ErrCodeSettingsConflict = -32008
-	ErrCodePermissionDenied = -32009
-	ErrCodeHostUnavailable  = -32010
-	ErrCodeHostVersionSkew  = -32011
-	ErrCodeConsentRequired  = -32012
+	ErrCodeVersionMismatch    = -32001
+	ErrCodeUnknownSession     = -32002
+	ErrCodeWorkspaceReq       = -32003
+	ErrCodeTurnInProgress     = -32004
+	ErrCodeInvalidImage       = -32005
+	ErrCodeFrameTooLarge      = -32006
+	ErrCodeAlreadyResolved    = -32007
+	ErrCodeSettingsConflict   = -32008
+	ErrCodePermissionDenied   = -32009
+	ErrCodeHostUnavailable    = -32010
+	ErrCodeHostVersionSkew    = -32011
+	ErrCodeConsentRequired    = -32012
+	ErrCodeCapabilityRequired = -32013
 )
 
 // ContentBlock types (MCP/ACP-aligned).

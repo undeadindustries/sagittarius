@@ -680,14 +680,20 @@ func (s *Server) openBrainRemoteSession(ctx context.Context, ws storage.Workspac
 // a brain-remote proxiedRemoteSession is forwarded transparently to the remote
 // host's daemon.
 func (s *Server) registerSessionAware(conn *jsonrpc.Conn, method string, local jsonrpc.Handler) {
-	conn.Handle(method, func(ctx context.Context, raw json.RawMessage) (any, error) {
+	s.registerGuarded(conn, method, func(ctx context.Context, raw json.RawMessage) (any, error) {
+		fwdRaw := raw
+		if method == protocol.MethodInteractionRespond {
+			if p := principalFrom(ctx); p.transport == transportTCP {
+				fwdRaw = rewriteInteractionClientID(raw, p.certName)
+			}
+		}
 		if len(raw) > 0 {
 			var probe struct {
 				SessionID string `json:"sessionId"`
 			}
 			if json.Unmarshal(raw, &probe) == nil && strings.TrimSpace(probe.SessionID) != "" {
 				if ps := s.lookupProxiedSession(probe.SessionID); ps != nil {
-					return ps.forwardRPC(ctx, method, raw)
+					return ps.forwardRPC(ctx, method, fwdRaw)
 				}
 			}
 		}
@@ -700,7 +706,7 @@ func (s *Server) registerSessionAware(conn *jsonrpc.Conn, method string, local j
 			}
 			s.mu.Unlock()
 			for _, ps := range proxied {
-				if fwdRes, fwdErr := ps.forwardRPC(ctx, method, raw); fwdErr == nil {
+				if fwdRes, fwdErr := ps.forwardRPC(ctx, method, fwdRaw); fwdErr == nil {
 					return fwdRes, nil
 				}
 			}

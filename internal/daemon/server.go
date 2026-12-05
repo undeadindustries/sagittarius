@@ -261,6 +261,7 @@ func (s *Server) serveRawConn(ctx context.Context, rawConn net.Conn) {
 			_ = rawConn.Close()
 			return
 		}
+		ctx = withPrincipal(ctx, localPrincipal(transportUnix))
 	}
 	s.ServeStream(ctx, rawConn)
 }
@@ -622,25 +623,25 @@ func (s *Server) descriptor(drainIfIdle bool) protocol.DaemonDescriptor {
 }
 
 func (s *Server) registerHandlers(conn *jsonrpc.Conn) {
-	conn.Handle(protocol.MethodInitialize, s.handleInitialize)
-	conn.Handle(protocol.MethodDaemonInfo, s.handleDaemonInfo)
-	conn.Handle(protocol.MethodDaemonShutdown, s.handleDaemonShutdown)
+	s.registerGuarded(conn, protocol.MethodInitialize, s.handleInitialize)
+	s.registerGuarded(conn, protocol.MethodDaemonInfo, s.handleDaemonInfo)
+	s.registerGuarded(conn, protocol.MethodDaemonShutdown, s.handleDaemonShutdown)
 
-	conn.Handle(protocol.MethodProjectList, s.handleProjectList)
-	conn.Handle(protocol.MethodProjectOpen, s.handleProjectOpen)
-	conn.Handle(protocol.MethodProjectCreate, s.handleProjectCreate)
+	s.registerGuarded(conn, protocol.MethodProjectList, s.handleProjectList)
+	s.registerGuarded(conn, protocol.MethodProjectOpen, s.handleProjectOpen)
+	s.registerGuarded(conn, protocol.MethodProjectCreate, s.handleProjectCreate)
 
-	conn.Handle(protocol.MethodSessionList, s.handleSessionList)
-	conn.Handle(protocol.MethodSessionNew, s.handleSessionNew)
-	conn.Handle(protocol.MethodSessionResume, s.handleSessionResume)
-	conn.Handle(protocol.MethodSessionAttach, func(ctx context.Context, raw json.RawMessage) (any, error) {
+	s.registerGuarded(conn, protocol.MethodSessionList, s.handleSessionList)
+	s.registerGuarded(conn, protocol.MethodSessionNew, s.handleSessionNew)
+	s.registerGuarded(conn, protocol.MethodSessionResume, s.handleSessionResume)
+	s.registerGuarded(conn, protocol.MethodSessionAttach, func(ctx context.Context, raw json.RawMessage) (any, error) {
 		return s.handleSessionAttach(ctx, conn, raw)
 	})
-	conn.Handle(protocol.MethodSessionDetach, func(ctx context.Context, raw json.RawMessage) (any, error) {
+	s.registerGuarded(conn, protocol.MethodSessionDetach, func(ctx context.Context, raw json.RawMessage) (any, error) {
 		return s.handleSessionDetach(ctx, conn, raw)
 	})
-	conn.Handle(protocol.MethodSessionClose, s.handleSessionClose)
-	conn.Handle(protocol.MethodSessionSnapshot, s.handleSessionSnapshot)
+	s.registerGuarded(conn, protocol.MethodSessionClose, s.handleSessionClose)
+	s.registerGuarded(conn, protocol.MethodSessionSnapshot, s.handleSessionSnapshot)
 
 	s.registerSessionAware(conn, protocol.MethodSessionPrompt, s.handleSessionPrompt)
 	s.registerSessionAware(conn, protocol.MethodSessionCancel, s.handleSessionCancel)
@@ -650,10 +651,10 @@ func (s *Server) registerHandlers(conn *jsonrpc.Conn) {
 	s.registerSessionAware(conn, protocol.MethodOpsInvoke, s.handleOpsInvoke)
 	s.registerSessionAware(conn, protocol.MethodComplete, s.handleComplete)
 
-	conn.Handle(protocol.MethodSettingsSchema, s.handleSettingsSchema)
-	conn.Handle(protocol.MethodSettingsGet, s.handleSettingsGet)
-	conn.Handle(protocol.MethodSettingsSet, s.handleSettingsSet)
-	conn.Handle(protocol.MethodSettingsClear, s.handleSettingsClear)
+	s.registerGuarded(conn, protocol.MethodSettingsSchema, s.handleSettingsSchema)
+	s.registerGuarded(conn, protocol.MethodSettingsGet, s.handleSettingsGet)
+	s.registerGuarded(conn, protocol.MethodSettingsSet, s.handleSettingsSet)
+	s.registerGuarded(conn, protocol.MethodSettingsClear, s.handleSettingsClear)
 
 	s.registerOverlayHandlers(conn)
 	s.registerRemoteHandlers(conn)
@@ -1509,10 +1510,15 @@ func (s *Server) handleSessionCancel(_ context.Context, raw json.RawMessage) (an
 	return map[string]bool{"ok": true}, nil
 }
 
-func (s *Server) handleInteractionRespond(_ context.Context, raw json.RawMessage) (any, error) {
+func (s *Server) handleInteractionRespond(ctx context.Context, raw json.RawMessage) (any, error) {
 	var in protocol.InteractionRespondParams
 	if err := json.Unmarshal(raw, &in); err != nil {
 		return nil, &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: err.Error()}
+	}
+	if p := principalFrom(ctx); p.transport == transportTCP {
+		// Ignore client-supplied clientId over TCP so audit trails always
+		// record the authenticated certificate name.
+		in.ClientID = p.certName
 	}
 	if strings.TrimSpace(in.InteractionID) == "" {
 		return nil, &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: "interactionId is required"}

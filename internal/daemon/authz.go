@@ -1,0 +1,419 @@
+package daemon
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"strings"
+
+	"github.com/undeadindustries/sagittarius/internal/tlsca"
+	"github.com/undeadindustries/sagittarius/pkg/protocol"
+	"github.com/undeadindustries/sagittarius/pkg/protocol/jsonrpc"
+)
+
+type transportKind string
+
+const (
+	transportUnix   transportKind = "unix"
+	transportTCP    transportKind = "tcp"
+	transportStream transportKind = "stream"
+)
+
+// principal identifies the authenticated caller attached to a JSON-RPC
+// connection context. Unix and in-process streams belong to the local user and
+// receive all capabilities; TCP + mTLS peers carry their enrolled certificate
+// name, fingerprint, and effective capability intersection.
+type principal struct {
+	transport   transportKind
+	certName    string
+	fingerprint string
+	remoteAddr  string
+	caps        []tlsca.Cap
+}
+
+func localPrincipal(kind transportKind) principal {
+	return principal{
+		transport: kind,
+		certName:  "local",
+		caps:      tlsca.AllCaps(),
+	}
+}
+
+func (p principal) isLocal() bool {
+	return p.transport == transportUnix || p.transport == transportStream
+}
+
+func (p principal) hasCap(need tlsca.Cap) bool {
+	if p.isLocal() {
+		return true
+	}
+	return tlsca.HasCap(p.caps, need)
+}
+
+type principalCtxKey struct{}
+
+func withPrincipal(ctx context.Context, p principal) context.Context {
+	return context.WithValue(ctx, principalCtxKey{}, p)
+}
+
+// principalFrom returns the authenticated principal attached to ctx. If a
+// caller invokes ServeStream directly without attaching a principal, it
+// defaults to localPrincipal(transportStream) (used by in-process tests and
+// pipes); TCP connections always explicitly attach a transportTCP principal.
+func principalFrom(ctx context.Context) principal {
+	if p, ok := ctx.Value(principalCtxKey{}).(principal); ok && p.transport != "" {
+		return p
+	}
+	return localPrincipal(transportStream)
+}
+
+// methodPolicyKind classifies how a daemon JSON-RPC method is authorized over
+// the TCP + mTLS listener.
+type methodPolicyKind int
+
+const (
+	policyDeny methodPolicyKind = iota
+	policyCap
+	policyLocalOnly
+)
+
+type methodPolicy struct {
+	kind methodPolicyKind
+	cap  tlsca.Cap
+}
+
+// promptSafeOps lists read-only or session-local slash operations that a
+// prompt-capable TCP certificate may invoke through ops/invoke. Every other
+// slash operation requires CapAdmin because slash commands can mutate settings,
+// MCP servers, hooks, or memory.
+var promptSafeOps = map[string]bool{
+	"diff":     true,
+	"undo":     true,
+	"compress": true,
+	"clear":    true,
+	"stats":    true,
+}
+
+// daemonMethodPolicies classifies every client-to-daemon JSON-RPC method.
+// Any method missing from this map is denied over TCP (fail-closed) with
+// ErrCodePermissionDenied. TestEveryProtocolMethodClassified enforces full
+// coverage against pkg/protocol/methods.go.
+var daemonMethodPolicies = map[string]methodPolicy{
+	protocol.MethodInitialize: {kind: policyCap, cap: tlsca.CapRead},
+
+	protocol.MethodDaemonInfo:      {kind: policyCap, cap: tlsca.CapRead},
+	protocol.MethodDaemonShutdown:  {kind: policyCap, cap: tlsca.CapAdmin},
+	protocol.MethodDaemonTLSReload: {kind: policyLocalOnly},
+
+	protocol.MethodProjectList:   {kind: policyCap, cap: tlsca.CapRead},
+	protocol.MethodProjectOpen:   {kind: policyCap, cap: tlsca.CapPrompt},
+	protocol.MethodProjectCreate: {kind: policyCap, cap: tlsca.CapPrompt},
+
+	protocol.MethodSessionList:     {kind: policyCap, cap: tlsca.CapRead},
+	protocol.MethodSessionNew:      {kind: policyCap, cap: tlsca.CapPrompt},
+	protocol.MethodSessionResume:   {kind: policyCap, cap: tlsca.CapPrompt},
+	protocol.MethodSessionAttach:   {kind: policyCap, cap: tlsca.CapRead},
+	protocol.MethodSessionDetach:   {kind: policyCap, cap: tlsca.CapRead},
+	protocol.MethodSessionClose:    {kind: policyCap, cap: tlsca.CapPrompt},
+	protocol.MethodSessionSnapshot: {kind: policyCap, cap: tlsca.CapRead},
+
+	protocol.MethodSessionPrompt: {kind: policyCap, cap: tlsca.CapPrompt},
+	protocol.MethodSessionCancel: {kind: policyCap, cap: tlsca.CapPrompt},
+
+	protocol.MethodInteractionRespond: {kind: policyCap, cap: tlsca.CapPrompt},
+
+	protocol.MethodOpsList:   {kind: policyCap, cap: tlsca.CapRead},
+	protocol.MethodOpsInvoke: {kind: policyCap, cap: tlsca.CapAdmin},
+	protocol.MethodComplete:  {kind: policyCap, cap: tlsca.CapRead},
+
+	protocol.MethodSettingsSchema: {kind: policyCap, cap: tlsca.CapRead},
+	protocol.MethodSettingsGet:    {kind: policyCap, cap: tlsca.CapRead},
+	protocol.MethodSettingsSet:    {kind: policyCap, cap: tlsca.CapAdmin},
+	protocol.MethodSettingsClear:  {kind: policyCap, cap: tlsca.CapAdmin},
+
+	protocol.MethodSessionYolo:    {kind: policyCap, cap: tlsca.CapApprove},
+	protocol.MethodShellInput:     {kind: policyCap, cap: tlsca.CapPrompt},
+	protocol.MethodSubagentCancel: {kind: policyCap, cap: tlsca.CapPrompt},
+
+	protocol.MethodProvidersList:         {kind: policyCap, cap: tlsca.CapRead},
+	protocol.MethodProvidersSwitch:       {kind: policyCap, cap: tlsca.CapAdmin},
+	protocol.MethodProvidersSaveCustom:   {kind: policyCap, cap: tlsca.CapAdmin},
+	protocol.MethodProvidersRemoveCustom: {kind: policyCap, cap: tlsca.CapAdmin},
+	protocol.MethodProvidersSecret:       {kind: policyCap, cap: tlsca.CapAdmin},
+	protocol.MethodProvidersSetting:      {kind: policyCap, cap: tlsca.CapAdmin},
+	protocol.MethodProvidersDiscover:     {kind: policyCap, cap: tlsca.CapAdmin},
+	protocol.MethodProvidersCurate:       {kind: policyCap, cap: tlsca.CapAdmin},
+	protocol.MethodProvidersTest:         {kind: policyCap, cap: tlsca.CapAdmin},
+
+	protocol.MethodOnboardingPrepare:  {kind: policyCap, cap: tlsca.CapAdmin},
+	protocol.MethodOnboardingComplete: {kind: policyCap, cap: tlsca.CapAdmin},
+
+	protocol.MethodModelsList:     {kind: policyCap, cap: tlsca.CapRead},
+	protocol.MethodModelsSelect:   {kind: policyCap, cap: tlsca.CapPrompt},
+	protocol.MethodModelsSetting:  {kind: policyCap, cap: tlsca.CapAdmin},
+	protocol.MethodReasoningCycle: {kind: policyCap, cap: tlsca.CapPrompt},
+
+	protocol.MethodModesGet: {kind: policyCap, cap: tlsca.CapRead},
+	protocol.MethodModesSet: {kind: policyCap, cap: tlsca.CapPrompt},
+
+	protocol.MethodMCPList:   {kind: policyCap, cap: tlsca.CapRead},
+	protocol.MethodMCPSave:   {kind: policyCap, cap: tlsca.CapAdmin},
+	protocol.MethodMCPRemove: {kind: policyCap, cap: tlsca.CapAdmin},
+	protocol.MethodMCPToggle: {kind: policyCap, cap: tlsca.CapAdmin},
+	protocol.MethodMCPReload: {kind: policyCap, cap: tlsca.CapAdmin},
+
+	protocol.MethodToolsList:   {kind: policyCap, cap: tlsca.CapRead},
+	protocol.MethodToolsToggle: {kind: policyCap, cap: tlsca.CapAdmin},
+	protocol.MethodToolsReload: {kind: policyCap, cap: tlsca.CapAdmin},
+
+	protocol.MethodPromptsList:   {kind: policyCap, cap: tlsca.CapRead},
+	protocol.MethodPromptsGet:    {kind: policyCap, cap: tlsca.CapRead},
+	protocol.MethodPromptsSelect: {kind: policyCap, cap: tlsca.CapAdmin},
+	protocol.MethodPromptsSave:   {kind: policyCap, cap: tlsca.CapAdmin},
+	protocol.MethodPromptsDelete: {kind: policyCap, cap: tlsca.CapAdmin},
+
+	protocol.MethodBgProcList:   {kind: policyCap, cap: tlsca.CapRead},
+	protocol.MethodBgProcOutput: {kind: policyCap, cap: tlsca.CapRead},
+	protocol.MethodBgProcKill:   {kind: policyCap, cap: tlsca.CapPrompt},
+
+	protocol.MethodRemoteList:      {kind: policyCap, cap: tlsca.CapRead},
+	protocol.MethodRemoteSave:      {kind: policyCap, cap: tlsca.CapAdmin},
+	protocol.MethodRemoteRemove:    {kind: policyCap, cap: tlsca.CapAdmin},
+	protocol.MethodRemoteTest:      {kind: policyCap, cap: tlsca.CapApprove},
+	protocol.MethodRemoteProvision: {kind: policyCap, cap: tlsca.CapAdmin},
+	protocol.MethodRemoteBrowse:    {kind: policyCap, cap: tlsca.CapApprove},
+}
+
+// registerGuarded registers method on conn wrapped in authorization middleware.
+func (s *Server) registerGuarded(conn *jsonrpc.Conn, method string, h jsonrpc.Handler) {
+	conn.Handle(method, s.guard(method, h))
+}
+
+func (s *Server) guard(method string, h jsonrpc.Handler) jsonrpc.Handler {
+	return func(ctx context.Context, raw json.RawMessage) (any, error) {
+		if err := s.authorize(ctx, method, raw); err != nil {
+			return nil, err
+		}
+		return h(ctx, raw)
+	}
+}
+
+func (s *Server) authorize(ctx context.Context, method string, raw json.RawMessage) error {
+	p := principalFrom(ctx)
+	if p.isLocal() {
+		return nil
+	}
+
+	pol, ok := daemonMethodPolicies[method]
+	if !ok {
+		s.auditDenied(p, method, "unclassified method")
+		return &jsonrpc.RPCError{
+			Code:    protocol.ErrCodePermissionDenied,
+			Message: fmt.Sprintf("method %q is not permitted over TCP", method),
+		}
+	}
+	if pol.kind == policyLocalOnly || pol.kind == policyDeny {
+		s.auditDenied(p, method, "local-only method")
+		return &jsonrpc.RPCError{
+			Code:    protocol.ErrCodePermissionDenied,
+			Message: fmt.Sprintf("method %q is permitted only on the local Unix socket", method),
+		}
+	}
+
+	need, err := s.requiredCapForCall(method, pol.cap, raw)
+	if err != nil {
+		return err
+	}
+	if !p.hasCap(need) {
+		s.auditDenied(p, method, "missing capability "+string(need))
+		return &jsonrpc.RPCError{
+			Code:    protocol.ErrCodeCapabilityRequired,
+			Message: fmt.Sprintf("method %q requires capability %q (client cert %q has %v)", method, need, p.certName, tlsca.CapStrings(p.caps)),
+		}
+	}
+	if need == tlsca.CapApprove || need == tlsca.CapAdmin {
+		s.logger.Info("tcp privileged rpc allowed",
+			"cert", p.certName,
+			"fingerprint", tlsca.ShortFingerprint(p.fingerprint),
+			"remote", p.remoteAddr,
+			"method", method,
+			"requiredCap", string(need),
+		)
+	}
+	return nil
+}
+
+func (s *Server) auditDenied(p principal, method, reason string) {
+	s.logger.Warn("tcp rpc denied",
+		"cert", p.certName,
+		"fingerprint", tlsca.ShortFingerprint(p.fingerprint),
+		"remote", p.remoteAddr,
+		"method", method,
+		"reason", reason,
+	)
+}
+
+func (s *Server) requiredCapForCall(method string, base tlsca.Cap, raw json.RawMessage) (tlsca.Cap, error) {
+	switch method {
+	case protocol.MethodSessionNew:
+		var in protocol.SessionNewParams
+		if len(raw) > 0 {
+			if err := json.Unmarshal(raw, &in); err != nil {
+				return "", &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: err.Error()}
+			}
+		}
+		if in.Yolo || isElevatedApproval(in.Approval) || isRemoteHostID(in.HostID) {
+			return tlsca.CapApprove, nil
+		}
+		return base, nil
+
+	case protocol.MethodSessionResume:
+		var in protocol.SessionResumeParams
+		if len(raw) > 0 {
+			if err := json.Unmarshal(raw, &in); err != nil {
+				return "", &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: err.Error()}
+			}
+		}
+		if in.Yolo || isElevatedApproval(in.Approval) || isRemoteHostID(in.HostID) {
+			return tlsca.CapApprove, nil
+		}
+		return base, nil
+
+	case protocol.MethodProjectOpen:
+		var in protocol.ProjectOpenParams
+		if len(raw) > 0 {
+			if err := json.Unmarshal(raw, &in); err != nil {
+				return "", &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: err.Error()}
+			}
+		}
+		if isRemoteHostID(in.HostID) {
+			return tlsca.CapApprove, nil
+		}
+		return base, nil
+
+	case protocol.MethodProjectCreate:
+		var in protocol.ProjectCreateParams
+		if len(raw) > 0 {
+			if err := json.Unmarshal(raw, &in); err != nil {
+				return "", &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: err.Error()}
+			}
+		}
+		if isRemoteHostID(in.HostID) || in.GitInit {
+			return tlsca.CapApprove, nil
+		}
+		return base, nil
+
+	case protocol.MethodSettingsGet:
+		var in protocol.SettingsGetParams
+		if len(raw) > 0 {
+			if err := json.Unmarshal(raw, &in); err != nil {
+				return "", &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: err.Error()}
+			}
+		}
+		if isRemoteHostID(in.HostID) {
+			return tlsca.CapApprove, nil
+		}
+		return base, nil
+
+	case protocol.MethodInteractionRespond:
+		var in protocol.InteractionRespondParams
+		if len(raw) > 0 {
+			if err := json.Unmarshal(raw, &in); err != nil {
+				return "", &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: err.Error()}
+			}
+		}
+		// Only a verified local InteractionAsk may be answered with CapPrompt.
+		// Confirmations, proxied brain-remote interactions, and unknown IDs
+		// fail closed to CapApprove.
+		if kind, ok := s.lookupLocalInteractionKind(in.SessionID, in.InteractionID); ok && kind == protocol.InteractionAsk {
+			return tlsca.CapPrompt, nil
+		}
+		return tlsca.CapApprove, nil
+
+	case protocol.MethodOpsInvoke:
+		var in protocol.OpsInvokeParams
+		if len(raw) > 0 {
+			if err := json.Unmarshal(raw, &in); err != nil {
+				return "", &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: err.Error()}
+			}
+		}
+		if isPromptSafeOp(in.Path, in.Op) {
+			return tlsca.CapPrompt, nil
+		}
+		return tlsca.CapAdmin, nil
+
+	default:
+		return base, nil
+	}
+}
+
+func isRemoteHostID(hostID string) bool {
+	h := strings.ToLower(strings.TrimSpace(hostID))
+	return h != "" && h != "local"
+}
+
+func isElevatedApproval(raw string) bool {
+	v := strings.ToLower(strings.TrimSpace(raw))
+	return v != "" && v != "default"
+}
+
+func isPromptSafeOp(path []string, rawOp string) bool {
+	parts := path
+	if len(parts) == 0 && strings.TrimSpace(rawOp) != "" {
+		trimmed := strings.TrimPrefix(strings.TrimSpace(rawOp), "/")
+		parts = strings.Fields(trimmed)
+	}
+	if len(parts) != 1 {
+		return false
+	}
+	return promptSafeOps[strings.ToLower(strings.TrimSpace(parts[0]))]
+}
+
+func (s *Server) lookupLocalInteractionKind(sessionID, interactionID string) (string, bool) {
+	interactionID = strings.TrimSpace(interactionID)
+	if interactionID == "" {
+		return "", false
+	}
+	if sid := strings.TrimSpace(sessionID); sid != "" {
+		s.mu.Lock()
+		ms := s.sessions[sid]
+		s.mu.Unlock()
+		if ms == nil {
+			return "", false
+		}
+		return ms.PendingInteractionKind(interactionID)
+	}
+
+	s.mu.Lock()
+	list := make([]*managedSession, 0, len(s.sessions))
+	for _, ms := range s.sessions {
+		list = append(list, ms)
+	}
+	s.mu.Unlock()
+
+	for _, ms := range list {
+		if kind, ok := ms.PendingInteractionKind(interactionID); ok {
+			return kind, true
+		}
+	}
+	return "", false
+}
+
+// rewriteInteractionClientID replaces clientId in a JSON-RPC interaction/respond
+// payload with certName when forwarding over TCP so remote daemons record the
+// authenticated certificate identity rather than a client-supplied string.
+func rewriteInteractionClientID(raw json.RawMessage, certName string) json.RawMessage {
+	if len(raw) == 0 || strings.TrimSpace(certName) == "" {
+		return raw
+	}
+	var in protocol.InteractionRespondParams
+	if err := json.Unmarshal(raw, &in); err != nil {
+		return raw
+	}
+	in.ClientID = certName
+	encoded, err := json.Marshal(in)
+	if err != nil {
+		return raw
+	}
+	return encoded
+}

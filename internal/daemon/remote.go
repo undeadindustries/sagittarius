@@ -17,12 +17,12 @@ import (
 )
 
 func (s *Server) registerRemoteHandlers(conn *jsonrpc.Conn) {
-	conn.Handle(protocol.MethodRemoteList, s.handleRemoteList)
-	conn.Handle(protocol.MethodRemoteSave, s.handleRemoteSave)
-	conn.Handle(protocol.MethodRemoteRemove, s.handleRemoteRemove)
-	conn.Handle(protocol.MethodRemoteTest, s.handleRemoteTest)
-	conn.Handle(protocol.MethodRemoteProvision, s.handleRemoteProvision)
-	conn.Handle(protocol.MethodRemoteBrowse, s.handleRemoteBrowse)
+	s.registerGuarded(conn, protocol.MethodRemoteList, s.handleRemoteList)
+	s.registerGuarded(conn, protocol.MethodRemoteSave, s.handleRemoteSave)
+	s.registerGuarded(conn, protocol.MethodRemoteRemove, s.handleRemoteRemove)
+	s.registerGuarded(conn, protocol.MethodRemoteTest, s.handleRemoteTest)
+	s.registerGuarded(conn, protocol.MethodRemoteProvision, s.handleRemoteProvision)
+	s.registerGuarded(conn, protocol.MethodRemoteBrowse, s.handleRemoteBrowse)
 }
 
 func (s *Server) onRemoteStateChange(ev remote.StateEvent) {

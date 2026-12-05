@@ -690,6 +690,18 @@ func (ms *managedSession) registerAskInteraction(turnCtx context.Context, turnID
 	}()
 }
 
+// PendingInteractionKind returns the kind ("confirm" or "ask") of a currently
+// pending interaction on ms without mutating it.
+func (ms *managedSession) PendingInteractionKind(id string) (string, bool) {
+	ms.mu.Lock()
+	defer ms.mu.Unlock()
+	pi, ok := ms.interactions[id]
+	if !ok || pi.resolved {
+		return "", false
+	}
+	return pi.payload.Kind, true
+}
+
 func (ms *managedSession) RespondInteraction(in protocol.InteractionRespondParams) error {
 	ms.mu.Lock()
 	pi, ok := ms.interactions[in.InteractionID]
