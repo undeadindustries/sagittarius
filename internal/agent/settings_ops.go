@@ -47,6 +47,9 @@ func ApplyScopedSetting(ctx context.Context, docs *config.Documents, scope confi
 		}
 		return docs.GlobalVersion(), nil
 	case config.ScopeProject:
+		if config.IsGlobalOnlySettingKey(key) {
+			return 0, fmt.Errorf("setting %q is global-only and cannot be set in project settings", key)
+		}
 		if err := docs.MutateProjectIfVersion(ifVersion, func(project, _ *config.Settings) error {
 			return applySettingValue(project, key, value)
 		}); err != nil {
@@ -82,6 +85,9 @@ func ClearScopedSetting(ctx context.Context, docs *config.Documents, scope confi
 		}
 		return docs.GlobalVersion(), nil
 	case config.ScopeProject:
+		if config.IsGlobalOnlySettingKey(key) {
+			return 0, fmt.Errorf("setting %q is global-only and cannot be cleared in project settings", key)
+		}
 		if err := docs.MutateProjectIfVersion(ifVersion, func(project, _ *config.Settings) error {
 			return clearSettingValue(project, key)
 		}); err != nil {

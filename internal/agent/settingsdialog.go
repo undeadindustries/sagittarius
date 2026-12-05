@@ -98,6 +98,15 @@ func listSettings(docs *config.Documents, scope config.SettingScope) []settingsd
 			entries = append(entries, entry)
 			continue
 		}
+		if desc.GlobalOnly && scope == config.ScopeProject {
+			entry.ReadOnly = true
+			if docs.IsDefined(config.ScopeGlobal, desc.Key) {
+				entry.MergedValue = readSettingScopeValue(global, activeProvID, desc.Key)
+				entry.Inherited = entry.MergedValue != ""
+			}
+			entries = append(entries, entry)
+			continue
+		}
 		entry.DefinedHere = docs.IsDefined(scope, desc.Key)
 		if entry.DefinedHere {
 			entry.Value = readSettingScopeValue(scopeSettings, activeProvID, desc.Key)
@@ -127,6 +136,10 @@ func readSettingScopeValue(s *config.Settings, activeProviderID, key string) str
 		return sagDefaultMode(s)
 	case "ui.launch":
 		return uiLaunch(s)
+	case config.DaemonTCPEnabledKey:
+		return daemonTCPEnabled(s)
+	case config.DaemonTCPListenKey:
+		return daemonTCPListen(s)
 	case "ui.theme":
 		return projectUITheme(s)
 	case "ui.screen":
@@ -323,6 +336,14 @@ func applySettingValue(s *config.Settings, key, value string) error {
 		s.Sagittarius.DefaultMode = value
 	case "ui.launch":
 		return s.SetUILaunch(value)
+	case config.DaemonTCPEnabledKey:
+		b, err := strconv.ParseBool(value)
+		if err != nil {
+			return fmt.Errorf("daemon.tcp.enabled must be true/false: %w", err)
+		}
+		return s.SetDaemonTCPEnabled(b)
+	case config.DaemonTCPListenKey:
+		return s.SetDaemonTCPListen(value)
 	case "ui.theme":
 		if err := s.SetUITheme(value); err != nil {
 			return err
@@ -744,6 +765,10 @@ func clearSettingValue(s *config.Settings, key string) error {
 		}
 	case "ui.launch":
 		return s.SetUILaunch("")
+	case config.DaemonTCPEnabledKey:
+		return s.ClearDaemonTCPEnabled()
+	case config.DaemonTCPListenKey:
+		return s.ClearDaemonTCPListen()
 	case "ui.theme":
 		if err := s.SetUITheme(""); err != nil {
 			return err
@@ -1407,6 +1432,35 @@ func symbolsPreferGopls(s *config.Settings) string {
 func pruneSchemas(s *config.Settings) string {
 	if sag := sagOf(s); sag != nil && sag.MCP != nil {
 		return fmtPtrBool(sag.MCP.PruneToolSchemas)
+	}
+	return ""
+}
+
+func rawDaemonTCP(s *config.Settings) *config.DaemonTCPSettings {
+	if s == nil || len(s.Raw) == 0 {
+		return nil
+	}
+	raw, ok := s.Raw["daemon"]
+	if !ok || len(raw) == 0 {
+		return nil
+	}
+	var ds config.DaemonSettings
+	if err := json.Unmarshal(raw, &ds); err != nil {
+		return nil
+	}
+	return ds.TCP
+}
+
+func daemonTCPEnabled(s *config.Settings) string {
+	if tcp := rawDaemonTCP(s); tcp != nil {
+		return strconv.FormatBool(tcp.Enabled)
+	}
+	return ""
+}
+
+func daemonTCPListen(s *config.Settings) string {
+	if tcp := rawDaemonTCP(s); tcp != nil {
+		return strings.TrimSpace(tcp.Listen)
 	}
 	return ""
 }

@@ -44,12 +44,13 @@ func TestListSettingsMatchesSettingsSchemaParity(t *testing.T) {
 		for i := range schema {
 			got := entries[i]
 			want := schema[i]
+			wantReadOnly := want.ReadOnly || (want.GlobalOnly && scope == config.ScopeProject)
 			if got.Key != want.Key ||
 				got.Label != want.Label ||
 				got.Description != want.Description ||
 				got.DefaultValue != want.DefaultValue ||
 				got.Kind != want.Kind ||
-				got.ReadOnly != want.ReadOnly ||
+				got.ReadOnly != wantReadOnly ||
 				!reflect.DeepEqual(got.Choices, want.Choices) {
 				t.Fatalf("scope %s row[%d] mismatch:\ngot  %+v\nwant %+v", scope, i, got, want)
 			}

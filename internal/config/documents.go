@@ -567,6 +567,9 @@ func mergeRaw(global, project map[string]json.RawMessage) map[string]json.RawMes
 		case "remoteHosts":
 			slog.Warn("ignoring project settings field; remoteHosts is global-only")
 			continue
+		case "daemon":
+			slog.Warn("ignoring project settings field; daemon is global-only")
+			continue
 		case "mcpServers":
 			merged[k] = mergeMCPServersRaw(global[k], v)
 		case "hooks":

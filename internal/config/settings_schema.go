@@ -66,6 +66,7 @@ type SettingDescriptor struct {
 	Kind         SettingKind `json:"kind"`
 	Choices      []string    `json:"choices,omitempty"`
 	ReadOnly     bool        `json:"readOnly,omitempty"`
+	GlobalOnly   bool        `json:"globalOnly,omitempty"`
 }
 
 // ActiveProviderIDForSettings returns the normalized active provider id in
@@ -486,6 +487,23 @@ func SettingsSchema(docs *Documents) []SettingDescriptor {
 			Description:  "Truncate descriptions of MCP tools sent to the model to save tokens",
 			DefaultValue: fmtSchemaBool(PruneToolSchemasEnabled(nil, nil)),
 			Kind:         KindBool,
+		},
+
+		{Label: "Daemon (Global Only)", Kind: KindHeader},
+		{
+			Key:          DaemonTCPEnabledKey,
+			Label:        "TCP + mTLS listener (restart required)",
+			Description:  "Opt-in TCP + mutual TLS 1.3 daemon listener (off by default; global only; requires 'sagittarius daemon tls init' and a daemon restart)",
+			DefaultValue: "false",
+			Kind:         KindBool,
+			GlobalOnly:   true,
+		},
+		{
+			Key:         DaemonTCPListenKey,
+			Label:       "TCP bind address (restart required)",
+			Description: "Explicit host:port to bind when TCP listener is enabled (e.g. 127.0.0.1:7464 or <tailscale-ip>:7464; global only; implicit ':port' is rejected)",
+			Kind:        KindString,
+			GlobalOnly:  true,
 		},
 	}
 	return rows

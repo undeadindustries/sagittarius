@@ -394,5 +394,20 @@
     "label": "Prune tool schemas",
     "kind": "bool",
     "defaultValue": "true"
+  },
+  {
+    "label": "Daemon (Global Only)",
+    "kind": "header"
+  },
+  {
+    "key": "daemon.tcp.enabled",
+    "label": "TCP + mTLS listener (restart required)",
+    "kind": "bool",
+    "defaultValue": "false"
+  },
+  {
+    "key": "daemon.tcp.listen",
+    "label": "TCP bind address (restart required)",
+    "kind": "string"
   }
 ]
