@@ -122,6 +122,32 @@ func (r *Runner) swapLiveness(release func(), id string) {
 	r.livenessMu.Unlock()
 }
 
+// followRecorderLiveness moves the liveness lock onto the record the recorder
+// now writes after /clear or /chat fork minted a fresh record ID. Without it
+// the lock stays on the abandoned record, so other processes (and the
+// daemon's session list) report the old conversation as live and the new one
+// as dormant, and the abandoned record cannot be resumed. The new ID is
+// freshly minted, so no other holder can exist; a failed acquire keeps the
+// old lock rather than leaving the runner unregistered.
+func (r *Runner) followRecorderLiveness() {
+	if r.livenessDir == "" || r.sessionRecorder == nil {
+		return
+	}
+	id := r.CurrentSessionID()
+	r.livenessMu.Lock()
+	held, hasLock := r.livenessKey, r.livenessRelease != nil
+	r.livenessMu.Unlock()
+	if id == "" || id == held || !hasLock {
+		return
+	}
+	release := session.Acquire(r.livenessDir, session.LivenessInfo{SessionID: id})
+	if release == nil {
+		slog.Warn("session liveness: could not move lock to rotated record", "session", id)
+		return
+	}
+	r.swapLiveness(release, id)
+}
+
 // releaseLiveness drops the held liveness lock, if any. It is idempotent, so
 // Close and a switch can both call it.
 func (r *Runner) releaseLiveness() {

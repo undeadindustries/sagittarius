@@ -425,12 +425,12 @@ func verifyHostWireConfinementAndPTYOrphans(t *testing.T, fakeSSH, remoteRepo, o
 
 	killDeadline := time.Now().Add(5 * time.Second)
 	for {
-		err := syscall.Kill(bgPID, 0)
+		err := killPID(bgPID, 0)
 		if errors.Is(err, syscall.ESRCH) {
 			break
 		}
 		if time.Now().After(killDeadline) {
-			_ = syscall.Kill(bgPID, syscall.SIGKILL)
+			_ = killPID(bgPID, syscall.SIGKILL)
 			t.Fatalf("orphan PTY child process %d survived SSH disconnect (err=%v)", bgPID, err)
 		}
 		time.Sleep(30 * time.Millisecond)

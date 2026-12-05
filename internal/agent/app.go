@@ -1755,6 +1755,13 @@ func (a *App) contextFitNotice() string {
 // finished streaming. A no-op if the session moved on for any other reason
 // (cleared, or already complete) while the turn was running.
 func (a *App) completeGrillAfterSpec() {
+	a.CompleteGrillAfterSpec()
+}
+
+// CompleteGrillAfterSpec is the exported form of completeGrillAfterSpec for
+// hosts (the daemon) that drive Result.SubmitPrompt turns themselves and so
+// must apply the same post-turn grill transition the in-process TUI does.
+func (a *App) CompleteGrillAfterSpec() {
 	if a.runner == nil {
 		return
 	}

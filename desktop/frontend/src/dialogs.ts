@@ -6,6 +6,8 @@ import {
 import { renderRemoteBrowseBody, renderRemoteHostsBody } from "./dialogs_remote.ts";
 import { btn, clearNode, el, formatError, shortPath } from "./dom.ts";
 import { rpc } from "./rpc.ts";
+import { matchSlashOp, operationNeedsArgs } from "./slashops.ts";
+import { clientIsMac, primaryShortcutLabel } from "./shortcuts.ts";
 import type { MCPServerForm } from "./types.ts";
 import type { DialogName, WorkspaceController } from "./workspace.ts";
 
@@ -205,11 +207,12 @@ export class DialogController {
       },
     });
     const listWrap = el("div", { className: "list-group" });
+    const isMac = clientIsMac(navigator.userAgent);
 
     const guiActions: Array<{ label: string; desc: string; run: () => void }> = [
       {
         label: "Open Project Directory...",
-        desc: "Choose a local folder and open a session (⌘O)",
+        desc: `Choose a local folder and open a session (${primaryShortcutLabel("O", isMac)})`,
         run: () => {
           this.close();
           void ws.pickAndOpenProject();
@@ -229,7 +232,7 @@ export class DialogController {
       },
       {
         label: "New Session",
-        desc: "Open a fresh session in the current project (⌘N)",
+        desc: `Open a fresh session in the current project (${primaryShortcutLabel("N", isMac)})`,
         run: () => {
           this.close();
           void ws.createNewSession();
@@ -328,6 +331,10 @@ export class DialogController {
         );
         row.addEventListener("click", () => {
           this.close();
+          if (operationNeedsArgs(op)) {
+            ws.prefillComposer(`/${op.op} `);
+            return;
+          }
           void ws.invokeSlashOp(op.op, "");
         });
         listWrap.appendChild(row);
@@ -341,11 +348,8 @@ export class DialogController {
         if (raw.startsWith("/")) {
           ev.preventDefault();
           this.close();
-          const body = raw.slice(1).trim();
-          const sp = body.indexOf(" ");
-          const op = sp >= 0 ? body.slice(0, sp) : body;
-          const args = sp >= 0 ? body.slice(sp + 1).trim() : "";
-          void ws.invokeSlashOp(op, args);
+          const match = matchSlashOp(raw, ws.getOperations());
+          if (match) void ws.invokeSlashOp(match.op, match.args);
         }
       }
     });

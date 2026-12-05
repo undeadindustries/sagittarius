@@ -53,6 +53,11 @@ func setupApplicationMenu(app *application.App, win *application.WebviewWindow) 
 		fileMenu.Add("Settings...").SetAccelerator("CmdOrCtrl+,").OnClick(func(_ *application.Context) {
 			focusAndEmitMenu(app, win, "open-settings")
 		})
+		// No accelerator here: Ctrl+Shift+P is the TUI's cycle-model-back key
+		// on Linux and Windows, and the macOS Cmd+Shift+P has no clash.
+		fileMenu.Add("Providers...").OnClick(func(_ *application.Context) {
+			focusAndEmitMenu(app, win, "open-providers")
+		})
 		fileMenu.Add("Quit").SetAccelerator("CmdOrCtrl+Q").OnClick(func(_ *application.Context) {
 			app.Quit()
 		})

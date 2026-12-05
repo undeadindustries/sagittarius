@@ -298,3 +298,25 @@ func recordHasText(rec *session.ConversationRecord, text string) bool {
 	}
 	return false
 }
+
+// TestRotateSessionMovesLivenessLock: /clear mints a fresh record, so the
+// liveness lock must follow it. Otherwise other processes see the abandoned
+// conversation as live (and refuse to resume it) while the new one looks
+// dormant.
+func TestRotateSessionMovesLivenessLock(t *testing.T) {
+	t.Parallel()
+	f := newSwitchFixture(t, t.TempDir())
+
+	f.runner.RotateSession()
+
+	newID := f.runner.CurrentSessionID()
+	if newID == "" || newID == switchOriginID {
+		t.Fatalf("CurrentSessionID after rotate = %q, want a fresh ID", newID)
+	}
+	if st, _ := session.Probe(f.livenessDir, newID); st != session.ProbeLive {
+		t.Errorf("rotated record probe = %v, want live", st)
+	}
+	if st, _ := session.Probe(f.livenessDir, switchOriginID); st == session.ProbeLive {
+		t.Errorf("abandoned record still reports live after rotate")
+	}
+}

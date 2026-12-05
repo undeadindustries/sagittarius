@@ -1,4 +1,4 @@
-import { Call, Events } from "@wailsio/runtime";
+import { Application, Call, Events } from "@wailsio/runtime";
 import type {
   ActiveModelItem,
   BgProcListResult,
@@ -72,6 +72,10 @@ export const rpc = {
   },
   copyText(text: string): Promise<void> {
     return invoke<void>("CopyText", text);
+  },
+  /** Quits the desktop app (same path as the Quit menu item). */
+  quitApp(): Promise<void> {
+    return Application.Quit();
   },
   requestNotificationPermission(): Promise<boolean> {
     return invoke<boolean>("RequestNotificationPermission");

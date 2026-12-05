@@ -819,3 +819,72 @@ func TestProtocolV2OpsListRequiresSession(t *testing.T) {
 		t.Fatalf("OpsList(\"\") err = %v, want code %d", err, protocol.ErrCodeUnknownSession)
 	}
 }
+
+// TestProtocolV2ClearKeepsOneSessionListEntry covers /clear through
+// ops/invoke: the recorder rotates to a fresh record while the daemon handle
+// stays put. session/list must report the session once, live, under the
+// handle clients hold, and session/resume of that handle must return the same
+// live session instead of reopening the abandoned record.
+func TestProtocolV2ClearKeepsOneSessionListEntry(t *testing.T) {
+	sockPath, _ := setupConformanceDaemon(t, daemon.ServerOptions{CoalesceWindow: 5 * time.Millisecond})
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	cli := dialInitializedClient(t, ctx, sockPath, "clear-client")
+	repo := t.TempDir()
+	sess, err := cli.SessionNew(ctx, protocol.SessionNewParams{Root: repo, Yolo: true})
+	if err != nil {
+		t.Fatalf("SessionNew: %v", err)
+	}
+	done := make(chan struct{}, 4)
+	cli.SubscribeSession(sess.SessionID, func(ev protocol.Event) {
+		if ev.Type == protocol.EventTurnDone {
+			done <- struct{}{}
+		}
+	})
+	if _, err := cli.SessionAttach(ctx, sess.SessionID, 0); err != nil {
+		t.Fatalf("SessionAttach: %v", err)
+	}
+	prompt := func(text string) {
+		t.Helper()
+		if _, err := cli.Prompt(ctx, sess.SessionID, []protocol.ContentBlock{{Type: protocol.ContentText, Text: text}}); err != nil {
+			t.Fatalf("Prompt(%q): %v", text, err)
+		}
+		select {
+		case <-done:
+		case <-ctx.Done():
+			t.Fatalf("turn %q did not complete", text)
+		}
+	}
+
+	prompt("before clear")
+	if _, err := cli.OpsInvoke(ctx, protocol.OpsInvokeParams{SessionID: sess.SessionID, Path: []string{"clear"}}); err != nil {
+		t.Fatalf("OpsInvoke(clear): %v", err)
+	}
+	prompt("after clear")
+
+	list, err := cli.SessionListFiltered(ctx, protocol.SessionListParams{Root: repo})
+	if err != nil {
+		t.Fatalf("SessionList: %v", err)
+	}
+	var matches, live int
+	for _, s := range list.Sessions {
+		if s.SessionID == sess.SessionID {
+			matches++
+		}
+		if s.Live {
+			live++
+		}
+	}
+	if matches != 1 || live != 1 {
+		t.Fatalf("session list = %+v, want exactly one live entry under handle %s", list.Sessions, sess.SessionID)
+	}
+
+	got, err := cli.SessionResume(ctx, protocol.SessionResumeParams{Root: repo, Ref: sess.SessionID})
+	if err != nil {
+		t.Fatalf("SessionResume(handle): %v", err)
+	}
+	if got.SessionID != sess.SessionID || got.Created {
+		t.Fatalf("SessionResume(handle) = %+v, want the existing live session", got)
+	}
+}

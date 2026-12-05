@@ -1069,8 +1069,14 @@ func (s *Server) handleSessionList(ctx context.Context, raw json.RawMessage) (an
 
 	s.mu.Lock()
 	liveIDs := make(map[string]*managedSession, len(s.sessions))
+	// byRecord maps the record each live session is currently writing to its
+	// handle, so a rotated session (/clear, /chat fork) lists once, under
+	// its stable handle, instead of as a phantom live entry for the old
+	// record plus an unattachable duplicate for the new one.
+	byRecord := make(map[string]*managedSession, len(s.sessions))
 	for id, ms := range s.sessions {
 		liveIDs[id] = ms
+		byRecord[ms.recordID()] = ms
 	}
 	proxiedLive := make(map[string]*proxiedRemoteSession, len(s.proxiedSessions))
 	for id, ps := range s.proxiedSessions {
@@ -1102,15 +1108,25 @@ func (s *Server) handleSessionList(ctx context.Context, raw json.RawMessage) (an
 		}
 		tmpDir, _ := storage.ProjectTmpDir(projKey)
 		for _, info := range infos {
-			seen[info.ID] = true
-			_, inDaemon := liveIDs[info.ID]
-			live := inDaemon
-			if !live && tmpDir != "" {
+			listID, live := info.ID, false
+			if owner, ok := byRecord[info.ID]; ok {
+				listID, live = owner.id, true
+				seen[owner.id] = true
+			} else if _, handleTaken := liveIDs[info.ID]; handleTaken {
+				// The live handle that started this record has rotated to
+				// another record (/clear, /chat fork) and is listed under
+				// that one. Listing the abandoned record too would put two
+				// rows with the same ID in the sidebar, so it stays hidden
+				// until the handle closes; /chat resume inside the session
+				// can still reach it, and session/resume gives it a fresh
+				// handle.
+				continue
+			} else if tmpDir != "" {
 				st, _ := session.Probe(tmpDir, info.ID)
 				live = st == session.ProbeLive
 			}
 			out = append(out, protocol.SessionSummary{
-				SessionID: info.ID,
+				SessionID: listID,
 				Slug:      slug,
 				Root:      ws.Root,
 				HostID:    ws.HostID,
@@ -1238,7 +1254,7 @@ func (s *Server) handleSessionResume(ctx context.Context, raw json.RawMessage) (
 	// If the requested session is already live in this daemon, return its
 	// handle directly so multiple clients share one managedSession.
 	s.mu.Lock()
-	if existing, ok := s.sessions[strings.TrimSpace(in.Ref)]; ok {
+	if existing := s.liveSessionForRecordLocked(strings.TrimSpace(in.Ref)); existing != nil {
 		s.mu.Unlock()
 		return existing.Handle(), nil
 	}
@@ -1303,6 +1319,26 @@ func (s *Server) handleSessionResume(ctx context.Context, raw json.RawMessage) (
 	h := ms.Handle()
 	h.Created = created
 	return h, nil
+}
+
+// liveSessionForRecordLocked returns the live session ref names: either its
+// stable handle ID (what clients hold and the session list reports), or the
+// record its recorder currently writes after /clear or /chat fork rotated it.
+// The handle wins so a client re-resuming its own handle never forks a second
+// session onto the abandoned record. The caller must hold s.mu.
+func (s *Server) liveSessionForRecordLocked(ref string) *managedSession {
+	if ref == "" {
+		return nil
+	}
+	if ms, ok := s.sessions[ref]; ok {
+		return ms
+	}
+	for _, ms := range s.sessions {
+		if ms.recordID() == ref {
+			return ms
+		}
+	}
+	return nil
 }
 
 // latestLiveSessionLocked returns the most recently active live session on
@@ -1482,7 +1518,21 @@ func (s *Server) openManagedSession(ctx context.Context, p openManagedParams) (*
 	slug, _ := storage.ProjectSlug(engSess.Workspace.Key())
 	sessLogger := s.logger.With("session", engSess.SessionID, "project", slug)
 
+	// The record ID doubles as the handle ID unless a live session already
+	// holds that handle but its recorder has rotated to another record
+	// (/clear, /chat fork). Resuming the abandoned record is a distinct
+	// conversation, so it gets a fresh handle instead of aliasing the
+	// unrelated live one. Decided before construction because the session's
+	// warmup goroutine reads its ID.
+	handleID := engSess.SessionID
+	s.mu.Lock()
+	if existing, ok := s.sessions[handleID]; ok && existing.recordID() != handleID {
+		handleID = engine.NewSessionID()
+	}
+	s.mu.Unlock()
+
 	ms := newManagedSession(sessionParams{
+		handleID:       handleID,
 		eng:            engSess,
 		app:            app,
 		leasedRoot:     leasedRoot,

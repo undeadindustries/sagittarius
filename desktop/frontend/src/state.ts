@@ -17,6 +17,11 @@ export interface ToolCallView {
   liveStatus: string;
   state: "running" | "done" | "error";
   output: string;
+  /**
+   * Bumped on every output change. PTY frames replace the screen and can keep
+   * the same length, so renderers key live updates on this, not output.length.
+   */
+  outputRev: number;
   resultText: string;
   diff: string;
   exitCode?: number;
@@ -337,6 +342,7 @@ export function applyDaemonEvent(
           liveStatus: "",
           state: "running",
           output: "",
+          outputRev: 0,
           resultText: "",
           diff: ev.diff ?? "",
           isShell: disp.isShell,
@@ -364,6 +370,7 @@ export function applyDaemonEvent(
         } else {
           existing.tool.output += ev.text ?? "";
         }
+        existing.tool.outputRev++;
         if (ev.badge) existing.tool.badge = ev.badge;
       }
       break;
@@ -421,6 +428,15 @@ export function applyDaemonEvent(
           turnId: "",
           reasoning: "",
           text,
+        });
+      } else if (ev.scrollbackRole === "user") {
+        // Replayed user turns (/chat resume, /chat load) render as "You"
+        // bubbles, matching the TUI's scrollback.
+        state.items.push({
+          kind: "user",
+          id: `sb-${state.nextLocalId++}`,
+          text,
+          imageCount: 0,
         });
       } else {
         state.items.push({

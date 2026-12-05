@@ -553,7 +553,7 @@ func (s *Service) Bootstrap(ctx context.Context) (*BootstrapResult, error) {
 	if err != nil {
 		return nil, err
 	}
-	sessRes, err := cli.SessionList(ctx, "", "")
+	sessRes, err := listAllSessions(ctx, cli)
 	if err != nil {
 		return nil, err
 	}
@@ -753,6 +753,9 @@ func (s *Service) SessionList(ctx context.Context, root, scope string) (*protoco
 	cli, _, err := s.ensureClient(ctx)
 	if err != nil {
 		return nil, err
+	}
+	if root == "" && scope == "" {
+		return listAllSessions(ctx, cli)
 	}
 	return cli.SessionList(ctx, root, scope)
 }

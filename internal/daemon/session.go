@@ -87,6 +87,9 @@ type managedSession struct {
 }
 
 type sessionParams struct {
+	// handleID is the daemon handle clients address; empty means
+	// eng.SessionID. See openManagedSession for when they differ.
+	handleID       string
 	eng            *engine.Session
 	app            *agent.App
 	leasedRoot     string
@@ -110,8 +113,12 @@ func newManagedSession(p sessionParams) *managedSession {
 	if timeout <= 0 {
 		timeout = defaultConfirmTimeout
 	}
+	handleID := p.handleID
+	if handleID == "" {
+		handleID = p.eng.SessionID
+	}
 	ms := &managedSession{
-		id:             p.eng.SessionID,
+		id:             handleID,
 		eng:            p.eng,
 		app:            p.app,
 		logger:         p.logger,
@@ -213,6 +220,20 @@ func (ms *managedSession) liveTitle() string {
 		}
 	}
 	return "New chat"
+}
+
+// recordID returns the session-record ID the runner is currently writing.
+// It starts equal to ms.id but diverges once /clear, /chat fork, or /chat
+// resume rotates the recorder; ms.id stays the stable daemon handle clients
+// address, while recordID names the JSONL file on disk. Falls back to ms.id
+// when recording is disabled.
+func (ms *managedSession) recordID() string {
+	if ms != nil && ms.eng != nil && ms.eng.Runner != nil {
+		if id := strings.TrimSpace(ms.eng.Runner.CurrentSessionID()); id != "" {
+			return id
+		}
+	}
+	return ms.id
 }
 
 func (ms *managedSession) workspaceKey() string {
@@ -905,8 +926,13 @@ func (ms *managedSession) InvokeOperation(ctx context.Context, path []string, ar
 	}
 	if res.SubmitPrompt != "" {
 		submit := res.SubmitPrompt
+		completeGrill := res.CompleteGrillAfter
 		tid, err := ms.startTurnOpLocked(func(ctx context.Context) (<-chan ui.StreamEvent, error) {
-			return ms.eng.Runner.RunTurn(ctx, submit)
+			events, err := ms.eng.Runner.RunTurn(ctx, submit)
+			if err != nil || !completeGrill {
+				return events, err
+			}
+			return runAfterStream(events, ms.app.CompleteGrillAfterSpec), nil
 		})
 		if err != nil {
 			return out, err
@@ -919,6 +945,23 @@ func (ms *managedSession) InvokeOperation(ctx context.Context, path []string, ar
 		Status: &snap,
 	})
 	return out, nil
+}
+
+// runAfterStream forwards every event from src and calls after once src is
+// closed, before closing the returned channel. The daemon uses it for
+// post-turn bookkeeping (CompleteGrillAfter) that must land before the
+// supervisor publishes the final status snapshot. The supervisor always
+// drains the returned channel to completion, so the forwarder cannot leak.
+func runAfterStream(src <-chan ui.StreamEvent, after func()) <-chan ui.StreamEvent {
+	out := make(chan ui.StreamEvent)
+	go func() {
+		defer close(out)
+		for ev := range src {
+			out <- ev
+		}
+		after()
+	}()
+	return out
 }
 
 func (ms *managedSession) Close(reason string) error {

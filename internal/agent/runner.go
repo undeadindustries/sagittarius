@@ -3682,6 +3682,7 @@ func (r *Runner) RotateSession() {
 	r.resetSessionScopedRuntime()
 	if r.sessionRecorder != nil {
 		r.sessionRecorder.Rotate()
+		r.followRecorderLiveness()
 
 		r.autoTitleMu.Lock()
 		r.autoTitleDone = false
@@ -3800,6 +3801,7 @@ func (r *Runner) ForkSession() (newSessionID, path string, err error) {
 	}
 	// Retarget the recorder onto the new file; subsequent turns append there.
 	r.sessionRecorder.RotateToFile(newID, filename)
+	r.followRecorderLiveness()
 	// Re-assert the forked summary and branch via $set lines so they survive
 	// regardless of the recorder's fresh header.
 	if summary != "" {

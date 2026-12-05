@@ -29,11 +29,20 @@ export interface TranscriptEntry<N> {
   build: () => N;
   /** Banners sit above the conversation; everything else appends. */
   prepend?: boolean;
+  /**
+   * Optional fast path for rows whose structure is stable but whose content
+   * streams (a live PTY screen). When the signature is unchanged and liveKey
+   * differs, patch updates the mounted node in place instead of rebuilding
+   * it, so focus inside the row (the PTY input) survives each frame.
+   */
+  liveKey?: string;
+  patch?: (node: N) => void;
 }
 
 interface CachedNode<N> {
   node: N;
   signature: string;
+  liveKey?: string | undefined;
 }
 
 export class TranscriptReconciler<N extends ChildLike<N>> {
@@ -84,6 +93,10 @@ export class TranscriptReconciler<N extends ChildLike<N>> {
       if (!e) continue;
       const cached = this.cache.get(e.id);
       if (cached && cached.signature === e.signature) {
+        if (e.patch && cached.liveKey !== e.liveKey) {
+          e.patch(cached.node);
+          cached.liveKey = e.liveKey;
+        }
         if (!e.prepend) {
           prevNormalNode = cached.node;
         }
@@ -104,7 +117,7 @@ export class TranscriptReconciler<N extends ChildLike<N>> {
           this.container.appendChild(built);
         }
       }
-      this.cache.set(e.id, { node: built, signature: e.signature });
+      this.cache.set(e.id, { node: built, signature: e.signature, liveKey: e.liveKey });
       if (!e.prepend) {
         prevNormalNode = built;
       }

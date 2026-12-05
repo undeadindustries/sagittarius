@@ -455,21 +455,21 @@ func TestPool_FakeSSH_RefcountSecretScrubAndAutoReconnect(t *testing.T) {
 	// Kill the active fake-ssh process to simulate a network drop; pool must
 	// transition through StateReconnecting -> StateReady, serve lease2, and
 	// remote proxy must tear down the spawned process group (no orphans).
-	if err := syscall.Kill(pids[0], syscall.SIGKILL); err != nil {
+	if err := killPID(pids[0], syscall.SIGKILL); err != nil {
 		t.Fatalf("kill fake-ssh %d: %v", pids[0], err)
 	}
 
 	orphanDead := false
 	orphanDeadline := time.Now().Add(3 * time.Second)
 	for time.Now().Before(orphanDeadline) {
-		if kErr := syscall.Kill(remoteChildPID, 0); kErr != nil {
+		if kErr := killPID(remoteChildPID, 0); kErr != nil {
 			orphanDead = true
 			break
 		}
 		time.Sleep(30 * time.Millisecond)
 	}
 	if !orphanDead {
-		_ = syscall.Kill(remoteChildPID, syscall.SIGKILL)
+		_ = killPID(remoteChildPID, syscall.SIGKILL)
 		t.Fatalf("remote child process %d survived ssh disconnect (orphan!)", remoteChildPID)
 	}
 

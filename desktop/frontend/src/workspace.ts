@@ -23,6 +23,14 @@ import {
 import { InputHistory } from "./history.ts";
 import { renderMarkdownInto, renderUnifiedDiff } from "./markdown.ts";
 import { rpc } from "./rpc.ts";
+import { matchSlashOp, serverDialogTarget } from "./slashops.ts";
+import { ptyBytesForKey } from "./ptykeys.ts";
+import {
+  clientIsMac,
+  primaryShortcutLabel,
+  ShortcutDeduper,
+  shortcutAction,
+} from "./shortcuts.ts";
 import { TranscriptReconciler, type TranscriptEntry } from "./transcript.ts";
 import {
   activateTurn,
@@ -76,6 +84,12 @@ export interface WorkspaceCallbacks {
 }
 
 const MAX_IMAGE_BYTES = 5 * 1024 * 1024;
+const PTY_WAITING_TEXT = "(waiting for terminal output...)";
+
+/** A shell tool still running owns a live PTY screen patched in place. */
+function isLiveShell(t: { isShell: boolean; state: string }): boolean {
+  return t.isShell && t.state === "running";
+}
 
 export class WorkspaceController {
   private readonly rootEl: HTMLElement;
@@ -110,7 +124,12 @@ export class WorkspaceController {
   private expandedProjectLists = new Set<string>();
   private readonly inputHistory = new InputHistory();
   private spinnerTimer: number | null = null;
-  private lastThinkingToggleAt = 0;
+  /** Collapses the menu accelerator + keydown double fire into one run. */
+  private readonly shortcutDeduper = new ShortcutDeduper();
+  /** Labels and modifier routing follow the GUI's OS, not the daemon host's. */
+  private readonly isMac = clientIsMac(navigator.userAgent);
+  /** Tool call IDs whose PTY input forwards every key instead of lines. */
+  private readonly ptyRawMode = new Set<string>();
   private announcedTitles = new Map<string, string>();
 
   private renderQueued = false;
@@ -206,6 +225,19 @@ export class WorkspaceController {
 
   public getOperations(): OperationDescriptor[] {
     return this.operations;
+  }
+
+  /**
+   * Puts text in the composer with the caret at the end. The command palette
+   * uses it for ops that need arguments, so the user types them in place
+   * instead of the op running with empty args.
+   */
+  public prefillComposer(text: string): void {
+    this.composerInput.value = text;
+    this.composerInput.focus();
+    const end = text.length;
+    this.composerInput.setSelectionRange(end, end);
+    this.composerInput.dispatchEvent(new Event("input"));
   }
 
   public getProjects(): ProjectRef[] {
@@ -414,6 +446,12 @@ export class WorkspaceController {
       if (res.openDialog) {
         this.mapServerDialog(res.openDialog);
       }
+      if (res.quit) {
+        // /quit and /exit end the TUI process; the desktop equivalent is
+        // quitting the app (the daemon and its sessions keep running).
+        await rpc.quitApp();
+        return;
+      }
       await this.refreshOperations(cur.handle.sessionId);
     } catch (err) {
       this.showToast(formatError(err), true);
@@ -467,10 +505,6 @@ export class WorkspaceController {
   }
 
   public async toggleShowThinking(): Promise<void> {
-    const now = Date.now();
-    if (now - this.lastThinkingToggleAt < 120) return;
-    this.lastThinkingToggleAt = now;
-
     const cur = this.getActiveSession();
     if (!cur) return;
     const prevOverride = cur.showThinkingOverride;
@@ -787,6 +821,7 @@ export class WorkspaceController {
   }
 
   private async handleMenuAction(action: string): Promise<void> {
+    if (!this.shortcutDeduper.shouldRun(action, Date.now())) return;
     switch (action) {
       case "new-session":
         await this.createNewSession();
@@ -845,51 +880,16 @@ export class WorkspaceController {
   }
 
   private mapServerDialog(serverDialog: string): void {
-    switch (serverDialog) {
-      case "providers":
-        this.callbacks.openDialog("providers");
-        break;
-      case "models":
-        this.callbacks.openDialog("models");
-        break;
-      case "model_pick":
-      case "model":
-        this.callbacks.openDialog("model-picker");
-        break;
-      case "modes":
-        this.callbacks.openDialog("modes");
-        break;
-      case "subagents":
-        this.callbacks.openDialog("subagents");
-        break;
-      case "mcp":
-        this.callbacks.openDialog("mcp");
-        break;
-      case "tools":
-        this.callbacks.openDialog("tools");
-        break;
-      case "settings":
-        this.callbacks.openDialog("settings");
-        break;
-      case "system_prompt":
-        this.callbacks.openDialog("prompts");
-        break;
-      case "session_pick":
-        this.callbacks.openDialog("sessions");
-        break;
-      case "background":
-        this.callbacks.openDialog("bgproc");
-        break;
-      case "onboarding":
-        this.callbacks.openDialog("onboarding");
-        break;
-      case "screen":
-        this.showToast("Screen mode (/screen) applies to the terminal UI only.");
-        break;
-      default:
-        this.showToast(`Dialog "${serverDialog}" is not available.`);
-        break;
+    const target = serverDialogTarget(serverDialog);
+    if (target === null) {
+      this.showToast(`Dialog "${serverDialog}" is not available.`);
+      return;
     }
+    if (target === "screen") {
+      this.showToast("Screen mode (/screen) applies to the terminal UI only.");
+      return;
+    }
+    this.callbacks.openDialog(target);
   }
 
   private applyTheme(themeName: string): void {
@@ -1100,40 +1100,10 @@ export class WorkspaceController {
     });
 
     window.addEventListener("keydown", (ev) => {
-      const meta = ev.metaKey || ev.ctrlKey;
-      if (meta && ev.key.toLowerCase() === "k") {
+      const action = shortcutAction(ev, this.isMac);
+      if (action) {
         ev.preventDefault();
-        this.callbacks.openDialog("command-palette");
-        return;
-      }
-      if (meta && ev.key === ",") {
-        ev.preventDefault();
-        this.callbacks.openDialog("settings");
-        return;
-      }
-      if (meta && ev.key.toLowerCase() === "n") {
-        ev.preventDefault();
-        void this.createNewSession();
-        return;
-      }
-      if (meta && ev.key.toLowerCase() === "o") {
-        ev.preventDefault();
-        void this.pickAndOpenProject();
-        return;
-      }
-      if (ev.altKey && ev.code === "KeyR") {
-        ev.preventDefault();
-        void this.cycleReasoning();
-        return;
-      }
-      if (ev.altKey && ev.code === "KeyY") {
-        ev.preventDefault();
-        void this.toggleYolo();
-        return;
-      }
-      if (ev.ctrlKey && !ev.metaKey && !ev.altKey && ev.code === "KeyT") {
-        ev.preventDefault();
-        void this.toggleShowThinking();
+        void this.handleMenuAction(action);
         return;
       }
       if (ev.key === "Escape" && !document.querySelector("dialog[open]")) {
@@ -1572,7 +1542,7 @@ export class WorkspaceController {
 
     controls.append(
       btn(
-        "Commands (⌘K)",
+        `Commands (${primaryShortcutLabel("K", this.isMac)})`,
         "btn btn-sm btn-outline-light",
         () => {
           this.callbacks.openDialog("command-palette");
@@ -1605,7 +1575,7 @@ export class WorkspaceController {
             className: "mb-3",
             text: "Open a local project directory or resume an existing session from the sidebar.",
           }),
-          btn("Open Project (⌘O)", "btn btn-primary", () => {
+          btn(`Open Project (${primaryShortcutLabel("O", this.isMac)})`, "btn btn-primary", () => {
             void this.pickAndOpenProject();
           }),
         ]),
@@ -1661,6 +1631,7 @@ export class WorkspaceController {
         id: item.id,
         signature: this.itemSignature(cur, item),
         build: () => this.buildTranscriptItemNode(cur, item),
+        ...this.liveShellPatch(item),
       });
     }
     this.transcript.reconcile(sessionId, entries);
@@ -1676,6 +1647,95 @@ export class WorkspaceController {
     if (nearBottom) {
       this.transcriptEl.scrollTop = this.transcriptEl.scrollHeight;
     }
+  }
+
+  /**
+   * Builds the input row under a running PTY. Line mode (default) suits
+   * prompts like "Continue? [y/N]"; raw mode forwards every key so
+   * full-screen programs and shell line editing work. The mode lives on the
+   * controller so a structural card rebuild keeps the user's choice.
+   */
+  private buildPtyInputRow(sessionId: string, toolCallId: string): HTMLElement {
+    const send = (data: string): void => {
+      void rpc.shellInput({ sessionId, toolCallId, data });
+    };
+    const ptyInputId = `pty-in-${toolCallId}`;
+    const rawId = `pty-raw-${toolCallId}`;
+    const isRaw = (): boolean => this.ptyRawMode.has(toolCallId);
+    const placeholderFor = (raw: boolean): string =>
+      raw ? "Raw keys: every key goes to the terminal" : "Type a line and press Enter";
+
+    const ptyInput = el("input", {
+      id: ptyInputId,
+      className:
+        "form-control form-control-sm bg-dark text-light border-secondary font-monospace",
+      attrs: { type: "text", placeholder: placeholderFor(isRaw()), autocomplete: "off" },
+    });
+    ptyInput.addEventListener("focus", () => {
+      void rpc.shellInput({ sessionId, toolCallId, focus: true });
+    });
+    ptyInput.addEventListener("blur", () => {
+      void rpc.shellInput({ sessionId, toolCallId, focus: false });
+    });
+    const sendLine = (): void => {
+      const data = `${ptyInput.value}\n`;
+      ptyInput.value = "";
+      send(data);
+    };
+    ptyInput.addEventListener("keydown", (ev) => {
+      if (ev.isComposing) return;
+      if (isRaw()) {
+        const bytes = ptyBytesForKey(ev);
+        if (bytes === null) return;
+        ev.preventDefault();
+        ev.stopPropagation();
+        send(bytes);
+        return;
+      }
+      if (ev.key === "Enter") {
+        ev.preventDefault();
+        sendLine();
+      }
+    });
+    ptyInput.addEventListener("paste", (ev) => {
+      if (!isRaw()) return;
+      const text = ev.clipboardData?.getData("text/plain") ?? "";
+      ev.preventDefault();
+      if (text) send(text);
+    });
+
+    const rawToggle = el("input", {
+      id: rawId,
+      className: "form-check-input",
+      attrs: { type: "checkbox", role: "switch" },
+    });
+    rawToggle.checked = isRaw();
+    rawToggle.addEventListener("change", () => {
+      if (rawToggle.checked) this.ptyRawMode.add(toolCallId);
+      else this.ptyRawMode.delete(toolCallId);
+      ptyInput.value = "";
+      ptyInput.placeholder = placeholderFor(rawToggle.checked);
+      ptyInput.focus();
+    });
+
+    return el("div", { className: "d-flex gap-1 mt-2 align-items-center" }, [
+      el("label", {
+        className: "visually-hidden",
+        text: "Interactive shell input",
+        attrs: { for: ptyInputId },
+      }),
+      ptyInput,
+      el("div", { className: "form-check form-switch mb-0 ms-1 text-nowrap small" }, [
+        rawToggle,
+        el("label", { className: "form-check-label", text: "Raw keys", attrs: { for: rawId } }),
+      ]),
+      btn("Enter", "btn btn-sm btn-outline-light", () => {
+        if (isRaw()) send("\r");
+        else sendLine();
+      }),
+      btn("Ctrl+C", "btn btn-sm btn-outline-warning", () => send("\x03")),
+      btn("Ctrl+D", "btn btn-sm btn-outline-secondary", () => send("\x04")),
+    ]);
   }
 
   private buildBannerCard(
@@ -1700,6 +1760,25 @@ export class WorkspaceController {
     );
   }
 
+  /**
+   * For a running shell tool, returns the reconciler fast path that rewrites
+   * only the PTY `<pre>` when a new frame arrives. Keyed on outputRev because
+   * full-screen redraws can keep the same length.
+   */
+  private liveShellPatch(
+    item: TranscriptItem,
+  ): Pick<TranscriptEntry<HTMLElement>, "liveKey" | "patch"> {
+    if (item.kind !== "tool" || !isLiveShell(item.tool)) return {};
+    const t = item.tool;
+    return {
+      liveKey: String(t.outputRev),
+      patch: (node) => {
+        const screen = node.querySelector<HTMLElement>(".sag-pty-live");
+        if (screen) screen.textContent = t.output || PTY_WAITING_TEXT;
+      },
+    };
+  }
+
   private itemSignature(cur: SessionViewState, item: TranscriptItem): string {
     switch (item.kind) {
       case "user":
@@ -1712,8 +1791,13 @@ export class WorkspaceController {
         );
         return `a:${showThinking ? 1 : 0}:${isActivelyThinking ? 1 : 0}:${item.reasoning.length}:${item.text.length}`;
       }
-      case "tool":
-        return `t:${item.tool.state}:${item.tool.badge}:${item.tool.summary}:${item.tool.liveStatus}:${item.tool.output.length}:${item.tool.resultText.length}:${item.tool.diff.length}:${item.tool.exitCode ?? ""}`;
+      case "tool": {
+        const t = item.tool;
+        // A running shell card patches its PTY screen in place (see
+        // liveShellPatch); rebuilding per frame would drop input focus.
+        const outputKey = isLiveShell(t) ? "live" : String(t.outputRev);
+        return `t:${t.state}:${t.badge}:${t.summary}:${t.liveStatus}:${outputKey}:${t.resultText.length}:${t.diff.length}:${t.exitCode ?? ""}`;
+      }
       case "info":
       case "error":
       case "diff":
@@ -1914,58 +1998,13 @@ export class WorkspaceController {
 
         if (t.isShell && (t.output || t.state === "running")) {
           const ptyScreen = el("pre", {
-            className: "sag-pty-screen font-monospace mt-2 mb-0",
-            text: t.output || "(waiting for terminal output...)",
+            className: `sag-pty-screen font-monospace mt-2 mb-0${t.state === "running" ? " sag-pty-live" : ""}`,
+            text: t.output || PTY_WAITING_TEXT,
           });
           cardChildren.push(ptyScreen);
 
           if (t.state === "running") {
-            const ptyInputId = `pty-in-${t.id}`;
-            const ptyLabel = el("label", {
-              className: "visually-hidden",
-              text: "Interactive shell PTY input",
-              attrs: { for: ptyInputId },
-            });
-            const ptyInput = el("input", {
-              id: ptyInputId,
-              className:
-                "form-control form-control-sm bg-dark text-light border-secondary font-monospace",
-              attrs: {
-                type: "text",
-                placeholder: "Send keystrokes to interactive PTY...",
-              },
-            });
-            ptyInput.addEventListener("focus", () => {
-              void rpc.shellInput({ sessionId, toolCallId: t.id, focus: true });
-            });
-            ptyInput.addEventListener("blur", () => {
-              void rpc.shellInput({ sessionId, toolCallId: t.id, focus: false });
-            });
-            const sendLine = (): void => {
-              const data = `${ptyInput.value}\n`;
-              ptyInput.value = "";
-              void rpc.shellInput({ sessionId, toolCallId: t.id, data });
-            };
-            ptyInput.addEventListener("keydown", (ev) => {
-              if (ev.key === "Enter") {
-                ev.preventDefault();
-                sendLine();
-              }
-            });
-
-            cardChildren.push(
-              el("div", { className: "d-flex gap-1 mt-2 align-items-center" }, [
-                ptyLabel,
-                ptyInput,
-                btn("Enter", "btn btn-sm btn-outline-light", sendLine),
-                btn("Ctrl+C", "btn btn-sm btn-outline-warning", () => {
-                  void rpc.shellInput({ sessionId, toolCallId: t.id, data: "\x03" });
-                }),
-                btn("Ctrl+D", "btn btn-sm btn-outline-secondary", () => {
-                  void rpc.shellInput({ sessionId, toolCallId: t.id, data: "\x04" });
-                }),
-              ]),
-            );
+            cardChildren.push(this.buildPtyInputRow(sessionId, t.id));
           }
         } else {
           const remainingResult = diffText === t.resultText ? "" : t.resultText;
@@ -3129,32 +3168,8 @@ export class WorkspaceController {
       const withoutSlash = trimmed.slice(1).trim();
       if (!withoutSlash) return;
 
-      // Match longest operation path from ops/list, falling back to first token.
-      let matchedOp = "";
-      let matchedArgs = "";
-      const sortedOps = [...this.operations].sort(
-        (a, b) => b.op.length - a.op.length,
-      );
-      for (const op of sortedOps) {
-        if (
-          withoutSlash === op.op ||
-          withoutSlash.startsWith(`${op.op} `)
-        ) {
-          matchedOp = op.op;
-          matchedArgs = withoutSlash.slice(op.op.length).trim();
-          break;
-        }
-      }
-      if (!matchedOp) {
-        const sp = withoutSlash.indexOf(" ");
-        if (sp >= 0) {
-          matchedOp = withoutSlash.slice(0, sp);
-          matchedArgs = withoutSlash.slice(sp + 1).trim();
-        } else {
-          matchedOp = withoutSlash;
-        }
-      }
-      await this.invokeSlashOp(matchedOp, matchedArgs);
+      const match = matchSlashOp(withoutSlash, this.operations);
+      if (match) await this.invokeSlashOp(match.op, match.args);
       return;
     }
 
