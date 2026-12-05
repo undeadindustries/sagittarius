@@ -124,6 +124,7 @@ On macOS, Option chords work even when the terminal sends special characters (`Â
 - [MCP servers](docs/tools/mcp-server.md)
 - [Hooks](docs/hooks.md)
 - [Google Chat bridge](docs/google-chat.md)
+- [Remote workspaces over SSH](docs/remote.md) and the opt-in [TCP + mTLS daemon listener](docs/tcp-listener.md)
 - [Example skill: verify-after-edit](docs/skills/verify-after-edit/SKILL.md)
 
 **Testing and benchmarks**

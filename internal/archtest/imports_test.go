@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -569,6 +570,130 @@ func TestWorkspacePackagesDoNotBypassHost(t *testing.T) {
 func isStdlibImport(importPath string) bool {
 	first, _, _ := strings.Cut(importPath, "/")
 	return !strings.Contains(first, ".")
+}
+
+// TestInternalTLSCAImportsOnlyStdlibAndCredentials guarantees that
+// internal/tlsca stays a minimal PKI package with zero third-party or UI/daemon
+// imports, depending only on the Go standard library and internal/credentials.
+func TestInternalTLSCAImportsOnlyStdlibAndCredentials(t *testing.T) {
+	root := moduleRoot(t)
+	tlscaDir := filepath.Join(root, "internal", "tlsca")
+	fset := token.NewFileSet()
+	const (
+		selfPrefix = modulePrefix + "internal/tlsca"
+		credPrefix = modulePrefix + "internal/credentials"
+	)
+
+	err := filepath.WalkDir(tlscaDir, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() || !strings.HasSuffix(path, ".go") || strings.HasSuffix(path, "_test.go") {
+			return nil
+		}
+		f, parseErr := parser.ParseFile(fset, path, nil, parser.ImportsOnly)
+		if parseErr != nil {
+			t.Errorf("parse %s: %v", path, parseErr)
+			return nil
+		}
+		rel, _ := filepath.Rel(root, path)
+		rel = filepath.ToSlash(rel)
+		for _, imp := range f.Imports {
+			ipath, unqErr := strconv.Unquote(imp.Path.Value)
+			if unqErr != nil {
+				continue
+			}
+			if isStdlibImport(ipath) || ipath == credPrefix || ipath == selfPrefix || strings.HasPrefix(ipath, selfPrefix+"/") {
+				continue
+			}
+			t.Errorf("internal/tlsca must import only stdlib or internal/credentials; found %q in %s", ipath, rel)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("walk internal/tlsca: %v", err)
+	}
+}
+
+// TestTCPListenRestrictedToDaemonTCP ensures no non-test production file
+// outside internal/daemon/tcp.go opens a TCP or TLS listener, and that
+// InsecureSkipVerify never appears in production code.
+func TestTCPListenRestrictedToDaemonTCP(t *testing.T) {
+	root := moduleRoot(t)
+	fset := token.NewFileSet()
+	scanDirs := []string{"cmd", "internal", "pkg", "desktop"}
+
+	for _, top := range scanDirs {
+		dir := filepath.Join(root, top)
+		if _, err := os.Stat(dir); err != nil {
+			continue
+		}
+		err := filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
+			if err != nil {
+				return err
+			}
+			if d.IsDir() {
+				name := d.Name()
+				if name == ".git" || name == "node_modules" || name == "vendor" || name == "testdata" {
+					return filepath.SkipDir
+				}
+				return nil
+			}
+			if !strings.HasSuffix(path, ".go") || strings.HasSuffix(path, "_test.go") {
+				return nil
+			}
+			f, parseErr := parser.ParseFile(fset, path, nil, 0)
+			if parseErr != nil {
+				t.Errorf("parse %s: %v", path, parseErr)
+				return nil
+			}
+			rel, _ := filepath.Rel(root, path)
+			rel = filepath.ToSlash(rel)
+
+			ast.Inspect(f, func(n ast.Node) bool {
+				switch node := n.(type) {
+				case *ast.Ident:
+					if node.Name == "InsecureSkipVerify" {
+						pos := fset.Position(node.Pos())
+						t.Errorf("forbidden InsecureSkipVerify in %s:%d", rel, pos.Line)
+					}
+				case *ast.CallExpr:
+					sel, ok := node.Fun.(*ast.SelectorExpr)
+					if !ok {
+						return true
+					}
+					pkgIdent, ok := sel.X.(*ast.Ident)
+					if !ok {
+						return true
+					}
+					if rel == "internal/daemon/tcp.go" {
+						return true
+					}
+					call := pkgIdent.Name + "." + sel.Sel.Name
+					switch call {
+					case "tls.Listen", "net.ListenTCP", "http.ListenAndServe", "http.ListenAndServeTLS":
+						pos := fset.Position(node.Pos())
+						t.Errorf("forbidden TCP/HTTP listener %s in %s:%d (only internal/daemon/tcp.go may listen on TCP)", call, rel, pos.Line)
+					case "net.Listen":
+						if len(node.Args) > 0 {
+							if lit, ok := node.Args[0].(*ast.BasicLit); ok {
+								netw, _ := strconv.Unquote(lit.Value)
+								if strings.HasPrefix(netw, "tcp") {
+									pos := fset.Position(node.Pos())
+									t.Errorf("forbidden net.Listen(%q) in %s:%d (only internal/daemon/tcp.go may listen on TCP)", netw, rel, pos.Line)
+								}
+							}
+						}
+					}
+				}
+				return true
+			})
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("walk %s: %v", top, err)
+		}
+	}
 }
 
 func allowedCharmFile(rel string) bool {

@@ -263,14 +263,34 @@ func runDaemonTLSRevoke(args []string) int {
 	fs := flag.NewFlagSet("sagittarius daemon tls revoke", flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
 	socketFlag := fs.String("socket", "", "override Unix domain socket path")
-	if err := fs.Parse(args); err != nil {
+	// Allow `<id|name>` before or after flags (e.g. `revoke laptop --socket ...`).
+	var positional []string
+	var flagArgs []string
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "--socket" || a == "-socket" {
+			flagArgs = append(flagArgs, a)
+			if i+1 < len(args) {
+				i++
+				flagArgs = append(flagArgs, args[i])
+			}
+			continue
+		}
+		if strings.HasPrefix(a, "-") {
+			flagArgs = append(flagArgs, a)
+			continue
+		}
+		positional = append(positional, a)
+	}
+	if err := fs.Parse(flagArgs); err != nil {
 		return 2
 	}
-	if fs.NArg() != 1 {
+	positional = append(positional, fs.Args()...)
+	if len(positional) != 1 {
 		fmt.Fprintln(os.Stderr, "Usage: sagittarius daemon tls revoke <id|name> [--socket PATH]")
 		return 2
 	}
-	target := strings.TrimSpace(fs.Arg(0))
+	target := strings.TrimSpace(positional[0])
 
 	store, err := openDaemonTLSStore()
 	if err != nil {

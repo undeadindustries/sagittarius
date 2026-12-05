@@ -2,6 +2,8 @@
 
 Sagittarius can work on repositories hosted on remote Linux or macOS machines over standard OpenSSH. By default, the agent loop, provider credentials, session transcripts, and undo snapshots stay on your client machine while file, search, symbol, and PTY shell tools run on the remote host ("brain local, hands remote").
 
+If you need to reach a daemon from a client without OpenSSH, see the opt-in [TCP + mTLS daemon listener](tcp-listener.md) (off by default).
+
 ## Architecture
 
 ### Default mode: Brain local, hands remote

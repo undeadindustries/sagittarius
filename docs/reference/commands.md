@@ -1020,6 +1020,9 @@ exercise it. See [agent-testing.md](../agent-testing.md) for end-to-end recipes.
 | `--ssh <host-or-profile>[:/abs/path]` | Open a remote workspace over OpenSSH (`sagittarius proxy` on the target host, or `sagittarius daemon bridge` when `brainRemote` is enabled and consented). Works with interactive TUI, `--gui`, `--attach`, `-p`, and `--slash`. See [remote.md](../remote.md). |
 | `--proxy-binary <path>` | Local cross-compiled `sagittarius` binary to upload when provisioning a remote host during development builds. |
 | `--attach [id\|latest\|new]` | Attach the interactive TUI to a session managed by the per-user daemon (`sagittarius daemon`). |
+| `--tls <host:port>` | Connect to a remote daemon's opt-in TCP + mTLS 1.3 listener (requires `--identity`; mutually exclusive with `--ssh`, `--gui`, `--worktree`, `--slash`, and Google Chat flags). See [tcp-listener.md](../tcp-listener.md). |
+| `--identity <name>` | Client mTLS identity stored under `~/.sagittarius/client-tls/<name>` (used with `--tls`). |
+| `--tls-server-name <name>` | Override the TLS SNI server name when dialing `--tls`. |
 | `--tui` / `--gui` | Force the interactive terminal UI (`--tui`) or hand off to the `Sagittarius.app` desktop GUI (`--gui`). |
 | `-d`, `--debug` | Raise `slog`'s level to debug for operational log lines (interactive: `~/.sagittarius/logs/sagittarius.log`; headless: stderr). Independent of `--log-verbose` below. |
 | `--log-verbose` | Write a full, human-readable transcript of every request sent to the model, every response, and every tool result to `~/.sagittarius/logs/chat-verbose-<session>.log`. Works with or without `--debug`, in interactive, headless (`-p`), and `--slash` runs. Intended for attaching to bug reports; rarely needed otherwise. Appends across `--resume` of the same session; a failure to open the file is a non-fatal warning, not a startup error. |
@@ -1056,6 +1059,23 @@ Control the local per-user Protocol v2 multi-session daemon:
 
 - `sagittarius daemon [run|status|stop|install|uninstall] [--socket <path>] [--when-idle]`
 - `sagittarius daemon bridge [--socket <path>]`: Pipe non-TTY SSH stdio to the user's Unix daemon socket for consented brain-remote sessions without opening a TCP listener.
+- `sagittarius daemon tls init [--name <ca>] [--san <host-or-ip>,...] [--force-rotate]`: Initialize the per-daemon local CA (private key stored in keychain/credentials), server certificate, and empty client registry. See [tcp-listener.md](../tcp-listener.md).
+- `sagittarius daemon tls enroll --name <client> --cap <read|prompt|approve|admin[,...]> (--csr <file> [--cert-out <file>] | --out <bundle>) [--days 365]`: Sign and pin a client certificate.
+- `sagittarius daemon tls list`: List enrolled client certificates, capabilities, expiry, and revocation status.
+- `sagittarius daemon tls revoke <id|name> [--socket <path>]`: Revoke a client certificate and signal the running daemon to close its live TCP connections.
+
+### `sagittarius tls`
+
+Manage client-side mTLS identities under `~/.sagittarius/client-tls/<name>` (see [tcp-listener.md](../tcp-listener.md)):
+
+- `sagittarius tls csr --name <name> [--out <csr-file>] [--force]`: Generate a local 0600 ECDSA P-256 private key and CSR PEM.
+- `sagittarius tls import --name <name> (--cert <file> --ca <file> | --bundle <file>) [--force]`: Import a signed client certificate and pinned daemon CA (or PEM bundle) and verify permissions and key match.
+
+### `sagittarius attach`
+
+Attach to a daemon session (local Unix socket or remote `--tls`):
+
+- `sagittarius attach [--tls <host:port> --identity <name>] [--root <path>] [--session <id|latest|new>] [-p <prompt>] [--mode <mode>] [-m <model>] [-y|--yolo]`
 
 ### `sagittarius proxy`
 
