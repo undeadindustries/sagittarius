@@ -17,6 +17,7 @@ import (
 	"github.com/undeadindustries/sagittarius/internal/hooks"
 	"github.com/undeadindustries/sagittarius/internal/mcp"
 	"github.com/undeadindustries/sagittarius/internal/modes"
+	"github.com/undeadindustries/sagittarius/internal/planflow"
 	"github.com/undeadindustries/sagittarius/internal/provider"
 	"github.com/undeadindustries/sagittarius/internal/selfupdate"
 	"github.com/undeadindustries/sagittarius/internal/session"
@@ -48,6 +49,9 @@ type mockHooks struct {
 	// so /grill command tests can assert real start/pause/resume/done/clear
 	// transitions rather than fixed stubs.
 	grillSession *grill.Session
+
+	latestPlan      *planflow.Card
+	resolvePlanCard func(path string) (planflow.Card, error)
 	// settingsRef backs EffectiveSettings() and SaveModelReasoningEffort().
 	settingsRef *config.Settings
 	loaderRef   *config.Loader
@@ -476,6 +480,18 @@ func (m *mockHooks) TrustAllHooks() error {
 }
 func (m *mockHooks) ExportATIF(outPath string) (string, error) {
 	return "/tmp/trajectory-mock.json", nil
+}
+func (m *mockHooks) LatestPlan() (planflow.Card, bool) {
+	if m.latestPlan == nil {
+		return planflow.Card{}, false
+	}
+	return *m.latestPlan, true
+}
+func (m *mockHooks) ResolvePlanCard(planPath string) (planflow.Card, error) {
+	if m.resolvePlanCard != nil {
+		return m.resolvePlanCard(planPath)
+	}
+	return planflow.Card{Path: planPath, Title: planflow.ExtractTitleFromMarkdown("", planPath)}, nil
 }
 
 func testDeps(t *testing.T, settings *config.Settings) (slash.Deps, *config.Loader, *mockHooks) {

@@ -201,6 +201,7 @@ func (r *Registry) registerBuiltins() {
 		subagentsCommand(),
 		agentCommand(),
 		planCommand(),
+		proceedCommand(),
 		askCommand(),
 		debugCommand(),
 		memoryCommand(),

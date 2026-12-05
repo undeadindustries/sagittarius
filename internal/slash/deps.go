@@ -11,6 +11,7 @@ import (
 	"github.com/undeadindustries/sagittarius/internal/hooks"
 	"github.com/undeadindustries/sagittarius/internal/mcp"
 	"github.com/undeadindustries/sagittarius/internal/modes"
+	"github.com/undeadindustries/sagittarius/internal/planflow"
 	"github.com/undeadindustries/sagittarius/internal/provider"
 	"github.com/undeadindustries/sagittarius/internal/selfupdate"
 	"github.com/undeadindustries/sagittarius/internal/session"
@@ -209,6 +210,12 @@ type Hooks interface {
 
 	// ExportATIF exports the active session (and its subagent children) as an ATIF JSON trajectory.
 	ExportATIF(outPath string) (string, error)
+
+	// Plan review hooks (/proceed). LatestPlan returns the most recently
+	// presented plan from session history without I/O; ResolvePlanCard validates
+	// an explicit path under docs/plans/ through the session's ToolHost.
+	LatestPlan() (planflow.Card, bool)
+	ResolvePlanCard(planPath string) (planflow.Card, error)
 }
 
 // Deps supplies slash command dependencies (injectable for tests).

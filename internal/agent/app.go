@@ -27,6 +27,7 @@ import (
 	"github.com/undeadindustries/sagittarius/internal/hooks"
 	"github.com/undeadindustries/sagittarius/internal/mcp"
 	"github.com/undeadindustries/sagittarius/internal/modes"
+	"github.com/undeadindustries/sagittarius/internal/planflow"
 	"github.com/undeadindustries/sagittarius/internal/provider"
 	"github.com/undeadindustries/sagittarius/internal/selfupdate"
 	"github.com/undeadindustries/sagittarius/internal/session"
@@ -2777,6 +2778,47 @@ func (h *appHooks) SaveModelReasoningEffort(providerID, model, level string) err
 		return fmt.Errorf("app not available")
 	}
 	return h.app.saveModelReasoningEffort(providerID, model, level)
+}
+
+// LatestPlan implements slash.Hooks.
+func (h *appHooks) LatestPlan() (planflow.Card, bool) {
+	if h.app == nil || h.app.runner == nil {
+		return planflow.Card{}, false
+	}
+	return h.app.runner.LatestPlan()
+}
+
+// ResolvePlanCard implements slash.Hooks, validating planPath under docs/plans/
+// through the workspace's ToolHost so remote sessions work transparently.
+func (h *appHooks) ResolvePlanCard(planPath string) (planflow.Card, error) {
+	if h.app == nil || h.app.runner == nil {
+		return planflow.Card{}, fmt.Errorf("runner not available")
+	}
+	ws := h.app.runner.Workspace()
+	if ws == nil {
+		return planflow.Card{}, fmt.Errorf("workspace not available")
+	}
+	abs, rel, err := ws.ResolvePlanPath(planPath)
+	if err != nil {
+		return planflow.Card{}, err
+	}
+	info, err := ws.Host().Stat(abs)
+	if err != nil || info.IsDir() {
+		return planflow.Card{}, fmt.Errorf("plan file %s not found", rel)
+	}
+	cards := PresentedPlansFromHistory(h.app.runner.History())
+	for i := len(cards) - 1; i >= 0; i-- {
+		if cards[i].Path == rel && cards[i].Title != "" {
+			return cards[i], nil
+		}
+	}
+	title := ""
+	if data, readErr := ws.Host().ReadFile(abs); readErr == nil {
+		title = planflow.ExtractTitleFromMarkdown(string(data), rel)
+	} else {
+		title = planflow.ExtractTitleFromMarkdown("", rel)
+	}
+	return planflow.Normalize(planflow.Card{Path: rel, Title: title})
 }
 
 // ExportATIF implements slash.Hooks.
