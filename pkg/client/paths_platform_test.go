@@ -45,3 +45,22 @@ func TestPlatformCLIDirsNoHome(t *testing.T) {
 		t.Fatalf("got %v", got)
 	}
 }
+
+func TestFallbackScopeWindows(t *testing.T) {
+	tests := []struct {
+		name, user, want string
+	}{
+		{name: "plain account", user: "rob", want: "rob"},
+		{name: "empty falls back", user: "", want: "user"},
+		{name: "separator rejected", user: `evil\..\x`, want: "user"},
+		{name: "colon rejected", user: "a:b", want: "user"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Setenv("USERNAME", tt.user)
+			if got := fallbackScope("windows"); got != tt.want {
+				t.Fatalf("fallbackScope(windows) with USERNAME=%q = %q, want %q", tt.user, got, tt.want)
+			}
+		})
+	}
+}

@@ -71,6 +71,16 @@ func DefaultSocketPath() (string, error) {
 			}
 		}
 	}
+	if runtime.GOOS == "windows" {
+		// %LOCALAPPDATA% is per-user, never roams, and is not synced by
+		// OneDrive "Known Folder Move" the way the profile's .sagittarius can be.
+		if local := strings.TrimSpace(os.Getenv("LOCALAPPDATA")); local != "" && filepath.IsAbs(local) {
+			candidate := filepath.Join(local, "Sagittarius", "run", socketFileName)
+			if len(candidate) < UnixSocketPathLimit {
+				return candidate, nil
+			}
+		}
+	}
 	home, err := ensureGlobalHome()
 	if err == nil && home != "" {
 		candidate := filepath.Join(home, "run", socketFileName)
@@ -78,7 +88,7 @@ func DefaultSocketPath() (string, error) {
 			return candidate, nil
 		}
 	}
-	fallback := filepath.Join(os.TempDir(), fmt.Sprintf("sagittarius-%d", os.Geteuid()), socketFileName)
+	fallback := filepath.Join(os.TempDir(), "sagittarius-"+fallbackScope(runtime.GOOS), socketFileName)
 	if len(fallback) >= UnixSocketPathLimit {
 		return "", fmt.Errorf("client: fallback socket path %q exceeds %d bytes", fallback, UnixSocketPathLimit)
 	}
@@ -317,4 +327,19 @@ func platformCLIDirs(goos, home string, getenv func(string) string) []string {
 		dirs = append(dirs, filepath.Join(home, sagittariusDirName, "bin"))
 	}
 	return dirs
+}
+
+// fallbackScope names the per-user temp socket directory. Unix uses the
+// effective UID; Windows has no UID (Geteuid is -1), so it uses the account
+// name, and %TEMP% is already per-user there. The daemon still verifies the
+// directory owner and peer identity, so the name only avoids collisions.
+func fallbackScope(goos string) string {
+	if goos != "windows" {
+		return strconv.Itoa(os.Geteuid())
+	}
+	name := strings.TrimSpace(os.Getenv("USERNAME"))
+	if name == "" || strings.ContainsAny(name, `\/:*?"<>|`) {
+		return "user"
+	}
+	return name
 }

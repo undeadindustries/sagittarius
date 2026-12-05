@@ -10,13 +10,18 @@ import (
 )
 
 const (
-	LaunchdLabel      = "com.undeadindustries.sagittarius.daemon"
-	SystemdUnitName   = "sagittarius-daemon.service"
-	serviceFilePerm   = 0o644
-	serviceParentPerm = 0o755
+	LaunchdLabel    = "com.undeadindustries.sagittarius.daemon"
+	SystemdUnitName = "sagittarius-daemon.service"
+	// WindowsStartupScript is the per-user Startup-folder launcher. Windows has
+	// no user-level service manager that needs no elevation, so the Startup
+	// folder is the least-privilege equivalent of a launchd agent.
+	WindowsStartupScript = "sagittarius-daemon.cmd"
+	serviceFilePerm      = 0o644
+	serviceParentPerm    = 0o755
 )
 
-// ServiceManifestPath returns the user-level launchd or systemd unit file path
+// ServiceManifestPath returns the user-level launchd plist, systemd unit, or
+// Windows Startup-folder script path
 // for targetOS and userHome.
 func ServiceManifestPath(targetOS, userHome string) (string, error) {
 	if strings.TrimSpace(userHome) == "" {
@@ -27,9 +32,35 @@ func ServiceManifestPath(targetOS, userHome string) (string, error) {
 		return filepath.Join(userHome, "Library", "LaunchAgents", LaunchdLabel+".plist"), nil
 	case "linux":
 		return filepath.Join(userHome, ".config", "systemd", "user", SystemdUnitName), nil
+	case "windows":
+		// %APPDATA% is <home>\AppData\Roaming for every non-roaming-redirected
+		// profile; deriving it from home keeps the function pure and testable.
+		return filepath.Join(userHome, "AppData", "Roaming", "Microsoft", "Windows",
+			"Start Menu", "Programs", "Startup", WindowsStartupScript), nil
 	default:
-		return "", fmt.Errorf("daemon service install is supported on darwin and linux (got %s)", targetOS)
+		return "", errUnsupportedServiceOS(targetOS)
 	}
+}
+
+func errUnsupportedServiceOS(targetOS string) error {
+	return fmt.Errorf("daemon service install is supported on darwin, linux, and windows (got %s)", targetOS)
+}
+
+// renderWindowsStartup renders a CRLF batch file that launches the daemon
+// minimised. Windows paths cannot contain '"', so rejecting it closes the only
+// quoting escape; '%' is doubled so cmd.exe does not expand it as a variable.
+func renderWindowsStartup(bin string) (string, error) {
+	if strings.ContainsAny(bin, "\"\r\n") {
+		return "", fmt.Errorf("daemon service: binary path %q contains characters cmd.exe cannot quote", bin)
+	}
+	quoted := strings.ReplaceAll(bin, "%", "%%")
+	lines := []string{
+		"@echo off",
+		"rem Sagittarius per-user AI coding daemon (installed by `sagittarius daemon install`).",
+		`start "Sagittarius daemon" /min "` + quoted + `" daemon`,
+		"",
+	}
+	return strings.Join(lines, "\r\n"), nil
 }
 
 // RenderServiceManifest renders the launchd plist or systemd --user unit for
@@ -76,8 +107,10 @@ RestartSec=2
 [Install]
 WantedBy=default.target
 `, bin), nil
+	case "windows":
+		return renderWindowsStartup(bin)
 	default:
-		return "", fmt.Errorf("daemon service install is supported on darwin and linux (got %s)", targetOS)
+		return "", errUnsupportedServiceOS(targetOS)
 	}
 }
 

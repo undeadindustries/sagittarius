@@ -80,6 +80,11 @@ func Listen(path string) (net.Listener, error) {
 	if err != nil {
 		return nil, fmt.Errorf("daemon: listen %q: %w", path, err)
 	}
+	// On Windows os.Chmod only toggles FILE_ATTRIBUTE_READONLY; access is
+	// governed by the owner-only DACL the socket inherits from its directory.
+	if runtime.GOOS == "windows" {
+		return ln, nil
+	}
 	if err := os.Chmod(path, 0o600); err != nil {
 		_ = ln.Close()
 		_ = os.Remove(path)
@@ -109,15 +114,10 @@ func ensureSecureSocketDir(dir string) error {
 }
 
 // VerifyPeerUID checks the kernel peer credentials of conn against expectedUID,
-// failing closed with ErrPeerUIDMismatch when the peer UID differs or cannot be
-// extracted on Unix.
+// failing closed with ErrPeerUIDMismatch when the peer identity differs or
+// cannot be extracted. On Unix the identity is the peer UID; on Windows it is
+// the peer process's token user SID compared with this process's SID (UIDs do
+// not exist there, so expectedUID only matters when a test overrides it).
 func VerifyPeerUID(conn net.Conn, expectedUID int) error {
-	uid, err := peerUID(conn)
-	if err != nil {
-		return fmt.Errorf("%w: %v", ErrPeerUIDMismatch, err)
-	}
-	if uid != expectedUID {
-		return fmt.Errorf("%w: peer uid %d != daemon uid %d", ErrPeerUIDMismatch, uid, expectedUID)
-	}
-	return nil
+	return verifyPeer(conn, expectedUID)
 }

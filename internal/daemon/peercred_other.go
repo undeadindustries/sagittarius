@@ -1,4 +1,4 @@
-//go:build !linux && !darwin
+//go:build !linux && !darwin && !windows
 
 package daemon
 
@@ -9,12 +9,12 @@ import (
 	"runtime"
 )
 
-// peerCredSupported is false here: without a kernel peer-UID check the socket
-// would accept any local user, so Listen refuses to start.
+// peerCredSupported is false here: without a kernel peer-identity check the
+// socket would accept any local user, so Listen refuses to start.
 const peerCredSupported = false
 
-func peerUID(_ net.Conn) (int, error) {
-	return -1, fmt.Errorf("peer credentials unsupported on %s", runtime.GOOS)
+func verifyPeer(_ net.Conn, _ int) error {
+	return fmt.Errorf("%w: peer credentials unsupported on %s", ErrPeerUIDMismatch, runtime.GOOS)
 }
 
 func verifyDirOwner(_ string, _ fs.FileInfo) error {
