@@ -186,14 +186,28 @@ func runDaemonBridge(sockPath string) int {
 		_, _ = io.Copy(os.Stdout, conn)
 	}()
 
-	_, _ = io.Copy(conn, os.Stdin)
-	if cw, ok := conn.(interface{ CloseWrite() error }); ok {
-		_ = cw.CloseWrite()
-	} else if uc, ok := conn.(*net.UnixConn); ok {
-		_ = uc.CloseWrite()
-	} else {
+	doneIn := make(chan struct{})
+	go func() {
+		defer close(doneIn)
+		_, _ = io.Copy(conn, os.Stdin)
+		if cw, ok := conn.(interface{ CloseWrite() error }); ok {
+			_ = cw.CloseWrite()
+		} else if uc, ok := conn.(*net.UnixConn); ok {
+			_ = uc.CloseWrite()
+		} else {
+			_ = conn.Close()
+		}
+	}()
+
+	select {
+	case <-doneOut:
+		// Remote daemon closed the socket; close conn and exit immediately so
+		// the SSH child closes stdout and local clients observe EOF instead of
+		// hanging on os.Stdin.
 		_ = conn.Close()
+		return 0
+	case <-doneIn:
+		<-doneOut
+		return 0
 	}
-	<-doneOut
-	return 0
 }

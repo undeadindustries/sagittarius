@@ -237,6 +237,17 @@ func NewProjectStoreWithFS(key, workDir string, pfs ProjectFS) (*ProjectStore, e
 // WorkDir returns the project root directory governed by p.
 func (p *ProjectStore) WorkDir() string { return p.workDir }
 
+// SetProjectFS replaces the active ProjectFS (e.g. a fresh remote Lease) used
+// by subsequent mutations on p. Safe for concurrent use.
+func (p *ProjectStore) SetProjectFS(pfs ProjectFS) {
+	if p == nil || pfs == nil {
+		return
+	}
+	p.mu.Lock()
+	p.projectFS = pfs
+	p.mu.Unlock()
+}
+
 // Snapshot returns an isolated copy of the current project Settings (nil when
 // absent) and its monotonic version counter.
 func (p *ProjectStore) Snapshot() (*Settings, uint64) {
@@ -403,6 +414,12 @@ func writeProjectSettingsAtomicWithFS(workDir string, project *Settings, pfs Pro
 	return nil
 }
 
+type projectLoad struct {
+	done chan struct{}
+	ps   *ProjectStore
+	err  error
+}
+
 // StoreRegistry owns the single host GlobalStore and lazily opened per-project
 // ProjectStores for a multi-session daemon process.
 type StoreRegistry struct {
@@ -410,6 +427,7 @@ type StoreRegistry struct {
 
 	mu       sync.Mutex
 	projects map[string]*ProjectStore
+	loading  map[string]*projectLoad
 
 	subSeq atomic.Uint64
 	subsMu sync.RWMutex
@@ -426,6 +444,7 @@ func NewStoreRegistry(loader *Loader) (*StoreRegistry, error) {
 	reg := &StoreRegistry{
 		global:   gs,
 		projects: make(map[string]*ProjectStore),
+		loading:  make(map[string]*projectLoad),
 		subs:     make(map[uint64]func(ChangeEvent)),
 	}
 	gs.Subscribe(reg.forward)
@@ -444,6 +463,11 @@ func (r *StoreRegistry) Project(workDir string) (*ProjectStore, error) {
 
 // ProjectWithHost returns (creating on first access) the ProjectStore keyed by
 // workspaceKey for workDir, reading/writing via pfs (local OS when nil).
+//
+// Initial file I/O (including remote SSH reads) runs outside r.mu via per-key
+// singleflight so a slow or unreachable host never stalls unrelated sessions.
+// On cache hits with a non-nil pfs, the store's active ProjectFS is refreshed
+// so a previously released remote Lease never pins a closed handle.
 func (r *StoreRegistry) ProjectWithHost(workspaceKey, workDir, hostID string, pfs ProjectFS) (*ProjectStore, error) {
 	if workDir == "" {
 		return nil, nil
@@ -457,16 +481,42 @@ func (r *StoreRegistry) ProjectWithHost(workspaceKey, workDir, hostID string, pf
 		key = clean
 	}
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	if ps, ok := r.projects[key]; ok {
+		r.mu.Unlock()
+		if pfs != nil {
+			ps.SetProjectFS(pfs)
+		}
 		return ps, nil
 	}
+	if ld, ok := r.loading[key]; ok {
+		r.mu.Unlock()
+		<-ld.done
+		if ld.err == nil && ld.ps != nil && pfs != nil {
+			ld.ps.SetProjectFS(pfs)
+		}
+		return ld.ps, ld.err
+	}
+	ld := &projectLoad{done: make(chan struct{})}
+	if r.loading == nil {
+		r.loading = make(map[string]*projectLoad)
+	}
+	r.loading[key] = ld
+	r.mu.Unlock()
+
 	ps, err := NewProjectStoreWithFS(key, clean, pfs)
+
+	r.mu.Lock()
+	delete(r.loading, key)
+	if err == nil {
+		ps.Subscribe(r.forward)
+		r.projects[key] = ps
+	}
+	ld.ps, ld.err = ps, err
+	close(ld.done)
+	r.mu.Unlock()
 	if err != nil {
 		return nil, err
 	}
-	ps.Subscribe(r.forward)
-	r.projects[key] = ps
 	return ps, nil
 }
 

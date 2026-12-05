@@ -298,6 +298,7 @@ export function groupPromptPresets(
 export interface ReconnectRecoveryPlan {
   action: "none" | "resume" | "new";
   root: string;
+  hostId: string;
   sessionId: string;
   toast: { message: string; isError: boolean } | null;
 }
@@ -311,17 +312,19 @@ export interface ReconnectRecoveryPlan {
 export function planReconnectRecovery(params: {
   prevActiveId: string;
   prevActiveRoot: string;
+  prevActiveHostId?: string;
   wasBusy: boolean;
   lostSessionIds: readonly string[];
   summaries: readonly SessionSummary[];
 }): ReconnectRecoveryPlan {
-  const { prevActiveId, prevActiveRoot, wasBusy, lostSessionIds, summaries } = params;
+  const { prevActiveId, prevActiveRoot, prevActiveHostId = "", wasBusy, lostSessionIds, summaries } = params;
   if (lostSessionIds.length === 0 || !prevActiveId || !lostSessionIds.includes(prevActiveId)) {
-    return { action: "none", root: "", sessionId: "", toast: null };
+    return { action: "none", root: "", hostId: "", sessionId: "", toast: null };
   }
 
   const persisted = summaries.find((s) => s.sessionId === prevActiveId);
   const targetRoot = (persisted?.root || prevActiveRoot).trim();
+  const targetHostId = (persisted?.hostId || prevActiveHostId || "").trim();
   const toast = wasBusy
     ? {
         message: "Connection to the background daemon was lost mid-reply; reloaded your current chat.",
@@ -336,6 +339,7 @@ export function planReconnectRecovery(params: {
     return {
       action: "resume",
       root: targetRoot,
+      hostId: targetHostId,
       sessionId: prevActiveId,
       toast,
     };
@@ -344,11 +348,12 @@ export function planReconnectRecovery(params: {
     return {
       action: "new",
       root: targetRoot,
+      hostId: targetHostId,
       sessionId: "",
       toast,
     };
   }
-  return { action: "none", root: "", sessionId: "", toast };
+  return { action: "none", root: "", hostId: "", sessionId: "", toast };
 }
 
 /**

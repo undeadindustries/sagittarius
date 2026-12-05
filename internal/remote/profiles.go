@@ -83,13 +83,11 @@ func ParseSSHTarget(spec string, settings *config.Settings) (ResolvedTarget, err
 	}, nil
 }
 
-// DeriveHostID converts an SSH destination like `alice@build-01.local` into a valid
-// workspace HostID (`rob-dgx-01.local` or `dgx-01.local`).
+// DeriveHostID converts an SSH destination like `alice@build-01.local` into a
+// valid workspace HostID (`alice-build-01.local`), preserving the user component
+// so distinct accounts on the same host never collapse onto one profile ID.
 func DeriveHostID(sshDest string) string {
 	s := strings.TrimSpace(sshDest)
-	if _, after, hasAt := strings.Cut(s, "@"); hasAt && after != "" {
-		s = after
-	}
 	s = sanitizeHostIDRe.ReplaceAllString(s, "-")
 	s = strings.Trim(s, "-._")
 	if s == "" {

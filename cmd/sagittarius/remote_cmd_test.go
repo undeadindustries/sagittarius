@@ -38,7 +38,9 @@ func TestRemoteSubcommands_AddListRemoveAndSSHTargetResolution(t *testing.T) {
 	if !ephem.Ephemeral || ephem.Profile.SSH != "ubuntu@devbox.internal" || ephem.Workspace.Root != "/srv/repo" {
 		t.Fatalf("ephemeral target = %+v", ephem)
 	}
-	ensureEphemeralRemoteSaved(ephem)
+	if err := ensureEphemeralRemoteSaved(ephem); err != nil {
+		t.Fatalf("ensureEphemeralRemoteSaved: %v", err)
+	}
 
 	loader, err := config.NewLoader()
 	if err != nil {

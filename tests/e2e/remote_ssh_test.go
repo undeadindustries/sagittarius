@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"syscall"
@@ -461,7 +462,7 @@ func TestE2E_LiveSSH(t *testing.T) {
 	env := mockEnv(clientHome, "live-ssh-sess-1")
 	localCwd := t.TempDir()
 
-	// Test connectivity probe over real OpenSSH.
+	// 1. Test connectivity probe over real OpenSSH.
 	testRes := invoke(t, bin, localCwd, env, "remote", "test", sshDest, "--json")
 	if testRes.exitCode != 0 {
 		t.Fatalf("remote test %s failed (%d): %s %s", sshDest, testRes.exitCode, testRes.stdout, testRes.stderr)
@@ -469,5 +470,54 @@ func TestE2E_LiveSSH(t *testing.T) {
 	var probe protocol.RemoteTestResult
 	if err := json.Unmarshal([]byte(testRes.stdout), &probe); err != nil || !probe.OK {
 		t.Fatalf("unexpected remote test result: %s (err=%v)", testRes.stdout, err)
+	}
+
+	// 2. Ensure a matching proxy binary is available on the remote host (prefer
+	// SAGITTARIUS_E2E_PROXY_BIN, then the locally built binary on matching OS/arch,
+	// or an already-installed remote binary).
+	proxyBin := strings.TrimSpace(os.Getenv("SAGITTARIUS_E2E_PROXY_BIN"))
+	if proxyBin == "" && probe.OS == runtime.GOOS && probe.Arch == runtime.GOARCH {
+		proxyBin = bin
+	}
+	if probe.RemoteBinaryPath == "" && proxyBin == "" {
+		t.Skipf("remote host %s (%s/%s) has no sagittarius binary and SAGITTARIUS_E2E_PROXY_BIN is unset", sshDest, probe.OS, probe.Arch)
+	}
+	if proxyBin != "" {
+		provRes := invoke(t, bin, localCwd, env, "remote", "provision", sshDest, "--yes", "--proxy-binary", proxyBin)
+		if provRes.exitCode != 0 {
+			t.Fatalf("remote provision %s failed (%d): %s %s", sshDest, provRes.exitCode, provRes.stdout, provRes.stderr)
+		}
+	}
+
+	// 3. Full headless turn over real OpenSSH: write, read, and shell execution
+	// must run inside remoteTmp on the remote host, never in localCwd.
+	sshSpec := sshDest + ":" + remoteTmp
+	turnRes := invoke(t, bin, localCwd, env, "--ssh", sshSpec, "--yolo", "-p", "REMOTE_FULL_TURN")
+	if turnRes.exitCode != 0 {
+		t.Fatalf("live SSH REMOTE_FULL_TURN failed (%d):\nstdout:\n%s\nstderr:\n%s", turnRes.exitCode, turnRes.stdout, turnRes.stderr)
+	}
+	if _, err := os.Stat(filepath.Join(localCwd, "remote-note.txt")); !os.IsNotExist(err) {
+		t.Fatalf("remote-note.txt leaked into localCwd")
+	}
+	verifyCmd := exec.Command("ssh", "-o", "BatchMode=yes", "--", sshDest, "cat "+remoteTmp+"/remote-note.txt")
+	gotRemote, err := verifyCmd.CombinedOutput()
+	if err != nil || !strings.Contains(string(gotRemote), "hello-from-remote-e2e") {
+		t.Fatalf("expected remote-note.txt on %s, err=%v out=%q", sshDest, err, string(gotRemote))
+	}
+
+	// 4. Host-side confinement check over real OpenSSH: symlink escape must be denied.
+	if out, err := exec.Command("ssh", "-o", "BatchMode=yes", "--", sshDest, "ln -s /etc "+remoteTmp+"/escape").CombinedOutput(); err != nil {
+		t.Fatalf("create remote escape symlink: %v (%s)", err, strings.TrimSpace(string(out)))
+	}
+	escRes := invoke(t, bin, localCwd, env, "--ssh", sshSpec, "--yolo", "-p", "REMOTE_SYMLINK_ESCAPE")
+	if escRes.exitCode != 0 {
+		t.Fatalf("live SSH REMOTE_SYMLINK_ESCAPE failed (%d): %s %s", escRes.exitCode, escRes.stdout, escRes.stderr)
+	}
+
+	// 5. Brain-remote consent gate over real OpenSSH: unconsented profile must fail closed.
+	_ = invoke(t, bin, localCwd, env, "remote", "add", "live-unconsented", sshDest, "--default-root", remoteTmp)
+	unconsentedRes := invoke(t, bin, localCwd, env, "--ssh", "live-unconsented", "--brain-remote", "-p", "hello")
+	if unconsentedRes.exitCode == 0 {
+		t.Fatalf("expected --brain-remote without consent to fail closed, stdout=%q stderr=%q", unconsentedRes.stdout, unconsentedRes.stderr)
 	}
 }

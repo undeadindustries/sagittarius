@@ -150,3 +150,43 @@ func TestManagerSetEnabled(t *testing.T) {
 		t.Fatalf("Content after re-enable: %v", err)
 	}
 }
+
+func TestContentRemoteSkillSyncRewritesPathsAndSurfacesErrors(t *testing.T) {
+	t.Parallel()
+	m := NewManager("", true)
+	m.skills = []Definition{
+		{
+			Name:     "deploy",
+			Location: "/local/skills/deploy/SKILL.md",
+			Body:     "Run `scripts/deploy.sh` or `./references/guide.md` (see https://example.com/scripts/keep).",
+		},
+	}
+
+	m.SetSyncer(func(_ Definition, _ string) (string, error) {
+		return "/home/dev/.sagittarius/cache/skills/deploy-abc", nil
+	})
+	got, err := m.Content("deploy")
+	if err != nil {
+		t.Fatalf("Content: %v", err)
+	}
+	if !strings.Contains(got, "/home/dev/.sagittarius/cache/skills/deploy-abc/scripts/deploy.sh") {
+		t.Fatalf("expected scripts/ path rewritten, got:\n%s", got)
+	}
+	if !strings.Contains(got, "/home/dev/.sagittarius/cache/skills/deploy-abc/references/guide.md") {
+		t.Fatalf("expected ./references/ path rewritten, got:\n%s", got)
+	}
+	if !strings.Contains(got, "https://example.com/scripts/keep") {
+		t.Fatalf("URL should not be rewritten, got:\n%s", got)
+	}
+
+	m.SetSyncer(func(_ Definition, _ string) (string, error) {
+		return "", errors.New("exceeds 16 MiB cap")
+	})
+	gotErr, err := m.Content("deploy")
+	if err != nil {
+		t.Fatalf("Content on sync error: %v", err)
+	}
+	if !strings.Contains(gotErr, "remote_skill_sync_warning") || !strings.Contains(gotErr, "16 MiB cap") {
+		t.Fatalf("expected sync warning in output, got:\n%s", gotErr)
+	}
+}

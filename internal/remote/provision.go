@@ -75,9 +75,9 @@ func Provision(ctx context.Context, opts ProvisionOptions) (protocol.RemoteProvi
 		return protocol.RemoteProvisionResult{}, fmt.Errorf("provisioning is disabled (`provisioning: never`) for %s", prof.SSH)
 	}
 
-	targetVer := strings.TrimSpace(opts.ClientVersion)
+	targetVer := extractVersionToken(opts.ClientVersion)
 	if targetVer == "" {
-		targetVer = version.String()
+		targetVer = extractVersionToken(version.Version)
 	}
 
 	probe, err := ProbeHost(ctx, ProbeOptions{

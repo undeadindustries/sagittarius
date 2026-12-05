@@ -173,7 +173,7 @@ test("planReconnectRecovery stays silent on hiccups and auto-restores lost activ
       lostSessionIds: [],
       summaries: [{ sessionId: "sess-1", root: "/workspace/app", live: true }],
     }),
-    { action: "none", root: "", sessionId: "", toast: null },
+    { action: "none", root: "", hostId: "", sessionId: "", toast: null },
   );
 
   // 2. Daemon restart while idle on a persisted chat -> auto-resume + info toast.
@@ -188,6 +188,7 @@ test("planReconnectRecovery stays silent on hiccups and auto-restores lost activ
     {
       action: "resume",
       root: "/workspace/app",
+      hostId: "",
       sessionId: "sess-1",
       toast: {
         message: "Background daemon restarted; reloaded your current chat.",
@@ -208,6 +209,7 @@ test("planReconnectRecovery stays silent on hiccups and auto-restores lost activ
     {
       action: "resume",
       root: "/workspace/app",
+      hostId: "",
       sessionId: "sess-1",
       toast: {
         message: "Connection to the background daemon was lost mid-reply; reloaded your current chat.",
@@ -228,6 +230,29 @@ test("planReconnectRecovery stays silent on hiccups and auto-restores lost activ
     {
       action: "new",
       root: "/workspace/app",
+      hostId: "",
+      sessionId: "",
+      toast: {
+        message: "Background daemon restarted; reloaded your current chat.",
+        isError: false,
+      },
+    },
+  );
+
+  // 5. Daemon restart on a remote SSH chat -> preserves hostId on both resume and new.
+  assert.deepEqual(
+    planReconnectRecovery({
+      prevActiveId: "sess-remote",
+      prevActiveRoot: "/srv/app",
+      prevActiveHostId: "devbox",
+      wasBusy: false,
+      lostSessionIds: ["sess-remote"],
+      summaries: [],
+    }),
+    {
+      action: "new",
+      root: "/srv/app",
+      hostId: "devbox",
       sessionId: "",
       toast: {
         message: "Background daemon restarted; reloaded your current chat.",
@@ -355,23 +380,23 @@ test("formatLoadedContextSummary splits AGENTS.md from MEMORY.md and shortens to
 test("projectWorkspaceKey and formatHostStateBadge format local vs SSH hosts accessibly", () => {
   assert.equal(projectWorkspaceKey(undefined, "/Users/dev/src/app"), "/Users/dev/src/app");
   assert.equal(projectWorkspaceKey("", "/Users/dev/src/app"), "/Users/dev/src/app");
-  assert.equal(projectWorkspaceKey("dgx", "/home/rob/src/app"), "ssh://dgx/home/rob/src/app");
+  assert.equal(projectWorkspaceKey("devbox", "/home/dev/src/app"), "ssh://devbox/home/dev/src/app");
 
   assert.equal(formatHostStateBadge(undefined, "ready"), null);
-  assert.deepEqual(formatHostStateBadge("dgx", "ready", false), {
-    label: "ssh:dgx",
+  assert.deepEqual(formatHostStateBadge("devbox", "ready", false), {
+    label: "ssh:devbox",
     dotClass: "sag-status-dot sag-status-dot-ok",
     toneClass: "text-info",
     stateWord: "connected",
   });
-  assert.deepEqual(formatHostStateBadge("dgx", "reconnecting", false), {
-    label: "ssh:dgx · reconnecting",
+  assert.deepEqual(formatHostStateBadge("devbox", "reconnecting", false), {
+    label: "ssh:devbox · reconnecting",
     dotClass: "sag-status-dot sag-status-dot-warn",
     toneClass: "text-warning",
     stateWord: "reconnecting",
   });
-  assert.deepEqual(formatHostStateBadge("dgx", "down", true), {
-    label: "ssh:dgx · disconnected · brain-remote",
+  assert.deepEqual(formatHostStateBadge("devbox", "down", true), {
+    label: "ssh:devbox · disconnected · brain-remote",
     dotClass: "sag-status-dot sag-status-dot-err",
     toneClass: "text-danger",
     stateWord: "disconnected",
@@ -381,19 +406,19 @@ test("projectWorkspaceKey and formatHostStateBadge format local vs SSH hosts acc
 test("applyDaemonEvent updates remote_state on SessionViewState", () => {
   const st = createSessionState({
     sessionId: "sess-rem-1",
-    root: "/home/rob/proj",
-    hostId: "dgx",
+    root: "/home/dev/proj",
+    hostId: "devbox",
     mode: "agent",
-    status: { mode: "agent", hostId: "dgx", hostState: "ready" },
+    status: { mode: "agent", hostId: "devbox", hostState: "ready" },
     latestSeq: 1,
   });
   applyDaemonEvent(st, {
     sessionId: "sess-rem-1",
     seq: 2,
     type: "remote_state",
-    hostId: "dgx",
+    hostId: "devbox",
     hostState: "reconnecting",
   });
   assert.equal(st.handle.status.hostState, "reconnecting");
-  assert.equal(st.handle.hostId, "dgx");
+  assert.equal(st.handle.hostId, "devbox");
 });

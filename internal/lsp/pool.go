@@ -86,9 +86,18 @@ func (p *Pool) GetOrCreate(ctx context.Context, rootDir string, spec *diagnostic
 			return entry.client, nil
 		}
 		// Evict a dead or failed pooled server so the next attempt respawns cleanly.
+		var evicted *Client
 		p.mu.Lock()
 		if p.clients[key] == entry {
 			delete(p.clients, key)
+			evicted = entry.client
+		}
+		if evicted != nil {
+			go func(c *Client) {
+				if err := c.Close(); err != nil {
+					slog.Debug("lsp pool: close evicted dead client", slog.String("key", key), slog.Any("error", err))
+				}
+			}(evicted)
 		}
 	}
 

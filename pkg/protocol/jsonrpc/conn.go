@@ -303,7 +303,12 @@ func (c *Conn) handleIncoming(ctx context.Context, msg rpcEnvelope) error {
 			_ = c.writeResponse(msg.ID, nil, &RPCError{Code: ErrInternal, Message: err.Error()})
 			return
 		}
-		_ = c.writeResponse(msg.ID, result, nil)
+		if wErr := c.writeResponse(msg.ID, result, nil); wErr != nil {
+			var frameErr *RPCError
+			if errors.As(wErr, &frameErr) && frameErr.Code == ErrFrameTooLarge {
+				_ = c.writeResponse(msg.ID, nil, frameErr)
+			}
+		}
 	}()
 	return nil
 }

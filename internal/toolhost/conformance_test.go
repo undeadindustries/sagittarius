@@ -1,9 +1,11 @@
 package toolhost_test
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"net"
 	"os"
@@ -292,4 +294,86 @@ func TestDisconnectKillsChildProcessGroupAndAbortsStagedUpload(t *testing.T) {
 		t.Fatalf("child process %d survived ToolHost disconnect (orphaned)", childPID)
 	}
 	_ = fmt.Sprint(rh.DroppedNotifications())
+}
+
+func TestToolHost_PreservesExistingFileModeOnOverwrite(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX permission bits")
+	}
+	wsRoot, _, rh := setupPipeToolHost(t)
+
+	script := filepath.Join(wsRoot, "build.sh")
+	if err := rh.WriteFile(script, []byte("#!/bin/sh\necho v1\n"), 0o755); err != nil {
+		t.Fatalf("initial WriteFile: %v", err)
+	}
+	// Overwrite with 0o644 (as edit_file/write_file do); +x must be preserved.
+	if err := rh.WriteFile(script, []byte("#!/bin/sh\necho v2\n"), 0o644); err != nil {
+		t.Fatalf("overwrite WriteFile: %v", err)
+	}
+	fi, err := os.Stat(script)
+	if err != nil {
+		t.Fatalf("Stat: %v", err)
+	}
+	if fi.Mode().Perm() != 0o755 {
+		t.Fatalf("expected preserved mode 0755, got %04o", fi.Mode().Perm())
+	}
+}
+
+func TestToolHost_LargeBurstOutputNotTruncated(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX shell test")
+	}
+	wsRoot, _, rh := setupPipeToolHost(t)
+	ctx := context.Background()
+
+	// Emit ~160 KiB (> 64 KiB pipe buffer and > 32 KiB chunk size) followed by a tail marker.
+	const tailMarker = "TAIL_MARKER_END_98765"
+	script := `i=0; while [ "$i" -lt 4000 ]; do echo "line-$i-0123456789abcdefghijklmnopqrstuvwxyz"; i=$((i+1)); done; echo "` + tailMarker + `"`
+
+	t.Run("non-PTY", func(t *testing.T) {
+		var stdout, stderr bytes.Buffer
+		proc, err := rh.Command(ctx, tools.ProcessSpec{
+			Path:   "sh",
+			Args:   []string{"-c", script},
+			Dir:    wsRoot,
+			Stdout: &stdout,
+			Stderr: &stderr,
+		})
+		if err != nil {
+			t.Fatalf("Command: %v", err)
+		}
+		if err := proc.Wait(); err != nil {
+			t.Fatalf("Wait: %v (stderr=%q)", err, stderr.String())
+		}
+		if !strings.Contains(stdout.String(), tailMarker) {
+			t.Fatalf("non-PTY tail truncated: got %d bytes, missing %q", stdout.Len(), tailMarker)
+		}
+		if rh.DroppedNotifications() != 0 {
+			t.Fatalf("expected 0 dropped notifications, got %d", rh.DroppedNotifications())
+		}
+	})
+
+	t.Run("PTY", func(t *testing.T) {
+		ptyProc, err := rh.StartPTY(ctx, tools.ProcessSpec{
+			Path: "sh",
+			Args: []string{"-c", script},
+			Dir:  wsRoot,
+		})
+		if err != nil {
+			t.Fatalf("StartPTY: %v", err)
+		}
+		var out bytes.Buffer
+		readDone := make(chan struct{})
+		go func() {
+			defer close(readDone)
+			_, _ = io.Copy(&out, ptyProc)
+		}()
+		if err := ptyProc.Wait(); err != nil {
+			t.Fatalf("PTY Wait: %v", err)
+		}
+		<-readDone
+		if !strings.Contains(out.String(), tailMarker) {
+			t.Fatalf("PTY tail truncated: got %d bytes, missing %q", out.Len(), tailMarker)
+		}
+	})
 }

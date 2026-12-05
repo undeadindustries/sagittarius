@@ -374,10 +374,22 @@ func parseVersionOutput(raw string) string {
 	return fields[0]
 }
 
-// IsReleaseTag reports whether ver looks like an immutable release tag (vX.Y.Z)
-// rather than a git-describe dev suffix (vX.Y.Z-N-gHASH or "dev").
-func IsReleaseTag(ver string) bool {
+// extractVersionToken extracts the leading version token from strings like
+// "0.30.0 (commit abc1234, built 2026-12-05T00:00:00Z)" as returned by
+// version.String(), leaving bare tags like "v0.30.0" or "0.30.0" unchanged.
+func extractVersionToken(ver string) string {
 	ver = strings.TrimSpace(ver)
+	if tok, _, ok := strings.Cut(ver, " "); ok {
+		return strings.TrimSpace(tok)
+	}
+	return ver
+}
+
+// IsReleaseTag reports whether ver looks like an immutable release tag (vX.Y.Z
+// or a version.String() line starting with one) rather than a git-describe dev
+// suffix (vX.Y.Z-N-gHASH or "dev").
+func IsReleaseTag(ver string) bool {
+	ver = extractVersionToken(ver)
 	if ver == "" || ver == "dev" || strings.HasSuffix(ver, "-dirty") {
 		return false
 	}

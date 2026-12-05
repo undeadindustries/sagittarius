@@ -299,6 +299,7 @@ export async function renderRemoteHostsBody(
           ...(port !== undefined ? { port } : {}),
           label: labelInp.value.trim(),
           defaultRoot: defaultRootInp.value.trim(),
+          ...(editing?.proxyPath ? { proxyPath: editing.proxyPath } : {}),
           provisioning: provSel.value,
           brainRemoteEnabled: brainRemoteCb.checked,
           grantBrainConsent: brainRemoteCb.checked && consentCb.checked,
@@ -506,14 +507,20 @@ export async function renderRemoteBrowseBody(
   });
 
   const entriesList = el("div", { className: "list-group mt-2 mb-3" });
+  let browseSeq = 0;
 
   const loadDir = async (targetPath: string): Promise<void> => {
+    const seq = ++browseSeq;
+    const reqHostId = activeHostId;
     clearNode(entriesList);
     entriesList.appendChild(
       el("div", { className: "text-secondary small py-2", text: "Listing remote directory…" }),
     );
     try {
-      const res = await rpc.remoteBrowse(activeHostId, targetPath);
+      const res = await rpc.remoteBrowse(reqHostId, targetPath);
+      if (seq !== browseSeq || reqHostId !== activeHostId) {
+        return;
+      }
       currentPath = res.path;
       pathInp.value = res.path;
       clearNode(entriesList);
@@ -564,6 +571,9 @@ export async function renderRemoteBrowseBody(
         entriesList.appendChild(row);
       }
     } catch (e) {
+      if (seq !== browseSeq || reqHostId !== activeHostId) {
+        return;
+      }
       clearNode(entriesList);
       entriesList.appendChild(
         el("div", { className: "alert alert-danger small py-2 mb-0", text: formatError(e) }),

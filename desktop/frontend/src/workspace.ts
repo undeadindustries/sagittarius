@@ -739,6 +739,7 @@ export class WorkspaceController {
     const prevActiveId = this.activeSessionId;
     const prevActiveState = prevActiveId ? this.sessions.get(prevActiveId) : undefined;
     const prevActiveRoot = prevActiveState?.handle.root || this.activeRoot;
+    const prevActiveHostId = prevActiveState?.handle.hostId || this.activeHostId;
     const wasBusy = Boolean(prevActiveState?.activeTurnId);
 
     const lost: string[] = [];
@@ -761,6 +762,7 @@ export class WorkspaceController {
     const plan = planReconnectRecovery({
       prevActiveId,
       prevActiveRoot,
+      prevActiveHostId,
       wasBusy,
       lostSessionIds: lost,
       summaries: this.sessionSummaries,
@@ -771,9 +773,9 @@ export class WorkspaceController {
     }
 
     if (plan.action === "resume") {
-      await this.resumeAndActivate(plan.root, plan.sessionId);
+      await this.resumeAndActivate(plan.root, plan.sessionId, plan.hostId || undefined);
     } else if (plan.action === "new") {
-      await this.createNewSession(plan.root);
+      await this.createNewSession(plan.root, plan.hostId || undefined);
     } else {
       this.resetTranscriptView();
       this.scheduleRender();

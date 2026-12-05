@@ -118,14 +118,21 @@ func (r *Runner) ExecuteHook(ctx context.Context, config HookConfig, event HookE
 	stderrBuf.cap = MaxHookOutputBytes
 
 	execFn := r.ClientExec
+	execDir := input.CWD
 	if runsOnHost && r.HostExec != nil {
 		execFn = r.HostExec
+	} else if !runsOnHost && r.HostExec != nil {
+		// Client-side hooks in a remote session must not chdir to the remote
+		// workspace path (which typically does not exist on the client). Keep
+		// the remote path in stdin JSON and env vars while letting the local
+		// command inherit the client's working directory.
+		execDir = ""
 	}
 	if execFn == nil {
 		execFn = localCommandExec
 	}
 
-	exitCode, waitErr := execFn(execCtx, input.CWD, cmdEnv, cmdStr, &inputBuf, &stdoutBuf, &stderrBuf)
+	exitCode, waitErr := execFn(execCtx, execDir, cmdEnv, cmdStr, &inputBuf, &stdoutBuf, &stderrBuf)
 	duration := time.Since(start)
 
 	if errors.Is(execCtx.Err(), context.DeadlineExceeded) {

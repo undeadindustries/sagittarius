@@ -384,7 +384,10 @@ func run(args []string) int {
 			guiWorkDir = sshTarget.Workspace.Root
 			guiHostID = sshTarget.Workspace.HostID
 			if sshTarget.Ephemeral {
-				ensureEphemeralRemoteSaved(*sshTarget)
+				if err := ensureEphemeralRemoteSaved(*sshTarget); err != nil {
+					fmt.Fprintln(os.Stderr, "sagittarius:", err)
+					return 1
+				}
 			}
 		} else if strings.TrimSpace(guiWorkDir) == "" {
 			fmt.Fprintln(os.Stderr, "sagittarius: cannot determine working directory:", cwdErr)

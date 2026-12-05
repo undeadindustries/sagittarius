@@ -108,7 +108,7 @@ func (s *Server) lookupRemoteProfile(hostOrAlias string) (config.RemoteHostProfi
 func (s *Server) probeOpts(prof config.RemoteHostProfile) remote.ProbeOptions {
 	return remote.ProbeOptions{
 		Profile:       prof,
-		ClientVersion: version.String(),
+		ClientVersion: version.Version,
 		BatchMode:     true,
 		SSHBinary:     s.opts.SSHBinary,
 		BaseEnv:       s.opts.SSHBaseEnv,
@@ -221,10 +221,11 @@ func (s *Server) handleRemoteSave(_ context.Context, raw json.RawMessage) (any, 
 		defaultRoot = remote.CleanRemotePath(defaultRoot)
 	}
 
-	var savedProf config.RemoteHostProfile
+	var prevProf, savedProf config.RemoteHostProfile
 	_, _, err := s.storeReg.Global().Mutate(0, func(gs *config.Settings) error {
 		existing, _ := gs.RemoteHosts()
-		prof := existing[id]
+		prevProf = existing[id]
+		prof := prevProf
 		prof.SSH = sshDest
 		prof.Port = in.Port
 		prof.Label = strings.TrimSpace(in.Label)
@@ -253,6 +254,13 @@ func (s *Server) handleRemoteSave(_ context.Context, raw json.RawMessage) (any, 
 	if err != nil {
 		return nil, &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: err.Error()}
 	}
+	// If brain-remote consent was revoked or the SSH endpoint changed, tear down
+	// any cached peer and active proxied sessions immediately.
+	if !savedProf.BrainRemote.HasValidConsent() ||
+		strings.TrimSpace(prevProf.SSH) != strings.TrimSpace(savedProf.SSH) ||
+		prevProf.Port != savedProf.Port {
+		s.evictBrainHost(id)
+	}
 	return remoteHostItemFromProfile(id, savedProf, remote.StateEvent{}), nil
 }
 
@@ -271,6 +279,7 @@ func (s *Server) handleRemoteRemove(_ context.Context, raw json.RawMessage) (any
 	if err != nil {
 		return nil, err
 	}
+	s.evictBrainHost(id)
 	return protocol.OKResult{OK: true}, nil
 }
 
@@ -326,7 +335,7 @@ func (s *Server) handleRemoteProvision(ctx context.Context, raw json.RawMessage)
 	return remote.Provision(ctx, remote.ProvisionOptions{
 		Profile:       prof,
 		Confirm:       true,
-		ClientVersion: version.String(),
+		ClientVersion: version.Version,
 		BatchMode:     true,
 		SSHBinary:     s.opts.SSHBinary,
 		BaseEnv:       s.opts.SSHBaseEnv,

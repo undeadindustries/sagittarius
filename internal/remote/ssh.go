@@ -21,9 +21,14 @@ const (
 	// deterministic fake-ssh transport tests).
 	SSHBinEnv = "SAGITTARIUS_SSH_BIN"
 
-	stderrRingCap      = 64 * 1024
-	maxControlPathLen  = 92 // stays safely below 104-byte macOS/BSD sun_path limit after %C expansion
-	defaultRemoteProxy = "$HOME/.sagittarius/bin/sagittarius"
+	stderrRingCap = 64 * 1024
+	// macOS sockaddr_un.sun_path is 104 bytes (103 + NUL). OpenSSH expands
+	// %C to a 40-char SHA1 hex digest (replacing 2 chars = +38) and binds a
+	// temporary socket "<path>.<16 random chars>" (+17) before link().
+	maxExpandedControlPathLen = 103
+	controlPathTokenExpansion = 40 - len("%C") + 17
+	maxControlPathPatternLen  = maxExpandedControlPathLen - controlPathTokenExpansion
+	defaultRemoteProxy        = "$HOME/.sagittarius/bin/sagittarius"
 )
 
 // ScrubbedSSHEnv filters base (or os.Environ() when nil) down to a strict
@@ -192,7 +197,7 @@ func resolveControlSocketPattern(explicitDir string) string {
 	if dir != "" {
 		if err := os.MkdirAll(dir, 0o700); err == nil {
 			cand := filepath.Join(dir, "cm-%C")
-			if len(cand) <= maxControlPathLen {
+			if len(cand) <= maxControlPathPatternLen {
 				return cand
 			}
 		}
@@ -200,7 +205,7 @@ func resolveControlSocketPattern(explicitDir string) string {
 	if home, err := os.UserHomeDir(); err == nil && strings.TrimSpace(home) != "" {
 		runDir := filepath.Join(home, ".sagittarius", "run")
 		cand := filepath.Join(runDir, "cm-%C")
-		if len(cand) <= maxControlPathLen {
+		if len(cand) <= maxControlPathPatternLen {
 			if err := os.MkdirAll(runDir, 0o700); err == nil {
 				return cand
 			}
@@ -209,7 +214,7 @@ func resolveControlSocketPattern(explicitDir string) string {
 	uid := os.Getuid()
 	fallbackDir := filepath.Join("/tmp", fmt.Sprintf("sag-ssh-%d", uid))
 	cand := filepath.Join(fallbackDir, "cm-%C")
-	if len(cand) > maxControlPathLen {
+	if len(cand) > maxControlPathPatternLen {
 		return ""
 	}
 	if err := os.MkdirAll(fallbackDir, 0o700); err != nil {

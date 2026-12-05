@@ -264,8 +264,52 @@ Host !bad *.wild
 	if err != nil {
 		t.Fatalf("ParseSSHTarget(adhoc): %v", err)
 	}
-	if !adhoc.Ephemeral || adhoc.Workspace.HostID != "dev.example.com" || adhoc.Workspace.Root != "/srv/app" {
+	if !adhoc.Ephemeral || adhoc.Workspace.HostID != "alice-dev.example.com" || adhoc.Workspace.Root != "/srv/app" {
 		t.Fatalf("unexpected adhoc target: %+v", adhoc)
+	}
+	adhocBob, err := remote.ParseSSHTarget("bob@dev.example.com:/srv/app", s)
+	if err != nil {
+		t.Fatalf("ParseSSHTarget(bob): %v", err)
+	}
+	if adhocBob.Workspace.HostID == adhoc.Workspace.HostID {
+		t.Fatalf("distinct users collapsed onto same HostID %q", adhoc.Workspace.HostID)
+	}
+	if !remote.IsReleaseTag("0.30.0 (commit abc1234, built 2026-12-05T00:00:00Z)") {
+		t.Fatal("IsReleaseTag rejected version.String() release format")
+	}
+	if remote.IsReleaseTag("0.30.0-12-gabcdef (commit abcdef, built 2026-12-05T00:00:00Z)") {
+		t.Fatal("IsReleaseTag accepted dev git-describe build")
+	}
+}
+
+func TestBuildSSHArgs_LongHomeFallsBackToShortControlPath(t *testing.T) {
+	longHome := filepath.Join(t.TempDir(), "Users", "christopher.anderson.longname")
+	t.Setenv("HOME", longHome)
+
+	args, err := remote.BuildSSHArgs(remote.SSHDialOptions{
+		Destination:   "alice@devbox",
+		RemoteCommand: "true",
+		ControlMaster: true,
+	})
+	if err != nil {
+		t.Fatalf("BuildSSHArgs: %v", err)
+	}
+	var cp string
+	for _, a := range args {
+		if after, ok := strings.CutPrefix(a, "ControlPath="); ok {
+			cp = after
+			break
+		}
+	}
+	if cp == "" {
+		t.Fatalf("expected fallback ControlPath, got args %v", args)
+	}
+	// Expanded length = len(cp) - 2 (%C) + 40 (hash) + 17 (.random) must fit macOS 104-byte sun_path.
+	if expanded := len(cp) - 2 + 40 + 17; expanded >= 104 {
+		t.Fatalf("ControlPath %q expands to %d bytes (>= 104)", cp, expanded)
+	}
+	if strings.HasPrefix(cp, longHome) {
+		t.Fatalf("expected fallback away from long HOME, got %q", cp)
 	}
 }
 

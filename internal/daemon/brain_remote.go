@@ -402,6 +402,12 @@ func (ps *proxiedRemoteSession) forwardRPC(ctx context.Context, method string, r
 	return res, nil
 }
 
+func (ps *proxiedRemoteSession) isClosed() bool {
+	ps.mu.Lock()
+	defer ps.mu.Unlock()
+	return ps.closed
+}
+
 func (ps *proxiedRemoteSession) closeLocal() error {
 	ps.mu.Lock()
 	if ps.closed {
@@ -557,7 +563,7 @@ func (s *Server) ensureProxiedSession(ctx context.Context, peer *brainRemotePeer
 	if s.proxiedSessions == nil {
 		s.proxiedSessions = make(map[string]*proxiedRemoteSession)
 	}
-	if existing, ok := s.proxiedSessions[h.SessionID]; ok && existing.peer == peer && !existing.closed {
+	if existing, ok := s.proxiedSessions[h.SessionID]; ok && existing.peer == peer && !existing.isClosed() {
 		s.mu.Unlock()
 		existing.updateHandle(h)
 		return existing, nil
@@ -584,7 +590,7 @@ func (s *Server) ensureProxiedSession(ctx context.Context, peer *brainRemotePeer
 	}
 
 	s.mu.Lock()
-	if existing, ok := s.proxiedSessions[h.SessionID]; ok && existing.peer == peer && !existing.closed {
+	if existing, ok := s.proxiedSessions[h.SessionID]; ok && existing.peer == peer && !existing.isClosed() {
 		s.mu.Unlock()
 		_ = ps.closeLocal()
 		existing.updateHandle(h)
@@ -593,6 +599,38 @@ func (s *Server) ensureProxiedSession(ctx context.Context, peer *brainRemotePeer
 	s.proxiedSessions[h.SessionID] = ps
 	s.mu.Unlock()
 	return ps, nil
+}
+
+// evictBrainHost closes and removes the cached brain-remote peer and every
+// active proxied session for hostID. Called when consent is revoked, the host
+// is removed, or its SSH destination/port changes so revoked hosts cannot
+// continue serving forwarded RPCs.
+func (s *Server) evictBrainHost(hostID string) {
+	id := strings.TrimSpace(hostID)
+	if id == "" {
+		return
+	}
+	s.mu.Lock()
+	var peer *brainRemotePeer
+	if s.brainPeers != nil {
+		peer = s.brainPeers[id]
+		delete(s.brainPeers, id)
+	}
+	var sessions []*proxiedRemoteSession
+	for sid, ps := range s.proxiedSessions {
+		if ps != nil && ps.ws.HostID == id {
+			sessions = append(sessions, ps)
+			delete(s.proxiedSessions, sid)
+		}
+	}
+	s.mu.Unlock()
+
+	for _, ps := range sessions {
+		_ = ps.closeLocal()
+	}
+	if peer != nil {
+		_ = peer.Close()
+	}
 }
 
 func (s *Server) openBrainRemoteSession(ctx context.Context, ws storage.Workspace, prof config.RemoteHostProfile, p openManagedParams) (*proxiedRemoteSession, bool, error) {

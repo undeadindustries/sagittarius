@@ -278,7 +278,7 @@ func runRemoteTest(args []string) int {
 	isTTY := term.IsTerminal(int(os.Stdin.Fd()))
 	res, probeErr := remote.ProbeHost(ctx, remote.ProbeOptions{
 		Profile:       prof,
-		ClientVersion: version.String(),
+		ClientVersion: version.Version,
 		BatchMode:     !isTTY,
 	})
 	if *jsonOut {
@@ -337,7 +337,7 @@ func runRemoteProvision(args []string) int {
 
 	probe, err := remote.ProbeHost(ctx, remote.ProbeOptions{
 		Profile:       prof,
-		ClientVersion: version.String(),
+		ClientVersion: version.Version,
 		BatchMode:     !isTTY,
 	})
 	if err != nil {
@@ -369,7 +369,7 @@ func runRemoteProvision(args []string) int {
 	res, err := remote.Provision(ctx, remote.ProvisionOptions{
 		Profile:             prof,
 		Confirm:             true,
-		ClientVersion:       version.String(),
+		ClientVersion:       version.Version,
 		LocalBinaryOverride: strings.TrimSpace(*proxyBin),
 		BatchMode:           !isTTY,
 	})
@@ -396,21 +396,32 @@ func resolveCLISSHTarget(spec, proxyBinOverride string) (remote.ResolvedTarget, 
 	return target, nil
 }
 
-func ensureEphemeralRemoteSaved(target remote.ResolvedTarget) {
+func ensureEphemeralRemoteSaved(target remote.ResolvedTarget) error {
 	if !target.Ephemeral {
-		return
+		return nil
 	}
 	gs, err := config.NewGlobalStore(nil)
 	if err != nil {
-		return
+		return fmt.Errorf("open global settings for ephemeral remote host: %w", err)
 	}
-	_, _, _ = gs.Mutate(0, func(s *config.Settings) error {
-		hosts, _ := s.RemoteHosts()
-		if _, exists := hosts[target.Workspace.HostID]; exists {
+	_, _, err = gs.Mutate(0, func(s *config.Settings) error {
+		hosts, rErr := s.RemoteHosts()
+		if rErr != nil {
+			return rErr
+		}
+		if existing, exists := hosts[target.Workspace.HostID]; exists {
+			if strings.TrimSpace(existing.SSH) != strings.TrimSpace(target.Profile.SSH) {
+				return fmt.Errorf("ephemeral host ID %q conflicts with saved remote host pointing to %q (wanted %q); add an explicit profile with `sagittarius remote add`",
+					target.Workspace.HostID, existing.SSH, target.Profile.SSH)
+			}
 			return nil
 		}
 		return s.SetRemoteHost(target.Workspace.HostID, target.Profile)
 	})
+	if err != nil {
+		return fmt.Errorf("save ephemeral remote host %q: %w", target.Workspace.HostID, err)
+	}
+	return nil
 }
 
 func openRemoteHostLease(ctx context.Context, target remote.ResolvedTarget, proxyBinOverride string, interactive bool) (*remote.Lease, func(), error) {
@@ -424,7 +435,7 @@ func openRemoteHostLease(ctx context.Context, target remote.ResolvedTarget, prox
 	}
 	pool := remote.NewPool(remote.PoolOptions{
 		BatchMode:     !isTTY,
-		ClientVersion: version.String(),
+		ClientVersion: version.Version,
 	})
 	req := remote.AcquireRequest{
 		HostID:  target.Workspace.HostID,
@@ -436,7 +447,7 @@ func openRemoteHostLease(ctx context.Context, target remote.ResolvedTarget, prox
 	if err != nil && isTTY && target.Profile.EffectiveProvisioning() == config.ProvisioningAsk {
 		probe, pErr := remote.ProbeHost(ctx, remote.ProbeOptions{
 			Profile:       target.Profile,
-			ClientVersion: version.String(),
+			ClientVersion: version.Version,
 			BatchMode:     false,
 		})
 		if pErr == nil && probe.RemoteBinaryPath == "" {
@@ -448,7 +459,7 @@ func openRemoteHostLease(ctx context.Context, target remote.ResolvedTarget, prox
 				if _, provErr := remote.Provision(ctx, remote.ProvisionOptions{
 					Profile:             target.Profile,
 					Confirm:             true,
-					ClientVersion:       version.String(),
+					ClientVersion:       version.Version,
 					LocalBinaryOverride: strings.TrimSpace(proxyBinOverride),
 					BatchMode:           false,
 				}); provErr == nil {
@@ -558,7 +569,7 @@ func runBrainRemoteHeadless(prompt string, opts runnerOptions, fmt_ outputFormat
 		HostID:        opts.sshTarget.Workspace.HostID,
 		Profile:       opts.sshTarget.Profile,
 		ClientName:    "sagittarius-cli-headless",
-		ClientVersion: version.String(),
+		ClientVersion: version.Version,
 		BatchMode:     true,
 	})
 	if err != nil {
@@ -665,7 +676,7 @@ func runBrainRemoteSlash(command string, opts runnerOptions) int {
 		HostID:        opts.sshTarget.Workspace.HostID,
 		Profile:       opts.sshTarget.Profile,
 		ClientName:    "sagittarius-cli-slash",
-		ClientVersion: version.String(),
+		ClientVersion: version.Version,
 		BatchMode:     true,
 	})
 	if err != nil {

@@ -75,7 +75,10 @@ func runAttach(attachRef string, screenReader, debug bool, opts runnerOptions) i
 		attachRoot = opts.sshTarget.Workspace.Root
 		attachHostID = opts.sshTarget.Workspace.HostID
 		if opts.sshTarget.Ephemeral {
-			ensureEphemeralRemoteSaved(*opts.sshTarget)
+			if err := ensureEphemeralRemoteSaved(*opts.sshTarget); err != nil {
+				writeStartupError(err)
+				return 1
+			}
 		}
 	} else if strings.TrimSpace(attachRoot) == "" {
 		fmt.Fprintln(os.Stderr, "sagittarius: cannot determine working directory:", opts.rootErr)

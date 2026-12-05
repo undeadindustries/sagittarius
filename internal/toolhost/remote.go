@@ -744,6 +744,16 @@ func (p *remoteProcess) Wait() error {
 		waitCtx := context.Background()
 		var res protocol.HostProcWaitResult
 		err := p.host.conn.Call(waitCtx, protocol.MethodHostProcWait, protocol.HostProcIDParams{ProcID: p.procID}, &res)
+		if err == nil {
+			// Wait for the FIFO notification worker to deliver every queued
+			// output chunk and the terminal EventHostProcExit (which calls
+			// markEOF in wire order) before stopping the copiers or removing
+			// the proc entry.
+			select {
+			case <-p.state.exitCh:
+			case <-p.host.serveDone:
+			}
+		}
 		for _, pipe := range p.state.streams {
 			pipe.markEOF()
 		}
@@ -820,6 +830,12 @@ func (p *remotePTYProcess) Wait() error {
 		}()
 		var res protocol.HostProcWaitResult
 		err := p.host.conn.Call(context.Background(), protocol.MethodHostProcWait, protocol.HostProcIDParams{ProcID: p.procID}, &res)
+		if err == nil {
+			select {
+			case <-p.state.exitCh:
+			case <-p.host.serveDone:
+			}
+		}
 		p.pipe.markEOF()
 		if err != nil {
 			p.exitCode = -1

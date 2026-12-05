@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"path"
+	"regexp"
 	"sort"
 	"strings"
 	"sync"
@@ -233,7 +235,16 @@ func (m *Manager) Content(name string) (string, error) {
 	syncer := m.syncer
 	m.mu.RUnlock()
 	if !skill.ProjectScoped && syncer != nil {
-		if syncedDir, syncErr := syncer(*skill, dir); syncErr == nil && syncedDir != "" {
+		syncedDir, syncErr := syncer(*skill, dir)
+		if syncErr != nil {
+			slog.Warn("remote skill sync failed", slog.String("skill", skill.Name), slog.Any("error", syncErr))
+			resources = strings.TrimRight(resources, "\n") +
+				fmt.Sprintf("\n  [remote_skill_sync_warning: failed to sync skill files to remote host (%v); local paths above are not accessible on the remote host]", syncErr)
+		} else if syncedDir != "" {
+			body = rewriteRemoteSkillBody(body, dir, syncedDir)
+			if dir != "" {
+				resources = strings.ReplaceAll(resources, dir, syncedDir)
+			}
 			resources = strings.TrimRight(resources, "\n") + fmt.Sprintf("\n  [remote_skill_dir: %s]", syncedDir)
 		}
 	}
@@ -246,6 +257,32 @@ func (m *Manager) Content(name string) (string, error) {
     %s
   </available_resources>
 </activated_skill>`, skill.Name, body, resources), nil
+}
+
+// relSkillResourceRe matches relative skill resource references like
+// scripts/run.sh, ./scripts/run.sh, references/foo.md, or assets/icon.png
+// preceded by start-of-line or common delimiter characters (never a slash or
+// URL scheme character).
+var relSkillResourceRe = regexp.MustCompile(`(^|[\s"'` + "`" + `(\[])(?:\./)?((?:scripts|references|assets)/[^\s"'` + "`" + `)\]]+)`)
+
+// rewriteRemoteSkillBody rewrites client-local skill directory paths and
+// relative scripts/references/assets references in a skill body to the
+// remote syncedDir so shell commands executed on the remote host resolve them.
+func rewriteRemoteSkillBody(body, localDir, remoteDir string) string {
+	out := body
+	if localDir != "" && remoteDir != "" {
+		out = strings.ReplaceAll(out, localDir, remoteDir)
+	}
+	if remoteDir == "" {
+		return out
+	}
+	return relSkillResourceRe.ReplaceAllStringFunc(out, func(match string) string {
+		sub := relSkillResourceRe.FindStringSubmatch(match)
+		if len(sub) < 3 {
+			return match
+		}
+		return sub[1] + path.Join(remoteDir, sub[2])
+	})
 }
 
 // ActivateContent returns XML-wrapped skill instructions for the model and

@@ -19,6 +19,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/creack/pty"
 
@@ -709,6 +710,19 @@ func (s *Server) handleWriteBegin(_ context.Context, raw json.RawMessage) (any, 
 	if mode == 0 {
 		mode = 0o644
 	}
+	// Match os.WriteFile / LocalHost semantics: preserve existing file mode
+	// (e.g. +x on scripts) when overwriting an existing file; apply in.Mode
+	// only when creating a new file.
+	var existingFI fs.FileInfo
+	var statErr error
+	if r != nil {
+		existingFI, statErr = r.Stat(rel)
+	} else {
+		existingFI, statErr = os.Stat(rel)
+	}
+	if statErr == nil && !existingFI.IsDir() {
+		mode = existingFI.Mode().Perm()
+	}
 	id := newUploadID()
 	tmpName := ".sag-tmp-" + id
 	var tmpPath string
@@ -1056,7 +1070,12 @@ func (s *Server) handleProcStart(ctx context.Context, conn *jsonrpc.Conn, raw js
 		doneCh:  make(chan struct{}),
 	}
 
+	const ptyDrainIdleGrace = 250 * time.Millisecond
+	const ptyDrainPollInterval = 25 * time.Millisecond
+
 	var drainWG sync.WaitGroup
+	var lastActivity atomic.Int64
+	lastActivity.Store(time.Now().UnixNano())
 	streamReader := func(streamName string, rc io.ReadCloser) {
 		cs := newCreditStream(protocol.ToolHostStreamCreditBytes)
 		mp.streams[streamName] = cs
@@ -1072,12 +1091,14 @@ func (s *Server) handleProcStart(ctx context.Context, conn *jsonrpc.Conn, raw js
 				}
 				n, rErr := rc.Read(buf[:allowance])
 				if n > 0 {
+					lastActivity.Store(time.Now().UnixNano())
 					_ = conn.Notify(context.Background(), protocol.NotifyEvent, protocol.HostEvent{
 						Type:   protocol.EventHostProcOutput,
 						ProcID: procID,
 						Stream: streamName,
 						Data:   slices.Clone(buf[:n]),
 					})
+					lastActivity.Store(time.Now().UnixNano())
 				}
 				if n < allowance {
 					cs.grant(allowance - n)
@@ -1115,30 +1136,53 @@ func (s *Server) handleProcStart(ctx context.Context, conn *jsonrpc.Conn, raw js
 			}
 			mp.stdinW = stdinPipe
 		}
-		var outPipe, errPipe io.ReadCloser
+		// Own the stdout/stderr os.Pipes rather than cmd.StdoutPipe/StderrPipe so
+		// cmd.Wait() never prematurely closes the read end while streamReader is
+		// still draining kernel-buffered tail output over SSH.
+		var outR, outW, errR, errW *os.File
+		cleanupPipes := func() {
+			for _, f := range []*os.File{outR, outW, errR, errW} {
+				if f != nil {
+					_ = f.Close()
+				}
+			}
+		}
 		if in.CaptureOut {
 			var pErr error
-			outPipe, pErr = cmd.StdoutPipe()
+			outR, outW, pErr = os.Pipe()
 			if pErr != nil {
+				cleanupPipes()
 				return nil, pErr
 			}
+			cmd.Stdout = outW
 		}
 		if in.CaptureErr {
 			var pErr error
-			errPipe, pErr = cmd.StderrPipe()
+			errR, errW, pErr = os.Pipe()
 			if pErr != nil {
+				cleanupPipes()
 				return nil, pErr
 			}
+			cmd.Stderr = errW
 		}
 		if startErr := cmd.Start(); startErr != nil {
+			cleanupPipes()
 			return nil, classifyFSError("proc.start", in.Path, startErr)
 		}
-		mp.pid = cmd.Process.Pid
-		if outPipe != nil {
-			streamReader("stdout", outPipe)
+		// Close parent's write ends immediately so streamReader observes EOF once
+		// the child (and any inheriting descendants) close their descriptors.
+		if outW != nil {
+			_ = outW.Close()
 		}
-		if errPipe != nil {
-			streamReader("stderr", errPipe)
+		if errW != nil {
+			_ = errW.Close()
+		}
+		mp.pid = cmd.Process.Pid
+		if outR != nil {
+			streamReader("stdout", outR)
+		}
+		if errR != nil {
+			streamReader("stderr", errR)
 		}
 	}
 
@@ -1148,11 +1192,35 @@ func (s *Server) handleProcStart(ctx context.Context, conn *jsonrpc.Conn, raw js
 
 	go func() {
 		wErr := cmd.Wait()
+		drainDone := make(chan struct{})
+		go func() {
+			drainWG.Wait()
+			close(drainDone)
+		}()
 		if mp.ptyFile != nil {
-			// Closing the PTY master unblocks any pending Read in the drain loop.
+			// Let the PTY reader drain any kernel-buffered output until natural
+			// EOF/EIO; only force-close the master if output goes idle after
+			// exit (for example, a background child holding the slave fd open).
+			lastActivity.Store(time.Now().UnixNano())
+			ticker := time.NewTicker(ptyDrainPollInterval)
+			defer ticker.Stop()
+		drainLoop:
+			for {
+				select {
+				case <-drainDone:
+					break drainLoop
+				case <-ticker.C:
+					if time.Since(time.Unix(0, lastActivity.Load())) >= ptyDrainIdleGrace {
+						_ = mp.ptyFile.Close()
+						break drainLoop
+					}
+				}
+			}
+			<-drainDone
 			_ = mp.ptyFile.Close()
+		} else {
+			<-drainDone
 		}
-		drainWG.Wait()
 		code := 0
 		if wErr != nil {
 			if c, ok := tools.ExitStatus(wErr); ok {
@@ -1163,12 +1231,15 @@ func (s *Server) handleProcStart(ctx context.Context, conn *jsonrpc.Conn, raw js
 		}
 		mp.exitCode = code
 		mp.waitErr = wErr
-		close(mp.doneCh)
+		// Emit EventHostProcExit BEFORE closing mp.doneCh so every output chunk
+		// and the terminal exit notification are written to the wire ahead of
+		// the proc.wait RPC response.
 		_ = conn.Notify(context.Background(), protocol.NotifyEvent, protocol.HostEvent{
 			Type:     protocol.EventHostProcExit,
 			ProcID:   procID,
 			ExitCode: code,
 		})
+		close(mp.doneCh)
 	}()
 
 	return protocol.HostProcStartResult{

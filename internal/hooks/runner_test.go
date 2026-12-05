@@ -3,6 +3,7 @@ package hooks_test
 import (
 	"context"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -286,5 +287,30 @@ func TestMatcher(t *testing.T) {
 	}
 	if hooks.Match(hooks.EventSessionStart, "startup", "resume") {
 		t.Error("expected exact match 'startup' not to match 'resume'")
+	}
+}
+
+func TestRunner_RemoteSessionClientHookDoesNotChdirToRemoteCWD(t *testing.T) {
+	t.Parallel()
+	runner := hooks.NewRunner("")
+	// Simulate a remote session by setting HostExec while leaving ClientExec nil
+	// (the default localCommandExec path).
+	runner.HostExec = func(ctx context.Context, dir string, env []string, cmdStr string, stdin io.Reader, stdout, stderr io.Writer) (int, error) {
+		t.Fatalf("client-scoped hook must not dispatch to HostExec")
+		return -1, nil
+	}
+	cfg := hooks.HookConfig{
+		Type:    hooks.TypeCommand,
+		Command: fakeHookCommand("json_allow"),
+		Name:    "global-client-hook",
+		RunsOn:  "client",
+	}
+	// Remote workspace path does not exist on the local machine.
+	remoteCWD := "/nonexistent/remote/workspace/path"
+	input := hooks.NewHookInput("sess-remote", "/tmp/transcript.jsonl", remoteCWD, hooks.EventBeforeTool, 1)
+
+	res := runner.ExecuteHook(context.Background(), cfg, hooks.EventBeforeTool, input)
+	if !res.Success {
+		t.Fatalf("expected client hook to succeed despite nonexistent remote CWD, got err=%v stderr=%q", res.Error, res.Stderr)
 	}
 }

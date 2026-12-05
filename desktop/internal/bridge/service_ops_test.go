@@ -180,20 +180,20 @@ func TestRemoteBridgePassthroughs(t *testing.T) {
 	t.Parallel()
 	ctx, svc := newOpsFixture(t, protocol.MethodRemoteList,
 		replyWith(protocol.RemoteListResult{
-			Hosts: []protocol.RemoteHostItem{{ID: "dgx", SSH: "rob@dgx", State: "ready"}},
+			Hosts: []protocol.RemoteHostItem{{ID: "devbox", SSH: "dev@devbox", State: "ready"}},
 		}, 0))
 	res, err := svc.RemoteList(ctx)
 	if err != nil {
 		t.Fatalf("RemoteList: %v", err)
 	}
-	if len(res.Hosts) != 1 || res.Hosts[0].ID != "dgx" {
+	if len(res.Hosts) != 1 || res.Hosts[0].ID != "devbox" {
 		t.Fatalf("RemoteList = %+v", res)
 	}
 
 	ctx2, svc2 := newOpsFixture(t, protocol.MethodProjectOpen,
-		replyWith(protocol.ProjectRef{Root: "/home/rob/app", HostID: "dgx", Slug: "dgx-app"}, 0))
-	proj, err := svc2.ProjectOpenWithHost(ctx2, "dgx", "/home/rob/app")
-	if err != nil || proj.HostID != "dgx" {
+		replyWith(protocol.ProjectRef{Root: "/home/dev/app", HostID: "devbox", Slug: "devbox-app"}, 0))
+	proj, err := svc2.ProjectOpenWithHost(ctx2, "devbox", "/home/dev/app")
+	if err != nil || proj.HostID != "devbox" {
 		t.Fatalf("ProjectOpenWithHost = %+v, err=%v", proj, err)
 	}
 }

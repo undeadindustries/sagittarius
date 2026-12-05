@@ -92,3 +92,31 @@ func TestConnBidirectionalCallNotifyAndOversizedFrameRecovery(t *testing.T) {
 		t.Fatalf("Close: %v", err)
 	}
 }
+
+func TestConnOversizedOutboundResponseReturnsErrorInsteadOfHanging(t *testing.T) {
+	t.Parallel()
+	c1, c2 := net.Pipe()
+	server := jsonrpc.New(c1, jsonrpc.WithMaxFrameBytes(512))
+	client := jsonrpc.New(c2, jsonrpc.WithMaxFrameBytes(512))
+
+	server.Handle("big", func(_ context.Context, _ json.RawMessage) (any, error) {
+		return map[string]string{"payload": strings.Repeat("x", 1024)}, nil
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	go func() { _ = server.Serve(ctx) }()
+	go func() { _ = client.Serve(ctx) }()
+
+	var out map[string]string
+	err := client.Call(ctx, "big", nil, &out)
+	if err == nil {
+		t.Fatal("expected ErrFrameTooLarge, got nil")
+	}
+	var rpcErr *jsonrpc.RPCError
+	if !errors.As(err, &rpcErr) || rpcErr.Code != jsonrpc.ErrFrameTooLarge {
+		t.Fatalf("expected RPCError ErrFrameTooLarge, got %T: %v", err, err)
+	}
+	_ = client.Close()
+	_ = server.Close()
+}
