@@ -53,6 +53,7 @@ type managedSession struct {
 	beforeTurnHook func(sessionID string)
 	onSessionDead  func(sessionID string)
 	onTurnEnd      func()
+	allowNewTurn   func() error
 	warmupDone     chan struct{}
 
 	// opMu serializes App-level mutations (RebuildRunner, InvokeOperation) and
@@ -100,6 +101,7 @@ type sessionParams struct {
 	beforeTurnHook func(sessionID string)
 	onSessionDead  func(sessionID string)
 	onTurnEnd      func()
+	allowNewTurn   func() error
 }
 
 func newManagedSession(p sessionParams) *managedSession {
@@ -121,6 +123,7 @@ func newManagedSession(p sessionParams) *managedSession {
 		beforeTurnHook: p.beforeTurnHook,
 		onSessionDead:  p.onSessionDead,
 		onTurnEnd:      p.onTurnEnd,
+		allowNewTurn:   p.allowNewTurn,
 		ring:           newEventRing(p.ringMaxEvents, p.ringMaxBytes),
 		subs:           make(map[uint64]*subscriber),
 		connSubs:       make(map[*jsonrpc.Conn]uint64),
@@ -441,6 +444,11 @@ func (ms *managedSession) refreshIfStaleLocked(ctx context.Context) {
 // under the supervisor. The caller must hold opMu so Rebuild cannot observe
 // "no active turn" and then swap the runner while this turn is starting.
 func (ms *managedSession) startTurnOpLocked(start func(context.Context) (<-chan ui.StreamEvent, error)) (string, error) {
+	if ms.allowNewTurn != nil {
+		if err := ms.allowNewTurn(); err != nil {
+			return "", err
+		}
+	}
 	ms.mu.Lock()
 	if ms.closed {
 		ms.mu.Unlock()

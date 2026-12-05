@@ -147,6 +147,7 @@ const (
 	ErrCodeHostVersionSkew    = -32011
 	ErrCodeConsentRequired    = -32012
 	ErrCodeCapabilityRequired = -32013
+	ErrCodeDaemonDraining     = -32014
 )
 
 // ContentBlock types (MCP/ACP-aligned).

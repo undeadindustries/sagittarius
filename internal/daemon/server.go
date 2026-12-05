@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/undeadindustries/sagittarius/internal/agent"
+	"github.com/undeadindustries/sagittarius/internal/bgproc"
 	"github.com/undeadindustries/sagittarius/internal/config"
 	"github.com/undeadindustries/sagittarius/internal/credentials"
 	"github.com/undeadindustries/sagittarius/internal/engine"
@@ -84,12 +85,15 @@ type ServerOptions struct {
 	// MaxTCPConns overrides the default concurrent TCP connection cap (32).
 	MaxTCPConns int
 	// IdleExitAfter, when positive, stops a ListenAndServe daemon once it has
-	// had no connected clients and no running turn for this long. Zero (the
-	// default) keeps the daemon alive until stopped, because sessions are meant
-	// to outlive their clients.
+	// had no connected clients, no running turn, and no running background
+	// processes for this long. Zero disables idle exit.
 	IdleExitAfter time.Duration
+	// IdleExitExplicit marks IdleExitAfter as an explicit user/test override
+	// (SAGITTARIUS_DAEMON_IDLE_EXIT) rather than the implicit auto-spawn
+	// default, so it applies even when a TCP+mTLS listener is active.
+	IdleExitExplicit bool
 	// WatchInterval overrides how often the lifecycle watchdog checks the
-	// socket path and idle state (default 10s; tests use milliseconds).
+	// socket path and idle state (default 2s; tests use milliseconds).
 	WatchInterval time.Duration
 }
 
@@ -139,6 +143,7 @@ type Server struct {
 	conns           map[*jsonrpc.Conn]struct{}
 	restartPending  bool
 	idleShutdown    bool
+	evicted         bool
 	closed          atomic.Bool
 	doneCh          chan struct{}
 }
@@ -220,11 +225,11 @@ func hashFile(path string) ([32]byte, error) {
 	return sha256.Sum256(data), nil
 }
 
-// ListenAndServe binds opts.SocketPath (or ResolveSocketPath when empty) and
-// serves connections until ctx is cancelled or Shutdown completes. It also
-// runs the lifecycle watchdog, which drains and exits once the socket path no
-// longer leads to this process: clients can then never reach it again, and a
-// new daemon would be auto-spawned beside it.
+// ListenAndServe binds opts.SocketPath (or ResolveSocketPath when empty) under
+// an exclusive <socket>.lock and serves connections until ctx is cancelled or
+// Shutdown completes. Its lifecycle watchdog rebinds the socket if only the
+// socket file was unlinked, or drains and exits if the directory/lock was
+// removed, another daemon took over the path, or IdleExitAfter elapsed.
 func (s *Server) ListenAndServe(ctx context.Context) error {
 	sockPath := strings.TrimSpace(s.opts.SocketPath)
 	if sockPath == "" {
@@ -239,19 +244,14 @@ func (s *Server) ListenAndServe(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	disableUnlinkOnClose(ln)
-	sock, err := newBoundSocket(sockPath)
-	if err != nil {
-		_ = ln.Close() // Already failing; the stat error is the one to report.
-		return fmt.Errorf("daemon: stat bound socket %q: %w", sockPath, err)
-	}
 	defer func() {
-		_ = ln.Close() // Serving has ended; a close error changes nothing.
-		if rmErr := sock.removeIfOurs(); rmErr != nil {
-			s.logger.Warn("daemon socket cleanup failed", "socket", sockPath, "error", rmErr)
+		if closeErr := ln.Close(); closeErr != nil && !errors.Is(closeErr, net.ErrClosed) {
+			s.logger.Warn("daemon socket cleanup failed", "socket", sockPath, "error", closeErr)
 		}
 	}()
-	go s.watchLifecycle(ctx, sock)
+	if dl, ok := ln.(*daemonListener); ok {
+		go s.watchLifecycle(ctx, dl)
+	}
 	return s.ServeListener(ctx, ln)
 }
 
@@ -278,6 +278,15 @@ func (s *Server) ServeListener(ctx context.Context, ln net.Listener) error {
 	for {
 		rawConn, err := ln.Accept()
 		if err != nil {
+			if s.isEvicted() && !s.closed.Load() && ctx.Err() == nil {
+				// Listener was closed early on eviction so no new client can
+				// connect or contend on <sock>.lock while in-flight turns drain.
+				select {
+				case <-s.doneCh:
+				case <-ctx.Done():
+				}
+				return nil
+			}
 			if s.closed.Load() || ctx.Err() != nil || errors.Is(err, net.ErrClosed) {
 				return nil
 			}
@@ -624,6 +633,63 @@ func (s *Server) activeCounts() (sessions, turns int) {
 	return sessions, turns
 }
 
+func (s *Server) runningBackgroundProcs() int {
+	s.mu.Lock()
+	list := make([]*managedSession, 0, len(s.sessions))
+	for _, ms := range s.sessions {
+		list = append(list, ms)
+	}
+	s.mu.Unlock()
+
+	count := 0
+	for _, ms := range list {
+		for _, p := range ms.app.ListBackgroundProcesses() {
+			if p.Status == bgproc.StatusRunning {
+				count++
+			}
+		}
+	}
+	return count
+}
+
+func (s *Server) hasActiveTCPListener() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.tcpLn != nil
+}
+
+func (s *Server) isEvicted() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.evicted
+}
+
+func (s *Server) checkCanOpenSession() error {
+	if s.closed.Load() {
+		return &jsonrpc.RPCError{Code: protocol.ErrCodeDaemonDraining, Message: "daemon is shutting down"}
+	}
+	s.mu.Lock()
+	evicted := s.evicted
+	s.mu.Unlock()
+	if evicted {
+		return &jsonrpc.RPCError{Code: protocol.ErrCodeDaemonDraining, Message: "daemon is draining for shutdown"}
+	}
+	return nil
+}
+
+func (s *Server) checkCanStartTurn() error {
+	if s.closed.Load() {
+		return &jsonrpc.RPCError{Code: protocol.ErrCodeDaemonDraining, Message: "daemon is shutting down"}
+	}
+	s.mu.Lock()
+	draining := s.evicted || s.idleShutdown
+	s.mu.Unlock()
+	if draining {
+		return &jsonrpc.RPCError{Code: protocol.ErrCodeDaemonDraining, Message: "daemon is draining for shutdown; wait for active turns to finish"}
+	}
+	return nil
+}
+
 func (s *Server) maybeDrainIdle() {
 	_, turns := s.activeCounts()
 	if turns > 0 {
@@ -753,9 +819,14 @@ func (s *Server) handleDaemonShutdown(_ context.Context, raw json.RawMessage) (a
 			s.mu.Lock()
 			s.idleShutdown = true
 			s.mu.Unlock()
+			s.maybeDrainIdle()
 			return protocol.DaemonShutdownResult{ShuttingDown: false, RestartPending: true}, nil
 		}
 	}
+	s.mu.Lock()
+	s.evicted = true
+	s.idleShutdown = true
+	s.mu.Unlock()
 	go func() {
 		time.Sleep(shutdownReplyGrace)
 		_ = s.Close()
@@ -1112,6 +1183,9 @@ func (s *Server) handleSessionList(ctx context.Context, raw json.RawMessage) (an
 }
 
 func (s *Server) handleSessionNew(ctx context.Context, raw json.RawMessage) (any, error) {
+	if err := s.checkCanOpenSession(); err != nil {
+		return nil, err
+	}
 	var in protocol.SessionNewParams
 	if err := json.Unmarshal(raw, &in); err != nil {
 		return nil, &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: err.Error()}
@@ -1151,6 +1225,9 @@ func (s *Server) handleSessionNew(ctx context.Context, raw json.RawMessage) (any
 }
 
 func (s *Server) handleSessionResume(ctx context.Context, raw json.RawMessage) (any, error) {
+	if err := s.checkCanOpenSession(); err != nil {
+		return nil, err
+	}
 	var in protocol.SessionResumeParams
 	if err := json.Unmarshal(raw, &in); err != nil {
 		return nil, &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: err.Error()}
@@ -1423,10 +1500,16 @@ func (s *Server) openManagedSession(ctx context.Context, p openManagedParams) (*
 			delete(s.sessions, deadID)
 			s.mu.Unlock()
 		},
-		onTurnEnd: s.maybeDrainIdle,
+		onTurnEnd:    s.maybeDrainIdle,
+		allowNewTurn: s.checkCanStartTurn,
 	})
 
 	s.mu.Lock()
+	if s.closed.Load() || s.evicted {
+		s.mu.Unlock()
+		_ = ms.Close("daemon_shutdown")
+		return nil, false, &jsonrpc.RPCError{Code: protocol.ErrCodeDaemonDraining, Message: "daemon is draining for shutdown"}
+	}
 	if existing, dup := s.sessions[ms.id]; dup {
 		s.mu.Unlock()
 		_ = ms.Close("duplicate_resume")
@@ -1528,6 +1611,9 @@ func (s *Server) handleSessionSnapshot(ctx context.Context, raw json.RawMessage)
 }
 
 func (s *Server) handleSessionPrompt(ctx context.Context, raw json.RawMessage) (any, error) {
+	if err := s.checkCanStartTurn(); err != nil {
+		return nil, err
+	}
 	var in protocol.PromptParams
 	if err := json.Unmarshal(raw, &in); err != nil {
 		return nil, &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: err.Error()}

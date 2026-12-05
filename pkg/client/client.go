@@ -38,6 +38,11 @@ type DialOptions struct {
 type DaemonUpdateStatus string
 
 const (
+	// DaemonAutoSpawnedEnv is set to "1" when a client auto-spawns a detached
+	// background daemon so the daemon enables its default idle timeout while
+	// leaving explicit `sagittarius daemon run` and installed services persistent.
+	DaemonAutoSpawnedEnv = "SAGITTARIUS_DAEMON_AUTOSPAWNED"
+
 	// DaemonUpdateNotRunning indicates no local daemon was listening.
 	DaemonUpdateNotRunning DaemonUpdateStatus = "not_running"
 	// DaemonUpdateRestarted indicates an idle daemon was stopped and replaced.
@@ -353,6 +358,9 @@ func startDaemonProcess(bin, socketPath string) error {
 	args := []string{"daemon", "--socket", socketPath}
 	cmd := exec.Command(bin, args...)
 	cmd.Stdin = nil
+	if os.Getenv(DaemonAutoSpawnedEnv) == "" {
+		cmd.Env = append(os.Environ(), DaemonAutoSpawnedEnv+"=1")
+	}
 	if home, err := ensureGlobalHome(); err == nil {
 		// Run from the Sagittarius home rather than inheriting the caller's
 		// cwd (which is "/" for Finder-launched apps).

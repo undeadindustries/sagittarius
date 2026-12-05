@@ -693,6 +693,11 @@ func (s *Server) registerSessionAware(conn *jsonrpc.Conn, method string, local j
 			}
 			if json.Unmarshal(raw, &probe) == nil && strings.TrimSpace(probe.SessionID) != "" {
 				if ps := s.lookupProxiedSession(probe.SessionID); ps != nil {
+					if method == protocol.MethodSessionPrompt {
+						if err := s.checkCanStartTurn(); err != nil {
+							return nil, err
+						}
+					}
 					return ps.forwardRPC(ctx, method, fwdRaw)
 				}
 			}

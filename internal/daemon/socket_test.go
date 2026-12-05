@@ -94,6 +94,57 @@ func TestListenPermissionsLiveConflictAndPeerCredentials(t *testing.T) {
 	}
 }
 
+func TestListenLockFilePreventsTakeoverAndReleasesOnClose(t *testing.T) {
+	base, err := os.MkdirTemp("", "sag-lock-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(base) })
+
+	sockPath := filepath.Join(base, "run", "daemon.sock")
+	ln, err := daemon.Listen(sockPath)
+	if err != nil {
+		t.Fatalf("Listen: %v", err)
+	}
+
+	lockInfo, err := os.Lstat(sockPath + ".lock")
+	if err != nil {
+		_ = ln.Close()
+		t.Fatalf("lstat lock file: %v", err)
+	}
+	if !lockInfo.Mode().IsRegular() {
+		_ = ln.Close()
+		t.Fatalf("expected regular lock file, got %v", lockInfo.Mode())
+	}
+
+	// Even if the socket file itself is unlinked, the held <sock>.lock must
+	// block a second Listen from taking over the path while ln is open.
+	if err := os.Remove(sockPath); err != nil {
+		_ = ln.Close()
+		t.Fatalf("remove socket: %v", err)
+	}
+	if ln2, err := daemon.Listen(sockPath); !errors.Is(err, daemon.ErrDaemonAlreadyRunning) {
+		if ln2 != nil {
+			_ = ln2.Close()
+		}
+		_ = ln.Close()
+		t.Fatalf("Listen while lock held = %v, want ErrDaemonAlreadyRunning", err)
+	}
+
+	// Closing ln releases <sock>.lock (leaving the lock inode in place) so a
+	// replacement daemon can bind immediately.
+	if err := ln.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	ln3, err := daemon.Listen(sockPath)
+	if err != nil {
+		t.Fatalf("Listen after Close: %v", err)
+	}
+	if err := ln3.Close(); err != nil {
+		t.Fatalf("Close ln3: %v", err)
+	}
+}
+
 func TestResolveSocketPathFallsBackOnLongHome(t *testing.T) {
 	t.Setenv("SAGITTARIUS_DAEMON_SOCKET", "")
 	t.Setenv("XDG_RUNTIME_DIR", "")

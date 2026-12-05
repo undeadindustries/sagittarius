@@ -71,14 +71,15 @@ func runDaemonForeground(sockPath string) int {
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
 
-	idleExit, err := daemonIdleExitFromEnv()
+	idleExit, idleExplicit, err := daemonIdleExitFromEnv()
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "sagittarius daemon:", err)
 		return 1
 	}
 	srv, err := daemon.NewServer(daemon.ServerOptions{
-		SocketPath:    sockPath,
-		IdleExitAfter: idleExit,
+		SocketPath:       sockPath,
+		IdleExitAfter:    idleExit,
+		IdleExitExplicit: idleExplicit,
 	})
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "sagittarius daemon:", err)
@@ -96,27 +97,42 @@ func runDaemonForeground(sockPath string) int {
 	return 0
 }
 
-// daemonIdleExitEnv names the opt-in idle timeout. It is an environment
-// variable rather than a flag because daemons are usually auto-spawned by a
-// client, and the environment is the one thing the spawner passes through.
-const daemonIdleExitEnv = "SAGITTARIUS_DAEMON_IDLE_EXIT"
+const (
+	// daemonIdleExitEnv names the idle timeout override. It is an environment
+	// variable rather than a flag because daemons are usually auto-spawned by a
+	// client, and the environment passes across CLI version skew cleanly.
+	daemonIdleExitEnv = "SAGITTARIUS_DAEMON_IDLE_EXIT"
+	// defaultAutoSpawnIdleExit reaps client-spawned daemons after 3 hours with
+	// no clients, no turns, and no background processes, while explicit
+	// `sagittarius daemon` runs and installed services stay up indefinitely.
+	defaultAutoSpawnIdleExit = 3 * time.Hour
+)
 
-// daemonIdleExitFromEnv parses SAGITTARIUS_DAEMON_IDLE_EXIT (a Go duration
-// such as "30m"). Unset or empty means never exit for idleness. A malformed
+// daemonIdleExitFromEnv resolves the idle timeout from SAGITTARIUS_DAEMON_IDLE_EXIT
+// (a Go duration such as "30m", or "0"/"off"/"never" to disable) and falls back
+// to defaultAutoSpawnIdleExit when SAGITTARIUS_DAEMON_AUTOSPAWNED=1. A malformed
 // value is an error so a typo cannot silently disable the timeout.
-func daemonIdleExitFromEnv() (time.Duration, error) {
+func daemonIdleExitFromEnv() (d time.Duration, explicit bool, err error) {
 	raw := strings.TrimSpace(os.Getenv(daemonIdleExitEnv))
-	if raw == "" {
-		return 0, nil
+	if raw != "" {
+		switch strings.ToLower(raw) {
+		case "0", "off", "never", "false":
+			return 0, true, nil
+		}
+		d, err := time.ParseDuration(raw)
+		if err != nil {
+			return 0, false, fmt.Errorf("%s=%q: %w", daemonIdleExitEnv, raw, err)
+		}
+		if d < 0 {
+			return 0, false, fmt.Errorf("%s=%q: must not be negative", daemonIdleExitEnv, raw)
+		}
+		return d, true, nil
 	}
-	d, err := time.ParseDuration(raw)
-	if err != nil {
-		return 0, fmt.Errorf("%s=%q: %w", daemonIdleExitEnv, raw, err)
+	auto := strings.TrimSpace(os.Getenv(client.DaemonAutoSpawnedEnv))
+	if auto == "1" || strings.EqualFold(auto, "true") {
+		return defaultAutoSpawnIdleExit, false, nil
 	}
-	if d < 0 {
-		return 0, fmt.Errorf("%s=%q: must not be negative", daemonIdleExitEnv, raw)
-	}
-	return d, nil
+	return 0, false, nil
 }
 
 func runDaemonStatus(sockPath string) int {
