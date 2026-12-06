@@ -591,11 +591,11 @@ func (s *Service) loadUIState() DesktopUIState {
 	defer s.uiStateMu.Unlock()
 	path, err := desktopUIStatePath()
 	if err != nil {
-		return DesktopUIState{CollapsedProjects: []string{}}
+		return DesktopUIState{CollapsedProjects: []string{}, CollapsedHosts: []string{}}
 	}
 	st, err := loadUIStateFromPath(path)
 	if err != nil {
-		return DesktopUIState{CollapsedProjects: []string{}}
+		return DesktopUIState{CollapsedProjects: []string{}, CollapsedHosts: []string{}}
 	}
 	return st
 }

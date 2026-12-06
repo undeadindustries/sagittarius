@@ -43,10 +43,17 @@ import {
 } from "./plan_card.ts";
 import { toPayload, type DraftComment } from "./plan_comments.ts";
 import { PlanViewerTab } from "./plan_viewer.ts";
-import { openRowMenu, type RowMenuItem } from "./rowmenu.ts";
+import { openRowMenu, type RowMenuItem, type RowMenuPosition } from "./rowmenu.ts";
 import { parseSkewError, skewPrompt } from "./remote_status.ts";
 import { rpc } from "./rpc.ts";
-import { matchSlashOp, serverDialogTarget } from "./slashops.ts";
+import {
+  matchSlashOp,
+  normalizeOpPath,
+  opAllowedMidTurn,
+  opReplacesTranscript,
+  serverDialogTarget,
+  tuiOnlyOpNotice,
+} from "./slashops.ts";
 import { ptyBytesForKey } from "./ptykeys.ts";
 import {
   clientIsMac,
@@ -130,6 +137,14 @@ function isLiveShell(t: { isShell: boolean; state: string }): boolean {
   return t.isShell && t.state === "running";
 }
 
+/** Collapse key for the local machine's sidebar group (matches the host filter sentinel). */
+const LOCAL_HOST_COLLAPSE_KEY = "local";
+
+/** Maps a project's hostId to its persisted server-group collapse key. */
+function hostCollapseKey(hostId: string): string {
+  return hostId || LOCAL_HOST_COLLAPSE_KEY;
+}
+
 /** chooseAction id for the remote binary install/update prompt. */
 const SKEW_CHOICE_INSTALL = "install";
 
@@ -154,6 +169,8 @@ export class WorkspaceController {
   private remoteHosts: RemoteHostItem[] = [];
   private sshAliases: string[] = [];
   private collapsedProjects = new Set<string>();
+  /** Folded server groups; see hostCollapseKey for the key scheme. */
+  private collapsedHosts = new Set<string>();
   private sessionSummaries: SessionSummary[] = [];
   private sessions = new Map<string, SessionViewState>();
   private activeSessionId = "";
@@ -354,6 +371,7 @@ export class WorkspaceController {
       this.initInfo = boot.init;
       this.userHome = boot.userHome ?? "";
       this.collapsedProjects = new Set(boot.uiState?.collapsedProjects ?? []);
+      this.collapsedHosts = new Set(boot.uiState?.collapsedHosts ?? []);
       this.projects = boot.projects ?? [];
       this.sessionSummaries = boot.sessions ?? [];
       this.remoteHosts = boot.remoteHosts ?? [];
@@ -554,14 +572,19 @@ export class WorkspaceController {
     const cur = this.getActiveSession();
     if (!cur) return;
 
-    const cleanOp = op.trim().replace(/^\//, "");
-    if (cleanOp === "screen") {
-      this.showToast("Screen mode (/screen) applies to the terminal UI only.");
+    const cleanOp = normalizeOpPath(op);
+    const tuiNotice = tuiOnlyOpNotice(cleanOp);
+    if (tuiNotice) {
+      this.showToast(tuiNotice);
       return;
     }
-    if (cleanOp === "mouse") {
-      this.showToast("Mouse capture (/mouse) applies to the terminal UI only. The desktop app always supports selection and scrolling.");
-      return;
+    const sessionId = cur.handle.sessionId;
+    if (cleanOp === "chat rename" && !args.trim()) {
+      // Bare /chat rename opens the same modal as the sidebar instead of
+      // failing on a missing title.
+      const next = await this.promptSessionTitle(this.sessionTitle(sessionId));
+      if (next === null) return;
+      args = next;
     }
 
     cur.pendingOpLabel = cur.handle.status.warmingUp
@@ -571,11 +594,7 @@ export class WorkspaceController {
     this.scheduleRender();
 
     try {
-      const res = await rpc.opsInvoke({
-        sessionId: cur.handle.sessionId,
-        op,
-        args,
-      });
+      const res = await rpc.opsInvoke({ sessionId, op, args });
       if (res.clipboard !== undefined) {
         await rpc.copyText(res.clipboard);
         this.showToast("Copied to clipboard.");
@@ -595,7 +614,7 @@ export class WorkspaceController {
         await rpc.quitApp();
         return;
       }
-      await this.refreshOperations(cur.handle.sessionId);
+      await this.afterSlashOp(sessionId, cleanOp, args);
     } catch (err) {
       this.showToast(formatError(err), true);
     } finally {
@@ -605,6 +624,78 @@ export class WorkspaceController {
       // An op that started no turn would otherwise strand prompts queued
       // while it ran; turn-starting ops drain on their turn_done instead.
       if (!cur.activeTurnId) void this.drainQueue(cur);
+    }
+  }
+
+  /**
+   * Brings GUI state the daemon does not push in line with a finished slash
+   * op: sidebar titles and models, plan drafts, open plan tabs, and the
+   * transcript for ops whose text-only replay drops plan and tool cards.
+   */
+  private async afterSlashOp(sessionId: string, cleanOp: string, args: string): Promise<void> {
+    if (cleanOp === "chat rename") {
+      this.dismissTitleNotice(sessionId);
+    }
+    if (cleanOp === "proceed") {
+      this.clearPlanDraftsForSession(sessionId);
+    }
+    if (cleanOp === "undo") {
+      this.invalidateSessionPlanTabs(sessionId);
+    }
+    if (opReplacesTranscript(cleanOp) && !(cleanOp === "chat resume" && !args.trim())) {
+      await this.resyncSession(sessionId);
+    }
+    await this.refreshOperations(sessionId);
+    await this.refreshLists();
+  }
+
+  /**
+   * Runs an op against a live session that need not be the active one (the
+   * sidebar's Rename on a background chat), then refreshes the sidebar.
+   */
+  private async runSlashOpOn(sessionId: string, op: string, args: string): Promise<void> {
+    if (sessionId === this.activeSessionId) {
+      await this.invokeSlashOp(op, args);
+      return;
+    }
+    try {
+      await rpc.opsInvoke({ sessionId, op, args });
+      await this.afterSlashOp(sessionId, normalizeOpPath(op), args);
+    } catch (err) {
+      this.showToast(formatError(err), true);
+    }
+  }
+
+  /** Current sidebar title for a session, or "" when it has none yet. */
+  private sessionTitle(sessionId: string): string {
+    return this.sessionSummaries.find((s) => s.sessionId === sessionId)?.title ?? "";
+  }
+
+  /** Shared Rename modal for the sidebar menu and bare /chat rename. */
+  private promptSessionTitle(initial: string): Promise<string | null> {
+    return promptInput({
+      title: "Rename chat",
+      label: "Title",
+      initial,
+      confirmLabel: "Rename",
+      maxLength: SESSION_TITLE_MAX_CHARS,
+    });
+  }
+
+  /**
+   * Hides the auto-title banner after a manual rename so it no longer shows a
+   * name the user just replaced. The daemon clears titleNotice too, so the
+   * remembered value stops it from coming back.
+   */
+  private dismissTitleNotice(sessionId: string): void {
+    const notice = this.announcedTitles.get(sessionId);
+    if (
+      notice &&
+      sessionId === this.activeSessionId &&
+      !this.toastBannerEl.hidden &&
+      (this.toastBannerEl.textContent ?? "").includes(notice)
+    ) {
+      this.showToast("");
     }
   }
 
@@ -880,6 +971,9 @@ export class WorkspaceController {
           const cur = this.sessions.get(sid);
           if (cur) {
             cur.handle = snap.session;
+            // Settings now drive ui.showThinking again; drop the optimistic
+            // toggle so /settings and other clients take effect here.
+            cur.showThinkingOverride = null;
             this.scheduleRender();
           }
         }).catch(() => undefined);
@@ -933,6 +1027,14 @@ export class WorkspaceController {
     }
     if (effects.planReady) {
       this.reloadOpenPlanTab(effects.planReady.sessionId, effects.planReady.path);
+    }
+    if (effects.scrollbackReset) {
+      // /clear and /chat resume replace the conversation, so plan tabs and
+      // drafts from the old one no longer apply.
+      this.clearSessionDocPaneState(sid);
+      if (sid === this.activeSessionId) {
+        this.docPane.replaceTabs([], null);
+      }
     }
 
     const titleNotice = (state.handle.status.titleNotice ?? "").trim();
@@ -1687,14 +1789,37 @@ export class WorkspaceController {
 
     for (const proj of sortedProjects) {
       const projHostId = proj.hostId ?? "";
+      const hostKey = hostCollapseKey(projHostId);
       if (this.remoteHosts.length > 0 && projHostId !== lastGroupHost) {
         lastGroupHost = projHostId;
         const hostMeta = projHostId ? this.remoteHosts.find((h) => h.id === projHostId) : undefined;
         const groupTitle = projHostId
           ? `SSH · ${hostMeta?.label || projHostId}`
           : "Local";
+        const hostCollapsed = this.collapsedHosts.has(hostKey);
+        const hostProjectCount = sortedProjects.filter((p) => (p.hostId ?? "") === projHostId).length;
+        const hostToggle = el(
+          "button",
+          {
+            className: "sag-host-toggle",
+            title: hostCollapsed ? `Show ${groupTitle}` : `Hide ${groupTitle}`,
+            attrs: { type: "button", "aria-expanded": hostCollapsed ? "false" : "true" },
+          },
+          [
+            el("span", {
+              className: "sag-project-chevron",
+              text: hostCollapsed ? "▸" : "▾",
+              attrs: { "aria-hidden": "true" },
+            }),
+            el("span", { className: "text-truncate", text: groupTitle }),
+            el("span", { className: "sag-project-count", text: `(${hostProjectCount})` }),
+          ],
+        );
+        hostToggle.addEventListener("click", () => {
+          this.toggleHostCollapsed(hostKey);
+        });
         const groupHeader = el("div", { className: "sag-host-section-label" }, [
-          el("span", { className: "text-truncate", text: groupTitle }),
+          hostToggle,
           ...(projHostId
             ? [
                 btn(
@@ -1706,6 +1831,9 @@ export class WorkspaceController {
             : []),
         ]);
         this.sidebarListEl.appendChild(groupHeader);
+      }
+      if (this.remoteHosts.length > 0 && this.collapsedHosts.has(hostKey)) {
+        continue;
       }
 
       const projKey = projectWorkspaceKey(projHostId, proj.root);
@@ -1745,6 +1873,13 @@ export class WorkspaceController {
       );
       toggleBtn.addEventListener("click", () => {
         this.toggleProjectCollapsed(projKey);
+      });
+      toggleBtn.addEventListener("contextmenu", (ev) => {
+        ev.preventDefault();
+        this.openProjectMenu(toggleBtn, proj.root, projHostId, projLabel, {
+          x: ev.clientX,
+          y: ev.clientY,
+        });
       });
 
       const header = el("div", { className: "sag-project-header" }, [
@@ -1826,6 +1961,13 @@ export class WorkspaceController {
           rowBtn.addEventListener("click", () => {
             void this.resumeAndActivate(proj.root, s.sessionId, projHostId);
           });
+          rowBtn.addEventListener("contextmenu", (ev) => {
+            ev.preventDefault();
+            this.openSessionMenu(rowBtn, proj.root, projHostId, s, {
+              x: ev.clientX,
+              y: ev.clientY,
+            });
+          });
 
           const rowWrap = el("div", { className: "sag-session-row d-flex align-items-center gap-1" }, [
             rowBtn,
@@ -1888,6 +2030,7 @@ export class WorkspaceController {
     root: string,
     hostId: string,
     s: SessionSummary,
+    pos?: RowMenuPosition,
   ): void {
     const title = s.title || "New chat";
     const items: RowMenuItem[] = [
@@ -1921,21 +2064,20 @@ export class WorkspaceController {
       danger: true,
       onSelect: () => void this.deleteSession(root, hostId, s, title),
     });
-    openRowMenu(anchor, items);
+    openRowMenu(anchor, items, pos);
   }
 
   private async renameSession(root: string, hostId: string, s: SessionSummary): Promise<void> {
-    const next = await promptInput({
-      title: "Rename chat",
-      label: "Title",
-      initial: s.title ?? "",
-      confirmLabel: "Rename",
-      maxLength: SESSION_TITLE_MAX_CHARS,
-    });
+    const next = await this.promptSessionTitle(s.title ?? "");
     if (next === null) return;
+    if (s.live) {
+      // Live sessions accept ops directly, so renaming from the sidebar does
+      // not yank focus to a chat the user did not click into.
+      await this.runSlashOpOn(s.sessionId, "chat rename", next);
+      return;
+    }
     if (!(await this.activateSummary(root, hostId, s))) return;
     await this.invokeSlashOp("chat rename", next);
-    await this.refreshLists();
   }
 
   private async deleteSession(
@@ -1963,18 +2105,28 @@ export class WorkspaceController {
     await this.refreshLists();
   }
 
-  private openProjectMenu(anchor: HTMLElement, root: string, hostId: string, label: string): void {
-    openRowMenu(anchor, [
-      {
-        label: "New chat",
-        onSelect: () => void this.createNewSession(root, hostId),
-      },
-      {
-        label: "Remove from list…",
-        danger: true,
-        onSelect: () => void this.forgetProject(root, hostId, label),
-      },
-    ]);
+  private openProjectMenu(
+    anchor: HTMLElement,
+    root: string,
+    hostId: string,
+    label: string,
+    pos?: RowMenuPosition,
+  ): void {
+    openRowMenu(
+      anchor,
+      [
+        {
+          label: "New chat",
+          onSelect: () => void this.createNewSession(root, hostId),
+        },
+        {
+          label: "Remove from list…",
+          danger: true,
+          onSelect: () => void this.forgetProject(root, hostId, label),
+        },
+      ],
+      pos,
+    );
   }
 
   private async forgetProject(root: string, hostId: string, label: string): Promise<void> {
@@ -1994,9 +2146,7 @@ export class WorkspaceController {
     const key = projectWorkspaceKey(hostId, root);
     this.expandedProjectLists.delete(key);
     if (this.collapsedProjects.delete(key)) {
-      void rpc
-        .saveUIState({ collapsedProjects: [...this.collapsedProjects] })
-        .catch(() => undefined);
+      this.persistUIState();
     }
     await this.refreshLists();
   }
@@ -2008,8 +2158,26 @@ export class WorkspaceController {
       this.collapsedProjects.add(root);
     }
     this.renderSidebar();
+    this.persistUIState();
+  }
+
+  private toggleHostCollapsed(hostKey: string): void {
+    if (this.collapsedHosts.has(hostKey)) {
+      this.collapsedHosts.delete(hostKey);
+    } else {
+      this.collapsedHosts.add(hostKey);
+    }
+    this.renderSidebar();
+    this.persistUIState();
+  }
+
+  /** Saves sidebar fold state; always sends every field so none is wiped. */
+  private persistUIState(): void {
     void rpc
-      .saveUIState({ collapsedProjects: [...this.collapsedProjects] })
+      .saveUIState({
+        collapsedProjects: [...this.collapsedProjects],
+        collapsedHosts: [...this.collapsedHosts],
+      })
       .catch(() => undefined);
   }
 
@@ -2803,7 +2971,10 @@ export class WorkspaceController {
       this.postureStripEl.hidden = true;
     } else {
       const postureBadges: HTMLElement[] = [];
-      if (!busy && hasFileEdits(cur.items)) {
+      // Prefer the daemon's snapshot-store answer so /undo hides the badges;
+      // fall back to scanning the transcript for older daemons.
+      const pendingChanges = cur.handle.status.hasPendingChanges ?? hasFileEdits(cur.items);
+      if (!busy && pendingChanges) {
         postureBadges.push(
           btn(
             "Diff",
@@ -3876,7 +4047,16 @@ export class WorkspaceController {
       if (!withoutSlash) return;
 
       const match = matchSlashOp(withoutSlash, this.operations);
-      if (match) await this.invokeSlashOp(match.op, match.args);
+      if (!match) return;
+      if (cur.activeTurnId && !opAllowedMidTurn(match.op, this.operations)) {
+        // The daemon refuses these mid-turn too; keep the text so the user
+        // can send it once the turn ends.
+        this.composerInput.value = raw;
+        this.syncComposerHeight();
+        this.showToast(`Wait for the current turn to finish before running /${match.op}.`, true);
+        return;
+      }
+      await this.invokeSlashOp(match.op, match.args);
       return;
     }
 
@@ -4060,6 +4240,11 @@ export class WorkspaceController {
       }
       this.sessionDocTabs.delete(sessionId);
     }
+    this.clearPlanDraftsForSession(sessionId);
+  }
+
+  /** Drops every saved inline plan comment for a session (memory and storage). */
+  private clearPlanDraftsForSession(sessionId: string): void {
     const prefix = `${sessionId}::`;
     for (const k of Array.from(this.planDrafts.keys())) {
       if (k.startsWith(prefix)) {
@@ -4124,6 +4309,9 @@ export class WorkspaceController {
   }
 
   private planReadOnlyLabelForPath(cur: SessionViewState, path: string): string | null {
+    // A proceed or feedback marker with no plan card left in the transcript
+    // (e.g. /proceed after a resume dropped the card) still closes review.
+    let orphanStatus: PlanCardStatus | null = null;
     for (let i = cur.items.length - 1; i >= 0; i--) {
       const it = cur.items[i];
       if (it?.kind === "plan" && it.plan.path === path) {
@@ -4131,8 +4319,13 @@ export class WorkspaceController {
         if (st === "pending") return null;
         return planStatusLabel(st);
       }
+      if (orphanStatus === null && it?.kind === "plan_proceed" && it.plan.path === path) {
+        orphanStatus = "proceeded";
+      } else if (orphanStatus === null && it?.kind === "plan_feedback" && it.plan.path === path) {
+        orphanStatus = "feedback";
+      }
     }
-    return null;
+    return orphanStatus ? planStatusLabel(orphanStatus) : null;
   }
 
   private syncActivePlanViewerStatus(): void {

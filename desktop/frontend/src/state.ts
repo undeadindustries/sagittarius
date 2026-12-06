@@ -115,6 +115,8 @@ export interface EventSideEffects {
   sessionClosed?: string;
   settingsChanged?: boolean;
   planReady?: { sessionId: string; path: string };
+  /** Set when the daemon wiped the transcript (/clear, /chat resume). */
+  scrollbackReset?: boolean;
 }
 
 export function createSessionState(handle: SessionHandle): SessionViewState {
@@ -542,6 +544,7 @@ export function applyDaemonEvent(
     }
     case "scrollback_reset": {
       state.items = [];
+      effects.scrollbackReset = true;
       break;
     }
     case "scrollback": {
@@ -605,6 +608,15 @@ export function applyDaemonEvent(
     case "status": {
       if (ev.status) {
         updateStatus(state.handle, ev.status);
+        // The optimistic thinking toggle only bridges the settings round
+        // trip; once the daemon reports the same value, defer to it so later
+        // /settings or other-client changes show up.
+        if (
+          state.showThinkingOverride !== null &&
+          Boolean(ev.status.showThinking) === state.showThinkingOverride
+        ) {
+          state.showThinkingOverride = null;
+        }
       }
       break;
     }

@@ -102,3 +102,55 @@ export function operationNeedsArgs(op: OperationDescriptor): boolean {
   }
   return false;
 }
+
+/** Canonical op path: no leading slash, single spaces, trimmed. */
+export function normalizeOpPath(op: string): string {
+  return op.trim().replace(/^\//, "").trim().replace(/\s+/g, " ");
+}
+
+/** True when path is root itself or one of its subcommands ("mouse on"). */
+function opIsOrUnder(path: string, root: string): boolean {
+  return path === root || path.startsWith(`${root} `);
+}
+
+/**
+ * Returns the toast for terminal-only commands (/screen, /mouse and their
+ * subcommands), or null when the op should go to the daemon. The desktop app
+ * has no alternate screen or mouse capture to toggle.
+ */
+export function tuiOnlyOpNotice(op: string): string | null {
+  const path = normalizeOpPath(op);
+  if (opIsOrUnder(path, "screen")) {
+    return "Screen mode (/screen) applies to the terminal UI only.";
+  }
+  if (opIsOrUnder(path, "mouse")) {
+    return "Mouse capture (/mouse) applies to the terminal UI only. The desktop app always supports selection and scrolling.";
+  }
+  return null;
+}
+
+/**
+ * Reports whether an op may run while a turn is in flight. Mirrors the
+ * daemon's ops/invoke gate (Command.MidTurn), which matches the TUI's
+ * concurrent-safe list. Unknown ops and terminal-only ops pass so the daemon
+ * or the TUI-only toast can answer them.
+ */
+export function opAllowedMidTurn(op: string, operations: readonly OperationDescriptor[]): boolean {
+  const path = normalizeOpPath(op);
+  if (tuiOnlyOpNotice(path)) return true;
+  const desc = operations.find((o) => o.op === path);
+  return desc ? Boolean(desc.midTurn) : true;
+}
+
+/** Ops that swap or wipe the transcript, after which the GUI reloads it. */
+const TRANSCRIPT_REPLACING_OPS = ["chat resume", "chat switch", "chat load", "resume", "clear"];
+
+/**
+ * Reports whether an op replaces the session transcript. The daemon's
+ * scrollback replay is text-only, so the GUI re-fetches a full snapshot to
+ * get plan and tool cards back.
+ */
+export function opReplacesTranscript(op: string): boolean {
+  const path = normalizeOpPath(op);
+  return TRANSCRIPT_REPLACING_OPS.some((root) => opIsOrUnder(path, root));
+}

@@ -25,6 +25,9 @@ const (
 // SAGITTARIUS_HOME in tests.
 type DesktopUIState struct {
 	CollapsedProjects []string `json:"collapsedProjects"`
+	// CollapsedHosts lists sidebar server groups the user folded away. The
+	// local machine uses the key "local"; SSH hosts use their profile ID.
+	CollapsedHosts []string `json:"collapsedHosts"`
 }
 
 func desktopUIStatePath() (string, error) {
@@ -39,28 +42,37 @@ func desktopUIStatePath() (string, error) {
 }
 
 func normalizeUIState(in DesktopUIState) DesktopUIState {
-	seen := make(map[string]struct{}, len(in.CollapsedProjects))
-	out := make([]string, 0, len(in.CollapsedProjects))
-	for _, root := range in.CollapsedProjects {
-		root = strings.TrimSpace(root)
-		if root == "" {
+	return DesktopUIState{
+		CollapsedProjects: normalizeKeyList(in.CollapsedProjects),
+		CollapsedHosts:    normalizeKeyList(in.CollapsedHosts),
+	}
+}
+
+// normalizeKeyList trims, drops blanks, dedupes, and sorts so the persisted
+// file is stable regardless of the order the frontend toggled groups in.
+func normalizeKeyList(in []string) []string {
+	seen := make(map[string]struct{}, len(in))
+	out := make([]string, 0, len(in))
+	for _, key := range in {
+		key = strings.TrimSpace(key)
+		if key == "" {
 			continue
 		}
-		if _, dup := seen[root]; dup {
+		if _, dup := seen[key]; dup {
 			continue
 		}
-		seen[root] = struct{}{}
-		out = append(out, root)
+		seen[key] = struct{}{}
+		out = append(out, key)
 	}
 	sort.Strings(out)
-	return DesktopUIState{CollapsedProjects: out}
+	return out
 }
 
 func loadUIStateFromPath(path string) (DesktopUIState, error) {
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return DesktopUIState{CollapsedProjects: []string{}}, nil
+			return DesktopUIState{CollapsedProjects: []string{}, CollapsedHosts: []string{}}, nil
 		}
 		return DesktopUIState{}, fmt.Errorf("read desktop ui state: %w", err)
 	}

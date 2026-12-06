@@ -102,6 +102,8 @@ export interface StatusSnapshot {
   branch?: string;
   runningBgProcs?: number;
   loadedMemoryFiles?: string[];
+  /** Snapshot-store truth for net file changes; absent when snapshots are off. */
+  hasPendingChanges?: boolean;
 }
 
 export interface SessionHandle {
@@ -603,6 +605,8 @@ export interface LaunchFlags {
 
 export interface DesktopUIState {
   collapsedProjects: string[];
+  /** Folded sidebar server groups: "local" or an SSH host profile ID. */
+  collapsedHosts?: string[];
 }
 
 export interface BootstrapResult {

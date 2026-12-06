@@ -21,17 +21,54 @@ const MENU_VIEWPORT_MARGIN_PX = 8;
 
 let closeActive: (() => void) | null = null;
 
+/** Viewport point (clientX/clientY) where a context menu was requested. */
+export interface RowMenuPosition {
+  x: number;
+  y: number;
+}
+
+/** Viewport size used to clamp a menu so it never spills off screen. */
+export interface ViewportSize {
+  width: number;
+  height: number;
+}
+
+/**
+ * Places a menu of the given size at a cursor point, flipping left or up when
+ * it would overflow, and clamping to the viewport margin. Pure so the
+ * right-click placement can be unit tested without a DOM.
+ */
+export function menuPositionAtPoint(
+  pos: RowMenuPosition,
+  menu: ViewportSize,
+  viewport: ViewportSize,
+): RowMenuPosition {
+  const maxLeft = viewport.width - menu.width - MENU_VIEWPORT_MARGIN_PX;
+  const maxTop = viewport.height - menu.height - MENU_VIEWPORT_MARGIN_PX;
+  const left = pos.x > maxLeft ? pos.x - menu.width : pos.x;
+  const top = pos.y > maxTop ? pos.y - menu.height : pos.y;
+  return {
+    x: Math.max(MENU_VIEWPORT_MARGIN_PX, Math.min(left, maxLeft)),
+    y: Math.max(MENU_VIEWPORT_MARGIN_PX, Math.min(top, maxTop)),
+  };
+}
+
 /** Closes the open row menu, if any. */
 export function closeRowMenu(): void {
   closeActive?.();
 }
 
 /**
- * Opens a menu under anchor. Only one row menu exists at a time; opening a
- * second closes the first. Focus moves to the first item and returns to the
- * anchor on close so keyboard users keep their place.
+ * Opens a menu under anchor, or at pos when given (right-click). Only one row
+ * menu exists at a time; opening a second closes the first. Focus moves to the
+ * first item and returns to the anchor on close so keyboard users keep their
+ * place.
  */
-export function openRowMenu(anchor: HTMLElement, items: readonly RowMenuItem[]): void {
+export function openRowMenu(
+  anchor: HTMLElement,
+  items: readonly RowMenuItem[],
+  pos?: RowMenuPosition,
+): void {
   closeRowMenu();
   if (items.length === 0) return;
 
@@ -87,18 +124,30 @@ export function openRowMenu(anchor: HTMLElement, items: readonly RowMenuItem[]):
   closeActive = close;
 
   document.body.appendChild(menu);
-  const r = anchor.getBoundingClientRect();
   const width = menu.offsetWidth;
   const height = menu.offsetHeight;
-  const left = Math.max(
-    MENU_VIEWPORT_MARGIN_PX,
-    Math.min(r.right - width, window.innerWidth - width - MENU_VIEWPORT_MARGIN_PX),
-  );
-  const below = r.bottom + MENU_ANCHOR_GAP_PX;
-  const top =
-    below + height > window.innerHeight - MENU_VIEWPORT_MARGIN_PX
-      ? Math.max(MENU_VIEWPORT_MARGIN_PX, r.top - height - MENU_ANCHOR_GAP_PX)
-      : below;
+  let left: number;
+  let top: number;
+  if (pos) {
+    const at = menuPositionAtPoint(
+      pos,
+      { width, height },
+      { width: window.innerWidth, height: window.innerHeight },
+    );
+    left = at.x;
+    top = at.y;
+  } else {
+    const r = anchor.getBoundingClientRect();
+    left = Math.max(
+      MENU_VIEWPORT_MARGIN_PX,
+      Math.min(r.right - width, window.innerWidth - width - MENU_VIEWPORT_MARGIN_PX),
+    );
+    const below = r.bottom + MENU_ANCHOR_GAP_PX;
+    top =
+      below + height > window.innerHeight - MENU_VIEWPORT_MARGIN_PX
+        ? Math.max(MENU_VIEWPORT_MARGIN_PX, r.top - height - MENU_ANCHOR_GAP_PX)
+        : below;
+  }
   menu.style.left = `${left}px`;
   menu.style.top = `${top}px`;
   anchor.setAttribute("aria-expanded", "true");

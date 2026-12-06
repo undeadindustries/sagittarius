@@ -21,6 +21,7 @@ func TestUIStateRoundTripAndNormalization(t *testing.T) {
 
 	input := DesktopUIState{
 		CollapsedProjects: []string{"/z/proj", "  ", "/a/proj", "/z/proj"},
+		CollapsedHosts:    []string{"5090s", "local", " ", "5090s"},
 	}
 	if err := svc.SaveUIState(input); err != nil {
 		t.Fatalf("SaveUIState: %v", err)
@@ -30,6 +31,9 @@ func TestUIStateRoundTripAndNormalization(t *testing.T) {
 	reloaded := svc.loadUIState()
 	if !slices.Equal(reloaded.CollapsedProjects, want) {
 		t.Fatalf("reloaded CollapsedProjects = %v, want %v", reloaded.CollapsedProjects, want)
+	}
+	if wantHosts := []string{"5090s", "local"}; !slices.Equal(reloaded.CollapsedHosts, wantHosts) {
+		t.Fatalf("reloaded CollapsedHosts = %v, want %v", reloaded.CollapsedHosts, wantHosts)
 	}
 
 	info, err := os.Stat(filepath.Join(home, desktopUIStateFile))
