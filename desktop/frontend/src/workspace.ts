@@ -130,9 +130,8 @@ function isLiveShell(t: { isShell: boolean; state: string }): boolean {
   return t.isShell && t.state === "running";
 }
 
-/** chooseAction ids for the remote binary install/update prompt. */
+/** chooseAction id for the remote binary install/update prompt. */
 const SKEW_CHOICE_INSTALL = "install";
-const SKEW_CHOICE_KEEP = "keep";
 
 /**
  * Raised when the user declines to install or update a remote host's binary.
@@ -495,10 +494,8 @@ export class WorkspaceController {
     const host = this.remoteHosts.find((h) => h.id === skew.hostId);
     const hostName = host?.label || skew.hostId;
     const prompt = skewPrompt(skew, hostName);
+    const isUpdate = skew.reason !== "missing";
     const choices: ChoiceButton[] = [];
-    if (prompt.allowKeep) {
-      choices.push({ id: SKEW_CHOICE_KEEP, label: "Use installed version" });
-    }
     if (prompt.installLabel) {
       choices.push({
         id: SKEW_CHOICE_INSTALL,
@@ -508,27 +505,25 @@ export class WorkspaceController {
     }
     const choice = await chooseAction({ title: prompt.title, body: prompt.body, choices });
     if (choice === SKEW_CHOICE_INSTALL) {
-      const done = this.beginLoading(`Installing Sagittarius on ${hostName}…`);
+      const done = this.beginLoading(
+        `${isUpdate ? "Updating" : "Installing"} Sagittarius on ${hostName}...`,
+      );
       try {
-        const res = await rpc.remoteProvision(skew.hostId, true);
-        this.showToast(`Installed ${res.version || "Sagittarius"} on ${hostName}.`);
+        await rpc.remoteProvision(skew.hostId, true);
+        this.showToast(
+          `${isUpdate ? "Updated" : "Installed"} Sagittarius on ${hostName}.`,
+        );
       } catch (err) {
-        this.showToast(`Install on ${hostName} failed: ${formatError(err)}`, true);
+        this.showToast(
+          `${isUpdate ? "Update" : "Install"} on ${hostName} failed: ${formatError(err)}`,
+          true,
+        );
         return false;
       } finally {
         done();
       }
       void this.refreshLists();
       return true;
-    }
-    if (choice === SKEW_CHOICE_KEEP) {
-      try {
-        await rpc.remoteAcceptSkew(skew.hostId);
-        return true;
-      } catch (err) {
-        this.showToast(`Could not keep the installed version: ${formatError(err)}`, true);
-        return false;
-      }
     }
     return false;
   }

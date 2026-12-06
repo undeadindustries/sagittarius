@@ -18,6 +18,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/undeadindustries/sagittarius/internal/config"
 	"github.com/undeadindustries/sagittarius/internal/remote"
@@ -26,7 +27,7 @@ import (
 
 func buildFakeReleaseArchive(t *testing.T, ver string) []byte {
 	t.Helper()
-	script := fmt.Sprintf("#!/bin/sh\nif [ \"${1:-}\" = \"version\" ]; then printf '{\"version\":%q}\\n'; exit 0; fi\necho ok\n", ver)
+	script := fmt.Sprintf("#!/bin/sh\nif [ \"${1:-}\" = \"version\" ] || [ \"${1:-}\" = \"--version\" ]; then printf '{\"version\":%q}\\n'; exit 0; fi\necho ok\n", ver)
 	var buf bytes.Buffer
 	gz := gzip.NewWriter(&buf)
 	tw := tar.NewWriter(gz)
@@ -276,4 +277,39 @@ func TestProvision_RefusesTamperedArchiveBadChecksumsAndInterruptedUpload(t *tes
 		t.Fatalf("interrupted upload err = %v, want ErrChecksumMismatch", err)
 	}
 	assertExistingIntact("interrupted upload")
+}
+
+func TestProbeHostUsesFlagVersionAgainstLegacyBinary(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX shell fake ssh test")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	remoteHome := t.TempDir()
+	binDir := filepath.Join(remoteHome, ".sagittarius", "bin")
+	if err := os.MkdirAll(binDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	// Simulate pre-2.0 sagittarius (v0.29.7): only --version is a flag; a
+	// positional "version" argument would run an LLM prompt and emit markdown.
+	legacyBin := filepath.Join(binDir, "sagittarius")
+	legacyScript := "#!/bin/sh\nif [ \"${1:-}\" = \"--version\" ]; then\n  echo 'v0.29.7 (commit 1234abc, built 2026-11-28T00:00:00Z)'\n  exit 0\nfi\necho '- **Sagittarius** llm prompt output'\n"
+	if err := os.WriteFile(legacyBin, []byte(legacyScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	sshBin := writeBareFakeSSH(t, t.TempDir(), remoteHome)
+	res, err := remote.ProbeHost(ctx, remote.ProbeOptions{
+		Profile:       config.RemoteHostProfile{SSH: "alice@devbox"},
+		ClientVersion: "v0.30.0",
+		SSHBinary:     sshBin,
+		ControlDir:    t.TempDir(),
+	})
+	if err != nil {
+		t.Fatalf("ProbeHost: %v", err)
+	}
+	if res.RemoteVersion != "v0.29.7" {
+		t.Fatalf("RemoteVersion = %q, want %q", res.RemoteVersion, "v0.29.7")
+	}
 }

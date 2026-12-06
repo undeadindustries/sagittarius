@@ -86,7 +86,7 @@ func runDaemonFakeSSH(args []string) int {
 }
 
 func runDaemonFakeProxy(args []string) int {
-	if len(args) > 0 && args[0] == "version" {
+	if len(args) > 0 && (args[0] == "version" || args[0] == "--version") {
 		fmt.Println(`{"version":"dev","commit":"fake"}`)
 		return 0
 	}

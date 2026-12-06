@@ -209,7 +209,7 @@ stage="$HOME/.sagittarius/bin/.sagittarius.new.$$"
 cp "$workdir/extract/sagittarius" "$stage"
 chmod 755 "$stage"
 mv -f "$stage" "$HOME/.sagittarius/bin/sagittarius"
-ver=$("$HOME/.sagittarius/bin/sagittarius" version --json 2>/dev/null || "$HOME/.sagittarius/bin/sagittarius" --version 2>/dev/null || true)
+ver=$("$HOME/.sagittarius/bin/sagittarius" --version </dev/null 2>/dev/null || true)
 printf 'PATH=%s\nVER=%s\n' "$HOME/.sagittarius/bin/sagittarius" "$ver"
 `
 
@@ -347,7 +347,7 @@ fi
 chmod 755 "$stage"
 mv -f "$stage" "$HOME/.sagittarius/bin/sagittarius"
 trap - EXIT INT TERM
-ver=$("$HOME/.sagittarius/bin/sagittarius" version --json 2>/dev/null || "$HOME/.sagittarius/bin/sagittarius" --version 2>/dev/null || true)
+ver=$("$HOME/.sagittarius/bin/sagittarius" --version </dev/null 2>/dev/null || true)
 printf 'PATH=%s\nVER=%s\n' "$HOME/.sagittarius/bin/sagittarius" "$ver"
 `
 

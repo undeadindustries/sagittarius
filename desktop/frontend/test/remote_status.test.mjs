@@ -3,7 +3,6 @@ import test from "node:test";
 import {
   HOST_VERSION_SKEW_CODE,
   binaryStatusOf,
-  describeProvisionSource,
   describeTestResult,
   parseSkewError,
   skewPrompt,
@@ -30,7 +29,7 @@ test("binaryStatusOf prefers binaryStatus and falls back to needsProvision", () 
 test("describeTestResult reports an unreachable host as danger without install", () => {
   const sum = describeTestResult({ ok: false, error: "ssh: timeout" }, "devbox");
   assert.equal(sum.tone, "danger");
-  assert.match(sum.headline, /devbox/);
+  assert.equal(sum.headline, "Could not connect to devbox.");
   assert.deepEqual(sum.details, ["ssh: timeout"]);
   assert.equal(sum.canInstall, false);
 });
@@ -46,13 +45,12 @@ test("describeTestResult reports a current binary as success", () => {
     "devbox",
   );
   assert.equal(sum.tone, "success");
-  assert.match(sum.headline, /up to date/);
+  assert.equal(sum.headline, "Sagittarius is up to date on devbox.");
   assert.equal(sum.canInstall, false);
-  assert.ok(sum.details.some((d) => d.includes("linux/amd64")));
-  assert.ok(sum.details.some((d) => d.includes("/home/dev/.sagittarius/bin/sagittarius (v1.2.3)")));
+  assert.deepEqual(sum.details, []);
 });
 
-test("describeTestResult offers Install for a missing installable binary", () => {
+test("describeTestResult shows human-readable Install prompt for a missing binary", () => {
   const sum = describeTestResult(
     {
       ...base,
@@ -61,30 +59,35 @@ test("describeTestResult offers Install for a missing installable binary", () =>
       installable: true,
       provisionSource: "local-build:/Apps/Sagittarius.app/Contents/Resources/remote/sagittarius-linux-amd64",
     },
-    "devbox",
+    "5090s",
   );
   assert.equal(sum.tone, "warning");
+  assert.equal(sum.headline, "Sagittarius needs to be installed on remote 5090s.");
+  assert.deepEqual(sum.details, []);
   assert.equal(sum.canInstall, true);
   assert.equal(sum.installLabel, "Install");
   assert.equal(sum.guidance, "");
-  assert.ok(sum.details.some((d) => d.startsWith("Install source: the build bundled with this app")));
 });
 
-test("describeTestResult offers Update for a same-version rebuild", () => {
+test("describeTestResult shows human-readable Update prompt for an outdated binary", () => {
   const sum = describeTestResult(
     {
       ...base,
       binaryStatus: "outdated",
       needsProvision: true,
       installable: true,
-      remoteBinaryPath: "/b",
-      remoteVersion: "v1.2.3",
+      remoteBinaryPath: "/usr/local/bin/sagittarius",
+      remoteVersion: "v0.29.7",
       provisionSource: "github-release",
     },
-    "devbox",
+    "5090s",
   );
+  assert.equal(sum.tone, "warning");
+  assert.equal(sum.headline, "5090s's version of Sagittarius must be updated.");
+  assert.deepEqual(sum.details, []);
+  assert.equal(sum.canInstall, true);
   assert.equal(sum.installLabel, "Update");
-  assert.match(sum.headline, /different build of v1\.2\.3/);
+  assert.equal(sum.guidance, "");
 });
 
 test("describeTestResult explains how to fix a dev build with no companion binary", () => {
@@ -100,13 +103,8 @@ test("describeTestResult explains how to fix a dev build with no companion binar
     "devbox",
   );
   assert.equal(sum.canInstall, false);
+  assert.equal(sum.headline, "Sagittarius needs to be installed on remote devbox.");
   assert.match(sum.guidance, /make desktop-app/);
-});
-
-test("describeProvisionSource names each source", () => {
-  assert.match(describeProvisionSource("github-release"), /GitHub release/);
-  assert.match(describeProvisionSource("local:/tmp/sag"), /\/tmp\/sag/);
-  assert.equal(describeProvisionSource(undefined), "");
 });
 
 const skewData = {
@@ -138,18 +136,25 @@ test("parseSkewError ignores other errors", () => {
   assert.equal(parseSkewError(noData), null);
 });
 
-test("skewPrompt offers Update and Keep for an outdated binary", () => {
+test("skewPrompt offers Update for an outdated binary with human-readable copy", () => {
   const p = skewPrompt(skewData, "Dev Server");
-  assert.equal(p.title, "Update Sagittarius on Dev Server?");
+  assert.equal(p.title, "Update Sagittarius");
+  assert.equal(p.body, "Dev Server's version of Sagittarius must be updated.");
   assert.equal(p.installLabel, "Update");
-  assert.equal(p.allowKeep, true);
-  assert.match(p.body, /v1\.2\.2/);
 });
 
-test("skewPrompt for a missing binary never offers Keep", () => {
-  const p = skewPrompt({ ...skewData, reason: "missing", installable: false, provisionSource: "local-binary-required" }, "devbox");
-  assert.equal(p.title, "Install Sagittarius on devbox?");
-  assert.equal(p.installLabel, "");
-  assert.equal(p.allowKeep, false);
-  assert.match(p.body, /make desktop-app/);
+test("skewPrompt offers Install for a missing binary and appends guidance when not installable", () => {
+  const installable = skewPrompt({ ...skewData, reason: "missing", installable: true }, "devbox");
+  assert.equal(installable.title, "Install Sagittarius");
+  assert.equal(installable.body, "Sagittarius needs to be installed on remote devbox.");
+  assert.equal(installable.installLabel, "Install");
+
+  const blocked = skewPrompt(
+    { ...skewData, reason: "missing", installable: false, provisionSource: "local-binary-required" },
+    "devbox",
+  );
+  assert.equal(blocked.title, "Install Sagittarius");
+  assert.equal(blocked.installLabel, "");
+  assert.match(blocked.body, /Sagittarius needs to be installed on remote devbox\./);
+  assert.match(blocked.body, /make desktop-app/);
 });

@@ -22,7 +22,7 @@ var scrubbedPathEnv = []string{"PATH=/usr/bin:/bin"}
 
 func writeLocalBuild(t *testing.T, path, ver, marker string) {
 	t.Helper()
-	script := "#!/bin/sh\nif [ \"${1:-}\" = \"version\" ]; then printf '{\"version\":\"" + ver + "\"}\\n'; exit 0; fi\necho " + marker + "\n"
+	script := "#!/bin/sh\nif [ \"${1:-}\" = \"version\" ] || [ \"${1:-}\" = \"--version\" ]; then printf '{\"version\":\"" + ver + "\"}\\n'; exit 0; fi\necho " + marker + "\n"
 	if err := os.WriteFile(path, []byte(script), 0o755); err != nil {
 		t.Fatalf("write local build: %v", err)
 	}

@@ -76,7 +76,7 @@ func ProbeHost(ctx context.Context, opts ProbeOptions) (protocol.RemoteTestResul
 		script.WriteString("cand=" + quotedCand + "\n")
 		script.WriteString("if [ -x \"$cand\" ]; then\n")
 		script.WriteString("  printf 'BIN=%s\\n' \"$cand\"\n")
-		script.WriteString("  ver=$(\"$cand\" version --json 2>/dev/null || \"$cand\" --version 2>/dev/null || true)\n")
+		script.WriteString("  ver=$(\"$cand\" --version </dev/null 2>/dev/null || true)\n")
 		script.WriteString("  printf 'VER=%s\\n' \"$ver\"\n")
 		script.WriteString(probeHashScript)
 		script.WriteString("fi\n")
@@ -85,7 +85,7 @@ func ProbeHost(ctx context.Context, opts ProbeOptions) (protocol.RemoteTestResul
 		script.WriteString("if [ ! -x \"$cand\" ]; then cand=$(command -v sagittarius 2>/dev/null || true); fi\n")
 		script.WriteString("if [ -n \"$cand\" ] && [ -x \"$cand\" ]; then\n")
 		script.WriteString("  printf 'BIN=%s\\n' \"$cand\"\n")
-		script.WriteString("  ver=$(\"$cand\" version --json 2>/dev/null || \"$cand\" --version 2>/dev/null || true)\n")
+		script.WriteString("  ver=$(\"$cand\" --version </dev/null 2>/dev/null || true)\n")
 		script.WriteString("  printf 'VER=%s\\n' \"$ver\"\n")
 		script.WriteString(probeHashScript)
 		script.WriteString("fi\n")
@@ -458,14 +458,28 @@ func parseVersionOutput(raw string) string {
 			Version string `json:"version"`
 		}
 		if err := json.Unmarshal([]byte(raw), &payload); err == nil && payload.Version != "" {
-			return payload.Version
+			return sanitizeVersionToken(extractVersionToken(payload.Version))
 		}
 	}
 	fields := strings.Fields(raw)
 	if len(fields) >= 2 && strings.EqualFold(fields[0], "sagittarius") {
-		return fields[1]
+		return sanitizeVersionToken(fields[1])
 	}
-	return fields[0]
+	return sanitizeVersionToken(fields[0])
+}
+
+// sanitizeVersionToken rejects non-version punctuation tokens (such as "-"
+// from unexpected command output) so callers treat unrecognized output as unknown.
+func sanitizeVersionToken(tok string) string {
+	tok = strings.TrimSpace(tok)
+	if tok == "" {
+		return ""
+	}
+	c := tok[0]
+	if (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') {
+		return tok
+	}
+	return ""
 }
 
 // extractVersionToken extracts the leading version token from strings like

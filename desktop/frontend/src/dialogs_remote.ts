@@ -35,6 +35,7 @@ function renderHostStatus(
   hostName: string,
   st: HostStatus | undefined,
   onInstall: () => void,
+  onCancel: () => void,
 ): void {
   clearNode(slot);
   if (!st) return;
@@ -45,8 +46,8 @@ function renderHostStatus(
         attrs: { role: "status" },
         text:
           st.kind === "testing"
-            ? `Checking ${hostName} over SSH…`
-            : `Installing Sagittarius on ${hostName} and verifying it…`,
+            ? `Checking ${hostName} over SSH...`
+            : `Installing Sagittarius on ${hostName}...`,
       }),
     );
     return;
@@ -62,6 +63,15 @@ function renderHostStatus(
     return;
   }
   const sum = describeTestResult(st.res, hostName);
+  const actionButtons: HTMLElement[] = [];
+  if (sum.canInstall) {
+    actionButtons.push(
+      btn(sum.installLabel, "btn btn-sm btn-warning py-0", onInstall),
+      btn("Cancel", "btn btn-sm btn-outline-secondary py-0", onCancel),
+    );
+  } else if (sum.tone === "warning") {
+    actionButtons.push(btn("Cancel", "btn btn-sm btn-outline-secondary py-0", onCancel));
+  }
   slot.appendChild(
     el(
       "div",
@@ -74,12 +84,8 @@ function renderHostStatus(
         el("div", { className: "fw-semibold", text: sum.headline }),
         ...sum.details.map((d) => el("div", { className: "font-monospace small", text: d })),
         ...(sum.guidance ? [el("div", { className: "mt-1", text: sum.guidance })] : []),
-        ...(sum.canInstall
-          ? [
-              el("div", { className: "mt-2" }, [
-                btn(sum.installLabel, "btn btn-sm btn-warning py-0", onInstall),
-              ]),
-            ]
+        ...(actionButtons.length > 0
+          ? [el("div", { className: "d-flex gap-2 mt-2" }, actionButtons)]
           : []),
       ],
     ),
@@ -96,18 +102,32 @@ export async function renderRemoteHostsBody(
   const statusSlots = new Map<string, HTMLElement>();
   const testButtons = new Map<string, HTMLButtonElement>();
 
+  const dismissStatus = (h: RemoteHostItem): void => {
+    hostStatus.delete(h.id);
+    const slot = statusSlots.get(h.id);
+    if (slot) clearNode(slot);
+  };
+
   const showStatus = (h: RemoteHostItem, st: HostStatus, scroll = true): void => {
     hostStatus.set(h.id, st);
     const slot = statusSlots.get(h.id);
     const testBtn = testButtons.get(h.id);
     if (testBtn) {
       testBtn.disabled = isBusy(st);
-      testBtn.textContent = st.kind === "testing" ? "Testing…" : "Test";
+      testBtn.textContent = st.kind === "testing" ? "Testing..." : "Test";
     }
     if (!slot) return;
-    renderHostStatus(slot, h.label || h.id, st, () => {
-      void installOn(h);
-    });
+    renderHostStatus(
+      slot,
+      h.label || h.id,
+      st,
+      () => {
+        void installOn(h);
+      },
+      () => {
+        dismissStatus(h);
+      },
+    );
     if (scroll) slot.scrollIntoView({ block: "nearest", behavior: "smooth" });
   };
 
@@ -123,13 +143,18 @@ export async function renderRemoteHostsBody(
 
   const installOn = async (h: RemoteHostItem): Promise<void> => {
     if (isBusy(hostStatus.get(h.id))) return;
+    const prev = hostStatus.get(h.id);
+    const wasUpdate =
+      prev?.kind === "result" && prev.res.binaryStatus === "outdated";
     showStatus(h, { kind: "installing" });
     let note: string;
     try {
-      const res = await rpc.remoteProvision(h.id, true);
-      note = `Installed ${res.version || "Sagittarius"} at ${res.installedPath || "~/.sagittarius/bin/sagittarius"}.`;
+      await rpc.remoteProvision(h.id, true);
+      note = wasUpdate
+        ? `Updated Sagittarius on ${h.label || h.id}.`
+        : `Installed Sagittarius on ${h.label || h.id}.`;
     } catch (e) {
-      showStatus(h, { kind: "error", message: `Install failed: ${formatError(e)}` });
+      showStatus(h, { kind: "error", message: `${wasUpdate ? "Update" : "Install"} failed: ${formatError(e)}` });
       return;
     }
     // Re-test so the card shows what is actually on the host now.
