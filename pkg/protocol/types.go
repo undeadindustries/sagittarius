@@ -231,6 +231,10 @@ type StatusSnapshot struct {
 	// LoadedMemoryFiles mirrors SessionHandle.LoadedMemoryFiles so clients
 	// see /memory reload and runner rebuilds without re-fetching the handle.
 	LoadedMemoryFiles []string `json:"loadedMemoryFiles,omitempty"`
+	// HasPendingChanges reports whether the session's snapshot store holds a
+	// net file change. Nil when snapshots are disabled, so clients fall back
+	// to their own transcript heuristics.
+	HasPendingChanges *bool `json:"hasPendingChanges,omitempty"`
 }
 
 // SessionHandle describes an opened or resumed managed session.

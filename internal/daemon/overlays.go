@@ -88,9 +88,17 @@ func (ms *managedSession) statusSnapshot() protocol.StatusSnapshot {
 			}
 		}
 	}
+	// The pill shows the prompt actually in force for this (provider, model),
+	// including provider/model personality overrides; the settings-level
+	// preset is only a fallback when no runner exists yet.
 	promptID := ""
-	if deps := ms.app.SystemPromptDialogDeps(); deps != nil {
-		promptID = deps.CurrentPresetID()
+	if ms.eng != nil && ms.eng.Runner != nil {
+		promptID = ms.eng.Runner.EffectivePersonaPreset()
+	}
+	if promptID == "" {
+		if deps := ms.app.SystemPromptDialogDeps(); deps != nil {
+			promptID = deps.CurrentPresetID()
+		}
 	}
 
 	snap := protocol.StatusSnapshot{
@@ -120,6 +128,10 @@ func (ms *managedSession) statusSnapshot() protocol.StatusSnapshot {
 		}
 		if ms.eng.Runner != nil {
 			snap.LoadedMemoryFiles = ms.eng.Runner.LoadedMemoryFiles()
+			if ms.eng.Runner.SnapshotEnabled() {
+				pending := ms.eng.Runner.HasPendingChanges()
+				snap.HasPendingChanges = &pending
+			}
 		}
 	}
 	for _, p := range ms.app.ListBackgroundProcesses() {

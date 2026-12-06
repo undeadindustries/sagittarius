@@ -1,10 +1,17 @@
 package slash
 
 import (
+	"errors"
 	"fmt"
-	"os"
+	"io/fs"
 	"path/filepath"
+
+	"github.com/undeadindustries/sagittarius/internal/config"
 )
+
+// agentsFilePerm is the mode for the placeholder AGENTS.md /init creates:
+// world-readable project documentation, owner-writable.
+const agentsFilePerm fs.FileMode = 0o644
 
 // initAnalysisPrompt instructs the agent to explore the project with its tools
 // and write a comprehensive AGENTS.md. Adapted from gemini-cli's /init prompt
@@ -47,24 +54,31 @@ func initCommand() Command {
 
 // handleInit creates an empty AGENTS.md (when absent) and submits an analysis
 // prompt so the agent populates it with its tools. When AGENTS.md already exists
-// it makes no changes, mirroring gemini-cli.
+// it makes no changes, mirroring gemini-cli. File access goes through the
+// workspace Host so SSH workspaces get the file on the remote machine, and
+// memory is reloaded after the turn so the new AGENTS.md takes effect.
 func handleInit(ctx *Context) Result {
 	if ctx.Deps.Hooks == nil {
 		return InfoResult("Init unavailable.")
 	}
-	target := filepath.Join(ctx.Deps.Hooks.WorkDir(), "AGENTS.md")
-	switch _, err := os.Stat(target); {
+	host := ctx.Deps.Hooks.WorkspaceHost()
+	if host == nil {
+		return InfoResult("Init unavailable.")
+	}
+	target := filepath.Join(ctx.Deps.Hooks.WorkDir(), config.AgentsFileName)
+	switch _, err := host.Stat(target); {
 	case err == nil:
 		return InfoResult("An AGENTS.md file already exists in this directory. No changes were made.")
-	case !os.IsNotExist(err):
+	case !errors.Is(err, fs.ErrNotExist):
 		return ErrorResult(fmt.Errorf("check AGENTS.md: %w", err))
 	}
-	if err := os.WriteFile(target, []byte{}, 0o644); err != nil {
+	if err := host.WriteFile(target, []byte{}, agentsFilePerm); err != nil {
 		return ErrorResult(fmt.Errorf("create AGENTS.md: %w", err))
 	}
 	return Result{
-		Handled:      true,
-		Messages:     []string{"Empty AGENTS.md created. Analyzing the project to populate it."},
-		SubmitPrompt: initAnalysisPrompt,
+		Handled:           true,
+		Messages:          []string{"Empty AGENTS.md created. Analyzing the project to populate it."},
+		SubmitPrompt:      initAnalysisPrompt,
+		ReloadMemoryAfter: true,
 	}
 }

@@ -36,6 +36,9 @@ func TestInitCreatesFileAndSubmitsPrompt(t *testing.T) {
 	if !strings.Contains(res.SubmitPrompt, "AGENTS.md") {
 		t.Fatalf("SubmitPrompt missing AGENTS.md reference:\n%s", res.SubmitPrompt)
 	}
+	if !res.ReloadMemoryAfter {
+		t.Fatal("expected ReloadMemoryAfter so the new AGENTS.md is loaded after the turn")
+	}
 	joined := strings.Join(res.Messages, "\n")
 	if !strings.Contains(joined, "Analyzing") {
 		t.Fatalf("messages missing analysis notice: %q", joined)

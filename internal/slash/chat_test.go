@@ -19,6 +19,20 @@ func TestChatRegistered(t *testing.T) {
 	}
 }
 
+// TestClearResetsScrollback verifies /clear asks every surface to drop the old
+// transcript, so the GUI receives scrollback_reset instead of keeping stale cards.
+func TestClearResetsScrollback(t *testing.T) {
+	t.Parallel()
+	deps, _, _ := testDeps(t, nil)
+	res := slash.NewProcessor().Process(context.Background(), "/clear", deps)
+	if res.Err != nil {
+		t.Fatalf("unexpected error: %v", res.Err)
+	}
+	if !res.ClearScrollback {
+		t.Fatal("/clear result did not set ClearScrollback")
+	}
+}
+
 func TestChatDebug(t *testing.T) {
 	t.Parallel()
 	deps, _, _ := testDeps(t, nil)

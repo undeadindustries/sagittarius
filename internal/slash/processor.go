@@ -75,6 +75,10 @@ type Result struct {
 	// StatusComplete once the SubmitPrompt turn finishes (set by /grill done,
 	// whose SubmitPrompt writes the spec file as the turn's only action).
 	CompleteGrillAfter bool
+	// ReloadMemoryAfter asks the agent layer to re-read AGENTS.md memory once
+	// the SubmitPrompt turn finishes (set by /init, whose turn writes
+	// AGENTS.md), so the next turn and the memory status see the new file.
+	ReloadMemoryAfter bool
 }
 
 // ScrollRole classifies a restored scrollback entry so the TUI can apply the

@@ -822,7 +822,11 @@ func handleClear(ctx *Context) Result {
 	if err := ctx.Deps.Hooks.ClearHistory(); err != nil {
 		return ErrorResult(fmt.Errorf("clear history: %w", err))
 	}
-	return InfoResult("Conversation history cleared. Starting fresh.")
+	// ClearScrollback makes every surface drop the old transcript: the TUI
+	// clears its blocks and the daemon emits scrollback_reset to GUI clients.
+	res := InfoResult("Conversation history cleared. Starting fresh.")
+	res.ClearScrollback = true
+	return res
 }
 
 func handleMemoryReload(ctx *Context) Result {

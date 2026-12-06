@@ -307,6 +307,8 @@ func (m *mockHooks) CurrentHistory() ([]provider.Message, error) {
 
 func (m *mockHooks) WorkDir() string { return m.workDir }
 
+func (m *mockHooks) WorkspaceHost() tools.Host { return tools.LocalHost{} }
+
 func (m *mockHooks) SaveCheckpoint(tag string, overwrite bool) (string, error) {
 	m.savedTag = tag
 	m.savedForce = overwrite

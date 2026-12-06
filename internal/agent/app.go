@@ -818,9 +818,28 @@ func (a *App) emitSlashResult(ctx context.Context, result slash.Result, out chan
 		if result.CompleteGrillAfter {
 			a.completeGrillAfterSpec()
 		}
+		if result.ReloadMemoryAfter {
+			a.ReloadMemoryAfterTurn()
+		}
 		return
 	}
 	out <- ui.StreamEvent{Type: ui.StreamDone}
+}
+
+// ReloadMemoryAfterTurn re-reads AGENTS.md memory once a SubmitPrompt turn
+// that wrote it (/init) finishes, so the next turn's system prompt and the
+// memory indicator reflect the new file without a manual /memory reload.
+// Failures are logged rather than surfaced: the turn itself succeeded and the
+// user can still run /memory reload.
+func (a *App) ReloadMemoryAfterTurn() {
+	if a.runner == nil {
+		return
+	}
+	if err := a.runner.ReloadSystemInstruction(); err != nil {
+		slog.Warn("reload memory after turn", "error", err)
+		return
+	}
+	a.refreshStatusDetail()
 }
 
 type appHooks struct {
@@ -1782,6 +1801,16 @@ func (h *appHooks) WorkDir() string {
 		return ""
 	}
 	return h.app.runner.WorkDir()
+}
+
+// WorkspaceHost returns the runner's tools.Host so slash commands that touch
+// project files reach the remote machine for SSH workspaces. Nil when no
+// runner is available.
+func (h *appHooks) WorkspaceHost() tools.Host {
+	if h.app == nil || h.app.runner == nil {
+		return nil
+	}
+	return h.app.runner.Host()
 }
 
 // checkpointsDir resolves the per-project checkpoints directory

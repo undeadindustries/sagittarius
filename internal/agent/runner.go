@@ -2740,6 +2740,14 @@ func (r *Runner) SnapshotEnabled() bool {
 	return r.snap != nil
 }
 
+// HasPendingChanges reports whether any file has a net change this session
+// according to the snapshot store. Clients use it to show or hide the diff and
+// undo affordances, so /undo and /diff state stays truthful after edits are
+// reverted. Always false when snapshots are disabled.
+func (r *Runner) HasPendingChanges() bool {
+	return len(r.snap.ChangedFiles()) > 0
+}
+
 // toolRegistry returns the active tool registry under the registry lock.
 func (r *Runner) toolRegistry() *tools.Registry {
 	r.regMu.RLock()
@@ -3824,11 +3832,22 @@ func (r *Runner) ForkSession() (newSessionID, path string, err error) {
 
 // RenameSession sets the current session's title in its JSONL metadata.
 // The caller (slash handler) sanitizes the title before invoking this.
+// RenameSession sets the session title. An explicit rename supersedes any
+// pending auto-title announcement (so the GUI/TUI banner does not keep showing
+// the stale generated name) and marks auto-titling done so a later turn cannot
+// overwrite the user's choice.
 func (r *Runner) RenameSession(title string) error {
 	if r.sessionRecorder == nil {
 		return fmt.Errorf("no session recorder active")
 	}
-	return r.sessionRecorder.SetSummary(title)
+	if err := r.sessionRecorder.SetSummary(title); err != nil {
+		return fmt.Errorf("set session summary: %w", err)
+	}
+	r.autoTitleMu.Lock()
+	r.autoTitleDone = true
+	r.titleAnnouncement = ""
+	r.autoTitleMu.Unlock()
+	return nil
 }
 
 func (r *Runner) storeLastRequest(req *provider.GenerateRequest) {

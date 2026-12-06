@@ -100,6 +100,10 @@ type Hooks interface {
 	WriteRequestDebug() (string, error)
 	CurrentHistory() ([]provider.Message, error)
 	WorkDir() string
+	// WorkspaceHost returns the tools.Host that owns WorkDir, so commands
+	// that touch project files (/init) hit the remote machine for SSH
+	// workspaces instead of the local filesystem.
+	WorkspaceHost() tools.Host
 	// SaveCheckpoint persists the current conversation under tag. It refuses to
 	// clobber an existing checkpoint unless overwrite is true.
 	SaveCheckpoint(tag string, overwrite bool) (string, error)

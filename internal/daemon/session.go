@@ -441,6 +441,9 @@ func (ms *managedSession) refreshIfStaleLocked(ctx context.Context) {
 	}
 	ms.builtGlobalVer = globalVer
 	ms.builtProjectVer = projectVer
+	// The rebuilt runner may carry a new model, provider, or posture; push it
+	// so attached clients do not keep showing the pre-change status.
+	ms.emitCurrentStatus()
 }
 
 // canStartTurnLocked verifies that the daemon is accepting new turns and that
@@ -916,6 +919,9 @@ func (ms *managedSession) rebuildForSettings(ctx context.Context, target rebuild
 	}
 	ms.builtGlobalVer = globalVer
 	ms.builtProjectVer = projectVer
+	// The rebuilt runner may carry a new model, provider, or posture; push it
+	// so attached clients do not keep showing the pre-change status.
+	ms.emitCurrentStatus()
 }
 
 func (ms *managedSession) InvokeOperation(ctx context.Context, path []string, args string) (protocol.OpsInvokeResult, error) {
@@ -927,6 +933,13 @@ func (ms *managedSession) InvokeOperation(ctx context.Context, path []string, ar
 	if len(path) > 0 && strings.EqualFold(strings.TrimSpace(path[0]), "proceed") {
 		if err := ms.canStartTurnLocked(); err != nil {
 			return protocol.OpsInvokeResult{}, err
+		}
+	} else if ms.HasActiveTurn() && !operationAllowedMidTurn(ms.app.SlashOperations(), path) {
+		// Match the TUI: only commands flagged MidTurn run beside a live
+		// turn. Holding opMu keeps a new turn from starting under us.
+		return protocol.OpsInvokeResult{}, &jsonrpc.RPCError{
+			Code:    protocol.ErrCodeTurnInProgress,
+			Message: fmt.Sprintf("/%s can't run while a turn is in progress", strings.Join(path, " ")),
 		}
 	}
 	prevMode := ms.eng.Runner.InteractionMode()
@@ -961,6 +974,7 @@ func (ms *managedSession) InvokeOperation(ctx context.Context, path []string, ar
 	if res.SubmitPrompt != "" {
 		submit := res.SubmitPrompt
 		completeGrill := res.CompleteGrillAfter
+		reloadMemory := res.ReloadMemoryAfter
 		var onClaimed func()
 		if kind, card, count, ok := planflow.ParseResponse(submit); ok {
 			onClaimed = func() {
@@ -969,10 +983,19 @@ func (ms *managedSession) InvokeOperation(ctx context.Context, path []string, ar
 		}
 		tid, err := ms.startTurnOpWithHookLocked(onClaimed, func(ctx context.Context) (<-chan ui.StreamEvent, error) {
 			events, err := ms.eng.Runner.RunTurn(ctx, submit)
-			if err != nil || !completeGrill {
+			if err != nil || (!completeGrill && !reloadMemory) {
 				return events, err
 			}
-			return runAfterStream(events, ms.app.CompleteGrillAfterSpec), nil
+			// Post-turn bookkeeping lands before the supervisor publishes
+			// the final status, so clients see the new memory count.
+			return runAfterStream(events, func() {
+				if completeGrill {
+					ms.app.CompleteGrillAfterSpec()
+				}
+				if reloadMemory {
+					ms.app.ReloadMemoryAfterTurn()
+				}
+			}), nil
 		})
 		if err != nil {
 			if ms.eng.Runner.InteractionMode() != prevMode {
@@ -988,6 +1011,31 @@ func (ms *managedSession) InvokeOperation(ctx context.Context, path []string, ar
 		Status: &snap,
 	})
 	return out, nil
+}
+
+// operationAllowedMidTurn resolves path to the longest registered operation
+// prefix and reports its MidTurn flag. Paths that match nothing pass so the
+// slash processor reports the unknown command itself.
+func operationAllowedMidTurn(ops []slash.Operation, path []string) bool {
+	best := -1
+	allowed := true
+	for _, op := range ops {
+		if len(op.Path) > len(path) || len(op.Path) <= best {
+			continue
+		}
+		match := true
+		for i, part := range op.Path {
+			if !strings.EqualFold(part, strings.TrimSpace(path[i])) {
+				match = false
+				break
+			}
+		}
+		if match {
+			best = len(op.Path)
+			allowed = op.MidTurn
+		}
+	}
+	return allowed
 }
 
 // runAfterStream forwards every event from src and calls after once src is

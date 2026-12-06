@@ -126,9 +126,13 @@ func TestRenameSession(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewRunner: %v", err)
 	}
+	runner.setTitleAnnouncement("Generated title")
 
 	if err := runner.RenameSession("Refactor loader"); err != nil {
 		t.Fatalf("RenameSession: %v", err)
+	}
+	if got := runner.TitleAnnouncement(); got != "" {
+		t.Errorf("TitleAnnouncement after rename = %q, want empty", got)
 	}
 	if got := rec.Summary(); got != "Refactor loader" {
 		t.Fatalf("in-memory summary = %q, want %q", got, "Refactor loader")

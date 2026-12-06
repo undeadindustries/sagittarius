@@ -1116,12 +1116,17 @@ func (s *Server) handleSessionList(ctx context.Context, raw json.RawMessage) (an
 		}
 		tmpDir, _ := storage.ProjectTmpDir(projKey)
 		for _, info := range infos {
-			listID, live, recordID := info.ID, false, ""
+			listID, live, recordID, model := info.ID, false, "", ""
 			if owner, ok := byRecord[info.ID]; ok {
 				listID, live = owner.id, true
 				seen[owner.id] = true
 				if owner.id != info.ID {
 					recordID = info.ID
+				}
+				// Live rows show the runner's current model, like the
+				// not-yet-persisted rows below, so /model shows up here.
+				if owner.eng != nil && owner.eng.Runner != nil {
+					model = owner.eng.Runner.Model()
 				}
 			} else if _, handleTaken := liveIDs[info.ID]; handleTaken {
 				// The live handle that started this record has rotated to
@@ -1143,6 +1148,7 @@ func (s *Server) handleSessionList(ctx context.Context, raw json.RawMessage) (an
 				HostID:    ws.HostID,
 				Title:     info.DisplayName,
 				Branch:    info.Branch,
+				Model:     model,
 				Live:      live,
 				Updated:   info.LastUpdated,
 				RecordID:  recordID,
