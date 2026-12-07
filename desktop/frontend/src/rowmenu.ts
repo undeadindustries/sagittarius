@@ -8,8 +8,14 @@ import { clearNode, el } from "./dom.ts";
 /** One menu entry. */
 export interface RowMenuItem {
   label: string;
+  /** Optional keyboard shortcut hint rendered at the trailing edge. */
+  shortcut?: string | undefined;
+  /** Inserts a visual group divider immediately above this item. */
+  separatorBefore?: boolean | undefined;
+  /** Disables clicking/activating this item. */
+  disabled?: boolean | undefined;
   /** Styles the entry as destructive. */
-  danger?: boolean;
+  danger?: boolean | undefined;
   onSelect: () => void;
 }
 
@@ -75,17 +81,43 @@ export function openRowMenu(
   const menu = el("div", { className: "sag-row-menu", attrs: { role: "menu" } });
   const buttons: HTMLButtonElement[] = [];
   for (const item of items) {
-    const b = el("button", {
-      className: item.danger ? "sag-row-menu-item sag-row-menu-danger" : "sag-row-menu-item",
-      text: item.label,
-      attrs: { type: "button", role: "menuitem", tabindex: "-1" },
-    });
+    if (item.separatorBefore && menu.childNodes.length > 0) {
+      menu.appendChild(el("div", { className: "sag-row-menu-sep", attrs: { role: "separator" } }));
+    }
+    const labelSpan = el("span", { className: "sag-row-menu-label", text: item.label });
+    const children: HTMLElement[] = [labelSpan];
+    if (item.shortcut) {
+      children.push(el("span", { className: "sag-row-menu-shortcut", text: item.shortcut }));
+    }
+    const b = el(
+      "button",
+      {
+        className: [
+          "sag-row-menu-item",
+          item.danger ? "sag-row-menu-danger" : "",
+          item.disabled ? "is-disabled" : "",
+        ]
+          .filter(Boolean)
+          .join(" "),
+        attrs: {
+          type: "button",
+          role: "menuitem",
+          tabindex: "-1",
+          ...(item.disabled ? { "aria-disabled": "true" } : {}),
+        },
+      },
+      children,
+    );
+    b.disabled = Boolean(item.disabled);
     b.addEventListener("click", (ev) => {
       ev.stopPropagation();
+      if (item.disabled) return;
       close();
       item.onSelect();
     });
-    buttons.push(b);
+    if (!item.disabled) {
+      buttons.push(b);
+    }
     menu.appendChild(b);
   }
 

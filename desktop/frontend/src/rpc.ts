@@ -9,6 +9,10 @@ import type {
   DaemonDescriptor,
   DaemonEvent,
   DesktopUIState,
+  FSCopyParams,
+  FSCopyResult,
+  FSCreateParams,
+  FSCreateResult,
   FSGitStatusParams,
   FSGitStatusResult,
   FSIndexParams,
@@ -17,10 +21,20 @@ import type {
   FSListResult,
   FSReadParams,
   FSReadResult,
+  FSRenameParams,
+  FSRenameResult,
+  FSRestoreParams,
+  FSRestoreResult,
   FSStatBatchParams,
   FSStatBatchResult,
   FSStatParams,
   FSStatResult,
+  FSTrashListParams,
+  FSTrashListResult,
+  FSTrashParams,
+  FSTrashPurgeParams,
+  FSTrashPurgeResult,
+  FSTrashResult,
   InitializeResult,
   LaunchFlags,
   MCPListResult,
@@ -502,6 +516,27 @@ export const rpc = {
   },
   fsGitStatus(params: FSGitStatusParams): Promise<FSGitStatusResult> {
     return invoke<FSGitStatusResult>("FsGitStatus", params);
+  },
+  fsCreate(params: FSCreateParams): Promise<FSCreateResult> {
+    return invoke<FSCreateResult>("FsCreate", params);
+  },
+  fsRename(params: FSRenameParams): Promise<FSRenameResult> {
+    return invoke<FSRenameResult>("FsRename", params);
+  },
+  fsCopy(params: FSCopyParams): Promise<FSCopyResult> {
+    return invoke<FSCopyResult>("FsCopy", params);
+  },
+  fsTrash(params: FSTrashParams): Promise<FSTrashResult> {
+    return invoke<FSTrashResult>("FsTrash", params);
+  },
+  fsRestore(params: FSRestoreParams): Promise<FSRestoreResult> {
+    return invoke<FSRestoreResult>("FsRestore", params);
+  },
+  fsTrashList(params: FSTrashListParams): Promise<FSTrashListResult> {
+    return invoke<FSTrashListResult>("FsTrashList", params);
+  },
+  fsTrashPurge(params: FSTrashPurgeParams): Promise<FSTrashPurgeResult> {
+    return invoke<FSTrashPurgeResult>("FsTrashPurge", params);
   },
 
   onDaemonEvent(cb: (ev: DaemonEvent) => void): () => void {

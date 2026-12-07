@@ -1,13 +1,20 @@
 import { rpc } from "./rpc.ts";
 import type {
+  FSCopyResult,
+  FSCreateResult,
   FSEntry,
   FSGitStatusResult,
   FSIndexResult,
   FSListResult,
   FSReadResult,
   FSRef,
+  FSRenameResult,
+  FSRestoreResult,
   FSStatBatchResult,
   FSStatResult,
+  FSTrashListResult,
+  FSTrashPurgeResult,
+  FSTrashResult,
 } from "./types.ts";
 
 export const LOCAL_POLL_INTERVAL_MS = 4000;
@@ -122,6 +129,57 @@ export class WorkspaceFSClient {
     const res = await rpc.fsGitStatus({ ref: this.ref });
     if (reqEpoch !== this.workspaceEpoch || seq !== this.gitStatusSeq) return null;
     return res;
+  }
+
+  public async create(relPath: string, kind: "file" | "dir"): Promise<FSCreateResult | null> {
+    if (!this.ref) return null;
+    return rpc.fsCreate({ ref: this.ref, path: relPath, kind });
+  }
+
+  public async rename(from: string, to: string, overwrite = false): Promise<FSRenameResult | null> {
+    if (!this.ref) return null;
+    return rpc.fsRename({
+      ref: this.ref,
+      from,
+      to,
+      ...(overwrite ? { overwrite: true } : {}),
+    });
+  }
+
+  public async copy(from: string, to: string): Promise<FSCopyResult | null> {
+    if (!this.ref) return null;
+    return rpc.fsCopy({ ref: this.ref, from, to });
+  }
+
+  public async trash(paths: string[], permanent = false): Promise<FSTrashResult | null> {
+    if (!this.ref) return null;
+    return rpc.fsTrash({
+      ref: this.ref,
+      paths,
+      ...(permanent ? { permanent: true } : {}),
+    });
+  }
+
+  public async restore(trashIds: string[], overwrite = false): Promise<FSRestoreResult | null> {
+    if (!this.ref) return null;
+    return rpc.fsRestore({
+      ref: this.ref,
+      trashIds,
+      ...(overwrite ? { overwrite: true } : {}),
+    });
+  }
+
+  public async trashList(): Promise<FSTrashListResult | null> {
+    if (!this.ref) return null;
+    const reqEpoch = this.workspaceEpoch;
+    const res = await rpc.fsTrashList({ ref: this.ref });
+    if (reqEpoch !== this.workspaceEpoch) return null;
+    return res;
+  }
+
+  public async trashPurge(trashIds: string[]): Promise<FSTrashPurgeResult | null> {
+    if (!this.ref) return null;
+    return rpc.fsTrashPurge({ ref: this.ref, trashIds });
   }
 
   public async pollNow(explicitPaths?: readonly string[]): Promise<void> {

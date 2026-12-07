@@ -8,6 +8,8 @@ import (
 	"io/fs"
 	"path/filepath"
 	"strings"
+	"syscall"
+	"time"
 	"unicode"
 	"unicode/utf8"
 
@@ -30,6 +32,14 @@ type Backend interface {
 	Read(ctx context.Context, in protocol.FSReadParams) (*protocol.FSReadResult, error)
 	Index(ctx context.Context) (*protocol.FSIndexResult, error)
 	GitStatus(ctx context.Context) (*protocol.FSGitStatusResult, error)
+	Create(ctx context.Context, in protocol.FSCreateParams) (*protocol.FSCreateResult, error)
+	Rename(ctx context.Context, in protocol.FSRenameParams) (*protocol.FSRenameResult, error)
+	Copy(ctx context.Context, in protocol.FSCopyParams) (*protocol.FSCopyResult, error)
+	Trash(ctx context.Context, in protocol.FSTrashParams) (*protocol.FSTrashResult, error)
+	Restore(ctx context.Context, in protocol.FSRestoreParams) (*protocol.FSRestoreResult, error)
+	TrashList(ctx context.Context) (*protocol.FSTrashListResult, error)
+	TrashPurge(ctx context.Context, in protocol.FSTrashPurgeParams) (*protocol.FSTrashPurgeResult, error)
+	SweepTrash(ctx context.Context, retention time.Duration, maxBytes int64) error
 	Close() error
 }
 
@@ -156,7 +166,34 @@ func IsProtectedInternalRel(rel string) bool {
 	return false
 }
 
-// ShouldSkipListingEntry reports whether an immediate child entry named `name`
+// IsProtectedMutationRel reports whether rel targets a protected Sagittarius
+// internal directory or the workspace's .git repository metadata directory.
+func IsProtectedMutationRel(rel string) bool {
+	if IsProtectedInternalRel(rel) {
+		return true
+	}
+	if rel == "" {
+		return true
+	}
+	first := rel
+	if idx := strings.IndexByte(rel, '/'); idx >= 0 {
+		first = rel[:idx]
+	}
+	return foldGuardSegment(first) == ".git"
+}
+
+// isCrossDeviceErr reports whether err indicates an EXDEV cross-filesystem rename failure.
+func isCrossDeviceErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, syscall.EXDEV) {
+		return true
+	}
+	lower := strings.ToLower(err.Error())
+	return strings.Contains(lower, "cross-device") || strings.Contains(lower, "exdev") || strings.Contains(lower, "different disk drive")
+}
+
 // inside `parentRel` should be omitted from directory listings and walks.
 func ShouldSkipListingEntry(parentRel, name string) bool {
 	folded := foldGuardSegment(name)

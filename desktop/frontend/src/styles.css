@@ -1289,7 +1289,7 @@ dialog.sag-dialog.sag-confirm-dialog {
 }
 .sag-row-menu {
   position: fixed;
-  min-width: 12rem;
+  min-width: 13.5rem;
   display: flex;
   flex-direction: column;
   padding: 0.3rem;
@@ -1297,22 +1297,44 @@ dialog.sag-dialog.sag-confirm-dialog {
   border: 1px solid var(--sag-purple-dim);
   border-radius: 0.6rem;
   box-shadow: 0 12px 32px rgba(0, 0, 0, 0.55);
-  z-index: var(--z-popup);
+  z-index: calc(var(--z-dialog) - 5);
 }
 .sag-row-menu-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1.25rem;
   background: transparent;
   border: 0;
   border-radius: 0.4rem;
-  padding: 0.38rem 0.6rem;
+  padding: 0.36rem 0.6rem;
   color: #e6edf3;
   font-size: 0.84rem;
   text-align: left;
   cursor: pointer;
 }
-.sag-row-menu-item:hover,
-.sag-row-menu-item:focus-visible {
+.sag-row-menu-item:hover:not(:disabled),
+.sag-row-menu-item:focus-visible:not(:disabled) {
   background: linear-gradient(90deg, rgba(155, 126, 222, 0.22), rgba(155, 126, 222, 0.06));
   outline: none;
+}
+.sag-row-menu-item.is-disabled,
+.sag-row-menu-item:disabled {
+  opacity: 0.42;
+  cursor: default;
+}
+.sag-row-menu-label {
+  white-space: nowrap;
+}
+.sag-row-menu-shortcut {
+  font-size: 0.74rem;
+  color: var(--bs-secondary-color);
+  white-space: nowrap;
+}
+.sag-row-menu-sep {
+  height: 1px;
+  margin: 0.25rem 0.35rem;
+  background-color: var(--sag-border);
 }
 .sag-row-menu-danger {
   color: var(--sag-red);
@@ -2143,6 +2165,149 @@ dialog.sag-dialog.sag-confirm-dialog {
   padding: 0 0.35rem;
   line-height: 1.3;
   cursor: pointer;
+}
+
+.sag-tree-inline-row {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 0.3rem;
+  min-height: 24px;
+  padding-top: 1px;
+  padding-bottom: 1px;
+  padding-right: 0.4rem;
+  background-color: var(--sag-bg-elevated);
+}
+
+.sag-tree-inline-input {
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 20px;
+  padding: 0 0.35rem;
+  font-size: 0.8rem;
+  color: var(--bs-body-color);
+  background-color: var(--sag-bg-main);
+  border: 1px solid var(--sag-accent);
+  border-radius: 3px;
+  outline: none;
+}
+
+.sag-tree-inline-input.is-invalid {
+  border-color: var(--sag-git-conflict);
+}
+
+.sag-tree-inline-error {
+  position: absolute;
+  left: 1.25rem;
+  right: 0.4rem;
+  top: 100%;
+  z-index: calc(var(--z-popup) + 5);
+  background-color: #3b1219;
+  border: 1px solid var(--sag-git-conflict);
+  color: #ffc9c9;
+  font-size: 0.72rem;
+  padding: 0.15rem 0.4rem;
+  border-radius: 0 0 4px 4px;
+  white-space: normal;
+}
+
+.sag-tree-inline-error:empty {
+  display: none;
+}
+
+/* Undo toast stack & Recently Deleted modal */
+.sag-undo-toast-stack {
+  position: fixed;
+  right: 3.5rem;
+  bottom: 1.1rem;
+  z-index: calc(var(--z-dialog) - 8);
+  display: flex;
+  flex-direction: column;
+  gap: 0.4rem;
+  max-width: 24rem;
+  pointer-events: none;
+}
+
+.sag-undo-toast {
+  pointer-events: auto;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.65rem;
+  padding: 0.45rem 0.7rem;
+  border-radius: 8px;
+  background-color: var(--sag-bg-elevated);
+  border: 1px solid var(--sag-border);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+  font-size: 0.81rem;
+  color: var(--bs-body-color);
+}
+
+.sag-undo-toast-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sag-undo-toast-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.25rem;
+  flex-shrink: 0;
+}
+
+.sag-undo-toast-btn {
+  padding: 0 0.3rem;
+  font-weight: 600;
+  color: var(--sag-accent);
+  text-decoration: none;
+}
+
+.sag-undo-toast-btn:hover,
+.sag-undo-toast-btn:focus-visible {
+  text-decoration: underline;
+}
+
+.sag-undo-toast-close {
+  background: transparent;
+  border: 0;
+  color: var(--bs-secondary-color);
+  cursor: pointer;
+  padding: 0 0.25rem;
+  font-size: 0.95rem;
+  line-height: 1;
+}
+
+dialog.sag-dialog.sag-trash-dialog {
+  width: min(38rem, 94vw);
+}
+
+.sag-trash-list {
+  position: relative;
+  max-height: 22rem;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+  border: 1px solid var(--sag-border);
+  border-radius: 8px;
+  padding: 0.45rem;
+  background-color: var(--sag-bg-main);
+}
+
+.sag-trash-row {
+  display: flex;
+  align-items: center;
+  gap: 0.55rem;
+  padding: 0.35rem 0.5rem;
+  border-radius: 6px;
+  background-color: var(--sag-bg-surface);
+}
+
+.sag-trash-sub {
+  font-size: 0.74rem;
 }
 
 /* CodeMirror editor host, banners, and image preview (editor.ts) */

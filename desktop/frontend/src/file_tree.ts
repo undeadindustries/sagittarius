@@ -1,5 +1,6 @@
 import { clearNode, el, formatError } from "./dom.ts";
 import { renderEntryIcon, renderPanelIcon } from "./file_icons.ts";
+import { joinRelPath, parentDirRel, splitBaseAndExt, validateEntryName } from "./file_naming.ts";
 import type { WorkspaceFSClient } from "./fs_client.ts";
 import {
   TREE_ROW_HEIGHT_PX,
@@ -22,6 +23,7 @@ export interface FileTreeCallbacks {
   onRequestRename?(relPath: string): void;
   onRequestDelete?(selectedRoots: string[]): void;
   onInternalDrop?(sourcePaths: string[], destDirRel: string, copy: boolean): void;
+  onClipboardAction?(action: "cut" | "copy" | "paste", targetDirRel: string, selectedRoots: string[]): void;
 }
 
 /**
@@ -46,7 +48,14 @@ export class FileTree {
 
   private workspaceLabel = "Workspace";
   private workspaceFullTitle = "";
-  private inlineEditor: { parentRel: string; renameTarget: string | null; inputEl: HTMLInputElement } | null = null;
+  private inlineEditor: {
+    mode: "create" | "rename";
+    parentRel: string;
+    renameTarget: string | null;
+    rowEl: HTMLElement;
+    inputEl: HTMLInputElement;
+    cancelFn: () => void;
+  } | null = null;
 
   private typeaheadBuf = "";
   private typeaheadTimer: ReturnType<typeof setTimeout> | null = null;
@@ -249,6 +258,274 @@ export class FileTree {
     if (!row) return "";
     if (row.isExpandable) return row.path;
     return row.parentPath;
+  }
+
+  public hasActiveInlineEdit(): boolean {
+    return this.inlineEditor !== null;
+  }
+
+  public cancelInlineEdit(): boolean {
+    if (!this.inlineEditor) return false;
+    const fn = this.inlineEditor.cancelFn;
+    fn();
+    return true;
+  }
+
+  /**
+   * Opens an inline input row inside `parentDirRel` to create a new file or
+   * folder (supporting nested paths like `sub/file.ts`), validating live.
+   */
+  public async beginInlineCreate(
+    parentDirRelInput: string,
+    kind: "file" | "dir",
+    isWindowsHost: boolean,
+    onCommit: (createdRelPath: string) => Promise<boolean>,
+  ): Promise<void> {
+    this.cancelInlineEdit();
+    const cleanParent = parentDirRelInput.replace(/^\/+|\/+$/g, "");
+    if (cleanParent) {
+      await this.revealPath(cleanParent);
+      this.model.setExpanded(cleanParent, true);
+      if (!this.model.hasLoadedDir(cleanParent)) {
+        await this.loadDirectory(cleanParent, true);
+      }
+      this.cb.onExpandedChange?.(this.model.getExpandedPaths());
+    }
+    this.renderNow();
+
+    const depth = cleanParent ? cleanParent.split("/").length + 1 : 1;
+    const siblings = this.model.getSiblingNames(cleanParent);
+    const input = el("input", {
+      className: "sag-tree-inline-input",
+      attrs: {
+        type: "text",
+        placeholder: kind === "dir" ? "folder-name" : "filename.ext",
+        "aria-label": kind === "dir" ? "New folder name" : "New file name",
+        spellcheck: "false",
+        autocomplete: "off",
+      },
+    });
+    const errTip = el("span", { className: "sag-tree-inline-error" });
+    const inlineRow = el(
+      "div",
+      { className: "sag-tree-inline-row" },
+      [
+        renderEntryIcon("", kind === "dir" ? "dir" : "file"),
+        input,
+        errTip,
+      ],
+    );
+    inlineRow.style.paddingLeft = `${(depth - 1) * 12 + 20}px`;
+
+    // Insert right after parent folder row (or at top of root).
+    const parentNode = cleanParent ? this.rowDomCache.get(`row:${cleanParent}`) : null;
+    if (parentNode && parentNode.parentNode === this.rowsHostEl) {
+      parentNode.after(inlineRow);
+    } else {
+      this.rowsHostEl.prepend(inlineRow);
+    }
+
+    let settled = false;
+    const cleanup = () => {
+      if (settled) return;
+      settled = true;
+      inlineRow.remove();
+      this.inlineEditor = null;
+      this.focus();
+    };
+
+    const tryCommit = async () => {
+      if (settled) return;
+      const val = input.value.trim();
+      if (!val) {
+        cleanup();
+        return;
+      }
+      const vErr = validateEntryName(val, {
+        allowSlashes: true,
+        isWindowsHost,
+        existingSiblings: siblings,
+      });
+      if (vErr) {
+        errTip.textContent = vErr;
+        input.classList.add("is-invalid");
+        return;
+      }
+      settled = true;
+      input.disabled = true;
+      const fullRel = joinRelPath(cleanParent, val);
+      const ok = await onCommit(fullRel);
+      inlineRow.remove();
+      this.inlineEditor = null;
+      if (!ok) {
+        this.focus();
+      }
+    };
+
+    input.addEventListener("input", () => {
+      const val = input.value.trim();
+      if (!val) {
+        errTip.textContent = "";
+        input.classList.remove("is-invalid");
+        return;
+      }
+      const vErr = validateEntryName(val, {
+        allowSlashes: true,
+        isWindowsHost,
+        existingSiblings: siblings,
+      });
+      errTip.textContent = vErr ?? "";
+      input.classList.toggle("is-invalid", Boolean(vErr));
+    });
+
+    input.addEventListener("keydown", (ev) => {
+      ev.stopPropagation();
+      if (ev.key === "Enter") {
+        ev.preventDefault();
+        void tryCommit();
+      } else if (ev.key === "Escape") {
+        ev.preventDefault();
+        cleanup();
+      }
+    });
+    input.addEventListener("blur", () => {
+      void tryCommit();
+    });
+
+    this.inlineEditor = {
+      mode: "create",
+      parentRel: cleanParent,
+      renameTarget: null,
+      rowEl: inlineRow,
+      inputEl: input,
+      cancelFn: cleanup,
+    };
+    input.focus();
+  }
+
+  /**
+   * Opens an inline rename editor on `relPath`, pre-selecting the base name
+   * without the file extension.
+   */
+  public async beginInlineRename(
+    relPath: string,
+    isWindowsHost: boolean,
+    onCommit: (newRelPath: string) => Promise<boolean>,
+  ): Promise<void> {
+    this.cancelInlineEdit();
+    const clean = relPath.replace(/^\/+|\/+$/g, "");
+    if (!clean) return;
+    await this.revealPath(clean);
+
+    const parent = parentDirRel(clean);
+    const currentName = clean.includes("/") ? clean.slice(clean.lastIndexOf("/") + 1) : clean;
+    const siblings = this.model.getSiblingNames(parent);
+    const targetNode = this.rowDomCache.get(`row:${clean}`);
+    if (!targetNode) return;
+
+    const depth = clean.split("/").length;
+    const entryKind = this.model.getEntryKind(clean) ?? "file";
+    const input = el("input", {
+      className: "sag-tree-inline-input",
+      attrs: {
+        type: "text",
+        value: currentName,
+        "aria-label": `Rename ${currentName}`,
+        spellcheck: "false",
+        autocomplete: "off",
+      },
+    });
+    input.value = currentName;
+    const errTip = el("span", { className: "sag-tree-inline-error" });
+    const inlineRow = el(
+      "div",
+      { className: "sag-tree-inline-row" },
+      [renderEntryIcon(currentName, entryKind), input, errTip],
+    );
+    inlineRow.style.paddingLeft = `${(depth - 1) * 12 + 20}px`;
+
+    targetNode.hidden = true;
+    targetNode.after(inlineRow);
+
+    let settled = false;
+    const cleanup = () => {
+      if (settled) return;
+      settled = true;
+      inlineRow.remove();
+      targetNode.hidden = false;
+      this.inlineEditor = null;
+      this.focus();
+    };
+
+    const tryCommit = async () => {
+      if (settled) return;
+      const val = input.value.trim();
+      if (!val || val === currentName) {
+        cleanup();
+        return;
+      }
+      const vErr = validateEntryName(val, {
+        allowSlashes: false,
+        isWindowsHost,
+        existingSiblings: siblings,
+        currentName,
+      });
+      if (vErr) {
+        errTip.textContent = vErr;
+        input.classList.add("is-invalid");
+        return;
+      }
+      settled = true;
+      input.disabled = true;
+      const nextRel = joinRelPath(parent, val);
+      const ok = await onCommit(nextRel);
+      inlineRow.remove();
+      targetNode.hidden = false;
+      this.inlineEditor = null;
+      if (ok) {
+        this.focus();
+      } else {
+        this.focus();
+      }
+    };
+
+    input.addEventListener("input", () => {
+      const val = input.value.trim();
+      const vErr = validateEntryName(val, {
+        allowSlashes: false,
+        isWindowsHost,
+        existingSiblings: siblings,
+        currentName,
+      });
+      errTip.textContent = vErr ?? "";
+      input.classList.toggle("is-invalid", Boolean(vErr));
+    });
+
+    input.addEventListener("keydown", (ev) => {
+      ev.stopPropagation();
+      if (ev.key === "Enter") {
+        ev.preventDefault();
+        void tryCommit();
+      } else if (ev.key === "Escape") {
+        ev.preventDefault();
+        cleanup();
+      }
+    });
+    input.addEventListener("blur", () => {
+      void tryCommit();
+    });
+
+    this.inlineEditor = {
+      mode: "rename",
+      parentRel: parent,
+      renameTarget: clean,
+      rowEl: inlineRow,
+      inputEl: input,
+      cancelFn: cleanup,
+    };
+    input.focus();
+    const { stem } = entryKind === "dir" ? { stem: currentName } : splitBaseAndExt(currentName);
+    input.setSelectionRange(0, stem.length);
   }
 
   private async toggleDirectory(row: VisibleTreeRow): Promise<void> {
@@ -707,6 +984,21 @@ export class FileTree {
           this.cb.onRequestDelete?.(roots);
         }
         return;
+      }
+
+      const primaryMod = this.cb.isMac ? ev.metaKey && !ev.ctrlKey : ev.ctrlKey && !ev.metaKey;
+      if (primaryMod && !ev.altKey && !ev.shiftKey) {
+        const k = ev.key.toLowerCase();
+        if (k === "x" || k === "c" || k === "v") {
+          ev.preventDefault();
+          const act = k === "x" ? "cut" : k === "c" ? "copy" : "paste";
+          this.cb.onClipboardAction?.(
+            act,
+            this.activeTargetFolder(),
+            this.model.getNormalizedSelectedRoots(),
+          );
+          return;
+        }
       }
 
       // Printable type-ahead search.

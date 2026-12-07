@@ -59,3 +59,66 @@ func (s *Service) FsGitStatus(ctx context.Context, in protocol.FSGitStatusParams
 	}
 	return cli.FSGitStatus(ctx, in)
 }
+
+// FsCreate creates an empty file or folder inside the workspace via the daemon.
+func (s *Service) FsCreate(ctx context.Context, in protocol.FSCreateParams) (*protocol.FSCreateResult, error) {
+	cli, _, err := s.ensureClient(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return cli.FSCreate(ctx, in)
+}
+
+// FsRename renames or moves an entry inside the workspace via the daemon.
+func (s *Service) FsRename(ctx context.Context, in protocol.FSRenameParams) (*protocol.FSRenameResult, error) {
+	cli, _, err := s.ensureClient(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return cli.FSRename(ctx, in)
+}
+
+// FsCopy recursively duplicates an entry inside the workspace via the daemon.
+func (s *Service) FsCopy(ctx context.Context, in protocol.FSCopyParams) (*protocol.FSCopyResult, error) {
+	cli, _, err := s.ensureClient(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return cli.FSCopy(ctx, in)
+}
+
+// FsTrash moves workspace entries into the project-scoped trash via the daemon.
+func (s *Service) FsTrash(ctx context.Context, in protocol.FSTrashParams) (*protocol.FSTrashResult, error) {
+	cli, _, err := s.ensureClient(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return cli.FSTrash(ctx, in)
+}
+
+// FsRestore restores trashed entries back to their original paths via the daemon.
+func (s *Service) FsRestore(ctx context.Context, in protocol.FSRestoreParams) (*protocol.FSRestoreResult, error) {
+	cli, _, err := s.ensureClient(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return cli.FSRestore(ctx, in)
+}
+
+// FsTrashList lists recoverable items in the project trash via the daemon.
+func (s *Service) FsTrashList(ctx context.Context, in protocol.FSTrashListParams) (*protocol.FSTrashListResult, error) {
+	cli, _, err := s.ensureClient(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return cli.FSTrashList(ctx, in)
+}
+
+// FsTrashPurge permanently deletes specific items from the project trash.
+func (s *Service) FsTrashPurge(ctx context.Context, in protocol.FSTrashPurgeParams) (*protocol.FSTrashPurgeResult, error) {
+	cli, _, err := s.ensureClient(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return cli.FSTrashPurge(ctx, in)
+}

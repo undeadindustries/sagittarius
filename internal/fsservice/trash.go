@@ -1,0 +1,922 @@
+package fsservice
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"os"
+	"path"
+	"path/filepath"
+	"runtime"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/undeadindustries/sagittarius/internal/tools"
+	"github.com/undeadindustries/sagittarius/pkg/protocol"
+	"github.com/undeadindustries/sagittarius/pkg/protocol/jsonrpc"
+)
+
+const (
+	trashRelDir        = ".sagittarius/trash"
+	trashPayloadName   = "payload"
+	trashManifestName  = "manifest.json"
+	trashGitignoreBody = "*\n"
+	orphanGracePeriod  = 5 * time.Minute
+	staleTempMaxAge    = time.Hour
+	maxMeasureEntries  = 50000
+)
+
+type trashManifest struct {
+	Version   int    `json:"version"`
+	TrashID   string `json:"trashId"`
+	OrigPath  string `json:"origPath"`
+	Kind      string `json:"kind"`
+	Bytes     int64  `json:"bytes"`
+	DeletedAt string `json:"deletedAt"`
+}
+
+func newTrashID() (string, error) {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", fmt.Errorf("generate trash id: %w", err)
+	}
+	return "t-" + hex.EncodeToString(b[:]), nil
+}
+
+// IsValidTrashID validates that id matches the daemon-minted `t-<32 lowercase hex>` format.
+func IsValidTrashID(id string) bool {
+	if len(id) != 34 || !strings.HasPrefix(id, "t-") {
+		return false
+	}
+	for i := 2; i < len(id); i++ {
+		c := id[i]
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return false
+		}
+	}
+	return true
+}
+
+func collapseRedundantRoots(rels []string) []string {
+	deduped := make([]string, 0, len(rels))
+	seen := make(map[string]bool, len(rels))
+	for _, r := range rels {
+		if !seen[r] {
+			seen[r] = true
+			deduped = append(deduped, r)
+		}
+	}
+	slices.Sort(deduped)
+	out := make([]string, 0, len(deduped))
+	for _, r := range deduped {
+		covered := false
+		for _, anc := range out {
+			if r == anc || strings.HasPrefix(r, anc+"/") {
+				covered = true
+				break
+			}
+		}
+		if !covered {
+			out = append(out, r)
+		}
+	}
+	return out
+}
+
+// ── LocalBackend Trash ───────────────────────────────────────────────────────
+
+func (b *LocalBackend) ensureLocalTrashDir() error {
+	osTrash := toOSRel(trashRelDir)
+	if err := b.osRoot.MkdirAll(osTrash, 0o700); err != nil {
+		return mapFSError("init trash", trashRelDir, err)
+	}
+	gi := toOSRel(trashRelDir + "/.gitignore")
+	if _, err := b.osRoot.Lstat(gi); errors.Is(err, fs.ErrNotExist) {
+		_ = b.osRoot.WriteFile(gi, []byte(trashGitignoreBody), 0o644)
+	}
+	return nil
+}
+
+// Trash moves each path in in.Paths into <root>/.sagittarius/trash/<id>/payload
+// (or permanently removes it when in.Permanent is true).
+func (b *LocalBackend) Trash(ctx context.Context, in protocol.FSTrashParams) (*protocol.FSTrashResult, error) {
+	if len(in.Paths) == 0 {
+		return nil, rpcErr(jsonrpc.ErrInvalidParams, "paths must not be empty")
+	}
+	cleaned := make([]string, 0, len(in.Paths))
+	for _, raw := range in.Paths {
+		rel, err := cleanMutableRel(raw, runtime.GOOS == "windows", b.absRoot)
+		if err != nil {
+			return nil, err
+		}
+		cleaned = append(cleaned, rel)
+	}
+	roots := collapseRedundantRoots(cleaned)
+
+	if !in.Permanent {
+		if err := b.ensureLocalTrashDir(); err != nil {
+			return nil, err
+		}
+	}
+
+	items := make([]protocol.FSTrashedItem, 0, len(roots))
+	for _, rel := range roots {
+		if err := ctx.Err(); err != nil {
+			return nil, mapFSError("trash", rel, err)
+		}
+		srcOS := toOSRel(rel)
+		lfi, err := b.osRoot.Lstat(srcOS)
+		if err != nil {
+			return nil, mapFSError("trash", rel, err)
+		}
+		kind := classifyDirEntryKind(lfi.Mode().Type())
+		sizeBytes := b.measureLocalSizeBounded(srcOS, lfi)
+
+		if in.Permanent {
+			if rErr := b.osRoot.RemoveAll(srcOS); rErr != nil {
+				return nil, mapFSError("delete", rel, rErr)
+			}
+			items = append(items, protocol.FSTrashedItem{
+				Path:  rel,
+				Kind:  kind,
+				Bytes: sizeBytes,
+			})
+			continue
+		}
+
+		tid, err := newTrashID()
+		if err != nil {
+			return nil, rpcErr(jsonrpc.ErrInternal, err.Error())
+		}
+		bucketRel := trashRelDir + "/" + tid
+		bucketOS := toOSRel(bucketRel)
+		if mErr := b.osRoot.MkdirAll(bucketOS, 0o700); mErr != nil {
+			return nil, mapFSError("trash", rel, mErr)
+		}
+
+		payloadOS := toOSRel(bucketRel + "/" + trashPayloadName)
+		if rErr := b.osRoot.Rename(srcOS, payloadOS); rErr != nil {
+			_ = b.osRoot.RemoveAll(bucketOS)
+			if isCrossDeviceErr(rErr) {
+				return nil, rpcErr(protocol.ErrCodeFSTrashUnavailable, fmt.Sprintf("trash %s: item sits on a separate filesystem; confirm permanent delete", rel))
+			}
+			return nil, mapFSError("trash", rel, rErr)
+		}
+
+		manifest := trashManifest{
+			Version:   1,
+			TrashID:   tid,
+			OrigPath:  rel,
+			Kind:      kind,
+			Bytes:     sizeBytes,
+			DeletedAt: time.Now().UTC().Format(time.RFC3339Nano),
+		}
+		rawManifest, _ := json.Marshal(manifest)
+		manifestOS := toOSRel(bucketRel + "/" + trashManifestName)
+		if wErr := b.osRoot.WriteFile(manifestOS, rawManifest, 0o600); wErr != nil {
+			// Roll back rename so an item never sits in trash without a manifest.
+			_ = b.osRoot.Rename(payloadOS, srcOS)
+			_ = b.osRoot.RemoveAll(bucketOS)
+			return nil, mapFSError("trash", rel, wErr)
+		}
+
+		items = append(items, protocol.FSTrashedItem{
+			TrashID: tid,
+			Path:    rel,
+			Kind:    kind,
+			Bytes:   sizeBytes,
+		})
+	}
+	return &protocol.FSTrashResult{Items: items}, nil
+}
+
+func (b *LocalBackend) measureLocalSizeBounded(osRel string, lfi fs.FileInfo) int64 {
+	if lfi.Mode()&fs.ModeSymlink != 0 {
+		return 0
+	}
+	if !lfi.IsDir() {
+		return lfi.Size()
+	}
+	var total int64
+	var seen int
+	_ = fs.WalkDir(b.osRoot.FS(), filepath.ToSlash(osRel), func(_ string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return nil
+		}
+		seen++
+		if seen > maxMeasureEntries {
+			return fs.SkipAll
+		}
+		if !d.IsDir() && d.Type()&fs.ModeSymlink == 0 {
+			if info, iErr := d.Info(); iErr == nil {
+				total += info.Size()
+			}
+		}
+		return nil
+	})
+	return total
+}
+
+// Restore moves trashed items back to their recorded workspace paths.
+func (b *LocalBackend) Restore(ctx context.Context, in protocol.FSRestoreParams) (*protocol.FSRestoreResult, error) {
+	if len(in.TrashIDs) == 0 {
+		return nil, rpcErr(jsonrpc.ErrInvalidParams, "trashIds must not be empty")
+	}
+	out := &protocol.FSRestoreResult{
+		Restored: []protocol.FSRestoredItem{},
+	}
+	for _, tid := range in.TrashIDs {
+		if err := ctx.Err(); err != nil {
+			return nil, mapFSError("restore", tid, err)
+		}
+		if !IsValidTrashID(tid) {
+			return nil, rpcErr(jsonrpc.ErrInvalidParams, fmt.Sprintf("invalid trashId %q", tid))
+		}
+		bucketRel := trashRelDir + "/" + tid
+		manifestBytes, err := b.osRoot.ReadFile(toOSRel(bucketRel + "/" + trashManifestName))
+		if err != nil {
+			return nil, mapFSError("restore", tid, err)
+		}
+		var m trashManifest
+		if uErr := json.Unmarshal(manifestBytes, &m); uErr != nil {
+			return nil, rpcErr(jsonrpc.ErrInternal, fmt.Sprintf("corrupt trash manifest %s: %v", tid, uErr))
+		}
+		origRel, err := cleanMutableRel(m.OrigPath, runtime.GOOS == "windows", b.absRoot)
+		if err != nil {
+			return nil, err
+		}
+		origOS := toOSRel(origRel)
+		payloadOS := toOSRel(bucketRel + "/" + trashPayloadName)
+		if _, pErr := b.osRoot.Lstat(payloadOS); pErr != nil {
+			return nil, mapFSError("restore", tid, pErr)
+		}
+
+		if _, lErr := b.osRoot.Lstat(origOS); lErr == nil {
+			if !in.Overwrite {
+				out.Conflicts = append(out.Conflicts, origRel)
+				continue
+			}
+			if rErr := b.osRoot.RemoveAll(origOS); rErr != nil {
+				return nil, mapFSError("restore", origRel, rErr)
+			}
+		}
+
+		if parent := path.Dir(origRel); parent != "." && parent != "" {
+			if mErr := b.osRoot.MkdirAll(toOSRel(parent), 0o755); mErr != nil {
+				return nil, mapFSError("restore", origRel, mErr)
+			}
+		}
+		if rErr := b.osRoot.Rename(payloadOS, origOS); rErr != nil {
+			return nil, mapFSError("restore", origRel, rErr)
+		}
+		_ = b.osRoot.RemoveAll(toOSRel(bucketRel))
+		out.Restored = append(out.Restored, protocol.FSRestoredItem{
+			TrashID: tid,
+			Path:    origRel,
+		})
+	}
+	return out, nil
+}
+
+// TrashList lists recoverable items in <root>/.sagittarius/trash newest-first.
+func (b *LocalBackend) TrashList(ctx context.Context) (*protocol.FSTrashListResult, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, mapFSError("trashList", "", err)
+	}
+	f, err := b.osRoot.Open(toOSRel(trashRelDir))
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return &protocol.FSTrashListResult{Items: []protocol.FSTrashEntry{}}, nil
+		}
+		return nil, mapFSError("trashList", trashRelDir, err)
+	}
+	entries, err := f.ReadDir(-1)
+	_ = f.Close()
+	if err != nil {
+		return nil, mapFSError("trashList", trashRelDir, err)
+	}
+
+	items := make([]protocol.FSTrashEntry, 0, len(entries))
+	for _, de := range entries {
+		if !de.IsDir() || !IsValidTrashID(de.Name()) {
+			continue
+		}
+		tid := de.Name()
+		bucketRel := trashRelDir + "/" + tid
+		if _, pErr := b.osRoot.Lstat(toOSRel(bucketRel + "/" + trashPayloadName)); pErr != nil {
+			continue
+		}
+		raw, rErr := b.osRoot.ReadFile(toOSRel(bucketRel + "/" + trashManifestName))
+		if rErr != nil {
+			continue
+		}
+		var m trashManifest
+		if json.Unmarshal(raw, &m) != nil || m.OrigPath == "" {
+			continue
+		}
+		items = append(items, protocol.FSTrashEntry{
+			TrashID:   tid,
+			Path:      m.OrigPath,
+			Kind:      m.Kind,
+			DeletedAt: m.DeletedAt,
+			Bytes:     m.Bytes,
+		})
+	}
+	slices.SortFunc(items, func(a, b protocol.FSTrashEntry) int {
+		if a.DeletedAt != b.DeletedAt {
+			if a.DeletedAt > b.DeletedAt {
+				return -1
+			}
+			return 1
+		}
+		return strings.Compare(a.TrashID, b.TrashID)
+	})
+	return &protocol.FSTrashListResult{Items: items}, nil
+}
+
+// TrashPurge permanently removes specific trash entries from <root>/.sagittarius/trash.
+func (b *LocalBackend) TrashPurge(ctx context.Context, in protocol.FSTrashPurgeParams) (*protocol.FSTrashPurgeResult, error) {
+	if len(in.TrashIDs) == 0 {
+		return nil, rpcErr(jsonrpc.ErrInvalidParams, "trashIds must not be empty")
+	}
+	purged := 0
+	for _, tid := range in.TrashIDs {
+		if err := ctx.Err(); err != nil {
+			return nil, mapFSError("trashPurge", tid, err)
+		}
+		if !IsValidTrashID(tid) {
+			return nil, rpcErr(jsonrpc.ErrInvalidParams, fmt.Sprintf("invalid trashId %q", tid))
+		}
+		bucketOS := toOSRel(trashRelDir + "/" + tid)
+		if _, err := b.osRoot.Lstat(bucketOS); errors.Is(err, fs.ErrNotExist) {
+			continue
+		}
+		if err := b.osRoot.RemoveAll(bucketOS); err != nil {
+			return nil, mapFSError("trashPurge", tid, err)
+		}
+		purged++
+	}
+	return &protocol.FSTrashPurgeResult{Purged: purged}, nil
+}
+
+// SweepTrash enforces retention and total-byte caps on <root>/.sagittarius/trash,
+// hands expired local entries off to the OS trash, and cleans orphaned buckets
+// and stale `.sag-tmp-*` files.
+func (b *LocalBackend) SweepTrash(ctx context.Context, retention time.Duration, maxBytes int64) error {
+	now := time.Now().UTC()
+	b.sweepLocalStaleTemps(now)
+
+	f, err := b.osRoot.Open(toOSRel(trashRelDir))
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	entries, err := f.ReadDir(-1)
+	_ = f.Close()
+	if err != nil {
+		return err
+	}
+
+	type liveBucket struct {
+		tid       string
+		origBase  string
+		deletedAt time.Time
+		bytes     int64
+	}
+	var live []liveBucket
+	var totalBytes int64
+
+	for _, de := range entries {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		name := de.Name()
+		if name == ".gitignore" {
+			continue
+		}
+		bucketRel := trashRelDir + "/" + name
+		bucketOS := toOSRel(bucketRel)
+		if !de.IsDir() || !IsValidTrashID(name) {
+			if info, iErr := de.Info(); iErr == nil && now.Sub(info.ModTime()) > orphanGracePeriod {
+				_ = b.osRoot.RemoveAll(bucketOS)
+			}
+			continue
+		}
+
+		payloadOS := toOSRel(bucketRel + "/" + trashPayloadName)
+		manifestOS := toOSRel(bucketRel + "/" + trashManifestName)
+		_, pErr := b.osRoot.Lstat(payloadOS)
+		rawManifest, mErr := b.osRoot.ReadFile(manifestOS)
+		if pErr != nil || mErr != nil {
+			if info, iErr := de.Info(); iErr == nil && now.Sub(info.ModTime()) > orphanGracePeriod {
+				_ = b.osRoot.RemoveAll(bucketOS)
+			}
+			continue
+		}
+
+		var m trashManifest
+		if json.Unmarshal(rawManifest, &m) != nil {
+			_ = b.osRoot.RemoveAll(bucketOS)
+			continue
+		}
+		deletedTime, tErr := time.Parse(time.RFC3339Nano, m.DeletedAt)
+		if tErr != nil {
+			deletedTime = now
+		}
+
+		if retention > 0 && now.Sub(deletedTime) > retention {
+			b.evictLocalBucketToOSTrash(ctx, name, path.Base(m.OrigPath))
+			continue
+		}
+		live = append(live, liveBucket{
+			tid:       name,
+			origBase:  path.Base(m.OrigPath),
+			deletedAt: deletedTime,
+			bytes:     max(0, m.Bytes),
+		})
+		totalBytes += max(0, m.Bytes)
+	}
+
+	// Evict oldest buckets first until remaining bytes fit within maxBytes.
+	if maxBytes > 0 && totalBytes > maxBytes {
+		slices.SortFunc(live, func(a, b liveBucket) int {
+			return a.deletedAt.Compare(b.deletedAt)
+		})
+		for _, item := range live {
+			if totalBytes <= maxBytes {
+				break
+			}
+			b.evictLocalBucketToOSTrash(ctx, item.tid, item.origBase)
+			totalBytes -= item.bytes
+		}
+	}
+	return nil
+}
+
+func (b *LocalBackend) evictLocalBucketToOSTrash(ctx context.Context, tid, origBase string) {
+	bucketRel := trashRelDir + "/" + tid
+	bucketAbs := filepath.Join(b.absRoot, filepath.FromSlash(bucketRel))
+	payloadAbs := filepath.Join(bucketAbs, trashPayloadName)
+
+	targetAbs := payloadAbs
+	cleanBase := strings.TrimSpace(origBase)
+	if cleanBase != "" && cleanBase != "." && cleanBase != ".." && cleanBase != trashManifestName && !strings.ContainsAny(cleanBase, `/\`) {
+		namedAbs := filepath.Join(bucketAbs, cleanBase)
+		if os.Rename(payloadAbs, namedAbs) == nil {
+			targetAbs = namedAbs
+		}
+	}
+	// Hand payload to OS Trash (Finder / FreeDesktop / Recycle Bin) when available,
+	// then remove the empty metadata bucket.
+	_ = moveLocalPathToOSTrash(ctx, targetAbs)
+	_ = b.osRoot.RemoveAll(toOSRel(bucketRel))
+}
+
+func (b *LocalBackend) sweepLocalStaleTemps(now time.Time) {
+	cutoff := now.Add(-staleTempMaxAge)
+	_ = fs.WalkDir(b.osRoot.FS(), ".", func(p string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return nil
+		}
+		if d.IsDir() {
+			if p != "." && (d.Name() == ".git" || d.Name() == "node_modules" || d.Name() == "vendor") {
+				return fs.SkipDir
+			}
+			return nil
+		}
+		if !strings.HasPrefix(d.Name(), ".sag-tmp-") {
+			return nil
+		}
+		if info, err := b.osRoot.Lstat(toOSRel(p)); err == nil && info.Mode().IsRegular() && info.ModTime().Before(cutoff) {
+			_ = b.osRoot.Remove(toOSRel(p))
+		}
+		return nil
+	})
+}
+
+// ── HostBackend Trash ────────────────────────────────────────────────────────
+
+func (b *HostBackend) hostTrashDirAbs() string {
+	sagDir := joinHostPath(b.windows, b.ws.Root(), ".sagittarius")
+	return joinHostPath(b.windows, sagDir, "trash")
+}
+
+func (b *HostBackend) ensureHostTrashDir() (string, error) {
+	trashAbs := b.hostTrashDirAbs()
+	if err := b.host.MkdirAll(trashAbs, 0o700); err != nil {
+		return "", mapFSError("init trash", trashRelDir, err)
+	}
+	giAbs := joinHostPath(b.windows, trashAbs, ".gitignore")
+	if _, err := b.host.Lstat(giAbs); errors.Is(err, fs.ErrNotExist) {
+		_ = b.host.WriteFile(giAbs, []byte(trashGitignoreBody), 0o644)
+	}
+	return trashAbs, nil
+}
+
+// Trash moves each path in in.Paths into <root>/.sagittarius/trash/<id>/payload
+// on the remote/host workspace via a single atomic Host.Rename per root.
+func (b *HostBackend) Trash(ctx context.Context, in protocol.FSTrashParams) (*protocol.FSTrashResult, error) {
+	if len(in.Paths) == 0 {
+		return nil, rpcErr(jsonrpc.ErrInvalidParams, "paths must not be empty")
+	}
+	cleaned := make([]string, 0, len(in.Paths))
+	for _, raw := range in.Paths {
+		rel, err := cleanMutableRel(raw, b.windows, b.ws.Root())
+		if err != nil {
+			return nil, err
+		}
+		cleaned = append(cleaned, rel)
+	}
+	roots := collapseRedundantRoots(cleaned)
+
+	return runWithCtx(ctx, func() (*protocol.FSTrashResult, error) {
+		var trashAbs string
+		if !in.Permanent {
+			var err error
+			trashAbs, err = b.ensureHostTrashDir()
+			if err != nil {
+				return nil, err
+			}
+		}
+
+		items := make([]protocol.FSTrashedItem, 0, len(roots))
+		for _, rel := range roots {
+			if err := ctx.Err(); err != nil {
+				return nil, mapFSError("trash", rel, err)
+			}
+			srcAbs, err := b.resolveExistingLeafAbs(rel)
+			if err != nil {
+				return nil, err
+			}
+			lfi, err := b.host.Lstat(srcAbs)
+			if err != nil {
+				return nil, mapFSError("trash", rel, err)
+			}
+			kind := classifyDirEntryKind(lfi.Mode().Type())
+			sizeBytes := lfi.Size()
+			if lfi.IsDir() {
+				sizeBytes = 0
+			}
+
+			if in.Permanent {
+				if err := b.removeHostTree(ctx, srcAbs); err != nil {
+					return nil, mapFSError("delete", rel, err)
+				}
+				items = append(items, protocol.FSTrashedItem{
+					Path:  rel,
+					Kind:  kind,
+					Bytes: sizeBytes,
+				})
+				continue
+			}
+
+			tid, err := newTrashID()
+			if err != nil {
+				return nil, rpcErr(jsonrpc.ErrInternal, err.Error())
+			}
+			bucketAbs := joinHostPath(b.windows, trashAbs, tid)
+			if mErr := b.host.MkdirAll(bucketAbs, 0o700); mErr != nil {
+				return nil, mapFSError("trash", rel, mErr)
+			}
+			payloadAbs := joinHostPath(b.windows, bucketAbs, trashPayloadName)
+			if rErr := b.host.Rename(srcAbs, payloadAbs); rErr != nil {
+				_ = b.removeHostTree(ctx, bucketAbs)
+				if isCrossDeviceErr(rErr) {
+					return nil, rpcErr(protocol.ErrCodeFSTrashUnavailable, fmt.Sprintf("trash %s: item sits on a separate filesystem; confirm permanent delete", rel))
+				}
+				return nil, mapFSError("trash", rel, rErr)
+			}
+
+			manifest := trashManifest{
+				Version:   1,
+				TrashID:   tid,
+				OrigPath:  rel,
+				Kind:      kind,
+				Bytes:     sizeBytes,
+				DeletedAt: time.Now().UTC().Format(time.RFC3339Nano),
+			}
+			rawManifest, _ := json.Marshal(manifest)
+			manifestAbs := joinHostPath(b.windows, bucketAbs, trashManifestName)
+			if wErr := b.host.WriteFile(manifestAbs, rawManifest, 0o600); wErr != nil {
+				_ = b.host.Rename(payloadAbs, srcAbs)
+				_ = b.removeHostTree(ctx, bucketAbs)
+				return nil, mapFSError("trash", rel, wErr)
+			}
+
+			items = append(items, protocol.FSTrashedItem{
+				TrashID: tid,
+				Path:    rel,
+				Kind:    kind,
+				Bytes:   sizeBytes,
+			})
+		}
+		return &protocol.FSTrashResult{Items: items}, nil
+	})
+}
+
+// Restore restores trashed items on the target Host back to their recorded paths.
+func (b *HostBackend) Restore(ctx context.Context, in protocol.FSRestoreParams) (*protocol.FSRestoreResult, error) {
+	if len(in.TrashIDs) == 0 {
+		return nil, rpcErr(jsonrpc.ErrInvalidParams, "trashIds must not be empty")
+	}
+	for _, tid := range in.TrashIDs {
+		if !IsValidTrashID(tid) {
+			return nil, rpcErr(jsonrpc.ErrInvalidParams, fmt.Sprintf("invalid trashId %q", tid))
+		}
+	}
+
+	return runWithCtx(ctx, func() (*protocol.FSRestoreResult, error) {
+		trashAbs := b.hostTrashDirAbs()
+		out := &protocol.FSRestoreResult{
+			Restored: []protocol.FSRestoredItem{},
+		}
+		for _, tid := range in.TrashIDs {
+			if err := ctx.Err(); err != nil {
+				return nil, mapFSError("restore", tid, err)
+			}
+			bucketAbs := joinHostPath(b.windows, trashAbs, tid)
+			manifestAbs := joinHostPath(b.windows, bucketAbs, trashManifestName)
+			payloadAbs := joinHostPath(b.windows, bucketAbs, trashPayloadName)
+
+			rawManifest, err := b.host.ReadFile(manifestAbs)
+			if err != nil {
+				return nil, mapFSError("restore", tid, err)
+			}
+			var m trashManifest
+			if uErr := json.Unmarshal(rawManifest, &m); uErr != nil {
+				return nil, rpcErr(jsonrpc.ErrInternal, fmt.Sprintf("corrupt trash manifest %s: %v", tid, uErr))
+			}
+			origRel, err := cleanMutableRel(m.OrigPath, b.windows, b.ws.Root())
+			if err != nil {
+				return nil, err
+			}
+			if _, pErr := b.host.Lstat(payloadAbs); pErr != nil {
+				return nil, mapFSError("restore", tid, pErr)
+			}
+
+			origAbs, err := b.resolveNewTargetAbs(origRel)
+			if err != nil {
+				return nil, err
+			}
+			if _, lErr := b.host.Lstat(origAbs); lErr == nil {
+				if !in.Overwrite {
+					out.Conflicts = append(out.Conflicts, origRel)
+					continue
+				}
+				if rErr := b.removeHostTree(ctx, origAbs); rErr != nil {
+					return nil, mapFSError("restore", origRel, rErr)
+				}
+			}
+
+			if parent := path.Dir(origRel); parent != "." && parent != "" {
+				parentAbs, pErr := b.resolveNewTargetAbs(parent)
+				if pErr != nil {
+					return nil, pErr
+				}
+				if mErr := b.host.MkdirAll(parentAbs, 0o755); mErr != nil {
+					return nil, mapFSError("restore", origRel, mErr)
+				}
+			}
+			if rErr := b.host.Rename(payloadAbs, origAbs); rErr != nil {
+				return nil, mapFSError("restore", origRel, rErr)
+			}
+			_ = b.removeHostTree(ctx, bucketAbs)
+			out.Restored = append(out.Restored, protocol.FSRestoredItem{
+				TrashID: tid,
+				Path:    origRel,
+			})
+		}
+		return out, nil
+	})
+}
+
+// TrashList lists recoverable items in <root>/.sagittarius/trash on the target Host.
+func (b *HostBackend) TrashList(ctx context.Context) (*protocol.FSTrashListResult, error) {
+	return runWithCtx(ctx, func() (*protocol.FSTrashListResult, error) {
+		trashAbs := b.hostTrashDirAbs()
+		entries, err := b.host.ReadDir(trashAbs)
+		if err != nil {
+			if errors.Is(err, fs.ErrNotExist) {
+				return &protocol.FSTrashListResult{Items: []protocol.FSTrashEntry{}}, nil
+			}
+			return nil, mapFSError("trashList", trashRelDir, err)
+		}
+		items := make([]protocol.FSTrashEntry, 0, len(entries))
+		for _, de := range entries {
+			if !de.IsDir() || !IsValidTrashID(de.Name()) {
+				continue
+			}
+			tid := de.Name()
+			bucketAbs := joinHostPath(b.windows, trashAbs, tid)
+			if _, pErr := b.host.Lstat(joinHostPath(b.windows, bucketAbs, trashPayloadName)); pErr != nil {
+				continue
+			}
+			raw, rErr := b.host.ReadFile(joinHostPath(b.windows, bucketAbs, trashManifestName))
+			if rErr != nil {
+				continue
+			}
+			var m trashManifest
+			if json.Unmarshal(raw, &m) != nil || m.OrigPath == "" {
+				continue
+			}
+			items = append(items, protocol.FSTrashEntry{
+				TrashID:   tid,
+				Path:      m.OrigPath,
+				Kind:      m.Kind,
+				DeletedAt: m.DeletedAt,
+				Bytes:     m.Bytes,
+			})
+		}
+		slices.SortFunc(items, func(a, b protocol.FSTrashEntry) int {
+			if a.DeletedAt != b.DeletedAt {
+				if a.DeletedAt > b.DeletedAt {
+					return -1
+				}
+				return 1
+			}
+			return strings.Compare(a.TrashID, b.TrashID)
+		})
+		return &protocol.FSTrashListResult{Items: items}, nil
+	})
+}
+
+// TrashPurge permanently removes specific trash entries on the target Host.
+func (b *HostBackend) TrashPurge(ctx context.Context, in protocol.FSTrashPurgeParams) (*protocol.FSTrashPurgeResult, error) {
+	if len(in.TrashIDs) == 0 {
+		return nil, rpcErr(jsonrpc.ErrInvalidParams, "trashIds must not be empty")
+	}
+	for _, tid := range in.TrashIDs {
+		if !IsValidTrashID(tid) {
+			return nil, rpcErr(jsonrpc.ErrInvalidParams, fmt.Sprintf("invalid trashId %q", tid))
+		}
+	}
+	return runWithCtx(ctx, func() (*protocol.FSTrashPurgeResult, error) {
+		trashAbs := b.hostTrashDirAbs()
+		purged := 0
+		for _, tid := range in.TrashIDs {
+			if err := ctx.Err(); err != nil {
+				return nil, mapFSError("trashPurge", tid, err)
+			}
+			bucketAbs := joinHostPath(b.windows, trashAbs, tid)
+			if _, lErr := b.host.Lstat(bucketAbs); errors.Is(lErr, fs.ErrNotExist) {
+				continue
+			}
+			if err := b.removeHostTree(ctx, bucketAbs); err != nil {
+				return nil, mapFSError("trashPurge", tid, err)
+			}
+			purged++
+		}
+		return &protocol.FSTrashPurgeResult{Purged: purged}, nil
+	})
+}
+
+// SweepTrash purges expired, over-budget, and orphaned trash buckets on the
+// remote/host workspace.
+func (b *HostBackend) SweepTrash(ctx context.Context, retention time.Duration, maxBytes int64) error {
+	_, err := runWithCtx(ctx, func() (struct{}, error) {
+		trashAbs := b.hostTrashDirAbs()
+		entries, err := b.host.ReadDir(trashAbs)
+		if err != nil {
+			if errors.Is(err, fs.ErrNotExist) {
+				return struct{}{}, nil
+			}
+			return struct{}{}, err
+		}
+
+		now := time.Now().UTC()
+		type liveBucket struct {
+			tid       string
+			deletedAt time.Time
+			bytes     int64
+		}
+		var live []liveBucket
+		var totalBytes int64
+
+		for _, de := range entries {
+			if err := ctx.Err(); err != nil {
+				return struct{}{}, err
+			}
+			name := de.Name()
+			if name == ".gitignore" {
+				continue
+			}
+			bucketAbs := joinHostPath(b.windows, trashAbs, name)
+			if !de.IsDir() || !IsValidTrashID(name) {
+				if info, iErr := de.Info(); iErr == nil && now.Sub(info.ModTime()) > orphanGracePeriod {
+					_ = b.removeHostTree(ctx, bucketAbs)
+				}
+				continue
+			}
+			_, pErr := b.host.Lstat(joinHostPath(b.windows, bucketAbs, trashPayloadName))
+			rawManifest, mErr := b.host.ReadFile(joinHostPath(b.windows, bucketAbs, trashManifestName))
+			if pErr != nil || mErr != nil {
+				if info, iErr := de.Info(); iErr == nil && now.Sub(info.ModTime()) > orphanGracePeriod {
+					_ = b.removeHostTree(ctx, bucketAbs)
+				}
+				continue
+			}
+			var m trashManifest
+			if json.Unmarshal(rawManifest, &m) != nil {
+				_ = b.removeHostTree(ctx, bucketAbs)
+				continue
+			}
+			deletedTime, tErr := time.Parse(time.RFC3339Nano, m.DeletedAt)
+			if tErr != nil {
+				deletedTime = now
+			}
+			if retention > 0 && now.Sub(deletedTime) > retention {
+				_ = b.removeHostTree(ctx, bucketAbs)
+				continue
+			}
+			live = append(live, liveBucket{
+				tid:       name,
+				deletedAt: deletedTime,
+				bytes:     max(0, m.Bytes),
+			})
+			totalBytes += max(0, m.Bytes)
+		}
+
+		if maxBytes > 0 && totalBytes > maxBytes {
+			slices.SortFunc(live, func(a, b liveBucket) int {
+				return a.deletedAt.Compare(b.deletedAt)
+			})
+			for _, item := range live {
+				if totalBytes <= maxBytes {
+					break
+				}
+				_ = b.removeHostTree(ctx, joinHostPath(b.windows, trashAbs, item.tid))
+				totalBytes -= item.bytes
+			}
+		}
+		return struct{}{}, nil
+	})
+	return err
+}
+
+func (b *HostBackend) removeHostTree(ctx context.Context, targetAbs string) error {
+	lfi, err := b.host.Lstat(targetAbs)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	if !lfi.IsDir() || lfi.Mode()&fs.ModeSymlink != 0 {
+		return b.host.Remove(targetAbs)
+	}
+	// Fast path on POSIX hosts for large directory trees (such as node_modules):
+	// `rm -rf -- <targetAbs>` when `rm` is present, falling back to a post-order
+	// Host.ReadDir + Host.Remove walk on Windows or fake test Hosts.
+	if !b.windows {
+		if env, eErr := b.host.Env(ctx); eErr == nil {
+			if rmPath, lErr := b.host.LookPath(env, "rm"); lErr == nil && rmPath != "" {
+				proc, cErr := b.host.Command(ctx, tools.ProcessSpec{
+					Path:   rmPath,
+					Args:   []string{"-rf", "--", targetAbs},
+					Dir:    b.ws.Root(),
+					Env:    env,
+					Stdout: io.Discard,
+					Stderr: io.Discard,
+				})
+				if cErr == nil && proc.Wait() == nil && proc.ExitCode() == 0 {
+					return nil
+				}
+			}
+		}
+	}
+	return b.removeHostDirWalk(ctx, targetAbs)
+}
+
+func (b *HostBackend) removeHostDirWalk(ctx context.Context, dirAbs string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	entries, err := b.host.ReadDir(dirAbs)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	for _, de := range entries {
+		childAbs := joinHostPath(b.windows, dirAbs, de.Name())
+		if de.IsDir() && de.Type()&fs.ModeSymlink == 0 {
+			if err := b.removeHostDirWalk(ctx, childAbs); err != nil {
+				return err
+			}
+		} else {
+			if err := b.host.Remove(childAbs); err != nil && !errors.Is(err, fs.ErrNotExist) {
+				return err
+			}
+		}
+	}
+	return b.host.Remove(dirAbs)
+}

@@ -121,12 +121,19 @@ const (
 	MethodRemoteAcceptSkew = "remote/acceptSkew"
 
 	// Workspace-scoped filesystem explorer/editor RPCs (AD-252).
-	MethodFSList      = "fs/list"
-	MethodFSStat      = "fs/stat"
-	MethodFSStatBatch = "fs/statBatch"
-	MethodFSRead      = "fs/read"
-	MethodFSIndex     = "fs/index"
-	MethodFSGitStatus = "fs/gitStatus"
+	MethodFSList       = "fs/list"
+	MethodFSStat       = "fs/stat"
+	MethodFSStatBatch  = "fs/statBatch"
+	MethodFSRead       = "fs/read"
+	MethodFSIndex      = "fs/index"
+	MethodFSGitStatus  = "fs/gitStatus"
+	MethodFSCreate     = "fs/create"
+	MethodFSRename     = "fs/rename"
+	MethodFSCopy       = "fs/copy"
+	MethodFSTrash      = "fs/trash"
+	MethodFSRestore    = "fs/restore"
+	MethodFSTrashList  = "fs/trashList"
+	MethodFSTrashPurge = "fs/trashPurge"
 )
 
 // ToolHost RPC methods (used by Phase 4 remote SSH `sagittarius proxy`).

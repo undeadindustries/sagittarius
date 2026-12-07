@@ -14,6 +14,10 @@ const (
 	MaxFSIndexPaths = 100000
 	// MaxFSGitStatusBytes caps git status porcelain output parsed by fs/gitStatus.
 	MaxFSGitStatusBytes = 4 * 1024 * 1024
+	// MaxFSCopyEntries caps entries duplicated in one recursive fs/copy call.
+	MaxFSCopyEntries = 20000
+	// MaxFSCopyBytes caps total bytes duplicated in one recursive fs/copy call (4 GiB).
+	MaxFSCopyBytes = int64(4) * 1024 * 1024 * 1024
 )
 
 // FSRef identifies a local or remote workspace root for workspace-scoped fs/*
@@ -139,4 +143,118 @@ type FSGitStatusResult struct {
 	Branch    string             `json:"branch,omitempty"`
 	Entries   []FSGitStatusEntry `json:"entries,omitempty"`
 	Truncated bool               `json:"truncated,omitempty"`
+}
+
+// FSCreateParams creates an empty file or directory (plus missing parent
+// directories) at Path. Fails with ErrCodeFSConflict if Path already exists.
+type FSCreateParams struct {
+	Ref  FSRef  `json:"ref"`
+	Path string `json:"path"`
+	Kind string `json:"kind"` // "file" | "dir"
+}
+
+// FSCreateResult returns metadata for the newly created entry.
+type FSCreateResult struct {
+	Entry FSEntry `json:"entry"`
+}
+
+// FSRenameParams moves or renames From to To within the workspace root.
+type FSRenameParams struct {
+	Ref       FSRef  `json:"ref"`
+	From      string `json:"from"`
+	To        string `json:"to"`
+	Overwrite bool   `json:"overwrite,omitempty"`
+}
+
+// FSRenameResult returns metadata for the entry at To.
+type FSRenameResult struct {
+	Entry FSEntry `json:"entry"`
+}
+
+// FSCopyParams duplicates From (file or directory tree) to To within the
+// workspace root, bounded by MaxFSCopyEntries and MaxFSCopyBytes.
+type FSCopyParams struct {
+	Ref  FSRef  `json:"ref"`
+	From string `json:"from"`
+	To   string `json:"to"`
+}
+
+// FSCopyResult reports the root entry created at To and total copied counts.
+type FSCopyResult struct {
+	Entry  FSEntry `json:"entry"`
+	Copied int     `json:"copied"`
+	Bytes  int64   `json:"bytes"`
+}
+
+// FSTrashParams moves workspace paths into <root>/.sagittarius/trash/<id>/
+// (or permanently deletes them when Permanent is true after an EXDEV prompt).
+type FSTrashParams struct {
+	Ref       FSRef    `json:"ref"`
+	Paths     []string `json:"paths"`
+	Permanent bool     `json:"permanent,omitempty"`
+}
+
+// FSTrashedItem records one item moved into the project trash (or permanently
+// removed when TrashID is empty).
+type FSTrashedItem struct {
+	TrashID string `json:"trashId,omitempty"`
+	Path    string `json:"path"`
+	Kind    string `json:"kind"`
+	Bytes   int64  `json:"bytes"`
+}
+
+// FSTrashResult lists every item processed by fs/trash.
+type FSTrashResult struct {
+	Items []FSTrashedItem `json:"items"`
+}
+
+// FSRestoreParams restores items from .sagittarius/trash back to their
+// recorded original workspace paths.
+type FSRestoreParams struct {
+	Ref       FSRef    `json:"ref"`
+	TrashIDs  []string `json:"trashIds"`
+	Overwrite bool     `json:"overwrite,omitempty"`
+}
+
+// FSRestoredItem records one successfully restored trash entry.
+type FSRestoredItem struct {
+	TrashID string `json:"trashId"`
+	Path    string `json:"path"`
+}
+
+// FSRestoreResult reports restored entries and any original paths skipped
+// because another file now occupies them (when Overwrite is false).
+type FSRestoreResult struct {
+	Restored  []FSRestoredItem `json:"restored"`
+	Conflicts []string         `json:"conflicts,omitempty"`
+}
+
+// FSTrashListParams lists recoverable items in <root>/.sagittarius/trash.
+type FSTrashListParams struct {
+	Ref FSRef `json:"ref"`
+}
+
+// FSTrashEntry describes one recoverable item in Recently Deleted.
+type FSTrashEntry struct {
+	TrashID   string `json:"trashId"`
+	Path      string `json:"path"`
+	Kind      string `json:"kind"`
+	DeletedAt string `json:"deletedAt"`
+	Bytes     int64  `json:"bytes"`
+}
+
+// FSTrashListResult returns recoverable trash items ordered newest-first.
+type FSTrashListResult struct {
+	Items []FSTrashEntry `json:"items"`
+}
+
+// FSTrashPurgeParams permanently deletes specific entries from .sagittarius/trash.
+type FSTrashPurgeParams struct {
+	Ref      FSRef    `json:"ref"`
+	TrashIDs []string `json:"trashIds"`
+}
+
+// FSTrashPurgeResult reports the count of permanently purged trash entries.
+type FSTrashPurgeResult struct {
+	Purged int `json:"purged"`
 }

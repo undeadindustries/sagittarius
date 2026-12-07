@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/undeadindustries/sagittarius/internal/config"
 	"github.com/undeadindustries/sagittarius/internal/fsservice"
@@ -15,7 +16,11 @@ import (
 	"github.com/undeadindustries/sagittarius/pkg/protocol/jsonrpc"
 )
 
-const maxRemoteFSConcurrency = 4
+const (
+	maxRemoteFSConcurrency = 4
+	trashSweepInterval     = time.Hour
+	trashSweepTimeout      = 15 * time.Second
+)
 
 func (s *Server) registerFSHandlers(conn *jsonrpc.Conn) {
 	s.registerGuarded(conn, protocol.MethodFSList, s.handleFSList)
@@ -24,6 +29,13 @@ func (s *Server) registerFSHandlers(conn *jsonrpc.Conn) {
 	s.registerGuarded(conn, protocol.MethodFSRead, s.handleFSRead)
 	s.registerGuarded(conn, protocol.MethodFSIndex, s.handleFSIndex)
 	s.registerGuarded(conn, protocol.MethodFSGitStatus, s.handleFSGitStatus)
+	s.registerGuarded(conn, protocol.MethodFSCreate, s.handleFSCreate)
+	s.registerGuarded(conn, protocol.MethodFSRename, s.handleFSRename)
+	s.registerGuarded(conn, protocol.MethodFSCopy, s.handleFSCopy)
+	s.registerGuarded(conn, protocol.MethodFSTrash, s.handleFSTrash)
+	s.registerGuarded(conn, protocol.MethodFSRestore, s.handleFSRestore)
+	s.registerGuarded(conn, protocol.MethodFSTrashList, s.handleFSTrashList)
+	s.registerGuarded(conn, protocol.MethodFSTrashPurge, s.handleFSTrashPurge)
 }
 
 func (s *Server) handleFSList(ctx context.Context, raw json.RawMessage) (any, error) {
@@ -122,12 +134,160 @@ func (s *Server) handleFSGitStatus(ctx context.Context, raw json.RawMessage) (an
 	return b.GitStatus(ctx)
 }
 
+func (s *Server) handleFSCreate(ctx context.Context, raw json.RawMessage) (any, error) {
+	var in protocol.FSCreateParams
+	if err := json.Unmarshal(raw, &in); err != nil {
+		return nil, &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: err.Error()}
+	}
+	if fwd, handled, err := s.maybeForwardBrainRemoteFS(ctx, protocol.MethodFSCreate, in.Ref, raw); handled {
+		return fwd, err
+	}
+	b, err := s.openFSBackend(ctx, in.Ref, false)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = b.Close() }()
+	res, err := b.Create(ctx, in)
+	if err != nil {
+		return nil, err
+	}
+	s.emitWorkspaceFilesChanged(in.Ref, []string{res.Entry.Path})
+	return res, nil
+}
+
+func (s *Server) handleFSRename(ctx context.Context, raw json.RawMessage) (any, error) {
+	var in protocol.FSRenameParams
+	if err := json.Unmarshal(raw, &in); err != nil {
+		return nil, &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: err.Error()}
+	}
+	if fwd, handled, err := s.maybeForwardBrainRemoteFS(ctx, protocol.MethodFSRename, in.Ref, raw); handled {
+		return fwd, err
+	}
+	b, err := s.openFSBackend(ctx, in.Ref, false)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = b.Close() }()
+	res, err := b.Rename(ctx, in)
+	if err != nil {
+		return nil, err
+	}
+	s.emitWorkspaceFilesChanged(in.Ref, []string{in.From, res.Entry.Path})
+	return res, nil
+}
+
+func (s *Server) handleFSCopy(ctx context.Context, raw json.RawMessage) (any, error) {
+	var in protocol.FSCopyParams
+	if err := json.Unmarshal(raw, &in); err != nil {
+		return nil, &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: err.Error()}
+	}
+	if fwd, handled, err := s.maybeForwardBrainRemoteFS(ctx, protocol.MethodFSCopy, in.Ref, raw); handled {
+		return fwd, err
+	}
+	b, err := s.openFSBackend(ctx, in.Ref, false)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = b.Close() }()
+	res, err := b.Copy(ctx, in)
+	if err != nil {
+		return nil, err
+	}
+	s.emitWorkspaceFilesChanged(in.Ref, []string{res.Entry.Path})
+	return res, nil
+}
+
+func (s *Server) handleFSTrash(ctx context.Context, raw json.RawMessage) (any, error) {
+	var in protocol.FSTrashParams
+	if err := json.Unmarshal(raw, &in); err != nil {
+		return nil, &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: err.Error()}
+	}
+	if fwd, handled, err := s.maybeForwardBrainRemoteFS(ctx, protocol.MethodFSTrash, in.Ref, raw); handled {
+		return fwd, err
+	}
+	b, err := s.openFSBackend(ctx, in.Ref, false)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = b.Close() }()
+	res, err := b.Trash(ctx, in)
+	if err != nil {
+		return nil, err
+	}
+	paths := make([]string, 0, len(res.Items))
+	for _, it := range res.Items {
+		paths = append(paths, it.Path)
+	}
+	s.emitWorkspaceFilesChanged(in.Ref, paths)
+	return res, nil
+}
+
+func (s *Server) handleFSRestore(ctx context.Context, raw json.RawMessage) (any, error) {
+	var in protocol.FSRestoreParams
+	if err := json.Unmarshal(raw, &in); err != nil {
+		return nil, &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: err.Error()}
+	}
+	if fwd, handled, err := s.maybeForwardBrainRemoteFS(ctx, protocol.MethodFSRestore, in.Ref, raw); handled {
+		return fwd, err
+	}
+	b, err := s.openFSBackend(ctx, in.Ref, false)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = b.Close() }()
+	res, err := b.Restore(ctx, in)
+	if err != nil {
+		return nil, err
+	}
+	if len(res.Restored) > 0 {
+		paths := make([]string, 0, len(res.Restored))
+		for _, it := range res.Restored {
+			paths = append(paths, it.Path)
+		}
+		s.emitWorkspaceFilesChanged(in.Ref, paths)
+	}
+	return res, nil
+}
+
+func (s *Server) handleFSTrashList(ctx context.Context, raw json.RawMessage) (any, error) {
+	var in protocol.FSTrashListParams
+	if err := json.Unmarshal(raw, &in); err != nil {
+		return nil, &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: err.Error()}
+	}
+	if fwd, handled, err := s.maybeForwardBrainRemoteFS(ctx, protocol.MethodFSTrashList, in.Ref, raw); handled {
+		return fwd, err
+	}
+	b, err := s.openFSBackend(ctx, in.Ref, false)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = b.Close() }()
+	return b.TrashList(ctx)
+}
+
+func (s *Server) handleFSTrashPurge(ctx context.Context, raw json.RawMessage) (any, error) {
+	var in protocol.FSTrashPurgeParams
+	if err := json.Unmarshal(raw, &in); err != nil {
+		return nil, &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: err.Error()}
+	}
+	if fwd, handled, err := s.maybeForwardBrainRemoteFS(ctx, protocol.MethodFSTrashPurge, in.Ref, raw); handled {
+		return fwd, err
+	}
+	b, err := s.openFSBackend(ctx, in.Ref, false)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = b.Close() }()
+	return b.TrashPurge(ctx, in)
+}
+
 func (s *Server) openFSBackend(ctx context.Context, ref protocol.FSRef, needGitEnv bool) (fsservice.Backend, error) {
 	ws, err := s.resolveWorkspaceArg(ref.HostID, ref.Root, "ref.root")
 	if err != nil {
 		return nil, err
 	}
 	if !ws.IsRemote() {
+		s.maybeScheduleTrashSweep(ref, ws.Key(), ws.Root)
 		var baseEnv []string
 		if needGitEnv && !s.opts.SkipLoginShellEnv && s.envCache != nil {
 			baseEnv, _ = s.envCache.Get(ctx, ws.Root)
@@ -163,10 +323,133 @@ func (s *Server) openFSBackend(ctx context.Context, ref protocol.FSRef, needGitE
 		releaseSem()
 		return nil, err
 	}
+	s.maybeScheduleTrashSweep(ref, ws.Key(), "")
 	return fsservice.OpenHost(ctx, ws.Root, lease, func() {
 		lease.Release()
 		releaseSem()
 	})
+}
+
+func (s *Server) maybeScheduleTrashSweep(ref protocol.FSRef, wsKey, localRoot string) {
+	if s.closed.Load() || s.bgCtx == nil || s.bgCtx.Err() != nil {
+		return
+	}
+	now := time.Now()
+	s.mu.Lock()
+	if s.lastTrashSweep == nil {
+		s.lastTrashSweep = make(map[string]time.Time)
+	}
+	if prev, ok := s.lastTrashSweep[wsKey]; ok && now.Sub(prev) < trashSweepInterval {
+		s.mu.Unlock()
+		return
+	}
+	s.lastTrashSweep[wsKey] = now
+	s.bgWg.Add(1)
+	s.mu.Unlock()
+
+	go func() {
+		defer s.bgWg.Done()
+		tctx, cancel := context.WithTimeout(s.bgCtx, trashSweepTimeout)
+		defer cancel()
+
+		var gSnap, pSnap *config.Settings
+		if s.storeReg != nil {
+			gSnap, _ = s.storeReg.Global().Snapshot()
+			if localRoot != "" {
+				if ps, pErr := s.storeReg.Project(localRoot); pErr == nil {
+					pSnap, _ = ps.Snapshot()
+				}
+			}
+		}
+		days := gSnap.EffectiveFilesTrashRetentionDays()
+		maxMB := gSnap.EffectiveFilesTrashMaxMB()
+		if pSnap != nil {
+			if pf := pSnap.Files(); pf.TrashRetentionDays != nil {
+				days = pSnap.EffectiveFilesTrashRetentionDays()
+			}
+			if pf := pSnap.Files(); pf.TrashMaxMB != nil {
+				maxMB = pSnap.EffectiveFilesTrashMaxMB()
+			}
+		}
+		retention := time.Duration(days) * 24 * time.Hour
+		maxBytes := int64(maxMB) * 1024 * 1024
+
+		b, err := s.openFSBackendNoSweep(tctx, ref)
+		if err != nil {
+			return
+		}
+		defer func() { _ = b.Close() }()
+		_ = b.SweepTrash(tctx, retention, maxBytes)
+	}()
+}
+
+func (s *Server) openFSBackendNoSweep(ctx context.Context, ref protocol.FSRef) (fsservice.Backend, error) {
+	ws, err := s.resolveWorkspaceArg(ref.HostID, ref.Root, "ref.root")
+	if err != nil {
+		return nil, err
+	}
+	if !ws.IsRemote() {
+		return fsservice.OpenLocal(ws.Root, nil)
+	}
+	prof, resolvedID, err := s.lookupRemoteProfile(ws.HostID)
+	if err != nil {
+		return nil, err
+	}
+	ws.HostID = resolvedID
+	if err := s.ensureRemoteBinary(ctx, ws.HostID, prof); err != nil {
+		return nil, err
+	}
+	releaseSem, err := s.acquireRemoteFSSlot(ctx, ws.Key())
+	if err != nil {
+		return nil, err
+	}
+	gSnap, _ := s.storeReg.Global().Snapshot()
+	lease, err := s.remotePool.Acquire(ctx, remote.AcquireRequest{
+		HostID:  ws.HostID,
+		Root:    ws.Root,
+		Profile: prof,
+		Policy:  protocol.HostPolicy{BoundaryEnforced: config.ProjectBoundaryEnforced(gSnap, nil)},
+	})
+	if err != nil {
+		releaseSem()
+		return nil, err
+	}
+	return fsservice.OpenHost(ctx, ws.Root, lease, func() {
+		lease.Release()
+		releaseSem()
+	})
+}
+
+func (s *Server) emitWorkspaceFilesChanged(ref protocol.FSRef, relPaths []string) {
+	if len(relPaths) == 0 {
+		return
+	}
+	ws, err := s.resolveWorkspaceArg(ref.HostID, ref.Root, "ref.root")
+	if err != nil {
+		return
+	}
+	if ws.HostID != "" {
+		if _, resolvedID, lErr := s.lookupRemoteProfile(ws.HostID); lErr == nil {
+			ws.HostID = resolvedID
+		}
+	}
+	targetKey := ws.Key()
+
+	s.mu.Lock()
+	targets := make([]*managedSession, 0, len(s.sessions))
+	for _, ms := range s.sessions {
+		if ms != nil && ms.eng != nil && ms.eng.Workspace.Key() == targetKey {
+			targets = append(targets, ms)
+		}
+	}
+	s.mu.Unlock()
+
+	for _, ms := range targets {
+		ms.emit(protocol.Event{
+			Type:  protocol.EventFilesChanged,
+			Paths: relPaths,
+		})
+	}
 }
 
 func (s *Server) acquireRemoteFSSlot(ctx context.Context, key string) (func(), error) {

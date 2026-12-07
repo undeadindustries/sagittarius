@@ -481,6 +481,78 @@
       ],
       "type": "object"
     },
+    "FSCopyParams": {
+      "additionalProperties": false,
+      "properties": {
+        "from": {
+          "type": "string"
+        },
+        "ref": {
+          "$ref": "#/$defs/FSRef"
+        },
+        "to": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "from",
+        "ref",
+        "to"
+      ],
+      "type": "object"
+    },
+    "FSCopyResult": {
+      "additionalProperties": false,
+      "properties": {
+        "bytes": {
+          "type": "integer"
+        },
+        "copied": {
+          "type": "integer"
+        },
+        "entry": {
+          "$ref": "#/$defs/FSEntry"
+        }
+      },
+      "required": [
+        "bytes",
+        "copied",
+        "entry"
+      ],
+      "type": "object"
+    },
+    "FSCreateParams": {
+      "additionalProperties": false,
+      "properties": {
+        "kind": {
+          "type": "string"
+        },
+        "path": {
+          "type": "string"
+        },
+        "ref": {
+          "$ref": "#/$defs/FSRef"
+        }
+      },
+      "required": [
+        "kind",
+        "path",
+        "ref"
+      ],
+      "type": "object"
+    },
+    "FSCreateResult": {
+      "additionalProperties": false,
+      "properties": {
+        "entry": {
+          "$ref": "#/$defs/FSEntry"
+        }
+      },
+      "required": [
+        "entry"
+      ],
+      "type": "object"
+    },
     "FSEntry": {
       "additionalProperties": false,
       "properties": {
@@ -733,6 +805,100 @@
       ],
       "type": "object"
     },
+    "FSRenameParams": {
+      "additionalProperties": false,
+      "properties": {
+        "from": {
+          "type": "string"
+        },
+        "overwrite": {
+          "type": "boolean"
+        },
+        "ref": {
+          "$ref": "#/$defs/FSRef"
+        },
+        "to": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "from",
+        "ref",
+        "to"
+      ],
+      "type": "object"
+    },
+    "FSRenameResult": {
+      "additionalProperties": false,
+      "properties": {
+        "entry": {
+          "$ref": "#/$defs/FSEntry"
+        }
+      },
+      "required": [
+        "entry"
+      ],
+      "type": "object"
+    },
+    "FSRestoreParams": {
+      "additionalProperties": false,
+      "properties": {
+        "overwrite": {
+          "type": "boolean"
+        },
+        "ref": {
+          "$ref": "#/$defs/FSRef"
+        },
+        "trashIds": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "ref",
+        "trashIds"
+      ],
+      "type": "object"
+    },
+    "FSRestoreResult": {
+      "additionalProperties": false,
+      "properties": {
+        "conflicts": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "restored": {
+          "items": {
+            "$ref": "#/$defs/FSRestoredItem"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "restored"
+      ],
+      "type": "object"
+    },
+    "FSRestoredItem": {
+      "additionalProperties": false,
+      "properties": {
+        "path": {
+          "type": "string"
+        },
+        "trashId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "path",
+        "trashId"
+      ],
+      "type": "object"
+    },
     "FSStatBatchParams": {
       "additionalProperties": false,
       "properties": {
@@ -807,6 +973,152 @@
       "required": [
         "absPath",
         "entry"
+      ],
+      "type": "object"
+    },
+    "FSTrashEntry": {
+      "additionalProperties": false,
+      "properties": {
+        "bytes": {
+          "type": "integer"
+        },
+        "deletedAt": {
+          "type": "string"
+        },
+        "kind": {
+          "type": "string"
+        },
+        "path": {
+          "type": "string"
+        },
+        "trashId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "bytes",
+        "deletedAt",
+        "kind",
+        "path",
+        "trashId"
+      ],
+      "type": "object"
+    },
+    "FSTrashListParams": {
+      "additionalProperties": false,
+      "properties": {
+        "ref": {
+          "$ref": "#/$defs/FSRef"
+        }
+      },
+      "required": [
+        "ref"
+      ],
+      "type": "object"
+    },
+    "FSTrashListResult": {
+      "additionalProperties": false,
+      "properties": {
+        "items": {
+          "items": {
+            "$ref": "#/$defs/FSTrashEntry"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "items"
+      ],
+      "type": "object"
+    },
+    "FSTrashParams": {
+      "additionalProperties": false,
+      "properties": {
+        "paths": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "permanent": {
+          "type": "boolean"
+        },
+        "ref": {
+          "$ref": "#/$defs/FSRef"
+        }
+      },
+      "required": [
+        "paths",
+        "ref"
+      ],
+      "type": "object"
+    },
+    "FSTrashPurgeParams": {
+      "additionalProperties": false,
+      "properties": {
+        "ref": {
+          "$ref": "#/$defs/FSRef"
+        },
+        "trashIds": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "ref",
+        "trashIds"
+      ],
+      "type": "object"
+    },
+    "FSTrashPurgeResult": {
+      "additionalProperties": false,
+      "properties": {
+        "purged": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "purged"
+      ],
+      "type": "object"
+    },
+    "FSTrashResult": {
+      "additionalProperties": false,
+      "properties": {
+        "items": {
+          "items": {
+            "$ref": "#/$defs/FSTrashedItem"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "items"
+      ],
+      "type": "object"
+    },
+    "FSTrashedItem": {
+      "additionalProperties": false,
+      "properties": {
+        "bytes": {
+          "type": "integer"
+        },
+        "kind": {
+          "type": "string"
+        },
+        "path": {
+          "type": "string"
+        },
+        "trashId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "bytes",
+        "kind",
+        "path"
       ],
       "type": "object"
     },

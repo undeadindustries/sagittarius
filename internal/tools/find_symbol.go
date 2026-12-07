@@ -208,6 +208,9 @@ func (t *findSymbolTool) resolveKind(args map[string]any, symbolQuery string) (s
 // itself; a directory is enumerated with ripgrep (which honors .gitignore) and
 // capped at findSymbolMaxScanFiles.
 func (t *findSymbolTool) collectFiles(ctx context.Context, searchPath string) ([]string, error) {
+	if IsProtectedWritePath(t.ws.Root(), searchPath) {
+		return nil, fmt.Errorf("find_symbol cannot scan internal Sagittarius directory %q", searchPath)
+	}
 	host := t.ws.Host()
 	info, err := host.Stat(searchPath)
 	if err != nil {
@@ -228,8 +231,13 @@ func (t *findSymbolTool) collectFiles(ctx context.Context, searchPath string) ([
 
 	var stdout, stderr bytes.Buffer
 	proc, err := host.Command(ctx, ProcessSpec{
-		Path:   rgPath,
-		Args:   []string{"--files", searchPath},
+		Path: rgPath,
+		Args: []string{
+			"--files",
+			"-g", "!.sagittarius/trash/**",
+			"-g", "!.sagittarius/snapshots/**",
+			searchPath,
+		},
 		Dir:    t.ws.Root(),
 		Env:    env,
 		Stdout: &stdout,

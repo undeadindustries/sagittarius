@@ -237,7 +237,7 @@ func (LocalHost) WalkFiles(ctx context.Context, root string, skipDirs map[string
 			return nil
 		}
 		if d.IsDir() {
-			if p != root && skipDirs[d.Name()] {
+			if p != root && (skipDirs[d.Name()] || IsProtectedWritePath(root, p)) {
 				return filepath.SkipDir
 			}
 			return nil

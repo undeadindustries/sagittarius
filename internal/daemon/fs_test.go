@@ -162,4 +162,13 @@ func TestFSAuthzRemoteEscalation(t *testing.T) {
 			t.Fatalf("CapApprove (expands CapRead) should allow remote fs/*, got %v", err)
 		}
 	}
+
+	// Mutating fs/* methods require CapApprove even on a local workspace.
+	createRaw, _ := json.Marshal(protocol.FSCreateParams{Ref: protocol.FSRef{Root: "/tmp/local"}, Path: "a.txt", Kind: "file"})
+	if err := srv.authorize(tcpCtx(tlsca.CapPrompt), protocol.MethodFSCreate, createRaw); !client.IsRPCErrorCode(err, protocol.ErrCodeCapabilityRequired) {
+		t.Fatalf("CapPrompt should not allow fs/create, got %v", err)
+	}
+	if err := srv.authorize(tcpCtx(tlsca.CapApprove), protocol.MethodFSCreate, createRaw); err != nil {
+		t.Fatalf("CapApprove should allow fs/create, got %v", err)
+	}
 }

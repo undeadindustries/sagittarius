@@ -95,6 +95,8 @@ export function shortcutAction(
     if (key === "o") return "open-project";
     if (key === "p") return "quick-open";
     if (key === "s") return "file-save";
+    if (!inTextField && key === "z") return "edit-undo";
+    if (!inTextField && !isMac && key === "y") return "edit-redo";
     if (key === "-" || ev.code === "Minus" || ev.code === "NumpadSubtract") return "zoom-out";
     if (key === "0" || ev.code === "Digit0" || ev.code === "Numpad0") return "zoom-reset";
   }
@@ -104,6 +106,7 @@ export function shortcutAction(
     }
   }
   if (primary && !ev.altKey && ev.shiftKey) {
+    if (!inTextField && (key === "z" || ev.code === "KeyZ")) return "edit-redo";
     if (key === "n" || ev.code === "KeyN") return "new-temp-session";
     if (key === "o" || ev.code === "KeyO") return "open-remote-project";
     if (key === "r" || ev.code === "KeyR") return "open-sessions";

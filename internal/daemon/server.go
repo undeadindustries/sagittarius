@@ -147,6 +147,7 @@ type Server struct {
 	proxiedSessions map[string]*proxiedRemoteSession
 	brainPeers      map[string]*brainRemotePeer
 	fsSems          map[string]chan struct{}
+	lastTrashSweep  map[string]time.Time
 	remoteGate      remoteGate
 	conns           map[*jsonrpc.Conn]struct{}
 	restartPending  bool

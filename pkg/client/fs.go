@@ -59,3 +59,66 @@ func (c *Client) FSGitStatus(ctx context.Context, in protocol.FSGitStatusParams)
 	}
 	return &out, nil
 }
+
+// FSCreate creates a new empty file or directory at in.Path.
+func (c *Client) FSCreate(ctx context.Context, in protocol.FSCreateParams) (*protocol.FSCreateResult, error) {
+	var out protocol.FSCreateResult
+	if err := c.conn.Call(ctx, protocol.MethodFSCreate, in, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// FSRename renames or moves in.From to in.To within the workspace.
+func (c *Client) FSRename(ctx context.Context, in protocol.FSRenameParams) (*protocol.FSRenameResult, error) {
+	var out protocol.FSRenameResult
+	if err := c.conn.Call(ctx, protocol.MethodFSRename, in, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// FSCopy recursively duplicates in.From to in.To within the workspace.
+func (c *Client) FSCopy(ctx context.Context, in protocol.FSCopyParams) (*protocol.FSCopyResult, error) {
+	var out protocol.FSCopyResult
+	if err := c.conn.Call(ctx, protocol.MethodFSCopy, in, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// FSTrash moves workspace paths into <root>/.sagittarius/trash.
+func (c *Client) FSTrash(ctx context.Context, in protocol.FSTrashParams) (*protocol.FSTrashResult, error) {
+	var out protocol.FSTrashResult
+	if err := c.conn.Call(ctx, protocol.MethodFSTrash, in, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// FSRestore restores trashed items back to their original workspace paths.
+func (c *Client) FSRestore(ctx context.Context, in protocol.FSRestoreParams) (*protocol.FSRestoreResult, error) {
+	var out protocol.FSRestoreResult
+	if err := c.conn.Call(ctx, protocol.MethodFSRestore, in, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// FSTrashList lists recoverable items in <root>/.sagittarius/trash.
+func (c *Client) FSTrashList(ctx context.Context, in protocol.FSTrashListParams) (*protocol.FSTrashListResult, error) {
+	var out protocol.FSTrashListResult
+	if err := c.conn.Call(ctx, protocol.MethodFSTrashList, in, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// FSTrashPurge permanently deletes specific entries from <root>/.sagittarius/trash.
+func (c *Client) FSTrashPurge(ctx context.Context, in protocol.FSTrashPurgeParams) (*protocol.FSTrashPurgeResult, error) {
+	var out protocol.FSTrashPurgeResult
+	if err := c.conn.Call(ctx, protocol.MethodFSTrashPurge, in, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}

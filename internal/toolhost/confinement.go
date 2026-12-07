@@ -357,7 +357,52 @@ func (s *sandbox) isAllowedAncestorDir(dir string) bool {
 }
 
 func isProtectedHostWrite(wsRoot, absPath string, extraGlobs []string) bool {
+	if isAllowedHostTrashWrite(wsRoot, absPath) {
+		return false
+	}
 	return tools.IsProtectedEditPath(wsRoot, absPath, extraGlobs)
+}
+
+// isAllowedHostTrashWrite permits the daemon's fsservice HostBackend to manage
+// well-formed entries inside <wsRoot>/.sagittarius/trash (.gitignore and
+// t-<32hex> trash buckets) while keeping .sagittarius/snapshots, .git/hooks,
+// .git/config, and arbitrary paths blocked. Agent tools remain blocked from
+// .sagittarius/trash by ProjectBoundaryAllow in the scheduler.
+func isAllowedHostTrashWrite(wsRoot, absPath string) bool {
+	rel, ok := relWithin(wsRoot, absPath)
+	if !ok {
+		return false
+	}
+	slash := filepath.ToSlash(rel)
+	if slash == ".sagittarius" || slash == ".sagittarius/trash" || slash == ".sagittarius/trash/.gitignore" {
+		return true
+	}
+	const prefix = ".sagittarius/trash/"
+	if !strings.HasPrefix(slash, prefix) {
+		return false
+	}
+	rest := strings.TrimPrefix(slash, prefix)
+	seg := rest
+	if idx := strings.IndexByte(rest, '/'); idx >= 0 {
+		seg = rest[:idx]
+	}
+	if strings.HasPrefix(seg, ".sag-tmp-") {
+		return true
+	}
+	return isHexTrashBucketID(seg)
+}
+
+func isHexTrashBucketID(s string) bool {
+	if len(s) != 34 || !strings.HasPrefix(s, "t-") {
+		return false
+	}
+	for i := 2; i < len(s); i++ {
+		c := s[i]
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return false
+		}
+	}
+	return true
 }
 
 func relWithin(base, target string) (string, bool) {

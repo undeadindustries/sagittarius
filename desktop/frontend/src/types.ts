@@ -731,6 +731,97 @@ export interface FSGitStatusResult {
   truncated?: boolean | undefined;
 }
 
+export interface FSCreateParams {
+  ref: FSRef;
+  path: string;
+  kind: "file" | "dir";
+}
+
+export interface FSCreateResult {
+  entry: FSEntry;
+}
+
+export interface FSRenameParams {
+  ref: FSRef;
+  from: string;
+  to: string;
+  overwrite?: boolean | undefined;
+}
+
+export interface FSRenameResult {
+  entry: FSEntry;
+}
+
+export interface FSCopyParams {
+  ref: FSRef;
+  from: string;
+  to: string;
+}
+
+export interface FSCopyResult {
+  entry: FSEntry;
+  copied: number;
+  bytes: number;
+}
+
+export interface FSTrashParams {
+  ref: FSRef;
+  paths: string[];
+  permanent?: boolean | undefined;
+}
+
+export interface FSTrashedItem {
+  trashId?: string | undefined;
+  path: string;
+  kind: string;
+  bytes: number;
+}
+
+export interface FSTrashResult {
+  items: FSTrashedItem[];
+}
+
+export interface FSRestoreParams {
+  ref: FSRef;
+  trashIds: string[];
+  overwrite?: boolean | undefined;
+}
+
+export interface FSRestoredItem {
+  trashId: string;
+  path: string;
+}
+
+export interface FSRestoreResult {
+  restored: FSRestoredItem[];
+  conflicts?: string[] | undefined;
+}
+
+export interface FSTrashListParams {
+  ref: FSRef;
+}
+
+export interface FSTrashEntry {
+  trashId: string;
+  path: string;
+  kind: string;
+  deletedAt: string;
+  bytes: number;
+}
+
+export interface FSTrashListResult {
+  items: FSTrashEntry[];
+}
+
+export interface FSTrashPurgeParams {
+  ref: FSRef;
+  trashIds: string[];
+}
+
+export interface FSTrashPurgeResult {
+  purged: number;
+}
+
 export interface LaunchFlags {
   socketPath?: string;
   sessionId?: string;

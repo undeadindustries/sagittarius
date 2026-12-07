@@ -213,6 +213,21 @@ export class TreeModel {
     return Boolean(slot && !slot.loading && !slot.error);
   }
 
+  public getSiblingNames(dirRel: string): Set<string> {
+    const slot = this.dirs.get(dirRel);
+    if (!slot) return new Set();
+    return new Set(slot.entries.map((e) => e.name));
+  }
+
+  public getEntryKind(relPath: string): "file" | "dir" | "symlink" | null {
+    const idx = relPath.lastIndexOf("/");
+    const parent = idx > 0 ? relPath.slice(0, idx) : "";
+    const slot = this.dirs.get(parent);
+    if (!slot) return null;
+    const found = slot.entries.find((e) => e.path === relPath);
+    return found?.kind ?? null;
+  }
+
   public markDirLoading(dirRel: string): void {
     const prev = this.dirs.get(dirRel);
     this.dirs.set(dirRel, {

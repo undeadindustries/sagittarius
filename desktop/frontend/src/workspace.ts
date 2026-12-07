@@ -1,6 +1,7 @@
 import { RightPanel } from "./right_panel.ts";
 import { FILES_TAB_ID, baseNameOfRel, fileTabId } from "./panel_tabs.ts";
 import { FileEditorTab } from "./editor.ts";
+import { ExplorerActionsController } from "./explorer_actions.ts";
 import { FileTree } from "./file_tree.ts";
 import { WorkspaceFSClient } from "./fs_client.ts";
 import { btn, clearNode, el, formatError } from "./dom.ts";
@@ -147,6 +148,7 @@ const ESCAPE_AT_ON_PASTE_KEY = "ui.escapeAtOnPaste";
 const UI_FONT_SIZE_KEY = "ui.fontSize";
 const UI_CODE_FONT_SIZE_KEY = "ui.codeFontSize";
 const FILES_EXCLUDE_KEY = "files.exclude";
+const FILES_UNDO_STEPS_KEY = "files.undoSteps";
 
 /** Stop button labels across the cancel → force-stop progression. */
 const CANCEL_LABEL_STOP = "Stop";
@@ -275,6 +277,7 @@ export class WorkspaceController {
   private rightPanel!: RightPanel;
   private fsClient!: WorkspaceFSClient;
   private fileTree!: FileTree;
+  private explorerActions!: ExplorerActionsController;
   private dirMtimes = new Map<string, number>();
   private panelWorkspaces = new Map<string, WorkspacePanelState>();
   private syncedWorkspaceKey = "";
@@ -997,6 +1000,10 @@ export class WorkspaceController {
       const rawExclude = valueOf(FILES_EXCLUDE_KEY).trim();
       if (rawExclude) {
         this.applyFilesExcludeSetting(rawExclude);
+      }
+      const rawUndoSteps = Number.parseInt(valueOf(FILES_UNDO_STEPS_KEY), 10);
+      if (Number.isFinite(rawUndoSteps) && rawUndoSteps > 0 && this.explorerActions) {
+        this.explorerActions.history.setMaxSteps(rawUndoSteps);
       }
     } catch {
       // Non-fatal: keep previous preferences.
@@ -1806,6 +1813,9 @@ export class WorkspaceController {
       onRequestQuickOpen: () => {
         void this.handleMenuAction("quick-open");
       },
+      onRequestNewFile: (parentDirRel) => {
+        void this.explorerActions.requestNewItem(parentDirRel, "file");
+      },
       onOpenRecentFile: (relPath, pin) => {
         this.openWorkspaceFile(relPath, pin);
       },
@@ -1818,6 +1828,9 @@ export class WorkspaceController {
       },
       onToggleWordWrap: () => {
         this.getActiveFileEditor()?.toggleWordWrap();
+      },
+      onOpenRecentlyDeleted: () => {
+        this.explorerActions.openRecentlyDeleted();
       },
       onRefreshWorkspace: () => {
         void this.fileTree.refreshAllExpanded();
@@ -1844,6 +1857,41 @@ export class WorkspaceController {
         });
         this.schedulePersistUIState();
       },
+      onContextMenu: (ev, targetPath, selectedRoots) => {
+        this.explorerActions.openContextMenu(ev, targetPath, selectedRoots);
+      },
+      onRequestNewItem: (parentDirRel, kind) => {
+        void this.explorerActions.requestNewItem(parentDirRel, kind);
+      },
+      onRequestRename: (relPath) => {
+        void this.explorerActions.requestRename(relPath);
+      },
+      onRequestDelete: (selectedRoots) => {
+        void this.explorerActions.requestDelete(selectedRoots);
+      },
+      onInternalDrop: (sources, destDirRel, copy) => {
+        this.explorerActions.handleInternalDrop(sources, destDirRel, copy);
+      },
+      onClipboardAction: (action, targetDirRel, selectedRoots) => {
+        this.explorerActions.handleClipboard(action, targetDirRel, selectedRoots);
+      },
+    });
+    this.explorerActions = new ExplorerActionsController({
+      rootEl: this.rootEl,
+      isMac: this.isMac,
+      clientOS: this.detectClientOS(),
+      rightPanel: this.rightPanel,
+      fileTree: this.fileTree,
+      fsClient: this.fsClient,
+      getWorkspaceKey: () => this.currentWorkspaceKey(),
+      getWorkspaceLabel: () => {
+        const root = this.getActiveRoot();
+        return root ? formatProjectLabel(root, this.userHome) : "Workspace";
+      },
+      isWindowsTargetHost: () => this.isTargetHostWindows(),
+      openFile: (relPath, pin) => this.openWorkspaceFile(relPath, pin),
+      insertPathsIntoChat: (relPaths) => this.insertAtMentionsIntoComposer(relPaths),
+      onToast: (msg, isErr) => this.showToast(msg, Boolean(isErr)),
     });
   }
 
@@ -1924,6 +1972,10 @@ export class WorkspaceController {
         }
         const activePlanTab = this.getActivePlanViewer();
         if (activePlanTab?.cancelOpenEditor()) {
+          ev.preventDefault();
+          return;
+        }
+        if (this.fileTree.cancelInlineEdit()) {
           ev.preventDefault();
           return;
         }
@@ -3021,6 +3073,17 @@ export class WorkspaceController {
   }
 
   private handleScopedUndoRedo(redo: boolean): void {
+    const activeEditor = this.getActiveFileEditor();
+    if (activeEditor?.hasFocus()) {
+      if (redo) activeEditor.runRedo();
+      else activeEditor.runUndo();
+      return;
+    }
+    if (this.fileTree.hasFocus()) {
+      if (redo) void this.explorerActions.runRedo();
+      else void this.explorerActions.runUndo();
+      return;
+    }
     const active = document.activeElement;
     if (
       active instanceof HTMLTextAreaElement ||
@@ -3033,6 +3096,39 @@ export class WorkspaceController {
         // Ignore unsupported environments.
       }
     }
+  }
+
+  private isTargetHostWindows(): boolean {
+    const hid = this.getActiveHostId();
+    if (hid) {
+      const host = this.remoteHosts.find((h) => h.id === hid);
+      return (host?.remoteOS ?? "").toLowerCase() === "windows";
+    }
+    return (this.initInfo?.hostOS ?? "").toLowerCase() === "windows";
+  }
+
+  public insertAtMentionsIntoComposer(relPaths: readonly string[]): void {
+    if (relPaths.length === 0) return;
+    const tokens = relPaths
+      .map((p) => {
+        const clean = p.replace(/^\/+/, "");
+        return clean.includes(" ") ? `@"${clean}"` : `@${clean}`;
+      })
+      .join(" ");
+
+    const input = this.composerInput;
+    const val = input.value;
+    const start = input.selectionStart ?? val.length;
+    const end = input.selectionEnd ?? val.length;
+    const needLeadSpace = start > 0 && !/\s$/.test(val.slice(0, start));
+    const needTrailSpace = end < val.length ? !/^\s/.test(val.slice(end)) : true;
+    const insertion = `${needLeadSpace ? " " : ""}${tokens}${needTrailSpace ? " " : ""}`;
+
+    input.value = `${val.slice(0, start)}${insertion}${val.slice(end)}`;
+    const nextCaret = start + insertion.length;
+    input.focus();
+    input.setSelectionRange(nextCaret, nextCaret);
+    input.dispatchEvent(new Event("input"));
   }
 
   private renderTopbarAndBanners(): void {

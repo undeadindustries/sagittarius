@@ -109,6 +109,9 @@ func (t *grepTool) Execute(ctx context.Context, args map[string]any) (map[string
 		if err != nil {
 			return nil, err
 		}
+		if IsProtectedWritePath(t.ws.Root(), resolved) {
+			return nil, fmt.Errorf("grep cannot search internal Sagittarius directory %q", dir)
+		}
 		searchPath = resolved
 	}
 
@@ -122,7 +125,13 @@ func (t *grepTool) Execute(ctx context.Context, args map[string]any) (map[string
 		return nil, fmt.Errorf("ripgrep (rg) not found in PATH. Please ask the user to install ripgrep to use this search feature")
 	}
 
-	rgArgs := []string{"--line-number", "--color=never", "--max-columns=500"}
+	rgArgs := []string{
+		"--line-number",
+		"--color=never",
+		"--max-columns=500",
+		"-g", "!.sagittarius/trash/**",
+		"-g", "!.sagittarius/snapshots/**",
+	}
 	if include := optionalStringArg(args, GrepParamIncludePattern); include != "" {
 		rgArgs = append(rgArgs, "-g", include)
 	}
