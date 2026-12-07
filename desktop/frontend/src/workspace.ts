@@ -1,4 +1,5 @@
-import { DocPane } from "./doc_pane.ts";
+import { RightPanel } from "./right_panel.ts";
+import { FILES_TAB_ID } from "./panel_tabs.ts";
 import { btn, clearNode, el, formatError } from "./dom.ts";
 import {
   combineQueued,
@@ -101,8 +102,10 @@ import type {
   LaunchFlags,
   ModelsListResult,
   OperationDescriptor,
+  PanelUIState,
   ProjectRef,
   PromptsListResult,
+  WorkspacePanelState,
   RemoteHostItem,
   RemoteSkewData,
   SessionAttachResult,
@@ -263,7 +266,10 @@ export class WorkspaceController {
   private cancelBtn!: HTMLButtonElement;
   private statusFooterEl!: HTMLElement;
   private toastBannerEl!: HTMLElement;
-  private docPane!: DocPane;
+  private rightPanel!: RightPanel;
+  private panelWorkspaces = new Map<string, WorkspacePanelState>();
+  private syncedWorkspaceKey = "";
+  private uiStateSaveTimer: ReturnType<typeof setTimeout> | null = null;
   /** Per-session open plan viewer tabs so switching sessions restores the right pane. */
   private sessionDocTabs = new Map<string, { tabs: PlanViewerTab[]; activeId: string | null }>();
   /** Draft inline comments keyed by `${sessionId}::${path}`. */
@@ -274,12 +280,22 @@ export class WorkspaceController {
   constructor(rootEl: HTMLElement, callbacks: WorkspaceCallbacks) {
     this.rootEl = rootEl;
     this.callbacks = callbacks;
+    this.rootEl.setAttribute("data-os", this.detectClientOS());
     this.mountSkeleton();
     this.transcript = new TranscriptReconciler<HTMLElement>(
       this.transcriptItemsEl,
       () => clearNode(this.transcriptItemsEl),
     );
     this.bindGlobalShortcuts();
+    window.addEventListener("beforeunload", () => {
+      this.flushUIStateNow();
+    });
+  }
+
+  private detectClientOS(): "mac" | "windows" | "linux" {
+    if (this.isMac) return "mac";
+    const ua = typeof navigator !== "undefined" ? navigator.userAgent : "";
+    return /win/i.test(ua) ? "windows" : "linux";
   }
 
   public getActiveSession(): SessionViewState | undefined {
@@ -411,11 +427,13 @@ export class WorkspaceController {
       this.collapsedProjects = new Set(boot.uiState?.collapsedProjects ?? []);
       this.collapsedHosts = new Set(boot.uiState?.collapsedHosts ?? []);
       this.showArchivedProjects = new Set(boot.uiState?.showArchivedProjects ?? []);
+      this.hydratePanelUIState(boot.uiState?.panel);
       this.projects = boot.projects ?? [];
       this.sessionSummaries = boot.sessions ?? [];
       this.remoteHosts = boot.remoteHosts ?? [];
       this.sshAliases = boot.sshAliases ?? [];
       this.renderSidebar();
+      this.syncActiveWorkspacePanel();
 
       void this.refreshUIPrefs();
       // Request notification authorization non-blockingly so unfocused approvals alert.
@@ -476,6 +494,7 @@ export class WorkspaceController {
       const effHost = proj.hostId ?? hostId;
       this.activeRoot = proj.root;
       this.activeHostId = effHost;
+      this.syncActiveWorkspacePanel();
       await this.refreshLists();
       if (opts?.temporary) {
         await this.createNewSession(proj.root, effHost, true);
@@ -1108,6 +1127,7 @@ export class WorkspaceController {
     this.activeRoot = handle.root;
     this.activeHostId = handle.hostId ?? "";
     this.activeSessionId = handle.sessionId;
+    this.syncActiveWorkspacePanel();
     this.restoreSessionDocPane(handle.sessionId);
 
     await this.refreshOperations(handle.sessionId);
@@ -1223,7 +1243,7 @@ export class WorkspaceController {
       // drafts from the old one no longer apply.
       this.clearSessionDocPaneState(sid);
       if (sid === this.activeSessionId) {
-        this.docPane.replaceTabs([], null);
+        this.rightPanel.replacePlanTabs([], null, false);
       }
     }
 
@@ -1412,6 +1432,30 @@ export class WorkspaceController {
         break;
       case "zoom-reset":
         await this.adjustFontSize(0);
+        break;
+      case "toggle-right-panel":
+        this.rightPanel.toggleCollapsed();
+        break;
+      case "focus-files":
+        this.rightPanel.openSurfaceTab(FILES_TAB_ID);
+        break;
+      case "quick-open":
+        this.rightPanel.openSurfaceTab(FILES_TAB_ID);
+        this.showToast("Quick Open ready in Files panel.");
+        break;
+      case "file-save":
+        break;
+      case "edit-undo":
+        this.handleScopedUndoRedo(false);
+        break;
+      case "edit-redo":
+        this.handleScopedUndoRedo(true);
+        break;
+      case "panel-back":
+        this.rightPanel.navigateBack();
+        break;
+      case "panel-forward":
+        this.rightPanel.navigateForward();
         break;
       default:
         break;
@@ -1682,12 +1726,35 @@ export class WorkspaceController {
     });
 
     this.rootEl.append(sidebar, workspace);
-    this.docPane = new DocPane({
-      shell: this.rootEl,
-      onStateChange: (_open, activeTabId) => {
+    this.rightPanel = new RightPanel(this.rootEl, {
+      isMac: this.isMac,
+      onGeometryChange: () => {
+        this.schedulePersistUIState();
+      },
+      onTabsChange: (openFilePaths, activeTabId) => {
+        const wsKey = this.currentWorkspaceKey();
+        if (wsKey) {
+          const prev = this.panelWorkspaces.get(wsKey);
+          this.panelWorkspaces.set(wsKey, {
+            ...prev,
+            openTabs: openFilePaths,
+            activeTab: activeTabId,
+            lastUsed: Date.now(),
+          });
+          this.schedulePersistUIState();
+        }
+      },
+      onPlanTabsChange: (openPlanIds, activePlanId) => {
         if (!this.activeSessionId) return;
-        const tabs = this.docPane.getTabs().filter((t): t is PlanViewerTab => t instanceof PlanViewerTab);
-        this.sessionDocTabs.set(this.activeSessionId, { tabs, activeId: activeTabId });
+        const entry = this.sessionDocTabs.get(this.activeSessionId);
+        if (entry) {
+          const keep = new Set(openPlanIds);
+          entry.tabs = entry.tabs.filter((t) => keep.has(t.id));
+          entry.activeId = activePlanId;
+        }
+      },
+      onRequestQuickOpen: () => {
+        void this.handleMenuAction("quick-open");
       },
     });
   }
@@ -1726,6 +1793,18 @@ export class WorkspaceController {
         void this.handleMenuAction(action);
         return;
       }
+      if (
+        (this.isMac ? ev.metaKey && !ev.ctrlKey : ev.ctrlKey && !ev.metaKey) &&
+        !ev.altKey &&
+        !ev.shiftKey &&
+        ev.key.toLowerCase() === "w" &&
+        !document.querySelector("dialog[open]") &&
+        this.rightPanel.containsFocus()
+      ) {
+        ev.preventDefault();
+        void this.rightPanel.requestCloseTab();
+        return;
+      }
       if (!inTextField && !document.querySelector("dialog[open]")) {
         const cur = this.getActiveSession();
         const pending = cur ? pendingPlanItem(cur.items) : null;
@@ -1760,7 +1839,7 @@ export class WorkspaceController {
           ev.preventDefault();
           return;
         }
-        if (this.docPane.handleEscape()) {
+        if (this.rightPanel.handleEscape()) {
           ev.preventDefault();
           return;
         }
@@ -2451,7 +2530,7 @@ export class WorkspaceController {
     if (this.activeSessionId !== sessionId) return;
     this.activeSessionId = "";
     this.operations = [];
-    this.docPane.replaceTabs([], null);
+    this.rightPanel.replacePlanTabs([], null, false);
     this.resetTranscriptView();
     this.scheduleRender();
   }
@@ -2546,15 +2625,129 @@ export class WorkspaceController {
     this.persistUIState();
   }
 
-  /** Saves sidebar fold state; always sends every field so none is wiped. */
+  /** Saves sidebar and right-panel state; always sends every field so none is wiped. */
   private persistUIState(): void {
+    if (this.uiStateSaveTimer !== null) {
+      clearTimeout(this.uiStateSaveTimer);
+      this.uiStateSaveTimer = null;
+    }
     void rpc
-      .saveUIState({
-        collapsedProjects: [...this.collapsedProjects],
-        collapsedHosts: [...this.collapsedHosts],
-        showArchivedProjects: [...this.showArchivedProjects],
-      })
+      .saveUIState(this.buildDesktopUIState())
       .catch(() => undefined);
+  }
+
+  private schedulePersistUIState(): void {
+    if (this.uiStateSaveTimer !== null) {
+      clearTimeout(this.uiStateSaveTimer);
+    }
+    this.uiStateSaveTimer = setTimeout(() => {
+      this.uiStateSaveTimer = null;
+      this.flushUIStateNow();
+    }, 500);
+  }
+
+  private flushUIStateNow(): void {
+    if (this.uiStateSaveTimer !== null) {
+      clearTimeout(this.uiStateSaveTimer);
+      this.uiStateSaveTimer = null;
+    }
+    void rpc.saveUIState(this.buildDesktopUIState()).catch(() => undefined);
+  }
+
+  private buildDesktopUIState(): {
+    collapsedProjects: string[];
+    collapsedHosts: string[];
+    showArchivedProjects: string[];
+    panel: PanelUIState;
+  } {
+    const geom = this.rightPanel.getPersistedSlice();
+    const workspaces: Record<string, WorkspacePanelState> = {};
+    for (const [k, v] of this.panelWorkspaces) {
+      workspaces[k] = v;
+    }
+    return {
+      collapsedProjects: [...this.collapsedProjects],
+      collapsedHosts: [...this.collapsedHosts],
+      showArchivedProjects: [...this.showArchivedProjects],
+      panel: {
+        collapsed: geom.collapsed,
+        compactWidth: geom.compactWidth,
+        editorWidth: geom.editorWidth,
+        treeWidth: geom.treeWidth,
+        treeHidden: geom.treeHidden,
+        workspaces,
+      },
+    };
+  }
+
+  private hydratePanelUIState(saved: PanelUIState | undefined): void {
+    this.panelWorkspaces.clear();
+    if (saved?.workspaces) {
+      for (const [k, ws] of Object.entries(saved.workspaces)) {
+        this.panelWorkspaces.set(k, ws);
+      }
+    }
+    let migratedEditorWidth = saved?.editorWidth ?? 0;
+    try {
+      const legacy = window.localStorage.getItem("sag.docPane.width");
+      if (legacy) {
+        const parsed = Number.parseInt(legacy, 10);
+        if (!migratedEditorWidth && Number.isFinite(parsed) && parsed > 0) {
+          migratedEditorWidth = parsed;
+        }
+        window.localStorage.removeItem("sag.docPane.width");
+      }
+    } catch {
+      // Ignore storage access errors.
+    }
+    if (saved) {
+      this.rightPanel.setCollapsed(saved.collapsed);
+    }
+    if (saved || migratedEditorWidth > 0) {
+      this.rightPanel.applyPersistedSlice({
+        collapsed: saved ? saved.collapsed : true,
+        compactWidth: saved?.compactWidth,
+        editorWidth: migratedEditorWidth || saved?.editorWidth,
+        treeWidth: saved?.treeWidth,
+        treeHidden: saved?.treeHidden,
+      });
+    }
+  }
+
+  private currentWorkspaceKey(): string {
+    const root = this.getActiveRoot();
+    if (!root) return "";
+    return projectWorkspaceKey(this.getActiveHostId(), root);
+  }
+
+  private syncActiveWorkspacePanel(): void {
+    const root = this.getActiveRoot();
+    const hostId = this.getActiveHostId();
+    const wsKey = root ? projectWorkspaceKey(hostId, root) : "";
+    const label = root ? formatProjectLabel(root, this.userHome) : "Files";
+    const wsState = wsKey ? this.panelWorkspaces.get(wsKey) : undefined;
+    const fsSupported = Boolean(this.initInfo?.capabilities?.fs ?? true);
+
+    this.rightPanel.setWorkspaceMeta(label, wsState?.recents ?? [], fsSupported);
+    if (wsKey !== this.syncedWorkspaceKey) {
+      this.syncedWorkspaceKey = wsKey;
+      this.rightPanel.replaceWorkspaceFileTabs(wsState?.openTabs ?? [], wsState?.activeTab);
+    }
+  }
+
+  private handleScopedUndoRedo(redo: boolean): void {
+    const active = document.activeElement;
+    if (
+      active instanceof HTMLTextAreaElement ||
+      active instanceof HTMLInputElement ||
+      (active instanceof HTMLElement && active.isContentEditable)
+    ) {
+      try {
+        document.execCommand(redo ? "redo" : "undo");
+      } catch {
+        // Ignore unsupported environments.
+      }
+    }
   }
 
   private renderTopbarAndBanners(): void {
@@ -4797,17 +4990,17 @@ export class WorkspaceController {
   private restoreSessionDocPane(sessionId: string): void {
     const saved = this.sessionDocTabs.get(sessionId);
     if (!saved || saved.tabs.length === 0) {
-      this.docPane.replaceTabs([], null);
+      this.rightPanel.replacePlanTabs([], null, false);
       return;
     }
-    this.docPane.replaceTabs(saved.tabs, saved.activeId);
+    this.rightPanel.replacePlanTabs(saved.tabs, saved.activeId, true);
     this.syncActivePlanViewerStatus();
   }
 
   private getActivePlanViewer(): PlanViewerTab | null {
-    const activeId = this.docPane?.getActiveTabId();
+    const activeId = this.rightPanel?.getActiveTabId();
     if (!activeId) return null;
-    const found = this.docPane.getTabs().find((t) => t.id === activeId);
+    const found = this.rightPanel.getController(activeId);
     return found instanceof PlanViewerTab ? found : null;
   }
 
@@ -4874,11 +5067,13 @@ export class WorkspaceController {
   private openPlanInPane(cur: SessionViewState, path: string, title: string): void {
     const sessionId = cur.handle.sessionId;
     const tabId = `plan:${path}`;
-    const existing = this.docPane
-      .getTabs()
-      .find((t): t is PlanViewerTab => t instanceof PlanViewerTab && t.id === tabId);
-    if (existing) {
-      this.docPane.open(existing);
+    const existing = this.rightPanel.getController(tabId);
+    if (existing instanceof PlanViewerTab) {
+      this.rightPanel.openBodyTab(
+        { id: tabId, kind: "plan", title: existing.title, path, closable: true },
+        existing,
+      );
+      this.recordSessionPlanTab(sessionId, existing, tabId);
       this.syncActivePlanViewerStatus();
       return;
     }
@@ -4900,7 +5095,23 @@ export class WorkspaceController {
           .catch((e) => this.showToast(formatError(e), true));
       },
     });
-    this.docPane.open(viewer);
+    this.recordSessionPlanTab(sessionId, viewer, tabId);
+    this.rightPanel.openBodyTab(
+      { id: tabId, kind: "plan", title: viewer.title, path, closable: true },
+      viewer,
+    );
+  }
+
+  private recordSessionPlanTab(sessionId: string, viewer: PlanViewerTab, activeId: string): void {
+    const cur = this.sessionDocTabs.get(sessionId) ?? { tabs: [], activeId };
+    const idx = cur.tabs.findIndex((t) => t.id === viewer.id);
+    if (idx >= 0) {
+      cur.tabs[idx] = viewer;
+    } else {
+      cur.tabs.push(viewer);
+    }
+    cur.activeId = activeId;
+    this.sessionDocTabs.set(sessionId, cur);
   }
 
   private async respondToPlan(

@@ -16,7 +16,36 @@ const (
 	desktopUIStateFile = "desktop-ui.json"
 	uiStateDirPerm     = 0o700
 	uiStateFilePerm    = 0o600
+
+	maxPanelWorkspaces    = 50
+	maxWorkspaceOpenTabs  = 20
+	maxWorkspaceRecents   = 20
+	maxWorkspaceExpanded  = 500
+	minPersistedPaneWidth = 160
+	maxPersistedPaneWidth = 4096
 )
+
+// WorkspacePanelState persists per-workspace right-panel state. OpenTabs and
+// Recents preserve insertion/MRU order rather than sorting alphabetically.
+type WorkspacePanelState struct {
+	OpenTabs  []string `json:"openTabs,omitempty"`
+	ActiveTab string   `json:"activeTab,omitempty"`
+	Expanded  []string `json:"expanded,omitempty"`
+	Recents   []string `json:"recents,omitempty"`
+	LastUsed  int64    `json:"lastUsed,omitempty"`
+}
+
+// PanelUIState persists right-panel geometry and per-workspace explorer state.
+// A nil *PanelUIState in DesktopUIState means the user has never customized the
+// panel (defaulting to Collapsed: true in the frontend).
+type PanelUIState struct {
+	Collapsed    bool                           `json:"collapsed"`
+	CompactWidth int                            `json:"compactWidth,omitempty"`
+	EditorWidth  int                            `json:"editorWidth,omitempty"`
+	TreeWidth    int                            `json:"treeWidth,omitempty"`
+	TreeHidden   bool                           `json:"treeHidden,omitempty"`
+	Workspaces   map[string]WorkspacePanelState `json:"workspaces,omitempty"`
+}
 
 // DesktopUIState persists desktop-only presentation preferences (such as which
 // sidebar project groups are collapsed) across app restarts. Storing this in
@@ -31,6 +60,8 @@ type DesktopUIState struct {
 	// ShowArchivedProjects lists project workspace keys where the user toggled
 	// "Show archived" on in the sidebar.
 	ShowArchivedProjects []string `json:"showArchivedProjects"`
+	// Panel holds collapsible right-panel geometry and per-workspace tabs/tree state.
+	Panel *PanelUIState `json:"panel,omitempty"`
 }
 
 func desktopUIStatePath() (string, error) {
@@ -49,7 +80,107 @@ func normalizeUIState(in DesktopUIState) DesktopUIState {
 		CollapsedProjects:    normalizeKeyList(in.CollapsedProjects),
 		CollapsedHosts:       normalizeKeyList(in.CollapsedHosts),
 		ShowArchivedProjects: normalizeKeyList(in.ShowArchivedProjects),
+		Panel:                normalizePanelState(in.Panel),
 	}
+}
+
+func normalizePanelState(in *PanelUIState) *PanelUIState {
+	if in == nil {
+		return nil
+	}
+	out := &PanelUIState{
+		Collapsed:    in.Collapsed,
+		CompactWidth: clampPersistedWidth(in.CompactWidth),
+		EditorWidth:  clampPersistedWidth(in.EditorWidth),
+		TreeWidth:    clampPersistedWidth(in.TreeWidth),
+		TreeHidden:   in.TreeHidden,
+	}
+	if len(in.Workspaces) > 0 {
+		type keyedWS struct {
+			key string
+			ws  WorkspacePanelState
+		}
+		items := make([]keyedWS, 0, len(in.Workspaces))
+		for rawKey, ws := range in.Workspaces {
+			k := strings.TrimSpace(rawKey)
+			if k == "" {
+				continue
+			}
+			normWS := WorkspacePanelState{
+				OpenTabs:  normalizeOrderedList(ws.OpenTabs, maxWorkspaceOpenTabs),
+				ActiveTab: strings.TrimSpace(ws.ActiveTab),
+				Expanded:  normalizeCappedSortedList(ws.Expanded, maxWorkspaceExpanded),
+				Recents:   normalizeOrderedList(ws.Recents, maxWorkspaceRecents),
+				LastUsed:  max(int64(0), ws.LastUsed),
+			}
+			items = append(items, keyedWS{key: k, ws: normWS})
+		}
+		// Sort by LastUsed descending (key tie-break) to keep the most recent
+		// maxPanelWorkspaces entries bounded on disk.
+		sort.Slice(items, func(i, j int) bool {
+			if items[i].ws.LastUsed != items[j].ws.LastUsed {
+				return items[i].ws.LastUsed > items[j].ws.LastUsed
+			}
+			return items[i].key < items[j].key
+		})
+		if len(items) > maxPanelWorkspaces {
+			items = items[:maxPanelWorkspaces]
+		}
+		if len(items) > 0 {
+			out.Workspaces = make(map[string]WorkspacePanelState, len(items))
+			for _, it := range items {
+				out.Workspaces[it.key] = it.ws
+			}
+		}
+	}
+	return out
+}
+
+func clampPersistedWidth(px int) int {
+	if px <= 0 {
+		return 0
+	}
+	if px < minPersistedPaneWidth {
+		return minPersistedPaneWidth
+	}
+	if px > maxPersistedPaneWidth {
+		return maxPersistedPaneWidth
+	}
+	return px
+}
+
+func normalizeOrderedList(in []string, capCount int) []string {
+	if len(in) == 0 || capCount <= 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, min(len(in), capCount))
+	out := make([]string, 0, min(len(in), capCount))
+	for _, raw := range in {
+		v := strings.TrimSpace(raw)
+		if v == "" {
+			continue
+		}
+		if _, dup := seen[v]; dup {
+			continue
+		}
+		seen[v] = struct{}{}
+		out = append(out, v)
+		if len(out) >= capCount {
+			break
+		}
+	}
+	return out
+}
+
+func normalizeCappedSortedList(in []string, capCount int) []string {
+	sorted := normalizeKeyList(in)
+	if len(sorted) == 0 {
+		return nil
+	}
+	if len(sorted) > capCount {
+		sorted = sorted[:capCount]
+	}
+	return sorted
 }
 
 // normalizeKeyList trims, drops blanks, dedupes, and sorts so the persisted

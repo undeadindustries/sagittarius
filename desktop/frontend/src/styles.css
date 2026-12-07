@@ -50,11 +50,22 @@ body {
 
 .sag-shell {
   display: grid;
-  grid-template-columns: 18.5rem minmax(0, 1fr);
+  grid-template-columns: 18.5rem minmax(0, 1fr) 44px;
   grid-template-rows: minmax(0, 1fr);
   height: 100vh;
   overflow: hidden;
   isolation: isolate;
+}
+
+/* Native window frames on Linux and Windows do not need macOS traffic-light clearance. */
+.sag-shell[data-os="linux"] .sag-sidebar,
+.sag-shell[data-os="windows"] .sag-sidebar {
+  padding-top: 0.65rem;
+}
+
+.sag-shell[data-os="linux"] .sag-topbar,
+.sag-shell[data-os="windows"] .sag-topbar {
+  padding-top: 0.65rem;
 }
 
 /* Window drag regions. WKWebView (macOS) and WebKitGTK ignore
@@ -1313,10 +1324,14 @@ dialog.sag-dialog.sag-confirm-dialog {
   border-color: var(--sag-purple-dim);
 }
 
-/* ── Right-side document pane ─────────────────────────────────────────────── */
+/* ── Collapsible Right Panel (Cursor-style rail + tabs + explorer) ────────── */
 
 .sag-shell {
-  --sag-pane-w: 520px;
+  --sag-pane-w: 280px;
+}
+
+.sag-shell[data-pane="rail"] {
+  grid-template-columns: 18.5rem minmax(0, 1fr) 44px;
 }
 
 .sag-shell[data-pane="open"] {
@@ -1336,16 +1351,81 @@ dialog.sag-dialog.sag-confirm-dialog {
   cursor: col-resize;
 }
 
-.sag-pane-splitter {
+/* Collapsed 44px vertical icon rail */
+.sag-right-rail {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  padding-top: 28px;
+  background-color: var(--sag-bg-main);
+  border-left: 1px solid var(--sag-border);
+  min-height: 0;
+}
+
+.sag-shell[data-os="linux"] .sag-right-rail,
+.sag-shell[data-os="windows"] .sag-right-rail {
+  padding-top: 0.55rem;
+}
+
+.sag-right-rail-pill {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 0.25rem;
+  padding: 0.3rem 0.2rem;
+  background-color: var(--sag-bg-sidebar);
+  border: 1px solid var(--sag-border);
+  border-radius: 10px;
+}
+
+.sag-rail-plan-slot {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 0.25rem;
+}
+
+.sag-rail-plan-slot:empty {
+  display: none;
+}
+
+.sag-rail-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--bs-secondary-color);
+  cursor: pointer;
+}
+
+.sag-rail-btn:hover,
+.sag-rail-btn:focus-visible {
+  background-color: var(--sag-bg-elevated);
+  color: var(--bs-body-color);
+}
+
+.sag-rail-plan-btn {
+  color: var(--sag-accent);
+}
+
+.sag-pane-splitter,
+.sag-rpanel-tree-splitter {
   width: 6px;
   cursor: col-resize;
   background: transparent;
   position: relative;
   z-index: 5;
   outline: none;
+  flex: 0 0 6px;
 }
 
-.sag-pane-splitter::after {
+.sag-pane-splitter::after,
+.sag-rpanel-tree-splitter::after {
   content: "";
   position: absolute;
   top: 0;
@@ -1358,7 +1438,10 @@ dialog.sag-dialog.sag-confirm-dialog {
 
 .sag-pane-splitter:hover::after,
 .sag-pane-splitter:focus-visible::after,
-.sag-pane-splitter.is-dragging::after {
+.sag-pane-splitter.is-dragging::after,
+.sag-rpanel-tree-splitter:hover::after,
+.sag-rpanel-tree-splitter:focus-visible::after,
+.sag-rpanel-tree-splitter.is-dragging::after {
   left: 1px;
   width: 3px;
   background-color: var(--sag-accent);
@@ -1371,7 +1454,7 @@ dialog.sag-dialog.sag-confirm-dialog {
   z-index: calc(var(--z-popup) + 5);
 }
 
-.sag-doc-pane {
+.sag-right-panel {
   display: flex;
   flex-direction: column;
   min-width: 0;
@@ -1381,7 +1464,7 @@ dialog.sag-dialog.sag-confirm-dialog {
   outline: none;
 }
 
-.sag-shell[data-pane="drawer"] > .sag-doc-pane {
+.sag-shell[data-pane="drawer"] > .sag-right-panel {
   position: fixed;
   top: 0;
   right: 0;
@@ -1391,94 +1474,443 @@ dialog.sag-dialog.sag-confirm-dialog {
   box-shadow: -8px 0 28px rgba(0, 0, 0, 0.5);
 }
 
-.sag-doc-pane-header {
+.sag-rpanel-header {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 0.5rem;
+  gap: 0.4rem;
   min-height: 2.6rem;
-  padding: 0.35rem 0.65rem;
+  padding: 24px 0.55rem 0.35rem 0.55rem;
   background-color: var(--sag-bg-sidebar);
   border-bottom: 1px solid var(--sag-border);
 }
 
-.sag-doc-tabs {
+.sag-shell[data-os="linux"] .sag-rpanel-header,
+.sag-shell[data-os="windows"] .sag-rpanel-header {
+  padding-top: 0.35rem;
+}
+
+.sag-rpanel-tabs-wrap {
   display: flex;
   align-items: center;
-  gap: 0.3rem;
+  gap: 0.25rem;
   min-width: 0;
-  overflow-x: auto;
   flex: 1 1 auto;
 }
 
-.sag-doc-tab {
+.sag-rpanel-tabs {
+  display: flex;
+  align-items: center;
+  gap: 0.2rem;
+  min-width: 0;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.sag-rpanel-tabs::-webkit-scrollbar {
+  display: none;
+}
+
+.sag-rpanel-tab {
   display: inline-flex;
   align-items: center;
   gap: 0.25rem;
-  max-width: 16rem;
+  max-width: 14rem;
   padding: 0.2rem 0.45rem;
   border-radius: 6px;
   border: 1px solid transparent;
   background: transparent;
   color: var(--bs-secondary-color);
   font-size: 0.82rem;
+  flex-shrink: 0;
 }
 
-.sag-doc-tab.is-active {
+.sag-rpanel-tab.is-active {
   background-color: var(--sag-bg-surface);
   border-color: var(--sag-border);
   color: var(--bs-body-color);
 }
 
-.sag-doc-tab-title {
+.sag-rpanel-tab-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
   background: transparent;
   border: 0;
   color: inherit;
   padding: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  min-width: 0;
   cursor: pointer;
   font-size: inherit;
 }
 
-.sag-doc-tab-close,
-.sag-doc-action-btn {
+.sag-rpanel-tab-btn.is-preview .sag-rpanel-tab-label {
+  font-style: italic;
+}
+
+.sag-rpanel-tab-btn.is-deleted .sag-rpanel-tab-label {
+  text-decoration: line-through;
+  opacity: 0.72;
+}
+
+.sag-rpanel-tab-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sag-rpanel-dirty-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background-color: var(--sag-accent);
+  flex-shrink: 0;
+}
+
+.sag-rpanel-tab-close {
   background: transparent;
   border: 0;
   color: var(--bs-secondary-color);
   border-radius: 4px;
   cursor: pointer;
-  padding: 0.1rem 0.35rem;
+  padding: 0 0.25rem;
   line-height: 1.1;
   font-size: 0.9rem;
 }
 
-.sag-doc-tab-close:hover,
-.sag-doc-action-btn:hover,
-.sag-doc-tab-close:focus-visible,
-.sag-doc-action-btn:focus-visible {
+.sag-rpanel-tab-close:hover,
+.sag-rpanel-tab-close:focus-visible {
   background-color: var(--sag-bg-elevated);
   color: var(--bs-body-color);
 }
 
-.sag-doc-actions {
+.sag-rpanel-window-actions {
   display: flex;
   align-items: center;
-  gap: 0.2rem;
+  gap: 0.15rem;
   flex-shrink: 0;
 }
 
-.sag-doc-pane-body {
+.sag-rpanel-icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--bs-secondary-color);
+  cursor: pointer;
+}
+
+.sag-rpanel-icon-btn:hover:not(:disabled),
+.sag-rpanel-icon-btn:focus-visible:not(:disabled),
+.sag-rpanel-icon-btn.is-active {
+  background-color: var(--sag-bg-elevated);
+  color: var(--bs-body-color);
+}
+
+.sag-rpanel-icon-btn:disabled {
+  opacity: 0.35;
+  cursor: default;
+}
+
+/* Sub-header navigation + breadcrumbs */
+.sag-rpanel-navbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.4rem;
+  padding: 0.28rem 0.55rem;
+  background-color: var(--sag-bg-sidebar);
+  border-bottom: 1px solid var(--sag-border);
+  min-height: 2rem;
+}
+
+.sag-rpanel-nav-left {
+  display: flex;
+  align-items: center;
+  gap: 0.2rem;
+  min-width: 0;
   flex: 1 1 auto;
+}
+
+.sag-rpanel-nav-right {
+  display: flex;
+  align-items: center;
+  gap: 0.15rem;
+  flex-shrink: 0;
+}
+
+.sag-rpanel-breadcrumbs {
+  display: flex;
+  align-items: center;
+  gap: 0.25rem;
+  min-width: 0;
+  overflow: hidden;
+  font-size: 0.78rem;
+  margin-left: 0.25rem;
+}
+
+.sag-breadcrumb-sep {
+  color: var(--bs-secondary-color);
+  opacity: 0.65;
+}
+
+.sag-breadcrumb-btn {
+  background: transparent;
+  border: 0;
+  color: var(--bs-secondary-color);
+  padding: 0.05rem 0.2rem;
+  border-radius: 4px;
+  cursor: pointer;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.sag-breadcrumb-btn:hover,
+.sag-breadcrumb-btn:focus-visible {
+  background-color: var(--sag-bg-elevated);
+  color: var(--bs-body-color);
+}
+
+.sag-breadcrumb-current {
+  color: var(--bs-body-color);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* Split body: [Content] | [Tree] */
+.sag-rpanel-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  min-width: 0;
+  display: flex;
+  flex-direction: row;
+  overflow: hidden;
+}
+
+.sag-rpanel-content-host {
+  flex: 1 1 0;
+  min-width: 0;
   min-height: 0;
   display: flex;
   flex-direction: column;
   overflow: hidden;
 }
 
+.sag-rpanel-tabpanel {
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.sag-rpanel-tree-col {
+  position: relative;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  background-color: var(--sag-bg-sidebar);
+  border-left: 1px solid var(--sag-border);
+  overflow: hidden;
+}
+
+.sag-rpanel-content-host[hidden] ~ .sag-rpanel-tree-col {
+  border-left: 0;
+}
+
+/* Files Home view (search + New File + Recents) */
+.sag-files-home {
+  flex: 1 1 auto;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  position: relative;
+  padding: 2rem 1.5rem;
+}
+
+.sag-files-home-inner {
+  max-width: 24rem;
+  margin: 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 0.9rem;
+}
+
+.sag-files-home-search {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  width: 100%;
+  padding: 0.45rem 0.75rem;
+  border-radius: 999px;
+  border: 1px solid var(--sag-border);
+  background-color: var(--sag-bg-surface);
+  color: var(--bs-secondary-color);
+  cursor: pointer;
+  font-size: 0.85rem;
+  text-align: left;
+}
+
+.sag-files-home-search:hover,
+.sag-files-home-search:focus-visible {
+  border-color: var(--sag-accent);
+  color: var(--bs-body-color);
+}
+
+.sag-files-home-search-placeholder {
+  flex: 1 1 auto;
+}
+
+.sag-files-home-kbd {
+  font-size: 0.72rem;
+  background-color: var(--sag-bg-elevated);
+  color: var(--bs-secondary-color);
+  padding: 0.1rem 0.35rem;
+  border-radius: 4px;
+}
+
+.sag-files-home-action {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
+  align-self: flex-start;
+  background: transparent;
+  border: 0;
+  color: var(--bs-body-color);
+  padding: 0.3rem 0.45rem;
+  border-radius: 6px;
+  font-size: 0.85rem;
+  cursor: pointer;
+}
+
+.sag-files-home-action:hover,
+.sag-files-home-action:focus-visible {
+  background-color: var(--sag-bg-elevated);
+}
+
+.sag-files-home-recents {
+  margin-top: 0.4rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+}
+
+.sag-files-home-section-title {
+  font-size: 0.76rem;
+  font-weight: 600;
+  color: var(--bs-secondary-color);
+  padding: 0 0.4rem;
+}
+
+.sag-files-home-empty {
+  font-size: 0.8rem;
+  color: var(--bs-secondary-color);
+  margin: 0.25rem 0.4rem;
+}
+
+.sag-files-home-recent-row {
+  display: flex;
+  align-items: center;
+  gap: 0.45rem;
+  width: 100%;
+  padding: 0.28rem 0.45rem;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--bs-body-color);
+  cursor: pointer;
+  font-size: 0.82rem;
+  text-align: left;
+}
+
+.sag-files-home-recent-row:hover,
+.sag-files-home-recent-row:focus-visible {
+  background-color: var(--sag-bg-elevated);
+}
+
+.sag-files-home-recent-name {
+  white-space: nowrap;
+}
+
+.sag-files-home-recent-dir {
+  color: var(--bs-secondary-color);
+  font-size: 0.75rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Entry icons & stubs */
+.sag-entry-icon {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  flex-shrink: 0;
+  color: var(--bs-secondary-color);
+}
+
+.sag-file-glyph {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 0.62rem;
+  font-weight: 700;
+  line-height: 1;
+  letter-spacing: -0.03em;
+}
+
+.sag-symlink-badge {
+  position: absolute;
+  right: -2px;
+  bottom: -2px;
+  font-size: 0.55rem;
+  line-height: 1;
+  color: var(--bs-secondary-color);
+}
+
+.sag-rpanel-stub {
+  flex: 1 1 auto;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 0.5rem;
+  padding: 2rem;
+  text-align: center;
+  color: var(--bs-secondary-color);
+}
+
+.sag-rpanel-stub-title {
+  font-size: 0.95rem;
+  font-weight: 600;
+  color: var(--bs-body-color);
+  margin: 0.2rem 0 0 0;
+}
+
+.sag-rpanel-stub-copy {
+  font-size: 0.82rem;
+  max-width: 24rem;
+  margin: 0;
+}
+
+.sag-tree-empty-hint {
+  padding: 1rem 0.8rem;
+  font-size: 0.8rem;
+  color: var(--bs-secondary-color);
+}
+
 @media (prefers-reduced-motion: reduce) {
-  .sag-pane-splitter::after {
+  .sag-pane-splitter::after,
+  .sag-rpanel-tree-splitter::after {
     transition: none;
   }
 }

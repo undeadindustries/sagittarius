@@ -1,0 +1,385 @@
+/**
+ * Pure tab-strip, preview-vs-pinned, navigation history, and path-remap model
+ * for the Desktop right panel. DOM-free for deterministic Node unit tests.
+ */
+
+export type PanelTabKind = "files" | "file" | "plan" | "changes" | "terminal";
+
+export const FILES_TAB_ID = "files";
+export const CHANGES_TAB_ID = "changes";
+export const TERMINAL_TAB_ID = "terminal";
+export const MAX_NAV_HISTORY = 50;
+
+export interface PanelTabDescriptor {
+  id: string;
+  kind: PanelTabKind;
+  title: string;
+  /** Root-relative forward-slash path for `file` and `plan` tabs. */
+  path?: string | undefined;
+  /** Preview tabs render in italics and are replaced by the next single-click open. */
+  preview?: boolean | undefined;
+  /** Unsaved buffer indicator dot. */
+  dirty?: boolean | undefined;
+  /** File was deleted on disk while open. */
+  deleted?: boolean | undefined;
+  /** Closable via × or Cmd/Ctrl+W (false for the pinned Files home tab). */
+  closable: boolean;
+}
+
+export interface BreadcrumbSegment {
+  label: string;
+  /** Root-relative folder path for directory segments; undefined on the leaf or non-file tab. */
+  dirPath?: string | undefined;
+  isCurrent: boolean;
+}
+
+export function fileTabId(relPath: string): string {
+  return `file:${relPath}`;
+}
+
+export function planTabId(relPath: string): string {
+  return `plan:${relPath}`;
+}
+
+export function parseFileTabPath(tabId: string): string | null {
+  return tabId.startsWith("file:") ? tabId.slice("file:".length) : null;
+}
+
+export function baseNameOfRel(relPath: string): string {
+  const clean = relPath.replace(/\/+$/, "");
+  const idx = clean.lastIndexOf("/");
+  return idx >= 0 ? clean.slice(idx + 1) : clean;
+}
+
+/** Creates the always-present pinned Files home tab descriptor. */
+export function createFilesHomeTab(): PanelTabDescriptor {
+  return {
+    id: FILES_TAB_ID,
+    kind: "files",
+    title: "Files",
+    closable: false,
+  };
+}
+
+/**
+ * Pure state container for right-panel tabs and back/forward navigation history.
+ */
+export class PanelTabStore {
+  private tabs: PanelTabDescriptor[] = [createFilesHomeTab()];
+  private activeId: string = FILES_TAB_ID;
+  private backStack: string[] = [];
+  private forwardStack: string[] = [];
+
+  public getTabs(): readonly PanelTabDescriptor[] {
+    return this.tabs;
+  }
+
+  public getActiveId(): string {
+    return this.activeId;
+  }
+
+  public getActiveTab(): PanelTabDescriptor {
+    return this.tabs.find((t) => t.id === this.activeId) ?? this.tabs[0] ?? createFilesHomeTab();
+  }
+
+  public findTab(id: string): PanelTabDescriptor | undefined {
+    return this.tabs.find((t) => t.id === id);
+  }
+
+  /** Returns true when any content tab other than the Files home tab is active. */
+  public isEditorTierActive(): boolean {
+    return this.getActiveTab().kind !== "files";
+  }
+
+  /**
+   * Opens or activates a tab. Single-click file opens pass `preview: true`,
+   * replacing any existing unmodified preview file tab in place (VS Code model).
+   * Opening an already-open preview tab with `preview: false` pins it.
+   */
+  public openTab(next: PanelTabDescriptor): { evictedTabId: string | null } {
+    let evictedTabId: string | null = null;
+    const existingIdx = this.tabs.findIndex((t) => t.id === next.id);
+
+    if (existingIdx >= 0) {
+      const cur = this.tabs[existingIdx];
+      if (cur) {
+        this.tabs[existingIdx] = {
+          ...cur,
+          title: next.title,
+          path: next.path ?? cur.path,
+          // Opening with preview=false pins an existing preview tab; once pinned, stay pinned.
+          preview: Boolean(cur.preview && next.preview),
+        };
+      }
+      this.activateInternal(next.id, true);
+      return { evictedTabId: null };
+    }
+
+    if (next.kind === "file" && next.preview) {
+      const previewIdx = this.tabs.findIndex(
+        (t) => t.kind === "file" && t.preview && !t.dirty,
+      );
+      if (previewIdx >= 0) {
+        const old = this.tabs[previewIdx];
+        if (old) {
+          evictedTabId = old.id;
+        }
+        this.tabs[previewIdx] = { ...next };
+        this.activateInternal(next.id, true);
+        return { evictedTabId };
+      }
+    }
+
+    this.tabs.push({ ...next });
+    this.activateInternal(next.id, true);
+    return { evictedTabId: null };
+  }
+
+  /** Pins a preview tab so subsequent single-click opens will not replace it. */
+  public pinTab(id: string): boolean {
+    const tab = this.tabs.find((t) => t.id === id);
+    if (!tab || !tab.preview) return false;
+    tab.preview = false;
+    return true;
+  }
+
+  /** Marks a file tab dirty (also pinning it automatically, matching VS Code/Zed). */
+  public setTabDirty(id: string, dirty: boolean): boolean {
+    const tab = this.tabs.find((t) => t.id === id);
+    if (!tab) return false;
+    const changed = Boolean(tab.dirty) !== dirty || (dirty && Boolean(tab.preview));
+    tab.dirty = dirty;
+    if (dirty) {
+      tab.preview = false;
+    }
+    return changed;
+  }
+
+  /** Marks or clears the deleted-on-disk badge on an open file tab. */
+  public setTabDeleted(id: string, deleted: boolean): boolean {
+    const tab = this.tabs.find((t) => t.id === id);
+    if (!tab || Boolean(tab.deleted) === deleted) return false;
+    tab.deleted = deleted;
+    return true;
+  }
+
+  public activate(id: string): boolean {
+    if (!this.tabs.some((t) => t.id === id)) return false;
+    this.activateInternal(id, true);
+    return true;
+  }
+
+  /** Closes a closable tab and activates the nearest neighbor (or prior history tab). */
+  public closeTab(id: string): boolean {
+    const idx = this.tabs.findIndex((t) => t.id === id);
+    if (idx < 0) return false;
+    const target = this.tabs[idx];
+    if (!target || !target.closable) return false;
+
+    this.tabs.splice(idx, 1);
+    this.backStack = this.backStack.filter((h) => h !== id);
+    this.forwardStack = this.forwardStack.filter((h) => h !== id);
+
+    if (this.tabs.length === 0) {
+      this.tabs.push(createFilesHomeTab());
+    }
+    if (this.activeId === id) {
+      const neighbor = this.tabs[Math.min(idx, this.tabs.length - 1)] ?? this.tabs[0];
+      this.activeId = neighbor ? neighbor.id : FILES_TAB_ID;
+    }
+    return true;
+  }
+
+  /**
+   * Replaces only session-scoped `plan:*` tabs while keeping workspace-scoped
+   * `Files` and `file:*` tabs intact across session switches in the same project.
+   */
+  public replacePlanTabs(planTabs: readonly PanelTabDescriptor[], preferredActiveId: string | null): string[] {
+    const removedIds: string[] = [];
+    const nextPlanIds = new Set(planTabs.map((t) => t.id));
+    for (const t of this.tabs) {
+      if (t.kind === "plan" && !nextPlanIds.has(t.id)) {
+        removedIds.push(t.id);
+      }
+    }
+    this.tabs = this.tabs.filter((t) => t.kind !== "plan");
+    for (const pt of planTabs) {
+      this.tabs.push({ ...pt, kind: "plan", closable: true });
+    }
+    if (removedIds.length > 0) {
+      const removedSet = new Set(removedIds);
+      this.backStack = this.backStack.filter((id) => !removedSet.has(id));
+      this.forwardStack = this.forwardStack.filter((id) => !removedSet.has(id));
+    }
+    if (preferredActiveId && this.tabs.some((t) => t.id === preferredActiveId)) {
+      this.activeId = preferredActiveId;
+    } else if (!this.tabs.some((t) => t.id === this.activeId)) {
+      this.activeId = this.tabs[this.tabs.length - 1]?.id ?? FILES_TAB_ID;
+    }
+    return removedIds;
+  }
+
+  /**
+   * Replaces workspace-scoped `file:*` tabs when switching to a different
+   * workspace root, returning evicted tab IDs so DOM bodies can be disposed.
+   */
+  public replaceWorkspaceFileTabs(
+    filePaths: readonly string[],
+    preferredActiveTab: string | undefined,
+  ): string[] {
+    const wantedIds = new Set(filePaths.map((p) => fileTabId(p)));
+    const removedIds: string[] = [];
+    for (const t of this.tabs) {
+      if (t.kind === "file" && !wantedIds.has(t.id)) {
+        removedIds.push(t.id);
+      }
+    }
+    const keptNonFile = this.tabs.filter((t) => t.kind !== "file");
+    const restoredFiles: PanelTabDescriptor[] = filePaths.map((rel) => ({
+      id: fileTabId(rel),
+      kind: "file",
+      title: baseNameOfRel(rel),
+      path: rel,
+      preview: false,
+      closable: true,
+    }));
+    // Keep Files home first, then restored file tabs, then any plan/stub tabs.
+    const home = keptNonFile.find((t) => t.id === FILES_TAB_ID) ?? createFilesHomeTab();
+    const others = keptNonFile.filter((t) => t.id !== FILES_TAB_ID);
+    this.tabs = [home, ...restoredFiles, ...others];
+    this.backStack = [];
+    this.forwardStack = [];
+
+    if (preferredActiveTab && this.tabs.some((t) => t.id === preferredActiveTab)) {
+      this.activeId = preferredActiveTab;
+    } else {
+      this.activeId = FILES_TAB_ID;
+    }
+    return removedIds;
+  }
+
+  /**
+   * Remaps open `file:*` tabs and navigation history when a file or folder is
+   * renamed or moved from `fromRel` to `toRel`.
+   */
+  public remapPaths(fromRel: string, toRel: string): Array<{ oldId: string; newId: string; newPath: string }> {
+    const remapped: Array<{ oldId: string; newId: string; newPath: string }> = [];
+    const prefix = `${fromRel}/`;
+
+    for (const tab of this.tabs) {
+      if (tab.kind !== "file" || !tab.path) continue;
+      let nextPath: string | null = null;
+      if (tab.path === fromRel) {
+        nextPath = toRel;
+      } else if (tab.path.startsWith(prefix)) {
+        nextPath = `${toRel}/${tab.path.slice(prefix.length)}`;
+      }
+      if (nextPath !== null) {
+        const oldId = tab.id;
+        const newId = fileTabId(nextPath);
+        tab.id = newId;
+        tab.path = nextPath;
+        tab.title = baseNameOfRel(nextPath);
+        if (this.activeId === oldId) {
+          this.activeId = newId;
+        }
+        this.backStack = this.backStack.map((id) => (id === oldId ? newId : id));
+        this.forwardStack = this.forwardStack.map((id) => (id === oldId ? newId : id));
+        remapped.push({ oldId, newId, newPath: nextPath });
+      }
+    }
+    return remapped;
+  }
+
+  public canGoBack(): boolean {
+    return this.backStack.some((id) => id !== this.activeId && this.tabs.some((t) => t.id === id));
+  }
+
+  public canGoForward(): boolean {
+    return this.forwardStack.some((id) => id !== this.activeId && this.tabs.some((t) => t.id === id));
+  }
+
+  public goBack(): string | null {
+    while (this.backStack.length > 0) {
+      const prev = this.backStack.pop();
+      if (prev && prev !== this.activeId && this.tabs.some((t) => t.id === prev)) {
+        this.pushBounded(this.forwardStack, this.activeId);
+        this.activeId = prev;
+        return prev;
+      }
+    }
+    return null;
+  }
+
+  public goForward(): string | null {
+    while (this.forwardStack.length > 0) {
+      const next = this.forwardStack.pop();
+      if (next && next !== this.activeId && this.tabs.some((t) => t.id === next)) {
+        this.pushBounded(this.backStack, this.activeId);
+        this.activeId = next;
+        return next;
+      }
+    }
+    return null;
+  }
+
+  /** Persisted file paths for non-preview `file:*` tabs in strip order. */
+  public persistedOpenFilePaths(): string[] {
+    const out: string[] = [];
+    for (const t of this.tabs) {
+      if (t.kind === "file" && t.path && !t.preview) {
+        out.push(t.path);
+      }
+    }
+    return out;
+  }
+
+  private activateInternal(nextId: string, recordHistory: boolean): void {
+    if (this.activeId === nextId) return;
+    if (recordHistory && this.activeId) {
+      this.pushBounded(this.backStack, this.activeId);
+      this.forwardStack = [];
+    }
+    this.activeId = nextId;
+  }
+
+  private pushBounded(stack: string[], id: string): void {
+    if (stack[stack.length - 1] === id) return;
+    stack.push(id);
+    if (stack.length > MAX_NAV_HISTORY) {
+      stack.splice(0, stack.length - MAX_NAV_HISTORY);
+    }
+  }
+}
+
+/** Builds clickable breadcrumb segments for the active tab. */
+export function buildBreadcrumbs(
+  tab: PanelTabDescriptor,
+  workspaceLabel: string,
+): BreadcrumbSegment[] {
+  if (tab.kind === "file" || tab.kind === "plan") {
+    const rel = (tab.path ?? tab.title).replace(/^\/+|\/+$/g, "");
+    const parts = rel.split("/").filter((p) => p.length > 0);
+    if (parts.length === 0) {
+      return [{ label: tab.title, isCurrent: true }];
+    }
+    return parts.map((seg, idx) => {
+      const isLast = idx === parts.length - 1;
+      if (isLast) {
+        return { label: seg, isCurrent: true };
+      }
+      return {
+        label: seg,
+        dirPath: parts.slice(0, idx + 1).join("/"),
+        isCurrent: false,
+      };
+    });
+  }
+  if (tab.kind === "changes") {
+    return [{ label: "Changes", isCurrent: true }];
+  }
+  if (tab.kind === "terminal") {
+    return [{ label: "Terminal", isCurrent: true }];
+  }
+  return [{ label: workspaceLabel || "Files", dirPath: "", isCurrent: true }];
+}

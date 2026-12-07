@@ -737,12 +737,31 @@ export interface LaunchFlags {
   workDir?: string;
 }
 
+export interface WorkspacePanelState {
+  openTabs?: string[] | undefined;
+  activeTab?: string | undefined;
+  expanded?: string[] | undefined;
+  recents?: string[] | undefined;
+  lastUsed?: number | undefined;
+}
+
+export interface PanelUIState {
+  collapsed: boolean;
+  compactWidth?: number | undefined;
+  editorWidth?: number | undefined;
+  treeWidth?: number | undefined;
+  treeHidden?: boolean | undefined;
+  workspaces?: Record<string, WorkspacePanelState> | undefined;
+}
+
 export interface DesktopUIState {
   collapsedProjects: string[];
   /** Folded sidebar server groups: "local" or an SSH host profile ID. */
   collapsedHosts?: string[];
   /** Project workspace keys with "Show archived" toggled on. */
   showArchivedProjects?: string[];
+  /** Right-panel geometry and per-workspace explorer state. */
+  panel?: PanelUIState | undefined;
 }
 
 export interface BootstrapResult {

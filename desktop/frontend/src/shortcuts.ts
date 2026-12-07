@@ -32,7 +32,15 @@ export type ShortcutAction =
   | "request-debug"
   | "zoom-in"
   | "zoom-out"
-  | "zoom-reset";
+  | "zoom-reset"
+  | "toggle-right-panel"
+  | "focus-files"
+  | "quick-open"
+  | "file-save"
+  | "edit-undo"
+  | "edit-redo"
+  | "panel-back"
+  | "panel-forward";
 
 /** Interaction modes in TUI cycle order (internal/modes.CycleMode). */
 export const MODE_CYCLE = ["agent", "plan", "ask", "debug"] as const;
@@ -85,6 +93,8 @@ export function shortcutAction(
     if (key === ",") return "open-settings";
     if (key === "n") return "new-session";
     if (key === "o") return "open-project";
+    if (key === "p") return "quick-open";
+    if (key === "s") return "file-save";
     if (key === "-" || ev.code === "Minus" || ev.code === "NumpadSubtract") return "zoom-out";
     if (key === "0" || ev.code === "Digit0" || ev.code === "Numpad0") return "zoom-reset";
   }
@@ -97,6 +107,7 @@ export function shortcutAction(
     if (key === "n" || ev.code === "KeyN") return "new-temp-session";
     if (key === "o" || ev.code === "KeyO") return "open-remote-project";
     if (key === "r" || ev.code === "KeyR") return "open-sessions";
+    if (key === "e" || ev.code === "KeyE") return "focus-files";
   }
   // Option rewrites `key` on macOS (Option+N types "˜"), so match the code
   // there. On Windows and Linux, AltGr arrives as Ctrl+Alt and types a
@@ -105,6 +116,11 @@ export function shortcutAction(
   if (primary && ev.altKey && !ev.shiftKey && !ev.altGraph && ev.code === "KeyN") {
     if (isMac || key === "n" || ev.key.length > 1) {
       return "new-workspace";
+    }
+  }
+  if (primary && ev.altKey && !ev.shiftKey && !ev.altGraph && ev.code === "KeyB") {
+    if (isMac || key === "b" || ev.key.length > 1) {
+      return "toggle-right-panel";
     }
   }
   const plainAlt = ev.altKey && !ev.metaKey && !ev.ctrlKey && !ev.shiftKey;
@@ -120,12 +136,18 @@ export function shortcutAction(
     if (ev.code === "KeyT") return "toggle-thinking";
     if (ev.code === "Slash") return "next-model";
     if (ev.code === "KeyB" && !(isMac && inTextField)) return "open-bgproc";
+    if (isMac && ev.code === "Minus") return "panel-back";
   }
   if (ctrlOnly && ev.shiftKey) {
     if (ev.code === "KeyM") return "cycle-mode";
     if (ev.code === "KeyD") return "request-debug";
     if (ev.code === "Slash") return "prev-model";
     if (ev.code === "KeyP" && isMac) return "prev-model";
+    if (isMac && ev.code === "Minus") return "panel-forward";
+  }
+  if (!isMac && plainAlt) {
+    if (ev.code === "ArrowLeft") return "panel-back";
+    if (ev.code === "ArrowForward" || ev.code === "ArrowRight") return "panel-forward";
   }
   return null;
 }

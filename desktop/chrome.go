@@ -66,6 +66,12 @@ func setupApplicationMenu(app *application.App, win *application.WebviewWindow) 
 		focusAndEmitMenu(app, win, "open-sessions")
 	})
 	fileMenu.AddSeparator()
+	fileMenu.Add("Quick Open...").SetAccelerator("CmdOrCtrl+P").OnClick(func(_ *application.Context) {
+		focusAndEmitMenu(app, win, "quick-open")
+	})
+	fileMenu.Add("Save").SetAccelerator("CmdOrCtrl+S").OnClick(func(_ *application.Context) {
+		focusAndEmitMenu(app, win, "file-save")
+	})
 	fileMenu.Add("Command Palette...").SetAccelerator("CmdOrCtrl+K").OnClick(func(_ *application.Context) {
 		focusAndEmitMenu(app, win, "command-palette")
 	})
@@ -84,7 +90,7 @@ func setupApplicationMenu(app *application.App, win *application.WebviewWindow) 
 		})
 	}
 
-	menu.Append(application.NewMenuFromItems(application.NewEditMenu()))
+	appendEditMenu(menu, app, win)
 
 	sessionMenu := menu.AddSubmenu("Session")
 	sessionMenu.Add("Switch Model...").SetAccelerator("CmdOrCtrl+M").OnClick(func(_ *application.Context) {
@@ -123,6 +129,19 @@ func setupApplicationMenu(app *application.App, win *application.WebviewWindow) 
 	})
 
 	viewMenu := menu.AddSubmenu("View")
+	togglePanelItem := viewMenu.Add("Toggle Right Panel")
+	// Avoid registering Ctrl+Alt+B as a native menu accelerator on Windows/Linux
+	// where AltGr+B uses Ctrl+Alt on international keyboard layouts.
+	if runtime.GOOS == "darwin" {
+		togglePanelItem.SetAccelerator("CmdOrCtrl+Alt+B")
+	}
+	togglePanelItem.OnClick(func(_ *application.Context) {
+		focusAndEmitMenu(app, win, "toggle-right-panel")
+	})
+	viewMenu.Add("Focus Files Explorer").SetAccelerator("CmdOrCtrl+Shift+E").OnClick(func(_ *application.Context) {
+		focusAndEmitMenu(app, win, "focus-files")
+	})
+	viewMenu.AddSeparator()
 	viewMenu.Add("Increase Font Size").SetAccelerator("CmdOrCtrl+=").OnClick(func(_ *application.Context) {
 		focusAndEmitMenu(app, win, "zoom-in")
 	})
@@ -214,6 +233,31 @@ func setupNotificationClicks(app *application.App, win *application.WebviewWindo
 			}
 		})
 	})
+}
+
+func appendEditMenu(menu *application.Menu, app *application.App, win *application.WebviewWindow) {
+	editMenu := menu.AddSubmenu("Edit")
+	editMenu.Add("Undo").SetAccelerator("CmdOrCtrl+Z").OnClick(func(_ *application.Context) {
+		focusAndEmitMenu(app, win, "edit-undo")
+	})
+	editMenu.Add("Redo").SetAccelerator("CmdOrCtrl+Shift+Z").OnClick(func(_ *application.Context) {
+		focusAndEmitMenu(app, win, "edit-redo")
+	})
+	editMenu.AddSeparator()
+	editMenu.AddRole(application.Cut)
+	editMenu.AddRole(application.Copy)
+	editMenu.AddRole(application.Paste)
+	if runtime.GOOS == "darwin" {
+		editMenu.AddRole(application.PasteAndMatchStyle)
+		editMenu.AddRole(application.Delete)
+		editMenu.AddRole(application.SelectAll)
+		editMenu.AddSeparator()
+		editMenu.AddRole(application.SpeechMenu)
+	} else {
+		editMenu.AddRole(application.Delete)
+		editMenu.AddSeparator()
+		editMenu.AddRole(application.SelectAll)
+	}
 }
 
 func focusAndEmitMenu(app *application.App, win *application.WebviewWindow, action string) {
