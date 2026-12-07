@@ -28,6 +28,14 @@ LDFLAGS := -ldflags "-X $(MODULE)/internal/version.Version=$(VERSION) \
 	-X $(MODULE)/internal/version.Commit=$(COMMIT) \
 	-X $(MODULE)/internal/version.BuildDate=$(BUILD_DATE)"
 
+# Strip DWARF/symbol tables from cross-compiled SSH companions (-s -w) just like
+# release archives; .go.buildinfo stays intact for ResolveLocalBuild while
+# cutting the binary size on disk (~70 MB -> ~46 MB, ~15 MB gzipped over SSH).
+REMOTE_LDFLAGS := -ldflags "-s -w \
+	-X $(MODULE)/internal/version.Version=$(VERSION) \
+	-X $(MODULE)/internal/version.Commit=$(COMMIT) \
+	-X $(MODULE)/internal/version.BuildDate=$(BUILD_DATE)"
+
 # BUILD_TAGS selects the embedded find_symbol grammar set. grammar_set_core
 # ships the curated Core100 languages (smaller binary) instead of all ~200; the
 # release build (.goreleaser.yaml) uses the same tag. Tests use it too so
@@ -65,7 +73,7 @@ remote-binaries: $(REMOTE_BINARIES)
 
 $(REMOTE_BIN_DIR)/sagittarius-%: go.mod go.sum $(GO_SOURCES) $(VERSION_STAMP)
 	@mkdir -p $(REMOTE_BIN_DIR)
-	CGO_ENABLED=0 GOOS=$(word 1,$(subst -, ,$*)) GOARCH=$(word 2,$(subst -, ,$*)) $(GO) build -tags '$(BUILD_TAGS)' $(LDFLAGS) -o $@ ./cmd/sagittarius
+	CGO_ENABLED=0 GOOS=$(word 1,$(subst -, ,$*)) GOARCH=$(word 2,$(subst -, ,$*)) $(GO) build -tags '$(BUILD_TAGS)' $(REMOTE_LDFLAGS) -o $@ ./cmd/sagittarius
 
 test:
 	$(GO) test -tags '$(BUILD_TAGS)' ./...

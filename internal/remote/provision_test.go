@@ -313,3 +313,44 @@ func TestProbeHostUsesFlagVersionAgainstLegacyBinary(t *testing.T) {
 		t.Fatalf("RemoteVersion = %q, want %q", res.RemoteVersion, "v0.29.7")
 	}
 }
+
+func TestProvisionGzippedUploadDecompressesAndVerifiesSHA256(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX shell fake ssh test")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	remoteHome := t.TempDir()
+	sshBin := writeBareFakeSSH(t, t.TempDir(), remoteHome)
+
+	// Build a highly compressible ~256 KiB payload so we verify gzip transfer +
+	// exact uncompressed installation and execution.
+	localBin := filepath.Join(t.TempDir(), "sagittarius-dev-large")
+	payload := "#!/bin/sh\nif [ \"${1:-}\" = \"--version\" ]; then echo 'v0.30.0-dev'; exit 0; fi\n# " + strings.Repeat("A", 256*1024) + "\n"
+	if err := os.WriteFile(localBin, []byte(payload), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	res, err := remote.Provision(ctx, remote.ProvisionOptions{
+		Profile:             config.RemoteHostProfile{SSH: "alice@devbox"},
+		Confirm:             true,
+		ClientVersion:       "v0.30.0-dev",
+		LocalBinaryOverride: localBin,
+		SSHBinary:           sshBin,
+		ControlDir:          t.TempDir(),
+	})
+	if err != nil {
+		t.Fatalf("Provision(gzip upload): %v", err)
+	}
+	if !res.OK || res.Version != "v0.30.0-dev" {
+		t.Fatalf("Provision result = %+v, want OK and v0.30.0-dev", res)
+	}
+	installed, err := os.ReadFile(filepath.Join(remoteHome, ".sagittarius", "bin", "sagittarius"))
+	if err != nil {
+		t.Fatalf("read installed binary: %v", err)
+	}
+	if string(installed) != payload {
+		t.Fatalf("installed binary len = %d, want exact uncompressed len %d", len(installed), len(payload))
+	}
+}

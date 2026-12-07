@@ -18,6 +18,7 @@ func TestStampedVersion(t *testing.T) {
 	}{
 		{"empty", "", ""},
 		{"makefile", "-X github.com/undeadindustries/sagittarius/internal/version.Version=v0.29.7-78-g5c14c70-dirty -X github.com/undeadindustries/sagittarius/internal/version.Commit=5c14c70", "v0.29.7-78-g5c14c70-dirty"},
+		{"stripped remote companion", "-s -w -X github.com/undeadindustries/sagittarius/internal/version.Version=v0.29.7-106-ge2a0b61 -X github.com/undeadindustries/sagittarius/internal/version.Commit=e2a0b61", "v0.29.7-106-ge2a0b61"},
 		{"quoted", `"-X example.com/m/internal/version.Version=v1.0.0"`, "v1.0.0"},
 		{"other symbols only", "-s -w -X example.com/m/internal/version.Commit=abc", ""},
 	}
@@ -46,7 +47,7 @@ func buildCompanion(t *testing.T, dst, ver string) {
 	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	cmd := exec.Command(goBin, "build", "-o", dst, "-ldflags", "-X example.com/m/internal/version.Version="+ver, src)
+	cmd := exec.Command(goBin, "build", "-o", dst, "-ldflags", "-s -w -X example.com/m/internal/version.Version="+ver, src)
 	cmd.Dir = filepath.Dir(src)
 	cmd.Env = append(os.Environ(), "GOOS=linux", "GOARCH=amd64", "CGO_ENABLED=0", "GOFLAGS=", "GO111MODULE=on")
 	if out, err := cmd.CombinedOutput(); err != nil {

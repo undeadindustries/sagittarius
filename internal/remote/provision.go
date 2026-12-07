@@ -1,6 +1,7 @@
 package remote
 
 import (
+	"compress/gzip"
 	"context"
 	"errors"
 	"fmt"
@@ -22,6 +23,7 @@ const (
 	defaultReleaseBaseURL = "https://github.com/undeadindustries/sagittarius/releases/download"
 	exitCodeNoDownloader  = 41
 	exitCodeBadChecksum   = 42
+	exitCodeNoGzip        = 43
 )
 
 var hexSHA256Re = regexp.MustCompile(`^[0-9a-f]{64}$`)
@@ -316,6 +318,7 @@ func provisionViaClientUpload(ctx context.Context, opts ProvisionOptions, tag, a
 // existing binary, sets 0755 permissions, and atomically renames into place.
 const fixedUploadInstallScript = `set -eu
 expected="$1"
+encoding="${2:-raw}"
 
 sha256_file() {
   if command -v sha256sum >/dev/null 2>&1; then
@@ -334,7 +337,25 @@ stage="$HOME/.sagittarius/bin/.sagittarius.new.$$"
 cleanup() { rm -f "$stage"; }
 trap cleanup EXIT INT TERM
 
-cat > "$stage"
+if [ "$encoding" = "gzip" ]; then
+  if command -v gzip >/dev/null 2>&1; then
+    if ! gzip -dc > "$stage"; then
+      echo "uploaded compressed binary stream was corrupted or truncated" >&2
+      exit 42
+    fi
+  elif command -v gunzip >/dev/null 2>&1; then
+    if ! gunzip -c > "$stage"; then
+      echo "uploaded compressed binary stream was corrupted or truncated" >&2
+      exit 42
+    fi
+  else
+    echo "neither gzip nor gunzip found on remote host" >&2
+    exit 43
+  fi
+else
+  cat > "$stage"
+fi
+
 if [ ! -s "$stage" ]; then
   echo "uploaded binary stream was empty" >&2
   exit 42
@@ -366,27 +387,76 @@ func uploadVerifiedBinaryFile(ctx context.Context, opts ProvisionOptions, localB
 	if !hexSHA256Re.MatchString(expectedHex) {
 		return protocol.RemoteProvisionResult{}, fmt.Errorf("invalid sha256 digest %q", expectedHex)
 	}
-	// Stream from disk rather than buffering ~70 MB in the daemon. If the file
-	// changes after hashing, the host-side SHA-256 check rejects the upload.
+
+	res, noGzip, err := streamBinaryOnce(ctx, opts, localBinPath, expectedHex, method, true)
+	if err != nil && noGzip {
+		res, _, err = streamBinaryOnce(ctx, opts, localBinPath, expectedHex, method, false)
+	}
+	return res, err
+}
+
+// streamBinaryOnce streams localBinPath over SSH stdin (gzip-compressed when
+// compressed=true so WAN links send ~15 MB instead of ~70 MB) and verifies the
+// uncompressed SHA-256 digest on the remote host before atomic rename.
+func streamBinaryOnce(
+	ctx context.Context,
+	opts ProvisionOptions,
+	localBinPath, expectedHex, method string,
+	compressed bool,
+) (protocol.RemoteProvisionResult, bool, error) {
 	f, err := os.Open(localBinPath)
 	if err != nil {
-		return protocol.RemoteProvisionResult{}, fmt.Errorf("open local binary %q: %w", localBinPath, err)
+		return protocol.RemoteProvisionResult{}, false, fmt.Errorf("open local binary %q: %w", localBinPath, err)
 	}
 	defer func() { _ = f.Close() }() // read-only handle; close error carries no data loss
 
 	qScript, err := ShellQuote(fixedUploadInstallScript)
 	if err != nil {
-		return protocol.RemoteProvisionResult{}, err
+		return protocol.RemoteProvisionResult{}, false, err
 	}
 	qExpected, err := ShellQuote(expectedHex)
 	if err != nil {
-		return protocol.RemoteProvisionResult{}, err
+		return protocol.RemoteProvisionResult{}, false, err
+	}
+	encoding := "raw"
+	if compressed {
+		encoding = "gzip"
+	}
+	qEncoding, err := ShellQuote(encoding)
+	if err != nil {
+		return protocol.RemoteProvisionResult{}, false, err
 	}
 
-	var r io.Reader = f
+	var src io.Reader = f
 	if opts.UploadReaderHook != nil {
-		r = opts.UploadReaderHook(r)
+		src = opts.UploadReaderHook(src)
 	}
+
+	wireReader := src
+	var pipeCloser io.Closer
+	if compressed {
+		pr, pw := io.Pipe()
+		wireReader = pr
+		pipeCloser = pr
+		go func() {
+			gz := gzip.NewWriter(pw)
+			if _, cErr := io.Copy(gz, src); cErr != nil {
+				_ = gz.Close()
+				_ = pw.CloseWithError(cErr)
+				return
+			}
+			if cErr := gz.Close(); cErr != nil {
+				_ = pw.CloseWithError(cErr)
+				return
+			}
+			_ = pw.Close()
+		}()
+	}
+	defer func() {
+		if pipeCloser != nil {
+			_ = pipeCloser.Close()
+		}
+	}()
 
 	controlMaster := true
 	if opts.Profile.ControlMaster != nil {
@@ -395,21 +465,28 @@ func uploadVerifiedBinaryFile(ctx context.Context, opts ProvisionOptions, localB
 	stdout, stderr, runErr := ExecSSH(ctx, SSHDialOptions{
 		Destination:   opts.Profile.SSH,
 		Port:          opts.Profile.Port,
-		RemoteCommand: fmt.Sprintf("sh -c %s sh %s", qScript, qExpected),
+		RemoteCommand: fmt.Sprintf("sh -c %s sh %s %s", qScript, qExpected, qEncoding),
 		BatchMode:     opts.BatchMode,
 		ControlMaster: controlMaster,
 		ControlDir:    opts.ControlDir,
 		SSHBinary:     opts.SSHBinary,
 		BaseEnv:       opts.BaseEnv,
-	}, r)
+	}, wireReader)
 	if runErr != nil {
 		lower := strings.ToLower(stderr + " " + runErr.Error())
-		if strings.Contains(lower, fmt.Sprintf("exit status %d", exitCodeBadChecksum)) || strings.Contains(lower, "mismatch") || strings.Contains(lower, "empty") {
-			return protocol.RemoteProvisionResult{}, fmt.Errorf("%w: %s", ErrChecksumMismatch, strings.TrimSpace(stderr))
+		if compressed && strings.Contains(lower, fmt.Sprintf("exit status %d", exitCodeNoGzip)) {
+			return protocol.RemoteProvisionResult{}, true, runErr
 		}
-		return protocol.RemoteProvisionResult{}, runErr
+		if strings.Contains(lower, fmt.Sprintf("exit status %d", exitCodeBadChecksum)) ||
+			strings.Contains(lower, "mismatch") ||
+			strings.Contains(lower, "empty") ||
+			strings.Contains(lower, "corrupted") ||
+			strings.Contains(lower, "truncated") {
+			return protocol.RemoteProvisionResult{}, false, fmt.Errorf("%w: %s", ErrChecksumMismatch, strings.TrimSpace(stderr))
+		}
+		return protocol.RemoteProvisionResult{}, false, runErr
 	}
-	return parseProvisionOutput(stdout, method), nil
+	return parseProvisionOutput(stdout, method), false, nil
 }
 
 func parseProvisionOutput(stdout, method string) protocol.RemoteProvisionResult {

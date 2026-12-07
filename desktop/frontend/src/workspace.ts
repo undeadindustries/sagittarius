@@ -24,6 +24,7 @@ import {
   formatLoadedContextSummary,
   formatMetricsSummary,
   formatProjectLabel,
+  formatProviderModelLabel,
   formatSessionSubtitle,
   formatToolDisplay,
   groupPromptPresets,
@@ -32,6 +33,7 @@ import {
   pickStartupLiveSession,
   planReconnectRecovery,
   projectWorkspaceKey,
+  sortActiveModels,
   sortSessionsNewestFirst,
   spinnerColorHex,
 } from "./format.ts";
@@ -219,8 +221,10 @@ export class WorkspaceController {
   private transcriptEl!: HTMLElement;
   private loadingEl!: HTMLElement;
   private loadingLabelEl!: HTMLElement;
-  /** Number of in-flight session opens; the overlay shows while > 0. */
-  private loadingCount = 0;
+  /** Active session/provision loading tasks; the top entry drives the overlay. */
+  private loadingStack: Array<{ id: number; label: string; startedAtMs: number }> = [];
+  private nextLoadingId = 0;
+  private loadingTimer: number | null = null;
   private transcriptItemsEl!: HTMLElement;
   private workingEl!: HTMLElement;
   private workingGlyphEl!: HTMLElement;
@@ -558,25 +562,42 @@ export class WorkspaceController {
   }
 
   private beginLoading(label: string): () => void {
-    this.loadingCount++;
-    // Nested work (an install prompt inside "Starting new session") restores
-    // the outer label when it finishes instead of leaving a stale one.
-    const previousLabel = this.loadingLabelEl.textContent ?? "";
-    this.loadingLabelEl.textContent = label;
-    this.loadingEl.classList.add("sag-loading-visible");
-    this.loadingEl.setAttribute("aria-hidden", "false");
+    const id = ++this.nextLoadingId;
+    this.loadingStack.push({ id, label, startedAtMs: Date.now() });
+    this.syncLoadingOverlay();
     let finished = false;
     return () => {
       if (finished) return;
       finished = true;
-      this.loadingCount = Math.max(0, this.loadingCount - 1);
-      if (this.loadingCount > 0) {
-        this.loadingLabelEl.textContent = previousLabel;
-      } else {
-        this.loadingEl.classList.remove("sag-loading-visible");
-        this.loadingEl.setAttribute("aria-hidden", "true");
+      const idx = this.loadingStack.findIndex((entry) => entry.id === id);
+      if (idx >= 0) {
+        this.loadingStack.splice(idx, 1);
       }
+      this.syncLoadingOverlay();
     };
+  }
+
+  private syncLoadingOverlay(): void {
+    const top = this.loadingStack[this.loadingStack.length - 1];
+    if (!top) {
+      if (this.loadingTimer !== null) {
+        window.clearInterval(this.loadingTimer);
+        this.loadingTimer = null;
+      }
+      this.loadingEl.classList.remove("sag-loading-visible");
+      this.loadingEl.setAttribute("aria-hidden", "true");
+      return;
+    }
+    const elapsedSec = Math.max(0, Math.floor((Date.now() - top.startedAtMs) / 1000));
+    this.loadingLabelEl.textContent =
+      elapsedSec >= 2 ? `${top.label} (${elapsedSec}s)` : top.label;
+    this.loadingEl.classList.add("sag-loading-visible");
+    this.loadingEl.setAttribute("aria-hidden", "false");
+    if (this.loadingTimer === null) {
+      this.loadingTimer = window.setInterval(() => {
+        this.syncLoadingOverlay();
+      }, 1000);
+    }
   }
 
   public async invokeSlashOp(op: string, args = ""): Promise<void> {
@@ -1249,7 +1270,13 @@ export class WorkspaceController {
       this.showToast(`Model list failed: ${formatError(err)}`, true);
       return;
     }
-    const target = cycleModelTarget(data.models, data.currentProviderId, data.currentModel, step);
+    const sortedModels = sortActiveModels(data.models);
+    const target = cycleModelTarget(
+      sortedModels,
+      data.currentProviderId,
+      data.currentModel,
+      step,
+    );
     if (!target) {
       this.showToast("No other models to switch to. Activate more in Providers → Manage Models.");
       return;
@@ -3446,13 +3473,12 @@ export class WorkspaceController {
 
   private buildModelPopoverAnchor(cur: SessionViewState): HTMLElement {
     const isOpen = this.openPopover === "model";
-    const modelName = cur.handle.model || cur.handle.provider || "Select Model";
+    const modelName =
+      formatProviderModelLabel(cur.handle.provider, cur.handle.model) || "Select Model";
     const effortLabel = formatEffortLabel(
       cur.handle.status.reasoningEffort || cur.handle.status.defaultReasoningEffort,
     );
-    const fullTitle = [cur.handle.provider, cur.handle.model]
-      .filter(Boolean)
-      .join(" / ");
+    const fullTitle = formatProviderModelLabel(cur.handle.provider, cur.handle.model);
 
     const triggerChildren: HTMLElement[] = [
       el("span", { text: modelName }),
@@ -3571,8 +3597,8 @@ export class WorkspaceController {
         }),
       );
     } else {
-      const distinctProviders = new Set(data.models.map((m) => m.providerId)).size;
-      for (const item of data.models) {
+      const sortedModels = sortActiveModels(data.models);
+      for (const item of sortedModels) {
         const rowKey = `${item.providerId}::${item.model}`;
         const isCurrent =
           item.providerId === data.currentProviderId && item.model === data.currentModel;
@@ -3582,14 +3608,16 @@ export class WorkspaceController {
           cur.handle.status.reasoningEffort,
           isCurrent,
         );
+        const rowLabel = formatProviderModelLabel(
+          item.displayId || item.providerId,
+          item.model,
+        );
 
         const mainParts: HTMLElement[] = [
-          el("span", { className: "sag-popover-row-label", text: item.model }),
+          el("span", { className: "sag-popover-row-label", text: rowLabel }),
         ];
         if (itemEffort) {
           mainParts.push(el("span", { className: "sag-trigger-sub", text: itemEffort }));
-        } else if (distinctProviders > 1 && item.displayId) {
-          mainParts.push(el("span", { className: "sag-trigger-sub", text: item.displayId }));
         }
 
         const metaParts: HTMLElement[] = [];
