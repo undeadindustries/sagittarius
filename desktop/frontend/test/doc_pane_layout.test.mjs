@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import test from "node:test";
 import {
   DEFAULT_PANE_PX,
@@ -12,6 +13,21 @@ import {
   paneDisplayMode,
   shellGridColumns,
 } from "../src/doc_pane_layout.ts";
+
+/**
+ * Extracts all declaration blocks matching an exact top-level CSS selector so
+ * layout containment invariants can be regression-tested without a browser DOM.
+ */
+function cssDeclarationsFor(css, selector) {
+  const escaped = selector.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const re = new RegExp(`(?:^|\\n)${escaped}\\s*\\{([^}]*)\\}`, "g");
+  const blocks = [];
+  let match;
+  while ((match = re.exec(css)) !== null) {
+    blocks.push(match[1]);
+  }
+  return blocks.join("\n");
+}
 
 test("isDrawerWidth triggers strictly below DRAWER_BREAKPOINT_PX", () => {
   assert.equal(isDrawerWidth(DRAWER_BREAKPOINT_PX - 1), true);
@@ -47,4 +63,37 @@ test("paneDisplayMode and shellGridColumns cover closed, open, max, and drawer",
     shellGridColumns("open", 520),
     `18.5rem minmax(${MIN_TRANSCRIPT_PX}px, 1fr) ${SPLITTER_WIDTH_PX}px 520px`,
   );
+});
+
+test("styles.css locks root viewport scroll and contains absolute labels in scroll panes", () => {
+  const css = readFileSync(new URL("../src/styles.css", import.meta.url), "utf8");
+
+  const rootDecls = cssDeclarationsFor(css, "html,\nbody");
+  assert.match(rootDecls, /overflow:\s*hidden;/);
+  assert.match(rootDecls, /overscroll-behavior:\s*none;/);
+
+  const shellDecls = cssDeclarationsFor(css, ".sag-shell");
+  assert.match(shellDecls, /grid-template-rows:\s*minmax\(0,\s*1fr\);/);
+  assert.match(shellDecls, /overflow:\s*hidden;/);
+
+  const workspaceDecls = cssDeclarationsFor(css, ".sag-workspace");
+  assert.match(workspaceDecls, /overflow-y:\s*clip;/);
+  // Must not set overflow: hidden on .sag-workspace, which would clip horizontal
+  // cascading popovers (.sag-popover-submenu) when the right-side doc pane is open.
+  assert.doesNotMatch(workspaceDecls, /(?:^|[\s;])overflow:\s*hidden;/);
+
+  for (const scrollSelector of [
+    ".sag-transcript",
+    ".sag-sidebar-scroll",
+    ".sag-plan-viewer-scroll",
+  ]) {
+    const decls = cssDeclarationsFor(css, scrollSelector);
+    assert.match(decls, /position:\s*relative;/, `${scrollSelector} must contain absolute children`);
+    assert.match(decls, /overscroll-behavior:\s*contain;/, `${scrollSelector} must contain scroll chaining`);
+  }
+
+  for (const cardSelector of [".sag-tool-card", ".sag-interaction-card"]) {
+    const decls = cssDeclarationsFor(css, cardSelector);
+    assert.match(decls, /position:\s*relative;/, `${cardSelector} must contain .visually-hidden labels`);
+  }
 });

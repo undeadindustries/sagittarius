@@ -31,6 +31,8 @@ html,
 body {
   height: 100%;
   margin: 0;
+  overflow: hidden;
+  overscroll-behavior: none;
   background-color: var(--sag-bg-main);
   color: var(--bs-body-color);
   font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", system-ui, sans-serif;
@@ -43,7 +45,9 @@ body {
 .sag-shell {
   display: grid;
   grid-template-columns: 18.5rem minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr);
   height: 100vh;
+  overflow: hidden;
   isolation: isolate;
 }
 
@@ -67,8 +71,10 @@ body {
 }
 
 .sag-sidebar-scroll {
+  position: relative;
   flex: 1 1 auto;
   overflow-y: auto;
+  overscroll-behavior: contain;
   padding: 0.5rem 0.65rem;
 }
 
@@ -217,6 +223,7 @@ body {
   flex-direction: column;
   min-width: 0;
   min-height: 0;
+  overflow-y: clip;
   background-color: var(--sag-bg-main);
 }
 
@@ -452,8 +459,10 @@ body {
 }
 
 .sag-transcript {
+  position: relative;
   flex: 1 1 auto;
   overflow-y: auto;
+  overscroll-behavior: contain;
   padding: 1rem 1.25rem;
   min-height: 0;
 }
@@ -493,6 +502,7 @@ body {
 }
 
 .sag-tool-card {
+  position: relative;
   background-color: var(--sag-bg-surface);
   border: 1px solid var(--sag-border);
   border-left-width: 4px;
@@ -586,6 +596,7 @@ body {
 }
 
 .sag-interaction-card {
+  position: relative;
   background-color: var(--sag-bg-elevated);
   border: 2px solid #f59f00;
   border-radius: 0.6rem;
@@ -1570,8 +1581,10 @@ dialog.sag-dialog.sag-confirm-dialog {
 }
 
 .sag-plan-viewer-scroll {
+  position: relative;
   flex: 1 1 auto;
   overflow-y: auto;
+  overscroll-behavior: contain;
   padding: 0.9rem 1.35rem 1.5rem;
 }
 
