@@ -260,7 +260,7 @@ Screen reader mode stays in the plain terminal and refuses the switch.
 - **Description:** Manage conversation checkpoints, title the session, fork it,
   export the chat, and debug the last request.
 - **Usage:**
-  - `/chat list`: List saved checkpoints and recent sessions.
+  - `/chat list [--archived]`: List saved checkpoints and recent sessions. Pass `--archived` to list only archived sessions.
   - `/chat save <tag> [force]`: Save the current conversation as a named checkpoint (a trailing `force` overwrites an existing one). A tag becomes a filename, so it is limited to letters, digits, `.`, `_` and `-`; a multi-word name is joined with dashes (`/chat save sglang testing` saves `sglang-testing`) and the resolved tag is echoed back.
   - `/chat resume` (alias `/chat load`): With no argument, opens a menu of this project's sessions (newest first) and saved checkpoints. Up/Down move, Enter switches, Esc cancels and changes nothing. Selecting `resume` from the `/chat ` dropdown with Enter opens the same menu.
   - `/chat resume <n|id|tag>`: Switch directly. A checkpoint tag is tried first, then the session index shown by `/chat list`, then a full session id. Tags are normalized as in `save`, so a two-word name resumes what it saved. A tag that is all digits shadows the session with that index, and `save` warns when you pick one.
@@ -271,6 +271,10 @@ Screen reader mode stays in the plain terminal and refuses the switch.
   - Restoring a checkpoint copies its history into the live runner and starts a fresh session file. It does not switch to an existing session.
   - `/chat delete <tag>`: Delete a saved checkpoint.
   - `/chat rename <title>`: Set the current session's title (shown in session lists). Titles are trimmed, capped at 80 characters, and have control characters stripped.
+  - `/chat archive [n|id]`: Archive the current chat (no argument) or a listed session without deleting it. Archived chats are hidden from default lists, `--resume latest`, and the session picker, but can still be resumed by exact ID or restored with `/chat unarchive`.
+  - `/chat unarchive [n|id]`: Restore an archived session back to default lists.
+  - `/chat temp`: Mark the current chat as temporary so its history, child transcripts, and `/undo` snapshots are deleted when you close it (works mid-turn; CLI equivalent: `--temp`).
+  - `/chat keep`: Promote a temporary chat to a normal saved chat (works mid-turn).
   - `/chat fork`: Copy the current conversation into a **new** session and switch recording to it. The forked session inherits the title with a `" (fork)"` suffix and the recorded git branch. End-of-conversation only; fork-from-a-message is not yet supported.
   - `/chat share [file.md|file.json]`: Export the conversation to Markdown or JSON.
   - `/chat debug`: Write the most recent provider request to a JSON file. Works while a turn is running (`Ctrl+Shift+D` does the same export).

@@ -102,6 +102,7 @@ The most common controls:
 | Copy the last reply, or only its code | `/copy`, `/copy code` | `/copy`, `/copy code` |
 | Run one prompt without the TUI | `sagittarius -p "your prompt"` | `sagittarius -p "your prompt"` |
 | Resume a session | `sagittarius --resume latest`, or `/resume` | `sagittarius --resume latest`, or `/resume` |
+| Start a temporary chat (deleted on close) | `sagittarius --temp` | `sagittarius --temp` |
 
 On macOS, Option chords work even when the terminal sends special characters (`®`, `¥`, etc.). The complete keyboard reference, scrolling, and copy over SSH are in [docs/terminal-and-keyboard.md](docs/terminal-and-keyboard.md). All slash commands and flags are in [docs/reference/commands.md](docs/reference/commands.md).
 
