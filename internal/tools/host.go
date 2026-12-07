@@ -316,9 +316,9 @@ func (LocalHost) LookPath(env []string, name string) (string, error) {
 // ReadFile reads path from the local filesystem.
 func (LocalHost) ReadFile(path string) ([]byte, error) { return os.ReadFile(path) }
 
-// WriteFile writes data to path on the local filesystem.
+// WriteFile writes data to path atomically on the local filesystem.
 func (LocalHost) WriteFile(path string, data []byte, perm fs.FileMode) error {
-	return os.WriteFile(path, data, perm)
+	return AtomicWriteFile(path, data, perm)
 }
 
 // Stat returns FileInfo for path, following symlinks.

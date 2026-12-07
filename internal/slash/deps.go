@@ -79,9 +79,10 @@ type Hooks interface {
 	SubagentRoutingText() string
 	// Snapshot hooks (local diffs + undo). SnapshotDiff returns the net unified
 	// diff of this session's file changes (empty when none); SnapshotUndo
-	// reverts the last n changes and returns the restored relative paths.
+	// reverts the last n changes (overwriting external edits only when force is
+	// true) and returns the restored relative paths.
 	SnapshotDiff(pathFilter string) (string, error)
-	SnapshotUndo(n int) ([]string, error)
+	SnapshotUndo(n int, force bool) ([]string, error)
 	// SelectCurrentModel atomically switches to the given (provider, model) pair
 	// in scope's settings file and rebuilds the runner. Returns the resolved
 	// live model or an error (config.ErrNoProjectScope when scope is Project

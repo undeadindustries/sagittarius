@@ -735,7 +735,29 @@ export class WorkspaceController {
       }
       await this.afterSlashOp(sessionId, cleanOp, args);
     } catch (err) {
-      this.showToast(formatError(err), true);
+      const msg = formatError(err);
+      if (
+        cleanOp === "undo" &&
+        !args.includes("--force") &&
+        !args.includes("-f") &&
+        msg.includes("modified since agent wrote it")
+      ) {
+        const forceArgs = args.trim() ? `--force ${args.trim()}` : "--force";
+        cur.pendingOpLabel = "";
+        cur.pendingOpStartedAtMs = 0;
+        this.scheduleRender();
+        const overwrite = await confirmAction({
+          title: "File changed since Sagittarius edited it",
+          body: `${msg}\n\nKeep your changes, or overwrite them with the pre-agent snapshot?`,
+          confirmLabel: "Overwrite My Changes",
+          danger: true,
+        });
+        if (overwrite) {
+          await this.invokeSlashOp("undo", forceArgs);
+        }
+        return;
+      }
+      this.showToast(msg, true);
     } finally {
       cur.pendingOpLabel = "";
       cur.pendingOpStartedAtMs = 0;

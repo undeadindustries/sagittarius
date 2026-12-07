@@ -186,6 +186,9 @@ type StreamEvent struct {
 	// Plan is set for StreamPlanReady and carries the presented plan's path,
 	// title, and summary.
 	Plan *planflow.Card
+	// Paths carries root-relative slash paths mutated by a file-writing tool on
+	// StreamToolResult so desktop editors and trees can refresh or flag drift.
+	Paths []string
 }
 
 // SidebarAsker answers a question without disturbing the in-flight turn.

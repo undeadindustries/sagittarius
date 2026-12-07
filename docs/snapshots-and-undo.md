@@ -30,10 +30,14 @@ tools (which are confined to the project root) can never reach or corrupt them.
 | `/diff <path>` | Only show files whose path contains `<path>`. |
 | `/undo` | Revert the most recent file change. |
 | `/undo <n>` | Revert the last `n` changes (most recent first). |
+| `/undo --force [<n>]` | Revert even if a file was edited or deleted outside the agent since the write. |
 
 `/undo` restores the previous content of a file, or removes a file that did not
-exist before the change. If a change cannot be reverted (see limitations) the
-command reports it and still reverts everything else.
+exist before the change. If a file was modified or deleted after Sagittarius
+wrote it, `/undo` refuses to overwrite your edits unless `--force` (`-f`) is
+passed. If a change cannot be reverted (see limitations) the command reports it
+and still reverts earlier non-conflicting entries only after the conflict is
+resolved.
 
 ## Configuration
 

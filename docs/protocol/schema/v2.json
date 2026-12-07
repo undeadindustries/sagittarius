@@ -424,6 +424,12 @@
         "isError": {
           "type": "boolean"
         },
+        "paths": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
         "plan": {
           "$ref": "#/$defs/PlanCard"
         },

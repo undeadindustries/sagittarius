@@ -2459,11 +2459,11 @@ func (h *appHooks) SnapshotDiff(pathFilter string) (string, error) {
 	return h.app.runner.SnapshotDiff(pathFilter)
 }
 
-func (h *appHooks) SnapshotUndo(n int) ([]string, error) {
+func (h *appHooks) SnapshotUndo(n int, force bool) ([]string, error) {
 	if h.app == nil || h.app.runner == nil {
 		return nil, fmt.Errorf("runner not available")
 	}
-	return h.app.runner.SnapshotUndo(n)
+	return h.app.runner.SnapshotUndo(n, force)
 }
 
 // SelectCurrentModel switches the active (provider, model) in scope's file and

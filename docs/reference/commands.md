@@ -970,8 +970,8 @@ See also: [MCP server configuration](../tools/mcp-server.md).
 ### `/undo`
 
 - **Description:** Revert the most recent file change recorded this session (Sagittarius-specific; no fork equivalent).
-- **Usage:** `/undo` reverts the last change; `/undo <n>` reverts the last `n` (most recent first).
-- **Notes:** Restores prior file content (or removes newly created files). Disabled when `sagittarius.snapshots.enabled` is `false`.
+- **Usage:** `/undo` reverts the last change; `/undo <n>` reverts the last `n` (most recent first); `/undo --force [<n>]` (`-f`) overwrites files edited or deleted since Sagittarius wrote them.
+- **Notes:** Restores prior file content (or removes newly created files). Refuses to overwrite external user edits without `--force`. Disabled when `sagittarius.snapshots.enabled` is `false`.
 
 ## File and skill mentions (`@`)
 

@@ -466,3 +466,117 @@ func TestManagerPreexisting(t *testing.T) {
 		t.Fatal("m2.Preexisting() = false for existing index file, want true")
 	}
 }
+
+func TestUndoExternalModificationGuards(t *testing.T) {
+	t.Run("user edit after agent write refuses without force and preserves user bytes", func(t *testing.T) {
+		mgr, root := newTestManager(t)
+		abs := filepath.Join(root, "app.go")
+		writeFile(t, abs, "before\n")
+
+		mgr.CaptureWrite(abs)
+		writeFile(t, abs, "agent-v1\n")
+		mgr.CommitWrite(abs, "write_file")
+
+		// User edits the file in an editor after the agent wrote it.
+		writeFile(t, abs, "user-edit\n")
+
+		restored, err := mgr.Undo(1)
+		if err == nil {
+			t.Fatal("expected Undo to refuse clobbering user edit")
+		}
+		if !strings.Contains(err.Error(), ErrExternalModification.Error()) {
+			t.Fatalf("err = %v, want %q", err, ErrExternalModification)
+		}
+		if len(restored) != 0 {
+			t.Fatalf("restored = %v, want empty", restored)
+		}
+		got, readErr := os.ReadFile(abs)
+		if readErr != nil {
+			t.Fatal(readErr)
+		}
+		if string(got) != "user-edit\n" {
+			t.Fatalf("disk content = %q, want %q", got, "user-edit\n")
+		}
+		// Entry stays on the stack so --force can still revert it.
+		restored, err = mgr.UndoWithOptions(1, UndoOptions{Force: true})
+		if err != nil {
+			t.Fatalf("UndoWithOptions(Force): %v", err)
+		}
+		if len(restored) != 1 || restored[0] != "app.go" {
+			t.Fatalf("restored = %v, want [app.go]", restored)
+		}
+		got, readErr = os.ReadFile(abs)
+		if readErr != nil {
+			t.Fatal(readErr)
+		}
+		if string(got) != "before\n" {
+			t.Fatalf("disk content after force undo = %q, want %q", got, "before\n")
+		}
+	})
+
+	t.Run("same-length external edit still detected by content comparison", func(t *testing.T) {
+		mgr, root := newTestManager(t)
+		abs := filepath.Join(root, "same_len.txt")
+		writeFile(t, abs, "0000\n")
+
+		mgr.CaptureWrite(abs)
+		writeFile(t, abs, "AAAA\n")
+		mgr.CommitWrite(abs, "write_file")
+
+		writeFile(t, abs, "BBBB\n")
+		if _, err := mgr.Undo(1); err == nil {
+			t.Fatal("expected same-length edit to be rejected")
+		}
+	})
+
+	t.Run("file deleted externally after agent write refuses without force", func(t *testing.T) {
+		mgr, root := newTestManager(t)
+		abs := filepath.Join(root, "gone.txt")
+		writeFile(t, abs, "initial\n")
+
+		mgr.CaptureWrite(abs)
+		writeFile(t, abs, "updated\n")
+		mgr.CommitWrite(abs, "write_file")
+
+		if err := os.Remove(abs); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := mgr.Undo(1); err == nil {
+			t.Fatal("expected external deletion to be rejected without force")
+		}
+		if _, err := mgr.UndoWithOptions(1, UndoOptions{Force: true}); err != nil {
+			t.Fatalf("Force undo after external deletion: %v", err)
+		}
+		got, err := os.ReadFile(abs)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(got) != "initial\n" {
+			t.Fatalf("restored = %q, want %q", got, "initial\n")
+		}
+	})
+
+	t.Run("already reverted or already deleted created file succeeds without force", func(t *testing.T) {
+		mgr, root := newTestManager(t)
+		created := filepath.Join(root, "created.txt")
+		mgr.CaptureWrite(created)
+		writeFile(t, created, "new-body\n")
+		mgr.CommitWrite(created, "write_file")
+		if err := os.Remove(created); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := mgr.Undo(1); err != nil {
+			t.Fatalf("Undo on already-deleted created file: %v", err)
+		}
+
+		edited := filepath.Join(root, "edited.txt")
+		writeFile(t, edited, "v0\n")
+		mgr.CaptureWrite(edited)
+		writeFile(t, edited, "v1-agent\n")
+		mgr.CommitWrite(edited, "write_file")
+		writeFile(t, edited, "v0\n") // user already reverted manually
+		if _, err := mgr.Undo(1); err != nil {
+			t.Fatalf("Undo on manually-reverted file: %v", err)
+		}
+	})
+}

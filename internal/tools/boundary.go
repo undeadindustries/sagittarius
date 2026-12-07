@@ -3,6 +3,7 @@ package tools
 import (
 	"fmt"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
 )
@@ -17,13 +18,48 @@ type Snapshotter interface {
 }
 
 // IsProtectedWritePath reports whether absPath is Sagittarius-managed metadata
-// the agent must never write to, regardless of boundary enforcement. Snapshot
-// data lives under ~/.sagittarius (outside the workspace) but the in-repo
-// <root>/.sagittarius/snapshots path is guarded defensively.
+// the agent and editor must never write to directly, regardless of boundary
+// enforcement: <root>/.sagittarius/snapshots and <root>/.sagittarius/trash.
 func IsProtectedWritePath(root, absPath string) bool {
-	protected := GuardPathKey(filepath.Join(root, SagittariusDirName, "snapshots"))
 	target := GuardPathKey(absPath)
-	return target == protected || isSubpath(protected, target)
+	for _, sub := range []string{"snapshots", "trash"} {
+		protected := GuardPathKey(filepath.Join(root, SagittariusDirName, sub))
+		if target == protected || isSubpath(protected, target) {
+			return true
+		}
+	}
+	return false
+}
+
+// IsProtectedEditPath reports whether absPath under root is a protected
+// Sagittarius or Git control path (.sagittarius/snapshots, .sagittarius/trash,
+// .git/config, .git/hooks/**) or matches any caller-configured extraGlobs.
+// Shared across the local tool Scheduler, remote toolhost, and workspace
+// fsservice so local and remote writes enforce identical protection.
+func IsProtectedEditPath(root, absPath string, extraGlobs []string) bool {
+	if IsProtectedWritePath(root, absPath) {
+		return true
+	}
+	foldedRoot := GuardPathKey(root)
+	foldedTarget := GuardPathKey(absPath)
+	rel, err := filepath.Rel(foldedRoot, foldedTarget)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+		return false
+	}
+	slashRel := filepath.ToSlash(rel)
+	if slashRel == ".git/config" || slashRel == ".git/hooks" || strings.HasPrefix(slashRel, ".git/hooks/") {
+		return true
+	}
+	for _, g := range extraGlobs {
+		g = strings.ToLower(strings.TrimSpace(g))
+		if g == "" {
+			continue
+		}
+		if matched, _ := path.Match(g, slashRel); matched {
+			return true
+		}
+	}
+	return false
 }
 
 // GuardPathKey folds a path into the spelling a protected-path guard must
@@ -71,11 +107,19 @@ func ProjectBoundaryAllow(enforce bool, toolName string, args map[string]any, ws
 	}
 	name := canonicalToolName(toolName)
 
-	if name == WriteFileToolName {
-		if path, err := stringArg(args, ParamFilePath); err == nil {
-			abs := resolveCandidate(path, ws.Root())
-			if IsProtectedWritePath(ws.Root(), abs) {
-				return false, "project boundary: writing to Sagittarius snapshot metadata is not allowed"
+	if IsFileMutatingTool(name) {
+		if p, err := stringArg(args, ParamFilePath); err == nil {
+			abs := resolveCandidate(p, ws.Root())
+			if IsProtectedEditPath(ws.Root(), abs, nil) {
+				return false, "project boundary: writing to protected Sagittarius or Git metadata is not allowed"
+			}
+			if resolved, rErr := ws.ResolvePath(p); rErr == nil && IsProtectedEditPath(ws.Root(), resolved, nil) {
+				return false, "project boundary: writing to protected Sagittarius or Git metadata is not allowed"
+			}
+			if _, isLocal := ws.Host().(LocalHost); isLocal {
+				if target, tErr := resolveAtomicWriteTarget(abs); tErr == nil && IsProtectedEditPath(ws.Root(), target, nil) {
+					return false, "project boundary: writing to protected Sagittarius or Git metadata is not allowed"
+				}
 			}
 		}
 	}
@@ -85,14 +129,14 @@ func ProjectBoundaryAllow(enforce bool, toolName string, args map[string]any, ws
 	}
 
 	switch name {
-	case WriteFileToolName:
-		path, err := stringArg(args, ParamFilePath)
+	case WriteFileToolName, EditToolName:
+		p, err := stringArg(args, ParamFilePath)
 		if err != nil {
 			return true, "" // let the tool surface its own argument error
 		}
-		if resolvesOutsideRoot(path, ws.Root()) {
+		if resolvesOutsideRoot(p, ws.Root()) {
 			return false, fmt.Sprintf(
-				"project boundary: writing outside the project root is blocked (%s)", path)
+				"project boundary: writing outside the project root is blocked (%s)", p)
 		}
 		return true, ""
 	case ShellToolName:

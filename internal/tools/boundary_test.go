@@ -1,7 +1,9 @@
 package tools
 
 import (
+	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 )
 
@@ -18,6 +20,9 @@ func TestProjectBoundaryAllow(t *testing.T) {
 	ws := newTestWorkspace(t)
 	outside := filepath.Join(filepath.Dir(ws.Root()), "escape.txt")
 	protected := filepath.Join(ws.Root(), ".sagittarius", "snapshots", "x.jsonl")
+	trashPath := filepath.Join(ws.Root(), ".sagittarius", "trash", "id1", "payload")
+	gitHook := filepath.Join(ws.Root(), ".git", "hooks", "pre-commit")
+	gitConfig := filepath.Join(ws.Root(), ".git", "config")
 
 	cases := []struct {
 		name    string
@@ -32,10 +37,18 @@ func TestProjectBoundaryAllow(t *testing.T) {
 			map[string]any{ParamFilePath: outside}, false},
 		{"write ../ outside, enforce on", true, WriteFileToolName,
 			map[string]any{ParamFilePath: "../escape.txt"}, false},
+		{"edit ../ outside, enforce on", true, EditToolName,
+			map[string]any{ParamFilePath: "../escape.txt"}, false},
 		{"write outside, enforce off", false, WriteFileToolName,
 			map[string]any{ParamFilePath: outside}, true},
-		{"protected path always blocked, enforce off", false, WriteFileToolName,
+		{"protected snapshot path always blocked, enforce off", false, WriteFileToolName,
 			map[string]any{ParamFilePath: protected}, false},
+		{"protected trash path always blocked, enforce off", false, WriteFileToolName,
+			map[string]any{ParamFilePath: trashPath}, false},
+		{"git hook blocked on write, enforce off", false, WriteFileToolName,
+			map[string]any{ParamFilePath: gitHook}, false},
+		{"git config blocked on edit, enforce off", false, EditToolName,
+			map[string]any{ParamFilePath: gitConfig}, false},
 		{"shell write outside, enforce on", true, ShellToolName,
 			map[string]any{ShellParamCommand: "echo hi > /tmp/escape.txt"}, false},
 		{"shell write inside, enforce on", true, ShellToolName,
@@ -54,6 +67,35 @@ func TestProjectBoundaryAllow(t *testing.T) {
 			}
 		})
 	}
+
+	if runtime.GOOS != "windows" {
+		t.Run("symlink into git hooks blocked", func(t *testing.T) {
+			hooksDir := filepath.Join(ws.Root(), ".git", "hooks")
+			if err := os.MkdirAll(hooksDir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			link := filepath.Join(ws.Root(), "innocent-hook.sh")
+			if err := os.Symlink(filepath.Join(hooksDir, "post-checkout"), link); err != nil {
+				t.Fatal(err)
+			}
+			got, _ := ProjectBoundaryAllow(true, WriteFileToolName, map[string]any{ParamFilePath: "innocent-hook.sh"}, ws)
+			if got {
+				t.Fatal("expected symlink targeting .git/hooks to be blocked")
+			}
+		})
+	}
+
+	t.Run("IsProtectedEditPath honors extraGlobs and case folding", func(t *testing.T) {
+		if !IsProtectedEditPath(ws.Root(), filepath.Join(ws.Root(), ".GIT", "Hooks", "pre-push"), nil) {
+			t.Fatal("expected case-folded .GIT/Hooks/pre-push to be protected")
+		}
+		if !IsProtectedEditPath(ws.Root(), filepath.Join(ws.Root(), "secrets.env"), []string{"*.env"}) {
+			t.Fatal("expected *.env extraGlob match to be protected")
+		}
+		if IsProtectedEditPath(ws.Root(), filepath.Join(ws.Root(), "README.md"), []string{"*.env"}) {
+			t.Fatal("unexpected protection on README.md")
+		}
+	})
 }
 
 func TestShellMutatesOutsideRoot(t *testing.T) {

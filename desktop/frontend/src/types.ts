@@ -540,6 +540,7 @@ export interface DaemonEvent {
   hostId?: string;
   hostState?: string;
   plan?: PlanCard | undefined;
+  paths?: string[] | undefined;
 }
 
 export interface RemoteHostItem {

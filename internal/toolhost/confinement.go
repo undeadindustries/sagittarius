@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
-	"path"
 	"path/filepath"
 	"strings"
 	"time"
@@ -358,29 +357,7 @@ func (s *sandbox) isAllowedAncestorDir(dir string) bool {
 }
 
 func isProtectedHostWrite(wsRoot, absPath string, extraGlobs []string) bool {
-	if tools.IsProtectedWritePath(wsRoot, absPath) {
-		return true
-	}
-	// Compare folded keys so `.GIT\Hooks`, `.git.\hooks`, or an ADS suffix
-	// cannot alias a protected path on NTFS or case-insensitive APFS.
-	rel, ok := relWithin(tools.GuardPathKey(wsRoot), tools.GuardPathKey(absPath))
-	if !ok {
-		return false
-	}
-	slashRel := filepath.ToSlash(rel)
-	if slashRel == ".git/config" || strings.HasPrefix(slashRel, ".git/hooks/") || slashRel == ".git/hooks" {
-		return true
-	}
-	for _, g := range extraGlobs {
-		g = strings.ToLower(strings.TrimSpace(g))
-		if g == "" {
-			continue
-		}
-		if matched, _ := path.Match(g, slashRel); matched {
-			return true
-		}
-	}
-	return false
+	return tools.IsProtectedEditPath(wsRoot, absPath, extraGlobs)
 }
 
 func relWithin(base, target string) (string, bool) {

@@ -66,16 +66,29 @@ type Options struct {
 	WorkspaceKey string
 }
 
+// ErrExternalModification reports that a file on disk differs from the bytes
+// recorded by CommitWrite (edited, deleted, or replaced externally after the
+// agent wrote it), so Undo refuses to clobber user changes unless Force is set.
+var ErrExternalModification = errors.New("modified since agent wrote it")
+
+// UndoOptions configures Manager.UndoWithOptions.
+type UndoOptions struct {
+	// Force bypasses the post-write content check and overwrites external edits
+	// or recreates externally deleted files with the pre-agent snapshot.
+	Force bool
+}
+
 // change records one write_file mutation.
 type change struct {
-	Rel     string    `json:"path"`
-	Tool    string    `json:"tool"`
-	Before  string    `json:"before"`
-	After   string    `json:"after"`
-	Existed bool      `json:"existed"`
-	Skipped bool      `json:"skipped,omitempty"`
-	Seq     int       `json:"seq"`
-	Time    time.Time `json:"time"`
+	Rel          string    `json:"path"`
+	Tool         string    `json:"tool"`
+	Before       string    `json:"before"`
+	After        string    `json:"after"`
+	Existed      bool      `json:"existed"`
+	AfterExisted *bool     `json:"afterExisted,omitempty"`
+	Skipped      bool      `json:"skipped,omitempty"`
+	Seq          int       `json:"seq"`
+	Time         time.Time `json:"time"`
 }
 
 // Manager tracks per-session file changes.
@@ -275,21 +288,22 @@ func (m *Manager) CommitWrite(absPath, toolName string) {
 	if !ok {
 		return
 	}
-	after, _, afterSkipped := m.readCapped(absPath)
+	after, afterExisted, afterSkipped := m.readCapped(absPath)
 
 	m.mu.Lock()
 	before := m.pending[absPath]
 	delete(m.pending, absPath)
 	m.seq++
 	c := change{
-		Rel:     rel,
-		Tool:    toolName,
-		Before:  before.content,
-		After:   after,
-		Existed: before.existed,
-		Skipped: before.skipped || afterSkipped,
-		Seq:     m.seq,
-		Time:    time.Now().UTC(),
+		Rel:          rel,
+		Tool:         toolName,
+		Before:       before.content,
+		After:        after,
+		Existed:      before.existed,
+		AfterExisted: &afterExisted,
+		Skipped:      before.skipped || afterSkipped,
+		Seq:          m.seq,
+		Time:         time.Now().UTC(),
 	}
 	m.stack = append(m.stack, c)
 	m.lastAfter[rel] = after
@@ -399,10 +413,17 @@ func (m *Manager) ChangedFiles() []string {
 }
 
 // Undo reverts the last n recorded changes (LIFO), restoring each file's prior
-// bytes (or removing files that did not exist before). It returns the relative
-// paths restored. Oversized (metadata-only) changes cannot be reverted and are
-// reported as an error while still restoring the rest.
+// bytes (or removing files that did not exist before). It refuses to clobber a
+// file whose on-disk bytes no longer match the agent's write; use
+// UndoWithOptions with Force: true to override.
 func (m *Manager) Undo(n int) ([]string, error) {
+	return m.UndoWithOptions(n, UndoOptions{})
+}
+
+// UndoWithOptions reverts the last n recorded changes (LIFO) with explicit
+// conflict-handling options. Oversized (metadata-only) changes cannot be
+// reverted and are reported as an error while still restoring the rest.
+func (m *Manager) UndoWithOptions(n int, opts UndoOptions) ([]string, error) {
 	if m == nil {
 		return nil, fmt.Errorf("snapshots are disabled")
 	}
@@ -430,7 +451,7 @@ func (m *Manager) Undo(n int) ([]string, error) {
 			failures = append(failures, c.Rel+" (too large to snapshot)")
 			continue
 		}
-		if err := m.restore(c); err != nil {
+		if err := m.restore(c, opts.Force); err != nil {
 			failures = append(failures, fmt.Sprintf("%s (%v)", c.Rel, err))
 			pushBack = batch[i:]
 			break
@@ -492,9 +513,16 @@ func (m *Manager) rewriteIndexLocked() {
 }
 
 // restore writes a change's prior content back to disk, or removes the file
-// when it did not exist before the change.
-func (m *Manager) restore(c change) error {
+// when it did not exist before the change. Unless force is true, restore first
+// verifies the file on disk still matches c.After so user edits made after the
+// agent's write are never silently overwritten.
+func (m *Manager) restore(c change, force bool) error {
 	abs := filepath.Join(m.root, filepath.FromSlash(c.Rel))
+	if !force {
+		if err := m.verifyUnmodifiedSinceWrite(abs, c); err != nil {
+			return err
+		}
+	}
 	if !c.Existed {
 		if err := m.fs.Remove(abs); err != nil && !errors.Is(err, fs.ErrNotExist) {
 			return err
@@ -505,6 +533,45 @@ func (m *Manager) restore(c change) error {
 		return err
 	}
 	return m.fs.WriteFile(abs, []byte(c.Before), 0o644)
+}
+
+func (m *Manager) verifyUnmodifiedSinceWrite(abs string, c change) error {
+	expectExisted := c.AfterExisted == nil || *c.AfterExisted
+	info, err := m.fs.Stat(abs)
+	if !expectExisted {
+		if err == nil {
+			return fmt.Errorf("%w: file was recreated externally (use /undo --force to overwrite)", ErrExternalModification)
+		}
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			if !c.Existed {
+				// Agent created the file and the user already deleted it: the
+				// post-undo state ("does not exist") is already satisfied.
+				return nil
+			}
+			return fmt.Errorf("%w: file was deleted externally (use /undo --force to restore)", ErrExternalModification)
+		}
+		return err
+	}
+	if info.IsDir() {
+		return fmt.Errorf("%w: path is now a directory", ErrExternalModification)
+	}
+	if info.Size() != int64(len(c.After)) && (!c.Existed || info.Size() != int64(len(c.Before))) {
+		return fmt.Errorf("%w: use /undo --force to overwrite", ErrExternalModification)
+	}
+	cur, err := m.fs.ReadFile(abs)
+	if err != nil {
+		return err
+	}
+	if string(cur) != c.After && (!c.Existed || string(cur) != c.Before) {
+		return fmt.Errorf("%w: use /undo --force to overwrite", ErrExternalModification)
+	}
+	return nil
 }
 
 // recomputeTracking refreshes the per-file diff state after an undo: it points

@@ -211,6 +211,7 @@ const (
 	EventHostProcExit        = "proc_exit"
 	EventRemoteState         = "remote_state"
 	EventPlanReady           = "plan_ready"
+	EventFilesChanged        = "files_changed"
 )
 
 // Interaction kinds and confirmation decisions.

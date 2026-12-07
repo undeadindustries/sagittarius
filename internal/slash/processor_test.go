@@ -107,6 +107,7 @@ type mockHooks struct {
 	trustedHook    string
 	trustAll       bool
 	skillsDisabled bool
+	undoFn         func(int, bool) ([]string, error)
 }
 
 func (m *mockHooks) RebuildRunner(context.Context) (string, string, error) {
@@ -280,7 +281,12 @@ func (m *mockHooks) InteractionMode() (modes.Mode, string) {
 
 func (m *mockHooks) SnapshotDiff(string) (string, error) { return "", nil }
 
-func (m *mockHooks) SnapshotUndo(int) ([]string, error) { return nil, nil }
+func (m *mockHooks) SnapshotUndo(n int, force bool) ([]string, error) {
+	if m.undoFn != nil {
+		return m.undoFn(n, force)
+	}
+	return nil, nil
+}
 
 func (m *mockHooks) SelectCurrentModel(context.Context, string, string, config.SettingScope) (string, error) {
 	return "gpt-4o-mini", nil

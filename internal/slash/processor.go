@@ -83,6 +83,9 @@ type Result struct {
 	// this session after delivering Messages (set by /chat archive on the
 	// current chat). Standalone TUI leaves the session open and appends a note.
 	CloseSession bool
+	// ChangedPaths lists root-relative slash paths modified on disk by the
+	// command (set by /undo), so multi-client hosts can broadcast files_changed.
+	ChangedPaths []string
 }
 
 // ScrollRole classifies a restored scrollback entry so the TUI can apply the

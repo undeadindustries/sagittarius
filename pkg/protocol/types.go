@@ -638,4 +638,5 @@ type Event struct {
 	HostID         string              `json:"hostId,omitempty"`
 	HostState      string              `json:"hostState,omitempty"`
 	Plan           *PlanCard           `json:"plan,omitempty"`
+	Paths          []string            `json:"paths,omitempty"`
 }

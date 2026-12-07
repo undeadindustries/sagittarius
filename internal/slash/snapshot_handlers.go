@@ -18,8 +18,8 @@ func diffCommand() Command {
 func undoCommand() Command {
 	return Command{
 		Name:        "undo",
-		Description: "Revert the last file change (/undo <n> reverts the last n)",
-		Args:        "[<n>]",
+		Description: "Revert the last file change (/undo [--force] [<n>] reverts the last n)",
+		Args:        "[--force] [<n>]",
 		Handler:     handleUndo,
 	}
 }
@@ -43,28 +43,43 @@ func handleUndo(ctx *Context) Result {
 		return InfoResult("Undo unavailable.")
 	}
 	n := 1
-	if arg := strings.TrimSpace(ctx.Args); arg != "" {
-		parsed, err := strconv.Atoi(arg)
-		if err != nil || parsed < 1 {
-			return ErrorResult(fmt.Errorf("undo: expected a positive number, got %q", arg))
+	force := false
+	seenN := false
+	for _, tok := range strings.Fields(ctx.Args) {
+		switch tok {
+		case "--force", "-f":
+			force = true
+		default:
+			if seenN {
+				return ErrorResult(fmt.Errorf("undo: unexpected argument %q (usage: /undo [--force] [<n>])", tok))
+			}
+			parsed, err := strconv.Atoi(tok)
+			if err != nil || parsed < 1 {
+				return ErrorResult(fmt.Errorf("undo: expected a positive number, got %q", tok))
+			}
+			n = parsed
+			seenN = true
 		}
-		n = parsed
 	}
-	restored, err := ctx.Deps.Hooks.SnapshotUndo(n)
+	restored, err := ctx.Deps.Hooks.SnapshotUndo(n, force)
 	if err != nil {
 		// Surface the underlying error verbatim; some files may still have been
 		// restored (reported in restored).
 		if len(restored) > 0 {
-			return InfoResult(
+			res := InfoResult(
 				fmt.Sprintf("Restored %d file(s): %s\n%v",
 					len(restored), strings.Join(restored, ", "), err),
 			)
+			res.ChangedPaths = restored
+			return res
 		}
 		return ErrorResult(fmt.Errorf("undo: %w", err))
 	}
 	if len(restored) == 0 {
 		return InfoResult("Nothing to undo.")
 	}
-	return InfoResult(fmt.Sprintf("Reverted %d file(s): %s",
+	res := InfoResult(fmt.Sprintf("Reverted %d file(s): %s",
 		len(restored), strings.Join(restored, ", ")))
+	res.ChangedPaths = restored
+	return res
 }

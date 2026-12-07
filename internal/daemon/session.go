@@ -722,6 +722,7 @@ func (ms *managedSession) handleStreamEvent(turnCtx context.Context, turnID stri
 			Diff:       ev.Diff,
 			ExitCode:   ev.ExitCode,
 			IsError:    ev.IsError,
+			Paths:      ev.Paths,
 		})
 	case ui.StreamInfo:
 		ms.emit(protocol.Event{TurnID: turnID, Type: protocol.EventInfo, Text: ev.Text})
@@ -1077,6 +1078,9 @@ func (ms *managedSession) InvokeOperation(ctx context.Context, path []string, ar
 	}
 	if out.Messages != "" {
 		ms.emit(protocol.Event{Type: protocol.EventInfo, Text: out.Messages + "\n"})
+	}
+	if len(res.ChangedPaths) > 0 {
+		ms.emit(protocol.Event{Type: protocol.EventFilesChanged, Paths: res.ChangedPaths})
 	}
 	if res.SubmitPrompt != "" {
 		submit := res.SubmitPrompt

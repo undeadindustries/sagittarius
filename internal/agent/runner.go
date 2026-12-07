@@ -2724,12 +2724,13 @@ func (r *Runner) SnapshotDiff(pathFilter string) (string, error) {
 }
 
 // SnapshotUndo reverts the last n recorded file changes and returns the
-// restored relative paths.
-func (r *Runner) SnapshotUndo(n int) ([]string, error) {
+// restored relative paths. When force is false, files modified externally
+// since the agent wrote them refuse to revert with snapshot.ErrExternalModification.
+func (r *Runner) SnapshotUndo(n int, force bool) ([]string, error) {
 	if r.snap == nil {
 		return nil, fmt.Errorf("snapshots are disabled")
 	}
-	return r.snap.Undo(n)
+	return r.snap.UndoWithOptions(n, snapshot.UndoOptions{Force: force})
 }
 
 // SnapshotEnabled reports whether file snapshots are active for this session.

@@ -760,6 +760,12 @@ func (s *Scheduler) executeOne(
 			result["exit_code"] = *exitCode
 		}
 	}
+	var changedPaths []string
+	if !isErr && mutAbs != "" && s.workspace != nil {
+		if rel, rErr := s.workspace.RelativePath(mutAbs); rErr == nil && rel != "" && rel != "." {
+			changedPaths = []string{filepath.ToSlash(rel)}
+		}
+	}
 	emit(ui.StreamEvent{
 		Type:       ui.StreamToolResult,
 		ToolName:   name,
@@ -767,6 +773,7 @@ func (s *Scheduler) executeOne(
 		Text:       resultText,
 		ExitCode:   exitCode,
 		IsError:    isErr,
+		Paths:      changedPaths,
 	})
 	if s.afterHook != nil {
 		s.afterHook(ctx, name, args, result)
