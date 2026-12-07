@@ -29,7 +29,7 @@ type sessionLister interface {
 // shows them at startup. Remote failures are logged and skipped: a host being
 // offline must not hide the local sessions.
 func listAllSessions(ctx context.Context, cli sessionLister) (*protocol.SessionListResult, error) {
-	base, err := cli.SessionList(ctx, "", "")
+	base, err := cli.SessionListFiltered(ctx, protocol.SessionListParams{IncludeArchived: true})
 	if err != nil {
 		return nil, fmt.Errorf("list local sessions: %w", err)
 	}
@@ -56,7 +56,7 @@ func listAllSessions(ctx context.Context, cli sessionLister) (*protocol.SessionL
 			defer wg.Done()
 			hctx, cancel := context.WithTimeout(ctx, remoteSessionListTimeout)
 			defer cancel()
-			res, lErr := cli.SessionListFiltered(hctx, protocol.SessionListParams{HostID: hostID})
+			res, lErr := cli.SessionListFiltered(hctx, protocol.SessionListParams{HostID: hostID, IncludeArchived: true})
 			if lErr != nil {
 				slog.Warn("desktop: list brain-remote sessions failed", "host", hostID, "error", lErr)
 				return

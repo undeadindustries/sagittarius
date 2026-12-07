@@ -115,6 +115,7 @@ export const rpc = {
     approval?: string;
     yolo?: boolean;
     readOnly?: boolean;
+    temporary?: boolean;
   }): Promise<SessionHandle> {
     return invoke<SessionHandle>("SessionNew", params);
   },
@@ -142,6 +143,15 @@ export const rpc = {
   /** Deletes a saved (not live) chat by exact ID. Requires admin capability. */
   sessionDelete(root: string, sessionId: string, hostId = ""): Promise<OKResult> {
     return invoke<OKResult>("SessionDelete", hostId, root, sessionId);
+  },
+  /** Archives or unarchives a chat by exact ID. Archiving a live idle chat closes it. */
+  sessionArchive(
+    root: string,
+    sessionId: string,
+    archived: boolean,
+    hostId = "",
+  ): Promise<OKResult> {
+    return invoke<OKResult>("SessionArchive", hostId, root, sessionId, archived);
   },
   /** Drops a project from the sidebar list; its chats stay on disk. */
   projectForget(root: string, hostId = ""): Promise<OKResult> {

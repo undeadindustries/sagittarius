@@ -239,6 +239,14 @@ export class DialogController {
         },
       },
       {
+        label: "New Temporary Chat",
+        desc: `Open a temporary chat deleted on close (${isMac ? "⇧⌘N" : "Ctrl+Shift+N"})`,
+        run: () => {
+          this.close();
+          void ws.createNewSession(undefined, undefined, true);
+        },
+      },
+      {
         label: "Providers & Credentials...",
         desc: "Manage Gemini, Vertex AI, Anthropic, OpenAI, and custom providers",
         run: () => this.open("providers"),
@@ -1606,24 +1614,47 @@ export class DialogController {
       className: "form-control form-control-sm bg-dark text-light border-secondary mb-2",
       attrs: { type: "search", placeholder: "Filter sessions by title, branch, or project..." },
     });
+    const archivedCount = sessions.filter((s) => s.archived).length;
+    const showArchivedCb = el("input", {
+      id: "sess-pick-archived",
+      className: "form-check-input",
+      attrs: { type: "checkbox" },
+    });
     const list = el("div", { className: "list-group" });
 
     const render = (): void => {
       clearNode(list);
       const q = filter.value.trim().toLowerCase();
+      const includeArchived = showArchivedCb.checked;
       for (const s of sessions) {
+        if (s.archived && !s.live && !includeArchived) continue;
         const hay = `${s.title ?? ""} ${s.root ?? ""} ${s.branch ?? ""} ${s.sessionId}`.toLowerCase();
         if (q && !hay.includes(q)) continue;
+        const badges: HTMLElement[] = [];
+        if (s.temporary) {
+          badges.push(el("span", { className: "badge text-bg-warning", text: "Temp" }));
+        }
+        if (s.archived) {
+          badges.push(el("span", { className: "badge text-bg-secondary", text: "Archived" }));
+        }
+        if (s.live) {
+          badges.push(el("span", { className: "badge text-bg-success", text: "Live" }));
+        }
         const item = el(
           "button",
           {
             className:
-              "list-group-item list-group-item-action bg-dark text-light border-secondary d-flex justify-content-between align-items-center",
+              "list-group-item list-group-item-action bg-dark text-light border-secondary d-flex justify-content-between align-items-center gap-2",
             attrs: { type: "button" },
           },
           [
             el("div", { className: "min-w-0" }, [
-              el("div", { className: "fw-medium text-truncate", text: s.title || s.sessionId }),
+              el("div", {
+                className: s.temporary
+                  ? "fw-medium text-truncate fst-italic"
+                  : "fw-medium text-truncate",
+                text: s.title || (s.temporary ? "Temporary chat" : s.sessionId),
+              }),
               el("div", {
                 className: "small text-secondary font-monospace text-truncate",
                 text: [
@@ -1636,7 +1667,9 @@ export class DialogController {
                   .join(" · "),
               }),
             ]),
-            ...(s.live ? [el("span", { className: "badge text-bg-success", text: "Live" })] : []),
+            ...(badges.length > 0
+              ? [el("div", { className: "d-flex align-items-center gap-1 flex-shrink-0" }, badges)]
+              : []),
           ],
         );
         item.addEventListener("click", () => {
@@ -1649,11 +1682,24 @@ export class DialogController {
     };
 
     filter.addEventListener("input", render);
+    showArchivedCb.addEventListener("change", render);
     this.bodyEl.append(
       el("label", { className: "visually-hidden", text: "Filter sessions", attrs: { for: filterId } }),
       filter,
-      list,
     );
+    if (archivedCount > 0) {
+      this.bodyEl.append(
+        el("div", { className: "form-check mb-2" }, [
+          showArchivedCb,
+          el("label", {
+            className: "form-check-label small text-secondary",
+            text: `Show archived (${archivedCount})`,
+            attrs: { for: "sess-pick-archived" },
+          }),
+        ]),
+      );
+    }
+    this.bodyEl.append(list);
     render();
     filter.focus();
   }

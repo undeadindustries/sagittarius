@@ -11,6 +11,7 @@ export type ShortcutAction =
   | "command-palette"
   | "open-settings"
   | "new-session"
+  | "new-temp-session"
   | "open-project"
   | "cycle-reasoning"
   | "toggle-yolo"
@@ -75,6 +76,9 @@ export function shortcutAction(
     if (key === ",") return "open-settings";
     if (key === "n") return "new-session";
     if (key === "o") return "open-project";
+  }
+  if (primary && !ev.altKey && ev.shiftKey) {
+    if (key === "n" || ev.code === "KeyN") return "new-temp-session";
   }
   const plainAlt = ev.altKey && !ev.metaKey && !ev.ctrlKey && !ev.shiftKey;
   if (plainAlt) {

@@ -17,6 +17,7 @@ import {
   configuredModelEffort,
   describeSystemPrompt,
   effectiveModelEffortLabel,
+  filterProjectSessions,
   formatEffortLabel,
   formatEffortMenuOption,
   formatHostStateBadge,
@@ -28,6 +29,7 @@ import {
   groupPromptPresets,
   looksLikeUnifiedDiff,
   modelEffortOptions,
+  pickStartupLiveSession,
   planReconnectRecovery,
   projectWorkspaceKey,
   sortSessionsNewestFirst,
@@ -171,6 +173,7 @@ export class WorkspaceController {
   private collapsedProjects = new Set<string>();
   /** Folded server groups; see hostCollapseKey for the key scheme. */
   private collapsedHosts = new Set<string>();
+  private showArchivedProjects = new Set<string>();
   private sessionSummaries: SessionSummary[] = [];
   private sessions = new Map<string, SessionViewState>();
   private activeSessionId = "";
@@ -372,6 +375,7 @@ export class WorkspaceController {
       this.userHome = boot.userHome ?? "";
       this.collapsedProjects = new Set(boot.uiState?.collapsedProjects ?? []);
       this.collapsedHosts = new Set(boot.uiState?.collapsedHosts ?? []);
+      this.showArchivedProjects = new Set(boot.uiState?.showArchivedProjects ?? []);
       this.projects = boot.projects ?? [];
       this.sessionSummaries = boot.sessions ?? [];
       this.remoteHosts = boot.remoteHosts ?? [];
@@ -426,20 +430,27 @@ export class WorkspaceController {
     }
   }
 
-  public async createNewSession(root?: string, hostId?: string): Promise<void> {
+  public async createNewSession(
+    root?: string,
+    hostId?: string,
+    temporary = false,
+  ): Promise<void> {
     const targetRoot = root || this.getActiveRoot();
     const targetHostId = hostId !== undefined ? hostId : root ? "" : this.getActiveHostId();
     if (!targetRoot) {
       await this.pickAndOpenProject();
       return;
     }
-    const done = this.beginLoading("Starting new session…");
+    const done = this.beginLoading(
+      temporary ? "Starting temporary chat…" : "Starting new session…",
+    );
     let activated = false;
     try {
       const handle = await this.withRemoteBinaryCheck(() =>
         rpc.sessionNew({
           root: targetRoot,
           ...(targetHostId ? { hostId: targetHostId } : {}),
+          ...(temporary ? { temporary: true } : {}),
         }),
       );
       await this.attachAndActivate(handle);
@@ -645,7 +656,9 @@ export class WorkspaceController {
     if (opReplacesTranscript(cleanOp) && !(cleanOp === "chat resume" && !args.trim())) {
       await this.resyncSession(sessionId);
     }
-    await this.refreshOperations(sessionId);
+    if (this.sessions.has(sessionId)) {
+      await this.refreshOperations(sessionId);
+    }
     await this.refreshLists();
   }
 
@@ -837,7 +850,7 @@ export class WorkspaceController {
       await this.openAndSelectProject(launch.workDir);
       return;
     }
-    const firstLive = this.sessionSummaries.find((s) => s.live && s.root);
+    const firstLive = pickStartupLiveSession(this.sessionSummaries);
     if (firstLive?.root) {
       await this.resumeAndActivate(firstLive.root, firstLive.sessionId, firstLive.hostId ?? "");
       return;
@@ -1119,6 +1132,9 @@ export class WorkspaceController {
     switch (action) {
       case "new-session":
         await this.createNewSession();
+        break;
+      case "new-temp-session":
+        await this.createNewSession(undefined, undefined, true);
         break;
       case "open-project":
         await this.pickAndOpenProject();
@@ -1831,10 +1847,16 @@ export class WorkspaceController {
       }
 
       const projKey = projectWorkspaceKey(projHostId, proj.root);
-      const sorted = sortSessionsNewestFirst(
+      const sortedAll = sortSessionsNewestFirst(
         this.sessionSummaries.filter(
           (s) => (s.hostId ?? "") === projHostId && s.root === proj.root,
         ),
+      );
+      const showArchived = this.showArchivedProjects.has(projKey);
+      const { visible: sorted, archivedCount, activeCount } = filterProjectSessions(
+        sortedAll,
+        showArchived,
+        this.activeSessionId,
       );
       const collapsed = this.collapsedProjects.has(projKey);
       const projLabel = formatProjectLabel(proj.root, projHostId ? "" : this.userHome);
@@ -1861,7 +1883,7 @@ export class WorkspaceController {
           }),
           el("span", {
             className: "sag-project-count",
-            text: `(${sorted.length})`,
+            text: `(${activeCount})`,
           }),
         ],
       );
@@ -1870,7 +1892,7 @@ export class WorkspaceController {
       });
       toggleBtn.addEventListener("contextmenu", (ev) => {
         ev.preventDefault();
-        this.openProjectMenu(toggleBtn, proj.root, projHostId, projLabel, {
+        this.openProjectMenu(toggleBtn, proj.root, projHostId, projLabel, archivedCount, {
           x: ev.clientX,
           y: ev.clientY,
         });
@@ -1887,12 +1909,31 @@ export class WorkspaceController {
           { "aria-label": `New session in ${projLabel}` },
         ),
         this.rowMenuButton(`Project actions for ${projLabel}`, (anchor) => {
-          this.openProjectMenu(anchor, proj.root, projHostId, projLabel);
+          this.openProjectMenu(anchor, proj.root, projHostId, projLabel, archivedCount);
         }),
       ]);
 
       const sectionChildren: HTMLElement[] = [header];
       if (!collapsed) {
+        if (archivedCount > 0) {
+          sectionChildren.push(
+            btn(
+              showArchived
+                ? `Hide archived (${archivedCount})`
+                : `Show archived (${archivedCount})`,
+              "sag-archived-toggle",
+              () => {
+                this.toggleShowArchived(projKey);
+              },
+              {
+                "aria-pressed": showArchived ? "true" : "false",
+                title: showArchived
+                  ? "Hide archived chats in this project"
+                  : "Show archived chats in this project",
+              },
+            ),
+          );
+        }
         const isExpanded = this.expandedProjectLists.has(projKey);
         const visible = isExpanded ? [...sorted] : sorted.slice(0, 12);
         if (!isExpanded && sorted.length > 12 && this.activeSessionId) {
@@ -1909,27 +1950,45 @@ export class WorkspaceController {
           const isCurrent = s.sessionId === this.activeSessionId;
           const localState = this.sessions.get(s.sessionId);
           const isBusy = Boolean(localState?.activeTurnId);
-          const titleText = s.title || "New chat";
+          const isTemp = Boolean(s.temporary || localState?.handle.status.temporary);
+          const isArchived = Boolean(s.archived);
+          const titleText = s.title || (isTemp ? "Temporary chat" : "New chat");
           const subText = formatSessionSubtitle(s);
 
-          const rowContent: HTMLElement[] = [
-            el("div", { className: "d-flex align-items-center gap-2" }, [
-              s.live
-                ? el("span", {
-                    className: "sag-live-dot",
-                    title: isBusy ? "Turn running" : "Live in daemon",
-                    attrs: { "aria-hidden": "true" },
-                  })
-                : el("span", {
-                    className: "text-secondary small",
-                    text: "○",
-                    attrs: { "aria-hidden": "true" },
-                  }),
+          const titleRowChildren: HTMLElement[] = [
+            s.live
+              ? el("span", {
+                  className: isTemp ? "sag-live-dot sag-temp-dot" : "sag-live-dot",
+                  title: isTemp
+                    ? "Temporary chat — deleted when closed"
+                    : isBusy
+                      ? "Turn running"
+                      : "Live in daemon",
+                  attrs: { "aria-hidden": "true" },
+                })
+              : el("span", {
+                  className: "text-secondary small",
+                  text: "○",
+                  attrs: { "aria-hidden": "true" },
+                }),
+            el("span", {
+              className: isTemp
+                ? "small text-truncate fw-medium fst-italic"
+                : "small text-truncate fw-medium",
+              text: isBusy ? `${titleText} (running)` : titleText,
+            }),
+          ];
+          if (isArchived) {
+            titleRowChildren.push(
               el("span", {
-                className: "small text-truncate fw-medium",
-                text: isBusy ? `${titleText} (running)` : titleText,
+                className: "sag-archived-tag ms-auto flex-shrink-0",
+                text: "Archived",
               }),
-            ]),
+            );
+          }
+
+          const rowContent: HTMLElement[] = [
+            el("div", { className: "d-flex align-items-center gap-2" }, titleRowChildren),
           ];
           if (subText) {
             rowContent.push(
@@ -1943,7 +2002,9 @@ export class WorkspaceController {
           const rowBtn = el(
             "button",
             {
-              className: "sag-session-btn flex-grow-1 text-truncate",
+              className: isArchived
+                ? "sag-session-btn sag-session-archived flex-grow-1 text-truncate"
+                : "sag-session-btn flex-grow-1 text-truncate",
               title: `${titleText} (${s.sessionId})`,
               attrs: {
                 type: "button",
@@ -2042,6 +2103,17 @@ export class WorkspaceController {
         },
       },
     ];
+    if (s.temporary) {
+      items.push({
+        label: "Keep chat",
+        onSelect: () => void this.runSlashOpOn(s.sessionId, "chat keep", ""),
+      });
+    } else {
+      items.push({
+        label: s.archived ? "Unarchive" : "Archive",
+        onSelect: () => void this.archiveSession(root, hostId, s, !s.archived),
+      });
+    }
     if (s.live) {
       items.push({
         label: "Close",
@@ -2059,6 +2131,27 @@ export class WorkspaceController {
       onSelect: () => void this.deleteSession(root, hostId, s, title),
     });
     openRowMenu(anchor, items, pos);
+  }
+
+  private async archiveSession(
+    root: string,
+    hostId: string,
+    s: SessionSummary,
+    archived: boolean,
+  ): Promise<void> {
+    try {
+      await rpc.sessionArchive(root, s.sessionId, archived, hostId);
+      if (archived) {
+        this.forgetLocalSession(s.sessionId);
+        if (s.recordId) this.forgetLocalSession(s.recordId);
+        this.showToast("Chat archived.");
+      } else {
+        this.showToast("Chat unarchived.");
+      }
+    } catch (err) {
+      this.showToast(`${archived ? "Archive" : "Unarchive"} failed: ${formatError(err)}`, true);
+    }
+    await this.refreshLists();
   }
 
   private async renameSession(root: string, hostId: string, s: SessionSummary): Promise<void> {
@@ -2131,23 +2224,35 @@ export class WorkspaceController {
     root: string,
     hostId: string,
     label: string,
+    archivedCount: number,
     pos?: RowMenuPosition,
   ): void {
-    openRowMenu(
-      anchor,
-      [
-        {
-          label: "New chat",
-          onSelect: () => void this.createNewSession(root, hostId),
-        },
-        {
-          label: "Remove from list…",
-          danger: true,
-          onSelect: () => void this.forgetProject(root, hostId, label),
-        },
-      ],
-      pos,
-    );
+    const projKey = projectWorkspaceKey(hostId, root);
+    const showArchived = this.showArchivedProjects.has(projKey);
+    const items: RowMenuItem[] = [
+      {
+        label: "New chat",
+        onSelect: () => void this.createNewSession(root, hostId),
+      },
+      {
+        label: "New temporary chat",
+        onSelect: () => void this.createNewSession(root, hostId, true),
+      },
+    ];
+    if (archivedCount > 0) {
+      items.push({
+        label: showArchived
+          ? `Hide archived (${archivedCount})`
+          : `Show archived (${archivedCount})`,
+        onSelect: () => this.toggleShowArchived(projKey),
+      });
+    }
+    items.push({
+      label: "Remove from list…",
+      danger: true,
+      onSelect: () => void this.forgetProject(root, hostId, label),
+    });
+    openRowMenu(anchor, items, pos);
   }
 
   private async forgetProject(root: string, hostId: string, label: string): Promise<void> {
@@ -2166,7 +2271,9 @@ export class WorkspaceController {
     }
     const key = projectWorkspaceKey(hostId, root);
     this.expandedProjectLists.delete(key);
-    if (this.collapsedProjects.delete(key)) {
+    const changedCollapsed = this.collapsedProjects.delete(key);
+    const changedArchived = this.showArchivedProjects.delete(key);
+    if (changedCollapsed || changedArchived) {
       this.persistUIState();
     }
     await this.refreshLists();
@@ -2192,12 +2299,23 @@ export class WorkspaceController {
     this.persistUIState();
   }
 
+  private toggleShowArchived(projKey: string): void {
+    if (this.showArchivedProjects.has(projKey)) {
+      this.showArchivedProjects.delete(projKey);
+    } else {
+      this.showArchivedProjects.add(projKey);
+    }
+    this.renderSidebar();
+    this.persistUIState();
+  }
+
   /** Saves sidebar fold state; always sends every field so none is wiped. */
   private persistUIState(): void {
     void rpc
       .saveUIState({
         collapsedProjects: [...this.collapsedProjects],
         collapsedHosts: [...this.collapsedHosts],
+        showArchivedProjects: [...this.showArchivedProjects],
       })
       .catch(() => undefined);
   }
@@ -2235,6 +2353,29 @@ export class WorkspaceController {
     const controls = el("div", {
       className: "d-flex flex-wrap align-items-center gap-2 sag-no-drag",
     });
+
+    if (cur?.handle.status.temporary) {
+      controls.append(
+        el(
+          "div",
+          {
+            className: "sag-temp-pill d-inline-flex align-items-center gap-2",
+            title: "Temporary chat — deleted when you close the app or chat",
+          },
+          [
+            el("span", { className: "small fw-medium", text: "Temporary" }),
+            btn(
+              "Keep",
+              "btn btn-sm sag-temp-keep-btn",
+              () => {
+                void this.invokeSlashOp("chat keep");
+              },
+              { title: "Save this chat permanently (/chat keep)" },
+            ),
+          ],
+        ),
+      );
+    }
 
     controls.append(
       btn(
@@ -2978,6 +3119,9 @@ export class WorkspaceController {
   private renderComposerControls(): void {
     const cur = this.getActiveSession();
     const busy = Boolean(cur?.activeTurnId);
+    this.composerInput.placeholder = cur?.handle.status.temporary
+      ? "Temporary chat. Deleted when you close it."
+      : "Ask Sagittarius, reference @file / @skill:, or run a /command (Enter to send, Shift+Enter for newline)";
     this.cancelBtn.hidden = !busy;
     this.sendBtn.disabled = !cur;
     this.sendBtn.textContent = busy || cur?.pendingOpLabel ? "Queue" : "Send";

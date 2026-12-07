@@ -38,6 +38,9 @@ func setupApplicationMenu(app *application.App, win *application.WebviewWindow) 
 	fileMenu.Add("New Session").SetAccelerator("CmdOrCtrl+N").OnClick(func(_ *application.Context) {
 		focusAndEmitMenu(app, win, "new-session")
 	})
+	fileMenu.Add("New Temporary Chat").SetAccelerator("CmdOrCtrl+Shift+N").OnClick(func(_ *application.Context) {
+		focusAndEmitMenu(app, win, "new-temp-session")
+	})
 	fileMenu.Add("Open Project...").SetAccelerator("CmdOrCtrl+O").OnClick(func(_ *application.Context) {
 		focusAndEmitMenu(app, win, "open-project")
 	})

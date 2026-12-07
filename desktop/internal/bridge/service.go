@@ -11,6 +11,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"log/slog"
 	"mime"
 	"os"
 	"path/filepath"
@@ -177,6 +178,10 @@ const (
 	daemonDialTimeout  = 8 * time.Second
 	dialBackoffInitial = time.Second
 	dialBackoffMax     = 30 * time.Second
+	// tempCloseBudget bounds how long Service.Close() waits while closing
+	// tracked temporary sessions on app exit. The daemon's orphan grace timer
+	// is the backstop if any close fails or exceeds this budget.
+	tempCloseBudget = 3 * time.Second
 )
 
 // errServiceClosed is returned by RPCs issued after Close (app shutdown).
@@ -210,6 +215,7 @@ type Service struct {
 	nextDialAt      time.Time
 	connectedBefore bool
 	closed          bool
+	tempSessions    map[string]struct{}
 
 	pendingMu        sync.Mutex
 	pendingApprovals map[string]string // interactionId -> sessionId
@@ -229,6 +235,7 @@ func New(launch LaunchFlags, version string) *Service {
 		now:              time.Now,
 		launchFlags:      launch,
 		socketPath:       launch.SocketPath,
+		tempSessions:     make(map[string]struct{}),
 		pendingApprovals: make(map[string]string),
 	}
 }
@@ -250,19 +257,38 @@ func (s *Service) AttachClientForTest(cli *client.Client, initRes protocol.Initi
 	closeDetachedClient(stale, staleUnsub)
 }
 
-// Close closes the underlying daemon client connection cleanly on app exit.
+// Close closes tracked temporary sessions within a bounded 3-second budget,
+// then closes the underlying daemon client connection cleanly on app exit.
 // The Service is unusable afterwards; in-flight dials are discarded.
 func (s *Service) Close() error {
 	s.mu.Lock()
 	s.closed = true
 	s.gen++
 	cli, unsub := s.detachClientLocked()
+	tempIDs := make([]string, 0, len(s.tempSessions))
+	for id := range s.tempSessions {
+		tempIDs = append(tempIDs, id)
+	}
+	clear(s.tempSessions)
 	s.mu.Unlock()
 
 	if unsub != nil {
 		unsub()
 	}
 	if cli != nil {
+		if len(tempIDs) > 0 {
+			closeCtx, cancel := context.WithTimeout(context.Background(), tempCloseBudget)
+			var wg sync.WaitGroup
+			for _, id := range tempIDs {
+				wg.Go(func() {
+					if err := cli.SessionClose(closeCtx, id); err != nil && !hasRPCCode(err, protocol.ErrCodeUnknownSession) {
+						slog.Warn("desktop: close temporary session on exit failed", "sessionId", id, "error", err)
+					}
+				})
+			}
+			wg.Wait()
+			cancel()
+		}
 		return cli.Close()
 	}
 	return nil
@@ -450,6 +476,19 @@ func (s *Service) onDaemonEvent(ev protocol.Event) {
 	case protocol.EventSessionClosed:
 		if ev.SessionID != "" {
 			s.clearSessionApprovals(ev.SessionID)
+			s.mu.Lock()
+			delete(s.tempSessions, ev.SessionID)
+			s.mu.Unlock()
+		}
+	case protocol.EventStatus:
+		if ev.SessionID != "" && ev.Status != nil {
+			s.mu.Lock()
+			if ev.Status.Temporary {
+				s.tempSessions[ev.SessionID] = struct{}{}
+			} else {
+				delete(s.tempSessions, ev.SessionID)
+			}
+			s.mu.Unlock()
 		}
 	}
 
@@ -591,11 +630,11 @@ func (s *Service) loadUIState() DesktopUIState {
 	defer s.uiStateMu.Unlock()
 	path, err := desktopUIStatePath()
 	if err != nil {
-		return DesktopUIState{CollapsedProjects: []string{}, CollapsedHosts: []string{}}
+		return DesktopUIState{CollapsedProjects: []string{}, CollapsedHosts: []string{}, ShowArchivedProjects: []string{}}
 	}
 	st, err := loadUIStateFromPath(path)
 	if err != nil {
-		return DesktopUIState{CollapsedProjects: []string{}, CollapsedHosts: []string{}}
+		return DesktopUIState{CollapsedProjects: []string{}, CollapsedHosts: []string{}, ShowArchivedProjects: []string{}}
 	}
 	return st
 }
@@ -760,6 +799,28 @@ func (s *Service) SessionDelete(ctx context.Context, hostID, root, sessionID str
 	return cli.SessionDelete(ctx, protocol.SessionDeleteParams{Root: root, HostID: hostID, SessionID: sessionID})
 }
 
+// SessionArchive archives or unarchives a session by exact ID. Archiving a live
+// idle session closes it in the daemon.
+func (s *Service) SessionArchive(ctx context.Context, hostID, root, sessionID string, archived bool) (*protocol.OKResult, error) {
+	cli, _, err := s.ensureClient(ctx)
+	if err != nil {
+		return nil, err
+	}
+	res, err := cli.SessionArchive(ctx, protocol.SessionArchiveParams{
+		Root:      root,
+		HostID:    hostID,
+		SessionID: sessionID,
+		Archived:  archived,
+	})
+	if err == nil && archived {
+		s.clearSessionApprovals(sessionID)
+		s.mu.Lock()
+		delete(s.tempSessions, sessionID)
+		s.mu.Unlock()
+	}
+	return res, err
+}
+
 func (s *Service) ProjectCreate(ctx context.Context, path string, gitInit bool) (*protocol.ProjectRef, error) {
 	return s.ProjectCreateWithHost(ctx, "", path, gitInit)
 }
@@ -780,7 +841,11 @@ func (s *Service) SessionList(ctx context.Context, root, scope string) (*protoco
 	if root == "" && scope == "" {
 		return listAllSessions(ctx, cli)
 	}
-	return cli.SessionList(ctx, root, scope)
+	return cli.SessionListFiltered(ctx, protocol.SessionListParams{
+		Root:            root,
+		Scope:           scope,
+		IncludeArchived: true,
+	})
 }
 
 func (s *Service) SessionNew(ctx context.Context, p protocol.SessionNewParams) (*protocol.SessionHandle, error) {
@@ -788,7 +853,16 @@ func (s *Service) SessionNew(ctx context.Context, p protocol.SessionNewParams) (
 	if err != nil {
 		return nil, err
 	}
-	return cli.SessionNew(ctx, p)
+	h, err := cli.SessionNew(ctx, p)
+	if err != nil {
+		return nil, err
+	}
+	if h != nil && (p.Temporary || h.Status.Temporary) {
+		s.mu.Lock()
+		s.tempSessions[h.SessionID] = struct{}{}
+		s.mu.Unlock()
+	}
+	return h, nil
 }
 
 func (s *Service) SessionResume(ctx context.Context, p protocol.SessionResumeParams) (*protocol.SessionHandle, error) {
@@ -836,6 +910,9 @@ func (s *Service) SessionClose(ctx context.Context, sessionID string) error {
 	err = cli.SessionClose(ctx, sessionID)
 	if err == nil || hasRPCCode(err, protocol.ErrCodeUnknownSession) {
 		s.clearSessionApprovals(sessionID)
+		s.mu.Lock()
+		delete(s.tempSessions, sessionID)
+		s.mu.Unlock()
 	}
 	return err
 }

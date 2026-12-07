@@ -52,6 +52,8 @@ export interface SessionSummary {
   updated?: string;
   /** Saved chat a live session writes when it differs from sessionId. */
   recordId?: string;
+  archived?: boolean;
+  temporary?: boolean;
 }
 
 export interface SessionListResult {
@@ -91,6 +93,7 @@ export interface StatusSnapshot {
   skillCount?: number;
   skillsDisabled?: boolean;
   readOnly?: boolean;
+  temporary?: boolean;
   warmingUp?: boolean;
   goalStatus?: string;
   grillStatus?: string;
@@ -607,6 +610,8 @@ export interface DesktopUIState {
   collapsedProjects: string[];
   /** Folded sidebar server groups: "local" or an SSH host profile ID. */
   collapsedHosts?: string[];
+  /** Project workspace keys with "Show archived" toggled on. */
+  showArchivedProjects?: string[];
 }
 
 export interface BootstrapResult {

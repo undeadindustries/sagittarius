@@ -24,6 +24,9 @@ func (f *fakeLister) SessionList(context.Context, string, string) (*protocol.Ses
 }
 
 func (f *fakeLister) SessionListFiltered(_ context.Context, p protocol.SessionListParams) (*protocol.SessionListResult, error) {
+	if p.HostID == "" {
+		return &protocol.SessionListResult{Sessions: f.local}, nil
+	}
 	f.mu.Lock()
 	f.queried = append(f.queried, p.HostID)
 	f.mu.Unlock()

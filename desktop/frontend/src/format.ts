@@ -322,7 +322,7 @@ export function planReconnectRecovery(params: {
     return { action: "none", root: "", hostId: "", sessionId: "", toast: null };
   }
 
-  const persisted = summaries.find((s) => s.sessionId === prevActiveId);
+  const persisted = summaries.find((s) => s.sessionId === prevActiveId && !s.temporary);
   const targetRoot = (persisted?.root || prevActiveRoot).trim();
   const targetHostId = (persisted?.hostId || prevActiveHostId || "").trim();
   const toast = wasBusy
@@ -382,6 +382,44 @@ export function sortSessionsNewestFirst(
     }
     return a.sessionId.localeCompare(b.sessionId);
   });
+}
+
+/**
+ * Filters a project's sessions for the sidebar: hides non-live archived rows
+ * unless showArchived is enabled (or the row is currently open/active), and
+ * reports how many archived chats exist in this project for the toggle label.
+ */
+export function filterProjectSessions(
+  sessions: readonly SessionSummary[],
+  showArchived: boolean,
+  activeSessionId = "",
+): { visible: SessionSummary[]; archivedCount: number; activeCount: number } {
+  let archivedCount = 0;
+  let activeCount = 0;
+  const visible: SessionSummary[] = [];
+  for (const s of sessions) {
+    if (s.archived) {
+      archivedCount++;
+      if (showArchived || s.live || (activeSessionId !== "" && s.sessionId === activeSessionId)) {
+        visible.push(s);
+      }
+    } else {
+      activeCount++;
+      visible.push(s);
+    }
+  }
+  return { visible, archivedCount, activeCount };
+}
+
+/**
+ * Picks the live session to auto-open on app startup, skipping temporary
+ * sessions (which belong to a previous run and are about to be reaped) and
+ * archived sessions.
+ */
+export function pickStartupLiveSession(
+  summaries: readonly SessionSummary[],
+): SessionSummary | undefined {
+  return summaries.find((s) => s.live && Boolean(s.root) && !s.temporary && !s.archived);
 }
 
 export interface ToolDisplayInfo {

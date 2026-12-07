@@ -28,6 +28,9 @@ type DesktopUIState struct {
 	// CollapsedHosts lists sidebar server groups the user folded away. The
 	// local machine uses the key "local"; SSH hosts use their profile ID.
 	CollapsedHosts []string `json:"collapsedHosts"`
+	// ShowArchivedProjects lists project workspace keys where the user toggled
+	// "Show archived" on in the sidebar.
+	ShowArchivedProjects []string `json:"showArchivedProjects"`
 }
 
 func desktopUIStatePath() (string, error) {
@@ -43,8 +46,9 @@ func desktopUIStatePath() (string, error) {
 
 func normalizeUIState(in DesktopUIState) DesktopUIState {
 	return DesktopUIState{
-		CollapsedProjects: normalizeKeyList(in.CollapsedProjects),
-		CollapsedHosts:    normalizeKeyList(in.CollapsedHosts),
+		CollapsedProjects:    normalizeKeyList(in.CollapsedProjects),
+		CollapsedHosts:       normalizeKeyList(in.CollapsedHosts),
+		ShowArchivedProjects: normalizeKeyList(in.ShowArchivedProjects),
 	}
 }
 
@@ -72,7 +76,11 @@ func loadUIStateFromPath(path string) (DesktopUIState, error) {
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return DesktopUIState{CollapsedProjects: []string{}, CollapsedHosts: []string{}}, nil
+			return DesktopUIState{
+				CollapsedProjects:    []string{},
+				CollapsedHosts:       []string{},
+				ShowArchivedProjects: []string{},
+			}, nil
 		}
 		return DesktopUIState{}, fmt.Errorf("read desktop ui state: %w", err)
 	}
