@@ -315,6 +315,80 @@ func isCurrentSessionMatch(metaID, fileName, currentSessionID string) bool {
 	return false
 }
 
+// metaScanRecord is the narrow projection the listing scan decodes per line.
+// It names only the routing keys, so encoding/json skips message content,
+// tool results, and reasoning without allocating them; on week-long chats
+// that content is almost the entire file.
+type metaScanRecord struct {
+	ID        string          `json:"id"`
+	Type      MessageType     `json:"type"`
+	SessionID string          `json:"sessionId"`
+	RewindTo  json.RawMessage `json:"$rewindTo"`
+	Set       json.RawMessage `json:"$set"`
+}
+
+// userContentRecord decodes only a user message's parts, used when the scan
+// still needs a first-user-message title.
+type userContentRecord struct {
+	Content []Part `json:"content"`
+}
+
+// scanMetaLine folds one JSONL line into meta/entries. Malformed lines are
+// ignored, matching LoadSession's tolerance for torn appends.
+func scanMetaLine(line []byte, meta *MetadataRecord, entries []metaEntry) []metaEntry {
+	var rec metaScanRecord
+	if err := json.Unmarshal(line, &rec); err != nil {
+		return entries
+	}
+	switch {
+	case rec.RewindTo != nil:
+		var id string
+		if err := json.Unmarshal(rec.RewindTo, &id); err == nil && id != "" {
+			entries = trimEntriesAt(entries, id)
+		}
+	case rec.Set != nil:
+		var setMeta MetadataRecord
+		if err := json.Unmarshal(rec.Set, &setMeta); err == nil {
+			applyMetaUpdate(meta, &setMeta)
+		}
+	case rec.ID == "" && rec.SessionID != "":
+		// Header line; small, so the full decode is cheap. A malformed
+		// header leaves meta empty and the caller reports "no metadata".
+		if err := json.Unmarshal(line, meta); err != nil {
+			slog.Debug("session: malformed metadata header", "err", err)
+		}
+	case rec.ID != "":
+		e := metaEntry{
+			id:     rec.ID,
+			isUser: rec.Type == MessageTypeUser,
+			isUOrA: rec.Type == MessageTypeUser || rec.Type == MessageTypeModel,
+		}
+		// Only the earliest surviving user message titles the session, so
+		// decode content only while no user entry is retained (a $rewindTo
+		// can drop the first one, promoting a later message).
+		if e.isUser && !hasUserEntry(entries) {
+			var uc userContentRecord
+			if err := json.Unmarshal(line, &uc); err == nil {
+				e.firstText = extractTextFromParts(uc.Content)
+			}
+		}
+		entries = append(entries, e)
+	}
+	return entries
+}
+
+// hasUserEntry reports whether any retained entry is a user message. The
+// earliest user is normally entries[0] or [1], so this returns almost
+// immediately once a title exists.
+func hasUserEntry(entries []metaEntry) bool {
+	for i := range entries {
+		if entries[i].isUser {
+			return true
+		}
+	}
+	return false
+}
+
 // loadSessionInfo performs a fast metadata-only scan of a JSONL file.
 func loadSessionInfo(filePath, currentSessionID string) (*sessionLoad, error) {
 	return loadSessionInfoWithLimit(filePath, currentSessionID, sessionMaxLineBytes)
@@ -342,36 +416,7 @@ func loadSessionInfoWithLimit(filePath, currentSessionID string, maxLineBytes in
 			return nil, fmt.Errorf("session: read %s: %w", filePath, readErr)
 		}
 		if line != "" {
-			var raw map[string]json.RawMessage
-			if err := json.Unmarshal([]byte(line), &raw); err == nil {
-				switch {
-				case raw["$rewindTo"] != nil:
-					var id string
-					if err := json.Unmarshal(raw["$rewindTo"], &id); err == nil && id != "" {
-						entries = trimEntriesAt(entries, id)
-					}
-				case raw["$set"] != nil:
-					var setMeta MetadataRecord
-					if err := json.Unmarshal(raw["$set"], &setMeta); err == nil {
-						applyMetaUpdate(&meta, &setMeta)
-					}
-				case raw["id"] == nil && raw["sessionId"] != nil:
-					_ = json.Unmarshal([]byte(line), &meta)
-				default:
-					var msg MessageRecord
-					if err := json.Unmarshal([]byte(line), &msg); err == nil && msg.ID != "" {
-						e := metaEntry{
-							id:     msg.ID,
-							isUser: msg.Type == MessageTypeUser,
-							isUOrA: msg.Type == MessageTypeUser || msg.Type == MessageTypeModel,
-						}
-						if e.isUser {
-							e.firstText = extractTextFromParts(msg.Content)
-						}
-						entries = append(entries, e)
-					}
-				}
-			}
+			entries = scanMetaLine([]byte(line), &meta, entries)
 		}
 		if errors.Is(readErr, io.EOF) {
 			break
