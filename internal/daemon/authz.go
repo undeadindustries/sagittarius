@@ -211,6 +211,7 @@ var daemonMethodPolicies = map[string]methodPolicy{
 	protocol.MethodFSGitStatus:  {kind: policyCap, cap: tlsca.CapRead},
 	protocol.MethodFSTrashList:  {kind: policyCap, cap: tlsca.CapRead},
 	protocol.MethodFSCreate:     {kind: policyCap, cap: tlsca.CapApprove},
+	protocol.MethodFSWrite:      {kind: policyCap, cap: tlsca.CapApprove},
 	protocol.MethodFSRename:     {kind: policyCap, cap: tlsca.CapApprove},
 	protocol.MethodFSCopy:       {kind: policyCap, cap: tlsca.CapApprove},
 	protocol.MethodFSTrash:      {kind: policyCap, cap: tlsca.CapApprove},

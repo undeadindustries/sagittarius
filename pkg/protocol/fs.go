@@ -10,6 +10,8 @@ const (
 	// MaxFSReadChunkBytes caps raw bytes returned per fs/read call (4 MiB raw
 	// base64-encodes to ~5.33 MiB, safely under the 8 MiB JSON-RPC frame cap).
 	MaxFSReadChunkBytes = 4 * 1024 * 1024
+	// MaxFSWriteBytes caps UTF-8 text files saved via single-shot fs/write (4 MiB).
+	MaxFSWriteBytes = 4 * 1024 * 1024
 	// MaxFSIndexPaths caps root-relative file paths returned by fs/index.
 	MaxFSIndexPaths = 100000
 	// MaxFSGitStatusBytes caps git status porcelain output parsed by fs/gitStatus.
@@ -257,4 +259,31 @@ type FSTrashPurgeParams struct {
 // FSTrashPurgeResult reports the count of permanently purged trash entries.
 type FSTrashPurgeResult struct {
 	Purged int `json:"purged"`
+}
+
+// FSWriteParams writes UTF-8 text to Path atomically, preserving EOL ("lf" or
+// "crlf") and leading UTF-8 BOM, and rejecting writes with ErrCodeFSConflict
+// when IfHash is non-empty and differs from the current on-disk sha256.
+type FSWriteParams struct {
+	Ref        FSRef  `json:"ref"`
+	Path       string `json:"path"`
+	Text       string `json:"text"`
+	EOL        string `json:"eol,omitempty"` // "lf" | "crlf"
+	BOM        bool   `json:"bom,omitempty"`
+	IfHash     string `json:"ifHash,omitempty"`
+	CreateOnly bool   `json:"createOnly,omitempty"`
+}
+
+// FSConflictData is attached to ErrCodeFSConflict error.data on stale saves.
+type FSConflictData struct {
+	CurrentHash string `json:"currentHash,omitempty"`
+	MtimeNano   int64  `json:"mtimeNano,omitempty"`
+}
+
+// FSWriteResult returns the updated entry metadata, sha256 hash, and resolved
+// host absolute path for FileStateRegistry synchronization.
+type FSWriteResult struct {
+	Entry   FSEntry `json:"entry"`
+	Hash    string  `json:"hash"`
+	AbsPath string  `json:"absPath,omitempty"`
 }

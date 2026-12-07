@@ -69,6 +69,15 @@ func (c *Client) FSCreate(ctx context.Context, in protocol.FSCreateParams) (*pro
 	return &out, nil
 }
 
+// FSWrite atomically writes UTF-8 text to in.Path with optional IfHash concurrency check.
+func (c *Client) FSWrite(ctx context.Context, in protocol.FSWriteParams) (*protocol.FSWriteResult, error) {
+	var out protocol.FSWriteResult
+	if err := c.conn.Call(ctx, protocol.MethodFSWrite, in, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
 // FSRename renames or moves in.From to in.To within the workspace.
 func (c *Client) FSRename(ctx context.Context, in protocol.FSRenameParams) (*protocol.FSRenameResult, error) {
 	var out protocol.FSRenameResult

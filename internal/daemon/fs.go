@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -11,6 +12,7 @@ import (
 	"github.com/undeadindustries/sagittarius/internal/fsservice"
 	"github.com/undeadindustries/sagittarius/internal/remote"
 	"github.com/undeadindustries/sagittarius/internal/storage"
+	"github.com/undeadindustries/sagittarius/internal/tools"
 	"github.com/undeadindustries/sagittarius/pkg/client"
 	"github.com/undeadindustries/sagittarius/pkg/protocol"
 	"github.com/undeadindustries/sagittarius/pkg/protocol/jsonrpc"
@@ -30,6 +32,7 @@ func (s *Server) registerFSHandlers(conn *jsonrpc.Conn) {
 	s.registerGuarded(conn, protocol.MethodFSIndex, s.handleFSIndex)
 	s.registerGuarded(conn, protocol.MethodFSGitStatus, s.handleFSGitStatus)
 	s.registerGuarded(conn, protocol.MethodFSCreate, s.handleFSCreate)
+	s.registerGuarded(conn, protocol.MethodFSWrite, s.handleFSWrite)
 	s.registerGuarded(conn, protocol.MethodFSRename, s.handleFSRename)
 	s.registerGuarded(conn, protocol.MethodFSCopy, s.handleFSCopy)
 	s.registerGuarded(conn, protocol.MethodFSTrash, s.handleFSTrash)
@@ -153,6 +156,88 @@ func (s *Server) handleFSCreate(ctx context.Context, raw json.RawMessage) (any, 
 	}
 	s.emitWorkspaceFilesChanged(in.Ref, []string{res.Entry.Path})
 	return res, nil
+}
+
+func (s *Server) handleFSWrite(ctx context.Context, raw json.RawMessage) (any, error) {
+	var in protocol.FSWriteParams
+	if err := json.Unmarshal(raw, &in); err != nil {
+		return nil, &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: err.Error()}
+	}
+	if fwd, handled, err := s.maybeForwardBrainRemoteFS(ctx, protocol.MethodFSWrite, in.Ref, raw); handled {
+		return fwd, err
+	}
+	b, err := s.openFSBackend(ctx, in.Ref, false)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = b.Close() }()
+
+	// Acquire FileStateRegistry path locks on live sessions sharing this
+	// workspace so concurrent agent write_file/edit_file calls serialize cleanly
+	// and mark prior agent reads stale ("user").
+	regs, targetGuessAbs := s.workspaceFileStateRegistries(in.Ref, in.Path)
+	unlocks := make([]func(), 0, len(regs))
+	if targetGuessAbs != "" {
+		for _, reg := range regs {
+			unlocks = append(unlocks, reg.LockPath(targetGuessAbs))
+		}
+	}
+	defer func() {
+		for i := len(unlocks) - 1; i >= 0; i-- {
+			unlocks[i]()
+		}
+	}()
+
+	res, err := b.Write(ctx, in)
+	if err != nil {
+		return nil, err
+	}
+	recordAbs := res.AbsPath
+	if recordAbs == "" {
+		recordAbs = targetGuessAbs
+	}
+	if recordAbs != "" {
+		for _, reg := range regs {
+			reg.RecordWrite("user", recordAbs)
+		}
+	}
+	s.emitWorkspaceFilesChanged(in.Ref, []string{res.Entry.Path})
+	return res, nil
+}
+
+func (s *Server) workspaceFileStateRegistries(ref protocol.FSRef, relPath string) ([]*tools.FileStateRegistry, string) {
+	ws, err := s.resolveWorkspaceArg(ref.HostID, ref.Root, "ref.root")
+	if err != nil {
+		return nil, ""
+	}
+	if ws.HostID != "" {
+		if _, resolvedID, lErr := s.lookupRemoteProfile(ws.HostID); lErr == nil {
+			ws.HostID = resolvedID
+		}
+	}
+	targetKey := ws.Key()
+	cleanRel, cErr := fsservice.CleanRelPath(relPath, false, false)
+	var guessAbs string
+	if cErr == nil && cleanRel != "" {
+		if ws.IsRemote() {
+			guessAbs = strings.TrimRight(ws.Root, "/") + "/" + cleanRel
+		} else {
+			guessAbs = filepath.Join(ws.Root, filepath.FromSlash(cleanRel))
+		}
+	}
+
+	s.mu.Lock()
+	var regs []*tools.FileStateRegistry
+	for _, ms := range s.sessions {
+		if ms == nil || ms.eng == nil || ms.eng.Workspace.Key() != targetKey {
+			continue
+		}
+		if ms.eng.Runtime != nil && ms.eng.Runtime.FileState() != nil {
+			regs = append(regs, ms.eng.Runtime.FileState())
+		}
+	}
+	s.mu.Unlock()
+	return regs, guessAbs
 }
 
 func (s *Server) handleFSRename(ctx context.Context, raw json.RawMessage) (any, error) {

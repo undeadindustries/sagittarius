@@ -172,3 +172,76 @@ func TestFSAuthzRemoteEscalation(t *testing.T) {
 		t.Fatalf("CapApprove should allow fs/create, got %v", err)
 	}
 }
+
+func TestDaemonFSWriteFlagsLiveSessionFileStateStale(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("SAGITTARIUS_HOME", home)
+
+	workDir := t.TempDir()
+	realWork, err := filepath.EvalSymlinks(workDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	targetAbs := filepath.Join(realWork, "main.go")
+	if err := os.WriteFile(targetAbs, []byte("package main\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	srv, err := NewServer(ServerOptions{SkipLoginShellEnv: true})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	t.Cleanup(func() { _ = srv.Close() })
+
+	c1, c2 := net.Pipe()
+	go srv.ServeStream(ctx, c1)
+	cli := client.New(c2)
+	go func() { _ = cli.Serve(ctx) }()
+	t.Cleanup(func() { _ = cli.Close() })
+
+	if _, err := cli.Initialize(ctx, protocol.PeerInfo{Name: "fs-write-test", Version: "1"}); err != nil {
+		t.Fatalf("Initialize: %v", err)
+	}
+
+	handle, err := cli.SessionNew(ctx, protocol.SessionNewParams{Root: realWork})
+	if err != nil {
+		t.Fatalf("SessionNew: %v", err)
+	}
+
+	srv.mu.Lock()
+	ms := srv.sessions[handle.SessionID]
+	srv.mu.Unlock()
+	if ms == nil || ms.eng == nil || ms.eng.Runtime == nil {
+		t.Fatal("expected live managedSession with Runtime")
+	}
+	fileState := ms.eng.Runtime.FileState()
+	fileState.RecordRead("main", targetAbs)
+	if _, stale := fileState.CheckStale("main", targetAbs); stale {
+		t.Fatal("expected fresh agent read before user save")
+	}
+
+	// User saves main.go in the Desktop editor -> marks agent's read stale by "user"!
+	ref := protocol.FSRef{Root: realWork}
+	readRes, err := cli.FSRead(ctx, protocol.FSReadParams{Ref: ref, Path: "main.go"})
+	if err != nil {
+		t.Fatalf("FSRead: %v", err)
+	}
+	if _, err := cli.FSWrite(ctx, protocol.FSWriteParams{
+		Ref:    ref,
+		Path:   "main.go",
+		Text:   "package main\n\nfunc userEdit() {}\n",
+		EOL:    "lf",
+		IfHash: readRes.Hash,
+	}); err != nil {
+		t.Fatalf("FSWrite: %v", err)
+	}
+
+	writer, stale := fileState.CheckStale("main", targetAbs)
+	if !stale || writer != "user" {
+		t.Fatalf("expected FileStateRegistry stale by \"user\", got stale=%v writer=%q", stale, writer)
+	}
+}

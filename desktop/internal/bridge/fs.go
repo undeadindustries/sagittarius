@@ -69,6 +69,15 @@ func (s *Service) FsCreate(ctx context.Context, in protocol.FSCreateParams) (*pr
 	return cli.FSCreate(ctx, in)
 }
 
+// FsWrite atomically saves UTF-8 text to a workspace file via the daemon.
+func (s *Service) FsWrite(ctx context.Context, in protocol.FSWriteParams) (*protocol.FSWriteResult, error) {
+	cli, _, err := s.ensureClient(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return cli.FSWrite(ctx, in)
+}
+
 // FsRename renames or moves an entry inside the workspace via the daemon.
 func (s *Service) FsRename(ctx context.Context, in protocol.FSRenameParams) (*protocol.FSRenameResult, error) {
 	cli, _, err := s.ensureClient(ctx)
@@ -121,4 +130,38 @@ func (s *Service) FsTrashPurge(ctx context.Context, in protocol.FSTrashPurgePara
 		return nil, err
 	}
 	return cli.FSTrashPurge(ctx, in)
+}
+
+// SetUnsavedEditors updates the count of dirty editor buffers so ShouldQuit and
+// WindowClosing hooks can block accidental data loss synchronously on the OS UI thread.
+func (s *Service) SetUnsavedEditors(count int) {
+	if count < 0 {
+		count = 0
+	}
+	s.unsavedEditors.Store(int32(count))
+}
+
+// AllowForceQuit permits the next window close or app quit after the user
+// confirms discarding unsaved editor changes.
+func (s *Service) AllowForceQuit() {
+	s.forceQuit.Store(true)
+}
+
+// CheckCanCloseOrEmitPrompt returns true when no dirty editor buffers exist (or
+// AllowForceQuit was called). Otherwise it focuses the window, emits
+// EventConfirmUnsavedQuit to the frontend, and returns false to cancel closing.
+func (s *Service) CheckCanCloseOrEmitPrompt() bool {
+	if s.forceQuit.Load() || s.unsavedEditors.Load() <= 0 {
+		return true
+	}
+	s.mu.Lock()
+	h := s.host
+	s.mu.Unlock()
+	if h != nil {
+		h.ShowAndFocusWindow()
+		h.EmitEvent(EventConfirmUnsavedQuit, map[string]int{
+			"count": int(s.unsavedEditors.Load()),
+		})
+	}
+	return false
 }

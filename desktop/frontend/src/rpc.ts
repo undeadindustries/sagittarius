@@ -13,6 +13,8 @@ import type {
   FSCopyResult,
   FSCreateParams,
   FSCreateResult,
+  FSWriteParams,
+  FSWriteResult,
   FSGitStatusParams,
   FSGitStatusResult,
   FSIndexParams,
@@ -113,6 +115,13 @@ export const rpc = {
   },
   /** Quits the desktop app (same path as the Quit menu item). */
   quitApp(): Promise<void> {
+    return Application.Quit();
+  },
+  setUnsavedEditors(count: number): Promise<void> {
+    return invoke<void>("SetUnsavedEditors", count);
+  },
+  async confirmForceQuit(): Promise<void> {
+    await invoke<void>("AllowForceQuit");
     return Application.Quit();
   },
   requestNotificationPermission(): Promise<boolean> {
@@ -520,6 +529,9 @@ export const rpc = {
   fsCreate(params: FSCreateParams): Promise<FSCreateResult> {
     return invoke<FSCreateResult>("FsCreate", params);
   },
+  fsWrite(params: FSWriteParams): Promise<FSWriteResult> {
+    return invoke<FSWriteResult>("FsWrite", params);
+  },
   fsRename(params: FSRenameParams): Promise<FSRenameResult> {
     return invoke<FSRenameResult>("FsRename", params);
   },
@@ -571,6 +583,11 @@ export const rpc = {
       } else {
         cb(undefined);
       }
+    });
+  },
+  onConfirmQuit(cb: () => void): () => void {
+    return Events.On("sagittarius:confirm-quit", () => {
+      cb();
     });
   },
 };

@@ -481,6 +481,18 @@
       ],
       "type": "object"
     },
+    "FSConflictData": {
+      "additionalProperties": false,
+      "properties": {
+        "currentHash": {
+          "type": "string"
+        },
+        "mtimeNano": {
+          "type": "integer"
+        }
+      },
+      "type": "object"
+    },
     "FSCopyParams": {
       "additionalProperties": false,
       "properties": {
@@ -1119,6 +1131,57 @@
         "bytes",
         "kind",
         "path"
+      ],
+      "type": "object"
+    },
+    "FSWriteParams": {
+      "additionalProperties": false,
+      "properties": {
+        "bom": {
+          "type": "boolean"
+        },
+        "createOnly": {
+          "type": "boolean"
+        },
+        "eol": {
+          "type": "string"
+        },
+        "ifHash": {
+          "type": "string"
+        },
+        "path": {
+          "type": "string"
+        },
+        "ref": {
+          "$ref": "#/$defs/FSRef"
+        },
+        "text": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "path",
+        "ref",
+        "text"
+      ],
+      "type": "object"
+    },
+    "FSWriteResult": {
+      "additionalProperties": false,
+      "properties": {
+        "absPath": {
+          "type": "string"
+        },
+        "entry": {
+          "$ref": "#/$defs/FSEntry"
+        },
+        "hash": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "entry",
+        "hash"
       ],
       "type": "object"
     },

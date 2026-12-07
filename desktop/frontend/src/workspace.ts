@@ -431,6 +431,9 @@ export class WorkspaceController {
     rpc.onReconnected((initInfo) => {
       void this.handleDaemonReconnected(initInfo);
     });
+    rpc.onConfirmQuit(() => {
+      void this.handleConfirmUnsavedQuit();
+    });
 
     try {
       const boot = await rpc.bootstrap();
@@ -1500,8 +1503,16 @@ export class WorkspaceController {
         this.rightPanel.openSurfaceTab(FILES_TAB_ID);
         this.showToast("Quick Open ready in Files panel.");
         break;
-      case "file-save":
+      case "file-save": {
+        const activeEd = this.getActiveFileEditor();
+        if (activeEd) {
+          const ok = await activeEd.save(false);
+          if (ok) {
+            this.rightPanel.announce(`Saved ${activeEd.title}`);
+          }
+        }
         break;
+      }
       case "edit-undo":
         this.handleScopedUndoRedo(false);
         break;
@@ -2876,6 +2887,7 @@ export class WorkspaceController {
       this.dirMtimes.clear();
       if (!root || !fsSupported) {
         this.rightPanel.replaceWorkspaceFileTabs([], undefined);
+        this.syncUnsavedEditorCount();
         this.fileTree.model.reset();
         this.fileTree.scheduleRender();
         return;
@@ -2885,6 +2897,7 @@ export class WorkspaceController {
         wsState?.activeTab,
         (rel) => this.createFileEditorController(rel),
       );
+      this.syncUnsavedEditorCount();
       void this.fileTree.loadWorkspace(wsState?.expanded ?? []);
     }
   }
@@ -2896,9 +2909,9 @@ export class WorkspaceController {
   }
 
   private createFileEditorController(relPath: string): FileEditorTab {
-    return new FileEditorTab({
+    const ctrl: FileEditorTab = new FileEditorTab({
       relPath,
-      editable: false,
+      editable: true,
       isLocalWorkspace: !this.getActiveHostId(),
       readFile: (p, offset, length) => this.fsClient.read(p, offset, length),
       statFile: async (p, includeHash) => {
@@ -2910,13 +2923,113 @@ export class WorkspaceController {
           hash: st.hash,
         };
       },
+      saveFile: async (params) => {
+        const res = await this.fsClient.write({
+          path: params.relPath,
+          text: params.text,
+          eol: params.eol,
+          bom: params.bom,
+          ifHash: params.ifHash,
+        });
+        if (!res) return null;
+        return {
+          hash: res.hash,
+          mtimeNano: res.entry.mtimeNano,
+        };
+      },
       onDirtyChange: (dirty) => {
-        this.rightPanel.setTabDirty(fileTabId(relPath), dirty);
+        const id = fileTabId(ctrl.relPath);
+        if (dirty) {
+          this.rightPanel.pinTab(id);
+        }
+        this.rightPanel.setTabDirty(id, dirty);
+        this.syncUnsavedEditorCount();
+      },
+      onConfirmCloseDirty: async (dirtyPath) => {
+        const choice = await chooseAction({
+          title: `Save changes to "${baseNameOfRel(dirtyPath)}"?`,
+          body: `Your edits to "${dirtyPath}" will be lost if you close this tab without saving.`,
+          choices: [
+            { id: "discard", label: "Don't Save", className: "btn btn-sm btn-outline-danger" },
+            { id: "save", label: "Save", className: "btn btn-sm btn-primary" },
+          ],
+        });
+        if (choice === "save") return "save";
+        if (choice === "discard") return "discard";
+        return "cancel";
       },
       onToast: (msg, isErr) => {
         this.showToast(msg, Boolean(isErr));
       },
     });
+    return ctrl;
+  }
+
+  private getDirtyFileEditors(): FileEditorTab[] {
+    const out: FileEditorTab[] = [];
+    for (const [, ctrl] of this.rightPanel.getControllers()) {
+      if (ctrl instanceof FileEditorTab && ctrl.isDirtyBuffer()) {
+        out.push(ctrl);
+      }
+    }
+    return out;
+  }
+
+  private syncUnsavedEditorCount(): void {
+    const n = this.getDirtyFileEditors().length;
+    void rpc.setUnsavedEditors(n).catch(() => undefined);
+  }
+
+  private quitPromptOpen = false;
+
+  private async handleConfirmUnsavedQuit(): Promise<void> {
+    if (this.quitPromptOpen) return;
+    const dirty = this.getDirtyFileEditors();
+    if (dirty.length === 0) {
+      await rpc.confirmForceQuit();
+      return;
+    }
+    this.quitPromptOpen = true;
+    try {
+      const names = dirty.slice(0, 8).map((ed) => `• ${ed.relPath}`).join("\n");
+      const more = dirty.length > 8 ? `\n…and ${dirty.length - 8} more` : "";
+      const choice = await chooseAction({
+        title: `You have ${dirty.length} unsaved ${dirty.length === 1 ? "file" : "files"}`,
+        body: `Save your changes before quitting Sagittarius?\n\n${names}${more}`,
+        choices: [
+          { id: "discard", label: "Discard & Quit", className: "btn btn-sm btn-outline-danger" },
+          { id: "save-all", label: "Save All & Quit", className: "btn btn-sm btn-primary" },
+        ],
+      });
+      if (choice === "discard") {
+        await rpc.confirmForceQuit();
+        return;
+      }
+      if (choice === "save-all") {
+        for (const ed of dirty) {
+          const ok = await ed.save(false);
+          if (!ok) {
+            // Focus the conflicting editor so the user sees the conflict banner.
+            this.rightPanel.openBodyTab(
+              {
+                id: ed.id,
+                kind: "file",
+                title: ed.title,
+                path: ed.relPath,
+                closable: true,
+              },
+              ed,
+              true,
+            );
+            return;
+          }
+        }
+        this.syncUnsavedEditorCount();
+        await rpc.confirmForceQuit();
+      }
+    } finally {
+      this.quitPromptOpen = false;
+    }
   }
 
   private openWorkspaceFile(relPath: string, pin: boolean): void {

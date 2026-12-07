@@ -128,6 +128,7 @@ const (
 	MethodFSIndex      = "fs/index"
 	MethodFSGitStatus  = "fs/gitStatus"
 	MethodFSCreate     = "fs/create"
+	MethodFSWrite      = "fs/write"
 	MethodFSRename     = "fs/rename"
 	MethodFSCopy       = "fs/copy"
 	MethodFSTrash      = "fs/trash"

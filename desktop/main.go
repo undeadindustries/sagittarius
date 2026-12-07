@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/wailsapp/wails/v3/pkg/application"
+	"github.com/wailsapp/wails/v3/pkg/events"
 	"github.com/wailsapp/wails/v3/pkg/services/notifications"
 
 	"github.com/undeadindustries/sagittarius/desktop/internal/bridge"
@@ -112,6 +113,9 @@ func main() {
 		OnShutdown: func() {
 			_ = svc.Close()
 		},
+		ShouldQuit: func() bool {
+			return svc.CheckCanCloseOrEmitPrompt()
+		},
 		// The GTK application id becomes the Wayland app_id, which must match
 		// the packaged .desktop file name for the dock icon and window grouping.
 		// Wails creates the GApplication NON_UNIQUE, so it does not compete
@@ -145,6 +149,11 @@ func main() {
 	updateTray := setupSystemTray(app, win)
 	setupApplicationMenu(app, win)
 	setupNotificationClicks(app, win, notifSvc)
+	win.RegisterHook(events.Common.WindowClosing, func(ev *application.WindowEvent) {
+		if !svc.CheckCanCloseOrEmitPrompt() {
+			ev.Cancel()
+		}
+	})
 	svc.AttachHost(&wailsHost{
 		app:        app,
 		window:     win,

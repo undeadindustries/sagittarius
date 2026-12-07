@@ -17,6 +17,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/undeadindustries/sagittarius/pkg/client"
@@ -32,6 +33,9 @@ const (
 	// EventDaemonReconnected fires after a lost daemon connection is re-established
 	// so the frontend can resync attached sessions it may have missed events for.
 	EventDaemonReconnected = "sagittarius:reconnected"
+	// EventConfirmUnsavedQuit fires when the user attempts to close the window or
+	// quit the app while one or more editor buffers have unsaved changes.
+	EventConfirmUnsavedQuit = "sagittarius:confirm-quit"
 )
 
 // LaunchFlags holds startup arguments passed by internal/launcher.LaunchDesktop
@@ -220,7 +224,9 @@ type Service struct {
 	pendingMu        sync.Mutex
 	pendingApprovals map[string]string // interactionId -> sessionId
 
-	uiStateMu sync.Mutex
+	uiStateMu      sync.Mutex
+	unsavedEditors atomic.Int32
+	forceQuit      atomic.Bool
 }
 
 // New constructs a Service seeded with initial CLI launch flags.

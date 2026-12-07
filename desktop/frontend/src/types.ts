@@ -741,6 +741,22 @@ export interface FSCreateResult {
   entry: FSEntry;
 }
 
+export interface FSWriteParams {
+  ref: FSRef;
+  path: string;
+  text: string;
+  eol?: string | undefined;
+  bom?: boolean | undefined;
+  ifHash?: string | undefined;
+  createOnly?: boolean | undefined;
+}
+
+export interface FSWriteResult {
+  entry: FSEntry;
+  hash: string;
+  absPath?: string | undefined;
+}
+
 export interface FSRenameParams {
   ref: FSRef;
   from: string;

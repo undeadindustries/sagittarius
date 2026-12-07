@@ -15,6 +15,7 @@ import type {
   FSTrashListResult,
   FSTrashPurgeResult,
   FSTrashResult,
+  FSWriteResult,
 } from "./types.ts";
 
 export const LOCAL_POLL_INTERVAL_MS = 4000;
@@ -134,6 +135,26 @@ export class WorkspaceFSClient {
   public async create(relPath: string, kind: "file" | "dir"): Promise<FSCreateResult | null> {
     if (!this.ref) return null;
     return rpc.fsCreate({ ref: this.ref, path: relPath, kind });
+  }
+
+  public async write(params: {
+    path: string;
+    text: string;
+    eol?: string | undefined;
+    bom?: boolean | undefined;
+    ifHash?: string | undefined;
+    createOnly?: boolean | undefined;
+  }): Promise<FSWriteResult | null> {
+    if (!this.ref) return null;
+    return rpc.fsWrite({
+      ref: this.ref,
+      path: params.path,
+      text: params.text,
+      ...(params.eol ? { eol: params.eol } : {}),
+      ...(params.bom ? { bom: true } : {}),
+      ...(params.ifHash ? { ifHash: params.ifHash } : {}),
+      ...(params.createOnly ? { createOnly: true } : {}),
+    });
   }
 
   public async rename(from: string, to: string, overwrite = false): Promise<FSRenameResult | null> {

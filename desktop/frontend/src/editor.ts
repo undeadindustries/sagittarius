@@ -342,13 +342,23 @@ export class FileEditorTab implements PanelBodyTab {
    */
   public async notifyExternalChange(observedMtimeNano?: number | undefined): Promise<void> {
     if (!this.loaded || this.loading) return;
-    if (
-      observedMtimeNano !== undefined &&
-      this.baseMtimeNano > 0 &&
-      observedMtimeNano === this.baseMtimeNano
-    ) {
-      return;
-    }
+      if (
+        observedMtimeNano !== undefined &&
+        this.baseMtimeNano > 0 &&
+        observedMtimeNano === this.baseMtimeNano
+      ) {
+        return;
+      }
+      if (observedMtimeNano === undefined && this.baseMtimeNano > 0) {
+        const st = await this.opts.statFile(this.relPath, Boolean(this.baseHash));
+        if (
+          st &&
+          (st.mtimeNano === this.baseMtimeNano ||
+            (Boolean(this.baseHash) && Boolean(st.hash) && st.hash === this.baseHash))
+        ) {
+          return;
+        }
+      }
     if (this.isDirty) {
       if (!this.diskConflictDetected) {
         this.diskConflictDetected = true;
@@ -451,7 +461,7 @@ export class FileEditorTab implements PanelBodyTab {
         this.renderTransientFlash("Updated on disk");
       }
 
-      this.baseText = res.eol === "crlf" ? normalizedDoc.replace(/\n/g, "\r\n") : normalizedDoc;
+      this.baseText = normalizedDoc;
       this.setDirtyState(false);
       this.mountOrUpdateCodeMirror(normalizedDoc, readOnly, preserveViewport);
     } catch (err) {
@@ -499,7 +509,6 @@ export class FileEditorTab implements PanelBodyTab {
     const nonce = readStyleNonce();
     const extensions: Extension[] = [
       ...(nonce ? [EditorView.cspNonce.of(nonce)] : []),
-      ...(this.baseEOL === "crlf" ? [EditorState.lineSeparator.of("\r\n")] : []),
       lineNumbers(),
       highlightActiveLineGutter(),
       highlightSpecialChars(),
