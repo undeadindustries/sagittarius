@@ -336,7 +336,7 @@ body {
   bottom: calc(100% + 0.45rem);
   left: 0;
   min-width: 17.5rem;
-  max-width: 24rem;
+  max-width: min(30rem, 80vw);
   background-color: #16191f;
   border: 1px solid #2f3644;
   border-radius: 0.7rem;

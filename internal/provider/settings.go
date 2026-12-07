@@ -19,17 +19,14 @@ type ProviderModelPair struct {
 }
 
 // AllActiveModels aggregates every curated (provider, model) pair across all
-// built-in and custom providers, in a stable order: built-ins first (sorted by
-// id), then custom providers (sorted by id). Within each provider the models
-// are sorted as returned by ActiveModelsFor.
+// built-in and custom providers, sorted case-insensitively by "<displayId>/<model>"
+// so every picker presents one predictable alphabetical list.
 func AllActiveModels(settings *config.Settings) []ProviderModelPair {
 	var out []ProviderModelPair
-	// Built-ins first, sorted by canonical id for stability.
 	ids := make([]string, 0, len(config.BuiltInProviders))
 	for id := range config.BuiltInProviders {
 		ids = append(ids, string(id))
 	}
-	// Simple sort: iterate in deterministic order.
 	sortedIDs(ids)
 	for _, id := range ids {
 		def := config.BuiltInProviders[config.BuiltInProviderID(id)]
@@ -42,7 +39,6 @@ func AllActiveModels(settings *config.Settings) []ProviderModelPair {
 			})
 		}
 	}
-	// Custom providers, sorted by id.
 	if settings != nil && settings.Providers != nil && len(settings.Providers.Custom) > 0 {
 		cids := make([]string, 0, len(settings.Providers.Custom))
 		for id := range settings.Providers.Custom {
@@ -65,7 +61,23 @@ func AllActiveModels(settings *config.Settings) []ProviderModelPair {
 			}
 		}
 	}
+	slices.SortFunc(out, compareProviderModelPair)
 	return out
+}
+
+func compareProviderModelPair(a, b ProviderModelPair) int {
+	ak := strings.ToLower(a.DisplayID + "/" + a.Model)
+	bk := strings.ToLower(b.DisplayID + "/" + b.Model)
+	if c := strings.Compare(ak, bk); c != 0 {
+		return c
+	}
+	if c := strings.Compare(a.DisplayID, b.DisplayID); c != 0 {
+		return c
+	}
+	if c := strings.Compare(a.Model, b.Model); c != 0 {
+		return c
+	}
+	return strings.Compare(a.ProviderID, b.ProviderID)
 }
 
 // providerKnown reports whether providerID is resolvable: a native built-in

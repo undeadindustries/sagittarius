@@ -11,6 +11,7 @@ import {
   formatLoadedContextSummary,
   formatMetricsSummary,
   formatProjectLabel,
+  formatProviderModelLabel,
   formatSessionSubtitle,
   formatToolDisplay,
   groupPromptPresets,
@@ -18,6 +19,7 @@ import {
   modelEffortOptions,
   planReconnectRecovery,
   projectWorkspaceKey,
+  sortActiveModels,
   sortSessionsNewestFirst,
   spinnerColorHex,
 } from "../src/format.ts";
@@ -161,6 +163,33 @@ test("modelEffortOptions and formatEffortLabel handle known and unknown models",
     globalSettings: { reasoningEffort: "low" },
   };
   assert.equal(effectiveModelEffortLabel(opusPinned), "Low");
+});
+
+test("formatProviderModelLabel and sortActiveModels qualify and sort provider/model alphabetically", () => {
+  assert.equal(formatProviderModelLabel("gemini", "gemini-4-carbon"), "gemini/gemini-4-carbon");
+  assert.equal(formatProviderModelLabel("Setup required", ""), "Setup required");
+  assert.equal(formatProviderModelLabel("", "gemini-4-carbon"), "gemini-4-carbon");
+
+  const unsorted = [
+    { providerId: "gemini-apikey", displayId: "gemini", displayName: "Gemini", model: "gemini-4-hydrogen" },
+    { providerId: "gemini-apikey", displayId: "gemini", displayName: "Gemini", model: "gemini-4-carbon" },
+    { providerId: "anthropic", displayId: "anthropic", displayName: "Anthropic", model: "claude-opus-5-5" },
+    { providerId: "openrouter", displayId: "openrouter", displayName: "OpenRouter", model: "z-ai/glm-5.3-flash" },
+    { providerId: "openrouter", displayId: "openrouter", displayName: "OpenRouter", model: "anthropic/claude-opus-5.5" },
+    { providerId: "gemini-vertex", displayId: "vertex", displayName: "Vertex AI", model: "gemini-4-carbon" },
+  ];
+  const sorted = sortActiveModels(unsorted);
+  assert.deepEqual(
+    sorted.map((m) => formatProviderModelLabel(m.displayId, m.model)),
+    [
+      "anthropic/claude-opus-5-5",
+      "gemini/gemini-4-carbon",
+      "gemini/gemini-4-hydrogen",
+      "openrouter/anthropic/claude-opus-5.5",
+      "openrouter/z-ai/glm-5.3-flash",
+      "vertex/gemini-4-carbon",
+    ],
+  );
 });
 
 test("planReconnectRecovery stays silent on hiccups and auto-restores lost active chats", () => {

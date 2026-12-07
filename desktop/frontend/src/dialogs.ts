@@ -5,6 +5,7 @@ import {
 } from "./dialogs_providers.ts";
 import { renderRemoteBrowseBody, renderRemoteHostsBody } from "./dialogs_remote.ts";
 import { btn, clearNode, el, formatError, shortPath } from "./dom.ts";
+import { formatProviderModelLabel, sortActiveModels } from "./format.ts";
 import { rpc } from "./rpc.ts";
 import { matchSlashOp, operationNeedsArgs } from "./slashops.ts";
 import { clientIsMac, primaryShortcutLabel } from "./shortcuts.ts";
@@ -684,11 +685,12 @@ export class DialogController {
         });
     };
 
+    const sortedModels = sortActiveModels(data.models);
     const renderList = (): void => {
       clearNode(list);
       const q = filterInput.value.trim().toLowerCase();
-      for (const m of data.models) {
-        const label = `${m.displayId} / ${m.model}`;
+      for (const m of sortedModels) {
+        const label = formatProviderModelLabel(m.displayId || m.providerId, m.model);
         if (q && !label.toLowerCase().includes(q) && !m.displayName.toLowerCase().includes(q)) {
           continue;
         }
@@ -758,8 +760,9 @@ export class DialogController {
     const load = async (flash = "", isErr = false): Promise<void> => {
       clearNode(this.bodyEl);
       const data = await rpc.modelsList(sessionId);
+      const sortedModels = sortActiveModels(data.models);
       if (!data.projectAvailable) scope = "global";
-      if (selectedIndex >= data.models.length) selectedIndex = 0;
+      if (selectedIndex >= sortedModels.length) selectedIndex = 0;
 
       if (flash) {
         this.bodyEl.appendChild(
@@ -777,7 +780,7 @@ export class DialogController {
         }),
       );
 
-      if (data.models.length === 0) {
+      if (sortedModels.length === 0) {
         this.bodyEl.appendChild(
           el("p", { className: "text-secondary small", text: "No active models configured." }),
         );
@@ -791,9 +794,9 @@ export class DialogController {
           id: selId,
           className: "form-select form-select-sm bg-dark text-light border-secondary font-monospace mb-3",
         },
-        data.models.map((m, idx) =>
+        sortedModels.map((m, idx) =>
           el("option", {
-            text: `${m.displayId} / ${m.model}`,
+            text: formatProviderModelLabel(m.displayId || m.providerId, m.model),
             attrs: {
               value: String(idx),
               ...(idx === selectedIndex ? { selected: "selected" } : {}),
@@ -811,7 +814,7 @@ export class DialogController {
         modelSel,
       );
 
-      const target = data.models[selectedIndex];
+      const target = sortedModels[selectedIndex];
       if (!target) return;
 
       if (target.capabilityHint) {

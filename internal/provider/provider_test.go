@@ -2,6 +2,7 @@ package provider
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"iter"
 	"sync"
@@ -343,5 +344,48 @@ func TestMapAPIError(t *testing.T) {
 				t.Errorf("MapAPIError() = %v, want Is(%v)", mapped, tt.wantIs)
 			}
 		})
+	}
+}
+
+func TestAllActiveModelsSortedAlphabeticallyByProviderAndModel(t *testing.T) {
+	t.Parallel()
+
+	settings := &config.Settings{
+		Providers: &config.ProvidersSettings{
+			GeminiAPIKey: &config.ProviderInstanceConfig{
+				ActiveModels: []string{"gemini-2.5-pro", "gemini-2.5-flash"},
+			},
+			Custom: map[string]config.CustomProviderDefinition{
+				"openrouter": {DisplayName: "OpenRouter", WireFormat: "openai-chat", BaseURL: "https://openrouter.ai/api/v1"},
+				"anthropic":  {DisplayName: "Anthropic", WireFormat: "anthropic", BaseURL: "https://api.anthropic.com"},
+			},
+			Extra: map[string]json.RawMessage{
+				string(config.BuiltInGeminiVertex): json.RawMessage(`{"project":"demo-proj","activeModels":["gemini-2.5-pro"]}`),
+				"openrouter":                       json.RawMessage(`{"activeModels":["z-ai/glm-5.3-flash","anthropic/claude-opus-5.5"]}`),
+				"anthropic":                        json.RawMessage(`{"activeModels":["claude-opus-5-5"]}`),
+			},
+		},
+	}
+
+	got := AllActiveModels(settings)
+	var gotLabels []string
+	for _, p := range got {
+		gotLabels = append(gotLabels, p.DisplayID+"/"+p.Model)
+	}
+	wantLabels := []string{
+		"anthropic/claude-opus-5-5",
+		"gemini/gemini-2.5-flash",
+		"gemini/gemini-2.5-pro",
+		"openrouter/anthropic/claude-opus-5.5",
+		"openrouter/z-ai/glm-5.3-flash",
+		"vertex/gemini-2.5-pro",
+	}
+	if len(gotLabels) != len(wantLabels) {
+		t.Fatalf("AllActiveModels = %v, want %v", gotLabels, wantLabels)
+	}
+	for i := range wantLabels {
+		if gotLabels[i] != wantLabels[i] {
+			t.Fatalf("AllActiveModels[%d] = %q, want %q (full=%v)", i, gotLabels[i], wantLabels[i], gotLabels)
+		}
 	}
 }

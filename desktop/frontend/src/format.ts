@@ -237,6 +237,48 @@ export function formatEffortMenuOption(
   return def ? `Default (${def})` : "Default";
 }
 
+/**
+ * Formats a (provider, model) pair as "<provider>/<model>" so duplicate model
+ * IDs across providers (for example Gemini via API key, Vertex AI, or OpenRouter)
+ * are always unambiguous.
+ */
+export function formatProviderModelLabel(
+  provider: string | undefined,
+  model: string | undefined,
+): string {
+  const p = (provider ?? "").trim();
+  const m = (model ?? "").trim();
+  if (p && m && p.toLowerCase() !== "setup required") {
+    return `${p}/${m}`;
+  }
+  return m || p;
+}
+
+/**
+ * Returns a copy of active models sorted alphabetically (case-insensitive) by
+ * "<displayId>/<model>", matching Go's provider.AllActiveModels ordering.
+ */
+export function sortActiveModels(
+  models: readonly ActiveModelItem[],
+): ActiveModelItem[] {
+  return [...models].sort((a, b) => {
+    const ak = formatProviderModelLabel(a.displayId || a.providerId, a.model).toLowerCase();
+    const bk = formatProviderModelLabel(b.displayId || b.providerId, b.model).toLowerCase();
+    if (ak !== bk) {
+      return ak < bk ? -1 : 1;
+    }
+    const ad = a.displayId || a.providerId;
+    const bd = b.displayId || b.providerId;
+    if (ad !== bd) {
+      return ad < bd ? -1 : 1;
+    }
+    if (a.model !== b.model) {
+      return a.model < b.model ? -1 : 1;
+    }
+    return a.providerId.localeCompare(b.providerId);
+  });
+}
+
 export function describeSystemPrompt(
   promptId: string | undefined,
   detail: string | undefined,
