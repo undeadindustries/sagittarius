@@ -410,3 +410,46 @@ func TestDaemonConcurrentMultiSessionFSWriteNeverDeadlocks(t *testing.T) {
 		}
 	}
 }
+
+func TestDaemonFSTrashSweepWhenWorkspaceIsHome(t *testing.T) {
+	home := t.TempDir()
+	sagHome := filepath.Join(home, ".sagittarius")
+	if err := os.MkdirAll(sagHome, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HOME", home)
+	t.Setenv("SAGITTARIUS_HOME", sagHome)
+
+	if err := os.WriteFile(filepath.Join(home, "notes.txt"), []byte("hello"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	srv, err := NewServer(ServerOptions{SkipLoginShellEnv: true})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+
+	c1, c2 := net.Pipe()
+	go srv.ServeStream(ctx, c1)
+	cli := client.New(c2)
+	go func() { _ = cli.Serve(ctx) }()
+
+	if _, err := cli.Initialize(ctx, protocol.PeerInfo{Name: "home-ws-test", Version: "1"}); err != nil {
+		t.Fatalf("Initialize: %v", err)
+	}
+	if _, err := cli.ProjectOpen(ctx, home); err != nil {
+		t.Fatalf("ProjectOpen(home): %v", err)
+	}
+	// Triggers maybeScheduleTrashSweep where storeReg.Project(home) returns (nil, nil).
+	if _, err := cli.FSList(ctx, protocol.FSListParams{Ref: protocol.FSRef{Root: home}}); err != nil {
+		t.Fatalf("FSList(home): %v", err)
+	}
+	_ = cli.Close()
+	// Close waits for bgWg, ensuring the trash-sweep goroutine finished without panicking.
+	if err := srv.Close(); err != nil {
+		t.Fatalf("srv.Close: %v", err)
+	}
+}

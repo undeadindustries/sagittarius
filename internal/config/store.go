@@ -251,6 +251,9 @@ func (p *ProjectStore) SetProjectFS(pfs ProjectFS) {
 // Snapshot returns an isolated copy of the current project Settings (nil when
 // absent) and its monotonic version counter.
 func (p *ProjectStore) Snapshot() (*Settings, uint64) {
+	if p == nil {
+		return nil, 0
+	}
 	p.mu.RLock()
 	cur := p.current
 	ver := p.version
@@ -264,6 +267,9 @@ func (p *ProjectStore) Snapshot() (*Settings, uint64) {
 
 // Version returns the current project document version.
 func (p *ProjectStore) Version() uint64 {
+	if p == nil {
+		return 0
+	}
 	p.mu.RLock()
 	defer p.mu.RUnlock()
 	return p.version

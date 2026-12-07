@@ -468,7 +468,7 @@ func (s *Server) maybeScheduleTrashSweep(ref protocol.FSRef, wsKey, localRoot st
 		if s.storeReg != nil {
 			gSnap, _ = s.storeReg.Global().Snapshot()
 			if localRoot != "" {
-				if ps, pErr := s.storeReg.Project(localRoot); pErr == nil {
+				if ps, pErr := s.storeReg.Project(localRoot); pErr == nil && ps != nil {
 					pSnap, _ = ps.Snapshot()
 				}
 			}
