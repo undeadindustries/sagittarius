@@ -404,8 +404,9 @@ func (ps *proxiedRemoteSession) maybeArmOrphanTimerLocked() {
 	ps.orphanTimer = timer
 }
 
-func (ps *proxiedRemoteSession) Snapshot(ctx context.Context) (*protocol.SessionSnapshotResult, error) {
-	snap, err := ps.peer.cli.SessionSnapshot(ctx, ps.id)
+func (ps *proxiedRemoteSession) Snapshot(ctx context.Context, p protocol.SessionSnapshotParams) (*protocol.SessionSnapshotResult, error) {
+	p.SessionID = ps.id
+	snap, err := ps.peer.cli.SessionSnapshotWithParams(ctx, p)
 	if err != nil {
 		return nil, err
 	}

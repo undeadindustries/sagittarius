@@ -77,6 +77,10 @@ type managedSession struct {
 	// pick a deterministic "latest" live session per root.
 	lastActive atomic.Int64
 
+	// transcripts caches the JSONL-built scrollback keyed by file stat, so
+	// session/snapshot and session/history on an idle chat skip re-parsing.
+	transcripts transcriptCache
+
 	mu                   sync.Mutex
 	closed               bool
 	testElevatedApproval bool
@@ -408,21 +412,48 @@ func (ms *managedSession) maybeArmOrphanTimerLocked() {
 	ms.orphanTimer = timer
 }
 
+// Snapshot returns resync state with the default transcript tail page.
 func (ms *managedSession) Snapshot() protocol.SessionSnapshotResult {
+	return ms.SnapshotWithParams(protocol.SessionSnapshotParams{SessionID: ms.id})
+}
+
+// SnapshotWithParams returns resync state with the newest transcript page
+// bounded by p.Limit and MaxTranscriptPageBytes, so a weeks-long chat opens
+// with one small frame; older entries come from History. OmitTranscript
+// skips transcript work for clients that only need the handle and pending
+// interactions refreshed.
+func (ms *managedSession) SnapshotWithParams(p protocol.SessionSnapshotParams) protocol.SessionSnapshotResult {
 	ms.mu.Lock()
 	activeTurn := ms.activeTurnID
 	pending := ms.pendingInteractionsLocked()
 	ms.mu.Unlock()
 
-	transcript := buildSnapshotTranscript(ms.eng.Runner.History())
-
-	return protocol.SessionSnapshotResult{
+	res := protocol.SessionSnapshotResult{
 		Session:    ms.Handle(),
 		LatestSeq:  ms.ring.LatestSeq(),
 		ActiveTurn: activeTurn,
-		Transcript: transcript,
+		Transcript: []protocol.TranscriptEntry{},
 		Pending:    pending,
 	}
+	if p.OmitTranscript {
+		return res
+	}
+	full := ms.fullTranscript()
+	total := len(full.entries)
+	res.Transcript, res.TranscriptStart = full.sliceBefore(total, p.Limit, protocol.MaxTranscriptPageBytes)
+	res.TotalTranscript = total
+	return res
+}
+
+// History returns the page of transcript entries strictly before p.Before.
+// A cursor beyond the current total (the chat was cleared or rewound since
+// the client's snapshot) is clamped rather than rejected.
+func (ms *managedSession) History(p protocol.SessionHistoryParams) protocol.SessionHistoryResult {
+	full := ms.fullTranscript()
+	total := len(full.entries)
+	before := max(0, min(p.Before, total))
+	entries, start := full.sliceBefore(before, p.Limit, protocol.MaxTranscriptPageBytes)
+	return protocol.SessionHistoryResult{Entries: entries, Start: start, End: before, Total: total}
 }
 
 func (ms *managedSession) pendingInteractionsLocked() []protocol.InteractionPayload {

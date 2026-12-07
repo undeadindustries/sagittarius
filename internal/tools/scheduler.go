@@ -1212,6 +1212,14 @@ const toolResultMaxLines = 40
 // The write_file diff, when present, is used verbatim so the card shows the
 // change. Other tools get a concise summary derived from their result map; an
 // "error" key always wins. An empty result falls back to "ok".
+// FormatPersistedResult renders a tool response decoded from a session file
+// with the same summary text live tool cards show, so reopened history reads
+// identically to the original turn. Write diffs are not persisted, so file
+// mutations fall back to their result payload.
+func FormatPersistedResult(name string, result map[string]any) (text string, exitCode *int, isErr bool) {
+	return formatToolResult(name, result, "")
+}
+
 func formatToolResult(name string, result map[string]any, writeDiff string) (text string, exitCode *int, isErr bool) {
 	if writeDiff != "" {
 		return writeDiff, nil, false

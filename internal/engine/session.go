@@ -107,6 +107,17 @@ type Session struct {
 	closeErr    error
 }
 
+// SessionFilePath returns the JSONL file currently receiving this session's
+// turns (tracking /clear rotation and /chat resume), or "" when recording is
+// off or disabled. Daemon scrollback reads it because the file keeps turns
+// that context compression has dropped from Runner history. Nil-safe.
+func (s *Session) SessionFilePath() string {
+	if s == nil {
+		return ""
+	}
+	return s.recorder.LiveFilePath()
+}
+
 // Close releases the runner (firing SessionEnd, dropping liveness, and closing
 // any verbose log) and shuts down the runtime's MCP, LSP, and background
 // process managers. For temporary sessions (or sessions that abandoned temporary

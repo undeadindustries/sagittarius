@@ -3138,6 +3138,52 @@
       ],
       "type": "object"
     },
+    "SessionHistoryParams": {
+      "additionalProperties": false,
+      "properties": {
+        "before": {
+          "type": "integer"
+        },
+        "limit": {
+          "type": "integer"
+        },
+        "sessionId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "before",
+        "sessionId"
+      ],
+      "type": "object"
+    },
+    "SessionHistoryResult": {
+      "additionalProperties": false,
+      "properties": {
+        "end": {
+          "type": "integer"
+        },
+        "entries": {
+          "items": {
+            "$ref": "#/$defs/TranscriptEntry"
+          },
+          "type": "array"
+        },
+        "start": {
+          "type": "integer"
+        },
+        "total": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "end",
+        "entries",
+        "start",
+        "total"
+      ],
+      "type": "object"
+    },
     "SessionIDParams": {
       "additionalProperties": false,
       "properties": {
@@ -3304,6 +3350,24 @@
       ],
       "type": "object"
     },
+    "SessionSnapshotParams": {
+      "additionalProperties": false,
+      "properties": {
+        "limit": {
+          "type": "integer"
+        },
+        "omitTranscript": {
+          "type": "boolean"
+        },
+        "sessionId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "sessionId"
+      ],
+      "type": "object"
+    },
     "SessionSnapshotResult": {
       "additionalProperties": false,
       "properties": {
@@ -3322,11 +3386,17 @@
         "session": {
           "$ref": "#/$defs/SessionHandle"
         },
+        "totalTranscript": {
+          "type": "integer"
+        },
         "transcript": {
           "items": {
             "$ref": "#/$defs/TranscriptEntry"
           },
           "type": "array"
+        },
+        "transcriptStart": {
+          "type": "integer"
         }
       },
       "required": [
@@ -3841,19 +3911,58 @@
     "TranscriptEntry": {
       "additionalProperties": false,
       "properties": {
+        "imageCount": {
+          "type": "integer"
+        },
         "plan": {
           "$ref": "#/$defs/PlanCard"
+        },
+        "reasoning": {
+          "type": "string"
         },
         "role": {
           "type": "string"
         },
         "text": {
           "type": "string"
+        },
+        "tool": {
+          "$ref": "#/$defs/TranscriptTool"
         }
       },
       "required": [
         "role",
         "text"
+      ],
+      "type": "object"
+    },
+    "TranscriptTool": {
+      "additionalProperties": false,
+      "properties": {
+        "exitCode": {
+          "type": "integer"
+        },
+        "id": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "resultPreview": {
+          "type": "string"
+        },
+        "status": {
+          "type": "string"
+        },
+        "summary": {
+          "type": "string"
+        },
+        "truncated": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "name"
       ],
       "type": "object"
     }

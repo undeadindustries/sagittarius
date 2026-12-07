@@ -165,6 +165,22 @@ func (r *Recorder) FilePath() string {
 	return r.filePath
 }
 
+// LiveFilePath returns the session file only while recording is healthy. A
+// recorder disabled by a write error stops appending, so readers that rebuild
+// the transcript from disk must fall back to in-memory history instead of
+// showing a stale file. Nil-safe.
+func (r *Recorder) LiveFilePath() string {
+	if r == nil {
+		return ""
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.disabled {
+		return ""
+	}
+	return r.filePath
+}
+
 // ChatsDir returns the directory containing this recorder's session files.
 func (r *Recorder) ChatsDir() string {
 	r.mu.Lock()

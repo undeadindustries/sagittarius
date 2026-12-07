@@ -73,7 +73,9 @@ type AttachedApp struct {
 // for non-blocking TUI completion, and returns a ready AttachedApp plus
 // initial snapshot metadata.
 func AttachSession(ctx context.Context, c *pkgclient.Client, sessionID, clientID string, targetUI ui.UI) (*AttachedApp, *protocol.SessionSnapshotResult, error) {
-	snap, err := c.SessionSnapshot(ctx, sessionID)
+	// Callers render scrollback from their own TranscriptSnapshot; this one
+	// only needs the sequence cursor and status, so skip the transcript.
+	snap, err := c.SessionSnapshotWithParams(ctx, protocol.SessionSnapshotParams{SessionID: sessionID, OmitTranscript: true})
 	if err != nil {
 		return nil, nil, err
 	}
@@ -519,7 +521,7 @@ func (a *AttachedApp) onEvent(ev protocol.Event) {
 func (a *AttachedApp) resync() {
 	ctx, cancel := context.WithTimeout(context.Background(), backgroundRPCTimeout)
 	defer cancel()
-	snap, err := a.client.SessionSnapshot(ctx, a.sessionID)
+	snap, err := TranscriptSnapshot(ctx, a.client, a.sessionID)
 	if err != nil {
 		return
 	}
@@ -543,32 +545,12 @@ func (a *AttachedApp) resync() {
 
 	if tUI != nil {
 		_ = tUI.RenderStream(ui.StreamEvent{Type: ui.StreamClearScrollback})
-		for _, entry := range snap.Transcript {
-			if entry.Role == "plan" && entry.Plan != nil {
-				card := planflow.Card{
-					Path:    entry.Plan.Path,
-					Title:   entry.Plan.Title,
-					Summary: entry.Plan.Summary,
-				}
-				_ = tUI.RenderStream(ui.StreamEvent{
-					Type:           ui.StreamScrollback,
-					ScrollbackRole: ui.ScrollbackInfo,
-					Text:           entry.Text,
-					Plan:           &card,
-				})
-				continue
-			}
-			role := ui.ScrollbackUser
-			switch entry.Role {
-			case "assistant":
-				role = ui.ScrollbackAssistant
-			case "info":
-				role = ui.ScrollbackInfo
-			}
+		for _, entry := range ScrollbackEntries(snap) {
 			_ = tUI.RenderStream(ui.StreamEvent{
 				Type:           ui.StreamScrollback,
-				ScrollbackRole: role,
+				ScrollbackRole: entry.Role,
 				Text:           entry.Text,
+				Plan:           entry.Plan,
 			})
 		}
 	}

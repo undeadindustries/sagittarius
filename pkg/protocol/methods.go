@@ -7,6 +7,20 @@ const ProtocolVersion = 2
 // MaxFrameBytes is the maximum NDJSON frame length (8 MiB).
 const MaxFrameBytes = 8 * 1024 * 1024
 
+// Transcript paging bounds for session/snapshot and session/history. A page
+// is capped by both entry count and bytes so a week-long chat never builds a
+// frame near MaxFrameBytes and the client mounts a bounded amount of DOM.
+const (
+	// DefaultTranscriptPageLimit is the entry count returned when the caller
+	// omits Limit.
+	DefaultTranscriptPageLimit = 80
+	// MaxTranscriptPageLimit caps caller-requested page sizes.
+	MaxTranscriptPageLimit = 200
+	// MaxTranscriptPageBytes caps the estimated UTF-8 payload of one page,
+	// leaving ample headroom under MaxFrameBytes for JSON escaping.
+	MaxTranscriptPageBytes = 2 * 1024 * 1024
+)
+
 // DefaultMaxImageBytes is the compiled-in per-image raw size cap (5 MiB).
 const DefaultMaxImageBytes = 5 * 1024 * 1024
 
@@ -30,6 +44,7 @@ const (
 	MethodSessionDetach   = "session/detach"
 	MethodSessionClose    = "session/close"
 	MethodSessionSnapshot = "session/snapshot"
+	MethodSessionHistory  = "session/history"
 	MethodSessionDelete   = "session/delete"
 	MethodSessionArchive  = "session/archive"
 

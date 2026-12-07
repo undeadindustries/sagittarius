@@ -762,6 +762,7 @@ func (s *Server) registerHandlers(conn *jsonrpc.Conn) {
 	s.registerGuarded(conn, protocol.MethodSessionDelete, s.handleSessionDelete)
 	s.registerGuarded(conn, protocol.MethodSessionArchive, s.handleSessionArchive)
 	s.registerGuarded(conn, protocol.MethodSessionSnapshot, s.handleSessionSnapshot)
+	s.registerSessionAware(conn, protocol.MethodSessionHistory, s.handleSessionHistory)
 
 	s.registerSessionAware(conn, protocol.MethodSessionPrompt, s.handleSessionPrompt)
 	s.registerSessionAware(conn, protocol.MethodSessionCancel, s.handleSessionCancel)
@@ -1721,18 +1722,33 @@ func (s *Server) handleSessionClose(ctx context.Context, raw json.RawMessage) (a
 }
 
 func (s *Server) handleSessionSnapshot(ctx context.Context, raw json.RawMessage) (any, error) {
-	var in protocol.SessionIDParams
+	var in protocol.SessionSnapshotParams
 	if err := json.Unmarshal(raw, &in); err != nil {
 		return nil, &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: err.Error()}
 	}
 	if ps := s.lookupProxiedSession(in.SessionID); ps != nil {
-		return ps.Snapshot(ctx)
+		return ps.Snapshot(ctx, in)
 	}
 	ms, err := s.lookupSession(in.SessionID)
 	if err != nil {
 		return nil, err
 	}
-	return ms.Snapshot(), nil
+	return ms.SnapshotWithParams(in), nil
+}
+
+// handleSessionHistory serves older transcript pages for local sessions.
+// Brain-remote sessions never reach it: registerSessionAware forwards them
+// to the owning peer.
+func (s *Server) handleSessionHistory(_ context.Context, raw json.RawMessage) (any, error) {
+	var in protocol.SessionHistoryParams
+	if err := json.Unmarshal(raw, &in); err != nil {
+		return nil, &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: err.Error()}
+	}
+	ms, err := s.lookupSession(in.SessionID)
+	if err != nil {
+		return nil, err
+	}
+	return ms.History(in), nil
 }
 
 func (s *Server) handleSessionPrompt(ctx context.Context, raw json.RawMessage) (any, error) {

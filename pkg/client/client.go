@@ -641,10 +641,27 @@ func (c *Client) SessionClose(ctx context.Context, sessionID string) error {
 	return c.conn.Call(ctx, protocol.MethodSessionClose, protocol.SessionIDParams{SessionID: sessionID}, nil)
 }
 
-// SessionSnapshot fetches full resync state for sessionID.
+// SessionSnapshot fetches resync state for sessionID with the daemon's
+// default transcript page.
 func (c *Client) SessionSnapshot(ctx context.Context, sessionID string) (*protocol.SessionSnapshotResult, error) {
+	return c.SessionSnapshotWithParams(ctx, protocol.SessionSnapshotParams{SessionID: sessionID})
+}
+
+// SessionSnapshotWithParams fetches resync state with an explicit page limit,
+// or with OmitTranscript to refresh only the handle and pending interactions.
+func (c *Client) SessionSnapshotWithParams(ctx context.Context, p protocol.SessionSnapshotParams) (*protocol.SessionSnapshotResult, error) {
 	var out protocol.SessionSnapshotResult
-	if err := c.conn.Call(ctx, protocol.MethodSessionSnapshot, protocol.SessionIDParams{SessionID: sessionID}, &out); err != nil {
+	if err := c.conn.Call(ctx, protocol.MethodSessionSnapshot, p, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// SessionHistory fetches transcript entries older than p.Before so clients
+// can page scrollback on demand instead of loading a whole chat up front.
+func (c *Client) SessionHistory(ctx context.Context, p protocol.SessionHistoryParams) (*protocol.SessionHistoryResult, error) {
+	var out protocol.SessionHistoryResult
+	if err := c.conn.Call(ctx, protocol.MethodSessionHistory, p, &out); err != nil {
 		return nil, err
 	}
 	return &out, nil

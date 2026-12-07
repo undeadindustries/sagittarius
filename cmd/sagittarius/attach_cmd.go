@@ -16,7 +16,6 @@ import (
 	tuiclient "github.com/undeadindustries/sagittarius/internal/client"
 	"github.com/undeadindustries/sagittarius/internal/config"
 	"github.com/undeadindustries/sagittarius/internal/modes"
-	"github.com/undeadindustries/sagittarius/internal/planflow"
 	"github.com/undeadindustries/sagittarius/internal/remote"
 	"github.com/undeadindustries/sagittarius/internal/session"
 	"github.com/undeadindustries/sagittarius/internal/storage"
@@ -444,31 +443,12 @@ func runAttachedTUIWithHandle(ctx context.Context, cli *client.Client, handle *p
 	}
 	mouseOff := uiCfg.Mouse != nil && !*uiCfg.Mouse
 
-	snap, err := cli.SessionSnapshot(ctx, handle.SessionID)
+	snap, err := tuiclient.TranscriptSnapshot(ctx, cli, handle.SessionID)
 	if err != nil {
 		writeStartupError(err)
 		return 1
 	}
-	scrollback := make([]ui.ScrollbackEntry, 0, len(snap.Transcript))
-	for _, entry := range snap.Transcript {
-		if entry.Role == "plan" && entry.Plan != nil {
-			card := planflow.Card{
-				Path:    entry.Plan.Path,
-				Title:   entry.Plan.Title,
-				Summary: entry.Plan.Summary,
-			}
-			scrollback = append(scrollback, ui.ScrollbackEntry{Role: ui.ScrollbackInfo, Text: entry.Text, Plan: &card})
-			continue
-		}
-		role := ui.ScrollbackUser
-		switch entry.Role {
-		case "assistant":
-			role = ui.ScrollbackAssistant
-		case "info":
-			role = ui.ScrollbackInfo
-		}
-		scrollback = append(scrollback, ui.ScrollbackEntry{Role: role, Text: entry.Text})
-	}
+	scrollback := tuiclient.ScrollbackEntries(snap)
 
 	termUI := bubbletea.NewTerminal(ui.Options{
 		ScreenReader:              screenReader,

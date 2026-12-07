@@ -127,6 +127,7 @@ var daemonMethodPolicies = map[string]methodPolicy{
 	protocol.MethodSessionDetach:   {kind: policyCap, cap: tlsca.CapRead},
 	protocol.MethodSessionClose:    {kind: policyCap, cap: tlsca.CapPrompt},
 	protocol.MethodSessionSnapshot: {kind: policyCap, cap: tlsca.CapRead},
+	protocol.MethodSessionHistory:  {kind: policyCap, cap: tlsca.CapRead},
 	// session/delete is irreversible, so it needs admin even though
 	// session/close only needs prompt.
 	protocol.MethodSessionDelete:  {kind: policyCap, cap: tlsca.CapAdmin},

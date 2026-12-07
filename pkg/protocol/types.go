@@ -341,23 +341,72 @@ type PlanRespondResult struct {
 	Mode   string `json:"mode"`
 }
 
-// TranscriptEntry represents one historical message block in session/snapshot.
-// Role is one of "user", "assistant", "info", "plan", "plan_proceed", or
-// "plan_feedback". Plan is populated for the three plan roles.
-type TranscriptEntry struct {
-	Role string    `json:"role"`
-	Text string    `json:"text"`
-	Plan *PlanCard `json:"plan,omitempty"`
+// TranscriptTool summarizes a historical tool call in session/snapshot and
+// session/history. ResultPreview is bounded so multi-megabyte tool dumps never
+// bloat wire frames or client memory; the full output stays in the session file.
+type TranscriptTool struct {
+	ID            string `json:"id,omitempty"`
+	Name          string `json:"name"`
+	Summary       string `json:"summary,omitempty"`
+	Status        string `json:"status,omitempty"` // "done" | "error"
+	ExitCode      *int   `json:"exitCode,omitempty"`
+	ResultPreview string `json:"resultPreview,omitempty"`
+	Truncated     bool   `json:"truncated,omitempty"`
 }
 
-// SessionSnapshotResult returns full resynchronization state for a session when
-// a client connects fresh or receives resync_required.
+// TranscriptEntry represents one historical message block in session/snapshot
+// and session/history. Role is one of "user", "assistant", "tool", "info",
+// "plan", "plan_proceed", or "plan_feedback". Plan is populated for the three
+// plan roles and Tool for "tool". ImageCount reports attached images without
+// shipping their bytes.
+type TranscriptEntry struct {
+	Role       string          `json:"role"`
+	Text       string          `json:"text"`
+	Reasoning  string          `json:"reasoning,omitempty"`
+	ImageCount int             `json:"imageCount,omitempty"`
+	Plan       *PlanCard       `json:"plan,omitempty"`
+	Tool       *TranscriptTool `json:"tool,omitempty"`
+}
+
+// SessionSnapshotParams configures session/snapshot. It is wire-compatible
+// with SessionIDParams: omitting Limit returns the default tail page, and
+// OmitTranscript skips transcript work for handle/pending refreshes.
+type SessionSnapshotParams struct {
+	SessionID      string `json:"sessionId"`
+	Limit          int    `json:"limit,omitempty"`
+	OmitTranscript bool   `json:"omitTranscript,omitempty"`
+}
+
+// SessionSnapshotResult returns resynchronization state for a session when a
+// client connects fresh or receives resync_required. Transcript holds the
+// newest page, covering absolute entries [TranscriptStart, TotalTranscript);
+// clients page older entries with session/history. Daemons that predate
+// paging leave both counters zero and send the whole transcript.
 type SessionSnapshotResult struct {
-	Session    SessionHandle        `json:"session"`
-	LatestSeq  uint64               `json:"latestSeq"`
-	ActiveTurn string               `json:"activeTurn,omitempty"`
-	Transcript []TranscriptEntry    `json:"transcript"`
-	Pending    []InteractionPayload `json:"pending,omitempty"`
+	Session         SessionHandle        `json:"session"`
+	LatestSeq       uint64               `json:"latestSeq"`
+	ActiveTurn      string               `json:"activeTurn,omitempty"`
+	Transcript      []TranscriptEntry    `json:"transcript"`
+	TranscriptStart int                  `json:"transcriptStart,omitempty"`
+	TotalTranscript int                  `json:"totalTranscript,omitempty"`
+	Pending         []InteractionPayload `json:"pending,omitempty"`
+}
+
+// SessionHistoryParams requests transcript entries strictly before the
+// absolute index Before (typically the client's current TranscriptStart).
+type SessionHistoryParams struct {
+	SessionID string `json:"sessionId"`
+	Before    int    `json:"before"`
+	Limit     int    `json:"limit,omitempty"`
+}
+
+// SessionHistoryResult returns the contiguous slice [Start, End) of Total
+// transcript entries. Start == 0 means the client holds the full history.
+type SessionHistoryResult struct {
+	Entries []TranscriptEntry `json:"entries"`
+	Start   int               `json:"start"`
+	End     int               `json:"end"`
+	Total   int               `json:"total"`
 }
 
 // ContentBlock is one multimodal prompt item (text, image, or resource).
