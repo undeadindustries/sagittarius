@@ -1,0 +1,787 @@
+import { autocompletion, closeBrackets, closeBracketsKeymap, completionKeymap } from "@codemirror/autocomplete";
+import { defaultKeymap, history, historyKeymap, indentWithTab, redo, undo } from "@codemirror/commands";
+import {
+  HighlightStyle,
+  LanguageDescription,
+  bracketMatching,
+  foldGutter,
+  foldKeymap,
+  indentOnInput,
+  syntaxHighlighting,
+} from "@codemirror/language";
+import { languages } from "@codemirror/language-data";
+import { gotoLine, highlightSelectionMatches, searchKeymap } from "@codemirror/search";
+import { Compartment, EditorState, type Extension } from "@codemirror/state";
+import {
+  EditorView,
+  crosshairCursor,
+  drawSelection,
+  dropCursor,
+  highlightActiveLine,
+  highlightActiveLineGutter,
+  highlightSpecialChars,
+  keymap,
+  lineNumbers,
+  rectangularSelection,
+} from "@codemirror/view";
+import { tags } from "@lezer/highlight";
+import { btn, clearNode, el, formatError } from "./dom.ts";
+import { baseNameOfRel, fileTabId } from "./panel_tabs.ts";
+import type { PanelBodyTab } from "./right_panel.ts";
+import type { FSReadResult } from "./types.ts";
+
+export const MAX_EDITABLE_BYTES = 4 * 1024 * 1024;
+export const MAX_READONLY_TEXT_BYTES = 50 * 1024 * 1024;
+export const MAX_IMAGE_PREVIEW_BYTES = 5 * 1024 * 1024;
+
+const IMAGE_MIME_BY_EXT: Record<string, string> = {
+  png: "image/png",
+  jpg: "image/jpeg",
+  jpeg: "image/jpeg",
+  gif: "image/gif",
+  webp: "image/webp",
+  svg: "image/svg+xml",
+  ico: "image/x-icon",
+  bmp: "image/bmp",
+  avif: "image/avif",
+};
+
+function readStyleNonce(): string {
+  const meta = document.querySelector('meta[name="sag-csp-nonce"]');
+  return meta?.getAttribute("content") ?? "";
+}
+
+export function imageMimeForPath(relPath: string): string | null {
+  const dot = relPath.lastIndexOf(".");
+  if (dot < 0 || dot === relPath.length - 1) return null;
+  const ext = relPath.slice(dot + 1).toLowerCase();
+  return IMAGE_MIME_BY_EXT[ext] ?? null;
+}
+
+function decodeChunkBytes(res: FSReadResult): Uint8Array {
+  if (res.data) {
+    const bin = atob(res.data);
+    const out = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) {
+      out[i] = bin.charCodeAt(i);
+    }
+    return out;
+  }
+  return new TextEncoder().encode(res.text ?? "");
+}
+
+function encodeBase64Bytes(bytes: Uint8Array): string {
+  const CHUNK = 0x8000;
+  const parts: string[] = [];
+  for (let i = 0; i < bytes.length; i += CHUNK) {
+    parts.push(String.fromCharCode(...bytes.subarray(i, i + CHUNK)));
+  }
+  return btoa(parts.join(""));
+}
+
+export function formatBytesHuman(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+const sagEditorTheme = EditorView.theme(
+  {
+    "&": {
+      height: "100%",
+      backgroundColor: "var(--sag-bg-main)",
+      color: "var(--bs-body-color)",
+      fontSize: "var(--sag-code-font-size, 12px)",
+    },
+    ".cm-scroller": {
+      overflow: "auto",
+      overscrollBehavior: "contain",
+      fontFamily: "ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace",
+      lineHeight: "1.55",
+    },
+    ".cm-gutters": {
+      backgroundColor: "var(--sag-bg-main)",
+      color: "var(--bs-secondary-color)",
+      borderRight: "1px solid var(--sag-border)",
+      minWidth: "2.6rem",
+    },
+    ".cm-activeLineGutter": {
+      backgroundColor: "transparent",
+      color: "var(--bs-body-color)",
+    },
+    ".cm-activeLine": {
+      backgroundColor: "rgba(255, 255, 255, 0.04)",
+    },
+    "&.cm-focused .cm-selectionBackground, .cm-selectionBackground, .cm-content ::selection": {
+      backgroundColor: "rgba(168, 85, 247, 0.28)",
+    },
+    ".cm-cursor, .cm-dropCursor": {
+      borderLeftColor: "var(--sag-accent)",
+    },
+    ".cm-panels": {
+      backgroundColor: "var(--sag-bg-sidebar)",
+      color: "var(--bs-body-color)",
+      borderBottom: "1px solid var(--sag-border)",
+    },
+    ".cm-searchMatch": {
+      backgroundColor: "rgba(250, 204, 21, 0.22)",
+    },
+    ".cm-searchMatch.cm-searchMatch-selected": {
+      backgroundColor: "rgba(250, 204, 21, 0.45)",
+    },
+    ".cm-tooltip": {
+      backgroundColor: "var(--sag-bg-elevated)",
+      border: "1px solid var(--sag-border)",
+      color: "var(--bs-body-color)",
+      zIndex: "calc(var(--z-popup) + 25)",
+    },
+  },
+  { dark: true },
+);
+
+const sagHighlightStyle = HighlightStyle.define([
+  { tag: tags.keyword, color: "#c084fc" },
+  { tag: [tags.name, tags.deleted, tags.character, tags.macroName], color: "#e2e8f0" },
+  { tag: [tags.function(tags.variableName), tags.labelName], color: "#60a5fa" },
+  { tag: [tags.color, tags.constant(tags.name), tags.standard(tags.name)], color: "#fbbf24" },
+  { tag: [tags.definition(tags.name), tags.separator], color: "#f8fafc" },
+  { tag: [tags.typeName, tags.className, tags.number, tags.changed, tags.annotation], color: "#38bdf8" },
+  { tag: [tags.operator, tags.operatorKeyword, tags.url, tags.escape, tags.regexp], color: "#94a3b8" },
+  { tag: [tags.meta, tags.comment], color: "#64748b", fontStyle: "italic" },
+  { tag: tags.strong, fontWeight: "bold" },
+  { tag: tags.emphasis, fontStyle: "italic" },
+  { tag: tags.heading, fontWeight: "bold", color: "#c084fc" },
+  { tag: [tags.atom, tags.bool, tags.special(tags.variableName)], color: "#fb923c" },
+  { tag: [tags.processingInstruction, tags.string, tags.inserted], color: "#4ade80" },
+  { tag: tags.invalid, color: "#f87171" },
+]);
+
+export interface FileEditorTabOptions {
+  relPath: string;
+  editable: boolean;
+  isLocalWorkspace: boolean;
+  readFile(relPath: string, offset?: number, length?: number): Promise<FSReadResult | null>;
+  statFile(relPath: string, includeHash?: boolean): Promise<{ size: number; mtimeNano: number; hash?: string | undefined } | null>;
+  saveFile?(params: {
+    relPath: string;
+    text: string;
+    eol: string;
+    bom: boolean;
+    ifHash?: string | undefined;
+  }): Promise<{ hash: string; mtimeNano: number } | null>;
+  onDirtyChange?(dirty: boolean): void;
+  onConfirmCloseDirty?(relPath: string): Promise<"save" | "discard" | "cancel">;
+  onDownload?(relPath: string): void;
+  onReveal?(relPath: string): void;
+  onOpenExternal?(relPath: string): void;
+  onToast?(message: string, isError?: boolean): void;
+}
+
+/**
+ * CodeMirror 6 file viewer/editor tab body with lazy grammar loading, strict
+ * CSP nonce support, image preview, binary/oversize placeholders, and disk
+ * drift / conflict banners.
+ */
+export class FileEditorTab implements PanelBodyTab {
+  public id: string;
+  public title: string;
+  public relPath: string;
+
+  private readonly opts: FileEditorTabOptions;
+  private bannerSlot: HTMLDivElement | null = null;
+  private viewHost: HTMLDivElement | null = null;
+  private view: EditorView | null = null;
+
+  private readonly langCompartment = new Compartment();
+  private readonly wrapCompartment = new Compartment();
+  private readonly readOnlyCompartment = new Compartment();
+
+  private loaded = false;
+  private loading = false;
+  private wordWrap = false;
+  private isDirty = false;
+  private suppressDirtyEvent = false;
+
+  private baseText = "";
+  private baseHash = "";
+  private baseMtimeNano = 0;
+  private baseEOL = "lf";
+  private baseBOM = false;
+  private diskConflictDetected = false;
+  private preferSvgSource = false;
+
+  constructor(opts: FileEditorTabOptions) {
+    this.opts = opts;
+    this.relPath = opts.relPath;
+    this.id = fileTabId(opts.relPath);
+    this.title = baseNameOfRel(opts.relPath);
+  }
+
+  public updateRelPath(nextRel: string): void {
+    this.relPath = nextRel;
+    this.id = fileTabId(nextRel);
+    this.title = baseNameOfRel(nextRel);
+    void this.loadLanguageExtension();
+  }
+
+  public isDirtyBuffer(): boolean {
+    return this.isDirty;
+  }
+
+  public getLastKnownMtime(): number {
+    return this.baseMtimeNano;
+  }
+
+  public hasFocus(): boolean {
+    return Boolean(this.view?.hasFocus);
+  }
+
+  public focusEditor(): void {
+    this.view?.focus();
+  }
+
+  public runUndo(): boolean {
+    if (!this.view) return false;
+    return undo(this.view);
+  }
+
+  public runRedo(): boolean {
+    if (!this.view) return false;
+    return redo(this.view);
+  }
+
+  public toggleWordWrap(): void {
+    this.wordWrap = !this.wordWrap;
+    if (this.view) {
+      this.view.dispatch({
+        effects: this.wrapCompartment.reconfigure(this.wordWrap ? EditorView.lineWrapping : []),
+      });
+    }
+  }
+
+  public render(container: HTMLElement): void {
+    clearNode(container);
+    this.bannerSlot = el("div", { className: "sag-editor-banners" });
+    this.viewHost = el("div", { className: "sag-editor-host" });
+    container.append(this.bannerSlot, this.viewHost);
+
+    if (!this.loaded && !this.loading) {
+      void this.loadFromDisk(false);
+    }
+  }
+
+  public onActivate(): void {
+    if (this.view) {
+      this.view.requestMeasure();
+    }
+  }
+
+  public refresh(): void {
+    void this.loadFromDisk(true);
+  }
+
+  public async canClose(): Promise<boolean> {
+    if (!this.isDirty || !this.opts.onConfirmCloseDirty) {
+      return true;
+    }
+    const choice = await this.opts.onConfirmCloseDirty(this.relPath);
+    if (choice === "cancel") return false;
+    if (choice === "save") {
+      return this.save(false);
+    }
+    return true;
+  }
+
+  public dispose(): void {
+    if (this.view) {
+      this.view.destroy();
+      this.view = null;
+    }
+    this.bannerSlot = null;
+    this.viewHost = null;
+  }
+
+  /** Saves the current buffer when editable, honoring optimistic `ifHash` unless `forceOverwrite` is true. */
+  public async save(forceOverwrite = false): Promise<boolean> {
+    if (!this.opts.editable || !this.opts.saveFile || !this.view) {
+      return false;
+    }
+    const text = this.view.state.doc.toString();
+    try {
+      const res = await this.opts.saveFile({
+        relPath: this.relPath,
+        text,
+        eol: this.baseEOL,
+        bom: this.baseBOM,
+        ifHash: forceOverwrite || !this.baseHash ? undefined : this.baseHash,
+      });
+      if (!res) return false;
+      this.baseText = text;
+      this.baseHash = res.hash;
+      this.baseMtimeNano = res.mtimeNano;
+      this.diskConflictDetected = false;
+      this.setDirtyState(false);
+      this.clearBanners();
+      return true;
+    } catch (err) {
+      const msg = formatError(err);
+      if (msg.includes("-32016") || msg.toLowerCase().includes("conflict")) {
+        this.diskConflictDetected = true;
+        this.renderConflictBanner("Save blocked: this file changed on disk since you opened it.");
+        return false;
+      }
+      this.opts.onToast?.(`Save failed: ${msg}`, true);
+      return false;
+    }
+  }
+
+  /**
+   * Called when `tool_result`, `files_changed`, or `statBatch` notices on-disk
+   * modification: silently reloads clean buffers while preserving cursor/scroll,
+   * or shows a non-destructive conflict banner on dirty buffers.
+   */
+  public async notifyExternalChange(observedMtimeNano?: number | undefined): Promise<void> {
+    if (!this.loaded || this.loading) return;
+    if (
+      observedMtimeNano !== undefined &&
+      this.baseMtimeNano > 0 &&
+      observedMtimeNano === this.baseMtimeNano
+    ) {
+      return;
+    }
+    if (this.isDirty) {
+      if (!this.diskConflictDetected) {
+        this.diskConflictDetected = true;
+        this.renderConflictBanner("This file changed on disk while you have unsaved edits.");
+      }
+      return;
+    }
+    await this.loadFromDisk(true, true);
+  }
+
+  private async loadFromDisk(preserveViewport: boolean, flashUpdated = false): Promise<void> {
+    if (!this.viewHost) return;
+    this.loading = true;
+    try {
+      const st = await this.opts.statFile(this.relPath, false);
+      if (!st) {
+        this.renderPlaceholderCard("File unavailable", "Unable to inspect this file.");
+        return;
+      }
+      if (st.size > MAX_READONLY_TEXT_BYTES) {
+        this.loaded = true;
+        this.baseMtimeNano = st.mtimeNano;
+        this.renderOversizeCard(st.size);
+        return;
+      }
+
+      const imgMime = imageMimeForPath(this.relPath);
+      if (imgMime && st.size <= MAX_IMAGE_PREVIEW_BYTES && !(imgMime === "image/svg+xml" && this.preferSvgSource)) {
+        const chunks: Uint8Array[] = [];
+        let offset = 0;
+        let mtime = st.mtimeNano;
+        let svgText: string | undefined;
+        while (offset < st.size || (st.size === 0 && offset === 0)) {
+          const want = Math.min(MAX_EDITABLE_BYTES, Math.max(1, st.size - offset));
+          const part = await this.opts.readFile(this.relPath, offset, want);
+          if (!part) break;
+          mtime = part.mtimeNano;
+          if (offset === 0 && st.size <= MAX_EDITABLE_BYTES && part.text !== undefined && imgMime === "image/svg+xml") {
+            svgText = part.text;
+            break;
+          }
+          const raw = decodeChunkBytes(part);
+          if (raw.byteLength === 0) break;
+          chunks.push(raw);
+          offset += raw.byteLength;
+          if (!part.truncated) break;
+        }
+        this.loaded = true;
+        this.baseMtimeNano = mtime;
+        this.clearBanners();
+        if (imgMime === "image/svg+xml") {
+          this.renderSvgToggleBanner(false);
+        }
+        if (svgText !== undefined) {
+          this.renderImagePreview(imgMime, st.size, `data:image/svg+xml;utf8,${encodeURIComponent(svgText)}`);
+          return;
+        }
+        const totalLen = chunks.reduce((acc, c) => acc + c.byteLength, 0);
+        const merged = new Uint8Array(totalLen);
+        let pos = 0;
+        for (const c of chunks) {
+          merged.set(c, pos);
+          pos += c.byteLength;
+        }
+        this.renderImagePreview(imgMime, st.size, `data:${imgMime};base64,${encodeBase64Bytes(merged)}`);
+        return;
+      }
+
+      const res = await this.opts.readFile(this.relPath, 0, MAX_EDITABLE_BYTES);
+      if (!res) return;
+
+      this.loaded = true;
+      this.baseMtimeNano = res.mtimeNano;
+      this.baseHash = res.hash ?? "";
+      this.baseEOL = res.eol === "crlf" ? "crlf" : "lf";
+      this.baseBOM = Boolean(res.bom);
+      this.diskConflictDetected = false;
+
+      if (res.binary) {
+        this.renderBinaryCard(res.size);
+        return;
+      }
+      if (res.encoding === "non-utf8") {
+        this.renderBinaryCard(res.size, "This file is not valid UTF-8 and cannot be edited safely.");
+        return;
+      }
+
+      const text = res.text ?? "";
+      const normalizedDoc = this.baseEOL === "crlf" ? text.replace(/\r\n/g, "\n") : text;
+      const readOnly = !this.opts.editable || Boolean(res.truncated) || res.size > MAX_EDITABLE_BYTES;
+
+      this.clearBanners();
+      if (imgMime === "image/svg+xml" && this.preferSvgSource) {
+        this.renderSvgToggleBanner(true);
+      }
+      if (res.truncated) {
+        const initialBytes = new TextEncoder().encode(text).byteLength + (this.baseBOM ? 3 : 0);
+        this.renderLargeReadOnlyBanner(res.size, initialBytes);
+      } else if (flashUpdated) {
+        this.renderTransientFlash("Updated on disk");
+      }
+
+      this.baseText = res.eol === "crlf" ? normalizedDoc.replace(/\n/g, "\r\n") : normalizedDoc;
+      this.setDirtyState(false);
+      this.mountOrUpdateCodeMirror(normalizedDoc, readOnly, preserveViewport);
+    } catch (err) {
+      this.renderPlaceholderCard("Failed to open file", formatError(err));
+    } finally {
+      this.loading = false;
+    }
+  }
+
+  private mountOrUpdateCodeMirror(docText: string, readOnly: boolean, preserveViewport: boolean): void {
+    if (!this.viewHost) return;
+
+    if (this.view && preserveViewport) {
+      const prevSel = this.view.state.selection.main;
+      const scrollDOM = this.view.scrollDOM;
+      const prevTop = scrollDOM.scrollTop;
+      const prevLeft = scrollDOM.scrollLeft;
+
+      this.suppressDirtyEvent = true;
+      try {
+        const clampedAnchor = Math.min(prevSel.anchor, docText.length);
+        const clampedHead = Math.min(prevSel.head, docText.length);
+        this.view.dispatch({
+          changes: { from: 0, to: this.view.state.doc.length, insert: docText },
+          selection: { anchor: clampedAnchor, head: clampedHead },
+          effects: this.readOnlyCompartment.reconfigure([
+            EditorState.readOnly.of(readOnly),
+            EditorView.editable.of(!readOnly),
+          ]),
+        });
+      } finally {
+        this.suppressDirtyEvent = false;
+      }
+      scrollDOM.scrollTop = prevTop;
+      scrollDOM.scrollLeft = prevLeft;
+      return;
+    }
+
+    if (this.view) {
+      this.view.destroy();
+      this.view = null;
+    }
+    clearNode(this.viewHost);
+
+    const nonce = readStyleNonce();
+    const extensions: Extension[] = [
+      ...(nonce ? [EditorView.cspNonce.of(nonce)] : []),
+      ...(this.baseEOL === "crlf" ? [EditorState.lineSeparator.of("\r\n")] : []),
+      lineNumbers(),
+      highlightActiveLineGutter(),
+      highlightSpecialChars(),
+      history(),
+      foldGutter(),
+      drawSelection(),
+      dropCursor(),
+      EditorState.allowMultipleSelections.of(true),
+      indentOnInput(),
+      syntaxHighlighting(sagHighlightStyle, { fallback: true }),
+      bracketMatching(),
+      closeBrackets(),
+      autocompletion(),
+      rectangularSelection(),
+      crosshairCursor(),
+      highlightActiveLine(),
+      highlightSelectionMatches(),
+      sagEditorTheme,
+      this.langCompartment.of([]),
+      this.wrapCompartment.of(this.wordWrap ? EditorView.lineWrapping : []),
+      this.readOnlyCompartment.of([
+        EditorState.readOnly.of(readOnly),
+        EditorView.editable.of(!readOnly),
+      ]),
+      keymap.of([
+        {
+          key: "Mod-s",
+          run: () => {
+            void this.save(false);
+            return true;
+          },
+        },
+        {
+          key: "Ctrl-g",
+          run: (v) => gotoLine(v),
+        },
+        ...closeBracketsKeymap,
+        ...defaultKeymap,
+        ...searchKeymap,
+        ...historyKeymap,
+        ...foldKeymap,
+        ...completionKeymap,
+        indentWithTab,
+      ]),
+      EditorView.updateListener.of((update) => {
+        if (!update.docChanged || this.suppressDirtyEvent) return;
+        const current = update.state.doc.toString();
+        this.setDirtyState(current !== this.baseText);
+      }),
+    ];
+
+    this.view = new EditorView({
+      state: EditorState.create({ doc: docText, extensions }),
+      parent: this.viewHost,
+    });
+
+    if (docText.length <= 1024 * 1024) {
+      void this.loadLanguageExtension();
+    }
+  }
+
+  private async loadLanguageExtension(): Promise<void> {
+    if (!this.view) return;
+    const match = LanguageDescription.matchFilename(languages, this.title);
+    if (!match) return;
+    try {
+      const support = await match.load();
+      if (this.view) {
+        this.view.dispatch({
+          effects: this.langCompartment.reconfigure(support),
+        });
+      }
+    } catch {
+      // Fall back cleanly to plain text if grammar chunk fails to load.
+    }
+  }
+
+  private setDirtyState(next: boolean): void {
+    if (this.isDirty === next) return;
+    this.isDirty = next;
+    this.opts.onDirtyChange?.(next);
+  }
+
+  private clearBanners(): void {
+    if (this.bannerSlot) clearNode(this.bannerSlot);
+  }
+
+  private renderSvgToggleBanner(showingSource: boolean): void {
+    if (!this.bannerSlot) return;
+    const toggleBtn = btn(
+      showingSource ? "Preview SVG" : "View SVG Source",
+      "btn btn-sm btn-outline-secondary",
+      () => {
+        this.preferSvgSource = !showingSource;
+        void this.loadFromDisk(false);
+      },
+    );
+    this.bannerSlot.appendChild(
+      el("div", { className: "sag-editor-banner sag-editor-banner-info" }, [
+        el("span", {
+          className: "sag-editor-banner-text",
+          text: showingSource ? "Viewing SVG XML source." : "Previewing rendered SVG.",
+        }),
+        el("div", { className: "sag-editor-banner-actions" }, [toggleBtn]),
+      ]),
+    );
+  }
+
+  private renderLargeReadOnlyBanner(totalBytes: number, loadedBytes: number): void {
+    if (!this.bannerSlot) return;
+    const loadAllBtn = btn("Load Full File", "btn btn-sm btn-outline-light", () => {
+      loadAllBtn.disabled = true;
+      loadAllBtn.textContent = "Loading…";
+      void this.loadRemainingReadOnlyChunks(loadedBytes, totalBytes);
+    });
+    this.bannerSlot.appendChild(
+      el("div", { className: "sag-editor-banner sag-editor-banner-info" }, [
+        el("span", {
+          className: "sag-editor-banner-text",
+          text: `Large file (${formatBytesHuman(totalBytes)}): showing first 4 MB in read-only mode (syntax highlighting off).`,
+        }),
+        el("div", { className: "sag-editor-banner-actions" }, [loadAllBtn]),
+      ]),
+    );
+  }
+
+  private async loadRemainingReadOnlyChunks(startOffset: number, totalBytes: number): Promise<void> {
+    if (!this.view) return;
+    const enc = new TextEncoder();
+    let offset = startOffset;
+    try {
+      while (offset < totalBytes && offset < MAX_READONLY_TEXT_BYTES) {
+        const res = await this.opts.readFile(this.relPath, offset, MAX_EDITABLE_BYTES);
+        if (!res || res.binary || res.encoding === "non-utf8") break;
+        const chunkText = res.text ?? "";
+        const consumed = enc.encode(chunkText).byteLength;
+        if (consumed <= 0) break;
+        offset += consumed;
+        const insertDoc = this.baseEOL === "crlf" ? chunkText.replace(/\r\n/g, "\n") : chunkText;
+        if (this.view) {
+          this.suppressDirtyEvent = true;
+          try {
+            const end = this.view.state.doc.length;
+            this.view.dispatch({ changes: { from: end, to: end, insert: insertDoc } });
+          } finally {
+            this.suppressDirtyEvent = false;
+          }
+        }
+        if (!res.truncated) break;
+      }
+      this.clearBanners();
+      if (this.bannerSlot) {
+        this.bannerSlot.appendChild(
+          el("div", {
+            className: "sag-editor-banner sag-editor-banner-info",
+            text: `Read-only large file (${formatBytesHuman(totalBytes)}).`,
+          }),
+        );
+      }
+    } catch (err) {
+      this.opts.onToast?.(`Failed loading remaining file chunks: ${formatError(err)}`, true);
+    }
+  }
+
+  private renderTransientFlash(message: string): void {
+    if (!this.bannerSlot) return;
+    const note = el("div", { className: "sag-editor-banner sag-editor-banner-flash", text: message });
+    this.bannerSlot.appendChild(note);
+    setTimeout(() => {
+      note.remove();
+    }, 2200);
+  }
+
+  private renderConflictBanner(message: string): void {
+    if (!this.bannerSlot) return;
+    clearNode(this.bannerSlot);
+    const reloadBtn = btn("Reload from Disk", "btn btn-sm btn-outline-light", () => {
+      void this.loadFromDisk(true, false);
+    });
+    const overwriteBtn = btn("Overwrite Disk", "btn btn-sm btn-danger", () => {
+      void this.save(true);
+    });
+    const keepBtn = btn("Keep Mine", "btn btn-sm btn-outline-secondary", () => {
+      this.clearBanners();
+    });
+    this.bannerSlot.appendChild(
+      el("div", { className: "sag-editor-banner sag-editor-banner-conflict" }, [
+        el("span", { className: "sag-editor-banner-text", text: message }),
+        el("div", { className: "sag-editor-banner-actions" }, [reloadBtn, overwriteBtn, keepBtn]),
+      ]),
+    );
+  }
+
+  private renderImagePreview(mime: string, sizeBytes: number, dataUrl: string): void {
+    if (!this.viewHost) return;
+    if (this.view) {
+      this.view.destroy();
+      this.view = null;
+    }
+    clearNode(this.viewHost);
+
+    if (!dataUrl) {
+      this.renderBinaryCard(sizeBytes);
+      return;
+    }
+
+    const metaEl = el("div", {
+      className: "sag-image-preview-meta",
+      text: `${this.title} · ${mime} · ${formatBytesHuman(sizeBytes)}`,
+    });
+    const img = el("img", {
+      className: "sag-image-preview-img",
+      attrs: { src: dataUrl, alt: this.title },
+    });
+    img.addEventListener("load", () => {
+      if (img.naturalWidth > 0 && img.naturalHeight > 0) {
+        metaEl.textContent = `${this.title} · ${img.naturalWidth} × ${img.naturalHeight} px · ${formatBytesHuman(sizeBytes)}`;
+      }
+    });
+    this.viewHost.appendChild(
+      el("div", { className: "sag-image-preview-wrap" }, [img, metaEl]),
+    );
+  }
+
+  private renderBinaryCard(size: number, customCopy?: string | undefined): void {
+    this.renderPlaceholderCard(
+      "Binary or non-UTF-8 file",
+      customCopy ??
+        `${this.title} (${formatBytesHuman(size)}) is binary and isn't displayed as text.`,
+      true,
+    );
+  }
+
+  private renderOversizeCard(size: number): void {
+    this.renderPlaceholderCard(
+      "File exceeds 50 MB editor limit",
+      `${this.title} is ${formatBytesHuman(size)}. Download or open it in an external tool.`,
+      true,
+    );
+  }
+
+  private renderPlaceholderCard(heading: string, detail: string, showActions = false): void {
+    if (!this.viewHost) return;
+    if (this.view) {
+      this.view.destroy();
+      this.view = null;
+    }
+    clearNode(this.viewHost);
+
+    const actions: HTMLElement[] = [];
+    if (showActions) {
+      if (this.opts.onDownload) {
+        actions.push(
+          btn("Download…", "btn btn-sm btn-outline-light", () => {
+            this.opts.onDownload?.(this.relPath);
+          }),
+        );
+      }
+      if (this.opts.isLocalWorkspace && this.opts.onReveal) {
+        actions.push(
+          btn("Reveal", "btn btn-sm btn-outline-secondary", () => {
+            this.opts.onReveal?.(this.relPath);
+          }),
+        );
+      }
+      if (this.opts.isLocalWorkspace && this.opts.onOpenExternal) {
+        actions.push(
+          btn("Open in Default App", "btn btn-sm btn-outline-secondary", () => {
+            this.opts.onOpenExternal?.(this.relPath);
+          }),
+        );
+      }
+    }
+
+    this.viewHost.appendChild(
+      el("div", { className: "sag-rpanel-stub" }, [
+        el("h3", { className: "sag-rpanel-stub-title", text: heading }),
+        el("p", { className: "sag-rpanel-stub-copy", text: detail }),
+        ...(actions.length > 0
+          ? [el("div", { className: "sag-editor-banner-actions mt-2" }, actions)]
+          : []),
+      ]),
+    );
+  }
+}

@@ -1,0 +1,767 @@
+import { clearNode, el, formatError } from "./dom.ts";
+import { renderEntryIcon, renderPanelIcon } from "./file_icons.ts";
+import type { WorkspaceFSClient } from "./fs_client.ts";
+import {
+  TREE_ROW_HEIGHT_PX,
+  TreeModel,
+  computeVirtualSlice,
+  type VisibleTreeRow,
+} from "./tree_model.ts";
+
+const LOADING_INDICATOR_DELAY_MS = 150;
+const TYPEAHEAD_RESET_MS = 700;
+const DRAG_HOVER_EXPAND_MS = 800;
+export const INTERNAL_TREE_DND_MIME = "application/x-sagittarius-tree";
+
+export interface FileTreeCallbacks {
+  isMac: boolean;
+  onOpenFile(relPath: string, pin: boolean): void;
+  onExpandedChange?(expandedPaths: string[]): void;
+  onContextMenu?(ev: MouseEvent, targetPath: string, selectedRoots: string[]): void;
+  onRequestNewItem?(parentDirRel: string, kind: "file" | "dir"): void;
+  onRequestRename?(relPath: string): void;
+  onRequestDelete?(selectedRoots: string[]): void;
+  onInternalDrop?(sourcePaths: string[], destDirRel: string, copy: boolean): void;
+}
+
+/**
+ * Virtualized, keyboard-navigable WAI-ARIA `role="tree"` component supporting
+ * 100k+ entries at 60fps, lazy per-folder loading, git decorations, multi-select,
+ * hover folder actions, internal drag-and-drop (`application/x-sagittarius-tree`),
+ * and OS drop target attributes (`data-file-drop-target`).
+ */
+export class FileTree {
+  public readonly model = new TreeModel();
+
+  private readonly hostEl: HTMLElement;
+  private readonly fsClient: WorkspaceFSClient;
+  private readonly cb: FileTreeCallbacks;
+
+  private readonly rootTitleEl: HTMLSpanElement;
+  private readonly scrollEl: HTMLDivElement;
+  private readonly topSpacerEl: HTMLDivElement;
+  private readonly rowsHostEl: HTMLDivElement;
+  private readonly bottomSpacerEl: HTMLDivElement;
+  private readonly rowDomCache = new Map<string, HTMLElement>();
+
+  private workspaceLabel = "Workspace";
+  private workspaceFullTitle = "";
+  private inlineEditor: { parentRel: string; renameTarget: string | null; inputEl: HTMLInputElement } | null = null;
+
+  private typeaheadBuf = "";
+  private typeaheadTimer: ReturnType<typeof setTimeout> | null = null;
+  private dragHoverTimer: ReturnType<typeof setTimeout> | null = null;
+  private dragHoverDir: string | null = null;
+  private rafScheduled = false;
+
+  constructor(hostEl: HTMLElement, fsClient: WorkspaceFSClient, cb: FileTreeCallbacks) {
+    this.hostEl = hostEl;
+    this.fsClient = fsClient;
+    this.cb = cb;
+
+    clearNode(this.hostEl);
+
+    this.rootTitleEl = el("span", {
+      className: "sag-tree-root-label",
+      text: this.workspaceLabel,
+    });
+
+    const refreshBtn = this.makeHeaderBtn("refresh", "Refresh Explorer", () => {
+      void this.refreshAllExpanded();
+    });
+    const newFileBtn = this.makeHeaderBtn("new-file", "New File…", () => {
+      this.cb.onRequestNewItem?.(this.activeTargetFolder(), "file");
+    });
+    const newFolderBtn = this.makeHeaderBtn("new-folder", "New Folder…", () => {
+      this.cb.onRequestNewItem?.(this.activeTargetFolder(), "dir");
+    });
+    const collapseBtn = this.makeHeaderBtn("collapse-all", "Collapse Folders", () => {
+      this.model.collapseAll();
+      this.cb.onExpandedChange?.([]);
+      this.scheduleRender();
+    });
+
+    const rootHeader = el(
+      "div",
+      {
+        className: "sag-tree-root-header",
+        attrs: {
+          "data-file-drop-target": "",
+          "data-fs-path": "",
+        },
+      },
+      [
+        this.rootTitleEl,
+        el("div", { className: "sag-tree-root-actions" }, [
+          refreshBtn,
+          newFileBtn,
+          newFolderBtn,
+          collapseBtn,
+        ]),
+      ],
+    );
+    this.wireRootDropZone(rootHeader);
+
+    this.topSpacerEl = el("div", { className: "sag-tree-spacer", attrs: { "aria-hidden": "true" } });
+    this.rowsHostEl = el("div", { className: "sag-tree-rows" });
+    this.bottomSpacerEl = el("div", { className: "sag-tree-spacer", attrs: { "aria-hidden": "true" } });
+
+    this.scrollEl = el(
+      "div",
+      {
+        className: "sag-tree-scroll",
+        attrs: {
+          role: "tree",
+          "aria-label": "Project files",
+          "aria-multiselectable": "true",
+          tabindex: "0",
+          "data-file-drop-target": "",
+          "data-fs-path": "",
+        },
+      },
+      [this.topSpacerEl, this.rowsHostEl, this.bottomSpacerEl],
+    );
+    this.wireRootDropZone(this.scrollEl);
+
+    this.scrollEl.addEventListener("scroll", () => {
+      this.scheduleRender();
+    }, { passive: true });
+
+    this.scrollEl.addEventListener("contextmenu", (ev) => {
+      if (ev.target === this.scrollEl || ev.target === this.bottomSpacerEl) {
+        ev.preventDefault();
+        this.cb.onContextMenu?.(ev, "", []);
+      }
+    });
+
+    this.wireKeyboard();
+    this.hostEl.append(rootHeader, this.scrollEl);
+  }
+
+  public hasFocus(): boolean {
+    const active = document.activeElement;
+    return active instanceof Node && this.scrollEl.contains(active) && !this.inlineEditor;
+  }
+
+  public focus(): void {
+    this.scrollEl.focus({ preventScroll: true });
+  }
+
+  public setWorkspaceHeader(label: string, fullPath: string): void {
+    this.workspaceLabel = label || "Workspace";
+    this.workspaceFullTitle = fullPath;
+    this.rootTitleEl.textContent = this.workspaceLabel;
+    this.rootTitleEl.title = this.workspaceFullTitle;
+  }
+
+  /** Resets tree state for a newly activated workspace and loads root + persisted expanded folders. */
+  public async loadWorkspace(expandedDirs: readonly string[]): Promise<void> {
+    this.model.reset();
+    this.model.setExpandedPaths(expandedDirs);
+    this.clearRowDomCache();
+    this.scheduleRender();
+
+    await this.loadDirectory("", true);
+    // Load persisted expanded folders concurrently with bounded fan-out (4).
+    const queue = [...expandedDirs];
+    const workers = Array.from({ length: Math.min(4, queue.length) }, async () => {
+      while (queue.length > 0) {
+        const next = queue.shift();
+        if (next !== undefined) {
+          await this.loadDirectory(next, true);
+        }
+      }
+    });
+    await Promise.all(workers);
+    void this.refreshGitDecorations();
+  }
+
+  public async refreshAllExpanded(): Promise<void> {
+    const dirs = ["", ...this.model.getExpandedPaths()];
+    const queue = [...dirs];
+    const workers = Array.from({ length: Math.min(4, queue.length) }, async () => {
+      while (queue.length > 0) {
+        const d = queue.shift();
+        if (d !== undefined) {
+          await this.loadDirectory(d, true);
+        }
+      }
+    });
+    await Promise.all(workers);
+    void this.refreshGitDecorations();
+  }
+
+  public async refreshDirsForPaths(changedRelPaths: readonly string[]): Promise<void> {
+    const dirs = new Set<string>([""]);
+    for (const rel of changedRelPaths) {
+      const idx = rel.lastIndexOf("/");
+      const parent = idx > 0 ? rel.slice(0, idx) : "";
+      if (parent === "" || this.model.isExpanded(parent)) {
+        dirs.add(parent);
+      }
+    }
+    for (const d of dirs) {
+      await this.loadDirectory(d, true);
+    }
+    void this.refreshGitDecorations();
+  }
+
+  public async refreshGitDecorations(): Promise<void> {
+    try {
+      const gs = await this.fsClient.gitStatus();
+      if (!gs) return;
+      this.model.setGitStatus(!gs.isRepo ? [] : gs.entries ?? []);
+      this.scheduleRender();
+    } catch {
+      // Non-fatal: leave tree usable even if git status fails.
+    }
+  }
+
+  /** Expands every ancestor folder of `relPath`, scrolls it into view, and selects it. */
+  public async revealPath(relPath: string): Promise<void> {
+    const clean = relPath.replace(/^\/+|\/+$/g, "");
+    if (!clean) {
+      this.scrollEl.scrollTop = 0;
+      this.focus();
+      return;
+    }
+    const parts = clean.split("/");
+    let cur = "";
+    for (let i = 0; i < parts.length - 1; i++) {
+      const seg = parts[i];
+      if (!seg) continue;
+      cur = cur ? `${cur}/${seg}` : seg;
+      this.model.setExpanded(cur, true);
+      if (!this.model.hasLoadedDir(cur)) {
+        await this.loadDirectory(cur, true);
+      }
+    }
+    this.cb.onExpandedChange?.(this.model.getExpandedPaths());
+    this.model.selectSingle(clean);
+    this.renderNow();
+    this.scrollPathIntoView(clean);
+  }
+
+  public activeTargetFolder(): string {
+    const focused = this.model.getFocusedPath();
+    if (!focused) return "";
+    const row = this.model.visibleRows().find((r) => r.path === focused);
+    if (!row) return "";
+    if (row.isExpandable) return row.path;
+    return row.parentPath;
+  }
+
+  private async toggleDirectory(row: VisibleTreeRow): Promise<void> {
+    if (!row.isExpandable) return;
+    const nextOpen = !row.expanded;
+    this.model.setExpanded(row.path, nextOpen);
+    this.cb.onExpandedChange?.(this.model.getExpandedPaths());
+    this.scheduleRender();
+    if (nextOpen && !this.model.hasLoadedDir(row.path)) {
+      await this.loadDirectory(row.path, false);
+    }
+  }
+
+  private async loadDirectory(dirRel: string, silentSpinner: boolean): Promise<void> {
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    if (!silentSpinner) {
+      timer = setTimeout(() => {
+        this.model.markDirLoading(dirRel);
+        this.scheduleRender();
+      }, LOADING_INDICATOR_DELAY_MS);
+    }
+    try {
+      const out = await this.fsClient.list(dirRel);
+      if (timer !== null) clearTimeout(timer);
+      if (!out) return;
+      this.model.setDirEntries(dirRel, out.res.entries ?? [], out.res.total, Boolean(out.res.truncated));
+      this.scheduleRender();
+    } catch (err) {
+      if (timer !== null) clearTimeout(timer);
+      this.model.setDirError(dirRel, formatError(err));
+      this.scheduleRender();
+    }
+  }
+
+  public scheduleRender(): void {
+    if (this.rafScheduled) return;
+    this.rafScheduled = true;
+    requestAnimationFrame(() => {
+      this.rafScheduled = false;
+      this.renderNow();
+    });
+  }
+
+  public renderNow(): void {
+    const rows = this.model.visibleRows();
+    const slice = computeVirtualSlice(
+      rows.length,
+      this.scrollEl.scrollTop,
+      this.scrollEl.clientHeight || 600,
+    );
+
+    this.topSpacerEl.style.height = `${slice.topSpacerPx}px`;
+    this.bottomSpacerEl.style.height = `${slice.bottomSpacerPx}px`;
+
+    const visibleSlice = rows.slice(slice.startIndex, slice.endIndex);
+    const keepKeys = new Set(visibleSlice.map((r) => r.key));
+    for (const [k, node] of this.rowDomCache) {
+      if (!keepKeys.has(k)) {
+        node.remove();
+        this.rowDomCache.delete(k);
+      }
+    }
+
+    // Reorder and patch visible rows in exact tree order.
+    let cursor: ChildNode | null = this.rowsHostEl.firstChild;
+    for (const row of visibleSlice) {
+      let node = this.rowDomCache.get(row.key);
+      if (!node) {
+        node = this.createRowElement(row);
+        this.rowDomCache.set(row.key, node);
+      }
+      this.patchRowElement(node, row);
+      if (node !== cursor) {
+        this.rowsHostEl.insertBefore(node, cursor);
+      } else {
+        cursor = cursor.nextSibling;
+      }
+    }
+  }
+
+  private clearRowDomCache(): void {
+    clearNode(this.rowsHostEl);
+    this.rowDomCache.clear();
+  }
+
+  private createRowElement(row: VisibleTreeRow): HTMLElement {
+    if (row.rowKind !== "entry") {
+      const statusEl = el("div", {
+        className: `sag-tree-status-row is-${row.rowKind}`,
+        attrs: { role: "treeitem", "aria-level": String(row.depth) },
+      });
+      return statusEl;
+    }
+
+    const chevronSlot = el("span", { className: "sag-tree-chevron", attrs: { "aria-hidden": "true" } });
+    const iconSlot = el("span", { className: "sag-tree-icon-slot" });
+    const nameEl = el("span", { className: "sag-tree-name" });
+    const hoverActions = el("span", { className: "sag-tree-hover-actions" });
+    const badgeEl = el("span", { className: "sag-tree-git-badge" });
+
+    const item = el(
+      "div",
+      {
+        className: "sag-tree-row",
+        attrs: {
+          role: "treeitem",
+          draggable: "true",
+        },
+      },
+      [chevronSlot, iconSlot, nameEl, hoverActions, badgeEl],
+    );
+
+    item.addEventListener("click", (ev) => {
+      const rowPath = item.getAttribute("data-rel-path") ?? "";
+      if (!rowPath) return;
+      const curRow = this.model.visibleRows().find((r) => r.path === rowPath && r.rowKind === "entry");
+      if (!curRow) return;
+
+      const toggleMod = this.cb.isMac ? ev.metaKey : ev.ctrlKey;
+      if (ev.shiftKey) {
+        this.model.selectRangeTo(rowPath);
+        this.renderNow();
+        return;
+      }
+      if (toggleMod) {
+        this.model.toggleSelect(rowPath);
+        this.renderNow();
+        return;
+      }
+      this.model.selectSingle(rowPath);
+      this.renderNow();
+
+      if (curRow.isExpandable) {
+        void this.toggleDirectory(curRow);
+      } else if (!curRow.outsideWorkspace) {
+        this.cb.onOpenFile(rowPath, false);
+      }
+    });
+
+    item.addEventListener("dblclick", (ev) => {
+      ev.stopPropagation();
+      const rowPath = item.getAttribute("data-rel-path") ?? "";
+      const curRow = this.model.visibleRows().find((r) => r.path === rowPath && r.rowKind === "entry");
+      if (!curRow || curRow.isExpandable || curRow.outsideWorkspace) return;
+      this.cb.onOpenFile(rowPath, true);
+    });
+
+    item.addEventListener("contextmenu", (ev) => {
+      ev.preventDefault();
+      ev.stopPropagation();
+      const rowPath = item.getAttribute("data-rel-path") ?? "";
+      if (!rowPath) return;
+      if (!this.model.isSelected(rowPath)) {
+        this.model.selectSingle(rowPath);
+        this.renderNow();
+      }
+      this.cb.onContextMenu?.(ev, rowPath, this.model.getNormalizedSelectedRoots());
+    });
+
+    this.wireRowDragAndDrop(item);
+    return item;
+  }
+
+  private patchRowElement(node: HTMLElement, row: VisibleTreeRow): void {
+    node.style.paddingLeft = `${(row.depth - 1) * 12 + 6}px`;
+    node.setAttribute("aria-level", String(row.depth));
+    node.setAttribute("aria-posinset", String(row.posInSet));
+    node.setAttribute("aria-setsize", String(row.setSize));
+
+    if (row.rowKind !== "entry") {
+      clearNode(node);
+      node.appendChild(el("span", { text: row.name }));
+      if (row.rowKind === "error") {
+        const retry = el("button", {
+          className: "sag-tree-retry-btn",
+          text: "Retry",
+          attrs: { type: "button" },
+        });
+        retry.addEventListener("click", () => {
+          void this.loadDirectory(row.path, false);
+        });
+        node.appendChild(retry);
+      }
+      return;
+    }
+
+    node.setAttribute("data-rel-path", row.path);
+    const dropDir = row.isExpandable ? row.path : row.parentPath;
+    node.setAttribute("data-file-drop-target", "");
+    node.setAttribute("data-fs-path", dropDir);
+
+    const selected = this.model.isSelected(row.path);
+    const focused = this.model.getFocusedPath() === row.path;
+    node.setAttribute("aria-selected", selected ? "true" : "false");
+    if (row.isExpandable) {
+      node.setAttribute("aria-expanded", row.expanded ? "true" : "false");
+    } else {
+      node.removeAttribute("aria-expanded");
+    }
+
+    node.className = [
+      "sag-tree-row",
+      selected ? "is-selected" : "",
+      focused ? "is-focused" : "",
+      row.ignored ? "is-ignored" : "",
+      row.outsideWorkspace ? "is-outside" : "",
+      row.gitBadge ? `git-${row.gitBadge.toLowerCase()}` : "",
+    ]
+      .filter(Boolean)
+      .join(" ");
+
+    node.title = row.outsideWorkspace
+      ? `${row.path} — Points outside the workspace`
+      : row.path;
+
+    const chevronSlot = node.children.item(0);
+    const iconSlot = node.children.item(1);
+    const nameEl = node.children.item(2);
+    const hoverActions = node.children.item(3);
+    const badgeEl = node.children.item(4);
+
+    if (chevronSlot instanceof HTMLElement) {
+      clearNode(chevronSlot);
+      if (row.isExpandable) {
+        chevronSlot.appendChild(renderPanelIcon(row.expanded ? "chevron-down" : "chevron-right", 11));
+      }
+    }
+    if (iconSlot instanceof HTMLElement) {
+      clearNode(iconSlot);
+      iconSlot.appendChild(renderEntryIcon(row.name, row.entryKind, row.expanded, row.symlinkTarget));
+    }
+    if (nameEl instanceof HTMLElement) {
+      nameEl.textContent = row.name;
+    }
+    if (hoverActions instanceof HTMLElement) {
+      clearNode(hoverActions);
+      if (row.isExpandable) {
+        const nf = this.makeHeaderBtn("new-file", `New File in ${row.name}`, (ev) => {
+          ev.stopPropagation();
+          this.cb.onRequestNewItem?.(row.path, "file");
+        }, 12);
+        const nd = this.makeHeaderBtn("new-folder", `New Folder in ${row.name}`, (ev) => {
+          ev.stopPropagation();
+          this.cb.onRequestNewItem?.(row.path, "dir");
+        }, 12);
+        hoverActions.append(nf, nd);
+      }
+    }
+    if (badgeEl instanceof HTMLElement) {
+      badgeEl.textContent = row.gitBadge ?? "";
+    }
+  }
+
+  private wireRowDragAndDrop(item: HTMLElement): void {
+    item.addEventListener("dragstart", (ev) => {
+      const rowPath = item.getAttribute("data-rel-path") ?? "";
+      if (!rowPath || !ev.dataTransfer) return;
+      if (!this.model.isSelected(rowPath)) {
+        this.model.selectSingle(rowPath);
+        this.renderNow();
+      }
+      const roots = this.model.getNormalizedSelectedRoots();
+      // Never set text/uri-list so OS file-drop hooks ignore internal tree drags.
+      ev.dataTransfer.setData(INTERNAL_TREE_DND_MIME, JSON.stringify(roots));
+      ev.dataTransfer.effectAllowed = "copyMove";
+    });
+
+    item.addEventListener("dragover", (ev) => {
+      if (!ev.dataTransfer?.types.includes(INTERNAL_TREE_DND_MIME)) return;
+      ev.preventDefault();
+      ev.stopPropagation();
+      const copy = this.cb.isMac ? ev.altKey : ev.ctrlKey;
+      ev.dataTransfer.dropEffect = copy ? "copy" : "move";
+      item.classList.add("is-drop-target");
+
+      const rowPath = item.getAttribute("data-rel-path") ?? "";
+      const row = this.model.visibleRows().find((r) => r.path === rowPath && r.rowKind === "entry");
+      if (row?.isExpandable && !row.expanded && this.dragHoverDir !== row.path) {
+        this.clearDragHoverTimer();
+        this.dragHoverDir = row.path;
+        this.dragHoverTimer = setTimeout(() => {
+          void this.toggleDirectory(row);
+        }, DRAG_HOVER_EXPAND_MS);
+      }
+    });
+
+    item.addEventListener("dragleave", () => {
+      item.classList.remove("is-drop-target");
+      this.clearDragHoverTimer();
+    });
+
+    item.addEventListener("drop", (ev) => {
+      item.classList.remove("is-drop-target");
+      this.clearDragHoverTimer();
+      const raw = ev.dataTransfer?.getData(INTERNAL_TREE_DND_MIME);
+      if (!raw) return;
+      ev.preventDefault();
+      ev.stopPropagation();
+      try {
+        const parsed: unknown = JSON.parse(raw);
+        if (!Array.isArray(parsed)) return;
+        const sources = parsed.filter((x): x is string => typeof x === "string" && x.length > 0);
+        const destDir = item.getAttribute("data-fs-path") ?? "";
+        const copy = this.cb.isMac ? ev.altKey : ev.ctrlKey;
+        this.cb.onInternalDrop?.(sources, destDir, copy);
+      } catch {
+        // Ignore malformed drag payload.
+      }
+    });
+  }
+
+  private wireRootDropZone(zone: HTMLElement): void {
+    zone.addEventListener("dragover", (ev) => {
+      if (!ev.dataTransfer?.types.includes(INTERNAL_TREE_DND_MIME)) return;
+      ev.preventDefault();
+      const copy = this.cb.isMac ? ev.altKey : ev.ctrlKey;
+      ev.dataTransfer.dropEffect = copy ? "copy" : "move";
+      zone.classList.add("is-drop-target");
+    });
+    zone.addEventListener("dragleave", () => {
+      zone.classList.remove("is-drop-target");
+    });
+    zone.addEventListener("drop", (ev) => {
+      zone.classList.remove("is-drop-target");
+      const raw = ev.dataTransfer?.getData(INTERNAL_TREE_DND_MIME);
+      if (!raw) return;
+      ev.preventDefault();
+      try {
+        const parsed: unknown = JSON.parse(raw);
+        if (!Array.isArray(parsed)) return;
+        const sources = parsed.filter((x): x is string => typeof x === "string" && x.length > 0);
+        const copy = this.cb.isMac ? ev.altKey : ev.ctrlKey;
+        this.cb.onInternalDrop?.(sources, "", copy);
+      } catch {
+        // Ignore malformed payload.
+      }
+    });
+  }
+
+  private clearDragHoverTimer(): void {
+    if (this.dragHoverTimer !== null) {
+      clearTimeout(this.dragHoverTimer);
+      this.dragHoverTimer = null;
+    }
+    this.dragHoverDir = null;
+  }
+
+  private wireKeyboard(): void {
+    this.scrollEl.addEventListener("keydown", (ev) => {
+      if (this.inlineEditor) return;
+      const rows = this.model.visibleRows().filter((r) => r.rowKind === "entry");
+      if (rows.length === 0) return;
+
+      const focused = this.model.getFocusedPath();
+      const curIdx = focused ? rows.findIndex((r) => r.path === focused) : -1;
+      const curRow = curIdx >= 0 ? rows[curIdx] : rows[0];
+
+      if (ev.key === "ArrowDown") {
+        ev.preventDefault();
+        const next = rows[Math.min(rows.length - 1, curIdx + 1)] ?? rows[0];
+        if (next) {
+          if (ev.shiftKey) this.model.selectRangeTo(next.path);
+          else this.model.selectSingle(next.path);
+          this.renderNow();
+          this.scrollPathIntoView(next.path);
+        }
+        return;
+      }
+
+      if (ev.key === "ArrowUp") {
+        ev.preventDefault();
+        const prev = rows[Math.max(0, curIdx <= 0 ? 0 : curIdx - 1)];
+        if (prev) {
+          if (ev.shiftKey) this.model.selectRangeTo(prev.path);
+          else this.model.selectSingle(prev.path);
+          this.renderNow();
+          this.scrollPathIntoView(prev.path);
+        }
+        return;
+      }
+
+      if (ev.key === "Home") {
+        ev.preventDefault();
+        const first = rows[0];
+        if (first) {
+          this.model.selectSingle(first.path);
+          this.renderNow();
+          this.scrollPathIntoView(first.path);
+        }
+        return;
+      }
+
+      if (ev.key === "End") {
+        ev.preventDefault();
+        const last = rows[rows.length - 1];
+        if (last) {
+          this.model.selectSingle(last.path);
+          this.renderNow();
+          this.scrollPathIntoView(last.path);
+        }
+        return;
+      }
+
+      if (ev.key === "ArrowRight" && curRow) {
+        ev.preventDefault();
+        if (curRow.isExpandable) {
+          if (!curRow.expanded) {
+            void this.toggleDirectory(curRow);
+          } else {
+            const next = rows[curIdx + 1];
+            if (next && next.parentPath === curRow.path) {
+              this.model.selectSingle(next.path);
+              this.renderNow();
+              this.scrollPathIntoView(next.path);
+            }
+          }
+        }
+        return;
+      }
+
+      if (ev.key === "ArrowLeft" && curRow) {
+        ev.preventDefault();
+        if (curRow.isExpandable && curRow.expanded) {
+          void this.toggleDirectory(curRow);
+        } else if (curRow.parentPath) {
+          this.model.selectSingle(curRow.parentPath);
+          this.renderNow();
+          this.scrollPathIntoView(curRow.parentPath);
+        }
+        return;
+      }
+
+      if ((ev.key === "Enter" || ev.key === " ") && curRow && !ev.metaKey && !ev.ctrlKey) {
+        ev.preventDefault();
+        if (curRow.isExpandable) {
+          void this.toggleDirectory(curRow);
+        } else if (!curRow.outsideWorkspace) {
+          this.cb.onOpenFile(curRow.path, ev.key === "Enter");
+        }
+        return;
+      }
+
+      if (ev.key === "F2" && curRow) {
+        ev.preventDefault();
+        this.cb.onRequestRename?.(curRow.path);
+        return;
+      }
+
+      const deletePressed =
+        (this.cb.isMac && ev.metaKey && ev.key === "Backspace") ||
+        (!this.cb.isMac && ev.key === "Delete");
+      if (deletePressed) {
+        const roots = this.model.getNormalizedSelectedRoots();
+        if (roots.length > 0) {
+          ev.preventDefault();
+          this.cb.onRequestDelete?.(roots);
+        }
+        return;
+      }
+
+      // Printable type-ahead search.
+      if (ev.key.length === 1 && !ev.metaKey && !ev.ctrlKey && !ev.altKey) {
+        this.typeaheadBuf += ev.key;
+        if (this.typeaheadTimer !== null) clearTimeout(this.typeaheadTimer);
+        this.typeaheadTimer = setTimeout(() => {
+          this.typeaheadBuf = "";
+          this.typeaheadTimer = null;
+        }, TYPEAHEAD_RESET_MS);
+
+        const match = this.model.findTypeaheadMatch(
+          this.typeaheadBuf,
+          this.typeaheadBuf.length === 1 ? curIdx + 1 : Math.max(0, curIdx),
+        );
+        if (match) {
+          this.model.selectSingle(match.path);
+          this.renderNow();
+          this.scrollPathIntoView(match.path);
+        }
+      }
+    });
+  }
+
+  private scrollPathIntoView(relPath: string): void {
+    const allRows = this.model.visibleRows();
+    const idx = allRows.findIndex((r) => r.path === relPath && r.rowKind === "entry");
+    if (idx < 0) return;
+    const rowTop = idx * TREE_ROW_HEIGHT_PX;
+    const rowBottom = rowTop + TREE_ROW_HEIGHT_PX;
+    const viewH = this.scrollEl.clientHeight || 400;
+    if (rowTop < this.scrollEl.scrollTop) {
+      this.scrollEl.scrollTop = rowTop;
+    } else if (rowBottom > this.scrollEl.scrollTop + viewH) {
+      this.scrollEl.scrollTop = rowBottom - viewH;
+    }
+    this.renderNow();
+  }
+
+  private makeHeaderBtn(
+    icon: "refresh" | "new-file" | "new-folder" | "collapse-all",
+    label: string,
+    onClick: (ev: MouseEvent) => void,
+    size = 13,
+  ): HTMLButtonElement {
+    const b = el(
+      "button",
+      {
+        className: "sag-tree-action-btn",
+        title: label,
+        attrs: { type: "button", "aria-label": label },
+      },
+      [renderPanelIcon(icon, size)],
+    );
+    b.addEventListener("click", onClick);
+    return b;
+  }
+}

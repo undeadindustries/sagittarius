@@ -1,11 +1,12 @@
 import * as esbuild from "esbuild";
-import { copyFileSync, mkdirSync } from "node:fs";
+import { copyFileSync, mkdirSync, rmSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const root = dirname(fileURLToPath(import.meta.url));
 const dist = resolve(root, "dist");
 
+rmSync(dist, { recursive: true, force: true });
 mkdirSync(dist, { recursive: true });
 copyFileSync(resolve(root, "src/index.html"), resolve(dist, "index.html"));
 copyFileSync(resolve(root, "src/styles.css"), resolve(dist, "styles.css"));
@@ -15,12 +16,14 @@ copyFileSync(
 );
 
 await esbuild.build({
-  entryPoints: [resolve(root, "src/main.ts")],
+  entryPoints: { app: resolve(root, "src/main.ts") },
   bundle: true,
-  outfile: resolve(dist, "app.js"),
+  outdir: dist,
+  splitting: true,
+  chunkNames: "chunks/[name]-[hash]",
   format: "esm",
   target: ["es2022"],
   sourcemap: false,
-  minify: false,
+  minify: process.env.SAGITTARIUS_DEV !== "1",
   logLevel: "info",
 });

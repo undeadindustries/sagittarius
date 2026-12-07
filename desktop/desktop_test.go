@@ -101,6 +101,8 @@ func TestStrictCSPMiddlewareHeaders(t *testing.T) {
 	csp := rec.Header().Get("Content-Security-Policy")
 	for _, want := range []string{
 		"default-src 'self'",
+		"script-src 'self';",
+		"style-src 'self' 'nonce-",
 		"frame-src 'none'",
 		"child-src 'none'",
 		"object-src 'none'",
@@ -109,8 +111,27 @@ func TestStrictCSPMiddlewareHeaders(t *testing.T) {
 			t.Fatalf("CSP header %q missing %q", csp, want)
 		}
 	}
+	if strings.Contains(csp, "unsafe-inline") {
+		t.Fatalf("CSP header %q must never permit unsafe-inline", csp)
+	}
 	if rec.Header().Get("X-Frame-Options") != "DENY" {
 		t.Fatalf("X-Frame-Options = %q, want DENY", rec.Header().Get("X-Frame-Options"))
+	}
+
+	opts, err := assetOptions()
+	if err != nil {
+		t.Fatalf("assetOptions: %v", err)
+	}
+	wrapped := opts.Middleware(opts.Handler)
+	idxRec := httptest.NewRecorder()
+	wrapped.ServeHTTP(idxRec, httptest.NewRequest(http.MethodGet, "/", nil))
+	body := idxRec.Body.String()
+	nonce, _ := activeCSP()
+	if nonce == "" || !strings.Contains(body, `name="sag-csp-nonce" content="`+nonce+`"`) {
+		t.Fatalf("rendered index.html missing sag-csp-nonce %q:\n%s", nonce, body)
+	}
+	if strings.Contains(body, "__SAG_") {
+		t.Fatalf("unexpanded placeholder in rendered index.html:\n%s", body)
 	}
 }
 
