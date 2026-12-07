@@ -77,16 +77,22 @@ export class WorkspaceFSClient {
     return this.workspaceEpoch;
   }
 
-  public async list(dirRel = "", offset = 0, limit = 5000): Promise<{ epoch: number; res: FSListResult } | null> {
-    if (!this.ref) return null;
+  public async list(
+    dirRel = "",
+    offset = 0,
+    limit = 5000,
+    overrideRef?: FSRef,
+  ): Promise<{ epoch: number; res: FSListResult } | null> {
+    const ref = overrideRef ?? this.ref;
+    if (!ref) return null;
     const reqEpoch = this.workspaceEpoch;
     const res = await rpc.fsList({
-      ref: this.ref,
+      ref,
       ...(dirRel ? { path: dirRel } : {}),
       ...(offset > 0 ? { offset } : {}),
       limit,
     });
-    if (reqEpoch !== this.workspaceEpoch) return null;
+    if (!overrideRef && reqEpoch !== this.workspaceEpoch) return null;
     return { epoch: reqEpoch, res };
   }
 
@@ -132,9 +138,14 @@ export class WorkspaceFSClient {
     return res;
   }
 
-  public async create(relPath: string, kind: "file" | "dir"): Promise<FSCreateResult | null> {
-    if (!this.ref) return null;
-    return rpc.fsCreate({ ref: this.ref, path: relPath, kind });
+  public async create(
+    relPath: string,
+    kind: "file" | "dir",
+    overrideRef?: FSRef,
+  ): Promise<FSCreateResult | null> {
+    const ref = overrideRef ?? this.ref;
+    if (!ref) return null;
+    return rpc.fsCreate({ ref, path: relPath, kind });
   }
 
   public async write(params: {
@@ -144,10 +155,12 @@ export class WorkspaceFSClient {
     bom?: boolean | undefined;
     ifHash?: string | undefined;
     createOnly?: boolean | undefined;
+    ref?: FSRef | undefined;
   }): Promise<FSWriteResult | null> {
-    if (!this.ref) return null;
+    const ref = params.ref ?? this.ref;
+    if (!ref) return null;
     return rpc.fsWrite({
-      ref: this.ref,
+      ref,
       path: params.path,
       text: params.text,
       ...(params.eol ? { eol: params.eol } : {}),
@@ -157,50 +170,72 @@ export class WorkspaceFSClient {
     });
   }
 
-  public async rename(from: string, to: string, overwrite = false): Promise<FSRenameResult | null> {
-    if (!this.ref) return null;
+  public async rename(
+    from: string,
+    to: string,
+    overwrite = false,
+    overrideRef?: FSRef,
+  ): Promise<FSRenameResult | null> {
+    const ref = overrideRef ?? this.ref;
+    if (!ref) return null;
     return rpc.fsRename({
-      ref: this.ref,
+      ref,
       from,
       to,
       ...(overwrite ? { overwrite: true } : {}),
     });
   }
 
-  public async copy(from: string, to: string): Promise<FSCopyResult | null> {
-    if (!this.ref) return null;
-    return rpc.fsCopy({ ref: this.ref, from, to });
+  public async copy(from: string, to: string, overrideRef?: FSRef): Promise<FSCopyResult | null> {
+    const ref = overrideRef ?? this.ref;
+    if (!ref) return null;
+    return rpc.fsCopy({ ref, from, to });
   }
 
-  public async trash(paths: string[], permanent = false): Promise<FSTrashResult | null> {
-    if (!this.ref) return null;
+  public async trash(
+    paths: string[],
+    permanent = false,
+    overrideRef?: FSRef,
+  ): Promise<FSTrashResult | null> {
+    const ref = overrideRef ?? this.ref;
+    if (!ref) return null;
     return rpc.fsTrash({
-      ref: this.ref,
+      ref,
       paths,
       ...(permanent ? { permanent: true } : {}),
     });
   }
 
-  public async restore(trashIds: string[], overwrite = false): Promise<FSRestoreResult | null> {
-    if (!this.ref) return null;
+  public async restore(
+    trashIds: string[],
+    overwrite = false,
+    overrideRef?: FSRef,
+  ): Promise<FSRestoreResult | null> {
+    const ref = overrideRef ?? this.ref;
+    if (!ref) return null;
     return rpc.fsRestore({
-      ref: this.ref,
+      ref,
       trashIds,
       ...(overwrite ? { overwrite: true } : {}),
     });
   }
 
-  public async trashList(): Promise<FSTrashListResult | null> {
-    if (!this.ref) return null;
+  public async trashList(overrideRef?: FSRef): Promise<FSTrashListResult | null> {
+    const ref = overrideRef ?? this.ref;
+    if (!ref) return null;
     const reqEpoch = this.workspaceEpoch;
-    const res = await rpc.fsTrashList({ ref: this.ref });
-    if (reqEpoch !== this.workspaceEpoch) return null;
+    const res = await rpc.fsTrashList({ ref });
+    if (!overrideRef && reqEpoch !== this.workspaceEpoch) return null;
     return res;
   }
 
-  public async trashPurge(trashIds: string[]): Promise<FSTrashPurgeResult | null> {
-    if (!this.ref) return null;
-    return rpc.fsTrashPurge({ ref: this.ref, trashIds });
+  public async trashPurge(
+    trashIds: string[],
+    overrideRef?: FSRef,
+  ): Promise<FSTrashPurgeResult | null> {
+    const ref = overrideRef ?? this.ref;
+    if (!ref) return null;
+    return rpc.fsTrashPurge({ ref, trashIds });
   }
 
   public async pollNow(explicitPaths?: readonly string[]): Promise<void> {

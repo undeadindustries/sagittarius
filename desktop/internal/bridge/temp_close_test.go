@@ -71,7 +71,8 @@ func TestServiceCloseClosesTrackedTemporarySessions(t *testing.T) {
 	t.Cleanup(func() { _ = cli.Close() })
 
 	svc := bridge.New(bridge.LaunchFlags{}, "test")
-	svc.AttachHost(&mockHost{})
+	shell := bridge.BindShell(svc)
+	shell.AttachHost(&mockHost{})
 	svc.AttachClientForTest(cli, protocol.InitializeResult{ProtocolVersion: 2})
 
 	if _, err := svc.SessionNew(ctx, protocol.SessionNewParams{Root: "/repo", Temporary: true}); err != nil {
@@ -95,7 +96,7 @@ func TestServiceCloseClosesTrackedTemporarySessions(t *testing.T) {
 	// Allow notification delivery before Close.
 	time.Sleep(50 * time.Millisecond)
 
-	if err := svc.Close(); err != nil {
+	if err := shell.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
 

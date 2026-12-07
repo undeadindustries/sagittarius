@@ -18,15 +18,20 @@ import {
   rightPanelGridColumns,
   shouldShowContentColumn,
 } from "../src/panel_layout.ts";
-import { shortcutAction } from "../src/shortcuts.ts";
+import { ShortcutDeduper, shortcutAction } from "../src/shortcuts.ts";
 
-test("panelDisplayMode covers rail, open, max, and drawer (<1100px)", () => {
+test("panelDisplayMode covers rail, open, max, and drawer (<1100px or insufficient docked budget)", () => {
   assert.equal(panelDisplayMode(true, false, 1440), "rail");
   assert.equal(panelDisplayMode(true, true, 1440), "rail");
   assert.equal(panelDisplayMode(false, false, 1440), "open");
   assert.equal(panelDisplayMode(false, true, 1440), "max");
   assert.equal(panelDisplayMode(false, false, DRAWER_BREAKPOINT_PX - 1), "drawer");
   assert.equal(panelDisplayMode(false, true, DRAWER_BREAKPOINT_PX - 1), "max");
+  // Editor tier requires sidebar (296) + transcript (480) + splitter (6) + editor min (420) = 1202px;
+  // between 1100px and 1201px it must switch to drawer rather than overflowing .sag-shell!
+  assert.equal(panelDisplayMode(false, false, 1140, MIN_EDITOR_PANE_PX, 296), "drawer");
+  assert.equal(panelDisplayMode(false, false, 1202, MIN_EDITOR_PANE_PX, 296), "open");
+  assert.equal(panelDisplayMode(false, false, 1140, MIN_COMPACT_PANE_PX, 241), "open");
 });
 
 test("rightPanelGridColumns allocates 44px rail when collapsed and preserves transcript min when open", () => {
@@ -98,4 +103,10 @@ test("right-panel shortcuts map toggle-right-panel, focus-files, quick-open, sav
     ),
     "file-save",
   );
+
+  const deduper = new ShortcutDeduper();
+  assert.equal(deduper.canRunWithoutRecording("edit-undo", 1000), true);
+  assert.equal(deduper.shouldRun("edit-undo", 1000), true);
+  assert.equal(deduper.canRunWithoutRecording("edit-undo", 1050), false);
+  assert.equal(deduper.canRunWithoutRecording("edit-undo", 1200), true);
 });

@@ -262,27 +262,58 @@ func New(launch LaunchFlags, version string) *Service {
 	}
 }
 
+// ShellHooks exposes native OS lifecycle and file-drop callbacks to the Wails
+// host shell (`desktop/main.go`) without exporting those methods on the
+// WebView-bound *Service struct (AD-255).
+type ShellHooks struct {
+	svc *Service
+}
+
+// BindShell returns the native shell controller for svc. It is a package-level
+// function rather than an exported *Service method so Wails reflection never
+// exposes shell-only capabilities to WebView scripts.
+func BindShell(svc *Service) *ShellHooks {
+	return &ShellHooks{svc: svc}
+}
+
 // AttachHost wires the native OS Host implementation before Run().
-func (s *Service) AttachHost(h Host) {
+func (h *ShellHooks) AttachHost(host Host) {
+	h.svc.attachHost(host)
+}
+
+// Close closes tracked temporary sessions within a bounded 3-second budget and
+// shuts down the underlying daemon connection on app exit.
+func (h *ShellHooks) Close() error {
+	return h.svc.closeService()
+}
+
+// HandleSecondInstance updates socket/launch state and notifies the frontend to
+// open or focus the handed-off session.
+func (h *ShellHooks) HandleSecondInstance(flags LaunchFlags) {
+	h.svc.handleSecondInstance(flags)
+}
+
+// CheckCanCloseOrEmitPrompt returns true when no dirty editor buffers exist (or
+// AllowForceQuit was called). Otherwise it focuses the window, emits
+// EventConfirmUnsavedQuit to the frontend, and returns false to cancel closing.
+func (h *ShellHooks) CheckCanCloseOrEmitPrompt() bool {
+	return h.svc.checkCanCloseOrEmitPrompt()
+}
+
+// HandleFilesDropped inspects native OS dropped file paths, mints a short-lived
+// random drop token, and emits EventFilesDropped to the frontend without
+// exposing local filesystem paths to WebView scripts.
+func (h *ShellHooks) HandleFilesDropped(rawPaths []string, targetRel string) string {
+	return h.svc.handleFilesDropped(rawPaths, targetRel)
+}
+
+func (s *Service) attachHost(h Host) {
 	s.mu.Lock()
 	s.host = h
 	s.mu.Unlock()
 }
 
-// AttachClientForTest injects a pre-connected Protocol v2 client for unit tests.
-func (s *Service) AttachClientForTest(cli *client.Client, initRes protocol.InitializeResult) {
-	s.mu.Lock()
-	stale, staleUnsub := s.detachClientLocked()
-	cp := initRes
-	s.installClientLocked(cli, &cp)
-	s.mu.Unlock()
-	closeDetachedClient(stale, staleUnsub)
-}
-
-// Close closes tracked temporary sessions within a bounded 3-second budget,
-// then closes the underlying daemon client connection cleanly on app exit.
-// The Service is unusable afterwards; in-flight dials are discarded.
-func (s *Service) Close() error {
+func (s *Service) closeService() error {
 	s.mu.Lock()
 	s.closed = true
 	s.gen++
@@ -318,9 +349,7 @@ func (s *Service) Close() error {
 	return nil
 }
 
-// HandleSecondInstance updates socket/launch state and notifies the frontend to
-// open or focus the handed-off session.
-func (s *Service) HandleSecondInstance(flags LaunchFlags) {
+func (s *Service) handleSecondInstance(flags LaunchFlags) {
 	s.mu.Lock()
 	var (
 		stale      *client.Client

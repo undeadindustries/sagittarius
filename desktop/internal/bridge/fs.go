@@ -183,10 +183,7 @@ func (s *Service) AllowForceQuit() {
 	s.forceQuit.Store(true)
 }
 
-// CheckCanCloseOrEmitPrompt returns true when no dirty editor buffers exist (or
-// AllowForceQuit was called). Otherwise it focuses the window, emits
-// EventConfirmUnsavedQuit to the frontend, and returns false to cancel closing.
-func (s *Service) CheckCanCloseOrEmitPrompt() bool {
+func (s *Service) checkCanCloseOrEmitPrompt() bool {
 	if s.forceQuit.Load() || s.unsavedEditors.Load() <= 0 {
 		return true
 	}

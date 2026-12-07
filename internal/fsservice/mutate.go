@@ -9,7 +9,6 @@ import (
 	"os"
 	"path"
 	"path/filepath"
-	"runtime"
 	"strings"
 
 	"github.com/undeadindustries/sagittarius/internal/tools"
@@ -54,18 +53,25 @@ func (b *LocalBackend) Create(ctx context.Context, in protocol.FSCreateParams) (
 	if kind != "file" && kind != "dir" {
 		return nil, rpcErr(jsonrpc.ErrInvalidParams, "kind must be \"file\" or \"dir\"")
 	}
-	rel, err := cleanMutableRel(in.Path, runtime.GOOS == "windows", b.absRoot)
+	rel, targetRel, err := b.resolveMutableRel(in.Path, true)
 	if err != nil {
 		return nil, err
 	}
-	osRel := toOSRel(rel)
-	if _, lErr := b.osRoot.Lstat(osRel); lErr == nil {
+	if _, lErr := b.osRoot.Lstat(toOSRel(rel)); lErr == nil {
 		return nil, rpcErrWithKind(protocol.ErrCodeFSConflict, "exist", fmt.Sprintf("create %s: already exists", rel))
 	} else if !errors.Is(lErr, fs.ErrNotExist) {
 		return nil, mapFSError("create", rel, lErr)
 	}
+	osRel := toOSRel(targetRel)
+	if targetRel != rel {
+		if _, lErr := b.osRoot.Lstat(osRel); lErr == nil {
+			return nil, rpcErrWithKind(protocol.ErrCodeFSConflict, "exist", fmt.Sprintf("create %s: already exists", rel))
+		} else if !errors.Is(lErr, fs.ErrNotExist) {
+			return nil, mapFSError("create", rel, lErr)
+		}
+	}
 
-	if parent := path.Dir(rel); parent != "." && parent != "" {
+	if parent := path.Dir(targetRel); parent != "." && parent != "" {
 		if mErr := b.osRoot.MkdirAll(toOSRel(parent), 0o755); mErr != nil {
 			return nil, mapFSError("create", rel, mErr)
 		}
@@ -97,20 +103,23 @@ func (b *LocalBackend) Rename(ctx context.Context, in protocol.FSRenameParams) (
 	if err := ctx.Err(); err != nil {
 		return nil, mapFSError("rename", in.From, err)
 	}
-	fromRel, err := cleanMutableRel(in.From, runtime.GOOS == "windows", b.absRoot)
+	fromRel, resolvedFrom, err := b.resolveMutableRel(in.From, false)
 	if err != nil {
 		return nil, err
 	}
-	toRel, err := cleanMutableRel(in.To, runtime.GOOS == "windows", b.absRoot)
+	toRel, resolvedTo, err := b.resolveMutableRel(in.To, false)
 	if err != nil {
 		return nil, err
 	}
 	if err := checkSourceAndDestDisjoint("rename", fromRel, toRel); err != nil {
 		return nil, err
 	}
+	if err := checkSourceAndDestDisjoint("rename", resolvedFrom, resolvedTo); err != nil {
+		return nil, err
+	}
 
-	fromOS := toOSRel(fromRel)
-	toOS := toOSRel(toRel)
+	fromOS := toOSRel(resolvedFrom)
+	toOS := toOSRel(resolvedTo)
 	fiFrom, err := b.osRoot.Lstat(fromOS)
 	if err != nil {
 		return nil, mapFSError("rename", fromRel, err)
@@ -119,7 +128,7 @@ func (b *LocalBackend) Rename(ctx context.Context, in protocol.FSRenameParams) (
 	if !in.Overwrite {
 		if fiTo, lErr := b.osRoot.Lstat(toOS); lErr == nil {
 			// Permit case-only renames of the exact same inode on case-insensitive APFS/NTFS.
-			sameCaseFile := strings.EqualFold(fromRel, toRel) && os.SameFile(fiFrom, fiTo)
+			sameCaseFile := strings.EqualFold(resolvedFrom, resolvedTo) && os.SameFile(fiFrom, fiTo)
 			if !sameCaseFile {
 				return nil, rpcErrWithKind(protocol.ErrCodeFSConflict, "exist", fmt.Sprintf("rename %s -> %s: destination already exists", fromRel, toRel))
 			}
@@ -128,7 +137,7 @@ func (b *LocalBackend) Rename(ctx context.Context, in protocol.FSRenameParams) (
 		}
 	}
 
-	if parent := path.Dir(toRel); parent != "." && parent != "" {
+	if parent := path.Dir(resolvedTo); parent != "." && parent != "" {
 		if mErr := b.osRoot.MkdirAll(toOSRel(parent), 0o755); mErr != nil {
 			return nil, mapFSError("rename", toRel, mErr)
 		}
@@ -159,29 +168,32 @@ func (b *LocalBackend) Copy(ctx context.Context, in protocol.FSCopyParams) (*pro
 	if err := ctx.Err(); err != nil {
 		return nil, mapFSError("copy", in.From, err)
 	}
-	fromRel, err := cleanMutableRel(in.From, runtime.GOOS == "windows", b.absRoot)
+	fromRel, resolvedFrom, err := b.resolveMutableRel(in.From, false)
 	if err != nil {
 		return nil, err
 	}
-	toRel, err := cleanMutableRel(in.To, runtime.GOOS == "windows", b.absRoot)
+	toRel, resolvedTo, err := b.resolveMutableRel(in.To, false)
 	if err != nil {
 		return nil, err
 	}
 	if err := checkSourceAndDestDisjoint("copy", fromRel, toRel); err != nil {
 		return nil, err
 	}
-	if _, lErr := b.osRoot.Lstat(toOSRel(toRel)); lErr == nil {
+	if err := checkSourceAndDestDisjoint("copy", resolvedFrom, resolvedTo); err != nil {
+		return nil, err
+	}
+	if _, lErr := b.osRoot.Lstat(toOSRel(resolvedTo)); lErr == nil {
 		return nil, rpcErrWithKind(protocol.ErrCodeFSConflict, "exist", fmt.Sprintf("copy %s -> %s: destination already exists", fromRel, toRel))
 	} else if !errors.Is(lErr, fs.ErrNotExist) {
 		return nil, mapFSError("copy", toRel, lErr)
 	}
 
-	plan, totalBytes, err := b.planLocalCopy(ctx, fromRel, toRel)
+	plan, totalBytes, err := b.planLocalCopy(ctx, resolvedFrom, resolvedTo)
 	if err != nil {
 		return nil, err
 	}
 
-	if parent := path.Dir(toRel); parent != "." && parent != "" {
+	if parent := path.Dir(resolvedTo); parent != "." && parent != "" {
 		if mErr := b.osRoot.MkdirAll(toOSRel(parent), 0o755); mErr != nil {
 			return nil, mapFSError("copy", toRel, mErr)
 		}
@@ -370,7 +382,7 @@ func (b *HostBackend) Create(ctx context.Context, in protocol.FSCreateParams) (*
 	if err != nil {
 		return nil, err
 	}
-	return runWithCtx(ctx, func() (*protocol.FSCreateResult, error) {
+	return runHostOp(ctx, b, func() (*protocol.FSCreateResult, error) {
 		abs, rErr := b.resolveNewTargetAbs(rel)
 		if rErr != nil {
 			return nil, rErr
@@ -418,7 +430,7 @@ func (b *HostBackend) Rename(ctx context.Context, in protocol.FSRenameParams) (*
 		return nil, err
 	}
 
-	return runWithCtx(ctx, func() (*protocol.FSRenameResult, error) {
+	return runHostOp(ctx, b, func() (*protocol.FSRenameResult, error) {
 		fromAbs, fErr := b.resolveExistingLeafAbs(fromRel)
 		if fErr != nil {
 			return nil, fErr
@@ -475,7 +487,7 @@ func (b *HostBackend) Copy(ctx context.Context, in protocol.FSCopyParams) (*prot
 		return nil, err
 	}
 
-	return runWithCtx(ctx, func() (*protocol.FSCopyResult, error) {
+	return runHostOp(ctx, b, func() (*protocol.FSCopyResult, error) {
 		toAbs, tErr := b.resolveNewTargetAbs(toRel)
 		if tErr != nil {
 			return nil, tErr
@@ -520,6 +532,9 @@ func (b *HostBackend) Copy(ctx context.Context, in protocol.FSCopyParams) (*prot
 				srcAbs, sErr := b.ws.ResolvePath(item.srcRel)
 				if sErr != nil {
 					return nil, mapFSError("copy", item.srcRel, sErr)
+				}
+				if pErr := b.checkReadableResolvedAbs(srcAbs); pErr != nil {
+					return nil, pErr
 				}
 				data, rErr := b.host.ReadFile(srcAbs)
 				if rErr != nil {
@@ -644,8 +659,8 @@ func (b *HostBackend) resolveExistingLeafAbs(rel string) (string, error) {
 		}
 	}
 	abs := joinHostPath(b.windows, parentAbs, path.Base(rel))
-	if tools.IsProtectedEditPath(b.ws.Root(), abs, nil) {
-		return "", rpcErr(protocol.ErrCodeFSProtected, fmt.Sprintf("%s is a protected path", rel))
+	if err := b.checkMutableResolvedAbs(rel, abs); err != nil {
+		return "", err
 	}
 	return abs, nil
 }
@@ -681,8 +696,8 @@ func (b *HostBackend) resolveNewTargetAbs(rel string) (string, error) {
 	for ; idx < len(parts); idx++ {
 		cur = joinHostPath(b.windows, cur, parts[idx])
 	}
-	if tools.IsProtectedEditPath(b.ws.Root(), cur, nil) {
-		return "", rpcErr(protocol.ErrCodeFSProtected, fmt.Sprintf("%s is a protected path", rel))
+	if err := b.checkMutableResolvedAbs(rel, cur); err != nil {
+		return "", err
 	}
 	return cur, nil
 }

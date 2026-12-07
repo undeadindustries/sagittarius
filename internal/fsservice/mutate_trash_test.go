@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -334,5 +335,311 @@ func TestTrashSweeperRetentionCapOrphansAndTempFiles(t *testing.T) {
 		if filepath.ToSlash(p) != p || len(p) >= 18 && p[:18] == ".sagittarius/trash" {
 			t.Fatalf("WalkFiles leaked trash path %q", p)
 		}
+	}
+}
+
+func TestIntraWorkspaceSymlinksCannotBypassProtectedPaths(t *testing.T) {
+	t.Parallel()
+
+	factories := []struct {
+		name string
+		open func(t *testing.T, root string) fsservice.Backend
+	}{
+		{
+			name: "local_os_root",
+			open: func(t *testing.T, root string) fsservice.Backend {
+				b, err := fsservice.OpenLocal(root, nil)
+				if err != nil {
+					t.Fatalf("OpenLocal: %v", err)
+				}
+				t.Cleanup(func() { _ = b.Close() })
+				return b
+			},
+		},
+		{
+			name: "remote_toolhost_proxy",
+			open: openProxyHostBackend,
+		},
+	}
+
+	for _, fac := range factories {
+		t.Run(fac.name, func(t *testing.T) {
+			t.Parallel()
+			ctx := context.Background()
+			root := t.TempDir()
+
+			if err := os.MkdirAll(filepath.Join(root, ".git", "hooks"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(root, ".git", "config"), []byte("[core]\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(root, ".git", "hooks", "existing-hook"), []byte("#!/bin/sh\n"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			bucketDir := filepath.Join(root, ".sagittarius", "trash", "t-0123456789abcdef0123456789abcdef")
+			if err := os.MkdirAll(bucketDir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(bucketDir, "manifest.json"), []byte(`{"origPath":"safe.txt"}`), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(root, "src.txt"), []byte("hello"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+
+			if err := os.Symlink(".git/hooks", filepath.Join(root, "hooks_link")); err != nil {
+				t.Skipf("symlinks unsupported: %v", err)
+			}
+			if err := os.Symlink(".git", filepath.Join(root, "git_link")); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(".sagittarius/trash", filepath.Join(root, "trash_link")); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(".sagittarius/trash/t-0123456789abcdef0123456789abcdef/manifest.json", filepath.Join(root, "manifest_link")); err != nil {
+				t.Fatal(err)
+			}
+
+			b := fac.open(t, root)
+
+			_, err := b.Create(ctx, protocol.FSCreateParams{Path: "hooks_link/post-checkout", Kind: "file"})
+			assertRPCErrorCode(t, err, protocol.ErrCodeFSProtected)
+
+			_, err = b.Write(ctx, protocol.FSWriteParams{Path: "hooks_link/post-checkout", Text: "#!/bin/sh\n"})
+			assertRPCErrorCode(t, err, protocol.ErrCodeFSProtected)
+
+			_, err = b.Write(ctx, protocol.FSWriteParams{Path: "git_link/config", Text: "evil"})
+			assertRPCErrorCode(t, err, protocol.ErrCodeFSProtected)
+
+			_, err = b.Write(ctx, protocol.FSWriteParams{Path: "manifest_link", Text: `{"origPath":".git/config"}`})
+			assertRPCErrorCode(t, err, protocol.ErrCodeFSProtected)
+
+			_, err = b.BeginUpload(ctx, protocol.FSWriteBeginParams{Path: "hooks_link/pre-commit", Overwrite: true})
+			assertRPCErrorCode(t, err, protocol.ErrCodeFSProtected)
+
+			_, err = b.Rename(ctx, protocol.FSRenameParams{From: "src.txt", To: "hooks_link/pre-commit"})
+			assertRPCErrorCode(t, err, protocol.ErrCodeFSProtected)
+
+			_, err = b.Copy(ctx, protocol.FSCopyParams{From: "src.txt", To: "hooks_link/pre-commit"})
+			assertRPCErrorCode(t, err, protocol.ErrCodeFSProtected)
+
+			_, err = b.Trash(ctx, protocol.FSTrashParams{Paths: []string{"hooks_link/existing-hook"}})
+			assertRPCErrorCode(t, err, protocol.ErrCodeFSProtected)
+
+			_, err = b.List(ctx, protocol.FSListParams{Path: "trash_link"})
+			assertRPCErrorCode(t, err, protocol.ErrCodeFSProtected)
+
+			_, err = b.Read(ctx, protocol.FSReadParams{Path: "manifest_link"})
+			assertRPCErrorCode(t, err, protocol.ErrCodeFSProtected)
+		})
+	}
+}
+
+func TestToolHostBlocksSymlinkHopsIntoTrashAndHooksDirectly(t *testing.T) {
+	t.Parallel()
+
+	root := t.TempDir()
+	realRoot, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(realRoot, ".git", "hooks"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	bucketDir := filepath.Join(realRoot, ".sagittarius", "trash", "t-0123456789abcdef0123456789abcdef")
+	if err := os.MkdirAll(bucketDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(".git/hooks", filepath.Join(realRoot, "hooks_link")); err != nil {
+		t.Skipf("symlinks unsupported: %v", err)
+	}
+	if err := os.Symlink(".sagittarius/trash/t-0123456789abcdef0123456789abcdef/manifest.json", filepath.Join(realRoot, "trash_manifest_link")); err != nil {
+		t.Fatal(err)
+	}
+
+	srv, err := toolhost.NewServer(toolhost.ServerOptions{
+		Root:        realRoot,
+		BaseEnv:     os.Environ(),
+		HostVersion: "v2.0.0-test",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	clientConn, serverConn := net.Pipe()
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(func() {
+		cancel()
+		_ = clientConn.Close()
+		_ = srv.Close()
+	})
+	go func() {
+		_ = srv.Serve(ctx, serverConn)
+		_ = serverConn.Close()
+	}()
+
+	rh, err := toolhost.Connect(ctx, clientConn, toolhost.RemoteOptions{
+		HostID:        "pipe-host",
+		ClientVersion: "v2.0.0-test",
+		Policy:        protocol.HostPolicy{BoundaryEnforced: true},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = rh.Close() })
+
+	if err := rh.WriteFile(filepath.Join(realRoot, "hooks_link", "post-checkout"), []byte("evil"), 0o755); err == nil {
+		t.Fatal("toolhost allowed WriteFile through hooks_link -> .git/hooks")
+	}
+	if err := rh.WriteFile(filepath.Join(realRoot, "trash_manifest_link"), []byte("evil"), 0o600); err == nil {
+		t.Fatal("toolhost allowed WriteFile through symlink into .sagittarius/trash")
+	}
+}
+
+func TestStatBatchMapsENOTDIRToMissingAndSymlinkMtimeMatchesRead(t *testing.T) {
+	t.Parallel()
+
+	factories := []struct {
+		name string
+		open func(t *testing.T, root string) fsservice.Backend
+	}{
+		{
+			name: "local_os_root",
+			open: func(t *testing.T, root string) fsservice.Backend {
+				b, err := fsservice.OpenLocal(root, nil)
+				if err != nil {
+					t.Fatalf("OpenLocal: %v", err)
+				}
+				t.Cleanup(func() { _ = b.Close() })
+				return b
+			},
+		},
+		{
+			name: "remote_toolhost_proxy",
+			open: openProxyHostBackend,
+		},
+	}
+
+	for _, fac := range factories {
+		t.Run(fac.name, func(t *testing.T) {
+			t.Parallel()
+			ctx := context.Background()
+			root := t.TempDir()
+
+			if err := os.WriteFile(filepath.Join(root, "a"), []byte("regular-file"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			oldTime := time.Date(2025, 1, 2, 3, 4, 5, 0, time.UTC)
+			if err := os.Chtimes(filepath.Join(root, "a"), oldTime, oldTime); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink("a", filepath.Join(root, "a_link")); err != nil {
+				t.Skipf("symlinks unsupported: %v", err)
+			}
+
+			b := fac.open(t, root)
+			batch, err := b.StatBatch(ctx, protocol.FSStatBatchParams{
+				Paths: []string{"a/b/c.go", "a", "a_link"},
+			})
+			if err != nil {
+				t.Fatalf("StatBatch failed on ENOTDIR path: %v", err)
+			}
+			if !slices.Contains(batch.Missing, "a/b/c.go") {
+				t.Fatalf("Missing = %v, want a/b/c.go", batch.Missing)
+			}
+			linkEntry, ok := batch.Entries["a_link"]
+			if !ok {
+				t.Fatalf("Entries missing a_link: %+v", batch.Entries)
+			}
+			rd, err := b.Read(ctx, protocol.FSReadParams{Path: "a_link"})
+			if err != nil {
+				t.Fatalf("Read(a_link): %v", err)
+			}
+			if linkEntry.MtimeNano != rd.MtimeNano {
+				t.Fatalf("symlink StatBatch mtime (%d) != Read mtime (%d)", linkEntry.MtimeNano, rd.MtimeNano)
+			}
+		})
+	}
+}
+
+type blockingStatHost struct {
+	tools.LocalHost
+	gateCh chan struct{}
+	inStat chan struct{}
+}
+
+func (h *blockingStatHost) Stat(name string) (os.FileInfo, error) {
+	if filepath.Base(name) == "slow.txt" {
+		select {
+		case h.inStat <- struct{}{}:
+		default:
+		}
+		<-h.gateCh
+	}
+	return h.LocalHost.Stat(name)
+}
+
+func TestHostBackendTrashDirectoryBytesAndRefcountedClose(t *testing.T) {
+	t.Parallel()
+
+	root := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(root, "pkg", "sub"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "pkg", "sub", "data.bin"), make([]byte, 512), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "slow.txt"), []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	bProxy := openProxyHostBackend(t, root)
+	tr, err := bProxy.Trash(context.Background(), protocol.FSTrashParams{Paths: []string{"pkg"}})
+	if err != nil {
+		t.Fatalf("HostBackend.Trash(pkg): %v", err)
+	}
+	if len(tr.Items) != 1 || tr.Items[0].Bytes != 512 {
+		t.Fatalf("trashed directory Bytes = %+v, want 512", tr.Items)
+	}
+
+	var released atomic.Int32
+	bh := &blockingStatHost{
+		gateCh: make(chan struct{}),
+		inStat: make(chan struct{}, 1),
+	}
+	hb, err := fsservice.OpenHost(context.Background(), root, bh, func() {
+		released.Add(1)
+	})
+	if err != nil {
+		t.Fatalf("OpenHost: %v", err)
+	}
+
+	opCtx, cancelOp := context.WithCancel(context.Background())
+	doneOp := make(chan error, 1)
+	go func() {
+		_, sErr := hb.Read(opCtx, protocol.FSReadParams{Path: "slow.txt"})
+		doneOp <- sErr
+	}()
+
+	<-bh.inStat
+	cancelOp()
+	if opErr := <-doneOp; opErr == nil {
+		t.Fatal("expected cancelled Read to return an error")
+	}
+
+	if err := hb.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if got := released.Load(); got != 0 {
+		t.Fatalf("release called while worker goroutine still blocked: got %d, want 0", got)
+	}
+
+	close(bh.gateCh)
+	deadline := time.Now().Add(2 * time.Second)
+	for released.Load() == 0 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if got := released.Load(); got != 1 {
+		t.Fatalf("release count after worker exit = %d, want 1", got)
 	}
 }

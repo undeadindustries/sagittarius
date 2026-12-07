@@ -200,10 +200,15 @@ export const SHORTCUT_DEDUPE_MS = 150;
 export class ShortcutDeduper {
   private readonly lastRun = new Map<string, number>();
 
+  /** Returns true when the action has not run within SHORTCUT_DEDUPE_MS without mutating state. */
+  canRunWithoutRecording(action: string, nowMs: number): boolean {
+    const prev = this.lastRun.get(action);
+    return prev === undefined || nowMs - prev >= SHORTCUT_DEDUPE_MS;
+  }
+
   /** Returns true when the action should run now and records the time. */
   shouldRun(action: string, nowMs: number): boolean {
-    const prev = this.lastRun.get(action);
-    if (prev !== undefined && nowMs - prev < SHORTCUT_DEDUPE_MS) return false;
+    if (!this.canRunWithoutRecording(action, nowMs)) return false;
     this.lastRun.set(action, nowMs);
     return true;
   }

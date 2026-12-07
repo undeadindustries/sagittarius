@@ -140,7 +140,7 @@ func TestEnsureClientRedialsDeadConnectionAndSignalsReconnect(t *testing.T) {
 	var dials atomic.Int32
 	svc := bridge.New(bridge.LaunchFlags{}, "test")
 	host := &mockHost{}
-	svc.AttachHost(host)
+	bridge.BindShell(svc).AttachHost(host)
 	svc.SetDialForTest(func(context.Context, client.DialOptions) (*client.Client, *protocol.InitializeResult, error) {
 		n := dials.Add(1)
 		init := &protocol.InitializeResult{
@@ -215,7 +215,7 @@ func TestEnsureClientAfterCloseFails(t *testing.T) {
 		dials.Add(1)
 		return nil, nil, errors.New("unexpected dial")
 	}, nil)
-	if err := svc.Close(); err != nil {
+	if err := bridge.BindShell(svc).Close(); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
 	if _, err := svc.EnsureClientForTest(context.Background()); err == nil {
@@ -234,7 +234,8 @@ func TestSecondInstanceSocketChangeResetsBackoffAndRedirectsDial(t *testing.T) {
 	var sockets []string
 	var mu sync.Mutex
 	svc := bridge.New(bridge.LaunchFlags{SocketPath: "/tmp/old.sock"}, "test")
-	svc.AttachHost(&mockHost{})
+	shell := bridge.BindShell(svc)
+	shell.AttachHost(&mockHost{})
 	svc.SetDialForTest(func(_ context.Context, opts client.DialOptions) (*client.Client, *protocol.InitializeResult, error) {
 		mu.Lock()
 		sockets = append(sockets, opts.SocketPath)
@@ -249,7 +250,7 @@ func TestSecondInstanceSocketChangeResetsBackoffAndRedirectsDial(t *testing.T) {
 	if _, err := svc.EnsureClientForTest(ctx); err == nil {
 		t.Fatal("dial to old socket succeeded, want error")
 	}
-	svc.HandleSecondInstance(bridge.LaunchFlags{SocketPath: "/tmp/new.sock"})
+	shell.HandleSecondInstance(bridge.LaunchFlags{SocketPath: "/tmp/new.sock"})
 	// No clock advance: the socket change must clear the backoff window.
 	got, err := svc.EnsureClientForTest(ctx)
 	if err != nil || got != cli {

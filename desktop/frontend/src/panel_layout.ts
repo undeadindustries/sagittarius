@@ -43,13 +43,19 @@ export function defaultEditorWidth(shellWidthPx: number): number {
 }
 
 /** Maximum docked right-panel width that still preserves MIN_TRANSCRIPT_PX. */
-export function maxDockedPaneWidth(shellWidthPx: number, minPanePx: number): number {
+export function maxDockedPaneWidth(
+  shellWidthPx: number,
+  minPanePx: number,
+  sidebarWidthPx = SIDEBAR_WIDTH_PX,
+): number {
   if (!Number.isFinite(shellWidthPx) || shellWidthPx <= 0) {
     return Math.max(minPanePx, 560);
   }
+  const safeSidebar =
+    Number.isFinite(sidebarWidthPx) && sidebarWidthPx > 0 ? sidebarWidthPx : SIDEBAR_WIDTH_PX;
   return Math.max(
     minPanePx,
-    Math.floor(shellWidthPx - SIDEBAR_WIDTH_PX - SPLITTER_WIDTH_PX - MIN_TRANSCRIPT_PX),
+    Math.floor(shellWidthPx - safeSidebar - SPLITTER_WIDTH_PX - MIN_TRANSCRIPT_PX),
   );
 }
 
@@ -58,11 +64,12 @@ export function clampPanelWidthForTier(
   desiredPx: number,
   shellWidthPx: number,
   tier: PanelWidthTier,
+  sidebarWidthPx = SIDEBAR_WIDTH_PX,
 ): number {
   const minPx = tier === "editor" ? MIN_EDITOR_PANE_PX : MIN_COMPACT_PANE_PX;
   const fallback = tier === "editor" ? defaultEditorWidth(shellWidthPx) : DEFAULT_COMPACT_PANE_PX;
   const safeDesired = Number.isFinite(desiredPx) && desiredPx > 0 ? desiredPx : fallback;
-  const maxPx = maxDockedPaneWidth(shellWidthPx, minPx);
+  const maxPx = maxDockedPaneWidth(shellWidthPx, minPx, sidebarWidthPx);
   return Math.max(minPx, Math.min(maxPx, Math.round(safeDesired)));
 }
 
@@ -79,6 +86,8 @@ export function panelDisplayMode(
   collapsed: boolean,
   maximized: boolean,
   windowWidth: number,
+  minPaneWidthPx = MIN_COMPACT_PANE_PX,
+  sidebarWidthPx = SIDEBAR_WIDTH_PX,
 ): PanelDisplayMode {
   if (collapsed) {
     return "rail";
@@ -87,6 +96,17 @@ export function panelDisplayMode(
     return "max";
   }
   if (isDrawerWidth(windowWidth)) {
+    return "drawer";
+  }
+  const safeSidebar =
+    Number.isFinite(sidebarWidthPx) && sidebarWidthPx > 0 ? sidebarWidthPx : SIDEBAR_WIDTH_PX;
+  const safeMinPane =
+    Number.isFinite(minPaneWidthPx) && minPaneWidthPx > 0 ? minPaneWidthPx : MIN_COMPACT_PANE_PX;
+  if (
+    Number.isFinite(windowWidth) &&
+    windowWidth > 0 &&
+    windowWidth < safeSidebar + MIN_TRANSCRIPT_PX + SPLITTER_WIDTH_PX + safeMinPane
+  ) {
     return "drawer";
   }
   return "open";

@@ -12,7 +12,6 @@ import (
 	"os"
 	"path"
 	"path/filepath"
-	"runtime"
 	"slices"
 	"strings"
 	"time"
@@ -110,12 +109,14 @@ func (b *LocalBackend) Trash(ctx context.Context, in protocol.FSTrashParams) (*p
 		return nil, rpcErr(jsonrpc.ErrInvalidParams, "paths must not be empty")
 	}
 	cleaned := make([]string, 0, len(in.Paths))
+	resolvedMap := make(map[string]string, len(in.Paths))
 	for _, raw := range in.Paths {
-		rel, err := cleanMutableRel(raw, runtime.GOOS == "windows", b.absRoot)
+		rel, resolvedRel, err := b.resolveMutableRel(raw, false)
 		if err != nil {
 			return nil, err
 		}
 		cleaned = append(cleaned, rel)
+		resolvedMap[rel] = resolvedRel
 	}
 	roots := collapseRedundantRoots(cleaned)
 
@@ -130,7 +131,7 @@ func (b *LocalBackend) Trash(ctx context.Context, in protocol.FSTrashParams) (*p
 		if err := ctx.Err(); err != nil {
 			return nil, mapFSError("trash", rel, err)
 		}
-		srcOS := toOSRel(rel)
+		srcOS := toOSRel(resolvedMap[rel])
 		lfi, err := b.osRoot.Lstat(srcOS)
 		if err != nil {
 			return nil, mapFSError("trash", rel, err)
@@ -247,11 +248,11 @@ func (b *LocalBackend) Restore(ctx context.Context, in protocol.FSRestoreParams)
 		if uErr := json.Unmarshal(manifestBytes, &m); uErr != nil {
 			return nil, rpcErr(jsonrpc.ErrInternal, fmt.Sprintf("corrupt trash manifest %s: %v", tid, uErr))
 		}
-		origRel, err := cleanMutableRel(m.OrigPath, runtime.GOOS == "windows", b.absRoot)
+		origRel, resolvedOrigRel, err := b.resolveMutableRel(m.OrigPath, false)
 		if err != nil {
 			return nil, err
 		}
-		origOS := toOSRel(origRel)
+		origOS := toOSRel(resolvedOrigRel)
 		payloadOS := toOSRel(bucketRel + "/" + trashPayloadName)
 		if _, pErr := b.osRoot.Lstat(payloadOS); pErr != nil {
 			return nil, mapFSError("restore", tid, pErr)
@@ -267,7 +268,7 @@ func (b *LocalBackend) Restore(ctx context.Context, in protocol.FSRestoreParams)
 			}
 		}
 
-		if parent := path.Dir(origRel); parent != "." && parent != "" {
+		if parent := path.Dir(resolvedOrigRel); parent != "." && parent != "" {
 			if mErr := b.osRoot.MkdirAll(toOSRel(parent), 0o755); mErr != nil {
 				return nil, mapFSError("restore", origRel, mErr)
 			}
@@ -537,7 +538,7 @@ func (b *HostBackend) Trash(ctx context.Context, in protocol.FSTrashParams) (*pr
 	}
 	roots := collapseRedundantRoots(cleaned)
 
-	return runWithCtx(ctx, func() (*protocol.FSTrashResult, error) {
+	return runHostOp(ctx, b, func() (*protocol.FSTrashResult, error) {
 		var trashAbs string
 		if !in.Permanent {
 			var err error
@@ -561,10 +562,7 @@ func (b *HostBackend) Trash(ctx context.Context, in protocol.FSTrashParams) (*pr
 				return nil, mapFSError("trash", rel, err)
 			}
 			kind := classifyDirEntryKind(lfi.Mode().Type())
-			sizeBytes := lfi.Size()
-			if lfi.IsDir() {
-				sizeBytes = 0
-			}
+			sizeBytes := b.measureHostSizeBounded(ctx, srcAbs, lfi)
 
 			if in.Permanent {
 				if err := b.removeHostTree(ctx, srcAbs); err != nil {
@@ -633,7 +631,7 @@ func (b *HostBackend) Restore(ctx context.Context, in protocol.FSRestoreParams) 
 		}
 	}
 
-	return runWithCtx(ctx, func() (*protocol.FSRestoreResult, error) {
+	return runHostOp(ctx, b, func() (*protocol.FSRestoreResult, error) {
 		trashAbs := b.hostTrashDirAbs()
 		out := &protocol.FSRestoreResult{
 			Restored: []protocol.FSRestoredItem{},
@@ -700,7 +698,7 @@ func (b *HostBackend) Restore(ctx context.Context, in protocol.FSRestoreParams) 
 
 // TrashList lists recoverable items in <root>/.sagittarius/trash on the target Host.
 func (b *HostBackend) TrashList(ctx context.Context) (*protocol.FSTrashListResult, error) {
-	return runWithCtx(ctx, func() (*protocol.FSTrashListResult, error) {
+	return runHostOp(ctx, b, func() (*protocol.FSTrashListResult, error) {
 		trashAbs := b.hostTrashDirAbs()
 		entries, err := b.host.ReadDir(trashAbs)
 		if err != nil {
@@ -758,7 +756,7 @@ func (b *HostBackend) TrashPurge(ctx context.Context, in protocol.FSTrashPurgePa
 			return nil, rpcErr(jsonrpc.ErrInvalidParams, fmt.Sprintf("invalid trashId %q", tid))
 		}
 	}
-	return runWithCtx(ctx, func() (*protocol.FSTrashPurgeResult, error) {
+	return runHostOp(ctx, b, func() (*protocol.FSTrashPurgeResult, error) {
 		trashAbs := b.hostTrashDirAbs()
 		purged := 0
 		for _, tid := range in.TrashIDs {
@@ -781,7 +779,7 @@ func (b *HostBackend) TrashPurge(ctx context.Context, in protocol.FSTrashPurgePa
 // SweepTrash purges expired, over-budget, and orphaned trash buckets on the
 // remote/host workspace.
 func (b *HostBackend) SweepTrash(ctx context.Context, retention time.Duration, maxBytes int64) error {
-	_, err := runWithCtx(ctx, func() (struct{}, error) {
+	_, err := runHostOp(ctx, b, func() (struct{}, error) {
 		trashAbs := b.hostTrashDirAbs()
 		entries, err := b.host.ReadDir(trashAbs)
 		if err != nil {
@@ -919,4 +917,55 @@ func (b *HostBackend) removeHostDirWalk(ctx context.Context, dirAbs string) erro
 		}
 	}
 	return b.host.Remove(dirAbs)
+}
+
+const (
+	maxHostMeasureDirs    = 256
+	maxHostMeasureEntries = 10000
+)
+
+func (b *HostBackend) measureHostSizeBounded(ctx context.Context, srcAbs string, lfi fs.FileInfo) int64 {
+	if lfi.Mode()&fs.ModeSymlink != 0 {
+		return 0
+	}
+	if !lfi.IsDir() {
+		return lfi.Size()
+	}
+	var total int64
+	dirsVisited := 0
+	entriesSeen := 0
+	queue := []string{srcAbs}
+
+	for len(queue) > 0 && dirsVisited < maxHostMeasureDirs && entriesSeen < maxHostMeasureEntries {
+		if ctx.Err() != nil {
+			break
+		}
+		dir := queue[0]
+		queue = queue[1:]
+		dirsVisited++
+
+		entries, err := b.host.ReadDir(dir)
+		if err != nil {
+			continue
+		}
+		for _, de := range entries {
+			entriesSeen++
+			if entriesSeen > maxHostMeasureEntries {
+				break
+			}
+			if de.Type()&fs.ModeSymlink != 0 {
+				continue
+			}
+			if de.IsDir() {
+				if len(queue)+dirsVisited < maxHostMeasureDirs {
+					queue = append(queue, joinHostPath(b.windows, dir, de.Name()))
+				}
+				continue
+			}
+			if info, iErr := de.Info(); iErr == nil {
+				total += info.Size()
+			}
+		}
+	}
+	return total
 }

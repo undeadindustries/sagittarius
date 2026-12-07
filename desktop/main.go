@@ -30,7 +30,8 @@ func runSmokeBootstrap(launch LaunchFlags) int {
 	defer cancel()
 
 	svc := bridge.New(launch, BuildVersion)
-	defer func() { _ = svc.Close() }()
+	shell := bridge.BindShell(svc)
+	defer func() { _ = shell.Close() }()
 
 	boot, err := svc.Bootstrap(ctx)
 	if err != nil {
@@ -90,6 +91,7 @@ func main() {
 	}
 
 	svc := bridge.New(launch, BuildVersion)
+	shell := bridge.BindShell(svc)
 	notifSvc := notifications.New()
 
 	app := application.New(application.Options{
@@ -107,14 +109,14 @@ func main() {
 			AdditionalData: launch.ToAdditionalData(),
 			OnSecondInstanceLaunch: func(data application.SecondInstanceData) {
 				flags := LaunchFlagsFromSecondInstance(data.Args, data.AdditionalData)
-				svc.HandleSecondInstance(flags)
+				shell.HandleSecondInstance(flags)
 			},
 		},
 		OnShutdown: func() {
-			_ = svc.Close()
+			_ = shell.Close()
 		},
 		ShouldQuit: func() bool {
-			return svc.CheckCanCloseOrEmitPrompt()
+			return shell.CheckCanCloseOrEmitPrompt()
 		},
 		// The GTK application id becomes the Wayland app_id, which must match
 		// the packaged .desktop file name for the dock icon and window grouping.
@@ -150,7 +152,7 @@ func main() {
 	setupApplicationMenu(app, win)
 	setupNotificationClicks(app, win, notifSvc)
 	win.RegisterHook(events.Common.WindowClosing, func(ev *application.WindowEvent) {
-		if !svc.CheckCanCloseOrEmitPrompt() {
+		if !shell.CheckCanCloseOrEmitPrompt() {
 			ev.Cancel()
 		}
 	})
@@ -170,9 +172,9 @@ func main() {
 		if len(dropped) == 0 {
 			return
 		}
-		go svc.HandleFilesDropped(dropped, targetRel)
+		go shell.HandleFilesDropped(dropped, targetRel)
 	})
-	svc.AttachHost(&wailsHost{
+	shell.AttachHost(&wailsHost{
 		app:        app,
 		window:     win,
 		notifSvc:   notifSvc,

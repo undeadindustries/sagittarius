@@ -51,6 +51,7 @@ export interface RightPanelCallbacks {
   isMac: boolean;
   onGeometryChange?: ((slice: RightPanelPersistedSlice) => void) | undefined;
   onTabsChange?: ((openFilePaths: string[], activeTabId: string) => void) | undefined;
+  onTabDisposed?: ((id: string, ctrl: PanelBodyTab | undefined) => void) | undefined;
   onPlanTabsChange?: ((openPlanIds: readonly string[], activePlanId: string | null) => void) | undefined;
   onRequestQuickOpen?: (() => void) | undefined;
   onRequestNewFile?: ((parentDirRel: string) => void) | undefined;
@@ -420,6 +421,13 @@ export class RightPanel {
     }
   }
 
+  public setTreeHidden(hidden: boolean): void {
+    if (this.treeHidden === hidden) return;
+    this.treeHidden = hidden;
+    this.syncLayout();
+    this.emitGeometry();
+  }
+
   public toggleCollapsed(): void {
     this.setCollapsed(!this.collapsed, this.collapsed);
   }
@@ -576,6 +584,11 @@ export class RightPanel {
       this.removeBodyContainer(oldId);
     }
     for (const pc of planControllers) {
+      const prev = this.controllers.get(pc.id);
+      if (prev && prev !== pc) {
+        prev.dispose?.();
+        this.removeBodyContainer(pc.id);
+      }
       this.controllers.set(pc.id, pc);
     }
     if (autoExpandIfActivePlan && preferredActiveId?.startsWith("plan:")) {
@@ -594,17 +607,30 @@ export class RightPanel {
     filePaths: readonly string[],
     preferredActiveTab: string | undefined,
     buildFileController?: ((relPath: string) => PanelBodyTab) | undefined,
+    options?: { disposeRemoved?: boolean },
   ): void {
+    const disposeRemoved = options?.disposeRemoved ?? true;
     const removed = this.tabStore.replaceWorkspaceFileTabs(filePaths, preferredActiveTab);
     for (const id of removed) {
-      this.disposeTabController(id);
+      if (disposeRemoved) {
+        this.disposeTabController(id);
+      } else {
+        this.controllers.delete(id);
+        this.removeBodyContainer(id);
+      }
     }
     if (buildFileController) {
       for (const rel of filePaths) {
         const id = fileTabId(rel);
-        if (!this.controllers.has(id)) {
-          this.controllers.set(id, buildFileController(rel));
+        const nextCtrl = buildFileController(rel);
+        const prev = this.controllers.get(id);
+        if (prev && prev !== nextCtrl) {
+          if (disposeRemoved) {
+            prev.dispose?.();
+          }
+          this.removeBodyContainer(id);
         }
+        this.controllers.set(id, nextCtrl);
       }
     }
     this.renderTabsAndActiveBody();
@@ -613,19 +639,42 @@ export class RightPanel {
 
   /** Remaps open `file:*` tabs and kept-alive containers when a path is renamed/moved. */
   public remapPaths(fromRel: string, toRel: string): void {
+    const prefix = `${fromRel}/`;
+    const movingSourceIds = new Set<string>();
+    const targetDestIds = new Set<string>();
+    for (const tab of this.tabStore.getTabs()) {
+      if (tab.kind !== "file" || !tab.path) continue;
+      if (tab.path === fromRel) {
+        movingSourceIds.add(tab.id);
+        targetDestIds.add(fileTabId(toRel));
+      } else if (tab.path.startsWith(prefix)) {
+        movingSourceIds.add(tab.id);
+        targetDestIds.add(fileTabId(`${toRel}/${tab.path.slice(prefix.length)}`));
+      }
+    }
+    for (const destId of targetDestIds) {
+      if (!movingSourceIds.has(destId) && this.controllers.has(destId)) {
+        this.disposeTabController(destId);
+      }
+    }
+
     const remapped = this.tabStore.remapPaths(fromRel, toRel);
     if (remapped.length === 0) return;
-    for (const { oldId, newId } of remapped) {
+    for (const { oldId, newId, newPath } of remapped) {
       const ctrl = this.controllers.get(oldId);
       if (ctrl) {
         ctrl.id = newId;
-        ctrl.title = baseNameOfRel(toRel);
-        this.controllers.delete(oldId);
+        ctrl.title = baseNameOfRel(newPath);
+        if (oldId !== newId) {
+          this.controllers.delete(oldId);
+        }
         this.controllers.set(newId, ctrl);
       }
       const box = this.bodyContainers.get(oldId);
       if (box) {
-        this.bodyContainers.delete(oldId);
+        if (oldId !== newId) {
+          this.bodyContainers.delete(oldId);
+        }
         box.id = `rpanel-body-${safeDomId(newId)}`;
         box.setAttribute("aria-labelledby", `rpanel-tab-${safeDomId(newId)}`);
         this.bodyContainers.set(newId, box);
@@ -681,6 +730,7 @@ export class RightPanel {
       this.controllers.delete(id);
     }
     this.removeBodyContainer(id);
+    this.cb.onTabDisposed?.(id, ctrl);
   }
 
   private removeBodyContainer(id: string): void {
@@ -869,15 +919,25 @@ export class RightPanel {
     });
   }
 
+  private measureSidebarWidth(): number {
+    const nav = this.shell.firstElementChild;
+    if (nav instanceof HTMLElement) {
+      const w = nav.getBoundingClientRect().width;
+      if (w > 0) return Math.ceil(w);
+    }
+    return 296;
+  }
+
   public syncLayout(): void {
     const shellW = this.shell.clientWidth || window.innerWidth;
+    const sidebarW = this.measureSidebarWidth();
     const tier = this.tabStore.isEditorTierActive() ? "editor" : "compact";
     const desired = tier === "editor" ? this.editorWidth : this.compactWidth;
     const minPx = tier === "editor" ? MIN_EDITOR_PANE_PX : MIN_COMPACT_PANE_PX;
-    const maxPx = maxDockedPaneWidth(shellW, minPx);
-    const clampedPaneW = clampPanelWidthForTier(desired, shellW, tier);
+    const maxPx = maxDockedPaneWidth(shellW, minPx, sidebarW);
+    const clampedPaneW = clampPanelWidthForTier(desired, shellW, tier, sidebarW);
 
-    const mode = panelDisplayMode(this.collapsed, this.maximized, window.innerWidth);
+    const mode = panelDisplayMode(this.collapsed, this.maximized, shellW, minPx, sidebarW);
     this.displayMode = mode;
 
     this.shell.style.setProperty("--sag-pane-w", `${clampedPaneW}px`);
@@ -987,8 +1047,9 @@ export class RightPanel {
 
   private applyUserWidth(rawPx: number, persist: boolean): void {
     const shellW = this.shell.clientWidth || window.innerWidth;
+    const sidebarW = this.measureSidebarWidth();
     const tier = this.tabStore.isEditorTierActive() ? "editor" : "compact";
-    const clamped = clampPanelWidthForTier(rawPx, shellW, tier);
+    const clamped = clampPanelWidthForTier(rawPx, shellW, tier, sidebarW);
     if (tier === "editor") {
       this.editorWidth = clamped;
     } else {

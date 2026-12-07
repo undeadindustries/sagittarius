@@ -282,6 +282,8 @@ export class WorkspaceController {
   private quickOpen!: QuickOpenController;
   private dirMtimes = new Map<string, number>();
   private panelWorkspaces = new Map<string, WorkspacePanelState>();
+  /** Per-workspace live FileEditorTab instances so switching projects preserves unsaved buffers. */
+  private workspaceFileEditors = new Map<string, Map<string, FileEditorTab>>();
   private syncedWorkspaceKey = "";
   private uiStateSaveTimer: ReturnType<typeof setTimeout> | null = null;
   /** Per-session open plan viewer tabs so switching sessions restores the right pane. */
@@ -1508,6 +1510,7 @@ export class WorkspaceController {
         break;
       case "focus-files":
         this.rightPanel.openSurfaceTab(FILES_TAB_ID);
+        this.rightPanel.setTreeHidden(false);
         this.fileTree.focus();
         break;
       case "quick-open":
@@ -1822,6 +1825,16 @@ export class WorkspaceController {
           this.schedulePersistUIState();
         }
       },
+      onTabDisposed: (_id, ctrl) => {
+        const wsKey = this.currentWorkspaceKey();
+        if (wsKey && ctrl instanceof FileEditorTab) {
+          const wsMap = this.workspaceFileEditors.get(wsKey);
+          if (wsMap?.get(ctrl.relPath) === ctrl) {
+            wsMap.delete(ctrl.relPath);
+          }
+        }
+        this.syncUnsavedEditorCount();
+      },
       onPlanTabsChange: (openPlanIds, activePlanId) => {
         if (!this.activeSessionId) return;
         const entry = this.sessionDocTabs.get(this.activeSessionId);
@@ -1842,6 +1855,7 @@ export class WorkspaceController {
       },
       onRevealInTree: (relPath) => {
         this.rightPanel.setCollapsed(false);
+        this.rightPanel.setTreeHidden(false);
         void this.fileTree.revealPath(relPath);
       },
       onCopyActivePath: (relative) => {
@@ -1930,6 +1944,9 @@ export class WorkspaceController {
       onDownloadPaths: (relPaths) => {
         void this.downloadWorkspacePaths(relPaths);
       },
+      onRemapWorkspacePaths: (wsKey, fromRel, toRel) => {
+        this.remapWorkspaceFileEditors(wsKey, fromRel, toRel);
+      },
       onToast: (msg, isErr) => this.showToast(msg, Boolean(isErr)),
     });
     this.quickOpen = new QuickOpenController({
@@ -1945,6 +1962,8 @@ export class WorkspaceController {
       },
       onOpenFile: (relPath, pin) => this.openWorkspaceFile(relPath, pin),
       onRevealInTree: (relPath) => {
+        this.rightPanel.setCollapsed(false);
+        this.rightPanel.setTreeHidden(false);
         void this.fileTree.revealPath(relPath);
       },
       onToast: (msg, isErr) => this.showToast(msg, Boolean(isErr)),
@@ -1961,25 +1980,61 @@ export class WorkspaceController {
       this.closePopover();
     });
 
+    // If a native menu accelerator already handled Undo/Redo within 150ms,
+    // block the trailing WebView keydown before CodeMirror or <textarea> runs a second undo.
+    window.addEventListener(
+      "keydown",
+      (ev) => {
+        const rawAction = shortcutAction(
+          {
+            key: ev.key,
+            code: ev.code,
+            metaKey: ev.metaKey,
+            ctrlKey: ev.ctrlKey,
+            altKey: ev.altKey,
+            shiftKey: ev.shiftKey,
+            altGraph: ev.getModifierState("AltGraph"),
+          },
+          this.isMac,
+          false,
+        );
+        if (
+          (rawAction === "edit-undo" || rawAction === "edit-redo") &&
+          !this.shortcutDeduper.canRunWithoutRecording(rawAction, Date.now())
+        ) {
+          ev.preventDefault();
+          ev.stopPropagation();
+        }
+      },
+      true,
+    );
+
     window.addEventListener("keydown", (ev) => {
       const t = ev.target;
       const inTextField =
         t instanceof HTMLTextAreaElement ||
         t instanceof HTMLInputElement ||
         (t instanceof HTMLElement && t.isContentEditable);
-      const action = shortcutAction(
-        {
-          key: ev.key,
-          code: ev.code,
-          metaKey: ev.metaKey,
-          ctrlKey: ev.ctrlKey,
-          altKey: ev.altKey,
-          shiftKey: ev.shiftKey,
-          altGraph: ev.getModifierState("AltGraph"),
-        },
-        this.isMac,
-        inTextField,
-      );
+      const keyDesc = {
+        key: ev.key,
+        code: ev.code,
+        metaKey: ev.metaKey,
+        ctrlKey: ev.ctrlKey,
+        altKey: ev.altKey,
+        shiftKey: ev.shiftKey,
+        altGraph: ev.getModifierState("AltGraph"),
+      };
+      if (inTextField) {
+        const rawAction = shortcutAction(keyDesc, this.isMac, false);
+        if (rawAction === "edit-undo" || rawAction === "edit-redo") {
+          // Record the keypress so a trailing native menu event will not double-apply Undo/Redo.
+          this.shortcutDeduper.shouldRun(rawAction, Date.now());
+        }
+      }
+      if (ev.defaultPrevented) {
+        return;
+      }
+      const action = shortcutAction(keyDesc, this.isMac, inTextField);
       if (action) {
         ev.preventDefault();
         void this.handleMenuAction(action);
@@ -2928,23 +2983,115 @@ export class WorkspaceController {
     this.rightPanel.setWorkspaceMeta(label, wsState?.recents ?? [], fsSupported);
     this.fileTree.setWorkspaceHeader(label, wsKey);
     if (wsKey !== this.syncedWorkspaceKey || wsChanged) {
+      const prevWsKey = this.syncedWorkspaceKey;
+      if (prevWsKey) {
+        this.retainDirtyTabsInWorkspaceState(prevWsKey);
+      }
       this.syncedWorkspaceKey = wsKey;
       this.dirMtimes.clear();
       this.quickOpen?.invalidateCache();
       if (!root || !fsSupported) {
-        this.rightPanel.replaceWorkspaceFileTabs([], undefined);
+        this.rightPanel.replaceWorkspaceFileTabs([], undefined, undefined, {
+          disposeRemoved: false,
+        });
         this.syncUnsavedEditorCount();
         this.fileTree.model.reset();
         this.fileTree.scheduleRender();
         return;
       }
+      const pinnedRef: FSRef = { root, ...(hostId ? { hostId } : {}) };
+      const nextState = wsKey ? this.panelWorkspaces.get(wsKey) : undefined;
+      const openPaths = this.collectTabsToMountForWorkspace(wsKey, nextState?.openTabs ?? []);
       this.rightPanel.replaceWorkspaceFileTabs(
-        wsState?.openTabs ?? [],
-        wsState?.activeTab,
-        (rel) => this.createFileEditorController(rel),
+        openPaths,
+        nextState?.activeTab,
+        (rel) => this.getOrCreateWorkspaceFileEditor(wsKey, pinnedRef, rel),
+        { disposeRemoved: false },
       );
+      const wsEditors = this.workspaceFileEditors.get(wsKey);
+      if (wsEditors) {
+        for (const [rel, ed] of wsEditors) {
+          if (ed.isDirtyBuffer()) {
+            this.rightPanel.setTabDirty(fileTabId(rel), true);
+          }
+        }
+      }
       this.syncUnsavedEditorCount();
-      void this.fileTree.loadWorkspace(wsState?.expanded ?? []);
+      void this.fileTree.loadWorkspace(nextState?.expanded ?? []);
+    }
+  }
+
+  private retainDirtyTabsInWorkspaceState(wsKey: string): void {
+    const wsMap = this.workspaceFileEditors.get(wsKey);
+    if (!wsMap) return;
+    const prev = this.panelWorkspaces.get(wsKey);
+    const merged = [...(prev?.openTabs ?? [])];
+    for (const [rel, ed] of wsMap) {
+      if (ed.isDirtyBuffer()) {
+        if (!merged.includes(rel)) {
+          merged.push(rel);
+        }
+      } else if (!merged.includes(rel)) {
+        // Dispose detached preview tabs that had no unsaved changes when leaving the workspace.
+        ed.dispose();
+        wsMap.delete(rel);
+      }
+    }
+    this.panelWorkspaces.set(wsKey, {
+      ...prev,
+      openTabs: merged,
+      lastUsed: Date.now(),
+    });
+  }
+
+  private collectTabsToMountForWorkspace(wsKey: string, persistedTabs: readonly string[]): string[] {
+    const out = [...persistedTabs];
+    const wsMap = this.workspaceFileEditors.get(wsKey);
+    if (wsMap) {
+      for (const [rel, ed] of wsMap) {
+        if (ed.isDirtyBuffer() && !out.includes(rel)) {
+          out.push(rel);
+        }
+      }
+    }
+    return out;
+  }
+
+  private remapWorkspaceFileEditors(wsKey: string, fromRel: string, toRel: string): void {
+    const prefix = `${fromRel}/`;
+    const wsMap = this.workspaceFileEditors.get(wsKey);
+    if (wsMap) {
+      const updates: Array<{ oldRel: string; newRel: string; ed: FileEditorTab }> = [];
+      for (const [rel, ed] of wsMap) {
+        if (rel === fromRel) {
+          updates.push({ oldRel: rel, newRel: toRel, ed });
+        } else if (rel.startsWith(prefix)) {
+          updates.push({ oldRel: rel, newRel: `${toRel}/${rel.slice(prefix.length)}`, ed });
+        }
+      }
+      for (const { oldRel, newRel, ed } of updates) {
+        if (oldRel !== newRel) {
+          const existingTarget = wsMap.get(newRel);
+          if (existingTarget && existingTarget !== ed) {
+            existingTarget.dispose();
+          }
+          wsMap.delete(oldRel);
+        }
+        ed.updateRelPath(newRel);
+        wsMap.set(newRel, ed);
+      }
+    }
+    const prev = this.panelWorkspaces.get(wsKey);
+    if (prev?.openTabs) {
+      const nextTabs = prev.openTabs.map((p) => {
+        if (p === fromRel) return toRel;
+        if (p.startsWith(prefix)) return `${toRel}/${p.slice(prefix.length)}`;
+        return p;
+      });
+      this.panelWorkspaces.set(wsKey, { ...prev, openTabs: Array.from(new Set(nextTabs)) });
+    }
+    if (this.currentWorkspaceKey() === wsKey) {
+      this.rightPanel.remapPaths(fromRel, toRel);
     }
   }
 
@@ -2954,15 +3101,34 @@ export class WorkspaceController {
     return ctrl instanceof FileEditorTab ? ctrl : null;
   }
 
-  private createFileEditorController(relPath: string): FileEditorTab {
+  private getOrCreateWorkspaceFileEditor(wsKey: string, ref: FSRef, relPath: string): FileEditorTab {
+    let wsMap = this.workspaceFileEditors.get(wsKey);
+    if (!wsMap) {
+      wsMap = new Map<string, FileEditorTab>();
+      this.workspaceFileEditors.set(wsKey, wsMap);
+    }
+    const existing = wsMap.get(relPath);
+    if (existing) {
+      return existing;
+    }
+    const pinnedRef: FSRef = { root: ref.root, ...(ref.hostId ? { hostId: ref.hostId } : {}) };
     const ctrl: FileEditorTab = new FileEditorTab({
       relPath,
       editable: true,
-      isLocalWorkspace: !this.getActiveHostId(),
-      readFile: (p, offset, length) => this.fsClient.read(p, offset, length),
+      isLocalWorkspace: !pinnedRef.hostId,
+      readFile: (p, offset, length) =>
+        rpc.fsRead({
+          ref: pinnedRef,
+          path: p,
+          ...(offset !== undefined && offset > 0 ? { offset } : {}),
+          ...(length !== undefined && length > 0 ? { length } : {}),
+        }),
       statFile: async (p, includeHash) => {
-        const st = await this.fsClient.stat(p, includeHash);
-        if (!st) return null;
+        const st = await rpc.fsStat({
+          ref: pinnedRef,
+          path: p,
+          ...(includeHash ? { includeHash: true } : {}),
+        });
         return {
           size: st.entry.size,
           mtimeNano: st.entry.mtimeNano,
@@ -2970,25 +3136,27 @@ export class WorkspaceController {
         };
       },
       saveFile: async (params) => {
-        const res = await this.fsClient.write({
+        const res = await rpc.fsWrite({
+          ref: pinnedRef,
           path: params.relPath,
           text: params.text,
-          eol: params.eol,
-          bom: params.bom,
-          ifHash: params.ifHash,
+          ...(params.eol ? { eol: params.eol } : {}),
+          ...(params.bom ? { bom: true } : {}),
+          ...(params.ifHash ? { ifHash: params.ifHash } : {}),
         });
-        if (!res) return null;
         return {
           hash: res.hash,
           mtimeNano: res.entry.mtimeNano,
         };
       },
       onDirtyChange: (dirty) => {
-        const id = fileTabId(ctrl.relPath);
-        if (dirty) {
-          this.rightPanel.pinTab(id);
+        if (this.currentWorkspaceKey() === wsKey) {
+          const id = fileTabId(ctrl.relPath);
+          if (dirty) {
+            this.rightPanel.pinTab(id);
+          }
+          this.rightPanel.setTabDirty(id, dirty);
         }
-        this.rightPanel.setTabDirty(id, dirty);
         this.syncUnsavedEditorCount();
       },
       onConfirmCloseDirty: async (dirtyPath) => {
@@ -3005,23 +3173,24 @@ export class WorkspaceController {
         return "cancel";
       },
       onDownload: (p) => {
-        void this.downloadWorkspacePaths([p]);
+        void this.downloadWorkspacePaths([p], pinnedRef);
       },
       onReveal: (p) => {
-        void this.revealWorkspacePathLocal(p);
+        void this.revealWorkspacePathLocal(p, pinnedRef);
       },
       onOpenExternal: (p) => {
-        void this.openWorkspacePathExternalLocal(p);
+        void this.openWorkspacePathExternalLocal(p, pinnedRef);
       },
       onToast: (msg, isErr) => {
         this.showToast(msg, Boolean(isErr));
       },
     });
+    wsMap.set(relPath, ctrl);
     return ctrl;
   }
 
-  private async downloadWorkspacePaths(relPaths: string[]): Promise<void> {
-    const ref = this.fsClient.getRef();
+  private async downloadWorkspacePaths(relPaths: string[], overrideRef?: FSRef): Promise<void> {
+    const ref = overrideRef ?? this.fsClient.getRef();
     if (!ref || relPaths.length === 0) return;
     try {
       const res = await rpc.fsDownload({ ref, paths: relPaths });
@@ -3034,8 +3203,8 @@ export class WorkspaceController {
     }
   }
 
-  private async revealWorkspacePathLocal(relPath: string): Promise<void> {
-    const ref = this.fsClient.getRef();
+  private async revealWorkspacePathLocal(relPath: string, overrideRef?: FSRef): Promise<void> {
+    const ref = overrideRef ?? this.fsClient.getRef();
     if (!ref || ref.hostId) return;
     try {
       await rpc.fsReveal({ ref, path: relPath });
@@ -3044,8 +3213,8 @@ export class WorkspaceController {
     }
   }
 
-  private async openWorkspacePathExternalLocal(relPath: string): Promise<void> {
-    const ref = this.fsClient.getRef();
+  private async openWorkspacePathExternalLocal(relPath: string, overrideRef?: FSRef): Promise<void> {
+    const ref = overrideRef ?? this.fsClient.getRef();
     if (!ref || ref.hostId) return;
     try {
       await rpc.fsOpenDefault({ ref, path: relPath });
@@ -3054,11 +3223,22 @@ export class WorkspaceController {
     }
   }
 
-  private getDirtyFileEditors(): FileEditorTab[] {
-    const out: FileEditorTab[] = [];
+  private getDirtyFileEditors(): Array<{ wsKey: string; editor: FileEditorTab }> {
+    const out: Array<{ wsKey: string; editor: FileEditorTab }> = [];
+    const seen = new Set<FileEditorTab>();
+    for (const [wsKey, wsMap] of this.workspaceFileEditors) {
+      for (const [, ed] of wsMap) {
+        if (ed.isDirtyBuffer() && !seen.has(ed)) {
+          seen.add(ed);
+          out.push({ wsKey, editor: ed });
+        }
+      }
+    }
+    const activeWsKey = this.currentWorkspaceKey();
     for (const [, ctrl] of this.rightPanel.getControllers()) {
-      if (ctrl instanceof FileEditorTab && ctrl.isDirtyBuffer()) {
-        out.push(ctrl);
+      if (ctrl instanceof FileEditorTab && ctrl.isDirtyBuffer() && !seen.has(ctrl)) {
+        seen.add(ctrl);
+        out.push({ wsKey: activeWsKey, editor: ctrl });
       }
     }
     return out;
@@ -3080,7 +3260,10 @@ export class WorkspaceController {
     }
     this.quitPromptOpen = true;
     try {
-      const names = dirty.slice(0, 8).map((ed) => `• ${ed.relPath}`).join("\n");
+      const names = dirty
+        .slice(0, 8)
+        .map(({ editor }) => `• ${editor.relPath}`)
+        .join("\n");
       const more = dirty.length > 8 ? `\n…and ${dirty.length - 8} more` : "";
       const choice = await chooseAction({
         title: `You have ${dirty.length} unsaved ${dirty.length === 1 ? "file" : "files"}`,
@@ -3095,21 +3278,24 @@ export class WorkspaceController {
         return;
       }
       if (choice === "save-all") {
-        for (const ed of dirty) {
+        for (const { wsKey, editor: ed } of dirty) {
           const ok = await ed.save(false);
           if (!ok) {
-            // Focus the conflicting editor so the user sees the conflict banner.
-            this.rightPanel.openBodyTab(
-              {
-                id: ed.id,
-                kind: "file",
-                title: ed.title,
-                path: ed.relPath,
-                closable: true,
-              },
-              ed,
-              true,
-            );
+            if (wsKey === this.currentWorkspaceKey()) {
+              this.rightPanel.openBodyTab(
+                {
+                  id: ed.id,
+                  kind: "file",
+                  title: ed.title,
+                  path: ed.relPath,
+                  closable: true,
+                },
+                ed,
+                true,
+              );
+            } else {
+              this.showToast(`Conflict saving ${ed.relPath}; switch to that project to resolve it.`, true);
+            }
             return;
           }
         }
@@ -3124,55 +3310,36 @@ export class WorkspaceController {
   private openWorkspaceFile(relPath: string, pin: boolean): void {
     const clean = relPath.replace(/^\/+|\/+$/g, "");
     if (!clean) return;
-
+    const ref = this.fsClient.getRef();
     const wsKey = this.currentWorkspaceKey();
-    if (wsKey) {
-      const prev = this.panelWorkspaces.get(wsKey);
-      const nextRecents = [clean, ...(prev?.recents ?? []).filter((p) => p !== clean)].slice(0, 20);
-      this.panelWorkspaces.set(wsKey, {
-        ...prev,
-        recents: nextRecents,
-        lastUsed: Date.now(),
-      });
-      const root = this.getActiveRoot();
-      const label = root ? formatProjectLabel(root, this.userHome) : "Files";
-      this.rightPanel.setWorkspaceMeta(
-        label,
-        nextRecents,
-        Boolean(this.initInfo?.capabilities?.fs ?? true),
-      );
-      this.schedulePersistUIState();
-    }
+    if (!ref || !wsKey) return;
+
+    const prev = this.panelWorkspaces.get(wsKey);
+    const nextRecents = [clean, ...(prev?.recents ?? []).filter((p) => p !== clean)].slice(0, 20);
+    this.panelWorkspaces.set(wsKey, {
+      ...prev,
+      recents: nextRecents,
+      lastUsed: Date.now(),
+    });
+    const root = this.getActiveRoot();
+    const label = root ? formatProjectLabel(root, this.userHome) : "Files";
+    this.rightPanel.setWorkspaceMeta(
+      label,
+      nextRecents,
+      Boolean(this.initInfo?.capabilities?.fs ?? true),
+    );
+    this.schedulePersistUIState();
 
     const id = fileTabId(clean);
-    const existing = this.rightPanel.getController(id);
-    if (existing instanceof FileEditorTab) {
-      if (pin) {
-        this.rightPanel.pinTab(id);
-      }
-      this.rightPanel.openBodyTab(
-        {
-          id,
-          kind: "file",
-          title: baseNameOfRel(clean),
-          path: clean,
-          preview: !pin,
-          closable: true,
-        },
-        existing,
-        pin,
-      );
-      return;
-    }
-
-    const ctrl = this.createFileEditorController(clean);
+    const ctrl = this.getOrCreateWorkspaceFileEditor(wsKey, ref, clean);
     this.rightPanel.openBodyTab(
       {
         id,
         kind: "file",
         title: baseNameOfRel(clean),
         path: clean,
-        preview: !pin,
+        preview: !pin && !ctrl.isDirtyBuffer(),
+        dirty: ctrl.isDirtyBuffer(),
         closable: true,
       },
       ctrl,

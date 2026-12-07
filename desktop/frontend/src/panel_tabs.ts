@@ -265,6 +265,24 @@ export class PanelTabStore {
   public remapPaths(fromRel: string, toRel: string): Array<{ oldId: string; newId: string; newPath: string }> {
     const remapped: Array<{ oldId: string; newId: string; newPath: string }> = [];
     const prefix = `${fromRel}/`;
+    const targetIds = new Set<string>();
+    const remappingSet = new Set<PanelTabDescriptor>();
+
+    for (const tab of this.tabs) {
+      if (tab.kind !== "file" || !tab.path) continue;
+      if (tab.path === fromRel) {
+        targetIds.add(fileTabId(toRel));
+        remappingSet.add(tab);
+      } else if (tab.path.startsWith(prefix)) {
+        targetIds.add(fileTabId(`${toRel}/${tab.path.slice(prefix.length)}`));
+        remappingSet.add(tab);
+      }
+    }
+
+    if (targetIds.size > 0) {
+      // Evict any stale (e.g. deleted) tab already occupying a destination ID.
+      this.tabs = this.tabs.filter((t) => remappingSet.has(t) || !targetIds.has(t.id));
+    }
 
     for (const tab of this.tabs) {
       if (tab.kind !== "file" || !tab.path) continue;

@@ -165,10 +165,7 @@ func (s *Service) FsDiscardDrop(token string) {
 	s.transferMu.Unlock()
 }
 
-// HandleFilesDropped inspects native OS dropped file paths, mints a short-lived
-// random drop token, and emits EventFilesDropped to the frontend without
-// exposing local filesystem paths to WebView scripts.
-func (s *Service) HandleFilesDropped(rawPaths []string, targetRel string) string {
+func (s *Service) handleFilesDropped(rawPaths []string, targetRel string) string {
 	cleanPaths := make([]string, 0, len(rawPaths))
 	seen := make(map[string]bool, len(rawPaths))
 	for _, p := range rawPaths {
@@ -492,10 +489,50 @@ func (s *Service) FsUploadDropped(ctx context.Context, in FsUploadDroppedParams)
 		totalFiles: countRegularFiles(entry.paths),
 	}
 
+	type completedUploadStep struct {
+		destRel  string
+		trashIDs []string
+	}
+	var completedSteps []completedUploadStep
+	rollbackSteps := func(extraDest string, extraTrashIDs []string) {
+		rbCtx, rbCancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer rbCancel()
+		if extraDest != "" {
+			_, _ = cli.FSTrash(rbCtx, protocol.FSTrashParams{
+				Ref:       in.Ref,
+				Paths:     []string{extraDest},
+				Permanent: true,
+			})
+		}
+		if len(extraTrashIDs) > 0 {
+			_, _ = cli.FSRestore(rbCtx, protocol.FSRestoreParams{
+				Ref:       in.Ref,
+				TrashIDs:  extraTrashIDs,
+				Overwrite: true,
+			})
+		}
+		for idx := len(completedSteps) - 1; idx >= 0; idx-- {
+			step := completedSteps[idx]
+			_, _ = cli.FSTrash(rbCtx, protocol.FSTrashParams{
+				Ref:       in.Ref,
+				Paths:     []string{step.destRel},
+				Permanent: true,
+			})
+			if len(step.trashIDs) > 0 {
+				_, _ = cli.FSRestore(rbCtx, protocol.FSRestoreParams{
+					Ref:       in.Ref,
+					TrashIDs:  step.trashIDs,
+					Overwrite: true,
+				})
+			}
+		}
+	}
+
 	res := &FsUploadDroppedResult{}
 	for i, srcAbs := range entry.paths {
 		if err := uploadCtx.Err(); err != nil {
-			return res, err
+			rollbackSteps("", nil)
+			return nil, err
 		}
 		lfi, lErr := os.Lstat(srcAbs)
 		if lErr != nil || lfi.Mode()&fs.ModeSymlink != 0 {
@@ -503,6 +540,8 @@ func (s *Service) FsUploadDropped(ctx context.Context, in FsUploadDroppedParams)
 			continue
 		}
 		destRel := topDests[i]
+		var itemReplaced []FsUploadReplacedItem
+		var itemTrashIDs []string
 		if _, hasConflict := existing[destRel]; hasConflict {
 			policy := strings.TrimSpace(in.Resolutions[destRel])
 			if policy == "" {
@@ -515,7 +554,8 @@ func (s *Service) FsUploadDropped(ctx context.Context, in FsUploadDroppedParams)
 			case "keepBoth":
 				taken, tErr := loadSiblings()
 				if tErr != nil {
-					return res, tErr
+					rollbackSteps("", nil)
+					return nil, tErr
 				}
 				newName := pickUniqueCopyName(filepath.Base(srcAbs), lfi.IsDir(), taken)
 				taken[strings.ToLower(newName)] = true
@@ -526,34 +566,47 @@ func (s *Service) FsUploadDropped(ctx context.Context, in FsUploadDroppedParams)
 					Paths: []string{destRel},
 				})
 				if tErr != nil {
-					return res, tErr
+					rollbackSteps("", nil)
+					return nil, tErr
 				}
 				for _, it := range tr.Items {
 					if it.TrashID != "" {
-						res.Replaced = append(res.Replaced, FsUploadReplacedItem{
+						itemTrashIDs = append(itemTrashIDs, it.TrashID)
+						itemReplaced = append(itemReplaced, FsUploadReplacedItem{
 							Path:    it.Path,
 							TrashID: it.TrashID,
 						})
 					}
 				}
 			default:
-				return res, fmt.Errorf("destination %q already exists", destRel)
+				rollbackSteps("", nil)
+				return nil, fmt.Errorf("destination %q already exists", destRel)
 			}
 		}
 
 		if lfi.IsDir() {
 			if err := s.uploadDirectoryTree(uploadCtx, cli, in.Ref, srcAbs, destRel, prog, res); err != nil {
-				return res, err
+				rollbackSteps(destRel, itemTrashIDs)
+				return nil, err
 			}
 		} else if lfi.Mode().IsRegular() {
 			if err := s.uploadSingleFile(uploadCtx, cli, in.Ref, srcAbs, destRel, lfi.Mode().Perm(), prog, res); err != nil {
-				return res, err
+				rollbackSteps(destRel, itemTrashIDs)
+				return nil, err
 			}
 		} else {
+			if len(itemTrashIDs) > 0 {
+				rollbackSteps("", itemTrashIDs)
+			}
 			res.Skipped++
 			continue
 		}
+		res.Replaced = append(res.Replaced, itemReplaced...)
 		res.UploadedTopPaths = append(res.UploadedTopPaths, destRel)
+		completedSteps = append(completedSteps, completedUploadStep{
+			destRel:  destRel,
+			trashIDs: itemTrashIDs,
+		})
 	}
 
 	prog.emitForce("")
@@ -1110,10 +1163,32 @@ func (s *Service) FsOpenDefault(ctx context.Context, in FsLocalOpenParams) error
 	if st.Entry.Kind == "dir" {
 		return errors.New("cannot open a directory as a file")
 	}
+	if st.Entry.Kind == "symlink" && st.Entry.Target != "file" {
+		return errors.New("cannot open a symlink that does not target a workspace file")
+	}
 	if strings.TrimSpace(st.AbsPath) == "" {
 		return errors.New("workspace stat did not return a local path")
 	}
-	return host.OpenInDefaultApp(st.AbsPath)
+	realRoot, rErr := filepath.EvalSymlinks(filepath.Clean(in.Ref.Root))
+	if rErr != nil {
+		return fmt.Errorf("resolve workspace root: %w", rErr)
+	}
+	realTarget, tErr := filepath.EvalSymlinks(filepath.Clean(st.AbsPath))
+	if tErr != nil {
+		return fmt.Errorf("resolve file target: %w", tErr)
+	}
+	relWithinRoot, relErr := filepath.Rel(realRoot, realTarget)
+	if relErr != nil || relWithinRoot == "." || relWithinRoot == ".." || strings.HasPrefix(relWithinRoot, ".."+string(filepath.Separator)) || filepath.IsAbs(relWithinRoot) {
+		return errors.New("refusing to open target outside the workspace root")
+	}
+	tfi, sErr := os.Stat(realTarget)
+	if sErr != nil {
+		return sErr
+	}
+	if tfi.IsDir() || !tfi.Mode().IsRegular() {
+		return errors.New("target is not a regular file")
+	}
+	return host.OpenInDefaultApp(realTarget)
 }
 
 func isRemoteFSRef(ref protocol.FSRef) bool {

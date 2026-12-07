@@ -112,3 +112,38 @@ test("buildBreadcrumbs and resolveFileVisual cover nested paths and common file 
   assert.equal(resolveFileVisual("server.go")?.glyph, "GO");
   assert.equal(resolveFileVisual("workspace.ts")?.glyph, "TS");
 });
+
+test("PanelTabStore.remapPaths preserves leaf title on folder rename and evicts stale collided tab", () => {
+  const store = new PanelTabStore();
+  // Stale (deleted) tab at lib/app.ts + active tab at src/app.ts:
+  store.openTab({
+    id: fileTabId("lib/app.ts"),
+    kind: "file",
+    title: "app.ts",
+    path: "lib/app.ts",
+    deleted: true,
+    preview: false,
+    closable: true,
+  });
+  store.openTab({
+    id: fileTabId("src/app.ts"),
+    kind: "file",
+    title: "app.ts",
+    path: "src/app.ts",
+    preview: false,
+    closable: true,
+  });
+
+  const remapped = store.remapPaths("src", "lib");
+  assert.deepEqual(remapped, [
+    {
+      oldId: fileTabId("src/app.ts"),
+      newId: fileTabId("lib/app.ts"),
+      newPath: "lib/app.ts",
+    },
+  ]);
+  const fileTabs = store.getTabs().filter((t) => t.kind === "file");
+  assert.equal(fileTabs.length, 1);
+  assert.equal(fileTabs[0]?.title, "app.ts");
+  assert.equal(fileTabs[0]?.deleted, undefined);
+});

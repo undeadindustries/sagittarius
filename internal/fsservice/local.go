@@ -16,8 +16,10 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"syscall"
 	"time"
 
+	"github.com/undeadindustries/sagittarius/internal/tools"
 	"github.com/undeadindustries/sagittarius/pkg/protocol"
 	"github.com/undeadindustries/sagittarius/pkg/protocol/jsonrpc"
 )
@@ -85,7 +87,11 @@ func (b *LocalBackend) List(ctx context.Context, in protocol.FSListParams) (*pro
 	if err != nil {
 		return nil, err
 	}
-	osRel := toOSRel(rel)
+	resolvedDir, err := b.resolveReadableRel(rel, true)
+	if err != nil {
+		return nil, err
+	}
+	osRel := toOSRel(resolvedDir)
 	f, err := b.osRoot.Open(osRel)
 	if err != nil {
 		return nil, mapFSError("list", rel, err)
@@ -125,7 +131,7 @@ func (b *LocalBackend) List(ctx context.Context, in protocol.FSListParams) (*pro
 			Kind: classifyDirEntryKind(de.Type()),
 		}
 		if entry.Kind == "symlink" {
-			entry.Target = b.classifySymlinkTarget(childOSRel)
+			entry.Target = b.classifySymlinkTarget(childRel, childOSRel)
 			if linkDest, rlErr := b.osRoot.Readlink(childOSRel); rlErr == nil {
 				entry.LinkTarget = filepath.ToSlash(linkDest)
 			}
@@ -152,6 +158,12 @@ func (b *LocalBackend) List(ctx context.Context, in protocol.FSListParams) (*pro
 			page[i].Size = lfi.Size()
 			page[i].Mode = uint32(lfi.Mode().Perm())
 			page[i].MtimeNano = lfi.ModTime().UnixNano()
+			if page[i].Kind == "symlink" && page[i].Target == "file" {
+				if tfi, tErr := b.osRoot.Stat(childOSRel); tErr == nil {
+					page[i].Size = tfi.Size()
+					page[i].MtimeNano = tfi.ModTime().UnixNano()
+				}
+			}
 		}
 	}
 	return &protocol.FSListResult{
@@ -189,17 +201,22 @@ func (b *LocalBackend) Stat(ctx context.Context, in protocol.FSStatParams) (*pro
 			AbsPath: b.absRoot,
 		}, nil
 	}
-	// Verify ancestor directories stay within osRoot before Lstat on the leaf.
-	if parent := path.Dir(rel); parent != "." && parent != "" {
+	// Verify ancestor directories stay within osRoot and do not traverse into
+	// protected internal directories before Lstat on the leaf.
+	resolvedLeafRel, err := b.resolveReadableRel(rel, false)
+	if err != nil {
+		return nil, err
+	}
+	if parent := path.Dir(resolvedLeafRel); parent != "." && parent != "" {
 		pfi, pErr := b.osRoot.Stat(toOSRel(parent))
 		if pErr != nil {
 			return nil, mapFSError("stat", rel, pErr)
 		}
 		if !pfi.IsDir() {
-			return nil, rpcErr(jsonrpc.ErrInvalidParams, fmt.Sprintf("stat %s: parent is not a directory", rel))
+			return nil, rpcErrWithKind(jsonrpc.ErrInvalidParams, "not_exist", fmt.Sprintf("stat %s: parent is not a directory", rel))
 		}
 	}
-	osRel := toOSRel(rel)
+	osRel := toOSRel(resolvedLeafRel)
 	lfi, err := b.osRoot.Lstat(osRel)
 	if err != nil {
 		return nil, mapFSError("stat", rel, err)
@@ -207,11 +224,13 @@ func (b *LocalBackend) Stat(ctx context.Context, in protocol.FSStatParams) (*pro
 	entry := b.entryFromLstat(rel, osRel, lfi)
 	out := &protocol.FSStatResult{
 		Entry:   entry,
-		AbsPath: filepath.Join(b.absRoot, filepath.FromSlash(rel)),
+		AbsPath: filepath.Join(b.absRoot, filepath.FromSlash(resolvedLeafRel)),
 	}
 	if in.IncludeHash && (entry.Kind == "file" || (entry.Kind == "symlink" && entry.Target == "file")) {
-		if h, hErr := b.hashCappedFile(osRel); hErr == nil {
-			out.Hash = h
+		if _, rErr := b.resolveReadableRel(rel, true); rErr == nil {
+			if h, hErr := b.hashCappedFile(osRel); hErr == nil {
+				out.Hash = h
+			}
 		}
 	}
 	return out, nil
@@ -262,7 +281,11 @@ func (b *LocalBackend) Read(ctx context.Context, in protocol.FSReadParams) (*pro
 	if err != nil {
 		return nil, err
 	}
-	osRel := toOSRel(rel)
+	resolvedRel, err := b.resolveReadableRel(rel, true)
+	if err != nil {
+		return nil, err
+	}
+	osRel := toOSRel(resolvedRel)
 	f, err := b.osRoot.Open(osRel)
 	if err != nil {
 		return nil, mapFSError("read", rel, err)
@@ -453,8 +476,19 @@ func parseGitLsFilesNUL(raw []byte, byteTruncated bool) ([]string, bool, bool) {
 	return paths, truncated, true
 }
 
-func (b *LocalBackend) classifySymlinkTarget(osRel string) string {
-	fi, err := b.osRoot.Stat(osRel)
+func (b *LocalBackend) classifySymlinkTarget(slashRel, osRel string) string {
+	resolved, _, rErr := b.resolveInRoot(slashRel, true)
+	if rErr != nil {
+		var rpc *jsonrpc.RPCError
+		if errors.As(rErr, &rpc) && rpc.Code == protocol.ErrCodePermissionDenied {
+			return "outside"
+		}
+		return "broken"
+	}
+	if IsProtectedInternalRel(resolved) {
+		return "outside"
+	}
+	fi, err := b.osRoot.Stat(toOSRel(resolved))
 	if err == nil {
 		if fi.IsDir() {
 			return "dir"
@@ -481,12 +515,149 @@ func (b *LocalBackend) entryFromLstat(rel, osRel string, lfi fs.FileInfo) protoc
 		MtimeNano: lfi.ModTime().UnixNano(),
 	}
 	if kind == "symlink" {
-		entry.Target = b.classifySymlinkTarget(osRel)
+		entry.Target = b.classifySymlinkTarget(rel, osRel)
 		if linkDest, rlErr := b.osRoot.Readlink(osRel); rlErr == nil {
 			entry.LinkTarget = filepath.ToSlash(linkDest)
 		}
+		if entry.Target == "file" {
+			if tfi, tErr := b.osRoot.Stat(osRel); tErr == nil {
+				entry.Size = tfi.Size()
+				entry.MtimeNano = tfi.ModTime().UnixNano()
+			}
+		}
 	}
 	return entry
+}
+
+// resolveInRoot resolves intra-workspace symlinks component-by-component inside
+// b.osRoot up to maxSymlinkHops, rejecting any escape outside b.absRoot.
+// When followLeaf is false, ancestor directory symlinks are resolved while a
+// trailing leaf symlink is preserved as the leaf entry itself.
+func (b *LocalBackend) resolveInRoot(rel string, followLeaf bool) (string, bool, error) {
+	if rel == "" || rel == "." {
+		return "", false, nil
+	}
+	queue := strings.Split(rel, "/")
+	cur := make([]string, 0, len(queue))
+	hops := 0
+	hadSymlink := false
+
+	for len(queue) > 0 {
+		seg := queue[0]
+		queue = queue[1:]
+		if seg == "" || seg == "." {
+			continue
+		}
+		if seg == ".." {
+			if len(cur) == 0 {
+				return "", hadSymlink, rpcErr(protocol.ErrCodePermissionDenied, fmt.Sprintf("%s: symlink escapes workspace root", rel))
+			}
+			cur = cur[:len(cur)-1]
+			continue
+		}
+
+		isLeaf := len(queue) == 0
+		candRel := seg
+		if len(cur) > 0 {
+			candRel = strings.Join(cur, "/") + "/" + seg
+		}
+		candOS := toOSRel(candRel)
+
+		if isLeaf && !followLeaf {
+			if _, lErr := b.osRoot.Lstat(candOS); lErr != nil && !errors.Is(lErr, fs.ErrNotExist) && !errors.Is(lErr, syscall.ENOTDIR) {
+				return "", hadSymlink, mapFSError("resolve", rel, lErr)
+			}
+			cur = append(cur, seg)
+			break
+		}
+
+		lfi, lErr := b.osRoot.Lstat(candOS)
+		if lErr != nil {
+			if errors.Is(lErr, fs.ErrNotExist) || errors.Is(lErr, syscall.ENOTDIR) {
+				cur = append(cur, seg)
+				for len(queue) > 0 {
+					rem := queue[0]
+					queue = queue[1:]
+					if rem == "" || rem == "." {
+						continue
+					}
+					if rem == ".." {
+						if len(cur) == 0 {
+							return "", hadSymlink, rpcErr(protocol.ErrCodePermissionDenied, fmt.Sprintf("%s: symlink escapes workspace root", rel))
+						}
+						cur = cur[:len(cur)-1]
+						continue
+					}
+					cur = append(cur, rem)
+				}
+				break
+			}
+			return "", hadSymlink, mapFSError("resolve", rel, lErr)
+		}
+
+		if lfi.Mode()&fs.ModeSymlink != 0 {
+			hadSymlink = true
+			hops++
+			if hops > maxSymlinkHops {
+				return "", true, rpcErr(jsonrpc.ErrInvalidParams, fmt.Sprintf("%s: too many symlink hops", rel))
+			}
+			dest, rErr := b.osRoot.Readlink(candOS)
+			if rErr != nil {
+				return "", true, mapFSError("resolve", rel, rErr)
+			}
+			destSlash := filepath.ToSlash(dest)
+			if strings.HasPrefix(destSlash, "/") || filepath.IsAbs(dest) || (len(destSlash) >= 2 && isASCIIAlpha(destSlash[0]) && destSlash[1] == ':') {
+				return "", true, rpcErr(protocol.ErrCodePermissionDenied, fmt.Sprintf("%s: symlink escapes workspace root", rel))
+			}
+			queue = append(strings.Split(destSlash, "/"), queue...)
+			continue
+		}
+
+		cur = append(cur, seg)
+	}
+
+	resolved := strings.Join(cur, "/")
+	if runtime.GOOS == "windows" && resolved != "" {
+		for _, part := range cur {
+			if err := validateWindowsSegment(part); err != nil {
+				return "", hadSymlink, err
+			}
+		}
+	}
+	return resolved, hadSymlink, nil
+}
+
+func (b *LocalBackend) resolveReadableRel(rel string, followLeaf bool) (string, error) {
+	if rel == "" {
+		return "", nil
+	}
+	resolved, _, err := b.resolveInRoot(rel, followLeaf)
+	if err != nil {
+		return "", err
+	}
+	if IsProtectedInternalRel(resolved) {
+		return "", rpcErr(protocol.ErrCodeFSProtected, "access to internal Sagittarius metadata is not allowed")
+	}
+	return resolved, nil
+}
+
+func (b *LocalBackend) resolveMutableRel(raw string, followLeaf bool) (rel, resolvedRel string, err error) {
+	rel, err = cleanMutableRel(raw, runtime.GOOS == "windows", b.absRoot)
+	if err != nil {
+		return "", "", err
+	}
+	resolvedRel, _, err = b.resolveInRoot(rel, followLeaf)
+	if err != nil {
+		return "", "", err
+	}
+	if resolvedRel == "" || IsProtectedMutationRel(resolvedRel) {
+		return "", "", rpcErr(protocol.ErrCodeFSProtected, fmt.Sprintf("%s points to a protected path and cannot be modified", rel))
+	}
+	resolvedAbs := filepath.Join(b.absRoot, filepath.FromSlash(resolvedRel))
+	if tools.IsProtectedEditPath(b.absRoot, resolvedAbs, nil) {
+		return "", "", rpcErr(protocol.ErrCodeFSProtected, fmt.Sprintf("%s points to a protected path and cannot be modified", rel))
+	}
+	return rel, resolvedRel, nil
 }
 
 func (b *LocalBackend) hashCappedFile(osRel string) (string, error) {

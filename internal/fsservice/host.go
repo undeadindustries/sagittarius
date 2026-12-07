@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 
 	"github.com/undeadindustries/sagittarius/internal/tools"
 	"github.com/undeadindustries/sagittarius/pkg/protocol"
@@ -24,7 +25,11 @@ type HostBackend struct {
 	ws      *tools.Workspace
 	host    tools.Host
 	windows bool
-	release func()
+
+	mu       sync.Mutex
+	inFlight int
+	closed   bool
+	release  func()
 }
 
 // OpenHost constructs a HostBackend over host rooted at workDir. When release
@@ -59,14 +64,74 @@ func OpenHost(ctx context.Context, workDir string, host tools.Host, release func
 // Root returns the canonical workspace root resolved on the target host.
 func (b *HostBackend) Root() string { return b.ws.Root() }
 
-// Close releases any underlying remote pool lease.
+// Close marks b closed and releases any underlying remote pool lease and
+// concurrency slot once all in-flight worker goroutines have exited.
 func (b *HostBackend) Close() error {
-	if b != nil && b.release != nil {
-		rel := b.release
+	if b == nil {
+		return nil
+	}
+	b.mu.Lock()
+	b.closed = true
+	var rel func()
+	if b.inFlight == 0 && b.release != nil {
+		rel = b.release
 		b.release = nil
+	}
+	b.mu.Unlock()
+	if rel != nil {
 		rel()
 	}
 	return nil
+}
+
+func (b *HostBackend) acquireOp() error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.closed {
+		return rpcErr(jsonrpc.ErrInternal, "host backend is closed")
+	}
+	b.inFlight++
+	return nil
+}
+
+func (b *HostBackend) releaseOp() {
+	b.mu.Lock()
+	b.inFlight--
+	var rel func()
+	if b.closed && b.inFlight == 0 && b.release != nil {
+		rel = b.release
+		b.release = nil
+	}
+	b.mu.Unlock()
+	if rel != nil {
+		rel()
+	}
+}
+
+func runHostOp[T any](ctx context.Context, b *HostBackend, fn func() (T, error)) (T, error) {
+	var zero T
+	if err := ctx.Err(); err != nil {
+		return zero, err
+	}
+	if err := b.acquireOp(); err != nil {
+		return zero, err
+	}
+	type res struct {
+		val T
+		err error
+	}
+	ch := make(chan res, 1)
+	go func() {
+		defer b.releaseOp()
+		v, err := fn()
+		ch <- res{val: v, err: err}
+	}()
+	select {
+	case r := <-ch:
+		return r.val, r.err
+	case <-ctx.Done():
+		return zero, ctx.Err()
+	}
 }
 
 // List returns one sorted page of directory entries on the target host.
@@ -75,7 +140,7 @@ func (b *HostBackend) List(ctx context.Context, in protocol.FSListParams) (*prot
 	if err != nil {
 		return nil, err
 	}
-	return runWithCtx(ctx, func() (*protocol.FSListResult, error) {
+	return runHostOp(ctx, b, func() (*protocol.FSListResult, error) {
 		dirAbs, rErr := b.resolveConfinedDir(rel)
 		if rErr != nil {
 			return nil, rErr
@@ -113,7 +178,12 @@ func (b *HostBackend) List(ctx context.Context, in protocol.FSListParams) (*prot
 				entry.MtimeNano = info.ModTime().UnixNano()
 			}
 			if entry.Kind == "symlink" {
-				entry.Target, entry.LinkTarget = b.classifyHostSymlink(childRel)
+				var targetFI fs.FileInfo
+				entry.Target, entry.LinkTarget, targetFI = b.classifyHostSymlinkInfo(childRel)
+				if entry.Target == "file" && targetFI != nil {
+					entry.Size = targetFI.Size()
+					entry.MtimeNano = targetFI.ModTime().UnixNano()
+				}
 			}
 			entries = append(entries, entry)
 		}
@@ -146,7 +216,7 @@ func (b *HostBackend) Stat(ctx context.Context, in protocol.FSStatParams) (*prot
 	if err != nil {
 		return nil, err
 	}
-	return runWithCtx(ctx, func() (*protocol.FSStatResult, error) {
+	return runHostOp(ctx, b, func() (*protocol.FSStatResult, error) {
 		if rel == "" {
 			fi, sErr := b.host.Stat(b.ws.Root())
 			if sErr != nil {
@@ -186,15 +256,20 @@ func (b *HostBackend) Stat(ctx context.Context, in protocol.FSStatParams) (*prot
 			Mode:      uint32(lfi.Mode().Perm()),
 			MtimeNano: lfi.ModTime().UnixNano(),
 		}
+		var targetFI fs.FileInfo
 		if kind == "symlink" {
-			entry.Target, entry.LinkTarget = b.classifyHostSymlink(rel)
+			entry.Target, entry.LinkTarget, targetFI = b.classifyHostSymlinkInfo(rel)
+			if entry.Target == "file" && targetFI != nil {
+				entry.Size = targetFI.Size()
+				entry.MtimeNano = targetFI.ModTime().UnixNano()
+			}
 		}
 		out := &protocol.FSStatResult{
 			Entry:   entry,
 			AbsPath: leafAbs,
 		}
-		if in.IncludeHash && (kind == "file" || (kind == "symlink" && entry.Target == "file")) && lfi.Size() <= protocol.MaxFSReadChunkBytes {
-			if resolved, rErr := b.ws.ResolvePath(rel); rErr == nil {
+		if in.IncludeHash && (kind == "file" || (kind == "symlink" && entry.Target == "file")) && entry.Size <= protocol.MaxFSReadChunkBytes {
+			if resolved, rErr := b.ws.ResolvePath(rel); rErr == nil && b.checkReadableResolvedAbs(resolved) == nil {
 				if data, readErr := b.host.ReadFile(resolved); readErr == nil {
 					sum := sha256.Sum256(data)
 					out.Hash = hex.EncodeToString(sum[:])
@@ -248,10 +323,13 @@ func (b *HostBackend) Read(ctx context.Context, in protocol.FSReadParams) (*prot
 	if err != nil {
 		return nil, err
 	}
-	return runWithCtx(ctx, func() (*protocol.FSReadResult, error) {
+	return runHostOp(ctx, b, func() (*protocol.FSReadResult, error) {
 		abs, rErr := b.ws.ResolvePath(rel)
 		if rErr != nil {
 			return nil, mapFSError("read", rel, rErr)
+		}
+		if pErr := b.checkReadableResolvedAbs(abs); pErr != nil {
+			return nil, pErr
 		}
 		fi, sErr := b.host.Stat(abs)
 		if sErr != nil {
@@ -330,6 +408,10 @@ func (b *HostBackend) Read(ctx context.Context, in protocol.FSReadParams) (*prot
 // Index lists non-ignored workspace file paths via git ls-files on the target
 // host, falling back to tools.Walker or a bounded ReadDir walk.
 func (b *HostBackend) Index(ctx context.Context) (*protocol.FSIndexResult, error) {
+	if err := b.acquireOp(); err != nil {
+		return nil, err
+	}
+	defer b.releaseOp()
 	if paths, truncated, ok := b.hostGitIndex(ctx); ok {
 		return &protocol.FSIndexResult{
 			Paths:     paths,
@@ -367,6 +449,10 @@ func (b *HostBackend) Index(ctx context.Context) (*protocol.FSIndexResult, error
 // GitStatus runs git status --porcelain=v2 -z --branch --ignored=matching on
 // the target host.
 func (b *HostBackend) GitStatus(ctx context.Context) (*protocol.FSGitStatusResult, error) {
+	if err := b.acquireOp(); err != nil {
+		return nil, err
+	}
+	defer b.releaseOp()
 	cmdCtx, cancel := context.WithTimeout(ctx, gitStatusTimeout)
 	defer cancel()
 
@@ -472,47 +558,74 @@ func (b *HostBackend) resolveConfinedDir(rel string) (string, error) {
 	if err != nil {
 		return "", mapFSError("resolve", rel, err)
 	}
+	if pErr := b.checkReadableResolvedAbs(abs); pErr != nil {
+		return "", pErr
+	}
 	fi, err := b.host.Stat(abs)
 	if err != nil {
 		return "", mapFSError("resolve", rel, err)
 	}
 	if !fi.IsDir() {
-		return "", rpcErr(jsonrpc.ErrInvalidParams, fmt.Sprintf("%s is not a directory", rel))
+		return "", rpcErrWithKind(jsonrpc.ErrInvalidParams, "not_exist", fmt.Sprintf("%s is not a directory", rel))
 	}
 	return abs, nil
 }
 
+func (b *HostBackend) checkReadableResolvedAbs(abs string) error {
+	resolvedRel, err := b.toHostRel(abs)
+	if err != nil {
+		return err
+	}
+	if IsProtectedInternalRel(resolvedRel) {
+		return rpcErr(protocol.ErrCodeFSProtected, "access to internal Sagittarius metadata is not allowed")
+	}
+	return nil
+}
+
+func (b *HostBackend) checkMutableResolvedAbs(origRel, abs string) error {
+	resolvedRel, err := b.toHostRel(abs)
+	if err != nil {
+		return err
+	}
+	if resolvedRel == "" || IsProtectedMutationRel(resolvedRel) || tools.IsProtectedEditPath(b.ws.Root(), abs, nil) {
+		return rpcErr(protocol.ErrCodeFSProtected, fmt.Sprintf("%s points to a protected path and cannot be modified", origRel))
+	}
+	return nil
+}
+
 func (b *HostBackend) classifyHostSymlinkTarget(rel string) string {
-	kind, _ := b.classifyHostSymlink(rel)
+	kind, _, _ := b.classifyHostSymlinkInfo(rel)
 	return kind
 }
 
-func (b *HostBackend) classifyHostSymlink(rel string) (targetKind, linkTarget string) {
+func (b *HostBackend) classifyHostSymlinkInfo(rel string) (targetKind, linkTarget string, targetFI fs.FileInfo) {
 	resolved, err := b.ws.ResolvePath(rel)
 	if err != nil {
 		lower := strings.ToLower(err.Error())
-		if strings.Contains(lower, "outside the trusted workspace") || strings.Contains(lower, "escapes from parent") {
-			return "outside", ""
+		if strings.Contains(lower, "outside the trusted workspace") || strings.Contains(lower, "resolves outside the trusted workspace") || strings.Contains(lower, "escapes from parent") {
+			return "outside", "", nil
 		}
-		return "broken", ""
+		return "broken", "", nil
 	}
-	if resolvedRel, rErr := b.toHostRel(resolved); rErr == nil {
-		fromDir := "."
-		if d := path.Dir(rel); d != "." && d != "" {
-			fromDir = filepath.FromSlash(d)
-		}
-		if relTarget, relErr := filepath.Rel(fromDir, filepath.FromSlash(resolvedRel)); relErr == nil {
-			linkTarget = filepath.ToSlash(relTarget)
-		}
+	resolvedRel, rErr := b.toHostRel(resolved)
+	if rErr != nil || IsProtectedInternalRel(resolvedRel) {
+		return "outside", "", nil
+	}
+	fromDir := "."
+	if d := path.Dir(rel); d != "." && d != "" {
+		fromDir = filepath.FromSlash(d)
+	}
+	if relTarget, relErr := filepath.Rel(fromDir, filepath.FromSlash(resolvedRel)); relErr == nil {
+		linkTarget = filepath.ToSlash(relTarget)
 	}
 	fi, sErr := b.host.Stat(resolved)
 	if sErr != nil {
-		return "broken", linkTarget
+		return "broken", linkTarget, nil
 	}
 	if fi.IsDir() {
-		return "dir", linkTarget
+		return "dir", linkTarget, fi
 	}
-	return "file", linkTarget
+	return "file", linkTarget, fi
 }
 
 func (b *HostBackend) toHostRel(item string) (string, error) {

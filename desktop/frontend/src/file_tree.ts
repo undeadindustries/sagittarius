@@ -65,6 +65,7 @@ export class FileTree {
   private dragHoverTimer: ReturnType<typeof setTimeout> | null = null;
   private dragHoverDir: string | null = null;
   private rafScheduled = false;
+  private repositioningInline = false;
 
   constructor(hostEl: HTMLElement, fsClient: WorkspaceFSClient, cb: FileTreeCallbacks) {
     this.hostEl = hostEl;
@@ -231,6 +232,14 @@ export class FileTree {
     }
   }
 
+  private findVisibleEntryRow(relPath: string): VisibleTreeRow | undefined {
+    const rows = this.model.visibleRows();
+    return (
+      rows.find((r) => r.rowKind === "entry" && r.path === relPath) ??
+      rows.find((r) => r.rowKind === "entry" && Boolean(r.compactChain?.includes(relPath)))
+    );
+  }
+
   /** Expands every ancestor folder of `relPath`, scrolls it into view, and selects it. */
   public async revealPath(relPath: string): Promise<void> {
     const clean = relPath.replace(/^\/+|\/+$/g, "");
@@ -251,9 +260,11 @@ export class FileTree {
       }
     }
     this.cb.onExpandedChange?.(this.model.getExpandedPaths());
-    this.model.selectSingle(clean);
+    const matched = this.findVisibleEntryRow(clean);
+    const selectTarget = matched?.path ?? clean;
+    this.model.selectSingle(selectTarget);
     this.renderNow();
-    this.scrollPathIntoView(clean);
+    this.scrollPathIntoView(selectTarget);
   }
 
   public activeTargetFolder(): string {
@@ -289,6 +300,7 @@ export class FileTree {
     this.cancelInlineEdit();
     const cleanParent = parentDirRelInput.replace(/^\/+|\/+$/g, "");
     if (cleanParent) {
+      this.model.setUncompactTemporarily(cleanParent, true);
       await this.revealPath(cleanParent);
       this.model.setExpanded(cleanParent, true);
       if (!this.model.hasLoadedDir(cleanParent)) {
@@ -298,9 +310,8 @@ export class FileTree {
     }
     this.renderNow();
 
-    const parentRow = cleanParent
-      ? this.model.visibleRows().find((r) => r.path === cleanParent && r.rowKind === "entry")
-      : undefined;
+    const parentRow = cleanParent ? this.findVisibleEntryRow(cleanParent) : undefined;
+    const anchorParentKey = parentRow ? `row:${parentRow.path}` : "";
     const depth = parentRow ? parentRow.depth + 1 : 1;
     const siblings = this.model.getSiblingNames(cleanParent);
     const input = el("input", {
@@ -326,7 +337,7 @@ export class FileTree {
     inlineRow.style.paddingLeft = `${(depth - 1) * 12 + 20}px`;
 
     // Insert right after parent folder row (or at top of root).
-    const parentNode = cleanParent ? this.rowDomCache.get(`row:${cleanParent}`) : null;
+    const parentNode = anchorParentKey ? this.rowDomCache.get(anchorParentKey) : null;
     if (parentNode && parentNode.parentNode === this.rowsHostEl) {
       parentNode.after(inlineRow);
     } else {
@@ -338,7 +349,11 @@ export class FileTree {
       if (settled) return;
       settled = true;
       inlineRow.remove();
+      if (cleanParent) {
+        this.model.setUncompactTemporarily(cleanParent, false);
+      }
       this.inlineEditor = null;
+      this.scheduleRender();
       this.focus();
     };
 
@@ -364,7 +379,11 @@ export class FileTree {
       const fullRel = joinRelPath(cleanParent, val);
       const ok = await onCommit(fullRel);
       inlineRow.remove();
+      if (cleanParent) {
+        this.model.setUncompactTemporarily(cleanParent, false);
+      }
       this.inlineEditor = null;
+      this.scheduleRender();
       if (!ok) {
         this.focus();
       }
@@ -397,6 +416,7 @@ export class FileTree {
       }
     });
     input.addEventListener("blur", () => {
+      if (this.repositioningInline) return;
       void tryCommit();
     });
 
@@ -530,6 +550,7 @@ export class FileTree {
       }
     });
     input.addEventListener("blur", () => {
+      if (this.repositioningInline) return;
       void tryCommit();
     });
 
@@ -643,6 +664,53 @@ export class FileTree {
         cursor = cursor.nextSibling;
       }
     }
+
+    // Keep any active inline Create / Rename editor anchored at its parent/target row.
+    if (this.inlineEditor) {
+      const ed = this.inlineEditor;
+      const hadFocus = document.activeElement === ed.inputEl;
+      const selStart = ed.inputEl.selectionStart;
+      const selEnd = ed.inputEl.selectionEnd;
+      this.repositioningInline = true;
+      try {
+        if (ed.mode === "rename" && ed.renameTarget) {
+          const targetNode = this.rowDomCache.get(`row:${ed.renameTarget}`);
+          if (targetNode && targetNode.parentNode === this.rowsHostEl) {
+            targetNode.hidden = true;
+            if (targetNode.nextSibling !== ed.rowEl) {
+              targetNode.after(ed.rowEl);
+            }
+          }
+        } else if (ed.mode === "create") {
+          if (ed.parentRel) {
+            const parentRow = this.findVisibleEntryRow(ed.parentRel);
+            const parentNode = parentRow ? this.rowDomCache.get(`row:${parentRow.path}`) : null;
+            if (parentNode && parentNode.parentNode === this.rowsHostEl && parentNode.nextSibling !== ed.rowEl) {
+              parentNode.after(ed.rowEl);
+            }
+          } else if (this.rowsHostEl.firstChild !== ed.rowEl) {
+            this.rowsHostEl.prepend(ed.rowEl);
+          }
+        }
+      } finally {
+        this.repositioningInline = false;
+      }
+      if (hadFocus && document.activeElement !== ed.inputEl) {
+        ed.inputEl.focus({ preventScroll: true });
+        if (selStart !== null && selEnd !== null) {
+          ed.inputEl.setSelectionRange(selStart, selEnd);
+        }
+      }
+    }
+
+    // Sync WAI-ARIA aria-activedescendant on role="tree" to the focused treeitem.
+    const focusedPath = this.model.getFocusedPath();
+    const focusedNode = focusedPath ? this.rowDomCache.get(`row:${focusedPath}`) : undefined;
+    if (focusedNode && focusedNode.id) {
+      this.scrollEl.setAttribute("aria-activedescendant", focusedNode.id);
+    } else {
+      this.scrollEl.removeAttribute("aria-activedescendant");
+    }
   }
 
   private clearRowDomCache(): void {
@@ -729,6 +797,7 @@ export class FileTree {
   }
 
   private patchRowElement(node: HTMLElement, row: VisibleTreeRow): void {
+    node.id = `sag-tree-${row.key.replace(/[^a-zA-Z0-9_-]/g, "_")}`;
     node.style.paddingLeft = `${(row.depth - 1) * 12 + 6}px`;
     node.setAttribute("aria-level", String(row.depth));
     node.setAttribute("aria-posinset", String(row.posInSet));
@@ -1084,7 +1153,9 @@ export class FileTree {
 
   private scrollPathIntoView(relPath: string): void {
     const allRows = this.model.visibleRows();
-    const idx = allRows.findIndex((r) => r.path === relPath && r.rowKind === "entry");
+    const idx = allRows.findIndex(
+      (r) => r.rowKind === "entry" && (r.path === relPath || Boolean(r.compactChain?.includes(relPath))),
+    );
     if (idx < 0) return;
     const rowTop = idx * TREE_ROW_HEIGHT_PX;
     const rowBottom = rowTop + TREE_ROW_HEIGHT_PX;

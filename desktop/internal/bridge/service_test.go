@@ -97,7 +97,7 @@ func TestBridgeNotificationGatingAndApprovalLifecycle(t *testing.T) {
 
 	host := &mockHost{focused: false}
 	svc := bridge.New(bridge.LaunchFlags{SessionID: "s-1"}, "test")
-	svc.AttachHost(host)
+	bridge.BindShell(svc).AttachHost(host)
 	svc.AttachClientForTest(cli, protocol.InitializeResult{ProtocolVersion: 2})
 
 	// 1. Unfocused window receives native notification + tray badge = 1.

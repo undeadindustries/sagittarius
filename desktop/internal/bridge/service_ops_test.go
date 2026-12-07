@@ -39,7 +39,7 @@ func newOpsFixture(t *testing.T, method string, handler jsonrpc.Handler) (contex
 	t.Cleanup(func() { _ = cli.Close() })
 
 	svc := bridge.New(bridge.LaunchFlags{SessionID: opsTestSessionID}, "test")
-	svc.AttachHost(&mockHost{focused: true})
+	bridge.BindShell(svc).AttachHost(&mockHost{focused: true})
 	svc.AttachClientForTest(cli, protocol.InitializeResult{ProtocolVersion: protocol.ProtocolVersion})
 
 	if err := serverConn.Notify(ctx, protocol.NotifyEvent, protocol.Event{
@@ -161,7 +161,7 @@ func TestPickPromptImagesSurfacesChooserErrors(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			svc := bridge.New(bridge.LaunchFlags{}, "test")
-			svc.AttachHost(tc.host)
+			bridge.BindShell(svc).AttachHost(tc.host)
 			blocks, err := svc.PickPromptImages()
 			if tc.wantErrIs == nil && err != nil {
 				t.Fatalf("PickPromptImages err = %v, want nil", err)

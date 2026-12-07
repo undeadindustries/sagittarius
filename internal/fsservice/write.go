@@ -12,7 +12,6 @@ import (
 	"os"
 	"path"
 	"path/filepath"
-	"runtime"
 	"strings"
 
 	"github.com/undeadindustries/sagittarius/pkg/protocol"
@@ -70,25 +69,13 @@ func (b *LocalBackend) Write(ctx context.Context, in protocol.FSWriteParams) (*p
 	if err := ctx.Err(); err != nil {
 		return nil, mapFSError("write", in.Path, err)
 	}
-	rel, err := cleanMutableRel(in.Path, runtime.GOOS == "windows", b.absRoot)
+	rel, targetRel, err := b.resolveMutableRel(in.Path, true)
 	if err != nil {
 		return nil, err
 	}
 	payload, err := EncodeWriteBytes(in.Text, in.EOL, in.BOM)
 	if err != nil {
 		return nil, err
-	}
-
-	targetRel, err := b.resolveLocalWriteTargetRel(rel)
-	if err != nil {
-		return nil, err
-	}
-	// Re-check protected guard on symlink-resolved target!
-	if IsProtectedMutationRel(targetRel) {
-		return nil, rpcErr(protocol.ErrCodeFSProtected, fmt.Sprintf("%s points to a protected path", rel))
-	}
-	if _, cErr := cleanMutableRel(targetRel, runtime.GOOS == "windows", b.absRoot); cErr != nil {
-		return nil, cErr
 	}
 
 	targetOS := toOSRel(targetRel)
@@ -141,40 +128,6 @@ func (b *LocalBackend) Write(ctx context.Context, in protocol.FSWriteParams) (*p
 		Hash:    sha256HexBytes(payload),
 		AbsPath: filepath.Join(b.absRoot, filepath.FromSlash(targetRel)),
 	}, nil
-}
-
-func (b *LocalBackend) resolveLocalWriteTargetRel(rel string) (string, error) {
-	cur := rel
-	for hop := 0; hop < maxSymlinkHops; hop++ {
-		lfi, err := b.osRoot.Lstat(toOSRel(cur))
-		if err != nil {
-			if errors.Is(err, fs.ErrNotExist) {
-				return cur, nil
-			}
-			return "", mapFSError("write", rel, err)
-		}
-		if lfi.Mode()&fs.ModeSymlink == 0 {
-			return cur, nil
-		}
-		dest, rErr := b.osRoot.Readlink(toOSRel(cur))
-		if rErr != nil {
-			return "", mapFSError("write", rel, rErr)
-		}
-		destSlash := filepath.ToSlash(dest)
-		if strings.HasPrefix(destSlash, "/") || (len(destSlash) >= 2 && isASCIIAlpha(destSlash[0]) && destSlash[1] == ':') {
-			return "", rpcErr(protocol.ErrCodePermissionDenied, fmt.Sprintf("write %s: symlink escapes workspace root", rel))
-		}
-		joined := destSlash
-		if parent := path.Dir(cur); parent != "." && parent != "" {
-			joined = parent + "/" + destSlash
-		}
-		cleaned, cErr := CleanRelPath(joined, false, runtime.GOOS == "windows")
-		if cErr != nil {
-			return "", cErr
-		}
-		cur = cleaned
-	}
-	return "", rpcErr(jsonrpc.ErrInvalidParams, fmt.Sprintf("write %s: too many symlink hops", rel))
 }
 
 func (b *LocalBackend) hashLocalFileUnbounded(osRel string) (string, error) {
@@ -252,7 +205,7 @@ func (b *HostBackend) Write(ctx context.Context, in protocol.FSWriteParams) (*pr
 		return nil, err
 	}
 
-	return runWithCtx(ctx, func() (*protocol.FSWriteResult, error) {
+	return runHostOp(ctx, b, func() (*protocol.FSWriteResult, error) {
 		targetAbs, tErr := b.resolveNewTargetAbs(rel)
 		if tErr != nil {
 			return nil, tErr
@@ -264,6 +217,9 @@ func (b *HostBackend) Write(ctx context.Context, in protocol.FSWriteParams) (*pr
 			resolvedAbs, rErr := b.ws.ResolvePath(rel)
 			if rErr != nil {
 				return nil, mapFSError("write", rel, rErr)
+			}
+			if pErr := b.checkMutableResolvedAbs(rel, resolvedAbs); pErr != nil {
+				return nil, pErr
 			}
 			targetAbs = resolvedAbs
 			fi, sErr := b.host.Stat(targetAbs)

@@ -198,6 +198,7 @@ export class FileEditorTab implements PanelBodyTab {
 
   private loaded = false;
   private loading = false;
+  private savingCount = 0;
   private wordWrap = false;
   private isDirty = false;
   private suppressDirtyEvent = false;
@@ -261,6 +262,10 @@ export class FileEditorTab implements PanelBodyTab {
 
   public render(container: HTMLElement): void {
     clearNode(container);
+    if (this.bannerSlot && this.viewHost) {
+      container.append(this.bannerSlot, this.viewHost);
+      return;
+    }
     this.bannerSlot = el("div", { className: "sag-editor-banners" });
     this.viewHost = el("div", { className: "sag-editor-host" });
     container.append(this.bannerSlot, this.viewHost);
@@ -303,24 +308,26 @@ export class FileEditorTab implements PanelBodyTab {
 
   /** Saves the current buffer when editable, honoring optimistic `ifHash` unless `forceOverwrite` is true. */
   public async save(forceOverwrite = false): Promise<boolean> {
-    if (!this.opts.editable || !this.opts.saveFile || !this.view) {
+    if (!this.opts.editable || !this.opts.saveFile || !this.view || this.savingCount > 0) {
       return false;
     }
-    const text = this.view.state.doc.toString();
+    const savedText = this.view.state.doc.toString();
+    this.savingCount++;
     try {
       const res = await this.opts.saveFile({
         relPath: this.relPath,
-        text,
+        text: savedText,
         eol: this.baseEOL,
         bom: this.baseBOM,
         ifHash: forceOverwrite || !this.baseHash ? undefined : this.baseHash,
       });
       if (!res) return false;
-      this.baseText = text;
+      this.baseText = savedText;
       this.baseHash = res.hash;
       this.baseMtimeNano = res.mtimeNano;
       this.diskConflictDetected = false;
-      this.setDirtyState(false);
+      const currentText = this.view ? this.view.state.doc.toString() : savedText;
+      this.setDirtyState(currentText !== this.baseText);
       this.clearBanners();
       return true;
     } catch (err) {
@@ -332,6 +339,8 @@ export class FileEditorTab implements PanelBodyTab {
       }
       this.opts.onToast?.(`Save failed: ${msg}`, true);
       return false;
+    } finally {
+      this.savingCount--;
     }
   }
 
@@ -341,7 +350,8 @@ export class FileEditorTab implements PanelBodyTab {
    * or shows a non-destructive conflict banner on dirty buffers.
    */
   public async notifyExternalChange(observedMtimeNano?: number | undefined): Promise<void> {
-    if (!this.loaded || this.loading) return;
+    if (!this.loaded || this.loading || this.savingCount > 0) return;
+    try {
       if (
         observedMtimeNano !== undefined &&
         this.baseMtimeNano > 0 &&
@@ -349,24 +359,26 @@ export class FileEditorTab implements PanelBodyTab {
       ) {
         return;
       }
-      if (observedMtimeNano === undefined && this.baseMtimeNano > 0) {
-        const st = await this.opts.statFile(this.relPath, Boolean(this.baseHash));
-        if (
-          st &&
-          (st.mtimeNano === this.baseMtimeNano ||
-            (Boolean(this.baseHash) && Boolean(st.hash) && st.hash === this.baseHash))
-        ) {
-          return;
+      const st = await this.opts.statFile(this.relPath, Boolean(this.baseHash));
+      if (!st) return;
+      if (this.baseMtimeNano > 0 && st.mtimeNano === this.baseMtimeNano) {
+        return;
+      }
+      if (this.baseHash && st.hash && st.hash === this.baseHash) {
+        this.baseMtimeNano = st.mtimeNano;
+        return;
+      }
+      if (this.isDirty) {
+        if (!this.diskConflictDetected) {
+          this.diskConflictDetected = true;
+          this.renderConflictBanner("This file changed on disk while you have unsaved edits.");
         }
+        return;
       }
-    if (this.isDirty) {
-      if (!this.diskConflictDetected) {
-        this.diskConflictDetected = true;
-        this.renderConflictBanner("This file changed on disk while you have unsaved edits.");
-      }
-      return;
+      await this.loadFromDisk(true, true);
+    } catch {
+      // File may have been deleted concurrently; statBatch missing handling marks the tab.
     }
-    await this.loadFromDisk(true, true);
   }
 
   private async loadFromDisk(preserveViewport: boolean, flashUpdated = false): Promise<void> {
@@ -447,7 +459,7 @@ export class FileEditorTab implements PanelBodyTab {
       }
 
       const text = res.text ?? "";
-      const normalizedDoc = this.baseEOL === "crlf" ? text.replace(/\r\n/g, "\n") : text;
+      const normalizedDoc = text.replace(/\r\n?/g, "\n");
       const readOnly = !this.opts.editable || Boolean(res.truncated) || res.size > MAX_EDITABLE_BYTES;
 
       this.clearBanners();
@@ -534,13 +546,6 @@ export class FileEditorTab implements PanelBodyTab {
         EditorView.editable.of(!readOnly),
       ]),
       keymap.of([
-        {
-          key: "Mod-s",
-          run: () => {
-            void this.save(false);
-            return true;
-          },
-        },
         {
           key: "Ctrl-g",
           run: (v) => gotoLine(v),

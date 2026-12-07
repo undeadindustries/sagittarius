@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -230,17 +231,33 @@ func (s *Server) workspaceFileStateRegistries(ref protocol.FSRef, relPath string
 		}
 	}
 
+	type sessionReg struct {
+		id  string
+		reg *tools.FileStateRegistry
+	}
 	s.mu.Lock()
-	var regs []*tools.FileStateRegistry
-	for _, ms := range s.sessions {
+	var pairs []sessionReg
+	for sid, ms := range s.sessions {
 		if ms == nil || ms.eng == nil || ms.eng.Workspace.Key() != targetKey {
 			continue
 		}
 		if ms.eng.Runtime != nil && ms.eng.Runtime.FileState() != nil {
-			regs = append(regs, ms.eng.Runtime.FileState())
+			pairs = append(pairs, sessionReg{id: sid, reg: ms.eng.Runtime.FileState()})
 		}
 	}
 	s.mu.Unlock()
+
+	slices.SortFunc(pairs, func(a, b sessionReg) int {
+		return strings.Compare(a.id, b.id)
+	})
+	regs := make([]*tools.FileStateRegistry, 0, len(pairs))
+	seen := make(map[*tools.FileStateRegistry]bool, len(pairs))
+	for _, p := range pairs {
+		if !seen[p.reg] {
+			seen[p.reg] = true
+			regs = append(regs, p.reg)
+		}
+	}
 	return regs, guessAbs
 }
 

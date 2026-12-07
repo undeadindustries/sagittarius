@@ -19,6 +19,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/undeadindustries/sagittarius/internal/tools"
@@ -614,67 +615,125 @@ func newUploadID() string {
 	return hex.EncodeToString(b[:])
 }
 
-func (s *Server) resolveConfinedWriteRel(r *os.Root, rel, origPath string) (string, error) {
-	if r == nil {
+const maxConfinedSymlinkHops = 40
+
+// resolveConfinedMutateRel resolves intra-root symlinks component-by-component
+// inside r (following the leaf only when followLeaf is true) and re-checks
+// protected write policies on the resolved path. Any symlink hop inside wsRoot
+// is checked directly against tools.IsProtectedEditPath without the
+// isAllowedHostTrashWrite exemption so symlinks cannot target .sagittarius/trash.
+func (s *Server) resolveConfinedMutateRel(r *os.Root, rel, origPath string, followLeaf bool) (string, error) {
+	if r == nil || rel == "." {
 		return rel, nil
 	}
 	s.policyMu.RLock()
 	wsRoot := s.sandbox.wsRoot
 	globs := slices.Clone(s.sandbox.protectedGlobs)
 	var mountAbs string
+	var isWorkspaceMount bool
 	for _, m := range s.sandbox.mounts {
 		if m.root == r {
 			mountAbs = m.abs
+			isWorkspaceMount = m.workspace
 			break
 		}
 	}
 	s.policyMu.RUnlock()
 
-	lfi, lErr := r.Lstat(rel)
-	if lErr != nil {
-		if isRootEscapeError(lErr) {
-			return "", rpcPermDenied(fmt.Sprintf("write %s: path escapes confined root", origPath))
+	slashRel := filepath.ToSlash(filepath.Clean(rel))
+	queue := strings.Split(slashRel, "/")
+	cur := make([]string, 0, len(queue))
+	hops := 0
+	hadSymlink := false
+
+	for len(queue) > 0 {
+		seg := queue[0]
+		queue = queue[1:]
+		if seg == "" || seg == "." {
+			continue
 		}
-		return rel, nil
+		if seg == ".." {
+			if len(cur) == 0 {
+				return "", rpcPermDenied(fmt.Sprintf("%s: path escapes confined root", origPath))
+			}
+			cur = cur[:len(cur)-1]
+			continue
+		}
+
+		isLeaf := len(queue) == 0
+		candOS := filepath.Join(append(slices.Clone(cur), seg)...)
+
+		if isLeaf && !followLeaf {
+			if _, lErr := r.Lstat(candOS); lErr != nil {
+				if isRootEscapeError(lErr) {
+					return "", rpcPermDenied(fmt.Sprintf("%s: path escapes confined root", origPath))
+				}
+			}
+			cur = append(cur, seg)
+			break
+		}
+
+		lfi, lErr := r.Lstat(candOS)
+		if lErr != nil {
+			if isRootEscapeError(lErr) {
+				return "", rpcPermDenied(fmt.Sprintf("%s: path escapes confined root", origPath))
+			}
+			if errors.Is(lErr, fs.ErrNotExist) || errors.Is(lErr, syscall.ENOTDIR) {
+				cur = append(cur, seg)
+				for len(queue) > 0 {
+					rem := queue[0]
+					queue = queue[1:]
+					if rem == "" || rem == "." {
+						continue
+					}
+					if rem == ".." {
+						if len(cur) == 0 {
+							return "", rpcPermDenied(fmt.Sprintf("%s: symlink escapes confined root", origPath))
+						}
+						cur = cur[:len(cur)-1]
+						continue
+					}
+					cur = append(cur, rem)
+				}
+				break
+			}
+			return "", classifyFSError("resolve", origPath, lErr)
+		}
+
+		if lfi.Mode()&fs.ModeSymlink != 0 {
+			hadSymlink = true
+			hops++
+			if hops > maxConfinedSymlinkHops {
+				return "", rpcPermDenied(fmt.Sprintf("%s: too many symlink hops", origPath))
+			}
+			linkTarget, rlErr := r.Readlink(candOS)
+			if rlErr != nil {
+				return "", classifyFSError("resolve", origPath, rlErr)
+			}
+			targetSlash := filepath.ToSlash(linkTarget)
+			if strings.HasPrefix(targetSlash, "/") || filepath.IsAbs(linkTarget) || (len(targetSlash) >= 2 && ((targetSlash[0] >= 'a' && targetSlash[0] <= 'z') || (targetSlash[0] >= 'A' && targetSlash[0] <= 'Z')) && targetSlash[1] == ':') {
+				return "", rpcPermDenied(fmt.Sprintf("%s: symlink escapes confined root", origPath))
+			}
+			queue = append(strings.Split(targetSlash, "/"), queue...)
+			continue
+		}
+
+		cur = append(cur, seg)
 	}
-	if lfi.Mode()&fs.ModeSymlink == 0 {
-		return rel, nil
+
+	if len(cur) == 0 {
+		return ".", nil
 	}
-	// Symlink destination exists: verify via confined r.Stat that all hops stay
-	// inside r, then resolve to the underlying intra-root target and re-check
-	// protected write rules so a symlink to .git/hooks cannot bypass them.
-	if _, sErr := r.Stat(rel); sErr != nil {
-		if isRootEscapeError(sErr) {
-			return "", rpcPermDenied(fmt.Sprintf("write %s: symlink escapes confined root", origPath))
-		}
-		linkTarget, rlErr := r.Readlink(rel)
-		if rlErr != nil {
-			return "", classifyFSError("write", origPath, sErr)
-		}
-		cand := linkTarget
-		if !filepath.IsAbs(cand) {
-			cand = filepath.Join(mountAbs, filepath.Dir(rel), cand)
-		}
-		cand = filepath.Clean(cand)
-		candRel, ok := relWithin(mountAbs, cand)
-		if !ok {
-			return "", rpcPermDenied(fmt.Sprintf("write %s: dangling symlink escapes confined root", origPath))
-		}
-		if isProtectedHostWrite(wsRoot, cand, globs) {
+	resolvedRel := filepath.Join(cur...)
+	if isWorkspaceMount && mountAbs != "" {
+		resolvedAbs := filepath.Join(mountAbs, resolvedRel)
+		if hadSymlink {
+			if tools.IsProtectedEditPath(wsRoot, resolvedAbs, globs) {
+				return "", rpcPermDenied(fmt.Sprintf("writing to protected path %q is not allowed", origPath))
+			}
+		} else if isProtectedHostWrite(wsRoot, resolvedAbs, globs) {
 			return "", rpcPermDenied(fmt.Sprintf("writing to protected path %q is not allowed", origPath))
 		}
-		return candRel, nil
-	}
-	resolved, eErr := filepath.EvalSymlinks(filepath.Join(mountAbs, rel))
-	if eErr != nil {
-		return "", classifyFSError("write", origPath, eErr)
-	}
-	resolvedRel, ok := relWithin(mountAbs, resolved)
-	if !ok {
-		return "", rpcPermDenied(fmt.Sprintf("write %s: symlink resolved outside confined root", origPath))
-	}
-	if isProtectedHostWrite(wsRoot, resolved, globs) {
-		return "", rpcPermDenied(fmt.Sprintf("writing to protected path %q is not allowed", origPath))
 	}
 	return resolvedRel, nil
 }
@@ -691,7 +750,7 @@ func (s *Server) handleWriteBegin(_ context.Context, raw json.RawMessage) (any, 
 		return nil, err
 	}
 	if r != nil {
-		rel, err = s.resolveConfinedWriteRel(r, rel, in.Path)
+		rel, err = s.resolveConfinedMutateRel(r, rel, in.Path, true)
 		if err != nil {
 			return nil, err
 		}
@@ -792,7 +851,7 @@ func (s *Server) handleWriteCommit(_ context.Context, raw json.RawMessage) (any,
 	up.file = nil
 
 	if up.root != nil {
-		finalDst, dErr := s.resolveConfinedWriteRel(up.root, up.dstPath, up.dstPath)
+		finalDst, dErr := s.resolveConfinedMutateRel(up.root, up.dstPath, up.dstPath, true)
 		if dErr != nil {
 			abortUpload(up)
 			return nil, dErr
@@ -848,6 +907,10 @@ func (s *Server) handleMkdirAll(_ context.Context, raw json.RawMessage) (any, er
 		if rel == "." {
 			return protocol.OKResult{OK: true}, nil
 		}
+		rel, err = s.resolveConfinedMutateRel(r, rel, in.Path, true)
+		if err != nil {
+			return nil, err
+		}
 		err = r.MkdirAll(rel, mode)
 	} else {
 		err = os.MkdirAll(rel, mode)
@@ -872,6 +935,10 @@ func (s *Server) handleRemove(_ context.Context, raw json.RawMessage) (any, erro
 	if r != nil {
 		if rel == "." {
 			return nil, rpcPermDenied("cannot remove confined root directory")
+		}
+		rel, err = s.resolveConfinedMutateRel(r, rel, in.Path, false)
+		if err != nil {
+			return nil, err
 		}
 		err = r.Remove(rel)
 	} else {
@@ -901,6 +968,14 @@ func (s *Server) handleRename(_ context.Context, raw json.RawMessage) (any, erro
 		if oldRoot != nil || newRoot != nil {
 			if oldRoot != newRoot || oldRel == "." || newRel == "." {
 				return nil, rpcPermDenied("rename across confined roots is not allowed")
+			}
+			oldRel, err = s.resolveConfinedMutateRel(oldRoot, oldRel, in.OldPath, false)
+			if err != nil {
+				return nil, err
+			}
+			newRel, err = s.resolveConfinedMutateRel(newRoot, newRel, in.NewPath, false)
+			if err != nil {
+				return nil, err
 			}
 			if rErr := oldRoot.Rename(oldRel, newRel); rErr != nil {
 				return nil, classifyFSError("rename", in.NewPath, rErr)

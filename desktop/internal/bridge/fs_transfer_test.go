@@ -5,11 +5,15 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"io"
 	"io/fs"
 	"net"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -55,6 +59,7 @@ type inMemFSDaemon struct {
 	dirs        map[string]bool
 	symlinks    map[string]string // rel -> linkTarget
 	trashed     map[string]string // trashId -> path
+	trashedData map[string][]byte // trashId -> original bytes
 	trashSeq    int
 	uploads     map[string]*inMemUpload
 	abortedIDs  []string
@@ -72,12 +77,13 @@ func newInMemFSDaemon(t *testing.T, root string) (*inMemFSDaemon, *client.Client
 	t.Cleanup(cancel)
 
 	d := &inMemFSDaemon{
-		root:     root,
-		files:    make(map[string][]byte),
-		dirs:     map[string]bool{"": true},
-		symlinks: make(map[string]string),
-		trashed:  make(map[string]string),
-		uploads:  make(map[string]*inMemUpload),
+		root:        root,
+		files:       make(map[string][]byte),
+		dirs:        map[string]bool{"": true},
+		symlinks:    make(map[string]string),
+		trashed:     make(map[string]string),
+		trashedData: make(map[string][]byte),
+		uploads:     make(map[string]*inMemUpload),
 	}
 
 	c1, c2 := net.Pipe()
@@ -201,14 +207,54 @@ func newInMemFSDaemon(t *testing.T, root string) (*inMemFSDaemon, *client.Client
 		defer d.mu.Unlock()
 		var items []protocol.FSTrashedItem
 		for _, p := range in.Paths {
+			if in.Permanent {
+				for k := range d.files {
+					if k == p || strings.HasPrefix(k, p+"/") {
+						delete(d.files, k)
+					}
+				}
+				for k := range d.dirs {
+					if k == p || strings.HasPrefix(k, p+"/") {
+						delete(d.dirs, k)
+					}
+				}
+				items = append(items, protocol.FSTrashedItem{Path: p, Kind: "file"})
+				continue
+			}
 			d.trashSeq++
 			tid := "t-mock-" + string(rune('0'+d.trashSeq))
 			d.trashed[tid] = p
+			if b, ok := d.files[p]; ok {
+				d.trashedData[tid] = append([]byte(nil), b...)
+			}
 			delete(d.files, p)
 			delete(d.dirs, p)
 			items = append(items, protocol.FSTrashedItem{TrashID: tid, Path: p, Kind: "file"})
 		}
 		return protocol.FSTrashResult{Items: items}, nil
+	})
+
+	srv.Handle(protocol.MethodFSRestore, func(_ context.Context, raw json.RawMessage) (any, error) {
+		var in protocol.FSRestoreParams
+		_ = json.Unmarshal(raw, &in)
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		var out protocol.FSRestoreResult
+		for _, tid := range in.TrashIDs {
+			orig, ok := d.trashed[tid]
+			if !ok {
+				continue
+			}
+			if data, hasData := d.trashedData[tid]; hasData {
+				d.files[orig] = append([]byte(nil), data...)
+			} else {
+				d.dirs[orig] = true
+			}
+			delete(d.trashed, tid)
+			delete(d.trashedData, tid)
+			out.Restored = append(out.Restored, protocol.FSRestoredItem{TrashID: tid, Path: orig})
+		}
+		return out, nil
 	})
 
 	srv.Handle(protocol.MethodFSWriteBegin, func(_ context.Context, raw json.RawMessage) (any, error) {
@@ -345,12 +391,13 @@ func TestDropTokenTTLAndSingleUseAndSymlinkSkip(t *testing.T) {
 
 	host := &transferMockHost{}
 	svc := bridge.New(bridge.LaunchFlags{}, "test")
+	shell := bridge.BindShell(svc)
 	svc.SetDialForTest(nil, nowFn)
-	svc.AttachHost(host)
+	shell.AttachHost(host)
 	svc.AttachClientForTest(cli, protocol.InitializeResult{ProtocolVersion: 2})
 
 	// 1. Expired drop token after >60s is rejected.
-	tokExpired := svc.HandleFilesDropped([]string{bundleDir}, "src")
+	tokExpired := shell.HandleFilesDropped([]string{bundleDir}, "src")
 	if tokExpired == "" {
 		t.Fatal("HandleFilesDropped returned empty token")
 	}
@@ -370,7 +417,7 @@ func TestDropTokenTTLAndSingleUseAndSymlinkSkip(t *testing.T) {
 	if err := os.WriteFile(conflictSrc, []byte("new-content"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	tok := svc.HandleFilesDropped([]string{bundleDir, conflictSrc}, "src")
+	tok := shell.HandleFilesDropped([]string{bundleDir, conflictSrc}, "src")
 	prep, err := svc.FsPrepareDrop(context.Background(), bridge.FsPrepareDropParams{
 		Token:     tok,
 		Ref:       protocol.FSRef{Root: wsRoot},
@@ -438,7 +485,7 @@ func TestDownloadZipStoresSymlinksWithoutFollowingAndRevealLocalOnly(t *testing.
 	zipDest := filepath.Join(outDir, "folder.zip")
 	host := &transferMockHost{saveDest: zipDest}
 	svc := bridge.New(bridge.LaunchFlags{}, "test")
-	svc.AttachHost(host)
+	bridge.BindShell(svc).AttachHost(host)
 	svc.AttachClientForTest(cli, protocol.InitializeResult{ProtocolVersion: 2})
 
 	dlRes, err := svc.FsDownload(context.Background(), bridge.FsDownloadParams{
@@ -519,10 +566,11 @@ func TestCancelInFlightUploadAbortsDaemonStaging(t *testing.T) {
 	daemon.chunkGateCh = make(chan struct{})
 
 	svc := bridge.New(bridge.LaunchFlags{}, "test")
-	svc.AttachHost(&transferMockHost{})
+	shell := bridge.BindShell(svc)
+	shell.AttachHost(&transferMockHost{})
 	svc.AttachClientForTest(cli, protocol.InitializeResult{ProtocolVersion: 2})
 
-	tok := svc.HandleFilesDropped([]string{bigFile}, "")
+	tok := shell.HandleFilesDropped([]string{bigFile}, "")
 	doneCh := make(chan error, 1)
 	go func() {
 		_, err := svc.FsUploadDropped(context.Background(), bridge.FsUploadDroppedParams{
@@ -556,5 +604,174 @@ func TestCancelInFlightUploadAbortsDaemonStaging(t *testing.T) {
 	daemon.mu.Unlock()
 	if aborted != 1 {
 		t.Fatalf("daemon abortedIDs = %d, want 1", aborted)
+	}
+}
+
+func TestServiceDoesNotExportHostOnlyMethodsToWebView(t *testing.T) {
+	t.Parallel()
+
+	forbidden := map[string]bool{
+		"HandleFilesDropped":        true,
+		"AttachHost":                true,
+		"HandleSecondInstance":      true,
+		"CheckCanCloseOrEmitPrompt": true,
+		"Close":                     true,
+	}
+
+	svcType := reflect.TypeFor[*bridge.Service]()
+	for i := 0; i < svcType.NumMethod(); i++ {
+		name := svcType.Method(i).Name
+		if forbidden[name] {
+			t.Fatalf("SECURITY BUG: host-only method %q is exported on Wails-bound *bridge.Service", name)
+		}
+	}
+
+	// Also verify production source files never export *ForTest or host-only methods on *Service.
+	entries, err := os.ReadDir(".")
+	if err != nil {
+		t.Fatalf("ReadDir: %v", err)
+	}
+	fset := token.NewFileSet()
+	for _, de := range entries {
+		if de.IsDir() || !strings.HasSuffix(de.Name(), ".go") || strings.HasSuffix(de.Name(), "_test.go") {
+			continue
+		}
+		fileAST, pErr := parser.ParseFile(fset, de.Name(), nil, 0)
+		if pErr != nil {
+			t.Fatalf("ParseFile(%s): %v", de.Name(), pErr)
+		}
+		for _, decl := range fileAST.Decls {
+			fn, ok := decl.(*ast.FuncDecl)
+			if !ok || fn.Recv == nil || len(fn.Recv.List) == 0 || !fn.Name.IsExported() {
+				continue
+			}
+			recv := fn.Recv.List[0].Type
+			if star, ok := recv.(*ast.StarExpr); ok {
+				recv = star.X
+			}
+			ident, ok := recv.(*ast.Ident)
+			if !ok || ident.Name != "Service" {
+				continue
+			}
+			if forbidden[fn.Name.Name] || strings.HasSuffix(fn.Name.Name, "ForTest") {
+				t.Fatalf("SECURITY BUG: production file %s exports %s on *Service", de.Name(), fn.Name.Name)
+			}
+		}
+	}
+}
+
+func TestCancelReplaceUploadRestoresOriginalFile(t *testing.T) {
+	t.Parallel()
+
+	srcDir := t.TempDir()
+	replacementSrc := filepath.Join(srcDir, "existing.txt")
+	if err := os.WriteFile(replacementSrc, bytes.Repeat([]byte("NEW"), 32*1024), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	wsRoot := t.TempDir()
+	daemon, cli := newInMemFSDaemon(t, wsRoot)
+	daemon.dirs["src"] = true
+	daemon.files["src/existing.txt"] = []byte("PRECIOUS-ORIGINAL")
+	daemon.chunkGateCh = make(chan struct{})
+
+	svc := bridge.New(bridge.LaunchFlags{}, "test")
+	shell := bridge.BindShell(svc)
+	shell.AttachHost(&transferMockHost{})
+	svc.AttachClientForTest(cli, protocol.InitializeResult{ProtocolVersion: 2})
+
+	tok := shell.HandleFilesDropped([]string{replacementSrc}, "src")
+	doneCh := make(chan error, 1)
+	go func() {
+		_, err := svc.FsUploadDropped(context.Background(), bridge.FsUploadDroppedParams{
+			Token:     tok,
+			JobID:     "cancel-replace",
+			Ref:       protocol.FSRef{Root: wsRoot},
+			TargetRel: "src",
+			Resolutions: map[string]string{
+				"src/existing.txt": "replace",
+			},
+		})
+		doneCh <- err
+	}()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		daemon.mu.Lock()
+		n := len(daemon.uploads)
+		daemon.mu.Unlock()
+		if n > 0 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	svc.FsCancelUpload("cancel-replace")
+	close(daemon.chunkGateCh)
+
+	if err := <-doneCh; err == nil {
+		t.Fatal("cancelled replace upload returned nil error")
+	}
+
+	daemon.mu.Lock()
+	restoredBody, exists := daemon.files["src/existing.txt"]
+	leftoverTrash := len(daemon.trashed)
+	daemon.mu.Unlock()
+	if !exists || string(restoredBody) != "PRECIOUS-ORIGINAL" {
+		t.Fatalf("src/existing.txt after cancelled replace = %q (exists=%v), want PRECIOUS-ORIGINAL", string(restoredBody), exists)
+	}
+	if leftoverTrash != 0 {
+		t.Fatalf("leftover trashed items = %d, want 0", leftoverTrash)
+	}
+}
+
+func TestFsOpenDefaultBlocksOutsideAndDirectorySymlinks(t *testing.T) {
+	t.Parallel()
+
+	wsRoot := t.TempDir()
+	outsideDir := t.TempDir()
+	outsideSecret := filepath.Join(outsideDir, "secret.sh")
+	if err := os.WriteFile(outsideSecret, []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	realInside := filepath.Join(wsRoot, "readme.txt")
+	if err := os.WriteFile(realInside, []byte("ok\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	insideLink := filepath.Join(wsRoot, "good-link.txt")
+	escapeLink := filepath.Join(wsRoot, "escape-link.txt")
+	if err := os.Symlink("readme.txt", insideLink); err != nil {
+		t.Skipf("symlink unsupported: %v", err)
+	}
+	if err := os.Symlink(outsideSecret, escapeLink); err != nil {
+		t.Fatal(err)
+	}
+
+	daemon, cli := newInMemFSDaemon(t, wsRoot)
+	daemon.files["readme.txt"] = []byte("ok\n")
+	daemon.symlinks["escape-link.txt"] = outsideSecret
+
+	host := &transferMockHost{}
+	svc := bridge.New(bridge.LaunchFlags{}, "test")
+	bridge.BindShell(svc).AttachHost(host)
+	svc.AttachClientForTest(cli, protocol.InitializeResult{ProtocolVersion: 2})
+
+	if err := svc.FsOpenDefault(context.Background(), bridge.FsLocalOpenParams{
+		Ref:  protocol.FSRef{Root: wsRoot},
+		Path: "escape-link.txt",
+	}); err == nil {
+		t.Fatal("FsOpenDefault on outside symlink succeeded, want error")
+	}
+	if len(host.openedApps) != 0 {
+		t.Fatalf("openedApps after blocked symlink = %v, want empty", host.openedApps)
+	}
+
+	if err := svc.FsOpenDefault(context.Background(), bridge.FsLocalOpenParams{
+		Ref:  protocol.FSRef{Root: wsRoot},
+		Path: "readme.txt",
+	}); err != nil {
+		t.Fatalf("FsOpenDefault on regular workspace file: %v", err)
+	}
+	if len(host.openedApps) != 1 {
+		t.Fatalf("openedApps = %v, want 1 entry", host.openedApps)
 	}
 }

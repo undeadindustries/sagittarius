@@ -512,9 +512,9 @@ func mapFSError(op, rel string, err error) error {
 	msg := err.Error()
 	lower := strings.ToLower(msg)
 	switch {
-	case strings.Contains(lower, "escapes from parent") || strings.Contains(lower, "outside the trusted workspace"):
+	case strings.Contains(lower, "escapes from parent") || strings.Contains(lower, "outside the trusted workspace") || strings.Contains(lower, "resolves outside the trusted workspace"):
 		return rpcErr(protocol.ErrCodePermissionDenied, fmt.Sprintf("%s %s: path escapes workspace root", op, rel))
-	case errors.Is(err, fs.ErrNotExist):
+	case errors.Is(err, fs.ErrNotExist), errors.Is(err, syscall.ENOTDIR):
 		return rpcErrWithKind(jsonrpc.ErrInvalidParams, "not_exist", fmt.Sprintf("%s %s: file does not exist", op, rel))
 	case errors.Is(err, fs.ErrPermission):
 		return rpcErrWithKind(protocol.ErrCodePermissionDenied, "permission", fmt.Sprintf("%s %s: permission denied", op, rel))

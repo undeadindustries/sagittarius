@@ -333,3 +333,62 @@ func TestDaemonFSStagedUploadLifecycleAndWorkspaceIsolation(t *testing.T) {
 		t.Fatalf("on-disk bytes = %q, err = %v", string(gotBytes), err)
 	}
 }
+
+func TestDaemonConcurrentMultiSessionFSWriteNeverDeadlocks(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("SAGITTARIUS_HOME", home)
+
+	workA, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	srv, err := NewServer(ServerOptions{SkipLoginShellEnv: true})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	t.Cleanup(func() { _ = srv.Close() })
+
+	c1, c2 := net.Pipe()
+	go srv.ServeStream(ctx, c1)
+	cli := client.New(c2)
+	go func() { _ = cli.Serve(ctx) }()
+	t.Cleanup(func() { _ = cli.Close() })
+
+	if _, err := cli.Initialize(ctx, protocol.PeerInfo{Name: "fs-lock-test", Version: "1"}); err != nil {
+		t.Fatalf("Initialize: %v", err)
+	}
+
+	refA := protocol.FSRef{Root: workA}
+
+	// Open three live sessions on the same workspace so workspaceFileStateRegistries
+	// locks >=3 distinct *tools.FileStateRegistry instances concurrently.
+	for range 3 {
+		if _, err := cli.SessionNew(ctx, protocol.SessionNewParams{Root: workA}); err != nil {
+			t.Fatalf("SessionNew: %v", err)
+		}
+	}
+
+	const workers = 16
+	errCh := make(chan error, workers)
+	for i := range workers {
+		go func(idx int) {
+			_, err := cli.FSWrite(ctx, protocol.FSWriteParams{
+				Ref:  refA,
+				Path: "shared.txt",
+				Text: "payload",
+				EOL:  "lf",
+			})
+			_ = idx
+			errCh <- err
+		}(i)
+	}
+	for range workers {
+		if err := <-errCh; err != nil {
+			t.Fatalf("concurrent FSWrite error: %v", err)
+		}
+	}
+}

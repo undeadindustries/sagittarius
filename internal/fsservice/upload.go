@@ -11,7 +11,6 @@ import (
 	"os"
 	"path"
 	"path/filepath"
-	"runtime"
 
 	"github.com/undeadindustries/sagittarius/internal/tools"
 	"github.com/undeadindustries/sagittarius/pkg/protocol"
@@ -47,19 +46,9 @@ func (b *LocalBackend) BeginUpload(ctx context.Context, in protocol.FSWriteBegin
 	if err := ctx.Err(); err != nil {
 		return nil, mapFSError("writeBegin", in.Path, err)
 	}
-	rel, err := cleanMutableRel(in.Path, runtime.GOOS == "windows", b.absRoot)
+	rel, targetRel, err := b.resolveMutableRel(in.Path, true)
 	if err != nil {
 		return nil, err
-	}
-	targetRel, err := b.resolveLocalWriteTargetRel(rel)
-	if err != nil {
-		return nil, err
-	}
-	if IsProtectedMutationRel(targetRel) {
-		return nil, rpcErr(protocol.ErrCodeFSProtected, fmt.Sprintf("%s points to a protected path", rel))
-	}
-	if _, cErr := cleanMutableRel(targetRel, runtime.GOOS == "windows", b.absRoot); cErr != nil {
-		return nil, cErr
 	}
 
 	perm := fs.FileMode(in.Mode) & fs.ModePerm
@@ -161,13 +150,19 @@ func (u *localUploadSession) Commit(ctx context.Context) (*protocol.FSWriteCommi
 		return nil, mapFSError("writeCommit", u.rel, cErr)
 	}
 
+	_, latestTargetRel, resolveErr := u.backend.resolveMutableRel(u.rel, true)
+	if resolveErr != nil {
+		_ = u.backend.osRoot.Remove(u.tmpOS)
+		return nil, resolveErr
+	}
+	latestTargetOS := toOSRel(latestTargetRel)
 	if !u.overwrite {
-		if existingFI, lErr := u.backend.osRoot.Lstat(u.targetOS); lErr == nil {
+		if existingFI, lErr := u.backend.osRoot.Lstat(latestTargetOS); lErr == nil {
 			_ = u.backend.osRoot.Remove(u.tmpOS)
 			return nil, fsConflictErr(u.rel, "", existingFI.ModTime().UnixNano())
 		}
 	}
-	if rErr := u.backend.osRoot.Rename(u.tmpOS, u.targetOS); rErr != nil {
+	if rErr := u.backend.osRoot.Rename(u.tmpOS, latestTargetOS); rErr != nil {
 		_ = u.backend.osRoot.Remove(u.tmpOS)
 		return nil, mapFSError("writeCommit", u.rel, rErr)
 	}
@@ -178,7 +173,7 @@ func (u *localUploadSession) Commit(ctx context.Context) (*protocol.FSWriteCommi
 	}
 	return &protocol.FSWriteCommitResult{
 		Entry:   st.Entry,
-		AbsPath: filepath.Join(u.backend.absRoot, filepath.FromSlash(u.targetRel)),
+		AbsPath: filepath.Join(u.backend.absRoot, filepath.FromSlash(latestTargetRel)),
 	}, nil
 }
 
@@ -219,7 +214,7 @@ func (b *HostBackend) BeginUpload(ctx context.Context, in protocol.FSWriteBeginP
 	if err != nil {
 		return nil, err
 	}
-	return runWithCtx(ctx, func() (UploadSession, error) {
+	return runHostOp(ctx, b, func() (UploadSession, error) {
 		targetAbs, tErr := b.resolveNewTargetAbs(rel)
 		if tErr != nil {
 			return nil, tErr
@@ -232,6 +227,9 @@ func (b *HostBackend) BeginUpload(ctx context.Context, in protocol.FSWriteBeginP
 			resolvedAbs, rErr := b.ws.ResolvePath(rel)
 			if rErr != nil {
 				return nil, mapFSError("writeBegin", rel, rErr)
+			}
+			if pErr := b.checkMutableResolvedAbs(rel, resolvedAbs); pErr != nil {
+				return nil, pErr
 			}
 			targetAbs = resolvedAbs
 			fi, sErr := b.host.Stat(targetAbs)
@@ -295,6 +293,10 @@ func (u *hostUploadSession) WriteChunk(ctx context.Context, offset int64, data [
 		return nil
 	}
 	if u.staged != nil {
+		if err := u.backend.acquireOp(); err != nil {
+			return err
+		}
+		defer u.backend.releaseOp()
 		if err := u.staged.WriteChunk(ctx, data); err != nil {
 			return mapFSError("writeChunk", u.rel, err)
 		}
@@ -314,7 +316,7 @@ func (u *hostUploadSession) Commit(ctx context.Context) (*protocol.FSWriteCommit
 		return nil, rpcErr(jsonrpc.ErrInvalidParams, "upload is already closed")
 	}
 	u.closed = true
-	return runWithCtx(ctx, func() (*protocol.FSWriteCommitResult, error) {
+	return runHostOp(ctx, u.backend, func() (*protocol.FSWriteCommitResult, error) {
 		if !u.overwrite {
 			if fi, sErr := u.backend.host.Lstat(u.targetAbs); sErr == nil {
 				if u.staged != nil {
@@ -353,7 +355,10 @@ func (u *hostUploadSession) Abort(ctx context.Context) error {
 	u.closed = true
 	u.fallback.Reset()
 	if u.staged != nil {
-		_ = u.staged.Abort(ctx)
+		if u.backend.acquireOp() == nil {
+			defer u.backend.releaseOp()
+			_ = u.staged.Abort(ctx)
+		}
 	}
 	return nil
 }

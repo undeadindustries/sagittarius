@@ -134,3 +134,47 @@ test("WorkspaceFileOpsHistory round-trips drop upload with replaced trash items"
   assert.equal(files.has("src/dropped.ts"), true);
   assert.equal(files.has("src/a.ts"), true);
 });
+
+test("WorkspaceFileOpsHistory rolls back partial batch-rename undo on conflict and supports undoSpecific", async () => {
+  const { files, driver } = createFakeDriver();
+  const hist = new WorkspaceFileOpsHistory();
+  const ws = "/repo";
+
+  await driver.rename("src/a.ts", "dst/a.ts");
+  await driver.rename("src/b.ts", "dst/b.ts");
+  const op1 = {
+    kind: "rename",
+    moves: [
+      { from: "src/a.ts", to: "dst/a.ts" },
+      { from: "src/b.ts", to: "dst/b.ts" },
+    ],
+  };
+  hist.record(ws, op1);
+
+  // Create external conflict at src/a.ts so item 2 works (dst/b.ts -> src/b.ts) then item 1 fails!
+  files.add("src/a.ts");
+  await assert.rejects(() => hist.undo(ws, driver), /conflict/);
+  // dst/b.ts must have been rolled back so retry works cleanly once blocker is cleared!
+  assert.equal(files.has("dst/b.ts"), true);
+  assert.equal(files.has("src/b.ts"), false);
+
+  files.delete("src/a.ts");
+  await hist.undo(ws, driver);
+  assert.equal(files.has("src/a.ts"), true);
+  assert.equal(files.has("src/b.ts"), true);
+
+  // undoSpecific refuses to undo a superseded op when a newer op is on top.
+  await driver.create("src/first.ts");
+  const firstOp = { kind: "create", createdPath: "src/first.ts", entryKind: "file" };
+  hist.record(ws, firstOp);
+  await driver.create("src/second.ts");
+  const secondOp = { kind: "create", createdPath: "src/second.ts", entryKind: "file" };
+  hist.record(ws, secondOp);
+
+  const skipped = await hist.undoSpecific(ws, firstOp, driver);
+  assert.equal(skipped, null);
+  assert.equal(files.has("src/second.ts"), true);
+  const applied = await hist.undoSpecific(ws, secondOp, driver);
+  assert.ok(applied);
+  assert.equal(files.has("src/second.ts"), false);
+});

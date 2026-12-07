@@ -63,7 +63,7 @@ func (p *textPickerHost) PickTextFile(_, _ string) (string, error) { return p.pa
 func TestPickPromptFileCancelledReturnsZero(t *testing.T) {
 	t.Parallel()
 	s := bridge.New(bridge.LaunchFlags{}, "test")
-	s.AttachHost(&textPickerHost{})
+	bridge.BindShell(s).AttachHost(&textPickerHost{})
 	got, err := s.PickPromptFile()
 	if err != nil || got != (bridge.PickedPromptFile{}) {
 		t.Fatalf("cancelled pick = %+v, %v; want zero, nil", got, err)

@@ -11,6 +11,7 @@ import {
 import {
   WorkspaceFileOpsHistory,
   describeFileOp,
+  type FileOpRecord,
   type FileOpsDriver,
 } from "./file_ops.ts";
 import type { FileTree } from "./file_tree.ts";
@@ -20,7 +21,7 @@ import { UndoToastStack, openRecentlyDeletedDialog } from "./recently_deleted_di
 import type { RightPanel } from "./right_panel.ts";
 import { openRowMenu, type RowMenuItem } from "./rowmenu.ts";
 import { rpc } from "./rpc.ts";
-import type { FilesDroppedEvent, UploadProgressEvent } from "./types.ts";
+import type { FSRef, FilesDroppedEvent, UploadProgressEvent } from "./types.ts";
 
 const LARGE_DROP_CONFIRM_BYTES = 500 * 1024 * 1024;
 
@@ -39,6 +40,7 @@ export interface ExplorerActionsDeps {
   onRevealLocal?(relPath: string): void;
   onOpenExternalLocal?(relPath: string): void;
   onDownloadPaths?(relPaths: string[]): void;
+  onRemapWorkspacePaths?(wsKey: string, fromRel: string, toRel: string): void;
   onToast(msg: string, isError?: boolean): void;
 }
 
@@ -241,25 +243,30 @@ export class ExplorerActionsController {
   }
 
   public async requestNewItem(parentDirRel: string, kind: "file" | "dir"): Promise<void> {
-    if (!this.deps.getWorkspaceKey()) return;
+    const wsKey = this.deps.getWorkspaceKey();
+    const ref = this.deps.fsClient.getRef();
+    if (!wsKey || !ref) return;
+    const pinnedRef: FSRef = { ...ref };
     this.deps.rightPanel.setCollapsed(false);
+    this.deps.rightPanel.setTreeHidden(false);
     await this.deps.fileTree.beginInlineCreate(
       parentDirRel,
       kind,
       this.deps.isWindowsTargetHost(),
       async (createdRel) => {
         try {
-          const res = await this.deps.fsClient.create(createdRel, kind);
+          const res = await this.deps.fsClient.create(createdRel, kind, pinnedRef);
           if (!res) return false;
-          const wsKey = this.deps.getWorkspaceKey();
-          const op = { kind: "create" as const, createdPath: res.entry.path, entryKind: kind };
+          const op: FileOpRecord = { kind: "create", createdPath: res.entry.path, entryKind: kind };
           this.history.record(wsKey, op);
-          await this.deps.fileTree.refreshDirsForPaths([res.entry.path]);
-          await this.deps.fileTree.revealPath(res.entry.path);
-          if (kind === "file") {
-            this.deps.openFile(res.entry.path, true);
+          if (this.deps.getWorkspaceKey() === wsKey) {
+            await this.deps.fileTree.refreshDirsForPaths([res.entry.path]);
+            await this.deps.fileTree.revealPath(res.entry.path);
+            if (kind === "file") {
+              this.deps.openFile(res.entry.path, true);
+            }
           }
-          this.notifyUndoableOp(describeFileOp(op, "do"));
+          this.notifyUndoableOp(wsKey, pinnedRef, op, describeFileOp(op, "do"));
           return true;
         } catch (err) {
           this.deps.onToast(`Create failed: ${formatError(err)}`, true);
@@ -270,22 +277,27 @@ export class ExplorerActionsController {
   }
 
   public async requestRename(relPath: string): Promise<void> {
-    if (!this.deps.getWorkspaceKey()) return;
+    const wsKey = this.deps.getWorkspaceKey();
+    const ref = this.deps.fsClient.getRef();
+    if (!wsKey || !ref) return;
+    const pinnedRef: FSRef = { ...ref };
+    this.deps.rightPanel.setTreeHidden(false);
     await this.deps.fileTree.beginInlineRename(
       relPath,
       this.deps.isWindowsTargetHost(),
       async (nextRel) => {
         try {
-          const res = await this.deps.fsClient.rename(relPath, nextRel, false);
+          const res = await this.deps.fsClient.rename(relPath, nextRel, false, pinnedRef);
           if (!res) return false;
-          this.applyPathRemap(relPath, res.entry.path);
-          const wsKey = this.deps.getWorkspaceKey();
-          const op = { kind: "rename" as const, moves: [{ from: relPath, to: res.entry.path }] };
+          this.applyPathRemap(wsKey, relPath, res.entry.path);
+          const op: FileOpRecord = { kind: "rename", moves: [{ from: relPath, to: res.entry.path }] };
           this.history.record(wsKey, op);
-          await this.deps.fileTree.refreshDirsForPaths([relPath, res.entry.path]);
-          this.deps.fileTree.model.selectSingle(res.entry.path);
-          this.deps.fileTree.renderNow();
-          this.notifyUndoableOp(describeFileOp(op, "do"));
+          if (this.deps.getWorkspaceKey() === wsKey) {
+            await this.deps.fileTree.refreshDirsForPaths([relPath, res.entry.path]);
+            this.deps.fileTree.model.selectSingle(res.entry.path);
+            this.deps.fileTree.renderNow();
+          }
+          this.notifyUndoableOp(wsKey, pinnedRef, op, describeFileOp(op, "do"));
           return true;
         } catch (err) {
           this.deps.onToast(`Rename failed: ${formatError(err)}`, true);
@@ -296,7 +308,10 @@ export class ExplorerActionsController {
   }
 
   public async requestDelete(roots: readonly string[]): Promise<void> {
-    if (roots.length === 0 || !this.deps.getWorkspaceKey()) return;
+    const wsKey = this.deps.getWorkspaceKey();
+    const ref = this.deps.fsClient.getRef();
+    if (roots.length === 0 || !wsKey || !ref) return;
+    const pinnedRef: FSRef = { ...ref };
 
     const dirtyOpen = this.findDirtyTabsUnderPaths(roots);
     const listText = formatConfirmPathList(roots, 10);
@@ -315,17 +330,19 @@ export class ExplorerActionsController {
     if (!confirmed) return;
 
     try {
-      const res = await this.deps.fsClient.trash([...roots], false);
+      const res = await this.deps.fsClient.trash([...roots], false, pinnedRef);
       if (!res) return;
       const trashed = res.items
         .filter((it): it is { trashId: string; path: string; kind: string; bytes: number } => Boolean(it.trashId))
         .map((it) => ({ path: it.path, trashId: it.trashId }));
-      this.markTabsUnderPathsDeleted(roots, true);
-      await this.deps.fileTree.refreshDirsForPaths(roots);
+      if (this.deps.getWorkspaceKey() === wsKey) {
+        this.markTabsUnderPathsDeleted(roots, true);
+        await this.deps.fileTree.refreshDirsForPaths(roots);
+      }
       if (trashed.length > 0) {
-        const op = { kind: "trash" as const, trashed };
-        this.history.record(this.deps.getWorkspaceKey(), op);
-        this.notifyUndoableOp(describeFileOp(op, "do"));
+        const op: FileOpRecord = { kind: "trash", trashed };
+        this.history.record(wsKey, op);
+        this.notifyUndoableOp(wsKey, pinnedRef, op, describeFileOp(op, "do"));
       }
     } catch (err) {
       const msg = formatError(err);
@@ -338,9 +355,11 @@ export class ExplorerActionsController {
         });
         if (!permOk) return;
         try {
-          await this.deps.fsClient.trash([...roots], true);
-          this.markTabsUnderPathsDeleted(roots, true);
-          await this.deps.fileTree.refreshDirsForPaths(roots);
+          await this.deps.fsClient.trash([...roots], true, pinnedRef);
+          if (this.deps.getWorkspaceKey() === wsKey) {
+            this.markTabsUnderPathsDeleted(roots, true);
+            await this.deps.fileTree.refreshDirsForPaths(roots);
+          }
           this.deps.onToast(`Permanently deleted ${noun}.`);
         } catch (permErr) {
           this.deps.onToast(`Permanent delete failed: ${formatError(permErr)}`, true);
@@ -353,17 +372,19 @@ export class ExplorerActionsController {
 
   public async duplicatePaths(roots: readonly string[]): Promise<void> {
     const wsKey = this.deps.getWorkspaceKey();
-    if (!wsKey || roots.length === 0) return;
+    const ref = this.deps.fsClient.getRef();
+    if (!wsKey || !ref || roots.length === 0) return;
+    const pinnedRef: FSRef = { ...ref };
 
     const copies: Array<{ from: string; to: string }> = [];
     const touched: string[] = [];
     try {
       for (const src of roots) {
         const parent = parentDirRel(src);
-        const siblings = await this.fetchSiblingNames(parent);
+        const siblings = await this.fetchSiblingNames(parent, pinnedRef, wsKey);
         const dupName = nextDuplicateName(baseNameOfRel(src), siblings);
         const dst = joinRelPath(parent, dupName);
-        const res = await this.deps.fsClient.copy(src, dst);
+        const res = await this.deps.fsClient.copy(src, dst, pinnedRef);
         if (res) {
           copies.push({ from: src, to: res.entry.path });
           touched.push(res.entry.path);
@@ -371,15 +392,17 @@ export class ExplorerActionsController {
         }
       }
       if (copies.length > 0) {
-        const op = { kind: "copy" as const, copies };
+        const op: FileOpRecord = { kind: "copy", copies };
         this.history.record(wsKey, op);
-        await this.deps.fileTree.refreshDirsForPaths(touched);
-        const last = touched[touched.length - 1];
-        if (last) {
-          this.deps.fileTree.model.selectSingle(last);
-          this.deps.fileTree.renderNow();
+        if (this.deps.getWorkspaceKey() === wsKey) {
+          await this.deps.fileTree.refreshDirsForPaths(touched);
+          const last = touched[touched.length - 1];
+          if (last) {
+            this.deps.fileTree.model.selectSingle(last);
+            this.deps.fileTree.renderNow();
+          }
         }
-        this.notifyUndoableOp(describeFileOp(op, "do"));
+        this.notifyUndoableOp(wsKey, pinnedRef, op, describeFileOp(op, "do"));
       }
     } catch (err) {
       this.deps.onToast(`Duplicate failed: ${formatError(err)}`, true);
@@ -447,7 +470,9 @@ export class ExplorerActionsController {
 
   public async runUndo(): Promise<boolean> {
     const wsKey = this.deps.getWorkspaceKey();
-    if (!wsKey || !this.history.canUndo(wsKey)) return false;
+    const ref = this.deps.fsClient.getRef();
+    if (!wsKey || !ref || !this.history.canUndo(wsKey)) return false;
+    const pinnedRef: FSRef = { ...ref };
 
     const top = this.history.peekUndo(wsKey);
     if (top?.kind === "create") {
@@ -464,32 +489,66 @@ export class ExplorerActionsController {
     }
 
     try {
-      const undone = await this.history.undo(wsKey, this.buildDriver());
+      const undone = await this.history.undo(wsKey, this.buildDriver(wsKey, pinnedRef));
       if (!undone) return false;
-      await this.deps.fileTree.refreshAllExpanded();
+      if (this.deps.getWorkspaceKey() === wsKey) {
+        await this.deps.fileTree.refreshAllExpanded();
+      }
       const msg = describeFileOp(undone, "undo");
       this.deps.rightPanel.announce(msg);
       this.undoToasts.show(msg);
       return true;
     } catch (err) {
+      if (this.deps.getWorkspaceKey() === wsKey) {
+        void this.deps.fileTree.refreshAllExpanded();
+      }
       this.deps.onToast(formatError(err), true);
       return true;
     }
   }
 
+  private async runSpecificUndo(wsKey: string, pinnedRef: FSRef, expectedOp: FileOpRecord): Promise<void> {
+    if (this.history.peekUndo(wsKey) !== expectedOp) {
+      this.deps.onToast("A newer file change was made; undo the latest change first.");
+      return;
+    }
+    try {
+      const undone = await this.history.undoSpecific(wsKey, expectedOp, this.buildDriver(wsKey, pinnedRef));
+      if (!undone) return;
+      if (this.deps.getWorkspaceKey() === wsKey) {
+        await this.deps.fileTree.refreshAllExpanded();
+      }
+      const msg = describeFileOp(undone, "undo");
+      this.deps.rightPanel.announce(msg);
+      this.undoToasts.show(msg);
+    } catch (err) {
+      if (this.deps.getWorkspaceKey() === wsKey) {
+        void this.deps.fileTree.refreshAllExpanded();
+      }
+      this.deps.onToast(formatError(err), true);
+    }
+  }
+
   public async runRedo(): Promise<boolean> {
     const wsKey = this.deps.getWorkspaceKey();
-    if (!wsKey || !this.history.canRedo(wsKey)) return false;
+    const ref = this.deps.fsClient.getRef();
+    if (!wsKey || !ref || !this.history.canRedo(wsKey)) return false;
+    const pinnedRef: FSRef = { ...ref };
 
     try {
-      const redone = await this.history.redo(wsKey, this.buildDriver());
+      const redone = await this.history.redo(wsKey, this.buildDriver(wsKey, pinnedRef));
       if (!redone) return false;
-      await this.deps.fileTree.refreshAllExpanded();
+      if (this.deps.getWorkspaceKey() === wsKey) {
+        await this.deps.fileTree.refreshAllExpanded();
+      }
       const msg = describeFileOp(redone, "redo");
       this.deps.rightPanel.announce(msg);
       this.undoToasts.show(msg);
       return true;
     } catch (err) {
+      if (this.deps.getWorkspaceKey() === wsKey) {
+        void this.deps.fileTree.refreshAllExpanded();
+      }
       this.deps.onToast(formatError(err), true);
       return true;
     }
@@ -501,11 +560,13 @@ export class ExplorerActionsController {
     copy: boolean,
   ): Promise<void> {
     const wsKey = this.deps.getWorkspaceKey();
-    if (!wsKey || sources.length === 0) return;
+    const ref = this.deps.fsClient.getRef();
+    if (!wsKey || !ref || sources.length === 0) return;
+    const pinnedRef: FSRef = { ...ref };
 
     const cleanDest = destDirRel.replace(/^\/+|\/+$/g, "");
     try {
-      const siblings = await this.fetchSiblingNames(cleanDest);
+      const siblings = await this.fetchSiblingNames(cleanDest, pinnedRef, wsKey);
       if (copy) {
         const copies: Array<{ from: string; to: string }> = [];
         const touched: string[] = [];
@@ -516,7 +577,7 @@ export class ExplorerActionsController {
           }
           const name = nextPasteCopyName(baseNameOfRel(src), siblings);
           const dst = joinRelPath(cleanDest, name);
-          const res = await this.deps.fsClient.copy(src, dst);
+          const res = await this.deps.fsClient.copy(src, dst, pinnedRef);
           if (res) {
             copies.push({ from: src, to: res.entry.path });
             touched.push(res.entry.path);
@@ -524,10 +585,12 @@ export class ExplorerActionsController {
           }
         }
         if (copies.length > 0) {
-          const op = { kind: "copy" as const, copies };
+          const op: FileOpRecord = { kind: "copy", copies };
           this.history.record(wsKey, op);
-          await this.deps.fileTree.refreshDirsForPaths(touched);
-          this.notifyUndoableOp(describeFileOp(op, "do"));
+          if (this.deps.getWorkspaceKey() === wsKey) {
+            await this.deps.fileTree.refreshDirsForPaths(touched);
+          }
+          this.notifyUndoableOp(wsKey, pinnedRef, op, describeFileOp(op, "do"));
         }
         return;
       }
@@ -542,48 +605,57 @@ export class ExplorerActionsController {
           this.deps.onToast(`Cannot move "${src}" into itself.`, true);
           continue;
         }
-        const res = await this.deps.fsClient.rename(src, dst, false);
+        const res = await this.deps.fsClient.rename(src, dst, false, pinnedRef);
         if (res) {
-          this.applyPathRemap(src, res.entry.path);
+          this.applyPathRemap(wsKey, src, res.entry.path);
           moves.push({ from: src, to: res.entry.path });
           touched.push(src, res.entry.path);
           siblings.add(base);
         }
       }
       if (moves.length > 0) {
-        const op = { kind: "rename" as const, moves };
+        const op: FileOpRecord = { kind: "rename", moves };
         this.history.record(wsKey, op);
-        await this.deps.fileTree.refreshDirsForPaths(touched);
-        this.notifyUndoableOp(describeFileOp(op, "do"));
+        if (this.deps.getWorkspaceKey() === wsKey) {
+          await this.deps.fileTree.refreshDirsForPaths(touched);
+        }
+        this.notifyUndoableOp(wsKey, pinnedRef, op, describeFileOp(op, "do"));
       }
     } catch (err) {
+      if (this.deps.getWorkspaceKey() === wsKey) {
+        void this.deps.fileTree.refreshAllExpanded();
+      }
       this.deps.onToast(`${copy ? "Copy" : "Move"} failed: ${formatError(err)}`, true);
     }
   }
 
-  private buildDriver(): FileOpsDriver {
+  private buildDriver(wsKey: string, pinnedRef: FSRef): FileOpsDriver {
     return {
       create: async (relPath, kind) => {
-        await this.deps.fsClient.create(relPath, kind);
+        await this.deps.fsClient.create(relPath, kind, pinnedRef);
       },
       rename: async (from, to) => {
-        await this.deps.fsClient.rename(from, to, false);
-        this.applyPathRemap(from, to);
+        await this.deps.fsClient.rename(from, to, false, pinnedRef);
+        this.applyPathRemap(wsKey, from, to);
       },
       copy: async (from, to) => {
-        await this.deps.fsClient.copy(from, to);
+        await this.deps.fsClient.copy(from, to, pinnedRef);
       },
       trash: async (paths) => {
-        const res = await this.deps.fsClient.trash(paths, false);
-        this.markTabsUnderPaths(paths, true);
+        const res = await this.deps.fsClient.trash(paths, false, pinnedRef);
+        if (this.deps.getWorkspaceKey() === wsKey) {
+          this.markTabsUnderPaths(paths, true);
+        }
         return (res?.items ?? [])
           .filter((it): it is { trashId: string; path: string; kind: string; bytes: number } => Boolean(it.trashId))
           .map((it) => ({ path: it.path, trashId: it.trashId }));
       },
       restore: async (trashIds) => {
-        const res = await this.deps.fsClient.restore(trashIds, false);
+        const res = await this.deps.fsClient.restore(trashIds, false, pinnedRef);
         const restoredPaths = (res?.restored ?? []).map((r) => r.path);
-        this.markTabsUnderPaths(restoredPaths, false);
+        if (this.deps.getWorkspaceKey() === wsKey) {
+          this.markTabsUnderPaths(restoredPaths, false);
+        }
         return {
           restoredPaths,
           conflicts: res?.conflicts ?? [],
@@ -596,7 +668,12 @@ export class ExplorerActionsController {
     this.markTabsUnderPathsDeleted(paths, deleted);
   }
 
-  private applyPathRemap(fromRel: string, toRel: string): void {
+  private applyPathRemap(wsKey: string, fromRel: string, toRel: string): void {
+    if (this.deps.onRemapWorkspacePaths) {
+      this.deps.onRemapWorkspacePaths(wsKey, fromRel, toRel);
+      return;
+    }
+    if (this.deps.getWorkspaceKey() !== wsKey) return;
     for (const [, ctrl] of this.deps.rightPanel.getControllers()) {
       if (ctrl instanceof FileEditorTab) {
         if (ctrl.relPath === fromRel) {
@@ -629,19 +706,28 @@ export class ExplorerActionsController {
     }
   }
 
-  private async fetchSiblingNames(dirRel: string): Promise<Set<string>> {
-    if (!this.deps.fileTree.model.hasLoadedDir(dirRel)) {
-      const out = await this.deps.fsClient.list(dirRel);
-      if (out) {
-        this.deps.fileTree.model.setDirEntries(
-          dirRel,
-          out.res.entries ?? [],
-          out.res.total,
-          Boolean(out.res.truncated),
-        );
-      }
+  private async fetchSiblingNames(
+    dirRel: string,
+    pinnedRef: FSRef,
+    wsKey: string,
+  ): Promise<Set<string>> {
+    if (this.deps.getWorkspaceKey() === wsKey && this.deps.fileTree.model.hasLoadedDir(dirRel)) {
+      return this.deps.fileTree.model.getSiblingNames(dirRel);
     }
-    return this.deps.fileTree.model.getSiblingNames(dirRel);
+    const out = await this.deps.fsClient.list(dirRel, 0, 5000, pinnedRef);
+    const names = new Set<string>();
+    for (const e of out?.res.entries ?? []) {
+      names.add(e.name);
+    }
+    if (out && this.deps.getWorkspaceKey() === wsKey) {
+      this.deps.fileTree.model.setDirEntries(
+        dirRel,
+        out.res.entries ?? [],
+        out.res.total,
+        Boolean(out.res.truncated),
+      );
+    }
+    return names;
   }
 
   private async copyAbsolutePath(relPath: string): Promise<void> {
@@ -688,13 +774,14 @@ export class ExplorerActionsController {
   }
 
   public async handleNativeFilesDropped(ev: FilesDroppedEvent): Promise<void> {
-    const ref = this.deps.fsClient.getRef();
+    const rawRef = this.deps.fsClient.getRef();
     const wsKey = this.deps.getWorkspaceKey();
-    if (!ref || !wsKey) {
+    if (!rawRef || !wsKey) {
       await rpc.fsDiscardDrop(ev.token).catch(() => undefined);
       this.deps.onToast("Open a project before dropping files into the explorer.", true);
       return;
     }
+    const ref: FSRef = { ...rawRef };
     if (ev.tooManyEntries) {
       await rpc.fsDiscardDrop(ev.token).catch(() => undefined);
       this.deps.onToast("Drop exceeds the 10,000-entry safety limit.", true);
@@ -763,14 +850,16 @@ export class ExplorerActionsController {
       }
 
       if (res.uploadedTopPaths.length > 0) {
-        const op = {
-          kind: "upload" as const,
+        const op: FileOpRecord = {
+          kind: "upload",
           uploadedPaths: res.uploadedTopPaths,
           replaced: (res.replaced ?? []).map((r) => ({ path: r.path, trashId: r.trashId })),
         };
         this.history.record(wsKey, op);
-        await this.deps.fileTree.refreshDirsForPaths(res.uploadedTopPaths);
-        this.notifyUndoableOp(describeFileOp(op, "do"));
+        if (this.deps.getWorkspaceKey() === wsKey) {
+          await this.deps.fileTree.refreshDirsForPaths(res.uploadedTopPaths);
+        }
+        this.notifyUndoableOp(wsKey, ref, op, describeFileOp(op, "do"));
       } else if ((res.skipped ?? 0) > 0) {
         this.deps.onToast(`Skipped ${res.skipped} item(s).`);
       }
@@ -778,7 +867,9 @@ export class ExplorerActionsController {
       const msg = formatError(err);
       if (msg.toLowerCase().includes("canceled") || msg.toLowerCase().includes("cancelled")) {
         this.deps.onToast("Upload cancelled.");
-        await this.deps.fileTree.refreshAllExpanded();
+        if (this.deps.getWorkspaceKey() === wsKey) {
+          await this.deps.fileTree.refreshAllExpanded();
+        }
         return;
       }
       this.deps.onToast(`Upload failed: ${msg}`, true);
@@ -810,11 +901,11 @@ export class ExplorerActionsController {
     };
   }
 
-  private notifyUndoableOp(summary: string): void {
+  private notifyUndoableOp(wsKey: string, pinnedRef: FSRef, op: FileOpRecord, summary: string): void {
     const shortcut = this.deps.isMac ? "⌘Z" : "Ctrl+Z";
     this.deps.rightPanel.announce(`${summary}. Press ${shortcut} to undo.`);
     this.undoToasts.show(summary, () => {
-      void this.runUndo();
+      void this.runSpecificUndo(wsKey, pinnedRef, op);
     });
   }
 }

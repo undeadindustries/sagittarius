@@ -145,6 +145,18 @@ export class WorkspaceFileOpsHistory {
     }
   }
 
+  /** Executes undo only when expectedOp is still at the top of wsKey's undo stack. */
+  public async undoSpecific(
+    wsKey: string,
+    expectedOp: FileOpRecord,
+    driver: FileOpsDriver,
+  ): Promise<FileOpRecord | null> {
+    if (this.peekUndo(wsKey) !== expectedOp) {
+      return null;
+    }
+    return this.undo(wsKey, driver);
+  }
+
   /** Re-applies the top redo operation; preserves stack entry on conflict/error. */
   public async redo(wsKey: string, driver: FileOpsDriver): Promise<FileOpRecord | null> {
     const s = this.stacks.get(wsKey);
@@ -182,11 +194,23 @@ async function executeInverse(op: FileOpRecord, driver: FileOpsDriver): Promise<
       return { ...op, trashId: tid };
     }
     case "rename": {
-      for (let i = op.moves.length - 1; i >= 0; i--) {
-        const mv = op.moves[i];
-        if (mv) {
-          await driver.rename(mv.to, mv.from);
+      const completed: Array<{ from: string; to: string }> = [];
+      try {
+        for (let i = op.moves.length - 1; i >= 0; i--) {
+          const mv = op.moves[i];
+          if (mv) {
+            await driver.rename(mv.to, mv.from);
+            completed.push(mv);
+          }
         }
+      } catch (err) {
+        for (let j = completed.length - 1; j >= 0; j--) {
+          const done = completed[j];
+          if (done) {
+            await driver.rename(done.from, done.to).catch(() => undefined);
+          }
+        }
+        throw err;
       }
       return op;
     }
@@ -244,8 +268,20 @@ async function executeForwardAgain(op: FileOpRecord, driver: FileOpsDriver): Pro
       return op;
     }
     case "rename": {
-      for (const mv of op.moves) {
-        await driver.rename(mv.from, mv.to);
+      const completed: Array<{ from: string; to: string }> = [];
+      try {
+        for (const mv of op.moves) {
+          await driver.rename(mv.from, mv.to);
+          completed.push(mv);
+        }
+      } catch (err) {
+        for (let j = completed.length - 1; j >= 0; j--) {
+          const done = completed[j];
+          if (done) {
+            await driver.rename(done.to, done.from).catch(() => undefined);
+          }
+        }
+        throw err;
       }
       return op;
     }

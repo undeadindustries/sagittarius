@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/undeadindustries/sagittarius/internal/tools"
@@ -50,7 +51,7 @@ func classifyFSError(op, p string, err error) error {
 			Message: err.Error(),
 			Data:    errorData{Kind: "permission"},
 		}
-	case errors.Is(err, fs.ErrNotExist):
+	case errors.Is(err, fs.ErrNotExist), errors.Is(err, syscall.ENOTDIR):
 		return &jsonrpc.RPCError{
 			Code:    jsonrpc.ErrInternal,
 			Message: err.Error(),
