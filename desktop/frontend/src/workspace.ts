@@ -56,6 +56,7 @@ import {
 } from "./plan_card.ts";
 import { toPayload, type DraftComment } from "./plan_comments.ts";
 import { PlanViewerTab } from "./plan_viewer.ts";
+import { QuickOpenController } from "./quick_open.ts";
 import { openRowMenu, type RowMenuItem, type RowMenuPosition } from "./rowmenu.ts";
 import { parseSkewError, skewPrompt } from "./remote_status.ts";
 import { rpc } from "./rpc.ts";
@@ -278,6 +279,7 @@ export class WorkspaceController {
   private fsClient!: WorkspaceFSClient;
   private fileTree!: FileTree;
   private explorerActions!: ExplorerActionsController;
+  private quickOpen!: QuickOpenController;
   private dirMtimes = new Map<string, number>();
   private panelWorkspaces = new Map<string, WorkspacePanelState>();
   private syncedWorkspaceKey = "";
@@ -1043,6 +1045,9 @@ export class WorkspaceController {
       this.fileTree.model.setExcludePatterns(patterns);
       this.fileTree.scheduleRender();
     }
+    if (patterns.length > 0 && this.quickOpen) {
+      this.quickOpen.setExcludePatterns(patterns);
+    }
   }
 
   private applyFontSizes(uiPx: number, codePx: number): void {
@@ -1506,8 +1511,7 @@ export class WorkspaceController {
         this.fileTree.focus();
         break;
       case "quick-open":
-        this.rightPanel.openSurfaceTab(FILES_TAB_ID);
-        this.showToast("Quick Open ready in Files panel.");
+        await this.quickOpen.open();
         break;
       case "file-save": {
         const activeEd = this.getActiveFileEditor();
@@ -1898,6 +1902,9 @@ export class WorkspaceController {
       onRevealShortcut: () => {
         this.explorerActions.revealSelectedLocal();
       },
+      onDirsRefreshed: () => {
+        this.quickOpen?.invalidateCache();
+      },
     });
     this.explorerActions = new ExplorerActionsController({
       rootEl: this.rootEl,
@@ -1922,6 +1929,23 @@ export class WorkspaceController {
       },
       onDownloadPaths: (relPaths) => {
         void this.downloadWorkspacePaths(relPaths);
+      },
+      onToast: (msg, isErr) => this.showToast(msg, Boolean(isErr)),
+    });
+    this.quickOpen = new QuickOpenController({
+      fsClient: this.fsClient,
+      isMac: this.isMac,
+      getWorkspaceLabel: () => {
+        const root = this.getActiveRoot();
+        return root ? formatProjectLabel(root, this.userHome) : "Workspace";
+      },
+      getRecents: () => {
+        const wsKey = this.currentWorkspaceKey();
+        return wsKey ? (this.panelWorkspaces.get(wsKey)?.recents ?? []) : [];
+      },
+      onOpenFile: (relPath, pin) => this.openWorkspaceFile(relPath, pin),
+      onRevealInTree: (relPath) => {
+        void this.fileTree.revealPath(relPath);
       },
       onToast: (msg, isErr) => this.showToast(msg, Boolean(isErr)),
     });
@@ -2906,6 +2930,7 @@ export class WorkspaceController {
     if (wsKey !== this.syncedWorkspaceKey || wsChanged) {
       this.syncedWorkspaceKey = wsKey;
       this.dirMtimes.clear();
+      this.quickOpen?.invalidateCache();
       if (!root || !fsSupported) {
         this.rightPanel.replaceWorkspaceFileTabs([], undefined);
         this.syncUnsavedEditorCount();
@@ -3190,6 +3215,7 @@ export class WorkspaceController {
   private handleWorkspacePathsChanged(paths: readonly string[]): void {
     const cleanPaths = paths.map((p) => p.replace(/^\/+|\/+$/g, "")).filter(Boolean);
     if (cleanPaths.length === 0) return;
+    this.quickOpen?.invalidateCache();
     void this.fileTree.refreshDirsForPaths(cleanPaths);
     for (const rel of cleanPaths) {
       const id = fileTabId(rel);
@@ -3231,6 +3257,7 @@ export class WorkspaceController {
     }
 
     if (dirsToRefresh.length > 0) {
+      this.quickOpen?.invalidateCache();
       void (async () => {
         for (const d of dirsToRefresh) {
           const out = await this.fsClient.list(d);

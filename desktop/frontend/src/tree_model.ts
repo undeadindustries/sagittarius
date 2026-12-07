@@ -39,6 +39,8 @@ export interface VisibleTreeRow {
   gitBadge: GitBadge | null;
   ignored: boolean;
   message?: string | undefined;
+  /** Non-empty when single-child directory chains (`a/b/c`) are compacted onto one row. */
+  compactChain?: string[] | undefined;
   /** 1-based WAI-ARIA position within sibling set. */
   posInSet: number;
   /** Sibling count for virtualized WAI-ARIA trees. */
@@ -151,6 +153,8 @@ export class TreeModel {
   private readonly dirs = new Map<string, TreeDirSlot>();
   private readonly expanded = new Set<string>();
   private excludePatterns: string[] = [".git", ".DS_Store", "Thumbs.db"];
+  private compactFolders = true;
+  private readonly uncompactPaths = new Set<string>();
 
   private readonly fileGitBadge = new Map<string, GitBadge>();
   private readonly dirGitBadge = new Map<string, GitBadge>();
@@ -176,6 +180,43 @@ export class TreeModel {
   public setExcludePatterns(patterns: readonly string[]): void {
     this.excludePatterns = [...patterns];
     this.cachedRows = null;
+  }
+
+  public setCompactFolders(enabled: boolean): void {
+    this.compactFolders = enabled;
+    this.cachedRows = null;
+  }
+
+  public setUncompactTemporarily(dirRel: string, uncompact: boolean): void {
+    const clean = dirRel.replace(/^\/+|\/+$/g, "");
+    if (!clean) return;
+    if (uncompact) {
+      let cur = clean;
+      while (cur) {
+        this.uncompactPaths.add(cur);
+        const slash = cur.lastIndexOf("/");
+        cur = slash > 0 ? cur.slice(0, slash) : "";
+      }
+    } else {
+      this.uncompactPaths.clear();
+    }
+    this.cachedRows = null;
+  }
+
+  /**
+   * Returns the single visible child directory of `dirRel` when `dirRel` is
+   * loaded, non-truncated, and contains solely that one subdirectory.
+   */
+  public getSingleChildSubdir(dirRel: string): string | null {
+    const slot = this.dirs.get(dirRel);
+    if (!slot || slot.loading || slot.error || slot.truncated) return null;
+    const visible = slot.entries.filter(
+      (e) => !isExcludedByPatterns(e.path, e.name, this.excludePatterns),
+    );
+    if (visible.length !== 1) return null;
+    const only = visible[0];
+    if (!only || only.kind !== "dir") return null;
+    return only.path;
   }
 
   public getExpandedPaths(): string[] {
@@ -371,31 +412,61 @@ export class TreeModel {
       const effectiveDir =
         entry.kind === "dir" || (entry.kind === "symlink" && entry.target === "dir");
       const isExpandable = effectiveDir && !outside;
-      const isOpen = isExpandable && this.expanded.has(entry.path);
+      let curEntry = entry;
+      let curOpen = isExpandable && this.expanded.has(entry.path);
+      let displayName = entry.name;
+      const chain: string[] = [entry.path];
+
+      while (
+        this.compactFolders &&
+        curEntry.kind === "dir" &&
+        curOpen &&
+        !this.uncompactPaths.has(curEntry.path)
+      ) {
+        const childSlot = this.dirs.get(curEntry.path);
+        if (!childSlot || childSlot.loading || childSlot.error || childSlot.truncated) {
+          break;
+        }
+        const childVisible = childSlot.entries.filter(
+          (ce) => !isExcludedByPatterns(ce.path, ce.name, this.excludePatterns),
+        );
+        if (childVisible.length !== 1) break;
+        const onlyChild = childVisible[0];
+        if (!onlyChild || onlyChild.kind !== "dir" || this.uncompactPaths.has(onlyChild.path)) {
+          break;
+        }
+        displayName = `${displayName}/${onlyChild.name}`;
+        chain.push(onlyChild.path);
+        curEntry = onlyChild;
+        curOpen = this.expanded.has(onlyChild.path);
+      }
+
+      const leafPath = curEntry.path;
       const badge = effectiveDir
-        ? this.dirGitBadge.get(entry.path) ?? this.fileGitBadge.get(entry.path) ?? null
-        : this.fileGitBadge.get(entry.path) ?? null;
+        ? this.dirGitBadge.get(leafPath) ?? this.fileGitBadge.get(leafPath) ?? null
+        : this.fileGitBadge.get(leafPath) ?? null;
 
       out.push({
-        key: `row:${entry.path}`,
+        key: `row:${leafPath}`,
         rowKind: "entry",
-        path: entry.path,
+        path: leafPath,
         parentPath: dirRel,
-        name: entry.name,
-        entryKind: entry.kind,
-        symlinkTarget: entry.target,
+        name: displayName,
+        entryKind: curEntry.kind,
+        symlinkTarget: curEntry.target,
         isExpandable,
         outsideWorkspace: outside,
         depth,
-        expanded: isOpen,
+        expanded: curOpen,
         gitBadge: badge,
-        ignored: this.isPathIgnored(entry.path),
+        ignored: this.isPathIgnored(leafPath),
+        ...(chain.length > 1 ? { compactChain: chain } : {}),
         posInSet: idx + 1,
         setSize,
       });
 
-      if (isOpen) {
-        this.appendDirRows(entry.path, depth + 1, out);
+      if (curOpen) {
+        this.appendDirRows(leafPath, depth + 1, out);
       }
     });
 

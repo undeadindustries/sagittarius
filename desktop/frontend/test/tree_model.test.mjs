@@ -125,3 +125,36 @@ test("matchesExcludePattern, normalizeSelectionRoots, range selection, and typea
   const hit = model.findTypeaheadMatch("gam", 0);
   assert.equal(hit?.path, "gamma.go");
 });
+
+test("TreeModel compacts single-child directory chains onto one row and uncompacts on demand", () => {
+  const model = new TreeModel();
+  model.setDirEntries("", [{ name: "src", path: "src", kind: "dir", size: 0, mtimeNano: 1 }], 1, false);
+  model.setDirEntries("src", [{ name: "main", path: "src/main", kind: "dir", size: 0, mtimeNano: 1 }], 1, false);
+  model.setDirEntries("src/main", [{ name: "go", path: "src/main/go", kind: "dir", size: 0, mtimeNano: 1 }], 1, false);
+  model.setDirEntries(
+    "src/main/go",
+    [
+      { name: "app.go", path: "src/main/go/app.go", kind: "file", size: 12, mtimeNano: 1 },
+      { name: "util.go", path: "src/main/go/util.go", kind: "file", size: 12, mtimeNano: 1 },
+    ],
+    2,
+    false,
+  );
+  model.setExpandedPaths(["src", "src/main", "src/main/go"]);
+
+  const rows = model.visibleRows();
+  assert.equal(rows.length, 3);
+  assert.equal(rows[0]?.name, "src/main/go");
+  assert.equal(rows[0]?.path, "src/main/go");
+  assert.deepEqual(rows[0]?.compactChain, ["src", "src/main", "src/main/go"]);
+  assert.equal(rows[1]?.depth, 2);
+  assert.equal(rows[1]?.path, "src/main/go/app.go");
+
+  // Uncompacting temporarily during inline rename splits the chain cleanly.
+  model.setUncompactTemporarily("src/main", true);
+  const splitRows = model.visibleRows();
+  assert.equal(splitRows[0]?.name, "src");
+  assert.equal(splitRows[1]?.name, "main");
+  model.setUncompactTemporarily("src/main", false);
+  assert.equal(model.visibleRows()[0]?.name, "src/main/go");
+});

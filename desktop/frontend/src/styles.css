@@ -2292,6 +2292,120 @@ dialog.sag-dialog.sag-trash-dialog {
   max-width: 24rem;
 }
 
+/* Quick Open Palette (Cmd/Ctrl+P) */
+dialog.sag-dialog.sag-quick-open-dialog {
+  width: min(38rem, 92vw);
+  max-height: min(32rem, 80vh);
+  margin-top: 8vh;
+  padding: 0;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+}
+
+.sag-quick-open-header {
+  display: flex;
+  align-items: center;
+  gap: 0.55rem;
+  padding: 0.6rem 0.8rem;
+  border-bottom: 1px solid var(--sag-border);
+  color: var(--bs-secondary-color);
+  flex-shrink: 0;
+}
+
+.sag-quick-open-input {
+  flex: 1 1 auto;
+  min-width: 0;
+  background: transparent;
+  border: 0;
+  outline: none;
+  color: var(--bs-body-color);
+  font-size: 0.92rem;
+}
+
+.sag-quick-open-input::placeholder {
+  color: var(--bs-secondary-color);
+}
+
+.sag-quick-open-list {
+  flex: 1 1 auto;
+  min-height: 0;
+  max-height: 24rem;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 0.25rem;
+}
+
+.sag-quick-open-row {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  padding: 0.36rem 0.55rem;
+  border-radius: 0.35rem;
+  cursor: pointer;
+  min-width: 0;
+}
+
+.sag-quick-open-row.is-selected {
+  background-color: var(--sag-bg-elevated);
+  outline: 1px solid var(--sag-border);
+}
+
+.sag-quick-open-name {
+  font-size: 0.86rem;
+  font-weight: 500;
+  color: var(--bs-body-color);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.sag-quick-open-dir {
+  font-size: 0.78rem;
+  color: var(--bs-secondary-color);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.sag-quick-open-badge {
+  margin-left: auto;
+  font-size: 0.7rem;
+  color: var(--bs-secondary-color);
+  border: 1px solid var(--sag-border);
+  border-radius: 999px;
+  padding: 0.04rem 0.42rem;
+  flex-shrink: 0;
+}
+
+mark.sag-fuzzy-hit {
+  background: transparent;
+  color: var(--sag-accent);
+  font-weight: 700;
+  padding: 0;
+}
+
+.sag-quick-open-empty {
+  padding: 1.4rem 0.9rem;
+  text-align: center;
+  font-size: 0.84rem;
+  color: var(--bs-secondary-color);
+}
+
+.sag-quick-open-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  padding: 0.38rem 0.8rem;
+  border-top: 1px solid var(--sag-border);
+  background-color: var(--sag-bg-sidebar);
+  font-size: 0.74rem;
+  color: var(--bs-secondary-color);
+  flex-shrink: 0;
+}
+
 .sag-trash-list {
   position: relative;
   max-height: 22rem;

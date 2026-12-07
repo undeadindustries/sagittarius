@@ -26,6 +26,7 @@ export interface FileTreeCallbacks {
   onClipboardAction?(action: "cut" | "copy" | "paste", targetDirRel: string, selectedRoots: string[]): void;
   onCopyPathShortcut?(relative: boolean): void;
   onRevealShortcut?(): void;
+  onDirsRefreshed?(): void;
 }
 
 /**
@@ -199,6 +200,7 @@ export class FileTree {
       }
     });
     await Promise.all(workers);
+    this.cb.onDirsRefreshed?.();
     void this.refreshGitDecorations();
   }
 
@@ -214,6 +216,7 @@ export class FileTree {
     for (const d of dirs) {
       await this.loadDirectory(d, true);
     }
+    this.cb.onDirsRefreshed?.();
     void this.refreshGitDecorations();
   }
 
@@ -295,7 +298,10 @@ export class FileTree {
     }
     this.renderNow();
 
-    const depth = cleanParent ? cleanParent.split("/").length + 1 : 1;
+    const parentRow = cleanParent
+      ? this.model.visibleRows().find((r) => r.path === cleanParent && r.rowKind === "entry")
+      : undefined;
+    const depth = parentRow ? parentRow.depth + 1 : 1;
     const siblings = this.model.getSiblingNames(cleanParent);
     const input = el("input", {
       className: "sag-tree-inline-input",
@@ -417,15 +423,21 @@ export class FileTree {
     this.cancelInlineEdit();
     const clean = relPath.replace(/^\/+|\/+$/g, "");
     if (!clean) return;
+    this.model.setUncompactTemporarily(clean, true);
     await this.revealPath(clean);
 
     const parent = parentDirRel(clean);
     const currentName = clean.includes("/") ? clean.slice(clean.lastIndexOf("/") + 1) : clean;
     const siblings = this.model.getSiblingNames(parent);
+    const targetRow = this.model.visibleRows().find((r) => r.path === clean && r.rowKind === "entry");
     const targetNode = this.rowDomCache.get(`row:${clean}`);
-    if (!targetNode) return;
+    if (!targetNode) {
+      this.model.setUncompactTemporarily(clean, false);
+      this.scheduleRender();
+      return;
+    }
 
-    const depth = clean.split("/").length;
+    const depth = targetRow?.depth ?? clean.split("/").length;
     const entryKind = this.model.getEntryKind(clean) ?? "file";
     const input = el("input", {
       className: "sag-tree-inline-input",
@@ -455,7 +467,9 @@ export class FileTree {
       settled = true;
       inlineRow.remove();
       targetNode.hidden = false;
+      this.model.setUncompactTemporarily(clean, false);
       this.inlineEditor = null;
+      this.scheduleRender();
       this.focus();
     };
 
@@ -483,7 +497,9 @@ export class FileTree {
       const ok = await onCommit(nextRel);
       inlineRow.remove();
       targetNode.hidden = false;
+      this.model.setUncompactTemporarily(clean, false);
       this.inlineEditor = null;
+      this.scheduleRender();
       if (ok) {
         this.focus();
       } else {
@@ -533,12 +549,33 @@ export class FileTree {
   private async toggleDirectory(row: VisibleTreeRow): Promise<void> {
     if (!row.isExpandable) return;
     const nextOpen = !row.expanded;
+    if (!nextOpen && row.compactChain && row.compactChain.length > 1) {
+      this.model.setExpanded(row.compactChain[0]!, false);
+      this.cb.onExpandedChange?.(this.model.getExpandedPaths());
+      this.scheduleRender();
+      return;
+    }
+
     this.model.setExpanded(row.path, nextOpen);
+    this.scheduleRender();
+    if (nextOpen) {
+      let cur = row.path;
+      if (!this.model.hasLoadedDir(cur)) {
+        await this.loadDirectory(cur, false);
+      }
+      // Auto-expand single-child folder chains (up to 5 hops) for compact folders.
+      for (let hop = 0; hop < 5; hop++) {
+        const singleSub = this.model.getSingleChildSubdir(cur);
+        if (!singleSub) break;
+        this.model.setExpanded(singleSub, true);
+        if (!this.model.hasLoadedDir(singleSub)) {
+          await this.loadDirectory(singleSub, true);
+        }
+        cur = singleSub;
+      }
+    }
     this.cb.onExpandedChange?.(this.model.getExpandedPaths());
     this.scheduleRender();
-    if (nextOpen && !this.model.hasLoadedDir(row.path)) {
-      await this.loadDirectory(row.path, false);
-    }
   }
 
   private async loadDirectory(dirRel: string, silentSpinner: boolean): Promise<void> {
