@@ -466,7 +466,7 @@ func (a *AttachedApp) onEvent(ev protocol.Event) {
 			Detail: ev.Status.Detail,
 		}
 		a.statusSnap = *ev.Status
-	} else if ev.Type == protocol.EventRemoteState && ev.HostID != "" {
+	} else if ev.Type == protocol.EventRemoteState && ev.SessionID == a.sessionID && ev.HostID != "" {
 		a.statusSnap.HostID = ev.HostID
 		a.statusSnap.HostState = ev.HostState
 	}

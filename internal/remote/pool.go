@@ -26,10 +26,28 @@ const (
 )
 
 const (
-	initialReconnectDelay = 200 * time.Millisecond
-	maxReconnectDelay     = 5 * time.Second
-	maxReconnectAttempts  = 5
+	defaultInitialReconnectDelay = 500 * time.Millisecond
+	defaultMaxReconnectDelay     = 10 * time.Second
+	defaultMaxReconnectAttempts  = 10
 )
+
+// ConnStatePriority orders connection states so degraded or recovering links
+// take precedence over healthy or idle ones when summarizing a multi-workspace
+// host.
+func ConnStatePriority(st ConnState) int {
+	switch st {
+	case StateDown:
+		return 4
+	case StateReconnecting:
+		return 3
+	case StateConnecting:
+		return 2
+	case StateReady:
+		return 1
+	default:
+		return 0
+	}
+}
 
 // StateEvent reports a transition in a remote host entry's connection state.
 type StateEvent struct {
@@ -44,12 +62,15 @@ type StateEvent struct {
 
 // PoolOptions configures a remote ToolHost connection Pool.
 type PoolOptions struct {
-	BatchMode     bool
-	SSHBinary     string
-	ControlDir    string
-	ClientVersion string
-	BaseEnv       []string
-	OnStateChange func(StateEvent)
+	BatchMode             bool
+	SSHBinary             string
+	ControlDir            string
+	ClientVersion         string
+	BaseEnv               []string
+	OnStateChange         func(StateEvent)
+	InitialReconnectDelay time.Duration
+	MaxReconnectDelay     time.Duration
+	MaxReconnectAttempts  int
 }
 
 // AcquireRequest describes a workspace connection requested from Pool.Acquire.
@@ -92,6 +113,7 @@ type poolEntry struct {
 	stream        *SSHStream
 	reconnecting  bool
 	closed        bool
+	closedCh      chan struct{}
 }
 
 // NewPool constructs an empty remote ToolHost connection pool.
@@ -106,7 +128,9 @@ func poolKey(hostID, root string) string {
 	return hostID + "\x00" + CleanRemotePath(root)
 }
 
-// HostSnapshot returns the most recent state for every active or cached host ID.
+// HostSnapshot returns the deterministic aggregate state for every active or
+// cached host ID, prioritizing degraded/reconnecting states over ready/idle
+// ones and breaking ties by workspace root so map iteration order never leaks.
 func (p *Pool) HostSnapshot() map[string]StateEvent {
 	p.mu.Lock()
 	entries := make([]*poolEntry, 0, len(p.entries))
@@ -119,11 +143,37 @@ func (p *Pool) HostSnapshot() map[string]StateEvent {
 	for _, e := range entries {
 		ev := e.snapshot()
 		prev, exists := out[ev.HostID]
-		if !exists || ev.State == StateReady || prev.State == StateIdle {
+		if !exists {
+			out[ev.HostID] = ev
+			continue
+		}
+		evPrio := ConnStatePriority(ev.State)
+		prevPrio := ConnStatePriority(prev.State)
+		if evPrio > prevPrio || (evPrio == prevPrio && ev.Root < prev.Root) {
 			out[ev.HostID] = ev
 		}
 	}
 	return out
+}
+
+// TryReconnectHost triggers one non-blocking reconnect probe on every pooled
+// workspace entry for hostID currently stuck in StateDown.
+func (p *Pool) TryReconnectHost(hostID string) {
+	if p == nil || hostID == "" {
+		return
+	}
+	p.mu.Lock()
+	var targets []*poolEntry
+	for _, e := range p.entries {
+		if e.hostID == hostID {
+			targets = append(targets, e)
+		}
+	}
+	p.mu.Unlock()
+
+	for _, e := range targets {
+		e.tryAsyncReconnect()
+	}
 }
 
 // Acquire returns a refcounted Lease implementing tools.Host for req. Calling
@@ -141,13 +191,14 @@ func (p *Pool) Acquire(ctx context.Context, req AcquireRequest) (*Lease, error) 
 	e, ok := p.entries[key]
 	if !ok {
 		e = &poolEntry{
-			pool:    p,
-			key:     key,
-			hostID:  req.HostID,
-			root:    cleanRoot,
-			profile: req.Profile,
-			policy:  req.Policy,
-			state:   StateIdle,
+			pool:     p,
+			key:      key,
+			hostID:   req.HostID,
+			root:     cleanRoot,
+			profile:  req.Profile,
+			policy:   req.Policy,
+			state:    StateIdle,
+			closedCh: make(chan struct{}),
 		}
 		e.cond = sync.NewCond(&e.mu)
 		p.entries[key] = e
@@ -235,7 +286,11 @@ func (e *poolEntry) notifyState() {
 
 func (e *poolEntry) shutdown() {
 	e.mu.Lock()
+	alreadyClosed := e.closed
 	e.closed = true
+	if !alreadyClosed && e.closedCh != nil {
+		close(e.closedCh)
+	}
 	rh := e.host
 	st := e.stream
 	e.host = nil
@@ -249,6 +304,28 @@ func (e *poolEntry) shutdown() {
 	}
 	if st != nil {
 		_ = st.Close()
+	}
+}
+
+func (e *poolEntry) dialContext(timeout time.Duration) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	if e.closedCh == nil {
+		return ctx, cancel
+	}
+	stop := context.AfterFunc(ctx, func() {})
+	done := make(chan struct{})
+	go func() {
+		select {
+		case <-e.closedCh:
+			cancel()
+		case <-ctx.Done():
+		case <-done:
+		}
+	}()
+	return ctx, func() {
+		stop()
+		close(done)
+		cancel()
 	}
 }
 
@@ -393,27 +470,113 @@ func (e *poolEntry) handleUnexpectedDrop(dropped *toolhost.RemoteHost, dropErr e
 	go e.reconnectLoop()
 }
 
-func (e *poolEntry) reconnectLoop() {
-	delay := initialReconnectDelay
-	for attempt := 1; attempt <= maxReconnectAttempts; attempt++ {
-		e.mu.Lock()
-		closed := e.closed
+func (e *poolEntry) reconnectSettings() (initialDelay, maxDelay time.Duration, attempts int) {
+	initialDelay = e.pool.opts.InitialReconnectDelay
+	if initialDelay <= 0 {
+		initialDelay = defaultInitialReconnectDelay
+	}
+	maxDelay = e.pool.opts.MaxReconnectDelay
+	if maxDelay <= 0 {
+		maxDelay = defaultMaxReconnectDelay
+	}
+	attempts = e.pool.opts.MaxReconnectAttempts
+	if attempts <= 0 {
+		attempts = defaultMaxReconnectAttempts
+	}
+	return initialDelay, maxDelay, attempts
+}
+
+func (e *poolEntry) tryAsyncReconnect() {
+	e.mu.Lock()
+	if e.closed || e.reconnecting || e.state != StateDown {
 		e.mu.Unlock()
-		if closed {
+		return
+	}
+	e.reconnecting = true
+	e.state = StateReconnecting
+	e.mu.Unlock()
+	e.notifyState()
+
+	go e.reconnectOnceFromDown()
+}
+
+func (e *poolEntry) reconnectOnceFromDown() {
+	dialCtx, cancel := e.dialContext(15 * time.Second)
+	rh, st, err := e.dialOnce(dialCtx)
+	cancel()
+
+	if err == nil {
+		info, _ := rh.Info(context.Background())
+		e.mu.Lock()
+		if e.closed {
+			e.reconnecting = false
+			e.cond.Broadcast()
+			e.mu.Unlock()
+			_ = rh.Close()
+			_ = st.Close()
+			return
+		}
+		e.host = rh
+		e.stream = st
+		e.reconnecting = false
+		e.state = StateReady
+		e.lastErr = ""
+		e.remoteOS = info.OS
+		e.remoteArch = info.Arch
+		e.remoteVersion = rh.HostVersion()
+		e.cond.Broadcast()
+		e.mu.Unlock()
+		e.notifyState()
+		go e.watchHost(rh)
+		return
+	}
+
+	e.mu.Lock()
+	e.reconnecting = false
+	if !e.closed {
+		e.state = StateDown
+		e.lastErr = err.Error()
+	}
+	e.cond.Broadcast()
+	e.mu.Unlock()
+	if !e.isClosed() {
+		e.notifyState()
+	}
+}
+
+func (e *poolEntry) isClosed() bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.closed
+}
+
+func (e *poolEntry) reconnectLoop() {
+	delay, maxDelay, maxAttempts := e.reconnectSettings()
+	for attempt := 1; attempt <= maxAttempts; attempt++ {
+		if e.isClosed() {
 			return
 		}
 		if attempt > 1 {
-			time.Sleep(delay)
-			delay = min(delay*2, maxReconnectDelay)
+			timer := time.NewTicker(delay)
+			select {
+			case <-timer.C:
+			case <-e.closedCh:
+				timer.Stop()
+				return
+			}
+			timer.Stop()
+			delay = min(delay*2, maxDelay)
 		}
 
-		dialCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		dialCtx, cancel := e.dialContext(15 * time.Second)
 		rh, st, err := e.dialOnce(dialCtx)
 		cancel()
 		if err == nil {
 			info, _ := rh.Info(context.Background())
 			e.mu.Lock()
 			if e.closed {
+				e.reconnecting = false
+				e.cond.Broadcast()
 				e.mu.Unlock()
 				_ = rh.Close()
 				_ = st.Close()
@@ -441,10 +604,14 @@ func (e *poolEntry) reconnectLoop() {
 
 	e.mu.Lock()
 	e.reconnecting = false
-	e.state = StateDown
+	if !e.closed {
+		e.state = StateDown
+	}
 	e.cond.Broadcast()
 	e.mu.Unlock()
-	e.notifyState()
+	if !e.isClosed() {
+		e.notifyState()
+	}
 }
 
 // Lease is a refcounted handle to a pooled remote ToolHost implementing
@@ -470,6 +637,15 @@ func (l *Lease) State() StateEvent {
 		return StateEvent{State: StateDown}
 	}
 	return l.entry.snapshot()
+}
+
+// TryReconnect starts a single non-blocking reconnect attempt if the lease's
+// underlying SSH link is currently in StateDown.
+func (l *Lease) TryReconnect() {
+	if l == nil || l.entry == nil {
+		return
+	}
+	l.entry.tryAsyncReconnect()
 }
 
 func (l *Lease) activeHost(ctx context.Context) (*toolhost.RemoteHost, error) {

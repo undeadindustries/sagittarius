@@ -1304,6 +1304,7 @@ func (s *Server) handleSessionResume(ctx context.Context, raw json.RawMessage) (
 	s.mu.Lock()
 	if existing := s.liveSessionForRecordLocked(strings.TrimSpace(in.Ref)); existing != nil {
 		s.mu.Unlock()
+		s.maybeWakeRemoteSession(existing)
 		return existing.Handle(), nil
 	}
 	if existingProxied, ok := s.proxiedSessions[strings.TrimSpace(in.Ref)]; ok {
@@ -1326,6 +1327,7 @@ func (s *Server) handleSessionResume(ctx context.Context, raw json.RawMessage) (
 		latestProxied := s.latestProxiedSessionLocked(ws.Key())
 		s.mu.Unlock()
 		if latest != nil {
+			s.maybeWakeRemoteSession(latest)
 			return latest.Handle(), nil
 		}
 		if latestProxied != nil {
@@ -1645,6 +1647,17 @@ func (s *Server) lookupSession(sessionID string) (*managedSession, error) {
 	return ms, nil
 }
 
+func (s *Server) maybeWakeRemoteSession(ms *managedSession) {
+	if ms == nil || ms.eng == nil || s.remotePool == nil {
+		return
+	}
+	hostID := strings.TrimSpace(ms.eng.Workspace.HostID)
+	if hostID == "" || ms.hostState() != string(remote.StateDown) {
+		return
+	}
+	s.remotePool.TryReconnectHost(hostID)
+}
+
 func (s *Server) handleSessionAttach(_ context.Context, conn *jsonrpc.Conn, raw json.RawMessage) (any, error) {
 	var in protocol.SessionAttachParams
 	if err := json.Unmarshal(raw, &in); err != nil {
@@ -1657,7 +1670,9 @@ func (s *Server) handleSessionAttach(_ context.Context, conn *jsonrpc.Conn, raw 
 	if err != nil {
 		return nil, err
 	}
-	return ms.Attach(conn, in.AfterSeq), nil
+	res := ms.Attach(conn, in.AfterSeq)
+	s.maybeWakeRemoteSession(ms)
+	return res, nil
 }
 
 func (s *Server) handleSessionDetach(_ context.Context, conn *jsonrpc.Conn, raw json.RawMessage) (any, error) {

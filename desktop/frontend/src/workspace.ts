@@ -996,7 +996,7 @@ export class WorkspaceController {
 
     if (ev.type === "remote_state" && ev.hostId) {
       const hostItem = this.remoteHosts.find((h) => h.id === ev.hostId);
-      if (hostItem) {
+      if (hostItem && (!ev.sessionId || hostItem.brainRemoteEnabled)) {
         if (ev.hostState !== undefined) hostItem.state = ev.hostState;
         if (ev.text !== undefined) hostItem.lastError = ev.text;
       }
@@ -3238,6 +3238,7 @@ export class WorkspaceController {
         skillsDisabled,
         cur.handle.root,
         this.userHome,
+        cur.handle.hostId ?? cur.handle.status.hostId ?? "",
       );
       if (ctxSummary.text) {
         const badgeEl = el("span", {

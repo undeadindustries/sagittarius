@@ -53,15 +53,24 @@ func (s *Server) onRemoteStateChange(ev remote.StateEvent) {
 		ms.emitCurrentStatus()
 	}
 
-	// Also push connection-level remote_state to unattached daemon clients (for
-	// example Desktop's sidebar host indicator when no session is attached).
-	if len(matched) == 0 && len(conns) > 0 {
+	// Push connection-level aggregate remote_state to all connected daemon
+	// clients so Desktop's sidebar host indicator stays accurate across multiple
+	// workspaces and even before a client attaches to a session.
+	if len(conns) > 0 {
+		aggState := stateStr
+		aggErr := ev.LastError
+		if s.remotePool != nil {
+			if snap, ok := s.remotePool.HostSnapshot()[ev.HostID]; ok && snap.State != "" {
+				aggState = string(snap.State)
+				aggErr = snap.LastError
+			}
+		}
 		evMsg := protocol.Event{
 			Type:      protocol.EventRemoteState,
 			HostID:    ev.HostID,
 			Root:      ev.Root,
-			HostState: stateStr,
-			Text:      ev.LastError,
+			HostState: aggState,
+			Text:      aggErr,
 		}
 		for _, c := range conns {
 			_ = c.Notify(context.Background(), protocol.NotifyEvent, evMsg)
@@ -129,11 +138,8 @@ func (s *Server) handleRemoteList(_ context.Context, _ json.RawMessage) (any, er
 
 	poolStates := make(map[string]remote.StateEvent)
 	if s.remotePool != nil {
-		for _, st := range s.remotePool.HostSnapshot() {
-			prev, exists := poolStates[st.HostID]
-			if !exists || statePriority(st.State) > statePriority(prev.State) {
-				poolStates[st.HostID] = st
-			}
+		for hostID, st := range s.remotePool.HostSnapshot() {
+			poolStates[hostID] = st
 		}
 	}
 	s.mu.Lock()
@@ -161,21 +167,6 @@ func (s *Server) handleRemoteList(_ context.Context, _ json.RawMessage) (any, er
 		Hosts:      items,
 		SSHAliases: aliases,
 	}, nil
-}
-
-func statePriority(st remote.ConnState) int {
-	switch st {
-	case remote.StateDown:
-		return 4
-	case remote.StateReconnecting:
-		return 3
-	case remote.StateConnecting:
-		return 2
-	case remote.StateReady:
-		return 1
-	default:
-		return 0
-	}
 }
 
 func remoteHostItemFromProfile(id string, prof config.RemoteHostProfile, st remote.StateEvent) protocol.RemoteHostItem {
@@ -302,6 +293,9 @@ func (s *Server) handleRemoteTest(ctx context.Context, raw json.RawMessage) (any
 			s.uncheckRemoteHost(id)
 		} else {
 			s.markRemoteHostChecked(id)
+			if s.remotePool != nil {
+				s.remotePool.TryReconnectHost(id)
+			}
 		}
 	}
 	return res, nil
@@ -340,5 +334,9 @@ func (s *Server) handleRemoteProvision(ctx context.Context, raw json.RawMessage)
 			Message: fmt.Sprintf("provisioning is disabled (`provisioning: never`) for host %q", id),
 		}
 	}
-	return s.provisionRemote(ctx, id, prof)
+	res, err := s.provisionRemote(ctx, id, prof)
+	if err == nil && s.remotePool != nil {
+		s.remotePool.TryReconnectHost(id)
+	}
+	return res, err
 }
