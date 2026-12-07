@@ -1,0 +1,540 @@
+package fsservice
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"path"
+	"path/filepath"
+	"slices"
+	"strings"
+
+	"github.com/undeadindustries/sagittarius/internal/tools"
+	"github.com/undeadindustries/sagittarius/pkg/protocol"
+	"github.com/undeadindustries/sagittarius/pkg/protocol/jsonrpc"
+)
+
+// HostBackend serves workspace-confined fs/* calls over a tools.Host (such as a
+// remote SSH `sagittarius proxy` lease) without requiring any new ToolHost RPCs.
+type HostBackend struct {
+	ws      *tools.Workspace
+	host    tools.Host
+	windows bool
+	release func()
+}
+
+// OpenHost constructs a HostBackend over host rooted at workDir. When release
+// is non-nil, Close invokes it once.
+func OpenHost(ctx context.Context, workDir string, host tools.Host, release func()) (*HostBackend, error) {
+	if host == nil {
+		if release != nil {
+			release()
+		}
+		return nil, rpcErr(jsonrpc.ErrInternal, "host backend requires a non-nil Host")
+	}
+	info, _ := host.Info(ctx)
+	isWin := strings.EqualFold(info.OS, "windows")
+
+	ws, err := runWithCtx(ctx, func() (*tools.Workspace, error) {
+		return tools.NewWorkspace(workDir, host)
+	})
+	if err != nil {
+		if release != nil {
+			release()
+		}
+		return nil, mapFSError("open remote workspace", workDir, err)
+	}
+	return &HostBackend{
+		ws:      ws,
+		host:    host,
+		windows: isWin,
+		release: release,
+	}, nil
+}
+
+// Root returns the canonical workspace root resolved on the target host.
+func (b *HostBackend) Root() string { return b.ws.Root() }
+
+// Close releases any underlying remote pool lease.
+func (b *HostBackend) Close() error {
+	if b != nil && b.release != nil {
+		rel := b.release
+		b.release = nil
+		rel()
+	}
+	return nil
+}
+
+// List returns one sorted page of directory entries on the target host.
+func (b *HostBackend) List(ctx context.Context, in protocol.FSListParams) (*protocol.FSListResult, error) {
+	rel, err := CleanRelPath(in.Path, true, b.windows)
+	if err != nil {
+		return nil, err
+	}
+	return runWithCtx(ctx, func() (*protocol.FSListResult, error) {
+		dirAbs, rErr := b.resolveConfinedDir(rel)
+		if rErr != nil {
+			return nil, rErr
+		}
+		fi, sErr := b.host.Stat(dirAbs)
+		if sErr != nil {
+			return nil, mapFSError("list", rel, sErr)
+		}
+		if !fi.IsDir() {
+			return nil, rpcErr(jsonrpc.ErrInvalidParams, fmt.Sprintf("list %s: not a directory", rel))
+		}
+		rawEntries, dErr := b.host.ReadDir(dirAbs)
+		if dErr != nil {
+			return nil, mapFSError("list", rel, dErr)
+		}
+
+		entries := make([]protocol.FSEntry, 0, len(rawEntries))
+		for _, de := range rawEntries {
+			name := de.Name()
+			if ShouldSkipListingEntry(rel, name) {
+				continue
+			}
+			childRel := name
+			if rel != "" {
+				childRel = rel + "/" + name
+			}
+			entry := protocol.FSEntry{
+				Name: name,
+				Path: childRel,
+				Kind: classifyDirEntryKind(de.Type()),
+			}
+			if info, iErr := de.Info(); iErr == nil {
+				entry.Size = info.Size()
+				entry.Mode = uint32(info.Mode().Perm())
+				entry.MtimeNano = info.ModTime().UnixNano()
+			}
+			if entry.Kind == "symlink" {
+				entry.Target = b.classifyHostSymlinkTarget(childRel)
+			}
+			entries = append(entries, entry)
+		}
+
+		slices.SortFunc(entries, CompareFSEntries)
+		total := len(entries)
+		offset, limit := normalizeListPaging(in.Offset, in.Limit)
+		if offset >= total {
+			return &protocol.FSListResult{
+				Path:      rel,
+				Entries:   []protocol.FSEntry{},
+				Total:     total,
+				Truncated: total > 0 && offset > 0,
+			}, nil
+		}
+		end := min(offset+limit, total)
+		return &protocol.FSListResult{
+			Path:      rel,
+			Entries:   entries[offset:end],
+			Total:     total,
+			Truncated: end < total,
+		}, nil
+	})
+}
+
+// Stat inspects one entry on the target host without following a trailing
+// symlink outside the workspace root.
+func (b *HostBackend) Stat(ctx context.Context, in protocol.FSStatParams) (*protocol.FSStatResult, error) {
+	rel, err := CleanRelPath(in.Path, true, b.windows)
+	if err != nil {
+		return nil, err
+	}
+	return runWithCtx(ctx, func() (*protocol.FSStatResult, error) {
+		if rel == "" {
+			fi, sErr := b.host.Stat(b.ws.Root())
+			if sErr != nil {
+				return nil, mapFSError("stat", ".", sErr)
+			}
+			return &protocol.FSStatResult{
+				Entry: protocol.FSEntry{
+					Name:      hostBaseName(b.ws.Root(), b.windows),
+					Path:      "",
+					Kind:      "dir",
+					Size:      fi.Size(),
+					Mode:      uint32(fi.Mode().Perm()),
+					MtimeNano: fi.ModTime().UnixNano(),
+				},
+				AbsPath: b.ws.Root(),
+			}, nil
+		}
+		parentRel := ""
+		if p := path.Dir(rel); p != "." {
+			parentRel = p
+		}
+		parentAbs, pErr := b.resolveConfinedDir(parentRel)
+		if pErr != nil {
+			return nil, pErr
+		}
+		leafAbs := joinHostPath(b.windows, parentAbs, path.Base(rel))
+		lfi, lErr := b.host.Lstat(leafAbs)
+		if lErr != nil {
+			return nil, mapFSError("stat", rel, lErr)
+		}
+		kind := classifyDirEntryKind(lfi.Mode().Type())
+		entry := protocol.FSEntry{
+			Name:      path.Base(rel),
+			Path:      rel,
+			Kind:      kind,
+			Size:      lfi.Size(),
+			Mode:      uint32(lfi.Mode().Perm()),
+			MtimeNano: lfi.ModTime().UnixNano(),
+		}
+		if kind == "symlink" {
+			entry.Target = b.classifyHostSymlinkTarget(rel)
+		}
+		out := &protocol.FSStatResult{
+			Entry:   entry,
+			AbsPath: leafAbs,
+		}
+		if in.IncludeHash && (kind == "file" || (kind == "symlink" && entry.Target == "file")) && lfi.Size() <= protocol.MaxFSReadChunkBytes {
+			if resolved, rErr := b.ws.ResolvePath(rel); rErr == nil {
+				if data, readErr := b.host.ReadFile(resolved); readErr == nil {
+					sum := sha256.Sum256(data)
+					out.Hash = hex.EncodeToString(sum[:])
+				}
+			}
+		}
+		return out, nil
+	})
+}
+
+// StatBatch stats up to protocol.MaxFSStatBatchPaths paths on the target host.
+func (b *HostBackend) StatBatch(ctx context.Context, in protocol.FSStatBatchParams) (*protocol.FSStatBatchResult, error) {
+	if len(in.Paths) > protocol.MaxFSStatBatchPaths {
+		return nil, rpcErr(jsonrpc.ErrInvalidParams, fmt.Sprintf("statBatch accepts at most %d paths", protocol.MaxFSStatBatchPaths))
+	}
+	out := &protocol.FSStatBatchResult{
+		Entries: make(map[string]protocol.FSEntry, len(in.Paths)),
+	}
+	for _, raw := range in.Paths {
+		if err := ctx.Err(); err != nil {
+			return nil, mapFSError("statBatch", raw, err)
+		}
+		if strings.TrimSpace(raw) == "" {
+			continue
+		}
+		rel, err := CleanRelPath(raw, true, b.windows)
+		if err != nil {
+			return nil, err
+		}
+		st, err := b.Stat(ctx, protocol.FSStatParams{Ref: in.Ref, Path: rel})
+		if err != nil {
+			var rpc *jsonrpc.RPCError
+			if errors.As(err, &rpc) && rpc.Code == jsonrpc.ErrInvalidParams {
+				out.Missing = append(out.Missing, rel)
+				continue
+			}
+			return nil, err
+		}
+		out.Entries[rel] = st.Entry
+	}
+	return out, nil
+}
+
+// Read reads a bounded slice of a regular file on the target host, using
+// tools.RangeReader when supported so oversized files never stream in full.
+func (b *HostBackend) Read(ctx context.Context, in protocol.FSReadParams) (*protocol.FSReadResult, error) {
+	if in.Offset < 0 {
+		return nil, rpcErr(jsonrpc.ErrInvalidParams, "offset must be >= 0")
+	}
+	rel, err := CleanRelPath(in.Path, false, b.windows)
+	if err != nil {
+		return nil, err
+	}
+	return runWithCtx(ctx, func() (*protocol.FSReadResult, error) {
+		abs, rErr := b.ws.ResolvePath(rel)
+		if rErr != nil {
+			return nil, mapFSError("read", rel, rErr)
+		}
+		fi, sErr := b.host.Stat(abs)
+		if sErr != nil {
+			return nil, mapFSError("read", rel, sErr)
+		}
+		if fi.IsDir() {
+			return nil, rpcErr(jsonrpc.ErrInvalidParams, fmt.Sprintf("read %s: path is a directory", rel))
+		}
+		if !fi.Mode().IsRegular() {
+			return nil, rpcErr(jsonrpc.ErrInvalidParams, fmt.Sprintf("read %s: not a regular file", rel))
+		}
+
+		maxLen := normalizeReadLength(in.Length)
+		totalSize := fi.Size()
+		var buf []byte
+		if in.Offset < totalSize {
+			want := int(min(int64(maxLen)+1, totalSize-in.Offset))
+			if rr, ok := b.host.(tools.RangeReader); ok {
+				chunk, cErr := rr.ReadFileRange(abs, in.Offset, want)
+				if cErr != nil {
+					return nil, mapFSError("read", rel, cErr)
+				}
+				buf = chunk
+			} else {
+				if totalSize > int64(protocol.MaxFSReadChunkBytes) {
+					return nil, rpcErr(protocol.ErrCodeFSTooLarge, fmt.Sprintf("read %s: file exceeds chunk budget without RangeReader", rel))
+				}
+				full, fErr := b.host.ReadFile(abs)
+				if fErr != nil {
+					return nil, mapFSError("read", rel, fErr)
+				}
+				if in.Offset < int64(len(full)) {
+					end := min(int(in.Offset)+want, len(full))
+					buf = full[in.Offset:end]
+				}
+			}
+		}
+
+		truncated := len(buf) > maxLen || in.Offset+int64(min(len(buf), maxLen)) < totalSize
+		if len(buf) > maxLen {
+			buf = buf[:maxLen]
+		}
+		hashHex := ""
+		if in.Offset == 0 && !truncated {
+			sum := sha256.Sum256(buf)
+			hashHex = hex.EncodeToString(sum[:])
+		}
+		dec := DecodeReadChunk(buf, in.Offset, truncated)
+		return &protocol.FSReadResult{
+			Path:      rel,
+			Text:      dec.Text,
+			Data:      dec.Data,
+			Encoding:  dec.Encoding,
+			EOL:       dec.EOL,
+			BOM:       dec.BOM,
+			Binary:    dec.Binary,
+			Size:      totalSize,
+			MtimeNano: fi.ModTime().UnixNano(),
+			Hash:      hashHex,
+			Truncated: truncated,
+		}, nil
+	})
+}
+
+// Index lists non-ignored workspace file paths via git ls-files on the target
+// host, falling back to tools.Walker or a bounded ReadDir walk.
+func (b *HostBackend) Index(ctx context.Context) (*protocol.FSIndexResult, error) {
+	if paths, truncated, ok := b.hostGitIndex(ctx); ok {
+		return &protocol.FSIndexResult{
+			Paths:     paths,
+			Truncated: truncated,
+			Source:    "git",
+		}, nil
+	}
+	if walker, ok := b.host.(tools.Walker); ok {
+		raw, err := walker.WalkFiles(ctx, b.ws.Root(), DefaultWalkSkipDirs, protocol.MaxFSIndexPaths+1)
+		if err != nil {
+			return nil, mapFSError("index", "", err)
+		}
+		paths := make([]string, 0, len(raw))
+		truncated := false
+		for _, item := range raw {
+			rel, rErr := b.toHostRel(item)
+			if rErr != nil || rel == "" || IsProtectedInternalRel(rel) {
+				continue
+			}
+			if len(paths) >= protocol.MaxFSIndexPaths {
+				truncated = true
+				break
+			}
+			paths = append(paths, rel)
+		}
+		return &protocol.FSIndexResult{
+			Paths:     paths,
+			Truncated: truncated,
+			Source:    "walk",
+		}, nil
+	}
+	return b.walkHostReadDir(ctx)
+}
+
+// GitStatus runs git status --porcelain=v2 -z --branch --ignored=matching on
+// the target host.
+func (b *HostBackend) GitStatus(ctx context.Context) (*protocol.FSGitStatusResult, error) {
+	cmdCtx, cancel := context.WithTimeout(ctx, gitStatusTimeout)
+	defer cancel()
+
+	hostEnv, _ := b.host.Env(cmdCtx)
+	out := &cappedBuffer{limit: protocol.MaxFSGitStatusBytes}
+	proc, err := b.host.Command(cmdCtx, tools.ProcessSpec{
+		Path:   "git",
+		Args:   []string{"status", "--porcelain=v2", "-z", "--branch", "--ignored=matching", "-unormal"},
+		Dir:    b.ws.Root(),
+		Env:    withGitNoLocks(hostEnv),
+		Stdout: out,
+		Stderr: io.Discard,
+	})
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, mapFSError("gitStatus", "", ctx.Err())
+		}
+		return &protocol.FSGitStatusResult{IsRepo: false}, nil
+	}
+	if wErr := proc.Wait(); wErr != nil || proc.ExitCode() != 0 {
+		if ctx.Err() != nil {
+			return nil, mapFSError("gitStatus", "", ctx.Err())
+		}
+		return &protocol.FSGitStatusResult{IsRepo: false}, nil
+	}
+	parsed := ParseGitStatusPorcelainV2(out.buf.Bytes(), out.truncated)
+	return &parsed, nil
+}
+
+func (b *HostBackend) hostGitIndex(ctx context.Context) ([]string, bool, bool) {
+	cmdCtx, cancel := context.WithTimeout(ctx, gitIndexTimeout)
+	defer cancel()
+
+	hostEnv, _ := b.host.Env(cmdCtx)
+	out := &cappedBuffer{limit: maxGitIndexBytes}
+	proc, err := b.host.Command(cmdCtx, tools.ProcessSpec{
+		Path:   "git",
+		Args:   []string{"ls-files", "-z", "-co", "--exclude-standard"},
+		Dir:    b.ws.Root(),
+		Env:    withGitNoLocks(hostEnv),
+		Stdout: out,
+		Stderr: io.Discard,
+	})
+	if err != nil {
+		return nil, false, false
+	}
+	if wErr := proc.Wait(); wErr != nil || proc.ExitCode() != 0 {
+		return nil, false, false
+	}
+	return parseGitLsFilesNUL(out.buf.Bytes(), out.truncated)
+}
+
+func (b *HostBackend) walkHostReadDir(ctx context.Context) (*protocol.FSIndexResult, error) {
+	paths := make([]string, 0, 256)
+	queue := []string{""}
+
+	for len(queue) > 0 {
+		if err := ctx.Err(); err != nil {
+			return nil, mapFSError("index", "", err)
+		}
+		cur := queue[0]
+		queue = queue[1:]
+		dirAbs, err := b.resolveConfinedDir(cur)
+		if err != nil {
+			continue
+		}
+		entries, err := b.host.ReadDir(dirAbs)
+		if err != nil {
+			continue
+		}
+		for _, de := range entries {
+			name := de.Name()
+			if ShouldSkipListingEntry(cur, name) {
+				continue
+			}
+			childRel := name
+			if cur != "" {
+				childRel = cur + "/" + name
+			}
+			if de.IsDir() {
+				if !DefaultWalkSkipDirs[name] {
+					queue = append(queue, childRel)
+				}
+				continue
+			}
+			if de.Type()&fs.ModeSymlink != 0 {
+				continue
+			}
+			if len(paths) >= protocol.MaxFSIndexPaths {
+				return &protocol.FSIndexResult{Paths: paths, Truncated: true, Source: "walk"}, nil
+			}
+			paths = append(paths, childRel)
+		}
+	}
+	return &protocol.FSIndexResult{Paths: paths, Source: "walk"}, nil
+}
+
+func (b *HostBackend) resolveConfinedDir(rel string) (string, error) {
+	if rel == "" {
+		return b.ws.Root(), nil
+	}
+	abs, err := b.ws.ResolvePath(rel)
+	if err != nil {
+		return "", mapFSError("resolve", rel, err)
+	}
+	fi, err := b.host.Stat(abs)
+	if err != nil {
+		return "", mapFSError("resolve", rel, err)
+	}
+	if !fi.IsDir() {
+		return "", rpcErr(jsonrpc.ErrInvalidParams, fmt.Sprintf("%s is not a directory", rel))
+	}
+	return abs, nil
+}
+
+func (b *HostBackend) classifyHostSymlinkTarget(rel string) string {
+	resolved, err := b.ws.ResolvePath(rel)
+	if err != nil {
+		lower := strings.ToLower(err.Error())
+		if strings.Contains(lower, "outside the trusted workspace") || strings.Contains(lower, "escapes from parent") {
+			return "outside"
+		}
+		return "broken"
+	}
+	fi, sErr := b.host.Stat(resolved)
+	if sErr != nil {
+		return "broken"
+	}
+	if fi.IsDir() {
+		return "dir"
+	}
+	return "file"
+}
+
+func (b *HostBackend) toHostRel(item string) (string, error) {
+	slash := filepath.ToSlash(item)
+	rootSlash := strings.TrimSuffix(filepath.ToSlash(b.ws.Root()), "/")
+	if strings.HasPrefix(slash, rootSlash+"/") {
+		return strings.TrimPrefix(slash, rootSlash+"/"), nil
+	}
+	return CleanRelPath(slash, false, b.windows)
+}
+
+func joinHostPath(windows bool, dir, base string) string {
+	if windows {
+		return strings.TrimRight(dir, `\/`) + `\` + base
+	}
+	return strings.TrimRight(dir, "/") + "/" + base
+}
+
+func hostBaseName(p string, windows bool) string {
+	if windows {
+		trimmed := strings.TrimRight(p, `\/`)
+		if idx := strings.LastIndexAny(trimmed, `\/`); idx >= 0 {
+			return trimmed[idx+1:]
+		}
+		return trimmed
+	}
+	return path.Base(p)
+}
+
+func runWithCtx[T any](ctx context.Context, fn func() (T, error)) (T, error) {
+	var zero T
+	if err := ctx.Err(); err != nil {
+		return zero, err
+	}
+	type res struct {
+		val T
+		err error
+	}
+	ch := make(chan res, 1)
+	go func() {
+		v, err := fn()
+		ch <- res{val: v, err: err}
+	}()
+	select {
+	case r := <-ch:
+		return r.val, r.err
+	case <-ctx.Done():
+		return zero, ctx.Err()
+	}
+}

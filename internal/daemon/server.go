@@ -146,6 +146,7 @@ type Server struct {
 	sessions        map[string]*managedSession
 	proxiedSessions map[string]*proxiedRemoteSession
 	brainPeers      map[string]*brainRemotePeer
+	fsSems          map[string]chan struct{}
 	remoteGate      remoteGate
 	conns           map[*jsonrpc.Conn]struct{}
 	restartPending  bool
@@ -773,6 +774,7 @@ func (s *Server) registerHandlers(conn *jsonrpc.Conn) {
 	s.registerSessionAware(conn, protocol.MethodComplete, s.handleComplete)
 	s.registerSessionAware(conn, protocol.MethodPlanGet, s.handlePlanGet)
 	s.registerSessionAware(conn, protocol.MethodPlanRespond, s.handlePlanRespond)
+	s.registerFSHandlers(conn)
 
 	s.registerGuarded(conn, protocol.MethodSettingsSchema, s.handleSettingsSchema)
 	s.registerGuarded(conn, protocol.MethodSettingsGet, s.handleSettingsGet)
@@ -808,6 +810,7 @@ func (s *Server) handleInitialize(ctx context.Context, raw json.RawMessage) (any
 			Settings:   true,
 			ToolHost:   true,
 			Overlays:   true,
+			FS:         true,
 		},
 		CredentialBackend: credentials.DescribeStorage(ctx),
 		HostOS:            runtime.GOOS,

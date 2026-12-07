@@ -158,6 +158,14 @@ func readSettingScopeValue(s *config.Settings, activeProviderID, key string) str
 		return uiBool(s, "toolkitChecklistDismissed")
 	case "ui.escapeAtOnPaste":
 		return uiBool(s, "escapeAtOnPaste")
+	case config.FilesUndoStepsKey:
+		return fmtPtrInt(s.Files().UndoSteps)
+	case config.FilesTrashRetentionDaysKey:
+		return fmtPtrInt(s.Files().TrashRetentionDays)
+	case config.FilesTrashMaxMBKey:
+		return fmtPtrInt(s.Files().TrashMaxMB)
+	case config.FilesExcludeKey:
+		return filesExcludeValue(s)
 	case "security.projectBoundary.enforce":
 		return boundaryEnforce(s)
 	case "sagittarius.snapshots.enabled":
@@ -408,6 +416,26 @@ func applySettingValue(s *config.Settings, key, value string) error {
 			return fmt.Errorf("escapeAtOnPaste must be true/false: %w", err)
 		}
 		return s.SetUIEscapeAtOnPaste(b)
+	case config.FilesUndoStepsKey:
+		n, err := config.ParseFilesUndoSteps(value)
+		if err != nil {
+			return err
+		}
+		return s.SetFilesUndoSteps(n)
+	case config.FilesTrashRetentionDaysKey:
+		n, err := config.ParseFilesTrashRetentionDays(value)
+		if err != nil {
+			return err
+		}
+		return s.SetFilesTrashRetentionDays(n)
+	case config.FilesTrashMaxMBKey:
+		n, err := config.ParseFilesTrashMaxMB(value)
+		if err != nil {
+			return err
+		}
+		return s.SetFilesTrashMaxMB(n)
+	case config.FilesExcludeKey:
+		return s.SetFilesExclude(config.ParseFilesExcludeCSV(value))
 	case "security.projectBoundary.enforce":
 		b, err := strconv.ParseBool(value)
 		if err != nil {
@@ -811,6 +839,14 @@ func clearSettingValue(s *config.Settings, key string) error {
 		return s.ClearUIField("toolkitChecklistDismissed")
 	case "ui.escapeAtOnPaste":
 		return s.ClearUIField("escapeAtOnPaste")
+	case config.FilesUndoStepsKey:
+		return s.ClearFilesField("undoSteps")
+	case config.FilesTrashRetentionDaysKey:
+		return s.ClearFilesField("trashRetentionDays")
+	case config.FilesTrashMaxMBKey:
+		return s.ClearFilesField("trashMaxMB")
+	case config.FilesExcludeKey:
+		return s.ClearFilesField("exclude")
 	case "security.projectBoundary.enforce":
 		if s.Security != nil && s.Security.ProjectBoundary != nil {
 			s.Security.ProjectBoundary.Enforce = nil
@@ -1126,6 +1162,17 @@ func uiFontSize(s *config.Settings, field string) string {
 		}
 	}
 	return ""
+}
+
+func filesExcludeValue(s *config.Settings) string {
+	if s == nil {
+		return ""
+	}
+	fs := s.Files()
+	if fs.Exclude == nil {
+		return ""
+	}
+	return strings.Join(fs.Exclude, ", ")
 }
 
 func boundaryEnforce(s *config.Settings) string {

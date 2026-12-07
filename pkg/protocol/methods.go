@@ -119,6 +119,14 @@ const (
 	// MethodRemoteAcceptSkew records, for the daemon's lifetime, that the user
 	// chose to keep an outdated remote binary for host id instead of updating.
 	MethodRemoteAcceptSkew = "remote/acceptSkew"
+
+	// Workspace-scoped filesystem explorer/editor RPCs (AD-252).
+	MethodFSList      = "fs/list"
+	MethodFSStat      = "fs/stat"
+	MethodFSStatBatch = "fs/statBatch"
+	MethodFSRead      = "fs/read"
+	MethodFSIndex     = "fs/index"
+	MethodFSGitStatus = "fs/gitStatus"
 )
 
 // ToolHost RPC methods (used by Phase 4 remote SSH `sagittarius proxy`).
@@ -175,6 +183,18 @@ const (
 	// ErrCodeSessionLive rejects a destructive call (session/delete,
 	// project/forget) whose target still has a live session; close it first.
 	ErrCodeSessionLive = -32015
+	// ErrCodeFSConflict rejects a conditional fs/* mutation whose target changed
+	// on disk or already exists.
+	ErrCodeFSConflict = -32016
+	// ErrCodeFSTooLarge rejects an fs/* read, write, or recursive copy that
+	// exceeds protocol byte or entry budgets.
+	ErrCodeFSTooLarge = -32017
+	// ErrCodeFSProtected rejects access to protected Sagittarius or Git control
+	// paths (.sagittarius/trash, .sagittarius/snapshots, .git/hooks, .git/config).
+	ErrCodeFSProtected = -32018
+	// ErrCodeFSTrashUnavailable reports that moving to .sagittarius/trash failed
+	// across filesystems (EXDEV) so the client can ask before permanent deletion.
+	ErrCodeFSTrashUnavailable = -32019
 )
 
 // ContentBlock types (MCP/ACP-aligned).

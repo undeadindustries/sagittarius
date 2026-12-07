@@ -9,6 +9,18 @@ import type {
   DaemonDescriptor,
   DaemonEvent,
   DesktopUIState,
+  FSGitStatusParams,
+  FSGitStatusResult,
+  FSIndexParams,
+  FSIndexResult,
+  FSListParams,
+  FSListResult,
+  FSReadParams,
+  FSReadResult,
+  FSStatBatchParams,
+  FSStatBatchResult,
+  FSStatParams,
+  FSStatResult,
   InitializeResult,
   LaunchFlags,
   MCPListResult,
@@ -471,6 +483,25 @@ export const rpc = {
   },
   bgProcKill(sessionId: string, pid: number): Promise<void> {
     return invoke<void>("BgProcKill", sessionId, pid);
+  },
+
+  fsList(params: FSListParams): Promise<FSListResult> {
+    return invoke<FSListResult>("FsList", params);
+  },
+  fsStat(params: FSStatParams): Promise<FSStatResult> {
+    return invoke<FSStatResult>("FsStat", params);
+  },
+  fsStatBatch(params: FSStatBatchParams): Promise<FSStatBatchResult> {
+    return invoke<FSStatBatchResult>("FsStatBatch", params);
+  },
+  fsRead(params: FSReadParams): Promise<FSReadResult> {
+    return invoke<FSReadResult>("FsRead", params);
+  },
+  fsIndex(params: FSIndexParams): Promise<FSIndexResult> {
+    return invoke<FSIndexResult>("FsIndex", params);
+  },
+  fsGitStatus(params: FSGitStatusParams): Promise<FSGitStatusResult> {
+    return invoke<FSGitStatusResult>("FsGitStatus", params);
   },
 
   onDaemonEvent(cb: (ev: DaemonEvent) => void): () => void {

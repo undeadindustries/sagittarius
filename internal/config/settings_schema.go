@@ -205,6 +205,36 @@ func SettingsSchema(docs *Documents) []SettingDescriptor {
 			Kind:         KindBool,
 		},
 
+		{Label: "Files", Kind: KindHeader},
+		{
+			Key:          FilesUndoStepsKey,
+			Label:        "File undo history steps",
+			Description:  "Maximum number of file explorer undo steps kept per workspace until the app quits (1-500)",
+			DefaultValue: strconv.Itoa(DefaultFilesUndoSteps),
+			Kind:         KindInt,
+		},
+		{
+			Key:          FilesTrashRetentionDaysKey,
+			Label:        "Trash retention (days)",
+			Description:  "Days deleted items stay in .sagittarius/trash before local OS-trash hand-off or remote purge (1-90)",
+			DefaultValue: strconv.Itoa(DefaultFilesTrashRetentionDays),
+			Kind:         KindInt,
+		},
+		{
+			Key:          FilesTrashMaxMBKey,
+			Label:        "Trash size cap (MB)",
+			Description:  "Maximum per-project trash size in MiB before oldest items are swept (64-65536)",
+			DefaultValue: strconv.Itoa(DefaultFilesTrashMaxMB),
+			Kind:         KindInt,
+		},
+		{
+			Key:          FilesExcludeKey,
+			Label:        "Excluded file globs",
+			Description:  "Comma-separated names or globs hidden from the file tree and Quick Open",
+			DefaultValue: DefaultFilesExcludeCSV,
+			Kind:         KindString,
+		},
+
 		{Label: "Secrets", Kind: KindHeader},
 		{
 			Key:         BraveAPIKeySettingKey,

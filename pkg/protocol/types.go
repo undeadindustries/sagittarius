@@ -43,6 +43,7 @@ type Capabilities struct {
 	Settings   bool `json:"settings,omitempty"`
 	ToolHost   bool `json:"toolHost,omitempty"`
 	Overlays   bool `json:"overlays,omitempty"`
+	FS         bool `json:"fs,omitempty"`
 }
 
 // InitializeParams is sent by the client as the first request on a connection.

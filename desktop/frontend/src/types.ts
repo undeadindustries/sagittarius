@@ -18,6 +18,7 @@ export interface Capabilities {
   settings?: boolean;
   toolHost?: boolean;
   overlays?: boolean;
+  fs?: boolean;
 }
 
 export interface InitializeResult {
@@ -625,6 +626,109 @@ export interface RemoteBrowseResult {
   path: string;
   home?: string;
   entries: RemoteDirEntry[];
+}
+
+export interface FSRef {
+  hostId?: string | undefined;
+  root: string;
+}
+
+export type FSEntryKind = "file" | "dir" | "symlink";
+export type FSSymlinkTarget = "file" | "dir" | "outside" | "broken";
+
+export interface FSEntry {
+  name: string;
+  path: string;
+  kind: FSEntryKind;
+  target?: FSSymlinkTarget | undefined;
+  size: number;
+  mode?: number | undefined;
+  mtimeNano: number;
+}
+
+export interface FSListParams {
+  ref: FSRef;
+  path?: string | undefined;
+  offset?: number | undefined;
+  limit?: number | undefined;
+}
+
+export interface FSListResult {
+  path: string;
+  entries: FSEntry[];
+  total: number;
+  truncated?: boolean | undefined;
+}
+
+export interface FSStatParams {
+  ref: FSRef;
+  path?: string | undefined;
+  includeHash?: boolean | undefined;
+}
+
+export interface FSStatResult {
+  entry: FSEntry;
+  absPath: string;
+  hash?: string | undefined;
+}
+
+export interface FSStatBatchParams {
+  ref: FSRef;
+  paths: string[];
+}
+
+export interface FSStatBatchResult {
+  entries: Record<string, FSEntry>;
+  missing?: string[] | undefined;
+}
+
+export interface FSReadParams {
+  ref: FSRef;
+  path: string;
+  offset?: number | undefined;
+  length?: number | undefined;
+}
+
+export interface FSReadResult {
+  path: string;
+  text?: string | undefined;
+  /** Base64-encoded bytes when binary is true or encoding is "non-utf8". */
+  data?: string | undefined;
+  encoding: "utf-8" | "binary" | "non-utf8" | string;
+  eol?: "lf" | "crlf" | "mixed" | "" | string | undefined;
+  bom?: boolean | undefined;
+  binary?: boolean | undefined;
+  size: number;
+  mtimeNano: number;
+  hash?: string | undefined;
+  truncated?: boolean | undefined;
+}
+
+export interface FSIndexParams {
+  ref: FSRef;
+}
+
+export interface FSIndexResult {
+  paths: string[];
+  truncated?: boolean | undefined;
+  source: "git" | "walk" | string;
+}
+
+export interface FSGitStatusParams {
+  ref: FSRef;
+}
+
+export interface FSGitStatusEntry {
+  path: string;
+  xy?: string | undefined;
+  ignored?: boolean | undefined;
+}
+
+export interface FSGitStatusResult {
+  isRepo: boolean;
+  branch?: string | undefined;
+  entries?: FSGitStatusEntry[] | undefined;
+  truncated?: boolean | undefined;
 }
 
 export interface LaunchFlags {

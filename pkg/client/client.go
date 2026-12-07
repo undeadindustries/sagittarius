@@ -528,6 +528,7 @@ func (c *Client) Initialize(ctx context.Context, peer protocol.PeerInfo) (*proto
 			Operations: true,
 			Settings:   true,
 			Overlays:   true,
+			FS:         true,
 		},
 	}, &out)
 	if err != nil {

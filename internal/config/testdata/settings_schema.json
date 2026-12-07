@@ -118,6 +118,34 @@
     "defaultValue": "false"
   },
   {
+    "label": "Files",
+    "kind": "header"
+  },
+  {
+    "key": "files.undoSteps",
+    "label": "File undo history steps",
+    "kind": "int",
+    "defaultValue": "50"
+  },
+  {
+    "key": "files.trashRetentionDays",
+    "label": "Trash retention (days)",
+    "kind": "int",
+    "defaultValue": "7"
+  },
+  {
+    "key": "files.trashMaxMB",
+    "label": "Trash size cap (MB)",
+    "kind": "int",
+    "defaultValue": "2048"
+  },
+  {
+    "key": "files.exclude",
+    "label": "Excluded file globs",
+    "kind": "string",
+    "defaultValue": ".git, .DS_Store, Thumbs.db"
+  },
+  {
     "label": "Secrets",
     "kind": "header"
   },

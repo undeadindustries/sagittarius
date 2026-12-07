@@ -202,6 +202,9 @@
     "Capabilities": {
       "additionalProperties": false,
       "properties": {
+        "fs": {
+          "type": "boolean"
+        },
         "images": {
           "type": "boolean"
         },
@@ -475,6 +478,335 @@
       },
       "required": [
         "type"
+      ],
+      "type": "object"
+    },
+    "FSEntry": {
+      "additionalProperties": false,
+      "properties": {
+        "kind": {
+          "type": "string"
+        },
+        "mode": {
+          "type": "integer"
+        },
+        "mtimeNano": {
+          "type": "integer"
+        },
+        "name": {
+          "type": "string"
+        },
+        "path": {
+          "type": "string"
+        },
+        "size": {
+          "type": "integer"
+        },
+        "target": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "kind",
+        "mtimeNano",
+        "name",
+        "path",
+        "size"
+      ],
+      "type": "object"
+    },
+    "FSGitStatusEntry": {
+      "additionalProperties": false,
+      "properties": {
+        "ignored": {
+          "type": "boolean"
+        },
+        "path": {
+          "type": "string"
+        },
+        "xy": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "path"
+      ],
+      "type": "object"
+    },
+    "FSGitStatusParams": {
+      "additionalProperties": false,
+      "properties": {
+        "ref": {
+          "$ref": "#/$defs/FSRef"
+        }
+      },
+      "required": [
+        "ref"
+      ],
+      "type": "object"
+    },
+    "FSGitStatusResult": {
+      "additionalProperties": false,
+      "properties": {
+        "branch": {
+          "type": "string"
+        },
+        "entries": {
+          "items": {
+            "$ref": "#/$defs/FSGitStatusEntry"
+          },
+          "type": "array"
+        },
+        "isRepo": {
+          "type": "boolean"
+        },
+        "truncated": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "isRepo"
+      ],
+      "type": "object"
+    },
+    "FSIndexParams": {
+      "additionalProperties": false,
+      "properties": {
+        "ref": {
+          "$ref": "#/$defs/FSRef"
+        }
+      },
+      "required": [
+        "ref"
+      ],
+      "type": "object"
+    },
+    "FSIndexResult": {
+      "additionalProperties": false,
+      "properties": {
+        "paths": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "source": {
+          "type": "string"
+        },
+        "truncated": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "paths",
+        "source"
+      ],
+      "type": "object"
+    },
+    "FSListParams": {
+      "additionalProperties": false,
+      "properties": {
+        "limit": {
+          "type": "integer"
+        },
+        "offset": {
+          "type": "integer"
+        },
+        "path": {
+          "type": "string"
+        },
+        "ref": {
+          "$ref": "#/$defs/FSRef"
+        }
+      },
+      "required": [
+        "ref"
+      ],
+      "type": "object"
+    },
+    "FSListResult": {
+      "additionalProperties": false,
+      "properties": {
+        "entries": {
+          "items": {
+            "$ref": "#/$defs/FSEntry"
+          },
+          "type": "array"
+        },
+        "path": {
+          "type": "string"
+        },
+        "total": {
+          "type": "integer"
+        },
+        "truncated": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "entries",
+        "path",
+        "total"
+      ],
+      "type": "object"
+    },
+    "FSReadParams": {
+      "additionalProperties": false,
+      "properties": {
+        "length": {
+          "type": "integer"
+        },
+        "offset": {
+          "type": "integer"
+        },
+        "path": {
+          "type": "string"
+        },
+        "ref": {
+          "$ref": "#/$defs/FSRef"
+        }
+      },
+      "required": [
+        "path",
+        "ref"
+      ],
+      "type": "object"
+    },
+    "FSReadResult": {
+      "additionalProperties": false,
+      "properties": {
+        "binary": {
+          "type": "boolean"
+        },
+        "bom": {
+          "type": "boolean"
+        },
+        "data": {
+          "contentEncoding": "base64",
+          "type": "string"
+        },
+        "encoding": {
+          "type": "string"
+        },
+        "eol": {
+          "type": "string"
+        },
+        "hash": {
+          "type": "string"
+        },
+        "mtimeNano": {
+          "type": "integer"
+        },
+        "path": {
+          "type": "string"
+        },
+        "size": {
+          "type": "integer"
+        },
+        "text": {
+          "type": "string"
+        },
+        "truncated": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "encoding",
+        "mtimeNano",
+        "path",
+        "size"
+      ],
+      "type": "object"
+    },
+    "FSRef": {
+      "additionalProperties": false,
+      "properties": {
+        "hostId": {
+          "type": "string"
+        },
+        "root": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "root"
+      ],
+      "type": "object"
+    },
+    "FSStatBatchParams": {
+      "additionalProperties": false,
+      "properties": {
+        "paths": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "ref": {
+          "$ref": "#/$defs/FSRef"
+        }
+      },
+      "required": [
+        "paths",
+        "ref"
+      ],
+      "type": "object"
+    },
+    "FSStatBatchResult": {
+      "additionalProperties": false,
+      "properties": {
+        "entries": {
+          "additionalProperties": {
+            "$ref": "#/$defs/FSEntry"
+          },
+          "type": "object"
+        },
+        "missing": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "entries"
+      ],
+      "type": "object"
+    },
+    "FSStatParams": {
+      "additionalProperties": false,
+      "properties": {
+        "includeHash": {
+          "type": "boolean"
+        },
+        "path": {
+          "type": "string"
+        },
+        "ref": {
+          "$ref": "#/$defs/FSRef"
+        }
+      },
+      "required": [
+        "ref"
+      ],
+      "type": "object"
+    },
+    "FSStatResult": {
+      "additionalProperties": false,
+      "properties": {
+        "absPath": {
+          "type": "string"
+        },
+        "entry": {
+          "$ref": "#/$defs/FSEntry"
+        },
+        "hash": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "absPath",
+        "entry"
       ],
       "type": "object"
     },

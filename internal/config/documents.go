@@ -572,6 +572,8 @@ func mergeRaw(global, project map[string]json.RawMessage) map[string]json.RawMes
 			continue
 		case "mcpServers":
 			merged[k] = mergeMCPServersRaw(global[k], v)
+		case "files":
+			merged[k] = mergeMCPServersRaw(global[k], v)
 		case "hooks":
 			merged[k] = mergeHooksRaw(global[k], v)
 		default:

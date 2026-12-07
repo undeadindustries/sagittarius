@@ -202,6 +202,13 @@ var daemonMethodPolicies = map[string]methodPolicy{
 	protocol.MethodRemoteProvision:  {kind: policyCap, cap: tlsca.CapAdmin},
 	protocol.MethodRemoteBrowse:     {kind: policyCap, cap: tlsca.CapApprove},
 	protocol.MethodRemoteAcceptSkew: {kind: policyCap, cap: tlsca.CapApprove},
+
+	protocol.MethodFSList:      {kind: policyCap, cap: tlsca.CapRead},
+	protocol.MethodFSStat:      {kind: policyCap, cap: tlsca.CapRead},
+	protocol.MethodFSStatBatch: {kind: policyCap, cap: tlsca.CapRead},
+	protocol.MethodFSRead:      {kind: policyCap, cap: tlsca.CapRead},
+	protocol.MethodFSIndex:     {kind: policyCap, cap: tlsca.CapRead},
+	protocol.MethodFSGitStatus: {kind: policyCap, cap: tlsca.CapRead},
 }
 
 // registerGuarded registers method on conn wrapped in authorization middleware.
@@ -388,6 +395,20 @@ func (s *Server) requiredCapsForCall(method string, base tlsca.Cap, raw json.Raw
 			}
 		}
 		if isRemoteWorkspaceRef(in.HostID, in.Root) {
+			require(tlsca.CapApprove)
+		}
+
+	case protocol.MethodFSList, protocol.MethodFSStat, protocol.MethodFSStatBatch,
+		protocol.MethodFSRead, protocol.MethodFSIndex, protocol.MethodFSGitStatus:
+		var probe struct {
+			Ref protocol.FSRef `json:"ref"`
+		}
+		if len(raw) > 0 {
+			if err := json.Unmarshal(raw, &probe); err != nil {
+				return nil, &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: err.Error()}
+			}
+		}
+		if isRemoteWorkspaceRef(probe.Ref.HostID, probe.Ref.Root) {
 			require(tlsca.CapApprove)
 		}
 

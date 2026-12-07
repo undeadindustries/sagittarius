@@ -1,0 +1,165 @@
+package daemon
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net"
+	"os"
+	"path/filepath"
+	"slices"
+	"testing"
+	"time"
+
+	"github.com/undeadindustries/sagittarius/internal/tlsca"
+	"github.com/undeadindustries/sagittarius/pkg/client"
+	"github.com/undeadindustries/sagittarius/pkg/protocol"
+	"github.com/undeadindustries/sagittarius/pkg/protocol/jsonrpc"
+)
+
+func TestDaemonFSRPCWithoutSessionAndConfinement(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("SAGITTARIUS_HOME", home)
+
+	parent := t.TempDir()
+	outside := filepath.Join(parent, "secret.txt")
+	if err := os.WriteFile(outside, []byte("top-secret"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	workDir := filepath.Join(parent, "repo")
+	if err := os.MkdirAll(filepath.Join(workDir, "src"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(workDir, "src", "main.go"), []byte("package main\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(workDir, ".sagittarius", "trash"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	srv, err := NewServer(ServerOptions{
+		SkipLoginShellEnv: true,
+		CoalesceWindow:    5 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	t.Cleanup(func() { _ = srv.Close() })
+
+	c1, c2 := net.Pipe()
+	go srv.ServeStream(ctx, c1)
+	cli := client.New(c2)
+	go func() { _ = cli.Serve(ctx) }()
+	t.Cleanup(func() { _ = cli.Close() })
+
+	initRes, err := cli.Initialize(ctx, protocol.PeerInfo{Name: "fs-test", Version: "1"})
+	if err != nil {
+		t.Fatalf("Initialize: %v", err)
+	}
+	if !initRes.Capabilities.FS {
+		t.Fatal("expected InitializeResult.Capabilities.FS == true")
+	}
+
+	ref := protocol.FSRef{Root: workDir}
+
+	// Works with zero open sessions.
+	listRes, err := cli.FSList(ctx, protocol.FSListParams{Ref: ref})
+	if err != nil {
+		t.Fatalf("FSList: %v", err)
+	}
+	var names []string
+	for _, e := range listRes.Entries {
+		names = append(names, e.Name)
+	}
+	if !slices.Contains(names, "src") {
+		t.Fatalf("expected src in root list, got %v", names)
+	}
+
+	readRes, err := cli.FSRead(ctx, protocol.FSReadParams{Ref: ref, Path: "src/main.go"})
+	if err != nil {
+		t.Fatalf("FSRead: %v", err)
+	}
+	if readRes.Text != "package main\n" || readRes.Hash == "" {
+		t.Fatalf("unexpected FSRead result: %+v", readRes)
+	}
+
+	statRes, err := cli.FSStat(ctx, protocol.FSStatParams{Ref: ref, Path: "src/main.go", IncludeHash: true})
+	if err != nil {
+		t.Fatalf("FSStat: %v", err)
+	}
+	if statRes.Hash != readRes.Hash {
+		t.Fatalf("FSStat hash %q != FSRead hash %q", statRes.Hash, readRes.Hash)
+	}
+
+	sbRes, err := cli.FSStatBatch(ctx, protocol.FSStatBatchParams{
+		Ref:   ref,
+		Paths: []string{"src/main.go", "src/missing.go"},
+	})
+	if err != nil {
+		t.Fatalf("FSStatBatch: %v", err)
+	}
+	if sbRes.Entries["src/main.go"].Kind != "file" || !slices.Equal(sbRes.Missing, []string{"src/missing.go"}) {
+		t.Fatalf("unexpected FSStatBatch: %+v", sbRes)
+	}
+
+	idxRes, err := cli.FSIndex(ctx, protocol.FSIndexParams{Ref: ref})
+	if err != nil {
+		t.Fatalf("FSIndex: %v", err)
+	}
+	if !slices.Contains(idxRes.Paths, "src/main.go") {
+		t.Fatalf("expected src/main.go in FSIndex: %v", idxRes.Paths)
+	}
+
+	// Escape and protected-path rejections over JSON-RPC.
+	if _, err := cli.FSRead(ctx, protocol.FSReadParams{Ref: ref, Path: "../secret.txt"}); !client.IsRPCErrorCode(err, protocol.ErrCodePermissionDenied) {
+		t.Fatalf("expected ErrCodePermissionDenied on ../secret.txt, got %v", err)
+	}
+	if _, err := cli.FSList(ctx, protocol.FSListParams{Ref: ref, Path: ".sagittarius/trash"}); !client.IsRPCErrorCode(err, protocol.ErrCodeFSProtected) {
+		t.Fatalf("expected ErrCodeFSProtected on .sagittarius/trash, got %v", err)
+	}
+}
+
+func TestFSAuthzRemoteEscalation(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("SAGITTARIUS_HOME", home)
+
+	srv, err := NewServer(ServerOptions{SkipLoginShellEnv: true})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	t.Cleanup(func() { _ = srv.Close() })
+
+	tcpCtx := func(caps ...tlsca.Cap) context.Context {
+		return withPrincipal(context.Background(), principal{
+			transport:    transportTCP,
+			certName:     "test-client",
+			fingerprint:  "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+			remoteAddr:   "127.0.0.1:50000",
+			caps:         tlsca.ExpandCaps(caps),
+			certNotAfter: time.Now().UTC().Add(time.Hour),
+		})
+	}
+
+	localRaw, _ := json.Marshal(protocol.FSListParams{Ref: protocol.FSRef{Root: "/tmp/local"}})
+	remoteHostRaw, _ := json.Marshal(protocol.FSListParams{Ref: protocol.FSRef{HostID: "spark1", Root: "/home/rob/repo"}})
+	remoteURIRaw, _ := json.Marshal(protocol.FSReadParams{Ref: protocol.FSRef{Root: "ssh://spark1/home/rob/repo"}, Path: "README.md"})
+
+	if err := srv.authorize(tcpCtx(tlsca.CapRead), protocol.MethodFSList, localRaw); err != nil {
+		t.Fatalf("CapRead should allow local fs/list, got %v", err)
+	}
+	for _, raw := range []json.RawMessage{remoteHostRaw, remoteURIRaw} {
+		err := srv.authorize(tcpCtx(tlsca.CapRead), protocol.MethodFSList, raw)
+		var rpcErr *jsonrpc.RPCError
+		if !errors.As(err, &rpcErr) || rpcErr.Code != protocol.ErrCodeCapabilityRequired {
+			t.Fatalf("CapRead on remote fs/* should require CapApprove, got %v", err)
+		}
+		if err := srv.authorize(tcpCtx(tlsca.CapApprove), protocol.MethodFSList, raw); err != nil {
+			t.Fatalf("CapApprove (expands CapRead) should allow remote fs/*, got %v", err)
+		}
+	}
+}
