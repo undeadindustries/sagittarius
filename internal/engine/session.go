@@ -144,7 +144,7 @@ func (s *Session) Close() error {
 				}
 			}
 		}
-		if isTemp && s.snapMgr != nil {
+		if isTemp && s.snapMgr != nil && !s.snapMgr.Preexisting() {
 			if err := s.snapMgr.Discard(); err != nil {
 				slog.Error("engine: discard temporary snapshot index failed",
 					"indexPath", s.snapMgr.IndexPath(), "err", err)

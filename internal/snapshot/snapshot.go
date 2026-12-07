@@ -87,6 +87,7 @@ type Manager struct {
 	indexPath    string
 	maxFileBytes int
 	fs           FileSystem
+	preexisting  bool // true if indexPath already existed before NewManager ran
 
 	mu      sync.Mutex
 	pending map[string]captured // absPath -> state captured before the write
@@ -158,6 +159,7 @@ func (m *Manager) loadIndex() {
 	if err != nil {
 		return
 	}
+	m.preexisting = true
 	for _, line := range strings.Split(string(data), "\n") {
 		line = strings.TrimSpace(line)
 		if line == "" {
@@ -181,6 +183,14 @@ func (m *Manager) loadIndex() {
 
 // Enabled reports whether snapshotting is active. A nil Manager is disabled.
 func (m *Manager) Enabled() bool { return m != nil }
+
+// Preexisting reports whether the session's snapshot index already existed on
+// disk before this Manager was constructed (for example when SAGITTARIUS_SESSION_ID
+// is reused across processes). Callers closing a temporary session use this to
+// avoid discarding a shared /undo index owned by an earlier invocation.
+func (m *Manager) Preexisting() bool {
+	return m != nil && m.preexisting
+}
 
 // IndexPath returns the on-disk session index location (for diagnostics/docs).
 func (m *Manager) IndexPath() string {

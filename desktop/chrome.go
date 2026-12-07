@@ -133,7 +133,11 @@ func setupApplicationMenu(app *application.App, win *application.WebviewWindow) 
 		focusAndEmitMenu(app, win, "zoom-reset")
 	})
 	viewMenu.AddSeparator()
-	viewMenu.Add("Toggle Full Screen").OnClick(func(_ *application.Context) {
+	fsAccel := "F11"
+	if runtime.GOOS == "darwin" {
+		fsAccel = "Ctrl+Cmd+F"
+	}
+	viewMenu.Add("Toggle Full Screen").SetAccelerator(fsAccel).OnClick(func(_ *application.Context) {
 		if win != nil {
 			win.ToggleFullscreen()
 		}

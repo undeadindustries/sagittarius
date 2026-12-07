@@ -551,11 +551,14 @@ func TestE2E_MockTempAndArchiveCLI(t *testing.T) {
 	home := mockHome(t, srv.URL, mockModel)
 	work := t.TempDir()
 
-	// 1. --temp -p leaves no chat file on disk.
+	// 1. --temp -p leaves no chat file on disk (not just hidden from --list-sessions).
 	tempEnv := mockEnv(home, "e2e-temp-sess")
 	rTemp := invoke(t, bin, work, tempEnv, "--yolo", "--temp", "-p", "quick question")
 	if rTemp.exitCode != 0 {
 		t.Fatalf("--temp run exit=%d stderr=%s", rTemp.exitCode, rTemp.stderr)
+	}
+	if files := findSessionFiles(t, home); len(files) != 0 {
+		t.Fatalf("--temp run left session files on disk: %v", files)
 	}
 	listAfterTemp := invoke(t, bin, work, tempEnv, "--list-sessions")
 	if listAfterTemp.exitCode != 0 {
@@ -565,10 +568,16 @@ func TestE2E_MockTempAndArchiveCLI(t *testing.T) {
 		t.Fatalf("temporary chat appeared in --list-sessions:\n%s", listAfterTemp.stdout)
 	}
 
-	// 2. --temp combined with --resume fails with exit code 2.
-	rBad := invoke(t, bin, work, tempEnv, "--temp", "--resume", "latest", "-p", "nope")
-	if rBad.exitCode != 2 {
-		t.Fatalf("--temp --resume exit=%d, want 2 (stderr=%s)", rBad.exitCode, rBad.stderr)
+	// 2. --temp combined with --resume or --attach or --gui fails with exit code 2.
+	for _, badArgs := range [][]string{
+		{"--temp", "--resume", "latest", "-p", "nope"},
+		{"--temp", "--attach", "latest"},
+		{"--temp", "--gui"},
+	} {
+		rBad := invoke(t, bin, work, tempEnv, badArgs...)
+		if rBad.exitCode != 2 {
+			t.Fatalf("%v exit=%d, want 2 (stderr=%s)", badArgs, rBad.exitCode, rBad.stderr)
+		}
 	}
 
 	// 3. Permanent chat archived via --slash "/chat archive" hides from --list-sessions
@@ -579,9 +588,45 @@ func TestE2E_MockTempAndArchiveCLI(t *testing.T) {
 	if rPerm.exitCode != 0 {
 		t.Fatalf("perm run exit=%d stderr=%s", rPerm.exitCode, rPerm.stderr)
 	}
+	// Verify a promoted temporary chat with a >1 MiB line survives the startup
+	// sweep while an unpromoted orphaned temporary file in the same chats dir is removed.
+	permFiles := findSessionFiles(t, home)
+	if len(permFiles) == 0 {
+		t.Fatalf("expected permanent session file on disk after perm run")
+	}
+	chatsDir := filepath.Dir(permFiles[0])
+	orphanPath := filepath.Join(chatsDir, "session-2026-01-01T00-00-orphan11.jsonl")
+	orphanContent := "{\"sessionId\":\"orphan11-0000-4000-8000-000000000001\",\"projectHash\":\"h\",\"startTime\":\"2026-01-01T00:00:00Z\",\"lastUpdated\":\"2026-01-01T00:00:00Z\",\"temporary\":true}\n" +
+		"{\"id\":\"m1\",\"timestamp\":\"2026-01-01T00:00:01Z\",\"type\":\"user\",\"content\":[{\"text\":\"abandoned temp\"}]}\n"
+	if err := os.WriteFile(orphanPath, []byte(orphanContent), 0o600); err != nil {
+		t.Fatalf("write orphan temp: %v", err)
+	}
+	keptPath := filepath.Join(chatsDir, "session-2026-01-01T00-00-keptbig1.jsonl")
+	keptContent := "{\"sessionId\":\"keptbig1-0000-4000-8000-000000000002\",\"projectHash\":\"h\",\"startTime\":\"2026-01-01T00:00:00Z\",\"lastUpdated\":\"2026-01-01T00:00:00Z\",\"temporary\":true}\n" +
+		"{\"id\":\"m1\",\"timestamp\":\"2026-01-01T00:00:01Z\",\"type\":\"user\",\"content\":[{\"text\":\"" + strings.Repeat("X", 1200*1024) + "\"}]}\n" +
+		"{\"$set\":{\"temporary\":false,\"summary\":\"Kept With Large Image\"}}\n"
+	if err := os.WriteFile(keptPath, []byte(keptContent), 0o600); err != nil {
+		t.Fatalf("write kept temp: %v", err)
+	}
+
+	// Trigger startup sweep via a benign --slash invocation.
+	rSweep := invoke(t, bin, work, mockEnv(home, "e2e-sweep"), "--slash", "/mode show")
+	if rSweep.exitCode != 0 {
+		t.Fatalf("sweep slash exit=%d stderr=%s", rSweep.exitCode, rSweep.stderr)
+	}
+	if _, err := os.Stat(orphanPath); !os.IsNotExist(err) {
+		t.Fatalf("orphaned temp session %s was not swept (stat err=%v)", orphanPath, err)
+	}
+	if _, err := os.Stat(keptPath); err != nil {
+		t.Fatalf("promoted temp session with >1 MiB line was wrongly deleted: %v", err)
+	}
+
 	listBeforeArch := invoke(t, bin, work, mockEnv(home, "e2e-list-1"), "--list-sessions")
 	if !strings.Contains(listBeforeArch.stdout, permID[:8]) {
 		t.Fatalf("perm chat missing before archive:\n%s\nstderr=%s", listBeforeArch.stdout, listBeforeArch.stderr)
+	}
+	if !strings.Contains(listBeforeArch.stdout, "Kept With Large Image") {
+		t.Fatalf("promoted large-line chat missing from --list-sessions:\n%s", listBeforeArch.stdout)
 	}
 	rArch := invoke(t, bin, work, mockEnv(home, "e2e-arch-cmd"), "--slash", "/chat archive "+permID)
 	if rArch.exitCode != 0 {
@@ -601,4 +646,22 @@ func TestE2E_MockTempAndArchiveCLI(t *testing.T) {
 	if !strings.Contains(listArch.stdout, permID[:8]) {
 		t.Fatalf("archived chat missing from --list-sessions --archived:\n%s\narchive stdout=%s", listArch.stdout, rArch.stdout)
 	}
+}
+
+func findSessionFiles(t *testing.T, home string) []string {
+	t.Helper()
+	tmpRoot := filepath.Join(home, ".sagittarius", "tmp")
+	var out []string
+	_ = filepath.WalkDir(tmpRoot, func(p string, d os.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return nil
+		}
+		if filepath.Base(filepath.Dir(p)) == "chats" &&
+			strings.HasPrefix(d.Name(), "session-") &&
+			strings.HasSuffix(d.Name(), ".jsonl") {
+			out = append(out, p)
+		}
+		return nil
+	})
+	return out
 }

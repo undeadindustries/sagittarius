@@ -436,3 +436,33 @@ func TestDiscardAndRemoveIndex(t *testing.T) {
 		t.Fatalf("RemoveIndex nonexistent: %v", err)
 	}
 }
+
+func TestManagerPreexisting(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("SAGITTARIUS_HOME", home)
+
+	root := t.TempDir()
+	abs := filepath.Join(root, "file.txt")
+	writeFile(t, abs, "v1\n")
+
+	m1, err := NewManager(root, "pinned-1", Options{})
+	if err != nil {
+		t.Fatalf("NewManager m1: %v", err)
+	}
+	if m1.Preexisting() {
+		t.Fatal("m1.Preexisting() = true on brand-new session, want false")
+	}
+	m1.CaptureWrite(abs)
+	writeFile(t, abs, "v2\n")
+	m1.CommitWrite(abs, "write_file")
+
+	// Opening a second manager with the same pinned session ID must see Preexisting=true.
+	m2, err := NewManager(root, "pinned-1", Options{})
+	if err != nil {
+		t.Fatalf("NewManager m2: %v", err)
+	}
+	if !m2.Preexisting() {
+		t.Fatal("m2.Preexisting() = false for existing index file, want true")
+	}
+}

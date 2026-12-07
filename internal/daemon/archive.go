@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"strings"
 
 	"github.com/undeadindustries/sagittarius/internal/engine"
@@ -82,7 +83,9 @@ func (s *Server) handleSessionArchive(ctx context.Context, raw json.RawMessage) 
 		ms.opMu.Unlock()
 
 		if in.Archived {
-			_ = ms.Close("archived")
+			if closeErr := ms.Close("archived"); closeErr != nil {
+				slog.Warn("daemon: close archived session failed", "session", sid, "err", closeErr)
+			}
 			return protocol.OKResult{OK: true, Info: fmt.Sprintf("archived session %s", sid)}, nil
 		}
 		return protocol.OKResult{OK: true, Info: fmt.Sprintf("unarchived session %s", sid)}, nil
