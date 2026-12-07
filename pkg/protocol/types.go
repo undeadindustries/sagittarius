@@ -117,6 +117,15 @@ type SessionDeleteParams struct {
 	SessionID string `json:"sessionId"`
 }
 
+// SessionArchiveParams is the payload for session/archive. SessionID must
+// match a session exactly; archiving a live idle session closes it.
+type SessionArchiveParams struct {
+	Root      string `json:"root"`
+	HostID    string `json:"hostId,omitempty"`
+	SessionID string `json:"sessionId"`
+	Archived  bool   `json:"archived"`
+}
+
 // ProjectCreateParams creates a workspace directory (with optional git init).
 type ProjectCreateParams struct {
 	Path    string `json:"path"`
@@ -138,14 +147,17 @@ type SessionSummary struct {
 	// RecordID is the saved chat a live session is writing when it differs
 	// from SessionID (after /clear, /chat fork, or /chat resume inside the
 	// session). session/delete needs the record, not the handle.
-	RecordID string `json:"recordId,omitempty"`
+	RecordID  string `json:"recordId,omitempty"`
+	Archived  bool   `json:"archived,omitempty"`
+	Temporary bool   `json:"temporary,omitempty"`
 }
 
 // SessionListParams filters session/list.
 type SessionListParams struct {
-	Root   string `json:"root,omitempty"`
-	HostID string `json:"hostId,omitempty"`
-	Scope  string `json:"scope,omitempty"`
+	Root            string `json:"root,omitempty"`
+	HostID          string `json:"hostId,omitempty"`
+	Scope           string `json:"scope,omitempty"`
+	IncludeArchived bool   `json:"includeArchived,omitempty"`
 }
 
 // SessionListResult is the reply to session/list.
@@ -155,13 +167,14 @@ type SessionListResult struct {
 
 // SessionNewParams opens a fresh managed session in the daemon.
 type SessionNewParams struct {
-	Root     string `json:"root"`
-	HostID   string `json:"hostId,omitempty"`
-	Mode     string `json:"mode,omitempty"`
-	Model    string `json:"model,omitempty"`
-	Approval string `json:"approval,omitempty"`
-	Yolo     bool   `json:"yolo,omitempty"`
-	ReadOnly bool   `json:"readOnly,omitempty"`
+	Root      string `json:"root"`
+	HostID    string `json:"hostId,omitempty"`
+	Mode      string `json:"mode,omitempty"`
+	Model     string `json:"model,omitempty"`
+	Approval  string `json:"approval,omitempty"`
+	Yolo      bool   `json:"yolo,omitempty"`
+	ReadOnly  bool   `json:"readOnly,omitempty"`
+	Temporary bool   `json:"temporary,omitempty"`
 }
 
 // SessionResumeParams opens or attaches to a prior session in Root.
@@ -214,6 +227,7 @@ type StatusSnapshot struct {
 	SkillCount             int                     `json:"skillCount,omitempty"`
 	SkillsDisabled         bool                    `json:"skillsDisabled,omitempty"`
 	ReadOnly               bool                    `json:"readOnly,omitempty"`
+	Temporary              bool                    `json:"temporary,omitempty"`
 	WarmingUp              bool                    `json:"warmingUp,omitempty"`
 	GoalStatus             string                  `json:"goalStatus,omitempty"`
 	GrillStatus            string                  `json:"grillStatus,omitempty"`

@@ -98,6 +98,9 @@ type ServerOptions struct {
 	// WatchInterval overrides how often the lifecycle watchdog checks the
 	// socket path and idle state (default 2s; tests use milliseconds).
 	WatchInterval time.Duration
+	// TemporaryOrphanGrace overrides how long an unattached temporary session
+	// stays alive before being closed and deleted (default 2m; tests inject short durations).
+	TemporaryOrphanGrace time.Duration
 }
 
 const (
@@ -269,6 +272,7 @@ func (s *Server) ServeListener(ctx context.Context, ln net.Listener) error {
 	if !s.opts.SkipLoginShellEnv {
 		s.PrewarmRegisteredProjects()
 	}
+	s.spawnBackground(func(_ context.Context) { s.sweepTemporaryAll() })
 	s.startConfiguredTCPListener(ctx)
 
 	go func() {
@@ -756,6 +760,7 @@ func (s *Server) registerHandlers(conn *jsonrpc.Conn) {
 	})
 	s.registerGuarded(conn, protocol.MethodSessionClose, s.handleSessionClose)
 	s.registerGuarded(conn, protocol.MethodSessionDelete, s.handleSessionDelete)
+	s.registerGuarded(conn, protocol.MethodSessionArchive, s.handleSessionArchive)
 	s.registerGuarded(conn, protocol.MethodSessionSnapshot, s.handleSessionSnapshot)
 
 	s.registerSessionAware(conn, protocol.MethodSessionPrompt, s.handleSessionPrompt)
@@ -1027,7 +1032,7 @@ func (s *Server) handleSessionList(ctx context.Context, raw json.RawMessage) (an
 			if pErr == nil {
 				ws.HostID = resolvedID
 				if prof.BrainRemote.Enabled {
-					remoteSessions, bErr := s.listBrainRemoteSessions(ctx, ws.HostID, ws.Root, in.Scope, prof)
+					remoteSessions, bErr := s.listBrainRemoteSessions(ctx, ws.HostID, ws.Root, in.Scope, in.IncludeArchived, prof)
 					if bErr != nil {
 						return nil, bErr
 					}
@@ -1056,7 +1061,7 @@ func (s *Server) handleSessionList(ctx context.Context, raw json.RawMessage) (an
 			if pErr == nil {
 				filterHostOnly = resolvedID
 				if prof.BrainRemote.Enabled {
-					remoteSessions, bErr := s.listBrainRemoteSessions(ctx, filterHostOnly, "", in.Scope, prof)
+					remoteSessions, bErr := s.listBrainRemoteSessions(ctx, filterHostOnly, "", in.Scope, in.IncludeArchived, prof)
 					if bErr != nil {
 						return nil, bErr
 					}
@@ -1117,9 +1122,11 @@ func (s *Server) handleSessionList(ctx context.Context, raw json.RawMessage) (an
 		tmpDir, _ := storage.ProjectTmpDir(projKey)
 		for _, info := range infos {
 			listID, live, recordID, model := info.ID, false, "", ""
+			isTemp := info.Temporary
 			if owner, ok := byRecord[info.ID]; ok {
 				listID, live = owner.id, true
 				seen[owner.id] = true
+				isTemp = owner.isTemporary()
 				if owner.id != info.ID {
 					recordID = info.ID
 				}
@@ -1141,6 +1148,14 @@ func (s *Server) handleSessionList(ctx context.Context, raw json.RawMessage) (an
 				st, _ := session.Probe(tmpDir, info.ID)
 				live = st == session.ProbeLive
 			}
+			// Non-live temporary records are never listed (even before a sweep runs).
+			if isTemp && !live {
+				continue
+			}
+			// Non-live archived records are hidden unless the caller opted in.
+			if info.Archived && !in.IncludeArchived && !live {
+				continue
+			}
 			out = append(out, protocol.SessionSummary{
 				SessionID: listID,
 				Slug:      slug,
@@ -1152,6 +1167,8 @@ func (s *Server) handleSessionList(ctx context.Context, raw json.RawMessage) (an
 				Live:      live,
 				Updated:   info.LastUpdated,
 				RecordID:  recordID,
+				Archived:  info.Archived,
+				Temporary: isTemp,
 			})
 		}
 	}
@@ -1193,6 +1210,7 @@ func (s *Server) handleSessionList(ctx context.Context, raw json.RawMessage) (an
 			Model:     ms.eng.Runner.Model(),
 			Live:      true,
 			Updated:   updated,
+			Temporary: ms.isTemporary(),
 		})
 	}
 	for id, ps := range proxiedLive {
@@ -1221,6 +1239,7 @@ func (s *Server) handleSessionList(ctx context.Context, raw json.RawMessage) (an
 			Model:     h.Model,
 			Live:      true,
 			Updated:   updated,
+			Temporary: h.Status.Temporary,
 		})
 	}
 	return protocol.SessionListResult{Sessions: out}, nil
@@ -1235,13 +1254,14 @@ func (s *Server) handleSessionNew(ctx context.Context, raw json.RawMessage) (any
 		return nil, &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: err.Error()}
 	}
 	p := openManagedParams{
-		root:     in.Root,
-		hostID:   in.HostID,
-		mode:     in.Mode,
-		model:    in.Model,
-		approval: in.Approval,
-		yolo:     in.Yolo,
-		readOnly: in.ReadOnly,
+		root:      in.Root,
+		hostID:    in.HostID,
+		mode:      in.Mode,
+		model:     in.Model,
+		approval:  in.Approval,
+		yolo:      in.Yolo,
+		readOnly:  in.ReadOnly,
+		temporary: in.Temporary,
 	}
 	if ws, wErr := s.resolveWorkspaceArg(in.HostID, in.Root, "workspace root"); wErr == nil && ws.IsRemote() {
 		prof, resolvedID, pErr := s.lookupRemoteProfile(ws.HostID)
@@ -1376,7 +1396,7 @@ func (s *Server) latestLiveSessionLocked(workspaceKey string) *managedSession {
 	var best *managedSession
 	var bestAt int64
 	for _, ms := range s.sessions {
-		if ms.workspaceKey() != workspaceKey {
+		if ms.workspaceKey() != workspaceKey || ms.isTemporary() {
 			continue
 		}
 		at := ms.lastActive.Load()
@@ -1404,14 +1424,15 @@ func canonicalProjectRoot(raw, what string) (string, error) {
 }
 
 type openManagedParams struct {
-	root     string
-	hostID   string
-	resume   string
-	mode     string
-	model    string
-	approval string
-	yolo     bool
-	readOnly bool
+	root      string
+	hostID    string
+	resume    string
+	mode      string
+	model     string
+	approval  string
+	yolo      bool
+	readOnly  bool
+	temporary bool
 }
 
 // openManagedSession opens an engine session and registers it. The bool is
@@ -1507,6 +1528,7 @@ func (s *Server) openManagedSession(ctx context.Context, p openManagedParams) (*
 		Interactive:   true,
 		ModelOverride: p.model,
 		Resume:        p.resume,
+		Temporary:     p.temporary,
 		ApprovalMode:  approvalMode,
 		ModeOverride:  modeOverride,
 		ReadOnly:      readOnlyPtr,
@@ -1575,6 +1597,7 @@ func (s *Server) openManagedSession(ctx context.Context, p openManagedParams) (*
 		subQueueCap:    s.opts.SubQueueCap,
 		coalesceWindow: s.opts.CoalesceWindow,
 		confirmTimeout: s.opts.ConfirmTimeout,
+		orphanGrace:    s.opts.TemporaryOrphanGrace,
 		beforeTurnHook: s.opts.BeforeTurnHook,
 		onSessionDead: func(deadID string) {
 			s.mu.Lock()
@@ -1598,6 +1621,12 @@ func (s *Server) openManagedSession(ctx context.Context, p openManagedParams) (*
 	}
 	s.sessions[ms.id] = ms
 	s.mu.Unlock()
+
+	if ms.isTemporary() {
+		ms.mu.Lock()
+		ms.maybeArmOrphanTimerLocked()
+		ms.mu.Unlock()
+	}
 
 	return ms, true, nil
 }

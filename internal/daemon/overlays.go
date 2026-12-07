@@ -115,6 +115,7 @@ func (ms *managedSession) statusSnapshot() protocol.StatusSnapshot {
 		SkillCount:             cs.SkillCount,
 		SkillsDisabled:         cs.SkillsDisabled,
 		ReadOnly:               cs.ReadOnlyPosture,
+		Temporary:              ms.isTemporary(),
 		WarmingUp:              ms.isWarmingUp(),
 		TitleNotice:            strings.ReplaceAll(cs.TitleAnnouncementText, "Ctrl+E rename", "/chat rename"),
 		HostID:                 ms.eng.Workspace.HostID,

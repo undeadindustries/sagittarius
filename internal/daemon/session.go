@@ -30,6 +30,11 @@ const (
 	// subscriberDrainTimeout bounds how long Close waits for each attached
 	// client to receive the final session_closed event.
 	subscriberDrainTimeout = time.Second
+	// defaultTemporaryOrphanGrace is how long a temporary session survives
+	// with zero attached subscribers before the daemon closes and deletes it.
+	// Short enough to reap crashed clients; long enough to survive a bridge
+	// reconnect blip.
+	defaultTemporaryOrphanGrace = 2 * time.Minute
 )
 
 type pendingInteraction struct {
@@ -48,6 +53,7 @@ type managedSession struct {
 	ctx            context.Context
 	cancel         context.CancelFunc
 	confirmTimeout time.Duration
+	orphanGrace    time.Duration
 	subQueueCap    int
 	coalesceWindow time.Duration
 	beforeTurnHook func(sessionID string)
@@ -84,6 +90,7 @@ type managedSession struct {
 	rebuildPending       bool
 	leasedRoot           string
 	hostStateVal         string
+	orphanTimer          *time.Timer
 }
 
 type sessionParams struct {
@@ -101,6 +108,7 @@ type sessionParams struct {
 	subQueueCap    int
 	coalesceWindow time.Duration
 	confirmTimeout time.Duration
+	orphanGrace    time.Duration
 	beforeTurnHook func(sessionID string)
 	onSessionDead  func(sessionID string)
 	onTurnEnd      func()
@@ -112,6 +120,10 @@ func newManagedSession(p sessionParams) *managedSession {
 	timeout := p.confirmTimeout
 	if timeout <= 0 {
 		timeout = defaultConfirmTimeout
+	}
+	orphanGrace := p.orphanGrace
+	if orphanGrace <= 0 {
+		orphanGrace = defaultTemporaryOrphanGrace
 	}
 	handleID := p.handleID
 	if handleID == "" {
@@ -125,6 +137,7 @@ func newManagedSession(p sessionParams) *managedSession {
 		ctx:            ctx,
 		cancel:         cancel,
 		confirmTimeout: timeout,
+		orphanGrace:    orphanGrace,
 		subQueueCap:    p.subQueueCap,
 		coalesceWindow: p.coalesceWindow,
 		beforeTurnHook: p.beforeTurnHook,
@@ -311,6 +324,7 @@ func (ms *managedSession) Attach(conn *jsonrpc.Conn, afterSeq uint64) protocol.S
 			if ms.connSubs[cur.conn] == stalledID {
 				delete(ms.connSubs, cur.conn)
 			}
+			ms.maybeArmOrphanTimerLocked()
 		}
 		ms.mu.Unlock()
 	})
@@ -319,6 +333,7 @@ func (ms *managedSession) Attach(conn *jsonrpc.Conn, afterSeq uint64) protocol.S
 		sub.SeedReplay(replayed)
 		ms.subs[subID] = sub
 		ms.connSubs[conn] = subID
+		ms.cancelOrphanTimerLocked()
 	} else {
 		sub.Close()
 	}
@@ -340,11 +355,57 @@ func (ms *managedSession) Detach(conn *jsonrpc.Conn) {
 		sub = ms.subs[id]
 		delete(ms.subs, id)
 		delete(ms.connSubs, conn)
+		ms.maybeArmOrphanTimerLocked()
 	}
 	ms.mu.Unlock()
 	if sub != nil {
 		sub.Close()
 	}
+}
+
+func (ms *managedSession) isTemporary() bool {
+	return ms != nil && ms.eng != nil && ms.eng.Runner != nil && ms.eng.Runner.Temporary()
+}
+
+func (ms *managedSession) cancelOrphanTimerLocked() {
+	if ms.orphanTimer != nil {
+		ms.orphanTimer.Stop()
+		ms.orphanTimer = nil
+	}
+}
+
+// maybeArmOrphanTimerLocked starts the orphan-reap countdown when a temporary
+// session has no attached subscribers. Caller must hold ms.mu. The timer
+// callback acquires ms.mu only to check state, then closes the session outside
+// the lock so no mutex is ever held across I/O.
+func (ms *managedSession) maybeArmOrphanTimerLocked() {
+	if ms.closed || len(ms.subs) > 0 || !ms.isTemporary() {
+		return
+	}
+	if ms.orphanTimer != nil {
+		return
+	}
+	var timer *time.Timer
+	timer = time.AfterFunc(ms.orphanGrace, func() {
+		ms.mu.Lock()
+		if ms.closed || len(ms.subs) > 0 || ms.orphanTimer != timer || !ms.isTemporary() {
+			if ms.orphanTimer == timer {
+				ms.orphanTimer = nil
+			}
+			ms.mu.Unlock()
+			return
+		}
+		ms.orphanTimer = nil
+		ms.mu.Unlock()
+
+		if ms.onSessionDead != nil {
+			ms.onSessionDead(ms.id)
+		}
+		if err := ms.Close("temporary chat orphaned"); err != nil && ms.logger != nil {
+			ms.logger.Warn("orphan temporary session close failed", "error", err)
+		}
+	})
+	ms.orphanTimer = timer
 }
 
 func (ms *managedSession) Snapshot() protocol.SessionSnapshotResult {
@@ -405,7 +466,12 @@ func (ms *managedSession) StartPrompt(_ context.Context, blocks []protocol.Conte
 	}
 
 	ms.opMu.Lock()
-	defer ms.opMu.Unlock()
+	opLocked := true
+	defer func() {
+		if opLocked {
+			ms.opMu.Unlock()
+		}
+	}()
 	return ms.startTurnOpLocked(func(turnCtx context.Context) (<-chan ui.StreamEvent, error) {
 		if err := ms.waitWarmup(turnCtx); err != nil {
 			return nil, err
@@ -888,7 +954,12 @@ func (ms *managedSession) rebuildForSettings(ctx context.Context, target rebuild
 		return
 	}
 	ms.opMu.Lock()
-	defer ms.opMu.Unlock()
+	opLocked := true
+	defer func() {
+		if opLocked {
+			ms.opMu.Unlock()
+		}
+	}()
 
 	if target.version != 0 {
 		built := ms.builtGlobalVer
@@ -929,7 +1000,12 @@ func (ms *managedSession) InvokeOperation(ctx context.Context, path []string, ar
 		return protocol.OpsInvokeResult{}, err
 	}
 	ms.opMu.Lock()
-	defer ms.opMu.Unlock()
+	opLocked := true
+	defer func() {
+		if opLocked {
+			ms.opMu.Unlock()
+		}
+	}()
 	if len(path) > 0 && strings.EqualFold(strings.TrimSpace(path[0]), "proceed") {
 		if err := ms.canStartTurnLocked(); err != nil {
 			return protocol.OpsInvokeResult{}, err
@@ -1005,11 +1081,28 @@ func (ms *managedSession) InvokeOperation(ctx context.Context, path []string, ar
 		}
 		out.TurnID = tid
 	}
+	// Sync orphan timer when /chat temp or /chat keep toggles temporary mode.
+	ms.mu.Lock()
+	if ms.isTemporary() {
+		ms.maybeArmOrphanTimerLocked()
+	} else {
+		ms.cancelOrphanTimerLocked()
+	}
+	ms.mu.Unlock()
+
 	snap := ms.statusSnapshot()
 	ms.emit(protocol.Event{
 		Type:   protocol.EventStatus,
 		Status: &snap,
 	})
+	if res.CloseSession {
+		if ms.onSessionDead != nil {
+			ms.onSessionDead(ms.id)
+		}
+		opLocked = false
+		ms.opMu.Unlock()
+		_ = ms.Close("archived")
+	}
 	return out, nil
 }
 
@@ -1090,6 +1183,7 @@ func (ms *managedSession) Close(reason string) error {
 
 	ms.mu.Lock()
 	ms.closed = true
+	ms.cancelOrphanTimerLocked()
 	subs := make([]*subscriber, 0, len(ms.subs))
 	for id, sub := range ms.subs {
 		subs = append(subs, sub)

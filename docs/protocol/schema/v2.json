@@ -2998,6 +2998,29 @@
       ],
       "type": "object"
     },
+    "SessionArchiveParams": {
+      "additionalProperties": false,
+      "properties": {
+        "archived": {
+          "type": "boolean"
+        },
+        "hostId": {
+          "type": "string"
+        },
+        "root": {
+          "type": "string"
+        },
+        "sessionId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "archived",
+        "root",
+        "sessionId"
+      ],
+      "type": "object"
+    },
     "SessionAttachParams": {
       "additionalProperties": false,
       "properties": {
@@ -3130,6 +3153,9 @@
         "hostId": {
           "type": "string"
         },
+        "includeArchived": {
+          "type": "boolean"
+        },
         "root": {
           "type": "string"
         },
@@ -3229,6 +3255,9 @@
         "root": {
           "type": "string"
         },
+        "temporary": {
+          "type": "boolean"
+        },
         "yolo": {
           "type": "boolean"
         }
@@ -3307,6 +3336,9 @@
     "SessionSummary": {
       "additionalProperties": false,
       "properties": {
+        "archived": {
+          "type": "boolean"
+        },
         "branch": {
           "type": "string"
         },
@@ -3330,6 +3362,9 @@
         },
         "slug": {
           "type": "string"
+        },
+        "temporary": {
+          "type": "boolean"
         },
         "title": {
           "type": "string"
@@ -3675,6 +3710,9 @@
         },
         "systemPromptId": {
           "type": "string"
+        },
+        "temporary": {
+          "type": "boolean"
         },
         "titleNotice": {
           "type": "string"

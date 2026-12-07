@@ -675,12 +675,13 @@ func (s *Server) openBrainRemoteSession(ctx context.Context, ws storage.Workspac
 		})
 	} else {
 		handle, err = peer.cli.SessionNew(ctx, protocol.SessionNewParams{
-			Root:     ws.Root,
-			Mode:     p.mode,
-			Model:    p.model,
-			Approval: p.approval,
-			Yolo:     p.yolo,
-			ReadOnly: p.readOnly,
+			Root:      ws.Root,
+			Mode:      p.mode,
+			Model:     p.model,
+			Approval:  p.approval,
+			Yolo:      p.yolo,
+			ReadOnly:  p.readOnly,
+			Temporary: p.temporary,
 		})
 	}
 	if err != nil {
@@ -744,12 +745,16 @@ func (s *Server) registerSessionAware(conn *jsonrpc.Conn, method string, local j
 	})
 }
 
-func (s *Server) listBrainRemoteSessions(ctx context.Context, hostID, root, scope string, prof config.RemoteHostProfile) ([]protocol.SessionSummary, error) {
+func (s *Server) listBrainRemoteSessions(ctx context.Context, hostID, root, scope string, includeArchived bool, prof config.RemoteHostProfile) ([]protocol.SessionSummary, error) {
 	peer, err := s.getBrainPeer(ctx, hostID, prof)
 	if err != nil {
 		return nil, err
 	}
-	res, err := peer.cli.SessionList(ctx, root, scope)
+	res, err := peer.cli.SessionListFiltered(ctx, protocol.SessionListParams{
+		Root:            root,
+		Scope:           scope,
+		IncludeArchived: includeArchived,
+	})
 	if err != nil {
 		return nil, err
 	}

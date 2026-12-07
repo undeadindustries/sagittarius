@@ -31,6 +31,7 @@ const (
 	MethodSessionClose    = "session/close"
 	MethodSessionSnapshot = "session/snapshot"
 	MethodSessionDelete   = "session/delete"
+	MethodSessionArchive  = "session/archive"
 
 	MethodSessionPrompt = "session/prompt"
 	MethodSessionCancel = "session/cancel"

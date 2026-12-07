@@ -50,6 +50,16 @@ func (c *Client) SessionDelete(ctx context.Context, p protocol.SessionDeletePara
 	return &out, nil
 }
 
+// SessionArchive archives or unarchives a session by exact ID. Archiving a live
+// idle session closes it in the daemon.
+func (c *Client) SessionArchive(ctx context.Context, p protocol.SessionArchiveParams) (*protocol.OKResult, error) {
+	var out protocol.OKResult
+	if err := c.conn.Call(ctx, protocol.MethodSessionArchive, p, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
 // SessionListFiltered lists persisted and live sessions filtered by Root,
 // HostID, and/or Scope.
 func (c *Client) SessionListFiltered(ctx context.Context, p protocol.SessionListParams) (*protocol.SessionListResult, error) {

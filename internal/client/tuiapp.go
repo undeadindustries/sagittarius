@@ -854,6 +854,7 @@ func (a *AttachedApp) ComposerStatus() ui.ComposerStatus {
 		ShowThinking:          st.ShowThinking,
 		ReasoningEffort:       st.ReasoningEffort,
 		ReadOnlyPosture:       st.ReadOnly,
+		Temporary:             st.Temporary,
 		GoalActive:            st.GoalStatus != "",
 		GoalStatusText:        st.GoalStatus,
 		GrillActive:           st.GrillStatus != "",
