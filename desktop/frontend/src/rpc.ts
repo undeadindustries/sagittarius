@@ -70,6 +70,10 @@ export const rpc = {
   pickProjectFolder(): Promise<string> {
     return invoke<string>("PickProjectFolder");
   },
+  /** Lists a local directory ("" / "~" = home) for folder autocomplete. */
+  listLocalDirs(path = ""): Promise<RemoteBrowseResult> {
+    return invoke<RemoteBrowseResult>("ListLocalDirs", path);
+  },
   pickPromptImages(): Promise<ContentBlock[] | null> {
     return invoke<ContentBlock[] | null>("PickPromptImages");
   },

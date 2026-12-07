@@ -41,9 +41,20 @@ func setupApplicationMenu(app *application.App, win *application.WebviewWindow) 
 	fileMenu.Add("New Temporary Chat").SetAccelerator("CmdOrCtrl+Shift+N").OnClick(func(_ *application.Context) {
 		focusAndEmitMenu(app, win, "new-temp-session")
 	})
+	fileMenu.Add("New Workspace...").SetAccelerator("CmdOrCtrl+Alt+N").OnClick(func(_ *application.Context) {
+		focusAndEmitMenu(app, win, "new-workspace")
+	})
+	fileMenu.AddSeparator()
 	fileMenu.Add("Open Project...").SetAccelerator("CmdOrCtrl+O").OnClick(func(_ *application.Context) {
 		focusAndEmitMenu(app, win, "open-project")
 	})
+	fileMenu.Add("Open Remote Project (SSH)...").SetAccelerator("CmdOrCtrl+Shift+O").OnClick(func(_ *application.Context) {
+		focusAndEmitMenu(app, win, "open-remote-project")
+	})
+	fileMenu.Add("Remote SSH Hosts...").OnClick(func(_ *application.Context) {
+		focusAndEmitMenu(app, win, "open-remote-hosts")
+	})
+	fileMenu.AddSeparator()
 	fileMenu.Add("Resume Session...").SetAccelerator("CmdOrCtrl+Shift+R").OnClick(func(_ *application.Context) {
 		focusAndEmitMenu(app, win, "open-sessions")
 	})
@@ -146,6 +157,9 @@ func setupSystemTray(app *application.App, win *application.WebviewWindow) func(
 	})
 	trayMenu.Add("New Session").OnClick(func(_ *application.Context) {
 		focusAndEmitMenu(app, win, "new-session")
+	})
+	trayMenu.Add("Open Project...").OnClick(func(_ *application.Context) {
+		focusAndEmitMenu(app, win, "open-project")
 	})
 	trayMenu.Add("Command Palette...").OnClick(func(_ *application.Context) {
 		focusAndEmitMenu(app, win, "command-palette")

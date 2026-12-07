@@ -3,9 +3,24 @@ import {
   renderProvidersBody,
   renderScopeBar,
 } from "./dialogs_providers.ts";
-import { renderRemoteBrowseBody, renderRemoteHostsBody } from "./dialogs_remote.ts";
+import {
+  ADD_SSH_HOST_VALUE,
+  addSshHostOption,
+  remotePathSource,
+  renderInlineAddHostForm,
+  renderInlineRemoteFolderPicker,
+  renderRemoteBrowseBody,
+  renderRemoteHostsBody,
+} from "./dialogs_remote.ts";
 import { btn, clearNode, el, formatError, shortPath } from "./dom.ts";
 import { formatProviderModelLabel, sortActiveModels } from "./format.ts";
+import {
+  attachPathAutocomplete,
+  expandLeadingTilde,
+  LOCAL_DEBOUNCE_MS,
+  splitPathForCompletion,
+  type PathSource,
+} from "./path_autocomplete.ts";
 import { rpc } from "./rpc.ts";
 import { matchSlashOp, operationNeedsArgs } from "./slashops.ts";
 import { clientIsMac, primaryShortcutLabel } from "./shortcuts.ts";
@@ -220,15 +235,20 @@ export class DialogController {
         },
       },
       {
+        label: "Create New Workspace...",
+        desc: `Create a new project folder locally or over SSH (${isMac ? "⌥⌘N" : "Ctrl+Alt+N"})`,
+        run: () => this.open("new-project"),
+      },
+      {
         label: "Open Remote Project (SSH)...",
-        desc: "Browse a directory on a configured SSH remote host",
+        desc: `Browse a folder on a configured SSH host (${isMac ? "⇧⌘O" : "Ctrl+Shift+O"})`,
         run: () => {
           ws.openRemoteBrowseDialog(ws.getSelectedRemoteHostId());
         },
       },
       {
         label: "Remote SSH Hosts...",
-        desc: "Add, test, or provision remote Linux/macOS SSH hosts",
+        desc: "Add, test, or set up remote Linux or macOS SSH hosts",
         run: () => this.open("remote-hosts"),
       },
       {
@@ -1707,34 +1727,146 @@ export class DialogController {
     filter.focus();
   }
 
+  /**
+   * Create New Workspace: target host (with inline "add SSH host"), a folder
+   * path with autocomplete for whichever host is selected, and a Browse
+   * button that opens the native chooser locally or an inline remote picker.
+   */
   private renderNewProject(ws: WorkspaceController): void {
     clearNode(this.bodyEl);
-    const hosts = ws.getRemoteHosts();
-    const initialHost = ws.getSelectedRemoteHostId();
-    const hostSel = el(
-      "select",
-      {
-        id: "new-proj-host",
-        className: "form-select form-select-sm bg-black text-light border-secondary mb-2",
-      },
-      [
-        el("option", {
-          text: "Local (this Mac)",
-          attrs: { value: "", ...(initialHost === "" ? { selected: "selected" } : {}) },
-        }),
+    const isMac = clientIsMac(navigator.userAgent);
+    const isWindows = /Windows/.test(navigator.userAgent);
+    const localSep = isWindows ? "\\" : "/";
+    const localSource: PathSource = {
+      key: "local",
+      listDirs: (dir) => rpc.listLocalDirs(dir),
+      separator: localSep,
+      windows: isWindows,
+      debounceMs: LOCAL_DEBOUNCE_MS,
+    };
+    let hosts = ws.getRemoteHosts();
+    const preferred = ws.getSelectedRemoteHostId();
+    let activeHost = hosts.some((h) => h.id === preferred) ? preferred : "";
+    const sourceFor = (hostId: string): PathSource =>
+      hostId ? remotePathSource(hostId) : localSource;
+    const sepFor = (hostId: string): string => (hostId ? "/" : localSep);
+
+    const hostSel = el("select", {
+      id: "new-proj-host",
+      className: "form-select form-select-sm bg-black text-light border-secondary mb-2",
+    });
+    const fillHostOptions = (): void => {
+      clearNode(hostSel);
+      hostSel.append(
+        el("option", { text: isMac ? "Local (this Mac)" : "Local (this computer)", attrs: { value: "" } }),
         ...hosts.map((h) =>
-          el("option", {
-            text: `SSH: ${h.label || h.id} (${h.ssh})`,
-            attrs: { value: h.id, ...(initialHost === h.id ? { selected: "selected" } : {}) },
-          }),
+          el("option", { text: `SSH: ${h.label || h.id} (${h.ssh})`, attrs: { value: h.id } }),
         ),
-      ],
-    );
+        addSshHostOption(),
+      );
+      hostSel.value = activeHost;
+    };
+    fillHostOptions();
+    const addHostSlot = el("div");
+    const pickerSlot = el("div");
+
     const pathInp = el("input", {
       id: "new-proj-path",
-      className: "form-control form-control-sm bg-black text-light border-secondary font-monospace mb-2",
-      attrs: { type: "text", placeholder: "/absolute/path/to/new-project" },
+      className: "form-control form-control-sm bg-black text-light border-secondary font-monospace",
+      attrs: {
+        type: "text",
+        placeholder: isWindows ? "C:\\path\\to\\new-project" : "~/path/to/new-project",
+      },
     });
+    const pathAc = attachPathAutocomplete(pathInp, sourceFor(activeHost));
+
+    // Seed the SSH host's default folder, but never clobber what the user typed.
+    let seeded = "";
+    const seedDefaultRoot = (): void => {
+      if (pathInp.value !== "" && pathInp.value !== seeded) return;
+      const root = hosts.find((h) => h.id === activeHost)?.defaultRoot ?? "";
+      seeded = root ? (root.endsWith("/") ? root : `${root}/`) : "";
+      pathInp.value = seeded;
+    };
+    seedDefaultRoot();
+
+    const selectHost = (hostId: string): void => {
+      activeHost = hostId;
+      hostSel.value = hostId;
+      clearNode(pickerSlot);
+      pathAc.setSource(sourceFor(hostId));
+      seedDefaultRoot();
+    };
+
+    hostSel.addEventListener("change", () => {
+      if (hostSel.value !== ADD_SSH_HOST_VALUE) {
+        clearNode(addHostSlot);
+        selectHost(hostSel.value);
+        return;
+      }
+      clearNode(addHostSlot);
+      clearNode(pickerSlot);
+      addHostSlot.appendChild(
+        renderInlineAddHostForm({
+          aliases: ws.getSSHAliases(),
+          onSaved: async (saved) => {
+            await ws.refreshLists();
+            hosts = ws.getRemoteHosts();
+            if (!hosts.some((h) => h.id === saved.id)) hosts = [...hosts, saved];
+            clearNode(addHostSlot);
+            activeHost = saved.id;
+            fillHostOptions();
+            selectHost(saved.id);
+            pathInp.focus();
+          },
+          onCancel: () => {
+            clearNode(addHostSlot);
+            hostSel.value = activeHost;
+          },
+        }),
+      );
+    });
+
+    // Folder the remote picker should open on: the typed folder (or its
+    // parent while a name is half-typed), else the host's home.
+    const pickerStart = (): string => {
+      const parts = splitPathForCompletion(pathInp.value.trim());
+      return parts ? parts.dir : "";
+    };
+    const placeChosenFolder = (folder: string): void => {
+      const sep = sepFor(activeHost);
+      pathInp.value = folder.endsWith(sep) ? folder : `${folder}${sep}`;
+      pathInp.focus();
+      pathInp.setSelectionRange(pathInp.value.length, pathInp.value.length);
+    };
+    const browseBtn = btn("Browse…", "btn btn-sm btn-outline-light flex-shrink-0", () => {
+      if (!activeHost) {
+        void rpc
+          .pickProjectFolder()
+          .then((folder) => {
+            if (folder) placeChosenFolder(folder);
+          })
+          .catch((e) => showError(formatError(e)));
+        return;
+      }
+      if (pickerSlot.firstChild) {
+        clearNode(pickerSlot);
+        return;
+      }
+      pickerSlot.appendChild(
+        renderInlineRemoteFolderPicker({
+          hostId: activeHost,
+          initialPath: pickerStart(),
+          onPick: (folder) => {
+            clearNode(pickerSlot);
+            placeChosenFolder(folder);
+          },
+          onClose: () => clearNode(pickerSlot),
+        }),
+      );
+    });
+    browseBtn.title = "Choose the parent folder, then type the new folder name";
+
     const gitCb = el("input", {
       id: "new-proj-git",
       className: "form-check-input me-2",
@@ -1742,36 +1874,74 @@ export class DialogController {
     });
     gitCb.checked = true;
     const errBox = el("div");
+    const showError = (msg: string): void => {
+      clearNode(errBox);
+      errBox.appendChild(el("div", { className: "alert alert-danger py-2 small", text: msg }));
+    };
+
+    // project/create needs an absolute path; the daemon does not expand "~".
+    const resolvePath = async (raw: string, hostId: string): Promise<string> => {
+      const sep = sepFor(hostId);
+      let home = pathAc.home();
+      if (raw.startsWith("~") && !home) {
+        home = (await sourceFor(hostId).listDirs("~")).home ?? "";
+      }
+      let out = expandLeadingTilde(raw, home, sep);
+      while (out.length > 1 && (out.endsWith("/") || (sep === "\\" && out.endsWith("\\")))) {
+        out = out.slice(0, -1);
+      }
+      return out;
+    };
+
+    let creating = false;
+    const createBtn = btn("Create & Open Workspace", "btn btn-sm btn-primary", () => {
+      void create();
+    });
+    const create = async (): Promise<void> => {
+      const raw = pathInp.value.trim();
+      if (creating) return;
+      if (!raw) {
+        showError("Enter the folder to create.");
+        pathInp.focus();
+        return;
+      }
+      const chosenHost = activeHost;
+      creating = true;
+      createBtn.disabled = true;
+      try {
+        const target = await resolvePath(raw, chosenHost);
+        const proj = await rpc.projectCreate(target, gitCb.checked, chosenHost);
+        this.close();
+        await ws.openAndSelectProject(proj.root, proj.hostId ?? chosenHost);
+      } catch (e) {
+        showError(formatError(e));
+      } finally {
+        creating = false;
+        createBtn.disabled = false;
+      }
+    };
+    // Registered after the autocomplete, so an Enter that accepted a
+    // suggestion arrives here already defaultPrevented.
+    pathInp.addEventListener("keydown", (ev) => {
+      if (ev.key === "Enter" && !ev.defaultPrevented) {
+        ev.preventDefault();
+        void create();
+      }
+    });
 
     this.bodyEl.append(
       errBox,
-      ...(hosts.length > 0
-        ? [
-            el("label", { className: "form-label small", text: "Target Host", attrs: { for: "new-proj-host" } }),
-            hostSel,
-          ]
-        : []),
+      el("label", { className: "form-label small", text: "Target Host", attrs: { for: "new-proj-host" } }),
+      hostSel,
+      addHostSlot,
       el("label", { className: "form-label small", text: "Workspace Directory Path", attrs: { for: "new-proj-path" } }),
-      pathInp,
+      el("div", { className: "d-flex gap-2 mb-2" }, [pathAc.wrapper, browseBtn]),
+      pickerSlot,
       el("div", { className: "form-check mb-3" }, [
         gitCb,
         el("label", { className: "form-check-label small", text: "Initialize Git repository (git init)", attrs: { for: "new-proj-git" } }),
       ]),
-      btn("Create & Open Workspace", "btn btn-sm btn-primary", () => {
-        const chosenHost = hosts.length > 0 ? hostSel.value : "";
-        void rpc
-          .projectCreate(pathInp.value.trim(), gitCb.checked, chosenHost)
-          .then((proj) => {
-            this.close();
-            return ws.openAndSelectProject(proj.root, proj.hostId ?? chosenHost);
-          })
-          .catch((e) => {
-            clearNode(errBox);
-            errBox.appendChild(
-              el("div", { className: "alert alert-danger py-2 small", text: formatError(e) }),
-            );
-          });
-      }),
+      createBtn,
     );
     pathInp.focus();
   }

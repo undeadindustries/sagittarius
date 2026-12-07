@@ -53,6 +53,32 @@ test("Cmd/Ctrl+Shift+N maps to new-temp-session while unshifted N stays new-sess
   assert.equal(macPlainN, "new-session");
 });
 
+test("workspace shortcuts: Shift+O remote project, Shift+R sessions, Alt+N new workspace", () => {
+  const k = (over) => ({
+    key: "",
+    code: "",
+    metaKey: false,
+    ctrlKey: false,
+    altKey: false,
+    shiftKey: false,
+    ...over,
+  });
+  const cases = [
+    ["mac Cmd+Shift+O", k({ key: "O", code: "KeyO", metaKey: true, shiftKey: true }), true, "open-remote-project"],
+    ["linux Ctrl+Shift+O", k({ key: "O", code: "KeyO", ctrlKey: true, shiftKey: true }), false, "open-remote-project"],
+    ["mac Cmd+Shift+R", k({ key: "R", code: "KeyR", metaKey: true, shiftKey: true }), true, "open-sessions"],
+    ["linux Ctrl+Shift+R", k({ key: "R", code: "KeyR", ctrlKey: true, shiftKey: true }), false, "open-sessions"],
+    ["mac Cmd+Option+N (key rewritten)", k({ key: "˜", code: "KeyN", metaKey: true, altKey: true }), true, "new-workspace"],
+    ["linux Ctrl+Alt+N", k({ key: "n", code: "KeyN", ctrlKey: true, altKey: true }), false, "new-workspace"],
+    ["mac Cmd+Option+Shift+N", k({ key: "N", code: "KeyN", metaKey: true, altKey: true, shiftKey: true }), true, null],
+    ["mac Cmd+O stays open-project", k({ key: "o", code: "KeyO", metaKey: true }), true, "open-project"],
+    ["plain Alt+R stays cycle-reasoning", k({ key: "®", code: "KeyR", altKey: true }), true, "cycle-reasoning"],
+  ];
+  for (const [name, ev, isMac, want] of cases) {
+    assert.equal(shortcutAction(ev, isMac), want, name);
+  }
+});
+
 test("pickStartupLiveSession never auto-opens temporary or archived sessions", () => {
   const summaries = [
     { sessionId: "t1", root: "/p", live: true, temporary: true },

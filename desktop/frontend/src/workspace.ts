@@ -1251,6 +1251,15 @@ export class WorkspaceController {
       case "open-project":
         await this.pickAndOpenProject();
         break;
+      case "new-workspace":
+        this.callbacks.openDialog("new-project");
+        break;
+      case "open-remote-project":
+        this.openRemoteBrowseDialog(this.getSelectedRemoteHostId());
+        break;
+      case "open-remote-hosts":
+        this.openRemoteHostsDialog();
+        break;
       case "open-sessions":
         this.callbacks.openDialog("sessions");
         break;
@@ -1424,25 +1433,13 @@ export class WorkspaceController {
     this.sidebarListEl = el("div", {
       className: "sag-sidebar-scroll sag-no-drag",
     });
-    const sidebarActions = el(
-      "div",
-      { className: "p-2 border-top border-secondary-subtle d-flex gap-2 sag-no-drag" },
-      [
-        btn("Open Project", "btn btn-sm btn-outline-light flex-grow-1", () => {
-          void this.pickAndOpenProject();
-        }),
-        btn("New...", "btn btn-sm btn-outline-secondary", () => {
-          this.callbacks.openDialog("new-project");
-        }),
-      ],
-    );
     const sidebar = el(
       "nav",
       {
         className: "sag-sidebar sag-titlebar-drag",
         attrs: { "aria-label": "Projects and sessions" },
       },
-      [this.sidebarHostEl, this.sidebarListEl, sidebarActions],
+      [this.sidebarHostEl, this.sidebarListEl],
     );
 
     // Workspace (<header>, alerts, <main>, <footer>)
@@ -1839,6 +1836,29 @@ export class WorkspaceController {
       ),
     ]);
     this.sidebarHostEl.appendChild(brandRow);
+
+    // Primary project actions sit at the top, under the brand and above the
+    // host filter, so they stay visible without scrolling a long list.
+    this.sidebarHostEl.appendChild(
+      el("div", { className: "d-flex gap-2 mt-2 mb-1" }, [
+        btn(
+          "Open Project",
+          "btn btn-sm btn-outline-light flex-grow-1",
+          () => {
+            void this.pickAndOpenProject();
+          },
+          { title: "Open an existing project folder" },
+        ),
+        btn(
+          "New...",
+          "btn btn-sm btn-outline-secondary",
+          () => {
+            this.callbacks.openDialog("new-project");
+          },
+          { title: "Create a new workspace folder" },
+        ),
+      ]),
+    );
 
     if (this.remoteHosts.length > 0) {
       const switcher = el("div", {

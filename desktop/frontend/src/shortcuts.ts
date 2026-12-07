@@ -13,6 +13,10 @@ export type ShortcutAction =
   | "new-session"
   | "new-temp-session"
   | "open-project"
+  | "new-workspace"
+  | "open-remote-project"
+  | "open-remote-hosts"
+  | "open-sessions"
   | "cycle-reasoning"
   | "toggle-yolo"
   | "toggle-thinking"
@@ -89,6 +93,12 @@ export function shortcutAction(
   }
   if (primary && !ev.altKey && ev.shiftKey) {
     if (key === "n" || ev.code === "KeyN") return "new-temp-session";
+    if (key === "o" || ev.code === "KeyO") return "open-remote-project";
+    if (key === "r" || ev.code === "KeyR") return "open-sessions";
+  }
+  // Option rewrites `key` on macOS (Option+N types "˜"), so match the code.
+  if (primary && ev.altKey && !ev.shiftKey && ev.code === "KeyN") {
+    return "new-workspace";
   }
   const plainAlt = ev.altKey && !ev.metaKey && !ev.ctrlKey && !ev.shiftKey;
   if (plainAlt) {

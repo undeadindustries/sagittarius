@@ -84,6 +84,58 @@ body {
   padding: 0.5rem 0.65rem;
 }
 
+/* Folder-path autocomplete dropdown (path_autocomplete.ts). */
+.sag-path-suggest-wrap {
+  position: relative;
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.sag-path-suggest-menu {
+  position: absolute;
+  top: calc(100% + 2px);
+  left: 0;
+  right: 0;
+  z-index: 1080;
+  max-height: 14rem;
+  overflow-y: auto;
+  margin: 0;
+  padding: 0.25rem 0;
+  list-style: none;
+  background-color: var(--sag-bg-elevated);
+  border: 1px solid var(--sag-border);
+  border-radius: 0.375rem;
+  box-shadow: 0 0.5rem 1rem rgba(0, 0, 0, 0.45);
+}
+
+.sag-path-suggest-item {
+  padding: 0.25rem 0.75rem;
+  font-family: var(--bs-font-monospace);
+  font-size: var(--sag-code-font-size);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  cursor: pointer;
+}
+
+.sag-path-suggest-item:hover,
+.sag-path-suggest-item.active {
+  background-color: rgba(77, 171, 247, 0.18);
+  color: var(--bs-emphasis-color);
+}
+
+.sag-inline-panel {
+  border: 1px solid var(--sag-border);
+  border-radius: 0.375rem;
+  background-color: var(--sag-bg-surface);
+  padding: 0.75rem;
+}
+
+.sag-inline-folder-list {
+  max-height: 12rem;
+  overflow-y: auto;
+}
+
 .sag-project-group {
   margin-bottom: 0.6rem;
 }

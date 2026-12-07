@@ -1,8 +1,9 @@
 import { btn, clearNode, el, formatError } from "./dom.ts";
 import { formatHostStateBadge } from "./format.ts";
+import { attachPathAutocomplete, REMOTE_DEBOUNCE_MS, type PathSource } from "./path_autocomplete.ts";
 import { describeTestResult, type StatusTone } from "./remote_status.ts";
 import { rpc } from "./rpc.ts";
-import type { RemoteHostItem, RemoteTestResult } from "./types.ts";
+import type { RemoteBrowseResult, RemoteHostItem, RemoteTestResult } from "./types.ts";
 import type { WorkspaceController } from "./workspace.ts";
 
 /**
@@ -537,6 +538,269 @@ function normalizeProvisioning(p: string | undefined): string {
   return PROVISIONING_CHOICES.some(([v]) => v === p) ? (p as string) : "ask";
 }
 
+/** Select value that opens the inline add-host form instead of picking a host. */
+export const ADD_SSH_HOST_VALUE = "__add_ssh_host__";
+
+/** The "+ Add New SSH Host…" entry appended to every target-host select. */
+export function addSshHostOption(): HTMLOptionElement {
+  return el("option", { text: "+ Add New SSH Host…", attrs: { value: ADD_SSH_HOST_VALUE } });
+}
+
+/** Autocomplete source that lists folders on an SSH host through remote/browse. */
+export function remotePathSource(hostId: string): PathSource {
+  return {
+    key: `ssh:${hostId}`,
+    listDirs: (dir) => rpc.remoteBrowse(hostId, dir),
+    separator: "/",
+    windows: false,
+    debounceMs: REMOTE_DEBOUNCE_MS,
+  };
+}
+
+/** Options for renderInlineAddHostForm. */
+export interface InlineAddHostOptions {
+  /** ~/.ssh/config aliases offered as one-click chips and datalist entries. */
+  aliases: readonly string[];
+  /** Runs after the daemon saved the profile; receives the stored host. */
+  onSaved: (host: RemoteHostItem) => void | Promise<void>;
+  /** Shows a Cancel button when set. */
+  onCancel?: () => void;
+}
+
+/**
+ * Compact add-host form embedded in the workspace dialogs, so choosing a
+ * target host never forces the user out of the flow they started. It covers
+ * what a first connection needs; brain-remote and binary overrides stay in
+ * the full Remote SSH Hosts dialog, where their warnings have room.
+ */
+export function renderInlineAddHostForm(opts: InlineAddHostOptions): HTMLElement {
+  const inputCls = "form-control form-control-sm bg-black text-light border-secondary";
+  const field = (id: string, placeholder: string, type = "text", mono = true): HTMLInputElement =>
+    el("input", {
+      id,
+      className: mono ? `${inputCls} font-monospace` : inputCls,
+      attrs: { type, placeholder },
+    });
+  const sshInp = field("inline-host-ssh", "user@hostname or ~/.ssh/config alias");
+  sshInp.setAttribute("list", "inline-host-aliases");
+  const aliasList = el(
+    "datalist",
+    { id: "inline-host-aliases" },
+    opts.aliases.map((a) => el("option", { attrs: { value: a } })),
+  );
+  const idInp = field("inline-host-id", "optional, taken from the SSH host");
+  const portInp = field("inline-host-port", "22", "number");
+  const labelInp = field("inline-host-label", "optional display name", "text", false);
+  const rootInp = field("inline-host-root", "/home/you/projects (optional)");
+  const errBox = el("div");
+
+  const chips = el("div", { className: "d-flex flex-wrap gap-1 mb-2" });
+  if (opts.aliases.length > 0) {
+    chips.appendChild(
+      el("span", { className: "small text-secondary me-1 align-self-center", text: "~/.ssh/config:" }),
+    );
+    for (const alias of opts.aliases.slice(0, 8)) {
+      chips.appendChild(
+        btn(alias, "btn btn-sm btn-outline-secondary py-0 font-monospace", () => {
+          sshInp.value = alias;
+          if (!idInp.value.trim()) idInp.value = alias;
+        }),
+      );
+    }
+  }
+
+  const showError = (msg: string): void => {
+    clearNode(errBox);
+    errBox.appendChild(el("div", { className: "alert alert-danger py-2 small mb-2", text: msg }));
+  };
+
+  let saving = false;
+  const saveBtn = btn("Add Host", "btn btn-sm btn-primary", () => {
+    void save();
+  });
+  const save = async (): Promise<void> => {
+    if (saving) return;
+    const ssh = sshInp.value.trim();
+    if (!ssh) {
+      showError("Enter an SSH destination or a host alias.");
+      sshInp.focus();
+      return;
+    }
+    const parsedPort = Number.parseInt(portInp.value.trim(), 10);
+    const port = Number.isFinite(parsedPort) && parsedPort > 0 ? parsedPort : undefined;
+    saving = true;
+    saveBtn.disabled = true;
+    try {
+      const saved = await rpc.remoteSave({
+        id: idInp.value.trim(),
+        ssh,
+        ...(port !== undefined ? { port } : {}),
+        label: labelInp.value.trim(),
+        defaultRoot: rootInp.value.trim(),
+        provisioning: "ask",
+      });
+      await opts.onSaved(saved);
+    } catch (e) {
+      showError(formatError(e));
+    } finally {
+      saving = false;
+      saveBtn.disabled = false;
+    }
+  };
+
+  const col = (cls: string, label: string, forId: string, input: HTMLElement): HTMLElement =>
+    el("div", { className: cls }, [
+      el("label", { className: "form-label small mb-1", text: label, attrs: { for: forId } }),
+      input,
+    ]);
+
+  const panel = el("div", { className: "sag-inline-panel mb-2" }, [
+    el("div", { className: "small fw-semibold text-info mb-2", text: "Add SSH Host" }),
+    errBox,
+    chips,
+    aliasList,
+    el("div", { className: "row g-2 mb-2" }, [
+      col("col-12 col-md-6", "SSH Host / Alias", "inline-host-ssh", sshInp),
+      col("col-8 col-md-4", "Profile ID", "inline-host-id", idInp),
+      col("col-4 col-md-2", "Port", "inline-host-port", portInp),
+    ]),
+    el("div", { className: "row g-2 mb-2" }, [
+      col("col-12 col-md-5", "Display Label", "inline-host-label", labelInp),
+      col("col-12 col-md-7", "Default Remote Path", "inline-host-root", rootInp),
+    ]),
+    el("div", { className: "d-flex gap-2" }, [
+      saveBtn,
+      ...(opts.onCancel
+        ? [btn("Cancel", "btn btn-sm btn-outline-secondary", () => opts.onCancel?.())]
+        : []),
+    ]),
+  ]);
+  // Enter in any field saves; the panel sits inside other dialogs, so keep
+  // the key from also triggering their own Enter handling.
+  panel.addEventListener("keydown", (ev) => {
+    if (ev.key === "Enter" && ev.target instanceof HTMLInputElement && !ev.defaultPrevented) {
+      ev.preventDefault();
+      ev.stopPropagation();
+      void save();
+    }
+  });
+  requestAnimationFrame(() => sshInp.focus());
+  return panel;
+}
+
+/**
+ * Fills listEl with a ".." row (unless at "/") and one row per sub-folder of
+ * a remote/browse result. Shared by the Open Remote Project dialog and the
+ * inline folder picker so both navigate identically.
+ */
+function renderDirListing(
+  listEl: HTMLElement,
+  res: RemoteBrowseResult,
+  onNavigate: (path: string) => void,
+): void {
+  clearNode(listEl);
+  if (res.path !== "/") {
+    const idx = res.path.lastIndexOf("/");
+    const parentPath = idx <= 0 ? "/" : res.path.slice(0, idx);
+    const upBtn = el("button", {
+      className:
+        "list-group-item list-group-item-action bg-dark text-info border-secondary small font-monospace",
+      attrs: { type: "button" },
+      text: `.. (up to ${parentPath})`,
+    });
+    upBtn.addEventListener("click", () => onNavigate(parentPath));
+    listEl.appendChild(upBtn);
+  }
+  const dirs = (res.entries ?? []).filter((e) => e.isDir);
+  if (dirs.length === 0) {
+    listEl.appendChild(
+      el("div", {
+        className: "list-group-item bg-dark text-secondary border-secondary small",
+        text: "(no subfolders)",
+      }),
+    );
+  }
+  for (const entry of dirs) {
+    const row = el(
+      "button",
+      {
+        className:
+          "list-group-item list-group-item-action bg-dark text-light border-secondary d-flex justify-content-between align-items-center py-1",
+        attrs: { type: "button" },
+      },
+      [
+        el("span", { className: "font-monospace small text-truncate", text: `▸ ${entry.name}/` }),
+        el("span", { className: "small text-secondary", text: "Folder" }),
+      ],
+    );
+    row.addEventListener("click", () => onNavigate(entry.path));
+    listEl.appendChild(row);
+  }
+}
+
+/** Options for renderInlineRemoteFolderPicker. */
+export interface InlineFolderPickerOptions {
+  hostId: string;
+  /** Folder to list first; "" lists the remote home directory. */
+  initialPath: string;
+  /** Receives the chosen folder's absolute path. */
+  onPick: (path: string) => void;
+  onClose: () => void;
+}
+
+/**
+ * Inline folder browser for an SSH host: the remote counterpart of the
+ * native folder chooser that the Browse button opens for local paths.
+ */
+export function renderInlineRemoteFolderPicker(opts: InlineFolderPickerOptions): HTMLElement {
+  const header = el("div", {
+    className: "small text-secondary font-monospace text-truncate mb-1",
+    text: "Listing remote folder…",
+  });
+  const list = el("div", { className: "list-group sag-inline-folder-list mb-2" });
+  let seq = 0;
+  let current = "";
+  const useBtn = btn("Choose This Folder", "btn btn-sm btn-primary", () => {
+    if (current) opts.onPick(current);
+  });
+  useBtn.disabled = true;
+
+  const load = async (target: string): Promise<void> => {
+    const mine = ++seq;
+    useBtn.disabled = true;
+    clearNode(list);
+    list.appendChild(
+      el("div", { className: "list-group-item bg-dark text-secondary border-secondary small", text: "Listing…" }),
+    );
+    try {
+      const res = await rpc.remoteBrowse(opts.hostId, target);
+      if (mine !== seq) return; // a newer navigation superseded this one
+      current = res.path;
+      header.textContent = res.path;
+      header.title = res.path;
+      useBtn.disabled = false;
+      renderDirListing(list, res, (next) => void load(next));
+    } catch (e) {
+      if (mine !== seq) return;
+      clearNode(list);
+      list.appendChild(
+        el("div", { className: "alert alert-danger small py-2 mb-0", text: formatError(e) }),
+      );
+    }
+  };
+
+  const panel = el("div", { className: "sag-inline-panel mb-2" }, [
+    header,
+    list,
+    el("div", { className: "d-flex gap-2" }, [
+      useBtn,
+      btn("Close", "btn btn-sm btn-outline-secondary", () => opts.onClose()),
+    ]),
+  ]);
+  void load(opts.initialPath);
+  return panel;
+}
+
 export async function renderRemoteBrowseBody(
   bodyEl: HTMLElement,
   ws: WorkspaceController,
@@ -545,10 +809,12 @@ export async function renderRemoteBrowseBody(
 ): Promise<void> {
   clearNode(bodyEl);
   let hosts: RemoteHostItem[] = [];
+  let aliases: string[] = [];
   try {
     const res = await rpc.remoteList();
     hosts = res.hosts ?? [];
-    ws.setRemoteHosts(hosts, res.sshAliases ?? []);
+    aliases = res.sshAliases ?? [];
+    ws.setRemoteHosts(hosts, aliases);
   } catch (e) {
     bodyEl.appendChild(
       el("div", { className: "alert alert-danger small mb-0", text: formatError(e) }),
@@ -556,15 +822,19 @@ export async function renderRemoteBrowseBody(
     return;
   }
 
+  // After an inline add, rebuild the dialog with the new host selected.
+  const reopenWith = async (saved: RemoteHostItem): Promise<void> => {
+    await ws.refreshLists();
+    await renderRemoteBrowseBody(bodyEl, ws, saved.id, onOpened);
+  };
+
   if (hosts.length === 0) {
     bodyEl.append(
-      el("div", {
-        className: "alert alert-info small",
-        text: "Add an SSH remote host profile first before browsing remote directories.",
+      el("p", {
+        className: "small text-secondary mb-2",
+        text: "No SSH hosts yet. Add one to browse its folders.",
       }),
-      btn("Configure Remote Hosts…", "btn btn-sm btn-primary", () => {
-        ws.openRemoteHostsDialog();
-      }),
+      renderInlineAddHostForm({ aliases, onSaved: reopenWith }),
     );
     return;
   }
@@ -579,16 +849,20 @@ export async function renderRemoteBrowseBody(
       id: "rem-browse-host",
       className: "form-select form-select-sm bg-black text-light border-secondary",
     },
-    hosts.map((h) =>
-      el("option", {
-        text: `${h.label || h.id} (${h.ssh})`,
-        attrs: {
-          value: h.id,
-          ...(h.id === activeHostId ? { selected: "selected" } : {}),
-        },
-      }),
-    ),
+    [
+      ...hosts.map((h) =>
+        el("option", {
+          text: `${h.label || h.id} (${h.ssh})`,
+          attrs: {
+            value: h.id,
+            ...(h.id === activeHostId ? { selected: "selected" } : {}),
+          },
+        }),
+      ),
+      addSshHostOption(),
+    ],
   );
+  const addHostSlot = el("div");
 
   const pathInp = el("input", {
     id: "rem-browse-path",
@@ -599,6 +873,7 @@ export async function renderRemoteBrowseBody(
       placeholder: "/remote/path (leave blank for $HOME)",
     },
   });
+  const pathAc = attachPathAutocomplete(pathInp, remotePathSource(activeHostId));
 
   const entriesList = el("div", { className: "list-group mt-2 mb-3" });
   let browseSeq = 0;
@@ -608,7 +883,7 @@ export async function renderRemoteBrowseBody(
     const reqHostId = activeHostId;
     clearNode(entriesList);
     entriesList.appendChild(
-      el("div", { className: "text-secondary small py-2", text: "Listing remote directory…" }),
+      el("div", { className: "text-secondary small py-2", text: "Listing remote folder…" }),
     );
     try {
       const res = await rpc.remoteBrowse(reqHostId, targetPath);
@@ -617,53 +892,7 @@ export async function renderRemoteBrowseBody(
       }
       currentPath = res.path;
       pathInp.value = res.path;
-      clearNode(entriesList);
-
-      if (res.path !== "/") {
-        const idx = res.path.lastIndexOf("/");
-        const parentPath = idx <= 0 ? "/" : res.path.slice(0, idx);
-        const upBtn = el(
-          "button",
-          {
-            className:
-              "list-group-item list-group-item-action bg-dark text-info border-secondary small font-monospace",
-            attrs: { type: "button" },
-            text: `.. (up to ${parentPath})`,
-          },
-        );
-        upBtn.addEventListener("click", () => {
-          void loadDir(parentPath);
-        });
-        entriesList.appendChild(upBtn);
-      }
-
-      const dirs = (res.entries ?? []).filter((e) => e.isDir);
-      if (dirs.length === 0) {
-        entriesList.appendChild(
-          el("div", {
-            className: "list-group-item bg-dark text-secondary border-secondary small",
-            text: "(no subdirectories)",
-          }),
-        );
-      }
-      for (const entry of dirs) {
-        const row = el(
-          "button",
-          {
-            className:
-              "list-group-item list-group-item-action bg-dark text-light border-secondary d-flex justify-content-between align-items-center py-1",
-            attrs: { type: "button" },
-          },
-          [
-            el("span", { className: "font-monospace small text-truncate", text: `▸ ${entry.name}/` }),
-            el("span", { className: "small text-secondary", text: "Folder" }),
-          ],
-        );
-        row.addEventListener("click", () => {
-          void loadDir(entry.path);
-        });
-        entriesList.appendChild(row);
-      }
+      renderDirListing(entriesList, res, (next) => void loadDir(next));
     } catch (e) {
       if (seq !== browseSeq || reqHostId !== activeHostId) {
         return;
@@ -676,14 +905,32 @@ export async function renderRemoteBrowseBody(
   };
 
   hostSel.addEventListener("change", () => {
+    if (hostSel.value === ADD_SSH_HOST_VALUE) {
+      clearNode(addHostSlot);
+      addHostSlot.appendChild(
+        renderInlineAddHostForm({
+          aliases,
+          onSaved: reopenWith,
+          onCancel: () => {
+            clearNode(addHostSlot);
+            hostSel.value = activeHostId;
+          },
+        }),
+      );
+      return;
+    }
+    clearNode(addHostSlot);
     activeHostId = hostSel.value;
+    pathAc.setSource(remotePathSource(activeHostId));
     const picked = hosts.find((h) => h.id === activeHostId);
     currentPath = picked?.defaultRoot ?? "";
     void loadDir(currentPath);
   });
 
+  // Registered after the autocomplete, so an Enter that accepted a
+  // suggestion arrives here already defaultPrevented.
   pathInp.addEventListener("keydown", (ev) => {
-    if (ev.key === "Enter") {
+    if (ev.key === "Enter" && !ev.defaultPrevented) {
       ev.preventDefault();
       void loadDir(pathInp.value.trim());
     }
@@ -705,9 +952,10 @@ export async function renderRemoteBrowseBody(
       el("label", { className: "form-label small mb-1", text: "Remote SSH Host", attrs: { for: "rem-browse-host" } }),
       hostSel,
     ]),
+    addHostSlot,
     el("label", { className: "form-label small mb-1", text: "Remote Workspace Path", attrs: { for: "rem-browse-path" } }),
     el("div", { className: "d-flex gap-1 mb-2" }, [
-      pathInp,
+      pathAc.wrapper,
       btn("Go", "btn btn-sm btn-outline-light", () => {
         void loadDir(pathInp.value.trim());
       }),
