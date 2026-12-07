@@ -395,7 +395,7 @@ func (b *LocalBackend) Index(ctx context.Context) (*protocol.FSIndexResult, erro
 			return nil
 		}
 		if d.IsDir() {
-			if DefaultWalkSkipDirs[d.Name()] {
+			if DefaultWalkSkipDirs[d.Name()] || slashP == "Library/CloudStorage" {
 				return fs.SkipDir
 			}
 			return nil

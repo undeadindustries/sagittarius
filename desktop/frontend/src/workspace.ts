@@ -286,6 +286,7 @@ export class WorkspaceController {
   /** Per-workspace live FileEditorTab instances so switching projects preserves unsaved buffers. */
   private workspaceFileEditors = new Map<string, Map<string, FileEditorTab>>();
   private syncedWorkspaceKey = "";
+  private fileTreeLoadedWsKey = "";
   private uiStateSaveTimer: ReturnType<typeof setTimeout> | null = null;
   /** Per-session open plan viewer tabs so switching sessions restores the right pane. */
   private sessionDocTabs = new Map<string, { tabs: PlanViewerTab[]; activeId: string | null }>();
@@ -459,13 +460,13 @@ export class WorkspaceController {
       this.remoteHosts = boot.remoteHosts ?? [];
       this.sshAliases = boot.sshAliases ?? [];
       this.renderSidebar();
-      this.syncActiveWorkspacePanel();
 
       void this.refreshUIPrefs();
       // Request notification authorization non-blockingly so unfocused approvals alert.
       void rpc.requestNotificationPermission().catch(() => undefined);
 
       await this.openInitialSession(boot.initialLaunch);
+      this.syncActiveWorkspacePanel();
     } catch (err) {
       this.showToast(`Failed to connect to Sagittarius daemon: ${formatError(err)}`, true);
     }
@@ -1811,6 +1812,7 @@ export class WorkspaceController {
     this.rightPanel = new RightPanel(this.rootEl, {
       isMac: this.isMac,
       onGeometryChange: () => {
+        this.ensureFileTreeLoadedForActiveWorkspace();
         this.schedulePersistUIState();
       },
       onTabsChange: (openFilePaths, activeTabId) => {
@@ -2990,6 +2992,7 @@ export class WorkspaceController {
         this.retainDirtyTabsInWorkspaceState(prevWsKey);
       }
       this.syncedWorkspaceKey = wsKey;
+      this.fileTreeLoadedWsKey = "";
       this.dirMtimes.clear();
       this.quickOpen?.invalidateCache();
       if (!root || !fsSupported) {
@@ -2997,6 +3000,7 @@ export class WorkspaceController {
           disposeRemoved: false,
         });
         this.syncUnsavedEditorCount();
+        this.fileTree.cancelInlineEdit();
         this.fileTree.model.reset();
         this.fileTree.scheduleRender();
         return;
@@ -3019,8 +3023,21 @@ export class WorkspaceController {
         }
       }
       this.syncUnsavedEditorCount();
-      void this.fileTree.loadWorkspace(nextState?.expanded ?? []);
+      this.fileTree.cancelInlineEdit();
+      this.fileTree.model.reset();
+      this.fileTree.scheduleRender();
+      this.ensureFileTreeLoadedForActiveWorkspace();
     }
+  }
+
+  private ensureFileTreeLoadedForActiveWorkspace(): void {
+    if (!this.rightPanel.isOpen()) return;
+    const wsKey = this.syncedWorkspaceKey;
+    if (!wsKey || this.fileTreeLoadedWsKey === wsKey) return;
+    if (!(this.initInfo?.capabilities?.fs ?? true)) return;
+    this.fileTreeLoadedWsKey = wsKey;
+    const wsState = this.panelWorkspaces.get(wsKey);
+    void this.fileTree.loadWorkspace(wsState?.expanded ?? []);
   }
 
   private retainDirtyTabsInWorkspaceState(wsKey: string): void {
