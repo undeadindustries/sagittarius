@@ -3,9 +3,29 @@ package config
 import (
 	"encoding/json"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 )
+
+// Desktop font-size bounds and defaults (px) for ui.fontSize and ui.codeFontSize.
+// Defaults match dense IDE typography (~13px UI/prose, ~12px monospace code).
+const (
+	DefaultUIFontSize     = 13
+	DefaultUICodeFontSize = 12
+	MinUIFontSize         = 10
+	MaxUIFontSize         = 22
+)
+
+// ParseUIFontSize validates a desktop font size in pixels (10..22).
+func ParseUIFontSize(raw string) (int, error) {
+	trimmed := strings.TrimSpace(raw)
+	n, err := strconv.Atoi(trimmed)
+	if err != nil || n < MinUIFontSize || n > MaxUIFontSize {
+		return 0, fmt.Errorf("font size must be an integer between %d and %d", MinUIFontSize, MaxUIFontSize)
+	}
+	return n, nil
+}
 
 // Screen-layout values for ui.screen. Empty means fullscreen, the default
 // everywhere including SSH. auto is the opt-in that uses inline scrollback
@@ -68,6 +88,12 @@ type UISettings struct {
 	// Theme selects the color theme ("default" or "greyscale"). Empty means the
 	// default purple theme. Resolved against NO_COLOR in the bubbletea layer.
 	Theme string `json:"theme,omitempty"`
+	// FontSize sets the desktop UI and chat prose font size in pixels (10..22).
+	// Zero means DefaultUIFontSize (13px).
+	FontSize int `json:"fontSize,omitempty"`
+	// CodeFontSize sets the desktop monospace code/diff/PTY font size in pixels
+	// (10..22). Zero means DefaultUICodeFontSize (12px).
+	CodeFontSize int `json:"codeFontSize,omitempty"`
 	// Screen selects the terminal layout: fullscreen, inline, or auto. Empty
 	// means fullscreen. A change applies on the next launch. /screen changes
 	// the running session without writing this key.
@@ -307,6 +333,32 @@ func (s *Settings) SetUIEscapeAtOnPaste(on bool) error {
 			return nil
 		}
 		ui["escapeAtOnPaste"] = json.RawMessage("true")
+		return nil
+	})
+}
+
+// SetUIFontSize records the desktop UI font size (px) under ui.fontSize.
+// Passing 0 or DefaultUIFontSize clears the key so the built-in default applies.
+func (s *Settings) SetUIFontSize(px int) error {
+	return s.setUIFontSizeField("fontSize", px, DefaultUIFontSize)
+}
+
+// SetUICodeFontSize records the desktop code/terminal font size (px) under
+// ui.codeFontSize. Passing 0 or DefaultUICodeFontSize clears the key.
+func (s *Settings) SetUICodeFontSize(px int) error {
+	return s.setUIFontSizeField("codeFontSize", px, DefaultUICodeFontSize)
+}
+
+func (s *Settings) setUIFontSizeField(field string, px, def int) error {
+	if px != 0 && (px < MinUIFontSize || px > MaxUIFontSize) {
+		return fmt.Errorf("%s must be between %d and %d", field, MinUIFontSize, MaxUIFontSize)
+	}
+	return s.mutateUISection(func(ui map[string]json.RawMessage) error {
+		if px == 0 || px == def {
+			delete(ui, field)
+			return nil
+		}
+		ui[field] = json.RawMessage(strconv.Itoa(px))
 		return nil
 	})
 }

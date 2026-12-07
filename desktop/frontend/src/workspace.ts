@@ -14,7 +14,10 @@ import {
 import { chooseAction, confirmAction, promptInput, type ChoiceButton } from "./confirm.ts";
 import {
   brailleSpinnerFrame,
+  clampFontSizePx,
   configuredModelEffort,
+  DEFAULT_CODE_FONT_SIZE_PX,
+  DEFAULT_FONT_SIZE_PX,
   describeSystemPrompt,
   effectiveModelEffortLabel,
   filterProjectSessions,
@@ -36,6 +39,7 @@ import {
   sortActiveModels,
   sortSessionsNewestFirst,
   spinnerColorHex,
+  stepFontSizes,
 } from "./format.ts";
 import { InputHistory } from "./history.ts";
 import { renderMarkdownInto, renderUnifiedDiff } from "./markdown.ts";
@@ -126,6 +130,8 @@ const MAX_IMAGE_BYTES = 5 * 1024 * 1024;
 const PTY_WAITING_TEXT = "(waiting for terminal output...)";
 /** settings.json key for the TUI-shared paste @ escaping preference. */
 const ESCAPE_AT_ON_PASTE_KEY = "ui.escapeAtOnPaste";
+const UI_FONT_SIZE_KEY = "ui.fontSize";
+const UI_CODE_FONT_SIZE_KEY = "ui.codeFontSize";
 
 /** Stop button labels across the cancel → force-stop progression. */
 const CANCEL_LABEL_STOP = "Stop";
@@ -210,6 +216,8 @@ export class WorkspaceController {
   private announcedTitles = new Map<string, string>();
   /** Mirrors ui.escapeAtOnPaste so GUI paste matches the TUI. */
   private escapeAtOnPaste = false;
+  private uiFontSize = DEFAULT_FONT_SIZE_PX;
+  private codeFontSize = DEFAULT_CODE_FONT_SIZE_PX;
 
   private renderQueued = false;
   private transcript!: TranscriptReconciler<HTMLElement>;
@@ -844,14 +852,60 @@ export class WorkspaceController {
     this.scheduleRender();
   }
 
-  /** Loads the ui.* preferences the composer honors (paste @ escaping). */
+  /** Loads the ui.* preferences the desktop honors (paste @ escaping and font sizes). */
   private async refreshUIPrefs(): Promise<void> {
     try {
       const res = await rpc.settingsGet("global", this.getActiveRoot());
-      const row = res.rows.find((r) => r.key === ESCAPE_AT_ON_PASTE_KEY);
-      this.escapeAtOnPaste = (row?.mergedValue ?? row?.value ?? "") === "true";
+      const valueOf = (key: string): string => {
+        const row = res.rows.find((r) => r.key === key);
+        return row?.mergedValue ?? row?.value ?? "";
+      };
+      this.escapeAtOnPaste = valueOf(ESCAPE_AT_ON_PASTE_KEY) === "true";
+      const uiPx = clampFontSizePx(valueOf(UI_FONT_SIZE_KEY), DEFAULT_FONT_SIZE_PX);
+      const codePx = clampFontSizePx(valueOf(UI_CODE_FONT_SIZE_KEY), DEFAULT_CODE_FONT_SIZE_PX);
+      this.applyFontSizes(uiPx, codePx);
     } catch {
-      // Non-fatal: keep the previous preference (default off, like the TUI).
+      // Non-fatal: keep previous preferences.
+    }
+  }
+
+  private applyFontSizes(uiPx: number, codePx: number): void {
+    this.uiFontSize = uiPx;
+    this.codeFontSize = codePx;
+    document.documentElement.style.setProperty("--sag-font-size", `${uiPx}px`);
+    document.documentElement.style.setProperty("--sag-code-font-size", `${codePx}px`);
+  }
+
+  private async adjustFontSize(delta: -1 | 0 | 1): Promise<void> {
+    const next =
+      delta === 0
+        ? { fontSize: DEFAULT_FONT_SIZE_PX, codeFontSize: DEFAULT_CODE_FONT_SIZE_PX }
+        : stepFontSizes(this.uiFontSize, this.codeFontSize, delta);
+    if (next.fontSize === this.uiFontSize && next.codeFontSize === this.codeFontSize) {
+      return;
+    }
+    this.applyFontSizes(next.fontSize, next.codeFontSize);
+    this.showToast(
+      delta === 0
+        ? `Font size reset to default (${next.fontSize}px / code ${next.codeFontSize}px).`
+        : `Font size: ${next.fontSize}px (code ${next.codeFontSize}px).`,
+    );
+    try {
+      const root = this.getActiveRoot();
+      await rpc.settingsSet({
+        scope: "global",
+        root,
+        key: UI_FONT_SIZE_KEY,
+        value: String(next.fontSize),
+      });
+      await rpc.settingsSet({
+        scope: "global",
+        root,
+        key: UI_CODE_FONT_SIZE_KEY,
+        value: String(next.codeFontSize),
+      });
+    } catch (err) {
+      this.showToast(`Failed to save font size: ${formatError(err)}`, true);
     }
   }
 
@@ -1229,6 +1283,15 @@ export class WorkspaceController {
       }
       case "request-debug":
         await this.invokeSlashOp("chat debug");
+        break;
+      case "zoom-in":
+        await this.adjustFontSize(1);
+        break;
+      case "zoom-out":
+        await this.adjustFontSize(-1);
+        break;
+      case "zoom-reset":
+        await this.adjustFontSize(0);
         break;
       default:
         break;

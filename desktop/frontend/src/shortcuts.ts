@@ -25,7 +25,10 @@ export type ShortcutAction =
   | "prev-model"
   | "toggle-theme"
   | "open-bgproc"
-  | "request-debug";
+  | "request-debug"
+  | "zoom-in"
+  | "zoom-out"
+  | "zoom-reset";
 
 /** Interaction modes in TUI cycle order (internal/modes.CycleMode). */
 export const MODE_CYCLE = ["agent", "plan", "ask", "debug"] as const;
@@ -76,6 +79,13 @@ export function shortcutAction(
     if (key === ",") return "open-settings";
     if (key === "n") return "new-session";
     if (key === "o") return "open-project";
+    if (key === "-" || ev.code === "Minus" || ev.code === "NumpadSubtract") return "zoom-out";
+    if (key === "0" || ev.code === "Digit0" || ev.code === "Numpad0") return "zoom-reset";
+  }
+  if (primary && !ev.altKey) {
+    if (key === "=" || key === "+" || ev.code === "Equal" || ev.code === "NumpadAdd") {
+      return "zoom-in";
+    }
   }
   if (primary && !ev.altKey && ev.shiftKey) {
     if (key === "n" || ev.code === "KeyN") return "new-temp-session";

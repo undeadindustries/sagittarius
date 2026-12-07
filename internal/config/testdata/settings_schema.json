@@ -65,6 +65,18 @@
     ]
   },
   {
+    "key": "ui.fontSize",
+    "label": "Font size (px)",
+    "kind": "int",
+    "defaultValue": "13"
+  },
+  {
+    "key": "ui.codeFontSize",
+    "label": "Code font size (px)",
+    "kind": "int",
+    "defaultValue": "12"
+  },
+  {
     "key": "ui.screen",
     "label": "Screen layout",
     "kind": "enum",

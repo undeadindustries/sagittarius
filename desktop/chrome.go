@@ -104,7 +104,22 @@ func setupApplicationMenu(app *application.App, win *application.WebviewWindow) 
 		focusAndEmitMenu(app, win, "cancel-turn")
 	})
 
-	menu.Append(application.NewMenuFromItems(application.NewViewMenu()))
+	viewMenu := menu.AddSubmenu("View")
+	viewMenu.Add("Increase Font Size").SetAccelerator("CmdOrCtrl+=").OnClick(func(_ *application.Context) {
+		focusAndEmitMenu(app, win, "zoom-in")
+	})
+	viewMenu.Add("Decrease Font Size").SetAccelerator("CmdOrCtrl+-").OnClick(func(_ *application.Context) {
+		focusAndEmitMenu(app, win, "zoom-out")
+	})
+	viewMenu.Add("Reset Font Size").SetAccelerator("CmdOrCtrl+0").OnClick(func(_ *application.Context) {
+		focusAndEmitMenu(app, win, "zoom-reset")
+	})
+	viewMenu.AddSeparator()
+	viewMenu.Add("Toggle Full Screen").OnClick(func(_ *application.Context) {
+		if win != nil {
+			win.ToggleFullscreen()
+		}
+	})
 	menu.Append(application.NewMenuFromItems(application.NewWindowMenu()))
 
 	app.Menu.SetApplicationMenu(menu)

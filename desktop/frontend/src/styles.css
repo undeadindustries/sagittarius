@@ -14,6 +14,8 @@
   --sag-diff-del-fg: #ffa198;
   --sag-diff-hunk-bg: rgba(56, 139, 253, 0.15);
   --sag-diff-hunk-fg: #79c0ff;
+  --sag-font-size: 13px;
+  --sag-code-font-size: 12px;
   --z-popup: 30;
   --z-dialog: 100;
 }
@@ -25,6 +27,10 @@
   --sag-bg-elevated: #242424;
   --sag-border: #333333;
   --sag-accent: #d4d4d4;
+}
+
+html {
+  font-size: var(--sag-font-size, 13px);
 }
 
 html,
@@ -67,7 +73,7 @@ body {
   display: flex;
   flex-direction: column;
   min-height: 0;
-  padding-top: 2rem;
+  padding-top: 32px;
 }
 
 .sag-sidebar-scroll {
@@ -228,7 +234,7 @@ body {
 }
 
 .sag-topbar {
-  padding: 1.85rem 1rem 0.65rem 1rem;
+  padding: 28px 1rem 0.65rem 1rem;
   border-bottom: 1px solid var(--sag-border);
   background-color: var(--sag-bg-surface);
 }
@@ -498,6 +504,7 @@ body {
   margin: 0.4rem 0 0 0;
   max-height: 14rem;
   overflow-y: auto;
+  font-size: var(--sag-code-font-size, 12px);
   color: var(--bs-secondary-color);
 }
 
@@ -532,7 +539,7 @@ body {
   max-height: 16rem;
   overflow: auto;
   white-space: pre;
-  font-size: 0.82rem;
+  font-size: var(--sag-code-font-size, 12px);
 }
 
 .sag-code-block {
@@ -549,13 +556,14 @@ body {
 
 .sag-code-pre {
   overflow-x: auto;
-  font-size: 0.85rem;
+  font-size: var(--sag-code-font-size, 12px);
 }
 
 .sag-inline-code {
   background-color: var(--sag-bg-elevated);
   padding: 0.1rem 0.35rem;
   border-radius: 0.25rem;
+  font-size: var(--sag-code-font-size, 12px);
 }
 
 .sag-blockquote {
@@ -568,6 +576,7 @@ body {
   overflow-x: auto;
   background-color: #090b0f;
   padding: 0.35rem 0;
+  font-size: var(--sag-code-font-size, 12px);
 }
 
 .sag-diff-line {

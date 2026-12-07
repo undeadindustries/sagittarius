@@ -2,6 +2,9 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   brailleSpinnerFrame,
+  clampFontSizePx,
+  DEFAULT_CODE_FONT_SIZE_PX,
+  DEFAULT_FONT_SIZE_PX,
   defaultModelEffortLabel,
   describeSystemPrompt,
   effectiveModelEffortLabel,
@@ -22,6 +25,7 @@ import {
   sortActiveModels,
   sortSessionsNewestFirst,
   spinnerColorHex,
+  stepFontSizes,
 } from "../src/format.ts";
 import { applyDaemonEvent, createSessionState } from "../src/state.ts";
 
@@ -435,6 +439,21 @@ test("formatLoadedContextSummary splits AGENTS.md from MEMORY.md and shortens to
     "spark1",
   );
   assert.equal(brainRemoteSummary.title, "spark1:~/.sagittarius/AGENTS.md");
+});
+
+test("clampFontSizePx and stepFontSizes enforce bounds and keep UI/code defaults", () => {
+  assert.equal(DEFAULT_FONT_SIZE_PX, 13);
+  assert.equal(DEFAULT_CODE_FONT_SIZE_PX, 12);
+  assert.equal(clampFontSizePx("", 13), 13);
+  assert.equal(clampFontSizePx("bad", 12), 12);
+  assert.equal(clampFontSizePx("8", 13), 10);
+  assert.equal(clampFontSizePx("40", 13), 22);
+  assert.equal(clampFontSizePx("15", 13), 15);
+
+  assert.deepEqual(stepFontSizes(13, 12, 1), { fontSize: 14, codeFontSize: 13 });
+  assert.deepEqual(stepFontSizes(13, 12, -1), { fontSize: 12, codeFontSize: 11 });
+  assert.deepEqual(stepFontSizes(10, 10, -1), { fontSize: 10, codeFontSize: 10 });
+  assert.deepEqual(stepFontSizes(22, 21, 1), { fontSize: 22, codeFontSize: 22 });
 });
 
 test("projectWorkspaceKey and formatHostStateBadge format local vs SSH hosts accessibly", () => {

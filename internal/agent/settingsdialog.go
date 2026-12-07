@@ -142,6 +142,10 @@ func readSettingScopeValue(s *config.Settings, activeProviderID, key string) str
 		return daemonTCPListen(s)
 	case "ui.theme":
 		return projectUITheme(s)
+	case "ui.fontSize":
+		return uiFontSize(s, "fontSize")
+	case "ui.codeFontSize":
+		return uiFontSize(s, "codeFontSize")
 	case "ui.screen":
 		return uiScreen(s)
 	case "ui.mouse":
@@ -354,6 +358,18 @@ func applySettingValue(s *config.Settings, key, value string) error {
 		if err := s.SetUITheme(value); err != nil {
 			return err
 		}
+	case "ui.fontSize":
+		n, err := config.ParseUIFontSize(value)
+		if err != nil {
+			return err
+		}
+		return s.SetUIFontSize(n)
+	case "ui.codeFontSize":
+		n, err := config.ParseUIFontSize(value)
+		if err != nil {
+			return err
+		}
+		return s.SetUICodeFontSize(n)
 	case "ui.screen":
 		if err := s.SetUIScreen(value); err != nil {
 			return err
@@ -779,6 +795,10 @@ func clearSettingValue(s *config.Settings, key string) error {
 		if err := s.SetUITheme(""); err != nil {
 			return err
 		}
+	case "ui.fontSize":
+		return s.ClearUIField("fontSize")
+	case "ui.codeFontSize":
+		return s.ClearUIField("codeFontSize")
 	case "ui.screen":
 		return s.SetUIScreen("")
 	case "ui.mouse":
@@ -1088,6 +1108,24 @@ func uiBool(s *config.Settings, field string) string {
 	default:
 		return ""
 	}
+}
+
+func uiFontSize(s *config.Settings, field string) string {
+	if s == nil {
+		return ""
+	}
+	ui := s.UI()
+	switch field {
+	case "fontSize":
+		if ui.FontSize > 0 {
+			return strconv.Itoa(ui.FontSize)
+		}
+	case "codeFontSize":
+		if ui.CodeFontSize > 0 {
+			return strconv.Itoa(ui.CodeFontSize)
+		}
+	}
+	return ""
 }
 
 func boundaryEnforce(s *config.Settings) string {

@@ -721,6 +721,38 @@ export interface HostStateBadge {
   stateWord: string;
 }
 
+export const DEFAULT_FONT_SIZE_PX = 13;
+export const DEFAULT_CODE_FONT_SIZE_PX = 12;
+export const MIN_FONT_SIZE_PX = 10;
+export const MAX_FONT_SIZE_PX = 22;
+
+/**
+ * Parses and clamps a desktop font size (px) to [MIN_FONT_SIZE_PX, MAX_FONT_SIZE_PX],
+ * falling back to `fallback` when unset or invalid.
+ */
+export function clampFontSizePx(raw: unknown, fallback: number): number {
+  const n = typeof raw === "number" ? raw : Number.parseInt(String(raw ?? "").trim(), 10);
+  if (!Number.isFinite(n) || Number.isNaN(n) || n <= 0) {
+    return fallback;
+  }
+  return Math.max(MIN_FONT_SIZE_PX, Math.min(MAX_FONT_SIZE_PX, Math.round(n)));
+}
+
+/**
+ * Steps UI and code font sizes together by `delta` (+1 / -1), clamped to valid
+ * bounds so keyboard zoom keeps the user's relative UI-vs-code ratio intact.
+ */
+export function stepFontSizes(
+  uiPx: number,
+  codePx: number,
+  delta: -1 | 1,
+): { fontSize: number; codeFontSize: number } {
+  return {
+    fontSize: clampFontSizePx(uiPx + delta, DEFAULT_FONT_SIZE_PX),
+    codeFontSize: clampFontSizePx(codePx + delta, DEFAULT_CODE_FONT_SIZE_PX),
+  };
+}
+
 /**
  * Formats an accessible SSH host badge (pairing status text with colour tokens
  * so connection health is never communicated by colour alone).

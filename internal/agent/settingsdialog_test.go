@@ -326,6 +326,34 @@ func TestClearSettingValueUIEscapeAtOnPasteRemovesKey(t *testing.T) {
 	}
 }
 
+func TestApplyAndClearSettingValueUIFontSizes(t *testing.T) {
+	s := &config.Settings{}
+	if err := applySettingValue(s, "ui.fontSize", "15"); err != nil {
+		t.Fatalf("apply ui.fontSize=15: %v", err)
+	}
+	if err := applySettingValue(s, "ui.codeFontSize", "14"); err != nil {
+		t.Fatalf("apply ui.codeFontSize=14: %v", err)
+	}
+	if got := readSettingScopeValue(s, "", "ui.fontSize"); got != "15" {
+		t.Fatalf("read ui.fontSize = %q, want 15", got)
+	}
+	if got := readSettingScopeValue(s, "", "ui.codeFontSize"); got != "14" {
+		t.Fatalf("read ui.codeFontSize = %q, want 14", got)
+	}
+	if err := applySettingValue(s, "ui.fontSize", "9"); err == nil {
+		t.Fatal("expected error for ui.fontSize=9 (below min 10)")
+	}
+	if err := applySettingValue(s, "ui.codeFontSize", "25"); err == nil {
+		t.Fatal("expected error for ui.codeFontSize=25 (above max 22)")
+	}
+	if err := clearSettingValue(s, "ui.fontSize"); err != nil {
+		t.Fatalf("clear ui.fontSize: %v", err)
+	}
+	if got := readSettingScopeValue(s, "", "ui.fontSize"); got != "" {
+		t.Fatalf("read cleared ui.fontSize = %q, want empty", got)
+	}
+}
+
 func TestApplySettingValueGoogleChat(t *testing.T) {
 	s := &config.Settings{}
 

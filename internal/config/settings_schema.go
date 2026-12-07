@@ -148,6 +148,20 @@ func SettingsSchema(docs *Documents) []SettingDescriptor {
 			Choices:      []string{"default", "greyscale"},
 		},
 		{
+			Key:          "ui.fontSize",
+			Label:        "Font size (px)",
+			Description:  "Desktop UI and chat text size in pixels (10-22, default 13). Use Cmd/Ctrl + / - / 0 to zoom.",
+			DefaultValue: strconv.Itoa(DefaultUIFontSize),
+			Kind:         KindInt,
+		},
+		{
+			Key:          "ui.codeFontSize",
+			Label:        "Code font size (px)",
+			Description:  "Desktop code block, diff, and terminal output text size in pixels (10-22, default 12).",
+			DefaultValue: strconv.Itoa(DefaultUICodeFontSize),
+			Kind:         KindInt,
+		},
+		{
 			Key:          "ui.screen",
 			Label:        "Screen layout",
 			Description:  "fullscreen, inline, or auto. fullscreen is the default. auto is inline over SSH unless the terminal allows OSC 52, and full screen locally. /screen changes this session. This setting applies on the next launch.",

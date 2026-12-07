@@ -73,6 +73,13 @@ test("shortcutAction uses Cmd on macOS and Ctrl elsewhere", () => {
   assert.equal(shortcutAction(ev("®", "KeyR", { altKey: true }), true), "cycle-reasoning");
   assert.equal(shortcutAction(ev("t", "KeyT", { ctrlKey: true }), true), "toggle-thinking");
   assert.equal(shortcutAction(ev("t", "KeyT", { ctrlKey: true, shiftKey: true }), true), null);
+  assert.equal(shortcutAction(ev("=", "Equal", { metaKey: true }), true), "zoom-in");
+  assert.equal(shortcutAction(ev("+", "Equal", { metaKey: true, shiftKey: true }), true), "zoom-in");
+  assert.equal(shortcutAction(ev("-", "Minus", { metaKey: true }), true), "zoom-out");
+  assert.equal(shortcutAction(ev("0", "Digit0", { metaKey: true }), true), "zoom-reset");
+  assert.equal(shortcutAction(ev("=", "Equal", { ctrlKey: true }), false), "zoom-in");
+  assert.equal(shortcutAction(ev("-", "Minus", { ctrlKey: true }), false), "zoom-out");
+  assert.equal(shortcutAction(ev("0", "Digit0", { ctrlKey: true }), false), "zoom-reset");
   assert.equal(primaryShortcutLabel("K", true), "⌘K");
   assert.equal(primaryShortcutLabel("K", false), "Ctrl+K");
   assert.equal(clientIsMac("Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0)"), true);
