@@ -110,10 +110,12 @@ In default brain-local mode, settings merge in this order:
 
 Remote `~/.sagittarius/settings.json` is never read in brain-local mode. Project-scoped `.sagittarius/settings.json` files remain subject to the untrusted-repo lockdown: they cannot define custom providers, override provider `baseUrl` or `wireFormat`, or define `remoteHosts` entries. Ignored fields emit an informational audit notice at session startup.
 
-### Hooks, MCP servers, and skills
+### Instructions, memory, hooks, MCP servers, and skills
 
-| Feature | Default execution location | Remote host opt-in |
+| Feature | Default execution / source | Remote host behavior |
 | --- | --- | --- |
+| Global `AGENTS.md` | Client `~/.sagittarius/AGENTS.md` + remote `~/.sagittarius/AGENTS.md` | Both load into the system prompt (client first, then remote host rules, then workspace `AGENTS.md` walk) |
+| `MEMORY.md` | Client `~/.sagittarius/MEMORY.md` + remote `<repo>/.sagittarius/MEMORY.md` | Global `/memory` stays on the client; project `/memory` reads and writes on the remote repo |
 | Project hooks (`<repo>/.sagittarius/settings.json`) | Remote host (`ToolHost`) | Always runs on remote host |
 | Global hooks (`~/.sagittarius/settings.json`) | Client machine | Set `"runsOn": "host"` on the hook entry |
 | Stdio MCP servers | Client machine | Set `"runsOn": "host"` on the server entry |

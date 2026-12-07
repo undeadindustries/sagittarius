@@ -112,6 +112,9 @@ type sandbox struct {
 	enforce        bool
 	protectedGlobs []string
 	mounts         []confinedMount
+	sagHomeAbs     string
+	sagHomeAliases []string
+	sagHomeRoot    *os.Root
 }
 
 func openSandbox(wsRoot, homeDir string, enforce bool, extraAllowedRoots []string) (*sandbox, error) {
@@ -139,13 +142,30 @@ func openSandbox(wsRoot, homeDir string, enforce bool, extraAllowedRoots []strin
 		workspace: true,
 	}}
 
+	var sagHomeAbs string
+	var sagHomeAliases []string
+	var sagHomeRoot *os.Root
+
 	closeMounts := func() {
 		for _, m := range mounts {
 			_ = m.root.Close()
 		}
+		if sagHomeRoot != nil {
+			_ = sagHomeRoot.Close()
+		}
 	}
 
 	if strings.TrimSpace(homeDir) != "" {
+		logicalSagHome := filepath.Clean(filepath.Join(homeDir, ".sagittarius"))
+		if err := os.MkdirAll(logicalSagHome, 0o700); err == nil {
+			if realSagHome, rErr := filepath.EvalSymlinks(logicalSagHome); rErr == nil {
+				if r, oErr := os.OpenRoot(realSagHome); oErr == nil {
+					sagHomeAbs = realSagHome
+					sagHomeAliases = mountAliases(logicalSagHome, realSagHome)
+					sagHomeRoot = r
+				}
+			}
+		}
 		for _, sub := range []string{
 			filepath.Join(homeDir, ".sagittarius", "tmp"),
 			filepath.Join(homeDir, ".sagittarius", "cache", "skills"),
@@ -187,10 +207,13 @@ func openSandbox(wsRoot, homeDir string, enforce bool, extraAllowedRoots []strin
 	}
 
 	return &sandbox{
-		wsRoot:  cleanWS,
-		homeDir: strings.TrimSpace(homeDir),
-		enforce: enforce,
-		mounts:  mounts,
+		wsRoot:         cleanWS,
+		homeDir:        strings.TrimSpace(homeDir),
+		enforce:        enforce,
+		mounts:         mounts,
+		sagHomeAbs:     sagHomeAbs,
+		sagHomeAliases: sagHomeAliases,
+		sagHomeRoot:    sagHomeRoot,
 	}, nil
 }
 
@@ -201,7 +224,38 @@ func (s *sandbox) Close() error {
 			first = err
 		}
 	}
+	if s.sagHomeRoot != nil {
+		if err := s.sagHomeRoot.Close(); err != nil && first == nil {
+			first = err
+		}
+	}
 	return first
+}
+
+func (s *sandbox) mountAbsForRoot(r *os.Root) string {
+	for _, m := range s.mounts {
+		if m.root == r {
+			return m.abs
+		}
+	}
+	if s.sagHomeRoot != nil && s.sagHomeRoot == r {
+		return s.sagHomeAbs
+	}
+	return ""
+}
+
+func (s *sandbox) directSagHomeChild(abs string) (string, bool) {
+	dir := filepath.Clean(filepath.Dir(abs))
+	base := filepath.Base(abs)
+	if base == "" || base == "." || base == ".." || strings.ContainsAny(base, `/\`) {
+		return "", false
+	}
+	for _, alias := range s.sagHomeAliases {
+		if dir == alias {
+			return base, true
+		}
+	}
+	return "", false
 }
 
 // resolveMount maps targetPath onto an open (*os.Root, relPath) pair.
@@ -242,6 +296,23 @@ func (s *sandbox) resolveMount(targetPath string, write bool) (*os.Root, string,
 	// directories or dotfiles.
 	if !write && filepath.Base(abs) == "AGENTS.md" && s.isAllowedAncestorDir(filepath.Dir(abs)) {
 		return nil, abs, nil
+	}
+
+	// Permit read-only access to top-level regular Markdown files inside
+	// ~/.sagittarius (such as ~/.sagittarius/AGENTS.md and host reference docs
+	// referenced by it) without exposing sagittarius-credentials.json,
+	// settings.json, subdirectories (history/, logs/, tls/), or symlinks.
+	if !write && s.sagHomeRoot != nil {
+		if base, ok := s.directSagHomeChild(abs); ok && strings.EqualFold(filepath.Ext(base), ".md") {
+			fi, lErr := s.sagHomeRoot.Lstat(base)
+			if errors.Is(lErr, fs.ErrNotExist) {
+				return s.sagHomeRoot, base, nil
+			}
+			if lErr == nil && fi.Mode().IsRegular() {
+				return s.sagHomeRoot, base, nil
+			}
+			return nil, "", rpcPermDenied(fmt.Sprintf("path %q is not a regular Markdown file", targetPath))
+		}
 	}
 
 	if !s.enforce {

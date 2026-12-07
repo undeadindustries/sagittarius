@@ -91,10 +91,21 @@ func renderLoadedMemory(opts ui.Options, th theme.Theme) string {
 	return th.Secondary.Render(line)
 }
 
-// shortenMemoryPath renders an absolute memory path compactly: paths under
-// workDir become "./…" and paths under the home directory become "~/…";
-// otherwise the absolute path is returned unchanged.
+// shortenMemoryPath renders an absolute memory path compactly: remote SSH
+// global paths become "<host>:~/.sagittarius/…", paths under workDir become
+// "./…", and paths under the home directory become "~/…"; otherwise the
+// absolute path is returned unchanged.
 func shortenMemoryPath(p, workDir string) string {
+	if rest, ok := strings.CutPrefix(p, "ssh://"); ok {
+		if slash := strings.IndexByte(rest, '/'); slash > 0 {
+			hostID := rest[:slash]
+			remotePath := rest[slash:]
+			if _, tail, found := strings.Cut(remotePath, "/.sagittarius/"); found && tail != "" {
+				return hostID + ":~/.sagittarius/" + tail
+			}
+			return hostID + ":" + remotePath
+		}
+	}
 	if cwd := strings.TrimSpace(workDir); cwd != "" {
 		if rel, err := filepath.Rel(cwd, p); err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
 			if rel == "." {

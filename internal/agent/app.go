@@ -3278,18 +3278,14 @@ func (r *Runner) Registry() *tools.Registry {
 // prompt file, then recomposes the system prompt (personality or custom prompt
 // + memory + mode suffix).
 func (r *Runner) ReloadSystemInstruction() error {
-	memory, err := DiscoverSystemInstructionWithHost(r.workDir, r.hostOrLocal())
+	memory, files, err := DiscoverSystemInstructionAndFilesWithHost(r.workDir, r.hostOrLocal())
 	if err != nil {
 		return err
-	}
-	if files, fErr := DiscoverMemoryFilesWithHost(r.workDir, r.hostOrLocal()); fErr == nil {
-		r.modelMu.Lock()
-		r.loadedMemoryFiles = files
-		r.modelMu.Unlock()
 	}
 	r.prefixDet.noteExpectedBreak("memory-reload")
 	r.modelMu.Lock()
 	r.memory = memory
+	r.loadedMemoryFiles = files
 	r.systemDirty = false
 	r.customPromptCached = false
 	r.modelMu.Unlock()

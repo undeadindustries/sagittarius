@@ -375,6 +375,37 @@ test("formatLoadedContextSummary splits AGENTS.md from MEMORY.md and shortens to
   const disabled = formatLoadedContextSummary([], 12, true, "/Users/dev", "/Users/dev");
   assert.equal(disabled.text, "skills: off");
   assert.equal(disabled.title, "");
+
+  // Remote SSH session with remote ~/.sagittarius/AGENTS.md + client ~/.sagittarius/MEMORY.md.
+  const sshSummary = formatLoadedContextSummary(
+    [
+      "ssh://spark1/home/rob/.sagittarius/AGENTS.md",
+      "/home/rob/src/app/AGENTS.md",
+      "/Users/robs/.sagittarius/MEMORY.md",
+    ],
+    117,
+    false,
+    "/home/rob/src/app",
+    "/Users/robs",
+    "spark1",
+  );
+  assert.equal(sshSummary.text, "2 AGENTS.md · 1 memory · 117 skills");
+  assert.deepEqual(sshSummary.files, [
+    { kind: "AGENTS", shortPath: "spark1:~/.sagittarius/AGENTS.md" },
+    { kind: "AGENTS", shortPath: "./AGENTS.md" },
+    { kind: "MEMORY", shortPath: "~/.sagittarius/MEMORY.md" },
+  ]);
+
+  // Brain-remote sessions also report raw remote paths without ssh:// prefix.
+  const brainRemoteSummary = formatLoadedContextSummary(
+    ["/home/rob/.sagittarius/AGENTS.md"],
+    10,
+    false,
+    "/home/rob/src",
+    "/Users/robs",
+    "spark1",
+  );
+  assert.equal(brainRemoteSummary.title, "spark1:~/.sagittarius/AGENTS.md");
 });
 
 test("projectWorkspaceKey and formatHostStateBadge format local vs SSH hosts accessibly", () => {

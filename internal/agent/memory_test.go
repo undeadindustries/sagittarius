@@ -1,9 +1,12 @@
 package agent
 
 import (
+	"context"
 	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -922,5 +925,119 @@ func TestMemoryProjectTierSurvivesDistinctDirectory(t *testing.T) {
 	}
 	if len(paths) != 2 {
 		t.Errorf("paths = %v, want global and project MEMORY.md", paths)
+	}
+}
+
+type fakeRemoteMemoryHost struct {
+	tools.LocalHost
+	info  tools.HostInfo
+	files map[string]string
+}
+
+func (f *fakeRemoteMemoryHost) Info(context.Context) (tools.HostInfo, error) {
+	return f.info, nil
+}
+
+func (f *fakeRemoteMemoryHost) Stat(p string) (fs.FileInfo, error) {
+	if _, ok := f.files[p]; ok {
+		return fakeRegularFileInfo(filepath.Base(p)), nil
+	}
+	return nil, fs.ErrNotExist
+}
+
+func (f *fakeRemoteMemoryHost) ReadFile(p string) ([]byte, error) {
+	if body, ok := f.files[p]; ok {
+		return []byte(body), nil
+	}
+	return nil, fs.ErrNotExist
+}
+
+type fakeRegularFileInfo string
+
+func (n fakeRegularFileInfo) Name() string     { return string(n) }
+func (fakeRegularFileInfo) Size() int64        { return 1 }
+func (fakeRegularFileInfo) Mode() fs.FileMode  { return 0o600 }
+func (fakeRegularFileInfo) ModTime() time.Time { return time.Time{} }
+func (fakeRegularFileInfo) IsDir() bool        { return false }
+func (fakeRegularFileInfo) Sys() any           { return nil }
+
+func TestDiscoverSystemInstructionWithRemoteHostPrecedenceAndDedupe(t *testing.T) {
+	clientHome := t.TempDir()
+	t.Setenv("SAGITTARIUS_HOME", clientHome)
+
+	if err := os.WriteFile(mustGlobalAgents(t), []byte("CLIENT_GLOBAL_AGENTS"), 0o600); err != nil {
+		t.Fatalf("write client global AGENTS.md: %v", err)
+	}
+	mustAdd(t, config.ScopeGlobal, "/home/rob/src/app", "client global memory")
+
+	host := &fakeRemoteMemoryHost{
+		info: tools.HostInfo{
+			OS:       "linux",
+			Arch:     "arm64",
+			Home:     "/home/rob",
+			Hostname: "gx10",
+			IsRemote: true,
+			HostID:   "spark1",
+		},
+		files: map[string]string{
+			"/home/rob/.sagittarius/AGENTS.md":         "SPARK1_GLOBAL_AGENTS",
+			"/home/rob/src/AGENTS.md":                  "SPARK1_ANCESTOR_AGENTS",
+			"/home/rob/src/app/AGENTS.md":              "SPARK1_PROJECT_AGENTS",
+			"/home/rob/src/app/.sagittarius/MEMORY.md": "- (2026-12-07) spark1 project memory\n",
+		},
+	}
+
+	instr, files, err := DiscoverSystemInstructionAndFilesWithHost("/home/rob/src/app", host)
+	if err != nil {
+		t.Fatalf("DiscoverSystemInstructionAndFilesWithHost: %v", err)
+	}
+
+	clientAgents, _ := config.ResolveGlobalAgentsPath()
+	clientMem, _ := config.ResolveGlobalMemoryPath()
+	wantFiles := []string{
+		clientAgents,
+		"ssh://spark1/home/rob/.sagittarius/AGENTS.md",
+		"/home/rob/src/AGENTS.md",
+		"/home/rob/src/app/AGENTS.md",
+		clientMem,
+		"/home/rob/src/app/.sagittarius/MEMORY.md",
+	}
+	if !slices.Equal(files, wantFiles) {
+		t.Fatalf("files = %#v, want %#v", files, wantFiles)
+	}
+
+	markers := []string{
+		"CLIENT_GLOBAL_AGENTS",
+		"SPARK1_GLOBAL_AGENTS",
+		"SPARK1_ANCESTOR_AGENTS",
+		"SPARK1_PROJECT_AGENTS",
+		"client global memory",
+		"spark1 project memory",
+	}
+	prev := -1
+	for _, m := range markers {
+		idx := strings.Index(instr, m)
+		if idx < 0 {
+			t.Fatalf("instruction missing %q:\n%s", m, instr)
+		}
+		if idx <= prev {
+			t.Fatalf("marker %q appeared out of order at %d (prev %d):\n%s", m, idx, prev, instr)
+		}
+		prev = idx
+	}
+
+	// Opening ~/.sagittarius directly as the remote workspace must not duplicate AGENTS.md.
+	_, sagFiles, err := DiscoverSystemInstructionAndFilesWithHost("/home/rob/.sagittarius", host)
+	if err != nil {
+		t.Fatalf("Discover(/home/rob/.sagittarius): %v", err)
+	}
+	count := 0
+	for _, f := range sagFiles {
+		if strings.HasSuffix(f, "/.sagittarius/AGENTS.md") && f != clientAgents {
+			count++
+		}
+	}
+	if count != 1 {
+		t.Fatalf("remote ~/.sagittarius/AGENTS.md count = %d in %v, want 1", count, sagFiles)
 	}
 }

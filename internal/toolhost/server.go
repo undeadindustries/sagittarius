@@ -521,20 +521,13 @@ func (s *Server) handleEvalSymlinks(_ context.Context, raw json.RawMessage) (any
 	}
 	s.policyMu.RLock()
 	r, rel, err := s.sandbox.resolveMount(in.Path, false)
-	mounts := s.sandbox.mounts
+	mountAbs := s.sandbox.mountAbsForRoot(r)
 	s.policyMu.RUnlock()
 	if err != nil {
 		return nil, err
 	}
 
 	if r != nil {
-		var mountAbs string
-		for _, m := range mounts {
-			if m.root == r {
-				mountAbs = m.abs
-				break
-			}
-		}
 		if rel == "." {
 			return protocol.HostEvalSymlinksResult{Path: mountAbs}, nil
 		}

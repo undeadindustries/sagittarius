@@ -225,7 +225,9 @@ func TestOpenSession_RemoteHostSeamReadsRemoteMemorySkillsAndOS(t *testing.T) {
 	remoteRoot := "/remote/home/alice/project"
 	host := newInMemRemoteHost("devbox", remoteHome, remoteRoot)
 
-	// Seed remote AGENTS.md, remote project MEMORY.md, and a remote project skill.
+	// Seed remote global AGENTS.md, remote project AGENTS.md, remote project MEMORY.md, and a remote project skill.
+	_ = host.MkdirAll(filepath.Join(remoteHome, ".sagittarius"), 0o700)
+	_ = host.WriteFile(filepath.Join(remoteHome, ".sagittarius", "AGENTS.md"), []byte("REMOTE_GLOBAL_HOST_RULES"), 0o600)
 	_ = host.WriteFile(filepath.Join(remoteRoot, "AGENTS.md"), []byte("REMOTE_STANDARDS_MARKER"), 0o644)
 	_ = host.MkdirAll(filepath.Join(remoteRoot, ".sagittarius", "skills", "remote-only"), 0o755)
 	_ = host.WriteFile(filepath.Join(remoteRoot, ".sagittarius", "MEMORY.md"), []byte("- (2026-12-04) remote-memory-fact\n"), 0o600)
@@ -255,6 +257,7 @@ func TestOpenSession_RemoteHostSeamReadsRemoteMemorySkillsAndOS(t *testing.T) {
 
 	sysPrompt := sess.Runner.SystemPrompt()
 	for _, want := range []string{
+		"REMOTE_GLOBAL_HOST_RULES",
 		"REMOTE_STANDARDS_MARKER",
 		"remote-memory-fact",
 		"Host: devbox (linux/arm64)",
@@ -265,8 +268,8 @@ func TestOpenSession_RemoteHostSeamReadsRemoteMemorySkillsAndOS(t *testing.T) {
 		}
 	}
 	memFiles := sess.Runner.LoadedMemoryFiles()
-	if len(memFiles) != 2 {
-		t.Fatalf("LoadedMemoryFiles = %v, want 2 files", memFiles)
+	if len(memFiles) != 3 || memFiles[0] != "ssh://devbox/remote/home/alice/.sagittarius/AGENTS.md" {
+		t.Fatalf("LoadedMemoryFiles = %v, want 3 files starting with ssh://devbox/.../.sagittarius/AGENTS.md", memFiles)
 	}
 
 	if got := sess.Runtime.Catalog.SkillManager().Get("remote-only"); got == nil {

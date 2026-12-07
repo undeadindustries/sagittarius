@@ -550,17 +550,34 @@ export function spinnerColorHex(nowMs: number, greyscale = false): string {
 
 /**
  * Shortens an absolute context/memory file path for compact tooltip display:
- * paths inside a non-home workspace become "./…", and paths under the user's
- * home directory become "~/…".
+ * remote SSH global files become "<host>:~/.sagittarius/…", paths inside a
+ * non-home workspace become "./…", and paths under the user's home directory
+ * become "~/…".
  */
 export function shortenContextPath(
   filePath: string,
   root: string,
   userHome: string,
+  hostId = "",
 ): string {
   const normFile = filePath.replace(/\\/g, "/");
   const normRoot = root.replace(/\\/g, "/").replace(/\/+$/, "");
   const normHome = userHome.replace(/\\/g, "/").replace(/\/+$/, "");
+  const cleanHost = hostId.trim();
+
+  if (normFile.startsWith("ssh://")) {
+    const rest = normFile.slice("ssh://".length);
+    const slash = rest.indexOf("/");
+    if (slash > 0) {
+      const remoteHost = rest.slice(0, slash);
+      const remotePath = rest.slice(slash);
+      const sagIdx = remotePath.indexOf("/.sagittarius/");
+      if (sagIdx >= 0) {
+        return `${remoteHost}:~/.sagittarius/${remotePath.slice(sagIdx + "/.sagittarius/".length)}`;
+      }
+      return `${remoteHost}:${remotePath}`;
+    }
+  }
 
   if (
     normRoot &&
@@ -571,6 +588,12 @@ export function shortenContextPath(
   }
   if (normHome && normFile.startsWith(`${normHome}/`)) {
     return `~/${normFile.slice(normHome.length + 1)}`;
+  }
+  if (cleanHost) {
+    const sagIdx = normFile.indexOf("/.sagittarius/");
+    if (sagIdx > 0) {
+      return `${cleanHost}:~/.sagittarius/${normFile.slice(sagIdx + "/.sagittarius/".length)}`;
+    }
   }
   return filePath;
 }
@@ -597,6 +620,7 @@ export function formatLoadedContextSummary(
   skillsDisabled: boolean,
   root: string,
   userHome: string,
+  hostId = "",
 ): FormattedContextSummary {
   let agentsCount = 0;
   let memoryCount = 0;
@@ -604,7 +628,7 @@ export function formatLoadedContextSummary(
   for (const p of loadedFiles) {
     const norm = p.replace(/\\/g, "/");
     const base = norm.slice(norm.lastIndexOf("/") + 1);
-    const short = shortenContextPath(p, root, userHome);
+    const short = shortenContextPath(p, root, userHome, hostId);
     if (base.toUpperCase() === "MEMORY.MD") {
       memoryCount++;
       files.push({ kind: "MEMORY", shortPath: short });

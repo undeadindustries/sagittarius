@@ -541,11 +541,7 @@ func NewRunner(cfg RunnerConfig) (*Runner, error) {
 		return nil, fmt.Errorf("agent runner: workspace: %w", err)
 	}
 
-	memory, err := DiscoverSystemInstructionWithHost(ws.Root(), ws.Host())
-	if err != nil {
-		return nil, fmt.Errorf("agent runner: %w", err)
-	}
-	memoryFiles, err := DiscoverMemoryFilesWithHost(ws.Root(), ws.Host())
+	memory, memoryFiles, err := DiscoverSystemInstructionAndFilesWithHost(ws.Root(), ws.Host())
 	if err != nil {
 		return nil, fmt.Errorf("agent runner: %w", err)
 	}
@@ -2138,13 +2134,14 @@ func (r *Runner) flushDirtyMemoryIfNeeded() {
 	if !dirty {
 		return
 	}
-	memory, err := DiscoverSystemInstructionWithHost(r.workDir, r.hostOrLocal())
+	memory, files, err := DiscoverSystemInstructionAndFilesWithHost(r.workDir, r.hostOrLocal())
 	if err != nil {
 		slog.Warn("system: failed to reload dirty memory at rebuild point", "error", err)
 		return
 	}
 	r.modelMu.Lock()
 	r.memory = memory
+	r.loadedMemoryFiles = files
 	r.systemDirty = false
 	r.modelMu.Unlock()
 }

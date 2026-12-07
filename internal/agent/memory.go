@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
+	"path"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -49,17 +50,28 @@ func DiscoverSystemInstruction(startDir string) (string, error) {
 }
 
 // DiscoverSystemInstructionWithHost loads global standards/memory from the
-// local client and project standards/memory from host (defaulting to LocalHost).
+// local client and remote host standards + project standards/memory from host
+// (defaulting to LocalHost).
 func DiscoverSystemInstructionWithHost(startDir string, host tools.Host) (string, error) {
+	instruction, _, err := DiscoverSystemInstructionAndFilesWithHost(startDir, host)
+	return instruction, err
+}
+
+// DiscoverSystemInstructionAndFilesWithHost discovers both the rendered system
+// instruction block and the ordered file paths contributing to it in a single
+// pass so remote ToolHost sessions do not read every file twice.
+func DiscoverSystemInstructionAndFilesWithHost(startDir string, host tools.Host) (string, []string, error) {
 	files, err := discoverMemoryFilesWithHost(startDir, host)
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
 	sections := make([]string, 0, len(files))
+	paths := make([]string, 0, len(files))
 	for _, f := range files {
 		sections = append(sections, formatMemorySection(f))
+		paths = append(paths, f.path)
 	}
-	return strings.Join(sections, "\n\n"), nil
+	return strings.Join(sections, "\n\n"), paths, nil
 }
 
 // DiscoverMemoryFiles returns the ordered paths of the files that contribute
@@ -106,16 +118,31 @@ func discoverMemoryFilesWithHost(startDir string, host tools.Host) ([]memoryFile
 		files = append(files, memoryFile{path: globalAgents, content: content})
 	}
 
+	var remoteGlobalRawPath string
+	if !isDefaultLocalHost(host) {
+		if info, iErr := host.Info(context.Background()); iErr == nil && info.IsRemote {
+			if remotePath, displayPath, ok := remoteGlobalAgentsPaths(info); ok {
+				if content, rOK := readMemoryFileWithHost(host, remotePath); rOK {
+					remoteGlobalRawPath = remotePath
+					files = append(files, memoryFile{path: displayPath, content: content})
+				}
+			}
+		}
+	}
+
 	projectPaths, err := discoverProjectMemoryPathsWithHost(startDir, host)
 	if err != nil {
 		return nil, err
 	}
-	for _, path := range projectPaths {
-		content, ok := readMemoryFileWithHost(host, path)
+	for _, p := range projectPaths {
+		if remoteGlobalRawPath != "" && p == remoteGlobalRawPath {
+			continue
+		}
+		content, ok := readMemoryFileWithHost(host, p)
 		if !ok {
 			continue
 		}
-		files = append(files, memoryFile{path: path, content: content})
+		files = append(files, memoryFile{path: p, content: content})
 	}
 
 	globalMem, err := config.ResolveGlobalMemoryPath()
@@ -241,6 +268,30 @@ func readMemoryFileWithHost(host tools.Host, path string) (string, bool) {
 		return "", false
 	}
 	return content, true
+}
+
+func remoteGlobalAgentsPaths(info tools.HostInfo) (remotePath, displayPath string, ok bool) {
+	home := strings.TrimSpace(info.Home)
+	if home == "" {
+		return "", "", false
+	}
+	if strings.EqualFold(strings.TrimSpace(info.OS), "windows") {
+		clean := strings.TrimRight(home, `\/`)
+		remotePath = clean + `\` + config.SagittariusDir + `\` + config.AgentsFileName
+		slashPath := "/" + strings.TrimLeft(strings.ReplaceAll(remotePath, `\`, "/"), "/")
+		if id := strings.TrimSpace(info.HostID); id != "" {
+			return remotePath, "ssh://" + id + slashPath, true
+		}
+		return remotePath, remotePath, true
+	}
+	remotePath = path.Join(home, config.SagittariusDir, config.AgentsFileName)
+	if !strings.HasPrefix(remotePath, "/") {
+		return "", "", false
+	}
+	if id := strings.TrimSpace(info.HostID); id != "" {
+		return remotePath, "ssh://" + id + remotePath, true
+	}
+	return remotePath, remotePath, true
 }
 
 func formatMemorySection(f memoryFile) string {
