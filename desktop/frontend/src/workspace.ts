@@ -1013,13 +1013,7 @@ export class WorkspaceController {
       this.mapServerDialog(effects.openDialog);
     }
     if (effects.sessionClosed) {
-      this.sessions.delete(effects.sessionClosed);
-      this.clearSessionDocPaneState(effects.sessionClosed);
-      if (this.activeSessionId === effects.sessionClosed) {
-        this.activeSessionId = "";
-        this.docPane.replaceTabs([], null);
-        this.resetTranscriptView();
-      }
+      this.forgetLocalSession(effects.sessionClosed);
       void this.refreshLists();
     } else if (ev.type === "turn_done") {
       void this.refreshLists();
@@ -2096,13 +2090,40 @@ export class WorkspaceController {
     });
     if (!ok) return;
     try {
-      if (s.live) await rpc.sessionClose(s.sessionId);
+      if (s.live) {
+        await rpc.sessionClose(s.sessionId);
+        // Don't wait for session_closed: it can arrive late or not at all
+        // (bridge reconnect, remote brain), and the main area must not
+        // keep showing a chat that no longer exists.
+        this.forgetLocalSession(s.sessionId);
+      }
       await rpc.sessionDelete(root, s.recordId ?? s.sessionId, hostId);
+      if (s.recordId) this.forgetLocalSession(s.recordId);
+      this.forgetLocalSession(s.sessionId);
       this.showToast("Chat deleted.");
     } catch (err) {
       this.showToast(`Delete failed: ${formatError(err)}`, true);
     }
     await this.refreshLists();
+  }
+
+  /**
+   * Drops all client-side state for a session that was closed or deleted.
+   * If it was the active chat, the main area falls back to the welcome view
+   * right away; otherwise the stale transcript would stay on screen because
+   * event-driven renders only repaint the main area for the active session.
+   * Idempotent, so the delete path and the session_closed event can both call it.
+   */
+  private forgetLocalSession(sessionId: string): void {
+    if (!sessionId) return;
+    this.sessions.delete(sessionId);
+    this.clearSessionDocPaneState(sessionId);
+    if (this.activeSessionId !== sessionId) return;
+    this.activeSessionId = "";
+    this.operations = [];
+    this.docPane.replaceTabs([], null);
+    this.resetTranscriptView();
+    this.scheduleRender();
   }
 
   private openProjectMenu(
