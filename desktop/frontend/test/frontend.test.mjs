@@ -14,6 +14,7 @@ import {
   applySnapshotToSession,
   createSessionState,
   effectiveShowThinking,
+  formatInteractionResolved,
 } from "../src/state.ts";
 
 test("sanitizeHref blocks javascript, data, and file URLs", () => {
@@ -152,6 +153,17 @@ test("applyDaemonEvent handles streaming, seq dedupe, approvals, resync, and tur
     by: "tui-peer",
   });
   assert.equal(state.pendingInteractions.length, 0);
+  const resolvedInfo = state.items.find((it) => it.kind === "info");
+  assert.equal(resolvedInfo?.text, "Approved once (via tui-peer).");
+  assert.equal(
+    formatInteractionResolved("session", "desktop-35394"),
+    "Approved for this session.",
+  );
+  assert.equal(formatInteractionResolved("deny", "desktop-35394"), "Denied.");
+  assert.equal(
+    formatInteractionResolved("Use option B", "desktop-35394"),
+    "Answered: Use option B.",
+  );
 
   applyDaemonEvent(state, {
     sessionId: "s-1",

@@ -650,7 +650,7 @@ export function applyDaemonEvent(
           state.items.push({
             kind: "info",
             id: `res-${state.nextLocalId++}`,
-            text: `Interaction settled (${ev.decision || "resolved"} by ${by}).`,
+            text: formatInteractionResolved(ev.decision ?? "", by),
           });
         }
       }
@@ -729,4 +729,31 @@ export function applyDaemonEvent(
   }
 
   return effects;
+}
+
+/**
+ * Formats an interaction_resolved banner in plain language while preserving
+ * non-desktop peer attribution (e.g. TUI or Google Chat).
+ */
+export function formatInteractionResolved(decision: string, by: string): string {
+  let label: string;
+  switch (decision) {
+    case "once":
+      label = "Approved once";
+      break;
+    case "session":
+      label = "Approved for this session";
+      break;
+    case "always":
+      label = "Approved always";
+      break;
+    case "deny":
+      label = "Denied";
+      break;
+    default:
+      label = decision ? `Answered: ${decision}` : "Interaction resolved";
+      break;
+  }
+  const peer = by && !by.startsWith("desktop-") ? ` (via ${by})` : "";
+  return `${label}${peer}.`;
 }

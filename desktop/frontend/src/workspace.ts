@@ -213,6 +213,8 @@ export class WorkspaceController {
   private readonly isMac = clientIsMac(navigator.userAgent);
   /** Tool call IDs whose PTY input forwards every key instead of lines. */
   private readonly ptyRawMode = new Set<string>();
+  /** User-toggled <details> open state keyed by `${sessionId}:${kind}:${itemId}` so live rebuilds keep it. */
+  private readonly detailsOpenState = new Map<string, boolean>();
   private announcedTitles = new Map<string, string>();
   /** Mirrors ui.escapeAtOnPaste so GUI paste matches the TUI. */
   private escapeAtOnPaste = false;
@@ -1170,6 +1172,7 @@ export class WorkspaceController {
       } catch {
         lost.push(sessionId);
         this.sessions.delete(sessionId);
+        this.clearSessionDetailsState(sessionId);
       }
     }
 
@@ -2301,6 +2304,7 @@ export class WorkspaceController {
     if (!sessionId) return;
     this.sessions.delete(sessionId);
     this.clearSessionDocPaneState(sessionId);
+    this.clearSessionDetailsState(sessionId);
     if (this.activeSessionId !== sessionId) return;
     this.activeSessionId = "";
     this.operations = [];
@@ -2577,6 +2581,30 @@ export class WorkspaceController {
   }
 
   /**
+   * Restores a user-toggled <details> element's open state across transcript
+   * card rebuilds (e.g. while a polling tool streams status updates) and
+   * records subsequent toggles.
+   */
+  private bindDetailsOpenState(
+    details: HTMLDetailsElement,
+    key: string,
+    defaultOpen: boolean,
+  ): void {
+    details.open = this.detailsOpenState.get(key) ?? defaultOpen;
+    details.addEventListener("toggle", () => {
+      this.detailsOpenState.set(key, details.open);
+    });
+  }
+
+  /** Drops cached <details> toggle state for a closed or deleted session. */
+  private clearSessionDetailsState(sessionId: string): void {
+    const prefix = `${sessionId}:`;
+    for (const key of this.detailsOpenState.keys()) {
+      if (key.startsWith(prefix)) this.detailsOpenState.delete(key);
+    }
+  }
+
+  /**
    * Builds the input row under a running PTY. Line mode (default) suits
    * prompts like "Continue? [y/N]"; raw mode forwards every key so
    * full-screen programs and shell line editing work. The mode lives on the
@@ -2796,12 +2824,13 @@ export class WorkspaceController {
             : [el("span", { text: "Thought process" })];
           const details = el(
             "details",
-            { className: "sag-thinking-box", attrs: { open: "" } },
+            { className: "sag-thinking-box" },
             [
               el("summary", { className: "fw-medium text-info" }, summaryContent),
               el("pre", { className: "sag-thinking-pre font-monospace", text: item.reasoning }),
             ],
           );
+          this.bindDetailsOpenState(details, `${sessionId}:thinking:${item.id}`, true);
           children.push(details);
         }
         if (item.text) {
@@ -2960,16 +2989,18 @@ export class WorkspaceController {
           const remainingResult = diffText === t.resultText ? "" : t.resultText;
           const outText = [t.output, remainingResult].filter(Boolean).join("\n");
           if (outText) {
+            const lineCount = outText.split("\n").length;
             const details = el("details", { className: "mt-2" }, [
               el("summary", {
                 className: "small text-secondary",
-                text: `Output (${outText.split("\n").length} lines)`,
+                text: `Output (${lineCount} ${lineCount === 1 ? "line" : "lines"})`,
               }),
               el("pre", {
                 className: "sag-pty-screen font-monospace mt-1 mb-0",
                 text: outText,
               }),
             ]);
+            this.bindDetailsOpenState(details, `${sessionId}:tool:${item.id}`, false);
             cardChildren.push(details);
           }
         }
