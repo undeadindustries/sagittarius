@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -15,8 +16,13 @@ import (
 )
 
 // LoadSession reads a single session JSONL file and returns a ConversationRecord.
-// Returns an error if the file cannot be read or contains no valid metadata.
+// Returns an error if the file cannot be read, contains a record exceeding
+// sessionMaxLineBytes, or contains no valid metadata.
 func LoadSession(filePath string) (*ConversationRecord, error) {
+	return loadSessionWithLimit(filePath, sessionMaxLineBytes)
+}
+
+func loadSessionWithLimit(filePath string, maxLineBytes int) (*ConversationRecord, error) {
 	f, err := os.Open(filePath)
 	if err != nil {
 		return nil, fmt.Errorf("session: open %s: %w", filePath, err)
@@ -27,18 +33,21 @@ func LoadSession(filePath string) (*ConversationRecord, error) {
 	var messages []MessageRecord
 	var events []EventRecord
 
-	scanner := bufio.NewScanner(f)
-	scanner.Buffer(make([]byte, 1024*1024), 1024*1024) // 1 MB line buffer
-	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
-		if line == "" {
-			continue
+	reader := bufio.NewReaderSize(f, sessionReadBufferBytes)
+	for {
+		line, readErr := readBoundedLine(reader, maxLineBytes)
+		if errors.Is(readErr, errLineTooLong) {
+			return nil, fmt.Errorf("session: %s: record exceeds %d bytes: %w", filePath, maxLineBytes, errLineTooLong)
 		}
-		parseLineWithEvents(line, &meta, &messages, &events)
-	}
-
-	if err := scanner.Err(); err != nil {
-		return nil, fmt.Errorf("session: scan %s: %w", filePath, err)
+		if readErr != nil && !errors.Is(readErr, io.EOF) {
+			return nil, fmt.Errorf("session: read %s: %w", filePath, readErr)
+		}
+		if line != "" {
+			parseLineWithEvents(line, &meta, &messages, &events)
+		}
+		if errors.Is(readErr, io.EOF) {
+			break
+		}
 	}
 
 	if meta.SessionID == "" {
@@ -308,6 +317,10 @@ func isCurrentSessionMatch(metaID, fileName, currentSessionID string) bool {
 
 // loadSessionInfo performs a fast metadata-only scan of a JSONL file.
 func loadSessionInfo(filePath, currentSessionID string) (*sessionLoad, error) {
+	return loadSessionInfoWithLimit(filePath, currentSessionID, sessionMaxLineBytes)
+}
+
+func loadSessionInfoWithLimit(filePath, currentSessionID string, maxLineBytes int) (*sessionLoad, error) {
 	f, err := os.Open(filePath)
 	if err != nil {
 		return nil, err
@@ -317,51 +330,51 @@ func loadSessionInfo(filePath, currentSessionID string) (*sessionLoad, error) {
 	var meta MetadataRecord
 	var entries []metaEntry
 
-	scanner := bufio.NewScanner(f)
-	scanner.Buffer(make([]byte, 1024*1024), 1024*1024)
-	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
-		if line == "" {
+	reader := bufio.NewReaderSize(f, sessionReadBufferBytes)
+	for {
+		line, readErr := readBoundedLine(reader, maxLineBytes)
+		if errors.Is(readErr, errLineTooLong) {
+			slog.Warn("session: skipping oversized record during metadata scan",
+				"file", filepath.Base(filePath), "maxBytes", maxLineBytes)
 			continue
 		}
-
-		var raw map[string]json.RawMessage
-		if err := json.Unmarshal([]byte(line), &raw); err != nil {
-			continue
+		if readErr != nil && !errors.Is(readErr, io.EOF) {
+			return nil, fmt.Errorf("session: read %s: %w", filePath, readErr)
 		}
-
-		if rwRaw, ok := raw["$rewindTo"]; ok {
-			var id string
-			if err := json.Unmarshal(rwRaw, &id); err == nil && id != "" {
-				entries = trimEntriesAt(entries, id)
+		if line != "" {
+			var raw map[string]json.RawMessage
+			if err := json.Unmarshal([]byte(line), &raw); err == nil {
+				switch {
+				case raw["$rewindTo"] != nil:
+					var id string
+					if err := json.Unmarshal(raw["$rewindTo"], &id); err == nil && id != "" {
+						entries = trimEntriesAt(entries, id)
+					}
+				case raw["$set"] != nil:
+					var setMeta MetadataRecord
+					if err := json.Unmarshal(raw["$set"], &setMeta); err == nil {
+						applyMetaUpdate(&meta, &setMeta)
+					}
+				case raw["id"] == nil && raw["sessionId"] != nil:
+					_ = json.Unmarshal([]byte(line), &meta)
+				default:
+					var msg MessageRecord
+					if err := json.Unmarshal([]byte(line), &msg); err == nil && msg.ID != "" {
+						e := metaEntry{
+							id:     msg.ID,
+							isUser: msg.Type == MessageTypeUser,
+							isUOrA: msg.Type == MessageTypeUser || msg.Type == MessageTypeModel,
+						}
+						if e.isUser {
+							e.firstText = extractTextFromParts(msg.Content)
+						}
+						entries = append(entries, e)
+					}
+				}
 			}
-			continue
 		}
-		if setRaw, ok := raw["$set"]; ok {
-			var setMeta MetadataRecord
-			if err := json.Unmarshal(setRaw, &setMeta); err == nil {
-				applyMetaUpdate(&meta, &setMeta)
-			}
-			continue
-		}
-		if _, hasID := raw["id"]; !hasID {
-			if _, hasSID := raw["sessionId"]; hasSID {
-				_ = json.Unmarshal([]byte(line), &meta)
-				continue
-			}
-		}
-
-		var msg MessageRecord
-		if err := json.Unmarshal([]byte(line), &msg); err == nil && msg.ID != "" {
-			e := metaEntry{
-				id:     msg.ID,
-				isUser: msg.Type == MessageTypeUser,
-				isUOrA: msg.Type == MessageTypeUser || msg.Type == MessageTypeModel,
-			}
-			if e.isUser {
-				e.firstText = extractTextFromParts(msg.Content)
-			}
-			entries = append(entries, e)
+		if errors.Is(readErr, io.EOF) {
+			break
 		}
 	}
 
@@ -560,7 +573,7 @@ func SetTemporaryForChildren(chatsDir, rootID string, temporary bool) (int, erro
 	if rootID == "" {
 		return 0, nil
 	}
-	files, parentByID, _, err := scanSessionTree(chatsDir)
+	tree, err := scanSessionTree(chatsDir)
 	if err != nil {
 		return 0, err
 	}
@@ -575,11 +588,11 @@ func SetTemporaryForChildren(chatsDir, rootID string, temporary bool) (int, erro
 	setLine = append(setLine, '\n')
 
 	updated := 0
-	for _, sf := range files {
+	for _, sf := range tree.files {
 		if sf.info.ID == rootID || sf.info.ParentSessionID == "" {
 			continue
 		}
-		if resolveRootAncestor(sf.info.ID, parentByID) != rootID {
+		if resolveRootAncestor(sf.info.ID, tree.parentByID) != rootID {
 			continue
 		}
 		if err := appendRawLineAndInvalidate(sf.fullPath, setLine); err != nil {
@@ -593,7 +606,8 @@ func SetTemporaryForChildren(chatsDir, rootID string, temporary bool) (int, erro
 // DeleteTemporaryTree removes every session file in chatsDir marked Temporary
 // whose root ancestor (via parentSessionId) is in rootIDs. It refuses to delete
 // any record that does not have Temporary == true (or whose root record on disk
-// is non-temporary), so a caller bug can never delete a permanent chat.
+// is non-temporary or unreadable), so a caller bug or I/O error can never
+// delete a permanent chat.
 func DeleteTemporaryTree(chatsDir string, rootIDs []string) (int, error) {
 	roots := make(map[string]struct{}, len(rootIDs))
 	for _, id := range rootIDs {
@@ -605,26 +619,33 @@ func DeleteTemporaryTree(chatsDir string, rootIDs []string) (int, error) {
 		return 0, nil
 	}
 
-	files, parentByID, infoByID, err := scanSessionTree(chatsDir)
+	tree, err := scanSessionTree(chatsDir)
 	if err != nil {
 		return 0, err
 	}
 
 	removed := 0
-	for _, sf := range files {
-		root := resolveRootAncestor(sf.info.ID, parentByID)
+	for _, sf := range tree.files {
+		root := resolveRootAncestor(sf.info.ID, tree.parentByID)
 		if _, match := roots[root]; !match {
 			continue
 		}
 		// Safety gate: never delete any non-temporary record, and never delete
-		// a child whose surviving root record on disk was promoted to permanent.
+		// a child whose surviving root record on disk was promoted to permanent
+		// or could not be read.
 		if !sf.info.Temporary {
 			slog.Warn("session: refusing to delete non-temporary record in temporary cleanup",
 				"session", sf.info.ID, "file", sf.fileName)
 			continue
 		}
-		if rootInfo, ok := infoByID[root]; ok && !rootInfo.Temporary {
+		rootInfo, ok := tree.infoByID[root]
+		if ok && !rootInfo.Temporary {
 			slog.Warn("session: refusing to delete child of non-temporary root",
+				"session", sf.info.ID, "root", root, "file", sf.fileName)
+			continue
+		}
+		if !ok && tree.unreadable > 0 {
+			slog.Warn("session: skipping temp cleanup; root record unreadable",
 				"session", sf.info.ID, "root", root, "file", sf.fileName)
 			continue
 		}
@@ -645,7 +666,7 @@ func SweepTemporary(chatsDir string, isLive func(id string) bool) ([]string, err
 	if isLive == nil {
 		return nil, nil
 	}
-	files, parentByID, infoByID, err := scanSessionTree(chatsDir)
+	tree, err := scanSessionTree(chatsDir)
 	if err != nil {
 		return nil, err
 	}
@@ -662,12 +683,18 @@ func SweepTemporary(chatsDir string, isLive func(id string) bool) ([]string, err
 
 	var deletedIDs []string
 	seenDeleted := make(map[string]struct{})
-	for _, sf := range files {
+	for _, sf := range tree.files {
 		if !sf.info.Temporary {
 			continue
 		}
-		root := resolveRootAncestor(sf.info.ID, parentByID)
-		if rootInfo, ok := infoByID[root]; ok && !rootInfo.Temporary {
+		root := resolveRootAncestor(sf.info.ID, tree.parentByID)
+		rootInfo, ok := tree.infoByID[root]
+		if ok && !rootInfo.Temporary {
+			continue
+		}
+		if !ok && tree.unreadable > 0 {
+			slog.Warn("session: skipping temp sweep; root record unreadable",
+				"session", sf.info.ID, "root", root, "file", sf.fileName)
 			continue
 		}
 		if checkLive(root) {
@@ -690,6 +717,13 @@ type scannedSessionFile struct {
 	info     SessionInfo
 }
 
+type sessionTree struct {
+	files      []scannedSessionFile
+	parentByID map[string]string
+	infoByID   map[string]SessionInfo
+	unreadable int
+}
+
 func isSessionFile(e os.DirEntry) bool {
 	if e.IsDir() {
 		return false
@@ -704,17 +738,20 @@ func isSessionFile(e os.DirEntry) bool {
 // scanSessionTree reads metadata for every session file in chatsDir (including
 // zero-message files and child transcripts that ListSessions omits) so
 // temporary cleanup and sweep operate on the full parent-child graph.
-func scanSessionTree(chatsDir string) ([]scannedSessionFile, map[string]string, map[string]SessionInfo, error) {
+// Unreadable files are counted so callers can fail closed when an ancestor
+// cannot be verified.
+func scanSessionTree(chatsDir string) (sessionTree, error) {
 	entries, err := os.ReadDir(chatsDir)
 	if err != nil {
 		if os.IsNotExist(err) {
-			return nil, nil, nil, nil
+			return sessionTree{}, nil
 		}
-		return nil, nil, nil, fmt.Errorf("session: read dir %s: %w", chatsDir, err)
+		return sessionTree{}, fmt.Errorf("session: read dir %s: %w", chatsDir, err)
 	}
-	var files []scannedSessionFile
-	parentByID := make(map[string]string, len(entries))
-	infoByID := make(map[string]SessionInfo, len(entries))
+	tree := sessionTree{
+		parentByID: make(map[string]string, len(entries)),
+		infoByID:   make(map[string]SessionInfo, len(entries)),
+	}
 	for _, e := range entries {
 		if !isSessionFile(e) {
 			continue
@@ -723,21 +760,23 @@ func scanSessionTree(chatsDir string) ([]scannedSessionFile, map[string]string, 
 		fullPath := filepath.Join(chatsDir, name)
 		sl, lErr := loadSessionInfo(fullPath, "")
 		if lErr != nil {
+			tree.unreadable++
+			slog.Warn("session: unreadable session file during tree scan", "file", name, "err", lErr)
 			continue
 		}
-		files = append(files, scannedSessionFile{
+		tree.files = append(tree.files, scannedSessionFile{
 			fileName: name,
 			fullPath: fullPath,
 			info:     sl.info,
 		})
 		if sl.info.ParentSessionID != "" {
-			parentByID[sl.info.ID] = sl.info.ParentSessionID
+			tree.parentByID[sl.info.ID] = sl.info.ParentSessionID
 		}
-		if prev, exists := infoByID[sl.info.ID]; !exists || sl.info.LastUpdated >= prev.LastUpdated {
-			infoByID[sl.info.ID] = sl.info
+		if prev, exists := tree.infoByID[sl.info.ID]; !exists || sl.info.LastUpdated >= prev.LastUpdated {
+			tree.infoByID[sl.info.ID] = sl.info
 		}
 	}
-	return files, parentByID, infoByID, nil
+	return tree, nil
 }
 
 // resolveRootAncestor walks parentByID from id until reaching an ancestor with

@@ -4,6 +4,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
@@ -16,6 +17,12 @@ import (
 	"github.com/undeadindustries/sagittarius/internal/grill"
 	"github.com/undeadindustries/sagittarius/internal/provider"
 )
+
+// ErrRecordingDisabled reports that the session recorder can no longer persist
+// to disk (for example after ENOSPC or an initialization failure), so a
+// user-requested metadata update such as /chat keep, archive, or rename was not
+// saved.
+var ErrRecordingDisabled = errors.New("session recording is disabled; change not saved")
 
 // Recorder streams conversation turns to a JSONL session file.
 // It is safe for concurrent access from the agent loop and slash command handlers.
@@ -605,13 +612,14 @@ func (r *Recorder) SetReadOnly(enabled bool) error {
 
 // SetTemporary records whether the current session is temporary (/chat temp and
 // /chat keep) and updates the in-memory flag so future rotations and child
-// recorders follow it.
+// recorders follow it. Returns ErrRecordingDisabled if recording is disabled so
+// callers never claim a temporary chat was kept when the update did not reach
+// disk.
 func (r *Recorder) SetTemporary(enabled bool) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.disabled {
-		r.temporary = enabled
-		return nil
+		return ErrRecordingDisabled
 	}
 	set := SetRecord{
 		Set: &MetadataRecord{
@@ -632,11 +640,12 @@ func (r *Recorder) SetTemporary(enabled bool) error {
 }
 
 // SetArchived appends an archived metadata update to the current session file.
+// Returns ErrRecordingDisabled when recording is disabled.
 func (r *Recorder) SetArchived(archived bool) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.disabled {
-		return nil
+		return ErrRecordingDisabled
 	}
 	set := SetRecord{
 		Set: &MetadataRecord{
@@ -649,12 +658,13 @@ func (r *Recorder) SetArchived(archived bool) error {
 // SetSummary appends a session-title metadata update to the session file. The
 // loader already prefers MetadataRecord.Summary over the first user message
 // when building a display name, so this is the single write path for both
-// auto-titles and manual renames.
+// auto-titles and manual renames. Returns ErrRecordingDisabled when recording
+// is disabled.
 func (r *Recorder) SetSummary(title string) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.disabled {
-		return nil
+		return ErrRecordingDisabled
 	}
 	set := SetRecord{
 		Set: &MetadataRecord{

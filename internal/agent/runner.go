@@ -3819,10 +3819,14 @@ func (r *Runner) ForkSession() (newSessionID, path string, err error) {
 	// Re-assert the forked summary and branch via $set lines so they survive
 	// regardless of the recorder's fresh header.
 	if summary != "" {
-		_ = r.sessionRecorder.SetSummary(summary)
+		if sErr := r.sessionRecorder.SetSummary(summary); sErr != nil && !errors.Is(sErr, session.ErrRecordingDisabled) {
+			slog.Debug("re-assert forked summary failed", "session", newID, "err", sErr)
+		}
 	}
 	if r.lastBranch != "" {
-		_ = r.sessionRecorder.SetBranch(r.lastBranch)
+		if bErr := r.sessionRecorder.SetBranch(r.lastBranch); bErr != nil {
+			slog.Debug("re-assert forked branch failed", "session", newID, "err", bErr)
+		}
 	}
 	return newID, path, nil
 }

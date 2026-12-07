@@ -21,8 +21,6 @@ const (
 	// SearchWindowRunes is how much text surrounds a hit on each side.
 	SearchWindowRunes = 300
 
-	// searchReadBufferBytes sizes the streaming reader.
-	searchReadBufferBytes = 64 * 1024
 	// searchMaxLineBytes bounds what one pathological line can cost. A session
 	// line can carry a whole file body; past this the line is skipped and
 	// counted rather than buffered.
@@ -49,11 +47,6 @@ const (
 // ErrSearchEmptyQuery is returned for a blank query rather than matching every
 // line, which would hand back an arbitrary tail of the conversation.
 var ErrSearchEmptyQuery = errors.New("session search: query is empty")
-
-// errLineTooLong marks a line that exceeded searchMaxLineBytes. It is reported
-// per line and skipped, never surfaced as a scan failure: one oversized tool
-// result must not hide every match after it.
-var errLineTooLong = errors.New("session search: line exceeds the size limit")
 
 // SearchOptions configures Search.
 type SearchOptions struct {
@@ -123,12 +116,12 @@ func Search(path string, opts SearchOptions) (SearchResult, error) {
 	defer func() { _ = f.Close() }()
 
 	needle := strings.ToLower(query)
-	reader := bufio.NewReaderSize(f, searchReadBufferBytes)
+	reader := bufio.NewReaderSize(f, sessionReadBufferBytes)
 	result := SearchResult{}
 	turn := 0
 
 	for {
-		line, readErr := readSessionLine(reader)
+		line, readErr := readBoundedLine(reader, searchMaxLineBytes)
 
 		// The marker check is a plain substring scan on the raw line, so
 		// metadata and $set lines cost almost nothing and only conversation
@@ -158,38 +151,6 @@ func Search(path string, opts SearchOptions) (SearchResult, error) {
 			return result, nil
 		default:
 			return result, fmt.Errorf("session search: read %s: %w", path, readErr)
-		}
-	}
-}
-
-// readSessionLine reads one newline-terminated line, bounded by
-// searchMaxLineBytes. bufio.Scanner is deliberately not used: its ErrTooLong
-// aborts the entire scan, so one oversized line would hide every later match.
-func readSessionLine(r *bufio.Reader) (string, error) {
-	var b strings.Builder
-	for {
-		chunk, err := r.ReadSlice('\n')
-		b.Write(chunk)
-		if errors.Is(err, bufio.ErrBufferFull) {
-			if b.Len() > searchMaxLineBytes {
-				discardLine(r)
-				return "", errLineTooLong
-			}
-			continue
-		}
-		if err != nil {
-			return strings.TrimSpace(b.String()), err
-		}
-		return strings.TrimSpace(b.String()), nil
-	}
-}
-
-// discardLine consumes bytes up to and including the next newline so the reader
-// resumes at a record boundary.
-func discardLine(r *bufio.Reader) {
-	for {
-		if _, err := r.ReadSlice('\n'); !errors.Is(err, bufio.ErrBufferFull) {
-			return
 		}
 	}
 }
