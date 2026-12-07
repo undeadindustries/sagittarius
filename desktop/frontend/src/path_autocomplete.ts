@@ -124,6 +124,8 @@ export interface PathAutocomplete {
   setSource(source: PathSource): void;
   /** Home directory from the most recent listing of the current source, if any. */
   home(): string;
+  /** Home directory only when it belongs to `sourceKey`, avoiding cross-host races. */
+  homeFor(sourceKey: string): string;
   close(): void;
 }
 
@@ -152,6 +154,7 @@ export function attachPathAutocomplete(
   let active = -1;
   let current: PathCompletionParts | null = null;
   let lastHome = "";
+  let lastHomeKey = "";
 
   const menuId = `sag-path-suggest-${++menuIdSeq}`;
   const wrap = document.createElement("div");
@@ -224,6 +227,7 @@ export function attachPathAutocomplete(
 
   const refresh = async (): Promise<void> => {
     const mine = ++seq;
+    const mineKey = source.key;
     const parts = splitPathForCompletion(input.value, source.windows);
     if (!parts) {
       close();
@@ -231,8 +235,11 @@ export function attachPathAutocomplete(
     }
     try {
       const res = await listing(parts.dir);
-      if (mine !== seq) return; // a newer keystroke superseded this listing
-      if (res.home) lastHome = res.home;
+      if (mine !== seq) return; // a newer keystroke or host switch superseded this listing
+      if (res.home) {
+        lastHome = res.home;
+        lastHomeKey = mineKey;
+      }
       current = parts;
       items = filterDirSuggestions(res.entries ?? [], parts.prefix);
       // Hide the menu when the only match is exactly what is already typed.
@@ -303,11 +310,16 @@ export function attachPathAutocomplete(
 
   // Warm the listing for whatever is prefilled so the first keystroke is instant.
   const warm = (): void => {
+    const mine = seq;
+    const mineKey = source.key;
     const parts = splitPathForCompletion(input.value, source.windows);
     if (parts) {
       listing(parts.dir).then(
         (res) => {
-          if (res.home) lastHome = res.home;
+          if (mine === seq && res.home) {
+            lastHome = res.home;
+            lastHomeKey = mineKey;
+          }
         },
         () => undefined,
       );
@@ -321,10 +333,12 @@ export function attachPathAutocomplete(
       source = next;
       seq++; // drop any listing still in flight for the old host
       lastHome = "";
+      lastHomeKey = "";
       close();
       warm();
     },
     home: () => lastHome,
+    homeFor: (sourceKey: string) => (lastHomeKey === sourceKey ? lastHome : ""),
     close,
   };
 }

@@ -14,8 +14,10 @@ import (
 // maxLocalDirEntries caps how many children ListLocalDirs returns. The
 // autocomplete dropdown shows a handful of matches; a cap keeps a huge
 // directory (node_modules, ~/Library caches) from shipping megabytes of JSON
-// across the Wails bridge on every keystroke.
-const maxLocalDirEntries = 2000
+// across the Wails bridge on every keystroke. Directories are collected and
+// sorted before applying the cap so a directory full of files never hides
+// subdirectories.
+const maxLocalDirEntries = protocol.MaxBrowseEntries
 
 // ListLocalDirs lists the immediate children of dirPath on this machine so the
 // desktop folder autocomplete has the same data shape as remote/browse.
@@ -41,19 +43,32 @@ func listLocalDirs(dirPath string) (*protocol.RemoteBrowseResult, error) {
 	if err != nil {
 		return nil, fmt.Errorf("list local directory %q: %w", target, err)
 	}
-	entries := make([]protocol.RemoteDirEntry, 0, min(len(dirents), maxLocalDirEntries))
+	var dirs, files []protocol.RemoteDirEntry
 	for _, de := range dirents {
-		if len(entries) >= maxLocalDirEntries {
-			break
-		}
 		full := filepath.Join(target, de.Name())
-		entries = append(entries, protocol.RemoteDirEntry{
+		entry := protocol.RemoteDirEntry{
 			Name:  de.Name(),
 			Path:  full,
 			IsDir: isDirEntry(de, full),
-		})
+		}
+		if entry.IsDir {
+			dirs = append(dirs, entry)
+		} else {
+			files = append(files, entry)
+		}
 	}
-	sortDirEntries(entries)
+	sortDirEntries(dirs)
+	sortDirEntries(files)
+	if len(dirs) > maxLocalDirEntries {
+		dirs = dirs[:maxLocalDirEntries]
+	}
+	rem := maxLocalDirEntries - len(dirs)
+	if len(files) > rem {
+		files = files[:rem]
+	}
+	entries := make([]protocol.RemoteDirEntry, 0, len(dirs)+len(files))
+	entries = append(entries, dirs...)
+	entries = append(entries, files...)
 	return &protocol.RemoteBrowseResult{Path: target, Home: home, Entries: entries}, nil
 }
 

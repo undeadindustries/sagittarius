@@ -484,19 +484,31 @@ func BrowseRemoteDir(ctx context.Context, opts ProbeOptions, targetPath string) 
 		cdExpr = "cd -- " + quoted
 	}
 
+	limitStr := strconv.Itoa(protocol.MaxBrowseEntries)
 	script := strings.Join([]string{
 		"set -eu",
 		cdExpr,
 		"cur=$(pwd -P)",
 		"printf 'H\\000%s\\000P\\000%s\\000' \"${HOME:-}\" \"$cur\"",
+		"c=0",
 		"for f in * .[!.]* ..?*; do",
 		"  [ -e \"$f\" ] || [ -L \"$f\" ] || continue",
 		"  if [ -d \"$f\" ]; then",
 		"    printf 'D\\000%s\\000' \"$f\"",
-		"  else",
-		"    printf 'F\\000%s\\000' \"$f\"",
+		"    c=$((c + 1))",
+		"    [ \"$c\" -ge " + limitStr + " ] && break",
 		"  fi",
 		"done",
+		"if [ \"$c\" -lt " + limitStr + " ]; then",
+		"  for f in * .[!.]* ..?*; do",
+		"    [ -e \"$f\" ] || [ -L \"$f\" ] || continue",
+		"    if [ ! -d \"$f\" ]; then",
+		"      printf 'F\\000%s\\000' \"$f\"",
+		"      c=$((c + 1))",
+		"      [ \"$c\" -ge " + limitStr + " ] && break",
+		"    fi",
+		"  done",
+		"fi",
 	}, "\n")
 	quotedScript, err := ShellQuote(script)
 	if err != nil {
@@ -525,9 +537,15 @@ func BrowseRemoteDir(ctx context.Context, opts ProbeOptions, targetPath string) 
 		return protocol.RemoteBrowseResult{}, fmt.Errorf("browse remote directory on %s: %s", opts.Profile.SSH, msg)
 	}
 
+	return parseRemoteBrowseTokens(stdout, protocol.MaxBrowseEntries), nil
+}
+
+// parseRemoteBrowseTokens decodes the NUL-delimited browse output, prioritizing
+// directories over files and capping the returned list at maxEntries.
+func parseRemoteBrowseTokens(stdout string, maxEntries int) protocol.RemoteBrowseResult {
 	tokens := strings.Split(stdout, "\x00")
 	out := protocol.RemoteBrowseResult{}
-	var entries []protocol.RemoteDirEntry
+	var dirs, files []protocol.RemoteDirEntry
 	for i := 0; i+1 < len(tokens); i += 2 {
 		tag := tokens[i]
 		val := tokens[i+1]
@@ -544,21 +562,43 @@ func BrowseRemoteDir(ctx context.Context, opts ProbeOptions, targetPath string) 
 			if base == "" {
 				base = "/"
 			}
-			entries = append(entries, protocol.RemoteDirEntry{
+			entry := protocol.RemoteDirEntry{
 				Name:  val,
 				Path:  path.Join(base, val),
 				IsDir: tag == "D",
-			})
+			}
+			if entry.IsDir {
+				dirs = append(dirs, entry)
+			} else {
+				files = append(files, entry)
+			}
 		}
 	}
-	sort.Slice(entries, func(i, j int) bool {
-		if entries[i].IsDir != entries[j].IsDir {
-			return entries[i].IsDir
+	sortByNameCI := func(s []protocol.RemoteDirEntry) {
+		sort.Slice(s, func(i, j int) bool {
+			li, lj := strings.ToLower(s[i].Name), strings.ToLower(s[j].Name)
+			if li != lj {
+				return li < lj
+			}
+			return s[i].Name < s[j].Name
+		})
+	}
+	sortByNameCI(dirs)
+	sortByNameCI(files)
+
+	if maxEntries > 0 {
+		if len(dirs) > maxEntries {
+			dirs = dirs[:maxEntries]
 		}
-		return strings.ToLower(entries[i].Name) < strings.ToLower(entries[j].Name)
-	})
-	out.Entries = entries
-	return out, nil
+		rem := maxEntries - len(dirs)
+		if len(files) > rem {
+			files = files[:rem]
+		}
+	}
+	out.Entries = make([]protocol.RemoteDirEntry, 0, len(dirs)+len(files))
+	out.Entries = append(out.Entries, dirs...)
+	out.Entries = append(out.Entries, files...)
+	return out
 }
 
 func normalizeGOOS(raw string) string {

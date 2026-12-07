@@ -216,6 +216,9 @@ func (s *Server) handleRemoteSave(_ context.Context, raw json.RawMessage) (any, 
 	var prevProf, savedProf config.RemoteHostProfile
 	_, _, err := s.storeReg.Global().Mutate(0, func(gs *config.Settings) error {
 		existing, _ := gs.RemoteHosts()
+		if _, exists := existing[id]; exists && in.CreateOnly {
+			return fmt.Errorf("a host named %q already exists; select it from the list or choose another Profile ID", id)
+		}
 		prevProf = existing[id]
 		prof := prevProf
 		prof.SSH = sshDest

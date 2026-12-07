@@ -90,6 +90,50 @@ func TestListLocalDirs(t *testing.T) {
 	}
 }
 
+func TestListLocalDirsPreservesSubdirsOverCap(t *testing.T) {
+	root := t.TempDir()
+	// Create more than maxLocalDirEntries files with names that sort before
+	// the subdirectories so a pre-filter cap would have dropped the folders.
+	for i := range maxLocalDirEntries + 100 {
+		name := filepath.Join(root, "a-file-"+padInt(i)+".txt")
+		if err := os.WriteFile(name, nil, 0o600); err != nil {
+			t.Fatalf("write file %d: %v", i, err)
+		}
+	}
+	wantDirs := []string{"zzz-one", "zzz-two", "mmm-three"}
+	for _, d := range wantDirs {
+		mustMkdir(t, filepath.Join(root, d))
+	}
+
+	res, err := listLocalDirs(root)
+	if err != nil {
+		t.Fatalf("listLocalDirs: %v", err)
+	}
+	if len(res.Entries) != maxLocalDirEntries {
+		t.Fatalf("len(Entries) = %d, want %d", len(res.Entries), maxLocalDirEntries)
+	}
+	found := map[string]bool{}
+	for _, e := range res.Entries {
+		if e.IsDir {
+			found[e.Name] = true
+		}
+	}
+	for _, d := range wantDirs {
+		if !found[d] {
+			t.Errorf("subdirectory %q was dropped by maxLocalDirEntries cap", d)
+		}
+	}
+}
+
+func padInt(n int) string {
+	b := []byte{'0', '0', '0', '0'}
+	for i := 3; i >= 0; i-- {
+		b[i] = byte('0' + n%10)
+		n /= 10
+	}
+	return string(b)
+}
+
 func mustMkdir(t *testing.T, p string) {
 	t.Helper()
 	if err := os.Mkdir(p, 0o750); err != nil {

@@ -2,7 +2,7 @@
 // UI copy. They live apart from the DOM code so node tests can cover every
 // branch of the install / update decision without a browser.
 
-import type { RemoteSkewData, RemoteTestResult } from "./types.ts";
+import type { RemoteHostItem, RemoteSkewData, RemoteTestResult } from "./types.ts";
 
 /**
  * JSON-RPC code the daemon returns when a remote host's Sagittarius binary
@@ -222,4 +222,17 @@ export function skewPrompt(data: RemoteSkewData, hostName: string): SkewPrompt {
     canAcceptSkew: !missing,
     installIsDestructive: newer,
   };
+}
+
+/**
+ * Finds an already-configured host matching an ~/.ssh/config alias by profile
+ * ID or SSH destination so add-host chips select it rather than colliding.
+ */
+export function findExistingHostForAlias(
+  alias: string,
+  hosts: readonly RemoteHostItem[],
+): RemoteHostItem | undefined {
+  const needle = alias.trim();
+  if (!needle) return undefined;
+  return hosts.find((h) => h.id === needle || h.ssh.trim() === needle);
 }

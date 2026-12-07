@@ -53,6 +53,8 @@ export interface ShortcutKey {
   ctrlKey: boolean;
   altKey: boolean;
   shiftKey: boolean;
+  /** True when AltGr (international third-level shift) is active. */
+  altGraph?: boolean;
 }
 
 /**
@@ -96,9 +98,14 @@ export function shortcutAction(
     if (key === "o" || ev.code === "KeyO") return "open-remote-project";
     if (key === "r" || ev.code === "KeyR") return "open-sessions";
   }
-  // Option rewrites `key` on macOS (Option+N types "˜"), so match the code.
-  if (primary && ev.altKey && !ev.shiftKey && ev.code === "KeyN") {
-    return "new-workspace";
+  // Option rewrites `key` on macOS (Option+N types "˜"), so match the code
+  // there. On Windows and Linux, AltGr arrives as Ctrl+Alt and types a
+  // printable character (for example "ñ" or "ń"); ignore it via AltGraph and
+  // by requiring the key to be "n" or a non-printable Dead/Unidentified value.
+  if (primary && ev.altKey && !ev.shiftKey && !ev.altGraph && ev.code === "KeyN") {
+    if (isMac || key === "n" || ev.key.length > 1) {
+      return "new-workspace";
+    }
   }
   const plainAlt = ev.altKey && !ev.metaKey && !ev.ctrlKey && !ev.shiftKey;
   if (plainAlt) {

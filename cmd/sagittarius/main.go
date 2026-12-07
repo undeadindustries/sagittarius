@@ -223,9 +223,18 @@ func run(args []string) int {
 	if resume == "" {
 		resume = strings.TrimSpace(*resumeShort)
 	}
-	if *tempFlag && resume != "" {
-		fmt.Fprintln(os.Stderr, "sagittarius: cannot use --temp together with --resume")
-		return 2
+	if *tempFlag {
+		switch {
+		case resume != "":
+			fmt.Fprintln(os.Stderr, "sagittarius: cannot use --temp together with --resume")
+			return 2
+		case strings.TrimSpace(*attachFlag) != "" || strings.TrimSpace(*tlsFlag) != "":
+			fmt.Fprintln(os.Stderr, "sagittarius: cannot use --temp together with --attach or --tls (start a temporary chat from the attached client)")
+			return 2
+		case *guiFlag || forceSubcmdGUI:
+			fmt.Fprintln(os.Stderr, "sagittarius: cannot use --temp together with --gui (use File -> New Temporary Chat in the app)")
+			return 2
+		}
 	}
 
 	// Resolve approval policy: --yolo/-y is shorthand for --approval-mode=yolo and

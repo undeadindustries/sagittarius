@@ -1,7 +1,7 @@
 import { btn, clearNode, el, formatError } from "./dom.ts";
 import { formatHostStateBadge } from "./format.ts";
 import { attachPathAutocomplete, REMOTE_DEBOUNCE_MS, type PathSource } from "./path_autocomplete.ts";
-import { describeTestResult, type StatusTone } from "./remote_status.ts";
+import { describeTestResult, findExistingHostForAlias, type StatusTone } from "./remote_status.ts";
 import { rpc } from "./rpc.ts";
 import type { RemoteBrowseResult, RemoteHostItem, RemoteTestResult } from "./types.ts";
 import type { WorkspaceController } from "./workspace.ts";
@@ -453,6 +453,7 @@ export async function renderRemoteHostsBody(
           provisioning: provSel.value,
           brainRemoteEnabled: brainRemoteCb.checked,
           grantBrainConsent: brainRemoteCb.checked && consentCb.checked,
+          createOnly: !editing,
         })
         .then(async (saved) => {
           editing = null;
@@ -561,6 +562,10 @@ export function remotePathSource(hostId: string): PathSource {
 export interface InlineAddHostOptions {
   /** ~/.ssh/config aliases offered as one-click chips and datalist entries. */
   aliases: readonly string[];
+  /** Already-configured hosts so alias chips select them instead of overwriting. */
+  existingHosts?: readonly RemoteHostItem[];
+  /** Called when the user clicks a chip for an already-configured host. */
+  onSelectExisting?: (hostId: string) => void | Promise<void>;
   /** Runs after the daemon saved the profile; receives the stored host. */
   onSaved: (host: RemoteHostItem) => void | Promise<void>;
   /** Shows a Cancel button when set. */
@@ -592,20 +597,43 @@ export function renderInlineAddHostForm(opts: InlineAddHostOptions): HTMLElement
   const portInp = field("inline-host-port", "22", "number");
   const labelInp = field("inline-host-label", "optional display name", "text", false);
   const rootInp = field("inline-host-root", "/home/you/projects (optional)");
+  const provSel = el(
+    "select",
+    {
+      id: "inline-host-prov",
+      className: "form-select form-select-sm bg-black text-light border-secondary",
+    },
+    [
+      el("option", { text: "Ask before installing or updating", attrs: { value: "ask", selected: "selected" } }),
+      el("option", { text: "Install and update automatically", attrs: { value: "auto" } }),
+      el("option", { text: "Never touch remote binary", attrs: { value: "never" } }),
+    ],
+  );
   const errBox = el("div");
 
+  const existingHosts = opts.existingHosts ?? [];
   const chips = el("div", { className: "d-flex flex-wrap gap-1 mb-2" });
   if (opts.aliases.length > 0) {
     chips.appendChild(
       el("span", { className: "small text-secondary me-1 align-self-center", text: "~/.ssh/config:" }),
     );
     for (const alias of opts.aliases.slice(0, 8)) {
-      chips.appendChild(
-        btn(alias, "btn btn-sm btn-outline-secondary py-0 font-monospace", () => {
-          sshInp.value = alias;
-          if (!idInp.value.trim()) idInp.value = alias;
-        }),
-      );
+      const existing = findExistingHostForAlias(alias, existingHosts);
+      if (existing && opts.onSelectExisting) {
+        const chip = btn(
+          `${alias} ✓`,
+          "btn btn-sm btn-outline-info py-0 font-monospace",
+          () => void opts.onSelectExisting?.(existing.id),
+        );
+        chip.title = `Already added as "${existing.id}" — click to select`;
+        chips.appendChild(chip);
+      } else {
+        chips.appendChild(
+          btn(alias, "btn btn-sm btn-outline-secondary py-0 font-monospace", () => {
+            sshInp.value = alias;
+          }),
+        );
+      }
     }
   }
 
@@ -637,7 +665,8 @@ export function renderInlineAddHostForm(opts: InlineAddHostOptions): HTMLElement
         ...(port !== undefined ? { port } : {}),
         label: labelInp.value.trim(),
         defaultRoot: rootInp.value.trim(),
-        provisioning: "ask",
+        provisioning: provSel.value,
+        createOnly: true,
       });
       await opts.onSaved(saved);
     } catch (e) {
@@ -667,6 +696,18 @@ export function renderInlineAddHostForm(opts: InlineAddHostOptions): HTMLElement
     el("div", { className: "row g-2 mb-2" }, [
       col("col-12 col-md-5", "Display Label", "inline-host-label", labelInp),
       col("col-12 col-md-7", "Default Remote Path", "inline-host-root", rootInp),
+    ]),
+    el("div", { className: "mb-2" }, [
+      el("label", {
+        className: "form-label small mb-1",
+        text: "Binary Provisioning",
+        attrs: { for: "inline-host-prov" },
+      }),
+      provSel,
+      el("div", {
+        className: "form-text text-secondary small",
+        text: "Controls whether Sagittarius can install or update its helper binary on this host.",
+      }),
     ]),
     el("div", { className: "d-flex gap-2" }, [
       saveBtn,
@@ -806,6 +847,7 @@ export async function renderRemoteBrowseBody(
   ws: WorkspaceController,
   initialHostId: string,
   onOpened: () => void,
+  temporary = false,
 ): Promise<void> {
   clearNode(bodyEl);
   let hosts: RemoteHostItem[] = [];
@@ -825,7 +867,7 @@ export async function renderRemoteBrowseBody(
   // After an inline add, rebuild the dialog with the new host selected.
   const reopenWith = async (saved: RemoteHostItem): Promise<void> => {
     await ws.refreshLists();
-    await renderRemoteBrowseBody(bodyEl, ws, saved.id, onOpened);
+    await renderRemoteBrowseBody(bodyEl, ws, saved.id, onOpened, temporary);
   };
 
   if (hosts.length === 0) {
@@ -834,7 +876,7 @@ export async function renderRemoteBrowseBody(
         className: "small text-secondary mb-2",
         text: "No SSH hosts yet. Add one to browse its folders.",
       }),
-      renderInlineAddHostForm({ aliases, onSaved: reopenWith }),
+      renderInlineAddHostForm({ aliases, existingHosts: hosts, onSaved: reopenWith }),
     );
     return;
   }
@@ -904,12 +946,24 @@ export async function renderRemoteBrowseBody(
     }
   };
 
+  const selectBrowseHost = (hostId: string): void => {
+    clearNode(addHostSlot);
+    activeHostId = hostId;
+    hostSel.value = hostId;
+    pathAc.setSource(remotePathSource(activeHostId));
+    const picked = hosts.find((h) => h.id === activeHostId);
+    currentPath = picked?.defaultRoot ?? "";
+    void loadDir(currentPath);
+  };
+
   hostSel.addEventListener("change", () => {
     if (hostSel.value === ADD_SSH_HOST_VALUE) {
       clearNode(addHostSlot);
       addHostSlot.appendChild(
         renderInlineAddHostForm({
           aliases,
+          existingHosts: hosts,
+          onSelectExisting: selectBrowseHost,
           onSaved: reopenWith,
           onCancel: () => {
             clearNode(addHostSlot);
@@ -919,12 +973,7 @@ export async function renderRemoteBrowseBody(
       );
       return;
     }
-    clearNode(addHostSlot);
-    activeHostId = hostSel.value;
-    pathAc.setSource(remotePathSource(activeHostId));
-    const picked = hosts.find((h) => h.id === activeHostId);
-    currentPath = picked?.defaultRoot ?? "";
-    void loadDir(currentPath);
+    selectBrowseHost(hostSel.value);
   });
 
   // Registered after the autocomplete, so an Enter that accepted a
@@ -944,7 +993,7 @@ export async function renderRemoteBrowseBody(
       return;
     }
     onOpened();
-    await ws.openAndSelectProject(target, activeHostId);
+    await ws.openAndSelectProject(target, activeHostId, temporary ? { temporary: true } : undefined);
   };
 
   bodyEl.append(

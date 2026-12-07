@@ -680,3 +680,23 @@ func TestBuildRunnerCLIQualifiedModelSkipsOnboardingWhenBaseLacksKey(t *testing.
 		t.Fatalf("StartupRuntimeProviderID = %q, want anthropic", got)
 	}
 }
+
+func TestTempFlagConflicts(t *testing.T) {
+	tests := []struct {
+		name string
+		args []string
+	}{
+		{name: "temp with resume", args: []string{"--temp", "--resume", "latest"}},
+		{name: "temp with attach", args: []string{"--temp", "--attach", "latest"}},
+		{name: "temp with tls", args: []string{"--temp", "--tls", "127.0.0.1:4433", "--identity", "dev"}},
+		{name: "temp with gui flag", args: []string{"--temp", "--gui"}},
+		{name: "temp with gui subcommand", args: []string{"gui", "--temp"}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if code := run(tc.args); code != 2 {
+				t.Fatalf("run(%v) = %d, want exit code 2", tc.args, code)
+			}
+		})
+	}
+}

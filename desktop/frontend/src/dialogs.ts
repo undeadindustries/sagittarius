@@ -204,6 +204,7 @@ export class DialogController {
           ws,
           ws.getPendingBrowseHostId(),
           () => this.close(),
+          ws.consumePendingBrowseTemporary(),
         );
         break;
     }
@@ -1809,6 +1810,12 @@ export class DialogController {
       addHostSlot.appendChild(
         renderInlineAddHostForm({
           aliases: ws.getSSHAliases(),
+          existingHosts: hosts,
+          onSelectExisting: (id) => {
+            clearNode(addHostSlot);
+            selectHost(id);
+            pathInp.focus();
+          },
           onSaved: async (saved) => {
             await ws.refreshLists();
             hosts = ws.getRemoteHosts();
@@ -1882,9 +1889,10 @@ export class DialogController {
     // project/create needs an absolute path; the daemon does not expand "~".
     const resolvePath = async (raw: string, hostId: string): Promise<string> => {
       const sep = sepFor(hostId);
-      let home = pathAc.home();
+      const src = sourceFor(hostId);
+      let home = pathAc.homeFor(src.key);
       if (raw.startsWith("~") && !home) {
-        home = (await sourceFor(hostId).listDirs("~")).home ?? "";
+        home = (await src.listDirs("~")).home ?? "";
       }
       let out = expandLeadingTilde(raw, home, sep);
       while (out.length > 1 && (out.endsWith("/") || (sep === "\\" && out.endsWith("\\")))) {

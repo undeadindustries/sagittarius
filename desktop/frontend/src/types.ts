@@ -549,6 +549,7 @@ export interface RemoteSaveParams {
   provisioning?: string;
   brainRemoteEnabled?: boolean;
   grantBrainConsent?: boolean;
+  createOnly?: boolean;
 }
 
 export interface RemoteTestResult {

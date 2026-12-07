@@ -223,3 +223,16 @@ test("skewPrompt offers Install for a missing binary and appends guidance when n
   assert.match(blocked.body, /Sagittarius needs to be installed on remote devbox\./);
   assert.match(blocked.body, /make desktop-app/);
 });
+
+test("findExistingHostForAlias matches configured hosts by id or ssh destination", async () => {
+  const { findExistingHostForAlias } = await import("../src/remote_status.ts");
+  const hosts = [
+    { id: "spark1", ssh: "rob@spark1.local" },
+    { id: "gpu-box", ssh: "5090s" },
+  ];
+  assert.equal(findExistingHostForAlias("spark1", hosts)?.id, "spark1");
+  assert.equal(findExistingHostForAlias("5090s", hosts)?.id, "gpu-box");
+  assert.equal(findExistingHostForAlias("rob@spark1.local", hosts)?.id, "spark1");
+  assert.equal(findExistingHostForAlias("brand-new", hosts), undefined);
+  assert.equal(findExistingHostForAlias("   ", hosts), undefined);
+});

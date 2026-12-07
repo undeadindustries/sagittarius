@@ -2884,6 +2884,9 @@
         "brainRemoteEnabled": {
           "type": "boolean"
         },
+        "createOnly": {
+          "type": "boolean"
+        },
         "defaultRoot": {
           "type": "string"
         },

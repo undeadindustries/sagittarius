@@ -299,6 +299,10 @@ type RemoteSaveParams struct {
 	Provisioning       string `json:"provisioning,omitempty"`
 	BrainRemoteEnabled *bool  `json:"brainRemoteEnabled,omitempty"`
 	GrantBrainConsent  bool   `json:"grantBrainConsent,omitempty"`
+	// CreateOnly makes remote/save reject the request when the target profile ID
+	// (explicit or derived from SSH) already exists, so "Add Host" forms cannot
+	// silently overwrite an existing host configuration.
+	CreateOnly bool `json:"createOnly,omitempty"`
 }
 
 // RemoteIDParams identifies a remote host profile by ID.
@@ -381,6 +385,11 @@ type RemoteDirEntry struct {
 	Path  string `json:"path"`
 	IsDir bool   `json:"isDir"`
 }
+
+// MaxBrowseEntries caps how many directory children local and remote folder
+// browsers return per listing, prioritizing subdirectories over regular files
+// so large directories never hide folders or ship megabytes across the wire.
+const MaxBrowseEntries = 2000
 
 // RemoteBrowseResult returns the resolved directory path and child entries.
 type RemoteBrowseResult struct {

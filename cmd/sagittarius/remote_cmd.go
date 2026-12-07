@@ -182,9 +182,12 @@ func runRemoteAdd(args []string) int {
 		fmt.Fprintln(os.Stderr, "sagittarius remote add:", err)
 		return 1
 	}
+	existed := false
 	_, _, err = gs.Mutate(0, func(s *config.Settings) error {
 		existing, _ := s.RemoteHosts()
-		prof := existing[id]
+		prev, ok := existing[id]
+		existed = ok
+		prof := prev
 		prof.SSH = sshDest
 		prof.Port = *port
 		prof.Label = strings.TrimSpace(*label)
@@ -206,7 +209,11 @@ func runRemoteAdd(args []string) int {
 		fmt.Fprintln(os.Stderr, "sagittarius remote add:", err)
 		return 1
 	}
-	fmt.Printf("Saved remote host %q (%s).\n", id, sshDest)
+	if existed {
+		fmt.Printf("Updated remote host %q (%s).\n", id, sshDest)
+	} else {
+		fmt.Printf("Saved remote host %q (%s).\n", id, sshDest)
+	}
 	return 0
 }
 

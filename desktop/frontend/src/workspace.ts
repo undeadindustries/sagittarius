@@ -190,6 +190,7 @@ export class WorkspaceController {
   private activeHostId = "";
   private selectedHostFilter = "";
   private pendingBrowseHostId = "";
+  private pendingBrowseTemporary = false;
   /** Monotonic counter so only the newest attachAndActivate commits focus. */
   private attachGeneration = 0;
   private operations: OperationDescriptor[] = [];
@@ -318,9 +319,16 @@ export class WorkspaceController {
     this.callbacks.openDialog("remote-hosts");
   }
 
-  public openRemoteBrowseDialog(hostId = ""): void {
+  public openRemoteBrowseDialog(hostId = "", opts?: { temporary?: boolean }): void {
     this.pendingBrowseHostId = hostId;
+    this.pendingBrowseTemporary = Boolean(opts?.temporary);
     this.callbacks.openDialog("remote-browse");
+  }
+
+  public consumePendingBrowseTemporary(): boolean {
+    const tmp = this.pendingBrowseTemporary;
+    this.pendingBrowseTemporary = false;
+    return tmp;
   }
 
   public getOperations(): OperationDescriptor[] {
@@ -431,14 +439,22 @@ export class WorkspaceController {
     await this.resyncSession(this.activeSessionId);
   }
 
-  public async openAndSelectProject(root: string, hostId = ""): Promise<void> {
+  public async openAndSelectProject(
+    root: string,
+    hostId = "",
+    opts?: { temporary?: boolean },
+  ): Promise<void> {
     try {
       const proj = await this.withRemoteBinaryCheck(() => rpc.projectOpen(root, hostId));
       const effHost = proj.hostId ?? hostId;
       this.activeRoot = proj.root;
       this.activeHostId = effHost;
       await this.refreshLists();
-      await this.createOrResumeInRoot(proj.root, false, effHost);
+      if (opts?.temporary) {
+        await this.createNewSession(proj.root, effHost, true);
+      } else {
+        await this.createOrResumeInRoot(proj.root, false, effHost);
+      }
     } catch (err) {
       if (err instanceof RemoteSkewCancelled) return;
       this.showToast(`Open project failed: ${formatError(err)}`, true);
@@ -453,7 +469,7 @@ export class WorkspaceController {
     const targetRoot = root || this.getActiveRoot();
     const targetHostId = hostId !== undefined ? hostId : root ? "" : this.getActiveHostId();
     if (!targetRoot) {
-      await this.pickAndOpenProject();
+      await this.pickAndOpenProject(temporary ? { temporary: true } : undefined);
       return;
     }
     const done = this.beginLoading(
@@ -789,9 +805,9 @@ export class WorkspaceController {
     void this.refreshLists();
   }
 
-  public async pickAndOpenProject(): Promise<void> {
+  public async pickAndOpenProject(opts?: { temporary?: boolean }): Promise<void> {
     if (this.selectedHostFilter && this.selectedHostFilter !== "local") {
-      this.openRemoteBrowseDialog(this.selectedHostFilter);
+      this.openRemoteBrowseDialog(this.selectedHostFilter, opts);
       return;
     }
     let folder: string;
@@ -803,7 +819,7 @@ export class WorkspaceController {
       return;
     }
     if (!folder) return; // the user cancelled the chooser
-    await this.openAndSelectProject(folder);
+    await this.openAndSelectProject(folder, "", opts);
   }
 
   public async toggleYolo(): Promise<void> {
@@ -1631,7 +1647,19 @@ export class WorkspaceController {
         t instanceof HTMLTextAreaElement ||
         t instanceof HTMLInputElement ||
         (t instanceof HTMLElement && t.isContentEditable);
-      const action = shortcutAction(ev, this.isMac, inTextField);
+      const action = shortcutAction(
+        {
+          key: ev.key,
+          code: ev.code,
+          metaKey: ev.metaKey,
+          ctrlKey: ev.ctrlKey,
+          altKey: ev.altKey,
+          shiftKey: ev.shiftKey,
+          altGraph: ev.getModifierState("AltGraph"),
+        },
+        this.isMac,
+        inTextField,
+      );
       if (action) {
         ev.preventDefault();
         void this.handleMenuAction(action);

@@ -58,3 +58,88 @@ test("expandLeadingTilde makes home-relative paths absolute", () => {
   assert.equal(expandLeadingTilde("~/x", ""), "~/x");
   assert.equal(expandLeadingTilde("~\\x", "C:\\Users\\rob", "\\"), "C:\\Users\\rob\\x");
 });
+
+test("attachPathAutocomplete drops stale warm() home after setSource and scopes homeFor", async () => {
+  const { attachPathAutocomplete } = await import("../src/path_autocomplete.ts");
+
+  const makeEl = (tag) => ({
+    tagName: tag.toUpperCase(),
+    className: "",
+    id: "",
+    hidden: false,
+    value: "",
+    parentNode: null,
+    firstChild: null,
+    children: [],
+    attrs: new Map(),
+    listeners: new Map(),
+    setAttribute(k, v) {
+      this.attrs.set(k, v);
+    },
+    removeAttribute(k) {
+      this.attrs.delete(k);
+    },
+    appendChild(child) {
+      this.children.push(child);
+      child.parentNode = this;
+      this.firstChild = this.children[0] ?? null;
+      return child;
+    },
+    removeChild(child) {
+      this.children = this.children.filter((c) => c !== child);
+      this.firstChild = this.children[0] ?? null;
+      return child;
+    },
+    addEventListener(type, fn) {
+      this.listeners.set(type, fn);
+    },
+  });
+
+  const prevDoc = globalThis.document;
+  globalThis.document = { createElement: makeEl, activeElement: null };
+  try {
+    let resolveHostA;
+    const hostAPromise = new Promise((r) => {
+      resolveHostA = r;
+    });
+    const hostA = {
+      key: "host-a",
+      listDirs: () => hostAPromise,
+      separator: "/",
+      windows: false,
+      debounceMs: 10,
+    };
+    const hostB = {
+      key: "host-b",
+      listDirs: () => Promise.resolve({ path: "/home/b", home: "/home/b", entries: [] }),
+      separator: "/",
+      windows: false,
+      debounceMs: 10,
+    };
+
+    const inp = makeEl("input");
+    inp.value = "/home/a/";
+    const ac = attachPathAutocomplete(inp, hostA);
+
+    // Switch to host B before host A's warm() listing settles.
+    inp.value = "";
+    ac.setSource(hostB);
+    resolveHostA({ path: "/home/a", home: "/home/a", entries: [] });
+    await hostAPromise;
+    await new Promise((r) => setTimeout(r, 0));
+
+    assert.equal(ac.home(), "", "stale warm() result from host A must be discarded");
+    assert.equal(ac.homeFor("host-a"), "");
+    assert.equal(ac.homeFor("host-b"), "");
+
+    // Now warm host B and confirm homeFor scopes to host-b only.
+    inp.value = "/home/b/";
+    ac.setSource(hostB);
+    await new Promise((r) => setTimeout(r, 0));
+    assert.equal(ac.home(), "/home/b");
+    assert.equal(ac.homeFor("host-b"), "/home/b");
+    assert.equal(ac.homeFor("host-a"), "");
+  } finally {
+    globalThis.document = prevDoc;
+  }
+});
