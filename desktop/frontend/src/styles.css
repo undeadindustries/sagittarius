@@ -2286,9 +2286,9 @@ dialog.sag-dialog.sag-trash-dialog {
 
 .sag-upload-progress-toast {
   position: fixed;
-  right: 1rem;
+  right: 3.5rem;
   bottom: 4.25rem;
-  z-index: 1090;
+  z-index: calc(var(--z-dialog) - 6);
   max-width: 24rem;
 }
 

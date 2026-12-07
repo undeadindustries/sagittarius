@@ -212,6 +212,17 @@ The judge is a read-only sub-runner (ask-mode tools, 6 tool-round cap) with its 
 |-----|------|---------|---------|
 | `modelSwitchConfirmTokens` | int (tokens) | `100000` | Live-context threshold above which interactive TUI switches (`Ctrl+/`, `/model` picker) confirm before resetting the prompt cache. `0` disables the prompt. |
 
+### Files Explorer (`sagittarius.files.*`)
+
+Controls the Desktop app's Files explorer, Quick Open filter, undo history depth, and project trash budgets (see [desktop.md](../desktop.md)). Can be set globally or per project.
+
+| Key | Type | Default | Purpose |
+|-----|------|---------|---------|
+| `exclude` | string[] | `[".git", ".DS_Store", "Thumbs.db"]` | Glob patterns hidden from the file tree and Quick Open (`name`, `*.ext`, or `dir/**`). `.sagittarius/trash` and `.sagittarius/snapshots` are always hidden. |
+| `undoSteps` | int | `50` | Maximum workspace file-operation undo steps kept in memory per workspace (`1` to `500`). |
+| `trashRetentionDays` | int (days) | `7` | Days deleted items remain in `<workspace>/.sagittarius/trash` before background sweeps hand local items to the OS trash or purge remote items (`1` to `365`). |
+| `trashMaxMB` | int (MiB) | `2048` | Per-workspace project trash size cap in MiB (`64` to `65536`); oldest entries sweep first when exceeded. |
+
 ### Google Chat Bridge (`sagittarius.chat.googleChat.*`)
 
 | Key | Type | Default | Purpose |
