@@ -244,12 +244,18 @@ type parsedVersion struct {
 }
 
 // parseVersion parses vX.Y.Z, git-describe vX.Y.Z-N-gHASH[-dirty], or
-// vX.Y.Z-prerelease tokens for skew-direction comparison.
+// vX.Y.Z-prerelease[-dirty] tokens for skew-direction comparison. A trailing
+// "-dirty" suffix denotes uncommitted working-tree changes rather than a
+// semver prerelease, so it is stripped before splitting the suffix; comparing
+// two builds with the same base and commit distance (e.g. v0.29.7-dirty vs
+// v0.29.7) then returns (0, false) -> mismatch instead of misclassifying
+// "-dirty" as older.
 func parseVersion(raw string) (parsedVersion, bool) {
 	tok := strings.TrimPrefix(extractVersionToken(raw), "v")
 	if tok == "" || tok == devVersion {
 		return parsedVersion{}, false
 	}
+	tok = strings.TrimSuffix(tok, "-dirty")
 	core := tok
 	rest := ""
 	if idx := strings.IndexByte(tok, '-'); idx >= 0 {
@@ -278,13 +284,11 @@ func parseVersion(raw string) (parsedVersion, bool) {
 	return pv, true
 }
 
-// parseGitDescribeDistance parses "<N>-g<hex>[-dirty]" and returns N.
+// parseGitDescribeDistance parses "<N>-g<hex>" (with "-dirty" already stripped)
+// and returns N.
 func parseGitDescribeDistance(rest string) (int, bool) {
 	fields := strings.Split(rest, "-")
-	if len(fields) < 2 || len(fields) > 3 {
-		return 0, false
-	}
-	if len(fields) == 3 && fields[2] != "dirty" {
+	if len(fields) != 2 {
 		return 0, false
 	}
 	n, err := strconv.Atoi(fields[0])

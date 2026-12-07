@@ -110,3 +110,76 @@ func TestSandboxAllowsReadOnlyTopLevelSagittariusMarkdownOnly(t *testing.T) {
 		}
 	}
 }
+
+func TestAbsForResolvedMapsSagHomeRoot(t *testing.T) {
+	home := t.TempDir()
+	ws := filepath.Join(home, "proj")
+	sagDir := filepath.Join(home, ".sagittarius")
+	for _, dir := range []string{ws, sagDir} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatalf("mkdir %s: %v", dir, err)
+		}
+	}
+	agentsPath := filepath.Join(sagDir, "AGENTS.md")
+	if err := os.WriteFile(agentsPath, []byte("# rules\n"), 0o600); err != nil {
+		t.Fatalf("write AGENTS.md: %v", err)
+	}
+
+	sbx, err := openSandbox(ws, home, true, nil)
+	if err != nil {
+		t.Fatalf("openSandbox: %v", err)
+	}
+	defer func() { _ = sbx.Close() }()
+
+	r, rel, err := sbx.resolveMount(agentsPath, false)
+	if err != nil || r == nil {
+		t.Fatalf("resolveMount(AGENTS.md) = (%v, %q, %v), want sagHomeRoot", r, rel, err)
+	}
+	got, err := sbx.absForResolved(r, rel)
+	if err != nil {
+		t.Fatalf("absForResolved: %v", err)
+	}
+	want, _ := filepath.EvalSymlinks(agentsPath)
+	if want == "" {
+		want = agentsPath
+	}
+	if got != want {
+		t.Fatalf("absForResolved(sagHomeRoot, %q) = %q, want %q", rel, got, want)
+	}
+}
+
+func TestUnconfinedAllowsSymlinkedSagittariusMarkdown(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlinks require elevated privileges on Windows")
+	}
+	home := t.TempDir()
+	ws := filepath.Join(home, "proj")
+	sagDir := filepath.Join(home, ".sagittarius")
+	for _, dir := range []string{ws, sagDir} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatalf("mkdir %s: %v", dir, err)
+		}
+	}
+	target := filepath.Join(home, "shared-agents.md")
+	if err := os.WriteFile(target, []byte("# shared\n"), 0o600); err != nil {
+		t.Fatalf("write target: %v", err)
+	}
+	linkPath := filepath.Join(sagDir, "AGENTS.md")
+	if err := os.Symlink(target, linkPath); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
+
+	sbx, err := openSandbox(ws, home, false, nil)
+	if err != nil {
+		t.Fatalf("openSandbox(enforce=false): %v", err)
+	}
+	defer func() { _ = sbx.Close() }()
+
+	r, rel, err := sbx.resolveMount(linkPath, false)
+	if err != nil {
+		t.Fatalf("resolveMount(symlink AGENTS.md, enforce=false) err = %v, want nil", err)
+	}
+	if r != nil || rel != linkPath {
+		t.Fatalf("resolveMount = (%v, %q), want (nil, %q)", r, rel, linkPath)
+	}
+}

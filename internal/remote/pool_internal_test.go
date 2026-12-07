@@ -109,6 +109,61 @@ func TestPoolCloseWakesSleepingReconnectLoopPromptly(t *testing.T) {
 	}
 }
 
+func TestReleaseEntryClosesClosedChAndWakesReconnectLoop(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell fake-ssh helper uses POSIX sh")
+	}
+	tmp := t.TempDir()
+	fakeSSH := filepath.Join(tmp, "fail-ssh")
+	if err := os.WriteFile(fakeSSH, []byte("#!/bin/sh\nexit 255\n"), 0o755); err != nil {
+		t.Fatalf("write fail-ssh: %v", err)
+	}
+
+	p := NewPool(PoolOptions{
+		BatchMode:             true,
+		SSHBinary:             fakeSSH,
+		InitialReconnectDelay: 30 * time.Second,
+		MaxReconnectDelay:     30 * time.Second,
+		MaxReconnectAttempts:  5,
+	})
+	defer func() { _ = p.Close() }()
+
+	f := false
+	e := &poolEntry{
+		pool:     p,
+		key:      poolKey("spark1", "/home/rob/src"),
+		hostID:   "spark1",
+		root:     "/home/rob/src",
+		profile:  config.RemoteHostProfile{SSH: "rob@spark1", ControlMaster: &f},
+		state:    StateReconnecting,
+		closedCh: make(chan struct{}),
+		refs:     1,
+	}
+	e.cond = sync.NewCond(&e.mu)
+	p.entries[e.key] = e
+
+	loopDone := make(chan struct{})
+	go func() {
+		defer close(loopDone)
+		e.reconnectLoop()
+	}()
+
+	time.Sleep(80 * time.Millisecond)
+
+	p.releaseEntry(e)
+
+	select {
+	case <-e.closedCh:
+	case <-time.After(time.Second):
+		t.Fatal("closedCh was not closed by releaseEntry")
+	}
+	select {
+	case <-loopDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("reconnectLoop did not exit promptly after releaseEntry")
+	}
+}
+
 func TestTryReconnectHostRecoversFromStateDown(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("shell fake-ssh helper uses POSIX sh")

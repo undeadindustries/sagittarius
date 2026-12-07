@@ -114,6 +114,7 @@ type poolEntry struct {
 	reconnecting  bool
 	closed        bool
 	closedCh      chan struct{}
+	closeChOnce   sync.Once
 }
 
 // NewPool constructs an empty remote ToolHost connection pool.
@@ -284,13 +285,19 @@ func (e *poolEntry) notifyState() {
 	e.pool.opts.OnStateChange(ev)
 }
 
+func (e *poolEntry) signalClosed() {
+	if e.closedCh == nil {
+		return
+	}
+	e.closeChOnce.Do(func() {
+		close(e.closedCh)
+	})
+}
+
 func (e *poolEntry) shutdown() {
 	e.mu.Lock()
-	alreadyClosed := e.closed
 	e.closed = true
-	if !alreadyClosed && e.closedCh != nil {
-		close(e.closedCh)
-	}
+	e.signalClosed()
 	rh := e.host
 	st := e.stream
 	e.host = nil

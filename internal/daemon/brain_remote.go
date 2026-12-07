@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"sort"
 	"strings"
 	"sync"
@@ -71,6 +72,10 @@ func (p *brainRemotePeer) Close() error {
 	return firstErr
 }
 
+// brainRemoteOrphanCloseTimeout bounds the remote session/close RPC fired when
+// a proxied temporary session's orphan grace expires with no local subscribers.
+const brainRemoteOrphanCloseTimeout = 10 * time.Second
+
 type proxiedRemoteSession struct {
 	id             string
 	ws             storage.Workspace
@@ -78,6 +83,7 @@ type proxiedRemoteSession struct {
 	ring           *eventRing
 	subQueueCap    int
 	coalesceWindow time.Duration
+	orphanGrace    time.Duration
 	unsub          func()
 	onSessionDead  func(string)
 
@@ -90,6 +96,7 @@ type proxiedRemoteSession struct {
 	subs         map[uint64]*subscriber
 	connSubs     map[*jsonrpc.Conn]uint64
 	lastActive   atomic.Int64
+	orphanTimer  *time.Timer
 	closed       bool
 }
 
@@ -98,9 +105,12 @@ func newProxiedRemoteSession(
 	handle protocol.SessionHandle,
 	ws storage.Workspace,
 	ringMaxEvents, ringMaxBytes, subQueueCap int,
-	coalesceWindow time.Duration,
+	coalesceWindow, orphanGrace time.Duration,
 	onDead func(string),
 ) *proxiedRemoteSession {
+	if orphanGrace <= 0 {
+		orphanGrace = defaultTemporaryOrphanGrace
+	}
 	stampBrainRemoteHandle(&handle, ws.HostID, string(remote.StateReady))
 	ps := &proxiedRemoteSession{
 		id:             handle.SessionID,
@@ -109,6 +119,7 @@ func newProxiedRemoteSession(
 		ring:           newEventRing(ringMaxEvents, ringMaxBytes),
 		subQueueCap:    subQueueCap,
 		coalesceWindow: coalesceWindow,
+		orphanGrace:    orphanGrace,
 		onSessionDead:  onDead,
 		handle:         handle,
 		hostStateVal:   string(remote.StateReady),
@@ -188,6 +199,11 @@ func (ps *proxiedRemoteSession) updateHandle(h protocol.SessionHandle) {
 	state := ps.hostStateVal
 	stampBrainRemoteHandle(&h, ps.ws.HostID, state)
 	ps.handle = h
+	if !h.Status.Temporary {
+		ps.cancelOrphanTimerLocked()
+	} else {
+		ps.maybeArmOrphanTimerLocked()
+	}
 	ps.mu.Unlock()
 	ps.lastActive.Store(time.Now().UnixNano())
 }
@@ -220,6 +236,11 @@ func (ps *proxiedRemoteSession) onRemoteEvent(ev protocol.Event) {
 		}
 		if cp.Provider != "" {
 			ps.handle.Provider = cp.Provider
+		}
+		if !cp.Temporary {
+			ps.cancelOrphanTimerLocked()
+		} else {
+			ps.maybeArmOrphanTimerLocked()
 		}
 	}
 	if ev.TurnID != "" && ev.Type != protocol.EventTurnDone {
@@ -296,6 +317,7 @@ func (ps *proxiedRemoteSession) Attach(conn *jsonrpc.Conn, afterSeq uint64) prot
 			if ps.connSubs[cur.conn] == stalledID {
 				delete(ps.connSubs, cur.conn)
 			}
+			ps.maybeArmOrphanTimerLocked()
 		}
 		ps.mu.Unlock()
 	})
@@ -303,6 +325,7 @@ func (ps *proxiedRemoteSession) Attach(conn *jsonrpc.Conn, afterSeq uint64) prot
 		sub.SeedReplay(replayed)
 		ps.subs[subID] = sub
 		ps.connSubs[conn] = subID
+		ps.cancelOrphanTimerLocked()
 	} else {
 		sub.Close()
 	}
@@ -324,11 +347,61 @@ func (ps *proxiedRemoteSession) Detach(conn *jsonrpc.Conn) {
 		sub = ps.subs[id]
 		delete(ps.subs, id)
 		delete(ps.connSubs, conn)
+		ps.maybeArmOrphanTimerLocked()
 	}
 	ps.mu.Unlock()
 	if sub != nil {
 		sub.Close()
 	}
+}
+
+func (ps *proxiedRemoteSession) cancelOrphanTimerLocked() {
+	if ps.orphanTimer != nil {
+		ps.orphanTimer.Stop()
+		ps.orphanTimer = nil
+	}
+}
+
+// maybeArmOrphanTimerLocked starts an orphan-reap countdown when a temporary
+// brain-remote session has no attached local subscribers, mirroring
+// managedSession.maybeArmOrphanTimerLocked. Because this proxy stays attached
+// to the remote daemon, the remote orphan timer cannot fire on a local UI
+// crash; closing the remote session from here cleans it up deterministically.
+func (ps *proxiedRemoteSession) maybeArmOrphanTimerLocked() {
+	if ps.closed || len(ps.subs) > 0 || !ps.handle.Status.Temporary {
+		return
+	}
+	if ps.orphanTimer != nil {
+		return
+	}
+	var timer *time.Timer
+	timer = time.AfterFunc(ps.orphanGrace, func() {
+		ps.mu.Lock()
+		if ps.closed || len(ps.subs) > 0 || ps.orphanTimer != timer || !ps.handle.Status.Temporary {
+			if ps.orphanTimer == timer {
+				ps.orphanTimer = nil
+			}
+			ps.mu.Unlock()
+			return
+		}
+		ps.orphanTimer = nil
+		ps.mu.Unlock()
+
+		if ps.peer != nil && ps.peer.cli != nil {
+			ctx, cancel := context.WithTimeout(context.Background(), brainRemoteOrphanCloseTimeout)
+			err := ps.peer.cli.SessionClose(ctx, ps.id)
+			cancel()
+			if err != nil {
+				slog.Warn("daemon: close orphaned brain-remote temporary session failed",
+					"host", ps.ws.HostID, "session", ps.id, "err", err)
+			}
+		}
+		_ = ps.closeLocal()
+		if ps.onSessionDead != nil {
+			ps.onSessionDead(ps.id)
+		}
+	})
+	ps.orphanTimer = timer
 }
 
 func (ps *proxiedRemoteSession) Snapshot(ctx context.Context) (*protocol.SessionSnapshotResult, error) {
@@ -435,6 +508,7 @@ func (ps *proxiedRemoteSession) closeLocal() error {
 		return nil
 	}
 	ps.closed = true
+	ps.cancelOrphanTimerLocked()
 	subs := make([]*subscriber, 0, len(ps.subs))
 	for id, sub := range ps.subs {
 		subs = append(subs, sub)
@@ -601,6 +675,7 @@ func (s *Server) ensureProxiedSession(ctx context.Context, peer *brainRemotePeer
 		s.opts.RingMaxBytes,
 		s.opts.SubQueueCap,
 		s.opts.CoalesceWindow,
+		s.opts.TemporaryOrphanGrace,
 		func(deadID string) {
 			s.mu.Lock()
 			delete(s.proxiedSessions, deadID)
@@ -621,6 +696,12 @@ func (s *Server) ensureProxiedSession(ctx context.Context, peer *brainRemotePeer
 	}
 	s.proxiedSessions[h.SessionID] = ps
 	s.mu.Unlock()
+
+	// Arm the orphan timer right away for temporary sessions in case the client
+	// disconnects before completing SessionAttach.
+	ps.mu.Lock()
+	ps.maybeArmOrphanTimerLocked()
+	ps.mu.Unlock()
 	return ps, nil
 }
 

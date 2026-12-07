@@ -244,6 +244,21 @@ func (s *sandbox) mountAbsForRoot(r *os.Root) string {
 	return ""
 }
 
+// absForResolved maps a resolved (root, rel) pair back to an absolute host path
+// for host APIs that require one (WalkFiles, symbol index, process cwd). A nil
+// root indicates rel is already an absolute path (unconfined mode or ancestor
+// AGENTS.md).
+func (s *sandbox) absForResolved(r *os.Root, rel string) (string, error) {
+	if r == nil {
+		return rel, nil
+	}
+	base := s.mountAbsForRoot(r)
+	if base == "" {
+		return "", fmt.Errorf("toolhost: no mount for resolved root")
+	}
+	return filepath.Join(base, rel), nil
+}
+
 func (s *sandbox) directSagHomeChild(abs string) (string, bool) {
 	dir := filepath.Clean(filepath.Dir(abs))
 	base := filepath.Base(abs)
@@ -291,6 +306,10 @@ func (s *sandbox) resolveMount(targetPath string, write bool) (*os.Root, string,
 		}
 	}
 
+	if !s.enforce {
+		return nil, abs, nil
+	}
+
 	// Permit read-only access to exact ancestor AGENTS.md files between homeDir
 	// and wsRoot so upward standards discovery works without exposing sibling
 	// directories or dotfiles.
@@ -315,9 +334,6 @@ func (s *sandbox) resolveMount(targetPath string, write bool) (*os.Root, string,
 		}
 	}
 
-	if !s.enforce {
-		return nil, abs, nil
-	}
 	return nil, "", rpcPermDenied(fmt.Sprintf("path %q is outside confined workspace root %q", targetPath, s.wsRoot))
 }
 

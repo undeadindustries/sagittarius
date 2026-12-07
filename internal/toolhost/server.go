@@ -927,19 +927,13 @@ func (s *Server) handleWalk(ctx context.Context, raw json.RawMessage) (any, erro
 	}
 	s.policyMu.RLock()
 	r, rel, err := s.sandbox.resolveMount(target, false)
-	mounts := s.sandbox.mounts
+	var walkRoot string
+	if err == nil {
+		walkRoot, err = s.sandbox.absForResolved(r, rel)
+	}
 	s.policyMu.RUnlock()
 	if err != nil {
 		return nil, err
-	}
-	walkRoot := rel
-	if r != nil {
-		for _, m := range mounts {
-			if m.root == r {
-				walkRoot = filepath.Join(m.abs, rel)
-				break
-			}
-		}
 	}
 	skip := make(map[string]bool, len(in.SkipDirs))
 	for _, d := range in.SkipDirs {
@@ -959,19 +953,13 @@ func (s *Server) handleSymbolsFind(ctx context.Context, raw json.RawMessage) (an
 	}
 	s.policyMu.RLock()
 	r, rel, err := s.sandbox.resolveMount(in.SearchPath, false)
-	mounts := s.sandbox.mounts
+	var searchAbs string
+	if err == nil {
+		searchAbs, err = s.sandbox.absForResolved(r, rel)
+	}
 	s.policyMu.RUnlock()
 	if err != nil {
 		return nil, err
-	}
-	searchAbs := rel
-	if r != nil {
-		for _, m := range mounts {
-			if m.root == r {
-				searchAbs = filepath.Join(m.abs, rel)
-				break
-			}
-		}
 	}
 	scanned, tags, truncated, err := tools.FindSymbolsLocal(ctx, s.ws, searchAbs, in.Symbol, in.Kind, in.MaxResults)
 	if err != nil {
@@ -1010,20 +998,12 @@ func (s *Server) handleProcStart(ctx context.Context, conn *jsonrpc.Conn, raw js
 	} else {
 		s.policyMu.RLock()
 		r, rel, rErr := s.sandbox.resolveMount(workDir, false)
-		mounts := s.sandbox.mounts
+		if rErr == nil {
+			workDir, rErr = s.sandbox.absForResolved(r, rel)
+		}
 		s.policyMu.RUnlock()
 		if rErr != nil {
 			return nil, rErr
-		}
-		if r != nil {
-			for _, m := range mounts {
-				if m.root == r {
-					workDir = filepath.Join(m.abs, rel)
-					break
-				}
-			}
-		} else {
-			workDir = rel
 		}
 	}
 
