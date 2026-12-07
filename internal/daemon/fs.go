@@ -33,6 +33,10 @@ func (s *Server) registerFSHandlers(conn *jsonrpc.Conn) {
 	s.registerGuarded(conn, protocol.MethodFSGitStatus, s.handleFSGitStatus)
 	s.registerGuarded(conn, protocol.MethodFSCreate, s.handleFSCreate)
 	s.registerGuarded(conn, protocol.MethodFSWrite, s.handleFSWrite)
+	s.registerGuarded(conn, protocol.MethodFSWriteBegin, s.handleFSWriteBegin)
+	s.registerGuarded(conn, protocol.MethodFSWriteChunk, s.handleFSWriteChunk)
+	s.registerGuarded(conn, protocol.MethodFSWriteCommit, s.handleFSWriteCommit)
+	s.registerGuarded(conn, protocol.MethodFSWriteAbort, s.handleFSWriteAbort)
 	s.registerGuarded(conn, protocol.MethodFSRename, s.handleFSRename)
 	s.registerGuarded(conn, protocol.MethodFSCopy, s.handleFSCopy)
 	s.registerGuarded(conn, protocol.MethodFSTrash, s.handleFSTrash)
@@ -465,6 +469,7 @@ func (s *Server) maybeScheduleTrashSweep(ref protocol.FSRef, wsKey, localRoot st
 		}
 		defer func() { _ = b.Close() }()
 		_ = b.SweepTrash(tctx, retention, maxBytes)
+		s.sweepExpiredFSUploads(time.Now())
 	}()
 }
 

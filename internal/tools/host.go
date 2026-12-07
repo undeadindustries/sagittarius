@@ -81,6 +81,20 @@ type RangeReader interface {
 	ReadFileRange(path string, offset int64, length int) ([]byte, error)
 }
 
+// StagedUpload streams sequential chunks to a temporary file on a Host and
+// atomically commits or aborts it without buffering the full payload in memory.
+type StagedUpload interface {
+	WriteChunk(ctx context.Context, data []byte) error
+	Commit(ctx context.Context) error
+	Abort(ctx context.Context) error
+}
+
+// StagedWriter is an optional Host capability for streaming large file writes
+// in bounded chunks over an existing ToolHost session.
+type StagedWriter interface {
+	BeginStagedWrite(ctx context.Context, path string, perm fs.FileMode) (StagedUpload, error)
+}
+
 // Walker is an optional Host accelerator that walks a workspace directory tree
 // in a single batched call instead of issuing O(dirs) ReadDir round trips.
 type Walker interface {

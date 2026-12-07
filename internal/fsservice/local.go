@@ -126,6 +126,9 @@ func (b *LocalBackend) List(ctx context.Context, in protocol.FSListParams) (*pro
 		}
 		if entry.Kind == "symlink" {
 			entry.Target = b.classifySymlinkTarget(childOSRel)
+			if linkDest, rlErr := b.osRoot.Readlink(childOSRel); rlErr == nil {
+				entry.LinkTarget = filepath.ToSlash(linkDest)
+			}
 		}
 		entries = append(entries, entry)
 	}
@@ -306,6 +309,17 @@ func (b *LocalBackend) Read(ctx context.Context, in protocol.FSReadParams) (*pro
 		sum := sha256.Sum256(buf)
 		hashHex = hex.EncodeToString(sum[:])
 	}
+	if in.Raw {
+		return &protocol.FSReadResult{
+			Path:      rel,
+			Data:      buf,
+			Encoding:  "raw",
+			Size:      totalSize,
+			MtimeNano: fi.ModTime().UnixNano(),
+			Hash:      hashHex,
+			Truncated: truncated,
+		}, nil
+	}
 	dec := DecodeReadChunk(buf, in.Offset, truncated)
 	return &protocol.FSReadResult{
 		Path:      rel,
@@ -468,6 +482,9 @@ func (b *LocalBackend) entryFromLstat(rel, osRel string, lfi fs.FileInfo) protoc
 	}
 	if kind == "symlink" {
 		entry.Target = b.classifySymlinkTarget(osRel)
+		if linkDest, rlErr := b.osRoot.Readlink(osRel); rlErr == nil {
+			entry.LinkTarget = filepath.ToSlash(linkDest)
+		}
 	}
 	return entry
 }

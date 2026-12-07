@@ -1,6 +1,6 @@
 import { confirmAction } from "./confirm.ts";
-import { formatError } from "./dom.ts";
-import { FileEditorTab } from "./editor.ts";
+import { btn, el, formatError } from "./dom.ts";
+import { FileEditorTab, formatBytesHuman } from "./editor.ts";
 import {
   formatConfirmPathList,
   joinRelPath,
@@ -20,6 +20,9 @@ import { UndoToastStack, openRecentlyDeletedDialog } from "./recently_deleted_di
 import type { RightPanel } from "./right_panel.ts";
 import { openRowMenu, type RowMenuItem } from "./rowmenu.ts";
 import { rpc } from "./rpc.ts";
+import type { FilesDroppedEvent, UploadProgressEvent } from "./types.ts";
+
+const LARGE_DROP_CONFIRM_BYTES = 500 * 1024 * 1024;
 
 export interface ExplorerActionsDeps {
   rootEl: HTMLElement;
@@ -55,6 +58,7 @@ export class ExplorerActionsController {
   private readonly deps: ExplorerActionsDeps;
   private readonly undoToasts: UndoToastStack;
   private clipboard: InternalFileClipboard | null = null;
+  private readonly activeUploadBanners = new Map<string, { box: HTMLElement; labelEl: HTMLElement }>();
 
   constructor(deps: ExplorerActionsDeps) {
     this.deps = deps;
@@ -118,11 +122,11 @@ export class ExplorerActionsController {
           },
         });
       }
-    } else if (hasSelection && !isLocal) {
+    }
+    if (hasSelection && this.deps.onDownloadPaths) {
       items.push({
         label: "Download…",
-        separatorBefore: items.length > 0,
-        disabled: !this.deps.onDownloadPaths,
+        separatorBefore: !isLocal && items.length > 0,
         onSelect: () => {
           this.deps.onDownloadPaths?.(selectedRoots);
         },
@@ -652,6 +656,160 @@ export class ExplorerActionsController {
     }
   }
 
+  public copySelectedPath(relative: boolean): void {
+    const roots = this.deps.fileTree.model.getNormalizedSelectedRoots();
+    const target = roots[0] ?? this.deps.fileTree.model.getFocusedPath() ?? "";
+    if (relative) {
+      if (!target) return;
+      void rpc.copyText(target).then(() => {
+        this.deps.onToast("Copied relative path.");
+      });
+      return;
+    }
+    void this.copyAbsolutePath(target);
+  }
+
+  public revealSelectedLocal(): void {
+    if (this.deps.fsClient.isRemote()) return;
+    const roots = this.deps.fileTree.model.getNormalizedSelectedRoots();
+    const target = roots[0] ?? this.deps.fileTree.model.getFocusedPath() ?? "";
+    if (target) {
+      this.deps.onRevealLocal?.(target);
+    }
+  }
+
+  public handleUploadProgress(ev: UploadProgressEvent): void {
+    const ui = this.activeUploadBanners.get(ev.jobId);
+    if (!ui) return;
+    const pct =
+      ev.totalBytes > 0 ? Math.min(100, Math.round((ev.bytesSent / ev.totalBytes) * 100)) : 100;
+    const name = ev.currentPath ? baseNameOfRel(ev.currentPath) : "files";
+    ui.labelEl.textContent = `Uploading ${name} (${formatBytesHuman(ev.bytesSent)} / ${formatBytesHuman(ev.totalBytes)} · ${pct}%)`;
+  }
+
+  public async handleNativeFilesDropped(ev: FilesDroppedEvent): Promise<void> {
+    const ref = this.deps.fsClient.getRef();
+    const wsKey = this.deps.getWorkspaceKey();
+    if (!ref || !wsKey) {
+      await rpc.fsDiscardDrop(ev.token).catch(() => undefined);
+      this.deps.onToast("Open a project before dropping files into the explorer.", true);
+      return;
+    }
+    if (ev.tooManyEntries) {
+      await rpc.fsDiscardDrop(ev.token).catch(() => undefined);
+      this.deps.onToast("Drop exceeds the 10,000-entry safety limit.", true);
+      return;
+    }
+
+    try {
+      const prep = await rpc.fsPrepareDrop({
+        token: ev.token,
+        ref,
+        targetRel: ev.targetRel,
+      });
+      if (prep.tooManyEntries) {
+        await rpc.fsDiscardDrop(ev.token).catch(() => undefined);
+        this.deps.onToast("Drop exceeds the 10,000-entry safety limit.", true);
+        return;
+      }
+
+      if (prep.totalBytes >= LARGE_DROP_CONFIRM_BYTES) {
+        const destLabel = ev.targetRel || this.deps.getWorkspaceLabel();
+        const ok = await confirmAction({
+          title: `Upload ${formatBytesHuman(prep.totalBytes)}?`,
+          body: `Copy ${prep.entryCount} item(s) (${formatBytesHuman(prep.totalBytes)}) into "${destLabel}"?`,
+          confirmLabel: "Upload",
+        });
+        if (!ok) {
+          await rpc.fsDiscardDrop(ev.token).catch(() => undefined);
+          return;
+        }
+      }
+
+      const conflicts = prep.conflicts ?? [];
+      const resolutions: Record<string, "replace" | "keepBoth" | "skip"> = {};
+      let applyAllPolicy: "replace" | "keepBoth" | "skip" | null = null;
+      for (let i = 0; i < conflicts.length; i++) {
+        const conflictPath = conflicts[i];
+        if (!conflictPath) continue;
+        if (applyAllPolicy) {
+          resolutions[conflictPath] = applyAllPolicy;
+          continue;
+        }
+        const decision = await promptDropConflict(conflictPath, conflicts.length - i - 1);
+        if (!decision) {
+          await rpc.fsDiscardDrop(ev.token).catch(() => undefined);
+          return;
+        }
+        resolutions[conflictPath] = decision.policy;
+        if (decision.applyToAll) {
+          applyAllPolicy = decision.policy;
+        }
+      }
+
+      const jobId = `up-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`;
+      const dismissBanner = this.mountUploadProgressBanner(jobId, ev.names[0] ?? "files");
+      let res;
+      try {
+        res = await rpc.fsUploadDropped({
+          token: ev.token,
+          jobId,
+          ref,
+          targetRel: ev.targetRel,
+          resolutions,
+        });
+      } finally {
+        dismissBanner();
+      }
+
+      if (res.uploadedTopPaths.length > 0) {
+        const op = {
+          kind: "upload" as const,
+          uploadedPaths: res.uploadedTopPaths,
+          replaced: (res.replaced ?? []).map((r) => ({ path: r.path, trashId: r.trashId })),
+        };
+        this.history.record(wsKey, op);
+        await this.deps.fileTree.refreshDirsForPaths(res.uploadedTopPaths);
+        this.notifyUndoableOp(describeFileOp(op, "do"));
+      } else if ((res.skipped ?? 0) > 0) {
+        this.deps.onToast(`Skipped ${res.skipped} item(s).`);
+      }
+    } catch (err) {
+      const msg = formatError(err);
+      if (msg.toLowerCase().includes("canceled") || msg.toLowerCase().includes("cancelled")) {
+        this.deps.onToast("Upload cancelled.");
+        await this.deps.fileTree.refreshAllExpanded();
+        return;
+      }
+      this.deps.onToast(`Upload failed: ${msg}`, true);
+    }
+  }
+
+  private mountUploadProgressBanner(jobId: string, firstItem: string): () => void {
+    const labelEl = el("span", {
+      className: "sag-undo-toast-text",
+      text: `Uploading ${firstItem}…`,
+    });
+    const cancelBtn = btn("Cancel", "sag-undo-toast-btn", () => {
+      cancelBtn.disabled = true;
+      void rpc.fsCancelUpload(jobId);
+    });
+    const box = el(
+      "div",
+      {
+        className: "sag-undo-toast sag-upload-progress-toast",
+        attrs: { role: "status", "aria-live": "polite" },
+      },
+      [labelEl, el("div", { className: "sag-undo-toast-actions" }, [cancelBtn])],
+    );
+    this.deps.rootEl.appendChild(box);
+    this.activeUploadBanners.set(jobId, { box, labelEl });
+    return () => {
+      this.activeUploadBanners.delete(jobId);
+      box.remove();
+    };
+  }
+
   private notifyUndoableOp(summary: string): void {
     const shortcut = this.deps.isMac ? "⌘Z" : "Ctrl+Z";
     this.deps.rightPanel.announce(`${summary}. Press ${shortcut} to undo.`);
@@ -659,4 +817,80 @@ export class ExplorerActionsController {
       void this.runUndo();
     });
   }
+}
+
+function promptDropConflict(
+  conflictRel: string,
+  remainingCount: number,
+): Promise<{ policy: "replace" | "keepBoth" | "skip"; applyToAll: boolean } | null> {
+  return new Promise((resolve) => {
+    let chosen: "replace" | "keepBoth" | "skip" | null = null;
+    const applyAllCheckbox = el("input", {
+      id: "sag-drop-apply-all",
+      className: "form-check-input",
+      attrs: { type: "checkbox" },
+    });
+    const applyAllRow =
+      remainingCount > 0
+        ? el("div", { className: "form-check mb-3" }, [
+            applyAllCheckbox,
+            el("label", {
+              className: "form-check-label small text-secondary",
+              text: `Apply to all ${remainingCount + 1} conflicting items`,
+              attrs: { for: "sag-drop-apply-all" },
+            }),
+          ])
+        : null;
+
+    const finish = (policy: "replace" | "keepBoth" | "skip"): void => {
+      chosen = policy;
+      dialog.close();
+    };
+    const cancelBtn = btn("Cancel", "btn btn-sm btn-outline-secondary", () => dialog.close());
+    const skipBtn = btn("Skip", "btn btn-sm btn-outline-light", () => finish("skip"));
+    const keepBothBtn = btn("Keep Both", "btn btn-sm btn-outline-primary", () => finish("keepBoth"));
+    const replaceBtn = btn("Replace", "btn btn-sm btn-danger", () => finish("replace"));
+
+    const dialog = el(
+      "dialog",
+      {
+        className: "sag-dialog sag-confirm-dialog shadow-lg",
+        attrs: { "aria-labelledby": "sag-drop-conflict-title", role: "alertdialog" },
+      },
+      [
+        el("div", { className: "px-3 py-3" }, [
+          el("h2", {
+            id: "sag-drop-conflict-title",
+            className: "h6 fw-semibold mb-2",
+            text: `"${baseNameOfRel(conflictRel)}" already exists`,
+          }),
+          el("p", {
+            className: "small mb-3 pre-wrap",
+            text: `An item named "${conflictRel}" already exists in this location. Replacing moves the existing item to the project trash so you can undo.`,
+          }),
+          ...(applyAllRow ? [applyAllRow] : []),
+          el("div", { className: "d-flex justify-content-end gap-2 flex-wrap" }, [
+            cancelBtn,
+            skipBtn,
+            keepBothBtn,
+            replaceBtn,
+          ]),
+        ]),
+      ],
+    );
+    dialog.addEventListener("close", () => {
+      dialog.remove();
+      if (!chosen) {
+        resolve(null);
+        return;
+      }
+      resolve({
+        policy: chosen,
+        applyToAll: remainingCount > 0 && applyAllCheckbox.checked,
+      });
+    });
+    document.body.appendChild(dialog);
+    dialog.showModal();
+    keepBothBtn.focus();
+  });
 }

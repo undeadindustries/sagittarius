@@ -12,6 +12,8 @@ const (
 	MaxFSReadChunkBytes = 4 * 1024 * 1024
 	// MaxFSWriteBytes caps UTF-8 text files saved via single-shot fs/write (4 MiB).
 	MaxFSWriteBytes = 4 * 1024 * 1024
+	// MaxFSWriteChunkBytes caps raw bytes sent in one staged fs/writeChunk call (4 MiB).
+	MaxFSWriteChunkBytes = 4 * 1024 * 1024
 	// MaxFSIndexPaths caps root-relative file paths returned by fs/index.
 	MaxFSIndexPaths = 100000
 	// MaxFSGitStatusBytes caps git status porcelain output parsed by fs/gitStatus.
@@ -32,13 +34,14 @@ type FSRef struct {
 // FSEntry describes one directory entry or stat result using root-relative
 // forward-slash paths.
 type FSEntry struct {
-	Name      string `json:"name"`
-	Path      string `json:"path"`
-	Kind      string `json:"kind"`             // "file" | "dir" | "symlink"
-	Target    string `json:"target,omitempty"` // for symlinks: "file" | "dir" | "outside" | "broken"
-	Size      int64  `json:"size"`
-	Mode      uint32 `json:"mode,omitempty"`
-	MtimeNano int64  `json:"mtimeNano"`
+	Name       string `json:"name"`
+	Path       string `json:"path"`
+	Kind       string `json:"kind"`                 // "file" | "dir" | "symlink"
+	Target     string `json:"target,omitempty"`     // for symlinks: "file" | "dir" | "outside" | "broken"
+	LinkTarget string `json:"linkTarget,omitempty"` // for symlinks: link target string (never followed by zip download)
+	Size       int64  `json:"size"`
+	Mode       uint32 `json:"mode,omitempty"`
+	MtimeNano  int64  `json:"mtimeNano"`
 }
 
 // FSListParams is the input to fs/list. Path is root-relative ("" or "." lists
@@ -94,6 +97,7 @@ type FSReadParams struct {
 	Path   string `json:"path"`
 	Offset int64  `json:"offset,omitempty"`
 	Length int    `json:"length,omitempty"`
+	Raw    bool   `json:"raw,omitempty"`
 }
 
 // FSReadResult carries either decoded UTF-8 Text (with leading UTF-8 BOM
@@ -286,4 +290,44 @@ type FSWriteResult struct {
 	Entry   FSEntry `json:"entry"`
 	Hash    string  `json:"hash"`
 	AbsPath string  `json:"absPath,omitempty"`
+}
+
+// FSWriteBeginParams starts a chunked atomic file upload to Path inside Ref.
+// When Overwrite is false and Path already exists, fails with ErrCodeFSConflict.
+type FSWriteBeginParams struct {
+	Ref       FSRef  `json:"ref"`
+	Path      string `json:"path"`
+	Mode      uint32 `json:"mode,omitempty"`
+	Overwrite bool   `json:"overwrite,omitempty"`
+}
+
+// FSWriteBeginResult returns the server-minted staged upload token.
+type FSWriteBeginResult struct {
+	UploadID string `json:"uploadId"`
+}
+
+// FSWriteChunkParams appends up to MaxFSWriteChunkBytes at sequential Offset.
+type FSWriteChunkParams struct {
+	Ref      FSRef  `json:"ref"`
+	UploadID string `json:"uploadId"`
+	Offset   int64  `json:"offset"`
+	Data     []byte `json:"data"`
+}
+
+// FSWriteCommitParams fsyncs and atomically renames the staged upload into place.
+type FSWriteCommitParams struct {
+	Ref      FSRef  `json:"ref"`
+	UploadID string `json:"uploadId"`
+}
+
+// FSWriteCommitResult returns the committed entry metadata and resolved host path.
+type FSWriteCommitResult struct {
+	Entry   FSEntry `json:"entry"`
+	AbsPath string  `json:"absPath,omitempty"`
+}
+
+// FSWriteAbortParams discards an uncommitted staged upload and deletes its temp file.
+type FSWriteAbortParams struct {
+	Ref      FSRef  `json:"ref"`
+	UploadID string `json:"uploadId"`
 }

@@ -24,6 +24,8 @@ export interface FileTreeCallbacks {
   onRequestDelete?(selectedRoots: string[]): void;
   onInternalDrop?(sourcePaths: string[], destDirRel: string, copy: boolean): void;
   onClipboardAction?(action: "cut" | "copy" | "paste", targetDirRel: string, selectedRoots: string[]): void;
+  onCopyPathShortcut?(relative: boolean): void;
+  onRevealShortcut?(): void;
 }
 
 /**
@@ -987,6 +989,26 @@ export class FileTree {
       }
 
       const primaryMod = this.cb.isMac ? ev.metaKey && !ev.ctrlKey : ev.ctrlKey && !ev.metaKey;
+      if (this.cb.isMac && primaryMod && ev.altKey && ev.code === "KeyR" && !ev.shiftKey) {
+        ev.preventDefault();
+        this.cb.onRevealShortcut?.();
+        return;
+      }
+      if (!this.cb.isMac && ev.altKey && ev.shiftKey && !ev.ctrlKey && !ev.metaKey && ev.code === "KeyR") {
+        ev.preventDefault();
+        this.cb.onRevealShortcut?.();
+        return;
+      }
+      if (this.cb.isMac && primaryMod && ev.altKey && ev.code === "KeyC") {
+        ev.preventDefault();
+        this.cb.onCopyPathShortcut?.(ev.shiftKey);
+        return;
+      }
+      if (!this.cb.isMac && ev.altKey && ev.shiftKey && !ev.ctrlKey && !ev.metaKey && ev.code === "KeyC") {
+        ev.preventDefault();
+        this.cb.onCopyPathShortcut?.(false);
+        return;
+      }
       if (primaryMod && !ev.altKey && !ev.shiftKey) {
         const k = ev.key.toLowerCase();
         if (k === "x" || k === "c" || k === "v") {

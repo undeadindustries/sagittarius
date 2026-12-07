@@ -716,6 +716,17 @@ func (l *Lease) WriteFile(path string, data []byte, perm fs.FileMode) error {
 	return h.WriteFile(path, data, perm)
 }
 
+// BeginStagedWrite implements tools.StagedWriter, pinning the upload handle to
+// the active RemoteHost instance so mid-upload disconnects fail closed instead
+// of sending an unknown uploadId to a reconnected proxy.
+func (l *Lease) BeginStagedWrite(ctx context.Context, path string, perm fs.FileMode) (tools.StagedUpload, error) {
+	h, err := l.activeHost(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return h.BeginStagedWrite(ctx, path, perm)
+}
+
 func (l *Lease) Stat(path string) (fs.FileInfo, error) {
 	h, err := l.activeHostDefault()
 	if err != nil {

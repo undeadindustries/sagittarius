@@ -1161,16 +1161,26 @@ export class RightPanel {
     );
     newFileBtn.addEventListener("click", () => this.cb.onRequestNewFile?.(""));
 
-    return el("div", { className: "sag-files-home" }, [
-      el("div", { className: "sag-files-home-inner" }, [
-        searchBtn,
-        newFileBtn,
-        el("div", { className: "sag-files-home-recents" }, [
-          el("div", { className: "sag-files-home-section-title", text: "Recents" }),
-          this.recentsListEl,
+    return el(
+      "div",
+      {
+        className: "sag-files-home",
+        attrs: {
+          "data-file-drop-target": "",
+          "data-fs-path": "",
+        },
+      },
+      [
+        el("div", { className: "sag-files-home-inner" }, [
+          searchBtn,
+          newFileBtn,
+          el("div", { className: "sag-files-home-recents" }, [
+            el("div", { className: "sag-files-home-section-title", text: "Recents" }),
+            this.recentsListEl,
+          ]),
         ]),
-      ]),
-    ]);
+      ],
+    );
   }
 
   private renderRecentsList(): void {

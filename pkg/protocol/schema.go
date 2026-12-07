@@ -179,6 +179,12 @@ func GenerateSchema() ([]byte, error) {
 		FSTrashListResult{},
 		FSTrashPurgeParams{},
 		FSTrashPurgeResult{},
+		FSWriteBeginParams{},
+		FSWriteBeginResult{},
+		FSWriteChunkParams{},
+		FSWriteCommitParams{},
+		FSWriteCommitResult{},
+		FSWriteAbortParams{},
 		Event{},
 	}
 

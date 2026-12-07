@@ -108,6 +108,39 @@ func (h *wailsHost) PickTextFile(title, button string) (string, error) {
 	return strings.TrimSpace(path), nil
 }
 
+func (h *wailsHost) SaveFileDialog(title, defaultFilename string) (string, error) {
+	if h.app == nil {
+		return "", errors.New("application not initialized")
+	}
+	dlg := h.app.Dialog.SaveFile().
+		SetMessage(title).
+		SetButtonText("Save").
+		SetFilename(defaultFilename).
+		CanCreateDirectories(true)
+	if h.window != nil {
+		dlg.AttachToWindow(h.window)
+	}
+	path, err := dlg.PromptForSingleSelection()
+	if err != nil {
+		return "", fmt.Errorf("open save dialog: %w", err)
+	}
+	return strings.TrimSpace(path), nil
+}
+
+func (h *wailsHost) RevealInFileManager(absPath string) error {
+	if h.app == nil {
+		return errors.New("application not initialized")
+	}
+	return h.app.Env.OpenFileManager(absPath, true)
+}
+
+func (h *wailsHost) OpenInDefaultApp(absPath string) error {
+	if h.app == nil {
+		return errors.New("application not initialized")
+	}
+	return h.app.Browser.OpenFile(absPath)
+}
+
 func (h *wailsHost) SetClipboardText(text string) error {
 	if h.app == nil {
 		return errors.New("application not initialized")

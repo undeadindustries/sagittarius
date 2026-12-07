@@ -19,6 +19,13 @@ export type FileOpRecord =
   | {
       kind: "copy";
       copies: Array<{ from: string; to: string; trashId?: string | undefined }>;
+    }
+  | {
+      kind: "upload";
+      uploadedPaths: string[];
+      replaced: Array<{ path: string; trashId: string }>;
+      /** Populated when undone so Redo restores uploaded items and re-trashes replaced ones. */
+      undoneTrashIds?: string[] | undefined;
     };
 
 export interface FileOpsDriver {
@@ -63,6 +70,15 @@ export function describeFileOp(op: FileOpRecord, direction: "do" | "undo" | "red
           : `${prefix}copy ${op.copies[0].to}`;
       }
       return direction === "do" ? `Copied ${n} items` : `${prefix}copy of ${n} items`;
+    }
+    case "upload": {
+      const n = op.uploadedPaths.length;
+      if (n === 1 && op.uploadedPaths[0]) {
+        return direction === "do"
+          ? `Uploaded ${op.uploadedPaths[0]}`
+          : `${prefix}upload of ${op.uploadedPaths[0]}`;
+      }
+      return direction === "do" ? `Uploaded ${n} items` : `${prefix}upload of ${n} items`;
     }
   }
 }
@@ -194,6 +210,23 @@ async function executeInverse(op: FileOpRecord, driver: FileOpsDriver): Promise<
         })),
       };
     }
+    case "upload": {
+      const trashedUploads = await driver.trash(op.uploadedPaths);
+      const undoneIds = trashedUploads.map((t) => t.trashId).filter(Boolean);
+      const replaceIds = op.replaced.map((r) => r.trashId).filter(Boolean);
+      if (replaceIds.length > 0) {
+        const res = await driver.restore(replaceIds);
+        if (res.conflicts.length > 0) {
+          throw new Error(`Can't restore replaced file: ${res.conflicts[0]} already exists.`);
+        }
+      }
+      return {
+        kind: "upload",
+        uploadedPaths: op.uploadedPaths,
+        replaced: op.replaced,
+        undoneTrashIds: undoneIds,
+      };
+    }
   }
 }
 
@@ -242,6 +275,27 @@ async function executeForwardAgain(op: FileOpRecord, driver: FileOpsDriver): Pro
       return {
         kind: "copy",
         copies: op.copies.map((c) => ({ from: c.from, to: c.to })),
+      };
+    }
+    case "upload": {
+      const nextReplaced: Array<{ path: string; trashId: string }> = [];
+      if (op.replaced.length > 0) {
+        const reTrashed = await driver.trash(op.replaced.map((r) => r.path));
+        for (const rt of reTrashed) {
+          nextReplaced.push({ path: rt.path, trashId: rt.trashId });
+        }
+      }
+      const restoreIds = (op.undoneTrashIds ?? []).filter(Boolean);
+      if (restoreIds.length > 0) {
+        const res = await driver.restore(restoreIds);
+        if (res.conflicts.length > 0) {
+          throw new Error(`Can't redo upload: ${res.conflicts[0]} already exists on disk.`);
+        }
+      }
+      return {
+        kind: "upload",
+        uploadedPaths: op.uploadedPaths,
+        replaced: nextReplaced,
       };
     }
   }

@@ -245,3 +245,91 @@ func TestDaemonFSWriteFlagsLiveSessionFileStateStale(t *testing.T) {
 		t.Fatalf("expected FileStateRegistry stale by \"user\", got stale=%v writer=%q", stale, writer)
 	}
 }
+
+func TestDaemonFSStagedUploadLifecycleAndWorkspaceIsolation(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("SAGITTARIUS_HOME", home)
+
+	workA, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	workB, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	srv, err := NewServer(ServerOptions{SkipLoginShellEnv: true})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	t.Cleanup(func() { _ = srv.Close() })
+
+	c1, c2 := net.Pipe()
+	go srv.ServeStream(ctx, c1)
+	cli := client.New(c2)
+	go func() { _ = cli.Serve(ctx) }()
+	t.Cleanup(func() { _ = cli.Close() })
+
+	if _, err := cli.Initialize(ctx, protocol.PeerInfo{Name: "fs-upload-test", Version: "1"}); err != nil {
+		t.Fatalf("Initialize: %v", err)
+	}
+
+	refA := protocol.FSRef{Root: workA}
+	refB := protocol.FSRef{Root: workB}
+
+	beginRes, err := cli.FSWriteBegin(ctx, protocol.FSWriteBeginParams{
+		Ref:       refA,
+		Path:      "assets/logo.bin",
+		Mode:      0o644,
+		Overwrite: false,
+	})
+	if err != nil {
+		t.Fatalf("FSWriteBegin: %v", err)
+	}
+
+	// Cross-workspace chunk or commit with refB must be denied!
+	if crossErr := cli.FSWriteChunk(ctx, protocol.FSWriteChunkParams{
+		Ref:      refB,
+		UploadID: beginRes.UploadID,
+		Offset:   0,
+		Data:     []byte("wrong-ws"),
+	}); !client.IsRPCErrorCode(crossErr, protocol.ErrCodePermissionDenied) {
+		t.Fatalf("cross-workspace FSWriteChunk err = %v, want ErrCodePermissionDenied", crossErr)
+	}
+
+	if err := cli.FSWriteChunk(ctx, protocol.FSWriteChunkParams{
+		Ref:      refA,
+		UploadID: beginRes.UploadID,
+		Offset:   0,
+		Data:     []byte("part-1:"),
+	}); err != nil {
+		t.Fatalf("FSWriteChunk(1): %v", err)
+	}
+	if err := cli.FSWriteChunk(ctx, protocol.FSWriteChunkParams{
+		Ref:      refA,
+		UploadID: beginRes.UploadID,
+		Offset:   7,
+		Data:     []byte("part-2"),
+	}); err != nil {
+		t.Fatalf("FSWriteChunk(2): %v", err)
+	}
+	commitRes, err := cli.FSWriteCommit(ctx, protocol.FSWriteCommitParams{
+		Ref:      refA,
+		UploadID: beginRes.UploadID,
+	})
+	if err != nil {
+		t.Fatalf("FSWriteCommit: %v", err)
+	}
+	if commitRes.Entry.Size != 13 {
+		t.Fatalf("committed size = %d, want 13", commitRes.Entry.Size)
+	}
+	gotBytes, err := os.ReadFile(filepath.Join(workA, "assets", "logo.bin"))
+	if err != nil || string(gotBytes) != "part-1:part-2" {
+		t.Fatalf("on-disk bytes = %q, err = %v", string(gotBytes), err)
+	}
+}

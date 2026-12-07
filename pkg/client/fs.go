@@ -78,6 +78,36 @@ func (c *Client) FSWrite(ctx context.Context, in protocol.FSWriteParams) (*proto
 	return &out, nil
 }
 
+// FSWriteBegin starts a staged chunked upload to in.Path inside in.Ref.
+func (c *Client) FSWriteBegin(ctx context.Context, in protocol.FSWriteBeginParams) (*protocol.FSWriteBeginResult, error) {
+	var out protocol.FSWriteBeginResult
+	if err := c.conn.Call(ctx, protocol.MethodFSWriteBegin, in, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// FSWriteChunk appends one sequential byte chunk to an open staged upload.
+func (c *Client) FSWriteChunk(ctx context.Context, in protocol.FSWriteChunkParams) error {
+	var out protocol.OKResult
+	return c.conn.Call(ctx, protocol.MethodFSWriteChunk, in, &out)
+}
+
+// FSWriteCommit fsyncs and atomically renames a staged upload into place.
+func (c *Client) FSWriteCommit(ctx context.Context, in protocol.FSWriteCommitParams) (*protocol.FSWriteCommitResult, error) {
+	var out protocol.FSWriteCommitResult
+	if err := c.conn.Call(ctx, protocol.MethodFSWriteCommit, in, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// FSWriteAbort cancels an uncommitted staged upload and deletes its temp file.
+func (c *Client) FSWriteAbort(ctx context.Context, in protocol.FSWriteAbortParams) error {
+	var out protocol.OKResult
+	return c.conn.Call(ctx, protocol.MethodFSWriteAbort, in, &out)
+}
+
 // FSRename renames or moves in.From to in.To within the workspace.
 func (c *Client) FSRename(ctx context.Context, in protocol.FSRenameParams) (*protocol.FSRenameResult, error) {
 	var out protocol.FSRenameResult

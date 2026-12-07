@@ -571,6 +571,9 @@
         "kind": {
           "type": "string"
         },
+        "linkTarget": {
+          "type": "string"
+        },
         "mode": {
           "type": "integer"
         },
@@ -745,6 +748,9 @@
         },
         "path": {
           "type": "string"
+        },
+        "raw": {
+          "type": "boolean"
         },
         "ref": {
           "$ref": "#/$defs/FSRef"
@@ -1131,6 +1137,112 @@
         "bytes",
         "kind",
         "path"
+      ],
+      "type": "object"
+    },
+    "FSWriteAbortParams": {
+      "additionalProperties": false,
+      "properties": {
+        "ref": {
+          "$ref": "#/$defs/FSRef"
+        },
+        "uploadId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "ref",
+        "uploadId"
+      ],
+      "type": "object"
+    },
+    "FSWriteBeginParams": {
+      "additionalProperties": false,
+      "properties": {
+        "mode": {
+          "type": "integer"
+        },
+        "overwrite": {
+          "type": "boolean"
+        },
+        "path": {
+          "type": "string"
+        },
+        "ref": {
+          "$ref": "#/$defs/FSRef"
+        }
+      },
+      "required": [
+        "path",
+        "ref"
+      ],
+      "type": "object"
+    },
+    "FSWriteBeginResult": {
+      "additionalProperties": false,
+      "properties": {
+        "uploadId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "uploadId"
+      ],
+      "type": "object"
+    },
+    "FSWriteChunkParams": {
+      "additionalProperties": false,
+      "properties": {
+        "data": {
+          "contentEncoding": "base64",
+          "type": "string"
+        },
+        "offset": {
+          "type": "integer"
+        },
+        "ref": {
+          "$ref": "#/$defs/FSRef"
+        },
+        "uploadId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "data",
+        "offset",
+        "ref",
+        "uploadId"
+      ],
+      "type": "object"
+    },
+    "FSWriteCommitParams": {
+      "additionalProperties": false,
+      "properties": {
+        "ref": {
+          "$ref": "#/$defs/FSRef"
+        },
+        "uploadId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "ref",
+        "uploadId"
+      ],
+      "type": "object"
+    },
+    "FSWriteCommitResult": {
+      "additionalProperties": false,
+      "properties": {
+        "absPath": {
+          "type": "string"
+        },
+        "entry": {
+          "$ref": "#/$defs/FSEntry"
+        }
+      },
+      "required": [
+        "entry"
       ],
       "type": "object"
     },

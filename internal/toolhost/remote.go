@@ -404,6 +404,62 @@ func (h *RemoteHost) WriteFile(path string, data []byte, perm fs.FileMode) error
 	return nil
 }
 
+type remoteStagedUpload struct {
+	host     *RemoteHost
+	path     string
+	uploadID string
+}
+
+func (u *remoteStagedUpload) WriteChunk(ctx context.Context, data []byte) error {
+	for offset := 0; offset < len(data); offset += protocol.ToolHostChunkBytes {
+		end := min(offset+protocol.ToolHostChunkBytes, len(data))
+		var ok protocol.OKResult
+		if err := u.host.conn.Call(ctx, protocol.MethodHostFSWriteChunk, protocol.HostWriteChunkParams{
+			UploadID: u.uploadID,
+			Data:     data[offset:end],
+		}, &ok); err != nil {
+			return u.host.mapError("writeChunk", u.path, err)
+		}
+	}
+	return nil
+}
+
+func (u *remoteStagedUpload) Commit(ctx context.Context) error {
+	var ok protocol.OKResult
+	if err := u.host.conn.Call(ctx, protocol.MethodHostFSWriteCommit, protocol.HostUploadIDParams{
+		UploadID: u.uploadID,
+	}, &ok); err != nil {
+		return u.host.mapError("writeCommit", u.path, err)
+	}
+	return nil
+}
+
+func (u *remoteStagedUpload) Abort(ctx context.Context) error {
+	var ok protocol.OKResult
+	if err := u.host.conn.Call(ctx, protocol.MethodHostFSWriteAbort, protocol.HostUploadIDParams{
+		UploadID: u.uploadID,
+	}, &ok); err != nil {
+		return u.host.mapError("writeAbort", u.path, err)
+	}
+	return nil
+}
+
+// BeginStagedWrite implements tools.StagedWriter over host/fs.writeBegin|Chunk|Commit|Abort.
+func (h *RemoteHost) BeginStagedWrite(ctx context.Context, path string, perm fs.FileMode) (tools.StagedUpload, error) {
+	var begin protocol.HostWriteBeginResult
+	if err := h.conn.Call(ctx, protocol.MethodHostFSWriteBegin, protocol.HostWriteBeginParams{
+		Path: path,
+		Mode: uint32(perm),
+	}, &begin); err != nil {
+		return nil, h.mapError("writeBegin", path, err)
+	}
+	return &remoteStagedUpload{
+		host:     h,
+		path:     path,
+		uploadID: begin.UploadID,
+	}, nil
+}
+
 // Stat returns FileInfo for path, following symlinks.
 func (h *RemoteHost) Stat(path string) (fs.FileInfo, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)

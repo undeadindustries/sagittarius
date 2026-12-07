@@ -147,6 +147,7 @@ type Server struct {
 	proxiedSessions map[string]*proxiedRemoteSession
 	brainPeers      map[string]*brainRemotePeer
 	fsSems          map[string]chan struct{}
+	fsUploads       map[string]*daemonStagedUpload
 	lastTrashSweep  map[string]time.Time
 	remoteGate      remoteGate
 	conns           map[*jsonrpc.Conn]struct{}
@@ -379,7 +380,16 @@ func (s *Server) Close() error {
 		peers = append(peers, peer)
 		delete(s.brainPeers, id)
 	}
+	uploads := make([]*daemonStagedUpload, 0, len(s.fsUploads))
+	for id, up := range s.fsUploads {
+		uploads = append(uploads, up)
+		delete(s.fsUploads, id)
+	}
 	s.mu.Unlock()
+
+	for _, up := range uploads {
+		up.abortAndClose()
+	}
 
 	if ln != nil {
 		_ = ln.Close()

@@ -154,6 +154,24 @@ func main() {
 			ev.Cancel()
 		}
 	})
+	win.OnWindowEvent(events.Common.WindowFilesDropped, func(ev *application.WindowEvent) {
+		if ev == nil {
+			return
+		}
+		details := ev.Context().DropTargetDetails()
+		if details == nil {
+			return
+		}
+		targetRel, ok := details.Attributes["data-fs-path"]
+		if !ok {
+			return
+		}
+		dropped := ev.Context().DroppedFiles()
+		if len(dropped) == 0 {
+			return
+		}
+		go svc.HandleFilesDropped(dropped, targetRel)
+	})
 	svc.AttachHost(&wailsHost{
 		app:        app,
 		window:     win,

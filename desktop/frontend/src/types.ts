@@ -838,6 +838,77 @@ export interface FSTrashPurgeResult {
   purged: number;
 }
 
+export interface FilesDroppedEvent {
+  token: string;
+  targetRel: string;
+  names: string[];
+  entryCount: number;
+  totalBytes: number;
+  skippedSymlinks?: number | undefined;
+  tooManyEntries?: boolean | undefined;
+}
+
+export interface UploadProgressEvent {
+  jobId: string;
+  currentPath: string;
+  filesDone: number;
+  totalFiles: number;
+  bytesSent: number;
+  totalBytes: number;
+}
+
+export interface FsPrepareDropParams {
+  token: string;
+  ref: FSRef;
+  targetRel: string;
+}
+
+export interface FsPrepareDropResult {
+  conflicts?: string[] | undefined;
+  entryCount: number;
+  totalBytes: number;
+  skippedSymlinks?: number | undefined;
+  tooManyEntries?: boolean | undefined;
+}
+
+export interface FsUploadDroppedParams {
+  token: string;
+  jobId?: string | undefined;
+  ref: FSRef;
+  targetRel: string;
+  defaultPolicy?: "replace" | "keepBoth" | "skip" | "ask" | undefined;
+  resolutions?: Record<string, "replace" | "keepBoth" | "skip"> | undefined;
+}
+
+export interface FsUploadReplacedItem {
+  path: string;
+  trashId: string;
+}
+
+export interface FsUploadDroppedResult {
+  uploadedTopPaths: string[];
+  replaced?: FsUploadReplacedItem[] | undefined;
+  uploadedFiles: number;
+  uploadedBytes: number;
+  skipped?: number | undefined;
+}
+
+export interface FsDownloadParams {
+  ref: FSRef;
+  paths: string[];
+}
+
+export interface FsDownloadResult {
+  cancelled?: boolean | undefined;
+  savedName?: string | undefined;
+  bytes?: number | undefined;
+}
+
+export interface FsLocalOpenParams {
+  ref: FSRef;
+  path: string;
+}
+
 export interface LaunchFlags {
   socketPath?: string;
   sessionId?: string;

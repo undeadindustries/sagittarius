@@ -37,6 +37,14 @@ import type {
   FSTrashPurgeParams,
   FSTrashPurgeResult,
   FSTrashResult,
+  FilesDroppedEvent,
+  FsDownloadParams,
+  FsDownloadResult,
+  FsLocalOpenParams,
+  FsPrepareDropParams,
+  FsPrepareDropResult,
+  FsUploadDroppedParams,
+  FsUploadDroppedResult,
   InitializeResult,
   LaunchFlags,
   MCPListResult,
@@ -76,6 +84,7 @@ import type {
   SettingsWriteResult,
   StatusSnapshot,
   ToolsListResult,
+  UploadProgressEvent,
 } from "./types.ts";
 
 const SERVICE_PREFIX =
@@ -550,6 +559,27 @@ export const rpc = {
   fsTrashPurge(params: FSTrashPurgeParams): Promise<FSTrashPurgeResult> {
     return invoke<FSTrashPurgeResult>("FsTrashPurge", params);
   },
+  fsPrepareDrop(params: FsPrepareDropParams): Promise<FsPrepareDropResult> {
+    return invoke<FsPrepareDropResult>("FsPrepareDrop", params);
+  },
+  fsUploadDropped(params: FsUploadDroppedParams): Promise<FsUploadDroppedResult> {
+    return invoke<FsUploadDroppedResult>("FsUploadDropped", params);
+  },
+  fsCancelUpload(jobId: string): Promise<void> {
+    return invoke<void>("FsCancelUpload", jobId);
+  },
+  fsDiscardDrop(token: string): Promise<void> {
+    return invoke<void>("FsDiscardDrop", token);
+  },
+  fsDownload(params: FsDownloadParams): Promise<FsDownloadResult> {
+    return invoke<FsDownloadResult>("FsDownload", params);
+  },
+  fsReveal(params: FsLocalOpenParams): Promise<void> {
+    return invoke<void>("FsReveal", params);
+  },
+  fsOpenDefault(params: FsLocalOpenParams): Promise<void> {
+    return invoke<void>("FsOpenDefault", params);
+  },
 
   onDaemonEvent(cb: (ev: DaemonEvent) => void): () => void {
     return Events.On("sagittarius:event", (wailsEv) => {
@@ -588,6 +618,22 @@ export const rpc = {
   onConfirmQuit(cb: () => void): () => void {
     return Events.On("sagittarius:confirm-quit", () => {
       cb();
+    });
+  },
+  onFilesDropped(cb: (ev: FilesDroppedEvent) => void): () => void {
+    return Events.On("sagittarius:files-dropped", (wailsEv) => {
+      const data: unknown = wailsEv.data;
+      if (data && typeof data === "object") {
+        cb(data as FilesDroppedEvent);
+      }
+    });
+  },
+  onUploadProgress(cb: (ev: UploadProgressEvent) => void): () => void {
+    return Events.On("sagittarius:upload-progress", (wailsEv) => {
+      const data: unknown = wailsEv.data;
+      if (data && typeof data === "object") {
+        cb(data as UploadProgressEvent);
+      }
     });
   },
 };

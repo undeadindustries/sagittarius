@@ -434,6 +434,12 @@ export class WorkspaceController {
     rpc.onConfirmQuit(() => {
       void this.handleConfirmUnsavedQuit();
     });
+    rpc.onFilesDropped((ev) => {
+      void this.explorerActions.handleNativeFilesDropped(ev);
+    });
+    rpc.onUploadProgress((ev) => {
+      this.explorerActions.handleUploadProgress(ev);
+    });
 
     try {
       const boot = await rpc.bootstrap();
@@ -1886,6 +1892,12 @@ export class WorkspaceController {
       onClipboardAction: (action, targetDirRel, selectedRoots) => {
         this.explorerActions.handleClipboard(action, targetDirRel, selectedRoots);
       },
+      onCopyPathShortcut: (relative) => {
+        this.explorerActions.copySelectedPath(relative);
+      },
+      onRevealShortcut: () => {
+        this.explorerActions.revealSelectedLocal();
+      },
     });
     this.explorerActions = new ExplorerActionsController({
       rootEl: this.rootEl,
@@ -1902,6 +1914,15 @@ export class WorkspaceController {
       isWindowsTargetHost: () => this.isTargetHostWindows(),
       openFile: (relPath, pin) => this.openWorkspaceFile(relPath, pin),
       insertPathsIntoChat: (relPaths) => this.insertAtMentionsIntoComposer(relPaths),
+      onRevealLocal: (relPath) => {
+        void this.revealWorkspacePathLocal(relPath);
+      },
+      onOpenExternalLocal: (relPath) => {
+        void this.openWorkspacePathExternalLocal(relPath);
+      },
+      onDownloadPaths: (relPaths) => {
+        void this.downloadWorkspacePaths(relPaths);
+      },
       onToast: (msg, isErr) => this.showToast(msg, Boolean(isErr)),
     });
   }
@@ -2958,11 +2979,54 @@ export class WorkspaceController {
         if (choice === "discard") return "discard";
         return "cancel";
       },
+      onDownload: (p) => {
+        void this.downloadWorkspacePaths([p]);
+      },
+      onReveal: (p) => {
+        void this.revealWorkspacePathLocal(p);
+      },
+      onOpenExternal: (p) => {
+        void this.openWorkspacePathExternalLocal(p);
+      },
       onToast: (msg, isErr) => {
         this.showToast(msg, Boolean(isErr));
       },
     });
     return ctrl;
+  }
+
+  private async downloadWorkspacePaths(relPaths: string[]): Promise<void> {
+    const ref = this.fsClient.getRef();
+    if (!ref || relPaths.length === 0) return;
+    try {
+      const res = await rpc.fsDownload({ ref, paths: relPaths });
+      if (res.cancelled) return;
+      if (res.savedName) {
+        this.showToast(`Saved ${res.savedName}.`);
+      }
+    } catch (err) {
+      this.showToast(`Download failed: ${formatError(err)}`, true);
+    }
+  }
+
+  private async revealWorkspacePathLocal(relPath: string): Promise<void> {
+    const ref = this.fsClient.getRef();
+    if (!ref || ref.hostId) return;
+    try {
+      await rpc.fsReveal({ ref, path: relPath });
+    } catch (err) {
+      this.showToast(`Reveal failed: ${formatError(err)}`, true);
+    }
+  }
+
+  private async openWorkspacePathExternalLocal(relPath: string): Promise<void> {
+    const ref = this.fsClient.getRef();
+    if (!ref || ref.hostId) return;
+    try {
+      await rpc.fsOpenDefault({ ref, path: relPath });
+    } catch (err) {
+      this.showToast(`Open failed: ${formatError(err)}`, true);
+    }
   }
 
   private getDirtyFileEditors(): FileEditorTab[] {

@@ -108,3 +108,29 @@ test("WorkspaceFileOpsHistory enforces bounded maxSteps per workspace", () => {
   assert.equal(hist.peekUndo("/ws")?.kind, "create");
   assert.equal(hist.peekUndo("/ws")?.createdPath, "f5.ts");
 });
+
+test("WorkspaceFileOpsHistory round-trips drop upload with replaced trash items", async () => {
+  const { files, driver } = createFakeDriver();
+  const hist = new WorkspaceFileOpsHistory();
+  const ws = "/repo";
+
+  // Simulate Replace upload: old src/a.ts trashed, new src/a.ts + src/dropped.ts uploaded.
+  const replacedTrash = await driver.trash(["src/a.ts"]);
+  files.add("src/a.ts");
+  files.add("src/dropped.ts");
+  hist.record(ws, {
+    kind: "upload",
+    uploadedPaths: ["src/a.ts", "src/dropped.ts"],
+    replaced: replacedTrash,
+  });
+
+  // Undo trashes uploaded files and restores original src/a.ts!
+  await hist.undo(ws, driver);
+  assert.equal(files.has("src/dropped.ts"), false);
+  assert.equal(files.has("src/a.ts"), true);
+
+  // Redo re-trashes original src/a.ts and restores both uploaded items!
+  await hist.redo(ws, driver);
+  assert.equal(files.has("src/dropped.ts"), true);
+  assert.equal(files.has("src/a.ts"), true);
+});

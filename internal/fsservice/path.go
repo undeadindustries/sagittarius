@@ -34,6 +34,7 @@ type Backend interface {
 	GitStatus(ctx context.Context) (*protocol.FSGitStatusResult, error)
 	Create(ctx context.Context, in protocol.FSCreateParams) (*protocol.FSCreateResult, error)
 	Write(ctx context.Context, in protocol.FSWriteParams) (*protocol.FSWriteResult, error)
+	BeginUpload(ctx context.Context, in protocol.FSWriteBeginParams) (UploadSession, error)
 	Rename(ctx context.Context, in protocol.FSRenameParams) (*protocol.FSRenameResult, error)
 	Copy(ctx context.Context, in protocol.FSCopyParams) (*protocol.FSCopyResult, error)
 	Trash(ctx context.Context, in protocol.FSTrashParams) (*protocol.FSTrashResult, error)

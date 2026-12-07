@@ -78,6 +78,42 @@ func (s *Service) FsWrite(ctx context.Context, in protocol.FSWriteParams) (*prot
 	return cli.FSWrite(ctx, in)
 }
 
+// FsWriteBegin starts a staged chunked upload via the daemon.
+func (s *Service) FsWriteBegin(ctx context.Context, in protocol.FSWriteBeginParams) (*protocol.FSWriteBeginResult, error) {
+	cli, _, err := s.ensureClient(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return cli.FSWriteBegin(ctx, in)
+}
+
+// FsWriteChunk appends a sequential chunk to a staged upload via the daemon.
+func (s *Service) FsWriteChunk(ctx context.Context, in protocol.FSWriteChunkParams) error {
+	cli, _, err := s.ensureClient(ctx)
+	if err != nil {
+		return err
+	}
+	return cli.FSWriteChunk(ctx, in)
+}
+
+// FsWriteCommit commits a staged upload via the daemon.
+func (s *Service) FsWriteCommit(ctx context.Context, in protocol.FSWriteCommitParams) (*protocol.FSWriteCommitResult, error) {
+	cli, _, err := s.ensureClient(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return cli.FSWriteCommit(ctx, in)
+}
+
+// FsWriteAbort aborts a staged upload via the daemon.
+func (s *Service) FsWriteAbort(ctx context.Context, in protocol.FSWriteAbortParams) error {
+	cli, _, err := s.ensureClient(ctx)
+	if err != nil {
+		return err
+	}
+	return cli.FSWriteAbort(ctx, in)
+}
+
 // FsRename renames or moves an entry inside the workspace via the daemon.
 func (s *Service) FsRename(ctx context.Context, in protocol.FSRenameParams) (*protocol.FSRenameResult, error) {
 	cli, _, err := s.ensureClient(ctx)

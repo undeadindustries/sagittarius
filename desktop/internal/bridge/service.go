@@ -36,6 +36,11 @@ const (
 	// EventConfirmUnsavedQuit fires when the user attempts to close the window or
 	// quit the app while one or more editor buffers have unsaved changes.
 	EventConfirmUnsavedQuit = "sagittarius:confirm-quit"
+	// EventFilesDropped fires when OS files/folders are dropped onto a
+	// `[data-file-drop-target]` element carrying `data-fs-path`.
+	EventFilesDropped = "sagittarius:files-dropped"
+	// EventUploadProgress streams byte/file progress for active staged drops.
+	EventUploadProgress = "sagittarius:upload-progress"
 )
 
 // LaunchFlags holds startup arguments passed by internal/launcher.LaunchDesktop
@@ -154,6 +159,13 @@ type Host interface {
 	// PickTextFile opens a single-file chooser for Markdown or text; a
 	// cancelled chooser returns ("", nil).
 	PickTextFile(title, button string) (string, error)
+	// SaveFileDialog opens a native Save dialog seeded with defaultFilename; a
+	// cancelled chooser returns ("", nil).
+	SaveFileDialog(title, defaultFilename string) (string, error)
+	// RevealInFileManager highlights absPath in Finder / Explorer / file manager.
+	RevealInFileManager(absPath string) error
+	// OpenInDefaultApp opens absPath using OS file associations.
+	OpenInDefaultApp(absPath string) error
 	SetClipboardText(text string) error
 	RequestNotificationAuth() (bool, error)
 	SendNotification(id, title, body, sessionID string)
@@ -227,6 +239,10 @@ type Service struct {
 	uiStateMu      sync.Mutex
 	unsavedEditors atomic.Int32
 	forceQuit      atomic.Bool
+
+	transferMu sync.Mutex
+	dropTokens map[string]*dropTokenEntry
+	uploadJobs map[string]context.CancelFunc
 }
 
 // New constructs a Service seeded with initial CLI launch flags.
@@ -277,6 +293,8 @@ func (s *Service) Close() error {
 	}
 	clear(s.tempSessions)
 	s.mu.Unlock()
+
+	s.cancelAllUploads()
 
 	if unsub != nil {
 		unsub()

@@ -113,7 +113,7 @@ func (b *HostBackend) List(ctx context.Context, in protocol.FSListParams) (*prot
 				entry.MtimeNano = info.ModTime().UnixNano()
 			}
 			if entry.Kind == "symlink" {
-				entry.Target = b.classifyHostSymlinkTarget(childRel)
+				entry.Target, entry.LinkTarget = b.classifyHostSymlink(childRel)
 			}
 			entries = append(entries, entry)
 		}
@@ -187,7 +187,7 @@ func (b *HostBackend) Stat(ctx context.Context, in protocol.FSStatParams) (*prot
 			MtimeNano: lfi.ModTime().UnixNano(),
 		}
 		if kind == "symlink" {
-			entry.Target = b.classifyHostSymlinkTarget(rel)
+			entry.Target, entry.LinkTarget = b.classifyHostSymlink(rel)
 		}
 		out := &protocol.FSStatResult{
 			Entry:   entry,
@@ -298,6 +298,17 @@ func (b *HostBackend) Read(ctx context.Context, in protocol.FSReadParams) (*prot
 		if in.Offset == 0 && !truncated {
 			sum := sha256.Sum256(buf)
 			hashHex = hex.EncodeToString(sum[:])
+		}
+		if in.Raw {
+			return &protocol.FSReadResult{
+				Path:      rel,
+				Data:      buf,
+				Encoding:  "raw",
+				Size:      totalSize,
+				MtimeNano: fi.ModTime().UnixNano(),
+				Hash:      hashHex,
+				Truncated: truncated,
+			}, nil
 		}
 		dec := DecodeReadChunk(buf, in.Offset, truncated)
 		return &protocol.FSReadResult{
@@ -472,22 +483,36 @@ func (b *HostBackend) resolveConfinedDir(rel string) (string, error) {
 }
 
 func (b *HostBackend) classifyHostSymlinkTarget(rel string) string {
+	kind, _ := b.classifyHostSymlink(rel)
+	return kind
+}
+
+func (b *HostBackend) classifyHostSymlink(rel string) (targetKind, linkTarget string) {
 	resolved, err := b.ws.ResolvePath(rel)
 	if err != nil {
 		lower := strings.ToLower(err.Error())
 		if strings.Contains(lower, "outside the trusted workspace") || strings.Contains(lower, "escapes from parent") {
-			return "outside"
+			return "outside", ""
 		}
-		return "broken"
+		return "broken", ""
+	}
+	if resolvedRel, rErr := b.toHostRel(resolved); rErr == nil {
+		fromDir := "."
+		if d := path.Dir(rel); d != "." && d != "" {
+			fromDir = filepath.FromSlash(d)
+		}
+		if relTarget, relErr := filepath.Rel(fromDir, filepath.FromSlash(resolvedRel)); relErr == nil {
+			linkTarget = filepath.ToSlash(relTarget)
+		}
 	}
 	fi, sErr := b.host.Stat(resolved)
 	if sErr != nil {
-		return "broken"
+		return "broken", linkTarget
 	}
 	if fi.IsDir() {
-		return "dir"
+		return "dir", linkTarget
 	}
-	return "file"
+	return "file", linkTarget
 }
 
 func (b *HostBackend) toHostRel(item string) (string, error) {
