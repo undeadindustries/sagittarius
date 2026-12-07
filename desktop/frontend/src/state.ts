@@ -6,8 +6,11 @@ import type {
   InteractionPayload,
   PlanCard,
   SessionHandle,
+  SessionHistoryResult,
   SessionSnapshotResult,
   StatusSnapshot,
+  TranscriptEntry,
+  TranscriptTool,
 } from "./types.ts";
 
 export interface ToolCallView {
@@ -74,9 +77,28 @@ export interface SessionViewState {
    * late stream events are dropped instead of reviving the busy state.
    */
   abandonedTurnId: string;
+  /**
+   * Absolute transcript index of the oldest loaded history row. Anything
+   * above it is fetched on demand with session/history; 0 means the whole
+   * chat is loaded (or the daemon predates paging).
+   */
+  historyStart: number;
+  /** Transcript length reported with the last snapshot or history page. */
+  historyTotal: number;
+  /** True while a history page request is in flight (single-flight guard). */
+  loadingHistory: boolean;
 }
 
 const MAX_COMPLETED_TURN_IDS = 64;
+
+/**
+ * Live tool output kept in full only for the most recent tool cards. Older
+ * cards keep a tail, matching the 16 KiB preview history pages carry, so a
+ * chat open for days does not hold every PTY frame it ever printed.
+ */
+export const LIVE_FULL_OUTPUT_TOOLS = 30;
+export const LIVE_OUTPUT_TAIL_CHARS = 16 * 1024;
+const LIVE_OUTPUT_TRIMMED_PREFIX = "… [earlier output trimmed]\n";
 
 function recordCompletedTurn(state: SessionViewState, turnId: string): void {
   if (!turnId) return;
@@ -139,7 +161,138 @@ export function createSessionState(handle: SessionHandle): SessionViewState {
     queued: [],
     cancelRequestedAtMs: 0,
     abandonedTurnId: "",
+    historyStart: 0,
+    historyTotal: 0,
+    loadingHistory: false,
   };
+}
+
+/**
+ * Maps one daemon transcript entry to a transcript row. The id is derived
+ * from the entry's absolute index so a page fetched later never collides
+ * with rows already on screen.
+ */
+export function transcriptEntryToItem(
+  entry: TranscriptEntry,
+  absoluteIndex: number,
+): TranscriptItem {
+  const id = `hist-${absoluteIndex}`;
+  if (entry.role === "plan" && entry.plan) {
+    return { kind: "plan", id, turnId: "", toolCallId: "", plan: { ...entry.plan } };
+  }
+  if (entry.role === "plan_proceed" && entry.plan) {
+    return { kind: "plan_proceed", id, plan: { ...entry.plan }, text: entry.text };
+  }
+  if (entry.role === "plan_feedback" && entry.plan) {
+    return { kind: "plan_feedback", id, plan: { ...entry.plan }, text: entry.text };
+  }
+  if (entry.role === "tool" && entry.tool) {
+    return { kind: "tool", id, turnId: "", tool: historicalToolView(entry.tool) };
+  }
+  if (entry.role === "assistant") {
+    return {
+      kind: "assistant",
+      id,
+      turnId: "",
+      reasoning: entry.reasoning ?? "",
+      text: entry.text,
+    };
+  }
+  if (entry.role === "info") {
+    return { kind: "info", id, text: entry.text };
+  }
+  const parsed = parsePlanResponse(entry.text);
+  if (parsed) {
+    return {
+      kind: parsed.kind === "feedback" ? "plan_feedback" : "plan_proceed",
+      id,
+      plan: parsed.card,
+      text: entry.text,
+    };
+  }
+  return { kind: "user", id, text: entry.text, imageCount: entry.imageCount ?? 0 };
+}
+
+function historicalToolView(t: TranscriptTool): ToolCallView {
+  const disp = formatToolDisplay(t.name, t.id);
+  const view: ToolCallView = {
+    id: t.id || `hist-tool-${t.name}`,
+    toolName: t.name,
+    displayName: disp.displayName,
+    mcpServer: disp.mcpServer,
+    badge: "",
+    summary: t.summary ?? "",
+    liveStatus: "",
+    state: t.status === "error" ? "error" : "done",
+    output: "",
+    outputRev: 0,
+    resultText: t.resultPreview ?? "",
+    diff: "",
+    isShell: disp.isShell,
+    isSubagent: disp.isSubagent,
+  };
+  if (t.exitCode !== undefined && t.exitCode !== null) view.exitCode = t.exitCode;
+  return view;
+}
+
+/** Rows fetched per "Load earlier" page; matches the daemon default. */
+export const HISTORY_PAGE_LIMIT = 80;
+/** Largest page the daemon accepts (protocol MaxTranscriptPageLimit). */
+export const HISTORY_MAX_PAGE_LIMIT = 200;
+/** "Load all" is offered only when this few rows remain, so it stays fast. */
+export const HISTORY_LOAD_ALL_MAX = 400;
+
+/**
+ * Picks the transcript tail size for a full resync so the user keeps roughly
+ * the depth they had already scrolled to instead of snapping back to one
+ * page. Bounded by the daemon's page cap.
+ */
+export function resyncTranscriptLimit(prev: SessionViewState | undefined): number {
+  if (!prev) return HISTORY_PAGE_LIMIT;
+  const loaded = prev.historyTotal - prev.historyStart;
+  return Math.min(HISTORY_MAX_PAGE_LIMIT, Math.max(HISTORY_PAGE_LIMIT, loaded));
+}
+
+/** Converts a page of entries starting at absolute index start into rows. */
+export function historyItems(entries: TranscriptEntry[], start: number): TranscriptItem[] {
+  return entries.map((entry, i) => transcriptEntryToItem(entry, start + i));
+}
+
+/**
+ * Prepends an older history page. Rows whose id is already present are
+ * dropped, so a repeated or overlapping page (a retry, or a cursor the
+ * daemon clamped after /undo) never duplicates messages. Returns the number
+ * of rows added.
+ */
+export function prependHistoryPage(
+  state: SessionViewState,
+  page: SessionHistoryResult,
+): number {
+  const have = new Set(state.items.map((it) => it.id));
+  const fresh = historyItems(page.entries ?? [], page.start).filter((it) => !have.has(it.id));
+  state.items = [...fresh, ...state.items];
+  state.historyStart = Math.max(0, Math.min(page.start, state.historyStart));
+  state.historyTotal = page.total;
+  return fresh.length;
+}
+
+/**
+ * Trims live output on all but the newest LIVE_FULL_OUTPUT_TOOLS tool cards
+ * to a tail, bounding memory for long-lived chats. Running cards are left
+ * alone.
+ */
+export function trimSettledToolOutput(state: SessionViewState): void {
+  let seen = 0;
+  for (let i = state.items.length - 1; i >= 0; i--) {
+    const item = state.items[i];
+    if (!item || item.kind !== "tool") continue;
+    seen++;
+    if (seen <= LIVE_FULL_OUTPUT_TOOLS || item.tool.state === "running") continue;
+    const out = item.tool.output;
+    if (out.length <= LIVE_OUTPUT_TAIL_CHARS + LIVE_OUTPUT_TRIMMED_PREFIX.length) continue;
+    item.tool.output = LIVE_OUTPUT_TRIMMED_PREFIX + out.slice(-LIVE_OUTPUT_TAIL_CHARS);
+    item.tool.outputRev++;
+  }
 }
 
 export function effectiveShowThinking(state: SessionViewState): boolean {
@@ -166,55 +319,24 @@ export function applySnapshotToSession(
   next.pendingInteractions = snap.pending ? [...snap.pending] : [];
   next.nextLocalId = (prev?.nextLocalId ?? 1) + 1;
 
-  for (const entry of snap.transcript) {
-    const id = `snap-${next.nextLocalId++}`;
-    if (entry.role === "plan" && entry.plan) {
-      next.items.push({
-        kind: "plan",
-        id,
-        turnId: "",
-        toolCallId: "",
-        plan: { ...entry.plan },
-      });
-    } else if (entry.role === "plan_proceed" && entry.plan) {
-      next.items.push({
-        kind: "plan_proceed",
-        id,
-        plan: { ...entry.plan },
-        text: entry.text,
-      });
-    } else if (entry.role === "plan_feedback" && entry.plan) {
-      next.items.push({
-        kind: "plan_feedback",
-        id,
-        plan: { ...entry.plan },
-        text: entry.text,
-      });
-    } else if (entry.role === "assistant") {
-      next.items.push({
-        kind: "assistant",
-        id,
-        turnId: "",
-        reasoning: "",
-        text: entry.text,
-      });
-    } else if (entry.role === "info") {
-      next.items.push({ kind: "info", id, text: entry.text });
-    } else {
-      const parsed = parsePlanResponse(entry.text);
-      if (parsed) {
-        next.items.push({
-          kind: parsed.kind === "feedback" ? "plan_feedback" : "plan_proceed",
-          id,
-          plan: parsed.card,
-          text: entry.text,
-        });
-      } else {
-        next.items.push({ kind: "user", id, text: entry.text, imageCount: 0 });
-      }
-    }
-  }
+  // A paging daemon reports where the tail starts; an older one sends the
+  // whole transcript with both counters omitted, which reads as start 0.
+  const transcript = snap.transcript ?? [];
+  next.historyStart = snap.transcriptStart ?? 0;
+  next.historyTotal = snap.totalTranscript ?? transcript.length;
+  next.items = historyItems(transcript, next.historyStart);
   return next;
+}
+
+/**
+ * Applies a status-only snapshot (omitTranscript) to an existing view: the
+ * handle, sequence cursor, and pending prompts refresh while rows, scroll
+ * position, and loaded history stay as they are.
+ */
+export function applyStatusSnapshot(state: SessionViewState, snap: SessionSnapshotResult): void {
+  state.handle = { ...snap.session, status: { ...snap.session.status } };
+  if (snap.latestSeq > state.latestSeq) state.latestSeq = snap.latestSeq;
+  state.pendingInteractions = snap.pending ? [...snap.pending] : [];
 }
 
 export function activateTurn(
@@ -544,6 +666,8 @@ export function applyDaemonEvent(
     }
     case "scrollback_reset": {
       state.items = [];
+      state.historyStart = 0;
+      state.historyTotal = 0;
       effects.scrollbackReset = true;
       break;
     }
@@ -678,6 +802,7 @@ export function applyDaemonEvent(
           item.tool.state = "done";
         }
       }
+      trimSettledToolOutput(state);
       break;
     }
     case "open_dialog": {

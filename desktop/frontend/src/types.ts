@@ -183,10 +183,24 @@ export interface PlanRespondResult {
   mode: string;
 }
 
+/** A settled tool call rebuilt from the session file (preview is capped). */
+export interface TranscriptTool {
+  id: string;
+  name: string;
+  summary?: string;
+  status: string;
+  exitCode?: number;
+  resultPreview?: string;
+  truncated?: boolean;
+}
+
 export interface TranscriptEntry {
   role: string;
   text: string;
   plan?: PlanCard | undefined;
+  reasoning?: string;
+  imageCount?: number;
+  tool?: TranscriptTool;
 }
 
 export interface SessionSnapshotResult {
@@ -194,7 +208,18 @@ export interface SessionSnapshotResult {
   latestSeq: number;
   activeTurn?: string;
   transcript: TranscriptEntry[];
+  /** Absolute index of transcript[0]; omitted when the whole chat is included. */
+  transcriptStart?: number;
+  /** Full transcript length; omitted by daemons that predate paging. */
+  totalTranscript?: number;
   pending?: InteractionPayload[];
+}
+
+export interface SessionHistoryResult {
+  entries: TranscriptEntry[];
+  start: number;
+  end: number;
+  total: number;
 }
 
 export interface ContentBlock {

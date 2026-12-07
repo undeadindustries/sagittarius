@@ -917,12 +917,26 @@ func (s *Service) SessionClose(ctx context.Context, sessionID string) error {
 	return err
 }
 
+// SessionSnapshot returns the session state with the daemon's default
+// transcript tail page.
 func (s *Service) SessionSnapshot(ctx context.Context, sessionID string) (*protocol.SessionSnapshotResult, error) {
+	return s.SessionSnapshotOpts(ctx, sessionID, 0, false)
+}
+
+// SessionSnapshotOpts returns the session state with a transcript tail of up
+// to limit entries (0 = daemon default). omitTranscript skips the transcript
+// for status-only refreshes (provider or prompt switches) so the frontend
+// does not rebuild rows it already has.
+func (s *Service) SessionSnapshotOpts(ctx context.Context, sessionID string, limit int, omitTranscript bool) (*protocol.SessionSnapshotResult, error) {
 	cli, _, err := s.ensureClient(ctx)
 	if err != nil {
 		return nil, err
 	}
-	snap, err := cli.SessionSnapshot(ctx, sessionID)
+	snap, err := cli.SessionSnapshotWithParams(ctx, protocol.SessionSnapshotParams{
+		SessionID:      sessionID,
+		Limit:          limit,
+		OmitTranscript: omitTranscript,
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -932,6 +946,16 @@ func (s *Service) SessionSnapshot(ctx context.Context, sessionID string) (*proto
 		}
 	}
 	return snap, nil
+}
+
+// SessionHistory returns the transcript page ending just before the absolute
+// index before, used when the user scrolls up past the loaded rows.
+func (s *Service) SessionHistory(ctx context.Context, sessionID string, before, limit int) (*protocol.SessionHistoryResult, error) {
+	cli, _, err := s.ensureClient(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return cli.SessionHistory(ctx, protocol.SessionHistoryParams{SessionID: sessionID, Before: before, Limit: limit})
 }
 
 func (s *Service) SessionYolo(ctx context.Context, sessionID string) (*protocol.SessionYoloResult, error) {

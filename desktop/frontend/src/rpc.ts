@@ -41,6 +41,7 @@ import type {
   SessionAttachResult,
   SessionHandle,
   SessionListResult,
+  SessionHistoryResult,
   SessionSnapshotResult,
   SessionYoloResult,
   SettingsGetResult,
@@ -163,6 +164,18 @@ export const rpc = {
   },
   sessionSnapshot(sessionId: string): Promise<SessionSnapshotResult> {
     return invoke<SessionSnapshotResult>("SessionSnapshot", sessionId);
+  },
+  /** Snapshot with a transcript tail of `limit` rows, or none at all. */
+  sessionSnapshotOpts(
+    sessionId: string,
+    limit: number,
+    omitTranscript: boolean,
+  ): Promise<SessionSnapshotResult> {
+    return invoke<SessionSnapshotResult>("SessionSnapshotOpts", sessionId, limit, omitTranscript);
+  },
+  /** Older transcript rows ending just before absolute index `before`. */
+  sessionHistory(sessionId: string, before: number, limit: number): Promise<SessionHistoryResult> {
+    return invoke<SessionHistoryResult>("SessionHistory", sessionId, before, limit);
   },
   sessionYolo(sessionId: string): Promise<SessionYoloResult> {
     return invoke<SessionYoloResult>("SessionYolo", sessionId);

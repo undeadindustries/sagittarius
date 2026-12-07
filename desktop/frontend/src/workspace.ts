@@ -78,8 +78,14 @@ import {
   appendOptimisticUserItem,
   applyDaemonEvent,
   applySnapshotToSession,
+  applyStatusSnapshot,
   effectiveShowThinking,
+  HISTORY_LOAD_ALL_MAX,
+  HISTORY_MAX_PAGE_LIMIT,
+  HISTORY_PAGE_LIMIT,
+  prependHistoryPage,
   removeTranscriptItem,
+  resyncTranscriptLimit,
   type SessionViewState,
   type TranscriptItem,
 } from "./state.ts";
@@ -224,6 +230,12 @@ export class WorkspaceController {
   private codeFontSize = DEFAULT_CODE_FONT_SIZE_PX;
 
   private renderQueued = false;
+  /**
+   * Set when a session is activated so the next render lands on the newest
+   * message regardless of where the previous chat was scrolled; it also keeps
+   * the scroll-to-top loader from firing on the stale offset.
+   */
+  private forceScrollBottom = false;
   private transcript!: TranscriptReconciler<HTMLElement>;
 
   // Persistent layout nodes so focus and scroll position are preserved across updates.
@@ -434,9 +446,24 @@ export class WorkspaceController {
     }
   }
 
+  /**
+   * Refreshes the active session's status after a settings change (provider,
+   * model, system prompt). Only the handle and pending prompts can change, so
+   * the transcript is not refetched: loaded history, tool cards, and the
+   * scroll position stay put.
+   */
   public async refreshActiveSessionSnapshot(): Promise<void> {
-    if (!this.activeSessionId) return;
-    await this.resyncSession(this.activeSessionId);
+    const sid = this.activeSessionId;
+    if (!sid) return;
+    try {
+      const snap = await rpc.sessionSnapshotOpts(sid, 0, true);
+      const cur = this.sessions.get(sid);
+      if (!cur) return;
+      applyStatusSnapshot(cur, snap);
+      this.scheduleRender();
+    } catch (err) {
+      this.showToast(`Session refresh failed: ${formatError(err)}`, true);
+    }
   }
 
   public async openAndSelectProject(
@@ -1030,8 +1057,13 @@ export class WorkspaceController {
     let state: SessionViewState;
     let attachRes: SessionAttachResult;
     try {
-      const snap = await rpc.sessionSnapshot(handle.sessionId);
-      state = applySnapshotToSession(this.sessions.get(handle.sessionId), snap);
+      const prev = this.sessions.get(handle.sessionId);
+      const snap = await rpc.sessionSnapshotOpts(
+        handle.sessionId,
+        resyncTranscriptLimit(prev),
+        false,
+      );
+      state = applySnapshotToSession(prev, snap);
       this.sessions.set(handle.sessionId, state);
       attachRes = await rpc.sessionAttach(handle.sessionId, snap.latestSeq);
     } catch (err) {
@@ -1058,6 +1090,7 @@ export class WorkspaceController {
 
     await this.refreshOperations(handle.sessionId);
     this.resetTranscriptView();
+    this.forceScrollBottom = true;
     this.scheduleRender();
 
     if (state.handle.needsOnboarding) {
@@ -1067,8 +1100,9 @@ export class WorkspaceController {
 
   private async resyncSession(sessionId: string): Promise<void> {
     try {
-      const snap = await rpc.sessionSnapshot(sessionId);
-      const updated = applySnapshotToSession(this.sessions.get(sessionId), snap);
+      const prev = this.sessions.get(sessionId);
+      const snap = await rpc.sessionSnapshotOpts(sessionId, resyncTranscriptLimit(prev), false);
+      const updated = applySnapshotToSession(prev, snap);
       this.sessions.set(sessionId, updated);
       await rpc.sessionAttach(sessionId, snap.latestSeq);
       this.invalidateSessionPlanTabs(sessionId);
@@ -1107,7 +1141,7 @@ export class WorkspaceController {
       // snapshot resolves, and its handle must not land on the new one.
       const sid = this.activeSessionId;
       if (sid) {
-        void rpc.sessionSnapshot(sid).then((snap) => {
+        void rpc.sessionSnapshotOpts(sid, 0, true).then((snap) => {
           const cur = this.sessions.get(sid);
           if (cur) {
             cur.handle = snap.session;
@@ -1213,11 +1247,13 @@ export class WorkspaceController {
     const lost: string[] = [];
     for (const sessionId of [...this.sessions.keys()]) {
       try {
-        const snap = await rpc.sessionSnapshot(sessionId);
-        this.sessions.set(
+        const prev = this.sessions.get(sessionId);
+        const snap = await rpc.sessionSnapshotOpts(
           sessionId,
-          applySnapshotToSession(this.sessions.get(sessionId), snap),
+          resyncTranscriptLimit(prev),
+          false,
         );
+        this.sessions.set(sessionId, applySnapshotToSession(prev, snap));
         await rpc.sessionAttach(sessionId, snap.latestSeq);
       } catch {
         lost.push(sessionId);
@@ -1496,6 +1532,9 @@ export class WorkspaceController {
       },
       [this.transcriptItemsEl, this.workingEl, this.interactionsEl],
     );
+    this.transcriptEl.addEventListener("scroll", () => this.onTranscriptScroll(), {
+      passive: true,
+    });
 
     // Composer footer
     this.completionsEl = el("div", {
@@ -2631,6 +2670,15 @@ export class WorkspaceController {
           ),
       });
     }
+    if (cur.historyStart > 0) {
+      const earlier = cur.historyStart;
+      const loading = cur.loadingHistory;
+      entries.push({
+        id: "__load_earlier__",
+        signature: `${earlier}:${loading}`,
+        build: () => this.buildLoadEarlierRow(sessionId, earlier, loading),
+      });
+    }
     const showThinking = effectiveShowThinking(cur);
     for (const item of cur.items) {
       if (
@@ -2657,9 +2705,104 @@ export class WorkspaceController {
       );
     }
 
-    if (nearBottom) {
+    if (nearBottom || this.forceScrollBottom) {
+      this.forceScrollBottom = false;
       this.transcriptEl.scrollTop = this.transcriptEl.scrollHeight;
     }
+  }
+
+  /** Scroll offset (px) from the top at which the next history page loads. */
+  private static readonly HISTORY_PREFETCH_PX = 180;
+
+  /**
+   * Loads the next older page as the user nears the top, so scrolling back
+   * through a long chat feels continuous. The button row covers chats too
+   * short to scroll.
+   */
+  private onTranscriptScroll(): void {
+    if (this.forceScrollBottom) return;
+    if (this.transcriptEl.scrollTop >= WorkspaceController.HISTORY_PREFETCH_PX) return;
+    const cur = this.getActiveSession();
+    if (!cur || cur.historyStart <= 0 || cur.loadingHistory) return;
+    void this.loadEarlierHistory(cur.handle.sessionId, false);
+  }
+
+  private buildLoadEarlierRow(sessionId: string, earlier: number, loading: boolean): HTMLElement {
+    const noun = earlier === 1 ? "message" : "messages";
+    const row = el("div", { className: "sag-load-earlier" }, [
+      el("span", {
+        className: "text-secondary small",
+        text: loading ? "Loading earlier messages…" : `${earlier} earlier ${noun}`,
+      }),
+    ]);
+    if (!loading) {
+      row.appendChild(
+        btn("Load earlier", "btn btn-sm btn-outline-secondary", () => {
+          void this.loadEarlierHistory(sessionId, false);
+        }),
+      );
+      if (earlier <= HISTORY_LOAD_ALL_MAX) {
+        row.appendChild(
+          btn("Load all", "btn btn-sm btn-link", () => {
+            void this.loadEarlierHistory(sessionId, true);
+          }),
+        );
+      }
+    }
+    return row;
+  }
+
+  /**
+   * Fetches older transcript rows and prepends them while holding the
+   * viewport on the message the user was reading. Single-flight per session;
+   * a page that arrives after the session changed or after the cursor moved
+   * (resync, /clear) is dropped. With all=true it keeps paging until the
+   * start of the chat, stopping if the daemon stops making progress.
+   */
+  private async loadEarlierHistory(sessionId: string, all: boolean): Promise<void> {
+    const state = this.sessions.get(sessionId);
+    if (!state || state.loadingHistory || state.historyStart <= 0) return;
+    state.loadingHistory = true;
+    this.scheduleRender();
+    try {
+      do {
+        const before = state.historyStart;
+        const limit = all ? HISTORY_MAX_PAGE_LIMIT : HISTORY_PAGE_LIMIT;
+        const page = await rpc.sessionHistory(sessionId, before, limit);
+        if (this.sessions.get(sessionId) !== state || state.historyStart !== before) return;
+        // No progress means the daemon has nothing older; stop, don't spin.
+        if (page.start >= before) return;
+        this.prependAnchored(sessionId, () => {
+          prependHistoryPage(state, page);
+          // Settle the row inside the anchored render so its final height
+          // is measured, not swapped in a frame later above the viewport.
+          if (!all || state.historyStart <= 0) state.loadingHistory = false;
+        });
+      } while (all && state.historyStart > 0);
+    } catch (err) {
+      this.showToast(`Loading earlier messages failed: ${formatError(err)}`, true);
+    } finally {
+      state.loadingHistory = false;
+      if (this.sessions.get(sessionId) === state) this.scheduleRender();
+    }
+  }
+
+  /**
+   * Applies a mutation that adds rows above the viewport, renders it right
+   * away, and shifts scrollTop by the height added so the visible message
+   * does not move. Non-active sessions just mutate.
+   */
+  private prependAnchored(sessionId: string, mutate: () => void): void {
+    if (sessionId !== this.activeSessionId) {
+      mutate();
+      return;
+    }
+    const prevHeight = this.transcriptEl.scrollHeight;
+    const prevTop = this.transcriptEl.scrollTop;
+    mutate();
+    this.renderTranscriptAndInteractions();
+    const grown = this.transcriptEl.scrollHeight - prevHeight;
+    this.transcriptEl.scrollTop = prevTop + grown;
   }
 
   /**
@@ -3903,7 +4046,7 @@ export class WorkspaceController {
         value: effort,
         clear: effort === "",
       });
-      const snap = await rpc.sessionSnapshot(sid);
+      const snap = await rpc.sessionSnapshotOpts(sid, 0, true);
       const live = this.sessions.get(sid);
       if (live) {
         live.handle = snap.session;

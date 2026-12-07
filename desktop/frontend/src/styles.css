@@ -525,6 +525,17 @@ body {
   min-height: 0;
 }
 
+/* Fixed height so swapping "Loading…" for the buttons never shifts the
+   rows below while the viewport is anchored during a history prepend. */
+.sag-load-earlier {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.6rem;
+  height: 2.25rem;
+  margin-bottom: 0.9rem;
+}
+
 .sag-msg-user {
   background-color: var(--sag-bg-elevated);
   border: 1px solid var(--sag-border);
