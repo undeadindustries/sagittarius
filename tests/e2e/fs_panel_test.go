@@ -76,6 +76,9 @@ func TestE2E_MockDaemonWorkspaceFSFlow(t *testing.T) {
 		t.Fatal("InitializeResult.Capabilities.FS = false, want true")
 	}
 
+	if _, err := cli.ProjectOpen(ctx, work); err != nil {
+		t.Fatalf("ProjectOpen: %v", err)
+	}
 	ref := protocol.FSRef{Root: work}
 
 	// 1. Create file and write CRLF + BOM content.

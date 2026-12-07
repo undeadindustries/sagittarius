@@ -643,3 +643,33 @@ func TestHostBackendTrashDirectoryBytesAndRefcountedClose(t *testing.T) {
 		t.Fatalf("release count after worker exit = %d, want 1", got)
 	}
 }
+
+func TestLocalTrashMultiItemPreflightDoesNotLoseEarlierItems(t *testing.T) {
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "keep.txt"), []byte("keep-me"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	b, err := fsservice.OpenLocal(root, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = b.Close() })
+
+	_, err = b.Trash(context.Background(), protocol.FSTrashParams{
+		Paths: []string{"keep.txt", "does-not-exist.txt"},
+	})
+	if err == nil {
+		t.Fatal("expected Trash to fail when second item does not exist")
+	}
+	got, rErr := os.ReadFile(filepath.Join(root, "keep.txt"))
+	if rErr != nil || string(got) != "keep-me" {
+		t.Fatalf("keep.txt should remain intact after failed batch trash: data=%q err=%v", got, rErr)
+	}
+	listed, lErr := b.TrashList(context.Background())
+	if lErr != nil {
+		t.Fatalf("TrashList: %v", lErr)
+	}
+	if len(listed.Items) != 0 {
+		t.Fatalf("expected empty trash after failed batch, got %+v", listed.Items)
+	}
+}

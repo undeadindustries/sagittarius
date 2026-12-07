@@ -288,32 +288,42 @@ export class QuickOpenController {
   }
 
   private async ensureIndexLoaded(): Promise<void> {
-    const curEpoch = this.cb.fsClient.epoch();
-    if (this.cachedPaths !== null && this.cachedEpoch === curEpoch) {
-      return;
-    }
-    if (this.loadingPromise) {
-      await this.loadingPromise;
-      return;
-    }
-    this.loadingPromise = (async () => {
-      try {
-        const res = await this.cb.fsClient.index();
-        if (res && this.cb.fsClient.epoch() === curEpoch) {
-          this.cachedEpoch = curEpoch;
-          this.cachedPaths = res.paths ?? [];
-          this.cachedTruncated = Boolean(res.truncated);
-        }
-      } catch (err) {
-        this.cb.onToast(`Quick Open index failed: ${formatError(err)}`, true);
-        if (this.cachedPaths === null) {
-          this.cachedPaths = [];
-        }
-      } finally {
-        this.loadingPromise = null;
+    while (true) {
+      const curEpoch = this.cb.fsClient.epoch();
+      if (this.cachedPaths !== null && this.cachedEpoch === curEpoch) {
+        return;
       }
-    })();
-    await this.loadingPromise;
+      if (this.loadingPromise) {
+        await this.loadingPromise;
+        continue;
+      }
+      let run: Promise<void> | null = null;
+      run = (async () => {
+        try {
+          const res = await this.cb.fsClient.index();
+          if (res && this.cb.fsClient.epoch() === curEpoch) {
+            this.cachedEpoch = curEpoch;
+            this.cachedPaths = res.paths ?? [];
+            this.cachedTruncated = Boolean(res.truncated);
+          }
+        } catch (err) {
+          this.cb.onToast(`Quick Open index failed: ${formatError(err)}`, true);
+          if (this.cb.fsClient.epoch() === curEpoch && this.cachedPaths === null) {
+            this.cachedEpoch = curEpoch;
+            this.cachedPaths = [];
+          }
+        } finally {
+          if (this.loadingPromise === run) {
+            this.loadingPromise = null;
+          }
+        }
+      })();
+      this.loadingPromise = run;
+      await run;
+      if (this.cb.fsClient.epoch() === curEpoch) {
+        return;
+      }
+    }
   }
 }
 

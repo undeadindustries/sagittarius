@@ -435,7 +435,8 @@ func (b *HostBackend) Rename(ctx context.Context, in protocol.FSRenameParams) (*
 		if fErr != nil {
 			return nil, fErr
 		}
-		if _, lErr := b.host.Lstat(fromAbs); lErr != nil {
+		fromFI, lErr := b.host.Lstat(fromAbs)
+		if lErr != nil {
 			return nil, mapFSError("rename", fromRel, lErr)
 		}
 
@@ -444,8 +445,11 @@ func (b *HostBackend) Rename(ctx context.Context, in protocol.FSRenameParams) (*
 			return nil, tErr
 		}
 		if !in.Overwrite {
-			if _, lErr := b.host.Lstat(toAbs); lErr == nil {
-				if !strings.EqualFold(fromRel, toRel) {
+			if toFI, lErr := b.host.Lstat(toAbs); lErr == nil {
+				sameCaseFile := fromRel == toRel ||
+					(strings.EqualFold(fromRel, toRel) &&
+						(os.SameFile(fromFI, toFI) || !b.hostExactPathExists(toRel)))
+				if !sameCaseFile {
 					return nil, rpcErrWithKind(protocol.ErrCodeFSConflict, "exist", fmt.Sprintf("rename %s -> %s: destination already exists", fromRel, toRel))
 				}
 			}
@@ -700,4 +704,34 @@ func (b *HostBackend) resolveNewTargetAbs(rel string) (string, error) {
 		return "", err
 	}
 	return cur, nil
+}
+
+// hostExactPathExists checks whether every path component of rel exists with
+// exact byte-for-byte casing on b.host. On case-sensitive filesystems (e.g.
+// Linux remotes) where both "Makefile" and "makefile" exist, this returns true
+// so case-only renames do not silently clobber a distinct file; on
+// case-insensitive filesystems where only "Makefile" exists, querying
+// "makefile" returns false so a case-only rename of the same file succeeds.
+func (b *HostBackend) hostExactPathExists(rel string) bool {
+	parts := strings.Split(rel, "/")
+	cur := b.ws.Root()
+	for _, seg := range parts {
+		entries, err := b.host.ReadDir(cur)
+		if err != nil {
+			// Fail closed: treat an unreadable directory as a potential conflict.
+			return true
+		}
+		found := false
+		for _, e := range entries {
+			if e.Name() == seg {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return false
+		}
+		cur = joinHostPath(b.windows, cur, seg)
+	}
+	return true
 }

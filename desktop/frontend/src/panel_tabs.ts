@@ -280,8 +280,36 @@ export class PanelTabStore {
     }
 
     if (targetIds.size > 0) {
-      // Evict any stale (e.g. deleted) tab already occupying a destination ID.
-      this.tabs = this.tabs.filter((t) => remappingSet.has(t) || !targetIds.has(t.id));
+      // Preserve colliding dirty tabs under a detached ID so unsaved edits are
+      // never silently discarded; evict only clean stale tabs at destination IDs.
+      const nextTabs: PanelTabDescriptor[] = [];
+      for (const t of this.tabs) {
+        if (remappingSet.has(t) || !targetIds.has(t.id)) {
+          nextTabs.push(t);
+          continue;
+        }
+        if (t.dirty) {
+          const oldId = t.id;
+          let seq = 1;
+          let preservedId = `${oldId}#unsaved-${seq}`;
+          while (this.tabs.some((other) => other.id === preservedId) || targetIds.has(preservedId)) {
+            seq++;
+            preservedId = `${oldId}#unsaved-${seq}`;
+          }
+          t.id = preservedId;
+          t.deleted = true;
+          t.preview = false;
+          t.title = `${baseNameOfRel(t.path ?? t.title)} (unsaved)`;
+          if (this.activeId === oldId) {
+            this.activeId = preservedId;
+          }
+          this.backStack = this.backStack.map((id) => (id === oldId ? preservedId : id));
+          this.forwardStack = this.forwardStack.map((id) => (id === oldId ? preservedId : id));
+          remapped.push({ oldId, newId: preservedId, newPath: t.path ?? "" });
+          nextTabs.push(t);
+        }
+      }
+      this.tabs = nextTabs;
     }
 
     for (const tab of this.tabs) {

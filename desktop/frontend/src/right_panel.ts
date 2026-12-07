@@ -654,7 +654,10 @@ export class RightPanel {
     }
     for (const destId of targetDestIds) {
       if (!movingSourceIds.has(destId) && this.controllers.has(destId)) {
-        this.disposeTabController(destId);
+        const destTab = this.tabStore.getTabs().find((t) => t.id === destId);
+        if (!destTab?.dirty) {
+          this.disposeTabController(destId);
+        }
       }
     }
 

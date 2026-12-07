@@ -178,3 +178,74 @@ test("WorkspaceFileOpsHistory rolls back partial batch-rename undo on conflict a
   assert.ok(applied);
   assert.equal(files.has("src/second.ts"), false);
 });
+
+test("WorkspaceFileOpsHistory serializes concurrent undo calls and rewrites partial trash restores", async () => {
+  const order = [];
+  const hist = new WorkspaceFileOpsHistory();
+  const ws = "/repo";
+
+  hist.record(ws, { kind: "create", createdPath: "first.txt", entryKind: "file" });
+  hist.record(ws, { kind: "create", createdPath: "second.txt", entryKind: "file" });
+
+  let releaseFirst;
+  const gate = new Promise((r) => {
+    releaseFirst = r;
+  });
+  const slowDriver = {
+    async create() {},
+    async rename() {},
+    async copy() {},
+    async trash(paths) {
+      order.push(`start:${paths[0]}`);
+      if (paths[0] === "second.txt") {
+        await gate;
+      }
+      order.push(`end:${paths[0]}`);
+      return paths.map((p, i) => ({ path: p, trashId: `t-${i}` }));
+    },
+    async restore() {
+      return { restoredPaths: [], conflicts: [] };
+    },
+  };
+
+  const p1 = hist.undo(ws, slowDriver);
+  const p2 = hist.undo(ws, slowDriver);
+  releaseFirst();
+  await Promise.all([p1, p2]);
+  assert.deepEqual(order, [
+    "start:second.txt",
+    "end:second.txt",
+    "start:first.txt",
+    "end:first.txt",
+  ]);
+
+  // Partial restore: a.txt restores, b.txt conflicts -> retry only asks for b's trashId.
+  const restoreCalls = [];
+  const partialDriver = {
+    async create() {},
+    async rename() {},
+    async copy() {},
+    async trash() {
+      return [];
+    },
+    async restore(ids) {
+      restoreCalls.push([...ids]);
+      if (ids.length === 2) {
+        return { restoredPaths: ["a.txt"], conflicts: ["b.txt"] };
+      }
+      return { restoredPaths: ["b.txt"], conflicts: [] };
+    },
+  };
+
+  hist.record(ws, {
+    kind: "trash",
+    trashed: [
+      { path: "a.txt", trashId: "t-a" },
+      { path: "b.txt", trashId: "t-b" },
+    ],
+  });
+
+  await assert.rejects(() => hist.undo(ws, partialDriver), /b\.txt already exists/);
+  await hist.undo(ws, partialDriver);
+  assert.deepEqual(restoreCalls, [["t-a", "t-b"], ["t-b"]]);
+});

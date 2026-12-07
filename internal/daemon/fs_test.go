@@ -66,7 +66,19 @@ func TestDaemonFSRPCWithoutSessionAndConfinement(t *testing.T) {
 
 	ref := protocol.FSRef{Root: workDir}
 
-	// Works with zero open sessions.
+	// Unregistered directories must be rejected before project/open.
+	if _, err := cli.FSList(ctx, protocol.FSListParams{Ref: ref}); !client.IsRPCErrorCode(err, protocol.ErrCodeWorkspaceReq) {
+		t.Fatalf("expected ErrCodeWorkspaceReq on unregistered root, got %v", err)
+	}
+	if _, err := cli.FSRead(ctx, protocol.FSReadParams{Ref: protocol.FSRef{Root: parent}, Path: "secret.txt"}); !client.IsRPCErrorCode(err, protocol.ErrCodeWorkspaceReq) {
+		t.Fatalf("expected ErrCodeWorkspaceReq on arbitrary parent root, got %v", err)
+	}
+
+	if _, err := cli.ProjectOpen(ctx, workDir); err != nil {
+		t.Fatalf("ProjectOpen: %v", err)
+	}
+
+	// Works with zero open sessions once registered via project/open.
 	listRes, err := cli.FSList(ctx, protocol.FSListParams{Ref: ref})
 	if err != nil {
 		t.Fatalf("FSList: %v", err)
@@ -281,6 +293,12 @@ func TestDaemonFSStagedUploadLifecycleAndWorkspaceIsolation(t *testing.T) {
 
 	refA := protocol.FSRef{Root: workA}
 	refB := protocol.FSRef{Root: workB}
+	if _, err := cli.ProjectOpen(ctx, workA); err != nil {
+		t.Fatalf("ProjectOpen(workA): %v", err)
+	}
+	if _, err := cli.ProjectOpen(ctx, workB); err != nil {
+		t.Fatalf("ProjectOpen(workB): %v", err)
+	}
 
 	beginRes, err := cli.FSWriteBegin(ctx, protocol.FSWriteBeginParams{
 		Ref:       refA,

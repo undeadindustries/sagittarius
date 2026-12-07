@@ -393,6 +393,9 @@ func (s *Server) openFSBackend(ctx context.Context, ref protocol.FSRef, needGitE
 		return nil, err
 	}
 	if !ws.IsRemote() {
+		if err := s.requireAuthorizedWorkspace(ws); err != nil {
+			return nil, err
+		}
 		s.maybeScheduleTrashSweep(ref, ws.Key(), ws.Root)
 		var baseEnv []string
 		if needGitEnv && !s.opts.SkipLoginShellEnv && s.envCache != nil {
@@ -406,6 +409,9 @@ func (s *Server) openFSBackend(ctx context.Context, ref protocol.FSRef, needGitE
 		return nil, err
 	}
 	ws.HostID = resolvedID
+	if err := s.requireAuthorizedWorkspace(ws); err != nil {
+		return nil, err
+	}
 	if err := s.ensureRemoteBinary(ctx, ws.HostID, prof); err != nil {
 		return nil, err
 	}
@@ -496,6 +502,9 @@ func (s *Server) openFSBackendNoSweep(ctx context.Context, ref protocol.FSRef) (
 		return nil, err
 	}
 	if !ws.IsRemote() {
+		if err := s.requireAuthorizedWorkspace(ws); err != nil {
+			return nil, err
+		}
 		return fsservice.OpenLocal(ws.Root, nil)
 	}
 	prof, resolvedID, err := s.lookupRemoteProfile(ws.HostID)
@@ -503,6 +512,9 @@ func (s *Server) openFSBackendNoSweep(ctx context.Context, ref protocol.FSRef) (
 		return nil, err
 	}
 	ws.HostID = resolvedID
+	if err := s.requireAuthorizedWorkspace(ws); err != nil {
+		return nil, err
+	}
 	if err := s.ensureRemoteBinary(ctx, ws.HostID, prof); err != nil {
 		return nil, err
 	}
@@ -620,4 +632,31 @@ func (s *Server) maybeForwardBrainRemoteFS(ctx context.Context, method string, r
 		return nil, true, err
 	}
 	return resBytes, true, nil
+}
+
+// requireAuthorizedWorkspace rejects fs/* requests targeting arbitrary
+// directories that have neither an active session nor a registration in
+// projects.json (via project/open). This prevents CapRead clients or untrusted
+// callers from reading arbitrary host paths outside known workspaces.
+func (s *Server) requireAuthorizedWorkspace(ws storage.Workspace) error {
+	wantKey := ws.Key()
+	s.mu.Lock()
+	for _, ms := range s.sessions {
+		if ms.workspaceKey() == wantKey {
+			s.mu.Unlock()
+			return nil
+		}
+	}
+	s.mu.Unlock()
+
+	projects, err := storage.ListProjects()
+	if err == nil {
+		if _, ok := projects[wantKey]; ok {
+			return nil
+		}
+	}
+	return &jsonrpc.RPCError{
+		Code:    protocol.ErrCodeWorkspaceReq,
+		Message: fmt.Sprintf("workspace %q is not an open or registered project; call project/open first", wantKey),
+	}
 }

@@ -92,8 +92,19 @@ interface WorkspaceStacks {
  * Per-workspace bounded undo/redo stack for file-tree operations (kept in memory
  * until the app quits, capped by `files.undoSteps`).
  */
+class PartialUndoError extends Error {
+  public readonly remainingOp: FileOpRecord | null;
+
+  constructor(message: string, remainingOp: FileOpRecord | null) {
+    super(message);
+    this.name = "PartialUndoError";
+    this.remainingOp = remainingOp;
+  }
+}
+
 export class WorkspaceFileOpsHistory {
   private readonly stacks = new Map<string, WorkspaceStacks>();
+  private readonly locks = new Map<string, Promise<unknown>>();
   private maxSteps = DEFAULT_UNDO_STEPS;
 
   public setMaxSteps(steps: number): void {
@@ -130,7 +141,46 @@ export class WorkspaceFileOpsHistory {
   }
 
   /** Executes the inverse of the top undo operation; preserves stack entry on conflict/error. */
-  public async undo(wsKey: string, driver: FileOpsDriver): Promise<FileOpRecord | null> {
+  public undo(wsKey: string, driver: FileOpsDriver): Promise<FileOpRecord | null> {
+    return this.serialize(wsKey, () => this.undoLocked(wsKey, driver));
+  }
+
+  /** Executes undo only when expectedOp is still at the top of wsKey's undo stack. */
+  public undoSpecific(
+    wsKey: string,
+    expectedOp: FileOpRecord,
+    driver: FileOpsDriver,
+  ): Promise<FileOpRecord | null> {
+    return this.serialize(wsKey, async () => {
+      if (this.peekUndo(wsKey) !== expectedOp) {
+        return null;
+      }
+      return this.undoLocked(wsKey, driver);
+    });
+  }
+
+  /** Re-applies the top redo operation; preserves stack entry on conflict/error. */
+  public redo(wsKey: string, driver: FileOpsDriver): Promise<FileOpRecord | null> {
+    return this.serialize(wsKey, async () => {
+      const s = this.stacks.get(wsKey);
+      const op = s?.redo.pop();
+      if (!s || !op) return null;
+
+      try {
+        const updated = await executeForwardAgain(op, driver);
+        s.undo.push(updated);
+        if (s.undo.length > this.maxSteps) {
+          s.undo.splice(0, s.undo.length - this.maxSteps);
+        }
+        return updated;
+      } catch (err) {
+        s.redo.push(op);
+        throw err;
+      }
+    });
+  }
+
+  private async undoLocked(wsKey: string, driver: FileOpsDriver): Promise<FileOpRecord | null> {
     const s = this.stacks.get(wsKey);
     const op = s?.undo.pop();
     if (!s || !op) return null;
@@ -140,40 +190,31 @@ export class WorkspaceFileOpsHistory {
       s.redo.push(updated);
       return updated;
     } catch (err) {
-      s.undo.push(op);
-      throw err;
-    }
-  }
-
-  /** Executes undo only when expectedOp is still at the top of wsKey's undo stack. */
-  public async undoSpecific(
-    wsKey: string,
-    expectedOp: FileOpRecord,
-    driver: FileOpsDriver,
-  ): Promise<FileOpRecord | null> {
-    if (this.peekUndo(wsKey) !== expectedOp) {
-      return null;
-    }
-    return this.undo(wsKey, driver);
-  }
-
-  /** Re-applies the top redo operation; preserves stack entry on conflict/error. */
-  public async redo(wsKey: string, driver: FileOpsDriver): Promise<FileOpRecord | null> {
-    const s = this.stacks.get(wsKey);
-    const op = s?.redo.pop();
-    if (!s || !op) return null;
-
-    try {
-      const updated = await executeForwardAgain(op, driver);
-      s.undo.push(updated);
-      if (s.undo.length > this.maxSteps) {
-        s.undo.splice(0, s.undo.length - this.maxSteps);
+      if (err instanceof PartialUndoError) {
+        if (err.remainingOp) {
+          s.undo.push(err.remainingOp);
+        }
+      } else {
+        s.undo.push(op);
       }
-      return updated;
-    } catch (err) {
-      s.redo.push(op);
       throw err;
     }
+  }
+
+  private serialize<T>(wsKey: string, fn: () => Promise<T>): Promise<T> {
+    const prev = this.locks.get(wsKey) ?? Promise.resolve();
+    const next = prev.then(fn, fn);
+    const settled = next.then(
+      () => undefined,
+      () => undefined,
+    );
+    this.locks.set(wsKey, settled);
+    void settled.then(() => {
+      if (this.locks.get(wsKey) === settled) {
+        this.locks.delete(wsKey);
+      }
+    });
+    return next;
   }
 
   private ensure(wsKey: string): WorkspaceStacks {
@@ -218,7 +259,12 @@ async function executeInverse(op: FileOpRecord, driver: FileOpsDriver): Promise<
       const ids = op.trashed.map((t) => t.trashId).filter(Boolean);
       const res = await driver.restore(ids);
       if (res.conflicts.length > 0) {
-        throw new Error(`Can't undo delete: ${res.conflicts[0]} already exists on disk.`);
+        const restoredSet = new Set(res.restoredPaths);
+        const remaining = op.trashed.filter((t) => !restoredSet.has(t.path));
+        throw new PartialUndoError(
+          `Can't undo delete: ${res.conflicts[0]} already exists on disk.`,
+          remaining.length > 0 ? { kind: "trash", trashed: remaining } : null,
+        );
       }
       return op;
     }
@@ -241,7 +287,14 @@ async function executeInverse(op: FileOpRecord, driver: FileOpsDriver): Promise<
       if (replaceIds.length > 0) {
         const res = await driver.restore(replaceIds);
         if (res.conflicts.length > 0) {
-          throw new Error(`Can't restore replaced file: ${res.conflicts[0]} already exists.`);
+          const restoredSet = new Set(res.restoredPaths);
+          const remaining = op.replaced
+            .filter((r) => !restoredSet.has(r.path))
+            .map((r) => ({ path: r.path, trashId: r.trashId }));
+          throw new PartialUndoError(
+            `Can't restore replaced file: ${res.conflicts[0]} already exists.`,
+            remaining.length > 0 ? { kind: "trash", trashed: remaining } : null,
+          );
         }
       }
       return {

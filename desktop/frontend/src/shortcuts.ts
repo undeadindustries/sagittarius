@@ -192,24 +192,52 @@ export function cycleModelTarget<T extends CyclableModel>(
 /** Window inside which a repeat of the same action counts as a duplicate. */
 export const SHORTCUT_DEDUPE_MS = 150;
 
+/** Origin of a shortcut trigger, used to collapse menu+keydown echo pairs without dropping rapid repeats. */
+export type ShortcutSource = "menu" | "keydown";
+
 /**
- * Drops an action that repeats within SHORTCUT_DEDUPE_MS, so a menu
- * accelerator and the keydown listener firing for one press run it once.
- * Toggles (yolo, thinking) would otherwise flip twice and look broken.
+ * Drops a cross-source echo (native menu accelerator + webview keydown for one
+ * keypress) within SHORTCUT_DEDUPE_MS, while allowing genuine rapid repeats
+ * from the same source (e.g. holding or double-tapping Cmd-Z in an editor).
  */
 export class ShortcutDeduper {
-  private readonly lastRun = new Map<string, number>();
+  private readonly lastRun = new Map<string, { at: number; source: ShortcutSource }>();
+
+  /** Records an action run from `source` without suppressing it. */
+  record(action: string, nowMs: number, source: ShortcutSource): void {
+    this.lastRun.set(action, { at: nowMs, source });
+  }
+
+  /**
+   * Returns true and consumes the entry when `action` was recently triggered by
+   * `source` within SHORTCUT_DEDUPE_MS. One-shot consumption ensures one menu
+   * event suppresses at most one trailing keydown echo.
+   */
+  consumeRecentFrom(action: string, source: ShortcutSource, nowMs: number): boolean {
+    const prev = this.lastRun.get(action);
+    if (!prev || prev.source !== source || nowMs - prev.at >= SHORTCUT_DEDUPE_MS) {
+      return false;
+    }
+    this.lastRun.delete(action);
+    return true;
+  }
 
   /** Returns true when the action has not run within SHORTCUT_DEDUPE_MS without mutating state. */
   canRunWithoutRecording(action: string, nowMs: number): boolean {
     const prev = this.lastRun.get(action);
-    return prev === undefined || nowMs - prev >= SHORTCUT_DEDUPE_MS;
+    return prev === undefined || nowMs - prev.at >= SHORTCUT_DEDUPE_MS;
   }
 
-  /** Returns true when the action should run now and records the time. */
-  shouldRun(action: string, nowMs: number): boolean {
-    if (!this.canRunWithoutRecording(action, nowMs)) return false;
-    this.lastRun.set(action, nowMs);
+  /** Returns true when the action should run now and records the time and source. */
+  shouldRun(action: string, nowMs: number, source: ShortcutSource = "menu"): boolean {
+    const prev = this.lastRun.get(action);
+    if (prev !== undefined && nowMs - prev.at < SHORTCUT_DEDUPE_MS) {
+      const isEditUndoRedo = action === "edit-undo" || action === "edit-redo";
+      if (prev.source !== source || !isEditUndoRedo) {
+        return false;
+      }
+    }
+    this.lastRun.set(action, { at: nowMs, source });
     return true;
   }
 }

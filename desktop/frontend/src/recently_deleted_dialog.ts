@@ -67,6 +67,7 @@ export interface RecentlyDeletedDialogDeps {
   workspaceLabel: string;
   listTrash(): Promise<FSTrashEntry[]>;
   restoreItems(trashIds: string[], overwrite: boolean): Promise<{ restoredPaths: string[]; conflicts: string[] }>;
+  trashExistingPath(relPath: string): Promise<void>;
   purgeItems(trashIds: string[]): Promise<void>;
   onRestored(restoredPaths: string[]): void;
   onToast(msg: string, isError?: boolean): void;
@@ -190,13 +191,14 @@ export function openRecentlyDeletedDialog(deps: RecentlyDeletedDialogDeps): void
       if (res.conflicts.length > 0) {
         const overwrite = await confirmAction({
           title: `Replace existing "${item.path}"?`,
-          body: `A file or folder now exists at "${item.path}". Replacing it will overwrite the current item.`,
+          body: `A file or folder now exists at "${item.path}". The current item will be moved to project trash before restoring.`,
           confirmLabel: "Replace",
           danger: true,
         });
         if (!overwrite) return;
-        const forced = await deps.restoreItems([item.trashId], true);
-        deps.onRestored(forced.restoredPaths);
+        await deps.trashExistingPath(item.path);
+        const restored = await deps.restoreItems([item.trashId], false);
+        deps.onRestored(restored.restoredPaths);
       } else {
         deps.onRestored(res.restoredPaths);
       }

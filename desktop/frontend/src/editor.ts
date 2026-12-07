@@ -198,7 +198,7 @@ export class FileEditorTab implements PanelBodyTab {
 
   private loaded = false;
   private loading = false;
-  private savingCount = 0;
+  private activeSavePromise: Promise<boolean> | null = null;
   private wordWrap = false;
   private isDirty = false;
   private suppressDirtyEvent = false;
@@ -308,11 +308,34 @@ export class FileEditorTab implements PanelBodyTab {
 
   /** Saves the current buffer when editable, honoring optimistic `ifHash` unless `forceOverwrite` is true. */
   public async save(forceOverwrite = false): Promise<boolean> {
-    if (!this.opts.editable || !this.opts.saveFile || !this.view || this.savingCount > 0) {
+    if (!this.opts.editable || !this.opts.saveFile || !this.view) {
+      return false;
+    }
+    if (this.activeSavePromise) {
+      const prevOk = await this.activeSavePromise;
+      if (!prevOk && !forceOverwrite) {
+        return false;
+      }
+      if (!this.view || (!this.isDirty && !forceOverwrite)) {
+        return prevOk;
+      }
+    }
+    const run = this.executeSave(forceOverwrite);
+    this.activeSavePromise = run;
+    try {
+      return await run;
+    } finally {
+      if (this.activeSavePromise === run) {
+        this.activeSavePromise = null;
+      }
+    }
+  }
+
+  private async executeSave(forceOverwrite: boolean): Promise<boolean> {
+    if (!this.opts.editable || !this.opts.saveFile || !this.view) {
       return false;
     }
     const savedText = this.view.state.doc.toString();
-    this.savingCount++;
     try {
       const res = await this.opts.saveFile({
         relPath: this.relPath,
@@ -339,8 +362,6 @@ export class FileEditorTab implements PanelBodyTab {
       }
       this.opts.onToast?.(`Save failed: ${msg}`, true);
       return false;
-    } finally {
-      this.savingCount--;
     }
   }
 
@@ -350,7 +371,7 @@ export class FileEditorTab implements PanelBodyTab {
    * or shows a non-destructive conflict banner on dirty buffers.
    */
   public async notifyExternalChange(observedMtimeNano?: number | undefined): Promise<void> {
-    if (!this.loaded || this.loading || this.savingCount > 0) return;
+    if (!this.loaded || this.loading || this.activeSavePromise !== null) return;
     try {
       if (
         observedMtimeNano !== undefined &&

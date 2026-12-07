@@ -75,6 +75,7 @@ import {
   nextMode,
   primaryShortcutLabel,
   ShortcutDeduper,
+  type ShortcutSource,
   shortcutAction,
 } from "./shortcuts.ts";
 import { TranscriptReconciler, type TranscriptEntry } from "./transcript.ts";
@@ -1405,8 +1406,8 @@ export class WorkspaceController {
     }
   }
 
-  private async handleMenuAction(action: string): Promise<void> {
-    if (!this.shortcutDeduper.shouldRun(action, Date.now())) return;
+  private async handleMenuAction(action: string, source: ShortcutSource = "menu"): Promise<void> {
+    if (!this.shortcutDeduper.shouldRun(action, Date.now(), source)) return;
     switch (action) {
       case "new-session":
         await this.createNewSession();
@@ -1999,8 +2000,9 @@ export class WorkspaceController {
           false,
         );
         if (
+          !ev.repeat &&
           (rawAction === "edit-undo" || rawAction === "edit-redo") &&
-          !this.shortcutDeduper.canRunWithoutRecording(rawAction, Date.now())
+          this.shortcutDeduper.consumeRecentFrom(rawAction, "menu", Date.now())
         ) {
           ev.preventDefault();
           ev.stopPropagation();
@@ -2028,7 +2030,7 @@ export class WorkspaceController {
         const rawAction = shortcutAction(keyDesc, this.isMac, false);
         if (rawAction === "edit-undo" || rawAction === "edit-redo") {
           // Record the keypress so a trailing native menu event will not double-apply Undo/Redo.
-          this.shortcutDeduper.shouldRun(rawAction, Date.now());
+          this.shortcutDeduper.record(rawAction, Date.now(), "keydown");
         }
       }
       if (ev.defaultPrevented) {
@@ -2037,7 +2039,7 @@ export class WorkspaceController {
       const action = shortcutAction(keyDesc, this.isMac, inTextField);
       if (action) {
         ev.preventDefault();
-        void this.handleMenuAction(action);
+        void this.handleMenuAction(action, "keydown");
         return;
       }
       if (
@@ -3073,13 +3075,24 @@ export class WorkspaceController {
         if (oldRel !== newRel) {
           const existingTarget = wsMap.get(newRel);
           if (existingTarget && existingTarget !== ed) {
-            existingTarget.dispose();
+            if (existingTarget.isDirtyBuffer()) {
+              let seq = 1;
+              let detachedKey = `${newRel}#unsaved-${seq}`;
+              while (wsMap.has(detachedKey)) {
+                seq++;
+                detachedKey = `${newRel}#unsaved-${seq}`;
+              }
+              wsMap.set(detachedKey, existingTarget);
+            } else {
+              existingTarget.dispose();
+            }
           }
           wsMap.delete(oldRel);
         }
         ed.updateRelPath(newRel);
         wsMap.set(newRel, ed);
       }
+      this.syncUnsavedEditorCount();
     }
     const prev = this.panelWorkspaces.get(wsKey);
     if (prev?.openTabs) {

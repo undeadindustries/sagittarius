@@ -147,3 +147,39 @@ test("PanelTabStore.remapPaths preserves leaf title on folder rename and evicts 
   assert.equal(fileTabs[0]?.title, "app.ts");
   assert.equal(fileTabs[0]?.deleted, undefined);
 });
+
+test("PanelTabStore.remapPaths preserves a colliding dirty tab under a detached ID", () => {
+  const store = new PanelTabStore();
+  store.openTab({
+    id: fileTabId("b.txt"),
+    kind: "file",
+    title: "b.txt",
+    path: "b.txt",
+    dirty: true,
+    deleted: true,
+    preview: false,
+    closable: true,
+  });
+  store.openTab({
+    id: fileTabId("a.txt"),
+    kind: "file",
+    title: "a.txt",
+    path: "a.txt",
+    preview: false,
+    closable: true,
+  });
+
+  const remapped = store.remapPaths("a.txt", "b.txt");
+  assert.equal(remapped.length, 2);
+  assert.equal(remapped[0]?.oldId, fileTabId("b.txt"));
+  assert.match(remapped[0]?.newId ?? "", /^file:b\.txt#unsaved-\d+$/);
+  assert.equal(remapped[1]?.oldId, fileTabId("a.txt"));
+  assert.equal(remapped[1]?.newId, fileTabId("b.txt"));
+
+  const fileTabs = store.getTabs().filter((t) => t.kind === "file");
+  assert.equal(fileTabs.length, 2);
+  const preserved = fileTabs.find((t) => t.dirty);
+  assert.ok(preserved);
+  assert.equal(preserved?.deleted, true);
+  assert.equal(preserved?.title, "b.txt (unsaved)");
+});

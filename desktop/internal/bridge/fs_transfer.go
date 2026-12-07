@@ -585,13 +585,20 @@ func (s *Service) FsUploadDropped(ctx context.Context, in FsUploadDroppedParams)
 		}
 
 		if lfi.IsDir() {
-			if err := s.uploadDirectoryTree(uploadCtx, cli, in.Ref, srcAbs, destRel, prog, res); err != nil {
-				rollbackSteps(destRel, itemTrashIDs)
+			createdRoot, err := s.uploadDirectoryTree(uploadCtx, cli, in.Ref, srcAbs, destRel, prog, res)
+			if err != nil {
+				extraDest := ""
+				if createdRoot {
+					extraDest = destRel
+				}
+				rollbackSteps(extraDest, itemTrashIDs)
 				return nil, err
 			}
 		} else if lfi.Mode().IsRegular() {
 			if err := s.uploadSingleFile(uploadCtx, cli, in.Ref, srcAbs, destRel, lfi.Mode().Perm(), prog, res); err != nil {
-				rollbackSteps(destRel, itemTrashIDs)
+				// uploadSingleFile writes to a staging temp file and only atomically
+				// commits to destRel on success, so destRel was never created by us.
+				rollbackSteps("", itemTrashIDs)
 				return nil, err
 			}
 		} else {
@@ -667,21 +674,21 @@ func (s *Service) uploadDirectoryTree(
 	srcDir, destDirRel string,
 	prog *uploadProgressTracker,
 	res *FsUploadDroppedResult,
-) error {
+) (bool, error) {
 	if _, err := cli.FSCreate(ctx, protocol.FSCreateParams{
 		Ref:  ref,
 		Path: destDirRel,
 		Kind: "dir",
 	}); err != nil {
-		return err
+		return false, err
 	}
 	entries, err := os.ReadDir(srcDir)
 	if err != nil {
-		return fmt.Errorf("read dropped folder %s: %w", filepath.Base(srcDir), err)
+		return true, fmt.Errorf("read dropped folder %s: %w", filepath.Base(srcDir), err)
 	}
 	for _, de := range entries {
 		if err := ctx.Err(); err != nil {
-			return err
+			return true, err
 		}
 		if de.Type()&fs.ModeSymlink != 0 {
 			res.Skipped++
@@ -690,8 +697,8 @@ func (s *Service) uploadDirectoryTree(
 		childSrc := filepath.Join(srcDir, de.Name())
 		childDest := joinSlashRel(destDirRel, de.Name())
 		if de.IsDir() {
-			if err := s.uploadDirectoryTree(ctx, cli, ref, childSrc, childDest, prog, res); err != nil {
-				return err
+			if _, err := s.uploadDirectoryTree(ctx, cli, ref, childSrc, childDest, prog, res); err != nil {
+				return true, err
 			}
 			continue
 		}
@@ -701,10 +708,10 @@ func (s *Service) uploadDirectoryTree(
 			continue
 		}
 		if err := s.uploadSingleFile(ctx, cli, ref, childSrc, childDest, info.Mode().Perm(), prog, res); err != nil {
-			return err
+			return true, err
 		}
 	}
-	return nil
+	return true, nil
 }
 
 func (s *Service) uploadSingleFile(

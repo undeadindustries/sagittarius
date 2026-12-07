@@ -169,6 +169,7 @@ export class FileTree {
 
   /** Resets tree state for a newly activated workspace and loads root + persisted expanded folders. */
   public async loadWorkspace(expandedDirs: readonly string[]): Promise<void> {
+    this.cancelInlineEdit();
     this.model.reset();
     this.model.setExpandedPaths(expandedDirs);
     this.clearRowDomCache();

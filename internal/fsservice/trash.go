@@ -126,7 +126,13 @@ func (b *LocalBackend) Trash(ctx context.Context, in protocol.FSTrashParams) (*p
 		}
 	}
 
-	items := make([]protocol.FSTrashedItem, 0, len(roots))
+	type trashPre struct {
+		rel       string
+		srcOS     string
+		kind      string
+		sizeBytes int64
+	}
+	planned := make([]trashPre, 0, len(roots))
 	for _, rel := range roots {
 		if err := ctx.Err(); err != nil {
 			return nil, mapFSError("trash", rel, err)
@@ -136,62 +142,99 @@ func (b *LocalBackend) Trash(ctx context.Context, in protocol.FSTrashParams) (*p
 		if err != nil {
 			return nil, mapFSError("trash", rel, err)
 		}
-		kind := classifyDirEntryKind(lfi.Mode().Type())
-		sizeBytes := b.measureLocalSizeBounded(srcOS, lfi)
+		planned = append(planned, trashPre{
+			rel:       rel,
+			srcOS:     srcOS,
+			kind:      classifyDirEntryKind(lfi.Mode().Type()),
+			sizeBytes: b.measureLocalSizeBounded(srcOS, lfi),
+		})
+	}
+
+	type movedLocal struct {
+		srcOS     string
+		bucketOS  string
+		payloadOS string
+	}
+	var moved []movedLocal
+	rollbackMoved := func() {
+		for idx := len(moved) - 1; idx >= 0; idx-- {
+			m := moved[idx]
+			_ = b.osRoot.Rename(m.payloadOS, m.srcOS)
+			_ = b.osRoot.RemoveAll(m.bucketOS)
+		}
+	}
+
+	items := make([]protocol.FSTrashedItem, 0, len(planned))
+	for _, p := range planned {
+		if err := ctx.Err(); err != nil {
+			if !in.Permanent {
+				rollbackMoved()
+			}
+			return nil, mapFSError("trash", p.rel, err)
+		}
 
 		if in.Permanent {
-			if rErr := b.osRoot.RemoveAll(srcOS); rErr != nil {
-				return nil, mapFSError("delete", rel, rErr)
+			if rErr := b.osRoot.RemoveAll(p.srcOS); rErr != nil {
+				return nil, mapFSError("delete", p.rel, rErr)
 			}
 			items = append(items, protocol.FSTrashedItem{
-				Path:  rel,
-				Kind:  kind,
-				Bytes: sizeBytes,
+				Path:  p.rel,
+				Kind:  p.kind,
+				Bytes: p.sizeBytes,
 			})
 			continue
 		}
 
 		tid, err := newTrashID()
 		if err != nil {
+			rollbackMoved()
 			return nil, rpcErr(jsonrpc.ErrInternal, err.Error())
 		}
 		bucketRel := trashRelDir + "/" + tid
 		bucketOS := toOSRel(bucketRel)
 		if mErr := b.osRoot.MkdirAll(bucketOS, 0o700); mErr != nil {
-			return nil, mapFSError("trash", rel, mErr)
+			rollbackMoved()
+			return nil, mapFSError("trash", p.rel, mErr)
 		}
 
 		payloadOS := toOSRel(bucketRel + "/" + trashPayloadName)
-		if rErr := b.osRoot.Rename(srcOS, payloadOS); rErr != nil {
+		if rErr := b.osRoot.Rename(p.srcOS, payloadOS); rErr != nil {
 			_ = b.osRoot.RemoveAll(bucketOS)
+			rollbackMoved()
 			if isCrossDeviceErr(rErr) {
-				return nil, rpcErr(protocol.ErrCodeFSTrashUnavailable, fmt.Sprintf("trash %s: item sits on a separate filesystem; confirm permanent delete", rel))
+				return nil, rpcErr(protocol.ErrCodeFSTrashUnavailable, fmt.Sprintf("trash %s: item sits on a separate filesystem; confirm permanent delete", p.rel))
 			}
-			return nil, mapFSError("trash", rel, rErr)
+			return nil, mapFSError("trash", p.rel, rErr)
 		}
 
 		manifest := trashManifest{
 			Version:   1,
 			TrashID:   tid,
-			OrigPath:  rel,
-			Kind:      kind,
-			Bytes:     sizeBytes,
+			OrigPath:  p.rel,
+			Kind:      p.kind,
+			Bytes:     p.sizeBytes,
 			DeletedAt: time.Now().UTC().Format(time.RFC3339Nano),
 		}
 		rawManifest, _ := json.Marshal(manifest)
 		manifestOS := toOSRel(bucketRel + "/" + trashManifestName)
 		if wErr := b.osRoot.WriteFile(manifestOS, rawManifest, 0o600); wErr != nil {
 			// Roll back rename so an item never sits in trash without a manifest.
-			_ = b.osRoot.Rename(payloadOS, srcOS)
+			_ = b.osRoot.Rename(payloadOS, p.srcOS)
 			_ = b.osRoot.RemoveAll(bucketOS)
-			return nil, mapFSError("trash", rel, wErr)
+			rollbackMoved()
+			return nil, mapFSError("trash", p.rel, wErr)
 		}
 
+		moved = append(moved, movedLocal{
+			srcOS:     p.srcOS,
+			bucketOS:  bucketOS,
+			payloadOS: payloadOS,
+		})
 		items = append(items, protocol.FSTrashedItem{
 			TrashID: tid,
-			Path:    rel,
-			Kind:    kind,
-			Bytes:   sizeBytes,
+			Path:    p.rel,
+			Kind:    p.kind,
+			Bytes:   p.sizeBytes,
 		})
 	}
 	return &protocol.FSTrashResult{Items: items}, nil
@@ -548,7 +591,13 @@ func (b *HostBackend) Trash(ctx context.Context, in protocol.FSTrashParams) (*pr
 			}
 		}
 
-		items := make([]protocol.FSTrashedItem, 0, len(roots))
+		type trashPreHost struct {
+			rel       string
+			srcAbs    string
+			kind      string
+			sizeBytes int64
+		}
+		planned := make([]trashPreHost, 0, len(roots))
 		for _, rel := range roots {
 			if err := ctx.Err(); err != nil {
 				return nil, mapFSError("trash", rel, err)
@@ -561,59 +610,96 @@ func (b *HostBackend) Trash(ctx context.Context, in protocol.FSTrashParams) (*pr
 			if err != nil {
 				return nil, mapFSError("trash", rel, err)
 			}
-			kind := classifyDirEntryKind(lfi.Mode().Type())
-			sizeBytes := b.measureHostSizeBounded(ctx, srcAbs, lfi)
+			planned = append(planned, trashPreHost{
+				rel:       rel,
+				srcAbs:    srcAbs,
+				kind:      classifyDirEntryKind(lfi.Mode().Type()),
+				sizeBytes: b.measureHostSizeBounded(ctx, srcAbs, lfi),
+			})
+		}
+
+		type movedHost struct {
+			srcAbs     string
+			bucketAbs  string
+			payloadAbs string
+		}
+		var moved []movedHost
+		rollbackMoved := func() {
+			for idx := len(moved) - 1; idx >= 0; idx-- {
+				m := moved[idx]
+				_ = b.host.Rename(m.payloadAbs, m.srcAbs)
+				_ = b.removeHostTree(context.Background(), m.bucketAbs)
+			}
+		}
+
+		items := make([]protocol.FSTrashedItem, 0, len(planned))
+		for _, p := range planned {
+			if err := ctx.Err(); err != nil {
+				if !in.Permanent {
+					rollbackMoved()
+				}
+				return nil, mapFSError("trash", p.rel, err)
+			}
 
 			if in.Permanent {
-				if err := b.removeHostTree(ctx, srcAbs); err != nil {
-					return nil, mapFSError("delete", rel, err)
+				if err := b.removeHostTree(ctx, p.srcAbs); err != nil {
+					return nil, mapFSError("delete", p.rel, err)
 				}
 				items = append(items, protocol.FSTrashedItem{
-					Path:  rel,
-					Kind:  kind,
-					Bytes: sizeBytes,
+					Path:  p.rel,
+					Kind:  p.kind,
+					Bytes: p.sizeBytes,
 				})
 				continue
 			}
 
 			tid, err := newTrashID()
 			if err != nil {
+				rollbackMoved()
 				return nil, rpcErr(jsonrpc.ErrInternal, err.Error())
 			}
 			bucketAbs := joinHostPath(b.windows, trashAbs, tid)
 			if mErr := b.host.MkdirAll(bucketAbs, 0o700); mErr != nil {
-				return nil, mapFSError("trash", rel, mErr)
+				rollbackMoved()
+				return nil, mapFSError("trash", p.rel, mErr)
 			}
 			payloadAbs := joinHostPath(b.windows, bucketAbs, trashPayloadName)
-			if rErr := b.host.Rename(srcAbs, payloadAbs); rErr != nil {
-				_ = b.removeHostTree(ctx, bucketAbs)
+			if rErr := b.host.Rename(p.srcAbs, payloadAbs); rErr != nil {
+				_ = b.removeHostTree(context.Background(), bucketAbs)
+				rollbackMoved()
 				if isCrossDeviceErr(rErr) {
-					return nil, rpcErr(protocol.ErrCodeFSTrashUnavailable, fmt.Sprintf("trash %s: item sits on a separate filesystem; confirm permanent delete", rel))
+					return nil, rpcErr(protocol.ErrCodeFSTrashUnavailable, fmt.Sprintf("trash %s: item sits on a separate filesystem; confirm permanent delete", p.rel))
 				}
-				return nil, mapFSError("trash", rel, rErr)
+				return nil, mapFSError("trash", p.rel, rErr)
 			}
 
 			manifest := trashManifest{
 				Version:   1,
 				TrashID:   tid,
-				OrigPath:  rel,
-				Kind:      kind,
-				Bytes:     sizeBytes,
+				OrigPath:  p.rel,
+				Kind:      p.kind,
+				Bytes:     p.sizeBytes,
 				DeletedAt: time.Now().UTC().Format(time.RFC3339Nano),
 			}
 			rawManifest, _ := json.Marshal(manifest)
 			manifestAbs := joinHostPath(b.windows, bucketAbs, trashManifestName)
 			if wErr := b.host.WriteFile(manifestAbs, rawManifest, 0o600); wErr != nil {
-				_ = b.host.Rename(payloadAbs, srcAbs)
-				_ = b.removeHostTree(ctx, bucketAbs)
-				return nil, mapFSError("trash", rel, wErr)
+				_ = b.host.Rename(payloadAbs, p.srcAbs)
+				_ = b.removeHostTree(context.Background(), bucketAbs)
+				rollbackMoved()
+				return nil, mapFSError("trash", p.rel, wErr)
 			}
 
+			moved = append(moved, movedHost{
+				srcAbs:     p.srcAbs,
+				bucketAbs:  bucketAbs,
+				payloadAbs: payloadAbs,
+			})
 			items = append(items, protocol.FSTrashedItem{
 				TrashID: tid,
-				Path:    rel,
-				Kind:    kind,
-				Bytes:   sizeBytes,
+				Path:    p.rel,
+				Kind:    p.kind,
+				Bytes:   p.sizeBytes,
 			})
 		}
 		return &protocol.FSTrashResult{Items: items}, nil

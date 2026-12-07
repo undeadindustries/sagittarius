@@ -94,6 +94,9 @@ func (s *Server) openBackendForUploadBegin(ctx context.Context, ref protocol.FSR
 		return nil, "", false, err
 	}
 	if !ws.IsRemote() {
+		if err := s.requireAuthorizedWorkspace(ws); err != nil {
+			return nil, "", false, err
+		}
 		s.maybeScheduleTrashSweep(ref, ws.Key(), ws.Root)
 		b, oErr := fsservice.OpenLocal(ws.Root, nil)
 		if oErr != nil {
@@ -107,6 +110,9 @@ func (s *Server) openBackendForUploadBegin(ctx context.Context, ref protocol.FSR
 		return nil, "", false, err
 	}
 	ws.HostID = resolvedID
+	if err := s.requireAuthorizedWorkspace(ws); err != nil {
+		return nil, "", false, err
+	}
 	if err := s.ensureRemoteBinary(ctx, ws.HostID, prof); err != nil {
 		return nil, "", false, err
 	}

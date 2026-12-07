@@ -405,6 +405,13 @@ export class ExplorerActionsController {
         this.notifyUndoableOp(wsKey, pinnedRef, op, describeFileOp(op, "do"));
       }
     } catch (err) {
+      if (copies.length > 0) {
+        const op: FileOpRecord = { kind: "copy", copies };
+        this.history.record(wsKey, op);
+        if (this.deps.getWorkspaceKey() === wsKey) {
+          void this.deps.fileTree.refreshDirsForPaths(touched);
+        }
+      }
       this.deps.onToast(`Duplicate failed: ${formatError(err)}`, true);
     }
   }
@@ -431,8 +438,12 @@ export class ExplorerActionsController {
     }
     const { mode, paths } = this.clipboard;
     if (mode === "cut") {
-      this.clipboard = null;
-      void this.moveOrCopyBatch(paths, targetDirRel, false);
+      const snap = this.clipboard;
+      void this.moveOrCopyBatch(paths, targetDirRel, false).then((allOk) => {
+        if (allOk && this.clipboard === snap) {
+          this.clipboard = null;
+        }
+      });
     } else {
       void this.moveOrCopyBatch(paths, targetDirRel, true);
     }
@@ -457,6 +468,9 @@ export class ExplorerActionsController {
           conflicts: res?.conflicts ?? [],
         };
       },
+      trashExistingPath: async (relPath) => {
+        await this.deps.fsClient.trash([relPath], false);
+      },
       purgeItems: async (trashIds) => {
         await this.deps.fsClient.trashPurge(trashIds);
       },
@@ -468,24 +482,26 @@ export class ExplorerActionsController {
     });
   }
 
+  private async confirmDirtyCreateUndo(op: FileOpRecord | undefined): Promise<boolean> {
+    if (op?.kind !== "create") return true;
+    const dirty = this.findDirtyTabsUnderPaths([op.createdPath]);
+    if (dirty.length === 0) return true;
+    return confirmAction({
+      title: `Undo creating "${baseNameOfRel(op.createdPath)}"?`,
+      body: `"${op.createdPath}" has unsaved edits in the editor. Undoing create will move it to project trash.`,
+      confirmLabel: "Move to Trash",
+      danger: true,
+    });
+  }
+
   public async runUndo(): Promise<boolean> {
     const wsKey = this.deps.getWorkspaceKey();
     const ref = this.deps.fsClient.getRef();
     if (!wsKey || !ref || !this.history.canUndo(wsKey)) return false;
     const pinnedRef: FSRef = { ...ref };
 
-    const top = this.history.peekUndo(wsKey);
-    if (top?.kind === "create") {
-      const dirty = this.findDirtyTabsUnderPaths([top.createdPath]);
-      if (dirty.length > 0) {
-        const ok = await confirmAction({
-          title: `Undo creating "${baseNameOfRel(top.createdPath)}"?`,
-          body: `"${top.createdPath}" has unsaved edits in the editor. Undoing create will move it to project trash.`,
-          confirmLabel: "Move to Trash",
-          danger: true,
-        });
-        if (!ok) return true;
-      }
+    if (!(await this.confirmDirtyCreateUndo(this.history.peekUndo(wsKey)))) {
+      return true;
     }
 
     try {
@@ -510,6 +526,9 @@ export class ExplorerActionsController {
   private async runSpecificUndo(wsKey: string, pinnedRef: FSRef, expectedOp: FileOpRecord): Promise<void> {
     if (this.history.peekUndo(wsKey) !== expectedOp) {
       this.deps.onToast("A newer file change was made; undo the latest change first.");
+      return;
+    }
+    if (this.deps.getWorkspaceKey() === wsKey && !(await this.confirmDirtyCreateUndo(expectedOp))) {
       return;
     }
     try {
@@ -558,18 +577,19 @@ export class ExplorerActionsController {
     sources: readonly string[],
     destDirRel: string,
     copy: boolean,
-  ): Promise<void> {
+  ): Promise<boolean> {
     const wsKey = this.deps.getWorkspaceKey();
     const ref = this.deps.fsClient.getRef();
-    if (!wsKey || !ref || sources.length === 0) return;
+    if (!wsKey || !ref || sources.length === 0) return false;
     const pinnedRef: FSRef = { ...ref };
 
     const cleanDest = destDirRel.replace(/^\/+|\/+$/g, "");
+    const copies: Array<{ from: string; to: string }> = [];
+    const moves: Array<{ from: string; to: string }> = [];
+    const touched: string[] = [];
     try {
       const siblings = await this.fetchSiblingNames(cleanDest, pinnedRef, wsKey);
       if (copy) {
-        const copies: Array<{ from: string; to: string }> = [];
-        const touched: string[] = [];
         for (const src of sources) {
           if (cleanDest === src || cleanDest.startsWith(`${src}/`)) {
             this.deps.onToast(`Cannot copy "${src}" into itself.`, true);
@@ -592,11 +612,9 @@ export class ExplorerActionsController {
           }
           this.notifyUndoableOp(wsKey, pinnedRef, op, describeFileOp(op, "do"));
         }
-        return;
+        return true;
       }
 
-      const moves: Array<{ from: string; to: string }> = [];
-      const touched: string[] = [];
       for (const src of sources) {
         const base = baseNameOfRel(src);
         const dst = joinRelPath(cleanDest, base);
@@ -621,11 +639,20 @@ export class ExplorerActionsController {
         }
         this.notifyUndoableOp(wsKey, pinnedRef, op, describeFileOp(op, "do"));
       }
+      return true;
     } catch (err) {
+      if (copy && copies.length > 0) {
+        const op: FileOpRecord = { kind: "copy", copies };
+        this.history.record(wsKey, op);
+      } else if (!copy && moves.length > 0) {
+        const op: FileOpRecord = { kind: "rename", moves };
+        this.history.record(wsKey, op);
+      }
       if (this.deps.getWorkspaceKey() === wsKey) {
         void this.deps.fileTree.refreshAllExpanded();
       }
       this.deps.onToast(`${copy ? "Copy" : "Move"} failed: ${formatError(err)}`, true);
+      return false;
     }
   }
 
