@@ -15,6 +15,7 @@ Most TUI slash commands work in the composer as-is. The window adds buttons for 
 - **System prompts:** **Import File…** loads a Markdown or text file (64 KiB max) into the editor for review before you save. The file is read on your machine, so this also works for SSH sessions.
 - **Diff and Undo buttons** appear above the composer once the chat on screen has file edits. A resumed chat may not show them until the next edit; `/diff` and `/undo` still work.
 - **Archive and temporary chats:** right-click any chat to **Archive** or **Unarchive** it; archived chats stay hidden until you click **Show archived (N)** under that project. Press **Cmd+Shift+N** (or choose **New temporary chat** from a project menu) for a one-off chat that deletes its transcript and snapshots when you close it or quit the app; click **Keep** in the top bar (or run `/chat keep`) to save it permanently.
+- **Opening and creating projects:** **Open Project** and **New...** sit at the top of the sidebar. The New Workspace dialog lets you pick the target host (or add a new SSH host on the spot), completes folder names as you type, and has a **Browse…** button: the system folder picker on your machine, or a folder list for SSH hosts. Open Remote Project works the same way.
 - **Plan review and document pane:** when the model calls `present_plan` in plan mode, the transcript shows a plan card with a **Proceed** button. Clicking the card opens the plan in a resizable right-side document pane (it switches to a slide-over drawer below 1100 px, remembers its width, and can be expanded to full width). Hover any heading, paragraph, list item, table, or code block to click **+** (or select text and press **C**) to attach a draft comment. Use **Send feedback** to revise the plan in plan mode, or **Proceed** to switch to agent mode with your comments included as binding notes. Draft comments survive session switches and re-anchor when the plan reloads.
 
 ### Keyboard shortcuts
@@ -26,7 +27,10 @@ Most TUI slash commands work in the composer as-is. The window adds buttons for 
 | Cmd+K | Command palette |
 | Cmd+N | New chat |
 | Cmd+Shift+N | New temporary chat (deleted when closed) |
-| Cmd+O | Open project |
+| Cmd+O | Open project (a remote folder picker when an SSH host filter is selected) |
+| Cmd+Shift+O | Open a project on an SSH host |
+| Cmd+Alt+N | New workspace (create a folder locally or over SSH, optionally `git init`) |
+| Cmd+Shift+R | Resume a saved session |
 | Cmd+, | Settings |
 | Alt+1 to Alt+4 | Switch to agent, plan, ask, or debug mode |
 | Ctrl+Shift+M | Next mode |
