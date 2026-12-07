@@ -163,6 +163,13 @@ type MetadataRecord struct {
 	// it. A plain string cannot distinguish those, so a clear would be lost on
 	// the next merge (see applyMetaUpdate).
 	Scratchpad *string `json:"scratchpad,omitempty"`
+	// Archived hides the chat from default session lists. Follows the ReadOnly
+	// pointer pattern: nil = no change on $set, non-nil = explicitly archived
+	// or unarchived.
+	Archived *bool `json:"archived,omitempty"`
+	// Temporary marks a session record that must be deleted when its session
+	// closes. Pointer so /chat keep can write an explicit false.
+	Temporary *bool `json:"temporary,omitempty"`
 }
 
 // SetRecord carries a $set metadata update appended mid-session.
@@ -207,8 +214,12 @@ type ConversationRecord struct {
 	// Runner.Scratchpad), or "" when none was ever set. As with Constraints the
 	// pointer indirection exists only for the $set merge, not for consumers.
 	Scratchpad string
-	Events     []EventRecord
-	Messages   []MessageRecord
+	// Archived is true when the chat is archived and hidden from default lists.
+	Archived bool
+	// Temporary is true when the chat is marked for deletion on close.
+	Temporary bool
+	Events    []EventRecord
+	Messages  []MessageRecord
 }
 
 // SessionInfo is the display/selection view of a session (used for listing).
@@ -235,6 +246,13 @@ type SessionInfo struct {
 	FirstUserMessage string
 	// IsCurrentSession is true when this is the session currently being written.
 	IsCurrentSession bool
+	// Archived is true when the session is hidden from default session lists.
+	Archived bool
+	// Temporary is true when the session is marked for deletion on close.
+	Temporary bool
+	// ParentSessionID links child records (subagents, evaluators, sidebars) to
+	// their parent so temporary sweeps can resolve the root ancestor.
+	ParentSessionID string
 	// Index is the 1-based position in the sorted list.
 	Index int
 }

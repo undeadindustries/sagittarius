@@ -190,6 +190,51 @@ func (m *Manager) IndexPath() string {
 	return m.indexPath
 }
 
+// Discard removes this session's on-disk snapshot index and clears in-memory
+// tracking. Called when a temporary session closes so no snapshot state lingers
+// on disk. Missing index files are treated as already discarded.
+func (m *Manager) Discard() error {
+	if m == nil {
+		return nil
+	}
+	m.mu.Lock()
+	indexPath := m.indexPath
+	m.pending = make(map[string]captured)
+	m.stack = nil
+	m.firstBefore = make(map[string]string)
+	m.firstExisted = make(map[string]bool)
+	m.lastAfter = make(map[string]string)
+	m.mu.Unlock()
+
+	if indexPath == "" {
+		return nil
+	}
+	if err := os.Remove(indexPath); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return fmt.Errorf("snapshot: discard index %q: %w", indexPath, err)
+	}
+	return nil
+}
+
+// RemoveIndex removes the snapshot index file for sessionID under projectKey's
+// tmp directory. Used by the temporary-session sweep to clean up after crashed
+// processes. Missing files return nil.
+func RemoveIndex(projectKey, sessionID string) error {
+	projectKey = strings.TrimSpace(projectKey)
+	sessionID = strings.TrimSpace(sessionID)
+	if projectKey == "" || sessionID == "" {
+		return nil
+	}
+	tmp, err := storage.ProjectTmpDir(projectKey)
+	if err != nil {
+		return fmt.Errorf("snapshot: resolve tmp dir: %w", err)
+	}
+	indexPath := filepath.Join(tmp, "snapshots", sanitizeSessionID(sessionID)+".jsonl")
+	if err := os.Remove(indexPath); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return fmt.Errorf("snapshot: remove index %q: %w", indexPath, err)
+	}
+	return nil
+}
+
 // CaptureWrite records the current state of absPath immediately before a
 // write_file execution. Paired with CommitWrite after the write succeeds.
 func (m *Manager) CaptureWrite(absPath string) {

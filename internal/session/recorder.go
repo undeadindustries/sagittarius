@@ -32,7 +32,10 @@ type Recorder struct {
 	summary       string
 	agentVersion  string
 	personaPreset string
-	disabled      bool // set on ENOSPC or init failure
+	temporary     bool
+	writtenIDs    []string // record IDs created or marked temporary by this recorder
+	tempIDs       []string // subset of writtenIDs still expected to be temporary on close
+	disabled      bool     // set on ENOSPC or init failure
 }
 
 // RecorderConfig carries optional metadata for initial recorder construction.
@@ -42,6 +45,7 @@ type RecorderConfig struct {
 	SubagentClass   string
 	AgentVersion    string
 	PersonaPreset   string
+	Temporary       bool
 }
 
 // NewRecorderWithConfig creates a new session file under chatsDir and writes the initial
@@ -54,6 +58,13 @@ func NewRecorderWithConfig(chatsDir, sessionID, projectHash, kind string, cfg Re
 		kind:          kind,
 		agentVersion:  cfg.AgentVersion,
 		personaPreset: cfg.PersonaPreset,
+		temporary:     cfg.Temporary,
+	}
+	if sessionID != "" {
+		r.writtenIDs = []string{sessionID}
+		if cfg.Temporary {
+			r.tempIDs = []string{sessionID}
+		}
 	}
 
 	if err := os.MkdirAll(chatsDir, 0o700); err != nil {
@@ -70,6 +81,11 @@ func NewRecorderWithConfig(chatsDir, sessionID, projectHash, kind string, cfg Re
 	if kind == "" {
 		kind = "main"
 	}
+	var tempPtr *bool
+	if cfg.Temporary {
+		t := true
+		tempPtr = &t
+	}
 	meta := MetadataRecord{
 		SessionID:       sessionID,
 		ProjectHash:     projectHash,
@@ -81,6 +97,7 @@ func NewRecorderWithConfig(chatsDir, sessionID, projectHash, kind string, cfg Re
 		SubagentClass:   cfg.SubagentClass,
 		AgentVersion:    cfg.AgentVersion,
 		PersonaPreset:   cfg.PersonaPreset,
+		Temporary:       tempPtr,
 	}
 	if err := r.appendLine(meta); err != nil {
 		slog.Warn("session: cannot write initial metadata, recording disabled", "err", err)
@@ -139,6 +156,91 @@ func (r *Recorder) FilePath() string {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return r.filePath
+}
+
+// ChatsDir returns the directory containing this recorder's session files.
+func (r *Recorder) ChatsDir() string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.chatsDir
+}
+
+// Temporary reports whether the currently recorded session is temporary.
+func (r *Recorder) Temporary() bool {
+	if r == nil {
+		return false
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.temporary
+}
+
+// WrittenIDs returns a snapshot of the session record IDs created or marked
+// temporary by this recorder (for cleaning up rotated/abandoned temp records on
+// session close).
+func (r *Recorder) WrittenIDs() []string {
+	if r == nil {
+		return nil
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	out := make([]string, len(r.writtenIDs))
+	copy(out, r.writtenIDs)
+	return out
+}
+
+// TempIDs returns the session record IDs created while temporary or explicitly
+// marked temporary (and not subsequently promoted via SetTemporary(false)).
+// Empty for ordinary permanent sessions so Close does no cleanup scan.
+func (r *Recorder) TempIDs() []string {
+	if r == nil {
+		return nil
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if len(r.tempIDs) == 0 {
+		return nil
+	}
+	out := make([]string, len(r.tempIDs))
+	copy(out, r.tempIDs)
+	return out
+}
+
+func (r *Recorder) trackWrittenIDLocked(id string) {
+	if id == "" {
+		return
+	}
+	for _, existing := range r.writtenIDs {
+		if existing == id {
+			return
+		}
+	}
+	r.writtenIDs = append(r.writtenIDs, id)
+}
+
+func (r *Recorder) trackTempIDLocked(id string) {
+	if id == "" {
+		return
+	}
+	for _, existing := range r.tempIDs {
+		if existing == id {
+			return
+		}
+	}
+	r.tempIDs = append(r.tempIDs, id)
+}
+
+func (r *Recorder) untrackTempIDLocked(id string) {
+	if id == "" || len(r.tempIDs) == 0 {
+		return
+	}
+	out := r.tempIDs[:0]
+	for _, existing := range r.tempIDs {
+		if existing != id {
+			out = append(out, existing)
+		}
+	}
+	r.tempIDs = out
 }
 
 // Summary returns the in-memory session title ("" if untitled). Seeded on
@@ -201,6 +303,7 @@ func (r *Recorder) AttachToFile(path, sessionID, summary string) error {
 	r.filePath = path
 	r.sessionID = sessionID
 	r.summary = summary
+	r.temporary = false
 	r.disabled = false
 	return nil
 }
@@ -217,7 +320,16 @@ func (r *Recorder) rotateLocked(newSessionID, filename string) {
 	r.sessionID = newSessionID
 	r.summary = ""
 	r.disabled = false
+	r.trackWrittenIDLocked(newSessionID)
+	if r.temporary {
+		r.trackTempIDLocked(newSessionID)
+	}
 
+	var tempPtr *bool
+	if r.temporary {
+		t := true
+		tempPtr = &t
+	}
 	meta := MetadataRecord{
 		SessionID:     newSessionID,
 		ProjectHash:   r.projectHash,
@@ -226,6 +338,7 @@ func (r *Recorder) rotateLocked(newSessionID, filename string) {
 		Kind:          r.kind,
 		AgentVersion:  r.agentVersion,
 		PersonaPreset: r.personaPreset,
+		Temporary:     tempPtr,
 	}
 	if err := r.appendLineLocked(meta); err != nil {
 		slog.Warn("session: cannot write metadata after rotate, recording disabled", "err", err)
@@ -485,6 +598,49 @@ func (r *Recorder) SetReadOnly(enabled bool) error {
 	set := SetRecord{
 		Set: &MetadataRecord{
 			ReadOnly: &enabled,
+		},
+	}
+	return r.appendLineLocked(set)
+}
+
+// SetTemporary records whether the current session is temporary (/chat temp and
+// /chat keep) and updates the in-memory flag so future rotations and child
+// recorders follow it.
+func (r *Recorder) SetTemporary(enabled bool) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.disabled {
+		r.temporary = enabled
+		return nil
+	}
+	set := SetRecord{
+		Set: &MetadataRecord{
+			Temporary: &enabled,
+		},
+	}
+	if err := r.appendLineLocked(set); err != nil {
+		return err
+	}
+	r.temporary = enabled
+	if enabled {
+		r.trackWrittenIDLocked(r.sessionID)
+		r.trackTempIDLocked(r.sessionID)
+	} else {
+		r.untrackTempIDLocked(r.sessionID)
+	}
+	return nil
+}
+
+// SetArchived appends an archived metadata update to the current session file.
+func (r *Recorder) SetArchived(archived bool) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.disabled {
+		return nil
+	}
+	set := SetRecord{
+		Set: &MetadataRecord{
+			Archived: &archived,
 		},
 	}
 	return r.appendLineLocked(set)

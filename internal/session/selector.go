@@ -44,29 +44,39 @@ func (s *Selector) List() ([]SessionInfo, error) {
 	return ListSessions(s.chatsDir, s.currentSessionID)
 }
 
-// Find resolves a session by UUID or 1-based index. "latest" is handled by ResolveSession.
+// Find resolves a session by UUID or 1-based index. Exact UUID matching
+// includes archived sessions so `--resume <uuid>` and `/chat resume <uuid>`
+// still reach them; 1-based numeric indices match the default visible list
+// (excluding archived and temporary sessions). "latest" is handled by
+// ResolveSession.
 func (s *Selector) Find(identifier string) (*SessionInfo, error) {
-	sessions, err := s.List()
+	all, err := s.List()
 	if err != nil {
 		return nil, err
 	}
-	if len(sessions) == 0 {
+	if len(all) == 0 {
 		return nil, ErrNoSessions
 	}
 
 	id := strings.TrimSpace(identifier)
 
-	// Try UUID match first.
-	for i := range sessions {
-		if sessions[i].ID == id {
-			return &sessions[i], nil
+	// Try exact UUID match across all non-temporary sessions (including archived).
+	for i := range all {
+		if all[i].Temporary {
+			continue
+		}
+		if all[i].ID == id {
+			info := all[i]
+			return &info, nil
 		}
 	}
 
-	// Try 1-based index.
+	// Try 1-based index over the visible (non-archived, non-temporary) list.
+	visible := FilterSessions(all, ListFilter{})
 	n, err := strconv.Atoi(id)
-	if err == nil && n >= 1 && n <= len(sessions) {
-		return &sessions[n-1], nil
+	if err == nil && n >= 1 && n <= len(visible) {
+		info := visible[n-1]
+		return &info, nil
 	}
 
 	return nil, &ErrInvalidSessionIdentifier{
@@ -76,20 +86,21 @@ func (s *Selector) Find(identifier string) (*SessionInfo, error) {
 }
 
 // ResolveSession resolves a resume argument ("latest", UUID, or 1-based index)
-// to a loaded ConversationRecord.
+// to a loaded ConversationRecord. "latest" skips archived and temporary chats.
 func (s *Selector) ResolveSession(resumeArg string) (*SelectionResult, error) {
 	trimmed := strings.TrimSpace(resumeArg)
 
 	var info *SessionInfo
 	if trimmed == ResumeLatest {
-		sessions, err := s.List()
+		all, err := s.List()
 		if err != nil {
 			return nil, err
 		}
-		if len(sessions) == 0 {
+		visible := FilterSessions(all, ListFilter{})
+		if len(visible) == 0 {
 			return nil, ErrNoSessions
 		}
-		last := sessions[len(sessions)-1]
+		last := visible[len(visible)-1]
 		info = &last
 	} else {
 		var err error

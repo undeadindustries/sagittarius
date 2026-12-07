@@ -66,9 +66,19 @@ func LoadSession(filePath string) (*ConversationRecord, error) {
 		Constraints:     derefConstraints(meta.Constraints),
 		ReadOnly:        meta.ReadOnly,
 		Scratchpad:      derefString(meta.Scratchpad),
+		Archived:        derefBool(meta.Archived),
+		Temporary:       derefBool(meta.Temporary),
 		Events:          events,
 		Messages:        messages,
 	}, nil
+}
+
+// derefBool flattens a pointer-indirected metadata bool for consumers.
+func derefBool(p *bool) bool {
+	if p == nil {
+		return false
+	}
+	return *p
 }
 
 // derefString flattens a pointer-indirected metadata string for consumers.
@@ -401,6 +411,9 @@ func loadSessionInfo(filePath, currentSessionID string) (*sessionLoad, error) {
 			CleanExit:        meta.CleanExit,
 			FirstUserMessage: cleanMessage(firstUserMsg),
 			IsCurrentSession: isCurrentSession,
+			Archived:         derefBool(meta.Archived),
+			Temporary:        derefBool(meta.Temporary),
+			ParentSessionID:  meta.ParentSessionID,
 		},
 		hasUOrA: hasUOrA,
 	}, nil
@@ -455,6 +468,310 @@ func DeleteSessionByID(chatsDir, sessionID string) (int, error) {
 		removed++
 	}
 	return removed, nil
+}
+
+// ListFilter selects which saved chats a list shows.
+type ListFilter struct {
+	// IncludeArchived keeps archived sessions in the result when true.
+	IncludeArchived bool
+	// OnlyArchived returns only archived sessions when true.
+	OnlyArchived bool
+	// IsLive reports whether a session ID is currently live. Temporary sessions
+	// are included only when IsLive != nil && IsLive(id); non-live temporary
+	// records are always hidden so crashed or orphaned temp chats never appear.
+	IsLive func(id string) bool
+}
+
+// FilterSessions returns the subset of infos matching f, re-indexing Index
+// (1-based) on the returned copy without mutating the input slice.
+func FilterSessions(infos []SessionInfo, f ListFilter) []SessionInfo {
+	out := make([]SessionInfo, 0, len(infos))
+	for _, info := range infos {
+		if info.Temporary {
+			if f.IsLive == nil || !f.IsLive(info.ID) {
+				continue
+			}
+		}
+		if f.OnlyArchived {
+			if !info.Archived {
+				continue
+			}
+		} else if !f.IncludeArchived && info.Archived {
+			continue
+		}
+		info.Index = len(out) + 1
+		out = append(out, info)
+	}
+	return out
+}
+
+// SetArchivedByID appends a $set {archived: archived} line to every session
+// file in chatsDir whose metadata session ID equals sessionID exactly, and
+// invalidates the info cache for each modified file. Matching is exact,
+// mirroring DeleteSessionByID so stale UI rows cannot archive the wrong chat.
+func SetArchivedByID(chatsDir, sessionID string, archived bool) (int, error) {
+	sessionID = strings.TrimSpace(sessionID)
+	if sessionID == "" {
+		return 0, errors.New("session: archive: session id is required")
+	}
+	entries, err := os.ReadDir(chatsDir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return 0, nil
+		}
+		return 0, fmt.Errorf("session: read dir %s: %w", chatsDir, err)
+	}
+	setLine, err := json.Marshal(SetRecord{
+		Set: &MetadataRecord{
+			Archived: &archived,
+		},
+	})
+	if err != nil {
+		return 0, fmt.Errorf("session: marshal archive update: %w", err)
+	}
+	setLine = append(setLine, '\n')
+
+	updated := 0
+	for _, e := range entries {
+		name := e.Name()
+		if !isSessionFile(e) {
+			continue
+		}
+		fullPath := filepath.Join(chatsDir, name)
+		sl, lErr := loadSessionInfo(fullPath, "")
+		if lErr != nil || sl.info.ID != sessionID {
+			continue
+		}
+		if err := appendRawLineAndInvalidate(fullPath, setLine); err != nil {
+			return updated, fmt.Errorf("session: update %s: %w", name, err)
+		}
+		updated++
+	}
+	return updated, nil
+}
+
+// SetTemporaryForChildren appends a $set {temporary: temporary} line to every
+// child record in chatsDir whose root ancestor (via parentSessionId) equals
+// rootID (excluding rootID itself, which the active Recorder updates directly).
+// Used when promoting (/chat keep) or demoting (/chat temp) a live session so
+// already-written subagent, evaluator, and sidebar transcripts match.
+func SetTemporaryForChildren(chatsDir, rootID string, temporary bool) (int, error) {
+	rootID = strings.TrimSpace(rootID)
+	if rootID == "" {
+		return 0, nil
+	}
+	files, parentByID, _, err := scanSessionTree(chatsDir)
+	if err != nil {
+		return 0, err
+	}
+	setLine, err := json.Marshal(SetRecord{
+		Set: &MetadataRecord{
+			Temporary: &temporary,
+		},
+	})
+	if err != nil {
+		return 0, fmt.Errorf("session: marshal temporary update: %w", err)
+	}
+	setLine = append(setLine, '\n')
+
+	updated := 0
+	for _, sf := range files {
+		if sf.info.ID == rootID || sf.info.ParentSessionID == "" {
+			continue
+		}
+		if resolveRootAncestor(sf.info.ID, parentByID) != rootID {
+			continue
+		}
+		if err := appendRawLineAndInvalidate(sf.fullPath, setLine); err != nil {
+			return updated, fmt.Errorf("session: update child %s: %w", sf.fileName, err)
+		}
+		updated++
+	}
+	return updated, nil
+}
+
+// DeleteTemporaryTree removes every session file in chatsDir marked Temporary
+// whose root ancestor (via parentSessionId) is in rootIDs. It refuses to delete
+// any record that does not have Temporary == true (or whose root record on disk
+// is non-temporary), so a caller bug can never delete a permanent chat.
+func DeleteTemporaryTree(chatsDir string, rootIDs []string) (int, error) {
+	roots := make(map[string]struct{}, len(rootIDs))
+	for _, id := range rootIDs {
+		if trimmed := strings.TrimSpace(id); trimmed != "" {
+			roots[trimmed] = struct{}{}
+		}
+	}
+	if len(roots) == 0 {
+		return 0, nil
+	}
+
+	files, parentByID, infoByID, err := scanSessionTree(chatsDir)
+	if err != nil {
+		return 0, err
+	}
+
+	removed := 0
+	for _, sf := range files {
+		root := resolveRootAncestor(sf.info.ID, parentByID)
+		if _, match := roots[root]; !match {
+			continue
+		}
+		// Safety gate: never delete any non-temporary record, and never delete
+		// a child whose surviving root record on disk was promoted to permanent.
+		if !sf.info.Temporary {
+			slog.Warn("session: refusing to delete non-temporary record in temporary cleanup",
+				"session", sf.info.ID, "file", sf.fileName)
+			continue
+		}
+		if rootInfo, ok := infoByID[root]; ok && !rootInfo.Temporary {
+			slog.Warn("session: refusing to delete child of non-temporary root",
+				"session", sf.info.ID, "root", root, "file", sf.fileName)
+			continue
+		}
+		if err := DeleteSession(chatsDir, sf.fileName); err != nil {
+			return removed, err
+		}
+		removed++
+	}
+	return removed, nil
+}
+
+// SweepTemporary removes orphaned temporary session files in chatsDir whose
+// root ancestor is not live according to isLive. When isLive is nil, nothing is
+// deleted (fail-closed so a missing liveness check cannot wipe live chats).
+// Returns the unique session IDs that were removed so callers can also clean up
+// associated snapshot indices.
+func SweepTemporary(chatsDir string, isLive func(id string) bool) ([]string, error) {
+	if isLive == nil {
+		return nil, nil
+	}
+	files, parentByID, infoByID, err := scanSessionTree(chatsDir)
+	if err != nil {
+		return nil, err
+	}
+
+	liveCache := make(map[string]bool)
+	checkLive := func(root string) bool {
+		if v, ok := liveCache[root]; ok {
+			return v
+		}
+		v := isLive(root)
+		liveCache[root] = v
+		return v
+	}
+
+	var deletedIDs []string
+	seenDeleted := make(map[string]struct{})
+	for _, sf := range files {
+		if !sf.info.Temporary {
+			continue
+		}
+		root := resolveRootAncestor(sf.info.ID, parentByID)
+		if rootInfo, ok := infoByID[root]; ok && !rootInfo.Temporary {
+			continue
+		}
+		if checkLive(root) {
+			continue
+		}
+		if err := DeleteSession(chatsDir, sf.fileName); err != nil {
+			return deletedIDs, err
+		}
+		if _, seen := seenDeleted[sf.info.ID]; !seen {
+			seenDeleted[sf.info.ID] = struct{}{}
+			deletedIDs = append(deletedIDs, sf.info.ID)
+		}
+	}
+	return deletedIDs, nil
+}
+
+type scannedSessionFile struct {
+	fileName string
+	fullPath string
+	info     SessionInfo
+}
+
+func isSessionFile(e os.DirEntry) bool {
+	if e.IsDir() {
+		return false
+	}
+	name := e.Name()
+	if !strings.HasPrefix(name, SessionFilePrefix) {
+		return false
+	}
+	return strings.HasSuffix(name, ".jsonl") || strings.HasSuffix(name, ".json")
+}
+
+// scanSessionTree reads metadata for every session file in chatsDir (including
+// zero-message files and child transcripts that ListSessions omits) so
+// temporary cleanup and sweep operate on the full parent-child graph.
+func scanSessionTree(chatsDir string) ([]scannedSessionFile, map[string]string, map[string]SessionInfo, error) {
+	entries, err := os.ReadDir(chatsDir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil, nil, nil
+		}
+		return nil, nil, nil, fmt.Errorf("session: read dir %s: %w", chatsDir, err)
+	}
+	var files []scannedSessionFile
+	parentByID := make(map[string]string, len(entries))
+	infoByID := make(map[string]SessionInfo, len(entries))
+	for _, e := range entries {
+		if !isSessionFile(e) {
+			continue
+		}
+		name := e.Name()
+		fullPath := filepath.Join(chatsDir, name)
+		sl, lErr := loadSessionInfo(fullPath, "")
+		if lErr != nil {
+			continue
+		}
+		files = append(files, scannedSessionFile{
+			fileName: name,
+			fullPath: fullPath,
+			info:     sl.info,
+		})
+		if sl.info.ParentSessionID != "" {
+			parentByID[sl.info.ID] = sl.info.ParentSessionID
+		}
+		if prev, exists := infoByID[sl.info.ID]; !exists || sl.info.LastUpdated >= prev.LastUpdated {
+			infoByID[sl.info.ID] = sl.info
+		}
+	}
+	return files, parentByID, infoByID, nil
+}
+
+// resolveRootAncestor walks parentByID from id until reaching an ancestor with
+// no parent, guarding against cycles.
+func resolveRootAncestor(id string, parentByID map[string]string) string {
+	cur := id
+	visited := make(map[string]struct{}, 4)
+	for {
+		visited[cur] = struct{}{}
+		parent := parentByID[cur]
+		if parent == "" {
+			return cur
+		}
+		if _, seen := visited[parent]; seen {
+			return cur
+		}
+		cur = parent
+	}
+}
+
+func appendRawLineAndInvalidate(fullPath string, line []byte) error {
+	f, err := os.OpenFile(fullPath, os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		return err
+	}
+	_, wErr := f.Write(line)
+	cErr := f.Close()
+	sessionInfoCacheMu.Lock()
+	delete(sessionInfoCache, fullPath)
+	sessionInfoCacheMu.Unlock()
+	if wErr != nil {
+		return wErr
+	}
+	return cErr
 }
 
 func applyMetaUpdate(dst, src *MetadataRecord) {
@@ -514,6 +831,12 @@ func applyMetaUpdate(dst, src *MetadataRecord) {
 	}
 	if src.Scratchpad != nil {
 		dst.Scratchpad = src.Scratchpad
+	}
+	if src.Archived != nil {
+		dst.Archived = src.Archived
+	}
+	if src.Temporary != nil {
+		dst.Temporary = src.Temporary
 	}
 	if len(src.SessionGrants) > 0 {
 		for _, g := range src.SessionGrants {

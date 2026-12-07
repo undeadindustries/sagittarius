@@ -387,3 +387,52 @@ func TestManagerRoutesWorkspaceOpsThroughFileSystem(t *testing.T) {
 		}
 	}
 }
+
+func TestDiscardAndRemoveIndex(t *testing.T) {
+	mgr, root := newTestManager(t)
+	abs := filepath.Join(root, "tmp.txt")
+	mgr.CaptureWrite(abs)
+	writeFile(t, abs, "hello\n")
+	mgr.CommitWrite(abs, "write_file")
+
+	indexPath := mgr.IndexPath()
+	if _, err := os.Stat(indexPath); err != nil {
+		t.Fatalf("expected index file at %s: %v", indexPath, err)
+	}
+
+	if err := mgr.Discard(); err != nil {
+		t.Fatalf("Discard: %v", err)
+	}
+	if _, err := os.Stat(indexPath); !os.IsNotExist(err) {
+		t.Fatalf("expected index file removed after Discard, stat err = %v", err)
+	}
+	if got := mgr.ChangedFiles(); len(got) != 0 {
+		t.Fatalf("ChangedFiles after Discard = %v, want empty", got)
+	}
+	// Second Discard is idempotent.
+	if err := mgr.Discard(); err != nil {
+		t.Fatalf("second Discard: %v", err)
+	}
+
+	// Test RemoveIndex by workspace key + session id.
+	mgr2, err := NewManager(root, "sweep-sess-1", Options{})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	mgr2.CaptureWrite(abs)
+	writeFile(t, abs, "hello2\n")
+	mgr2.CommitWrite(abs, "write_file")
+	if _, err := os.Stat(mgr2.IndexPath()); err != nil {
+		t.Fatalf("expected index2 at %s: %v", mgr2.IndexPath(), err)
+	}
+	if err := RemoveIndex(root, "sweep-sess-1"); err != nil {
+		t.Fatalf("RemoveIndex: %v", err)
+	}
+	if _, err := os.Stat(mgr2.IndexPath()); !os.IsNotExist(err) {
+		t.Fatalf("expected index2 removed by RemoveIndex, stat err = %v", err)
+	}
+	// Missing file is a no-op.
+	if err := RemoveIndex(root, "nonexistent-sess"); err != nil {
+		t.Fatalf("RemoveIndex nonexistent: %v", err)
+	}
+}
