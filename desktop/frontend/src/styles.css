@@ -57,13 +57,18 @@ body {
   isolation: isolate;
 }
 
-/* macOS unified titlebar drag strip */
+/* Window drag regions. WKWebView (macOS) and WebKitGTK ignore
+   -webkit-app-region; the Wails runtime reads the inherited
+   --wails-draggable custom property on mousedown and starts a native window
+   drag. -webkit-app-region stays for Chromium-based WebView2. */
 .sag-titlebar-drag {
+  --wails-draggable: drag;
   -webkit-app-region: drag;
   user-select: none;
 }
 
 .sag-no-drag {
+  --wails-draggable: no-drag;
   -webkit-app-region: no-drag;
 }
 
