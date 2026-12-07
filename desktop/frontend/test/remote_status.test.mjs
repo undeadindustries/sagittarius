@@ -83,11 +83,54 @@ test("describeTestResult shows human-readable Update prompt for an outdated bina
     "5090s",
   );
   assert.equal(sum.tone, "warning");
-  assert.equal(sum.headline, "5090s's version of Sagittarius must be updated.");
+  assert.equal(
+    sum.headline,
+    "5090s is running an older version of Sagittarius (v0.29.7 vs local v1.2.3).",
+  );
   assert.deepEqual(sum.details, []);
   assert.equal(sum.canInstall, true);
   assert.equal(sum.installLabel, "Update");
   assert.equal(sum.guidance, "");
+});
+
+test("describeTestResult warns without calling Update when remote is newer", () => {
+  const sum = describeTestResult(
+    {
+      ...base,
+      binaryStatus: "newer",
+      needsProvision: true,
+      installable: true,
+      remoteBinaryPath: "/home/dev/.sagittarius/bin/sagittarius",
+      remoteVersion: "v1.3.0",
+      provisionSource: "github-release",
+    },
+    "spark1",
+  );
+  assert.equal(sum.tone, "warning");
+  assert.equal(
+    sum.headline,
+    "spark1 is running a newer version of Sagittarius (v1.3.0 vs local v1.2.3). Update Sagittarius on this machine instead.",
+  );
+  assert.equal(sum.canInstall, true);
+  assert.equal(sum.installLabel, "Downgrade Remote");
+});
+
+test("describeTestResult offers Sync to Local Build for dev build mismatches", () => {
+  const sum = describeTestResult(
+    {
+      ...base,
+      binaryStatus: "mismatch",
+      needsProvision: true,
+      installable: true,
+      remoteBinaryPath: "/home/dev/.sagittarius/bin/sagittarius",
+      remoteVersion: "v1.2.3",
+      provisionSource: "local-build:/tmp/sagittarius",
+    },
+    "spark1",
+  );
+  assert.equal(sum.tone, "warning");
+  assert.equal(sum.headline, "spark1 is running a different build of Sagittarius (v1.2.3).");
+  assert.equal(sum.installLabel, "Sync to Local Build");
 });
 
 test("describeTestResult explains how to fix a dev build with no companion binary", () => {
@@ -139,8 +182,28 @@ test("parseSkewError ignores other errors", () => {
 test("skewPrompt offers Update for an outdated binary with human-readable copy", () => {
   const p = skewPrompt(skewData, "Dev Server");
   assert.equal(p.title, "Update Sagittarius");
-  assert.equal(p.body, "Dev Server's version of Sagittarius must be updated.");
+  assert.equal(
+    p.body,
+    "Dev Server is running an older version of Sagittarius (v1.2.2 vs local v1.2.3).",
+  );
   assert.equal(p.installLabel, "Update");
+  assert.equal(p.canAcceptSkew, true);
+  assert.equal(p.installIsDestructive, false);
+});
+
+test("skewPrompt treats newer remote as non-update with Connect Anyway primary", () => {
+  const p = skewPrompt(
+    { ...skewData, reason: "newer", remoteVersion: "v1.3.0", clientVersion: "v1.2.3" },
+    "spark1",
+  );
+  assert.equal(p.title, "Remote Sagittarius Is Newer");
+  assert.equal(
+    p.body,
+    "spark1 is running a newer version of Sagittarius (v1.3.0 vs local v1.2.3). Update Sagittarius on this machine instead.",
+  );
+  assert.equal(p.installLabel, "Downgrade Remote");
+  assert.equal(p.canAcceptSkew, true);
+  assert.equal(p.installIsDestructive, true);
 });
 
 test("skewPrompt offers Install for a missing binary and appends guidance when not installable", () => {
@@ -148,6 +211,8 @@ test("skewPrompt offers Install for a missing binary and appends guidance when n
   assert.equal(installable.title, "Install Sagittarius");
   assert.equal(installable.body, "Sagittarius needs to be installed on remote devbox.");
   assert.equal(installable.installLabel, "Install");
+  assert.equal(installable.canAcceptSkew, false);
+  assert.equal(installable.installIsDestructive, false);
 
   const blocked = skewPrompt(
     { ...skewData, reason: "missing", installable: false, provisionSource: "local-binary-required" },

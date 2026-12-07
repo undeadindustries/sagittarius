@@ -119,10 +119,12 @@ func (s *Server) checkRemoteBinary(ctx context.Context, hostID string, prof conf
 	if !res.NeedsProvision {
 		return true, nil
 	}
-	if accepted && res.BinaryStatus == protocol.RemoteBinaryOutdated {
+	if accepted && res.BinaryStatus != protocol.RemoteBinaryMissing {
 		return true, nil
 	}
-	if prof.EffectiveProvisioning() == config.ProvisioningAuto && res.Installable {
+	// Never silently downgrade a remote host that is already newer than this
+	// client, even under provisioning="auto".
+	if prof.EffectiveProvisioning() == config.ProvisioningAuto && res.Installable && res.BinaryStatus != protocol.RemoteBinaryNewer {
 		if _, pErr := s.provisionRemote(ctx, hostID, prof); pErr != nil {
 			return false, fmt.Errorf("auto-install sagittarius on host %q: %w", hostID, pErr)
 		}
@@ -175,6 +177,8 @@ func remoteSkewError(hostID string, res protocol.RemoteTestResult) error {
 	switch {
 	case res.BinaryStatus == protocol.RemoteBinaryMissing:
 		msg = fmt.Sprintf("Sagittarius is not installed on host %q", hostID)
+	case res.BinaryStatus == protocol.RemoteBinaryNewer:
+		msg = fmt.Sprintf("host %q runs a newer Sagittarius (%s) than this app (%s)", hostID, firstNonEmpty(res.RemoteVersion, "unknown"), res.ClientVersion)
 	case res.RemoteVersion != "" && res.RemoteVersion == res.ClientVersion:
 		msg = fmt.Sprintf("host %q runs a different build of Sagittarius %s than this app", hostID, res.RemoteVersion)
 	default:

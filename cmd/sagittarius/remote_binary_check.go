@@ -54,24 +54,36 @@ func (c remoteBinaryCheck) run(ctx context.Context, hostID string, prof config.R
 		return nil
 	}
 	missing := res.BinaryStatus == protocol.RemoteBinaryMissing || res.RemoteBinaryPath == ""
+	newer := res.BinaryStatus == protocol.RemoteBinaryNewer
 	summary := describeRemoteSkew(prof.SSH, res, missing)
 
 	install := false
 	switch {
 	case !res.Installable:
 		c.printf("%s\n%s\n", summary, notInstallableHint(res.ProvisionSource))
+	case newer && policy == config.ProvisioningAuto:
+		c.printf("%s\nSkipping automatic downgrade; update Sagittarius on this machine, or run `sagittarius remote provision %s --yes` to downgrade.\n", summary, hostID)
 	case policy == config.ProvisioningAuto:
 		c.printf("%s\nInstalling from %s...\n", summary, res.ProvisionSource)
 		install = true
 	case c.isTTY:
 		verb := "Update"
-		if missing {
+		switch {
+		case missing:
 			verb = "Install"
+		case newer:
+			verb = "Downgrade"
+		case res.BinaryStatus == protocol.RemoteBinaryMismatch:
+			verb = "Sync"
 		}
 		c.printf("%s\n%s from %s to %s/.sagittarius/bin/sagittarius? [y/N]: ", summary, verb, res.ProvisionSource, res.Home)
 		install = readYes(c.in)
 	default:
-		c.printf("%s\nRun `sagittarius remote provision %s --yes` to install a matching build.\n", summary, hostID)
+		if newer {
+			c.printf("%s\nUpdate Sagittarius on this machine, or run `sagittarius remote provision %s --yes` to downgrade.\n", summary, hostID)
+		} else {
+			c.printf("%s\nRun `sagittarius remote provision %s --yes` to install a matching build.\n", summary, hostID)
+		}
 	}
 
 	if install {
@@ -100,6 +112,8 @@ func describeRemoteSkew(ssh string, res protocol.RemoteTestResult, missing bool)
 	switch {
 	case missing:
 		return fmt.Sprintf("Sagittarius is not installed on %s (%s/%s).", ssh, res.OS, res.Arch)
+	case res.BinaryStatus == protocol.RemoteBinaryNewer:
+		return fmt.Sprintf("%s runs a newer sagittarius (%s) than this client (%s).", ssh, firstNonBlank(res.RemoteVersion, "unknown"), res.ClientVersion)
 	case res.RemoteVersion != "" && res.RemoteVersion == res.ClientVersion:
 		return fmt.Sprintf("%s runs a different build of sagittarius %s than this one.", ssh, res.RemoteVersion)
 	default:

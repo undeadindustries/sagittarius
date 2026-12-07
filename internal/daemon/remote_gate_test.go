@@ -294,3 +294,31 @@ func TestRemoteBinaryGate_TestRefreshesCheck(t *testing.T) {
 	}
 	skewData(t, openGateSession(cli, "drift", root))
 }
+
+func TestRemoteBinaryGate_AutoNeverDowngradesNewerHost(t *testing.T) {
+	fake := newFakeBinaryState()
+	cli, root := startGateDaemon(t, fake)
+	saveGateHost(t, cli, "newerbox", "auto")
+	fake.set("newerbox", protocol.RemoteBinaryNewer, true)
+
+	// Even under provisioning="auto", a newer remote binary must not be silently
+	// downgraded; the daemon returns ErrCodeHostVersionSkew with reason="newer".
+	data := skewData(t, openGateSession(cli, "newerbox", root))
+	if data.Reason != protocol.RemoteBinaryNewer || !data.Installable {
+		t.Fatalf("skew data = %+v, want reason=newer installable=true", data)
+	}
+	if _, prov := fake.counts("newerbox"); prov != 0 {
+		t.Fatalf("provisions = %d, want 0 (must not auto-downgrade)", prov)
+	}
+
+	// Accepting skew ("Connect Anyway") allows connecting without downgrading.
+	if err := cli.RemoteAcceptSkew(context.Background(), "newerbox"); err != nil {
+		t.Fatalf("RemoteAcceptSkew: %v", err)
+	}
+	if err := openGateSession(cli, "newerbox", root); err != nil {
+		t.Fatalf("open after acceptSkew: %v", err)
+	}
+	if _, prov := fake.counts("newerbox"); prov != 0 {
+		t.Fatalf("provisions after acceptSkew = %d, want 0", prov)
+	}
+}

@@ -335,12 +335,14 @@ type RemoteTestResult struct {
 const (
 	RemoteBinaryMissing  = "missing"
 	RemoteBinaryOutdated = "outdated"
+	RemoteBinaryNewer    = "newer"
+	RemoteBinaryMismatch = "mismatch"
 	RemoteBinaryCurrent  = "current"
 )
 
 // RemoteSkewData is the Data payload of ErrCodeHostVersionSkew. Clients use it
-// to offer Install (when Installable) or, for outdated binaries, to continue
-// with the installed version via remote/acceptSkew.
+// to offer Install/Update/Sync (when Installable) or, for non-missing binaries,
+// to continue with the installed version via remote/acceptSkew.
 type RemoteSkewData struct {
 	HostID          string `json:"hostId"`
 	Reason          string `json:"reason"`

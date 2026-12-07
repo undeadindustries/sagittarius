@@ -22,6 +22,12 @@ func TestRemoteBinaryCheck(t *testing.T) {
 	outdated.BinaryStatus = protocol.RemoteBinaryOutdated
 	outdated.RemoteBinaryPath = "/home/dev/.sagittarius/bin/sagittarius"
 	outdated.RemoteVersion = "v1.2.2"
+	newer := outdated
+	newer.BinaryStatus = protocol.RemoteBinaryNewer
+	newer.RemoteVersion = "v1.3.0"
+	mismatch := outdated
+	mismatch.BinaryStatus = protocol.RemoteBinaryMismatch
+	mismatch.RemoteVersion = "v1.2.3"
 	current := protocol.RemoteTestResult{OK: true, ClientVersion: "v1.2.3", BinaryStatus: protocol.RemoteBinaryCurrent}
 	notInstallable := missing
 	notInstallable.Installable = false
@@ -48,6 +54,9 @@ func TestRemoteBinaryCheck(t *testing.T) {
 		{name: "ask tty no on outdated continues", tty: true, stdin: "\n", probe: outdated, wantProbe: true, wantOut: "Continuing with the installed version"},
 		{name: "ask tty eof is no", tty: true, stdin: "", probe: outdated, wantProbe: true, wantOut: "Update from"},
 		{name: "auto installs without prompt", policy: config.ProvisioningAuto, probe: outdated, wantProbe: true, wantProvision: true},
+		{name: "auto skips downgrade on newer remote", policy: config.ProvisioningAuto, probe: newer, wantProbe: true, wantProvision: false, wantOut: "Skipping automatic downgrade"},
+		{name: "ask tty prompts Downgrade on newer remote", tty: true, stdin: "\n", probe: newer, wantProbe: true, wantProvision: false, wantOut: "Downgrade from"},
+		{name: "ask tty prompts Sync on mismatch remote", tty: true, stdin: "\n", probe: mismatch, wantProbe: true, wantProvision: false, wantOut: "Sync from"},
 		{name: "non tty missing fails with hint", probe: missing, wantProbe: true, wantErr: errRemoteBinaryMissing, wantOut: "remote provision devbox --yes"},
 		{name: "non tty outdated warns", probe: outdated, wantProbe: true, wantOut: "runs sagittarius v1.2.2"},
 		{name: "not installable missing fails with make hint", policy: config.ProvisioningAuto, probe: notInstallable, wantProbe: true, wantErr: errRemoteBinaryMissing, wantOut: "make remote-binaries"},

@@ -7,6 +7,7 @@ import (
 	"os"
 	"path"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/undeadindustries/sagittarius/internal/config"
@@ -195,8 +196,10 @@ func classifyProvisionSource(res *protocol.RemoteTestResult, opts ProbeOptions, 
 }
 
 // classifyBinaryStatus sets BinaryStatus and NeedsProvision. Hash comparison
-// wins when both sides are known; a "dev" client without a local source cannot
-// judge staleness, so only a missing binary needs provisioning.
+// wins when both sides are known; when the remote binary differs from the
+// client, version ordering distinguishes older ("outdated"), newer ("newer"),
+// and incomparable builds ("mismatch"). A "dev" client without a local source
+// cannot judge staleness, so only a missing binary needs provisioning.
 func classifyBinaryStatus(res *protocol.RemoteTestResult, localSource string) {
 	switch {
 	case res.RemoteBinaryPath == "":
@@ -204,18 +207,147 @@ func classifyBinaryStatus(res *protocol.RemoteTestResult, localSource string) {
 	case localSource != "" && res.RemoteSHA256 != "":
 		localSum, err := FileSHA256(localSource)
 		if err == nil && localSum != res.RemoteSHA256 {
-			res.BinaryStatus = protocol.RemoteBinaryOutdated
+			res.BinaryStatus = classifySkewDirection(res.RemoteVersion, res.ClientVersion)
 		} else if err != nil && versionDiffers(res) {
-			res.BinaryStatus = protocol.RemoteBinaryOutdated
+			res.BinaryStatus = classifySkewDirection(res.RemoteVersion, res.ClientVersion)
 		} else {
 			res.BinaryStatus = protocol.RemoteBinaryCurrent
 		}
 	case versionDiffers(res):
-		res.BinaryStatus = protocol.RemoteBinaryOutdated
+		res.BinaryStatus = classifySkewDirection(res.RemoteVersion, res.ClientVersion)
 	default:
 		res.BinaryStatus = protocol.RemoteBinaryCurrent
 	}
 	res.NeedsProvision = res.BinaryStatus != protocol.RemoteBinaryCurrent
+}
+
+// classifySkewDirection maps a known mismatch between remoteVer and clientVer
+// to outdated (remote < client), newer (remote > client), or mismatch (cannot
+// be ordered, e.g. same version string rebuilt with a different hash).
+func classifySkewDirection(remoteVer, clientVer string) string {
+	cmp, ok := compareVersions(remoteVer, clientVer)
+	if !ok || cmp == 0 {
+		return protocol.RemoteBinaryMismatch
+	}
+	if cmp > 0 {
+		return protocol.RemoteBinaryNewer
+	}
+	return protocol.RemoteBinaryOutdated
+}
+
+type parsedVersion struct {
+	major   int
+	minor   int
+	patch   int
+	commits int    // git-describe distance ahead of base tag (>0 for vX.Y.Z-N-gHASH)
+	pre     string // non-describe prerelease suffix (e.g. "rc1", "dev")
+}
+
+// parseVersion parses vX.Y.Z, git-describe vX.Y.Z-N-gHASH[-dirty], or
+// vX.Y.Z-prerelease tokens for skew-direction comparison.
+func parseVersion(raw string) (parsedVersion, bool) {
+	tok := strings.TrimPrefix(extractVersionToken(raw), "v")
+	if tok == "" || tok == devVersion {
+		return parsedVersion{}, false
+	}
+	core := tok
+	rest := ""
+	if idx := strings.IndexByte(tok, '-'); idx >= 0 {
+		core = tok[:idx]
+		rest = tok[idx+1:]
+	}
+	parts := strings.Split(core, ".")
+	if len(parts) != 3 {
+		return parsedVersion{}, false
+	}
+	maj, err1 := strconv.Atoi(parts[0])
+	min, err2 := strconv.Atoi(parts[1])
+	pat, err3 := strconv.Atoi(parts[2])
+	if err1 != nil || err2 != nil || err3 != nil || maj < 0 || min < 0 || pat < 0 {
+		return parsedVersion{}, false
+	}
+	pv := parsedVersion{major: maj, minor: min, patch: pat}
+	if rest == "" {
+		return pv, true
+	}
+	if n, ok := parseGitDescribeDistance(rest); ok {
+		pv.commits = n
+		return pv, true
+	}
+	pv.pre = rest
+	return pv, true
+}
+
+// parseGitDescribeDistance parses "<N>-g<hex>[-dirty]" and returns N.
+func parseGitDescribeDistance(rest string) (int, bool) {
+	fields := strings.Split(rest, "-")
+	if len(fields) < 2 || len(fields) > 3 {
+		return 0, false
+	}
+	if len(fields) == 3 && fields[2] != "dirty" {
+		return 0, false
+	}
+	n, err := strconv.Atoi(fields[0])
+	if err != nil || n < 0 {
+		return 0, false
+	}
+	if !strings.HasPrefix(fields[1], "g") || len(fields[1]) < 2 {
+		return 0, false
+	}
+	for _, r := range fields[1][1:] {
+		if !isHexDigit(r) {
+			return 0, false
+		}
+	}
+	return n, true
+}
+
+func isHexDigit(r rune) bool {
+	return (r >= '0' && r <= '9') || (r >= 'a' && r <= 'f') || (r >= 'A' && r <= 'F')
+}
+
+// compareVersions compares remoteVer against clientVer, returning -1 if remote
+// is older, +1 if remote is newer, or (0, false) when they cannot be ordered.
+func compareVersions(remoteVer, clientVer string) (int, bool) {
+	r, okR := parseVersion(remoteVer)
+	c, okC := parseVersion(clientVer)
+	if !okR || !okC {
+		return 0, false
+	}
+	if r.major != c.major {
+		return cmpInt(r.major, c.major), true
+	}
+	if r.minor != c.minor {
+		return cmpInt(r.minor, c.minor), true
+	}
+	if r.patch != c.patch {
+		return cmpInt(r.patch, c.patch), true
+	}
+	// Same base semver: handle release vs prerelease vs git-describe distance.
+	if r.pre != "" || c.pre != "" {
+		if r.pre != "" && c.pre != "" {
+			return 0, false
+		}
+		// A prerelease of X.Y.Z is older than the X.Y.Z release or post-tag commits.
+		if r.pre != "" {
+			return -1, true
+		}
+		return 1, true
+	}
+	if r.commits != c.commits {
+		return cmpInt(r.commits, c.commits), true
+	}
+	return 0, false
+}
+
+func cmpInt(a, b int) int {
+	if a < b {
+		return -1
+	}
+	if a > b {
+		return 1
+	}
+	return 0
 }
 
 // versionDiffers compares stamped version strings, ignoring unstamped clients.

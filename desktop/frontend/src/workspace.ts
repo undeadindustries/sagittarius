@@ -157,6 +157,7 @@ function hostCollapseKey(hostId: string): string {
 
 /** chooseAction id for the remote binary install/update prompt. */
 const SKEW_CHOICE_INSTALL = "install";
+const SKEW_CHOICE_ACCEPT = "accept";
 
 /**
  * Raised when the user declines to install or update a remote host's binary.
@@ -532,21 +533,54 @@ export class WorkspaceController {
     }
   }
 
-  /** Shows the install/update prompt for skew; resolves true when the caller should retry. */
+  /** Shows the install/update/skew prompt; resolves true when the caller should retry. */
   private async resolveRemoteSkew(skew: RemoteSkewData): Promise<boolean> {
     const host = this.remoteHosts.find((h) => h.id === skew.hostId);
     const hostName = host?.label || skew.hostId;
     const prompt = skewPrompt(skew, hostName);
     const isUpdate = skew.reason !== "missing";
     const choices: ChoiceButton[] = [];
-    if (prompt.installLabel) {
-      choices.push({
-        id: SKEW_CHOICE_INSTALL,
-        label: prompt.installLabel,
-        className: "btn btn-sm btn-primary",
-      });
+    if (prompt.installIsDestructive) {
+      if (prompt.canAcceptSkew) {
+        choices.push({
+          id: SKEW_CHOICE_ACCEPT,
+          label: "Connect Anyway",
+          className: "btn btn-sm btn-primary",
+        });
+      }
+      if (prompt.installLabel) {
+        choices.push({
+          id: SKEW_CHOICE_INSTALL,
+          label: prompt.installLabel,
+          className: "btn btn-sm btn-outline-warning",
+        });
+      }
+    } else {
+      if (prompt.installLabel) {
+        choices.push({
+          id: SKEW_CHOICE_INSTALL,
+          label: prompt.installLabel,
+          className: "btn btn-sm btn-primary",
+        });
+      }
+      if (prompt.canAcceptSkew) {
+        choices.push({
+          id: SKEW_CHOICE_ACCEPT,
+          label: "Connect Anyway",
+          className: "btn btn-sm btn-outline-secondary",
+        });
+      }
     }
     const choice = await chooseAction({ title: prompt.title, body: prompt.body, choices });
+    if (choice === SKEW_CHOICE_ACCEPT) {
+      try {
+        await rpc.remoteAcceptSkew(skew.hostId);
+        return true;
+      } catch (err) {
+        this.showToast(formatError(err), true);
+        return false;
+      }
+    }
     if (choice === SKEW_CHOICE_INSTALL) {
       const done = this.beginLoading(
         `${isUpdate ? "Updating" : "Installing"} Sagittarius on ${hostName}...`,

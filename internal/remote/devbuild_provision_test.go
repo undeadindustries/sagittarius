@@ -81,14 +81,14 @@ func TestProvisionDevBuildUploadsLocalBuildAndProbeDetectsRebuild(t *testing.T) 
 		t.Fatalf("probe after install = %+v", current)
 	}
 
-	// A rebuild with the same version string must still read as outdated.
+	// A rebuild with the same version string must read as mismatch (different build).
 	writeLocalBuild(t, localBin, devClientVersion, "second-rebuild")
 	rebuilt, err := remote.ProbeHost(ctx, probeOpts)
 	if err != nil {
 		t.Fatalf("ProbeHost after rebuild: %v", err)
 	}
-	if rebuilt.BinaryStatus != protocol.RemoteBinaryOutdated || !rebuilt.NeedsProvision {
-		t.Fatalf("probe after same-version rebuild = %+v, want outdated", rebuilt)
+	if rebuilt.BinaryStatus != protocol.RemoteBinaryMismatch || !rebuilt.NeedsProvision {
+		t.Fatalf("probe after same-version rebuild = %+v, want mismatch", rebuilt)
 	}
 }
 

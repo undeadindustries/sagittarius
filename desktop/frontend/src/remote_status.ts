@@ -13,6 +13,8 @@ export const HOST_VERSION_SKEW_CODE = -32011;
 /** Binary status values mirrored from protocol.RemoteBinary*. */
 export const REMOTE_BINARY_MISSING = "missing";
 export const REMOTE_BINARY_OUTDATED = "outdated";
+export const REMOTE_BINARY_NEWER = "newer";
+export const REMOTE_BINARY_MISMATCH = "mismatch";
 export const REMOTE_BINARY_CURRENT = "current";
 
 /** Provision source values and prefixes mirrored from internal/remote/probe.go. */
@@ -41,6 +43,10 @@ export interface SkewPrompt {
   body: string;
   /** Empty when nothing can be installed. */
   installLabel: string;
+  /** True when the user can bypass skew and connect to the existing remote binary. */
+  canAcceptSkew: boolean;
+  /** True when installing would downgrade a newer remote host. */
+  installIsDestructive: boolean;
 }
 
 /**
@@ -68,11 +74,60 @@ export function notInstallableGuidance(source: string | undefined): string {
   return "No matching Sagittarius build is available to install.";
 }
 
-function skewWarningSentence(status: string, hostName: string): string {
+function versionPairSuffix(
+  remoteVersion: string | undefined,
+  clientVersion: string | undefined,
+): string {
+  const r = remoteVersion?.trim() ?? "";
+  const c = clientVersion?.trim() ?? "";
+  if (r && c && r !== c) return ` (${r} vs local ${c})`;
+  if (r) return ` (${r})`;
+  return "";
+}
+
+function skewWarningSentence(
+  status: string,
+  hostName: string,
+  remoteVersion?: string,
+  clientVersion?: string,
+): string {
   if (status === REMOTE_BINARY_MISSING) {
     return `Sagittarius needs to be installed on remote ${hostName}.`;
   }
-  return `${hostName}'s version of Sagittarius must be updated.`;
+  const pair = versionPairSuffix(remoteVersion, clientVersion);
+  if (status === REMOTE_BINARY_NEWER) {
+    return `${hostName} is running a newer version of Sagittarius${pair}. Update Sagittarius on this machine instead.`;
+  }
+  if (status === REMOTE_BINARY_MISMATCH) {
+    return `${hostName} is running a different build of Sagittarius${pair}.`;
+  }
+  return `${hostName} is running an older version of Sagittarius${pair}.`;
+}
+
+function skewInstallVerb(status: string): string {
+  switch (status) {
+    case REMOTE_BINARY_MISSING:
+      return "Install";
+    case REMOTE_BINARY_NEWER:
+      return "Downgrade Remote";
+    case REMOTE_BINARY_MISMATCH:
+      return "Sync to Local Build";
+    default:
+      return "Update";
+  }
+}
+
+function skewDialogTitle(status: string): string {
+  switch (status) {
+    case REMOTE_BINARY_MISSING:
+      return "Install Sagittarius";
+    case REMOTE_BINARY_NEWER:
+      return "Remote Sagittarius Is Newer";
+    case REMOTE_BINARY_MISMATCH:
+      return "Sagittarius Version Mismatch";
+    default:
+      return "Update Sagittarius";
+  }
 }
 
 /** Builds the status card for a Test result. */
@@ -101,10 +156,10 @@ export function describeTestResult(res: RemoteTestResult, hostName: string): Tes
   const canInstall = res.installable === true;
   return {
     tone: "warning",
-    headline: skewWarningSentence(status, hostName),
+    headline: skewWarningSentence(status, hostName, res.remoteVersion, res.clientVersion),
     details: [],
     canInstall,
-    installLabel: status === REMOTE_BINARY_MISSING ? "Install" : "Update",
+    installLabel: skewInstallVerb(status),
     guidance: canInstall ? "" : notInstallableGuidance(res.provisionSource),
   };
 }
@@ -153,13 +208,18 @@ export function parseSkewError(err: unknown): RemoteSkewData | null {
 /** Builds the open-project prompt for a version skew error. */
 export function skewPrompt(data: RemoteSkewData, hostName: string): SkewPrompt {
   const missing = data.reason === REMOTE_BINARY_MISSING;
-  const lines = [skewWarningSentence(data.reason, hostName)];
+  const newer = data.reason === REMOTE_BINARY_NEWER;
+  const lines = [
+    skewWarningSentence(data.reason, hostName, data.remoteVersion, data.clientVersion),
+  ];
   if (!data.installable) {
     lines.push(notInstallableGuidance(data.provisionSource));
   }
   return {
-    title: missing ? "Install Sagittarius" : "Update Sagittarius",
+    title: skewDialogTitle(data.reason),
     body: lines.join("\n\n"),
-    installLabel: data.installable ? (missing ? "Install" : "Update") : "",
+    installLabel: data.installable ? skewInstallVerb(data.reason) : "",
+    canAcceptSkew: !missing,
+    installIsDestructive: newer,
   };
 }
