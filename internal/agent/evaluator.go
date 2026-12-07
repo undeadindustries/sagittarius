@@ -49,9 +49,18 @@ func (r *Runner) newEvaluatorRunner(ctx context.Context) (*Runner, error) {
 	var rec *session.Recorder
 	if r.sessionRecorder != nil {
 		hash := session.ProjectHash(r.workspace.Root())
-		chatsDir, cdErr := session.ChatsDir(r.workspace.Root())
-		if cdErr == nil {
-			rec = session.NewRecorder(chatsDir, subID, hash, sessionKindEvaluator)
+		chatsDir := r.sessionRecorder.ChatsDir()
+		var cdErr error
+		if chatsDir == "" {
+			chatsDir, cdErr = session.ChatsDir(r.workspace.Root())
+		}
+		if cdErr == nil && chatsDir != "" {
+			rec = session.NewRecorderWithConfig(chatsDir, subID, hash, sessionKindEvaluator, session.RecorderConfig{
+				ParentSessionID: r.sessionRecorder.SessionID(),
+				AgentVersion:    r.sessionRecorder.AgentVersion(),
+				PersonaPreset:   r.sessionRecorder.PersonaPreset(),
+				Temporary:       r.sessionRecorder.Temporary(),
+			})
 		}
 	}
 

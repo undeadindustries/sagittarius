@@ -3850,6 +3850,45 @@ func (r *Runner) RenameSession(title string) error {
 	return nil
 }
 
+// Temporary reports whether the active session is temporary (marked for
+// deletion on close).
+func (r *Runner) Temporary() bool {
+	if r == nil || r.sessionRecorder == nil {
+		return false
+	}
+	return r.sessionRecorder.Temporary()
+}
+
+// SetTemporary marks the active session (and any already-written child
+// transcripts under its root) as temporary or permanent.
+func (r *Runner) SetTemporary(enabled bool) error {
+	if r == nil || r.sessionRecorder == nil {
+		return fmt.Errorf("no session recorder active")
+	}
+	if err := r.sessionRecorder.SetTemporary(enabled); err != nil {
+		return fmt.Errorf("set session temporary: %w", err)
+	}
+	chatsDir := r.sessionRecorder.ChatsDir()
+	rootID := r.sessionRecorder.SessionID()
+	if chatsDir != "" && rootID != "" {
+		if _, err := session.SetTemporaryForChildren(chatsDir, rootID, enabled); err != nil {
+			slog.Warn("set temporary on child records failed", "session", rootID, "temporary", enabled, "err", err)
+		}
+	}
+	return nil
+}
+
+// ArchiveCurrent sets the archived flag on the active session's JSONL metadata.
+func (r *Runner) ArchiveCurrent(archived bool) error {
+	if r == nil || r.sessionRecorder == nil {
+		return fmt.Errorf("no session recorder active")
+	}
+	if err := r.sessionRecorder.SetArchived(archived); err != nil {
+		return fmt.Errorf("set session archived: %w", err)
+	}
+	return nil
+}
+
 func (r *Runner) storeLastRequest(req *provider.GenerateRequest) {
 	r.lastRequestMu.Lock()
 	r.lastRequest = req

@@ -141,8 +141,18 @@ func (r *Runner) newSidebarRunner(ctx context.Context) (*Runner, error) {
 
 	var rec *session.Recorder
 	if r.sessionRecorder != nil {
-		if chatsDir, err := session.ChatsDir(root); err == nil {
-			rec = session.NewRecorder(chatsDir, subID, session.ProjectHash(root), sessionKindSidebar)
+		chatsDir := r.sessionRecorder.ChatsDir()
+		var cdErr error
+		if chatsDir == "" {
+			chatsDir, cdErr = session.ChatsDir(root)
+		}
+		if cdErr == nil && chatsDir != "" {
+			rec = session.NewRecorderWithConfig(chatsDir, subID, session.ProjectHash(root), sessionKindSidebar, session.RecorderConfig{
+				ParentSessionID: r.sessionRecorder.SessionID(),
+				AgentVersion:    r.sessionRecorder.AgentVersion(),
+				PersonaPreset:   r.sessionRecorder.PersonaPreset(),
+				Temporary:       r.sessionRecorder.Temporary(),
+			})
 		}
 	}
 

@@ -56,6 +56,10 @@ type Hooks interface {
 	AgentList() []agents.Definition
 	// Session hooks — may be nil when no session manager is active.
 	ListSessions() ([]session.SessionInfo, error)
+	ListSessionsArchived() ([]session.SessionInfo, error)
+	ArchiveSession(ref string, archived bool) (isCurrent bool, label string, err error)
+	SetTemporary(enabled bool) error
+	IsTemporary() bool
 	ClearHistory() error
 	// Interaction mode hooks (Phase 15).
 	SetInteractionMode(ctx context.Context, mode modes.Mode) (model string, err error)

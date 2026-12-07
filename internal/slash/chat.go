@@ -34,7 +34,8 @@ func chatCommand() Command {
 		SubCommands: []Command{
 			{
 				Name:        "list",
-				Description: "List saved checkpoints and recent sessions",
+				Description: "List saved checkpoints and recent sessions (pass --archived for archived chats)",
+				Args:        "[--archived]",
 				Handler:     handleChatList,
 			},
 			{
@@ -75,6 +76,32 @@ func chatCommand() Command {
 				Handler:     handleChatRename,
 			},
 			{
+				Name:        "archive",
+				Description: "Archive the current chat or a listed session without deleting it",
+				Args:        "[<n|id>]",
+				OptionalArg: true,
+				Handler:     handleChatArchive,
+			},
+			{
+				Name:        "unarchive",
+				Description: "Restore an archived session back to default lists",
+				Args:        "[<n|id>]",
+				OptionalArg: true,
+				Handler:     handleChatUnarchive,
+			},
+			{
+				Name:        "temp",
+				Description: "Mark this chat temporary so it is deleted when you close it (works mid-turn)",
+				MidTurn:     true,
+				Handler:     handleChatTemp,
+			},
+			{
+				Name:        "keep",
+				Description: "Promote a temporary chat to a permanent saved chat (works mid-turn)",
+				MidTurn:     true,
+				Handler:     handleChatKeep,
+			},
+			{
 				Name:        "fork",
 				Description: "Copy the current conversation into a new session and switch to it",
 				Handler:     handleChatFork,
@@ -111,9 +138,43 @@ func filterByPrefix(values []string, argPrefix string) []string {
 }
 
 // handleChatList renders saved checkpoints followed by the project session list.
+// Passing --archived lists only archived sessions for the current project.
 func handleChatList(ctx *Context) Result {
 	if ctx.Deps.Hooks == nil {
 		return InfoResult("Chat commands unavailable.")
+	}
+	arg := strings.TrimSpace(ctx.Args)
+	if arg == "--archived" || arg == "-a" {
+		infos, err := ctx.Deps.Hooks.ListSessionsArchived()
+		if err != nil {
+			return ErrorResult(fmt.Errorf("could not list archived sessions: %w", err))
+		}
+		if len(infos) == 0 {
+			return InfoResult("No archived sessions for this project.")
+		}
+		var b strings.Builder
+		fmt.Fprintf(&b, "Archived sessions for this project (%d):\n\n", len(infos))
+		for _, s := range infos {
+			title := s.DisplayName
+			if len(title) > 100 {
+				title = title[:97] + "..."
+			}
+			idShort := s.ID
+			if len(idShort) > 8 {
+				idShort = idShort[:8]
+			}
+			fmt.Fprintf(&b, "  %d. %s (%s) [%s]\n",
+				s.Index,
+				title,
+				session.FormatRelativeTime(s.LastUpdated),
+				idShort,
+			)
+		}
+		b.WriteString("\n  Unarchive with /chat unarchive <n|id>, or resume by ID with /chat resume <id>.")
+		return InfoResult(b.String())
+	}
+	if arg != "" {
+		return InfoResult("Usage: /chat list [--archived]")
 	}
 	var b strings.Builder
 	b.WriteString("Checkpoints:\n")
@@ -332,6 +393,62 @@ func handleChatRename(ctx *Context) Result {
 		return ErrorResult(err)
 	}
 	return InfoResult(fmt.Sprintf("Session renamed to %q", title))
+}
+
+// handleChatArchive archives the current chat (no arg) or a listed session.
+// Archiving the current chat sets CloseSession so multi-session hosts (daemon
+// and GUI) close it immediately while standalone TUI leaves it open with a note.
+func handleChatArchive(ctx *Context) Result {
+	if ctx.Deps.Hooks == nil {
+		return InfoResult("Chat commands unavailable.")
+	}
+	isCurrent, label, err := ctx.Deps.Hooks.ArchiveSession(strings.TrimSpace(ctx.Args), true)
+	if err != nil {
+		return ErrorResult(err)
+	}
+	if isCurrent {
+		res := InfoResult("Archived.")
+		res.CloseSession = true
+		return res
+	}
+	return InfoResult(fmt.Sprintf("Archived session %q.", label))
+}
+
+// handleChatUnarchive restores an archived chat back to default session lists.
+func handleChatUnarchive(ctx *Context) Result {
+	if ctx.Deps.Hooks == nil {
+		return InfoResult("Chat commands unavailable.")
+	}
+	isCurrent, label, err := ctx.Deps.Hooks.ArchiveSession(strings.TrimSpace(ctx.Args), false)
+	if err != nil {
+		return ErrorResult(err)
+	}
+	if isCurrent {
+		return InfoResult("Unarchived this session.")
+	}
+	return InfoResult(fmt.Sprintf("Unarchived session %q.", label))
+}
+
+// handleChatTemp marks the active chat temporary so it is deleted on close.
+func handleChatTemp(ctx *Context) Result {
+	if ctx.Deps.Hooks == nil {
+		return InfoResult("Chat commands unavailable.")
+	}
+	if err := ctx.Deps.Hooks.SetTemporary(true); err != nil {
+		return ErrorResult(err)
+	}
+	return InfoResult("This chat will be deleted when you close it.")
+}
+
+// handleChatKeep promotes a temporary chat to a normal saved chat.
+func handleChatKeep(ctx *Context) Result {
+	if ctx.Deps.Hooks == nil {
+		return InfoResult("Chat commands unavailable.")
+	}
+	if err := ctx.Deps.Hooks.SetTemporary(false); err != nil {
+		return ErrorResult(err)
+	}
+	return InfoResult("This chat is now permanent and will be kept when you close it.")
 }
 
 // handleChatFork copies the current conversation into a new session and

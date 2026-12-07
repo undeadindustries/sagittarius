@@ -79,6 +79,9 @@ type Options struct {
 	// hooks inside OpenSession, returning a Session.Warmup hook that daemon
 	// hosts run in the background before the first turn or MCP/tool query.
 	DeferWarmup bool
+	// Temporary marks the session for deletion (transcript, child transcripts,
+	// and snapshot index) when Session.Close() runs. Cannot be combined with Resume.
+	Temporary bool
 }
 
 // Session bundles a constructed Runner, Runtime, and settings Documents for one
@@ -96,6 +99,8 @@ type Session struct {
 	// when DeferWarmup is false.
 	Warmup func(ctx context.Context)
 
+	recorder    *session.Recorder
+	snapMgr     *snapshot.Manager
 	docsRelease func()
 	onClose     func()
 	closeOnce   sync.Once
@@ -104,13 +109,22 @@ type Session struct {
 
 // Close releases the runner (firing SessionEnd, dropping liveness, and closing
 // any verbose log) and shuts down the runtime's MCP, LSP, and background
-// process managers. Safe to call multiple times and on a nil *Session.
+// process managers. For temporary sessions (or sessions that abandoned temporary
+// records before rotating/switching), it deletes the temporary transcript tree
+// and discards the snapshot index. Safe to call multiple times and on a nil *Session.
 func (s *Session) Close() error {
 	if s == nil {
 		return nil
 	}
 	s.closeOnce.Do(func() {
 		var first error
+		isTemp := s.Runner != nil && s.Runner.Temporary()
+		var tempIDs []string
+		var chatsDir string
+		if s.recorder != nil {
+			tempIDs = s.recorder.TempIDs()
+			chatsDir = s.recorder.ChatsDir()
+		}
 		if s.Runner != nil {
 			if err := s.Runner.Close(); err != nil {
 				first = err
@@ -119,6 +133,24 @@ func (s *Session) Close() error {
 		if s.Runtime != nil {
 			if err := s.Runtime.Close(); err != nil && first == nil {
 				first = err
+			}
+		}
+		if chatsDir != "" && len(tempIDs) > 0 {
+			if _, err := session.DeleteTemporaryTree(chatsDir, tempIDs); err != nil {
+				slog.Error("engine: delete temporary session tree failed",
+					"chatsDir", chatsDir, "rootIDs", tempIDs, "err", err)
+				if first == nil {
+					first = fmt.Errorf("delete temporary session: %w", err)
+				}
+			}
+		}
+		if isTemp && s.snapMgr != nil {
+			if err := s.snapMgr.Discard(); err != nil {
+				slog.Error("engine: discard temporary snapshot index failed",
+					"indexPath", s.snapMgr.IndexPath(), "err", err)
+				if first == nil {
+					first = fmt.Errorf("discard temporary snapshots: %w", err)
+				}
 			}
 		}
 		if s.docsRelease != nil {
@@ -130,6 +162,44 @@ func (s *Session) Close() error {
 		s.closeErr = first
 	})
 	return s.closeErr
+}
+
+// SweepTemporaryForProject deletes orphaned temporary session transcripts and
+// their snapshot indices for workspaceKey. A temporary record is removed only
+// when its root ancestor is neither reported live by isLive nor holds a live
+// OS liveness lock (ProbeFree). ProbeUnknown is treated as live so a failed
+// probe can never delete an active session.
+func SweepTemporaryForProject(workspaceKey string, isLive func(string) bool) (int, error) {
+	workspaceKey = strings.TrimSpace(workspaceKey)
+	if workspaceKey == "" {
+		return 0, nil
+	}
+	chatsDir, err := session.ChatsDir(workspaceKey)
+	if err != nil {
+		return 0, fmt.Errorf("sweep temporary: resolve chats dir: %w", err)
+	}
+	tmpDir, tmpErr := storage.ProjectTmpDir(workspaceKey)
+	combinedLive := func(rootID string) bool {
+		if isLive != nil && isLive(rootID) {
+			return true
+		}
+		if tmpErr != nil || tmpDir == "" {
+			return true
+		}
+		state, _ := session.Probe(tmpDir, rootID)
+		return state != session.ProbeFree
+	}
+	deletedIDs, err := session.SweepTemporary(chatsDir, combinedLive)
+	if err != nil {
+		return len(deletedIDs), fmt.Errorf("sweep temporary %s: %w", workspaceKey, err)
+	}
+	for _, id := range deletedIDs {
+		if rmErr := snapshot.RemoveIndex(workspaceKey, id); rmErr != nil {
+			slog.Warn("sweep temporary: remove snapshot index failed",
+				"workspace", workspaceKey, "session", id, "err", rmErr)
+		}
+	}
+	return len(deletedIDs), nil
 }
 
 // NewSessionID generates a random UUIDv4 session identifier for multi-session
@@ -198,6 +268,9 @@ func OpenSession(ctx context.Context, opts Options) (*Session, error) {
 	sessID := strings.TrimSpace(opts.SessionID)
 	if sessID == "" {
 		return nil, fmt.Errorf("open session: session id is required")
+	}
+	if opts.Temporary && strings.TrimSpace(opts.Resume) != "" {
+		return nil, fmt.Errorf("open session: cannot combine temporary mode with resume")
 	}
 
 	abortEarly := func() {
@@ -422,6 +495,7 @@ func OpenSession(ctx context.Context, opts Options) (*Session, error) {
 			sessRecorder = session.NewRecorderWithConfig(chatsDir, sessID, hash, "main", session.RecorderConfig{
 				AgentVersion:  version.String(),
 				PersonaPreset: preset,
+				Temporary:     opts.Temporary,
 			})
 		}
 	}
@@ -571,6 +645,8 @@ func OpenSession(ctx context.Context, opts Options) (*Session, error) {
 		Root:           runner.WorkDir(),
 		Workspace:      storage.Workspace{HostID: wsIdent.HostID, Root: runner.WorkDir()},
 		Warmup:         warmupFn,
+		recorder:       sessRecorder,
+		snapMgr:        snapMgr,
 		docsRelease:    docsRelease,
 		onClose:        opts.OnClose,
 	}, nil

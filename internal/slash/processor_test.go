@@ -89,6 +89,13 @@ type mockHooks struct {
 	savedTag         string
 	savedForce       bool
 	readOnly         bool
+	archivedRef      string
+	archivedVal      *bool
+	archiveIsCurrent bool
+	archiveErr       error
+	archivedList     []session.SessionInfo
+	temporary        bool
+	setTemporaryErr  error
 	// contextFitNotice is the canned over-window warning appended to mode and
 	// model switch messages.
 	contextFitNotice string
@@ -342,6 +349,32 @@ func (m *mockHooks) RenameSession(title string) error {
 	m.renamedTitle = title
 	return nil
 }
+
+func (m *mockHooks) ListSessionsArchived() ([]session.SessionInfo, error) {
+	return m.archivedList, nil
+}
+
+func (m *mockHooks) ArchiveSession(ref string, archived bool) (bool, string, error) {
+	m.archivedRef = ref
+	m.archivedVal = &archived
+	if m.archiveErr != nil {
+		return false, "", m.archiveErr
+	}
+	if ref == "" || m.archiveIsCurrent {
+		return true, "current", nil
+	}
+	return false, ref, nil
+}
+
+func (m *mockHooks) SetTemporary(enabled bool) error {
+	if m.setTemporaryErr != nil {
+		return m.setTemporaryErr
+	}
+	m.temporary = enabled
+	return nil
+}
+
+func (m *mockHooks) IsTemporary() bool { return m.temporary }
 
 func (m *mockHooks) ForkSession() (string, string, error) {
 	return "forked-session-id", "/tmp/forked-session.jsonl", nil

@@ -32,7 +32,7 @@ func (m Model) View() string {
 	if m.loadErr != "" {
 		b.WriteString("\n\n" + m.th.Error.Render(m.wrap("✗ "+m.loadErr)))
 	}
-	b.WriteString("\n\n" + overlay.Hints(m.th, "↑/↓ move • Enter switch • Esc cancel"))
+	b.WriteString("\n\n" + overlay.Hints(m.th, "↑/↓ move • Enter switch • Esc cancel • Archived chats: /chat list --archived"))
 
 	return overlay.Frame(m.th, m.width, overlay.DefaultMinWidth, b.String())
 }

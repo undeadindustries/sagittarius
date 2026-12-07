@@ -90,13 +90,19 @@ func (r *Runner) newSubagent(ctx context.Context, spec subagentSpec) (*subagent,
 
 	var rec *session.Recorder
 	if r.sessionRecorder != nil {
-		if chatsDir, err := session.ChatsDir(root); err == nil {
+		chatsDir := r.sessionRecorder.ChatsDir()
+		var cdErr error
+		if chatsDir == "" {
+			chatsDir, cdErr = session.ChatsDir(root)
+		}
+		if cdErr == nil && chatsDir != "" {
 			rec = session.NewRecorderWithConfig(chatsDir, subID, session.ProjectHash(root), sessionKindSubagent, session.RecorderConfig{
 				ParentSessionID: r.sessionRecorder.SessionID(),
 				ParentCallID:    spec.callID,
 				SubagentClass:   string(spec.class),
 				AgentVersion:    r.sessionRecorder.AgentVersion(),
 				PersonaPreset:   r.sessionRecorder.PersonaPreset(),
+				Temporary:       r.sessionRecorder.Temporary(),
 			})
 		}
 	}

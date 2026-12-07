@@ -246,6 +246,9 @@ func (m *model) statusRowParts() (left, right string) {
 	right = contextSummaryFiles(m.opts.LoadedMemoryFiles, 0)
 	if ok {
 		right = contextSummaryFiles(m.opts.LoadedMemoryFiles, cs.SkillCount)
+		if cs.Temporary {
+			right = prependStatus(right, "TEMP")
+		}
 		right = prependStatus(right, formatRemoteHostBadge(cs.RemoteHostID, cs.RemoteHostState))
 		right = prependStatus(right, cs.GoalStatusText)
 		right = prependStatus(right, cs.GrillStatusText)

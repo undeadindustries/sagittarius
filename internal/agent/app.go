@@ -11,6 +11,7 @@ import (
 	"regexp"
 	"runtime"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -271,6 +272,7 @@ func (a *App) ComposerStatus() ui.ComposerStatus {
 		a.runner.modelMu.RLock()
 		cs.ReadOnlyPosture = a.runner.readOnlyPosture
 		a.runner.modelMu.RUnlock()
+		cs.Temporary = a.runner.Temporary()
 		// Surface the pending auto-title announcement (prompt mode). Peek — the
 		// TUI latches it locally and owns the shown-once lifecycle; the composer
 		// never blocks.
@@ -783,6 +785,9 @@ func (a *App) emitSlashResult(ctx context.Context, result slash.Result, out chan
 	}
 	for _, msg := range result.Messages {
 		out <- ui.StreamEvent{Type: ui.StreamInfo, Text: msg + "\n"}
+	}
+	if result.CloseSession {
+		out <- ui.StreamEvent{Type: ui.StreamInfo, Text: "It stays open until you exit or switch.\n"}
 	}
 	if result.Err != nil {
 		out <- ui.StreamEvent{Type: ui.StreamError, Err: result.Err}
@@ -1323,17 +1328,174 @@ func (h *appHooks) AgentList() []agents.Definition {
 	return h.app.runtime.Agents.AllDefinitions()
 }
 
-// ListSessions lists sessions for the current working directory.
-func (h *appHooks) ListSessions() ([]session.SessionInfo, error) {
+// Temporary reports whether the active session is temporary (deleted on close).
+func (a *App) Temporary() bool {
+	if a == nil || a.runner == nil {
+		return false
+	}
+	return a.runner.Temporary()
+}
+
+// chatsDir returns the session storage directory for the active workspace,
+// preferring the live recorder's directory so remote SSH workspaces stay
+// keyed under their ssh://<host>/<root> slug.
+func (h *appHooks) chatsDir() (string, error) {
+	if h.app != nil && h.app.runner != nil && h.app.runner.sessionRecorder != nil {
+		if dir := strings.TrimSpace(h.app.runner.sessionRecorder.ChatsDir()); dir != "" {
+			return dir, nil
+		}
+	}
 	projectRoot, err := h.projectRoot()
 	if err != nil {
-		return nil, err
+		return "", err
 	}
-	chatsDir, err := session.ChatsDir(projectRoot)
+	return session.ChatsDir(projectRoot)
+}
+
+// ListSessions lists visible (non-archived, live-only temporary) sessions for
+// the current workspace.
+func (h *appHooks) ListSessions() ([]session.SessionInfo, error) {
+	chatsDir, err := h.chatsDir()
 	if err != nil {
 		return nil, err
 	}
-	return session.ListSessions(chatsDir, h.currentSessionID())
+	curID := h.currentSessionID()
+	infos, err := session.ListSessions(chatsDir, curID)
+	if err != nil {
+		return nil, err
+	}
+	return session.FilterSessions(infos, session.ListFilter{
+		IsLive: func(id string) bool {
+			return curID != "" && id == curID
+		},
+	}), nil
+}
+
+// ListSessionsArchived lists archived sessions for the current workspace.
+func (h *appHooks) ListSessionsArchived() ([]session.SessionInfo, error) {
+	chatsDir, err := h.chatsDir()
+	if err != nil {
+		return nil, err
+	}
+	curID := h.currentSessionID()
+	infos, err := session.ListSessions(chatsDir, curID)
+	if err != nil {
+		return nil, err
+	}
+	return session.FilterSessions(infos, session.ListFilter{
+		OnlyArchived: true,
+		IsLive: func(id string) bool {
+			return curID != "" && id == curID
+		},
+	}), nil
+}
+
+// ArchiveSession archives or unarchives the current session (when ref is empty)
+// or a session resolved by exact ID or 1-based index from the matching list.
+func (h *appHooks) ArchiveSession(ref string, archived bool) (bool, string, error) {
+	if h.app == nil || h.app.runner == nil {
+		return false, "", fmt.Errorf("runner not available")
+	}
+	curID := h.currentSessionID()
+	ref = strings.TrimSpace(ref)
+	if ref == "" {
+		if err := h.app.runner.ArchiveCurrent(archived); err != nil {
+			return false, "", err
+		}
+		return true, curID, nil
+	}
+
+	chatsDir, err := h.chatsDir()
+	if err != nil {
+		return false, "", err
+	}
+	all, err := session.ListSessions(chatsDir, curID)
+	if err != nil {
+		return false, "", err
+	}
+
+	var target *session.SessionInfo
+	for i := range all {
+		if all[i].Temporary && all[i].ID != curID {
+			continue
+		}
+		if all[i].ID == ref {
+			info := all[i]
+			target = &info
+			break
+		}
+	}
+	if target == nil {
+		var list []session.SessionInfo
+		if archived {
+			list = session.FilterSessions(all, session.ListFilter{
+				IsLive: func(id string) bool { return curID != "" && id == curID },
+			})
+		} else {
+			list = session.FilterSessions(all, session.ListFilter{
+				OnlyArchived: true,
+				IsLive:       func(id string) bool { return curID != "" && id == curID },
+			})
+		}
+		if n, convErr := strconv.Atoi(ref); convErr == nil && n >= 1 && n <= len(list) {
+			info := list[n-1]
+			target = &info
+		}
+	}
+	if target == nil {
+		if archived {
+			return false, "", fmt.Errorf("no session matches %q (see /chat list)", ref)
+		}
+		return false, "", fmt.Errorf("no archived session matches %q (see /chat list --archived)", ref)
+	}
+
+	label := target.DisplayName
+	if label == "" {
+		label = target.ID
+	}
+	if target.ID == curID {
+		if err := h.app.runner.ArchiveCurrent(archived); err != nil {
+			return false, "", err
+		}
+		return true, label, nil
+	}
+
+	if livenessDir := strings.TrimSpace(h.app.runner.livenessDir); livenessDir != "" {
+		state, info := session.Probe(livenessDir, target.ID)
+		switch state {
+		case session.ProbeLive:
+			if info.PID != 0 {
+				return false, "", fmt.Errorf("session is open in another process (pid %d)", info.PID)
+			}
+			return false, "", fmt.Errorf("session is open in another process")
+		case session.ProbeUnknown:
+			return false, "", fmt.Errorf("cannot verify the session is idle; it may be open elsewhere")
+		}
+	}
+	n, err := session.SetArchivedByID(chatsDir, target.ID, archived)
+	if err != nil {
+		return false, "", err
+	}
+	if n == 0 {
+		return false, "", fmt.Errorf("session %q not found", target.ID)
+	}
+	return false, label, nil
+}
+
+// SetTemporary marks the current session temporary or permanent.
+func (h *appHooks) SetTemporary(enabled bool) error {
+	if h.app == nil || h.app.runner == nil {
+		return fmt.Errorf("runner not available")
+	}
+	return h.app.runner.SetTemporary(enabled)
+}
+
+// IsTemporary reports whether the current session is temporary.
+func (h *appHooks) IsTemporary() bool {
+	if h.app == nil || h.app.runner == nil {
+		return false
+	}
+	return h.app.runner.Temporary()
 }
 
 // projectRoot is the workspace the session list and switcher read from. It is

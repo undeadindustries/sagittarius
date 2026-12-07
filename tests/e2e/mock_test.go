@@ -542,3 +542,63 @@ func TestE2E_MockCrossWireResumeSwitch(t *testing.T) {
 		t.Fatalf("turn 3 openai exit=%d stderr=%s stdout=%s", r3.exitCode, r3.stderr, r3.stdout)
 	}
 }
+
+func TestE2E_MockTempAndArchiveCLI(t *testing.T) {
+	skipUnlessMock(t)
+	bin := sagittariusBin(t)
+	srv := mockChatServer(t, mockModel, "tmp.txt", "ok")
+
+	home := mockHome(t, srv.URL, mockModel)
+	work := t.TempDir()
+
+	// 1. --temp -p leaves no chat file on disk.
+	tempEnv := mockEnv(home, "e2e-temp-sess")
+	rTemp := invoke(t, bin, work, tempEnv, "--yolo", "--temp", "-p", "quick question")
+	if rTemp.exitCode != 0 {
+		t.Fatalf("--temp run exit=%d stderr=%s", rTemp.exitCode, rTemp.stderr)
+	}
+	listAfterTemp := invoke(t, bin, work, tempEnv, "--list-sessions")
+	if listAfterTemp.exitCode != 0 {
+		t.Fatalf("--list-sessions exit=%d stderr=%s", listAfterTemp.exitCode, listAfterTemp.stderr)
+	}
+	if strings.Contains(listAfterTemp.stdout, "e2e-temp") || strings.Contains(listAfterTemp.stdout, "quick question") {
+		t.Fatalf("temporary chat appeared in --list-sessions:\n%s", listAfterTemp.stdout)
+	}
+
+	// 2. --temp combined with --resume fails with exit code 2.
+	rBad := invoke(t, bin, work, tempEnv, "--temp", "--resume", "latest", "-p", "nope")
+	if rBad.exitCode != 2 {
+		t.Fatalf("--temp --resume exit=%d, want 2 (stderr=%s)", rBad.exitCode, rBad.stderr)
+	}
+
+	// 3. Permanent chat archived via --slash "/chat archive" hides from --list-sessions
+	//    and shows up under --list-sessions --archived.
+	permID := "e2e-arch-1111"
+	permEnv := mockEnv(home, permID)
+	rPerm := invoke(t, bin, work, permEnv, "--yolo", "-p", "remember this sprint")
+	if rPerm.exitCode != 0 {
+		t.Fatalf("perm run exit=%d stderr=%s", rPerm.exitCode, rPerm.stderr)
+	}
+	listBeforeArch := invoke(t, bin, work, mockEnv(home, "e2e-list-1"), "--list-sessions")
+	if !strings.Contains(listBeforeArch.stdout, permID[:8]) {
+		t.Fatalf("perm chat missing before archive:\n%s\nstderr=%s", listBeforeArch.stdout, listBeforeArch.stderr)
+	}
+	rArch := invoke(t, bin, work, mockEnv(home, "e2e-arch-cmd"), "--slash", "/chat archive "+permID)
+	if rArch.exitCode != 0 {
+		t.Fatalf("/chat archive exit=%d stderr=%s stdout=%s", rArch.exitCode, rArch.stderr, rArch.stdout)
+	}
+	listDef := invoke(t, bin, work, mockEnv(home, "e2e-list-2"), "--list-sessions")
+	if listDef.exitCode != 0 {
+		t.Fatalf("--list-sessions after archive exit=%d stderr=%s", listDef.exitCode, listDef.stderr)
+	}
+	if strings.Contains(listDef.stdout, permID[:8]) {
+		t.Fatalf("archived chat still shown in default --list-sessions:\n%s", listDef.stdout)
+	}
+	listArch := invoke(t, bin, work, mockEnv(home, "e2e-list-3"), "--list-sessions", "--archived")
+	if listArch.exitCode != 0 {
+		t.Fatalf("--list-sessions --archived exit=%d stderr=%s", listArch.exitCode, listArch.stderr)
+	}
+	if !strings.Contains(listArch.stdout, permID[:8]) {
+		t.Fatalf("archived chat missing from --list-sessions --archived:\n%s\narchive stdout=%s", listArch.stdout, rArch.stdout)
+	}
+}

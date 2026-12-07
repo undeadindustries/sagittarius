@@ -117,6 +117,8 @@ func run(args []string) int {
 	tuiFlag := fs.Bool("tui", false, "force interactive terminal UI mode (override GUI auto-launch)")
 	guiFlag := fs.Bool("gui", false, "open session in the Sagittarius desktop GUI")
 	listSessions := fs.Bool("list-sessions", false, "list available sessions for the current project and exit")
+	archivedFlag := fs.Bool("archived", false, "with --list-sessions, list archived sessions instead of active ones")
+	tempFlag := fs.Bool("temp", false, "start a temporary chat that is deleted when you close it (cannot combine with --resume)")
 	deleteSession := fs.String("delete-session", "", "delete a session by id or index and exit")
 	outputFmt := fs.String("output-format", "text", "headless output format: text|json|stream-json")
 	worktreeFlag := fs.String("worktree", "", "start in an isolated git worktree (experimental; requires experimental.worktrees: true in settings)")
@@ -185,7 +187,7 @@ func run(args []string) int {
 
 	// --list-sessions: print and exit.
 	if *listSessions {
-		return runListSessions(sessionWorkspaceKey, cwdErr)
+		return runListSessions(sessionWorkspaceKey, cwdErr, *archivedFlag)
 	}
 
 	// --delete-session: delete and exit.
@@ -220,6 +222,10 @@ func run(args []string) int {
 	resume := strings.TrimSpace(*resumeFlag)
 	if resume == "" {
 		resume = strings.TrimSpace(*resumeShort)
+	}
+	if *tempFlag && resume != "" {
+		fmt.Fprintln(os.Stderr, "sagittarius: cannot use --temp together with --resume")
+		return 2
 	}
 
 	// Resolve approval policy: --yolo/-y is shorthand for --approval-mode=yolo and
@@ -285,6 +291,7 @@ func run(args []string) int {
 		proxyBinary:    strings.TrimSpace(*proxyBinaryFlag),
 		modelOverride:  modelOverride,
 		resume:         resume,
+		temporary:      *tempFlag,
 		approvalMode:   approvalMode,
 		modeOverride:   modeOverride,
 		screenOverride: screenOverride,
@@ -424,8 +431,8 @@ func run(args []string) int {
 		uiLaunchPref = docs.Merged().UI().Launch
 	}
 	probe := launcher.ProbeHost()
-	// Google Chat alongside TUI requires in-process TUI unless explicitly --gui.
-	forceTUI := *tuiFlag || googleChat || *screenReader
+	// Google Chat alongside TUI (and CLI --temp) requires in-process TUI unless explicitly --gui.
+	forceTUI := *tuiFlag || googleChat || *screenReader || *tempFlag
 	surface, surfErr := launcher.ResolveSurface(forceTUI, forceGUI, os.Getenv(launcher.EnvSagittariusUI), uiLaunchPref, probe)
 	if surfErr != nil {
 		fmt.Fprintln(os.Stderr, "sagittarius:", surfErr)
@@ -512,8 +519,10 @@ func shouldRunInteractive(fs *flag.FlagSet) bool {
 	return term.IsTerminal(int(os.Stdin.Fd())) && term.IsTerminal(int(os.Stdout.Fd()))
 }
 
-// runListSessions prints all sessions for projectRoot and exits.
-func runListSessions(projectRoot string, cwdErr error) int {
+// runListSessions prints sessions for projectRoot and exits. By default it
+// hides archived and non-live temporary sessions; when archivedOnly is true it
+// prints only archived sessions.
+func runListSessions(projectRoot string, cwdErr error, archivedOnly bool) int {
 	if projectRoot == "" {
 		fmt.Fprintln(os.Stderr, "sagittarius: cannot determine working directory:", cwdErr)
 		return 1
@@ -523,11 +532,32 @@ func runListSessions(projectRoot string, cwdErr error) int {
 		fmt.Fprintln(os.Stderr, "sagittarius:", err)
 		return 1
 	}
-	infos, err := session.ListSessions(chatsDir, "")
+	all, err := session.ListSessions(chatsDir, "")
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "sagittarius: list sessions:", err)
 		return 1
 	}
+	if archivedOnly {
+		infos := session.FilterSessions(all, session.ListFilter{OnlyArchived: true})
+		if len(infos) == 0 {
+			fmt.Println("No archived sessions found for this project.")
+			return 0
+		}
+		fmt.Printf("\nArchived sessions for this project (%d):\n\n", len(infos))
+		for _, s := range infos {
+			title := s.DisplayName
+			if len(title) > 100 {
+				title = title[:97] + "..."
+			}
+			idShort := s.ID
+			if len(idShort) > 8 {
+				idShort = idShort[:8]
+			}
+			fmt.Printf("  %d. %s (%s) [%s]\n", s.Index, title, session.FormatRelativeTime(s.LastUpdated), idShort)
+		}
+		return 0
+	}
+	infos := session.FilterSessions(all, session.ListFilter{})
 	fmt.Print(session.FormatSessionList(infos))
 	return 0
 }
@@ -1276,6 +1306,7 @@ type runnerOptions struct {
 	modelOverride  string
 	interactive    bool
 	resume         string
+	temporary      bool
 	approvalMode   agent.ApprovalMode
 	modeOverride   *modes.Mode
 	logVerbose     bool
@@ -1299,6 +1330,9 @@ func openCLISessionWithState(ctx context.Context, opts *runnerOptions) (*engine.
 		opts.remoteStateFn = func() string {
 			return string(lease.State().State)
 		}
+		if _, sErr := engine.SweepTemporaryForProject(opts.sshTarget.Workspace.Key(), nil); sErr != nil {
+			slog.Debug("temporary session sweep failed", "workspace", opts.sshTarget.Workspace.Key(), "err", sErr)
+		}
 		sess, err := engine.OpenSession(ctx, engine.Options{
 			Root:          opts.sshTarget.Workspace.Root,
 			Workspace:     opts.sshTarget.Workspace,
@@ -1306,6 +1340,7 @@ func openCLISessionWithState(ctx context.Context, opts *runnerOptions) (*engine.
 			Interactive:   opts.interactive,
 			ModelOverride: opts.modelOverride,
 			Resume:        opts.resume,
+			Temporary:     opts.temporary,
 			ApprovalMode:  opts.approvalMode,
 			ModeOverride:  opts.modeOverride,
 			ReadOnly:      opts.readOnly,
@@ -1325,12 +1360,16 @@ func openCLISessionWithState(ctx context.Context, opts *runnerOptions) (*engine.
 		}
 		return nil, fmt.Errorf("resolve working directory: workspace root is required")
 	}
+	if _, sErr := engine.SweepTemporaryForProject(opts.root, nil); sErr != nil {
+		slog.Debug("temporary session sweep failed", "workspace", opts.root, "err", sErr)
+	}
 	return engine.OpenSession(ctx, engine.Options{
 		Root:          opts.root,
 		SessionID:     persistentSessionID(),
 		Interactive:   opts.interactive,
 		ModelOverride: opts.modelOverride,
 		Resume:        opts.resume,
+		Temporary:     opts.temporary,
 		ApprovalMode:  opts.approvalMode,
 		ModeOverride:  opts.modeOverride,
 		ReadOnly:      opts.readOnly,
@@ -1367,7 +1406,7 @@ func computeResumeOffer(projectRoot, currentSessionID string) string {
 	var newest *session.SessionInfo
 	for i := range infos {
 		info := &infos[i]
-		if info.IsCurrentSession {
+		if info.IsCurrentSession || info.Archived || info.Temporary {
 			continue
 		}
 		if newest == nil || sessionInfoTime(info.LastUpdated).After(sessionInfoTime(newest.LastUpdated)) {

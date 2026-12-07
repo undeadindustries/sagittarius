@@ -79,6 +79,10 @@ type Result struct {
 	// the SubmitPrompt turn finishes (set by /init, whose turn writes
 	// AGENTS.md), so the next turn and the memory status see the new file.
 	ReloadMemoryAfter bool
+	// CloseSession asks a multi-session host (daemon / desktop GUI) to close
+	// this session after delivering Messages (set by /chat archive on the
+	// current chat). Standalone TUI leaves the session open and appends a note.
+	CloseSession bool
 }
 
 // ScrollRole classifies a restored scrollback entry so the TUI can apply the
