@@ -32,6 +32,7 @@ func (s *Server) registerFSHandlers(conn *jsonrpc.Conn) {
 	s.registerGuarded(conn, protocol.MethodFSRead, s.handleFSRead)
 	s.registerGuarded(conn, protocol.MethodFSIndex, s.handleFSIndex)
 	s.registerGuarded(conn, protocol.MethodFSGitStatus, s.handleFSGitStatus)
+	s.registerGuarded(conn, protocol.MethodFSGitDiff, s.handleFSGitDiff)
 	s.registerGuarded(conn, protocol.MethodFSCreate, s.handleFSCreate)
 	s.registerGuarded(conn, protocol.MethodFSWrite, s.handleFSWrite)
 	s.registerGuarded(conn, protocol.MethodFSWriteBegin, s.handleFSWriteBegin)
@@ -140,6 +141,22 @@ func (s *Server) handleFSGitStatus(ctx context.Context, raw json.RawMessage) (an
 	}
 	defer func() { _ = b.Close() }()
 	return b.GitStatus(ctx)
+}
+
+func (s *Server) handleFSGitDiff(ctx context.Context, raw json.RawMessage) (any, error) {
+	var in protocol.FSGitDiffParams
+	if err := json.Unmarshal(raw, &in); err != nil {
+		return nil, &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: err.Error()}
+	}
+	if fwd, handled, err := s.maybeForwardBrainRemoteFS(ctx, protocol.MethodFSGitDiff, in.Ref, raw); handled {
+		return fwd, err
+	}
+	b, err := s.openFSBackend(ctx, in.Ref, true)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = b.Close() }()
+	return b.GitDiff(ctx, in.Path, in.Staged)
 }
 
 func (s *Server) handleFSCreate(ctx context.Context, raw json.RawMessage) (any, error) {

@@ -127,6 +127,7 @@ const (
 	MethodFSRead        = "fs/read"
 	MethodFSIndex       = "fs/index"
 	MethodFSGitStatus   = "fs/gitStatus"
+	MethodFSGitDiff     = "fs/gitDiff"
 	MethodFSCreate      = "fs/create"
 	MethodFSWrite       = "fs/write"
 	MethodFSWriteBegin  = "fs/writeBegin"
@@ -139,6 +140,14 @@ const (
 	MethodFSRestore     = "fs/restore"
 	MethodFSTrashList   = "fs/trashList"
 	MethodFSTrashPurge  = "fs/trashPurge"
+
+	// Session-scoped agent change review (Phase L3).
+	MethodChangesList       = "changes/list"
+	MethodChangesDiff       = "changes/diff"
+	MethodChangesReject     = "changes/reject"
+	MethodChangesRejectTurn = "changes/rejectTurn"
+	MethodChangesAccept     = "changes/accept"
+	MethodChangesUndo       = "changes/undo"
 )
 
 // ToolHost RPC methods (used by Phase 4 remote SSH `sagittarius proxy`).
@@ -207,6 +216,12 @@ const (
 	// ErrCodeFSTrashUnavailable reports that moving to .sagittarius/trash failed
 	// across filesystems (EXDEV) so the client can ask before permanent deletion.
 	ErrCodeFSTrashUnavailable = -32019
+	// ErrCodeChangesStale rejects a changes/* mutation whose hunk IDs, revision,
+	// turn state, or expected stack sequence no longer match the snapshot store.
+	ErrCodeChangesStale = -32020
+	// ErrCodeTurnActive rejects a changes/reject or changes/undo call whose
+	// target path is currently locked by an in-flight tool write.
+	ErrCodeTurnActive = -32021
 )
 
 // ContentBlock types (MCP/ACP-aligned).
@@ -244,6 +259,7 @@ const (
 	EventRemoteState         = "remote_state"
 	EventPlanReady           = "plan_ready"
 	EventFilesChanged        = "files_changed"
+	EventChangesUpdated      = "changes_updated"
 )
 
 // Interaction kinds and confirmation decisions.

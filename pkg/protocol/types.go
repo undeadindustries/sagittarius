@@ -44,6 +44,7 @@ type Capabilities struct {
 	ToolHost   bool `json:"toolHost,omitempty"`
 	Overlays   bool `json:"overlays,omitempty"`
 	FS         bool `json:"fs,omitempty"`
+	Changes    bool `json:"changes,omitempty"`
 }
 
 // InitializeParams is sent by the client as the first request on a connection.
@@ -250,6 +251,10 @@ type StatusSnapshot struct {
 	// net file change. Nil when snapshots are disabled, so clients fall back
 	// to their own transcript heuristics.
 	HasPendingChanges *bool `json:"hasPendingChanges,omitempty"`
+	// PendingChangesCount reports how many files currently have unreviewed
+	// pending changes in the session's snapshot store, driving the right-panel
+	// Changes badge without issuing extra RPCs while collapsed.
+	PendingChangesCount *int `json:"pendingChangesCount,omitempty"`
 }
 
 // SessionHandle describes an opened or resumed managed session.
@@ -640,4 +645,6 @@ type Event struct {
 	HostState      string              `json:"hostState,omitempty"`
 	Plan           *PlanCard           `json:"plan,omitempty"`
 	Paths          []string            `json:"paths,omitempty"`
+	ChangesRev     int                 `json:"changesRev,omitempty"`
+	PendingFiles   *int                `json:"pendingFiles,omitempty"`
 }

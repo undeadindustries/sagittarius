@@ -95,6 +95,7 @@ type managedSession struct {
 	leasedRoot           string
 	hostStateVal         string
 	orphanTimer          *time.Timer
+	changesTimer         *time.Timer
 }
 
 type sessionParams struct {
@@ -166,6 +167,11 @@ func newManagedSession(p sessionParams) *managedSession {
 				Type: protocol.EventInfo,
 				Text: fmt.Sprintf("Ignored disallowed global-only project settings (%s).", strings.Join(ignored, ", ")),
 			})
+		}
+	}
+	if p.eng != nil && p.eng.Runner != nil {
+		if snap := p.eng.Runner.Snapshots(); snap != nil {
+			snap.OnChange(ms.scheduleChangesUpdated)
 		}
 	}
 	ms.warmupDone = make(chan struct{})
@@ -1216,9 +1222,13 @@ func (ms *managedSession) Close(reason string) error {
 		Text: reason,
 	})
 
+	if snap := ms.snapshotManager(); snap != nil {
+		snap.OnChange(nil)
+	}
 	ms.mu.Lock()
 	ms.closed = true
 	ms.cancelOrphanTimerLocked()
+	ms.cancelChangesTimerLocked()
 	subs := make([]*subscriber, 0, len(ms.subs))
 	for id, sub := range ms.subs {
 		subs = append(subs, sub)

@@ -202,6 +202,9 @@
     "Capabilities": {
       "additionalProperties": false,
       "properties": {
+        "changes": {
+          "type": "boolean"
+        },
         "fs": {
           "type": "boolean"
         },
@@ -221,6 +224,363 @@
           "type": "boolean"
         }
       },
+      "type": "object"
+    },
+    "ChangeFile": {
+      "additionalProperties": false,
+      "properties": {
+        "additions": {
+          "type": "integer"
+        },
+        "binary": {
+          "type": "boolean"
+        },
+        "callIds": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "deletions": {
+          "type": "integer"
+        },
+        "path": {
+          "type": "string"
+        },
+        "pending": {
+          "type": "boolean"
+        },
+        "status": {
+          "type": "string"
+        },
+        "tooLarge": {
+          "type": "boolean"
+        },
+        "turns": {
+          "items": {
+            "type": "integer"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "additions",
+        "deletions",
+        "path",
+        "pending",
+        "status"
+      ],
+      "type": "object"
+    },
+    "ChangeTurn": {
+      "additionalProperties": false,
+      "properties": {
+        "additions": {
+          "type": "integer"
+        },
+        "canReject": {
+          "type": "boolean"
+        },
+        "deletions": {
+          "type": "integer"
+        },
+        "files": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "label": {
+          "type": "string"
+        },
+        "time": {
+          "$ref": "#/$defs/Time"
+        },
+        "turn": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "additions",
+        "canReject",
+        "deletions",
+        "files",
+        "label",
+        "turn"
+      ],
+      "type": "object"
+    },
+    "ChangesAcceptParams": {
+      "additionalProperties": false,
+      "properties": {
+        "hunkIds": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "path": {
+          "type": "string"
+        },
+        "sessionId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "sessionId"
+      ],
+      "type": "object"
+    },
+    "ChangesAcceptResult": {
+      "additionalProperties": false,
+      "properties": {
+        "rev": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "rev"
+      ],
+      "type": "object"
+    },
+    "ChangesDiffParams": {
+      "additionalProperties": false,
+      "properties": {
+        "mode": {
+          "type": "string"
+        },
+        "path": {
+          "type": "string"
+        },
+        "sessionId": {
+          "type": "string"
+        },
+        "turn": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "path",
+        "sessionId"
+      ],
+      "type": "object"
+    },
+    "ChangesDiffResult": {
+      "additionalProperties": false,
+      "properties": {
+        "binary": {
+          "type": "boolean"
+        },
+        "hunks": {
+          "items": {
+            "$ref": "#/$defs/DiffHunk"
+          },
+          "type": "array"
+        },
+        "newHash": {
+          "type": "string"
+        },
+        "oldHash": {
+          "type": "string"
+        },
+        "path": {
+          "type": "string"
+        },
+        "pending": {
+          "type": "boolean"
+        },
+        "status": {
+          "type": "string"
+        },
+        "tooLarge": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "newHash",
+        "oldHash",
+        "path",
+        "pending",
+        "status"
+      ],
+      "type": "object"
+    },
+    "ChangesListParams": {
+      "additionalProperties": false,
+      "properties": {
+        "sessionId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "sessionId"
+      ],
+      "type": "object"
+    },
+    "ChangesListResult": {
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "files": {
+          "items": {
+            "$ref": "#/$defs/ChangeFile"
+          },
+          "type": "array"
+        },
+        "rev": {
+          "type": "integer"
+        },
+        "truncated": {
+          "type": "boolean"
+        },
+        "turns": {
+          "items": {
+            "$ref": "#/$defs/ChangeTurn"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "enabled",
+        "files",
+        "rev",
+        "turns"
+      ],
+      "type": "object"
+    },
+    "ChangesRejectParams": {
+      "additionalProperties": false,
+      "properties": {
+        "hunkIds": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "ifHash": {
+          "type": "string"
+        },
+        "path": {
+          "type": "string"
+        },
+        "sessionId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "path",
+        "sessionId"
+      ],
+      "type": "object"
+    },
+    "ChangesRejectResult": {
+      "additionalProperties": false,
+      "properties": {
+        "count": {
+          "type": "integer"
+        },
+        "paths": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "rev": {
+          "type": "integer"
+        },
+        "seq": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "count",
+        "paths",
+        "rev",
+        "seq"
+      ],
+      "type": "object"
+    },
+    "ChangesRejectTurnParams": {
+      "additionalProperties": false,
+      "properties": {
+        "sessionId": {
+          "type": "string"
+        },
+        "turn": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "sessionId",
+        "turn"
+      ],
+      "type": "object"
+    },
+    "ChangesRejectTurnResult": {
+      "additionalProperties": false,
+      "properties": {
+        "count": {
+          "type": "integer"
+        },
+        "paths": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "rev": {
+          "type": "integer"
+        },
+        "seq": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "count",
+        "paths",
+        "rev",
+        "seq"
+      ],
+      "type": "object"
+    },
+    "ChangesUndoParams": {
+      "additionalProperties": false,
+      "properties": {
+        "count": {
+          "type": "integer"
+        },
+        "expectSeq": {
+          "type": "integer"
+        },
+        "sessionId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "expectSeq",
+        "sessionId"
+      ],
+      "type": "object"
+    },
+    "ChangesUndoResult": {
+      "additionalProperties": false,
+      "properties": {
+        "paths": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "rev": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "paths",
+        "rev"
+      ],
       "type": "object"
     },
     "CompleteItem": {
@@ -391,6 +751,59 @@
       ],
       "type": "object"
     },
+    "DiffHunk": {
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "lines": {
+          "items": {
+            "$ref": "#/$defs/DiffLine"
+          },
+          "type": "array"
+        },
+        "newLines": {
+          "type": "integer"
+        },
+        "newStart": {
+          "type": "integer"
+        },
+        "oldLines": {
+          "type": "integer"
+        },
+        "oldStart": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "lines",
+        "newLines",
+        "newStart",
+        "oldLines",
+        "oldStart"
+      ],
+      "type": "object"
+    },
+    "DiffLine": {
+      "additionalProperties": false,
+      "properties": {
+        "noNewline": {
+          "type": "boolean"
+        },
+        "op": {
+          "type": "string"
+        },
+        "text": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "op",
+        "text"
+      ],
+      "type": "object"
+    },
     "Event": {
       "additionalProperties": false,
       "properties": {
@@ -399,6 +812,9 @@
         },
         "by": {
           "type": "string"
+        },
+        "changesRev": {
+          "type": "integer"
         },
         "decision": {
           "type": "string"
@@ -432,6 +848,9 @@
             "type": "string"
           },
           "type": "array"
+        },
+        "pendingFiles": {
+          "type": "integer"
         },
         "plan": {
           "$ref": "#/$defs/PlanCard"
@@ -599,6 +1018,84 @@
         "name",
         "path",
         "size"
+      ],
+      "type": "object"
+    },
+    "FSGitDiffFile": {
+      "additionalProperties": false,
+      "properties": {
+        "additions": {
+          "type": "integer"
+        },
+        "binary": {
+          "type": "boolean"
+        },
+        "deletions": {
+          "type": "integer"
+        },
+        "hunks": {
+          "items": {
+            "$ref": "#/$defs/DiffHunk"
+          },
+          "type": "array"
+        },
+        "oldPath": {
+          "type": "string"
+        },
+        "path": {
+          "type": "string"
+        },
+        "status": {
+          "type": "string"
+        },
+        "tooLarge": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "additions",
+        "deletions",
+        "path",
+        "status"
+      ],
+      "type": "object"
+    },
+    "FSGitDiffParams": {
+      "additionalProperties": false,
+      "properties": {
+        "path": {
+          "type": "string"
+        },
+        "ref": {
+          "$ref": "#/$defs/FSRef"
+        },
+        "staged": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "ref"
+      ],
+      "type": "object"
+    },
+    "FSGitDiffResult": {
+      "additionalProperties": false,
+      "properties": {
+        "files": {
+          "items": {
+            "$ref": "#/$defs/FSGitDiffFile"
+          },
+          "type": "array"
+        },
+        "isRepo": {
+          "type": "boolean"
+        },
+        "truncated": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "isRepo"
       ],
       "type": "object"
     },
@@ -4582,6 +5079,9 @@
         "model": {
           "type": "string"
         },
+        "pendingChangesCount": {
+          "type": "integer"
+        },
         "provider": {
           "type": "string"
         },
@@ -4683,6 +5183,11 @@
       "required": [
         "active"
       ],
+      "type": "object"
+    },
+    "Time": {
+      "additionalProperties": false,
+      "properties": {},
       "type": "object"
     },
     "ToolsListResult": {

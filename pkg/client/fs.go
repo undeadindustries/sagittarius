@@ -60,6 +60,16 @@ func (c *Client) FSGitStatus(ctx context.Context, in protocol.FSGitStatusParams)
 	return &out, nil
 }
 
+// FSGitDiff returns read-only structured worktree diffs (plus untracked files
+// when Staged is false) for the target workspace.
+func (c *Client) FSGitDiff(ctx context.Context, in protocol.FSGitDiffParams) (*protocol.FSGitDiffResult, error) {
+	var out protocol.FSGitDiffResult
+	if err := c.conn.Call(ctx, protocol.MethodFSGitDiff, in, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
 // FSCreate creates a new empty file or directory at in.Path.
 func (c *Client) FSCreate(ctx context.Context, in protocol.FSCreateParams) (*protocol.FSCreateResult, error) {
 	var out protocol.FSCreateResult

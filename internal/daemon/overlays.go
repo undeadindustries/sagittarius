@@ -132,6 +132,10 @@ func (ms *managedSession) statusSnapshot() protocol.StatusSnapshot {
 			if ms.eng.Runner.SnapshotEnabled() {
 				pending := ms.eng.Runner.HasPendingChanges()
 				snap.HasPendingChanges = &pending
+				if sm := ms.eng.Runner.Snapshots(); sm != nil {
+					cnt := sm.PendingCount()
+					snap.PendingChangesCount = &cnt
+				}
 			}
 		}
 	}

@@ -60,6 +60,15 @@ func (s *Service) FsGitStatus(ctx context.Context, in protocol.FSGitStatusParams
 	return cli.FSGitStatus(ctx, in)
 }
 
+// FsGitDiff returns read-only structured worktree diffs for the workspace.
+func (s *Service) FsGitDiff(ctx context.Context, in protocol.FSGitDiffParams) (*protocol.FSGitDiffResult, error) {
+	cli, _, err := s.ensureClient(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return cli.FSGitDiff(ctx, in)
+}
+
 // FsCreate creates an empty file or folder inside the workspace via the daemon.
 func (s *Service) FsCreate(ctx context.Context, in protocol.FSCreateParams) (*protocol.FSCreateResult, error) {
 	cli, _, err := s.ensureClient(ctx)

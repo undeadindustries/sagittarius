@@ -209,6 +209,7 @@ var daemonMethodPolicies = map[string]methodPolicy{
 	protocol.MethodFSRead:        {kind: policyCap, cap: tlsca.CapRead},
 	protocol.MethodFSIndex:       {kind: policyCap, cap: tlsca.CapRead},
 	protocol.MethodFSGitStatus:   {kind: policyCap, cap: tlsca.CapRead},
+	protocol.MethodFSGitDiff:     {kind: policyCap, cap: tlsca.CapRead},
 	protocol.MethodFSTrashList:   {kind: policyCap, cap: tlsca.CapRead},
 	protocol.MethodFSCreate:      {kind: policyCap, cap: tlsca.CapApprove},
 	protocol.MethodFSWrite:       {kind: policyCap, cap: tlsca.CapApprove},
@@ -221,6 +222,13 @@ var daemonMethodPolicies = map[string]methodPolicy{
 	protocol.MethodFSTrash:       {kind: policyCap, cap: tlsca.CapApprove},
 	protocol.MethodFSRestore:     {kind: policyCap, cap: tlsca.CapApprove},
 	protocol.MethodFSTrashPurge:  {kind: policyCap, cap: tlsca.CapApprove},
+
+	protocol.MethodChangesList:       {kind: policyCap, cap: tlsca.CapRead},
+	protocol.MethodChangesDiff:       {kind: policyCap, cap: tlsca.CapRead},
+	protocol.MethodChangesReject:     {kind: policyCap, cap: tlsca.CapApprove},
+	protocol.MethodChangesRejectTurn: {kind: policyCap, cap: tlsca.CapApprove},
+	protocol.MethodChangesAccept:     {kind: policyCap, cap: tlsca.CapPrompt},
+	protocol.MethodChangesUndo:       {kind: policyCap, cap: tlsca.CapApprove},
 }
 
 // registerGuarded registers method on conn wrapped in authorization middleware.
@@ -412,7 +420,7 @@ func (s *Server) requiredCapsForCall(method string, base tlsca.Cap, raw json.Raw
 
 	case protocol.MethodFSList, protocol.MethodFSStat, protocol.MethodFSStatBatch,
 		protocol.MethodFSRead, protocol.MethodFSIndex, protocol.MethodFSGitStatus,
-		protocol.MethodFSTrashList:
+		protocol.MethodFSGitDiff, protocol.MethodFSTrashList:
 		var probe struct {
 			Ref protocol.FSRef `json:"ref"`
 		}
@@ -581,7 +589,11 @@ func isMutatingSessionMethod(method string) bool {
 		protocol.MethodOpsInvoke,
 		protocol.MethodShellInput,
 		protocol.MethodBgProcKill,
-		protocol.MethodSubagentCancel:
+		protocol.MethodSubagentCancel,
+		protocol.MethodChangesReject,
+		protocol.MethodChangesRejectTurn,
+		protocol.MethodChangesAccept,
+		protocol.MethodChangesUndo:
 		return true
 	default:
 		return false

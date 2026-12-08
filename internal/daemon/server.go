@@ -786,6 +786,7 @@ func (s *Server) registerHandlers(conn *jsonrpc.Conn) {
 	s.registerSessionAware(conn, protocol.MethodPlanGet, s.handlePlanGet)
 	s.registerSessionAware(conn, protocol.MethodPlanRespond, s.handlePlanRespond)
 	s.registerFSHandlers(conn)
+	s.registerChangesHandlers(conn)
 
 	s.registerGuarded(conn, protocol.MethodSettingsSchema, s.handleSettingsSchema)
 	s.registerGuarded(conn, protocol.MethodSettingsGet, s.handleSettingsGet)
@@ -822,6 +823,7 @@ func (s *Server) handleInitialize(ctx context.Context, raw json.RawMessage) (any
 			ToolHost:   true,
 			Overlays:   true,
 			FS:         true,
+			Changes:    true,
 		},
 		CredentialBackend: credentials.DescribeStorage(ctx),
 		HostOS:            runtime.GOOS,
