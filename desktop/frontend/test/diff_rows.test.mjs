@@ -3,6 +3,7 @@ import test from "node:test";
 import {
   buildSplitRows,
   buildUnifiedRows,
+  computeDiffGutterLines,
   computeIntraLineHighlight,
   computeVirtualWindow,
 } from "../src/diff_rows.ts";
@@ -79,4 +80,43 @@ test("computeVirtualWindow handles 5000 hunks cleanly within frame budget", () =
   assert.ok(rows.length > 15000);
   assert.ok(win.end - win.start < 100);
   assert.ok(elapsed < 250, `expected fast row build, took ${elapsed}ms`);
+});
+
+test("computeDiffGutterLines classifies added, modified, and deleted lines", () => {
+  const markers = computeDiffGutterLines([
+    {
+      id: "h-add",
+      oldStart: 1,
+      oldLines: 1,
+      newStart: 1,
+      newLines: 2,
+      lines: [
+        { op: " ", text: "a" },
+        { op: "+", text: "b" },
+      ],
+    },
+    {
+      id: "h-mod",
+      oldStart: 5,
+      oldLines: 1,
+      newStart: 6,
+      newLines: 1,
+      lines: [
+        { op: "-", text: "old" },
+        { op: "+", text: "new" },
+      ],
+    },
+    {
+      id: "h-del",
+      oldStart: 10,
+      oldLines: 1,
+      newStart: 10,
+      newLines: 0,
+      lines: [{ op: "-", text: "gone" }],
+    },
+  ]);
+
+  assert.deepEqual(markers.get(2), { kind: "add", hunkId: "h-add" });
+  assert.deepEqual(markers.get(6), { kind: "mod", hunkId: "h-mod" });
+  assert.deepEqual(markers.get(10), { kind: "del", hunkId: "h-del" });
 });

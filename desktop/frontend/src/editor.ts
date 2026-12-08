@@ -11,12 +11,22 @@ import {
 } from "@codemirror/language";
 import { languages } from "@codemirror/language-data";
 import { gotoLine, highlightSelectionMatches, searchKeymap } from "@codemirror/search";
-import { Compartment, EditorState, type Extension } from "@codemirror/state";
+import {
+  Compartment,
+  EditorState,
+  RangeSet,
+  RangeSetBuilder,
+  StateEffect,
+  StateField,
+  type Extension,
+} from "@codemirror/state";
 import {
   EditorView,
+  GutterMarker,
   crosshairCursor,
   drawSelection,
   dropCursor,
+  gutter,
   highlightActiveLine,
   highlightActiveLineGutter,
   highlightSpecialChars,
@@ -26,9 +36,10 @@ import {
 } from "@codemirror/view";
 import { tags } from "@lezer/highlight";
 import { btn, clearNode, el, formatError } from "./dom.ts";
+import { computeDiffGutterLines, type DiffGutterMarkerInfo } from "./diff_rows.ts";
 import { baseNameOfRel, fileTabId } from "./panel_tabs.ts";
 import type { PanelBodyTab } from "./right_panel.ts";
-import type { FSReadResult } from "./types.ts";
+import type { DiffHunk, FSReadResult } from "./types.ts";
 
 export const MAX_EDITABLE_BYTES = 4 * 1024 * 1024;
 export const MAX_READONLY_TEXT_BYTES = 50 * 1024 * 1024;
@@ -174,8 +185,51 @@ export interface FileEditorTabOptions {
   onDownload?(relPath: string): void;
   onReveal?(relPath: string): void;
   onOpenExternal?(relPath: string): void;
+  onOpenChangesAt?(relPath: string, hunkId?: string): void;
   onToast?(message: string, isError?: boolean): void;
 }
+
+class DiffLineGutterMarker extends GutterMarker {
+  public readonly info: DiffGutterMarkerInfo;
+  private readonly onClick: (hunkId: string) => void;
+
+  constructor(info: DiffGutterMarkerInfo, onClick: (hunkId: string) => void) {
+    super();
+    this.info = info;
+    this.onClick = onClick;
+  }
+
+  public override toDOM(): HTMLElement {
+    const label =
+      this.info.kind === "add"
+        ? "Added line — click to review in Changes"
+        : this.info.kind === "mod"
+          ? "Modified line — click to review in Changes"
+          : "Deleted lines — click to review in Changes";
+    const marker = document.createElement("div");
+    marker.className = `sag-cm-diff-marker sag-cm-diff-marker-${this.info.kind}`;
+    marker.title = label;
+    marker.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      this.onClick(this.info.hunkId);
+    });
+    return marker;
+  }
+}
+
+const setDiffGutterEffect = StateEffect.define<RangeSet<GutterMarker>>();
+
+const diffGutterField = StateField.define<RangeSet<GutterMarker>>({
+  create: () => RangeSet.empty,
+  update(markers, tr) {
+    for (const e of tr.effects) {
+      if (e.is(setDiffGutterEffect)) {
+        return e.value;
+      }
+    }
+    return tr.docChanged ? markers.map(tr.changes) : markers;
+  },
+});
 
 /**
  * CodeMirror 6 file viewer/editor tab body with lazy grammar loading, strict
@@ -193,6 +247,8 @@ export class FileEditorTab implements PanelBodyTab {
   private view: EditorView | null = null;
 
   private readonly langCompartment = new Compartment();
+  private pendingHunks: readonly DiffHunk[] = [];
+  private pendingScrollLine: number | null = null;
   private readonly wrapCompartment = new Compartment();
   private readonly readOnlyCompartment = new Compartment();
 
@@ -542,6 +598,11 @@ export class FileEditorTab implements PanelBodyTab {
     const nonce = readStyleNonce();
     const extensions: Extension[] = [
       ...(nonce ? [EditorView.cspNonce.of(nonce)] : []),
+      diffGutterField,
+      gutter({
+        class: "sag-cm-diff-gutter",
+        markers: (v) => v.state.field(diffGutterField),
+      }),
       lineNumbers(),
       highlightActiveLineGutter(),
       highlightSpecialChars(),
@@ -591,9 +652,64 @@ export class FileEditorTab implements PanelBodyTab {
       parent: this.viewHost,
     });
 
+    if (this.pendingHunks.length > 0) {
+      this.applyDiffGutterMarkers(this.pendingHunks);
+    }
+    if (this.pendingScrollLine !== null) {
+      const targetLine = this.pendingScrollLine;
+      this.pendingScrollLine = null;
+      this.scrollToLine(targetLine);
+    }
+
     if (docText.length <= 1024 * 1024) {
       void this.loadLanguageExtension();
     }
+  }
+
+  /** Updates inline diff gutter markers from the active session's pending hunks. */
+  public setPendingHunks(hunks: readonly DiffHunk[]): void {
+    this.pendingHunks = hunks;
+    this.applyDiffGutterMarkers(hunks);
+  }
+
+  /** Scrolls the CodeMirror view to a 1-based line number (deferred if still loading). */
+  public scrollToLine(line: number): void {
+    const safeLine = Math.max(1, Math.floor(line));
+    if (!this.view) {
+      this.pendingScrollLine = safeLine;
+      return;
+    }
+    const clamped = Math.min(safeLine, this.view.state.doc.lines);
+    const lineObj = this.view.state.doc.line(clamped);
+    this.view.dispatch({
+      selection: { anchor: lineObj.from },
+      effects: EditorView.scrollIntoView(lineObj.from, { y: "center" }),
+    });
+    this.view.focus();
+  }
+
+  private applyDiffGutterMarkers(hunks: readonly DiffHunk[]): void {
+    if (!this.view) return;
+    const lineMap = computeDiffGutterLines(hunks);
+    const builder = new RangeSetBuilder<GutterMarker>();
+    const totalLines = this.view.state.doc.lines;
+    const sortedLines = Array.from(lineMap.keys()).sort((a, b) => a - b);
+    for (const ln of sortedLines) {
+      if (ln < 1 || ln > totalLines) continue;
+      const info = lineMap.get(ln);
+      if (!info) continue;
+      const pos = this.view.state.doc.line(ln).from;
+      builder.add(
+        pos,
+        pos,
+        new DiffLineGutterMarker(info, (hunkId) => {
+          this.opts.onOpenChangesAt?.(this.relPath, hunkId);
+        }),
+      );
+    }
+    this.view.dispatch({
+      effects: setDiffGutterEffect.of(builder.finish()),
+    });
   }
 
   private async loadLanguageExtension(): Promise<void> {

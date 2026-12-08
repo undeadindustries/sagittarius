@@ -446,3 +446,58 @@ export function computeVirtualWindow(
   const bottomPadPx = Math.max(0, totalHeightPx - end * rowHeight);
   return { start, end, topPadPx, bottomPadPx, totalHeightPx };
 }
+
+export interface DiffGutterMarkerInfo {
+  kind: "add" | "mod" | "del";
+  hunkId: string;
+}
+
+/**
+ * Maps pending session diff hunks to 1-based line numbers in the current file
+ * for the CodeMirror editor diff gutter. Pure and DOM-free for testing.
+ */
+export function computeDiffGutterLines(
+  hunks: readonly DiffHunk[],
+): Map<number, DiffGutterMarkerInfo> {
+  const markers = new Map<number, DiffGutterMarkerInfo>();
+  for (let hi = 0; hi < hunks.length; hi++) {
+    const h = hunks[hi];
+    if (!h) continue;
+    const hunkId = h.id ?? `hunk-${hi}`;
+    let newLine = h.newLines === 0 ? Math.max(1, h.newStart) : h.newStart;
+    let li = 0;
+    while (li < h.lines.length) {
+      const cur = h.lines[li];
+      if (!cur) break;
+      if (cur.op === " ") {
+        newLine++;
+        li++;
+        continue;
+      }
+      let delCount = 0;
+      while (li < h.lines.length && h.lines[li]?.op === "-") {
+        delCount++;
+        li++;
+      }
+      let addCount = 0;
+      const addStart = newLine;
+      while (li < h.lines.length && h.lines[li]?.op === "+") {
+        addCount++;
+        newLine++;
+        li++;
+      }
+      if (addCount > 0) {
+        const kind: "add" | "mod" = delCount > 0 ? "mod" : "add";
+        for (let ln = addStart; ln < addStart + addCount; ln++) {
+          markers.set(ln, { kind, hunkId });
+        }
+      } else if (delCount > 0) {
+        const anchor = Math.max(1, newLine);
+        if (!markers.has(anchor)) {
+          markers.set(anchor, { kind: "del", hunkId });
+        }
+      }
+    }
+  }
+  return markers;
+}

@@ -279,6 +279,8 @@ export class WorkspaceController {
   private toastBannerEl!: HTMLElement;
   private rightPanel!: RightPanel;
   private changesTab!: ChangesTab;
+  private editorGutterTimer: number | null = null;
+  private editorGutterSeq = 0;
   private fsClient!: WorkspaceFSClient;
   private fileTree!: FileTree;
   private explorerActions!: ExplorerActionsController;
@@ -1307,6 +1309,7 @@ export class WorkspaceController {
     }
     if (ev.type === "changes_updated" && sid === this.activeSessionId) {
       this.changesTab.onChangesUpdated(ev.pendingFiles);
+      this.scheduleActiveEditorGutterRefresh();
     }
     if (
       (ev.type === "tool_result" || ev.type === "files_changed") &&
@@ -1835,6 +1838,7 @@ export class WorkspaceController {
           });
           this.schedulePersistUIState();
         }
+        this.scheduleActiveEditorGutterRefresh();
       },
       onTabDisposed: (_id, ctrl) => {
         const wsKey = this.currentWorkspaceKey();
@@ -1890,8 +1894,8 @@ export class WorkspaceController {
         const ed = this.workspaceFileEditors.get(wsKey)?.get(relPath);
         return Boolean(ed?.isDirtyBuffer());
       },
-      onOpenFile: (relPath) => {
-        this.openWorkspaceFile(relPath, true);
+      onOpenFile: (relPath, line) => {
+        this.openWorkspaceFile(relPath, true, line);
       },
       onBadgeCountChange: (count) => {
         this.rightPanel.setChangesBadgeCount(count);
@@ -3246,6 +3250,9 @@ export class WorkspaceController {
       onOpenExternal: (p) => {
         void this.openWorkspacePathExternalLocal(p, pinnedRef);
       },
+      onOpenChangesAt: (rel, hunkId) => {
+        this.openChangesReview({ path: rel, hunkId });
+      },
       onToast: (msg, isErr) => {
         this.showToast(msg, Boolean(isErr));
       },
@@ -3372,7 +3379,7 @@ export class WorkspaceController {
     }
   }
 
-  private openWorkspaceFile(relPath: string, pin: boolean): void {
+  private openWorkspaceFile(relPath: string, pin: boolean, line?: number): void {
     const clean = relPath.replace(/^\/+|\/+$/g, "");
     if (!clean) return;
     const ref = this.fsClient.getRef();
@@ -3410,6 +3417,46 @@ export class WorkspaceController {
       ctrl,
       pin,
     );
+    if (line !== undefined && line > 0) {
+      ctrl.scrollToLine(line);
+    }
+    this.scheduleActiveEditorGutterRefresh();
+  }
+
+  /**
+   * Refreshes pending diff gutter markers on the active editor tab only when
+   * the right panel is open and an editor tab is active (never while collapsed).
+   */
+  private scheduleActiveEditorGutterRefresh(): void {
+    if (this.editorGutterTimer !== null) {
+      window.clearTimeout(this.editorGutterTimer);
+      this.editorGutterTimer = null;
+    }
+    if (!this.rightPanel.isOpen()) return;
+    const activeEd = this.getActiveFileEditor();
+    const sid = this.activeSessionId;
+    if (!activeEd || !sid) return;
+    const targetPath = activeEd.relPath;
+    const seq = ++this.editorGutterSeq;
+    this.editorGutterTimer = window.setTimeout(() => {
+      this.editorGutterTimer = null;
+      if (!this.rightPanel.isOpen() || seq !== this.editorGutterSeq) return;
+      void rpc
+        .changesDiff({ sessionId: sid, path: targetPath, mode: "session" })
+        .then((res) => {
+          if (seq !== this.editorGutterSeq) return;
+          const curEd = this.getActiveFileEditor();
+          if (!curEd || curEd.relPath !== targetPath) return;
+          curEd.setPendingHunks(res.pending && !res.binary && !res.tooLarge ? (res.hunks ?? []) : []);
+        })
+        .catch(() => {
+          if (seq !== this.editorGutterSeq) return;
+          const curEd = this.getActiveFileEditor();
+          if (curEd && curEd.relPath === targetPath) {
+            curEd.setPendingHunks([]);
+          }
+        });
+    }, 220);
   }
 
   private async copyActiveTabPath(relative: boolean): Promise<void> {
@@ -4212,6 +4259,26 @@ export class WorkspaceController {
         const headerRight: HTMLElement[] = [
           el("span", { className: badgeClass, text: stateLabel }),
         ];
+        const isFileEditTool =
+          t.toolName === "write_file" || t.toolName === "edit" || t.toolName === "replace";
+        if (t.state === "done" && isFileEditTool && sessionId === this.activeSessionId) {
+          const pathMatch = t.diff ? /^\+\+\+ b\/(.+)$/m.exec(t.diff) : null;
+          const pathHint = pathMatch?.[1]?.trim();
+          headerRight.unshift(
+            btn(
+              "Review",
+              "btn btn-sm btn-outline-secondary py-0 px-2 sag-tool-review-btn",
+              (ev) => {
+                ev.stopPropagation();
+                this.openChangesReview({
+                  callId: t.id,
+                  ...(pathHint ? { path: pathHint } : {}),
+                });
+              },
+              { title: "Review this edit in the Changes panel" },
+            ),
+          );
+        }
         if (t.state === "running" && t.isSubagent) {
           headerRight.push(
             btn("Cancel Subagent", "btn btn-sm btn-outline-danger py-0", () => {

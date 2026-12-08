@@ -141,6 +141,9 @@ func setupApplicationMenu(app *application.App, win *application.WebviewWindow) 
 	viewMenu.Add("Focus Files Explorer").SetAccelerator("CmdOrCtrl+Shift+E").OnClick(func(_ *application.Context) {
 		focusAndEmitMenu(app, win, "focus-files")
 	})
+	viewMenu.Add("Review Changes").SetAccelerator("CmdOrCtrl+Shift+G").OnClick(func(_ *application.Context) {
+		focusAndEmitMenu(app, win, "focus-changes")
+	})
 	viewMenu.AddSeparator()
 	viewMenu.Add("Increase Font Size").SetAccelerator("CmdOrCtrl+=").OnClick(func(_ *application.Context) {
 		focusAndEmitMenu(app, win, "zoom-in")
