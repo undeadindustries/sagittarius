@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"io/fs"
+	"slices"
 	"sync"
 	"time"
 
@@ -115,6 +116,10 @@ type poolEntry struct {
 	closed        bool
 	closedCh      chan struct{}
 	closeChOnce   sync.Once
+
+	watchTargets   *protocol.HostFSWatchParams
+	watchSubs      map[uint64]func(protocol.HostEvent)
+	nextWatchSubID uint64
 }
 
 // NewPool constructs an empty remote ToolHost connection pool.
@@ -303,6 +308,8 @@ func (e *poolEntry) shutdown() {
 	e.host = nil
 	e.stream = nil
 	e.state = StateIdle
+	e.watchTargets = nil
+	e.watchSubs = nil
 	e.cond.Broadcast()
 	e.mu.Unlock()
 
@@ -386,6 +393,7 @@ func (e *poolEntry) ensureConnected(ctx context.Context) (*toolhost.RemoteHost, 
 	info, _ := rh.Info(ctx)
 	e.host = rh
 	e.stream = st
+	rh.SetFSWatchHandler(e.dispatchFSWatchEvent)
 	e.state = StateReady
 	e.lastErr = ""
 	e.remoteOS = info.OS
@@ -525,6 +533,7 @@ func (e *poolEntry) reconnectOnceFromDown() {
 		}
 		e.host = rh
 		e.stream = st
+		rh.SetFSWatchHandler(e.dispatchFSWatchEvent)
 		e.reconnecting = false
 		e.state = StateReady
 		e.lastErr = ""
@@ -535,6 +544,7 @@ func (e *poolEntry) reconnectOnceFromDown() {
 		e.mu.Unlock()
 		e.notifyState()
 		go e.watchHost(rh)
+		go e.reapplyFSWatchAfterReconnect(rh)
 		return
 	}
 
@@ -591,6 +601,7 @@ func (e *poolEntry) reconnectLoop() {
 			}
 			e.host = rh
 			e.stream = st
+			rh.SetFSWatchHandler(e.dispatchFSWatchEvent)
 			e.reconnecting = false
 			e.state = StateReady
 			e.lastErr = ""
@@ -601,6 +612,7 @@ func (e *poolEntry) reconnectLoop() {
 			e.mu.Unlock()
 			e.notifyState()
 			go e.watchHost(rh)
+			go e.reapplyFSWatchAfterReconnect(rh)
 			return
 		}
 
@@ -671,6 +683,131 @@ func (l *Lease) HostDone() <-chan struct{} {
 		return h.Done()
 	}
 	return closedCh
+}
+
+// SupportsFSWatch reports whether the active remote proxy advertised fs.watch.
+func (l *Lease) SupportsFSWatch() bool {
+	if l == nil || l.entry == nil {
+		return false
+	}
+	l.entry.mu.Lock()
+	h := l.entry.host
+	l.entry.mu.Unlock()
+	return h != nil && h.SupportsFSWatch()
+}
+
+// WatchFS configures focused filesystem watching on the pooled remote proxy
+// and remembers the target set so automatic SSH reconnects re-apply it.
+func (l *Lease) WatchFS(ctx context.Context, params protocol.HostFSWatchParams) (protocol.HostFSWatchResult, error) {
+	h, err := l.activeHost(ctx)
+	if err != nil {
+		return protocol.HostFSWatchResult{}, err
+	}
+	res, err := h.WatchFS(ctx, params)
+	if err != nil {
+		return protocol.HostFSWatchResult{}, err
+	}
+	cp := cloneHostFSWatchParams(params)
+	l.entry.mu.Lock()
+	if !l.entry.closed {
+		l.entry.watchTargets = &cp
+	}
+	l.entry.mu.Unlock()
+	return res, nil
+}
+
+// UnwatchFS clears the remembered watch targets and stops remote watching.
+func (l *Lease) UnwatchFS(ctx context.Context) error {
+	if l == nil || l.entry == nil {
+		return nil
+	}
+	l.entry.mu.Lock()
+	l.entry.watchTargets = nil
+	h := l.entry.host
+	l.entry.mu.Unlock()
+	if h == nil {
+		return nil
+	}
+	return h.UnwatchFS(ctx)
+}
+
+// SubscribeFSWatch registers fn to receive EventHostFSChanged notifications
+// from the pooled remote proxy (including synthetic catch-up overflows after
+// SSH reconnects) and returns an idempotent unsubscribe function.
+func (l *Lease) SubscribeFSWatch(fn func(protocol.HostEvent)) func() {
+	if l == nil || l.entry == nil || fn == nil {
+		return func() {}
+	}
+	e := l.entry
+	e.mu.Lock()
+	if e.closed {
+		e.mu.Unlock()
+		return func() {}
+	}
+	if e.watchSubs == nil {
+		e.watchSubs = make(map[uint64]func(protocol.HostEvent))
+	}
+	e.nextWatchSubID++
+	id := e.nextWatchSubID
+	e.watchSubs[id] = fn
+	e.mu.Unlock()
+
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			e.mu.Lock()
+			delete(e.watchSubs, id)
+			e.mu.Unlock()
+		})
+	}
+}
+
+func (e *poolEntry) dispatchFSWatchEvent(ev protocol.HostEvent) {
+	e.mu.Lock()
+	if len(e.watchSubs) == 0 {
+		e.mu.Unlock()
+		return
+	}
+	subs := make([]func(protocol.HostEvent), 0, len(e.watchSubs))
+	for _, fn := range e.watchSubs {
+		subs = append(subs, fn)
+	}
+	e.mu.Unlock()
+	for _, fn := range subs {
+		fn(ev)
+	}
+}
+
+func (e *poolEntry) reapplyFSWatchAfterReconnect(rh *toolhost.RemoteHost) {
+	if rh == nil || !rh.SupportsFSWatch() {
+		return
+	}
+	e.mu.Lock()
+	if e.closed || e.host != rh || e.watchTargets == nil {
+		e.mu.Unlock()
+		return
+	}
+	targets := cloneHostFSWatchParams(*e.watchTargets)
+	e.mu.Unlock()
+
+	ctx, cancel := e.dialContext(10 * time.Second)
+	defer cancel()
+	if _, err := rh.WatchFS(ctx, targets); err != nil {
+		return
+	}
+	e.dispatchFSWatchEvent(protocol.HostEvent{
+		Type:       protocol.EventHostFSChanged,
+		Overflow:   true,
+		GitChanged: true,
+	})
+}
+
+func cloneHostFSWatchParams(p protocol.HostFSWatchParams) protocol.HostFSWatchParams {
+	return protocol.HostFSWatchParams{
+		Dirs:     slices.Clone(p.Dirs),
+		Files:    slices.Clone(p.Files),
+		WatchGit: p.WatchGit,
+	}
 }
 
 func (l *Lease) activeHost(ctx context.Context) (*toolhost.RemoteHost, error) {

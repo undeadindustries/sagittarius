@@ -12,6 +12,7 @@ const ToolHostStreamCreditBytes = 1024 * 1024
 // ToolHost capability identifiers advertised in HostInitializeResult.
 const (
 	HostCapFSWalk      = "fs.walk"
+	HostCapFSWatch     = "fs.watch"
 	HostCapSymbolsFind = "symbols.find"
 	HostCapProcPTY     = "proc.pty"
 )
@@ -157,6 +158,21 @@ type HostWalkResult struct {
 	Files []string `json:"files"`
 }
 
+// HostFSWatchParams configures focused workspace filesystem watching on a
+// remote `sagittarius proxy` host.
+type HostFSWatchParams struct {
+	Dirs     []string `json:"dirs,omitempty"`
+	Files    []string `json:"files,omitempty"`
+	WatchGit bool     `json:"watchGit,omitempty"`
+}
+
+// HostFSWatchResult summarizes the active OS watches registered on the remote
+// proxy host.
+type HostFSWatchResult struct {
+	WatchedDirs int  `json:"watchedDirs"`
+	Partial     bool `json:"partial,omitempty"`
+}
+
 // HostSymbolTag mirrors symbols.Tag across JSON-RPC without importing internal/symbols.
 type HostSymbolTag struct {
 	Name     string `json:"name"`
@@ -253,13 +269,16 @@ type HostProcAckParams struct {
 }
 
 // HostEvent is emitted by `sagittarius proxy` on NotifyEvent ("event") for
-// streaming process output and exit notifications.
+// streaming process output, exit notifications, and filesystem watch batches.
 type HostEvent struct {
-	Type     string `json:"type"`
-	ProcID   string `json:"procId"`
-	Stream   string `json:"stream,omitempty"`
-	Data     []byte `json:"data,omitempty"`
-	ExitCode int    `json:"exitCode,omitempty"`
+	Type       string   `json:"type"`
+	ProcID     string   `json:"procId,omitempty"`
+	Stream     string   `json:"stream,omitempty"`
+	Data       []byte   `json:"data,omitempty"`
+	ExitCode   int      `json:"exitCode,omitempty"`
+	Paths      []string `json:"paths,omitempty"`
+	GitChanged bool     `json:"gitChanged,omitempty"`
+	Overflow   bool     `json:"overflow,omitempty"`
 }
 
 // RemoteHostItem describes one configured SSH host profile (plus optional

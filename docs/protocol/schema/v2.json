@@ -208,6 +208,9 @@
         "fs": {
           "type": "boolean"
         },
+        "fsWatch": {
+          "type": "boolean"
+        },
         "images": {
           "type": "boolean"
         },
@@ -831,6 +834,9 @@
         "exitCode": {
           "type": "integer"
         },
+        "gitChanged": {
+          "type": "boolean"
+        },
         "hostId": {
           "type": "string"
         },
@@ -844,6 +850,9 @@
           "type": "string"
         },
         "isError": {
+          "type": "boolean"
+        },
+        "overflow": {
           "type": "boolean"
         },
         "paths": {
@@ -1647,6 +1656,68 @@
       ],
       "type": "object"
     },
+    "FSUnwatchParams": {
+      "additionalProperties": false,
+      "properties": {
+        "ref": {
+          "$ref": "#/$defs/FSRef"
+        }
+      },
+      "required": [
+        "ref"
+      ],
+      "type": "object"
+    },
+    "FSWatchParams": {
+      "additionalProperties": false,
+      "properties": {
+        "dirs": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "files": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "ref": {
+          "$ref": "#/$defs/FSRef"
+        },
+        "watchGit": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "ref"
+      ],
+      "type": "object"
+    },
+    "FSWatchResult": {
+      "additionalProperties": false,
+      "properties": {
+        "active": {
+          "type": "boolean"
+        },
+        "mode": {
+          "type": "string"
+        },
+        "partial": {
+          "type": "boolean"
+        },
+        "watchedDirs": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "active",
+        "mode",
+        "watchedDirs"
+      ],
+      "type": "object"
+    },
     "FSWriteAbortParams": {
       "additionalProperties": false,
       "properties": {
@@ -1841,6 +1912,18 @@
         "exitCode": {
           "type": "integer"
         },
+        "gitChanged": {
+          "type": "boolean"
+        },
+        "overflow": {
+          "type": "boolean"
+        },
+        "paths": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
         "procId": {
           "type": "string"
         },
@@ -1852,8 +1935,43 @@
         }
       },
       "required": [
-        "procId",
         "type"
+      ],
+      "type": "object"
+    },
+    "HostFSWatchParams": {
+      "additionalProperties": false,
+      "properties": {
+        "dirs": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "files": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "watchGit": {
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    },
+    "HostFSWatchResult": {
+      "additionalProperties": false,
+      "properties": {
+        "partial": {
+          "type": "boolean"
+        },
+        "watchedDirs": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "watchedDirs"
       ],
       "type": "object"
     },

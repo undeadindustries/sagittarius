@@ -60,6 +60,9 @@ type RemoteHost struct {
 	procs       map[string]*remoteProcState
 	nextProcSeq atomic.Uint64
 	closed      atomic.Bool
+
+	watchMu        sync.RWMutex
+	fsWatchHandler func(protocol.HostEvent)
 }
 
 type remoteProcState struct {
@@ -163,9 +166,56 @@ func (h *RemoteHost) VersionSkewWarning() string { return h.skewWarning }
 // notifications dropped by the client.
 func (h *RemoteHost) DroppedNotifications() uint64 { return h.droppedEvents.Load() }
 
+// SupportsFSWatch reports whether the connected proxy advertised HostCapFSWatch.
+func (h *RemoteHost) SupportsFSWatch() bool {
+	return h != nil && h.capabilities[protocol.HostCapFSWatch]
+}
+
+// SetFSWatchHandler installs or clears the callback invoked for remote
+// EventHostFSChanged notifications.
+func (h *RemoteHost) SetFSWatchHandler(fn func(protocol.HostEvent)) {
+	if h == nil {
+		return
+	}
+	h.watchMu.Lock()
+	h.fsWatchHandler = fn
+	h.watchMu.Unlock()
+}
+
+// WatchFS registers or replaces the remote proxy's focused filesystem watch targets.
+func (h *RemoteHost) WatchFS(ctx context.Context, params protocol.HostFSWatchParams) (protocol.HostFSWatchResult, error) {
+	var res protocol.HostFSWatchResult
+	if err := h.conn.Call(ctx, protocol.MethodHostFSWatch, params, &res); err != nil {
+		return protocol.HostFSWatchResult{}, h.mapError("fs.watch", "", err)
+	}
+	return res, nil
+}
+
+// UnwatchFS tears down the remote proxy's active filesystem watcher.
+func (h *RemoteHost) UnwatchFS(ctx context.Context) error {
+	var ok protocol.OKResult
+	if err := h.conn.Call(ctx, protocol.MethodHostFSUnwatch, nil, &ok); err != nil {
+		return h.mapError("fs.unwatch", "", err)
+	}
+	return nil
+}
+
 func (h *RemoteHost) handleNotify(_ context.Context, raw json.RawMessage) (any, error) {
 	var ev protocol.HostEvent
-	if err := json.Unmarshal(raw, &ev); err != nil || ev.ProcID == "" {
+	if err := json.Unmarshal(raw, &ev); err != nil {
+		h.droppedEvents.Add(1)
+		return nil, nil
+	}
+	if ev.Type == protocol.EventHostFSChanged {
+		h.watchMu.RLock()
+		fn := h.fsWatchHandler
+		h.watchMu.RUnlock()
+		if fn != nil {
+			fn(ev)
+		}
+		return nil, nil
+	}
+	if ev.ProcID == "" {
 		h.droppedEvents.Add(1)
 		return nil, nil
 	}

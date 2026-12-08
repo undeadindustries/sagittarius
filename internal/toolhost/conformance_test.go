@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -375,4 +376,74 @@ func TestToolHost_LargeBurstOutputNotTruncated(t *testing.T) {
 			t.Fatalf("PTY tail truncated: got %d bytes, missing %q", out.Len(), tailMarker)
 		}
 	})
+}
+
+func TestToolHost_FSWatchEndToEnd(t *testing.T) {
+	wsRoot, _, rh := setupPipeToolHost(t)
+	if !rh.SupportsFSWatch() {
+		t.Fatal("SupportsFSWatch() = false, want true")
+	}
+
+	if err := os.MkdirAll(filepath.Join(wsRoot, "src"), 0o755); err != nil {
+		t.Fatalf("mkdir src: %v", err)
+	}
+	if err := os.MkdirAll(filepath.Join(wsRoot, ".git", "refs", "heads"), 0o755); err != nil {
+		t.Fatalf("mkdir .git: %v", err)
+	}
+
+	events := make(chan protocol.HostEvent, 16)
+	rh.SetFSWatchHandler(func(ev protocol.HostEvent) {
+		select {
+		case events <- ev:
+		default:
+		}
+	})
+
+	ctx := context.Background()
+	res, err := rh.WatchFS(ctx, protocol.HostFSWatchParams{
+		Dirs:     []string{""},
+		Files:    []string{"src/app.go"},
+		WatchGit: true,
+	})
+	if err != nil {
+		t.Fatalf("WatchFS: %v", err)
+	}
+	if res.WatchedDirs < 3 {
+		t.Fatalf("WatchedDirs = %d, want >= 3 (root, src, .git)", res.WatchedDirs)
+	}
+
+	if err := os.WriteFile(filepath.Join(wsRoot, "src", "app.go"), []byte("package src\n"), 0o644); err != nil {
+		t.Fatalf("write app.go: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(wsRoot, ".git", "HEAD"), []byte("ref: refs/heads/feat\n"), 0o644); err != nil {
+		t.Fatalf("write .git/HEAD: %v", err)
+	}
+
+	sawFile := false
+	sawGit := false
+	deadline := time.After(3 * time.Second)
+	for !(sawFile && sawGit) {
+		select {
+		case ev := <-events:
+			if ev.Type != protocol.EventHostFSChanged {
+				t.Fatalf("unexpected event type %q", ev.Type)
+			}
+			if slices.Contains(ev.Paths, "src/app.go") {
+				sawFile = true
+			}
+			if ev.GitChanged {
+				sawGit = true
+			}
+		case <-deadline:
+			t.Fatalf("timeout waiting for remote watch events (sawFile=%v, sawGit=%v)", sawFile, sawGit)
+		}
+	}
+
+	if rh.DroppedNotifications() != 0 {
+		t.Fatalf("DroppedNotifications() = %d, want 0", rh.DroppedNotifications())
+	}
+
+	if err := rh.UnwatchFS(ctx); err != nil {
+		t.Fatalf("UnwatchFS: %v", err)
+	}
 }

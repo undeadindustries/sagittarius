@@ -140,6 +140,8 @@ const (
 	MethodFSRestore     = "fs/restore"
 	MethodFSTrashList   = "fs/trashList"
 	MethodFSTrashPurge  = "fs/trashPurge"
+	MethodFSWatch       = "fs/watch"
+	MethodFSUnwatch     = "fs/unwatch"
 
 	// Session-scoped agent change review (Phase L3).
 	MethodChangesList       = "changes/list"
@@ -182,6 +184,8 @@ const (
 	MethodHostFSRemove       = "host/fs.remove"
 	MethodHostFSRename       = "host/fs.rename"
 	MethodHostFSWalk         = "host/fs.walk"
+	MethodHostFSWatch        = "host/fs.watch"
+	MethodHostFSUnwatch      = "host/fs.unwatch"
 	MethodHostSymbolsFind    = "host/symbols.find"
 	MethodHostProcStart      = "host/proc.start"
 	MethodHostProcWrite      = "host/proc.write"
@@ -274,6 +278,7 @@ const (
 	EventThemeChanged        = "theme_changed"
 	EventHostProcOutput      = "proc_output"
 	EventHostProcExit        = "proc_exit"
+	EventHostFSChanged       = "fs.changed"
 	EventRemoteState         = "remote_state"
 	EventPlanReady           = "plan_ready"
 	EventFilesChanged        = "files_changed"

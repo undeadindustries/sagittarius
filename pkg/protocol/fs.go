@@ -22,6 +22,10 @@ const (
 	MaxFSCopyEntries = 20000
 	// MaxFSCopyBytes caps total bytes duplicated in one recursive fs/copy call (4 GiB).
 	MaxFSCopyBytes = int64(4) * 1024 * 1024 * 1024
+	// MaxFSWatchDirs caps expanded directories watched per workspace via fs/watch.
+	MaxFSWatchDirs = 128
+	// MaxFSWatchFiles caps open file paths watched (via parent directories) per workspace.
+	MaxFSWatchFiles = 64
 )
 
 // FSRef identifies a local or remote workspace root for workspace-scoped fs/*
@@ -330,4 +334,28 @@ type FSWriteCommitResult struct {
 type FSWriteAbortParams struct {
 	Ref      FSRef  `json:"ref"`
 	UploadID string `json:"uploadId"`
+}
+
+// FSWatchParams registers or replaces the caller's watched workspace targets
+// (expanded tree directories, open editor file paths, and optional .git
+// sentinels) for live files_changed notifications.
+type FSWatchParams struct {
+	Ref      FSRef    `json:"ref"`
+	Dirs     []string `json:"dirs,omitempty"`
+	Files    []string `json:"files,omitempty"`
+	WatchGit bool     `json:"watchGit,omitempty"`
+}
+
+// FSWatchResult reports whether OS-backed live watching is active or the
+// client should continue polling.
+type FSWatchResult struct {
+	Active      bool   `json:"active"`
+	Mode        string `json:"mode"` // "fsnotify" | "remote-fsnotify" | "poll"
+	WatchedDirs int    `json:"watchedDirs"`
+	Partial     bool   `json:"partial,omitempty"`
+}
+
+// FSUnwatchParams removes the caller's filesystem watch subscription for Ref.
+type FSUnwatchParams struct {
+	Ref FSRef `json:"ref"`
 }

@@ -44,6 +44,7 @@ type Capabilities struct {
 	ToolHost   bool `json:"toolHost,omitempty"`
 	Overlays   bool `json:"overlays,omitempty"`
 	FS         bool `json:"fs,omitempty"`
+	FSWatch    bool `json:"fsWatch,omitempty"`
 	Changes    bool `json:"changes,omitempty"`
 	Terminal   bool `json:"terminal,omitempty"`
 }
@@ -646,6 +647,8 @@ type Event struct {
 	HostState      string              `json:"hostState,omitempty"`
 	Plan           *PlanCard           `json:"plan,omitempty"`
 	Paths          []string            `json:"paths,omitempty"`
+	GitChanged     bool                `json:"gitChanged,omitempty"`
+	Overflow       bool                `json:"overflow,omitempty"`
 	ChangesRev     int                 `json:"changesRev,omitempty"`
 	PendingFiles   *int                `json:"pendingFiles,omitempty"`
 	TermID         string              `json:"termId,omitempty"`

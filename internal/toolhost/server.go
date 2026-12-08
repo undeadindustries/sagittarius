@@ -22,6 +22,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/undeadindustries/sagittarius/internal/fswatch"
 	"github.com/undeadindustries/sagittarius/internal/tools"
 	"github.com/undeadindustries/sagittarius/internal/version"
 	"github.com/undeadindustries/sagittarius/pkg/protocol"
@@ -68,6 +69,10 @@ type Server struct {
 	procsMu sync.Mutex
 	procs   map[string]*managedProc
 	nextSeq atomic.Uint64
+
+	watchMu   sync.Mutex
+	watcher   *fswatch.Watcher
+	watchPump *hostWatchPump
 }
 
 type stagedUpload struct {
@@ -208,6 +213,8 @@ func (s *Server) Serve(ctx context.Context, rw io.ReadWriteCloser) error {
 }
 
 func (s *Server) cleanupAll() {
+	s.stopFSWatch()
+
 	s.uploadsMu.Lock()
 	uploads := s.uploads
 	s.uploads = make(map[string]*stagedUpload)
@@ -286,6 +293,10 @@ func (s *Server) registerHandlers(conn *jsonrpc.Conn) {
 	wrap(protocol.MethodHostFSRemove, s.handleRemove)
 	wrap(protocol.MethodHostFSRename, s.handleRename)
 	wrap(protocol.MethodHostFSWalk, s.handleWalk)
+	wrap(protocol.MethodHostFSWatch, func(ctx context.Context, raw json.RawMessage) (any, error) {
+		return s.handleFSWatch(ctx, conn, raw)
+	})
+	wrap(protocol.MethodHostFSUnwatch, s.handleFSUnwatch)
 	wrap(protocol.MethodHostSymbolsFind, s.handleSymbolsFind)
 	wrap(protocol.MethodHostProcStart, func(ctx context.Context, raw json.RawMessage) (any, error) {
 		return s.handleProcStart(ctx, conn, raw)
@@ -344,6 +355,7 @@ func (s *Server) handleInitialize(ctx context.Context, raw json.RawMessage) (any
 		HostVersion:     hv,
 		Capabilities: []string{
 			protocol.HostCapFSWalk,
+			protocol.HostCapFSWatch,
 			protocol.HostCapSymbolsFind,
 			protocol.HostCapProcPTY,
 		},
