@@ -2,16 +2,38 @@ package credentials
 
 import (
 	"context"
-	"crypto/rand"
-	"encoding/hex"
 	"errors"
 	"fmt"
+	"os"
+	"sync"
 	"time"
 
 	"github.com/zalando/go-keyring"
 )
 
-const keychainTestPrefix = "__keychain_test__"
+const (
+	keyringProbeTimeout  = 2 * time.Second
+	keyringProbeCacheTTL = 30 * time.Second
+)
+
+var keyringProbeCache = struct {
+	mu      sync.Mutex
+	home    string
+	ok      bool
+	checked time.Time
+	probeFn func(ctx context.Context, service string) bool
+}{
+	probeFn: probeKeyringImpl,
+}
+
+func resetKeyringProbeCache() {
+	keyringProbeCache.mu.Lock()
+	keyringProbeCache.home = ""
+	keyringProbeCache.ok = false
+	keyringProbeCache.checked = time.Time{}
+	keyringProbeCache.probeFn = probeKeyringImpl
+	keyringProbeCache.mu.Unlock()
+}
 
 // keyringStore implements Store using the OS credential manager.
 type keyringStore struct {
@@ -54,33 +76,36 @@ func (k *keyringStore) Available(ctx context.Context) bool {
 	return probeKeyring(ctx, k.service)
 }
 
+// probeKeyring reports whether the OS credential manager is reachable for the
+// current HOME, caching the probe result briefly so every secret lookup does
+// not spawn a subprocess or hammer D-Bus/WinCred.
 func probeKeyring(ctx context.Context, service string) bool {
-	randBytes := make([]byte, 8)
-	if _, err := rand.Read(randBytes); err != nil {
-		return false
-	}
-	testAccount := keychainTestPrefix + hex.EncodeToString(randBytes)
-	testPassword := "test"
+	home := os.Getenv("HOME")
+	now := time.Now()
 
-	done := make(chan bool, 1)
-	go func() {
-		ok := false
-		if err := keyring.Set(service, testAccount, testPassword); err == nil {
-			got, err := keyring.Get(service, testAccount)
-			if err == nil && got == testPassword {
-				_ = keyring.Delete(service, testAccount)
-				ok = true
-			}
-		}
-		done <- ok
-	}()
-
-	select {
-	case <-ctx.Done():
-		return false
-	case ok := <-done:
+	keyringProbeCache.mu.Lock()
+	if !keyringProbeCache.checked.IsZero() &&
+		keyringProbeCache.home == home &&
+		now.Sub(keyringProbeCache.checked) < keyringProbeCacheTTL {
+		ok := keyringProbeCache.ok
+		keyringProbeCache.mu.Unlock()
 		return ok
-	case <-time.After(2 * time.Second):
+	}
+	fn := keyringProbeCache.probeFn
+	keyringProbeCache.mu.Unlock()
+
+	ok := fn(ctx, service)
+	if ctx.Err() != nil {
 		return false
 	}
+
+	keyringProbeCache.mu.Lock()
+	// Only populate cache if the probe function wasn't reset mid-flight.
+	if keyringProbeCache.checked.IsZero() || keyringProbeCache.home != home || time.Since(keyringProbeCache.checked) >= keyringProbeCacheTTL {
+		keyringProbeCache.home = home
+		keyringProbeCache.ok = ok
+		keyringProbeCache.checked = time.Now()
+	}
+	keyringProbeCache.mu.Unlock()
+	return ok
 }

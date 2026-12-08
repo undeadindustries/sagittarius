@@ -16,6 +16,7 @@ func TestDaemonChangesReviewLifecycleAndEvents(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	t.Setenv("SAGITTARIUS_HOME", home)
+	t.Setenv("SAGITTARIUS_FORCE_FILE_STORAGE", "true")
 
 	workDir, err := filepath.EvalSymlinks(t.TempDir())
 	if err != nil {

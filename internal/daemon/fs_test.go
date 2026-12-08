@@ -21,6 +21,7 @@ func TestDaemonFSRPCWithoutSessionAndConfinement(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	t.Setenv("SAGITTARIUS_HOME", home)
+	t.Setenv("SAGITTARIUS_FORCE_FILE_STORAGE", "true")
 
 	parent := t.TempDir()
 	outside := filepath.Join(parent, "secret.txt")
@@ -139,6 +140,7 @@ func TestFSAuthzRemoteEscalation(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	t.Setenv("SAGITTARIUS_HOME", home)
+	t.Setenv("SAGITTARIUS_FORCE_FILE_STORAGE", "true")
 
 	srv, err := NewServer(ServerOptions{SkipLoginShellEnv: true})
 	if err != nil {
@@ -189,6 +191,7 @@ func TestDaemonFSWriteFlagsLiveSessionFileStateStale(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	t.Setenv("SAGITTARIUS_HOME", home)
+	t.Setenv("SAGITTARIUS_FORCE_FILE_STORAGE", "true")
 
 	workDir := t.TempDir()
 	realWork, err := filepath.EvalSymlinks(workDir)
@@ -262,6 +265,7 @@ func TestDaemonFSStagedUploadLifecycleAndWorkspaceIsolation(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	t.Setenv("SAGITTARIUS_HOME", home)
+	t.Setenv("SAGITTARIUS_FORCE_FILE_STORAGE", "true")
 
 	workA, err := filepath.EvalSymlinks(t.TempDir())
 	if err != nil {
@@ -356,6 +360,7 @@ func TestDaemonConcurrentMultiSessionFSWriteNeverDeadlocks(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	t.Setenv("SAGITTARIUS_HOME", home)
+	t.Setenv("SAGITTARIUS_FORCE_FILE_STORAGE", "true")
 
 	workA, err := filepath.EvalSymlinks(t.TempDir())
 	if err != nil {
@@ -419,6 +424,7 @@ func TestDaemonFSTrashSweepWhenWorkspaceIsHome(t *testing.T) {
 	}
 	t.Setenv("HOME", home)
 	t.Setenv("SAGITTARIUS_HOME", sagHome)
+	t.Setenv("SAGITTARIUS_FORCE_FILE_STORAGE", "true")
 
 	if err := os.WriteFile(filepath.Join(home, "notes.txt"), []byte("hello"), 0o644); err != nil {
 		t.Fatal(err)

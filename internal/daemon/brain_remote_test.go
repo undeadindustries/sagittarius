@@ -154,6 +154,7 @@ func TestBrainRemote_ConsentEnforcementAndEndToEndDaemonBridge(t *testing.T) {
 		"SAGITTARIUS_DAEMON_TEST_ROLE=fake-remote-daemon",
 		"HOME="+remoteHome,
 		"SAGITTARIUS_HOME="+remoteHome,
+		"SAGITTARIUS_FORCE_FILE_STORAGE=true",
 		"REMOTE_ONLY_API_KEY=sk-remote-host-only",
 	)
 	remCmd.Stderr = os.Stderr
@@ -170,6 +171,7 @@ func TestBrainRemote_ConsentEnforcementAndEndToEndDaemonBridge(t *testing.T) {
 	clientHome := t.TempDir()
 	t.Setenv("HOME", clientHome)
 	t.Setenv("SAGITTARIUS_HOME", clientHome)
+	t.Setenv("SAGITTARIUS_FORCE_FILE_STORAGE", "true")
 	t.Setenv("CLIENT_LAPTOP_API_KEY", "sk-client-laptop-never-crosses-wire")
 
 	clientSagDir := filepath.Join(clientHome, ".sagittarius")

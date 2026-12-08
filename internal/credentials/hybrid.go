@@ -93,6 +93,7 @@ func ResetForTesting() {
 	apiKeyCache.ttl = defaultCacheTTL
 	apiKeyCache.mu.Unlock()
 	resetSharedFileStore()
+	resetKeyringProbeCache()
 }
 
 func activeBackend(ctx context.Context, service string) Store {
