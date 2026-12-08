@@ -15,6 +15,7 @@ export interface NormalizedFSWatchTargets {
   dirs: string[];
   files: string[];
   watchGit: boolean;
+  capped: boolean;
   signature: string;
 }
 
@@ -50,8 +51,9 @@ export function normalizeWatchTargets(input: FSWatchTargetsInput): NormalizedFSW
   const files = Array.from(fileSet).sort().slice(0, MAX_WATCH_FILES);
 
   const watchGit = Boolean(input.watchGit);
-  const signature = JSON.stringify([dirs, files, watchGit]);
-  return { dirs, files, watchGit, signature };
+  const capped = dirSet.size > MAX_WATCH_DIRS || fileSet.size > MAX_WATCH_FILES;
+  const signature = JSON.stringify([dirs, files, watchGit, capped]);
+  return { dirs, files, watchGit, capped, signature };
 }
 
 /**

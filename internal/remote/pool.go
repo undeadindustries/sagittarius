@@ -399,10 +399,14 @@ func (e *poolEntry) ensureConnected(ctx context.Context) (*toolhost.RemoteHost, 
 	e.remoteOS = info.OS
 	e.remoteArch = info.Arch
 	e.remoteVersion = rh.HostVersion()
+	hasWatch := e.watchTargets != nil
 	e.cond.Broadcast()
 	e.mu.Unlock()
 	e.notifyState()
 	go e.watchHost(rh)
+	if hasWatch {
+		go e.reapplyFSWatchAfterReconnect(rh)
+	}
 	return rh, nil
 }
 

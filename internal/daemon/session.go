@@ -796,7 +796,7 @@ func (ms *managedSession) registerConfirmInteraction(turnCtx context.Context, tu
 		confirmReply: ev.ConfirmReply,
 	}
 	pi.timer = time.AfterFunc(ms.confirmTimeout, func() {
-		_ = ms.resolveConfirm(id, protocol.DecisionDeny, "timeout")
+		_ = ms.resolveConfirm(id, protocol.DecisionDeny, "timeout", true)
 	})
 
 	ms.mu.Lock()
@@ -811,7 +811,7 @@ func (ms *managedSession) registerConfirmInteraction(turnCtx context.Context, tu
 
 	go func() {
 		<-turnCtx.Done()
-		_ = ms.resolveConfirm(id, protocol.DecisionDeny, "canceled")
+		_ = ms.resolveConfirm(id, protocol.DecisionDeny, "canceled", false)
 	}()
 }
 
@@ -885,10 +885,10 @@ func (ms *managedSession) RespondInteraction(in protocol.InteractionRespondParam
 		}
 		return ms.resolveAsk(in.InteractionID, ans, by)
 	}
-	return ms.resolveConfirm(in.InteractionID, in.Decision, by)
+	return ms.resolveConfirm(in.InteractionID, in.Decision, by, false)
 }
 
-func (ms *managedSession) resolveConfirm(id, rawDecision, by string) error {
+func (ms *managedSession) resolveConfirm(id, rawDecision, by string, timedOut bool) error {
 	ms.mu.Lock()
 	pi, ok := ms.interactions[id]
 	if !ok || pi.resolved {
@@ -913,7 +913,7 @@ func (ms *managedSession) resolveConfirm(id, rawDecision, by string) error {
 		decision = ui.ConfirmSession
 		norm = protocol.DecisionSession
 	default:
-		if by == "timeout" {
+		if timedOut {
 			decision = ui.ConfirmTimeout
 		}
 	}
@@ -1218,7 +1218,7 @@ func (ms *managedSession) Close(reason string) error {
 			_ = ms.resolveAsk(p.id, protocol.AskAnswerPayload{Index: -1}, "closed")
 			continue
 		}
-		_ = ms.resolveConfirm(p.id, protocol.DecisionDeny, "closed")
+		_ = ms.resolveConfirm(p.id, protocol.DecisionDeny, "closed", false)
 	}
 
 	ms.emit(protocol.Event{

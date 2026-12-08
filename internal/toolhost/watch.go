@@ -99,8 +99,9 @@ func (p *hostWatchPump) close() {
 	p.queue = nil
 	p.cond.Broadcast()
 	p.mu.Unlock()
+	// Do not block on <-p.done: a stalled SSH stdout pipe inside conn.Notify
+	// unblocks when the underlying stream closes, not when ctx cancels.
 	p.cancel()
-	<-p.done
 }
 
 func (s *Server) handleFSWatch(_ context.Context, conn *jsonrpc.Conn, raw json.RawMessage) (any, error) {

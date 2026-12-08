@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/undeadindustries/sagittarius/internal/tlsca"
+	"github.com/undeadindustries/sagittarius/internal/ui"
 	"github.com/undeadindustries/sagittarius/pkg/client"
 	"github.com/undeadindustries/sagittarius/pkg/protocol"
 )
@@ -264,5 +265,35 @@ func TestDaemonFSWatchTCPAuthz(t *testing.T) {
 	}
 	if err := srv.authorize(readOnlyCtx, protocol.MethodFSUnwatch, []byte(`{"ref":{"hostId":"gpu","root":"/srv/proj"}}`)); !client.IsRPCErrorCode(err, protocol.ErrCodeCapabilityRequired) {
 		t.Fatalf("CapRead remote fs/unwatch = %v, want ErrCodeCapabilityRequired", err)
+	}
+}
+
+func TestManagedSessionRespondInteractionCannotSpoofTimeout(t *testing.T) {
+	replyCh := make(chan ui.ConfirmDecision, 1)
+	ms := &managedSession{
+		ring: newEventRing(16, 4096),
+		interactions: map[string]*pendingInteraction{
+			"int-1": {
+				payload: protocol.InteractionPayload{
+					InteractionID: "int-1",
+					Kind:          protocol.InteractionConfirm,
+				},
+				confirmReply: replyCh,
+			},
+		},
+	}
+
+	// Client supplying clientId="timeout" with decision="deny" must produce
+	// ConfirmDeny, never ConfirmTimeout.
+	if err := ms.RespondInteraction(protocol.InteractionRespondParams{
+		InteractionID: "int-1",
+		Decision:      protocol.DecisionDeny,
+		ClientID:      "timeout",
+	}); err != nil {
+		t.Fatalf("RespondInteraction: %v", err)
+	}
+	got := <-replyCh
+	if got != ui.ConfirmDeny {
+		t.Fatalf("decision = %v, want ui.ConfirmDeny (client must not spoof ConfirmTimeout)", got)
 	}
 }

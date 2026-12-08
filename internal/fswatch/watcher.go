@@ -38,7 +38,8 @@ type Config struct {
 	MaxBatchPaths int
 	// MaxDirEntries skips adding any single directory whose entry count exceeds
 	// this cap (preventing macOS CGO_ENABLED=0 kqueue EMFILE exhaustion on huge
-	// directories). Zero disables the check; negative leaves platform default.
+	// directories). Zero uses the platform default (512 on darwin, unlimited
+	// elsewhere); negative disables the check.
 	MaxDirEntries int
 }
 
@@ -161,6 +162,20 @@ func (w *Watcher) SetTargets(dirs []string, files []string, watchGit bool) (Stat
 	defer w.mu.Unlock()
 	if w.closed {
 		return Status{}, errors.New("fswatch: watcher closed")
+	}
+
+	// Reconcile w.watched against fsnotify's live watch table so directories
+	// that were deleted or renamed (causing the kernel/fsnotify to auto-drop
+	// their watch) are cleanly re-added if recreated.
+	liveList := w.fsw.WatchList()
+	liveSet := make(map[string]struct{}, len(liveList))
+	for _, liveDir := range liveList {
+		liveSet[filepath.Clean(liveDir)] = struct{}{}
+	}
+	for trackedDir := range w.watched {
+		if _, alive := liveSet[trackedDir]; !alive {
+			delete(w.watched, trackedDir)
+		}
 	}
 
 	desired := make(map[string]struct{})

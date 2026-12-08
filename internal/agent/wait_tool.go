@@ -180,12 +180,19 @@ func (t *waitUntilTool) confirmUnknown(
 		return ctx.Err()
 	case decision := <-replyCh:
 		switch decision {
-		case ui.ConfirmDeny:
-			return &tools.ToolError{Code: tools.ErrCodeUserDenied, Message: "user denied wait_until command"}
+		case ui.ConfirmOnce:
+			return nil
 		case ui.ConfirmSession:
 			gate.Grant(tools.WaitUntilToolName)
+			return nil
+		case ui.ConfirmTimeout:
+			return &tools.ToolError{
+				Code:    tools.ErrCodeApprovalTimeout,
+				Message: "approval prompt timed out with no user response; the user did not deny this action",
+			}
+		default:
+			return &tools.ToolError{Code: tools.ErrCodeUserDenied, Message: "user denied wait_until command"}
 		}
-		return nil
 	}
 }
 

@@ -1447,6 +1447,9 @@ export class WorkspaceController {
       this.showToast(plan.toast.message, plan.toast.isError);
     }
     this.syncFSWatch();
+    if (this.rightPanel.isOpen() && this.fsClient.getRef()) {
+      this.handleWorkspaceWatchEvent({ type: "files_changed", overflow: true });
+    }
   }
 
   private async handleMenuAction(action: string, source: ShortcutSource = "menu"): Promise<void> {
@@ -1908,9 +1911,15 @@ export class WorkspaceController {
         this.scheduleActiveEditorGutterRefresh();
         this.schedulePersistUIState();
       },
-      onVisibilityChange: () => {
+      onVisibilityChange: (open) => {
+        const alreadyLoaded =
+          this.fileTreeLoadedWsKey !== "" &&
+          this.fileTreeLoadedWsKey === this.syncedWorkspaceKey;
         this.ensureFileTreeLoadedForActiveWorkspace();
         this.syncFSWatch();
+        if (open && alreadyLoaded && this.fsClient.getRef()) {
+          this.handleWorkspaceWatchEvent({ type: "files_changed", overflow: true });
+        }
       },
       onTabsChange: (openFilePaths, activeTabId) => {
         const wsKey = this.currentWorkspaceKey();
@@ -5005,7 +5014,7 @@ export class WorkspaceController {
         postureBadges.unshift(
           btn(
             count > 1 ? `Approval waiting (${count}) — Show` : "Approval waiting — Show",
-            "sag-posture-btn sag-posture-btn-approval",
+            "sag-posture-badge sag-chip-btn sag-posture-btn-approval",
             () => {
               this.transcriptEl.scrollTop = this.transcriptEl.scrollHeight;
             },

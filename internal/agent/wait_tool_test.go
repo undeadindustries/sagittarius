@@ -414,3 +414,33 @@ func TestWaitUntilRegisteredOnParent(t *testing.T) {
 		t.Fatal("wait_until missing on parent registry")
 	}
 }
+
+func TestWaitUntilConfirmTimeoutFailsClosed(t *testing.T) {
+	t.Parallel()
+	ctx := tools.WithConfirmGate(testContext(t), tools.NewConfirmGate(false,
+		func(string) bool { return false },
+		func(string) {},
+	))
+	ran := false
+	tool := &waitUntilTool{
+		runCheck: func(context.Context, string) (int, string, error) {
+			ran = true
+			return 0, "should-not-run", nil
+		},
+	}
+	emit := func(ev ui.StreamEvent) {
+		if ev.Type == ui.StreamToolConfirm {
+			ev.ConfirmReply <- ui.ConfirmTimeout
+		}
+	}
+	_, err := tool.ExecuteInteractive(ctx, map[string]any{
+		tools.WaitUntilParamCommand: "some-unknown-bin --probe",
+	}, true, emit)
+	var te *tools.ToolError
+	if !errors.As(err, &te) || te.Code != tools.ErrCodeApprovalTimeout {
+		t.Fatalf("ExecuteInteractive(ConfirmTimeout) = %v, want APPROVAL_TIMEOUT", err)
+	}
+	if ran {
+		t.Fatal("wait_until must not execute command on ConfirmTimeout")
+	}
+}

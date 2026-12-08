@@ -25,6 +25,7 @@ describe("fs_watch_model", () => {
       watchGit: true,
     });
     assert.equal(a.signature, b.signature);
+    assert.equal(a.capped, false);
     assert.deepEqual(a.dirs, ["", "cmd", "src/ui"]);
     assert.deepEqual(a.files, ["README.md", "src/main.go"]);
 
@@ -33,6 +34,7 @@ describe("fs_watch_model", () => {
     const capped = normalizeWatchTargets({ dirs: manyDirs, files: manyFiles, watchGit: false });
     assert.equal(capped.dirs.length, MAX_WATCH_DIRS);
     assert.equal(capped.files.length, MAX_WATCH_FILES);
+    assert.equal(capped.capped, true);
   });
 
   it("relaxes poll interval to 60s only when watch is active and non-partial", () => {

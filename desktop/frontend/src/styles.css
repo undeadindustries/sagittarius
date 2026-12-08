@@ -724,19 +724,6 @@ body {
   color: #ffd43b;
 }
 
-.sag-posture-btn-approval {
-  background: rgba(245, 159, 0, 0.18);
-  border-color: rgba(245, 159, 0, 0.65);
-  color: #ffd43b;
-  font-weight: 600;
-}
-
-.sag-posture-btn-approval:hover {
-  background: rgba(245, 159, 0, 0.3);
-  border-color: #f59f00;
-  color: #fff3bf;
-}
-
 .sag-composer-wrap {
   border-top: 1px solid var(--sag-border);
   background-color: var(--sag-bg-surface);
@@ -1278,6 +1265,21 @@ dialog.sag-dialog::backdrop {
 .sag-chip-btn:focus-visible {
   color: var(--bs-body-color);
   border-color: var(--bs-secondary-color);
+}
+
+.sag-posture-badge.sag-posture-btn-approval {
+  background: rgba(245, 159, 0, 0.18);
+  border-color: rgba(245, 159, 0, 0.65);
+  color: #ffd43b;
+  font-weight: 600;
+}
+.sag-posture-badge.sag-posture-btn-approval:hover,
+.sag-posture-badge.sag-posture-btn-approval:focus-visible {
+  background: rgba(245, 159, 0, 0.3);
+  border-color: #f59f00;
+  color: #fff3bf;
+  outline: 2px solid rgba(245, 159, 0, 0.55);
+  outline-offset: 1px;
 }
 
 /* Copy button on assistant messages: hidden until hover or keyboard focus. */

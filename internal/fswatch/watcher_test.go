@@ -206,3 +206,48 @@ func TestWatcherConfinementCapsAndOverflow(t *testing.T) {
 		t.Fatalf("Paths len = %d, want <= 2", len(b.Paths))
 	}
 }
+
+func TestWatcherRewatchesDeletedAndRecreatedDir(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	sub := filepath.Join(root, "dist")
+	if err := os.MkdirAll(sub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	batches := make(chan Batch, 32)
+	w, err := New(Config{
+		Root:     root,
+		Debounce: 25 * time.Millisecond,
+		MaxWait:  100 * time.Millisecond,
+	}, func(b Batch) {
+		batches <- b
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer func() { _ = w.Close() }()
+
+	if st, err := w.SetTargets([]string{"", "dist"}, nil, false); err != nil || st.WatchedDirs != 2 {
+		t.Fatalf("initial SetTargets = %+v, err=%v", st, err)
+	}
+
+	// Remove and recreate the watched directory (kernel drops the old watch).
+	if err := os.RemoveAll(sub); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(sub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// Re-applying the same target list must detect the dropped watch and re-add dist.
+	if st, err := w.SetTargets([]string{"", "dist"}, nil, false); err != nil || st.WatchedDirs != 2 {
+		t.Fatalf("reconciled SetTargets = %+v, err=%v", st, err)
+	}
+
+	if err := os.WriteFile(filepath.Join(sub, "bundle.js"), []byte("console.log(1)\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	waitBatch(t, batches, 2*time.Second, func(b Batch) bool {
+		return slices.Contains(b.Paths, "dist/bundle.js")
+	})
+}

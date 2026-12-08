@@ -109,8 +109,10 @@ func (sub *fsWatchSub) close() {
 	sub.queue = nil
 	sub.cond.Broadcast()
 	sub.mu.Unlock()
+	// Return without blocking on <-sub.done (matching subscriber.Close and
+	// brainTermSub.closeImmediate): conn.Notify writes on a stalled/half-closed
+	// socket unblock only when conn.Close() runs, not when ctx cancels.
 	sub.cancel()
-	<-sub.done
 }
 
 type workspaceWatch struct {
@@ -289,15 +291,27 @@ func newFSWatchManager(srv *Server) *fsWatchManager {
 
 func (m *fsWatchManager) getOrCreate(key string, ws storage.Workspace, kind string) (*workspaceWatch, bool) {
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	if m.closed {
+		m.mu.Unlock()
 		return nil, false
 	}
 	if existing, ok := m.workspaces[key]; ok {
-		return existing, true
+		if existing.kind == kind {
+			m.mu.Unlock()
+			return existing, true
+		}
+		// Host mode switched (for example SSH <-> brain-remote); replace the stale
+		// workspace watcher cleanly outside m.mu.
+		delete(m.workspaces, key)
+		ww := newWorkspaceWatch(m, key, ws, kind)
+		m.workspaces[key] = ww
+		m.mu.Unlock()
+		existing.closeAll()
+		return ww, true
 	}
 	ww := newWorkspaceWatch(m, key, ws, kind)
 	m.workspaces[key] = ww
+	m.mu.Unlock()
 	return ww, true
 }
 
@@ -409,6 +423,23 @@ func (m *fsWatchManager) applyWatch(
 		}
 	}
 
+	detachSub := func() {
+		ww.subsMu.Lock()
+		closeSub := ww.subs[conn]
+		delete(ww.subs, conn)
+		empty := len(ww.subs) == 0
+		ww.subsMu.Unlock()
+		if empty {
+			ww.dead = true
+			ww.teardownBackendLocked()
+			m.removeIfMatch(ww.key, ww)
+		}
+		ww.opMu.Unlock()
+		if closeSub != nil {
+			closeSub.close()
+		}
+	}
+
 	switch ww.kind {
 	case "local":
 		if ww.localWatcher == nil {
@@ -418,7 +449,7 @@ func (m *fsWatchManager) applyWatch(
 				MaxFiles: protocol.MaxFSWatchFiles,
 			}, ww.onLocalBatch)
 			if wErr != nil {
-				rollback()
+				detachSub()
 				return protocol.FSWatchResult{Active: false, Mode: "poll"}, false, nil
 			}
 			ww.localWatcher = w
@@ -455,7 +486,7 @@ func (m *fsWatchManager) applyWatch(
 			}
 			if !lease.SupportsFSWatch() {
 				lease.Release()
-				rollback()
+				detachSub()
 				return protocol.FSWatchResult{Active: false, Mode: "poll"}, false, nil
 			}
 			ww.lease = lease
@@ -468,7 +499,7 @@ func (m *fsWatchManager) applyWatch(
 		})
 		if hErr != nil {
 			if client.IsRPCErrorCode(hErr, jsonrpc.ErrMethodNotFound) {
-				rollback()
+				detachSub()
 				return protocol.FSWatchResult{Active: false, Mode: "poll"}, false, nil
 			}
 			rollback()
@@ -499,19 +530,23 @@ func (m *fsWatchManager) applyWatch(
 		})
 		if bErr != nil {
 			if client.IsRPCErrorCode(bErr, jsonrpc.ErrMethodNotFound) {
-				rollback()
+				detachSub()
 				return protocol.FSWatchResult{Active: false, Mode: "poll"}, false, nil
 			}
 			rollback()
 			return protocol.FSWatchResult{}, false, bErr
 		}
+		if !bRes.Active {
+			detachSub()
+			return protocol.FSWatchResult{Active: false, Mode: "poll"}, false, nil
+		}
 		ww.opMu.Unlock()
 		mode := bRes.Mode
-		if bRes.Active && mode == "fsnotify" {
+		if mode == "" || mode == "fsnotify" {
 			mode = "remote-fsnotify"
 		}
 		return protocol.FSWatchResult{
-			Active:      bRes.Active,
+			Active:      true,
 			Mode:        mode,
 			WatchedDirs: bRes.WatchedDirs,
 			Partial:     bRes.Partial || capped,
@@ -695,7 +730,10 @@ func (m *fsWatchManager) OnBrainPeerDisconnected(hostID string, peer *brainRemot
 	}
 }
 
-func (m *fsWatchManager) CloseBrainHost(hostID string) {
+// CloseRemoteHost tears down all active SSH and brain-remote workspace
+// watchers targeting hostID (called on host removal, consent revocation, or
+// SSH endpoint / mode changes).
+func (m *fsWatchManager) CloseRemoteHost(hostID string) {
 	id := strings.TrimSpace(hostID)
 	if m == nil || id == "" {
 		return
@@ -703,7 +741,7 @@ func (m *fsWatchManager) CloseBrainHost(hostID string) {
 	m.mu.Lock()
 	var targets []*workspaceWatch
 	for key, ww := range m.workspaces {
-		if ww.kind == "brain-remote" && ww.ws.HostID == id {
+		if (ww.kind == "ssh" || ww.kind == "brain-remote") && ww.ws.HostID == id {
 			targets = append(targets, ww)
 			delete(m.workspaces, key)
 		}

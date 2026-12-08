@@ -740,7 +740,7 @@ func (s *Server) evictBrainHost(hostID string) {
 		_ = ps.closeLocal()
 	}
 	if s.fsWatchMgr != nil {
-		s.fsWatchMgr.CloseBrainHost(id)
+		s.fsWatchMgr.CloseRemoteHost(id)
 	}
 	if peer != nil {
 		_ = peer.Close()
