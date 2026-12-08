@@ -395,6 +395,7 @@ func (s *Server) serveAuthenticatedTCPStream(
 	defer func() {
 		s.detachConnFromAllSessions(conn)
 		s.detachConnFromAllTerminals(conn, connID)
+		s.detachConnFromAllFSWatches(conn)
 		s.mu.Lock()
 		delete(s.conns, conn)
 		list := s.tcpConns[p.fingerprint]

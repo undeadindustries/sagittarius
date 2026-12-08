@@ -211,6 +211,8 @@ var daemonMethodPolicies = map[string]methodPolicy{
 	protocol.MethodFSGitStatus:   {kind: policyCap, cap: tlsca.CapRead},
 	protocol.MethodFSGitDiff:     {kind: policyCap, cap: tlsca.CapRead},
 	protocol.MethodFSTrashList:   {kind: policyCap, cap: tlsca.CapRead},
+	protocol.MethodFSWatch:       {kind: policyCap, cap: tlsca.CapRead},
+	protocol.MethodFSUnwatch:     {kind: policyCap, cap: tlsca.CapRead},
 	protocol.MethodFSCreate:      {kind: policyCap, cap: tlsca.CapApprove},
 	protocol.MethodFSWrite:       {kind: policyCap, cap: tlsca.CapApprove},
 	protocol.MethodFSWriteBegin:  {kind: policyCap, cap: tlsca.CapApprove},
@@ -431,7 +433,8 @@ func (s *Server) requiredCapsForCall(method string, base tlsca.Cap, raw json.Raw
 
 	case protocol.MethodFSList, protocol.MethodFSStat, protocol.MethodFSStatBatch,
 		protocol.MethodFSRead, protocol.MethodFSIndex, protocol.MethodFSGitStatus,
-		protocol.MethodFSGitDiff, protocol.MethodFSTrashList:
+		protocol.MethodFSGitDiff, protocol.MethodFSTrashList,
+		protocol.MethodFSWatch, protocol.MethodFSUnwatch:
 		var probe struct {
 			Ref protocol.FSRef `json:"ref"`
 		}

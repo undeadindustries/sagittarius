@@ -422,7 +422,7 @@ func TestToolHost_FSWatchEndToEnd(t *testing.T) {
 	sawFile := false
 	sawGit := false
 	deadline := time.After(3 * time.Second)
-	for !(sawFile && sawGit) {
+	for !sawFile || !sawGit {
 		select {
 		case ev := <-events:
 			if ev.Type != protocol.EventHostFSChanged {

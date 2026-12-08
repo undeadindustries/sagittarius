@@ -45,6 +45,12 @@ func (s *Server) registerFSHandlers(conn *jsonrpc.Conn) {
 	s.registerGuarded(conn, protocol.MethodFSRestore, s.handleFSRestore)
 	s.registerGuarded(conn, protocol.MethodFSTrashList, s.handleFSTrashList)
 	s.registerGuarded(conn, protocol.MethodFSTrashPurge, s.handleFSTrashPurge)
+	s.registerGuarded(conn, protocol.MethodFSWatch, func(ctx context.Context, raw json.RawMessage) (any, error) {
+		return s.handleFSWatch(ctx, conn, raw)
+	})
+	s.registerGuarded(conn, protocol.MethodFSUnwatch, func(ctx context.Context, raw json.RawMessage) (any, error) {
+		return s.handleFSUnwatch(ctx, conn, raw)
+	})
 }
 
 func (s *Server) handleFSList(ctx context.Context, raw json.RawMessage) (any, error) {

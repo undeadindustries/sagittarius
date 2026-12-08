@@ -151,6 +151,7 @@ type Server struct {
 	fsUploads       map[string]*daemonStagedUpload
 	lastTrashSweep  map[string]time.Time
 	termMgr         *termservice.Manager
+	fsWatchMgr      *fsWatchManager
 	remoteTermSubs  map[brainTermKey]map[*jsonrpc.Conn]*brainTermSub
 	connBrainTerms  map[string]map[brainTermKey]brainTermOwned
 	connSeq         atomic.Uint64
@@ -223,6 +224,7 @@ func NewServer(opts ServerOptions) (*Server, error) {
 			s.emitWorkspaceFilesChanged(protocol.FSRef{HostID: info.HostID, Root: info.Root}, []string{""})
 		},
 	})
+	s.fsWatchMgr = newFSWatchManager(s)
 
 	if exe, exeErr := os.Executable(); exeErr == nil {
 		if sum, hErr := hashFile(exe); hErr == nil {
@@ -351,6 +353,7 @@ func (s *Server) ServeStream(ctx context.Context, rw io.ReadWriteCloser) {
 	defer func() {
 		s.detachConnFromAllSessions(conn)
 		s.detachConnFromAllTerminals(conn, connID)
+		s.detachConnFromAllFSWatches(conn)
 		s.mu.Lock()
 		delete(s.conns, conn)
 		s.mu.Unlock()
@@ -436,6 +439,9 @@ func (s *Server) Close() error {
 	}
 	if s.termMgr != nil {
 		_ = s.termMgr.Close()
+	}
+	if s.fsWatchMgr != nil {
+		s.fsWatchMgr.Close()
 	}
 	s.lspPools.CloseAll()
 	if s.remotePool != nil {
@@ -852,6 +858,7 @@ func (s *Server) handleInitialize(ctx context.Context, raw json.RawMessage) (any
 			ToolHost:   true,
 			Overlays:   true,
 			FS:         true,
+			FSWatch:    true,
 			Changes:    true,
 			Terminal:   true,
 		},

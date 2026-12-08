@@ -75,6 +75,9 @@ func TestE2E_MockDaemonWorkspaceFSFlow(t *testing.T) {
 	if !initRes.Capabilities.FS {
 		t.Fatal("InitializeResult.Capabilities.FS = false, want true")
 	}
+	if !initRes.Capabilities.FSWatch {
+		t.Fatal("InitializeResult.Capabilities.FSWatch = false, want true")
+	}
 
 	if _, err := cli.ProjectOpen(ctx, work); err != nil {
 		t.Fatalf("ProjectOpen: %v", err)
@@ -219,5 +222,47 @@ func TestE2E_MockDaemonWorkspaceFSFlow(t *testing.T) {
 	})
 	if err != nil || purgeRes.Purged != 1 {
 		t.Fatalf("FSTrashPurge = %+v, err=%v", purgeRes, err)
+	}
+
+	// Verify live fs/watch pushes workspace-scoped files_changed notifications
+	// for external filesystem writes outside RPC mutations.
+	watchEvents := make(chan protocol.Event, 16)
+	cli.OnEvent(func(ev protocol.Event) {
+		if ev.Type == protocol.EventFilesChanged && ev.SessionID == "" {
+			select {
+			case watchEvents <- ev:
+			default:
+			}
+		}
+	})
+	watchRes, err := cli.FSWatch(ctx, protocol.FSWatchParams{
+		Ref:      ref,
+		Dirs:     []string{""},
+		Files:    []string{"src/welcome.ts"},
+		WatchGit: true,
+	})
+	if err != nil {
+		t.Fatalf("FSWatch: %v", err)
+	}
+	if !watchRes.Active || watchRes.Mode != "fsnotify" {
+		t.Fatalf("FSWatch = %+v, want active fsnotify", watchRes)
+	}
+	if err := os.WriteFile(filepath.Join(work, "external-watch.txt"), []byte("hello watch\n"), 0o644); err != nil {
+		t.Fatalf("write external-watch.txt: %v", err)
+	}
+	watchDeadline := time.After(4 * time.Second)
+	sawExternal := false
+	for !sawExternal {
+		select {
+		case ev := <-watchEvents:
+			if slices.Contains(ev.Paths, "external-watch.txt") {
+				sawExternal = true
+			}
+		case <-watchDeadline:
+			t.Fatal("timed out waiting for live fs/watch files_changed event")
+		}
+	}
+	if err := cli.FSUnwatch(ctx, protocol.FSUnwatchParams{Ref: ref}); err != nil {
+		t.Fatalf("FSUnwatch: %v", err)
 	}
 }

@@ -177,6 +177,24 @@ func (s *Service) FsTrashPurge(ctx context.Context, in protocol.FSTrashPurgePara
 	return cli.FSTrashPurge(ctx, in)
 }
 
+// FsWatch subscribes the desktop client to live filesystem change events for in.Ref.
+func (s *Service) FsWatch(ctx context.Context, in protocol.FSWatchParams) (*protocol.FSWatchResult, error) {
+	cli, _, err := s.ensureClient(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return cli.FSWatch(ctx, in)
+}
+
+// FsUnwatch removes the desktop client's live filesystem watch subscription for in.Ref.
+func (s *Service) FsUnwatch(ctx context.Context, in protocol.FSUnwatchParams) error {
+	cli, _, err := s.ensureClient(ctx)
+	if err != nil {
+		return err
+	}
+	return cli.FSUnwatch(ctx, in)
+}
+
 // SetUnsavedEditors updates the count of dirty editor buffers so ShouldQuit and
 // WindowClosing hooks can block accidental data loss synchronously on the OS UI thread.
 func (s *Service) SetUnsavedEditors(count int) {

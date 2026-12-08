@@ -171,3 +171,18 @@ func (c *Client) FSTrashPurge(ctx context.Context, in protocol.FSTrashPurgeParam
 	}
 	return &out, nil
 }
+
+// FSWatch registers or updates live filesystem watch targets for in.Ref.
+func (c *Client) FSWatch(ctx context.Context, in protocol.FSWatchParams) (*protocol.FSWatchResult, error) {
+	var out protocol.FSWatchResult
+	if err := c.conn.Call(ctx, protocol.MethodFSWatch, in, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// FSUnwatch removes the client's filesystem watch subscription for in.Ref.
+func (c *Client) FSUnwatch(ctx context.Context, in protocol.FSUnwatchParams) error {
+	var out protocol.OKResult
+	return c.conn.Call(ctx, protocol.MethodFSUnwatch, in, &out)
+}

@@ -121,6 +121,9 @@ func (s *Server) handleProjectForget(_ context.Context, raw json.RawMessage) (an
 	if s.termMgr != nil {
 		s.termMgr.KillWorkspace(key)
 	}
+	if s.fsWatchMgr != nil {
+		s.fsWatchMgr.CloseWorkspace(key)
+	}
 	if !removed {
 		return protocol.OKResult{OK: true, Info: "project was not in the list"}, nil
 	}
