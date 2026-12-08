@@ -35,6 +35,7 @@ export type ShortcutAction =
   | "zoom-reset"
   | "toggle-right-panel"
   | "focus-files"
+  | "focus-changes"
   | "quick-open"
   | "file-save"
   | "edit-undo"
@@ -111,6 +112,7 @@ export function shortcutAction(
     if (key === "o" || ev.code === "KeyO") return "open-remote-project";
     if (key === "r" || ev.code === "KeyR") return "open-sessions";
     if (key === "e" || ev.code === "KeyE") return "focus-files";
+    if (key === "g" || ev.code === "KeyG") return "focus-changes";
   }
   // Option rewrites `key` on macOS (Option+N types "˜"), so match the code
   // there. On Windows and Linux, AltGr arrives as Ctrl+Alt and types a

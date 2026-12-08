@@ -19,6 +19,7 @@ export interface Capabilities {
   toolHost?: boolean;
   overlays?: boolean;
   fs?: boolean;
+  changes?: boolean;
 }
 
 export interface InitializeResult {
@@ -108,6 +109,8 @@ export interface StatusSnapshot {
   loadedMemoryFiles?: string[];
   /** Snapshot-store truth for net file changes; absent when snapshots are off. */
   hasPendingChanges?: boolean;
+  /** Number of unreviewed pending files in the snapshot store (drives Changes badge). */
+  pendingChangesCount?: number;
 }
 
 export interface SessionHandle {
@@ -542,6 +545,8 @@ export interface DaemonEvent {
   hostState?: string;
   plan?: PlanCard | undefined;
   paths?: string[] | undefined;
+  changesRev?: number | undefined;
+  pendingFiles?: number | undefined;
 }
 
 export interface RemoteHostItem {
@@ -952,4 +957,141 @@ export interface BootstrapResult {
   clientId: string;
   uiState?: DesktopUIState;
   userHome?: string;
+}
+
+export interface DiffLine {
+  op: " " | "-" | "+";
+  text: string;
+  noNewline?: boolean;
+}
+
+export interface DiffHunk {
+  id?: string;
+  oldStart: number;
+  oldLines: number;
+  newStart: number;
+  newLines: number;
+  lines: DiffLine[];
+}
+
+export interface ChangeFile {
+  path: string;
+  status: "added" | "modified" | "deleted";
+  additions: number;
+  deletions: number;
+  turns?: number[];
+  callIds?: string[];
+  pending: boolean;
+  binary?: boolean;
+  tooLarge?: boolean;
+}
+
+export interface ChangeTurn {
+  turn: number;
+  label: string;
+  time?: string;
+  files: string[];
+  canReject: boolean;
+  additions: number;
+  deletions: number;
+}
+
+export interface ChangesListParams {
+  sessionId: string;
+}
+
+export interface ChangesListResult {
+  files: ChangeFile[];
+  turns: ChangeTurn[];
+  enabled: boolean;
+  rev: number;
+  truncated?: boolean;
+}
+
+export interface ChangesDiffParams {
+  sessionId: string;
+  path: string;
+  mode?: "session" | "turn";
+  turn?: number;
+}
+
+export interface ChangesDiffResult {
+  path: string;
+  status: "added" | "modified" | "deleted";
+  oldHash: string;
+  newHash: string;
+  binary?: boolean;
+  tooLarge?: boolean;
+  pending: boolean;
+  hunks?: DiffHunk[];
+}
+
+export interface ChangesRejectParams {
+  sessionId: string;
+  path: string;
+  hunkIds?: string[];
+  ifHash?: string;
+}
+
+export interface ChangesRejectResult {
+  seq: number;
+  count: number;
+  paths: string[];
+  rev: number;
+}
+
+export interface ChangesRejectTurnParams {
+  sessionId: string;
+  turn: number;
+}
+
+export interface ChangesRejectTurnResult {
+  seq: number;
+  count: number;
+  paths: string[];
+  rev: number;
+}
+
+export interface ChangesAcceptParams {
+  sessionId: string;
+  path?: string;
+  hunkIds?: string[];
+}
+
+export interface ChangesAcceptResult {
+  rev: number;
+}
+
+export interface ChangesUndoParams {
+  sessionId: string;
+  expectSeq: number;
+  count?: number;
+}
+
+export interface ChangesUndoResult {
+  paths: string[];
+  rev: number;
+}
+
+export interface FSGitDiffParams {
+  ref: FSRef;
+  path?: string;
+  staged?: boolean;
+}
+
+export interface FSGitDiffFile {
+  path: string;
+  oldPath?: string;
+  status: "added" | "modified" | "deleted" | "renamed";
+  additions: number;
+  deletions: number;
+  binary?: boolean;
+  tooLarge?: boolean;
+  hunks?: DiffHunk[];
+}
+
+export interface FSGitDiffResult {
+  isRepo: boolean;
+  files?: FSGitDiffFile[];
+  truncated?: boolean;
 }

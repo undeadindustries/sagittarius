@@ -1,5 +1,6 @@
 import { RightPanel } from "./right_panel.ts";
-import { FILES_TAB_ID, baseNameOfRel, fileTabId } from "./panel_tabs.ts";
+import { ChangesTab, type ChangesOpenTarget } from "./changes_tab.ts";
+import { CHANGES_TAB_ID, FILES_TAB_ID, baseNameOfRel, fileTabId } from "./panel_tabs.ts";
 import { FileEditorTab } from "./editor.ts";
 import { ExplorerActionsController } from "./explorer_actions.ts";
 import { FileTree } from "./file_tree.ts";
@@ -277,6 +278,7 @@ export class WorkspaceController {
   private statusFooterEl!: HTMLElement;
   private toastBannerEl!: HTMLElement;
   private rightPanel!: RightPanel;
+  private changesTab!: ChangesTab;
   private fsClient!: WorkspaceFSClient;
   private fileTree!: FileTree;
   private explorerActions!: ExplorerActionsController;
@@ -1303,6 +1305,9 @@ export class WorkspaceController {
     if (effects.planReady) {
       this.reloadOpenPlanTab(effects.planReady.sessionId, effects.planReady.path);
     }
+    if (ev.type === "changes_updated" && sid === this.activeSessionId) {
+      this.changesTab.onChangesUpdated(ev.pendingFiles);
+    }
     if (
       (ev.type === "tool_result" || ev.type === "files_changed") &&
       ev.paths &&
@@ -1514,6 +1519,9 @@ export class WorkspaceController {
         this.rightPanel.openSurfaceTab(FILES_TAB_ID);
         this.rightPanel.setTreeHidden(false);
         this.fileTree.focus();
+        break;
+      case "focus-changes":
+        this.rightPanel.openSurfaceTab(CHANGES_TAB_ID);
         break;
       case "quick-open":
         await this.quickOpen.open();
@@ -1874,6 +1882,25 @@ export class WorkspaceController {
         void this.fileTree.refreshAllExpanded();
       },
     });
+    this.changesTab = new ChangesTab({
+      isPanelOpen: () => this.rightPanel.isOpen(),
+      isFileDirty: (relPath) => {
+        const wsKey = this.currentWorkspaceKey();
+        if (!wsKey) return false;
+        const ed = this.workspaceFileEditors.get(wsKey)?.get(relPath);
+        return Boolean(ed?.isDirtyBuffer());
+      },
+      onOpenFile: (relPath) => {
+        this.openWorkspaceFile(relPath, true);
+      },
+      onBadgeCountChange: (count) => {
+        this.rightPanel.setChangesBadgeCount(count);
+      },
+      onShowToast: (message, isError) => {
+        this.showToast(message, Boolean(isError));
+      },
+    });
+    this.rightPanel.setChangesController(this.changesTab);
     this.fsClient = new WorkspaceFSClient({
       getTrackedPaths: () => this.collectTrackedFSPaths(),
       isPanelVisible: () => this.rightPanel.isOpen(),
@@ -2980,6 +3007,14 @@ export class WorkspaceController {
     const hostId = this.getActiveHostId();
     const wsKey = root ? projectWorkspaceKey(hostId, root) : "";
     const label = root ? formatProjectLabel(root, this.userHome) : "Files";
+    const curSess = this.getActiveSession();
+    const activeRef: FSRef | null = root ? { root, ...(hostId ? { hostId } : {}) } : null;
+    this.changesTab.setContext(
+      curSess?.handle.sessionId ?? null,
+      activeRef,
+      hostId || "this host",
+    );
+    this.rightPanel.setChangesBadgeCount(curSess?.handle.status.pendingChangesCount ?? 0);
     const wsState = wsKey ? this.panelWorkspaces.get(wsKey) : undefined;
     const fsSupported = Boolean(this.initInfo?.capabilities?.fs ?? true);
     const wsChanged = this.fsClient.setWorkspace(fsSupported ? root : "", hostId);
@@ -3476,7 +3511,18 @@ export class WorkspaceController {
     }
   }
 
+  /** Opens the right-panel Changes tab optionally focused on a path/turn/hunk. */
+  private openChangesReview(target?: ChangesOpenTarget): void {
+    if (target) {
+      this.changesTab.navigateTo(target);
+    }
+    this.rightPanel.openSurfaceTab(CHANGES_TAB_ID);
+  }
+
   private handleScopedUndoRedo(redo: boolean): void {
+    if (!redo && this.changesTab.isFocused() && this.changesTab.handleUndoShortcut()) {
+      return;
+    }
     const activeEditor = this.getActiveFileEditor();
     if (activeEditor?.hasFocus()) {
       if (redo) activeEditor.runRedo();
@@ -4488,12 +4534,12 @@ export class WorkspaceController {
       if (!busy && pendingChanges) {
         postureBadges.push(
           btn(
-            "Diff",
+            "Review changes",
             "btn btn-sm sag-posture-badge sag-chip-btn",
             () => {
-              void this.invokeSlashOp("diff");
+              this.openChangesReview();
             },
-            { title: "Show file changes made in this session (/diff)" },
+            { title: "Review agent file changes in the Changes panel (Cmd/Ctrl+Shift+G)" },
           ),
           btn(
             "Undo",

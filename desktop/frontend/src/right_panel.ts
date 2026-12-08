@@ -97,9 +97,11 @@ export class RightPanel {
   private readonly tabStore = new PanelTabStore();
   private readonly controllers = new Map<string, PanelBodyTab>();
   private readonly bodyContainers = new Map<string, HTMLDivElement>();
+  private changesController: PanelBodyTab | null = null;
 
   private readonly railEl: HTMLElement;
   private readonly railPlanSlot: HTMLDivElement;
+  private readonly railChangesBadge: HTMLSpanElement;
   private readonly backdropEl: HTMLDivElement;
   private readonly outerSplitterEl: HTMLDivElement;
   private readonly panelEl: HTMLElement;
@@ -148,10 +150,19 @@ export class RightPanel {
 
     const modToggle = cb.isMac ? "⌥⌘B" : "Ctrl+Alt+B";
     const modFiles = cb.isMac ? "⇧⌘E" : "Ctrl+Shift+E";
+    const modChanges = cb.isMac ? "⇧⌘G" : "Ctrl+Shift+G";
     const modQuick = cb.isMac ? "⌘P" : "Ctrl+P";
 
     // 1. Collapsed right rail (44px).
     this.railPlanSlot = el("div", { className: "sag-rail-plan-slot" });
+    this.railChangesBadge = el("span", {
+      className: "sag-rail-badge",
+      attrs: { hidden: "", "aria-hidden": "true" },
+    });
+    const changesRailBtn = iconBtn("changes", "sag-rail-btn sag-rail-changes-btn", `Changes (${modChanges})`, () => {
+      this.openSurfaceTab(CHANGES_TAB_ID);
+    });
+    changesRailBtn.appendChild(this.railChangesBadge);
     const railPill = el("div", { className: "sag-right-rail-pill sag-no-drag" }, [
       iconBtn("expand-left", "sag-rail-btn", `Expand Right Panel (${modToggle})`, () => {
         this.setCollapsed(false);
@@ -159,9 +170,7 @@ export class RightPanel {
       iconBtn("files", "sag-rail-btn", `Files (${modFiles})`, () => {
         this.openSurfaceTab(FILES_TAB_ID);
       }),
-      iconBtn("changes", "sag-rail-btn", "Changes", () => {
-        this.openSurfaceTab(CHANGES_TAB_ID);
-      }),
+      changesRailBtn,
       iconBtn("terminal", "sag-rail-btn", "Terminal", () => {
         this.openSurfaceTab(TERMINAL_TAB_ID);
       }),
@@ -444,10 +453,31 @@ export class RightPanel {
     this.syncLayout();
   }
 
+  /** Registers the live Changes tab controller replacing the Phase-1 stub. */
+  public setChangesController(ctrl: PanelBodyTab): void {
+    this.changesController = ctrl;
+    this.controllers.set(CHANGES_TAB_ID, ctrl);
+  }
+
+  /** Updates the pending-file badge on the collapsed rail's Changes icon. */
+  public setChangesBadgeCount(count: number): void {
+    if (count > 0) {
+      this.railChangesBadge.textContent = count > 99 ? "99+" : String(count);
+      this.railChangesBadge.hidden = false;
+    } else {
+      this.railChangesBadge.textContent = "";
+      this.railChangesBadge.hidden = true;
+    }
+  }
+
   /** Expands the panel and activates `Files`, `Changes`, or `Terminal`. */
   public openSurfaceTab(tabId: typeof FILES_TAB_ID | typeof CHANGES_TAB_ID | typeof TERMINAL_TAB_ID): void {
     if (tabId === CHANGES_TAB_ID && !this.tabStore.findTab(CHANGES_TAB_ID)) {
-      this.ensureStubController(CHANGES_TAB_ID, "Changes");
+      if (this.changesController) {
+        this.controllers.set(CHANGES_TAB_ID, this.changesController);
+      } else {
+        this.ensureStubController(CHANGES_TAB_ID, "Changes");
+      }
       this.tabStore.openTab({
         id: CHANGES_TAB_ID,
         kind: "changes",

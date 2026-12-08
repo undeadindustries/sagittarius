@@ -4,6 +4,18 @@ import type {
   BgProcListResult,
   BgProcOutputResult,
   BootstrapResult,
+  ChangesAcceptParams,
+  ChangesAcceptResult,
+  ChangesDiffParams,
+  ChangesDiffResult,
+  ChangesListParams,
+  ChangesListResult,
+  ChangesRejectParams,
+  ChangesRejectResult,
+  ChangesRejectTurnParams,
+  ChangesRejectTurnResult,
+  ChangesUndoParams,
+  ChangesUndoResult,
   CompleteResult,
   ContentBlock,
   DaemonDescriptor,
@@ -15,6 +27,8 @@ import type {
   FSCreateResult,
   FSWriteParams,
   FSWriteResult,
+  FSGitDiffParams,
+  FSGitDiffResult,
   FSGitStatusParams,
   FSGitStatusResult,
   FSIndexParams,
@@ -534,6 +548,27 @@ export const rpc = {
   },
   fsGitStatus(params: FSGitStatusParams): Promise<FSGitStatusResult> {
     return invoke<FSGitStatusResult>("FsGitStatus", params);
+  },
+  fsGitDiff(params: FSGitDiffParams): Promise<FSGitDiffResult> {
+    return invoke<FSGitDiffResult>("FsGitDiff", params);
+  },
+  changesList(params: ChangesListParams): Promise<ChangesListResult> {
+    return invoke<ChangesListResult>("ChangesList", params);
+  },
+  changesDiff(params: ChangesDiffParams): Promise<ChangesDiffResult> {
+    return invoke<ChangesDiffResult>("ChangesDiff", params);
+  },
+  changesReject(params: ChangesRejectParams): Promise<ChangesRejectResult> {
+    return invoke<ChangesRejectResult>("ChangesReject", params);
+  },
+  changesRejectTurn(params: ChangesRejectTurnParams): Promise<ChangesRejectTurnResult> {
+    return invoke<ChangesRejectTurnResult>("ChangesRejectTurn", params);
+  },
+  changesAccept(params: ChangesAcceptParams): Promise<ChangesAcceptResult> {
+    return invoke<ChangesAcceptResult>("ChangesAccept", params);
+  },
+  changesUndo(params: ChangesUndoParams): Promise<ChangesUndoResult> {
+    return invoke<ChangesUndoResult>("ChangesUndo", params);
   },
   fsCreate(params: FSCreateParams): Promise<FSCreateResult> {
     return invoke<FSCreateResult>("FsCreate", params);
