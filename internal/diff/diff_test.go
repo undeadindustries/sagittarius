@@ -32,7 +32,7 @@ func TestUnifiedDiffAddToEmpty(t *testing.T) {
 
 func TestUnifiedDiffLargeInputSummarized(t *testing.T) {
 	t.Parallel()
-	big := strings.Repeat("line\n", 2100)
+	big := strings.Repeat("line\n", MaxDiffLines/2+1)
 	got := UnifiedDiff(big, big+"extra\n", "big.txt")
 	if !strings.Contains(got, "diff too large") {
 		t.Fatalf("expected large-input summary, got %d bytes", len(got))
