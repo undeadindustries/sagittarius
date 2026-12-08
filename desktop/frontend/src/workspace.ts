@@ -7,6 +7,7 @@ import { FileEditorTab } from "./editor.ts";
 import { ExplorerActionsController } from "./explorer_actions.ts";
 import { FileTree } from "./file_tree.ts";
 import { WorkspaceFSClient } from "./fs_client.ts";
+import { classifyExternalChange } from "./fs_watch_model.ts";
 import { btn, clearNode, el, formatError } from "./dom.ts";
 import {
   combineQueued,
@@ -283,6 +284,8 @@ export class WorkspaceController {
   private changesTab!: ChangesTab;
   private terminalTab!: TerminalTab;
   private terminalActivityTimer: number | null = null;
+  private watchGitRefreshTimer: number | null = null;
+  private watchBranchRefreshTimer: number | null = null;
   private editorGutterTimer: number | null = null;
   private editorGutterSeq = 0;
   private fsClient!: WorkspaceFSClient;
@@ -459,6 +462,7 @@ export class WorkspaceController {
       const boot = await rpc.bootstrap();
       this.initInfo = boot.init;
       this.terminalTab.setSupported(Boolean(this.initInfo?.capabilities?.terminal ?? true));
+      this.fsClient.setWatchSupported(Boolean(this.initInfo?.capabilities?.fsWatch));
       this.userHome = boot.userHome ?? "";
       this.collapsedProjects = new Set(boot.uiState?.collapsedProjects ?? []);
       this.collapsedHosts = new Set(boot.uiState?.collapsedHosts ?? []);
@@ -1294,7 +1298,7 @@ export class WorkspaceController {
         ev.root === this.getActiveRoot() &&
         (ev.hostId ?? "") === this.getActiveHostId()
       ) {
-        this.handleTerminalWorkspaceActivity();
+        this.handleWorkspaceWatchEvent(ev);
       }
       return;
     }
@@ -1387,8 +1391,10 @@ export class WorkspaceController {
     if (initInfo) {
       this.initInfo = initInfo;
       this.terminalTab.setSupported(Boolean(this.initInfo?.capabilities?.terminal ?? true));
+      this.fsClient.setWatchSupported(Boolean(this.initInfo?.capabilities?.fsWatch));
     }
     this.terminalTab.handleReconnect();
+    this.fsClient.handleReconnect();
     const prevActiveId = this.activeSessionId;
     const prevActiveState = prevActiveId ? this.sessions.get(prevActiveId) : undefined;
     const prevActiveRoot = prevActiveState?.handle.root || this.activeRoot;
@@ -1440,6 +1446,7 @@ export class WorkspaceController {
     if (plan.toast) {
       this.showToast(plan.toast.message, plan.toast.isError);
     }
+    this.syncFSWatch();
   }
 
   private async handleMenuAction(action: string, source: ShortcutSource = "menu"): Promise<void> {
@@ -1901,6 +1908,10 @@ export class WorkspaceController {
         this.scheduleActiveEditorGutterRefresh();
         this.schedulePersistUIState();
       },
+      onVisibilityChange: () => {
+        this.ensureFileTreeLoadedForActiveWorkspace();
+        this.syncFSWatch();
+      },
       onTabsChange: (openFilePaths, activeTabId) => {
         const wsKey = this.currentWorkspaceKey();
         if (wsKey) {
@@ -1914,6 +1925,7 @@ export class WorkspaceController {
           this.schedulePersistUIState();
         }
         this.scheduleActiveEditorGutterRefresh();
+        this.syncFSWatch();
       },
       onTabDisposed: (_id, ctrl) => {
         const wsKey = this.currentWorkspaceKey();
@@ -1924,6 +1936,7 @@ export class WorkspaceController {
           }
         }
         this.syncUnsavedEditorCount();
+        this.syncFSWatch();
       },
       onPlanTabsChange: (openPlanIds, activePlanId) => {
         if (!this.activeSessionId) return;
@@ -2014,6 +2027,7 @@ export class WorkspaceController {
           lastUsed: Date.now(),
         });
         this.schedulePersistUIState();
+        this.syncFSWatch();
       },
       onContextMenu: (ev, targetPath, selectedRoots) => {
         this.explorerActions.openContextMenu(ev, targetPath, selectedRoots);
@@ -3157,6 +3171,14 @@ export class WorkspaceController {
       this.syncedWorkspaceKey = wsKey;
       this.fileTreeLoadedWsKey = "";
       this.dirMtimes.clear();
+      if (this.watchGitRefreshTimer !== null) {
+        window.clearTimeout(this.watchGitRefreshTimer);
+        this.watchGitRefreshTimer = null;
+      }
+      if (this.watchBranchRefreshTimer !== null) {
+        window.clearTimeout(this.watchBranchRefreshTimer);
+        this.watchBranchRefreshTimer = null;
+      }
       this.quickOpen?.invalidateCache();
       if (!root || !fsSupported) {
         this.rightPanel.replaceWorkspaceFileTabs([], undefined, undefined, {
@@ -3166,6 +3188,7 @@ export class WorkspaceController {
         this.fileTree.cancelInlineEdit();
         this.fileTree.model.reset();
         this.fileTree.scheduleRender();
+        this.syncFSWatch();
         return;
       }
       const pinnedRef: FSRef = { root, ...(hostId ? { hostId } : {}) };
@@ -3191,6 +3214,7 @@ export class WorkspaceController {
       this.fileTree.scheduleRender();
       this.ensureFileTreeLoadedForActiveWorkspace();
     }
+    this.syncFSWatch();
   }
 
   private ensureFileTreeLoadedForActiveWorkspace(): void {
@@ -3351,6 +3375,16 @@ export class WorkspaceController {
           this.rightPanel.setTabDirty(id, dirty);
         }
         this.syncUnsavedEditorCount();
+      },
+      onExternalDelete: () => {
+        if (this.currentWorkspaceKey() === wsKey) {
+          this.rightPanel.setTabDeleted(fileTabId(ctrl.relPath), true);
+        }
+      },
+      onExternalRestore: () => {
+        if (this.currentWorkspaceKey() === wsKey) {
+          this.rightPanel.setTabDeleted(fileTabId(ctrl.relPath), false);
+        }
       },
       onConfirmCloseDirty: async (dirtyPath) => {
         const choice = await chooseAction({
@@ -3601,6 +3635,111 @@ export class WorkspaceController {
       }
     } catch (err) {
       this.showToast(`Copy path failed: ${formatError(err)}`, true);
+    }
+  }
+
+  private syncFSWatch(): void {
+    if (!this.fsClient) return;
+    const visible = this.rightPanel.isOpen();
+    if (!visible) {
+      this.fsClient.syncWatch({ visible: false, dirs: [], files: [], watchGit: false });
+      return;
+    }
+    const dirs = ["", ...this.fileTree.model.getExpandedPaths()];
+    const files: string[] = [];
+    for (const [id, ctrl] of this.rightPanel.getControllers()) {
+      if (id.startsWith("file:") && ctrl instanceof FileEditorTab) {
+        files.push(ctrl.relPath);
+      }
+    }
+    this.fsClient.syncWatch({
+      visible: true,
+      dirs,
+      files,
+      watchGit: true,
+    });
+  }
+
+  private scheduleWatchGitRefresh(): void {
+    if (this.watchGitRefreshTimer !== null) {
+      window.clearTimeout(this.watchGitRefreshTimer);
+    }
+    this.watchGitRefreshTimer = window.setTimeout(() => {
+      this.watchGitRefreshTimer = null;
+      if (this.rightPanel.isOpen()) {
+        void this.fileTree.refreshGitDecorations();
+      }
+    }, 250);
+  }
+
+  private scheduleWatchBranchRefresh(): void {
+    if (this.watchBranchRefreshTimer !== null) {
+      window.clearTimeout(this.watchBranchRefreshTimer);
+    }
+    const sid = this.activeSessionId;
+    if (!sid) return;
+    this.watchBranchRefreshTimer = window.setTimeout(() => {
+      this.watchBranchRefreshTimer = null;
+      if (sid !== this.activeSessionId) return;
+      void rpc
+        .sessionSnapshotOpts(sid, 0, true)
+        .then((snap) => {
+          const st = this.sessions.get(sid);
+          if (!st) return;
+          st.handle = snap.session;
+          if (sid === this.activeSessionId) {
+            this.scheduleRender();
+          }
+        })
+        .catch(() => undefined);
+    }, 250);
+  }
+
+  private handleWorkspaceWatchEvent(ev: DaemonEvent): void {
+    const plan = classifyExternalChange({
+      paths: ev.paths,
+      gitChanged: ev.gitChanged,
+      overflow: ev.overflow,
+    });
+    this.quickOpen?.invalidateCache();
+
+    if (plan.notifyAllEditors) {
+      for (const [id, ctrl] of this.rightPanel.getControllers()) {
+        if (id.startsWith("file:") && ctrl instanceof FileEditorTab) {
+          void ctrl.notifyExternalChange();
+        }
+      }
+    } else {
+      for (const rel of plan.notifyEditors) {
+        const ctrl = this.rightPanel.getController(fileTabId(rel));
+        if (ctrl instanceof FileEditorTab) {
+          void ctrl.notifyExternalChange();
+        }
+      }
+    }
+
+    if (plan.refreshBranch) {
+      this.scheduleWatchBranchRefresh();
+    }
+    if (!this.rightPanel.isOpen()) {
+      return;
+    }
+
+    if (plan.refreshAllExpanded) {
+      void this.fileTree.refreshAllExpanded();
+    } else {
+      if (plan.refreshDirsForPaths.length > 0) {
+        void this.fileTree.refreshDirsForPaths(plan.refreshDirsForPaths);
+      }
+      if (plan.refreshGit) {
+        this.scheduleWatchGitRefresh();
+      }
+    }
+    if (plan.refreshWorktreeChanges && this.rightPanel.getActiveTabId() === CHANGES_TAB_ID) {
+      this.changesTab.refresh();
+    }
+    if (plan.refreshGutter) {
+      this.scheduleActiveEditorGutterRefresh();
     }
   }
 

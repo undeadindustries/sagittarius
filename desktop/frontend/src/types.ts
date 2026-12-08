@@ -19,6 +19,7 @@ export interface Capabilities {
   toolHost?: boolean;
   overlays?: boolean;
   fs?: boolean;
+  fsWatch?: boolean;
   changes?: boolean;
   terminal?: boolean;
 }
@@ -546,6 +547,8 @@ export interface DaemonEvent {
   hostState?: string;
   plan?: PlanCard | undefined;
   paths?: string[] | undefined;
+  gitChanged?: boolean | undefined;
+  overflow?: boolean | undefined;
   changesRev?: number | undefined;
   pendingFiles?: number | undefined;
   termId?: string | undefined;
@@ -844,6 +847,24 @@ export interface FSTrashPurgeParams {
 
 export interface FSTrashPurgeResult {
   purged: number;
+}
+
+export interface FSWatchParams {
+  ref: FSRef;
+  dirs?: string[] | undefined;
+  files?: string[] | undefined;
+  watchGit?: boolean | undefined;
+}
+
+export interface FSWatchResult {
+  active: boolean;
+  mode: string;
+  watchedDirs: number;
+  partial?: boolean | undefined;
+}
+
+export interface FSUnwatchParams {
+  ref: FSRef;
 }
 
 export interface FilesDroppedEvent {

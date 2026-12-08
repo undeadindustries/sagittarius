@@ -51,6 +51,9 @@ import type {
   FSTrashPurgeParams,
   FSTrashPurgeResult,
   FSTrashResult,
+  FSUnwatchParams,
+  FSWatchParams,
+  FSWatchResult,
   FilesDroppedEvent,
   FsDownloadParams,
   FsDownloadResult,
@@ -605,6 +608,12 @@ export const rpc = {
   },
   fsTrashPurge(params: FSTrashPurgeParams): Promise<FSTrashPurgeResult> {
     return invoke<FSTrashPurgeResult>("FsTrashPurge", params);
+  },
+  fsWatch(params: FSWatchParams): Promise<FSWatchResult> {
+    return invoke<FSWatchResult>("FsWatch", params);
+  },
+  fsUnwatch(params: FSUnwatchParams): Promise<void> {
+    return invoke<void>("FsUnwatch", params);
   },
   fsPrepareDrop(params: FsPrepareDropParams): Promise<FsPrepareDropResult> {
     return invoke<FsPrepareDropResult>("FsPrepareDrop", params);

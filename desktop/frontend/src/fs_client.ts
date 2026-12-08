@@ -1,3 +1,11 @@
+import {
+  WATCH_DEBOUNCE_MS,
+  WATCH_FALLBACK_LOCAL_POLL_MS,
+  WATCH_FALLBACK_REMOTE_POLL_MS,
+  normalizeWatchTargets,
+  pollIntervalForWatchState,
+  type NormalizedFSWatchTargets,
+} from "./fs_watch_model.ts";
 import { rpc } from "./rpc.ts";
 import type {
   FSCopyResult,
@@ -18,8 +26,8 @@ import type {
   FSWriteResult,
 } from "./types.ts";
 
-export const LOCAL_POLL_INTERVAL_MS = 4000;
-export const REMOTE_POLL_INTERVAL_MS = 10000;
+export const LOCAL_POLL_INTERVAL_MS = WATCH_FALLBACK_LOCAL_POLL_MS;
+export const REMOTE_POLL_INTERVAL_MS = WATCH_FALLBACK_REMOTE_POLL_MS;
 export const MAX_STAT_BATCH_PATHS = 500;
 
 export interface WorkspaceFSWatchCallbacks {
@@ -28,18 +36,40 @@ export interface WorkspaceFSWatchCallbacks {
   onStatBatch(ref: FSRef, res: FSStatBatchResult): void;
 }
 
+export interface SyncWatchInput {
+  visible: boolean;
+  dirs: readonly string[];
+  files: readonly string[];
+  watchGit: boolean;
+}
+
+function refKeyOf(ref: FSRef | null): string {
+  if (!ref) return "";
+  return `${ref.hostId ?? ""}\0${ref.root}`;
+}
+
 /**
- * Stale-safe workspace filesystem client + batched `fs/statBatch` poller.
- * Drops responses belonging to a superseded workspace root so rapid project
- * switches never mix directory entries across workspaces.
+ * Stale-safe workspace filesystem client, focused `fs/watch` subscription
+ * manager, and adaptive `fs/statBatch` fallback poller. Drops responses
+ * belonging to a superseded workspace root so rapid project switches never mix
+ * directory entries or leak daemon watches across workspaces.
  */
 export class WorkspaceFSClient {
   private ref: FSRef | null = null;
   private workspaceEpoch = 0;
   private gitStatusSeq = 0;
   private pollTimer: ReturnType<typeof setInterval> | null = null;
+  private pollIntervalMs = 0;
   private pollInFlight = false;
   private readonly watchCb: WorkspaceFSWatchCallbacks;
+
+  private watchSupported = false;
+  private watchActive = false;
+  private watchPartial = false;
+  private watchRef: FSRef | null = null;
+  private lastSentWatchKey = "";
+  private watchTimer: ReturnType<typeof setTimeout> | null = null;
+  private watchSeq = 0;
 
   constructor(watchCb: WorkspaceFSWatchCallbacks) {
     this.watchCb = watchCb;
@@ -56,6 +86,60 @@ export class WorkspaceFSClient {
     return Boolean(this.ref?.hostId);
   }
 
+  public setWatchSupported(supported: boolean): void {
+    this.watchSupported = supported;
+    if (!supported) {
+      this.clearWatchTimer();
+      this.watchSeq++;
+      this.watchActive = false;
+      this.watchPartial = false;
+      this.watchRef = null;
+      this.lastSentWatchKey = "";
+      this.ensurePollTimer();
+    }
+  }
+
+  /** Resets local watch tracking after daemon reconnect so the next sync re-subscribes. */
+  public handleReconnect(): void {
+    this.clearWatchTimer();
+    this.watchSeq++;
+    this.watchActive = false;
+    this.watchPartial = false;
+    this.watchRef = null;
+    this.lastSentWatchKey = "";
+    this.ensurePollTimer();
+  }
+
+  /**
+   * Declaratively reconciles the daemon `fs/watch` subscription for the active
+   * workspace. Unwatching on panel collapse is immediate; target updates are
+   * debounced by 200ms and skipped when the normalized signature is unchanged.
+   */
+  public syncWatch(input: SyncWatchInput): void {
+    this.clearWatchTimer();
+    if (!this.watchSupported || !this.ref || !input.visible) {
+      this.unwatchNow();
+      return;
+    }
+
+    const norm = normalizeWatchTargets({
+      dirs: input.dirs,
+      files: input.files,
+      watchGit: input.watchGit,
+    });
+    const targetRef: FSRef = { ...this.ref };
+    const nextKey = `${refKeyOf(targetRef)}|${norm.signature}`;
+    if (nextKey === this.lastSentWatchKey && this.watchActive) {
+      return;
+    }
+
+    const reqEpoch = this.workspaceEpoch;
+    this.watchTimer = setTimeout(() => {
+      this.watchTimer = null;
+      void this.sendWatchNow(targetRef, reqEpoch, nextKey, norm);
+    }, WATCH_DEBOUNCE_MS);
+  }
+
   public setWorkspace(root: string, hostId: string): boolean {
     const cleanRoot = root.trim();
     const cleanHost = hostId.trim();
@@ -64,12 +148,13 @@ export class WorkspaceFSClient {
     if (cleanRoot === prevRoot && cleanHost === prevHost) {
       return false;
     }
+    this.unwatchNow();
     this.workspaceEpoch++;
     this.gitStatusSeq++;
     this.ref = cleanRoot
       ? { root: cleanRoot, ...(cleanHost ? { hostId: cleanHost } : {}) }
       : null;
-    this.restartPollTimer();
+    this.ensurePollTimer(true);
     return true;
   }
 
@@ -262,16 +347,108 @@ export class WorkspaceFSClient {
     }
   }
 
-  private restartPollTimer(): void {
+  private clearWatchTimer(): void {
+    if (this.watchTimer !== null) {
+      clearTimeout(this.watchTimer);
+      this.watchTimer = null;
+    }
+  }
+
+  private unwatchNow(): void {
+    this.clearWatchTimer();
+    this.watchSeq++;
+    const prevRef = this.watchRef;
+    this.watchRef = null;
+    this.lastSentWatchKey = "";
+    this.watchActive = false;
+    this.watchPartial = false;
+    this.ensurePollTimer();
+    if (prevRef) {
+      void this.unwatchRef(prevRef);
+    }
+  }
+
+  private async unwatchRef(ref: FSRef): Promise<void> {
+    try {
+      await rpc.fsUnwatch({ ref });
+    } catch {
+      // Best-effort cleanup on collapse, switch, or daemon reconnect.
+    }
+  }
+
+  private async sendWatchNow(
+    targetRef: FSRef,
+    reqEpoch: number,
+    nextKey: string,
+    norm: NormalizedFSWatchTargets,
+  ): Promise<void> {
+    if (!this.watchSupported || reqEpoch !== this.workspaceEpoch || !this.ref) {
+      return;
+    }
+    if (refKeyOf(this.ref) !== refKeyOf(targetRef)) {
+      return;
+    }
+    const seq = ++this.watchSeq;
+    const prevRef = this.watchRef;
+    if (prevRef && refKeyOf(prevRef) !== refKeyOf(targetRef)) {
+      this.watchRef = null;
+      void this.unwatchRef(prevRef);
+    }
+
+    try {
+      const res = await rpc.fsWatch({
+        ref: targetRef,
+        dirs: norm.dirs,
+        files: norm.files,
+        watchGit: norm.watchGit,
+      });
+      if (reqEpoch !== this.workspaceEpoch || seq !== this.watchSeq) {
+        if (res.active && (!this.watchRef || refKeyOf(this.watchRef) !== refKeyOf(targetRef))) {
+          void this.unwatchRef(targetRef);
+        }
+        return;
+      }
+      this.watchActive = Boolean(res.active);
+      this.watchPartial = Boolean(res.partial);
+      this.watchRef = res.active ? targetRef : null;
+      this.lastSentWatchKey = res.active ? nextKey : "";
+      this.ensurePollTimer();
+    } catch {
+      if (reqEpoch !== this.workspaceEpoch || seq !== this.watchSeq) {
+        return;
+      }
+      this.watchActive = false;
+      this.watchPartial = false;
+      this.watchRef = null;
+      this.lastSentWatchKey = "";
+      this.ensurePollTimer();
+    }
+  }
+
+  private ensurePollTimer(forceReset = false): void {
+    if (!this.ref) {
+      if (this.pollTimer !== null) {
+        clearInterval(this.pollTimer);
+        this.pollTimer = null;
+      }
+      this.pollIntervalMs = 0;
+      return;
+    }
+    const nextInterval = pollIntervalForWatchState({
+      isRemote: this.isRemote(),
+      watchActive: this.watchActive,
+      watchPartial: this.watchPartial,
+    });
+    if (!forceReset && this.pollTimer !== null && this.pollIntervalMs === nextInterval) {
+      return;
+    }
     if (this.pollTimer !== null) {
       clearInterval(this.pollTimer);
-      this.pollTimer = null;
     }
-    if (!this.ref) return;
-    const interval = this.isRemote() ? REMOTE_POLL_INTERVAL_MS : LOCAL_POLL_INTERVAL_MS;
+    this.pollIntervalMs = nextInterval;
     this.pollTimer = setInterval(() => {
       void this.pollNow();
-    }, interval);
+    }, nextInterval);
   }
 }
 

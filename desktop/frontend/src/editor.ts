@@ -181,6 +181,8 @@ export interface FileEditorTabOptions {
     ifHash?: string | undefined;
   }): Promise<{ hash: string; mtimeNano: number } | null>;
   onDirtyChange?(dirty: boolean): void;
+  onExternalDelete?(): void;
+  onExternalRestore?(): void;
   onConfirmCloseDirty?(relPath: string): Promise<"save" | "discard" | "cancel">;
   onDownload?(relPath: string): void;
   onReveal?(relPath: string): void;
@@ -437,7 +439,11 @@ export class FileEditorTab implements PanelBodyTab {
         return;
       }
       const st = await this.opts.statFile(this.relPath, Boolean(this.baseHash));
-      if (!st) return;
+      if (!st) {
+        this.opts.onExternalDelete?.();
+        return;
+      }
+      this.opts.onExternalRestore?.();
       if (this.baseMtimeNano > 0 && st.mtimeNano === this.baseMtimeNano) {
         return;
       }
@@ -453,8 +459,16 @@ export class FileEditorTab implements PanelBodyTab {
         return;
       }
       await this.loadFromDisk(true, true);
-    } catch {
-      // File may have been deleted concurrently; statBatch missing handling marks the tab.
+    } catch (err) {
+      const msg = formatError(err).toLowerCase();
+      if (
+        msg.includes("no such file") ||
+        msg.includes("not exist") ||
+        msg.includes("enoent") ||
+        msg.includes("cannot find the file")
+      ) {
+        this.opts.onExternalDelete?.();
+      }
     }
   }
 

@@ -51,6 +51,7 @@ export interface RightPanelPersistedSlice {
 export interface RightPanelCallbacks {
   isMac: boolean;
   onGeometryChange?: ((slice: RightPanelPersistedSlice) => void) | undefined;
+  onVisibilityChange?: ((open: boolean) => void) | undefined;
   onTabsChange?: ((openFilePaths: string[], activeTabId: string) => void) | undefined;
   onTabDisposed?: ((id: string, ctrl: PanelBodyTab | undefined) => void) | undefined;
   onPlanTabsChange?: ((openPlanIds: readonly string[], activePlanId: string | null) => void) | undefined;
@@ -124,6 +125,7 @@ export class RightPanel {
   private readonly recentsListEl: HTMLDivElement;
 
   private collapsed = true;
+  private lastReportedOpen = false;
   private maximized = false;
   private compactWidth = DEFAULT_COMPACT_PANE_PX;
   private editorWidth = 0;
@@ -357,6 +359,7 @@ export class RightPanel {
     this.shell.append(this.railEl, this.backdropEl, this.outerSplitterEl, this.panelEl);
     window.addEventListener("resize", () => this.syncLayout());
 
+    this.lastReportedOpen = !this.collapsed;
     this.renderTabsAndActiveBody();
     this.syncLayout();
   }
@@ -1052,6 +1055,11 @@ export class RightPanel {
     } else if (showTree) {
       this.treeColumnEl.style.width = "100%";
       this.treeColumnEl.style.flex = "1 1 auto";
+    }
+
+    if (panelVisible !== this.lastReportedOpen) {
+      this.lastReportedOpen = panelVisible;
+      this.cb.onVisibilityChange?.(panelVisible);
     }
   }
 
