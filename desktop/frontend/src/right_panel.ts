@@ -413,6 +413,8 @@ export class RightPanel {
     this.collapsed = next;
     if (next) {
       this.maximized = false;
+    } else {
+      this.renderTabsAndActiveBody();
     }
     this.syncLayout();
     this.emitGeometry();
@@ -848,24 +850,26 @@ export class RightPanel {
 
     // Mount active tab's body container if needed and hide inactive containers.
     const activeCtrl = this.controllers.get(activeId);
-    if (activeCtrl && !this.bodyContainers.has(activeId)) {
-      const domId = safeDomId(activeId);
-      const panelBox = el("div", {
-        id: `rpanel-body-${domId}`,
-        className: "sag-rpanel-tabpanel",
-        attrs: {
-          role: "tabpanel",
-          "aria-labelledby": `rpanel-tab-${domId}`,
-        },
-      });
-      this.bodyContainers.set(activeId, panelBox);
-      this.contentHostEl.appendChild(panelBox);
-      activeCtrl.render(panelBox);
+    if (!this.collapsed) {
+      if (activeCtrl && !this.bodyContainers.has(activeId)) {
+        const domId = safeDomId(activeId);
+        const panelBox = el("div", {
+          id: `rpanel-body-${domId}`,
+          className: "sag-rpanel-tabpanel",
+          attrs: {
+            role: "tabpanel",
+            "aria-labelledby": `rpanel-tab-${domId}`,
+          },
+        });
+        this.bodyContainers.set(activeId, panelBox);
+        this.contentHostEl.appendChild(panelBox);
+        activeCtrl.render(panelBox);
+      }
+      for (const [id, box] of this.bodyContainers) {
+        box.hidden = id !== activeId;
+      }
+      activeCtrl?.onActivate?.();
     }
-    for (const [id, box] of this.bodyContainers) {
-      box.hidden = id !== activeId;
-    }
-    activeCtrl?.onActivate?.();
 
     this.backBtn.disabled = !this.tabStore.canGoBack();
     this.forwardBtn.disabled = !this.tabStore.canGoForward();

@@ -175,11 +175,15 @@ export class FileTree {
     this.clearRowDomCache();
     this.scheduleRender();
 
-    await this.loadDirectory("", true);
+    const reqEpoch = this.fsClient.epoch();
+    const rootOk = await this.loadDirectory("", true);
+    if (!rootOk || reqEpoch !== this.fsClient.epoch()) {
+      return;
+    }
     // Load persisted expanded folders concurrently with bounded fan-out (4).
     const queue = [...expandedDirs];
     const workers = Array.from({ length: Math.min(4, queue.length) }, async () => {
-      while (queue.length > 0) {
+      while (queue.length > 0 && reqEpoch === this.fsClient.epoch()) {
         const next = queue.shift();
         if (next !== undefined) {
           await this.loadDirectory(next, true);
@@ -187,7 +191,9 @@ export class FileTree {
       }
     });
     await Promise.all(workers);
-    void this.refreshGitDecorations();
+    if (reqEpoch === this.fsClient.epoch()) {
+      void this.refreshGitDecorations();
+    }
   }
 
   public async refreshAllExpanded(): Promise<void> {
@@ -600,10 +606,12 @@ export class FileTree {
     this.scheduleRender();
   }
 
-  private async loadDirectory(dirRel: string, silentSpinner: boolean): Promise<void> {
+  private async loadDirectory(dirRel: string, silentSpinner: boolean): Promise<boolean> {
+    const reqEpoch = this.fsClient.epoch();
     let timer: ReturnType<typeof setTimeout> | null = null;
     if (!silentSpinner) {
       timer = setTimeout(() => {
+        if (reqEpoch !== this.fsClient.epoch()) return;
         this.model.markDirLoading(dirRel);
         this.scheduleRender();
       }, LOADING_INDICATOR_DELAY_MS);
@@ -611,13 +619,16 @@ export class FileTree {
     try {
       const out = await this.fsClient.list(dirRel);
       if (timer !== null) clearTimeout(timer);
-      if (!out) return;
+      if (!out || reqEpoch !== this.fsClient.epoch()) return false;
       this.model.setDirEntries(dirRel, out.res.entries ?? [], out.res.total, Boolean(out.res.truncated));
       this.scheduleRender();
+      return true;
     } catch (err) {
       if (timer !== null) clearTimeout(timer);
+      if (reqEpoch !== this.fsClient.epoch()) return false;
       this.model.setDirError(dirRel, formatError(err));
       this.scheduleRender();
+      return false;
     }
   }
 

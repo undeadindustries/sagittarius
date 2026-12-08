@@ -3413,7 +3413,6 @@ export class WorkspaceController {
     const cleanPaths = paths.map((p) => p.replace(/^\/+|\/+$/g, "")).filter(Boolean);
     if (cleanPaths.length === 0) return;
     this.quickOpen?.invalidateCache();
-    void this.fileTree.refreshDirsForPaths(cleanPaths);
     for (const rel of cleanPaths) {
       const id = fileTabId(rel);
       const ctrl = this.rightPanel.getController(id);
@@ -3421,6 +3420,10 @@ export class WorkspaceController {
         void ctrl.notifyExternalChange();
       }
     }
+    if (!this.rightPanel.isOpen()) {
+      return;
+    }
+    void this.fileTree.refreshDirsForPaths(cleanPaths);
     void this.fsClient.pollNow(cleanPaths);
   }
 
