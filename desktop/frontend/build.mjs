@@ -14,6 +14,10 @@ copyFileSync(
   resolve(root, "node_modules/bootstrap/dist/css/bootstrap.min.css"),
   resolve(dist, "bootstrap.min.css"),
 );
+copyFileSync(
+  resolve(root, "node_modules/@xterm/xterm/css/xterm.css"),
+  resolve(dist, "xterm.css"),
+);
 
 await esbuild.build({
   entryPoints: { app: resolve(root, "src/main.ts") },

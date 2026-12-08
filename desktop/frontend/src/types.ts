@@ -20,6 +20,7 @@ export interface Capabilities {
   overlays?: boolean;
   fs?: boolean;
   changes?: boolean;
+  terminal?: boolean;
 }
 
 export interface InitializeResult {
@@ -547,6 +548,8 @@ export interface DaemonEvent {
   paths?: string[] | undefined;
   changesRev?: number | undefined;
   pendingFiles?: number | undefined;
+  termId?: string | undefined;
+  termData?: string | undefined;
 }
 
 export interface RemoteHostItem {
@@ -1094,4 +1097,85 @@ export interface FSGitDiffResult {
   isRepo: boolean;
   files?: FSGitDiffFile[];
   truncated?: boolean;
+}
+
+export interface TerminalInfo {
+  id: string;
+  hostId?: string;
+  root: string;
+  cwd?: string;
+  title: string;
+  shell?: string;
+  rows: number;
+  cols: number;
+  pid?: number;
+  running: boolean;
+  exitCode?: number;
+  exitReason?: string;
+  createdAt: string;
+  exitedAt?: string;
+}
+
+export interface TerminalCreateParams {
+  ref: FSRef;
+  cwd?: string;
+  title?: string;
+  rows?: number;
+  cols?: number;
+}
+
+export interface TerminalCreateResult {
+  terminal: TerminalInfo;
+}
+
+export interface TerminalListParams {
+  ref: FSRef;
+}
+
+export interface TerminalListResult {
+  terminals: TerminalInfo[];
+}
+
+export interface TerminalAttachParams {
+  ref: FSRef;
+  termId: string;
+  rows?: number;
+  cols?: number;
+}
+
+export interface TerminalAttachResult {
+  terminal: TerminalInfo;
+  /** Standard base64-encoded raw PTY replay bytes. */
+  replay?: string;
+}
+
+export interface TerminalIDParams {
+  ref: FSRef;
+  termId: string;
+}
+
+export interface TerminalWriteParams {
+  ref: FSRef;
+  termId: string;
+  /** Standard base64-encoded raw input bytes. */
+  data: string;
+}
+
+export interface TerminalResizeParams {
+  ref: FSRef;
+  termId: string;
+  rows: number;
+  cols: number;
+}
+
+export interface TerminalRenameParams {
+  ref: FSRef;
+  termId: string;
+  title: string;
+}
+
+export interface TerminalAckParams {
+  ref: FSRef;
+  termId: string;
+  bytes: number;
 }

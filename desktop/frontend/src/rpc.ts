@@ -73,6 +73,18 @@ import type {
   PlanGetResult,
   PlanRespondParams,
   PlanRespondResult,
+  TerminalAckParams,
+  TerminalAttachParams,
+  TerminalAttachResult,
+  TerminalCreateParams,
+  TerminalCreateResult,
+  TerminalIDParams,
+  TerminalInfo,
+  TerminalListParams,
+  TerminalListResult,
+  TerminalRenameParams,
+  TerminalResizeParams,
+  TerminalWriteParams,
   ProjectListResult,
   ProjectRef,
   PromptsGetResult,
@@ -614,6 +626,34 @@ export const rpc = {
   },
   fsOpenDefault(params: FsLocalOpenParams): Promise<void> {
     return invoke<void>("FsOpenDefault", params);
+  },
+
+  terminalCreate(params: TerminalCreateParams): Promise<TerminalCreateResult> {
+    return invoke<TerminalCreateResult>("TerminalCreate", params);
+  },
+  terminalList(params: TerminalListParams): Promise<TerminalListResult> {
+    return invoke<TerminalListResult>("TerminalList", params);
+  },
+  terminalAttach(params: TerminalAttachParams): Promise<TerminalAttachResult> {
+    return invoke<TerminalAttachResult>("TerminalAttach", params);
+  },
+  terminalDetach(params: TerminalIDParams): Promise<OKResult> {
+    return invoke<OKResult>("TerminalDetach", params);
+  },
+  terminalWrite(params: TerminalWriteParams): Promise<OKResult> {
+    return invoke<OKResult>("TerminalWrite", params);
+  },
+  terminalResize(params: TerminalResizeParams): Promise<OKResult> {
+    return invoke<OKResult>("TerminalResize", params);
+  },
+  terminalRename(params: TerminalRenameParams): Promise<TerminalInfo> {
+    return invoke<TerminalInfo>("TerminalRename", params);
+  },
+  terminalAck(params: TerminalAckParams): Promise<OKResult> {
+    return invoke<OKResult>("TerminalAck", params);
+  },
+  terminalKill(params: TerminalIDParams): Promise<OKResult> {
+    return invoke<OKResult>("TerminalKill", params);
   },
 
   onDaemonEvent(cb: (ev: DaemonEvent) => void): () => void {
