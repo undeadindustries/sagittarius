@@ -157,6 +157,25 @@ func TestLockPathsOrderingAvoidsDeadlock(t *testing.T) {
 	}
 }
 
+func TestTryLockPathsContentionAndRollback(t *testing.T) {
+	t.Parallel()
+	r := NewFileStateRegistry()
+
+	releaseB := r.LockPath("/b")
+	defer releaseB()
+
+	if unlock, ok := r.TryLockPaths([]string{"/a", "/b"}); ok {
+		unlock()
+		t.Fatal("TryLockPaths succeeded while /b was locked")
+	}
+	// /a must have been released when /b failed to lock.
+	unlockA, ok := r.TryLockPaths([]string{"/a"})
+	if !ok {
+		t.Fatal("/a remained locked after failed TryLockPaths rollback")
+	}
+	unlockA()
+}
+
 func TestFileStateConcurrentAccess(t *testing.T) {
 	t.Parallel()
 	r := NewFileStateRegistry()

@@ -1,10 +1,11 @@
 // Package snapshot records the file mutations Sagittarius performs during a
-// session so the user can review them (/diff) and revert them (/undo).
+// session so the user can review them (/diff, Changes tab) and revert them
+// (/undo, reject).
 //
 // Rather than a shadow git repository (the OpenCode/fork approach, which has
 // well-documented data-loss failure modes around silent `git add` failures and
 // multi-gigabyte full-body diffs), Sagittarius captures the before/after
-// content of each write_file directly. This is dependency-free, works in
+// content of each file edit directly. This is dependency-free, works in
 // non-git projects, is session-scoped by construction (only Sagittarius writes
 // are tracked, never unrelated worktree drift), and computes unified diffs in
 // process. Per-file content is capped (config.DefaultSnapshotMaxFileBytes) so a
@@ -44,14 +45,56 @@ type FileSystem interface {
 type osFS struct{}
 
 func (osFS) ReadFile(path string) ([]byte, error) { return os.ReadFile(path) }
+
 func (osFS) WriteFile(path string, data []byte, perm fs.FileMode) error {
-	return os.WriteFile(path, data, perm)
+	// Atomic write: temp file in target directory, fsync, close, rename.
+	// Preserves existing file mode when overwriting an existing file, and
+	// refuses to bypass POSIX read-only permissions via rename.
+	if info, err := os.Stat(path); err == nil && !info.IsDir() {
+		perm = info.Mode().Perm()
+		if perm&0o200 == 0 {
+			return &os.PathError{Op: "open", Path: path, Err: os.ErrPermission}
+		}
+	}
+	dir := filepath.Dir(path)
+	tmp, err := os.CreateTemp(dir, ".sag-snap-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpName)
+		}
+	}()
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Chmod(perm); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
 }
+
 func (osFS) Remove(path string) error                     { return os.Remove(path) }
 func (osFS) Stat(path string) (fs.FileInfo, error)        { return os.Stat(path) }
 func (osFS) MkdirAll(path string, perm fs.FileMode) error { return os.MkdirAll(path, perm) }
 
-// Options configures a Manager.
+// Options configures NewManager.
 type Options struct {
 	// MaxFileBytes caps the size of file content captured per snapshot. Files
 	// larger than this are recorded as metadata only (diff/undo unavailable).
@@ -66,10 +109,29 @@ type Options struct {
 	WorkspaceKey string
 }
 
-// ErrExternalModification reports that a file on disk differs from the bytes
-// recorded by CommitWrite (edited, deleted, or replaced externally after the
-// agent wrote it), so Undo refuses to clobber user changes unless Force is set.
-var ErrExternalModification = errors.New("modified since agent wrote it")
+// Sentinel errors returned by undo and Changes review operations.
+var (
+	// ErrExternalModification reports that a file on disk differs from the bytes
+	// recorded by CommitWrite (edited, deleted, or replaced externally after the
+	// agent wrote it), so Undo/Reject refuses to clobber user changes unless
+	// forced.
+	ErrExternalModification = errors.New("modified since agent wrote it")
+	// ErrStaleHunk reports that a requested hunk ID, content hash, or expected
+	// stack sequence no longer matches the current snapshot state.
+	ErrStaleHunk = errors.New("change state is stale; reload diff")
+	// ErrTurnSuperseded reports that a later turn also modified one or more
+	// files in the requested turn, so whole-turn reject is disallowed.
+	ErrTurnSuperseded = errors.New("a later turn also changed these files; reject per hunk instead")
+	// ErrDisabled reports that snapshots are disabled for this session.
+	ErrDisabled = errors.New("snapshots are disabled")
+	// ErrNotFound reports that no tracked change exists for the requested file or turn.
+	ErrNotFound = errors.New("no tracked changes found")
+	// ErrTooLarge reports that a file or diff exceeds snapshot/diff size limits.
+	ErrTooLarge = errors.New("file too large to snapshot")
+	// ErrBinaryUnsupported reports that hunk-level reject/accept was requested
+	// for a binary file (full-file reject/accept must be used instead).
+	ErrBinaryUnsupported = errors.New("hunk actions are not supported for binary files")
+)
 
 // UndoOptions configures Manager.UndoWithOptions.
 type UndoOptions struct {
@@ -78,20 +140,58 @@ type UndoOptions struct {
 	Force bool
 }
 
-// change records one write_file mutation.
+const (
+	recordKindWrite  = "write"
+	recordKindReject = "reject"
+	recordKindTurn   = "turn"
+	recordKindAccept = "accept"
+
+	maxTurnLabelRunes = 120
+)
+
+// change records one file mutation (write or reject) on the undo stack.
+// It is embedded in indexRecord so v2 JSONL lines remain structurally
+// backwards-compatible with v1 write records.
 type change struct {
-	Rel          string    `json:"path"`
-	Tool         string    `json:"tool"`
-	Before       string    `json:"before"`
-	After        string    `json:"after"`
-	Existed      bool      `json:"existed"`
+	Rel          string    `json:"path,omitempty"`
+	Tool         string    `json:"tool,omitempty"`
+	Before       string    `json:"before,omitempty"`
+	After        string    `json:"after,omitempty"`
+	Existed      bool      `json:"existed,omitempty"`
 	AfterExisted *bool     `json:"afterExisted,omitempty"`
 	Skipped      bool      `json:"skipped,omitempty"`
-	Seq          int       `json:"seq"`
-	Time         time.Time `json:"time"`
+	Seq          int       `json:"seq,omitempty"`
+	Time         time.Time `json:"time,omitempty"`
+
+	// V2 metadata attached to write/reject entries.
+	Kind   string `json:"kind,omitempty"`
+	Turn   int    `json:"turn,omitempty"`
+	CallID string `json:"callId,omitempty"`
 }
 
-// Manager tracks per-session file changes.
+// indexRecord is the wire format of one JSONL line in the session snapshot
+// index. Legacy v1 lines have Kind == "" and decode as writes.
+type indexRecord struct {
+	change
+	Label string `json:"label,omitempty"` // kind=turn: single-line prompt preview
+	Base  string `json:"base,omitempty"`  // kind=accept: accepted baseline bytes
+	Upto  int    `json:"upto,omitempty"`  // kind=accept: highest stack seq covered
+}
+
+type turnMeta struct {
+	Turn  int
+	Label string
+	Time  time.Time
+}
+
+type acceptState struct {
+	base    string
+	existed bool
+	upto    int
+	time    time.Time
+}
+
+// Manager tracks per-session file changes, undo history, and review state.
 type Manager struct {
 	root string
 	// spelledRoot is projectRoot as the caller passed it (cleaned). Paths built
@@ -106,10 +206,17 @@ type Manager struct {
 	pending map[string]captured // absPath -> state captured before the write
 	stack   []change            // LIFO undo stack for this session
 
-	firstBefore  map[string]string // rel -> content before the first write
-	firstExisted map[string]bool   // rel -> existed before the first write
-	lastAfter    map[string]string // rel -> content after the latest write
+	firstBefore  map[string]string      // rel -> content before the first write
+	firstExisted map[string]bool        // rel -> existed before the first write
+	lastAfter    map[string]string      // rel -> content after the latest write
+	lastExisted  map[string]bool        // rel -> existed after the latest write
+	turns        map[int]turnMeta       // turn ordinal -> label & timestamp
+	turnWritten  map[int]bool           // turns already persisted to indexPath
+	accepts      map[string]acceptState // rel -> accepted review baseline
+	currentTurn  int
 	seq          int
+	rev          int
+	onChange     func()
 }
 
 type captured struct {
@@ -137,9 +244,9 @@ func NewManager(projectRoot, sessionID string, opts Options) (*Manager, error) {
 	if err := os.MkdirAll(snapDir, 0o700); err != nil {
 		return nil, fmt.Errorf("snapshot: create dir %q: %w", snapDir, err)
 	}
-	max := opts.MaxFileBytes
-	if max <= 0 {
-		max = config.DefaultSnapshotMaxFileBytes
+	maxBytes := opts.MaxFileBytes
+	if maxBytes <= 0 {
+		maxBytes = config.DefaultSnapshotMaxFileBytes
 	}
 	fsys := opts.FileSystem
 	if fsys == nil {
@@ -149,17 +256,19 @@ func NewManager(projectRoot, sessionID string, opts Options) (*Manager, error) {
 		root:         root,
 		spelledRoot:  filepath.Clean(strings.TrimSpace(projectRoot)),
 		indexPath:    filepath.Join(snapDir, sanitizeSessionID(sessionID)+".jsonl"),
-		maxFileBytes: max,
+		maxFileBytes: maxBytes,
 		fs:           fsys,
 		pending:      make(map[string]captured),
 		firstBefore:  make(map[string]string),
 		firstExisted: make(map[string]bool),
 		lastAfter:    make(map[string]string),
+		lastExisted:  make(map[string]bool),
+		turns:        make(map[int]turnMeta),
+		turnWritten:  make(map[int]bool),
+		accepts:      make(map[string]acceptState),
 	}
-	// Replay any existing index for this session id so /diff and /undo work
-	// across separate processes (e.g. a headless write followed by a separate
-	// `--slash /diff` or `--slash /undo` invocation, or a resumed session) when
-	// the same session id is reused via SAGITTARIUS_SESSION_ID.
+	// Replay any existing index for this session id so /diff, /undo, and
+	// Changes work across separate processes and resumed sessions.
 	m.loadIndex()
 	return m, nil
 }
@@ -178,24 +287,123 @@ func (m *Manager) loadIndex() {
 		if line == "" {
 			continue
 		}
-		var c change
-		if err := json.Unmarshal([]byte(line), &c); err != nil {
+		var rec indexRecord
+		if err := json.Unmarshal([]byte(line), &rec); err != nil {
 			continue
 		}
-		if _, seen := m.firstBefore[c.Rel]; !seen {
-			m.firstBefore[c.Rel] = c.Before
-			m.firstExisted[c.Rel] = c.Existed
-		}
-		m.lastAfter[c.Rel] = c.After
-		m.stack = append(m.stack, c)
-		if c.Seq > m.seq {
-			m.seq = c.Seq
+		switch rec.Kind {
+		case recordKindTurn:
+			if rec.Turn > 0 {
+				m.turns[rec.Turn] = turnMeta{Turn: rec.Turn, Label: rec.Label, Time: rec.Time}
+				m.turnWritten[rec.Turn] = true
+				if rec.Turn > m.currentTurn {
+					m.currentTurn = rec.Turn
+				}
+			}
+		case recordKindAccept:
+			if rec.Rel != "" {
+				m.accepts[rec.Rel] = acceptState{
+					base:    rec.Base,
+					existed: rec.Existed,
+					upto:    rec.Upto,
+					time:    rec.Time,
+				}
+			}
+		case "", recordKindWrite, recordKindReject:
+			c := rec.change
+			if c.Rel == "" {
+				continue
+			}
+			if c.Kind == "" {
+				c.Kind = recordKindWrite
+			}
+			if _, seen := m.firstBefore[c.Rel]; !seen {
+				m.firstBefore[c.Rel] = c.Before
+				m.firstExisted[c.Rel] = c.Existed
+			}
+			m.lastAfter[c.Rel] = c.After
+			m.lastExisted[c.Rel] = changeAfterExisted(c)
+			m.stack = append(m.stack, c)
+			if c.Seq > m.seq {
+				m.seq = c.Seq
+			}
+			if c.Turn > m.currentTurn {
+				m.currentTurn = c.Turn
+			}
 		}
 	}
+	if len(m.stack) > 0 || len(m.accepts) > 0 {
+		m.rev = 1
+	}
+}
+
+func changeAfterExisted(c change) bool {
+	if c.AfterExisted != nil {
+		return *c.AfterExisted
+	}
+	return true
 }
 
 // Enabled reports whether snapshotting is active. A nil Manager is disabled.
 func (m *Manager) Enabled() bool { return m != nil }
+
+// Root returns the canonical workspace root tracked by this Manager.
+func (m *Manager) Root() string {
+	if m == nil {
+		return ""
+	}
+	return m.root
+}
+
+// OnChange registers a callback invoked (outside m.mu) whenever tracked file
+// changes or review state change (commit, undo, reject, or accept). Passing nil
+// clears the callback.
+func (m *Manager) OnChange(fn func()) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	m.onChange = fn
+	m.mu.Unlock()
+}
+
+func (m *Manager) notifyChange(fn func()) {
+	if fn != nil {
+		fn()
+	}
+}
+
+// BeginTurn records the start of a user turn so subsequent agent edits can be
+// grouped and reviewed by turn. Turn metadata is persisted lazily on the first
+// write in that turn so read-only chats do not create snapshot index files.
+func (m *Manager) BeginTurn(n int, label string) {
+	if m == nil {
+		return
+	}
+	clean := normalizeTurnLabel(label)
+	now := time.Now().UTC()
+
+	m.mu.Lock()
+	if n <= m.currentTurn {
+		n = m.currentTurn + 1
+	}
+	m.currentTurn = n
+	m.turns[n] = turnMeta{Turn: n, Label: clean, Time: now}
+	m.mu.Unlock()
+}
+
+func normalizeTurnLabel(s string) string {
+	fields := strings.Fields(strings.TrimSpace(s))
+	if len(fields) == 0 {
+		return ""
+	}
+	joined := strings.Join(fields, " ")
+	runes := []rune(joined)
+	if len(runes) <= maxTurnLabelRunes {
+		return joined
+	}
+	return string(runes[:maxTurnLabelRunes-1]) + "…"
+}
 
 // Preexisting reports whether the session's snapshot index already existed on
 // disk before this Manager was constructed (for example when SAGITTARIUS_SESSION_ID
@@ -227,7 +435,16 @@ func (m *Manager) Discard() error {
 	m.firstBefore = make(map[string]string)
 	m.firstExisted = make(map[string]bool)
 	m.lastAfter = make(map[string]string)
+	m.lastExisted = make(map[string]bool)
+	m.turns = make(map[int]turnMeta)
+	m.turnWritten = make(map[int]bool)
+	m.accepts = make(map[string]acceptState)
+	m.currentTurn = 0
+	m.rev++
+	cb := m.onChange
 	m.mu.Unlock()
+
+	m.notifyChange(cb)
 
 	if indexPath == "" {
 		return nil
@@ -259,7 +476,7 @@ func RemoveIndex(projectKey, sessionID string) error {
 }
 
 // CaptureWrite records the current state of absPath immediately before a
-// write_file execution. Paired with CommitWrite after the write succeeds.
+// file-mutating tool executes. Paired with CommitWrite after the write succeeds.
 func (m *Manager) CaptureWrite(absPath string) {
 	if m == nil {
 		return
@@ -278,9 +495,10 @@ func (m *Manager) CaptureWrite(absPath string) {
 	}
 }
 
-// CommitWrite finalizes a change after a successful write_file. It reads the new
-// bytes, pushes an undo entry, and appends to the on-disk session index.
-func (m *Manager) CommitWrite(absPath, toolName string) {
+// CommitWrite finalizes a change after a successful file-mutating tool call. It
+// reads the new bytes, pushes an undo entry tagged with the active turn and
+// tool call ID, appends to the on-disk session index, and notifies listeners.
+func (m *Manager) CommitWrite(absPath, toolName, callID string) {
 	if m == nil {
 		return
 	}
@@ -295,8 +513,11 @@ func (m *Manager) CommitWrite(absPath, toolName string) {
 	delete(m.pending, absPath)
 	m.seq++
 	c := change{
+		Kind:         recordKindWrite,
 		Rel:          rel,
 		Tool:         toolName,
+		CallID:       callID,
+		Turn:         m.currentTurn,
 		Before:       before.content,
 		After:        after,
 		Existed:      before.existed,
@@ -307,14 +528,28 @@ func (m *Manager) CommitWrite(absPath, toolName string) {
 	}
 	m.stack = append(m.stack, c)
 	m.lastAfter[rel] = after
+	m.lastExisted[rel] = afterExisted
+	m.rev++
+	// Persist turn metadata lazily on the first write in this turn.
+	if m.currentTurn > 0 && !m.turnWritten[m.currentTurn] {
+		if tm, ok := m.turns[m.currentTurn]; ok {
+			m.appendRecordLocked(indexRecord{
+				change: change{Kind: recordKindTurn, Turn: tm.Turn, Time: tm.Time},
+				Label:  tm.Label,
+			})
+			m.turnWritten[m.currentTurn] = true
+		}
+	}
 	// The append stays inside the critical section. Coding subagents commit
 	// writes in parallel, and a change record carries whole file bodies, so two
 	// concurrent O_APPEND encodes can interleave into one corrupt JSONL line.
 	// Holding the lock also closes the window where an append lands between
-	// Undo's truncate and its rewrite, resurrecting a change that was just
-	// reverted.
-	m.appendIndexLocked(c)
+	// Undo's rewrite, resurrecting a change that was just reverted.
+	m.appendRecordLocked(indexRecord{change: c})
+	cb := m.onChange
 	m.mu.Unlock()
+
+	m.notifyChange(cb)
 }
 
 // Diff renders the net unified diff for files changed this session. A non-empty
@@ -404,7 +639,7 @@ func (m *Manager) ChangedFiles() []string {
 	defer m.mu.Unlock()
 	var rels []string
 	for rel, before := range m.firstBefore {
-		if m.lastAfter[rel] != before {
+		if m.lastAfter[rel] != before || m.lastExisted[rel] != m.firstExisted[rel] {
 			rels = append(rels, rel)
 		}
 	}
@@ -425,7 +660,7 @@ func (m *Manager) Undo(n int) ([]string, error) {
 // reverted and are reported as an error while still restoring the rest.
 func (m *Manager) UndoWithOptions(n int, opts UndoOptions) ([]string, error) {
 	if m == nil {
-		return nil, fmt.Errorf("snapshots are disabled")
+		return nil, ErrDisabled
 	}
 	if n <= 0 {
 		n = 1
@@ -439,10 +674,13 @@ func (m *Manager) UndoWithOptions(n int, opts UndoOptions) ([]string, error) {
 	batch := m.popUndoBatchLocked(n)
 	m.mu.Unlock()
 
-	// Phase 2: restore files off-lock so concurrent CaptureWrite/CommitWrite are
-	// not blocked behind filesystem I/O. A restore failure stops the LIFO walk:
-	// the failed entry and every older entry still in the batch must go back on
-	// the stack untouched so a later /undo can retry them in order.
+	return m.finishUndoBatch(batch, opts.Force)
+}
+
+// finishUndoBatch restores a popped LIFO batch off-lock, re-attaches any
+// un-restored tail on failure, updates tracking and accept invalidations, and
+// persists the rewritten index.
+func (m *Manager) finishUndoBatch(batch []change, force bool) ([]string, error) {
 	var restored []string
 	var failures []string
 	var pushBack []change
@@ -451,7 +689,7 @@ func (m *Manager) UndoWithOptions(n int, opts UndoOptions) ([]string, error) {
 			failures = append(failures, c.Rel+" (too large to snapshot)")
 			continue
 		}
-		if err := m.restore(c, opts.Force); err != nil {
+		if err := m.restore(c, force); err != nil {
 			failures = append(failures, fmt.Sprintf("%s (%v)", c.Rel, err))
 			pushBack = batch[i:]
 			break
@@ -460,21 +698,29 @@ func (m *Manager) UndoWithOptions(n int, opts UndoOptions) ([]string, error) {
 	}
 	processed := batch[:len(batch)-len(pushBack)]
 
-	// Phase 3: re-lock to re-attach un-restored entries, refresh per-file diff
-	// tracking for everything we removed, and persist the trimmed stack.
 	m.mu.Lock()
 	for i := len(pushBack) - 1; i >= 0; i-- {
 		m.stack = append(m.stack, pushBack[i])
 	}
 	for _, c := range processed {
-		m.recomputeTracking(c.Rel)
+		// If Undo popped a write covered by an Accept, drop that file's accept
+		// baseline so it reverts to firstBefore and becomes pending again.
+		if acc, ok := m.accepts[c.Rel]; ok && c.Seq <= acc.upto {
+			delete(m.accepts, c.Rel)
+		}
+		m.recomputeTrackingLocked(c.Rel)
 	}
+	var cb func()
 	if len(restored) > 0 {
+		m.rev++
 		// Persist the trimmed stack so a later process (same session id) replays
 		// the post-undo state rather than re-applying reverted changes.
 		m.rewriteIndexLocked()
+		cb = m.onChange
 	}
 	m.mu.Unlock()
+
+	m.notifyChange(cb)
 
 	if len(failures) > 0 {
 		return restored, fmt.Errorf("could not revert: %s", strings.Join(failures, "; "))
@@ -497,19 +743,76 @@ func (m *Manager) popUndoBatchLocked(n int) []change {
 	return batch
 }
 
-// rewriteIndexLocked rewrites the on-disk index from the current undo stack so
-// it reflects post-undo state. Best-effort: a write failure leaves the in-memory
-// state authoritative for this process. Caller holds m.mu.
+// rewriteIndexLocked atomically rewrites the on-disk index from the current
+// turns, undo stack, and surviving accept records so it reflects post-undo
+// state cleanly. Best-effort: a write failure leaves in-memory state
+// authoritative for this process. Caller holds m.mu.
 func (m *Manager) rewriteIndexLocked() {
-	f, err := os.OpenFile(m.indexPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	dir := filepath.Dir(m.indexPath)
+	tmp, err := os.CreateTemp(dir, ".sag-snap-idx-*.tmp")
 	if err != nil {
 		return
 	}
-	defer func() { _ = f.Close() }()
-	enc := json.NewEncoder(f)
-	for _, c := range m.stack {
-		_ = enc.Encode(c)
+	tmpName := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpName)
+		}
+	}()
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		return
 	}
+	enc := json.NewEncoder(tmp)
+
+	turnIDs := make([]int, 0, len(m.turns))
+	for t := range m.turns {
+		turnIDs = append(turnIDs, t)
+	}
+	sort.Ints(turnIDs)
+	for _, t := range turnIDs {
+		tm := m.turns[t]
+		if err := enc.Encode(indexRecord{
+			change: change{Kind: recordKindTurn, Turn: tm.Turn, Time: tm.Time},
+			Label:  tm.Label,
+		}); err != nil {
+			_ = tmp.Close()
+			return
+		}
+	}
+
+	for _, c := range m.stack {
+		if err := enc.Encode(indexRecord{change: c}); err != nil {
+			_ = tmp.Close()
+			return
+		}
+	}
+
+	acceptRels := make([]string, 0, len(m.accepts))
+	for rel := range m.accepts {
+		acceptRels = append(acceptRels, rel)
+	}
+	sort.Strings(acceptRels)
+	for _, rel := range acceptRels {
+		acc := m.accepts[rel]
+		if err := enc.Encode(indexRecord{
+			change: change{Kind: recordKindAccept, Rel: rel, Existed: acc.existed, Time: acc.time},
+			Base:   acc.base,
+			Upto:   acc.upto,
+		}); err != nil {
+			_ = tmp.Close()
+			return
+		}
+	}
+
+	if err := tmp.Close(); err != nil {
+		return
+	}
+	if err := os.Rename(tmpName, m.indexPath); err != nil {
+		return
+	}
+	cleanup = false
 }
 
 // restore writes a change's prior content back to disk, or removes the file
@@ -536,7 +839,7 @@ func (m *Manager) restore(c change, force bool) error {
 }
 
 func (m *Manager) verifyUnmodifiedSinceWrite(abs string, c change) error {
-	expectExisted := c.AfterExisted == nil || *c.AfterExisted
+	expectExisted := changeAfterExisted(c)
 	info, err := m.fs.Stat(abs)
 	if !expectExisted {
 		if err == nil {
@@ -574,19 +877,22 @@ func (m *Manager) verifyUnmodifiedSinceWrite(abs string, c change) error {
 	return nil
 }
 
-// recomputeTracking refreshes the per-file diff state after an undo: it points
-// lastAfter at the now-topmost change for rel, or clears tracking when no
-// change for rel remains on the stack. Caller holds m.mu.
-func (m *Manager) recomputeTracking(rel string) {
+// recomputeTrackingLocked refreshes the per-file diff state after an undo: it
+// points lastAfter/lastExisted at the now-topmost change for rel, or clears
+// tracking when no change for rel remains on the stack. Caller holds m.mu.
+func (m *Manager) recomputeTrackingLocked(rel string) {
 	for i := len(m.stack) - 1; i >= 0; i-- {
 		if m.stack[i].Rel == rel {
 			m.lastAfter[rel] = m.stack[i].After
+			m.lastExisted[rel] = changeAfterExisted(m.stack[i])
 			return
 		}
 	}
 	delete(m.firstBefore, rel)
 	delete(m.firstExisted, rel)
 	delete(m.lastAfter, rel)
+	delete(m.lastExisted, rel)
+	delete(m.accepts, rel)
 }
 
 // readCapped reads absPath, reporting whether it existed and whether it was
@@ -630,25 +936,21 @@ func relUnder(root, absPath string) (string, bool) {
 	return filepath.ToSlash(rel), true
 }
 
-// appendIndexLocked appends one change record to the session JSONL index. A
-// write failure is non-fatal (the in-memory stack still powers /diff and /undo)
-// but is surfaced on stderr-style logging by the caller chain; here we silently
-// best-effort to avoid coupling to a logger. Caller holds m.mu.
-func (m *Manager) appendIndexLocked(c change) {
+// appendRecordLocked appends one JSONL record to the session index. A write
+// failure is non-fatal (in-memory state remains authoritative for this process).
+// Caller holds m.mu.
+func (m *Manager) appendRecordLocked(rec indexRecord) {
 	f, err := os.OpenFile(m.indexPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 	if err != nil {
 		return
 	}
 	defer func() { _ = f.Close() }()
 	enc := json.NewEncoder(f)
-	_ = enc.Encode(c)
+	_ = enc.Encode(rec)
 }
 
-// canonicalRoot resolves projectRoot to an absolute, symlink-evaluated path,
-// matching tools.NewWorkspace. The scheduler captures write targets via
-// Workspace.ResolvePath (which returns EvalSymlinks'd paths), so the snapshot
-// root must be canonicalized the same way or relPath rejects every capture when
-// the working directory is reached through a symlink.
+// canonicalRootWithFS resolves projectRoot to an absolute, symlink-evaluated
+// path, matching tools.NewWorkspace.
 func canonicalRootWithFS(projectRoot string, fsys FileSystem) (string, error) {
 	if fsys != nil {
 		if resolver, ok := fsys.(interface{ EvalSymlinks(string) (string, error) }); ok {

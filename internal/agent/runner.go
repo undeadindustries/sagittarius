@@ -1263,8 +1263,12 @@ func (r *Runner) RunTurnParts(ctx context.Context, promptIn ui.Prompt) (<-chan u
 		Role:  provider.RoleUser,
 		Parts: parts,
 	})
+	turnNum := countUserTurns(r.history)
 	r.hookTurnIndex++
 	r.historyMu.Unlock()
+	if !r.isSubagent() && r.snap != nil {
+		r.snap.BeginTurn(turnNum, userInput)
+	}
 	if r.sessionRecorder != nil {
 		if len(images) == 0 {
 			r.sessionRecorder.RecordUserMessage(userInput)
@@ -2736,6 +2740,12 @@ func (r *Runner) SnapshotUndo(n int, force bool) ([]string, error) {
 // SnapshotEnabled reports whether file snapshots are active for this session.
 func (r *Runner) SnapshotEnabled() bool {
 	return r.snap != nil
+}
+
+// Snapshots returns the session's snapshot Manager, or nil when snapshots are
+// disabled. Used by the daemon's changes/* handlers and change notifications.
+func (r *Runner) Snapshots() *snapshot.Manager {
+	return r.snap
 }
 
 // HasPendingChanges reports whether any file has a net change this session

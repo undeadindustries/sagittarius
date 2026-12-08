@@ -45,7 +45,7 @@ func TestSnapshotReplayFromIndex(t *testing.T) {
 	abs := filepath.Join(root, "hello.txt")
 	mgr1.CaptureWrite(abs)
 	writeFile(t, abs, "first\n")
-	mgr1.CommitWrite(abs, "write_file")
+	mgr1.CommitWrite(abs, "write_file", "")
 
 	// Second "process": a fresh Manager with the same session id replays the
 	// index and sees the change.
@@ -89,7 +89,7 @@ func TestSnapshotTracksNewFile(t *testing.T) {
 
 	mgr.CaptureWrite(abs) // file does not exist yet
 	writeFile(t, abs, "hello\nworld\n")
-	mgr.CommitWrite(abs, "write_file")
+	mgr.CommitWrite(abs, "write_file", "")
 
 	got := mgr.ChangedFiles()
 	if len(got) != 1 || got[0] != "new.txt" {
@@ -112,7 +112,7 @@ func TestSnapshotDiffEditExistingFile(t *testing.T) {
 
 	mgr.CaptureWrite(abs)
 	writeFile(t, abs, "one\nTWO\nthree\n")
-	mgr.CommitWrite(abs, "write_file")
+	mgr.CommitWrite(abs, "write_file", "")
 
 	diff, err := mgr.Diff("")
 	if err != nil {
@@ -133,7 +133,7 @@ func TestSnapshotUndoRestoresBytes(t *testing.T) {
 
 	mgr.CaptureWrite(abs)
 	writeFile(t, abs, "changed\n")
-	mgr.CommitWrite(abs, "write_file")
+	mgr.CommitWrite(abs, "write_file", "")
 
 	restored, err := mgr.Undo(1)
 	if err != nil {
@@ -159,7 +159,7 @@ func TestSnapshotUndoNewFileRemovesIt(t *testing.T) {
 
 	mgr.CaptureWrite(abs)
 	writeFile(t, abs, "data\n")
-	mgr.CommitWrite(abs, "write_file")
+	mgr.CommitWrite(abs, "write_file", "")
 
 	if _, err := mgr.Undo(1); err != nil {
 		t.Fatalf("Undo: %v", err)
@@ -183,7 +183,7 @@ func TestSnapshotOversizedFileSkipped(t *testing.T) {
 
 	mgr.CaptureWrite(abs)
 	writeFile(t, abs, big)
-	mgr.CommitWrite(abs, "write_file")
+	mgr.CommitWrite(abs, "write_file", "")
 
 	diff, err := mgr.Diff("")
 	if err != nil {
@@ -204,10 +204,10 @@ func TestSnapshotDiffPathFilter(t *testing.T) {
 	b := filepath.Join(root, "docs", "b.txt")
 	mgr.CaptureWrite(a)
 	writeFile(t, a, "a\n")
-	mgr.CommitWrite(a, "write_file")
+	mgr.CommitWrite(a, "write_file", "")
 	mgr.CaptureWrite(b)
 	writeFile(t, b, "b\n")
-	mgr.CommitWrite(b, "write_file")
+	mgr.CommitWrite(b, "write_file", "")
 
 	diff, err := mgr.Diff("docs")
 	if err != nil {
@@ -250,7 +250,7 @@ func TestSnapshotRootCanonicalized(t *testing.T) {
 	abs := filepath.Join(realDir, "f.txt")
 	mgr.CaptureWrite(abs)
 	writeFile(t, abs, "hi\n")
-	mgr.CommitWrite(abs, "write_file")
+	mgr.CommitWrite(abs, "write_file", "")
 
 	got := mgr.ChangedFiles()
 	if len(got) != 1 || got[0] != "f.txt" {
@@ -271,7 +271,7 @@ func TestSnapshotUndoFailurePreservesStack(t *testing.T) {
 
 	mgr.CaptureWrite(abs)
 	writeFile(t, abs, "changed\n")
-	mgr.CommitWrite(abs, "write_file")
+	mgr.CommitWrite(abs, "write_file", "")
 
 	// Make the file unwritable so restore (os.WriteFile) fails.
 	if err := os.Chmod(abs, 0o400); err != nil {
@@ -374,7 +374,7 @@ func TestManagerRoutesWorkspaceOpsThroughFileSystem(t *testing.T) {
 	target := filepath.Join(root, "created.txt")
 	mgr.CaptureWrite(target)
 	writeFile(t, target, "created\n")
-	mgr.CommitWrite(target, "write_file")
+	mgr.CommitWrite(target, "write_file", "")
 
 	if _, err := mgr.Undo(1); err != nil {
 		t.Fatalf("Undo: %v", err)
@@ -393,7 +393,7 @@ func TestDiscardAndRemoveIndex(t *testing.T) {
 	abs := filepath.Join(root, "tmp.txt")
 	mgr.CaptureWrite(abs)
 	writeFile(t, abs, "hello\n")
-	mgr.CommitWrite(abs, "write_file")
+	mgr.CommitWrite(abs, "write_file", "")
 
 	indexPath := mgr.IndexPath()
 	if _, err := os.Stat(indexPath); err != nil {
@@ -421,7 +421,7 @@ func TestDiscardAndRemoveIndex(t *testing.T) {
 	}
 	mgr2.CaptureWrite(abs)
 	writeFile(t, abs, "hello2\n")
-	mgr2.CommitWrite(abs, "write_file")
+	mgr2.CommitWrite(abs, "write_file", "")
 	if _, err := os.Stat(mgr2.IndexPath()); err != nil {
 		t.Fatalf("expected index2 at %s: %v", mgr2.IndexPath(), err)
 	}
@@ -455,7 +455,7 @@ func TestManagerPreexisting(t *testing.T) {
 	}
 	m1.CaptureWrite(abs)
 	writeFile(t, abs, "v2\n")
-	m1.CommitWrite(abs, "write_file")
+	m1.CommitWrite(abs, "write_file", "")
 
 	// Opening a second manager with the same pinned session ID must see Preexisting=true.
 	m2, err := NewManager(root, "pinned-1", Options{})
@@ -475,7 +475,7 @@ func TestUndoExternalModificationGuards(t *testing.T) {
 
 		mgr.CaptureWrite(abs)
 		writeFile(t, abs, "agent-v1\n")
-		mgr.CommitWrite(abs, "write_file")
+		mgr.CommitWrite(abs, "write_file", "")
 
 		// User edits the file in an editor after the agent wrote it.
 		writeFile(t, abs, "user-edit\n")
@@ -521,7 +521,7 @@ func TestUndoExternalModificationGuards(t *testing.T) {
 
 		mgr.CaptureWrite(abs)
 		writeFile(t, abs, "AAAA\n")
-		mgr.CommitWrite(abs, "write_file")
+		mgr.CommitWrite(abs, "write_file", "")
 
 		writeFile(t, abs, "BBBB\n")
 		if _, err := mgr.Undo(1); err == nil {
@@ -536,7 +536,7 @@ func TestUndoExternalModificationGuards(t *testing.T) {
 
 		mgr.CaptureWrite(abs)
 		writeFile(t, abs, "updated\n")
-		mgr.CommitWrite(abs, "write_file")
+		mgr.CommitWrite(abs, "write_file", "")
 
 		if err := os.Remove(abs); err != nil {
 			t.Fatal(err)
@@ -561,7 +561,7 @@ func TestUndoExternalModificationGuards(t *testing.T) {
 		created := filepath.Join(root, "created.txt")
 		mgr.CaptureWrite(created)
 		writeFile(t, created, "new-body\n")
-		mgr.CommitWrite(created, "write_file")
+		mgr.CommitWrite(created, "write_file", "")
 		if err := os.Remove(created); err != nil {
 			t.Fatal(err)
 		}
@@ -573,7 +573,7 @@ func TestUndoExternalModificationGuards(t *testing.T) {
 		writeFile(t, edited, "v0\n")
 		mgr.CaptureWrite(edited)
 		writeFile(t, edited, "v1-agent\n")
-		mgr.CommitWrite(edited, "write_file")
+		mgr.CommitWrite(edited, "write_file", "")
 		writeFile(t, edited, "v0\n") // user already reverted manually
 		if _, err := mgr.Undo(1); err != nil {
 			t.Fatalf("Undo on manually-reverted file: %v", err)

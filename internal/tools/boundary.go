@@ -8,13 +8,13 @@ import (
 	"strings"
 )
 
-// Snapshotter records file mutations so the user can review them (/diff) and
-// revert them (/undo). The scheduler calls CaptureWrite immediately before a
-// write_file execution and CommitWrite immediately after it succeeds. A nil
-// Snapshotter disables snapshotting.
+// Snapshotter records file mutations so the user can review them (/diff,
+// Changes tab) and revert them (/undo, reject). The scheduler calls
+// CaptureWrite immediately before a file-mutating tool executes and CommitWrite
+// immediately after it succeeds. A nil Snapshotter disables snapshotting.
 type Snapshotter interface {
 	CaptureWrite(absPath string)
-	CommitWrite(absPath, toolName string)
+	CommitWrite(absPath, toolName, callID string)
 }
 
 // IsProtectedWritePath reports whether absPath is Sagittarius-managed metadata

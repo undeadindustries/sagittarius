@@ -77,7 +77,7 @@ func TestTemporarySessionCloseDeletesTreeAndSnapshots(t *testing.T) {
 	if err := os.WriteFile(target, []byte("after\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	sess.snapMgr.CommitWrite(target, "write_file")
+	sess.snapMgr.CommitWrite(target, "write_file", "")
 	snapPath := sess.snapMgr.IndexPath()
 
 	if _, err := os.Stat(snapPath); err != nil {
@@ -116,7 +116,7 @@ func TestPermanentSessionCloseKeepsFilesAndSnapshots(t *testing.T) {
 	if err := os.WriteFile(target, []byte("v1\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	sess.snapMgr.CommitWrite(target, "write_file")
+	sess.snapMgr.CommitWrite(target, "write_file", "")
 	snapPath := sess.snapMgr.IndexPath()
 
 	if err := sess.Close(); err != nil {

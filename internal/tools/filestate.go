@@ -167,6 +167,33 @@ func (r *FileStateRegistry) LockPaths(absPaths []string) func() {
 	}
 }
 
+// TryLockPaths attempts to lock every path in absPaths without blocking. If
+// any path is currently locked (for example by an in-flight tool write), every
+// acquired mutex is released and ok is false. Used by Changes reject handlers
+// to return ErrCodeTurnActive when an active turn is mutating the target path.
+func (r *FileStateRegistry) TryLockPaths(absPaths []string) (func(), bool) {
+	if r == nil || len(absPaths) == 0 {
+		return func() {}, true
+	}
+	ordered := dedupeSorted(absPaths)
+	held := make([]*sync.Mutex, 0, len(ordered))
+	for _, p := range ordered {
+		mu := r.lockFor(p)
+		if !mu.TryLock() {
+			for i := len(held) - 1; i >= 0; i-- {
+				held[i].Unlock()
+			}
+			return nil, false
+		}
+		held = append(held, mu)
+	}
+	return func() {
+		for i := len(held) - 1; i >= 0; i-- {
+			held[i].Unlock()
+		}
+	}, true
+}
+
 func (r *FileStateRegistry) lockFor(absPath string) *sync.Mutex {
 	r.metaMu.Lock()
 	defer r.metaMu.Unlock()

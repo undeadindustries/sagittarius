@@ -20,7 +20,7 @@ func TestSessionBaseline(t *testing.T) {
 		if err := os.WriteFile(abs, []byte(content), 0o644); err != nil {
 			t.Fatal(err)
 		}
-		m.CommitWrite(abs, "write_file")
+		m.CommitWrite(abs, "write_file", "")
 	}
 	if err := os.WriteFile(filepath.Join(root, "a.txt"), []byte("original\n"), 0o644); err != nil {
 		t.Fatal(err)

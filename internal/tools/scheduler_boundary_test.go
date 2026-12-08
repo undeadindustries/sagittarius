@@ -17,7 +17,7 @@ type fakeSnapshotter struct {
 }
 
 func (f *fakeSnapshotter) CaptureWrite(absPath string) { f.captured = append(f.captured, absPath) }
-func (f *fakeSnapshotter) CommitWrite(absPath, tool string) {
+func (f *fakeSnapshotter) CommitWrite(absPath, tool, _ string) {
 	f.committed = append(f.committed, absPath)
 }
 

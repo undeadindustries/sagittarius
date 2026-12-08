@@ -750,7 +750,7 @@ func (s *Scheduler) executeOne(
 	}
 
 	if snapAbs != "" {
-		s.snapshotter.CommitWrite(snapAbs, canonicalToolName(name))
+		s.snapshotter.CommitWrite(snapAbs, canonicalToolName(name), id)
 	}
 	s.recordFileAccess(name, args, mutAbs, staleBy, result)
 

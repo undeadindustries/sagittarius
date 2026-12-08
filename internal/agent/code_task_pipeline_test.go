@@ -264,10 +264,18 @@ func TestCodingSubagentPipeline(t *testing.T) {
 		}
 	}
 
-	// Parallel commits must leave one decodable JSONL record per write.
+	// Parallel commits must leave one decodable JSONL write record per write
+	// (alongside any turn metadata records).
 	records := readSnapshotIndex(t, root, sessionID)
-	if len(records) != 2 {
-		t.Fatalf("want 2 snapshot records, got %d", len(records))
+	writeCount := 0
+	for _, r := range records {
+		kind, _ := r["kind"].(string)
+		if kind == "" || kind == "write" {
+			writeCount++
+		}
+	}
+	if writeCount != 2 {
+		t.Fatalf("want 2 write snapshot records, got %d (total records=%d)", writeCount, len(records))
 	}
 
 	restored, err := snapMgr.Undo(2)
