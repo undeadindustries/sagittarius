@@ -36,6 +36,8 @@ export type ShortcutAction =
   | "toggle-right-panel"
   | "focus-files"
   | "focus-changes"
+  | "focus-terminal"
+  | "new-terminal"
   | "quick-open"
   | "file-save"
   | "edit-undo"
@@ -138,12 +140,14 @@ export function shortcutAction(
   }
   const ctrlOnly = ev.ctrlKey && !ev.metaKey && !ev.altKey;
   if (ctrlOnly && !ev.shiftKey) {
+    if (!ev.altGraph && ev.code === "Backquote") return "focus-terminal";
     if (ev.code === "KeyT") return "toggle-thinking";
     if (ev.code === "Slash") return "next-model";
     if (ev.code === "KeyB" && !(isMac && inTextField)) return "open-bgproc";
     if (isMac && ev.code === "Minus") return "panel-back";
   }
   if (ctrlOnly && ev.shiftKey) {
+    if (!ev.altGraph && ev.code === "Backquote") return "new-terminal";
     if (ev.code === "KeyM") return "cycle-mode";
     if (ev.code === "KeyD") return "request-debug";
     if (ev.code === "Slash") return "prev-model";

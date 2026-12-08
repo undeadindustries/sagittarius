@@ -303,6 +303,22 @@ export class DialogController {
         desc: "Inspect logs or kill background shell processes",
         run: () => this.open("bgproc"),
       },
+      {
+        label: "Toggle Terminal",
+        desc: "Focus or open the integrated workspace terminal (Ctrl+`)",
+        run: () => {
+          this.close();
+          ws.focusOrToggleTerminal();
+        },
+      },
+      {
+        label: "New Terminal",
+        desc: "Spawn a new interactive shell in the active workspace (Ctrl+Shift+`)",
+        run: () => {
+          this.close();
+          ws.openNewTerminal();
+        },
+      },
     ];
 
     const renderRows = (): void => {

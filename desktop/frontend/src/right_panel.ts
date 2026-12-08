@@ -99,6 +99,7 @@ export class RightPanel {
   private readonly controllers = new Map<string, PanelBodyTab>();
   private readonly bodyContainers = new Map<string, HTMLDivElement>();
   private changesController: PanelBodyTab | null = null;
+  private terminalController: PanelBodyTab | null = null;
   private lastActivatedTabId: string | null = null;
 
   private readonly railEl: HTMLElement;
@@ -173,7 +174,7 @@ export class RightPanel {
         this.openSurfaceTab(FILES_TAB_ID);
       }),
       changesRailBtn,
-      iconBtn("terminal", "sag-rail-btn", "Terminal", () => {
+      iconBtn("terminal", "sag-rail-btn", "Terminal (Ctrl+`)", () => {
         this.openSurfaceTab(TERMINAL_TAB_ID);
       }),
       this.railPlanSlot,
@@ -455,10 +456,16 @@ export class RightPanel {
     this.syncLayout();
   }
 
-  /** Registers the live Changes tab controller replacing the Phase-1 stub. */
+  /** Registers the live Changes tab controller. */
   public setChangesController(ctrl: PanelBodyTab): void {
     this.changesController = ctrl;
     this.controllers.set(CHANGES_TAB_ID, ctrl);
+  }
+
+  /** Registers the live Terminal tab controller. */
+  public setTerminalController(ctrl: PanelBodyTab): void {
+    this.terminalController = ctrl;
+    this.controllers.set(TERMINAL_TAB_ID, ctrl);
   }
 
   /** Updates the pending-file badge on the collapsed rail's Changes icon. */
@@ -475,11 +482,8 @@ export class RightPanel {
   /** Expands the panel and activates `Files`, `Changes`, or `Terminal`. */
   public openSurfaceTab(tabId: typeof FILES_TAB_ID | typeof CHANGES_TAB_ID | typeof TERMINAL_TAB_ID): void {
     if (tabId === CHANGES_TAB_ID && !this.tabStore.findTab(CHANGES_TAB_ID)) {
-      if (this.changesController) {
-        this.controllers.set(CHANGES_TAB_ID, this.changesController);
-      } else {
-        this.ensureStubController(CHANGES_TAB_ID, "Changes");
-      }
+      if (!this.changesController) return;
+      this.controllers.set(CHANGES_TAB_ID, this.changesController);
       this.tabStore.openTab({
         id: CHANGES_TAB_ID,
         kind: "changes",
@@ -487,7 +491,8 @@ export class RightPanel {
         closable: true,
       });
     } else if (tabId === TERMINAL_TAB_ID && !this.tabStore.findTab(TERMINAL_TAB_ID)) {
-      this.ensureStubController(TERMINAL_TAB_ID, "Terminal");
+      if (!this.terminalController) return;
+      this.controllers.set(TERMINAL_TAB_ID, this.terminalController);
       this.tabStore.openTab({
         id: TERMINAL_TAB_ID,
         kind: "terminal",
@@ -1345,28 +1350,6 @@ export class RightPanel {
       render: (container) => {
         container.appendChild(this.filesHomeEl);
         this.renderRecentsList();
-      },
-    });
-  }
-
-  private ensureStubController(id: string, kindTitle: "Changes" | "Terminal"): void {
-    if (this.controllers.has(id)) return;
-    const icon: PanelIconName = kindTitle === "Changes" ? "changes" : "terminal";
-    const bodyText =
-      kindTitle === "Changes"
-        ? "Side-by-side worktree and session diff review will live here. Use /diff in the chat composer to inspect current session changes."
-        : "Integrated workspace PTY tabs will live here. Sagittarius shell tool commands run directly in the chat stream.";
-    this.controllers.set(id, {
-      id,
-      title: kindTitle,
-      render: (container) => {
-        container.appendChild(
-          el("div", { className: "sag-rpanel-stub" }, [
-            renderPanelIcon(icon, 28),
-            el("h3", { className: "sag-rpanel-stub-title", text: kindTitle }),
-            el("p", { className: "sag-rpanel-stub-copy", text: bodyText }),
-          ]),
-        );
       },
     });
   }

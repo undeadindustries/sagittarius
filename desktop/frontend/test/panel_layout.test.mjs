@@ -103,6 +103,34 @@ test("right-panel shortcuts map toggle-right-panel, focus-files, quick-open, sav
     ),
     "file-save",
   );
+  assert.equal(
+    shortcutAction(
+      { key: "`", code: "Backquote", metaKey: false, ctrlKey: true, altKey: false, shiftKey: false },
+      true,
+    ),
+    "focus-terminal",
+  );
+  assert.equal(
+    shortcutAction(
+      { key: "`", code: "Backquote", metaKey: false, ctrlKey: true, altKey: false, shiftKey: false },
+      false,
+    ),
+    "focus-terminal",
+  );
+  assert.equal(
+    shortcutAction(
+      { key: "~", code: "Backquote", metaKey: false, ctrlKey: true, altKey: false, shiftKey: true },
+      true,
+    ),
+    "new-terminal",
+  );
+  assert.equal(
+    shortcutAction(
+      { key: "`", code: "Backquote", metaKey: false, ctrlKey: true, altKey: false, shiftKey: false, altGraph: true },
+      false,
+    ),
+    null,
+  );
 
   const deduper = new ShortcutDeduper();
   assert.equal(deduper.canRunWithoutRecording("edit-undo", 1000), true);

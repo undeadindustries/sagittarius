@@ -1,6 +1,8 @@
 import { RightPanel } from "./right_panel.ts";
 import { ChangesTab, type ChangesOpenTarget } from "./changes_tab.ts";
-import { CHANGES_TAB_ID, FILES_TAB_ID, baseNameOfRel, fileTabId } from "./panel_tabs.ts";
+import { CHANGES_TAB_ID, FILES_TAB_ID, TERMINAL_TAB_ID, baseNameOfRel, fileTabId } from "./panel_tabs.ts";
+import { TerminalTab } from "./terminal_tab.ts";
+import { isTerminalEscapeShortcut } from "./terminal_model.ts";
 import { FileEditorTab } from "./editor.ts";
 import { ExplorerActionsController } from "./explorer_actions.ts";
 import { FileTree } from "./file_tree.ts";
@@ -279,6 +281,8 @@ export class WorkspaceController {
   private toastBannerEl!: HTMLElement;
   private rightPanel!: RightPanel;
   private changesTab!: ChangesTab;
+  private terminalTab!: TerminalTab;
+  private terminalActivityTimer: number | null = null;
   private editorGutterTimer: number | null = null;
   private editorGutterSeq = 0;
   private fsClient!: WorkspaceFSClient;
@@ -454,6 +458,7 @@ export class WorkspaceController {
     try {
       const boot = await rpc.bootstrap();
       this.initInfo = boot.init;
+      this.terminalTab.setSupported(Boolean(this.initInfo?.capabilities?.terminal ?? true));
       this.userHome = boot.userHome ?? "";
       this.collapsedProjects = new Set(boot.uiState?.collapsedProjects ?? []);
       this.collapsedHosts = new Set(boot.uiState?.collapsedHosts ?? []);
@@ -1063,6 +1068,7 @@ export class WorkspaceController {
     this.codeFontSize = codePx;
     document.documentElement.style.setProperty("--sag-font-size", `${uiPx}px`);
     document.documentElement.style.setProperty("--sag-code-font-size", `${codePx}px`);
+    this.terminalTab?.syncThemeAndFont();
   }
 
   private async adjustFontSize(delta: -1 | 0 | 1): Promise<void> {
@@ -1278,6 +1284,21 @@ export class WorkspaceController {
       }
     }
 
+    if (ev.type === "terminal_output" || ev.type === "terminal_exit") {
+      this.terminalTab.handleDaemonEvent(ev);
+      return;
+    }
+
+    if (ev.type === "files_changed" && !ev.sessionId) {
+      if (
+        ev.root === this.getActiveRoot() &&
+        (ev.hostId ?? "") === this.getActiveHostId()
+      ) {
+        this.handleTerminalWorkspaceActivity();
+      }
+      return;
+    }
+
     const sid = ev.sessionId ?? "";
     if (!sid) return;
     const state = this.sessions.get(sid);
@@ -1361,7 +1382,9 @@ export class WorkspaceController {
   private async handleDaemonReconnected(initInfo?: InitializeResult): Promise<void> {
     if (initInfo) {
       this.initInfo = initInfo;
+      this.terminalTab.setSupported(Boolean(this.initInfo?.capabilities?.terminal ?? true));
     }
+    this.terminalTab.handleReconnect();
     const prevActiveId = this.activeSessionId;
     const prevActiveState = prevActiveId ? this.sessions.get(prevActiveId) : undefined;
     const prevActiveRoot = prevActiveState?.handle.root || this.activeRoot;
@@ -1527,6 +1550,12 @@ export class WorkspaceController {
         this.rightPanel.openSurfaceTab(CHANGES_TAB_ID);
         this.changesTab.focus();
         break;
+      case "focus-terminal":
+        this.focusOrToggleTerminal();
+        break;
+      case "new-terminal":
+        this.openNewTerminal();
+        break;
       case "quick-open":
         await this.quickOpen.open();
         break;
@@ -1634,6 +1663,46 @@ export class WorkspaceController {
     } else {
       document.documentElement.removeAttribute("data-sag-theme");
     }
+    this.terminalTab?.syncThemeAndFont();
+  }
+
+  /**
+   * Opens or focuses the right-panel Terminal tab; if the terminal already has
+   * focus, returns focus to the chat composer (matching VS Code / Cursor muscle memory).
+   */
+  public focusOrToggleTerminal(): void {
+    if (
+      this.rightPanel.isOpen() &&
+      this.rightPanel.getActiveTabId() === TERMINAL_TAB_ID &&
+      this.terminalTab.containsElement(document.activeElement)
+    ) {
+      this.composerInput.focus();
+      return;
+    }
+    this.rightPanel.openSurfaceTab(TERMINAL_TAB_ID);
+    this.terminalTab.focusActive();
+  }
+
+  /** Opens the Terminal tab and spawns a fresh shell (optionally in a subdirectory). */
+  public openNewTerminal(cwdRel?: string): void {
+    this.terminalTab.queueCreateInCwd(cwdRel);
+    this.rightPanel.openSurfaceTab(TERMINAL_TAB_ID);
+  }
+
+  private handleTerminalWorkspaceActivity(): void {
+    if (this.terminalActivityTimer !== null) {
+      window.clearTimeout(this.terminalActivityTimer);
+    }
+    this.terminalActivityTimer = window.setTimeout(() => {
+      this.terminalActivityTimer = null;
+      if (this.rightPanel.isOpen()) {
+        void this.fileTree.refreshAllExpanded();
+        if (this.rightPanel.getActiveTabId() === CHANGES_TAB_ID) {
+          this.changesTab.refresh();
+        }
+      }
+      this.scheduleActiveEditorGutterRefresh();
+    }, 350);
   }
 
   private mountSkeleton(): void {
@@ -1907,6 +1976,20 @@ export class WorkspaceController {
       },
     });
     this.rightPanel.setChangesController(this.changesTab);
+    this.terminalTab = new TerminalTab({
+      isMac: this.isMac,
+      onShowToast: (message) => this.showToast(message),
+      onPromptRename: (currentTitle) =>
+        promptInput({
+          title: "Rename Terminal",
+          label: "Terminal name",
+          initial: currentTitle,
+          confirmLabel: "Rename",
+          maxLength: 64,
+        }),
+      onWorkspaceShellActivity: () => this.handleTerminalWorkspaceActivity(),
+    });
+    this.rightPanel.setTerminalController(this.terminalTab);
     this.fsClient = new WorkspaceFSClient({
       getTrackedPaths: () => this.collectTrackedFSPaths(),
       isPanelVisible: () => this.rightPanel.isOpen(),
@@ -1977,6 +2060,9 @@ export class WorkspaceController {
       onOpenExternalLocal: (relPath) => {
         void this.openWorkspacePathExternalLocal(relPath);
       },
+      onOpenInTerminal: (dirRel) => {
+        this.openNewTerminal(dirRel || undefined);
+      },
       onDownloadPaths: (relPaths) => {
         void this.downloadWorkspacePaths(relPaths);
       },
@@ -2021,6 +2107,9 @@ export class WorkspaceController {
     window.addEventListener(
       "keydown",
       (ev) => {
+        if (ev.target instanceof Element && ev.target.closest(".sag-terminal-xterm") !== null) {
+          return;
+        }
         const rawAction = shortcutAction(
           {
             key: ev.key,
@@ -2048,6 +2137,7 @@ export class WorkspaceController {
 
     window.addEventListener("keydown", (ev) => {
       const t = ev.target;
+      const inXterm = t instanceof Element && t.closest(".sag-terminal-xterm") !== null;
       const inTextField =
         t instanceof HTMLTextAreaElement ||
         t instanceof HTMLInputElement ||
@@ -2061,6 +2151,11 @@ export class WorkspaceController {
         shiftKey: ev.shiftKey,
         altGraph: ev.getModifierState("AltGraph"),
       };
+      // Interactive shells own Ctrl+C/D/Z/R/L/B/T/W/P/N, Alt+keys, and Escape.
+      // Only allow explicit escape chords out of the focused xterm viewport.
+      if (inXterm && !isTerminalEscapeShortcut(keyDesc, this.isMac)) {
+        return;
+      }
       if (inTextField) {
         const rawAction = shortcutAction(keyDesc, this.isMac, false);
         if (rawAction === "edit-undo" || rawAction === "edit-redo") {
@@ -3020,6 +3115,7 @@ export class WorkspaceController {
       activeRef,
       hostId || "this host",
     );
+    this.terminalTab.setWorkspace(activeRef, hostId || "this host");
     this.rightPanel.setChangesBadgeCount(curSess?.handle.status.pendingChangesCount ?? 0);
     // Cancel any in-flight gutter refresh for the previous session and clear
     // or refresh the active editor's diff markers for the newly active session.

@@ -58,6 +58,7 @@ export class TerminalTab implements PanelBodyTab {
   private active = false;
   private supported = true;
   private workspaceLoadedKey = "";
+  private pendingCreateCwd: string | null = null;
   private terminals: TerminalInfo[] = [];
   private activeTermId: string | null = null;
   private readonly mounted = new Map<string, MountedTerminalEntry>();
@@ -225,11 +226,10 @@ export class TerminalTab implements PanelBodyTab {
     this.statusBannerEl = statusBanner;
     this.emptyStateEl = emptyState;
     this.stageEl = stage;
+    this.active = true;
 
     this.renderPills();
-    if (this.active) {
-      void this.ensureWorkspaceLoaded(true);
-    }
+    void this.activateCurrentWorkspace();
   }
 
   public setWorkspace(ref: FSRef | null, hostLabel?: string): void {
@@ -252,6 +252,31 @@ export class TerminalTab implements PanelBodyTab {
 
   public onActivate(): void {
     this.active = true;
+    void this.activateCurrentWorkspace();
+  }
+
+  /**
+   * Queues a new terminal spawn (optionally in a workspace-relative directory)
+   * to run once the Terminal tab mounts or activates, preventing a double-spawn
+   * on first open.
+   */
+  public queueCreateInCwd(cwdRel?: string): void {
+    this.pendingCreateCwd = cwdRel ?? "";
+  }
+
+  private async activateCurrentWorkspace(): Promise<void> {
+    const pendingCwd = this.pendingCreateCwd;
+    if (pendingCwd !== null) {
+      this.pendingCreateCwd = null;
+      const wsKey = this.client.currentWorkspaceKey();
+      if (this.workspaceLoadedKey !== wsKey || wsKey === "") {
+        await this.ensureWorkspaceLoaded(false);
+      }
+      if (!this.active) return;
+      await this.createAndActivate(pendingCwd || undefined);
+      return;
+    }
+
     const wsKey = this.client.currentWorkspaceKey();
     if (this.workspaceLoadedKey === wsKey && wsKey !== "" && this.activeTermId) {
       const entry = this.mounted.get(this.activeTermId);
@@ -262,14 +287,13 @@ export class TerminalTab implements PanelBodyTab {
         return;
       }
     }
-    void this.ensureWorkspaceLoaded(true).then(() => {
-      const entry = this.activeTermId ? this.mounted.get(this.activeTermId) : undefined;
-      if (entry && this.active) {
-        entry.xterm.syncThemeAndFont();
-        entry.xterm.fit();
-        entry.xterm.focus();
-      }
-    });
+    await this.ensureWorkspaceLoaded(true);
+    const entry = this.activeTermId ? this.mounted.get(this.activeTermId) : undefined;
+    if (entry && this.active) {
+      entry.xterm.syncThemeAndFont();
+      entry.xterm.fit();
+      entry.xterm.focus();
+    }
   }
 
   public onDeactivate(): void {
@@ -392,6 +416,8 @@ export class TerminalTab implements PanelBodyTab {
 
   public dispose(): void {
     this.active = false;
+    this.workspaceLoadedKey = "";
+    this.pendingCreateCwd = null;
     this.detachAndDisposeAllMounted();
     this.rootEl = null;
     this.pillsEl = null;

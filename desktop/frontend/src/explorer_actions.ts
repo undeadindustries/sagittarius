@@ -39,6 +39,7 @@ export interface ExplorerActionsDeps {
   insertPathsIntoChat(relPaths: string[]): void;
   onRevealLocal?(relPath: string): void;
   onOpenExternalLocal?(relPath: string): void;
+  onOpenInTerminal?(dirRel: string): void;
   onDownloadPaths?(relPaths: string[]): void;
   onRemapWorkspacePaths?(wsKey: string, fromRel: string, toRel: string): void;
   onToast(msg: string, isError?: boolean): void;
@@ -101,6 +102,15 @@ export class ExplorerActionsController {
             this.deps.fileTree.model.getEntryKind(r) === "dir" ? `${r}/` : r,
           );
           this.deps.insertPathsIntoChat(formatted);
+        },
+      });
+    }
+
+    if (this.deps.onOpenInTerminal) {
+      items.push({
+        label: "Open in Terminal",
+        onSelect: () => {
+          this.deps.onOpenInTerminal?.(targetFolder);
         },
       });
     }
