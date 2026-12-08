@@ -104,6 +104,10 @@ type ManagerConfig struct {
 	// DefaultEstimateScaleFn, when set, resolves the cold-start multiplier for
 	// the live model on every read before ObserveUsage records a real sample.
 	DefaultEstimateScaleFn func() float64
+	// RequestOverheadFn, when set, returns the scaled token estimate of the
+	// active system instruction and tool declarations so threshold and pre-turn
+	// budget compression account for overhead rather than history alone.
+	RequestOverheadFn func() int
 	// Logger receives structured debug/warn logs; defaults to slog.Default.
 	Logger *slog.Logger
 }
@@ -293,6 +297,47 @@ func (m *Manager) ObserveUsage(rawEstimatedTokens, actualInputTokens int) {
 	m.calibMu.Unlock()
 }
 
+// ObserveOverflow updates calibration from a provider context-overflow error
+// where actualInputTokens is a hard lower bound on the true prompt size. Unlike
+// ObserveUsage, an overflow sample raises calibScale immediately without EMA
+// damping and never lowers an already-higher scale.
+func (m *Manager) ObserveOverflow(rawEstimatedTokens, actualInputTokens int) {
+	if m == nil || !m.cfg.Enabled {
+		return
+	}
+	if rawEstimatedTokens <= 0 || actualInputTokens <= 0 {
+		return
+	}
+	ratio := clampCalibrationScale(float64(actualInputTokens) / float64(rawEstimatedTokens))
+	current := m.estimateScale()
+	m.calibMu.Lock()
+	if !m.calibSampled || ratio > m.calibScale {
+		m.calibScale = max(ratio, current)
+		m.calibSampled = true
+	}
+	m.calibMu.Unlock()
+}
+
+// SeedCalibration seeds the learned tokenizer multiplier (for example from the
+// last recorded round of a resumed session using the same provider and model)
+// so turn one does not revert to an uncalibrated cold-start guess.
+func (m *Manager) SeedCalibration(scale float64) {
+	if m == nil || !m.cfg.Enabled || scale <= 0 {
+		return
+	}
+	clamped := clampCalibrationScale(scale)
+	m.calibMu.Lock()
+	m.calibScale = clamped
+	m.calibSampled = true
+	m.calibMu.Unlock()
+}
+
+// EstimateScale returns the active chars/4 calibration multiplier (learned EMA
+// when sampled, otherwise the model's cold-start scale).
+func (m *Manager) EstimateScale() float64 {
+	return m.estimateScale()
+}
+
 // ResetCalibration clears learned tokenizer calibration so the next estimate
 // uses the active model's cold-start scale (call on model/provider switches).
 func (m *Manager) ResetCalibration() {
@@ -388,6 +433,27 @@ func (m *Manager) CompressionAvailable() bool {
 	return m != nil && m.cfg.Enabled && m.compressor != nil
 }
 
+// SetRequestOverheadFn wires a callback returning the scaled token estimate of
+// the active system instruction and tool declarations. SetContextManager
+// attaches the runner's live estimator automatically so callers of
+// NewContextManager do not need an extra parameter.
+func (m *Manager) SetRequestOverheadFn(fn func() int) {
+	if m == nil {
+		return
+	}
+	m.cfg.RequestOverheadFn = fn
+}
+
+func (m *Manager) requestOverhead() int {
+	if m == nil || m.cfg.RequestOverheadFn == nil {
+		return 0
+	}
+	if ov := m.cfg.RequestOverheadFn(); ov > 0 {
+		return ov
+	}
+	return 0
+}
+
 // ForceCompress summarizes history immediately, bypassing the budget and
 // threshold checks, and returns the (possibly unchanged) history plus the
 // compression info. It is a no-op returning the original history and a
@@ -402,11 +468,13 @@ func (m *Manager) ForceCompress(ctx context.Context, history []Message) ([]Messa
 		preserveFraction = DefaultLocalPreserveFraction
 	}
 	original := m.EstimateTokens(flattenParts(history))
+	overhead := m.requestOverhead()
 	opts := CompressOptions{
 		History:            history,
 		Force:              true,
 		OriginalTokenCount: original,
 		EffectiveLimit:     m.BudgetLimit(),
+		TargetTokens:       m.MessageBudget(overhead),
 		PreserveFraction:   preserveFraction,
 	}
 	if WillCompress(opts) && m.cfg.OnWillCompress != nil {
@@ -424,10 +492,11 @@ func (m *Manager) ForceCompress(ctx context.Context, history []Message) ([]Messa
 
 // PrepareTurnReport summarizes which context defenses mutated history during PrepareTurn.
 type PrepareTurnReport struct {
-	EjectedCount int
-	MaskedCount  int
-	PrunedCount  int
-	Compressed   bool
+	EjectedCount    int
+	MaskedCount     int
+	PrunedCount     int
+	Compressed      bool
+	CompressionInfo CompressionInfo
 }
 
 // PrimaryBreakReason returns the highest-impact defense that mutated history
@@ -467,7 +536,7 @@ func (m *Manager) PrepareTurnWithReport(ctx context.Context, history []Message, 
 	history, rep.MaskedCount = m.applyMasking(history)
 	history, rep.PrunedCount = m.applyReasoningPrune(history)
 	var err error
-	history, rep.Compressed, err = m.applyBudgetCompression(ctx, history, turnIndex)
+	history, rep.Compressed, rep.CompressionInfo, err = m.applyBudgetCompression(ctx, history, turnIndex)
 	return history, rep, err
 }
 
@@ -587,12 +656,14 @@ func unproductive(info CompressionInfo) bool {
 	return false
 }
 
-func (m *Manager) applyBudgetCompression(ctx context.Context, history []Message, turnIndex int) ([]Message, bool, error) {
+func (m *Manager) applyBudgetCompression(ctx context.Context, history []Message, turnIndex int) ([]Message, bool, CompressionInfo, error) {
 	if m.compressor == nil {
-		return history, false, nil
+		return history, false, CompressionInfo{}, nil
 	}
 
 	historyTokens := m.EstimateTokens(flattenParts(history))
+	overhead := m.requestOverhead()
+	promptTokens := historyTokens + overhead
 
 	// The pre-turn budget layer only forces compression early; the normal
 	// threshold check (inside Compress) still runs when the budget does not
@@ -600,7 +671,7 @@ func (m *Manager) applyBudgetCompression(ctx context.Context, history []Message,
 	budgetTriggered := false
 	if m.cfg.BudgetEnabled {
 		assessment := AssessTurnBudget(PreTurnBudgetInput{
-			CurrentHistoryTokens:   historyTokens,
+			CurrentHistoryTokens:   promptTokens,
 			ContextLimit:           m.BudgetLimit(),
 			ReservedResponseTokens: m.reservedResponseTokens(),
 			ProactiveCompressAt:    m.cfg.ProactiveCompressAt,
@@ -613,12 +684,16 @@ func (m *Manager) applyBudgetCompression(ctx context.Context, history []Message,
 		preserveFraction = DefaultLocalPreserveFraction
 	}
 	threshold := m.effectiveThreshold(turnIndex)
+	if !budgetTriggered && !belowThreshold(promptTokens, threshold, m.BudgetLimit()) {
+		budgetTriggered = true
+	}
 	opts := CompressOptions{
 		History:            history,
 		BudgetTriggered:    budgetTriggered,
 		OriginalTokenCount: historyTokens,
 		Threshold:          threshold,
 		EffectiveLimit:     m.BudgetLimit(),
+		TargetTokens:       m.MessageBudget(overhead),
 		PreserveFraction:   preserveFraction,
 		HasFailedAttempt:   m.getFailedCompression(),
 	}
@@ -629,7 +704,7 @@ func (m *Manager) applyBudgetCompression(ctx context.Context, history []Message,
 	if err != nil {
 		m.setFailedCompression(true)
 		m.logger.Warn("context: compression failed", "error", err)
-		return history, false, err
+		return history, false, res.Info, err
 	}
 
 	// Latch the failure flag on any unproductive outcome when not manual/forced.
@@ -644,9 +719,9 @@ func (m *Manager) applyBudgetCompression(ctx context.Context, history []Message,
 	if res.NewHistory != nil {
 		m.logger.Debug("context: compressed history",
 			"before", res.Info.OriginalTokenCount, "after", res.Info.NewTokenCount)
-		return res.NewHistory, true, nil
+		return res.NewHistory, true, res.Info, nil
 	}
-	return history, false, nil
+	return history, false, res.Info, nil
 }
 
 func (m *Manager) effectiveThreshold(turnIndex int) float64 {

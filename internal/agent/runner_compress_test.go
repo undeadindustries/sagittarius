@@ -10,7 +10,10 @@ import (
 	"github.com/undeadindustries/sagittarius/internal/config"
 	"github.com/undeadindustries/sagittarius/internal/contextmgmt"
 	"github.com/undeadindustries/sagittarius/internal/provider"
+	"github.com/undeadindustries/sagittarius/internal/session"
 	"github.com/undeadindustries/sagittarius/internal/ui"
+
+	"google.golang.org/genai"
 )
 
 func TestForceCompressRefreshesContextTokens(t *testing.T) {
@@ -647,5 +650,212 @@ func TestContextManagerUsesLiveModelNotCompressionModelForBudgets(t *testing.T) 
 	sample := []provider.Part{{Text: strings.Repeat("a", 4000)}}
 	if got := mgr.EstimateTokens(sample); got != 1500 {
 		t.Fatalf("EstimateTokens = %d, want 1500 (Opus 5.5 1.5x scale, not Opus 4.5 1.0x)", got)
+	}
+}
+
+// denseGeminiFakeGenerator simulates Gemini's SentencePiece tokenizer at a
+// fixed multiplier over raw chars/4 estimates and rejects any non-summarizer
+// request whose true token count exceeds windowLimit with the exact 400
+// INVALID_ARGUMENT wording from the production incident.
+type denseGeminiFakeGenerator struct {
+	ratio       float64
+	windowLimit int
+	forceFirst  bool
+	mainCalls   int
+	mainReqs    []*provider.GenerateRequest
+}
+
+func (g *denseGeminiFakeGenerator) GenerateContentStream(_ context.Context, req *provider.GenerateRequest) (<-chan provider.StreamResponse, error) {
+	// Summarizer turns use DefaultCompressionPrompt; auto-title turns pass no tools.
+	if strings.Contains(req.SystemInstruction, "<state_snapshot>") || len(req.Tools) == 0 {
+		ch := make(chan provider.StreamResponse, 2)
+		ch <- provider.StreamResponse{TextDelta: "<state_snapshot>resumed summary</state_snapshot>"}
+		ch <- provider.StreamResponse{Done: true, Usage: &provider.Usage{InputTokens: 1000, OutputTokens: 50}}
+		close(ch)
+		return ch, nil
+	}
+
+	g.mainCalls++
+	g.mainReqs = append(g.mainReqs, req)
+
+	rawEst := estimateMessageTokens(req.Messages) +
+		contextmgmt.EstimateRequestOverhead(req.SystemInstruction, req.Tools)
+	actual := int(float64(rawEst) * g.ratio)
+	if g.forceFirst && g.mainCalls == 1 && actual <= g.windowLimit {
+		actual = g.windowLimit + 26_763 // 1,075,339 on a 1,048,576 window
+	}
+	if actual > g.windowLimit {
+		return nil, provider.MapAPIError(genai.APIError{
+			Code:   400,
+			Status: "INVALID_ARGUMENT",
+			Message: fmt.Sprintf(
+				"The input token count exceeds the maximum number of tokens allowed (%d); input token count: %d.",
+				g.windowLimit, actual,
+			),
+		})
+	}
+
+	ch := make(chan provider.StreamResponse, 2)
+	ch <- provider.StreamResponse{TextDelta: "next phase started"}
+	ch <- provider.StreamResponse{Done: true, Usage: &provider.Usage{InputTokens: actual, OutputTokens: 40}}
+	close(ch)
+	return ch, nil
+}
+
+func (g *denseGeminiFakeGenerator) Close() error { return nil }
+
+func TestGeminiResumedLongSessionFitsAndPersistsCompaction(t *testing.T) {
+	t.Parallel()
+
+	// Scale the 1M-token / 5M-raw-history incident down 10x for fast test
+	// execution while keeping every fraction and the 1.33x tokenizer ratio
+	// identical: window = 104,857, raw history ≈ 500,000 raw tokens (665,000
+	// real tokens). Previously, PreserveFraction=0.2 kept ~100,000 raw tokens
+	// (133,000 real tokens > 104,857) and 400'd.
+	const window = 104_857
+	chatsDir := t.TempDir()
+	rec := session.NewRecorder(chatsDir, "sess-gemini-long", "hash", "main")
+
+	chunk := strings.Repeat("func editSpriteBank() { return 42 }\n", 560) // ~20,160 chars ≈ 5,040 raw tokens
+	for turn := 0; turn < 50; turn++ {
+		rec.RecordUserMessage(fmt.Sprintf("turn %d: %s", turn, chunk))
+		rec.RecordModelMessage(fmt.Sprintf("ack %d: %s", turn, chunk), nil, &session.RoundTelemetry{
+			Provider:      "gemini-apikey",
+			Model:         "gemini-4-carbon",
+			InputTokens:   50_000,
+			EstimateScale: 1.33,
+		})
+	}
+
+	loaded, err := session.LoadSession(rec.FilePath())
+	if err != nil {
+		t.Fatalf("LoadSession: %v", err)
+	}
+	initialHistory := session.ConvertToProviderHistory(loaded)
+
+	winCopy := window
+	settings := &config.Settings{
+		Providers: &config.ProvidersSettings{
+			Active: "gemini-apikey",
+			GeminiAPIKey: &config.ProviderInstanceConfig{
+				Model:        "gemini-4-carbon",
+				ContextLimit: &winCopy,
+			},
+		},
+	}
+
+	gen := &denseGeminiFakeGenerator{ratio: 1.33, windowLimit: window}
+	runner, err := NewRunner(RunnerConfig{
+		Generator:       gen,
+		Model:           "gemini-4-carbon",
+		WorkDir:         t.TempDir(),
+		Settings:        settings,
+		SessionRecorder: rec,
+		InitialHistory:  initialHistory,
+		ModelPinned:     true,
+	})
+	if err != nil {
+		t.Fatalf("NewRunner: %v", err)
+	}
+	mgr := NewContextManager(settings, gen, runner.Model, runner.CompressionModel,
+		runner.ActiveProviderID, func() string { return runner.InteractionMode().String() },
+		"sess-gemini-long", runner.RecordUsage, nil)
+	runner.SetContextManager(mgr)
+	runner.SeedCalibrationFromRecord(loaded)
+
+	if got := mgr.EstimateScale(); got != 1.33 {
+		t.Fatalf("seeded EstimateScale = %v, want 1.33", got)
+	}
+
+	events := collectEvents(t, mustRunTurn(t, runner, "Perfect. move on to the next phase"))
+	for _, ev := range events {
+		if ev.Type == ui.StreamError {
+			t.Fatalf("unexpected StreamError: %+v", ev)
+		}
+	}
+	if gen.mainCalls != 1 {
+		t.Fatalf("mainCalls = %d, want 1 (fitted pre-flight without overflow)", gen.mainCalls)
+	}
+
+	// Re-loading the session after compaction must rebuild the compacted history,
+	// not all 100+ raw messages.
+	reloaded, err := session.LoadSession(rec.FilePath())
+	if err != nil {
+		t.Fatalf("LoadSession after turn: %v", err)
+	}
+	if reloaded.LastCompaction == nil {
+		t.Fatal("expected $compact marker recorded in session JSONL")
+	}
+	resumedAgain := session.ConvertToProviderHistory(reloaded)
+	if len(resumedAgain) >= len(initialHistory) {
+		t.Fatalf("re-resumed history len = %d, want compacted << %d", len(resumedAgain), len(initialHistory))
+	}
+}
+
+func TestGeminiExactOverflowErrorRecalibratesAndRetriesPrecisely(t *testing.T) {
+	t.Parallel()
+
+	const window = 1_048_576
+	winCopy := window
+	settings := &config.Settings{
+		Providers: &config.ProvidersSettings{
+			Active: "gemini-apikey",
+			GeminiAPIKey: &config.ProviderInstanceConfig{
+				Model:        "gemini-4-carbon",
+				ContextLimit: &winCopy,
+			},
+		},
+	}
+
+	// Build 16 medium turns (~320K raw tokens total) and disable compression
+	// (nil generator passed to NewContextManager) so turn 1 goes straight to
+	// the provider; forceFirst triggers the exact Gemini 400 string on call 1.
+	var history []provider.Message
+	turnBody := strings.Repeat("token ", 13_000) // ~78,000 chars ≈ 19,500 raw tokens
+	for i := 0; i < 16; i++ {
+		history = append(history,
+			provider.Message{Role: provider.RoleUser, Parts: []provider.Part{{Text: turnBody}}},
+			provider.Message{Role: provider.RoleModel, Parts: []provider.Part{{Text: turnBody}}},
+		)
+	}
+
+	gen := &denseGeminiFakeGenerator{ratio: 1.33, windowLimit: window, forceFirst: true}
+	chatsDir := t.TempDir()
+	rec := session.NewRecorder(chatsDir, "sess-overflow-exact", "hash", "main")
+	runner, err := NewRunner(RunnerConfig{
+		Generator:       gen,
+		Model:           "gemini-4-carbon",
+		WorkDir:         t.TempDir(),
+		Settings:        settings,
+		SessionRecorder: rec,
+		InitialHistory:  history,
+		ModelPinned:     true,
+	})
+	if err != nil {
+		t.Fatalf("NewRunner: %v", err)
+	}
+	mgr := NewContextManager(settings, nil, runner.Model, runner.CompressionModel,
+		runner.ActiveProviderID, func() string { return runner.InteractionMode().String() },
+		"sess-overflow-exact", nil, nil)
+	runner.SetContextManager(mgr)
+
+	got := collectEvents(t, mustRunTurn(t, runner, "final prompt"))
+	if gen.mainCalls != 2 {
+		t.Fatalf("mainCalls = %d, want 2 (initial overflow + 1 calibrated retry)", gen.mainCalls)
+	}
+	sawInfo := false
+	for _, ev := range got {
+		if ev.Type == ui.StreamError {
+			t.Fatalf("unexpected raw error surfaced to UI: %+v", ev)
+		}
+		if ev.Type == ui.StreamInfo && strings.Contains(ev.Text, "limit 1048576") {
+			sawInfo = true
+		}
+	}
+	if !sawInfo {
+		t.Fatalf("expected StreamInfo naming provider token counts, got %+v", got)
+	}
+	if mgr.EstimateScale() <= 1.25 {
+		t.Fatalf("expected ObserveOverflow to raise EstimateScale above cold-start 1.25, got %v", mgr.EstimateScale())
 	}
 }

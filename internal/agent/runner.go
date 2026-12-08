@@ -8,6 +8,7 @@ import (
 	"io"
 	"log/slog"
 	"maps"
+	"math"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -350,6 +351,9 @@ type Runner struct {
 	initialSessionGrants []string
 	// turnActive guards against overlapping RunTurn calls mutating history.
 	turnActive atomic.Bool
+	// cachedRawOverhead holds the latest unscaled system+tools token estimate so
+	// Manager.RequestOverheadFn can read it without rebuilding tool schemas.
+	cachedRawOverhead atomic.Int64
 
 	// turnRequest is the raw user text of the in-flight turn, so the batch
 	// reviewer can check the children's contract against what the user
@@ -1448,7 +1452,7 @@ outerLoop:
 				if provider.IsContextOverflow(err) && !overflowRetried {
 					overflowRetried = true
 					llmCalls++
-					r.truncateHistoryForOverflow(req, round, out)
+					r.truncateHistoryForOverflow(req, rawEstimatedInput, err, round, out)
 					req = r.enforceRequestBudget(r.buildGenerateRequest(), out)
 					rawEstimatedInput = estimateMessageTokens(req.Messages) +
 						contextmgmt.EstimateRequestOverhead(req.SystemInstruction, req.Tools)
@@ -1497,7 +1501,7 @@ outerLoop:
 				if provider.IsContextOverflow(streamErr) && strings.TrimSpace(res.Text) == "" && len(res.ToolCalls) == 0 {
 					if !overflowRetried && ctx.Err() == nil {
 						overflowRetried = true
-						r.truncateHistoryForOverflow(req, round, out)
+						r.truncateHistoryForOverflow(req, rawEstimatedInput, streamErr, round, out)
 						round--
 						continue
 					}
@@ -1601,6 +1605,9 @@ outerLoop:
 				FinishReason:     res.FinishReason,
 				SystemPromptHash: prefixObs.SystemHash,
 				ToolsHash:        prefixObs.ToolsHash,
+			}
+			if mgr := r.contextManager(); mgr != nil && mgr.Enabled() {
+				roundTelem.EstimateScale = mgr.EstimateScale()
 			}
 			if prefixObs.Broken {
 				roundTelem.PrefixBreak = prefixObs.BreakIndex
@@ -1772,6 +1779,7 @@ func (r *Runner) prepareContext(ctx context.Context, out chan<- ui.StreamEvent) 
 	}
 	r.historyMu.Unlock()
 	if rep.Compressed {
+		r.recordCompressionOutcome(prepared, rep.CompressionInfo, "auto")
 		r.refreshSystemAtRebuild("compression")
 	} else if reason := rep.PrimaryBreakReason(); reason != "" {
 		r.prefixDet.noteExpectedBreak(reason)
@@ -1802,6 +1810,9 @@ func (r *Runner) prepareContext(ctx context.Context, out chan<- ui.StreamEvent) 
 // manager (e.g. switching to openai-responses) makes context management a pure
 // pass-through.
 func (r *Runner) SetContextManager(mgr *contextmgmt.Manager) {
+	if mgr != nil {
+		mgr.SetRequestOverheadFn(r.currentRequestOverhead)
+	}
 	r.ctxMgrMu.Lock()
 	r.ctxMgr = mgr
 	r.ctxMgrMu.Unlock()
@@ -1816,6 +1827,87 @@ func (r *Runner) SetContextManager(mgr *contextmgmt.Manager) {
 	if r.metrics != nil && r.metrics.snapshot().LastInputTokens == 0 {
 		r.syncContextGauge()
 	}
+}
+
+// SeedCalibrationFromRecord seeds the active context manager's tokenizer
+// calibration from the latest round in rec that ran against the same provider
+// and model. When a session is resumed on the same endpoint, turn one keeps the
+// learned ratio instead of dropping back to a cold-start guess.
+func (r *Runner) SeedCalibrationFromRecord(rec *session.ConversationRecord) {
+	if r == nil || rec == nil {
+		return
+	}
+	mgr := r.contextManager()
+	if mgr == nil || !mgr.Enabled() {
+		return
+	}
+	activeProv := config.NormalizeProviderID(r.activeProviderID())
+	activeModel := strings.TrimSpace(r.Model())
+	if activeModel == "" {
+		return
+	}
+	for i := len(rec.Messages) - 1; i >= 0; i-- {
+		rnd := rec.Messages[i].Round
+		if rnd == nil || rnd.EstimateScale <= 0 {
+			continue
+		}
+		if config.NormalizeProviderID(rnd.Provider) == activeProv && strings.TrimSpace(rnd.Model) == activeModel {
+			mgr.SeedCalibration(rnd.EstimateScale)
+			r.syncContextGauge()
+			return
+		}
+	}
+}
+
+func (r *Runner) currentRequestOverhead() int {
+	raw := int(r.cachedRawOverhead.Load())
+	if raw <= 0 {
+		r.modelMu.RLock()
+		sys := r.system
+		r.modelMu.RUnlock()
+		decls := r.toolRegistry().ListDeclarationsForMode(r.InteractionMode())
+		raw = contextmgmt.EstimateRequestOverhead(sys, decls)
+		if raw > 0 {
+			r.cachedRawOverhead.Store(int64(raw))
+		}
+	}
+	if mgr := r.contextManager(); mgr != nil && mgr.Enabled() && raw > 0 {
+		scale := mgr.EstimateScale()
+		if scale > 1.0 {
+			return int(math.Ceil(float64(raw) * scale))
+		}
+	}
+	return raw
+}
+
+func (r *Runner) recordCompressionOutcome(history []provider.Message, info contextmgmt.CompressionInfo, reason string) {
+	if r.sessionRecorder == nil {
+		return
+	}
+	r.sessionRecorder.RecordEvent("compression", map[string]any{
+		"reason":          reason,
+		"status":          int(info.Status),
+		"original_tokens": info.OriginalTokenCount,
+		"new_tokens":      info.NewTokenCount,
+		"chunks_dropped":  info.ChunksDropped,
+		"kept_messages":   info.KeptCount,
+	})
+	if info.Status == contextmgmt.Compressed && info.Summary != "" {
+		r.sessionRecorder.RecordCompaction(info.Summary, info.KeptCount, reason)
+		return
+	}
+	r.recordHistoryCompactionMarker(history, reason)
+}
+
+func (r *Runner) recordHistoryCompactionMarker(history []provider.Message, reason string) {
+	if r.sessionRecorder == nil || len(history) == 0 {
+		return
+	}
+	if summary, ok := contextmgmt.ExtractCompactedSummary(history); ok {
+		r.sessionRecorder.RecordCompaction(summary, len(history)-2, reason)
+		return
+	}
+	r.sessionRecorder.RecordCompaction("", len(history), reason)
 }
 
 func (r *Runner) contextManager() *contextmgmt.Manager {
@@ -1858,6 +1950,10 @@ func (r *Runner) enforceRequestBudget(req *provider.GenerateRequest, out chan<- 
 	if mgr == nil || !mgr.Enabled() {
 		return req
 	}
+	rawOverhead := contextmgmt.EstimateRequestOverhead(req.SystemInstruction, req.Tools)
+	if rawOverhead > 0 {
+		r.cachedRawOverhead.Store(int64(rawOverhead))
+	}
 	overhead := r.estimateRequestOverhead(req.SystemInstruction, req.Tools)
 	target := mgr.MessageBudget(overhead)
 	if target <= 0 {
@@ -1895,6 +1991,12 @@ func (r *Runner) enforceRequestBudget(req *provider.GenerateRequest, out chan<- 
 
 	if res.DroppedCount == 0 && cappedCount == 0 {
 		return req
+	}
+	if res.DroppedCount > 0 {
+		r.historyMu.RLock()
+		snap := append([]provider.Message(nil), r.history...)
+		r.historyMu.RUnlock()
+		r.recordHistoryCompactionMarker(snap, "truncation")
 	}
 	r.refreshSystemAtRebuild("truncation")
 
@@ -2793,18 +2895,45 @@ type streamResult struct {
 	LastChunkAt  time.Time
 }
 
-// truncateHistoryForOverflow halves history after a provider context-length
-// error so the caller can retry once.
-func (r *Runner) truncateHistoryForOverflow(req *provider.GenerateRequest, round int, out chan<- ui.StreamEvent) {
-	if r.sessionRecorder != nil {
-		r.sessionRecorder.RecordEvent("context_overflow_retry", map[string]any{"round": round})
-	}
-	r.historyMu.Lock()
+// overflowRetryMargin leaves a 10% buffer below the recalibrated message budget
+// when retrying after a provider context-overflow error so minor per-message
+// framing variance cannot trigger a second 400 on the single retry.
+const overflowRetryMargin = 0.90
+
+// overflowReportedLimitSafety mirrors defaultEstimateSafetyFactor when clamping
+// against a provider-reported window that is smaller than configured.
+const overflowReportedLimitSafety = 0.85
+
+// truncateHistoryForOverflow recalibrates the token estimator when the provider
+// reported exact token counts and trims history to fit before a one-shot retry.
+// When the error carries no counts, it falls back to halving the message budget.
+func (r *Runner) truncateHistoryForOverflow(req *provider.GenerateRequest, rawEstimatedInput int, overErr error, round int, out chan<- ui.StreamEvent) {
+	actual, reportedLimit, hasCounts := provider.OverflowTokens(overErr)
 	mgr := r.contextManager()
+	if hasCounts && actual > 0 && mgr != nil && mgr.Enabled() {
+		mgr.ObserveOverflow(rawEstimatedInput, actual)
+	}
+
+	r.historyMu.Lock()
 	est := r.estimateFn()
 	overhead := r.estimateRequestOverhead(req.SystemInstruction, req.Tools)
 	target := 0
-	if mgr != nil && mgr.Enabled() {
+	if hasCounts && (actual > 0 || reportedLimit > 0) && mgr != nil && mgr.Enabled() {
+		budget := mgr.MessageBudget(overhead)
+		if reportedLimit > 0 && reportedLimit < mgr.ContextLimit() {
+			effectiveBudget := int(float64(reportedLimit)*overflowReportedLimitSafety) - overhead - reservedResponseTokens
+			if effectiveBudget < 1 {
+				effectiveBudget = 1
+			}
+			if effectiveBudget < budget {
+				budget = effectiveBudget
+			}
+		}
+		target = int(float64(budget) * overflowRetryMargin)
+		if target < 1 {
+			target = 1
+		}
+	} else if mgr != nil && mgr.Enabled() {
 		target = mgr.MessageBudget(overhead) / 2
 	}
 	if target <= 0 {
@@ -2817,12 +2946,39 @@ func (r *Runner) truncateHistoryForOverflow(req *provider.GenerateRequest, round
 	if res.NewTokenCount > target {
 		r.capOversizedHistoryLocked(target)
 	}
+	compactedSnap := append([]provider.Message(nil), r.history...)
 	r.historyMu.Unlock()
+
+	if r.sessionRecorder != nil {
+		evData := map[string]any{
+			"round":         round,
+			"target_tokens": target,
+			"dropped_count": res.DroppedCount,
+		}
+		if actual > 0 {
+			evData["actual_tokens"] = actual
+		}
+		if reportedLimit > 0 {
+			evData["limit_tokens"] = reportedLimit
+		}
+		if mgr != nil && mgr.Enabled() {
+			evData["estimate_scale"] = mgr.EstimateScale()
+		}
+		r.sessionRecorder.RecordEvent("context_overflow_retry", evData)
+	}
+	if res.DroppedCount > 0 {
+		r.recordHistoryCompactionMarker(compactedSnap, "overflow")
+	}
+
 	r.refreshSystemAtRebuild("truncation")
 	if out != nil {
+		infoText := "Context length overflow reported by provider. Truncated history and retrying once."
+		if actual > 0 && reportedLimit > 0 {
+			infoText = fmt.Sprintf("Provider reported %d input tokens (limit %d). Trimmed older history and retrying once.", actual, reportedLimit)
+		}
 		out <- ui.StreamEvent{
 			Type: ui.StreamInfo,
-			Text: "Context length overflow reported by provider. Truncated history and retrying once.",
+			Text: infoText,
 		}
 	}
 	r.syncContextGauge()
@@ -3354,6 +3510,7 @@ func (r *Runner) ForceCompress(ctx context.Context) (contextmgmt.CompressionInfo
 		r.historyMu.Lock()
 		r.history = newHistory
 		r.historyMu.Unlock()
+		r.recordCompressionOutcome(newHistory, info, "manual")
 		r.refreshSystemAtRebuild("compression")
 		r.refreshContextGaugeAfterCompress(info)
 	}

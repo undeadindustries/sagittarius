@@ -456,6 +456,7 @@ func OpenSession(ctx context.Context, opts Options) (*Session, error) {
 	var initialConstraints []string
 	var initialReadOnly *bool
 	var initialScratchpad string
+	var resumedRecord *session.ConversationRecord
 
 	if opts.Resume != "" {
 		chatsDir, cdErr := session.ChatsDir(workspaceKey)
@@ -473,6 +474,7 @@ func OpenSession(ctx context.Context, opts Options) (*Session, error) {
 			sessID = id
 		}
 		slog.Info("resuming session", "info", result.DisplayInfo)
+		resumedRecord = result.Record
 		initialHistory = session.ConvertToProviderHistory(result.Record)
 		initialGrants = result.Record.SessionGrants
 		initialGoal = result.Record.Goal
@@ -614,6 +616,9 @@ func OpenSession(ctx context.Context, opts Options) (*Session, error) {
 		sessID,
 		runner.RecordUsage,
 		runner.OnWillCompress))
+	if resumedRecord != nil {
+		runner.SeedCalibrationFromRecord(resumedRecord)
+	}
 	if reg := runtime.Registry(); reg != nil {
 		runner.SetRegistry(reg)
 	}

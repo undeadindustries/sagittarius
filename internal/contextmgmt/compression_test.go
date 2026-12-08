@@ -545,3 +545,125 @@ func historyContains(history []Message, substr string) bool {
 func dirJoin(base string) string {
 	return base + string(os.PathSeparator) + ToolOutputsDir
 }
+
+func TestCompressCapsKeptTailToBudgetAndPreservesPairs(t *testing.T) {
+	t.Parallel()
+
+	// Build a large synthetic history (~250K estimated tokens across 25 turns,
+	// ~10K tokens/turn) against a 100K EffectiveLimit. A fractional 0.2 keep
+	// would retain ~50K tokens (> 30% cap = 30K). Verify the budget cap
+	// tightens the split to <= 30K tokens, never splits a tool call/response
+	// pair, and preserves the final user turn.
+	var history []Message
+	for turn := 0; turn < 25; turn++ {
+		uText := strings.Repeat("u", 8_000) // ~2000 tokens
+		if turn == 24 {
+			uText = "LATEST_USER_PROMPT " + strings.Repeat("q", 4_000) // ~1005 tokens
+		}
+		history = append(history,
+			msg("user", uText),
+			Message{Role: RoleModel, Parts: []Part{{FunctionCall: &ToolCall{
+				ID:   "call_" + string(rune('A'+turn)),
+				Name: "edit",
+				Args: map[string]any{"old": strings.Repeat("x", 16_000), "new": strings.Repeat("y", 16_000)},
+			}}}},
+			Message{Role: RoleUser, Parts: []Part{{FunctionResponse: &FunctionResponse{
+				CallID:   "call_" + string(rune('A'+turn)),
+				Name:     "edit",
+				Response: map[string]any{"output": "ok"},
+			}}}},
+			msg("model", "done"),
+		)
+	}
+	// End on a fresh user prompt so we also test active-turn preservation.
+	history = append(history, msg("user", "FINAL_ACTIVE_TURN"))
+
+	q := &queuedSummarizer{}
+	for range 12 {
+		q.responses = append(q.responses, "<state_snapshot>compact summary</state_snapshot>")
+	}
+	c := &Compressor{
+		Summarize:         q.fn,
+		OutputDir:         t.TempDir(),
+		CompressionPrompt: DefaultCompressionPrompt,
+	}
+
+	orig := EstimateTokens(flattenParts(history))
+	const limit = 100_000
+	res, err := c.Compress(context.Background(), CompressOptions{
+		History:            history,
+		Force:              true,
+		OriginalTokenCount: orig,
+		EffectiveLimit:     limit,
+		PreserveFraction:   0.2,
+	})
+	if err != nil {
+		t.Fatalf("Compress: %v", err)
+	}
+	if res.Info.Status != Compressed {
+		t.Fatalf("status = %v, want Compressed", res.Info.Status)
+	}
+	if res.Info.Summary != "<state_snapshot>compact summary</state_snapshot>" {
+		t.Fatalf("Info.Summary = %q", res.Info.Summary)
+	}
+	if res.Info.KeptCount != len(res.NewHistory)-2 {
+		t.Fatalf("Info.KeptCount = %d, want %d", res.Info.KeptCount, len(res.NewHistory)-2)
+	}
+
+	// Kept raw tail (everything after [summary, ack]) must fit within 30% of limit.
+	keptTail := res.NewHistory[2:]
+	tailTokens := EstimateTokens(flattenParts(keptTail))
+	maxAllowed := int(float64(limit) * DefaultMaxKeptBudgetFraction)
+	if tailTokens > maxAllowed {
+		t.Fatalf("kept tail tokens = %d, want <= %d (30%% of %d)", tailTokens, maxAllowed, limit)
+	}
+	if len(keptTail) == 0 || !isUserTextMessage(keptTail[0]) {
+		t.Fatalf("kept tail must start on a turn-opening user message, got %+v", keptTail[0])
+	}
+	if !historyContains(keptTail, "FINAL_ACTIVE_TURN") {
+		t.Fatalf("expected final active user turn preserved in kept tail")
+	}
+}
+
+func TestCompressTruncatesWhenPostCompressExceedsTarget(t *testing.T) {
+	t.Parallel()
+
+	// Construct history where summary + kept tail still exceeds a tight TargetTokens.
+	history := []Message{
+		msg("user", strings.Repeat("old ", 2_000)),
+		msg("model", strings.Repeat("oldreply ", 2_000)),
+		msg("user", strings.Repeat("mid1 ", 1_000)),
+		msg("model", strings.Repeat("mid1reply ", 1_000)),
+		msg("user", "current small prompt"),
+	}
+	bigSnap := "<state_snapshot>" + strings.Repeat("summary ", 800) + "</state_snapshot>"
+	q := &queuedSummarizer{responses: []string{bigSnap, bigSnap}}
+	c := &Compressor{
+		Summarize:         q.fn,
+		OutputDir:         t.TempDir(),
+		CompressionPrompt: DefaultCompressionPrompt,
+	}
+
+	orig := EstimateTokens(flattenParts(history))
+	const target = 2_200
+	res, err := c.Compress(context.Background(), CompressOptions{
+		History:            history,
+		Force:              true,
+		OriginalTokenCount: orig,
+		EffectiveLimit:     10_000,
+		TargetTokens:       target,
+		PreserveFraction:   0.5,
+	})
+	if err != nil {
+		t.Fatalf("Compress: %v", err)
+	}
+	if res.Info.Status != Compressed {
+		t.Fatalf("status = %v, want Compressed", res.Info.Status)
+	}
+	if res.Info.NewTokenCount > target {
+		t.Fatalf("NewTokenCount = %d, want <= target %d", res.Info.NewTokenCount, target)
+	}
+	if !historyContains(res.NewHistory, "current small prompt") {
+		t.Fatalf("expected current turn preserved after post-compression truncation")
+	}
+}

@@ -85,6 +85,10 @@ type RoundTelemetry struct {
 	// when PrefixBreakReason is non-empty. Omitted when zero-value.
 	PrefixBreak       int    `json:"prefixBreak,omitempty"`
 	PrefixBreakReason string `json:"prefixBreakReason,omitempty"`
+	// EstimateScale is the active chars/4 tokenizer calibration multiplier at
+	// the end of the round, persisted so a resumed session using the same
+	// provider and model seeds turn-one budget estimation immediately.
+	EstimateScale float64 `json:"estimateScale,omitempty"`
 }
 
 // ToolResultTelemetry carries per-tool execution telemetry.
@@ -182,6 +186,25 @@ type RewindRecord struct {
 	RewindTo string `json:"$rewindTo"`
 }
 
+// CompactionMarker records an append-only context-compaction checkpoint inside
+// the session JSONL (`{"$compact":{...}}`). Raw MessageRecords stay untouched
+// on disk for UI transcripts, /chat search, and trajectory export; only
+// ConvertToProviderHistory honors the latest surviving marker on resume.
+type CompactionMarker struct {
+	Timestamp string `json:"timestamp"`
+	Summary   string `json:"summary,omitempty"`
+	Keep      int    `json:"keep"`
+	Reason    string `json:"reason,omitempty"` // "auto" | "manual" | "truncation" | "overflow"
+	// MessageIndex is populated on load (not written to JSONL): the index into
+	// ConversationRecord.Messages immediately after which this marker appeared.
+	MessageIndex int `json:"-"`
+}
+
+// CompactRecord wraps CompactionMarker under the "$compact" JSONL routing key.
+type CompactRecord struct {
+	Compact CompactionMarker `json:"$compact"`
+}
+
 // ConversationRecord is the fully loaded in-memory view of a session.
 type ConversationRecord struct {
 	SessionID       string
@@ -218,8 +241,11 @@ type ConversationRecord struct {
 	Archived bool
 	// Temporary is true when the chat is marked for deletion on close.
 	Temporary bool
-	Events    []EventRecord
-	Messages  []MessageRecord
+	// LastCompaction is the latest surviving $compact checkpoint, or nil when
+	// the session has never been compacted (or was rewound past its marker).
+	LastCompaction *CompactionMarker
+	Events         []EventRecord
+	Messages       []MessageRecord
 }
 
 // SessionInfo is the display/selection view of a session (used for listing).

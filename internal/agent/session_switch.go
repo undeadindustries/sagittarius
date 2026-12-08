@@ -167,6 +167,7 @@ func (r *Runner) restoreSwitchedState(rec *session.ConversationRecord) {
 	r.resetSessionScopedRuntime()
 	history := session.ConvertToProviderHistory(rec)
 	r.ReplaceHistory(history, rec.SessionGrants)
+	r.SeedCalibrationFromRecord(rec)
 	r.restoreStandingState(rec)
 	r.autoTitleMu.Lock()
 	r.autoTitleDone = strings.TrimSpace(rec.Summary) != ""

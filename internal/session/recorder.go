@@ -476,6 +476,33 @@ func (r *Recorder) RecordEvent(eventType string, data map[string]interface{}) {
 	}
 }
 
+// RecordCompaction appends a $compact checkpoint marker to the session JSONL so
+// resuming a compacted session rebuilds the summarized provider history instead
+// of replaying every raw historical turn. summary is the raw snapshot text (or
+// empty for pure truncation/overflow drops), keep is the number of raw provider
+// messages retained before the marker, and reason classifies the trigger.
+func (r *Recorder) RecordCompaction(summary string, keep int, reason string) {
+	if r == nil || keep < 0 {
+		return
+	}
+	rec := CompactRecord{
+		Compact: CompactionMarker{
+			Timestamp: now(),
+			Summary:   summary,
+			Keep:      keep,
+			Reason:    reason,
+		},
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.disabled {
+		return
+	}
+	if err := r.appendLineLocked(rec); err != nil {
+		r.handleWriteError(err)
+	}
+}
+
 // record appends a message record and updates lastUpdated in the file.
 func (r *Recorder) record(msg MessageRecord) {
 	r.mu.Lock()

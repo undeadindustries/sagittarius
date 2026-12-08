@@ -19,6 +19,13 @@ const (
 	DefaultLocalCompressionThreshold = 0.4
 	// DefaultLocalPreserveFraction is the fraction of recent history kept raw.
 	DefaultLocalPreserveFraction = 0.2
+	// DefaultMaxKeptBudgetFraction caps the raw tail kept after compression at
+	// 30% of EffectiveLimit so resuming a multi-million-token session cannot
+	// retain a 20% slice that exceeds the context window on its own.
+	DefaultMaxKeptBudgetFraction = 0.30
+	// defaultPostCompressTargetFraction is the post-compression fit ceiling as a
+	// fraction of EffectiveLimit when TargetTokens is unset.
+	defaultPostCompressTargetFraction = 0.70
 	// compressionFunctionResponseTokenBudget caps preserved tool-response tokens.
 	compressionFunctionResponseTokenBudget = 50_000
 	// DefaultTruncateToolOutputThreshold is the char budget for budget truncation.
@@ -54,6 +61,12 @@ type CompressionInfo struct {
 	// ChunksDropped is how many oldest summarizer chunks were skipped when
 	// the history needed more than maxSummarizerPasses.
 	ChunksDropped int
+	// Summary is the raw <state_snapshot> text produced by the summarizer
+	// (unframed) when Status == Compressed, for durable session compaction.
+	Summary string
+	// KeptCount is the number of raw trailing messages retained after the
+	// summary/ack pair when Status == Compressed.
+	KeptCount int
 }
 
 // CompressionResult carries the (possibly nil) new history and its info.
@@ -105,6 +118,14 @@ type CompressOptions struct {
 	EffectiveLimit int
 	// PreserveFraction is the fraction of recent history kept raw.
 	PreserveFraction float64
+	// MaxKeptTokens caps the token budget of the raw tail kept after
+	// compression. Zero uses DefaultMaxKeptBudgetFraction * EffectiveLimit.
+	MaxKeptTokens int
+	// TargetTokens is the post-compression token ceiling; if the compressed
+	// result exceeds it, TruncateHistoryToFit trims whole turns between the
+	// summary/ack pair and the current turn. Zero uses
+	// defaultPostCompressTargetFraction * EffectiveLimit.
+	TargetTokens int
 	// HasFailedAttempt skips re-summarization after a prior failure.
 	HasFailedAttempt bool
 }
@@ -143,6 +164,15 @@ func (c *Compressor) Compress(ctx context.Context, opts CompressOptions) (Compre
 	if err != nil {
 		return CompressionResult{}, fmt.Errorf("compression split point: %w", err)
 	}
+	maxKept := opts.MaxKeptTokens
+	if maxKept <= 0 && opts.EffectiveLimit > 0 {
+		maxKept = int(float64(opts.EffectiveLimit) * DefaultMaxKeptBudgetFraction)
+	}
+	if maxKept > 0 {
+		if budgetSplit := findBudgetSplitPoint(truncated, maxKept, estimate); budgetSplit > split {
+			split = budgetSplit
+		}
+	}
 	historyToCompress := truncated[:split]
 	historyToKeep := truncated[split:]
 	if len(historyToCompress) == 0 {
@@ -163,7 +193,20 @@ func (c *Compressor) Compress(ctx context.Context, opts CompressOptions) (Compre
 	}
 
 	extraHistory := buildCompressedHistory(finalSummary, historyToKeep)
-	newTokenCount := c.requestTokenCounter()(flattenParts(extraHistory))
+	counter := c.requestTokenCounter()
+	newTokenCount := counter(flattenParts(extraHistory))
+
+	fitTarget := opts.TargetTokens
+	if fitTarget <= 0 && opts.EffectiveLimit > 0 {
+		fitTarget = int(float64(opts.EffectiveLimit) * defaultPostCompressTargetFraction)
+	}
+	if fitTarget > 0 && newTokenCount > fitTarget {
+		truncRes := TruncateHistoryToFit(extraHistory, fitTarget, counter)
+		if truncRes.DroppedCount > 0 {
+			extraHistory = truncRes.NewHistory
+			newTokenCount = truncRes.NewTokenCount
+		}
+	}
 
 	if newTokenCount > original {
 		return CompressionResult{Info: CompressionInfo{
@@ -173,6 +216,10 @@ func (c *Compressor) Compress(ctx context.Context, opts CompressOptions) (Compre
 			ChunksDropped:      dropped,
 		}}, nil
 	}
+	keptCount := 0
+	if len(extraHistory) > preserveLeadingEntries {
+		keptCount = len(extraHistory) - preserveLeadingEntries
+	}
 	return CompressionResult{
 		NewHistory: extraHistory,
 		Info: CompressionInfo{
@@ -180,6 +227,8 @@ func (c *Compressor) Compress(ctx context.Context, opts CompressOptions) (Compre
 			NewTokenCount:      newTokenCount,
 			Status:             Compressed,
 			ChunksDropped:      dropped,
+			Summary:            finalSummary,
+			KeptCount:          keptCount,
 		},
 	}, nil
 }
@@ -419,6 +468,57 @@ func FindCompressSplitPoint(contents []Message, fraction float64) (int, error) {
 	return lastSplitPoint, nil
 }
 
+// findBudgetSplitPoint returns the earliest turn-opening user message index i
+// such that contents[i:] fits within maxTailTokens. It never splits a
+// functionCall from its functionResponse, and it never advances past the last
+// turn-opening user message (AD-143 protected current turn) — an oversized
+// current turn stays intact for CapOversizedMessages.
+func findBudgetSplitPoint(contents []Message, maxTailTokens int, estimate EstimateFn) int {
+	if len(contents) == 0 || maxTailTokens <= 0 || estimate == nil {
+		return 0
+	}
+
+	var splitPoints []int
+	for i := range contents {
+		if contents[i].Role == RoleUser && !hasFunctionResponse(contents[i]) {
+			splitPoints = append(splitPoints, i)
+		}
+	}
+	if len(splitPoints) == 0 {
+		if last := contents[len(contents)-1]; last.Role == RoleModel && !hasFunctionCall(last) {
+			return len(contents)
+		}
+		return 0
+	}
+
+	// Walk backward from the latest turn boundary to include as many recent
+	// whole turns as fit within maxTailTokens, stopping if adding one more
+	// turn exceeds the budget. Always keep at least the latest user turn
+	// unless history already ends on a completed model reply.
+	best := splitPoints[len(splitPoints)-1]
+	tokens := 0
+	for idx := len(contents) - 1; idx >= 0; idx-- {
+		tokens += estimate(contents[idx].Parts)
+		if contents[idx].Role == RoleUser && !hasFunctionResponse(contents[idx]) {
+			if tokens <= maxTailTokens {
+				best = idx
+			} else {
+				break
+			}
+		}
+	}
+
+	// Mirror FindCompressSplitPoint: when history ends on a plain model text
+	// reply (for example manual /compress between turns) and even that final
+	// turn exceeds maxTailTokens, allow compressing the entire history.
+	if best == splitPoints[len(splitPoints)-1] && tokens > maxTailTokens {
+		if last := contents[len(contents)-1]; last.Role == RoleModel && !hasFunctionCall(last) {
+			return len(contents)
+		}
+	}
+	return best
+}
+
 // formatTruncatedToolOutput shows the first 20% and last 80% of maxChars with a
 // marker in between. Ported verbatim from fileUtils.formatTruncatedToolOutput,
 // including the thousands-separated counts used by the fork's golden tests.
@@ -452,6 +552,40 @@ func functionResponseString(fr *FunctionResponse) string {
 		return ""
 	}
 	return string(b)
+}
+
+// BuildCompactedHistory constructs a compressed conversation history consisting
+// of the reference-framed summary user message, the canned assistant ack, and
+// keep (with reasoning stripped prior to the latest user turn). Session resume
+// calls this so $compact checkpoints produce the exact structure Compressor.Compress emits.
+func BuildCompactedHistory(summary string, keep []Message) []Message {
+	return buildCompressedHistory(summary, keep)
+}
+
+// ExtractCompactedSummary returns the raw summary payload inside history[0]
+// when history starts with a reference-framed compression summary and canned
+// assistant ack, or ("", false) when history does not begin with a summary pair.
+func ExtractCompactedSummary(history []Message) (string, bool) {
+	if len(history) < 2 || history[0].Role != RoleUser || history[1].Role != RoleModel {
+		return "", false
+	}
+	if len(history[1].Parts) != 1 || history[1].Parts[0].Text != compressedSummaryAck {
+		return "", false
+	}
+	if len(history[0].Parts) == 0 {
+		return "", false
+	}
+	text := history[0].Parts[0].Text
+	const prefix = compressedSummaryPrefix + "\n\n"
+	const suffix = "\n\n" + compressedSummaryEndMarker
+	if !strings.HasPrefix(text, prefix) || !strings.HasSuffix(text, suffix) {
+		return "", false
+	}
+	inner := text[len(prefix) : len(text)-len(suffix)]
+	if inner == "" {
+		return "", false
+	}
+	return inner, true
 }
 
 func buildCompressedHistory(summary string, keep []Message) []Message {

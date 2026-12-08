@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"regexp"
+	"strconv"
 	"strings"
 
 	"google.golang.org/genai"
@@ -42,6 +44,111 @@ func (e *httpStatusError) Error() string {
 	return fmt.Sprintf("provider request failed: HTTP %d", e.Status)
 }
 
+// ContextOverflowError is a context-window rejection that carries the
+// provider-reported prompt size and window limit when stated in the error
+// message. The exact counts let the runner recalibrate its token estimator and
+// truncate to a precise target instead of blindly halving history.
+type ContextOverflowError struct {
+	Actual int   // provider-counted input tokens, 0 when not stated
+	Limit  int   // provider context window, 0 when not stated
+	Err    error // underlying formatted error shown to the user
+}
+
+// Error returns the underlying user-facing error message.
+func (e *ContextOverflowError) Error() string {
+	if e == nil || e.Err == nil {
+		return ErrContextOverflow.Error()
+	}
+	return e.Err.Error()
+}
+
+// Unwrap exposes both ErrContextOverflow and the underlying error to errors.Is/As.
+func (e *ContextOverflowError) Unwrap() []error {
+	if e == nil || e.Err == nil {
+		return []error{ErrContextOverflow}
+	}
+	return []error{ErrContextOverflow, e.Err}
+}
+
+// OverflowTokens extracts the provider-reported prompt size and context window
+// from err when available. ok is true when at least Actual or Limit is positive.
+func OverflowTokens(err error) (actual, limit int, ok bool) {
+	if err == nil {
+		return 0, 0, false
+	}
+	var overErr *ContextOverflowError
+	if errors.As(err, &overErr) && overErr != nil && (overErr.Actual > 0 || overErr.Limit > 0) {
+		return overErr.Actual, overErr.Limit, true
+	}
+	actual, limit = parseOverflowTokens(err.Error())
+	return actual, limit, actual > 0 || limit > 0
+}
+
+var (
+	// Gemini: "The input token count exceeds the maximum number of tokens allowed (1048576); input token count: 1075339."
+	// Also handles "(1048576)" limit + "input token count (1075339)" variants.
+	reGeminiAllowedLimit = regexp.MustCompile(`(?i)maximum number of tokens allowed\s*\((\d+)\)`)
+	reGeminiActualInput  = regexp.MustCompile(`(?i)input token count[:\s(]+(\d+)`)
+
+	// OpenAI / OpenRouter / vLLM:
+	// "maximum context length is 128000 tokens. However, your messages resulted in 130000 tokens"
+	// "maximum context length is 32768 tokens ... you requested 40000 tokens"
+	reOpenAILimit  = regexp.MustCompile(`(?i)maximum context length is\s+(\d+)`)
+	reOpenAIActual = regexp.MustCompile(`(?i)(?:resulted in|you requested|passed)\s+(\d+)\s+tokens`)
+
+	// Anthropic / OpenRouter:
+	// "prompt is too long: 210000 tokens > 200000 maximum"
+	reAnthropicPair = regexp.MustCompile(`(?i)prompt is too long:\s*(\d+)\s*tokens\s*>\s*(\d+)`)
+
+	// Generic vLLM / llama-server:
+	// "45000 tokens exceeds the context window of 32768"
+	reExceedsWindowPair = regexp.MustCompile(`(?i)(\d+)\s*tokens?\s+exceeds\s+(?:the\s+)?(?:maximum\s+)?context\s+(?:window|length)(?:\s+of)?\s+(\d+)`)
+)
+
+func parseOverflowTokens(msg string) (actual, limit int) {
+	if m := reGeminiAllowedLimit.FindStringSubmatch(msg); len(m) == 2 {
+		limit = parsePositiveInt(m[1])
+	}
+	if m := reGeminiActualInput.FindStringSubmatch(msg); len(m) == 2 {
+		actual = parsePositiveInt(m[1])
+	}
+	if actual > 0 || limit > 0 {
+		return actual, limit
+	}
+
+	if m := reAnthropicPair.FindStringSubmatch(msg); len(m) == 3 {
+		return parsePositiveInt(m[1]), parsePositiveInt(m[2])
+	}
+	if m := reExceedsWindowPair.FindStringSubmatch(msg); len(m) == 3 {
+		return parsePositiveInt(m[1]), parsePositiveInt(m[2])
+	}
+
+	if m := reOpenAILimit.FindStringSubmatch(msg); len(m) == 2 {
+		limit = parsePositiveInt(m[1])
+	}
+	if m := reOpenAIActual.FindStringSubmatch(msg); len(m) == 2 {
+		actual = parsePositiveInt(m[1])
+	}
+	return actual, limit
+}
+
+func parsePositiveInt(s string) int {
+	n, err := strconv.Atoi(s)
+	if err != nil || n <= 0 {
+		return 0
+	}
+	return n
+}
+
+func wrapContextOverflow(msg string) error {
+	actual, limit := parseOverflowTokens(msg)
+	return &ContextOverflowError{
+		Actual: actual,
+		Limit:  limit,
+		Err:    fmt.Errorf("%w: %s", ErrContextOverflow, msg),
+	}
+}
+
 // IsContextOverflow reports whether err indicates the request exceeded the
 // provider's context window.
 func IsContextOverflow(err error) bool {
@@ -66,7 +173,9 @@ func isOverflowMessage(lower string) bool {
 		strings.Contains(lower, "request is too large for model") ||
 		strings.Contains(lower, "input is too long") ||
 		strings.Contains(lower, "token limit exceeded") ||
-		strings.Contains(lower, "exceeded token limit")
+		strings.Contains(lower, "exceeded token limit") ||
+		strings.Contains(lower, "exceeds the maximum number of tokens") ||
+		(strings.Contains(lower, "input token count") && strings.Contains(lower, "exceed"))
 }
 
 // MapAPIError converts genai transport errors into user-facing provider errors.
@@ -95,7 +204,7 @@ func MapAPIError(err error) error {
 		strings.Contains(msg, "model") && strings.Contains(msg, "404"):
 		return fmt.Errorf("%w: verify the model name in settings or /model", ErrModelNotFound)
 	case isOverflowMessage(msg):
-		return fmt.Errorf("%w: %s", ErrContextOverflow, err.Error())
+		return wrapContextOverflow(err.Error())
 	}
 
 	return fmt.Errorf("gemini request failed: %w", err)
@@ -130,7 +239,7 @@ func mapAPIError(apiErr genai.APIError) error {
 			return fmt.Errorf("%w: %s", ErrInvalidAPIKey, msg)
 		}
 		if isOverflowMessage(strings.ToLower(msg)) {
-			return fmt.Errorf("%w: %s", ErrContextOverflow, msg)
+			return wrapContextOverflow(msg)
 		}
 	case "NOT_FOUND":
 		return fmt.Errorf("%w: %s", ErrModelNotFound, msg)
@@ -163,7 +272,7 @@ func mapHTTPError(status int, body string) error {
 			msg = "request payload too large"
 		}
 		if isOverflowMessage(lower) {
-			return fmt.Errorf("%w: %s", ErrContextOverflow, msg)
+			return wrapContextOverflow(msg)
 		}
 		return fmt.Errorf("%w: %s", ErrPayloadTooLarge, msg)
 	case 429:
@@ -181,7 +290,7 @@ func mapHTTPError(status int, body string) error {
 		return fmt.Errorf("%w: %s", ErrInvalidAPIKey, msg)
 	}
 	if isOverflowMessage(lower) {
-		return fmt.Errorf("%w: %s", ErrContextOverflow, msg)
+		return wrapContextOverflow(msg)
 	}
 	return &httpStatusError{Status: status, Message: msg}
 }

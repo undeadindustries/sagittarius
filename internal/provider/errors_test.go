@@ -4,6 +4,8 @@ import (
 	"errors"
 	"strings"
 	"testing"
+
+	"google.golang.org/genai"
 )
 
 func TestIsContextOverflowClassification(t *testing.T) {
@@ -62,6 +64,12 @@ func TestIsContextOverflowClassification(t *testing.T) {
 			status:   429,
 			body:     `{"error":{"message":"rate limit exceeded"}}`,
 			wantOver: false,
+		},
+		{
+			name:     "gemini maximum number of tokens allowed",
+			status:   400,
+			body:     `{"error":{"message":"The input token count exceeds the maximum number of tokens allowed (1048576); input token count: 1075339."}}`,
+			wantOver: true,
 		},
 	}
 
@@ -137,6 +145,99 @@ func TestMapHTTPErrorStatusAndNeutralCopy(t *testing.T) {
 			}
 			if tc.rejectSub != "" && strings.Contains(strings.ToLower(err.Error()), tc.rejectSub) {
 				t.Fatalf("err = %q, must not mention %q", err.Error(), tc.rejectSub)
+			}
+		})
+	}
+}
+
+func TestOverflowTokensExtraction(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name       string
+		err        error
+		wantOver   bool
+		wantOK     bool
+		wantActual int
+		wantLimit  int
+	}{
+		{
+			name: "gemini APIError exact incident",
+			err: MapAPIError(genai.APIError{
+				Code:    400,
+				Status:  "INVALID_ARGUMENT",
+				Message: "The input token count exceeds the maximum number of tokens allowed (1048576); input token count: 1075339.",
+			}),
+			wantOver:   true,
+			wantOK:     true,
+			wantActual: 1075339,
+			wantLimit:  1048576,
+		},
+		{
+			name:       "openai context_length_exceeded",
+			err:        mapHTTPError(400, `{"error":{"message":"This model's maximum context length is 128000 tokens. However, your messages resulted in 130000 tokens."}}`),
+			wantOver:   true,
+			wantOK:     true,
+			wantActual: 130000,
+			wantLimit:  128000,
+		},
+		{
+			name:       "openai you requested variant",
+			err:        mapHTTPError(400, `{"error":{"message":"This model's maximum context length is 32768 tokens. However, you requested 40000 tokens (36000 in the messages, 4000 in the completion)."}}`),
+			wantOver:   true,
+			wantOK:     true,
+			wantActual: 40000,
+			wantLimit:  32768,
+		},
+		{
+			name:       "anthropic prompt is too long",
+			err:        mapHTTPError(400, `{"error":{"message":"prompt is too long: 210000 tokens > 200000 maximum"}}`),
+			wantOver:   true,
+			wantOK:     true,
+			wantActual: 210000,
+			wantLimit:  200000,
+		},
+		{
+			name:       "vllm exceeds context window",
+			err:        mapHTTPError(400, `{"error":{"message":"request is too large for model: 45000 tokens exceeds the context window of 32768"}}`),
+			wantOver:   true,
+			wantOK:     true,
+			wantActual: 45000,
+			wantLimit:  32768,
+		},
+		{
+			name:       "overflow without counts",
+			err:        mapHTTPError(400, `{"error":{"message":"too many tokens in request"}}`),
+			wantOver:   true,
+			wantOK:     false,
+			wantActual: 0,
+			wantLimit:  0,
+		},
+		{
+			name: "non-overflow gemini 400 INVALID_ARGUMENT",
+			err: MapAPIError(genai.APIError{
+				Code:    400,
+				Status:  "INVALID_ARGUMENT",
+				Message: "Function call is missing a thought_signature in functionCall parts.",
+			}),
+			wantOver: false,
+			wantOK:   false,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			if got := IsContextOverflow(tc.err); got != tc.wantOver {
+				t.Fatalf("IsContextOverflow(%v) = %v, want %v", tc.err, got, tc.wantOver)
+			}
+			if tc.wantOver && !errors.Is(tc.err, ErrContextOverflow) {
+				t.Fatalf("expected errors.Is(err, ErrContextOverflow), got %v", tc.err)
+			}
+			actual, limit, ok := OverflowTokens(tc.err)
+			if ok != tc.wantOK || actual != tc.wantActual || limit != tc.wantLimit {
+				t.Fatalf("OverflowTokens(%v) = (%d, %d, %v), want (%d, %d, %v)",
+					tc.err, actual, limit, ok, tc.wantActual, tc.wantLimit, tc.wantOK)
 			}
 		})
 	}

@@ -509,4 +509,70 @@ func TestManagerCalibrationAndDynamicReservedTokens(t *testing.T) {
 	if got := m.EstimateTokens(sample); got != 1000 {
 		t.Fatalf("after reset EstimateTokens = %d, want 1000", got)
 	}
+
+	// SeedCalibration sets scale directly and survives until ObserveUsage updates it.
+	m.SeedCalibration(1.4)
+	if got := m.EstimateTokens(sample); got != 1400 {
+		t.Fatalf("seeded EstimateTokens = %d, want 1400", got)
+	}
+
+	// ObserveOverflow jumps immediately without EMA damping and never lowers scale.
+	m.ObserveOverflow(1000, 1800)
+	if got := m.EstimateTokens(sample); got != 1800 {
+		t.Fatalf("post-overflow EstimateTokens = %d, want 1800", got)
+	}
+	m.ObserveOverflow(1000, 1200)
+	if got := m.EstimateTokens(sample); got != 1800 {
+		t.Fatalf("lower overflow sample must not reduce scale; got %d, want 1800", got)
+	}
+}
+
+func TestManagerIncludesRequestOverheadInCompressionTrigger(t *testing.T) {
+	t.Parallel()
+
+	// BudgetLimit = 10,000 * 1.0 = 10,000. CompressionThreshold = 0.5 (5,000 tokens).
+	// History alone is ~4,500 tokens (< 5,000), so without RequestOverheadFn it
+	// would not compress. Adding 1,000 tokens of system+tools overhead pushes
+	// total prompt tokens to ~5,500 (>= 5,000) and triggers compression.
+	history := []Message{
+		msg("user", strings.Repeat("a", 8_000)),  // 2,000 tokens
+		msg("model", strings.Repeat("b", 8_000)), // 2,000 tokens
+		msg("user", strings.Repeat("c", 2_000)),  // 500 tokens
+	}
+
+	qNoOverhead := &queuedSummarizer{responses: []string{"<state_snapshot>s</state_snapshot>", "<state_snapshot>s</state_snapshot>"}}
+	mNoOverhead := NewManager(ManagerConfig{
+		Enabled:              true,
+		ContextLimit:         10_000,
+		EstimateSafetyFactor: 1.0,
+		CompressionThreshold: 0.5,
+		Summarize:            qNoOverhead.fn,
+	})
+	_, repNo, err := mNoOverhead.PrepareTurnWithReport(context.Background(), cloneHistory(history), 0)
+	if err != nil {
+		t.Fatalf("PrepareTurnWithReport without overhead: %v", err)
+	}
+	if repNo.Compressed {
+		t.Fatal("expected no compression when history alone is below threshold")
+	}
+
+	qWithOverhead := &queuedSummarizer{responses: []string{"<state_snapshot>s</state_snapshot>", "<state_snapshot>s</state_snapshot>"}}
+	mWithOverhead := NewManager(ManagerConfig{
+		Enabled:              true,
+		ContextLimit:         10_000,
+		EstimateSafetyFactor: 1.0,
+		CompressionThreshold: 0.5,
+		RequestOverheadFn:    func() int { return 1_000 },
+		Summarize:            qWithOverhead.fn,
+	})
+	_, repWith, err := mWithOverhead.PrepareTurnWithReport(context.Background(), cloneHistory(history), 0)
+	if err != nil {
+		t.Fatalf("PrepareTurnWithReport with overhead: %v", err)
+	}
+	if !repWith.Compressed {
+		t.Fatal("expected compression when history + request overhead exceeds threshold")
+	}
+	if repWith.CompressionInfo.Summary != "<state_snapshot>s</state_snapshot>" {
+		t.Fatalf("CompressionInfo.Summary = %q", repWith.CompressionInfo.Summary)
+	}
 }

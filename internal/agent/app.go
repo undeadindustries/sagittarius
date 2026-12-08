@@ -2164,6 +2164,7 @@ func (h *appHooks) ResumeCheckpoint(ctx context.Context, tag string) (string, []
 	}
 	history := session.ConvertToProviderHistory(record)
 	h.app.runner.ReplaceHistory(history, record.SessionGrants)
+	h.app.runner.SeedCalibrationFromRecord(record)
 	h.app.runner.RotateSession()
 
 	var b strings.Builder

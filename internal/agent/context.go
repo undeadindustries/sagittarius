@@ -28,12 +28,10 @@ const (
 	ejectionMinTokensPerCall = 200
 )
 
-// NewContextManager builds the Phase 11 context manager for the active provider.
-//
-// It returns nil unless the active provider uses the openai-chat wire format
-// (the fork's isLocalMode). Gemini-native and openai-responses paths are never
-// masked or compressed client-side (AD-014/AD-015), so the runner treats a nil
-// manager as a pure pass-through.
+// NewContextManager builds the client-side context manager for the active
+// provider. It is enabled for stateless wire formats (openai-chat, gemini, and
+// anthropic) and returns nil only when context management is disabled (such as
+// openai-responses, which chains state server-side via previous_response_id).
 //
 // Compression uses the active provider model only (no secondary/per-utility
 // routing); a nil generator disables compression while masking and ejection

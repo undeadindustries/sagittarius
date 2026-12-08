@@ -32,6 +32,7 @@ func loadSessionWithLimit(filePath string, maxLineBytes int) (*ConversationRecor
 	var meta MetadataRecord
 	var messages []MessageRecord
 	var events []EventRecord
+	var compaction *CompactionMarker
 
 	reader := bufio.NewReaderSize(f, sessionReadBufferBytes)
 	for {
@@ -43,7 +44,7 @@ func loadSessionWithLimit(filePath string, maxLineBytes int) (*ConversationRecor
 			return nil, fmt.Errorf("session: read %s: %w", filePath, readErr)
 		}
 		if line != "" {
-			parseLineWithEvents(line, &meta, &messages, &events)
+			parseLineWithEvents(line, &meta, &messages, &events, &compaction)
 		}
 		if errors.Is(readErr, io.EOF) {
 			break
@@ -77,6 +78,7 @@ func loadSessionWithLimit(filePath string, maxLineBytes int) (*ConversationRecor
 		Scratchpad:      derefString(meta.Scratchpad),
 		Archived:        derefBool(meta.Archived),
 		Temporary:       derefBool(meta.Temporary),
+		LastCompaction:  compaction,
 		Events:          events,
 		Messages:        messages,
 	}, nil
@@ -109,8 +111,8 @@ func derefConstraints(p *[]string) []string {
 	return *p
 }
 
-// parseLineWithEvents interprets one JSONL line, updating meta, messages, and events.
-func parseLineWithEvents(line string, meta *MetadataRecord, messages *[]MessageRecord, events *[]EventRecord) {
+// parseLineWithEvents interprets one JSONL line, updating meta, messages, events, and compaction.
+func parseLineWithEvents(line string, meta *MetadataRecord, messages *[]MessageRecord, events *[]EventRecord, compaction **CompactionMarker) {
 	var raw map[string]json.RawMessage
 	if err := json.Unmarshal([]byte(line), &raw); err != nil {
 		return // skip unparseable lines
@@ -127,11 +129,30 @@ func parseLineWithEvents(line string, meta *MetadataRecord, messages *[]MessageR
 		return
 	}
 
+	// $compact: context-compaction checkpoint marker.
+	if cmpRaw, ok := raw["$compact"]; ok {
+		if compaction != nil {
+			var cm CompactionMarker
+			if err := json.Unmarshal(cmpRaw, &cm); err == nil {
+				if cm.Keep < 0 || (cm.Summary == "" && cm.Keep == 0) {
+					slog.Warn("session: ignoring malformed $compact marker", "keep", cm.Keep, "reason", cm.Reason)
+					return
+				}
+				cm.MessageIndex = len(*messages)
+				*compaction = &cm
+			}
+		}
+		return
+	}
+
 	// $rewindTo: remove messages from rewind point onwards.
 	if rwRaw, ok := raw["$rewindTo"]; ok {
 		var id string
 		if err := json.Unmarshal(rwRaw, &id); err == nil && id != "" {
 			applyRewind(messages, id)
+			if compaction != nil && *compaction != nil && len(*messages) < (*compaction).MessageIndex {
+				*compaction = nil
+			}
 		}
 		return
 	}

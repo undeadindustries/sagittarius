@@ -73,6 +73,10 @@ and falls back to a static table for OpenAI-direct ids. The discovered limit is
 written to `providers.<id>.contextLimit` **only when the user has not pinned it**
 (tracked by `contextLimitUserSet`).
 
+### Context compression and overflow recovery
+
+When chat history plus the system prompt and tool schemas crosses the compression threshold, Sagittarius summarizes older turns. It keeps at most 30% of the budget window as raw recent turns. Each compaction appends a `$compact` checkpoint to the session file while keeping the full transcript on disk for UI history, search, and trajectory export. Resuming a session rebuilds the compacted history and restores the learned token-to-character ratio. If a provider rejects a request for exceeding its window, Sagittarius reads the reported token count, updates its estimator, trims older turns, and retries once.
+
 ## Variants
 
 A **variant** controls prompt size.

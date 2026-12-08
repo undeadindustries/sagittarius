@@ -5,12 +5,14 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
 	"time"
 
 	"github.com/undeadindustries/sagittarius/internal/config"
+	"github.com/undeadindustries/sagittarius/internal/contextmgmt"
 	"github.com/undeadindustries/sagittarius/internal/provider"
 )
 
@@ -128,14 +130,81 @@ func (m *Manager) SessionID() string {
 //   - model messages become provider.RoleModel; their function calls are inlined
 //   - function responses are emitted as a following provider.RoleUser message
 //
-// The recorder already persists real tool results as the user message that
-// follows a model turn's function calls (see Recorder.RecordFunctionResponses),
-// so this function does not synthesize placeholder outputs from msg.ToolCalls —
-// doing so would duplicate the function-response turn on resume.
+// When record.LastCompaction is present, records prior to the marker are
+// compacted to the last Keep raw provider messages (snapped forward to a safe
+// turn-opening user boundary so a tool call is never separated from its
+// response) prefixed by [summary, ack] when Summary is non-empty, followed by
+// every record recorded after the marker. If the marker cannot be satisfied,
+// ConvertToProviderHistory logs a warning and falls back to full replay.
 func ConvertToProviderHistory(record *ConversationRecord) []provider.Message {
+	if record == nil {
+		return nil
+	}
+	if cmp := record.LastCompaction; cmp != nil {
+		if compacted, ok := convertCompactedHistory(record.Messages, cmp); ok {
+			return compacted
+		}
+		slog.Warn("session: falling back to full history replay; $compact marker out of range",
+			"sessionId", record.SessionID, "keep", cmp.Keep, "markerIndex", cmp.MessageIndex, "messages", len(record.Messages))
+	}
+	return convertMessagesToProviderHistory(record.Messages)
+}
+
+func convertCompactedHistory(messages []MessageRecord, cmp *CompactionMarker) ([]provider.Message, bool) {
+	if cmp.Keep < 0 || cmp.MessageIndex < 0 || cmp.MessageIndex > len(messages) {
+		return nil, false
+	}
+	if cmp.Summary == "" && cmp.Keep == 0 {
+		return nil, false
+	}
+
+	pre := convertMessagesToProviderHistory(messages[:cmp.MessageIndex])
+	post := convertMessagesToProviderHistory(messages[cmp.MessageIndex:])
+
+	if cmp.Keep > len(pre) {
+		return nil, false
+	}
+
+	var tail []provider.Message
+	if cmp.Keep > 0 {
+		start := len(pre) - cmp.Keep
+		// Snap forward to a safe turn-opening user message so resumed history
+		// never begins on a model message or an orphaned functionResponse.
+		for start < len(pre) && !isTurnOpeningUserMessage(pre[start]) {
+			start++
+		}
+		tail = pre[start:]
+	}
+
+	var out []provider.Message
+	if cmp.Summary != "" {
+		out = contextmgmt.BuildCompactedHistory(cmp.Summary, tail)
+	} else {
+		if len(tail) == 0 && len(post) == 0 {
+			return nil, false
+		}
+		out = append(out, tail...)
+	}
+	out = append(out, post...)
+	return out, true
+}
+
+func isTurnOpeningUserMessage(m provider.Message) bool {
+	if m.Role != provider.RoleUser {
+		return false
+	}
+	for i := range m.Parts {
+		if m.Parts[i].FunctionResponse != nil {
+			return false
+		}
+	}
+	return true
+}
+
+func convertMessagesToProviderHistory(messages []MessageRecord) []provider.Message {
 	var history []provider.Message
 
-	for _, msg := range record.Messages {
+	for _, msg := range messages {
 		switch msg.Type {
 		case MessageTypeInfo, MessageTypeError, MessageTypeWarning:
 			continue

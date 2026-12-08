@@ -16,6 +16,12 @@ const (
 	// chars/4 estimates for Anthropic models using the Opus 4.7+/5.x tokenizer
 	// (~2.5 chars/token vs 4 chars/token) before live usage calibrates it.
 	anthropicDenseTokenizerScale = 1.5
+	// geminiColdStartTokenizerScale is the cold-start multiplier applied to
+	// chars/4 estimates on the Gemini wire before live usage calibrates it.
+	// Code- and JSON-heavy tool histories measure ~1.33x chars/4 on Gemini's
+	// SentencePiece tokenizer; 1.25 paired with the 0.85 budget safety factor
+	// covers ratios up to ~1.47 on turn one after a resume.
+	geminiColdStartTokenizerScale = 1.25
 	// maxReservedResponseDivisor caps ReservedResponseTokens at 1/4 of
 	// ContextLimit so a small manual window is never starved by max_tokens.
 	maxReservedResponseDivisor = 4
@@ -102,6 +108,9 @@ func ResolveContextManagement(settings *config.Settings, liveModel string) Conte
 		fallbackLimit = DefaultLocalContextLimit
 	}
 	cm.ContextLimit = resolveContextLimit(settings, providerID, modelForLookup, fallbackLimit)
+	if endpoint.WireFormat == config.WireFormatGemini {
+		cm.EstimateScale = geminiColdStartTokenizerScale
+	}
 	if endpoint.WireFormat == config.WireFormatAnthropic {
 		cm.ReservedResponseTokens = resolveAnthropicReservedResponseTokens(settings, providerID, modelForLookup, cm.ContextLimit)
 		if isAnthropicDenseTokenizerModel(modelForLookup) {
