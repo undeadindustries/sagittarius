@@ -62,7 +62,7 @@ test("reconcileSelectedPath, stepHunkIndex, and error classifiers", () => {
   assert.equal(isChangesConflictError(new Error("jsonrpc -32016: modified since agent wrote it")), true);
   assert.equal(isChangesStaleError(new Error("jsonrpc -32020: stale")), true);
   assert.equal(isTurnActiveError(new Error("jsonrpc -32021: active turn")), true);
-  assert.equal(formatUpgradeHostMessage("5090s"), "Update Sagittarius on 5090s to review changes.");
+  assert.equal(formatUpgradeHostMessage("remote-b"), "Update Sagittarius on remote-b to review changes.");
 
   const wt = filterWorktreeFiles(
     [{ path: "a.go", oldPath: "old.go", status: "renamed", additions: 0, deletions: 0 }],
@@ -93,24 +93,22 @@ test("ChangesClient drops stale responses across session switch and maps -32601 
   };
 
   const client = new ChangesClient(transport);
-  client.setContext("sess-1", { root: "/repo" }, "spark1");
+  client.setContext("sess-1", { root: "/workspace/repo1" }, "remote-a");
   const inflight = client.list();
 
   // Switch session mid-request -> stale response must resolve to null.
-  client.setContext("sess-2", { root: "/repo2" }, "5090s");
+  client.setContext("sess-2", { root: "/workspace/repo2" }, "remote-b");
   resolveFirst({ files: [], turns: [], enabled: true, rev: 1 });
   assert.equal(await inflight, null);
 
   // -32601 on brain-remote peer maps to ChangesHostUpgradeError.
   await assert.rejects(
     () => client.list(),
-    (err) => err instanceof ChangesHostUpgradeError && err.message.includes("5090s"),
+    (err) => err instanceof ChangesHostUpgradeError && err.message.includes("remote-b"),
   );
 });
 
-test("ChangesTab issues zero RPCs while panel is collapsed", async () => {
-  // Dynamically import ChangesTab with a counting transport to prove setContext
-  // and onChangesUpdated never fire RPCs when the right panel is collapsed.
+test("ChangesClient does not prefetch on setContext and stays silent while collapsed", async () => {
   let rpcCount = 0;
   const countingTransport = {
     changesList: async () => { rpcCount++; return { files: [], turns: [], enabled: true, rev: 1 }; },
@@ -121,8 +119,7 @@ test("ChangesTab issues zero RPCs while panel is collapsed", async () => {
     changesUndo: async () => { rpcCount++; return { paths: [], rev: 1 }; },
     fsGitDiff: async () => { rpcCount++; return { isRepo: false }; },
   };
-  // Verify ChangesClient itself does not prefetch on setContext.
   const cli = new ChangesClient(countingTransport);
-  cli.setContext("sess-collapsed", { root: "/Users/robs" }, "local");
+  cli.setContext("sess-collapsed", { root: "/workspace/project" }, "local");
   assert.equal(rpcCount, 0);
 });

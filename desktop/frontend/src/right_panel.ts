@@ -34,6 +34,7 @@ export interface PanelBodyTab {
   render(container: HTMLElement): void;
   refresh?(): void;
   onActivate?(): void;
+  onDeactivate?(): void;
   /** Optional guard called before user-initiated tab close (e.g. unsaved buffer prompt). */
   canClose?(): Promise<boolean>;
   dispose?(): void;
@@ -98,6 +99,7 @@ export class RightPanel {
   private readonly controllers = new Map<string, PanelBodyTab>();
   private readonly bodyContainers = new Map<string, HTMLDivElement>();
   private changesController: PanelBodyTab | null = null;
+  private lastActivatedTabId: string | null = null;
 
   private readonly railEl: HTMLElement;
   private readonly railPlanSlot: HTMLDivElement;
@@ -880,7 +882,16 @@ export class RightPanel {
 
     // Mount active tab's body container if needed and hide inactive containers.
     const activeCtrl = this.controllers.get(activeId);
-    if (!this.collapsed) {
+    if (this.collapsed) {
+      if (this.lastActivatedTabId) {
+        this.controllers.get(this.lastActivatedTabId)?.onDeactivate?.();
+        this.lastActivatedTabId = null;
+      }
+    } else {
+      if (this.lastActivatedTabId && this.lastActivatedTabId !== activeId) {
+        this.controllers.get(this.lastActivatedTabId)?.onDeactivate?.();
+      }
+      let justRendered = false;
       if (activeCtrl && !this.bodyContainers.has(activeId)) {
         const domId = safeDomId(activeId);
         const panelBox = el("div", {
@@ -894,11 +905,15 @@ export class RightPanel {
         this.bodyContainers.set(activeId, panelBox);
         this.contentHostEl.appendChild(panelBox);
         activeCtrl.render(panelBox);
+        justRendered = true;
       }
       for (const [id, box] of this.bodyContainers) {
         box.hidden = id !== activeId;
       }
-      activeCtrl?.onActivate?.();
+      if (!justRendered) {
+        activeCtrl?.onActivate?.();
+      }
+      this.lastActivatedTabId = activeId;
     }
 
     this.backBtn.disabled = !this.tabStore.canGoBack();

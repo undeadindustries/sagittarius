@@ -30,7 +30,10 @@ func (b *LocalBackend) GitDiff(ctx context.Context, relPath string, staged bool)
 		out := &cappedBuffer{limit: limit}
 		cmd := exec.CommandContext(cmdCtx, "git", args...)
 		cmd.Dir = b.absRoot
-		cmd.Env = append(append([]string(nil), b.gitEnv...), "GIT_EXTERNAL_DIFF=")
+		cmd.Env = append(append([]string(nil), b.gitEnv...),
+			"GIT_EXTERNAL_DIFF=",
+			"GIT_LITERAL_PATHSPECS=1",
+		)
 		cmd.Stdout = out
 		cmd.Stderr = io.Discard
 		err := cmd.Run()
@@ -55,7 +58,10 @@ func (b *HostBackend) GitDiff(ctx context.Context, relPath string, staged bool) 
 	defer b.releaseOp()
 
 	hostEnv, _ := b.host.Env(ctx)
-	env := append(withGitNoLocks(hostEnv), "GIT_EXTERNAL_DIFF=")
+	env := append(withGitNoLocks(hostEnv),
+		"GIT_EXTERNAL_DIFF=",
+		"GIT_LITERAL_PATHSPECS=1",
+	)
 	run := func(cmdCtx context.Context, limit int, args ...string) ([]byte, bool, int, error) {
 		out := &cappedBuffer{limit: limit}
 		proc, err := b.host.Command(cmdCtx, tools.ProcessSpec{
@@ -95,7 +101,7 @@ func runGitDiff(ctx context.Context, reader Backend, run gitRunner, relPath stri
 	defer cancel()
 
 	// Verify we are inside a git worktree and whether HEAD exists (unborn repo check).
-	wtOut, _, wtCode, wtErr := run(cmdCtx, 64, "rev-parse", "--is-inside-work-tree")
+	wtOut, _, wtCode, wtErr := run(cmdCtx, 64, "-c", "core.fsmonitor=false", "rev-parse", "--is-inside-work-tree")
 	if ctx.Err() != nil {
 		return nil, mapFSError("gitDiff", cleanPath, ctx.Err())
 	}
@@ -103,16 +109,23 @@ func runGitDiff(ctx context.Context, reader Backend, run gitRunner, relPath stri
 		return &protocol.FSGitDiffResult{IsRepo: false}, nil
 	}
 
-	_, _, headCode, _ := run(cmdCtx, 128, "rev-parse", "--verify", "--quiet", "HEAD")
+	_, _, headCode, _ := run(cmdCtx, 128, "-c", "core.fsmonitor=false", "rev-parse", "--verify", "--quiet", "HEAD")
 	hasHead := headCode == 0
 
-	// Hardened git diff flags: disable external diff drivers, textconv filters,
-	// fsmonitor daemons, and octal path quoting.
+	// Hardened git diff flags: confine output to the workspace subtree
+	// (--relative + `-- .`), pin a/ and b/ prefixes regardless of user
+	// diff.mnemonicPrefix/diff.noprefix, and disable external diff drivers,
+	// textconv filters, fsmonitor daemons, and octal path quoting.
 	diffArgs := []string{
 		"-c", "core.quotepath=off",
 		"-c", "diff.external=",
+		"-c", "diff.mnemonicPrefix=false",
+		"-c", "diff.noprefix=false",
 		"-c", "core.fsmonitor=false",
 		"diff",
+		"--relative",
+		"--src-prefix=a/",
+		"--dst-prefix=b/",
 		"--no-color",
 		"--no-ext-diff",
 		"--no-textconv",
@@ -125,6 +138,8 @@ func runGitDiff(ctx context.Context, reader Backend, run gitRunner, relPath stri
 	}
 	if cleanPath != "" {
 		diffArgs = append(diffArgs, "--", cleanPath)
+	} else {
+		diffArgs = append(diffArgs, "--", ".")
 	}
 
 	rawDiff, diffTrunc, diffCode, diffErr := run(cmdCtx, protocol.MaxFSGitDiffBytes, diffArgs...)
@@ -165,10 +180,13 @@ func runGitDiff(ctx context.Context, reader Backend, run gitRunner, relPath stri
 	if !staged && !truncated {
 		lsArgs := []string{
 			"-c", "core.quotepath=off",
+			"-c", "core.fsmonitor=false",
 			"ls-files", "--others", "--exclude-standard", "-z",
 		}
 		if cleanPath != "" {
 			lsArgs = append(lsArgs, "--", cleanPath)
+		} else {
+			lsArgs = append(lsArgs, "--", ".")
 		}
 		rawUntracked, lsTrunc, lsCode, lsErr := run(cmdCtx, maxGitIndexBytes, lsArgs...)
 		if lsTrunc {

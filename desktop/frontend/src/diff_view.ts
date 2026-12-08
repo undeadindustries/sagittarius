@@ -126,7 +126,12 @@ export class DiffView {
     this.scroller.addEventListener("scroll", () => this.schedulePaint(), {
       passive: true,
     });
-    if (typeof ResizeObserver !== "undefined") {
+    this.attach();
+  }
+
+  /** Attaches (or re-attaches after dispose/reopen) the ResizeObserver. */
+  public attach(): void {
+    if (!this.resizeObserver && typeof ResizeObserver !== "undefined") {
       this.resizeObserver = new ResizeObserver(() => {
         this.lastWindowKey = "";
         this.schedulePaint();
@@ -224,6 +229,10 @@ export class DiffView {
         ? this.splitRows.length
         : this.unifiedRows.length;
     const vh = this.scroller.clientHeight || 480;
+    const maxScroll = Math.max(0, total * ROW_HEIGHT_PX - vh);
+    if (this.scroller.scrollTop > maxScroll) {
+      this.scroller.scrollTop = maxScroll;
+    }
     const win = computeVirtualWindow(
       total,
       this.scroller.scrollTop,

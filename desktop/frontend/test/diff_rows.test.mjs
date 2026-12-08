@@ -120,3 +120,11 @@ test("computeDiffGutterLines classifies added, modified, and deleted lines", () 
   assert.deepEqual(markers.get(6), { kind: "mod", hunkId: "h-mod" });
   assert.deepEqual(markers.get(10), { kind: "del", hunkId: "h-del" });
 });
+
+test("computeVirtualWindow clamps scrollTop when a diff shrinks on the same path", () => {
+  const win = computeVirtualWindow(15, 3000, 480, 22, 16);
+  assert.equal(win.start, 0);
+  assert.equal(win.end, 15);
+  assert.equal(win.topPadPx, 0);
+  assert.equal(win.bottomPadPx, 0);
+});

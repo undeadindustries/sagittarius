@@ -297,9 +297,9 @@ func parseDiffGitHeader(line string) (aPath, bPath string, ok bool) {
 	// cleanly in half; otherwise fall back to the first ` b/` separator (and
 	// subsequent `---`/`+++`/`rename` headers override with exact paths).
 	body := rest[2:]
-	if len(body)%2 == 1 {
-		mid := len(body) / 2
-		if mid+3 <= len(body) && body[mid:mid+3] == " b/" && body[:mid] == body[mid+3:] {
+	if len(body) >= 3 && (len(body)-3)%2 == 0 {
+		mid := (len(body) - 3) / 2
+		if body[mid:mid+3] == " b/" && body[:mid] == body[mid+3:] {
 			p := body[:mid]
 			return p, p, true
 		}

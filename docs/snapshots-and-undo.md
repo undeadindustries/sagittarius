@@ -63,17 +63,19 @@ Snapshots are on by default. Configure them in `settings.json`, either globally
 
 ## Limitations
 
-- Snapshotting covers `write_file` only. Files changed by `run_shell_command`
-  are not snapshotted (use the project boundary or your own git history for
-  those).
+- Snapshotting covers file-mutating tools (`write_file`, `edit`). Files changed
+  by `run_shell_command` are not snapshotted — use the desktop **Changes ->
+  Worktree** tab (`git diff HEAD`) or your own git history for those.
 - `/diff` and `/undo` also run headlessly via `sagittarius --slash "/diff"` /
   `--slash "/undo"` (see [agent-testing.md](agent-testing.md)). Set
   `SAGITTARIUS_SESSION_ID` to share one snapshot history across the write and the
   `--slash` invocations; otherwise each process uses its own per-pid session.
-- The undo stack is rebuilt from the on-disk session index on startup, so a
-  reused session id (via `SAGITTARIUS_SESSION_ID`, or a resumed session) sees and
-  can revert earlier changes. `/undo` rewrites the index so reverted changes are
-  not re-applied by a later process.
+- The snapshot JSONL index stores turn metadata (`kind: "turn"`), review
+  accept baselines (`kind: "accept"`), and undoable rejections
+  (`kind: "reject"`) alongside tool writes. Legacy v1 indexes without `kind`
+  replay cleanly; an older binary reading a v2 index treats `reject` entries as
+  ordinary writes. If `/undo` pops a write covered by an `accept`, that file's
+  accept baseline is cleared so the reverted change becomes pending again.
 
 ## Project boundary enforcement
 

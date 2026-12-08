@@ -1525,6 +1525,7 @@ export class WorkspaceController {
         break;
       case "focus-changes":
         this.rightPanel.openSurfaceTab(CHANGES_TAB_ID);
+        this.changesTab.focus();
         break;
       case "quick-open":
         await this.quickOpen.open();
@@ -1824,6 +1825,7 @@ export class WorkspaceController {
       isMac: this.isMac,
       onGeometryChange: () => {
         this.ensureFileTreeLoadedForActiveWorkspace();
+        this.scheduleActiveEditorGutterRefresh();
         this.schedulePersistUIState();
       },
       onTabsChange: (openFilePaths, activeTabId) => {
@@ -3019,6 +3021,18 @@ export class WorkspaceController {
       hostId || "this host",
     );
     this.rightPanel.setChangesBadgeCount(curSess?.handle.status.pendingChangesCount ?? 0);
+    // Cancel any in-flight gutter refresh for the previous session and clear
+    // or refresh the active editor's diff markers for the newly active session.
+    if (this.editorGutterTimer !== null) {
+      window.clearTimeout(this.editorGutterTimer);
+      this.editorGutterTimer = null;
+    }
+    this.editorGutterSeq++;
+    if (!curSess || !this.rightPanel.isOpen()) {
+      this.getActiveFileEditor()?.setPendingHunks([]);
+    } else {
+      this.scheduleActiveEditorGutterRefresh();
+    }
     const wsState = wsKey ? this.panelWorkspaces.get(wsKey) : undefined;
     const fsSupported = Boolean(this.initInfo?.capabilities?.fs ?? true);
     const wsChanged = this.fsClient.setWorkspace(fsSupported ? root : "", hostId);
@@ -3440,17 +3454,19 @@ export class WorkspaceController {
     const seq = ++this.editorGutterSeq;
     this.editorGutterTimer = window.setTimeout(() => {
       this.editorGutterTimer = null;
-      if (!this.rightPanel.isOpen() || seq !== this.editorGutterSeq) return;
+      if (!this.rightPanel.isOpen() || seq !== this.editorGutterSeq || sid !== this.activeSessionId) {
+        return;
+      }
       void rpc
         .changesDiff({ sessionId: sid, path: targetPath, mode: "session" })
         .then((res) => {
-          if (seq !== this.editorGutterSeq) return;
+          if (seq !== this.editorGutterSeq || sid !== this.activeSessionId) return;
           const curEd = this.getActiveFileEditor();
           if (!curEd || curEd.relPath !== targetPath) return;
           curEd.setPendingHunks(res.pending && !res.binary && !res.tooLarge ? (res.hunks ?? []) : []);
         })
         .catch(() => {
-          if (seq !== this.editorGutterSeq) return;
+          if (seq !== this.editorGutterSeq || sid !== this.activeSessionId) return;
           const curEd = this.getActiveFileEditor();
           if (curEd && curEd.relPath === targetPath) {
             curEd.setPendingHunks([]);
@@ -3560,10 +3576,9 @@ export class WorkspaceController {
 
   /** Opens the right-panel Changes tab optionally focused on a path/turn/hunk. */
   private openChangesReview(target?: ChangesOpenTarget): void {
-    if (target) {
-      this.changesTab.navigateTo(target);
-    }
+    this.changesTab.navigateTo({ source: "session", ...target });
     this.rightPanel.openSurfaceTab(CHANGES_TAB_ID);
+    this.changesTab.focus();
   }
 
   private handleScopedUndoRedo(redo: boolean): void {

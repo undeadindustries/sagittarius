@@ -435,13 +435,14 @@ export function computeVirtualWindow(
   if (totalRows <= 0 || rowHeight <= 0) {
     return { start: 0, end: 0, topPadPx: 0, bottomPadPx: 0, totalHeightPx: 0 };
   }
-  const safeScroll = Math.max(0, scrollTop);
+  const totalHeightPx = totalRows * rowHeight;
   const safeView = Math.max(rowHeight, viewportHeight);
+  const maxScroll = Math.max(0, totalHeightPx - safeView);
+  const safeScroll = Math.min(Math.max(0, scrollTop), maxScroll);
   const firstVisible = Math.floor(safeScroll / rowHeight);
   const visibleCount = Math.ceil(safeView / rowHeight);
-  const start = Math.max(0, firstVisible - overscan);
   const end = Math.min(totalRows, firstVisible + visibleCount + overscan);
-  const totalHeightPx = totalRows * rowHeight;
+  const start = Math.min(end, Math.max(0, firstVisible - overscan));
   const topPadPx = start * rowHeight;
   const bottomPadPx = Math.max(0, totalHeightPx - end * rowHeight);
   return { start, end, topPadPx, bottomPadPx, totalHeightPx };

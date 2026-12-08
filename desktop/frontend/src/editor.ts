@@ -694,10 +694,16 @@ export class FileEditorTab implements PanelBodyTab {
     const builder = new RangeSetBuilder<GutterMarker>();
     const totalLines = this.view.state.doc.lines;
     const sortedLines = Array.from(lineMap.keys()).sort((a, b) => a - b);
-    for (const ln of sortedLines) {
-      if (ln < 1 || ln > totalLines) continue;
-      const info = lineMap.get(ln);
-      if (!info) continue;
+    const placed = new Set<number>();
+    for (const rawLn of sortedLines) {
+      const info = lineMap.get(rawLn);
+      if (!info || totalLines === 0) continue;
+      let ln = rawLn;
+      if (ln > totalLines && info.kind === "del") {
+        ln = totalLines;
+      }
+      if (ln < 1 || ln > totalLines || placed.has(ln)) continue;
+      placed.add(ln);
       const pos = this.view.state.doc.line(ln).from;
       builder.add(
         pos,

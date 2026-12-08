@@ -481,18 +481,13 @@ func (m *Manager) CaptureWrite(absPath string) {
 	if m == nil {
 		return
 	}
-	rel, ok := m.relPath(absPath)
-	if !ok {
+	if _, ok := m.relPath(absPath); !ok {
 		return
 	}
 	content, existed, skipped := m.readCapped(absPath)
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.pending[absPath] = captured{content: content, existed: existed, skipped: skipped}
-	if _, seen := m.firstBefore[rel]; !seen {
-		m.firstBefore[rel] = content
-		m.firstExisted[rel] = existed
-	}
 }
 
 // CommitWrite finalizes a change after a successful file-mutating tool call. It
@@ -511,6 +506,10 @@ func (m *Manager) CommitWrite(absPath, toolName, callID string) {
 	m.mu.Lock()
 	before := m.pending[absPath]
 	delete(m.pending, absPath)
+	if _, seen := m.firstBefore[rel]; !seen {
+		m.firstBefore[rel] = before.content
+		m.firstExisted[rel] = before.existed
+	}
 	m.seq++
 	c := change{
 		Kind:         recordKindWrite,
@@ -682,15 +681,15 @@ func (m *Manager) UndoWithOptions(n int, opts UndoOptions) ([]string, error) {
 // persists the rewritten index.
 func (m *Manager) finishUndoBatch(batch []change, force bool) ([]string, error) {
 	var restored []string
-	var failures []string
+	var failureErrs []error
 	var pushBack []change
 	for i, c := range batch {
 		if c.Skipped {
-			failures = append(failures, c.Rel+" (too large to snapshot)")
+			failureErrs = append(failureErrs, fmt.Errorf("%s (%w)", c.Rel, ErrTooLarge))
 			continue
 		}
 		if err := m.restore(c, force); err != nil {
-			failures = append(failures, fmt.Sprintf("%s (%v)", c.Rel, err))
+			failureErrs = append(failureErrs, fmt.Errorf("%s (%w)", c.Rel, err))
 			pushBack = batch[i:]
 			break
 		}
@@ -722,8 +721,8 @@ func (m *Manager) finishUndoBatch(batch []change, force bool) ([]string, error) 
 
 	m.notifyChange(cb)
 
-	if len(failures) > 0 {
-		return restored, fmt.Errorf("could not revert: %s", strings.Join(failures, "; "))
+	if len(failureErrs) > 0 {
+		return restored, fmt.Errorf("could not revert: %w", errors.Join(failureErrs...))
 	}
 	return restored, nil
 }

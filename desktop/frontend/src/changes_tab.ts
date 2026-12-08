@@ -57,6 +57,7 @@ export interface ChangesTabCallbacks {
 interface RejectUndoEntry {
   seq: number;
   count: number;
+  paths: string[];
   label: string;
 }
 
@@ -71,7 +72,7 @@ export class ChangesTab implements PanelBodyTab {
   private readonly diffView: DiffView;
 
   private rootEl: HTMLElement | null = null;
-  private headerEl: HTMLElement | null = null;
+  private headerRowEl: HTMLElement | null = null;
   private listEl: HTMLElement | null = null;
   private detailHeaderEl: HTMLElement | null = null;
   private bannerEl: HTMLElement | null = null;
@@ -84,6 +85,9 @@ export class ChangesTab implements PanelBodyTab {
   private dirtyData = true;
   private loadingList = false;
   private loadingDiff = false;
+  private listSeq = 0;
+  private diffSeq = 0;
+  private expandSeq = 0;
 
   private source: ChangesSource = "session";
   private groupBy: ChangesGroupBy = "file";
@@ -156,6 +160,9 @@ export class ChangesTab implements PanelBodyTab {
     this.listError = null;
     this.undoStack = [];
     this.dirtyData = true;
+    this.listSeq++;
+    this.diffSeq++;
+    this.expandSeq++;
 
     if (this.shouldFetchNow()) {
       void this.reloadAll();
@@ -177,8 +184,15 @@ export class ChangesTab implements PanelBodyTab {
 
   /** Navigates to a specific file, tool call, turn, or hunk when opened. */
   public navigateTo(target: ChangesOpenTarget): void {
-    if (target.source) {
-      this.source = target.source;
+    this.source = target.source ?? "session";
+    if (this.source === "session") {
+      if (target.turn !== undefined) {
+        this.groupBy = "turn";
+        this.selectedTurn = target.turn;
+      } else {
+        this.groupBy = "file";
+        this.selectedTurn = null;
+      }
     }
     this.pendingTarget = target;
     if (this.shouldFetchNow()) {
@@ -189,9 +203,29 @@ export class ChangesTab implements PanelBodyTab {
   public render(container: HTMLElement): void {
     this.mounted = true;
     this.active = true;
+    this.diffView.attach();
     clearNode(container);
 
-    this.headerEl = el("div", { className: "sag-changes-header" });
+    this.headerRowEl = el("div", { className: "sag-changes-header-row" });
+    const filter = el("input", {
+      className: "sag-changes-filter",
+      attrs: {
+        type: "search",
+        placeholder: "Filter files…",
+        "aria-label": "Filter changed files",
+      },
+    }) as HTMLInputElement;
+    filter.value = this.filterText;
+    filter.addEventListener("input", () => {
+      this.filterText = filter.value;
+      this.renderList();
+    });
+    this.filterInput = filter;
+    const headerEl = el("div", { className: "sag-changes-header" }, [
+      this.headerRowEl,
+      el("div", { className: "sag-changes-filter-row" }, [this.filterInput]),
+    ]);
+
     this.listEl = el("div", {
       className: "sag-changes-list",
       attrs: { role: "listbox", "aria-label": "Changed files" },
@@ -219,7 +253,7 @@ export class ChangesTab implements PanelBodyTab {
         className: "sag-changes-tab",
         attrs: { tabindex: "-1" },
       },
-      [this.headerEl, splitBody, this.toastStackEl],
+      [headerEl, splitBody, this.toastStackEl],
     );
     this.rootEl.addEventListener("keydown", (ev) => this.handleKeyDown(ev));
     container.appendChild(this.rootEl);
@@ -235,6 +269,15 @@ export class ChangesTab implements PanelBodyTab {
     if (this.shouldFetchNow() && (this.dirtyData || this.pendingTarget !== null)) {
       void this.reloadAll();
     }
+  }
+
+  public onDeactivate(): void {
+    this.active = false;
+  }
+
+  /** Moves keyboard focus to the Changes container so j/k/a/r work immediately. */
+  public focus(): void {
+    this.rootEl?.focus();
   }
 
   public refresh(): void {
@@ -255,7 +298,15 @@ export class ChangesTab implements PanelBodyTab {
   public isFocused(): boolean {
     if (!this.rootEl) return false;
     const activeEl = document.activeElement;
-    return activeEl !== null && this.rootEl.contains(activeEl);
+    if (!activeEl || !this.rootEl.contains(activeEl)) return false;
+    if (
+      activeEl instanceof HTMLInputElement ||
+      activeEl instanceof HTMLTextAreaElement ||
+      (activeEl instanceof HTMLElement && activeEl.isContentEditable)
+    ) {
+      return false;
+    }
+    return true;
   }
 
   public dispose(): void {
@@ -271,6 +322,11 @@ export class ChangesTab implements PanelBodyTab {
 
   private async reloadAll(): Promise<void> {
     if (!this.shouldFetchNow()) return;
+    const myListSeq = ++this.listSeq;
+    const mySource = this.source;
+    const capturedTarget = this.pendingTarget;
+    this.pendingTarget = null;
+
     this.dirtyData = false;
     this.loadingList = true;
     this.listError = null;
@@ -279,32 +335,27 @@ export class ChangesTab implements PanelBodyTab {
     this.renderList();
 
     try {
-      if (this.source === "session") {
+      if (mySource === "session") {
         const res = await this.client.list();
-        if (!res) return; // epoch changed
+        if (!res || myListSeq !== this.listSeq || this.source !== "session") return;
         this.snapshotsEnabled = res.enabled;
         this.files = res.files ?? [];
         this.turns = res.turns ?? [];
         this.cb.onBadgeCountChange(this.files.length);
-        this.applyPendingTarget();
+        this.applyTarget(capturedTarget);
+        this.reconcileSelection();
 
-        const visiblePaths = this.getVisibleSessionPaths();
-        this.selectedPath = reconcileSelectedPath(this.selectedPath, visiblePaths);
-        if (this.groupBy === "turn" && this.selectedTurn === null && this.turns.length > 0) {
-          const newest = [...this.turns].sort((a, b) => b.turn - a.turn)[0];
-          this.selectedTurn = newest?.turn ?? null;
-        }
         this.loadingList = false;
         this.renderHeader();
         this.renderList();
-        await this.loadSelectedSessionDiff();
+        await this.loadSelectedSessionDiff(capturedTarget?.hunkId);
       } else {
         const res = await this.client.gitDiff();
-        if (!res) return;
+        if (!res || myListSeq !== this.listSeq || this.source !== "worktree") return;
         this.worktreeIsRepo = res.isRepo;
         this.worktreeFiles = res.files ?? [];
         this.worktreeTruncated = Boolean(res.truncated);
-        this.applyPendingTarget();
+        this.applyTarget(capturedTarget);
 
         const visible = filterWorktreeFiles(this.worktreeFiles, this.filterText).map(
           (f) => f.path,
@@ -319,6 +370,7 @@ export class ChangesTab implements PanelBodyTab {
         this.renderAll();
       }
     } catch (err) {
+      if (myListSeq !== this.listSeq) return;
       this.loadingList = false;
       if (err instanceof ChangesHostUpgradeError) {
         this.hostUpgradeMessage = err.message;
@@ -329,8 +381,7 @@ export class ChangesTab implements PanelBodyTab {
     }
   }
 
-  private applyPendingTarget(): void {
-    const target = this.pendingTarget;
+  private applyTarget(target: ChangesOpenTarget | null): void {
     if (!target) return;
     if (this.source === "session") {
       if (target.turn !== undefined) {
@@ -351,38 +402,70 @@ export class ChangesTab implements PanelBodyTab {
     }
   }
 
-  private getVisibleSessionPaths(): string[] {
+  /** Ensures (selectedTurn, selectedPath) is always a valid pair in the current view. */
+  private reconcileSelection(): void {
     if (this.groupBy === "turn") {
       const groups = groupFilesByTurn(this.turns, this.files, this.filterText);
-      const out: string[] = [];
-      for (const g of groups) {
-        for (const f of g.files) {
-          if (!out.includes(f.path)) out.push(f.path);
-        }
+      if (groups.length === 0) {
+        this.selectedTurn = null;
+        this.selectedPath = null;
+        return;
       }
-      return out;
+      const exactGroup = groups.find(
+        (g) =>
+          g.turn.turn === this.selectedTurn &&
+          this.selectedPath !== null &&
+          g.files.some((f) => f.path === this.selectedPath),
+      );
+      if (exactGroup) return;
+
+      const byPathGroup =
+        this.selectedPath !== null
+          ? groups.find((g) => g.files.some((f) => f.path === this.selectedPath))
+          : undefined;
+      if (byPathGroup) {
+        this.selectedTurn = byPathGroup.turn.turn;
+        return;
+      }
+
+      const byTurnGroup = groups.find((g) => g.turn.turn === this.selectedTurn) ?? groups[0];
+      if (byTurnGroup) {
+        this.selectedTurn = byTurnGroup.turn.turn;
+        this.selectedPath = byTurnGroup.files[0]?.path ?? null;
+      }
+      return;
     }
-    return filterChangeFiles(this.files, this.filterText).map((f) => f.path);
+    const visiblePaths = filterChangeFiles(this.files, this.filterText).map((f) => f.path);
+    this.selectedPath = reconcileSelectedPath(this.selectedPath, visiblePaths);
   }
 
-  private async loadSelectedSessionDiff(): Promise<void> {
-    if (!this.selectedPath || !this.snapshotsEnabled) {
+  private async loadSelectedSessionDiff(targetHunkId?: string): Promise<void> {
+    const myDiffSeq = ++this.diffSeq;
+    const reqPath = this.selectedPath;
+    if (!reqPath || !this.snapshotsEnabled) {
       this.activeDiff = null;
       this.activeHunkIndex = -1;
       this.expandedGaps = {};
+      this.loadingDiff = false;
       this.renderDetail();
       return;
     }
+    // Clear stale diff immediately so wrong-file hunks and actions are never shown.
+    this.activeDiff = null;
+    this.activeHunkIndex = -1;
+    this.expandedGaps = {};
     this.loadingDiff = true;
     this.conflictPath = null;
-    this.renderDetailHeader();
+    this.renderDetail();
 
     try {
       const mode =
         this.groupBy === "turn" && this.selectedTurn !== null ? "turn" : "session";
       const turn = mode === "turn" && this.selectedTurn !== null ? this.selectedTurn : undefined;
-      const diffRes = await this.client.diff(this.selectedPath, mode, turn);
-      if (!diffRes) return;
+      const diffRes = await this.client.diff(reqPath, mode, turn);
+      if (!diffRes || myDiffSeq !== this.diffSeq || this.source !== "session" || this.selectedPath !== reqPath) {
+        return;
+      }
       this.activeDiff = diffRes;
       this.expandedGaps = {};
       const hunkCount = diffRes.hunks?.length ?? 0;
@@ -390,15 +473,14 @@ export class ChangesTab implements PanelBodyTab {
       this.loadingDiff = false;
       this.renderDetail();
 
-      const targetHunkId = this.pendingTarget?.hunkId;
-      this.pendingTarget = null;
       if (targetHunkId) {
         const idx = this.diffView.scrollToHunkId(targetHunkId);
         if (idx >= 0) this.activeHunkIndex = idx;
       }
     } catch (err) {
+      if (myDiffSeq !== this.diffSeq) return;
       this.loadingDiff = false;
-      this.pendingTarget = null;
+      this.activeDiff = null;
       if (err instanceof ChangesHostUpgradeError) {
         this.hostUpgradeMessage = err.message;
       } else {
@@ -422,18 +504,20 @@ export class ChangesTab implements PanelBodyTab {
   }
 
   private async handleAcceptHunk(hunkId: string): Promise<void> {
-    if (!this.selectedPath) return;
+    const path = this.selectedPath;
+    if (!path || this.activeDiff?.path !== path) return;
     try {
-      const res = await this.client.accept(this.selectedPath, [hunkId]);
+      const res = await this.client.accept(path, [hunkId]);
       if (!res) return;
       this.inlineNotice = null;
       await this.reloadAll();
     } catch (err) {
-      await this.handleMutationError(err, this.selectedPath);
+      await this.handleMutationError(err, path);
     }
   }
 
   private async handleAcceptFile(relPath: string): Promise<void> {
+    if (this.activeDiff?.path !== relPath) return;
     try {
       const res = await this.client.accept(relPath);
       if (!res) return;
@@ -459,12 +543,17 @@ export class ChangesTab implements PanelBodyTab {
 
   private async handleRejectHunk(hunkId: string): Promise<void> {
     const path = this.selectedPath;
-    if (!path) return;
+    if (!path || this.activeDiff?.path !== path) return;
     if (!(await this.guardCleanEditors([path]))) return;
     try {
-      const res = await this.client.reject(path, [hunkId], this.activeDiff?.newHash);
+      const res = await this.client.reject(path, [hunkId], this.activeDiff.newHash);
       if (!res) return;
-      this.pushUndoToast({ seq: res.seq, count: res.count, label: `Rejected hunk in ${path}` });
+      this.pushUndoToast({
+        seq: res.seq,
+        count: res.count,
+        paths: res.paths,
+        label: `Rejected hunk in ${path}`,
+      });
       await this.reloadAll();
     } catch (err) {
       await this.handleMutationError(err, path);
@@ -472,7 +561,9 @@ export class ChangesTab implements PanelBodyTab {
   }
 
   private async handleRejectFile(relPath: string): Promise<void> {
+    if (this.activeDiff?.path !== relPath) return;
     if (!(await this.guardCleanEditors([relPath]))) return;
+    const expectedHash = this.activeDiff.newHash;
     const ok = await confirmAction({
       title: `Reject changes in ${relPath}?`,
       body: `This reverts all pending agent edits in ${relPath}. You can undo it immediately afterward.`,
@@ -481,9 +572,14 @@ export class ChangesTab implements PanelBodyTab {
     });
     if (!ok) return;
     try {
-      const res = await this.client.reject(relPath, undefined, this.activeDiff?.newHash);
+      const res = await this.client.reject(relPath, undefined, expectedHash);
       if (!res) return;
-      this.pushUndoToast({ seq: res.seq, count: res.count, label: `Rejected ${relPath}` });
+      this.pushUndoToast({
+        seq: res.seq,
+        count: res.count,
+        paths: res.paths,
+        label: `Rejected ${relPath}`,
+      });
       await this.reloadAll();
     } catch (err) {
       await this.handleMutationError(err, relPath);
@@ -508,6 +604,7 @@ export class ChangesTab implements PanelBodyTab {
       this.pushUndoToast({
         seq: res.seq,
         count: res.count,
+        paths: res.paths,
         label: `Rejected Turn ${turn.turn} (${res.paths.length} file${res.paths.length === 1 ? "" : "s"})`,
       });
       await this.reloadAll();
@@ -545,6 +642,7 @@ export class ChangesTab implements PanelBodyTab {
   }
 
   private async performUndoReject(entry: RejectUndoEntry): Promise<void> {
+    if (!(await this.guardCleanEditors(entry.paths))) return;
     try {
       const res = await this.client.undo(entry.seq, entry.count);
       if (!res) return;
@@ -553,6 +651,11 @@ export class ChangesTab implements PanelBodyTab {
       this.cb.onShowToast(`Restored ${res.paths.join(", ")}`);
       await this.reloadAll();
     } catch (err) {
+      if (isTurnActiveError(err)) {
+        this.inlineNotice = "Cannot undo while an active turn is editing this file; try again shortly.";
+        this.renderBanner();
+        return;
+      }
       this.undoStack = this.undoStack.filter((item) => item.seq !== entry.seq);
       this.renderToasts();
       this.cb.onShowToast(formatError(err), true);
@@ -568,23 +671,37 @@ export class ChangesTab implements PanelBodyTab {
     const ref = this.client.getRef();
     const path = this.selectedPath;
     if (!ref || !path) return;
+    const myEpoch = this.client.getEpoch();
+    const myExpandSeq = ++this.expandSeq;
     try {
       const rd = await rpc.fsRead({ ref, path, offset: 0, length: MAX_EXPAND_READ_BYTES });
-      if (rd.binary || rd.encoding !== "utf-8") return;
+      if (myEpoch !== this.client.getEpoch() || myExpandSeq !== this.expandSeq || this.selectedPath !== path) {
+        return;
+      }
+      if (rd.binary || rd.encoding !== "utf-8") {
+        this.syncDiffView();
+        return;
+      }
       const allLines = (rd.text ?? "").split("\n");
       const slice = allLines.slice(Math.max(0, newStart - 1), Math.max(0, newStart - 1) + count);
       this.expandedGaps = { ...this.expandedGaps, [gapId]: slice };
       this.syncDiffView();
     } catch (err) {
+      if (myEpoch === this.client.getEpoch() && this.selectedPath === path) {
+        this.syncDiffView();
+      }
       this.cb.onShowToast(formatError(err), true);
     }
   }
 
   private handleKeyDown(ev: KeyboardEvent): void {
     const target = ev.target as HTMLElement | null;
-    if (target && (target.tagName === "INPUT" || target.tagName === "TEXTAREA")) {
+    if (target && (target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.tagName === "SELECT")) {
       return;
     }
+    const onInteractiveEl = Boolean(
+      target && (target.tagName === "BUTTON" || target.tagName === "A" || target.closest("button, a")),
+    );
     const hunks = this.getCurrentHunks();
     if (ev.key === "j" && !ev.metaKey && !ev.ctrlKey && !ev.altKey) {
       ev.preventDefault();
@@ -606,7 +723,7 @@ export class ChangesTab implements PanelBodyTab {
         ev.preventDefault();
         void this.handleRejectHunk(h.id);
       }
-    } else if (ev.key === "Enter" && !ev.metaKey && !ev.ctrlKey && !ev.altKey) {
+    } else if (ev.key === "Enter" && !onInteractiveEl && !ev.metaKey && !ev.ctrlKey && !ev.altKey) {
       const h = hunks[this.activeHunkIndex];
       if (this.selectedPath) {
         ev.preventDefault();
@@ -640,8 +757,8 @@ export class ChangesTab implements PanelBodyTab {
   }
 
   private renderHeader(): void {
-    if (!this.headerEl) return;
-    clearNode(this.headerEl);
+    if (!this.headerRowEl) return;
+    clearNode(this.headerRowEl);
 
     const seg = el("div", { className: "sag-changes-seg", attrs: { role: "tablist" } }, [
       btn(
@@ -677,10 +794,7 @@ export class ChangesTab implements PanelBodyTab {
           "sag-changes-ctrl-btn",
           () => {
             this.groupBy = this.groupBy === "file" ? "turn" : "file";
-            this.selectedTurn =
-              this.groupBy === "turn"
-                ? ([...this.turns].sort((a, b) => b.turn - a.turn)[0]?.turn ?? null)
-                : null;
+            this.reconcileSelection();
             this.renderHeader();
             this.renderList();
             void this.loadSelectedSessionDiff();
@@ -723,26 +837,7 @@ export class ChangesTab implements PanelBodyTab {
       );
     }
 
-    const filter = el("input", {
-      className: "sag-changes-filter",
-      attrs: {
-        type: "search",
-        placeholder: "Filter files…",
-        "aria-label": "Filter changed files",
-        value: this.filterText,
-      },
-    }) as HTMLInputElement;
-    filter.value = this.filterText;
-    filter.addEventListener("input", () => {
-      this.filterText = filter.value;
-      this.renderList();
-    });
-    this.filterInput = filter;
-
-    this.headerEl.append(
-      el("div", { className: "sag-changes-header-row" }, [seg, controls]),
-      el("div", { className: "sag-changes-filter-row" }, [this.filterInput]),
-    );
+    this.headerRowEl.append(seg, controls);
   }
 
   private renderList(): void {

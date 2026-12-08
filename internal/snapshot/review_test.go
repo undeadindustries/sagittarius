@@ -412,3 +412,88 @@ func TestConcurrentRejectAndCommitWriteRace(t *testing.T) {
 	}()
 	wg.Wait()
 }
+
+func TestCaptureWithoutCommitDoesNotPoisonFirstBefore(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	root := t.TempDir()
+	abs := filepath.Join(root, "main.go")
+	orig := "package main\nfunc main() {}\n"
+	if err := os.WriteFile(abs, []byte(orig), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	m, err := NewManager(root, "capture-fail-sess", Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.BeginTurn(1, "failed edit then real edit")
+	// Simulate failed edit tool: CaptureWrite called, CommitWrite skipped.
+	m.CaptureWrite(abs)
+
+	if m.PendingCount() != 0 || len(m.Files()) != 0 {
+		t.Fatalf("failed CaptureWrite poisoned pending changes: count=%d files=%+v", m.PendingCount(), m.Files())
+	}
+	if _, err := m.AcceptAll(); err != nil {
+		t.Fatalf("AcceptAll: %v", err)
+	}
+
+	// Now a real edit succeeds; Reject must restore orig, NOT delete main.go!
+	m.CaptureWrite(abs)
+	if err := os.WriteFile(abs, []byte("package main\nfunc main() { println(1) }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	m.CommitWrite(abs, "edit", "c1")
+
+	if _, err := m.Reject("main.go", nil, ""); err != nil {
+		t.Fatalf("Reject: %v", err)
+	}
+	got, err := os.ReadFile(abs)
+	if err != nil || string(got) != orig {
+		t.Fatalf("main.go after reject = %q err=%v, want %q", string(got), err, orig)
+	}
+}
+
+func TestRejectTurnReconcilesAcceptsAndUndoSeqWrapsConflict(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	root := t.TempDir()
+	abs := filepath.Join(root, "a.go")
+	_ = os.WriteFile(abs, []byte("v0\n"), 0o644)
+
+	m, err := NewManager(root, "accept-turn-sess", Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.BeginTurn(1, "edit a")
+	m.CaptureWrite(abs)
+	_ = os.WriteFile(abs, []byte("v1\n"), 0o644)
+	m.CommitWrite(abs, "edit", "c1")
+
+	if _, err := m.Accept("a.go", nil); err != nil {
+		t.Fatalf("Accept: %v", err)
+	}
+	if m.PendingCount() != 0 {
+		t.Fatalf("PendingCount = %d, want 0", m.PendingCount())
+	}
+	rej, err := m.RejectTurn(1)
+	if err != nil {
+		t.Fatalf("RejectTurn(1): %v", err)
+	}
+	// Accept baseline must be reconciled so no inverted pending diff appears.
+	if m.PendingCount() != 0 {
+		t.Fatalf("after Accept+RejectTurn PendingCount = %d, want 0", m.PendingCount())
+	}
+	// Reload from disk to verify index rewrite persisted reconciled accepts.
+	mReload, err := NewManager(root, "accept-turn-sess", Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if mReload.PendingCount() != 0 {
+		t.Fatalf("reloaded PendingCount = %d, want 0", mReload.PendingCount())
+	}
+
+	// External edit before UndoSeq must return wrapped ErrExternalModification.
+	_ = os.WriteFile(abs, []byte("external\n"), 0o644)
+	if _, err := m.UndoSeq(rej.Seq, rej.Count); !errors.Is(err, ErrExternalModification) {
+		t.Fatalf("UndoSeq on external edit err=%v, want ErrExternalModification", err)
+	}
+}

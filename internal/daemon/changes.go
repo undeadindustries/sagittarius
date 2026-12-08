@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -190,7 +191,11 @@ func (s *Server) handleChangesReject(_ context.Context, raw json.RawMessage) (an
 	if snap == nil {
 		return nil, mapChangesError(snapshot.ErrDisabled)
 	}
-	abs := filepath.Join(snap.Root(), filepath.FromSlash(strings.TrimSpace(in.Path)))
+	cleanPath, err := snapshot.CleanRel(in.Path)
+	if err != nil {
+		return nil, mapChangesError(err)
+	}
+	abs := filepath.Join(snap.Root(), filepath.FromSlash(cleanPath))
 	if tools.IsProtectedEditPath(snap.Root(), abs, nil) {
 		return nil, &jsonrpc.RPCError{Code: protocol.ErrCodeFSProtected, Message: "protected path cannot be modified"}
 	}
@@ -200,7 +205,7 @@ func (s *Server) handleChangesReject(_ context.Context, raw json.RawMessage) (an
 	}
 	defer unlock()
 
-	res, err := snap.Reject(in.Path, in.HunkIDs, in.IfHash)
+	res, err := snap.Reject(cleanPath, in.HunkIDs, in.IfHash)
 	if err != nil {
 		return nil, mapChangesError(err)
 	}
@@ -229,6 +234,12 @@ func (s *Server) handleChangesRejectTurn(_ context.Context, raw json.RawMessage)
 	if snap == nil {
 		return nil, mapChangesError(snapshot.ErrDisabled)
 	}
+	if ms.HasActiveTurn() && in.Turn == snap.CurrentTurn() {
+		return nil, &jsonrpc.RPCError{
+			Code:    protocol.ErrCodeTurnActive,
+			Message: "cannot reject the currently running turn; wait for it to finish or reject individual hunks",
+		}
+	}
 	rels := snap.TurnFiles(in.Turn)
 	if len(rels) == 0 {
 		return nil, mapChangesError(snapshot.ErrNotFound)
@@ -246,6 +257,10 @@ func (s *Server) handleChangesRejectTurn(_ context.Context, raw json.RawMessage)
 		return nil, err
 	}
 	defer unlock()
+
+	if !slices.Equal(snap.TurnFiles(in.Turn), rels) {
+		return nil, mapChangesError(snapshot.ErrStaleHunk)
+	}
 
 	res, err := snap.RejectTurn(in.Turn)
 	if err != nil {
@@ -320,10 +335,12 @@ func (s *Server) handleChangesUndo(_ context.Context, raw json.RawMessage) (any,
 	defer unlock()
 
 	paths, err := snap.UndoSeq(in.ExpectSeq, in.Count)
+	if len(paths) > 0 {
+		s.notifyChangesDiskMutation(ms, snap.Root(), paths)
+	}
 	if err != nil {
 		return nil, mapChangesError(err)
 	}
-	s.notifyChangesDiskMutation(ms, snap.Root(), paths)
 	return protocol.ChangesUndoResult{
 		Paths: paths,
 		Rev:   snap.Rev(),

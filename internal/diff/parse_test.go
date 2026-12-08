@@ -69,6 +69,15 @@ func TestParseUnifiedMultiFileAndAdversarialContent(t *testing.T) {
 	}
 }
 
+func TestParseUnifiedBinaryPathContainingSpaceBSlash(t *testing.T) {
+	t.Parallel()
+	raw := "diff --git a/dir b/logo.png b/dir b/logo.png\nBinary files a/dir b/logo.png and b/dir b/logo.png differ\n"
+	files := ParseUnified(raw)
+	if len(files) != 1 || files[0].Path != "dir b/logo.png" || !files[0].Binary {
+		t.Fatalf("unexpected parsed binary file with ' b/' in path: %+v", files)
+	}
+}
+
 func TestParseUnifiedRoundTripsFormatHunks(t *testing.T) {
 	t.Parallel()
 	before := "alpha\nbeta\ngamma"

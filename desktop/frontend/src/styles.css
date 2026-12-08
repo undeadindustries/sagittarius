@@ -3074,12 +3074,12 @@ mark.sag-fuzzy-hit {
 }
 
 @media (min-width: 900px) {
-  .sag-right-panel.is-wide .sag-changes-body,
-  .sag-right-panel.is-maximized .sag-changes-body {
+  .sag-shell[data-pane="editor"] .sag-changes-body,
+  .sag-shell[data-pane="max"] .sag-changes-body {
     flex-direction: row;
   }
-  .sag-right-panel.is-wide .sag-changes-list,
-  .sag-right-panel.is-maximized .sag-changes-list {
+  .sag-shell[data-pane="editor"] .sag-changes-list,
+  .sag-shell[data-pane="max"] .sag-changes-list {
     width: 240px;
     max-height: none;
     border-bottom: 0;
@@ -3404,6 +3404,36 @@ mark.sag-fuzzy-hit {
   border: 1px solid var(--sag-border, rgba(255, 255, 255, 0.18));
   box-shadow: 0 4px 12px rgba(0, 0, 0, 0.3);
 }
+
+/* Syntax token classes emitted by @lezer/highlight classHighlighter in DiffView */
+.sag-diff-code .tok-keyword { color: #c084fc; }
+.sag-diff-code .tok-string { color: #4ade80; }
+.sag-diff-code .tok-comment { color: #64748b; font-style: italic; }
+.sag-diff-code .tok-number,
+.sag-diff-code .tok-bool,
+.sag-diff-code .tok-atom { color: #fb923c; }
+.sag-diff-code .tok-typeName,
+.sag-diff-code .tok-className { color: #38bdf8; }
+.sag-diff-code .tok-propertyName,
+.sag-diff-code .tok-variableName { color: #e2e8f0; }
+.sag-diff-code .tok-definition { color: #60a5fa; }
+.sag-diff-code .tok-operator,
+.sag-diff-code .tok-punctuation { color: #94a3b8; }
+.sag-diff-code .tok-meta { color: #fbbf24; }
+
+[data-bs-theme="light"] .sag-diff-code .tok-keyword { color: #8250df; }
+[data-bs-theme="light"] .sag-diff-code .tok-string { color: #0a3069; }
+[data-bs-theme="light"] .sag-diff-code .tok-comment { color: #57606a; }
+[data-bs-theme="light"] .sag-diff-code .tok-number,
+[data-bs-theme="light"] .sag-diff-code .tok-bool,
+[data-bs-theme="light"] .sag-diff-code .tok-atom { color: #0550ae; }
+[data-bs-theme="light"] .sag-diff-code .tok-typeName,
+[data-bs-theme="light"] .sag-diff-code .tok-className { color: #953800; }
+[data-bs-theme="light"] .sag-diff-code .tok-propertyName,
+[data-bs-theme="light"] .sag-diff-code .tok-variableName { color: #24292f; }
+[data-bs-theme="light"] .sag-diff-code .tok-definition { color: #0550ae; }
+[data-bs-theme="light"] .sag-diff-code .tok-operator,
+[data-bs-theme="light"] .sag-diff-code .tok-punctuation { color: #57606a; }
 
 /* Editor diff gutter markers (Phase C4) */
 .cm-gutters .sag-cm-diff-gutter {

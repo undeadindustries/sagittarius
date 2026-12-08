@@ -123,6 +123,16 @@ func (m *Manager) Rev() int {
 	return m.rev
 }
 
+// CurrentTurn returns the active user turn ordinal (0 when none started).
+func (m *Manager) CurrentTurn() int {
+	if m == nil {
+		return 0
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.currentTurn
+}
+
 // PendingCount returns the number of files with unreviewed pending changes.
 func (m *Manager) PendingCount() int {
 	if m == nil {
@@ -626,11 +636,14 @@ func (m *Manager) RejectTurn(turn int) (RejectResult, error) {
 		applied = append(applied, p)
 	}
 
-	// Phase 3: commit records only after every file succeeded.
+	// Phase 3: commit records only after every file succeeded. Reconcile any
+	// accept baselines for reverted files so they do not invert into fake
+	// pending diffs.
 	m.mu.Lock()
 	paths := make([]string, 0, len(applied))
 	now := time.Now().UTC()
 	var lastSeq int
+	acceptsModified := false
 	for _, p := range applied {
 		m.seq++
 		targetExisted := p.targetExisted
@@ -648,9 +661,16 @@ func (m *Manager) RejectTurn(turn int) (RejectResult, error) {
 		m.stack = append(m.stack, rec)
 		m.lastAfter[p.rel] = p.targetContent
 		m.lastExisted[p.rel] = targetExisted
+		if _, hadAccept := m.accepts[p.rel]; hadAccept {
+			delete(m.accepts, p.rel)
+			acceptsModified = true
+		}
 		m.appendRecordLocked(indexRecord{change: rec})
 		paths = append(paths, p.rel)
 		lastSeq = rec.Seq
+	}
+	if acceptsModified {
+		m.rewriteIndexLocked()
 	}
 	m.rev++
 	rev := m.rev
@@ -809,8 +829,9 @@ func (m *Manager) AcceptAll() (int, error) {
 }
 
 // UndoSeq reverts the top count records only when the stack top's sequence
-// number equals expectTopSeq. Used by Changes Reject Undo toasts so a stale
-// toast can never accidentally pop a newer agent write.
+// number equals expectTopSeq. All files in the batch are pre-flighted against
+// disk before any write, and partial write failures roll back already-written
+// files without mutating or scrambling m.stack.
 func (m *Manager) UndoSeq(expectTopSeq, count int) ([]string, error) {
 	if m == nil {
 		return nil, ErrDisabled
@@ -818,6 +839,8 @@ func (m *Manager) UndoSeq(expectTopSeq, count int) ([]string, error) {
 	if count <= 0 {
 		count = 1
 	}
+
+	// Phase 1: snapshot the expected batch without popping m.stack yet.
 	m.mu.Lock()
 	if len(m.stack) == 0 {
 		m.mu.Unlock()
@@ -828,10 +851,72 @@ func (m *Manager) UndoSeq(expectTopSeq, count int) ([]string, error) {
 		m.mu.Unlock()
 		return nil, fmt.Errorf("%w: stack top is seq %d, expected %d", ErrStaleHunk, top.Seq, expectTopSeq)
 	}
-	batch := m.popUndoBatchLocked(count)
+	batch := make([]change, count)
+	for i := 0; i < count; i++ {
+		batch[i] = m.stack[len(m.stack)-1-i]
+	}
 	m.mu.Unlock()
 
-	return m.finishUndoBatch(batch, false)
+	// Phase 2 (off-lock): pre-flight every file in the batch before mutating disk.
+	seenVerify := make(map[string]struct{}, len(batch))
+	for _, c := range batch {
+		if c.Skipped {
+			return nil, fmt.Errorf("%s (%w)", c.Rel, ErrTooLarge)
+		}
+		if _, dup := seenVerify[c.Rel]; dup {
+			continue
+		}
+		seenVerify[c.Rel] = struct{}{}
+		abs := filepath.Join(m.root, filepath.FromSlash(c.Rel))
+		if err := m.verifyUnmodifiedSinceWrite(abs, c); err != nil {
+			return nil, fmt.Errorf("%s (%w)", c.Rel, err)
+		}
+	}
+
+	// Phase 3 (off-lock): restore files in LIFO order with rollback on failure.
+	var applied []change
+	for _, c := range batch {
+		abs := filepath.Join(m.root, filepath.FromSlash(c.Rel))
+		if err := m.writeOrRemove(abs, c.Before, c.Existed); err != nil {
+			for i := len(applied) - 1; i >= 0; i-- {
+				prev := applied[i]
+				prevAbs := filepath.Join(m.root, filepath.FromSlash(prev.Rel))
+				_ = m.writeOrRemove(prevAbs, prev.After, changeAfterExisted(prev))
+			}
+			return nil, fmt.Errorf("undo %s: %w", c.Rel, err)
+		}
+		applied = append(applied, c)
+	}
+
+	// Phase 4: re-lock and pop the exact verified seq batch (handling any
+	// concurrent writes on unrelated files cleanly without scrambling order).
+	m.mu.Lock()
+	toRemove := make(map[int]struct{}, len(batch))
+	for _, c := range batch {
+		toRemove[c.Seq] = struct{}{}
+	}
+	kept := m.stack[:0]
+	for _, c := range m.stack {
+		if _, drop := toRemove[c.Seq]; !drop {
+			kept = append(kept, c)
+		}
+	}
+	m.stack = kept
+	restored := make([]string, 0, len(batch))
+	for _, c := range batch {
+		if acc, ok := m.accepts[c.Rel]; ok && c.Seq <= acc.upto {
+			delete(m.accepts, c.Rel)
+		}
+		m.recomputeTrackingLocked(c.Rel)
+		restored = append(restored, c.Rel)
+	}
+	m.rev++
+	m.rewriteIndexLocked()
+	cb := m.onChange
+	m.mu.Unlock()
+
+	m.notifyChange(cb)
+	return restored, nil
 }
 
 // TopSeqPaths returns the sorted relative paths of the top count entries if the
@@ -1022,6 +1107,13 @@ func (m *Manager) writeOrRemove(abs, content string, existed bool) error {
 		perm = info.Mode().Perm()
 	}
 	return m.fs.WriteFile(abs, []byte(content), perm)
+}
+
+// CleanRel normalizes a workspace-relative path (converting '\' to '/' and
+// rejecting absolute paths, NUL bytes, and parent traversal) so daemon lock
+// keys and protected-path checks match Manager methods identically.
+func CleanRel(rel string) (string, error) {
+	return cleanRel(rel)
 }
 
 func cleanRel(rel string) (string, error) {
