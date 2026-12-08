@@ -1359,6 +1359,10 @@ export class WorkspaceController {
       }
     }
 
+    if (ev.type === "interaction_request" && sid === this.activeSessionId) {
+      this.forceScrollBottom = true;
+    }
+
     if (sid === this.activeSessionId) {
       this.scheduleRender();
     } else {
@@ -2676,10 +2680,20 @@ export class WorkspaceController {
               text: isBusy ? `${titleText} (running)` : titleText,
             }),
           ];
+          const pendingCount = localState?.pendingInteractions.length ?? 0;
+          if (pendingCount > 0) {
+            titleRowChildren.push(
+              el("span", {
+                className: "sag-approval-tag ms-auto flex-shrink-0",
+                text: pendingCount > 1 ? `Approval (${pendingCount})` : "Approval",
+                title: "Tool approval waiting for your response",
+              }),
+            );
+          }
           if (isArchived) {
             titleRowChildren.push(
               el("span", {
-                className: "sag-archived-tag ms-auto flex-shrink-0",
+                className: pendingCount > 0 ? "sag-archived-tag flex-shrink-0" : "sag-archived-tag ms-auto flex-shrink-0",
                 text: "Archived",
               }),
             );
@@ -4846,6 +4860,19 @@ export class WorkspaceController {
         } else {
           postureBadges.push(badgeEl);
         }
+      }
+      if (cur.pendingInteractions.length > 0) {
+        const count = cur.pendingInteractions.length;
+        postureBadges.unshift(
+          btn(
+            count > 1 ? `Approval waiting (${count}) — Show` : "Approval waiting — Show",
+            "sag-posture-btn sag-posture-btn-approval",
+            () => {
+              this.transcriptEl.scrollTop = this.transcriptEl.scrollHeight;
+            },
+            { title: "Scroll to the pending approval prompt" },
+          ),
+        );
       }
       if (postureBadges.length === 0) {
         this.postureStripEl.hidden = true;

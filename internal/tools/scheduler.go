@@ -344,11 +344,12 @@ func (s *Scheduler) Execute(
 		}
 	}
 
+	approvalTimedOut := false
 	for i, call := range calls {
 		if IsSubagentTool(call.Name) {
 			continue
 		}
-		resp, err := s.executeOne(ctx, call, emit)
+		resp, err := s.executeOneWithBatchState(ctx, call, emit, &approvalTimedOut)
 		if err != nil {
 			return filterValidResponses(responses), err
 		}
@@ -542,10 +543,21 @@ func filterValidResponses(in []provider.FunctionResponse) []provider.FunctionRes
 	return out
 }
 
+const approvalTimeoutModelMessage = "tool approval prompt timed out with no response from the user — the user did not refuse or disable writes; pause and ask if they are ready to approve before retrying"
+
 func (s *Scheduler) executeOne(
 	ctx context.Context,
 	call provider.ToolCall,
 	emit func(ui.StreamEvent),
+) (resp *provider.FunctionResponse, err error) {
+	return s.executeOneWithBatchState(ctx, call, emit, nil)
+}
+
+func (s *Scheduler) executeOneWithBatchState(
+	ctx context.Context,
+	call provider.ToolCall,
+	emit func(ui.StreamEvent),
+	approvalTimedOut *bool,
 ) (resp *provider.FunctionResponse, err error) {
 	start := time.Now()
 	defer func() {
@@ -656,11 +668,22 @@ func (s *Scheduler) executeOne(
 	}
 
 	if needsConfirm && !s.sessionGranted(grantKey) {
-		approved, err := s.requestApproval(ctx, tool.Name(), grantKey, id, args, emit, isEscalation)
+		if approvalTimedOut != nil && *approvalTimedOut {
+			emitErr("approval skipped: earlier approval prompt in this turn timed out")
+			return errorResponse(call, ErrCodeApprovalTimeout, approvalTimeoutModelMessage), nil
+		}
+		decision, err := s.requestApproval(ctx, tool.Name(), grantKey, id, args, emit, isEscalation)
 		if err != nil {
 			return nil, err
 		}
-		if !approved {
+		if decision == ui.ConfirmTimeout {
+			if approvalTimedOut != nil {
+				*approvalTimedOut = true
+			}
+			emitErr("approval timed out (no response from user)")
+			return errorResponse(call, ErrCodeApprovalTimeout, approvalTimeoutModelMessage), nil
+		}
+		if decision != ui.ConfirmOnce && decision != ui.ConfirmSession {
 			// A non-interactive caller (subagent, headless) never prompted a
 			// user, so "user denied" is a lie that sends the model hunting for
 			// a workaround. Name the real gate and the way out.
@@ -896,17 +919,20 @@ func (s *Scheduler) requestApproval(
 	args map[string]any,
 	emit func(ui.StreamEvent),
 	isEscalation bool,
-) (bool, error) {
+) (ui.ConfirmDecision, error) {
 	tool, ok := s.registry.Lookup(toolName)
 	if !ok {
-		return false, nil
+		return ui.ConfirmDeny, nil
 	}
 
 	if !s.interactive {
 		if isEscalation {
-			return false, nil // deny without prompting when headless
+			return ui.ConfirmDeny, nil // deny without prompting when headless
 		}
-		return s.policy.HeadlessApprove(tool), nil
+		if s.policy.HeadlessApprove(tool) {
+			return ui.ConfirmOnce, nil
+		}
+		return ui.ConfirmDeny, nil
 	}
 
 	replyCh := make(chan ui.ConfirmDecision, 1)
@@ -921,16 +947,18 @@ func (s *Scheduler) requestApproval(
 
 	select {
 	case <-ctx.Done():
-		return false, ctx.Err()
+		return ui.ConfirmDeny, ctx.Err()
 	case decision := <-replyCh:
 		switch decision {
 		case ui.ConfirmSession:
 			s.grantSession(grantKey)
-			return true, nil
+			return ui.ConfirmSession, nil
 		case ui.ConfirmOnce:
-			return true, nil
+			return ui.ConfirmOnce, nil
+		case ui.ConfirmTimeout:
+			return ui.ConfirmTimeout, nil
 		default:
-			return false, nil
+			return ui.ConfirmDeny, nil
 		}
 	}
 }

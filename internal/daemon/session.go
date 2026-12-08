@@ -912,6 +912,10 @@ func (ms *managedSession) resolveConfirm(id, rawDecision, by string) error {
 	case protocol.DecisionSession:
 		decision = ui.ConfirmSession
 		norm = protocol.DecisionSession
+	default:
+		if by == "timeout" {
+			decision = ui.ConfirmTimeout
+		}
 	}
 
 	if pi.confirmReply != nil {

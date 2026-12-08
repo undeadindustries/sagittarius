@@ -209,6 +209,9 @@ const (
 	// ConfirmSession approves this and all future invocations of the same tool
 	// for the rest of the session.
 	ConfirmSession
+	// ConfirmTimeout indicates the approval prompt expired with no response from
+	// the user (distinct from an explicit user refusal).
+	ConfirmTimeout
 )
 
 // StatusBar holds footer metadata shown below the input area.

@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/undeadindustries/sagittarius/internal/provider"
@@ -222,6 +223,58 @@ func TestShellBlockedWhenDenied(t *testing.T) {
 	})
 	if execErr == nil {
 		t.Fatal("dangerous rm -rf should be blocked by shell tool")
+	}
+}
+
+func TestSchedulerApprovalTimeoutDistinguishedFromUserDenyAndShortCircuitsBatch(t *testing.T) {
+	t.Parallel()
+
+	root := t.TempDir()
+	ws, err := NewWorkspace(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	registry := NewBuiltinRegistry(ws)
+	scheduler := NewScheduler(registry, Policy{Mode: ApprovalDefault}, true, nil, ws)
+
+	confirms := 0
+	emit := func(ev ui.StreamEvent) {
+		if ev.Type == ui.StreamToolConfirm && ev.ConfirmReply != nil {
+			confirms++
+			ev.ConfirmReply <- ui.ConfirmTimeout
+		}
+	}
+
+	calls := []provider.ToolCall{
+		{
+			ID:   "call-1",
+			Name: WriteFileToolName,
+			Args: map[string]any{ParamFilePath: "a.txt", WriteFileParamContent: "hello"},
+		},
+		{
+			ID:   "call-2",
+			Name: WriteFileToolName,
+			Args: map[string]any{ParamFilePath: "b.txt", WriteFileParamContent: "world"},
+		},
+	}
+	responses, err := scheduler.Execute(context.Background(), calls, emit)
+	if err != nil {
+		t.Fatalf("Execute: %v", err)
+	}
+	if confirms != 1 {
+		t.Fatalf("confirms = %d, want 1 (sibling call must short-circuit after first timeout)", confirms)
+	}
+	if len(responses) != 2 {
+		t.Fatalf("responses = %d, want 2", len(responses))
+	}
+	for i, r := range responses {
+		if r.Response["code"] != string(ErrCodeApprovalTimeout) {
+			t.Fatalf("responses[%d].code = %v, want %q", i, r.Response["code"], ErrCodeApprovalTimeout)
+		}
+		errMsg, _ := r.Response["error"].(string)
+		if strings.Contains(errMsg, "user denied tool execution") {
+			t.Fatalf("responses[%d].error = %q, must not claim user denied", i, errMsg)
+		}
 	}
 }
 

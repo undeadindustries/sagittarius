@@ -9,6 +9,7 @@ const (
 	ErrCodeSandboxDenial    ErrorCode = "SANDBOX_DENIAL"
 	ErrCodeToolCrash        ErrorCode = "TOOL_CRASH"
 	ErrCodeUserDenied       ErrorCode = "USER_DENIED"
+	ErrCodeApprovalTimeout  ErrorCode = "APPROVAL_TIMEOUT"
 	ErrCodeModeRestriction  ErrorCode = "MODE_RESTRICTION"
 	ErrCodeProjectBoundary  ErrorCode = "PROJECT_BOUNDARY"
 	ErrCodeUnknownTool      ErrorCode = "UNKNOWN_TOOL"
