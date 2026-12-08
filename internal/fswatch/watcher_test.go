@@ -1,0 +1,208 @@
+package fswatch
+
+import (
+	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
+	"testing"
+	"time"
+)
+
+func waitBatch(t *testing.T, ch <-chan Batch, timeout time.Duration, pred func(Batch) bool) Batch {
+	t.Helper()
+	deadline := time.After(timeout)
+	var seen []Batch
+	for {
+		select {
+		case b := <-ch:
+			seen = append(seen, b)
+			if pred(b) {
+				return b
+			}
+		case <-deadline:
+			t.Fatalf("timed out waiting for matching batch; received: %+v", seen)
+		}
+	}
+}
+
+func TestWatcherCreateModifyAtomicRenameDelete(t *testing.T) {
+	t.Parallel()
+
+	root := t.TempDir()
+	sub := filepath.Join(root, "pkg")
+	if err := os.MkdirAll(sub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	batches := make(chan Batch, 16)
+	w, err := New(Config{
+		Root:     root,
+		Debounce: 30 * time.Millisecond,
+		MaxWait:  120 * time.Millisecond,
+	}, func(b Batch) {
+		batches <- b
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer func() { _ = w.Close() }()
+
+	st, err := w.SetTargets([]string{""}, []string{"pkg/main.go"}, false)
+	if err != nil {
+		t.Fatalf("SetTargets: %v", err)
+	}
+	if st.WatchedDirs != 2 || st.Partial {
+		t.Fatalf("Status = %+v, want WatchedDirs=2 Partial=false", st)
+	}
+
+	// 1. Create file in root.
+	rootFile := filepath.Join(root, "hello.txt")
+	if err := os.WriteFile(rootFile, []byte("v1"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	waitBatch(t, batches, 2*time.Second, func(b Batch) bool {
+		return slices.Contains(b.Paths, "hello.txt")
+	})
+
+	// 2. Atomic write+rename inside watched file's parent dir (pkg/).
+	tmp := filepath.Join(sub, ".main.go.tmp")
+	target := filepath.Join(sub, "main.go")
+	if err := os.WriteFile(tmp, []byte("package pkg\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(tmp, target); err != nil {
+		t.Fatal(err)
+	}
+	waitBatch(t, batches, 2*time.Second, func(b Batch) bool {
+		return slices.Contains(b.Paths, "pkg/main.go")
+	})
+
+	// 3. Remove file in root.
+	if err := os.Remove(rootFile); err != nil {
+		t.Fatal(err)
+	}
+	waitBatch(t, batches, 2*time.Second, func(b Batch) bool {
+		return slices.Contains(b.Paths, "hello.txt")
+	})
+}
+
+func TestWatcherGitSentinelsAndNoiseFiltering(t *testing.T) {
+	t.Parallel()
+
+	root := t.TempDir()
+	refsHeads := filepath.Join(root, ".git", "refs", "heads")
+	trashDir := filepath.Join(root, ".sagittarius", "trash")
+	if err := os.MkdirAll(refsHeads, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(trashDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	batches := make(chan Batch, 16)
+	w, err := New(Config{
+		Root:     root,
+		Debounce: 30 * time.Millisecond,
+		MaxWait:  100 * time.Millisecond,
+	}, func(b Batch) {
+		batches <- b
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer func() { _ = w.Close() }()
+
+	if _, err := w.SetTargets([]string{""}, nil, true); err != nil {
+		t.Fatalf("SetTargets: %v", err)
+	}
+
+	// Noise files (.git/index.lock, .DS_Store) must not trigger events.
+	if err := os.WriteFile(filepath.Join(root, ".git", "index.lock"), []byte("lock"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, ".DS_Store"), []byte("ds"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case b := <-batches:
+		t.Fatalf("expected noise files to be ignored, got %+v", b)
+	case <-time.After(150 * time.Millisecond):
+	}
+
+	// Updating .git/HEAD must emit GitChanged without leaking ".git/HEAD" in Paths.
+	if err := os.WriteFile(filepath.Join(root, ".git", "HEAD"), []byte("ref: refs/heads/feat\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	b := waitBatch(t, batches, 2*time.Second, func(b Batch) bool {
+		return b.GitChanged
+	})
+	if len(b.Paths) != 0 {
+		t.Fatalf("expected empty Paths on git sentinel change, got %v", b.Paths)
+	}
+}
+
+func TestWatcherConfinementCapsAndOverflow(t *testing.T) {
+	t.Parallel()
+
+	outside := t.TempDir()
+	root := t.TempDir()
+	if err := os.Symlink(outside, filepath.Join(root, "escape")); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	bigDir := filepath.Join(root, "big")
+	if err := os.MkdirAll(bigDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for i := range 6 {
+		if err := os.WriteFile(filepath.Join(bigDir, fmt.Sprintf("f%d.txt", i)), []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	batches := make(chan Batch, 16)
+	w, err := New(Config{
+		Root:          root,
+		Debounce:      40 * time.Millisecond,
+		MaxWait:       150 * time.Millisecond,
+		MaxDirs:       4,
+		MaxBatchPaths: 2,
+		MaxDirEntries: 4, // bigDir has 6 entries -> skipped with Partial=true
+	}, func(b Batch) {
+		batches <- b
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer func() { _ = w.Close() }()
+
+	// Attempt to watch out-of-root paths, symlink escape, blocked paths, and bigDir.
+	st, err := w.SetTargets([]string{
+		"",
+		"../outside",
+		"/etc",
+		"escape",
+		".sagittarius/trash",
+		"Library/CloudStorage",
+		"big",
+	}, nil, false)
+	if err != nil {
+		t.Fatalf("SetTargets: %v", err)
+	}
+	if st.WatchedDirs != 1 || !st.Partial {
+		t.Fatalf("Status = %+v, want WatchedDirs=1 Partial=true", st)
+	}
+
+	// Burst 4 files in root -> exceeds MaxBatchPaths=2 -> Overflow=true.
+	for i := range 4 {
+		if err := os.WriteFile(filepath.Join(root, fmt.Sprintf("burst-%d.txt", i)), []byte("1"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	b := waitBatch(t, batches, 2*time.Second, func(b Batch) bool {
+		return b.Overflow
+	})
+	if len(b.Paths) > 2 {
+		t.Fatalf("Paths len = %d, want <= 2", len(b.Paths))
+	}
+}

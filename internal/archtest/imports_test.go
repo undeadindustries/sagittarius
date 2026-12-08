@@ -800,3 +800,43 @@ func TestTermServiceBoundary(t *testing.T) {
 		t.Fatalf("walk internal/termservice: %v", err)
 	}
 }
+
+// TestFSWatchBoundary ensures internal/fswatch remains a minimal leaf package
+// importing only the Go standard library and github.com/fsnotify/fsnotify so
+// both internal/daemon and internal/toolhost can share it safely.
+func TestFSWatchBoundary(t *testing.T) {
+	root := moduleRoot(t)
+	fset := token.NewFileSet()
+	dir := filepath.Join(root, "internal", "fswatch")
+
+	err := filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() || !strings.HasSuffix(path, ".go") {
+			return nil
+		}
+		f, parseErr := parser.ParseFile(fset, path, nil, parser.ImportsOnly)
+		if parseErr != nil {
+			t.Errorf("parse %s: %v", path, parseErr)
+			return nil
+		}
+		rel, _ := filepath.Rel(root, path)
+		rel = filepath.ToSlash(rel)
+		for _, imp := range f.Imports {
+			ipath, _ := strconv.Unquote(imp.Path.Value)
+			if ipath == "github.com/fsnotify/fsnotify" {
+				continue
+			}
+			// Stdlib packages never contain a dot in their first path element.
+			firstSeg, _, _ := strings.Cut(ipath, "/")
+			if strings.Contains(firstSeg, ".") {
+				t.Errorf("internal/fswatch must import only stdlib and github.com/fsnotify/fsnotify (found %q in %s)", ipath, rel)
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("walk internal/fswatch: %v", err)
+	}
+}
