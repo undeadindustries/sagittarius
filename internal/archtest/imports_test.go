@@ -759,3 +759,44 @@ func TestFSServiceBoundary(t *testing.T) {
 		t.Fatalf("walk internal/fsservice: %v", err)
 	}
 }
+
+// TestTermServiceBoundary ensures internal/termservice stays decoupled from UI,
+// agent, daemon, and Charm packages (importing only stdlib and internal/tools).
+func TestTermServiceBoundary(t *testing.T) {
+	root := moduleRoot(t)
+	fset := token.NewFileSet()
+	dir := filepath.Join(root, "internal", "termservice")
+
+	err := filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() || !strings.HasSuffix(path, ".go") {
+			return nil
+		}
+		f, parseErr := parser.ParseFile(fset, path, nil, parser.ImportsOnly)
+		if parseErr != nil {
+			t.Errorf("parse %s: %v", path, parseErr)
+			return nil
+		}
+		rel, _ := filepath.Rel(root, path)
+		rel = filepath.ToSlash(rel)
+		for _, imp := range f.Imports {
+			ipath, _ := strconv.Unquote(imp.Path.Value)
+			for _, bad := range []string{
+				modulePrefix + "internal/agent",
+				modulePrefix + "internal/daemon",
+				modulePrefix + "internal/ui",
+				charmPrefix,
+			} {
+				if ipath == bad || strings.HasPrefix(ipath, bad) {
+					t.Errorf("internal/termservice must not import %q (found in %s)", ipath, rel)
+				}
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("walk internal/termservice: %v", err)
+	}
+}
