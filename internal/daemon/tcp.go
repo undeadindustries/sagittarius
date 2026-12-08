@@ -370,8 +370,9 @@ func (s *Server) serveAuthenticatedTCPStream(
 	reg *tlsca.Registry,
 ) {
 	conn := jsonrpc.New(tlsConn, jsonrpc.WithMaxFrameBytes(protocol.MaxFrameBytes))
+	connID := fmt.Sprintf("conn_%d", s.connSeq.Add(1))
 	p.conn = conn
-	s.registerHandlers(conn)
+	s.registerHandlers(conn, connID)
 
 	entry := &tcpConnEntry{
 		conn:          conn,
@@ -393,6 +394,7 @@ func (s *Server) serveAuthenticatedTCPStream(
 
 	defer func() {
 		s.detachConnFromAllSessions(conn)
+		s.detachConnFromAllTerminals(conn, connID)
 		s.mu.Lock()
 		delete(s.conns, conn)
 		list := s.tcpConns[p.fingerprint]

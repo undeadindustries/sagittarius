@@ -45,6 +45,7 @@ type Capabilities struct {
 	Overlays   bool `json:"overlays,omitempty"`
 	FS         bool `json:"fs,omitempty"`
 	Changes    bool `json:"changes,omitempty"`
+	Terminal   bool `json:"terminal,omitempty"`
 }
 
 // InitializeParams is sent by the client as the first request on a connection.
@@ -647,4 +648,6 @@ type Event struct {
 	Paths          []string            `json:"paths,omitempty"`
 	ChangesRev     int                 `json:"changesRev,omitempty"`
 	PendingFiles   *int                `json:"pendingFiles,omitempty"`
+	TermID         string              `json:"termId,omitempty"`
+	TermData       []byte              `json:"termData,omitempty"`
 }

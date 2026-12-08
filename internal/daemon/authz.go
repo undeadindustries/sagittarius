@@ -229,6 +229,17 @@ var daemonMethodPolicies = map[string]methodPolicy{
 	protocol.MethodChangesRejectTurn: {kind: policyCap, cap: tlsca.CapApprove},
 	protocol.MethodChangesAccept:     {kind: policyCap, cap: tlsca.CapPrompt},
 	protocol.MethodChangesUndo:       {kind: policyCap, cap: tlsca.CapApprove},
+
+	protocol.MethodTerminalCreate:     {kind: policyCap, cap: tlsca.CapAdmin},
+	protocol.MethodTerminalList:       {kind: policyCap, cap: tlsca.CapAdmin},
+	protocol.MethodTerminalAttach:     {kind: policyCap, cap: tlsca.CapAdmin},
+	protocol.MethodTerminalDetach:     {kind: policyCap, cap: tlsca.CapAdmin},
+	protocol.MethodTerminalWrite:      {kind: policyCap, cap: tlsca.CapAdmin},
+	protocol.MethodTerminalResize:     {kind: policyCap, cap: tlsca.CapAdmin},
+	protocol.MethodTerminalRename:     {kind: policyCap, cap: tlsca.CapAdmin},
+	protocol.MethodTerminalAck:        {kind: policyCap, cap: tlsca.CapAdmin},
+	protocol.MethodTerminalKill:       {kind: policyCap, cap: tlsca.CapAdmin},
+	protocol.MethodTerminalKillClient: {kind: policyCap, cap: tlsca.CapAdmin},
 }
 
 // registerGuarded registers method on conn wrapped in authorization middleware.
@@ -482,6 +493,27 @@ func (s *Server) requiredCapsForCall(method string, base tlsca.Cap, raw json.Raw
 			needed = []tlsca.Cap{tlsca.CapPrompt}
 		} else {
 			needed = []tlsca.Cap{tlsca.CapAdmin}
+		}
+
+	case protocol.MethodTerminalCreate,
+		protocol.MethodTerminalList,
+		protocol.MethodTerminalAttach,
+		protocol.MethodTerminalDetach,
+		protocol.MethodTerminalWrite,
+		protocol.MethodTerminalResize,
+		protocol.MethodTerminalRename,
+		protocol.MethodTerminalAck,
+		protocol.MethodTerminalKill:
+		var probe struct {
+			Ref protocol.FSRef `json:"ref"`
+		}
+		if len(raw) > 0 {
+			if err := json.Unmarshal(raw, &probe); err != nil {
+				return nil, &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: err.Error()}
+			}
+		}
+		if isRemoteWorkspaceRef(probe.Ref.HostID, probe.Ref.Root) {
+			require(tlsca.CapApprove)
 		}
 	}
 

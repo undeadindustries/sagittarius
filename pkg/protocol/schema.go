@@ -204,6 +204,18 @@ func GenerateSchema() ([]byte, error) {
 		ChangesAcceptResult{},
 		ChangesUndoParams{},
 		ChangesUndoResult{},
+		TerminalInfo{},
+		TerminalCreateParams{},
+		TerminalCreateResult{},
+		TerminalListParams{},
+		TerminalListResult{},
+		TerminalAttachParams{},
+		TerminalAttachResult{},
+		TerminalIDParams{},
+		TerminalWriteParams{},
+		TerminalResizeParams{},
+		TerminalRenameParams{},
+		TerminalAckParams{},
 		Event{},
 	}
 

@@ -331,19 +331,22 @@ func (s *Service) closeService() error {
 		unsub()
 	}
 	if cli != nil {
-		if len(tempIDs) > 0 {
-			closeCtx, cancel := context.WithTimeout(context.Background(), tempCloseBudget)
-			var wg sync.WaitGroup
-			for _, id := range tempIDs {
-				wg.Go(func() {
-					if err := cli.SessionClose(closeCtx, id); err != nil && !hasRPCCode(err, protocol.ErrCodeUnknownSession) {
-						slog.Warn("desktop: close temporary session on exit failed", "sessionId", id, "error", err)
-					}
-				})
+		closeCtx, cancel := context.WithTimeout(context.Background(), tempCloseBudget)
+		var wg sync.WaitGroup
+		wg.Go(func() {
+			if _, err := cli.TerminalKillClient(closeCtx); err != nil && !hasRPCCode(err, jsonrpc.ErrMethodNotFound) {
+				slog.Warn("desktop: reap client terminals on exit failed", "error", err)
 			}
-			wg.Wait()
-			cancel()
+		})
+		for _, id := range tempIDs {
+			wg.Go(func() {
+				if err := cli.SessionClose(closeCtx, id); err != nil && !hasRPCCode(err, protocol.ErrCodeUnknownSession) {
+					slog.Warn("desktop: close temporary session on exit failed", "sessionId", id, "error", err)
+				}
+			})
 		}
+		wg.Wait()
+		cancel()
 		return cli.Close()
 	}
 	return nil

@@ -30,6 +30,7 @@ import (
 	"github.com/undeadindustries/sagittarius/internal/remote"
 	"github.com/undeadindustries/sagittarius/internal/session"
 	"github.com/undeadindustries/sagittarius/internal/storage"
+	"github.com/undeadindustries/sagittarius/internal/termservice"
 	"github.com/undeadindustries/sagittarius/internal/tlsca"
 	"github.com/undeadindustries/sagittarius/internal/tools"
 	"github.com/undeadindustries/sagittarius/internal/ui"
@@ -149,6 +150,10 @@ type Server struct {
 	fsSems          map[string]chan struct{}
 	fsUploads       map[string]*daemonStagedUpload
 	lastTrashSweep  map[string]time.Time
+	termMgr         *termservice.Manager
+	remoteTermSubs  map[brainTermKey]map[*jsonrpc.Conn]string
+	connBrainTerms  map[string]map[brainTermKey]brainTermOwned
+	connSeq         atomic.Uint64
 	remoteGate      remoteGate
 	conns           map[*jsonrpc.Conn]struct{}
 	restartPending  bool
@@ -212,6 +217,11 @@ func NewServer(opts ServerOptions) (*Server, error) {
 		SSHBinary:     opts.SSHBinary,
 		BaseEnv:       opts.SSHBaseEnv,
 		OnStateChange: s.onRemoteStateChange,
+	})
+	s.termMgr = termservice.NewManager(termservice.ManagerOptions{
+		OnTerminalExitHook: func(info termservice.Info) {
+			s.emitWorkspaceFilesChanged(protocol.FSRef{HostID: info.HostID, Root: info.Root}, []string{""})
+		},
 	})
 
 	if exe, exeErr := os.Executable(); exeErr == nil {
@@ -326,7 +336,8 @@ func (s *Server) serveRawConn(ctx context.Context, rawConn net.Conn) {
 // by in-process pipes and stdio bridges).
 func (s *Server) ServeStream(ctx context.Context, rw io.ReadWriteCloser) {
 	conn := jsonrpc.New(rw, jsonrpc.WithMaxFrameBytes(protocol.MaxFrameBytes))
-	s.registerHandlers(conn)
+	connID := fmt.Sprintf("conn_%d", s.connSeq.Add(1))
+	s.registerHandlers(conn, connID)
 
 	s.mu.Lock()
 	if s.closed.Load() {
@@ -339,6 +350,7 @@ func (s *Server) ServeStream(ctx context.Context, rw io.ReadWriteCloser) {
 
 	defer func() {
 		s.detachConnFromAllSessions(conn)
+		s.detachConnFromAllTerminals(conn, connID)
 		s.mu.Lock()
 		delete(s.conns, conn)
 		s.mu.Unlock()
@@ -405,6 +417,9 @@ func (s *Server) Close() error {
 	}
 	for _, peer := range peers {
 		_ = peer.Close()
+	}
+	if s.termMgr != nil {
+		_ = s.termMgr.Close()
 	}
 	for _, c := range conns {
 		_ = c.Close()
@@ -750,7 +765,7 @@ func (s *Server) descriptor(drainIfIdle bool) protocol.DaemonDescriptor {
 	}
 }
 
-func (s *Server) registerHandlers(conn *jsonrpc.Conn) {
+func (s *Server) registerHandlers(conn *jsonrpc.Conn, connID string) {
 	s.registerGuarded(conn, protocol.MethodInitialize, s.handleInitialize)
 	s.registerGuarded(conn, protocol.MethodDaemonInfo, s.handleDaemonInfo)
 	s.registerGuarded(conn, protocol.MethodDaemonShutdown, s.handleDaemonShutdown)
@@ -787,6 +802,7 @@ func (s *Server) registerHandlers(conn *jsonrpc.Conn) {
 	s.registerSessionAware(conn, protocol.MethodPlanRespond, s.handlePlanRespond)
 	s.registerFSHandlers(conn)
 	s.registerChangesHandlers(conn)
+	s.registerTerminalHandlers(conn, connID)
 
 	s.registerGuarded(conn, protocol.MethodSettingsSchema, s.handleSettingsSchema)
 	s.registerGuarded(conn, protocol.MethodSettingsGet, s.handleSettingsGet)
@@ -824,6 +840,7 @@ func (s *Server) handleInitialize(ctx context.Context, raw json.RawMessage) (any
 			Overlays:   true,
 			FS:         true,
 			Changes:    true,
+			Terminal:   true,
 		},
 		CredentialBackend: credentials.DescribeStorage(ctx),
 		HostOS:            runtime.GOOS,

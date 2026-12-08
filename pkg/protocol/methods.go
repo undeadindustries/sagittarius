@@ -148,6 +148,18 @@ const (
 	MethodChangesRejectTurn = "changes/rejectTurn"
 	MethodChangesAccept     = "changes/accept"
 	MethodChangesUndo       = "changes/undo"
+
+	// Workspace-scoped interactive PTY terminals (Phase L4).
+	MethodTerminalCreate     = "terminal/create"
+	MethodTerminalList       = "terminal/list"
+	MethodTerminalAttach     = "terminal/attach"
+	MethodTerminalDetach     = "terminal/detach"
+	MethodTerminalWrite      = "terminal/write"
+	MethodTerminalResize     = "terminal/resize"
+	MethodTerminalRename     = "terminal/rename"
+	MethodTerminalAck        = "terminal/ack"
+	MethodTerminalKill       = "terminal/kill"
+	MethodTerminalKillClient = "terminal/killClient"
 )
 
 // ToolHost RPC methods (used by Phase 4 remote SSH `sagittarius proxy`).
@@ -222,6 +234,12 @@ const (
 	// ErrCodeTurnActive rejects a changes/reject or changes/undo call whose
 	// target path is currently locked by an in-flight tool write.
 	ErrCodeTurnActive = -32021
+	// ErrCodeUnknownTerminal rejects a terminal/* call referencing a missing or
+	// out-of-workspace terminal ID.
+	ErrCodeUnknownTerminal = -32022
+	// ErrCodeTerminalLimit rejects terminal/create when the workspace or daemon
+	// live-terminal cap is reached.
+	ErrCodeTerminalLimit = -32023
 )
 
 // ContentBlock types (MCP/ACP-aligned).
@@ -260,6 +278,8 @@ const (
 	EventPlanReady           = "plan_ready"
 	EventFilesChanged        = "files_changed"
 	EventChangesUpdated      = "changes_updated"
+	EventTerminalOutput      = "terminal_output"
+	EventTerminalExit        = "terminal_exit"
 )
 
 // Interaction kinds and confirmation decisions.
