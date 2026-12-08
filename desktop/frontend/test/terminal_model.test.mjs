@@ -46,7 +46,7 @@ describe("terminal_model workspace key and reconciliation", () => {
   it("builds canonical workspace keys", () => {
     assert.equal(terminalWorkspaceKey(null), "");
     assert.equal(terminalWorkspaceKey({ root: "/srv/app" }), "/srv/app");
-    assert.equal(terminalWorkspaceKey({ hostId: "spark1", root: "/srv/app" }), "spark1::/srv/app");
+    assert.equal(terminalWorkspaceKey({ hostId: "devbox", root: "/srv/app" }), "devbox::/srv/app");
   });
 
   it("reconciles active terminal preferring current then newest running", () => {
@@ -101,6 +101,12 @@ describe("AckBatcher", () => {
     await new Promise((r) => setTimeout(r, 30));
     assert.deepEqual(flushed, [110, 25]);
     batcher.dispose();
+
+    // Late write callbacks after dispose must not resurrect timers or acks.
+    batcher.add(200);
+    batcher.flush();
+    await new Promise((r) => setTimeout(r, 30));
+    assert.deepEqual(flushed, [110, 25]);
   });
 });
 

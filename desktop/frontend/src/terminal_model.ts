@@ -120,6 +120,7 @@ export function formatTerminalExitBadge(info: TerminalInfo): string {
  */
 export class AckBatcher {
   private pending = 0;
+  private disposed = false;
   private timer: ReturnType<typeof setTimeout> | null = null;
   private readonly thresholdBytes: number;
   private readonly delayMs: number;
@@ -136,7 +137,7 @@ export class AckBatcher {
   }
 
   public add(bytes: number): void {
-    if (bytes <= 0) return;
+    if (this.disposed || bytes <= 0) return;
     this.pending += bytes;
     if (this.pending >= this.thresholdBytes) {
       this.flush();
@@ -155,13 +156,14 @@ export class AckBatcher {
       clearTimeout(this.timer);
       this.timer = null;
     }
-    if (this.pending <= 0) return;
+    if (this.disposed || this.pending <= 0) return;
     const n = this.pending;
     this.pending = 0;
     this.flushFn(n);
   }
 
   public dispose(): void {
+    this.disposed = true;
     if (this.timer !== null) {
       clearTimeout(this.timer);
       this.timer = null;

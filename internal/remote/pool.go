@@ -655,6 +655,24 @@ func (l *Lease) TryReconnect() {
 	l.entry.tryAsyncReconnect()
 }
 
+// HostDone returns a channel that closes when the lease's active RemoteHost
+// transport disconnects (or immediately if no connection is active).
+func (l *Lease) HostDone() <-chan struct{} {
+	if l == nil || l.entry == nil {
+		ch := make(chan struct{})
+		close(ch)
+		return ch
+	}
+	l.entry.mu.Lock()
+	h := l.entry.host
+	closedCh := l.entry.closedCh
+	l.entry.mu.Unlock()
+	if h != nil {
+		return h.Done()
+	}
+	return closedCh
+}
+
 func (l *Lease) activeHost(ctx context.Context) (*toolhost.RemoteHost, error) {
 	if l == nil || l.entry == nil {
 		return nil, toolhost.ErrHostUnavailable

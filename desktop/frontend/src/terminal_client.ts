@@ -87,6 +87,11 @@ export class TerminalClient {
     return epoch === this.epoch;
   }
 
+  /** Invalidates any in-flight RPCs from before a reconnect or reset. */
+  public bumpEpoch(): void {
+    this.epoch++;
+  }
+
   public async list(): Promise<TerminalInfo[] | null> {
     const ref = this.ref;
     if (!ref) return [];

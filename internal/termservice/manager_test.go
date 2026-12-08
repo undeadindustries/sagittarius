@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"io/fs"
+	"math"
 	"os"
 	"path/filepath"
 	"slices"
@@ -534,5 +535,69 @@ func TestCapsAndHostDisconnect(t *testing.T) {
 	}
 	if mgr.ActiveCount() != 0 {
 		t.Fatalf("ActiveCount = %d, want 0", mgr.ActiveCount())
+	}
+}
+
+func TestAckOverflowAndExitedEviction(t *testing.T) {
+	t.Parallel()
+
+	root := t.TempDir()
+	host := &fakeHost{
+		info:   tools.HostInfo{OS: "linux", Shell: "/bin/sh"},
+		statOK: map[string]bool{"/bin/sh": false},
+	}
+	mgr := termservice.NewManager(termservice.ManagerOptions{
+		CreditBytes: 16,
+		OrphanGrace: 20 * time.Millisecond,
+	})
+	defer func() { _ = mgr.Close() }()
+
+	info, err := mgr.Create(context.Background(), termservice.CreateSpec{
+		WorkspaceKey: root,
+		Root:         root,
+		Host:         host,
+		OwnerConnID:  "conn-A",
+	})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+
+	gotCh := make(chan []byte, 4)
+	exitCh := make(chan termservice.Info, 1)
+	if _, err := mgr.Attach(root, info.ID, "conn-A", "sub-A", 0, 0, func(_ string, d []byte) {
+		gotCh <- d
+	}, func(ex termservice.Info) {
+		exitCh <- ex
+	}); err != nil {
+		t.Fatalf("Attach: %v", err)
+	}
+
+	// Malicious huge Ack must clamp cleanly without signed integer overflow.
+	if err := mgr.Ack(root, info.ID, "sub-A", math.MaxInt); err != nil {
+		t.Fatalf("Ack(MaxInt): %v", err)
+	}
+	host.ptys[0].emit([]byte("still-flowing"))
+	select {
+	case chunk := <-gotCh:
+		if string(chunk) != "still-flowing" {
+			t.Fatalf("got %q, want still-flowing", string(chunk))
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Ack(MaxInt) overflowed credit and stalled output")
+	}
+
+	// Natural exit leaves exited entry visible until owner disconnects.
+	host.ptys[0].finish(0)
+	select {
+	case <-exitCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for natural exit")
+	}
+	if len(mgr.List(root)) != 1 {
+		t.Fatalf("expected exited terminal to stay listed while owner connected")
+	}
+	mgr.DetachConn("conn-A")
+	if got := mgr.List(root); len(got) != 0 {
+		t.Fatalf("expected exited terminal evicted after owner disconnect, got %d", len(got))
 	}
 }

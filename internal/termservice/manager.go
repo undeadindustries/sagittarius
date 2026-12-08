@@ -21,14 +21,16 @@ import (
 
 // Operational caps and flow-control budgets for workspace terminals.
 const (
-	DefaultReplayBytes       = 256 * 1024
-	DefaultCreditBytes       = 512 * 1024
-	DefaultReadChunkBytes    = 32 * 1024
-	DefaultOrphanGrace       = 60 * time.Second
-	MaxTerminalsPerWorkspace = 8
-	MaxTotalTerminals        = 24
-	MaxWriteBytes            = 64 * 1024
-	MaxTitleRunes            = 80
+	DefaultReplayBytes           = 256 * 1024
+	DefaultCreditBytes           = 512 * 1024
+	DefaultReadChunkBytes        = 32 * 1024
+	DefaultOrphanGrace           = 60 * time.Second
+	MaxTerminalsPerWorkspace     = 8
+	MaxTotalTerminals            = 24
+	DefaultMaxExitedPerWorkspace = 8
+	MaxWriteBytes                = 64 * 1024
+	MaxTitleRunes                = 80
+	subDrainTimeout              = 2 * time.Second
 
 	MinRows     = 2
 	MaxRows     = 500
@@ -276,6 +278,7 @@ type managedTerminal struct {
 	subs        map[string]*termSub
 	owners      map[string]struct{}
 	orphanTimer *time.Timer
+	orphanGen   uint64
 	writeMu     sync.Mutex
 }
 
@@ -393,6 +396,7 @@ func (m *Manager) Create(ctx context.Context, spec CreateSpec) (Info, error) {
 		m.mu.Unlock()
 		_ = ptyProc.KillGroup()
 		_ = ptyProc.Close()
+		_ = ptyProc.Wait()
 		mt.releaseHostOnce()
 		return Info{}, ErrClosed
 	}
@@ -414,6 +418,7 @@ func (m *Manager) Create(ctx context.Context, spec CreateSpec) (Info, error) {
 		m.mu.Unlock()
 		_ = ptyProc.KillGroup()
 		_ = ptyProc.Close()
+		_ = ptyProc.Wait()
 		mt.releaseHostOnce()
 		return Info{}, fmt.Errorf("%w (workspace %d/%d, total %d/%d)", ErrLimitReached, wsRunning, m.maxPerWorkspace, totalRunning, m.maxTotal)
 	}
@@ -465,12 +470,13 @@ func (m *Manager) Attach(wsKey, termID, connID, subID string, rows, cols uint16,
 	if t.orphanTimer != nil {
 		t.orphanTimer.Stop()
 		t.orphanTimer = nil
+		t.orphanGen++
 	}
 	if connID != "" {
 		t.owners[connID] = struct{}{}
 	}
 	replay := t.ring.Snapshot()
-	if t.running {
+	if t.running && !t.closing {
 		if existing, ok := t.subs[subID]; ok {
 			prevSub = existing
 		}
@@ -478,6 +484,9 @@ func (m *Manager) Attach(wsKey, termID, connID, subID string, rows, cols uint16,
 		t.creditCond.Broadcast()
 	}
 	info := t.infoLocked()
+	if t.closing {
+		info.Running = false
+	}
 	t.mu.Unlock()
 
 	if prevSub != nil {
@@ -524,6 +533,7 @@ func (m *Manager) DetachConn(connID string) {
 
 	for _, t := range terms {
 		var toClose []*termSub
+		evictExited := false
 		t.mu.Lock()
 		for subID, sub := range t.subs {
 			if sub.connID == connID {
@@ -534,26 +544,42 @@ func (m *Manager) DetachConn(connID string) {
 		_, wasOwner := t.owners[connID]
 		delete(t.owners, connID)
 		t.creditCond.Broadcast()
-		if t.running && wasOwner && len(t.owners) == 0 && len(t.subs) == 0 && t.orphanTimer == nil {
+		if t.running && !t.closing && wasOwner && len(t.owners) == 0 && len(t.subs) == 0 && t.orphanTimer == nil {
+			t.orphanGen++
+			gen := t.orphanGen
 			t.orphanTimer = time.AfterFunc(m.orphanGrace, func() {
-				m.reapOrphan(t)
+				m.reapOrphan(t, gen)
 			})
+		} else if !t.running && wasOwner && len(t.owners) == 0 && len(t.subs) == 0 {
+			evictExited = true
 		}
 		t.mu.Unlock()
 		for _, sub := range toClose {
 			sub.close()
 		}
+		if evictExited {
+			m.deleteIfExited(t.id)
+		}
 	}
 }
 
-func (m *Manager) reapOrphan(t *managedTerminal) {
+func (m *Manager) reapOrphan(t *managedTerminal, gen uint64) {
 	t.mu.Lock()
-	if !t.running || len(t.subs) > 0 || len(t.owners) > 0 {
-		t.orphanTimer = nil
+	if t.orphanGen != gen || !t.running || t.closing || len(t.subs) > 0 || len(t.owners) > 0 {
+		if t.orphanGen == gen {
+			t.orphanTimer = nil
+		}
 		t.mu.Unlock()
 		return
 	}
 	t.orphanTimer = nil
+	t.orphanGen++
+	t.closing = true
+	t.killed = true
+	if t.exitReason == "" {
+		t.exitReason = "killed"
+	}
+	t.creditCond.Broadcast()
 	t.mu.Unlock()
 	m.deleteTerminal(t.id)
 	_ = m.killTerminal(t, "killed")
@@ -687,7 +713,12 @@ func (m *Manager) Ack(wsKey, termID, subID string, n int) error {
 	}
 	t.mu.Lock()
 	if sub, ok := t.subs[subID]; ok {
-		sub.credit = min(sub.credit+n, 2*m.creditBytes)
+		maxCredit := 2 * m.creditBytes
+		if n >= maxCredit-sub.credit {
+			sub.credit = maxCredit
+		} else {
+			sub.credit += n
+		}
 		t.creditCond.Broadcast()
 	}
 	t.mu.Unlock()
@@ -776,6 +807,7 @@ func (m *Manager) killTerminal(t *managedTerminal, reason string) error {
 	if t.orphanTimer != nil {
 		t.orphanTimer.Stop()
 		t.orphanTimer = nil
+		t.orphanGen++
 	}
 	alreadyStopped := !t.running
 	t.closing = true
@@ -899,11 +931,21 @@ func (t *managedTerminal) run() {
 	if t.orphanTimer != nil {
 		t.orphanTimer.Stop()
 		t.orphanTimer = nil
+		t.orphanGen++
 	}
 	t.running = false
 	t.exitCode = &code
 	if t.exitReason == "" {
-		t.exitReason = "exited"
+		if t.hostDone != nil {
+			select {
+			case <-t.hostDone:
+				t.exitReason = "disconnected"
+			default:
+			}
+		}
+		if t.exitReason == "" {
+			t.exitReason = "exited"
+		}
 	}
 	t.exitedAt = time.Now().UTC()
 	killed := t.killed
@@ -918,19 +960,71 @@ func (t *managedTerminal) run() {
 
 	if killed {
 		t.mgr.deleteIfExited(t.id)
+	} else {
+		t.mgr.pruneExitedWorkspace(t.wsKey)
 	}
 
 	// Drain every subscriber's output queue before firing onExit so the final
-	// prompt/exit text is never delivered after the exit banner.
+	// prompt/exit text is never delivered after the exit banner, bounded so a
+	// wedged client cannot stall exit notification for healthy subscribers or
+	// prevent host lease release.
+	drainTimer := time.NewTimer(subDrainTimeout)
+	defer drainTimer.Stop()
 	for _, sub := range subs {
 		sub.close()
-		<-sub.doneCh
+		if !drainTimer.Stop() {
+			select {
+			case <-drainTimer.C:
+			default:
+			}
+		}
+		drainTimer.Reset(subDrainTimeout)
+		select {
+		case <-sub.doneCh:
+		case <-drainTimer.C:
+			slog.Debug("termservice: timed out draining terminal subscriber", "termId", t.id, "subId", sub.id)
+		}
 		if sub.onExit != nil {
 			sub.onExit(info)
 		}
 	}
 	if t.mgr.onExitHook != nil {
 		t.mgr.onExitHook(info)
+	}
+}
+
+func (m *Manager) pruneExitedWorkspace(wsKey string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	type exitedItem struct {
+		id       string
+		exitedAt time.Time
+	}
+	var exited []exitedItem
+	for id, t := range m.terms {
+		if t.wsKey != wsKey {
+			continue
+		}
+		t.mu.Lock()
+		isExitedIdle := !t.running && len(t.subs) == 0
+		at := t.exitedAt
+		t.mu.Unlock()
+		if isExitedIdle {
+			exited = append(exited, exitedItem{id: id, exitedAt: at})
+		}
+	}
+	if len(exited) <= DefaultMaxExitedPerWorkspace {
+		return
+	}
+	sort.Slice(exited, func(i, j int) bool {
+		if !exited[i].exitedAt.Equal(exited[j].exitedAt) {
+			return exited[i].exitedAt.Before(exited[j].exitedAt)
+		}
+		return exited[i].id < exited[j].id
+	})
+	drop := len(exited) - DefaultMaxExitedPerWorkspace
+	for i := 0; i < drop; i++ {
+		delete(m.terms, exited[i].id)
 	}
 }
 

@@ -151,7 +151,7 @@ type Server struct {
 	fsUploads       map[string]*daemonStagedUpload
 	lastTrashSweep  map[string]time.Time
 	termMgr         *termservice.Manager
-	remoteTermSubs  map[brainTermKey]map[*jsonrpc.Conn]string
+	remoteTermSubs  map[brainTermKey]map[*jsonrpc.Conn]*brainTermSub
 	connBrainTerms  map[string]map[brainTermKey]brainTermOwned
 	connSeq         atomic.Uint64
 	remoteGate      remoteGate
@@ -397,6 +397,14 @@ func (s *Server) Close() error {
 		uploads = append(uploads, up)
 		delete(s.fsUploads, id)
 	}
+	var brainTermSubs []*brainTermSub
+	for key, subs := range s.remoteTermSubs {
+		for _, sub := range subs {
+			brainTermSubs = append(brainTermSubs, sub)
+		}
+		delete(s.remoteTermSubs, key)
+	}
+	s.connBrainTerms = nil
 	s.mu.Unlock()
 
 	for _, up := range uploads {
@@ -409,6 +417,14 @@ func (s *Server) Close() error {
 	if tcpLn != nil {
 		_ = tcpLn.Close()
 	}
+	// Close client connections before termMgr.Close() so any subscriber blocked
+	// on a stalled socket write unblocks immediately instead of wedging shutdown.
+	for _, c := range conns {
+		_ = c.Close()
+	}
+	for _, sub := range brainTermSubs {
+		sub.closeImmediate()
+	}
 	for _, ms := range sessions {
 		_ = ms.Close("daemon_shutdown")
 	}
@@ -420,9 +436,6 @@ func (s *Server) Close() error {
 	}
 	if s.termMgr != nil {
 		_ = s.termMgr.Close()
-	}
-	for _, c := range conns {
-		_ = c.Close()
 	}
 	s.lspPools.CloseAll()
 	if s.remotePool != nil {

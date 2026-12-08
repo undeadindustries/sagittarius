@@ -12,7 +12,7 @@ import { isTerminalEscapeShortcut, isTerminalFindShortcut } from "./terminal_mod
 let cspShimInstalled = false;
 
 const SAFE_XTERM_SPAN_STYLE_RE =
-  /^\s*(?:(?:color|background-color)\s*:\s*(?:#[0-9a-fA-F]{3,8}|rgba?\([0-9.,\s%]+\))\s*;?\s*)+$/;
+  /^\s*(?:(?:(?:color|background-color|text-decoration-color)\s*:\s*(?:#[0-9a-fA-F]{3,8}|rgba?\([0-9.,\s%]+\))|text-decoration\s*:\s*(?:underline|none|line-through|overline))\s*;?\s*)+$/;
 
 /**
  * Keeps `@xterm/xterm@6.0.0` 100% compatible with our strict nonced CSP
@@ -67,6 +67,10 @@ function installXtermCSPShim(): void {
           this.style.color = val;
         } else if (prop === "background-color") {
           this.style.backgroundColor = val;
+        } else if (prop === "text-decoration") {
+          this.style.textDecoration = val;
+        } else if (prop === "text-decoration-color") {
+          this.style.textDecorationColor = val;
         }
       }
       return;
@@ -164,9 +168,13 @@ export function mountXtermInstance(
 ): XtermInstanceHandle {
   installXtermCSPShim();
 
+  const reduceMotion =
+    typeof window !== "undefined" &&
+    Boolean(window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches);
+
   const term = new Terminal({
     allowProposedApi: false,
-    cursorBlink: true,
+    cursorBlink: !reduceMotion,
     fontFamily:
       'ui-monospace, "SF Mono", Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace',
     fontSize: resolveTerminalFontSize(),
@@ -310,7 +318,10 @@ export function mountXtermInstance(
 
   return {
     write(bytes: Uint8Array, onWritten?: () => void): void {
-      if (disposed || bytes.byteLength === 0) {
+      if (disposed) {
+        return;
+      }
+      if (bytes.byteLength === 0) {
         onWritten?.();
         return;
       }

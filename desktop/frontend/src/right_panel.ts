@@ -425,12 +425,19 @@ export class RightPanel {
     this.collapsed = next;
     if (next) {
       this.maximized = false;
+      if (this.lastActivatedTabId) {
+        this.controllers.get(this.lastActivatedTabId)?.onDeactivate?.();
+        this.lastActivatedTabId = null;
+      }
+      this.syncLayout();
     } else {
+      // Un-hide panel and content host before rendering/activating tabs so
+      // controllers (e.g. xterm FitAddon / focus) observe live dimensions.
+      this.syncLayout();
       this.renderTabsAndActiveBody();
     }
-    this.syncLayout();
     this.emitGeometry();
-    if (!next && focusPanel) {
+    if (!next && focusPanel && !this.panelEl.contains(document.activeElement)) {
       this.panelEl.focus({ preventScroll: true });
     }
   }
@@ -743,8 +750,8 @@ export class RightPanel {
 
   private afterTabStoreMutation(): void {
     this.renderRailPlanIcons();
-    this.renderTabsAndActiveBody();
     this.syncLayout();
+    this.renderTabsAndActiveBody();
     this.emitTabs();
     const active = this.tabStore.getActiveTab();
     const openPlanIds = this.tabStore

@@ -17,6 +17,7 @@ export type ShortcutAction =
   | "open-remote-project"
   | "open-remote-hosts"
   | "open-sessions"
+  | "open-model-picker"
   | "cycle-reasoning"
   | "toggle-yolo"
   | "toggle-thinking"
@@ -94,6 +95,7 @@ export function shortcutAction(
   if (primary && !ev.altKey && !ev.shiftKey) {
     if (key === "k") return "command-palette";
     if (key === ",") return "open-settings";
+    if (key === "m") return "open-model-picker";
     if (key === "n") return "new-session";
     if (key === "o") return "open-project";
     if (key === "p") return "quick-open";

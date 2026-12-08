@@ -35,7 +35,15 @@ func setupApplicationMenu(app *application.App, win *application.WebviewWindow) 
 	}
 
 	fileMenu := menu.AddSubmenu("File")
-	fileMenu.Add("New Session").SetAccelerator("CmdOrCtrl+N").OnClick(func(_ *application.Context) {
+	// On macOS, Cmd+N/O/P/S/K/M/Z never collide with POSIX Ctrl-based terminal
+	// chords. On Linux and Windows, omit native menu accelerators for bare Ctrl
+	// keys so the webview keydown router can pass them to a focused terminal
+	// while still handling them everywhere else.
+	newSessItem := fileMenu.Add("New Session")
+	if runtime.GOOS == "darwin" {
+		newSessItem.SetAccelerator("CmdOrCtrl+N")
+	}
+	newSessItem.OnClick(func(_ *application.Context) {
 		focusAndEmitMenu(app, win, "new-session")
 	})
 	fileMenu.Add("New Temporary Chat").SetAccelerator("CmdOrCtrl+Shift+N").OnClick(func(_ *application.Context) {
@@ -52,7 +60,11 @@ func setupApplicationMenu(app *application.App, win *application.WebviewWindow) 
 		focusAndEmitMenu(app, win, "new-workspace")
 	})
 	fileMenu.AddSeparator()
-	fileMenu.Add("Open Project...").SetAccelerator("CmdOrCtrl+O").OnClick(func(_ *application.Context) {
+	openProjItem := fileMenu.Add("Open Project...")
+	if runtime.GOOS == "darwin" {
+		openProjItem.SetAccelerator("CmdOrCtrl+O")
+	}
+	openProjItem.OnClick(func(_ *application.Context) {
 		focusAndEmitMenu(app, win, "open-project")
 	})
 	fileMenu.Add("Open Remote Project (SSH)...").SetAccelerator("CmdOrCtrl+Shift+O").OnClick(func(_ *application.Context) {
@@ -66,13 +78,25 @@ func setupApplicationMenu(app *application.App, win *application.WebviewWindow) 
 		focusAndEmitMenu(app, win, "open-sessions")
 	})
 	fileMenu.AddSeparator()
-	fileMenu.Add("Quick Open...").SetAccelerator("CmdOrCtrl+P").OnClick(func(_ *application.Context) {
+	quickOpenItem := fileMenu.Add("Quick Open...")
+	if runtime.GOOS == "darwin" {
+		quickOpenItem.SetAccelerator("CmdOrCtrl+P")
+	}
+	quickOpenItem.OnClick(func(_ *application.Context) {
 		focusAndEmitMenu(app, win, "quick-open")
 	})
-	fileMenu.Add("Save").SetAccelerator("CmdOrCtrl+S").OnClick(func(_ *application.Context) {
+	saveItem := fileMenu.Add("Save")
+	if runtime.GOOS == "darwin" {
+		saveItem.SetAccelerator("CmdOrCtrl+S")
+	}
+	saveItem.OnClick(func(_ *application.Context) {
 		focusAndEmitMenu(app, win, "file-save")
 	})
-	fileMenu.Add("Command Palette...").SetAccelerator("CmdOrCtrl+K").OnClick(func(_ *application.Context) {
+	paletteItem := fileMenu.Add("Command Palette...")
+	if runtime.GOOS == "darwin" {
+		paletteItem.SetAccelerator("CmdOrCtrl+K")
+	}
+	paletteItem.OnClick(func(_ *application.Context) {
 		focusAndEmitMenu(app, win, "command-palette")
 	})
 	if runtime.GOOS != "darwin" {
@@ -93,7 +117,11 @@ func setupApplicationMenu(app *application.App, win *application.WebviewWindow) 
 	appendEditMenu(menu, app, win)
 
 	sessionMenu := menu.AddSubmenu("Session")
-	sessionMenu.Add("Switch Model...").SetAccelerator("CmdOrCtrl+M").OnClick(func(_ *application.Context) {
+	switchModelItem := sessionMenu.Add("Switch Model...")
+	if runtime.GOOS == "darwin" {
+		switchModelItem.SetAccelerator("CmdOrCtrl+M")
+	}
+	switchModelItem.OnClick(func(_ *application.Context) {
 		focusAndEmitMenu(app, win, "open-model-picker")
 	})
 	sessionMenu.Add("Per-Model Settings...").OnClick(func(_ *application.Context) {
@@ -115,13 +143,16 @@ func setupApplicationMenu(app *application.App, win *application.WebviewWindow) 
 		focusAndEmitMenu(app, win, "open-bgproc")
 	})
 	sessionMenu.AddSeparator()
-	sessionMenu.Add("Cycle Reasoning Effort").SetAccelerator("Alt+R").OnClick(func(_ *application.Context) {
+	// Keep Alt+R, Alt+Y, and Ctrl+T in the webview shortcut router rather than
+	// native accelerators so POSIX shells and readline receive them inside the
+	// integrated terminal while non-terminal focus still triggers the actions.
+	sessionMenu.Add("Cycle Reasoning Effort").OnClick(func(_ *application.Context) {
 		focusAndEmitMenu(app, win, "cycle-reasoning")
 	})
-	sessionMenu.Add("Toggle Session Yolo").SetAccelerator("Alt+Y").OnClick(func(_ *application.Context) {
+	sessionMenu.Add("Toggle Session Yolo").OnClick(func(_ *application.Context) {
 		focusAndEmitMenu(app, win, "toggle-yolo")
 	})
-	sessionMenu.Add("Toggle Show Thinking").SetAccelerator("Ctrl+T").OnClick(func(_ *application.Context) {
+	sessionMenu.Add("Toggle Show Thinking").OnClick(func(_ *application.Context) {
 		focusAndEmitMenu(app, win, "toggle-thinking")
 	})
 	sessionMenu.Add("Cancel Active Turn").OnClick(func(_ *application.Context) {
@@ -246,10 +277,16 @@ func setupNotificationClicks(app *application.App, win *application.WebviewWindo
 
 func appendEditMenu(menu *application.Menu, app *application.App, win *application.WebviewWindow) {
 	editMenu := menu.AddSubmenu("Edit")
-	editMenu.Add("Undo").SetAccelerator("CmdOrCtrl+Z").OnClick(func(_ *application.Context) {
+	undoItem := editMenu.Add("Undo")
+	redoItem := editMenu.Add("Redo")
+	if runtime.GOOS == "darwin" {
+		undoItem.SetAccelerator("CmdOrCtrl+Z")
+		redoItem.SetAccelerator("CmdOrCtrl+Shift+Z")
+	}
+	undoItem.OnClick(func(_ *application.Context) {
 		focusAndEmitMenu(app, win, "edit-undo")
 	})
-	editMenu.Add("Redo").SetAccelerator("CmdOrCtrl+Shift+Z").OnClick(func(_ *application.Context) {
+	redoItem.OnClick(func(_ *application.Context) {
 		focusAndEmitMenu(app, win, "edit-redo")
 	})
 	editMenu.AddSeparator()

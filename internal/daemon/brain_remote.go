@@ -605,7 +605,7 @@ func (s *Server) getBrainPeer(ctx context.Context, hostID string, prof config.Re
 	peer.cli = cli
 	peer.stream = stream
 	cli.OnEvent(func(ev protocol.Event) {
-		s.onBrainPeerTerminalEvent(hostID, ev)
+		s.onBrainPeerTerminalEvent(hostID, peer, ev)
 	})
 	close(peer.ready)
 
@@ -629,7 +629,7 @@ func (s *Server) getBrainPeer(ctx context.Context, hostID string, prof config.Re
 		for _, ps := range affected {
 			ps.setHostState(string(remote.StateDown), "remote daemon bridge disconnected")
 		}
-		s.onBrainPeerDisconnectedTerminals(hostID)
+		s.onBrainPeerDisconnectedTerminals(hostID, peer)
 	})
 	return peer, nil
 }

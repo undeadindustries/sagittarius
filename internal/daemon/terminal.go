@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/undeadindustries/sagittarius/internal/config"
@@ -27,6 +28,84 @@ type brainTermOwned struct {
 	hostID string
 	root   string
 	termID string
+}
+
+const brainTermSubQueueCap = 256
+
+// brainTermSub decouples peer.cli's single FIFO notification loop from slow or
+// stalled local client connections via a bounded per-subscriber pump goroutine.
+type brainTermSub struct {
+	conn   *jsonrpc.Conn
+	peer   *brainRemotePeer
+	root   string
+	ch     chan protocol.Event
+	stopCh chan struct{}
+
+	mu     sync.Mutex
+	closed bool
+}
+
+func newBrainTermSub(ctx context.Context, conn *jsonrpc.Conn, peer *brainRemotePeer, root string) *brainTermSub {
+	sub := &brainTermSub{
+		conn:   conn,
+		peer:   peer,
+		root:   root,
+		ch:     make(chan protocol.Event, brainTermSubQueueCap),
+		stopCh: make(chan struct{}),
+	}
+	go sub.pump(ctx)
+	return sub
+}
+
+func (sub *brainTermSub) pump(ctx context.Context) {
+	for {
+		select {
+		case <-sub.stopCh:
+			return
+		case <-ctx.Done():
+			return
+		case ev, ok := <-sub.ch:
+			if !ok {
+				return
+			}
+			_ = sub.conn.Notify(ctx, protocol.NotifyEvent, ev)
+		}
+	}
+}
+
+func (sub *brainTermSub) enqueue(ev protocol.Event) {
+	sub.mu.Lock()
+	if sub.closed {
+		sub.mu.Unlock()
+		return
+	}
+	select {
+	case sub.ch <- ev:
+	default:
+		// Drop excess chunk rather than stalling peer.cli's global notify loop.
+	}
+	sub.mu.Unlock()
+}
+
+// closeAfterDrain closes the event queue so queued chunks (including a final
+// terminal_exit event) flush in FIFO order before the pump goroutine exits.
+func (sub *brainTermSub) closeAfterDrain() {
+	sub.mu.Lock()
+	if !sub.closed {
+		sub.closed = true
+		close(sub.ch)
+	}
+	sub.mu.Unlock()
+}
+
+// closeImmediate stops the pump without waiting for queued events to flush.
+func (sub *brainTermSub) closeImmediate() {
+	sub.mu.Lock()
+	if !sub.closed {
+		sub.closed = true
+		close(sub.stopCh)
+	}
+	sub.mu.Unlock()
 }
 
 func (s *Server) registerTerminalHandlers(conn *jsonrpc.Conn, connID string) {
@@ -87,7 +166,7 @@ func (s *Server) handleTerminalCreate(ctx context.Context, connID string, raw js
 		return *res, nil
 	}
 
-	host, releaseHost, err := s.openTerminalHost(ctx, ws, prof)
+	host, releaseHost, hostDone, err := s.openTerminalHost(ctx, ws, prof)
 	if err != nil {
 		return nil, err
 	}
@@ -101,6 +180,7 @@ func (s *Server) handleTerminalCreate(ctx context.Context, connID string, raw js
 		Cols:         in.Cols,
 		Host:         host,
 		ReleaseHost:  releaseHost,
+		HostDone:     hostDone,
 		OwnerConnID:  connID,
 	})
 	if err != nil {
@@ -161,13 +241,16 @@ func (s *Server) handleTerminalAttach(ctx context.Context, conn *jsonrpc.Conn, c
 		}
 		// Subscribe before calling Attach so no live chunk arriving immediately
 		// after the remote Attach response is dropped before registration.
-		s.addBrainTerminalSub(ws.HostID, ws.Root, termID, conn)
+		s.addBrainTerminalSub(ws.HostID, ws.Root, termID, peer, conn)
 		fwd := in
 		fwd.Ref = protocol.FSRef{Root: ws.Root}
 		res, cErr := peer.cli.TerminalAttach(ctx, fwd)
 		if cErr != nil {
 			s.removeBrainTerminalSub(ws.HostID, termID, conn)
 			return nil, mapBrainRemoteTerminalErr(ws.HostID, cErr)
+		}
+		if !res.Terminal.Running {
+			s.removeBrainTerminalSub(ws.HostID, termID, conn)
 		}
 		res.Terminal.HostID = ws.HostID
 		return *res, nil
@@ -453,6 +536,7 @@ func (s *Server) detachConnFromAllTerminals(conn *jsonrpc.Conn, connID string) {
 	if s.termMgr != nil {
 		s.termMgr.DetachConn(connID)
 	}
+	s.clearConnBrainTerminals(connID)
 	orphaned := s.removeAllBrainTerminalSubsForConn(conn)
 	if len(orphaned) == 0 {
 		return
@@ -502,15 +586,15 @@ func (s *Server) resolveTerminalWorkspace(ref protocol.FSRef) (storage.Workspace
 	return ws, prof, false, nil
 }
 
-func (s *Server) openTerminalHost(ctx context.Context, ws storage.Workspace, prof config.RemoteHostProfile) (tools.Host, func(), error) {
+func (s *Server) openTerminalHost(ctx context.Context, ws storage.Workspace, prof config.RemoteHostProfile) (tools.Host, func(), <-chan struct{}, error) {
 	if !ws.IsRemote() {
 		if s.envCache != nil {
-			return s.envCache.HostFor(ws.Root), nil, nil
+			return s.envCache.HostFor(ws.Root), nil, nil, nil
 		}
-		return tools.LocalHost{}, nil, nil
+		return tools.LocalHost{}, nil, nil, nil
 	}
 	if err := s.ensureRemoteBinary(ctx, ws.HostID, prof); err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	gSnap, _ := s.storeReg.Global().Snapshot()
 	lease, err := s.remotePool.Acquire(ctx, remote.AcquireRequest{
@@ -520,12 +604,12 @@ func (s *Server) openTerminalHost(ctx context.Context, ws storage.Workspace, pro
 		Policy:  protocol.HostPolicy{BoundaryEnforced: config.ProjectBoundaryEnforced(gSnap, nil)},
 	})
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
-	return lease, lease.Release, nil
+	return lease, lease.Release, lease.HostDone(), nil
 }
 
-func (s *Server) onBrainPeerTerminalEvent(hostID string, ev protocol.Event) {
+func (s *Server) onBrainPeerTerminalEvent(hostID string, peer *brainRemotePeer, ev protocol.Event) {
 	if ev.TermID == "" {
 		return
 	}
@@ -534,117 +618,165 @@ func (s *Server) onBrainPeerTerminalEvent(hostID string, ev protocol.Event) {
 	}
 	ev.HostID = hostID
 	key := brainTermKey{hostID: hostID, termID: ev.TermID}
+	isExit := ev.Type == protocol.EventTerminalExit
 
 	s.mu.Lock()
-	var targets []*jsonrpc.Conn
+	var targets []*brainTermSub
 	if subs := s.remoteTermSubs[key]; subs != nil {
-		targets = make([]*jsonrpc.Conn, 0, len(subs))
-		for c := range subs {
-			targets = append(targets, c)
+		for c, sub := range subs {
+			if sub.peer != peer {
+				continue
+			}
+			targets = append(targets, sub)
+			if isExit {
+				delete(subs, c)
+			}
 		}
-		if ev.Type == protocol.EventTerminalExit {
+		if isExit && len(subs) == 0 {
 			delete(s.remoteTermSubs, key)
+		}
+	}
+	if isExit {
+		for cid, owned := range s.connBrainTerms {
+			delete(owned, key)
+			if len(owned) == 0 {
+				delete(s.connBrainTerms, cid)
+			}
 		}
 	}
 	s.mu.Unlock()
 
-	for _, c := range targets {
-		_ = c.Notify(s.bgCtx, protocol.NotifyEvent, ev)
+	for _, sub := range targets {
+		sub.enqueue(ev)
+		if isExit {
+			sub.closeAfterDrain()
+		}
 	}
 }
 
-func (s *Server) onBrainPeerDisconnectedTerminals(hostID string) {
+func (s *Server) onBrainPeerDisconnectedTerminals(hostID string, peer *brainRemotePeer) {
 	s.mu.Lock()
 	type deadSub struct {
 		termID string
 		root   string
-		conns  []*jsonrpc.Conn
+		sub    *brainTermSub
 	}
 	var dead []deadSub
+	var deadKeys []brainTermKey
 	for key, subs := range s.remoteTermSubs {
 		if key.hostID != hostID {
 			continue
 		}
-		conns := make([]*jsonrpc.Conn, 0, len(subs))
-		root := ""
-		for c, r := range subs {
-			conns = append(conns, c)
-			if root == "" {
-				root = r
+		for c, sub := range subs {
+			if sub.peer != peer {
+				continue
+			}
+			dead = append(dead, deadSub{termID: key.termID, root: sub.root, sub: sub})
+			delete(subs, c)
+		}
+		if len(subs) == 0 {
+			delete(s.remoteTermSubs, key)
+			deadKeys = append(deadKeys, key)
+		}
+	}
+	if len(deadKeys) > 0 || s.brainPeers[hostID] == nil {
+		for cid, owned := range s.connBrainTerms {
+			for key := range owned {
+				if key.hostID == hostID {
+					delete(owned, key)
+				}
+			}
+			if len(owned) == 0 {
+				delete(s.connBrainTerms, cid)
 			}
 		}
-		dead = append(dead, deadSub{termID: key.termID, root: root, conns: conns})
-		delete(s.remoteTermSubs, key)
 	}
 	s.mu.Unlock()
 
 	code := -1
 	for _, d := range dead {
-		ev := protocol.Event{
+		d.sub.enqueue(protocol.Event{
 			Type:     protocol.EventTerminalExit,
 			HostID:   hostID,
 			Root:     d.root,
 			TermID:   d.termID,
 			ExitCode: &code,
 			Text:     "disconnected",
-		}
-		for _, c := range d.conns {
-			_ = c.Notify(s.bgCtx, protocol.NotifyEvent, ev)
-		}
+		})
+		d.sub.closeAfterDrain()
 	}
 }
 
-func (s *Server) addBrainTerminalSub(hostID, root, termID string, conn *jsonrpc.Conn) {
+func (s *Server) addBrainTerminalSub(hostID, root, termID string, peer *brainRemotePeer, conn *jsonrpc.Conn) {
 	key := brainTermKey{hostID: hostID, termID: termID}
 	s.mu.Lock()
 	if s.remoteTermSubs == nil {
-		s.remoteTermSubs = make(map[brainTermKey]map[*jsonrpc.Conn]string)
+		s.remoteTermSubs = make(map[brainTermKey]map[*jsonrpc.Conn]*brainTermSub)
 	}
 	subs := s.remoteTermSubs[key]
 	if subs == nil {
-		subs = make(map[*jsonrpc.Conn]string)
+		subs = make(map[*jsonrpc.Conn]*brainTermSub)
 		s.remoteTermSubs[key] = subs
 	}
-	subs[conn] = root
+	prev := subs[conn]
+	subs[conn] = newBrainTermSub(s.bgCtx, conn, peer, root)
 	s.mu.Unlock()
+	if prev != nil {
+		prev.closeImmediate()
+	}
 }
 
 func (s *Server) removeBrainTerminalSub(hostID, termID string, conn *jsonrpc.Conn) (lastLocal bool) {
 	key := brainTermKey{hostID: hostID, termID: termID}
 	s.mu.Lock()
-	defer s.mu.Unlock()
+	var prev *brainTermSub
 	subs := s.remoteTermSubs[key]
-	if subs == nil {
-		return false
+	if subs != nil {
+		prev = subs[conn]
+		delete(subs, conn)
+		if len(subs) == 0 {
+			delete(s.remoteTermSubs, key)
+			lastLocal = true
+		}
 	}
-	delete(subs, conn)
-	if len(subs) == 0 {
-		delete(s.remoteTermSubs, key)
-		return true
+	s.mu.Unlock()
+	if prev != nil {
+		prev.closeImmediate()
 	}
-	return false
+	return lastLocal
 }
 
 func (s *Server) removeAllBrainTerminalSubsForConn(conn *jsonrpc.Conn) []brainTermOwned {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	var orphaned []brainTermOwned
+	var toClose []*brainTermSub
 	for key, subs := range s.remoteTermSubs {
-		root, ok := subs[conn]
+		sub, ok := subs[conn]
 		if !ok {
 			continue
 		}
+		toClose = append(toClose, sub)
 		delete(subs, conn)
 		if len(subs) == 0 {
 			delete(s.remoteTermSubs, key)
 			orphaned = append(orphaned, brainTermOwned{
 				hostID: key.hostID,
-				root:   root,
+				root:   sub.root,
 				termID: key.termID,
 			})
 		}
 	}
+	s.mu.Unlock()
+	for _, sub := range toClose {
+		sub.closeImmediate()
+	}
 	return orphaned
+}
+
+func (s *Server) clearConnBrainTerminals(connID string) {
+	s.mu.Lock()
+	delete(s.connBrainTerms, connID)
+	s.mu.Unlock()
 }
 
 func (s *Server) trackConnBrainTerminal(connID, hostID, root, termID string) {
@@ -678,18 +810,37 @@ func (s *Server) untrackConnBrainTerminal(connID, hostID, termID string) {
 
 func (s *Server) takeConnBrainTerminals(connID string, conn *jsonrpc.Conn) []brainTermOwned {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	m := s.connBrainTerms[connID]
 	delete(s.connBrainTerms, connID)
+	var toClose []*brainTermSub
 	out := make([]brainTermOwned, 0, len(m))
 	for key, bt := range m {
-		out = append(out, bt)
+		otherSubs := false
 		if subs := s.remoteTermSubs[key]; subs != nil {
-			delete(subs, conn)
+			if sub := subs[conn]; sub != nil {
+				toClose = append(toClose, sub)
+				delete(subs, conn)
+			}
 			if len(subs) == 0 {
 				delete(s.remoteTermSubs, key)
+			} else {
+				otherSubs = true
 			}
 		}
+		otherOwner := false
+		for _, otherMap := range s.connBrainTerms {
+			if _, ok := otherMap[key]; ok {
+				otherOwner = true
+				break
+			}
+		}
+		if !otherSubs && !otherOwner {
+			out = append(out, bt)
+		}
+	}
+	s.mu.Unlock()
+	for _, sub := range toClose {
+		sub.closeImmediate()
 	}
 	return out
 }

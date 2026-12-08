@@ -36,6 +36,9 @@ interface MountedTerminalEntry {
   xterm: XtermInstanceHandle;
   ackBatcher: AckBatcher;
   attached: boolean;
+  attaching: boolean;
+  pendingLive: Uint8Array[];
+  pendingExitNotice: string | null;
   writeChain: Promise<void>;
 }
 
@@ -62,6 +65,7 @@ export class TerminalTab implements PanelBodyTab {
   private terminals: TerminalInfo[] = [];
   private activeTermId: string | null = null;
   private readonly mounted = new Map<string, MountedTerminalEntry>();
+  private readonly mounting = new Map<string, Promise<MountedTerminalEntry | null>>();
   private loadSeq = 0;
 
   constructor(cb: TerminalTabCallbacks, client = new TerminalClient()) {
@@ -265,6 +269,7 @@ export class TerminalTab implements PanelBodyTab {
   }
 
   private async activateCurrentWorkspace(): Promise<void> {
+    const epoch = this.client.currentEpoch();
     const pendingCwd = this.pendingCreateCwd;
     if (pendingCwd !== null) {
       this.pendingCreateCwd = null;
@@ -272,7 +277,7 @@ export class TerminalTab implements PanelBodyTab {
       if (this.workspaceLoadedKey !== wsKey || wsKey === "") {
         await this.ensureWorkspaceLoaded(false);
       }
-      if (!this.active) return;
+      if (!this.active || !this.client.isEpochCurrent(epoch)) return;
       await this.createAndActivate(pendingCwd || undefined);
       return;
     }
@@ -288,6 +293,7 @@ export class TerminalTab implements PanelBodyTab {
       }
     }
     await this.ensureWorkspaceLoaded(true);
+    if (!this.client.isEpochCurrent(epoch)) return;
     const entry = this.activeTermId ? this.mounted.get(this.activeTermId) : undefined;
     if (entry && this.active) {
       entry.xterm.syncThemeAndFont();
@@ -311,6 +317,8 @@ export class TerminalTab implements PanelBodyTab {
   }
 
   public handleReconnect(): void {
+    this.client.bumpEpoch();
+    this.loadSeq++;
     this.detachAndDisposeAllMounted(false);
     this.workspaceLoadedKey = "";
     if (this.active) {
@@ -381,6 +389,10 @@ export class TerminalTab implements PanelBodyTab {
       if (!entry || !ev.termData) return;
       const bytes = base64ToBytes(ev.termData);
       if (bytes.byteLength === 0) return;
+      if (entry.attaching) {
+        entry.pendingLive.push(bytes);
+        return;
+      }
       entry.xterm.write(bytes, () => {
         entry.ackBatcher.add(bytes.byteLength);
       });
@@ -403,8 +415,12 @@ export class TerminalTab implements PanelBodyTab {
       if (entry) {
         entry.attached = false;
         const badge = ev.text === "disconnected" ? "disconnected" : `exit ${ev.exitCode ?? 0}`;
-        const notice = new TextEncoder().encode(`\r\n\x1b[2m[Process ${badge}]\x1b[0m\r\n`);
-        entry.xterm.write(notice);
+        const noticeText = `\r\n\x1b[2m[Process ${badge}]\x1b[0m\r\n`;
+        if (entry.attaching) {
+          entry.pendingExitNotice = noticeText;
+        } else {
+          entry.xterm.write(new TextEncoder().encode(noticeText));
+        }
       }
       if (changed) {
         this.renderPills();
@@ -487,12 +503,18 @@ export class TerminalTab implements PanelBodyTab {
       const mountedEntry = await this.mountAndAttach(info);
       if (!mountedEntry) return;
       entry = mountedEntry;
+      if (this.mounted.get(termId) !== entry) {
+        return;
+      }
       if (this.activeTermId !== termId) {
         entry.hostEl.hidden = true;
         return;
       }
-    } else if (!entry.attached && info.running) {
+    } else if (!entry.attached && !entry.attaching && info.running) {
       await this.attachExisting(entry, info);
+      if (this.mounted.get(termId) !== entry) {
+        return;
+      }
     }
 
     entry.hostEl.hidden = false;
@@ -504,7 +526,25 @@ export class TerminalTab implements PanelBodyTab {
     }
   }
 
-  private async mountAndAttach(info: TerminalInfo): Promise<MountedTerminalEntry | null> {
+  private mountAndAttach(info: TerminalInfo): Promise<MountedTerminalEntry | null> {
+    const existing = this.mounted.get(info.id);
+    if (existing) {
+      return Promise.resolve(existing);
+    }
+    const inflight = this.mounting.get(info.id);
+    if (inflight) {
+      return inflight;
+    }
+    const promise = this.mountAndAttachInner(info).finally(() => {
+      if (this.mounting.get(info.id) === promise) {
+        this.mounting.delete(info.id);
+      }
+    });
+    this.mounting.set(info.id, promise);
+    return promise;
+  }
+
+  private async mountAndAttachInner(info: TerminalInfo): Promise<MountedTerminalEntry | null> {
     if (!this.stageEl) return null;
     const ref = this.client.currentRef();
     if (!ref) return null;
@@ -512,6 +552,8 @@ export class TerminalTab implements PanelBodyTab {
 
     const mod = await this.loadXtermModule();
     if (!this.client.isEpochCurrent(epoch) || !this.stageEl) return null;
+    const already = this.mounted.get(info.id);
+    if (already) return already;
 
     const hostEl = el("div", { className: "sag-terminal-xterm" });
     this.stageEl.appendChild(hostEl);
@@ -546,23 +588,38 @@ export class TerminalTab implements PanelBodyTab {
       xterm,
       ackBatcher,
       attached: false,
+      attaching: false,
+      pendingLive: [],
+      pendingExitNotice: null,
       writeChain: Promise.resolve(),
     };
     entryRef.current = entry;
     this.mounted.set(termId, entry);
 
     await this.attachExisting(entry, info);
+    if (this.mounted.get(termId) !== entry) return null;
     return entry;
   }
 
   private async attachExisting(entry: MountedTerminalEntry, info: TerminalInfo): Promise<void> {
     const epoch = this.client.currentEpoch();
+    entry.attaching = true;
+    entry.pendingLive = [];
+    entry.pendingExitNotice = null;
     try {
       const dims = entry.xterm.fit() ?? entry.xterm.dimensions();
       const res = await this.client.attach(info.id, dims);
-      if (!res || !this.client.isEpochCurrent(epoch)) return;
-      entry.attached = res.terminal.running;
-      this.terminals = this.terminals.map((t) => (t.id === res.terminal.id ? res.terminal : t));
+      if (!res || !this.client.isEpochCurrent(epoch) || this.mounted.get(info.id) !== entry) {
+        entry.attaching = false;
+        entry.pendingLive = [];
+        entry.pendingExitNotice = null;
+        return;
+      }
+      const exitArrived = entry.pendingExitNotice !== null;
+      entry.attached = res.terminal.running && !exitArrived;
+      this.terminals = this.terminals.map((t) =>
+        t.id === res.terminal.id ? (exitArrived ? { ...res.terminal, running: false } : res.terminal) : t,
+      );
       if (res.replay) {
         const bytes = base64ToBytes(res.replay);
         if (bytes.byteLength > 0) {
@@ -570,9 +627,26 @@ export class TerminalTab implements PanelBodyTab {
           entry.xterm.write(bytes);
         }
       }
+      const buffered = entry.pendingLive;
+      const pendingExit = entry.pendingExitNotice;
+      entry.pendingLive = [];
+      entry.pendingExitNotice = null;
+      entry.attaching = false;
+
+      for (const chunk of buffered) {
+        entry.xterm.write(chunk, () => {
+          entry.ackBatcher.add(chunk.byteLength);
+        });
+      }
+      if (pendingExit) {
+        entry.xterm.write(new TextEncoder().encode(pendingExit));
+      }
       this.renderPills();
       this.renderExitBannerIfNeeded();
     } catch (err) {
+      entry.attaching = false;
+      entry.pendingLive = [];
+      entry.pendingExitNotice = null;
       if (!this.client.isEpochCurrent(epoch)) return;
       this.handleError(err);
     }
@@ -597,7 +671,9 @@ export class TerminalTab implements PanelBodyTab {
 
   private async killActiveTerminal(): Promise<void> {
     if (!this.activeTermId) return;
+    const epoch = this.client.currentEpoch();
     const victimId = this.activeTermId;
+    this.mounting.delete(victimId);
     const entry = this.mounted.get(victimId);
     if (entry) {
       entry.ackBatcher.dispose();
@@ -612,8 +688,10 @@ export class TerminalTab implements PanelBodyTab {
     try {
       await this.client.kill(victimId);
     } catch (err) {
+      if (!this.client.isEpochCurrent(epoch)) return;
       this.cb.onShowToast(`Kill terminal failed: ${formatError(err)}`);
     }
+    if (!this.client.isEpochCurrent(epoch)) return;
 
     if (this.activeTermId) {
       await this.selectTerminal(this.activeTermId, this.active);
@@ -624,11 +702,13 @@ export class TerminalTab implements PanelBodyTab {
   }
 
   private async restartActiveTerminal(): Promise<void> {
+    const epoch = this.client.currentEpoch();
     const cur = this.activeTermId ? this.terminals.find((t) => t.id === this.activeTermId) : undefined;
     const cwd = cur?.cwd;
     if (cur) {
       await this.killActiveTerminal();
     }
+    if (!this.client.isEpochCurrent(epoch)) return;
     await this.createAndActivate(cwd);
   }
 
@@ -754,9 +834,10 @@ export class TerminalTab implements PanelBodyTab {
   }
 
   private detachAndDisposeAllMounted(sendDetach = true): void {
+    this.mounting.clear();
     for (const entry of this.mounted.values()) {
       entry.ackBatcher.dispose();
-      if (sendDetach && entry.attached) {
+      if (sendDetach && (entry.attached || entry.attaching)) {
         void this.client.detach(entry.termId, entry.ref);
       }
       entry.xterm.dispose();
