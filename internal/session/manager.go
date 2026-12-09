@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -134,7 +135,10 @@ func (m *Manager) SessionID() string {
 // compacted to the last Keep raw provider messages (snapped forward to a safe
 // turn-opening user boundary so a tool call is never separated from its
 // response) prefixed by [summary, ack] when Summary is non-empty, followed by
-// every record recorded after the marker. If the marker cannot be satisfied,
+// every record recorded after the marker. The seam between the kept tail and
+// the post-marker records must keep tool calls paired with their responses;
+// with no kept tail the post-marker records snap forward to the next
+// turn-opening user message. If the marker cannot be satisfied,
 // ConvertToProviderHistory logs a warning and falls back to full replay.
 func ConvertToProviderHistory(record *ConversationRecord) []provider.Message {
 	if record == nil {
@@ -176,6 +180,22 @@ func convertCompactedHistory(messages []MessageRecord, cmp *CompactionMarker) ([
 		tail = pre[start:]
 	}
 
+	// With no kept tail the post-marker records sit directly after the summary
+	// ack (or open the history). Starting them on a model turn or an orphaned
+	// functionResponse yields consecutive model turns or an unpaired tool
+	// result that providers reject, so snap to the next turn-opening user
+	// message; with none left the marker is unusable and full replay wins.
+	if len(tail) == 0 && len(post) > 0 && !isTurnOpeningUserMessage(post[0]) {
+		idx := slices.IndexFunc(post, isTurnOpeningUserMessage)
+		if idx < 0 {
+			return nil, false
+		}
+		post = post[idx:]
+	}
+	if !compactionSeamPaired(tail, post) {
+		return nil, false
+	}
+
 	var out []provider.Message
 	if cmp.Summary != "" {
 		out = contextmgmt.BuildCompactedHistory(cmp.Summary, tail)
@@ -199,6 +219,60 @@ func isTurnOpeningUserMessage(m provider.Message) bool {
 		}
 	}
 	return true
+}
+
+// compactionSeamPaired reports whether joining tail and post keeps tool calls
+// paired with their responses. A tail ending in a model functionCall must be
+// followed by a user message answering every call, and post must not open on
+// a functionResponse that the tail did not ask for. Either violation would
+// replay an unpaired tool call or result, which providers reject with a 400
+// on the first resumed turn.
+func compactionSeamPaired(tail, post []provider.Message) bool {
+	if len(tail) == 0 {
+		return true
+	}
+	last := tail[len(tail)-1]
+	var calls []*provider.ToolCall
+	if last.Role == provider.RoleModel {
+		for i := range last.Parts {
+			if fc := last.Parts[i].FunctionCall; fc != nil {
+				calls = append(calls, fc)
+			}
+		}
+	}
+	if len(calls) == 0 {
+		return len(post) == 0 || !hasFunctionResponse(post[0])
+	}
+	if len(post) == 0 || post[0].Role != provider.RoleUser {
+		return false
+	}
+	for _, call := range calls {
+		if !answersCall(post[0], call) {
+			return false
+		}
+	}
+	return true
+}
+
+// hasFunctionResponse reports whether m carries any tool result part.
+func hasFunctionResponse(m provider.Message) bool {
+	return slices.ContainsFunc(m.Parts, func(p provider.Part) bool { return p.FunctionResponse != nil })
+}
+
+// answersCall reports whether m holds a functionResponse for call, matching
+// by call ID when both sides carry one and by tool name otherwise (Gemini
+// history may omit IDs).
+func answersCall(m provider.Message, call *provider.ToolCall) bool {
+	return slices.ContainsFunc(m.Parts, func(p provider.Part) bool {
+		fr := p.FunctionResponse
+		if fr == nil {
+			return false
+		}
+		if call.ID != "" && fr.CallID != "" {
+			return fr.CallID == call.ID
+		}
+		return fr.Name == call.Name
+	})
 }
 
 func convertMessagesToProviderHistory(messages []MessageRecord) []provider.Message {

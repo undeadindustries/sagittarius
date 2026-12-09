@@ -497,3 +497,77 @@ func TestRejectTurnReconcilesAcceptsAndUndoSeqWrapsConflict(t *testing.T) {
 		t.Fatalf("UndoSeq on external edit err=%v, want ErrExternalModification", err)
 	}
 }
+
+// TestRejectNonPendingFileIsStale covers a stale review UI rejecting a file
+// whose change was already accepted or reverted: Reject must fail with
+// ErrStaleHunk before touching disk and must not push a reject record.
+func TestRejectNonPendingFileIsStale(t *testing.T) {
+	tests := []struct {
+		name    string
+		resolve func(t *testing.T, m *Manager)
+	}{
+		{
+			name: "accepted",
+			resolve: func(t *testing.T, m *Manager) {
+				t.Helper()
+				if _, err := m.Accept("f.txt", nil); err != nil {
+					t.Fatalf("Accept: %v", err)
+				}
+			},
+		},
+		{
+			name: "already rejected",
+			resolve: func(t *testing.T, m *Manager) {
+				t.Helper()
+				if _, err := m.Reject("f.txt", nil, ""); err != nil {
+					t.Fatalf("first Reject: %v", err)
+				}
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Setenv("HOME", t.TempDir())
+			root := t.TempDir()
+			abs := filepath.Join(root, "f.txt")
+			if err := os.WriteFile(abs, []byte("before\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			m, err := NewManager(root, "stale-reject-sess", Options{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			m.BeginTurn(1, "edit f.txt")
+			m.CaptureWrite(abs)
+			if err := os.WriteFile(abs, []byte("after\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			m.CommitWrite(abs, "edit", "c1")
+			tt.resolve(t, m)
+
+			// An external edit proves Reject returns before reading disk:
+			// otherwise it would report ErrExternalModification instead.
+			const external = "external\n"
+			if err := os.WriteFile(abs, []byte(external), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			m.mu.Lock()
+			stackLen := len(m.stack)
+			m.mu.Unlock()
+
+			_, err = m.Reject("f.txt", nil, "")
+			if !errors.Is(err, ErrStaleHunk) {
+				t.Fatalf("Reject non-pending err = %v, want ErrStaleHunk", err)
+			}
+			got, readErr := os.ReadFile(abs)
+			if readErr != nil || string(got) != external {
+				t.Fatalf("disk = %q err=%v, want untouched %q", string(got), readErr, external)
+			}
+			m.mu.Lock()
+			defer m.mu.Unlock()
+			if len(m.stack) != stackLen {
+				t.Fatalf("undo stack grew from %d to %d on a stale reject", stackLen, len(m.stack))
+			}
+		})
+	}
+}

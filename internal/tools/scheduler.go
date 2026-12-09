@@ -11,6 +11,7 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/sync/errgroup"
@@ -260,6 +261,12 @@ func (s *Scheduler) Execute(
 	var eg errgroup.Group
 	eg.SetLimit(s.subagentConcurrencyLimit())
 
+	// approvalTimedOut is shared by every call in this batch, parallel
+	// subagents and sequential tools alike. Once any approval prompt times
+	// out the user is away, so the remaining calls fail fast with
+	// ErrCodeApprovalTimeout instead of each waiting out its own prompt.
+	var approvalTimedOut atomic.Bool
+
 	for i, call := range calls {
 		i, call := i, call
 		if !IsSubagentTool(call.Name) {
@@ -293,7 +300,7 @@ func (s *Scheduler) Execute(
 					defer unregister()
 				}
 			}
-			resp, err := s.executeOne(callCtx, call, emit)
+			resp, err := s.executeOne(callCtx, call, emit, &approvalTimedOut)
 			if err != nil {
 				// A child that dies must not throw away the work its siblings
 				// already committed to disk. Record the failure in that child's
@@ -344,12 +351,11 @@ func (s *Scheduler) Execute(
 		}
 	}
 
-	approvalTimedOut := false
 	for i, call := range calls {
 		if IsSubagentTool(call.Name) {
 			continue
 		}
-		resp, err := s.executeOneWithBatchState(ctx, call, emit, &approvalTimedOut)
+		resp, err := s.executeOne(ctx, call, emit, &approvalTimedOut)
 		if err != nil {
 			return filterValidResponses(responses), err
 		}
@@ -545,19 +551,19 @@ func filterValidResponses(in []provider.FunctionResponse) []provider.FunctionRes
 
 const approvalTimeoutModelMessage = "tool approval prompt timed out with no response from the user — the user did not refuse or disable writes; pause and ask if they are ready to approve before retrying"
 
+// approvalSkippedUserMessage is the UI line for a call short-circuited by an
+// earlier approval timeout in the same batch.
+const approvalSkippedUserMessage = "approval skipped: earlier approval prompt in this turn timed out"
+
+// executeOne runs one call through the gate pipeline and the tool.
+// batchTimedOut is the batch-scoped approval-timeout flag shared with sibling
+// calls (it may be nil for a standalone call). It is read before prompting and
+// set when this call's prompt, or a prompt the tool raised itself, times out.
 func (s *Scheduler) executeOne(
 	ctx context.Context,
 	call provider.ToolCall,
 	emit func(ui.StreamEvent),
-) (resp *provider.FunctionResponse, err error) {
-	return s.executeOneWithBatchState(ctx, call, emit, nil)
-}
-
-func (s *Scheduler) executeOneWithBatchState(
-	ctx context.Context,
-	call provider.ToolCall,
-	emit func(ui.StreamEvent),
-	approvalTimedOut *bool,
+	batchTimedOut *atomic.Bool,
 ) (resp *provider.FunctionResponse, err error) {
 	start := time.Now()
 	defer func() {
@@ -668,8 +674,8 @@ func (s *Scheduler) executeOneWithBatchState(
 	}
 
 	if needsConfirm && !s.sessionGranted(grantKey) {
-		if approvalTimedOut != nil && *approvalTimedOut {
-			emitErr("approval skipped: earlier approval prompt in this turn timed out")
+		if batchTimedOut != nil && batchTimedOut.Load() {
+			emitErr(approvalSkippedUserMessage)
 			return errorResponse(call, ErrCodeApprovalTimeout, approvalTimeoutModelMessage), nil
 		}
 		decision, err := s.requestApproval(ctx, tool.Name(), grantKey, id, args, emit, isEscalation)
@@ -677,8 +683,8 @@ func (s *Scheduler) executeOneWithBatchState(
 			return nil, err
 		}
 		if decision == ui.ConfirmTimeout {
-			if approvalTimedOut != nil {
-				*approvalTimedOut = true
+			if batchTimedOut != nil {
+				batchTimedOut.Store(true)
 			}
 			emitErr("approval timed out (no response from user)")
 			return errorResponse(call, ErrCodeApprovalTimeout, approvalTimeoutModelMessage), nil
@@ -738,11 +744,15 @@ func (s *Scheduler) executeOneWithBatchState(
 	// is the wrong signal here: it is also false for tools that simply do
 	// not require a prompt, which would skip the tool's own confirm in every
 	// mode. Yolo is the only mode that auto-approves.
-	toolCtx = WithConfirmGate(toolCtx, NewConfirmGate(
+	gate := NewConfirmGate(
 		s.policy.Mode == ApprovalYolo,
 		s.sessionGranted,
 		s.grantSession,
-	))
+	)
+	if batchTimedOut != nil {
+		gate = gate.WithTimedOut(batchTimedOut.Load)
+	}
+	toolCtx = WithConfirmGate(toolCtx, gate)
 
 	switch t := tool.(type) {
 	case BatchTool:
@@ -768,6 +778,12 @@ func (s *Scheduler) executeOneWithBatchState(
 	}
 
 	if execErr != nil {
+		// A tool that prompts from inside Execute (wait_until) reports an
+		// unanswered prompt as ErrCodeApprovalTimeout; that must stop the
+		// rest of the batch from prompting just like a scheduler confirm.
+		if te, ok := errors.AsType[*ToolError](execErr); ok && te.Code == ErrCodeApprovalTimeout && batchTimedOut != nil {
+			batchTimedOut.Store(true)
+		}
 		emitErr(execErr.Error())
 		return errorResponseFromErr(call, execErr), nil
 	}

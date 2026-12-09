@@ -93,8 +93,14 @@ var (
 	// OpenAI / OpenRouter / vLLM:
 	// "maximum context length is 128000 tokens. However, your messages resulted in 130000 tokens"
 	// "maximum context length is 32768 tokens ... you requested 40000 tokens"
+	// vLLM phrases the actual count as input tokens:
+	// "maximum context length is 32768 tokens. However, your request has 40000 input tokens."
+	// "... maximum context length is 32768 tokens and your request has 30000 input tokens (4096 > 32768 - 30000)"
+	// Without the vLLM branch the actual count parses as 0 and overflow
+	// recovery cannot size its truncation target from the real prompt.
+	// Exactly one of the two capture groups matches; see openAIActualTokens.
 	reOpenAILimit  = regexp.MustCompile(`(?i)maximum context length is\s+(\d+)`)
-	reOpenAIActual = regexp.MustCompile(`(?i)(?:resulted in|you requested|passed)\s+(\d+)\s+tokens`)
+	reOpenAIActual = regexp.MustCompile(`(?i)(?:(?:resulted in|you requested|passed)\s+(\d+)\s+tokens|(?:has|with)\s+(\d+)\s+input\s+tokens)`)
 
 	// Anthropic / OpenRouter:
 	// "prompt is too long: 210000 tokens > 200000 maximum"
@@ -126,10 +132,24 @@ func parseOverflowTokens(msg string) (actual, limit int) {
 	if m := reOpenAILimit.FindStringSubmatch(msg); len(m) == 2 {
 		limit = parsePositiveInt(m[1])
 	}
-	if m := reOpenAIActual.FindStringSubmatch(msg); len(m) == 2 {
-		actual = parsePositiveInt(m[1])
-	}
+	actual = openAIActualTokens(msg)
 	return actual, limit
+}
+
+// openAIActualTokens extracts the prompt token count from OpenAI-style and
+// vLLM-style overflow messages. reOpenAIActual has one capture group per
+// phrasing family, so the first non-empty group wins.
+func openAIActualTokens(msg string) int {
+	m := reOpenAIActual.FindStringSubmatch(msg)
+	if len(m) == 0 {
+		return 0
+	}
+	for _, g := range m[1:] {
+		if g != "" {
+			return parsePositiveInt(g)
+		}
+	}
+	return 0
 }
 
 func parsePositiveInt(s string) int {

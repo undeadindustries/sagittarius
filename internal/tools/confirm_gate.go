@@ -12,6 +12,7 @@ type ConfirmGate struct {
 	autoApprove bool
 	granted     func(string) bool
 	grant       func(string)
+	timedOut    func() bool
 }
 
 type confirmGateContextKey struct{}
@@ -43,6 +44,23 @@ func (g ConfirmGate) Grant(name string) {
 		return
 	}
 	g.grant(name)
+}
+
+// WithTimedOut returns a copy of g whose TimedOut consults timedOut. The
+// scheduler wires its batch-scoped approval-timeout flag here so a tool that
+// prompts from inside Execute honors the same short-circuit as a
+// scheduler-level confirm. A nil timedOut makes TimedOut report false.
+func (g ConfirmGate) WithTimedOut(timedOut func() bool) ConfirmGate {
+	g.timedOut = timedOut
+	return g
+}
+
+// TimedOut reports whether an earlier approval prompt in the same tool batch
+// went unanswered. Once one prompt times out the user is away, so a tool
+// must fail fast with ErrCodeApprovalTimeout instead of opening another
+// prompt that will also wait out its full timeout. Safe on the zero value.
+func (g ConfirmGate) TimedOut() bool {
+	return g.timedOut != nil && g.timedOut()
 }
 
 // WithConfirmGate returns a context carrying gate. A nil context is returned

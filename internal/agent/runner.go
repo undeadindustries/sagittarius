@@ -2907,11 +2907,21 @@ const overflowReportedLimitSafety = 0.85
 // truncateHistoryForOverflow recalibrates the token estimator when the provider
 // reported exact token counts and trims history to fit before a one-shot retry.
 // When the error carries no counts, it falls back to halving the message budget.
+//
+// When the provider reports only its limit, the prompt is known to exceed that
+// limit, so limit+1 is used as a lower bound for the actual count. That keeps
+// an under-calibrated estimator from computing a target the history already
+// "fits" and retrying an unchanged, still-overflowing request.
 func (r *Runner) truncateHistoryForOverflow(req *provider.GenerateRequest, rawEstimatedInput int, overErr error, round int, out chan<- ui.StreamEvent) {
 	actual, reportedLimit, hasCounts := provider.OverflowTokens(overErr)
 	mgr := r.contextManager()
-	if hasCounts && actual > 0 && mgr != nil && mgr.Enabled() {
-		mgr.ObserveOverflow(rawEstimatedInput, actual)
+	if hasCounts && mgr != nil && mgr.Enabled() {
+		switch {
+		case actual > 0:
+			mgr.ObserveOverflow(rawEstimatedInput, actual)
+		case reportedLimit > 0:
+			mgr.ObserveOverflow(rawEstimatedInput, reportedLimit+1)
+		}
 	}
 
 	r.historyMu.Lock()
@@ -2936,8 +2946,11 @@ func (r *Runner) truncateHistoryForOverflow(req *provider.GenerateRequest, rawEs
 	} else if mgr != nil && mgr.Enabled() {
 		target = mgr.MessageBudget(overhead) / 2
 	}
-	if target <= 0 {
-		target = r.estimateMessages(r.history) / 2
+	// The provider rejected the current history, so the retry must send less
+	// of it. If the estimator still believes everything fits under target,
+	// halve the current estimate instead so truncation always makes progress.
+	if curEst := r.estimateMessages(r.history); target <= 0 || target >= curEst {
+		target = max(1, curEst/2)
 	}
 	res := contextmgmt.TruncateHistoryToFit(r.history, target, est)
 	if res.DroppedCount > 0 {
@@ -3496,6 +3509,11 @@ func (r *Runner) ContextCompressionAvailable() bool {
 // info for UI reporting. It is a no-op (CompressionNoOp) when compression is
 // unavailable.
 //
+// Manager.ForceCompress hands back the input history on a no-op, so history is
+// replaced and a compaction recorded only when the status says history really
+// changed. Recording a no-op as a compaction would write a bogus $compact
+// marker and make resume skip messages that were never summarized.
+//
 // It must be called between turns. historyMu guards the snapshot and the
 // publish; the compression call itself (which may do network I/O) runs off-lock.
 func (r *Runner) ForceCompress(ctx context.Context) (contextmgmt.CompressionInfo, error) {
@@ -3506,7 +3524,7 @@ func (r *Runner) ForceCompress(ctx context.Context) (contextmgmt.CompressionInfo
 	if err != nil {
 		return info, err
 	}
-	if newHistory != nil {
+	if newHistory != nil && compressionChangedHistory(info.Status) {
 		r.historyMu.Lock()
 		r.history = newHistory
 		r.historyMu.Unlock()
@@ -3557,11 +3575,17 @@ func (r *Runner) ContextFitNotice() string {
 		ui.CompactCount(tokens), model, ui.CompactCount(budget))
 }
 
+// compressionChangedHistory reports whether a compression status means the
+// returned history differs from its input. Every other status returns the
+// input unchanged, so callers must not publish or record it as a compaction.
+func compressionChangedHistory(status contextmgmt.CompressionStatus) bool {
+	return status == contextmgmt.Compressed || status == contextmgmt.ContentTruncated
+}
+
 // refreshContextGaugeAfterCompress updates the footer gauge from compression
 // telemetry when available, matching gemini-cli's post-compress token refresh.
 func (r *Runner) refreshContextGaugeAfterCompress(info contextmgmt.CompressionInfo) {
-	if info.NewTokenCount > 0 &&
-		(info.Status == contextmgmt.Compressed || info.Status == contextmgmt.ContentTruncated) {
+	if info.NewTokenCount > 0 && compressionChangedHistory(info.Status) {
 		r.metrics.setContextTokens(info.NewTokenCount)
 		return
 	}

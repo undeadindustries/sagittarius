@@ -21,6 +21,12 @@ const (
 	waitCheckOutputCap  = 4096
 )
 
+// waitApprovalSkippedMessage is the model-facing error when wait_until skips
+// its confirm because an earlier prompt in the same tool batch timed out. It
+// says the user did not deny so the model asks rather than hunting for a
+// workaround.
+const waitApprovalSkippedMessage = "approval skipped: an earlier approval prompt in this turn timed out with no user response; the user did not deny this action"
+
 // waitUntilTool polls a read-only shell check until it exits 0 or the timeout
 // elapses. It is registered on the parent runner only: a subagent has nobody
 // to answer an unknown-command confirm, and stalling a child for minutes is
@@ -162,6 +168,14 @@ func (t *waitUntilTool) confirmUnknown(
 	// including headless runs, where nobody can answer the prompt.
 	if gate.AutoApprove() || gate.Granted(tools.WaitUntilToolName) {
 		return nil
+	}
+	// An earlier prompt in this batch went unanswered: the user is away, so
+	// opening another prompt would only wait out a second full timeout.
+	if gate.TimedOut() {
+		return &tools.ToolError{
+			Code:    tools.ErrCodeApprovalTimeout,
+			Message: waitApprovalSkippedMessage,
+		}
 	}
 	if !interactive || emit == nil {
 		return &tools.ToolError{

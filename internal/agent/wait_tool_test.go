@@ -444,3 +444,42 @@ func TestWaitUntilConfirmTimeoutFailsClosed(t *testing.T) {
 		t.Fatal("wait_until must not execute command on ConfirmTimeout")
 	}
 }
+
+// TestWaitUntilBatchTimeoutSkipsPrompt pins the batch-scoped approval timeout:
+// once a sibling prompt in the same tool batch timed out, an unknown
+// wait_until command must fail closed without opening a fresh prompt.
+func TestWaitUntilBatchTimeoutSkipsPrompt(t *testing.T) {
+	t.Parallel()
+	gate := tools.NewConfirmGate(false,
+		func(string) bool { return false },
+		func(string) {},
+	).WithTimedOut(func() bool { return true })
+	ctx := tools.WithConfirmGate(testContext(t), gate)
+	ran := false
+	tool := &waitUntilTool{
+		runCheck: func(context.Context, string) (int, string, error) {
+			ran = true
+			return 0, "should-not-run", nil
+		},
+	}
+	prompted := false
+	emit := func(ev ui.StreamEvent) {
+		if ev.Type == ui.StreamToolConfirm {
+			prompted = true
+			ev.ConfirmReply <- ui.ConfirmOnce
+		}
+	}
+	_, err := tool.ExecuteInteractive(ctx, map[string]any{
+		tools.WaitUntilParamCommand: "some-unknown-bin --probe",
+	}, true, emit)
+	var te *tools.ToolError
+	if !errors.As(err, &te) || te.Code != tools.ErrCodeApprovalTimeout {
+		t.Fatalf("ExecuteInteractive(batch timed out) = %v, want APPROVAL_TIMEOUT", err)
+	}
+	if prompted {
+		t.Fatal("wait_until must not prompt after a batch approval timeout")
+	}
+	if ran {
+		t.Fatal("wait_until must not execute the command after a batch approval timeout")
+	}
+}

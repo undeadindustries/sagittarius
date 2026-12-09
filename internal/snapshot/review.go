@@ -417,7 +417,8 @@ func (m *Manager) FileDiff(rel string, view View) (FileDiffResult, error) {
 
 // Reject reverts either the selected hunkIDs or the entire pending change
 // (when hunkIDs is empty) for rel, verifying that on-disk bytes still match
-// the agent's latest snapshot (and ifHash when non-empty). The write is
+// the agent's latest snapshot (and ifHash when non-empty). A file with no
+// pending change yields ErrStaleHunk before any disk I/O. The write is
 // recorded as a kind="reject" entry on the undo stack so /undo or UndoSeq can
 // revert the rejection.
 func (m *Manager) Reject(rel string, hunkIDs []string, ifHash string) (RejectResult, error) {
@@ -437,6 +438,13 @@ func (m *Manager) Reject(rel string, hunkIDs []string, ifHash string) (RejectRes
 	if m.isFileSkippedLocked(clean) {
 		m.mu.Unlock()
 		return RejectResult{}, fmt.Errorf("%w: %s", ErrTooLarge, clean)
+	}
+	if !m.isFilePendingLocked(clean) {
+		// Nothing left to review (accepted, or already reverted to the review
+		// base). Rejecting now would write the base again and push a no-op
+		// reject record onto the undo stack, so a stale UI must refresh first.
+		m.mu.Unlock()
+		return RejectResult{}, fmt.Errorf("%w: %s has no pending change", ErrStaleHunk, clean)
 	}
 	base, baseExisted := m.reviewBaseLocked(clean)
 	after, afterExisted := m.lastAfter[clean], m.lastExisted[clean]

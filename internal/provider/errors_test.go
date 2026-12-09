@@ -190,6 +190,22 @@ func TestOverflowTokensExtraction(t *testing.T) {
 			wantLimit:  32768,
 		},
 		{
+			name:       "vllm request has input tokens",
+			err:        mapHTTPError(400, `{"object":"error","message":"This model's maximum context length is 32768 tokens. However, your request has 40123 input tokens. Please reduce the length of the input messages.","type":"BadRequestError","param":null,"code":400}`),
+			wantOver:   true,
+			wantOK:     true,
+			wantActual: 40123,
+			wantLimit:  32768,
+		},
+		{
+			name:       "vllm max_tokens too large with input tokens",
+			err:        mapHTTPError(400, `{"object":"error","message":"'max_tokens' or 'max_completion_tokens' is too large: 4096. This model's maximum context length is 32768 tokens and your request has 30000 input tokens (4096 > 32768 - 30000).","type":"BadRequestError","param":null,"code":400}`),
+			wantOver:   true,
+			wantOK:     true,
+			wantActual: 30000,
+			wantLimit:  32768,
+		},
+		{
 			name:       "anthropic prompt is too long",
 			err:        mapHTTPError(400, `{"error":{"message":"prompt is too long: 210000 tokens > 200000 maximum"}}`),
 			wantOver:   true,
