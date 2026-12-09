@@ -45,12 +45,21 @@ func NewHostLSPPool(host tools.Host, env []string) *lsp.Pool {
 	}
 	return lsp.NewPoolWithOptions(lsp.PoolOptions{
 		Env:          env,
-		StartProcess: newHostLSPStarter(host),
+		StartProcess: NewHostLSPStarter(host, nil),
 		ReadFile:     host.ReadFile,
 	})
 }
 
-func newHostLSPStarter(host tools.Host) lsp.StartProcessFunc {
+// NewHostLSPStarter returns an lsp.StartProcessFunc that runs the language
+// server through host, so the agent's diagnostics pool and the daemon's
+// editor relay launch servers the same way locally and over SSH. stderr
+// receives the server's stderr stream; nil discards it. The returned
+// handle's Kill cancels the process context and closes stdin, which is what
+// unblocks Wait for hosts that copy stdin from a pipe.
+func NewHostLSPStarter(host tools.Host, stderr io.Writer) lsp.StartProcessFunc {
+	if stderr == nil {
+		stderr = io.Discard
+	}
 	return func(ctx context.Context, rootDir string, env []string, command string, args []string) (*lsp.ProcessHandle, error) {
 		resolved, err := host.LookPath(env, command)
 		if err != nil {
@@ -67,7 +76,7 @@ func newHostLSPStarter(host tools.Host) lsp.StartProcessFunc {
 			Env:    env,
 			Stdin:  stdinR,
 			Stdout: stdoutW,
-			Stderr: io.Discard,
+			Stderr: stderr,
 		})
 		if err != nil {
 			cancel()

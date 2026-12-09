@@ -229,6 +229,9 @@
         "changes": {
           "type": "boolean"
         },
+        "editorLsp": {
+          "type": "boolean"
+        },
         "fs": {
           "type": "boolean"
         },
@@ -938,6 +941,15 @@
         },
         "isError": {
           "type": "boolean"
+        },
+        "lspMessage": {
+          "type": "string"
+        },
+        "lspReason": {
+          "type": "string"
+        },
+        "lspSessionId": {
+          "type": "string"
         },
         "overflow": {
           "type": "boolean"
@@ -2912,6 +2924,77 @@
       },
       "required": [
         "ok"
+      ],
+      "type": "object"
+    },
+    "LSPSendParams": {
+      "additionalProperties": false,
+      "properties": {
+        "message": {
+          "type": "string"
+        },
+        "sessionId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "message",
+        "sessionId"
+      ],
+      "type": "object"
+    },
+    "LSPStartParams": {
+      "additionalProperties": false,
+      "properties": {
+        "languageId": {
+          "type": "string"
+        },
+        "ref": {
+          "$ref": "#/$defs/FSRef"
+        }
+      },
+      "required": [
+        "languageId",
+        "ref"
+      ],
+      "type": "object"
+    },
+    "LSPStartResult": {
+      "additionalProperties": false,
+      "properties": {
+        "available": {
+          "type": "boolean"
+        },
+        "installHint": {
+          "type": "string"
+        },
+        "reason": {
+          "type": "string"
+        },
+        "rootUri": {
+          "type": "string"
+        },
+        "server": {
+          "type": "string"
+        },
+        "sessionId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "available"
+      ],
+      "type": "object"
+    },
+    "LSPStopParams": {
+      "additionalProperties": false,
+      "properties": {
+        "sessionId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "sessionId"
       ],
       "type": "object"
     },

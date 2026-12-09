@@ -249,6 +249,14 @@ var daemonMethodPolicies = map[string]methodPolicy{
 	protocol.MethodTerminalAck:        {kind: policyCap, cap: tlsca.CapAdmin},
 	protocol.MethodTerminalKill:       {kind: policyCap, cap: tlsca.CapAdmin},
 	protocol.MethodTerminalKillClient: {kind: policyCap, cap: tlsca.CapAdmin},
+
+	// Editor language servers run project tooling (build scripts, module
+	// loaders) much like an approved agent tool call, so they need the
+	// approve capability; lsp/send and lsp/stop are further limited to the
+	// owning connection in the handlers.
+	protocol.MethodLSPStart: {kind: policyCap, cap: tlsca.CapApprove},
+	protocol.MethodLSPSend:  {kind: policyCap, cap: tlsca.CapApprove},
+	protocol.MethodLSPStop:  {kind: policyCap, cap: tlsca.CapApprove},
 }
 
 // registerGuarded registers method on conn wrapped in authorization middleware.

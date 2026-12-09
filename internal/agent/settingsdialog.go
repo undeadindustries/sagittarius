@@ -307,6 +307,8 @@ func readSettingScopeValue(s *config.Settings, activeProviderID, key string) str
 		return symbolsEnabled(s)
 	case "sagittarius.symbols.preferGopls":
 		return symbolsPreferGopls(s)
+	case "sagittarius.editorLsp.enabled":
+		return editorLSPEnabled(s)
 	case "sagittarius.mcp.pruneToolSchemas":
 		return pruneSchemas(s)
 	default:
@@ -788,6 +790,18 @@ func applySettingValue(s *config.Settings, key, value string) error {
 			s.Sagittarius.Symbols = &config.SagittariusSymbolsConfig{}
 		}
 		s.Sagittarius.Symbols.Enabled = &b
+	case "sagittarius.editorLsp.enabled":
+		b, err := strconv.ParseBool(value)
+		if err != nil {
+			return fmt.Errorf("enabled must be true/false: %w", err)
+		}
+		if s.Sagittarius == nil {
+			s.Sagittarius = &config.SagittariusSettings{}
+		}
+		if s.Sagittarius.EditorLSP == nil {
+			s.Sagittarius.EditorLSP = &config.EditorLSPSettings{}
+		}
+		s.Sagittarius.EditorLSP.Enabled = &b
 	case "sagittarius.symbols.preferGopls":
 		b, err := strconv.ParseBool(value)
 		if err != nil {
@@ -1139,6 +1153,10 @@ func clearSettingValue(s *config.Settings, key string) error {
 	case "sagittarius.symbols.preferGopls":
 		if s.Sagittarius != nil && s.Sagittarius.Symbols != nil {
 			s.Sagittarius.Symbols.PreferGopls = nil
+		}
+	case "sagittarius.editorLsp.enabled":
+		if s.Sagittarius != nil && s.Sagittarius.EditorLSP != nil {
+			s.Sagittarius.EditorLSP.Enabled = nil
 		}
 	case "sagittarius.mcp.pruneToolSchemas":
 		if s.Sagittarius != nil && s.Sagittarius.MCP != nil {
@@ -1749,6 +1767,13 @@ func symbolsEnabled(s *config.Settings) string {
 func symbolsPreferGopls(s *config.Settings) string {
 	if sag := sagOf(s); sag != nil && sag.Symbols != nil {
 		return fmtPtrBool(sag.Symbols.PreferGopls)
+	}
+	return ""
+}
+
+func editorLSPEnabled(s *config.Settings) string {
+	if sag := sagOf(s); sag != nil && sag.EditorLSP != nil {
+		return fmtPtrBool(sag.EditorLSP.Enabled)
 	}
 	return ""
 }

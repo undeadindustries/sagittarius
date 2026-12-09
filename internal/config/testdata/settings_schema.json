@@ -510,6 +510,16 @@
     "defaultValue": "true"
   },
   {
+    "label": "Editor",
+    "kind": "header"
+  },
+  {
+    "key": "sagittarius.editorLsp.enabled",
+    "label": "Editor language features",
+    "kind": "bool",
+    "defaultValue": "true"
+  },
+  {
     "label": "MCP",
     "kind": "header"
   },

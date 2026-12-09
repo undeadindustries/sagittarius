@@ -929,6 +929,24 @@ func mergeSagittarius(global, project *SagittariusSettings) *SagittariusSettings
 	merged.Goal = mergeGoalConfig(global.Goal, project.Goal)
 	merged.Grill = mergeGrillConfig(global.Grill, project.Grill)
 	merged.Web = mergeWebConfig(global.Web, project.Web)
+	// EditorLSP is project-overridable so one workspace can opt out of
+	// editor language servers while the global default stays on.
+	merged.EditorLSP = mergeEditorLSPSettings(global.EditorLSP, project.EditorLSP)
+	return &merged
+}
+
+// mergeEditorLSPSettings overlays a project editorLsp block field-by-field so
+// an unset project Enabled keeps the global value.
+func mergeEditorLSPSettings(global, project *EditorLSPSettings) *EditorLSPSettings {
+	if project == nil {
+		return global
+	}
+	if global == nil {
+		return project
+	}
+	merged := *global
+	merged.Enabled = overlayPtr(global.Enabled, project.Enabled)
+	merged.Extra = mergeRaw(global.Extra, project.Extra)
 	return &merged
 }
 

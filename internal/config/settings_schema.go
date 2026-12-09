@@ -617,6 +617,15 @@ func SettingsSchema(docs *Documents) []SettingDescriptor {
 			Kind:         KindBool,
 		},
 
+		{Label: "Editor", Kind: KindHeader},
+		{
+			Key:          "sagittarius.editorLsp.enabled",
+			Label:        "Editor language features",
+			Description:  "Start language servers for hover, completion, and diagnostics in the desktop editor (default on)",
+			DefaultValue: fmtSchemaBool(EditorLSPEnabled(nil)),
+			Kind:         KindBool,
+		},
+
 		{Label: "MCP", Kind: KindHeader},
 		{
 			Key:          "sagittarius.mcp.pruneToolSchemas",

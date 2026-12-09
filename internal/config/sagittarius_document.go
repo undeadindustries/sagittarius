@@ -20,6 +20,7 @@ var reservedSagittariusKeys = map[string]struct{}{
 	"web":                          {},
 	"edit":                         {},
 	"symbols":                      {},
+	"editorLsp":                    {},
 	"update":                       {},
 	"goal":                         {},
 	"grill":                        {},
@@ -892,6 +893,59 @@ func unmarshalEditConfig(raw json.RawMessage) (*SagittariusEditConfig, error) {
 	return cfg, nil
 }
 
+// unmarshalEditorLSPSettings decodes sagittarius.editorLsp, keeping unknown
+// keys in Extra so a newer build's fields survive a round trip.
+func unmarshalEditorLSPSettings(raw json.RawMessage) (*EditorLSPSettings, error) {
+	if len(raw) == 0 {
+		return nil, nil
+	}
+	var obj map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &obj); err != nil {
+		return nil, fmt.Errorf("decode editorLsp config: %w", err)
+	}
+	cfg := &EditorLSPSettings{}
+	for key, val := range obj {
+		if key == "enabled" {
+			if err := json.Unmarshal(val, &cfg.Enabled); err != nil {
+				return nil, fmt.Errorf("decode editorLsp.enabled: %w", err)
+			}
+			continue
+		}
+		if cfg.Extra == nil {
+			cfg.Extra = make(map[string]json.RawMessage)
+		}
+		cfg.Extra[key] = val
+	}
+	return cfg, nil
+}
+
+// marshalEditorLSPSettings encodes sagittarius.editorLsp, returning nil when
+// nothing is set so an empty object is never written.
+func marshalEditorLSPSettings(cfg *EditorLSPSettings) (json.RawMessage, error) {
+	if cfg == nil {
+		return nil, nil
+	}
+	obj := make(map[string]json.RawMessage, len(cfg.Extra)+1)
+	for k, v := range cfg.Extra {
+		obj[k] = v
+	}
+	if cfg.Enabled != nil {
+		b, err := json.Marshal(*cfg.Enabled)
+		if err != nil {
+			return nil, fmt.Errorf("encode editorLsp.enabled: %w", err)
+		}
+		obj["enabled"] = b
+	}
+	if len(obj) == 0 {
+		return nil, nil
+	}
+	b, err := json.Marshal(obj)
+	if err != nil {
+		return nil, fmt.Errorf("encode editorLsp config: %w", err)
+	}
+	return b, nil
+}
+
 func unmarshalSymbolsConfig(raw json.RawMessage) (*SagittariusSymbolsConfig, error) {
 	if len(raw) == 0 {
 		return nil, nil
@@ -1061,6 +1115,12 @@ func unmarshalSagittarius(raw json.RawMessage) (*SagittariusSettings, error) {
 				return nil, fmt.Errorf("decode sagittarius.symbols: %w", err)
 			}
 			s.Symbols = sym
+		case "editorLsp":
+			el, err := unmarshalEditorLSPSettings(val)
+			if err != nil {
+				return nil, fmt.Errorf("decode sagittarius.editorLsp: %w", err)
+			}
+			s.EditorLSP = el
 		case "goal":
 			g, err := unmarshalGoalConfig(val)
 			if err != nil {
@@ -1261,6 +1321,15 @@ func marshalSagittarius(s *SagittariusSettings) (json.RawMessage, error) {
 			return nil, err
 		}
 		obj["symbols"] = b
+	}
+	if s.EditorLSP != nil {
+		b, err := marshalEditorLSPSettings(s.EditorLSP)
+		if err != nil {
+			return nil, err
+		}
+		if len(b) > 0 {
+			obj["editorLsp"] = b
+		}
 	}
 	if s.Goal != nil {
 		b, err := marshalGoalConfig(s.Goal)

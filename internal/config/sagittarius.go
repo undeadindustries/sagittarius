@@ -102,6 +102,10 @@ type SagittariusSettings struct {
 	Edit *SagittariusEditConfig `json:"edit,omitempty"`
 	// Symbols configures the built-in find_symbol code-navigation tool.
 	Symbols *SagittariusSymbolsConfig `json:"symbols,omitempty"`
+	// EditorLSP configures language servers the desktop editor starts through
+	// the daemon (hover, completion, diagnostics). Project-overridable so a
+	// single workspace can opt out without changing the global default.
+	EditorLSP *EditorLSPSettings `json:"editorLsp,omitempty"`
 	// Update configures the self-update feature.
 	Update *SagittariusUpdateConfig `json:"update,omitempty"`
 	// Goal configures the /goal autonomous mode parameters.
@@ -218,6 +222,15 @@ type SagittariusSymbolsConfig struct {
 	// runtime.
 	PreferGopls *bool                      `json:"preferGopls,omitempty"`
 	Extra       map[string]json.RawMessage `json:"-"`
+}
+
+// EditorLSPSettings configures the desktop editor's language-server relay.
+// Pointers distinguish "unset" (inherit global, then the default) from an
+// explicit false.
+type EditorLSPSettings struct {
+	// Enabled toggles editor language features. Default true.
+	Enabled *bool                      `json:"enabled,omitempty"`
+	Extra   map[string]json.RawMessage `json:"-"`
 }
 
 // SagittariusGoalConfig configures the /goal autonomous mode parameters.

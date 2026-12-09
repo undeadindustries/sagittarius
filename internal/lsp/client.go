@@ -13,7 +13,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -43,6 +42,11 @@ type ClientOptions struct {
 	StartProcess StartProcessFunc
 	ReadFile     ReadFileFunc
 }
+
+// clientMaxFrameBytes bounds a single server message read by the diagnostics
+// client. Diagnostics payloads are small; the generous cap only exists so a
+// corrupt Content-Length cannot trigger a multi-gigabyte allocation.
+const clientMaxFrameBytes = 64 << 20
 
 // ErrServerClosed indicates the LSP server closed its stdout stream before
 // replying to an in-flight request.
@@ -298,8 +302,7 @@ func (c *Client) call(ctx context.Context, method string, params any) (json.RawM
 		c.mu.Unlock()
 	}()
 
-	msg := fmt.Sprintf("Content-Length: %d\r\n\r\n%s", len(b), string(b))
-	if _, err := c.in.Write([]byte(msg)); err != nil {
+	if err := WriteFrame(c.in, b); err != nil {
 		return nil, err
 	}
 
@@ -339,9 +342,7 @@ func (c *Client) notify(method string, params any) error {
 	if err != nil {
 		return err
 	}
-	msg := fmt.Sprintf("Content-Length: %d\r\n\r\n%s", len(b), string(b))
-	_, err = c.in.Write([]byte(msg))
-	return err
+	return WriteFrame(c.in, b)
 }
 
 func (c *Client) readLoop() {
@@ -356,32 +357,9 @@ func (c *Client) readLoop() {
 	}()
 	reader := bufio.NewReader(c.out)
 	for {
-		// Read headers
-		var length int
-		for {
-			line, err := reader.ReadString('\n')
-			if err != nil {
-				return // EOF or closed
-			}
-			line = strings.TrimSpace(line)
-			if line == "" {
-				break
-			}
-			if v, ok := strings.CutPrefix(line, "Content-Length:"); ok {
-				if n, err := strconv.Atoi(strings.TrimSpace(v)); err == nil {
-					length = n
-				}
-			}
-		}
-
-		if length == 0 {
-			continue
-		}
-
-		// Read body
-		body := make([]byte, length)
-		if _, err := io.ReadFull(reader, body); err != nil {
-			return
+		body, err := ReadFrame(reader, clientMaxFrameBytes)
+		if err != nil {
+			return // EOF, closed pipe, or an unusable stream
 		}
 
 		var res responseMsg

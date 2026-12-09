@@ -155,6 +155,8 @@ type Server struct {
 	lastTrashSweep  map[string]time.Time
 	termMgr         *termservice.Manager
 	fsWatchMgr      *fsWatchManager
+	editorLSP       *editorLSPManager
+	brainLSP        brainLSPRelay
 	remoteTermSubs  map[brainTermKey]map[*jsonrpc.Conn]*brainTermSub
 	connBrainTerms  map[string]map[brainTermKey]brainTermOwned
 	brainOrphans    brainTermOrphans
@@ -229,6 +231,7 @@ func NewServer(opts ServerOptions) (*Server, error) {
 		},
 	})
 	s.fsWatchMgr = newFSWatchManager(s)
+	s.editorLSP = newEditorLSPManager(logger)
 
 	if exe, exeErr := os.Executable(); exeErr == nil {
 		if sum, hErr := hashFile(exe); hErr == nil {
@@ -353,11 +356,17 @@ func (s *Server) ServeStream(ctx context.Context, rw io.ReadWriteCloser) {
 	}
 	s.conns[conn] = struct{}{}
 	s.mu.Unlock()
+	// Editor language servers may only be registered for listed
+	// connections; StopConn and stopConnBrainLSP delist them below.
+	s.editorLSP.OpenConn(connID)
+	s.brainLSP.openConn(connID)
 
 	defer func() {
 		s.detachConnFromAllSessions(conn)
 		s.detachConnFromAllTerminals(conn, connID)
 		s.detachConnFromAllFSWatches(conn)
+		s.editorLSP.StopConn(connID)
+		s.stopConnBrainLSP(connID)
 		s.mu.Lock()
 		delete(s.conns, conn)
 		s.mu.Unlock()
@@ -447,6 +456,9 @@ func (s *Server) Close() error {
 	if s.fsWatchMgr != nil {
 		s.fsWatchMgr.Close()
 	}
+	// After connections close (so no lsp_exit is attempted) and before the
+	// remote pool closes (so remote servers release their leases first).
+	s.editorLSP.CloseAll()
 	s.lspPools.CloseAll()
 	if s.remotePool != nil {
 		_ = s.remotePool.Close()
@@ -826,6 +838,7 @@ func (s *Server) registerHandlers(conn *jsonrpc.Conn, connID string) {
 	s.registerFSHandlers(conn)
 	s.registerChangesHandlers(conn)
 	s.registerTerminalHandlers(conn, connID)
+	s.registerLSPHandlers(conn, connID)
 
 	s.registerGuarded(conn, protocol.MethodSettingsSchema, s.handleSettingsSchema)
 	s.registerGuarded(conn, protocol.MethodSettingsGet, s.handleSettingsGet)
@@ -865,6 +878,7 @@ func (s *Server) handleInitialize(ctx context.Context, raw json.RawMessage) (any
 			FSWatch:    true,
 			Changes:    true,
 			Terminal:   true,
+			EditorLSP:  true,
 		},
 		CredentialBackend: credentials.DescribeStorage(ctx),
 		HostOS:            runtime.GOOS,

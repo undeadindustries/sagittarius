@@ -227,6 +227,10 @@ func GenerateSchema() ([]byte, error) {
 		TerminalResizeParams{},
 		TerminalRenameParams{},
 		TerminalAckParams{},
+		LSPStartParams{},
+		LSPStartResult{},
+		LSPSendParams{},
+		LSPStopParams{},
 		Event{},
 	}
 

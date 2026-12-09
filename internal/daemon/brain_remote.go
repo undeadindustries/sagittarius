@@ -607,6 +607,7 @@ func (s *Server) getBrainPeer(ctx context.Context, hostID string, prof config.Re
 	cli.OnEvent(func(ev protocol.Event) {
 		s.onBrainPeerTerminalEvent(hostID, peer, ev)
 		s.onBrainPeerFSWatchEvent(hostID, peer, ev)
+		s.onBrainPeerLSPEvent(hostID, peer, ev)
 	})
 	close(peer.ready)
 
@@ -632,6 +633,7 @@ func (s *Server) getBrainPeer(ctx context.Context, hostID string, prof config.Re
 		}
 		s.onBrainPeerDisconnectedTerminals(hostID, peer)
 		s.onBrainPeerDisconnectedFSWatches(hostID, peer)
+		s.onBrainPeerDisconnectedLSP(hostID, peer)
 	})
 	return peer, nil
 }

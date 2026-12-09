@@ -169,6 +169,11 @@ const (
 	MethodTerminalAck        = "terminal/ack"
 	MethodTerminalKill       = "terminal/kill"
 	MethodTerminalKillClient = "terminal/killClient"
+
+	// Editor language-server relay (Right Panel L2).
+	MethodLSPStart = "lsp/start"
+	MethodLSPSend  = "lsp/send"
+	MethodLSPStop  = "lsp/stop"
 )
 
 // ToolHost RPC methods (used by Phase 4 remote SSH `sagittarius proxy`).
@@ -251,6 +256,12 @@ const (
 	// ErrCodeTerminalLimit rejects terminal/create when the workspace or daemon
 	// live-terminal cap is reached.
 	ErrCodeTerminalLimit = -32023
+	// ErrCodeUnknownLSPSession rejects an lsp/send or lsp/stop call naming a
+	// session that does not exist or is owned by another connection.
+	ErrCodeUnknownLSPSession = -32024
+	// ErrCodeLSPLimit rejects lsp/start when every editor language-server slot
+	// is busy and none can be evicted.
+	ErrCodeLSPLimit = -32025
 )
 
 // ContentBlock types (MCP/ACP-aligned).
@@ -292,6 +303,8 @@ const (
 	EventChangesUpdated      = "changes_updated"
 	EventTerminalOutput      = "terminal_output"
 	EventTerminalExit        = "terminal_exit"
+	EventLSPMessage          = "lsp_message"
+	EventLSPExit             = "lsp_exit"
 )
 
 // Interaction kinds and confirmation decisions.

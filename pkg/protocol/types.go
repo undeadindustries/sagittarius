@@ -47,6 +47,7 @@ type Capabilities struct {
 	FSWatch    bool `json:"fsWatch,omitempty"`
 	Changes    bool `json:"changes,omitempty"`
 	Terminal   bool `json:"terminal,omitempty"`
+	EditorLSP  bool `json:"editorLsp,omitempty"`
 }
 
 // InitializeParams is sent by the client as the first request on a connection.
@@ -653,4 +654,10 @@ type Event struct {
 	PendingFiles   *int                `json:"pendingFiles,omitempty"`
 	TermID         string              `json:"termId,omitempty"`
 	TermData       []byte              `json:"termData,omitempty"`
+	// LSPSessionID, LSPMessage, and LSPReason carry editor language-server
+	// relay traffic (EventLSPMessage) and termination (EventLSPExit; Text holds
+	// a short human-readable detail).
+	LSPSessionID string `json:"lspSessionId,omitempty"`
+	LSPMessage   string `json:"lspMessage,omitempty"`
+	LSPReason    string `json:"lspReason,omitempty"`
 }
