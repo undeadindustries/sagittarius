@@ -1,7 +1,5 @@
 package protocol
 
-import "time"
-
 // Wire budgets for changes/* and fs/gitDiff responses so payloads stay well
 // under the 8 MiB JSON-RPC frame cap.
 const (
@@ -43,14 +41,17 @@ type ChangeFile struct {
 }
 
 // ChangeTurn summarizes one user turn that modified at least one file.
+//
+// Time is an RFC 3339 (nanosecond) UTC string, empty when unknown, so the
+// generated JSON Schema matches the wire format and omitempty actually omits.
 type ChangeTurn struct {
-	Turn      int       `json:"turn"`
-	Label     string    `json:"label"`
-	Time      time.Time `json:"time,omitempty"`
-	Files     []string  `json:"files"`
-	CanReject bool      `json:"canReject"`
-	Additions int       `json:"additions"`
-	Deletions int       `json:"deletions"`
+	Turn      int      `json:"turn"`
+	Label     string   `json:"label"`
+	Time      string   `json:"time,omitempty"`
+	Files     []string `json:"files"`
+	CanReject bool     `json:"canReject"`
+	Additions int      `json:"additions"`
+	Deletions int      `json:"deletions"`
 }
 
 // ChangesListParams requests the pending file and turn summary for a session.

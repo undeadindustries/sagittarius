@@ -1,7 +1,5 @@
 package protocol
 
-import "time"
-
 // Wire budgets for terminal/* RPCs.
 const (
 	MaxTerminalWriteBytes  = 64 * 1024
@@ -9,21 +7,25 @@ const (
 )
 
 // TerminalInfo describes one interactive workspace PTY session managed by the daemon.
+//
+// CreatedAt and ExitedAt are RFC 3339 (nanosecond) UTC strings rather than
+// time.Time so the generated JSON Schema describes them accurately and a
+// still-running terminal omits exitedAt instead of sending the zero time.
 type TerminalInfo struct {
-	ID         string    `json:"id"`
-	HostID     string    `json:"hostId,omitempty"`
-	Root       string    `json:"root"`
-	Cwd        string    `json:"cwd,omitempty"`
-	Title      string    `json:"title"`
-	Shell      string    `json:"shell,omitempty"`
-	Rows       uint16    `json:"rows"`
-	Cols       uint16    `json:"cols"`
-	PID        int       `json:"pid,omitempty"`
-	Running    bool      `json:"running"`
-	ExitCode   *int      `json:"exitCode,omitempty"`
-	ExitReason string    `json:"exitReason,omitempty"`
-	CreatedAt  time.Time `json:"createdAt"`
-	ExitedAt   time.Time `json:"exitedAt,omitempty"`
+	ID         string `json:"id"`
+	HostID     string `json:"hostId,omitempty"`
+	Root       string `json:"root"`
+	Cwd        string `json:"cwd,omitempty"`
+	Title      string `json:"title"`
+	Shell      string `json:"shell,omitempty"`
+	Rows       uint16 `json:"rows"`
+	Cols       uint16 `json:"cols"`
+	PID        int    `json:"pid,omitempty"`
+	Running    bool   `json:"running"`
+	ExitCode   *int   `json:"exitCode,omitempty"`
+	ExitReason string `json:"exitReason,omitempty"`
+	CreatedAt  string `json:"createdAt,omitempty"`
+	ExitedAt   string `json:"exitedAt,omitempty"`
 }
 
 // TerminalCreateParams spawns a new interactive shell PTY inside Ref.

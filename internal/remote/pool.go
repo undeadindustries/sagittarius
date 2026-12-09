@@ -3,6 +3,7 @@ package remote
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io/fs"
 	"slices"
 	"sync"
@@ -117,6 +118,12 @@ type poolEntry struct {
 	closedCh      chan struct{}
 	closeChOnce   sync.Once
 
+	// watchMu serializes every fs.watch/fs.unwatch RPC for this entry
+	// (Lease.WatchFS, Lease.UnwatchFS, reapplyFSWatchAfterReconnect) so the
+	// remembered watchTargets and the proxy's live watch set cannot diverge
+	// when a reconnect re-apply races a caller's update. Lock order: watchMu
+	// before mu; mu is never held across the RPC.
+	watchMu        sync.Mutex
 	watchTargets   *protocol.HostFSWatchParams
 	watchSubs      map[uint64]func(protocol.HostEvent)
 	nextWatchSubID uint64
@@ -702,21 +709,36 @@ func (l *Lease) SupportsFSWatch() bool {
 
 // WatchFS configures focused filesystem watching on the pooled remote proxy
 // and remembers the target set so automatic SSH reconnects re-apply it.
+//
+// The targets are published before the RPC (under watchMu) so a reconnect
+// re-apply queued behind this call always sees the newest set; on failure the
+// previous set is restored because the caller treats the update as rejected.
 func (l *Lease) WatchFS(ctx context.Context, params protocol.HostFSWatchParams) (protocol.HostFSWatchResult, error) {
 	h, err := l.activeHost(ctx)
 	if err != nil {
 		return protocol.HostFSWatchResult{}, err
 	}
+	e := l.entry
+	e.watchMu.Lock()
+	defer e.watchMu.Unlock()
+
+	cp := cloneHostFSWatchParams(params)
+	e.mu.Lock()
+	prev := e.watchTargets
+	if !e.closed {
+		e.watchTargets = &cp
+	}
+	e.mu.Unlock()
+
 	res, err := h.WatchFS(ctx, params)
 	if err != nil {
-		return protocol.HostFSWatchResult{}, err
+		e.mu.Lock()
+		if !e.closed {
+			e.watchTargets = prev
+		}
+		e.mu.Unlock()
+		return protocol.HostFSWatchResult{}, fmt.Errorf("remote fs watch: %w", err)
 	}
-	cp := cloneHostFSWatchParams(params)
-	l.entry.mu.Lock()
-	if !l.entry.closed {
-		l.entry.watchTargets = &cp
-	}
-	l.entry.mu.Unlock()
 	return res, nil
 }
 
@@ -725,14 +747,20 @@ func (l *Lease) UnwatchFS(ctx context.Context) error {
 	if l == nil || l.entry == nil {
 		return nil
 	}
-	l.entry.mu.Lock()
-	l.entry.watchTargets = nil
-	h := l.entry.host
-	l.entry.mu.Unlock()
+	e := l.entry
+	e.watchMu.Lock()
+	defer e.watchMu.Unlock()
+	e.mu.Lock()
+	e.watchTargets = nil
+	h := e.host
+	e.mu.Unlock()
 	if h == nil {
 		return nil
 	}
-	return h.UnwatchFS(ctx)
+	if err := h.UnwatchFS(ctx); err != nil {
+		return fmt.Errorf("remote fs unwatch: %w", err)
+	}
+	return nil
 }
 
 // SubscribeFSWatch registers fn to receive EventHostFSChanged notifications
@@ -782,10 +810,16 @@ func (e *poolEntry) dispatchFSWatchEvent(ev protocol.HostEvent) {
 	}
 }
 
+// reapplyFSWatchAfterReconnect re-sends the remembered watch targets to a
+// freshly reconnected proxy. It runs under watchMu so it cannot interleave
+// with a caller's WatchFS/UnwatchFS; it re-reads the targets after acquiring
+// the lock and skips when they were cleared or a newer reconnect superseded rh.
 func (e *poolEntry) reapplyFSWatchAfterReconnect(rh *toolhost.RemoteHost) {
 	if rh == nil || !rh.SupportsFSWatch() {
 		return
 	}
+	e.watchMu.Lock()
+	defer e.watchMu.Unlock()
 	e.mu.Lock()
 	if e.closed || e.host != rh || e.watchTargets == nil {
 		e.mu.Unlock()

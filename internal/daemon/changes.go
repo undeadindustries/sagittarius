@@ -119,7 +119,7 @@ func (s *Server) handleChangesList(_ context.Context, raw json.RawMessage) (any,
 		turns = append(turns, protocol.ChangeTurn{
 			Turn:      t.Turn,
 			Label:     t.Label,
-			Time:      t.Time,
+			Time:      formatWireTime(t.Time),
 			Files:     t.Files,
 			CanReject: t.CanReject,
 			Additions: t.Additions,

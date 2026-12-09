@@ -164,8 +164,12 @@ type termSub struct {
 	cond   *sync.Cond
 	queue  [][]byte
 	closed bool
-	doneCh chan struct{}
-	credit int
+	// aborted is set by abort (detach/replacement) so the pump discards any
+	// remaining queue and never invokes onOut again, unlike a drain close
+	// (PTY exit) which flushes queued output before onExit.
+	aborted bool
+	doneCh  chan struct{}
+	credit  int
 }
 
 func newTermSub(id, connID, termID string, initialCredit int, onOut OutputHandler, onExit ExitHandler) *termSub {
@@ -195,6 +199,8 @@ func (s *termSub) enqueue(chunk []byte) {
 	s.mu.Unlock()
 }
 
+// close marks the subscriber closed while letting the pump flush whatever is
+// already queued. Used only on PTY exit so the final output precedes onExit.
 func (s *termSub) close() {
 	s.mu.Lock()
 	if !s.closed {
@@ -204,6 +210,45 @@ func (s *termSub) close() {
 	s.mu.Unlock()
 }
 
+// abort closes the subscriber and discards its pending queue without waiting.
+// A detached or replaced subscriber must not keep delivering stale output: a
+// replacement Attach already returned a replay snapshot covering those bytes,
+// so flushing them would duplicate output on the client.
+func (s *termSub) abort() {
+	s.mu.Lock()
+	s.closed = true
+	s.aborted = true
+	clear(s.queue)
+	s.queue = nil
+	s.cond.Broadcast()
+	s.mu.Unlock()
+}
+
+// closeImmediate aborts the subscriber and waits (bounded by subDrainTimeout)
+// for its pump to exit so no onOut call races the caller's next action.
+func (s *termSub) closeImmediate() {
+	s.abort()
+	waitSubsDone([]*termSub{s}, subDrainTimeout)
+}
+
+// waitSubsDone waits for every pump in subs to exit, sharing one deadline so
+// detaching many wedged subscribers costs at most timeout in total.
+func waitSubsDone(subs []*termSub, timeout time.Duration) {
+	if len(subs) == 0 {
+		return
+	}
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	for _, sub := range subs {
+		select {
+		case <-sub.doneCh:
+		case <-timer.C:
+			slog.Debug("termservice: timed out waiting for aborted subscriber", "termId", sub.termID, "subId", sub.id)
+			return
+		}
+	}
+}
+
 func (s *termSub) pump() {
 	defer close(s.doneCh)
 	for {
@@ -211,7 +256,7 @@ func (s *termSub) pump() {
 		for len(s.queue) == 0 && !s.closed {
 			s.cond.Wait()
 		}
-		if len(s.queue) == 0 && s.closed {
+		if s.aborted || (len(s.queue) == 0 && s.closed) {
 			s.mu.Unlock()
 			return
 		}
@@ -242,10 +287,16 @@ func (s *termSub) pump() {
 		}
 		s.mu.Unlock()
 
-		if s.onOut != nil && len(batch) > 0 {
+		if s.onOut != nil && len(batch) > 0 && !s.isAborted() {
 			s.onOut(s.termID, batch)
 		}
 	}
+}
+
+func (s *termSub) isAborted() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.aborted
 }
 
 type managedTerminal struct {
@@ -490,7 +541,7 @@ func (m *Manager) Attach(wsKey, termID, connID, subID string, rows, cols uint16,
 	t.mu.Unlock()
 
 	if prevSub != nil {
-		prevSub.close()
+		prevSub.closeImmediate()
 	}
 	if rows > 0 && cols > 0 && info.Running {
 		if rErr := m.Resize(wsKey, termID, rows, cols); rErr == nil {
@@ -512,7 +563,7 @@ func (m *Manager) Detach(wsKey, termID, subID string) error {
 	t.creditCond.Broadcast()
 	t.mu.Unlock()
 	if sub != nil {
-		sub.close()
+		sub.closeImmediate()
 	}
 	return nil
 }
@@ -531,6 +582,7 @@ func (m *Manager) DetachConn(connID string) {
 	}
 	m.mu.Unlock()
 
+	var aborted []*termSub
 	for _, t := range terms {
 		var toClose []*termSub
 		evictExited := false
@@ -555,12 +607,14 @@ func (m *Manager) DetachConn(connID string) {
 		}
 		t.mu.Unlock()
 		for _, sub := range toClose {
-			sub.close()
+			sub.abort()
 		}
+		aborted = append(aborted, toClose...)
 		if evictExited {
 			m.deleteIfExited(t.id)
 		}
 	}
+	waitSubsDone(aborted, subDrainTimeout)
 }
 
 func (m *Manager) reapOrphan(t *managedTerminal, gen uint64) {
@@ -613,17 +667,37 @@ func (m *Manager) KillConn(connID string) {
 
 // KillWorkspace terminates and removes all terminals associated with wsKey.
 func (m *Manager) KillWorkspace(wsKey string) {
+	m.killMatching(func(t *managedTerminal) bool { return t.wsKey == wsKey })
+}
+
+// KillHost terminates and removes every terminal running on remote hostID.
+// The daemon calls it when a host profile is removed or its SSH endpoint
+// changes, so PTYs bound to the old transport cannot outlive the profile.
+// An empty hostID (the local machine) is ignored rather than killing every
+// local terminal.
+func (m *Manager) KillHost(hostID string) {
+	if strings.TrimSpace(hostID) == "" {
+		return
+	}
+	m.killMatching(func(t *managedTerminal) bool { return t.hostID == hostID })
+}
+
+// killMatching removes every terminal accepted by match from the registry and
+// then kills each one outside m.mu, since killing touches the PTY.
+func (m *Manager) killMatching(match func(t *managedTerminal) bool) {
 	m.mu.Lock()
 	var victims []*managedTerminal
-	for _, t := range m.terms {
-		if t.wsKey == wsKey {
+	for id, t := range m.terms {
+		if match(t) {
 			victims = append(victims, t)
+			delete(m.terms, id)
 		}
 	}
 	m.mu.Unlock()
 
 	for _, t := range victims {
-		m.deleteTerminal(t.id)
+		// A KillGroup failure means the group already exited; the reader
+		// goroutine still records the exit and releases the host lease.
 		_ = m.killTerminal(t, "killed")
 	}
 }

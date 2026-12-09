@@ -256,6 +256,22 @@ func (ww *workspaceWatch) teardownBackendLocked() {
 	}
 }
 
+// dropLeaseLocked unsubscribes from and releases the remote lease without
+// sending fs.unwatch, for leases whose proxy no longer advertises fs.watch
+// (the RPC would only fail). Callers must hold ww.opMu.
+func (ww *workspaceWatch) dropLeaseLocked() {
+	if ww.unsubLease != nil {
+		unsub := ww.unsubLease
+		ww.unsubLease = nil
+		unsub()
+	}
+	if ww.lease != nil {
+		l := ww.lease
+		ww.lease = nil
+		l.Release()
+	}
+}
+
 func (ww *workspaceWatch) closeAll() {
 	ww.opMu.Lock()
 	ww.dead = true
@@ -468,6 +484,13 @@ func (m *fsWatchManager) applyWatch(
 		}, false, nil
 
 	case "ssh":
+		// A reused lease can lose fs.watch support when the pool reconnects
+		// to an older (or downgraded) proxy binary. Drop it and fall through
+		// to the acquire path, which re-checks support and degrades to
+		// polling instead of issuing an RPC the proxy cannot serve.
+		if ww.lease != nil && !ww.lease.SupportsFSWatch() {
+			ww.dropLeaseLocked()
+		}
 		if ww.lease == nil {
 			if bErr := m.srv.ensureRemoteBinary(ctx, ww.ws.HostID, prof); bErr != nil {
 				rollback()

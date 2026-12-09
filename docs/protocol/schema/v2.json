@@ -366,7 +366,7 @@
           "type": "string"
         },
         "time": {
-          "$ref": "#/$defs/Time"
+          "type": "string"
         },
         "turn": {
           "type": "integer"
@@ -5768,7 +5768,7 @@
           "type": "integer"
         },
         "createdAt": {
-          "$ref": "#/$defs/Time"
+          "type": "string"
         },
         "cwd": {
           "type": "string"
@@ -5780,7 +5780,7 @@
           "type": "string"
         },
         "exitedAt": {
-          "$ref": "#/$defs/Time"
+          "type": "string"
         },
         "hostId": {
           "type": "string"
@@ -5809,7 +5809,6 @@
       },
       "required": [
         "cols",
-        "createdAt",
         "id",
         "root",
         "rows",
@@ -5908,11 +5907,6 @@
         "ref",
         "termId"
       ],
-      "type": "object"
-    },
-    "Time": {
-      "additionalProperties": false,
-      "properties": {},
       "type": "object"
     },
     "ToolsListResult": {

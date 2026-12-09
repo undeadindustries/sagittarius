@@ -742,6 +742,11 @@ func (s *Server) evictBrainHost(hostID string) {
 	if s.fsWatchMgr != nil {
 		s.fsWatchMgr.CloseRemoteHost(id)
 	}
+	// SSH-mode PTYs for this host run in the local termMgr; kill them too so a
+	// removed or re-pointed host leaves no live shells behind.
+	if s.termMgr != nil {
+		s.termMgr.KillHost(id)
+	}
 	if peer != nil {
 		_ = peer.Close()
 	}

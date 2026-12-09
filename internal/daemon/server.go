@@ -157,6 +157,7 @@ type Server struct {
 	fsWatchMgr      *fsWatchManager
 	remoteTermSubs  map[brainTermKey]map[*jsonrpc.Conn]*brainTermSub
 	connBrainTerms  map[string]map[brainTermKey]brainTermOwned
+	brainOrphans    brainTermOrphans
 	connSeq         atomic.Uint64
 	remoteGate      remoteGate
 	conns           map[*jsonrpc.Conn]struct{}

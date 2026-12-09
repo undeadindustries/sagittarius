@@ -191,7 +191,7 @@ func (w *Watcher) SetTargets(dirs []string, files []string, watchGit bool) (Stat
 			return
 		}
 		absDir, ok := w.resolveConfinedDir(cleanRel)
-		if !ok {
+		if !ok || w.isBlockedResolvedDir(absDir) {
 			return
 		}
 		if _, exists := desired[absDir]; exists {
@@ -429,6 +429,20 @@ func (w *Watcher) resolveConfinedDir(cleanRel string) (string, bool) {
 		return "", false
 	}
 	return resolved, true
+}
+
+// isBlockedResolvedDir re-applies the blocked-subtree policy to a directory
+// after symlink resolution. The lexical isBlockedRelPath check on the request
+// alone is not enough: an in-workspace symlink such as `link ->
+// .sagittarius/trash` passes the lexical check yet resolves into a subtree the
+// watcher must never spend OS watches on (trash/snapshot churn, cloud-storage
+// mounts). The workspace root itself is never blocked.
+func (w *Watcher) isBlockedResolvedDir(absDir string) bool {
+	resolvedRel, ok := w.relPathForEvent(absDir)
+	if !ok {
+		return false
+	}
+	return isBlockedRelPath(resolvedRel)
 }
 
 func (w *Watcher) relPathForEvent(evName string) (string, bool) {

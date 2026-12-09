@@ -280,24 +280,62 @@ func (h *RemoteHost) mapError(op, path string, err error) error {
 	}
 	var rpcErr *jsonrpc.RPCError
 	if errors.As(err, &rpcErr) {
-		if rpcErr.Code == protocol.ErrCodePermissionDenied {
-			return &fs.PathError{Op: op, Path: path, Err: fmt.Errorf("%w: %s", fs.ErrPermission, rpcErr.Message)}
-		}
-		if rawMap, ok := rpcErr.Data.(map[string]any); ok {
-			switch rawMap["kind"] {
-			case "permission":
-				return &fs.PathError{Op: op, Path: path, Err: fmt.Errorf("%w: %s", fs.ErrPermission, rpcErr.Message)}
-			case "not_exist":
-				return &fs.PathError{Op: op, Path: path, Err: fs.ErrNotExist}
-			case "exist":
-				return &fs.PathError{Op: op, Path: path, Err: fs.ErrExist}
-			case "invalid":
-				return &fs.PathError{Op: op, Path: path, Err: fs.ErrInvalid}
-			}
-		}
-		return &fs.PathError{Op: op, Path: path, Err: errors.New(rpcErr.Message)}
+		return &fs.PathError{Op: op, Path: path, Err: classifyRPCError(rpcErr)}
 	}
 	return err
+}
+
+// rpcHostError is the PathError payload for a proxy-side JSON-RPC failure.
+// It exists so callers can match both the portable fs sentinel (errors.Is
+// fs.ErrPermission / fs.ErrNotExist / ...) and the original *jsonrpc.RPCError
+// (errors.As, client.IsRPCErrorCode). Without the RPCError in the chain a
+// caller cannot tell "proxy predates this method" (ErrMethodNotFound, which
+// must degrade to polling) from a real failure. Error() keeps the historical
+// human-readable text so log lines and UI messages are unchanged.
+type rpcHostError struct {
+	sentinel error // optional fs sentinel; nil for unclassified failures
+	text     string
+	rpc      *jsonrpc.RPCError
+}
+
+func (e *rpcHostError) Error() string { return e.text }
+
+// Unwrap exposes the fs sentinel (when classified) and the raw RPCError.
+func (e *rpcHostError) Unwrap() []error {
+	if e.sentinel == nil {
+		return []error{e.rpc}
+	}
+	return []error{e.sentinel, e.rpc}
+}
+
+// classifyRPCError maps a proxy RPCError onto an fs sentinel using the code
+// and the errorKind tag in Data (see confinement.go). Permission and
+// unclassified failures keep the RPCError in the chain. not_exist / exist /
+// invalid deliberately return the bare sentinel: legacy os.IsNotExist /
+// os.IsExist only unwrap PathError one level and compare by identity, so any
+// wrapper there would silently break existing callers.
+func classifyRPCError(rpcErr *jsonrpc.RPCError) error {
+	permission := &rpcHostError{
+		sentinel: fs.ErrPermission,
+		text:     fmt.Sprintf("%v: %s", fs.ErrPermission, rpcErr.Message),
+		rpc:      rpcErr,
+	}
+	if rpcErr.Code == protocol.ErrCodePermissionDenied {
+		return permission
+	}
+	if rawMap, ok := rpcErr.Data.(map[string]any); ok {
+		switch rawMap["kind"] {
+		case "permission":
+			return permission
+		case "not_exist":
+			return fs.ErrNotExist
+		case "exist":
+			return fs.ErrExist
+		case "invalid":
+			return fs.ErrInvalid
+		}
+	}
+	return &rpcHostError{text: rpcErr.Message, rpc: rpcErr}
 }
 
 // Info returns the remote host's OS, home directory, and tool capabilities.

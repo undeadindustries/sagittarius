@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strings"
 	"sync"
 	"time"
@@ -30,61 +31,237 @@ type brainTermOwned struct {
 	termID string
 }
 
-const brainTermSubQueueCap = 256
+// brainTermOrphan is one armed orphan-grace timer for a brain-remote terminal.
+type brainTermOrphan struct {
+	gen   uint64
+	root  string
+	timer *time.Timer
+}
+
+// brainTermOrphans tracks brain-remote terminals whose last local owner has
+// disconnected. All fields are guarded by Server.mu. Each timer carries a
+// generation so a timer that fires after being cancelled or re-armed is a
+// no-op.
+type brainTermOrphans struct {
+	seq     uint64
+	entries map[brainTermKey]brainTermOrphan
+	// grace overrides brainTermOrphanGrace (tests only; zero = default).
+	grace time.Duration
+	// expire overrides the remote TerminalKill on expiry (tests only).
+	expire func(brainTermOwned)
+}
+
+// Brain-remote terminal tuning.
+const (
+	brainTermSubQueueCap = 256
+	// brainTermAckTimeout bounds each compensating TerminalAck RPC sent to the
+	// remote daemon for output this brain dropped or never delivered.
+	brainTermAckTimeout = 2 * time.Second
+	// brainTermOrphanGrace mirrors termservice.DefaultOrphanGrace: a
+	// brain-remote terminal whose last local owner disconnected is killed on
+	// the remote after this grace unless a client re-attaches. The remote
+	// daemon cannot reap it itself because the brain's peer connection (its
+	// owner there) stays alive.
+	brainTermOrphanGrace = 60 * time.Second
+	// brainTermKillTimeout bounds the remote TerminalKill sent when a
+	// brain-remote orphan timer expires.
+	brainTermKillTimeout = 2 * time.Second
+)
+
+// brainTermAckFunc credits n bytes back to the remote daemon's flow-control
+// window for one terminal. It is a field so tests can observe credit without a
+// live peer.
+type brainTermAckFunc func(ctx context.Context, n int)
 
 // brainTermSub decouples peer.cli's single FIFO notification loop from slow or
 // stalled local client connections via a bounded per-subscriber pump goroutine.
+//
+// Output chunks may be dropped when the queue is full, but every dropped or
+// undelivered byte is acknowledged to the remote daemon so its credit window
+// never leaks shut, and a terminal_exit event is never dropped.
 type brainTermSub struct {
 	conn   *jsonrpc.Conn
 	peer   *brainRemotePeer
 	root   string
+	termID string
 	ch     chan protocol.Event
 	stopCh chan struct{}
+	ack    brainTermAckFunc
+	ctx    context.Context
 
 	mu     sync.Mutex
 	closed bool
+	// pendingExit holds a terminal_exit event that arrived while the queue
+	// was full; the pump emits it after draining the closed channel.
+	pendingExit *protocol.Event
+	// unackedBytes counts dropped/undelivered output awaiting a compensating
+	// TerminalAck; ackInFlight ensures a single flusher goroutine.
+	unackedBytes int
+	ackInFlight  bool
 }
 
-func newBrainTermSub(ctx context.Context, conn *jsonrpc.Conn, peer *brainRemotePeer, root string) *brainTermSub {
+func newBrainTermSub(ctx context.Context, conn *jsonrpc.Conn, peer *brainRemotePeer, root, termID string) *brainTermSub {
+	sub := newBrainTermSubWithAck(ctx, conn, root, termID, peerTerminalAck(peer, root, termID))
+	sub.peer = peer
+	return sub
+}
+
+// newBrainTermSubWithAck builds a subscriber with an explicit ack function and
+// starts its pump; newBrainTermSub wires the ack to the remote peer.
+func newBrainTermSubWithAck(ctx context.Context, conn *jsonrpc.Conn, root, termID string, ack brainTermAckFunc) *brainTermSub {
 	sub := &brainTermSub{
 		conn:   conn,
-		peer:   peer,
 		root:   root,
+		termID: termID,
 		ch:     make(chan protocol.Event, brainTermSubQueueCap),
 		stopCh: make(chan struct{}),
+		ack:    ack,
+		ctx:    ctx,
 	}
 	go sub.pump(ctx)
 	return sub
+}
+
+// peerTerminalAck returns an ack function that forwards credit to the remote
+// daemon over peer.cli.
+func peerTerminalAck(peer *brainRemotePeer, root, termID string) brainTermAckFunc {
+	return func(ctx context.Context, n int) {
+		if peer == nil || peer.cli == nil || n <= 0 {
+			return
+		}
+		ackCtx, cancel := context.WithTimeout(ctx, brainTermAckTimeout)
+		defer cancel()
+		if _, err := peer.cli.TerminalAck(ackCtx, protocol.TerminalAckParams{
+			Ref:    protocol.FSRef{Root: root},
+			TermID: termID,
+			Bytes:  n,
+		}); err != nil {
+			slog.Debug("daemon: brain terminal compensating ack failed", "termId", termID, "bytes", n, "error", err)
+		}
+	}
 }
 
 func (sub *brainTermSub) pump(ctx context.Context) {
 	for {
 		select {
 		case <-sub.stopCh:
+			sub.creditUndelivered()
 			return
 		case <-ctx.Done():
 			return
 		case ev, ok := <-sub.ch:
 			if !ok {
+				sub.mu.Lock()
+				exit := sub.pendingExit
+				sub.pendingExit = nil
+				sub.mu.Unlock()
+				if exit != nil {
+					sub.notify(ctx, *exit)
+				}
 				return
 			}
-			_ = sub.conn.Notify(ctx, protocol.NotifyEvent, ev)
+			// select picks randomly among ready cases, so re-check stop
+			// before delivering: after closeImmediate nothing more may reach
+			// the client, and this event's bytes must be credited instead.
+			select {
+			case <-sub.stopCh:
+				sub.addUnacked(outputBytes(ev))
+				sub.creditUndelivered()
+				return
+			default:
+			}
+			sub.notify(ctx, ev)
 		}
 	}
 }
 
+// outputBytes returns the flow-control byte count of ev (zero for non-output
+// events).
+func outputBytes(ev protocol.Event) int {
+	if ev.Type != protocol.EventTerminalOutput {
+		return 0
+	}
+	return len(ev.TermData)
+}
+
+// notify forwards one event to the local client. A failed send means the
+// connection is closing; its teardown path detaches the subscriber.
+func (sub *brainTermSub) notify(ctx context.Context, ev protocol.Event) {
+	if err := sub.conn.Notify(ctx, protocol.NotifyEvent, ev); err != nil {
+		slog.Debug("daemon: brain terminal notify failed", "termId", ev.TermID, "error", err)
+	}
+}
+
+// creditUndelivered drains events still queued after closeImmediate and
+// credits their output bytes back to the remote, since the local client will
+// never see (and so never ack) them.
+func (sub *brainTermSub) creditUndelivered() {
+	n := 0
+	for {
+		select {
+		case ev := <-sub.ch:
+			n += outputBytes(ev)
+		default:
+			sub.addUnacked(n)
+			return
+		}
+	}
+}
+
+// addUnacked records n bytes the local client will never ack and starts a
+// single flusher goroutine, so the RPC never runs on peer.cli's notification
+// loop or under sub.mu.
+func (sub *brainTermSub) addUnacked(n int) {
+	if n <= 0 || sub.ack == nil {
+		return
+	}
+	sub.mu.Lock()
+	sub.unackedBytes += n
+	start := !sub.ackInFlight
+	sub.ackInFlight = true
+	sub.mu.Unlock()
+	if start {
+		go sub.flushUnacked()
+	}
+}
+
+func (sub *brainTermSub) flushUnacked() {
+	for {
+		sub.mu.Lock()
+		n := sub.unackedBytes
+		sub.unackedBytes = 0
+		if n == 0 || sub.ctx.Err() != nil {
+			sub.ackInFlight = false
+			sub.mu.Unlock()
+			return
+		}
+		sub.mu.Unlock()
+		sub.ack(sub.ctx, n)
+	}
+}
+
+// enqueue hands ev to the pump without blocking peer.cli's notification loop.
+// When the queue is full an output chunk is dropped (and its bytes credited
+// back to the remote), while an exit event is parked in pendingExit.
 func (sub *brainTermSub) enqueue(ev protocol.Event) {
 	sub.mu.Lock()
 	if sub.closed {
 		sub.mu.Unlock()
 		return
 	}
+	dropped := 0
 	select {
 	case sub.ch <- ev:
 	default:
-		// Drop excess chunk rather than stalling peer.cli's global notify loop.
+		if ev.Type == protocol.EventTerminalExit {
+			exit := ev
+			sub.pendingExit = &exit
+		} else {
+			dropped = outputBytes(ev)
+		}
 	}
 	sub.mu.Unlock()
+	sub.addUnacked(dropped)
 }
 
 // closeAfterDrain closes the event queue so queued chunks (including a final
@@ -251,6 +428,10 @@ func (s *Server) handleTerminalAttach(ctx context.Context, conn *jsonrpc.Conn, c
 		}
 		if !res.Terminal.Running {
 			s.removeBrainTerminalSub(ws.HostID, termID, conn)
+		} else {
+			// An attaching client co-owns the terminal so its disconnect arms
+			// (and its re-attach cancels) the brain-side orphan timer.
+			s.trackConnBrainTerminal(connID, ws.HostID, ws.Root, termID)
 		}
 		res.Terminal.HostID = ws.HostID
 		return *res, nil
@@ -536,8 +717,9 @@ func (s *Server) detachConnFromAllTerminals(conn *jsonrpc.Conn, connID string) {
 	if s.termMgr != nil {
 		s.termMgr.DetachConn(connID)
 	}
-	s.clearConnBrainTerminals(connID)
+	released := s.releaseConnBrainTerminals(connID)
 	orphaned := s.removeAllBrainTerminalSubsForConn(conn)
+	s.armBrainTermOrphans(released)
 	if len(orphaned) == 0 {
 		return
 	}
@@ -643,6 +825,7 @@ func (s *Server) onBrainPeerTerminalEvent(hostID string, peer *brainRemotePeer, 
 				delete(s.connBrainTerms, cid)
 			}
 		}
+		s.cancelBrainTermOrphanLocked(key)
 	}
 	s.mu.Unlock()
 
@@ -690,6 +873,13 @@ func (s *Server) onBrainPeerDisconnectedTerminals(hostID string, peer *brainRemo
 				delete(s.connBrainTerms, cid)
 			}
 		}
+		// The peer connection is gone, so the remote daemon's own orphan
+		// grace now owns reaping; brain-side timers would only fail.
+		for key := range s.brainOrphans.entries {
+			if key.hostID == hostID {
+				s.cancelBrainTermOrphanLocked(key)
+			}
+		}
 	}
 	s.mu.Unlock()
 
@@ -719,7 +909,7 @@ func (s *Server) addBrainTerminalSub(hostID, root, termID string, peer *brainRem
 		s.remoteTermSubs[key] = subs
 	}
 	prev := subs[conn]
-	subs[conn] = newBrainTermSub(s.bgCtx, conn, peer, root)
+	subs[conn] = newBrainTermSub(s.bgCtx, conn, peer, root, termID)
 	s.mu.Unlock()
 	if prev != nil {
 		prev.closeImmediate()
@@ -773,10 +963,128 @@ func (s *Server) removeAllBrainTerminalSubsForConn(conn *jsonrpc.Conn) []brainTe
 	return orphaned
 }
 
-func (s *Server) clearConnBrainTerminals(connID string) {
+// releaseConnBrainTerminals drops connID's brain-remote terminal ownership and
+// returns the terminals no other connection still owns, i.e. the candidates
+// for an orphan-grace timer.
+func (s *Server) releaseConnBrainTerminals(connID string) []brainTermOwned {
 	s.mu.Lock()
+	defer s.mu.Unlock()
+	m := s.connBrainTerms[connID]
 	delete(s.connBrainTerms, connID)
+	var released []brainTermOwned
+	for key, bt := range m {
+		// Only other connections' ownership matters here: this connection's
+		// own subscriptions are removed after release, and
+		// armBrainTermOrphans re-checks subscriptions before arming.
+		otherOwner := false
+		for _, owned := range s.connBrainTerms {
+			if _, ok := owned[key]; ok {
+				otherOwner = true
+				break
+			}
+		}
+		if !otherOwner {
+			released = append(released, bt)
+		}
+	}
+	return released
+}
+
+// brainTermOwnedLocked reports whether any local connection still owns or is
+// subscribed to key. Callers must hold s.mu.
+func (s *Server) brainTermOwnedLocked(key brainTermKey) bool {
+	if len(s.remoteTermSubs[key]) > 0 {
+		return true
+	}
+	for _, owned := range s.connBrainTerms {
+		if _, ok := owned[key]; ok {
+			return true
+		}
+	}
+	return false
+}
+
+// armBrainTermOrphans starts a generation-guarded orphan-grace timer for each
+// candidate terminal that is still unowned. The remote daemon cannot reap
+// these on its own because the brain's peer connection keeps it owned there.
+func (s *Server) armBrainTermOrphans(candidates []brainTermOwned) {
+	if len(candidates) == 0 {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	grace := s.brainOrphans.grace
+	if grace <= 0 {
+		grace = brainTermOrphanGrace
+	}
+	for _, bt := range candidates {
+		key := brainTermKey{hostID: bt.hostID, termID: bt.termID}
+		if s.brainTermOwnedLocked(key) {
+			continue
+		}
+		s.cancelBrainTermOrphanLocked(key)
+		if s.brainOrphans.entries == nil {
+			s.brainOrphans.entries = make(map[brainTermKey]brainTermOrphan)
+		}
+		s.brainOrphans.seq++
+		gen := s.brainOrphans.seq
+		owned := bt
+		s.brainOrphans.entries[key] = brainTermOrphan{
+			gen:   gen,
+			root:  bt.root,
+			timer: time.AfterFunc(grace, func() { s.expireBrainTermOrphan(owned, gen) }),
+		}
+	}
+}
+
+// cancelBrainTermOrphanLocked stops and forgets key's orphan timer, if any.
+// Callers must hold s.mu.
+func (s *Server) cancelBrainTermOrphanLocked(key brainTermKey) {
+	if e, ok := s.brainOrphans.entries[key]; ok {
+		e.timer.Stop()
+		delete(s.brainOrphans.entries, key)
+	}
+}
+
+// expireBrainTermOrphan kills the remote terminal once its grace elapses,
+// unless the timer was superseded or a client re-attached in the meantime.
+func (s *Server) expireBrainTermOrphan(bt brainTermOwned, gen uint64) {
+	key := brainTermKey{hostID: bt.hostID, termID: bt.termID}
+	s.mu.Lock()
+	e, ok := s.brainOrphans.entries[key]
+	if !ok || e.gen != gen {
+		s.mu.Unlock()
+		return
+	}
+	delete(s.brainOrphans.entries, key)
+	owned := s.brainTermOwnedLocked(key)
+	expire := s.brainOrphans.expire
 	s.mu.Unlock()
+	if owned {
+		return
+	}
+	if expire != nil {
+		expire(bt)
+		return
+	}
+	s.spawnBackground(func(bgCtx context.Context) {
+		prof, resolvedID, err := s.lookupRemoteProfile(bt.hostID)
+		if err != nil || !prof.BrainRemote.Enabled {
+			return
+		}
+		peer := s.existingBrainPeer(resolvedID)
+		if peer == nil {
+			return
+		}
+		kCtx, cancel := context.WithTimeout(bgCtx, brainTermKillTimeout)
+		defer cancel()
+		if _, kErr := peer.cli.TerminalKill(kCtx, protocol.TerminalIDParams{
+			Ref:    protocol.FSRef{Root: bt.root},
+			TermID: bt.termID,
+		}); kErr != nil {
+			slog.Debug("daemon: brain orphan terminal kill failed", "host", bt.hostID, "termId", bt.termID, "error", kErr)
+		}
+	})
 }
 
 func (s *Server) trackConnBrainTerminal(connID, hostID, root, termID string) {
@@ -789,22 +1097,27 @@ func (s *Server) trackConnBrainTerminal(connID, hostID, root, termID string) {
 		m = make(map[brainTermKey]brainTermOwned)
 		s.connBrainTerms[connID] = m
 	}
-	m[brainTermKey{hostID: hostID, termID: termID}] = brainTermOwned{
+	key := brainTermKey{hostID: hostID, termID: termID}
+	m[key] = brainTermOwned{
 		hostID: hostID,
 		root:   root,
 		termID: termID,
 	}
+	s.cancelBrainTermOrphanLocked(key)
 	s.mu.Unlock()
 }
 
 func (s *Server) untrackConnBrainTerminal(connID, hostID, termID string) {
 	s.mu.Lock()
+	key := brainTermKey{hostID: hostID, termID: termID}
 	if m := s.connBrainTerms[connID]; m != nil {
-		delete(m, brainTermKey{hostID: hostID, termID: termID})
+		delete(m, key)
 		if len(m) == 0 {
 			delete(s.connBrainTerms, connID)
 		}
 	}
+	// Only the explicit kill path untracks; the terminal is going away.
+	s.cancelBrainTermOrphanLocked(key)
 	s.mu.Unlock()
 }
 
@@ -836,6 +1149,7 @@ func (s *Server) takeConnBrainTerminals(connID string, conn *jsonrpc.Conn) []bra
 		}
 		if !otherSubs && !otherOwner {
 			out = append(out, bt)
+			s.cancelBrainTermOrphanLocked(key)
 		}
 	}
 	s.mu.Unlock()
@@ -867,6 +1181,16 @@ func terminalSubID(connID, termID string) string {
 	return connID + ":" + termID
 }
 
+// formatWireTime renders t as the RFC 3339 (nanosecond, UTC) string used by
+// Protocol v2 timestamp fields, returning "" for the zero time so omitempty
+// omits unknown or not-yet-reached instants.
+func formatWireTime(t time.Time) string {
+	if t.IsZero() {
+		return ""
+	}
+	return t.UTC().Format(time.RFC3339Nano)
+}
+
 func termInfoToProtocol(info termservice.Info) protocol.TerminalInfo {
 	return protocol.TerminalInfo{
 		ID:         info.ID,
@@ -881,8 +1205,8 @@ func termInfoToProtocol(info termservice.Info) protocol.TerminalInfo {
 		Running:    info.Running,
 		ExitCode:   info.ExitCode,
 		ExitReason: info.ExitReason,
-		CreatedAt:  info.CreatedAt,
-		ExitedAt:   info.ExitedAt,
+		CreatedAt:  formatWireTime(info.CreatedAt),
+		ExitedAt:   formatWireTime(info.ExitedAt),
 	}
 }
 

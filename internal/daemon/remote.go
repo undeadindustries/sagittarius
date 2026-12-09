@@ -256,11 +256,18 @@ func (s *Server) handleRemoteSave(_ context.Context, raw json.RawMessage) (any, 
 		prevProf.Port != savedProf.Port {
 		s.evictBrainHost(id)
 	}
-	if s.fsWatchMgr != nil && (strings.TrimSpace(prevProf.SSH) != strings.TrimSpace(savedProf.SSH) ||
+	if strings.TrimSpace(prevProf.SSH) != strings.TrimSpace(savedProf.SSH) ||
 		prevProf.Port != savedProf.Port ||
 		strings.TrimSpace(prevProf.ProxyPath) != strings.TrimSpace(savedProf.ProxyPath) ||
-		prevProf.BrainRemote.Enabled != savedProf.BrainRemote.Enabled) {
-		s.fsWatchMgr.CloseRemoteHost(id)
+		prevProf.BrainRemote.Enabled != savedProf.BrainRemote.Enabled {
+		// Terminals and watches bound to the old transport or mode must not
+		// outlive the profile change.
+		if s.fsWatchMgr != nil {
+			s.fsWatchMgr.CloseRemoteHost(id)
+		}
+		if s.termMgr != nil {
+			s.termMgr.KillHost(id)
+		}
 	}
 	s.forgetRemoteHost(id)
 	return remoteHostItemFromProfile(id, savedProf, remote.StateEvent{}), nil
