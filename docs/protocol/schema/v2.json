@@ -54,6 +54,30 @@
       ],
       "type": "object"
     },
+    "AgentInfoItem": {
+      "additionalProperties": false,
+      "properties": {
+        "description": {
+          "type": "string"
+        },
+        "displayName": {
+          "type": "string"
+        },
+        "kind": {
+          "type": "string"
+        },
+        "location": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "type": "object"
+    },
     "AskAnswerPayload": {
       "additionalProperties": false,
       "properties": {
@@ -230,6 +254,48 @@
           "type": "boolean"
         }
       },
+      "type": "object"
+    },
+    "CatalogGetResult": {
+      "additionalProperties": false,
+      "properties": {
+        "agents": {
+          "items": {
+            "$ref": "#/$defs/AgentInfoItem"
+          },
+          "type": "array"
+        },
+        "skills": {
+          "items": {
+            "$ref": "#/$defs/SkillInfoItem"
+          },
+          "type": "array"
+        },
+        "skillsEnabled": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "agents",
+        "skills",
+        "skillsEnabled"
+      ],
+      "type": "object"
+    },
+    "CatalogReloadParams": {
+      "additionalProperties": false,
+      "properties": {
+        "sessionId": {
+          "type": "string"
+        },
+        "target": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "sessionId",
+        "target"
+      ],
       "type": "object"
     },
     "ChangeFile": {
@@ -671,6 +737,27 @@
       "required": [
         "type"
       ],
+      "type": "object"
+    },
+    "CustomProviderFields": {
+      "additionalProperties": false,
+      "properties": {
+        "apiKeyEnvVar": {
+          "type": "string"
+        },
+        "baseUrl": {
+          "type": "string"
+        },
+        "displayName": {
+          "type": "string"
+        },
+        "wireFormat": {
+          "type": "string"
+        },
+        "workspaceId": {
+          "type": "string"
+        }
+      },
       "type": "object"
     },
     "DaemonDescriptor": {
@@ -1875,6 +1962,91 @@
       ],
       "type": "object"
     },
+    "HookInfoItem": {
+      "additionalProperties": false,
+      "properties": {
+        "command": {
+          "type": "string"
+        },
+        "description": {
+          "type": "string"
+        },
+        "enabled": {
+          "type": "boolean"
+        },
+        "event": {
+          "type": "string"
+        },
+        "matcher": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "runsOn": {
+          "type": "string"
+        },
+        "sequential": {
+          "type": "boolean"
+        },
+        "source": {
+          "type": "string"
+        },
+        "timeout": {
+          "type": "integer"
+        },
+        "trusted": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "command",
+        "enabled",
+        "event",
+        "name",
+        "source",
+        "trusted"
+      ],
+      "type": "object"
+    },
+    "HooksListResult": {
+      "additionalProperties": false,
+      "properties": {
+        "globalEnabled": {
+          "type": "boolean"
+        },
+        "hooks": {
+          "items": {
+            "$ref": "#/$defs/HookInfoItem"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "globalEnabled",
+        "hooks"
+      ],
+      "type": "object"
+    },
+    "HooksMutateParams": {
+      "additionalProperties": false,
+      "properties": {
+        "action": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "sessionId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "action",
+        "sessionId"
+      ],
+      "type": "object"
+    },
     "HostEnvResult": {
       "additionalProperties": false,
       "properties": {
@@ -2827,6 +2999,9 @@
         "name": {
           "type": "string"
         },
+        "runsOn": {
+          "type": "string"
+        },
         "timeout": {
           "type": "string"
         },
@@ -2967,6 +3142,122 @@
       ],
       "type": "object"
     },
+    "MemoryEntryItem": {
+      "additionalProperties": false,
+      "properties": {
+        "date": {
+          "type": "string"
+        },
+        "index": {
+          "type": "integer"
+        },
+        "path": {
+          "type": "string"
+        },
+        "scope": {
+          "type": "string"
+        },
+        "text": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "index",
+        "path",
+        "scope",
+        "text"
+      ],
+      "type": "object"
+    },
+    "MemoryGetResult": {
+      "additionalProperties": false,
+      "properties": {
+        "constraints": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "entries": {
+          "items": {
+            "$ref": "#/$defs/MemoryEntryItem"
+          },
+          "type": "array"
+        },
+        "projectAvailable": {
+          "type": "boolean"
+        },
+        "readOnly": {
+          "type": "boolean"
+        },
+        "usage": {
+          "items": {
+            "$ref": "#/$defs/MemoryUsageItem"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "constraints",
+        "entries",
+        "projectAvailable",
+        "readOnly",
+        "usage"
+      ],
+      "type": "object"
+    },
+    "MemoryMutateParams": {
+      "additionalProperties": false,
+      "properties": {
+        "action": {
+          "type": "string"
+        },
+        "index": {
+          "type": "integer"
+        },
+        "readOnly": {
+          "type": "boolean"
+        },
+        "scope": {
+          "type": "string"
+        },
+        "sessionId": {
+          "type": "string"
+        },
+        "text": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "action",
+        "sessionId"
+      ],
+      "type": "object"
+    },
+    "MemoryUsageItem": {
+      "additionalProperties": false,
+      "properties": {
+        "maxRunes": {
+          "type": "integer"
+        },
+        "path": {
+          "type": "string"
+        },
+        "runes": {
+          "type": "integer"
+        },
+        "scope": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "maxRunes",
+        "path",
+        "runes",
+        "scope"
+      ],
+      "type": "object"
+    },
     "ModeModelChoice": {
       "additionalProperties": false,
       "properties": {
@@ -2988,7 +3279,19 @@
     "ModeRouteItem": {
       "additionalProperties": false,
       "properties": {
+        "globalModel": {
+          "type": "string"
+        },
+        "globalProvider": {
+          "type": "string"
+        },
         "model": {
+          "type": "string"
+        },
+        "projectModel": {
+          "type": "string"
+        },
+        "projectProvider": {
           "type": "string"
         },
         "provider": {
@@ -3780,6 +4083,9 @@
         "currentModel": {
           "type": "string"
         },
+        "customDef": {
+          "$ref": "#/$defs/CustomProviderFields"
+        },
         "displayId": {
           "type": "string"
         },
@@ -4017,6 +4323,9 @@
           "type": "string"
         },
         "wireFormat": {
+          "type": "string"
+        },
+        "workspaceId": {
           "type": "string"
         }
       },
@@ -5155,6 +5464,36 @@
       "required": [
         "sessionId",
         "toolCallId"
+      ],
+      "type": "object"
+    },
+    "SkillInfoItem": {
+      "additionalProperties": false,
+      "properties": {
+        "description": {
+          "type": "string"
+        },
+        "disabled": {
+          "type": "boolean"
+        },
+        "extensionName": {
+          "type": "string"
+        },
+        "isBuiltin": {
+          "type": "boolean"
+        },
+        "location": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "projectScoped": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "name"
       ],
       "type": "object"
     },

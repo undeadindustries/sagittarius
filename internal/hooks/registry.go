@@ -163,6 +163,16 @@ func (r *Registry) LoadConfig(globalCfg, projectCfg *config.HooksConfig) {
 	addDefs(projectCfg, SourceProject)
 }
 
+// IsGlobalEnabled reports whether lifecycle hooks are globally enabled.
+func (r *Registry) IsGlobalEnabled() bool {
+	if r == nil {
+		return false
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.globalEnabled
+}
+
 // FireEvent runs all matching trusted enabled hooks for an event.
 func (r *Registry) FireEvent(ctx context.Context, event HookEventName, target string, input HookInput) ([]ExecutionResult, error) {
 	r.mu.RLock()

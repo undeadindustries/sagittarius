@@ -329,6 +329,14 @@ export interface ProviderPresetItem {
   note?: string;
 }
 
+export interface CustomProviderFields {
+  displayName?: string;
+  baseUrl?: string;
+  apiKeyEnvVar?: string;
+  wireFormat?: string;
+  workspaceId?: string;
+}
+
 export interface ProviderItem {
   id: string;
   displayId: string;
@@ -344,6 +352,7 @@ export interface ProviderItem {
   projectSettings?: Record<string, string>;
   activeModels?: string[];
   systemPromptPresetId?: string;
+  customDef?: CustomProviderFields;
 }
 
 export interface ProvidersListResult {
@@ -399,6 +408,10 @@ export interface ModeRouteItem {
   slot: string;
   provider?: string;
   model?: string;
+  globalProvider?: string;
+  globalModel?: string;
+  projectProvider?: string;
+  projectModel?: string;
 }
 
 export interface ModeModelChoice {
@@ -427,6 +440,7 @@ export interface MCPServerForm {
   bearer?: string;
   timeout?: string;
   description?: string;
+  runsOn?: string;
   trust?: boolean;
   disabled?: boolean;
 }
@@ -499,6 +513,72 @@ export interface PromptsGetResult {
 export interface PromptsSelectResult {
   info?: string;
   status: StatusSnapshot;
+}
+
+export interface MemoryEntryItem {
+  index: number;
+  scope: string;
+  path: string;
+  text: string;
+  date?: string;
+}
+
+export interface MemoryUsageItem {
+  scope: string;
+  path: string;
+  runes: number;
+  maxRunes: number;
+}
+
+export interface MemoryGetResult {
+  projectAvailable: boolean;
+  readOnly: boolean;
+  entries: MemoryEntryItem[];
+  usage: MemoryUsageItem[];
+  constraints: string[];
+}
+
+export interface HookInfoItem {
+  event: string;
+  matcher?: string;
+  sequential?: boolean;
+  name: string;
+  command: string;
+  source: string;
+  enabled: boolean;
+  trusted: boolean;
+  timeout?: number;
+  description?: string;
+  runsOn?: string;
+}
+
+export interface HooksListResult {
+  globalEnabled: boolean;
+  hooks: HookInfoItem[];
+}
+
+export interface SkillInfoItem {
+  name: string;
+  description?: string;
+  location?: string;
+  disabled?: boolean;
+  isBuiltin?: boolean;
+  extensionName?: string;
+  projectScoped?: boolean;
+}
+
+export interface AgentInfoItem {
+  name: string;
+  displayName?: string;
+  description?: string;
+  kind?: string;
+  location?: string;
+}
+
+export interface CatalogGetResult {
+  skillsEnabled: boolean;
+  skills: SkillInfoItem[];
+  agents: AgentInfoItem[];
 }
 
 export interface BgProcItem {

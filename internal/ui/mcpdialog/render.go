@@ -151,6 +151,12 @@ func (m Model) fieldLabel(id fieldID) string {
 		return "Timeout ms: " + m.valueOrPlaceholder(m.form.Timeout)
 	case fDescription:
 		return "Description: " + m.valueOrPlaceholder(m.form.Description)
+	case fRunsOn:
+		val := m.form.RunsOn
+		if strings.TrimSpace(val) == "" {
+			val = "client"
+		}
+		return "Runs on (SSH stdio): " + val
 	case fTrust:
 		return "Trust (skip confirmations): " + boolLabel(m.form.Trust)
 	case fDisabled:

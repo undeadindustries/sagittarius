@@ -33,6 +33,7 @@ const (
 	screenModels
 	screenModelsAdd
 	screenSetServiceAccount
+	screenVertexGuide
 )
 
 // editKind classifies an editable row on the edit sheet.
@@ -52,6 +53,7 @@ const (
 	editServiceAccount // paste a Vertex AI service-account key
 	editUseADC         // drop the stored key; use the key file or ADC
 	editTestConnection // check credentials, project, role, and model
+	editVertexGuide    // show gcloud ADC & Service Account setup guide
 )
 
 // vertexProviderID is the canonical id of the Vertex AI provider, whose edit
@@ -427,6 +429,12 @@ func (m Model) handleKey(msg tea.KeyMsg) (Model, tea.Cmd) {
 		return m.handleAddKey(msg)
 	case screenRemove:
 		return m.handleRemoveKey(msg)
+	case screenVertexGuide:
+		switch msg.String() {
+		case "esc", "enter", "q":
+			m.screen = screenEdit
+		}
+		return m, nil
 	}
 	if m.scopeScreen() {
 		if sel, cmd, handled := m.scopeSel.HandleKey(msg); handled {
@@ -791,6 +799,7 @@ func (m Model) buildEditItems(p ProviderEntry) []editItem {
 			{label: "Paste service account key (JSON)", kind: editServiceAccount},
 			{label: "Use key file or gcloud login instead (remove stored key)", kind: editUseADC},
 			{label: "Test connection", kind: editTestConnection},
+			{label: "Setup guide (gcloud & IAM steps)", kind: editVertexGuide},
 		}
 	}
 	items = append(items, editItem{label: "Manage models (activate/deactivate)", kind: editModel, key: "model"})
@@ -864,6 +873,9 @@ func (m Model) selectEdit() (Model, tea.Cmd) {
 		return m.runCredentialAction("Testing connection…", func(ctx context.Context) (string, error) {
 			return m.deps.TestConnection(ctx, m.targetID)
 		})
+	case editVertexGuide:
+		m.screen = screenVertexGuide
+		return m, nil
 	case editModel:
 		// Open the activation screen for this provider: discover its models and
 		// let the user activate/deactivate the curated set. The live model is then

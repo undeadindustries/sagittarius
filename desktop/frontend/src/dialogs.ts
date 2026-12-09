@@ -1,8 +1,18 @@
+import { confirmAction } from "./confirm.ts";
 import {
   renderOnboardingBody,
   renderProvidersBody,
   renderScopeBar,
 } from "./dialogs_providers.ts";
+import {
+  dialogNameToSettingsTab,
+  renderHooksTabBody,
+  renderMemoryAndConstraintsSection,
+  renderReadOnlyPostureCard,
+  renderSettingsTabShell,
+  renderSkillsAndAgentsBody,
+  type SettingsTabTarget,
+} from "./dialogs_settings_tabs.ts";
 import {
   ADD_SSH_HOST_VALUE,
   addSshHostOption,
@@ -114,14 +124,19 @@ export class DialogController {
       return true;
     };
 
+    const settingsTarget = dialogNameToSettingsTab(name);
+    this.dialogEl.classList.toggle("sag-dialog-wide", settingsTarget !== null);
+
+    if (settingsTarget) {
+      this.titleEl.textContent = "Settings";
+      this.renderUnifiedSettings(ws, sid, settingsTarget);
+      return;
+    }
+
     switch (name) {
       case "command-palette":
         this.titleEl.textContent = "Command Palette";
         this.renderCommandPalette(ws);
-        break;
-      case "settings":
-        this.titleEl.textContent = "Settings";
-        void this.renderSettings(ws);
         break;
       case "onboarding":
         this.titleEl.textContent = "First-Run Provider Setup";
@@ -129,52 +144,10 @@ export class DialogController {
           void renderOnboardingBody(this.bodyEl, sid, ws, () => this.close());
         }
         break;
-      case "providers":
-        this.titleEl.textContent = "Providers & Credentials";
-        if (requireSession()) {
-          void renderProvidersBody(this.bodyEl, sid, ws);
-        }
-        break;
       case "model-picker":
         this.titleEl.textContent = "Switch Active Model";
         if (requireSession()) {
           void this.renderModelPicker(sid, ws);
-        }
-        break;
-      case "models":
-        this.titleEl.textContent = "Per-Model Settings";
-        if (requireSession()) {
-          void this.renderModelsSettings(sid);
-        }
-        break;
-      case "modes":
-        this.titleEl.textContent = "Interaction Mode Routing";
-        if (requireSession()) {
-          void this.renderModesAndSubagents(sid, ws, "modes");
-        }
-        break;
-      case "subagents":
-        this.titleEl.textContent = "Subagent Slot Routing";
-        if (requireSession()) {
-          void this.renderModesAndSubagents(sid, ws, "subagents");
-        }
-        break;
-      case "mcp":
-        this.titleEl.textContent = "MCP Servers";
-        if (requireSession()) {
-          void this.renderMCP(sid);
-        }
-        break;
-      case "tools":
-        this.titleEl.textContent = "Tools Inventory";
-        if (requireSession()) {
-          void this.renderTools(sid);
-        }
-        break;
-      case "prompts":
-        this.titleEl.textContent = "System Prompts";
-        if (requireSession()) {
-          void this.renderPrompts(sid, ws);
         }
         break;
       case "bgproc":
@@ -191,12 +164,6 @@ export class DialogController {
         this.titleEl.textContent = "Create New Workspace";
         this.renderNewProject(ws);
         break;
-      case "remote-hosts":
-        this.titleEl.textContent = "Remote SSH Hosts";
-        void renderRemoteHostsBody(this.bodyEl, ws, (hostId) => {
-          ws.openRemoteBrowseDialog(hostId);
-        });
-        break;
       case "remote-browse":
         this.titleEl.textContent = "Open Remote Project (SSH)";
         void renderRemoteBrowseBody(
@@ -208,6 +175,90 @@ export class DialogController {
         );
         break;
     }
+  }
+
+  private renderUnifiedSettings(
+    ws: WorkspaceController,
+    sid: string,
+    target: SettingsTabTarget,
+  ): void {
+    let modesSubTab: "modes" | "subagents" =
+      target.subTab === "subagents" ? "subagents" : "modes";
+    let mcpSubTab: "mcp" | "tools" | "catalog" =
+      target.subTab === "tools"
+        ? "tools"
+        : target.subTab === "catalog"
+          ? "catalog"
+          : "mcp";
+
+    renderSettingsTabShell(this.bodyEl, target.tab, Boolean(sid), (tab, content) => {
+      switch (tab) {
+        case "general":
+          return this.renderSettings(content, ws);
+        case "providers":
+          return renderProvidersBody(content, sid, ws);
+        case "models":
+          return this.renderModelsSettings(content, sid);
+        case "modes":
+          return this.renderModesAndSubagents(content, sid, ws, modesSubTab);
+        case "prompts":
+          return this.renderPrompts(content, sid, ws);
+        case "mcp":
+          return this.renderMCPAndToolsTab(content, sid, ws, mcpSubTab, (next) => {
+            mcpSubTab = next;
+          });
+        case "hooks":
+          return renderHooksTabBody(content, sid);
+        case "ssh":
+          return renderRemoteHostsBody(content, ws, (hostId) => {
+            ws.openRemoteBrowseDialog(hostId);
+          });
+      }
+    });
+  }
+
+  private async renderMCPAndToolsTab(
+    container: HTMLElement,
+    sessionId: string,
+    ws: WorkspaceController,
+    initialSub: "mcp" | "tools" | "catalog",
+    onSubChange: (next: "mcp" | "tools" | "catalog") => void,
+  ): Promise<void> {
+    let sub = initialSub;
+    const render = async (): Promise<void> => {
+      clearNode(container);
+      const subBar = el("div", { className: "btn-group btn-group-sm mb-3" }, [
+        btn("MCP Servers", sub === "mcp" ? "btn btn-info" : "btn btn-outline-secondary", () => {
+          sub = "mcp";
+          onSubChange(sub);
+          void render();
+        }),
+        btn("Tools Inventory", sub === "tools" ? "btn btn-info" : "btn btn-outline-secondary", () => {
+          sub = "tools";
+          onSubChange(sub);
+          void render();
+        }),
+        btn("Skills & Agents", sub === "catalog" ? "btn btn-info" : "btn btn-outline-secondary", () => {
+          sub = "catalog";
+          onSubChange(sub);
+          void render();
+        }),
+      ]);
+      const inner = el("div");
+      container.append(subBar, inner);
+      if (sub === "mcp") {
+        await this.renderMCP(inner, sessionId);
+      } else if (sub === "tools") {
+        await this.renderTools(inner, sessionId, () => {
+          sub = "mcp";
+          onSubChange(sub);
+          void render();
+        });
+      } else {
+        await renderSkillsAndAgentsBody(inner, sessionId, ws);
+      }
+    };
+    await render();
   }
 
   private renderCommandPalette(ws: WorkspaceController): void {
@@ -284,19 +335,29 @@ export class DialogController {
         run: () => this.open("modes"),
       },
       {
-        label: "System Prompts...",
-        desc: "Switch built-in presets or create/edit custom prompts",
+        label: "System Prompts & Memory...",
+        desc: "Switch built-in presets, edit custom prompts, manage MEMORY.md and standing constraints",
         run: () => this.open("prompts"),
       },
       {
-        label: "MCP Servers...",
-        desc: "Add, edit, toggle, or reload Model Context Protocol servers",
+        label: "Memory & Standing Constraints...",
+        desc: "Add, remove, or compact MEMORY.md entries and session constraints (/memory, /constraints)",
+        run: () => this.open("memory"),
+      },
+      {
+        label: "MCP Servers & Skills...",
+        desc: "Add, edit, toggle, or reload MCP servers, tools, skills, and local agents",
         run: () => this.open("mcp"),
       },
       {
         label: "Tools Inventory...",
         desc: "Inspect built-in tools and toggle MCP tools",
         run: () => this.open("tools"),
+      },
+      {
+        label: "Lifecycle Hooks...",
+        desc: "Enable, disable, trust, test, or reload global and project hooks (/hooks)",
+        run: () => this.open("hooks"),
       },
       {
         label: "Background Processes...",
@@ -409,14 +470,14 @@ export class DialogController {
     filterInput.focus();
   }
 
-  private async renderSettings(ws: WorkspaceController): Promise<void> {
+  private async renderSettings(container: HTMLElement, ws: WorkspaceController): Promise<void> {
     let scope: "global" | "project" = "global";
     const root = ws.getActiveRoot();
     const hostId = ws.getActiveHostId();
     const hostField = hostId ? { hostId } : {};
 
     const load = async (flash = "", isErr = false): Promise<void> => {
-      clearNode(this.bodyEl);
+      clearNode(container);
       let res;
       try {
         res = await rpc.settingsGet(scope, root, scope === "project" ? hostId : "");
@@ -425,7 +486,7 @@ export class DialogController {
           scope = "global";
           res = await rpc.settingsGet("global", root);
         } else {
-          this.bodyEl.appendChild(
+          container.appendChild(
             el("div", { className: "alert alert-danger small", text: formatError(e) }),
           );
           return;
@@ -433,7 +494,7 @@ export class DialogController {
       }
 
       if (flash) {
-        this.bodyEl.appendChild(
+        container.appendChild(
           el("div", {
             className: isErr ? "alert alert-danger py-2 small" : "alert alert-info py-2 small",
             text: flash,
@@ -441,7 +502,7 @@ export class DialogController {
         );
       }
 
-      this.bodyEl.appendChild(
+      container.appendChild(
         renderScopeBar(scope, res.projectAvailable, (next) => {
           scope = next;
           void load();
@@ -450,7 +511,7 @@ export class DialogController {
 
       const credBackend = ws.getCredentialBackend();
       if (credBackend) {
-        this.bodyEl.appendChild(
+        container.appendChild(
           el(
             "div",
             {
@@ -664,7 +725,7 @@ export class DialogController {
       };
 
       search.addEventListener("input", renderFiltered);
-      this.bodyEl.append(
+      container.append(
         el("label", { className: "visually-hidden", text: "Search settings", attrs: { for: filterId } }),
         search,
         rowsContainer,
@@ -790,19 +851,25 @@ export class DialogController {
     filterInput.focus();
   }
 
-  private async renderModelsSettings(sessionId: string): Promise<void> {
+  private async renderModelsSettings(container: HTMLElement, sessionId: string): Promise<void> {
     let scope: "global" | "project" = "global";
-    let selectedIndex = 0;
+    let selectedIndex = -1;
 
     const load = async (flash = "", isErr = false): Promise<void> => {
-      clearNode(this.bodyEl);
+      clearNode(container);
       const data = await rpc.modelsList(sessionId);
       const sortedModels = sortActiveModels(data.models);
       if (!data.projectAvailable) scope = "global";
+      if (selectedIndex < 0) {
+        const curIdx = sortedModels.findIndex(
+          (m) => m.providerId === data.currentProviderId && m.model === data.currentModel,
+        );
+        selectedIndex = curIdx >= 0 ? curIdx : 0;
+      }
       if (selectedIndex >= sortedModels.length) selectedIndex = 0;
 
       if (flash) {
-        this.bodyEl.appendChild(
+        container.appendChild(
           el("div", {
             className: isErr ? "alert alert-danger py-2 small" : "alert alert-info py-2 small",
             text: flash,
@@ -810,7 +877,7 @@ export class DialogController {
         );
       }
 
-      this.bodyEl.appendChild(
+      container.appendChild(
         renderScopeBar(scope, data.projectAvailable, (next) => {
           scope = next;
           void load();
@@ -818,7 +885,7 @@ export class DialogController {
       );
 
       if (sortedModels.length === 0) {
-        this.bodyEl.appendChild(
+        container.appendChild(
           el("p", { className: "text-secondary small", text: "No active models configured." }),
         );
         return;
@@ -846,7 +913,7 @@ export class DialogController {
         void load();
       });
 
-      this.bodyEl.append(
+      container.append(
         el("label", { className: "form-label small", text: "Target Model", attrs: { for: selId } }),
         modelSel,
       );
@@ -855,7 +922,7 @@ export class DialogController {
       if (!target) return;
 
       if (target.capabilityHint) {
-        this.bodyEl.appendChild(
+        container.appendChild(
           el("div", {
             className: "alert alert-secondary py-2 small",
             text: `Reasoning capability: ${target.capabilityHint}`,
@@ -869,20 +936,66 @@ export class DialogController {
 
       for (const key of PER_MODEL_KEYS) {
         const inputId = `pm-${key}`;
-        const inp = el("input", {
-          id: inputId,
-          className: "form-control form-control-sm bg-black text-light border-secondary font-monospace",
-          attrs: {
-            type: "text",
-            value: vals[key] ?? "",
-            placeholder: inherited[key]
-              ? `global: ${inherited[key]}`
-              : key === "reasoningEffort" && (target.reasoningEfforts?.length ?? 0) > 0
-                ? `options: ${(target.reasoningEfforts ?? []).join(", ")}`
-                : "(inherit)",
-          },
-        });
-        this.bodyEl.appendChild(
+        const curVal = vals[key] ?? "";
+        const inheritHint = inherited[key] ? `global: ${inherited[key]}` : "(inherit)";
+
+        let control: HTMLInputElement | HTMLSelectElement;
+        if (key === "reasoningEffort" && target.reasoningKnown && (target.reasoningEfforts?.length ?? 0) > 0) {
+          const defLabel = target.defaultEffort ? `(model default: ${target.defaultEffort})` : inheritHint;
+          const opts = Array.from(new Set(target.reasoningEfforts ?? []));
+          if (curVal && !opts.includes(curVal)) opts.push(curVal);
+          const sel = el(
+            "select",
+            { id: inputId, className: "form-select form-select-sm bg-black text-light border-secondary" },
+            [
+              el("option", { text: defLabel, attrs: { value: "" } }),
+              ...opts.map((o) => el("option", { text: o, attrs: { value: o } })),
+            ],
+          );
+          sel.value = curVal;
+          control = sel;
+        } else if (key === "reasoningHistory") {
+          const sel = el(
+            "select",
+            { id: inputId, className: "form-select form-select-sm bg-black text-light border-secondary" },
+            [
+              el("option", { text: inheritHint, attrs: { value: "" } }),
+              ...["auto", "keep", "keep-all", "none"].map((o) =>
+                el("option", { text: o, attrs: { value: o } }),
+              ),
+            ],
+          );
+          sel.value = curVal;
+          control = sel;
+        } else if (key === "showThinking" || key === "hardThinkingBudget") {
+          const sel = el(
+            "select",
+            { id: inputId, className: "form-select form-select-sm bg-black text-light border-secondary" },
+            [
+              el("option", { text: inheritHint, attrs: { value: "" } }),
+              el("option", { text: "true", attrs: { value: "true" } }),
+              el("option", { text: "false", attrs: { value: "false" } }),
+            ],
+          );
+          sel.value = curVal;
+          control = sel;
+        } else {
+          control = el("input", {
+            id: inputId,
+            className: "form-control form-control-sm bg-black text-light border-secondary font-monospace",
+            attrs: {
+              type: "text",
+              value: curVal,
+              placeholder: inherited[key]
+                ? `global: ${inherited[key]}`
+                : key === "reasoningEffort" && (target.reasoningEfforts?.length ?? 0) > 0
+                  ? `options: ${(target.reasoningEfforts ?? []).join(", ")}`
+                  : "(inherit)",
+            },
+          });
+        }
+
+        container.appendChild(
           el("div", { className: "row g-2 align-items-center mb-2" }, [
             el("div", { className: "col-4" }, [
               el("label", {
@@ -891,9 +1004,23 @@ export class DialogController {
                 attrs: { for: inputId },
               }),
             ]),
-            el("div", { className: "col-5" }, [inp]),
+            el("div", { className: "col-5" }, [control]),
             el("div", { className: "col-3 d-flex gap-1" }, [
               btn("Set", "btn btn-sm btn-outline-light", () => {
+                if (control instanceof HTMLSelectElement && control.value === "") {
+                  void rpc
+                    .modelsSetting({
+                      sessionId,
+                      providerId: target.providerId,
+                      model: target.model,
+                      scope,
+                      key,
+                      clear: true,
+                    })
+                    .then(() => load(`Cleared ${key}.`))
+                    .catch((e) => load(formatError(e), true));
+                  return;
+                }
                 void rpc
                   .modelsSetting({
                     sessionId,
@@ -901,7 +1028,7 @@ export class DialogController {
                     model: target.model,
                     scope,
                     key,
-                    value: inp.value,
+                    value: control.value,
                   })
                   .then(() => load(`Saved ${key}.`))
                   .catch((e) => load(formatError(e), true));
@@ -929,6 +1056,7 @@ export class DialogController {
   }
 
   private async renderModesAndSubagents(
+    container: HTMLElement,
     sessionId: string,
     ws: WorkspaceController,
     initialTab: "modes" | "subagents",
@@ -937,9 +1065,11 @@ export class DialogController {
     let scope: "global" | "project" = "project";
 
     const load = async (flash = "", isErr = false): Promise<void> => {
-      clearNode(this.bodyEl);
+      clearNode(container);
       const data = await rpc.modesGet(sessionId);
       if (!data.projectAvailable) scope = "global";
+
+      await renderReadOnlyPostureCard(container, sessionId, ws);
 
       const tabBar = el("div", { className: "btn-group btn-group-sm mb-3" }, [
         btn(
@@ -959,10 +1089,10 @@ export class DialogController {
           },
         ),
       ]);
-      this.bodyEl.appendChild(tabBar);
+      container.appendChild(tabBar);
 
       if (flash) {
-        this.bodyEl.appendChild(
+        container.appendChild(
           el("div", {
             className: isErr ? "alert alert-danger py-2 small" : "alert alert-info py-2 small",
             text: flash,
@@ -970,7 +1100,7 @@ export class DialogController {
         );
       }
 
-      this.bodyEl.appendChild(
+      container.appendChild(
         renderScopeBar(scope, data.projectAvailable, (next) => {
           scope = next;
           void load();
@@ -978,7 +1108,7 @@ export class DialogController {
       );
 
       if (tab === "subagents" && data.subagentsHeader) {
-        this.bodyEl.appendChild(
+        container.appendChild(
           el("div", { className: "alert alert-secondary py-2 small", text: data.subagentsHeader }),
         );
       }
@@ -988,7 +1118,13 @@ export class DialogController {
 
       for (const row of rows) {
         const selId = `route-${tab}-${row.slot}`;
-        const curVal = row.provider && row.model ? `${row.provider}:::${row.model}` : "";
+        const scopeProv = scope === "project" ? row.projectProvider : row.globalProvider;
+        const scopeMod = scope === "project" ? row.projectModel : row.globalModel;
+        const curVal = scopeProv && scopeMod ? `${scopeProv}:::${scopeMod}` : "";
+        const inheritLabel =
+          scope === "project" && row.globalProvider && row.globalModel
+            ? `(inherit global: ${row.globalProvider} / ${row.globalModel})`
+            : "(use default)";
         const sel = el(
           "select",
           {
@@ -997,7 +1133,7 @@ export class DialogController {
           },
           [
             el("option", {
-              text: "(use default)",
+              text: inheritLabel,
               attrs: { value: "", ...(curVal === "" ? { selected: "selected" } : {}) },
             }),
             ...choices.map((c) => {
@@ -1014,7 +1150,7 @@ export class DialogController {
             void rpc
               .modesSet({ sessionId, target: tab, slot: row.slot, scope, clear: true })
               .then(() => ws.refreshActiveSessionSnapshot())
-              .then(() => load(`Cleared ${row.slot} override.`))
+              .then(() => load(`Cleared ${row.slot} override in ${scope}.`))
               .catch((e) => load(formatError(e), true));
             return;
           }
@@ -1022,11 +1158,11 @@ export class DialogController {
           void rpc
             .modesSet({ sessionId, target: tab, slot: row.slot, providerId, model, scope })
             .then(() => ws.refreshActiveSessionSnapshot())
-            .then(() => load(`Updated ${row.slot} → ${providerId}/${model}.`))
+            .then(() => load(`Updated ${row.slot} (${scope}) -> ${providerId}/${model}.`))
             .catch((e) => load(formatError(e), true));
         });
 
-        this.bodyEl.appendChild(
+        container.appendChild(
           el("div", { className: "row g-2 align-items-center mb-2" }, [
             el("div", { className: "col-4" }, [
               el("label", {
@@ -1041,7 +1177,7 @@ export class DialogController {
       }
 
       if (tab === "subagents") {
-        this.bodyEl.appendChild(
+        container.appendChild(
           el("div", { className: "mt-3" }, [
             btn("Reset All Subagent Overrides in Scope", "btn btn-sm btn-outline-warning", () => {
               void rpc
@@ -1057,18 +1193,18 @@ export class DialogController {
     await load();
   }
 
-  private async renderMCP(sessionId: string): Promise<void> {
+  private async renderMCP(container: HTMLElement, sessionId: string): Promise<void> {
     let scope: "global" | "project" = "project";
     let editingOriginal = "";
     let editingForm: MCPServerForm | null = null;
 
     const load = async (flash = "", isErr = false): Promise<void> => {
-      clearNode(this.bodyEl);
+      clearNode(container);
       const data = await rpc.mcpList(sessionId);
       if (!data.projectAvailable) scope = "global";
 
       if (flash) {
-        this.bodyEl.appendChild(
+        container.appendChild(
           el("div", {
             className: isErr ? "alert alert-danger py-2 small" : "alert alert-info py-2 small",
             text: flash,
@@ -1076,7 +1212,7 @@ export class DialogController {
         );
       }
 
-      this.bodyEl.appendChild(
+      container.appendChild(
         el("div", { className: "d-flex justify-content-between align-items-center mb-3" }, [
           btn("+ Add MCP Server", "btn btn-sm btn-primary", () => {
             editingOriginal = "";
@@ -1135,10 +1271,18 @@ export class DialogController {
                         void load();
                       }),
                       btn("Remove", "btn btn-sm btn-outline-danger", () => {
-                        void rpc
-                          .mcpRemove(sessionId, srv.name)
-                          .then(() => load(`Removed ${srv.name}.`))
-                          .catch((e) => load(formatError(e), true));
+                        void confirmAction({
+                          title: "Remove MCP server",
+                          body: `Remove MCP server "${srv.name}" from settings?`,
+                          confirmLabel: "Remove",
+                          danger: true,
+                        }).then((ok) => {
+                          if (!ok) return;
+                          return rpc
+                            .mcpRemove(sessionId, srv.name)
+                            .then(() => load(`Removed ${srv.name}.`))
+                            .catch((e) => load(formatError(e), true));
+                        });
                       }),
                     ]
                   : [el("span", { className: "small text-secondary", text: "Extension (read-only)" })]),
@@ -1152,7 +1296,7 @@ export class DialogController {
           el("div", { className: "text-secondary small p-2", text: "No MCP servers configured." }),
         );
       }
-      this.bodyEl.appendChild(list);
+      container.appendChild(list);
 
       if (editingForm) {
         const f = editingForm;
@@ -1164,17 +1308,27 @@ export class DialogController {
           }),
         );
 
-        const mkInput = (id: string, label: string, val: string, placeholder = "", type = "text"): HTMLInputElement => {
+        const mkField = (
+          id: string,
+          label: string,
+          val: string,
+          placeholder = "",
+          type = "text",
+        ): { wrap: HTMLElement; input: HTMLInputElement } => {
           const inp = el("input", {
             id,
             className: "form-control form-control-sm bg-black text-light border-secondary mb-2 font-monospace",
             attrs: { type, value: val, placeholder },
           });
-          formBox.append(el("label", { className: "form-label small mb-1", text: label, attrs: { for: id } }), inp);
-          return inp;
+          const wrap = el("div", undefined, [
+            el("label", { className: "form-label small mb-1", text: label, attrs: { for: id } }),
+            inp,
+          ]);
+          formBox.appendChild(wrap);
+          return { wrap, input: inp };
         };
 
-        const nameInp = mkInput("mcp-name", "Server Name", f.name, "filesystem");
+        const nameField = mkField("mcp-name", "Server Name", f.name, "filesystem");
         const transSel = el(
           "select",
           { id: "mcp-trans", className: "form-select form-select-sm bg-black text-light border-secondary mb-2" },
@@ -1186,45 +1340,85 @@ export class DialogController {
           el("label", { className: "form-label small mb-1", text: "Transport", attrs: { for: "mcp-trans" } }),
           transSel,
         );
-        const cmdInp = mkInput("mcp-cmd", "Command (stdio)", f.command ?? "", "npx");
-        const argsInp = mkInput("mcp-args", "Args (space-separated)", f.args ?? "", "-y @modelcontextprotocol/server-filesystem .");
-        const urlInp = mkInput("mcp-url", "URL (http/sse)", f.url ?? "", "https://example.com/mcp");
-        const envInp = mkInput("mcp-env", "Env (K=V, comma-separated)", f.env ?? "");
-        const hdrInp = mkInput("mcp-hdr", "Headers (K=V, comma-separated)", f.headers ?? "");
-        const bearerInp = mkInput("mcp-bearer", "Bearer Token (write-only credential)", "", "optional secret token", "password");
-        const timeoutInp = mkInput("mcp-timeout", "Timeout (ms or duration)", f.timeout ?? "");
-        const descInp = mkInput("mcp-desc", "Description", f.description ?? "");
+        const cmdField = mkField("mcp-cmd", "Command (stdio)", f.command ?? "", "npx");
+        const argsField = mkField("mcp-args", "Args (space-separated)", f.args ?? "", "-y @modelcontextprotocol/server-filesystem .");
+        const envField = mkField("mcp-env", "Env (K=V, comma-separated)", f.env ?? "");
+        const runsOnSel = el(
+          "select",
+          { id: "mcp-runson", className: "form-select form-select-sm bg-black text-light border-secondary mb-2" },
+          [
+            el("option", { text: "client (local machine, default)", attrs: { value: "client", ...((f.runsOn || "client") !== "host" ? { selected: "selected" } : {}) } }),
+            el("option", { text: "host (remote SSH host)", attrs: { value: "host", ...(f.runsOn === "host" ? { selected: "selected" } : {}) } }),
+          ],
+        );
+        const runsOnWrap = el("div", undefined, [
+          el("label", { className: "form-label small mb-1", text: "Runs On (SSH stdio, global only)", attrs: { for: "mcp-runson" } }),
+          runsOnSel,
+        ]);
+        formBox.appendChild(runsOnWrap);
+
+        const urlField = mkField("mcp-url", "URL (http/sse)", f.url ?? "", "https://example.com/mcp");
+        const hdrField = mkField("mcp-hdr", "Headers (K=V, comma-separated)", f.headers ?? "");
+        const bearerField = mkField("mcp-bearer", "Bearer Token (write-only credential)", "", "optional secret token", "password");
+        const timeoutField = mkField("mcp-timeout", "Timeout (ms)", f.timeout ?? "");
+        const descField = mkField("mcp-desc", "Description", f.description ?? "");
+
+        const syncTransportFields = (): void => {
+          const isStdio = transSel.value === "stdio";
+          cmdField.wrap.style.display = isStdio ? "" : "none";
+          argsField.wrap.style.display = isStdio ? "" : "none";
+          envField.wrap.style.display = isStdio ? "" : "none";
+          runsOnWrap.style.display = isStdio && scope === "global" ? "" : "none";
+          urlField.wrap.style.display = isStdio ? "none" : "";
+          hdrField.wrap.style.display = isStdio ? "none" : "";
+          bearerField.wrap.style.display = isStdio ? "none" : "";
+        };
+        transSel.addEventListener("change", syncTransportFields);
+        syncTransportFields();
 
         const trustCb = el("input", { id: "mcp-trust", className: "form-check-input me-2", attrs: { type: "checkbox" } });
         trustCb.checked = Boolean(f.trust);
-        formBox.appendChild(
-          el("div", { className: "form-check mb-3" }, [
+        const disabledCb = el("input", { id: "mcp-disabled", className: "form-check-input me-2", attrs: { type: "checkbox" } });
+        disabledCb.checked = Boolean(f.disabled);
+        formBox.append(
+          el("div", { className: "form-check mb-1" }, [
             trustCb,
             el("label", { className: "form-check-label small", text: "Trust server (skip tool confirmation)", attrs: { for: "mcp-trust" } }),
+          ]),
+          el("div", { className: "form-check mb-3" }, [
+            disabledCb,
+            el("label", { className: "form-check-label small", text: "Disabled", attrs: { for: "mcp-disabled" } }),
           ]),
         );
 
         formBox.appendChild(
           el("div", { className: "d-flex gap-2" }, [
             btn("Save Server", "btn btn-sm btn-success", () => {
+              const isStdio = transSel.value === "stdio";
               void rpc
                 .mcpSave({
                   sessionId,
                   originalName: editingOriginal,
                   scope,
                   form: {
-                    name: nameInp.value.trim(),
+                    name: nameField.input.value.trim(),
                     transport: transSel.value,
-                    command: cmdInp.value.trim(),
-                    args: argsInp.value.trim(),
-                    url: urlInp.value.trim(),
-                    env: envInp.value.trim(),
-                    headers: hdrInp.value.trim(),
-                    bearer: bearerInp.value,
-                    timeout: timeoutInp.value.trim(),
-                    description: descInp.value.trim(),
+                    ...(isStdio
+                      ? {
+                          command: cmdField.input.value.trim(),
+                          args: argsField.input.value.trim(),
+                          env: envField.input.value.trim(),
+                          ...(scope === "global" ? { runsOn: runsOnSel.value } : {}),
+                        }
+                      : {
+                          url: urlField.input.value.trim(),
+                          headers: hdrField.input.value.trim(),
+                          bearer: bearerField.input.value,
+                        }),
+                    timeout: timeoutField.input.value.trim(),
+                    description: descField.input.value.trim(),
                     trust: trustCb.checked,
-                    disabled: Boolean(f.disabled),
+                    disabled: disabledCb.checked,
                   },
                 })
                 .then(() => {
@@ -1239,20 +1433,24 @@ export class DialogController {
             }),
           ]),
         );
-        this.bodyEl.appendChild(formBox);
+        container.appendChild(formBox);
       }
     };
 
     await load();
   }
 
-  private async renderTools(sessionId: string): Promise<void> {
+  private async renderTools(
+    container: HTMLElement,
+    sessionId: string,
+    onManageMCP: () => void,
+  ): Promise<void> {
     const load = async (flash = "", isErr = false): Promise<void> => {
-      clearNode(this.bodyEl);
+      clearNode(container);
       const data = await rpc.toolsList(sessionId);
 
       if (flash) {
-        this.bodyEl.appendChild(
+        container.appendChild(
           el("div", {
             className: isErr ? "alert alert-danger py-2 small" : "alert alert-info py-2 small",
             text: flash,
@@ -1260,9 +1458,9 @@ export class DialogController {
         );
       }
 
-      this.bodyEl.appendChild(
+      container.appendChild(
         el("div", { className: "d-flex justify-content-between align-items-center mb-3" }, [
-          btn("Manage MCP Servers", "btn btn-sm btn-outline-light", () => this.open("mcp")),
+          btn("Manage MCP Servers", "btn btn-sm btn-outline-light", onManageMCP),
           btn("Refresh Discovery", "btn btn-sm btn-outline-info", () => {
             void rpc
               .toolsReload(sessionId)
@@ -1272,7 +1470,7 @@ export class DialogController {
         ]),
       );
 
-      this.bodyEl.appendChild(el("h3", { className: "h6 text-info mb-2", text: "Built-in & Skill Tools (Read-Only)" }));
+      container.appendChild(el("h3", { className: "h6 text-info mb-2", text: "Built-in & Skill Tools (Read-Only)" }));
       const builtList = el("div", { className: "list-group mb-3" });
       for (const b of data.builtins) {
         builtList.appendChild(
@@ -1282,11 +1480,11 @@ export class DialogController {
           ]),
         );
       }
-      this.bodyEl.appendChild(builtList);
+      container.appendChild(builtList);
 
-      this.bodyEl.appendChild(el("h3", { className: "h6 text-info mb-2", text: "MCP Tools" }));
+      container.appendChild(el("h3", { className: "h6 text-info mb-2", text: "MCP Tools" }));
       if (data.servers.length === 0) {
-        this.bodyEl.appendChild(
+        container.appendChild(
           el("p", { className: "text-secondary small", text: "No MCP servers configured." }),
         );
         return;
@@ -1335,7 +1533,7 @@ export class DialogController {
             ]),
           );
         }
-        this.bodyEl.appendChild(sec);
+        container.appendChild(sec);
       }
     };
 
@@ -1343,6 +1541,7 @@ export class DialogController {
   }
 
   private async renderPrompts(
+    container: HTMLElement,
     sessionId: string,
     ws: WorkspaceController,
   ): Promise<void> {
@@ -1352,12 +1551,12 @@ export class DialogController {
     let isCreating = false;
 
     const load = async (flash = "", isErr = false): Promise<void> => {
-      clearNode(this.bodyEl);
+      clearNode(container);
       const data = await rpc.promptsList(sessionId);
       if (!data.projectAvailable) scope = "global";
 
       if (flash) {
-        this.bodyEl.appendChild(
+        container.appendChild(
           el("div", {
             className: isErr ? "alert alert-danger py-2 small" : "alert alert-info py-2 small",
             text: flash,
@@ -1365,14 +1564,14 @@ export class DialogController {
         );
       }
 
-      this.bodyEl.appendChild(
+      container.appendChild(
         renderScopeBar(scope, data.projectAvailable, (next) => {
           scope = next;
           void load();
         }),
       );
 
-      this.bodyEl.appendChild(
+      container.appendChild(
         el("div", { className: "d-flex justify-content-between align-items-center mb-2" }, [
           el("span", {
             className: "small text-secondary font-monospace",
@@ -1471,17 +1670,25 @@ export class DialogController {
                     .catch((e) => load(formatError(e), true));
                 }),
                 btn("Delete", "btn btn-sm btn-outline-danger", () => {
-                  void rpc
-                    .promptsDelete(sessionId, cname)
-                    .then((r) => load(r.info || `Deleted ${cname}.`))
-                    .catch((e) => load(formatError(e), true));
+                  void confirmAction({
+                    title: "Delete custom prompt",
+                    body: `Delete custom system prompt "${cname}"?`,
+                    confirmLabel: "Delete",
+                    danger: true,
+                  }).then((ok) => {
+                    if (!ok) return;
+                    return rpc
+                      .promptsDelete(sessionId, cname)
+                      .then((r) => load(r.info || `Deleted ${cname}.`))
+                      .catch((e) => load(formatError(e), true));
+                  });
                 }),
               ]),
             ],
           ),
         );
       }
-      this.bodyEl.appendChild(list);
+      container.appendChild(list);
 
       if (isCreating || editingName) {
         const nameInp = el("input", {
@@ -1496,7 +1703,7 @@ export class DialogController {
         });
         bodyArea.value = editingBody;
 
-        this.bodyEl.appendChild(
+        container.appendChild(
           el("section", { className: "border border-secondary rounded p-3 bg-dark" }, [
             el("label", { className: "form-label small", text: "Prompt Name", attrs: { for: "cp-name" } }),
             nameInp,
@@ -1524,13 +1731,11 @@ export class DialogController {
                   })
                   .catch((e) => load(formatError(e), true));
               }),
-              // Loads a local file into the editor for review rather than
-              // saving straight away; Save still runs the daemon's checks.
-              btn("Import File…", "btn btn-sm btn-outline-info", () => {
+              btn("Import File...", "btn btn-sm btn-outline-info", () => {
                 void rpc
                   .pickPromptFile()
                   .then((picked) => {
-                    if (!picked.body) return; // chooser cancelled
+                    if (!picked.body) return;
                     if (nameInp.value.trim() === "") nameInp.value = picked.name;
                     bodyArea.value = picked.body;
                     bodyArea.focus();
@@ -1546,6 +1751,8 @@ export class DialogController {
           ]),
         );
       }
+
+      await renderMemoryAndConstraintsSection(container, sessionId, ws);
     };
 
     await load();

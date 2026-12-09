@@ -315,6 +315,64 @@ func (c *Client) PromptsDelete(ctx context.Context, sessionID, name string) (*pr
 	return &out, nil
 }
 
+// MemoryGet returns MEMORY.md entries, per-file rune usage, standing session
+// constraints, and the session read-only posture.
+func (c *Client) MemoryGet(ctx context.Context, sessionID string) (*protocol.MemoryGetResult, error) {
+	var out protocol.MemoryGetResult
+	if err := c.conn.Call(ctx, protocol.MethodMemoryGet, protocol.SessionIDParams{SessionID: sessionID}, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// MemoryMutate performs a MEMORY.md, standing constraint, or read-only action.
+func (c *Client) MemoryMutate(ctx context.Context, p protocol.MemoryMutateParams) (*protocol.OKResult, error) {
+	var out protocol.OKResult
+	if err := c.conn.Call(ctx, protocol.MethodMemoryMutate, p, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// HooksList returns global hooks enablement and all loaded lifecycle hooks.
+func (c *Client) HooksList(ctx context.Context, sessionID string) (*protocol.HooksListResult, error) {
+	var out protocol.HooksListResult
+	if err := c.conn.Call(ctx, protocol.MethodHooksList, protocol.SessionIDParams{SessionID: sessionID}, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// HooksMutate performs a lifecycle hooks toggle, trust, reload, or test action.
+func (c *Client) HooksMutate(ctx context.Context, p protocol.HooksMutateParams) (*protocol.OKResult, error) {
+	var out protocol.OKResult
+	if err := c.conn.Call(ctx, protocol.MethodHooksMutate, p, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// CatalogGet returns discovered skills and local agents for sessionID.
+func (c *Client) CatalogGet(ctx context.Context, sessionID string) (*protocol.CatalogGetResult, error) {
+	var out protocol.CatalogGetResult
+	if err := c.conn.Call(ctx, protocol.MethodCatalogGet, protocol.SessionIDParams{SessionID: sessionID}, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// CatalogReload reloads discovered skills, local agents, or both.
+func (c *Client) CatalogReload(ctx context.Context, sessionID, target string) (*protocol.OKResult, error) {
+	var out protocol.OKResult
+	if err := c.conn.Call(ctx, protocol.MethodCatalogReload, protocol.CatalogReloadParams{
+		SessionID: sessionID,
+		Target:    target,
+	}, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
 // BgProcList returns background shell processes tracked by sessionID.
 func (c *Client) BgProcList(ctx context.Context, sessionID string) (*protocol.BgProcListResult, error) {
 	var out protocol.BgProcListResult

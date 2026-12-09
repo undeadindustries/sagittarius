@@ -107,11 +107,24 @@ func SettingsSchema(docs *Documents) []SettingDescriptor {
 			Kind:         KindInt,
 		},
 		{
+			Key:          "sagittarius.modelSwitchConfirmTokens",
+			Label:        "Model switch confirm threshold (tokens)",
+			Description:  "Live-context token threshold above which interactive model switches ask for confirmation (0 = disable)",
+			DefaultValue: strconv.Itoa(DefaultModelSwitchConfirmTokens),
+			Kind:         KindInt,
+		},
+		{
 			Key:          "sagittarius.contextLimitPreferDiscovered",
 			Label:        "Prefer discovered context limits",
 			Description:  "Ignore manual pins and use API-reported limits (context_length)",
 			DefaultValue: fmtSchemaBool(ResolveContextLimitPreferDiscovered(nil)),
 			Kind:         KindBool,
+		},
+		{
+			Key:         "sagittarius.compression.model",
+			Label:       "Context compression model",
+			Description: "Optional model override used for context summarization/compression (empty follows the active model)",
+			Kind:        KindString,
 		},
 		{
 			Key:          "sagittarius.defaultMode",
@@ -120,6 +133,13 @@ func SettingsSchema(docs *Documents) []SettingDescriptor {
 			DefaultValue: DefaultInteractionMode,
 			Kind:         KindEnum,
 			Choices:      []string{"agent", "plan", "ask", "debug"},
+		},
+		{
+			Key:          "sagittarius.update.autoCheck",
+			Label:        "Auto-check for updates",
+			Description:  "Check for new Sagittarius releases in the background at startup",
+			DefaultValue: fmtSchemaBool(UpdateAutoCheckEnabled(nil, nil)),
+			Kind:         KindBool,
 		},
 		{
 			Key:          ActiveProviderReasoningHistoryKey(docs),
@@ -251,6 +271,13 @@ func SettingsSchema(docs *Documents) []SettingDescriptor {
 			DefaultValue: fmtSchemaBool(ProjectBoundaryEnforced(nil, nil)),
 			Kind:         KindBool,
 		},
+		{
+			Key:          "sagittarius.readOnly",
+			Label:        "Read-only posture",
+			Description:  "Force sessions into read-only inspection mode (blocks file writes and mutating shell commands)",
+			DefaultValue: "false",
+			Kind:         KindBool,
+		},
 
 		{Label: "Snapshots", Kind: KindHeader},
 		{
@@ -345,6 +372,79 @@ func SettingsSchema(docs *Documents) []SettingDescriptor {
 			Label:        "Evaluator timeout (sec)",
 			Description:  "Cap on the judge's tool loop (default 120)",
 			DefaultValue: strconv.Itoa(DefaultGoalEvaluatorTimeoutSeconds),
+			Kind:         KindInt,
+		},
+		{
+			Key:          "sagittarius.goal.defaultBudget",
+			Label:        "Default token budget",
+			Description:  "Default token budget for /goal runs when not specified on the command line (0 = unlimited)",
+			DefaultValue: "0",
+			Kind:         KindInt,
+		},
+
+		{Label: "Grill", Kind: KindHeader},
+		{
+			Key:          "sagittarius.grill.specDir",
+			Label:        "Spec output directory",
+			Description:  "Directory where /grill writes finalized specification markdown files",
+			DefaultValue: "docs/specs",
+			Kind:         KindString,
+		},
+		{
+			Key:          "sagittarius.grill.maxQuestions",
+			Label:        "Max questions (soft cap)",
+			Description:  "Advisory question count before /grill nudges toward wrapping up (0 = no cap)",
+			DefaultValue: "0",
+			Kind:         KindInt,
+		},
+		{
+			Key:          "sagittarius.grill.recommend",
+			Label:        "Require recommended option",
+			Description:  "Require ask_user calls during /grill to highlight a recommended default option",
+			DefaultValue: "true",
+			Kind:         KindBool,
+		},
+
+		{Label: "Web", Kind: KindHeader},
+		{
+			Key:          "sagittarius.web.searchEnabled",
+			Label:        "Web search (google_web_search)",
+			Description:  "Enable the built-in google_web_search tool",
+			DefaultValue: fmtSchemaBool(WebSearchEnabled(nil, nil)),
+			Kind:         KindBool,
+		},
+		{
+			Key:          "sagittarius.web.fetchEnabled",
+			Label:        "Web fetch (web_fetch)",
+			Description:  "Enable the built-in web_fetch tool",
+			DefaultValue: fmtSchemaBool(WebFetchEnabled(nil, nil)),
+			Kind:         KindBool,
+		},
+		{
+			Key:          "sagittarius.web.directWebFetch",
+			Label:        "Direct web fetch (raw text)",
+			Description:  "Return raw converted page text from web_fetch without LLM summarization",
+			DefaultValue: fmtSchemaBool(WebDirectFetch(nil, nil)),
+			Kind:         KindBool,
+		},
+		{
+			Key:         "sagittarius.web.utilityModel",
+			Label:       "Web utility model",
+			Description: "Optional Gemini model override for web_fetch summarization and grounded search",
+			Kind:        KindString,
+		},
+		{
+			Key:          "sagittarius.web.retryFetchErrors",
+			Label:        "Retry web fetch errors",
+			Description:  "Retry transient HTTP errors when fetching URLs",
+			DefaultValue: "false",
+			Kind:         KindBool,
+		},
+		{
+			Key:          "sagittarius.web.maxFetchBytes",
+			Label:        "Max web fetch bytes",
+			Description:  "Per-request download cap in bytes for Go HTTP web_fetch",
+			DefaultValue: strconv.Itoa(DefaultMaxFetchBytes),
 			Kind:         KindInt,
 		},
 

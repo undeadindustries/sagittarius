@@ -1,8 +1,39 @@
 import { confirmAction } from "./confirm.ts";
 import { btn, clearNode, el, formatError } from "./dom.ts";
 import { rpc } from "./rpc.ts";
-import type { ProviderItem, ProvidersListResult } from "./types.ts";
+import type { ProviderItem, ProvidersListResult, SystemPromptPresetItem } from "./types.ts";
+import { openVertexHowToModal } from "./vertex_howto.ts";
 import type { WorkspaceController } from "./workspace.ts";
+
+const GLOBAL_ONLY_PROVIDER_KEYS = new Set([
+  "baseUrl",
+  "wireFormat",
+  "workspaceId",
+  "project",
+  "location",
+  "credentialsFile",
+]);
+
+/**
+ * Pure helper computing the initial checked set for model curation:
+ * - If the provider already has a curated activeModels list, check those.
+ * - Otherwise check only currentModel (if present), matching TUI initChecked
+ *   so large aggregators (e.g. OpenRouter with 300+ models) are never mass-checked.
+ */
+export function seedCuratedModels(
+  discovered: readonly string[],
+  activeModels?: readonly string[],
+  currentModel?: string,
+): Set<string> {
+  if (activeModels && activeModels.length > 0) {
+    return new Set(activeModels);
+  }
+  const cur = (currentModel ?? "").trim();
+  if (cur && discovered.includes(cur)) {
+    return new Set([cur]);
+  }
+  return new Set<string>();
+}
 
 export function renderScopeBar(
   scope: "global" | "project",
@@ -12,7 +43,7 @@ export function renderScopeBar(
   if (!projectAvailable) {
     return el("div", {
       className: "small text-secondary mb-3",
-      text: "Scope: Global (~/.sagittarius/settings.json — project scope unavailable here)",
+      text: "Scope: Global (~/.sagittarius/settings.json; project scope unavailable here)",
     });
   }
   return el(
@@ -129,7 +160,12 @@ export async function renderOnboardingBody(
     } else if (val === "vertex") {
       selectedKind = "vertex";
       dynamicFields.append(
-        el("label", { className: "form-label small", text: "Google Cloud Project ID", attrs: { for: "onb-gcp-project" } }),
+        el("div", { className: "d-flex align-items-center justify-content-between mb-1" }, [
+          el("label", { className: "form-label small mb-0", text: "Google Cloud Project ID", attrs: { for: "onb-gcp-project" } }),
+          btn("How To", "btn btn-sm btn-outline-info py-0 px-2", () => {
+            openVertexHowToModal(projectInput.value);
+          }),
+        ]),
         projectInput,
         el("label", { className: "form-label small mt-2", text: "Service Account Key JSON (optional with ADC)", attrs: { for: "onb-sa-json" } }),
         saArea,
@@ -247,6 +283,15 @@ export async function renderProvidersBody(
 ): Promise<void> {
   let scope: "global" | "project" = "global";
   let selectedProviderId = "";
+  let autoDiscoverId = "";
+  let promptPresets: SystemPromptPresetItem[] = [];
+
+  try {
+    const pl = await rpc.promptsList(sessionId);
+    promptPresets = pl.presets ?? [];
+  } catch {
+    // Non-fatal; System Prompt Preset select falls back to basic built-ins.
+  }
 
   const reload = async (flash = "", isErr = false): Promise<void> => {
     clearNode(body);
@@ -278,6 +323,13 @@ export async function renderProvidersBody(
       }),
     );
 
+    body.appendChild(
+      el("div", {
+        className: "small text-secondary mb-2",
+        text: "Switch your active provider/model anytime from the model selector in the chat bar.",
+      }),
+    );
+
     const listGroup = el("div", { className: "list-group mb-3" });
     for (const p of data.providers) {
       const row = el(
@@ -299,17 +351,6 @@ export async function renderProvidersBody(
               : []),
           ]),
           el("div", { className: "d-flex gap-1" }, [
-            ...(!p.isActive
-              ? [
-                  btn("Use", "btn btn-sm btn-outline-success", () => {
-                    void rpc
-                      .providersSwitch({ sessionId, providerId: p.id, scope })
-                      .then(() => workspace.refreshActiveSessionSnapshot())
-                      .then(() => reload(`Switched active provider to ${p.displayName}.`))
-                      .catch((e) => reload(formatError(e), true));
-                  }),
-                ]
-              : []),
             btn(
               selectedProviderId === p.id ? "Editing" : "Configure",
               selectedProviderId === p.id ? "btn btn-sm btn-primary" : "btn btn-sm btn-outline-light",
@@ -321,13 +362,21 @@ export async function renderProvidersBody(
             ...(p.isCustom
               ? [
                   btn("Delete", "btn btn-sm btn-outline-danger", () => {
-                    void rpc
-                      .providersRemoveCustom(sessionId, p.id)
-                      .then(() => {
-                        if (selectedProviderId === p.id) selectedProviderId = "";
-                        return reload(`Removed ${p.id}.`);
-                      })
-                      .catch((e) => reload(formatError(e), true));
+                    void confirmAction({
+                      title: "Delete custom provider",
+                      body: `Remove custom provider "${p.displayName}" (${p.id}) along with its stored API key and settings?`,
+                      confirmLabel: "Delete",
+                      danger: true,
+                    }).then((ok) => {
+                      if (!ok) return;
+                      return rpc
+                        .providersRemoveCustom(sessionId, p.id)
+                        .then(() => {
+                          if (selectedProviderId === p.id) selectedProviderId = "";
+                          return reload(`Removed ${p.id}.`);
+                        })
+                        .catch((e) => reload(formatError(e), true));
+                    });
                   }),
                 ]
               : []),
@@ -340,10 +389,27 @@ export async function renderProvidersBody(
 
     const target = data.providers.find((p) => p.id === selectedProviderId);
     if (target) {
-      body.appendChild(buildProviderDetailSection(sessionId, target, scope, reload));
+      const shouldDiscover = autoDiscoverId === target.id;
+      if (shouldDiscover) autoDiscoverId = "";
+      body.appendChild(
+        buildProviderDetailSection(
+          sessionId,
+          target,
+          scope,
+          promptPresets,
+          shouldDiscover,
+          reload,
+        ),
+      );
     }
 
-    body.appendChild(buildAddProviderSection(sessionId, data, reload));
+    body.appendChild(
+      buildAddProviderSection(sessionId, data, workspace, (newId, msg) => {
+        selectedProviderId = newId;
+        autoDiscoverId = newId;
+        return reload(msg);
+      }, (errMsg) => reload(errMsg, true)),
+    );
   };
 
   await reload();
@@ -353,6 +419,8 @@ function buildProviderDetailSection(
   sessionId: string,
   p: ProviderItem,
   scope: "global" | "project",
+  promptPresets: SystemPromptPresetItem[],
+  autoDiscover: boolean,
   reload: (flash?: string, isErr?: boolean) => Promise<void>,
 ): HTMLElement {
   const sec = el("section", {
@@ -370,8 +438,14 @@ function buildProviderDetailSection(
       className: "form-control form-control-sm bg-black text-light border-secondary font-monospace mb-2",
       attrs: { rows: "3", placeholder: "Paste Vertex service-account JSON (stored in keychain/encrypted file)" },
     });
+    const projectHint = p.effectiveSettings?.["project"] ?? p.globalSettings?.["project"] ?? "";
     sec.append(
-      el("label", { className: "form-label small", text: "Service Account Key JSON (Global credential)", attrs: { for: saId } }),
+      el("div", { className: "d-flex align-items-center justify-content-between mb-1" }, [
+        el("label", { className: "form-label small mb-0", text: "Service Account Key JSON (Global credential)", attrs: { for: saId } }),
+        btn("How To", "btn btn-sm btn-outline-info py-0 px-2", () => {
+          openVertexHowToModal(projectHint);
+        }),
+      ]),
       saInput,
       el("div", { className: "d-flex flex-wrap gap-2 mb-3" }, [
         btn("Save SA Key", "btn btn-sm btn-outline-info", () => {
@@ -406,8 +480,6 @@ function buildProviderDetailSection(
       el("div", { className: "d-flex gap-2 mb-3" }, [
         keyInput,
         btn("Save Key", "btn btn-sm btn-outline-info", () => {
-          // The daemon rejects blank keys; check here too so an empty click
-          // gives an immediate hint instead of a round-trip error.
           const value = keyInput.value.trim();
           if (value === "") {
             void reload("Enter an API key first. Use Clear Key to remove the stored one.", true);
@@ -436,31 +508,207 @@ function buildProviderDetailSection(
     );
   }
 
+  // Custom provider definition fields (always global).
+  if (p.isCustom) {
+    const def = p.customDef;
+    const nameInp = el("input", {
+      className: "form-control form-control-sm bg-black text-light border-secondary",
+      attrs: { type: "text", value: def?.displayName ?? p.displayName },
+    });
+    const urlInp = el("input", {
+      className: "form-control form-control-sm bg-black text-light border-secondary font-monospace",
+      attrs: { type: "url", value: def?.baseUrl ?? p.effectiveSettings?.["baseUrl"] ?? "" },
+    });
+    const wfSel = el(
+      "select",
+      { className: "form-select form-select-sm bg-black text-light border-secondary" },
+      ["openai-chat", "openai-responses", "anthropic"].map((wf) => {
+        const opt = el("option", { text: wf, attrs: { value: wf } });
+        if ((def?.wireFormat ?? p.wireFormat) === wf) opt.selected = true;
+        return opt;
+      }),
+    );
+    const envInp = el("input", {
+      className: "form-control form-control-sm bg-black text-light border-secondary font-monospace",
+      attrs: { type: "text", value: def?.apiKeyEnvVar ?? "", placeholder: "e.g. ANTHROPIC_API_KEY" },
+    });
+    const wsInp = el("input", {
+      className: "form-control form-control-sm bg-black text-light border-secondary font-monospace",
+      attrs: { type: "text", value: def?.workspaceId ?? "", placeholder: "wrkspc_... (optional)" },
+    });
+    const wsRow = el("div", { className: "col-md-6" }, [
+      el("label", { className: "form-label small mb-1", text: "Anthropic Workspace ID" }),
+      wsInp,
+    ]);
+    const syncWsVisibility = (): void => {
+      wsRow.style.display = wfSel.value === "anthropic" ? "" : "none";
+    };
+    wfSel.addEventListener("change", syncWsVisibility);
+    syncWsVisibility();
+
+    sec.appendChild(
+      el("div", { className: "border border-secondary rounded p-2 mb-3" }, [
+        el("div", { className: "d-flex align-items-center justify-content-between mb-2" }, [
+          el("span", { className: "small fw-semibold", text: "Custom Provider Definition" }),
+          el("span", { className: "badge text-bg-secondary", text: "Global only" }),
+        ]),
+        el("div", { className: "row g-2 mb-2" }, [
+          el("div", { className: "col-md-4" }, [
+            el("label", { className: "form-label small mb-1", text: "Display Name" }),
+            nameInp,
+          ]),
+          el("div", { className: "col-md-5" }, [
+            el("label", { className: "form-label small mb-1", text: "Base URL" }),
+            urlInp,
+          ]),
+          el("div", { className: "col-md-3" }, [
+            el("label", { className: "form-label small mb-1", text: "Wire Format" }),
+            wfSel,
+          ]),
+          el("div", { className: "col-md-6" }, [
+            el("label", { className: "form-label small mb-1", text: "API Key Env Var" }),
+            envInp,
+          ]),
+          wsRow,
+        ]),
+        btn("Save Definition", "btn btn-sm btn-outline-primary", () => {
+          void rpc
+            .providersSaveCustom({
+              sessionId,
+              providerId: p.id,
+              displayName: nameInp.value.trim(),
+              baseUrl: urlInp.value.trim(),
+              wireFormat: wfSel.value,
+              apiKeyEnvVar: envInp.value.trim(),
+              ...(wfSel.value === "anthropic" ? { workspaceId: wsInp.value.trim() } : {}),
+              isNew: false,
+            })
+            .then(() => reload(`Updated custom definition for ${p.id}.`))
+            .catch((e) => reload(formatError(e), true));
+        }),
+      ]),
+    );
+  }
+
   // Instance settings rows.
   const scopedVals = scope === "project" ? p.projectSettings ?? {} : p.globalSettings ?? {};
   const effVals = p.effectiveSettings ?? {};
   const keys = p.validSettingKeys ?? [];
-  for (const k of keys) {
-    const inputId = `ps-${p.id}-${k}`;
-    const inp = el("input", {
-      id: inputId,
-      className: "form-control form-control-sm bg-black text-light border-secondary font-monospace",
-      attrs: {
-        type: "text",
-        value: scopedVals[k] ?? "",
-        placeholder: effVals[k] ? `effective: ${effVals[k]}` : "(default)",
-      },
-    });
+
+  // Collapse personality + promptMode into one System Prompt Preset picker (matches TUI).
+  if (keys.includes("personality")) {
+    const presetSelId = `ps-${p.id}-systemPromptPreset`;
+    const curPreset = p.systemPromptPresetId ?? "";
+    const presetSel = el(
+      "select",
+      { id: presetSelId, className: "form-select form-select-sm bg-black text-light border-secondary" },
+      [
+        el("option", { text: "(inherit / default)", attrs: { value: "" } }),
+        ...promptPresets.map((pr) => {
+          const opt = el("option", { text: `${pr.label} (${pr.id})`, attrs: { value: pr.id } });
+          if (curPreset === pr.id) opt.selected = true;
+          return opt;
+        }),
+      ],
+    );
     sec.appendChild(
       el("div", { className: "row g-2 align-items-center mb-2" }, [
         el("div", { className: "col-4" }, [
-          el("label", { className: "col-form-label col-form-label-sm font-monospace", text: k, attrs: { for: inputId } }),
+          el("label", { className: "col-form-label col-form-label-sm", text: "System prompt preset", attrs: { for: presetSelId } }),
         ]),
-        el("div", { className: "col-5" }, [inp]),
+        el("div", { className: "col-5" }, [presetSel]),
+        el("div", { className: "col-3 d-flex gap-1" }, [
+          btn("Apply", "btn btn-sm btn-outline-light", () => {
+            if (!presetSel.value) {
+              void rpc
+                .providersSetting({ sessionId, providerId: p.id, scope, key: "personality", clear: true })
+                .then(() => rpc.providersSetting({ sessionId, providerId: p.id, scope, key: "promptMode", clear: true }))
+                .then(() => reload("Cleared provider system prompt preset."))
+                .catch((e) => reload(formatError(e), true));
+              return;
+            }
+            void rpc
+              .providersSetting({ sessionId, providerId: p.id, scope, systemPromptPreset: presetSel.value })
+              .then(() => reload(`System prompt preset set to ${presetSel.value}.`))
+              .catch((e) => reload(formatError(e), true));
+          }),
+        ]),
+      ]),
+    );
+  }
+
+  for (const k of keys) {
+    if (k === "personality" || k === "promptMode") continue;
+    if (p.isCustom && (k === "baseUrl" || k === "workspaceId")) continue;
+
+    const inputId = `ps-${p.id}-${k}`;
+    const isGlobalOnly = GLOBAL_ONLY_PROVIDER_KEYS.has(k);
+    const labelWrap = el("div", { className: "col-4 d-flex flex-wrap align-items-center gap-1" }, [
+      el("label", { className: "col-form-label col-form-label-sm font-monospace", text: k, attrs: { for: inputId } }),
+      ...(scope === "project" && isGlobalOnly
+        ? [el("span", { className: "badge text-bg-secondary", text: "Global only" })]
+        : []),
+    ]);
+
+    let control: HTMLInputElement | HTMLSelectElement;
+    if (k === "enableTools" || k === "showThinking") {
+      const sel = el(
+        "select",
+        { id: inputId, className: "form-select form-select-sm bg-black text-light border-secondary" },
+        [
+          el("option", {
+            text: effVals[k] ? `(default: ${effVals[k]})` : "(default)",
+            attrs: { value: "" },
+          }),
+          el("option", { text: "true", attrs: { value: "true" } }),
+          el("option", { text: "false", attrs: { value: "false" } }),
+        ],
+      );
+      sel.value = scopedVals[k] ?? "";
+      control = sel;
+    } else if (k === "toolCallParsing") {
+      const sel = el(
+        "select",
+        { id: inputId, className: "form-select form-select-sm bg-black text-light border-secondary" },
+        [
+          el("option", {
+            text: effVals[k] ? `(default: ${effVals[k]})` : "(default)",
+            attrs: { value: "" },
+          }),
+          el("option", { text: "strict", attrs: { value: "strict" } }),
+          el("option", { text: "lenient", attrs: { value: "lenient" } }),
+          el("option", { text: "loose", attrs: { value: "loose" } }),
+        ],
+      );
+      sel.value = scopedVals[k] ?? "";
+      control = sel;
+    } else {
+      control = el("input", {
+        id: inputId,
+        className: "form-control form-control-sm bg-black text-light border-secondary font-monospace",
+        attrs: {
+          type: "text",
+          value: scopedVals[k] ?? "",
+          placeholder: effVals[k] ? `effective: ${effVals[k]}` : "(default)",
+        },
+      });
+    }
+
+    sec.appendChild(
+      el("div", { className: "row g-2 align-items-center mb-2" }, [
+        labelWrap,
+        el("div", { className: "col-5" }, [control]),
         el("div", { className: "col-3 d-flex gap-1" }, [
           btn("Set", "btn btn-sm btn-outline-light", () => {
+            if (control instanceof HTMLSelectElement && control.value === "") {
+              void rpc
+                .providersSetting({ sessionId, providerId: p.id, scope, key: k, clear: true })
+                .then(() => reload(`Cleared ${k}.`))
+                .catch((e) => reload(formatError(e), true));
+              return;
+            }
             void rpc
-              .providersSetting({ sessionId, providerId: p.id, scope, key: k, value: inp.value })
+              .providersSetting({ sessionId, providerId: p.id, scope, key: k, value: control.value })
               .then(() => reload(`Updated ${k}.`))
               .catch((e) => reload(formatError(e), true));
           }),
@@ -498,69 +746,168 @@ function buildProviderDetailSection(
 
   // Model discovery & curation box.
   const curateWrap = el("div", { className: "mt-3 pt-2 border-top border-secondary" });
-  const discBtn = btn("Discover & Curate Models", "btn btn-sm btn-outline-info", () => {
+
+  const renderCurator = (
+    initialModels: string[],
+    activeModels: string[] | undefined,
+    currentModel: string | undefined,
+    discoverWarning = "",
+  ): void => {
+    clearNode(curateWrap);
+    const allModels = Array.from(
+      new Set([...(activeModels ?? []), ...initialModels]),
+    );
+    const checkedSet = seedCuratedModels(allModels, activeModels, currentModel);
+    let filterText = "";
+
+    const filterInp = el("input", {
+      className: "form-control form-control-sm bg-black text-light border-secondary",
+      attrs: { type: "search", placeholder: "Filter models..." },
+    });
+    const manualInp = el("input", {
+      className: "form-control form-control-sm bg-black text-light border-secondary font-monospace",
+      attrs: { type: "text", placeholder: "Add manual model ID (e.g. my-local-model)" },
+    });
+    const listEl = el("div", {
+      className: "border border-secondary rounded p-2 my-2 overflow-auto",
+      attrs: { style: "max-height: 14rem;" },
+    });
+
+    const renderList = (): void => {
+      clearNode(listEl);
+      const q = filterText.trim().toLowerCase();
+      const visible = q
+        ? allModels.filter((m) => m.toLowerCase().includes(q))
+        : allModels;
+      if (visible.length === 0) {
+        listEl.appendChild(
+          el("div", {
+            className: "small text-secondary",
+            text: allModels.length === 0
+              ? "No models discovered. Add a model ID below."
+              : "No models match the filter.",
+          }),
+        );
+        return;
+      }
+      for (const m of visible) {
+        const cid = `cur-${p.id}-${m}`;
+        const cb = el("input", {
+          id: cid,
+          className: "form-check-input me-2",
+          attrs: { type: "checkbox" },
+        });
+        cb.checked = checkedSet.has(m);
+        cb.addEventListener("change", () => {
+          if (cb.checked) checkedSet.add(m);
+          else checkedSet.delete(m);
+        });
+        listEl.appendChild(
+          el("div", { className: "form-check" }, [
+            cb,
+            el("label", { className: "form-check-label small font-monospace", text: m, attrs: { for: cid } }),
+          ]),
+        );
+      }
+    };
+
+    filterInp.addEventListener("input", () => {
+      filterText = filterInp.value;
+      renderList();
+    });
+
+    const addManual = (): void => {
+      const id = manualInp.value.trim();
+      if (!id) return;
+      if (!allModels.includes(id)) {
+        allModels.unshift(id);
+      }
+      checkedSet.add(id);
+      manualInp.value = "";
+      renderList();
+    };
+    manualInp.addEventListener("keydown", (ev) => {
+      if (ev.key === "Enter") {
+        ev.preventDefault();
+        addManual();
+      }
+    });
+
+    renderList();
+
+    if (discoverWarning) {
+      curateWrap.appendChild(
+        el("div", {
+          className: "alert alert-warning py-1 small mb-2",
+          text: `${discoverWarning} You can still add model IDs manually below.`,
+        }),
+      );
+    }
+
+    curateWrap.append(
+      el("div", { className: "d-flex flex-wrap gap-2 mb-2" }, [
+        btn("Select All", "btn btn-sm btn-outline-secondary", () => {
+          const q = filterText.trim().toLowerCase();
+          for (const m of allModels) {
+            if (!q || m.toLowerCase().includes(q)) checkedSet.add(m);
+          }
+          renderList();
+        }),
+        btn("Select None", "btn btn-sm btn-outline-secondary", () => {
+          const q = filterText.trim().toLowerCase();
+          for (const m of allModels) {
+            if (!q || m.toLowerCase().includes(q)) checkedSet.delete(m);
+          }
+          renderList();
+        }),
+        btn("Save Active Models", "btn btn-sm btn-success", () => {
+          const chosen = Array.from(checkedSet);
+          void rpc
+            .providersCurate({ sessionId, providerId: p.id, scope, models: chosen })
+            .then(() => reload(`Saved ${chosen.length} active model(s) for ${p.displayName}.`))
+            .catch((e) => reload(formatError(e), true));
+        }),
+      ]),
+      el("div", { className: "mb-2" }, [filterInp]),
+      listEl,
+      el("div", { className: "d-flex gap-2" }, [
+        manualInp,
+        btn("+ Add Model ID", "btn btn-sm btn-outline-info text-nowrap", addManual),
+      ]),
+    );
+  };
+
+  const runDiscover = (): void => {
     discBtn.disabled = true;
     void rpc
       .providersDiscover(sessionId, p.id)
       .then((disc) => {
-        clearNode(curateWrap);
-        const curSet = new Set(
-          disc.activeModels && disc.activeModels.length > 0 ? disc.activeModels : disc.models,
-        );
-        const checks = new Map<string, HTMLInputElement>();
-        const listEl = el("div", {
-          className: "border border-secondary rounded p-2 my-2",
-        });
-        for (const m of disc.models) {
-          const cid = `cur-${p.id}-${m}`;
-          const cb = el("input", {
-            id: cid,
-            className: "form-check-input me-2",
-            attrs: { type: "checkbox" },
-          });
-          cb.checked = curSet.has(m);
-          checks.set(m, cb);
-          listEl.appendChild(
-            el("div", { className: "form-check" }, [
-              cb,
-              el("label", { className: "form-check-label small font-monospace", text: m, attrs: { for: cid } }),
-            ]),
-          );
-        }
-        curateWrap.append(
-          el("div", { className: "d-flex gap-2" }, [
-            btn("Select All", "btn btn-sm btn-outline-secondary", () => {
-              checks.forEach((c) => {
-                c.checked = true;
-              });
-            }),
-            btn("Save Active Models", "btn btn-sm btn-success", () => {
-              const chosen = Array.from(checks.entries())
-                .filter(([, c]) => c.checked)
-                .map(([m]) => m);
-              void rpc
-                .providersCurate({ sessionId, providerId: p.id, scope, models: chosen })
-                .then(() => reload(`Saved ${chosen.length} active model(s) for ${p.displayName}.`))
-                .catch((e) => reload(formatError(e), true));
-            }),
-          ]),
-          listEl,
-        );
+        renderCurator(disc.models ?? [], disc.activeModels, disc.currentModel);
       })
-      .catch((e) => reload(formatError(e), true))
+      .catch((e) => {
+        renderCurator([], p.activeModels, p.currentModel, `Discovery failed: ${formatError(e)}`);
+      })
       .finally(() => {
         discBtn.disabled = false;
       });
-  });
+  };
+
+  const discBtn = btn("Discover & Curate Models", "btn btn-sm btn-outline-info", runDiscover);
   curateWrap.appendChild(discBtn);
   sec.appendChild(curateWrap);
+
+  if (autoDiscover) {
+    runDiscover();
+  }
   return sec;
 }
 
 function buildAddProviderSection(
   sessionId: string,
   data: ProvidersListResult,
-  reload: (flash?: string, isErr?: boolean) => Promise<void>,
+  workspace: WorkspaceController,
+  onAdded: (providerId: string, flash: string) => Promise<void>,
+  onError: (msg: string) => Promise<void>,
 ): HTMLElement {
   const details = el("details", { className: "border border-secondary rounded p-3 bg-dark" });
   details.appendChild(el("summary", { className: "fw-semibold", text: "Add Custom or Preset Provider (Global)" }));
@@ -576,10 +923,11 @@ function buildAddProviderSection(
       ),
     ],
   );
+  const presetNoteBox = el("div", { className: "text-info small mb-2" });
   const idInp = el("input", {
     id: "add-prov-id",
     className: "form-control form-control-sm bg-black text-light border-secondary mb-2 font-monospace",
-    attrs: { type: "text", placeholder: "Provider ID (optional — auto-generated from URL)" },
+    attrs: { type: "text", placeholder: "Provider ID (optional; auto-generated from URL)" },
   });
   const nameInp = el("input", {
     id: "add-prov-name",
@@ -615,14 +963,30 @@ function buildAddProviderSection(
     className: "form-control form-control-sm bg-black text-light border-secondary mb-2 font-monospace",
     attrs: { type: "number", min: "0", step: "1024", placeholder: "Default context limit in tokens (optional)" },
   });
+  const wsInp = el("input", {
+    id: "add-prov-ws",
+    className: "form-control form-control-sm bg-black text-light border-secondary mb-2 font-monospace",
+    attrs: { type: "text", placeholder: "wrkspc_... (optional Anthropic workspace ID)" },
+  });
+  const wsWrap = el("div", undefined, [
+    el("label", { className: "form-label small", text: "Anthropic Workspace ID", attrs: { for: "add-prov-ws" } }),
+    wsInp,
+  ]);
   const keyInp = el("input", {
     id: "add-prov-key",
     className: "form-control form-control-sm bg-black text-light border-secondary mb-2",
     attrs: { type: "password", placeholder: "API Key (optional)" },
   });
 
+  const syncWs = (): void => {
+    wsWrap.style.display = wfSelect.value === "anthropic" ? "" : "none";
+  };
+  wfSelect.addEventListener("change", syncWs);
+  syncWs();
+
   tmplSelect.addEventListener("change", () => {
     const pr = data.presets.find((x) => x.id === tmplSelect.value);
+    presetNoteBox.textContent = pr?.note ?? "";
     if (pr) {
       idInp.value = pr.id;
       nameInp.value = pr.displayName;
@@ -631,6 +995,7 @@ function buildAddProviderSection(
       modelInp.value = pr.defaultModel ?? "";
       envInp.value = pr.apiKeyEnvVar ?? "";
       ctxInp.value = pr.defaultContextLimit ? String(pr.defaultContextLimit) : "";
+      syncWs();
     }
   });
 
@@ -638,6 +1003,7 @@ function buildAddProviderSection(
     el("div", { className: "mt-3" }, [
       el("label", { className: "form-label small", text: "Preset Template", attrs: { for: tmplId } }),
       tmplSelect,
+      presetNoteBox,
       el("label", { className: "form-label small", text: "Provider ID", attrs: { for: "add-prov-id" } }),
       idInp,
       el("label", { className: "form-label small", text: "Display Name", attrs: { for: "add-prov-name" } }),
@@ -652,13 +1018,14 @@ function buildAddProviderSection(
       envInp,
       el("label", { className: "form-label small", text: "Default Context Limit", attrs: { for: "add-prov-ctx" } }),
       ctxInp,
+      wsWrap,
       el("label", { className: "form-label small", text: "API Key", attrs: { for: "add-prov-key" } }),
       keyInp,
       btn("Add Provider", "btn btn-sm btn-primary", () => {
         const ctxRaw = ctxInp.value.trim();
         const ctxLimit = ctxRaw === "" ? 0 : Number(ctxRaw);
         if (!Number.isInteger(ctxLimit) || ctxLimit < 0) {
-          void reload("Default context limit must be a whole number of tokens.", true);
+          void onError("Default context limit must be a whole number of tokens.");
           return;
         }
         void rpc
@@ -671,11 +1038,20 @@ function buildAddProviderSection(
             wireFormat: wfSelect.value,
             defaultModel: modelInp.value,
             ...(ctxLimit > 0 ? { defaultContextLimit: ctxLimit } : {}),
+            ...(wfSelect.value === "anthropic" && wsInp.value.trim()
+              ? { workspaceId: wsInp.value.trim() }
+              : {}),
             apiKey: keyInp.value,
             isNew: true,
           })
-          .then((res) => reload(`Added provider ${res.providerId}.`))
-          .catch((e) => reload(formatError(e), true));
+          .then(async (res) => {
+            await workspace.refreshActiveSessionSnapshot();
+            await onAdded(
+              res.providerId,
+              `Added provider ${res.providerId}. Select models below to make them available in the main model picker.`,
+            );
+          })
+          .catch((e) => onError(formatError(e)));
       }),
     ]),
   );

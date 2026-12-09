@@ -269,6 +269,9 @@ func TestAddAndEditForceGlobalScopeWhenProjectUnavailable(t *testing.T) {
 	if m.scopeSel.EffectiveScope() != config.ScopeGlobal {
 		t.Fatalf("edit scope = %v, want ScopeGlobal", m.scopeSel.EffectiveScope())
 	}
+	if !containsField(m.fields, fRunsOn) {
+		t.Fatalf("global stdio form should include fRunsOn field, got %v", m.fields)
+	}
 }
 
 func containsField(fields []fieldID, id fieldID) bool {

@@ -399,6 +399,45 @@ func TestApplySettingValueGoogleChat(t *testing.T) {
 	}
 }
 
+func TestApplyAndClearExpandedSettingsSchemaKeys(t *testing.T) {
+	cases := []struct {
+		key string
+		val string
+	}{
+		{"sagittarius.modelSwitchConfirmTokens", "50000"},
+		{"sagittarius.compression.model", "gemini-2.5-flash"},
+		{"sagittarius.update.autoCheck", "false"},
+		{"sagittarius.readOnly", "true"},
+		{"sagittarius.goal.defaultBudget", "250000"},
+		{"sagittarius.grill.specDir", "docs/custom-specs"},
+		{"sagittarius.grill.maxQuestions", "12"},
+		{"sagittarius.grill.recommend", "false"},
+		{"sagittarius.web.searchEnabled", "false"},
+		{"sagittarius.web.fetchEnabled", "false"},
+		{"sagittarius.web.directWebFetch", "true"},
+		{"sagittarius.web.utilityModel", "gemini-2.5-flash"},
+		{"sagittarius.web.retryFetchErrors", "true"},
+		{"sagittarius.web.maxFetchBytes", "524288"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.key, func(t *testing.T) {
+			s := &config.Settings{}
+			if err := applySettingValue(s, tc.key, tc.val); err != nil {
+				t.Fatalf("apply(%s=%s): %v", tc.key, tc.val, err)
+			}
+			if got := readSettingScopeValue(s, "", tc.key); got != tc.val {
+				t.Fatalf("read(%s) = %q, want %q", tc.key, got, tc.val)
+			}
+			if err := clearSettingValue(s, tc.key); err != nil {
+				t.Fatalf("clear(%s): %v", tc.key, err)
+			}
+			if got := readSettingScopeValue(s, "", tc.key); got != "" {
+				t.Fatalf("read after clear(%s) = %q, want empty", tc.key, got)
+			}
+		})
+	}
+}
+
 func TestSettingsDialogSkillsEnabled(t *testing.T) {
 	docs := loadEmptyDocs(t)
 	entry := mustEntry(t, listSettings(docs, config.ScopeGlobal), "sagittarius.skillsEnabled")

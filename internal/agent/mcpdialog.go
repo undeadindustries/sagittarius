@@ -383,6 +383,7 @@ func formFromConfig(name string, cfg config.MCPServerConfig) mcpdialog.ServerFor
 		Env:         joinKV(cfg.Env),
 		Headers:     joinKV(cfg.Headers),
 		Description: cfg.Description,
+		RunsOn:      cfg.RunsOn,
 		Trust:       cfg.Trust != nil && *cfg.Trust,
 		Disabled:    cfg.Disabled != nil && *cfg.Disabled,
 	}
@@ -433,6 +434,14 @@ func configFromForm(form mcpdialog.ServerForm) (config.MCPServerConfig, error) {
 		cfg.Env = env
 		cfg.Command = command
 		cfg.Args = splitArgs(form.Args)
+		switch strings.ToLower(strings.TrimSpace(form.RunsOn)) {
+		case "", "client":
+			cfg.RunsOn = ""
+		case "host":
+			cfg.RunsOn = "host"
+		default:
+			return cfg, fmt.Errorf("runsOn must be 'client' or 'host', got %q", form.RunsOn)
+		}
 	}
 
 	if t := strings.TrimSpace(form.Timeout); t != "" {

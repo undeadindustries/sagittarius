@@ -727,6 +727,16 @@ func (a *App) cycleModel(ctx context.Context, step int) (<-chan ui.StreamEvent, 
 	return out, nil
 }
 
+// SlashHooks exposes the session's slash side-effect hooks so protocol
+// adapters (such as daemon overlay handlers) can run memory, hooks,
+// constraints, and catalog operations without emitting TUI scrollback text.
+func (a *App) SlashHooks() slash.Hooks {
+	if a == nil {
+		return nil
+	}
+	return a.deps.Hooks
+}
+
 // SlashOperations returns the flattened list of built-in slash operations.
 func (a *App) SlashOperations() []slash.Operation {
 	if a == nil || a.processor == nil {

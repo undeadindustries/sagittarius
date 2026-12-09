@@ -43,23 +43,34 @@ type ProviderPresetItem struct {
 	Note                string `json:"note,omitempty"`
 }
 
+// CustomProviderFields carries the editable definition fields for a custom
+// provider so clients can round-trip and update definitions cleanly.
+type CustomProviderFields struct {
+	DisplayName  string `json:"displayName,omitempty"`
+	BaseURL      string `json:"baseUrl,omitempty"`
+	APIKeyEnvVar string `json:"apiKeyEnvVar,omitempty"`
+	WireFormat   string `json:"wireFormat,omitempty"`
+	WorkspaceID  string `json:"workspaceId,omitempty"`
+}
+
 // ProviderItem describes one configured built-in or custom provider alongside
 // its scoped settings and active-model curation.
 type ProviderItem struct {
-	ID                   string            `json:"id"`
-	DisplayID            string            `json:"displayId"`
-	DisplayName          string            `json:"displayName"`
-	WireFormat           string            `json:"wireFormat"`
-	IsCustom             bool              `json:"isCustom"`
-	IsActive             bool              `json:"isActive"`
-	Model                string            `json:"model,omitempty"`
-	CurrentModel         string            `json:"currentModel,omitempty"`
-	ValidSettingKeys     []string          `json:"validSettingKeys,omitempty"`
-	EffectiveSettings    map[string]string `json:"effectiveSettings,omitempty"`
-	GlobalSettings       map[string]string `json:"globalSettings,omitempty"`
-	ProjectSettings      map[string]string `json:"projectSettings,omitempty"`
-	ActiveModels         []string          `json:"activeModels,omitempty"`
-	SystemPromptPresetID string            `json:"systemPromptPresetId,omitempty"`
+	ID                   string                `json:"id"`
+	DisplayID            string                `json:"displayId"`
+	DisplayName          string                `json:"displayName"`
+	WireFormat           string                `json:"wireFormat"`
+	IsCustom             bool                  `json:"isCustom"`
+	IsActive             bool                  `json:"isActive"`
+	Model                string                `json:"model,omitempty"`
+	CurrentModel         string                `json:"currentModel,omitempty"`
+	ValidSettingKeys     []string              `json:"validSettingKeys,omitempty"`
+	EffectiveSettings    map[string]string     `json:"effectiveSettings,omitempty"`
+	GlobalSettings       map[string]string     `json:"globalSettings,omitempty"`
+	ProjectSettings      map[string]string     `json:"projectSettings,omitempty"`
+	ActiveModels         []string              `json:"activeModels,omitempty"`
+	SystemPromptPresetID string                `json:"systemPromptPresetId,omitempty"`
+	CustomDef            *CustomProviderFields `json:"customDef,omitempty"`
 }
 
 // ProvidersListResult returns every configured provider and vendor preset.
@@ -88,6 +99,7 @@ type ProvidersSaveCustomParams struct {
 	WireFormat          string `json:"wireFormat,omitempty"`
 	DefaultModel        string `json:"defaultModel,omitempty"`
 	DefaultContextLimit int    `json:"defaultContextLimit,omitempty"`
+	WorkspaceID         string `json:"workspaceId,omitempty"`
 	APIKey              string `json:"apiKey,omitempty"`
 	IsNew               bool   `json:"isNew,omitempty"`
 }
@@ -238,11 +250,16 @@ type ReasoningCycleResult struct {
 	Status      StatusSnapshot `json:"status"`
 }
 
-// ModeRouteItem describes one mode or subagent slot override.
+// ModeRouteItem describes one mode or subagent slot override, including
+// per-scope pins so clients can show inheritance when switching scopes.
 type ModeRouteItem struct {
-	Slot     string `json:"slot"`
-	Provider string `json:"provider,omitempty"`
-	Model    string `json:"model,omitempty"`
+	Slot            string `json:"slot"`
+	Provider        string `json:"provider,omitempty"`
+	Model           string `json:"model,omitempty"`
+	GlobalProvider  string `json:"globalProvider,omitempty"`
+	GlobalModel     string `json:"globalModel,omitempty"`
+	ProjectProvider string `json:"projectProvider,omitempty"`
+	ProjectModel    string `json:"projectModel,omitempty"`
 }
 
 // ModeModelChoice describes one selectable (provider, model) option in /modes
@@ -290,6 +307,7 @@ type MCPServerForm struct {
 	Bearer      string `json:"bearer,omitempty"`
 	Timeout     string `json:"timeout,omitempty"`
 	Description string `json:"description,omitempty"`
+	RunsOn      string `json:"runsOn,omitempty"`
 	Trust       bool   `json:"trust,omitempty"`
 	Disabled    bool   `json:"disabled,omitempty"`
 }
@@ -433,6 +451,112 @@ type PromptsSaveParams struct {
 type PromptsDeleteParams struct {
 	SessionID string `json:"sessionId"`
 	Name      string `json:"name"`
+}
+
+// MemoryEntryItem describes one memory entry in MEMORY.md order (1-based Index
+// matches /memory remove).
+type MemoryEntryItem struct {
+	Index int    `json:"index"`
+	Scope string `json:"scope"`
+	Path  string `json:"path"`
+	Text  string `json:"text"`
+	Date  string `json:"date,omitempty"`
+}
+
+// MemoryUsageItem reports rune usage against the configured cap for one
+// MEMORY.md file.
+type MemoryUsageItem struct {
+	Scope    string `json:"scope"`
+	Path     string `json:"path"`
+	Runes    int    `json:"runes"`
+	MaxRunes int    `json:"maxRunes"`
+}
+
+// MemoryGetResult returns MEMORY.md entries, per-file usage, standing session
+// constraints, and the session read-only posture.
+type MemoryGetResult struct {
+	ProjectAvailable bool              `json:"projectAvailable"`
+	ReadOnly         bool              `json:"readOnly"`
+	Entries          []MemoryEntryItem `json:"entries"`
+	Usage            []MemoryUsageItem `json:"usage"`
+	Constraints      []string          `json:"constraints"`
+}
+
+// MemoryMutateParams performs one mutation on MEMORY.md, standing constraints,
+// or session read-only posture.
+// Action values: "add", "remove", "compactPreview", "compactApply",
+// "compactAbort", "reload", "constraintAdd", "constraintsClear", "setReadOnly".
+type MemoryMutateParams struct {
+	SessionID string `json:"sessionId"`
+	Action    string `json:"action"`
+	Scope     string `json:"scope,omitempty"`
+	Text      string `json:"text,omitempty"`
+	Index     int    `json:"index,omitempty"`
+	ReadOnly  bool   `json:"readOnly,omitempty"`
+}
+
+// HookInfoItem describes one loaded lifecycle hook for the Hooks settings tab.
+type HookInfoItem struct {
+	Event       string `json:"event"`
+	Matcher     string `json:"matcher,omitempty"`
+	Sequential  bool   `json:"sequential,omitempty"`
+	Name        string `json:"name"`
+	Command     string `json:"command"`
+	Source      string `json:"source"`
+	Enabled     bool   `json:"enabled"`
+	Trusted     bool   `json:"trusted"`
+	Timeout     int    `json:"timeout,omitempty"`
+	Description string `json:"description,omitempty"`
+	RunsOn      string `json:"runsOn,omitempty"`
+}
+
+// HooksListResult returns the global hooks enablement state and every loaded
+// hook definition.
+type HooksListResult struct {
+	GlobalEnabled bool           `json:"globalEnabled"`
+	Hooks         []HookInfoItem `json:"hooks"`
+}
+
+// HooksMutateParams performs one lifecycle hooks action.
+// Action values: "enable", "disable", "enableAll", "disableAll", "trust",
+// "trustAll", "reload", "test".
+type HooksMutateParams struct {
+	SessionID string `json:"sessionId"`
+	Action    string `json:"action"`
+	Name      string `json:"name,omitempty"`
+}
+
+// SkillInfoItem describes one discovered agent skill.
+type SkillInfoItem struct {
+	Name          string `json:"name"`
+	Description   string `json:"description,omitempty"`
+	Location      string `json:"location,omitempty"`
+	Disabled      bool   `json:"disabled,omitempty"`
+	IsBuiltin     bool   `json:"isBuiltin,omitempty"`
+	ExtensionName string `json:"extensionName,omitempty"`
+	ProjectScoped bool   `json:"projectScoped,omitempty"`
+}
+
+// AgentInfoItem describes one discovered local agent definition.
+type AgentInfoItem struct {
+	Name        string `json:"name"`
+	DisplayName string `json:"displayName,omitempty"`
+	Description string `json:"description,omitempty"`
+	Kind        string `json:"kind,omitempty"`
+	Location    string `json:"location,omitempty"`
+}
+
+// CatalogGetResult returns discovered skills and local agents for the session.
+type CatalogGetResult struct {
+	SkillsEnabled bool            `json:"skillsEnabled"`
+	Skills        []SkillInfoItem `json:"skills"`
+	Agents        []AgentInfoItem `json:"agents"`
+}
+
+// CatalogReloadParams reloads skills, agents, or both ("skills" | "agents" | "all").
+type CatalogReloadParams struct {
+	SessionID string `json:"sessionId"`
+	Target    string `json:"target"`
 }
 
 // BgProcItem describes one tracked background shell process.

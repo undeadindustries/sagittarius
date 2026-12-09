@@ -36,6 +36,7 @@ const (
 	fBearer
 	fTimeout
 	fDescription
+	fRunsOn
 	fTrust
 	fDisabled
 	fSave
@@ -47,6 +48,7 @@ const (
 	kindText fieldKind = iota
 	kindSecret
 	kindTransport
+	kindRunsOn
 	kindToggle
 	kindAction
 )
@@ -325,9 +327,8 @@ func (m Model) busy() bool { return m.saving || m.reloading }
 
 func (m Model) updateForm(key tea.KeyMsg) (Model, tea.Cmd) {
 	if sel, _, taken := m.scopeSel.HandleKey(key); taken {
-		// The form saves with whatever scope is selected at Save time, so the
-		// change notification has nothing to reload here.
 		m.scopeSel = sel
+		m.rebuildFields()
 		return m, nil
 	}
 	switch key.String() {
@@ -364,6 +365,13 @@ func (m Model) activateField(keyStr string) (Model, tea.Cmd) {
 	case kindTransport:
 		m.form.Transport = nextTransport(m.form.Transport)
 		m.rebuildFields()
+		return m, nil
+	case kindRunsOn:
+		if m.form.RunsOn == "host" {
+			m.form.RunsOn = "client"
+		} else {
+			m.form.RunsOn = "host"
+		}
 		return m, nil
 	case kindToggle:
 		switch id {
@@ -501,6 +509,9 @@ func (m *Model) rebuildFields() {
 		// Env is only offered for stdio: it becomes the child process
 		// environment and is never sent on HTTP/SSE requests.
 		fields = append(fields, fCommand, fArgs, fEnv)
+		if m.scopeSel.EffectiveScope() == config.ScopeGlobal {
+			fields = append(fields, fRunsOn)
+		}
 	}
 	fields = append(fields, fTimeout, fDescription, fTrust, fDisabled, fSave)
 	m.fields = fields
@@ -557,6 +568,8 @@ func fieldKindOf(id fieldID) fieldKind {
 	switch id {
 	case fTransport:
 		return kindTransport
+	case fRunsOn:
+		return kindRunsOn
 	case fTrust, fDisabled:
 		return kindToggle
 	case fBearer:

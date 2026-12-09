@@ -10,10 +10,21 @@
     "defaultValue": "100"
   },
   {
+    "key": "sagittarius.modelSwitchConfirmTokens",
+    "label": "Model switch confirm threshold (tokens)",
+    "kind": "int",
+    "defaultValue": "100000"
+  },
+  {
     "key": "sagittarius.contextLimitPreferDiscovered",
     "label": "Prefer discovered context limits",
     "kind": "bool",
     "defaultValue": "false"
+  },
+  {
+    "key": "sagittarius.compression.model",
+    "label": "Context compression model",
+    "kind": "string"
   },
   {
     "key": "sagittarius.defaultMode",
@@ -26,6 +37,12 @@
       "ask",
       "debug"
     ]
+  },
+  {
+    "key": "sagittarius.update.autoCheck",
+    "label": "Auto-check for updates",
+    "kind": "bool",
+    "defaultValue": "true"
   },
   {
     "key": "providers.openai.reasoningHistory",
@@ -165,6 +182,12 @@
     "defaultValue": "false"
   },
   {
+    "key": "sagittarius.readOnly",
+    "label": "Read-only posture",
+    "kind": "bool",
+    "defaultValue": "false"
+  },
+  {
     "label": "Snapshots",
     "kind": "header"
   },
@@ -256,6 +279,73 @@
     "label": "Evaluator timeout (sec)",
     "kind": "int",
     "defaultValue": "120"
+  },
+  {
+    "key": "sagittarius.goal.defaultBudget",
+    "label": "Default token budget",
+    "kind": "int",
+    "defaultValue": "0"
+  },
+  {
+    "label": "Grill",
+    "kind": "header"
+  },
+  {
+    "key": "sagittarius.grill.specDir",
+    "label": "Spec output directory",
+    "kind": "string",
+    "defaultValue": "docs/specs"
+  },
+  {
+    "key": "sagittarius.grill.maxQuestions",
+    "label": "Max questions (soft cap)",
+    "kind": "int",
+    "defaultValue": "0"
+  },
+  {
+    "key": "sagittarius.grill.recommend",
+    "label": "Require recommended option",
+    "kind": "bool",
+    "defaultValue": "true"
+  },
+  {
+    "label": "Web",
+    "kind": "header"
+  },
+  {
+    "key": "sagittarius.web.searchEnabled",
+    "label": "Web search (google_web_search)",
+    "kind": "bool",
+    "defaultValue": "true"
+  },
+  {
+    "key": "sagittarius.web.fetchEnabled",
+    "label": "Web fetch (web_fetch)",
+    "kind": "bool",
+    "defaultValue": "true"
+  },
+  {
+    "key": "sagittarius.web.directWebFetch",
+    "label": "Direct web fetch (raw text)",
+    "kind": "bool",
+    "defaultValue": "false"
+  },
+  {
+    "key": "sagittarius.web.utilityModel",
+    "label": "Web utility model",
+    "kind": "string"
+  },
+  {
+    "key": "sagittarius.web.retryFetchErrors",
+    "label": "Retry web fetch errors",
+    "kind": "bool",
+    "defaultValue": "false"
+  },
+  {
+    "key": "sagittarius.web.maxFetchBytes",
+    "label": "Max web fetch bytes",
+    "kind": "int",
+    "defaultValue": "256000"
   },
   {
     "label": "Subagents",

@@ -1452,6 +1452,54 @@ func (s *Service) PromptsDelete(ctx context.Context, sessionID, name string) (*p
 	return cli.PromptsDelete(ctx, sessionID, name)
 }
 
+func (s *Service) MemoryGet(ctx context.Context, sessionID string) (*protocol.MemoryGetResult, error) {
+	cli, _, err := s.ensureClient(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return cli.MemoryGet(ctx, sessionID)
+}
+
+func (s *Service) MemoryMutate(ctx context.Context, p protocol.MemoryMutateParams) (*protocol.OKResult, error) {
+	cli, _, err := s.ensureClient(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return cli.MemoryMutate(ctx, p)
+}
+
+func (s *Service) HooksList(ctx context.Context, sessionID string) (*protocol.HooksListResult, error) {
+	cli, _, err := s.ensureClient(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return cli.HooksList(ctx, sessionID)
+}
+
+func (s *Service) HooksMutate(ctx context.Context, p protocol.HooksMutateParams) (*protocol.OKResult, error) {
+	cli, _, err := s.ensureClient(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return cli.HooksMutate(ctx, p)
+}
+
+func (s *Service) CatalogGet(ctx context.Context, sessionID string) (*protocol.CatalogGetResult, error) {
+	cli, _, err := s.ensureClient(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return cli.CatalogGet(ctx, sessionID)
+}
+
+func (s *Service) CatalogReload(ctx context.Context, sessionID, target string) (*protocol.OKResult, error) {
+	cli, _, err := s.ensureClient(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return cli.CatalogReload(ctx, sessionID, target)
+}
+
 func (s *Service) BgProcList(ctx context.Context, sessionID string) (*protocol.BgProcListResult, error) {
 	cli, _, err := s.ensureClient(ctx)
 	if err != nil {

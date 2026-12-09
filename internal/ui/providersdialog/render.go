@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	"github.com/undeadindustries/sagittarius/internal/config"
+	"github.com/undeadindustries/sagittarius/internal/provider"
 	"github.com/undeadindustries/sagittarius/internal/ui"
 	"github.com/undeadindustries/sagittarius/internal/ui/overlay"
 )
@@ -71,6 +72,8 @@ func (m Model) footerHint() string {
 		return "↑/↓ select • Enter choose • a add model • Esc back"
 	case screenModels:
 		return "↑/↓ move • Space toggle • A all/none • a add • Enter save • Esc back"
+	case screenVertexGuide:
+		return "Esc / Enter back"
 	default:
 		return "↑/↓ move • Enter select • Esc back\nProvider keys and definitions are always saved globally"
 	}
@@ -104,6 +107,9 @@ func (m Model) screenBody() string {
 		return m.renderRemove()
 	case screenModels:
 		return m.renderActivation(m.activationHeader())
+	case screenVertexGuide:
+		eff := m.deps.EffectiveProviderSettings(m.targetID)
+		return m.wrap(provider.VertexSetupGuide(eff["project"]))
 	}
 	return ""
 }

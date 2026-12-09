@@ -789,6 +789,86 @@ dialog.sag-dialog::backdrop {
   padding: 1rem 1.25rem;
 }
 
+dialog.sag-dialog.sag-dialog-wide {
+  width: min(66rem, 94vw);
+  max-height: 88vh;
+}
+
+dialog.sag-dialog.sag-dialog-wide .sag-dialog-body {
+  max-height: 76vh;
+  padding: 0;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+}
+
+.sag-settings-layout {
+  display: flex;
+  min-height: 0;
+  height: 72vh;
+}
+
+.sag-settings-nav {
+  width: 12.5rem;
+  flex-shrink: 0;
+  border-right: 1px solid var(--sag-border);
+  padding: 0.75rem 0.5rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+  overflow-y: auto;
+  background-color: var(--sag-bg-sidebar);
+}
+
+.sag-settings-tab {
+  appearance: none;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--bs-secondary-color);
+  text-align: left;
+  padding: 0.45rem 0.75rem;
+  border-radius: 0.4rem;
+  font-size: 0.85rem;
+  cursor: pointer;
+  transition: background-color 0.12s ease, color 0.12s ease;
+}
+
+.sag-settings-tab:hover {
+  background-color: rgba(255, 255, 255, 0.06);
+  color: var(--bs-body-color);
+}
+
+.sag-settings-tab.active {
+  background-color: rgba(155, 126, 222, 0.18);
+  border-color: rgba(155, 126, 222, 0.45);
+  color: var(--bs-body-color);
+  font-weight: 600;
+}
+
+.sag-settings-content {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow-y: auto;
+  padding: 1rem 1.25rem;
+}
+
+@media (max-width: 720px) {
+  .sag-settings-layout {
+    flex-direction: column;
+  }
+  .sag-settings-nav {
+    width: auto;
+    flex-direction: row;
+    border-right: none;
+    border-bottom: 1px solid var(--sag-border);
+    overflow-x: auto;
+    padding: 0.5rem;
+  }
+  .sag-settings-tab {
+    white-space: nowrap;
+  }
+}
+
 /* ── TUI palette (mirrors internal/ui/theme Default) ─────────────────────── */
 :root {
   --sag-purple: #9b7ede;

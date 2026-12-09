@@ -130,14 +130,17 @@ func setupApplicationMenu(app *application.App, win *application.WebviewWindow) 
 	sessionMenu.Add("Mode & Subagent Routing...").OnClick(func(_ *application.Context) {
 		focusAndEmitMenu(app, win, "open-modes")
 	})
-	sessionMenu.Add("System Prompts...").OnClick(func(_ *application.Context) {
+	sessionMenu.Add("System Prompts & Memory...").OnClick(func(_ *application.Context) {
 		focusAndEmitMenu(app, win, "open-prompts")
 	})
-	sessionMenu.Add("MCP Servers...").OnClick(func(_ *application.Context) {
+	sessionMenu.Add("MCP Servers & Skills...").OnClick(func(_ *application.Context) {
 		focusAndEmitMenu(app, win, "open-mcp")
 	})
 	sessionMenu.Add("Tools Inventory...").OnClick(func(_ *application.Context) {
 		focusAndEmitMenu(app, win, "open-tools")
+	})
+	sessionMenu.Add("Lifecycle Hooks...").OnClick(func(_ *application.Context) {
+		focusAndEmitMenu(app, win, "open-hooks")
 	})
 	sessionMenu.Add("Background Processes...").OnClick(func(_ *application.Context) {
 		focusAndEmitMenu(app, win, "open-bgproc")

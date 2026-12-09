@@ -138,6 +138,8 @@ export type DialogName =
   | "mcp"
   | "tools"
   | "prompts"
+  | "memory"
+  | "hooks"
   | "bgproc"
   | "sessions"
   | "new-project"
@@ -1533,11 +1535,17 @@ export class WorkspaceController {
       case "open-prompts":
         this.callbacks.openDialog("prompts");
         break;
+      case "open-memory":
+        this.callbacks.openDialog("memory");
+        break;
       case "open-mcp":
         this.callbacks.openDialog("mcp");
         break;
       case "open-tools":
         this.callbacks.openDialog("tools");
+        break;
+      case "open-hooks":
+        this.callbacks.openDialog("hooks");
         break;
       case "open-bgproc":
         this.callbacks.openDialog("bgproc");

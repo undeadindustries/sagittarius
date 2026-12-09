@@ -269,7 +269,7 @@ func TestVertexEditSheetRows(t *testing.T) {
 			t.Fatal("Vertex AI sheet must not offer Set API key")
 		}
 	}
-	for _, want := range []editKind{editServiceAccount, editUseADC, editTestConnection} {
+	for _, want := range []editKind{editServiceAccount, editUseADC, editTestConnection, editVertexGuide} {
 		found := false
 		for _, k := range kinds {
 			found = found || k == want
@@ -277,6 +277,21 @@ func TestVertexEditSheetRows(t *testing.T) {
 		if !found {
 			t.Errorf("missing row kind %d", want)
 		}
+	}
+	if !cursorTo(&m, editVertexGuide, "") {
+		t.Fatal("missing editVertexGuide row")
+	}
+	m, _ = send(m, key("enter"))
+	if m.screen != screenVertexGuide {
+		t.Fatalf("screen = %d, want screenVertexGuide", m.screen)
+	}
+	guideView := m.SetSize(120, 40).View()
+	if !strings.Contains(guideView, "gcloud auth application-default login") || !strings.Contains(guideView, "roles/aiplatform.user") {
+		t.Errorf("Vertex setup guide missing expected commands:\n%s", guideView)
+	}
+	m, _ = send(m, key("esc"))
+	if m.screen != screenEdit {
+		t.Fatalf("after esc from guide, screen = %d, want screenEdit", m.screen)
 	}
 	for _, k := range []string{"project", "location", "credentialsFile"} {
 		if !keys[k] {

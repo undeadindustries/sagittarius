@@ -247,7 +247,7 @@ func TestOverlayRPCConformance(t *testing.T) {
 		}
 		foundPlan := false
 		for _, m := range got.Modes {
-			if m.Slot == "plan" && m.Model == "mock-alpha" {
+			if m.Slot == "plan" && m.Model == "mock-alpha" && m.ProjectModel == "mock-alpha" {
 				foundPlan = true
 			}
 		}
@@ -368,6 +368,87 @@ func TestOverlayRPCConformance(t *testing.T) {
 		}
 		if snapFalse.Session.Status.ShowThinking {
 			t.Fatalf("Status.ShowThinking = true after SettingsSet false, want false")
+		}
+	})
+
+	t.Run("memory, constraints, readonly, hooks, and catalog overlays", func(t *testing.T) {
+		if _, err := cli.MemoryMutate(ctx, protocol.MemoryMutateParams{
+			SessionID: sess.SessionID,
+			Action:    "add",
+			Scope:     "project",
+			Text:      "Always run gofmt before committing.",
+		}); err != nil {
+			t.Fatalf("MemoryMutate(add): %v", err)
+		}
+		if _, err := cli.MemoryMutate(ctx, protocol.MemoryMutateParams{
+			SessionID: sess.SessionID,
+			Action:    "constraintAdd",
+			Text:      "Do not modify docs/",
+		}); err != nil {
+			t.Fatalf("MemoryMutate(constraintAdd): %v", err)
+		}
+		if _, err := cli.MemoryMutate(ctx, protocol.MemoryMutateParams{
+			SessionID: sess.SessionID,
+			Action:    "setReadOnly",
+			ReadOnly:  true,
+		}); err != nil {
+			t.Fatalf("MemoryMutate(setReadOnly): %v", err)
+		}
+		mem, err := cli.MemoryGet(ctx, sess.SessionID)
+		if err != nil {
+			t.Fatalf("MemoryGet: %v", err)
+		}
+		if !mem.ReadOnly || len(mem.Entries) != 1 || len(mem.Constraints) != 1 {
+			t.Fatalf("MemoryGet = %+v, want readOnly=true, 1 entry, 1 constraint", mem)
+		}
+		if _, err := cli.MemoryMutate(ctx, protocol.MemoryMutateParams{
+			SessionID: sess.SessionID,
+			Action:    "remove",
+			Index:     1,
+		}); err != nil {
+			t.Fatalf("MemoryMutate(remove): %v", err)
+		}
+		if _, err := cli.MemoryMutate(ctx, protocol.MemoryMutateParams{
+			SessionID: sess.SessionID,
+			Action:    "constraintsClear",
+		}); err != nil {
+			t.Fatalf("MemoryMutate(constraintsClear): %v", err)
+		}
+		if _, err := cli.MemoryMutate(ctx, protocol.MemoryMutateParams{
+			SessionID: sess.SessionID,
+			Action:    "setReadOnly",
+			ReadOnly:  false,
+		}); err != nil {
+			t.Fatalf("MemoryMutate(setReadOnly false): %v", err)
+		}
+
+		hk, err := cli.HooksList(ctx, sess.SessionID)
+		if err != nil || !hk.GlobalEnabled {
+			t.Fatalf("HooksList = %+v, err=%v", hk, err)
+		}
+		if _, err := cli.HooksMutate(ctx, protocol.HooksMutateParams{
+			SessionID: sess.SessionID,
+			Action:    "disableAll",
+		}); err != nil {
+			t.Fatalf("HooksMutate(disableAll): %v", err)
+		}
+		hk2, err := cli.HooksList(ctx, sess.SessionID)
+		if err != nil || hk2.GlobalEnabled {
+			t.Fatalf("HooksList after disableAll = %+v, err=%v", hk2, err)
+		}
+		if _, err := cli.HooksMutate(ctx, protocol.HooksMutateParams{
+			SessionID: sess.SessionID,
+			Action:    "enableAll",
+		}); err != nil {
+			t.Fatalf("HooksMutate(enableAll): %v", err)
+		}
+
+		cat, err := cli.CatalogGet(ctx, sess.SessionID)
+		if err != nil || !cat.SkillsEnabled {
+			t.Fatalf("CatalogGet = %+v, err=%v", cat, err)
+		}
+		if _, err := cli.CatalogReload(ctx, sess.SessionID, "all"); err != nil {
+			t.Fatalf("CatalogReload: %v", err)
 		}
 	})
 }

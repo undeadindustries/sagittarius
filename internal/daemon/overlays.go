@@ -58,6 +58,13 @@ func (s *Server) registerOverlayHandlers(conn *jsonrpc.Conn) {
 	s.registerSessionAware(conn, protocol.MethodPromptsSave, s.handlePromptsSave)
 	s.registerSessionAware(conn, protocol.MethodPromptsDelete, s.handlePromptsDelete)
 
+	s.registerSessionAware(conn, protocol.MethodMemoryGet, s.handleMemoryGet)
+	s.registerSessionAware(conn, protocol.MethodMemoryMutate, s.handleMemoryMutate)
+	s.registerSessionAware(conn, protocol.MethodHooksList, s.handleHooksList)
+	s.registerSessionAware(conn, protocol.MethodHooksMutate, s.handleHooksMutate)
+	s.registerSessionAware(conn, protocol.MethodCatalogGet, s.handleCatalogGet)
+	s.registerSessionAware(conn, protocol.MethodCatalogReload, s.handleCatalogReload)
+
 	s.registerSessionAware(conn, protocol.MethodBgProcList, s.handleBgProcList)
 	s.registerSessionAware(conn, protocol.MethodBgProcOutput, s.handleBgProcOutput)
 	s.registerSessionAware(conn, protocol.MethodBgProcKill, s.handleBgProcKill)
@@ -325,6 +332,20 @@ func (s *Server) handleProvidersList(_ context.Context, raw json.RawMessage) (an
 		if projAvail {
 			projSettings = deps.ProviderSettings(e.ID, config.ScopeProject)
 		}
+		var customDef *protocol.CustomProviderFields
+		if e.IsCustom && ms.eng != nil && ms.eng.Docs != nil && ms.eng.Docs.Merged() != nil {
+			if merged := ms.eng.Docs.Merged(); merged.Providers != nil {
+				if def, ok := merged.Providers.Custom[e.ID]; ok {
+					customDef = &protocol.CustomProviderFields{
+						DisplayName:  def.DisplayName,
+						BaseURL:      def.BaseURL,
+						APIKeyEnvVar: def.APIKeyEnvVar,
+						WireFormat:   string(def.WireFormat),
+						WorkspaceID:  def.WorkspaceID,
+					}
+				}
+			}
+		}
 		items = append(items, protocol.ProviderItem{
 			ID:                   e.ID,
 			DisplayID:            e.DisplayID,
@@ -340,6 +361,7 @@ func (s *Server) handleProvidersList(_ context.Context, raw json.RawMessage) (an
 			ProjectSettings:      projSettings,
 			ActiveModels:         deps.ActiveModels(e.ID),
 			SystemPromptPresetID: deps.SystemPromptPresetID(e.ID),
+			CustomDef:            customDef,
 		})
 	}
 
@@ -420,8 +442,17 @@ func (s *Server) handleProvidersSaveCustom(ctx context.Context, raw json.RawMess
 				WireFormat:          wf,
 				DefaultModel:        strings.TrimSpace(in.DefaultModel),
 				DefaultContextLimit: ctxLimPtr,
+				WorkspaceID:         strings.TrimSpace(in.WorkspaceID),
 			}
-			return deps.AddCustomProvider(ctx, id, def, in.APIKey)
+			hadActive := strings.TrimSpace(deps.ActiveProviderID()) != ""
+			if err := deps.AddCustomProvider(ctx, id, def, in.APIKey); err != nil {
+				return err
+			}
+			// Auto-activate only when configuring the very first provider.
+			if !hadActive && def.DefaultModel != "" {
+				_ = deps.SwitchProvider(ctx, id, config.ScopeGlobal)
+			}
+			return nil
 		}
 		if id == "" {
 			return &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: "providerId is required"}
@@ -432,6 +463,7 @@ func (s *Server) handleProvidersSaveCustom(ctx context.Context, raw json.RawMess
 			{"apiKeyEnvVar", in.APIKeyEnvVar},
 			{"wireFormat", in.WireFormat},
 			{"defaultModel", in.DefaultModel},
+			{"workspaceId", in.WorkspaceID},
 		}
 		for _, kv := range updates {
 			if strings.TrimSpace(kv[1]) == "" {
@@ -811,20 +843,37 @@ func (s *Server) handleModesGet(_ context.Context, raw json.RawMessage) (any, er
 	if hp, ok := subDeps.(modesdialog.HeaderProvider); ok {
 		header = hp.Header()
 	}
+	var globalSettings, projectSettings *config.Settings
+	if ms.eng != nil && ms.eng.Docs != nil {
+		globalSettings = ms.eng.Docs.Global
+		projectSettings = ms.eng.Docs.Project
+	}
 	modeItems := make([]protocol.ModeRouteItem, 0, 4)
 	for _, m := range mDeps.ListModes() {
+		gp, gm := modeRouteInSettings(globalSettings, m.Mode)
+		pp, pm := modeRouteInSettings(projectSettings, m.Mode)
 		modeItems = append(modeItems, protocol.ModeRouteItem{
-			Slot:     m.Mode,
-			Provider: m.Provider,
-			Model:    m.Model,
+			Slot:            m.Mode,
+			Provider:        m.Provider,
+			Model:           m.Model,
+			GlobalProvider:  gp,
+			GlobalModel:     gm,
+			ProjectProvider: pp,
+			ProjectModel:    pm,
 		})
 	}
 	subItems := make([]protocol.ModeRouteItem, 0, 4)
 	for _, m := range subDeps.ListModes() {
+		gp, gm := subagentRouteInSettings(globalSettings, m.Mode)
+		pp, pm := subagentRouteInSettings(projectSettings, m.Mode)
 		subItems = append(subItems, protocol.ModeRouteItem{
-			Slot:     m.Mode,
-			Provider: m.Provider,
-			Model:    m.Model,
+			Slot:            m.Mode,
+			Provider:        m.Provider,
+			Model:           m.Model,
+			GlobalProvider:  gp,
+			GlobalModel:     gm,
+			ProjectProvider: pp,
+			ProjectModel:    pm,
 		})
 	}
 	choices := mDeps.AllActiveModels()
@@ -917,6 +966,7 @@ func (s *Server) handleMCPList(ctx context.Context, raw json.RawMessage) (any, e
 					Headers:     f.Headers,
 					Timeout:     f.Timeout,
 					Description: f.Description,
+					RunsOn:      f.RunsOn,
 					Trust:       f.Trust,
 					Disabled:    f.Disabled,
 				}
@@ -966,6 +1016,7 @@ func (s *Server) handleMCPSave(ctx context.Context, raw json.RawMessage) (any, e
 		Bearer:      in.Form.Bearer,
 		Timeout:     in.Form.Timeout,
 		Description: in.Form.Description,
+		RunsOn:      in.Form.RunsOn,
 		Trust:       in.Form.Trust,
 		Disabled:    in.Form.Disabled,
 	}
@@ -1311,4 +1362,426 @@ func (s *Server) handleBgProcKill(_ context.Context, raw json.RawMessage) (any, 
 		return nil, err
 	}
 	return protocol.OKResult{OK: true}, nil
+}
+
+func modeRouteInSettings(s *config.Settings, slot string) (providerID, model string) {
+	if s == nil || s.Sagittarius == nil || s.Sagittarius.Modes == nil {
+		return "", ""
+	}
+	var mc *config.SagittariusModeConfig
+	switch strings.ToLower(strings.TrimSpace(slot)) {
+	case "agent":
+		mc = s.Sagittarius.Modes.Agent
+	case "plan":
+		mc = s.Sagittarius.Modes.Plan
+	case "ask":
+		mc = s.Sagittarius.Modes.Ask
+	case "debug":
+		mc = s.Sagittarius.Modes.Debug
+	}
+	if mc == nil {
+		return "", ""
+	}
+	return mc.Provider, mc.Model
+}
+
+func subagentRouteInSettings(s *config.Settings, slot string) (providerID, model string) {
+	if s == nil || s.Sagittarius == nil || s.Sagittarius.Subagents == nil {
+		return "", ""
+	}
+	sub := s.Sagittarius.Subagents
+	switch strings.ToLower(strings.TrimSpace(slot)) {
+	case "default":
+		return sub.Default.Provider, sub.Default.Model
+	case "research":
+		if sub.Research != nil {
+			return sub.Research.Provider, sub.Research.Model
+		}
+	case "coding":
+		if sub.Coding != nil {
+			return sub.Coding.Provider, sub.Coding.Model
+		}
+	case "reviewer":
+		if sub.Reviewer != nil {
+			return sub.Reviewer.Provider, sub.Reviewer.Model
+		}
+	default:
+		if cfg, ok := sub.Named[slot]; ok {
+			return cfg.Provider, cfg.Model
+		}
+	}
+	return "", ""
+}
+
+func (s *Server) handleMemoryGet(_ context.Context, raw json.RawMessage) (any, error) {
+	var in protocol.SessionIDParams
+	if err := json.Unmarshal(raw, &in); err != nil {
+		return nil, &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: err.Error()}
+	}
+	ms, err := s.lookupSession(in.SessionID)
+	if err != nil {
+		return nil, err
+	}
+	ms.opMu.Lock()
+	defer ms.opMu.Unlock()
+
+	h := ms.app.SlashHooks()
+	if h == nil {
+		return nil, fmt.Errorf("session hooks unavailable")
+	}
+	rawEntries, rawUsage, err := h.ListMemories()
+	if err != nil {
+		return nil, err
+	}
+	entries := make([]protocol.MemoryEntryItem, 0, len(rawEntries))
+	for i, e := range rawEntries {
+		date := ""
+		if !e.Date.IsZero() {
+			date = e.Date.Format("2006-01-02")
+		}
+		entries = append(entries, protocol.MemoryEntryItem{
+			Index: i + 1,
+			Scope: e.Scope.String(),
+			Path:  e.Path,
+			Text:  e.Text,
+			Date:  date,
+		})
+	}
+	usage := make([]protocol.MemoryUsageItem, 0, len(rawUsage))
+	for _, u := range rawUsage {
+		usage = append(usage, protocol.MemoryUsageItem{
+			Scope:    u.Scope.String(),
+			Path:     u.Path,
+			Runes:    u.Runes,
+			MaxRunes: u.MaxRunes,
+		})
+	}
+	projAvail := ms.app.SettingsDialogDeps().ProjectAvailable()
+	return protocol.MemoryGetResult{
+		ProjectAvailable: projAvail,
+		ReadOnly:         h.ReadOnlyActive(),
+		Entries:          entries,
+		Usage:            usage,
+		Constraints:      h.ListConstraints(),
+	}, nil
+}
+
+func (s *Server) handleMemoryMutate(ctx context.Context, raw json.RawMessage) (any, error) {
+	var in protocol.MemoryMutateParams
+	if err := json.Unmarshal(raw, &in); err != nil {
+		return nil, &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: err.Error()}
+	}
+	ms, err := s.lookupSession(in.SessionID)
+	if err != nil {
+		return nil, err
+	}
+	h := ms.app.SlashHooks()
+	if h == nil {
+		return nil, fmt.Errorf("session hooks unavailable")
+	}
+	projAvail := ms.app.SettingsDialogDeps().ProjectAvailable()
+	var info string
+	if err := ms.withIdleOp(func() error {
+		switch strings.TrimSpace(in.Action) {
+		case "add":
+			text := strings.TrimSpace(in.Text)
+			if text == "" {
+				return &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: "text is required"}
+			}
+			scope := config.ScopeGlobal
+			if strings.EqualFold(strings.TrimSpace(in.Scope), "project") {
+				if !projAvail {
+					return &jsonrpc.RPCError{Code: protocol.ErrCodeWorkspaceReq, Message: config.ErrNoProjectScope.Error()}
+				}
+				scope = config.ScopeProject
+			}
+			p, mErr := h.AddMemory(ctx, text, scope)
+			if mErr != nil {
+				return mErr
+			}
+			info = fmt.Sprintf("Saved memory to %s.", p)
+		case "remove":
+			if in.Index <= 0 {
+				return &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: "index must be >= 1"}
+			}
+			removed, mErr := h.RemoveMemory(ctx, in.Index)
+			if mErr != nil {
+				return mErr
+			}
+			info = fmt.Sprintf("Removed memory: %s", removed)
+		case "compactPreview":
+			scope := config.ScopeGlobal
+			if strings.EqualFold(strings.TrimSpace(in.Scope), "project") {
+				if !projAvail {
+					return &jsonrpc.RPCError{Code: protocol.ErrCodeWorkspaceReq, Message: config.ErrNoProjectScope.Error()}
+				}
+				scope = config.ScopeProject
+			}
+			preview, mErr := h.PreviewMemoryCompact(ctx, scope)
+			if mErr != nil {
+				return mErr
+			}
+			info = preview
+		case "compactApply":
+			p, mErr := h.ApplyMemoryCompact(ctx)
+			if mErr != nil {
+				return mErr
+			}
+			info = fmt.Sprintf("Compacted memory in %s.", p)
+		case "compactAbort":
+			if mErr := h.AbortMemoryCompact(); mErr != nil {
+				return mErr
+			}
+			info = "Discarded pending memory compaction."
+		case "reload":
+			if mErr := h.ReloadSystemInstruction(ctx); mErr != nil {
+				return mErr
+			}
+			info = "Reloaded memory and system instruction."
+		case "constraintAdd":
+			text := strings.TrimSpace(in.Text)
+			if text == "" {
+				return &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: "text is required"}
+			}
+			if mErr := h.AddConstraint(text); mErr != nil {
+				return mErr
+			}
+			info = "Added standing constraint."
+		case "constraintsClear":
+			if mErr := h.ClearConstraints(); mErr != nil {
+				return mErr
+			}
+			info = "Cleared standing constraints."
+		case "setReadOnly":
+			if mErr := h.SetReadOnly(in.ReadOnly); mErr != nil {
+				return mErr
+			}
+			if in.ReadOnly {
+				info = "Read-only posture enabled for this session."
+			} else {
+				info = "Read-only posture disabled for this session."
+			}
+		default:
+			return &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: fmt.Sprintf("unknown memory action %q", in.Action)}
+		}
+		return nil
+	}); err != nil {
+		return nil, err
+	}
+	return protocol.OKResult{OK: true, Info: info}, nil
+}
+
+func (s *Server) handleHooksList(_ context.Context, raw json.RawMessage) (any, error) {
+	var in protocol.SessionIDParams
+	if err := json.Unmarshal(raw, &in); err != nil {
+		return nil, &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: err.Error()}
+	}
+	ms, err := s.lookupSession(in.SessionID)
+	if err != nil {
+		return nil, err
+	}
+	ms.opMu.Lock()
+	defer ms.opMu.Unlock()
+
+	h := ms.app.SlashHooks()
+	if h == nil {
+		return nil, fmt.Errorf("session hooks unavailable")
+	}
+	globalEnabled := true
+	if ms.eng != nil && ms.eng.Runner != nil {
+		if reg := ms.eng.Runner.HooksRegistry(); reg != nil {
+			globalEnabled = reg.IsGlobalEnabled()
+		}
+	}
+	list := h.HooksList()
+	items := make([]protocol.HookInfoItem, 0, len(list))
+	for _, info := range list {
+		items = append(items, protocol.HookInfoItem{
+			Event:       string(info.Event),
+			Matcher:     info.Matcher,
+			Sequential:  info.Sequential,
+			Name:        info.Name,
+			Command:     info.Command,
+			Source:      string(info.Source),
+			Enabled:     info.Enabled,
+			Trusted:     info.Trusted,
+			Timeout:     info.Timeout,
+			Description: info.Description,
+			RunsOn:      info.RunsOn,
+		})
+	}
+	return protocol.HooksListResult{
+		GlobalEnabled: globalEnabled,
+		Hooks:         items,
+	}, nil
+}
+
+func (s *Server) handleHooksMutate(ctx context.Context, raw json.RawMessage) (any, error) {
+	var in protocol.HooksMutateParams
+	if err := json.Unmarshal(raw, &in); err != nil {
+		return nil, &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: err.Error()}
+	}
+	ms, err := s.lookupSession(in.SessionID)
+	if err != nil {
+		return nil, err
+	}
+	h := ms.app.SlashHooks()
+	if h == nil {
+		return nil, fmt.Errorf("session hooks unavailable")
+	}
+	var info string
+	if err := ms.withIdleOp(func() error {
+		switch strings.TrimSpace(in.Action) {
+		case "enable":
+			name := strings.TrimSpace(in.Name)
+			if name == "" {
+				return &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: "name is required"}
+			}
+			h.SetHookEnabled(name, true)
+			info = fmt.Sprintf("Hook %q enabled.", name)
+		case "disable":
+			name := strings.TrimSpace(in.Name)
+			if name == "" {
+				return &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: "name is required"}
+			}
+			h.SetHookEnabled(name, false)
+			info = fmt.Sprintf("Hook %q disabled.", name)
+		case "enableAll":
+			h.SetHooksGlobalEnabled(true)
+			info = "All lifecycle hooks enabled."
+		case "disableAll":
+			h.SetHooksGlobalEnabled(false)
+			info = "All lifecycle hooks disabled."
+		case "trust":
+			name := strings.TrimSpace(in.Name)
+			if name == "" {
+				return &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: "name is required"}
+			}
+			if mErr := h.TrustHook(name); mErr != nil {
+				return mErr
+			}
+			info = fmt.Sprintf("Trusted project hook %q.", name)
+		case "trustAll":
+			if mErr := h.TrustAllHooks(); mErr != nil {
+				return mErr
+			}
+			info = "Trusted all project hooks for this workspace."
+		case "reload":
+			msg, mErr := h.ReloadHooks(ctx)
+			if mErr != nil {
+				return mErr
+			}
+			info = msg
+		case "test":
+			name := strings.TrimSpace(in.Name)
+			if name == "" {
+				return &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: "name is required"}
+			}
+			out, mErr := h.TestHook(ctx, name)
+			if mErr != nil {
+				return mErr
+			}
+			info = out
+		default:
+			return &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: fmt.Sprintf("unknown hooks action %q", in.Action)}
+		}
+		return nil
+	}); err != nil {
+		return nil, err
+	}
+	return protocol.OKResult{OK: true, Info: info}, nil
+}
+
+func (s *Server) handleCatalogGet(_ context.Context, raw json.RawMessage) (any, error) {
+	var in protocol.SessionIDParams
+	if err := json.Unmarshal(raw, &in); err != nil {
+		return nil, &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: err.Error()}
+	}
+	ms, err := s.lookupSession(in.SessionID)
+	if err != nil {
+		return nil, err
+	}
+	ms.opMu.Lock()
+	defer ms.opMu.Unlock()
+
+	h := ms.app.SlashHooks()
+	if h == nil {
+		return nil, fmt.Errorf("session hooks unavailable")
+	}
+	rawSkills := h.SkillList()
+	skillsOut := make([]protocol.SkillInfoItem, 0, len(rawSkills))
+	for _, sk := range rawSkills {
+		skillsOut = append(skillsOut, protocol.SkillInfoItem{
+			Name:          sk.Name,
+			Description:   sk.Description,
+			Location:      sk.Location,
+			Disabled:      sk.Disabled,
+			IsBuiltin:     sk.IsBuiltin,
+			ExtensionName: sk.ExtensionName,
+			ProjectScoped: sk.ProjectScoped,
+		})
+	}
+	rawAgents := h.AgentList()
+	agentsOut := make([]protocol.AgentInfoItem, 0, len(rawAgents))
+	for _, ag := range rawAgents {
+		agentsOut = append(agentsOut, protocol.AgentInfoItem{
+			Name:        ag.Name,
+			DisplayName: ag.DisplayName,
+			Description: ag.Description,
+			Kind:        ag.Kind,
+			Location:    ag.Location,
+		})
+	}
+	return protocol.CatalogGetResult{
+		SkillsEnabled: h.SkillsEnabled(),
+		Skills:        skillsOut,
+		Agents:        agentsOut,
+	}, nil
+}
+
+func (s *Server) handleCatalogReload(ctx context.Context, raw json.RawMessage) (any, error) {
+	var in protocol.CatalogReloadParams
+	if err := json.Unmarshal(raw, &in); err != nil {
+		return nil, &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: err.Error()}
+	}
+	ms, err := s.lookupSession(in.SessionID)
+	if err != nil {
+		return nil, err
+	}
+	h := ms.app.SlashHooks()
+	if h == nil {
+		return nil, fmt.Errorf("session hooks unavailable")
+	}
+	var parts []string
+	if err := ms.withIdleOp(func() error {
+		target := strings.ToLower(strings.TrimSpace(in.Target))
+		if target == "" {
+			target = "all"
+		}
+		switch target {
+		case "skills", "agents", "all":
+		default:
+			return &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: fmt.Sprintf("unknown catalog target %q", in.Target)}
+		}
+		if target == "skills" || target == "all" {
+			msg, rErr := h.ReloadSkills(ctx)
+			if rErr != nil {
+				return rErr
+			}
+			if msg != "" {
+				parts = append(parts, msg)
+			}
+		}
+		if target == "agents" || target == "all" {
+			summary, rErr := h.ReloadAgents(ctx)
+			if rErr != nil {
+				return rErr
+			}
+			parts = append(parts, fmt.Sprintf("Loaded %d local agent(s).", summary.TotalLoaded))
+		}
+		return nil
+	}); err != nil {
+		return nil, err
+	}
+	return protocol.OKResult{OK: true, Info: strings.Join(parts, " ")}, nil
 }

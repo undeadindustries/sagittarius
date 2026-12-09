@@ -106,6 +106,13 @@ const (
 	MethodPromptsSave   = "prompts/save"
 	MethodPromptsDelete = "prompts/delete"
 
+	MethodMemoryGet     = "memory/get"
+	MethodMemoryMutate  = "memory/mutate"
+	MethodHooksList     = "hooks/list"
+	MethodHooksMutate   = "hooks/mutate"
+	MethodCatalogGet    = "catalog/get"
+	MethodCatalogReload = "catalog/reload"
+
 	MethodBgProcList   = "bgproc/list"
 	MethodBgProcOutput = "bgproc/output"
 	MethodBgProcKill   = "bgproc/kill"

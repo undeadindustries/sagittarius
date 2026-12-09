@@ -55,6 +55,7 @@ type ServerForm struct {
 	Bearer      string
 	Timeout     string
 	Description string
+	RunsOn      string // "client" (default) | "host" (stdio only)
 	Trust       bool
 	Disabled    bool
 }

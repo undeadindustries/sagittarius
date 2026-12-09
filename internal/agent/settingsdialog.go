@@ -130,10 +130,30 @@ func readSettingScopeValue(s *config.Settings, activeProviderID, key string) str
 	switch key {
 	case "sagittarius.maxToolRounds":
 		return sagMaxRounds(s)
+	case "sagittarius.modelSwitchConfirmTokens":
+		if sag := sagOf(s); sag != nil {
+			return fmtPtrInt(sag.ModelSwitchConfirmTokens)
+		}
+		return ""
 	case "sagittarius.contextLimitPreferDiscovered":
 		return sagPreferDiscovered(s)
+	case "sagittarius.compression.model":
+		if sag := sagOf(s); sag != nil && sag.Compression != nil {
+			return sag.Compression.Model
+		}
+		return ""
 	case "sagittarius.defaultMode":
 		return sagDefaultMode(s)
+	case "sagittarius.update.autoCheck":
+		if sag := sagOf(s); sag != nil && sag.Update != nil {
+			return fmtPtrBool(sag.Update.AutoCheck)
+		}
+		return ""
+	case "sagittarius.readOnly":
+		if sag := sagOf(s); sag != nil {
+			return fmtPtrBool(sag.ReadOnly)
+		}
+		return ""
 	case "ui.launch":
 		return uiLaunch(s)
 	case config.DaemonTCPEnabledKey:
@@ -194,6 +214,56 @@ func readSettingScopeValue(s *config.Settings, activeProviderID, key string) str
 		return goalEvalModel(s)
 	case "sagittarius.goal.evaluatorTimeout":
 		return goalEvalTimeout(s)
+	case "sagittarius.goal.defaultBudget":
+		if sag := sagOf(s); sag != nil && sag.Goal != nil {
+			return fmtPtrInt(sag.Goal.DefaultBudget)
+		}
+		return ""
+	case "sagittarius.grill.specDir":
+		if sag := sagOf(s); sag != nil && sag.Grill != nil {
+			return sag.Grill.SpecDir
+		}
+		return ""
+	case "sagittarius.grill.maxQuestions":
+		if sag := sagOf(s); sag != nil && sag.Grill != nil {
+			return fmtPtrInt(sag.Grill.MaxQuestions)
+		}
+		return ""
+	case "sagittarius.grill.recommend":
+		if sag := sagOf(s); sag != nil && sag.Grill != nil {
+			return fmtPtrBool(sag.Grill.Recommend)
+		}
+		return ""
+	case "sagittarius.web.searchEnabled":
+		if sag := sagOf(s); sag != nil && sag.Web != nil {
+			return fmtPtrBool(sag.Web.SearchEnabled)
+		}
+		return ""
+	case "sagittarius.web.fetchEnabled":
+		if sag := sagOf(s); sag != nil && sag.Web != nil {
+			return fmtPtrBool(sag.Web.FetchEnabled)
+		}
+		return ""
+	case "sagittarius.web.directWebFetch":
+		if sag := sagOf(s); sag != nil && sag.Web != nil {
+			return fmtPtrBool(sag.Web.DirectWebFetch)
+		}
+		return ""
+	case "sagittarius.web.utilityModel":
+		if sag := sagOf(s); sag != nil && sag.Web != nil {
+			return sag.Web.UtilityModel
+		}
+		return ""
+	case "sagittarius.web.retryFetchErrors":
+		if sag := sagOf(s); sag != nil && sag.Web != nil {
+			return fmtPtrBool(sag.Web.RetryFetchErrors)
+		}
+		return ""
+	case "sagittarius.web.maxFetchBytes":
+		if sag := sagOf(s); sag != nil && sag.Web != nil {
+			return fmtPtrInt(sag.Web.MaxFetchBytes)
+		}
+		return ""
 	case "sagittarius.subagents.research.enabled":
 		return subResearchEnabled(s)
 	case "sagittarius.subagents.coding.enabled":
@@ -763,6 +833,108 @@ func applySettingValue(s *config.Settings, key, value string) error {
 			return fmt.Errorf("evaluatorTimeout must be an integer: %w", err)
 		}
 		ensureGoalConfig(s).EvaluatorTimeout = &n
+	case "sagittarius.goal.defaultBudget":
+		n, err := strconv.Atoi(value)
+		if err != nil {
+			return fmt.Errorf("defaultBudget must be an integer: %w", err)
+		}
+		if n < 0 {
+			return fmt.Errorf("defaultBudget must be >= 0 (0 = unlimited)")
+		}
+		ensureGoalConfig(s).DefaultBudget = &n
+	case "sagittarius.modelSwitchConfirmTokens":
+		n, err := strconv.Atoi(value)
+		if err != nil {
+			return fmt.Errorf("modelSwitchConfirmTokens must be an integer: %w", err)
+		}
+		if n < 0 {
+			return fmt.Errorf("modelSwitchConfirmTokens must be >= 0 (0 = disabled)")
+		}
+		if s.Sagittarius == nil {
+			s.Sagittarius = &config.SagittariusSettings{}
+		}
+		s.Sagittarius.ModelSwitchConfirmTokens = &n
+	case "sagittarius.compression.model":
+		if s.Sagittarius == nil {
+			s.Sagittarius = &config.SagittariusSettings{}
+		}
+		if s.Sagittarius.Compression == nil {
+			s.Sagittarius.Compression = &config.SagittariusUtilityConfig{}
+		}
+		s.Sagittarius.Compression.Model = strings.TrimSpace(value)
+	case "sagittarius.update.autoCheck":
+		b, err := strconv.ParseBool(value)
+		if err != nil {
+			return fmt.Errorf("update.autoCheck must be true/false: %w", err)
+		}
+		if s.Sagittarius == nil {
+			s.Sagittarius = &config.SagittariusSettings{}
+		}
+		if s.Sagittarius.Update == nil {
+			s.Sagittarius.Update = &config.SagittariusUpdateConfig{}
+		}
+		s.Sagittarius.Update.AutoCheck = &b
+	case "sagittarius.readOnly":
+		b, err := strconv.ParseBool(value)
+		if err != nil {
+			return fmt.Errorf("readOnly must be true/false: %w", err)
+		}
+		if s.Sagittarius == nil {
+			s.Sagittarius = &config.SagittariusSettings{}
+		}
+		s.Sagittarius.ReadOnly = &b
+	case "sagittarius.grill.specDir":
+		ensureGrillConfig(s).SpecDir = strings.TrimSpace(value)
+	case "sagittarius.grill.maxQuestions":
+		n, err := strconv.Atoi(value)
+		if err != nil {
+			return fmt.Errorf("grill.maxQuestions must be an integer: %w", err)
+		}
+		if n < 0 {
+			return fmt.Errorf("grill.maxQuestions must be >= 0 (0 = no cap)")
+		}
+		ensureGrillConfig(s).MaxQuestions = &n
+	case "sagittarius.grill.recommend":
+		b, err := strconv.ParseBool(value)
+		if err != nil {
+			return fmt.Errorf("grill.recommend must be true/false: %w", err)
+		}
+		ensureGrillConfig(s).Recommend = &b
+	case "sagittarius.web.searchEnabled":
+		b, err := strconv.ParseBool(value)
+		if err != nil {
+			return fmt.Errorf("web.searchEnabled must be true/false: %w", err)
+		}
+		ensureWebConfig(s).SearchEnabled = &b
+	case "sagittarius.web.fetchEnabled":
+		b, err := strconv.ParseBool(value)
+		if err != nil {
+			return fmt.Errorf("web.fetchEnabled must be true/false: %w", err)
+		}
+		ensureWebConfig(s).FetchEnabled = &b
+	case "sagittarius.web.directWebFetch":
+		b, err := strconv.ParseBool(value)
+		if err != nil {
+			return fmt.Errorf("web.directWebFetch must be true/false: %w", err)
+		}
+		ensureWebConfig(s).DirectWebFetch = &b
+	case "sagittarius.web.utilityModel":
+		ensureWebConfig(s).UtilityModel = strings.TrimSpace(value)
+	case "sagittarius.web.retryFetchErrors":
+		b, err := strconv.ParseBool(value)
+		if err != nil {
+			return fmt.Errorf("web.retryFetchErrors must be true/false: %w", err)
+		}
+		ensureWebConfig(s).RetryFetchErrors = &b
+	case "sagittarius.web.maxFetchBytes":
+		n, err := strconv.Atoi(value)
+		if err != nil {
+			return fmt.Errorf("web.maxFetchBytes must be an integer: %w", err)
+		}
+		if n <= 0 {
+			return fmt.Errorf("web.maxFetchBytes must be > 0")
+		}
+		ensureWebConfig(s).MaxFetchBytes = &n
 	default:
 		if provID, ok := parseProviderReasoningHistoryKey(key); ok {
 			return provider.SetProviderReasoningHistory(s, provID, value)
@@ -999,6 +1171,62 @@ func clearSettingValue(s *config.Settings, key string) error {
 		if s.Sagittarius != nil && s.Sagittarius.Goal != nil {
 			s.Sagittarius.Goal.EvaluatorTimeout = nil
 		}
+	case "sagittarius.goal.defaultBudget":
+		if s.Sagittarius != nil && s.Sagittarius.Goal != nil {
+			s.Sagittarius.Goal.DefaultBudget = nil
+		}
+	case "sagittarius.modelSwitchConfirmTokens":
+		if s.Sagittarius != nil {
+			s.Sagittarius.ModelSwitchConfirmTokens = nil
+		}
+	case "sagittarius.compression.model":
+		if s.Sagittarius != nil && s.Sagittarius.Compression != nil {
+			s.Sagittarius.Compression.Model = ""
+		}
+	case "sagittarius.update.autoCheck":
+		if s.Sagittarius != nil && s.Sagittarius.Update != nil {
+			s.Sagittarius.Update.AutoCheck = nil
+		}
+	case "sagittarius.readOnly":
+		if s.Sagittarius != nil {
+			s.Sagittarius.ReadOnly = nil
+		}
+	case "sagittarius.grill.specDir":
+		if s.Sagittarius != nil && s.Sagittarius.Grill != nil {
+			s.Sagittarius.Grill.SpecDir = ""
+		}
+	case "sagittarius.grill.maxQuestions":
+		if s.Sagittarius != nil && s.Sagittarius.Grill != nil {
+			s.Sagittarius.Grill.MaxQuestions = nil
+		}
+	case "sagittarius.grill.recommend":
+		if s.Sagittarius != nil && s.Sagittarius.Grill != nil {
+			s.Sagittarius.Grill.Recommend = nil
+		}
+	case "sagittarius.web.searchEnabled":
+		if s.Sagittarius != nil && s.Sagittarius.Web != nil {
+			s.Sagittarius.Web.SearchEnabled = nil
+		}
+	case "sagittarius.web.fetchEnabled":
+		if s.Sagittarius != nil && s.Sagittarius.Web != nil {
+			s.Sagittarius.Web.FetchEnabled = nil
+		}
+	case "sagittarius.web.directWebFetch":
+		if s.Sagittarius != nil && s.Sagittarius.Web != nil {
+			s.Sagittarius.Web.DirectWebFetch = nil
+		}
+	case "sagittarius.web.utilityModel":
+		if s.Sagittarius != nil && s.Sagittarius.Web != nil {
+			s.Sagittarius.Web.UtilityModel = ""
+		}
+	case "sagittarius.web.retryFetchErrors":
+		if s.Sagittarius != nil && s.Sagittarius.Web != nil {
+			s.Sagittarius.Web.RetryFetchErrors = nil
+		}
+	case "sagittarius.web.maxFetchBytes":
+		if s.Sagittarius != nil && s.Sagittarius.Web != nil {
+			s.Sagittarius.Web.MaxFetchBytes = nil
+		}
 	default:
 		if provID, ok := parseProviderReasoningHistoryKey(key); ok {
 			return provider.ClearProviderReasoningHistory(s, provID)
@@ -1039,6 +1267,26 @@ func ensureGoalConfig(s *config.Settings) *config.SagittariusGoalConfig {
 		s.Sagittarius.Goal = &config.SagittariusGoalConfig{}
 	}
 	return s.Sagittarius.Goal
+}
+
+func ensureGrillConfig(s *config.Settings) *config.SagittariusGrillConfig {
+	if s.Sagittarius == nil {
+		s.Sagittarius = &config.SagittariusSettings{}
+	}
+	if s.Sagittarius.Grill == nil {
+		s.Sagittarius.Grill = &config.SagittariusGrillConfig{}
+	}
+	return s.Sagittarius.Grill
+}
+
+func ensureWebConfig(s *config.Settings) *config.SagittariusWebConfig {
+	if s.Sagittarius == nil {
+		s.Sagittarius = &config.SagittariusSettings{}
+	}
+	if s.Sagittarius.Web == nil {
+		s.Sagittarius.Web = &config.SagittariusWebConfig{}
+	}
+	return s.Sagittarius.Web
 }
 
 func fmtBool(b bool) string { return strconv.FormatBool(b) }

@@ -4,6 +4,7 @@ import type {
   BgProcListResult,
   BgProcOutputResult,
   BootstrapResult,
+  CatalogGetResult,
   ChangesAcceptParams,
   ChangesAcceptResult,
   ChangesDiffParams,
@@ -58,6 +59,8 @@ import type {
   FsDownloadParams,
   FsDownloadResult,
   FsLocalOpenParams,
+  HooksListResult,
+  MemoryGetResult,
   FsPrepareDropParams,
   FsPrepareDropResult,
   FsUploadDroppedParams,
@@ -357,6 +360,7 @@ export const rpc = {
     wireFormat?: string;
     defaultModel?: string;
     defaultContextLimit?: number;
+    workspaceId?: string;
     apiKey?: string;
     isNew?: boolean;
   }): Promise<{ providerId: string }> {
@@ -534,6 +538,58 @@ export const rpc = {
   },
   promptsDelete(sessionId: string, name: string): Promise<OKResult> {
     return invoke<OKResult>("PromptsDelete", sessionId, name);
+  },
+
+  memoryGet(sessionId: string): Promise<MemoryGetResult> {
+    return invoke<MemoryGetResult>("MemoryGet", sessionId);
+  },
+  memoryMutate(params: {
+    sessionId: string;
+    action:
+      | "add"
+      | "remove"
+      | "compactPreview"
+      | "compactApply"
+      | "compactAbort"
+      | "reload"
+      | "constraintAdd"
+      | "constraintsClear"
+      | "setReadOnly";
+    scope?: string;
+    text?: string;
+    index?: number;
+    readOnly?: boolean;
+  }): Promise<OKResult> {
+    return invoke<OKResult>("MemoryMutate", params);
+  },
+
+  hooksList(sessionId: string): Promise<HooksListResult> {
+    return invoke<HooksListResult>("HooksList", sessionId);
+  },
+  hooksMutate(params: {
+    sessionId: string;
+    action:
+      | "enable"
+      | "disable"
+      | "enableAll"
+      | "disableAll"
+      | "trust"
+      | "trustAll"
+      | "reload"
+      | "test";
+    name?: string;
+  }): Promise<OKResult> {
+    return invoke<OKResult>("HooksMutate", params);
+  },
+
+  catalogGet(sessionId: string): Promise<CatalogGetResult> {
+    return invoke<CatalogGetResult>("CatalogGet", sessionId);
+  },
+  catalogReload(
+    sessionId: string,
+    target: "skills" | "agents" | "all",
+  ): Promise<OKResult> {
+    return invoke<OKResult>("CatalogReload", sessionId, target);
   },
 
   bgProcList(sessionId: string): Promise<BgProcListResult> {

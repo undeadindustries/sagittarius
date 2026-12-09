@@ -191,6 +191,13 @@ var daemonMethodPolicies = map[string]methodPolicy{
 	protocol.MethodPromptsSave:   {kind: policyCap, cap: tlsca.CapAdmin},
 	protocol.MethodPromptsDelete: {kind: policyCap, cap: tlsca.CapAdmin},
 
+	protocol.MethodMemoryGet:     {kind: policyCap, cap: tlsca.CapRead},
+	protocol.MethodMemoryMutate:  {kind: policyCap, cap: tlsca.CapAdmin},
+	protocol.MethodHooksList:     {kind: policyCap, cap: tlsca.CapRead},
+	protocol.MethodHooksMutate:   {kind: policyCap, cap: tlsca.CapAdmin},
+	protocol.MethodCatalogGet:    {kind: policyCap, cap: tlsca.CapRead},
+	protocol.MethodCatalogReload: {kind: policyCap, cap: tlsca.CapAdmin},
+
 	protocol.MethodBgProcList:   {kind: policyCap, cap: tlsca.CapRead},
 	protocol.MethodBgProcOutput: {kind: policyCap, cap: tlsca.CapRead},
 	protocol.MethodBgProcKill:   {kind: policyCap, cap: tlsca.CapPrompt},
