@@ -247,6 +247,8 @@ type Service struct {
 	unsavedEditors atomic.Int32
 	forceQuit      atomic.Bool
 
+	hotExit *hotExitStore
+
 	transferMu sync.Mutex
 	dropTokens map[string]*dropTokenEntry
 	uploadJobs map[string]context.CancelFunc
@@ -257,7 +259,7 @@ func New(launch LaunchFlags, version string) *Service {
 	if strings.TrimSpace(version) == "" {
 		version = "dev"
 	}
-	return &Service{
+	s := &Service{
 		version:          version,
 		clientID:         fmt.Sprintf("desktop-%d", os.Getpid()),
 		dial:             client.DialOrStartDaemon,
@@ -267,6 +269,18 @@ func New(launch LaunchFlags, version string) *Service {
 		tempSessions:     make(map[string]struct{}),
 		pendingApprovals: make(map[string]string),
 	}
+	s.hotExit = newHotExitStore(s.currentNow)
+	return s
+}
+
+func (s *Service) currentNow() time.Time {
+	s.mu.Lock()
+	fn := s.now
+	s.mu.Unlock()
+	if fn == nil {
+		return time.Now()
+	}
+	return fn()
 }
 
 // ShellHooks exposes native OS lifecycle and file-drop callbacks to the Wails
@@ -793,13 +807,9 @@ func (s *Service) Bootstrap(ctx context.Context) (*BootstrapResult, error) {
 func (s *Service) loadUIState() DesktopUIState {
 	s.uiStateMu.Lock()
 	defer s.uiStateMu.Unlock()
-	path, err := desktopUIStatePath()
+	st, err := loadDesktopUIState()
 	if err != nil {
-		return DesktopUIState{CollapsedProjects: []string{}, CollapsedHosts: []string{}, ShowArchivedProjects: []string{}}
-	}
-	st, err := loadUIStateFromPath(path)
-	if err != nil {
-		return DesktopUIState{CollapsedProjects: []string{}, CollapsedHosts: []string{}, ShowArchivedProjects: []string{}}
+		return emptyUIState()
 	}
 	return st
 }

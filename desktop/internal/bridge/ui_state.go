@@ -4,10 +4,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
+	"syscall"
 )
 
 const (
@@ -64,15 +67,64 @@ type DesktopUIState struct {
 	Panel *PanelUIState `json:"panel,omitempty"`
 }
 
-func desktopUIStatePath() (string, error) {
+// desktopStateDir returns the desktop state directory (<home>/.sagittarius),
+// matching pkg/client/paths.go so SAGITTARIUS_HOME overrides resolve to
+// $SAGITTARIUS_HOME/.sagittarius rather than writing directly into the parent.
+func desktopStateDir() (string, error) {
 	if env := strings.TrimSpace(os.Getenv(sagittariusHomeEnv)); env != "" {
-		return filepath.Join(env, desktopUIStateFile), nil
+		return filepath.Join(env, sagittariusDirName), nil
 	}
 	home, err := os.UserHomeDir()
 	if err != nil {
-		return "", fmt.Errorf("resolve user home for desktop ui state: %w", err)
+		return "", fmt.Errorf("resolve user home for desktop state dir: %w", err)
 	}
-	return filepath.Join(home, sagittariusDirName, desktopUIStateFile), nil
+	return filepath.Join(home, sagittariusDirName), nil
+}
+
+func desktopUIStatePath() (string, error) {
+	dir, err := desktopStateDir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(dir, desktopUIStateFile), nil
+}
+
+// loadDesktopUIState loads desktop-ui.json from desktopStateDir(). If it does
+// not yet exist and SAGITTARIUS_HOME is set with a legacy
+// $SAGITTARIUS_HOME/desktop-ui.json file, it migrates the legacy state to the
+// new path (leaving the legacy file intact on disk).
+func loadDesktopUIState() (DesktopUIState, error) {
+	newPath, err := desktopUIStatePath()
+	if err != nil {
+		return DesktopUIState{}, err
+	}
+	st, err := loadUIStateFromPathStrict(newPath)
+	if err == nil {
+		return st, nil
+	}
+	if !errors.Is(err, os.ErrNotExist) {
+		return DesktopUIState{}, err
+	}
+
+	if env := strings.TrimSpace(os.Getenv(sagittariusHomeEnv)); env != "" {
+		legacyPath := filepath.Join(env, desktopUIStateFile)
+		if legacySt, lErr := loadUIStateFromPathStrict(legacyPath); lErr == nil {
+			if sErr := saveUIStateToPath(newPath, legacySt); sErr != nil {
+				slog.Warn("desktop: migrate legacy ui state failed", "from", legacyPath, "to", newPath, "error", sErr)
+			}
+			return legacySt, nil
+		}
+	}
+
+	return emptyUIState(), nil
+}
+
+func emptyUIState() DesktopUIState {
+	return DesktopUIState{
+		CollapsedProjects:    []string{},
+		CollapsedHosts:       []string{},
+		ShowArchivedProjects: []string{},
+	}
 }
 
 func normalizeUIState(in DesktopUIState) DesktopUIState {
@@ -203,16 +255,9 @@ func normalizeKeyList(in []string) []string {
 	return out
 }
 
-func loadUIStateFromPath(path string) (DesktopUIState, error) {
+func loadUIStateFromPathStrict(path string) (DesktopUIState, error) {
 	raw, err := os.ReadFile(path)
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return DesktopUIState{
-				CollapsedProjects:    []string{},
-				CollapsedHosts:       []string{},
-				ShowArchivedProjects: []string{},
-			}, nil
-		}
 		return DesktopUIState{}, fmt.Errorf("read desktop ui state: %w", err)
 	}
 	var st DesktopUIState
@@ -242,17 +287,22 @@ func saveUIStateToPath(path string, st DesktopUIState) error {
 	cleanup := true
 	defer func() {
 		if cleanup {
+			// Best-effort removal of orphaned temp file on error path.
 			_ = os.Remove(tmpName)
 		}
 	}()
 
 	if err := tmp.Chmod(uiStateFilePerm); err != nil {
-		_ = tmp.Close()
+		_ = tmp.Close() // best-effort close before returning chmod error
 		return fmt.Errorf("chmod desktop ui state temp file: %w", err)
 	}
 	if _, err := tmp.Write(data); err != nil {
-		_ = tmp.Close()
+		_ = tmp.Close() // best-effort close before returning write error
 		return fmt.Errorf("write desktop ui state temp file: %w", err)
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close() // best-effort close before returning sync error
+		return fmt.Errorf("sync desktop ui state temp file: %w", err)
 	}
 	if err := tmp.Close(); err != nil {
 		return fmt.Errorf("close desktop ui state temp file: %w", err)
@@ -261,5 +311,38 @@ func saveUIStateToPath(path string, st DesktopUIState) error {
 		return fmt.Errorf("replace desktop ui state file: %w", err)
 	}
 	cleanup = false
+	if err := syncDir(dir); err != nil {
+		return fmt.Errorf("sync desktop ui state dir: %w", err)
+	}
+	return nil
+}
+
+// syncDir flushes directory metadata after an atomic rename so the new entry
+// survives power loss. Filesystems and platforms that do not support syncing
+// directory handles (such as Windows or filesystems returning EINVAL/ENOSYS/EBADF)
+// are treated as best-effort no-ops.
+func syncDir(dir string) error {
+	if runtime.GOOS == "windows" {
+		return nil
+	}
+	f, err := os.Open(dir)
+	if err != nil {
+		return nil
+	}
+	syncErr := f.Sync()
+	closeErr := f.Close()
+	if syncErr != nil {
+		if errors.Is(syncErr, syscall.EINVAL) ||
+			errors.Is(syncErr, syscall.ENOSYS) ||
+			errors.Is(syncErr, syscall.EBADF) ||
+			errors.Is(syncErr, syscall.EPERM) ||
+			errors.Is(syncErr, os.ErrPermission) {
+			return nil
+		}
+		return fmt.Errorf("sync directory %q: %w", dir, syncErr)
+	}
+	if closeErr != nil {
+		return fmt.Errorf("close directory %q after sync: %w", dir, closeErr)
+	}
 	return nil
 }

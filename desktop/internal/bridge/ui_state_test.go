@@ -41,7 +41,16 @@ func TestUIStateRoundTripAndNormalization(t *testing.T) {
 		t.Fatalf("reloaded ShowArchivedProjects = %v, want %v", reloaded.ShowArchivedProjects, wantArch)
 	}
 
-	info, err := os.Stat(filepath.Join(home, desktopUIStateFile))
+	stateDir := filepath.Join(home, sagittariusDirName)
+	dirInfo, err := os.Stat(stateDir)
+	if err != nil {
+		t.Fatalf("stat state dir: %v", err)
+	}
+	if perm := dirInfo.Mode().Perm(); perm != uiStateDirPerm {
+		t.Fatalf("dir perm = %o, want %o", perm, uiStateDirPerm)
+	}
+
+	info, err := os.Stat(filepath.Join(stateDir, desktopUIStateFile))
 	if err != nil {
 		t.Fatalf("stat state file: %v", err)
 	}
@@ -110,5 +119,59 @@ func TestUIStatePanelOrderAndLRUEviction(t *testing.T) {
 	}
 	if !slices.Equal(newest.Expanded, []string{"src/a", "src/z"}) {
 		t.Fatalf("Expanded = %v, want [src/a src/z]", newest.Expanded)
+	}
+}
+
+func TestUIStateLegacyMigration(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv(sagittariusHomeEnv, home)
+
+	legacyPath := filepath.Join(home, desktopUIStateFile)
+	legacyJSON := `{"collapsedProjects":["/srv/proj-a"],"collapsedHosts":["host1"],"showArchivedProjects":[]}` + "\n"
+	if err := os.WriteFile(legacyPath, []byte(legacyJSON), 0o600); err != nil {
+		t.Fatalf("write legacy ui state: %v", err)
+	}
+
+	svc := New(LaunchFlags{}, "test")
+	got := svc.loadUIState()
+	if !slices.Equal(got.CollapsedProjects, []string{"/srv/proj-a"}) {
+		t.Fatalf("migrated CollapsedProjects = %v, want [/srv/proj-a]", got.CollapsedProjects)
+	}
+	if !slices.Equal(got.CollapsedHosts, []string{"host1"}) {
+		t.Fatalf("migrated CollapsedHosts = %v, want [host1]", got.CollapsedHosts)
+	}
+
+	// New file should now exist with 0700 dir and 0600 file permissions.
+	newDir := filepath.Join(home, sagittariusDirName)
+	newPath := filepath.Join(newDir, desktopUIStateFile)
+	dirInfo, err := os.Stat(newDir)
+	if err != nil {
+		t.Fatalf("stat migrated dir: %v", err)
+	}
+	if perm := dirInfo.Mode().Perm(); perm != uiStateDirPerm {
+		t.Fatalf("migrated dir perm = %o, want %o", perm, uiStateDirPerm)
+	}
+	fileInfo, err := os.Stat(newPath)
+	if err != nil {
+		t.Fatalf("stat migrated file: %v", err)
+	}
+	if perm := fileInfo.Mode().Perm(); perm != uiStateFilePerm {
+		t.Fatalf("migrated file perm = %o, want %o", perm, uiStateFilePerm)
+	}
+
+	// Legacy file must remain intact on disk.
+	if _, err := os.Stat(legacyPath); err != nil {
+		t.Fatalf("legacy file should be left in place: %v", err)
+	}
+
+	// Subsequent loads must read the new path rather than re-migrating legacy.
+	if err := svc.SaveUIState(DesktopUIState{
+		CollapsedProjects: []string{"/srv/proj-b"},
+	}); err != nil {
+		t.Fatalf("SaveUIState after migration: %v", err)
+	}
+	reloaded := svc.loadUIState()
+	if !slices.Equal(reloaded.CollapsedProjects, []string{"/srv/proj-b"}) {
+		t.Fatalf("reloaded CollapsedProjects = %v, want [/srv/proj-b]", reloaded.CollapsedProjects)
 	}
 }
