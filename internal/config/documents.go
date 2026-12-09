@@ -919,7 +919,90 @@ func mergeSagittarius(global, project *SagittariusSettings) *SagittariusSettings
 	merged.Sessions = mergeSessionsConfig(global.Sessions, project.Sessions)
 	merged.Chat = mergeChatConfig(global.Chat, project.Chat)
 	merged.Debug = mergeDebugConfig(global.Debug, project.Debug)
-	// Web, Tools, Compression, Subagents: global-only in Phase 1.
+	// ReadOnly, Compression, Tools, Goal, Grill, and Web are exposed with a
+	// Project scope in the Settings modal, so a project override must win here;
+	// otherwise the saved project value is silently ignored by every consumer
+	// that reads the merged snapshot.
+	merged.ReadOnly = overlayPtr(global.ReadOnly, project.ReadOnly)
+	merged.Compression = mergeUtilityConfig(global.Compression, project.Compression)
+	merged.Tools = mergeUtilityConfig(global.Tools, project.Tools)
+	merged.Goal = mergeGoalConfig(global.Goal, project.Goal)
+	merged.Grill = mergeGrillConfig(global.Grill, project.Grill)
+	merged.Web = mergeWebConfig(global.Web, project.Web)
+	return &merged
+}
+
+// mergeUtilityConfig overlays a project utility-model override (compression or
+// tools) field-by-field so an empty project Model keeps the global pin.
+func mergeUtilityConfig(global, project *SagittariusUtilityConfig) *SagittariusUtilityConfig {
+	if project == nil {
+		return global
+	}
+	if global == nil {
+		return project
+	}
+	merged := *global
+	merged.Model = overlayStr(global.Model, project.Model)
+	merged.Extra = mergeRaw(global.Extra, project.Extra)
+	return &merged
+}
+
+// mergeGoalConfig overlays /goal parameters field-by-field. The evaluator
+// provider and model are a pair, so a project that pins an evaluator model
+// replaces both rather than mixing a project model with a global provider.
+func mergeGoalConfig(global, project *SagittariusGoalConfig) *SagittariusGoalConfig {
+	if project == nil {
+		return global
+	}
+	if global == nil {
+		return project
+	}
+	merged := *global
+	merged.MaxTurns = overlayPtr(global.MaxTurns, project.MaxTurns)
+	if project.EvaluatorModel != "" {
+		merged.EvaluatorProvider = project.EvaluatorProvider
+		merged.EvaluatorModel = project.EvaluatorModel
+	}
+	merged.EvaluatorTimeout = overlayPtr(global.EvaluatorTimeout, project.EvaluatorTimeout)
+	merged.DefaultBudget = overlayPtr(global.DefaultBudget, project.DefaultBudget)
+	merged.Extra = mergeRaw(global.Extra, project.Extra)
+	return &merged
+}
+
+// mergeGrillConfig overlays /grill parameters field-by-field so a project can
+// redirect the spec directory without restating the global question cap.
+func mergeGrillConfig(global, project *SagittariusGrillConfig) *SagittariusGrillConfig {
+	if project == nil {
+		return global
+	}
+	if global == nil {
+		return project
+	}
+	merged := *global
+	merged.SpecDir = overlayStr(global.SpecDir, project.SpecDir)
+	merged.MaxQuestions = overlayPtr(global.MaxQuestions, project.MaxQuestions)
+	merged.Recommend = overlayPtr(global.Recommend, project.Recommend)
+	merged.Extra = mergeRaw(global.Extra, project.Extra)
+	return &merged
+}
+
+// mergeWebConfig overlays web_search/web_fetch settings field-by-field so a
+// project can, for example, disable fetch while inheriting the global byte cap.
+func mergeWebConfig(global, project *SagittariusWebConfig) *SagittariusWebConfig {
+	if project == nil {
+		return global
+	}
+	if global == nil {
+		return project
+	}
+	merged := *global
+	merged.SearchEnabled = overlayPtr(global.SearchEnabled, project.SearchEnabled)
+	merged.FetchEnabled = overlayPtr(global.FetchEnabled, project.FetchEnabled)
+	merged.DirectWebFetch = overlayPtr(global.DirectWebFetch, project.DirectWebFetch)
+	merged.UtilityModel = overlayStr(global.UtilityModel, project.UtilityModel)
+	merged.RetryFetchErrors = overlayPtr(global.RetryFetchErrors, project.RetryFetchErrors)
+	merged.MaxFetchBytes = overlayPtr(global.MaxFetchBytes, project.MaxFetchBytes)
+	merged.Extra = mergeRaw(global.Extra, project.Extra)
 	return &merged
 }
 

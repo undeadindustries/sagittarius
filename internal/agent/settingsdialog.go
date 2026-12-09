@@ -254,11 +254,6 @@ func readSettingScopeValue(s *config.Settings, activeProviderID, key string) str
 			return sag.Web.UtilityModel
 		}
 		return ""
-	case "sagittarius.web.retryFetchErrors":
-		if sag := sagOf(s); sag != nil && sag.Web != nil {
-			return fmtPtrBool(sag.Web.RetryFetchErrors)
-		}
-		return ""
 	case "sagittarius.web.maxFetchBytes":
 		if sag := sagOf(s); sag != nil && sag.Web != nil {
 			return fmtPtrInt(sag.Web.MaxFetchBytes)
@@ -920,12 +915,6 @@ func applySettingValue(s *config.Settings, key, value string) error {
 		ensureWebConfig(s).DirectWebFetch = &b
 	case "sagittarius.web.utilityModel":
 		ensureWebConfig(s).UtilityModel = strings.TrimSpace(value)
-	case "sagittarius.web.retryFetchErrors":
-		b, err := strconv.ParseBool(value)
-		if err != nil {
-			return fmt.Errorf("web.retryFetchErrors must be true/false: %w", err)
-		}
-		ensureWebConfig(s).RetryFetchErrors = &b
 	case "sagittarius.web.maxFetchBytes":
 		n, err := strconv.Atoi(value)
 		if err != nil {
@@ -1218,10 +1207,6 @@ func clearSettingValue(s *config.Settings, key string) error {
 	case "sagittarius.web.utilityModel":
 		if s.Sagittarius != nil && s.Sagittarius.Web != nil {
 			s.Sagittarius.Web.UtilityModel = ""
-		}
-	case "sagittarius.web.retryFetchErrors":
-		if s.Sagittarius != nil && s.Sagittarius.Web != nil {
-			s.Sagittarius.Web.RetryFetchErrors = nil
 		}
 	case "sagittarius.web.maxFetchBytes":
 		if s.Sagittarius != nil && s.Sagittarius.Web != nil {

@@ -123,6 +123,13 @@ type App struct {
 	// workspace. nil until the first CompleteMention call.
 	mentions        *atmention.Index
 	remoteHostState func() string
+	// readOnlySettingMu guards readOnlySetting, the last sagittarius.readOnly
+	// value RebuildRunner observed. RebuildRunner also fires on mode switches and
+	// model picks, so it applies the setting to the live posture only when the
+	// setting itself changed; otherwise a session-scoped /readonly toggle would be
+	// clobbered by every unrelated rebuild.
+	readOnlySettingMu sync.Mutex
+	readOnlySetting   bool
 }
 
 // NewApp wraps runner for interactive use and exposes footer metadata.
@@ -162,8 +169,32 @@ func NewApp(cfg AppConfig) *App {
 		},
 	}
 	app.status.Detail = systemPromptStatusDetail(cfg.Runner, app.effectiveSettings())
+	app.readOnlySetting = config.ResolveReadOnly(app.effectiveSettings(), false)
 	app.deps.Hooks = &appHooks{app: app}
 	return app
+}
+
+// syncReadOnlySetting applies a changed sagittarius.readOnly setting to the
+// live runner so a Settings save takes effect without a restart. It is a no-op
+// when the setting is unchanged, preserving any session-scoped /readonly toggle.
+// The mutex covers only the compare-and-swap; SetReadOnly may write the session
+// JSONL, so it runs after the lock is released.
+func (a *App) syncReadOnlySetting(s *config.Settings) error {
+	if a == nil || a.runner == nil {
+		return nil
+	}
+	want := config.ResolveReadOnly(s, false)
+	a.readOnlySettingMu.Lock()
+	changed := want != a.readOnlySetting
+	a.readOnlySetting = want
+	a.readOnlySettingMu.Unlock()
+	if !changed {
+		return nil
+	}
+	if err := a.runner.SetReadOnly(want); err != nil {
+		return fmt.Errorf("apply sagittarius.readOnly=%t: %w", want, err)
+	}
+	return nil
 }
 
 // HandleInput implements ui.App. Bang (`!` / `/run`) and slash commands are
@@ -901,6 +932,12 @@ func (h *appHooks) RebuildRunner(ctx context.Context) (string, string, error) {
 	// rebuilt only when a toggle actually changed, keeping mode switches and
 	// model picks free of registry churn.
 	h.app.refreshBuiltinToolToggles(effectiveSettings)
+	// The posture is already live in memory when SetReadOnly fails; only the
+	// session-record write failed. Log it like the registry rebuild above rather
+	// than aborting a rebuild whose generator and endpoint are already applied.
+	if err := h.app.syncReadOnlySetting(effectiveSettings); err != nil {
+		slog.Warn("apply read-only setting after settings change", "error", err)
+	}
 
 	resolvedModel := h.app.runner.Model()
 

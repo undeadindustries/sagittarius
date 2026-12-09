@@ -139,13 +139,48 @@ func TestOverlayRPCConformance(t *testing.T) {
 			ProviderID:   "local-vllm",
 			DisplayName:  "Local vLLM",
 			BaseURL:      llm.URL + "/v1",
-			APIKeyEnvVar: "OVERLAY_TEST_KEY",
+			APIKeyEnvVar: stringPtr("OVERLAY_TEST_KEY"),
 			WireFormat:   "openai-chat",
 			DefaultModel: "mock-alpha",
 			IsNew:        true,
 		})
 		if err != nil || saved.ProviderID != "local-vllm" {
 			t.Fatalf("ProvidersSaveCustom = %+v, err=%v", saved, err)
+		}
+		if got := customProviderEnvVar(t, cli, sess.SessionID, "local-vllm"); got != "OVERLAY_TEST_KEY" {
+			t.Fatalf("apiKeyEnvVar after add = %q, want OVERLAY_TEST_KEY", got)
+		}
+
+		// An update that omits apiKeyEnvVar (nil) must leave it unchanged.
+		if _, err := cli.ProvidersSaveCustom(ctx, protocol.ProvidersSaveCustomParams{
+			SessionID:   sess.SessionID,
+			ProviderID:  "local-vllm",
+			DisplayName: "Local vLLM (renamed)",
+		}); err != nil {
+			t.Fatalf("ProvidersSaveCustom(rename): %v", err)
+		}
+		if got := customProviderEnvVar(t, cli, sess.SessionID, "local-vllm"); got != "OVERLAY_TEST_KEY" {
+			t.Fatalf("apiKeyEnvVar after nil update = %q, want unchanged OVERLAY_TEST_KEY", got)
+		}
+
+		// An explicit "" must clear it.
+		if _, err := cli.ProvidersSaveCustom(ctx, protocol.ProvidersSaveCustomParams{
+			SessionID:    sess.SessionID,
+			ProviderID:   "local-vllm",
+			APIKeyEnvVar: stringPtr(""),
+		}); err != nil {
+			t.Fatalf("ProvidersSaveCustom(clear env var): %v", err)
+		}
+		if got := customProviderEnvVar(t, cli, sess.SessionID, "local-vllm"); got != "" {
+			t.Fatalf("apiKeyEnvVar after clear = %q, want empty", got)
+		}
+		// Restore it so the rest of the flow runs against the original definition.
+		if _, err := cli.ProvidersSaveCustom(ctx, protocol.ProvidersSaveCustomParams{
+			SessionID:    sess.SessionID,
+			ProviderID:   "local-vllm",
+			APIKeyEnvVar: stringPtr("OVERLAY_TEST_KEY"),
+		}); err != nil {
+			t.Fatalf("ProvidersSaveCustom(restore env var): %v", err)
 		}
 
 		if err := cli.ProvidersCurate(ctx, protocol.ProvidersCurateParams{
@@ -451,4 +486,27 @@ func TestOverlayRPCConformance(t *testing.T) {
 			t.Fatalf("CatalogReload: %v", err)
 		}
 	})
+}
+
+// stringPtr returns a pointer to v for the clearable *string protocol fields.
+func stringPtr(v string) *string { return &v }
+
+// customProviderEnvVar returns the apiKeyEnvVar the daemon reports for a custom
+// provider, failing the test when the provider or its definition is missing.
+func customProviderEnvVar(t *testing.T, cli *client.Client, sessionID, providerID string) string {
+	t.Helper()
+	list, err := cli.ProvidersList(context.Background(), sessionID)
+	if err != nil {
+		t.Fatalf("ProvidersList: %v", err)
+	}
+	for _, p := range list.Providers {
+		if p.ID == providerID {
+			if p.CustomDef == nil {
+				t.Fatalf("provider %q has no customDef", providerID)
+			}
+			return p.CustomDef.APIKeyEnvVar
+		}
+	}
+	t.Fatalf("provider %q not in ProvidersList", providerID)
+	return ""
 }

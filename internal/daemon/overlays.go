@@ -220,15 +220,41 @@ func (ms *managedSession) withIdleOp(fn func() error) error {
 	defer ms.opMu.Unlock()
 
 	if ms.HasActiveTurn() {
-		return &jsonrpc.RPCError{
-			Code:    protocol.ErrCodeTurnInProgress,
-			Message: "cannot modify session configuration while a turn is in progress",
-		}
+		return errTurnInProgress()
 	}
 	if err := fn(); err != nil {
 		return err
 	}
 	ms.emitCurrentStatus()
+	return nil
+}
+
+// errTurnInProgress is the RPC error for a configuration request that arrives
+// while a turn is running.
+func errTurnInProgress() *jsonrpc.RPCError {
+	return &jsonrpc.RPCError{
+		Code:    protocol.ErrCodeTurnInProgress,
+		Message: "cannot modify session configuration while a turn is in progress",
+	}
+}
+
+// ensureIdle checks, under opMu, that the session is warm and no turn is
+// active, then releases opMu before returning. Slow operations (an LLM call for
+// a memory compaction preview, a user hook subprocess) call it instead of
+// withIdleOp so they do not hold opMu for seconds and stall every other
+// overlay request on the session; this mirrors handleProvidersDiscover and
+// handleProvidersTest, which run their network I/O without opMu. The check is
+// advisory: a turn may start once opMu is released, which is acceptable for
+// read-only previews and tests that change no session configuration.
+func (ms *managedSession) ensureIdle() error {
+	if err := ms.waitWarmup(ms.ctx); err != nil {
+		return err
+	}
+	ms.opMu.Lock()
+	defer ms.opMu.Unlock()
+	if ms.HasActiveTurn() {
+		return errTurnInProgress()
+	}
 	return nil
 }
 
@@ -438,11 +464,11 @@ func (s *Server) handleProvidersSaveCustom(ctx context.Context, raw json.RawMess
 			def := config.CustomProviderDefinition{
 				DisplayName:         strings.TrimSpace(in.DisplayName),
 				BaseURL:             strings.TrimSpace(in.BaseURL),
-				APIKeyEnvVar:        strings.TrimSpace(in.APIKeyEnvVar),
+				APIKeyEnvVar:        strings.TrimSpace(derefString(in.APIKeyEnvVar)),
 				WireFormat:          wf,
 				DefaultModel:        strings.TrimSpace(in.DefaultModel),
 				DefaultContextLimit: ctxLimPtr,
-				WorkspaceID:         strings.TrimSpace(in.WorkspaceID),
+				WorkspaceID:         strings.TrimSpace(derefString(in.WorkspaceID)),
 			}
 			hadActive := strings.TrimSpace(deps.ActiveProviderID()) != ""
 			if err := deps.AddCustomProvider(ctx, id, def, in.APIKey); err != nil {
@@ -457,20 +483,9 @@ func (s *Server) handleProvidersSaveCustom(ctx context.Context, raw json.RawMess
 		if id == "" {
 			return &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: "providerId is required"}
 		}
-		updates := [][2]string{
-			{"displayName", in.DisplayName},
-			{"baseUrl", in.BaseURL},
-			{"apiKeyEnvVar", in.APIKeyEnvVar},
-			{"wireFormat", in.WireFormat},
-			{"defaultModel", in.DefaultModel},
-			{"workspaceId", in.WorkspaceID},
-		}
-		for _, kv := range updates {
-			if strings.TrimSpace(kv[1]) == "" {
-				continue
-			}
-			if uErr := deps.UpdateCustomDefinition(ctx, id, kv[0], kv[1]); uErr != nil {
-				return uErr
+		for _, u := range customDefinitionUpdates(in) {
+			if uErr := deps.UpdateCustomDefinition(ctx, id, u.field, u.value); uErr != nil {
+				return fmt.Errorf("update custom provider %q %s: %w", id, u.field, uErr)
 			}
 		}
 		if strings.TrimSpace(in.APIKey) != "" {
@@ -483,6 +498,48 @@ func (s *Server) handleProvidersSaveCustom(ctx context.Context, raw json.RawMess
 		return nil, err
 	}
 	return protocol.ProvidersSaveCustomResult{ProviderID: id}, nil
+}
+
+// customDefinitionUpdate is one field write against a custom provider definition.
+type customDefinitionUpdate struct {
+	field string
+	value string
+}
+
+// customDefinitionUpdates turns a providers/save_custom update request into the
+// ordered field writes to apply. Required or self-defaulting fields
+// (displayName, baseUrl, wireFormat, defaultModel) are skipped when blank so a
+// partial request cannot wipe them. The clearable pointer fields (apiKeyEnvVar,
+// workspaceId) are skipped only when absent; an explicit "" is forwarded so
+// provider.UpdateCustomProviderDefinition clears the stored value.
+func customDefinitionUpdates(in protocol.ProvidersSaveCustomParams) []customDefinitionUpdate {
+	var out []customDefinitionUpdate
+	skipBlank := func(field, value string) {
+		if strings.TrimSpace(value) != "" {
+			out = append(out, customDefinitionUpdate{field: field, value: value})
+		}
+	}
+	skipAbsent := func(field string, value *string) {
+		if value != nil {
+			out = append(out, customDefinitionUpdate{field: field, value: *value})
+		}
+	}
+	skipBlank("displayName", in.DisplayName)
+	skipBlank("baseUrl", in.BaseURL)
+	skipAbsent("apiKeyEnvVar", in.APIKeyEnvVar)
+	skipBlank("wireFormat", in.WireFormat)
+	skipBlank("defaultModel", in.DefaultModel)
+	skipAbsent("workspaceId", in.WorkspaceID)
+	return out
+}
+
+// derefString reads a clearable protocol pointer field where nil and "" mean
+// the same thing (a brand-new definition has nothing to preserve).
+func derefString(p *string) string {
+	if p == nil {
+		return ""
+	}
+	return *p
 }
 
 func (s *Server) handleProvidersRemoveCustom(ctx context.Context, raw json.RawMessage) (any, error) {
@@ -1480,20 +1537,34 @@ func (s *Server) handleMemoryMutate(ctx context.Context, raw json.RawMessage) (a
 		return nil, fmt.Errorf("session hooks unavailable")
 	}
 	projAvail := ms.app.SettingsDialogDeps().ProjectAvailable()
+	action := strings.TrimSpace(in.Action)
+	if action == memoryActionCompactPreview {
+		// The preview is an LLM call that can take many seconds, so it must not
+		// run under opMu (see ensureIdle).
+		scope, sErr := memoryScope(in.Scope, projAvail)
+		if sErr != nil {
+			return nil, sErr
+		}
+		if iErr := ms.ensureIdle(); iErr != nil {
+			return nil, iErr
+		}
+		preview, mErr := h.PreviewMemoryCompact(ctx, scope)
+		if mErr != nil {
+			return nil, mErr
+		}
+		return protocol.OKResult{OK: true, Info: preview}, nil
+	}
 	var info string
 	if err := ms.withIdleOp(func() error {
-		switch strings.TrimSpace(in.Action) {
+		switch action {
 		case "add":
 			text := strings.TrimSpace(in.Text)
 			if text == "" {
 				return &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: "text is required"}
 			}
-			scope := config.ScopeGlobal
-			if strings.EqualFold(strings.TrimSpace(in.Scope), "project") {
-				if !projAvail {
-					return &jsonrpc.RPCError{Code: protocol.ErrCodeWorkspaceReq, Message: config.ErrNoProjectScope.Error()}
-				}
-				scope = config.ScopeProject
+			scope, sErr := memoryScope(in.Scope, projAvail)
+			if sErr != nil {
+				return sErr
 			}
 			p, mErr := h.AddMemory(ctx, text, scope)
 			if mErr != nil {
@@ -1509,19 +1580,6 @@ func (s *Server) handleMemoryMutate(ctx context.Context, raw json.RawMessage) (a
 				return mErr
 			}
 			info = fmt.Sprintf("Removed memory: %s", removed)
-		case "compactPreview":
-			scope := config.ScopeGlobal
-			if strings.EqualFold(strings.TrimSpace(in.Scope), "project") {
-				if !projAvail {
-					return &jsonrpc.RPCError{Code: protocol.ErrCodeWorkspaceReq, Message: config.ErrNoProjectScope.Error()}
-				}
-				scope = config.ScopeProject
-			}
-			preview, mErr := h.PreviewMemoryCompact(ctx, scope)
-			if mErr != nil {
-				return mErr
-			}
-			info = preview
 		case "compactApply":
 			p, mErr := h.ApplyMemoryCompact(ctx)
 			if mErr != nil {
@@ -1569,6 +1627,25 @@ func (s *Server) handleMemoryMutate(ctx context.Context, raw json.RawMessage) (a
 		return nil, err
 	}
 	return protocol.OKResult{OK: true, Info: info}, nil
+}
+
+// memoryActionCompactPreview and hooksActionTest name the memory/mutate and
+// hooks/mutate actions that do slow I/O and therefore run outside opMu.
+const (
+	memoryActionCompactPreview = "compactPreview"
+	hooksActionTest            = "test"
+)
+
+// memoryScope maps the wire scope of a memory/mutate request to a settings
+// scope. Anything but "project" is global; project requires a workspace.
+func memoryScope(raw string, projectAvailable bool) (config.SettingScope, error) {
+	if !strings.EqualFold(strings.TrimSpace(raw), "project") {
+		return config.ScopeGlobal, nil
+	}
+	if !projectAvailable {
+		return config.ScopeGlobal, &jsonrpc.RPCError{Code: protocol.ErrCodeWorkspaceReq, Message: config.ErrNoProjectScope.Error()}
+	}
+	return config.ScopeProject, nil
 }
 
 func (s *Server) handleHooksList(_ context.Context, raw json.RawMessage) (any, error) {
@@ -1629,9 +1706,26 @@ func (s *Server) handleHooksMutate(ctx context.Context, raw json.RawMessage) (an
 	if h == nil {
 		return nil, fmt.Errorf("session hooks unavailable")
 	}
+	action := strings.TrimSpace(in.Action)
+	if action == hooksActionTest {
+		// A hook test runs a user subprocess bounded only by the hook timeout,
+		// so it must not run under opMu (see ensureIdle).
+		name := strings.TrimSpace(in.Name)
+		if name == "" {
+			return nil, &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: "name is required"}
+		}
+		if iErr := ms.ensureIdle(); iErr != nil {
+			return nil, iErr
+		}
+		out, mErr := h.TestHook(ctx, name)
+		if mErr != nil {
+			return nil, mErr
+		}
+		return protocol.OKResult{OK: true, Info: out}, nil
+	}
 	var info string
 	if err := ms.withIdleOp(func() error {
-		switch strings.TrimSpace(in.Action) {
+		switch action {
 		case "enable":
 			name := strings.TrimSpace(in.Name)
 			if name == "" {
@@ -1672,16 +1766,6 @@ func (s *Server) handleHooksMutate(ctx context.Context, raw json.RawMessage) (an
 				return mErr
 			}
 			info = msg
-		case "test":
-			name := strings.TrimSpace(in.Name)
-			if name == "" {
-				return &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: "name is required"}
-			}
-			out, mErr := h.TestHook(ctx, name)
-			if mErr != nil {
-				return mErr
-			}
-			info = out
 		default:
 			return &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: fmt.Sprintf("unknown hooks action %q", in.Action)}
 		}

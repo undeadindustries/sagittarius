@@ -336,12 +336,6 @@
     "kind": "string"
   },
   {
-    "key": "sagittarius.web.retryFetchErrors",
-    "label": "Retry web fetch errors",
-    "kind": "bool",
-    "defaultValue": "false"
-  },
-  {
     "key": "sagittarius.web.maxFetchBytes",
     "label": "Max web fetch bytes",
     "kind": "int",

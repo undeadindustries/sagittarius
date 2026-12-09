@@ -90,18 +90,26 @@ type ProvidersSwitchParams struct {
 
 // ProvidersSaveCustomParams creates or updates a custom provider definition.
 // APIKey is write-only and stored in the credentials backend when non-empty.
+//
+// APIKeyEnvVar and WorkspaceID are optional-but-clearable on update, so they
+// are pointers: absent (nil) leaves the stored value unchanged, while an
+// explicit "" clears it. A plain string could not tell "the user emptied this
+// field" from "the client did not send it". The other string fields keep
+// skip-when-empty semantics because the definition cannot be valid without
+// them (baseUrl, wireFormat) or an empty value already has a fallback
+// (displayName falls back to the provider id).
 type ProvidersSaveCustomParams struct {
-	SessionID           string `json:"sessionId"`
-	ProviderID          string `json:"providerId,omitempty"`
-	DisplayName         string `json:"displayName,omitempty"`
-	BaseURL             string `json:"baseUrl,omitempty"`
-	APIKeyEnvVar        string `json:"apiKeyEnvVar,omitempty"`
-	WireFormat          string `json:"wireFormat,omitempty"`
-	DefaultModel        string `json:"defaultModel,omitempty"`
-	DefaultContextLimit int    `json:"defaultContextLimit,omitempty"`
-	WorkspaceID         string `json:"workspaceId,omitempty"`
-	APIKey              string `json:"apiKey,omitempty"`
-	IsNew               bool   `json:"isNew,omitempty"`
+	SessionID           string  `json:"sessionId"`
+	ProviderID          string  `json:"providerId,omitempty"`
+	DisplayName         string  `json:"displayName,omitempty"`
+	BaseURL             string  `json:"baseUrl,omitempty"`
+	APIKeyEnvVar        *string `json:"apiKeyEnvVar,omitempty"`
+	WireFormat          string  `json:"wireFormat,omitempty"`
+	DefaultModel        string  `json:"defaultModel,omitempty"`
+	DefaultContextLimit int     `json:"defaultContextLimit,omitempty"`
+	WorkspaceID         *string `json:"workspaceId,omitempty"`
+	APIKey              string  `json:"apiKey,omitempty"`
+	IsNew               bool    `json:"isNew,omitempty"`
 }
 
 // ProvidersSaveCustomResult returns the canonical provider ID written.

@@ -434,13 +434,6 @@ func SettingsSchema(docs *Documents) []SettingDescriptor {
 			Kind:        KindString,
 		},
 		{
-			Key:          "sagittarius.web.retryFetchErrors",
-			Label:        "Retry web fetch errors",
-			Description:  "Retry transient HTTP errors when fetching URLs",
-			DefaultValue: "false",
-			Kind:         KindBool,
-		},
-		{
 			Key:          "sagittarius.web.maxFetchBytes",
 			Label:        "Max web fetch bytes",
 			Description:  "Per-request download cap in bytes for Go HTTP web_fetch",

@@ -189,10 +189,13 @@ type SagittariusUpdateConfig struct {
 // SagittariusWebConfig configures the built-in google_web_search and web_fetch tools.
 // Pointers distinguish unset from explicit values.
 type SagittariusWebConfig struct {
-	SearchEnabled    *bool                      `json:"searchEnabled,omitempty"`
-	FetchEnabled     *bool                      `json:"fetchEnabled,omitempty"`
-	DirectWebFetch   *bool                      `json:"directWebFetch,omitempty"`
-	UtilityModel     string                     `json:"utilityModel,omitempty"`
+	SearchEnabled  *bool  `json:"searchEnabled,omitempty"`
+	FetchEnabled   *bool  `json:"fetchEnabled,omitempty"`
+	DirectWebFetch *bool  `json:"directWebFetch,omitempty"`
+	UtilityModel   string `json:"utilityModel,omitempty"`
+	// RetryFetchErrors is reserved: it is parsed so existing settings files
+	// round-trip unchanged, but no fetch path consumes it yet, so it is
+	// deliberately absent from SettingsSchema rather than shown as a dead toggle.
 	RetryFetchErrors *bool                      `json:"retryFetchErrors,omitempty"`
 	MaxFetchBytes    *int                       `json:"maxFetchBytes,omitempty"`
 	Extra            map[string]json.RawMessage `json:"-"`

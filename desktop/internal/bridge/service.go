@@ -237,6 +237,8 @@ type Service struct {
 	closed          bool
 	tempSessions    map[string]struct{}
 
+	// pendingMu guards pendingApprovals. Lock order: mu before pendingMu
+	// (detachClientLocked nests them); never take mu while holding pendingMu.
 	pendingMu        sync.Mutex
 	pendingApprovals map[string]string // interactionId -> sessionId
 	notifWarned      atomic.Bool
@@ -322,7 +324,8 @@ func (s *Service) closeService() error {
 	s.mu.Lock()
 	s.closed = true
 	s.gen++
-	cli, unsub := s.detachClientLocked()
+	detached := s.detachClientLocked()
+	cli, unsub := detached.cli, detached.unsub
 	tempIDs := make([]string, 0, len(s.tempSessions))
 	for id := range s.tempSessions {
 		tempIDs = append(tempIDs, id)
@@ -330,6 +333,7 @@ func (s *Service) closeService() error {
 	clear(s.tempSessions)
 	s.mu.Unlock()
 
+	s.publishApprovalRemoval(detached.staleApprovals)
 	s.cancelAllUploads()
 
 	if unsub != nil {
@@ -359,12 +363,9 @@ func (s *Service) closeService() error {
 
 func (s *Service) handleSecondInstance(flags LaunchFlags) {
 	s.mu.Lock()
-	var (
-		stale      *client.Client
-		staleUnsub func()
-	)
+	var stale detachedConn
 	if flags.SocketPath != "" && flags.SocketPath != s.socketPath {
-		stale, staleUnsub = s.detachClientLocked()
+		stale = s.detachClientLocked()
 		s.socketPath = flags.SocketPath
 		s.gen++
 		s.resetDialBackoffLocked()
@@ -374,7 +375,7 @@ func (s *Service) handleSecondInstance(flags LaunchFlags) {
 	s.mu.Unlock()
 
 	// Close the old connection outside mu: Close does socket I/O.
-	closeDetachedClient(stale, staleUnsub)
+	s.closeDetached(stale)
 
 	if host != nil {
 		host.ShowAndFocusWindow()
@@ -397,9 +398,9 @@ func (s *Service) ensureClient(ctx context.Context) (*client.Client, *protocol.I
 		if s.cli != nil {
 			select {
 			case <-s.cli.Done():
-				stale, staleUnsub := s.detachClientLocked()
+				stale := s.detachClientLocked()
 				s.mu.Unlock()
-				closeDetachedClient(stale, staleUnsub)
+				s.closeDetached(stale)
 				continue
 			default:
 				cli, initRes := s.cli, s.initRes
@@ -497,12 +498,40 @@ func (s *Service) installClientLocked(cli *client.Client, initRes *protocol.Init
 	s.connectedBefore = true
 }
 
+// detachedConn is a connection removed by detachClientLocked, along with the
+// approval prompts that were tracked through it. The caller finishes the
+// teardown with closeDetached after releasing s.mu.
+type detachedConn struct {
+	cli            *client.Client
+	unsub          func()
+	staleApprovals []string // interaction IDs dropped with the connection
+}
+
 // detachClientLocked clears the active connection and returns it so the
 // caller can close it after releasing s.mu. Caller holds s.mu.
-func (s *Service) detachClientLocked() (*client.Client, func()) {
-	cli, unsub := s.cli, s.unsubEvents
+//
+// Pending approvals are dropped here, under s.mu, rather than after unlock:
+// they were learned through the connection being removed (daemon death, a
+// socket switch, or shutdown), so they no longer correspond to prompts this
+// client can answer, and a replacement connection installed concurrently must
+// not have its freshly recorded prompts wiped. Live prompts come back through
+// syncSessionApprovals when the frontend re-attaches after reconnecting.
+func (s *Service) detachClientLocked() detachedConn {
+	d := detachedConn{cli: s.cli, unsub: s.unsubEvents}
 	s.cli, s.initRes, s.unsubEvents = nil, nil, nil
-	return cli, unsub
+	if d.cli != nil {
+		d.staleApprovals = s.dropAllApprovals()
+	}
+	return d
+}
+
+// closeDetached finishes tearing down a connection returned by
+// detachClientLocked: it unsubscribes, closes the socket, and clears the tray
+// badge and notifications of the dropped approvals. Must be called without
+// s.mu held.
+func (s *Service) closeDetached(d detachedConn) {
+	closeDetachedClient(d.cli, d.unsub)
+	s.publishApprovalRemoval(d.staleApprovals)
 }
 
 // resetDialBackoffLocked forgets prior dial failures. Caller holds s.mu.
@@ -599,18 +628,9 @@ func (s *Service) syncSessionApprovals(sessionID string, pending []protocol.Inte
 	for id := range live {
 		s.pendingApprovals[id] = sessionID
 	}
-	count := len(s.pendingApprovals)
 	s.pendingMu.Unlock()
 
-	s.mu.Lock()
-	host := s.host
-	s.mu.Unlock()
-	if host != nil {
-		for _, id := range removed {
-			host.RemoveNotification(id)
-		}
-		host.UpdateTrayPending(count)
-	}
+	s.updateApprovalHost(removed)
 }
 
 func (s *Service) clearPendingApproval(interactionID string) {
@@ -628,6 +648,10 @@ func (s *Service) clearPendingApproval(interactionID string) {
 	}
 }
 
+// clearSessionApprovals forgets every pending prompt of sessionID and updates
+// the tray badge and notifications. It runs whenever this client stops
+// tracking the session (closed, detached, or unknown to the daemon) so the
+// badge never counts prompts the user can no longer reach.
 func (s *Service) clearSessionApprovals(sessionID string) {
 	var removed []string
 	s.pendingMu.Lock()
@@ -637,18 +661,50 @@ func (s *Service) clearSessionApprovals(sessionID string) {
 			delete(s.pendingApprovals, id)
 		}
 	}
-	count := len(s.pendingApprovals)
 	s.pendingMu.Unlock()
 
+	s.updateApprovalHost(removed)
+}
+
+// dropAllApprovals empties pendingApprovals and returns the dropped
+// interaction IDs. It does no host I/O so detachClientLocked can call it
+// while holding s.mu (lock order mu -> pendingMu).
+func (s *Service) dropAllApprovals() []string {
+	s.pendingMu.Lock()
+	defer s.pendingMu.Unlock()
+	removed := make([]string, 0, len(s.pendingApprovals))
+	for id := range s.pendingApprovals {
+		removed = append(removed, id)
+	}
+	clear(s.pendingApprovals)
+	return removed
+}
+
+// publishApprovalRemoval reflects approvals dropped by dropAllApprovals in the
+// tray badge and notification center. It is a no-op when nothing was dropped
+// so tearing down an idle connection does not touch the tray.
+func (s *Service) publishApprovalRemoval(removed []string) {
+	if len(removed) == 0 {
+		return
+	}
+	s.updateApprovalHost(removed)
+}
+
+// updateApprovalHost removes the delivered notifications for removed and sets
+// the tray badge to the current pending count. Must be called without s.mu or
+// pendingMu held: host calls cross into native UI code.
+func (s *Service) updateApprovalHost(removed []string) {
+	count := s.PendingApprovalCount()
 	s.mu.Lock()
 	host := s.host
 	s.mu.Unlock()
-	if host != nil {
-		for _, id := range removed {
-			host.RemoveNotification(id)
-		}
-		host.UpdateTrayPending(count)
+	if host == nil {
+		return
 	}
+	for _, id := range removed {
+		host.RemoveNotification(id)
+	}
+	host.UpdateTrayPending(count)
 }
 
 // PendingApprovalCount reports the number of unresolved approval/ask prompts
@@ -993,18 +1049,37 @@ func (s *Service) SessionAttach(ctx context.Context, sessionID string, afterSeq 
 	}
 	res, err := cli.SessionAttach(ctx, sessionID, afterSeq)
 	if err != nil {
+		s.forgetUnknownSession(sessionID, err)
 		return nil, err
 	}
 	s.syncSessionApprovals(sessionID, res.Pending)
 	return res, nil
 }
 
+// SessionDetach stops this client's subscription to sessionID. Once detached
+// the client receives no interaction_resolved events for the session, so its
+// pending approvals are cleared on success (or when the daemon no longer knows
+// the session) instead of lingering in the tray badge. A transport failure
+// keeps them: the session may still be attached.
 func (s *Service) SessionDetach(ctx context.Context, sessionID string) error {
 	cli, _, err := s.ensureClient(ctx)
 	if err != nil {
 		return err
 	}
-	return cli.SessionDetach(ctx, sessionID)
+	err = cli.SessionDetach(ctx, sessionID)
+	if err == nil || hasRPCCode(err, protocol.ErrCodeUnknownSession) {
+		s.clearSessionApprovals(sessionID)
+	}
+	return err
+}
+
+// forgetUnknownSession clears the pending approvals of sessionID when err
+// reports that the daemon no longer knows it, so prompts from a session that
+// ended while this client was not listening do not stay on the badge.
+func (s *Service) forgetUnknownSession(sessionID string, err error) {
+	if hasRPCCode(err, protocol.ErrCodeUnknownSession) {
+		s.clearSessionApprovals(sessionID)
+	}
 }
 
 // SessionClose closes sessionID on the daemon. Pending approvals are cleared
@@ -1047,6 +1122,7 @@ func (s *Service) SessionSnapshotOpts(ctx context.Context, sessionID string, lim
 		OmitTranscript: omitTranscript,
 	})
 	if err != nil {
+		s.forgetUnknownSession(sessionID, err)
 		return nil, err
 	}
 	s.syncSessionApprovals(sessionID, snap.Pending)

@@ -30,9 +30,9 @@ func (s *Service) EnsureClientForTest(ctx context.Context) (*client.Client, erro
 // AttachClientForTest injects a pre-connected Protocol v2 client for unit tests.
 func (s *Service) AttachClientForTest(cli *client.Client, initRes protocol.InitializeResult) {
 	s.mu.Lock()
-	stale, staleUnsub := s.detachClientLocked()
+	stale := s.detachClientLocked()
 	cp := initRes
 	s.installClientLocked(cli, &cp)
 	s.mu.Unlock()
-	closeDetachedClient(stale, staleUnsub)
+	s.closeDetached(stale)
 }

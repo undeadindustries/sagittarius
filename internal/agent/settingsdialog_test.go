@@ -416,7 +416,6 @@ func TestApplyAndClearExpandedSettingsSchemaKeys(t *testing.T) {
 		{"sagittarius.web.fetchEnabled", "false"},
 		{"sagittarius.web.directWebFetch", "true"},
 		{"sagittarius.web.utilityModel", "gemini-2.5-flash"},
-		{"sagittarius.web.retryFetchErrors", "true"},
 		{"sagittarius.web.maxFetchBytes", "524288"},
 	}
 	for _, tc := range cases {

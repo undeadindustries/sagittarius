@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net"
+	"slices"
 	"testing"
 	"time"
 
@@ -25,6 +26,15 @@ const (
 // event so tests can observe whether an RPC outcome clears it.
 func newOpsFixture(t *testing.T, method string, handler jsonrpc.Handler) (context.Context, *bridge.Service) {
 	t.Helper()
+	ctx, svc, _, _ := newOpsFixtureWithHost(t, method, handler)
+	return ctx, svc
+}
+
+// newOpsFixtureWithHost is newOpsFixture that also returns the mock host and
+// the daemon-side connection, for tests that inspect tray/notification calls
+// or kill the daemon.
+func newOpsFixtureWithHost(t *testing.T, method string, handler jsonrpc.Handler) (context.Context, *bridge.Service, *mockHost, *jsonrpc.Conn) {
+	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), opsTestTimeout)
 	t.Cleanup(cancel)
 
@@ -38,8 +48,9 @@ func newOpsFixture(t *testing.T, method string, handler jsonrpc.Handler) (contex
 	go func() { _ = cli.Serve(ctx) }()
 	t.Cleanup(func() { _ = cli.Close() })
 
+	host := &mockHost{focused: true}
 	svc := bridge.New(bridge.LaunchFlags{SessionID: opsTestSessionID}, "test")
-	bridge.BindShell(svc).AttachHost(&mockHost{focused: true})
+	bridge.BindShell(svc).AttachHost(host)
 	svc.AttachClientForTest(cli, protocol.InitializeResult{ProtocolVersion: protocol.ProtocolVersion})
 
 	if err := serverConn.Notify(ctx, protocol.NotifyEvent, protocol.Event{
@@ -61,7 +72,7 @@ func newOpsFixture(t *testing.T, method string, handler jsonrpc.Handler) (contex
 	if got := svc.PendingApprovalCount(); got != 1 {
 		t.Fatalf("seeded PendingApprovalCount = %d, want 1", got)
 	}
-	return ctx, svc
+	return ctx, svc, host, serverConn
 }
 
 // replyWith returns a handler that answers with result, or with an RPC error
@@ -134,6 +145,137 @@ func TestSessionCloseClearsApprovalsOnlyAfterClose(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestSessionDetachClearsApprovalsOnlyAfterDetach(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name        string
+		code        int
+		wantErr     bool
+		wantPending int
+	}{
+		{name: "detached", code: 0, wantPending: 0},
+		{name: "already unknown", code: protocol.ErrCodeUnknownSession, wantErr: true, wantPending: 0},
+		{name: "daemon failure keeps approvals", code: jsonrpc.ErrInternal, wantErr: true, wantPending: 1},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ctx, svc := newOpsFixture(t, protocol.MethodSessionDetach,
+				replyWith(protocol.OKResult{OK: true}, tc.code))
+			err := svc.SessionDetach(ctx, opsTestSessionID)
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("SessionDetach err = %v, wantErr %v", err, tc.wantErr)
+			}
+			if got := svc.PendingApprovalCount(); got != tc.wantPending {
+				t.Fatalf("PendingApprovalCount = %d, want %d", got, tc.wantPending)
+			}
+		})
+	}
+}
+
+func TestAttachAndSnapshotForgetUnknownSessionApprovals(t *testing.T) {
+	t.Parallel()
+	calls := []struct {
+		name   string
+		method string
+		call   func(context.Context, *bridge.Service) error
+	}{
+		{
+			name:   "attach",
+			method: protocol.MethodSessionAttach,
+			call: func(ctx context.Context, svc *bridge.Service) error {
+				_, err := svc.SessionAttach(ctx, opsTestSessionID, 0)
+				return err
+			},
+		},
+		{
+			name:   "snapshot",
+			method: protocol.MethodSessionSnapshot,
+			call: func(ctx context.Context, svc *bridge.Service) error {
+				_, err := svc.SessionSnapshotOpts(ctx, opsTestSessionID, 0, true)
+				return err
+			},
+		},
+	}
+	outcomes := []struct {
+		name        string
+		code        int
+		wantPending int
+	}{
+		{name: "unknown session clears", code: protocol.ErrCodeUnknownSession, wantPending: 0},
+		{name: "other failure keeps", code: jsonrpc.ErrInternal, wantPending: 1},
+	}
+	for _, c := range calls {
+		for _, o := range outcomes {
+			t.Run(c.name+"/"+o.name, func(t *testing.T) {
+				t.Parallel()
+				ctx, svc := newOpsFixture(t, c.method, replyWith(nil, o.code))
+				if err := c.call(ctx, svc); err == nil {
+					t.Fatalf("%s: want error for code %d", c.name, o.code)
+				}
+				if got := svc.PendingApprovalCount(); got != o.wantPending {
+					t.Fatalf("PendingApprovalCount = %d, want %d", got, o.wantPending)
+				}
+			})
+		}
+	}
+}
+
+func TestClientDetachClearsApprovalsAndBadge(t *testing.T) {
+	t.Parallel()
+
+	assertCleared := func(t *testing.T, svc *bridge.Service, host *mockHost) {
+		t.Helper()
+		if got := svc.PendingApprovalCount(); got != 0 {
+			t.Fatalf("PendingApprovalCount = %d, want 0 after connection loss", got)
+		}
+		host.mu.Lock()
+		defer host.mu.Unlock()
+		if !slices.Contains(host.removedNotifs, opsTestInterID) {
+			t.Fatalf("removedNotifs = %v, want %q", host.removedNotifs, opsTestInterID)
+		}
+		if n := len(host.trayCounts); n == 0 || host.trayCounts[n-1] != 0 {
+			t.Fatalf("trayCounts = %v, want final badge 0", host.trayCounts)
+		}
+	}
+
+	t.Run("connection switch", func(t *testing.T) {
+		t.Parallel()
+		_, svc, host, _ := newOpsFixtureWithHost(t, protocol.MethodDaemonInfo,
+			replyWith(protocol.DaemonDescriptor{Version: "test"}, 0))
+		replacement, peer := net.Pipe()
+		t.Cleanup(func() {
+			_ = replacement.Close() // test teardown; close errors are irrelevant
+			_ = peer.Close()
+		})
+		svc.AttachClientForTest(client.New(replacement), protocol.InitializeResult{ProtocolVersion: protocol.ProtocolVersion})
+		assertCleared(t, svc, host)
+	})
+
+	t.Run("daemon death", func(t *testing.T) {
+		t.Parallel()
+		ctx, svc, host, serverConn := newOpsFixtureWithHost(t, protocol.MethodDaemonInfo,
+			replyWith(protocol.DaemonDescriptor{Version: "test"}, 0))
+		errNoDaemon := errors.New("daemon down")
+		svc.SetDialForTest(func(context.Context, client.DialOptions) (*client.Client, *protocol.InitializeResult, error) {
+			return nil, nil, errNoDaemon
+		}, nil)
+		_ = serverConn.Close() // simulate the daemon dying; the close error is irrelevant here
+		deadline := time.Now().Add(2 * time.Second)
+		for {
+			_, err := svc.EnsureClientForTest(ctx)
+			if errors.Is(err, errNoDaemon) {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("EnsureClientForTest err = %v, want redial failure after daemon death", err)
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		assertCleared(t, svc, host)
+	})
 }
 
 // pickerHost is a mockHost whose image chooser returns fixed results.

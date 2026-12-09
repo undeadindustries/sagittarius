@@ -2,6 +2,7 @@ package hooks
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 
@@ -300,11 +301,26 @@ func (r *Registry) EnableHook(key string) {
 	delete(r.disabledNames, key)
 }
 
+// ErrUntrustedHook reports that a project hook has not been approved in the
+// trust store and therefore must not execute, even as a manual test.
+var ErrUntrustedHook = errors.New("untrusted project hook")
+
 // ExecuteTestHook executes a specific hook by name or command key for testing.
+// A test run executes the hook's command exactly like FireEvent does, so it
+// applies the same trust gate: a project hook cloned in with a repository must
+// be approved before it can run, otherwise "test" would be a one-click bypass
+// of the trust prompt. Disabled hooks may still be tested so a user can check
+// one before re-enabling it.
 func (r *Registry) ExecuteTestHook(ctx context.Context, key string, input HookInput) (ExecutionResult, error) {
 	h, evt, ok := r.findHook(key)
 	if !ok {
 		return ExecutionResult{}, fmt.Errorf("hook %q not found", key)
+	}
+	r.mu.RLock()
+	trustKey := r.trustKey
+	r.mu.RUnlock()
+	if !r.trustMgr.IsTrusted(trustKey, h) {
+		return ExecutionResult{}, fmt.Errorf("%w %q: trust this project hook first (/hooks trust %s)", ErrUntrustedHook, h.Key(), h.Key())
 	}
 	return r.runner.ExecuteHook(ctx, h, evt, input), nil
 }

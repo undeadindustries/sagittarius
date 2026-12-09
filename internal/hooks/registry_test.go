@@ -2,6 +2,7 @@ package hooks_test
 
 import (
 	"context"
+	"errors"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -195,5 +196,68 @@ func TestRegistry_TrustNamedAndSkipMessage(t *testing.T) {
 
 	if err := reg.TrustNamed("missing"); err == nil {
 		t.Fatal("TrustNamed(missing) should error")
+	}
+}
+
+// TestRegistry_ExecuteTestHookRequiresTrust is the regression test for the
+// manual hook test path: it executes the hook command exactly like FireEvent,
+// so an unapproved project hook must be refused rather than run.
+func TestRegistry_ExecuteTestHookRequiresTrust(t *testing.T) {
+	t.Parallel()
+	globalHome := t.TempDir()
+	projectRoot := t.TempDir()
+	reg := hooks.NewRegistry(globalHome, projectRoot, filepath.Join(projectRoot, "docs", "plans"))
+	hookDefs := func(name string) *config.HooksConfig {
+		return &config.HooksConfig{
+			Events: map[string][]config.HookDefConfig{
+				"BeforeAgent": {{
+					Matcher: "*",
+					Hooks:   []config.HookExecConfig{{Name: name, Command: fakeHookCommand("json_allow")}},
+				}},
+			},
+		}
+	}
+	reg.LoadConfig(hookDefs("global-hook"), hookDefs("proj-hook"))
+	input := hooks.NewHookInput("sess-1", "/tmp/transcript.jsonl", projectRoot, hooks.EventBeforeAgent, 1)
+
+	steps := []struct {
+		name        string
+		key         string
+		trustFirst  bool
+		wantErr     error
+		wantSuccess bool
+	}{
+		{name: "global hook runs without trust", key: "global-hook", wantSuccess: true},
+		{name: "untrusted project hook refused", key: "proj-hook", wantErr: hooks.ErrUntrustedHook},
+		{name: "trusted project hook runs", key: "proj-hook", trustFirst: true, wantSuccess: true},
+	}
+	// Steps run in order: the last one depends on the trust recorded by itself.
+	for _, st := range steps {
+		t.Run(st.name, func(t *testing.T) {
+			if st.trustFirst {
+				if err := reg.TrustNamed(st.key); err != nil {
+					t.Fatalf("TrustNamed(%q): %v", st.key, err)
+				}
+			}
+			res, err := reg.ExecuteTestHook(context.Background(), st.key, input)
+			if st.wantErr != nil {
+				if !errors.Is(err, st.wantErr) {
+					t.Fatalf("ExecuteTestHook(%q) err = %v, want %v", st.key, err, st.wantErr)
+				}
+				if !strings.Contains(err.Error(), "trust this project hook first") {
+					t.Fatalf("error %q should tell the user to trust the hook", err)
+				}
+				if res.HookConfig.Command != "" {
+					t.Fatalf("untrusted hook produced a result %+v; it must not execute", res)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("ExecuteTestHook(%q): %v", st.key, err)
+			}
+			if res.Success != st.wantSuccess {
+				t.Fatalf("ExecuteTestHook(%q) success = %t, want %t (err %v)", st.key, res.Success, st.wantSuccess, res.Error)
+			}
+		})
 	}
 }
