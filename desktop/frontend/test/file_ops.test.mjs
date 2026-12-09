@@ -249,3 +249,46 @@ test("WorkspaceFileOpsHistory serializes concurrent undo calls and rewrites part
   await hist.undo(ws, partialDriver);
   assert.deepEqual(restoreCalls, [["t-a", "t-b"], ["t-b"]]);
 });
+
+test("WorkspaceFileOpsHistory records cross-workspace copy on destination only and cut on both stacks", async () => {
+  const src = createFakeDriver();
+  const dst = createFakeDriver();
+  const hist = new WorkspaceFileOpsHistory();
+
+  // Cross-workspace copy: only destination stack receives an op.
+  dst.files.add("dst/a.ts");
+  const copyPair = hist.recordCrossWorkspacePaste({
+    srcWsKey: "/src-repo",
+    dstWsKey: "/dst-repo",
+    mode: "copy",
+    createdPaths: ["dst/a.ts"],
+  });
+  assert.ok(copyPair.dstOp);
+  assert.equal(copyPair.srcOp, null);
+  assert.equal(hist.canUndo("/dst-repo"), true);
+  assert.equal(hist.canUndo("/src-repo"), false);
+
+  await hist.undo("/dst-repo", dst.driver);
+  assert.equal(dst.files.has("dst/a.ts"), false);
+
+  // Cross-workspace cut: destination gets created paths op and source gets trashed source op.
+  const trashedSrc = await src.driver.trash(["src/b.ts"]);
+  dst.files.add("dst/b.ts");
+  const cutPair = hist.recordCrossWorkspacePaste({
+    srcWsKey: "/src-repo",
+    dstWsKey: "/dst-repo",
+    mode: "cut",
+    createdPaths: ["dst/b.ts"],
+    trashedSources: trashedSrc,
+  });
+  assert.ok(cutPair.dstOp);
+  assert.ok(cutPair.srcOp);
+  assert.equal(hist.canUndo("/dst-repo"), true);
+  assert.equal(hist.canUndo("/src-repo"), true);
+
+  // Undoing destination removes pasted file; undoing source restores cut file.
+  await hist.undo("/dst-repo", dst.driver);
+  assert.equal(dst.files.has("dst/b.ts"), false);
+  await hist.undo("/src-repo", src.driver);
+  assert.equal(src.files.has("src/b.ts"), true);
+});

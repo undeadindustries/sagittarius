@@ -56,10 +56,13 @@ import type {
   FSWatchParams,
   FSWatchResult,
   FilesDroppedEvent,
+  FsCopyAcrossParams,
+  FsCopyAcrossResult,
   FsDownloadParams,
   FsDownloadResult,
   FsLocalOpenParams,
   HooksListResult,
+  HotExitRecord,
   MemoryGetResult,
   FsPrepareDropParams,
   FsPrepareDropResult,
@@ -695,6 +698,25 @@ export const rpc = {
   },
   fsOpenDefault(params: FsLocalOpenParams): Promise<void> {
     return invoke<void>("FsOpenDefault", params);
+  },
+  fsCopyAcross(params: FsCopyAcrossParams): Promise<FsCopyAcrossResult> {
+    return invoke<FsCopyAcrossResult>("FsCopyAcross", params);
+  },
+
+  hotExitSave(rec: HotExitRecord): Promise<void> {
+    return invoke<void>("HotExitSave", rec);
+  },
+  hotExitDelete(wsKey: string, relPath: string): Promise<void> {
+    return invoke<void>("HotExitDelete", wsKey, relPath);
+  },
+  hotExitList(wsKey: string): Promise<HotExitRecord[]> {
+    return invoke<HotExitRecord[]>("HotExitList", wsKey);
+  },
+  hotExitRename(wsKey: string, fromRel: string, toRel: string): Promise<void> {
+    return invoke<void>("HotExitRename", wsKey, fromRel, toRel);
+  },
+  hotExitDiscardAll(wsKey: string): Promise<void> {
+    return invoke<void>("HotExitDiscardAll", wsKey);
   },
 
   terminalCreate(params: TerminalCreateParams): Promise<TerminalCreateResult> {

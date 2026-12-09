@@ -556,6 +556,21 @@ export class RightPanel {
     }
   }
 
+  public setTabRestored(id: string, restored: boolean): void {
+    if (this.tabStore.setTabRestored(id, restored)) {
+      this.renderTabsAndActiveBody();
+    }
+  }
+
+  /** Closes a tab immediately without prompting canClose() (used after explicit Discard). */
+  public forceCloseTab(id: string): void {
+    const desc = this.tabStore.findTab(id);
+    if (!desc || !desc.closable) return;
+    this.disposeTabController(id);
+    this.tabStore.closeTab(id);
+    this.afterTabStoreMutation();
+  }
+
   public setTabDeleted(id: string, deleted: boolean): void {
     if (this.tabStore.setTabDeleted(id, deleted)) {
       this.renderTabsAndActiveBody();
@@ -825,7 +840,10 @@ export class RightPanel {
           ]
             .filter(Boolean)
             .join(" "),
-          title: tab.path ?? tab.title,
+          title:
+            tab.restored && tab.dirty
+              ? `${tab.path ?? tab.title} (Restored unsaved changes)`
+              : (tab.path ?? tab.title),
           attrs: {
             type: "button",
             role: "tab",
@@ -862,11 +880,12 @@ export class RightPanel {
 
       const children: HTMLElement[] = [tabBtn];
       if (tab.dirty) {
+        const dirtyLabel = tab.restored ? "Restored unsaved changes" : "Unsaved changes";
         children.push(
           el("span", {
             className: "sag-rpanel-dirty-dot",
-            title: "Unsaved changes",
-            attrs: { "aria-label": "Unsaved changes" },
+            title: dirtyLabel,
+            attrs: { "aria-label": dirtyLabel },
           }),
         );
       }

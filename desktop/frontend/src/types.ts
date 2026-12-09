@@ -1023,6 +1023,55 @@ export interface FsLocalOpenParams {
   path: string;
 }
 
+export type HotExitMode = "off" | "onExit";
+export type AutoSaveMode = "off" | "afterDelay" | "onFocusChange" | "onWindowChange";
+
+export interface HotExitRecord {
+  v: number;
+  wsKey: string;
+  hostId?: string | undefined;
+  root: string;
+  relPath: string;
+  text: string;
+  eol: string;
+  bom: boolean;
+  baseHash: string;
+  baseMtimeNano: number;
+  savedAt: string;
+}
+
+export interface FsCopyAcrossParams {
+  jobId?: string | undefined;
+  srcRef: FSRef;
+  srcPaths: string[];
+  dstRef: FSRef;
+  dstDir: string;
+  mode: "copy" | "cut";
+  conflictPolicy?: "" | "ask" | "skip" | "keep_both" | "replace" | undefined;
+  confirmedLarge?: boolean | undefined;
+}
+
+export interface FsCopyAcrossTrashedItem {
+  path: string;
+  trashId: string;
+}
+
+export interface FsCopyAcrossResult {
+  needsConfirm?: boolean | undefined;
+  totalBytes: number;
+  totalFiles: number;
+  conflicts?: string[] | undefined;
+  createdPaths?: string[] | undefined;
+  replacedItems?: FsCopyAcrossTrashedItem[] | undefined;
+  trashedSources?: FsCopyAcrossTrashedItem[] | undefined;
+  skippedSymlinks?: string[] | undefined;
+  skippedConflicts?: string[] | undefined;
+  copiedFiles: number;
+  copiedBytes: number;
+  cancelled?: boolean | undefined;
+  errors?: string[] | undefined;
+}
+
 export interface LaunchFlags {
   socketPath?: string;
   sessionId?: string;

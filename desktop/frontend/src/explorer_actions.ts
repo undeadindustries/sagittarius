@@ -47,6 +47,8 @@ export interface ExplorerActionsDeps {
 
 interface InternalFileClipboard {
   wsKey: string;
+  projectLabel: string;
+  ref: FSRef;
   mode: "cut" | "copy";
   paths: string[];
 }
@@ -61,7 +63,10 @@ export class ExplorerActionsController {
   private readonly deps: ExplorerActionsDeps;
   private readonly undoToasts: UndoToastStack;
   private clipboard: InternalFileClipboard | null = null;
-  private readonly activeUploadBanners = new Map<string, { box: HTMLElement; labelEl: HTMLElement }>();
+  private readonly activeUploadBanners = new Map<
+    string,
+    { box: HTMLElement; labelEl: HTMLElement; verb: string }
+  >();
 
   constructor(deps: ExplorerActionsDeps) {
     this.deps = deps;
@@ -186,7 +191,12 @@ export class ExplorerActionsController {
       );
     }
 
-    const canPaste = Boolean(this.clipboard && this.clipboard.wsKey === wsKey && this.clipboard.paths.length > 0);
+    const canPaste = Boolean(this.clipboard && this.clipboard.paths.length > 0);
+    const isCrossWorkspace = Boolean(this.clipboard && this.clipboard.wsKey !== wsKey);
+    const pasteLabel =
+      isCrossWorkspace && this.clipboard
+        ? `Paste from ${this.clipboard.projectLabel}`
+        : "Paste";
     items.push(
       {
         label: "Cut",
@@ -202,7 +212,7 @@ export class ExplorerActionsController {
         onSelect: () => this.handleClipboard("copy", targetFolder, selectedRoots),
       },
       {
-        label: "Paste",
+        label: pasteLabel,
         shortcut: this.deps.isMac ? "⌘V" : "Ctrl+V",
         disabled: !canPaste,
         onSelect: () => this.handleClipboard("paste", targetFolder, selectedRoots),
@@ -435,15 +445,26 @@ export class ExplorerActionsController {
     if (!wsKey) return;
 
     if (action === "cut" || action === "copy") {
-      if (selectedRoots.length === 0) return;
-      this.clipboard = { wsKey, mode: action, paths: [...selectedRoots] };
+      const ref = this.deps.fsClient.getRef();
+      if (selectedRoots.length === 0 || !ref) return;
+      this.clipboard = {
+        wsKey,
+        projectLabel: this.deps.getWorkspaceLabel(),
+        ref: { ...ref },
+        mode: action,
+        paths: [...selectedRoots],
+      };
       this.deps.rightPanel.announce(
         `${action === "cut" ? "Cut" : "Copied"} ${selectedRoots.length} ${selectedRoots.length === 1 ? "item" : "items"}.`,
       );
       return;
     }
 
-    if (!this.clipboard || this.clipboard.wsKey !== wsKey || this.clipboard.paths.length === 0) {
+    if (!this.clipboard || this.clipboard.paths.length === 0) {
+      return;
+    }
+    if (this.clipboard.wsKey !== wsKey) {
+      void this.pasteCrossWorkspace(this.clipboard, targetDirRel);
       return;
     }
     const { mode, paths } = this.clipboard;
@@ -807,7 +828,136 @@ export class ExplorerActionsController {
     const pct =
       ev.totalBytes > 0 ? Math.min(100, Math.round((ev.bytesSent / ev.totalBytes) * 100)) : 100;
     const name = ev.currentPath ? baseNameOfRel(ev.currentPath) : "files";
-    ui.labelEl.textContent = `Uploading ${name} (${formatBytesHuman(ev.bytesSent)} / ${formatBytesHuman(ev.totalBytes)} · ${pct}%)`;
+    ui.labelEl.textContent = `${ui.verb} ${name} (${formatBytesHuman(ev.bytesSent)} / ${formatBytesHuman(ev.totalBytes)} · ${pct}%)`;
+  }
+
+  private async pasteCrossWorkspace(
+    clip: InternalFileClipboard,
+    destDirRel: string,
+  ): Promise<void> {
+    const dstWsKey = this.deps.getWorkspaceKey();
+    const rawDstRef = this.deps.fsClient.getRef();
+    if (!dstWsKey || !rawDstRef || clip.paths.length === 0) return;
+    const dstRef: FSRef = { ...rawDstRef };
+    const cleanDest = destDirRel.replace(/^\/+|\/+$/g, "");
+    const verb = clip.mode === "cut" ? "Moving" : "Copying";
+    const firstLabel = baseNameOfRel(clip.paths[0] ?? "files");
+
+    let confirmedLarge = false;
+    let conflictPolicy: "" | "ask" | "skip" | "keep_both" | "replace" = "ask";
+
+    try {
+      let res = null;
+      for (let attempt = 0; attempt < 3; attempt++) {
+        const jobId = `xpaste-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`;
+        const dismissBanner = this.mountUploadProgressBanner(jobId, firstLabel, verb);
+        try {
+          res = await rpc.fsCopyAcross({
+            jobId,
+            srcRef: clip.ref,
+            srcPaths: clip.paths,
+            dstRef,
+            dstDir: cleanDest,
+            mode: clip.mode,
+            conflictPolicy,
+            confirmedLarge,
+          });
+        } finally {
+          dismissBanner();
+        }
+
+        if (res.needsConfirm && !confirmedLarge) {
+          const destLabel = cleanDest || this.deps.getWorkspaceLabel();
+          const ok = await confirmAction({
+            title: `${clip.mode === "cut" ? "Move" : "Copy"} ${formatBytesHuman(res.totalBytes)}?`,
+            body: `Transfer ${res.totalFiles} file(s) (${formatBytesHuman(res.totalBytes)}) from "${clip.projectLabel}" into "${destLabel}"?`,
+            confirmLabel: clip.mode === "cut" ? "Move" : "Copy",
+          });
+          if (!ok) return;
+          confirmedLarge = true;
+          continue;
+        }
+
+        if (res.conflicts && res.conflicts.length > 0 && conflictPolicy === "ask") {
+          const chosen = await promptCrossWorkspaceConflict(res.conflicts);
+          if (!chosen) return;
+          conflictPolicy = chosen;
+          continue;
+        }
+
+        break;
+      }
+
+      if (!res) return;
+
+      const createdPaths = res.createdPaths ?? [];
+      const replaced = res.replacedItems ?? [];
+      const trashedSources = res.trashedSources ?? [];
+
+      const { dstOp } = this.history.recordCrossWorkspacePaste({
+        srcWsKey: clip.wsKey,
+        dstWsKey,
+        mode: clip.mode,
+        createdPaths,
+        replaced,
+        trashedSources,
+      });
+
+      if (clip.mode === "cut" && (res.trashedSources?.length ?? 0) > 0 && this.clipboard === clip) {
+        this.clipboard = null;
+      }
+
+      if (this.deps.getWorkspaceKey() === dstWsKey && createdPaths.length > 0) {
+        await this.deps.fileTree.refreshDirsForPaths(createdPaths);
+      } else if (
+        clip.mode === "cut" &&
+        this.deps.getWorkspaceKey() === clip.wsKey &&
+        trashedSources.length > 0
+      ) {
+        await this.deps.fileTree.refreshDirsForPaths(trashedSources.map((t) => t.path));
+      }
+
+      if (res.cancelled) {
+        this.deps.onToast("Transfer cancelled.");
+        if (this.deps.getWorkspaceKey() === dstWsKey) {
+          await this.deps.fileTree.refreshAllExpanded();
+        }
+        return;
+      }
+
+      if (dstOp) {
+        this.notifyUndoableOp(dstWsKey, dstRef, dstOp, describeFileOp(dstOp, "do"));
+      }
+
+      const notes: string[] = [];
+      const skippedSym = res.skippedSymlinks?.length ?? 0;
+      const skippedConf = res.skippedConflicts?.length ?? 0;
+      const errCount = res.errors?.length ?? 0;
+      if (skippedSym > 0) {
+        notes.push(`skipped ${skippedSym} symlink(s)`);
+      }
+      if (skippedConf > 0) {
+        notes.push(`skipped ${skippedConf} conflict(s)`);
+      }
+      if (errCount > 0) {
+        notes.push(`${errCount} error(s): ${res.errors?.[0] ?? ""}`);
+      }
+      if (notes.length > 0) {
+        this.deps.onToast(`Cross-workspace paste: ${notes.join("; ")}.`, errCount > 0);
+      } else if (!dstOp && skippedConf === 0) {
+        this.deps.onToast("Nothing was pasted.");
+      }
+    } catch (err) {
+      const msg = formatError(err);
+      if (msg.toLowerCase().includes("canceled") || msg.toLowerCase().includes("cancelled")) {
+        this.deps.onToast("Transfer cancelled.");
+        if (this.deps.getWorkspaceKey() === dstWsKey) {
+          await this.deps.fileTree.refreshAllExpanded();
+        }
+        return;
+      }
+      this.deps.onToast(`Paste failed: ${msg}`, true);
+    }
   }
 
   public async handleNativeFilesDropped(ev: FilesDroppedEvent): Promise<void> {
@@ -913,10 +1063,14 @@ export class ExplorerActionsController {
     }
   }
 
-  private mountUploadProgressBanner(jobId: string, firstItem: string): () => void {
+  private mountUploadProgressBanner(
+    jobId: string,
+    firstItem: string,
+    verb = "Uploading",
+  ): () => void {
     const labelEl = el("span", {
       className: "sag-undo-toast-text",
-      text: `Uploading ${firstItem}…`,
+      text: `${verb} ${firstItem}…`,
     });
     const cancelBtn = btn("Cancel", "sag-undo-toast-btn", () => {
       cancelBtn.disabled = true;
@@ -931,7 +1085,7 @@ export class ExplorerActionsController {
       [labelEl, el("div", { className: "sag-undo-toast-actions" }, [cancelBtn])],
     );
     this.deps.rootEl.appendChild(box);
-    this.activeUploadBanners.set(jobId, { box, labelEl });
+    this.activeUploadBanners.set(jobId, { box, labelEl, verb });
     return () => {
       this.activeUploadBanners.delete(jobId);
       box.remove();
@@ -1016,6 +1170,64 @@ function promptDropConflict(
         policy: chosen,
         applyToAll: remainingCount > 0 && applyAllCheckbox.checked,
       });
+    });
+    document.body.appendChild(dialog);
+    dialog.showModal();
+    keepBothBtn.focus();
+  });
+}
+
+function promptCrossWorkspaceConflict(
+  conflicts: readonly string[],
+): Promise<"skip" | "keep_both" | "replace" | null> {
+  return new Promise((resolve) => {
+    let chosen: "skip" | "keep_both" | "replace" | null = null;
+    const finish = (policy: "skip" | "keep_both" | "replace"): void => {
+      chosen = policy;
+      dialog.close();
+    };
+    const cancelBtn = btn("Cancel", "btn btn-sm btn-outline-secondary", () => dialog.close());
+    const skipBtn = btn("Skip", "btn btn-sm btn-outline-light", () => finish("skip"));
+    const keepBothBtn = btn("Keep Both", "btn btn-sm btn-outline-primary", () =>
+      finish("keep_both"),
+    );
+    const replaceBtn = btn("Replace", "btn btn-sm btn-danger", () => finish("replace"));
+
+    const title =
+      conflicts.length === 1
+        ? `"${baseNameOfRel(conflicts[0] ?? "")}" already exists`
+        : `${conflicts.length} items already exist`;
+    const listText = formatConfirmPathList(conflicts, 8);
+
+    const dialog = el(
+      "dialog",
+      {
+        className: "sag-dialog sag-confirm-dialog shadow-lg",
+        attrs: { "aria-labelledby": "sag-xpaste-conflict-title", role: "alertdialog" },
+      },
+      [
+        el("div", { className: "px-3 py-3" }, [
+          el("h2", {
+            id: "sag-xpaste-conflict-title",
+            className: "h6 fw-semibold mb-2",
+            text: title,
+          }),
+          el("p", {
+            className: "small mb-3 pre-wrap",
+            text: `${listText}\n\nChoose how to handle existing items in the destination workspace. Replacing moves existing items to project trash so you can undo.`,
+          }),
+          el("div", { className: "d-flex justify-content-end gap-2 flex-wrap" }, [
+            cancelBtn,
+            skipBtn,
+            keepBothBtn,
+            replaceBtn,
+          ]),
+        ]),
+      ],
+    );
+    dialog.addEventListener("close", () => {
+      dialog.remove();
+      resolve(chosen);
     });
     document.body.appendChild(dialog);
     dialog.showModal();

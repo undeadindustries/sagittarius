@@ -20,6 +20,8 @@ export interface PanelTabDescriptor {
   preview?: boolean | undefined;
   /** Unsaved buffer indicator dot. */
   dirty?: boolean | undefined;
+  /** True when the dirty buffer was restored by Hot Exit and not yet confirmed by edit/save. */
+  restored?: boolean | undefined;
   /** File was deleted on disk while open. */
   deleted?: boolean | undefined;
   /** Closable via × or Cmd/Ctrl+W (false for the pinned Files home tab). */
@@ -153,6 +155,14 @@ export class PanelTabStore {
       tab.preview = false;
     }
     return changed;
+  }
+
+  /** Marks or clears the restored-unsaved tooltip flag on an open file tab. */
+  public setTabRestored(id: string, restored: boolean): boolean {
+    const tab = this.tabs.find((t) => t.id === id);
+    if (!tab || Boolean(tab.restored) === restored) return false;
+    tab.restored = restored;
+    return true;
   }
 
   /** Marks or clears the deleted-on-disk badge on an open file tab. */

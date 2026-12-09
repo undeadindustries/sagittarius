@@ -48,7 +48,7 @@ import {
 import { LSP_TOO_LARGE_STATUS, lspDocFits, lspLanguageIdForPath } from "./lsp/languages.ts";
 import { baseNameOfRel, fileTabId } from "./panel_tabs.ts";
 import type { PanelBodyTab } from "./right_panel.ts";
-import type { DiffHunk, FSReadResult } from "./types.ts";
+import type { DiffHunk, FSReadResult, HotExitRecord } from "./types.ts";
 
 export const MAX_EDITABLE_BYTES = 4 * 1024 * 1024;
 export const MAX_READONLY_TEXT_BYTES = 50 * 1024 * 1024;
@@ -193,6 +193,18 @@ export interface FileEditorTabOptions {
     ifHash?: string | undefined;
   }): Promise<{ hash: string; mtimeNano: number } | null>;
   onDirtyChange?(dirty: boolean): void;
+  onDocChanged?(snap: {
+    relPath: string;
+    text: string;
+    eol: string;
+    bom: boolean;
+    baseHash: string;
+    baseMtimeNano: number;
+    dirty: boolean;
+  }): void;
+  onEditorBlur?(): void;
+  onRestoredStateChange?(restored: boolean): void;
+  onDiscardRestored?(): void;
   onExternalDelete?(): void;
   onExternalRestore?(): void;
   onConfirmCloseDirty?(relPath: string): Promise<"save" | "discard" | "cancel">;
@@ -273,6 +285,8 @@ export class FileEditorTab implements PanelBodyTab {
   // waiting on the lazy manager chunk.
   private readonly lspCompartment = new Compartment();
   private lspBar: HTMLDivElement | null = null;
+  private statusBar: HTMLDivElement | null = null;
+  private statusNotice: { text: string; isError: boolean } | null = null;
   private lspManager: EditorLspManager | null = null;
   private lspBinding: LspDocBinding | null = null;
   private lspEligible = false;
@@ -291,17 +305,25 @@ export class FileEditorTab implements PanelBodyTab {
 
   private loaded = false;
   private loading = false;
+  private loadGen = 0;
+  private disposed = false;
   private activeSavePromise: Promise<boolean> | null = null;
   private wordWrap = false;
   private isDirty = false;
   private suppressDirtyEvent = false;
 
-  private baseText = "";
+  private baseText: string | null = "";
   private baseHash = "";
   private baseMtimeNano = 0;
   private baseEOL = "lf";
   private baseBOM = false;
   private diskConflictDetected = false;
+  private restoredUnconfirmed = false;
+  private pendingRestoredRecord: HotExitRecord | null = null;
+  private pendingRestoredBanner: { kind: "deleted" | "offline" | "conflict"; detail?: string } | null = null;
+  private isReadOnly = false;
+  private isTruncated = false;
+  private isBinary = false;
   private preferSvgSource = false;
 
   constructor(opts: FileEditorTabOptions) {
@@ -332,6 +354,142 @@ export class FileEditorTab implements PanelBodyTab {
 
   public isDirtyBuffer(): boolean {
     return this.isDirty;
+  }
+
+  public isRestoredUnconfirmed(): boolean {
+    return this.restoredUnconfirmed;
+  }
+
+  public hasDiskConflict(): boolean {
+    return this.diskConflictDetected;
+  }
+
+  public isReadOnlyBuffer(): boolean {
+    return this.isReadOnly || !this.opts.editable;
+  }
+
+  public isTruncatedBuffer(): boolean {
+    return this.isTruncated;
+  }
+
+  public isBinaryBuffer(): boolean {
+    return this.isBinary;
+  }
+
+  public getBufferSnapshot(): {
+    relPath: string;
+    text: string;
+    eol: string;
+    bom: boolean;
+    baseHash: string;
+    baseMtimeNano: number;
+  } | null {
+    const text = this.view
+      ? this.view.state.doc.toString()
+      : this.pendingRestoredRecord
+        ? this.pendingRestoredRecord.text
+        : null;
+    if (text === null) return null;
+    return {
+      relPath: this.relPath,
+      text,
+      eol: this.baseEOL,
+      bom: this.baseBOM,
+      baseHash: this.baseHash,
+      baseMtimeNano: this.baseMtimeNano,
+    };
+  }
+
+  public setStatusNotice(text: string | null, isError = false): void {
+    this.statusNotice = text ? { text, isError } : null;
+    this.renderStatusBar();
+  }
+
+  /**
+   * Hydrates this tab from a persisted Hot Exit backup record and verifies
+   * the file on disk via fs/stat (includeHash: true).
+   */
+  public hydrateFromHotExit(rec: HotExitRecord): void {
+    this.loadGen += 1;
+    this.loaded = true;
+    this.loading = false;
+    this.baseText = null;
+    this.baseHash = rec.baseHash;
+    this.baseMtimeNano = rec.baseMtimeNano;
+    this.baseEOL = rec.eol === "crlf" ? "crlf" : "lf";
+    this.baseBOM = Boolean(rec.bom);
+    this.diskConflictDetected = false;
+    this.pendingRestoredBanner = null;
+    this.isBinary = false;
+    this.isTruncated = false;
+    this.isReadOnly = !this.opts.editable;
+    this.setDirtyState(true);
+    this.setRestoredUnconfirmed(true);
+    this.setStatusNotice("Restored unsaved changes", false);
+
+    if (this.viewHost) {
+      this.pendingRestoredRecord = null;
+      this.mountRestoredRecord(rec);
+    } else {
+      this.pendingRestoredRecord = rec;
+    }
+    void this.verifyRestoredAgainstDisk();
+  }
+
+  private mountRestoredRecord(rec: HotExitRecord): void {
+    const normalizedDoc = rec.text.replace(/\r\n?/g, "\n");
+    this.lspEligible = true;
+    this.lspRefusedAtLength = 0;
+    this.lspTooLarge = !lspDocFits(normalizedDoc.length, [normalizedDoc]);
+    this.mountOrUpdateCodeMirror(normalizedDoc, !this.opts.editable, false);
+  }
+
+  private async verifyRestoredAgainstDisk(): Promise<void> {
+    const gen = ++this.loadGen;
+    try {
+      const st = await this.opts.statFile(this.relPath, true);
+      if (gen !== this.loadGen || this.disposed) return;
+      if (!st) {
+        this.diskConflictDetected = true;
+        this.pendingRestoredBanner = { kind: "deleted" };
+        this.renderRestoredDeletedBanner();
+        return;
+      }
+      const hashMatches = this.baseHash
+        ? Boolean(st.hash && st.hash === this.baseHash)
+        : st.mtimeNano === this.baseMtimeNano;
+      if (hashMatches) {
+        this.diskConflictDetected = false;
+        this.pendingRestoredBanner = null;
+        this.clearBanners();
+        if (this.restoredUnconfirmed) {
+          this.setStatusNotice("Restored unsaved changes", false);
+        }
+        return;
+      }
+      const detail = "This file changed on disk while Sagittarius was closed.";
+      this.diskConflictDetected = true;
+      this.pendingRestoredBanner = { kind: "conflict", detail };
+      this.renderConflictBanner(detail);
+    } catch (err) {
+      if (gen !== this.loadGen || this.disposed) return;
+      const msg = formatError(err).toLowerCase();
+      if (
+        msg.includes("no such file") ||
+        msg.includes("not exist") ||
+        msg.includes("enoent") ||
+        msg.includes("cannot find the file") ||
+        msg.includes("-32014") ||
+        msg.includes("not found")
+      ) {
+        this.diskConflictDetected = true;
+        this.pendingRestoredBanner = { kind: "deleted" };
+        this.renderRestoredDeletedBanner();
+        return;
+      }
+      this.pendingRestoredBanner = { kind: "offline" };
+      this.renderRestoredOfflineBanner();
+    }
   }
 
   public getLastKnownMtime(): number {
@@ -367,8 +525,8 @@ export class FileEditorTab implements PanelBodyTab {
 
   public render(container: HTMLElement): void {
     clearNode(container);
-    if (this.lspBar && this.bannerSlot && this.viewHost) {
-      container.append(this.lspBar, this.bannerSlot, this.viewHost);
+    if (this.lspBar && this.statusBar && this.bannerSlot && this.viewHost) {
+      container.append(this.lspBar, this.statusBar, this.bannerSlot, this.viewHost);
       return;
     }
     this.lspBar = el("div", {
@@ -376,9 +534,25 @@ export class FileEditorTab implements PanelBodyTab {
       attrs: { role: "status", "aria-live": "polite" },
     });
     this.lspBar.hidden = true;
+    this.statusBar = el("div", {
+      className: "sag-editor-status-bar",
+      attrs: { role: "status", "aria-live": "polite" },
+    });
+    this.statusBar.hidden = true;
     this.bannerSlot = el("div", { className: "sag-editor-banners" });
     this.viewHost = el("div", { className: "sag-editor-host" });
-    container.append(this.lspBar, this.bannerSlot, this.viewHost);
+    container.append(this.lspBar, this.statusBar, this.bannerSlot, this.viewHost);
+    this.renderStatusBar();
+    if (this.pendingRestoredBanner) {
+      this.renderPendingRestoredBanner();
+    }
+
+    if (this.pendingRestoredRecord) {
+      const rec = this.pendingRestoredRecord;
+      this.pendingRestoredRecord = null;
+      this.mountRestoredRecord(rec);
+      return;
+    }
 
     if (!this.loaded && !this.loading) {
       void this.loadFromDisk(false);
@@ -414,11 +588,14 @@ export class FileEditorTab implements PanelBodyTab {
   }
 
   public dispose(): void {
+    this.disposed = true;
+    this.loadGen += 1;
     this.destroyView();
     this.flushViewWaiters(null);
     this.bannerSlot = null;
     this.viewHost = null;
     this.lspBar = null;
+    this.statusBar = null;
   }
 
   /**
@@ -457,7 +634,7 @@ export class FileEditorTab implements PanelBodyTab {
   }
 
   /** Saves the current buffer when editable, honoring optimistic `ifHash` unless `forceOverwrite` is true. */
-  public async save(forceOverwrite = false): Promise<boolean> {
+  public async save(forceOverwrite = false, options?: { quiet?: boolean }): Promise<boolean> {
     if (!this.opts.editable || !this.opts.saveFile || !this.view) {
       return false;
     }
@@ -470,7 +647,7 @@ export class FileEditorTab implements PanelBodyTab {
         return prevOk;
       }
     }
-    const run = this.executeSave(forceOverwrite);
+    const run = this.executeSave(forceOverwrite, Boolean(options?.quiet));
     this.activeSavePromise = run;
     try {
       return await run;
@@ -481,7 +658,7 @@ export class FileEditorTab implements PanelBodyTab {
     }
   }
 
-  private async executeSave(forceOverwrite: boolean): Promise<boolean> {
+  private async executeSave(forceOverwrite: boolean, quiet: boolean): Promise<boolean> {
     if (!this.opts.editable || !this.opts.saveFile || !this.view) {
       return false;
     }
@@ -492,13 +669,19 @@ export class FileEditorTab implements PanelBodyTab {
         text: savedText,
         eol: this.baseEOL,
         bom: this.baseBOM,
-        ifHash: forceOverwrite || !this.baseHash ? undefined : this.baseHash,
+        ifHash:
+          forceOverwrite || this.pendingRestoredBanner?.kind === "deleted" || !this.baseHash
+            ? undefined
+            : this.baseHash,
       });
       if (!res) return false;
       this.baseText = savedText;
       this.baseHash = res.hash;
       this.baseMtimeNano = res.mtimeNano;
       this.diskConflictDetected = false;
+      this.pendingRestoredBanner = null;
+      this.setRestoredUnconfirmed(false);
+      this.setStatusNotice(null);
       const currentText = this.view ? this.view.state.doc.toString() : savedText;
       this.setDirtyState(currentText !== this.baseText);
       this.clearBanners();
@@ -510,7 +693,11 @@ export class FileEditorTab implements PanelBodyTab {
         this.renderConflictBanner("Save blocked: this file changed on disk since you opened it.");
         return false;
       }
-      this.opts.onToast?.(`Save failed: ${msg}`, true);
+      if (quiet) {
+        this.setStatusNotice(`Autosave failed: ${msg}`, true);
+      } else {
+        this.opts.onToast?.(`Save failed: ${msg}`, true);
+      }
       return false;
     }
   }
@@ -571,10 +758,12 @@ export class FileEditorTab implements PanelBodyTab {
   }
 
   private async loadFromDisk(preserveViewport: boolean, flashUpdated = false): Promise<void> {
-    if (!this.viewHost) return;
+    if (!this.viewHost || this.disposed) return;
+    const gen = ++this.loadGen;
     this.loading = true;
     try {
       const st = await this.opts.statFile(this.relPath, false);
+      if (gen !== this.loadGen || this.disposed) return;
       if (!st) {
         this.renderPlaceholderCard("File unavailable", "Unable to inspect this file.");
         return;
@@ -582,6 +771,7 @@ export class FileEditorTab implements PanelBodyTab {
       if (st.size > MAX_READONLY_TEXT_BYTES) {
         this.loaded = true;
         this.baseMtimeNano = st.mtimeNano;
+        this.pendingRestoredBanner = null;
         this.renderOversizeCard(st.size);
         return;
       }
@@ -595,6 +785,7 @@ export class FileEditorTab implements PanelBodyTab {
         while (offset < st.size || (st.size === 0 && offset === 0)) {
           const want = Math.min(MAX_EDITABLE_BYTES, Math.max(1, st.size - offset));
           const part = await this.opts.readFile(this.relPath, offset, want);
+          if (gen !== this.loadGen || this.disposed) return;
           if (!part) break;
           mtime = part.mtimeNano;
           if (offset === 0 && st.size <= MAX_EDITABLE_BYTES && part.text !== undefined && imgMime === "image/svg+xml") {
@@ -609,6 +800,7 @@ export class FileEditorTab implements PanelBodyTab {
         }
         this.loaded = true;
         this.baseMtimeNano = mtime;
+        this.pendingRestoredBanner = null;
         this.clearBanners();
         if (imgMime === "image/svg+xml") {
           this.renderSvgToggleBanner(false);
@@ -629,6 +821,7 @@ export class FileEditorTab implements PanelBodyTab {
       }
 
       const res = await this.opts.readFile(this.relPath, 0, MAX_EDITABLE_BYTES);
+      if (gen !== this.loadGen || this.disposed) return;
       if (!res) return;
 
       this.loaded = true;
@@ -637,6 +830,11 @@ export class FileEditorTab implements PanelBodyTab {
       this.baseEOL = res.eol === "crlf" ? "crlf" : "lf";
       this.baseBOM = Boolean(res.bom);
       this.diskConflictDetected = false;
+      this.pendingRestoredBanner = null;
+      this.isBinary = Boolean(res.binary || res.encoding === "non-utf8");
+      this.isTruncated = Boolean(res.truncated);
+      this.setRestoredUnconfirmed(false);
+      this.setStatusNotice(null);
 
       if (res.binary) {
         this.renderBinaryCard(res.size);
@@ -650,6 +848,7 @@ export class FileEditorTab implements PanelBodyTab {
       const text = res.text ?? "";
       const normalizedDoc = text.replace(/\r\n?/g, "\n");
       const readOnly = !this.opts.editable || Boolean(res.truncated) || res.size > MAX_EDITABLE_BYTES;
+      this.isReadOnly = readOnly;
 
       this.clearBanners();
       if (imgMime === "image/svg+xml" && this.preferSvgSource) {
@@ -670,9 +869,12 @@ export class FileEditorTab implements PanelBodyTab {
       this.lspTooLarge = !lspDocFits(normalizedDoc.length, [normalizedDoc]);
       this.mountOrUpdateCodeMirror(normalizedDoc, readOnly, preserveViewport);
     } catch (err) {
+      if (gen !== this.loadGen || this.disposed) return;
       this.renderPlaceholderCard("Failed to open file", formatError(err));
     } finally {
-      this.loading = false;
+      if (gen === this.loadGen) {
+        this.loading = false;
+      }
     }
   }
 
@@ -763,10 +965,31 @@ export class FileEditorTab implements PanelBodyTab {
         ...completionKeymap,
         indentWithTab,
       ]),
+      EditorView.domEventHandlers({
+        blur: () => {
+          this.opts.onEditorBlur?.();
+        },
+      }),
       EditorView.updateListener.of((update) => {
         if (!update.docChanged || this.suppressDirtyEvent) return;
         const current = update.state.doc.toString();
-        this.setDirtyState(current !== this.baseText);
+        if (this.restoredUnconfirmed) {
+          this.setRestoredUnconfirmed(false);
+          if (this.statusNotice?.text === "Restored unsaved changes") {
+            this.setStatusNotice(null);
+          }
+        }
+        const dirty = this.baseText === null || current !== this.baseText;
+        this.setDirtyState(dirty);
+        this.opts.onDocChanged?.({
+          relPath: this.relPath,
+          text: current,
+          eol: this.baseEOL,
+          bom: this.baseBOM,
+          baseHash: this.baseHash,
+          baseMtimeNano: this.baseMtimeNano,
+          dirty,
+        });
         this.lspCheckSize(update.state.doc);
         // A user edit lazily restarts a stopped language server.
         if (this.lspBinding && !this.lspTooLarge) this.lspManager?.touch(this.lspBinding);
@@ -972,6 +1195,30 @@ export class FileEditorTab implements PanelBodyTab {
     this.opts.onDirtyChange?.(next);
   }
 
+  private setRestoredUnconfirmed(next: boolean): void {
+    if (this.restoredUnconfirmed === next) return;
+    this.restoredUnconfirmed = next;
+    this.opts.onRestoredStateChange?.(next);
+  }
+
+  private renderStatusBar(): void {
+    const bar = this.statusBar;
+    if (!bar) return;
+    if (!this.statusNotice) {
+      bar.hidden = true;
+      bar.textContent = "";
+      bar.className = "sag-editor-status-bar";
+      bar.removeAttribute("title");
+      return;
+    }
+    bar.textContent = this.statusNotice.text;
+    bar.title = this.statusNotice.text;
+    bar.className = this.statusNotice.isError
+      ? "sag-editor-status-bar sag-editor-status-error"
+      : "sag-editor-status-bar";
+    bar.hidden = false;
+  }
+
   private clearBanners(): void {
     if (this.bannerSlot) clearNode(this.bannerSlot);
   }
@@ -1062,6 +1309,24 @@ export class FileEditorTab implements PanelBodyTab {
     }, 2200);
   }
 
+  private renderPendingRestoredBanner(): void {
+    const b = this.pendingRestoredBanner;
+    if (!b) return;
+    switch (b.kind) {
+      case "deleted":
+        this.renderRestoredDeletedBanner();
+        break;
+      case "offline":
+        this.renderRestoredOfflineBanner();
+        break;
+      case "conflict":
+        this.renderConflictBanner(
+          b.detail ?? "This file changed on disk while Sagittarius was closed.",
+        );
+        break;
+    }
+  }
+
   private renderConflictBanner(message: string): void {
     if (!this.bannerSlot) return;
     clearNode(this.bannerSlot);
@@ -1072,12 +1337,55 @@ export class FileEditorTab implements PanelBodyTab {
       void this.save(true);
     });
     const keepBtn = btn("Keep Mine", "btn btn-sm btn-outline-secondary", () => {
+      this.pendingRestoredBanner = null;
       this.clearBanners();
     });
     this.bannerSlot.appendChild(
       el("div", { className: "sag-editor-banner sag-editor-banner-conflict" }, [
         el("span", { className: "sag-editor-banner-text", text: message }),
         el("div", { className: "sag-editor-banner-actions" }, [reloadBtn, overwriteBtn, keepBtn]),
+      ]),
+    );
+  }
+
+  private renderRestoredDeletedBanner(): void {
+    if (!this.bannerSlot) return;
+    clearNode(this.bannerSlot);
+    const saveBtn = btn("Save", "btn btn-sm btn-primary", () => {
+      void this.save(true);
+    });
+    const discardBtn = btn("Discard", "btn btn-sm btn-outline-danger", () => {
+      this.pendingRestoredBanner = null;
+      this.opts.onDiscardRestored?.();
+    });
+    this.bannerSlot.appendChild(
+      el("div", { className: "sag-editor-banner sag-editor-banner-conflict" }, [
+        el("span", {
+          className: "sag-editor-banner-text",
+          text: "This file was deleted on disk while Sagittarius was closed.",
+        }),
+        el("div", { className: "sag-editor-banner-actions" }, [saveBtn, discardBtn]),
+      ]),
+    );
+  }
+
+  private renderRestoredOfflineBanner(): void {
+    if (!this.bannerSlot) return;
+    clearNode(this.bannerSlot);
+    const retryBtn = btn("Retry", "btn btn-sm btn-outline-light", () => {
+      void this.verifyRestoredAgainstDisk();
+    });
+    const discardBtn = btn("Discard", "btn btn-sm btn-outline-danger", () => {
+      this.pendingRestoredBanner = null;
+      this.opts.onDiscardRestored?.();
+    });
+    this.bannerSlot.appendChild(
+      el("div", { className: "sag-editor-banner sag-editor-banner-info" }, [
+        el("span", {
+          className: "sag-editor-banner-text",
+          text: "Host is unreachable. Restored unsaved changes are preserved until you reconnect.",
+        }),
+        el("div", { className: "sag-editor-banner-actions" }, [retryBtn, discardBtn]),
       ]),
     );
   }

@@ -26,7 +26,18 @@ export type FileOpRecord =
       replaced: Array<{ path: string; trashId: string }>;
       /** Populated when undone so Redo restores uploaded items and re-trashes replaced ones. */
       undoneTrashIds?: string[] | undefined;
+      /** True when recorded by a cross-workspace paste rather than a drag-and-drop upload. */
+      isPaste?: boolean | undefined;
     };
+
+export interface CrossWorkspacePasteRecord {
+  srcWsKey: string;
+  dstWsKey: string;
+  mode: "copy" | "cut";
+  createdPaths: readonly string[];
+  replaced?: ReadonlyArray<{ path: string; trashId: string }> | undefined;
+  trashedSources?: ReadonlyArray<{ path: string; trashId: string }> | undefined;
+}
 
 export interface FileOpsDriver {
   create(relPath: string, kind: "file" | "dir"): Promise<void>;
@@ -73,12 +84,14 @@ export function describeFileOp(op: FileOpRecord, direction: "do" | "undo" | "red
     }
     case "upload": {
       const n = op.uploadedPaths.length;
+      const doVerb = op.isPaste ? "Pasted" : "Uploaded";
+      const noun = op.isPaste ? "paste" : "upload";
       if (n === 1 && op.uploadedPaths[0]) {
         return direction === "do"
-          ? `Uploaded ${op.uploadedPaths[0]}`
-          : `${prefix}upload of ${op.uploadedPaths[0]}`;
+          ? `${doVerb} ${op.uploadedPaths[0]}`
+          : `${prefix}${noun} of ${op.uploadedPaths[0]}`;
       }
-      return direction === "do" ? `Uploaded ${n} items` : `${prefix}upload of ${n} items`;
+      return direction === "do" ? `${doVerb} ${n} items` : `${prefix}${noun} of ${n} items`;
     }
   }
 }
@@ -138,6 +151,44 @@ export class WorkspaceFileOpsHistory {
       s.undo.splice(0, s.undo.length - this.maxSteps);
     }
     s.redo = [];
+  }
+
+  /**
+   * Records paired undo operations for a cross-workspace copy or cut:
+   * destination gets an upload/paste op for created paths (and any replaced
+   * trash items); source gets a trash op on cut when sources were trashed.
+   */
+  public recordCrossWorkspacePaste(rec: CrossWorkspacePasteRecord): {
+    dstOp: FileOpRecord | null;
+    srcOp: FileOpRecord | null;
+  } {
+    let dstOp: FileOpRecord | null = null;
+    let srcOp: FileOpRecord | null = null;
+
+    if (rec.dstWsKey && rec.createdPaths.length > 0) {
+      dstOp = {
+        kind: "upload",
+        uploadedPaths: [...rec.createdPaths],
+        replaced: [...(rec.replaced ?? [])],
+        isPaste: true,
+      };
+      this.record(rec.dstWsKey, dstOp);
+    }
+
+    if (
+      rec.mode === "cut" &&
+      rec.srcWsKey &&
+      rec.trashedSources &&
+      rec.trashedSources.length > 0
+    ) {
+      srcOp = {
+        kind: "trash",
+        trashed: [...rec.trashedSources],
+      };
+      this.record(rec.srcWsKey, srcOp);
+    }
+
+    return { dstOp, srcOp };
   }
 
   /** Executes the inverse of the top undo operation; preserves stack entry on conflict/error. */
@@ -302,6 +353,7 @@ async function executeInverse(op: FileOpRecord, driver: FileOpsDriver): Promise<
         uploadedPaths: op.uploadedPaths,
         replaced: op.replaced,
         undoneTrashIds: undoneIds,
+        ...(op.isPaste ? { isPaste: true } : {}),
       };
     }
   }
@@ -385,6 +437,7 @@ async function executeForwardAgain(op: FileOpRecord, driver: FileOpsDriver): Pro
         kind: "upload",
         uploadedPaths: op.uploadedPaths,
         replaced: nextReplaced,
+        ...(op.isPaste ? { isPaste: true } : {}),
       };
     }
   }

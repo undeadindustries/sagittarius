@@ -2629,6 +2629,27 @@ mark.sag-fuzzy-hit {
   color: var(--sag-yellow);
 }
 
+.sag-editor-status-bar {
+  flex-shrink: 0;
+  padding: 0.15rem 0.75rem;
+  font-size: 0.72rem;
+  line-height: 1.4;
+  color: var(--bs-secondary-color);
+  background-color: var(--sag-bg-surface);
+  border-bottom: 1px solid var(--sag-border);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.sag-editor-status-bar[hidden] {
+  display: none;
+}
+
+.sag-editor-status-error {
+  color: var(--sag-red, #ff6b6b);
+}
+
 .sag-editor-lsp-error {
   color: var(--sag-red);
 }

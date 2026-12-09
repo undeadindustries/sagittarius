@@ -1,6 +1,12 @@
 import { RightPanel } from "./right_panel.ts";
 import { ChangesTab, type ChangesOpenTarget } from "./changes_tab.ts";
-import { CHANGES_TAB_ID, FILES_TAB_ID, TERMINAL_TAB_ID, baseNameOfRel, fileTabId } from "./panel_tabs.ts";
+import { CHANGES_TAB_ID, FILES_TAB_ID, TERMINAL_TAB_ID, baseNameOfRel, fileTabId, parseFileTabPath } from "./panel_tabs.ts";
+import { AutoSaveController, clampAutoSaveDelay, parseAutoSaveMode } from "./autosave_model.ts";
+import {
+  HotExitScheduler,
+  parseHotExitMode,
+  type HotExitBufferSnapshot,
+} from "./hot_exit_model.ts";
 import { TerminalTab } from "./terminal_tab.ts";
 import { isTerminalEscapeShortcut } from "./terminal_model.ts";
 import { FileEditorTab } from "./editor.ts";
@@ -120,6 +126,7 @@ import type {
   WorkspacePanelState,
   FSRef,
   FSStatBatchResult,
+  HotExitMode,
   RemoteHostItem,
   RemoteSkewData,
   SessionAttachResult,
@@ -161,6 +168,9 @@ const UI_FONT_SIZE_KEY = "ui.fontSize";
 const UI_CODE_FONT_SIZE_KEY = "ui.codeFontSize";
 const FILES_EXCLUDE_KEY = "files.exclude";
 const FILES_UNDO_STEPS_KEY = "files.undoSteps";
+const FILES_HOT_EXIT_KEY = "files.hotExit";
+const FILES_AUTO_SAVE_KEY = "files.autoSave";
+const FILES_AUTO_SAVE_DELAY_KEY = "files.autoSaveDelay";
 
 /** Stop button labels across the cancel → force-stop progression. */
 const CANCEL_LABEL_STOP = "Stop";
@@ -303,6 +313,12 @@ export class WorkspaceController {
   private panelWorkspaces = new Map<string, WorkspacePanelState>();
   /** Per-workspace live FileEditorTab instances so switching projects preserves unsaved buffers. */
   private workspaceFileEditors = new Map<string, Map<string, FileEditorTab>>();
+  private readonly workspaceRefs = new Map<string, FSRef>();
+  private readonly hotExitRestoredWorkspaces = new Set<string>();
+  private readonly lastActiveFileTabByWs = new Map<string, string>();
+  private hotExitMode: HotExitMode = "onExit";
+  private readonly hotExitScheduler: HotExitScheduler;
+  private readonly autoSave: AutoSaveController;
   private syncedWorkspaceKey = "";
   private fileTreeLoadedWsKey = "";
   private uiStateSaveTimer: ReturnType<typeof setTimeout> | null = null;
@@ -316,6 +332,36 @@ export class WorkspaceController {
   constructor(rootEl: HTMLElement, callbacks: WorkspaceCallbacks) {
     this.rootEl = rootEl;
     this.callbacks = callbacks;
+    this.hotExitScheduler = new HotExitScheduler({
+      saveRecord: (rec) => rpc.hotExitSave(rec),
+      deleteRecord: (wsKey, relPath) => rpc.hotExitDelete(wsKey, relPath),
+      renameRecord: (wsKey, fromRel, toRel) => rpc.hotExitRename(wsKey, fromRel, toRel),
+      onStatusNote: (wsKey, relPath, note) => {
+        const ed = this.workspaceFileEditors.get(wsKey)?.get(relPath);
+        ed?.setStatusNotice(note, Boolean(note));
+      },
+    });
+    this.autoSave = new AutoSaveController({
+      getBufferState: (wsKey, relPath) => {
+        const ed = this.workspaceFileEditors.get(wsKey)?.get(relPath);
+        if (!ed) return null;
+        return {
+          dirty: ed.isDirtyBuffer(),
+          conflict: ed.hasDiskConflict(),
+          readOnly: ed.isReadOnlyBuffer(),
+          truncated: ed.isTruncatedBuffer(),
+          binary: ed.isBinaryBuffer(),
+          restoredUnconfirmed: ed.isRestoredUnconfirmed(),
+          hostConnected: this.isWorkspaceHostConnected(wsKey),
+          agentWroteThisTurn: this.autoSave.isAgentWritingPath(wsKey, relPath),
+        };
+      },
+      saveBuffer: async (wsKey, relPath) => {
+        const ed = this.workspaceFileEditors.get(wsKey)?.get(relPath);
+        if (!ed) return false;
+        return ed.save(false, { quiet: true });
+      },
+    });
     this.rootEl.setAttribute("data-os", this.detectClientOS());
     this.mountSkeleton();
     this.transcript = new TranscriptReconciler<HTMLElement>(
@@ -323,6 +369,14 @@ export class WorkspaceController {
       () => clearNode(this.transcriptItemsEl),
     );
     this.bindGlobalShortcuts();
+    window.addEventListener("blur", () => {
+      this.triggerWindowBlurAutoSave();
+    });
+    document.addEventListener("visibilitychange", () => {
+      if (document.hidden) {
+        this.triggerWindowBlurAutoSave();
+      }
+    });
     window.addEventListener("beforeunload", () => {
       this.flushUIStateNow();
     });
@@ -1057,7 +1111,10 @@ export class WorkspaceController {
   /** Loads the ui.* preferences the desktop honors (paste @ escaping and font sizes). */
   private async refreshUIPrefs(): Promise<void> {
     try {
-      const res = await rpc.settingsGet("global", this.getActiveRoot());
+      const root = this.getActiveRoot();
+      const hostId = this.getActiveHostId();
+      const wsKey = root ? projectWorkspaceKey(hostId, root) : "";
+      const res = await rpc.settingsGet("global", root, hostId);
       const valueOf = (key: string): string => {
         const row = res.rows.find((r) => r.key === key);
         return row?.mergedValue ?? row?.value ?? "";
@@ -1075,9 +1132,36 @@ export class WorkspaceController {
       if (Number.isFinite(rawUndoSteps) && rawUndoSteps > 0 && this.explorerActions) {
         this.explorerActions.history.setMaxSteps(rawUndoSteps);
       }
+
+      this.hotExitMode = parseHotExitMode(valueOf(FILES_HOT_EXIT_KEY));
+      this.hotExitScheduler.setEnabled(this.hotExitMode === "onExit");
+
+      if (wsKey) {
+        const autoSaveMode = parseAutoSaveMode(valueOf(FILES_AUTO_SAVE_KEY));
+        const autoSaveDelay = clampAutoSaveDelay(valueOf(FILES_AUTO_SAVE_DELAY_KEY));
+        this.autoSave.setWorkspaceConfig(wsKey, autoSaveMode, autoSaveDelay);
+      }
     } catch {
       // Non-fatal: keep previous preferences.
     }
+  }
+
+  private isWorkspaceHostConnected(wsKey: string): boolean {
+    const ref = this.workspaceRefs.get(wsKey);
+    const hostId = ref?.hostId ?? "";
+    if (!hostId) return true;
+    const host = this.remoteHosts.find((h) => h.id === hostId);
+    if (!host?.state) return true;
+    const st = host.state.toLowerCase();
+    return st !== "disconnected" && st !== "offline" && st !== "error";
+  }
+
+  private triggerWindowBlurAutoSave(): void {
+    const dirty = this.getDirtyFileEditors();
+    if (dirty.length === 0) return;
+    this.autoSave.onWindowBlur(
+      dirty.map(({ wsKey, editor }) => ({ wsKey, relPath: editor.relPath })),
+    );
   }
 
   private applyFilesExcludeSetting(raw: string): void {
@@ -1368,6 +1452,10 @@ export class WorkspaceController {
       this.forgetLocalSession(effects.sessionClosed);
       void this.refreshLists();
     } else if (ev.type === "turn_done") {
+      if (state.handle.root) {
+        const turnWsKey = projectWorkspaceKey(state.handle.hostId ?? "", state.handle.root);
+        this.autoSave.onAgentTurnDone(turnWsKey);
+      }
       void this.refreshLists();
       void this.drainQueue(state);
     }
@@ -1381,11 +1469,18 @@ export class WorkspaceController {
     if (
       (ev.type === "tool_result" || ev.type === "files_changed") &&
       ev.paths &&
-      ev.paths.length > 0 &&
-      state.handle.root === this.getActiveRoot() &&
-      (state.handle.hostId ?? "") === this.getActiveHostId()
+      ev.paths.length > 0
     ) {
-      this.handleWorkspacePathsChanged(ev.paths);
+      if (state.handle.root) {
+        const agentWsKey = projectWorkspaceKey(state.handle.hostId ?? "", state.handle.root);
+        this.autoSave.markAgentWrote(agentWsKey, ev.paths);
+      }
+      if (
+        state.handle.root === this.getActiveRoot() &&
+        (state.handle.hostId ?? "") === this.getActiveHostId()
+      ) {
+        this.handleWorkspacePathsChanged(ev.paths);
+      }
     }
     if (effects.scrollbackReset) {
       // /clear and /chat resume replace the conversation, so plan tabs and
@@ -1979,6 +2074,16 @@ export class WorkspaceController {
       onTabsChange: (openFilePaths, activeTabId) => {
         const wsKey = this.currentWorkspaceKey();
         if (wsKey) {
+          const prevRel = this.lastActiveFileTabByWs.get(wsKey);
+          const nextRel = parseFileTabPath(activeTabId) ?? "";
+          if (prevRel && prevRel !== nextRel) {
+            this.autoSave.onTabDeactivated(wsKey, prevRel);
+          }
+          if (nextRel) {
+            this.lastActiveFileTabByWs.set(wsKey, nextRel);
+          } else {
+            this.lastActiveFileTabByWs.delete(wsKey);
+          }
           const prev = this.panelWorkspaces.get(wsKey);
           this.panelWorkspaces.set(wsKey, {
             ...prev,
@@ -3288,6 +3393,7 @@ export class WorkspaceController {
         return;
       }
       const pinnedRef: FSRef = { root, ...(hostId ? { hostId } : {}) };
+      this.workspaceRefs.set(wsKey, pinnedRef);
       const nextState = wsKey ? this.panelWorkspaces.get(wsKey) : undefined;
       const openPaths = this.collectTabsToMountForWorkspace(wsKey, nextState?.openTabs ?? []);
       this.rightPanel.replaceWorkspaceFileTabs(
@@ -3301,16 +3407,96 @@ export class WorkspaceController {
         for (const [rel, ed] of wsEditors) {
           if (ed.isDirtyBuffer()) {
             this.rightPanel.setTabDirty(fileTabId(rel), true);
+            this.rightPanel.setTabRestored(fileTabId(rel), ed.isRestoredUnconfirmed());
           }
         }
+      }
+      const activeTabRel = parseFileTabPath(this.rightPanel.getActiveTabId());
+      if (activeTabRel) {
+        this.lastActiveFileTabByWs.set(wsKey, activeTabRel);
+      } else {
+        this.lastActiveFileTabByWs.delete(wsKey);
       }
       this.syncUnsavedEditorCount();
       this.fileTree.cancelInlineEdit();
       this.fileTree.model.reset();
       this.fileTree.scheduleRender();
       this.ensureFileTreeLoadedForActiveWorkspace();
+      void this.refreshUIPrefs();
+      void this.restoreHotExitForWorkspace(wsKey, pinnedRef);
     }
     this.syncFSWatch();
+  }
+
+  private async restoreHotExitForWorkspace(wsKey: string, ref: FSRef): Promise<void> {
+    if (!wsKey || this.hotExitRestoredWorkspaces.has(wsKey)) return;
+    this.hotExitRestoredWorkspaces.add(wsKey);
+    try {
+      const records = await rpc.hotExitList(wsKey);
+      if (!records || records.length === 0) return;
+      const prev = this.panelWorkspaces.get(wsKey);
+      const mergedTabs = [...(prev?.openTabs ?? [])];
+      const activeBefore =
+        this.currentWorkspaceKey() === wsKey ? this.rightPanel.getActiveTabId() : "";
+
+      for (const rec of records) {
+        const cleanRel = rec.relPath.replace(/^\/+|\/+$/g, "");
+        if (!cleanRel) continue;
+        const ed = this.getOrCreateWorkspaceFileEditor(wsKey, ref, cleanRel);
+        if (ed.isDirtyBuffer()) continue;
+        ed.hydrateFromHotExit({ ...rec, relPath: cleanRel });
+        if (!mergedTabs.includes(cleanRel)) {
+          mergedTabs.push(cleanRel);
+        }
+        if (this.currentWorkspaceKey() === wsKey) {
+          const id = fileTabId(cleanRel);
+          this.rightPanel.openBodyTab(
+            {
+              id,
+              kind: "file",
+              title: baseNameOfRel(cleanRel),
+              path: cleanRel,
+              preview: false,
+              dirty: true,
+              restored: true,
+              closable: true,
+            },
+            ed,
+            false,
+          );
+          this.rightPanel.setTabDirty(id, true);
+          this.rightPanel.setTabRestored(id, true);
+        }
+      }
+      this.panelWorkspaces.set(wsKey, {
+        ...prev,
+        openTabs: mergedTabs,
+        lastUsed: Date.now(),
+      });
+      if (this.currentWorkspaceKey() === wsKey && activeBefore && activeBefore !== FILES_TAB_ID) {
+        const existing = this.rightPanel.getController(activeBefore);
+        if (existing) {
+          const tab = this.rightPanel.getActiveTab();
+          if (tab.id !== activeBefore) {
+            this.rightPanel.openBodyTab(
+              {
+                id: activeBefore,
+                kind: "file",
+                title: existing.title,
+                path: parseFileTabPath(activeBefore) ?? undefined,
+                preview: false,
+                closable: true,
+              },
+              existing,
+              false,
+            );
+          }
+        }
+      }
+      this.syncUnsavedEditorCount();
+    } catch {
+      // Non-fatal: startup continues even if backup store cannot be read.
+    }
   }
 
   private ensureFileTreeLoadedForActiveWorkspace(): void {
@@ -3406,6 +3592,8 @@ export class WorkspaceController {
     if (this.currentWorkspaceKey() === wsKey) {
       this.rightPanel.remapPaths(fromRel, toRel);
     }
+    void this.hotExitScheduler.remapPaths(wsKey, fromRel, toRel);
+    this.autoSave.remapPaths(wsKey, fromRel, toRel);
   }
 
   private getActiveFileEditor(): FileEditorTab | null {
@@ -3425,6 +3613,7 @@ export class WorkspaceController {
       return existing;
     }
     const pinnedRef: FSRef = { root: ref.root, ...(ref.hostId ? { hostId: ref.hostId } : {}) };
+    this.workspaceRefs.set(wsKey, pinnedRef);
     const ctrl: FileEditorTab = new FileEditorTab({
       relPath,
       editable: true,
@@ -3463,14 +3652,62 @@ export class WorkspaceController {
         };
       },
       onDirtyChange: (dirty) => {
+        if (!dirty) {
+          void this.hotExitScheduler.markClean(wsKey, ctrl.relPath);
+          this.autoSave.cancelBuffer(wsKey, ctrl.relPath);
+        }
         if (this.currentWorkspaceKey() === wsKey) {
           const id = fileTabId(ctrl.relPath);
           if (dirty) {
             this.rightPanel.pinTab(id);
           }
           this.rightPanel.setTabDirty(id, dirty);
+          this.rightPanel.setTabRestored(id, dirty && ctrl.isRestoredUnconfirmed());
         }
         this.syncUnsavedEditorCount();
+      },
+      onDocChanged: (snap) => {
+        if (snap.dirty) {
+          if (this.hotExitMode === "onExit") {
+            this.hotExitScheduler.markDirty({
+              wsKey,
+              hostId: pinnedRef.hostId,
+              root: pinnedRef.root,
+              relPath: snap.relPath,
+              text: snap.text,
+              eol: snap.eol,
+              bom: snap.bom,
+              baseHash: snap.baseHash,
+              baseMtimeNano: snap.baseMtimeNano,
+            });
+          }
+          this.autoSave.onDocChanged(wsKey, snap.relPath);
+        } else {
+          void this.hotExitScheduler.markClean(wsKey, snap.relPath);
+          this.autoSave.cancelBuffer(wsKey, snap.relPath);
+        }
+      },
+      onEditorBlur: () => {
+        this.autoSave.onEditorBlur(wsKey, ctrl.relPath);
+      },
+      onRestoredStateChange: (restored) => {
+        if (this.currentWorkspaceKey() === wsKey) {
+          this.rightPanel.setTabRestored(fileTabId(ctrl.relPath), restored);
+        }
+      },
+      onDiscardRestored: () => {
+        void this.hotExitScheduler.markClean(wsKey, ctrl.relPath);
+        this.autoSave.cancelBuffer(wsKey, ctrl.relPath);
+        if (this.currentWorkspaceKey() === wsKey) {
+          this.rightPanel.forceCloseTab(fileTabId(ctrl.relPath));
+        } else {
+          const map = this.workspaceFileEditors.get(wsKey);
+          if (map?.get(ctrl.relPath) === ctrl) {
+            map.delete(ctrl.relPath);
+          }
+          ctrl.dispose();
+          this.syncUnsavedEditorCount();
+        }
       },
       onExternalDelete: () => {
         if (this.currentWorkspaceKey() === wsKey) {
@@ -3492,7 +3729,11 @@ export class WorkspaceController {
           ],
         });
         if (choice === "save") return "save";
-        if (choice === "discard") return "discard";
+        if (choice === "discard") {
+          void this.hotExitScheduler.markClean(wsKey, dirtyPath);
+          this.autoSave.cancelBuffer(wsKey, dirtyPath);
+          return "discard";
+        }
         return "cancel";
       },
       onDownload: (p) => {
@@ -3612,27 +3853,65 @@ export class WorkspaceController {
 
   private async handleConfirmUnsavedQuit(): Promise<void> {
     if (this.quitPromptOpen) return;
-    const dirty = this.getDirtyFileEditors();
+    let dirty = this.getDirtyFileEditors();
     if (dirty.length === 0) {
       await rpc.confirmForceQuit();
       return;
     }
     this.quitPromptOpen = true;
     try {
+      if (this.hotExitMode === "onExit") {
+        const snapshots: HotExitBufferSnapshot[] = [];
+        for (const { wsKey, editor } of dirty) {
+          const snap = editor.getBufferSnapshot();
+          const ref = this.workspaceRefs.get(wsKey);
+          if (!snap || !ref) continue;
+          snapshots.push({
+            wsKey,
+            hostId: ref.hostId,
+            root: ref.root,
+            relPath: snap.relPath,
+            text: snap.text,
+            eol: snap.eol,
+            bom: snap.bom,
+            baseHash: snap.baseHash,
+            baseMtimeNano: snap.baseMtimeNano,
+          });
+        }
+        const flush = await this.hotExitScheduler.flushAll(snapshots);
+        if (flush.ok) {
+          await rpc.confirmForceQuit();
+          return;
+        }
+        const failedKeys = new Set(flush.failures.map((f) => `${f.wsKey}\0${f.relPath}`));
+        dirty = dirty.filter(({ wsKey, editor }) => failedKeys.has(`${wsKey}\0${editor.relPath}`));
+        if (dirty.length === 0) {
+          await rpc.confirmForceQuit();
+          return;
+        }
+      }
+
       const names = dirty
         .slice(0, 8)
         .map(({ editor }) => `• ${editor.relPath}`)
         .join("\n");
       const more = dirty.length > 8 ? `\n…and ${dirty.length - 8} more` : "";
+      const promptBody =
+        this.hotExitMode === "onExit"
+          ? `Hot Exit could not back up ${dirty.length === 1 ? "this file" : "these files"}. Save before quitting?\n\n${names}${more}`
+          : `Save your changes before quitting Sagittarius?\n\n${names}${more}`;
       const choice = await chooseAction({
         title: `You have ${dirty.length} unsaved ${dirty.length === 1 ? "file" : "files"}`,
-        body: `Save your changes before quitting Sagittarius?\n\n${names}${more}`,
+        body: promptBody,
         choices: [
           { id: "discard", label: "Discard & Quit", className: "btn btn-sm btn-outline-danger" },
           { id: "save-all", label: "Save All & Quit", className: "btn btn-sm btn-primary" },
         ],
       });
       if (choice === "discard") {
+        await Promise.all(
+          dirty.map(({ wsKey, editor }) => this.hotExitScheduler.markClean(wsKey, editor.relPath)),
+        );
         await rpc.confirmForceQuit();
         return;
       }
