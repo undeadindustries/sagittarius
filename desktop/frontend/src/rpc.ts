@@ -67,6 +67,10 @@ import type {
   FsUploadDroppedResult,
   InitializeResult,
   LaunchFlags,
+  LSPSendParams,
+  LSPStartParams,
+  LSPStartResult,
+  LSPStopParams,
   MCPListResult,
   MCPServerForm,
   ModelsListResult,
@@ -719,6 +723,18 @@ export const rpc = {
   },
   terminalKill(params: TerminalIDParams): Promise<OKResult> {
     return invoke<OKResult>("TerminalKill", params);
+  },
+
+  /** Starts (or reuses) the editor language server for a workspace + language. */
+  lspStart(params: LSPStartParams): Promise<LSPStartResult> {
+    return invoke<LSPStartResult>("LSPStart", params);
+  },
+  /** Forwards one raw LSP message; responses arrive as lsp_message events. */
+  lspSend(params: LSPSendParams): Promise<OKResult> {
+    return invoke<OKResult>("LSPSend", params);
+  },
+  lspStop(params: LSPStopParams): Promise<OKResult> {
+    return invoke<OKResult>("LSPStop", params);
   },
 
   onDaemonEvent(cb: (ev: DaemonEvent) => void): () => void {

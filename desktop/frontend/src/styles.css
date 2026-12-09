@@ -2595,6 +2595,65 @@ mark.sag-fuzzy-hit {
   flex-shrink: 0;
 }
 
+/* Language server status row (editor.ts / lsp/session.ts copy) */
+.sag-editor-lsp-bar {
+  flex-shrink: 0;
+  padding: 0.15rem 0.75rem;
+  font-size: 0.72rem;
+  line-height: 1.4;
+  color: var(--bs-secondary-color);
+  background-color: var(--sag-bg-surface);
+  border-bottom: 1px solid var(--sag-border);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.sag-editor-lsp-bar[hidden] {
+  display: none;
+}
+
+.sag-editor-lsp-ready {
+  color: var(--sag-green);
+}
+
+.sag-editor-lsp-starting {
+  color: var(--sag-blue);
+}
+
+.sag-editor-lsp-info {
+  color: var(--bs-body-color);
+}
+
+.sag-editor-lsp-warn {
+  color: var(--sag-yellow);
+}
+
+.sag-editor-lsp-error {
+  color: var(--sag-red);
+}
+
+.sag-editor-lsp-muted {
+  color: var(--bs-secondary-color);
+}
+
+/* Hover and signature docs rendered from sanitized server Markdown. */
+.sag-editor-host .cm-lsp-documentation {
+  max-width: min(36rem, 70vw);
+  max-height: 18rem;
+  overflow: auto;
+  font-size: 0.78rem;
+}
+
+.sag-editor-host .cm-lsp-documentation pre {
+  white-space: pre-wrap;
+  font-size: var(--sag-code-font-size);
+}
+
+.sag-editor-host .cm-lsp-documentation a {
+  color: var(--sag-accent);
+}
+
 .sag-editor-host {
   flex: 1 1 auto;
   min-height: 0;

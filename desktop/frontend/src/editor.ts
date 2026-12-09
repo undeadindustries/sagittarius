@@ -19,6 +19,7 @@ import {
   StateEffect,
   StateField,
   type Extension,
+  type Text,
 } from "@codemirror/state";
 import {
   EditorView,
@@ -37,6 +38,14 @@ import {
 import { tags } from "@lezer/highlight";
 import { btn, clearNode, el, formatError } from "./dom.ts";
 import { computeDiffGutterLines, type DiffGutterMarkerInfo } from "./diff_rows.ts";
+import {
+  editorLsp,
+  type EditorLspHost,
+  type EditorLspManager,
+  type LspDocBinding,
+  type LspStatus,
+} from "./lsp/facade.ts";
+import { LSP_TOO_LARGE_STATUS, lspDocFits, lspLanguageIdForPath } from "./lsp/languages.ts";
 import { baseNameOfRel, fileTabId } from "./panel_tabs.ts";
 import type { PanelBodyTab } from "./right_panel.ts";
 import type { DiffHunk, FSReadResult } from "./types.ts";
@@ -44,6 +53,9 @@ import type { DiffHunk, FSReadResult } from "./types.ts";
 export const MAX_EDITABLE_BYTES = 4 * 1024 * 1024;
 export const MAX_READONLY_TEXT_BYTES = 50 * 1024 * 1024;
 export const MAX_IMAGE_PREVIEW_BYTES = 5 * 1024 * 1024;
+
+/** Empty LSP compartment content; detaching with it also clears diagnostics. */
+const LSP_NO_EXTENSION: Extension = [];
 
 const IMAGE_MIME_BY_EXT: Record<string, string> = {
   png: "image/png",
@@ -189,6 +201,8 @@ export interface FileEditorTabOptions {
   onOpenExternal?(relPath: string): void;
   onOpenChangesAt?(relPath: string, hunkId?: string): void;
   onToast?(message: string, isError?: boolean): void;
+  /** Language-server host; omitted for editors outside a workspace. */
+  lsp?: EditorLspHost | undefined;
 }
 
 class DiffLineGutterMarker extends GutterMarker {
@@ -254,6 +268,27 @@ export class FileEditorTab implements PanelBodyTab {
   private readonly wrapCompartment = new Compartment();
   private readonly readOnlyCompartment = new Compartment();
 
+  // Language-server state (Right Panel L2). The binding is rebuilt whenever
+  // the view, path, or eligibility changes; lspGen invalidates rebinds still
+  // waiting on the lazy manager chunk.
+  private readonly lspCompartment = new Compartment();
+  private lspBar: HTMLDivElement | null = null;
+  private lspManager: EditorLspManager | null = null;
+  private lspBinding: LspDocBinding | null = null;
+  private lspEligible = false;
+  private lspDeleted = false;
+  // The buffer is too big for one LSP message. Re-evaluated on every edit so
+  // a file that grows past the limit unbinds and one that shrinks rebinds.
+  private lspTooLarge = false;
+  // Set when the transport itself refused the document (a backstop for the
+  // size check). Language features stay off until the buffer is shorter
+  // than this many UTF-16 units, so the tab does not rebind on every edit.
+  private lspRefusedAtLength = 0;
+  // The tab belongs to a workspace that is not shown; see setLspSuspended.
+  private lspSuspended = false;
+  private lspGen = 0;
+  private viewWaiters: Array<(view: EditorView | null) => void> = [];
+
   private loaded = false;
   private loading = false;
   private activeSavePromise: Promise<boolean> | null = null;
@@ -281,6 +316,18 @@ export class FileEditorTab implements PanelBodyTab {
     this.id = fileTabId(nextRel);
     this.title = baseNameOfRel(nextRel);
     void this.loadLanguageExtension();
+    void this.lspRebind();
+  }
+
+  /**
+   * Releases (true) or re-acquires (false) this tab's language session. The
+   * workspace suspends tabs of background projects so their servers can idle
+   * out and free the daemon's limited server slots.
+   */
+  public setLspSuspended(suspended: boolean): void {
+    if (this.lspSuspended === suspended) return;
+    this.lspSuspended = suspended;
+    void this.lspRebind();
   }
 
   public isDirtyBuffer(): boolean {
@@ -320,13 +367,18 @@ export class FileEditorTab implements PanelBodyTab {
 
   public render(container: HTMLElement): void {
     clearNode(container);
-    if (this.bannerSlot && this.viewHost) {
-      container.append(this.bannerSlot, this.viewHost);
+    if (this.lspBar && this.bannerSlot && this.viewHost) {
+      container.append(this.lspBar, this.bannerSlot, this.viewHost);
       return;
     }
+    this.lspBar = el("div", {
+      className: "sag-editor-lsp-bar",
+      attrs: { role: "status", "aria-live": "polite" },
+    });
+    this.lspBar.hidden = true;
     this.bannerSlot = el("div", { className: "sag-editor-banners" });
     this.viewHost = el("div", { className: "sag-editor-host" });
-    container.append(this.bannerSlot, this.viewHost);
+    container.append(this.lspBar, this.bannerSlot, this.viewHost);
 
     if (!this.loaded && !this.loading) {
       void this.loadFromDisk(false);
@@ -336,6 +388,12 @@ export class FileEditorTab implements PanelBodyTab {
   public onActivate(): void {
     if (this.view) {
       this.view.requestMeasure();
+    }
+    if (this.lspBinding) {
+      this.lspManager?.touch(this.lspBinding);
+    } else if (this.view && this.lspEligible && editorLsp.isSupported()) {
+      // Covers tabs opened before the daemon reported the capability.
+      void this.lspRebind();
     }
   }
 
@@ -356,12 +414,46 @@ export class FileEditorTab implements PanelBodyTab {
   }
 
   public dispose(): void {
+    this.destroyView();
+    this.flushViewWaiters(null);
+    this.bannerSlot = null;
+    this.viewHost = null;
+    this.lspBar = null;
+  }
+
+  /**
+   * Resolves once this tab has a CodeMirror view with the file loaded (or
+   * null on timeout/dispose). Cross-file go to definition opens a tab and
+   * needs the loaded document before it can place the cursor.
+   */
+  public waitForView(timeoutMs: number): Promise<EditorView | null> {
+    if (this.view) return Promise.resolve(this.view);
+    return new Promise((resolve) => {
+      const waiter = (view: EditorView | null): void => {
+        clearTimeout(timer);
+        resolve(view);
+      };
+      const timer = setTimeout(() => {
+        this.viewWaiters = this.viewWaiters.filter((w) => w !== waiter);
+        resolve(this.view);
+      }, timeoutMs);
+      this.viewWaiters.push(waiter);
+    });
+  }
+
+  private flushViewWaiters(view: EditorView | null): void {
+    const waiters = this.viewWaiters;
+    this.viewWaiters = [];
+    for (const waiter of waiters) waiter(view);
+  }
+
+  /** Single teardown path so the language-server binding never outlives its view. */
+  private destroyView(): void {
+    this.lspUnbind();
     if (this.view) {
       this.view.destroy();
       this.view = null;
     }
-    this.bannerSlot = null;
-    this.viewHost = null;
   }
 
   /** Saves the current buffer when editable, honoring optimistic `ifHash` unless `forceOverwrite` is true. */
@@ -440,10 +532,15 @@ export class FileEditorTab implements PanelBodyTab {
       }
       const st = await this.opts.statFile(this.relPath, Boolean(this.baseHash));
       if (!st) {
+        this.lspMarkDeleted();
         this.opts.onExternalDelete?.();
         return;
       }
       this.opts.onExternalRestore?.();
+      if (this.lspDeleted) {
+        this.lspDeleted = false;
+        void this.lspRebind();
+      }
       if (this.baseMtimeNano > 0 && st.mtimeNano === this.baseMtimeNano) {
         return;
       }
@@ -467,6 +564,7 @@ export class FileEditorTab implements PanelBodyTab {
         msg.includes("enoent") ||
         msg.includes("cannot find the file")
       ) {
+        this.lspMarkDeleted();
         this.opts.onExternalDelete?.();
       }
     }
@@ -566,6 +664,10 @@ export class FileEditorTab implements PanelBodyTab {
 
       this.baseText = normalizedDoc;
       this.setDirtyState(false);
+      // A partial (truncated) buffer would give the server a wrong document.
+      this.lspEligible = !res.truncated;
+      this.lspRefusedAtLength = 0;
+      this.lspTooLarge = !lspDocFits(normalizedDoc.length, [normalizedDoc]);
       this.mountOrUpdateCodeMirror(normalizedDoc, readOnly, preserveViewport);
     } catch (err) {
       this.renderPlaceholderCard("Failed to open file", formatError(err));
@@ -600,13 +702,19 @@ export class FileEditorTab implements PanelBodyTab {
       }
       scrollDOM.scrollTop = prevTop;
       scrollDOM.scrollLeft = prevLeft;
+      // The full-buffer replace above reaches the server as a didChange; push
+      // it now rather than waiting for the next sync tick.
+      if (!this.lspEligible || this.lspDeleted || this.lspTooLarge) {
+        void this.lspRebind(); // Unbinds and shows why, if anything.
+      } else if (this.lspBinding) {
+        this.lspManager?.sync(this.lspBinding);
+      } else {
+        void this.lspRebind();
+      }
       return;
     }
 
-    if (this.view) {
-      this.view.destroy();
-      this.view = null;
-    }
+    this.destroyView();
     clearNode(this.viewHost);
 
     const nonce = readStyleNonce();
@@ -636,6 +744,7 @@ export class FileEditorTab implements PanelBodyTab {
       highlightSelectionMatches(),
       sagEditorTheme,
       this.langCompartment.of([]),
+      this.lspCompartment.of([]),
       this.wrapCompartment.of(this.wordWrap ? EditorView.lineWrapping : []),
       this.readOnlyCompartment.of([
         EditorState.readOnly.of(readOnly),
@@ -658,6 +767,9 @@ export class FileEditorTab implements PanelBodyTab {
         if (!update.docChanged || this.suppressDirtyEvent) return;
         const current = update.state.doc.toString();
         this.setDirtyState(current !== this.baseText);
+        this.lspCheckSize(update.state.doc);
+        // A user edit lazily restarts a stopped language server.
+        if (this.lspBinding && !this.lspTooLarge) this.lspManager?.touch(this.lspBinding);
       }),
     ];
 
@@ -678,6 +790,112 @@ export class FileEditorTab implements PanelBodyTab {
     if (docText.length <= 1024 * 1024) {
       void this.loadLanguageExtension();
     }
+    void this.lspRebind();
+    this.flushViewWaiters(this.view);
+  }
+
+  /**
+   * Binds this tab to its language session: drops any previous binding, then
+   * (when the file is eligible and the daemon supports it) loads the manager
+   * chunk and registers a binding tied to the current view.
+   */
+  private async lspRebind(): Promise<void> {
+    this.lspUnbind();
+    const host = this.opts.lsp;
+    const view = this.view;
+    if (!host || !view || !this.lspEligible || this.lspDeleted || this.lspSuspended) return;
+    const languageId = lspLanguageIdForPath(this.relPath);
+    if (!languageId || !editorLsp.isSupported()) return;
+    if (this.lspTooLarge) {
+      this.setLspStatus(LSP_TOO_LARGE_STATUS);
+      return;
+    }
+    const gen = this.lspGen;
+    const mgr = await editorLsp.load();
+    if (!mgr || gen !== this.lspGen || this.view !== view) return;
+    const relPath = this.relPath;
+    const binding: LspDocBinding = {
+      ref: host.ref,
+      languageId,
+      relPath: () => relPath,
+      // session.ts is CodeMirror-free, so extensions cross it as unknown.
+      attach: (ext) => this.lspReconfigure(binding, view, ext as Extension),
+      detach: () => this.lspReconfigure(binding, view, LSP_NO_EXTENSION),
+      setStatus: (status) => {
+        if (this.lspBinding === binding) this.setLspStatus(status);
+      },
+      hasFocus: () => view.hasFocus,
+      openFile: (rel) => host.openFile(rel),
+      onTooLarge: () => {
+        if (this.lspBinding !== binding || this.view !== view) return;
+        this.lspTooLarge = true;
+        this.lspRefusedAtLength = view.state.doc.length;
+        void this.lspRebind(); // Unbinds and shows the too-large status.
+      },
+    };
+    this.lspManager = mgr;
+    this.lspBinding = binding;
+    mgr.open(binding);
+  }
+
+  /** Releases the current binding and strips the client extension from the view. */
+  private lspUnbind(): void {
+    this.lspGen++;
+    const binding = this.lspBinding;
+    if (!binding) return;
+    this.lspBinding = null;
+    this.lspManager?.close(binding);
+    // Removing the plugin sends didClose for this document.
+    const view = this.view;
+    view?.dispatch({ effects: [this.lspCompartment.reconfigure([]), ...editorLsp.clearDiagnosticsEffects(view.state)] });
+    this.setLspStatus(null);
+  }
+
+  /**
+   * Re-checks the document size after a user edit. Crossing the limit in
+   * either direction rebinds in a microtask: dispatching from inside an
+   * update listener is not allowed, and the client's own sync runs on a
+   * 500 ms timer, so the oversized change is never sent.
+   */
+  private lspCheckSize(doc: Text): void {
+    // Only files that could ever bind are worth measuring.
+    if (!this.opts.lsp || !this.lspEligible || !lspLanguageIdForPath(this.relPath)) return;
+    const fits = lspDocFits(doc.length, doc) && (this.lspRefusedAtLength === 0 || doc.length < this.lspRefusedAtLength);
+    if (fits === !this.lspTooLarge) return;
+    this.lspTooLarge = !fits;
+    if (fits) this.lspRefusedAtLength = 0;
+    const view = this.view;
+    queueMicrotask(() => {
+      if (this.view !== view || this.lspTooLarge === fits) return;
+      void this.lspRebind();
+    });
+  }
+
+  private lspMarkDeleted(): void {
+    this.lspDeleted = true;
+    this.lspUnbind();
+  }
+
+  private lspReconfigure(binding: LspDocBinding, view: EditorView, ext: Extension): void {
+    if (this.lspBinding !== binding || this.view !== view) return;
+    const clear = ext === LSP_NO_EXTENSION ? editorLsp.clearDiagnosticsEffects(view.state) : [];
+    view.dispatch({ effects: [this.lspCompartment.reconfigure(ext), ...clear] });
+  }
+
+  private setLspStatus(status: LspStatus | null): void {
+    const bar = this.lspBar;
+    if (!bar) return;
+    if (!status) {
+      bar.hidden = true;
+      bar.textContent = "";
+      bar.className = "sag-editor-lsp-bar";
+      bar.removeAttribute("title");
+      return;
+    }
+    bar.textContent = status.text;
+    bar.title = status.text;
+    bar.className = `sag-editor-lsp-bar sag-editor-lsp-${status.kind}`;
+    bar.hidden = false;
   }
 
   /** Updates inline diff gutter markers from the active session's pending hunks. */
@@ -866,10 +1084,7 @@ export class FileEditorTab implements PanelBodyTab {
 
   private renderImagePreview(mime: string, sizeBytes: number, dataUrl: string): void {
     if (!this.viewHost) return;
-    if (this.view) {
-      this.view.destroy();
-      this.view = null;
-    }
+    this.destroyView();
     clearNode(this.viewHost);
 
     if (!dataUrl) {
@@ -914,10 +1129,7 @@ export class FileEditorTab implements PanelBodyTab {
 
   private renderPlaceholderCard(heading: string, detail: string, showActions = false): void {
     if (!this.viewHost) return;
-    if (this.view) {
-      this.view.destroy();
-      this.view = null;
-    }
+    this.destroyView();
     clearNode(this.viewHost);
 
     const actions: HTMLElement[] = [];

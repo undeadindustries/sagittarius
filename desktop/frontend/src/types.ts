@@ -22,6 +22,7 @@ export interface Capabilities {
   fsWatch?: boolean;
   changes?: boolean;
   terminal?: boolean;
+  editorLsp?: boolean;
 }
 
 export interface InitializeResult {
@@ -633,6 +634,10 @@ export interface DaemonEvent {
   pendingFiles?: number | undefined;
   termId?: string | undefined;
   termData?: string | undefined;
+  lspSessionId?: string | undefined;
+  /** Raw LSP JSON-RPC message relayed from the editor language server. */
+  lspMessage?: string | undefined;
+  lspReason?: LSPExitReason | undefined;
 }
 
 export interface RemoteHostItem {
@@ -1279,4 +1284,45 @@ export interface TerminalAckParams {
   ref: FSRef;
   termId: string;
   bytes: number;
+}
+
+// Editor language-server relay (Right Panel L2). Mirrors pkg/protocol/lsp.go.
+
+/** Why lsp/start returned available=false. */
+export type LSPUnavailableReason = "not_installed" | "unsupported" | "disabled" | "no_server";
+
+/** Why an editor language server stopped (carried by lsp_exit events). */
+export type LSPExitReason =
+  | "stopped"
+  | "idle"
+  | "evicted"
+  | "overflow"
+  | "crashed"
+  | "violation"
+  | "disconnected";
+
+export interface LSPStartParams {
+  ref: FSRef;
+  /** LSP languageId, e.g. "go", "python", "typescriptreact". */
+  languageId: string;
+}
+
+export interface LSPStartResult {
+  available: boolean;
+  sessionId?: string | undefined;
+  /** file:// URI the daemon forces into initialize; document URIs live under it. */
+  rootUri?: string | undefined;
+  server?: string | undefined;
+  reason?: LSPUnavailableReason | undefined;
+  installHint?: string | undefined;
+}
+
+export interface LSPSendParams {
+  sessionId: string;
+  /** One raw LSP JSON-RPC message. */
+  message: string;
+}
+
+export interface LSPStopParams {
+  sessionId: string;
 }

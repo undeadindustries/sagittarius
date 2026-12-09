@@ -25,8 +25,11 @@ const REQUIRED_UTILITY_CLASSES = [
   ".sag-maxw-7_5rem",
 ];
 
+/** Every .ts/.html under src/, including subdirectories such as src/lsp/. */
 function sourceFiles() {
-  return readdirSync(SRC_DIR).filter((name) => name.endsWith(".ts") || name.endsWith(".html"));
+  return readdirSync(SRC_DIR, { recursive: true })
+    .map((name) => String(name).split("\\").join("/"))
+    .filter((name) => name.endsWith(".ts") || name.endsWith(".html"));
 }
 
 /**
@@ -45,6 +48,10 @@ function stripComments(text) {
 test("frontend sources set no inline style attributes blocked by the CSP", () => {
   const files = sourceFiles();
   assert.ok(files.length > 0, "expected frontend sources under src/");
+  assert.ok(
+    files.some((name) => name.startsWith("lsp/")),
+    "expected the scan to cover src/lsp/",
+  );
   const violations = [];
   for (const name of files) {
     const text = stripComments(readFileSync(new URL(name, SRC_DIR), "utf8"));

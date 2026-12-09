@@ -4,6 +4,7 @@ import { CHANGES_TAB_ID, FILES_TAB_ID, TERMINAL_TAB_ID, baseNameOfRel, fileTabId
 import { TerminalTab } from "./terminal_tab.ts";
 import { isTerminalEscapeShortcut } from "./terminal_model.ts";
 import { FileEditorTab } from "./editor.ts";
+import { editorLsp } from "./lsp/facade.ts";
 import { ExplorerActionsController } from "./explorer_actions.ts";
 import { FileTree } from "./file_tree.ts";
 import { WorkspaceFSClient } from "./fs_client.ts";
@@ -151,6 +152,8 @@ export interface WorkspaceCallbacks {
 }
 
 const MAX_IMAGE_BYTES = 5 * 1024 * 1024;
+/** How long a go to definition waits for the target file tab to load. */
+const LSP_OPEN_FILE_TIMEOUT_MS = 5_000;
 const PTY_WAITING_TEXT = "(waiting for terminal output...)";
 /** settings.json key for the TUI-shared paste @ escaping preference. */
 const ESCAPE_AT_ON_PASTE_KEY = "ui.escapeAtOnPaste";
@@ -473,6 +476,7 @@ export class WorkspaceController {
       this.initInfo = boot.init;
       this.terminalTab.setSupported(Boolean(this.initInfo?.capabilities?.terminal ?? true));
       this.fsClient.setWatchSupported(Boolean(this.initInfo?.capabilities?.fsWatch));
+      this.syncEditorLspSupport();
       this.userHome = boot.userHome ?? "";
       this.collapsedProjects = new Set(boot.uiState?.collapsedProjects ?? []);
       this.collapsedHosts = new Set(boot.uiState?.collapsedHosts ?? []);
@@ -1430,6 +1434,7 @@ export class WorkspaceController {
       this.initInfo = initInfo;
       this.terminalTab.setSupported(Boolean(this.initInfo?.capabilities?.terminal ?? true));
       this.fsClient.setWatchSupported(Boolean(this.initInfo?.capabilities?.fsWatch));
+      this.syncEditorLspSupport();
     }
     this.terminalTab.handleReconnect();
     this.fsClient.handleReconnect();
@@ -1956,6 +1961,7 @@ export class WorkspaceController {
         this.schedulePersistUIState();
       },
       onVisibilityChange: (open) => {
+        editorLsp.setPanelOpen(open);
         const alreadyLoaded =
           this.fileTreeLoadedWsKey !== "" &&
           this.fileTreeLoadedWsKey === this.syncedWorkspaceKey;
@@ -3269,6 +3275,7 @@ export class WorkspaceController {
         this.watchBranchRefreshTimer = null;
       }
       this.quickOpen?.invalidateCache();
+      this.syncEditorLspWorkspace(root && fsSupported ? wsKey : "");
       if (!root || !fsSupported) {
         this.rightPanel.replaceWorkspaceFileTabs([], undefined, undefined, {
           disposeRemoved: false,
@@ -3503,9 +3510,42 @@ export class WorkspaceController {
       onToast: (msg, isErr) => {
         this.showToast(msg, Boolean(isErr));
       },
+      lsp: {
+        ref: pinnedRef,
+        // Cross-file go to definition: only within the workspace this editor
+        // belongs to, and only while that workspace is the active one.
+        openFile: (rel) => {
+          if (this.currentWorkspaceKey() !== wsKey) return Promise.resolve(null);
+          this.openWorkspaceFile(rel, true);
+          const target = this.workspaceFileEditors.get(wsKey)?.get(rel);
+          return target ? target.waitForView(LSP_OPEN_FILE_TIMEOUT_MS) : Promise.resolve(null);
+        },
+      },
     });
     wsMap.set(relPath, ctrl);
     return ctrl;
+  }
+
+  /**
+   * Mirrors the daemon's editorLsp capability and the current right panel
+   * state into the language-server facade (bootstrap and every reconnect).
+   */
+  private syncEditorLspSupport(): void {
+    editorLsp.setSupported(Boolean(this.initInfo?.capabilities?.editorLsp));
+    editorLsp.setPanelOpen(this.rightPanel.isOpen());
+  }
+
+  /**
+   * Editors of background workspaces stay alive (unsaved buffers survive a
+   * project switch) but release their language sessions, so those servers
+   * idle out instead of holding the daemon's few server slots. Editors of
+   * the active workspace rebind. `activeKey` is "" when no workspace is shown.
+   */
+  private syncEditorLspWorkspace(activeKey: string): void {
+    for (const [wsKey, wsMap] of this.workspaceFileEditors) {
+      const active = wsKey === activeKey;
+      for (const ed of wsMap.values()) ed.setLspSuspended(!active);
+    }
   }
 
   private async downloadWorkspacePaths(relPaths: string[], overrideRef?: FSRef): Promise<void> {
