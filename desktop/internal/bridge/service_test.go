@@ -3,9 +3,11 @@ package bridge_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -17,13 +19,18 @@ import (
 )
 
 type mockHost struct {
-	mu            sync.Mutex
-	focused       bool
-	events        []string
-	eventPayloads []any
-	notifications []string
-	removedNotifs []string
-	trayCounts    []int
+	mu             sync.Mutex
+	focused        bool
+	authGranted    bool
+	authGrantedSet bool
+	authErr        error
+	sendNotifErr   error
+	events         []string
+	eventPayloads  []any
+	notifications  []string
+	removedNotifs  []string
+	trayCounts     []int
+	attentionCalls int
 }
 
 func (m *mockHost) EmitEvent(name string, data any) {
@@ -51,15 +58,29 @@ func (m *mockHost) PickTextFile(_, _ string) (string, error)  { return "", nil }
 func (m *mockHost) SaveFileDialog(_, _ string) (string, error) {
 	return "", nil
 }
-func (m *mockHost) RevealInFileManager(string) error       { return nil }
-func (m *mockHost) OpenInDefaultApp(string) error          { return nil }
-func (m *mockHost) SetClipboardText(string) error          { return nil }
-func (m *mockHost) RequestNotificationAuth() (bool, error) { return true, nil }
-
-func (m *mockHost) SendNotification(id, title, _, _ string) {
+func (m *mockHost) RevealInFileManager(string) error { return nil }
+func (m *mockHost) OpenInDefaultApp(string) error    { return nil }
+func (m *mockHost) SetClipboardText(string) error    { return nil }
+func (m *mockHost) RequestNotificationAuth() (bool, error) {
 	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.authErr != nil {
+		return false, m.authErr
+	}
+	if !m.authGrantedSet {
+		return true, nil
+	}
+	return m.authGranted, nil
+}
+
+func (m *mockHost) SendNotification(id, title, _, _ string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.sendNotifErr != nil {
+		return m.sendNotifErr
+	}
 	m.notifications = append(m.notifications, id+":"+title)
-	m.mu.Unlock()
+	return nil
 }
 
 func (m *mockHost) RemoveNotification(id string) {
@@ -71,6 +92,12 @@ func (m *mockHost) RemoveNotification(id string) {
 func (m *mockHost) UpdateTrayPending(count int) {
 	m.mu.Lock()
 	m.trayCounts = append(m.trayCounts, count)
+	m.mu.Unlock()
+}
+
+func (m *mockHost) RequestUserAttention() {
+	m.mu.Lock()
+	m.attentionCalls++
 	m.mu.Unlock()
 }
 
@@ -126,10 +153,39 @@ func TestBridgeNotificationGatingAndApprovalLifecycle(t *testing.T) {
 
 	host.mu.Lock()
 	notifCount := len(host.notifications)
+	attCount := host.attentionCalls
+	trayAfterFirst := slices.Clone(host.trayCounts)
 	host.mu.Unlock()
 	if notifCount != 1 {
 		t.Fatalf("notifications sent = %d, want 1 when unfocused", notifCount)
 	}
+	if attCount != 1 {
+		t.Fatalf("attentionCalls = %d, want 1 bounce when unfocused", attCount)
+	}
+	if !slices.Equal(trayAfterFirst, []int{1}) {
+		t.Fatalf("trayCounts = %v, want [1]", trayAfterFirst)
+	}
+
+	// Replayed interaction_request for the same ID must not double-bounce or double-notify.
+	if err := serverConn.Notify(ctx, protocol.NotifyEvent, protocol.Event{
+		SessionID: "s-1",
+		Seq:       1,
+		Type:      protocol.EventInteractionRequest,
+		Interaction: &protocol.InteractionPayload{
+			InteractionID: "int-1",
+			Kind:          protocol.InteractionConfirm,
+			ToolName:      "write_file",
+			Text:          "Write hello.txt",
+		},
+	}); err != nil {
+		t.Fatalf("Notify(duplicate interaction_request): %v", err)
+	}
+	time.Sleep(30 * time.Millisecond)
+	host.mu.Lock()
+	if host.attentionCalls != 1 || len(host.notifications) != 1 {
+		t.Fatalf("duplicate interaction_request bounced/notified again: attention=%d notifs=%d", host.attentionCalls, len(host.notifications))
+	}
+	host.mu.Unlock()
 
 	// 2. Resolving interaction clears badge and removes delivered notification.
 	if err := serverConn.Notify(ctx, protocol.NotifyEvent, protocol.Event{
@@ -169,10 +225,108 @@ func TestBridgeNotificationGatingAndApprovalLifecycle(t *testing.T) {
 	}
 	host.mu.Lock()
 	notifCountAfter := len(host.notifications)
+	attCountAfter := host.attentionCalls
+	trayFinal := slices.Clone(host.trayCounts)
 	host.mu.Unlock()
 	if notifCountAfter != 1 {
 		t.Fatalf("notifications sent = %d, want 1 (focused window must not spam OS notifications)", notifCountAfter)
 	}
+	if attCountAfter != 1 {
+		t.Fatalf("attentionCalls = %d, want 1 (focused window must not bounce Dock)", attCountAfter)
+	}
+	if len(trayFinal) < 3 || trayFinal[len(trayFinal)-2] != 0 || trayFinal[len(trayFinal)-1] != 1 {
+		t.Fatalf("trayCounts = %v, want resolve->0 then focused request->1", trayFinal)
+	}
+}
+
+func TestBridgeSurfacesNotificationAuthAndSendErrorsOnce(t *testing.T) {
+	t.Parallel()
+
+	t.Run("auth error surfaced", func(t *testing.T) {
+		t.Parallel()
+		wantErr := errors.New("notifications require a valid bundle identifier")
+		host := &mockHost{authErr: wantErr}
+		svc := bridge.New(bridge.LaunchFlags{}, "test")
+		bridge.BindShell(svc).AttachHost(host)
+
+		granted, err := svc.RequestNotificationPermission()
+		if granted || !errors.Is(err, wantErr) {
+			t.Fatalf("RequestNotificationPermission() = (%v, %v), want (false, %v)", granted, err, wantErr)
+		}
+	})
+
+	t.Run("auth denied surfaced", func(t *testing.T) {
+		t.Parallel()
+		host := &mockHost{authGrantedSet: true, authGranted: false}
+		svc := bridge.New(bridge.LaunchFlags{}, "test")
+		bridge.BindShell(svc).AttachHost(host)
+
+		granted, err := svc.RequestNotificationPermission()
+		if err != nil || granted {
+			t.Fatalf("RequestNotificationPermission() = (%v, %v), want (false, nil)", granted, err)
+		}
+	})
+
+	t.Run("send failure still bounces dock and emits warning once", func(t *testing.T) {
+		t.Parallel()
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+
+		c1, c2 := net.Pipe()
+		serverConn := jsonrpc.New(c1)
+		go func() { _ = serverConn.Serve(ctx) }()
+		t.Cleanup(func() { _ = serverConn.Close() })
+
+		cli := client.New(c2)
+		go func() { _ = cli.Serve(ctx) }()
+		t.Cleanup(func() { _ = cli.Close() })
+
+		host := &mockHost{
+			focused:      false,
+			sendNotifErr: errors.New("notification center unavailable"),
+		}
+		svc := bridge.New(bridge.LaunchFlags{SessionID: "s-warn"}, "test")
+		bridge.BindShell(svc).AttachHost(host)
+		svc.AttachClientForTest(cli, protocol.InitializeResult{ProtocolVersion: 2})
+
+		for i, iid := range []string{"int-a", "int-b"} {
+			if err := serverConn.Notify(ctx, protocol.NotifyEvent, protocol.Event{
+				SessionID: "s-warn",
+				Seq:       uint64(i + 1),
+				Type:      protocol.EventInteractionRequest,
+				Interaction: &protocol.InteractionPayload{
+					InteractionID: iid,
+					Kind:          protocol.InteractionConfirm,
+					ToolName:      "edit",
+				},
+			}); err != nil {
+				t.Fatalf("Notify(%s): %v", iid, err)
+			}
+		}
+
+		deadline := time.Now().Add(2 * time.Second)
+		for svc.PendingApprovalCount() != 2 && time.Now().Before(deadline) {
+			time.Sleep(10 * time.Millisecond)
+		}
+		if got := svc.PendingApprovalCount(); got != 2 {
+			t.Fatalf("PendingApprovalCount = %d, want 2", got)
+		}
+
+		host.mu.Lock()
+		defer host.mu.Unlock()
+		if host.attentionCalls != 2 {
+			t.Fatalf("attentionCalls = %d, want 2 bounces despite notification failure", host.attentionCalls)
+		}
+		warnCount := 0
+		for _, evName := range host.events {
+			if evName == bridge.EventNotificationWarning {
+				warnCount++
+			}
+		}
+		if warnCount != 1 {
+			t.Fatalf("EventNotificationWarning emitted %d times, want 1; events=%v", warnCount, host.events)
+		}
+	})
 }
 
 func TestReadImageBlocksValidatesLimitAndMIME(t *testing.T) {

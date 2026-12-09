@@ -47,6 +47,9 @@ type ServerOptions struct {
 	RingMaxBytes   int
 	SubQueueCap    int
 	CoalesceWindow time.Duration
+	// ConfirmTimeout bounds how long pending tool confirmations and ask_user
+	// prompts wait before auto-denying. Zero (the default) waits until a client
+	// responds, the turn is canceled, or the session closes.
 	ConfirmTimeout time.Duration
 	// ExpectedPeerUID overrides os.Geteuid() in tests; negative disables
 	// override and uses os.Geteuid().

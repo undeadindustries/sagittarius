@@ -2702,7 +2702,6 @@
         }
       },
       "required": [
-        "deadline",
         "interactionId",
         "kind"
       ],

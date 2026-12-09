@@ -12,6 +12,7 @@ import (
 
 	"github.com/wailsapp/wails/v3/pkg/application"
 	"github.com/wailsapp/wails/v3/pkg/events"
+	"github.com/wailsapp/wails/v3/pkg/services/dock"
 	"github.com/wailsapp/wails/v3/pkg/services/notifications"
 
 	"github.com/undeadindustries/sagittarius/desktop/internal/bridge"
@@ -93,6 +94,7 @@ func main() {
 	svc := bridge.New(launch, BuildVersion)
 	shell := bridge.BindShell(svc)
 	notifSvc := notifications.New()
+	dockSvc := dock.New()
 
 	app := application.New(application.Options{
 		Name:        "Sagittarius",
@@ -103,6 +105,7 @@ func main() {
 		Services: []application.Service{
 			application.NewService(svc),
 			application.NewService(notifSvc),
+			application.NewService(dockSvc),
 		},
 		SingleInstance: &application.SingleInstanceOptions{
 			UniqueID:       desktopAppID,
@@ -178,6 +181,7 @@ func main() {
 		app:        app,
 		window:     win,
 		notifSvc:   notifSvc,
+		dockSvc:    dockSvc,
 		updateTray: updateTray,
 	})
 

@@ -146,7 +146,7 @@ export interface InteractionPayload {
   question?: string;
   options?: AskOption[];
   recommended?: number;
-  deadline: string;
+  deadline?: string | undefined;
 }
 
 export interface SessionAttachResult {

@@ -460,7 +460,7 @@ type InteractionPayload struct {
 	Question      string      `json:"question,omitempty"`
 	Options       []AskOption `json:"options,omitempty"`
 	Recommended   int         `json:"recommended,omitempty"`
-	Deadline      string      `json:"deadline"`
+	Deadline      string      `json:"deadline,omitempty"`
 }
 
 // AskAnswerPayload carries a user's answer to an ask_user interaction.

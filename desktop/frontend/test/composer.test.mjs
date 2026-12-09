@@ -10,8 +10,10 @@ import {
   forceStopAvailable,
   formatDeadline,
   hasFileEdits,
+  notificationAuthToast,
   queuedPreview,
 } from "../src/composer.ts";
+import { buildInteractionCardDom, deadlineSpan } from "../src/interaction_card.ts";
 import {
   abandonTurn,
   activateTurn,
@@ -87,10 +89,124 @@ test("hasFileEdits needs a finished tool with a diff", () => {
 test("formatDeadline counts down and handles bad input", () => {
   const now = Date.parse("2026-01-01T00:00:00Z");
   assert.equal(formatDeadline(undefined, now), "");
+  assert.equal(formatDeadline("", now), "");
   assert.equal(formatDeadline("not a date", now), "");
   assert.equal(formatDeadline("2026-01-01T00:00:45Z", now), "Expires in 45s");
   assert.equal(formatDeadline("2026-01-01T00:02:05Z", now), "Expires in 2m 5s");
   assert.equal(formatDeadline("2025-12-31T23:59:00Z", now), "Expired");
+});
+
+test("notificationAuthToast warns when notifications are denied or unavailable", () => {
+  assert.equal(notificationAuthToast(true), null);
+  assert.match(notificationAuthToast(false) ?? "", /turned off/);
+  assert.match(notificationAuthToast(false, new Error("no bundle id")) ?? "", /unavailable/);
+  assert.match(notificationAuthToast(true, "send failed") ?? "", /unavailable/);
+});
+
+test("buildInteractionCardDom omits countdown when deadline is absent", (t) => {
+  class MiniElement {
+    constructor(tag) {
+      this.tagName = tag.toUpperCase();
+      this.className = "";
+      this.id = "";
+      this.textContent = "";
+      this.title = "";
+      this.value = "";
+      this.attrs = {};
+      this.children = [];
+      this.listeners = new Map();
+    }
+    setAttribute(k, v) {
+      this.attrs[k] = String(v);
+    }
+    appendChild(child) {
+      this.children.push(child);
+      return child;
+    }
+    addEventListener(type, fn) {
+      this.listeners.set(type, fn);
+    }
+    findByClass(cls) {
+      const out = [];
+      const walk = (node) => {
+        if (!node || typeof node !== "object") return;
+        const classes = String(node.className ?? "").split(/\s+/);
+        if (classes.includes(cls)) out.push(node);
+        for (const c of node.children ?? []) walk(c);
+      };
+      walk(this);
+      return out;
+    }
+  }
+
+  const prevDoc = globalThis.document;
+  globalThis.document = {
+    createElement: (tag) => new MiniElement(tag),
+    createTextNode: (txt) => ({ nodeType: 3, textContent: txt }),
+  };
+  t.after(() => {
+    globalThis.document = prevDoc;
+  });
+
+  const now = Date.parse("2026-01-01T00:00:00Z");
+  assert.equal(deadlineSpan(undefined, now), null);
+  assert.equal(deadlineSpan("", now), null);
+
+  let chosen = "";
+  const confirmNoDeadline = buildInteractionCardDom(
+    {
+      interactionId: "int-1",
+      kind: "confirm",
+      toolName: "edit",
+      text: "Edit sword.py",
+    },
+    {
+      onConfirm: (d) => {
+        chosen = d;
+      },
+      onAsk: () => {},
+    },
+    now,
+  );
+  assert.equal(
+    confirmNoDeadline.findByClass("sag-deadline").length,
+    0,
+    "confirm card without deadline must not render a countdown span",
+  );
+  const allowOnceBtn = confirmNoDeadline.findByClass("btn-success")[0];
+  assert.ok(allowOnceBtn, "expected Allow Once button");
+  allowOnceBtn.listeners.get("click")({});
+  assert.equal(chosen, "once");
+
+  const askNoDeadline = buildInteractionCardDom(
+    {
+      interactionId: "int-2",
+      kind: "ask",
+      question: "Continue?",
+      options: [{ label: "Yes" }],
+    },
+    { onConfirm: () => {}, onAsk: () => {} },
+    now,
+  );
+  assert.equal(
+    askNoDeadline.findByClass("sag-deadline").length,
+    0,
+    "ask card without deadline must not render a countdown span",
+  );
+
+  const confirmWithDeadline = buildInteractionCardDom(
+    {
+      interactionId: "int-3",
+      kind: "confirm",
+      toolName: "write_file",
+      deadline: "2026-01-01T00:01:30Z",
+    },
+    { onConfirm: () => {}, onAsk: () => {} },
+    now,
+  );
+  const dlNodes = confirmWithDeadline.findByClass("sag-deadline");
+  assert.equal(dlNodes.length, 1);
+  assert.equal(dlNodes[0].textContent, "Expires in 1m 30s");
 });
 
 test("forceStopAvailable waits FORCE_STOP_DELAY_MS after cancel", () => {

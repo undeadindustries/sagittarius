@@ -26,7 +26,6 @@ import (
 )
 
 const (
-	defaultConfirmTimeout = 300 * time.Second
 	// subscriberDrainTimeout bounds how long Close waits for each attached
 	// client to receive the final session_closed event.
 	subscriberDrainTimeout = time.Second
@@ -42,6 +41,7 @@ type pendingInteraction struct {
 	confirmReply chan ui.ConfirmDecision
 	askReply     chan ui.AskAnswer
 	timer        *time.Timer
+	done         chan struct{}
 	resolved     bool
 }
 
@@ -122,9 +122,9 @@ type sessionParams struct {
 
 func newManagedSession(p sessionParams) *managedSession {
 	ctx, cancel := context.WithCancel(p.parentCtx)
-	timeout := p.confirmTimeout
-	if timeout <= 0 {
-		timeout = defaultConfirmTimeout
+	var timeout time.Duration
+	if p.confirmTimeout > 0 {
+		timeout = p.confirmTimeout
 	}
 	orphanGrace := p.orphanGrace
 	if orphanGrace <= 0 {
@@ -780,7 +780,10 @@ func (ms *managedSession) handleStreamEvent(turnCtx context.Context, turnID stri
 
 func (ms *managedSession) registerConfirmInteraction(turnCtx context.Context, turnID string, ev ui.StreamEvent) {
 	id := "int-" + uuid.NewString()
-	deadline := time.Now().UTC().Add(ms.confirmTimeout)
+	var deadlineStr string
+	if ms.confirmTimeout > 0 {
+		deadlineStr = time.Now().UTC().Add(ms.confirmTimeout).Format(time.RFC3339Nano)
+	}
 	payload := protocol.InteractionPayload{
 		InteractionID: id,
 		Kind:          protocol.InteractionConfirm,
@@ -788,20 +791,42 @@ func (ms *managedSession) registerConfirmInteraction(turnCtx context.Context, tu
 		ToolCallID:    ev.ToolCallID,
 		Text:          ev.Text,
 		Diff:          ev.Diff,
-		Deadline:      deadline.Format(time.RFC3339Nano),
+		Deadline:      deadlineStr,
 	}
 
 	pi := &pendingInteraction{
 		payload:      payload,
 		confirmReply: ev.ConfirmReply,
+		done:         make(chan struct{}),
 	}
-	pi.timer = time.AfterFunc(ms.confirmTimeout, func() {
-		_ = ms.resolveConfirm(id, protocol.DecisionDeny, "timeout", true)
-	})
 
 	ms.mu.Lock()
+	if ms.closed {
+		ms.mu.Unlock()
+		if ev.ConfirmReply != nil {
+			select {
+			case ev.ConfirmReply <- ui.ConfirmDeny:
+			default:
+			}
+		}
+		return
+	}
+	if ms.confirmTimeout > 0 {
+		pi.timer = time.AfterFunc(ms.confirmTimeout, func() {
+			_ = ms.resolveConfirm(id, protocol.DecisionDeny, "timeout", true)
+		})
+	}
 	ms.interactions[id] = pi
 	ms.mu.Unlock()
+
+	if ms.logger != nil {
+		ms.logger.Info("interaction requested",
+			slog.String("session_id", ms.id),
+			slog.String("interaction_id", id),
+			slog.String("kind", protocol.InteractionConfirm),
+			slog.String("tool", ev.ToolName),
+		)
+	}
 
 	ms.emit(protocol.Event{
 		TurnID:      turnID,
@@ -810,14 +835,20 @@ func (ms *managedSession) registerConfirmInteraction(turnCtx context.Context, tu
 	})
 
 	go func() {
-		<-turnCtx.Done()
-		_ = ms.resolveConfirm(id, protocol.DecisionDeny, "canceled", false)
+		select {
+		case <-pi.done:
+		case <-turnCtx.Done():
+			_ = ms.resolveConfirm(id, protocol.DecisionDeny, "canceled", false)
+		}
 	}()
 }
 
 func (ms *managedSession) registerAskInteraction(turnCtx context.Context, turnID string, ev ui.StreamEvent) {
 	id := "int-" + uuid.NewString()
-	deadline := time.Now().UTC().Add(ms.confirmTimeout)
+	var deadlineStr string
+	if ms.confirmTimeout > 0 {
+		deadlineStr = time.Now().UTC().Add(ms.confirmTimeout).Format(time.RFC3339Nano)
+	}
 	opts := make([]protocol.AskOption, 0, len(ev.AskOptions))
 	for _, o := range ev.AskOptions {
 		opts = append(opts, protocol.AskOption{Label: o.Label, Description: o.Description})
@@ -828,20 +859,41 @@ func (ms *managedSession) registerAskInteraction(turnCtx context.Context, turnID
 		Question:      ev.AskQuestion,
 		Options:       opts,
 		Recommended:   ev.AskRecommended,
-		Deadline:      deadline.Format(time.RFC3339Nano),
+		Deadline:      deadlineStr,
 	}
 
 	pi := &pendingInteraction{
 		payload:  payload,
 		askReply: ev.AskReply,
+		done:     make(chan struct{}),
 	}
-	pi.timer = time.AfterFunc(ms.confirmTimeout, func() {
-		_ = ms.resolveAsk(id, protocol.AskAnswerPayload{Index: -1}, "timeout")
-	})
 
 	ms.mu.Lock()
+	if ms.closed {
+		ms.mu.Unlock()
+		if ev.AskReply != nil {
+			select {
+			case ev.AskReply <- ui.AskAnswer{Index: -1}:
+			default:
+			}
+		}
+		return
+	}
+	if ms.confirmTimeout > 0 {
+		pi.timer = time.AfterFunc(ms.confirmTimeout, func() {
+			_ = ms.resolveAsk(id, protocol.AskAnswerPayload{Index: -1}, "timeout", true)
+		})
+	}
 	ms.interactions[id] = pi
 	ms.mu.Unlock()
+
+	if ms.logger != nil {
+		ms.logger.Info("interaction requested",
+			slog.String("session_id", ms.id),
+			slog.String("interaction_id", id),
+			slog.String("kind", protocol.InteractionAsk),
+		)
+	}
 
 	ms.emit(protocol.Event{
 		TurnID:      turnID,
@@ -850,8 +902,11 @@ func (ms *managedSession) registerAskInteraction(turnCtx context.Context, turnID
 	})
 
 	go func() {
-		<-turnCtx.Done()
-		_ = ms.resolveAsk(id, protocol.AskAnswerPayload{Index: -1}, "canceled")
+		select {
+		case <-pi.done:
+		case <-turnCtx.Done():
+			_ = ms.resolveAsk(id, protocol.AskAnswerPayload{Index: -1}, "canceled", false)
+		}
 	}()
 }
 
@@ -883,7 +938,7 @@ func (ms *managedSession) RespondInteraction(in protocol.InteractionRespondParam
 		if in.Answer != nil {
 			ans = *in.Answer
 		}
-		return ms.resolveAsk(in.InteractionID, ans, by)
+		return ms.resolveAsk(in.InteractionID, ans, by, false)
 	}
 	return ms.resolveConfirm(in.InteractionID, in.Decision, by, false)
 }
@@ -897,6 +952,9 @@ func (ms *managedSession) resolveConfirm(id, rawDecision, by string, timedOut bo
 	}
 	pi.resolved = true
 	delete(ms.interactions, id)
+	if pi.done != nil {
+		close(pi.done)
+	}
 	ms.mu.Unlock()
 
 	if pi.timer != nil {
@@ -918,6 +976,26 @@ func (ms *managedSession) resolveConfirm(id, rawDecision, by string, timedOut bo
 		}
 	}
 
+	if ms.logger != nil {
+		if timedOut {
+			ms.logger.Info("interaction timed out",
+				slog.String("session_id", ms.id),
+				slog.String("interaction_id", id),
+				slog.String("kind", protocol.InteractionConfirm),
+				slog.String("tool", pi.payload.ToolName),
+			)
+		} else {
+			ms.logger.Info("interaction resolved",
+				slog.String("session_id", ms.id),
+				slog.String("interaction_id", id),
+				slog.String("kind", protocol.InteractionConfirm),
+				slog.String("tool", pi.payload.ToolName),
+				slog.String("decision", norm),
+				slog.String("by", by),
+			)
+		}
+	}
+
 	if pi.confirmReply != nil {
 		select {
 		case pi.confirmReply <- decision:
@@ -934,7 +1012,7 @@ func (ms *managedSession) resolveConfirm(id, rawDecision, by string, timedOut bo
 	return nil
 }
 
-func (ms *managedSession) resolveAsk(id string, ans protocol.AskAnswerPayload, by string) error {
+func (ms *managedSession) resolveAsk(id string, ans protocol.AskAnswerPayload, by string, timedOut bool) error {
 	ms.mu.Lock()
 	pi, ok := ms.interactions[id]
 	if !ok || pi.resolved {
@@ -943,10 +1021,35 @@ func (ms *managedSession) resolveAsk(id string, ans protocol.AskAnswerPayload, b
 	}
 	pi.resolved = true
 	delete(ms.interactions, id)
+	if pi.done != nil {
+		close(pi.done)
+	}
 	ms.mu.Unlock()
 
 	if pi.timer != nil {
 		pi.timer.Stop()
+	}
+
+	if ms.logger != nil {
+		if timedOut {
+			ms.logger.Info("interaction timed out",
+				slog.String("session_id", ms.id),
+				slog.String("interaction_id", id),
+				slog.String("kind", protocol.InteractionAsk),
+			)
+		} else {
+			askDecision := "answered"
+			if ans.Index < 0 && strings.TrimSpace(ans.Text) == "" {
+				askDecision = "skipped"
+			}
+			ms.logger.Info("interaction resolved",
+				slog.String("session_id", ms.id),
+				slog.String("interaction_id", id),
+				slog.String("kind", protocol.InteractionAsk),
+				slog.String("decision", askDecision),
+				slog.String("by", by),
+			)
+		}
 	}
 
 	if pi.askReply != nil {
@@ -1215,7 +1318,7 @@ func (ms *managedSession) Close(reason string) error {
 	}
 	for _, p := range pending {
 		if p.kind == protocol.InteractionAsk {
-			_ = ms.resolveAsk(p.id, protocol.AskAnswerPayload{Index: -1}, "closed")
+			_ = ms.resolveAsk(p.id, protocol.AskAnswerPayload{Index: -1}, "closed", false)
 			continue
 		}
 		_ = ms.resolveConfirm(p.id, protocol.DecisionDeny, "closed", false)

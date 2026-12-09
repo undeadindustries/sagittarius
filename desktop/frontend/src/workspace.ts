@@ -17,9 +17,11 @@ import {
   formatDeadline,
   FORCE_STOP_DELAY_MS,
   hasFileEdits,
+  notificationAuthToast,
   queuedPreview,
   type QueuedPrompt,
 } from "./composer.ts";
+import { buildInteractionCardDom } from "./interaction_card.ts";
 import { chooseAction, confirmAction, promptInput, type ChoiceButton } from "./confirm.ts";
 import {
   brailleSpinnerFrame,
@@ -38,7 +40,6 @@ import {
   formatProjectLabel,
   formatProviderModelLabel,
   formatSessionSubtitle,
-  formatToolDisplay,
   groupPromptPresets,
   looksLikeUnifiedDiff,
   modelEffortOptions,
@@ -247,6 +248,7 @@ export class WorkspaceController {
   private codeFontSize = DEFAULT_CODE_FONT_SIZE_PX;
 
   private renderQueued = false;
+  private notificationWarningShown = false;
   /**
    * Set when a session is activated so the next render lands on the newest
    * message regardless of where the previous chat was scrolled; it also keeps
@@ -457,6 +459,12 @@ export class WorkspaceController {
     rpc.onUploadProgress((ev) => {
       this.explorerActions.handleUploadProgress(ev);
     });
+    rpc.onNotificationWarning((reason) => {
+      const msg = notificationAuthToast(false, reason || "unavailable");
+      if (msg) {
+        this.showNotificationWarningOnce(msg);
+      }
+    });
 
     try {
       const boot = await rpc.bootstrap();
@@ -475,14 +483,42 @@ export class WorkspaceController {
       this.renderSidebar();
 
       void this.refreshUIPrefs();
-      // Request notification authorization non-blockingly so unfocused approvals alert.
-      void rpc.requestNotificationPermission().catch(() => undefined);
 
       await this.openInitialSession(boot.initialLaunch);
       this.syncActiveWorkspacePanel();
+      this.checkNotificationPermission();
     } catch (err) {
       this.showToast(`Failed to connect to Sagittarius daemon: ${formatError(err)}`, true);
     }
+  }
+
+  private showNotificationWarningOnce(msg: string): void {
+    if (this.notificationWarningShown || !msg) {
+      return;
+    }
+    this.notificationWarningShown = true;
+    // Do not clobber an active error toast (such as a failed initial session open).
+    if (!this.toastBannerEl.hidden && this.toastBannerEl.classList.contains("alert-danger")) {
+      return;
+    }
+    this.showToast(msg, false);
+  }
+
+  private checkNotificationPermission(): void {
+    void rpc
+      .requestNotificationPermission()
+      .then((granted) => {
+        const msg = notificationAuthToast(granted);
+        if (msg) {
+          this.showNotificationWarningOnce(msg);
+        }
+      })
+      .catch((err: unknown) => {
+        const msg = notificationAuthToast(false, err);
+        if (msg) {
+          this.showNotificationWarningOnce(msg);
+        }
+      });
   }
 
   public async refreshLists(): Promise<void> {
@@ -4061,19 +4097,21 @@ export class WorkspaceController {
         ...this.liveShellPatch(item),
       });
     }
-    this.transcript.reconcile(sessionId, entries);
+    try {
+      this.transcript.reconcile(sessionId, entries);
+    } finally {
+      // Render pending approvals and ask_user prompts even if a transcript row fails.
+      clearNode(this.interactionsEl);
+      for (const p of cur.pendingInteractions) {
+        this.interactionsEl.appendChild(
+          this.buildInteractionCard(sessionId, p),
+        );
+      }
 
-    // Render pending approvals and ask_user prompts.
-    clearNode(this.interactionsEl);
-    for (const p of cur.pendingInteractions) {
-      this.interactionsEl.appendChild(
-        this.buildInteractionCard(sessionId, p),
-      );
-    }
-
-    if (nearBottom || this.forceScrollBottom) {
-      this.forceScrollBottom = false;
-      this.transcriptEl.scrollTop = this.transcriptEl.scrollHeight;
+      if (nearBottom || this.forceScrollBottom) {
+        this.forceScrollBottom = false;
+        this.transcriptEl.scrollTop = this.transcriptEl.scrollHeight;
+      }
     }
   }
 
@@ -4651,131 +4689,26 @@ export class WorkspaceController {
     sessionId: string,
     p: InteractionPayload,
   ): HTMLElement {
-    if (p.kind === "ask") {
-      const optionsWrap = el("div", { className: "d-flex flex-column gap-2 my-2" });
-      (p.options ?? []).forEach((opt, idx) => {
-        const isRec = p.recommended === idx;
-        const optBtn = btn(
-          `${isRec ? "★ " : ""}${opt.label}${opt.description ? ` — ${opt.description}` : ""}`,
-          isRec ? "btn btn-sm btn-primary text-start" : "btn btn-sm btn-outline-light text-start",
-          () => {
-            void rpc
-              .respondInteraction({
-                sessionId,
-                interactionId: p.interactionId,
-                answer: { index: idx, text: opt.label },
-              })
-              .catch((e) => this.showToast(formatError(e), true));
-          },
-        );
-        optionsWrap.appendChild(optBtn);
-      });
-
-      const customId = `ask-custom-${p.interactionId}`;
-      const customLabel = el("label", {
-        className: "visually-hidden",
-        text: "Custom answer",
-        attrs: { for: customId },
-      });
-      const customInput = el("input", {
-        id: customId,
-        className: "form-control form-control-sm bg-dark text-light border-secondary",
-        attrs: { type: "text", placeholder: "Or type a custom answer..." },
-      });
-      const sendCustom = (): void => {
-        const txt = customInput.value.trim();
-        if (!txt) return;
+    return buildInteractionCardDom(p, {
+      onConfirm: (decision) => {
         void rpc
           .respondInteraction({
             sessionId,
             interactionId: p.interactionId,
-            answer: { index: -1, text: txt },
+            decision,
           })
           .catch((e) => this.showToast(formatError(e), true));
-      };
-      customInput.addEventListener("keydown", (ev) => {
-        if (ev.key === "Enter") {
-          ev.preventDefault();
-          sendCustom();
-        }
-      });
-
-      return el("section", { className: "sag-interaction-card" }, [
-        el("div", { className: "d-flex justify-content-between align-items-center mb-1" }, [
-          el("h3", {
-            className: "h6 fw-semibold text-warning mb-0",
-            text: "Question from Sagittarius",
-          }),
-          deadlineSpan(p.deadline),
-        ]),
-        el("p", { className: "mb-2", text: p.question || p.text || "" }),
-        optionsWrap,
-        el("div", { className: "d-flex gap-2 mt-2" }, [
-          customLabel,
-          customInput,
-          btn("Reply", "btn btn-sm btn-outline-info", sendCustom),
-          btn(
-            "Skip",
-            "btn btn-sm btn-outline-secondary",
-            () => {
-              // index -1 with empty text is the daemon's skip/timeout answer.
-              void rpc
-                .respondInteraction({
-                  sessionId,
-                  interactionId: p.interactionId,
-                  answer: { index: -1, text: "" },
-                })
-                .catch((e) => this.showToast(formatError(e), true));
-            },
-            { title: "Skip this question and let the agent continue" },
-          ),
-        ]),
-      ]);
-    }
-
-    const respond = (decision: "once" | "session" | "deny"): void => {
-      void rpc
-        .respondInteraction({
-          sessionId,
-          interactionId: p.interactionId,
-          decision,
-        })
-        .catch((e) => this.showToast(formatError(e), true));
-    };
-
-    const confirmLabel = p.toolName
-      ? formatToolDisplay(p.toolName).displayName
-      : "tool";
-    const children: HTMLElement[] = [
-      el("div", { className: "d-flex justify-content-between align-items-center mb-1" }, [
-        el("h3", {
-          className: "h6 fw-semibold text-warning mb-0",
-          text: `Approval Required: ${confirmLabel}`,
-        }),
-        deadlineSpan(p.deadline),
-      ]),
-    ];
-    if (p.text) {
-      children.push(
-        el("pre", {
-          className: "small font-monospace bg-dark p-2 rounded border border-secondary mb-2",
-          text: p.text,
-        }),
-      );
-    }
-    if (p.diff) {
-      children.push(renderUnifiedDiff(p.diff));
-    }
-    children.push(
-      el("div", { className: "d-flex flex-wrap gap-2 mt-2" }, [
-        btn("Allow Once", "btn btn-sm btn-success", () => respond("once")),
-        btn("Allow for Session", "btn btn-sm btn-outline-success", () =>
-          respond("session"),
-        ),
-        btn("Deny", "btn btn-sm btn-outline-danger", () => respond("deny")),
-      ]),
-    );
-    return el("section", { className: "sag-interaction-card" }, children);
+      },
+      onAsk: (answer) => {
+        void rpc
+          .respondInteraction({
+            sessionId,
+            interactionId: p.interactionId,
+            answer,
+          })
+          .catch((e) => this.showToast(formatError(e), true));
+      },
+    });
   }
 
   /**
@@ -6544,18 +6477,5 @@ function readFileAsBase64(file: File): Promise<string> {
     };
     reader.onerror = () => reject(reader.error ?? new Error("file read failed"));
     reader.readAsDataURL(file);
-  });
-}
-
-/**
- * A live "Expires in Xm Ys" countdown for interaction cards. The spinner tick
- * (updateLiveSpinners) rewrites every .sag-deadline node from data-deadline,
- * so the card itself never needs rebuilding as time passes.
- */
-function deadlineSpan(deadline: string | undefined): HTMLElement {
-  return el("span", {
-    className: "sag-deadline text-secondary small font-monospace",
-    text: formatDeadline(deadline, Date.now()),
-    attrs: { "data-deadline": deadline ?? "" },
   });
 }

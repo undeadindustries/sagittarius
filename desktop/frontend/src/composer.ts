@@ -125,3 +125,17 @@ export function formatDeadline(deadline: string | undefined, nowMs: number): str
 export function forceStopAvailable(cancelRequestedAtMs: number, nowMs: number): boolean {
   return cancelRequestedAtMs > 0 && nowMs - cancelRequestedAtMs >= FORCE_STOP_DELAY_MS;
 }
+
+/**
+ * Maps an OS notification permission outcome or delivery error to a single
+ * user-facing toast message, or null when notifications are active.
+ */
+export function notificationAuthToast(granted: boolean, err?: unknown): string | null {
+  if (err !== undefined && err !== null) {
+    return "Desktop notifications are unavailable. Watch the Dock or taskbar badge for waiting approvals.";
+  }
+  if (!granted) {
+    return "Desktop notifications are turned off. Watch the Dock or taskbar badge for waiting approvals.";
+  }
+  return null;
+}

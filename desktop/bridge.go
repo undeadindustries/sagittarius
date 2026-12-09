@@ -3,21 +3,32 @@ package main
 import (
 	"errors"
 	"fmt"
+	"log/slog"
+	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/wailsapp/wails/v3/pkg/application"
+	"github.com/wailsapp/wails/v3/pkg/services/dock"
 	"github.com/wailsapp/wails/v3/pkg/services/notifications"
 
 	"github.com/undeadindustries/sagittarius/desktop/internal/bridge"
 )
 
-// wailsHost adapts the Wails v3 App, WebviewWindow, SystemTray, and
-// NotificationService to bridge.Host.
+// wailsHost adapts the Wails v3 App, WebviewWindow, SystemTray, DockService,
+// and NotificationService to bridge.Host.
 type wailsHost struct {
 	app        *application.App
 	window     *application.WebviewWindow
 	notifSvc   *notifications.NotificationService
+	dockSvc    *dock.DockService
 	updateTray func(pendingCount int)
+
+	attentionMu   sync.Mutex
+	desiredBadge  int
+	badgeDirty    bool
+	wantFlash     bool
+	attentionBusy bool
 }
 
 var _ bridge.Host = (*wailsHost)(nil)
@@ -153,16 +164,24 @@ func (h *wailsHost) SetClipboardText(text string) error {
 
 func (h *wailsHost) RequestNotificationAuth() (bool, error) {
 	if h.notifSvc == nil {
-		return false, nil
+		return false, errors.New("notification service unavailable")
 	}
-	return h.notifSvc.RequestNotificationAuthorization()
+	granted, err := h.notifSvc.RequestNotificationAuthorization()
+	if err != nil {
+		slog.Warn("desktop notification authorization failed", slog.Any("error", err))
+		return false, fmt.Errorf("request notification authorization: %w", err)
+	}
+	if !granted {
+		slog.Info("desktop notification authorization denied")
+	}
+	return granted, nil
 }
 
-func (h *wailsHost) SendNotification(id, title, body, sessionID string) {
+func (h *wailsHost) SendNotification(id, title, body, sessionID string) error {
 	if h.notifSvc == nil {
-		return
+		return errors.New("notification service unavailable")
 	}
-	_ = h.notifSvc.SendNotification(notifications.NotificationOptions{
+	err := h.notifSvc.SendNotification(notifications.NotificationOptions{
 		ID:    id,
 		Title: title,
 		Body:  body,
@@ -171,16 +190,101 @@ func (h *wailsHost) SendNotification(id, title, body, sessionID string) {
 			"interactionId": id,
 		},
 	})
+	if err != nil {
+		slog.Warn("desktop send notification failed",
+			slog.String("interaction_id", id),
+			slog.Any("error", err),
+		)
+		return fmt.Errorf("send notification: %w", err)
+	}
+	return nil
 }
 
 func (h *wailsHost) RemoveNotification(id string) {
-	if h.notifSvc != nil {
-		_ = h.notifSvc.RemoveNotification(id)
+	if h.notifSvc == nil {
+		return
+	}
+	if err := h.notifSvc.RemoveNotification(id); err != nil {
+		slog.Debug("desktop remove notification failed",
+			slog.String("interaction_id", id),
+			slog.Any("error", err),
+		)
 	}
 }
 
 func (h *wailsHost) UpdateTrayPending(count int) {
 	if h.updateTray != nil {
 		h.updateTray(count)
+	}
+	h.enqueueAttention(count, true, false)
+}
+
+func (h *wailsHost) RequestUserAttention() {
+	h.enqueueAttention(0, false, true)
+}
+
+// enqueueAttention serializes Dock/taskbar badge updates and window attention
+// bounces onto a single non-UI Go goroutine. Wails' macOS cgo dock backend
+// calls dispatch_sync(dispatch_get_main_queue(), ...) directly, so invoking it
+// from inside application.InvokeAsync on the main thread would deadlock.
+func (h *wailsHost) enqueueAttention(badge int, updateBadge, flash bool) {
+	if h.dockSvc == nil && h.window == nil {
+		return
+	}
+	h.attentionMu.Lock()
+	if updateBadge && h.dockSvc != nil {
+		h.desiredBadge = badge
+		h.badgeDirty = true
+	}
+	if flash && h.window != nil {
+		h.wantFlash = true
+	}
+	if h.attentionBusy || (!h.badgeDirty && !h.wantFlash) {
+		h.attentionMu.Unlock()
+		return
+	}
+	h.attentionBusy = true
+	h.attentionMu.Unlock()
+
+	go h.drainAttention()
+}
+
+func (h *wailsHost) drainAttention() {
+	for {
+		h.attentionMu.Lock()
+		doBadge := h.badgeDirty
+		targetBadge := h.desiredBadge
+		h.badgeDirty = false
+		doFlash := h.wantFlash
+		h.wantFlash = false
+		h.attentionMu.Unlock()
+
+		if doBadge && h.dockSvc != nil {
+			var err error
+			if targetBadge > 0 {
+				err = h.dockSvc.SetBadge(strconv.Itoa(targetBadge))
+			} else {
+				// RemoveBadge clears the Dock/taskbar overlay; SetBadge("")
+				// renders an indeterminate dot in Wails v3.
+				err = h.dockSvc.RemoveBadge()
+			}
+			if err != nil {
+				slog.Warn("desktop dock badge update failed",
+					slog.Int("count", targetBadge),
+					slog.Any("error", err),
+				)
+			}
+		}
+		if doFlash && h.window != nil {
+			h.window.Flash(true)
+		}
+
+		h.attentionMu.Lock()
+		if !h.badgeDirty && !h.wantFlash {
+			h.attentionBusy = false
+			h.attentionMu.Unlock()
+			return
+		}
+		h.attentionMu.Unlock()
 	}
 }

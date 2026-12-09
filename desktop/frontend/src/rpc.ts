@@ -720,6 +720,11 @@ export const rpc = {
       }
     });
   },
+  onNotificationWarning(cb: (reason: string) => void): () => void {
+    return Events.On("sagittarius:notification-warning", (wailsEv) => {
+      cb(typeof wailsEv.data === "string" ? wailsEv.data : "unavailable");
+    });
+  },
 };
 
 export type { ActiveModelItem };

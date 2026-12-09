@@ -41,6 +41,9 @@ const (
 	EventFilesDropped = "sagittarius:files-dropped"
 	// EventUploadProgress streams byte/file progress for active staged drops.
 	EventUploadProgress = "sagittarius:upload-progress"
+	// EventNotificationWarning fires at most once when OS notification delivery
+	// fails after startup, so the UI can warn the user instead of failing silently.
+	EventNotificationWarning = "sagittarius:notification-warning"
 )
 
 // LaunchFlags holds startup arguments passed by internal/launcher.LaunchDesktop
@@ -168,9 +171,10 @@ type Host interface {
 	OpenInDefaultApp(absPath string) error
 	SetClipboardText(text string) error
 	RequestNotificationAuth() (bool, error)
-	SendNotification(id, title, body, sessionID string)
+	SendNotification(id, title, body, sessionID string) error
 	RemoveNotification(id string)
 	UpdateTrayPending(count int)
+	RequestUserAttention()
 }
 
 // BootstrapResult returns the initial daemon handshake, project/session lists,
@@ -235,6 +239,7 @@ type Service struct {
 
 	pendingMu        sync.Mutex
 	pendingApprovals map[string]string // interactionId -> sessionId
+	notifWarned      atomic.Bool
 
 	uiStateMu      sync.Mutex
 	unsavedEditors atomic.Int32
@@ -522,8 +527,9 @@ func (s *Service) onDaemonEvent(ev protocol.Event) {
 	switch ev.Type {
 	case protocol.EventInteractionRequest:
 		if ev.Interaction != nil && ev.Interaction.InteractionID != "" {
-			s.recordPendingApproval(ev.Interaction.InteractionID, ev.SessionID)
-			s.maybeNotifyInteraction(ev.SessionID, *ev.Interaction)
+			if s.recordPendingApproval(ev.Interaction.InteractionID, ev.SessionID) {
+				s.maybeNotifyInteraction(ev.SessionID, *ev.Interaction)
+			}
 		}
 	case protocol.EventInteractionResolved:
 		if ev.InteractionID != "" {
@@ -556,8 +562,9 @@ func (s *Service) onDaemonEvent(ev protocol.Event) {
 	}
 }
 
-func (s *Service) recordPendingApproval(interactionID, sessionID string) {
+func (s *Service) recordPendingApproval(interactionID, sessionID string) bool {
 	s.pendingMu.Lock()
+	_, existed := s.pendingApprovals[interactionID]
 	s.pendingApprovals[interactionID] = sessionID
 	count := len(s.pendingApprovals)
 	s.pendingMu.Unlock()
@@ -566,6 +573,42 @@ func (s *Service) recordPendingApproval(interactionID, sessionID string) {
 	host := s.host
 	s.mu.Unlock()
 	if host != nil {
+		host.UpdateTrayPending(count)
+	}
+	return !existed
+}
+
+func (s *Service) syncSessionApprovals(sessionID string, pending []protocol.InteractionPayload) {
+	live := make(map[string]struct{}, len(pending))
+	for _, p := range pending {
+		if p.InteractionID != "" {
+			live[p.InteractionID] = struct{}{}
+		}
+	}
+
+	var removed []string
+	s.pendingMu.Lock()
+	for id, sid := range s.pendingApprovals {
+		if sid == sessionID {
+			if _, keep := live[id]; !keep {
+				removed = append(removed, id)
+				delete(s.pendingApprovals, id)
+			}
+		}
+	}
+	for id := range live {
+		s.pendingApprovals[id] = sessionID
+	}
+	count := len(s.pendingApprovals)
+	s.pendingMu.Unlock()
+
+	s.mu.Lock()
+	host := s.host
+	s.mu.Unlock()
+	if host != nil {
+		for _, id := range removed {
+			host.RemoveNotification(id)
+		}
 		host.UpdateTrayPending(count)
 	}
 }
@@ -637,7 +680,17 @@ func (s *Service) maybeNotifyInteraction(sessionID string, p protocol.Interactio
 	if len(body) > 180 {
 		body = body[:177] + "..."
 	}
-	host.SendNotification(p.InteractionID, title, body, sessionID)
+	host.RequestUserAttention()
+	if err := host.SendNotification(p.InteractionID, title, body, sessionID); err != nil {
+		slog.Warn("desktop approval notification failed",
+			slog.String("session_id", sessionID),
+			slog.String("interaction_id", p.InteractionID),
+			slog.Any("error", err),
+		)
+		if s.notifWarned.CompareAndSwap(false, true) {
+			host.EmitEvent(EventNotificationWarning, err.Error())
+		}
+	}
 }
 
 // Bootstrap connects to (or starts) the local daemon and returns initial
@@ -800,9 +853,13 @@ func (s *Service) RequestNotificationPermission() (bool, error) {
 	host := s.host
 	s.mu.Unlock()
 	if host == nil {
-		return false, nil
+		return false, errors.New("host UI not initialized")
 	}
-	return host.RequestNotificationAuth()
+	granted, err := host.RequestNotificationAuth()
+	if err != nil || !granted {
+		s.notifWarned.Store(true)
+	}
+	return granted, err
 }
 
 // --- Protocol v2 RPC passthroughs ---
@@ -938,11 +995,7 @@ func (s *Service) SessionAttach(ctx context.Context, sessionID string, afterSeq 
 	if err != nil {
 		return nil, err
 	}
-	for _, p := range res.Pending {
-		if p.InteractionID != "" {
-			s.recordPendingApproval(p.InteractionID, sessionID)
-		}
-	}
+	s.syncSessionApprovals(sessionID, res.Pending)
 	return res, nil
 }
 
@@ -996,11 +1049,7 @@ func (s *Service) SessionSnapshotOpts(ctx context.Context, sessionID string, lim
 	if err != nil {
 		return nil, err
 	}
-	for _, p := range snap.Pending {
-		if p.InteractionID != "" {
-			s.recordPendingApproval(p.InteractionID, sessionID)
-		}
-	}
+	s.syncSessionApprovals(sessionID, snap.Pending)
 	return snap, nil
 }
 
