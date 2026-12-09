@@ -90,18 +90,25 @@ export function renderSettingsTabShell(
   });
 
   const navButtons = new Map<SettingsTabId, HTMLButtonElement>();
+  // Each selection renders into its own pane. A slow tab that resolves after
+  // the user moved on writes into a detached pane instead of the visible one,
+  // and tabSeq keeps its late error from replacing the current tab.
+  let tabSeq = 0;
 
   const selectTab = (next: SettingsTabId): void => {
     activeTab = next;
+    const seq = ++tabSeq;
     for (const [id, b] of navButtons) {
       const isCur = id === activeTab;
       b.className = isCur ? "sag-settings-tab active" : "sag-settings-tab";
       b.setAttribute("aria-selected", isCur ? "true" : "false");
     }
     clearNode(content);
+    const pane = el("div");
+    content.appendChild(pane);
     const meta = SETTINGS_TABS.find((t) => t.id === next);
     if (meta?.requiresSession && !hasSession) {
-      content.appendChild(
+      pane.appendChild(
         el("div", {
           className: "alert alert-warning small mb-0",
           text: "Open a project session first to configure this section.",
@@ -109,8 +116,27 @@ export function renderSettingsTabShell(
       );
       return;
     }
-    content.appendChild(el("div", { className: "text-secondary small py-2", text: "Loading..." }));
-    void renderTab(next, content);
+    pane.appendChild(el("div", { className: "text-secondary small py-2", text: "Loading..." }));
+    const showError = (err: unknown): void => {
+      console.error(`settings: rendering tab "${next}" failed`, err);
+      if (seq !== tabSeq) return;
+      clearNode(pane);
+      pane.appendChild(
+        el("div", {
+          className: "alert alert-danger small mb-0",
+          attrs: { role: "alert" },
+          text: `Could not load this section: ${formatError(err)}`,
+        }),
+      );
+    };
+    let pending: Promise<void> | void;
+    try {
+      pending = renderTab(next, pane);
+    } catch (err) {
+      showError(err);
+      return;
+    }
+    void Promise.resolve(pending).catch(showError);
   };
 
   for (const t of SETTINGS_TABS) {
@@ -261,8 +287,7 @@ export async function renderMemoryAndConstraintsSection(
         el("div", { className: "border border-warning rounded p-2 mb-3 bg-dark" }, [
           el("div", { className: "small fw-semibold text-warning mb-1", text: "Proposed Compaction" }),
           el("pre", {
-            className: "small font-monospace bg-black p-2 rounded overflow-auto mb-2",
-            attrs: { style: "max-height: 12rem;" },
+            className: "small font-monospace bg-black p-2 rounded overflow-auto mb-2 sag-scroll-12rem",
             text: pendingCompactPreview,
           }),
           el("div", { className: "d-flex gap-2" }, [
@@ -297,7 +322,7 @@ export async function renderMemoryAndConstraintsSection(
     });
     const scopeSel = el(
       "select",
-      { className: "form-select form-select-sm bg-black text-light border-secondary", attrs: { style: "max-width: 7.5rem;" } },
+      { className: "form-select form-select-sm bg-black text-light border-secondary sag-maxw-7_5rem" },
       [
         el("option", { text: "Global", attrs: { value: "global", ...(addScope === "global" ? { selected: "selected" } : {}) } }),
         ...(data.projectAvailable
@@ -624,8 +649,7 @@ export async function renderHooksTabBody(
             }),
           ]),
           el("pre", {
-            className: "small font-monospace bg-black p-2 rounded mb-0 overflow-auto",
-            attrs: { style: "max-height: 10rem;" },
+            className: "small font-monospace bg-black p-2 rounded mb-0 overflow-auto sag-scroll-10rem",
             text: lastTestOutput,
           }),
         ]),

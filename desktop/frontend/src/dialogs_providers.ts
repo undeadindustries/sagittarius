@@ -769,8 +769,7 @@ function buildProviderDetailSection(
       attrs: { type: "text", placeholder: "Add manual model ID (e.g. my-local-model)" },
     });
     const listEl = el("div", {
-      className: "border border-secondary rounded p-2 my-2 overflow-auto",
-      attrs: { style: "max-height: 14rem;" },
+      className: "border border-secondary rounded p-2 my-2 overflow-auto sag-scroll-14rem",
     });
 
     const renderList = (): void => {

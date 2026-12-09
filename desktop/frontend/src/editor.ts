@@ -204,10 +204,10 @@ class DiffLineGutterMarker extends GutterMarker {
   public override toDOM(): HTMLElement {
     const label =
       this.info.kind === "add"
-        ? "Added line — click to review in Changes"
+        ? "Added line. Click to review in Changes."
         : this.info.kind === "mod"
-          ? "Modified line — click to review in Changes"
-          : "Deleted lines — click to review in Changes";
+          ? "Modified line. Click to review in Changes."
+          : "Deleted lines. Click to review in Changes.";
     const marker = document.createElement("div");
     marker.className = `sag-cm-diff-marker sag-cm-diff-marker-${this.info.kind}`;
     marker.title = label;

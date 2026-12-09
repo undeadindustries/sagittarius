@@ -9,7 +9,7 @@ local-only feature: it does not require git and never talks to a remote.
 Every time the agent runs the `write_file` tool, Sagittarius captures the file's
 content immediately before and after the write. From that it can show you a
 unified diff (`/diff`) and restore the previous bytes (`/undo`). Only changes
-Sagittarius itself makes are tracked — unrelated edits you or other processes
+Sagittarius itself makes are tracked. Unrelated edits you or other processes
 make to the working tree are not.
 
 Snapshots are stored outside your project, under
@@ -56,15 +56,15 @@ Snapshots are on by default. Configure them in `settings.json`, either globally
 }
 ```
 
-- `enabled` — turn snapshotting on or off. Default `true`.
-- `maxFileBytes` — files larger than this (default 2 MiB) are recorded as
+- `enabled`: turn snapshotting on or off. Default `true`.
+- `maxFileBytes`: files larger than this (default 2 MiB) are recorded as
   metadata only. Their diff is shown as "too large" and they cannot be reverted,
   which keeps a single huge generated file from blowing up memory or the index.
 
 ## Limitations
 
 - Snapshotting covers file-mutating tools (`write_file`, `edit`). Files changed
-  by `run_shell_command` are not snapshotted — use the desktop **Changes ->
+  by `run_shell_command` are not snapshotted. Use the desktop **Changes ->
   Worktree** tab (`git diff HEAD`) or your own git history for those.
 - `/diff` and `/undo` also run headlessly via `sagittarius --slash "/diff"` /
   `--slash "/undo"` (see [agent-testing.md](agent-testing.md)). Set

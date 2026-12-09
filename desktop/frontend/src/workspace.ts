@@ -1963,6 +1963,11 @@ export class WorkspaceController {
         this.syncFSWatch();
         if (open && alreadyLoaded && this.fsClient.getRef()) {
           this.handleWorkspaceWatchEvent({ type: "files_changed", overflow: true });
+        } else if (open) {
+          // Fresh tree load covers the explorer, but cached editors (e.g.
+          // restored by a workspace switch while collapsed) still need a
+          // disk re-check because external-change events were skipped.
+          this.notifyAllFileEditors();
         }
       },
       onTabsChange: (openFilePaths, activeTabId) => {
@@ -2729,7 +2734,7 @@ export class WorkspaceController {
               ? el("span", {
                   className: isTemp ? "sag-live-dot sag-temp-dot" : "sag-live-dot",
                   title: isTemp
-                    ? "Temporary chat — deleted when closed"
+                    ? "Temporary chat, deleted when closed"
                     : isBusy
                       ? "Turn running"
                       : "Live in daemon",
@@ -2996,6 +3001,9 @@ export class WorkspaceController {
     this.operations = [];
     this.rightPanel.replacePlanTabs([], null, false);
     this.resetTranscriptView();
+    // Re-point Changes/Terminal/gutter at the no-session context so the right
+    // panel stops issuing requests for the closed session.
+    this.syncActiveWorkspacePanel();
     this.scheduleRender();
   }
 
@@ -3036,9 +3044,17 @@ export class WorkspaceController {
   }
 
   private async forgetProject(root: string, hostId: string, label: string): Promise<void> {
+    const key = projectWorkspaceKey(hostId, root);
+    const dirtyCount = [...(this.workspaceFileEditors.get(key)?.values() ?? [])].filter((ed) =>
+      ed.isDirtyBuffer(),
+    ).length;
+    const dirtyNote =
+      dirtyCount > 0
+        ? ` Unsaved edits in ${dirtyCount} open ${dirtyCount === 1 ? "file" : "files"} will be discarded.`
+        : "";
     const ok = await confirmAction({
       title: "Remove project from list?",
-      body: `${label} will disappear from the sidebar. Its files and saved chats stay where they are, and opening the folder again brings them back. Close any open chats in it first.`,
+      body: `${label} will disappear from the sidebar. Its files and saved chats stay where they are, and opening the folder again brings them back. Close any open chats in it first.${dirtyNote}`,
       confirmLabel: "Remove",
       danger: true,
     });
@@ -3049,14 +3065,34 @@ export class WorkspaceController {
       this.showToast(`Remove failed: ${formatError(err)}`, true);
       return;
     }
-    const key = projectWorkspaceKey(hostId, root);
     this.expandedProjectLists.delete(key);
     const changedCollapsed = this.collapsedProjects.delete(key);
     const changedArchived = this.showArchivedProjects.delete(key);
-    if (changedCollapsed || changedArchived) {
-      this.persistUIState();
+    if (projectWorkspaceKey(this.activeHostId, this.activeRoot) === key) {
+      this.activeRoot = "";
+      this.activeHostId = "";
     }
     await this.refreshLists();
+    // Move the right panel off the forgotten workspace first so its editors are
+    // unmounted (disposeRemoved: false) before being disposed below. If a live
+    // chat still pins the workspace, leave its editors and panel state alone.
+    this.syncActiveWorkspacePanel();
+    if (this.syncedWorkspaceKey !== key) {
+      const wsEditors = this.workspaceFileEditors.get(key);
+      if (wsEditors) {
+        for (const ed of wsEditors.values()) {
+          ed.dispose();
+        }
+        this.workspaceFileEditors.delete(key);
+      }
+      // Delete after the sync: retainDirtyTabsInWorkspaceState re-saves the
+      // previous workspace's state while switching away from it.
+      this.panelWorkspaces.delete(key);
+      this.persistUIState();
+    } else if (changedCollapsed || changedArchived) {
+      this.persistUIState();
+    }
+    this.syncUnsavedEditorCount();
   }
 
   private toggleProjectCollapsed(root: string): void {
@@ -3756,12 +3792,19 @@ export class WorkspaceController {
     });
     this.quickOpen?.invalidateCache();
 
+    if (plan.refreshBranch) {
+      this.scheduleWatchBranchRefresh();
+    }
+    // Editors live inside the right panel. While it is collapsed the fs watch
+    // is off (syncFSWatch) and nothing is visible, so skip editor stats; the
+    // onVisibilityChange(open) handler replays an overflow event that
+    // re-notifies every open editor, and saves are guarded by ifHash anyway.
+    if (!this.rightPanel.isOpen()) {
+      return;
+    }
+
     if (plan.notifyAllEditors) {
-      for (const [id, ctrl] of this.rightPanel.getControllers()) {
-        if (id.startsWith("file:") && ctrl instanceof FileEditorTab) {
-          void ctrl.notifyExternalChange();
-        }
-      }
+      this.notifyAllFileEditors();
     } else {
       for (const rel of plan.notifyEditors) {
         const ctrl = this.rightPanel.getController(fileTabId(rel));
@@ -3769,13 +3812,6 @@ export class WorkspaceController {
           void ctrl.notifyExternalChange();
         }
       }
-    }
-
-    if (plan.refreshBranch) {
-      this.scheduleWatchBranchRefresh();
-    }
-    if (!this.rightPanel.isOpen()) {
-      return;
     }
 
     if (plan.refreshAllExpanded) {
@@ -3796,6 +3832,15 @@ export class WorkspaceController {
     }
   }
 
+  /** Asks every open file editor to re-stat its file and reconcile with disk. */
+  private notifyAllFileEditors(): void {
+    for (const [id, ctrl] of this.rightPanel.getControllers()) {
+      if (id.startsWith("file:") && ctrl instanceof FileEditorTab) {
+        void ctrl.notifyExternalChange();
+      }
+    }
+  }
+
   private collectTrackedFSPaths(): string[] {
     const out = new Set<string>(["."]);
     for (const dir of this.fileTree.model.getExpandedPaths()) {
@@ -3813,15 +3858,17 @@ export class WorkspaceController {
     const cleanPaths = paths.map((p) => p.replace(/^\/+|\/+$/g, "")).filter(Boolean);
     if (cleanPaths.length === 0) return;
     this.quickOpen?.invalidateCache();
+    // Collapsed panel: editors are hidden and get an overflow re-notify on
+    // reopen (see handleWorkspaceWatchEvent), so skip per-path stats here.
+    if (!this.rightPanel.isOpen()) {
+      return;
+    }
     for (const rel of cleanPaths) {
       const id = fileTabId(rel);
       const ctrl = this.rightPanel.getController(id);
       if (ctrl instanceof FileEditorTab) {
         void ctrl.notifyExternalChange();
       }
-    }
-    if (!this.rightPanel.isOpen()) {
-      return;
     }
     void this.fileTree.refreshDirsForPaths(cleanPaths);
     void this.fsClient.pollNow(cleanPaths);
@@ -3985,7 +4032,7 @@ export class WorkspaceController {
           "div",
           {
             className: "sag-temp-pill d-inline-flex align-items-center gap-2",
-            title: "Temporary chat — deleted when you close the app or chat",
+            title: "Temporary chat, deleted when you close the app or chat",
           },
           [
             el("span", { className: "small fw-medium", text: "Temporary" }),
@@ -4954,7 +5001,7 @@ export class WorkspaceController {
         const count = cur.pendingInteractions.length;
         postureBadges.unshift(
           btn(
-            count > 1 ? `Approval waiting (${count}) — Show` : "Approval waiting — Show",
+            count > 1 ? `Approval waiting (${count}): Show` : "Approval waiting: Show",
             "sag-posture-badge sag-chip-btn sag-posture-btn-approval",
             () => {
               this.transcriptEl.scrollTop = this.transcriptEl.scrollHeight;
@@ -5160,7 +5207,7 @@ export class WorkspaceController {
       {
         className: "sag-quiet-trigger sag-trigger-model",
         title: fullTitle
-          ? `Model: ${fullTitle}${effortLabel ? ` (${effortLabel})` : ""} — click to switch model or reasoning effort`
+          ? `Model: ${fullTitle}${effortLabel ? ` (${effortLabel})` : ""}. Click to switch model or reasoning effort.`
           : "Select model and reasoning effort",
         attrs: {
           type: "button",

@@ -1,6 +1,10 @@
 // Vertex AI / Gemini Enterprise setup guide modal and pure text builder.
 
 import { btn, clearNode, el } from "./dom.ts";
+import { rpc } from "./rpc.ts";
+
+/** How long the Copy button shows its result label before resetting. */
+const COPY_FEEDBACK_MS = 1200;
 
 export interface VertexHowToStep {
   title: string;
@@ -77,13 +81,22 @@ function renderStepCard(step: VertexHowToStep): HTMLElement {
   }
   if (step.command) {
     const cmdText = step.command;
+    // Copy goes through the native CopyText binding: WKWebView/WebKitGTK may
+    // reject navigator.clipboard without a secure context or user grant.
+    const showCopyResult = (label: string): void => {
+      copyBtn.textContent = label;
+      window.setTimeout(() => {
+        copyBtn.textContent = "Copy";
+      }, COPY_FEEDBACK_MS);
+    };
     const copyBtn = btn("Copy", "btn btn-sm btn-outline-info py-0 px-2", () => {
-      void navigator.clipboard?.writeText(cmdText).then(() => {
-        copyBtn.textContent = "Copied";
-        window.setTimeout(() => {
-          copyBtn.textContent = "Copy";
-        }, 1200);
-      });
+      rpc
+        .copyText(cmdText)
+        .then(() => showCopyResult("Copied"))
+        .catch((err: unknown) => {
+          console.warn("vertex how-to: copy failed", err);
+          showCopyResult("Copy failed");
+        });
     });
     children.push(
       el("div", { className: "d-flex align-items-start gap-2 bg-black border border-secondary rounded p-2" }, [
@@ -136,7 +149,7 @@ export function openVertexHowToModal(projectHint = ""): void {
         el("h2", { id: "sag-vertex-howto-title", className: "h6 mb-0 fw-semibold", text: "Vertex AI & Gemini Enterprise Setup Guide" }),
         closeBtn,
       ]),
-      el("div", { className: "p-3 overflow-auto", attrs: { style: "max-height: 75vh;" } }, [
+      el("div", { className: "p-3 overflow-auto sag-scroll-75vh" }, [
         el("div", { className: "alert alert-info py-2 small mb-3", text: content.licensingNote }),
         el("div", { className: "btn-group btn-group-sm mb-3", attrs: { role: "group", "aria-label": "Authentication method" } }, [
           adcTabBtn,

@@ -3850,3 +3850,27 @@ mark.sag-fuzzy-hit {
   font-size: 0.8125rem;
   max-width: 24rem;
 }
+
+/* Bounded-height scroll regions and width caps.
+   The desktop CSP (desktop/assets.go) allows only nonce'd <style> and
+   stylesheet rules, so inline style="" attributes set via dom.ts el() attrs
+   are blocked. Use these classes instead of attrs: { style: ... }. */
+.sag-scroll-75vh {
+  max-height: 75vh;
+}
+
+.sag-scroll-14rem {
+  max-height: 14rem;
+}
+
+.sag-scroll-12rem {
+  max-height: 12rem;
+}
+
+.sag-scroll-10rem {
+  max-height: 10rem;
+}
+
+.sag-maxw-7_5rem {
+  max-width: 7.5rem;
+}

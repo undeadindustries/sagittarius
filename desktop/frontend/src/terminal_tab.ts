@@ -552,6 +552,9 @@ export class TerminalTab implements PanelBodyTab {
 
     const mod = await this.loadXtermModule();
     if (!this.client.isEpochCurrent(epoch) || !this.stageEl) return null;
+    // The terminal may have been killed or exited-and-removed while the
+    // xterm chunk loaded; mounting now would attach to a dead id.
+    if (!this.terminals.some((t) => t.id === info.id)) return null;
     const already = this.mounted.get(info.id);
     if (already) return already;
 
@@ -613,6 +616,17 @@ export class TerminalTab implements PanelBodyTab {
         entry.attaching = false;
         entry.pendingLive = [];
         entry.pendingExitNotice = null;
+        // Entry was unmounted mid-attach on the same workspace: release the
+        // subscription the daemon just created. Leave it alone when a newer
+        // entry owns the id (its attach reuses our per-client subscriber id)
+        // or when the epoch moved (TerminalClient.attach already cleaned up).
+        if (
+          res?.terminal.running &&
+          this.client.isEpochCurrent(epoch) &&
+          !this.mounted.has(info.id)
+        ) {
+          void this.client.detach(info.id, entry.ref);
+        }
         return;
       }
       const exitArrived = entry.pendingExitNotice !== null;
@@ -848,7 +862,15 @@ export class TerminalTab implements PanelBodyTab {
 
   private loadXtermModule(): Promise<XtermModule> {
     if (!this.xtermModPromise) {
-      this.xtermModPromise = import("./terminal_xterm.ts");
+      const promise = import("./terminal_xterm.ts");
+      this.xtermModPromise = promise;
+      // Drop a rejected chunk load (transient asset error) so the next mount
+      // retries instead of replaying the cached failure forever.
+      promise.catch(() => {
+        if (this.xtermModPromise === promise) {
+          this.xtermModPromise = null;
+        }
+      });
     }
     return this.xtermModPromise;
   }

@@ -146,7 +146,17 @@ export class TerminalClient {
     }
     try {
       const res = await this.transport.terminalAttach(params);
-      if (epoch !== this.epoch) return null;
+      if (epoch !== this.epoch) {
+        // The daemon registered a live subscription we will never consume;
+        // release it so output and credit do not pile up for a dead view.
+        // Skip when we are back on the same workspace (A -> B -> A): the
+        // subscriber id is per client, so a detach here would cancel the
+        // fresh attach issued by the remount.
+        if (res?.terminal.running && terminalWorkspaceKey(this.ref) !== terminalWorkspaceKey(ref)) {
+          void this.detach(termId, ref);
+        }
+        return null;
+      }
       return res;
     } catch (err) {
       throw this.wrapError(err);

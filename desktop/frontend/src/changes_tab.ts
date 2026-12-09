@@ -544,10 +544,15 @@ export class ChangesTab implements PanelBodyTab {
   private async handleRejectHunk(hunkId: string): Promise<void> {
     const path = this.selectedPath;
     if (!path || this.activeDiff?.path !== path) return;
+    // Capture before any await: a session switch during the dirty-editor
+    // prompt must not send this hunk's reject to the newly active session.
+    const epoch = this.client.getEpoch();
+    const expectedHash = this.activeDiff.newHash;
     if (!(await this.guardCleanEditors([path]))) return;
+    if (this.client.getEpoch() !== epoch) return;
     try {
-      const res = await this.client.reject(path, [hunkId], this.activeDiff.newHash);
-      if (!res) return;
+      const res = await this.client.reject(path, [hunkId], expectedHash);
+      if (!res || this.client.getEpoch() !== epoch) return;
       this.pushUndoToast({
         seq: res.seq,
         count: res.count,
@@ -562,18 +567,20 @@ export class ChangesTab implements PanelBodyTab {
 
   private async handleRejectFile(relPath: string): Promise<void> {
     if (this.activeDiff?.path !== relPath) return;
-    if (!(await this.guardCleanEditors([relPath]))) return;
+    const epoch = this.client.getEpoch();
     const expectedHash = this.activeDiff.newHash;
+    if (!(await this.guardCleanEditors([relPath]))) return;
+    if (this.client.getEpoch() !== epoch) return;
     const ok = await confirmAction({
       title: `Reject changes in ${relPath}?`,
       body: `This reverts all pending agent edits in ${relPath}. You can undo it immediately afterward.`,
       confirmLabel: "Reject file",
       danger: true,
     });
-    if (!ok) return;
+    if (!ok || this.client.getEpoch() !== epoch) return;
     try {
       const res = await this.client.reject(relPath, undefined, expectedHash);
-      if (!res) return;
+      if (!res || this.client.getEpoch() !== epoch) return;
       this.pushUndoToast({
         seq: res.seq,
         count: res.count,
@@ -588,7 +595,9 @@ export class ChangesTab implements PanelBodyTab {
 
   private async handleRejectTurn(turn: ChangeTurn): Promise<void> {
     if (!turn.canReject) return;
+    const epoch = this.client.getEpoch();
     if (!(await this.guardCleanEditors(turn.files))) return;
+    if (this.client.getEpoch() !== epoch) return;
     const preview = turn.files.slice(0, 6).join("\n");
     const extra = turn.files.length > 6 ? `\n…and ${turn.files.length - 6} more` : "";
     const ok = await confirmAction({
@@ -597,10 +606,10 @@ export class ChangesTab implements PanelBodyTab {
       confirmLabel: "Reject turn",
       danger: true,
     });
-    if (!ok) return;
+    if (!ok || this.client.getEpoch() !== epoch) return;
     try {
       const res = await this.client.rejectTurn(turn.turn);
-      if (!res) return;
+      if (!res || this.client.getEpoch() !== epoch) return;
       this.pushUndoToast({
         seq: res.seq,
         count: res.count,
@@ -642,10 +651,14 @@ export class ChangesTab implements PanelBodyTab {
   }
 
   private async performUndoReject(entry: RejectUndoEntry): Promise<void> {
+    // Undo seqs are session-scoped; setContext clears undoStack, so abort if
+    // the session changed while the dirty-editor prompt was open.
+    const epoch = this.client.getEpoch();
     if (!(await this.guardCleanEditors(entry.paths))) return;
+    if (this.client.getEpoch() !== epoch) return;
     try {
       const res = await this.client.undo(entry.seq, entry.count);
-      if (!res) return;
+      if (!res || this.client.getEpoch() !== epoch) return;
       this.undoStack = this.undoStack.filter((item) => item.seq !== entry.seq);
       this.renderToasts();
       this.cb.onShowToast(`Restored ${res.paths.join(", ")}`);
@@ -1183,11 +1196,11 @@ export class ChangesTab implements PanelBodyTab {
         return;
       }
       if (wf.binary) {
-        showPlaceholder("Binary file changed — line diff unavailable.");
+        showPlaceholder("Binary file changed. Line diff unavailable.");
         return;
       }
       if (wf.tooLarge) {
-        showPlaceholder("Diff too large to render — open the file directly.");
+        showPlaceholder("Diff too large to render. Open the file directly.");
         return;
       }
       const hunks = wf.hunks ?? [];
@@ -1213,11 +1226,11 @@ export class ChangesTab implements PanelBodyTab {
       return;
     }
     if (d.tooLarge) {
-      showPlaceholder("File exceeds snapshot size limit — diff and reject unavailable. Use Open file to inspect.");
+      showPlaceholder("File exceeds the snapshot size limit, so diff and reject are unavailable. Use Open file to inspect.");
       return;
     }
     if (d.binary) {
-      showPlaceholder("Binary file changed — line diff unavailable. Use Reject file to restore prior bytes.");
+      showPlaceholder("Binary file changed. Line diff unavailable. Use Reject file to restore prior bytes.");
       return;
     }
     const hunks = d.hunks ?? [];
