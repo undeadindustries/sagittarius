@@ -24,6 +24,27 @@ Most TUI slash commands work in the composer as-is. The window adds buttons for 
 - **Approvals and background attention:** tool confirmations and questions wait until you answer, cancel the turn, or close the chat (never timing out while you are in another window). Pending counts show on the menu-bar/tray icon and on the macOS Dock or Windows taskbar badge. When an approval arrives while the window is unfocused, the app bounces the Dock icon (or flashes the taskbar) once and sends an OS notification; if OS notifications are off or unavailable, a single banner lets you know.
 - **Plan review:** when the model calls `present_plan` in plan mode, the transcript shows a plan card with a **Proceed** button. Clicking the card opens the plan as a tab in the right panel (which switches to a slide-over drawer below 1100 px and can maximize to full width). Hover any heading, paragraph, list item, table, or code block to click **+** (or select text and press **C**) to attach a draft comment. Use **Send feedback** to revise the plan in plan mode, or **Proceed** to switch to agent mode with your comments included as binding notes. Draft comments survive session switches and re-anchor when the plan reloads.
 
+### Editor language features
+
+When you edit a file, the daemon starts a language server for that language in the workspace and the editor shows diagnostics, hover info, completions, signature help, and go to definition, declaration, type definition, implementation, and references. This works on local folders, SSH hosts, and brain-remote hosts. The server runs where the workspace lives, so it has to be installed there.
+
+| Language | Server | Install |
+| --- | --- | --- |
+| Go | `gopls` | `go install golang.org/x/tools/gopls@latest` |
+| Python | `pyright-langserver` | `npm install -g pyright` |
+| TypeScript, JavaScript | `typescript-language-server` | `npm install -g typescript-language-server typescript` |
+| Rust | `rust-analyzer` | rustup or your package manager |
+| C, C++ | `clangd` | your package manager |
+| Java | `jdtls` | eclipse.jdt.ls |
+| Kotlin | `kotlin-language-server` | your package manager |
+| PHP | `intelephense` | `npm install -g intelephense` |
+| Ruby | `solargraph` | `gem install solargraph` |
+| Shell | `bash-language-server` | `npm install -g bash-language-server` |
+
+If a server is missing, the editor shows its install command and keeps working without language features. At most 3 servers run at once across the daemon. A server stops 5 minutes after you close its last file, and all of them stop when the app disconnects. Rename and formatting are not supported yet, and the daemon refuses any edit a server tries to apply on its own.
+
+Language servers can run project code (for example, `rust-analyzer` runs build scripts and proc macros), so only open projects you trust. The daemon does not pass editor-supplied `initializationOptions` to the server, so the editor cannot change which commands a server runs. Language features are on by default. To turn them off everywhere, set `"sagittarius": {"editorLsp": {"enabled": false}}` in `~/.sagittarius/settings.json`. To turn them off for one project, put the same setting in that project's `.sagittarius/settings.json`.
+
 ### Keyboard shortcuts
 
 "Cmd" means Cmd on macOS and Ctrl on Linux and Windows. Keys written as Ctrl are the literal Ctrl key everywhere, matching the TUI.
