@@ -163,6 +163,34 @@
     "defaultValue": ".git, .DS_Store, Thumbs.db"
   },
   {
+    "key": "files.hotExit",
+    "label": "Hot exit (desktop)",
+    "kind": "enum",
+    "defaultValue": "onExit",
+    "choices": [
+      "off",
+      "onExit"
+    ]
+  },
+  {
+    "key": "files.autoSave",
+    "label": "Auto save (desktop)",
+    "kind": "enum",
+    "defaultValue": "off",
+    "choices": [
+      "off",
+      "afterDelay",
+      "onFocusChange",
+      "onWindowChange"
+    ]
+  },
+  {
+    "key": "files.autoSaveDelay",
+    "label": "Auto save delay (ms)",
+    "kind": "int",
+    "defaultValue": "1000"
+  },
+  {
     "label": "Secrets",
     "kind": "header"
   },

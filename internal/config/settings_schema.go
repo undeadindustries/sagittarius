@@ -254,6 +254,30 @@ func SettingsSchema(docs *Documents) []SettingDescriptor {
 			DefaultValue: DefaultFilesExcludeCSV,
 			Kind:         KindString,
 		},
+		{
+			Key:          FilesHotExitKey,
+			Label:        "Hot exit (desktop)",
+			Description:  "Desktop-only: back up unsaved editor buffers on quit and restore them on startup (global only)",
+			DefaultValue: DefaultFilesHotExit,
+			Kind:         KindEnum,
+			Choices:      []string{FilesHotExitOff, FilesHotExitOnExit},
+			GlobalOnly:   true,
+		},
+		{
+			Key:          FilesAutoSaveKey,
+			Label:        "Auto save (desktop)",
+			Description:  "Desktop editor autosave mode (off, afterDelay, onFocusChange, or onWindowChange)",
+			DefaultValue: DefaultFilesAutoSave,
+			Kind:         KindEnum,
+			Choices:      []string{FilesAutoSaveOff, FilesAutoSaveAfterDelay, FilesAutoSaveOnFocusChange, FilesAutoSaveOnWindowChange},
+		},
+		{
+			Key:          FilesAutoSaveDelayKey,
+			Label:        "Auto save delay (ms)",
+			Description:  "Delay in milliseconds before saving when files.autoSave is afterDelay (1000-60000)",
+			DefaultValue: strconv.Itoa(DefaultFilesAutoSaveDelay),
+			Kind:         KindInt,
+		},
 
 		{Label: "Secrets", Kind: KindHeader},
 		{

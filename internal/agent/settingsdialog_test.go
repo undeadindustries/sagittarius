@@ -417,6 +417,9 @@ func TestApplyAndClearExpandedSettingsSchemaKeys(t *testing.T) {
 		{"sagittarius.web.directWebFetch", "true"},
 		{"sagittarius.web.utilityModel", "gemini-2.5-flash"},
 		{"sagittarius.web.maxFetchBytes", "524288"},
+		{config.FilesHotExitKey, config.FilesHotExitOff},
+		{config.FilesAutoSaveKey, config.FilesAutoSaveAfterDelay},
+		{config.FilesAutoSaveDelayKey, "2500"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.key, func(t *testing.T) {
@@ -462,6 +465,39 @@ func TestSettingsDialogSkillsEnabled(t *testing.T) {
 	}
 	if s.Sagittarius.SkillsEnabled != nil {
 		t.Errorf("skillsEnabled was not cleared")
+	}
+}
+
+func TestScopedSettingsFilesHotExitGlobalOnly(t *testing.T) {
+	docs := loadEmptyDocs(t)
+
+	if _, err := ApplyScopedSetting(t.Context(), docs, config.ScopeProject, 0, config.FilesHotExitKey, config.FilesHotExitOff); err == nil {
+		t.Fatal("expected error writing global-only files.hotExit to project scope")
+	}
+	if _, err := ClearScopedSetting(t.Context(), docs, config.ScopeProject, 0, config.FilesHotExitKey); err == nil {
+		t.Fatal("expected error clearing global-only files.hotExit in project scope")
+	}
+	if _, err := ApplyScopedSetting(t.Context(), docs, config.ScopeGlobal, 0, config.FilesHotExitKey, config.FilesHotExitOff); err != nil {
+		t.Fatalf("apply files.hotExit to global scope: %v", err)
+	}
+	if _, err := ApplyScopedSetting(t.Context(), docs, config.ScopeProject, 0, config.FilesAutoSaveKey, config.FilesAutoSaveAfterDelay); err != nil {
+		t.Fatalf("apply files.autoSave to project scope: %v", err)
+	}
+	if _, err := ApplyScopedSetting(t.Context(), docs, config.ScopeProject, 0, config.FilesAutoSaveDelayKey, "3000"); err != nil {
+		t.Fatalf("apply files.autoSaveDelay to project scope: %v", err)
+	}
+
+	projEntries := listSettings(docs, config.ScopeProject)
+	hotExitEntry := mustEntry(t, projEntries, config.FilesHotExitKey)
+	if !hotExitEntry.ReadOnly {
+		t.Fatal("expected files.hotExit to be ReadOnly in project scope")
+	}
+	if hotExitEntry.MergedValue != config.FilesHotExitOff || !hotExitEntry.Inherited {
+		t.Fatalf("project hotExit = %+v, want inherited %q", hotExitEntry, config.FilesHotExitOff)
+	}
+	autoSaveEntry := mustEntry(t, projEntries, config.FilesAutoSaveKey)
+	if autoSaveEntry.ReadOnly || autoSaveEntry.Value != config.FilesAutoSaveAfterDelay {
+		t.Fatalf("project autoSave = %+v, want editable %q", autoSaveEntry, config.FilesAutoSaveAfterDelay)
 	}
 }
 

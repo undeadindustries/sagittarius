@@ -573,7 +573,11 @@ func mergeRaw(global, project map[string]json.RawMessage) map[string]json.RawMes
 		case "mcpServers":
 			merged[k] = mergeMCPServersRaw(global[k], v)
 		case "files":
-			merged[k] = mergeMCPServersRaw(global[k], v)
+			if mergedFiles := mergeFilesRaw(global[k], v); len(mergedFiles) > 0 {
+				merged[k] = mergedFiles
+			} else {
+				delete(merged, k)
+			}
 		case "hooks":
 			merged[k] = mergeHooksRaw(global[k], v)
 		default:
@@ -581,6 +585,44 @@ func mergeRaw(global, project map[string]json.RawMessage) map[string]json.RawMes
 		}
 	}
 	return merged
+}
+
+// mergeFilesRaw shallow-merges two files JSON objects while ignoring global-only
+// keys (files.hotExit) from project settings so a cloned repo cannot override
+// desktop-machine hot-exit policy.
+func mergeFilesRaw(globalRaw, projectRaw json.RawMessage) json.RawMessage {
+	if len(projectRaw) == 0 {
+		return globalRaw
+	}
+	var pObj map[string]json.RawMessage
+	if err := json.Unmarshal(projectRaw, &pObj); err != nil {
+		return globalRaw
+	}
+	if _, hasHotExit := pObj["hotExit"]; hasHotExit {
+		slog.Warn("ignoring project settings field; files.hotExit is global-only")
+		delete(pObj, "hotExit")
+	}
+	var gObj map[string]json.RawMessage
+	if len(globalRaw) > 0 {
+		if err := json.Unmarshal(globalRaw, &gObj); err != nil {
+			gObj = nil
+		}
+	}
+	if len(gObj) == 0 && len(pObj) == 0 {
+		return nil
+	}
+	m := make(map[string]json.RawMessage, len(gObj)+len(pObj))
+	for k, v := range gObj {
+		m[k] = v
+	}
+	for k, v := range pObj {
+		m[k] = v
+	}
+	out, err := json.Marshal(m)
+	if err != nil {
+		return globalRaw
+	}
+	return out
 }
 
 // mergeMCPServersRaw shallow-merges two mcpServers JSON objects. Global is the

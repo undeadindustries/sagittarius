@@ -8,12 +8,16 @@ import (
 	"strings"
 )
 
-// Files explorer and project-trash setting keys, defaults, and bounds.
+// Files explorer, editor persistence, and project-trash setting keys, defaults,
+// enum values, and bounds.
 const (
 	FilesUndoStepsKey          = "files.undoSteps"
 	FilesTrashRetentionDaysKey = "files.trashRetentionDays"
 	FilesTrashMaxMBKey         = "files.trashMaxMB"
 	FilesExcludeKey            = "files.exclude"
+	FilesHotExitKey            = "files.hotExit"
+	FilesAutoSaveKey           = "files.autoSave"
+	FilesAutoSaveDelayKey      = "files.autoSaveDelay"
 
 	DefaultFilesUndoSteps = 50
 	MinFilesUndoSteps     = 1
@@ -26,6 +30,29 @@ const (
 	DefaultFilesTrashMaxMB = 2048
 	MinFilesTrashMaxMB     = 64
 	MaxFilesTrashMaxMB     = 65536
+
+	// FilesHotExitOff disables unsaved editor buffer backup and restore on quit.
+	FilesHotExitOff = "off"
+	// FilesHotExitOnExit backs up unsaved editor buffers on desktop quit and
+	// restores them on startup.
+	FilesHotExitOnExit = "onExit"
+	// DefaultFilesHotExit is the default desktop hot-exit policy.
+	DefaultFilesHotExit = FilesHotExitOnExit
+
+	// FilesAutoSaveOff disables automatic editor saves.
+	FilesAutoSaveOff = "off"
+	// FilesAutoSaveAfterDelay saves dirty editor buffers after FilesAutoSaveDelayKey ms.
+	FilesAutoSaveAfterDelay = "afterDelay"
+	// FilesAutoSaveOnFocusChange saves dirty editor buffers when editor focus leaves.
+	FilesAutoSaveOnFocusChange = "onFocusChange"
+	// FilesAutoSaveOnWindowChange saves dirty editor buffers when the desktop window blurs.
+	FilesAutoSaveOnWindowChange = "onWindowChange"
+	// DefaultFilesAutoSave is the default desktop editor autosave mode.
+	DefaultFilesAutoSave = FilesAutoSaveOff
+
+	DefaultFilesAutoSaveDelay = 1000
+	MinFilesAutoSaveDelay     = 1000
+	MaxFilesAutoSaveDelay     = 60000
 )
 
 // DefaultFilesExclude is the default set of entries hidden from the Desktop
@@ -41,6 +68,9 @@ type FilesSettings struct {
 	TrashRetentionDays *int     `json:"trashRetentionDays,omitempty"`
 	TrashMaxMB         *int     `json:"trashMaxMB,omitempty"`
 	Exclude            []string `json:"exclude,omitempty"`
+	HotExit            string   `json:"hotExit,omitempty"`
+	AutoSave           string   `json:"autoSave,omitempty"`
+	AutoSaveDelay      *int     `json:"autoSaveDelay,omitempty"`
 }
 
 // Files parses the files.* section of s, returning the zero value when absent
@@ -54,6 +84,7 @@ func (s *Settings) Files() FilesSettings {
 	if !ok || len(raw) == 0 {
 		return fs
 	}
+	// Malformed user JSON falls back to defaults so startup never fails.
 	_ = json.Unmarshal(raw, &fs)
 	if len(fs.Exclude) > 0 {
 		cleaned := make([]string, 0, len(fs.Exclude))
@@ -63,6 +94,16 @@ func (s *Settings) Files() FilesSettings {
 			}
 		}
 		fs.Exclude = cleaned
+	}
+	if parsed, err := ParseFilesHotExit(fs.HotExit); err == nil {
+		fs.HotExit = parsed
+	} else {
+		fs.HotExit = ""
+	}
+	if parsed, err := ParseFilesAutoSave(fs.AutoSave); err == nil {
+		fs.AutoSave = parsed
+	} else {
+		fs.AutoSave = ""
 	}
 	return fs
 }
@@ -102,6 +143,68 @@ func (s *Settings) EffectiveFilesExclude() []string {
 		return slices.Clone(s.Files().Exclude)
 	}
 	return slices.Clone(DefaultFilesExclude)
+}
+
+// EffectiveFilesHotExit returns the desktop hot-exit policy from s, falling
+// back to DefaultFilesHotExit when unset or invalid.
+func (s *Settings) EffectiveFilesHotExit() string {
+	if v := s.Files().HotExit; v != "" {
+		return v
+	}
+	return DefaultFilesHotExit
+}
+
+// EffectiveFilesAutoSave returns the desktop editor autosave mode from s,
+// falling back to DefaultFilesAutoSave when unset or invalid.
+func (s *Settings) EffectiveFilesAutoSave() string {
+	if v := s.Files().AutoSave; v != "" {
+		return v
+	}
+	return DefaultFilesAutoSave
+}
+
+// EffectiveFilesAutoSaveDelay returns the clamped afterDelay autosave delay in
+// milliseconds from s.
+func (s *Settings) EffectiveFilesAutoSaveDelay() int {
+	fs := s.Files()
+	if fs.AutoSaveDelay == nil {
+		return DefaultFilesAutoSaveDelay
+	}
+	return clampInt(*fs.AutoSaveDelay, MinFilesAutoSaveDelay, MaxFilesAutoSaveDelay)
+}
+
+// ParseFilesHotExit validates and normalizes a files.hotExit enum value.
+func ParseFilesHotExit(raw string) (string, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "off":
+		return FilesHotExitOff, nil
+	case "onexit":
+		return FilesHotExitOnExit, nil
+	default:
+		return "", fmt.Errorf("files.hotExit must be %s or %s", FilesHotExitOff, FilesHotExitOnExit)
+	}
+}
+
+// ParseFilesAutoSave validates and normalizes a files.autoSave enum value.
+func ParseFilesAutoSave(raw string) (string, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "off":
+		return FilesAutoSaveOff, nil
+	case "afterdelay":
+		return FilesAutoSaveAfterDelay, nil
+	case "onfocuschange":
+		return FilesAutoSaveOnFocusChange, nil
+	case "onwindowchange":
+		return FilesAutoSaveOnWindowChange, nil
+	default:
+		return "", fmt.Errorf("files.autoSave must be %s, %s, %s, or %s",
+			FilesAutoSaveOff, FilesAutoSaveAfterDelay, FilesAutoSaveOnFocusChange, FilesAutoSaveOnWindowChange)
+	}
+}
+
+// ParseFilesAutoSaveDelay parses and validates files.autoSaveDelay (1000..60000 ms).
+func ParseFilesAutoSaveDelay(raw string) (int, error) {
+	return parseBoundedInt(raw, FilesAutoSaveDelayKey, MinFilesAutoSaveDelay, MaxFilesAutoSaveDelay)
 }
 
 // ParseFilesUndoSteps parses and validates files.undoSteps (1..500).
@@ -177,6 +280,46 @@ func (s *Settings) SetFilesExclude(globs []string) error {
 			return err
 		}
 		m["exclude"] = b
+		return nil
+	})
+}
+
+// SetFilesHotExit validates and stores v under files.hotExit (empty clears the key).
+func (s *Settings) SetFilesHotExit(v string) error {
+	if strings.TrimSpace(v) == "" {
+		return s.ClearFilesField("hotExit")
+	}
+	parsed, err := ParseFilesHotExit(v)
+	if err != nil {
+		return err
+	}
+	return s.setFilesStringField("hotExit", parsed)
+}
+
+// SetFilesAutoSave validates and stores v under files.autoSave (empty clears the key).
+func (s *Settings) SetFilesAutoSave(v string) error {
+	if strings.TrimSpace(v) == "" {
+		return s.ClearFilesField("autoSave")
+	}
+	parsed, err := ParseFilesAutoSave(v)
+	if err != nil {
+		return err
+	}
+	return s.setFilesStringField("autoSave", parsed)
+}
+
+// SetFilesAutoSaveDelay stores ms under files.autoSaveDelay (0 clears the key).
+func (s *Settings) SetFilesAutoSaveDelay(ms int) error {
+	return s.setFilesIntField("autoSaveDelay", ms, MinFilesAutoSaveDelay, MaxFilesAutoSaveDelay)
+}
+
+func (s *Settings) setFilesStringField(field, val string) error {
+	return s.mutateFilesSection(func(m map[string]json.RawMessage) error {
+		b, err := json.Marshal(val)
+		if err != nil {
+			return fmt.Errorf("encode files.%s: %w", field, err)
+		}
+		m[field] = b
 		return nil
 	})
 }

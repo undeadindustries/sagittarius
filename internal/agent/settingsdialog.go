@@ -186,6 +186,12 @@ func readSettingScopeValue(s *config.Settings, activeProviderID, key string) str
 		return fmtPtrInt(s.Files().TrashMaxMB)
 	case config.FilesExcludeKey:
 		return filesExcludeValue(s)
+	case config.FilesHotExitKey:
+		return s.Files().HotExit
+	case config.FilesAutoSaveKey:
+		return s.Files().AutoSave
+	case config.FilesAutoSaveDelayKey:
+		return fmtPtrInt(s.Files().AutoSaveDelay)
 	case "security.projectBoundary.enforce":
 		return boundaryEnforce(s)
 	case "sagittarius.snapshots.enabled":
@@ -503,6 +509,24 @@ func applySettingValue(s *config.Settings, key, value string) error {
 		return s.SetFilesTrashMaxMB(n)
 	case config.FilesExcludeKey:
 		return s.SetFilesExclude(config.ParseFilesExcludeCSV(value))
+	case config.FilesHotExitKey:
+		v, err := config.ParseFilesHotExit(value)
+		if err != nil {
+			return err
+		}
+		return s.SetFilesHotExit(v)
+	case config.FilesAutoSaveKey:
+		v, err := config.ParseFilesAutoSave(value)
+		if err != nil {
+			return err
+		}
+		return s.SetFilesAutoSave(v)
+	case config.FilesAutoSaveDelayKey:
+		ms, err := config.ParseFilesAutoSaveDelay(value)
+		if err != nil {
+			return err
+		}
+		return s.SetFilesAutoSaveDelay(ms)
 	case "security.projectBoundary.enforce":
 		b, err := strconv.ParseBool(value)
 		if err != nil {
@@ -1022,6 +1046,12 @@ func clearSettingValue(s *config.Settings, key string) error {
 		return s.ClearFilesField("trashMaxMB")
 	case config.FilesExcludeKey:
 		return s.ClearFilesField("exclude")
+	case config.FilesHotExitKey:
+		return s.ClearFilesField("hotExit")
+	case config.FilesAutoSaveKey:
+		return s.ClearFilesField("autoSave")
+	case config.FilesAutoSaveDelayKey:
+		return s.ClearFilesField("autoSaveDelay")
 	case "security.projectBoundary.enforce":
 		if s.Security != nil && s.Security.ProjectBoundary != nil {
 			s.Security.ProjectBoundary.Enforce = nil
