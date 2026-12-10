@@ -1,10 +1,13 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  CHANGES_TAB_ID,
   FILES_TAB_ID,
   PanelTabStore,
+  TERMINAL_TAB_ID,
   buildBreadcrumbs,
   fileTabId,
+  isSingletonTabKind,
   planTabId,
 } from "../src/panel_tabs.ts";
 import { resolveFileVisual } from "../src/file_icons.ts";
@@ -182,4 +185,70 @@ test("PanelTabStore.remapPaths preserves a colliding dirty tab under a detached 
   assert.ok(preserved);
   assert.equal(preserved?.deleted, true);
   assert.equal(preserved?.title, "b.txt (unsaved)");
+});
+
+test("Two independent PanelTabStore instances support split group 1 lifecycle and remapPaths across both", () => {
+  const g0 = new PanelTabStore({ includeFilesHome: true });
+  const g1 = new PanelTabStore({ includeFilesHome: false });
+
+  assert.equal(g1.isEmpty(), true);
+  assert.equal(g1.tabCount(), 0);
+  assert.equal(g1.isEditorTierActive(), false);
+  assert.equal(g1.getActiveId(), "");
+
+  // Open the same file in both groups plus distinct files.
+  g0.openTab({
+    id: fileTabId("src/shared.ts"),
+    kind: "file",
+    title: "shared.ts",
+    path: "src/shared.ts",
+    preview: false,
+    closable: true,
+  });
+  g1.openTab({
+    id: fileTabId("src/shared.ts"),
+    kind: "file",
+    title: "shared.ts",
+    path: "src/shared.ts",
+    preview: false,
+    closable: true,
+  });
+  g1.openTab({
+    id: fileTabId("src/other.ts"),
+    kind: "file",
+    title: "other.ts",
+    path: "src/other.ts",
+    preview: false,
+    closable: true,
+  });
+
+  assert.equal(g1.isEmpty(), false);
+  assert.equal(g1.tabCount(), 2);
+  assert.equal(g1.isEditorTierActive(), true);
+  assert.equal(g1.getActiveId(), fileTabId("src/other.ts"));
+
+  // Renaming parent folder remaps tabs in BOTH stores independently.
+  const r0 = g0.remapPaths("src", "pkg");
+  const r1 = g1.remapPaths("src", "pkg");
+  assert.equal(r0.length, 1);
+  assert.equal(r1.length, 2);
+  assert.equal(g0.getActiveId(), fileTabId("pkg/shared.ts"));
+  assert.equal(g1.getActiveId(), fileTabId("pkg/other.ts"));
+  assert.deepEqual(g1.persistedOpenFilePaths(), ["pkg/shared.ts", "pkg/other.ts"]);
+
+  // Closing all tabs in group 1 leaves it empty without injecting a Files home tab.
+  assert.equal(g1.closeTab(fileTabId("pkg/other.ts")), true);
+  assert.equal(g1.getActiveId(), fileTabId("pkg/shared.ts"));
+  assert.equal(g1.closeTab(fileTabId("pkg/shared.ts")), true);
+  assert.equal(g1.isEmpty(), true);
+  assert.equal(g1.getActiveId(), "");
+  assert.equal(g1.isEditorTierActive(), false);
+
+  // Singleton tab kind classification: only file tabs may exist in both groups simultaneously.
+  assert.equal(isSingletonTabKind("file"), false);
+  assert.equal(isSingletonTabKind("changes"), true);
+  assert.equal(isSingletonTabKind("terminal"), true);
+  assert.equal(isSingletonTabKind("plan"), true);
+  assert.equal(isSingletonTabKind("files"), true);
+  assert.ok(CHANGES_TAB_ID && TERMINAL_TAB_ID);
 });

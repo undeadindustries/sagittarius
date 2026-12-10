@@ -756,10 +756,10 @@ export class ExplorerActionsController {
   }
 
   private markTabsUnderPathsDeleted(roots: readonly string[], deleted: boolean): void {
-    for (const [id, ctrl] of this.deps.rightPanel.getControllers()) {
+    for (const [, ctrl] of this.deps.rightPanel.getControllers()) {
       if (!(ctrl instanceof FileEditorTab)) continue;
       if (roots.some((r) => ctrl.relPath === r || ctrl.relPath.startsWith(`${r}/`))) {
-        this.deps.rightPanel.setTabDeleted(id, deleted);
+        this.deps.rightPanel.setTabDeleted(ctrl.id, deleted);
       }
     }
   }

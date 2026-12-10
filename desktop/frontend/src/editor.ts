@@ -63,6 +63,7 @@ import {
   type LspStatus,
 } from "./lsp/facade.ts";
 import { LSP_TOO_LARGE_STATUS, lspDocFits, lspLanguageIdForPath } from "./lsp/languages.ts";
+import { createMinimapExtension, refreshMinimapEffect, type MinimapMode } from "./minimap.ts";
 import { baseNameOfRel, fileTabId } from "./panel_tabs.ts";
 import type { PanelBodyTab } from "./right_panel.ts";
 import type { DiffHunk, HotExitRecord } from "./types.ts";
@@ -163,6 +164,10 @@ export interface FileEditorTabOptions {
   onOpenChangesAt?(relPath: string, hunkId?: string): void;
   /** Language-server host; omitted for editors outside a workspace. */
   lsp?: EditorLspHost | undefined;
+  /** Minimap visibility mode ("never" | "auto" | "always"); defaults to "auto". */
+  minimapMode?: MinimapMode | undefined;
+  /** Returns true when the right panel is currently in editor tier; defaults to () => true. */
+  isEditorTier?: (() => boolean) | undefined;
 }
 
 class DiffLineGutterMarker extends GutterMarker {
@@ -227,6 +232,9 @@ export class FileEditorTab implements PanelBodyTab, FileDocumentView {
   private pendingScrollLine: number | null = null;
   private readonly wrapCompartment = new Compartment();
   private readonly readOnlyCompartment = new Compartment();
+  private readonly minimapCompartment = new Compartment();
+  private minimapMode: MinimapMode;
+  private readonly isEditorTier: () => boolean;
 
   // Language-server state (Right Panel L2). Only the primary view of a
   // FileDocument binds to LSP; secondary views receive mirrored diagnostics.
@@ -249,6 +257,8 @@ export class FileEditorTab implements PanelBodyTab, FileDocumentView {
     this.relPath = opts.doc.relPath;
     this.id = fileTabId(this.relPath);
     this.title = baseNameOfRel(this.relPath);
+    this.minimapMode = opts.minimapMode ?? "auto";
+    this.isEditorTier = opts.isEditorTier ?? (() => true);
     this.document.attachView(this);
   }
 
@@ -348,6 +358,27 @@ export class FileEditorTab implements PanelBodyTab, FileDocumentView {
     }
   }
 
+  /** Updates the editor minimap visibility mode and reconfigures the live CodeMirror view. */
+  public setMinimapMode(mode: MinimapMode): void {
+    this.minimapMode = mode;
+    if (this.view) {
+      this.view.dispatch({
+        effects: this.minimapCompartment.reconfigure(
+          createMinimapExtension({ mode: this.minimapMode, isEditorTier: this.isEditorTier }),
+        ),
+      });
+    }
+  }
+
+  /** Prompts the minimap plugin to re-evaluate auto visibility after panel tier or size changes. */
+  public refreshMinimap(): void {
+    if (this.view) {
+      this.view.dispatch({
+        effects: refreshMinimapEffect.of(undefined),
+      });
+    }
+  }
+
   public getEditorTarget(): SplitViewTarget | null {
     return this.view;
   }
@@ -399,6 +430,7 @@ export class FileEditorTab implements PanelBodyTab, FileDocumentView {
   public onActivate(): void {
     if (this.view) {
       this.view.requestMeasure();
+      this.refreshMinimap();
     }
     if (!this.document.isPrimaryView(this)) return;
     if (this.lspBinding) {
@@ -513,7 +545,7 @@ export class FileEditorTab implements PanelBodyTab, FileDocumentView {
   }
 
   public onPromoteToPrimary(currentText: string): void {
-    if (!this.viewHost || this.disposed) return;
+    if (!this.viewHost || this.disposed || this.document.getContent()?.kind !== "text") return;
     const prevSel = this.view?.state.selection.main ?? null;
     const prevTop = this.view?.scrollDOM.scrollTop ?? 0;
     const prevLeft = this.view?.scrollDOM.scrollLeft ?? 0;
@@ -636,7 +668,7 @@ export class FileEditorTab implements PanelBodyTab, FileDocumentView {
     preserveViewport: boolean,
   ): void {
     if (!this.viewHost) return;
-    const isPrimary = this.document.isPrimaryView(this);
+    const isPrimary = this.document.ensureMountedPrimary(this);
 
     if (this.view && preserveViewport) {
       const prevSel = this.view.state.selection.main;
@@ -718,6 +750,9 @@ export class FileEditorTab implements PanelBodyTab, FileDocumentView {
         EditorState.readOnly.of(readOnly),
         EditorView.editable.of(!readOnly),
       ]),
+      this.minimapCompartment.of(
+        createMinimapExtension({ mode: this.minimapMode, isEditorTier: this.isEditorTier }),
+      ),
       keymap.of([
         {
           key: "Ctrl-g",

@@ -408,6 +408,25 @@ export class FileDocument {
   }
 
   /**
+   * Ensures `view` becomes the primary view when the current primary is an
+   * unmounted background tab (`getEditorTarget() === null`). Swaps `view` to
+   * index 0 without emitting the undo-reset notice (the old primary had no
+   * mounted editor history) and returns whether `view` is now primary.
+   */
+  public ensureMountedPrimary(view: FileDocumentView): boolean {
+    const idx = this.views.indexOf(view);
+    if (idx < 0) return false;
+    if (idx === 0) return true;
+    const currentPrimary = this.views[0];
+    if (currentPrimary && currentPrimary.getEditorTarget() === null) {
+      this.views.splice(idx, 1);
+      this.views.unshift(view);
+      return true;
+    }
+    return false;
+  }
+
+  /**
    * Detaches a view from this document. If the primary view detaches while at
    * least one secondary view remains open, the next view is promoted to
    * primary (rebuilt with history() and LSP, with a brief status notice).
@@ -433,8 +452,10 @@ export class FileDocument {
     if (wasPrimary) {
       const promoted = this.views[0];
       if (!promoted) return;
-      this.setPromotedStatusNotice();
-      promoted.onPromoteToPrimary(this.currentText ?? "");
+      if (this.content?.kind === "text") {
+        this.setPromotedStatusNotice();
+        promoted.onPromoteToPrimary(this.currentText ?? "");
+      }
     }
   }
 

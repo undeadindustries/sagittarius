@@ -44,7 +44,10 @@ export type ShortcutAction =
   | "edit-undo"
   | "edit-redo"
   | "panel-back"
-  | "panel-forward";
+  | "panel-forward"
+  | "view:split-editor"
+  | "focus-group-0"
+  | "focus-group-1";
 
 /** Interaction modes in TUI cycle order (internal/modes.CycleMode). */
 export const MODE_CYCLE = ["agent", "plan", "ask", "debug"] as const;
@@ -104,6 +107,9 @@ export function shortcutAction(
     if (!inTextField && !isMac && key === "y") return "edit-redo";
     if (key === "-" || ev.code === "Minus" || ev.code === "NumpadSubtract") return "zoom-out";
     if (key === "0" || ev.code === "Digit0" || ev.code === "Numpad0") return "zoom-reset";
+    if (key === "\\" || ev.code === "Backslash") return "view:split-editor";
+    if (key === "1" || ev.code === "Digit1") return "focus-group-0";
+    if (key === "2" || ev.code === "Digit2") return "focus-group-1";
   }
   if (primary && !ev.altKey) {
     if (key === "=" || key === "+" || ev.code === "Equal" || ev.code === "NumpadAdd") {

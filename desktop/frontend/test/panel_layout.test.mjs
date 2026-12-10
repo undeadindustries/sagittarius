@@ -2,21 +2,30 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   DEFAULT_COMPACT_PANE_PX,
+  DEFAULT_SPLIT_RATIO,
   DRAWER_BREAKPOINT_PX,
   FILES_HOME_SPLIT_MIN_PX,
+  MAX_SPLIT_RATIO,
   MIN_COMPACT_PANE_PX,
   MIN_EDITOR_PANE_PX,
+  MIN_SPLIT_GROUP_WIDTH_PX,
+  MIN_SPLIT_RATIO,
   MIN_TRANSCRIPT_PX,
   MIN_TREE_COL_PX,
   RAIL_WIDTH_PX,
   SIDEBAR_WIDTH_PX,
+  SPLIT_DIVIDER_WIDTH_PX,
   SPLITTER_WIDTH_PX,
+  canDisplaySplit,
   clampPanelWidthForTier,
+  clampSplitRatio,
   clampTreeColumnWidth,
   defaultEditorWidth,
+  normalizePersistedGroups,
   panelDisplayMode,
   rightPanelGridColumns,
   shouldShowContentColumn,
+  splitGridColumns,
 } from "../src/panel_layout.ts";
 import { ShortcutDeduper, shortcutAction } from "../src/shortcuts.ts";
 
@@ -137,4 +146,125 @@ test("right-panel shortcuts map toggle-right-panel, focus-files, quick-open, sav
   assert.equal(deduper.shouldRun("edit-undo", 1000), true);
   assert.equal(deduper.canRunWithoutRecording("edit-undo", 1050), false);
   assert.equal(deduper.canRunWithoutRecording("edit-undo", 1200), true);
+});
+
+test("canDisplaySplit, clampSplitRatio, and splitGridColumns enforce 604px threshold and auto-collapse", () => {
+  const minWidth = 2 * MIN_SPLIT_GROUP_WIDTH_PX + SPLIT_DIVIDER_WIDTH_PX;
+  assert.equal(minWidth, 604);
+
+  assert.equal(
+    canDisplaySplit({ tier: "editor", contentWidthPx: minWidth, group1TabCount: 1 }),
+    true,
+  );
+  // Narrowing below 604px auto-collapses split; widening back restores it.
+  assert.equal(
+    canDisplaySplit({ tier: "editor", contentWidthPx: minWidth - 1, group1TabCount: 1 }),
+    false,
+  );
+  assert.equal(
+    canDisplaySplit({ tier: "compact", contentWidthPx: 900, group1TabCount: 1 }),
+    false,
+  );
+  assert.equal(
+    canDisplaySplit({ tier: "editor", contentWidthPx: 900, group1TabCount: 0 }),
+    false,
+  );
+  assert.equal(
+    canDisplaySplit({ tier: "editor", contentWidthPx: 900, group1TabCount: 1, displayMode: "drawer" }),
+    false,
+  );
+
+  assert.equal(clampSplitRatio(0), DEFAULT_SPLIT_RATIO);
+  assert.equal(clampSplitRatio(Number.NaN), DEFAULT_SPLIT_RATIO);
+  assert.equal(clampSplitRatio(-0.5), DEFAULT_SPLIT_RATIO);
+  assert.equal(clampSplitRatio(0.05), MIN_SPLIT_RATIO);
+  assert.equal(clampSplitRatio(0.95), MAX_SPLIT_RATIO);
+  assert.equal(clampSplitRatio(0.35), 0.35);
+
+  assert.equal(splitGridColumns(0.35), "minmax(0, 0.35fr) 4px minmax(0, 0.65fr)");
+});
+
+test("normalizePersistedGroups migrates legacy openTabs/activeTab and clamps 2-group state", () => {
+  // Legacy state without groups migrates to group 0.
+  const migrated = normalizePersistedGroups({
+    openTabs: ["src/a.ts", "src/b.ts"],
+    activeTab: "file:src/b.ts",
+  });
+  assert.deepEqual(migrated, {
+    groups: [
+      { openTabs: ["src/a.ts", "src/b.ts"], activeTab: "file:src/b.ts" },
+      { openTabs: [], activeTab: "" },
+    ],
+    splitRatio: DEFAULT_SPLIT_RATIO,
+    focusedGroup: 0,
+  });
+
+  // Full 2-group roundtrip with valid splitRatio and focusedGroup.
+  const twoGroup = normalizePersistedGroups({
+    groups: [
+      { openTabs: ["a.ts"], activeTab: "file:a.ts" },
+      { openTabs: ["b.ts", "c.ts"], activeTab: "file:c.ts" },
+    ],
+    splitRatio: 0.6,
+    focusedGroup: 1,
+  });
+  assert.deepEqual(twoGroup, {
+    groups: [
+      { openTabs: ["a.ts"], activeTab: "file:a.ts" },
+      { openTabs: ["b.ts", "c.ts"], activeTab: "file:c.ts" },
+    ],
+    splitRatio: 0.6,
+    focusedGroup: 1,
+  });
+
+  // Out-of-range splitRatio and focusedGroup pointing to empty group 1 are clamped.
+  const clamped = normalizePersistedGroups({
+    groups: [{ openTabs: ["a.ts"], activeTab: "file:a.ts" }],
+    splitRatio: 0.99,
+    focusedGroup: 1,
+  });
+  assert.equal(clamped.splitRatio, MAX_SPLIT_RATIO);
+  assert.equal(clamped.focusedGroup, 0);
+
+  const lowClamped = normalizePersistedGroups({
+    groups: [
+      { openTabs: ["a.ts"], activeTab: "file:a.ts" },
+      { openTabs: ["b.ts"], activeTab: "file:b.ts" },
+    ],
+    splitRatio: 0.05,
+    focusedGroup: 9,
+  });
+  assert.equal(lowClamped.splitRatio, MIN_SPLIT_RATIO);
+  assert.equal(lowClamped.focusedGroup, 0);
+});
+
+test("split-editor and group-focus shortcuts map Cmd/Ctrl+\\, Cmd/Ctrl+1, and Cmd/Ctrl+2", () => {
+  assert.equal(
+    shortcutAction(
+      { key: "\\", code: "Backslash", metaKey: true, ctrlKey: false, altKey: false, shiftKey: false },
+      true,
+    ),
+    "view:split-editor",
+  );
+  assert.equal(
+    shortcutAction(
+      { key: "\\", code: "Backslash", metaKey: false, ctrlKey: true, altKey: false, shiftKey: false },
+      false,
+    ),
+    "view:split-editor",
+  );
+  assert.equal(
+    shortcutAction(
+      { key: "1", code: "Digit1", metaKey: true, ctrlKey: false, altKey: false, shiftKey: false },
+      true,
+    ),
+    "focus-group-0",
+  );
+  assert.equal(
+    shortcutAction(
+      { key: "2", code: "Digit2", metaKey: false, ctrlKey: true, altKey: false, shiftKey: false },
+      false,
+    ),
+    "focus-group-1",
+  );
 });

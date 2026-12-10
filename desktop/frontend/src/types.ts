@@ -1078,12 +1078,20 @@ export interface LaunchFlags {
   workDir?: string;
 }
 
+export interface WorkspaceGroupState {
+  openTabs?: string[] | undefined;
+  activeTab?: string | undefined;
+}
+
 export interface WorkspacePanelState {
   openTabs?: string[] | undefined;
   activeTab?: string | undefined;
   expanded?: string[] | undefined;
   recents?: string[] | undefined;
   lastUsed?: number | undefined;
+  groups?: WorkspaceGroupState[] | undefined;
+  splitRatio?: number | undefined;
+  focusedGroup?: number | undefined;
 }
 
 export interface PanelUIState {

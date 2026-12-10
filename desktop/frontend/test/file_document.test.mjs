@@ -21,7 +21,7 @@ import {
  * FileEditorTab.
  */
 class HeadlessEditorView {
-  constructor(doc) {
+  constructor(doc, { mount = true } = {}) {
     this.doc = doc;
     this.state = null;
     this.dispatches = 0;
@@ -49,13 +49,13 @@ class HeadlessEditorView {
     const self = this;
     doc.attachView(this);
     const content = doc.getContent();
-    if (content && content.kind === "text") {
+    if (mount && content && content.kind === "text") {
       this.mountState(doc.getLiveText() ?? content.text);
     }
   }
 
   mountState(text, selection = null) {
-    const isPrimary = this.doc.isPrimaryView(this);
+    const isPrimary = this.doc.ensureMountedPrimary(this);
     this.state = EditorState.create({
       doc: text,
       ...(selection ? { selection } : {}),
@@ -325,6 +325,84 @@ describe("FileDocument primary promotion", () => {
     assert.equal(docWithTimer.getStatusNotice(), null);
 
     docWithTimer.dispose();
+  });
+
+  it("does NOT call onPromoteToPrimary or show undo-reset notice for non-text documents", async () => {
+    const doc = new FileDocument({
+      relPath: "assets/data.bin",
+      editable: true,
+      statFile: async () => ({ size: 128, mtimeNano: 1000, hash: "bin-1" }),
+      readFile: async () => ({
+        text: "",
+        size: 128,
+        mtimeNano: 1000,
+        hash: "bin-1",
+        eol: "lf",
+        bom: false,
+        binary: true,
+        truncated: false,
+      }),
+    });
+
+    const primary = new HeadlessEditorView(doc);
+    await doc.loadFromDisk(false);
+    const secondary = new HeadlessEditorView(doc);
+
+    assert.equal(doc.getContent()?.kind, "binary");
+    assert.equal(doc.isPrimaryView(primary), true);
+    assert.equal(doc.isPrimaryView(secondary), false);
+
+    // Closing primary must promote index without calling onPromoteToPrimary or showing undo notice.
+    primary.close();
+
+    assert.equal(doc.viewCount(), 1);
+    assert.equal(doc.isPrimaryView(secondary), true);
+    assert.equal(secondary.promotions, 0);
+    assert.equal(secondary.state, null);
+    assert.equal(doc.getStatusNotice(), null);
+    assert.equal(secondary.notices.length, 0);
+
+    doc.dispose();
+  });
+
+  it("promotes mounted views[1] over unmounted background views[0] without undo-reset notice so undo/redo work", async () => {
+    const { doc } = makeMemoryDoc("hello");
+
+    // Simulate an unmounted background tab in group 0 attached first.
+    const bgView = new HeadlessEditorView(doc, { mount: false });
+    await doc.loadFromDisk(false);
+    // Keep bgView unmounted (simulating a hidden/background tab whose CodeMirror never mounted).
+    bgView.state = null;
+    assert.equal(bgView.getEditorTarget(), null);
+    assert.equal(doc.isPrimaryView(bgView), true);
+
+    // Group 1 opens and mounts the same file -> ensureMountedPrimary swaps it to views[0].
+    const activeView = new HeadlessEditorView(doc);
+    assert.equal(doc.isPrimaryView(activeView), true);
+    assert.equal(doc.isPrimaryView(bgView), false);
+    assert.equal(doc.getStatusNotice(), null);
+    assert.equal(activeView.notices.length, 0);
+
+    // Editing and undo/redo work immediately on activeView.
+    activeView.target.dispatch({ changes: { from: 5, insert: " world" } });
+    assert.equal(activeView.text, "hello world");
+    assert.equal(doc.runUndo(), true);
+    assert.equal(activeView.text, "hello");
+    assert.equal(doc.runRedo(), true);
+    assert.equal(activeView.text, "hello world");
+
+    // If the background tab is later mounted, it mounts cleanly as a secondary view.
+    bgView.mountState(doc.getLiveText() ?? "");
+    assert.equal(doc.isPrimaryView(activeView), true);
+    assert.equal(doc.isPrimaryView(bgView), false);
+    assert.equal(bgView.text, "hello world");
+
+    // Undo still works and syncs to both views.
+    assert.equal(doc.runUndo(), true);
+    assert.equal(activeView.text, "hello");
+    assert.equal(bgView.text, "hello");
+
+    doc.dispose();
   });
 });
 

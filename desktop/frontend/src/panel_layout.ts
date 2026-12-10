@@ -22,8 +22,16 @@ export const MAX_TREE_COL_RATIO = 0.55;
 export const DRAWER_BREAKPOINT_PX = 1100;
 export const PANE_KEYBOARD_STEP_PX = 16;
 
+export const MIN_SPLIT_GROUP_WIDTH_PX = 300;
+export const SPLIT_DIVIDER_WIDTH_PX = 4;
+export const MIN_SPLIT_RATIO = 0.2;
+export const MAX_SPLIT_RATIO = 0.8;
+export const DEFAULT_SPLIT_RATIO = 0.5;
+
 export type PanelDisplayMode = "rail" | "open" | "max" | "drawer";
 export type PanelWidthTier = "compact" | "editor";
+export type PanelTier = PanelWidthTier;
+export type EditorGroupIndex = 0 | 1;
 
 /** Returns true when the viewport is narrower than the docked side-by-side breakpoint. */
 export function isDrawerWidth(windowWidth: number): boolean {
@@ -148,4 +156,100 @@ export function shouldShowContentColumn(
     return true;
   }
   return effectivePanelWidthPx >= FILES_HOME_SPLIT_MIN_PX;
+}
+
+/** Clamps a persisted or dragged split ratio into [0.2, 0.8], defaulting 0/invalid to 0.5. */
+export function clampSplitRatio(ratio: number): number {
+  if (!Number.isFinite(ratio) || ratio <= 0) {
+    return DEFAULT_SPLIT_RATIO;
+  }
+  return Math.max(MIN_SPLIT_RATIO, Math.min(MAX_SPLIT_RATIO, ratio));
+}
+
+export interface CanDisplaySplitInput {
+  tier: PanelTier;
+  contentWidthPx: number;
+  group1TabCount: number;
+  displayMode?: PanelDisplayMode | undefined;
+}
+
+/**
+ * Returns true when two editor groups can be rendered side-by-side without
+ * crowding either pane below MIN_SPLIT_GROUP_WIDTH_PX (604 px minimum total).
+ * Always false in drawer or compact mode so narrow layouts auto-collapse
+ * cleanly without disposing group 1's tabs.
+ */
+export function canDisplaySplit(input: CanDisplaySplitInput): boolean {
+  if (input.displayMode === "drawer") {
+    return false;
+  }
+  if (input.tier !== "editor") {
+    return false;
+  }
+  if (!Number.isFinite(input.group1TabCount) || input.group1TabCount <= 0) {
+    return false;
+  }
+  const minRequired = 2 * MIN_SPLIT_GROUP_WIDTH_PX + SPLIT_DIVIDER_WIDTH_PX;
+  return Number.isFinite(input.contentWidthPx) && input.contentWidthPx >= minRequired;
+}
+
+/** Returns the CSS grid-template-columns track list for a 2-group horizontal split. */
+export function splitGridColumns(splitRatio: number): string {
+  const left = Number(clampSplitRatio(splitRatio).toFixed(4));
+  const right = Number((1 - left).toFixed(4));
+  return `minmax(0, ${left}fr) ${SPLIT_DIVIDER_WIDTH_PX}px minmax(0, ${right}fr)`;
+}
+
+export interface PersistedGroupLike {
+  openTabs?: readonly string[] | undefined;
+  activeTab?: string | undefined;
+}
+
+export interface PersistedWorkspaceGroupsLike {
+  openTabs?: readonly string[] | undefined;
+  activeTab?: string | undefined;
+  groups?: readonly PersistedGroupLike[] | undefined;
+  splitRatio?: number | undefined;
+  focusedGroup?: number | undefined;
+}
+
+export interface NormalizedWorkspaceGroups {
+  groups: [
+    { openTabs: string[]; activeTab: string },
+    { openTabs: string[]; activeTab: string },
+  ];
+  splitRatio: number;
+  focusedGroup: EditorGroupIndex;
+}
+
+/**
+ * Normalizes persisted workspace panel state into a canonical 2-group tuple.
+ * Legacy state lacking `groups` migrates cleanly into group 0 with an empty
+ * group 1, default split ratio 0.5, and focusedGroup 0.
+ */
+export function normalizePersistedGroups(
+  wsState: PersistedWorkspaceGroupsLike | undefined,
+): NormalizedWorkspaceGroups {
+  const hasGroups = Array.isArray(wsState?.groups) && wsState.groups.length > 0;
+  const g0Raw = hasGroups ? wsState.groups?.[0] : undefined;
+  const g1Raw = hasGroups ? wsState.groups?.[1] : undefined;
+
+  const g0Tabs = hasGroups ? [...(g0Raw?.openTabs ?? [])] : [...(wsState?.openTabs ?? [])];
+  const g0Active = hasGroups ? (g0Raw?.activeTab ?? "") : (wsState?.activeTab ?? "");
+
+  const g1Tabs = hasGroups ? [...(g1Raw?.openTabs ?? [])] : [];
+  const g1Active = hasGroups ? (g1Raw?.activeTab ?? "") : "";
+
+  const splitRatio = clampSplitRatio(wsState?.splitRatio ?? 0);
+  const group1HasState = g1Tabs.length > 0 || g1Active.length > 0;
+  const focusedGroup: EditorGroupIndex = wsState?.focusedGroup === 1 && group1HasState ? 1 : 0;
+
+  return {
+    groups: [
+      { openTabs: g0Tabs, activeTab: g0Active },
+      { openTabs: g1Tabs, activeTab: g1Active },
+    ],
+    splitRatio,
+    focusedGroup,
+  };
 }

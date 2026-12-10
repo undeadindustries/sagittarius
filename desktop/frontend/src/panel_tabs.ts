@@ -63,14 +63,44 @@ export function createFilesHomeTab(): PanelTabDescriptor {
   };
 }
 
+/** Returns true when a tab kind is singleton across editor groups (only one instance at a time). */
+export function isSingletonTabKind(kind: PanelTabKind): boolean {
+  return kind !== "file";
+}
+
+export interface PanelTabStoreOptions {
+  /** Whether to seed and preserve the pinned Files home tab (true for group 0, false for group 1). */
+  includeFilesHome?: boolean | undefined;
+}
+
 /**
  * Pure state container for right-panel tabs and back/forward navigation history.
  */
 export class PanelTabStore {
-  private tabs: PanelTabDescriptor[] = [createFilesHomeTab()];
-  private activeId: string = FILES_TAB_ID;
+  private readonly includeFilesHome: boolean;
+  private tabs: PanelTabDescriptor[];
+  private activeId: string;
   private backStack: string[] = [];
   private forwardStack: string[] = [];
+
+  constructor(options?: PanelTabStoreOptions) {
+    this.includeFilesHome = options?.includeFilesHome ?? true;
+    if (this.includeFilesHome) {
+      this.tabs = [createFilesHomeTab()];
+      this.activeId = FILES_TAB_ID;
+    } else {
+      this.tabs = [];
+      this.activeId = "";
+    }
+  }
+
+  public isEmpty(): boolean {
+    return this.tabs.length === 0;
+  }
+
+  public tabCount(): number {
+    return this.tabs.length;
+  }
 
   public getTabs(): readonly PanelTabDescriptor[] {
     return this.tabs;
@@ -84,13 +114,18 @@ export class PanelTabStore {
     return this.tabs.find((t) => t.id === this.activeId) ?? this.tabs[0] ?? createFilesHomeTab();
   }
 
+  public getActiveTabOrNull(): PanelTabDescriptor | null {
+    return this.tabs.find((t) => t.id === this.activeId) ?? this.tabs[0] ?? null;
+  }
+
   public findTab(id: string): PanelTabDescriptor | undefined {
     return this.tabs.find((t) => t.id === id);
   }
 
   /** Returns true when any content tab other than the Files home tab is active. */
   public isEditorTierActive(): boolean {
-    return this.getActiveTab().kind !== "files";
+    const active = this.getActiveTabOrNull();
+    return active !== null && active.kind !== "files";
   }
 
   /**
@@ -191,11 +226,16 @@ export class PanelTabStore {
     this.forwardStack = this.forwardStack.filter((h) => h !== id);
 
     if (this.tabs.length === 0) {
-      this.tabs.push(createFilesHomeTab());
+      if (this.includeFilesHome) {
+        this.tabs.push(createFilesHomeTab());
+      } else {
+        this.activeId = "";
+        return true;
+      }
     }
     if (this.activeId === id) {
       const neighbor = this.tabs[Math.min(idx, this.tabs.length - 1)] ?? this.tabs[0];
-      this.activeId = neighbor ? neighbor.id : FILES_TAB_ID;
+      this.activeId = neighbor ? neighbor.id : this.includeFilesHome ? FILES_TAB_ID : "";
     }
     return true;
   }
@@ -224,7 +264,7 @@ export class PanelTabStore {
     if (preferredActiveId && this.tabs.some((t) => t.id === preferredActiveId)) {
       this.activeId = preferredActiveId;
     } else if (!this.tabs.some((t) => t.id === this.activeId)) {
-      this.activeId = this.tabs[this.tabs.length - 1]?.id ?? FILES_TAB_ID;
+      this.activeId = this.tabs[this.tabs.length - 1]?.id ?? (this.includeFilesHome ? FILES_TAB_ID : "");
     }
     return removedIds;
   }
@@ -253,17 +293,24 @@ export class PanelTabStore {
       preview: false,
       closable: true,
     }));
-    // Keep Files home first, then restored file tabs, then any plan/stub tabs.
-    const home = keptNonFile.find((t) => t.id === FILES_TAB_ID) ?? createFilesHomeTab();
-    const others = keptNonFile.filter((t) => t.id !== FILES_TAB_ID);
-    this.tabs = [home, ...restoredFiles, ...others];
+    if (this.includeFilesHome) {
+      // Keep Files home first, then restored file tabs, then any plan/stub tabs.
+      const home = keptNonFile.find((t) => t.id === FILES_TAB_ID) ?? createFilesHomeTab();
+      const others = keptNonFile.filter((t) => t.id !== FILES_TAB_ID);
+      this.tabs = [home, ...restoredFiles, ...others];
+    } else {
+      const others = keptNonFile.filter((t) => t.id !== FILES_TAB_ID);
+      this.tabs = [...restoredFiles, ...others];
+    }
     this.backStack = [];
     this.forwardStack = [];
 
     if (preferredActiveTab && this.tabs.some((t) => t.id === preferredActiveTab)) {
       this.activeId = preferredActiveTab;
-    } else {
+    } else if (this.includeFilesHome) {
       this.activeId = FILES_TAB_ID;
+    } else {
+      this.activeId = this.tabs[0]?.id ?? "";
     }
     return removedIds;
   }
