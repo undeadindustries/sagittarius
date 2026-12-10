@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 	"fmt"
+	"os"
 	"strings"
 
 	"github.com/undeadindustries/sagittarius/internal/config"
@@ -75,6 +76,52 @@ func (d *onboardingDeps) PrepareVertex(ctx context.Context, serviceAccountJSON, 
 			}
 		}
 		return provider.SetActiveProvider(s, id)
+	}); err != nil {
+		return "", err
+	}
+	return id, nil
+}
+
+// PrepareGeminiEnterprise configures Gemini Enterprise (:streamAssist) with
+// project, location (defaulting to global), and Discovery Engine app/engine ID
+// globally. It leaves providers.active untouched until CompleteSetup activates
+// the selected model via selectLiveModel.
+func (d *onboardingDeps) PrepareGeminiEnterprise(_ context.Context, project, location, engine string) (string, error) {
+	id := string(config.BuiltInGeminiEnterprise)
+	project = strings.TrimSpace(project)
+	location = strings.TrimSpace(location)
+	engine = strings.TrimSpace(engine)
+	if location == "" {
+		location = config.EnterpriseDefaultLocation
+	}
+	if project == "" && firstTrimmed(
+		os.Getenv("SAGITTARIUS_GEMINI_ENTERPRISE_PROJECT"),
+		os.Getenv("GOOGLE_CLOUD_PROJECT"),
+		os.Getenv("CLOUDSDK_CORE_PROJECT"),
+	) == "" {
+		return "", fmt.Errorf("project ID is required")
+	}
+	if engine == "" && firstTrimmed(
+		os.Getenv("SAGITTARIUS_GEMINI_ENTERPRISE_ENGINE"),
+		os.Getenv("SAGITTARIUS_GEMINI_ENTERPRISE_APP_ID"),
+	) == "" {
+		return "", fmt.Errorf("gemini enterprise app / engine ID is required")
+	}
+	if err := d.persistGlobal(func(s *config.Settings) error {
+		if project != "" {
+			if err := provider.ApplyProviderSetting(s, id, "project", project); err != nil {
+				return err
+			}
+		}
+		if err := provider.ApplyProviderSetting(s, id, "location", location); err != nil {
+			return err
+		}
+		if engine != "" {
+			if err := provider.ApplyProviderSetting(s, id, "engine", engine); err != nil {
+				return err
+			}
+		}
+		return nil
 	}); err != nil {
 		return "", err
 	}

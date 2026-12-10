@@ -909,3 +909,73 @@ func findProviderItem(t *testing.T, cli *client.Client, sessionID, providerID st
 	t.Fatalf("provider %q not in ProvidersList", providerID)
 	return protocol.ProviderItem{}
 }
+
+func TestOnboardingPrepareGeminiEnterpriseRPC(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	home := t.TempDir()
+	t.Setenv("SAGITTARIUS_HOME", home)
+	t.Setenv("HOME", home)
+	t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", "")
+	t.Setenv("CLOUDSDK_CONFIG", "")
+
+	srv, err := daemon.NewServer(daemon.ServerOptions{
+		SkipLoginShellEnv: true,
+		CoalesceWindow:    5 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	t.Cleanup(func() { _ = srv.Close() })
+
+	c1, c2 := net.Pipe()
+	go srv.ServeStream(ctx, c1)
+	cli := client.New(c2)
+	go func() { _ = cli.Serve(ctx) }()
+	t.Cleanup(func() { _ = cli.Close() })
+
+	if _, err := cli.Initialize(ctx, protocol.PeerInfo{Name: "enterprise-test", Version: "1"}); err != nil {
+		t.Fatalf("Initialize: %v", err)
+	}
+
+	sess, err := cli.SessionNew(ctx, protocol.SessionNewParams{Root: t.TempDir()})
+	if err != nil {
+		t.Fatalf("SessionNew: %v", err)
+	}
+
+	prep, err := cli.OnboardingPrepare(ctx, protocol.OnboardingPrepareParams{
+		SessionID: sess.SessionID,
+		Kind:      "enterprise",
+		Project:   "corp-proj-1",
+		Location:  "",
+		Engine:    "corp-engine-1",
+	})
+	if err != nil {
+		t.Fatalf("OnboardingPrepare(enterprise): %v", err)
+	}
+	if prep.ProviderID != "gemini-enterprise" {
+		t.Fatalf("ProviderID = %q, want gemini-enterprise", prep.ProviderID)
+	}
+
+	disc, err := cli.ProvidersDiscover(ctx, sess.SessionID, prep.ProviderID)
+	if err != nil {
+		t.Fatalf("ProvidersDiscover(gemini-enterprise): %v", err)
+	}
+	if !reflect.DeepEqual(disc.Models, []string{"default", "gemini-2.5-flash", "gemini-2.5-pro"}) {
+		t.Fatalf("ProvidersDiscover(gemini-enterprise) = %v", disc.Models)
+	}
+
+	item := findProviderItem(t, cli, sess.SessionID, "gemini-enterprise")
+	if item.IsActive {
+		t.Fatal("OnboardingPrepare(enterprise) marked gemini-enterprise active before OnboardingComplete")
+	}
+	if item.GlobalSettings["project"] != "corp-proj-1" ||
+		item.GlobalSettings["location"] != "global" ||
+		item.GlobalSettings["engine"] != "corp-engine-1" {
+		t.Fatalf("GlobalSettings = %v", item.GlobalSettings)
+	}
+	if item.CredentialStatus != "missing" {
+		t.Fatalf("CredentialStatus = %q, want missing", item.CredentialStatus)
+	}
+}

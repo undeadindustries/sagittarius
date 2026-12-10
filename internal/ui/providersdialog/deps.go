@@ -13,13 +13,14 @@ import (
 
 // ProviderEntry is a row in the provider lists (switch / edit-pick / list).
 type ProviderEntry struct {
-	ID          string // canonical settings.json id (e.g. gemini-apikey)
-	DisplayID   string // short id shown to the user (e.g. gemini)
-	DisplayName string
-	WireFormat  config.WireFormat
-	IsCustom    bool
-	IsActive    bool
-	Model       string
+	ID               string // canonical settings.json id (e.g. gemini-apikey)
+	DisplayID        string // short id shown to the user (e.g. gemini)
+	DisplayName      string
+	WireFormat       config.WireFormat
+	IsCustom         bool
+	IsActive         bool
+	Model            string
+	CredentialStatus string // offline auth status ("file", "adc", "missing") when applicable
 }
 
 // Deps performs the settings and credential side effects the dialog needs.
@@ -107,4 +108,7 @@ type Deps interface {
 	// TestConnection checks that a provider's credentials and settings work
 	// (network call) and returns a one-line summary.
 	TestConnection(ctx context.Context, id string) (string, error)
+	// SetupGuide returns copy-pasteable setup instructions for a provider
+	// (such as Vertex AI or Gemini Enterprise).
+	SetupGuide(id string) string
 }

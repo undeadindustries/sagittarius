@@ -2,6 +2,7 @@ package agent
 
 import (
 	"context"
+	"encoding/json"
 	"testing"
 
 	"github.com/undeadindustries/sagittarius/internal/config"
@@ -46,6 +47,20 @@ func TestNeedsProviderSetup(t *testing.T) {
 	t.Cleanup(credentials.ResetForTesting)
 	if NeedsProviderSetup(ctx, withKey) {
 		t.Fatal("configured provider with key should not need setup")
+	}
+
+	t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", "")
+	t.Setenv("CLOUDSDK_CONFIG", t.TempDir())
+	enterpriseMissingADC := &config.Settings{
+		Providers: &config.ProvidersSettings{
+			Active: string(config.BuiltInGeminiEnterprise),
+			Extra: map[string]json.RawMessage{
+				string(config.BuiltInGeminiEnterprise): json.RawMessage(`{"project":"corp-proj","engine":"corp-app"}`),
+			},
+		},
+	}
+	if !NeedsProviderSetup(ctx, enterpriseMissingADC) {
+		t.Fatal("gemini-enterprise without local human ADC should need setup instead of aborting startup")
 	}
 }
 

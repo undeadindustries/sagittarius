@@ -10,12 +10,15 @@ import (
 )
 
 type fakeDeps struct {
-	preparedID    string
-	presetID      string
-	vertexKey     string
-	vertexProject string
-	models        []string
-	complete      struct {
+	preparedID         string
+	presetID           string
+	vertexKey          string
+	vertexProject      string
+	enterpriseProject  string
+	enterpriseLocation string
+	enterpriseEngine   string
+	models             []string
+	complete           struct {
 		providerID string
 		model      string
 	}
@@ -29,6 +32,14 @@ func (f *fakeDeps) PrepareGemini(_ context.Context, _ string) (string, error) {
 func (f *fakeDeps) PrepareVertex(_ context.Context, key, project string) (string, error) {
 	f.vertexKey, f.vertexProject = key, project
 	f.preparedID = string(config.BuiltInGeminiVertex)
+	return f.preparedID, nil
+}
+
+func (f *fakeDeps) PrepareGeminiEnterprise(_ context.Context, project, location, engine string) (string, error) {
+	f.enterpriseProject = project
+	f.enterpriseLocation = location
+	f.enterpriseEngine = engine
+	f.preparedID = string(config.BuiltInGeminiEnterprise)
 	return f.preparedID, nil
 }
 
@@ -90,18 +101,22 @@ func TestSubmitAPIKeyDiscoversModels(t *testing.T) {
 }
 
 // TestChooseListIncludesPresets verifies the connect-method list offers Gemini,
-// Vertex AI, every preset, and the custom flow.
+// Vertex AI (pay-as-you-go), Gemini Enterprise (Standard / Plus license),
+// every preset, and the custom flow.
 func TestChooseListIncludesPresets(t *testing.T) {
 	t.Parallel()
 	m := New(context.Background(), &fakeDeps{})
-	if len(m.choices) != len(config.ProviderPresets)+3 {
-		t.Fatalf("choices = %d, want %d (gemini + vertex + presets + custom)", len(m.choices), len(config.ProviderPresets)+3)
+	if len(m.choices) != len(config.ProviderPresets)+4 {
+		t.Fatalf("choices = %d, want %d (gemini + vertex + enterprise + presets + custom)", len(m.choices), len(config.ProviderPresets)+4)
 	}
 	if m.choices[0].kind != choiceKindGemini {
 		t.Fatal("first choice should be Gemini")
 	}
-	if m.choices[1].kind != choiceKindVertex {
-		t.Fatal("second choice should be Vertex AI")
+	if m.choices[1].kind != choiceKindVertex || m.choices[1].label != "Google Cloud Vertex AI (pay-as-you-go)" {
+		t.Fatalf("second choice = %+v, want Vertex AI pay-as-you-go", m.choices[1])
+	}
+	if m.choices[2].kind != choiceKindEnterprise || m.choices[2].label != "Google Gemini Enterprise (Standard / Plus license)" {
+		t.Fatalf("third choice = %+v, want Gemini Enterprise Standard / Plus license", m.choices[2])
 	}
 	if last := m.choices[len(m.choices)-1]; last.kind != choiceKindCustom {
 		t.Fatal("last choice should be Custom")
@@ -179,6 +194,91 @@ func TestVertexOnboardingKeyThenProject(t *testing.T) {
 			}
 			if next.vertexKey != "" {
 				t.Fatal("pasted key kept in dialog state after setup")
+			}
+		})
+	}
+}
+
+func TestGeminiEnterpriseOnboardingFlow(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name         string
+		project      string
+		location     string
+		wantLocation string
+		engine       string
+	}{
+		{
+			name:         "default location global",
+			project:      "corp-proj",
+			location:     "",
+			wantLocation: "global",
+			engine:       "corp-app-1",
+		},
+		{
+			name:         "explicit location us",
+			project:      "123456789012",
+			location:     "us",
+			wantLocation: "us",
+			engine:       "agentspace-us",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			deps := &fakeDeps{models: []string{"default", "gemini-2.5-flash", "gemini-2.5-pro"}}
+			m := New(context.Background(), deps)
+			m.cursor = 2
+			m, _ = m.activate()
+			if m.screen != screenEnterpriseProject {
+				t.Fatalf("screen = %v, want screenEnterpriseProject", m.screen)
+			}
+
+			// Blank project is rejected.
+			m.input.SetValue("   ")
+			m, _ = m.activate()
+			if m.errMsg == "" || m.screen != screenEnterpriseProject {
+				t.Fatalf("blank project accepted: screen=%v err=%q", m.screen, m.errMsg)
+			}
+
+			m.input.SetValue(tc.project)
+			m, _ = m.activate()
+			if m.screen != screenEnterpriseLocation {
+				t.Fatalf("screen = %v, want screenEnterpriseLocation", m.screen)
+			}
+			if m.input.Value() != "global" {
+				t.Fatalf("location prefill = %q, want global", m.input.Value())
+			}
+
+			m.input.SetValue(tc.location)
+			m, _ = m.activate()
+			if m.screen != screenEnterpriseEngine {
+				t.Fatalf("screen = %v, want screenEnterpriseEngine", m.screen)
+			}
+
+			// Esc returns to Location and preserves value, then forward again.
+			m = m.back()
+			if m.screen != screenEnterpriseLocation || m.input.Value() != tc.wantLocation {
+				t.Fatalf("back from engine: screen=%v val=%q", m.screen, m.input.Value())
+			}
+			m, _ = m.activate()
+
+			// Blank engine is rejected.
+			m.input.SetValue("")
+			m, _ = m.activate()
+			if m.errMsg == "" || m.screen != screenEnterpriseEngine {
+				t.Fatalf("blank engine accepted: screen=%v err=%q", m.screen, m.errMsg)
+			}
+
+			m.input.SetValue(tc.engine)
+			next, cmd := m.activate()
+			if cmd == nil || next.screen != screenModels {
+				t.Fatalf("screen=%v cmd nil=%v, want discovery", next.screen, cmd == nil)
+			}
+			if deps.enterpriseProject != tc.project || deps.enterpriseLocation != tc.wantLocation || deps.enterpriseEngine != tc.engine {
+				t.Fatalf("PrepareGeminiEnterprise(%q, %q, %q), want (%q, %q, %q)",
+					deps.enterpriseProject, deps.enterpriseLocation, deps.enterpriseEngine,
+					tc.project, tc.wantLocation, tc.engine)
 			}
 		})
 	}

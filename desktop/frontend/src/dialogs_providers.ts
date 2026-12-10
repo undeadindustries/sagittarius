@@ -14,23 +14,211 @@ import {
 } from "./model_curator_model.ts";
 import { rpc } from "./rpc.ts";
 import type { ProviderItem, ProvidersListResult, SystemPromptPresetItem } from "./types.ts";
-import { openVertexHowToModal } from "./vertex_howto.ts";
+import { openEnterpriseHowToModal, openVertexHowToModal } from "./vertex_howto.ts";
 import type { WorkspaceController } from "./workspace.ts";
 
-const GLOBAL_ONLY_PROVIDER_KEYS = new Set([
+export const GLOBAL_ONLY_PROVIDER_KEYS: ReadonlySet<string> = new Set([
   "baseUrl",
   "wireFormat",
   "workspaceId",
   "project",
   "location",
+  "engine",
+  "assistant",
+  "collection",
   "credentialsFile",
 ]);
 
 const GEMINI_BUILTIN_DEFAULT_MODEL = "gemini-2.5-pro";
 const VERTEX_BUILTIN_DEFAULT_MODEL = "gemini-3.5-flash";
+const ENTERPRISE_BUILTIN_DEFAULT_MODEL = "default";
 const OPENROUTER_GOOGLE_ROUTE_NOTE =
   "Note: google/* routes here are OpenRouter endpoints, not native Gemini.";
 const MAX_VENDOR_QUICK_CHIPS = 10;
+
+export interface ProviderSettingMeta {
+  label?: string;
+  placeholder?: string;
+  defaultOptionLabel?: string;
+  hint?: string;
+}
+
+const ENTERPRISE_SETTING_META: Readonly<Record<string, ProviderSettingMeta>> = {
+  project: {
+    label: "GCP Project ID",
+    placeholder: "my-gcp-project",
+    hint: "Google Cloud project ID for Discovery Engine and quota.",
+  },
+  location: {
+    label: "Location",
+    placeholder: "global, us, or eu",
+    hint: "Discovery Engine multi-region: global (default), us, or eu.",
+  },
+  engine: {
+    label: "App / Engine ID",
+    placeholder: "Gemini Enterprise App / Engine ID",
+    hint: "Required. Find in Cloud Console -> Gemini Enterprise (Agentspace) -> Apps.",
+  },
+  assistant: {
+    label: "Assistant ID",
+    placeholder: "default_assistant",
+    hint: "Defaults to default_assistant when unset.",
+  },
+  collection: {
+    label: "Collection ID",
+    placeholder: "default_collection",
+    hint: "Defaults to default_collection when unset.",
+  },
+  credentialsFile: {
+    label: "User Credentials File",
+    placeholder: "Optional authorized_user / external_account JSON path",
+    hint: "Leave blank to use gcloud auth application-default login. Service accounts are rejected.",
+  },
+  enableTools: {
+    label: "Enable Local Tools",
+    defaultOptionLabel: "(default: false)",
+    hint: "Default false = grounded enterprise chat; true = prompt-driven local tools shim.",
+  },
+  timeout: {
+    label: "Turn Timeout",
+    placeholder: "Seconds, e.g. 300 (0 = disabled)",
+    hint: "Whole seconds for a full turn request (0 disables the limit).",
+  },
+  firstTokenTimeout: {
+    label: "First Token Timeout",
+    placeholder: "Seconds, e.g. 300 (default: 300, 0 = disabled)",
+    hint: "Whole seconds to wait for the first streamed token (default 300, 0 disables the limit).",
+  },
+};
+
+/**
+ * Returns human-friendly label, placeholder, and helper text metadata for a
+ * provider setting row so enterprise fields are self-explanatory.
+ */
+export function describeProviderSetting(providerId: string, key: string): ProviderSettingMeta {
+  if (providerId === "gemini-enterprise") {
+    return ENTERPRISE_SETTING_META[key] ?? {};
+  }
+  return {};
+}
+
+export type EnterpriseAuthStatusLabel =
+  | "ADC detected"
+  | "Credentials file"
+  | "Run gcloud auth application-default login";
+
+export interface EnterpriseAuthStatusView {
+  label: EnterpriseAuthStatusLabel;
+  badgeClass: string;
+  detail: string;
+}
+
+type EnterpriseCredentialStatus = "adc" | "file" | "missing";
+
+const ENTERPRISE_AUTH_FAILURE_RE =
+  /application-default login|credentials|unauthenticated|oauth|invalid_grant|service account|401/i;
+
+function assertNever(value: never): never {
+  throw new Error(`Unhandled enterprise credential status: ${String(value)}`);
+}
+
+function normalizeEnterpriseCredentialStatus(
+  backendHint: string,
+  credFile: string,
+): EnterpriseCredentialStatus {
+  switch (backendHint.trim().toLowerCase()) {
+    case "adc":
+      return "adc";
+    case "file":
+      return "file";
+    case "missing":
+      return "missing";
+    default:
+      return credFile !== "" ? "file" : "missing";
+  }
+}
+
+function buildOfflineEnterpriseAuthView(status: EnterpriseCredentialStatus): EnterpriseAuthStatusView {
+  switch (status) {
+    case "adc":
+      return {
+        label: "ADC detected",
+        badgeClass: "badge text-bg-success",
+        detail:
+          "Application Default Credentials detected locally (gcloud auth application-default login). Click Test Gemini Enterprise Connection to verify your seat license and Engine ID.",
+      };
+    case "file":
+      return {
+        label: "Credentials file",
+        badgeClass: "badge text-bg-success",
+        detail:
+          "Using configured human OAuth or Workforce Identity user credentials file. Click Test Gemini Enterprise Connection to verify.",
+      };
+    case "missing":
+      return {
+        label: "Run gcloud auth application-default login",
+        badgeClass: "badge text-bg-warning",
+        detail:
+          "No local Application Default Credentials found. Sign in with gcloud auth application-default login as your licensed user.",
+      };
+    default:
+      return assertNever(status);
+  }
+}
+
+/**
+ * Resolves the Human OAuth / ADC credential status pill and explanation for
+ * the Gemini Enterprise provider card from saved settings, daemon hints, or
+ * the latest live connection test result.
+ */
+export function resolveEnterpriseAuthStatus(
+  p: ProviderItem,
+  testResult?: { ok: boolean; message: string },
+): EnterpriseAuthStatusView {
+  const credFile = (
+    p.globalSettings?.["credentialsFile"] ??
+    p.effectiveSettings?.["credentialsFile"] ??
+    ""
+  ).trim();
+  const backendHint =
+    p.credentialStatus ??
+    p.effectiveSettings?.["credentialStatus"] ??
+    p.effectiveSettings?.["authStatus"] ??
+    "";
+
+  const offlineStatus = normalizeEnterpriseCredentialStatus(backendHint, credFile);
+  const offlineView = buildOfflineEnterpriseAuthView(offlineStatus);
+
+  if (testResult) {
+    if (testResult.ok) {
+      const lower = testResult.message.toLowerCase();
+      if (lower.includes("credentials file") || offlineStatus === "file" || credFile !== "") {
+        return {
+          label: "Credentials file",
+          badgeClass: "badge text-bg-success",
+          detail: testResult.message,
+        };
+      }
+      return {
+        label: "ADC detected",
+        badgeClass: "badge text-bg-success",
+        detail: testResult.message,
+      };
+    }
+
+    if (offlineStatus === "missing" || ENTERPRISE_AUTH_FAILURE_RE.test(testResult.message)) {
+      return {
+        label: "Run gcloud auth application-default login",
+        badgeClass: "badge text-bg-warning",
+        detail: testResult.message,
+      };
+    }
+
+    return offlineView;
+  }
+
+  return offlineView;
+}
 
 /**
  * Pure helper computing the initial checked set for model curation:
@@ -94,17 +282,25 @@ function shouldAutoDiscoverProvider(p: ProviderItem, forceDiscover: boolean): bo
   return true;
 }
 
-function settingPlaceholderHint(
-  scope: CuratorScope,
-  globalVals: Record<string, string>,
-  effVals: Record<string, string>,
-  key: string,
-): string {
-  const globalVal = globalVals[key];
-  if (scope === "project" && globalVal !== undefined && globalVal !== "") {
+interface SettingPlaceholderContext {
+  scope: CuratorScope;
+  globalVals: Record<string, string>;
+  effVals: Record<string, string>;
+  meta: ProviderSettingMeta;
+}
+
+function settingPlaceholderHint(key: string, ctx: SettingPlaceholderContext): string {
+  const globalVal = ctx.globalVals[key];
+  if (ctx.scope === "project" && globalVal !== undefined && globalVal !== "") {
     return `(global: ${globalVal})`;
   }
-  const effVal = effVals[key];
+  if (ctx.meta.defaultOptionLabel) {
+    return ctx.meta.defaultOptionLabel;
+  }
+  if (ctx.meta.placeholder) {
+    return ctx.meta.placeholder;
+  }
+  const effVal = ctx.effVals[key];
   if (effVal !== undefined && effVal !== "") {
     return `(default: ${effVal})`;
   }
@@ -215,7 +411,7 @@ export async function renderOnboardingBody(
 ): Promise<void> {
   clearNode(body);
   const provList = await rpc.providersList(sessionId);
-  let selectedKind: "gemini" | "vertex" | "preset" | "custom" = "gemini";
+  let selectedKind: "gemini" | "vertex" | "enterprise" | "preset" | "custom" = "gemini";
   let selectedPresetId = provList.presets[0]?.id ?? "openrouter";
 
   const statusBox = el("div", { className: "mb-2" });
@@ -236,6 +432,10 @@ export async function renderOnboardingBody(
         const builtin = provList.providers.find((x) => x.id === "gemini-vertex");
         return (builtin?.currentModel ?? builtin?.model ?? VERTEX_BUILTIN_DEFAULT_MODEL).trim();
       }
+      case "enterprise": {
+        const builtin = provList.providers.find((x) => x.id === "gemini-enterprise");
+        return (builtin?.currentModel ?? builtin?.model ?? ENTERPRISE_BUILTIN_DEFAULT_MODEL).trim();
+      }
       case "preset": {
         const preset = provList.presets.find((p) => p.id === selectedPresetId);
         return (preset?.defaultModel ?? "").trim();
@@ -255,8 +455,12 @@ export async function renderOnboardingBody(
     [
       el("option", { text: "Google Gemini (API Key)", attrs: { value: "gemini" } }),
       el("option", {
-        text: "Google Cloud Vertex AI / Gemini Enterprise",
+        text: "Google Cloud Vertex AI (pay-as-you-go)",
         attrs: { value: "vertex" },
+      }),
+      el("option", {
+        text: "Google Gemini Enterprise (Standard / Plus license)",
+        attrs: { value: "enterprise" },
       }),
       ...provList.presets.map((p) =>
         el("option", {
@@ -299,6 +503,51 @@ export async function renderOnboardingBody(
     },
   });
 
+  const existingEnterprise = provList.providers.find((x) => x.id === "gemini-enterprise");
+  const enterpriseProjectInput = el("input", {
+    id: "onb-ent-project",
+    className: "form-control form-control-sm bg-dark text-light border-secondary font-monospace",
+    attrs: {
+      type: "text",
+      value:
+        existingEnterprise?.globalSettings?.["project"] ??
+        existingEnterprise?.effectiveSettings?.["project"] ??
+        "",
+      placeholder: "my-gcp-project",
+    },
+  });
+  const enterpriseLocationListId = "onb-ent-location-list";
+  const enterpriseLocationDatalist = el(
+    "datalist",
+    { id: enterpriseLocationListId },
+    ["global", "us", "eu"].map((loc) => el("option", { attrs: { value: loc } })),
+  );
+  const enterpriseLocationInput = el("input", {
+    id: "onb-ent-location",
+    className: "form-control form-control-sm bg-dark text-light border-secondary font-monospace",
+    attrs: {
+      type: "text",
+      value:
+        existingEnterprise?.globalSettings?.["location"] ??
+        existingEnterprise?.effectiveSettings?.["location"] ??
+        "global",
+      placeholder: "global, us, or eu",
+      list: enterpriseLocationListId,
+    },
+  });
+  const enterpriseEngineInput = el("input", {
+    id: "onb-ent-engine",
+    className: "form-control form-control-sm bg-dark text-light border-secondary font-monospace",
+    attrs: {
+      type: "text",
+      value:
+        existingEnterprise?.globalSettings?.["engine"] ??
+        existingEnterprise?.effectiveSettings?.["engine"] ??
+        "",
+      placeholder: "Gemini Enterprise App / Engine ID (required)",
+    },
+  });
+
   const refreshFields = (): void => {
     setErr("");
     clearNode(dynamicFields);
@@ -322,6 +571,38 @@ export async function renderOnboardingBody(
         projectInput,
         el("label", { className: "form-label small mt-2", text: "Service Account Key JSON (optional with ADC)", attrs: { for: "onb-sa-json" } }),
         saArea,
+      );
+    } else if (val === "enterprise") {
+      selectedKind = "enterprise";
+      dynamicFields.append(
+        el("div", {
+          className: "text-info small mb-2",
+          text: "Authenticates with your human Google account via gcloud auth application-default login (no API key or service account).",
+        }),
+        el("div", { className: "d-flex align-items-center justify-content-between mb-1" }, [
+          el("label", {
+            className: "form-label small mb-0",
+            text: "GCP Project ID",
+            attrs: { for: "onb-ent-project" },
+          }),
+          btn("How To", "btn btn-sm btn-outline-info py-0 px-2", () => {
+            openEnterpriseHowToModal(enterpriseProjectInput.value, enterpriseEngineInput.value);
+          }),
+        ]),
+        enterpriseProjectInput,
+        el("label", {
+          className: "form-label small mt-2",
+          text: "Location (global, us, or eu)",
+          attrs: { for: "onb-ent-location" },
+        }),
+        enterpriseLocationInput,
+        enterpriseLocationDatalist,
+        el("label", {
+          className: "form-label small mt-2",
+          text: "App / Engine ID (required)",
+          attrs: { for: "onb-ent-engine" },
+        }),
+        enterpriseEngineInput,
       );
     } else if (val.startsWith("preset:")) {
       selectedKind = "preset";
@@ -351,6 +632,10 @@ export async function renderOnboardingBody(
 
   const connectBtn = btn("Connect & Discover Models", "btn btn-sm btn-primary", () => {
     setErr("");
+    if (selectedKind === "enterprise" && enterpriseEngineInput.value.trim() === "") {
+      setErr("Enter your Gemini Enterprise App / Engine ID.");
+      return;
+    }
     connectBtn.disabled = true;
     void (async () => {
       try {
@@ -360,15 +645,24 @@ export async function renderOnboardingBody(
           baseUrlInput.value = normalizedBaseUrl;
         }
 
-        const prep = await rpc.onboardingPrepare({
-          sessionId,
-          kind: selectedKind,
-          presetId: selectedPresetId,
-          apiKey: apiKeyInput.value,
-          baseUrl: normalizedBaseUrl,
-          serviceAccountJson: saArea.value,
-          project: projectInput.value,
-        });
+        const prep =
+          selectedKind === "enterprise"
+            ? await rpc.onboardingPrepare({
+                sessionId,
+                kind: "enterprise",
+                project: enterpriseProjectInput.value.trim(),
+                location: enterpriseLocationInput.value.trim() || "global",
+                engine: enterpriseEngineInput.value.trim(),
+              })
+            : await rpc.onboardingPrepare({
+                sessionId,
+                kind: selectedKind,
+                presetId: selectedPresetId,
+                apiKey: apiKeyInput.value,
+                baseUrl: normalizedBaseUrl,
+                serviceAccountJson: saArea.value,
+                project: projectInput.value,
+              });
 
         let models: string[] = [];
         let discoverErr = "";
@@ -1272,6 +1566,8 @@ function buildProviderDetailSection(
     el("h3", { className: "h6 fw-semibold mb-3", text: `Configure ${p.displayName} (${p.id})` }),
   );
 
+  const controlByKey = new Map<string, HTMLInputElement | HTMLSelectElement>();
+
   // 1. Credentials block (always global).
   if (p.id === "gemini-vertex") {
     const saId = `sa-${p.id}`;
@@ -1322,6 +1618,80 @@ function buildProviderDetailSection(
             .then((r) => reload(r.summary))
             .catch((e) => reload(formatError(e), true));
         }),
+      ]),
+    );
+  } else if (p.id === "gemini-enterprise") {
+    const initialAuth = resolveEnterpriseAuthStatus(p);
+    const authBadge = el("span", {
+      className: initialAuth.badgeClass,
+      text: initialAuth.label,
+    });
+    const authDetail = el("div", {
+      className: "small text-secondary mb-2",
+      text: initialAuth.detail,
+    });
+    const testFeedbackEl = el("div", { className: "small mb-0" });
+    testFeedbackEl.hidden = true;
+
+    const testBtn = btn(
+      "Test Gemini Enterprise Connection",
+      "btn btn-sm btn-outline-success",
+      () => {
+        testBtn.disabled = true;
+        testFeedbackEl.className = "small text-secondary mt-2 mb-0";
+        testFeedbackEl.textContent = "Testing Gemini Enterprise connection...";
+        testFeedbackEl.hidden = false;
+        void rpc
+          .providersTest(sessionId, p.id)
+          .then((res) => {
+            const nextAuth = resolveEnterpriseAuthStatus(p, { ok: true, message: res.summary });
+            authBadge.className = nextAuth.badgeClass;
+            authBadge.textContent = nextAuth.label;
+            testFeedbackEl.className = "alert alert-success py-1 px-2 small mt-2 mb-0";
+            testFeedbackEl.textContent = res.summary;
+            testFeedbackEl.hidden = false;
+          })
+          .catch((e) => {
+            const errMsg = formatError(e);
+            const nextAuth = resolveEnterpriseAuthStatus(p, { ok: false, message: errMsg });
+            authBadge.className = nextAuth.badgeClass;
+            authBadge.textContent = nextAuth.label;
+            testFeedbackEl.className = "alert alert-danger py-1 px-2 small mt-2 mb-0";
+            testFeedbackEl.textContent = errMsg;
+            testFeedbackEl.hidden = false;
+          })
+          .finally(() => {
+            testBtn.disabled = false;
+          });
+      },
+    );
+
+    sec.appendChild(
+      el("div", { className: "border border-secondary rounded p-2 mb-3 bg-black" }, [
+        el("div", { className: "d-flex flex-wrap align-items-center justify-content-between gap-2 mb-1" }, [
+          el("div", { className: "d-flex flex-wrap align-items-center gap-2" }, [
+            el("span", { className: "small fw-semibold", text: "Human OAuth / ADC Authentication" }),
+            authBadge,
+          ]),
+          btn("How To", "btn btn-sm btn-outline-info py-0 px-2", () => {
+            const currentProject = (
+              controlByKey.get("project")?.value ??
+              p.globalSettings?.["project"] ??
+              p.effectiveSettings?.["project"] ??
+              ""
+            ).trim();
+            const currentEngine = (
+              controlByKey.get("engine")?.value ??
+              p.globalSettings?.["engine"] ??
+              p.effectiveSettings?.["engine"] ??
+              ""
+            ).trim();
+            openEnterpriseHowToModal(currentProject, currentEngine);
+          }),
+        ]),
+        authDetail,
+        el("div", { className: "d-flex flex-wrap align-items-center gap-2" }, [testBtn]),
+        testFeedbackEl,
       ]),
     );
   } else {
@@ -1535,14 +1905,26 @@ function buildProviderDetailSection(
 
     const inputId = `ps-${p.id}-${k}`;
     const isGlobalOnly = GLOBAL_ONLY_PROVIDER_KEYS.has(k);
+    const meta = describeProviderSetting(p.id, k);
+    const labelEl = meta.label
+      ? el("label", { className: "col-form-label col-form-label-sm mb-0", attrs: { for: inputId } }, [
+          el("span", { text: meta.label }),
+          " ",
+          el("code", { className: "small text-secondary", text: k }),
+        ])
+      : el("label", {
+          className: "col-form-label col-form-label-sm font-monospace",
+          text: k,
+          attrs: { for: inputId },
+        });
     const labelWrap = el("div", { className: "col-4 d-flex flex-wrap align-items-center gap-1" }, [
-      el("label", { className: "col-form-label col-form-label-sm font-monospace", text: k, attrs: { for: inputId } }),
+      labelEl,
       ...(scope === "project" && isGlobalOnly
         ? [el("span", { className: "badge text-bg-secondary", text: "Global only" })]
         : []),
     ]);
 
-    const hintText = settingPlaceholderHint(scope, globalVals, effVals, k);
+    const hintText = settingPlaceholderHint(k, { scope, globalVals, effVals, meta });
     let control: HTMLInputElement | HTMLSelectElement;
     if (k === "enableTools" || k === "showThinking") {
       const sel = el(
@@ -1586,14 +1968,48 @@ function buildProviderDetailSection(
         },
       });
     }
+    controlByKey.set(k, control);
+
+    const controlChildren: HTMLElement[] = [control];
+    if (meta.hint) {
+      controlChildren.push(
+        el("div", { className: "form-text text-secondary small mt-1 mb-0", text: meta.hint }),
+      );
+    }
 
     settingRows.push(
-      el("div", { className: "row g-2 align-items-center mb-2" }, [
-        labelWrap,
-        el("div", { className: "col-5" }, [control]),
-        el("div", { className: "col-3 d-flex gap-1" }, [
-          btn("Set", "btn btn-sm btn-outline-light", () => {
-            if (control instanceof HTMLSelectElement && control.value === "") {
+      el(
+        "div",
+        {
+          className: meta.hint
+            ? "row g-2 align-items-start mb-2"
+            : "row g-2 align-items-center mb-2",
+        },
+        [
+          labelWrap,
+          el("div", { className: "col-5" }, controlChildren),
+          el("div", { className: "col-3 d-flex gap-1" }, [
+            btn("Set", "btn btn-sm btn-outline-light", () => {
+              if (control instanceof HTMLSelectElement && control.value === "") {
+                void rpc
+                  .providersSetting({ sessionId, providerId: p.id, scope, key: k, clear: true })
+                  .then(async () => {
+                    await workspace.refreshActiveSessionSnapshot();
+                    return reload(`Cleared ${k}.`);
+                  })
+                  .catch((e) => reload(formatError(e), true));
+                return;
+              }
+              const nextVal = k === "baseUrl" ? normalizeProviderBaseUrl(control.value) : control.value;
+              void rpc
+                .providersSetting({ sessionId, providerId: p.id, scope, key: k, value: nextVal })
+                .then(async () => {
+                  await workspace.refreshActiveSessionSnapshot();
+                  return reload(`Updated ${k}.`);
+                })
+                .catch((e) => reload(formatError(e), true));
+            }),
+            btn("Clear", "btn btn-sm btn-outline-secondary", () => {
               void rpc
                 .providersSetting({ sessionId, providerId: p.id, scope, key: k, clear: true })
                 .then(async () => {
@@ -1601,32 +2017,18 @@ function buildProviderDetailSection(
                   return reload(`Cleared ${k}.`);
                 })
                 .catch((e) => reload(formatError(e), true));
-              return;
-            }
-            const nextVal = k === "baseUrl" ? normalizeProviderBaseUrl(control.value) : control.value;
-            void rpc
-              .providersSetting({ sessionId, providerId: p.id, scope, key: k, value: nextVal })
-              .then(async () => {
-                await workspace.refreshActiveSessionSnapshot();
-                return reload(`Updated ${k}.`);
-              })
-              .catch((e) => reload(formatError(e), true));
-          }),
-          btn("Clear", "btn btn-sm btn-outline-secondary", () => {
-            void rpc
-              .providersSetting({ sessionId, providerId: p.id, scope, key: k, clear: true })
-              .then(async () => {
-                await workspace.refreshActiveSessionSnapshot();
-                return reload(`Cleared ${k}.`);
-              })
-              .catch((e) => reload(formatError(e), true));
-          }),
-        ]),
-      ]),
+            }),
+          ]),
+        ],
+      ),
     );
   }
 
   if (settingRows.length > 0) {
+    const keptNote =
+      p.id === "gemini-enterprise"
+        ? "The model and connection settings are kept."
+        : "The model and API key are kept.";
     sec.appendChild(
       el("div", { className: "pt-2 border-top border-secondary" }, [
         el("div", { className: "small fw-semibold mb-2", text: "Provider Settings" }),
@@ -1635,7 +2037,7 @@ function buildProviderDetailSection(
           btn("Reset Settings to Defaults", "btn btn-sm btn-outline-warning", () => {
             void confirmAction({
               title: "Reset provider settings",
-              body: `Clear every ${scope} setting override for ${p.displayName}? The model and API key are kept.`,
+              body: `Clear every ${scope} setting override for ${p.displayName}? ${keptNote}`,
               confirmLabel: "Reset",
               danger: true,
             }).then((ok) => {
@@ -1644,7 +2046,7 @@ function buildProviderDetailSection(
                 .providersSetting({ sessionId, providerId: p.id, scope, resetAll: true })
                 .then(async () => {
                   await workspace.refreshActiveSessionSnapshot();
-                  return reload("Provider settings reset to defaults (model and API key kept).");
+                  return reload(`Provider settings reset to defaults (${keptNote.toLowerCase().replace(/\.$/, "")}).`);
                 })
                 .catch((e) => reload(formatError(e), true));
             });

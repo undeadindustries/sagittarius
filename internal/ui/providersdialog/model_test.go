@@ -11,6 +11,7 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 
 	"github.com/undeadindustries/sagittarius/internal/config"
+	"github.com/undeadindustries/sagittarius/internal/provider"
 )
 
 type fakeDeps struct {
@@ -112,7 +113,7 @@ func (f *fakeDeps) ProviderSettings(id string, scope config.SettingScope) map[st
 	return map[string]string{}
 }
 func (f *fakeDeps) ValidSettingKeys(id string) []string {
-	if id == vertexProviderID {
+	if id == vertexProviderID || id == enterpriseProviderID {
 		return config.ValidSettingKeysForProvider(id, nil)
 	}
 	for _, p := range f.providers {
@@ -173,11 +174,25 @@ func (f *fakeDeps) ClearServiceAccountKey(_ context.Context, id string) error {
 	delete(f.keys, id)
 	return nil
 }
-func (f *fakeDeps) TestConnection(_ context.Context, _ string) (string, error) {
+func (f *fakeDeps) TestConnection(_ context.Context, id string) (string, error) {
 	if f.testErr != nil {
 		return "", f.testErr
 	}
+	if id == enterpriseProviderID {
+		return "Connected via Application Default Credentials to Gemini Enterprise engine corp-app-1 in project corp-proj (global, model default).", nil
+	}
 	return "Connected as sa@example.iam.gserviceaccount.com to project team-gemini-enterprise (global).", nil
+}
+func (f *fakeDeps) SetupGuide(id string) string {
+	eff := f.EffectiveProviderSettings(id)
+	switch id {
+	case vertexProviderID:
+		return provider.VertexSetupGuide(eff["project"])
+	case enterpriseProviderID:
+		return provider.GeminiEnterpriseSetupGuide(eff["project"], eff["engine"])
+	default:
+		return ""
+	}
 }
 
 func key(s string) tea.KeyMsg {
@@ -271,7 +286,7 @@ func TestVertexEditSheetRows(t *testing.T) {
 			t.Fatal("Vertex AI sheet must not offer Set API key")
 		}
 	}
-	for _, want := range []editKind{editServiceAccount, editUseADC, editTestConnection, editVertexGuide} {
+	for _, want := range []editKind{editServiceAccount, editUseADC, editTestConnection, editSetupGuide} {
 		found := false
 		for _, k := range kinds {
 			found = found || k == want
@@ -280,12 +295,12 @@ func TestVertexEditSheetRows(t *testing.T) {
 			t.Errorf("missing row kind %d", want)
 		}
 	}
-	if !cursorTo(&m, editVertexGuide, "") {
-		t.Fatal("missing editVertexGuide row")
+	if !cursorTo(&m, editSetupGuide, "") {
+		t.Fatal("missing editSetupGuide row")
 	}
 	m, _ = send(m, key("enter"))
-	if m.screen != screenVertexGuide {
-		t.Fatalf("screen = %d, want screenVertexGuide", m.screen)
+	if m.screen != screenSetupGuide {
+		t.Fatalf("screen = %d, want screenSetupGuide", m.screen)
 	}
 	guideView := m.SetSize(120, 40).View()
 	if !strings.Contains(guideView, "gcloud auth application-default login") || !strings.Contains(guideView, "roles/aiplatform.user") {
@@ -1357,5 +1372,129 @@ func TestAddWizardThreeWayWireToggleAndAnthropicWorkspaceID(t *testing.T) {
 	m, _ = send(m, key("enter"))
 	if m.add.fieldIdx != addFieldIdOverride || m.add.workspaceID != "wrkspc_01ABC" {
 		t.Fatalf("after valid workspaceId: field=%d ws=%q", m.add.fieldIdx, m.add.workspaceID)
+	}
+}
+
+func openEnterpriseSheet(t *testing.T, deps *fakeDeps, credStatus string) Model {
+	t.Helper()
+	deps.providers = append(deps.providers, ProviderEntry{
+		ID:               enterpriseProviderID,
+		DisplayID:        "enterprise",
+		DisplayName:      "Gemini Enterprise",
+		WireFormat:       config.WireFormatGeminiEnterprise,
+		CredentialStatus: credStatus,
+	})
+	m := New(context.Background(), deps)
+	for i := 0; i < len(deps.providers)-1; i++ {
+		m, _ = send(m, key("down"))
+	}
+	m, _ = send(m, key("enter"))
+	if m.screen != screenEdit || m.targetID != enterpriseProviderID {
+		t.Fatalf("screen %d target %q, want Gemini Enterprise edit sheet", m.screen, m.targetID)
+	}
+	return m
+}
+
+func TestGeminiEnterpriseEditSheetRowsAndGuide(t *testing.T) {
+	deps := newFakeDeps()
+	deps.project = true
+	deps.effective = map[string]map[string]string{
+		enterpriseProviderID: {
+			"project":     "corp-proj",
+			"engine":      "corp-app-1",
+			"location":    "global",
+			"assistant":   "default_assistant",
+			"collection":  "default_collection",
+			"enableTools": "false",
+		},
+	}
+	m := openEnterpriseSheet(t, deps, "adc")
+
+	var kinds []editKind
+	keys := map[string]bool{}
+	for _, it := range m.editItems {
+		kinds = append(kinds, it.kind)
+		keys[it.key] = true
+		switch it.kind {
+		case editAPIKey:
+			t.Fatal("Gemini Enterprise sheet must not offer Set API key")
+		case editServiceAccount, editUseADC:
+			t.Fatalf("Gemini Enterprise sheet must not offer service-account row kind %d", it.kind)
+		}
+	}
+	for _, want := range []editKind{editTestConnection, editSetupGuide, editModel} {
+		found := false
+		for _, k := range kinds {
+			found = found || k == want
+		}
+		if !found {
+			t.Errorf("missing row kind %d", want)
+		}
+	}
+	for _, k := range []string{"project", "location", "engine", "assistant", "collection", "credentialsFile", "enableTools", "timeout", "firstTokenTimeout"} {
+		if !keys[k] {
+			t.Errorf("missing %s row", k)
+		}
+	}
+
+	view := m.SetSize(120, 40).View()
+	if !strings.Contains(view, "gcloud auth application-default login") || !strings.Contains(view, "Application Default Credentials active") {
+		t.Errorf("Gemini Enterprise sheet missing human ADC status:\n%s", view)
+	}
+	if !strings.Contains(view, "roles/discoveryengine.agentspaceUser") {
+		t.Errorf("Gemini Enterprise sheet missing required role:\n%s", view)
+	}
+
+	// Fits a small 80x24 terminal despite multi-line ADC header + 14 rows.
+	small := m.SetSize(80, 24)
+	if lines := viewLineCount(small.View()); lines > 24 {
+		t.Fatalf("80x24 Gemini Enterprise sheet has %d lines, want <= 24:\n%s", lines, small.View())
+	}
+
+	// Setup guide opens and renders GeminiEnterpriseSetupGuide with project + engine.
+	if !cursorTo(&m, editSetupGuide, "") {
+		t.Fatal("missing editSetupGuide row")
+	}
+	m, _ = send(m, key("enter"))
+	if m.screen != screenSetupGuide {
+		t.Fatalf("screen = %d, want screenSetupGuide", m.screen)
+	}
+	guideView := m.SetSize(120, 40).View()
+	for _, want := range []string{"corp-proj", "corp-app-1", "discoveryengine.googleapis.com", "gcloud auth application-default login"} {
+		if !strings.Contains(guideView, want) {
+			t.Errorf("Gemini Enterprise setup guide missing %q:\n%s", want, guideView)
+		}
+	}
+	m, _ = send(m, key("esc"))
+	if m.screen != screenEdit {
+		t.Fatalf("after esc from guide, screen = %d, want screenEdit", m.screen)
+	}
+
+	// Test connection runs asynchronously off Update.
+	if !cursorTo(&m, editTestConnection, "") {
+		t.Fatal("missing editTestConnection row")
+	}
+	m, cmd := send(m, key("enter"))
+	m, _ = runAsync(m, cmd)
+	if !strings.Contains(m.info, "corp-app-1") || m.errMsg != "" {
+		t.Fatalf("test connection info=%q err=%q", m.info, m.errMsg)
+	}
+
+	// Toggling enableTools from default false writes true.
+	if !cursorTo(&m, editToggleBool, "enableTools") {
+		t.Fatal("missing enableTools toggle row")
+	}
+	m, _ = send(m, key("enter"))
+	if len(deps.applied) == 0 || deps.applied[len(deps.applied)-1] != enterpriseProviderID+".enableTools=true" {
+		t.Fatalf("applied = %v, want %s.enableTools=true", deps.applied, enterpriseProviderID)
+	}
+
+	// Switching to project scope marks engine/assistant/collection as [global only].
+	m, _ = send(m, tea.KeyMsg{Type: tea.KeyTab})
+	projView := m.SetSize(120, 50).View()
+	for _, k := range []string{"engine [global only]", "assistant [global only]", "collection [global only]"} {
+		if !strings.Contains(projView, k) {
+			t.Errorf("project view missing %q:\n%s", k, projView)
+		}
 	}
 }

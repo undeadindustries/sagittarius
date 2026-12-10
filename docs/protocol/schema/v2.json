@@ -3778,7 +3778,13 @@
         "baseUrl": {
           "type": "string"
         },
+        "engine": {
+          "type": "string"
+        },
         "kind": {
+          "type": "string"
+        },
+        "location": {
           "type": "string"
         },
         "presetId": {
@@ -4341,6 +4347,9 @@
             "type": "string"
           },
           "type": "array"
+        },
+        "credentialStatus": {
+          "type": "string"
         },
         "currentModel": {
           "type": "string"

@@ -139,3 +139,183 @@ func TestLooseKeyFileWarning(t *testing.T) {
 		t.Fatalf("0644 file warning = %q", w)
 	}
 }
+
+const enterpriseTestID = string(config.BuiltInGeminiEnterprise)
+
+func TestGeminiEnterpriseConnectionSettingsScopeAndDiscovery(t *testing.T) {
+	isolateCredentials(t)
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", "")
+	t.Setenv("CLOUDSDK_CONFIG", "")
+	t.Setenv("GOOGLE_CLOUD_PROJECT", "")
+	t.Setenv("SAGITTARIUS_GEMINI_ENTERPRISE_PROJECT", "")
+	t.Setenv("SAGITTARIUS_GEMINI_ENTERPRISE_ENGINE", "")
+	t.Setenv("SAGITTARIUS_GEMINI_ENTERPRISE_APP_ID", "")
+
+	app, _ := scopeTestApp(t)
+	d := &providerDialogDeps{app: app}
+
+	// Project-scoped edits to engine, assistant, and collection must route to global.
+	for key, val := range map[string]string{
+		"project":    "corp-proj",
+		"location":   "us",
+		"engine":     "corp-engine",
+		"assistant":  "custom_assistant",
+		"collection": "custom_collection",
+	} {
+		if err := d.ApplySetting(t.Context(), enterpriseTestID, key, val, config.ScopeProject); err != nil {
+			t.Fatalf("ApplySetting(%s=%s): %v", key, val, err)
+		}
+		if got := provider.InstanceSettingValues(d.app.docs.Global, enterpriseTestID)[key]; got != val {
+			t.Fatalf("global %s = %q, want %q", key, got, val)
+		}
+		if d.app.docs.Project != nil {
+			if got := provider.InstanceSettingValues(d.app.docs.Project, enterpriseTestID)[key]; got != "" {
+				t.Fatalf("project %s = %q, want empty (global-only connection field)", key, got)
+			}
+		}
+	}
+
+	// EffectiveProviderSettings defaults enableTools=false and resolves fields.
+	eff := d.EffectiveProviderSettings(enterpriseTestID)
+	if eff["enableTools"] != "false" || eff["engine"] != "corp-engine" || eff["assistant"] != "custom_assistant" || eff["collection"] != "custom_collection" {
+		t.Fatalf("EffectiveProviderSettings = %v", eff)
+	}
+
+	// DiscoverModels works without a baseUrl and returns the curated Enterprise models.
+	models, err := d.DiscoverModels(t.Context(), enterpriseTestID)
+	if err != nil {
+		t.Fatalf("DiscoverModels(enterprise): %v", err)
+	}
+	if len(models) != 3 || models[0] != "default" || models[1] != "gemini-2.5-flash" || models[2] != "gemini-2.5-pro" {
+		t.Fatalf("DiscoverModels(enterprise) = %v", models)
+	}
+
+	// SetupGuide returns Vertex vs Enterprise guides with configured values.
+	if err := d.ApplySetting(t.Context(), vertexTestID, "project", "vertex-proj", config.ScopeGlobal); err != nil {
+		t.Fatal(err)
+	}
+	if vGuide := d.SetupGuide(vertexTestID); !strings.Contains(vGuide, "vertex-proj") || !strings.Contains(vGuide, "roles/aiplatform.user") {
+		t.Fatalf("SetupGuide(vertex) = %q", vGuide)
+	}
+	if eGuide := d.SetupGuide(enterpriseTestID); !strings.Contains(eGuide, "corp-proj") || !strings.Contains(eGuide, "corp-engine") || !strings.Contains(eGuide, "roles/discoveryengine.agentspaceUser") {
+		t.Fatalf("SetupGuide(enterprise) = %q", eGuide)
+	}
+}
+
+func TestGeminiEnterpriseCredentialStatusAndValidation(t *testing.T) {
+	isolateCredentials(t)
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("APPDATA", home)
+	t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", "")
+	t.Setenv("CLOUDSDK_CONFIG", "")
+
+	app, _ := scopeTestApp(t)
+	d := &providerDialogDeps{app: app}
+
+	statusOf := func() string {
+		for _, p := range d.ListProviders() {
+			if p.ID == enterpriseTestID {
+				return p.CredentialStatus
+			}
+		}
+		t.Fatal("gemini-enterprise missing from ListProviders")
+		return ""
+	}
+
+	// Storing a Vertex SA key must never make Gemini Enterprise report "stored".
+	if _, err := d.SetServiceAccountKey(t.Context(), vertexTestID, vertexKeyJSON(t, "sa-proj")); err != nil {
+		t.Fatal(err)
+	}
+	if got := statusOf(); got != "missing" {
+		t.Fatalf("CredentialStatus without ADC = %q, want missing", got)
+	}
+
+	// Service account key in GOOGLE_APPLICATION_CREDENTIALS stays "missing" for Enterprise.
+	saFile := filepath.Join(home, "sa.json")
+	if err := os.WriteFile(saFile, []byte(vertexKeyJSON(t, "sa-proj")), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", saFile)
+	if got := statusOf(); got != "missing" {
+		t.Fatalf("CredentialStatus with SA GOOGLE_APPLICATION_CREDENTIALS = %q, want missing", got)
+	}
+	t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", "")
+
+	// Human authorized_user ADC in gcloud config directory -> "adc".
+	gcloudDir := filepath.Join(home, ".config", "gcloud")
+	if err := os.MkdirAll(gcloudDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	adcFile := filepath.Join(gcloudDir, "application_default_credentials.json")
+	if err := os.WriteFile(adcFile, []byte(`{"type":"authorized_user","client_id":"cid","client_secret":"sec","refresh_token":"tok"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := statusOf(); got != "adc" {
+		t.Fatalf("CredentialStatus with gcloud ADC = %q, want adc", got)
+	}
+
+	// external_account with service_account_impersonation_url is rejected both as ADC and credentialsFile.
+	impersonatedExtFile := filepath.Join(home, "ext-impersonated.json")
+	if err := os.WriteFile(impersonatedExtFile, []byte(`{"type":"external_account","service_account_impersonation_url":"https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/bot@sa-proj.iam.gserviceaccount.com:generateAccessToken"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", impersonatedExtFile)
+	if got := statusOf(); got != "missing" {
+		t.Fatalf("CredentialStatus with impersonated external_account ADC = %q, want missing", got)
+	}
+	t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", "")
+	if err := d.ApplySetting(t.Context(), enterpriseTestID, "credentialsFile", impersonatedExtFile, config.ScopeGlobal); err == nil ||
+		!strings.Contains(err.Error(), "service accounts cannot consume a per-user Gemini Enterprise license") {
+		t.Fatalf("expected impersonated external_account credentialsFile to be rejected, got: %v", err)
+	}
+
+	// ApplySetting(credentialsFile) on Enterprise rejects SA keys and accepts authorized_user.
+	if err := d.ApplySetting(t.Context(), enterpriseTestID, "credentialsFile", saFile, config.ScopeGlobal); err == nil {
+		t.Fatal("expected service_account credentialsFile to be rejected for Gemini Enterprise")
+	}
+	if err := d.ApplySetting(t.Context(), enterpriseTestID, "credentialsFile", adcFile, config.ScopeProject); err != nil {
+		t.Fatalf("ApplySetting(credentialsFile=authorized_user): %v", err)
+	}
+	if got := statusOf(); got != "file" {
+		t.Fatalf("CredentialStatus with credentialsFile = %q, want file", got)
+	}
+}
+
+func TestOnboardingPrepareGeminiEnterprise(t *testing.T) {
+	t.Setenv("GOOGLE_CLOUD_PROJECT", "")
+	t.Setenv("CLOUDSDK_CORE_PROJECT", "")
+	t.Setenv("SAGITTARIUS_GEMINI_ENTERPRISE_PROJECT", "")
+	t.Setenv("SAGITTARIUS_GEMINI_ENTERPRISE_ENGINE", "")
+	t.Setenv("SAGITTARIUS_GEMINI_ENTERPRISE_APP_ID", "")
+
+	app, _ := scopeTestApp(t)
+	deps := app.OnboardingDialogDeps()
+
+	if _, err := deps.PrepareGeminiEnterprise(t.Context(), "", "", "corp-app"); err == nil {
+		t.Fatal("expected empty project to fail")
+	}
+	if _, err := deps.PrepareGeminiEnterprise(t.Context(), "corp-proj", "", ""); err == nil {
+		t.Fatal("expected empty engine to fail")
+	}
+
+	id, err := deps.PrepareGeminiEnterprise(t.Context(), "corp-proj", "", "corp-app")
+	if err != nil {
+		t.Fatalf("PrepareGeminiEnterprise: %v", err)
+	}
+	if id != enterpriseTestID {
+		t.Fatalf("providerID = %q, want %q", id, enterpriseTestID)
+	}
+	vals := provider.InstanceSettingValues(app.docs.Global, enterpriseTestID)
+	if vals["project"] != "corp-proj" || vals["location"] != "global" || vals["engine"] != "corp-app" {
+		t.Fatalf("saved global settings = %v", vals)
+	}
+	if got := app.docs.Global.ActiveProvider(); got != scopeTestProvider {
+		t.Fatalf("ActiveProvider after Prepare (before CompleteSetup) = %q, want %q", got, scopeTestProvider)
+	}
+	models, err := deps.DiscoverModels(t.Context(), id)
+	if err != nil || len(models) != 3 {
+		t.Fatalf("DiscoverModels after PrepareGeminiEnterprise = %v, err=%v", models, err)
+	}
+}

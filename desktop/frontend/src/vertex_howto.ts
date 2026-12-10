@@ -1,4 +1,4 @@
-// Vertex AI / Gemini Enterprise setup guide modal and pure text builder.
+// Vertex AI and Gemini Enterprise setup guide modals and pure text builders.
 
 import { btn, clearNode, el } from "./dom.ts";
 import { rpc } from "./rpc.ts";
@@ -19,6 +19,13 @@ export interface VertexHowToContent {
   serviceAccountSteps: VertexHowToStep[];
 }
 
+export interface EnterpriseHowToContent {
+  project: string;
+  engine: string;
+  licensingNote: string;
+  steps: VertexHowToStep[];
+}
+
 /**
  * Produces the structured Vertex AI setup steps for both user ADC login and
  * Service Account key authentication, substituting projectHint when supplied.
@@ -29,7 +36,7 @@ export function buildVertexHowToContent(projectHint = ""): VertexHowToContent {
   return {
     project,
     licensingNote:
-      "A Google Cloud Service Account is a non-human IAM principal and cannot hold a per-seat Gemini Enterprise user license. Raw Vertex AI API calls (aiplatform.googleapis.com) require the Vertex AI API and billing/quota on your GCP project. To authenticate as your Google user without creating a key, use Option A (gcloud ADC). To use a key file or keychain secret, use Option B (Service Account).",
+      "Vertex AI (aiplatform.googleapis.com) bills pay-as-you-go per token to a Google Cloud project. If you have a per-user Gemini Enterprise Standard or Plus seat license, select the Gemini Enterprise provider instead, because raw Vertex AI calls do not consume per-seat Gemini Enterprise licenses and service accounts cannot hold them. To authenticate to Vertex AI as your Google user without creating a key, use Option A (gcloud ADC). To use a key file or keychain secret, use Option B (Service Account).",
     adcSteps: [
       {
         title: "1. Enable the Vertex AI API on your project",
@@ -72,6 +79,45 @@ export function buildVertexHowToContent(projectHint = ""): VertexHowToContent {
   };
 }
 
+/**
+ * Produces the 4-step Gemini Enterprise (Discovery Engine streamAssist) setup
+ * guide for human Google Workspace / Cloud Identity OAuth/ADC login.
+ */
+export function buildEnterpriseHowToContent(
+  projectId = "",
+  engineId = "",
+): EnterpriseHowToContent {
+  const project = projectId.trim() || "YOUR_PROJECT_ID";
+  const engine = engineId.trim() || "YOUR_ENGINE_ID";
+  return {
+    project,
+    engine,
+    licensingNote:
+      "Gemini Enterprise calls Discovery Engine (:streamAssist) on discoveryengine.googleapis.com with your human Google identity so requests use your per-user Gemini Enterprise Standard or Plus seat license. Never use a service account key, because service accounts cannot hold a per-user Gemini Enterprise license.",
+    steps: [
+      {
+        title: "1. Sign in with your licensed Google Workspace or Cloud Identity account",
+        note: "Use your human Google account. Never use a service account key, as service accounts cannot hold a per-user Gemini Enterprise license.",
+        command: "gcloud auth application-default login",
+      },
+      {
+        title: "2. Set your Google Cloud quota project",
+        note: "Required so Application Default Credentials send the X-Goog-User-Project header.",
+        command: `gcloud auth application-default set-quota-project ${project}`,
+      },
+      {
+        title: "3. Enable Discovery Engine API and verify IAM roles",
+        note: `Ensure your account has roles/discoveryengine.agentspaceUser (Gemini Enterprise User) and roles/serviceusage.serviceUsageConsumer on ${project}, and that discoveryengine.googleapis.com is enabled.`,
+        command: `gcloud services enable discoveryengine.googleapis.com --project=${project}`,
+      },
+      {
+        title: "4. Enter your App / Engine ID in Sagittarius and test",
+        note: `Find your App / Engine ID in Google Cloud Console -> Gemini Enterprise (Agentspace) -> Apps. Enter project (${project}), location (global, us, or eu), and engine (${engine}) in Sagittarius, then click Test Connection.`,
+      },
+    ],
+  };
+}
+
 function renderStepCard(step: VertexHowToStep): HTMLElement {
   const children: HTMLElement[] = [
     el("div", { className: "fw-semibold small mb-1", text: step.title }),
@@ -94,7 +140,7 @@ function renderStepCard(step: VertexHowToStep): HTMLElement {
         .copyText(cmdText)
         .then(() => showCopyResult("Copied"))
         .catch((err: unknown) => {
-          console.warn("vertex how-to: copy failed", err);
+          console.warn("setup guide: copy failed", err);
           showCopyResult("Copy failed");
         });
     });
@@ -108,9 +154,39 @@ function renderStepCard(step: VertexHowToStep): HTMLElement {
   return el("div", { className: "border border-secondary rounded p-2 mb-2 bg-dark" }, children);
 }
 
+function openSetupGuideDialog(
+  titleId: string,
+  titleText: string,
+  scrollChildren: readonly HTMLElement[],
+): void {
+  const closeBtn = btn("Close (Esc)", "btn btn-sm btn-outline-secondary", () => dialog.close());
+  const dialog = el(
+    "dialog",
+    {
+      className: "sag-dialog shadow-lg",
+      attrs: { "aria-labelledby": titleId },
+    },
+    [
+      el("div", { className: "d-flex align-items-center justify-content-between border-bottom border-secondary px-3 py-2" }, [
+        el("h2", { id: titleId, className: "h6 mb-0 fw-semibold", text: titleText }),
+        closeBtn,
+      ]),
+      el("div", { className: "p-3 overflow-auto sag-scroll-75vh" }, scrollChildren),
+    ],
+  );
+
+  dialog.addEventListener("close", () => dialog.remove());
+  dialog.addEventListener("click", (ev) => {
+    if (ev.target === dialog) dialog.close();
+  });
+  document.body.appendChild(dialog);
+  dialog.showModal();
+  closeBtn.focus();
+}
+
 /**
- * Opens a stacked <dialog> showing step-by-step Vertex AI / Gemini Enterprise
- * setup instructions for both gcloud ADC and Service Account keys.
+ * Opens a stacked <dialog> showing step-by-step Google Cloud Vertex AI
+ * pay-as-you-go setup instructions for both gcloud ADC and Service Account keys.
  */
 export function openVertexHowToModal(projectHint = ""): void {
   const content = buildVertexHowToContent(projectHint);
@@ -137,34 +213,29 @@ export function openVertexHowToModal(projectHint = ""): void {
   };
   renderBody();
 
-  const closeBtn = btn("Close (Esc)", "btn btn-sm btn-outline-secondary", () => dialog.close());
-  const dialog = el(
-    "dialog",
-    {
-      className: "sag-dialog shadow-lg",
-      attrs: { "aria-labelledby": "sag-vertex-howto-title" },
-    },
-    [
-      el("div", { className: "d-flex align-items-center justify-content-between border-bottom border-secondary px-3 py-2" }, [
-        el("h2", { id: "sag-vertex-howto-title", className: "h6 mb-0 fw-semibold", text: "Vertex AI & Gemini Enterprise Setup Guide" }),
-        closeBtn,
-      ]),
-      el("div", { className: "p-3 overflow-auto sag-scroll-75vh" }, [
-        el("div", { className: "alert alert-info py-2 small mb-3", text: content.licensingNote }),
-        el("div", { className: "btn-group btn-group-sm mb-3", attrs: { role: "group", "aria-label": "Authentication method" } }, [
-          adcTabBtn,
-          saTabBtn,
-        ]),
-        bodyEl,
-      ]),
-    ],
-  );
+  openSetupGuideDialog("sag-vertex-howto-title", "Google Cloud Vertex AI Setup Guide", [
+    el("div", { className: "alert alert-info py-2 small mb-3", text: content.licensingNote }),
+    el("div", { className: "btn-group btn-group-sm mb-3", attrs: { role: "group", "aria-label": "Authentication method" } }, [
+      adcTabBtn,
+      saTabBtn,
+    ]),
+    bodyEl,
+  ]);
+}
 
-  dialog.addEventListener("close", () => dialog.remove());
-  dialog.addEventListener("click", (ev) => {
-    if (ev.target === dialog) dialog.close();
-  });
-  document.body.appendChild(dialog);
-  dialog.showModal();
-  closeBtn.focus();
+/**
+ * Opens a stacked <dialog> showing step-by-step Google Gemini Enterprise
+ * setup instructions for licensed human OAuth / ADC login.
+ */
+export function openEnterpriseHowToModal(projectId = "", engineId = ""): void {
+  const content = buildEnterpriseHowToContent(projectId, engineId);
+  const stepsEl = el("div");
+  for (const step of content.steps) {
+    stepsEl.appendChild(renderStepCard(step));
+  }
+
+  openSetupGuideDialog("sag-enterprise-howto-title", "Google Gemini Enterprise Setup Guide", [
+    el("div", { className: "alert alert-info py-2 small mb-3", text: content.licensingNote }),
+    stepsEl,
+  ]);
 }

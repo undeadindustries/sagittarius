@@ -2,6 +2,7 @@ package agent
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"sort"
@@ -101,6 +102,7 @@ func (a *App) scopeDocument(scope config.SettingScope) *config.Settings {
 var connectionSettingKeys = map[string]bool{
 	"baseUrl": true, "wireFormat": true, "workspaceId": true,
 	"project": true, "location": true, "credentialsFile": true,
+	"engine": true, "assistant": true, "collection": true,
 }
 
 // settingScope routes key to the global tier when it is a connection field.
@@ -123,12 +125,13 @@ func (d *providerDialogDeps) ListProviders() []providersdialog.ProviderEntry {
 	for id, def := range config.BuiltInProviders {
 		canonical := string(id)
 		builtins = append(builtins, providersdialog.ProviderEntry{
-			ID:          canonical,
-			DisplayID:   config.ProviderDisplayID(canonical),
-			DisplayName: def.DisplayName,
-			WireFormat:  def.WireFormat,
-			IsActive:    canonical == active,
-			Model:       d.modelFor(canonical),
+			ID:               canonical,
+			DisplayID:        config.ProviderDisplayID(canonical),
+			DisplayName:      def.DisplayName,
+			WireFormat:       def.WireFormat,
+			IsActive:         canonical == active,
+			Model:            d.modelFor(canonical),
+			CredentialStatus: enterpriseCredentialStatusForProvider(s, canonical),
 		})
 	}
 	sort.Slice(builtins, func(i, j int) bool {
@@ -171,6 +174,57 @@ func (d *providerDialogDeps) modelFor(id string) string {
 		return ""
 	}
 	return endpoint.Model
+}
+
+// enterpriseCredentialStatusForProvider reports the offline credential status
+// for Gemini Enterprise without performing network or GCE metadata calls:
+// "file" when credentialsFile is configured, "adc" when human ADC credentials
+// exist locally, or "missing" otherwise (never "stored" service-account key).
+func enterpriseCredentialStatusForProvider(s *config.Settings, canonicalID string) string {
+	if canonicalID != string(config.BuiltInGeminiEnterprise) {
+		return ""
+	}
+	if s != nil {
+		if inst := s.ProviderInstance(canonicalID); inst != nil && strings.TrimSpace(inst.CredentialsFile) != "" {
+			return "file"
+		}
+	}
+	if hasLocalHumanADC() {
+		return "adc"
+	}
+	return "missing"
+}
+
+func hasLocalHumanADC() bool {
+	if envPath := strings.TrimSpace(os.Getenv("GOOGLE_APPLICATION_CREDENTIALS")); envPath != "" {
+		raw, err := os.ReadFile(envPath)
+		return err == nil && isHumanCredentialJSON(raw)
+	}
+	adcPath := provider.WellKnownGcloudADCPath()
+	if adcPath == "" {
+		return false
+	}
+	raw, err := os.ReadFile(adcPath)
+	return err == nil && isHumanCredentialJSON(raw)
+}
+
+func isHumanCredentialJSON(raw []byte) bool {
+	var probe struct {
+		Type                           string `json:"type"`
+		ServiceAccountImpersonationURL string `json:"service_account_impersonation_url"`
+	}
+	if err := json.Unmarshal(raw, &probe); err != nil {
+		return false
+	}
+	if strings.TrimSpace(probe.ServiceAccountImpersonationURL) != "" {
+		return false
+	}
+	switch strings.TrimSpace(probe.Type) {
+	case "authorized_user", "external_account", "external_account_authorized_user":
+		return true
+	default:
+		return false
+	}
 }
 
 func (d *providerDialogDeps) ActiveProviderID() string {
@@ -268,7 +322,9 @@ func (d *providerDialogDeps) DiscoverModels(ctx context.Context, id string) ([]s
 	if err != nil {
 		return nil, err
 	}
-	if endpoint.WireFormat != config.WireFormatGemini && endpoint.BaseURL == "" {
+	if endpoint.WireFormat != config.WireFormatGemini &&
+		endpoint.WireFormat != config.WireFormatGeminiEnterprise &&
+		endpoint.BaseURL == "" {
 		return nil, fmt.Errorf("provider %q has no endpoint URL to query", config.ProviderDisplayID(id))
 	}
 	infos, err := discoverModelInfos(ctx, d.settings(), id)
@@ -304,6 +360,9 @@ func discoverModelInfos(ctx context.Context, settings *config.Settings, id strin
 		}
 		return ""
 	}
+	if endpoint.Enterprise != nil {
+		return provider.DiscoverGeminiEnterpriseModels(ctx, endpoint.Enterprise)
+	}
 	if endpoint.Vertex != nil {
 		return provider.DiscoverVertexModels(ctx, endpoint.Vertex)
 	}
@@ -332,7 +391,7 @@ func reasoningDiscoveryApplies(settings *config.Settings, providerID string) boo
 		return false
 	}
 	switch endpoint.WireFormat {
-	case config.WireFormatGemini, config.WireFormatOpenAIResponses:
+	case config.WireFormatGemini, config.WireFormatGeminiEnterprise, config.WireFormatOpenAIResponses:
 		return false
 	}
 	return true
@@ -460,7 +519,7 @@ func (d *providerDialogDeps) ApplySetting(ctx context.Context, id, key, value st
 		return fmt.Errorf("settings not loaded")
 	}
 	if key == "credentialsFile" && strings.TrimSpace(value) != "" {
-		if err := validateCredentialsFile(value); err != nil {
+		if err := validateCredentialsFile(id, value); err != nil {
 			return err
 		}
 	}
@@ -472,9 +531,11 @@ func (d *providerDialogDeps) ApplySetting(ctx context.Context, id, key, value st
 	return d.rebuildIfActive(ctx, id)
 }
 
-// validateCredentialsFile checks a service-account key file before its path is
-// saved, so a typo or the wrong JSON fails here instead of on the next turn.
-func validateCredentialsFile(value string) error {
+// validateCredentialsFile checks a provider's credentials file before its path
+// is saved, so a typo or incompatible credential type fails here instead of on
+// the next turn. Vertex AI requires a service-account JSON key, whereas Gemini
+// Enterprise requires human OAuth / Workforce Identity user credentials.
+func validateCredentialsFile(providerID, value string) error {
 	path, err := provider.ExpandCredentialsPath(value)
 	if err != nil {
 		return err
@@ -482,6 +543,26 @@ func validateCredentialsFile(value string) error {
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		return fmt.Errorf("read credentials file: %w", err)
+	}
+	if config.NormalizeProviderID(providerID) == string(config.BuiltInGeminiEnterprise) {
+		var probe struct {
+			Type                           string `json:"type"`
+			ServiceAccountImpersonationURL string `json:"service_account_impersonation_url"`
+		}
+		if err := json.Unmarshal(raw, &probe); err != nil {
+			return fmt.Errorf("credentials file %s: invalid JSON: %w", path, err)
+		}
+		if strings.TrimSpace(probe.ServiceAccountImpersonationURL) != "" {
+			return fmt.Errorf("credentials file %s: Gemini Enterprise requires human user OAuth/ADC credentials (service accounts cannot consume a per-user Gemini Enterprise license); run 'gcloud auth application-default login'", path)
+		}
+		switch strings.TrimSpace(probe.Type) {
+		case "service_account", "impersonated_service_account", "gdch_service_account":
+			return fmt.Errorf("credentials file %s: Gemini Enterprise requires human user OAuth/ADC credentials (service accounts cannot consume a per-user Gemini Enterprise license); run 'gcloud auth application-default login'", path)
+		case "authorized_user", "external_account", "external_account_authorized_user":
+			return nil
+		default:
+			return fmt.Errorf("credentials file %s: unsupported credential type %q (expected authorized_user or external_account)", path, probe.Type)
+		}
 	}
 	if _, err := credentials.ParseServiceAccountJSON(raw); err != nil {
 		return fmt.Errorf("credentials file %s: %w", path, err)
@@ -521,21 +602,31 @@ func (d *providerDialogDeps) SetServiceAccountKey(ctx context.Context, id, raw s
 // ClearServiceAccountKey removes the stored key so Vertex AI uses the key file
 // setting or Application Default Credentials.
 func (d *providerDialogDeps) ClearServiceAccountKey(ctx context.Context, id string) error {
+	if config.NormalizeProviderID(id) != string(config.BuiltInGeminiVertex) {
+		return fmt.Errorf("service account keys apply to Vertex AI only")
+	}
 	if err := credentials.DeleteVertexServiceAccountJSON(ctx); err != nil {
 		return err
 	}
 	return d.rebuildIfActive(ctx, id)
 }
 
-// TestConnection checks the Vertex AI credentials, project access, IAM role,
-// and model availability without generating output.
+// TestConnection checks Vertex AI or Gemini Enterprise credentials, project
+// access, IAM role, and model availability without generating user history.
 func (d *providerDialogDeps) TestConnection(ctx context.Context, id string) (string, error) {
 	endpoint, err := provider.ResolveEndpointForProvider(d.settings(), id)
 	if err != nil {
 		return "", err
 	}
+	if endpoint.Enterprise != nil {
+		res, err := provider.TestGeminiEnterpriseConnection(ctx, endpoint.Enterprise, endpoint.Model)
+		if err != nil {
+			return "", err
+		}
+		return res.Summary(), nil
+	}
 	if endpoint.Vertex == nil {
-		return "", fmt.Errorf("connection test is available for Vertex AI only")
+		return "", fmt.Errorf("connection test is available for Vertex AI and Gemini Enterprise only")
 	}
 	res, err := provider.TestVertexConnection(ctx, endpoint.Vertex, endpoint.Model)
 	if err != nil {
@@ -548,6 +639,20 @@ func (d *providerDialogDeps) TestConnection(ctx context.Context, id string) (str
 		}
 	}
 	return summary, nil
+}
+
+// SetupGuide returns copy-pasteable setup instructions for Vertex AI or Gemini
+// Enterprise, substituting any configured or environment project and engine IDs.
+func (d *providerDialogDeps) SetupGuide(id string) string {
+	eff := d.EffectiveProviderSettings(id)
+	switch config.NormalizeProviderID(id) {
+	case string(config.BuiltInGeminiVertex):
+		return provider.VertexSetupGuide(eff["project"])
+	case string(config.BuiltInGeminiEnterprise):
+		return provider.GeminiEnterpriseSetupGuide(eff["project"], eff["engine"])
+	default:
+		return ""
+	}
 }
 
 // keyFilePermissionMask covers group and other permission bits.
@@ -740,6 +845,9 @@ func (d *providerDialogDeps) EffectiveProviderSettings(id string) map[string]str
 	}
 
 	enabled := "true"
+	if canonical == string(config.BuiltInGeminiEnterprise) {
+		enabled = "false"
+	}
 	if inst != nil && inst.EnableTools != nil {
 		enabled = strconv.FormatBool(*inst.EnableTools)
 	}
@@ -751,7 +859,63 @@ func (d *providerDialogDeps) EffectiveProviderSettings(id string) map[string]str
 	}
 	out["toolCallParsing"] = parsing
 
+	var instProject, instLocation, instEngine, instAssistant, instCollection string
+	if inst != nil {
+		instProject = inst.Project
+		instLocation = inst.Location
+		instEngine = inst.Engine
+		instAssistant = inst.Assistant
+		instCollection = inst.Collection
+	}
+	switch canonical {
+	case string(config.BuiltInGeminiVertex):
+		if proj := firstTrimmed(instProject, os.Getenv("GOOGLE_CLOUD_PROJECT")); proj != "" {
+			out["project"] = proj
+		}
+		out["location"] = firstTrimmed(instLocation, os.Getenv("GOOGLE_CLOUD_LOCATION"), config.VertexDefaultLocation)
+	case string(config.BuiltInGeminiEnterprise):
+		if proj := firstTrimmed(
+			instProject,
+			os.Getenv("SAGITTARIUS_GEMINI_ENTERPRISE_PROJECT"),
+			os.Getenv("GOOGLE_CLOUD_PROJECT"),
+			os.Getenv("CLOUDSDK_CORE_PROJECT"),
+		); proj != "" {
+			out["project"] = proj
+		}
+		out["location"] = firstTrimmed(
+			instLocation,
+			os.Getenv("SAGITTARIUS_GEMINI_ENTERPRISE_LOCATION"),
+			config.EnterpriseDefaultLocation,
+		)
+		if eng := firstTrimmed(
+			instEngine,
+			os.Getenv("SAGITTARIUS_GEMINI_ENTERPRISE_ENGINE"),
+			os.Getenv("SAGITTARIUS_GEMINI_ENTERPRISE_APP_ID"),
+		); eng != "" {
+			out["engine"] = eng
+		}
+		out["assistant"] = firstTrimmed(
+			instAssistant,
+			os.Getenv("SAGITTARIUS_GEMINI_ENTERPRISE_ASSISTANT"),
+			config.EnterpriseDefaultAssistant,
+		)
+		out["collection"] = firstTrimmed(
+			instCollection,
+			os.Getenv("SAGITTARIUS_GEMINI_ENTERPRISE_COLLECTION"),
+			config.EnterpriseDefaultCollection,
+		)
+	}
+
 	return out
+}
+
+func firstTrimmed(values ...string) string {
+	for _, v := range values {
+		if t := strings.TrimSpace(v); t != "" {
+			return t
+		}
+	}
+	return ""
 }
 
 // SystemPromptPresetID returns the preset id matching the provider's current

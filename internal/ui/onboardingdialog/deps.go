@@ -12,6 +12,10 @@ type Deps interface {
 	// empty to sign in with Application Default Credentials; project may be
 	// empty to use the key's project or GOOGLE_CLOUD_PROJECT.
 	PrepareVertex(ctx context.Context, serviceAccountJSON, project string) (providerID string, err error)
+	// PrepareGeminiEnterprise configures the Gemini Enterprise (:streamAssist)
+	// provider globally with project, location (defaults to global), and
+	// Discovery Engine app/engine ID, relying on human ADC credentials.
+	PrepareGeminiEnterprise(ctx context.Context, project, location, engine string) (providerID string, err error)
 	// PreparePreset provisions a provider from a config.ProviderPreset id
 	// (openrouter, anthropic, …), stores the key, and returns the resolved id.
 	PreparePreset(ctx context.Context, presetID, apiKey string) (providerID string, err error)

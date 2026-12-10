@@ -64,6 +64,7 @@ type ProviderItem struct {
 	IsActive             bool                  `json:"isActive"`
 	Model                string                `json:"model,omitempty"`
 	CurrentModel         string                `json:"currentModel,omitempty"`
+	CredentialStatus     string                `json:"credentialStatus,omitempty"`
 	ValidSettingKeys     []string              `json:"validSettingKeys,omitempty"`
 	EffectiveSettings    map[string]string     `json:"effectiveSettings,omitempty"`
 	GlobalSettings       map[string]string     `json:"globalSettings,omitempty"`
@@ -190,7 +191,7 @@ type ProvidersTestResult struct {
 }
 
 // OnboardingPrepareParams provisions a provider during first-run setup
-// (Kind: "gemini", "vertex", "preset", or "custom").
+// (Kind: "gemini", "vertex", "enterprise", "preset", or "custom").
 type OnboardingPrepareParams struct {
 	SessionID          string `json:"sessionId"`
 	Kind               string `json:"kind"`
@@ -199,6 +200,8 @@ type OnboardingPrepareParams struct {
 	BaseURL            string `json:"baseUrl,omitempty"`
 	ServiceAccountJSON string `json:"serviceAccountJson,omitempty"`
 	Project            string `json:"project,omitempty"`
+	Location           string `json:"location,omitempty"`
+	Engine             string `json:"engine,omitempty"`
 }
 
 // OnboardingPrepareResult returns the provisioned provider ID ready for model

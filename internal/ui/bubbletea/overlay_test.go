@@ -131,6 +131,7 @@ func (stubDialogDeps) ClearServiceAccountKey(context.Context, string) error { re
 func (stubDialogDeps) TestConnection(context.Context, string) (string, error) {
 	return "", nil
 }
+func (stubDialogDeps) SetupGuide(string) string { return "" }
 
 func newDialogModel() *model {
 	app := dialogApp{deps: stubDialogDeps{}, modelsDeps: stubModelsDeps{}}

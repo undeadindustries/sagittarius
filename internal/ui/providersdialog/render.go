@@ -72,7 +72,7 @@ func (m Model) footerHint() string {
 		return "↑/↓ select • Enter choose • a add model • Esc back"
 	case screenModels:
 		return "↑/↓ move • Space toggle • A all/none • a add • Enter save • Esc back"
-	case screenVertexGuide:
+	case screenSetupGuide:
 		return "Esc / Enter back"
 	default:
 		return "↑/↓ move • Enter select • Esc back\nProvider keys and definitions are always saved globally"
@@ -107,8 +107,14 @@ func (m Model) screenBody() string {
 		return m.renderRemove()
 	case screenModels:
 		return m.renderActivation(m.activationHeader())
-	case screenVertexGuide:
+	case screenSetupGuide:
+		if guide := m.deps.SetupGuide(m.targetID); guide != "" {
+			return m.wrap(guide)
+		}
 		eff := m.deps.EffectiveProviderSettings(m.targetID)
+		if m.targetID == enterpriseProviderID {
+			return m.wrap(provider.GeminiEnterpriseSetupGuide(eff["project"], eff["engine"]))
+		}
 		return m.wrap(provider.VertexSetupGuide(eff["project"]))
 	}
 	return ""
@@ -122,6 +128,8 @@ func (m Model) activationHeader() string {
 	switch m.targetWire {
 	case config.WireFormatGemini:
 		wire = " (Gemini native API)"
+	case config.WireFormatGeminiEnterprise:
+		wire = " (Discovery Engine :streamAssist)"
 	case config.WireFormatOpenAIChat:
 		wire = " (OpenAI-compatible)"
 	case config.WireFormatOpenAIResponses:
@@ -152,17 +160,53 @@ func (m Model) renderProviderList(entries []ProviderEntry) string {
 	return m.renderWindowedRows(labels)
 }
 
+// editHeader returns the header block printed above the edit-sheet rows,
+// ending in a trailing blank line ("\n\n") so screenBodyFixedLines can count
+// its exact newline height.
+func (m Model) editHeader() string {
+	dim := m.th.Dim
+	switch m.targetID {
+	case vertexProviderID:
+		return fmt.Sprintf("Editing %s (Google Cloud)\n", config.ProviderDisplayID(m.targetID)) +
+			dim.Render(m.wrap(vertexSetupHelp)) + "\n\n"
+	case enterpriseProviderID:
+		return fmt.Sprintf("Editing %s (Gemini Enterprise :streamAssist)\n", config.ProviderDisplayID(m.targetID)) +
+			dim.Render(m.wrap(m.enterpriseAuthStatusLine())) + "\n" +
+			dim.Render(m.wrap(enterpriseSetupHelp)) + "\n\n"
+	default:
+		return fmt.Sprintf("Editing %s (%s)\n\n", config.ProviderDisplayID(m.targetID), m.targetWire)
+	}
+}
+
+func (m Model) enterpriseAuthStatusLine() string {
+	status := ""
+	if p, ok := m.findProvider(m.targetID); ok {
+		status = p.CredentialStatus
+	}
+	if status == "" {
+		if currentValue(m.deps.ProviderSettings(m.targetID, config.ScopeGlobal), "credentialsFile") != "" {
+			status = "file"
+		} else {
+			status = "missing"
+		}
+	}
+	switch status {
+	case "file":
+		return "Human credentials: user credentials file (credentialsFile) — or gcloud auth application-default login."
+	case "adc":
+		return "Human credentials: Application Default Credentials active (gcloud auth application-default login)."
+	default:
+		return "Human credentials: not detected — run gcloud auth application-default login."
+	}
+}
+
 // renderEdit labels each row with where its value comes from: "= v" when set
 // in the selected scope, "(global: v)" when a project view inherits it, and
 // "(default: v)" otherwise. In the project view, rows that always save
 // globally are tagged so a project edit never silently lands elsewhere.
 func (m Model) renderEdit() string {
 	dim := m.th.Dim
-	header := fmt.Sprintf("Editing %s (%s)\n\n", config.ProviderDisplayID(m.targetID), m.targetWire)
-	if m.targetID == vertexProviderID {
-		header = fmt.Sprintf("Editing %s (Google Cloud)\n", config.ProviderDisplayID(m.targetID)) +
-			dim.Render(m.wrap(vertexSetupHelp)) + "\n\n"
-	}
+	header := m.editHeader()
 	values := m.deps.ProviderSettings(m.targetID, m.scope())
 	var inherited map[string]string
 	projectView := m.scopeScreen() && m.scope() == config.ScopeProject
@@ -208,7 +252,7 @@ func globalOnlyItem(item editItem) bool {
 		return true
 	case editOverride:
 		switch item.key {
-		case "baseUrl", "wireFormat", "workspaceId", "project", "location", "credentialsFile":
+		case "baseUrl", "wireFormat", "workspaceId", "project", "location", "credentialsFile", "engine", "assistant", "collection":
 			return true
 		}
 	}
@@ -220,6 +264,12 @@ func globalOnlyItem(item editItem) bool {
 const vertexSetupHelp = "Needs the Vertex AI API enabled in the project and the Vertex AI User role " +
 	"(roles/aiplatform.user) for the signing account. Sign in with a pasted service account key, " +
 	"a key file (credentialsFile), or gcloud auth application-default login. Location defaults to global."
+
+// enterpriseSetupHelp summarizes the human OAuth + Discovery Engine setup
+// required to consume a per-user Gemini Enterprise seat license.
+const enterpriseSetupHelp = "Uses your human Google login to consume a per-user Gemini Enterprise seat license " +
+	"(service accounts cannot hold seat licenses). Needs Discovery Engine API plus " +
+	"roles/discoveryengine.agentspaceUser and roles/serviceusage.serviceUsageConsumer."
 
 // presetLabel returns the display label for the provider's current system prompt
 // preset, or "custom" when its personality/variant matches no preset.

@@ -390,6 +390,7 @@ func buildProvidersListResult(ms *managedSession, deps providersdialog.Deps) pro
 			IsActive:             e.IsActive,
 			Model:                e.Model,
 			CurrentModel:         deps.CurrentModel(e.ID),
+			CredentialStatus:     e.CredentialStatus,
 			ValidSettingKeys:     deps.ValidSettingKeys(e.ID),
 			EffectiveSettings:    deps.EffectiveProviderSettings(e.ID),
 			GlobalSettings:       deps.ProviderSettings(e.ID, config.ScopeGlobal),
@@ -923,6 +924,8 @@ func (s *Server) handleOnboardingPrepare(ctx context.Context, raw json.RawMessag
 			providerID, pErr = deps.PrepareGemini(ctx, in.APIKey)
 		case "vertex", "gemini-vertex":
 			providerID, pErr = deps.PrepareVertex(ctx, in.ServiceAccountJSON, in.Project)
+		case "enterprise", "gemini-enterprise", "agentspace":
+			providerID, pErr = deps.PrepareGeminiEnterprise(ctx, in.Project, in.Location, in.Engine)
 		case "preset":
 			providerID, pErr = deps.PreparePreset(ctx, in.PresetID, in.APIKey)
 		case "custom":

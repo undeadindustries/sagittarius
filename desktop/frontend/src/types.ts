@@ -369,6 +369,7 @@ export interface ProviderItem {
   projectActiveModels?: string[];
   systemPromptPresetId?: string;
   customDef?: CustomProviderFields;
+  credentialStatus?: string;
 }
 
 export interface ProvidersCurateResult {

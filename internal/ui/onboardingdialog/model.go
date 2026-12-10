@@ -29,6 +29,9 @@ const (
 	screenManualModel
 	screenVertexKey
 	screenVertexProject
+	screenEnterpriseProject
+	screenEnterpriseLocation
+	screenEnterpriseEngine
 )
 
 type choiceKind int
@@ -38,6 +41,7 @@ const (
 	choiceKindPreset
 	choiceKindCustom
 	choiceKindVertex
+	choiceKindEnterprise
 )
 
 // onboardChoice is one row on the connect-method screen: Gemini (native), a
@@ -52,18 +56,26 @@ type onboardChoice struct {
 	defaultModel string
 }
 
-// buildChoices assembles the ordered connect-method list: Gemini first, then
-// every provider preset, then the custom (blank) flow.
+// buildChoices assembles the ordered connect-method list: Gemini, Vertex AI,
+// Gemini Enterprise, every provider preset, then the custom (blank) flow.
 func buildChoices() []onboardChoice {
-	choices := make([]onboardChoice, 0, len(config.ProviderPresets)+2)
-	choices = append(choices, onboardChoice{
-		kind:  choiceKindGemini,
-		label: "Gemini — Google AI API key",
-	}, onboardChoice{
-		kind:         choiceKindVertex,
-		label:        "Vertex AI (Google Cloud, Gemini Enterprise): service account or gcloud login",
-		defaultModel: config.BuiltInProviders[config.BuiltInGeminiVertex].DefaultModel,
-	})
+	choices := make([]onboardChoice, 0, len(config.ProviderPresets)+4)
+	choices = append(choices,
+		onboardChoice{
+			kind:  choiceKindGemini,
+			label: "Gemini — Google AI API key",
+		},
+		onboardChoice{
+			kind:         choiceKindVertex,
+			label:        "Google Cloud Vertex AI (pay-as-you-go)",
+			defaultModel: config.BuiltInProviders[config.BuiltInGeminiVertex].DefaultModel,
+		},
+		onboardChoice{
+			kind:         choiceKindEnterprise,
+			label:        "Google Gemini Enterprise (Standard / Plus license)",
+			defaultModel: config.BuiltInProviders[config.BuiltInGeminiEnterprise].DefaultModel,
+		},
+	)
 	for _, p := range config.ProviderPresets {
 		choices = append(choices, onboardChoice{
 			kind:         choiceKindPreset,
@@ -111,6 +123,11 @@ type Model struct {
 	// vertexKey holds the pasted service-account JSON between the key and
 	// project steps; it is cleared once handed to PrepareVertex.
 	vertexKey string
+	// enterpriseProject, enterpriseLocation, and enterpriseEngine hold inputs
+	// across the 3-step Gemini Enterprise setup flow.
+	enterpriseProject  string
+	enterpriseLocation string
+	enterpriseEngine   string
 	// defaultModel carries the chosen preset's default so the model step can
 	// offer it when discovery returns nothing.
 	defaultModel string
@@ -262,7 +279,7 @@ func (m Model) moveCursor(delta int) Model {
 
 func (m Model) back() Model {
 	switch m.screen {
-	case screenAPIKey, screenCustomURL, screenVertexKey:
+	case screenAPIKey, screenCustomURL, screenVertexKey, screenEnterpriseProject:
 		m.screen = screenChoose
 		m.errMsg = ""
 		m.vertexKey = ""
@@ -272,6 +289,24 @@ func (m Model) back() Model {
 		m.errMsg = ""
 		m.input = freshSecretInput(m.th)
 		m.info = vertexKeyInfo
+		m.syncInputWidth()
+	case screenEnterpriseLocation:
+		m.screen = screenEnterpriseProject
+		m.errMsg = ""
+		m.input = freshInput(m.th, "project id (e.g. my-enterprise-project)")
+		m.input.SetValue(m.enterpriseProject)
+		m.info = enterpriseProjectInfo
+		m.syncInputWidth()
+	case screenEnterpriseEngine:
+		m.screen = screenEnterpriseLocation
+		m.errMsg = ""
+		m.input = freshInput(m.th, "location (default: global)")
+		loc := m.enterpriseLocation
+		if loc == "" {
+			loc = config.EnterpriseDefaultLocation
+		}
+		m.input.SetValue(loc)
+		m.info = enterpriseLocationInfo
 		m.syncInputWidth()
 	case screenCustomKey:
 		m.screen = screenCustomURL
@@ -310,6 +345,11 @@ func (m Model) activate() (Model, tea.Cmd) {
 			m.screen = screenVertexKey
 			m.input = freshSecretInput(m.th)
 			m.info = vertexKeyInfo
+		case choiceKindEnterprise:
+			m.screen = screenEnterpriseProject
+			m.input = freshInput(m.th, "project id (e.g. my-enterprise-project)")
+			m.input.SetValue(m.enterpriseProject)
+			m.info = enterpriseProjectInfo
 		case choiceKindPreset:
 			m.screen = screenAPIKey
 			m.input = freshSecretInput(m.th)
@@ -341,7 +381,7 @@ func (m Model) activate() (Model, tea.Cmd) {
 	case screenVertexKey:
 		m.vertexKey = strings.TrimSpace(m.input.Value())
 		m.screen = screenVertexProject
-		m.input = freshInput(m.th, "project id (e.g. team-gemini-enterprise)")
+		m.input = freshInput(m.th, "project id (e.g. my-gcp-project)")
 		m.info = "Google Cloud project to bill. Leave blank to use the key's project or GOOGLE_CLOUD_PROJECT."
 		m.errMsg = ""
 		m.syncInputWidth()
@@ -353,6 +393,50 @@ func (m Model) activate() (Model, tea.Cmd) {
 			return m, nil
 		}
 		m.vertexKey = ""
+		return m.beginDiscover(id)
+	case screenEnterpriseProject:
+		proj := strings.TrimSpace(m.input.Value())
+		if proj == "" {
+			m.errMsg = "Project ID is required."
+			return m, nil
+		}
+		m.enterpriseProject = proj
+		m.screen = screenEnterpriseLocation
+		m.input = freshInput(m.th, "location (default: global)")
+		loc := m.enterpriseLocation
+		if loc == "" {
+			loc = config.EnterpriseDefaultLocation
+		}
+		m.input.SetValue(loc)
+		m.info = enterpriseLocationInfo
+		m.errMsg = ""
+		m.syncInputWidth()
+		return m, nil
+	case screenEnterpriseLocation:
+		loc := strings.TrimSpace(m.input.Value())
+		if loc == "" {
+			loc = config.EnterpriseDefaultLocation
+		}
+		m.enterpriseLocation = loc
+		m.screen = screenEnterpriseEngine
+		m.input = freshInput(m.th, "app / engine id (e.g. my-enterprise-app)")
+		m.input.SetValue(m.enterpriseEngine)
+		m.info = enterpriseEngineInfo
+		m.errMsg = ""
+		m.syncInputWidth()
+		return m, nil
+	case screenEnterpriseEngine:
+		eng := strings.TrimSpace(m.input.Value())
+		if eng == "" {
+			m.errMsg = "App / Engine ID is required."
+			return m, nil
+		}
+		m.enterpriseEngine = eng
+		id, err := m.deps.PrepareGeminiEnterprise(m.ctx, m.enterpriseProject, m.enterpriseLocation, eng)
+		if err != nil {
+			m.errMsg = err.Error()
+			return m, nil
+		}
 		return m.beginDiscover(id)
 	case screenModels:
 		return m.selectModel()
@@ -380,6 +464,12 @@ func (m Model) submitManualModel() (Model, tea.Cmd) {
 // vertexKeyInfo explains the Vertex AI sign-in choices on the key step.
 const vertexKeyInfo = "Paste a service account key (JSON) with the Vertex AI User role, " +
 	"or leave blank and press Enter to use gcloud auth application-default login."
+
+const (
+	enterpriseProjectInfo  = "Google Cloud project hosting your Gemini Enterprise app. Sign in as a licensed user with gcloud auth application-default login."
+	enterpriseLocationInfo = "Discovery Engine multi-region (global, us, or eu). Press Enter to accept global."
+	enterpriseEngineInfo   = "App / Engine ID from Google Cloud Console -> Gemini Enterprise -> Apps."
+)
 
 // presetKeyInfo builds the API-key prompt for the chosen preset, appending its
 // caveat note when present.

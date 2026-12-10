@@ -423,12 +423,14 @@ export const rpc = {
 
   onboardingPrepare(params: {
     sessionId: string;
-    kind: "gemini" | "vertex" | "preset" | "custom";
+    kind: "gemini" | "vertex" | "enterprise" | "preset" | "custom";
     presetId?: string;
     apiKey?: string;
     baseUrl?: string;
     serviceAccountJson?: string;
     project?: string;
+    location?: string;
+    engine?: string;
   }): Promise<{ providerId: string }> {
     return invoke<{ providerId: string }>("OnboardingPrepare", params);
   },

@@ -33,7 +33,7 @@ const (
 	screenModels
 	screenModelsAdd
 	screenSetServiceAccount
-	screenVertexGuide
+	screenSetupGuide
 )
 
 // editKind classifies an editable row on the edit sheet.
@@ -53,12 +53,16 @@ const (
 	editServiceAccount // paste a Vertex AI service-account key
 	editUseADC         // drop the stored key; use the key file or ADC
 	editTestConnection // check credentials, project, role, and model
-	editVertexGuide    // show gcloud ADC & Service Account setup guide
+	editSetupGuide     // show gcloud ADC / IAM setup guide
 )
 
-// vertexProviderID is the canonical id of the Vertex AI provider, whose edit
-// sheet signs in with Google credentials instead of an API key.
-var vertexProviderID = string(config.BuiltInGeminiVertex)
+// vertexProviderID and enterpriseProviderID are the canonical ids of the
+// Google Cloud built-in providers that sign in with Google credentials instead
+// of an API key.
+var (
+	vertexProviderID     = string(config.BuiltInGeminiVertex)
+	enterpriseProviderID = string(config.BuiltInGeminiEnterprise)
+)
 
 type editItem struct {
 	label string
@@ -429,7 +433,7 @@ func (m Model) handleKey(msg tea.KeyMsg) (Model, tea.Cmd) {
 		return m.handleAddKey(msg)
 	case screenRemove:
 		return m.handleRemoveKey(msg)
-	case screenVertexGuide:
+	case screenSetupGuide:
 		switch msg.String() {
 		case "esc", "enter", "q":
 			m.screen = screenEdit
@@ -793,14 +797,22 @@ func (m Model) handleRemoveResult(msg removeResultMsg) (Model, tea.Cmd) {
 }
 
 func (m Model) buildEditItems(p ProviderEntry) []editItem {
-	items := []editItem{{label: "Set API key", kind: editAPIKey}}
-	if p.ID == vertexProviderID {
+	var items []editItem
+	switch p.ID {
+	case vertexProviderID:
 		items = []editItem{
 			{label: "Paste service account key (JSON)", kind: editServiceAccount},
 			{label: "Use key file or gcloud login instead (remove stored key)", kind: editUseADC},
 			{label: "Test connection", kind: editTestConnection},
-			{label: "Setup guide (gcloud & IAM steps)", kind: editVertexGuide},
+			{label: "Setup guide (gcloud & IAM steps)", kind: editSetupGuide},
 		}
+	case enterpriseProviderID:
+		items = []editItem{
+			{label: "Test connection", kind: editTestConnection},
+			{label: "Setup guide (gcloud ADC & IAM steps)", kind: editSetupGuide},
+		}
+	default:
+		items = []editItem{{label: "Set API key", kind: editAPIKey}}
 	}
 	items = append(items, editItem{label: "Manage models (activate/deactivate)", kind: editModel, key: "model"})
 
@@ -873,8 +885,8 @@ func (m Model) selectEdit() (Model, tea.Cmd) {
 		return m.runCredentialAction("Testing connection…", func(ctx context.Context) (string, error) {
 			return m.deps.TestConnection(ctx, m.targetID)
 		})
-	case editVertexGuide:
-		m.screen = screenVertexGuide
+	case editSetupGuide:
+		m.screen = screenSetupGuide
 		return m, nil
 	case editModel:
 		// Open the activation screen for this provider: discover its models and
@@ -899,9 +911,10 @@ func (m Model) selectEdit() (Model, tea.Cmd) {
 		m.info = "wireFormat → " + string(next)
 		return m, nil
 	case editToggleBool:
-		// Toggle enableTools in place against the effective current value.
+		// Toggle boolean override in place against the effective current value.
+		defaultVal := m.targetID != enterpriseProviderID
 		var next string
-		if currentBool(m.deps.EffectiveProviderSettings(m.targetID), item.key, true) {
+		if currentBool(m.deps.EffectiveProviderSettings(m.targetID), item.key, defaultVal) {
 			next = "false"
 		} else {
 			next = "true"

@@ -75,7 +75,7 @@ func (m Model) screenBodyFixedLines() int {
 	// row budget in visibleListRows is correct for the row-scrolling screens.
 	switch m.screen {
 	case screenEdit:
-		return 2 // "Editing X (wire)" header + blank line
+		return strings.Count(m.editHeader(), "\n")
 	case screenEditPicker:
 		return 2 // picker title + blank line
 	default:
