@@ -1284,7 +1284,7 @@ func (r *Runner) RunTurnParts(ctx context.Context, promptIn ui.Prompt) (<-chan u
 
 	for _, img := range images {
 		normMIME := promptimg.NormalizeMIME(img.MIMEType)
-		if err := promptimg.Validate(normMIME, len(img.Data)); err != nil {
+		if err := promptimg.ValidateInline(normMIME, len(img.Data)); err != nil {
 			r.turnActive.Store(false)
 			ch := make(chan ui.StreamEvent, 2)
 			ch <- ui.StreamEvent{Type: ui.StreamError, Err: err}

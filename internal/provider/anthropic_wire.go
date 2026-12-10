@@ -427,8 +427,13 @@ func messagesToAnthropicMessages(messages []Message, keepReasoningHistory bool) 
 					if mediaType == "" {
 						mediaType = "image/png"
 					}
+					blockType := "image"
+					if strings.EqualFold(mediaType, "application/pdf") {
+						blockType = "document"
+						mediaType = "application/pdf"
+					}
 					texts = append(texts, anthropicContentBlock{
-						Type: "image",
+						Type: blockType,
 						Source: &anthropicImageSource{
 							Type:      "base64",
 							MediaType: mediaType,

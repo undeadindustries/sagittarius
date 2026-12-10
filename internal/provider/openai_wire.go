@@ -40,6 +40,12 @@ type openAIContentPart struct {
 	Type     string          `json:"type"`
 	Text     string          `json:"text,omitempty"`
 	ImageURL *openAIImageURL `json:"image_url,omitempty"`
+	File     *openAIFilePart `json:"file,omitempty"`
+}
+
+type openAIFilePart struct {
+	Filename string `json:"filename,omitempty"`
+	FileData string `json:"file_data"`
 }
 
 type openAIImageURL struct {

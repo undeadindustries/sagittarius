@@ -61,7 +61,7 @@ const (
 	EnterpriseSourceADC  = "Application Default Credentials"
 
 	errEnterpriseServiceAccountRejected = "gemini Enterprise requires human user OAuth/ADC credentials (service accounts cannot consume a per-user Gemini Enterprise license); run 'gcloud auth application-default login'"
-	errEnterpriseInlineImageUnsupported = "gemini Enterprise streamAssist adapter does not support inline image attachments; use @file paths for text files"
+	errEnterpriseInlineImageUnsupported = "gemini Enterprise streamAssist adapter does not support inline image attachments (or PDFs); attach text/HTML/code files or use @file paths"
 
 	maxEnterpriseErrorBodyBytes         = 64 * 1024
 	maxEnterpriseSSEScannerBytes        = 2 * 1024 * 1024

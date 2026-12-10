@@ -4664,3 +4664,177 @@ mark.sag-fuzzy-hit {
     grid-template-columns: 1fr;
   }
 }
+
+/* --- Left Panel: 5-State Session Dot, Host Dividers & Right-Justified Dates --- */
+
+.sag-dot-done {
+  background-color: var(--sag-green, #5fd787);
+}
+
+.sag-dot-waiting {
+  background-color: var(--sag-yellow, #ffd75f);
+  box-shadow: 0 0 5px rgba(255, 215, 95, 0.45);
+}
+
+.sag-dot-error {
+  background-color: var(--sag-red, #ff5f87);
+  box-shadow: 0 0 5px rgba(255, 95, 135, 0.45);
+}
+
+@keyframes sag-dot-gradient {
+  0% {
+    background-position: 0% 50%;
+    box-shadow: 0 0 6px rgba(71, 150, 228, 0.6);
+  }
+  33% {
+    background-position: 50% 100%;
+    box-shadow: 0 0 7px rgba(132, 122, 206, 0.65);
+  }
+  66% {
+    background-position: 100% 50%;
+    box-shadow: 0 0 7px rgba(195, 103, 127, 0.65);
+  }
+  100% {
+    background-position: 0% 50%;
+    box-shadow: 0 0 6px rgba(95, 215, 175, 0.6);
+  }
+}
+
+.sag-dot-working {
+  width: 0.56rem;
+  height: 0.56rem;
+  background: linear-gradient(135deg, #4796e4, #847ace, #c3677f, #5fd7af, #4796e4);
+  background-size: 320% 320%;
+  animation: sag-dot-gradient 3.8s ease-in-out infinite;
+}
+
+[data-sag-theme="greyscale"] .sag-dot-working {
+  background: linear-gradient(135deg, #ffffff, #8a8a8a, #d4d4d4, #ffffff);
+  background-size: 300% 300%;
+  box-shadow: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .sag-dot-working {
+    animation: none;
+    background-position: 50% 50%;
+  }
+}
+
+.sag-host-section-sep {
+  margin-top: 0.65rem;
+  padding-top: 0.7rem;
+  border-top: 1px solid var(--sag-border-strong, rgba(255, 255, 255, 0.14));
+}
+
+.sag-session-sub {
+  display: flex;
+  align-items: baseline;
+  gap: 0.5rem;
+  min-width: 0;
+  width: 100%;
+}
+
+.sag-session-sub-meta {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sag-session-sub-date {
+  margin-left: auto;
+  flex-shrink: 0;
+  text-align: right;
+  white-space: nowrap;
+}
+
+/* --- Universal Attach Modal & Attachment Chips --- */
+
+.sag-dialog-attach {
+  width: min(520px, 92vw);
+  padding: 1.25rem;
+  border-radius: 0.85rem;
+  border: 1px solid var(--sag-border);
+  background: var(--sag-bg-elevated, #161822);
+  color: var(--bs-body-color, #e6edf3);
+}
+
+.sag-dialog-attach::backdrop {
+  background: rgba(8, 10, 16, 0.68);
+  backdrop-filter: blur(3px);
+}
+
+.sag-attach-modal-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 0.75rem;
+  margin-bottom: 1rem;
+}
+
+.sag-attach-dropzone {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  min-height: 230px;
+  padding: 2rem 1.5rem;
+  border: 1.5px dashed var(--sag-border-strong, rgba(255, 255, 255, 0.22));
+  border-radius: 0.75rem;
+  background: var(--sag-bg-surface, rgba(255, 255, 255, 0.02));
+  transition: border-color 140ms ease, background-color 140ms ease;
+}
+
+.sag-attach-dropzone.is-dragover,
+.sag-attach-dropzone.file-drop-target-active {
+  border-color: var(--sag-accent, #847ace);
+  background: rgba(132, 122, 206, 0.12);
+}
+
+.sag-composer-wrap.file-drop-target-active {
+  outline: 1.5px dashed var(--sag-accent, #847ace);
+  outline-offset: -3px;
+}
+
+.sag-attach-upload-icon {
+  color: var(--sag-accent, #847ace);
+  opacity: 0.9;
+}
+
+.sag-attach-hint {
+  max-width: 38ch;
+  line-height: 1.35;
+}
+
+.sag-attach-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
+  max-width: 240px;
+  padding: 0.25rem 0.5rem 0.25rem 0.35rem;
+  border-radius: 0.45rem;
+  border: 1px solid var(--sag-border);
+  background: var(--sag-bg-surface, #1a1d29);
+}
+
+.sag-attach-chip-name {
+  min-width: 0;
+  max-width: 165px;
+}
+
+.sag-attach-type-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0.12rem 0.38rem;
+  border-radius: 0.3rem;
+  font-size: 0.65rem;
+  font-weight: 700;
+  letter-spacing: 0.03em;
+  font-family: var(--bs-font-monospace, monospace);
+  background: rgba(132, 122, 206, 0.2);
+  color: var(--bs-body-color, #e6edf3);
+  flex-shrink: 0;
+}

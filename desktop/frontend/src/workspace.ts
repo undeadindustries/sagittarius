@@ -1,3 +1,10 @@
+import {
+  attachmentChipInfo,
+  browserFileToContentBlock,
+  extractClipboardFiles,
+  openAttachModal,
+  type AttachModalHandle,
+} from "./attach_modal.ts";
 import { RightPanel } from "./right_panel.ts";
 import { listLeaves, normalizePersistedLayout, type EditorGroupId } from "./split_tree.ts";
 import { ChangesTab, type ChangesOpenTarget } from "./changes_tab.ts";
@@ -59,7 +66,7 @@ import {
   formatMetricsSummary,
   formatProjectLabel,
   formatProviderModelLabel,
-  formatSessionSubtitle,
+  formatSessionSubtitleParts,
   groupPromptPresets,
   looksLikeUnifiedDiff,
   modelEffortOptions,
@@ -111,6 +118,7 @@ import {
   applyDaemonEvent,
   applySnapshotToSession,
   applyStatusSnapshot,
+  computeSessionDotState,
   effectiveShowThinking,
   HISTORY_LOAD_ALL_MAX,
   HISTORY_MAX_PAGE_LIMIT,
@@ -172,7 +180,6 @@ export interface WorkspaceCallbacks {
   openDialog: (name: DialogName) => void;
 }
 
-const MAX_IMAGE_BYTES = 5 * 1024 * 1024;
 /** How long a go to definition waits for the target file tab to load. */
 const LSP_OPEN_FILE_TIMEOUT_MS = 5_000;
 const PTY_WAITING_TEXT = "(waiting for terminal output...)";
@@ -396,6 +403,7 @@ export class WorkspaceController {
   private popoverPromptsData: PromptsListResult | null = null;
 
   private attachedImages: ContentBlock[] = [];
+  private activeAttachModal: AttachModalHandle | null = null;
   private completions: CompleteItem[] = [];
   private completionReplaceFrom = 0;
   private completionIndex = 0;
@@ -687,6 +695,20 @@ export class WorkspaceController {
     });
     rpc.onFilesDropped((ev) => {
       void this.explorerActions.handleNativeFilesDropped(ev);
+    });
+    rpc.onPromptAttachmentsDropped((ev) => {
+      if (ev.error) {
+        this.showToast(ev.error, true);
+        return;
+      }
+      if (ev.blocks && ev.blocks.length > 0) {
+        this.attachedImages.push(...ev.blocks);
+        this.renderComposerControls();
+        if (this.activeAttachModal?.isOpen()) {
+          this.activeAttachModal.close();
+        }
+        this.composerInput.focus();
+      }
     });
     rpc.onUploadProgress((ev) => {
       this.explorerActions.handleUploadProgress(ev);
@@ -2307,12 +2329,12 @@ export class WorkspaceController {
     });
 
     const attachBtn = btn(
-      "Attach Image",
+      "Attach",
       "btn btn-sm btn-outline-secondary",
       () => {
-        void this.onPickImages();
+        this.onOpenAttachModal();
       },
-      { title: "Attach PNG, JPEG, WebP, or GIF image (max 5 MiB)" },
+      { title: "Attach images, PDFs, HTML, code, text, or binary files (max 5 MiB)" },
     );
     this.cancelBtn = btn(
       CANCEL_LABEL_STOP,
@@ -2332,22 +2354,45 @@ export class WorkspaceController {
       className: "sag-composer-bar",
     });
 
-    const composerFooter = el("footer", { className: "sag-composer-wrap" }, [
-      this.completionsEl,
-      this.postureStripEl,
-      this.attachmentsEl,
-      this.queuedEl,
-      composerLabel,
-      el("div", { className: "d-flex gap-2 align-items-end" }, [
-        this.composerInput,
-        el("div", { className: "d-flex flex-column gap-1" }, [
-          attachBtn,
-          this.cancelBtn,
-          this.sendBtn,
+    const composerFooter = el(
+      "footer",
+      {
+        className: "sag-composer-wrap",
+        attrs: {
+          "data-file-drop-target": "",
+          "data-attach-drop": "true",
+        },
+      },
+      [
+        this.completionsEl,
+        this.postureStripEl,
+        this.attachmentsEl,
+        this.queuedEl,
+        composerLabel,
+        el("div", { className: "d-flex gap-2 align-items-end" }, [
+          this.composerInput,
+          el("div", { className: "d-flex flex-column gap-1" }, [
+            attachBtn,
+            this.cancelBtn,
+            this.sendBtn,
+          ]),
         ]),
-      ]),
-      this.statusFooterEl,
-    ]);
+        this.statusFooterEl,
+      ],
+    );
+    composerFooter.addEventListener("dragover", (ev) => {
+      if (ev.dataTransfer?.types.includes("Files")) {
+        ev.preventDefault();
+        ev.dataTransfer.dropEffect = "copy";
+      }
+    });
+    composerFooter.addEventListener("drop", (ev) => {
+      const dropped = ev.dataTransfer?.files ? Array.from(ev.dataTransfer.files) : [];
+      if (dropped.length > 0) {
+        ev.preventDefault();
+        void this.attachBrowserFiles(dropped);
+      }
+    });
 
     this.loadingLabelEl = el("span", { className: "sag-loading-label", text: "Loading…" });
     this.loadingEl = el(
@@ -3066,6 +3111,7 @@ export class WorkspaceController {
       const projHostId = proj.hostId ?? "";
       const hostKey = hostCollapseKey(projHostId);
       if (this.remoteHosts.length > 0 && projHostId !== lastGroupHost) {
+        const isFirstHostGroup = lastGroupHost === "__none__";
         lastGroupHost = projHostId;
         const hostMeta = projHostId ? this.remoteHosts.find((h) => h.id === projHostId) : undefined;
         const groupTitle = projHostId
@@ -3093,18 +3139,26 @@ export class WorkspaceController {
         hostToggle.addEventListener("click", () => {
           this.toggleHostCollapsed(hostKey);
         });
-        const groupHeader = el("div", { className: "sag-host-section-label" }, [
-          hostToggle,
-          ...(projHostId
-            ? [
-                btn(
-                  "Browse…",
-                  "btn btn-sm btn-link text-info text-decoration-none p-0 small",
-                  () => this.openRemoteBrowseDialog(projHostId),
-                ),
-              ]
-            : []),
-        ]);
+        const groupHeader = el(
+          "div",
+          {
+            className: isFirstHostGroup
+              ? "sag-host-section-label"
+              : "sag-host-section-label sag-host-section-sep",
+          },
+          [
+            hostToggle,
+            ...(projHostId
+              ? [
+                  btn(
+                    "Browse…",
+                    "btn btn-sm btn-link text-info text-decoration-none p-0 small",
+                    () => this.openRemoteBrowseDialog(projHostId),
+                  ),
+                ]
+              : []),
+          ],
+        );
         this.sidebarListEl.appendChild(groupHeader);
       }
       if (this.remoteHosts.length > 0 && this.collapsedHosts.has(hostKey)) {
@@ -3218,24 +3272,44 @@ export class WorkspaceController {
           const isTemp = Boolean(s.temporary || localState?.handle.status.temporary);
           const isArchived = Boolean(s.archived);
           const titleText = s.title || (isTemp ? "Temporary chat" : "New chat");
-          const subText = formatSessionSubtitle(s);
+          const subParts = formatSessionSubtitleParts(s);
+          const dotState = computeSessionDotState(s, localState);
+
+          let dotEl: HTMLElement;
+          if (dotState === "disconnected") {
+            dotEl = el("span", {
+              className: "text-secondary small",
+              text: "○",
+              attrs: { "aria-hidden": "true" },
+            });
+          } else {
+            const dotClass =
+              dotState === "working"
+                ? "sag-live-dot sag-dot-working"
+                : dotState === "waiting"
+                  ? "sag-live-dot sag-dot-waiting"
+                  : dotState === "error"
+                    ? "sag-live-dot sag-dot-error"
+                    : "sag-live-dot sag-dot-done";
+            const baseDotTitle =
+              dotState === "working"
+                ? "Working"
+                : dotState === "waiting"
+                  ? "Waiting for your input"
+                  : dotState === "error"
+                    ? "Last turn ended with an error"
+                    : "Connected and ready";
+            dotEl = el("span", {
+              className: dotClass,
+              title: isTemp
+                ? `${baseDotTitle} (temporary chat, deleted when closed)`
+                : baseDotTitle,
+              attrs: { "aria-hidden": "true" },
+            });
+          }
 
           const titleRowChildren: HTMLElement[] = [
-            s.live
-              ? el("span", {
-                  className: isTemp ? "sag-live-dot sag-temp-dot" : "sag-live-dot",
-                  title: isTemp
-                    ? "Temporary chat, deleted when closed"
-                    : isBusy
-                      ? "Turn running"
-                      : "Live in daemon",
-                  attrs: { "aria-hidden": "true" },
-                })
-              : el("span", {
-                  className: "text-secondary small",
-                  text: "○",
-                  attrs: { "aria-hidden": "true" },
-                }),
+            dotEl,
             el("span", {
               className: isTemp
                 ? "small text-truncate fw-medium fst-italic"
@@ -3249,7 +3323,7 @@ export class WorkspaceController {
               el("span", {
                 className: "sag-approval-tag ms-auto flex-shrink-0",
                 text: pendingCount > 1 ? `Approval (${pendingCount})` : "Approval",
-                title: "Tool approval waiting for your response",
+                title: "Waiting for your response",
               }),
             );
           }
@@ -3265,12 +3339,30 @@ export class WorkspaceController {
           const rowContent: HTMLElement[] = [
             el("div", { className: "d-flex align-items-center gap-2" }, titleRowChildren),
           ];
-          if (subText) {
+          if (subParts.meta || subParts.date) {
+            const subChildren: HTMLElement[] = [];
+            if (subParts.meta) {
+              subChildren.push(
+                el("span", {
+                  className: "sag-session-sub-meta",
+                  text: subParts.meta,
+                }),
+              );
+            }
+            if (subParts.date) {
+              subChildren.push(
+                el("span", {
+                  className: "sag-session-sub-date",
+                  text: subParts.date,
+                }),
+              );
+            }
             rowContent.push(
-              el("div", {
-                className: "text-secondary small text-truncate font-monospace",
-                text: subText,
-              }),
+              el(
+                "div",
+                { className: "sag-session-sub text-secondary small font-monospace" },
+                subChildren,
+              ),
             );
           }
 
@@ -5989,7 +6081,7 @@ export class WorkspaceController {
               ? [
                   el("span", {
                     className: "badge text-bg-info",
-                    text: `${item.imageCount} image(s)`,
+                    text: `${item.imageCount} ${item.imageCount === 1 ? "attachment" : "attachments"}`,
                   }),
                 ]
               : []),
@@ -6555,25 +6647,36 @@ export class WorkspaceController {
     } else {
       this.attachmentsEl.hidden = false;
       this.attachedImages.forEach((img, idx) => {
+        const info = attachmentChipInfo(img, idx);
+        const previewNodes: HTMLElement[] = info.isImage
+          ? [
+              el("img", {
+                className: "sag-attach-thumb",
+                attrs: {
+                  src: `data:${img.mimeType ?? "image/png"};base64,${img.data ?? ""}`,
+                  alt: info.label,
+                  width: "40",
+                  height: "40",
+                },
+              }),
+            ]
+          : [
+              el("span", {
+                className: "sag-attach-type-badge",
+                text: info.badge,
+              }),
+            ];
         const chip = el(
           "div",
           {
-            className:
-              "d-flex align-items-center gap-2 bg-dark border border-secondary rounded p-1 pe-2",
+            className: "sag-attach-chip",
+            title: info.label,
           },
           [
-            el("img", {
-              className: "sag-attach-thumb",
-              attrs: {
-                src: `data:${img.mimeType ?? "image/png"};base64,${img.data ?? ""}`,
-                alt: img.text || `Attached image ${idx + 1}`,
-                width: "48",
-                height: "48",
-              },
-            }),
+            ...previewNodes,
             el("span", {
-              className: "small text-truncate",
-              text: img.text || `image-${idx + 1}`,
+              className: "sag-attach-chip-name small text-truncate",
+              text: info.label,
             }),
             btn(
               "×",
@@ -6582,7 +6685,7 @@ export class WorkspaceController {
                 this.attachedImages.splice(idx, 1);
                 this.renderComposerControls();
               },
-              { "aria-label": "Remove attached image" },
+              { "aria-label": `Remove attachment ${info.label}` },
             ),
           ],
         );
@@ -7741,32 +7844,36 @@ export class WorkspaceController {
     }
   }
 
-  private async onPickImages(): Promise<void> {
+  private onOpenAttachModal(): void {
+    if (this.activeAttachModal?.isOpen()) {
+      return;
+    }
+    this.activeAttachModal = openAttachModal({
+      onBrowse: () => this.pickNativeAttachments(),
+      onBrowserFiles: (files) => this.attachBrowserFiles(files),
+    });
+  }
+
+  private async pickNativeAttachments(): Promise<boolean> {
     try {
-      const picked = await rpc.pickPromptImages();
+      const picked = await rpc.pickPromptAttachments();
       if (picked && picked.length > 0) {
         this.attachedImages.push(...picked);
         this.renderComposerControls();
+        return true;
       }
+      return false;
     } catch (err) {
       this.showToast(formatError(err), true);
+      return false;
     }
   }
 
   private onComposerPaste(ev: ClipboardEvent): void {
-    const items = ev.clipboardData?.items;
-    if (!items) return;
-    const imageFiles: File[] = [];
-    for (let i = 0; i < items.length; i++) {
-      const item = items[i];
-      if (item && item.type.startsWith("image/")) {
-        const f = item.getAsFile();
-        if (f) imageFiles.push(f);
-      }
-    }
-    if (imageFiles.length > 0) {
+    const pastedFiles = extractClipboardFiles(ev.clipboardData);
+    if (pastedFiles.length > 0) {
       ev.preventDefault();
-      void this.attachBrowserFiles(imageFiles);
+      void this.attachBrowserFiles(pastedFiles);
       return;
     }
     // ui.escapeAtOnPaste: pasted logs and emails often contain "@" that would
@@ -7785,31 +7892,21 @@ export class WorkspaceController {
     }
   }
 
-  private async attachBrowserFiles(files: FileList | File[]): Promise<void> {
-    const allowed = new Set([
-      "image/png",
-      "image/jpeg",
-      "image/webp",
-      "image/gif",
-    ]);
+  private async attachBrowserFiles(files: FileList | File[]): Promise<boolean> {
+    let added = 0;
     for (const f of Array.from(files)) {
-      if (!allowed.has(f.type)) {
-        this.showToast(`Unsupported attachment type: ${f.type || f.name}`, true);
+      const res = await browserFileToContentBlock(f);
+      if (!res.ok) {
+        this.showToast(res.error, true);
         continue;
       }
-      if (f.size > MAX_IMAGE_BYTES) {
-        this.showToast(`${f.name} exceeds the 5 MiB image limit.`, true);
-        continue;
-      }
-      const b64 = await readFileAsBase64(f);
-      this.attachedImages.push({
-        type: "image",
-        mimeType: f.type,
-        data: b64,
-        text: f.name || "pasted-image",
-      });
+      this.attachedImages.push(res.block);
+      added++;
     }
-    this.renderComposerControls();
+    if (added > 0) {
+      this.renderComposerControls();
+    }
+    return added > 0;
   }
 
   private async submitComposer(): Promise<void> {
@@ -7899,7 +7996,7 @@ export class WorkspaceController {
     const startedAtMs = Date.now();
     const userItemId = appendOptimisticUserItem(
       cur,
-      prompt.text || "(image)",
+      prompt.text || "(attachment)",
       prompt.images.length,
     );
     cur.pendingOpLabel = cur.handle.status.warmingUp
@@ -7917,6 +8014,7 @@ export class WorkspaceController {
     } catch (err) {
       cur.pendingOpLabel = "";
       cur.pendingOpStartedAtMs = 0;
+      cur.lastTurnErrored = true;
       removeTranscriptItem(cur, userItemId);
       if (rawComposer !== null && cur.handle.sessionId === this.activeSessionId) {
         this.restoreToComposer(rawComposer, prompt.images);
@@ -8731,17 +8829,4 @@ function createDocIconSvg(className: string): SVGSVGElement {
 
   svg.append(page, fold, l1, l2);
   return svg;
-}
-
-function readFileAsBase64(file: File): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => {
-      const res = typeof reader.result === "string" ? reader.result : "";
-      const comma = res.indexOf(",");
-      resolve(comma >= 0 ? res.slice(comma + 1) : res);
-    };
-    reader.onerror = () => reject(reader.error ?? new Error("file read failed"));
-    reader.readAsDataURL(file);
-  });
 }

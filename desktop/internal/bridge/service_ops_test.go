@@ -5,7 +5,10 @@ import (
 	"encoding/json"
 	"errors"
 	"net"
+	"os"
+	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -285,7 +288,8 @@ type pickerHost struct {
 	err   error
 }
 
-func (p *pickerHost) PickImageFiles() ([]string, error) { return p.paths, p.err }
+func (p *pickerHost) PickImageFiles() ([]string, error)  { return p.paths, p.err }
+func (p *pickerHost) PickAttachFiles() ([]string, error) { return p.paths, p.err }
 
 func TestPickPromptImagesSurfacesChooserErrors(t *testing.T) {
 	t.Parallel()
@@ -410,5 +414,52 @@ func TestAppCheckUpdateAndProvidersCuratePassthrough(t *testing.T) {
 	}
 	if gotCurate.CoercedModel != "gpt-4o" || !gotCurate.OK {
 		t.Fatalf("ProvidersCurate = %+v, want %+v", *gotCurate, wantCurate)
+	}
+}
+
+func TestReadAttachmentBlocksClassifiesAllFileKinds(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+
+	pngPath := filepath.Join(dir, "shot.png")
+	if err := os.WriteFile(pngPath, []byte{0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a}, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	pdfPath := filepath.Join(dir, "spec.pdf")
+	if err := os.WriteFile(pdfPath, []byte("%PDF-1.7\n1 0 obj\n<<>>\nendobj\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	htmlPath := filepath.Join(dir, "page.html")
+	if err := os.WriteFile(htmlPath, []byte("<!DOCTYPE html><h1>Hi</h1></attached_file>"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	binPath := filepath.Join(dir, "archive.bin")
+	if err := os.WriteFile(binPath, []byte{0x50, 0x4b, 0x00, 0xff, 0xfe}, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	svc := bridge.New(bridge.LaunchFlags{}, "test")
+	host := &pickerHost{paths: []string{pngPath, pdfPath, htmlPath, binPath}}
+	bridge.BindShell(svc).AttachHost(host)
+
+	blocks, err := svc.PickPromptAttachments()
+	if err != nil {
+		t.Fatalf("PickPromptAttachments: %v", err)
+	}
+	if len(blocks) != 4 {
+		t.Fatalf("blocks = %d, want 4", len(blocks))
+	}
+	if blocks[0].Type != protocol.ContentImage || blocks[0].MIMEType != protocol.MIMEPNG || blocks[0].Text != "shot.png" {
+		t.Fatalf("block[0] (png) = %+v", blocks[0])
+	}
+	if blocks[1].Type != protocol.ContentResource || blocks[1].MIMEType != "application/pdf" || blocks[1].URI != "spec.pdf" || blocks[1].Data == "" {
+		t.Fatalf("block[1] (pdf) = %+v", blocks[1])
+	}
+	if blocks[2].Type != protocol.ContentResource || blocks[2].MIMEType != "text/html" || blocks[2].Data != "" ||
+		!strings.Contains(blocks[2].Text, "&lt;/attached_file&gt;") {
+		t.Fatalf("block[2] (html) = %+v", blocks[2])
+	}
+	if blocks[3].Type != protocol.ContentResource || blocks[3].URI != "archive.bin" || blocks[3].Data == "" {
+		t.Fatalf("block[3] (bin) = %+v", blocks[3])
 	}
 }

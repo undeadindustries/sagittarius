@@ -22,6 +22,8 @@ type responsesInputContent struct {
 	Type     string `json:"type"`
 	Text     string `json:"text,omitempty"`
 	ImageURL string `json:"image_url,omitempty"`
+	Filename string `json:"filename,omitempty"`
+	FileData string `json:"file_data,omitempty"`
 }
 
 // responsesTool is a flat function tool declaration for /v1/responses.
@@ -192,10 +194,18 @@ func messageToResponsesInput(msg Message, legacyCounter *int, pairer *toolCallPa
 	for _, part := range msg.Parts {
 		switch {
 		case part.InlineData != nil && len(part.InlineData.Data) > 0:
-			imageParts = append(imageParts, responsesInputContent{
-				Type:     "input_image",
-				ImageURL: dataURL(part.InlineData.MIMEType, part.InlineData.Data),
-			})
+			if strings.EqualFold(part.InlineData.MIMEType, "application/pdf") {
+				imageParts = append(imageParts, responsesInputContent{
+					Type:     "input_file",
+					Filename: "attachment.pdf",
+					FileData: dataURL("application/pdf", part.InlineData.Data),
+				})
+			} else {
+				imageParts = append(imageParts, responsesInputContent{
+					Type:     "input_image",
+					ImageURL: dataURL(part.InlineData.MIMEType, part.InlineData.Data),
+				})
+			}
 		case part.FunctionResponse != nil:
 			fr := part.FunctionResponse
 			rawID := pairer.resolve(fr.Name, fr.CallID, "call_"+fr.Name)

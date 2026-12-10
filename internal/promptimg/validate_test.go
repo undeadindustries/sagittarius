@@ -37,3 +37,23 @@ func TestValidateCap(t *testing.T) {
 		})
 	}
 }
+
+func TestValidateInline(t *testing.T) {
+	t.Parallel()
+
+	if !promptimg.AllowedInlineMIME("application/pdf") {
+		t.Fatal("AllowedInlineMIME(application/pdf) = false, want true")
+	}
+	if promptimg.Allowed("application/pdf") {
+		t.Fatal("Allowed(application/pdf) = true, want false for image-only guard")
+	}
+	if err := promptimg.ValidateInline("APPLICATION/PDF", 1024); err != nil {
+		t.Fatalf("ValidateInline(PDF) unexpected error: %v", err)
+	}
+	if err := promptimg.ValidateInline("application/pdf", promptimg.DefaultMaxBytes+1); err == nil {
+		t.Fatal("ValidateInline(oversize PDF) succeeded, want error")
+	}
+	if err := promptimg.ValidateInline("application/zip", 64); err == nil {
+		t.Fatal("ValidateInline(zip) succeeded, want error")
+	}
+}

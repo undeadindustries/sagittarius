@@ -1007,6 +1007,11 @@ export interface FilesDroppedEvent {
   tooManyEntries?: boolean | undefined;
 }
 
+export interface PromptAttachmentsDroppedEvent {
+  blocks?: ContentBlock[] | undefined;
+  error?: string | undefined;
+}
+
 export interface UploadProgressEvent {
   jobId: string;
   currentPath: string;

@@ -313,24 +313,74 @@ func userTranscriptEntry(msg *session.MessageRecord) (protocol.TranscriptEntry, 
 	if strings.HasPrefix(text, "/") || strings.HasPrefix(text, "?") {
 		return protocol.TranscriptEntry{}, false
 	}
-	images := 0
+	cleanText, attachedBlocks := stripAttachedFileBlocks(text)
+	images := attachedBlocks
 	for _, p := range msg.Content {
 		if p.InlineData != nil {
 			images++
 		}
 	}
-	if text == "" && images == 0 {
+	if cleanText == "" && images == 0 {
 		// Function-response carrier or empty record.
 		return protocol.TranscriptEntry{}, false
 	}
-	if kind, card, count, ok := planflow.ParseResponse(text); ok {
+	if kind, card, count, ok := planflow.ParseResponse(cleanText); ok {
 		return protocol.TranscriptEntry{
 			Role: planScrollbackRole(kind),
-			Text: text,
+			Text: cleanText,
 			Plan: &protocol.PlanCard{Path: card.Path, Title: card.Title, Comments: count},
 		}, true
 	}
-	return protocol.TranscriptEntry{Role: "user", Text: text, ImageCount: images}, true
+	displayText := cleanText
+	if displayText == "" && images > 0 {
+		displayText = "(attachment)"
+	}
+	return protocol.TranscriptEntry{Role: "user", Text: displayText, ImageCount: images}, true
+}
+
+const (
+	attachedFileOpenPrefix = "<attached_file "
+	attachedFileCloseTag   = "</attached_file>"
+)
+
+// stripAttachedFileBlocks removes harness-injected <attached_file .../> and
+// <attached_file ...>...</attached_file> payloads from user transcript display
+// text while counting each removed attachment so ImageCount reflects it.
+func stripAttachedFileBlocks(text string) (string, int) {
+	if !strings.Contains(text, attachedFileOpenPrefix) {
+		return text, 0
+	}
+	var out strings.Builder
+	count := 0
+	rem := text
+	for {
+		idx := strings.Index(rem, attachedFileOpenPrefix)
+		if idx < 0 {
+			out.WriteString(rem)
+			break
+		}
+		out.WriteString(rem[:idx])
+		afterOpen := rem[idx:]
+		gt := strings.IndexByte(afterOpen, '>')
+		if gt < 0 {
+			out.WriteString(afterOpen)
+			break
+		}
+		if gt > 0 && afterOpen[gt-1] == '/' {
+			count++
+			rem = afterOpen[gt+1:]
+			continue
+		}
+		body := afterOpen[gt+1:]
+		closeIdx := strings.Index(body, attachedFileCloseTag)
+		if closeIdx < 0 {
+			out.WriteString(afterOpen)
+			break
+		}
+		count++
+		rem = body[closeIdx+len(attachedFileCloseTag):]
+	}
+	return strings.TrimSpace(out.String()), count
 }
 
 func appendModelEntries(

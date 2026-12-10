@@ -5,6 +5,7 @@
 package bridge
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"errors"
@@ -13,12 +14,14 @@ import (
 	"io"
 	"log/slog"
 	"mime"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/undeadindustries/sagittarius/pkg/client"
 	"github.com/undeadindustries/sagittarius/pkg/protocol"
@@ -39,6 +42,9 @@ const (
 	// EventFilesDropped fires when OS files/folders are dropped onto a
 	// `[data-file-drop-target]` element carrying `data-fs-path`.
 	EventFilesDropped = "sagittarius:files-dropped"
+	// EventPromptAttachmentsDropped fires when OS files are dropped onto a
+	// `[data-file-drop-target]` element carrying `data-attach-drop="true"`.
+	EventPromptAttachmentsDropped = "sagittarius:prompt-attachments-dropped"
 	// EventUploadProgress streams byte/file progress for active staged drops.
 	EventUploadProgress = "sagittarius:upload-progress"
 	// EventNotificationWarning fires at most once when OS notification delivery
@@ -159,6 +165,7 @@ type Host interface {
 	IsWindowFocused() bool
 	PickDirectory(title, button string) (string, error)
 	PickImageFiles() ([]string, error)
+	PickAttachFiles() ([]string, error)
 	// PickTextFile opens a single-file chooser for Markdown or text; a
 	// cancelled chooser returns ("", nil).
 	PickTextFile(title, button string) (string, error)
@@ -328,6 +335,42 @@ func (h *ShellHooks) CheckCanCloseOrEmitPrompt() bool {
 // exposing local filesystem paths to WebView scripts.
 func (h *ShellHooks) HandleFilesDropped(rawPaths []string, targetRel string) string {
 	return h.svc.handleFilesDropped(rawPaths, targetRel)
+}
+
+// PromptAttachmentsDroppedEvent delivers classified prompt attachment blocks
+// (or a user-facing validation error) when OS files are dropped onto the
+// composer or Attach dialog without exposing raw host paths to WebView JS.
+type PromptAttachmentsDroppedEvent struct {
+	Blocks []protocol.ContentBlock `json:"blocks,omitempty"`
+	Error  string                  `json:"error,omitempty"`
+}
+
+// HandlePromptAttachmentsDropped classifies native OS files dropped onto a
+// prompt attachment drop zone and emits EventPromptAttachmentsDropped.
+func (h *ShellHooks) HandlePromptAttachmentsDropped(rawPaths []string) {
+	h.svc.handlePromptAttachmentsDropped(rawPaths)
+}
+
+func (s *Service) handlePromptAttachmentsDropped(rawPaths []string) {
+	s.mu.Lock()
+	host := s.host
+	s.mu.Unlock()
+	if host == nil || len(rawPaths) == 0 {
+		return
+	}
+	blocks, err := ReadAttachmentBlocks(rawPaths)
+	if err != nil {
+		host.EmitEvent(EventPromptAttachmentsDropped, PromptAttachmentsDroppedEvent{
+			Error: err.Error(),
+		})
+		return
+	}
+	if len(blocks) == 0 {
+		return
+	}
+	host.EmitEvent(EventPromptAttachmentsDropped, PromptAttachmentsDroppedEvent{
+		Blocks: blocks,
+	})
 }
 
 func (s *Service) attachHost(h Host) {
@@ -902,6 +945,189 @@ func detectImageMIME(path string) string {
 		}
 		return ""
 	}
+}
+
+const (
+	// MaxInlineTextAttachmentBytes caps UTF-8 text attachments embedded directly
+	// as <attached_file> prompt blocks; larger text files (up to 5 MiB) fall
+	// back to binary staging so prompts do not blow past context windows.
+	MaxInlineTextAttachmentBytes = 512 * 1024
+)
+
+// PickPromptAttachments opens the native OS file chooser allowing any file
+// type and returns classified ContentBlocks (image, PDF, UTF-8 text, or binary).
+func (s *Service) PickPromptAttachments() ([]protocol.ContentBlock, error) {
+	s.mu.Lock()
+	host := s.host
+	s.mu.Unlock()
+	if host == nil {
+		return nil, errors.New("host UI not initialized")
+	}
+	paths, err := host.PickAttachFiles()
+	if err != nil {
+		return nil, fmt.Errorf("pick attachments: %w", err)
+	}
+	if len(paths) == 0 {
+		return nil, nil
+	}
+	return ReadAttachmentBlocks(paths)
+}
+
+// ReadAttachmentBlocks loads arbitrary files from disk, enforces the 5 MiB per
+// file ceiling, and classifies each into ContentImage (supported images) or
+// ContentResource (native PDF, inline UTF-8 text <= 512 KiB, or binary data).
+func ReadAttachmentBlocks(paths []string) ([]protocol.ContentBlock, error) {
+	out := make([]protocol.ContentBlock, 0, len(paths))
+	for _, p := range paths {
+		base := filepath.Base(p)
+		info, sErr := os.Stat(p)
+		if sErr != nil {
+			return nil, fmt.Errorf("stat %s: %w", base, sErr)
+		}
+		if info.IsDir() {
+			return nil, fmt.Errorf("%s is a directory; select files to attach", base)
+		}
+		if info.Size() <= 0 {
+			return nil, fmt.Errorf("%s is empty", base)
+		}
+		if info.Size() > protocol.DefaultMaxImageBytes {
+			return nil, fmt.Errorf("%s exceeds the 5 MiB attachment limit", base)
+		}
+		raw, rErr := os.ReadFile(p)
+		if rErr != nil {
+			return nil, fmt.Errorf("read %s: %w", base, rErr)
+		}
+		if len(raw) == 0 {
+			return nil, fmt.Errorf("%s is empty", base)
+		}
+		if len(raw) > protocol.DefaultMaxImageBytes {
+			return nil, fmt.Errorf("%s exceeds the 5 MiB attachment limit", base)
+		}
+
+		if imgMIME := detectSupportedInlineImageMIME(p, raw); imgMIME != "" {
+			out = append(out, protocol.ContentBlock{
+				Type:     protocol.ContentImage,
+				MIMEType: imgMIME,
+				Data:     base64.StdEncoding.EncodeToString(raw),
+				Text:     base,
+			})
+			continue
+		}
+
+		if isPDFAttachment(p, raw) {
+			out = append(out, protocol.ContentBlock{
+				Type:     protocol.ContentResource,
+				MIMEType: "application/pdf",
+				Data:     base64.StdEncoding.EncodeToString(raw),
+				URI:      base,
+				Text:     base,
+			})
+			continue
+		}
+
+		if len(raw) <= MaxInlineTextAttachmentBytes && !bytes.ContainsRune(raw, 0) && utf8.Valid(raw) {
+			textMIME := detectAttachmentMIME(p, raw, "text/plain")
+			safeBody := strings.ReplaceAll(string(raw), "</attached_file>", "&lt;/attached_file&gt;")
+			formatted := fmt.Sprintf(
+				`<attached_file name="%s" mime="%s">`+"\n%s\n</attached_file>",
+				escapeAttachmentAttr(base),
+				escapeAttachmentAttr(textMIME),
+				safeBody,
+			)
+			out = append(out, protocol.ContentBlock{
+				Type:     protocol.ContentResource,
+				MIMEType: textMIME,
+				URI:      base,
+				Text:     formatted,
+			})
+			continue
+		}
+
+		binMIME := detectAttachmentMIME(p, raw, "application/octet-stream")
+		out = append(out, protocol.ContentBlock{
+			Type:     protocol.ContentResource,
+			MIMEType: binMIME,
+			Data:     base64.StdEncoding.EncodeToString(raw),
+			URI:      base,
+			Text:     base,
+		})
+	}
+	return out, nil
+}
+
+func detectSupportedInlineImageMIME(path string, raw []byte) string {
+	ext := strings.ToLower(filepath.Ext(path))
+	switch ext {
+	case ".png":
+		return protocol.MIMEPNG
+	case ".jpg", ".jpeg":
+		return protocol.MIMEJPEG
+	case ".webp":
+		return protocol.MIMEWebP
+	case ".gif":
+		return protocol.MIMEGIF
+	}
+	sniff := http.DetectContentType(raw)
+	switch sniff {
+	case protocol.MIMEPNG, protocol.MIMEJPEG, protocol.MIMEWebP, protocol.MIMEGIF:
+		return sniff
+	default:
+		return ""
+	}
+}
+
+func isPDFAttachment(path string, raw []byte) bool {
+	if strings.EqualFold(filepath.Ext(path), ".pdf") {
+		return true
+	}
+	return bytes.HasPrefix(raw, []byte("%PDF-"))
+}
+
+func detectAttachmentMIME(path string, raw []byte, fallback string) string {
+	ext := strings.ToLower(filepath.Ext(path))
+	switch ext {
+	case ".html", ".htm":
+		return "text/html"
+	case ".md", ".markdown":
+		return "text/markdown"
+	case ".json":
+		return "application/json"
+	case ".csv":
+		return "text/csv"
+	case ".xml":
+		return "application/xml"
+	case ".yaml", ".yml":
+		return "application/yaml"
+	case ".svg":
+		return "image/svg+xml"
+	}
+	if byExt := mime.TypeByExtension(ext); byExt != "" {
+		if semi := strings.IndexByte(byExt, ';'); semi >= 0 {
+			byExt = strings.TrimSpace(byExt[:semi])
+		}
+		if byExt != "" {
+			return byExt
+		}
+	}
+	sniff := http.DetectContentType(raw)
+	if semi := strings.IndexByte(sniff, ';'); semi >= 0 {
+		sniff = strings.TrimSpace(sniff[:semi])
+	}
+	if sniff != "" && sniff != "application/octet-stream" {
+		return sniff
+	}
+	return fallback
+}
+
+func escapeAttachmentAttr(s string) string {
+	return strings.NewReplacer(
+		"&", "&amp;",
+		`"`, "&quot;",
+		"<", "&lt;",
+		">", "&gt;",
+		"\n", " ",
+		"\r", " ",
+	).Replace(s)
 }
 
 // CopyText copies text to the native OS clipboard.

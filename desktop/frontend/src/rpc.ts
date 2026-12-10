@@ -104,6 +104,7 @@ import type {
   TerminalWriteParams,
   ProjectListResult,
   ProjectRef,
+  PromptAttachmentsDroppedEvent,
   PromptsGetResult,
   PromptsListResult,
   PromptsSelectResult,
@@ -157,6 +158,9 @@ export const rpc = {
   },
   pickPromptImages(): Promise<ContentBlock[] | null> {
     return invoke<ContentBlock[] | null>("PickPromptImages");
+  },
+  pickPromptAttachments(): Promise<ContentBlock[] | null> {
+    return invoke<ContentBlock[] | null>("PickPromptAttachments");
   },
   /** Reads a chosen Markdown/text file on this machine; empty body = cancelled. */
   pickPromptFile(): Promise<{ name: string; body: string }> {
@@ -825,6 +829,14 @@ export const rpc = {
       const data: unknown = wailsEv.data;
       if (data && typeof data === "object") {
         cb(data as FilesDroppedEvent);
+      }
+    });
+  },
+  onPromptAttachmentsDropped(cb: (ev: PromptAttachmentsDroppedEvent) => void): () => void {
+    return Events.On("sagittarius:prompt-attachments-dropped", (wailsEv) => {
+      const data: unknown = wailsEv.data;
+      if (data && typeof data === "object") {
+        cb(data as PromptAttachmentsDroppedEvent);
       }
     });
   },

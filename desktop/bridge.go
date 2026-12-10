@@ -98,6 +98,26 @@ func (h *wailsHost) PickImageFiles() ([]string, error) {
 	return paths, nil
 }
 
+func (h *wailsHost) PickAttachFiles() ([]string, error) {
+	if h.app == nil {
+		return nil, errors.New("application not initialized")
+	}
+	dlg := h.app.Dialog.OpenFile().
+		SetTitle("Attach Files").
+		SetButtonText("Attach").
+		CanChooseDirectories(false).
+		CanChooseFiles(true)
+	if h.window != nil {
+		dlg.AttachToWindow(h.window)
+	}
+	// A cancelled chooser returns (nil, nil); see PickDirectory.
+	paths, err := dlg.PromptForMultipleSelection()
+	if err != nil {
+		return nil, fmt.Errorf("open attachment chooser: %w", err)
+	}
+	return paths, nil
+}
+
 func (h *wailsHost) PickTextFile(title, button string) (string, error) {
 	if h.app == nil {
 		return "", errors.New("application not initialized")

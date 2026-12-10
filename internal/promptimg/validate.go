@@ -10,12 +10,13 @@ import (
 // DefaultMaxBytes is the default per-image byte ceiling (5 MiB).
 const DefaultMaxBytes = 5 * 1024 * 1024
 
-// Allowed image MIME types.
+// Allowed image and inline document MIME types.
 const (
 	MIMEPNG  = "image/png"
 	MIMEJPEG = "image/jpeg"
 	MIMEWebP = "image/webp"
 	MIMEGIF  = "image/gif"
+	MIMEPDF  = "application/pdf"
 )
 
 var allowedMIMEs = map[string]struct{}{
@@ -61,6 +62,33 @@ func ValidateCap(mime string, size, maxBytes int) error {
 	}
 	if size > maxBytes {
 		return fmt.Errorf("image is %d bytes (max %d)", size, maxBytes)
+	}
+	return nil
+}
+
+// AllowedInlineMIME reports whether mime is a supported inline binary
+// attachment (image or PDF document).
+func AllowedInlineMIME(mime string) bool {
+	norm := NormalizeMIME(mime)
+	if norm == MIMEPDF {
+		return true
+	}
+	_, ok := allowedMIMEs[norm]
+	return ok
+}
+
+// ValidateInline checks an inline multimodal attachment (image or PDF) against
+// the allowed MIME set and DefaultMaxBytes ceiling.
+func ValidateInline(mime string, size int) error {
+	norm := NormalizeMIME(mime)
+	if !AllowedInlineMIME(norm) {
+		return fmt.Errorf("unsupported attachment type %q (want png, jpeg, webp, gif, or pdf)", mime)
+	}
+	if size <= 0 {
+		return fmt.Errorf("attachment is empty")
+	}
+	if size > DefaultMaxBytes {
+		return fmt.Errorf("attachment is %d bytes (max %d)", size, DefaultMaxBytes)
 	}
 	return nil
 }

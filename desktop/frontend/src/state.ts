@@ -1,6 +1,6 @@
 import type { QueuedPrompt } from "./composer.ts";
 import { formatToolDisplay, looksLikeUnifiedDiff } from "./format.ts";
-import { parsePlanResponse } from "./plan_card.ts";
+import { parsePlanResponse, pendingPlanId } from "./plan_card.ts";
 import type {
   DaemonEvent,
   InteractionPayload,
@@ -8,6 +8,7 @@ import type {
   SessionHandle,
   SessionHistoryResult,
   SessionSnapshotResult,
+  SessionSummary,
   StatusSnapshot,
   TranscriptEntry,
   TranscriptTool,
@@ -87,6 +88,48 @@ export interface SessionViewState {
   historyTotal: number;
   /** True while a history page request is in flight (single-flight guard). */
   loadingHistory: boolean;
+  /** True when the most recent turn emitted an error event. */
+  lastTurnErrored: boolean;
+}
+
+export type SessionDotState =
+  | "disconnected"
+  | "waiting"
+  | "working"
+  | "error"
+  | "done";
+
+/**
+ * Computes the 5-state sidebar status dot for a session row:
+ * - "disconnected": session is not live in the daemon (hollow circle)
+ * - "waiting": live session awaiting user input (approval, ask_user, plan review, or /grill)
+ * - "working": live session actively running a turn or operation
+ * - "error": live session whose last turn ended with an error
+ * - "done": live session that is connected and idle
+ */
+export function computeSessionDotState(
+  summary: Pick<SessionSummary, "live">,
+  localState?: SessionViewState,
+): SessionDotState {
+  if (!summary.live) {
+    return "disconnected";
+  }
+  if ((localState?.pendingInteractions.length ?? 0) > 0) {
+    return "waiting";
+  }
+  if (Boolean(localState?.activeTurnId || localState?.pendingOpLabel)) {
+    return "working";
+  }
+  if (Boolean(localState?.lastTurnErrored)) {
+    return "error";
+  }
+  if (
+    localState &&
+    (pendingPlanId(localState.items) !== null || Boolean(localState.handle.status.grillStatus))
+  ) {
+    return "waiting";
+  }
+  return "done";
 }
 
 const MAX_COMPLETED_TURN_IDS = 64;
@@ -164,6 +207,7 @@ export function createSessionState(handle: SessionHandle): SessionViewState {
     historyStart: 0,
     historyTotal: 0,
     loadingHistory: false,
+    lastTurnErrored: false,
   };
 }
 
@@ -325,6 +369,10 @@ export function applySnapshotToSession(
   next.historyStart = snap.transcriptStart ?? 0;
   next.historyTotal = snap.totalTranscript ?? transcript.length;
   next.items = historyItems(transcript, next.historyStart);
+  const lastEntry = transcript[transcript.length - 1];
+  next.lastTurnErrored = next.activeTurnId
+    ? false
+    : lastEntry?.role === "error" || Boolean(prev?.lastTurnErrored);
   return next;
 }
 
@@ -352,6 +400,7 @@ export function activateTurn(
   state.lastTextDeltaAtMs = 0;
   state.stepThinking = "";
   state.cancelRequestedAtMs = 0;
+  state.lastTurnErrored = false;
 }
 
 /**
@@ -500,6 +549,7 @@ export function applyDaemonEvent(
   ) {
     state.activeTurnId = ev.turnId;
     state.turnStartedAtMs = nowMs;
+    state.lastTurnErrored = false;
   }
 
   switch (ev.type) {
@@ -654,6 +704,7 @@ export function applyDaemonEvent(
       break;
     }
     case "error": {
+      state.lastTurnErrored = true;
       const trimmed = (ev.text ?? "").trim();
       if (trimmed) {
         state.items.push({
@@ -668,6 +719,7 @@ export function applyDaemonEvent(
       state.items = [];
       state.historyStart = 0;
       state.historyTotal = 0;
+      state.lastTurnErrored = false;
       effects.scrollbackReset = true;
       break;
     }

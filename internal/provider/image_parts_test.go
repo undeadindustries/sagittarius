@@ -84,3 +84,62 @@ func TestAllFourWireMappersHandleInlineImageData(t *testing.T) {
 		}
 	})
 }
+
+func TestAllFourWireMappersHandleInlinePDFData(t *testing.T) {
+	t.Parallel()
+
+	pdfBytes := []byte("%PDF-1.7\n1 0 obj\n<<>>\nendobj\n")
+	userMsg := Message{
+		Role: RoleUser,
+		Parts: []Part{
+			{Text: "summarize this pdf"},
+			{InlineData: &InlineData{MIMEType: "application/pdf", Data: pdfBytes}},
+		},
+	}
+
+	t.Run("gemini native", func(t *testing.T) {
+		contents := MessagesToGenaiContents([]Message{userMsg})
+		if len(contents) != 1 || len(contents[0].Parts) != 2 {
+			t.Fatalf("genai contents = %+v, want 1 message with 2 parts", contents)
+		}
+		if contents[0].Parts[1].InlineData == nil || contents[0].Parts[1].InlineData.MIMEType != "application/pdf" {
+			t.Fatalf("genai pdf inline data = %+v", contents[0].Parts[1].InlineData)
+		}
+	})
+
+	t.Run("openai-chat emits file part", func(t *testing.T) {
+		msgs := MessagesToOpenAIMessages([]Message{userMsg}, "gpt-4o")
+		raw, err := json.Marshal(msgs[0])
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(string(raw), `"type":"file"`) || !strings.Contains(string(raw), "data:application/pdf;base64,") {
+			t.Fatalf("openai-chat pdf wire = %s", raw)
+		}
+	})
+
+	t.Run("openai-responses emits input_file part", func(t *testing.T) {
+		plan := BuildResponsesRequestPlan(&GenerateRequest{Messages: []Message{userMsg}}, false)
+		raw, err := json.Marshal(plan.Input)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(string(raw), `"type":"input_file"`) || !strings.Contains(string(raw), "data:application/pdf;base64,") {
+			t.Fatalf("openai-responses pdf wire = %s", raw)
+		}
+	})
+
+	t.Run("anthropic native emits document block", func(t *testing.T) {
+		plan := BuildAnthropicRequestPlan(&GenerateRequest{
+			Model:    "claude-opus-5-5",
+			Messages: []Message{userMsg},
+		}, AnthropicPlanOptions{})
+		raw, err := json.Marshal(plan.Body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(string(raw), `"type":"document"`) || !strings.Contains(string(raw), `"media_type":"application/pdf"`) {
+			t.Fatalf("anthropic pdf wire = %s", raw)
+		}
+	})
+}

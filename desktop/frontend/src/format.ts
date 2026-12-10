@@ -40,6 +40,25 @@ export function formatProjectLabel(root: string, userHome: string): string {
   return shortPath(root);
 }
 
+export interface SessionSubtitleParts {
+  meta: string;
+  date: string;
+}
+
+export function formatSessionSubtitleParts(
+  s: SessionSummary,
+  nowMs = Date.now(),
+): SessionSubtitleParts {
+  const metaParts: string[] = [];
+  if (s.branch) metaParts.push(s.branch);
+  if (s.model) metaParts.push(s.model);
+  const date = s.updated ? formatShortTimestamp(s.updated, nowMs) : "";
+  return {
+    meta: metaParts.join(" · "),
+    date,
+  };
+}
+
 /**
  * Formats a session row subtitle without truncating default CLI session IDs
  * ("sagittarius-<pid>") into "sagittar".
@@ -48,14 +67,9 @@ export function formatSessionSubtitle(
   s: SessionSummary,
   nowMs = Date.now(),
 ): string {
-  const parts: string[] = [];
-  if (s.branch) parts.push(s.branch);
-  if (s.model) parts.push(s.model);
-  if (s.updated) {
-    const dt = formatShortTimestamp(s.updated, nowMs);
-    if (dt) parts.push(dt);
-  }
-  return parts.join(" · ");
+  const { meta, date } = formatSessionSubtitleParts(s, nowMs);
+  if (meta && date) return `${meta} · ${date}`;
+  return meta || date;
 }
 
 function formatShortTimestamp(raw: string, nowMs: number): string {

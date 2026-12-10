@@ -167,12 +167,16 @@ func main() {
 		if details == nil {
 			return
 		}
-		targetRel, ok := details.Attributes["data-fs-path"]
-		if !ok {
-			return
-		}
 		dropped := ev.Context().DroppedFiles()
 		if len(dropped) == 0 {
+			return
+		}
+		if details.Attributes["data-attach-drop"] == "true" {
+			go shell.HandlePromptAttachmentsDropped(dropped)
+			return
+		}
+		targetRel, ok := details.Attributes["data-fs-path"]
+		if !ok {
 			return
 		}
 		go shell.HandleFilesDropped(dropped, targetRel)

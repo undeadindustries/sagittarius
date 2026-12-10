@@ -54,6 +54,7 @@ func (m *mockHost) IsWindowFocused() bool {
 
 func (m *mockHost) PickDirectory(_, _ string) (string, error) { return "", nil }
 func (m *mockHost) PickImageFiles() ([]string, error)         { return nil, nil }
+func (m *mockHost) PickAttachFiles() ([]string, error)        { return nil, nil }
 func (m *mockHost) PickTextFile(_, _ string) (string, error)  { return "", nil }
 func (m *mockHost) SaveFileDialog(_, _ string) (string, error) {
 	return "", nil

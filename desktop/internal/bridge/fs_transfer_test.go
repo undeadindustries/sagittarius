@@ -611,11 +611,12 @@ func TestServiceDoesNotExportHostOnlyMethodsToWebView(t *testing.T) {
 	t.Parallel()
 
 	forbidden := map[string]bool{
-		"HandleFilesDropped":        true,
-		"AttachHost":                true,
-		"HandleSecondInstance":      true,
-		"CheckCanCloseOrEmitPrompt": true,
-		"Close":                     true,
+		"HandleFilesDropped":             true,
+		"HandlePromptAttachmentsDropped": true,
+		"AttachHost":                     true,
+		"HandleSecondInstance":           true,
+		"CheckCanCloseOrEmitPrompt":      true,
+		"Close":                          true,
 	}
 
 	svcType := reflect.TypeFor[*bridge.Service]()

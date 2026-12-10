@@ -2,10 +2,15 @@ package daemon
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/base64"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"log/slog"
+	"os"
+	"path"
+	"path/filepath"
 	"runtime/debug"
 	"strings"
 	"sync"
@@ -20,6 +25,8 @@ import (
 	"github.com/undeadindustries/sagittarius/internal/planflow"
 	"github.com/undeadindustries/sagittarius/internal/promptimg"
 	"github.com/undeadindustries/sagittarius/internal/slash"
+	"github.com/undeadindustries/sagittarius/internal/storage"
+	"github.com/undeadindustries/sagittarius/internal/tools"
 	"github.com/undeadindustries/sagittarius/internal/ui"
 	"github.com/undeadindustries/sagittarius/pkg/protocol"
 	"github.com/undeadindustries/sagittarius/pkg/protocol/jsonrpc"
@@ -496,8 +503,10 @@ func (ms *managedSession) emit(ev protocol.Event) protocol.Event {
 	return sequenced
 }
 
-func (ms *managedSession) StartPrompt(_ context.Context, blocks []protocol.ContentBlock) (string, error) {
-	prompt, err := decodePromptBlocks(blocks)
+func (ms *managedSession) StartPrompt(ctx context.Context, blocks []protocol.ContentBlock) (string, error) {
+	prompt, err := decodePromptBlocksWithStager(blocks, func(name, mime string, data []byte) (string, error) {
+		return ms.stageBinaryAttachment(ctx, name, mime, data)
+	})
 	if err != nil {
 		return "", err
 	}
@@ -1358,20 +1367,93 @@ func (ms *managedSession) Close(reason string) error {
 	return ms.eng.Close()
 }
 
+const (
+	attachmentDirPerm     = 0o700
+	attachmentFilePerm    = 0o600
+	maxAttachmentNameByte = 80
+)
+
 func decodePromptBlocks(blocks []protocol.ContentBlock) (ui.Prompt, error) {
+	return decodePromptBlocksWithStager(blocks, nil)
+}
+
+func decodePromptBlocksWithStager(
+	blocks []protocol.ContentBlock,
+	stage func(name, mime string, data []byte) (string, error),
+) (ui.Prompt, error) {
 	var p ui.Prompt
+	appendText := func(seg string) {
+		if seg == "" {
+			return
+		}
+		if p.Text != "" {
+			p.Text += "\n"
+		}
+		p.Text += seg
+	}
 	for _, b := range blocks {
 		switch b.Type {
 		case protocol.ContentText, "":
-			if p.Text != "" && b.Text != "" {
-				p.Text += "\n"
-			}
-			p.Text += b.Text
+			appendText(b.Text)
 		case protocol.ContentResource:
-			if p.Text != "" && b.Text != "" {
-				p.Text += "\n"
+			if b.Data == "" {
+				appendText(b.Text)
+				continue
 			}
-			p.Text += b.Text
+			raw, err := base64.StdEncoding.DecodeString(b.Data)
+			if err != nil {
+				return p, &jsonrpc.RPCError{
+					Code:    protocol.ErrCodeInvalidImage,
+					Message: fmt.Sprintf("invalid base64 attachment payload: %v", err),
+				}
+			}
+			if len(raw) == 0 {
+				return p, &jsonrpc.RPCError{
+					Code:    protocol.ErrCodeInvalidImage,
+					Message: "attachment is empty",
+				}
+			}
+			if len(raw) > promptimg.DefaultMaxBytes {
+				return p, &jsonrpc.RPCError{
+					Code:    protocol.ErrCodeInvalidImage,
+					Message: fmt.Sprintf("attachment is %d bytes (max %d)", len(raw), promptimg.DefaultMaxBytes),
+				}
+			}
+			normMIME := promptimg.NormalizeMIME(b.MIMEType)
+			if normMIME == "" && strings.HasSuffix(strings.ToLower(strings.TrimSpace(b.URI)), ".pdf") {
+				normMIME = promptimg.MIMEPDF
+			}
+			if normMIME == promptimg.MIMEPDF {
+				if err := promptimg.ValidateInline(promptimg.MIMEPDF, len(raw)); err != nil {
+					return p, &jsonrpc.RPCError{
+						Code:    protocol.ErrCodeInvalidImage,
+						Message: err.Error(),
+					}
+				}
+				p.Images = append(p.Images, ui.Image{MIMEType: promptimg.MIMEPDF, Data: raw})
+				continue
+			}
+			displayName := firstNonEmptyTrimmed(b.URI, b.Text, "attachment.bin")
+			mimeAttr := firstNonEmptyTrimmed(normMIME, "application/octet-stream")
+			stager := stage
+			if stager == nil {
+				stager = defaultStageBinaryAttachment
+			}
+			stagedPath, err := stager(displayName, mimeAttr, raw)
+			if err != nil {
+				return p, &jsonrpc.RPCError{
+					Code:    jsonrpc.ErrInternal,
+					Message: fmt.Sprintf("stage attachment %q: %v", displayName, err),
+				}
+			}
+			tag := fmt.Sprintf(
+				`<attached_file name="%s" mime="%s" bytes="%d" path="%s"/>`,
+				escapeXMLAttr(displayName),
+				escapeXMLAttr(mimeAttr),
+				len(raw),
+				escapeXMLAttr(stagedPath),
+			)
+			appendText(tag)
 		case protocol.ContentImage:
 			normMIME := promptimg.NormalizeMIME(b.MIMEType)
 			if !promptimg.Allowed(normMIME) {
@@ -1402,4 +1484,119 @@ func decodePromptBlocks(blocks []protocol.ContentBlock) (ui.Prompt, error) {
 		}
 	}
 	return p, nil
+}
+
+func (ms *managedSession) stageBinaryAttachment(ctx context.Context, name, _ string, data []byte) (string, error) {
+	if ms == nil || ms.eng == nil {
+		return defaultStageBinaryAttachment(name, "", data)
+	}
+	host := ms.eng.Runtime.Host()
+	wsKey := ms.eng.Workspace.Key()
+	if strings.TrimSpace(wsKey) == "" {
+		wsKey = ms.eng.Root
+	}
+	hostInfo, _ := host.Info(ctx)
+	if (ms.eng.Workspace.IsRemote() || hostInfo.IsRemote) && strings.TrimSpace(hostInfo.Home) != "" {
+		slug, err := storage.ProjectSlug(wsKey)
+		if err != nil {
+			return "", fmt.Errorf("resolve project slug: %w", err)
+		}
+		attachDir := path.Join(strings.TrimSpace(hostInfo.Home), ".sagittarius", "tmp", slug, "attachments")
+		return writeStagedAttachmentRemote(host, attachDir, name, data)
+	}
+	if tmpDir, err := storage.ProjectTmpDir(wsKey); err == nil {
+		return writeStagedAttachmentLocal(filepath.Join(tmpDir, "attachments"), name, data)
+	}
+	return defaultStageBinaryAttachment(name, "", data)
+}
+
+func defaultStageBinaryAttachment(name, _ string, data []byte) (string, error) {
+	base, err := storage.TmpDir()
+	if err != nil {
+		base = filepath.Join(os.TempDir(), "sagittarius-tmp")
+	}
+	return writeStagedAttachmentLocal(filepath.Join(base, "attachments"), name, data)
+}
+
+func writeStagedAttachmentLocal(attachDir, name string, data []byte) (string, error) {
+	if err := os.MkdirAll(attachDir, attachmentDirPerm); err != nil {
+		return "", fmt.Errorf("create attachments dir: %w", err)
+	}
+	dst := filepath.Join(attachDir, uniqueAttachmentFilename(name))
+	f, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_EXCL, attachmentFilePerm)
+	if err != nil {
+		return "", fmt.Errorf("open attachment file: %w", err)
+	}
+	_, writeErr := f.Write(data)
+	closeErr := f.Close()
+	if writeErr != nil {
+		_ = os.Remove(dst)
+		return "", fmt.Errorf("write attachment file: %w", writeErr)
+	}
+	if closeErr != nil {
+		_ = os.Remove(dst)
+		return "", fmt.Errorf("close attachment file: %w", closeErr)
+	}
+	return dst, nil
+}
+
+func writeStagedAttachmentRemote(host tools.Host, attachDir, name string, data []byte) (string, error) {
+	if err := host.MkdirAll(attachDir, attachmentDirPerm); err != nil {
+		return "", fmt.Errorf("create remote attachments dir: %w", err)
+	}
+	dst := path.Join(attachDir, uniqueAttachmentFilename(name))
+	if err := host.WriteFile(dst, data, attachmentFilePerm); err != nil {
+		return "", fmt.Errorf("write remote attachment file: %w", err)
+	}
+	return dst, nil
+}
+
+func uniqueAttachmentFilename(rawName string) string {
+	var randBuf [4]byte
+	_, _ = rand.Read(randBuf[:])
+	prefix := hex.EncodeToString(randBuf[:])
+	return prefix + "-" + sanitizeAttachmentFilename(rawName)
+}
+
+func sanitizeAttachmentFilename(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if idx := strings.LastIndexAny(trimmed, `/\`); idx >= 0 {
+		trimmed = trimmed[idx+1:]
+	}
+	var b strings.Builder
+	for i := 0; i < len(trimmed) && b.Len() < maxAttachmentNameByte; i++ {
+		c := trimmed[i]
+		isAlnum := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+		if isAlnum || c == '.' || c == '_' || c == '-' {
+			b.WriteByte(c)
+		} else {
+			b.WriteByte('_')
+		}
+	}
+	clean := strings.TrimLeft(b.String(), ".")
+	if clean == "" {
+		return "attachment.bin"
+	}
+	return clean
+}
+
+func firstNonEmptyTrimmed(values ...string) string {
+	for _, v := range values {
+		if t := strings.TrimSpace(v); t != "" {
+			return t
+		}
+	}
+	return ""
+}
+
+func escapeXMLAttr(s string) string {
+	r := strings.NewReplacer(
+		"&", "&amp;",
+		`"`, "&quot;",
+		"<", "&lt;",
+		">", "&gt;",
+		"\n", " ",
+		"\r", " ",
+	)
+	return r.Replace(s)
 }
