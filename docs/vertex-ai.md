@@ -1,13 +1,21 @@
-# Vertex AI (Google Cloud and Gemini Enterprise)
+# Google Cloud Vertex AI (`gemini-vertex`)
 
-Sagittarius can reach Gemini through Vertex AI. Use this provider when your
-organization pays for Gemini through a Google Cloud project, for example a
-Gemini Enterprise subscription. The regular **Gemini** provider (API key from
-Google AI Studio) is unchanged and stays available next to it.
+Sagittarius can reach Gemini through Google Cloud Vertex AI
+(`aiplatform.googleapis.com`). Use this provider (`gemini-vertex`, alias
+`vertex`) when your organization bills Gemini pay-as-you-go to a Google Cloud
+project via a service account or user Application Default Credentials.
 
-Both providers use the same Google Gen AI SDK (`google.golang.org/genai`).
-Vertex AI selects its Vertex backend, so tool calls, thinking, and retries work
-the same way on both.
+> [!IMPORTANT]
+> If you hold a per-user **Gemini Enterprise Standard or Plus** (Agentspace)
+> seat license, use the built-in **Gemini Enterprise** (`gemini-enterprise`)
+> provider instead. See [Gemini Enterprise](gemini-enterprise.md). Raw Vertex AI
+> requests bill per token to your GCP project and do not use per-seat Gemini
+> Enterprise licenses.
+
+The regular **Gemini** provider (`gemini-apikey`, API key from Google AI Studio)
+stays available next to both. `gemini-apikey` and `gemini-vertex` share the
+Google Gen AI SDK (`google.golang.org/genai`), so native tool calls, thinking,
+and retries behave the same way on both.
 
 ## What the project needs
 
@@ -91,8 +99,9 @@ account, project, location, and model. A failure names the fix:
 
 ## First launch
 
-The first-run setup screen offers **Vertex AI (Google Cloud, Gemini
-Enterprise)**. Paste a service account key, or leave it blank to use
+The first-run setup screen offers **Google Cloud Vertex AI (pay-as-you-go)**
+alongside **Google Gemini Enterprise (Standard / Plus license)**. Paste a
+service account key, or leave it blank to use
 `gcloud auth application-default login`. Then enter a project, or leave it blank
 to use the key's project or `GOOGLE_CLOUD_PROJECT`. Sagittarius then lists the
 Gemini models for that project.
@@ -105,7 +114,7 @@ Gemini models for that project.
     "active": "gemini-vertex",
     "gemini-vertex": {
       "model": "gemini-3.5-flash",
-      "project": "team-gemini-enterprise",
+      "project": "my-gcp-project",
       "location": "global"
     }
   }
