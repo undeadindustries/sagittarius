@@ -16,16 +16,17 @@ func VertexSetupGuide(projectID string) string {
 	}
 	return fmt.Sprintf(`Vertex AI Setup Guide (Project: %s)
 
-Licensing note:
-  A Google Cloud Service Account is a non-human IAM principal and cannot hold a
-  per-seat Gemini Enterprise user license. Raw Vertex AI API calls
-  (aiplatform.googleapis.com) require the Vertex AI API and billing/quota on
-  your GCP project.
+Important - Vertex AI vs. Gemini Enterprise:
+  This provider (vertex) calls Google Cloud Vertex AI (aiplatform.googleapis.com),
+  which is billed pay-as-you-go to your GCP project via a Service Account or ADC.
+  If you have a per-user Gemini Enterprise Standard (or Plus / Agentspace) seat
+  license, switch to the Gemini Enterprise (enterprise) provider instead — raw
+  Vertex AI calls do not consume per-seat Gemini Enterprise licenses.
 
-Option A - Use your Google account (gcloud ADC, recommended on desktop):
+Option A - Use your Google account (gcloud ADC, billed to GCP project):
   1. Enable Vertex AI on your project:
      gcloud services enable aiplatform.googleapis.com --project %s
-  2. Ensure your account has Vertex AI User (roles/aiplatform.user):
+  2. Grant your account Vertex AI User (roles/aiplatform.user):
      gcloud projects add-iam-policy-binding %s \
        --member="user:YOU@YOUR_DOMAIN" \
        --role="roles/aiplatform.user"
@@ -35,7 +36,7 @@ Option A - Use your Google account (gcloud ADC, recommended on desktop):
   4. In Sagittarius, leave Service Account JSON blank, set project to %s
      (location defaults to global), and run Test Vertex connection.
 
-Option B - Service Account JSON key (headless / key-based, project-billed):
+Option B - Service Account JSON key (headless / key-based, billed to GCP project):
   1. Enable API and create the Service Account:
      gcloud services enable aiplatform.googleapis.com --project %s
      gcloud iam service-accounts create sagittarius-vertex \

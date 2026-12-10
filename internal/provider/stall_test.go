@@ -269,6 +269,7 @@ func TestStallSettingsEditableInProviders(t *testing.T) {
 		keys []string
 	}{
 		{config.WireFormatGemini, []string{"firstTokenTimeout"}},
+		{config.WireFormatGeminiEnterprise, []string{"firstTokenTimeout"}},
 		{config.WireFormatOpenAIChat, []string{"connectTimeout", "firstTokenTimeout"}},
 		{config.WireFormatOpenAIResponses, []string{"connectTimeout", "firstTokenTimeout"}},
 		{config.WireFormatAnthropic, []string{"connectTimeout", "firstTokenTimeout"}},

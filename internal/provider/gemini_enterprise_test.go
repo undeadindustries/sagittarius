@@ -1,0 +1,1401 @@
+package provider
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"iter"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"cloud.google.com/go/auth"
+	"cloud.google.com/go/auth/credentials"
+	"google.golang.org/genai"
+
+	"github.com/undeadindustries/sagittarius/internal/config"
+	creds "github.com/undeadindustries/sagittarius/internal/credentials"
+)
+
+func startFakeOAuthTokenServer(t *testing.T, issuedToken string) *httptest.Server {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprintf(w, `{"access_token":%q,"token_type":"Bearer","expires_in":3600}`, issuedToken)
+	}))
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+func writeAuthorizedUserFile(t *testing.T, quotaProject string) string {
+	t.Helper()
+	payload := map[string]string{
+		"type":          "authorized_user",
+		"client_id":     "synthetic-client-id.apps.googleusercontent.com",
+		"client_secret": "synthetic-client-secret", // #nosec G101 -- synthetic unit-test fixture
+		"refresh_token": "1//synthetic-refresh-token",
+	}
+	if quotaProject != "" {
+		payload["quota_project_id"] = quotaProject
+	}
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		t.Fatalf("marshal authorized_user: %v", err)
+	}
+	p := filepath.Join(t.TempDir(), "adc.json")
+	if err := os.WriteFile(p, raw, 0o600); err != nil {
+		t.Fatalf("write authorized_user: %v", err)
+	}
+	return p
+}
+
+func clearEnterpriseEnv(t *testing.T) {
+	t.Helper()
+	for _, k := range []string{
+		envGeminiEnterpriseProject,
+		envGoogleCloudProject,
+		envCloudSDKCoreProject,
+		envGeminiEnterpriseLocation,
+		envGeminiEnterpriseEngine,
+		envGeminiEnterpriseAppID,
+		envGeminiEnterpriseAssistant,
+		envGeminiEnterpriseCollection,
+		envGoogleAppCredentials,
+		envGoogleCloudQuotaProject,
+	} {
+		t.Setenv(k, "")
+	}
+	t.Setenv(envCloudSDKConfig, t.TempDir())
+}
+
+func stubEnterpriseTokenServer(t *testing.T, issuedToken string) {
+	t.Helper()
+	tokenSrv := startFakeOAuthTokenServer(t, issuedToken)
+	prevURL, prevClient := enterpriseTokenURL, enterpriseTokenHTTPClient
+	enterpriseTokenURL = tokenSrv.URL
+	enterpriseTokenHTTPClient = tokenSrv.Client()
+	t.Cleanup(func() {
+		enterpriseTokenURL = prevURL
+		enterpriseTokenHTTPClient = prevClient
+	})
+}
+
+func TestStreamAssistURLConstructionAndValidation(t *testing.T) {
+	t.Parallel()
+
+	validCases := []struct {
+		name       string
+		baseURL    string
+		project    string
+		location   string
+		collection string
+		engine     string
+		assistant  string
+		wantURL    string
+	}{
+		{
+			name:       "global discoveryengine host",
+			project:    "corp-agentspace",
+			location:   "global",
+			collection: "default_collection",
+			engine:     "search-app_123",
+			assistant:  "default_assistant",
+			wantURL:    "https://discoveryengine.googleapis.com/v1/projects/corp-agentspace/locations/global/collections/default_collection/engines/search-app_123/assistants/default_assistant:streamAssist",
+		},
+		{
+			name:       "us multi-region host",
+			project:    "123456789012",
+			location:   "us",
+			collection: "default_collection",
+			engine:     "us-app",
+			assistant:  "default_assistant",
+			wantURL:    "https://us-discoveryengine.googleapis.com/v1/projects/123456789012/locations/us/collections/default_collection/engines/us-app/assistants/default_assistant:streamAssist",
+		},
+		{
+			name:       "eu multi-region host",
+			project:    "eu-corp-proj",
+			location:   "eu",
+			collection: "custom_col",
+			engine:     "eu-app.v1",
+			assistant:  "coding_assistant",
+			wantURL:    "https://eu-discoveryengine.googleapis.com/v1/projects/eu-corp-proj/locations/eu/collections/custom_col/engines/eu-app.v1/assistants/coding_assistant:streamAssist",
+		},
+		{
+			name:       "custom base URL override",
+			baseURL:    "http://127.0.0.1:9090/",
+			project:    "local-proj",
+			location:   "global",
+			collection: "default_collection",
+			engine:     "test-engine",
+			assistant:  "default_assistant",
+			wantURL:    "http://127.0.0.1:9090/v1/projects/local-proj/locations/global/collections/default_collection/engines/test-engine/assistants/default_assistant:streamAssist",
+		},
+	}
+
+	for _, tc := range validCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			got, err := StreamAssistURL(tc.baseURL, tc.project, tc.location, tc.collection, tc.engine, tc.assistant)
+			if err != nil {
+				t.Fatalf("StreamAssistURL unexpected error: %v", err)
+			}
+			if got != tc.wantURL {
+				t.Fatalf("StreamAssistURL = %q, want %q", got, tc.wantURL)
+			}
+		})
+	}
+
+	invalidCases := []struct {
+		name       string
+		project    string
+		location   string
+		collection string
+		engine     string
+		assistant  string
+	}{
+		{name: "traversal in project", project: "../evil", location: "global", collection: "default_collection", engine: "app", assistant: "default_assistant"},
+		{name: "slash in engine", project: "proj", location: "global", collection: "default_collection", engine: "app/other", assistant: "default_assistant"},
+		{name: "query injection in engine", project: "proj", location: "global", collection: "default_collection", engine: "app?alt=media", assistant: "default_assistant"},
+		{name: "fragment in assistant", project: "proj", location: "global", collection: "default_collection", engine: "app", assistant: "asst#frag"},
+		{name: "percent encoding in collection", project: "proj", location: "global", collection: "col%2f..", engine: "app", assistant: "default_assistant"},
+		{name: "dot-dot inside engine", project: "proj", location: "global", collection: "default_collection", engine: "a..b", assistant: "default_assistant"},
+		{name: "uppercase location", project: "proj", location: "US", collection: "default_collection", engine: "app", assistant: "default_assistant"},
+		{name: "leading hyphen location", project: "proj", location: "-us", collection: "default_collection", engine: "app", assistant: "default_assistant"},
+		{name: "empty engine", project: "proj", location: "global", collection: "default_collection", engine: "", assistant: "default_assistant"},
+	}
+
+	for _, tc := range invalidCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			if got, err := StreamAssistURL("", tc.project, tc.location, tc.collection, tc.engine, tc.assistant); err == nil {
+				t.Fatalf("expected error for invalid segments, got URL %q", got)
+			}
+		})
+	}
+}
+
+func TestGeminiEnterpriseCredentialsAndAuthHeaders(t *testing.T) {
+	clearEnterpriseEnv(t)
+	stubEnterpriseTokenServer(t, "ya29.human-seat-token")
+
+	saPath := filepath.Join(t.TempDir(), "sa.json")
+	if err := os.WriteFile(saPath, testServiceAccountJSON(t, "corp-proj", "bot@corp-proj.iam.gserviceaccount.com"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	userWithQuotaPath := writeAuthorizedUserFile(t, "quota-proj-override")
+	userNoQuotaPath := writeAuthorizedUserFile(t, "")
+
+	t.Run("rejects service_account credentialsFile with license guidance", func(t *testing.T) {
+		_, err := ResolveGeminiEnterpriseConnection(context.Background(), &GeminiEnterpriseEndpoint{
+			Project:         "corp-proj",
+			Engine:          "app-1",
+			CredentialsFile: saPath,
+		})
+		if err == nil || !strings.Contains(err.Error(), "service accounts cannot consume a per-user Gemini Enterprise license") ||
+			!strings.Contains(err.Error(), "gcloud auth application-default login") {
+			t.Fatalf("unexpected error for service account file: %v", err)
+		}
+	})
+
+	t.Run("rejects service_account from local ADC and injectable hook", func(t *testing.T) {
+		adcDir := t.TempDir()
+		t.Setenv(envCloudSDKConfig, adcDir)
+		saRaw := testServiceAccountJSON(t, "corp-proj", "bot@corp-proj.iam.gserviceaccount.com")
+		if err := os.WriteFile(filepath.Join(adcDir, gcloudADCFileName), saRaw, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := ResolveGeminiEnterpriseConnection(context.Background(), &GeminiEnterpriseEndpoint{
+			Project: "corp-proj",
+			Engine:  "app-1",
+		}); err == nil || !strings.Contains(err.Error(), "service accounts cannot consume a per-user Gemini Enterprise license") {
+			t.Fatalf("unexpected error for local ADC service account: %v", err)
+		}
+
+		prevDetect := detectEnterpriseCredentials
+		detectEnterpriseCredentials = func(*credentials.DetectOptions) (*auth.Credentials, error) {
+			return credentials.NewCredentialsFromJSON(credentials.ServiceAccount, saRaw, &credentials.DetectOptions{
+				Scopes: []string{enterpriseScope},
+			})
+		}
+		t.Cleanup(func() { detectEnterpriseCredentials = prevDetect })
+
+		if _, err := ResolveGeminiEnterpriseConnection(context.Background(), &GeminiEnterpriseEndpoint{
+			Project: "corp-proj",
+			Engine:  "app-1",
+		}); err == nil || !strings.Contains(err.Error(), "service accounts cannot consume a per-user Gemini Enterprise license") {
+			t.Fatalf("unexpected error for hooked ADC service account: %v", err)
+		}
+	})
+
+	t.Run("rejects external_account with service_account_impersonation_url", func(t *testing.T) {
+		impersonatedExt := []byte(`{
+			"type": "external_account",
+			"audience": "//iam.googleapis.com/projects/123456/locations/global/workloadIdentityPools/pool/providers/oidc",
+			"subject_token_type": "urn:ietf:params:oauth:token-type:jwt",
+			"token_url": "https://sts.googleapis.com/v1/token",
+			"service_account_impersonation_url": "https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/bot@corp-proj.iam.gserviceaccount.com:generateAccessToken",
+			"credential_source": {"file": "/tmp/oidc-token"}
+		}`)
+		extPath := filepath.Join(t.TempDir(), "ext-impersonated.json")
+		if err := os.WriteFile(extPath, impersonatedExt, 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		if _, err := ResolveGeminiEnterpriseConnection(context.Background(), &GeminiEnterpriseEndpoint{
+			Project:         "corp-proj",
+			Engine:          "app-1",
+			CredentialsFile: extPath,
+		}); err == nil || !strings.Contains(err.Error(), "service accounts cannot consume a per-user Gemini Enterprise license") ||
+			errors.Is(err, creds.ErrAPIKeyMissing) {
+			t.Fatalf("unexpected error for impersonated external_account credentialsFile: %v", err)
+		}
+
+		adcDir := t.TempDir()
+		t.Setenv(envCloudSDKConfig, adcDir)
+		if err := os.WriteFile(filepath.Join(adcDir, gcloudADCFileName), impersonatedExt, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := ResolveGeminiEnterpriseConnection(context.Background(), &GeminiEnterpriseEndpoint{
+			Project: "corp-proj",
+			Engine:  "app-1",
+		}); err == nil || !strings.Contains(err.Error(), "service accounts cannot consume a per-user Gemini Enterprise license") ||
+			errors.Is(err, creds.ErrAPIKeyMissing) {
+			t.Fatalf("unexpected error for impersonated external_account in gcloud ADC: %v", err)
+		}
+	})
+
+	t.Run("missing ADC or credentialsFile wraps ErrAPIKeyMissing without probing metadata server", func(t *testing.T) {
+		t.Setenv(envCloudSDKConfig, t.TempDir())
+		t.Setenv(envGoogleAppCredentials, "")
+
+		_, err := ResolveGeminiEnterpriseConnection(context.Background(), &GeminiEnterpriseEndpoint{
+			Project: "corp-proj",
+			Engine:  "app-1",
+		})
+		if !errors.Is(err, creds.ErrAPIKeyMissing) {
+			t.Fatalf("missing ADC error = %v, want errors.Is(ErrAPIKeyMissing)", err)
+		}
+
+		_, err = ResolveGeminiEnterpriseConnection(context.Background(), &GeminiEnterpriseEndpoint{
+			Project:         "corp-proj",
+			Engine:          "app-1",
+			CredentialsFile: filepath.Join(t.TempDir(), "nonexistent.json"),
+		})
+		if !errors.Is(err, creds.ErrAPIKeyMissing) {
+			t.Fatalf("missing credentialsFile error = %v, want errors.Is(ErrAPIKeyMissing)", err)
+		}
+
+		_, err = NewGeminiEnterpriseGenerator(context.Background(), GeminiEnterpriseConfig{
+			Connection: GeminiEnterpriseConnection{
+				Project:    "corp-proj",
+				Location:   "global",
+				Collection: "default_collection",
+				Engine:     "app-1",
+				Assistant:  "default_assistant",
+			},
+		})
+		if !errors.Is(err, creds.ErrAPIKeyMissing) {
+			t.Fatalf("NewGeminiEnterpriseGenerator without credentials error = %v, want errors.Is(ErrAPIKeyMissing)", err)
+		}
+	})
+
+	t.Run("resolves local human ADC from CLOUDSDK_CONFIG without metadata probe", func(t *testing.T) {
+		adcDir := t.TempDir()
+		t.Setenv(envCloudSDKConfig, adcDir)
+		rawADC, err := os.ReadFile(userWithQuotaPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(adcDir, gcloudADCFileName), rawADC, 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		conn, err := ResolveGeminiEnterpriseConnection(context.Background(), &GeminiEnterpriseEndpoint{
+			Project: "corp-proj",
+			Engine:  "app-1",
+		})
+		if err != nil {
+			t.Fatalf("ResolveGeminiEnterpriseConnection from local gcloud ADC: %v", err)
+		}
+		if conn.Source != EnterpriseSourceADC || conn.QuotaProject != "quota-proj-override" {
+			t.Fatalf("unexpected ADC connection: %+v", conn)
+		}
+	})
+
+	t.Run("authorized_user sends Bearer token and X-Goog-User-Project", func(t *testing.T) {
+		cases := []struct {
+			name            string
+			credFile        string
+			wantQuotaHeader string
+		}{
+			{
+				name:            "uses quota_project_id from authorized_user JSON",
+				credFile:        userWithQuotaPath,
+				wantQuotaHeader: "quota-proj-override",
+			},
+			{
+				name:            "falls back to conn.Project when quota_project_id is absent",
+				credFile:        userNoQuotaPath,
+				wantQuotaHeader: "corp-proj",
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				var gotAuth, gotQuota, gotPath string
+				apiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					gotAuth = r.Header.Get("Authorization")
+					gotQuota = r.Header.Get("X-Goog-User-Project")
+					gotPath = r.URL.Path
+					w.Header().Set("Content-Type", "application/json")
+					_, _ = w.Write([]byte(`[{"answer":{"state":"SUCCEEDED","replies":[{"groundedContent":{"content":{"text":"pong"}}}]}}]`))
+				}))
+				t.Cleanup(apiSrv.Close)
+
+				conn, err := ResolveGeminiEnterpriseConnection(context.Background(), &GeminiEnterpriseEndpoint{
+					Project:         "corp-proj",
+					Location:        "global",
+					Engine:          "eng-42",
+					CredentialsFile: tc.credFile,
+					BaseURL:         apiSrv.URL,
+				})
+				if err != nil {
+					t.Fatalf("ResolveGeminiEnterpriseConnection: %v", err)
+				}
+
+				res, err := conn.Test(context.Background(), "default")
+				if err != nil {
+					t.Fatalf("conn.Test: %v", err)
+				}
+				if gotAuth != "Bearer ya29.human-seat-token" {
+					t.Fatalf("Authorization = %q, want Bearer ya29.human-seat-token", gotAuth)
+				}
+				if gotQuota != tc.wantQuotaHeader {
+					t.Fatalf("X-Goog-User-Project = %q, want %q", gotQuota, tc.wantQuotaHeader)
+				}
+				wantPath := "/v1/projects/corp-proj/locations/global/collections/default_collection/engines/eng-42/assistants/default_assistant:streamAssist"
+				if gotPath != wantPath {
+					t.Fatalf("URL path = %q, want %q", gotPath, wantPath)
+				}
+				if !strings.Contains(res.Summary(), "eng-42") {
+					t.Fatalf("Summary() = %q, missing engine name", res.Summary())
+				}
+			})
+		}
+	})
+
+	t.Run("env var fallback chain resolves project, location, engine, assistant, collection", func(t *testing.T) {
+		t.Setenv(envCloudSDKCoreProject, "sdk-fallback-proj")
+		t.Setenv(envGeminiEnterpriseLocation, "eu")
+		t.Setenv(envGeminiEnterpriseAppID, "app-from-env")
+		t.Setenv(envGeminiEnterpriseAssistant, "custom-asst")
+		t.Setenv(envGeminiEnterpriseCollection, "custom-col")
+
+		conn, err := ResolveGeminiEnterpriseConnection(context.Background(), &GeminiEnterpriseEndpoint{
+			CredentialsFile: userNoQuotaPath,
+		})
+		if err != nil {
+			t.Fatalf("ResolveGeminiEnterpriseConnection: %v", err)
+		}
+		if conn.Project != "sdk-fallback-proj" || conn.Location != "eu" || conn.Engine != "app-from-env" ||
+			conn.Assistant != "custom-asst" || conn.Collection != "custom-col" {
+			t.Fatalf("unexpected resolved connection: %+v", conn)
+		}
+	})
+}
+
+func TestGeminiEnterpriseStreamsJSONArrayIncrementally(t *testing.T) {
+	t.Parallel()
+
+	firstChunkReceived := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		flusher, ok := w.(http.Flusher)
+		if !ok {
+			http.Error(w, "streaming unsupported", http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+
+		_, _ = w.Write([]byte("[\n" +
+			`{"answer":{"state":"IN_PROGRESS","replies":[{"groundedContent":{"content":{"text":"plan step 1","thought":true,"role":"model"}}}]}}`))
+		flusher.Flush()
+
+		// Wait until the client consumer receives the first ReasoningDelta
+		// BEFORE sending the rest of the JSON array, proving incremental decode.
+		select {
+		case <-firstChunkReceived:
+		case <-r.Context().Done():
+			return
+		}
+
+		_, _ = w.Write([]byte(",\n" +
+			`{"answer":{"state":"IN_PROGRESS","replies":[{"groundedContent":{"content":{"text":"Hello ","thought":false,"role":"model"}}}]}}` + ",\n" +
+			`{"answer":{"state":"SUCCEEDED","replies":[{"groundedContent":{"content":{"text":"Enterprise!","thought":false,"role":"model"}}}]},"sessionInfo":{"session":"projects/p/locations/global/collections/default_collection/engines/e/sessions/sess-99"}}` +
+			"\n]"))
+		flusher.Flush()
+	}))
+	t.Cleanup(srv.Close)
+
+	gen, err := NewGeminiEnterpriseGenerator(context.Background(), GeminiEnterpriseConfig{
+		Connection: GeminiEnterpriseConnection{
+			Project:    "p",
+			Location:   "global",
+			Collection: "default_collection",
+			Engine:     "e",
+			Assistant:  "default_assistant",
+			BaseURL:    srv.URL,
+		},
+		HTTPClient: srv.Client(),
+		Model:      "default",
+	})
+	if err != nil {
+		t.Fatalf("NewGeminiEnterpriseGenerator: %v", err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	ch, err := gen.GenerateContentStream(ctx, &GenerateRequest{
+		Messages: []Message{{Role: RoleUser, Parts: []Part{{Text: "hi"}}}},
+	})
+	if err != nil {
+		t.Fatalf("GenerateContentStream: %v", err)
+	}
+
+	var reasoning, text strings.Builder
+	var sawDone bool
+	closedGate := false
+	for sr := range ch {
+		if sr.Error != nil {
+			t.Fatalf("stream error: %v", sr.Error)
+		}
+		if sr.ReasoningDelta != "" {
+			reasoning.WriteString(sr.ReasoningDelta)
+			if !closedGate {
+				closedGate = true
+				close(firstChunkReceived)
+			}
+		}
+		if sr.TextDelta != "" {
+			text.WriteString(sr.TextDelta)
+		}
+		if sr.Done {
+			sawDone = true
+		}
+	}
+
+	if reasoning.String() != "plan step 1" {
+		t.Fatalf("reasoning = %q, want %q", reasoning.String(), "plan step 1")
+	}
+	if text.String() != "Hello Enterprise!" {
+		t.Fatalf("text = %q, want %q", text.String(), "Hello Enterprise!")
+	}
+	if !sawDone {
+		t.Fatal("missing Done=true chunk")
+	}
+	state, _ := gen.snapshotChain()
+	if state.sessionName != "projects/p/locations/global/collections/default_collection/engines/e/sessions/sess-99" {
+		t.Fatalf("captured session = %q", state.sessionName)
+	}
+}
+
+func TestGeminiEnterpriseSSEAndErrorHandling(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name         string
+		httpStatus   int
+		contentType  string
+		body         string
+		wantText     string
+		wantReason   string
+		wantErrSub   string
+		wantSentinel error
+	}{
+		{
+			name:        "SSE stream with thought and answer",
+			httpStatus:  http.StatusOK,
+			contentType: "text/event-stream",
+			body: "data: {\"answer\":{\"replies\":[{\"groundedContent\":{\"content\":{\"text\":\"thinking...\",\"thought\":true}}}]}}\n\n" +
+				"data: {\"answer\":{\"state\":\"SUCCEEDED\",\"replies\":[{\"groundedContent\":{\"content\":{\"text\":\"SSE answer\",\"thought\":false}}}]},\"sessionInfo\":{\"session\":\"s-sse\"}}\n\n" +
+				"data: [DONE]\n\n",
+			wantReason: "thinking...",
+			wantText:   "SSE answer",
+		},
+		{
+			name:        "403 USER_PROJECT_DENIED actionable quota hint",
+			httpStatus:  http.StatusForbidden,
+			contentType: "application/json",
+			body:        `{"error":{"code":403,"message":"Caller does not have required permission to use project p.","status":"PERMISSION_DENIED","details":[{"reason":"USER_PROJECT_DENIED"}]}}`,
+			wantErrSub:  "set-quota-project p",
+		},
+		{
+			name:        "403 PERMISSION_DENIED seat license and role hint",
+			httpStatus:  http.StatusForbidden,
+			contentType: "application/json",
+			body:        `{"error":{"code":403,"message":"Permission 'discoveryengine.assistants.assist' denied.","status":"PERMISSION_DENIED"}}`,
+			wantErrSub:  "roles/discoveryengine.agentspaceUser",
+		},
+		{
+			name:         "404 NOT_FOUND array-wrapped error names engine and location",
+			httpStatus:   http.StatusNotFound,
+			contentType:  "application/json",
+			body:         `[{"error":{"code":404,"message":"Engine projects/p/locations/us/collections/default_collection/engines/missing not found.","status":"NOT_FOUND"}}]`,
+			wantErrSub:   `engine "missing"`,
+			wantSentinel: ErrModelNotFound,
+		},
+		{
+			name:        "stream answer state FAILED surfaces skipped reasons",
+			httpStatus:  http.StatusOK,
+			contentType: "application/json",
+			body:        `[{"answer":{"state":"FAILED","assistSkippedReasons":["NON_ASSIST_SEEKING_QUERY_IGNORED"]}}]`,
+			wantErrSub:  "state=FAILED",
+		},
+		{
+			name:        "Model Armor customerPolicyEnforcementResult BLOCK",
+			httpStatus:  http.StatusOK,
+			contentType: "application/json",
+			body:        `[{"answer":{"state":"SUCCEEDED","customerPolicyEnforcementResult":{"verdict":"BLOCK"}}}]`,
+			wantErrSub:  "Model Armor verdict: BLOCK",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", tc.contentType)
+				w.WriteHeader(tc.httpStatus)
+				_, _ = w.Write([]byte(tc.body))
+			}))
+			t.Cleanup(srv.Close)
+
+			gen, err := NewGeminiEnterpriseGenerator(context.Background(), GeminiEnterpriseConfig{
+				Connection: GeminiEnterpriseConnection{
+					Project:      "p",
+					Location:     "us",
+					Collection:   "default_collection",
+					Engine:       "missing",
+					Assistant:    "default_assistant",
+					QuotaProject: "p",
+					BaseURL:      srv.URL,
+				},
+				HTTPClient: srv.Client(),
+			})
+			if err != nil {
+				t.Fatalf("NewGeminiEnterpriseGenerator: %v", err)
+			}
+
+			ch, err := gen.GenerateContentStream(context.Background(), &GenerateRequest{
+				Messages: []Message{{Role: RoleUser, Parts: []Part{{Text: "hello"}}}},
+			})
+			if err != nil {
+				t.Fatalf("GenerateContentStream: %v", err)
+			}
+
+			var text, reason strings.Builder
+			var streamErr error
+			for sr := range ch {
+				if sr.Error != nil {
+					streamErr = sr.Error
+				}
+				text.WriteString(sr.TextDelta)
+				reason.WriteString(sr.ReasoningDelta)
+			}
+
+			if tc.wantErrSub != "" {
+				if streamErr == nil || !strings.Contains(streamErr.Error(), tc.wantErrSub) {
+					t.Fatalf("streamErr = %v, want containing %q", streamErr, tc.wantErrSub)
+				}
+				if tc.wantSentinel != nil && !errors.Is(streamErr, tc.wantSentinel) {
+					t.Fatalf("streamErr = %v, want errors.Is(%v)", streamErr, tc.wantSentinel)
+				}
+				return
+			}
+			if streamErr != nil {
+				t.Fatalf("unexpected stream error: %v", streamErr)
+			}
+			if text.String() != tc.wantText || reason.String() != tc.wantReason {
+				t.Fatalf("got text=%q reason=%q; want text=%q reason=%q", text.String(), reason.String(), tc.wantText, tc.wantReason)
+			}
+		})
+	}
+}
+
+func TestGeminiEnterpriseAssistChainStateAndInvariants(t *testing.T) {
+	t.Parallel()
+
+	var mu sync.Mutex
+	var captured []streamAssistRequest
+	sessionSeq := 0
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req streamAssistRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		mu.Lock()
+		captured = append(captured, req)
+		sess := req.Session
+		if sess == "" {
+			sessionSeq++
+			sess = fmt.Sprintf("projects/p/locations/global/collections/default_collection/engines/e/sessions/s-%d", sessionSeq)
+		}
+		mu.Unlock()
+
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprintf(w, `[{"answer":{"state":"SUCCEEDED","replies":[{"groundedContent":{"content":{"text":"ok"}}}]},"sessionInfo":{"session":%q}}]`, sess)
+	}))
+	t.Cleanup(srv.Close)
+
+	gen, err := NewGeminiEnterpriseGenerator(context.Background(), GeminiEnterpriseConfig{
+		Connection: GeminiEnterpriseConnection{
+			Project:    "p",
+			Location:   "global",
+			Collection: "default_collection",
+			Engine:     "e",
+			Assistant:  "default_assistant",
+			BaseURL:    srv.URL,
+		},
+		HTTPClient: srv.Client(),
+		Model:      "default",
+	})
+	if err != nil {
+		t.Fatalf("NewGeminiEnterpriseGenerator: %v", err)
+	}
+
+	drain := func(req *GenerateRequest) {
+		t.Helper()
+		ch, err := gen.GenerateContentStream(context.Background(), req)
+		if err != nil {
+			t.Fatalf("GenerateContentStream: %v", err)
+		}
+		for sr := range ch {
+			if sr.Error != nil {
+				t.Fatalf("stream error: %v", sr.Error)
+			}
+		}
+	}
+
+	const sysV1 = "You are Sagittarius."
+	m0 := Message{Role: RoleUser, Parts: []Part{{Text: "first question"}}}
+	m1 := Message{Role: RoleModel, Provider: string(config.BuiltInGeminiEnterprise), Parts: []Part{{Text: "ok"}}}
+	m2 := Message{Role: RoleUser, Parts: []Part{{Text: "second question"}}}
+	m3 := Message{Role: RoleModel, Provider: string(config.BuiltInGeminiEnterprise), Parts: []Part{{Text: "ok"}}}
+	m4 := Message{Role: RoleUser, Parts: []Part{{Text: "third question"}}}
+
+	// 1. Turn 1 bootstraps fresh session with <system_instructions> and <user_request>, omitting modelId for "default".
+	drain(&GenerateRequest{
+		SystemInstruction: sysV1,
+		Messages:          []Message{m0},
+	})
+	if got := captured[0]; got.Session != "" || got.GenerationSpec != nil ||
+		!strings.Contains(got.Query.Text, "<system_instructions>") ||
+		!strings.Contains(got.Query.Text, "first question") {
+		t.Fatalf("Turn 1 wire = %+v", got)
+	}
+
+	// 2. OneShot request mid-conversation bypasses chain and does NOT overwrite s-1.
+	drain(&GenerateRequest{
+		SystemInstruction: "Summarize title",
+		Messages:          []Message{{Role: RoleUser, Parts: []Part{{Text: "generate a short title"}}}},
+		OneShot:           true,
+	})
+	if got := captured[1]; got.Session != "" || !strings.Contains(got.Query.Text, "generate a short title") {
+		t.Fatalf("OneShot wire = %+v", got)
+	}
+
+	// 3. Turn 2 continues s-1 with ONLY m2 (no <system_instructions> or <conversation_history>).
+	drain(&GenerateRequest{
+		SystemInstruction: sysV1,
+		Messages:          []Message{m0, m1, m2},
+	})
+	if got := captured[2]; !strings.HasSuffix(got.Session, "/s-1") || got.Query.Text != "second question" {
+		t.Fatalf("Turn 2 wire = %+v, want session s-1 and delta-only query.text", got)
+	}
+
+	// 4. DebugWireRequest inspects Turn 3 continuation without mutating chain state.
+	rawDebug, err := gen.DebugWireRequest(&GenerateRequest{
+		SystemInstruction: sysV1,
+		Messages:          []Message{m0, m1, m2, m3, m4},
+	})
+	if err != nil {
+		t.Fatalf("DebugWireRequest: %v", err)
+	}
+	if !strings.Contains(string(rawDebug), "/s-1") || !strings.Contains(string(rawDebug), "third question") {
+		t.Fatalf("DebugWireRequest = %s", rawDebug)
+	}
+
+	// 5. sysHash change forces a fresh session (s-3) with <conversation_history>.
+	drain(&GenerateRequest{
+		SystemInstruction: "Updated system prompt.",
+		Messages:          []Message{m0, m1, m2, m3, m4},
+	})
+	if got := captured[3]; got.Session != "" ||
+		!strings.Contains(got.Query.Text, "<conversation_history>") ||
+		!strings.Contains(got.Query.Text, "<user_request>\nthird question\n</user_request>") {
+		t.Fatalf("sysHash change wire = %+v", got)
+	}
+
+	// 6. Mid-session /model switch to gemini-2.5-pro sets generationSpec.modelId and starts fresh.
+	m5 := Message{Role: RoleModel, Provider: string(config.BuiltInGeminiEnterprise), Parts: []Part{{Text: "ok"}}}
+	m6 := Message{Role: RoleUser, Parts: []Part{{Text: "fourth question"}}}
+	drain(&GenerateRequest{
+		Model:             "gemini-2.5-pro",
+		SystemInstruction: "Updated system prompt.",
+		Messages:          []Message{m0, m1, m2, m3, m4, m5, m6},
+	})
+	if got := captured[4]; got.Session != "" || got.GenerationSpec == nil || got.GenerationSpec.ModelID != "gemini-2.5-pro" {
+		t.Fatalf("model switch wire = %+v", got)
+	}
+
+	// 7. ResetResponseChain forces fresh bootstrap even when prefix and model match.
+	gen.ResetResponseChain()
+	m7 := Message{Role: RoleModel, Provider: string(config.BuiltInGeminiEnterprise), Parts: []Part{{Text: "ok"}}}
+	m8 := Message{Role: RoleUser, Parts: []Part{{Text: "after reset"}}}
+	drain(&GenerateRequest{
+		Model:             "gemini-2.5-pro",
+		SystemInstruction: "Updated system prompt.",
+		Messages:          []Message{m0, m1, m2, m3, m4, m5, m6, m7, m8},
+	})
+	if got := captured[5]; got.Session != "" || !strings.Contains(got.Query.Text, "<conversation_history>") {
+		t.Fatalf("after ResetResponseChain wire = %+v", got)
+	}
+
+	// 8. Foreign provider provenance (--resume / provider switch) rejects continuation.
+	foreignReply := Message{Role: RoleModel, Provider: "anthropic", Parts: []Part{{Text: "from claude"}}}
+	m9 := Message{Role: RoleUser, Parts: []Part{{Text: "after foreign reply"}}}
+	drain(&GenerateRequest{
+		Model:             "gemini-2.5-pro",
+		SystemInstruction: "Updated system prompt.",
+		Messages:          []Message{m0, m1, m2, m3, m4, m5, m6, m7, m8, foreignReply, m9},
+	})
+	if got := captured[6]; got.Session != "" {
+		t.Fatalf("foreign provider reply reused session: %+v", got)
+	}
+
+	// 9. Inline image attachment is rejected up front with actionable @file error.
+	_, imgErr := gen.GenerateContentStream(context.Background(), &GenerateRequest{
+		Messages: []Message{{
+			Role: RoleUser,
+			Parts: []Part{
+				{Text: "look at this"},
+				{InlineData: &InlineData{MIMEType: "image/png", Data: []byte{0x89, 0x50}}},
+			},
+		}},
+	})
+	if imgErr == nil || !strings.Contains(imgErr.Error(), "does not support inline image attachments") {
+		t.Fatalf("InlineData error = %v", imgErr)
+	}
+}
+
+func TestGeminiEnterpriseOptInToolCallShim(t *testing.T) {
+	t.Parallel()
+
+	var mu sync.Mutex
+	var requests []streamAssistRequest
+	turn := 0
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req streamAssistRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		mu.Lock()
+		turn++
+		curTurn := turn
+		requests = append(requests, req)
+		mu.Unlock()
+
+		w.Header().Set("Content-Type", "application/json")
+		if curTurn == 1 {
+			// Split <sagittarius_tool_call> across multiple chunks AND include an
+			// ordinary '<' in prose to verify holdback never mangles normal code/math.
+			_, _ = w.Write([]byte("[\n" +
+				`{"answer":{"state":"IN_PROGRESS","replies":[{"groundedContent":{"content":{"text":"Checking a < b in main.go.\n<sagittarius_tool","thought":false}}}]}}` + ",\n" +
+				`{"answer":{"state":"IN_PROGRESS","replies":[{"groundedContent":{"content":{"text":"_call>{\"name\":\"read_file\",\"arguments\":{\"path\":\"main.go\"}}</sagittarius_","thought":false}}}]}}` + ",\n" +
+				`{"answer":{"state":"SUCCEEDED","replies":[{"groundedContent":{"content":{"text":"tool_call>","thought":false}}}]},"sessionInfo":{"session":"sess-tools-1"}}` +
+				"\n]"))
+			return
+		}
+		if curTurn == 2 {
+			// Round 2 emits a second read_file tool call whose argument contains a
+			// literal "</sagittarius_tool_call>" inside a JSON string value.
+			_, _ = w.Write([]byte("[\n" +
+				`{"answer":{"state":"IN_PROGRESS","replies":[{"groundedContent":{"content":{"text":"<sagittarius_tool_call>{\"name\":\"read_file\",\"arguments\":{\"path\":\"sub.go\",\"note\":\"literal \\\"</sagittarius_tool_call>\\\" inside string\"","thought":false}}}]}}` + ",\n" +
+				`{"answer":{"state":"SUCCEEDED","replies":[{"groundedContent":{"content":{"text":"}}</sagittarius_tool_call>","thought":false}}}]},"sessionInfo":{"session":"sess-tools-1"}}` +
+				"\n]"))
+			return
+		}
+		_, _ = w.Write([]byte(`[{"answer":{"state":"SUCCEEDED","replies":[{"groundedContent":{"content":{"text":"main.go looks clean.","thought":false}}}]},"sessionInfo":{"session":"sess-tools-1"}}]`))
+	}))
+	t.Cleanup(srv.Close)
+
+	gen, err := NewGeminiEnterpriseGenerator(context.Background(), GeminiEnterpriseConfig{
+		Connection: GeminiEnterpriseConnection{
+			Project:    "p",
+			Location:   "global",
+			Collection: "default_collection",
+			Engine:     "e",
+			Assistant:  "default_assistant",
+			BaseURL:    srv.URL,
+		},
+		HTTPClient:   srv.Client(),
+		ToolsEnabled: true,
+	})
+	if err != nil {
+		t.Fatalf("NewGeminiEnterpriseGenerator: %v", err)
+	}
+
+	tools := []ToolDeclaration{{
+		Name:        "read_file",
+		Description: "Read a workspace file",
+		Parameters: map[string]any{
+			"type":       "object",
+			"properties": map[string]any{"path": map[string]any{"type": "string"}},
+		},
+	}}
+
+	// Turn 1: model emits prose + split <sagittarius_tool_call>.
+	ch1, err := gen.GenerateContentStream(context.Background(), &GenerateRequest{
+		SystemInstruction: "Be concise.",
+		Tools:             tools,
+		Messages:          []Message{{Role: RoleUser, Parts: []Part{{Text: "inspect main.go"}}}},
+	})
+	if err != nil {
+		t.Fatalf("Turn 1 GenerateContentStream: %v", err)
+	}
+
+	var prose1 strings.Builder
+	var calls1 []ToolCall
+	for sr := range ch1 {
+		if sr.Error != nil {
+			t.Fatalf("Turn 1 stream error: %v", sr.Error)
+		}
+		if strings.Contains(sr.TextDelta, "<sagittarius_tool_call") || strings.Contains(sr.TextDelta, "</sagittarius_tool_call>") {
+			t.Fatalf("raw tool XML leaked into TextDelta: %q", sr.TextDelta)
+		}
+		prose1.WriteString(sr.TextDelta)
+		calls1 = append(calls1, sr.ToolCalls...)
+	}
+
+	validToolIDRE := regexp.MustCompile(`^[a-zA-Z0-9_-]{1,64}$`)
+	readFileIDRE := regexp.MustCompile(`^call_read_file_[0-9a-f]{8}_[0-9]+$`)
+
+	if prose1.String() != "Checking a < b in main.go.\n" {
+		t.Fatalf("Turn 1 prose = %q", prose1.String())
+	}
+	if len(calls1) != 1 || !validToolIDRE.MatchString(calls1[0].ID) || !readFileIDRE.MatchString(calls1[0].ID) ||
+		calls1[0].Name != "read_file" || calls1[0].Args["path"] != "main.go" {
+		t.Fatalf("Turn 1 ToolCalls = %+v", calls1)
+	}
+	if !strings.Contains(requests[0].Query.Text, "<sagittarius_tools>") {
+		t.Fatalf("Turn 1 missing <sagittarius_tools> declaration block: %s", requests[0].Query.Text)
+	}
+
+	// Round 2: FunctionResponse sent back over chained session; model emits a second
+	// read_file call whose string argument contains literal "</sagittarius_tool_call>".
+	ch2, err := gen.GenerateContentStream(context.Background(), &GenerateRequest{
+		SystemInstruction: "Be concise.",
+		Tools:             tools,
+		Messages: []Message{
+			{Role: RoleUser, Parts: []Part{{Text: "inspect main.go"}}},
+			{
+				Role:     RoleModel,
+				Provider: string(config.BuiltInGeminiEnterprise),
+				Parts:    []Part{{Text: prose1.String()}, {FunctionCall: &calls1[0]}},
+			},
+			{
+				Role: RoleUser,
+				Parts: []Part{{
+					FunctionResponse: &FunctionResponse{
+						Name:     "read_file",
+						CallID:   calls1[0].ID,
+						Response: map[string]any{"content": "package main\n"},
+					},
+				}},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("Round 2 GenerateContentStream: %v", err)
+	}
+
+	var prose2 strings.Builder
+	var calls2 []ToolCall
+	for sr := range ch2 {
+		if sr.Error != nil {
+			t.Fatalf("Round 2 stream error: %v", sr.Error)
+		}
+		if sr.TextDelta != "" {
+			t.Fatalf("Round 2 leaked fragment into TextDelta: %q", sr.TextDelta)
+		}
+		prose2.WriteString(sr.TextDelta)
+		calls2 = append(calls2, sr.ToolCalls...)
+	}
+	if len(calls2) != 1 || !validToolIDRE.MatchString(calls2[0].ID) || !readFileIDRE.MatchString(calls2[0].ID) {
+		t.Fatalf("Round 2 ToolCalls = %+v", calls2)
+	}
+	if calls2[0].ID == calls1[0].ID {
+		t.Fatalf("Round 1 and Round 2 tool call IDs collided: %q", calls1[0].ID)
+	}
+	if wantNote := `literal "</sagittarius_tool_call>" inside string`; calls2[0].Args["note"] != wantNote {
+		t.Fatalf("Round 2 note arg = %q, want %q", calls2[0].Args["note"], wantNote)
+	}
+	if requests[1].Session != "sess-tools-1" {
+		t.Fatalf("Round 2 session = %q, want sess-tools-1", requests[1].Session)
+	}
+	wantResult := fmt.Sprintf(`<sagittarius_tool_result id=%q name="read_file">{"content":"package main\n"}</sagittarius_tool_result>`, calls1[0].ID)
+	if requests[1].Query.Text != wantResult {
+		t.Fatalf("Round 2 query.text = %q, want %q", requests[1].Query.Text, wantResult)
+	}
+
+	// Round 3: final assistant text after second tool response.
+	ch3, err := gen.GenerateContentStream(context.Background(), &GenerateRequest{
+		SystemInstruction: "Be concise.",
+		Tools:             tools,
+		Messages: []Message{
+			{Role: RoleUser, Parts: []Part{{Text: "inspect main.go"}}},
+			{
+				Role:     RoleModel,
+				Provider: string(config.BuiltInGeminiEnterprise),
+				Parts:    []Part{{Text: prose1.String()}, {FunctionCall: &calls1[0]}},
+			},
+			{
+				Role: RoleUser,
+				Parts: []Part{{
+					FunctionResponse: &FunctionResponse{
+						Name:     "read_file",
+						CallID:   calls1[0].ID,
+						Response: map[string]any{"content": "package main\n"},
+					},
+				}},
+			},
+			{
+				Role:     RoleModel,
+				Provider: string(config.BuiltInGeminiEnterprise),
+				Parts:    []Part{{FunctionCall: &calls2[0]}},
+			},
+			{
+				Role: RoleUser,
+				Parts: []Part{{
+					FunctionResponse: &FunctionResponse{
+						Name:     "read_file",
+						CallID:   calls2[0].ID,
+						Response: map[string]any{"content": "package sub\n"},
+					},
+				}},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("Round 3 GenerateContentStream: %v", err)
+	}
+	var prose3 strings.Builder
+	for sr := range ch3 {
+		if sr.Error != nil {
+			t.Fatalf("Round 3 stream error: %v", sr.Error)
+		}
+		prose3.WriteString(sr.TextDelta)
+	}
+	if prose3.String() != "main.go looks clean." {
+		t.Fatalf("Round 3 prose = %q", prose3.String())
+	}
+
+	// Sanitization of MCP/punctuation/overlong tool names stays Anthropic-safe.
+	for _, rawName := range []string{
+		"mcp.server/search:files_with_a_very_long_identifier_exceeding_limit",
+		"...",
+	} {
+		id := mintEnterpriseToolCallID(rawName)
+		if !validToolIDRE.MatchString(id) {
+			t.Fatalf("mintEnterpriseToolCallID(%q) = %q, invalid pattern", rawName, id)
+		}
+	}
+}
+
+func TestGeminiEnterpriseFailedTurnClearsChainAndHTML200Rejected(t *testing.T) {
+	t.Parallel()
+
+	t.Run("failed main turn clears stale session while failed OneShot preserves chain", func(t *testing.T) {
+		t.Parallel()
+
+		var mu sync.Mutex
+		var captured []streamAssistRequest
+		mode := "ok"
+		sessSeq := 0
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var req streamAssistRequest
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			mu.Lock()
+			captured = append(captured, req)
+			curMode := mode
+			sess := req.Session
+			if sess == "" && curMode == "ok" {
+				sessSeq++
+				sess = fmt.Sprintf("sess-%d", sessSeq)
+			}
+			mu.Unlock()
+
+			switch curMode {
+			case "404":
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusNotFound)
+				_, _ = w.Write([]byte(`{"error":{"code":404,"message":"Session sess-1 expired.","status":"NOT_FOUND"}}`))
+			case "html200":
+				w.Header().Set("Content-Type", "text/html; charset=utf-8")
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte("<html>Sign in</html>"))
+			default:
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = fmt.Fprintf(w, `[{"answer":{"state":"SUCCEEDED","replies":[{"groundedContent":{"content":{"text":"ok"}}}]},"sessionInfo":{"session":%q}}]`, sess)
+			}
+		}))
+		t.Cleanup(srv.Close)
+
+		gen, err := NewGeminiEnterpriseGenerator(context.Background(), GeminiEnterpriseConfig{
+			Connection: GeminiEnterpriseConnection{
+				Project:    "p",
+				Location:   "global",
+				Collection: "default_collection",
+				Engine:     "e",
+				Assistant:  "default_assistant",
+				BaseURL:    srv.URL,
+			},
+			HTTPClient: srv.Client(),
+		})
+		if err != nil {
+			t.Fatalf("NewGeminiEnterpriseGenerator: %v", err)
+		}
+
+		runStream := func(req *GenerateRequest) error {
+			ch, sErr := gen.GenerateContentStream(context.Background(), req)
+			if sErr != nil {
+				return sErr
+			}
+			var streamErr error
+			for sr := range ch {
+				if sr.Error != nil {
+					streamErr = sr.Error
+				}
+			}
+			return streamErr
+		}
+
+		m0 := Message{Role: RoleUser, Parts: []Part{{Text: "turn 1"}}}
+		m1 := Message{Role: RoleModel, Provider: string(config.BuiltInGeminiEnterprise), Parts: []Part{{Text: "ok"}}}
+		m2 := Message{Role: RoleUser, Parts: []Part{{Text: "turn 2"}}}
+		m3 := Message{Role: RoleUser, Parts: []Part{{Text: "turn 3 retry"}}}
+
+		// Turn 1 succeeds and establishes sess-1.
+		if err := runStream(&GenerateRequest{SystemInstruction: "sys", Messages: []Message{m0}}); err != nil {
+			t.Fatalf("Turn 1 error: %v", err)
+		}
+		if state, _ := gen.snapshotChain(); state.sessionName != "sess-1" {
+			t.Fatalf("Turn 1 session = %q, want sess-1", state.sessionName)
+		}
+
+		// Failed OneShot (HTTP 200 HTML SSO page) surfaces error and preserves sess-1!
+		mu.Lock()
+		mode = "html200"
+		mu.Unlock()
+		oneShotErr := runStream(&GenerateRequest{
+			Messages: []Message{{Role: RoleUser, Parts: []Part{{Text: "autotitle"}}}},
+			OneShot:  true,
+		})
+		if oneShotErr == nil || !strings.Contains(oneShotErr.Error(), "<html>Sign in</html>") {
+			t.Fatalf("OneShot HTML 200 error = %v, want preview containing <html>Sign in</html>", oneShotErr)
+		}
+		if state, _ := gen.snapshotChain(); state.sessionName != "sess-1" {
+			t.Fatalf("failed OneShot clobbered main chain: %+v", state)
+		}
+
+		// Turn 2 main turn receives HTTP 200 <html>Sign in</html>: surfaces error and does NOT advance chain (clears stale chain).
+		htmlTurnErr := runStream(&GenerateRequest{
+			SystemInstruction: "sys",
+			Messages:          []Message{m0, m1, m2},
+		})
+		if htmlTurnErr == nil || !strings.Contains(htmlTurnErr.Error(), "<html>Sign in</html>") {
+			t.Fatalf("Turn 2 HTML 200 error = %v, want preview containing <html>Sign in</html>", htmlTurnErr)
+		}
+		if state, _ := gen.snapshotChain(); state.sessionName != "" || state.syncedCount != 0 {
+			t.Fatalf("Turn 2 HTML 200 left non-empty chain state: %+v", state)
+		}
+
+		// Re-establish sess-2, then fail next main turn with HTTP 404 expired session,
+		// and assert Turn 3 bootstraps cleanly with session == "".
+		mu.Lock()
+		mode = "ok"
+		mu.Unlock()
+		if err := runStream(&GenerateRequest{SystemInstruction: "sys", Messages: []Message{m0}}); err != nil {
+			t.Fatalf("re-bootstrap error: %v", err)
+		}
+		if state, _ := gen.snapshotChain(); state.sessionName != "sess-2" {
+			t.Fatalf("re-bootstrap session = %q, want sess-2", state.sessionName)
+		}
+
+		mu.Lock()
+		mode = "404"
+		mu.Unlock()
+		if err := runStream(&GenerateRequest{SystemInstruction: "sys", Messages: []Message{m0, m1, m2}}); err == nil {
+			t.Fatal("expected HTTP 404 on Turn 2 to return error")
+		}
+		if state, _ := gen.snapshotChain(); state.sessionName != "" {
+			t.Fatalf("Turn 2 404 retained stale session %q", state.sessionName)
+		}
+
+		mu.Lock()
+		mode = "ok"
+		mu.Unlock()
+		if err := runStream(&GenerateRequest{SystemInstruction: "sys", Messages: []Message{m0, m1, m3}}); err != nil {
+			t.Fatalf("Turn 3 recovery error: %v", err)
+		}
+		lastReq := captured[len(captured)-1]
+		if lastReq.Session != "" || !strings.Contains(lastReq.Query.Text, "<conversation_history>") {
+			t.Fatalf("Turn 3 wire reused stale session instead of clean bootstrap: %+v", lastReq)
+		}
+	})
+}
+
+func TestGeminiEnterpriseEndpointSettingsDiscoveryAndGuides(t *testing.T) {
+	clearEnterpriseEnv(t)
+
+	s := &config.Settings{Providers: &config.ProvidersSettings{}}
+
+	// Unconfigured gemini-enterprise stays hidden in ActiveModelsFor.
+	if models := ActiveModelsFor(s, "enterprise"); len(models) != 0 {
+		t.Fatalf("unconfigured ActiveModelsFor(enterprise) = %v, want empty", models)
+	}
+
+	// Default ToolsEnabled for gemini-enterprise is false.
+	epDefault, err := ResolveEndpointForProvider(s, "enterprise")
+	if err != nil {
+		t.Fatalf("ResolveEndpointForProvider(enterprise): %v", err)
+	}
+	if epDefault.ToolsEnabled {
+		t.Fatal("gemini-enterprise ToolsEnabled defaulted to true, want false")
+	}
+
+	// ApplyProviderSetting + InstanceSettingValues + ClearProviderSetting.
+	for k, v := range map[string]string{
+		"project":     "123456789012",
+		"location":    "us",
+		"engine":      "corp-app-1",
+		"assistant":   "default_assistant",
+		"collection":  "default_collection",
+		"enableTools": "true",
+	} {
+		if err := ApplyProviderSetting(s, "agentspace", k, v); err != nil {
+			t.Fatalf("ApplyProviderSetting(%s=%s): %v", k, v, err)
+		}
+	}
+
+	vals := InstanceSettingValues(s, string(config.BuiltInGeminiEnterprise))
+	if vals["engine"] != "corp-app-1" || vals["assistant"] != "default_assistant" ||
+		vals["collection"] != "default_collection" || vals["enableTools"] != "true" {
+		t.Fatalf("InstanceSettingValues = %v", vals)
+	}
+
+	// Configured gemini-enterprise appears in ActiveModelsFor with "default".
+	if models := ActiveModelsFor(s, "enterprise"); len(models) != 1 || models[0] != "default" {
+		t.Fatalf("configured ActiveModelsFor(enterprise) = %v, want [default]", models)
+	}
+
+	epConfigured, err := ResolveEndpointForProvider(s, "enterprise")
+	if err != nil {
+		t.Fatalf("ResolveEndpointForProvider configured: %v", err)
+	}
+	if !epConfigured.ToolsEnabled || epConfigured.Enterprise == nil || epConfigured.Enterprise.Engine != "corp-app-1" {
+		t.Fatalf("epConfigured = %+v, enterprise = %+v", epConfigured, epConfigured.Enterprise)
+	}
+
+	// Invalid path traversal segment rejected by ApplyProviderSetting.
+	if err := ApplyProviderSetting(s, "enterprise", "engine", "../bad"); err == nil {
+		t.Fatal("expected path traversal in engine setting to fail")
+	}
+
+	if err := ClearProviderSetting(s, "enterprise", "assistant"); err != nil {
+		t.Fatalf("ClearProviderSetting(assistant): %v", err)
+	}
+	if got := InstanceSettingValues(s, "enterprise")["assistant"]; got != "" {
+		t.Fatalf("assistant after clear = %q, want empty", got)
+	}
+
+	// DiscoverGeminiEnterpriseModels returns ["default", "gemini-2.5-pro", "gemini-2.5-flash"].
+	discovered, err := DiscoverGeminiEnterpriseModels(context.Background(), epConfigured.Enterprise)
+	if err != nil {
+		t.Fatalf("DiscoverGeminiEnterpriseModels: %v", err)
+	}
+	if len(discovered) != 3 || discovered[0].ID != "default" || discovered[1].ID != "gemini-2.5-pro" || discovered[2].ID != "gemini-2.5-flash" {
+		t.Fatalf("DiscoverGeminiEnterpriseModels = %+v", discovered)
+	}
+
+	// Cache identity changes when engine, CLOUDSDK_CONFIG, or default ADC file ModTime/Size changes.
+	id1 := enterpriseCacheIdentity(epConfigured.Enterprise)
+	id2 := enterpriseCacheIdentity(&GeminiEnterpriseEndpoint{Project: "123456789012", Location: "us", Engine: "other-app"})
+	if id1 == id2 {
+		t.Fatalf("enterpriseCacheIdentity did not change across engines: %q", id1)
+	}
+	cfgDirA := t.TempDir()
+	cfgDirB := t.TempDir()
+	t.Setenv(envCloudSDKConfig, cfgDirA)
+	idCfgA := enterpriseCacheIdentity(epConfigured.Enterprise)
+	t.Setenv(envCloudSDKConfig, cfgDirB)
+	idCfgB := enterpriseCacheIdentity(epConfigured.Enterprise)
+	if idCfgA == idCfgB {
+		t.Fatalf("enterpriseCacheIdentity did not change across CLOUDSDK_CONFIG: %q", idCfgA)
+	}
+	adcPathB := filepath.Join(cfgDirB, gcloudADCFileName)
+	if err := os.WriteFile(adcPathB, []byte(`{"type":"authorized_user","refresh_token":"v1"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	idWithADC1 := enterpriseCacheIdentity(epConfigured.Enterprise)
+	if idWithADC1 == idCfgB {
+		t.Fatalf("enterpriseCacheIdentity did not change after creating gcloud ADC file: %q", idWithADC1)
+	}
+	if err := os.WriteFile(adcPathB, []byte(`{"type":"authorized_user","refresh_token":"v1","quota_project_id":"new-qp"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	idWithADC2 := enterpriseCacheIdentity(epConfigured.Enterprise)
+	if idWithADC2 == idWithADC1 {
+		t.Fatalf("enterpriseCacheIdentity did not change after updating gcloud ADC quota_project_id: %q", idWithADC2)
+	}
+
+	// Setup guides clarify licensing distinction.
+	vGuide := VertexSetupGuide("proj-1")
+	if !strings.Contains(vGuide, "Gemini Enterprise (enterprise)") || !strings.Contains(vGuide, "aiplatform.googleapis.com") {
+		t.Fatalf("VertexSetupGuide missing enterprise redirect note:\n%s", vGuide)
+	}
+	eGuide := GeminiEnterpriseSetupGuide("proj-1", "eng-1")
+	for _, want := range []string{
+		"gcloud auth application-default login",
+		"gcloud auth application-default set-quota-project proj-1",
+		"roles/discoveryengine.agentspaceUser",
+		"roles/serviceusage.serviceUsageConsumer",
+		"discoveryengine.googleapis.com",
+		"eng-1",
+	} {
+		if !strings.Contains(eGuide, want) {
+			t.Fatalf("GeminiEnterpriseSetupGuide missing %q:\n%s", want, eGuide)
+		}
+	}
+}
+
+type captureConfigStreamer struct {
+	gotCfg *genai.GenerateContentConfig
+}
+
+func (c *captureConfigStreamer) GenerateContentStream(
+	_ context.Context,
+	_ string,
+	_ []*genai.Content,
+	cfg *genai.GenerateContentConfig,
+) iter.Seq2[*genai.GenerateContentResponse, error] {
+	c.gotCfg = cfg
+	return func(yield func(*genai.GenerateContentResponse, error) bool) {
+		yield(&genai.GenerateContentResponse{
+			Candidates: []*genai.Candidate{{
+				Content: &genai.Content{Parts: []*genai.Part{{Text: "ok"}}},
+			}},
+		}, nil)
+	}
+}
+
+func TestOpenAIChatAndGeminiToolsDisabled(t *testing.T) {
+	t.Parallel()
+
+	sampleTools := []ToolDeclaration{{
+		Name:        "read_file",
+		Description: "read file",
+		Parameters:  map[string]any{"type": "object"},
+	}}
+	sampleReq := &GenerateRequest{
+		Messages: []Message{{Role: RoleUser, Parts: []Part{{Text: "hi"}}}},
+		Tools:    sampleTools,
+	}
+
+	// OpenAIChatConfig{} zero-value keeps tools enabled; ToolsDisabled=true omits tools.
+	chatEnabled, err := NewOpenAIChatGenerator(OpenAIChatConfig{
+		BaseURL: "http://127.0.0.1:8000/v1",
+		Model:   "qwen",
+	})
+	if err != nil {
+		t.Fatalf("NewOpenAIChatGenerator enabled: %v", err)
+	}
+	rawEnabled, err := chatEnabled.DebugWireRequest(sampleReq)
+	if err != nil || !strings.Contains(string(rawEnabled), `"tools"`) {
+		t.Fatalf("default OpenAIChatGenerator omitted tools: %s, err=%v", rawEnabled, err)
+	}
+
+	chatDisabled, err := NewOpenAIChatGenerator(OpenAIChatConfig{
+		BaseURL:       "http://127.0.0.1:8000/v1",
+		Model:         "qwen",
+		ToolsDisabled: true,
+	})
+	if err != nil {
+		t.Fatalf("NewOpenAIChatGenerator disabled: %v", err)
+	}
+	rawDisabled, err := chatDisabled.DebugWireRequest(sampleReq)
+	if err != nil || strings.Contains(string(rawDisabled), `"tools"`) {
+		t.Fatalf("ToolsDisabled OpenAIChatGenerator still sent tools: %s, err=%v", rawDisabled, err)
+	}
+	if len(sampleReq.Tools) != 1 {
+		t.Fatal("OpenAIChatGenerator mutated caller GenerateRequest.Tools")
+	}
+
+	// GeminiGenerator with ToolsDisabled=true omits Tools from GenerateContentConfig.
+	capEnabled := &captureConfigStreamer{}
+	gemEnabled, err := NewGeminiGenerator(context.Background(), GeminiConfig{
+		Model:    "gemini-2.5-flash",
+		Streamer: capEnabled,
+	})
+	if err != nil {
+		t.Fatalf("NewGeminiGenerator enabled: %v", err)
+	}
+	chE, err := gemEnabled.GenerateContentStream(context.Background(), sampleReq)
+	if err != nil {
+		t.Fatalf("gemEnabled stream: %v", err)
+	}
+	for range chE {
+	}
+	if capEnabled.gotCfg == nil || len(capEnabled.gotCfg.Tools) == 0 {
+		t.Fatal("default GeminiGenerator omitted Tools")
+	}
+
+	capDisabled := &captureConfigStreamer{}
+	gemDisabled, err := NewGeminiGenerator(context.Background(), GeminiConfig{
+		Model:         "gemini-2.5-flash",
+		Streamer:      capDisabled,
+		ToolsDisabled: true,
+	})
+	if err != nil {
+		t.Fatalf("NewGeminiGenerator disabled: %v", err)
+	}
+	chD, err := gemDisabled.GenerateContentStream(context.Background(), sampleReq)
+	if err != nil {
+		t.Fatalf("gemDisabled stream: %v", err)
+	}
+	for range chD {
+	}
+	if capDisabled.gotCfg == nil || len(capDisabled.gotCfg.Tools) != 0 {
+		t.Fatalf("ToolsDisabled GeminiGenerator sent Tools: %+v", capDisabled.gotCfg.Tools)
+	}
+}

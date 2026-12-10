@@ -1,0 +1,1856 @@
+package provider
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"path/filepath"
+	"regexp"
+	"runtime"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+	"unicode/utf8"
+
+	"cloud.google.com/go/auth"
+	"cloud.google.com/go/auth/credentials"
+	"cloud.google.com/go/auth/httptransport"
+
+	"github.com/undeadindustries/sagittarius/internal/config"
+	creds "github.com/undeadindustries/sagittarius/internal/credentials"
+)
+
+const (
+	enterpriseScope      = "https://www.googleapis.com/auth/cloud-platform"
+	enterpriseAPIService = "discoveryengine.googleapis.com"
+
+	// EnterpriseRequiredRole is the IAM role granting Discovery Engine
+	// streamAssist access to a licensed Gemini Enterprise / Agentspace user.
+	EnterpriseRequiredRole = "roles/discoveryengine.agentspaceUser"
+	// EnterpriseQuotaRole is the IAM role allowing human ADC requests to bill
+	// quota checks against X-Goog-User-Project.
+	EnterpriseQuotaRole = "roles/serviceusage.serviceUsageConsumer"
+
+	envGeminiEnterpriseProject    = "SAGITTARIUS_GEMINI_ENTERPRISE_PROJECT"
+	envCloudSDKCoreProject        = "CLOUDSDK_CORE_PROJECT"
+	envCloudSDKConfig             = "CLOUDSDK_CONFIG"
+	envGoogleAppCredentials       = "GOOGLE_APPLICATION_CREDENTIALS"
+	envGoogleCloudQuotaProject    = "GOOGLE_CLOUD_QUOTA_PROJECT"
+	envGeminiEnterpriseLocation   = "SAGITTARIUS_GEMINI_ENTERPRISE_LOCATION"
+	envGeminiEnterpriseEngine     = "SAGITTARIUS_GEMINI_ENTERPRISE_ENGINE"
+	envGeminiEnterpriseAppID      = "SAGITTARIUS_GEMINI_ENTERPRISE_APP_ID"
+	envGeminiEnterpriseAssistant  = "SAGITTARIUS_GEMINI_ENTERPRISE_ASSISTANT"
+	envGeminiEnterpriseCollection = "SAGITTARIUS_GEMINI_ENTERPRISE_COLLECTION"
+
+	gcloudADCFileName = "application_default_credentials.json"
+
+	// Enterprise credential sources reported in connection summaries.
+	EnterpriseSourceFile = "user credentials file"
+	EnterpriseSourceADC  = "Application Default Credentials"
+
+	errEnterpriseServiceAccountRejected = "gemini Enterprise requires human user OAuth/ADC credentials (service accounts cannot consume a per-user Gemini Enterprise license); run 'gcloud auth application-default login'"
+	errEnterpriseInlineImageUnsupported = "gemini Enterprise streamAssist adapter does not support inline image attachments; use @file paths for text files"
+
+	maxEnterpriseErrorBodyBytes         = 64 * 1024
+	maxEnterpriseSSEScannerBytes        = 2 * 1024 * 1024
+	maxEnterpriseUnexpectedPreviewBytes = 256
+	maxSanitizedToolNameLen             = 32
+	fallbackSanitizedToolName           = "tool"
+	enterpriseConnectionTestTimeout     = 20 * time.Second
+	enterpriseDefaultContextWindow      = 1_048_576
+
+	openSagittariusToolCallTag  = "<sagittarius_tool_call>"
+	closeSagittariusToolCallTag = "</sagittarius_tool_call>"
+)
+
+var (
+	enterpriseSegmentRE  = regexp.MustCompile(`^[A-Za-z0-9._-]+$`)
+	enterpriseLocationRE = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]*[a-z0-9])?$`)
+
+	// Test seams for offline unit testing without probing GCE metadata or
+	// hitting oauth2.googleapis.com over the network.
+	detectEnterpriseCredentials = detectLocalEnterpriseADC
+	enterpriseTokenURL          string
+	enterpriseTokenHTTPClient   *http.Client
+
+	enterpriseToolCallSeq atomic.Uint64
+)
+
+// ValidateEnterpriseSegment validates a Discovery Engine resource path segment
+// (project, location, collection, engine, or assistant) against empty values,
+// dot segments, path separators, query/fragment injection, and percent-encoding.
+func ValidateEnterpriseSegment(field, value string) error {
+	v := strings.TrimSpace(value)
+	if v == "" {
+		return fmt.Errorf("gemini enterprise %s is required", field)
+	}
+	if v == "." || v == ".." || strings.Contains(v, "..") || !enterpriseSegmentRE.MatchString(v) {
+		return fmt.Errorf("gemini enterprise %s %q contains invalid characters (expected letters, digits, '.', '_', or '-')", field, value)
+	}
+	return nil
+}
+
+// ValidateEnterpriseLocation validates an optional Discovery Engine location
+// ("global", "us", "eu", or a lowercase region such as "us-central1"). An empty
+// value is valid in settings (falling back to "global" at resolution time).
+func ValidateEnterpriseLocation(location string) error {
+	loc := strings.TrimSpace(location)
+	if loc == "" {
+		return nil
+	}
+	if strings.Contains(loc, "..") || !enterpriseLocationRE.MatchString(loc) {
+		return fmt.Errorf("location %q is not a valid Gemini Enterprise location (expected global, us, eu, or a lowercase region)", location)
+	}
+	return nil
+}
+
+// StreamAssistURL constructs the Discovery Engine v1 :streamAssist endpoint URL
+// after validating every resource path segment. When baseURL is non-empty (for
+// local test servers or private gateways), it replaces the default Google host.
+func StreamAssistURL(baseURL, project, location, collection, engine, assistant string) (string, error) {
+	for _, seg := range []struct {
+		field string
+		val   string
+	}{
+		{"project", project},
+		{"location", location},
+		{"collection", collection},
+		{"engine", engine},
+		{"assistant", assistant},
+	} {
+		if err := ValidateEnterpriseSegment(seg.field, seg.val); err != nil {
+			return "", err
+		}
+	}
+	if err := ValidateEnterpriseLocation(location); err != nil {
+		return "", err
+	}
+
+	assistantResource := fmt.Sprintf(
+		"projects/%s/locations/%s/collections/%s/engines/%s/assistants/%s",
+		strings.TrimSpace(project),
+		strings.TrimSpace(location),
+		strings.TrimSpace(collection),
+		strings.TrimSpace(engine),
+		strings.TrimSpace(assistant),
+	)
+
+	if trimmedBase := strings.TrimRight(strings.TrimSpace(baseURL), "/"); trimmedBase != "" {
+		if err := ValidateCustomProviderBaseURL(trimmedBase); err != nil {
+			return "", fmt.Errorf("gemini enterprise baseUrl: %w", err)
+		}
+		return trimmedBase + "/v1/" + assistantResource + ":streamAssist", nil
+	}
+
+	loc := strings.TrimSpace(location)
+	host := "https://discoveryengine.googleapis.com"
+	if loc != "global" {
+		host = fmt.Sprintf("https://%s-discoveryengine.googleapis.com", loc)
+	}
+	return host + "/v1/" + assistantResource + ":streamAssist", nil
+}
+
+// GeminiEnterpriseConnection is a resolved Gemini Enterprise Discovery Engine
+// connection backed by human user OAuth 2.0 / Workforce Identity credentials.
+type GeminiEnterpriseConnection struct {
+	Project      string
+	Location     string
+	Collection   string
+	Engine       string
+	Assistant    string
+	QuotaProject string
+	BaseURL      string
+	Source       string
+
+	credentials *auth.Credentials
+	transport   http.RoundTripper
+}
+
+// StreamAssistURL returns the validated v1 :streamAssist endpoint URL for conn.
+func (conn GeminiEnterpriseConnection) StreamAssistURL() (string, error) {
+	return StreamAssistURL(conn.BaseURL, conn.Project, conn.Location, conn.Collection, conn.Engine, conn.Assistant)
+}
+
+// ResolveGeminiEnterpriseConnection resolves environment fallbacks, validates
+// Discovery Engine resource segments, enforces human OAuth/ADC credentials
+// (rejecting service accounts), and determines the X-Goog-User-Project header.
+func ResolveGeminiEnterpriseConnection(ctx context.Context, ep *GeminiEnterpriseEndpoint) (GeminiEnterpriseConnection, error) {
+	if ep == nil {
+		ep = &GeminiEnterpriseEndpoint{}
+	}
+
+	project := strings.TrimSpace(firstNonEmpty(
+		ep.Project,
+		os.Getenv(envGeminiEnterpriseProject),
+		os.Getenv(envGoogleCloudProject),
+		os.Getenv(envCloudSDKCoreProject),
+	))
+	location := strings.TrimSpace(firstNonEmpty(
+		ep.Location,
+		os.Getenv(envGeminiEnterpriseLocation),
+		config.EnterpriseDefaultLocation,
+	))
+	collection := strings.TrimSpace(firstNonEmpty(
+		ep.Collection,
+		os.Getenv(envGeminiEnterpriseCollection),
+		config.EnterpriseDefaultCollection,
+	))
+	engine := strings.TrimSpace(firstNonEmpty(
+		ep.Engine,
+		os.Getenv(envGeminiEnterpriseEngine),
+		os.Getenv(envGeminiEnterpriseAppID),
+	))
+	assistant := strings.TrimSpace(firstNonEmpty(
+		ep.Assistant,
+		os.Getenv(envGeminiEnterpriseAssistant),
+		config.EnterpriseDefaultAssistant,
+	))
+	baseURL := strings.TrimSpace(ep.BaseURL)
+
+	// Validate any explicitly supplied segments before touching credentials or
+	// probing ADC so malformed path segments fail deterministically.
+	if project != "" {
+		if err := ValidateEnterpriseSegment("project", project); err != nil {
+			return GeminiEnterpriseConnection{}, err
+		}
+	}
+	if err := ValidateEnterpriseSegment("location", location); err != nil {
+		return GeminiEnterpriseConnection{}, err
+	}
+	if err := ValidateEnterpriseLocation(location); err != nil {
+		return GeminiEnterpriseConnection{}, err
+	}
+	if err := ValidateEnterpriseSegment("collection", collection); err != nil {
+		return GeminiEnterpriseConnection{}, err
+	}
+	if engine != "" {
+		if err := ValidateEnterpriseSegment("engine", engine); err != nil {
+			return GeminiEnterpriseConnection{}, err
+		}
+	}
+	if err := ValidateEnterpriseSegment("assistant", assistant); err != nil {
+		return GeminiEnterpriseConnection{}, err
+	}
+	if baseURL != "" {
+		if err := ValidateCustomProviderBaseURL(baseURL); err != nil {
+			return GeminiEnterpriseConnection{}, fmt.Errorf("gemini enterprise baseUrl: %w", err)
+		}
+	}
+
+	opts := &credentials.DetectOptions{
+		Scopes:   []string{enterpriseScope},
+		TokenURL: enterpriseTokenURL,
+		Client:   enterpriseTokenHTTPClient,
+	}
+
+	var resolvedCreds *auth.Credentials
+	var source string
+	if strings.TrimSpace(ep.CredentialsFile) != "" {
+		c, err := loadEnterpriseCredentialsFile(ep.CredentialsFile, opts)
+		if err != nil {
+			return GeminiEnterpriseConnection{}, err
+		}
+		resolvedCreds = c
+		source = EnterpriseSourceFile
+	}
+
+	if project == "" {
+		return GeminiEnterpriseConnection{}, errors.New(
+			"gemini enterprise needs a Google Cloud project: set project in /providers (Gemini Enterprise), " +
+				"SAGITTARIUS_GEMINI_ENTERPRISE_PROJECT, or GOOGLE_CLOUD_PROJECT",
+		)
+	}
+	if engine == "" {
+		return GeminiEnterpriseConnection{}, errors.New(
+			"gemini enterprise needs an Engine / App ID: set engine in /providers (Gemini Enterprise) " +
+				"or SAGITTARIUS_GEMINI_ENTERPRISE_ENGINE",
+		)
+	}
+
+	if resolvedCreds == nil {
+		adc, err := detectEnterpriseCredentials(opts)
+		if err != nil {
+			return GeminiEnterpriseConnection{}, err
+		}
+		if raw := adc.JSON(); len(raw) > 0 {
+			if err := rejectServiceAccountCredentialsJSON(raw); err != nil {
+				return GeminiEnterpriseConnection{}, err
+			}
+		}
+		resolvedCreds = adc
+		source = EnterpriseSourceADC
+	}
+
+	quotaProject := project
+	if resolvedCreds != nil {
+		qp, err := resolvedCreds.QuotaProjectID(ctx)
+		if err != nil {
+			return GeminiEnterpriseConnection{}, fmt.Errorf("resolve Gemini Enterprise quota project: %w", err)
+		}
+		if strings.TrimSpace(qp) != "" {
+			quotaProject = strings.TrimSpace(qp)
+		}
+	}
+
+	return GeminiEnterpriseConnection{
+		Project:      project,
+		Location:     location,
+		Collection:   collection,
+		Engine:       engine,
+		Assistant:    assistant,
+		QuotaProject: quotaProject,
+		BaseURL:      baseURL,
+		Source:       source,
+		credentials:  resolvedCreds,
+	}, nil
+}
+
+type credentialTypeProbe struct {
+	Type                           string `json:"type"`
+	ServiceAccountImpersonationURL string `json:"service_account_impersonation_url"`
+}
+
+// WellKnownGcloudADCPath returns the local gcloud Application Default
+// Credentials file path ($CLOUDSDK_CONFIG/application_default_credentials.json,
+// %APPDATA%\gcloud\application_default_credentials.json on Windows, or
+// ~/.config/gcloud/application_default_credentials.json on POSIX) without
+// probing GCE metadata servers.
+func WellKnownGcloudADCPath() string {
+	if cfgDir := strings.TrimSpace(os.Getenv(envCloudSDKConfig)); cfgDir != "" {
+		return filepath.Join(cfgDir, gcloudADCFileName)
+	}
+	if runtime.GOOS == "windows" {
+		appData := strings.TrimSpace(os.Getenv("APPDATA"))
+		if appData == "" {
+			return ""
+		}
+		return filepath.Join(appData, "gcloud", gcloudADCFileName)
+	}
+	home := strings.TrimSpace(os.Getenv("HOME"))
+	if home == "" {
+		h, err := os.UserHomeDir()
+		if err != nil {
+			return ""
+		}
+		home = h
+	}
+	return filepath.Join(home, ".config", "gcloud", gcloudADCFileName)
+}
+
+// IsHumanEnterpriseCredentialJSON reports whether raw is a valid Google user
+// credential JSON payload (authorized_user, external_account, or
+// external_account_authorized_user) that does not impersonate a service account.
+func IsHumanEnterpriseCredentialJSON(raw []byte) bool {
+	_, err := parseHumanEnterpriseCredentialType("credentials", raw)
+	return err == nil
+}
+
+func rejectServiceAccountCredentialsJSON(raw []byte) error {
+	var probe credentialTypeProbe
+	if err := json.Unmarshal(raw, &probe); err != nil {
+		return nil
+	}
+	if strings.TrimSpace(probe.ServiceAccountImpersonationURL) != "" {
+		return errors.New(errEnterpriseServiceAccountRejected)
+	}
+	switch credentials.CredType(strings.TrimSpace(probe.Type)) {
+	case credentials.ServiceAccount, credentials.ImpersonatedServiceAccount, credentials.GDCHServiceAccount:
+		return errors.New(errEnterpriseServiceAccountRejected)
+	default:
+		return nil
+	}
+}
+
+func parseHumanEnterpriseCredentialType(sourceLabel string, raw []byte) (credentials.CredType, error) {
+	var probe credentialTypeProbe
+	if err := json.Unmarshal(raw, &probe); err != nil {
+		return "", fmt.Errorf("%s: invalid JSON: %w", sourceLabel, err)
+	}
+	if strings.TrimSpace(probe.ServiceAccountImpersonationURL) != "" {
+		return "", errors.New(errEnterpriseServiceAccountRejected)
+	}
+	credType := credentials.CredType(strings.TrimSpace(probe.Type))
+	switch credType {
+	case credentials.ServiceAccount, credentials.ImpersonatedServiceAccount, credentials.GDCHServiceAccount:
+		return "", errors.New(errEnterpriseServiceAccountRejected)
+	case credentials.AuthorizedUser, credentials.ExternalAccount, credentials.ExternalAccountAuthorizedUser:
+		return credType, nil
+	default:
+		return "", fmt.Errorf(
+			"%s has unsupported type %q (expected %q or %q; run 'gcloud auth application-default login')",
+			sourceLabel, probe.Type, credentials.AuthorizedUser, credentials.ExternalAccount,
+		)
+	}
+}
+
+func detectLocalEnterpriseADC(opts *credentials.DetectOptions) (*auth.Credentials, error) {
+	adcPath := strings.TrimSpace(os.Getenv(envGoogleAppCredentials))
+	var sourceLabel string
+	if adcPath != "" {
+		sourceLabel = envGoogleAppCredentials + " " + adcPath
+	} else {
+		adcPath = WellKnownGcloudADCPath()
+		if adcPath == "" {
+			return nil, fmt.Errorf(
+				"no Google user credentials for Gemini Enterprise: run `gcloud auth application-default login`: %w",
+				creds.ErrAPIKeyMissing,
+			)
+		}
+		sourceLabel = "gcloud ADC file " + adcPath
+	}
+	raw, err := os.ReadFile(adcPath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, fmt.Errorf(
+				"no Google user credentials for Gemini Enterprise: run `gcloud auth application-default login`: %w: %w",
+				creds.ErrAPIKeyMissing, err,
+			)
+		}
+		return nil, fmt.Errorf("read %s: %w", sourceLabel, err)
+	}
+	if err := rejectServiceAccountCredentialsJSON(raw); err != nil {
+		return nil, err
+	}
+	credType, err := parseHumanEnterpriseCredentialType(sourceLabel, raw)
+	if err != nil {
+		return nil, err
+	}
+	c, err := credentials.NewCredentialsFromJSON(credType, raw, opts)
+	if err != nil {
+		return nil, fmt.Errorf("load %s: %w", sourceLabel, err)
+	}
+	return c, nil
+}
+
+func loadEnterpriseCredentialsFile(rawPath string, opts *credentials.DetectOptions) (*auth.Credentials, error) {
+	path, err := ExpandCredentialsPath(rawPath)
+	if err != nil {
+		return nil, err
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, fmt.Errorf("read Gemini Enterprise credentials file: %w: %w", creds.ErrAPIKeyMissing, err)
+		}
+		return nil, fmt.Errorf("read Gemini Enterprise credentials file: %w", err)
+	}
+	if err := rejectServiceAccountCredentialsJSON(raw); err != nil {
+		return nil, err
+	}
+	credType, err := parseHumanEnterpriseCredentialType("credentials file "+path, raw)
+	if err != nil {
+		return nil, err
+	}
+	c, err := credentials.NewCredentialsFromJSON(credType, raw, opts)
+	if err != nil {
+		return nil, fmt.Errorf("load Gemini Enterprise credentials file %s: %w", path, err)
+	}
+	return c, nil
+}
+
+// NewHTTPClient builds an *http.Client using httptransport.NewClient with
+// newProviderTransport() and X-Goog-User-Project set to QuotaProject (falling
+// back to Project).
+func (conn GeminiEnterpriseConnection) NewHTTPClient(ctx context.Context) (*http.Client, error) {
+	baseRT := conn.transport
+	if baseRT == nil {
+		baseRT = newProviderTransport()
+	}
+	if conn.credentials == nil {
+		if conn.transport != nil {
+			return &http.Client{Transport: conn.transport}, nil
+		}
+		return nil, fmt.Errorf(
+			"no Google user credentials for Gemini Enterprise: run `gcloud auth application-default login`: %w",
+			creds.ErrAPIKeyMissing,
+		)
+	}
+	quotaProject := strings.TrimSpace(conn.QuotaProject)
+	if qp, err := conn.credentials.QuotaProjectID(ctx); err == nil && strings.TrimSpace(qp) != "" {
+		quotaProject = strings.TrimSpace(qp)
+	}
+	if quotaProject == "" {
+		quotaProject = strings.TrimSpace(conn.Project)
+	}
+
+	hdr := make(http.Header, 1)
+	if quotaProject != "" {
+		hdr.Set("X-Goog-User-Project", quotaProject)
+	}
+	hc, err := httptransport.NewClient(&httptransport.Options{
+		Credentials:      conn.credentials,
+		BaseRoundTripper: baseRT,
+		Headers:          hdr,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("create Gemini Enterprise HTTP client: %w", err)
+	}
+	return hc, nil
+}
+
+// enterpriseCacheIdentity hashes all material Gemini Enterprise configuration
+// and environment inputs for GeneratorCache without performing network or GCE
+// metadata-server probes.
+func enterpriseCacheIdentity(ep *GeminiEnterpriseEndpoint) string {
+	if ep == nil {
+		ep = &GeminiEnterpriseEndpoint{}
+	}
+	h := sha256.New()
+	for _, part := range []string{
+		ep.Project, ep.Location, ep.Engine, ep.Assistant, ep.Collection, ep.CredentialsFile, ep.BaseURL,
+		os.Getenv(envGeminiEnterpriseProject), os.Getenv(envGoogleCloudProject), os.Getenv(envCloudSDKCoreProject),
+		os.Getenv(envGeminiEnterpriseLocation),
+		os.Getenv(envGeminiEnterpriseEngine), os.Getenv(envGeminiEnterpriseAppID),
+		os.Getenv(envGeminiEnterpriseAssistant), os.Getenv(envGeminiEnterpriseCollection),
+		os.Getenv(envGoogleAppCredentials), os.Getenv(envGoogleCloudQuotaProject),
+		os.Getenv(envCloudSDKConfig),
+	} {
+		h.Write([]byte{0})
+		h.Write([]byte(part))
+	}
+	if path := effectiveEnterpriseCredentialsPath(ep); path != "" {
+		if fi, statErr := os.Stat(path); statErr == nil {
+			h.Write([]byte{0})
+			h.Write([]byte(strconv.FormatInt(fi.ModTime().UnixNano(), 10)))
+			h.Write([]byte(":"))
+			h.Write([]byte(strconv.FormatInt(fi.Size(), 10)))
+		}
+	}
+	return "enterprise:" + hex.EncodeToString(h.Sum(nil)[:12])
+}
+
+func effectiveEnterpriseCredentialsPath(ep *GeminiEnterpriseEndpoint) string {
+	if ep != nil && strings.TrimSpace(ep.CredentialsFile) != "" {
+		if path, err := ExpandCredentialsPath(ep.CredentialsFile); err == nil {
+			return path
+		}
+		return strings.TrimSpace(ep.CredentialsFile)
+	}
+	if envPath := strings.TrimSpace(os.Getenv(envGoogleAppCredentials)); envPath != "" {
+		return envPath
+	}
+	return WellKnownGcloudADCPath()
+}
+
+func newGeminiEnterpriseGenerator(ctx context.Context, endpoint EndpointConfig) (ContentGenerator, error) {
+	conn, err := ResolveGeminiEnterpriseConnection(ctx, endpoint.Enterprise)
+	if err != nil {
+		return nil, err
+	}
+	gen, err := NewGeminiEnterpriseGenerator(ctx, GeminiEnterpriseConfig{
+		Connection:           conn,
+		Model:                endpoint.Model,
+		Timeout:              endpoint.Timeout,
+		SystemPromptOverride: endpoint.SystemPromptOverride,
+		ToolsEnabled:         endpoint.ToolsEnabled,
+		ProviderID:           endpoint.ProviderID,
+		FirstTokenTimeout:    endpoint.FirstTokenTimeout,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("create gemini enterprise generator: %w", err)
+	}
+	return gen, nil
+}
+
+// DiscoverGeminiEnterpriseModels returns the curated list of model IDs accepted
+// by Discovery Engine generationSpec.modelId ("default" omits modelId so the
+// enterprise app uses its configured default model).
+func DiscoverGeminiEnterpriseModels(ctx context.Context, _ *GeminiEnterpriseEndpoint) ([]ModelInfo, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return []ModelInfo{
+		{ID: "default", ContextLimit: enterpriseDefaultContextWindow},
+		{ID: "gemini-2.5-pro", ContextLimit: enterpriseDefaultContextWindow},
+		{ID: "gemini-2.5-flash", ContextLimit: enterpriseDefaultContextWindow},
+	}, nil
+}
+
+// GeminiEnterpriseTestResult describes a verified Gemini Enterprise connection.
+type GeminiEnterpriseTestResult struct {
+	Project      string
+	Location     string
+	Engine       string
+	Assistant    string
+	Collection   string
+	QuotaProject string
+	Model        string
+	Source       string
+}
+
+// Summary formats a concise one-line status message for /providers and GUI dialogs.
+func (r GeminiEnterpriseTestResult) Summary() string {
+	model := r.Model
+	if model == "" {
+		model = "default"
+	}
+	return fmt.Sprintf(
+		"Connected via %s to Gemini Enterprise engine %s in project %s (%s, model %s).",
+		r.Source, r.Engine, r.Project, r.Location, model,
+	)
+}
+
+// TestGeminiEnterpriseConnection resolves ep and executes a minimal one-shot
+// :streamAssist probe to verify user credentials, quota project, seat license /
+// IAM permissions, and Engine ID reachability.
+func TestGeminiEnterpriseConnection(
+	ctx context.Context,
+	ep *GeminiEnterpriseEndpoint,
+	model string,
+) (GeminiEnterpriseTestResult, error) {
+	conn, err := ResolveGeminiEnterpriseConnection(ctx, ep)
+	if err != nil {
+		return GeminiEnterpriseTestResult{}, err
+	}
+	return conn.Test(ctx, model)
+}
+
+// Test executes a minimal stateless :streamAssist request on conn.
+func (conn GeminiEnterpriseConnection) Test(ctx context.Context, model string) (GeminiEnterpriseTestResult, error) {
+	testCtx, cancel := context.WithTimeout(ctx, enterpriseConnectionTestTimeout)
+	defer cancel()
+
+	if strings.TrimSpace(model) == "" {
+		model = config.BuiltInProviders[config.BuiltInGeminiEnterprise].DefaultModel
+	}
+	gen, err := NewGeminiEnterpriseGenerator(testCtx, GeminiEnterpriseConfig{
+		Connection:   conn,
+		Model:        model,
+		ToolsEnabled: false,
+		ProviderID:   string(config.BuiltInGeminiEnterprise),
+	})
+	if err != nil {
+		return GeminiEnterpriseTestResult{}, err
+	}
+	ch, err := gen.GenerateContentStream(testCtx, &GenerateRequest{
+		Model:    model,
+		Messages: []Message{{Role: RoleUser, Parts: []Part{{Text: "Reply with OK."}}}},
+		OneShot:  true,
+	})
+	if err != nil {
+		return GeminiEnterpriseTestResult{}, err
+	}
+	for sr := range ch {
+		if sr.Error != nil {
+			return GeminiEnterpriseTestResult{}, sr.Error
+		}
+	}
+	return GeminiEnterpriseTestResult{
+		Project:      conn.Project,
+		Location:     conn.Location,
+		Engine:       conn.Engine,
+		Assistant:    conn.Assistant,
+		Collection:   conn.Collection,
+		QuotaProject: conn.QuotaProject,
+		Model:        model,
+		Source:       conn.Source,
+	}, nil
+}
+
+// assistChainState tracks cryptographic server-side session continuity for a
+// single logical conversation on GeminiEnterpriseGenerator.
+type assistChainState struct {
+	sessionName string
+	model       string
+	sysHash     string
+	prefixHash  string
+	syncedCount int
+}
+
+// GeminiEnterpriseConfig holds construction options for GeminiEnterpriseGenerator.
+type GeminiEnterpriseConfig struct {
+	Connection           GeminiEnterpriseConnection
+	HTTPClient           *http.Client
+	Model                string
+	Timeout              time.Duration
+	SystemPromptOverride string
+	ToolsEnabled         bool
+	ProviderID           string
+	FirstTokenTimeout    time.Duration
+}
+
+// GeminiEnterpriseGenerator streams answers from Discovery Engine :streamAssist.
+type GeminiEnterpriseGenerator struct {
+	conn                 GeminiEnterpriseConnection
+	client               *http.Client
+	url                  string
+	model                string
+	timeout              time.Duration
+	systemPromptOverride string
+	toolsEnabled         bool
+	providerID           string
+	firstTokenTimeout    time.Duration
+	retryBackoffs        []time.Duration
+
+	// chainMu guards chain and chainGen. It is NEVER held across network I/O.
+	chainMu  sync.Mutex
+	chain    assistChainState
+	chainGen uint64
+}
+
+// NewGeminiEnterpriseGenerator constructs a GeminiEnterpriseGenerator for a
+// validated Discovery Engine connection.
+func NewGeminiEnterpriseGenerator(ctx context.Context, cfg GeminiEnterpriseConfig) (*GeminiEnterpriseGenerator, error) {
+	targetURL, err := cfg.Connection.StreamAssistURL()
+	if err != nil {
+		return nil, err
+	}
+	hc := cfg.HTTPClient
+	if hc == nil {
+		hc, err = cfg.Connection.NewHTTPClient(ctx)
+		if err != nil {
+			return nil, err
+		}
+	}
+	model := strings.TrimSpace(cfg.Model)
+	if model == "" {
+		model = config.BuiltInProviders[config.BuiltInGeminiEnterprise].DefaultModel
+	}
+	providerID := strings.TrimSpace(cfg.ProviderID)
+	if providerID == "" {
+		providerID = string(config.BuiltInGeminiEnterprise)
+	}
+	return &GeminiEnterpriseGenerator{
+		conn:                 cfg.Connection,
+		client:               hc,
+		url:                  targetURL,
+		model:                model,
+		timeout:              cfg.Timeout,
+		systemPromptOverride: strings.TrimSpace(cfg.SystemPromptOverride),
+		toolsEnabled:         cfg.ToolsEnabled,
+		providerID:           providerID,
+		firstTokenTimeout:    cfg.FirstTokenTimeout,
+	}, nil
+}
+
+// ResetResponseChain clears the cached Discovery Engine session state so the
+// next turn bootstraps a fresh server-side session.
+func (g *GeminiEnterpriseGenerator) ResetResponseChain() {
+	g.chainMu.Lock()
+	g.chain = assistChainState{}
+	g.chainGen++
+	g.chainMu.Unlock()
+}
+
+func (g *GeminiEnterpriseGenerator) snapshotChain() (assistChainState, uint64) {
+	g.chainMu.Lock()
+	defer g.chainMu.Unlock()
+	return g.chain, g.chainGen
+}
+
+func (g *GeminiEnterpriseGenerator) commitChainIfCurrent(gen uint64, next assistChainState) {
+	g.chainMu.Lock()
+	defer g.chainMu.Unlock()
+	if g.chainGen == gen {
+		g.chain = next
+	}
+}
+
+type streamAssistRequest struct {
+	Session        string                      `json:"session,omitempty"`
+	Query          streamAssistQuery           `json:"query"`
+	GenerationSpec *streamAssistGenerationSpec `json:"generationSpec,omitempty"`
+}
+
+type streamAssistQuery struct {
+	Text string `json:"text"`
+}
+
+type streamAssistGenerationSpec struct {
+	ModelID string `json:"modelId,omitempty"`
+}
+
+type streamAssistResponse struct {
+	Answer      *streamAssistAnswer      `json:"answer,omitempty"`
+	SessionInfo *streamAssistSessionInfo `json:"sessionInfo,omitempty"`
+	Error       *googleJSONErrorBody     `json:"error,omitempty"`
+}
+
+type streamAssistAnswer struct {
+	Name                            string                    `json:"name,omitempty"`
+	State                           string                    `json:"state,omitempty"`
+	AssistSkippedReasons            []string                  `json:"assistSkippedReasons,omitempty"`
+	CustomerPolicyEnforcementResult *streamAssistPolicyResult `json:"customerPolicyEnforcementResult,omitempty"`
+	Replies                         []streamAssistReply       `json:"replies,omitempty"`
+}
+
+type streamAssistPolicyResult struct {
+	Verdict string `json:"verdict,omitempty"`
+}
+
+type streamAssistReply struct {
+	GroundedContent *streamAssistGroundedContent `json:"groundedContent,omitempty"`
+}
+
+type streamAssistGroundedContent struct {
+	Content *streamAssistContent `json:"content,omitempty"`
+}
+
+type streamAssistContent struct {
+	Text    string `json:"text,omitempty"`
+	Thought bool   `json:"thought,omitempty"`
+	Role    string `json:"role,omitempty"`
+}
+
+type streamAssistSessionInfo struct {
+	Session string `json:"session,omitempty"`
+}
+
+type enterprisePreparedRequest struct {
+	wire       streamAssistRequest
+	model      string
+	sysHash    string
+	prefixHash string
+	msgCount   int
+	shimActive bool
+	snapGen    uint64
+}
+
+// DebugWireRequest implements WireRequestDebugger without mutating chain state.
+func (g *GeminiEnterpriseGenerator) DebugWireRequest(req *GenerateRequest) ([]byte, error) {
+	if req == nil {
+		return nil, fmt.Errorf("debug wire request: request is required")
+	}
+	if len(req.Messages) == 0 {
+		return nil, fmt.Errorf("debug wire request: at least one message is required")
+	}
+	prep, err := g.prepareRequest(req)
+	if err != nil {
+		return nil, err
+	}
+	return json.MarshalIndent(prep.wire, "", "  ")
+}
+
+// GenerateContentStream implements ContentGenerator over Discovery Engine :streamAssist.
+func (g *GeminiEnterpriseGenerator) GenerateContentStream(
+	ctx context.Context,
+	req *GenerateRequest,
+) (<-chan StreamResponse, error) {
+	if req == nil {
+		return nil, fmt.Errorf("generate content stream: request is required")
+	}
+	if len(req.Messages) == 0 {
+		return nil, fmt.Errorf("generate content stream: at least one message is required")
+	}
+	prep, err := g.prepareRequest(req)
+	if err != nil {
+		return nil, err
+	}
+	body, err := json.Marshal(prep.wire)
+	if err != nil {
+		return nil, fmt.Errorf("encode gemini enterprise request: %w", err)
+	}
+
+	ch := make(chan StreamResponse)
+	go func() {
+		defer close(ch)
+		var capturedSession string
+		err := runWithPreOutputRetry(ctx, g.providerID, ch, g.retryBackoffs, func() preOutputAttempt {
+			capturedSession = ""
+			res := g.streamOnce(ctx, body, prep.shimActive, ch, &capturedSession)
+			res.onTransportRetry = func() { closeIdleConnections(g.client) }
+			return res
+		})
+		if err != nil || ctx.Err() != nil {
+			if !req.OneShot {
+				g.commitChainIfCurrent(prep.snapGen, assistChainState{})
+			}
+			if err != nil {
+				sendOrDone(ctx, ch, StreamResponse{Error: err})
+			}
+			return
+		}
+		if !req.OneShot {
+			nextSession := strings.TrimSpace(capturedSession)
+			if nextSession == "" {
+				nextSession = prep.wire.Session
+			}
+			if nextSession != "" {
+				g.commitChainIfCurrent(prep.snapGen, assistChainState{
+					sessionName: nextSession,
+					model:       prep.model,
+					sysHash:     prep.sysHash,
+					prefixHash:  prep.prefixHash,
+					syncedCount: prep.msgCount,
+				})
+			}
+		}
+	}()
+	return ch, nil
+}
+
+func (g *GeminiEnterpriseGenerator) prepareRequest(req *GenerateRequest) (enterprisePreparedRequest, error) {
+	if err := rejectInlineDataMessages(req.Messages); err != nil {
+		return enterprisePreparedRequest{}, err
+	}
+
+	model := g.model
+	if strings.TrimSpace(req.Model) != "" {
+		model = strings.TrimSpace(req.Model)
+	}
+	if model == "" {
+		model = "default"
+	}
+
+	shimActive := g.toolsEnabled && len(req.Tools) > 0 && !req.OneShot
+	effSys := g.effectiveSystemInstructions(req, shimActive)
+	sysHash := sha256HexString(effSys)
+	fullPrefixHash := hashEnterpriseMessages(req.Messages)
+
+	var genSpec *streamAssistGenerationSpec
+	if !strings.EqualFold(model, "default") {
+		genSpec = &streamAssistGenerationSpec{ModelID: model}
+	}
+
+	if req.OneShot {
+		queryText := buildBootstrapQueryText(effSys, req.Messages)
+		return enterprisePreparedRequest{
+			wire: streamAssistRequest{
+				Query:          streamAssistQuery{Text: queryText},
+				GenerationSpec: genSpec,
+			},
+			model:      model,
+			sysHash:    sysHash,
+			prefixHash: fullPrefixHash,
+			msgCount:   len(req.Messages),
+			shimActive: false,
+		}, nil
+	}
+
+	state, snapGen := g.snapshotChain()
+	if canContinueEnterpriseChain(state, model, sysHash, req.Messages) {
+		deltaText := formatEnterpriseTurnSlice(req.Messages[state.syncedCount+1:])
+		return enterprisePreparedRequest{
+			wire: streamAssistRequest{
+				Session:        state.sessionName,
+				Query:          streamAssistQuery{Text: deltaText},
+				GenerationSpec: genSpec,
+			},
+			model:      model,
+			sysHash:    sysHash,
+			prefixHash: fullPrefixHash,
+			msgCount:   len(req.Messages),
+			shimActive: shimActive,
+			snapGen:    snapGen,
+		}, nil
+	}
+
+	queryText := buildBootstrapQueryText(effSys, req.Messages)
+	return enterprisePreparedRequest{
+		wire: streamAssistRequest{
+			Query:          streamAssistQuery{Text: queryText},
+			GenerationSpec: genSpec,
+		},
+		model:      model,
+		sysHash:    sysHash,
+		prefixHash: fullPrefixHash,
+		msgCount:   len(req.Messages),
+		shimActive: shimActive,
+		snapGen:    snapGen,
+	}, nil
+}
+
+func canContinueEnterpriseChain(state assistChainState, model, sysHash string, messages []Message) bool {
+	if state.sessionName == "" || state.syncedCount <= 0 {
+		return false
+	}
+	if state.model != model || state.sysHash != sysHash {
+		return false
+	}
+	if len(messages) < state.syncedCount+2 {
+		return false
+	}
+	if hashEnterpriseMessages(messages[:state.syncedCount]) != state.prefixHash {
+		return false
+	}
+	syncedReply := messages[state.syncedCount]
+	if syncedReply.Role != RoleModel || config.NormalizeProviderID(syncedReply.Provider) != string(config.BuiltInGeminiEnterprise) {
+		return false
+	}
+	for _, trailing := range messages[state.syncedCount+1:] {
+		if trailing.Role != RoleUser {
+			return false
+		}
+	}
+	return true
+}
+
+func rejectInlineDataMessages(messages []Message) error {
+	for _, msg := range messages {
+		for _, p := range msg.Parts {
+			if p.InlineData != nil {
+				return errors.New(errEnterpriseInlineImageUnsupported)
+			}
+		}
+	}
+	return nil
+}
+
+type enterpriseToolDecl struct {
+	Name        string         `json:"name"`
+	Description string         `json:"description,omitempty"`
+	Parameters  map[string]any `json:"parameters"`
+}
+
+func (g *GeminiEnterpriseGenerator) effectiveSystemInstructions(req *GenerateRequest, shimActive bool) string {
+	base := strings.TrimSpace(req.SystemInstruction)
+	if g.systemPromptOverride != "" {
+		base = g.systemPromptOverride
+	}
+	if !shimActive {
+		return base
+	}
+	decls := make([]enterpriseToolDecl, 0, len(req.Tools))
+	for _, t := range req.Tools {
+		params := t.Parameters
+		if params == nil {
+			params = emptyObjectSchema
+		}
+		decls = append(decls, enterpriseToolDecl{
+			Name:        t.Name,
+			Description: t.Description,
+			Parameters:  params,
+		})
+	}
+	toolsJSON, err := json.Marshal(decls)
+	if err != nil {
+		toolsJSON = []byte("[]")
+	}
+	toolBlock := "<sagittarius_tools>\n" +
+		"You can invoke the following JSON-Schema workspace tools when needed:\n" +
+		string(toolsJSON) + "\n\n" +
+		"Strict tool invocation rules:\n" +
+		"1. To call a tool, output ONLY valid JSON wrapped in " + openSagittariusToolCallTag + "..." + closeSagittariusToolCallTag + ":\n" +
+		openSagittariusToolCallTag + `{"name":"tool_name","arguments":{"key":"value"}}` + closeSagittariusToolCallTag + "\n" +
+		"2. Do NOT wrap " + openSagittariusToolCallTag + " tags inside markdown code fences.\n" +
+		"3. After emitting one or more tool calls, stop immediately and wait for the <sagittarius_tool_result> reply.\n" +
+		"</sagittarius_tools>"
+	if base == "" {
+		return toolBlock
+	}
+	return base + "\n\n" + toolBlock
+}
+
+func buildBootstrapQueryText(effSys string, messages []Message) string {
+	tailStart := len(messages)
+	for tailStart > 0 && messages[tailStart-1].Role == RoleUser {
+		tailStart--
+	}
+	if tailStart == len(messages) && len(messages) > 0 {
+		tailStart = len(messages) - 1
+	}
+
+	historyMsgs := messages[:tailStart]
+	currentMsgs := messages[tailStart:]
+
+	var sections []string
+	if effSys != "" {
+		sections = append(sections, "<system_instructions>\n"+effSys+"\n</system_instructions>")
+	}
+	if len(historyMsgs) > 0 {
+		if hist := formatEnterpriseHistory(historyMsgs); hist != "" {
+			sections = append(sections, "<conversation_history>\n"+hist+"\n</conversation_history>")
+		}
+	}
+	userReq := formatEnterpriseTurnSlice(currentMsgs)
+	sections = append(sections, "<user_request>\n"+userReq+"\n</user_request>")
+	return strings.Join(sections, "\n\n")
+}
+
+func formatEnterpriseHistory(messages []Message) string {
+	var blocks []string
+	for _, msg := range messages {
+		body := formatEnterpriseMessageParts(msg.Parts)
+		if body == "" {
+			continue
+		}
+		roleLabel := "User"
+		if msg.Role == RoleModel {
+			roleLabel = "Assistant"
+		}
+		blocks = append(blocks, "["+roleLabel+"]\n"+body)
+	}
+	return strings.Join(blocks, "\n\n")
+}
+
+func formatEnterpriseTurnSlice(messages []Message) string {
+	var blocks []string
+	for _, msg := range messages {
+		if body := formatEnterpriseMessageParts(msg.Parts); body != "" {
+			blocks = append(blocks, body)
+		}
+	}
+	return strings.Join(blocks, "\n\n")
+}
+
+func formatEnterpriseMessageParts(parts []Part) string {
+	var frags []string
+	for _, p := range parts {
+		switch {
+		case p.FunctionResponse != nil:
+			frags = append(frags, formatEnterpriseToolResult(p.FunctionResponse))
+		case p.FunctionCall != nil:
+			frags = append(frags, formatEnterpriseToolCall(p.FunctionCall))
+		case p.Text != "":
+			frags = append(frags, p.Text)
+		}
+	}
+	return strings.Join(frags, "\n")
+}
+
+func formatEnterpriseToolCall(tc *ToolCall) string {
+	args := withoutInternalCallID(tc.Args)
+	if args == nil {
+		args = map[string]any{}
+	}
+	payload, err := json.Marshal(struct {
+		Name      string         `json:"name"`
+		Arguments map[string]any `json:"arguments"`
+	}{
+		Name:      tc.Name,
+		Arguments: args,
+	})
+	if err != nil {
+		return ""
+	}
+	return openSagittariusToolCallTag + string(payload) + closeSagittariusToolCallTag
+}
+
+func formatEnterpriseToolResult(fr *FunctionResponse) string {
+	respMap := fr.Response
+	if respMap == nil {
+		respMap = map[string]any{}
+	}
+	payload, err := json.Marshal(respMap)
+	if err != nil {
+		payload = []byte("{}")
+	}
+	return fmt.Sprintf(
+		`<sagittarius_tool_result id=%q name=%q>%s</sagittarius_tool_result>`,
+		fr.CallID, fr.Name, string(payload),
+	)
+}
+
+func sha256HexString(s string) string {
+	sum := sha256.Sum256([]byte(s))
+	return hex.EncodeToString(sum[:])
+}
+
+type canonicalMessageDigest struct {
+	Role     Role                  `json:"role"`
+	Provider string                `json:"provider,omitempty"`
+	Parts    []canonicalPartDigest `json:"parts"`
+}
+
+type canonicalPartDigest struct {
+	Text         string         `json:"text,omitempty"`
+	CallID       string         `json:"callId,omitempty"`
+	CallName     string         `json:"callName,omitempty"`
+	CallArgs     map[string]any `json:"callArgs,omitempty"`
+	RespCallID   string         `json:"respCallId,omitempty"`
+	RespName     string         `json:"respName,omitempty"`
+	RespBody     map[string]any `json:"respBody,omitempty"`
+	InlineMIME   string         `json:"inlineMime,omitempty"`
+	InlineLength int            `json:"inlineLen,omitempty"`
+}
+
+func hashEnterpriseMessages(messages []Message) string {
+	digests := make([]canonicalMessageDigest, 0, len(messages))
+	for _, m := range messages {
+		parts := make([]canonicalPartDigest, 0, len(m.Parts))
+		for _, p := range m.Parts {
+			var pd canonicalPartDigest
+			pd.Text = p.Text
+			if p.FunctionCall != nil {
+				pd.CallID = p.FunctionCall.ID
+				pd.CallName = p.FunctionCall.Name
+				pd.CallArgs = withoutInternalCallID(p.FunctionCall.Args)
+			}
+			if p.FunctionResponse != nil {
+				pd.RespCallID = p.FunctionResponse.CallID
+				pd.RespName = p.FunctionResponse.Name
+				pd.RespBody = p.FunctionResponse.Response
+			}
+			if p.InlineData != nil {
+				pd.InlineMIME = p.InlineData.MIMEType
+				pd.InlineLength = len(p.InlineData.Data)
+			}
+			parts = append(parts, pd)
+		}
+		digests = append(digests, canonicalMessageDigest{
+			Role:     m.Role,
+			Provider: config.NormalizeProviderID(m.Provider),
+			Parts:    parts,
+		})
+	}
+	raw, err := json.Marshal(digests)
+	if err != nil {
+		return ""
+	}
+	sum := sha256.Sum256(raw)
+	return hex.EncodeToString(sum[:])
+}
+
+func (g *GeminiEnterpriseGenerator) streamOnce(
+	ctx context.Context,
+	body []byte,
+	shimActive bool,
+	ch chan<- StreamResponse,
+	capturedSession *string,
+) (res preOutputAttempt) {
+	streamCtx := ctx
+	if g.timeout > 0 {
+		var cancel context.CancelFunc
+		streamCtx, cancel = context.WithTimeout(ctx, g.timeout)
+		defer cancel()
+	}
+	// gemini-enterprise exposes firstTokenTimeout (not connectTimeout) in
+	// /providers; dial/TLS hangs are bounded by newProviderTransport().
+	guard := newStallGuard(streamCtx, g.providerID, 0, g.firstTokenTimeout)
+	defer guard.stop()
+	defer func() { res.err = guard.classify(res.err) }()
+	guard.headersReceived()
+	streamCtx = guard.ctx
+
+	httpReq, err := http.NewRequestWithContext(streamCtx, http.MethodPost, g.url, bytes.NewReader(body))
+	if err != nil {
+		return preOutputAttempt{err: fmt.Errorf("create Gemini Enterprise request: %w", err)}
+	}
+	httpReq.Header.Set("Content-Type", "application/json")
+	httpReq.Header.Set("Accept", "application/json, text/event-stream")
+
+	resp, err := g.client.Do(httpReq)
+	if err != nil {
+		return preOutputAttempt{err: mapHTTPTransportError(err)}
+	}
+	defer func() {
+		// Read-only HTTP response stream teardown.
+		_ = resp.Body.Close()
+	}()
+
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		rawErr, readErr := io.ReadAll(io.LimitReader(resp.Body, maxEnterpriseErrorBodyBytes))
+		if len(rawErr) == 0 && readErr != nil {
+			rawErr = []byte(readErr.Error())
+		}
+		return preOutputAttempt{err: explainEnterpriseHTTPError(resp.StatusCode, rawErr, g.conn)}
+	}
+
+	emitted := false
+	var filter enterpriseToolStreamFilter
+
+	emitChunk := func(sr StreamResponse) bool {
+		if chunkEmitsVisibleOutput(sr) {
+			emitted = true
+		}
+		return sendOrDone(streamCtx, ch, sr)
+	}
+
+	handleAssistChunk := func(chunk streamAssistResponse) error {
+		if chunk.Error != nil {
+			return explainEnterpriseAPIError(chunk.Error.Code, chunk.Error.Status, chunk.Error.Message, chunk.Error.reasons(), g.conn)
+		}
+		if chunk.SessionInfo != nil {
+			if s := strings.TrimSpace(chunk.SessionInfo.Session); s != "" {
+				*capturedSession = s
+			}
+		}
+		if chunk.Answer == nil {
+			return nil
+		}
+		if chunk.Answer.CustomerPolicyEnforcementResult != nil &&
+			strings.EqualFold(strings.TrimSpace(chunk.Answer.CustomerPolicyEnforcementResult.Verdict), "BLOCK") {
+			return errors.New("gemini enterprise response blocked by customer policy enforcement (Model Armor verdict: BLOCK)")
+		}
+		if strings.EqualFold(strings.TrimSpace(chunk.Answer.State), "FAILED") {
+			if len(chunk.Answer.AssistSkippedReasons) > 0 {
+				return fmt.Errorf(
+					"gemini enterprise streamAssist failed (state=FAILED, reasons=%s)",
+					strings.Join(chunk.Answer.AssistSkippedReasons, ", "),
+				)
+			}
+			return errors.New("gemini enterprise streamAssist failed (state=FAILED)")
+		}
+
+		for _, reply := range chunk.Answer.Replies {
+			if reply.GroundedContent == nil || reply.GroundedContent.Content == nil {
+				continue
+			}
+			content := reply.GroundedContent.Content
+			if content.Text == "" {
+				continue
+			}
+			guard.firstOutput()
+			if content.Thought {
+				if !emitChunk(StreamResponse{ReasoningDelta: content.Text}) {
+					return streamCtx.Err()
+				}
+				continue
+			}
+			if shimActive {
+				if safe := filter.push(content.Text); safe != "" {
+					if !emitChunk(StreamResponse{TextDelta: safe}) {
+						return streamCtx.Err()
+					}
+				}
+			} else {
+				if !emitChunk(StreamResponse{TextDelta: content.Text}) {
+					return streamCtx.Err()
+				}
+			}
+		}
+		return nil
+	}
+
+	if err := readStreamAssistBody(resp.Body, handleAssistChunk); err != nil {
+		if errors.Is(err, context.Canceled) && streamCtx.Err() != nil {
+			return preOutputAttempt{emitted: emitted, err: streamCtx.Err()}
+		}
+		return preOutputAttempt{emitted: emitted, err: err}
+	}
+
+	if shimActive {
+		trailingProse, calls := filter.finish()
+		if trailingProse != "" {
+			if !emitChunk(StreamResponse{TextDelta: trailingProse}) {
+				return preOutputAttempt{emitted: emitted, err: streamCtx.Err()}
+			}
+		}
+		if len(calls) > 0 {
+			if !emitChunk(StreamResponse{ToolCalls: calls}) {
+				return preOutputAttempt{emitted: emitted, err: streamCtx.Err()}
+			}
+		}
+	}
+
+	if stall := guard.classify(nil); stall != nil {
+		return preOutputAttempt{emitted: emitted, err: stall}
+	}
+	if !sendOrDone(streamCtx, ch, StreamResponse{Done: true}) {
+		return preOutputAttempt{emitted: emitted, err: streamCtx.Err()}
+	}
+	return preOutputAttempt{emitted: emitted}
+}
+
+func readStreamAssistBody(r io.Reader, onChunk func(streamAssistResponse) error) error {
+	br := bufio.NewReaderSize(r, 64*1024)
+	first, ok, err := peekFirstNonWhitespaceByte(br)
+	if err != nil {
+		return fmt.Errorf("read streamAssist response: %w", err)
+	}
+	if !ok {
+		return nil
+	}
+
+	switch first {
+	case '[':
+		return decodeStreamAssistJSONArray(br, onChunk)
+	case '{':
+		return decodeStreamAssistJSONObjects(br, onChunk)
+	default:
+		return decodeStreamAssistSSE(br, onChunk)
+	}
+}
+
+func peekFirstNonWhitespaceByte(br *bufio.Reader) (byte, bool, error) {
+	// Strip optional leading UTF-8 BOM (EF BB BF).
+	if bom, err := br.Peek(3); err == nil && bom[0] == 0xef && bom[1] == 0xbb && bom[2] == 0xbf {
+		if _, dErr := br.Discard(3); dErr != nil {
+			return 0, false, dErr
+		}
+	}
+	for {
+		b, err := br.ReadByte()
+		if errors.Is(err, io.EOF) {
+			return 0, false, nil
+		}
+		if err != nil {
+			return 0, false, err
+		}
+		switch b {
+		case ' ', '\t', '\r', '\n':
+			continue
+		default:
+			if uErr := br.UnreadByte(); uErr != nil {
+				return 0, false, uErr
+			}
+			return b, true, nil
+		}
+	}
+}
+
+func decodeStreamAssistJSONArray(r io.Reader, onChunk func(streamAssistResponse) error) error {
+	dec := json.NewDecoder(r)
+	tok, err := dec.Token()
+	if err != nil {
+		return fmt.Errorf("decode streamAssist JSON array start: %w", err)
+	}
+	delim, ok := tok.(json.Delim)
+	if !ok || delim != '[' {
+		return fmt.Errorf("decode streamAssist JSON stream: expected '[', got %v", tok)
+	}
+	for dec.More() {
+		var chunk streamAssistResponse
+		if err := dec.Decode(&chunk); err != nil {
+			return fmt.Errorf("decode streamAssist chunk: %w", err)
+		}
+		if err := onChunk(chunk); err != nil {
+			return err
+		}
+	}
+	if _, err := dec.Token(); err != nil && !errors.Is(err, io.EOF) {
+		return fmt.Errorf("decode streamAssist JSON array end: %w", err)
+	}
+	return nil
+}
+
+func decodeStreamAssistJSONObjects(r io.Reader, onChunk func(streamAssistResponse) error) error {
+	dec := json.NewDecoder(r)
+	for {
+		var chunk streamAssistResponse
+		err := dec.Decode(&chunk)
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
+		if err != nil {
+			return fmt.Errorf("decode streamAssist JSON object: %w", err)
+		}
+		if err := onChunk(chunk); err != nil {
+			return err
+		}
+	}
+}
+
+func decodeStreamAssistSSE(r io.Reader, onChunk func(streamAssistResponse) error) error {
+	scanner := bufio.NewScanner(r)
+	scanner.Buffer(make([]byte, 0, 64*1024), maxEnterpriseSSEScannerBytes)
+
+	var (
+		eventBuf      strings.Builder
+		unexpectedBuf strings.Builder
+		sawData       bool
+	)
+	recordUnexpected := func(line string) {
+		if unexpectedBuf.Len() >= maxEnterpriseUnexpectedPreviewBytes {
+			return
+		}
+		if unexpectedBuf.Len() > 0 && unexpectedBuf.Len() < maxEnterpriseUnexpectedPreviewBytes {
+			unexpectedBuf.WriteByte(' ')
+		}
+		rem := maxEnterpriseUnexpectedPreviewBytes - unexpectedBuf.Len()
+		if rem > 0 {
+			unexpectedBuf.WriteString(truncateUTF8Bytes(line, rem))
+		}
+	}
+
+	flushEvent := func() error {
+		payload := strings.TrimSpace(eventBuf.String())
+		eventBuf.Reset()
+		if payload == "" || payload == "[DONE]" {
+			return nil
+		}
+		var chunk streamAssistResponse
+		if err := json.Unmarshal([]byte(payload), &chunk); err != nil {
+			return fmt.Errorf("decode streamAssist SSE data: %w", err)
+		}
+		return onChunk(chunk)
+	}
+
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" {
+			if err := flushEvent(); err != nil {
+				return err
+			}
+			continue
+		}
+		if strings.HasPrefix(line, ":") {
+			continue
+		}
+		if strings.HasPrefix(line, "event:") || strings.HasPrefix(line, "id:") || strings.HasPrefix(line, "retry:") {
+			continue
+		}
+		if !strings.HasPrefix(line, "data:") {
+			recordUnexpected(line)
+			continue
+		}
+		sawData = true
+		data := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
+		if data == "[DONE]" {
+			return flushEvent()
+		}
+		if eventBuf.Len() > 0 {
+			eventBuf.WriteByte('\n')
+		}
+		eventBuf.WriteString(data)
+		if json.Valid([]byte(eventBuf.String())) {
+			if err := flushEvent(); err != nil {
+				return err
+			}
+		}
+	}
+	if err := scanner.Err(); err != nil {
+		return fmt.Errorf("read streamAssist SSE stream: %w", err)
+	}
+	if err := flushEvent(); err != nil {
+		return err
+	}
+	if !sawData && unexpectedBuf.Len() > 0 {
+		return fmt.Errorf(
+			"gemini enterprise streamAssist returned unexpected non-JSON/SSE body (possible SSO login page or proxy error): %q",
+			unexpectedBuf.String(),
+		)
+	}
+	return nil
+}
+
+func truncateUTF8Bytes(s string, maxBytes int) string {
+	if len(s) <= maxBytes {
+		return s
+	}
+	cut := maxBytes
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut]
+}
+
+// enterpriseToolStreamFilter holds back potential <sagittarius_tool_call> spans
+// during streaming so raw XML tool tags never leak into TextDelta, then parses
+// completed blocks into []ToolCall at stream end.
+type enterpriseToolStreamFilter struct {
+	inTag     bool
+	buf       string
+	rawBlocks []string
+}
+
+func (f *enterpriseToolStreamFilter) push(delta string) string {
+	if delta == "" {
+		return ""
+	}
+	f.buf += delta
+	var safe strings.Builder
+
+	for {
+		if !f.inTag {
+			openIdx := strings.Index(f.buf, openSagittariusToolCallTag)
+			if openIdx >= 0 {
+				safe.WriteString(f.buf[:openIdx])
+				f.buf = f.buf[openIdx+len(openSagittariusToolCallTag):]
+				f.inTag = true
+				continue
+			}
+			keep := longestSuffixMatchingPrefix(f.buf, openSagittariusToolCallTag)
+			emitLen := len(f.buf) - keep
+			if emitLen > 0 {
+				safe.WriteString(f.buf[:emitLen])
+				f.buf = f.buf[emitLen:]
+			}
+			break
+		}
+
+		closeIdx := findClosingToolTagOutsideStrings(f.buf)
+		if closeIdx < 0 {
+			break
+		}
+		f.rawBlocks = append(f.rawBlocks, f.buf[:closeIdx])
+		f.buf = f.buf[closeIdx+len(closeSagittariusToolCallTag):]
+		f.inTag = false
+	}
+
+	return safe.String()
+}
+
+func findClosingToolTagOutsideStrings(buf string) int {
+	inString := false
+	escaped := false
+	tagLen := len(closeSagittariusToolCallTag)
+	for i := 0; i < len(buf); i++ {
+		ch := buf[i]
+		if inString {
+			if escaped {
+				escaped = false
+				continue
+			}
+			if ch == '\\' {
+				escaped = true
+				continue
+			}
+			if ch == '"' {
+				inString = false
+			}
+			continue
+		}
+		if ch == '"' {
+			inString = true
+			continue
+		}
+		if ch == '<' && i+tagLen <= len(buf) && buf[i:i+tagLen] == closeSagittariusToolCallTag {
+			return i
+		}
+	}
+	return -1
+}
+
+func (f *enterpriseToolStreamFilter) finish() (string, []ToolCall) {
+	var trailing string
+	if f.inTag {
+		if _, _, ok := decodeEnterpriseToolCallPayload(f.buf); ok {
+			f.rawBlocks = append(f.rawBlocks, f.buf)
+		} else {
+			trailing = openSagittariusToolCallTag + f.buf
+		}
+		f.buf = ""
+		f.inTag = false
+	} else if f.buf != "" {
+		trailing = f.buf
+		f.buf = ""
+	}
+
+	var calls []ToolCall
+	var unparsed strings.Builder
+	for _, raw := range f.rawBlocks {
+		if tc, ok := parseEnterpriseToolCallJSON(raw); ok {
+			calls = append(calls, tc)
+			continue
+		}
+		unparsed.WriteString(openSagittariusToolCallTag)
+		unparsed.WriteString(raw)
+		unparsed.WriteString(closeSagittariusToolCallTag)
+	}
+	if unparsed.Len() > 0 {
+		trailing = unparsed.String() + trailing
+	}
+	return trailing, calls
+}
+
+func longestSuffixMatchingPrefix(s, prefix string) int {
+	maxCheck := min(len(s), len(prefix)-1)
+	for k := maxCheck; k > 0; k-- {
+		if s[len(s)-k:] == prefix[:k] {
+			return k
+		}
+	}
+	return 0
+}
+
+type shimToolCallPayload struct {
+	Name      string         `json:"name"`
+	Arguments map[string]any `json:"arguments"`
+	Args      map[string]any `json:"args"`
+}
+
+func decodeEnterpriseToolCallPayload(raw string) (string, map[string]any, bool) {
+	cleaned := strings.TrimSpace(raw)
+	if strings.HasPrefix(cleaned, "```") {
+		if nl := strings.IndexByte(cleaned, '\n'); nl >= 0 {
+			cleaned = strings.TrimSpace(cleaned[nl+1:])
+		}
+		cleaned = strings.TrimSpace(strings.TrimSuffix(cleaned, "```"))
+	}
+	var payload shimToolCallPayload
+	if err := json.Unmarshal([]byte(cleaned), &payload); err != nil {
+		return "", nil, false
+	}
+	name := strings.TrimSpace(payload.Name)
+	if name == "" {
+		return "", nil, false
+	}
+	args := payload.Arguments
+	if args == nil {
+		args = payload.Args
+	}
+	if args == nil {
+		args = map[string]any{}
+	}
+	return name, args, true
+}
+
+func parseEnterpriseToolCallJSON(raw string) (ToolCall, bool) {
+	name, args, ok := decodeEnterpriseToolCallPayload(raw)
+	if !ok {
+		return ToolCall{}, false
+	}
+	return ToolCall{
+		ID:   mintEnterpriseToolCallID(name),
+		Name: name,
+		Args: args,
+	}, true
+}
+
+func sanitizeToolCallIDSegment(name string) string {
+	var b strings.Builder
+	b.Grow(min(len(name), maxSanitizedToolNameLen))
+	lastUnderscore := false
+	for i := 0; i < len(name) && b.Len() < maxSanitizedToolNameLen; i++ {
+		ch := name[i]
+		isAlphaNum := (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9')
+		if isAlphaNum || ch == '-' || ch == '_' {
+			b.WriteByte(ch)
+			lastUnderscore = ch == '_'
+			continue
+		}
+		if b.Len() > 0 && !lastUnderscore {
+			b.WriteByte('_')
+			lastUnderscore = true
+		}
+	}
+	out := strings.Trim(b.String(), "_")
+	if out == "" {
+		return fallbackSanitizedToolName
+	}
+	return out
+}
+
+func mintEnterpriseToolCallID(name string) string {
+	var rnd [4]byte
+	// crypto/rand.Read in Go 1.24+ fills rnd from the OS CSPRNG without returning an error.
+	_, _ = rand.Read(rnd[:])
+	seq := enterpriseToolCallSeq.Add(1)
+	return fmt.Sprintf("call_%s_%s_%d", sanitizeToolCallIDSegment(name), hex.EncodeToString(rnd[:]), seq)
+}
+
+type googleJSONErrorEnvelope struct {
+	Error *googleJSONErrorBody `json:"error"`
+}
+
+type googleJSONErrorBody struct {
+	Code    int                     `json:"code"`
+	Message string                  `json:"message"`
+	Status  string                  `json:"status"`
+	Details []googleJSONErrorDetail `json:"details"`
+}
+
+type googleJSONErrorDetail struct {
+	Reason string `json:"reason"`
+}
+
+func (b *googleJSONErrorBody) reasons() []string {
+	if b == nil {
+		return nil
+	}
+	var out []string
+	for _, d := range b.Details {
+		if r := strings.TrimSpace(d.Reason); r != "" {
+			out = append(out, r)
+		}
+	}
+	return out
+}
+
+func explainEnterpriseHTTPError(httpStatus int, raw []byte, conn GeminiEnterpriseConnection) error {
+	trimmed := bytes.TrimSpace(stripBOM(raw))
+	var parsed *googleJSONErrorBody
+
+	if len(trimmed) > 0 {
+		switch trimmed[0] {
+		case '{':
+			var env googleJSONErrorEnvelope
+			if err := json.Unmarshal(trimmed, &env); err == nil && env.Error != nil {
+				parsed = env.Error
+			}
+		case '[':
+			var arr []googleJSONErrorEnvelope
+			if err := json.Unmarshal(trimmed, &arr); err == nil && len(arr) > 0 && arr[0].Error != nil {
+				parsed = arr[0].Error
+			}
+		}
+	}
+
+	status := ""
+	msg := ""
+	var reasons []string
+	if parsed != nil {
+		status = strings.TrimSpace(parsed.Status)
+		msg = strings.TrimSpace(parsed.Message)
+		reasons = parsed.reasons()
+	}
+	if msg == "" {
+		msg = extractHTTPErrorMessage(string(trimmed))
+	}
+	return explainEnterpriseAPIError(httpStatus, status, msg, reasons, conn)
+}
+
+func explainEnterpriseAPIError(
+	httpStatus int,
+	apiStatus string,
+	msg string,
+	reasons []string,
+	conn GeminiEnterpriseConnection,
+) error {
+	combinedLower := strings.ToLower(msg + " " + apiStatus + " " + strings.Join(reasons, " "))
+
+	if isOverflowMessage(combinedLower) {
+		return wrapContextOverflow(msg)
+	}
+
+	switch {
+	case httpStatus == http.StatusForbidden &&
+		(strings.Contains(combinedLower, "user_project_denied") ||
+			strings.Contains(combinedLower, "quota project") ||
+			strings.Contains(combinedLower, "serviceusage.services.use")):
+		return fmt.Errorf(
+			"gemini enterprise quota project %s rejected the request (403 USER_PROJECT_DENIED): %s. "+
+				"Run `gcloud auth application-default set-quota-project %s` and ensure your user has %s and %s enabled",
+			conn.QuotaProject, msg, conn.Project, EnterpriseQuotaRole, enterpriseAPIService,
+		)
+
+	case httpStatus == http.StatusForbidden &&
+		(strings.Contains(combinedLower, "service_disabled") ||
+			strings.Contains(combinedLower, "has not been used in project") ||
+			strings.Contains(combinedLower, "it is disabled")):
+		return fmt.Errorf(
+			"the Discovery Engine API is not enabled in project %s: %s. "+
+				"Enable it with: gcloud services enable %s --project %s",
+			conn.Project, msg, enterpriseAPIService, conn.Project,
+		)
+
+	case httpStatus == http.StatusForbidden || strings.EqualFold(apiStatus, "PERMISSION_DENIED"):
+		return fmt.Errorf(
+			"gemini enterprise permission denied on project %s (403 PERMISSION_DENIED): %s. "+
+				"Verify your user holds an active Gemini Enterprise seat license plus %s and %s on project %s",
+			conn.Project, msg, EnterpriseRequiredRole, EnterpriseQuotaRole, conn.Project,
+		)
+
+	case httpStatus == http.StatusUnauthorized || strings.EqualFold(apiStatus, "UNAUTHENTICATED"):
+		return fmt.Errorf(
+			"%w: Gemini Enterprise rejected the OAuth/ADC credentials (%s). Re-authenticate with `gcloud auth application-default login`",
+			ErrInvalidAPIKey, msg,
+		)
+
+	case httpStatus == http.StatusNotFound || strings.EqualFold(apiStatus, "NOT_FOUND"):
+		return fmt.Errorf(
+			"%w: Gemini Enterprise engine %q (location %q, assistant %q) was not found in project %s: %s. "+
+				"Verify the Engine / App ID and multi-region (global, us, or eu) in Cloud Console -> Agentspace / Gemini Enterprise -> Apps",
+			ErrModelNotFound, conn.Engine, conn.Location, conn.Assistant, conn.Project, msg,
+		)
+
+	case httpStatus == http.StatusTooManyRequests || strings.EqualFold(apiStatus, "RESOURCE_EXHAUSTED"):
+		if msg == "" {
+			msg = "quota or rate limit exceeded"
+		}
+		return fmt.Errorf("%w: %s", ErrQuotaExceeded, msg)
+	}
+
+	if httpStatus >= 500 {
+		return &httpStatusError{Status: httpStatus, Message: msg}
+	}
+	if apiStatus != "" && msg != "" {
+		return fmt.Errorf("gemini enterprise error (HTTP %d %s): %s", httpStatus, apiStatus, msg)
+	}
+	if msg != "" {
+		return fmt.Errorf("gemini enterprise error (HTTP %d): %s", httpStatus, msg)
+	}
+	return &httpStatusError{Status: httpStatus}
+}

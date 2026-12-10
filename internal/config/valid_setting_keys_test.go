@@ -11,11 +11,31 @@ func hasKey(keys []string, want string) bool {
 	return false
 }
 
-func TestValidSettingKeysGeminiOnlyFirstTokenTimeout(t *testing.T) {
+func TestValidSettingKeysGemini(t *testing.T) {
 	t.Parallel()
 	keys := ValidSettingKeys(WireFormatGemini)
-	if len(keys) != 1 || keys[0] != "firstTokenTimeout" {
-		t.Fatalf("gemini ValidSettingKeys = %v, want [firstTokenTimeout]", keys)
+	if len(keys) != 2 || !hasKey(keys, "enableTools") || !hasKey(keys, "firstTokenTimeout") {
+		t.Fatalf("gemini ValidSettingKeys = %v, want [enableTools firstTokenTimeout]", keys)
+	}
+}
+
+func TestValidSettingKeysGeminiEnterprise(t *testing.T) {
+	t.Parallel()
+	keys := ValidSettingKeys(WireFormatGeminiEnterprise)
+	want := []string{
+		"project", "location", "engine", "assistant", "collection",
+		"credentialsFile", "enableTools", "timeout", "firstTokenTimeout",
+	}
+	if len(keys) != len(want) {
+		t.Fatalf("gemini-enterprise ValidSettingKeys = %v, want %v", keys, want)
+	}
+	for _, k := range want {
+		if !hasKey(keys, k) {
+			t.Errorf("gemini-enterprise keys missing %q (got %v)", k, keys)
+		}
+	}
+	if !hasKey(ValidSettingKeysForProvider("vertex", nil), "enableTools") {
+		t.Fatal("vertex keys missing enableTools")
 	}
 }
 

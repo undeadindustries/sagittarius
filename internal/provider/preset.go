@@ -287,11 +287,18 @@ func ResetProviderInstanceOverrides(settings *config.Settings, providerID string
 		return nil
 	}
 	reset := &config.ProviderInstanceConfig{
-		Model:        inst.Model,
-		BaseURL:      inst.BaseURL,
-		WireFormat:   inst.WireFormat,
-		ActiveModels: inst.ActiveModels,
-		Extra:        inst.Extra,
+		Model:           inst.Model,
+		BaseURL:         inst.BaseURL,
+		WireFormat:      inst.WireFormat,
+		WorkspaceID:     inst.WorkspaceID,
+		Project:         inst.Project,
+		Location:        inst.Location,
+		Engine:          inst.Engine,
+		Assistant:       inst.Assistant,
+		Collection:      inst.Collection,
+		CredentialsFile: inst.CredentialsFile,
+		ActiveModels:    inst.ActiveModels,
+		Extra:           inst.Extra,
 	}
 	return setProviderInstance(settings, canonical, reset)
 }
@@ -318,6 +325,12 @@ func ClearProviderSetting(settings *config.Settings, providerID, key string) err
 		cfg.Project = ""
 	case "location":
 		cfg.Location = ""
+	case "engine":
+		cfg.Engine = ""
+	case "assistant":
+		cfg.Assistant = ""
+	case "collection":
+		cfg.Collection = ""
 	case "credentialsFile":
 		cfg.CredentialsFile = ""
 	case "promptMode":

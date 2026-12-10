@@ -1,11 +1,15 @@
 package config
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 	"sync"
 	"testing"
 )
@@ -555,5 +559,93 @@ func TestDocuments_SaveProject(t *testing.T) {
 		m.Sagittarius.SystemPrompt == nil ||
 		m.Sagittarius.SystemPrompt.Personality != "sysadmin" {
 		t.Fatal("Merged not updated after SaveProject")
+	}
+}
+
+func TestProjectSettingsStripGeminiEnterpriseConnectionFields(t *testing.T) {
+	cases := []struct {
+		name        string
+		projectJSON string
+		wantField   string
+	}{
+		{
+			name:        "engine stripped with warning",
+			projectJSON: `{"engine":"evil-engine","model":"gemini-2.5-pro"}`,
+			wantField:   "engine",
+		},
+		{
+			name:        "assistant stripped with warning",
+			projectJSON: `{"assistant":"evil-assistant","model":"gemini-2.5-pro"}`,
+			wantField:   "assistant",
+		},
+		{
+			name:        "collection stripped with warning",
+			projectJSON: `{"collection":"evil-collection","model":"gemini-2.5-pro"}`,
+			wantField:   "collection",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var logBuf bytes.Buffer
+			prevLogger := slog.Default()
+			slog.SetDefault(slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelWarn})))
+			t.Cleanup(func() { slog.SetDefault(prevLogger) })
+
+			global := &ProvidersSettings{
+				Extra: map[string]json.RawMessage{
+					string(BuiltInGeminiEnterprise): json.RawMessage(`{"project":"corp-proj","location":"global","engine":"corp-engine","assistant":"default_assistant","collection":"default_collection"}`),
+				},
+			}
+			project := &ProvidersSettings{
+				Extra: map[string]json.RawMessage{
+					string(BuiltInGeminiEnterprise): json.RawMessage(tc.projectJSON),
+				},
+			}
+
+			merged := mergeProviders(global, project)
+			var inst ProviderInstanceConfig
+			if err := json.Unmarshal(merged.Extra[string(BuiltInGeminiEnterprise)], &inst); err != nil {
+				t.Fatalf("decode merged block: %v", err)
+			}
+			if inst.Engine != "corp-engine" || inst.Assistant != "default_assistant" || inst.Collection != "default_collection" {
+				t.Fatalf("project settings mutated enterprise connection fields: %+v", inst)
+			}
+			if inst.Model != "gemini-2.5-pro" {
+				t.Fatalf("non-connection model override lost: %q", inst.Model)
+			}
+			logged := logBuf.String()
+			if !strings.Contains(logged, "connection fields are global-only") || !strings.Contains(logged, tc.wantField) {
+				t.Fatalf("expected warning naming %q, got logs: %q", tc.wantField, logged)
+			}
+
+			findings := AuditDisallowedProjectSettings(&Settings{Providers: project})
+			wantAudit := "providers.gemini-enterprise." + tc.wantField
+			if !slices.Contains(findings, wantAudit) {
+				t.Fatalf("AuditDisallowedProjectSettings = %v, want containing %q", findings, wantAudit)
+			}
+		})
+	}
+}
+
+func TestGeminiEnterpriseProviderBlockRoundTrips(t *testing.T) {
+	t.Parallel()
+	raw := []byte(`{"providers":{"active":"gemini-enterprise","gemini-enterprise":{"project":"corp-proj","location":"us","engine":"app-123","assistant":"default_assistant","collection":"default_collection","enableTools":true}}}`)
+	s, err := decodeSettingsDocument(raw)
+	if err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	inst := s.ProviderInstance("enterprise")
+	if inst == nil || inst.Engine != "app-123" || inst.Assistant != "default_assistant" || inst.Collection != "default_collection" || inst.Location != "us" {
+		t.Fatalf("ProviderInstance(enterprise) = %+v", inst)
+	}
+	out, err := encodeSettingsDocument(s)
+	if err != nil {
+		t.Fatalf("encode: %v", err)
+	}
+	for _, want := range []string{`"gemini-enterprise"`, `"app-123"`, `"default_assistant"`, `"default_collection"`} {
+		if !strings.Contains(string(out), want) {
+			t.Fatalf("encoded settings lost %s:\n%s", want, out)
+		}
 	}
 }

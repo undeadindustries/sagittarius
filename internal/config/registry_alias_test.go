@@ -29,3 +29,22 @@ func TestLookupBuiltInProviderAcceptsGeminiAlias(t *testing.T) {
 		t.Fatal("LookupBuiltInProvider(gemini) = false")
 	}
 }
+
+func TestGeminiEnterpriseAliasesAndRegistry(t *testing.T) {
+	t.Parallel()
+	for _, alias := range []string{"enterprise", "gemini-enterprise", "agentspace", "  AGENTSpace "} {
+		if got := NormalizeProviderID(alias); got != string(BuiltInGeminiEnterprise) {
+			t.Fatalf("NormalizeProviderID(%q) = %q, want %q", alias, got, BuiltInGeminiEnterprise)
+		}
+	}
+	if got := ProviderDisplayID(string(BuiltInGeminiEnterprise)); got != "enterprise" {
+		t.Fatalf("ProviderDisplayID(%q) = %q, want enterprise", BuiltInGeminiEnterprise, got)
+	}
+	def, ok := LookupBuiltInProvider("enterprise")
+	if !ok {
+		t.Fatal("LookupBuiltInProvider(enterprise) = false")
+	}
+	if def.DisplayName != "Gemini Enterprise" || def.WireFormat != WireFormatGeminiEnterprise || def.RequiresAPIKey || def.DefaultModel != "default" {
+		t.Fatalf("BuiltInProviders[gemini-enterprise] = %+v", def)
+	}
+}

@@ -121,6 +121,11 @@ type GenerateRequest struct {
 	ModelMaxOutputTokens  int
 	ModelThinkingTypes    []string
 	ModelSupportedEfforts []string
+	// OneShot marks auxiliary/stateless utility requests (context summarization,
+	// auto-title, memory compaction, goal evaluation) that share a cached
+	// ContentGenerator instance so stateful adapters never read or mutate the
+	// conversation's server-side session chain.
+	OneShot bool
 }
 
 // ThinkingBudgetMessage is the wrap-up text a server injects at the end of a

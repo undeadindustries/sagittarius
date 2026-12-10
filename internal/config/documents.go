@@ -782,6 +782,9 @@ func stripProjectConnection(providerID string, inst *ProviderInstanceConfig) *Pr
 		{"workspaceId", &out.WorkspaceID},
 		{"project", &out.Project},
 		{"location", &out.Location},
+		{"engine", &out.Engine},
+		{"assistant", &out.Assistant},
+		{"collection", &out.Collection},
 		{"credentialsFile", &out.CredentialsFile},
 	} {
 		if *f.value != "" {
@@ -804,7 +807,8 @@ func stripProjectConnection(providerID string, inst *ProviderInstanceConfig) *Pr
 // redirect a baseUrl, so the Vertex fields are connection fields too.
 func hasConnectionFields(inst *ProviderInstanceConfig) bool {
 	return inst != nil && (inst.BaseURL != "" || inst.WireFormat != "" || inst.WorkspaceID != "" ||
-		inst.Project != "" || inst.Location != "" || inst.CredentialsFile != "")
+		inst.Project != "" || inst.Location != "" || inst.Engine != "" ||
+		inst.Assistant != "" || inst.Collection != "" || inst.CredentialsFile != "")
 }
 
 // stripProjectConnectionRaw is stripProjectConnection for a still-encoded
@@ -908,6 +912,12 @@ func mergeProviderInstance(global, project *ProviderInstanceConfig) *ProviderIns
 	merged.UseResponseChaining = overlayPtr(global.UseResponseChaining, project.UseResponseChaining)
 	merged.WireFormat = overlayStr(global.WireFormat, project.WireFormat)
 	merged.WorkspaceID = overlayStr(global.WorkspaceID, project.WorkspaceID)
+	merged.Project = overlayStr(global.Project, project.Project)
+	merged.Location = overlayStr(global.Location, project.Location)
+	merged.Engine = overlayStr(global.Engine, project.Engine)
+	merged.Assistant = overlayStr(global.Assistant, project.Assistant)
+	merged.Collection = overlayStr(global.Collection, project.Collection)
+	merged.CredentialsFile = overlayStr(global.CredentialsFile, project.CredentialsFile)
 	merged.ShowThinking = overlayPtr(global.ShowThinking, project.ShowThinking)
 	merged.ReasoningHistory = overlayStr(global.ReasoningHistory, project.ReasoningHistory)
 	if len(project.ChatTemplateKwargs) > 0 {

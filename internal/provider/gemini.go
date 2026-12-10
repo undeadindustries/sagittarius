@@ -85,6 +85,7 @@ type GeminiGenerator struct {
 	httpClient        *http.Client
 	model             string
 	timeout           time.Duration
+	toolsDisabled     bool
 	providerID        string
 	firstTokenTimeout time.Duration
 	retryBackoffs     []time.Duration
@@ -100,6 +101,9 @@ type GeminiConfig struct {
 	// Client is a pre-built genai client (the Vertex AI backend builds one
 	// with Google credentials). When set, APIKey is ignored.
 	Client *genai.Client
+	// ToolsDisabled omits Tools from GenerateContentConfig when
+	// providers.<id>.enableTools is explicitly false. Zero value keeps tools on.
+	ToolsDisabled bool
 	// ProviderID names the provider in stall errors. FirstTokenTimeout
 	// bounds the wait for the first chunk; zero disables it.
 	ProviderID        string
@@ -140,6 +144,7 @@ func NewGeminiGenerator(ctx context.Context, cfg GeminiConfig) (*GeminiGenerator
 		httpClient:        hc,
 		model:             cfg.Model,
 		timeout:           cfg.Timeout,
+		toolsDisabled:     cfg.ToolsDisabled,
 		providerID:        cfg.ProviderID,
 		firstTokenTimeout: cfg.FirstTokenTimeout,
 	}, nil
@@ -164,7 +169,13 @@ func (g *GeminiGenerator) GenerateContentStream(
 		return nil, fmt.Errorf("generate content stream: at least one message is required")
 	}
 
-	cfg := BuildGenerateContentConfig(req)
+	effReq := req
+	if g.toolsDisabled && len(req.Tools) > 0 {
+		cp := *req
+		cp.Tools = nil
+		effReq = &cp
+	}
+	cfg := BuildGenerateContentConfig(effReq)
 	ch := make(chan StreamResponse)
 
 	go func() {

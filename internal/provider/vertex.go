@@ -273,6 +273,7 @@ func newGeminiVertexGenerator(ctx context.Context, endpoint EndpointConfig) (Con
 		HTTPClient:        hc,
 		Model:             endpoint.Model,
 		Timeout:           endpoint.Timeout,
+		ToolsDisabled:     !endpoint.ToolsEnabled,
 		ProviderID:        endpoint.ProviderID,
 		FirstTokenTimeout: endpoint.FirstTokenTimeout,
 	})

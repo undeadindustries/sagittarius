@@ -53,6 +53,9 @@ func unmarshalProviderInstance(raw json.RawMessage) (*ProviderInstanceConfig, er
 		"workspaceId":         func(b json.RawMessage) error { return json.Unmarshal(b, &cfg.WorkspaceID) },
 		"project":             func(b json.RawMessage) error { return json.Unmarshal(b, &cfg.Project) },
 		"location":            func(b json.RawMessage) error { return json.Unmarshal(b, &cfg.Location) },
+		"engine":              func(b json.RawMessage) error { return json.Unmarshal(b, &cfg.Engine) },
+		"assistant":           func(b json.RawMessage) error { return json.Unmarshal(b, &cfg.Assistant) },
+		"collection":          func(b json.RawMessage) error { return json.Unmarshal(b, &cfg.Collection) },
 		"credentialsFile":     func(b json.RawMessage) error { return json.Unmarshal(b, &cfg.CredentialsFile) },
 		"toolOutputMaskingEnabled": func(b json.RawMessage) error {
 			return json.Unmarshal(b, &cfg.ToolOutputMaskingEnabled)
@@ -128,6 +131,9 @@ func marshalProviderInstance(cfg *ProviderInstanceConfig) (json.RawMessage, erro
 		{"workspaceId", cfg.WorkspaceID},
 		{"project", cfg.Project},
 		{"location", cfg.Location},
+		{"engine", cfg.Engine},
+		{"assistant", cfg.Assistant},
+		{"collection", cfg.Collection},
 		{"credentialsFile", cfg.CredentialsFile},
 		{"toolOutputMaskingEnabled", cfg.ToolOutputMaskingEnabled},
 		{"toolOutputMaskingProtectionFraction", cfg.ToolOutputMaskingProtectionFraction},

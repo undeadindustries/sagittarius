@@ -238,6 +238,9 @@ func AuditDisallowedProjectSettings(proj *Settings) []string {
 				{"workspaceId", inst.WorkspaceID},
 				{"project", inst.Project},
 				{"location", inst.Location},
+				{"engine", inst.Engine},
+				{"assistant", inst.Assistant},
+				{"collection", inst.Collection},
 				{"credentialsFile", inst.CredentialsFile},
 			} {
 				if strings.TrimSpace(pair.val) != "" {

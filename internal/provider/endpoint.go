@@ -49,6 +49,9 @@ type EndpointConfig struct {
 	// Vertex holds the Vertex AI connection settings; nil for every provider
 	// except gemini-vertex.
 	Vertex *VertexEndpoint
+	// Enterprise holds the Gemini Enterprise (:streamAssist) connection
+	// settings; nil for every provider except gemini-enterprise.
+	Enterprise *GeminiEnterpriseEndpoint
 }
 
 // VertexEndpoint is the configured (not yet resolved) Vertex AI connection.
@@ -58,6 +61,20 @@ type VertexEndpoint struct {
 	Project         string
 	Location        string
 	CredentialsFile string
+}
+
+// GeminiEnterpriseEndpoint is the configured (not yet resolved) Gemini
+// Enterprise Discovery Engine (:streamAssist) connection. Empty fields fall
+// back to SAGITTARIUS_GEMINI_ENTERPRISE_* / GOOGLE_CLOUD_PROJECT environment
+// variables and Discovery Engine defaults at connection resolution time.
+type GeminiEnterpriseEndpoint struct {
+	Project         string
+	Location        string
+	Engine          string
+	Assistant       string
+	Collection      string
+	CredentialsFile string
+	BaseURL         string
 }
 
 // ExtractServerRoot normalizes a provider URL to a server root suitable for
@@ -126,10 +143,14 @@ func ResolveEndpointConfig(settings *config.Settings) (EndpointConfig, error) {
 	}
 
 	if def, ok := config.LookupBuiltInProvider(providerID); ok {
-		if def.WireFormat == config.WireFormatGemini {
+		switch def.WireFormat {
+		case config.WireFormatGemini:
 			return geminiEndpointConfig(settings, providerID, def)
+		case config.WireFormatGeminiEnterprise:
+			return geminiEnterpriseEndpointConfig(settings, providerID, def)
+		default:
+			return resolveBuiltInEndpoint(settings, providerID, def)
 		}
-		return resolveBuiltInEndpoint(settings, providerID, def)
 	}
 
 	if settings.Providers != nil {
@@ -251,6 +272,51 @@ func geminiEndpointConfig(
 		ToolCallParsing: resolveToolCallParsing(inst),
 		ToolsEnabled:    resolveToolsEnabled(inst),
 		Vertex:          vertex,
+	}, inst), nil
+}
+
+func geminiEnterpriseEndpointConfig(
+	settings *config.Settings,
+	providerID string,
+	def config.BuiltInProvider,
+) (EndpointConfig, error) {
+	providerID = config.NormalizeProviderID(providerID)
+	inst := providerInstance(settings, providerID)
+	wireFormat := def.WireFormat
+	if inst != nil && inst.WireFormat != "" {
+		wireFormat = inst.WireFormat
+	}
+	model := def.DefaultModel
+	if inst != nil && inst.Model != "" {
+		model = inst.Model
+	}
+	// Gemini Enterprise (:streamAssist) has no native functionDeclarations wire
+	// field, so tools default to false unless the user explicitly opts into the
+	// <sagittarius_tool_call> ReAct shim via enableTools: true.
+	toolsEnabled := false
+	if inst != nil && inst.EnableTools != nil {
+		toolsEnabled = *inst.EnableTools
+	}
+	ent := &GeminiEnterpriseEndpoint{}
+	if inst != nil {
+		ent.Project = strings.TrimSpace(inst.Project)
+		ent.Location = strings.TrimSpace(inst.Location)
+		ent.Engine = strings.TrimSpace(inst.Engine)
+		ent.Assistant = strings.TrimSpace(inst.Assistant)
+		ent.Collection = strings.TrimSpace(inst.Collection)
+		ent.CredentialsFile = strings.TrimSpace(inst.CredentialsFile)
+		ent.BaseURL = strings.TrimSpace(inst.BaseURL)
+	}
+	return withStallTimeouts(EndpointConfig{
+		ProviderID:           providerID,
+		BaseURL:              ent.BaseURL,
+		Model:                model,
+		WireFormat:           wireFormat,
+		Timeout:              resolveTimeout(inst, 0),
+		RequiresAPIKey:       def.RequiresAPIKey,
+		SystemPromptOverride: resolveSystemPromptOverride(inst),
+		ToolsEnabled:         toolsEnabled,
+		Enterprise:           ent,
 	}, inst), nil
 }
 

@@ -33,6 +33,10 @@ type generatorCacheKey struct {
 	// vertex is a hash of the Vertex AI inputs (stored key, key file,
 	// project, location, ADC environment); empty for other providers.
 	vertex string
+	// enterprise is a hash of the Gemini Enterprise inputs (project, location,
+	// engine, assistant, collection, credentialsFile, BaseURL, and env vars);
+	// empty for other providers.
+	enterprise string
 }
 
 // GeneratorCache is a session-scoped cache of ContentGenerator instances.
@@ -85,9 +89,11 @@ func (c *GeneratorCache) GetOrCreate(ctx context.Context, settings *config.Setti
 	// incorporated into the key. Errors are intentionally ignored here: if the
 	// key is missing or invalid, NewContentGenerator will fail and surface the
 	// error with proper context — we don't want to suppress that.
-	var bearer, vertex string
+	var bearer, vertex, enterprise string
 	if endpoint.Vertex != nil {
 		vertex = vertexCacheIdentity(ctx, endpoint.Vertex)
+	} else if endpoint.Enterprise != nil {
+		enterprise = enterpriseCacheIdentity(endpoint.Enterprise)
 	} else if key, kErr := resolveAPIKey(ctx, endpoint.ProviderID); kErr == nil {
 		bearer = key
 	}
@@ -107,6 +113,7 @@ func (c *GeneratorCache) GetOrCreate(ctx context.Context, settings *config.Setti
 		systemPromptOverride: endpoint.SystemPromptOverride,
 		toolsEnabled:         endpoint.ToolsEnabled,
 		vertex:               vertex,
+		enterprise:           enterprise,
 	}
 
 	c.mu.Lock()

@@ -30,6 +30,8 @@ func NewContentGenerator(ctx context.Context, settings *config.Settings) (Conten
 			return newGeminiVertexGenerator(ctx, endpoint)
 		}
 		return newGeminiGenerator(ctx, settings, endpoint)
+	case config.WireFormatGeminiEnterprise:
+		return newGeminiEnterpriseGenerator(ctx, endpoint)
 	case config.WireFormatOpenAIChat:
 		return newOpenAIChatGenerator(ctx, settings, endpoint)
 	case config.WireFormatOpenAIResponses:
@@ -55,6 +57,7 @@ func newGeminiGenerator(ctx context.Context, settings *config.Settings, endpoint
 		APIKey:            apiKey,
 		Model:             endpoint.Model,
 		Timeout:           endpoint.Timeout,
+		ToolsDisabled:     !endpoint.ToolsEnabled,
 		ProviderID:        endpoint.ProviderID,
 		FirstTokenTimeout: endpoint.FirstTokenTimeout,
 	})
@@ -87,6 +90,7 @@ func newOpenAIChatGenerator(ctx context.Context, settings *config.Settings, endp
 		Timeout:           endpoint.Timeout,
 		Bearer:            bearer,
 		ToolCallParsing:   endpoint.ToolCallParsing,
+		ToolsDisabled:     !endpoint.ToolsEnabled,
 		Temperature:       endpoint.Temperature,
 		ProviderID:        endpoint.ProviderID,
 		ConnectTimeout:    endpoint.ConnectTimeout,

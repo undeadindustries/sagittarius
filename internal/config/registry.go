@@ -10,10 +10,11 @@ import (
 type WireFormat string
 
 const (
-	WireFormatOpenAIChat      WireFormat = "openai-chat"
-	WireFormatOpenAIResponses WireFormat = "openai-responses"
-	WireFormatGemini          WireFormat = "gemini"
-	WireFormatAnthropic       WireFormat = "anthropic"
+	WireFormatOpenAIChat       WireFormat = "openai-chat"
+	WireFormatOpenAIResponses  WireFormat = "openai-responses"
+	WireFormatGemini           WireFormat = "gemini"
+	WireFormatGeminiEnterprise WireFormat = "gemini-enterprise"
+	WireFormatAnthropic        WireFormat = "anthropic"
 )
 
 var anthropicWorkspaceIDRE = regexp.MustCompile(`^wrkspc_[A-Za-z0-9]+$`)
@@ -38,10 +39,14 @@ type BuiltInProviderID string
 
 const (
 	BuiltInGeminiAPIKey BuiltInProviderID = "gemini-apikey"
-	// BuiltInGeminiVertex is Gemini through Vertex AI (Google Cloud, including
-	// Gemini Enterprise projects). It signs in with Google credentials rather
-	// than an API key.
+	// BuiltInGeminiVertex is Gemini through Google Cloud Vertex AI
+	// (aiplatform.googleapis.com, billed pay-as-you-go to a GCP project). It
+	// signs in with Google Cloud credentials rather than an API key.
 	BuiltInGeminiVertex BuiltInProviderID = "gemini-vertex"
+	// BuiltInGeminiEnterprise is Gemini Enterprise (Agentspace) via Discovery
+	// Engine (discoveryengine.googleapis.com :streamAssist), consuming a
+	// per-user Gemini Enterprise seat license via human OAuth/ADC credentials.
+	BuiltInGeminiEnterprise BuiltInProviderID = "gemini-enterprise"
 	// BuiltInOpenAI and BuiltInOpenAIResponses are no longer native built-ins
 	// (they were collapsed into the ProviderPresets templates, AD-072). The ids
 	// are retained because they remain the canonical settings.json ids for the
@@ -95,12 +100,30 @@ var BuiltInProviders = map[BuiltInProviderID]BuiltInProvider{
 		DefaultContextLimit: 1_048_576,
 		RequiresAPIKey:      false,
 	},
+	BuiltInGeminiEnterprise: {
+		ID:                  BuiltInGeminiEnterprise,
+		DisplayName:         "Gemini Enterprise",
+		DefaultBaseURL:      "",
+		APIKeyEnvVar:        "",
+		WireFormat:          WireFormatGeminiEnterprise,
+		DefaultModel:        "default",
+		DefaultContextLimit: 1_048_576,
+		RequiresAPIKey:      false,
+	},
 }
 
 // VertexDefaultLocation is the Vertex AI location used when neither settings
 // nor GOOGLE_CLOUD_LOCATION name one. "global" serves current Gemini models
 // without pinning requests to a single region.
 const VertexDefaultLocation = "global"
+
+// Gemini Enterprise Discovery Engine defaults used when settings and
+// environment variables omit optional resource segments.
+const (
+	EnterpriseDefaultLocation   = "global"
+	EnterpriseDefaultAssistant  = "default_assistant"
+	EnterpriseDefaultCollection = "default_collection"
+)
 
 // LookupBuiltInProvider returns the registry entry for id, or false if unknown.
 func LookupBuiltInProvider(id string) (BuiltInProvider, bool) {
@@ -142,6 +165,8 @@ func NormalizeProviderID(id string) string {
 		return string(BuiltInGeminiAPIKey)
 	case "vertex", "vertex-ai", "vertexai":
 		return string(BuiltInGeminiVertex)
+	case "enterprise", "gemini-enterprise", "agentspace":
+		return string(BuiltInGeminiEnterprise)
 	default:
 		return strings.TrimSpace(id)
 	}
@@ -154,6 +179,8 @@ func ProviderDisplayID(canonicalID string) string {
 		return "gemini"
 	case string(BuiltInGeminiVertex):
 		return "vertex"
+	case string(BuiltInGeminiEnterprise):
+		return "enterprise"
 	}
 	return canonicalID
 }
@@ -250,6 +277,21 @@ var anthropicSettingKeys = []string{
 // absent because the genai SDK does not report when headers arrive, so the
 // Gemini adapter cannot enforce it.
 var geminiSettingKeys = []string{
+	"enableTools",
+	"firstTokenTimeout",
+}
+
+// geminiEnterpriseSettingKeys are the per-instance keys editable for the
+// built-in Gemini Enterprise (:streamAssist) provider.
+var geminiEnterpriseSettingKeys = []string{
+	"project",
+	"location",
+	"engine",
+	"assistant",
+	"collection",
+	"credentialsFile",
+	"enableTools",
+	"timeout",
 	"firstTokenTimeout",
 }
 
@@ -259,6 +301,8 @@ func ValidSettingKeys(wf WireFormat) []string {
 	switch wf {
 	case WireFormatGemini:
 		return append([]string(nil), geminiSettingKeys...)
+	case WireFormatGeminiEnterprise:
+		return append([]string(nil), geminiEnterpriseSettingKeys...)
 	case WireFormatOpenAIChat:
 		return append([]string(nil), openAIChatSettingKeys...)
 	case WireFormatOpenAIResponses:
@@ -295,15 +339,34 @@ func ProviderWireFormat(id string, custom *CustomProviderDefinition) WireFormat 
 	return ""
 }
 
-// vertexSettingKeys are the Vertex AI connection keys, editable only for
-// gemini-vertex on top of the Gemini wire-format keys.
-var vertexSettingKeys = []string{"project", "location", "credentialsFile"}
+// vertexSettingKeys are the Vertex AI connection and tool keys, editable only
+// for gemini-vertex on top of the Gemini wire-format keys.
+var vertexSettingKeys = []string{"project", "location", "credentialsFile", "enableTools"}
 
 // ValidSettingKeysForProvider returns the editable leaf keys for a provider id,
 // resolving its wire format from the registry or custom definition.
 func ValidSettingKeysForProvider(id string, custom *CustomProviderDefinition) []string {
-	if NormalizeProviderID(id) == string(BuiltInGeminiVertex) {
-		return append(append([]string(nil), vertexSettingKeys...), geminiSettingKeys...)
+	switch NormalizeProviderID(id) {
+	case string(BuiltInGeminiVertex):
+		return dedupeSettingKeys(vertexSettingKeys, geminiSettingKeys)
+	case string(BuiltInGeminiEnterprise):
+		return append([]string(nil), geminiEnterpriseSettingKeys...)
+	default:
+		return ValidSettingKeys(ProviderWireFormat(id, custom))
 	}
-	return ValidSettingKeys(ProviderWireFormat(id, custom))
+}
+
+func dedupeSettingKeys(groups ...[]string) []string {
+	seen := make(map[string]struct{})
+	var out []string
+	for _, g := range groups {
+		for _, k := range g {
+			if _, ok := seen[k]; ok {
+				continue
+			}
+			seen[k] = struct{}{}
+			out = append(out, k)
+		}
+	}
+	return out
 }

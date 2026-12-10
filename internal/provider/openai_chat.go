@@ -22,6 +22,7 @@ type OpenAIChatGenerator struct {
 	timeout         time.Duration
 	bearer          string
 	toolCallParsing config.ToolCallParsingMode
+	toolsDisabled   bool
 	// temperature is the effective default sent when a request does not carry
 	// its own. Nil means "send none" (let the server decide).
 	temperature *float64
@@ -42,6 +43,9 @@ type OpenAIChatConfig struct {
 	ToolCallParsing config.ToolCallParsingMode
 	Temperature     *float64
 	HTTPClient      *http.Client
+	// ToolsDisabled omits tool declarations from outgoing chat requests when
+	// providers.<id>.enableTools is explicitly false. Zero value keeps tools on.
+	ToolsDisabled bool
 	// ProviderID names the provider in stall errors.
 	ProviderID        string
 	ConnectTimeout    time.Duration
@@ -78,6 +82,7 @@ func NewOpenAIChatGenerator(cfg OpenAIChatConfig) (*OpenAIChatGenerator, error) 
 		timeout:           cfg.Timeout,
 		bearer:            cfg.Bearer,
 		toolCallParsing:   parseMode,
+		toolsDisabled:     cfg.ToolsDisabled,
 		temperature:       cfg.Temperature,
 		providerID:        cfg.ProviderID,
 		connectTimeout:    cfg.ConnectTimeout,
@@ -96,8 +101,17 @@ func (g *OpenAIChatGenerator) DebugWireRequest(req *GenerateRequest) ([]byte, er
 	if req.Model != "" {
 		model = req.Model
 	}
-	chatReq := BuildOpenAIChatRequest(req, model, g.toolCallParsing, g.temperature)
+	chatReq := BuildOpenAIChatRequest(g.effectiveRequest(req), model, g.toolCallParsing, g.temperature)
 	return json.MarshalIndent(chatReq, "", "  ")
+}
+
+func (g *OpenAIChatGenerator) effectiveRequest(req *GenerateRequest) *GenerateRequest {
+	if !g.toolsDisabled || req == nil || len(req.Tools) == 0 {
+		return req
+	}
+	cp := *req
+	cp.Tools = nil
+	return &cp
 }
 
 // GenerateContentStream implements ContentGenerator.
@@ -117,13 +131,14 @@ func (g *OpenAIChatGenerator) GenerateContentStream(
 		model = req.Model
 	}
 
-	chatReq := BuildOpenAIChatRequest(req, model, g.toolCallParsing, g.temperature)
+	effReq := g.effectiveRequest(req)
+	chatReq := BuildOpenAIChatRequest(effReq, model, g.toolCallParsing, g.temperature)
 	body, err := encodeChatRequestBody(chatReq)
 	if err != nil {
 		return nil, fmt.Errorf("encode openai request: %w", err)
 	}
 
-	requireArgs := toolsRequiringArgs(req.Tools)
+	requireArgs := toolsRequiringArgs(effReq.Tools)
 
 	ch := make(chan StreamResponse)
 	go func() {

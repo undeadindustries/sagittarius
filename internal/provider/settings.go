@@ -3,6 +3,7 @@ package provider
 import (
 	"encoding/json"
 	"fmt"
+	"os"
 	"slices"
 	"strconv"
 	"strings"
@@ -577,6 +578,11 @@ func ActiveModelsFor(settings *config.Settings, providerID string) []string {
 	if inst == nil && id == string(config.BuiltInGeminiVertex) {
 		return nil
 	}
+	// Gemini Enterprise needs an Engine / App ID before it can answer requests,
+	// so hide it from model pickers until configured in settings or env.
+	if id == string(config.BuiltInGeminiEnterprise) && !isGeminiEnterpriseConfigured(inst) {
+		return nil
+	}
 	endpoint, err := ResolveEndpointForProvider(settings, id)
 	if err != nil {
 		return nil
@@ -610,6 +616,15 @@ func InstanceSettingValues(settings *config.Settings, providerID string) map[str
 	}
 	if inst.Location != "" {
 		out["location"] = inst.Location
+	}
+	if inst.Engine != "" {
+		out["engine"] = inst.Engine
+	}
+	if inst.Assistant != "" {
+		out["assistant"] = inst.Assistant
+	}
+	if inst.Collection != "" {
+		out["collection"] = inst.Collection
 	}
 	if inst.CredentialsFile != "" {
 		out["credentialsFile"] = inst.CredentialsFile
@@ -710,13 +725,21 @@ func ApplyProviderSetting(settings *config.Settings, providerID, key, value stri
 	if err != nil {
 		return err
 	}
-	if err := assignInstanceSetting(cfg, key, value); err != nil {
+	if err := assignInstanceSetting(canonical, cfg, key, value); err != nil {
 		return err
 	}
 	return setProviderInstance(settings, canonical, cfg)
 }
 
-func assignInstanceSetting(cfg *config.ProviderInstanceConfig, key, value string) error {
+func isGeminiEnterpriseConfigured(inst *config.ProviderInstanceConfig) bool {
+	if inst != nil && strings.TrimSpace(inst.Engine) != "" {
+		return true
+	}
+	return strings.TrimSpace(os.Getenv(envGeminiEnterpriseEngine)) != "" ||
+		strings.TrimSpace(os.Getenv(envGeminiEnterpriseAppID)) != ""
+}
+
+func assignInstanceSetting(providerID string, cfg *config.ProviderInstanceConfig, key, value string) error {
 	switch key {
 	case "model":
 		cfg.Model = value
@@ -728,15 +751,46 @@ func assignInstanceSetting(cfg *config.ProviderInstanceConfig, key, value string
 		}
 		cfg.WorkspaceID = strings.TrimSpace(value)
 	case "project":
-		if err := ValidateVertexProject(value); err != nil {
+		if providerID == string(config.BuiltInGeminiEnterprise) {
+			if value != "" {
+				if err := ValidateEnterpriseSegment("project", value); err != nil {
+					return err
+				}
+			}
+		} else if err := ValidateVertexProject(value); err != nil {
 			return err
 		}
 		cfg.Project = value
 	case "location":
-		if err := ValidateVertexLocation(value); err != nil {
+		if providerID == string(config.BuiltInGeminiEnterprise) {
+			if err := ValidateEnterpriseLocation(value); err != nil {
+				return err
+			}
+		} else if err := ValidateVertexLocation(value); err != nil {
 			return err
 		}
 		cfg.Location = value
+	case "engine":
+		if value != "" {
+			if err := ValidateEnterpriseSegment("engine", value); err != nil {
+				return err
+			}
+		}
+		cfg.Engine = value
+	case "assistant":
+		if value != "" {
+			if err := ValidateEnterpriseSegment("assistant", value); err != nil {
+				return err
+			}
+		}
+		cfg.Assistant = value
+	case "collection":
+		if value != "" {
+			if err := ValidateEnterpriseSegment("collection", value); err != nil {
+				return err
+			}
+		}
+		cfg.Collection = value
 	case "credentialsFile":
 		path, err := ExpandCredentialsPath(value)
 		if err != nil {
