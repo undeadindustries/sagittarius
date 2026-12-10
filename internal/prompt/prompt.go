@@ -123,6 +123,9 @@ type Options struct {
 	// prompt and Personality and Variant are ignored. The runner loads the
 	// file; this package never touches the filesystem.
 	CustomBody string
+	// ToolsDisabled omits client-side workspace tool instructions, available-tool
+	// listings, and tool-invocation mandates when the active provider disables tools.
+	ToolsDisabled bool
 }
 
 // Environment is what the model would otherwise spend its first tool calls
@@ -153,7 +156,11 @@ func renderEnvironment(opts Options) string {
 	}
 	header += "."
 	if inRepo {
-		header += " Git status may be out of date; run `git status` for the current state."
+		if opts.ToolsDisabled {
+			header += " Git status may be out of date."
+		} else {
+			header += " Git status may be out of date; run `git status` for the current state."
+		}
 	}
 	lines := []string{"## Environment", header}
 	addField := func(label, value string) {
@@ -179,10 +186,35 @@ func renderEnvironment(opts Options) string {
 	return join(lines...)
 }
 
-const commandPresentationRules = "## Presenting Commands to the User\n" +
+const commandPresentationRulesBase = "## Presenting Commands to the User\n" +
 	"- When giving commands for the user to run manually, ALWAYS put them inside markdown fenced code blocks (```bash ... ```). Keep lines under ~80 columns when practical.\n" +
-	"- For commands that exceed ~80 columns, break them across lines at token boundaries using trailing backslash (`\\`) continuations or write a short multi-line script. NEVER assume or tell the user their terminal will soft-wrap long lines cleanly — Sagittarius hard-wraps terminal output to terminal width, which copies with literal newlines and breaks pasted commands.\n" +
+	"- For commands that exceed ~80 columns, break them across lines at token boundaries using trailing backslash (`\\`) continuations or write a short multi-line script. NEVER assume or tell the user their terminal will soft-wrap long lines cleanly — Sagittarius hard-wraps terminal output to terminal width, which copies with literal newlines and breaks pasted commands."
+
+const commandPresentationRules = commandPresentationRulesBase + "\n" +
 	"- Prefer executing commands directly via `" + tools.ShellToolName + "` over asking the user to copy and paste them."
+
+func renderCommandPresentationRules(toolsDisabled bool) string {
+	if toolsDisabled {
+		return commandPresentationRulesBase
+	}
+	return commandPresentationRules
+}
+
+const toolsDisabledDirective = "Client-side workspace tools are disabled for this provider. " +
+	"Work from the conversation and any `@file` or `@skill:` context attached by the user, " +
+	"and provide complete code blocks, diffs, or shell commands directly in your reply. " +
+	"Never fabricate tool calls or claim to have edited files or executed commands."
+
+func toolsDisabledSection(heading string) string {
+	return join(
+		heading,
+		"",
+		toolsDisabledDirective,
+		"",
+		"- Base every answer on the supplied context; if required files, outputs, or versions are missing, state what is needed or ask one clarifying question rather than guessing.",
+		"- Provide complete, self-contained code or patches without elision placeholders (`// ... existing code ...`), and include exact verification commands for the user to run.",
+	)
+}
 
 // Build returns the system prompt base (without user memory or mode suffix,
 // which the runner appends). A non-empty CustomBody replaces the personality
@@ -194,7 +226,7 @@ func Build(opts Options) string {
 	} else {
 		base = buildForPersonality(opts)
 	}
-	return joinSections([]string{base, renderEnvironment(opts), commandPresentationRules})
+	return joinSections([]string{base, renderEnvironment(opts), renderCommandPresentationRules(opts.ToolsDisabled)})
 }
 
 // renderIdentity builds the self-identification block. roleNoun completes the
@@ -228,6 +260,10 @@ func modelHonesty(id Identity) string {
 // questions, which stays last (highest recency) as in every built-in prompt.
 func customPrompt(opts Options) string {
 	sections := []string{opts.CustomBody, modelHonesty(opts.Identity)}
+	if opts.ToolsDisabled {
+		sections = append(sections, toolsDisabledSection("## Workflow"))
+		return joinSections(sections)
+	}
 	if opts.SkillsAvailable {
 		sections = append(sections, skillsGuidance())
 	}

@@ -151,6 +151,7 @@ func (r *Runner) generateCompact(ctx context.Context, before []memoryLine) (stri
 		Messages: []provider.Message{
 			{Role: provider.RoleUser, Parts: []provider.Part{{Text: prompt}}},
 		},
+		OneShot: true,
 	}
 
 	ch, err := gen.GenerateContentStream(ctx, req)

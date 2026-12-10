@@ -168,6 +168,13 @@ func NewApp(cfg AppConfig) *App {
 			ScreenReader: cfg.ScreenReader,
 		},
 	}
+	if cfg.Runner != nil {
+		if eff := app.effectiveSettings(); eff != nil && strings.TrimSpace(eff.ActiveProvider()) != "" {
+			if ep, err := provider.ResolveEndpointConfig(eff); err == nil {
+				cfg.Runner.SetToolsEnabled(ep.ToolsEnabled)
+			}
+		}
+	}
 	app.status.Detail = systemPromptStatusDetail(cfg.Runner, app.effectiveSettings())
 	app.readOnlySetting = config.ResolveReadOnly(app.effectiveSettings(), false)
 	app.deps.Hooks = &appHooks{app: app}
@@ -924,6 +931,7 @@ func (h *appHooks) RebuildRunner(ctx context.Context) (string, string, error) {
 	// Propagate merged settings and provider default atomically so RebuildRunner
 	// triggers a single system prompt rebuild instead of three.
 	h.app.runner.ApplyEndpointState(effectiveSettings, endpoint.Model)
+	h.app.runner.SetToolsEnabled(endpoint.ToolsEnabled)
 	h.app.runner.SyncRecorderPersonaPreset()
 
 	// A /settings save routes here, so built-in tool toggles

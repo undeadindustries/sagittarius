@@ -206,6 +206,10 @@ type RunnerConfig struct {
 	// OmitSessionTools skips goal/grill/task/save_memory registration. The
 	// goal evaluator must not mutate goal state or spawn children.
 	OmitSessionTools bool
+	// ToolsDisabled omits client-side tool declarations from outbound requests
+	// and replaces tool-calling instructions in the system prompt and mode
+	// suffixes with advisory guidance. Defaults to false (tools enabled).
+	ToolsDisabled bool
 }
 
 // Runner orchestrates conversation history and provider streaming for the agent loop.
@@ -226,9 +230,13 @@ type Runner struct {
 	// the only source of the inspection gate: it is set deliberately, by
 	// /readonly on or --read-only, never inferred from what the user said.
 	readOnlyPosture bool
-	settingsMu      sync.RWMutex
-	settings        *config.Settings
-	modeState       *modes.State
+	// toolsDisabled omits client-side tool declarations and switches prompt/mode
+	// text to advisory-only guidance when the active endpoint disables tools.
+	// Guarded by modelMu.
+	toolsDisabled bool
+	settingsMu    sync.RWMutex
+	settings      *config.Settings
+	modeState     *modes.State
 	// system is the full system instruction sent to the provider:
 	// systemBase + mode suffix. systemBase is the personality prompt + memory.
 	// memory is the AGENTS.md content alone (re-composed on rebuild). All three
@@ -573,6 +581,12 @@ func NewRunner(cfg RunnerConfig) (*Runner, error) {
 	if providerDefault == "" {
 		providerDefault = cfg.Model
 	}
+	toolsDisabled := cfg.ToolsDisabled
+	if !toolsDisabled {
+		if disabled, ok := settingsToolsDisabled(cfg.Settings); ok {
+			toolsDisabled = disabled
+		}
+	}
 
 	runner := &Runner{
 		runtime:               cfg.Runtime,
@@ -580,6 +594,7 @@ func NewRunner(cfg RunnerConfig) (*Runner, error) {
 		model:                 cfg.Model,
 		providerDefaultModel:  providerDefault,
 		modelPinned:           cfg.ModelPinned,
+		toolsDisabled:         toolsDisabled,
 		settings:              cfg.Settings,
 		modeState:             modes.NewState(cfg.InitialMode),
 		memory:                memory,
@@ -907,17 +922,68 @@ func (r *Runner) ResetModelScopedTelemetry() {
 	r.prefixDet.noteExpectedBreak("model-switch")
 }
 
+// ToolsEnabled reports whether client-side workspace tools are enabled for
+// outbound requests on this runner.
+func (r *Runner) ToolsEnabled() bool {
+	return r.toolsEnabled()
+}
+
+func (r *Runner) toolsEnabled() bool {
+	if r == nil {
+		return true
+	}
+	r.modelMu.RLock()
+	defer r.modelMu.RUnlock()
+	return !r.toolsDisabled
+}
+
+// SetToolsEnabled enables or disables client-side tool declarations and
+// tool-referencing system-prompt instructions on this runner. When the state
+// changes, the system prompt and mode suffix are rebuilt immediately.
+func (r *Runner) SetToolsEnabled(enabled bool) {
+	if r == nil {
+		return
+	}
+	disabled := !enabled
+	r.modelMu.Lock()
+	changed := r.toolsDisabled != disabled
+	r.toolsDisabled = disabled
+	r.modelMu.Unlock()
+	if !changed {
+		return
+	}
+	r.prefixDet.noteExpectedBreak("tools-change")
+	r.rebuildSystem()
+}
+
+func settingsToolsDisabled(s *config.Settings) (disabled bool, ok bool) {
+	if s == nil || strings.TrimSpace(s.ActiveProvider()) == "" {
+		return false, false
+	}
+	if ep, err := provider.ResolveEndpointConfig(s); err == nil {
+		return !ep.ToolsEnabled, true
+	}
+	if inst := s.ProviderInstance(s.ActiveProvider()); inst != nil && inst.EnableTools != nil {
+		return !*inst.EnableTools, true
+	}
+	return false, false
+}
+
 // ApplyEndpointState atomically applies settings and providerDefault with a
 // single system-prompt rebuild (instead of rebuilding separately in SetSettings,
 // SetProviderDefaultModel, and RefreshModelFromMode).
 func (r *Runner) ApplyEndpointState(s *config.Settings, providerDefault string) {
 	providerDefault = strings.TrimSpace(providerDefault)
+	toolsDisabled, hasToolsState := settingsToolsDisabled(s)
 	r.prefixDet.noteExpectedBreak("settings-change")
 	r.settingsMu.Lock()
 	r.settings = s
 	r.settingsMu.Unlock()
 
 	r.modelMu.Lock()
+	if hasToolsState {
+		r.toolsDisabled = toolsDisabled
+	}
 	if providerDefault != "" {
 		r.providerDefaultModel = providerDefault
 	} else {
@@ -947,10 +1013,16 @@ func (r *Runner) ApplyEndpointState(s *config.Settings, providerDefault string) 
 // replaces the pointer atomically under settingsMu; s must be a fresh document
 // that the caller will not mutate afterwards (see settingsSnapshot's contract).
 func (r *Runner) SetSettings(s *config.Settings) {
+	toolsDisabled, hasToolsState := settingsToolsDisabled(s)
 	r.prefixDet.noteExpectedBreak("settings-change")
 	r.settingsMu.Lock()
 	r.settings = s
 	r.settingsMu.Unlock()
+	if hasToolsState {
+		r.modelMu.Lock()
+		r.toolsDisabled = toolsDisabled
+		r.modelMu.Unlock()
+	}
 	if !r.pinned() {
 		r.refreshModelFromMode()
 	} else {
@@ -1864,8 +1936,12 @@ func (r *Runner) currentRequestOverhead() int {
 	if raw <= 0 {
 		r.modelMu.RLock()
 		sys := r.system
+		toolsDisabled := r.toolsDisabled
 		r.modelMu.RUnlock()
-		decls := r.toolRegistry().ListDeclarationsForMode(r.InteractionMode())
+		var decls []provider.ToolDeclaration
+		if !toolsDisabled {
+			decls = r.toolRegistry().ListDeclarationsForMode(r.InteractionMode())
+		}
 		raw = contextmgmt.EstimateRequestOverhead(sys, decls)
 		if raw > 0 {
 			r.cachedRawOverhead.Store(int64(raw))
@@ -2039,6 +2115,7 @@ func (r *Runner) buildGenerateRequest() *provider.GenerateRequest {
 	r.modelMu.RLock()
 	model := r.model
 	system := r.system
+	toolsDisabled := r.toolsDisabled
 	r.modelMu.RUnlock()
 	settings := r.settingsSnapshot()
 	providerID := r.activeProviderID()
@@ -2069,11 +2146,15 @@ func (r *Runner) buildGenerateRequest() *provider.GenerateRequest {
 			})
 		}
 	}
+	var reqTools []provider.ToolDeclaration
+	if !toolsDisabled {
+		reqTools = r.toolRegistry().ListDeclarationsForMode(r.InteractionMode())
+	}
 	req := &provider.GenerateRequest{
 		Model:             model,
 		SystemInstruction: system,
 		Messages:          messages,
-		Tools:             r.toolRegistry().ListDeclarationsForMode(r.InteractionMode()),
+		Tools:             reqTools,
 	}
 	if targetWire == config.WireFormatAnthropic && settings != nil {
 		if inst := settings.ProviderInstance(providerID); inst != nil {
@@ -2391,6 +2472,7 @@ func (r *Runner) rebuildBasePrompt() {
 	r.modelMu.RLock()
 	model := r.model
 	memory := r.memory
+	toolsDisabled := r.toolsDisabled
 	r.modelMu.RUnlock()
 
 	settings := r.settingsSnapshot()
@@ -2399,9 +2481,10 @@ func (r *Runner) rebuildBasePrompt() {
 	toolNames := r.toolDeclarationNames()
 	customBody := r.customPromptBodyFor(config.ResolveCustomPrompt(settings, providerID, model))
 	base := prompt.Build(prompt.Options{
-		CustomBody:  customBody,
-		Personality: prompt.Personality(config.ResolvePersonality(settings, providerID, model)),
-		Variant:     prompt.Variant(config.ResolveVariant(settings, providerID, model)),
+		CustomBody:    customBody,
+		ToolsDisabled: toolsDisabled,
+		Personality:   prompt.Personality(config.ResolvePersonality(settings, providerID, model)),
+		Variant:       prompt.Variant(config.ResolveVariant(settings, providerID, model)),
 		Identity: prompt.Identity{
 			Model:        model,
 			ProviderName: r.providerDisplayName(providerID),
@@ -2434,6 +2517,7 @@ func (r *Runner) rebuildBasePrompt() {
 func (r *Runner) applyModeSystemSuffix() {
 	r.modelMu.RLock()
 	dirty := r.systemDirty
+	toolsEnabled := !r.toolsDisabled
 	r.modelMu.RUnlock()
 	if dirty {
 		r.rebuildBasePrompt()
@@ -2442,10 +2526,11 @@ func (r *Runner) applyModeSystemSuffix() {
 		r.modelMu.Lock()
 		r.system = r.systemBase
 		r.modelMu.Unlock()
+		r.cachedRawOverhead.Store(0)
 		return
 	}
 
-	suffix := modes.SystemPromptSuffix(r.InteractionMode(), r.sagittariusSettings())
+	suffix := modes.SystemPromptSuffixWithTools(r.InteractionMode(), r.sagittariusSettings(), toolsEnabled)
 	// Only inject the interrogation directive while actively grilling. Paused
 	// sessions must not steer the model to keep asking questions, and
 	// summarizing/complete sessions are past the interview phase.
@@ -2458,7 +2543,7 @@ func (r *Runner) applyModeSystemSuffix() {
 	// The scratchpad is the model's own note, so it sits below the charter (which
 	// says what the model is) and above constraints (which outrank everything).
 	// syncRenderedScratchpad copies live -> rendered at every rebuild point.
-	if pad := r.syncRenderedScratchpad(); pad != "" && r.scratchpadToolRegistered() {
+	if pad := r.syncRenderedScratchpad(); pad != "" && toolsEnabled && r.scratchpadToolRegistered() {
 		suffix = appendDirective(suffix, renderScratchpadDirective(pad))
 	}
 	// Standing session constraints go last (highest recency) in the suffix,
@@ -2475,7 +2560,11 @@ func (r *Runner) applyModeSystemSuffix() {
 	r.modelMu.RUnlock()
 
 	if roPosture {
-		suffix = appendDirective(suffix, "**CRITICAL:** You are currently in READ-ONLY INSPECTION MODE. Mutating tools (writing files, making configuration changes, running non-inspection shell commands) are disabled and will be rejected. You MUST NOT attempt to use them. A text-only report of your findings is a correct and complete turn. If the user asks for a change, tell them to run `/readonly off` (or switch to agent mode, which lifts it) — this posture is set deliberately and does not clear on its own. Never tell them to restart.")
+		if toolsEnabled {
+			suffix = appendDirective(suffix, "**CRITICAL:** You are currently in READ-ONLY INSPECTION MODE. Mutating tools (writing files, making configuration changes, running non-inspection shell commands) are disabled and will be rejected. You MUST NOT attempt to use them. A text-only report of your findings is a correct and complete turn. If the user asks for a change, tell them to run `/readonly off` (or switch to agent mode, which lifts it) — this posture is set deliberately and does not clear on its own. Never tell them to restart.")
+		} else {
+			suffix = appendDirective(suffix, "**CRITICAL:** You are currently in READ-ONLY INSPECTION MODE. Report findings from the supplied context only and do not propose mutating actions unless the user runs `/readonly off` (or switches to agent mode).")
+		}
 	}
 
 	r.modelMu.Lock()
@@ -2485,6 +2574,7 @@ func (r *Runner) applyModeSystemSuffix() {
 	}
 	r.system = base
 	r.modelMu.Unlock()
+	r.cachedRawOverhead.Store(0)
 }
 
 // appendDirective joins a system-prompt directive onto an accumulating suffix,
@@ -2538,6 +2628,9 @@ func (r *Runner) providerDisplayName(providerID string) string {
 // toolDeclarationNames lists the wire names of the registered tools for the
 // prompt's "Available Tools" section.
 func (r *Runner) toolDeclarationNames() []string {
+	if !r.toolsEnabled() {
+		return nil
+	}
 	decls := r.toolRegistry().ListDeclarationsForMode(r.InteractionMode())
 	names := make([]string, 0, len(decls))
 	for _, d := range decls {
@@ -3069,6 +3162,7 @@ func (r *Runner) consumeStream(
 	var modelText strings.Builder
 	var reasoningText strings.Builder
 	var res streamResult
+	toolsEnabled := r.toolsEnabled()
 	watch := newThinkingBudgetWatch(budget)
 	streamDone := false
 
@@ -3119,12 +3213,18 @@ func (r *Runner) consumeStream(
 				res.Usage = resp.Usage
 			}
 			if len(resp.ModelParts) > 0 {
-				res.ModelParts = resp.ModelParts
+				if toolsEnabled {
+					res.ModelParts = resp.ModelParts
+				} else {
+					res.ModelParts = stripFunctionCallParts(resp.ModelParts)
+				}
 			}
 			if resp.FinishReason != "" {
 				res.FinishReason = resp.FinishReason
 			}
-			res.ToolCalls = append(res.ToolCalls, resp.ToolCalls...)
+			if toolsEnabled {
+				res.ToolCalls = append(res.ToolCalls, resp.ToolCalls...)
+			}
 
 			for _, ev := range MapStreamResponse(resp) {
 				if ev.Type == ui.StreamDone {
@@ -3153,6 +3253,23 @@ func (r *Runner) consumeStream(
 	res.Text = modelText.String()
 	res.Reasoning = reasoningText.String()
 	return res, nil
+}
+
+func stripFunctionCallParts(parts []provider.Part) []provider.Part {
+	out := make([]provider.Part, 0, len(parts))
+	for _, p := range parts {
+		if p.FunctionCall != nil {
+			cp := p
+			cp.FunctionCall = nil
+			if cp.Text == "" && cp.Reasoning == "" && cp.InlineData == nil && len(cp.ThoughtSignature) == 0 && cp.RedactedThinking == "" {
+				continue
+			}
+			out = append(out, cp)
+			continue
+		}
+		out = append(out, p)
+	}
+	return out
 }
 
 // streamChunkHasContent reports whether a chunk carries generated content.

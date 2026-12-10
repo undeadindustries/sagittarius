@@ -66,11 +66,13 @@ func TestWithinCaps(t *testing.T) {
 }
 
 type fakeGenerator struct {
-	text string
-	err  error
+	text    string
+	err     error
+	lastReq *provider.GenerateRequest
 }
 
 func (f *fakeGenerator) GenerateContentStream(ctx context.Context, req *provider.GenerateRequest) (<-chan provider.StreamResponse, error) {
+	f.lastReq = req
 	if f.err != nil {
 		return nil, f.err
 	}
@@ -120,5 +122,8 @@ func TestRunModelEvaluator(t *testing.T) {
 	}
 	if !dec.Done || dec.Reason != "looks good" {
 		t.Errorf("unexpected decision: %+v", dec)
+	}
+	if gen.lastReq == nil || !gen.lastReq.OneShot {
+		t.Errorf("expected evaluator request OneShot=true, got %+v", gen.lastReq)
 	}
 }

@@ -119,6 +119,7 @@ func (r *Runner) generateTitle(ctx context.Context, userText, assistantText stri
 		Messages: []provider.Message{
 			{Role: provider.RoleUser, Parts: []provider.Part{{Text: prompt}}},
 		},
+		OneShot: true,
 	}
 
 	ch, err := gen.GenerateContentStream(ctx, req)

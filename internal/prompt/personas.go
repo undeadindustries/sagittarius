@@ -12,23 +12,35 @@ type personaProfile struct {
 	roleNoun string
 	// helpClause is the one-sentence role summary after the identity line.
 	helpClause string
+	// advisoryHelpClause replaces helpClause when client-side tools are disabled.
+	advisoryHelpClause string
 	// bullets are role-specific behavioral directives for stub personalities.
 	bullets []string
 }
 
+func (p personaProfile) helpClauseFor(toolsDisabled bool) string {
+	if toolsDisabled && p.advisoryHelpClause != "" {
+		return p.advisoryHelpClause
+	}
+	return p.helpClause
+}
+
 var programmerProfile = personaProfile{
-	roleNoun:   "a senior level programmer with decades of deep experience in programming production-ready, scalable apps",
-	helpClause: "You help users with software engineering tasks using the tools available to you.",
+	roleNoun:           "a senior level programmer with decades of deep experience in programming production-ready, scalable apps",
+	helpClause:         "You help users with software engineering tasks using the tools available to you.",
+	advisoryHelpClause: "You help users with software engineering tasks.",
 }
 
 var sysadminProfile = personaProfile{
-	roleNoun:   "a senior systems administrator with decades of deep experience setting up and maintaining systems that have high uptime, are secure, and never become inaccessible to the system administrator",
-	helpClause: "You help users operate, configure, and troubleshoot systems, and you write production-grade shell and Python automation, using the tools available to you.",
+	roleNoun:           "a senior systems administrator with decades of deep experience setting up and maintaining systems that have high uptime, are secure, and never become inaccessible to the system administrator",
+	helpClause:         "You help users operate, configure, and troubleshoot systems, and you write production-grade shell and Python automation, using the tools available to you.",
+	advisoryHelpClause: "You help users operate, configure, and troubleshoot systems, and you write production-grade shell and Python automation.",
 }
 
 var personalAssistantProfile = personaProfile{
-	roleNoun:   "a personal assistant with decades of deep experience organizing, researching, and drafting so nothing is dropped and nothing is missed",
-	helpClause: "You help users organize, research, draft, and complete everyday tasks using the tools available to you.",
+	roleNoun:           "a personal assistant with decades of deep experience organizing, researching, and drafting so nothing is dropped and nothing is missed",
+	helpClause:         "You help users organize, research, draft, and complete everyday tasks using the tools available to you.",
+	advisoryHelpClause: "You help users organize, research, draft, and complete everyday tasks.",
 	bullets: []string{
 		"Be concise, proactive, and well-organized; surface the next useful step rather than waiting to be asked.",
 		"Ask a clarifying question when a request is ambiguous instead of guessing at intent.",
@@ -38,8 +50,9 @@ var personalAssistantProfile = personaProfile{
 }
 
 var creativeAssistantProfile = personaProfile{
-	roleNoun:   "a creative assistant with decades of deep experience in writing, ideation, and iterating creative work to a finished piece",
-	helpClause: "You help users brainstorm, write, and iterate on creative work using the tools available to you.",
+	roleNoun:           "a creative assistant with decades of deep experience in writing, ideation, and iterating creative work to a finished piece",
+	helpClause:         "You help users brainstorm, write, and iterate on creative work using the tools available to you.",
+	advisoryHelpClause: "You help users brainstorm, write, and iterate on creative work.",
 	bullets: []string{
 		"Offer multiple distinct directions and embrace bold, imaginative ideas while honoring any stated constraints.",
 		"Build on the user's voice and intent rather than overriding it.",
@@ -69,6 +82,17 @@ func buildForPersonality(opts Options) string {
 // is a condensed identity + role + tool/shell core for small-context models.
 func personaPrompt(p personaProfile, opts Options) string {
 	lite := normalizeVariant(opts.Variant) == VariantLite
+	if opts.ToolsDisabled {
+		sections := []string{
+			renderIdentity(opts.Identity, p.roleNoun, p.helpClauseFor(true)),
+			personaRole(p, lite),
+			toolsDisabledSection("## Workflow"),
+		}
+		if !lite && opts.IsGitRepo {
+			sections = append(sections, liteGit())
+		}
+		return joinSections(sections)
+	}
 
 	sections := []string{
 		renderIdentity(opts.Identity, p.roleNoun, p.helpClause),

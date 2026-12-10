@@ -177,6 +177,7 @@ func newProviderSummarizer(
 			Model:             model,
 			SystemInstruction: systemInstruction,
 			Messages:          append([]provider.Message(nil), contents...),
+			OneShot:           true,
 		}
 		respCh, err := gen.GenerateContentStream(ctx, req)
 		if err != nil {

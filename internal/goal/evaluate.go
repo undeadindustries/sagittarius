@@ -115,6 +115,7 @@ func runModelEvaluator(ctx context.Context, objective string, gen provider.Conte
 		Messages: []provider.Message{
 			{Role: provider.RoleUser, Parts: []provider.Part{{Text: EvaluatorUserPrompt(objective, transcript, detContext)}}},
 		},
+		OneShot: true,
 	}
 
 	ch, err := gen.GenerateContentStream(ctx, req)

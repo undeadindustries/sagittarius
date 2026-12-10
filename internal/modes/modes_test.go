@@ -230,6 +230,49 @@ func TestSystemPromptSuffixBuiltinReadOnlyModes(t *testing.T) {
 	}
 }
 
+func TestSystemPromptSuffixWithToolsDisabled(t *testing.T) {
+	t.Parallel()
+
+	plan := SystemPromptSuffixWithTools(ModePlan, nil, false)
+	if plan == "" || !strings.Contains(plan, "Markdown implementation plan") {
+		t.Fatalf("tools-disabled plan suffix = %q, want direct Markdown plan instruction", plan)
+	}
+	for _, forbidden := range []string{"present_plan", "docs/plans", "write_file", "run_shell_command"} {
+		if strings.Contains(plan, forbidden) {
+			t.Errorf("tools-disabled plan suffix must not mention %q:\n%s", forbidden, plan)
+		}
+	}
+
+	ask := SystemPromptSuffixWithTools(ModeAsk, nil, false)
+	if ask == "" || !strings.Contains(ask, "Ask mode ACTIVE") {
+		t.Fatalf("tools-disabled ask suffix = %q, want Ask mode framing", ask)
+	}
+	for _, forbidden := range []string{"read_file", "grep_search", "list_directory", "find_symbol", "google_web_search", "web_fetch"} {
+		if strings.Contains(ask, forbidden) {
+			t.Errorf("tools-disabled ask suffix must not mention %q:\n%s", forbidden, ask)
+		}
+	}
+
+	for _, mode := range []Mode{ModeAgent, ModeDebug} {
+		if got := SystemPromptSuffixWithTools(mode, nil, false); got != "" {
+			t.Errorf("SystemPromptSuffixWithTools(%s, nil, false) = %q, want empty", mode, got)
+		}
+	}
+
+	cfg := &config.SagittariusSettings{
+		Modes: &config.SagittariusModes{
+			Plan: &config.SagittariusModeConfig{SystemPromptSuffix: "Custom plan note."},
+		},
+	}
+	withCustom := SystemPromptSuffixWithTools(ModePlan, cfg, false)
+	if !strings.Contains(withCustom, "Custom plan note.") || strings.Contains(withCustom, "present_plan") {
+		t.Fatalf("tools-disabled custom plan suffix = %q", withCustom)
+	}
+	if got, want := SystemPromptSuffix(ModePlan, cfg), SystemPromptSuffixWithTools(ModePlan, cfg, true); got != want {
+		t.Fatalf("SystemPromptSuffix != SystemPromptSuffixWithTools(..., true)")
+	}
+}
+
 func TestParseMode(t *testing.T) {
 	t.Parallel()
 

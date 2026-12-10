@@ -16,6 +16,18 @@ func buildProgrammerPrompt(opts Options) string {
 
 // programmerLite is a faithful port of the fork snippets.local.ts buildCorePrompt.
 func programmerLite(opts Options) string {
+	if opts.ToolsDisabled {
+		sections := []string{
+			renderIdentity(opts.Identity, programmerProfile.roleNoun, programmerProfile.helpClauseFor(true)),
+			toolsDisabledSection("## Workflow"),
+			liteScope(),
+			liteAdvisoryEditRules(),
+		}
+		if opts.IsGitRepo {
+			sections = append(sections, liteGit())
+		}
+		return joinSections(sections)
+	}
 	sections := []string{
 		renderIdentity(opts.Identity, programmerProfile.roleNoun, programmerProfile.helpClause),
 	}
@@ -72,8 +84,34 @@ func liteEditRules() string {
 	)
 }
 
+func liteAdvisoryEditRules() string {
+	return join(
+		"## Editing Rules",
+		"",
+		"- Make one logical change at a time. Do not combine unrelated changes.",
+		"- Preserve existing code style, indentation, and conventions.",
+		"- Pick types that represent the domain exactly, and validate inputs at boundaries.",
+		"- Never suppress linter or type-checker warnings; fix the cause.",
+		"- Add or update tests for every change, creating a test file when none exists.",
+		"- Add comments sparingly: explain *why*, not *what*. Never use comments to talk to the user or describe your changes.",
+		"- Do not edit comments that are separate from the code you are changing.",
+	)
+}
+
 // programmerFull is adapted from the fork snippets.ts; references only real tools.
 func programmerFull(opts Options) string {
+	if opts.ToolsDisabled {
+		sections := []string{
+			fullPreamble(opts),
+			fullCoreMandates(),
+			toolsDisabledSection("# Primary Workflow"),
+			fullAdvisoryOperationalGuidelines(),
+		}
+		if opts.IsGitRepo {
+			sections = append(sections, liteGit())
+		}
+		return joinSections(sections)
+	}
 	sections := []string{
 		fullPreamble(opts),
 		fullCoreMandates(),
@@ -95,7 +133,7 @@ func programmerFull(opts Options) string {
 
 func fullPreamble(opts Options) string {
 	return join(
-		renderIdentity(opts.Identity, programmerProfile.roleNoun, programmerProfile.helpClause),
+		renderIdentity(opts.Identity, programmerProfile.roleNoun, programmerProfile.helpClauseFor(opts.ToolsDisabled)),
 		"",
 		"Your primary goal is to help the user safely, effectively, and with high-quality, idiomatic code.",
 	)
@@ -227,6 +265,19 @@ func fullOperationalGuidelines(editEnabled, memoryEnabled, scratchpadEnabled, wa
 		"- **Confirmation Protocol:** If a tool call is declined or cancelled, respect the decision immediately. Do not re-attempt or negotiate unless the user explicitly directs you to.",
 		memory+workingMemoryBullets(scratchpadEnabled),
 		toolInvocationMandate(editEnabled),
+	)
+}
+
+func fullAdvisoryOperationalGuidelines() string {
+	return join(
+		"# Operational Guidelines",
+		"",
+		"## Tone and Style",
+		"- **High-Signal Output:** Focus on intent and technical rationale. Avoid conversational filler and apologies.",
+		"- **Concise & Direct:** Adopt a professional, direct tone suitable for a CLI environment.",
+		"- **Scope Discipline:** Do not expand beyond the clear scope of the request without confirming first. If asked *how* to do something, explain first — do not implement until directed.",
+		"- **Formatting:** Use GitHub-flavored Markdown. Responses are rendered in monospace.",
+		"- **Handling Inability:** If unable or unwilling to fulfill a request, state so briefly without excessive justification. Offer alternatives if appropriate.",
 	)
 }
 

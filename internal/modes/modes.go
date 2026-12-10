@@ -201,15 +201,23 @@ func globalDefault(cfg *config.SagittariusSettings) string {
 	return strings.TrimSpace(cfg.DefaultModel)
 }
 
-// SystemPromptSuffix returns an optional suffix for the active mode. Built-in
-// read-only guidance applies when no custom suffix is configured.
+// SystemPromptSuffix returns an optional suffix for the active mode assuming
+// client-side workspace tools are enabled. Built-in read-only guidance applies
+// alongside any custom suffix configured on cfg.
 func SystemPromptSuffix(mode Mode, cfg *config.SagittariusSettings) string {
+	return SystemPromptSuffixWithTools(mode, cfg, true)
+}
+
+// SystemPromptSuffixWithTools returns an optional suffix for the active mode,
+// selecting tool-aware or tool-disabled built-in guidance according to
+// toolsEnabled while preserving any user-configured mode suffix on cfg.
+func SystemPromptSuffixWithTools(mode Mode, cfg *config.SagittariusSettings, toolsEnabled bool) string {
 	custom := ""
 	mc := modeConfig(cfg, mode)
 	if mc != nil {
 		custom = strings.TrimSpace(mc.SystemPromptSuffix)
 	}
-	builtin := builtinModeSuffix(mode)
+	builtin := builtinModeSuffix(mode, toolsEnabled)
 	switch {
 	case builtin != "" && custom != "":
 		return builtin + "\n\n" + custom
@@ -220,7 +228,24 @@ func SystemPromptSuffix(mode Mode, cfg *config.SagittariusSettings) string {
 	}
 }
 
-func builtinModeSuffix(mode Mode) string {
+func builtinModeSuffix(mode Mode, toolsEnabled bool) string {
+	if !toolsEnabled {
+		switch mode {
+		case ModePlan:
+			return "**CRITICAL: Plan mode ACTIVE** — you are in a read-only planning phase.\n\n" +
+				"Client-side workspace tools are disabled. Work from the conversation and any `@file` or `@skill:` context attached by the user, and state any unverified assumptions or ask one targeted clarifying question if critical context is missing.\n\n" +
+				"Present the complete, structured Markdown implementation plan directly in your reply (covering scope, affected files, step-by-step changes, and verification steps). " +
+				"When you receive plan feedback, return an updated Markdown plan incorporating every comment."
+		case ModeAsk:
+			return "**CRITICAL: Ask mode ACTIVE** — read-only Q&A.\n\n" +
+				"Answer questions directly from the conversation and any `@file` or `@skill:` context provided by the user. " +
+				"If required files or details are missing from context, state what is needed rather than guessing. " +
+				"Do not claim to have modified files or executed commands.\n\n" +
+				"Switch to agent mode when you want implementation diffs or code changes."
+		default:
+			return ""
+		}
+	}
 	switch mode {
 	case ModePlan:
 		return "**CRITICAL: Plan mode ACTIVE** — you are in a read-only planning phase.\n\n" +
