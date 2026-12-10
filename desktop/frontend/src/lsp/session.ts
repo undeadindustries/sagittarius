@@ -82,10 +82,24 @@ export interface LspClientHandle {
   disconnect(): void;
 }
 
+/** Live state of an already-open workspace file tab (opaque view keeps session.ts CM-free). */
+export interface LspOpenFileSnapshot {
+  view: unknown;
+  readOnly: boolean;
+  lspTooLarge: boolean;
+}
+
 export interface LspClientInit {
+  ref: FSRef;
   rootUri: string;
   /** Opens a document for cross-file navigation; resolves to its editor view or null. */
   displayFile(uri: string): Promise<unknown>;
+  /** Opens a workspace-relative file as a pinned tab; resolves to its editor view or null. */
+  openFile(relPath: string): Promise<unknown>;
+  /** Returns live state for an already-open workspace file, or null if not open. */
+  getOpenFile(relPath: string): LspOpenFileSnapshot | null;
+  /** Shows a brief user-facing notice or error toast. */
+  showNotice(message: string, isError?: boolean): void;
 }
 
 export type LspClientFactory = (init: LspClientInit) => LspClientHandle;
@@ -103,6 +117,10 @@ export interface LspDocBinding {
   hasFocus(): boolean;
   /** Opens another workspace file in the editor; resolves to its view or null. */
   openFile(relPath: string): Promise<unknown>;
+  /** Returns live state for an already-open workspace file, or null if not open. */
+  getOpenFile?(relPath: string): LspOpenFileSnapshot | null;
+  /** Shows a brief user-facing notice or error toast. */
+  showNotice?(message: string, isError?: boolean): void;
   /**
    * The document grew past what one LSP message may carry, so the transport
    * refused to send it. The tab must unbind itself (close(), drop the
@@ -574,8 +592,12 @@ export class LspSessionManager {
     let client: LspClientHandle;
     try {
       client = this.createClient({
+        ref: session.ref,
         rootUri: res.rootUri,
         displayFile: (uri) => this.displayFile(session, uri),
+        openFile: (relPath) => this.openRelFile(session, relPath),
+        getOpenFile: (relPath) => this.pickBinding(session)?.getOpenFile?.(relPath) ?? null,
+        showNotice: (message, isError) => this.showNotice(session, message, isError),
       });
     } catch (err) {
       this.stopSession(session);
@@ -722,6 +744,21 @@ export class LspSessionManager {
       return Promise.resolve(null);
     }
     return target ? target.openFile(rel) : Promise.resolve(null);
+  }
+
+  private openRelFile(session: Session, relPath: string): Promise<unknown> {
+    const target = this.pickBinding(session);
+    return target ? target.openFile(relPath) : Promise.resolve(null);
+  }
+
+  private showNotice(session: Session, message: string, isError?: boolean): void {
+    const target = this.pickBinding(session);
+    if (!target) return;
+    if (target.showNotice) {
+      target.showNotice(message, isError);
+      return;
+    }
+    this.flash(target, { kind: isError ? "error" : "info", text: message });
   }
 
   private pickBinding(session: Session): LspDocBinding | null {

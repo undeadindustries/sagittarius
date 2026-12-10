@@ -11,16 +11,21 @@ import type { EditorState, StateEffect } from "@codemirror/state";
 import type { FSRef } from "../types.ts";
 import type { LspSessionManager } from "./session.ts";
 
-export type { LspDocBinding, LspStatus, LspStatusKind } from "./session.ts";
+export type { LspDocBinding, LspOpenFileSnapshot, LspStatus, LspStatusKind } from "./session.ts";
 
 /** What an editor tab needs from its workspace to join a language session. */
 export interface EditorLspHost {
   readonly ref: FSRef;
   /**
    * Opens a workspace-relative file as an editor tab (cross-file go to
-   * definition) and resolves to its CodeMirror view once loaded, or null.
+   * definition, references, rename) and resolves to its CodeMirror view once
+   * loaded, or null.
    */
   openFile(relPath: string): Promise<unknown>;
+  /** Returns live state for an already-open workspace file, or null if not open. */
+  getOpenFile?(relPath: string): import("./session.ts").LspOpenFileSnapshot | null;
+  /** Shows a brief user-facing notice or error toast. */
+  showNotice?(message: string, isError?: boolean): void;
 }
 
 /** Subset of the session manager the editor uses. */

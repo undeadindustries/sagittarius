@@ -3957,14 +3957,37 @@ export class WorkspaceController {
       },
       lsp: {
         ref: pinnedRef,
-        // Cross-file go to definition: only within the workspace this editor
-        // belongs to, and only while that workspace is the active one.
+        // Cross-file go to definition / references / rename: only within the
+        // workspace this editor belongs to, and only while that workspace is active.
         openFile: (rel) => {
           if (this.currentWorkspaceKey() !== wsKey) return Promise.resolve(null);
           const targetGroup = this.rightPanel.getFocusedGroup();
           this.openWorkspaceFile(rel, true, undefined, targetGroup);
           const target = this.workspaceFileEditors.get(wsKey)?.get(`${targetGroup}:${rel}`);
           return target ? target.waitForView(LSP_OPEN_FILE_TIMEOUT_MS) : Promise.resolve(null);
+        },
+        getOpenFile: (rel) => {
+          if (this.currentWorkspaceKey() !== wsKey) return null;
+          const editors = this.workspaceFileEditors.get(wsKey);
+          if (!editors) return null;
+          const focusedGroup = this.rightPanel.getFocusedGroup();
+          const preferred = editors.get(`${focusedGroup}:${rel}`);
+          let match: FileEditorTab | undefined = preferred;
+          let lspTooLarge = preferred ? preferred.isLspTooLarge() : false;
+          for (const tab of editors.values()) {
+            if (tab.relPath !== rel) continue;
+            if (!match) match = tab;
+            if (tab.isLspTooLarge()) lspTooLarge = true;
+          }
+          if (!match) return null;
+          return {
+            view: match.getEditorTarget(),
+            readOnly: match.isReadOnlyBuffer(),
+            lspTooLarge,
+          };
+        },
+        showNotice: (msg, isError) => {
+          this.showToast(msg, Boolean(isError));
         },
       },
     });

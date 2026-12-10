@@ -317,6 +317,10 @@ export class FileEditorTab implements PanelBodyTab, FileDocumentView {
     return this.document.isBinaryBuffer();
   }
 
+  public isLspTooLarge(): boolean {
+    return this.lspTooLarge;
+  }
+
   public getBufferSnapshot(): FileDocumentSnapshot | null {
     return this.document.getBufferSnapshot();
   }
@@ -852,6 +856,10 @@ export class FileEditorTab implements PanelBodyTab, FileDocumentView {
       },
       hasFocus: () => view.hasFocus,
       openFile: (rel) => host.openFile(rel),
+      ...(host.getOpenFile ? { getOpenFile: (rel: string) => host.getOpenFile?.(rel) ?? null } : {}),
+      ...(host.showNotice
+        ? { showNotice: (message: string, isError?: boolean) => host.showNotice?.(message, isError) }
+        : {}),
       onTooLarge: () => {
         if (this.lspBinding !== binding || this.view !== view) return;
         this.lspTooLarge = true;

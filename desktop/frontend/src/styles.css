@@ -2755,6 +2755,128 @@ mark.sag-fuzzy-hit {
   color: var(--sag-accent);
 }
 
+/* Cmd/Ctrl-click jump-to-definition hover cursor cue (lsp/manager.ts) */
+.sag-lsp-mod-hover .cm-content {
+  cursor: pointer;
+}
+
+/* LSP Find References bottom panel (lsp/references.ts) */
+.sag-lsp-refs-panel {
+  display: flex;
+  flex-direction: column;
+  max-height: 14rem;
+  border-top: 1px solid var(--sag-border);
+  background-color: var(--sag-bg-sidebar);
+  color: var(--bs-body-color);
+  font-size: 0.78rem;
+  outline: none;
+}
+
+.sag-lsp-refs-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  padding: 0.25rem 0.6rem;
+  background-color: var(--sag-bg-surface);
+  border-bottom: 1px solid var(--sag-border);
+  flex-shrink: 0;
+}
+
+.sag-lsp-refs-title {
+  font-weight: 600;
+  font-size: 0.74rem;
+  color: var(--bs-body-color);
+}
+
+.sag-lsp-refs-close {
+  border: none;
+  background: transparent;
+  color: var(--bs-secondary-color);
+  font-size: 1rem;
+  line-height: 1;
+  padding: 0.1rem 0.35rem;
+  border-radius: 0.2rem;
+  cursor: pointer;
+}
+
+.sag-lsp-refs-close:hover,
+.sag-lsp-refs-close:focus-visible {
+  background-color: var(--sag-bg-elevated);
+  color: var(--bs-body-color);
+}
+
+.sag-lsp-refs-list {
+  overflow-y: auto;
+  flex: 1 1 auto;
+  min-height: 0;
+  padding: 0.2rem 0;
+}
+
+.sag-lsp-refs-group-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  padding: 0.2rem 0.6rem;
+  font-size: 0.74rem;
+  font-weight: 600;
+  color: var(--bs-secondary-color);
+  background-color: var(--sag-bg-surface);
+}
+
+.sag-lsp-refs-group-path {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sag-lsp-refs-group-count {
+  flex-shrink: 0;
+  font-size: 0.68rem;
+  padding: 0.05rem 0.4rem;
+  border-radius: 999px;
+  background-color: var(--sag-bg-elevated);
+  color: var(--bs-body-color);
+}
+
+.sag-lsp-refs-row {
+  display: flex;
+  align-items: baseline;
+  gap: 0.6rem;
+  width: 100%;
+  border: none;
+  background: transparent;
+  color: var(--bs-body-color);
+  text-align: left;
+  padding: 0.2rem 0.75rem 0.2rem 1.1rem;
+  cursor: pointer;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: var(--sag-code-font-size, 0.75rem);
+  line-height: 1.45;
+}
+
+.sag-lsp-refs-row:hover {
+  background-color: rgba(168, 85, 247, 0.16);
+}
+
+.sag-lsp-refs-row-active {
+  background-color: rgba(168, 85, 247, 0.28);
+}
+
+.sag-lsp-refs-loc {
+  flex-shrink: 0;
+  min-width: 3.5rem;
+  color: var(--sag-accent);
+}
+
+.sag-lsp-refs-preview {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--bs-body-color);
+}
+
 .sag-editor-host {
   flex: 1 1 auto;
   min-height: 0;
