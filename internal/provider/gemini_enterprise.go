@@ -67,8 +67,11 @@ const (
 	maxEnterpriseUnexpectedPreviewBytes = 256
 	maxSanitizedToolNameLen             = 32
 	fallbackSanitizedToolName           = "tool"
-	enterpriseConnectionTestTimeout     = 20 * time.Second
-	enterpriseDefaultContextWindow      = 1_048_576
+	// Discovery Engine :streamAssist runs server-side session creation, model
+	// inference, and suggested-question generation before closing the JSON
+	// array, which can exceed 20s on a cold app or thinking model.
+	enterpriseConnectionTestTimeout = 60 * time.Second
+	enterpriseDefaultContextWindow  = 1_048_576
 
 	openSagittariusToolCallTag  = "<sagittarius_tool_call>"
 	closeSagittariusToolCallTag = "</sagittarius_tool_call>"
