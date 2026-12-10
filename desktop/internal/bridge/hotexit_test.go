@@ -623,3 +623,58 @@ func TestHotExitUntitledKeyValidation(t *testing.T) {
 		})
 	}
 }
+
+func TestHotExitDenseMarkupAndControlCharsRoundTrip(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	st := newHotExitStore(func() time.Time { return now })
+	st.baseDirOverride = t.TempDir()
+
+	// Previously, 2.5 MiB of "<>&" expanded 6x via json.Marshal HTML escaping
+	// (~15 MiB) and was silently dropped on relaunch by the 2x read cap.
+	// With SetEscapeHTML(false) and a 6x read cap, both dense markup and
+	// control characters round-trip cleanly.
+	markup := strings.Repeat("<a&b>", 512*1024) // 2.5 MiB
+	wsKey := "local:/srv/markup"
+	if err := st.save(t.Context(), HotExitRecord{
+		WSKey:   wsKey,
+		Root:    "/srv/markup",
+		RelPath: "index.html",
+		Text:    markup,
+		EOL:     "lf",
+	}); err != nil {
+		t.Fatalf("save dense markup: %v", err)
+	}
+	got, err := st.list(t.Context(), wsKey)
+	if err != nil {
+		t.Fatalf("list dense markup: %v", err)
+	}
+	if len(got) != 1 || got[0].Text != markup {
+		t.Fatalf("dense markup not restored: count=%d len=%d", len(got), func() int {
+			if len(got) == 0 {
+				return 0
+			}
+			return len(got[0].Text)
+		}())
+	}
+
+	// Verify control-char 6x escaping also fits under the read cap.
+	ctrl := strings.Repeat("\x01", 2*1024*1024) // 2 MiB -> 12 MiB JSON
+	if err := st.save(t.Context(), HotExitRecord{
+		WSKey:   wsKey,
+		Root:    "/srv/markup",
+		RelPath: "ctrl.txt",
+		Text:    ctrl,
+		EOL:     "lf",
+	}); err != nil {
+		t.Fatalf("save dense control chars: %v", err)
+	}
+	got, err = st.list(t.Context(), wsKey)
+	if err != nil {
+		t.Fatalf("list after control chars: %v", err)
+	}
+	if len(got) != 2 {
+		t.Fatalf("len(list) = %d, want 2", len(got))
+	}
+}

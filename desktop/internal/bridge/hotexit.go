@@ -1,6 +1,7 @@
 package bridge
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -35,8 +36,10 @@ const (
 	// hotExitTTL expires abandoned unsaved buffer backups after 7 days.
 	hotExitTTL = 7 * 24 * time.Hour
 	// maxHotExitJSONBytes bounds how many bytes HotExitList will read from a
-	// single backup file to guard against corrupted or tampered files on disk.
-	maxHotExitJSONBytes = int64(maxHotExitBufferBytes)*2 + 64*1024
+	// single backup file to guard against corrupted or tampered files on disk
+	// while accommodating worst-case 6x \u00XX JSON string escaping across a
+	// full 4 MiB buffer.
+	maxHotExitJSONBytes = int64(maxHotExitBufferBytes)*6 + 64*1024
 )
 
 // ErrHotExitTooLarge is returned when an unsaved buffer exceeds maxHotExitBufferBytes.
@@ -647,12 +650,25 @@ func (st *hotExitStore) discardAll(ctx context.Context, wsKey string) error {
 	return nil
 }
 
-func writeHotExitFileAtomic(wsDir, targetPath string, rec HotExitRecord, now time.Time) error {
-	data, err := json.Marshal(rec)
-	if err != nil {
-		return fmt.Errorf("encode hot exit record: %w", err)
+func encodeHotExitRecord(rec HotExitRecord) ([]byte, error) {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(rec); err != nil {
+		return nil, fmt.Errorf("encode hot exit record: %w", err)
 	}
-	data = append(data, '\n')
+	data := buf.Bytes()
+	if int64(len(data)) > maxHotExitJSONBytes {
+		return nil, fmt.Errorf("%w: encoded backup %d bytes exceeds limit of %d bytes", ErrHotExitTooLarge, len(data), maxHotExitJSONBytes)
+	}
+	return data, nil
+}
+
+func writeHotExitFileAtomic(wsDir, targetPath string, rec HotExitRecord, now time.Time) error {
+	data, err := encodeHotExitRecord(rec)
+	if err != nil {
+		return err
+	}
 
 	if err := os.MkdirAll(wsDir, uiStateDirPerm); err != nil {
 		return fmt.Errorf("create hot exit dir: %w", err)

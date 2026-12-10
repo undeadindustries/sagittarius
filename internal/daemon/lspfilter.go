@@ -723,17 +723,166 @@ func canonicalJSONNumber(s string) (string, bool) {
 
 // lspPendingRenameKey normalizes a canonical LSP id for pendingRename tracking.
 // @codemirror/lsp-client matches response ids with JavaScript loose equality
-// (42 == "42"), so a string id whose trimmed value parses as a finite JSON
-// number maps to the same "n:<rat>" key as the numeric id. This prevents both
-// numeric-encoding variants (42.0, 4.2e1) and string/number coercion ("42")
-// from bypassing WorkspaceEdit confinement or leaking pendingRename slots.
+// (42 == "42", 42 == "0x2A", 42 == "+42", 42 == "042", 42 == "42.", 0 == ""),
+// so any string id that JavaScript's ToNumber converts to a finite number maps
+// to the same "n:<rat>" key as that numeric id. This prevents numeric-encoding
+// variants and JS string/number coercion from bypassing WorkspaceEdit
+// confinement or leaking pendingRename slots.
 func lspPendingRenameKey(canonID string) string {
 	if strings.HasPrefix(canonID, "s:") {
-		if num, ok := canonicalJSONNumber(strings.TrimSpace(canonID[2:])); ok {
+		if num, ok := canonicalJSNumber(canonID[2:]); ok {
 			return "n:" + num
 		}
 	}
 	return canonID
+}
+
+func isRadixDigit(c byte, base int) bool {
+	switch base {
+	case 2:
+		return c == '0' || c == '1'
+	case 8:
+		return c >= '0' && c <= '7'
+	case 16:
+		return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+	default:
+		return false
+	}
+}
+
+// canonicalJSNumber parses s using ECMAScript StringToNumber rules and returns
+// its canonical big.Rat string when it converts to a finite IEEE 754 number.
+func canonicalJSNumber(s string) (string, bool) {
+	trimmed := strings.TrimFunc(s, func(r rune) bool {
+		return unicode.IsSpace(r) || r == '\uFEFF'
+	})
+	if trimmed == "" {
+		return "0", true
+	}
+	if len(trimmed) >= 3 && trimmed[0] == '0' {
+		var base int
+		switch trimmed[1] {
+		case 'x', 'X':
+			base = 16
+		case 'o', 'O':
+			base = 8
+		case 'b', 'B':
+			base = 2
+		}
+		if base != 0 {
+			digits := trimmed[2:]
+			for i := 0; i < len(digits); i++ {
+				if !isRadixDigit(digits[i], base) {
+					return "", false
+				}
+			}
+			digits = strings.TrimLeft(digits, "0")
+			if digits == "" {
+				return "0", true
+			}
+			if len(digits) > 1024 {
+				return "", false
+			}
+			bi, ok := new(big.Int).SetString(digits, base)
+			if !ok {
+				return "", false
+			}
+			f, _ := new(big.Float).SetInt(bi).Float64()
+			if math.IsInf(f, 0) || math.IsNaN(f) {
+				return "", false
+			}
+			return new(big.Rat).SetInt(bi).RatString(), true
+		}
+	}
+
+	i := 0
+	neg := false
+	switch trimmed[i] {
+	case '+':
+		i++
+	case '-':
+		neg = true
+		i++
+	}
+	if i == len(trimmed) {
+		return "", false
+	}
+
+	intStart := i
+	for i < len(trimmed) && trimmed[i] >= '0' && trimmed[i] <= '9' {
+		i++
+	}
+	intPart := strings.TrimLeft(trimmed[intStart:i], "0")
+	hasIntDigits := i > intStart
+
+	var fracPart string
+	hasFracDigits := false
+	if i < len(trimmed) && trimmed[i] == '.' {
+		i++
+		fracStart := i
+		for i < len(trimmed) && trimmed[i] >= '0' && trimmed[i] <= '9' {
+			i++
+		}
+		fracPart = trimmed[fracStart:i]
+		hasFracDigits = i > fracStart
+	}
+	if !hasIntDigits && !hasFracDigits {
+		return "", false
+	}
+
+	var expPart string
+	if i < len(trimmed) && (trimmed[i] == 'e' || trimmed[i] == 'E') {
+		i++
+		expSign := ""
+		if i < len(trimmed) && (trimmed[i] == '+' || trimmed[i] == '-') {
+			expSign = string(trimmed[i])
+			i++
+		}
+		expStart := i
+		expVal := 0
+		for i < len(trimmed) && trimmed[i] >= '0' && trimmed[i] <= '9' {
+			if expVal <= lspMaxNumericIDExp {
+				expVal = expVal*10 + int(trimmed[i]-'0')
+			}
+			i++
+		}
+		if i == expStart || expVal > lspMaxNumericIDExp {
+			return "", false
+		}
+		expDigits := strings.TrimLeft(trimmed[expStart:i], "0")
+		if expDigits == "" {
+			expDigits = "0"
+		}
+		expPart = "e" + expSign + expDigits
+	}
+	if i != len(trimmed) {
+		return "", false
+	}
+	if intPart == "" {
+		intPart = "0"
+	}
+	var norm strings.Builder
+	if neg {
+		norm.WriteByte('-')
+	}
+	norm.WriteString(intPart)
+	if hasFracDigits {
+		norm.WriteByte('.')
+		norm.WriteString(fracPart)
+	}
+	norm.WriteString(expPart)
+	ns := norm.String()
+	if len(ns) > lspMaxNumericIDLen {
+		return "", false
+	}
+	if f, err := strconv.ParseFloat(ns, 64); err != nil && (!errors.Is(err, strconv.ErrRange) || math.IsInf(f, 0)) {
+		return "", false
+	}
+	rat, ok := new(big.Rat).SetString(ns)
+	if !ok {
+		return "", false
+	}
+	return rat.RatString(), true
 }
 
 // isNonNullJSON reports whether raw carries a present, non-null JSON value.

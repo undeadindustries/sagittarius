@@ -15,6 +15,11 @@ import (
 const (
 	jsonRPCVersion = "2.0"
 
+	// methodCancelRequest is the transport-level notification sent when a
+	// caller's context ends while a Call is in flight so the peer can cancel
+	// the corresponding handler context.
+	methodCancelRequest = "$/cancelRequest"
+
 	// DefaultMaxFrameBytes caps a single NDJSON line at 8 MiB (sufficient for a
 	// 5 MiB raw image base64-encoded inside a JSON-RPC request). Oversized
 	// frames are drained to the terminating newline and rejected with
@@ -89,8 +94,19 @@ type Conn struct {
 	pending   map[string]chan rpcResponse
 	nextID    atomic.Int64
 
+	inFlightMu sync.Mutex
+	inFlight   map[string]*inFlightReq
+
 	notifyCh chan notifyTask
 	closed   atomic.Bool
+}
+
+type inFlightReq struct {
+	cancel context.CancelFunc
+}
+
+type cancelRequestParams struct {
+	ID json.RawMessage `json:"id"`
 }
 
 type notifyTask struct {
@@ -120,6 +136,7 @@ func New(rw io.ReadWriteCloser, opts ...Option) *Conn {
 		sem:           make(chan struct{}, DefaultMaxConcurrentHandlers),
 		handlers:      make(map[string]Handler),
 		pending:       make(map[string]chan rpcResponse),
+		inFlight:      make(map[string]*inFlightReq),
 		notifyCh:      make(chan notifyTask, 1024),
 	}
 	for _, opt := range opts {
@@ -258,11 +275,16 @@ func (c *Conn) dispatch(ctx context.Context, line []byte) error {
 }
 
 func (c *Conn) handleIncoming(ctx context.Context, msg rpcEnvelope) error {
+	isNotification := len(msg.ID) == 0 || string(msg.ID) == "null"
+	if isNotification && msg.Method == methodCancelRequest {
+		c.handleCancelRequest(msg.Params)
+		return nil
+	}
+
 	c.handlersMu.RLock()
 	h := c.handlers[msg.Method]
 	c.handlersMu.RUnlock()
 
-	isNotification := len(msg.ID) == 0 || string(msg.ID) == "null"
 	if h == nil {
 		if isNotification {
 			return nil
@@ -291,9 +313,24 @@ func (c *Conn) handleIncoming(ctx context.Context, msg rpcEnvelope) error {
 		return ctx.Err()
 	}
 
+	reqKey := string(bytes.TrimSpace(msg.ID))
+	reqCtx, reqCancel := context.WithCancel(ctx)
+	entry := &inFlightReq{cancel: reqCancel}
+	c.inFlightMu.Lock()
+	c.inFlight[reqKey] = entry
+	c.inFlightMu.Unlock()
+
 	go func() {
-		defer func() { <-c.sem }()
-		result, err := h(ctx, msg.Params)
+		defer func() {
+			reqCancel()
+			c.inFlightMu.Lock()
+			if c.inFlight[reqKey] == entry {
+				delete(c.inFlight, reqKey)
+			}
+			c.inFlightMu.Unlock()
+			<-c.sem
+		}()
+		result, err := h(reqCtx, msg.Params)
 		if err != nil {
 			var rpcErr *RPCError
 			if errors.As(err, &rpcErr) {
@@ -323,6 +360,26 @@ func (c *Conn) completePending(msg rpcEnvelope) {
 	c.pendingMu.Unlock()
 	if ok {
 		ch <- rpcResponse{Result: msg.Result, Error: msg.Error}
+	}
+}
+
+func (c *Conn) handleCancelRequest(params json.RawMessage) {
+	if len(params) == 0 {
+		return
+	}
+	var p cancelRequestParams
+	if err := json.Unmarshal(params, &p); err != nil {
+		return
+	}
+	reqKey := string(bytes.TrimSpace(p.ID))
+	if reqKey == "" || reqKey == "null" {
+		return
+	}
+	c.inFlightMu.Lock()
+	entry := c.inFlight[reqKey]
+	c.inFlightMu.Unlock()
+	if entry != nil {
+		entry.cancel()
 	}
 }
 
@@ -375,6 +432,16 @@ func (c *Conn) Call(ctx context.Context, method string, params, result any) erro
 
 	select {
 	case <-ctx.Done():
+		// Best-effort cancellation notification so the peer aborts the
+		// in-flight handler instead of running it to completion after the
+		// caller stopped waiting.
+		if cancelParams, mErr := json.Marshal(cancelRequestParams{ID: idRaw}); mErr == nil {
+			_ = c.writeJSON(rpcEnvelope{
+				JSONRPC: jsonRPCVersion,
+				Method:  methodCancelRequest,
+				Params:  cancelParams,
+			})
+		}
 		return ctx.Err()
 	case resp := <-ch:
 		if resp.Error != nil {

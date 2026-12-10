@@ -1179,4 +1179,68 @@ func TestFsCopyAcrossDaemonFastPathAndFallback(t *testing.T) {
 			t.Fatalf("fastCalls=%d chunkCalls=%d, want 0 and 1", fastCalls, chunkCalls)
 		}
 	})
+
+	t.Run("cancelling fast path propagates cancel to daemon handler", func(t *testing.T) {
+		t.Parallel()
+		daemon, cli := newInMemMultiFSDaemon(t)
+		srcRef := protocol.FSRef{Root: "/srv/src"}
+		dstRef := protocol.FSRef{Root: "/srv/dst"}
+
+		started := make(chan struct{})
+		daemonCancelled := make(chan struct{})
+		daemon.copyAcrossHandler = func(ctx context.Context, _ protocol.FSCopyAcrossParams) (*protocol.FSCopyAcrossResult, error) {
+			close(started)
+			<-ctx.Done()
+			close(daemonCancelled)
+			return nil, ctx.Err()
+		}
+
+		svc := New(LaunchFlags{}, "test")
+		svc.AttachClientForTest(cli, protocol.InitializeResult{
+			ProtocolVersion: 2,
+			Capabilities:    protocol.Capabilities{FS: true, FSCopyAcross: true},
+		})
+
+		type callOut struct {
+			res *FsCopyAcrossResult
+			err error
+		}
+		outCh := make(chan callOut, 1)
+		go func() {
+			r, err := svc.FsCopyAcross(t.Context(), FsCopyAcrossParams{
+				JobID:    "fast-cancel-1",
+				SrcRef:   srcRef,
+				SrcPaths: []string{"big"},
+				DstRef:   dstRef,
+				Mode:     "cut",
+			})
+			outCh <- callOut{res: r, err: err}
+		}()
+
+		select {
+		case <-started:
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for daemon fs/copyAcross handler to start")
+		}
+
+		svc.FsCancelUpload("fast-cancel-1")
+
+		select {
+		case out := <-outCh:
+			if out.err != nil {
+				t.Fatalf("FsCopyAcross returned err = %v, want nil with Cancelled=true", out.err)
+			}
+			if out.res == nil || !out.res.Cancelled {
+				t.Fatalf("FsCopyAcross result = %+v, want Cancelled=true", out.res)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for cancelled FsCopyAcross to return")
+		}
+
+		select {
+		case <-daemonCancelled:
+		case <-time.After(3 * time.Second):
+			t.Fatal("daemon fs/copyAcross handler context was not cancelled by $/cancelRequest")
+		}
+	})
 }

@@ -20,6 +20,7 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 
 	"github.com/undeadindustries/sagittarius/internal/config"
+	"github.com/undeadindustries/sagittarius/internal/storage"
 )
 
 const (
@@ -75,9 +76,23 @@ func resolveTUIDraftDir() (string, error) {
 	return filepath.Join(base, tuiDraftsSubdir), nil
 }
 
-// tuiDraftPath returns the deterministic file path for cleanWorkDir inside dir.
-func tuiDraftPath(dir, cleanWorkDir string) string {
-	sum := sha256.Sum256([]byte(cleanWorkDir))
+// normalizeTUIDraftKey canonicalizes a workspace key for draft lookup while
+// preserving remote "ssh://<host><root>" keys verbatim (filepath.Clean would
+// collapse "ssh://" into "ssh:/").
+func normalizeTUIDraftKey(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	if strings.HasPrefix(trimmed, storage.SSHWorkspaceScheme) {
+		return trimmed
+	}
+	return filepath.Clean(trimmed)
+}
+
+// tuiDraftPath returns the deterministic file path for wsKey inside dir.
+func tuiDraftPath(dir, wsKey string) string {
+	sum := sha256.Sum256([]byte(wsKey))
 	return filepath.Join(dir, fmt.Sprintf("%x.json", sum))
 }
 
@@ -89,10 +104,10 @@ func saveTUIDraft(dir, workDir string, rec tuiDraftRecord) error {
 	if strings.TrimSpace(dir) == "" {
 		return errors.New("tui draft: draft directory is required")
 	}
-	if strings.TrimSpace(workDir) == "" {
+	cleanWorkDir := normalizeTUIDraftKey(workDir)
+	if cleanWorkDir == "" {
 		return errors.New("tui draft: workDir is required")
 	}
-	cleanWorkDir := filepath.Clean(workDir)
 
 	now := time.Now().UTC()
 	rec.V = tuiDraftVersion
@@ -171,7 +186,7 @@ func loadTUIDraft(dir, workDir string, now time.Time) (*tuiDraftRecord, error) {
 	}
 	sweepExpiredTUIDrafts(dir, now)
 
-	cleanWorkDir := filepath.Clean(workDir)
+	cleanWorkDir := normalizeTUIDraftKey(workDir)
 	target := tuiDraftPath(dir, cleanWorkDir)
 
 	f, err := os.Open(target)
@@ -222,7 +237,7 @@ func deleteTUIDraft(dir, workDir string) error {
 	if strings.TrimSpace(dir) == "" || strings.TrimSpace(workDir) == "" {
 		return nil
 	}
-	target := tuiDraftPath(dir, filepath.Clean(workDir))
+	target := tuiDraftPath(dir, normalizeTUIDraftKey(workDir))
 	if err := os.Remove(target); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("tui draft: delete draft: %w", err)
 	}
@@ -297,27 +312,43 @@ func syncDirBestEffort(dir string) {
 	}
 }
 
-// restoreDraft hydrates the composer input, collapsed paste store, and pending
-// queue from rec, syncing the draft baseline so restoration itself does not
-// schedule a redundant save.
+// restoreDraft hydrates the composer input and collapsed paste store from rec,
+// folding any persisted queued follow-ups into the visible composer input
+// rather than re-arming m.queue so restored prompts are never submitted behind
+// the user's back on a later turn.
 func (m *model) restoreDraft(rec *tuiDraftRecord) {
 	if rec == nil || (rec.Text == "" && len(rec.Queue) == 0) {
 		return
 	}
-	m.input.SetValue(rec.Text)
+	parts := make([]string, 0, len(rec.Queue)+1)
+	for _, q := range rec.Queue {
+		if strings.TrimSpace(q) != "" {
+			parts = append(parts, q)
+		}
+	}
+	if rec.Text != "" {
+		parts = append(parts, rec.Text)
+	}
+	if len(parts) == 0 {
+		return
+	}
+	m.input.SetValue(strings.Join(parts, "\n\n"))
 	m.input.CursorEnd()
 	m.pastes = newPasteStore()
 	for k, v := range rec.Pastes {
 		m.pastes.content[k] = v
 	}
-	if len(rec.Queue) > 0 {
-		m.queue = slices.Clone(rec.Queue)
-	} else {
-		m.queue = nil
-	}
+	m.queue = nil
 	m.syncInputLayout()
 	m.draftNotice = tuiDraftRestoredNotice
 	m.recordDraftBaseline()
+}
+
+// draftWorkspaceKey returns the canonical persistence key for the session's
+// workspace, incorporating HostID so remote workspaces never collide with a
+// local directory of the same path.
+func (m *model) draftWorkspaceKey() string {
+	return storage.Workspace{HostID: m.opts.HostID, Root: m.opts.WorkDir}.Key()
 }
 
 // recordDraftBaseline snapshots the current composer state so trackDraftChange
@@ -350,7 +381,7 @@ func (m *model) draftSnapshotRecord(now time.Time) tuiDraftRecord {
 	}
 	return tuiDraftRecord{
 		V:       tuiDraftVersion,
-		WorkDir: filepath.Clean(m.opts.WorkDir),
+		WorkDir: m.draftWorkspaceKey(),
 		Text:    m.input.Value(),
 		Pastes:  pastes,
 		Queue:   queue,
@@ -434,7 +465,7 @@ func (m *model) handleDraftTick(msg draftTickMsg) tea.Cmd {
 
 func (m *model) saveDraftCmd(gen uint64, rec tuiDraftRecord) tea.Cmd {
 	dir := m.draftDir
-	workDir := m.opts.WorkDir
+	wsKey := m.draftWorkspaceKey()
 	draftIO := m.ensureDraftIO()
 	return func() tea.Msg {
 		draftIO.mu.Lock()
@@ -442,7 +473,7 @@ func (m *model) saveDraftCmd(gen uint64, rec tuiDraftRecord) tea.Cmd {
 		if gen < draftIO.latestGen.Load() {
 			return draftSavedMsg{gen: gen}
 		}
-		err := saveTUIDraft(dir, workDir, rec)
+		err := saveTUIDraft(dir, wsKey, rec)
 		if err != nil {
 			slog.Warn("tui draft: save failed", "error", err)
 		}
@@ -452,7 +483,7 @@ func (m *model) saveDraftCmd(gen uint64, rec tuiDraftRecord) tea.Cmd {
 
 func (m *model) deleteDraftCmd(gen uint64) tea.Cmd {
 	dir := m.draftDir
-	workDir := m.opts.WorkDir
+	wsKey := m.draftWorkspaceKey()
 	draftIO := m.ensureDraftIO()
 	return func() tea.Msg {
 		draftIO.mu.Lock()
@@ -460,7 +491,7 @@ func (m *model) deleteDraftCmd(gen uint64) tea.Cmd {
 		if gen < draftIO.latestGen.Load() {
 			return draftSavedMsg{gen: gen}
 		}
-		err := deleteTUIDraft(dir, workDir)
+		err := deleteTUIDraft(dir, wsKey)
 		if err != nil {
 			slog.Warn("tui draft: delete failed", "error", err)
 		}
@@ -484,14 +515,15 @@ func (m *model) flushDraftSync() {
 	if gen < draftIO.latestGen.Load() {
 		return
 	}
+	wsKey := m.draftWorkspaceKey()
 	if m.input.Value() == "" && len(m.queue) == 0 {
-		if err := deleteTUIDraft(m.draftDir, m.opts.WorkDir); err != nil {
+		if err := deleteTUIDraft(m.draftDir, wsKey); err != nil {
 			slog.Warn("tui draft: final delete failed", "error", err)
 		}
 		return
 	}
 	rec := m.draftSnapshotRecord(m.draftClock())
-	if err := saveTUIDraft(m.draftDir, m.opts.WorkDir, rec); err != nil {
+	if err := saveTUIDraft(m.draftDir, wsKey, rec); err != nil {
 		slog.Warn("tui draft: final save failed", "error", err)
 	}
 }

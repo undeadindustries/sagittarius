@@ -48,6 +48,9 @@ type Options struct {
 	// WorkDir is the session's workspace root directory, used to render loaded
 	// memory paths relative to the workspace without reading the process cwd.
 	WorkDir string
+	// HostID identifies the remote SSH host when attached to a remote
+	// workspace. Empty for local workspaces.
+	HostID string
 	// LoadedMemoryFiles are the AGENTS.md paths that contributed to the system
 	// instruction; shown on the welcome banner so the user knows what context
 	// was loaded. Empty omits the line.

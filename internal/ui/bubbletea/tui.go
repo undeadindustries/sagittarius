@@ -63,7 +63,7 @@ func (t *Terminal) Run(ctx context.Context, app ui.App) error {
 	m := newModel(opts, app, t)
 	m.ctx = ctx
 	if m.hotExitEnabled && m.draftDir != "" {
-		if rec, draftErr := loadTUIDraft(m.draftDir, opts.WorkDir, time.Now()); draftErr != nil {
+		if rec, draftErr := loadTUIDraft(m.draftDir, m.draftWorkspaceKey(), time.Now()); draftErr != nil {
 			slog.Warn("tui draft: restore failed", "error", draftErr)
 		} else if rec != nil {
 			m.restoreDraft(rec)

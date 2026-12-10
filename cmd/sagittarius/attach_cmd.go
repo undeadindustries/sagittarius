@@ -471,6 +471,7 @@ func runAttachedTUIWithHandle(ctx context.Context, cli *client.Client, handle *p
 		ToolkitChecklistDismissed: uiCfg.ToolkitChecklistDismissed,
 		ShowThinking:              uiCfg.ShowThinking,
 		WorkDir:                   handle.Root,
+		HostID:                    handle.HostID,
 		LoadedMemoryFiles:         handle.LoadedMemoryFiles,
 		InitialScrollback:         scrollback,
 	})

@@ -120,3 +120,56 @@ func TestConnOversizedOutboundResponseReturnsErrorInsteadOfHanging(t *testing.T)
 	_ = client.Close()
 	_ = server.Close()
 }
+
+func TestConnCancelRequestPropagatesToHandler(t *testing.T) {
+	t.Parallel()
+	c1, c2 := net.Pipe()
+	server := jsonrpc.New(c1)
+	client := jsonrpc.New(c2)
+
+	started := make(chan struct{})
+	handlerCancelled := make(chan struct{})
+	server.Handle("slow", func(ctx context.Context, _ json.RawMessage) (any, error) {
+		close(started)
+		<-ctx.Done()
+		close(handlerCancelled)
+		return nil, ctx.Err()
+	})
+
+	serveCtx, serveCancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer serveCancel()
+	go func() { _ = server.Serve(serveCtx) }()
+	go func() { _ = client.Serve(serveCtx) }()
+
+	callCtx, callCancel := context.WithCancel(serveCtx)
+	callErrCh := make(chan error, 1)
+	go func() {
+		callErrCh <- client.Call(callCtx, "slow", nil, nil)
+	}()
+
+	select {
+	case <-started:
+	case <-serveCtx.Done():
+		t.Fatal("timed out waiting for slow handler to start")
+	}
+
+	callCancel()
+
+	select {
+	case err := <-callErrCh:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("Call err = %v, want context.Canceled", err)
+		}
+	case <-serveCtx.Done():
+		t.Fatal("timed out waiting for Call to return")
+	}
+
+	select {
+	case <-handlerCancelled:
+	case <-serveCtx.Done():
+		t.Fatal("timed out waiting for $/cancelRequest to cancel server handler")
+	}
+
+	_ = client.Close()
+	_ = server.Close()
+}

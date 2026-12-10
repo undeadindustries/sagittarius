@@ -642,7 +642,11 @@ func (s *Server) runLocalCopyAcross(
 	}
 
 	// Phase 3: In cut mode, trash sources only when every single file succeeded
-	// and verified without error.
+	// and verified without error, and the request was not cancelled in flight.
+	if err := ctx.Err(); err != nil {
+		rollbackSteps("", nil)
+		return nil, err
+	}
 	var changedSrcPaths []string
 	if mode == "cut" && len(res.Errors) == 0 && len(trashableSources) > 0 {
 		tr, tErr := srcBackend.Trash(ctx, protocol.FSTrashParams{

@@ -302,14 +302,18 @@ func TestModelDraftRestoreDebounceAndClearOnSubmit(t *testing.T) {
 		Queue:   []string{"queued followup"},
 		SavedAt: now.Format(time.RFC3339),
 	})
-	if m.input.Value() != "draft with [Pasted Text: 6 lines]" {
-		t.Fatalf("input = %q", m.input.Value())
+	wantRestored := "queued followup\n\ndraft with [Pasted Text: 6 lines]"
+	if m.input.Value() != wantRestored {
+		t.Fatalf("input = %q, want %q", m.input.Value(), wantRestored)
 	}
 	if m.pastes.content["[Pasted Text: 6 lines]"] != "1\n2\n3\n4\n5\n6" {
 		t.Fatalf("pastes not restored: %v", m.pastes.content)
 	}
-	if !slices.Equal(m.queue, []string{"queued followup"}) {
-		t.Fatalf("queue not restored: %v", m.queue)
+	if len(m.queue) != 0 {
+		t.Fatalf("restoreDraft must not arm auto-flush m.queue: %v", m.queue)
+	}
+	if cmd := m.flushQueue(); cmd != nil {
+		t.Fatalf("flushQueue after restoreDraft must be nil")
 	}
 	if m.draftNotice != tuiDraftRestoredNotice {
 		t.Fatalf("draftNotice = %q, want %q", m.draftNotice, tuiDraftRestoredNotice)
@@ -492,6 +496,47 @@ func TestModelDraftStaleSaveCannotOverwriteNewerDelete(t *testing.T) {
 	}
 	if got != nil {
 		t.Fatalf("stale saveDraftCmd(gen=1) resurrected draft after delete(gen=2): %+v", got)
+	}
+}
+
+func TestTUIDraftWorkspaceKeySeparatesLocalAndRemote(t *testing.T) {
+	draftDir := filepath.Join(t.TempDir(), tuiDraftsSubdir)
+	sharedPath := "/srv/app"
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+
+	remoteModel := newModel(ui.Options{
+		HotExitEnabled: true,
+		WorkDir:        sharedPath,
+		HostID:         "hostA",
+		ThemeName:      "greyscale",
+	}, quitApp{}, NewTerminal(ui.Options{}))
+	remoteModel.draftDir = draftDir
+	remoteModel.draftNow = func() time.Time { return now }
+	remoteModel.input.SetValue("remote prompt for hostA")
+	remoteModel.flushDraftSync()
+
+	localModel := newModel(ui.Options{
+		HotExitEnabled: true,
+		WorkDir:        sharedPath,
+		ThemeName:      "greyscale",
+	}, quitApp{}, NewTerminal(ui.Options{}))
+	localModel.draftDir = draftDir
+	localModel.draftNow = func() time.Time { return now }
+
+	localRec, err := loadTUIDraft(draftDir, localModel.draftWorkspaceKey(), now)
+	if err != nil {
+		t.Fatalf("loadTUIDraft local: %v", err)
+	}
+	if localRec != nil {
+		t.Fatalf("local workspace unexpectedly loaded remote draft: %+v", localRec)
+	}
+
+	remoteRec, err := loadTUIDraft(draftDir, remoteModel.draftWorkspaceKey(), now)
+	if err != nil || remoteRec == nil {
+		t.Fatalf("loadTUIDraft remote = (%+v, %v), want remote draft", remoteRec, err)
+	}
+	if remoteRec.Text != "remote prompt for hostA" {
+		t.Fatalf("remoteRec.Text = %q, want %q", remoteRec.Text, "remote prompt for hostA")
 	}
 }
 

@@ -4963,7 +4963,27 @@ export class WorkspaceController {
         continue;
       }
       const targetRel = checked.path;
-      let createOnly = true;
+      const existingDoc = this.workspaceFileDocs.get(wsKey)?.get(targetRel);
+      let dirtyCollisionConfirmed = false;
+      if (existingDoc && existingDoc !== doc && existingDoc.isDirtyBuffer()) {
+        const decision = await chooseAction({
+          title: `"${targetRel}" has unsaved changes`,
+          body: `"${targetRel}" is currently open with unsaved edits. Saving here will overwrite the file and discard those unsaved changes.`,
+          choices: [
+            { id: "rename", label: "Choose Another Path", className: "btn btn-sm btn-outline-light" },
+            { id: "overwrite", label: "Overwrite & Discard", className: "btn btn-sm btn-danger" },
+          ],
+        });
+        if (decision === "rename") {
+          initial = targetRel;
+          continue;
+        }
+        if (decision !== "overwrite") {
+          return false;
+        }
+        dirtyCollisionConfirmed = true;
+      }
+      let createOnly = !dirtyCollisionConfirmed;
       let res: { entry: { mtimeNano: number }; hash: string } | null = null;
       try {
         res = await rpc.fsWrite({
@@ -5023,7 +5043,8 @@ export class WorkspaceController {
       const docMap = this.workspaceFileDocs.get(wsKey);
       const edMap = this.workspaceFileEditors.get(wsKey);
 
-      // Dispose any clean existing editor/document at targetRel before promoting.
+      // Dispose any existing clean (or user-confirmed overwritten) editor/document
+      // at targetRel before promoting.
       const collidedDoc = docMap?.get(targetRel);
       const disposedCollision = Boolean(collidedDoc && collidedDoc !== doc);
       if (collidedDoc && collidedDoc !== doc) {
