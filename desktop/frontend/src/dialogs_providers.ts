@@ -23,6 +23,7 @@ export const GLOBAL_ONLY_PROVIDER_KEYS: ReadonlySet<string> = new Set([
   "engine",
   "assistant",
   "collection",
+  "dataStores",
   "credentialsFile",
 ]);
 
@@ -66,10 +67,20 @@ const ENTERPRISE_SETTING_META: Readonly<Record<string, ProviderSettingMeta>> = {
     placeholder: "default_collection",
     hint: "Defaults to default_collection when unset.",
   },
+  dataStores: {
+    label: "Data Stores (Optional)",
+    placeholder: "Comma-separated IDs or full dataStore paths",
+    hint: "Leave blank to use all data stores linked to the app, or pin specific Data Store IDs for vertexAiSearchSpec.",
+  },
   credentialsFile: {
     label: "User Credentials File",
     placeholder: "Optional authorized_user / external_account JSON path",
     hint: "Leave blank to use gcloud auth application-default login. Service accounts are rejected.",
+  },
+  webGrounding: {
+    label: "Google Web Grounding",
+    defaultOptionLabel: "(default: true)",
+    hint: "Grounds answers with live Google Search via Discovery Engine webGroundingSpec.",
   },
   enableTools: {
     label: "Enable Local Tools",

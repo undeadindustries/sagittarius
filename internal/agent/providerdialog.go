@@ -102,7 +102,7 @@ func (a *App) scopeDocument(scope config.SettingScope) *config.Settings {
 var connectionSettingKeys = map[string]bool{
 	"baseUrl": true, "wireFormat": true, "workspaceId": true,
 	"project": true, "location": true, "credentialsFile": true,
-	"engine": true, "assistant": true, "collection": true,
+	"engine": true, "assistant": true, "collection": true, "dataStores": true,
 }
 
 // settingScope routes key to the global tier when it is a connection field.
@@ -1012,6 +1012,18 @@ func (d *providerDialogDeps) EffectiveProviderSettings(id string) map[string]str
 			os.Getenv("SAGITTARIUS_GEMINI_ENTERPRISE_COLLECTION"),
 			config.EnterpriseDefaultCollection,
 		)
+		var instDataStores string
+		var instWebGrounding *bool
+		if inst != nil {
+			instDataStores = inst.DataStores
+			instWebGrounding = inst.WebGrounding
+		}
+		if ds := firstTrimmed(instDataStores, os.Getenv("SAGITTARIUS_GEMINI_ENTERPRISE_DATA_STORES")); ds != "" {
+			out["dataStores"] = ds
+		}
+		out["webGrounding"] = strconv.FormatBool(provider.ResolveEnterpriseWebGrounding(&provider.GeminiEnterpriseEndpoint{
+			WebGrounding: instWebGrounding,
+		}))
 	}
 
 	return out

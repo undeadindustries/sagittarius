@@ -45,6 +45,7 @@ const CONNECTION_TAB_KEYS: ReadonlySet<string> = new Set([
   "project",
   "location",
   "engine",
+  "dataStores",
   "credentialsFile",
   "baseUrl",
   "wireFormat",
@@ -1184,7 +1185,7 @@ export async function openProviderConfigModal(opts: OpenProviderConfigOptions): 
       initialVals.set(k, curVal);
 
       let control: HTMLInputElement | HTMLSelectElement;
-      if (k === "enableTools" || k === "showThinking") {
+      if (k === "enableTools" || k === "showThinking" || k === "webGrounding") {
         const sel = el(
           "select",
           { id: inputId, className: "form-select form-select-sm bg-black text-light border-secondary" },

@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -786,20 +787,6 @@ func TestGeminiEnterpriseAssistChainStateAndInvariants(t *testing.T) {
 	if got := captured[6]; got.Session != "" {
 		t.Fatalf("foreign provider reply reused session: %+v", got)
 	}
-
-	// 9. Inline image attachment is rejected up front with actionable @file error.
-	_, imgErr := gen.GenerateContentStream(context.Background(), &GenerateRequest{
-		Messages: []Message{{
-			Role: RoleUser,
-			Parts: []Part{
-				{Text: "look at this"},
-				{InlineData: &InlineData{MIMEType: "image/png", Data: []byte{0x89, 0x50}}},
-			},
-		}},
-	})
-	if imgErr == nil || !strings.Contains(imgErr.Error(), "does not support inline image attachments") {
-		t.Fatalf("InlineData error = %v", imgErr)
-	}
 }
 
 func TestGeminiEnterpriseOptInToolCallShim(t *testing.T) {
@@ -1522,4 +1509,233 @@ func TestDecodeEnterpriseToolCallPayloadEscapeRepair(t *testing.T) {
 			t.Fatal("expected malformed JSON to fail")
 		}
 	})
+}
+
+func TestGeminiEnterpriseGroundingCitationsAndContextFiles(t *testing.T) {
+	t.Parallel()
+
+	var (
+		mu             sync.Mutex
+		engineProbes   int
+		uploadPaths    []string
+		uploadRequests []addContextFileRequest
+		assistRequests []streamAssistRequest
+	)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		switch {
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/engines/corp-app"):
+			engineProbes++
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"name":"projects/987654321098/locations/global/collections/default_collection/engines/corp-app"}`))
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, ":addContextFile"):
+			uploadPaths = append(uploadPaths, r.URL.Path)
+			var upReq addContextFileRequest
+			if err := json.NewDecoder(r.Body).Decode(&upReq); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			uploadRequests = append(uploadRequests, upReq)
+			w.Header().Set("Content-Type", "application/json")
+			fileID := fmt.Sprintf("file-%d", len(uploadRequests))
+			_, _ = fmt.Fprintf(w,
+				`{"session":"projects/987654321098/locations/global/collections/default_collection/engines/corp-app/sessions/sess-upload","fileId":%q,"byteCount":"12"}`,
+				fileID,
+			)
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, ":streamAssist"):
+			var req streamAssistRequest
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			assistRequests = append(assistRequests, req)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`[{
+				"sessionInfo":{"session":"projects/987654321098/locations/global/collections/default_collection/engines/corp-app/sessions/sess-upload"},
+				"answer":{
+					"state":"SUCCEEDED",
+					"replies":[{
+						"groundedContent":{
+							"content":{"text":"Grounded answer."},
+							"textGroundingMetadata":{
+								"references":[
+									{"documentMetadata":{"title":"Cloud Docs","uri":"https://cloud.google.com/docs"}},
+									{"documentMetadata":{"title":"Duplicate Link","uri":"https://cloud.google.com/docs"}},
+									{"documentMetadata":{"title":"Unsafe","uri":"javascript:alert(1)"}},
+									{"documentMetadata":{"title":"Internal Handbook"}}
+								]
+							}
+						}
+					}]
+				}
+			}]`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	dataStores, err := ParseEnterpriseDataStores("drive-ds, projects/111222333444/locations/global/collections/default_collection/dataStores/explicit-ds")
+	if err != nil {
+		t.Fatalf("ParseEnterpriseDataStores: %v", err)
+	}
+
+	gen, err := NewGeminiEnterpriseGenerator(context.Background(), GeminiEnterpriseConfig{
+		Connection: GeminiEnterpriseConnection{
+			Project:    "corp-proj",
+			Location:   "global",
+			Collection: "default_collection",
+			Engine:     "corp-app",
+			Assistant:  "default_assistant",
+			BaseURL:    srv.URL,
+		},
+		HTTPClient:   srv.Client(),
+		Model:        "gemini-2.5-pro",
+		WebGrounding: true,
+		DataStores:   dataStores,
+	})
+	if err != nil {
+		t.Fatalf("NewGeminiEnterpriseGenerator: %v", err)
+	}
+
+	// Turn 1: attach a PNG + PDF; verify :addContextFile uses "-" then reuses returned session,
+	// and :streamAssist includes toolsSpec (webGroundingSpec + vertexAiSearchSpec with resolved project number) and fileIds.
+	ch, err := gen.GenerateContentStream(context.Background(), &GenerateRequest{
+		Messages: []Message{{
+			Role: RoleUser,
+			Parts: []Part{
+				{Text: "Inspect these attachments"},
+				{InlineData: &InlineData{MIMEType: "image/png", Data: []byte{0x89, 'P', 'N', 'G'}}},
+				{InlineData: &InlineData{MIMEType: "application/pdf", Data: []byte("%PDF-1.7")}},
+			},
+		}},
+	})
+	if err != nil {
+		t.Fatalf("GenerateContentStream(turn 1): %v", err)
+	}
+	var text strings.Builder
+	for sr := range ch {
+		if sr.Error != nil {
+			t.Fatalf("stream error: %v", sr.Error)
+		}
+		text.WriteString(sr.TextDelta)
+	}
+
+	gotText := text.String()
+	if !strings.Contains(gotText, "Grounded answer.") ||
+		!strings.Contains(gotText, "**Sources:**") ||
+		!strings.Contains(gotText, "- [Cloud Docs](https://cloud.google.com/docs)") ||
+		!strings.Contains(gotText, "- Internal Handbook") ||
+		strings.Contains(gotText, "javascript:") ||
+		strings.Contains(gotText, "Duplicate Link") {
+		t.Fatalf("unexpected grounded output:\n%s", gotText)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if engineProbes != 1 {
+		t.Fatalf("engineProbes = %d, want 1", engineProbes)
+	}
+	if len(uploadPaths) != 2 {
+		t.Fatalf("uploadPaths = %v, want 2 uploads", uploadPaths)
+	}
+	if !strings.HasSuffix(uploadPaths[0], "/sessions/-:addContextFile") {
+		t.Fatalf("uploadPaths[0] = %q, want .../sessions/-:addContextFile", uploadPaths[0])
+	}
+	if !strings.HasSuffix(uploadPaths[1], "/sessions/sess-upload:addContextFile") {
+		t.Fatalf("uploadPaths[1] = %q, want .../sessions/sess-upload:addContextFile", uploadPaths[1])
+	}
+	if uploadRequests[0].MimeType != "image/png" || uploadRequests[1].MimeType != "application/pdf" {
+		t.Fatalf("uploadRequests = %+v", uploadRequests)
+	}
+	if len(assistRequests) != 1 {
+		t.Fatalf("assistRequests = %d, want 1", len(assistRequests))
+	}
+	req := assistRequests[0]
+	if req.Session != "projects/987654321098/locations/global/collections/default_collection/engines/corp-app/sessions/sess-upload" {
+		t.Fatalf("Session = %q", req.Session)
+	}
+	if !slices.Equal(req.FileIDs, []string{"file-1", "file-2"}) {
+		t.Fatalf("FileIDs = %v, want [file-1 file-2]", req.FileIDs)
+	}
+	if req.ToolsSpec == nil || req.ToolsSpec.WebGroundingSpec == nil || req.ToolsSpec.VertexAISearchSpec == nil {
+		t.Fatalf("ToolsSpec = %+v, want both webGroundingSpec and vertexAiSearchSpec", req.ToolsSpec)
+	}
+	gotDS := req.ToolsSpec.VertexAISearchSpec.DataStoreSpecs
+	if len(gotDS) != 2 ||
+		gotDS[0].DataStore != "projects/987654321098/locations/global/collections/default_collection/dataStores/drive-ds" ||
+		gotDS[1].DataStore != "projects/111222333444/locations/global/collections/default_collection/dataStores/explicit-ds" {
+		t.Fatalf("DataStoreSpecs = %+v", gotDS)
+	}
+}
+
+func TestEnterpriseWebUtilityClientSearchAndSummarize(t *testing.T) {
+	t.Parallel()
+
+	var sawWebGrounding bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req streamAssistRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		if req.ToolsSpec != nil && req.ToolsSpec.WebGroundingSpec != nil {
+			sawWebGrounding = true
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`[{
+			"answer":{
+				"state":"SUCCEEDED",
+				"replies":[{
+					"groundedContent":{
+						"content":{"text":"Latest release is v1.27."},
+						"textGroundingMetadata":{
+							"references":[{"documentMetadata":{"title":"Go Releases","uri":"https://go.dev/doc/devel/release"}}]
+						}
+					}
+				}]
+			}
+		}]`))
+	}))
+	t.Cleanup(srv.Close)
+
+	gen, err := NewGeminiEnterpriseGenerator(context.Background(), GeminiEnterpriseConfig{
+		Connection: GeminiEnterpriseConnection{
+			Project:    "corp-proj",
+			Location:   "global",
+			Collection: "default_collection",
+			Engine:     "corp-app",
+			Assistant:  "default_assistant",
+			BaseURL:    srv.URL,
+		},
+		HTTPClient:   srv.Client(),
+		WebGrounding: true,
+	})
+	if err != nil {
+		t.Fatalf("NewGeminiEnterpriseGenerator: %v", err)
+	}
+
+	util := &GeminiUtilityClient{enterprise: gen}
+	text, meta, err := util.Search(context.Background(), "latest Go release")
+	if err != nil {
+		t.Fatalf("Search: %v", err)
+	}
+	if !sawWebGrounding {
+		t.Fatal("expected Search to send toolsSpec.webGroundingSpec")
+	}
+	if meta != nil {
+		t.Fatalf("meta = %+v, want nil for enterprise grounding", meta)
+	}
+	if !strings.Contains(text, "Latest release is v1.27.") || !strings.Contains(text, "https://go.dev/doc/devel/release") {
+		t.Fatalf("Search text = %q", text)
+	}
+	if _, _, fetchErr := util.FetchURLContext(context.Background(), "https://go.dev"); !errors.Is(fetchErr, ErrGeminiRequired) {
+		t.Fatalf("FetchURLContext err = %v, want ErrGeminiRequired", fetchErr)
+	}
+	summary, err := util.Summarize(context.Background(), "summarize this")
+	if err != nil || !strings.Contains(summary, "Latest release is v1.27.") {
+		t.Fatalf("Summarize = (%q, %v)", summary, err)
+	}
 }

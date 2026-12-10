@@ -1431,7 +1431,7 @@ func TestGeminiEnterpriseEditSheetRowsAndGuide(t *testing.T) {
 			t.Errorf("missing row kind %d", want)
 		}
 	}
-	for _, k := range []string{"project", "location", "engine", "assistant", "collection", "credentialsFile", "enableTools", "timeout", "firstTokenTimeout"} {
+	for _, k := range []string{"project", "location", "engine", "assistant", "collection", "dataStores", "credentialsFile", "webGrounding", "enableTools", "timeout", "firstTokenTimeout"} {
 		if !keys[k] {
 			t.Errorf("missing %s row", k)
 		}

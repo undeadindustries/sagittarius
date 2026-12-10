@@ -73,6 +73,8 @@ type GeminiEnterpriseEndpoint struct {
 	Engine          string
 	Assistant       string
 	Collection      string
+	DataStores      string
+	WebGrounding    *bool
 	CredentialsFile string
 	BaseURL         string
 }
@@ -304,6 +306,8 @@ func geminiEnterpriseEndpointConfig(
 		ent.Engine = strings.TrimSpace(inst.Engine)
 		ent.Assistant = strings.TrimSpace(inst.Assistant)
 		ent.Collection = strings.TrimSpace(inst.Collection)
+		ent.DataStores = strings.TrimSpace(inst.DataStores)
+		ent.WebGrounding = inst.WebGrounding
 		ent.CredentialsFile = strings.TrimSpace(inst.CredentialsFile)
 		ent.BaseURL = strings.TrimSpace(inst.BaseURL)
 	}

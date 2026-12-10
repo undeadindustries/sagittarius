@@ -56,7 +56,9 @@ func unmarshalProviderInstance(raw json.RawMessage) (*ProviderInstanceConfig, er
 		"engine":              func(b json.RawMessage) error { return json.Unmarshal(b, &cfg.Engine) },
 		"assistant":           func(b json.RawMessage) error { return json.Unmarshal(b, &cfg.Assistant) },
 		"collection":          func(b json.RawMessage) error { return json.Unmarshal(b, &cfg.Collection) },
+		"dataStores":          func(b json.RawMessage) error { return json.Unmarshal(b, &cfg.DataStores) },
 		"credentialsFile":     func(b json.RawMessage) error { return json.Unmarshal(b, &cfg.CredentialsFile) },
+		"webGrounding":        func(b json.RawMessage) error { return json.Unmarshal(b, &cfg.WebGrounding) },
 		"toolOutputMaskingEnabled": func(b json.RawMessage) error {
 			return json.Unmarshal(b, &cfg.ToolOutputMaskingEnabled)
 		},
@@ -134,7 +136,9 @@ func marshalProviderInstance(cfg *ProviderInstanceConfig) (json.RawMessage, erro
 		{"engine", cfg.Engine},
 		{"assistant", cfg.Assistant},
 		{"collection", cfg.Collection},
+		{"dataStores", cfg.DataStores},
 		{"credentialsFile", cfg.CredentialsFile},
+		{"webGrounding", cfg.WebGrounding},
 		{"toolOutputMaskingEnabled", cfg.ToolOutputMaskingEnabled},
 		{"toolOutputMaskingProtectionFraction", cfg.ToolOutputMaskingProtectionFraction},
 		{"toolOutputMaskingPrunableFraction", cfg.ToolOutputMaskingPrunableFraction},

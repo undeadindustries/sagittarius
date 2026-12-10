@@ -252,7 +252,7 @@ func globalOnlyItem(item editItem) bool {
 		return true
 	case editOverride:
 		switch item.key {
-		case "baseUrl", "wireFormat", "workspaceId", "project", "location", "credentialsFile", "engine", "assistant", "collection":
+		case "baseUrl", "wireFormat", "workspaceId", "project", "location", "credentialsFile", "engine", "assistant", "collection", "dataStores":
 			return true
 		}
 	}

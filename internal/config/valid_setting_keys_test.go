@@ -24,7 +24,7 @@ func TestValidSettingKeysGeminiEnterprise(t *testing.T) {
 	keys := ValidSettingKeys(WireFormatGeminiEnterprise)
 	want := []string{
 		"project", "location", "engine", "assistant", "collection",
-		"credentialsFile", "enableTools", "timeout", "firstTokenTimeout",
+		"dataStores", "credentialsFile", "webGrounding", "enableTools", "timeout", "firstTokenTimeout",
 	}
 	if len(keys) != len(want) {
 		t.Fatalf("gemini-enterprise ValidSettingKeys = %v, want %v", keys, want)

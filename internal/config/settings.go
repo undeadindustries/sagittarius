@@ -61,7 +61,11 @@ type ProviderInstanceConfig struct {
 	Engine          string `json:"engine,omitempty"`
 	Assistant       string `json:"assistant,omitempty"`
 	Collection      string `json:"collection,omitempty"`
+	DataStores      string `json:"dataStores,omitempty"`
 	CredentialsFile string `json:"credentialsFile,omitempty"`
+	// WebGrounding toggles Discovery Engine toolsSpec.webGroundingSpec on
+	// gemini-enterprise (nil defaults to true).
+	WebGrounding *bool `json:"webGrounding,omitempty"`
 	// ShowThinking reveals the model reasoning box for this provider. Nil
 	// inherits the global ui.showThinking; per-model entries can override it.
 	ShowThinking *bool `json:"showThinking,omitempty"`

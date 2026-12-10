@@ -77,13 +77,15 @@ license)** directly.
 | `engine` | `engine` setting, `SAGITTARIUS_GEMINI_ENTERPRISE_ENGINE`, `SAGITTARIUS_GEMINI_ENTERPRISE_APP_ID` |
 | `assistant` | `assistant` setting, `SAGITTARIUS_GEMINI_ENTERPRISE_ASSISTANT`, `default_assistant` |
 | `collection` | `collection` setting, `SAGITTARIUS_GEMINI_ENTERPRISE_COLLECTION`, `default_collection` |
+| `dataStores` | `dataStores` setting, `SAGITTARIUS_GEMINI_ENTERPRISE_DATA_STORES`, empty (uses app default data stores) |
+| `webGrounding` | `webGrounding` setting, `SAGITTARIUS_GEMINI_ENTERPRISE_WEB_GROUNDING`, `true` |
 | `credentialsFile` | `credentialsFile` setting, `GOOGLE_APPLICATION_CREDENTIALS`, local `gcloud` ADC file (`$CLOUDSDK_CONFIG/application_default_credentials.json` or `~/.config/gcloud/application_default_credentials.json`, `%APPDATA%\gcloud\application_default_credentials.json` on Windows) |
 
 Quota checks use the quota project stored in your ADC file (or
 `GOOGLE_CLOUD_QUOTA_PROJECT`) for `X-Goog-User-Project`, falling back to
 `project`.
 
-`project`, `location`, `engine`, `assistant`, `collection`, and
+`project`, `location`, `engine`, `assistant`, `collection`, `dataStores`, and
 `credentialsFile` are global-only connection settings. Project
 `.sagittarius/settings.json` files cannot override them.
 
@@ -107,17 +109,35 @@ back to `"default"`, `"gemini-2.5-pro"`, and `"gemini-2.5-flash"`.
 }
 ```
 
-## Client-side tools and attachments
+## Grounding, citations, tools, and attachments
 
-Discovery Engine `:streamAssist` has no native `functionDeclarations` field on
-the wire and does not accept inline image attachments. Use `@file` mentions to
-attach text and source files from your workspace.
-
-- **Default (`enableTools: false`):** Sagittarius disables client-side tool
-  declarations and strips tool instructions from the system prompt. You get
-  clean, grounded enterprise chat with `@file` text context and server-side
-  `:streamAssist` session continuity (automatically reset if history rewinds,
-  a turn cancels or errors, or a one-shot utility prompt runs).
+- **Google Web Grounding (`webGrounding`, default `true`):** Sends
+  `toolsSpec.webGroundingSpec: {}` on `:streamAssist` turns so responses stay
+  grounded in live Google Search results and append deduplicated **Sources**
+  links from `textGroundingMetadata`. Set `webGrounding` to `false` if your
+  enterprise app disables public web grounding.
+- **Enterprise Data Stores (`dataStores`, optional):** Leave blank to search all
+  connectors linked to the app in Google Cloud Console, or provide a
+  comma-separated list of Data Store IDs (or full
+  `projects/{project}/locations/{location}/collections/{collection}/dataStores/{id}`
+  paths) to scope `toolsSpec.vertexAiSearchSpec`. Bare IDs automatically resolve
+  the engine's numeric project number.
+- **`google_web_search` tool routing:** When `gemini-enterprise` is the active
+  provider (and `webGrounding` is enabled), `google_web_search` runs through
+  Gemini Enterprise `:streamAssist` instead of calling a separate Gemini API key
+  or Vertex AI endpoint. On other providers without a Gemini API key or Vertex
+  AI configured, `google_web_search` also falls back to a configured
+  `gemini-enterprise` provider before Brave or DuckDuckGo.
+- **Images, PDFs, and workspace files:** Attached or pasted images (`png`,
+  `jpeg`, `webp`, `gif`) and PDFs are uploaded to the Discovery Engine session
+  via `:addContextFile` (`fileIds`), while text, HTML, and code files attach as
+  inline `<attached_file>` blocks or `@file` mentions.
+- **Local tools (`enableTools`, default `false`):** Discovery Engine
+  `:streamAssist` has no native `functionDeclarations` field on the wire. By
+  default Sagittarius disables client-side tool declarations and strips tool
+  instructions from the system prompt for clean grounded enterprise chat with
+  server-side `:streamAssist` session continuity. Set `enableTools: true` to opt
+  into the prompt-driven `<sagittarius_tool_call>` local tools shim.
 - **Opt-in (`enableTools: true`):** Setting `"enableTools": true` under
   `providers.gemini-enterprise` turns on a structured `<sagittarius_tool_call>`
   ReAct prompt shim. Model tool calls parse on the client and run through the

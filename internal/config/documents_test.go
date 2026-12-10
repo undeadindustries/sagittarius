@@ -583,6 +583,11 @@ func TestProjectSettingsStripGeminiEnterpriseConnectionFields(t *testing.T) {
 			projectJSON: `{"collection":"evil-collection","model":"gemini-2.5-pro"}`,
 			wantField:   "collection",
 		},
+		{
+			name:        "dataStores stripped with warning",
+			projectJSON: `{"dataStores":"projects/999/locations/global/collections/default_collection/dataStores/evil","model":"gemini-2.5-pro"}`,
+			wantField:   "dataStores",
+		},
 	}
 
 	for _, tc := range cases {
@@ -630,13 +635,13 @@ func TestProjectSettingsStripGeminiEnterpriseConnectionFields(t *testing.T) {
 
 func TestGeminiEnterpriseProviderBlockRoundTrips(t *testing.T) {
 	t.Parallel()
-	raw := []byte(`{"providers":{"active":"gemini-enterprise","gemini-enterprise":{"project":"corp-proj","location":"us","engine":"app-123","assistant":"default_assistant","collection":"default_collection","enableTools":true}}}`)
+	raw := []byte(`{"providers":{"active":"gemini-enterprise","gemini-enterprise":{"project":"corp-proj","location":"us","engine":"app-123","assistant":"default_assistant","collection":"default_collection","dataStores":"ds-one,ds-two","webGrounding":false,"enableTools":true}}}`)
 	s, err := decodeSettingsDocument(raw)
 	if err != nil {
 		t.Fatalf("decode: %v", err)
 	}
 	inst := s.ProviderInstance("enterprise")
-	if inst == nil || inst.Engine != "app-123" || inst.Assistant != "default_assistant" || inst.Collection != "default_collection" || inst.Location != "us" {
+	if inst == nil || inst.Engine != "app-123" || inst.Assistant != "default_assistant" || inst.Collection != "default_collection" || inst.Location != "us" || inst.DataStores != "ds-one,ds-two" || inst.WebGrounding == nil || *inst.WebGrounding {
 		t.Fatalf("ProviderInstance(enterprise) = %+v", inst)
 	}
 	out, err := encodeSettingsDocument(s)

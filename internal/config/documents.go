@@ -785,6 +785,7 @@ func stripProjectConnection(providerID string, inst *ProviderInstanceConfig) *Pr
 		{"engine", &out.Engine},
 		{"assistant", &out.Assistant},
 		{"collection", &out.Collection},
+		{"dataStores", &out.DataStores},
 		{"credentialsFile", &out.CredentialsFile},
 	} {
 		if *f.value != "" {
@@ -808,7 +809,7 @@ func stripProjectConnection(providerID string, inst *ProviderInstanceConfig) *Pr
 func hasConnectionFields(inst *ProviderInstanceConfig) bool {
 	return inst != nil && (inst.BaseURL != "" || inst.WireFormat != "" || inst.WorkspaceID != "" ||
 		inst.Project != "" || inst.Location != "" || inst.Engine != "" ||
-		inst.Assistant != "" || inst.Collection != "" || inst.CredentialsFile != "")
+		inst.Assistant != "" || inst.Collection != "" || inst.DataStores != "" || inst.CredentialsFile != "")
 }
 
 // stripProjectConnectionRaw is stripProjectConnection for a still-encoded
@@ -917,7 +918,9 @@ func mergeProviderInstance(global, project *ProviderInstanceConfig) *ProviderIns
 	merged.Engine = overlayStr(global.Engine, project.Engine)
 	merged.Assistant = overlayStr(global.Assistant, project.Assistant)
 	merged.Collection = overlayStr(global.Collection, project.Collection)
+	merged.DataStores = overlayStr(global.DataStores, project.DataStores)
 	merged.CredentialsFile = overlayStr(global.CredentialsFile, project.CredentialsFile)
+	merged.WebGrounding = overlayPtr(global.WebGrounding, project.WebGrounding)
 	merged.ShowThinking = overlayPtr(global.ShowThinking, project.ShowThinking)
 	merged.ReasoningHistory = overlayStr(global.ReasoningHistory, project.ReasoningHistory)
 	if len(project.ChatTemplateKwargs) > 0 {

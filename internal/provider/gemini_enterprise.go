@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -43,16 +44,18 @@ const (
 	// quota checks against X-Goog-User-Project.
 	EnterpriseQuotaRole = "roles/serviceusage.serviceUsageConsumer"
 
-	envGeminiEnterpriseProject    = "SAGITTARIUS_GEMINI_ENTERPRISE_PROJECT"
-	envCloudSDKCoreProject        = "CLOUDSDK_CORE_PROJECT"
-	envCloudSDKConfig             = "CLOUDSDK_CONFIG"
-	envGoogleAppCredentials       = "GOOGLE_APPLICATION_CREDENTIALS"
-	envGoogleCloudQuotaProject    = "GOOGLE_CLOUD_QUOTA_PROJECT"
-	envGeminiEnterpriseLocation   = "SAGITTARIUS_GEMINI_ENTERPRISE_LOCATION"
-	envGeminiEnterpriseEngine     = "SAGITTARIUS_GEMINI_ENTERPRISE_ENGINE"
-	envGeminiEnterpriseAppID      = "SAGITTARIUS_GEMINI_ENTERPRISE_APP_ID"
-	envGeminiEnterpriseAssistant  = "SAGITTARIUS_GEMINI_ENTERPRISE_ASSISTANT"
-	envGeminiEnterpriseCollection = "SAGITTARIUS_GEMINI_ENTERPRISE_COLLECTION"
+	envGeminiEnterpriseProject      = "SAGITTARIUS_GEMINI_ENTERPRISE_PROJECT"
+	envCloudSDKCoreProject          = "CLOUDSDK_CORE_PROJECT"
+	envCloudSDKConfig               = "CLOUDSDK_CONFIG"
+	envGoogleAppCredentials         = "GOOGLE_APPLICATION_CREDENTIALS"
+	envGoogleCloudQuotaProject      = "GOOGLE_CLOUD_QUOTA_PROJECT"
+	envGeminiEnterpriseLocation     = "SAGITTARIUS_GEMINI_ENTERPRISE_LOCATION"
+	envGeminiEnterpriseEngine       = "SAGITTARIUS_GEMINI_ENTERPRISE_ENGINE"
+	envGeminiEnterpriseAppID        = "SAGITTARIUS_GEMINI_ENTERPRISE_APP_ID"
+	envGeminiEnterpriseAssistant    = "SAGITTARIUS_GEMINI_ENTERPRISE_ASSISTANT"
+	envGeminiEnterpriseCollection   = "SAGITTARIUS_GEMINI_ENTERPRISE_COLLECTION"
+	envGeminiEnterpriseDataStores   = "SAGITTARIUS_GEMINI_ENTERPRISE_DATA_STORES"
+	envGeminiEnterpriseWebGrounding = "SAGITTARIUS_GEMINI_ENTERPRISE_WEB_GROUNDING"
 
 	gcloudADCFileName = "application_default_credentials.json"
 
@@ -61,7 +64,9 @@ const (
 	EnterpriseSourceADC  = "Application Default Credentials"
 
 	errEnterpriseServiceAccountRejected = "gemini Enterprise requires human user OAuth/ADC credentials (service accounts cannot consume a per-user Gemini Enterprise license); run 'gcloud auth application-default login'"
-	errEnterpriseInlineImageUnsupported = "gemini Enterprise streamAssist adapter does not support inline image attachments (or PDFs); attach text/HTML/code files or use @file paths"
+
+	enterpriseContextFileTimeout = 30 * time.Second
+	enterpriseEngineProbeTimeout = 10 * time.Second
 
 	maxEnterpriseErrorBodyBytes         = 64 * 1024
 	maxEnterpriseSSEScannerBytes        = 2 * 1024 * 1024
@@ -117,6 +122,86 @@ func ValidateEnterpriseLocation(location string) error {
 		return fmt.Errorf("location %q is not a valid Gemini Enterprise location (expected global, us, eu, or a lowercase region)", location)
 	}
 	return nil
+}
+
+// ParseEnterpriseDataStores parses and validates a comma- or newline-separated
+// list of Discovery Engine Data Store IDs or full resource names
+// (projects/{project}/locations/{location}/collections/{collection}/dataStores/{id}).
+func ParseEnterpriseDataStores(raw string) ([]string, error) {
+	if strings.TrimSpace(raw) == "" {
+		return nil, nil
+	}
+	parts := strings.FieldsFunc(raw, func(r rune) bool {
+		return r == ',' || r == '\n' || r == '\r'
+	})
+	out := make([]string, 0, len(parts))
+	seen := make(map[string]struct{}, len(parts))
+	for _, p := range parts {
+		item := strings.TrimSpace(p)
+		if item == "" {
+			continue
+		}
+		if err := validateEnterpriseDataStoreEntry(item); err != nil {
+			return nil, err
+		}
+		if _, dup := seen[item]; dup {
+			continue
+		}
+		seen[item] = struct{}{}
+		out = append(out, item)
+	}
+	return out, nil
+}
+
+func validateEnterpriseDataStoreEntry(entry string) error {
+	if !strings.Contains(entry, "/") {
+		return ValidateEnterpriseSegment("dataStore", entry)
+	}
+	segs := strings.Split(entry, "/")
+	if len(segs) != 8 ||
+		segs[0] != "projects" ||
+		segs[2] != "locations" ||
+		segs[4] != "collections" ||
+		segs[6] != "dataStores" {
+		return fmt.Errorf(
+			"gemini enterprise dataStore %q must be a bare Data Store ID or full resource path projects/{project}/locations/{location}/collections/{collection}/dataStores/{id}",
+			entry,
+		)
+	}
+	if err := ValidateEnterpriseSegment("project", segs[1]); err != nil {
+		return err
+	}
+	if err := ValidateEnterpriseLocation(segs[3]); err != nil {
+		return err
+	}
+	if err := ValidateEnterpriseSegment("collection", segs[5]); err != nil {
+		return err
+	}
+	return ValidateEnterpriseSegment("dataStore", segs[7])
+}
+
+// ResolveEnterpriseWebGrounding returns whether Discovery Engine web grounding
+// is enabled for ep (defaults to true unless explicitly disabled in settings or
+// SAGITTARIUS_GEMINI_ENTERPRISE_WEB_GROUNDING).
+func ResolveEnterpriseWebGrounding(ep *GeminiEnterpriseEndpoint) bool {
+	if ep != nil && ep.WebGrounding != nil {
+		return *ep.WebGrounding
+	}
+	if raw := strings.TrimSpace(os.Getenv(envGeminiEnterpriseWebGrounding)); raw != "" {
+		if b, err := strconv.ParseBool(raw); err == nil {
+			return b
+		}
+	}
+	return true
+}
+
+// ResolveEnterpriseDataStoresRaw returns the raw comma-separated dataStores
+// string from ep or SAGITTARIUS_GEMINI_ENTERPRISE_DATA_STORES.
+func ResolveEnterpriseDataStoresRaw(ep *GeminiEnterpriseEndpoint) string {
+	if ep != nil && strings.TrimSpace(ep.DataStores) != "" {
+		return strings.TrimSpace(ep.DataStores)
+	}
+	return strings.TrimSpace(os.Getenv(envGeminiEnterpriseDataStores))
 }
 
 // enterpriseEngineBaseAndPath validates project, location, collection, and
@@ -211,6 +296,39 @@ func (conn GeminiEnterpriseConnection) EngineURL() (string, error) {
 // StreamAssistURL returns the validated v1 :streamAssist endpoint URL for conn.
 func (conn GeminiEnterpriseConnection) StreamAssistURL() (string, error) {
 	return StreamAssistURL(conn.BaseURL, conn.Project, conn.Location, conn.Collection, conn.Engine, conn.Assistant)
+}
+
+// AddContextFileURL returns the Discovery Engine v1 :addContextFile endpoint
+// URL for sessionResource (a full projects/.../sessions/{id} resource name, or
+// empty / "-" to auto-create a new session on the server).
+func (conn GeminiEnterpriseConnection) AddContextFileURL(sessionResource string) (string, error) {
+	host, engineResource, err := enterpriseEngineBaseAndPath(conn.BaseURL, conn.Project, conn.Location, conn.Collection, conn.Engine)
+	if err != nil {
+		return "", err
+	}
+	sess := strings.TrimSpace(sessionResource)
+	if sess == "" || sess == "-" {
+		return fmt.Sprintf("%s/v1/%s/sessions/-:addContextFile", host, engineResource), nil
+	}
+	sess = strings.TrimPrefix(sess, "/")
+	segs := strings.Split(sess, "/")
+	if len(segs) != 10 ||
+		segs[0] != "projects" ||
+		segs[2] != "locations" ||
+		segs[4] != "collections" ||
+		segs[6] != "engines" ||
+		segs[8] != "sessions" {
+		return "", fmt.Errorf("gemini enterprise invalid session resource %q", sessionResource)
+	}
+	for _, idx := range []int{1, 3, 5, 7, 9} {
+		if segs[idx] == "-" && idx == 9 {
+			continue
+		}
+		if err := ValidateEnterpriseSegment("session", segs[idx]); err != nil {
+			return "", err
+		}
+	}
+	return fmt.Sprintf("%s/v1/%s:addContextFile", host, sess), nil
 }
 
 type enterpriseIncompleteConfigError string
@@ -543,11 +661,14 @@ func enterpriseCacheIdentity(ep *GeminiEnterpriseEndpoint) string {
 	}
 	h := sha256.New()
 	for _, part := range []string{
-		ep.Project, ep.Location, ep.Engine, ep.Assistant, ep.Collection, ep.CredentialsFile, ep.BaseURL,
+		ep.Project, ep.Location, ep.Engine, ep.Assistant, ep.Collection, ep.DataStores,
+		strconv.FormatBool(ResolveEnterpriseWebGrounding(ep)),
+		ep.CredentialsFile, ep.BaseURL,
 		os.Getenv(envGeminiEnterpriseProject), os.Getenv(envGoogleCloudProject), os.Getenv(envCloudSDKCoreProject),
 		os.Getenv(envGeminiEnterpriseLocation),
 		os.Getenv(envGeminiEnterpriseEngine), os.Getenv(envGeminiEnterpriseAppID),
 		os.Getenv(envGeminiEnterpriseAssistant), os.Getenv(envGeminiEnterpriseCollection),
+		os.Getenv(envGeminiEnterpriseDataStores), os.Getenv(envGeminiEnterpriseWebGrounding),
 		os.Getenv(envGoogleAppCredentials), os.Getenv(envGoogleCloudQuotaProject),
 		os.Getenv(envCloudSDKConfig),
 	} {
@@ -583,12 +704,18 @@ func newGeminiEnterpriseGenerator(ctx context.Context, endpoint EndpointConfig) 
 	if err != nil {
 		return nil, err
 	}
+	dataStores, err := ParseEnterpriseDataStores(ResolveEnterpriseDataStoresRaw(endpoint.Enterprise))
+	if err != nil {
+		return nil, err
+	}
 	gen, err := NewGeminiEnterpriseGenerator(ctx, GeminiEnterpriseConfig{
 		Connection:           conn,
 		Model:                endpoint.Model,
 		Timeout:              endpoint.Timeout,
 		SystemPromptOverride: endpoint.SystemPromptOverride,
 		ToolsEnabled:         endpoint.ToolsEnabled,
+		WebGrounding:         ResolveEnterpriseWebGrounding(endpoint.Enterprise),
+		DataStores:           dataStores,
 		ProviderID:           endpoint.ProviderID,
 		FirstTokenTimeout:    endpoint.FirstTokenTimeout,
 	})
@@ -798,6 +925,8 @@ type GeminiEnterpriseConfig struct {
 	Timeout              time.Duration
 	SystemPromptOverride string
 	ToolsEnabled         bool
+	WebGrounding         bool
+	DataStores           []string
 	ProviderID           string
 	FirstTokenTimeout    time.Duration
 }
@@ -811,9 +940,17 @@ type GeminiEnterpriseGenerator struct {
 	timeout              time.Duration
 	systemPromptOverride string
 	toolsEnabled         bool
+	webGrounding         bool
+	dataStores           []string
 	providerID           string
 	firstTokenTimeout    time.Duration
 	retryBackoffs        []time.Duration
+
+	// projectNumMu guards lazy engine-metadata lookup used to expand bare
+	// Data Store IDs with the numeric GCP project number. Never held across I/O.
+	projectNumMu     sync.Mutex
+	projectNumProbed bool
+	projectNumber    string
 
 	// chainMu guards chain and chainGen. It is NEVER held across network I/O.
 	chainMu  sync.Mutex
@@ -843,6 +980,10 @@ func NewGeminiEnterpriseGenerator(ctx context.Context, cfg GeminiEnterpriseConfi
 	if providerID == "" {
 		providerID = string(config.BuiltInGeminiEnterprise)
 	}
+	var dsCopy []string
+	if len(cfg.DataStores) > 0 {
+		dsCopy = slices.Clone(cfg.DataStores)
+	}
 	return &GeminiEnterpriseGenerator{
 		conn:                 cfg.Connection,
 		client:               hc,
@@ -851,6 +992,8 @@ func NewGeminiEnterpriseGenerator(ctx context.Context, cfg GeminiEnterpriseConfi
 		timeout:              cfg.Timeout,
 		systemPromptOverride: strings.TrimSpace(cfg.SystemPromptOverride),
 		toolsEnabled:         cfg.ToolsEnabled,
+		webGrounding:         cfg.WebGrounding,
+		dataStores:           dsCopy,
 		providerID:           providerID,
 		firstTokenTimeout:    cfg.FirstTokenTimeout,
 	}, nil
@@ -882,7 +1025,35 @@ func (g *GeminiEnterpriseGenerator) commitChainIfCurrent(gen uint64, next assist
 type streamAssistRequest struct {
 	Session        string                      `json:"session,omitempty"`
 	Query          streamAssistQuery           `json:"query"`
+	FileIDs        []string                    `json:"fileIds,omitempty"`
+	ToolsSpec      *streamAssistToolsSpec      `json:"toolsSpec,omitempty"`
 	GenerationSpec *streamAssistGenerationSpec `json:"generationSpec,omitempty"`
+}
+
+type streamAssistToolsSpec struct {
+	WebGroundingSpec   *streamAssistWebGroundingSpec   `json:"webGroundingSpec,omitempty"`
+	VertexAISearchSpec *streamAssistVertexAISearchSpec `json:"vertexAiSearchSpec,omitempty"`
+}
+
+type streamAssistWebGroundingSpec struct{}
+
+type streamAssistVertexAISearchSpec struct {
+	DataStoreSpecs []streamAssistDataStoreSpec `json:"dataStoreSpecs,omitempty"`
+}
+
+type streamAssistDataStoreSpec struct {
+	DataStore string `json:"dataStore"`
+}
+
+type addContextFileRequest struct {
+	FileName     string `json:"fileName"`
+	MimeType     string `json:"mimeType,omitempty"`
+	FileContents string `json:"fileContents"`
+}
+
+type addContextFileResponse struct {
+	Session string `json:"session,omitempty"`
+	FileID  string `json:"fileId,omitempty"`
 }
 
 type streamAssistQuery struct {
@@ -916,7 +1087,23 @@ type streamAssistReply struct {
 }
 
 type streamAssistGroundedContent struct {
-	Content *streamAssistContent `json:"content,omitempty"`
+	Content               *streamAssistContent               `json:"content,omitempty"`
+	TextGroundingMetadata *streamAssistTextGroundingMetadata `json:"textGroundingMetadata,omitempty"`
+}
+
+type streamAssistTextGroundingMetadata struct {
+	References []streamAssistGroundingReference `json:"references,omitempty"`
+}
+
+type streamAssistGroundingReference struct {
+	DocumentMetadata *streamAssistDocumentMetadata `json:"documentMetadata,omitempty"`
+}
+
+type streamAssistDocumentMetadata struct {
+	Document string `json:"document,omitempty"`
+	URI      string `json:"uri,omitempty"`
+	Title    string `json:"title,omitempty"`
+	Domain   string `json:"domain,omitempty"`
 }
 
 type streamAssistContent struct {
@@ -929,14 +1116,21 @@ type streamAssistSessionInfo struct {
 	Session string `json:"session,omitempty"`
 }
 
+type enterpriseInlineAttachment struct {
+	fileName string
+	mimeType string
+	data     []byte
+}
+
 type enterprisePreparedRequest struct {
-	wire       streamAssistRequest
-	model      string
-	sysHash    string
-	prefixHash string
-	msgCount   int
-	shimActive bool
-	snapGen    uint64
+	wire         streamAssistRequest
+	pendingFiles []enterpriseInlineAttachment
+	model        string
+	sysHash      string
+	prefixHash   string
+	msgCount     int
+	shimActive   bool
+	snapGen      uint64
 }
 
 // DebugWireRequest implements WireRequestDebugger without mutating chain state.
@@ -969,16 +1163,39 @@ func (g *GeminiEnterpriseGenerator) GenerateContentStream(
 	if err != nil {
 		return nil, err
 	}
-	body, err := json.Marshal(prep.wire)
-	if err != nil {
-		return nil, fmt.Errorf("encode gemini enterprise request: %w", err)
-	}
 
 	ch := make(chan StreamResponse)
 	go func() {
 		defer close(ch)
+
+		wire := prep.wire
+		if len(g.dataStores) > 0 {
+			projectRef := g.resolveProjectNumberForDataStores(ctx)
+			wire.ToolsSpec = g.buildToolsSpec(projectRef)
+		}
+		if len(prep.pendingFiles) > 0 {
+			sessName, fileIDs, upErr := g.uploadContextFiles(ctx, wire.Session, prep.pendingFiles)
+			if upErr != nil {
+				if !req.OneShot {
+					g.commitChainIfCurrent(prep.snapGen, assistChainState{})
+				}
+				sendOrDone(ctx, ch, StreamResponse{Error: upErr})
+				return
+			}
+			if sessName != "" {
+				wire.Session = sessName
+			}
+			wire.FileIDs = fileIDs
+		}
+
+		body, err := json.Marshal(wire)
+		if err != nil {
+			sendOrDone(ctx, ch, StreamResponse{Error: fmt.Errorf("encode gemini enterprise request: %w", err)})
+			return
+		}
+
 		var capturedSession string
-		err := runWithPreOutputRetry(ctx, g.providerID, ch, g.retryBackoffs, func() preOutputAttempt {
+		err = runWithPreOutputRetry(ctx, g.providerID, ch, g.retryBackoffs, func() preOutputAttempt {
 			capturedSession = ""
 			res := g.streamOnce(ctx, body, prep.shimActive, ch, &capturedSession)
 			res.onTransportRetry = func() { closeIdleConnections(g.client) }
@@ -996,7 +1213,7 @@ func (g *GeminiEnterpriseGenerator) GenerateContentStream(
 		if !req.OneShot {
 			nextSession := strings.TrimSpace(capturedSession)
 			if nextSession == "" {
-				nextSession = prep.wire.Session
+				nextSession = wire.Session
 			}
 			if nextSession != "" {
 				g.commitChainIfCurrent(prep.snapGen, assistChainState{
@@ -1013,10 +1230,6 @@ func (g *GeminiEnterpriseGenerator) GenerateContentStream(
 }
 
 func (g *GeminiEnterpriseGenerator) prepareRequest(req *GenerateRequest) (enterprisePreparedRequest, error) {
-	if err := rejectInlineDataMessages(req.Messages); err != nil {
-		return enterprisePreparedRequest{}, err
-	}
-
 	model := g.model
 	if strings.TrimSpace(req.Model) != "" {
 		model = strings.TrimSpace(req.Model)
@@ -1034,37 +1247,43 @@ func (g *GeminiEnterpriseGenerator) prepareRequest(req *GenerateRequest) (enterp
 	if !strings.EqualFold(model, "default") {
 		genSpec = &streamAssistGenerationSpec{ModelID: model}
 	}
+	toolsSpec := g.buildToolsSpec(g.conn.Project)
 
 	if req.OneShot {
 		queryText := buildBootstrapQueryText(effSys, req.Messages)
 		return enterprisePreparedRequest{
 			wire: streamAssistRequest{
 				Query:          streamAssistQuery{Text: queryText},
+				ToolsSpec:      toolsSpec,
 				GenerationSpec: genSpec,
 			},
-			model:      model,
-			sysHash:    sysHash,
-			prefixHash: fullPrefixHash,
-			msgCount:   len(req.Messages),
-			shimActive: false,
+			pendingFiles: collectEnterpriseInlineAttachments(req.Messages),
+			model:        model,
+			sysHash:      sysHash,
+			prefixHash:   fullPrefixHash,
+			msgCount:     len(req.Messages),
+			shimActive:   false,
 		}, nil
 	}
 
 	state, snapGen := g.snapshotChain()
 	if canContinueEnterpriseChain(state, model, sysHash, req.Messages) {
-		deltaText := formatEnterpriseTurnSlice(req.Messages[state.syncedCount+1:])
+		deltaMessages := req.Messages[state.syncedCount+1:]
+		deltaText := formatEnterpriseTurnSlice(deltaMessages)
 		return enterprisePreparedRequest{
 			wire: streamAssistRequest{
 				Session:        state.sessionName,
 				Query:          streamAssistQuery{Text: deltaText},
+				ToolsSpec:      toolsSpec,
 				GenerationSpec: genSpec,
 			},
-			model:      model,
-			sysHash:    sysHash,
-			prefixHash: fullPrefixHash,
-			msgCount:   len(req.Messages),
-			shimActive: shimActive,
-			snapGen:    snapGen,
+			pendingFiles: collectEnterpriseInlineAttachments(deltaMessages),
+			model:        model,
+			sysHash:      sysHash,
+			prefixHash:   fullPrefixHash,
+			msgCount:     len(req.Messages),
+			shimActive:   shimActive,
+			snapGen:      snapGen,
 		}, nil
 	}
 
@@ -1072,15 +1291,233 @@ func (g *GeminiEnterpriseGenerator) prepareRequest(req *GenerateRequest) (enterp
 	return enterprisePreparedRequest{
 		wire: streamAssistRequest{
 			Query:          streamAssistQuery{Text: queryText},
+			ToolsSpec:      toolsSpec,
 			GenerationSpec: genSpec,
 		},
-		model:      model,
-		sysHash:    sysHash,
-		prefixHash: fullPrefixHash,
-		msgCount:   len(req.Messages),
-		shimActive: shimActive,
-		snapGen:    snapGen,
+		pendingFiles: collectEnterpriseInlineAttachments(req.Messages),
+		model:        model,
+		sysHash:      sysHash,
+		prefixHash:   fullPrefixHash,
+		msgCount:     len(req.Messages),
+		shimActive:   shimActive,
+		snapGen:      snapGen,
 	}, nil
+}
+
+func (g *GeminiEnterpriseGenerator) buildToolsSpec(projectRef string) *streamAssistToolsSpec {
+	if !g.webGrounding && len(g.dataStores) == 0 {
+		return nil
+	}
+	spec := &streamAssistToolsSpec{}
+	if g.webGrounding {
+		spec.WebGroundingSpec = &streamAssistWebGroundingSpec{}
+	}
+	if len(g.dataStores) > 0 {
+		proj := strings.TrimSpace(projectRef)
+		if proj == "" {
+			proj = g.conn.Project
+		}
+		dsSpecs := make([]streamAssistDataStoreSpec, 0, len(g.dataStores))
+		for _, ds := range g.dataStores {
+			if strings.Contains(ds, "/") {
+				dsSpecs = append(dsSpecs, streamAssistDataStoreSpec{DataStore: ds})
+			} else {
+				full := fmt.Sprintf(
+					"projects/%s/locations/%s/collections/%s/dataStores/%s",
+					proj, g.conn.Location, g.conn.Collection, ds,
+				)
+				dsSpecs = append(dsSpecs, streamAssistDataStoreSpec{DataStore: full})
+			}
+		}
+		spec.VertexAISearchSpec = &streamAssistVertexAISearchSpec{DataStoreSpecs: dsSpecs}
+	}
+	return spec
+}
+
+func (g *GeminiEnterpriseGenerator) hasBareDataStoreIDs() bool {
+	for _, ds := range g.dataStores {
+		if !strings.Contains(ds, "/") {
+			return true
+		}
+	}
+	return false
+}
+
+func isAllASCIIOnlyDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func (g *GeminiEnterpriseGenerator) resolveProjectNumberForDataStores(ctx context.Context) string {
+	if !g.hasBareDataStoreIDs() || isAllASCIIOnlyDigits(g.conn.Project) {
+		return g.conn.Project
+	}
+	g.projectNumMu.Lock()
+	if g.projectNumProbed {
+		num := g.projectNumber
+		g.projectNumMu.Unlock()
+		if num != "" {
+			return num
+		}
+		return g.conn.Project
+	}
+	g.projectNumMu.Unlock()
+
+	engineURL, err := g.conn.EngineURL()
+	if err != nil {
+		return g.conn.Project
+	}
+	probeCtx, cancel := context.WithTimeout(ctx, enterpriseEngineProbeTimeout)
+	defer cancel()
+	httpReq, err := http.NewRequestWithContext(probeCtx, http.MethodGet, engineURL, nil)
+	if err != nil {
+		return g.conn.Project
+	}
+	httpReq.Header.Set("Accept", "application/json")
+	resp, err := g.client.Do(httpReq)
+	if err != nil {
+		return g.conn.Project
+	}
+	defer func() { _ = resp.Body.Close() }()
+	var discovered string
+	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+		var eng struct {
+			Name string `json:"name"`
+		}
+		if json.NewDecoder(io.LimitReader(resp.Body, maxEnterpriseErrorBodyBytes)).Decode(&eng) == nil {
+			segs := strings.Split(strings.TrimPrefix(strings.TrimSpace(eng.Name), "/"), "/")
+			if len(segs) >= 2 && segs[0] == "projects" && isAllASCIIOnlyDigits(segs[1]) {
+				discovered = segs[1]
+			}
+		}
+	}
+	g.projectNumMu.Lock()
+	g.projectNumProbed = true
+	g.projectNumber = discovered
+	g.projectNumMu.Unlock()
+	if discovered != "" {
+		return discovered
+	}
+	return g.conn.Project
+}
+
+func collectEnterpriseInlineAttachments(messages []Message) []enterpriseInlineAttachment {
+	var out []enterpriseInlineAttachment
+	for _, msg := range messages {
+		for _, p := range msg.Parts {
+			if p.InlineData == nil || len(p.InlineData.Data) == 0 {
+				continue
+			}
+			mimeType := strings.TrimSpace(p.InlineData.MIMEType)
+			if mimeType == "" {
+				mimeType = "application/octet-stream"
+			}
+			out = append(out, enterpriseInlineAttachment{
+				fileName: defaultContextFileName(len(out)+1, mimeType),
+				mimeType: mimeType,
+				data:     p.InlineData.Data,
+			})
+		}
+	}
+	return out
+}
+
+func defaultContextFileName(index int, mimeType string) string {
+	ext := ".bin"
+	switch strings.ToLower(strings.TrimSpace(mimeType)) {
+	case "image/png":
+		ext = ".png"
+	case "image/jpeg", "image/jpg":
+		ext = ".jpg"
+	case "image/webp":
+		ext = ".webp"
+	case "image/gif":
+		ext = ".gif"
+	case "application/pdf":
+		ext = ".pdf"
+	}
+	return fmt.Sprintf("attachment-%d%s", index, ext)
+}
+
+func (g *GeminiEnterpriseGenerator) uploadContextFiles(
+	ctx context.Context,
+	sessionResource string,
+	files []enterpriseInlineAttachment,
+) (string, []string, error) {
+	sess := strings.TrimSpace(sessionResource)
+	fileIDs := make([]string, 0, len(files))
+	for _, f := range files {
+		nextSess, fileID, err := g.addContextFile(ctx, sess, f)
+		if err != nil {
+			return "", nil, err
+		}
+		if nextSess != "" {
+			sess = nextSess
+		}
+		if fileID != "" {
+			fileIDs = append(fileIDs, fileID)
+		}
+	}
+	return sess, fileIDs, nil
+}
+
+func (g *GeminiEnterpriseGenerator) addContextFile(
+	ctx context.Context,
+	sessionResource string,
+	att enterpriseInlineAttachment,
+) (string, string, error) {
+	targetURL, err := g.conn.AddContextFileURL(sessionResource)
+	if err != nil {
+		return "", "", err
+	}
+	payload, err := json.Marshal(addContextFileRequest{
+		FileName:     att.fileName,
+		MimeType:     att.mimeType,
+		FileContents: base64.StdEncoding.EncodeToString(att.data),
+	})
+	if err != nil {
+		return "", "", fmt.Errorf("encode addContextFile request: %w", err)
+	}
+	uploadCtx, cancel := context.WithTimeout(ctx, enterpriseContextFileTimeout)
+	defer cancel()
+	httpReq, err := http.NewRequestWithContext(uploadCtx, http.MethodPost, targetURL, bytes.NewReader(payload))
+	if err != nil {
+		return "", "", fmt.Errorf("create addContextFile request: %w", err)
+	}
+	httpReq.Header.Set("Content-Type", "application/json")
+	httpReq.Header.Set("Accept", "application/json")
+
+	resp, err := g.client.Do(httpReq)
+	if err != nil {
+		return "", "", mapHTTPTransportError(err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	raw, readErr := io.ReadAll(io.LimitReader(resp.Body, maxEnterpriseErrorBodyBytes))
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		if len(raw) == 0 && readErr != nil {
+			raw = []byte(readErr.Error())
+		}
+		return "", "", explainEnterpriseHTTPError(resp.StatusCode, raw, g.conn)
+	}
+	if readErr != nil {
+		return "", "", fmt.Errorf("read addContextFile response: %w", readErr)
+	}
+	var out addContextFileResponse
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return "", "", fmt.Errorf("decode addContextFile response: %w", err)
+	}
+	if strings.TrimSpace(out.FileID) == "" {
+		return "", "", errors.New("gemini enterprise addContextFile returned an empty fileId")
+	}
+	return strings.TrimSpace(out.Session), strings.TrimSpace(out.FileID), nil
 }
 
 func canContinueEnterpriseChain(state assistChainState, model, sysHash string, messages []Message) bool {
@@ -1106,17 +1543,6 @@ func canContinueEnterpriseChain(state assistChainState, model, sysHash string, m
 		}
 	}
 	return true
-}
-
-func rejectInlineDataMessages(messages []Message) error {
-	for _, msg := range messages {
-		for _, p := range msg.Parts {
-			if p.InlineData != nil {
-				return errors.New(errEnterpriseInlineImageUnsupported)
-			}
-		}
-	}
-	return nil
 }
 
 type enterpriseToolDecl struct {
@@ -1371,6 +1797,8 @@ func (g *GeminiEnterpriseGenerator) streamOnce(
 
 	emitted := false
 	var filter enterpriseToolStreamFilter
+	var groundingSources []enterpriseGroundingSource
+	seenSourceKeys := make(map[string]struct{})
 
 	emitChunk := func(sr StreamResponse) bool {
 		if chunkEmitsVisibleOutput(sr) {
@@ -1406,11 +1834,18 @@ func (g *GeminiEnterpriseGenerator) streamOnce(
 		}
 
 		for _, reply := range chunk.Answer.Replies {
-			if reply.GroundedContent == nil || reply.GroundedContent.Content == nil {
+			if reply.GroundedContent == nil {
 				continue
 			}
+			if reply.GroundedContent.TextGroundingMetadata != nil {
+				collectEnterpriseGroundingSources(
+					reply.GroundedContent.TextGroundingMetadata.References,
+					seenSourceKeys,
+					&groundingSources,
+				)
+			}
 			content := reply.GroundedContent.Content
-			if content.Text == "" {
+			if content == nil || content.Text == "" {
 				continue
 			}
 			guard.firstOutput()
@@ -1442,8 +1877,10 @@ func (g *GeminiEnterpriseGenerator) streamOnce(
 		return preOutputAttempt{emitted: emitted, err: err}
 	}
 
+	var toolCalls []ToolCall
 	if shimActive {
 		trailingProse, calls := filter.finish()
+		toolCalls = calls
 		if trailingProse != "" {
 			if !emitChunk(StreamResponse{TextDelta: trailingProse}) {
 				return preOutputAttempt{emitted: emitted, err: streamCtx.Err()}
@@ -1456,6 +1893,14 @@ func (g *GeminiEnterpriseGenerator) streamOnce(
 		}
 	}
 
+	if len(toolCalls) == 0 && len(groundingSources) > 0 {
+		if footer := formatEnterpriseGroundingSources(groundingSources); footer != "" {
+			if !emitChunk(StreamResponse{TextDelta: footer}) {
+				return preOutputAttempt{emitted: emitted, err: streamCtx.Err()}
+			}
+		}
+	}
+
 	if stall := guard.classify(nil); stall != nil {
 		return preOutputAttempt{emitted: emitted, err: stall}
 	}
@@ -1463,6 +1908,69 @@ func (g *GeminiEnterpriseGenerator) streamOnce(
 		return preOutputAttempt{emitted: emitted, err: streamCtx.Err()}
 	}
 	return preOutputAttempt{emitted: emitted}
+}
+
+type enterpriseGroundingSource struct {
+	title string
+	uri   string
+}
+
+func collectEnterpriseGroundingSources(
+	refs []streamAssistGroundingReference,
+	seen map[string]struct{},
+	out *[]enterpriseGroundingSource,
+) {
+	for _, ref := range refs {
+		if ref.DocumentMetadata == nil {
+			continue
+		}
+		uri := strings.TrimSpace(ref.DocumentMetadata.URI)
+		title := strings.TrimSpace(ref.DocumentMetadata.Title)
+		domain := strings.TrimSpace(ref.DocumentMetadata.Domain)
+		if uri != "" && !isSafeCitationURI(uri) {
+			uri = ""
+		}
+		if title == "" {
+			title = domain
+		}
+		if title == "" {
+			title = uri
+		}
+		if title == "" && uri == "" {
+			continue
+		}
+		key := uri
+		if key == "" {
+			key = "title:" + strings.ToLower(title)
+		}
+		if _, dup := seen[key]; dup {
+			continue
+		}
+		seen[key] = struct{}{}
+		*out = append(*out, enterpriseGroundingSource{title: title, uri: uri})
+	}
+}
+
+func isSafeCitationURI(raw string) bool {
+	lower := strings.ToLower(strings.TrimSpace(raw))
+	return strings.HasPrefix(lower, "https://") || strings.HasPrefix(lower, "http://")
+}
+
+func formatEnterpriseGroundingSources(sources []enterpriseGroundingSource) string {
+	if len(sources) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	b.WriteString("\n\n**Sources:**\n")
+	for _, s := range sources {
+		safeTitle := strings.NewReplacer("[", `\[`, "]", `\]`, "\n", " ", "\r", " ").Replace(s.title)
+		if s.uri != "" {
+			fmt.Fprintf(&b, "- [%s](%s)\n", safeTitle, s.uri)
+		} else {
+			fmt.Fprintf(&b, "- %s\n", safeTitle)
+		}
+	}
+	return b.String()
 }
 
 func readStreamAssistBody(r io.Reader, onChunk func(streamAssistResponse) error) error {
@@ -2043,6 +2551,14 @@ func explainEnterpriseAPIError(
 
 	if httpStatus >= 500 {
 		return &httpStatusError{Status: httpStatus, Message: msg}
+	}
+	if strings.Contains(combinedLower, "webgrounding") ||
+		strings.Contains(combinedLower, "web_grounding") ||
+		strings.Contains(combinedLower, "web grounding") {
+		return fmt.Errorf(
+			"gemini enterprise error (HTTP %d): %s (web grounding may be disabled on this Gemini Enterprise app; set webGrounding to false in Settings -> Providers -> Gemini Enterprise -> Advanced)",
+			httpStatus, msg,
+		)
 	}
 	if apiStatus != "" && msg != "" {
 		return fmt.Errorf("gemini enterprise error (HTTP %d %s): %s", httpStatus, apiStatus, msg)

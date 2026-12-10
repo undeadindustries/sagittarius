@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 
 	"google.golang.org/genai"
 
@@ -30,8 +31,9 @@ var ErrGeminiRequired = errors.New("a Gemini API key is required to use this cap
 // constructs its own connection so web tools can use Gemini grounding even when
 // the user's active chat provider is OpenRouter or OpenAI.
 type GeminiUtilityClient struct {
-	client *genai.Client
-	model  string
+	client     *genai.Client
+	model      string
+	enterprise *GeminiEnterpriseGenerator
 
 	// generateContentOverride allows tests to intercept GenerateContent calls.
 	generateContentOverride func(ctx context.Context, model string, contents []*genai.Content, config *genai.GenerateContentConfig) (*genai.GenerateContentResponse, error)
@@ -67,35 +69,79 @@ func NewGeminiUtilityClient(ctx context.Context, model string) (*GeminiUtilityCl
 	}, nil
 }
 
-// NewWebUtilityClient builds the client for the web tools. A Gemini API key
-// wins when configured; otherwise a configured Vertex AI provider is used, so
-// a Google Cloud-only setup still gets google_web_search and model-assisted
-// web_fetch. It returns ErrGeminiRequired when neither is available.
+// NewWebUtilityClient builds the client for the web tools. When the active
+// provider is gemini-enterprise (and webGrounding is enabled), it prefers
+// Gemini Enterprise (:streamAssist webGroundingSpec) so searches draw from the
+// user's seat license rather than billing a configured API key. Otherwise it
+// tries Gemini API key, then Vertex AI, then a configured Gemini Enterprise
+// provider before returning ErrGeminiRequired.
 func NewWebUtilityClient(ctx context.Context, settings *config.Settings, model string) (*GeminiUtilityClient, error) {
+	activeEnterprise := settings != nil && settings.Providers != nil &&
+		config.NormalizeProviderID(settings.Providers.Active) == string(config.BuiltInGeminiEnterprise)
+	if activeEnterprise {
+		if entClient, entErr := newEnterpriseWebUtilityClient(ctx, settings); entErr == nil {
+			return entClient, nil
+		}
+	}
+
 	client, err := NewGeminiUtilityClient(ctx, model)
 	if !errors.Is(err, ErrGeminiRequired) {
 		return client, err
 	}
 	vertexID := string(config.BuiltInGeminiVertex)
-	if settings.ProviderInstance(vertexID) == nil {
+	if settings != nil && settings.ProviderInstance(vertexID) != nil {
+		endpoint, epErr := ResolveEndpointForProvider(settings, vertexID)
+		if epErr == nil {
+			if conn, cErr := ResolveVertexConnection(ctx, endpoint.Vertex); cErr == nil {
+				if gc, gErr := conn.NewClient(ctx); gErr == nil {
+					if model == "" {
+						model = vertexUtilityModel
+					}
+					return &GeminiUtilityClient{client: gc, model: model}, nil
+				}
+			}
+		}
+	}
+	if !activeEnterprise {
+		if entClient, entErr := newEnterpriseWebUtilityClient(ctx, settings); entErr == nil {
+			return entClient, nil
+		}
+	}
+	return nil, err
+}
+
+func newEnterpriseWebUtilityClient(ctx context.Context, settings *config.Settings) (*GeminiUtilityClient, error) {
+	if settings == nil {
+		return nil, ErrGeminiRequired
+	}
+	entID := string(config.BuiltInGeminiEnterprise)
+	inst := settings.ProviderInstance(entID)
+	if !isGeminiEnterpriseConfigured(inst) {
+		return nil, ErrGeminiRequired
+	}
+	endpoint, err := ResolveEndpointForProvider(settings, entID)
+	if err != nil {
 		return nil, err
 	}
-	endpoint, epErr := ResolveEndpointForProvider(settings, vertexID)
-	if epErr != nil {
-		return nil, fmt.Errorf("%w (Vertex AI fallback: %v)", ErrGeminiRequired, epErr)
+	if !ResolveEnterpriseWebGrounding(endpoint.Enterprise) {
+		return nil, ErrGeminiRequired
 	}
-	conn, cErr := ResolveVertexConnection(ctx, endpoint.Vertex)
-	if cErr != nil {
-		return nil, fmt.Errorf("%w (Vertex AI fallback: %v)", ErrGeminiRequired, cErr)
+	conn, err := ResolveGeminiEnterpriseConnection(ctx, endpoint.Enterprise)
+	if err != nil {
+		return nil, err
 	}
-	gc, cErr := conn.NewClient(ctx)
-	if cErr != nil {
-		return nil, fmt.Errorf("%w (Vertex AI fallback: %v)", ErrGeminiRequired, cErr)
+	gen, err := NewGeminiEnterpriseGenerator(ctx, GeminiEnterpriseConfig{
+		Connection:   conn,
+		Model:        endpoint.Model,
+		Timeout:      endpoint.Timeout,
+		ToolsEnabled: false,
+		WebGrounding: true,
+		ProviderID:   entID,
+	})
+	if err != nil {
+		return nil, err
 	}
-	if model == "" {
-		model = vertexUtilityModel
-	}
-	return &GeminiUtilityClient{client: gc, model: model}, nil
+	return &GeminiUtilityClient{enterprise: gen, model: endpoint.Model}, nil
 }
 
 func (c *GeminiUtilityClient) generateContent(ctx context.Context, model string, contents []*genai.Content, cfg *genai.GenerateContentConfig) (*genai.GenerateContentResponse, error) {
@@ -105,9 +151,17 @@ func (c *GeminiUtilityClient) generateContent(ctx context.Context, model string,
 	return c.client.Models.GenerateContent(ctx, model, contents, cfg)
 }
 
-// Search calls GenerateContent with the GoogleSearch tool enabled and returns the
-// synthesized response plus its grounding metadata (citations).
+// Search calls GenerateContent with the GoogleSearch tool enabled (or
+// Discovery Engine :streamAssist webGroundingSpec when backed by
+// gemini-enterprise) and returns the synthesized response plus citations.
 func (c *GeminiUtilityClient) Search(ctx context.Context, query string) (string, *genai.GroundingMetadata, error) {
+	if c.enterprise != nil {
+		text, err := collectEnterpriseOneShotText(ctx, c.enterprise, query)
+		if err != nil {
+			return "", nil, fmt.Errorf("gemini enterprise web search: %w", err)
+		}
+		return text, nil, nil
+	}
 	cfg := &genai.GenerateContentConfig{
 		Tools: []*genai.Tool{{GoogleSearch: &genai.GoogleSearch{}}},
 	}
@@ -126,6 +180,9 @@ func (c *GeminiUtilityClient) Search(ctx context.Context, query string) (string,
 // FetchURLContext calls GenerateContent with the URLContext tool enabled, allowing
 // Gemini to fetch and summarize authorized URLs embedded in the prompt.
 func (c *GeminiUtilityClient) FetchURLContext(ctx context.Context, prompt string) (string, *genai.GroundingMetadata, error) {
+	if c.client == nil && c.generateContentOverride == nil {
+		return "", nil, ErrGeminiRequired
+	}
 	cfg := &genai.GenerateContentConfig{
 		Tools: []*genai.Tool{{URLContext: &genai.URLContext{}}},
 	}
@@ -144,6 +201,13 @@ func (c *GeminiUtilityClient) FetchURLContext(ctx context.Context, prompt string
 // Summarize is a pure LLM call used by the HTTP fallback fetch path to summarize
 // extracted HTML text.
 func (c *GeminiUtilityClient) Summarize(ctx context.Context, prompt string) (string, error) {
+	if c.enterprise != nil && c.client == nil && c.generateContentOverride == nil {
+		text, err := collectEnterpriseOneShotText(ctx, c.enterprise, prompt)
+		if err != nil {
+			return "", fmt.Errorf("gemini enterprise summarize: %w", err)
+		}
+		return text, nil
+	}
 	cfg := &genai.GenerateContentConfig{}
 	resp, err := c.generateContent(ctx, c.model, []*genai.Content{
 		genai.NewContentFromText(prompt, genai.RoleUser),
@@ -155,4 +219,22 @@ func (c *GeminiUtilityClient) Summarize(ctx context.Context, prompt string) (str
 		return "", nil
 	}
 	return resp.Text(), nil
+}
+
+func collectEnterpriseOneShotText(ctx context.Context, gen *GeminiEnterpriseGenerator, prompt string) (string, error) {
+	ch, err := gen.GenerateContentStream(ctx, &GenerateRequest{
+		Messages: []Message{{Role: RoleUser, Parts: []Part{{Text: prompt}}}},
+		OneShot:  true,
+	})
+	if err != nil {
+		return "", err
+	}
+	var out strings.Builder
+	for sr := range ch {
+		if sr.Error != nil {
+			return "", sr.Error
+		}
+		out.WriteString(sr.TextDelta)
+	}
+	return out.String(), nil
 }

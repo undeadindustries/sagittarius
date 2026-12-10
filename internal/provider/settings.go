@@ -626,8 +626,14 @@ func InstanceSettingValues(settings *config.Settings, providerID string) map[str
 	if inst.Collection != "" {
 		out["collection"] = inst.Collection
 	}
+	if inst.DataStores != "" {
+		out["dataStores"] = inst.DataStores
+	}
 	if inst.CredentialsFile != "" {
 		out["credentialsFile"] = inst.CredentialsFile
+	}
+	if inst.WebGrounding != nil {
+		out["webGrounding"] = strconv.FormatBool(*inst.WebGrounding)
 	}
 	if inst.PromptMode != "" {
 		out["promptMode"] = string(inst.PromptMode)
@@ -791,6 +797,19 @@ func assignInstanceSetting(providerID string, cfg *config.ProviderInstanceConfig
 			}
 		}
 		cfg.Collection = value
+	case "dataStores":
+		if value != "" {
+			if _, err := ParseEnterpriseDataStores(value); err != nil {
+				return err
+			}
+		}
+		cfg.DataStores = value
+	case "webGrounding":
+		b, err := parseBool(key, value)
+		if err != nil {
+			return err
+		}
+		cfg.WebGrounding = b
 	case "credentialsFile":
 		path, err := ExpandCredentialsPath(value)
 		if err != nil {
