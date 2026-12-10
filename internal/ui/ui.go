@@ -78,6 +78,11 @@ type Options struct {
 	// SSHCopyTipShown is ui.sshCopyTipShown: the one-time SSH copy dialog has
 	// already been offered, so this session must not open it again.
 	SSHCopyTipShown bool
+	// HotExitEnabled persists unsaved prompt composer drafts (input text,
+	// collapsed pastes, and queued messages) across TUI exits and restores them
+	// on the next interactive launch for the same workspace. Never active in
+	// headless mode.
+	HotExitEnabled bool
 }
 
 // UI is the library-agnostic terminal interface. Agent code must depend on this

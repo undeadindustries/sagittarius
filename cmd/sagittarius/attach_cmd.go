@@ -442,6 +442,10 @@ func runAttachedTUIWithHandle(ctx context.Context, cli *client.Client, handle *p
 		screenMode = parsed
 	}
 	mouseOff := uiCfg.Mouse != nil && !*uiCfg.Mouse
+	hotExitEnabled := config.DefaultFilesHotExit == config.FilesHotExitOnExit
+	if docs != nil && docs.Merged() != nil {
+		hotExitEnabled = docs.Merged().EffectiveFilesHotExit() == config.FilesHotExitOnExit
+	}
 
 	snap, err := tuiclient.TranscriptSnapshot(ctx, cli, handle.SessionID)
 	if err != nil {
@@ -455,6 +459,7 @@ func runAttachedTUIWithHandle(ctx context.Context, cli *client.Client, handle *p
 		ScreenMode:                screenMode,
 		MouseOff:                  mouseOff,
 		SSHCopyTipShown:           uiCfg.SSHCopyTipShown,
+		HotExitEnabled:            hotExitEnabled,
 		BannerTitle:               "Sagittarius",
 		Version:                   version.String(),
 		InitialStatus:             ui.StatusBar{Mode: handle.Status.Mode, Left: handle.Status.Left, Right: handle.Status.Right, Detail: handle.Status.Detail},

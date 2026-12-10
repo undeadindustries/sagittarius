@@ -259,6 +259,7 @@ func (m *model) statusRowParts() (left, right string) {
 	// Prepend last so the copy hint is the leftmost segment of the right side:
 	// fitLeftRight truncates the right segment from its right edge when it
 	// overflows, so the hint survives the narrowest terminals.
+	right = prependStatus(right, m.draftNotice)
 	right = prependStatus(right, m.copyHint)
 
 	nWorking := 0

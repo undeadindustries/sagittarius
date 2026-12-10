@@ -5,9 +5,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"strings"
 	"sync"
+	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
 
@@ -60,6 +62,13 @@ func (t *Terminal) Run(ctx context.Context, app ui.App) error {
 	}
 	m := newModel(opts, app, t)
 	m.ctx = ctx
+	if m.hotExitEnabled && m.draftDir != "" {
+		if rec, draftErr := loadTUIDraft(m.draftDir, opts.WorkDir, time.Now()); draftErr != nil {
+			slog.Warn("tui draft: restore failed", "error", draftErr)
+		} else if rec != nil {
+			m.restoreDraft(rec)
+		}
+	}
 	t.mu.Lock()
 	t.model = m
 	t.mu.Unlock()
@@ -89,7 +98,14 @@ func (t *Terminal) Run(ctx context.Context, app ui.App) error {
 	t.program = p
 	t.mu.Unlock()
 
-	_, err := p.Run()
+	finalModel, err := p.Run()
+	if fm, ok := finalModel.(*model); ok && fm != nil {
+		m = fm
+	}
+
+	// Synchronously flush the final prompt draft after the Bubble Tea event
+	// loop exits (covers clean quit, Ctrl+C, and ctx cancellation).
+	m.flushDraftSync()
 
 	// Print the goodbye summary to the restored (normal) screen after the
 	// alt-screen program tears down, so it persists in the user's scrollback.

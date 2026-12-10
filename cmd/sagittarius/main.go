@@ -1160,6 +1160,7 @@ func runInteractive(screenReader bool, debug bool, opts runnerOptions) int {
 		ScreenMode:                screenMode,
 		MouseOff:                  mouseOff,
 		SSHCopyTipShown:           uiCfg.SSHCopyTipShown,
+		HotExitEnabled:            docs.Merged().EffectiveFilesHotExit() == config.FilesHotExitOnExit,
 		BannerTitle:               "Sagittarius",
 		Version:                   version.String(),
 		InitialStatus:             app.Status(),

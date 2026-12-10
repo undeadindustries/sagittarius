@@ -386,6 +386,19 @@ type model struct {
 	history *inputHistory
 	queue   []string
 
+	// Hot-exit prompt composer draft persistence (F2.3).
+	hotExitEnabled    bool
+	draftDir          string
+	draftGen          uint64
+	draftIO           *tuiDraftIO
+	draftDirty        bool
+	draftFirstDirtyAt time.Time
+	draftLastText     string
+	draftLastQueue    []string
+	draftLastPastes   map[string]string
+	draftNotice       string
+	draftNow          func() time.Time
+
 	// sidebarCancel cancels an in-flight mid-wait question. Esc while this is
 	// set cancels only the question, not the wait.
 	sidebarCancel context.CancelFunc
@@ -464,6 +477,14 @@ func newModel(opts ui.Options, app ui.App, term *Terminal) *model {
 		idleStatus.Right = "Ctrl+C or /quit to exit"
 	}
 
+	hotExitEnabled := opts.HotExitEnabled && !opts.Headless && opts.WorkDir != ""
+	var draftDir string
+	if hotExitEnabled {
+		if dir, err := resolveTUIDraftDir(); err == nil {
+			draftDir = dir
+		}
+	}
+
 	m := &model{
 		opts:              opts,
 		app:               app,
@@ -489,6 +510,9 @@ func newModel(opts ui.Options, app ui.App, term *Terminal) *model {
 		osc52Out:          io.Discard,
 		getenv:            os.Getenv,
 		localCopy:         clipboard.Copy,
+		hotExitEnabled:    hotExitEnabled,
+		draftDir:          draftDir,
+		draftIO:           &tuiDraftIO{},
 	}
 	// Focus after the textarea is stored on the model. Focus records a pointer
 	// to FocusedStyle; focusing the local copy would leave rendering reading
@@ -609,7 +633,8 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return next, cmd
 	}
 	extra := updated.screenFollowUp(wasInline, wasOverlay)
-	return updated, tea.Batch(cmd, extra, updated.maybeOpenCopyTip())
+	draftCmd := updated.trackDraftChange()
+	return updated, tea.Batch(cmd, extra, updated.maybeOpenCopyTip(), draftCmd)
 }
 
 func (m *model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
@@ -618,6 +643,10 @@ func (m *model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 	case screenLayoutSavedMsg:
 		return m, m.handleScreenLayoutSaved(msg)
+	case draftTickMsg:
+		return m, m.handleDraftTick(msg)
+	case draftSavedMsg:
+		return m, nil
 	}
 	if m.hasOverlay() {
 		if m.sel.dragging {
@@ -1953,6 +1982,7 @@ func (m *model) handleEnter() (tea.Model, tea.Cmd) {
 		m.titleDismissed = true
 		// The copy hint pointed at the reply the user is now answering.
 		m.copyHint = ""
+		m.draftNotice = ""
 	}
 	m.input.SetValue("")
 	m.pastes = newPasteStore() // reset paste store on submit
