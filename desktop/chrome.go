@@ -49,14 +49,17 @@ func setupApplicationMenu(app *application.App, win *application.WebviewWindow) 
 	fileMenu.Add("New Temporary Chat").SetAccelerator("CmdOrCtrl+Shift+N").OnClick(func(_ *application.Context) {
 		focusAndEmitMenu(app, win, "new-temp-session")
 	})
-	newWsItem := fileMenu.Add("New Workspace...")
+	newUntitledItem := fileMenu.Add("New Untitled File")
 	// On Windows and Linux, Ctrl+Alt+N collides with AltGr+N on international
 	// keyboard layouts (for example "ñ" or "ń"), so omit the native menu
 	// accelerator there; the webview handler still binds non-AltGr Ctrl+Alt+N.
 	if runtime.GOOS == "darwin" {
-		newWsItem.SetAccelerator("CmdOrCtrl+Alt+N")
+		newUntitledItem.SetAccelerator("CmdOrCtrl+Alt+N")
 	}
-	newWsItem.OnClick(func(_ *application.Context) {
+	newUntitledItem.OnClick(func(_ *application.Context) {
+		focusAndEmitMenu(app, win, "file:new-untitled")
+	})
+	fileMenu.Add("New Workspace...").OnClick(func(_ *application.Context) {
 		focusAndEmitMenu(app, win, "new-workspace")
 	})
 	fileMenu.AddSeparator()

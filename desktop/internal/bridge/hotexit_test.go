@@ -487,3 +487,139 @@ func TestHotExitConcurrentSavesRaceFree(t *testing.T) {
 		t.Fatalf("len(got) = %d, want 4", len(got))
 	}
 }
+
+func TestHotExitUntitledSaveListDeleteAndRenameSkip(t *testing.T) {
+	t.Parallel()
+
+	baseDir := t.TempDir()
+	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	st := newHotExitStore(func() time.Time { return now })
+	st.baseDirOverride = baseDir
+
+	ctx := t.Context()
+	wsKey := "local:/srv/untitled-proj"
+
+	untitledRec := HotExitRecord{
+		WSKey:    wsKey,
+		Root:     "/srv/untitled-proj",
+		RelPath:  "untitled:buf-1_A",
+		Untitled: true,
+		Title:    "Untitled-1",
+		Text:     "scratchpad notes\n",
+		EOL:      "lf",
+	}
+	if err := st.save(ctx, untitledRec); err != nil {
+		t.Fatalf("save untitled: %v", err)
+	}
+	fileRec := HotExitRecord{
+		WSKey:   wsKey,
+		Root:    "/srv/untitled-proj",
+		RelPath: "dir/file.go",
+		Text:    "package dir\n",
+		EOL:     "lf",
+	}
+	if err := st.save(ctx, fileRec); err != nil {
+		t.Fatalf("save file: %v", err)
+	}
+
+	got, err := st.list(ctx, wsKey)
+	if err != nil {
+		t.Fatalf("list: %v", err)
+	}
+	if len(got) != 2 {
+		t.Fatalf("len(list) = %d, want 2", len(got))
+	}
+	var foundUntitled *HotExitRecord
+	for i := range got {
+		if got[i].Untitled {
+			foundUntitled = &got[i]
+		}
+	}
+	if foundUntitled == nil {
+		t.Fatalf("untitled record missing from list: %+v", got)
+	}
+	if foundUntitled.RelPath != untitledRec.RelPath || foundUntitled.Title != "Untitled-1" || foundUntitled.Text != untitledRec.Text {
+		t.Fatalf("untitled record mismatch: %+v", foundUntitled)
+	}
+
+	// Renaming a directory or file must skip untitled records.
+	if err := st.rename(ctx, wsKey, "dir", "renamed"); err != nil {
+		t.Fatalf("rename dir: %v", err)
+	}
+	got, err = st.list(ctx, wsKey)
+	if err != nil {
+		t.Fatalf("list after rename: %v", err)
+	}
+	if len(got) != 2 {
+		t.Fatalf("len(list) after rename = %d, want 2", len(got))
+	}
+	byRel := make(map[string]HotExitRecord, len(got))
+	for _, r := range got {
+		byRel[r.RelPath] = r
+	}
+	if _, ok := byRel["renamed/file.go"]; !ok {
+		t.Fatalf("expected renamed/file.go in %+v", byRel)
+	}
+	if u, ok := byRel["untitled:buf-1_A"]; !ok || !u.Untitled || u.Title != "Untitled-1" {
+		t.Fatalf("untitled record altered by rename: %+v", byRel)
+	}
+
+	// Deleting an untitled record by its untitled:<id> key must succeed.
+	if err := st.delete(ctx, wsKey, untitledRec.RelPath); err != nil {
+		t.Fatalf("delete untitled: %v", err)
+	}
+	got, err = st.list(ctx, wsKey)
+	if err != nil {
+		t.Fatalf("list after delete: %v", err)
+	}
+	if len(got) != 1 || got[0].RelPath != "renamed/file.go" {
+		t.Fatalf("list after delete = %+v, want only renamed/file.go", got)
+	}
+}
+
+func TestHotExitUntitledKeyValidation(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name     string
+		relPath  string
+		untitled bool
+		wantErr  bool
+	}{
+		{name: "valid simple", relPath: "untitled:abc", untitled: true, wantErr: false},
+		{name: "valid uuid-like", relPath: "untitled:550e8400-e29b-41d4-a716-446655440000", untitled: true, wantErr: false},
+		{name: "valid max 64 chars", relPath: "untitled:" + strings.Repeat("a", 64), untitled: true, wantErr: false},
+		{name: "empty suffix", relPath: "untitled:", untitled: true, wantErr: true},
+		{name: "too long 65 chars", relPath: "untitled:" + strings.Repeat("a", 65), untitled: true, wantErr: true},
+		{name: "missing prefix", relPath: "buf-1", untitled: true, wantErr: true},
+		{name: "slash in suffix", relPath: "untitled:a/b", untitled: true, wantErr: true},
+		{name: "dotdot in suffix", relPath: "untitled:..", untitled: true, wantErr: true},
+		{name: "dot in suffix", relPath: "untitled:a.txt", untitled: true, wantErr: true},
+		{name: "space in suffix", relPath: "untitled:a b", untitled: true, wantErr: true},
+		{name: "nul in suffix", relPath: "untitled:a\x00b", untitled: true, wantErr: true},
+		{name: "reserved prefix rejected when not untitled", relPath: "untitled:abc", untitled: false, wantErr: true},
+	}
+
+	baseDir := t.TempDir()
+	st := newHotExitStore(func() time.Time { return time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC) })
+	st.baseDirOverride = baseDir
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := st.save(t.Context(), HotExitRecord{
+				WSKey:    "local:/srv/proj",
+				Root:     "/srv/proj",
+				RelPath:  tc.relPath,
+				Untitled: tc.untitled,
+				Title:    "Untitled-1",
+				Text:     "hello",
+			})
+			if tc.wantErr && err == nil {
+				t.Fatalf("save(%q, untitled=%v) succeeded, want error", tc.relPath, tc.untitled)
+			}
+			if !tc.wantErr && err != nil {
+				t.Fatalf("save(%q, untitled=%v) unexpected error: %v", tc.relPath, tc.untitled, err)
+			}
+		})
+	}
+}

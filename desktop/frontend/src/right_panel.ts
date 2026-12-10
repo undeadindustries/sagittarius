@@ -77,6 +77,7 @@ export interface RightPanelCallbacks {
   onBuildFileController?: ((relPath: string, group: EditorGroupIndex) => PanelBodyTab | null) | undefined;
   onRequestQuickOpen?: (() => void) | undefined;
   onRequestNewFile?: ((parentDirRel: string) => void) | undefined;
+  onRequestNewUntitledFile?: (() => void) | undefined;
   onOpenRecentFile?: ((relPath: string, pin: boolean) => void) | undefined;
   onRevealInTree?: ((relPath: string) => void) | undefined;
   onCopyActivePath?: ((relative: boolean) => void) | undefined;
@@ -212,6 +213,7 @@ export class RightPanel {
     const modChanges = cb.isMac ? "⇧⌘G" : "Ctrl+Shift+G";
     const modQuick = cb.isMac ? "⌘P" : "Ctrl+P";
     const modSplit = cb.isMac ? "⌘\\" : "Ctrl+\\";
+    const modUntitled = cb.isMac ? "⌥⌘N" : "Ctrl+Alt+N";
 
     // 1. Collapsed right rail (44px).
     this.railPlanSlot = el("div", { className: "sag-rail-plan-slot" });
@@ -282,7 +284,8 @@ export class RightPanel {
     const plusBtn = iconBtn("plus", "sag-rpanel-icon-btn sag-no-drag", "Open panel tab", (ev) => {
       ev.stopPropagation();
       const items: RowMenuItem[] = [
-        { label: "Files", onSelect: () => this.openSurfaceTab(FILES_TAB_ID) },
+        { label: "New Untitled File", shortcut: modUntitled, onSelect: () => this.cb.onRequestNewUntitledFile?.() },
+        { label: "Files", separatorBefore: true, onSelect: () => this.openSurfaceTab(FILES_TAB_ID) },
         { label: `Quick Open (${modQuick})`, onSelect: () => this.cb.onRequestQuickOpen?.() },
         { label: "Changes", onSelect: () => this.openSurfaceTab(CHANGES_TAB_ID) },
         { label: "Terminal", onSelect: () => this.openSurfaceTab(TERMINAL_TAB_ID) },
@@ -337,7 +340,7 @@ export class RightPanel {
 
     this.moreBtn = iconBtn("more", "sag-rpanel-icon-btn", "Panel options", (ev) => {
       ev.stopPropagation();
-      this.openMoreMenu(modSplit);
+      this.openMoreMenu(modSplit, modUntitled);
     }, 14);
 
     const searchBtn = iconBtn(
@@ -990,8 +993,9 @@ export class RightPanel {
       const ok = await ctrl.canClose();
       if (!ok) return false;
     }
-    this.disposeTabController(g, targetId);
-    this.tabStores[g].closeTab(targetId);
+    const closeId = ctrl?.id || targetId;
+    this.disposeTabController(g, closeId);
+    this.tabStores[g].closeTab(closeId);
     if (g === 1 && this.tabStores[1].isEmpty()) {
       this.focusedGroup = 0;
     }
@@ -1134,6 +1138,66 @@ export class RightPanel {
       buildFileController,
       options,
     );
+  }
+
+  /**
+   * Promotes an `untitled:*` tab to a disk-backed `file:*` tab across both
+   * editor groups after Save As succeeds.
+   */
+  public promoteUntitledTab(oldId: string, nextRel: string): void {
+    const newId = fileTabId(nextRel);
+    let anyPromoted = false;
+
+    for (const g of [0, 1] as const) {
+      const store = this.tabStores[g];
+      if (!store.findTab(oldId)) {
+        if (oldId !== newId && store.findTab(newId)) {
+          this.disposeTabController(g, newId);
+          store.closeTab(newId);
+          if (g === 1 && store.isEmpty()) {
+            this.focusedGroup = 0;
+          }
+          anyPromoted = true;
+        }
+        continue;
+      }
+
+      if (oldId !== newId && store.findTab(newId)) {
+        this.disposeTabController(g, newId);
+      }
+      if (!store.promoteUntitledTab(oldId, nextRel)) continue;
+      anyPromoted = true;
+
+      const oldKey = groupControllerKey(g, oldId);
+      const newKey = groupControllerKey(g, newId);
+      const ctrl = this.controllers.get(oldKey);
+      if (ctrl) {
+        ctrl.id = newId;
+        ctrl.title = baseNameOfRel(nextRel);
+        if (oldKey !== newKey) {
+          this.controllers.delete(oldKey);
+        }
+        this.controllers.set(newKey, ctrl);
+      }
+      const box = this.bodyContainers.get(oldKey);
+      if (box) {
+        if (oldKey !== newKey) {
+          this.bodyContainers.delete(oldKey);
+        }
+        const domId = safeDomId(newKey);
+        box.id = `rpanel-body-${domId}`;
+        box.setAttribute("aria-labelledby", `rpanel-tab-${domId}`);
+        this.bodyContainers.set(newKey, box);
+      }
+      if (this.lastActivatedKeys[g] === oldKey) {
+        this.lastActivatedKeys[g] = newKey;
+      }
+    }
+
+    if (!anyPromoted) return;
+    this.syncLayout();
+    this.renderTabsAndActiveBody();
+    this.emitTabs();
   }
 
   /** Remaps open `file:*` tabs and kept-alive containers across BOTH groups when a path is renamed/moved. */
@@ -1556,6 +1620,8 @@ export class RightPanel {
     switch (tab.kind) {
       case "file":
         return renderEntryIcon(tab.title, "file");
+      case "untitled":
+        return renderPanelIcon("new-file", 13);
       case "plan":
         return renderPanelIcon("plan", 13);
       case "changes":
@@ -2006,13 +2072,19 @@ export class RightPanel {
     });
   }
 
-  private openMoreMenu(modSplit: string): void {
+  private openMoreMenu(modSplit: string, modUntitled: string): void {
     const active = this.getActiveTab();
     const items: RowMenuItem[] = [];
+    items.push({
+      label: "New Untitled File",
+      shortcut: modUntitled,
+      onSelect: () => this.cb.onRequestNewUntitledFile?.(),
+    });
     if (active.path) {
       const targetPath = active.path;
       items.push({
         label: "Reveal in Tree",
+        separatorBefore: true,
         onSelect: () => this.cb.onRevealInTree?.(targetPath),
       });
       items.push({

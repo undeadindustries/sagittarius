@@ -20,10 +20,12 @@ import (
 )
 
 const (
-	hotExitDirName       = "desktop-backups"
-	hotExitRecordVersion = 1
-	hotExitFileExt       = ".json"
-	hotExitHashHexLen    = sha256.Size * 2
+	hotExitDirName          = "desktop-backups"
+	hotExitRecordVersion    = 1
+	hotExitFileExt          = ".json"
+	hotExitHashHexLen       = sha256.Size * 2
+	hotExitUntitledPrefix   = "untitled:"
+	maxUntitledKeySuffixLen = 64
 
 	// maxHotExitBufferBytes caps an individual unsaved buffer backup at 4 MiB,
 	// matching protocol.MaxFSWriteBytes so restored buffers remain saveable.
@@ -48,6 +50,8 @@ type HotExitRecord struct {
 	HostID        string `json:"hostId,omitempty"`
 	Root          string `json:"root"`
 	RelPath       string `json:"relPath"`
+	Untitled      bool   `json:"untitled,omitempty"`
+	Title         string `json:"title,omitempty"`
 	Text          string `json:"text"`
 	EOL           string `json:"eol"`
 	BOM           bool   `json:"bom"`
@@ -346,7 +350,7 @@ func (st *hotExitStore) save(ctx context.Context, rec HotExitRecord) error {
 	if err := validateHotExitWSKey(rec.WSKey); err != nil {
 		return err
 	}
-	if err := validateHotExitRelPath(rec.RelPath); err != nil {
+	if err := validateHotExitRecordPath(rec.RelPath, rec.Untitled); err != nil {
 		return err
 	}
 	if len(rec.Text) > st.maxBufferBytes {
@@ -389,7 +393,7 @@ func (st *hotExitStore) delete(ctx context.Context, wsKey, relPath string) error
 	if err := validateHotExitWSKey(wsKey); err != nil {
 		return err
 	}
-	if err := validateHotExitRelPath(relPath); err != nil {
+	if err := validateHotExitDeletePath(relPath); err != nil {
 		return err
 	}
 
@@ -494,7 +498,7 @@ func (st *hotExitStore) loadValidatedRecord(fullPath, expectedWSKey, expectedFil
 		slog.Warn("desktop: skipping hot exit backup with mismatched wsKey", "path", fullPath)
 		return HotExitRecord{}, false
 	}
-	if err := validateHotExitRelPath(rec.RelPath); err != nil {
+	if err := validateHotExitRecordPath(rec.RelPath, rec.Untitled); err != nil {
 		slog.Warn("desktop: skipping hot exit backup with invalid relPath", "path", fullPath, "error", err)
 		return HotExitRecord{}, false
 	}
@@ -571,7 +575,7 @@ func (st *hotExitStore) rename(ctx context.Context, wsKey, fromRel, toRel string
 		}
 		oldPath := filepath.Join(wsDir, de.Name())
 		rec, ok := st.loadValidatedRecord(oldPath, wsKey, stem, now)
-		if !ok {
+		if !ok || rec.Untitled {
 			continue
 		}
 		var newRel string
@@ -711,9 +715,45 @@ func validateHotExitWSKey(wsKey string) error {
 	return nil
 }
 
+func validateHotExitRecordPath(relPath string, untitled bool) error {
+	if untitled {
+		return validateHotExitUntitledKey(relPath)
+	}
+	return validateHotExitRelPath(relPath)
+}
+
+func validateHotExitDeletePath(relPath string) error {
+	if strings.HasPrefix(relPath, hotExitUntitledPrefix) {
+		return validateHotExitUntitledKey(relPath)
+	}
+	return validateHotExitRelPath(relPath)
+}
+
+func validateHotExitUntitledKey(key string) error {
+	if !strings.HasPrefix(key, hotExitUntitledPrefix) {
+		return fmt.Errorf("hot exit untitled key %q must start with %q", key, hotExitUntitledPrefix)
+	}
+	suffix := strings.TrimPrefix(key, hotExitUntitledPrefix)
+	if len(suffix) == 0 || len(suffix) > maxUntitledKeySuffixLen {
+		return fmt.Errorf("hot exit untitled key suffix length %d out of range [1, %d]", len(suffix), maxUntitledKeySuffixLen)
+	}
+	for i := 0; i < len(suffix); i++ {
+		c := suffix[i]
+		isAlpha := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+		isDigit := c >= '0' && c <= '9'
+		if !isAlpha && !isDigit && c != '_' && c != '-' {
+			return fmt.Errorf("hot exit untitled key %q contains invalid character %q", key, c)
+		}
+	}
+	return nil
+}
+
 func validateHotExitRelPath(relPath string) error {
 	if relPath == "" {
 		return errors.New("hot exit relative path is required")
+	}
+	if strings.HasPrefix(relPath, hotExitUntitledPrefix) {
+		return errors.New("hot exit relative path must not use reserved untitled prefix")
 	}
 	if strings.ContainsRune(relPath, '\x00') {
 		return errors.New("hot exit relative path must not contain NUL bytes")

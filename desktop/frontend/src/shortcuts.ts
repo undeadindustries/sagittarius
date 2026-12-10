@@ -41,6 +41,7 @@ export type ShortcutAction =
   | "new-terminal"
   | "quick-open"
   | "file-save"
+  | "file:new-untitled"
   | "edit-undo"
   | "edit-redo"
   | "panel-back"
@@ -130,7 +131,7 @@ export function shortcutAction(
   // by requiring the key to be "n" or a non-printable Dead/Unidentified value.
   if (primary && ev.altKey && !ev.shiftKey && !ev.altGraph && ev.code === "KeyN") {
     if (isMac || key === "n" || ev.key.length > 1) {
-      return "new-workspace";
+      return "file:new-untitled";
     }
   }
   if (primary && ev.altKey && !ev.shiftKey && !ev.altGraph && ev.code === "KeyB") {

@@ -8,7 +8,10 @@ import {
   buildBreadcrumbs,
   fileTabId,
   isSingletonTabKind,
+  isUntitledTabId,
+  parseUntitledTabId,
   planTabId,
+  untitledTabId,
 } from "../src/panel_tabs.ts";
 import { resolveFileVisual } from "../src/file_icons.ts";
 
@@ -244,11 +247,82 @@ test("Two independent PanelTabStore instances support split group 1 lifecycle an
   assert.equal(g1.getActiveId(), "");
   assert.equal(g1.isEditorTierActive(), false);
 
-  // Singleton tab kind classification: only file tabs may exist in both groups simultaneously.
+  // Singleton tab kind classification: file and untitled tabs are non-singleton.
   assert.equal(isSingletonTabKind("file"), false);
+  assert.equal(isSingletonTabKind("untitled"), false);
   assert.equal(isSingletonTabKind("changes"), true);
   assert.equal(isSingletonTabKind("terminal"), true);
   assert.equal(isSingletonTabKind("plan"), true);
   assert.equal(isSingletonTabKind("files"), true);
   assert.ok(CHANGES_TAB_ID && TERMINAL_TAB_ID);
+});
+
+test("PanelTabStore untitled tabs: IDs, exclusion from persisted paths/remap, workspace eviction, and Save As promotion", () => {
+  assert.equal(untitledTabId("buf-1"), "untitled:buf-1");
+  assert.equal(untitledTabId("untitled:buf-1"), "untitled:buf-1");
+  assert.equal(isUntitledTabId("untitled:buf-1"), true);
+  assert.equal(isUntitledTabId("untitled:"), false);
+  assert.equal(isUntitledTabId("file:a.ts"), false);
+  assert.equal(parseUntitledTabId("untitled:buf-1"), "buf-1");
+  assert.equal(parseUntitledTabId("file:a.ts"), null);
+
+  const store = new PanelTabStore();
+  store.openTab({
+    id: fileTabId("src/a.ts"),
+    kind: "file",
+    title: "a.ts",
+    path: "src/a.ts",
+    preview: false,
+    closable: true,
+  });
+  store.openTab({
+    id: untitledTabId("u1"),
+    kind: "untitled",
+    title: "Untitled-1",
+    preview: false,
+    dirty: true,
+    closable: true,
+  });
+
+  // Excluded from persisted open file paths.
+  assert.deepEqual(store.persistedOpenFilePaths(), ["src/a.ts"]);
+
+  // Breadcrumbs show just the untitled title without directory segments.
+  const untitledDesc = store.findTab(untitledTabId("u1"));
+  assert.ok(untitledDesc);
+  assert.deepEqual(buildBreadcrumbs(untitledDesc, "proj"), [
+    { label: "Untitled-1", isCurrent: true },
+  ]);
+
+  // remapPaths ignores untitled tabs.
+  const remapped = store.remapPaths("src", "pkg");
+  assert.equal(remapped.length, 1);
+  assert.equal(store.findTab(untitledTabId("u1"))?.title, "Untitled-1");
+
+  // replaceWorkspaceFileTabs evicts both file and untitled tabs when switching workspaces.
+  const removed = store.replaceWorkspaceFileTabs(["other.ts"], undefined);
+  assert.deepEqual(removed, [fileTabId("pkg/a.ts"), untitledTabId("u1")]);
+  assert.equal(store.findTab(untitledTabId("u1")), undefined);
+  assert.ok(store.findTab(fileTabId("other.ts")));
+
+  // Re-open untitled tab and verify Save As promotion converts it into a clean pinned file tab.
+  store.openTab({
+    id: untitledTabId("u1"),
+    kind: "untitled",
+    title: "Untitled-1",
+    preview: false,
+    dirty: true,
+    closable: true,
+  });
+  store.activate(untitledTabId("u1"));
+  assert.equal(store.promoteUntitledTab(untitledTabId("u1"), "notes/todo.md"), true);
+  assert.equal(store.findTab(untitledTabId("u1")), undefined);
+  const promoted = store.findTab(fileTabId("notes/todo.md"));
+  assert.ok(promoted);
+  assert.equal(promoted.kind, "file");
+  assert.equal(promoted.path, "notes/todo.md");
+  assert.equal(promoted.title, "todo.md");
+  assert.equal(promoted.dirty, false);
+  assert.equal(store.getActiveId(), fileTabId("notes/todo.md"));
+  assert.deepEqual(store.persistedOpenFilePaths(), ["other.ts", "notes/todo.md"]);
 });

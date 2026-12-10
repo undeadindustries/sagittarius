@@ -219,3 +219,45 @@ test("HotExitScheduler flushAll handles full success and partial failure", async
   assert.equal(byPath.get("huge.ts")?.oversize, true);
   assert.ok(saved.includes("good2.ts"));
 });
+
+test("HotExitScheduler persists untitled metadata and skips untitled entries during remapPaths", async () => {
+  const clock = createFakeClock();
+  const saved = [];
+  const sched = new HotExitScheduler({
+    saveRecord: async (rec) => {
+      saved.push(rec);
+    },
+    deleteRecord: async () => {},
+    now: clock.now,
+    setTimer: clock.setTimer,
+    clearTimer: clock.clearTimer,
+  });
+
+  sched.markDirty({
+    wsKey: "/repo",
+    root: "/repo",
+    relPath: "untitled:buf-42",
+    untitled: true,
+    title: "Untitled-2",
+    text: "draft notes",
+    eol: "lf",
+    bom: false,
+    baseHash: "",
+    baseMtimeNano: 0,
+  });
+  sched.markDirty(makeSnap("src/a.ts", "file text"));
+
+  await sched.remapPaths("/repo", "src", "lib");
+  await clock.advance(1000);
+
+  const byRel = new Map(saved.map((r) => [r.relPath, r]));
+  const untitled = byRel.get("untitled:buf-42");
+  assert.ok(untitled);
+  assert.equal(untitled.untitled, true);
+  assert.equal(untitled.title, "Untitled-2");
+  assert.equal(untitled.text, "draft notes");
+
+  const renamed = byRel.get("lib/a.ts");
+  assert.ok(renamed);
+  assert.equal(renamed.untitled, undefined);
+});

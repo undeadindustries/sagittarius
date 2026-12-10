@@ -1,7 +1,16 @@
 import { RightPanel } from "./right_panel.ts";
 import { normalizePersistedGroups, type EditorGroupIndex } from "./panel_layout.ts";
 import { ChangesTab, type ChangesOpenTarget } from "./changes_tab.ts";
-import { CHANGES_TAB_ID, FILES_TAB_ID, TERMINAL_TAB_ID, baseNameOfRel, fileTabId, parseFileTabPath } from "./panel_tabs.ts";
+import {
+  CHANGES_TAB_ID,
+  FILES_TAB_ID,
+  TERMINAL_TAB_ID,
+  baseNameOfRel,
+  fileTabId,
+  isUntitledTabId,
+  parseFileTabPath,
+  untitledTabId,
+} from "./panel_tabs.ts";
 import { AutoSaveController, clampAutoSaveDelay, parseAutoSaveMode } from "./autosave_model.ts";
 import {
   HotExitScheduler,
@@ -351,7 +360,7 @@ export class WorkspaceController {
     this.autoSave = new AutoSaveController({
       getBufferState: (wsKey, relPath) => {
         const doc = this.workspaceFileDocs.get(wsKey)?.get(relPath);
-        if (!doc) return null;
+        if (!doc || doc.isUntitled()) return null;
         return {
           dirty: doc.isDirtyBuffer(),
           conflict: doc.hasDiskConflict(),
@@ -365,7 +374,7 @@ export class WorkspaceController {
       },
       saveBuffer: async (wsKey, relPath) => {
         const doc = this.workspaceFileDocs.get(wsKey)?.get(relPath);
-        if (!doc) return false;
+        if (!doc || doc.isUntitled()) return false;
         return doc.save(false, { quiet: true });
       },
     });
@@ -1174,7 +1183,7 @@ export class WorkspaceController {
   }
 
   private triggerWindowBlurAutoSave(): void {
-    const dirty = this.getDirtyFileDocuments();
+    const dirty = this.getDirtyFileDocuments().filter(({ doc }) => !doc.isUntitled());
     if (dirty.length === 0) return;
     this.autoSave.onWindowBlur(
       dirty.map(({ wsKey, doc }) => ({ wsKey, relPath: doc.relPath })),
@@ -1744,6 +1753,9 @@ export class WorkspaceController {
         }
         break;
       }
+      case "file:new-untitled":
+        this.createUntitledBuffer();
+        break;
       case "edit-undo":
         this.handleScopedUndoRedo(false);
         break;
@@ -2182,6 +2194,9 @@ export class WorkspaceController {
       },
       onRequestNewFile: (parentDirRel) => {
         void this.explorerActions.requestNewItem(parentDirRel, "file");
+      },
+      onRequestNewUntitledFile: () => {
+        this.createUntitledBuffer();
       },
       onOpenRecentFile: (relPath, pin) => {
         this.openWorkspaceFile(relPath, pin);
@@ -3469,6 +3484,7 @@ export class WorkspaceController {
         norm.groups[0].openTabs,
         norm.groups[1].openTabs,
       );
+      const wasOpen = this.rightPanel.isOpen();
       this.rightPanel.replaceWorkspaceFileGroups(
         [
           { filePaths: g0Paths, activeTab: norm.groups[0].activeTab || undefined },
@@ -3480,12 +3496,93 @@ export class WorkspaceController {
         { disposeRemoved: false },
       );
       const wsDocs = this.workspaceFileDocs.get(wsKey);
+      const wsEditors = this.workspaceFileEditors.get(wsKey);
+      let remountedUntitled = false;
       if (wsDocs) {
         for (const [rel, doc] of wsDocs) {
-          if (doc.isDirtyBuffer()) {
-            this.rightPanel.setTabDirty(fileTabId(rel), true);
-            this.rightPanel.setTabRestored(fileTabId(rel), doc.isRestoredUnconfirmed());
+          if (doc.isUntitled()) {
+            const tabId = untitledTabId(rel);
+            const dirty = doc.isDirtyBuffer();
+            const restored = dirty && doc.isRestoredUnconfirmed();
+            let mountedAny = false;
+            for (const g of [0, 1] as const) {
+              const ed = wsEditors?.get(`${g}:${rel}`);
+              if (!ed) continue;
+              this.rightPanel.openBodyTab(
+                {
+                  id: tabId,
+                  kind: "untitled",
+                  title: doc.getUntitledTitle(),
+                  preview: false,
+                  dirty,
+                  restored,
+                  closable: true,
+                },
+                ed,
+                false,
+                g,
+              );
+              mountedAny = true;
+              remountedUntitled = true;
+            }
+            if (!mountedAny) {
+              const ed = this.getOrCreateWorkspaceFileEditor(wsKey, pinnedRef, rel, 0, {
+                untitled: true,
+                untitledTitle: doc.getUntitledTitle(),
+              });
+              this.rightPanel.openBodyTab(
+                {
+                  id: tabId,
+                  kind: "untitled",
+                  title: doc.getUntitledTitle(),
+                  preview: false,
+                  dirty,
+                  restored,
+                  closable: true,
+                },
+                ed,
+                false,
+                0,
+              );
+              remountedUntitled = true;
+            }
+          } else if (doc.isDirtyBuffer()) {
+            const tabId = this.tabIdForDoc(doc);
+            this.rightPanel.setTabDirty(tabId, true);
+            this.rightPanel.setTabRestored(tabId, doc.isRestoredUnconfirmed());
           }
+        }
+      }
+      if (remountedUntitled) {
+        for (const g of [0, 1] as const) {
+          const preferred = norm.groups[g].activeTab;
+          if (!preferred || this.rightPanel.getActiveTabId(g) === preferred) continue;
+          const rel = parseFileTabPath(preferred);
+          const isUntitled = isUntitledTabId(preferred);
+          if (!rel && !isUntitled) continue;
+          const ctrl = this.rightPanel.getController(preferred, g);
+          if (!ctrl) continue;
+          const docKey = rel ?? preferred;
+          const doc = wsDocs?.get(docKey);
+          const dirty = doc?.isDirtyBuffer() ?? false;
+          this.rightPanel.openBodyTab(
+            {
+              id: preferred,
+              kind: isUntitled ? "untitled" : "file",
+              title: ctrl.title,
+              ...(rel ? { path: rel } : {}),
+              preview: false,
+              dirty,
+              restored: dirty && (doc?.isRestoredUnconfirmed() ?? false),
+              closable: true,
+            },
+            ctrl,
+            false,
+            g,
+          );
+        }
+        if (!wasOpen) {
+          this.rightPanel.setCollapsed(true, false);
         }
       }
       const activeTabRel = parseFileTabPath(this.rightPanel.getActiveTabId());
@@ -3521,6 +3618,38 @@ export class WorkspaceController {
         this.currentWorkspaceKey() === wsKey ? this.rightPanel.getActiveTabId(activeGroupBefore) : "";
 
       for (const rec of records) {
+        if (rec.untitled || isUntitledTabId(rec.relPath)) {
+          const untitledKey = rec.relPath;
+          if (!isUntitledTabId(untitledKey)) continue;
+          const untitledTitle = rec.title || "Untitled";
+          const ed = this.getOrCreateWorkspaceFileEditor(wsKey, ref, untitledKey, 0, {
+            untitled: true,
+            untitledTitle,
+          });
+          if (ed.document.isDirtyBuffer()) continue;
+          ed.document.hydrateFromHotExit({ ...rec, untitled: true, title: untitledTitle });
+          if (this.currentWorkspaceKey() === wsKey) {
+            const id = untitledTabId(untitledKey);
+            const dirty = ed.document.isDirtyBuffer();
+            this.rightPanel.openBodyTab(
+              {
+                id,
+                kind: "untitled",
+                title: ed.document.getUntitledTitle(),
+                preview: false,
+                dirty,
+                restored: true,
+                closable: true,
+              },
+              ed,
+              false,
+              0,
+            );
+            this.rightPanel.setTabDirty(id, dirty);
+            this.rightPanel.setTabRestored(id, true);
+          }
+          continue;
+        }
         const cleanRel = rec.relPath.replace(/^\/+|\/+$/g, "");
         if (!cleanRel) continue;
         const targetGroup: EditorGroupIndex =
@@ -3612,6 +3741,7 @@ export class WorkspaceController {
     const mergedG0 = [...norm.groups[0].openTabs];
     const g1Set = new Set(norm.groups[1].openTabs);
     for (const [rel, doc] of docMap) {
+      if (doc.isUntitled()) continue;
       if (doc.isDirtyBuffer()) {
         if (!mergedG0.includes(rel) && !g1Set.has(rel)) {
           mergedG0.push(rel);
@@ -3656,6 +3786,7 @@ export class WorkspaceController {
     const docMap = this.workspaceFileDocs.get(wsKey);
     if (docMap) {
       for (const [rel, doc] of docMap) {
+        if (doc.isUntitled()) continue;
         if (doc.isDirtyBuffer() && !out.includes(rel) && !g1Set.has(rel)) {
           out.push(rel);
         }
@@ -3671,6 +3802,7 @@ export class WorkspaceController {
     if (docMap) {
       const updates: Array<{ oldRel: string; newRel: string; doc: FileDocument }> = [];
       for (const [rel, doc] of docMap) {
+        if (doc.isUntitled()) continue;
         if (rel === fromRel) {
           updates.push({ oldRel: rel, newRel: toRel, doc });
         } else if (rel.startsWith(prefix)) {
@@ -3765,10 +3897,15 @@ export class WorkspaceController {
     return ctrl instanceof FileEditorTab ? ctrl : null;
   }
 
+  private tabIdForDoc(doc: FileDocument): string {
+    return doc.isUntitled() ? untitledTabId(doc.relPath) : fileTabId(doc.relPath);
+  }
+
   private getOrCreateWorkspaceFileDocument(
     wsKey: string,
     ref: FSRef,
     relPath: string,
+    untitledOpts?: { untitled: true; untitledTitle: string },
   ): FileDocument {
     let docMap = this.workspaceFileDocs.get(wsKey);
     if (!docMap) {
@@ -3784,6 +3921,7 @@ export class WorkspaceController {
     const doc: FileDocument = new FileDocument({
       relPath,
       editable: true,
+      ...(untitledOpts ? { untitled: true, untitledTitle: untitledOpts.untitledTitle } : {}),
       readFile: (p, offset, length) =>
         rpc.fsRead({
           ref: pinnedRef,
@@ -3817,13 +3955,14 @@ export class WorkspaceController {
           mtimeNano: res.entry.mtimeNano,
         };
       },
+      onSaveUntitledAs: (untitledDoc) => this.saveUntitledDocumentAs(wsKey, pinnedRef, untitledDoc),
       onDirtyChange: (dirty) => {
         if (!dirty) {
           void this.hotExitScheduler.markClean(wsKey, doc.relPath);
           this.autoSave.cancelBuffer(wsKey, doc.relPath);
         }
         if (this.currentWorkspaceKey() === wsKey) {
-          const id = fileTabId(doc.relPath);
+          const id = this.tabIdForDoc(doc);
           if (dirty) {
             this.rightPanel.pinTab(id);
           }
@@ -3840,6 +3979,7 @@ export class WorkspaceController {
               hostId: pinnedRef.hostId,
               root: pinnedRef.root,
               relPath: snap.relPath,
+              ...(snap.untitled ? { untitled: true, title: snap.title } : {}),
               text: snap.text,
               eol: snap.eol,
               bom: snap.bom,
@@ -3847,25 +3987,29 @@ export class WorkspaceController {
               baseMtimeNano: snap.baseMtimeNano,
             });
           }
-          this.autoSave.onDocChanged(wsKey, snap.relPath);
+          if (!snap.untitled) {
+            this.autoSave.onDocChanged(wsKey, snap.relPath);
+          }
         } else {
           void this.hotExitScheduler.markClean(wsKey, snap.relPath);
           this.autoSave.cancelBuffer(wsKey, snap.relPath);
         }
       },
       onEditorBlur: () => {
-        this.autoSave.onEditorBlur(wsKey, doc.relPath);
+        if (!doc.isUntitled()) {
+          this.autoSave.onEditorBlur(wsKey, doc.relPath);
+        }
       },
       onRestoredStateChange: (restored) => {
         if (this.currentWorkspaceKey() === wsKey) {
-          this.rightPanel.setTabRestored(fileTabId(doc.relPath), restored);
+          this.rightPanel.setTabRestored(this.tabIdForDoc(doc), restored);
         }
       },
       onDiscardRestored: () => {
         void this.hotExitScheduler.markClean(wsKey, doc.relPath);
         this.autoSave.cancelBuffer(wsKey, doc.relPath);
         if (this.currentWorkspaceKey() === wsKey) {
-          this.rightPanel.forceCloseTab(fileTabId(doc.relPath));
+          this.rightPanel.forceCloseTab(this.tabIdForDoc(doc));
         } else {
           const edMap = this.workspaceFileEditors.get(wsKey);
           if (edMap) {
@@ -3886,18 +4030,20 @@ export class WorkspaceController {
       },
       onExternalDelete: () => {
         if (this.currentWorkspaceKey() === wsKey) {
-          this.rightPanel.setTabDeleted(fileTabId(doc.relPath), true);
+          this.rightPanel.setTabDeleted(this.tabIdForDoc(doc), true);
         }
       },
       onExternalRestore: () => {
         if (this.currentWorkspaceKey() === wsKey) {
-          this.rightPanel.setTabDeleted(fileTabId(doc.relPath), false);
+          this.rightPanel.setTabDeleted(this.tabIdForDoc(doc), false);
         }
       },
       onConfirmCloseDirty: async (dirtyPath) => {
+        const displayName = doc.isUntitled() ? doc.getUntitledTitle() : baseNameOfRel(dirtyPath);
+        const displayTarget = doc.isUntitled() ? doc.getUntitledTitle() : dirtyPath;
         const choice = await chooseAction({
-          title: `Save changes to "${baseNameOfRel(dirtyPath)}"?`,
-          body: `Your edits to "${dirtyPath}" will be lost if you close this tab without saving.`,
+          title: `Save changes to "${displayName}"?`,
+          body: `Your edits to "${displayTarget}" will be lost if you close this tab without saving.`,
           choices: [
             { id: "discard", label: "Don't Save", className: "btn btn-sm btn-outline-danger" },
             { id: "save", label: "Save", className: "btn btn-sm btn-primary" },
@@ -3924,6 +4070,7 @@ export class WorkspaceController {
     ref: FSRef,
     relPath: string,
     group: EditorGroupIndex = 0,
+    untitledOpts?: { untitled: true; untitledTitle: string },
   ): FileEditorTab {
     let wsMap = this.workspaceFileEditors.get(wsKey);
     if (!wsMap) {
@@ -3937,7 +4084,7 @@ export class WorkspaceController {
     }
     const pinnedRef: FSRef = { root: ref.root, ...(ref.hostId ? { hostId: ref.hostId } : {}) };
     this.workspaceRefs.set(wsKey, pinnedRef);
-    const doc = this.getOrCreateWorkspaceFileDocument(wsKey, pinnedRef, relPath);
+    const doc = this.getOrCreateWorkspaceFileDocument(wsKey, pinnedRef, relPath, untitledOpts);
     const ctrl = new FileEditorTab({
       doc,
       isLocalWorkspace: !pinnedRef.hostId,
@@ -4107,6 +4254,7 @@ export class WorkspaceController {
             hostId: ref.hostId,
             root: ref.root,
             relPath: snap.relPath,
+            ...(doc.isUntitled() ? { untitled: true, title: doc.getUntitledTitle() } : {}),
             text: snap.text,
             eol: snap.eol,
             bom: snap.bom,
@@ -4129,7 +4277,7 @@ export class WorkspaceController {
 
       const names = dirty
         .slice(0, 8)
-        .map(({ doc }) => `• ${doc.relPath}`)
+        .map(({ doc }) => `• ${doc.isUntitled() ? doc.getUntitledTitle() : doc.relPath}`)
         .join("\n");
       const more = dirty.length > 8 ? `\n…and ${dirty.length - 8} more` : "";
       const promptBody =
@@ -4164,9 +4312,9 @@ export class WorkspaceController {
                 this.rightPanel.openBodyTab(
                   {
                     id: ed.id,
-                    kind: "file",
+                    kind: doc.isUntitled() ? "untitled" : "file",
                     title: ed.title,
-                    path: ed.relPath,
+                    ...(doc.isUntitled() ? {} : { path: ed.relPath }),
                     dirty: isDirty,
                     restored: isDirty && doc.isRestoredUnconfirmed(),
                     closable: true,
@@ -4187,6 +4335,224 @@ export class WorkspaceController {
       }
     } finally {
       this.quitPromptOpen = false;
+    }
+  }
+
+  private nextUntitledTitle(wsKey: string): string {
+    const used = new Set<string>();
+    const docMap = this.workspaceFileDocs.get(wsKey);
+    if (docMap) {
+      for (const doc of docMap.values()) {
+        if (doc.isUntitled()) {
+          used.add(doc.getUntitledTitle());
+        }
+      }
+    }
+    let n = 1;
+    while (used.has(`Untitled-${n}`)) {
+      n++;
+    }
+    return `Untitled-${n}`;
+  }
+
+  private allocateUntitledKey(): string {
+    if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+      return untitledTabId(crypto.randomUUID());
+    }
+    return untitledTabId(`${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`);
+  }
+
+  private createUntitledBuffer(group?: EditorGroupIndex): FileEditorTab | null {
+    const ref = this.fsClient.getRef();
+    const wsKey = this.currentWorkspaceKey();
+    if (!ref || !wsKey) {
+      this.showToast("Open a project to create an untitled file.");
+      return null;
+    }
+    const key = this.allocateUntitledKey();
+    const title = this.nextUntitledTitle(wsKey);
+    const targetGroup = group ?? this.rightPanel.getFocusedGroup();
+    const ctrl = this.getOrCreateWorkspaceFileEditor(wsKey, ref, key, targetGroup, {
+      untitled: true,
+      untitledTitle: title,
+    });
+    this.rightPanel.openBodyTab(
+      {
+        id: untitledTabId(key),
+        kind: "untitled",
+        title,
+        preview: false,
+        dirty: ctrl.isDirtyBuffer(),
+        restored: ctrl.isRestoredUnconfirmed(),
+        closable: true,
+      },
+      ctrl,
+      true,
+      targetGroup,
+    );
+    ctrl.focusEditor();
+    return ctrl;
+  }
+
+  private validateSaveAsRelativePath(raw: string): { path: string; error?: string } {
+    const trimmed = raw.trim();
+    if (!trimmed) {
+      return { path: "", error: "File path is required." };
+    }
+    if (trimmed.includes("\0")) {
+      return { path: "", error: "File path cannot contain NUL bytes." };
+    }
+    if (trimmed.includes("\\")) {
+      return { path: "", error: "Use forward slashes (/) in workspace-relative paths." };
+    }
+    if (trimmed.startsWith("/") || /^[A-Za-z]:/.test(trimmed)) {
+      return { path: "", error: "Enter a workspace-relative path, not an absolute path." };
+    }
+    if (trimmed.endsWith("/")) {
+      return { path: "", error: "File path cannot end with a slash." };
+    }
+    if (trimmed.startsWith("untitled:")) {
+      return { path: "", error: "File path cannot start with the reserved 'untitled:' prefix." };
+    }
+    for (const seg of trimmed.split("/")) {
+      if (!seg || seg === "." || seg === "..") {
+        return { path: "", error: `Invalid path segment "${seg}".` };
+      }
+    }
+    return { path: trimmed };
+  }
+
+  private async saveUntitledDocumentAs(
+    wsKey: string,
+    ref: FSRef,
+    doc: FileDocument,
+  ): Promise<boolean> {
+    const liveText = doc.getLiveText();
+    if (liveText === null) return false;
+    const title = doc.getUntitledTitle();
+    let initial = "";
+
+    while (true) {
+      const entered = await promptInput({
+        title: `Save ${title} As`,
+        label: "Workspace-relative file path (e.g. src/notes.md)",
+        initial,
+        confirmLabel: "Save",
+        maxLength: 260,
+      });
+      if (entered === null) return false;
+      const checked = this.validateSaveAsRelativePath(entered);
+      if (checked.error) {
+        this.showToast(checked.error, true);
+        initial = entered.trim();
+        continue;
+      }
+      const targetRel = checked.path;
+      let createOnly = true;
+      let res: { entry: { mtimeNano: number }; hash: string } | null = null;
+      try {
+        res = await rpc.fsWrite({
+          ref,
+          path: targetRel,
+          text: liveText,
+          eol: doc.getBaseEOL() || "lf",
+          ...(doc.getBaseBOM() ? { bom: true } : {}),
+          createOnly,
+        });
+      } catch (err) {
+        const msg = formatError(err);
+        const lower = msg.toLowerCase();
+        const isConflict =
+          msg.includes("-32016") ||
+          lower.includes("exist") ||
+          lower.includes("conflict");
+        if (isConflict) {
+          const decision = await chooseAction({
+            title: `"${targetRel}" already exists`,
+            body: `A file already exists at "${targetRel}". Overwrite it or choose a different path?`,
+            choices: [
+              { id: "rename", label: "Choose Another Path", className: "btn btn-sm btn-outline-light" },
+              { id: "overwrite", label: "Overwrite", className: "btn btn-sm btn-danger" },
+            ],
+          });
+          if (decision === "rename") {
+            initial = targetRel;
+            continue;
+          }
+          if (decision !== "overwrite") {
+            return false;
+          }
+          createOnly = false;
+          try {
+            res = await rpc.fsWrite({
+              ref,
+              path: targetRel,
+              text: liveText,
+              eol: doc.getBaseEOL() || "lf",
+              ...(doc.getBaseBOM() ? { bom: true } : {}),
+              createOnly,
+            });
+          } catch (overwriteErr) {
+            this.showToast(`Save failed: ${formatError(overwriteErr)}`, true);
+            return false;
+          }
+        } else {
+          this.showToast(`Save failed: ${msg}`, true);
+          return false;
+        }
+      }
+      if (!res) return false;
+
+      const oldRel = doc.relPath;
+      const oldTabId = untitledTabId(oldRel);
+      const docMap = this.workspaceFileDocs.get(wsKey);
+      const edMap = this.workspaceFileEditors.get(wsKey);
+
+      // Dispose any clean existing editor/document at targetRel before promoting.
+      const collidedDoc = docMap?.get(targetRel);
+      const disposedCollision = Boolean(collidedDoc && collidedDoc !== doc);
+      if (collidedDoc && collidedDoc !== doc) {
+        if (edMap) {
+          for (const g of [0, 1] as const) {
+            const collidedEd = edMap.get(`${g}:${targetRel}`);
+            if (collidedEd) {
+              collidedEd.dispose();
+              edMap.delete(`${g}:${targetRel}`);
+            }
+          }
+        }
+        collidedDoc.dispose();
+      }
+      if (disposedCollision || !createOnly) {
+        void this.hotExitScheduler.markClean(wsKey, targetRel);
+        this.autoSave.cancelBuffer(wsKey, targetRel);
+      }
+
+      doc.promoteFromUntitled(targetRel, res.hash, res.entry.mtimeNano);
+
+      if (docMap) {
+        docMap.delete(oldRel);
+        docMap.set(targetRel, doc);
+      }
+      if (edMap) {
+        for (const g of [0, 1] as const) {
+          const movedEd = edMap.get(`${g}:${oldRel}`);
+          if (movedEd) {
+            edMap.delete(`${g}:${oldRel}`);
+            edMap.set(`${g}:${targetRel}`, movedEd);
+          }
+        }
+      }
+
+      void this.hotExitScheduler.markClean(wsKey, oldRel);
+      if (this.currentWorkspaceKey() === wsKey) {
+        this.rightPanel.promoteUntitledTab(oldTabId, targetRel);
+        this.quickOpen?.invalidateCache();
+        void this.fileTree.refreshDirsForPaths([targetRel]);
+        this.syncFSWatch();
+      }
+      this.syncUnsavedEditorCount();
+      return true;
     }
   }
 
@@ -4256,7 +4622,7 @@ export class WorkspaceController {
     if (!this.rightPanel.isOpen()) return;
     const activeEd = this.getActiveFileEditor();
     const sid = this.activeSessionId;
-    if (!activeEd || !sid) return;
+    if (!activeEd || !sid || activeEd.document.isUntitled()) return;
     const targetPath = activeEd.relPath;
     const seq = ++this.editorGutterSeq;
     this.editorGutterTimer = window.setTimeout(() => {
@@ -4416,11 +4782,13 @@ export class WorkspaceController {
     return Array.from(seen);
   }
 
-  /** Returns deduplicated relative paths of open FileDocuments in the active right panel. */
+  /** Returns deduplicated relative paths of open disk-backed FileDocuments in the active right panel. */
   private collectOpenDocumentPaths(): Set<string> {
     const out = new Set<string>();
     for (const doc of this.collectOpenDocuments()) {
-      out.add(doc.relPath);
+      if (!doc.isUntitled()) {
+        out.add(doc.relPath);
+      }
     }
     return out;
   }

@@ -64,7 +64,7 @@ import {
 } from "./lsp/facade.ts";
 import { LSP_TOO_LARGE_STATUS, lspDocFits, lspLanguageIdForPath } from "./lsp/languages.ts";
 import { createMinimapExtension, refreshMinimapEffect, type MinimapMode } from "./minimap.ts";
-import { baseNameOfRel, fileTabId } from "./panel_tabs.ts";
+import { baseNameOfRel, fileTabId, untitledTabId } from "./panel_tabs.ts";
 import type { PanelBodyTab } from "./right_panel.ts";
 import type { DiffHunk, HotExitRecord } from "./types.ts";
 
@@ -255,8 +255,8 @@ export class FileEditorTab implements PanelBodyTab, FileDocumentView {
     this.opts = opts;
     this.document = opts.doc;
     this.relPath = opts.doc.relPath;
-    this.id = fileTabId(this.relPath);
-    this.title = baseNameOfRel(this.relPath);
+    this.id = opts.doc.isUntitled() ? untitledTabId(this.relPath) : fileTabId(this.relPath);
+    this.title = opts.doc.isUntitled() ? opts.doc.getUntitledTitle() : baseNameOfRel(this.relPath);
     this.minimapMode = opts.minimapMode ?? "auto";
     this.isEditorTier = opts.isEditorTier ?? (() => true);
     this.document.attachView(this);
@@ -446,6 +446,7 @@ export class FileEditorTab implements PanelBodyTab, FileDocumentView {
   }
 
   public refresh(): void {
+    if (this.document.isUntitled()) return;
     void this.document.loadFromDisk(true);
   }
 
@@ -952,7 +953,7 @@ export class FileEditorTab implements PanelBodyTab, FileDocumentView {
   }
 
   private async loadLanguageExtension(): Promise<void> {
-    if (!this.view) return;
+    if (!this.view || this.document.isUntitled()) return;
     const match = LanguageDescription.matchFilename(languages, this.title);
     if (!match) return;
     try {

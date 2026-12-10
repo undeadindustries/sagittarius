@@ -19,6 +19,8 @@ export interface HotExitBufferSnapshot {
   hostId?: string | undefined;
   root: string;
   relPath: string;
+  untitled?: boolean | undefined;
+  title?: string | undefined;
   text: string;
   eol: string;
   bom: boolean;
@@ -196,7 +198,13 @@ export class HotExitScheduler {
     const prefix = `${fromRel}/`;
     const updates: Array<{ oldKey: string; newKey: string; newRel: string; entry: TrackedEntry }> = [];
     for (const [key, entry] of this.entries) {
-      if (entry.snap.wsKey !== wsKey) continue;
+      if (
+        entry.snap.wsKey !== wsKey ||
+        entry.snap.untitled ||
+        entry.snap.relPath.startsWith("untitled:")
+      ) {
+        continue;
+      }
       const rel = entry.snap.relPath;
       if (rel === fromRel) {
         updates.push({ oldKey: key, newKey: entryKey(wsKey, toRel), newRel: toRel, entry });
@@ -326,6 +334,8 @@ export class HotExitScheduler {
       ...(snap.hostId ? { hostId: snap.hostId } : {}),
       root: snap.root,
       relPath: snap.relPath,
+      ...(snap.untitled ? { untitled: true } : {}),
+      ...(snap.title ? { title: snap.title } : {}),
       text: snap.text,
       eol: snap.eol || "lf",
       bom: snap.bom,

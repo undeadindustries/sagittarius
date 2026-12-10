@@ -513,4 +513,87 @@ describe("FileDocument broadcasts (banners, hunks, diagnostics)", () => {
 
     doc.dispose();
   });
+
+  it("untitled FileDocument starts pre-loaded, skips disk I/O & LSP, hydrates without stat, and promotes on Save As", async () => {
+    let readCalls = 0;
+    let statCalls = 0;
+    let saveAsCalls = 0;
+    const docChanges = [];
+
+    const doc = new FileDocument({
+      relPath: "untitled:buf-1",
+      editable: true,
+      untitled: true,
+      untitledTitle: "Untitled-1",
+      readFile: async () => {
+        readCalls++;
+        return null;
+      },
+      statFile: async () => {
+        statCalls++;
+        return null;
+      },
+      onDocChanged: (snap) => docChanges.push(snap),
+      onSaveUntitledAs: async (targetDoc) => {
+        saveAsCalls++;
+        targetDoc.promoteFromUntitled("notes/saved.md", "hash-new", 9999);
+        return true;
+      },
+    });
+
+    assert.equal(doc.isUntitled(), true);
+    assert.equal(doc.getUntitledTitle(), "Untitled-1");
+    assert.equal(doc.isLoaded(), true);
+    assert.equal(doc.isLspEligible(), false);
+    assert.equal(doc.getContent()?.kind, "text");
+
+    const view = new HeadlessEditorView(doc);
+    assert.equal(view.text, "");
+
+    // loadFromDisk and notifyExternalChange are no-ops while untitled.
+    await doc.loadFromDisk(false);
+    await doc.notifyExternalChange(12345);
+    assert.equal(readCalls, 0);
+    assert.equal(statCalls, 0);
+
+    // hydrateFromHotExit restores text and skips verifyRestoredAgainstDisk (no statFile call).
+    doc.hydrateFromHotExit({
+      v: 1,
+      wsKey: "local:/repo",
+      root: "/repo",
+      relPath: "untitled:buf-1",
+      untitled: true,
+      title: "Untitled-1",
+      text: "restored draft",
+      eol: "lf",
+      bom: false,
+      baseHash: "",
+      baseMtimeNano: 0,
+      savedAt: "2026-12-10T00:00:00Z",
+    });
+    assert.equal(view.text, "restored draft");
+    assert.equal(doc.isDirtyBuffer(), true);
+    assert.equal(doc.isRestoredUnconfirmed(), true);
+    assert.equal(doc.isLspEligible(), false);
+    assert.equal(statCalls, 0);
+
+    // Editing updates snapshot with untitled metadata.
+    view.target.dispatch({ changes: { from: view.text.length, insert: "!" } });
+    assert.equal(docChanges.at(-1)?.untitled, true);
+    assert.equal(docChanges.at(-1)?.title, "Untitled-1");
+
+    // save() invokes onSaveUntitledAs and promotes to a disk-backed file.
+    const ok = await doc.save(false);
+    assert.equal(ok, true);
+    assert.equal(saveAsCalls, 1);
+    assert.equal(doc.isUntitled(), false);
+    assert.equal(doc.relPath, "notes/saved.md");
+    assert.equal(view.relPath, "notes/saved.md");
+    assert.equal(doc.isDirtyBuffer(), false);
+    assert.equal(doc.isLspEligible(), true);
+    assert.equal(doc.getBaseHash(), "hash-new");
+    assert.equal(doc.getLastKnownMtime(), 9999);
+
+    doc.dispose();
+  });
 });

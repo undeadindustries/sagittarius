@@ -125,6 +125,8 @@ export interface FileDocumentStatusNotice {
 
 export interface FileDocumentSnapshot {
   relPath: string;
+  untitled?: boolean | undefined;
+  title?: string | undefined;
   text: string;
   eol: string;
   bom: boolean;
@@ -166,6 +168,8 @@ export interface FileDocumentView {
 export interface FileDocumentOptions {
   relPath: string;
   editable: boolean;
+  untitled?: boolean | undefined;
+  untitledTitle?: string | undefined;
   readFile(relPath: string, offset?: number, length?: number): Promise<FSReadResult | null>;
   statFile(
     relPath: string,
@@ -178,6 +182,7 @@ export interface FileDocumentOptions {
     bom: boolean;
     ifHash?: string | undefined;
   }): Promise<{ hash: string; mtimeNano: number } | null>;
+  onSaveUntitledAs?(doc: FileDocument): Promise<boolean>;
   onDirtyChange?(dirty: boolean): void;
   onDocChanged?(snap: FileDocumentSnapshot & { dirty: boolean }): void;
   onEditorBlur?(): void;
@@ -261,6 +266,8 @@ export class FileDocument {
   private isTruncated = false;
   private isBinary = false;
   private preferSvgSource = false;
+  private untitled = false;
+  private untitledTitle = "Untitled";
 
   private lspEligible = false;
   private lspDeleted = false;
@@ -279,6 +286,29 @@ export class FileDocument {
     this.relPath = opts.relPath;
     this.setTimerFn = opts.setTimer ?? ((fn, ms) => setTimeout(fn, ms));
     this.clearTimerFn = opts.clearTimer ?? ((id) => clearTimeout(id));
+    this.untitled = Boolean(opts.untitled);
+    this.untitledTitle = opts.untitledTitle || "Untitled";
+    if (this.untitled) {
+      this.loaded = true;
+      this.baseText = "";
+      this.currentText = "";
+      this.isReadOnly = !opts.editable;
+      this.lspEligible = false;
+      this.content = {
+        kind: "text",
+        text: "",
+        readOnly: !opts.editable,
+        preserveViewport: false,
+      };
+    }
+  }
+
+  public isUntitled(): boolean {
+    return this.untitled;
+  }
+
+  public getUntitledTitle(): string {
+    return this.untitledTitle;
   }
 
   public isEditableOption(): boolean {
@@ -484,6 +514,7 @@ export class FileDocument {
     if (text === null) return null;
     return {
       relPath: this.relPath,
+      ...(this.untitled ? { untitled: true, title: this.untitledTitle } : {}),
       text,
       eol: this.baseEOL,
       bom: this.baseBOM,
@@ -559,6 +590,7 @@ export class FileDocument {
         this.setDirtyState(dirty);
         this.opts.onDocChanged?.({
           relPath: this.relPath,
+          ...(this.untitled ? { untitled: true, title: this.untitledTitle } : {}),
           text: current,
           eol: this.baseEOL,
           bom: this.baseBOM,
@@ -644,6 +676,32 @@ export class FileDocument {
     return true;
   }
 
+  /**
+   * Promotes an untitled buffer to a disk-backed file after Save As succeeds.
+   * Updates path/hash/mtime, clears dirty state, enables LSP, and notifies all
+   * attached views so syntax highlighting and language servers rebind.
+   */
+  public promoteFromUntitled(targetRel: string, hash: string, mtimeNano: number): void {
+    const savedText = this.getLiveText() ?? this.currentText ?? "";
+    this.untitled = false;
+    this.relPath = targetRel;
+    this.baseText = savedText;
+    this.currentText = savedText;
+    this.baseHash = hash;
+    this.baseMtimeNano = mtimeNano;
+    this.diskConflictDetected = false;
+    this.pendingRestoredBanner = null;
+    this.pendingRestoredRecord = null;
+    this.lspEligible = true;
+    this.setRestoredUnconfirmed(false);
+    this.setStatusNotice(null);
+    this.setDirtyState(false);
+    this.setBanner(null);
+    for (const view of this.views) {
+      view.onRelPathChange(targetRel);
+    }
+  }
+
   public updateRelPath(nextRel: string): void {
     if (this.relPath === nextRel) return;
     this.relPath = nextRel;
@@ -712,7 +770,11 @@ export class FileDocument {
     this.loadGen += 1;
     this.loaded = true;
     this.loading = false;
-    this.baseText = null;
+    if (rec.untitled) {
+      this.untitled = true;
+      this.untitledTitle = rec.title || this.untitledTitle || "Untitled";
+    }
+    this.baseText = this.untitled ? "" : null;
     this.baseHash = rec.baseHash;
     this.baseMtimeNano = rec.baseMtimeNano;
     this.baseEOL = rec.eol === "crlf" ? "crlf" : "lf";
@@ -722,7 +784,7 @@ export class FileDocument {
     this.isBinary = false;
     this.isTruncated = false;
     this.isReadOnly = !this.opts.editable;
-    this.lspEligible = true;
+    this.lspEligible = !this.untitled;
     this.pendingRestoredRecord = rec;
 
     const normalizedDoc = rec.text.replace(/\r\n?/g, "\n");
@@ -734,16 +796,36 @@ export class FileDocument {
       preserveViewport: false,
     };
 
-    this.setDirtyState(true);
+    const dirty = this.untitled ? normalizedDoc.length > 0 : true;
+    this.setDirtyState(dirty);
     this.setRestoredUnconfirmed(true);
-    this.setStatusNotice("Restored unsaved changes", false);
+    this.setStatusNotice(dirty ? "Restored unsaved changes" : null, false);
     this.setBanner(null);
     this.broadcastContent(this.content);
-    void this.verifyRestoredAgainstDisk();
+    if (!this.untitled) {
+      void this.verifyRestoredAgainstDisk();
+    }
   }
 
   /** Saves the current buffer when editable, honoring optimistic `ifHash` unless `forceOverwrite` is true. */
   public async save(forceOverwrite = false, options?: { quiet?: boolean }): Promise<boolean> {
+    if (this.untitled) {
+      if (!this.opts.editable || !this.opts.onSaveUntitledAs) {
+        return false;
+      }
+      if (this.activeSavePromise) {
+        return this.activeSavePromise;
+      }
+      const run = this.opts.onSaveUntitledAs(this);
+      this.activeSavePromise = run;
+      try {
+        return await run;
+      } finally {
+        if (this.activeSavePromise === run) {
+          this.activeSavePromise = null;
+        }
+      }
+    }
     if (!this.opts.editable || !this.opts.saveFile) {
       return false;
     }
@@ -829,7 +911,7 @@ export class FileDocument {
    * cursor/scroll, or broadcasts a non-destructive conflict banner on dirty buffers.
    */
   public async notifyExternalChange(observedMtimeNano?: number | undefined): Promise<void> {
-    if (!this.loaded || this.loading || this.activeSavePromise !== null || this.disposed) return;
+    if (this.untitled || !this.loaded || this.loading || this.activeSavePromise !== null || this.disposed) return;
     try {
       if (
         observedMtimeNano !== undefined &&
@@ -884,7 +966,7 @@ export class FileDocument {
   }
 
   public async loadFromDisk(preserveViewport: boolean, flashUpdated = false): Promise<void> {
-    if (this.disposed) return;
+    if (this.untitled || this.disposed) return;
     const gen = ++this.loadGen;
     this.loading = true;
     try {

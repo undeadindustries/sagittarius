@@ -1032,6 +1032,8 @@ export interface HotExitRecord {
   hostId?: string | undefined;
   root: string;
   relPath: string;
+  untitled?: boolean | undefined;
+  title?: string | undefined;
   text: string;
   eol: string;
   bom: boolean;

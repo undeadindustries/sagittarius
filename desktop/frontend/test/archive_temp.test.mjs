@@ -53,7 +53,7 @@ test("Cmd/Ctrl+Shift+N maps to new-temp-session while unshifted N stays new-sess
   assert.equal(macPlainN, "new-session");
 });
 
-test("workspace shortcuts: Shift+O remote project, Shift+R sessions, Alt+N new workspace", () => {
+test("workspace shortcuts: Shift+O remote project, Shift+R sessions, Alt+N new untitled file", () => {
   const k = (over) => ({
     key: "",
     code: "",
@@ -68,8 +68,8 @@ test("workspace shortcuts: Shift+O remote project, Shift+R sessions, Alt+N new w
     ["linux Ctrl+Shift+O", k({ key: "O", code: "KeyO", ctrlKey: true, shiftKey: true }), false, "open-remote-project"],
     ["mac Cmd+Shift+R", k({ key: "R", code: "KeyR", metaKey: true, shiftKey: true }), true, "open-sessions"],
     ["linux Ctrl+Shift+R", k({ key: "R", code: "KeyR", ctrlKey: true, shiftKey: true }), false, "open-sessions"],
-    ["mac Cmd+Option+N (key rewritten)", k({ key: "˜", code: "KeyN", metaKey: true, altKey: true }), true, "new-workspace"],
-    ["linux Ctrl+Alt+N", k({ key: "n", code: "KeyN", ctrlKey: true, altKey: true }), false, "new-workspace"],
+    ["mac Cmd+Option+N (key rewritten)", k({ key: "˜", code: "KeyN", metaKey: true, altKey: true }), true, "file:new-untitled"],
+    ["linux Ctrl+Alt+N", k({ key: "n", code: "KeyN", ctrlKey: true, altKey: true }), false, "file:new-untitled"],
     ["linux AltGr+N (altGraph modifier)", k({ key: "n", code: "KeyN", ctrlKey: true, altKey: true, altGraph: true }), false, null],
     ["linux AltGr+N (composed ñ)", k({ key: "ñ", code: "KeyN", ctrlKey: true, altKey: true }), false, null],
     ["windows AltGr+N (composed ń)", k({ key: "ń", code: "KeyN", ctrlKey: true, altKey: true }), false, null],

@@ -3,11 +3,12 @@
  * for the Desktop right panel. DOM-free for deterministic Node unit tests.
  */
 
-export type PanelTabKind = "files" | "file" | "plan" | "changes" | "terminal";
+export type PanelTabKind = "files" | "file" | "untitled" | "plan" | "changes" | "terminal";
 
 export const FILES_TAB_ID = "files";
 export const CHANGES_TAB_ID = "changes";
 export const TERMINAL_TAB_ID = "terminal";
+export const UNTITLED_TAB_PREFIX = "untitled:";
 export const MAX_NAV_HISTORY = 50;
 
 export interface PanelTabDescriptor {
@@ -47,6 +48,18 @@ export function parseFileTabPath(tabId: string): string | null {
   return tabId.startsWith("file:") ? tabId.slice("file:".length) : null;
 }
 
+export function untitledTabId(id: string): string {
+  return id.startsWith(UNTITLED_TAB_PREFIX) ? id : `${UNTITLED_TAB_PREFIX}${id}`;
+}
+
+export function isUntitledTabId(tabId: string): boolean {
+  return tabId.startsWith(UNTITLED_TAB_PREFIX) && tabId.length > UNTITLED_TAB_PREFIX.length;
+}
+
+export function parseUntitledTabId(tabId: string): string | null {
+  return isUntitledTabId(tabId) ? tabId.slice(UNTITLED_TAB_PREFIX.length) : null;
+}
+
 export function baseNameOfRel(relPath: string): string {
   const clean = relPath.replace(/\/+$/, "");
   const idx = clean.lastIndexOf("/");
@@ -65,7 +78,7 @@ export function createFilesHomeTab(): PanelTabDescriptor {
 
 /** Returns true when a tab kind is singleton across editor groups (only one instance at a time). */
 export function isSingletonTabKind(kind: PanelTabKind): boolean {
-  return kind !== "file";
+  return kind !== "file" && kind !== "untitled";
 }
 
 export interface PanelTabStoreOptions {
@@ -270,8 +283,8 @@ export class PanelTabStore {
   }
 
   /**
-   * Replaces workspace-scoped `file:*` tabs when switching to a different
-   * workspace root, returning evicted tab IDs so DOM bodies can be disposed.
+   * Replaces workspace-scoped `file:*` and `untitled:*` tabs when switching to a
+   * different workspace root, returning evicted tab IDs so DOM bodies can be disposed.
    */
   public replaceWorkspaceFileTabs(
     filePaths: readonly string[],
@@ -280,11 +293,11 @@ export class PanelTabStore {
     const wantedIds = new Set(filePaths.map((p) => fileTabId(p)));
     const removedIds: string[] = [];
     for (const t of this.tabs) {
-      if (t.kind === "file" && !wantedIds.has(t.id)) {
+      if ((t.kind === "file" && !wantedIds.has(t.id)) || t.kind === "untitled") {
         removedIds.push(t.id);
       }
     }
-    const keptNonFile = this.tabs.filter((t) => t.kind !== "file");
+    const keptNonFile = this.tabs.filter((t) => t.kind !== "file" && t.kind !== "untitled");
     const restoredFiles: PanelTabDescriptor[] = filePaths.map((rel) => ({
       id: fileTabId(rel),
       kind: "file",
@@ -394,6 +407,35 @@ export class PanelTabStore {
     return remapped;
   }
 
+  /**
+   * Promotes an `untitled:*` tab to a disk-backed `file:*` tab after Save As,
+   * updating activeId and navigation history cleanly.
+   */
+  public promoteUntitledTab(oldId: string, nextRel: string): boolean {
+    const tab = this.tabs.find((t) => t.id === oldId && t.kind === "untitled");
+    if (!tab) return false;
+    const newId = fileTabId(nextRel);
+    // Remove any clean duplicate already open at the destination path.
+    const existingIdx = this.tabs.findIndex((t) => t.id === newId && t !== tab);
+    if (existingIdx >= 0) {
+      this.tabs.splice(existingIdx, 1);
+    }
+    tab.id = newId;
+    tab.kind = "file";
+    tab.path = nextRel;
+    tab.title = baseNameOfRel(nextRel);
+    tab.preview = false;
+    tab.dirty = false;
+    tab.restored = false;
+    tab.deleted = false;
+    if (this.activeId === oldId) {
+      this.activeId = newId;
+    }
+    this.backStack = this.backStack.map((id) => (id === oldId ? newId : id));
+    this.forwardStack = this.forwardStack.map((id) => (id === oldId ? newId : id));
+    return true;
+  }
+
   public canGoBack(): boolean {
     return this.backStack.some((id) => id !== this.activeId && this.tabs.some((t) => t.id === id));
   }
@@ -477,6 +519,9 @@ export function buildBreadcrumbs(
         isCurrent: false,
       };
     });
+  }
+  if (tab.kind === "untitled") {
+    return [{ label: tab.title, isCurrent: true }];
   }
   if (tab.kind === "changes") {
     return [{ label: "Changes", isCurrent: true }];
