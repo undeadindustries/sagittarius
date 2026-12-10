@@ -26,7 +26,7 @@ Most TUI slash commands work in the composer as-is. The window adds buttons for 
 
 ### Editor language features
 
-When you edit a file, the daemon starts a language server for that language in the workspace and the editor shows diagnostics, hover info, completions, signature help, and go to definition, declaration, type definition, implementation, and references. This works on local folders, SSH hosts, and brain-remote hosts. The server runs where the workspace lives, so it has to be installed there.
+When you edit a file, the daemon starts a language server for that language in the workspace. The editor provides diagnostics, hover info, completions, signature help, formatting (**Shift+Alt+F**, full document or selection), symbol rename (**F2**), go to definition (**F12** or **Cmd+Click**), declaration, type definition, implementation, and find references (**Shift+F12**). Find references searches across unopened workspace files and opens a results panel so you can jump straight to any match. Rename updates open buffers and opens any other affected workspace files as dirty tabs so you can review and save them (asking for confirmation first when a rename touches more than 10 files). This works on local folders, SSH hosts, and brain-remote hosts. The server runs where the workspace lives, so it has to be installed there.
 
 | Language | Server | Install |
 | --- | --- | --- |
@@ -41,15 +41,19 @@ When you edit a file, the daemon starts a language server for that language in t
 | Ruby | `solargraph` | `gem install solargraph` |
 | Shell | `bash-language-server` | `npm install -g bash-language-server` |
 
-If a server is missing, the editor shows its install command and keeps working without language features. At most 3 servers run at once across the daemon. A server stops 5 minutes after you close its last file, and all of them stop when the app disconnects. Rename and formatting are not supported yet, and the daemon refuses any edit a server tries to apply on its own.
+If a server is missing, the editor shows its install command and keeps working without language features. At most 3 servers run at once across the daemon. A server stops 5 minutes after you close its last file, and all of them stop when the app disconnects. The daemon validates every URI in a rename `WorkspaceEdit` response against the workspace root (refusing out-of-root paths and file create/rename/delete operations) and still refuses any unsolicited `workspace/applyEdit` a server tries to push on its own.
 
 Language servers can run project code (for example, `rust-analyzer` runs build scripts and proc macros), so only open projects you trust. The daemon does not pass editor-supplied `initializationOptions` to the server, so the editor cannot change which commands a server runs. Language features are on by default. To turn them off everywhere, set `"sagittarius": {"editorLsp": {"enabled": false}}` in `~/.sagittarius/settings.json`. To turn them off for one project, put the same setting in that project's `.sagittarius/settings.json`.
 
 ### Unsaved changes and hot exit
 
-When `files.hotExit` is `onExit` (the default), quitting the desktop app saves any unsaved editor buffers to disk and exits without prompting. The next time you open that workspace, those tabs reopen with your edits still in place. If you set `files.hotExit` to `off`, quitting prompts before discarding dirty tabs.
+When `files.hotExit` is `onExit` (the default), quitting the desktop app saves any unsaved editor buffers (including untitled buffers) to disk and exits without prompting. The next time you open that workspace, those tabs reopen with your edits still in place. If you set `files.hotExit` to `off`, quitting prompts before discarding dirty tabs.
 
-Backups live locally under `~/.sagittarius/desktop-backups/` (`0700` directory, `0600` files) and are stored in plaintext, matching VS Code's hot-exit behavior. They never leave your desktop machine, even for SSH or brain-remote workspaces. Saving or discarding a tab deletes its backup right away. Abandoned backups expire after 7 days, and storage is capped at 4 MiB per buffer and 128 MiB across all workspaces.
+You can also create **untitled buffers** without picking a file path up front: press **Cmd+Alt+N**, click **+** in the editor tab bar, or choose **File -> New Untitled File**. Saving an untitled buffer (**Cmd+S**) opens a **Save As** modal that writes and promotes it to a workspace file.
+
+Desktop backups live locally under `~/.sagittarius/desktop-backups/` (`0700` directory, `0600` files) and are stored in plaintext, matching VS Code's hot-exit behavior. They never leave your desktop machine, even for SSH or brain-remote workspaces. Saving or discarding a tab deletes its backup right away. Abandoned backups expire after 7 days, and storage is capped at 4 MiB per buffer and 128 MiB across all workspaces.
+
+When `files.hotExit` is `onExit`, the TUI also persists unsent prompt composer drafts and collapsed paste buffers under `~/.sagittarius/tui-drafts/` and restores them when you reopen the session.
 
 When a backup restores, the editor checks the file's base hash against what is on disk now:
 
@@ -71,11 +75,11 @@ While an agent turn is running in the workspace, autosave defers writes until th
 
 You can copy or cut files and folders in one workspace's Files tree and paste them into another workspace, including between local folders, SSH hosts, and brain-remote workspaces. Right-click a folder in the destination tree and choose **Paste from \<project\>** (or press **Cmd+V** when the tree has focus).
 
-Transfers stream through the daemon with a cap of 20,000 entries and 4 GiB per operation, and any transfer over 500 MiB asks for confirmation before starting. Symlinks are skipped rather than followed across workspaces. In cut mode, each copied file is verified by SHA-256 on the destination before the source item is moved to its project's `.sagittarius/trash`. Undo stacks are recorded on both workspaces so **Cmd+Z** reverses the paste on the destination or restores the moved source.
+For local-to-local transfers and transfers between two workspaces on the same brain-remote host, the daemon handles the copy directly via `fs/copyAcross` without bouncing file bytes through the desktop bridge. SSH and cross-daemon transfers fall back transparently to streaming chunks through the bridge. Both paths cap operations at 20,000 entries and 4 GiB, ask for confirmation above 500 MiB, and skip symlinks instead of following them across workspaces. In cut mode, each copied file is verified by SHA-256 on the destination before the source item is moved to its project's `.sagittarius/trash`. Undo stacks are recorded on both workspaces so **Cmd+Z** reverses the paste on the destination or restores the moved source.
 
 ### Split editors and minimap
 
-The editor area supports up to 2 side-by-side groups. Split the active editor with **Cmd+\\** (or **View -> Split Editor**), switch focus between groups with **Cmd+1** and **Cmd+2**, drag a tab across the divider, or use a tab's context menu to move it to the other group. If the editor area narrows below 604 px, the second group collapses automatically without losing your open tabs and expands again when space returns.
+The editor area supports N-group binary split-tree grids (up to 9 groups) with both horizontal and vertical splits. Split the active editor right with **Cmd+\\** (**View -> Split Editor Right**) or down with **Cmd+Shift+\\** (**View -> Split Editor Down**). Switch focus with **Cmd+1** through **Cmd+9**, drag tabs across dividers, use a tab's context menu to move it to another group, or clean up layouts with **View -> Close Editor Group** and **View -> Join All Editor Groups**. When the editor area narrows or switches to drawer mode, split groups collapse without losing your open tabs and restore when space returns.
 
 Opening the same file in both groups shares one underlying document, so edits, dirty state, saves, and external reload banners stay in sync across both views while undo/redo routes through the focused editor.
 
@@ -92,7 +96,7 @@ A custom canvas minimap sits on the right edge of each editor. Control it with t
 | Cmd+Shift+N | New temporary chat (deleted when closed) |
 | Cmd+O | Open project (a remote folder picker when an SSH host filter is selected) |
 | Cmd+Shift+O | Open a project on an SSH host |
-| Cmd+Alt+N | New workspace (create a folder locally or over SSH, optionally `git init`) |
+| Cmd+Alt+N | New untitled file in the active editor group |
 | Cmd+Shift+R | Resume a saved session |
 | Cmd+P | Quick Open workspace file by fuzzy name |
 | Cmd+Alt+B | Show or collapse the right panel |
@@ -101,9 +105,14 @@ A custom canvas minimap sits on the right edge of each editor. Control it with t
 | Ctrl+` | Toggle focus into the integrated Terminal tab (or back to the chat composer) |
 | Ctrl+Shift+` | Spawn a new shell in the active workspace's Terminal tab |
 | Cmd+F (macOS) / Ctrl+Shift+F | Find in scrollback when the integrated Terminal has focus |
-| Cmd+S | Save the active file tab |
-| Cmd+\ | Split the active editor into two side-by-side groups (or focus the second group) |
-| Cmd+1 / Cmd+2 | Focus editor group 1 or 2 |
+| Cmd+S | Save the active file tab (opens Save As for untitled buffers) |
+| Cmd+\ | Split the active editor right |
+| Cmd+Shift+\ | Split the active editor down |
+| Cmd+1 to Cmd+9 | Focus editor group 1 through 9 |
+| F12 / Cmd+Click | Go to definition (LSP) |
+| Shift+F12 | Find references across the workspace (LSP) |
+| F2 | Rename symbol across the workspace (LSP) |
+| Shift+Alt+F | Format document or selection (LSP) |
 | Cmd+W | Close the active right-panel tab when the right panel has focus |
 | Cmd+Z / Cmd+Shift+Z | Undo or redo in the focused editor or file tree (Ctrl+Y also redoes on Linux/Windows) |
 | Cmd+Alt+R (macOS) / Shift+Alt+R | Reveal selected file in Finder or File Explorer (local workspaces) |

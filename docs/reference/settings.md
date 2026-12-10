@@ -263,7 +263,7 @@ These are top-level keys in `settings.json` controlling the desktop app's Files 
 | `undoSteps` | int | `50` | Global or project | Maximum workspace file-operation undo steps kept in memory per workspace (`1` to `500`). |
 | `trashRetentionDays` | int (days) | `7` | Global or project | Days deleted items remain in `<workspace>/.sagittarius/trash` before background sweeps hand local items to the OS trash or purge remote items (`1` to `90`). |
 | `trashMaxMB` | int (MiB) | `2048` | Global or project | Per-workspace project trash size cap in MiB (`64` to `65536`); oldest entries sweep first when exceeded. |
-| `hotExit` | string | `onExit` | Global only | Controls whether the desktop app backs up unsaved editor buffers on quit and restores them on startup (`onExit` or `off`). Project overrides are ignored. |
+| `hotExit` | string | `onExit` | Global only | Controls whether unsaved buffers are backed up on exit and restored on startup (`onExit` or `off`). Covers both Desktop unsaved editor buffers (including untitled buffers under `~/.sagittarius/desktop-backups/`) and TUI unsent prompt composer drafts and paste buffers (`~/.sagittarius/tui-drafts/`). Project overrides are ignored. |
 | `autoSave` | string | `off` | Global or project | Automatic editor save policy: `off`, `afterDelay`, `onFocusChange`, or `onWindowChange`. Defers writes while an agent turn is running. |
 | `autoSaveDelay` | int (ms) | `1000` | Global or project | Quiet period in milliseconds before `files.autoSave: "afterDelay"` saves a dirty buffer (`1000` to `60000`). |
 
