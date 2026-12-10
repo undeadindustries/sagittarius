@@ -1,4 +1,4 @@
-import { confirmAction } from "./confirm.ts";
+import { confirmAction, promptInput } from "./confirm.ts";
 import {
   renderOnboardingBody,
   renderProvidersBody,
@@ -23,7 +23,11 @@ import {
   renderRemoteHostsBody,
 } from "./dialogs_remote.ts";
 import { btn, clearNode, el, formatError, shortPath } from "./dom.ts";
-import { formatProviderModelLabel, sortActiveModels } from "./format.ts";
+import {
+  formatProviderModelLabel,
+  projectWorkspaceKey,
+  sortActiveModels,
+} from "./format.ts";
 import {
   attachPathAutocomplete,
   expandLeadingTilde,
@@ -32,9 +36,20 @@ import {
   type PathSource,
 } from "./path_autocomplete.ts";
 import { rpc } from "./rpc.ts";
-import { matchSlashOp, operationNeedsArgs } from "./slashops.ts";
+import {
+  matchSlashOp,
+  operationNeedsArgs,
+  shouldBypassPaletteSelection,
+} from "./slashops.ts";
 import { clientIsMac, primaryShortcutLabel } from "./shortcuts.ts";
-import type { MCPServerForm } from "./types.ts";
+import type {
+  ActiveModelItem,
+  BgProcItem,
+  CheckpointSummary,
+  MCPServerForm,
+  ModeModelChoice,
+  SessionSummary,
+} from "./types.ts";
 import type { DialogName, WorkspaceController } from "./workspace.ts";
 
 const PER_MODEL_KEYS = [
@@ -46,6 +61,66 @@ const PER_MODEL_KEYS = [
   "thinkingBudgetTokens",
   "hardThinkingBudget",
 ] as const;
+
+const QUICK_PICK_REASONING_EFFORTS = ["minimal", "low", "medium", "high"] as const;
+const ROUTE_MODEL_FILTER_THRESHOLD = 20;
+const MAX_CUSTOM_PROMPT_BYTES = 32_768;
+const BG_PROC_POLL_INTERVAL_MS = 2_000;
+const CHECKPOINT_TAG_MAX_CHARS = 80;
+const UTF8_ENCODER = new TextEncoder();
+
+/**
+ * Updates active highlight classes and ARIA state on a keyboard-navigable
+ * Bootstrap dark list-group without relying on solid-blue `.active` alone.
+ */
+function syncActiveListItem(
+  items: readonly { el: HTMLElement }[],
+  activeIndex: number,
+  scrollIntoView = false,
+): void {
+  for (let i = 0; i < items.length; i++) {
+    const entry = items[i];
+    if (!entry) continue;
+    const isActive = i === activeIndex;
+    entry.el.classList.toggle("active", isActive);
+    entry.el.classList.toggle("bg-primary", isActive);
+    entry.el.classList.toggle("bg-opacity-25", isActive);
+    entry.el.classList.toggle("border-info", isActive);
+    entry.el.classList.toggle("bg-dark", !isActive);
+    entry.el.classList.toggle("border-secondary", !isActive);
+    entry.el.setAttribute("aria-selected", isActive ? "true" : "false");
+    if (isActive && scrollIntoView) {
+      entry.el.scrollIntoView({ block: "nearest" });
+    }
+  }
+}
+
+/**
+ * Formats an RFC3339 background process start timestamp into local HH:MM:SS,
+ * appending live elapsed duration while the process is still running.
+ */
+function formatBgStartedAt(iso: string, status: string, nowMs = Date.now()): string {
+  const parsed = Date.parse(iso);
+  if (Number.isNaN(parsed)) return iso;
+  const d = new Date(parsed);
+  const hh = String(d.getHours()).padStart(2, "0");
+  const mm = String(d.getMinutes()).padStart(2, "0");
+  const ss = String(d.getSeconds()).padStart(2, "0");
+  const clock = `${hh}:${mm}:${ss}`;
+  if (status !== "running") {
+    return `started ${clock}`;
+  }
+  const elapsedSec = Math.max(0, Math.floor((nowMs - parsed) / 1000));
+  let elapsed: string;
+  if (elapsedSec < 60) {
+    elapsed = `${elapsedSec}s`;
+  } else if (elapsedSec < 3600) {
+    elapsed = `${Math.floor(elapsedSec / 60)}m ${elapsedSec % 60}s`;
+  } else {
+    elapsed = `${Math.floor(elapsedSec / 3600)}h ${Math.floor((elapsedSec % 3600) / 60)}m`;
+  }
+  return `started ${clock} (${elapsed} elapsed)`;
+}
 
 export class DialogController {
   private readonly dialogEl: HTMLDialogElement;
@@ -382,8 +457,13 @@ export class DialogController {
       },
     ];
 
+    let activeIndex = 0;
+    let userNavigated = false;
+    let visibleItems: Array<{ el: HTMLButtonElement; run: () => void; slashOp?: string }> = [];
+
     const renderRows = (): void => {
       clearNode(listWrap);
+      visibleItems = [];
       const q = filterInput.value.trim().toLowerCase();
 
       for (const act of guiActions) {
@@ -408,6 +488,7 @@ export class DialogController {
         );
         item.addEventListener("click", act.run);
         listWrap.appendChild(item);
+        visibleItems.push({ el: item, run: act.run });
       }
 
       for (const op of ops) {
@@ -419,6 +500,14 @@ export class DialogController {
         ) {
           continue;
         }
+        const runOp = (): void => {
+          this.close();
+          if (operationNeedsArgs(op)) {
+            ws.prefillComposer(`/${op.op} `);
+            return;
+          }
+          void ws.invokeSlashOp(op.op, "");
+        };
         const row = el(
           "button",
           {
@@ -436,27 +525,66 @@ export class DialogController {
             el("span", { className: "small text-secondary text-truncate", text: op.description }),
           ],
         );
-        row.addEventListener("click", () => {
-          this.close();
-          if (operationNeedsArgs(op)) {
-            ws.prefillComposer(`/${op.op} `);
-            return;
-          }
-          void ws.invokeSlashOp(op.op, "");
-        });
+        row.addEventListener("click", runOp);
         listWrap.appendChild(row);
+        visibleItems.push({ el: row, run: runOp, slashOp: op.op });
       }
+
+      if (visibleItems.length === 0) {
+        activeIndex = 0;
+        listWrap.appendChild(
+          el("div", {
+            className: "list-group-item bg-dark text-secondary border-secondary small",
+            text: "No matching commands.",
+          }),
+        );
+        return;
+      }
+
+      if (activeIndex >= visibleItems.length) {
+        activeIndex = 0;
+      }
+      syncActiveListItem(visibleItems, activeIndex, false);
     };
 
-    filterInput.addEventListener("input", renderRows);
+    filterInput.addEventListener("input", () => {
+      activeIndex = 0;
+      userNavigated = false;
+      renderRows();
+    });
     filterInput.addEventListener("keydown", (ev) => {
+      if (ev.key === "ArrowDown") {
+        if (visibleItems.length === 0) return;
+        ev.preventDefault();
+        userNavigated = true;
+        activeIndex = (activeIndex + 1) % visibleItems.length;
+        syncActiveListItem(visibleItems, activeIndex, true);
+        return;
+      }
+      if (ev.key === "ArrowUp") {
+        if (visibleItems.length === 0) return;
+        ev.preventDefault();
+        userNavigated = true;
+        activeIndex = (activeIndex - 1 + visibleItems.length) % visibleItems.length;
+        syncActiveListItem(visibleItems, activeIndex, true);
+        return;
+      }
       if (ev.key === "Enter") {
         const raw = filterInput.value.trim();
         if (raw.startsWith("/")) {
-          ev.preventDefault();
-          this.close();
           const match = matchSlashOp(raw, ws.getOperations());
-          if (match) void ws.invokeSlashOp(match.op, match.args);
+          const hasCustomArgs = Boolean(match && match.args !== "");
+          if (shouldBypassPaletteSelection(raw, userNavigated, visibleItems, hasCustomArgs)) {
+            ev.preventDefault();
+            this.close();
+            if (match) void ws.invokeSlashOp(match.op, match.args);
+            return;
+          }
+        }
+        const chosen = visibleItems[activeIndex];
+        if (chosen) {
+          ev.preventDefault();
+          chosen.run();
         }
       }
     });
@@ -561,6 +689,39 @@ export class DialogController {
 
           const key = r.key;
           const ctrlId = `set-${key.replace(/[^a-zA-Z0-9_-]/g, "-")}`;
+          const isSecret = r.kind === "secret";
+          const provenanceBadges: HTMLElement[] = [];
+          if (!isSecret && !r.readOnly) {
+            if (r.definedHere) {
+              provenanceBadges.push(
+                el("span", { className: "badge text-bg-info", text: "Set in this scope" }),
+              );
+            } else if (scope === "project" && r.inherited) {
+              provenanceBadges.push(
+                el("span", {
+                  className: "badge text-bg-dark border border-secondary text-secondary",
+                  text: "(from global)",
+                }),
+              );
+            }
+            const globalBase = r.value || r.defaultValue || "";
+            if (scope === "global" && r.mergedValue && r.mergedValue !== globalBase) {
+              provenanceBadges.push(
+                el("span", {
+                  className: "badge text-bg-warning",
+                  text: `[shadowed by project: ${r.mergedValue}]`,
+                }),
+              );
+            }
+          } else if (isSecret && r.statusText) {
+            provenanceBadges.push(
+              el("span", {
+                className: "badge text-bg-dark border border-secondary text-secondary",
+                text: r.statusText,
+              }),
+            );
+          }
+
           let controlWrap: HTMLElement;
 
           if (r.readOnly) {
@@ -569,8 +730,12 @@ export class DialogController {
               text: r.mergedValue || r.value || r.defaultValue || "",
             });
           } else if (r.kind === "bool" || r.kind === "boolean") {
-            const curBool = (r.mergedValue || r.value || r.defaultValue) === "true";
-            controlWrap = el("div", { className: "d-flex gap-1" }, [
+            const effectiveBool =
+              scope === "global"
+                ? r.value || r.defaultValue
+                : r.value || r.mergedValue || r.defaultValue;
+            const curBool = effectiveBool === "true";
+            controlWrap = el("div", { className: "d-flex gap-1 align-items-center flex-wrap" }, [
               btn(
                 curBool ? "Enabled" : "Disabled",
                 curBool ? "btn btn-sm btn-success" : "btn btn-sm btn-outline-secondary",
@@ -606,6 +771,10 @@ export class DialogController {
                 : []),
             ]);
           } else if (r.choices && r.choices.length > 0) {
+            const effectiveChoice =
+              (scope === "global"
+                ? r.value || r.defaultValue
+                : r.value || r.mergedValue || r.defaultValue) ?? "";
             const sel = el(
               "select",
               {
@@ -617,9 +786,7 @@ export class DialogController {
                   text: ch,
                   attrs: {
                     value: ch,
-                    ...(ch === (r.value || r.mergedValue || r.defaultValue)
-                      ? { selected: "selected" }
-                      : {}),
+                    ...(ch === effectiveChoice ? { selected: "selected" } : {}),
                   },
                 }),
               ),
@@ -657,7 +824,6 @@ export class DialogController {
                 : []),
             ]);
           } else {
-            const isSecret = r.kind === "secret";
             const inp = el("input", {
               id: ctrlId,
               className: "form-control form-control-sm bg-black text-light border-secondary font-monospace",
@@ -669,9 +835,23 @@ export class DialogController {
                   : r.mergedValue || r.defaultValue || "",
               },
             });
-            controlWrap = el("div", { className: "d-flex gap-1" }, [
+            const secretFeedback = el("div", { className: "small text-warning mt-1" });
+            secretFeedback.hidden = true;
+            if (isSecret) {
+              inp.addEventListener("input", () => {
+                secretFeedback.hidden = true;
+              });
+            }
+            const inputRow = el("div", { className: "d-flex gap-1" }, [
               inp,
               btn("Save", "btn btn-sm btn-outline-light", () => {
+                if (isSecret && inp.value.trim() === "") {
+                  secretFeedback.textContent =
+                    "Enter a key to save, or click Clear to remove the stored key.";
+                  secretFeedback.hidden = false;
+                  inp.focus();
+                  return;
+                }
                 void rpc
                   .settingsSet({
                     scope,
@@ -701,6 +881,7 @@ export class DialogController {
                   ]
                 : []),
             ]);
+            controlWrap = isSecret ? el("div", undefined, [inputRow, secretFeedback]) : inputRow;
           }
 
           rowsContainer.appendChild(
@@ -712,7 +893,10 @@ export class DialogController {
                     text: r.label,
                     attrs: { for: ctrlId },
                   }),
-                  el("code", { className: "small text-secondary", text: key }),
+                  el("div", { className: "d-flex flex-wrap align-items-center gap-1" }, [
+                    el("code", { className: "small text-secondary", text: key }),
+                    ...provenanceBadges,
+                  ]),
                   ...(r.description
                     ? [el("div", { className: "small text-secondary", text: r.description })]
                     : []),
@@ -784,8 +968,30 @@ export class DialogController {
     };
 
     const sortedModels = sortActiveModels(data.models);
-    const renderList = (): void => {
+    const initialCurrentIdx = sortedModels.findIndex(
+      (m) => m.providerId === data.currentProviderId && m.model === data.currentModel,
+    );
+    let activeIndex = initialCurrentIdx >= 0 ? initialCurrentIdx : 0;
+    let visibleItems: Array<{ el: HTMLButtonElement; activate: () => void }> = [];
+
+    const renderList = (scrollActive = false): void => {
       clearNode(list);
+      visibleItems = [];
+      if (data.models.length === 0) {
+        list.appendChild(
+          el("div", { className: "p-3 border border-secondary rounded bg-dark" }, [
+            el("p", {
+              className: "text-secondary small mb-2",
+              text: "No active models configured. Open Providers & Credentials to discover and curate models.",
+            }),
+            btn("Open Providers & Credentials", "btn btn-sm btn-primary", () => {
+              this.open("providers");
+            }),
+          ]),
+        );
+        return;
+      }
+
       const q = filterInput.value.trim().toLowerCase();
       for (const m of sortedModels) {
         const label = formatProviderModelLabel(m.displayId || m.providerId, m.model);
@@ -794,6 +1000,24 @@ export class DialogController {
         }
         const isCurrent =
           m.providerId === data.currentProviderId && m.model === data.currentModel;
+        const activate = (): void => {
+          if (m.switchWarning) {
+            clearNode(warnBox);
+            const confirmBtn = btn("Confirm Switch", "btn btn-sm btn-warning", () =>
+              selectModel(m.providerId, m.model),
+            );
+            warnBox.appendChild(
+              el(
+                "div",
+                { className: "alert alert-warning small d-flex justify-content-between align-items-center gap-2" },
+                [el("span", { text: m.switchWarning }), confirmBtn],
+              ),
+            );
+            confirmBtn.focus();
+            return;
+          }
+          selectModel(m.providerId, m.model);
+        };
         const item = el(
           "button",
           {
@@ -808,38 +1032,54 @@ export class DialogController {
               : []),
           ],
         );
-        item.addEventListener("click", () => {
-          if (m.switchWarning) {
-            clearNode(warnBox);
-            warnBox.appendChild(
-              el(
-                "div",
-                { className: "alert alert-warning small d-flex justify-content-between align-items-center gap-2" },
-                [
-                  el("span", { text: m.switchWarning }),
-                  btn("Confirm Switch", "btn btn-sm btn-warning", () =>
-                    selectModel(m.providerId, m.model),
-                  ),
-                ],
-              ),
-            );
-            return;
-          }
-          selectModel(m.providerId, m.model);
-        });
+        item.addEventListener("click", activate);
         list.appendChild(item);
+        visibleItems.push({ el: item, activate });
       }
-      if (data.models.length === 0) {
+
+      if (visibleItems.length === 0) {
+        activeIndex = 0;
         list.appendChild(
           el("div", {
-            className: "text-secondary small p-2",
-            text: "No active models configured. Open Providers to discover and curate models.",
+            className: "list-group-item bg-dark text-secondary border-secondary small",
+            text: "No models match the current filter.",
           }),
         );
+        return;
       }
+
+      if (activeIndex >= visibleItems.length) {
+        activeIndex = 0;
+      }
+      syncActiveListItem(visibleItems, activeIndex, scrollActive);
     };
 
-    filterInput.addEventListener("input", renderList);
+    filterInput.addEventListener("input", () => {
+      activeIndex = 0;
+      renderList(false);
+    });
+    filterInput.addEventListener("keydown", (ev) => {
+      if (ev.key === "ArrowDown") {
+        if (visibleItems.length === 0) return;
+        ev.preventDefault();
+        activeIndex = (activeIndex + 1) % visibleItems.length;
+        syncActiveListItem(visibleItems, activeIndex, true);
+        return;
+      }
+      if (ev.key === "ArrowUp") {
+        if (visibleItems.length === 0) return;
+        ev.preventDefault();
+        activeIndex = (activeIndex - 1 + visibleItems.length) % visibleItems.length;
+        syncActiveListItem(visibleItems, activeIndex, true);
+        return;
+      }
+      if (ev.key === "Enter") {
+        const chosen = visibleItems[activeIndex];
+        if (!chosen) return;
+        ev.preventDefault();
+        chosen.activate();
+      }
+    });
     this.bodyEl.append(
       scopeContainer,
       warnBox,
@@ -847,26 +1087,30 @@ export class DialogController {
       filterInput,
       list,
     );
-    renderList();
+    renderList(true);
     filterInput.focus();
   }
 
   private async renderModelsSettings(container: HTMLElement, sessionId: string): Promise<void> {
     let scope: "global" | "project" = "global";
-    let selectedIndex = -1;
+    let selectedKey = "";
+    let modelFilter = "";
+
+    const modelKeyOf = (m: ActiveModelItem): string => `${m.providerId}:::${m.model}`;
 
     const load = async (flash = "", isErr = false): Promise<void> => {
       clearNode(container);
       const data = await rpc.modelsList(sessionId);
       const sortedModels = sortActiveModels(data.models);
       if (!data.projectAvailable) scope = "global";
-      if (selectedIndex < 0) {
-        const curIdx = sortedModels.findIndex(
+
+      if (!selectedKey && sortedModels.length > 0) {
+        const cur = sortedModels.find(
           (m) => m.providerId === data.currentProviderId && m.model === data.currentModel,
         );
-        selectedIndex = curIdx >= 0 ? curIdx : 0;
+        const first = cur ?? sortedModels[0];
+        if (first) selectedKey = modelKeyOf(first);
       }
-      if (selectedIndex >= sortedModels.length) selectedIndex = 0;
 
       if (flash) {
         container.appendChild(
@@ -885,129 +1129,196 @@ export class DialogController {
       );
 
       if (sortedModels.length === 0) {
-        container.appendChild(
-          el("p", { className: "text-secondary small", text: "No active models configured." }),
+        container.append(
+          el("p", {
+            className: "text-secondary small mb-2",
+            text: "No active models configured. Open Providers & Credentials to discover and curate models.",
+          }),
+          btn("Open Providers & Credentials", "btn btn-sm btn-primary", () => {
+            this.open("providers");
+          }),
         );
         return;
       }
 
-      const selId = "per-model-select";
-      const modelSel = el(
-        "select",
-        {
-          id: selId,
-          className: "form-select form-select-sm bg-dark text-light border-secondary font-monospace mb-3",
+      const filterId = "per-model-filter";
+      const filterInput = el("input", {
+        id: filterId,
+        className: "form-control form-control-sm bg-dark text-light border-secondary mb-2",
+        attrs: {
+          type: "search",
+          placeholder: "Filter curated models...",
+          value: modelFilter,
         },
-        sortedModels.map((m, idx) =>
-          el("option", {
-            text: formatProviderModelLabel(m.displayId || m.providerId, m.model),
-            attrs: {
-              value: String(idx),
-              ...(idx === selectedIndex ? { selected: "selected" } : {}),
-            },
-          }),
-        ),
-      );
-      modelSel.addEventListener("change", () => {
-        selectedIndex = Number(modelSel.value) || 0;
-        void load();
       });
+      filterInput.value = modelFilter;
 
-      container.append(
-        el("label", { className: "form-label small", text: "Target Model", attrs: { for: selId } }),
-        modelSel,
-      );
+      const selId = "per-model-select";
+      const modelSel = el("select", {
+        id: selId,
+        className: "form-select form-select-sm bg-dark text-light border-secondary font-monospace mb-3",
+      });
+      const detailsBox = el("div");
 
-      const target = sortedModels[selectedIndex];
-      if (!target) return;
-
-      if (target.capabilityHint) {
-        container.appendChild(
-          el("div", {
-            className: "alert alert-secondary py-2 small",
-            text: `Reasoning capability: ${target.capabilityHint}`,
-          }),
-        );
-      }
-
-      const vals =
-        scope === "project" ? target.projectSettings ?? {} : target.globalSettings ?? {};
-      const inherited = scope === "project" ? target.globalSettings ?? {} : {};
-
-      for (const key of PER_MODEL_KEYS) {
-        const inputId = `pm-${key}`;
-        const curVal = vals[key] ?? "";
-        const inheritHint = inherited[key] ? `global: ${inherited[key]}` : "(inherit)";
-
-        let control: HTMLInputElement | HTMLSelectElement;
-        if (key === "reasoningEffort" && target.reasoningKnown && (target.reasoningEfforts?.length ?? 0) > 0) {
-          const defLabel = target.defaultEffort ? `(model default: ${target.defaultEffort})` : inheritHint;
-          const opts = Array.from(new Set(target.reasoningEfforts ?? []));
-          if (curVal && !opts.includes(curVal)) opts.push(curVal);
-          const sel = el(
-            "select",
-            { id: inputId, className: "form-select form-select-sm bg-black text-light border-secondary" },
-            [
-              el("option", { text: defLabel, attrs: { value: "" } }),
-              ...opts.map((o) => el("option", { text: o, attrs: { value: o } })),
-            ],
+      const renderDetails = (target: ActiveModelItem | undefined): void => {
+        clearNode(detailsBox);
+        if (!target) {
+          detailsBox.appendChild(
+            el("p", {
+              className: "text-secondary small mb-0",
+              text: "No curated models match the filter.",
+            }),
           );
-          sel.value = curVal;
-          control = sel;
-        } else if (key === "reasoningHistory") {
-          const sel = el(
-            "select",
-            { id: inputId, className: "form-select form-select-sm bg-black text-light border-secondary" },
-            [
-              el("option", { text: inheritHint, attrs: { value: "" } }),
-              ...["auto", "keep", "keep-all", "none"].map((o) =>
-                el("option", { text: o, attrs: { value: o } }),
-              ),
-            ],
-          );
-          sel.value = curVal;
-          control = sel;
-        } else if (key === "showThinking" || key === "hardThinkingBudget") {
-          const sel = el(
-            "select",
-            { id: inputId, className: "form-select form-select-sm bg-black text-light border-secondary" },
-            [
-              el("option", { text: inheritHint, attrs: { value: "" } }),
-              el("option", { text: "true", attrs: { value: "true" } }),
-              el("option", { text: "false", attrs: { value: "false" } }),
-            ],
-          );
-          sel.value = curVal;
-          control = sel;
-        } else {
-          control = el("input", {
-            id: inputId,
-            className: "form-control form-control-sm bg-black text-light border-secondary font-monospace",
-            attrs: {
-              type: "text",
-              value: curVal,
-              placeholder: inherited[key]
-                ? `global: ${inherited[key]}`
-                : key === "reasoningEffort" && (target.reasoningEfforts?.length ?? 0) > 0
-                  ? `options: ${(target.reasoningEfforts ?? []).join(", ")}`
-                  : "(inherit)",
-            },
-          });
+          return;
         }
 
-        container.appendChild(
-          el("div", { className: "row g-2 align-items-center mb-2" }, [
-            el("div", { className: "col-4" }, [
-              el("label", {
-                className: "col-form-label col-form-label-sm font-monospace",
-                text: key,
-                attrs: { for: inputId },
-              }),
-            ]),
-            el("div", { className: "col-5" }, [control]),
-            el("div", { className: "col-3 d-flex gap-1" }, [
-              btn("Set", "btn btn-sm btn-outline-light", () => {
-                if (control instanceof HTMLSelectElement && control.value === "") {
+        if (target.capabilityHint) {
+          detailsBox.appendChild(
+            el("div", {
+              className: "alert alert-secondary py-2 small",
+              text: `Reasoning capability: ${target.capabilityHint}`,
+            }),
+          );
+        }
+
+        const vals =
+          scope === "project" ? target.projectSettings ?? {} : target.globalSettings ?? {};
+        const inherited = scope === "project" ? target.globalSettings ?? {} : {};
+
+        for (const key of PER_MODEL_KEYS) {
+          const inputId = `pm-${key}`;
+          const curVal = vals[key] ?? "";
+          const inheritHint = inherited[key] ? `global: ${inherited[key]}` : "(inherit)";
+
+          let control: HTMLInputElement | HTMLSelectElement;
+          let controlContainer: HTMLElement;
+          if (key === "reasoningEffort" && target.reasoningKnown && (target.reasoningEfforts?.length ?? 0) > 0) {
+            const defLabel = target.defaultEffort ? `(model default: ${target.defaultEffort})` : inheritHint;
+            const opts = Array.from(new Set(target.reasoningEfforts ?? []));
+            if (curVal && !opts.includes(curVal)) opts.push(curVal);
+            const sel = el(
+              "select",
+              { id: inputId, className: "form-select form-select-sm bg-black text-light border-secondary" },
+              [
+                el("option", { text: defLabel, attrs: { value: "" } }),
+                ...opts.map((o) => el("option", { text: o, attrs: { value: o } })),
+              ],
+            );
+            sel.value = curVal;
+            control = sel;
+            controlContainer = sel;
+          } else if (key === "reasoningHistory") {
+            const sel = el(
+              "select",
+              { id: inputId, className: "form-select form-select-sm bg-black text-light border-secondary" },
+              [
+                el("option", { text: inheritHint, attrs: { value: "" } }),
+                ...["auto", "keep", "keep-all", "none"].map((o) =>
+                  el("option", { text: o, attrs: { value: o } }),
+                ),
+              ],
+            );
+            sel.value = curVal;
+            control = sel;
+            controlContainer = sel;
+          } else if (key === "showThinking" || key === "hardThinkingBudget") {
+            const sel = el(
+              "select",
+              { id: inputId, className: "form-select form-select-sm bg-black text-light border-secondary" },
+              [
+                el("option", { text: inheritHint, attrs: { value: "" } }),
+                el("option", { text: "true", attrs: { value: "true" } }),
+                el("option", { text: "false", attrs: { value: "false" } }),
+              ],
+            );
+            sel.value = curVal;
+            control = sel;
+            controlContainer = sel;
+          } else {
+            const inp = el("input", {
+              id: inputId,
+              className: "form-control form-control-sm bg-black text-light border-secondary font-monospace",
+              attrs: {
+                type: "text",
+                value: curVal,
+                placeholder: inherited[key]
+                  ? `global: ${inherited[key]}`
+                  : key === "reasoningEffort" && (target.reasoningEfforts?.length ?? 0) > 0
+                    ? `options: ${(target.reasoningEfforts ?? []).join(", ")}`
+                    : "(inherit)",
+              },
+            });
+            control = inp;
+            if (key === "reasoningEffort" && !target.reasoningKnown) {
+              const quickRow = el(
+                "div",
+                { className: "btn-group btn-group-sm mt-1", attrs: { role: "group", "aria-label": "Reasoning effort presets" } },
+                QUICK_PICK_REASONING_EFFORTS.map((preset) =>
+                  btn(
+                    preset,
+                    curVal === preset ? "btn btn-info py-0" : "btn btn-outline-secondary py-0",
+                    () => {
+                      inp.value = preset;
+                      void rpc
+                        .modelsSetting({
+                          sessionId,
+                          providerId: target.providerId,
+                          model: target.model,
+                          scope,
+                          key,
+                          value: preset,
+                        })
+                        .then(() => load(`Saved ${key} (${preset}).`))
+                        .catch((e) => load(formatError(e), true));
+                    },
+                  ),
+                ),
+              );
+              controlContainer = el("div", undefined, [inp, quickRow]);
+            } else {
+              controlContainer = inp;
+            }
+          }
+
+          detailsBox.appendChild(
+            el("div", { className: "row g-2 align-items-start mb-2" }, [
+              el("div", { className: "col-4" }, [
+                el("label", {
+                  className: "col-form-label col-form-label-sm font-monospace",
+                  text: key,
+                  attrs: { for: inputId },
+                }),
+              ]),
+              el("div", { className: "col-5" }, [controlContainer]),
+              el("div", { className: "col-3 d-flex gap-1" }, [
+                btn("Set", "btn btn-sm btn-outline-light", () => {
+                  if (control instanceof HTMLSelectElement && control.value === "") {
+                    void rpc
+                      .modelsSetting({
+                        sessionId,
+                        providerId: target.providerId,
+                        model: target.model,
+                        scope,
+                        key,
+                        clear: true,
+                      })
+                      .then(() => load(`Cleared ${key}.`))
+                      .catch((e) => load(formatError(e), true));
+                    return;
+                  }
+                  void rpc
+                    .modelsSetting({
+                      sessionId,
+                      providerId: target.providerId,
+                      model: target.model,
+                      scope,
+                      key,
+                      value: control.value,
+                    })
+                    .then(() => load(`Saved ${key}.`))
+                    .catch((e) => load(formatError(e), true));
+                }),
+                btn("Reset", "btn btn-sm btn-outline-secondary", () => {
                   void rpc
                     .modelsSetting({
                       sessionId,
@@ -1019,37 +1330,87 @@ export class DialogController {
                     })
                     .then(() => load(`Cleared ${key}.`))
                     .catch((e) => load(formatError(e), true));
-                  return;
-                }
-                void rpc
-                  .modelsSetting({
-                    sessionId,
-                    providerId: target.providerId,
-                    model: target.model,
-                    scope,
-                    key,
-                    value: control.value,
-                  })
-                  .then(() => load(`Saved ${key}.`))
-                  .catch((e) => load(formatError(e), true));
-              }),
-              btn("Reset", "btn btn-sm btn-outline-secondary", () => {
-                void rpc
-                  .modelsSetting({
-                    sessionId,
-                    providerId: target.providerId,
-                    model: target.model,
-                    scope,
-                    key,
-                    clear: true,
-                  })
-                  .then(() => load(`Cleared ${key}.`))
-                  .catch((e) => load(formatError(e), true));
-              }),
+                }),
+              ]),
             ]),
-          ]),
-        );
-      }
+          );
+        }
+      };
+
+      const rebuildModelSelect = (): void => {
+        clearNode(modelSel);
+        const q = filterInput.value.trim().toLowerCase();
+        modelFilter = filterInput.value;
+        const filtered = sortedModels.filter((m) => {
+          if (!q) return true;
+          const label = formatProviderModelLabel(m.displayId || m.providerId, m.model).toLowerCase();
+          return label.includes(q) || m.displayName.toLowerCase().includes(q);
+        });
+
+        if (filtered.length === 0) {
+          modelSel.disabled = true;
+          modelSel.appendChild(
+            el("option", { text: "No models match filter", attrs: { value: "" } }),
+          );
+          renderDetails(undefined);
+          return;
+        }
+
+        modelSel.disabled = false;
+        let activeTarget = filtered.find((m) => modelKeyOf(m) === selectedKey);
+        if (!activeTarget) {
+          activeTarget = filtered[0];
+          if (activeTarget) selectedKey = modelKeyOf(activeTarget);
+        }
+
+        const groups = new Map<string, { label: string; items: ActiveModelItem[] }>();
+        for (const m of filtered) {
+          const groupKey = m.providerId;
+          const providerDisplayName = m.displayName || m.displayId || m.providerId;
+          let grp = groups.get(groupKey);
+          if (!grp) {
+            grp = { label: providerDisplayName, items: [] };
+            groups.set(groupKey, grp);
+          }
+          grp.items.push(m);
+        }
+
+        for (const grp of groups.values()) {
+          const optgroup = el(
+            "optgroup",
+            { attrs: { label: grp.label } },
+            grp.items.map((m) => {
+              const k = modelKeyOf(m);
+              return el("option", {
+                text: formatProviderModelLabel(m.displayId || m.providerId, m.model),
+                attrs: {
+                  value: k,
+                  ...(k === selectedKey ? { selected: "selected" } : {}),
+                },
+              });
+            }),
+          );
+          modelSel.appendChild(optgroup);
+        }
+        modelSel.value = selectedKey;
+        renderDetails(activeTarget);
+      };
+
+      filterInput.addEventListener("input", rebuildModelSelect);
+      modelSel.addEventListener("change", () => {
+        selectedKey = modelSel.value;
+        const target = sortedModels.find((m) => modelKeyOf(m) === selectedKey);
+        renderDetails(target);
+      });
+
+      container.append(
+        el("label", { className: "form-label small", text: "Target Model", attrs: { for: selId } }),
+        el("label", { className: "visually-hidden", text: "Filter curated models", attrs: { for: filterId } }),
+        filterInput,
+        modelSel,
+        detailsBox,
+      );
+      rebuildModelSelect();
     };
 
     await load();
@@ -1063,6 +1424,7 @@ export class DialogController {
   ): Promise<void> {
     let tab = initialTab;
     let scope: "global" | "project" = "project";
+    let modelFilter = "";
 
     const load = async (flash = "", isErr = false): Promise<void> => {
       clearNode(container);
@@ -1116,74 +1478,248 @@ export class DialogController {
       const rows = tab === "modes" ? data.modes : data.subagents;
       const choices = data.activeModels.filter((c) => !c.isClear);
 
-      for (const row of rows) {
-        const selId = `route-${tab}-${row.slot}`;
-        const scopeProv = scope === "project" ? row.projectProvider : row.globalProvider;
-        const scopeMod = scope === "project" ? row.projectModel : row.globalModel;
-        const curVal = scopeProv && scopeMod ? `${scopeProv}:::${scopeMod}` : "";
-        const inheritLabel =
-          scope === "project" && row.globalProvider && row.globalModel
-            ? `(inherit global: ${row.globalProvider} / ${row.globalModel})`
-            : "(use default)";
-        const sel = el(
-          "select",
-          {
-            id: selId,
-            className: "form-select form-select-sm bg-black text-light border-secondary font-monospace",
+      if (data.activeModels.length > ROUTE_MODEL_FILTER_THRESHOLD || choices.length > ROUTE_MODEL_FILTER_THRESHOLD) {
+        const filterId = `modes-model-filter-${tab}`;
+        const filterInp = el("input", {
+          id: filterId,
+          className: "form-control form-control-sm bg-dark text-light border-secondary mb-3",
+          attrs: {
+            type: "search",
+            placeholder: "Filter active models...",
+            value: modelFilter,
           },
-          [
-            el("option", {
-              text: inheritLabel,
-              attrs: { value: "", ...(curVal === "" ? { selected: "selected" } : {}) },
-            }),
-            ...choices.map((c) => {
-              const val = `${c.providerId ?? ""}:::${c.model ?? ""}`;
-              return el("option", {
-                text: `${c.displayId ?? c.providerId} / ${c.model}`,
-                attrs: { value: val, ...(val === curVal ? { selected: "selected" } : {}) },
-              });
-            }),
-          ],
-        );
-        sel.addEventListener("change", () => {
-          if (!sel.value) {
-            void rpc
-              .modesSet({ sessionId, target: tab, slot: row.slot, scope, clear: true })
-              .then(() => ws.refreshActiveSessionSnapshot())
-              .then(() => load(`Cleared ${row.slot} override in ${scope}.`))
-              .catch((e) => load(formatError(e), true));
-            return;
-          }
-          const [providerId = "", model = ""] = sel.value.split(":::");
-          void rpc
-            .modesSet({ sessionId, target: tab, slot: row.slot, providerId, model, scope })
-            .then(() => ws.refreshActiveSessionSnapshot())
-            .then(() => load(`Updated ${row.slot} (${scope}) -> ${providerId}/${model}.`))
-            .catch((e) => load(formatError(e), true));
         });
-
-        container.appendChild(
-          el("div", { className: "row g-2 align-items-center mb-2" }, [
-            el("div", { className: "col-4" }, [
-              el("label", {
-                className: "col-form-label col-form-label-sm fw-semibold font-monospace",
-                text: row.slot,
-                attrs: { for: selId },
-              }),
-            ]),
-            el("div", { className: "col-8" }, [sel]),
-          ]),
+        filterInp.value = modelFilter;
+        container.append(
+          el("label", { className: "visually-hidden", text: "Filter active models", attrs: { for: filterId } }),
+          filterInp,
         );
+        filterInp.addEventListener("input", () => {
+          modelFilter = filterInp.value;
+          renderRows();
+        });
       }
+
+      const rowsBox = el("div");
+      container.appendChild(rowsBox);
+
+      const renderRows = (): void => {
+        clearNode(rowsBox);
+        const q = modelFilter.trim().toLowerCase();
+        const filteredChoices = q
+          ? choices.filter((c) => {
+              const label = `${c.displayId ?? c.providerId ?? ""} / ${c.model ?? ""}`.toLowerCase();
+              return label.includes(q);
+            })
+          : choices;
+
+        for (const row of rows) {
+          const selId = `route-${tab}-${row.slot}`;
+          const globalRoute =
+            row.globalProvider && row.globalModel
+              ? `${row.globalProvider} / ${row.globalModel}`
+              : "";
+          const projectRoute =
+            row.projectProvider && row.projectModel
+              ? `${row.projectProvider} / ${row.projectModel}`
+              : "";
+          const effectiveRoute =
+            row.provider && row.model ? `${row.provider} / ${row.model}` : "";
+
+          const scopeProv = scope === "project" ? row.projectProvider : row.globalProvider;
+          const scopeMod = scope === "project" ? row.projectModel : row.globalModel;
+          const curVal = scopeProv && scopeMod ? `${scopeProv}:::${scopeMod}` : "";
+          const inheritLabel =
+            scope === "project" && globalRoute
+              ? `(inherit global: ${globalRoute})`
+              : "(use default)";
+
+          // Keep the slot's active selection present even if filtered out so the
+          // <select> never misrepresents an existing override as "(use default)".
+          const slotChoices: ModeModelChoice[] = [...filteredChoices];
+          if (
+            curVal &&
+            scopeProv &&
+            scopeMod &&
+            !slotChoices.some((c) => `${c.providerId ?? ""}:::${c.model ?? ""}` === curVal)
+          ) {
+            const fullMatch = choices.find(
+              (c) => `${c.providerId ?? ""}:::${c.model ?? ""}` === curVal,
+            );
+            slotChoices.unshift(
+              fullMatch ?? { providerId: scopeProv, displayId: scopeProv, model: scopeMod },
+            );
+          }
+
+          const groups = new Map<string, { label: string; items: ModeModelChoice[] }>();
+          for (const c of slotChoices) {
+            const provKey = c.providerId ?? c.displayId ?? "other";
+            const providerDisplayName = c.displayId || c.providerId || "Other";
+            let grp = groups.get(provKey);
+            if (!grp) {
+              grp = { label: providerDisplayName, items: [] };
+              groups.set(provKey, grp);
+            }
+            grp.items.push(c);
+          }
+
+          const optgroups: HTMLElement[] = [];
+          for (const grp of groups.values()) {
+            optgroups.push(
+              el(
+                "optgroup",
+                { attrs: { label: grp.label } },
+                grp.items.map((c) => {
+                  const val = `${c.providerId ?? ""}:::${c.model ?? ""}`;
+                  return el("option", {
+                    text: `${c.displayId ?? c.providerId} / ${c.model}`,
+                    attrs: { value: val, ...(val === curVal ? { selected: "selected" } : {}) },
+                  });
+                }),
+              ),
+            );
+          }
+
+          const sel = el(
+            "select",
+            {
+              id: selId,
+              className: "form-select form-select-sm bg-black text-light border-secondary font-monospace",
+            },
+            [
+              el("option", {
+                text: inheritLabel,
+                attrs: { value: "", ...(curVal === "" ? { selected: "selected" } : {}) },
+              }),
+              ...optgroups,
+            ],
+          );
+          sel.value = curVal;
+          sel.addEventListener("change", () => {
+            if (!sel.value) {
+              void rpc
+                .modesSet({ sessionId, target: tab, slot: row.slot, scope, clear: true })
+                .then(() => ws.refreshActiveSessionSnapshot())
+                .then(() => load(`Cleared ${row.slot} override in ${scope}.`))
+                .catch((e) => load(formatError(e), true));
+              return;
+            }
+            const [providerId = "", model = ""] = sel.value.split(":::");
+            void rpc
+              .modesSet({ sessionId, target: tab, slot: row.slot, providerId, model, scope })
+              .then(() => ws.refreshActiveSessionSnapshot())
+              .then(() => load(`Updated ${row.slot} (${scope}) -> ${providerId}/${model}.`))
+              .catch((e) => load(formatError(e), true));
+          });
+
+          const provenanceNodes: HTMLElement[] = [];
+          if (scope === "project") {
+            if (projectRoute) {
+              provenanceNodes.push(
+                el("span", { className: "badge text-bg-info", text: "Set in this scope" }),
+              );
+              if (globalRoute) {
+                provenanceNodes.push(
+                  el("span", {
+                    className: "small text-secondary font-monospace",
+                    text: `global: ${globalRoute}`,
+                  }),
+                );
+              }
+            } else if (globalRoute) {
+              provenanceNodes.push(
+                el("span", {
+                  className: "badge text-bg-dark border border-secondary text-secondary",
+                  text: "(from global)",
+                }),
+                el("span", {
+                  className: "small text-secondary font-monospace",
+                  text: globalRoute,
+                }),
+              );
+            } else if (effectiveRoute) {
+              provenanceNodes.push(
+                el("span", {
+                  className: "small text-secondary font-monospace",
+                  text: `default: ${effectiveRoute}`,
+                }),
+              );
+            }
+          } else {
+            if (globalRoute) {
+              provenanceNodes.push(
+                el("span", { className: "badge text-bg-info", text: "Set in this scope" }),
+              );
+            }
+            if (projectRoute && projectRoute !== globalRoute) {
+              provenanceNodes.push(
+                el("span", {
+                  className: "badge text-bg-warning",
+                  text: `[shadowed by project: ${projectRoute}]`,
+                }),
+              );
+            } else if (projectRoute) {
+              provenanceNodes.push(
+                el("span", {
+                  className: "badge text-bg-dark border border-secondary text-secondary",
+                  text: `[project: ${projectRoute}]`,
+                }),
+              );
+            } else if (!globalRoute && effectiveRoute) {
+              provenanceNodes.push(
+                el("span", {
+                  className: "small text-secondary font-monospace",
+                  text: `default: ${effectiveRoute}`,
+                }),
+              );
+            }
+          }
+
+          rowsBox.appendChild(
+            el("div", { className: "row g-2 align-items-start mb-2 pb-2 border-bottom border-secondary-subtle" }, [
+              el("div", { className: "col-4" }, [
+                el("label", {
+                  className: "col-form-label col-form-label-sm fw-semibold font-monospace py-0",
+                  text: row.slot,
+                  attrs: { for: selId },
+                }),
+                ...(provenanceNodes.length > 0
+                  ? [
+                      el(
+                        "div",
+                        { className: "d-flex flex-wrap align-items-center gap-1 mt-1" },
+                        provenanceNodes,
+                      ),
+                    ]
+                  : []),
+              ]),
+              el("div", { className: "col-8" }, [sel]),
+            ]),
+          );
+        }
+      };
+
+      renderRows();
 
       if (tab === "subagents") {
         container.appendChild(
           el("div", { className: "mt-3" }, [
             btn("Reset All Subagent Overrides in Scope", "btn btn-sm btn-outline-warning", () => {
-              void rpc
-                .modesSet({ sessionId, target: "subagents", scope, resetAll: true })
-                .then((r) => load(r.info || "Reset subagent overrides."))
-                .catch((e) => load(formatError(e), true));
+              void confirmAction({
+                title: "Reset Subagent Overrides",
+                body: "Clear all subagent model overrides in this scope?",
+                confirmLabel: "Reset All",
+                danger: true,
+              }).then((ok) => {
+                if (!ok) return;
+                return rpc
+                  .modesSet({ sessionId, target: "subagents", scope, resetAll: true })
+                  .then((r) => {
+                    void ws.refreshActiveSessionSnapshot();
+                    return load(r.info || "Reset subagent overrides.");
+                  })
+                  .catch((e) => load(formatError(e), true));
+              });
             }),
           ]),
         );
@@ -1230,6 +1766,11 @@ export class DialogController {
 
       const list = el("div", { className: "list-group mb-3" });
       for (const srv of data.servers) {
+        const readOnlyLabel = srv.source
+          ? srv.source.toLowerCase().includes("read-only")
+            ? srv.source
+            : `${srv.source} (read-only)`
+          : "Read-only";
         list.appendChild(
           el(
             "div",
@@ -1238,18 +1779,29 @@ export class DialogController {
                 "list-group-item bg-dark text-light border-secondary d-flex flex-wrap justify-content-between align-items-center gap-2",
             },
             [
-              el("div", undefined, [
-                el("span", { className: "fw-semibold me-2", text: srv.name }),
-                el("span", { className: "badge text-bg-secondary me-1", text: srv.transport }),
-                ...(srv.scope
-                  ? [el("span", { className: "badge text-bg-dark border border-secondary me-1", text: srv.scope })]
+              el("div", { className: "min-w-0" }, [
+                el("div", undefined, [
+                  el("span", { className: "fw-semibold me-2", text: srv.name }),
+                  el("span", { className: "badge text-bg-secondary me-1", text: srv.transport }),
+                  ...(srv.scope
+                    ? [el("span", { className: "badge text-bg-dark border border-secondary me-1", text: srv.scope })]
+                    : []),
+                  el("span", {
+                    className: "small text-secondary font-monospace",
+                    text: `${srv.status || "idle"} · ${srv.toolCount} tools`,
+                  }),
+                ]),
+                ...(srv.detail
+                  ? [
+                      el("div", {
+                        className: "small text-secondary font-monospace text-truncate mt-1",
+                        text: srv.detail,
+                        title: srv.detail,
+                      }),
+                    ]
                   : []),
-                el("span", {
-                  className: "small text-secondary font-monospace",
-                  text: `${srv.status || "idle"} · ${srv.toolCount} tools`,
-                }),
               ]),
-              el("div", { className: "d-flex gap-1" }, [
+              el("div", { className: "d-flex gap-1 flex-shrink-0" }, [
                 ...(srv.editable
                   ? [
                       btn(
@@ -1285,7 +1837,7 @@ export class DialogController {
                         });
                       }),
                     ]
-                  : [el("span", { className: "small text-secondary", text: "Extension (read-only)" })]),
+                  : [el("span", { className: "small text-secondary", text: readOnlyLabel })]),
               ]),
             ],
           ),
@@ -1300,6 +1852,10 @@ export class DialogController {
 
       if (editingForm) {
         const f = editingForm;
+        const editingSrv = editingOriginal
+          ? data.servers.find((s) => s.name === editingOriginal)
+          : undefined;
+        const hasBearerToken = Boolean(editingSrv?.hasBearerToken);
         const formBox = el("section", { className: "border border-secondary rounded p-3 bg-dark" });
         formBox.appendChild(
           renderScopeBar(scope, data.projectAvailable, (next) => {
@@ -1359,7 +1915,51 @@ export class DialogController {
 
         const urlField = mkField("mcp-url", "URL (http/sse)", f.url ?? "", "https://example.com/mcp");
         const hdrField = mkField("mcp-hdr", "Headers (K=V, comma-separated)", f.headers ?? "");
-        const bearerField = mkField("mcp-bearer", "Bearer Token (write-only credential)", "", "optional secret token", "password");
+        const bearerStatusText = hasBearerToken
+          ? "Stored in keychain (leave blank to keep)"
+          : "No bearer token stored";
+        const bearerField = mkField(
+          "mcp-bearer",
+          "Bearer Token (write-only credential)",
+          "",
+          bearerStatusText,
+          "password",
+        );
+        bearerField.input.classList.replace("mb-2", "mb-1");
+        bearerField.wrap.appendChild(
+          el("div", {
+            className: hasBearerToken
+              ? "small text-info mb-2"
+              : "small text-secondary mb-2",
+            text: bearerStatusText,
+          }),
+        );
+        let clearBearerCb: HTMLInputElement | null = null;
+        if (hasBearerToken) {
+          clearBearerCb = el("input", {
+            id: "mcp-clear-bearer",
+            className: "form-check-input me-2",
+            attrs: { type: "checkbox" },
+          });
+          clearBearerCb.addEventListener("change", () => {
+            const clearing = Boolean(clearBearerCb?.checked);
+            bearerField.input.disabled = clearing;
+            if (clearing) {
+              bearerField.input.value = "";
+            }
+          });
+          bearerField.wrap.appendChild(
+            el("div", { className: "form-check mb-2" }, [
+              clearBearerCb,
+              el("label", {
+                className: "form-check-label small text-warning",
+                text: "Clear stored bearer token",
+                attrs: { for: "mcp-clear-bearer" },
+              }),
+            ]),
+          );
+        }
+
         const timeoutField = mkField("mcp-timeout", "Timeout (ms)", f.timeout ?? "");
         const descField = mkField("mcp-desc", "Description", f.description ?? "");
 
@@ -1395,11 +1995,13 @@ export class DialogController {
           el("div", { className: "d-flex gap-2" }, [
             btn("Save Server", "btn btn-sm btn-success", () => {
               const isStdio = transSel.value === "stdio";
+              const shouldClearBearer = !isStdio && Boolean(clearBearerCb?.checked);
               void rpc
                 .mcpSave({
                   sessionId,
                   originalName: editingOriginal,
                   scope,
+                  ...(shouldClearBearer ? { clearBearerToken: true } : {}),
                   form: {
                     name: nameField.input.value.trim(),
                     transport: transSel.value,
@@ -1413,7 +2015,8 @@ export class DialogController {
                       : {
                           url: urlField.input.value.trim(),
                           headers: hdrField.input.value.trim(),
-                          bearer: bearerField.input.value,
+                          bearer: shouldClearBearer ? "" : bearerField.input.value,
+                          ...(shouldClearBearer ? { clearBearerToken: true } : {}),
                         }),
                     timeout: timeoutField.input.value.trim(),
                     description: descField.input.value.trim(),
@@ -1445,6 +2048,8 @@ export class DialogController {
     sessionId: string,
     onManageMCP: () => void,
   ): Promise<void> {
+    let filterQuery = "";
+
     const load = async (flash = "", isErr = false): Promise<void> => {
       clearNode(container);
       const data = await rpc.toolsList(sessionId);
@@ -1470,71 +2075,147 @@ export class DialogController {
         ]),
       );
 
-      container.appendChild(el("h3", { className: "h6 text-info mb-2", text: "Built-in & Skill Tools (Read-Only)" }));
-      const builtList = el("div", { className: "list-group mb-3" });
-      for (const b of data.builtins) {
-        builtList.appendChild(
-          el("div", { className: "list-group-item bg-dark text-light border-secondary py-1" }, [
-            el("code", { className: "me-2 text-light", text: b.name }),
-            el("span", { className: "small text-secondary", text: b.description ?? "" }),
-          ]),
-        );
-      }
-      container.appendChild(builtList);
+      const filterId = "tools-inventory-filter";
+      const searchInput = el("input", {
+        id: filterId,
+        className: "form-control form-control-sm bg-dark text-light border-secondary mb-3",
+        attrs: {
+          type: "search",
+          placeholder: "Filter built-in and MCP tools...",
+          value: filterQuery,
+        },
+      });
+      searchInput.value = filterQuery;
+      const resultsBox = el("div");
 
-      container.appendChild(el("h3", { className: "h6 text-info mb-2", text: "MCP Tools" }));
-      if (data.servers.length === 0) {
-        container.appendChild(
-          el("p", { className: "text-secondary small", text: "No MCP servers configured." }),
-        );
-        return;
-      }
+      const renderFiltered = (): void => {
+        clearNode(resultsBox);
+        filterQuery = searchInput.value;
+        const q = filterQuery.trim().toLowerCase();
 
-      for (const g of data.servers) {
-        const sec = el("section", { className: "border border-secondary rounded p-2 mb-2 bg-dark" });
-        sec.appendChild(
-          el("div", { className: "fw-semibold small mb-2" }, [
-            el("span", { text: `${g.server} (${g.status || "idle"})` }),
-            ...(g.err ? [el("span", { className: "text-danger ms-2", text: g.err })] : []),
-          ]),
+        resultsBox.appendChild(
+          el("h3", { className: "h6 text-info mb-2", text: "Built-in & Skill Tools (Read-Only)" }),
         );
-        for (const t of g.tools) {
-          sec.appendChild(
-            el("div", { className: "d-flex justify-content-between align-items-center border-top border-secondary-subtle py-1 gap-2" }, [
-              el("div", { className: "min-w-0" }, [
-                el("code", { className: "small", text: t.name }),
-                ...(t.description
-                  ? [el("div", { className: "small text-secondary text-truncate", text: t.description })]
+        const filteredBuiltins = data.builtins.filter((b) => {
+          if (!q) return true;
+          return (
+            b.name.toLowerCase().includes(q) ||
+            (b.description ?? "").toLowerCase().includes(q) ||
+            (b.source ?? "").toLowerCase().includes(q)
+          );
+        });
+        const builtList = el("div", { className: "list-group mb-3" });
+        if (filteredBuiltins.length === 0) {
+          builtList.appendChild(
+            el("div", {
+              className: "list-group-item bg-dark text-secondary border-secondary small py-1",
+              text: q ? "No built-in tools match filter." : "No built-in tools.",
+            }),
+          );
+        } else {
+          for (const b of filteredBuiltins) {
+            builtList.appendChild(
+              el("div", { className: "list-group-item bg-dark text-light border-secondary py-1" }, [
+                el("code", { className: "me-2 text-light", text: b.name }),
+                ...(b.source
+                  ? [el("span", { className: "badge text-bg-secondary me-2", text: b.source })]
                   : []),
+                el("span", { className: "small text-secondary", text: b.description ?? "" }),
               ]),
-              el("div", { className: "d-flex gap-1" }, [
-                btn(
-                  t.enabled ? "Enabled" : "Disabled",
-                  t.enabled ? "btn btn-sm btn-success py-0" : "btn btn-sm btn-outline-secondary py-0",
-                  () => {
-                    void rpc
-                      .toolsToggle({ sessionId, server: g.server, tool: t.name, enabled: !t.enabled })
-                      .then(() => load())
-                      .catch((e) => load(formatError(e), true));
-                  },
-                ),
-                btn(
-                  t.readOnlyFromHint ? "RO (hint)" : t.readOnly ? "Read-Only" : "Read/Write",
-                  t.readOnly ? "btn btn-sm btn-outline-info py-0" : "btn btn-sm btn-outline-secondary py-0",
-                  () => {
-                    if (t.readOnlyFromHint) return;
-                    void rpc
-                      .toolsToggle({ sessionId, server: g.server, tool: t.name, readOnly: !t.readOnly })
-                      .then(() => load())
-                      .catch((e) => load(formatError(e), true));
-                  },
-                ),
-              ]),
+            );
+          }
+        }
+        resultsBox.appendChild(builtList);
+
+        resultsBox.appendChild(el("h3", { className: "h6 text-info mb-2", text: "MCP Tools" }));
+        if (data.servers.length === 0) {
+          resultsBox.appendChild(
+            el("p", { className: "text-secondary small", text: "No MCP servers configured." }),
+          );
+          return;
+        }
+
+        let visibleServerCount = 0;
+        for (const g of data.servers) {
+          const serverMatches =
+            !q ||
+            g.server.toLowerCase().includes(q) ||
+            (g.scope ?? "").toLowerCase().includes(q);
+          const matchingTools = serverMatches
+            ? g.tools
+            : g.tools.filter(
+                (t) =>
+                  t.name.toLowerCase().includes(q) ||
+                  t.wireName.toLowerCase().includes(q) ||
+                  (t.description ?? "").toLowerCase().includes(q),
+              );
+          if (q && !serverMatches && matchingTools.length === 0) {
+            continue;
+          }
+          visibleServerCount++;
+
+          const sec = el("section", { className: "border border-secondary rounded p-2 mb-2 bg-dark" });
+          sec.appendChild(
+            el("div", { className: "fw-semibold small mb-2 d-flex flex-wrap align-items-center" }, [
+              el("span", { text: `${g.server} (${g.status || "idle"})` }),
+              ...(g.scope === "project"
+                ? [el("span", { className: "badge text-bg-info ms-2", text: "[project]" })]
+                : []),
+              ...(g.err ? [el("span", { className: "text-danger ms-2", text: g.err })] : []),
             ]),
           );
+          for (const t of matchingTools) {
+            sec.appendChild(
+              el("div", { className: "d-flex justify-content-between align-items-center border-top border-secondary-subtle py-1 gap-2" }, [
+                el("div", { className: "min-w-0" }, [
+                  el("code", { className: "small", text: t.name }),
+                  ...(t.description
+                    ? [el("div", { className: "small text-secondary text-truncate", text: t.description })]
+                    : []),
+                ]),
+                el("div", { className: "d-flex gap-1" }, [
+                  btn(
+                    t.enabled ? "Enabled" : "Disabled",
+                    t.enabled ? "btn btn-sm btn-success py-0" : "btn btn-sm btn-outline-secondary py-0",
+                    () => {
+                      void rpc
+                        .toolsToggle({ sessionId, server: g.server, tool: t.name, enabled: !t.enabled })
+                        .then(() => load())
+                        .catch((e) => load(formatError(e), true));
+                    },
+                  ),
+                  btn(
+                    t.readOnlyFromHint ? "RO (hint)" : t.readOnly ? "Read-Only" : "Read/Write",
+                    t.readOnly ? "btn btn-sm btn-outline-info py-0" : "btn btn-sm btn-outline-secondary py-0",
+                    () => {
+                      if (t.readOnlyFromHint) return;
+                      void rpc
+                        .toolsToggle({ sessionId, server: g.server, tool: t.name, readOnly: !t.readOnly })
+                        .then(() => load())
+                        .catch((e) => load(formatError(e), true));
+                    },
+                  ),
+                ]),
+              ]),
+            );
+          }
+          resultsBox.appendChild(sec);
         }
-        container.appendChild(sec);
-      }
+
+        if (visibleServerCount === 0) {
+          resultsBox.appendChild(
+            el("p", { className: "text-secondary small", text: "No MCP tools match filter." }),
+          );
+        }
+      };
+
+      searchInput.addEventListener("input", renderFiltered);
+      container.append(
+        el("label", { className: "visually-hidden", text: "Filter tools", attrs: { for: filterId } }),
+        searchInput,
+        resultsBox,
+      );
+      renderFiltered();
     };
 
     await load();
@@ -1698,10 +2379,24 @@ export class DialogController {
         });
         const bodyArea = el("textarea", {
           id: "cp-body",
-          className: "form-control form-control-sm bg-black text-light border-secondary mb-2 font-monospace",
+          className: "form-control form-control-sm bg-black text-light border-secondary mb-1 font-monospace",
           attrs: { rows: "6", placeholder: "Custom system prompt instructions..." },
         });
         bodyArea.value = editingBody;
+
+        const byteCounterEl = el("div", { className: "small font-monospace text-secondary mb-2" });
+        const syncByteCounter = (): void => {
+          const byteLen = UTF8_ENCODER.encode(bodyArea.value).length;
+          const overLimit = byteLen > MAX_CUSTOM_PROMPT_BYTES;
+          byteCounterEl.className = overLimit
+            ? "small font-monospace text-warning fw-semibold mb-2"
+            : "small font-monospace text-secondary mb-2";
+          byteCounterEl.textContent = overLimit
+            ? `${byteLen.toLocaleString()} / ${MAX_CUSTOM_PROMPT_BYTES.toLocaleString()} bytes (exceeds limit)`
+            : `${byteLen.toLocaleString()} / ${MAX_CUSTOM_PROMPT_BYTES.toLocaleString()} bytes`;
+        };
+        bodyArea.addEventListener("input", syncByteCounter);
+        syncByteCounter();
 
         container.appendChild(
           el("section", { className: "border border-secondary rounded p-3 bg-dark" }, [
@@ -1709,6 +2404,7 @@ export class DialogController {
             nameInp,
             el("label", { className: "form-label small", text: "Prompt Body", attrs: { for: "cp-body" } }),
             bodyArea,
+            byteCounterEl,
             el("div", { className: "d-flex gap-2" }, [
               btn("Save Custom Prompt", "btn btn-sm btn-success", () => {
                 const newName = nameInp.value.trim();
@@ -1738,6 +2434,7 @@ export class DialogController {
                     if (!picked.body) return;
                     if (nameInp.value.trim() === "") nameInp.value = picked.name;
                     bodyArea.value = picked.body;
+                    syncByteCounter();
                     bodyArea.focus();
                   })
                   .catch((e) => load(formatError(e), true));
@@ -1759,70 +2456,144 @@ export class DialogController {
   }
 
   private async renderBgProc(sessionId: string): Promise<void> {
+    clearNode(this.bodyEl);
+    const container = el("div");
+    this.bodyEl.appendChild(container);
+
     let selectedPid = 0;
+    let latestProcs: BgProcItem[] = [];
+    let renderedOutputPid = 0;
+    let outputPreEl: HTMLPreElement | null = null;
+    let pollInFlight = false;
 
-    const load = async (flash = "", isErr = false): Promise<void> => {
-      clearNode(this.bodyEl);
-      const data = await rpc.bgProcList(sessionId);
-      this.workspace?.noteBgProcs(sessionId, data.processes);
+    const flashBox = el("div");
+    const filterId = "bgproc-filter";
+    const filterInput = el("input", {
+      id: filterId,
+      className: "form-control form-control-sm bg-dark text-light border-secondary",
+      attrs: { type: "search", placeholder: "Filter by command or PID..." },
+    });
+    const toolbar = el("div", { className: "d-flex align-items-center gap-2 mb-2" }, [
+      el("label", {
+        className: "visually-hidden",
+        text: "Filter background processes",
+        attrs: { for: filterId },
+      }),
+      filterInput,
+      btn("Refresh", "btn btn-sm btn-outline-info flex-shrink-0", () => {
+        void refresh();
+      }),
+    ]);
+    const listBox = el("div");
+    const outputBox = el("div");
+    container.append(flashBox, toolbar, listBox, outputBox);
 
-      if (flash) {
-        this.bodyEl.appendChild(
-          el("div", {
-            className: isErr ? "alert alert-danger py-2 small" : "alert alert-info py-2 small",
-            text: flash,
-          }),
-        );
-      }
-
-      this.bodyEl.appendChild(
-        el("div", { className: "d-flex justify-content-end mb-2" }, [
-          btn("Refresh", "btn btn-sm btn-outline-info", () => {
-            void load();
-          }),
-        ]),
+    const setFlash = (msg: string, isErr = false): void => {
+      clearNode(flashBox);
+      if (!msg) return;
+      flashBox.appendChild(
+        el("div", {
+          className: isErr ? "alert alert-danger py-2 small" : "alert alert-info py-2 small",
+          text: msg,
+        }),
       );
+    };
 
-      if (data.processes.length === 0) {
-        this.bodyEl.appendChild(
-          el("p", { className: "text-secondary small", text: "No background processes in this session." }),
+    const renderList = (): void => {
+      clearNode(listBox);
+      if (latestProcs.length === 0) {
+        listBox.appendChild(
+          el("p", {
+            className: "text-secondary small",
+            text: "No background processes in this session.",
+          }),
         );
         return;
       }
 
+      const q = filterInput.value.trim().toLowerCase();
+      const filtered = latestProcs.filter((p) => {
+        if (!q) return true;
+        return (
+          String(p.pid).includes(q) ||
+          p.command.toLowerCase().includes(q) ||
+          (p.logPath ?? "").toLowerCase().includes(q)
+        );
+      });
+
+      if (filtered.length === 0) {
+        listBox.appendChild(
+          el("p", {
+            className: "text-secondary small",
+            text: "No background processes match filter.",
+          }),
+        );
+        return;
+      }
+
+      const nowMs = Date.now();
       const list = el("div", { className: "list-group mb-3" });
-      for (const p of data.processes) {
+      for (const p of filtered) {
+        const isSelected = selectedPid === p.pid;
         list.appendChild(
           el(
             "div",
             {
               className:
-                "list-group-item bg-dark text-light border-secondary d-flex justify-content-between align-items-center gap-2",
+                "list-group-item bg-dark text-light border-secondary d-flex justify-content-between align-items-start gap-2",
             },
             [
               el("div", { className: "min-w-0" }, [
-                el("code", { className: "text-info me-2", text: `PID ${p.pid}` }),
-                el("span", {
-                  className:
-                    p.status === "running"
-                      ? "badge text-bg-success me-2"
-                      : "badge text-bg-secondary me-2",
-                  text: p.status === "running" ? "running" : `exited (${p.exitCode})`,
+                el("div", { className: "d-flex flex-wrap align-items-center gap-2" }, [
+                  el("code", { className: "text-info", text: `PID ${p.pid}` }),
+                  el("span", {
+                    className:
+                      p.status === "running"
+                        ? "badge text-bg-success"
+                        : "badge text-bg-secondary",
+                    text: p.status === "running" ? "running" : `exited (${p.exitCode})`,
+                  }),
+                  ...(p.startedAt
+                    ? [
+                        el("span", {
+                          className: "small text-secondary font-monospace",
+                          text: formatBgStartedAt(p.startedAt, p.status, nowMs),
+                          title: p.startedAt,
+                        }),
+                      ]
+                    : []),
+                ]),
+                el("div", {
+                  className: "small font-monospace text-truncate mt-1",
+                  text: p.command,
+                  title: p.command,
                 }),
-                el("span", { className: "small font-monospace text-truncate", text: p.command }),
+                ...(p.logPath
+                  ? [
+                      el("div", {
+                        className: "small text-secondary font-monospace text-truncate",
+                        text: p.logPath,
+                        title: p.logPath,
+                      }),
+                    ]
+                  : []),
               ]),
-              el("div", { className: "d-flex gap-1" }, [
-                btn("Logs", "btn btn-sm btn-outline-light", () => {
-                  selectedPid = p.pid;
-                  void load();
-                }),
+              el("div", { className: "d-flex gap-1 flex-shrink-0" }, [
+                btn(
+                  "Logs",
+                  isSelected ? "btn btn-sm btn-info" : "btn btn-sm btn-outline-light",
+                  () => {
+                    selectedPid = p.pid;
+                    void refresh();
+                  },
+                ),
                 ...(p.status === "running"
                   ? [
                       btn("Kill", "btn btn-sm btn-outline-danger", () => {
                         void rpc
                           .bgProcKill(sessionId, p.pid)
-                          .then(() => load(`Terminated PID ${p.pid}.`))
-                          .catch((e) => load(formatError(e), true));
+                          .then(() => refresh(`Terminated PID ${p.pid}.`))
+                          .catch((e) => setFlash(formatError(e), true));
                       }),
                     ]
                   : []),
@@ -1831,53 +2602,182 @@ export class DialogController {
           ),
         );
       }
-      this.bodyEl.appendChild(list);
+      listBox.appendChild(list);
+    };
 
-      if (selectedPid > 0) {
-        const out = await rpc.bgProcOutput(sessionId, selectedPid);
-        this.bodyEl.appendChild(
-          el("section", undefined, [
-            el("h3", { className: "h6 small text-secondary", text: `Tail Log — PID ${selectedPid}` }),
-            el("pre", {
-              className: "sag-pty-screen font-monospace",
-              text: out.output || "(empty output)",
-            }),
-          ]),
-        );
+    const renderOutput = (pid: number, text: string): void => {
+      if (pid <= 0) {
+        clearNode(outputBox);
+        renderedOutputPid = 0;
+        outputPreEl = null;
+        return;
+      }
+      const display = text || "(empty output)";
+      if (renderedOutputPid === pid && outputPreEl && outputPreEl.isConnected) {
+        if (outputPreEl.textContent !== display) {
+          outputPreEl.textContent = display;
+        }
+        return;
+      }
+      clearNode(outputBox);
+      outputPreEl = el("pre", {
+        className: "sag-pty-screen font-monospace",
+        text: display,
+      });
+      renderedOutputPid = pid;
+      outputBox.appendChild(
+        el("section", undefined, [
+          el("h3", { className: "h6 small text-secondary", text: `Tail Log: PID ${pid}` }),
+          outputPreEl,
+        ]),
+      );
+    };
+
+    const refresh = async (flash?: string, isErr = false): Promise<void> => {
+      if (flash !== undefined) {
+        setFlash(flash, isErr);
+      }
+      if (pollInFlight) return;
+      pollInFlight = true;
+      try {
+        const data = await rpc.bgProcList(sessionId);
+        if (!container.isConnected) return;
+        latestProcs = data.processes;
+        this.workspace?.noteBgProcs(sessionId, data.processes);
+        renderList();
+        if (selectedPid > 0) {
+          const out = await rpc.bgProcOutput(sessionId, selectedPid);
+          if (!container.isConnected) return;
+          renderOutput(selectedPid, out.output);
+        } else {
+          renderOutput(0, "");
+        }
+      } catch (e) {
+        if (container.isConnected) {
+          setFlash(formatError(e), true);
+        }
+      } finally {
+        pollInFlight = false;
       }
     };
 
-    await load();
+    filterInput.addEventListener("input", renderList);
+
+    let pollTimer = 0;
+    const stopPolling = (): void => {
+      if (pollTimer !== 0) {
+        window.clearInterval(pollTimer);
+        pollTimer = 0;
+      }
+    };
+    pollTimer = window.setInterval(() => {
+      if (!container.isConnected) {
+        stopPolling();
+        return;
+      }
+      if (!this.dialogEl.open) {
+        clearNode(this.bodyEl);
+        stopPolling();
+        return;
+      }
+      void refresh();
+    }, BG_PROC_POLL_INTERVAL_MS);
+    this.dialogEl.addEventListener(
+      "close",
+      () => {
+        if (container.isConnected) {
+          container.remove();
+        }
+        stopPolling();
+      },
+      { once: true },
+    );
+
+    await refresh();
   }
 
   private async renderSessions(ws: WorkspaceController): Promise<void> {
     clearNode(this.bodyEl);
-    await ws.refreshLists();
-    const sessions = ws.getSessionSummaries();
 
+    const flashBox = el("div");
     const filterId = "sess-pick-filter";
     const filter = el("input", {
       id: filterId,
       className: "form-control form-control-sm bg-dark text-light border-secondary mb-2",
-      attrs: { type: "search", placeholder: "Filter sessions by title, branch, or project..." },
+      attrs: {
+        type: "search",
+        placeholder: "Filter sessions by title, branch, project, or checkpoint...",
+      },
     });
-    const archivedCount = sessions.filter((s) => s.archived).length;
     const showArchivedCb = el("input", {
       id: "sess-pick-archived",
       className: "form-check-input",
       attrs: { type: "checkbox" },
     });
+    const archivedWrap = el("div", { className: "form-check mb-2" });
     const list = el("div", { className: "list-group" });
+    const checkpointsSection = el("section", {
+      className: "mt-3 pt-3 border-top border-secondary",
+    });
 
-    const render = (): void => {
+    this.bodyEl.append(
+      flashBox,
+      el("label", { className: "visually-hidden", text: "Filter sessions", attrs: { for: filterId } }),
+      filter,
+      archivedWrap,
+      list,
+      checkpointsSection,
+    );
+
+    let sessions: SessionSummary[] = [];
+    let checkpoints: CheckpointSummary[] = [];
+    let activeIndex = 0;
+    let visibleItems: Array<{ el: HTMLButtonElement; activate: () => void }> = [];
+
+    const showFlash = (msg: string, isErr = false): void => {
+      clearNode(flashBox);
+      if (!msg) return;
+      flashBox.appendChild(
+        el("div", {
+          className: isErr ? "alert alert-danger py-2 small" : "alert alert-info py-2 small",
+          text: msg,
+        }),
+      );
+    };
+
+    const render = (scrollActive = false): void => {
+      const currentSessionId = ws.getActiveSession()?.handle.sessionId ?? "";
+      const archivedCount = sessions.filter((s) => s.archived).length;
+      clearNode(archivedWrap);
+      if (archivedCount > 0) {
+        archivedWrap.hidden = false;
+        archivedWrap.append(
+          showArchivedCb,
+          el("label", {
+            className: "form-check-label small text-secondary",
+            text: `Show archived (${archivedCount})`,
+            attrs: { for: "sess-pick-archived" },
+          }),
+        );
+      } else {
+        archivedWrap.hidden = true;
+      }
+
       clearNode(list);
+      visibleItems = [];
       const q = filter.value.trim().toLowerCase();
       const includeArchived = showArchivedCb.checked;
+
       for (const s of sessions) {
         if (s.archived && !s.live && !includeArchived) continue;
-        const hay = `${s.title ?? ""} ${s.root ?? ""} ${s.branch ?? ""} ${s.sessionId}`.toLowerCase();
+        const hay = `${s.title ?? ""} ${s.root ?? ""} ${s.branch ?? ""} ${s.model ?? ""} ${s.sessionId}`.toLowerCase();
         if (q && !hay.includes(q)) continue;
+
+        const isCurrent = currentSessionId !== "" && s.sessionId === currentSessionId;
         const badges: HTMLElement[] = [];
+        if (isCurrent) {
+          badges.push(el("span", { className: "badge text-bg-info", text: "Current" }));
+        }
         if (s.temporary) {
           badges.push(el("span", { className: "badge text-bg-warning", text: "Temp" }));
         }
@@ -1887,6 +2787,13 @@ export class DialogController {
         if (s.live) {
           badges.push(el("span", { className: "badge text-bg-success", text: "Live" }));
         }
+
+        const msgCount = s.messageCount ?? 0;
+        const activate = (): void => {
+          if (!s.root) return;
+          this.close();
+          void ws.resumeAndActivate(s.root, s.sessionId, s.hostId ?? "");
+        };
         const item = el(
           "button",
           {
@@ -1908,6 +2815,8 @@ export class DialogController {
                   s.hostId ? `ssh:${s.hostId}` : "",
                   s.root ? shortPath(s.root) : "",
                   s.branch,
+                  s.model,
+                  msgCount > 0 ? `${msgCount} msgs` : "",
                   s.updated,
                 ]
                   .filter(Boolean)
@@ -1919,35 +2828,222 @@ export class DialogController {
               : []),
           ],
         );
-        item.addEventListener("click", () => {
-          if (!s.root) return;
-          this.close();
-          void ws.resumeAndActivate(s.root, s.sessionId, s.hostId ?? "");
-        });
+        item.addEventListener("click", activate);
         list.appendChild(item);
+        visibleItems.push({ el: item, activate });
       }
-    };
 
-    filter.addEventListener("input", render);
-    showArchivedCb.addEventListener("change", render);
-    this.bodyEl.append(
-      el("label", { className: "visually-hidden", text: "Filter sessions", attrs: { for: filterId } }),
-      filter,
-    );
-    if (archivedCount > 0) {
-      this.bodyEl.append(
-        el("div", { className: "form-check mb-2" }, [
-          showArchivedCb,
-          el("label", {
-            className: "form-check-label small text-secondary",
-            text: `Show archived (${archivedCount})`,
-            attrs: { for: "sess-pick-archived" },
+      if (visibleItems.length === 0) {
+        activeIndex = 0;
+        list.appendChild(
+          el("div", {
+            className: "list-group-item bg-dark text-secondary border-secondary small",
+            text: q ? "No matching sessions." : "No saved sessions yet.",
           }),
+        );
+      } else {
+        if (activeIndex >= visibleItems.length) {
+          activeIndex = 0;
+        }
+        syncActiveListItem(visibleItems, activeIndex, scrollActive);
+      }
+
+      // Saved Checkpoints section.
+      clearNode(checkpointsSection);
+      const saveCpBtn = btn("+ Save Checkpoint", "btn btn-sm btn-outline-primary", () => {
+        if (!currentSessionId) return;
+        void promptInput({
+          title: "Save Checkpoint",
+          label: "Checkpoint tag",
+          initial: "",
+          confirmLabel: "Save",
+          maxLength: CHECKPOINT_TAG_MAX_CHARS,
+        }).then((tag) => {
+          if (!tag) return;
+          return rpc
+            .opsInvoke({
+              sessionId: currentSessionId,
+              path: ["chat", "save"],
+              args: tag,
+            })
+            .then((r) => reloadData(r.messages || `Saved checkpoint "${tag}".`))
+            .catch((e) => showFlash(formatError(e), true));
+        });
+      });
+      saveCpBtn.disabled = !currentSessionId;
+      if (!currentSessionId) {
+        saveCpBtn.title = "Open a project session first";
+      }
+
+      checkpointsSection.appendChild(
+        el("div", { className: "d-flex justify-content-between align-items-center mb-2" }, [
+          el("h3", { className: "h6 text-info mb-0", text: "Saved Checkpoints" }),
+          saveCpBtn,
         ]),
       );
-    }
-    this.bodyEl.append(list);
-    render();
+
+      if (!currentSessionId && !ws.getActiveRoot()) {
+        checkpointsSection.appendChild(
+          el("div", {
+            className: "small text-secondary",
+            text: "Open a project session to view or save checkpoints.",
+          }),
+        );
+        return;
+      }
+
+      const filteredCheckpoints = q
+        ? checkpoints.filter((cp) =>
+            `${cp.tag} ${cp.model ?? ""} ${cp.updatedAt ?? ""}`.toLowerCase().includes(q),
+          )
+        : checkpoints;
+
+      const cpList = el("div", { className: "list-group" });
+      if (filteredCheckpoints.length === 0) {
+        cpList.appendChild(
+          el("div", {
+            className: "list-group-item bg-dark text-secondary border-secondary small",
+            text: q ? "No matching checkpoints." : "No saved checkpoints in this workspace.",
+          }),
+        );
+      } else {
+        for (const cp of filteredCheckpoints) {
+          const cpMsgs = cp.messageCount ?? 0;
+          const cpMeta = [
+            cp.model,
+            cpMsgs > 0 ? `${cpMsgs} msgs` : "",
+            cp.updatedAt,
+          ]
+            .filter(Boolean)
+            .join(" · ");
+
+          const resumeBtn = btn("Resume", "btn btn-sm btn-outline-success py-0", () => {
+            if (!currentSessionId) return;
+            resumeBtn.disabled = true;
+            void ws
+              .invokeSlashOp("chat resume", cp.tag, {
+                onError: (msg) => showFlash(msg, true),
+              })
+              .then((ok) => {
+                if (ok) {
+                  this.close();
+                } else {
+                  resumeBtn.disabled = false;
+                }
+              });
+          });
+          resumeBtn.disabled = !currentSessionId;
+
+          const deleteBtn = btn("Delete", "btn btn-sm btn-outline-danger py-0", () => {
+            if (!currentSessionId) return;
+            void confirmAction({
+              title: "Delete Checkpoint",
+              body: `Delete saved checkpoint "${cp.tag}"?`,
+              confirmLabel: "Delete",
+              danger: true,
+            }).then((ok) => {
+              if (!ok) return;
+              return rpc
+                .opsInvoke({
+                  sessionId: currentSessionId,
+                  path: ["chat", "delete"],
+                  args: cp.tag,
+                })
+                .then((r) => reloadData(r.messages || `Deleted checkpoint "${cp.tag}".`))
+                .catch((e) => showFlash(formatError(e), true));
+            });
+          });
+          deleteBtn.disabled = !currentSessionId;
+
+          cpList.appendChild(
+            el(
+              "div",
+              {
+                className:
+                  "list-group-item bg-dark text-light border-secondary d-flex justify-content-between align-items-center gap-2 py-2",
+              },
+              [
+                el("div", { className: "min-w-0" }, [
+                  el("code", { className: "text-info fw-semibold", text: cp.tag }),
+                  ...(cpMeta
+                    ? [
+                        el("div", {
+                          className: "small text-secondary font-monospace text-truncate",
+                          text: cpMeta,
+                        }),
+                      ]
+                    : []),
+                ]),
+                el("div", { className: "d-flex gap-1 flex-shrink-0" }, [resumeBtn, deleteBtn]),
+              ],
+            ),
+          );
+        }
+      }
+      checkpointsSection.appendChild(cpList);
+    };
+
+    const reloadData = async (flash = "", isErr = false, isInitial = false): Promise<void> => {
+      showFlash(flash, isErr);
+      await ws.refreshLists();
+      sessions = ws.getSessionSummaries();
+      const activeRoot = ws.getActiveRoot();
+      const activeHostId = ws.getActiveHostId();
+      if (activeRoot) {
+        try {
+          const res = await rpc.sessionList(projectWorkspaceKey(activeHostId, activeRoot), "");
+          checkpoints = res.checkpoints ?? [];
+        } catch {
+          checkpoints = [];
+        }
+      } else {
+        checkpoints = [];
+      }
+      if (isInitial) {
+        const curSid = ws.getActiveSession()?.handle.sessionId ?? "";
+        const visibleForInit = sessions.filter(
+          (s) => !(s.archived && !s.live && !showArchivedCb.checked),
+        );
+        const curIdx = curSid
+          ? visibleForInit.findIndex((s) => s.sessionId === curSid)
+          : -1;
+        activeIndex = curIdx >= 0 ? curIdx : 0;
+      }
+      render(isInitial);
+    };
+
+    filter.addEventListener("input", () => {
+      activeIndex = 0;
+      render(false);
+    });
+    filter.addEventListener("keydown", (ev) => {
+      if (ev.key === "ArrowDown") {
+        if (visibleItems.length === 0) return;
+        ev.preventDefault();
+        activeIndex = (activeIndex + 1) % visibleItems.length;
+        syncActiveListItem(visibleItems, activeIndex, true);
+        return;
+      }
+      if (ev.key === "ArrowUp") {
+        if (visibleItems.length === 0) return;
+        ev.preventDefault();
+        activeIndex = (activeIndex - 1 + visibleItems.length) % visibleItems.length;
+        syncActiveListItem(visibleItems, activeIndex, true);
+        return;
+      }
+      if (ev.key === "Enter") {
+        const chosen = visibleItems[activeIndex];
+        if (!chosen) return;
+        ev.preventDefault();
+        chosen.activate();
+      }
+    });
+    showArchivedCb.addEventListener("change", () => {
+      activeIndex = 0;
+      render(false);
+    });
+
+    await reloadData("", false, true);
     filter.focus();
   }
 

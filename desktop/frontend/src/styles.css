@@ -419,7 +419,7 @@ body {
   position: absolute;
   bottom: calc(100% + 0.45rem);
   left: 0;
-  min-width: 17.5rem;
+  min-width: 18.5rem;
   max-width: min(30rem, 80vw);
   background-color: #16191f;
   border: 1px solid #2f3644;
@@ -431,6 +431,82 @@ body {
 
 .sag-popover-menu[hidden] {
   display: none;
+}
+
+.sag-popover-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.4rem;
+  padding: 0.2rem 0.25rem 0.35rem;
+}
+
+.sag-popover-header-end {
+  justify-content: flex-end;
+}
+
+.sag-popover-search {
+  flex: 1 1 auto;
+  min-width: 7.5rem;
+  background-color: var(--sag-bg-main);
+  color: var(--bs-body-color);
+  border: 1px solid var(--sag-border);
+  border-radius: 0.4rem;
+  padding: 0.22rem 0.5rem;
+  font-size: 0.78rem;
+  line-height: 1.3;
+}
+
+.sag-popover-search::placeholder {
+  color: var(--bs-secondary-color);
+}
+
+.sag-popover-search:focus {
+  outline: none;
+  border-color: var(--sag-accent);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--sag-accent) 25%, transparent);
+}
+
+.sag-popover-scope-pills {
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+  background-color: var(--sag-bg-main);
+  border: 1px solid var(--sag-border);
+  border-radius: 0.4rem;
+  padding: 0.1rem;
+  gap: 0.08rem;
+}
+
+.sag-popover-scope-pill {
+  background: transparent;
+  border: 0;
+  border-radius: 0.3rem;
+  padding: 0.14rem 0.42rem;
+  font-size: 0.72rem;
+  line-height: 1.25;
+  color: var(--bs-secondary-color);
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color 120ms ease, color 120ms ease;
+}
+
+.sag-popover-scope-pill:hover {
+  color: var(--bs-body-color);
+  background-color: rgba(255, 255, 255, 0.06);
+}
+
+.sag-popover-scope-pill[aria-pressed="true"] {
+  background-color: var(--sag-bg-elevated);
+  color: var(--sag-purple-light);
+  font-weight: 600;
+}
+
+.sag-popover-scroll {
+  max-height: min(24rem, 60vh);
+  overflow-y: auto;
+  overflow-x: hidden;
+  overscroll-behavior: contain;
 }
 
 .sag-popover-row {

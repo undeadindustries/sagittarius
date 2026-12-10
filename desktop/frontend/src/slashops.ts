@@ -154,3 +154,28 @@ export function opReplacesTranscript(op: string): boolean {
   const path = normalizeOpPath(op);
   return TRANSCRIPT_REPLACING_OPS.some((root) => opIsOrUnder(path, root));
 }
+
+/**
+ * Decides whether pressing `Enter` in the Command Palette on a `/` query should
+ * invoke the raw slash input directly rather than executing `visibleItems[activeIndex]`.
+ *
+ * Bypasses the highlighted row ONLY when the user has not navigated with
+ * `ArrowUp`/`ArrowDown` AND either nothing matched the filter OR the query
+ * supplies custom arguments not matching any visible slash op prefix (so
+ * typing `/chat r` still runs the highlighted `/chat rename` row).
+ */
+export function shouldBypassPaletteSelection(
+  raw: string,
+  userNavigated: boolean,
+  visibleItems: readonly { slashOp?: string }[],
+  hasCustomArgs: boolean,
+): boolean {
+  if (!raw.startsWith("/") || userNavigated) return false;
+  if (visibleItems.length === 0) return true;
+  return (
+    hasCustomArgs &&
+    !visibleItems.some(
+      (it) => Boolean(it.slashOp) && `/${it.slashOp}`.toLowerCase().startsWith(raw.toLowerCase()),
+    )
+  );
+}

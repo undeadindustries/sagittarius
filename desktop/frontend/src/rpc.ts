@@ -1,6 +1,7 @@
 import { Application, Call, Events } from "@wailsio/runtime";
 import type {
   ActiveModelItem,
+  AppCheckUpdateResult,
   BgProcListResult,
   BgProcOutputResult,
   BootstrapResult,
@@ -18,6 +19,7 @@ import type {
   ChangesUndoParams,
   ChangesUndoResult,
   CompleteResult,
+  ComposerDraftRecord,
   ContentBlock,
   DaemonDescriptor,
   DaemonEvent,
@@ -86,6 +88,8 @@ import type {
   PlanGetResult,
   PlanRespondParams,
   PlanRespondResult,
+  ProvidersCurateResult,
+  ProvidersSaveCustomResult,
   TerminalAckParams,
   TerminalAttachParams,
   TerminalAttachResult,
@@ -370,8 +374,10 @@ export const rpc = {
     workspaceId?: string;
     apiKey?: string;
     isNew?: boolean;
-  }): Promise<{ providerId: string }> {
-    return invoke<{ providerId: string }>("ProvidersSaveCustom", params);
+    scope?: string;
+    activate?: boolean;
+  }): Promise<ProvidersSaveCustomResult> {
+    return invoke<ProvidersSaveCustomResult>("ProvidersSaveCustom", params);
   },
   providersRemoveCustom(sessionId: string, providerId: string): Promise<void> {
     return invoke<void>("ProvidersRemoveCustom", sessionId, providerId);
@@ -408,8 +414,8 @@ export const rpc = {
     providerId: string;
     scope?: string;
     models: string[];
-  }): Promise<void> {
-    return invoke<void>("ProvidersCurate", params);
+  }): Promise<ProvidersCurateResult> {
+    return invoke<ProvidersCurateResult>("ProvidersCurate", params);
   },
   providersTest(sessionId: string, providerId: string): Promise<ProvidersTestResult> {
     return invoke<ProvidersTestResult>("ProvidersTest", sessionId, providerId);
@@ -490,6 +496,7 @@ export const rpc = {
     sessionId: string;
     originalName?: string;
     scope?: string;
+    clearBearerToken?: boolean;
     form: MCPServerForm;
   }): Promise<void> {
     return invoke<void>("MCPSave", params);
@@ -757,6 +764,19 @@ export const rpc = {
   },
   lspStop(params: LSPStopParams): Promise<OKResult> {
     return invoke<OKResult>("LSPStop", params);
+  },
+
+  appCheckUpdate(): Promise<AppCheckUpdateResult> {
+    return invoke<AppCheckUpdateResult>("AppCheckUpdate");
+  },
+  composerDraftSave(rec: ComposerDraftRecord): Promise<void> {
+    return invoke<void>("ComposerDraftSave", rec);
+  },
+  composerDraftLoad(key: string): Promise<ComposerDraftRecord | null> {
+    return invoke<ComposerDraftRecord | null>("ComposerDraftLoad", key);
+  },
+  composerDraftDelete(key: string): Promise<void> {
+    return invoke<void>("ComposerDraftDelete", key);
   },
 
   onDaemonEvent(cb: (ev: DaemonEvent) => void): () => void {

@@ -22,6 +22,7 @@ export interface Capabilities {
   toolHost?: boolean;
   overlays?: boolean;
   fs?: boolean;
+  fsCopyAcross?: boolean;
   fsWatch?: boolean;
   changes?: boolean;
   terminal?: boolean;
@@ -62,10 +63,19 @@ export interface SessionSummary {
   recordId?: string;
   archived?: boolean;
   temporary?: boolean;
+  messageCount?: number;
+}
+
+export interface CheckpointSummary {
+  tag: string;
+  updatedAt?: string;
+  messageCount?: number;
+  model?: string;
 }
 
 export interface SessionListResult {
   sessions: SessionSummary[];
+  checkpoints?: CheckpointSummary[];
 }
 
 export interface SessionMetricsSnapshot {
@@ -355,8 +365,21 @@ export interface ProviderItem {
   globalSettings?: Record<string, string>;
   projectSettings?: Record<string, string>;
   activeModels?: string[];
+  globalActiveModels?: string[];
+  projectActiveModels?: string[];
   systemPromptPresetId?: string;
   customDef?: CustomProviderFields;
+}
+
+export interface ProvidersCurateResult {
+  ok: boolean;
+  coercedModel?: string;
+  status?: StatusSnapshot;
+}
+
+export interface ProvidersSaveCustomResult {
+  providerId: string;
+  status?: StatusSnapshot;
 }
 
 export interface ProvidersListResult {
@@ -442,6 +465,7 @@ export interface MCPServerForm {
   env?: string;
   headers?: string;
   bearer?: string;
+  clearBearerToken?: boolean;
   timeout?: string;
   description?: string;
   runsOn?: string;
@@ -457,6 +481,7 @@ export interface MCPServerItem {
   toolCount: number;
   disabled: boolean;
   editable: boolean;
+  hasBearerToken?: boolean;
   source?: string;
   scope?: string;
   form?: MCPServerForm;
@@ -602,6 +627,21 @@ export interface BgProcListResult {
 export interface BgProcOutputResult {
   pid: number;
   output: string;
+}
+
+export interface AppCheckUpdateResult {
+  currentVersion: string;
+  latestVersion: string;
+  updateAvailable: boolean;
+  releaseUrl: string;
+}
+
+export interface ComposerDraftRecord {
+  v: number;
+  key: string;
+  text: string;
+  queue?: string[] | undefined;
+  savedAt: string;
 }
 
 export interface DaemonEvent {

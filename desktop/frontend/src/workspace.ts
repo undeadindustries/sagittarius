@@ -15,6 +15,7 @@ import { AutoSaveController, clampAutoSaveDelay, parseAutoSaveMode } from "./aut
 import {
   HotExitScheduler,
   parseHotExitMode,
+  utf8ByteLength,
   type HotExitBufferSnapshot,
 } from "./hot_exit_model.ts";
 import { TerminalTab } from "./terminal_tab.ts";
@@ -125,6 +126,7 @@ import type {
   BgProcItem,
   BootstrapResult,
   CompleteItem,
+  ComposerDraftRecord,
   ContentBlock,
   DaemonEvent,
   InitializeResult,
@@ -193,6 +195,144 @@ const CANCEL_LABEL_FORCE = "Force Stop";
 const SESSION_TITLE_MAX_CHARS = 80;
 /** How often the BG pill re-checks running background processes. */
 const BG_POLL_INTERVAL_MS = 5000;
+/** Debounce delay before persisting unsent chat composer drafts. */
+const COMPOSER_DRAFT_DEBOUNCE_MS = 1000;
+/** Mirrors maxComposerDraftBytes (4 MiB) and maxComposerDraftQueueItems in desktop/internal/bridge/composer_draft.go. */
+const MAX_COMPOSER_DRAFT_BYTES = 4 * 1024 * 1024;
+const MAX_COMPOSER_DRAFT_QUEUE_ITEMS = 128;
+
+export function composerDraftKey(sessionId: string): string {
+  return `session:${sessionId}`;
+}
+
+/**
+ * Returns whether unsent composer drafts may be persisted to disk for a session.
+ * Temporary chats must never write plaintext drafts to `~/.sagittarius/composer-drafts/`.
+ */
+export function canPersistSessionComposerDraft(
+  hotExitMode: "off" | "onExit",
+  isTemporary: boolean,
+): boolean {
+  return hotExitMode === "onExit" && !isTemporary;
+}
+
+/**
+ * Classifies `/run` input to mirror Go's slash.IsBangInput:
+ * - "usage": bare `/run` (missing command)
+ * - "bang": `/run <command>` (routes through sendPrompt / HandleBang, not ops/invoke)
+ * - "none": any other input (such as `/runner` or `/help`)
+ */
+export function classifyRunSlashInput(trimmed: string): "usage" | "bang" | "none" {
+  const lower = trimmed.toLowerCase();
+  if (lower === "/run") return "usage";
+  if (
+    lower.startsWith("/run ") ||
+    lower.startsWith("/run\t") ||
+    lower.startsWith("/run\n")
+  ) {
+    return "bang";
+  }
+  return "none";
+}
+
+/** Filters sorted active models by case-insensitive substring across provider and model labels. */
+export function filterActiveModels(
+  models: readonly ActiveModelItem[],
+  query: string,
+): ActiveModelItem[] {
+  const needle = query.trim().toLowerCase();
+  if (!needle) return [...models];
+  return models.filter((item) => {
+    const label = formatProviderModelLabel(
+      item.displayId || item.providerId,
+      item.model,
+    ).toLowerCase();
+    const dispName = (item.displayName ?? "").toLowerCase();
+    return (
+      label.includes(needle) ||
+      dispName.includes(needle) ||
+      item.providerId.toLowerCase().includes(needle)
+    );
+  });
+}
+
+/**
+ * Computes the vertical `top` offset (px, relative to `menu`) for a cascading
+ * popover submenu so it aligns with `row` while never extending below `menu`'s
+ * bottom edge or above the viewport's 8px top margin.
+ */
+export function clampPopoverSubmenuTop(
+  menuTop: number,
+  menuHeight: number,
+  rowTop: number,
+  submenuHeight: number,
+): number {
+  const desiredTop = rowTop - menuTop;
+  const maxTop = menuHeight - submenuHeight;
+  const minTop = 8 - menuTop;
+  return Math.round(Math.max(minTop, Math.min(desiredTop, maxTop)));
+}
+
+/** Builds action choices for an active `/goal` posture strip badge. */
+export function goalBadgeChoices(goalText: string): ChoiceButton[] {
+  const lower = goalText.toLowerCase();
+  const isPausedOrBlocked = lower.includes("paused") || lower.includes("blocked");
+  return [
+    isPausedOrBlocked
+      ? { id: "resume", label: "Resume", className: "btn btn-sm btn-primary" }
+      : { id: "pause", label: "Pause", className: "btn btn-sm btn-outline-light" },
+    { id: "done", label: "Mark Done", className: "btn btn-sm btn-outline-success" },
+    { id: "clear", label: "Clear Goal", className: "btn btn-sm btn-outline-danger" },
+  ];
+}
+
+/** Builds action choices for an active `/grill` posture strip badge. */
+export function grillBadgeChoices(grillText: string): ChoiceButton[] {
+  const isPaused = grillText.toLowerCase().includes("paused");
+  return [
+    isPaused
+      ? { id: "resume", label: "Resume", className: "btn btn-sm btn-primary" }
+      : { id: "pause", label: "Pause", className: "btn btn-sm btn-outline-light" },
+    { id: "done", label: "Finish & Write Spec", className: "btn btn-sm btn-outline-success" },
+    { id: "clear", label: "Clear Grill", className: "btn btn-sm btn-outline-danger" },
+  ];
+}
+
+/**
+ * Builds a validated ComposerDraftRecord, returning `"empty"` when both text
+ * and queue are empty (caller deletes any saved draft) or `"oversize"` when
+ * the payload exceeds the 4 MiB cap.
+ */
+export function buildComposerDraftRecord(
+  sessionId: string,
+  text: string,
+  rawQueue: readonly string[],
+  savedAt: string,
+): { kind: "empty" } | { kind: "oversize" } | { kind: "record"; record: ComposerDraftRecord } {
+  const queue = rawQueue
+    .filter((t) => t.length > 0)
+    .slice(0, MAX_COMPOSER_DRAFT_QUEUE_ITEMS);
+  if (text === "" && queue.length === 0) {
+    return { kind: "empty" };
+  }
+  let totalBytes = utf8ByteLength(text);
+  for (const q of queue) {
+    totalBytes += utf8ByteLength(q);
+  }
+  if (totalBytes > MAX_COMPOSER_DRAFT_BYTES) {
+    return { kind: "oversize" };
+  }
+  return {
+    kind: "record",
+    record: {
+      v: 1,
+      key: composerDraftKey(sessionId),
+      text,
+      ...(queue.length > 0 ? { queue } : {}),
+      savedAt,
+    },
+  };
+}
 
 /** A shell tool still running owns a live PTY screen patched in place. */
 function isLiveShell(t: { isShell: boolean; state: string }): boolean {
@@ -248,6 +388,10 @@ export class WorkspaceController {
   private operations: OperationDescriptor[] = [];
 
   private openPopover: "model" | "prompt" | null = null;
+  private popoverScope: "global" | "project" = "global";
+  private popoverScopePinnedForWs = "";
+  private modelPopoverFilter = "";
+  private focusModelSearchOnOpen = false;
   private popoverModelsData: ModelsListResult | null = null;
   private popoverPromptsData: PromptsListResult | null = null;
 
@@ -344,6 +488,16 @@ export class WorkspaceController {
   private planDrafts = new Map<string, DraftComment[]>();
   /** Sessions with an in-flight plan/respond RPC, blocking double-submit before turnId arrives. */
   private planRespondInFlight = new Set<string>();
+  /** Per-session unsent composer text kept across session switches in this window. */
+  private readonly sessionComposerText = new Map<string, string>();
+  /** Sessions whose persisted composer draft has already been checked in this window. */
+  private readonly composerDraftRestoredSessions = new Set<string>();
+  /** Sessions with a known persisted composer draft on disk (or save in flight). */
+  private readonly composerDraftOnDisk = new Set<string>();
+  /** Active 1s debounce timers for composer draft persistence, keyed by sessionId. */
+  private readonly composerDraftTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  /** In-flight composerDraftSave promises keyed by sessionId so quit flush can await them. */
+  private readonly composerDraftInFlight = new Map<string, Promise<void>>();
 
   constructor(rootEl: HTMLElement, callbacks: WorkspaceCallbacks) {
     this.rootEl = rootEl;
@@ -395,6 +549,9 @@ export class WorkspaceController {
     });
     window.addEventListener("beforeunload", () => {
       this.flushUIStateNow();
+      if (this.hotExitMode === "onExit") {
+        void this.flushAllComposerDrafts();
+      }
     });
   }
 
@@ -629,7 +786,9 @@ export class WorkspaceController {
       const snap = await rpc.sessionSnapshotOpts(sid, 0, true);
       const cur = this.sessions.get(sid);
       if (!cur) return;
+      const wasTemp = this.isTemporarySession(sid);
       applyStatusSnapshot(cur, snap);
+      this.reconcileTemporaryComposerDraft(sid, wasTemp);
       this.scheduleRender();
     } catch (err) {
       this.showToast(`Session refresh failed: ${formatError(err)}`, true);
@@ -858,22 +1017,48 @@ export class WorkspaceController {
     }
   }
 
-  public async invokeSlashOp(op: string, args = ""): Promise<void> {
+  public async invokeSlashOp(
+    op: string,
+    args = "",
+    opts?: { onError?: (msg: string) => void },
+  ): Promise<boolean> {
     const cur = this.getActiveSession();
-    if (!cur) return;
+    if (!cur) return false;
+
+    const rawOp = op.trim().replace(/^\//, "").trim();
+    const trimmedArgs = args.trim();
+    const rawSlashLine = trimmedArgs ? `/${rawOp} ${trimmedArgs}` : `/${rawOp}`;
+    const runKind = classifyRunSlashInput(rawSlashLine);
+    if (runKind === "usage") {
+      const usageMsg = "Usage: /run <command>";
+      opts?.onError?.(usageMsg);
+      this.showToast(usageMsg);
+      return false;
+    }
+    if (runKind === "bang") {
+      if (cur.activeTurnId || cur.pendingOpLabel) {
+        cur.queued.push({ text: rawSlashLine, images: [] });
+        this.scheduleComposerDraftSync(cur.handle.sessionId);
+        this.renderComposerControls();
+        return true;
+      }
+      await this.sendPrompt(cur, { text: rawSlashLine, images: [] }, rawSlashLine);
+      return true;
+    }
 
     const cleanOp = normalizeOpPath(op);
     const tuiNotice = tuiOnlyOpNotice(cleanOp);
     if (tuiNotice) {
+      opts?.onError?.(tuiNotice);
       this.showToast(tuiNotice);
-      return;
+      return false;
     }
     const sessionId = cur.handle.sessionId;
     if (cleanOp === "chat rename" && !args.trim()) {
       // Bare /chat rename opens the same modal as the sidebar instead of
       // failing on a missing title.
       const next = await this.promptSessionTitle(this.sessionTitle(sessionId));
-      if (next === null) return;
+      if (next === null) return false;
       args = next;
     }
 
@@ -902,9 +1087,10 @@ export class WorkspaceController {
         // /quit and /exit end the TUI process; the desktop equivalent is
         // quitting the app (the daemon and its sessions keep running).
         await rpc.quitApp();
-        return;
+        return true;
       }
       await this.afterSlashOp(sessionId, cleanOp, args);
+      return true;
     } catch (err) {
       const msg = formatError(err);
       if (
@@ -924,11 +1110,13 @@ export class WorkspaceController {
           danger: true,
         });
         if (overwrite) {
-          await this.invokeSlashOp("undo", forceArgs);
+          return await this.invokeSlashOp("undo", forceArgs, opts);
         }
-        return;
+        return false;
       }
+      opts?.onError?.(msg);
       this.showToast(msg, true);
+      return false;
     } finally {
       cur.pendingOpLabel = "";
       cur.pendingOpStartedAtMs = 0;
@@ -945,6 +1133,12 @@ export class WorkspaceController {
    * transcript for ops whose text-only replay drops plan and tool cards.
    */
   private async afterSlashOp(sessionId: string, cleanOp: string, args: string): Promise<void> {
+    if (cleanOp === "chat temp") {
+      this.discardComposerDraft(sessionId);
+      await this.refreshSessionStatusById(sessionId);
+    } else if (cleanOp === "chat keep") {
+      await this.refreshSessionStatusById(sessionId);
+    }
     if (cleanOp === "chat rename") {
       this.dismissTitleNotice(sessionId);
     }
@@ -1014,10 +1208,12 @@ export class WorkspaceController {
   }
 
   public applySessionHandleUpdate(handle: SessionHandle, notice?: string): void {
+    const wasTemp = this.isTemporarySession(handle.sessionId);
     const state = this.sessions.get(handle.sessionId);
     if (state) {
       state.handle = { ...handle, status: { ...handle.status } };
     }
+    this.reconcileTemporaryComposerDraft(handle.sessionId, wasTemp);
     if (notice) {
       this.showToast(notice);
     }
@@ -1120,6 +1316,8 @@ export class WorkspaceController {
     cur.queued = [];
     if (queued && cur.handle.sessionId === this.activeSessionId) {
       this.restoreToComposer(queued.text, queued.images);
+    } else {
+      this.scheduleComposerDraftSync(cur.handle.sessionId);
     }
     this.scheduleRender();
   }
@@ -1151,6 +1349,10 @@ export class WorkspaceController {
 
       this.hotExitMode = parseHotExitMode(valueOf(FILES_HOT_EXIT_KEY));
       this.hotExitScheduler.setEnabled(this.hotExitMode === "onExit");
+      if (this.hotExitMode !== "onExit") {
+        this.cancelPendingComposerDraftTimers();
+      }
+      this.syncUnsavedEditorCount();
 
       const nextMinimapMode = parseMinimapMode(valueOf(EDITOR_MINIMAP_KEY));
       if (nextMinimapMode !== this.editorMinimapMode) {
@@ -1166,6 +1368,20 @@ export class WorkspaceController {
         const autoSaveMode = parseAutoSaveMode(valueOf(FILES_AUTO_SAVE_KEY));
         const autoSaveDelay = clampAutoSaveDelay(valueOf(FILES_AUTO_SAVE_DELAY_KEY));
         this.autoSave.setWorkspaceConfig(wsKey, autoSaveMode, autoSaveDelay);
+        if (this.popoverScopePinnedForWs !== wsKey) {
+          const projRes = await rpc.settingsGet("project", root, hostId).catch(() => null);
+          if (projRes && this.popoverScopePinnedForWs !== wsKey) {
+            const anyProjectDefined = projRes.rows.some((r) => Boolean(r.definedHere));
+            if (projRes.projectAvailable && anyProjectDefined) {
+              this.popoverScope = "project";
+              this.popoverScopePinnedForWs = wsKey;
+            } else {
+              this.popoverScope = "global";
+            }
+          }
+        }
+      } else if (!this.popoverScopePinnedForWs) {
+        this.popoverScope = "global";
       }
     } catch {
       // Non-fatal: keep previous preferences.
@@ -1343,6 +1559,7 @@ export class WorkspaceController {
       throw err;
     }
     state.handle = attachRes.session;
+    this.reconcileTemporaryComposerDraft(handle.sessionId, false);
     if (attachRes.pending) {
       state.pendingInteractions = [...attachRes.pending];
     }
@@ -1355,9 +1572,14 @@ export class WorkspaceController {
       this.renderSidebar();
       return;
     }
+    const prevSessionId = this.activeSessionId;
+    if (prevSessionId && prevSessionId !== handle.sessionId) {
+      this.stashSessionComposerText(prevSessionId);
+    }
     this.activeRoot = handle.root;
     this.activeHostId = handle.hostId ?? "";
     this.activeSessionId = handle.sessionId;
+    this.restoreInMemoryComposerText(prevSessionId, handle.sessionId);
     this.syncActiveWorkspacePanel();
     this.restoreSessionDocPane(handle.sessionId);
 
@@ -1366,6 +1588,10 @@ export class WorkspaceController {
     this.forceScrollBottom = true;
     this.scheduleRender();
 
+    if (!this.isTemporarySession(handle.sessionId)) {
+      void this.maybeRestoreComposerDraft(handle.sessionId);
+    }
+
     if (state.handle.needsOnboarding) {
       this.callbacks.openDialog("onboarding");
     }
@@ -1373,10 +1599,12 @@ export class WorkspaceController {
 
   private async resyncSession(sessionId: string): Promise<void> {
     try {
+      const wasTemp = this.isTemporarySession(sessionId);
       const prev = this.sessions.get(sessionId);
       const snap = await rpc.sessionSnapshotOpts(sessionId, resyncTranscriptLimit(prev), false);
       const updated = applySnapshotToSession(prev, snap);
       this.sessions.set(sessionId, updated);
+      this.reconcileTemporaryComposerDraft(sessionId, wasTemp);
       await rpc.sessionAttach(sessionId, snap.latestSeq);
       this.invalidateSessionPlanTabs(sessionId);
       if (sessionId === this.activeSessionId) {
@@ -1417,7 +1645,9 @@ export class WorkspaceController {
         void rpc.sessionSnapshotOpts(sid, 0, true).then((snap) => {
           const cur = this.sessions.get(sid);
           if (cur) {
+            const wasTemp = this.isTemporarySession(sid);
             cur.handle = snap.session;
+            this.reconcileTemporaryComposerDraft(sid, wasTemp);
             // Settings now drive ui.showThinking again; drop the optimistic
             // toggle so /settings and other clients take effect here.
             cur.showThinkingOverride = null;
@@ -1460,7 +1690,9 @@ export class WorkspaceController {
     const state = this.sessions.get(sid);
     if (!state) return;
 
+    const wasTemp = this.isTemporarySession(sid);
     const effects = applyDaemonEvent(state, ev);
+    this.reconcileTemporaryComposerDraft(sid, wasTemp);
     if (effects.resyncSessionId) {
       void this.resyncSession(effects.resyncSessionId);
       return;
@@ -1793,8 +2025,42 @@ export class WorkspaceController {
         this.rightPanel.focusGroupByIndex(groupIdx);
         break;
       }
+      case "app:check-updates":
+        await this.checkForAppUpdates();
+        break;
       default:
         break;
+    }
+  }
+
+  private async checkForAppUpdates(): Promise<void> {
+    this.showToast("Checking for updates...");
+    try {
+      const res = await rpc.appCheckUpdate();
+      if (!res.updateAvailable) {
+        this.showToast(`Sagittarius is up to date (${res.currentVersion}).`);
+        return;
+      }
+      this.showToast("");
+      const lines = [
+        `Current: ${res.currentVersion}`,
+        `Latest: ${res.latestVersion}`,
+        ...(res.releaseUrl ? ["", res.releaseUrl] : []),
+      ];
+      const choices: ChoiceButton[] = res.releaseUrl
+        ? [{ id: "copy", label: "Copy Release URL", className: "btn btn-sm btn-primary" }]
+        : [{ id: "ok", label: "OK", className: "btn btn-sm btn-primary" }];
+      const chosen = await chooseAction({
+        title: "Update Available",
+        body: lines.join("\n"),
+        choices,
+      });
+      if (chosen === "copy" && res.releaseUrl) {
+        await rpc.copyText(res.releaseUrl);
+        this.showToast("Release URL copied to clipboard.");
+      }
+    } catch (err) {
+      this.showToast(`Update check failed: ${formatError(err)}`, true);
     }
   }
 
@@ -1843,14 +2109,6 @@ export class WorkspaceController {
     if (!target) {
       this.showToast("No other models to switch to. Activate more in Providers → Manage Models.");
       return;
-    }
-    if (target.switchWarning) {
-      const ok = await confirmAction({
-        title: `Switch to ${target.model}?`,
-        body: target.switchWarning,
-        confirmLabel: "Switch",
-      });
-      if (!ok) return;
     }
     await this.selectModelFromPopover(cur, data, target);
   }
@@ -2015,6 +2273,7 @@ export class WorkspaceController {
     });
     this.composerInput.addEventListener("input", () => {
       this.syncComposerHeight();
+      this.noteActiveComposerChanged();
       this.onComposerInput();
     });
     this.composerInput.addEventListener("keydown", (ev) => {
@@ -3073,6 +3332,21 @@ export class WorkspaceController {
     return this.resumeAndActivate(root, s.sessionId, hostId);
   }
 
+  /**
+   * Resolves a live daemon sessionId for a sidebar row: returns s.sessionId
+   * directly when already live (preserving focus on the current chat), or
+   * resumes and attaches it first when only on disk.
+   */
+  private async ensureMenuSessionId(
+    root: string,
+    hostId: string,
+    s: SessionSummary,
+  ): Promise<string | null> {
+    if (s.live) return s.sessionId;
+    const ok = await this.activateSummary(root, hostId, s);
+    return ok && this.activeSessionId ? this.activeSessionId : null;
+  }
+
   private openSessionMenu(
     anchor: HTMLElement,
     root: string,
@@ -3080,11 +3354,26 @@ export class WorkspaceController {
     s: SessionSummary,
     pos?: RowMenuPosition,
   ): void {
-    const title = s.title || "New chat";
+    const localState = this.sessions.get(s.sessionId);
+    const isTemp = Boolean(s.temporary || localState?.handle.status.temporary);
+    const title = s.title || (isTemp ? "Temporary chat" : "New chat");
     const items: RowMenuItem[] = [
       {
-        label: "Rename…",
+        label: "Rename...",
         onSelect: () => void this.renameSession(root, hostId, s),
+      },
+      {
+        label: "Fork Session",
+        onSelect: () => void this.forkSessionFromMenu(root, hostId, s),
+      },
+      {
+        label: "Save Checkpoint...",
+        onSelect: () => void this.saveCheckpointFromMenu(root, hostId, s),
+      },
+      {
+        label: "Export Markdown / JSON...",
+        separatorBefore: true,
+        onSelect: () => void this.exportChatShareFromMenu(root, hostId, s),
       },
       {
         label: "Export trajectory (ATIF)",
@@ -3095,13 +3384,14 @@ export class WorkspaceController {
           });
         },
       },
+      {
+        label: "Toggle Temporary",
+        shortcut: isTemp ? "✓" : undefined,
+        separatorBefore: true,
+        onSelect: () => void this.toggleTemporaryFromMenu(root, hostId, s, isTemp),
+      },
     ];
-    if (s.temporary) {
-      items.push({
-        label: "Keep chat",
-        onSelect: () => void this.runSlashOpOn(s.sessionId, "chat keep", ""),
-      });
-    } else {
+    if (!isTemp) {
       items.push({
         label: s.archived ? "Unarchive" : "Archive",
         onSelect: () => void this.archiveSession(root, hostId, s, !s.archived),
@@ -3110,6 +3400,7 @@ export class WorkspaceController {
     if (s.live) {
       items.push({
         label: "Close",
+        separatorBefore: true,
         onSelect: () => {
           void rpc
             .sessionClose(s.sessionId)
@@ -3119,11 +3410,160 @@ export class WorkspaceController {
       });
     }
     items.push({
-      label: "Delete…",
+      label: "Delete...",
       danger: true,
+      separatorBefore: !s.live,
       onSelect: () => void this.deleteSession(root, hostId, s, title),
     });
     openRowMenu(anchor, items, pos);
+  }
+
+  private async forkSessionFromMenu(
+    root: string,
+    hostId: string,
+    s: SessionSummary,
+  ): Promise<void> {
+    const targetId = await this.ensureMenuSessionId(root, hostId, s);
+    if (!targetId) return;
+    try {
+      const res = await rpc.opsInvoke({ sessionId: targetId, path: ["chat", "fork"] });
+      this.showToast((res.messages ?? "").trim() || "Session forked.");
+      await this.refreshSessionStatusById(targetId);
+    } catch (err) {
+      this.showToast(`Fork failed: ${formatError(err)}`, true);
+    }
+    await this.refreshLists();
+  }
+
+  private async toggleTemporaryFromMenu(
+    root: string,
+    hostId: string,
+    s: SessionSummary,
+    currentlyTemporary: boolean,
+  ): Promise<void> {
+    const targetId = await this.ensureMenuSessionId(root, hostId, s);
+    if (!targetId) return;
+    const subcmd = currentlyTemporary ? "keep" : "temp";
+    try {
+      const res = await rpc.opsInvoke({ sessionId: targetId, path: ["chat", subcmd] });
+      if (subcmd === "temp") {
+        this.discardComposerDraft(targetId);
+        if (s.sessionId !== targetId) {
+          this.discardComposerDraft(s.sessionId);
+        }
+        if (s.recordId) {
+          this.discardComposerDraft(s.recordId);
+        }
+      }
+      const msg = (res.messages ?? "").trim();
+      if (msg) this.showToast(msg);
+      await this.refreshSessionStatusById(targetId);
+    } catch (err) {
+      this.showToast(`Toggle temporary failed: ${formatError(err)}`, true);
+    }
+    await this.refreshLists();
+  }
+
+  private async saveCheckpointFromMenu(
+    root: string,
+    hostId: string,
+    s: SessionSummary,
+  ): Promise<void> {
+    const tag = await promptInput({
+      title: "Save Checkpoint",
+      label: "Checkpoint tag",
+      initial: "",
+      confirmLabel: "Save",
+      maxLength: 80,
+    });
+    if (tag === null) return;
+    const targetId = await this.ensureMenuSessionId(root, hostId, s);
+    if (!targetId) return;
+    try {
+      const res = await rpc.opsInvoke({
+        sessionId: targetId,
+        path: ["chat", "save"],
+        args: tag,
+      });
+      this.showToast((res.messages ?? "").trim() || `Saved checkpoint "${tag}".`);
+      await this.refreshLists();
+    } catch (err) {
+      const msg = formatError(err);
+      if (msg.toLowerCase().includes("already exists")) {
+        const overwrite = await confirmAction({
+          title: `Overwrite checkpoint "${tag}"?`,
+          body: `${msg}\n\nReplace the existing checkpoint with the current conversation?`,
+          confirmLabel: "Overwrite",
+          danger: true,
+        });
+        if (!overwrite) return;
+        try {
+          const forced = await rpc.opsInvoke({
+            sessionId: targetId,
+            path: ["chat", "save"],
+            args: `${tag} force`,
+          });
+          this.showToast((forced.messages ?? "").trim() || `Saved checkpoint "${tag}".`);
+          await this.refreshLists();
+        } catch (forceErr) {
+          this.showToast(`Save checkpoint failed: ${formatError(forceErr)}`, true);
+        }
+        return;
+      }
+      this.showToast(`Save checkpoint failed: ${msg}`, true);
+    }
+  }
+
+  private async exportChatShareFromMenu(
+    root: string,
+    hostId: string,
+    s: SessionSummary,
+  ): Promise<void> {
+    const outPath = await promptInput({
+      title: "Export Conversation",
+      label: "Workspace-relative output path (.md or .json)",
+      initial: "chat-export.md",
+      confirmLabel: "Export",
+      maxLength: 240,
+    });
+    if (outPath === null) return;
+    const targetId = await this.ensureMenuSessionId(root, hostId, s);
+    if (!targetId) return;
+    try {
+      const res = await rpc.opsInvoke({
+        sessionId: targetId,
+        path: ["chat", "share"],
+        args: outPath,
+      });
+      this.showToast((res.messages ?? "").trim() || `Exported conversation to ${outPath}.`);
+      if (
+        this.rightPanel.isOpen() &&
+        root === this.getActiveRoot() &&
+        hostId === this.getActiveHostId()
+      ) {
+        void this.fileTree.refreshDirsForPaths([outPath]);
+      }
+    } catch (err) {
+      this.showToast(`Export failed: ${formatError(err)}`, true);
+    }
+  }
+
+  private async refreshSessionStatusById(sessionId: string): Promise<void> {
+    const st = this.sessions.get(sessionId);
+    if (!st) return;
+    try {
+      const snap = await rpc.sessionSnapshotOpts(sessionId, 0, true);
+      const wasTemp = this.isTemporarySession(sessionId);
+      applyStatusSnapshot(st, snap);
+      this.reconcileTemporaryComposerDraft(sessionId, wasTemp);
+      if (sessionId === this.activeSessionId) {
+        this.scheduleRender();
+      } else {
+        this.renderSidebar();
+      }
+    } catch {
+      // Non-fatal: status event or list refresh will catch up.
+    }
   }
 
   private async archiveSession(
@@ -3184,7 +3624,11 @@ export class WorkspaceController {
         this.forgetLocalSession(s.sessionId);
       }
       await rpc.sessionDelete(root, s.recordId ?? s.sessionId, hostId);
-      if (s.recordId) this.forgetLocalSession(s.recordId);
+      if (s.recordId) {
+        this.discardComposerDraft(s.recordId);
+        this.forgetLocalSession(s.recordId);
+      }
+      this.discardComposerDraft(s.sessionId);
       this.forgetLocalSession(s.sessionId);
       this.showToast("Chat deleted.");
     } catch (err) {
@@ -3202,11 +3646,18 @@ export class WorkspaceController {
    */
   private forgetLocalSession(sessionId: string): void {
     if (!sessionId) return;
+    const prevState = this.sessions.get(sessionId);
+    if (prevState?.handle.status.temporary) {
+      this.discardComposerDraft(sessionId);
+    }
+    this.sessionComposerText.delete(sessionId);
     this.sessions.delete(sessionId);
     this.clearSessionDocPaneState(sessionId);
     this.clearSessionDetailsState(sessionId);
     if (this.activeSessionId !== sessionId) return;
     this.activeSessionId = "";
+    this.composerInput.value = "";
+    this.syncComposerHeight();
     this.operations = [];
     this.rightPanel.replacePlanTabs([], null, false);
     this.resetTranscriptView();
@@ -4269,14 +4720,25 @@ export class WorkspaceController {
   }
 
   private syncUnsavedEditorCount(): void {
-    const n = this.getDirtyFileDocuments().length;
-    void rpc.setUnsavedEditors(n).catch(() => undefined);
+    const dirtyEditors = this.getDirtyFileDocuments().length;
+    let pendingComposer = 0;
+    if (this.hotExitMode === "onExit") {
+      for (const sid of this.composerDraftTimers.keys()) {
+        if (!this.isTemporarySession(sid)) {
+          pendingComposer += 1;
+        }
+      }
+    }
+    void rpc.setUnsavedEditors(dirtyEditors + pendingComposer).catch(() => undefined);
   }
 
   private quitPromptOpen = false;
 
   private async handleConfirmUnsavedQuit(): Promise<void> {
     if (this.quitPromptOpen) return;
+    if (this.hotExitMode === "onExit") {
+      await this.flushAllComposerDrafts();
+    }
     let dirty = this.getDirtyFileDocuments();
     if (dirty.length === 0) {
       await rpc.confirmForceQuit();
@@ -5832,6 +6294,7 @@ export class WorkspaceController {
         "btn btn-sm btn-link text-danger text-decoration-none p-0",
         () => {
           cur.queued = [];
+          this.scheduleComposerDraftSync(cur.handle.sessionId);
           this.renderComposerControls();
         },
         { title: "Discard queued prompts" },
@@ -5932,19 +6395,29 @@ export class WorkspaceController {
         );
       }
       if (cur.handle.status.goalStatus) {
+        const goalText = cur.handle.status.goalStatus;
         postureBadges.push(
-          el("span", {
-            className: "sag-posture-badge text-info",
-            text: cur.handle.status.goalStatus,
-          }),
+          btn(
+            goalText,
+            "btn btn-sm sag-posture-badge sag-chip-btn text-info",
+            () => {
+              void this.openGoalBadgeActions(cur, goalText);
+            },
+            { title: "Manage active goal (/goal)" },
+          ),
         );
       }
       if (cur.handle.status.grillStatus) {
+        const grillText = cur.handle.status.grillStatus;
         postureBadges.push(
-          el("span", {
-            className: "sag-posture-badge text-info",
-            text: cur.handle.status.grillStatus,
-          }),
+          btn(
+            grillText,
+            "btn btn-sm sag-posture-badge sag-chip-btn text-info",
+            () => {
+              void this.openGrillBadgeActions(cur, grillText);
+            },
+            { title: "Manage active grill session (/grill)" },
+          ),
         );
       }
       const bgCount = cur.handle.status.runningBgProcs ?? 0;
@@ -6073,6 +6546,11 @@ export class WorkspaceController {
       });
     }
 
+    const prevSearch = this.statusFooterEl.querySelector<HTMLInputElement>(".sag-popover-search");
+    const hadSearchFocus = prevSearch !== null && document.activeElement === prevSearch;
+    const prevSelStart = hadSearchFocus ? prevSearch.selectionStart : null;
+    const prevSelEnd = hadSearchFocus ? prevSearch.selectionEnd : null;
+
     clearNode(this.statusFooterEl);
     if (cur) {
       const controls = el("div", { className: "sag-composer-controls" });
@@ -6142,12 +6620,71 @@ export class WorkspaceController {
       });
 
       this.statusFooterEl.append(controls, metricsEl);
+
+      if (this.openPopover === "model" && (this.focusModelSearchOnOpen || hadSearchFocus)) {
+        const nextSearch = this.statusFooterEl.querySelector<HTMLInputElement>(".sag-popover-search");
+        if (nextSearch) {
+          this.focusModelSearchOnOpen = false;
+          nextSearch.focus({ preventScroll: true });
+          if (hadSearchFocus && prevSelStart !== null && prevSelEnd !== null) {
+            nextSearch.setSelectionRange(prevSelStart, prevSelEnd);
+          }
+        }
+      }
+    }
+  }
+
+  private async openGoalBadgeActions(cur: SessionViewState, goalText: string): Promise<void> {
+    const chosen = await chooseAction({
+      title: "Autonomous Goal",
+      body: goalText,
+      choices: goalBadgeChoices(goalText),
+    });
+    if (!chosen) return;
+    try {
+      const res = await rpc.opsInvoke({
+        sessionId: cur.handle.sessionId,
+        path: ["goal", chosen],
+      });
+      if (res.turnId) {
+        activateTurn(cur, res.turnId);
+      }
+      const msg = (res.messages ?? "").trim();
+      if (msg) this.showToast(msg);
+      await this.refreshActiveSessionSnapshot();
+    } catch (err) {
+      this.showToast(`Goal action failed: ${formatError(err)}`, true);
+    }
+  }
+
+  private async openGrillBadgeActions(cur: SessionViewState, grillText: string): Promise<void> {
+    const chosen = await chooseAction({
+      title: "Grill Session",
+      body: grillText,
+      choices: grillBadgeChoices(grillText),
+    });
+    if (!chosen) return;
+    try {
+      const res = await rpc.opsInvoke({
+        sessionId: cur.handle.sessionId,
+        path: ["grill", chosen],
+      });
+      if (res.turnId) {
+        activateTurn(cur, res.turnId);
+      }
+      const msg = (res.messages ?? "").trim();
+      if (msg) this.showToast(msg);
+      await this.refreshActiveSessionSnapshot();
+    } catch (err) {
+      this.showToast(`Grill action failed: ${formatError(err)}`, true);
     }
   }
 
   private closePopover(): void {
     if (!this.openPopover) return;
     this.openPopover = null;
+    this.modelPopoverFilter = "";
+    this.focusModelSearchOnOpen = false;
     this.renderComposerControls();
   }
 
@@ -6159,6 +6696,8 @@ export class WorkspaceController {
       return;
     }
     this.openPopover = kind;
+    this.modelPopoverFilter = "";
+    this.focusModelSearchOnOpen = kind === "model";
     const sid = cur.handle.sessionId;
     if (kind === "model") {
       this.popoverModelsData = null;
@@ -6167,6 +6706,16 @@ export class WorkspaceController {
         .modelsList(sid)
         .then((data) => {
           if (this.openPopover !== "model" || this.activeSessionId !== sid) return;
+          const pinKey = this.currentWorkspaceKey() || "__pinned__";
+          if (this.popoverScopePinnedForWs !== pinKey && data.projectAvailable) {
+            const hasProjModelCfg = data.models.some(
+              (m) => m.projectSettings !== undefined && Object.keys(m.projectSettings).length > 0,
+            );
+            if (hasProjModelCfg) {
+              this.popoverScope = "project";
+              this.popoverScopePinnedForWs = pinKey;
+            }
+          }
           this.popoverModelsData = data;
           this.renderComposerControls();
         })
@@ -6189,6 +6738,70 @@ export class WorkspaceController {
           this.showToast(`Load system prompts failed: ${formatError(err)}`, true);
         });
     }
+  }
+
+  private effectivePopoverScope(projectAvailable: boolean): "global" | "project" {
+    return projectAvailable ? this.popoverScope : "global";
+  }
+
+  private buildPopoverScopeToggle(onChange?: (next: "global" | "project") => void): HTMLElement {
+    const wrap = el("div", {
+      className: "sag-popover-scope-pills",
+      attrs: { role: "group", "aria-label": "Setting scope" },
+    });
+    const makeBtn = (scope: "global" | "project", label: string): HTMLButtonElement => {
+      const active = this.popoverScope === scope;
+      return btn(
+        label,
+        "sag-popover-scope-pill",
+        (ev) => {
+          ev.stopPropagation();
+          if (this.popoverScope === scope) return;
+          this.popoverScope = scope;
+          this.popoverScopePinnedForWs = this.currentWorkspaceKey() || "__pinned__";
+          for (const child of wrap.querySelectorAll<HTMLButtonElement>(".sag-popover-scope-pill")) {
+            child.setAttribute(
+              "aria-pressed",
+              child.dataset["scope"] === scope ? "true" : "false",
+            );
+          }
+          onChange?.(scope);
+        },
+        {
+          "aria-pressed": active ? "true" : "false",
+          "data-scope": scope,
+          title:
+            scope === "project"
+              ? "Save selection to project settings (.sagittarius/settings.json)"
+              : "Save selection to global settings (~/.sagittarius/settings.json)",
+        },
+      );
+    };
+    wrap.append(makeBtn("global", "Global"), makeBtn("project", "Project"));
+    return wrap;
+  }
+
+  /**
+   * Aligns submenuHost vertically with row inside menu while clamping it so it
+   * never overflows below the bottom bar or off the top of the viewport.
+   */
+  private positionPopoverSubmenu(
+    menu: HTMLElement,
+    submenuHost: HTMLElement,
+    row: HTMLElement,
+  ): void {
+    const menuRect = menu.getBoundingClientRect();
+    const rowRect = row.getBoundingClientRect();
+    const subHeight = submenuHost.offsetHeight;
+    if (menuRect.height <= 0 || subHeight <= 0) return;
+    const topPx = clampPopoverSubmenuTop(
+      menuRect.top,
+      menuRect.height,
+      rowRect.top,
+      subHeight,
+    );
+    submenuHost.style.bottom = "auto";
+    submenuHost.style.top = `${topPx}px`;
   }
 
   private buildModelPopoverAnchor(cur: SessionViewState): HTMLElement {
@@ -6258,17 +6871,34 @@ export class WorkspaceController {
 
     const submenuHost = el("div", { className: "sag-popover-submenu" });
     submenuHost.hidden = true;
-    const rowEls: Array<{ key: string; row: HTMLButtonElement }> = [];
+    const scrollEl = el("div", { className: "sag-popover-scroll" });
+    let rowEls: Array<{ key: string; item: ActiveModelItem; row: HTMLButtonElement }> = [];
+    let openSubmenuTarget: { item: ActiveModelItem; key: string; row: HTMLButtonElement } | null =
+      null;
 
-    const showEffortSubmenu = (item: ActiveModelItem, rowKey: string): void => {
+    const hideSubmenu = (): void => {
+      openSubmenuTarget = null;
+      submenuHost.hidden = true;
+      for (const r of rowEls) {
+        r.row.classList.remove("sag-popover-row-open");
+      }
+    };
+
+    const showEffortSubmenu = (
+      item: ActiveModelItem,
+      rowKey: string,
+      rowEl: HTMLButtonElement,
+    ): void => {
       const options = modelEffortOptions(item);
       for (const r of rowEls) {
         r.row.classList.toggle("sag-popover-row-open", r.key === rowKey && options.length > 0);
       }
       if (options.length === 0) {
+        openSubmenuTarget = null;
         submenuHost.hidden = true;
         return;
       }
+      openSubmenuTarget = { item, key: rowKey, row: rowEl };
       clearNode(submenuHost);
       submenuHost.hidden = false;
       submenuHost.appendChild(
@@ -6277,7 +6907,11 @@ export class WorkspaceController {
 
       const isCurrentModel =
         item.providerId === data.currentProviderId && item.model === data.currentModel;
-      const pinned = configuredModelEffort(item);
+      const scope = this.effectivePopoverScope(data.projectAvailable);
+      const pinned =
+        scope === "project"
+          ? configuredModelEffort(item)
+          : (item.globalSettings?.["reasoningEffort"] ?? "").trim();
       const activeEffort =
         pinned ||
         (isCurrentModel ? (cur.handle.status.reasoningEffort ?? "").trim() : "");
@@ -6292,7 +6926,11 @@ export class WorkspaceController {
           "button",
           {
             className: "sag-popover-row",
-            attrs: { type: "button", role: "menuitemradio", "aria-checked": selected ? "true" : "false" },
+            attrs: {
+              type: "button",
+              role: "menuitemradio",
+              "aria-checked": selected ? "true" : "false",
+            },
           },
           [
             el("span", { text: optLabel }),
@@ -6307,18 +6945,37 @@ export class WorkspaceController {
         });
         submenuHost.appendChild(optBtn);
       }
+      this.positionPopoverSubmenu(menu, submenuHost, rowEl);
     };
 
-    if (data.models.length === 0) {
-      menu.appendChild(
-        el("div", {
-          className: "sag-popover-heading",
-          text: "No active models configured.",
-        }),
-      );
-    } else {
-      const sortedModels = sortActiveModels(data.models);
-      for (const item of sortedModels) {
+    const sortedModels = sortActiveModels(data.models);
+
+    const renderModelRows = (): void => {
+      hideSubmenu();
+      clearNode(scrollEl);
+      rowEls = [];
+      if (sortedModels.length === 0) {
+        scrollEl.appendChild(
+          el("div", {
+            className: "sag-popover-heading",
+            text: "No active models configured.",
+          }),
+        );
+        return;
+      }
+      const filtered = filterActiveModels(sortedModels, this.modelPopoverFilter);
+
+      if (filtered.length === 0) {
+        scrollEl.appendChild(
+          el("div", {
+            className: "sag-popover-heading",
+            text: "No models match filter.",
+          }),
+        );
+        return;
+      }
+
+      for (const item of filtered) {
         const rowKey = `${item.providerId}::${item.model}`;
         const isCurrent =
           item.providerId === data.currentProviderId && item.model === data.currentModel;
@@ -6360,20 +7017,100 @@ export class WorkspaceController {
           ],
         );
         row.addEventListener("mouseenter", () => {
-          showEffortSubmenu(item, rowKey);
+          showEffortSubmenu(item, rowKey, row);
         });
         row.addEventListener("focus", () => {
-          showEffortSubmenu(item, rowKey);
+          showEffortSubmenu(item, rowKey, row);
         });
         row.addEventListener("click", (ev) => {
           ev.stopPropagation();
           void this.selectModelFromPopover(cur, data, item);
         });
-        rowEls.push({ key: rowKey, row });
-        menu.appendChild(row);
+        rowEls.push({ key: rowKey, item, row });
+        scrollEl.appendChild(row);
       }
-    }
+    };
 
+    const searchInput = el("input", {
+      className: "sag-popover-search",
+      attrs: {
+        type: "search",
+        placeholder: "Filter models...",
+        "aria-label": "Filter models",
+        autocomplete: "off",
+        spellcheck: "false",
+      },
+    });
+    searchInput.value = this.modelPopoverFilter;
+    searchInput.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+    });
+    searchInput.addEventListener("input", () => {
+      this.modelPopoverFilter = searchInput.value;
+      renderModelRows();
+    });
+    searchInput.addEventListener("keydown", (ev) => {
+      if (ev.key === "Escape") {
+        ev.preventDefault();
+        ev.stopPropagation();
+        if (searchInput.value) {
+          searchInput.value = "";
+          this.modelPopoverFilter = "";
+          renderModelRows();
+        } else {
+          this.closePopover();
+        }
+        return;
+      }
+      if (ev.key === "ArrowDown" && rowEls.length > 0) {
+        ev.preventDefault();
+        rowEls[0]?.row.focus();
+        return;
+      }
+      if (ev.key === "Enter" && rowEls.length > 0) {
+        ev.preventDefault();
+        ev.stopPropagation();
+        const first = rowEls[0];
+        if (first) {
+          void this.selectModelFromPopover(cur, data, first.item);
+        }
+      }
+    });
+
+    const headerChildren: HTMLElement[] = [searchInput];
+    if (data.projectAvailable) {
+      headerChildren.push(
+        this.buildPopoverScopeToggle(() => {
+          if (openSubmenuTarget) {
+            showEffortSubmenu(openSubmenuTarget.item, openSubmenuTarget.key, openSubmenuTarget.row);
+          }
+        }),
+      );
+    }
+    const headerRow = el("div", { className: "sag-popover-header" }, headerChildren);
+    headerRow.addEventListener("mouseenter", () => {
+      hideSubmenu();
+    });
+
+    scrollEl.addEventListener(
+      "scroll",
+      () => {
+        if (!openSubmenuTarget) return;
+        const scrollRect = scrollEl.getBoundingClientRect();
+        const rowRect = openSubmenuTarget.row.getBoundingClientRect();
+        if (rowRect.bottom <= scrollRect.top || rowRect.top >= scrollRect.bottom) {
+          hideSubmenu();
+        } else {
+          this.positionPopoverSubmenu(menu, submenuHost, openSubmenuTarget.row);
+        }
+      },
+      { passive: true },
+    );
+
+    renderModelRows();
+
+    menu.appendChild(headerRow);
+    menu.appendChild(scrollEl);
     menu.appendChild(el("div", { className: "sag-popover-divider" }));
     const manageRow = el(
       "button",
@@ -6381,15 +7118,15 @@ export class WorkspaceController {
         className: "sag-popover-row",
         attrs: { type: "button", role: "menuitem" },
       },
-      [el("span", { className: "sag-trigger-sub", text: "Manage Models & Providers…" })],
+      [el("span", { className: "sag-trigger-sub", text: "Manage Models & Providers..." })],
     );
     manageRow.addEventListener("mouseenter", () => {
-      submenuHost.hidden = true;
+      hideSubmenu();
     });
     manageRow.addEventListener("click", (ev) => {
       ev.stopPropagation();
       this.closePopover();
-      this.callbacks.openDialog("models");
+      this.callbacks.openDialog("providers");
     });
     menu.appendChild(manageRow);
     menu.appendChild(submenuHost);
@@ -6402,8 +7139,17 @@ export class WorkspaceController {
     data: ModelsListResult,
     item: ActiveModelItem,
   ): Promise<void> {
-    const scope: "global" | "project" = data.projectAvailable ? "project" : "global";
+    const scope = this.effectivePopoverScope(data.projectAvailable);
     this.closePopover();
+    if (item.switchWarning) {
+      const ok = await confirmAction({
+        title: "Switch Model?",
+        body: item.switchWarning,
+        confirmLabel: "Switch Anyway",
+      });
+      if (!ok) return;
+    }
+    this.popoverScopePinnedForWs = this.currentWorkspaceKey() || "__pinned__";
     try {
       const res = await rpc.modelsSelect({
         sessionId: cur.handle.sessionId,
@@ -6426,10 +7172,19 @@ export class WorkspaceController {
     const sid = cur.handle.sessionId;
     const isCurrent =
       item.providerId === data.currentProviderId && item.model === data.currentModel;
+    const scope = this.effectivePopoverScope(data.projectAvailable);
     this.closePopover();
+    if (!isCurrent && item.switchWarning) {
+      const ok = await confirmAction({
+        title: "Switch Model?",
+        body: item.switchWarning,
+        confirmLabel: "Switch Anyway",
+      });
+      if (!ok) return;
+    }
+    this.popoverScopePinnedForWs = this.currentWorkspaceKey() || "__pinned__";
     try {
       if (!isCurrent) {
-        const scope: "global" | "project" = data.projectAvailable ? "project" : "global";
         const sel = await rpc.modelsSelect({
           sessionId: sid,
           providerId: item.providerId,
@@ -6442,7 +7197,7 @@ export class WorkspaceController {
         sessionId: sid,
         providerId: item.providerId,
         model: item.model,
-        scope: "global",
+        scope,
         key: "reasoningEffort",
         value: effort,
         clear: effort === "",
@@ -6521,14 +7276,28 @@ export class WorkspaceController {
 
     const submenuHost = el("div", { className: "sag-popover-submenu" });
     submenuHost.hidden = true;
+    const scrollEl = el("div", { className: "sag-popover-scroll" });
     const currentId = (data.currentId || cur.handle.status.systemPromptId || "").trim();
     const groups = groupPromptPresets(data.presets);
     const rowEls: Array<{ personality: string; row: HTMLButtonElement }> = [];
+    let openRowEl: HTMLButtonElement | null = null;
 
-    const showVariantSubmenu = (group: (typeof groups)[number]): void => {
+    const hideSubmenu = (): void => {
+      openRowEl = null;
+      submenuHost.hidden = true;
+      for (const r of rowEls) {
+        r.row.classList.remove("sag-popover-row-open");
+      }
+    };
+
+    const showVariantSubmenu = (
+      group: (typeof groups)[number],
+      rowEl: HTMLButtonElement,
+    ): void => {
       for (const r of rowEls) {
         r.row.classList.toggle("sag-popover-row-open", r.personality === group.personality);
       }
+      openRowEl = rowEl;
       clearNode(submenuHost);
       submenuHost.hidden = false;
       submenuHost.appendChild(
@@ -6546,7 +7315,11 @@ export class WorkspaceController {
           "button",
           {
             className: "sag-popover-row",
-            attrs: { type: "button", role: "menuitemradio", "aria-checked": selected ? "true" : "false" },
+            attrs: {
+              type: "button",
+              role: "menuitemradio",
+              "aria-checked": selected ? "true" : "false",
+            },
           },
           [
             el("span", { text: v.label }),
@@ -6561,7 +7334,19 @@ export class WorkspaceController {
         });
         submenuHost.appendChild(optBtn);
       }
+      this.positionPopoverSubmenu(menu, submenuHost, rowEl);
     };
+
+    if (data.projectAvailable) {
+      const headerRow = el("div", { className: "sag-popover-header" }, [
+        el("span", { className: "sag-popover-heading p-0", text: "Scope" }),
+        this.buildPopoverScopeToggle(),
+      ]);
+      headerRow.addEventListener("mouseenter", () => {
+        hideSubmenu();
+      });
+      menu.appendChild(headerRow);
+    }
 
     for (const g of groups) {
       const isNormal = currentId.toLowerCase() === g.normalId.toLowerCase();
@@ -6595,10 +7380,10 @@ export class WorkspaceController {
         ],
       );
       row.addEventListener("mouseenter", () => {
-        showVariantSubmenu(g);
+        showVariantSubmenu(g, row);
       });
       row.addEventListener("focus", () => {
-        showVariantSubmenu(g);
+        showVariantSubmenu(g, row);
       });
       row.addEventListener("click", (ev) => {
         ev.stopPropagation();
@@ -6608,12 +7393,14 @@ export class WorkspaceController {
         }
       });
       rowEls.push({ personality: g.personality, row });
-      menu.appendChild(row);
+      scrollEl.appendChild(row);
     }
 
     if (data.customNames.length > 0) {
-      menu.appendChild(el("div", { className: "sag-popover-divider" }));
-      menu.appendChild(el("div", { className: "sag-popover-heading", text: "Custom prompts" }));
+      scrollEl.appendChild(el("div", { className: "sag-popover-divider" }));
+      scrollEl.appendChild(
+        el("div", { className: "sag-popover-heading", text: "Custom prompts" }),
+      );
       for (const cname of data.customNames) {
         const isActive = currentId === cname;
         const row = el(
@@ -6630,27 +7417,61 @@ export class WorkspaceController {
           ],
         );
         row.addEventListener("mouseenter", () => {
-          submenuHost.hidden = true;
+          hideSubmenu();
         });
         row.addEventListener("click", (ev) => {
           ev.stopPropagation();
           void this.selectPromptFromPopover(cur, data, cname);
         });
-        menu.appendChild(row);
+        scrollEl.appendChild(row);
       }
     }
 
+    scrollEl.addEventListener(
+      "scroll",
+      () => {
+        if (!openRowEl) return;
+        const scrollRect = scrollEl.getBoundingClientRect();
+        const rowRect = openRowEl.getBoundingClientRect();
+        if (rowRect.bottom <= scrollRect.top || rowRect.top >= scrollRect.bottom) {
+          hideSubmenu();
+        } else {
+          this.positionPopoverSubmenu(menu, submenuHost, openRowEl);
+        }
+      },
+      { passive: true },
+    );
+
+    menu.appendChild(scrollEl);
     menu.appendChild(el("div", { className: "sag-popover-divider" }));
+
+    const resetRow = el(
+      "button",
+      {
+        className: "sag-popover-row",
+        attrs: { type: "button", role: "menuitem" },
+      },
+      [el("span", { className: "sag-trigger-sub", text: "Reset to Default" })],
+    );
+    resetRow.addEventListener("mouseenter", () => {
+      hideSubmenu();
+    });
+    resetRow.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      void this.selectPromptFromPopover(cur, data, "");
+    });
+    menu.appendChild(resetRow);
+
     const manageRow = el(
       "button",
       {
         className: "sag-popover-row",
         attrs: { type: "button", role: "menuitem" },
       },
-      [el("span", { className: "sag-trigger-sub", text: "Manage Custom Prompts…" })],
+      [el("span", { className: "sag-trigger-sub", text: "Manage Custom Prompts..." })],
     );
     manageRow.addEventListener("mouseenter", () => {
-      submenuHost.hidden = true;
+      hideSubmenu();
     });
     manageRow.addEventListener("click", (ev) => {
       ev.stopPropagation();
@@ -6668,8 +7489,9 @@ export class WorkspaceController {
     data: PromptsListResult,
     presetId: string,
   ): Promise<void> {
-    const scope: "global" | "project" = data.projectAvailable ? "project" : "global";
+    const scope = this.effectivePopoverScope(data.projectAvailable);
     this.closePopover();
+    this.popoverScopePinnedForWs = this.currentWorkspaceKey() || "__pinned__";
     try {
       const res = await rpc.promptsSelect({
         sessionId: cur.handle.sessionId,
@@ -6677,6 +7499,9 @@ export class WorkspaceController {
         scope,
       });
       cur.handle.status = res.status;
+      if (presetId === "" && res.info) {
+        this.showToast(res.info);
+      }
       this.scheduleRender();
     } catch (err) {
       this.showToast(`Select system prompt failed: ${formatError(err)}`, true);
@@ -6768,6 +7593,7 @@ export class WorkspaceController {
     this.composerInput.setSelectionRange(newPos, newPos);
     this.composerInput.focus();
     this.syncComposerHeight();
+    this.noteActiveComposerChanged();
     this.hideCompletions();
   }
 
@@ -6826,6 +7652,7 @@ export class WorkspaceController {
           this.composerInput.value = prev;
           this.composerInput.setSelectionRange(prev.length, prev.length);
           this.syncComposerHeight();
+          this.noteActiveComposerChanged();
           return;
         }
       }
@@ -6840,6 +7667,7 @@ export class WorkspaceController {
           this.composerInput.value = next;
           this.composerInput.setSelectionRange(next.length, next.length);
           this.syncComposerHeight();
+          this.noteActiveComposerChanged();
           return;
         }
       }
@@ -6953,15 +7781,28 @@ export class WorkspaceController {
       this.inputHistory.record(trimmed);
     }
 
+    // /run <cmd> is a bang alias (slash.IsBangInput), not a slash.Registry op.
+    const runKind = classifyRunSlashInput(trimmed);
+    if (runKind === "usage") {
+      this.showToast("Usage: /run <command>");
+      return;
+    }
+
     // Slash commands without attached images route through ops/invoke!
-    if (trimmed.startsWith("/") && this.attachedImages.length === 0) {
+    if (runKind !== "bang" && trimmed.startsWith("/") && this.attachedImages.length === 0) {
       this.composerInput.value = "";
       this.syncComposerHeight();
       const withoutSlash = trimmed.slice(1).trim();
-      if (!withoutSlash) return;
+      if (!withoutSlash) {
+        this.noteActiveComposerChanged();
+        return;
+      }
 
       const match = matchSlashOp(withoutSlash, this.operations);
-      if (!match) return;
+      if (!match) {
+        this.noteActiveComposerChanged();
+        return;
+      }
       if (cur.activeTurnId && !opAllowedMidTurn(match.op, this.operations)) {
         // The daemon refuses these mid-turn too; keep the text so the user
         // can send it once the turn ends.
@@ -6970,6 +7811,7 @@ export class WorkspaceController {
         this.showToast(`Wait for the current turn to finish before running /${match.op}.`, true);
         return;
       }
+      this.noteActiveComposerChanged();
       await this.invokeSlashOp(match.op, match.args);
       return;
     }
@@ -6978,15 +7820,18 @@ export class WorkspaceController {
     this.composerInput.value = "";
     this.attachedImages = [];
     this.syncComposerHeight();
+    this.sessionComposerText.set(cur.handle.sessionId, "");
 
     // Busy session: queue like the TUI does. Queued prompts are joined into
     // one follow-up turn when the current turn finishes (drainQueue).
     if (cur.activeTurnId || cur.pendingOpLabel) {
       cur.queued.push({ text: trimmed, images: imgs });
+      this.scheduleComposerDraftSync(cur.handle.sessionId);
       this.renderComposerControls();
       return;
     }
 
+    this.scheduleComposerDraftSync(cur.handle.sessionId);
     await this.sendPrompt(cur, { text: trimmed, images: imgs }, raw);
   }
 
@@ -7033,6 +7878,7 @@ export class WorkspaceController {
         this.restoreToComposer(rawComposer, prompt.images);
       } else {
         cur.queued.unshift(prompt);
+        this.scheduleComposerDraftSync(cur.handle.sessionId);
       }
       this.scheduleRender();
       this.showToast(`Prompt failed: ${formatError(err)}`, true);
@@ -7049,6 +7895,7 @@ export class WorkspaceController {
     if (cur.activeTurnId || cur.pendingOpLabel) return;
     const combined = combineQueued(cur.queued);
     cur.queued = [];
+    this.scheduleComposerDraftSync(cur.handle.sessionId);
     if (!combined) return;
     await this.sendPrompt(cur, combined, null);
   }
@@ -7067,6 +7914,7 @@ export class WorkspaceController {
     this.composerInput.focus();
     this.composerInput.setSelectionRange(end, end);
     this.syncComposerHeight();
+    this.noteActiveComposerChanged();
     this.renderComposerControls();
   }
 
@@ -7074,8 +7922,315 @@ export class WorkspaceController {
   private editQueued(cur: SessionViewState): void {
     const combined = combineQueued(cur.queued);
     cur.queued = [];
-    if (combined) this.restoreToComposer(combined.text, combined.images);
+    if (combined) {
+      this.restoreToComposer(combined.text, combined.images);
+    } else {
+      this.scheduleComposerDraftSync(cur.handle.sessionId);
+    }
     this.renderComposerControls();
+  }
+
+  private stashSessionComposerText(sessionId: string): void {
+    if (!sessionId) return;
+    const prev = this.sessionComposerText.get(sessionId) ?? "";
+    const curVal = this.composerInput.value;
+    this.sessionComposerText.set(sessionId, curVal);
+    if (curVal !== prev) {
+      this.scheduleComposerDraftSync(sessionId);
+    }
+  }
+
+  private restoreInMemoryComposerText(prevSessionId: string, nextSessionId: string): void {
+    if (prevSessionId === nextSessionId) return;
+    if (prevSessionId === "") {
+      // Initial attach: keep anything the user already started typing while
+      // the session spun up, and bind it to nextSessionId.
+      if (this.composerInput.value !== "") {
+        this.sessionComposerText.set(nextSessionId, this.composerInput.value);
+        this.scheduleComposerDraftSync(nextSessionId);
+        return;
+      }
+    }
+    const saved = this.sessionComposerText.get(nextSessionId) ?? "";
+    this.composerInput.value = saved;
+    this.syncComposerHeight();
+  }
+
+  private noteActiveComposerChanged(): void {
+    const sid = this.activeSessionId;
+    if (!sid) return;
+    this.sessionComposerText.set(sid, this.composerInput.value);
+    this.scheduleComposerDraftSync(sid);
+  }
+
+  private collectSessionComposerSnapshot(sessionId: string): {
+    text: string;
+    queue: string[];
+  } {
+    const text =
+      sessionId === this.activeSessionId
+        ? this.composerInput.value
+        : (this.sessionComposerText.get(sessionId) ?? "");
+    const state = this.sessions.get(sessionId);
+    const queue = state
+      ? state.queued
+          .map((q) => q.text)
+          .filter((t) => t.length > 0)
+          .slice(0, MAX_COMPOSER_DRAFT_QUEUE_ITEMS)
+      : [];
+    return { text, queue };
+  }
+
+  private isTemporarySession(sessionId: string): boolean {
+    if (!sessionId) return false;
+    const state = this.sessions.get(sessionId);
+    if (state) {
+      return Boolean(state.handle.status.temporary);
+    }
+    return Boolean(this.sessionSummaries.find((s) => s.sessionId === sessionId)?.temporary);
+  }
+
+  private reconcileTemporaryComposerDraft(sessionId: string, wasTemp: boolean): void {
+    if (!sessionId) return;
+    if (this.isTemporarySession(sessionId)) {
+      if (
+        !wasTemp ||
+        this.composerDraftOnDisk.has(sessionId) ||
+        this.composerDraftTimers.has(sessionId)
+      ) {
+        this.discardComposerDraft(sessionId);
+      }
+    } else if (wasTemp) {
+      this.scheduleComposerDraftSync(sessionId);
+    }
+  }
+
+  private cancelPendingComposerDraftTimers(): void {
+    for (const timer of this.composerDraftTimers.values()) {
+      clearTimeout(timer);
+    }
+    this.composerDraftTimers.clear();
+  }
+
+  private scheduleComposerDraftSync(sessionId: string): void {
+    if (!sessionId) return;
+    const prevTimer = this.composerDraftTimers.get(sessionId);
+    if (prevTimer !== undefined) {
+      clearTimeout(prevTimer);
+      this.composerDraftTimers.delete(sessionId);
+    }
+    if (!canPersistSessionComposerDraft(this.hotExitMode, this.isTemporarySession(sessionId))) {
+      if (
+        this.isTemporarySession(sessionId) &&
+        (this.composerDraftOnDisk.has(sessionId) || prevTimer !== undefined)
+      ) {
+        this.discardComposerDraft(sessionId);
+      }
+      this.syncUnsavedEditorCount();
+      return;
+    }
+
+    const { text, queue } = this.collectSessionComposerSnapshot(sessionId);
+    if (text === "" && queue.length === 0) {
+      this.syncUnsavedEditorCount();
+      if (this.composerDraftOnDisk.has(sessionId) || prevTimer !== undefined) {
+        this.composerDraftOnDisk.delete(sessionId);
+        const inFlight = this.composerDraftInFlight.get(sessionId);
+        const del = async (): Promise<void> => {
+          if (inFlight) {
+            await inFlight.catch(() => undefined);
+          }
+          if (!this.isTemporarySession(sessionId)) {
+            const latest = this.collectSessionComposerSnapshot(sessionId);
+            if (latest.text !== "" || latest.queue.length > 0) return;
+          }
+          await rpc.composerDraftDelete(composerDraftKey(sessionId)).catch(() => undefined);
+        };
+        void del();
+      }
+      return;
+    }
+
+    const timer = setTimeout(() => {
+      this.composerDraftTimers.delete(sessionId);
+      this.syncUnsavedEditorCount();
+      void this.persistComposerDraftNow(sessionId);
+    }, COMPOSER_DRAFT_DEBOUNCE_MS);
+    this.composerDraftTimers.set(sessionId, timer);
+    this.syncUnsavedEditorCount();
+  }
+
+  private async persistComposerDraftNow(sessionId: string): Promise<void> {
+    if (
+      !sessionId ||
+      !canPersistSessionComposerDraft(this.hotExitMode, this.isTemporarySession(sessionId))
+    ) {
+      if (this.isTemporarySession(sessionId) && this.composerDraftOnDisk.has(sessionId)) {
+        this.discardComposerDraft(sessionId);
+      }
+      return;
+    }
+    const prevInFlight = this.composerDraftInFlight.get(sessionId);
+    if (prevInFlight) {
+      await prevInFlight.catch(() => undefined);
+    }
+    if (!canPersistSessionComposerDraft(this.hotExitMode, this.isTemporarySession(sessionId))) {
+      if (this.isTemporarySession(sessionId)) {
+        this.discardComposerDraft(sessionId);
+      }
+      return;
+    }
+    const { text, queue } = this.collectSessionComposerSnapshot(sessionId);
+    const built = buildComposerDraftRecord(
+      sessionId,
+      text,
+      queue,
+      new Date().toISOString(),
+    );
+    if (built.kind === "empty") {
+      if (this.composerDraftOnDisk.has(sessionId)) {
+        this.composerDraftOnDisk.delete(sessionId);
+        await rpc.composerDraftDelete(composerDraftKey(sessionId)).catch(() => undefined);
+      }
+      return;
+    }
+    if (built.kind === "oversize") {
+      return;
+    }
+    const savePromise = rpc.composerDraftSave(built.record);
+    this.composerDraftInFlight.set(sessionId, savePromise);
+    this.composerDraftOnDisk.add(sessionId);
+    try {
+      await savePromise;
+    } catch {
+      // Non-fatal background draft persistence failure.
+    } finally {
+      if (this.composerDraftInFlight.get(sessionId) === savePromise) {
+        this.composerDraftInFlight.delete(sessionId);
+      }
+    }
+    if (this.isTemporarySession(sessionId)) {
+      this.discardComposerDraft(sessionId);
+    }
+  }
+
+  private async flushAllComposerDrafts(): Promise<void> {
+    if (this.hotExitMode !== "onExit") return;
+    if (this.activeSessionId) {
+      this.sessionComposerText.set(this.activeSessionId, this.composerInput.value);
+    }
+    const pendingIds = new Set<string>();
+    for (const sid of this.composerDraftTimers.keys()) {
+      if (this.isTemporarySession(sid)) {
+        this.discardComposerDraft(sid);
+      } else {
+        pendingIds.add(sid);
+      }
+    }
+    if (this.activeSessionId && !this.isTemporarySession(this.activeSessionId)) {
+      const snap = this.collectSessionComposerSnapshot(this.activeSessionId);
+      if (snap.text !== "" || snap.queue.length > 0) {
+        pendingIds.add(this.activeSessionId);
+      }
+    }
+    this.cancelPendingComposerDraftTimers();
+    this.syncUnsavedEditorCount();
+    const tasks: Promise<void>[] = [];
+    for (const sid of pendingIds) {
+      tasks.push(this.persistComposerDraftNow(sid));
+    }
+    for (const inflight of this.composerDraftInFlight.values()) {
+      tasks.push(inflight.catch(() => undefined));
+    }
+    if (tasks.length > 0) {
+      await Promise.all(tasks);
+    }
+  }
+
+  private discardComposerDraft(sessionId: string): void {
+    if (!sessionId) return;
+    const timer = this.composerDraftTimers.get(sessionId);
+    if (timer !== undefined) {
+      clearTimeout(timer);
+      this.composerDraftTimers.delete(sessionId);
+      this.syncUnsavedEditorCount();
+    }
+    this.composerDraftOnDisk.delete(sessionId);
+    this.composerDraftRestoredSessions.delete(sessionId);
+    const inFlight = this.composerDraftInFlight.get(sessionId);
+    const runDelete = async (): Promise<void> => {
+      if (inFlight) {
+        await inFlight.catch(() => undefined);
+      }
+      await rpc.composerDraftDelete(composerDraftKey(sessionId)).catch(() => undefined);
+    };
+    void runDelete();
+  }
+
+  private async maybeRestoreComposerDraft(sessionId: string): Promise<void> {
+    if (
+      !sessionId ||
+      !canPersistSessionComposerDraft(this.hotExitMode, this.isTemporarySession(sessionId))
+    ) {
+      return;
+    }
+    if (this.composerDraftRestoredSessions.has(sessionId)) return;
+    this.composerDraftRestoredSessions.add(sessionId);
+
+    const existingText =
+      sessionId === this.activeSessionId
+        ? this.composerInput.value
+        : (this.sessionComposerText.get(sessionId) ?? "");
+    if (existingText !== "") return;
+
+    let rec: ComposerDraftRecord | null = null;
+    try {
+      rec = await rpc.composerDraftLoad(composerDraftKey(sessionId));
+    } catch {
+      return;
+    }
+    if (!rec || (rec.text === "" && (!rec.queue || rec.queue.length === 0))) {
+      return;
+    }
+    if (!canPersistSessionComposerDraft(this.hotExitMode, this.isTemporarySession(sessionId))) {
+      if (this.isTemporarySession(sessionId)) {
+        this.discardComposerDraft(sessionId);
+      }
+      return;
+    }
+    const state = this.sessions.get(sessionId);
+    if (!state) return;
+
+    const liveText =
+      sessionId === this.activeSessionId
+        ? this.composerInput.value
+        : (this.sessionComposerText.get(sessionId) ?? "");
+    if (liveText !== "") return;
+
+    this.composerDraftOnDisk.add(sessionId);
+    let restoredAny = false;
+    if (rec.text !== "") {
+      this.sessionComposerText.set(sessionId, rec.text);
+      if (sessionId === this.activeSessionId) {
+        this.composerInput.value = rec.text;
+        this.syncComposerHeight();
+      }
+      restoredAny = true;
+    }
+    if (rec.queue && rec.queue.length > 0 && state.queued.length === 0) {
+      for (const item of rec.queue) {
+        if (item) {
+          state.queued.push({ text: item, images: [] });
+          restoredAny = true;
+        }
+      }
+    }
+    if (restoredAny && sessionId === this.activeSessionId) {
+      this.renderComposerControls();
+      if (this.toastBannerEl.hidden || !this.toastBannerEl.classList.contains("alert-danger")) {
+        this.showToast("Restored unsaved chat draft");
+      }
+    }
   }
 
   /**

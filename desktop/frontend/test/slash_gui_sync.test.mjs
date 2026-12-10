@@ -1,9 +1,11 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  matchSlashOp,
   normalizeOpPath,
   opAllowedMidTurn,
   opReplacesTranscript,
+  shouldBypassPaletteSelection,
   tuiOnlyOpNotice,
 } from "../src/slashops.ts";
 import { menuPositionAtPoint } from "../src/rowmenu.ts";
@@ -94,4 +96,45 @@ test("status carries hasPendingChanges through to the handle", () => {
     status: { mode: "agent", hasPendingChanges: false },
   });
   assert.equal(st.handle.status.hasPendingChanges, false);
+});
+
+test("shouldBypassPaletteSelection preserves multi-word slash filtering, Arrow navigation, and /run execution", () => {
+  const ops = [
+    desc("chat rename"),
+    desc("chat resume"),
+    desc("mode"),
+  ];
+
+  // Typing `/chat r` matches `/chat rename` and `/chat resume` by prefix -> must NOT bypass highlighted item.
+  const partialMatch = matchSlashOp("/chat r", ops);
+  assert.equal(Boolean(partialMatch && partialMatch.args !== ""), true);
+  assert.equal(
+    shouldBypassPaletteSelection(
+      "/chat r",
+      false,
+      [{ slashOp: "chat rename" }, { slashOp: "chat resume" }],
+      true,
+    ),
+    false,
+  );
+
+  // Explicit ArrowDown/ArrowUp navigation always runs the highlighted item.
+  assert.equal(
+    shouldBypassPaletteSelection("/mode ask", true, [{ slashOp: "mode" }], true),
+    false,
+  );
+
+  // Full command with custom args and no matching prefix runs directly.
+  assert.equal(
+    shouldBypassPaletteSelection("/chat rename my-title", false, [], true),
+    true,
+  );
+  assert.equal(
+    shouldBypassPaletteSelection("/mode ask", false, [{ slashOp: "mode" }], true),
+    true,
+  );
+
+  // Bare `/run` and `/run ls -la` have empty visibleItems in palette -> bypass to invokeSlashOp.
+  assert.equal(shouldBypassPaletteSelection("/run", false, [], false), true);
+  assert.equal(shouldBypassPaletteSelection("/run ls -la", false, [], true), true);
 });
