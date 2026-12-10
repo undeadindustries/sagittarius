@@ -247,7 +247,8 @@ type Service struct {
 	unsavedEditors atomic.Int32
 	forceQuit      atomic.Bool
 
-	hotExit *hotExitStore
+	hotExit        *hotExitStore
+	composerDrafts *composerDraftStore
 
 	transferMu sync.Mutex
 	dropTokens map[string]*dropTokenEntry
@@ -270,6 +271,7 @@ func New(launch LaunchFlags, version string) *Service {
 		pendingApprovals: make(map[string]string),
 	}
 	s.hotExit = newHotExitStore(s.currentNow)
+	s.composerDrafts = newComposerDraftStore(s.currentNow)
 	return s
 }
 
@@ -938,6 +940,15 @@ func (s *Service) DaemonInfo(ctx context.Context) (*protocol.DaemonDescriptor, e
 	return cli.DaemonInfo(ctx)
 }
 
+// AppCheckUpdate queries the daemon for available release updates.
+func (s *Service) AppCheckUpdate(ctx context.Context) (*protocol.AppCheckUpdateResult, error) {
+	cli, _, err := s.ensureClient(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return cli.AppCheckUpdate(ctx)
+}
+
 func (s *Service) ProjectList(ctx context.Context) (*protocol.ProjectListResult, error) {
 	cli, _, err := s.ensureClient(ctx)
 	if err != nil {
@@ -1338,10 +1349,10 @@ func (s *Service) ProvidersDiscover(ctx context.Context, sessionID, providerID s
 	return cli.ProvidersDiscover(ctx, sessionID, providerID)
 }
 
-func (s *Service) ProvidersCurate(ctx context.Context, p protocol.ProvidersCurateParams) error {
+func (s *Service) ProvidersCurate(ctx context.Context, p protocol.ProvidersCurateParams) (*protocol.ProvidersCurateResult, error) {
 	cli, _, err := s.ensureClient(ctx)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	return cli.ProvidersCurate(ctx, p)
 }

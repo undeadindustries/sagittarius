@@ -376,3 +376,39 @@ func TestSessionDeleteAndProjectForgetForwardParams(t *testing.T) {
 		t.Fatalf("SessionDelete live err = %v, want session_live", err)
 	}
 }
+
+func TestAppCheckUpdateAndProvidersCuratePassthrough(t *testing.T) {
+	t.Parallel()
+
+	wantUpd := protocol.AppCheckUpdateResult{
+		CurrentVersion:  "v0.29.7",
+		LatestVersion:   "v0.30.0",
+		UpdateAvailable: true,
+		ReleaseURL:      "https://github.com/undeadindustries/sagittarius/releases/tag/v0.30.0",
+	}
+	ctx, svc := newOpsFixture(t, protocol.MethodAppCheckUpdate, replyWith(wantUpd, 0))
+	gotUpd, err := svc.AppCheckUpdate(ctx)
+	if err != nil {
+		t.Fatalf("AppCheckUpdate: %v", err)
+	}
+	if *gotUpd != wantUpd {
+		t.Fatalf("AppCheckUpdate = %+v, want %+v", *gotUpd, wantUpd)
+	}
+
+	wantCurate := protocol.ProvidersCurateResult{
+		OK:           true,
+		CoercedModel: "gpt-4o",
+	}
+	ctx2, svc2 := newOpsFixture(t, protocol.MethodProvidersCurate, replyWith(wantCurate, 0))
+	gotCurate, err := svc2.ProvidersCurate(ctx2, protocol.ProvidersCurateParams{
+		SessionID:  opsTestSessionID,
+		ProviderID: "openrouter",
+		Models:     []string{"gpt-4o"},
+	})
+	if err != nil {
+		t.Fatalf("ProvidersCurate: %v", err)
+	}
+	if gotCurate.CoercedModel != "gpt-4o" || !gotCurate.OK {
+		t.Fatalf("ProvidersCurate = %+v, want %+v", *gotCurate, wantCurate)
+	}
+}

@@ -18,6 +18,9 @@ func setupApplicationMenu(app *application.App, win *application.WebviewWindow) 
 		appSub.Add("About Sagittarius").OnClick(func(_ *application.Context) {
 			app.Menu.ShowAbout()
 		})
+		appSub.Add("Check for Updates...").OnClick(func(_ *application.Context) {
+			focusAndEmitMenu(app, win, "app:check-updates")
+		})
 		appSub.AddSeparator()
 		appSub.Add("Settings...").SetAccelerator("CmdOrCtrl+,").OnClick(func(_ *application.Context) {
 			focusAndEmitMenu(app, win, "open-settings")
@@ -220,6 +223,13 @@ func setupApplicationMenu(app *application.App, win *application.WebviewWindow) 
 		}
 	})
 	menu.Append(application.NewMenuFromItems(application.NewWindowMenu()))
+
+	if runtime.GOOS != "darwin" {
+		helpMenu := menu.AddSubmenu("Help")
+		helpMenu.Add("Check for Updates...").OnClick(func(_ *application.Context) {
+			focusAndEmitMenu(app, win, "app:check-updates")
+		})
+	}
 
 	app.Menu.SetApplicationMenu(menu)
 }
