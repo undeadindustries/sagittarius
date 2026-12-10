@@ -649,6 +649,15 @@ func SettingsSchema(docs *Documents) []SettingDescriptor {
 			DefaultValue: fmtSchemaBool(EditorLSPEnabled(nil)),
 			Kind:         KindBool,
 		},
+		{
+			Key:          EditorMinimapKey,
+			Label:        "Code minimap (desktop)",
+			Description:  "Show code minimap in the desktop file editor (never, auto, always)",
+			DefaultValue: DefaultEditorMinimap,
+			Kind:         KindEnum,
+			Choices:      []string{EditorMinimapNever, EditorMinimapAuto, EditorMinimapAlways},
+			GlobalOnly:   true,
+		},
 
 		{Label: "MCP", Kind: KindHeader},
 		{

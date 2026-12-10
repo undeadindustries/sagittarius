@@ -548,6 +548,17 @@
     "defaultValue": "true"
   },
   {
+    "key": "editor.minimap",
+    "label": "Code minimap (desktop)",
+    "kind": "enum",
+    "defaultValue": "auto",
+    "choices": [
+      "never",
+      "auto",
+      "always"
+    ]
+  },
+  {
     "label": "MCP",
     "kind": "header"
   },

@@ -44,7 +44,7 @@ type DaemonTCPSettings struct {
 // IsGlobalOnlySettingKey reports whether key may only be read from and written
 // to global settings (~/.sagittarius/settings.json).
 func IsGlobalOnlySettingKey(key string) bool {
-	return key == BraveAPIKeySettingKey || key == FilesHotExitKey || strings.HasPrefix(key, "daemon.")
+	return key == BraveAPIKeySettingKey || key == FilesHotExitKey || key == EditorMinimapKey || strings.HasPrefix(key, "daemon.")
 }
 
 // ValidateDaemonTCPListen validates an explicit host:port bind address for the

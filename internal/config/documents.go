@@ -578,6 +578,12 @@ func mergeRaw(global, project map[string]json.RawMessage) map[string]json.RawMes
 			} else {
 				delete(merged, k)
 			}
+		case "editor":
+			if mergedEditor := mergeEditorRaw(global[k], v); len(mergedEditor) > 0 {
+				merged[k] = mergedEditor
+			} else {
+				delete(merged, k)
+			}
 		case "hooks":
 			merged[k] = mergeHooksRaw(global[k], v)
 		default:
@@ -598,9 +604,59 @@ func mergeFilesRaw(globalRaw, projectRaw json.RawMessage) json.RawMessage {
 	if err := json.Unmarshal(projectRaw, &pObj); err != nil {
 		return globalRaw
 	}
-	if _, hasHotExit := pObj["hotExit"]; hasHotExit {
+	var strippedHotExit bool
+	for k := range pObj {
+		if strings.EqualFold(k, "hotExit") {
+			delete(pObj, k)
+			strippedHotExit = true
+		}
+	}
+	if strippedHotExit {
 		slog.Warn("ignoring project settings field; files.hotExit is global-only")
-		delete(pObj, "hotExit")
+	}
+	var gObj map[string]json.RawMessage
+	if len(globalRaw) > 0 {
+		if err := json.Unmarshal(globalRaw, &gObj); err != nil {
+			gObj = nil
+		}
+	}
+	if len(gObj) == 0 && len(pObj) == 0 {
+		return nil
+	}
+	m := make(map[string]json.RawMessage, len(gObj)+len(pObj))
+	for k, v := range gObj {
+		m[k] = v
+	}
+	for k, v := range pObj {
+		m[k] = v
+	}
+	out, err := json.Marshal(m)
+	if err != nil {
+		return globalRaw
+	}
+	return out
+}
+
+// mergeEditorRaw shallow-merges two editor JSON objects while ignoring
+// global-only keys (editor.minimap) from project settings so a cloned repo
+// cannot override desktop-machine editor preferences.
+func mergeEditorRaw(globalRaw, projectRaw json.RawMessage) json.RawMessage {
+	if len(projectRaw) == 0 {
+		return globalRaw
+	}
+	var pObj map[string]json.RawMessage
+	if err := json.Unmarshal(projectRaw, &pObj); err != nil {
+		return globalRaw
+	}
+	var strippedMinimap bool
+	for k := range pObj {
+		if strings.EqualFold(k, "minimap") {
+			delete(pObj, k)
+			strippedMinimap = true
+		}
+	}
+	if strippedMinimap {
+		slog.Warn("ignoring project settings field; editor.minimap is global-only")
 	}
 	var gObj map[string]json.RawMessage
 	if len(globalRaw) > 0 {

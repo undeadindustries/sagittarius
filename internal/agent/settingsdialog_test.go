@@ -420,6 +420,7 @@ func TestApplyAndClearExpandedSettingsSchemaKeys(t *testing.T) {
 		{config.FilesHotExitKey, config.FilesHotExitOff},
 		{config.FilesAutoSaveKey, config.FilesAutoSaveAfterDelay},
 		{config.FilesAutoSaveDelayKey, "2500"},
+		{config.EditorMinimapKey, config.EditorMinimapAlways},
 	}
 	for _, tc := range cases {
 		t.Run(tc.key, func(t *testing.T) {
@@ -498,6 +499,29 @@ func TestScopedSettingsFilesHotExitGlobalOnly(t *testing.T) {
 	autoSaveEntry := mustEntry(t, projEntries, config.FilesAutoSaveKey)
 	if autoSaveEntry.ReadOnly || autoSaveEntry.Value != config.FilesAutoSaveAfterDelay {
 		t.Fatalf("project autoSave = %+v, want editable %q", autoSaveEntry, config.FilesAutoSaveAfterDelay)
+	}
+}
+
+func TestScopedSettingsEditorMinimapGlobalOnly(t *testing.T) {
+	docs := loadEmptyDocs(t)
+
+	if _, err := ApplyScopedSetting(t.Context(), docs, config.ScopeProject, 0, config.EditorMinimapKey, config.EditorMinimapNever); err == nil {
+		t.Fatal("expected error writing global-only editor.minimap to project scope")
+	}
+	if _, err := ClearScopedSetting(t.Context(), docs, config.ScopeProject, 0, config.EditorMinimapKey); err == nil {
+		t.Fatal("expected error clearing global-only editor.minimap in project scope")
+	}
+	if _, err := ApplyScopedSetting(t.Context(), docs, config.ScopeGlobal, 0, config.EditorMinimapKey, config.EditorMinimapNever); err != nil {
+		t.Fatalf("apply editor.minimap to global scope: %v", err)
+	}
+
+	projEntries := listSettings(docs, config.ScopeProject)
+	minimapEntry := mustEntry(t, projEntries, config.EditorMinimapKey)
+	if !minimapEntry.ReadOnly {
+		t.Fatal("expected editor.minimap to be ReadOnly in project scope")
+	}
+	if minimapEntry.MergedValue != config.EditorMinimapNever || !minimapEntry.Inherited {
+		t.Fatalf("project minimap = %+v, want inherited %q", minimapEntry, config.EditorMinimapNever)
 	}
 }
 

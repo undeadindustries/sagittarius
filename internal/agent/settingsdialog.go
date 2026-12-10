@@ -112,7 +112,7 @@ func listSettings(docs *config.Documents, scope config.SettingScope) []settingsd
 			entry.Value = readSettingScopeValue(scopeSettings, activeProvID, desc.Key)
 		}
 		switch {
-		case docs.IsDefined(config.ScopeProject, desc.Key):
+		case !desc.GlobalOnly && docs.IsDefined(config.ScopeProject, desc.Key):
 			entry.MergedValue = readSettingScopeValue(project, activeProvID, desc.Key)
 		case docs.IsDefined(config.ScopeGlobal, desc.Key):
 			entry.MergedValue = readSettingScopeValue(global, activeProvID, desc.Key)
@@ -192,6 +192,8 @@ func readSettingScopeValue(s *config.Settings, activeProviderID, key string) str
 		return s.Files().AutoSave
 	case config.FilesAutoSaveDelayKey:
 		return fmtPtrInt(s.Files().AutoSaveDelay)
+	case config.EditorMinimapKey:
+		return s.Editor().Minimap
 	case "security.projectBoundary.enforce":
 		return boundaryEnforce(s)
 	case "sagittarius.snapshots.enabled":
@@ -527,6 +529,12 @@ func applySettingValue(s *config.Settings, key, value string) error {
 			return err
 		}
 		return s.SetFilesAutoSaveDelay(ms)
+	case config.EditorMinimapKey:
+		v, err := config.ParseEditorMinimap(value)
+		if err != nil {
+			return err
+		}
+		return s.SetEditorMinimap(v)
 	case "security.projectBoundary.enforce":
 		b, err := strconv.ParseBool(value)
 		if err != nil {
@@ -1052,6 +1060,8 @@ func clearSettingValue(s *config.Settings, key string) error {
 		return s.ClearFilesField("autoSave")
 	case config.FilesAutoSaveDelayKey:
 		return s.ClearFilesField("autoSaveDelay")
+	case config.EditorMinimapKey:
+		return s.ClearEditorField("minimap")
 	case "security.projectBoundary.enforce":
 		if s.Security != nil && s.Security.ProjectBoundary != nil {
 			s.Security.ProjectBoundary.Enforce = nil
