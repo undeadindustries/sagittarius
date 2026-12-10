@@ -22,6 +22,9 @@ const (
 	MaxFSCopyEntries = 20000
 	// MaxFSCopyBytes caps total bytes duplicated in one recursive fs/copy call (4 GiB).
 	MaxFSCopyBytes = int64(4) * 1024 * 1024 * 1024
+	// LargeFSCopyConfirmBytes is the threshold above which fs/copyAcross returns
+	// NeedsConfirm: true unless ConfirmedLarge is set (500 MiB).
+	LargeFSCopyConfirmBytes = int64(500) * 1024 * 1024
 	// MaxFSWatchDirs caps expanded directories watched per workspace via fs/watch.
 	MaxFSWatchDirs = 128
 	// MaxFSWatchFiles caps open file paths watched (via parent directories) per workspace.
@@ -194,6 +197,43 @@ type FSCopyResult struct {
 	Entry  FSEntry `json:"entry"`
 	Copied int     `json:"copied"`
 	Bytes  int64   `json:"bytes"`
+}
+
+// FSCopyAcrossTrashedItem pairs a workspace-relative path with its project-trash
+// ID so callers can record undo/redo entries for replaced or cut items.
+type FSCopyAcrossTrashedItem struct {
+	Path    string `json:"path"`
+	TrashID string `json:"trashId"`
+}
+
+// FSCopyAcrossParams configures a daemon-side cross-workspace copy or cut
+// between two local workspaces or two workspaces on the same brain-remote host.
+type FSCopyAcrossParams struct {
+	SrcRef         FSRef    `json:"srcRef"`
+	SrcPaths       []string `json:"srcPaths"`
+	DstRef         FSRef    `json:"dstRef"`
+	DstDir         string   `json:"dstDir"`
+	Mode           string   `json:"mode"`                     // "copy" | "cut"
+	ConflictPolicy string   `json:"conflictPolicy,omitempty"` // "" | "ask" | "skip" | "keep_both" | "replace"
+	ConfirmedLarge bool     `json:"confirmedLarge,omitempty"`
+}
+
+// FSCopyAcrossResult summarizes a daemon-side cross-workspace copy or cut
+// operation, including confirmation gates, conflicts, created/replaced/trashed
+// paths, skipped entries, and any non-fatal per-file errors.
+type FSCopyAcrossResult struct {
+	NeedsConfirm     bool                      `json:"needsConfirm,omitempty"`
+	TotalBytes       int64                     `json:"totalBytes"`
+	TotalFiles       int                       `json:"totalFiles"`
+	Conflicts        []string                  `json:"conflicts,omitempty"`
+	CreatedPaths     []string                  `json:"createdPaths,omitempty"`
+	ReplacedItems    []FSCopyAcrossTrashedItem `json:"replacedItems,omitempty"`
+	TrashedSources   []FSCopyAcrossTrashedItem `json:"trashedSources,omitempty"`
+	SkippedSymlinks  []string                  `json:"skippedSymlinks,omitempty"`
+	SkippedConflicts []string                  `json:"skippedConflicts,omitempty"`
+	CopiedFiles      int                       `json:"copiedFiles"`
+	CopiedBytes      int64                     `json:"copiedBytes"`
+	Errors           []string                  `json:"errors,omitempty"`
 }
 
 // FSTrashParams moves workspace paths into <root>/.sagittarius/trash/<id>/

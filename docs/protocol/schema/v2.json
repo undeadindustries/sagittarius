@@ -235,6 +235,9 @@
         "fs": {
           "type": "boolean"
         },
+        "fsCopyAcross": {
+          "type": "boolean"
+        },
         "fsWatch": {
           "type": "boolean"
         },
@@ -1028,6 +1031,128 @@
           "type": "integer"
         }
       },
+      "type": "object"
+    },
+    "FSCopyAcrossParams": {
+      "additionalProperties": false,
+      "properties": {
+        "confirmedLarge": {
+          "type": "boolean"
+        },
+        "conflictPolicy": {
+          "type": "string"
+        },
+        "dstDir": {
+          "type": "string"
+        },
+        "dstRef": {
+          "$ref": "#/$defs/FSRef"
+        },
+        "mode": {
+          "type": "string"
+        },
+        "srcPaths": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "srcRef": {
+          "$ref": "#/$defs/FSRef"
+        }
+      },
+      "required": [
+        "dstDir",
+        "dstRef",
+        "mode",
+        "srcPaths",
+        "srcRef"
+      ],
+      "type": "object"
+    },
+    "FSCopyAcrossResult": {
+      "additionalProperties": false,
+      "properties": {
+        "conflicts": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "copiedBytes": {
+          "type": "integer"
+        },
+        "copiedFiles": {
+          "type": "integer"
+        },
+        "createdPaths": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "errors": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "needsConfirm": {
+          "type": "boolean"
+        },
+        "replacedItems": {
+          "items": {
+            "$ref": "#/$defs/FSCopyAcrossTrashedItem"
+          },
+          "type": "array"
+        },
+        "skippedConflicts": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "skippedSymlinks": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "totalBytes": {
+          "type": "integer"
+        },
+        "totalFiles": {
+          "type": "integer"
+        },
+        "trashedSources": {
+          "items": {
+            "$ref": "#/$defs/FSCopyAcrossTrashedItem"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "copiedBytes",
+        "copiedFiles",
+        "totalBytes",
+        "totalFiles"
+      ],
+      "type": "object"
+    },
+    "FSCopyAcrossTrashedItem": {
+      "additionalProperties": false,
+      "properties": {
+        "path": {
+          "type": "string"
+        },
+        "trashId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "path",
+        "trashId"
+      ],
       "type": "object"
     },
     "FSCopyParams": {

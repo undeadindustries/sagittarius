@@ -143,6 +143,7 @@ const (
 	MethodFSWriteAbort  = "fs/writeAbort"
 	MethodFSRename      = "fs/rename"
 	MethodFSCopy        = "fs/copy"
+	MethodFSCopyAcross  = "fs/copyAcross"
 	MethodFSTrash       = "fs/trash"
 	MethodFSRestore     = "fs/restore"
 	MethodFSTrashList   = "fs/trashList"

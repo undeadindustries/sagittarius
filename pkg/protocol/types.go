@@ -38,16 +38,17 @@ type DaemonDescriptor struct {
 
 // Capabilities advertises optional protocol features supported by a peer.
 type Capabilities struct {
-	Images     bool `json:"images,omitempty"`
-	Operations bool `json:"operations,omitempty"`
-	Settings   bool `json:"settings,omitempty"`
-	ToolHost   bool `json:"toolHost,omitempty"`
-	Overlays   bool `json:"overlays,omitempty"`
-	FS         bool `json:"fs,omitempty"`
-	FSWatch    bool `json:"fsWatch,omitempty"`
-	Changes    bool `json:"changes,omitempty"`
-	Terminal   bool `json:"terminal,omitempty"`
-	EditorLSP  bool `json:"editorLsp,omitempty"`
+	Images       bool `json:"images,omitempty"`
+	Operations   bool `json:"operations,omitempty"`
+	Settings     bool `json:"settings,omitempty"`
+	ToolHost     bool `json:"toolHost,omitempty"`
+	Overlays     bool `json:"overlays,omitempty"`
+	FS           bool `json:"fs,omitempty"`
+	FSCopyAcross bool `json:"fsCopyAcross,omitempty"`
+	FSWatch      bool `json:"fsWatch,omitempty"`
+	Changes      bool `json:"changes,omitempty"`
+	Terminal     bool `json:"terminal,omitempty"`
+	EditorLSP    bool `json:"editorLsp,omitempty"`
 }
 
 // InitializeParams is sent by the client as the first request on a connection.

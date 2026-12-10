@@ -136,6 +136,16 @@ func (c *Client) FSCopy(ctx context.Context, in protocol.FSCopyParams) (*protoco
 	return &out, nil
 }
 
+// FSCopyAcross copies or moves paths between two workspaces on the same host
+// without streaming payloads through the client.
+func (c *Client) FSCopyAcross(ctx context.Context, in protocol.FSCopyAcrossParams) (*protocol.FSCopyAcrossResult, error) {
+	var out protocol.FSCopyAcrossResult
+	if err := c.conn.Call(ctx, protocol.MethodFSCopyAcross, in, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
 // FSTrash moves workspace paths into <root>/.sagittarius/trash.
 func (c *Client) FSTrash(ctx context.Context, in protocol.FSTrashParams) (*protocol.FSTrashResult, error) {
 	var out protocol.FSTrashResult

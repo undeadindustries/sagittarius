@@ -14,6 +14,7 @@ import (
 
 	"github.com/undeadindustries/sagittarius/pkg/client"
 	"github.com/undeadindustries/sagittarius/pkg/protocol"
+	"github.com/undeadindustries/sagittarius/pkg/protocol/jsonrpc"
 )
 
 const (
@@ -132,7 +133,7 @@ func (s *Service) fsCopyAcrossWithLimits(ctx context.Context, in FsCopyAcrossPar
 		}
 	}
 
-	cli, _, err := s.ensureClient(ctx)
+	cli, initRes, err := s.ensureClient(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -152,6 +153,42 @@ func (s *Service) fsCopyAcrossWithLimits(ctx context.Context, in FsCopyAcrossPar
 			delete(s.uploadJobs, jobID)
 			s.transferMu.Unlock()
 		}()
+	}
+
+	// Fast path: when the daemon supports fs/copyAcross and both workspaces live
+	// on the same host (local->local or same brain-remote host), let the daemon
+	// stream directly between roots without chunking file payloads through the
+	// bridge. If the daemon declines (ErrMethodNotFound, e.g. same-host SSH),
+	// transparently fall back to chunked streaming below.
+	if initRes != nil && initRes.Capabilities.FSCopyAcross && isFastPathCopyAcrossEligible(in.SrcRef, in.DstRef) {
+		fastProg := &uploadProgressTracker{
+			svc:   s,
+			jobID: jobID,
+		}
+		fastProg.emitForce("")
+		fastRes, fastErr := cli.FSCopyAcross(transferCtx, protocol.FSCopyAcrossParams{
+			SrcRef:         in.SrcRef,
+			SrcPaths:       srcPaths,
+			DstRef:         in.DstRef,
+			DstDir:         dstDir,
+			Mode:           mode,
+			ConflictPolicy: policy,
+			ConfirmedLarge: in.ConfirmedLarge,
+		})
+		if fastErr == nil {
+			fastProg.totalFiles = fastRes.TotalFiles
+			fastProg.filesDone = fastRes.CopiedFiles
+			fastProg.totalBytes = fastRes.TotalBytes
+			fastProg.bytesSent = fastRes.CopiedBytes
+			fastProg.emitForce("")
+			return mapProtocolCopyAcrossResult(fastRes), nil
+		}
+		if isTransferCancelled(transferCtx, fastErr) {
+			return &FsCopyAcrossResult{Cancelled: true}, nil
+		}
+		if !client.IsRPCErrorCode(fastErr, jsonrpc.ErrMethodNotFound) {
+			return nil, fastErr
+		}
 	}
 
 	// Phase 1: Plan the transfer (stat/walk sources, skip symlinks, enforce caps).
@@ -908,4 +945,47 @@ func cleanWorkspaceRoot(raw string) string {
 		return ""
 	}
 	return path.Clean(filepath.ToSlash(trimmed))
+}
+
+func isFastPathCopyAcrossEligible(srcRef, dstRef protocol.FSRef) bool {
+	srcHost := strings.TrimSpace(srcRef.HostID)
+	dstHost := strings.TrimSpace(dstRef.HostID)
+	return (srcHost == "" && dstHost == "") || (srcHost != "" && srcHost == dstHost)
+}
+
+func mapProtocolCopyAcrossResult(in *protocol.FSCopyAcrossResult) *FsCopyAcrossResult {
+	if in == nil {
+		return &FsCopyAcrossResult{}
+	}
+	out := &FsCopyAcrossResult{
+		NeedsConfirm:     in.NeedsConfirm,
+		TotalBytes:       in.TotalBytes,
+		TotalFiles:       in.TotalFiles,
+		Conflicts:        in.Conflicts,
+		CreatedPaths:     in.CreatedPaths,
+		SkippedSymlinks:  in.SkippedSymlinks,
+		SkippedConflicts: in.SkippedConflicts,
+		CopiedFiles:      in.CopiedFiles,
+		CopiedBytes:      in.CopiedBytes,
+		Errors:           in.Errors,
+	}
+	if len(in.ReplacedItems) > 0 {
+		out.ReplacedItems = make([]FsCopyAcrossTrashedItem, len(in.ReplacedItems))
+		for i, it := range in.ReplacedItems {
+			out.ReplacedItems[i] = FsCopyAcrossTrashedItem{
+				Path:    it.Path,
+				TrashID: it.TrashID,
+			}
+		}
+	}
+	if len(in.TrashedSources) > 0 {
+		out.TrashedSources = make([]FsCopyAcrossTrashedItem, len(in.TrashedSources))
+		for i, it := range in.TrashedSources {
+			out.TrashedSources[i] = FsCopyAcrossTrashedItem{
+				Path:    it.Path,
+				TrashID: it.TrashID,
+			}
+		}
+	}
+	return out
 }

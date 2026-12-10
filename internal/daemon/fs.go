@@ -41,6 +41,7 @@ func (s *Server) registerFSHandlers(conn *jsonrpc.Conn) {
 	s.registerGuarded(conn, protocol.MethodFSWriteAbort, s.handleFSWriteAbort)
 	s.registerGuarded(conn, protocol.MethodFSRename, s.handleFSRename)
 	s.registerGuarded(conn, protocol.MethodFSCopy, s.handleFSCopy)
+	s.registerGuarded(conn, protocol.MethodFSCopyAcross, s.handleFSCopyAcross)
 	s.registerGuarded(conn, protocol.MethodFSTrash, s.handleFSTrash)
 	s.registerGuarded(conn, protocol.MethodFSRestore, s.handleFSRestore)
 	s.registerGuarded(conn, protocol.MethodFSTrashList, s.handleFSTrashList)

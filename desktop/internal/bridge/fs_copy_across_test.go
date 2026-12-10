@@ -50,15 +50,18 @@ type multiFSUpload struct {
 // inMemMultiFSDaemon simulates multiple local/remote workspaces over net.Pipe
 // for cross-workspace FsCopyAcross tests.
 type inMemMultiFSDaemon struct {
-	mu            sync.Mutex
-	workspaces    map[string]*multiFSWorkspace
-	uploads       map[string]*multiFSUpload
-	abortedIDs    []string
-	seq           int
-	chunkGateCh   chan struct{}
-	corruptHash   map[string]string // "wsKey|relPath" -> bogus hash override for cut mismatch tests
-	failWritePath map[string]bool   // "wsKey|relPath" -> force FSWriteBegin failure
-	maxHashBytes  int               // mirrors fsservice hash cap; defaults to protocol.MaxFSReadChunkBytes
+	mu                sync.Mutex
+	workspaces        map[string]*multiFSWorkspace
+	uploads           map[string]*multiFSUpload
+	abortedIDs        []string
+	seq               int
+	chunkGateCh       chan struct{}
+	corruptHash       map[string]string // "wsKey|relPath" -> bogus hash override for cut mismatch tests
+	failWritePath     map[string]bool   // "wsKey|relPath" -> force FSWriteBegin failure
+	maxHashBytes      int               // mirrors fsservice hash cap; defaults to protocol.MaxFSReadChunkBytes
+	copyAcrossCalls   int
+	writeBeginCalls   int
+	copyAcrossHandler func(ctx context.Context, in protocol.FSCopyAcrossParams) (*protocol.FSCopyAcrossResult, error)
 }
 
 func multiWSKey(ref protocol.FSRef) string {
@@ -349,6 +352,7 @@ func newInMemMultiFSDaemon(t *testing.T) (*inMemMultiFSDaemon, *client.Client) {
 		}
 		d.mu.Lock()
 		defer d.mu.Unlock()
+		d.writeBeginCalls++
 		ws := getWSLocked(in.Ref)
 		if d.failWritePath[multiWSKey(in.Ref)+"|"+in.Path] {
 			return nil, &jsonrpc.RPCError{Code: jsonrpc.ErrInternal, Message: "injected write failure: " + in.Path}
@@ -424,6 +428,21 @@ func newInMemMultiFSDaemon(t *testing.T) (*inMemMultiFSDaemon, *client.Client) {
 		d.abortedIDs = append(d.abortedIDs, in.UploadID)
 		d.mu.Unlock()
 		return protocol.OKResult{OK: true}, nil
+	})
+
+	srv.Handle(protocol.MethodFSCopyAcross, func(callCtx context.Context, raw json.RawMessage) (any, error) {
+		var in protocol.FSCopyAcrossParams
+		if err := json.Unmarshal(raw, &in); err != nil {
+			return nil, err
+		}
+		d.mu.Lock()
+		d.copyAcrossCalls++
+		h := d.copyAcrossHandler
+		d.mu.Unlock()
+		if h == nil {
+			return nil, &jsonrpc.RPCError{Code: jsonrpc.ErrMethodNotFound, Message: "fs/copyAcross not supported"}
+		}
+		return h(callCtx, in)
 	})
 
 	go func() {
@@ -1029,4 +1048,135 @@ func TestFsCopyAcrossCancelAbortsAndRollsBack(t *testing.T) {
 	if !src1StillThere || !src2StillThere {
 		t.Fatal("sources must remain untouched after cancelled cut")
 	}
+}
+
+func TestFsCopyAcrossDaemonFastPathAndFallback(t *testing.T) {
+	t.Parallel()
+
+	t.Run("delegates local->local to daemon fs/copyAcross when capability advertised", func(t *testing.T) {
+		t.Parallel()
+		daemon, cli := newInMemMultiFSDaemon(t)
+		srcRef := protocol.FSRef{Root: "/srv/src"}
+		dstRef := protocol.FSRef{Root: "/srv/dst"}
+
+		daemon.copyAcrossHandler = func(_ context.Context, in protocol.FSCopyAcrossParams) (*protocol.FSCopyAcrossResult, error) {
+			if in.Mode != "cut" || !slices.Equal(in.SrcPaths, []string{"doc.txt"}) {
+				t.Errorf("unexpected params: %+v", in)
+			}
+			return &protocol.FSCopyAcrossResult{
+				TotalBytes:     42,
+				TotalFiles:     1,
+				CreatedPaths:   []string{"out/doc.txt"},
+				ReplacedItems:  []protocol.FSCopyAcrossTrashedItem{{Path: "out/doc.txt", TrashID: "t-rep"}},
+				TrashedSources: []protocol.FSCopyAcrossTrashedItem{{Path: "doc.txt", TrashID: "t-src"}},
+				CopiedFiles:    1,
+				CopiedBytes:    42,
+			}, nil
+		}
+
+		svc := New(LaunchFlags{}, "test")
+		svc.AttachClientForTest(cli, protocol.InitializeResult{
+			ProtocolVersion: 2,
+			Capabilities:    protocol.Capabilities{FS: true, FSCopyAcross: true},
+		})
+
+		res, err := svc.FsCopyAcross(t.Context(), FsCopyAcrossParams{
+			JobID:          "fast-1",
+			SrcRef:         srcRef,
+			SrcPaths:       []string{"doc.txt"},
+			DstRef:         dstRef,
+			DstDir:         "out",
+			Mode:           "cut",
+			ConflictPolicy: "replace",
+		})
+		if err != nil {
+			t.Fatalf("FsCopyAcross fast path: %v", err)
+		}
+		if res.CopiedFiles != 1 || res.CopiedBytes != 42 || !slices.Equal(res.CreatedPaths, []string{"out/doc.txt"}) {
+			t.Fatalf("unexpected mapped result: %+v", res)
+		}
+		if len(res.ReplacedItems) != 1 || res.ReplacedItems[0].TrashID != "t-rep" {
+			t.Fatalf("ReplacedItems = %+v, want t-rep", res.ReplacedItems)
+		}
+		if len(res.TrashedSources) != 1 || res.TrashedSources[0].TrashID != "t-src" {
+			t.Fatalf("TrashedSources = %+v, want t-src", res.TrashedSources)
+		}
+		daemon.mu.Lock()
+		fastCalls := daemon.copyAcrossCalls
+		chunkCalls := daemon.writeBeginCalls
+		daemon.mu.Unlock()
+		if fastCalls != 1 || chunkCalls != 0 {
+			t.Fatalf("copyAcrossCalls=%d writeBeginCalls=%d, want 1 and 0", fastCalls, chunkCalls)
+		}
+	})
+
+	t.Run("falls back to chunked streaming when daemon returns ErrMethodNotFound", func(t *testing.T) {
+		t.Parallel()
+		daemon, cli := newInMemMultiFSDaemon(t)
+		srcRef := protocol.FSRef{HostID: "ssh-box", Root: "/srv/src"}
+		dstRef := protocol.FSRef{HostID: "ssh-box", Root: "/srv/dst"}
+		daemon.workspace(srcRef).files["a.txt"] = []byte("hello")
+		// copyAcrossHandler is nil -> server replies ErrMethodNotFound.
+
+		svc := New(LaunchFlags{}, "test")
+		svc.AttachClientForTest(cli, protocol.InitializeResult{
+			ProtocolVersion: 2,
+			Capabilities:    protocol.Capabilities{FS: true, FSCopyAcross: true},
+		})
+
+		res, err := svc.FsCopyAcross(t.Context(), FsCopyAcrossParams{
+			SrcRef:   srcRef,
+			SrcPaths: []string{"a.txt"},
+			DstRef:   dstRef,
+			Mode:     "copy",
+		})
+		if err != nil {
+			t.Fatalf("FsCopyAcross fallback: %v", err)
+		}
+		if res.CopiedFiles != 1 || len(res.Errors) != 0 {
+			t.Fatalf("unexpected fallback result: %+v", res)
+		}
+		daemon.mu.Lock()
+		fastCalls := daemon.copyAcrossCalls
+		chunkCalls := daemon.writeBeginCalls
+		got := string(daemon.workspaces[multiWSKey(dstRef)].files["a.txt"])
+		daemon.mu.Unlock()
+		if fastCalls != 1 || chunkCalls != 1 || got != "hello" {
+			t.Fatalf("fastCalls=%d chunkCalls=%d dst=%q, want 1, 1, hello", fastCalls, chunkCalls, got)
+		}
+	})
+
+	t.Run("skips fast path when hosts differ", func(t *testing.T) {
+		t.Parallel()
+		daemon, cli := newInMemMultiFSDaemon(t)
+		srcRef := protocol.FSRef{Root: "/srv/src"}
+		dstRef := protocol.FSRef{HostID: "remote-1", Root: "/srv/dst"}
+		daemon.workspace(srcRef).files["a.txt"] = []byte("cross")
+
+		svc := New(LaunchFlags{}, "test")
+		svc.AttachClientForTest(cli, protocol.InitializeResult{
+			ProtocolVersion: 2,
+			Capabilities:    protocol.Capabilities{FS: true, FSCopyAcross: true},
+		})
+
+		res, err := svc.FsCopyAcross(t.Context(), FsCopyAcrossParams{
+			SrcRef:   srcRef,
+			SrcPaths: []string{"a.txt"},
+			DstRef:   dstRef,
+			Mode:     "copy",
+		})
+		if err != nil {
+			t.Fatalf("FsCopyAcross cross-host: %v", err)
+		}
+		if res.CopiedFiles != 1 {
+			t.Fatalf("CopiedFiles = %d, want 1", res.CopiedFiles)
+		}
+		daemon.mu.Lock()
+		fastCalls := daemon.copyAcrossCalls
+		chunkCalls := daemon.writeBeginCalls
+		daemon.mu.Unlock()
+		if fastCalls != 0 || chunkCalls != 1 {
+			t.Fatalf("fastCalls=%d chunkCalls=%d, want 0 and 1", fastCalls, chunkCalls)
+		}
+	})
 }

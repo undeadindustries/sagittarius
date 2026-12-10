@@ -228,6 +228,7 @@ var daemonMethodPolicies = map[string]methodPolicy{
 	protocol.MethodFSWriteAbort:  {kind: policyCap, cap: tlsca.CapApprove},
 	protocol.MethodFSRename:      {kind: policyCap, cap: tlsca.CapApprove},
 	protocol.MethodFSCopy:        {kind: policyCap, cap: tlsca.CapApprove},
+	protocol.MethodFSCopyAcross:  {kind: policyCap, cap: tlsca.CapApprove},
 	protocol.MethodFSTrash:       {kind: policyCap, cap: tlsca.CapApprove},
 	protocol.MethodFSRestore:     {kind: policyCap, cap: tlsca.CapApprove},
 	protocol.MethodFSTrashPurge:  {kind: policyCap, cap: tlsca.CapApprove},
