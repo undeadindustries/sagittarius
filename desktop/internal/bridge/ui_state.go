@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -24,18 +25,30 @@ const (
 	maxWorkspaceOpenTabs  = 20
 	maxWorkspaceRecents   = 20
 	maxWorkspaceExpanded  = 500
+	maxWorkspaceGroups    = 2
+	minSplitRatio         = 0.2
+	maxSplitRatio         = 0.8
 	minPersistedPaneWidth = 160
 	maxPersistedPaneWidth = 4096
 )
 
+// WorkspaceGroupState persists one editor group's open tabs and active tab.
+type WorkspaceGroupState struct {
+	OpenTabs  []string `json:"openTabs,omitempty"`
+	ActiveTab string   `json:"activeTab,omitempty"`
+}
+
 // WorkspacePanelState persists per-workspace right-panel state. OpenTabs and
 // Recents preserve insertion/MRU order rather than sorting alphabetically.
 type WorkspacePanelState struct {
-	OpenTabs  []string `json:"openTabs,omitempty"`
-	ActiveTab string   `json:"activeTab,omitempty"`
-	Expanded  []string `json:"expanded,omitempty"`
-	Recents   []string `json:"recents,omitempty"`
-	LastUsed  int64    `json:"lastUsed,omitempty"`
+	OpenTabs     []string              `json:"openTabs,omitempty"`
+	ActiveTab    string                `json:"activeTab,omitempty"`
+	Expanded     []string              `json:"expanded,omitempty"`
+	Recents      []string              `json:"recents,omitempty"`
+	LastUsed     int64                 `json:"lastUsed,omitempty"`
+	Groups       []WorkspaceGroupState `json:"groups,omitempty"`
+	SplitRatio   float64               `json:"splitRatio,omitempty"`
+	FocusedGroup int                   `json:"focusedGroup,omitempty"`
 }
 
 // PanelUIState persists right-panel geometry and per-workspace explorer state.
@@ -158,12 +171,16 @@ func normalizePanelState(in *PanelUIState) *PanelUIState {
 			if k == "" {
 				continue
 			}
+			normGroups := normalizeWorkspaceGroups(ws.Groups)
 			normWS := WorkspacePanelState{
-				OpenTabs:  normalizeOrderedList(ws.OpenTabs, maxWorkspaceOpenTabs),
-				ActiveTab: strings.TrimSpace(ws.ActiveTab),
-				Expanded:  normalizeCappedSortedList(ws.Expanded, maxWorkspaceExpanded),
-				Recents:   normalizeOrderedList(ws.Recents, maxWorkspaceRecents),
-				LastUsed:  max(int64(0), ws.LastUsed),
+				OpenTabs:     normalizeOrderedList(ws.OpenTabs, maxWorkspaceOpenTabs),
+				ActiveTab:    strings.TrimSpace(ws.ActiveTab),
+				Expanded:     normalizeCappedSortedList(ws.Expanded, maxWorkspaceExpanded),
+				Recents:      normalizeOrderedList(ws.Recents, maxWorkspaceRecents),
+				LastUsed:     max(int64(0), ws.LastUsed),
+				Groups:       normGroups,
+				SplitRatio:   clampSplitRatio(ws.SplitRatio),
+				FocusedGroup: clampFocusedGroup(ws.FocusedGroup, len(normGroups)),
 			}
 			items = append(items, keyedWS{key: k, ws: normWS})
 		}
@@ -199,6 +216,41 @@ func clampPersistedWidth(px int) int {
 		return maxPersistedPaneWidth
 	}
 	return px
+}
+
+func normalizeWorkspaceGroups(in []WorkspaceGroupState) []WorkspaceGroupState {
+	if len(in) == 0 {
+		return nil
+	}
+	n := min(len(in), maxWorkspaceGroups)
+	out := make([]WorkspaceGroupState, 0, n)
+	for _, g := range in[:n] {
+		out = append(out, WorkspaceGroupState{
+			OpenTabs:  normalizeOrderedList(g.OpenTabs, maxWorkspaceOpenTabs),
+			ActiveTab: strings.TrimSpace(g.ActiveTab),
+		})
+	}
+	return out
+}
+
+func clampSplitRatio(ratio float64) float64 {
+	if ratio == 0 || math.IsNaN(ratio) || math.IsInf(ratio, 0) {
+		return 0
+	}
+	if ratio < minSplitRatio {
+		return minSplitRatio
+	}
+	if ratio > maxSplitRatio {
+		return maxSplitRatio
+	}
+	return ratio
+}
+
+func clampFocusedGroup(focused, groupCount int) int {
+	if focused < 0 || focused >= groupCount || focused >= maxWorkspaceGroups {
+		return 0
+	}
+	return focused
 }
 
 func normalizeOrderedList(in []string, capCount int) []string {

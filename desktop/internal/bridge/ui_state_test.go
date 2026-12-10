@@ -2,6 +2,7 @@ package bridge
 
 import (
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"slices"
@@ -174,4 +175,149 @@ func TestUIStateLegacyMigration(t *testing.T) {
 	if !slices.Equal(reloaded.CollapsedProjects, []string{"/srv/proj-b"}) {
 		t.Fatalf("reloaded CollapsedProjects = %v, want [/srv/proj-b]", reloaded.CollapsedProjects)
 	}
+}
+
+func TestUIStateSplitEditorPersistence(t *testing.T) {
+	t.Run("backward compat when groups omitted", func(t *testing.T) {
+		home := t.TempDir()
+		t.Setenv(sagittariusHomeEnv, home)
+		svc := New(LaunchFlags{}, "test")
+
+		if err := svc.SaveUIState(DesktopUIState{
+			Panel: &PanelUIState{
+				Workspaces: map[string]WorkspacePanelState{
+					"/proj/legacy": {
+						OpenTabs:  []string{"file:a.go", "file:b.go"},
+						ActiveTab: " file:b.go ",
+						LastUsed:  10,
+					},
+				},
+			},
+		}); err != nil {
+			t.Fatalf("SaveUIState: %v", err)
+		}
+
+		got := svc.loadUIState()
+		ws := got.Panel.Workspaces["/proj/legacy"]
+		if !slices.Equal(ws.OpenTabs, []string{"file:a.go", "file:b.go"}) {
+			t.Fatalf("OpenTabs = %v, want [file:a.go file:b.go]", ws.OpenTabs)
+		}
+		if ws.ActiveTab != "file:b.go" {
+			t.Fatalf("ActiveTab = %q, want file:b.go", ws.ActiveTab)
+		}
+		if ws.Groups != nil {
+			t.Fatalf("Groups = %+v, want nil", ws.Groups)
+		}
+		if ws.SplitRatio != 0 || ws.FocusedGroup != 0 {
+			t.Fatalf("SplitRatio=%v FocusedGroup=%d, want 0/0", ws.SplitRatio, ws.FocusedGroup)
+		}
+	})
+
+	t.Run("group cap and per-group tab cap", func(t *testing.T) {
+		home := t.TempDir()
+		t.Setenv(sagittariusHomeEnv, home)
+		svc := New(LaunchFlags{}, "test")
+
+		manyTabs := make([]string, 0, maxWorkspaceOpenTabs+5)
+		for i := range maxWorkspaceOpenTabs + 5 {
+			manyTabs = append(manyTabs, fmt.Sprintf("file:f%02d.go", i))
+		}
+		manyTabs = append([]string{"file:f00.go", "  "}, manyTabs...)
+
+		if err := svc.SaveUIState(DesktopUIState{
+			Panel: &PanelUIState{
+				Workspaces: map[string]WorkspacePanelState{
+					"/proj/split": {
+						Groups: []WorkspaceGroupState{
+							{OpenTabs: manyTabs, ActiveTab: " file:f01.go "},
+							{OpenTabs: []string{"file:z.go", "file:a.go", "file:z.go"}, ActiveTab: "file:z.go"},
+							{OpenTabs: []string{"file:dropped.go"}, ActiveTab: "file:dropped.go"},
+						},
+						SplitRatio:   0.6,
+						FocusedGroup: 1,
+						LastUsed:     20,
+					},
+				},
+			},
+		}); err != nil {
+			t.Fatalf("SaveUIState: %v", err)
+		}
+
+		got := svc.loadUIState()
+		ws := got.Panel.Workspaces["/proj/split"]
+		if len(ws.Groups) != maxWorkspaceGroups {
+			t.Fatalf("len(Groups) = %d, want %d", len(ws.Groups), maxWorkspaceGroups)
+		}
+		if len(ws.Groups[0].OpenTabs) != maxWorkspaceOpenTabs {
+			t.Fatalf("len(Groups[0].OpenTabs) = %d, want %d", len(ws.Groups[0].OpenTabs), maxWorkspaceOpenTabs)
+		}
+		if ws.Groups[0].ActiveTab != "file:f01.go" {
+			t.Fatalf("Groups[0].ActiveTab = %q, want file:f01.go", ws.Groups[0].ActiveTab)
+		}
+		if !slices.Equal(ws.Groups[1].OpenTabs, []string{"file:z.go", "file:a.go"}) {
+			t.Fatalf("Groups[1].OpenTabs = %v, want [file:z.go file:a.go]", ws.Groups[1].OpenTabs)
+		}
+		if ws.SplitRatio != 0.6 {
+			t.Fatalf("SplitRatio = %v, want 0.6", ws.SplitRatio)
+		}
+		if ws.FocusedGroup != 1 {
+			t.Fatalf("FocusedGroup = %d, want 1", ws.FocusedGroup)
+		}
+	})
+
+	t.Run("splitRatio and focusedGroup clamping", func(t *testing.T) {
+		cases := []struct {
+			name        string
+			ratio       float64
+			wantRatio   float64
+			groups      []WorkspaceGroupState
+			focused     int
+			wantFocused int
+		}{
+			{name: "unset ratio stays 0", ratio: 0, wantRatio: 0, groups: nil, focused: 1, wantFocused: 0},
+			{name: "too small clamps to min", ratio: 0.05, wantRatio: minSplitRatio, groups: []WorkspaceGroupState{{}, {}}, focused: 1, wantFocused: 1},
+			{name: "too large clamps to max", ratio: 0.95, wantRatio: maxSplitRatio, groups: []WorkspaceGroupState{{}, {}}, focused: 2, wantFocused: 0},
+			{name: "negative ratio clamps to min", ratio: -0.5, wantRatio: minSplitRatio, groups: []WorkspaceGroupState{{}}, focused: -1, wantFocused: 0},
+			{name: "NaN resets to 0", ratio: math.NaN(), wantRatio: 0, groups: []WorkspaceGroupState{{}}, focused: 1, wantFocused: 0},
+			{name: "+Inf resets to 0", ratio: math.Inf(1), wantRatio: 0, groups: []WorkspaceGroupState{{}, {}}, focused: 0, wantFocused: 0},
+			{name: "-Inf resets to 0", ratio: math.Inf(-1), wantRatio: 0, groups: []WorkspaceGroupState{{}, {}}, focused: 1, wantFocused: 1},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				norm := normalizePanelState(&PanelUIState{
+					Workspaces: map[string]WorkspacePanelState{
+						"/proj": {
+							Groups:       tc.groups,
+							SplitRatio:   tc.ratio,
+							FocusedGroup: tc.focused,
+						},
+					},
+				})
+				ws := norm.Workspaces["/proj"]
+				if ws.SplitRatio != tc.wantRatio {
+					t.Errorf("SplitRatio = %v, want %v", ws.SplitRatio, tc.wantRatio)
+				}
+				if ws.FocusedGroup != tc.wantFocused {
+					t.Errorf("FocusedGroup = %d, want %d", ws.FocusedGroup, tc.wantFocused)
+				}
+			})
+		}
+
+		// SaveUIState with NaN must succeed because normalizeUIState runs before JSON encoding.
+		home := t.TempDir()
+		t.Setenv(sagittariusHomeEnv, home)
+		svc := New(LaunchFlags{}, "test")
+		if err := svc.SaveUIState(DesktopUIState{
+			Panel: &PanelUIState{
+				Workspaces: map[string]WorkspacePanelState{
+					"/proj/nan": {SplitRatio: math.NaN()},
+				},
+			},
+		}); err != nil {
+			t.Fatalf("SaveUIState with NaN SplitRatio: %v", err)
+		}
+		if got := svc.loadUIState().Panel.Workspaces["/proj/nan"].SplitRatio; got != 0 {
+			t.Fatalf("reloaded NaN SplitRatio = %v, want 0", got)
+		}
+	})
 }

@@ -178,6 +178,9 @@ func setupApplicationMenu(app *application.App, win *application.WebviewWindow) 
 	viewMenu.Add("Review Changes").SetAccelerator("CmdOrCtrl+Shift+G").OnClick(func(_ *application.Context) {
 		focusAndEmitMenu(app, win, "focus-changes")
 	})
+	viewMenu.Add("Split Editor").SetAccelerator("CmdOrCtrl+\\").OnClick(func(_ *application.Context) {
+		focusAndEmitMenu(app, win, "view:split-editor")
+	})
 	viewMenu.Add("Toggle Terminal").SetAccelerator("Ctrl+`").OnClick(func(_ *application.Context) {
 		focusAndEmitMenu(app, win, "focus-terminal")
 	})
