@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -226,7 +227,7 @@ func lspTestSpawn(conn *jsonrpc.Conn, connID, root, server string, releases *ato
 		conn:    conn,
 		root:    root,
 		command: fakeLSPCommand,
-		filter:  newLSPFilter(root, "", nil),
+		filter:  newLSPFilter(root, "", runtime.GOOS == "windows", nil),
 		release: func() {
 			if releases != nil {
 				releases.Add(1)
@@ -305,12 +306,12 @@ func TestEditorLSPRoundTripAndGracefulStop(t *testing.T) {
 	if err != nil {
 		t.Fatalf("decode initialize params: %v", err)
 	}
-	if initParams["rootUri"] != lspPathToURI(root) || initParams["processId"] != nil {
+	if initParams["rootUri"] != lspPathToURI(root, runtime.GOOS == "windows") || initParams["processId"] != nil {
 		t.Fatalf("server saw unforced initialize: %v", initParams)
 	}
 
 	mustSend(t, sess, `{"jsonrpc":"2.0","method":"initialized","params":{}}`)
-	uri := lspPathToURI(filepath.Join(root, "a.go"))
+	uri := lspPathToURI(filepath.Join(root, "a.go"), runtime.GOOS == "windows")
 	mustSend(t, sess, `{"jsonrpc":"2.0","id":2,"method":"textDocument/hover","params":{"textDocument":{"uri":"`+uri+`"},"position":{"line":0,"character":0}}}`)
 	waitLSPEvent(t, events, isLSPMessageContaining(sess.id, "fake hover"))
 
@@ -476,7 +477,7 @@ func TestEditorLSPViolationKills(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Start: %v", err)
 	}
-	outside := lspPathToURI(filepath.Join(filepath.Dir(root), "elsewhere", "a.go"))
+	outside := lspPathToURI(filepath.Join(filepath.Dir(root), "elsewhere", "a.go"), runtime.GOOS == "windows")
 	mustSend(t, sess, didOpen(outside))
 	ev := waitLSPEvent(t, events, isLSPExit(sess.id))
 	if ev.LSPReason != protocol.LSPExitViolation {
@@ -542,8 +543,8 @@ func TestEditorLSPCapAndLRUEviction(t *testing.T) {
 	}
 
 	// With every slot holding open documents, a new server is refused.
-	mustSend(t, a, didOpen(lspPathToURI(filepath.Join(root, "a.go"))))
-	mustSend(t, c, didOpen(lspPathToURI(filepath.Join(root, "c.go"))))
+	mustSend(t, a, didOpen(lspPathToURI(filepath.Join(root, "a.go"), runtime.GOOS == "windows")))
+	mustSend(t, c, didOpen(lspPathToURI(filepath.Join(root, "c.go"), runtime.GOOS == "windows")))
 	_, err = m.Start(ctx, lspTestSpawn(conn, "c1", root, "d", nil))
 	var rpcErr *jsonrpc.RPCError
 	if !errors.As(err, &rpcErr) || rpcErr.Code != protocol.ErrCodeLSPLimit {
@@ -563,7 +564,7 @@ func TestEditorLSPIdleStop(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Start: %v", err)
 	}
-	uri := lspPathToURI(filepath.Join(root, "a.go"))
+	uri := lspPathToURI(filepath.Join(root, "a.go"), runtime.GOOS == "windows")
 	mustSend(t, sess, didOpen(uri))
 	time.Sleep(3 * m.idleTimeout)
 	if sess.isTerminating() {
@@ -751,7 +752,7 @@ func TestEditorLSPOversizeServerMessagesKeepSession(t *testing.T) {
 	}
 	mustSend(t, sess, lspTestInitialize)
 	waitLSPEvent(t, events, isLSPMessageContaining(sess.id, "hoverProvider"))
-	uri := lspPathToURI(filepath.Join(root, "a.go"))
+	uri := lspPathToURI(filepath.Join(root, "a.go"), runtime.GOOS == "windows")
 	pos := `"params":{"textDocument":{"uri":"` + uri + `"},"position":{"line":0,"character":0}}`
 	mustSend(t, sess, `{"jsonrpc":"2.0","id":7,"method":"textDocument/definition",`+pos+`}`)
 

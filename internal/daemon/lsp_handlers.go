@@ -135,7 +135,7 @@ func (s *Server) handleLSPStart(ctx context.Context, conn *jsonrpc.Conn, connID 
 	if err != nil {
 		return nil, &jsonrpc.RPCError{Code: protocol.ErrCodeWorkspaceReq, Message: err.Error()}
 	}
-	filter := newLSPFilter(w.Root(), ws.Root, w.ResolvePath)
+	filter := newLSPFilter(w.Root(), ws.Root, tools.HostTargetOS(host) == "windows", w.ResolvePath)
 	sess, err := s.editorLSP.Start(ctx, editorLSPSpawn{
 		key:      key,
 		conn:     conn,

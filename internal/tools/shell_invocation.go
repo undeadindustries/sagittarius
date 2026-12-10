@@ -42,13 +42,13 @@ type shellInvocation struct {
 	Args []string
 }
 
-// hostTargetOS returns the GOOS of the machine that executes commands for h.
+// HostTargetOS returns the GOOS of the machine that executes commands for h.
 // LocalHost answers from runtime.GOOS without resolving the login-shell
 // environment. Other hosts report the OS captured at connect time; when that
 // is unavailable the result is "", which callers treat as POSIX because every
 // non-local host Sagittarius ships (the SSH proxy) is reached over a POSIX
 // transport.
-func hostTargetOS(h Host) string {
+func HostTargetOS(h Host) string {
 	switch h.(type) {
 	case nil, LocalHost, *LocalHost:
 		return runtime.GOOS
@@ -58,6 +58,10 @@ func hostTargetOS(h Host) string {
 		return ""
 	}
 	return strings.TrimSpace(info.OS)
+}
+
+func hostTargetOS(h Host) string {
+	return HostTargetOS(h)
 }
 
 // posixShellInvocation wraps command so bash records the PIDs of any jobs it

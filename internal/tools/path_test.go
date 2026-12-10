@@ -1,10 +1,13 @@
 package tools
 
 import (
+	"context"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestResolvePathSymlinks(t *testing.T) {
@@ -139,6 +142,138 @@ func TestNewWorkspaceRejectsEmptyAndRelativeInput(t *testing.T) {
 			}
 			if !strings.Contains(err.Error(), tc.errContains) {
 				t.Fatalf("NewWorkspace(%q) error = %q, want substring %q", tc.input, err.Error(), tc.errContains)
+			}
+		})
+	}
+}
+
+type fakePOSIXFileInfo struct {
+	name string
+	dir  bool
+}
+
+func (f fakePOSIXFileInfo) Name() string { return f.name }
+func (f fakePOSIXFileInfo) Size() int64  { return 0 }
+func (f fakePOSIXFileInfo) Mode() fs.FileMode {
+	if f.dir {
+		return fs.ModeDir | 0o755
+	}
+	return 0o644
+}
+func (f fakePOSIXFileInfo) ModTime() time.Time { return time.Time{} }
+func (f fakePOSIXFileInfo) IsDir() bool        { return f.dir }
+func (f fakePOSIXFileInfo) Sys() any           { return nil }
+
+// fakePOSIXRemoteHost models a remote Linux host reached from any daemon OS,
+// including Windows, so Workspace POSIX path handling is tested without SSH.
+type fakePOSIXRemoteHost struct {
+	LocalHost
+	dirs     map[string]bool
+	files    map[string]bool
+	symlinks map[string]string
+}
+
+func (h *fakePOSIXRemoteHost) Info(context.Context) (HostInfo, error) {
+	return HostInfo{OS: "linux", IsRemote: true, HostID: "fake-linux"}, nil
+}
+
+func (h *fakePOSIXRemoteHost) Stat(p string) (fs.FileInfo, error) {
+	if target, ok := h.symlinks[p]; ok {
+		p = target
+	}
+	if h.dirs[p] {
+		return fakePOSIXFileInfo{name: p, dir: true}, nil
+	}
+	if h.files[p] {
+		return fakePOSIXFileInfo{name: p, dir: false}, nil
+	}
+	return nil, fs.ErrNotExist
+}
+
+func (h *fakePOSIXRemoteHost) Lstat(p string) (fs.FileInfo, error) {
+	if _, ok := h.symlinks[p]; ok {
+		return fakePOSIXFileInfo{name: p, dir: false}, nil
+	}
+	return h.Stat(p)
+}
+
+func (h *fakePOSIXRemoteHost) EvalSymlinks(p string) (string, error) {
+	if target, ok := h.symlinks[p]; ok {
+		return target, nil
+	}
+	if h.dirs[p] || h.files[p] {
+		return p, nil
+	}
+	return "", fs.ErrNotExist
+}
+
+func TestWorkspacePOSIXRemoteHost(t *testing.T) {
+	host := &fakePOSIXRemoteHost{
+		dirs: map[string]bool{
+			"/srv/proj":        true,
+			"/srv/proj/pkg":    true,
+			"/srv/proj/target": true,
+			"/etc":             true,
+		},
+		files: map[string]bool{
+			"/srv/proj/pkg/a.go": true,
+			"/etc/passwd":        true,
+		},
+		symlinks: map[string]string{
+			"/srv/proj/link_in":  "/srv/proj/target",
+			"/srv/proj/link_out": "/etc",
+		},
+	}
+
+	ws, err := NewWorkspace("/srv/proj", host)
+	if err != nil {
+		t.Fatalf("NewWorkspace(/srv/proj, fakePOSIXRemoteHost): %v", err)
+	}
+	if ws.Root() != "/srv/proj" {
+		t.Fatalf("ws.Root() = %q, want /srv/proj", ws.Root())
+	}
+
+	tests := []struct {
+		name        string
+		input       string
+		wantAbs     string
+		wantRel     string
+		errContains string
+	}{
+		{name: "relative existing file", input: "pkg/a.go", wantAbs: "/srv/proj/pkg/a.go", wantRel: "pkg/a.go"},
+		{name: "absolute existing file", input: "/srv/proj/pkg/a.go", wantAbs: "/srv/proj/pkg/a.go", wantRel: "pkg/a.go"},
+		{name: "nonexistent nested file", input: "pkg/sub/new.go", wantAbs: "/srv/proj/pkg/sub/new.go", wantRel: "pkg/sub/new.go"},
+		{name: "root itself", input: "/srv/proj", wantAbs: "/srv/proj", wantRel: "."},
+		{name: "symlink inside root", input: "link_in/new.go", wantAbs: "/srv/proj/target/new.go", wantRel: "target/new.go"},
+		{name: "symlink outside root", input: "link_out/passwd", errContains: "resolves outside the trusted workspace"},
+		{name: "dot-dot escape", input: "../etc/passwd", errContains: "outside the trusted workspace"},
+		{name: "sibling prefix escape", input: "/srv/project2/a.go", errContains: "outside the trusted workspace"},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			gotAbs, err := ws.ResolvePath(tc.input)
+			if tc.errContains != "" {
+				if err == nil {
+					t.Fatalf("ResolvePath(%q) = %q, want error containing %q", tc.input, gotAbs, tc.errContains)
+				}
+				if !strings.Contains(err.Error(), tc.errContains) {
+					t.Fatalf("ResolvePath(%q) error = %q, want substring %q", tc.input, err.Error(), tc.errContains)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("ResolvePath(%q) unexpected error: %v", tc.input, err)
+			}
+			if gotAbs != tc.wantAbs {
+				t.Fatalf("ResolvePath(%q) = %q, want %q", tc.input, gotAbs, tc.wantAbs)
+			}
+			gotRel, err := ws.RelativePath(tc.input)
+			if err != nil {
+				t.Fatalf("RelativePath(%q) unexpected error: %v", tc.input, err)
+			}
+			if gotRel != tc.wantRel {
+				t.Fatalf("RelativePath(%q) = %q, want %q", tc.input, gotRel, tc.wantRel)
 			}
 		})
 	}

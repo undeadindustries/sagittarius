@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
+	"path"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -29,8 +30,9 @@ var (
 // Workspace is the trusted root directory and execution host for path
 // validation and tool I/O.
 type Workspace struct {
-	root string
-	host Host
+	root  string
+	host  Host
+	posix bool
 }
 
 // NewWorkspace resolves and validates workDir as the trusted workspace root.
@@ -41,22 +43,35 @@ func NewWorkspace(workDir string, hosts ...Host) (*Workspace, error) {
 	if workDir == "" {
 		return nil, fmt.Errorf("workspace: work directory is required")
 	}
-	if !filepath.IsAbs(workDir) {
-		return nil, fmt.Errorf("workspace: work directory %q must be an absolute path", workDir)
-	}
 	var h Host
 	if len(hosts) > 0 && hosts[0] != nil {
 		h = hosts[0]
 	} else {
 		h = LocalHost{}
 	}
-	clean := filepath.Clean(workDir)
+	posix := HostTargetOS(h) != targetOSWindows
+	if posix {
+		if !path.IsAbs(workDir) {
+			return nil, fmt.Errorf("workspace: work directory %q must be an absolute path", workDir)
+		}
+	} else if !filepath.IsAbs(workDir) {
+		return nil, fmt.Errorf("workspace: work directory %q must be an absolute path", workDir)
+	}
+	var clean string
+	if posix {
+		clean = path.Clean(workDir)
+	} else {
+		clean = filepath.Clean(workDir)
+	}
 	real, err := h.EvalSymlinks(clean)
 	if err != nil {
 		if !errors.Is(err, fs.ErrNotExist) {
 			return nil, fmt.Errorf("workspace: eval symlinks: %w", err)
 		}
 		real = clean
+	}
+	if posix {
+		real = path.Clean(real)
 	}
 	info, err := h.Stat(real)
 	if err != nil {
@@ -65,7 +80,7 @@ func NewWorkspace(workDir string, hosts ...Host) (*Workspace, error) {
 	if !info.IsDir() {
 		return nil, fmt.Errorf("workspace: %s is not a directory", real)
 	}
-	return &Workspace{root: real, host: h}, nil
+	return &Workspace{root: real, host: h, posix: posix}, nil
 }
 
 // Root returns the absolute trusted workspace path.
@@ -90,23 +105,30 @@ func (w *Workspace) ResolvePath(pathStr string) (string, error) {
 	if err := validatePathString(pathStr); err != nil {
 		return "", err
 	}
-	if hostTargetOS(w.Host()) == targetOSWindows {
+	if !w.posix {
 		if err := validateWindowsPath(pathStr); err != nil {
 			return "", err
 		}
 	}
 
 	abs := pathStr
-	if !filepath.IsAbs(pathStr) {
-		abs = filepath.Join(w.root, pathStr)
+	if w.posix {
+		if !path.IsAbs(pathStr) {
+			abs = path.Join(w.root, pathStr)
+		}
+		abs = path.Clean(abs)
+	} else {
+		if !filepath.IsAbs(pathStr) {
+			abs = filepath.Join(w.root, pathStr)
+		}
+		abs = filepath.Clean(abs)
 	}
-	abs = filepath.Clean(abs)
 
 	if !w.isWithinRoot(abs) {
 		return "", fmt.Errorf("path %q is outside the trusted workspace", pathStr)
 	}
 
-	real, err := resolveExistingPrefix(w.Host(), abs)
+	real, err := resolveExistingPrefixForOS(w.Host(), abs, w.posix)
 	if err != nil {
 		return "", fmt.Errorf("resolve symlinks: %w", err)
 	}
@@ -123,9 +145,13 @@ func (w *Workspace) ResolvePath(pathStr string) (string, error) {
 // resolves symlinks on that ancestor, appends the remaining non-existent components,
 // and repeats until all existing symlink components have been fully resolved.
 func resolveExistingPrefix(h Host, abs string) (string, error) {
+	return resolveExistingPrefixForOS(h, abs, HostTargetOS(h) != targetOSWindows)
+}
+
+func resolveExistingPrefixForOS(h Host, abs string, posix bool) (string, error) {
 	current := abs
 	for range 255 {
-		next, changed, err := resolveOneExistingPrefix(h, current)
+		next, changed, err := resolveOneExistingPrefix(h, current, posix)
 		if err != nil {
 			return "", err
 		}
@@ -137,7 +163,7 @@ func resolveExistingPrefix(h Host, abs string) (string, error) {
 	return "", fmt.Errorf("excessive symlink hops or path resolution loop in %q", abs)
 }
 
-func resolveOneExistingPrefix(h Host, target string) (string, bool, error) {
+func resolveOneExistingPrefix(h Host, target string, posix bool) (string, bool, error) {
 	cur := target
 	var rest string
 	for {
@@ -149,18 +175,28 @@ func resolveOneExistingPrefix(h Host, target string) (string, bool, error) {
 			var next string
 			if rest == "" {
 				next = realCur
+			} else if posix {
+				next = path.Clean(path.Join(realCur, rest))
 			} else {
 				next = filepath.Clean(filepath.Join(realCur, rest))
 			}
 			return next, next != target, nil
 		}
-		parent := filepath.Dir(cur)
-		base := filepath.Base(cur)
+		var parent, base string
+		if posix {
+			parent = path.Dir(cur)
+			base = path.Base(cur)
+		} else {
+			parent = filepath.Dir(cur)
+			base = filepath.Base(cur)
+		}
 		if parent == cur {
 			return target, false, nil
 		}
 		if rest == "" {
 			rest = base
+		} else if posix {
+			rest = path.Join(base, rest)
 		} else {
 			rest = filepath.Join(base, rest)
 		}
@@ -177,6 +213,13 @@ func (w *Workspace) RelativePath(pathStr string) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	if w.posix {
+		rel, ok := posixRelWithin(w.root, abs)
+		if !ok {
+			return "", fmt.Errorf("relativize %q: outside workspace root %q", pathStr, w.root)
+		}
+		return rel, nil
+	}
 	rel, err := filepath.Rel(w.root, abs)
 	if err != nil {
 		return "", fmt.Errorf("relativize %q: %w", pathStr, err)
@@ -185,11 +228,38 @@ func (w *Workspace) RelativePath(pathStr string) (string, error) {
 }
 
 func (w *Workspace) isWithinRoot(pathToCheck string) bool {
+	if w.posix {
+		_, ok := posixRelWithin(w.root, pathToCheck)
+		return ok
+	}
 	rel, err := filepath.Rel(w.root, pathToCheck)
 	if err != nil {
 		return false
 	}
 	return rel != ".." && !strings.HasPrefix(rel, ".."+string(os.PathSeparator)) && !filepath.IsAbs(rel)
+}
+
+// posixRelWithin reports whether clean POSIX path p equals root or lies below
+// it, returning the slash-separated path relative to root ("." when equal).
+// It avoids filepath.* so POSIX remote workspaces behave identically when the
+// daemon runs on Windows.
+func posixRelWithin(root, p string) (string, bool) {
+	root = path.Clean(root)
+	p = path.Clean(p)
+	if !path.IsAbs(root) || !path.IsAbs(p) {
+		return "", false
+	}
+	if p == root {
+		return ".", true
+	}
+	prefix := root
+	if prefix != "/" {
+		prefix += "/"
+	}
+	if !strings.HasPrefix(p, prefix) {
+		return "", false
+	}
+	return strings.TrimPrefix(p, prefix), true
 }
 
 func validatePathString(pathStr string) error {

@@ -6,9 +6,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
+	"math/big"
 	"net/url"
-	"path/filepath"
-	"runtime"
+	"path"
+	"strconv"
 	"strings"
 	"sync"
 	"unicode"
@@ -25,6 +27,7 @@ const (
 	lspCodeInvalidRequest = -32600
 	lspCodeMethodNotFound = -32601
 	lspCodeInvalidParams  = -32602
+	lspCodeInternalError  = -32603
 	// lspCodeRequestFailed is LSP's RequestFailed: the request was valid but
 	// the relay could not deliver the server's answer.
 	lspCodeRequestFailed = -32803
@@ -46,6 +49,15 @@ const (
 	// shutdown request. The string form cannot collide with the numeric ids
 	// editor LSP clients use, and responses carrying it are never forwarded.
 	lspShutdownRequestID = `"sagittarius-shutdown"`
+	// lspShutdownCanonicalID is the canonical form of lspShutdownRequestID
+	// returned by canonicalLSPID.
+	lspShutdownCanonicalID = "s:sagittarius-shutdown"
+	// lspMaxNumericIDLen bounds the raw length of a numeric JSON-RPC id before
+	// parsing with big.Rat so hostile input cannot force large allocations.
+	lspMaxNumericIDLen = 128
+	// lspMaxNumericIDExp bounds the decimal exponent of a numeric JSON-RPC id
+	// to the finite IEEE 754 float64 range so big.Rat.SetString stays bounded.
+	lspMaxNumericIDExp = 308
 	// lspApplyEditRefusal explains to the server why workspace/applyEdit
 	// failed. Server-initiated edits are refused because the relay cannot
 	// show the user what would change before it lands on disk.
@@ -54,6 +66,10 @@ const (
 	// payloads nest a few dozen levels at most; the cap keeps the strict
 	// decoder's recursion bounded against hostile input.
 	lspMaxJSONDepth = 256
+	// lspMaxPendingRenames caps tracked in-flight textDocument/rename request
+	// IDs so a client cannot grow memory unboundedly. Exceeding the cap fails
+	// closed by refusing new rename requests instead of evicting tracked IDs.
+	lspMaxPendingRenames = 64
 )
 
 var (
@@ -64,30 +80,34 @@ var (
 	errLSPTooDeep = errors.New("JSON nested too deeply")
 )
 
-// lspClientAllowedMethods is the client-to-server method allowlist for the v1
-// editor feature set: diagnostics, hover, completion, navigation, and
-// signature help. Anything that can make the server write files or run
-// commands (rename, formatting, executeCommand, codeAction) is absent on
-// purpose.
+// lspClientAllowedMethods is the client-to-server method allowlist for the
+// editor feature set: diagnostics, hover, completion, navigation, signature
+// help, rename (with response-side WorkspaceEdit confinement), and formatting.
+// Anything that can run arbitrary commands or unreviewed edits (executeCommand,
+// codeAction) is absent on purpose.
 var lspClientAllowedMethods = map[string]bool{
-	"initialize":                  true,
-	"initialized":                 true,
-	"shutdown":                    true,
-	"exit":                        true,
-	"textDocument/didOpen":        true,
-	"textDocument/didChange":      true,
-	"textDocument/didClose":       true,
-	"textDocument/didSave":        true,
-	"textDocument/hover":          true,
-	"textDocument/completion":     true,
-	"textDocument/definition":     true,
-	"textDocument/declaration":    true,
-	"textDocument/typeDefinition": true,
-	"textDocument/implementation": true,
-	"textDocument/references":     true,
-	"textDocument/signatureHelp":  true,
-	"completionItem/resolve":      true,
-	"$/cancelRequest":             true,
+	"initialize":                   true,
+	"initialized":                  true,
+	"shutdown":                     true,
+	"exit":                         true,
+	"textDocument/didOpen":         true,
+	"textDocument/didChange":       true,
+	"textDocument/didClose":        true,
+	"textDocument/didSave":         true,
+	"textDocument/hover":           true,
+	"textDocument/completion":      true,
+	"textDocument/definition":      true,
+	"textDocument/declaration":     true,
+	"textDocument/typeDefinition":  true,
+	"textDocument/implementation":  true,
+	"textDocument/references":      true,
+	"textDocument/signatureHelp":   true,
+	"textDocument/prepareRename":   true,
+	"textDocument/rename":          true,
+	"textDocument/formatting":      true,
+	"textDocument/rangeFormatting": true,
+	"completionItem/resolve":       true,
+	"$/cancelRequest":              true,
 }
 
 // lspServerForwardedNotifications are the server-to-client notifications the
@@ -114,7 +134,8 @@ type lspMessage struct {
 // hasID reports whether the message carries a usable id. A JSON null id is
 // treated as absent so it can never be mistaken for a request.
 func (m *lspMessage) hasID() bool {
-	return len(m.ID) > 0 && !bytes.Equal(m.ID, []byte("null"))
+	trimmed := bytes.TrimSpace(m.ID)
+	return len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null"))
 }
 
 type lspRPCError struct {
@@ -227,6 +248,7 @@ type lspFilter struct {
 	aliasRoot string
 	rootURI   string
 	rootName  string
+	isWindows bool
 	// resolve canonicalizes an absolute path and fails when it escapes the
 	// workspace through symlinks. It may perform host I/O.
 	resolve func(path string) (string, error)
@@ -234,6 +256,7 @@ type lspFilter struct {
 	mu                  sync.Mutex
 	openDocs            map[string]struct{}
 	uriOK               map[string]struct{}
+	pendingRename       map[string]struct{}
 	initState           lspInitState
 	initID              string
 	initResult          json.RawMessage
@@ -243,20 +266,25 @@ type lspFilter struct {
 // newLSPFilter builds a filter for a workspace whose canonical root is root.
 // aliasRoot is the root the user configured (it differs from root when the
 // configured path traverses a symlink, as /tmp does on macOS); URIs under
-// either are accepted.
-func newLSPFilter(root, aliasRoot string, resolve func(string) (string, error)) *lspFilter {
-	root = filepath.Clean(root)
+// either are accepted. isWindows selects Windows vs POSIX URI/path rules based
+// on the target workspace OS rather than the daemon's host OS.
+func newLSPFilter(root, aliasRoot string, isWindows bool, resolve func(string) (string, error)) *lspFilter {
+	root = lspCleanPath(root, isWindows)
 	if aliasRoot == "" {
 		aliasRoot = root
+	} else {
+		aliasRoot = lspCleanPath(aliasRoot, isWindows)
 	}
 	return &lspFilter{
-		root:      root,
-		aliasRoot: filepath.Clean(aliasRoot),
-		rootURI:   lspPathToURI(root),
-		rootName:  filepath.Base(root),
-		resolve:   resolve,
-		openDocs:  make(map[string]struct{}),
-		uriOK:     make(map[string]struct{}),
+		root:          root,
+		aliasRoot:     aliasRoot,
+		rootURI:       lspPathToURI(root, isWindows),
+		rootName:      lspBaseName(root, isWindows),
+		isWindows:     isWindows,
+		resolve:       resolve,
+		openDocs:      make(map[string]struct{}),
+		uriOK:         make(map[string]struct{}),
+		pendingRename: make(map[string]struct{}),
 	}
 }
 
@@ -455,14 +483,17 @@ func (f *lspFilter) FromClient(raw []byte) lspClientVerdict {
 	if err := json.Unmarshal(canon, &msg); err != nil {
 		return lspClientVerdict{Reply: lspErrorReply(nil, lspCodeInvalidRequest, "invalid request"), OpenDocs: f.OpenDocs()}
 	}
-	isRequest := msg.hasID()
+	id, hasID, err := canonicalLSPID(msg.ID)
+	if err != nil {
+		return lspClientVerdict{Reply: lspErrorReply(nil, lspCodeInvalidRequest, "invalid request id"), OpenDocs: f.OpenDocs()}
+	}
 	if msg.Method == "" {
 		// Responses to server requests: the daemon already answered every
 		// server request itself, so an editor response has nowhere to go.
 		return lspClientVerdict{OpenDocs: f.OpenDocs()}
 	}
 	if !lspClientAllowedMethods[msg.Method] {
-		if isRequest {
+		if hasID {
 			return lspClientVerdict{Reply: lspErrorReply(msg.ID, lspCodeMethodNotFound, "method not allowed by Sagittarius: "+msg.Method), OpenDocs: f.OpenDocs()}
 		}
 		return lspClientVerdict{OpenDocs: f.OpenDocs()}
@@ -470,7 +501,7 @@ func (f *lspFilter) FromClient(raw []byte) lspClientVerdict {
 
 	switch {
 	case msg.Method == "initialize":
-		return f.clientInitialize(obj, &msg)
+		return f.clientInitialize(obj, &msg, id)
 	case msg.Method == "initialized":
 		f.mu.Lock()
 		suppress := f.suppressInitialized
@@ -482,7 +513,7 @@ func (f *lspFilter) FromClient(raw []byte) lspClientVerdict {
 		}
 		return lspClientVerdict{Forward: [][]byte{canon}, OpenDocs: n}
 	case strings.HasPrefix(msg.Method, "textDocument/"):
-		return f.clientTextDocument(canon, &msg, isRequest)
+		return f.clientTextDocument(canon, &msg, id)
 	default:
 		return lspClientVerdict{Forward: [][]byte{canon}, OpenDocs: f.OpenDocs(), ClientExit: msg.Method == "exit"}
 	}
@@ -494,7 +525,8 @@ type lspTextDocumentParams struct {
 	} `json:"textDocument"`
 }
 
-func (f *lspFilter) clientTextDocument(canon []byte, msg *lspMessage, isRequest bool) lspClientVerdict {
+func (f *lspFilter) clientTextDocument(canon []byte, msg *lspMessage, id string) lspClientVerdict {
+	isRequest := id != ""
 	var p lspTextDocumentParams
 	if len(msg.Params) == 0 || json.Unmarshal(msg.Params, &p) != nil || p.TextDocument == nil || p.TextDocument.URI == "" {
 		if isRequest {
@@ -512,6 +544,21 @@ func (f *lspFilter) clientTextDocument(canon []byte, msg *lspMessage, isRequest 
 		f.openDocs[uri] = struct{}{}
 	case "textDocument/didClose":
 		delete(f.openDocs, uri)
+	case "textDocument/rename":
+		if isRequest {
+			key := lspPendingRenameKey(id)
+			if _, exists := f.pendingRename[key]; !exists {
+				if len(f.pendingRename) >= lspMaxPendingRenames {
+					n := len(f.openDocs)
+					f.mu.Unlock()
+					return lspClientVerdict{
+						Reply:    lspErrorReply(msg.ID, lspCodeInternalError, "too many pending rename requests"),
+						OpenDocs: n,
+					}
+				}
+				f.pendingRename[key] = struct{}{}
+			}
+		}
 	}
 	n := len(f.openDocs)
 	f.mu.Unlock()
@@ -525,8 +572,8 @@ func (f *lspFilter) clientTextDocument(canon []byte, msg *lspMessage, isRequest 
 // servers accept options that name binaries to run (rust-analyzer's
 // overrideCommand, tsserver.path), so forwarding them would turn the editor
 // channel into command execution on the workspace host.
-func (f *lspFilter) clientInitialize(obj map[string]any, msg *lspMessage) lspClientVerdict {
-	if !msg.hasID() {
+func (f *lspFilter) clientInitialize(obj map[string]any, msg *lspMessage, id string) lspClientVerdict {
+	if id == "" {
 		return lspClientVerdict{OpenDocs: f.OpenDocs()}
 	}
 	f.mu.Lock()
@@ -576,20 +623,123 @@ func (f *lspFilter) clientInitialize(obj map[string]any, msg *lspMessage) lspCli
 
 	f.mu.Lock()
 	f.initState = lspInitPending
-	f.initID = compactLSPID(msg.ID)
+	f.initID = id
 	n := len(f.openDocs)
 	f.mu.Unlock()
 	return lspClientVerdict{Forward: [][]byte{out}, OpenDocs: n}
 }
 
-// compactLSPID normalizes a raw JSON id so the server's echo compares equal
-// regardless of whitespace.
-func compactLSPID(id json.RawMessage) string {
-	var buf bytes.Buffer
-	if err := json.Compact(&buf, id); err != nil {
-		return string(id)
+// canonicalLSPID validates and canonicalizes a JSON-RPC 2.0 id. Absent or null
+// ids report ok=false with a nil error. Valid ids must be a JSON string or
+// finite JSON number: strings normalize to "s:<unescaped>" and numbers
+// normalize via big.Rat to "n:<rat>", rejecting arrays, objects, booleans, and
+// non-finite numbers as malformed JSON-RPC.
+func canonicalLSPID(raw json.RawMessage) (string, bool, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return "", false, nil
 	}
-	return buf.String()
+	switch {
+	case trimmed[0] == '"':
+		var s string
+		if err := json.Unmarshal(trimmed, &s); err != nil {
+			return "", false, fmt.Errorf("invalid JSON-RPC string id: %w", err)
+		}
+		return "s:" + s, true, nil
+	case trimmed[0] == '-' || (trimmed[0] >= '0' && trimmed[0] <= '9'):
+		num, ok := canonicalJSONNumber(string(trimmed))
+		if !ok {
+			return "", false, errors.New("invalid JSON-RPC numeric id")
+		}
+		return "n:" + num, true, nil
+	default:
+		return "", false, errors.New("JSON-RPC id must be a string or number")
+	}
+}
+
+// canonicalJSONNumber validates s against the RFC 8259 JSON number grammar,
+// ensures it represents a finite IEEE 754 number within lspMaxNumericIDExp,
+// and returns its canonical rational representation so equivalent encodings
+// such as 42, 42.0, and 4.2e1 produce the exact same key.
+func canonicalJSONNumber(s string) (string, bool) {
+	if len(s) == 0 || len(s) > lspMaxNumericIDLen {
+		return "", false
+	}
+	i := 0
+	if s[i] == '-' {
+		i++
+		if i == len(s) {
+			return "", false
+		}
+	}
+	if s[i] == '0' {
+		i++
+	} else if s[i] >= '1' && s[i] <= '9' {
+		for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+			i++
+		}
+	} else {
+		return "", false
+	}
+	if i < len(s) && s[i] == '.' {
+		i++
+		fracStart := i
+		for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+			i++
+		}
+		if i == fracStart {
+			return "", false
+		}
+	}
+	if i < len(s) && (s[i] == 'e' || s[i] == 'E') {
+		i++
+		if i < len(s) && (s[i] == '+' || s[i] == '-') {
+			i++
+		}
+		expStart := i
+		expVal := 0
+		for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+			if expVal <= lspMaxNumericIDExp {
+				expVal = expVal*10 + int(s[i]-'0')
+			}
+			i++
+		}
+		if i == expStart || expVal > lspMaxNumericIDExp {
+			return "", false
+		}
+	}
+	if i != len(s) {
+		return "", false
+	}
+	if f, err := strconv.ParseFloat(s, 64); err != nil && (!errors.Is(err, strconv.ErrRange) || math.IsInf(f, 0)) {
+		return "", false
+	}
+	rat, ok := new(big.Rat).SetString(s)
+	if !ok {
+		return "", false
+	}
+	return rat.RatString(), true
+}
+
+// lspPendingRenameKey normalizes a canonical LSP id for pendingRename tracking.
+// @codemirror/lsp-client matches response ids with JavaScript loose equality
+// (42 == "42"), so a string id whose trimmed value parses as a finite JSON
+// number maps to the same "n:<rat>" key as the numeric id. This prevents both
+// numeric-encoding variants (42.0, 4.2e1) and string/number coercion ("42")
+// from bypassing WorkspaceEdit confinement or leaking pendingRename slots.
+func lspPendingRenameKey(canonID string) string {
+	if strings.HasPrefix(canonID, "s:") {
+		if num, ok := canonicalJSONNumber(strings.TrimSpace(canonID[2:])); ok {
+			return "n:" + num
+		}
+	}
+	return canonID
+}
+
+// isNonNullJSON reports whether raw carries a present, non-null JSON value.
+func isNonNullJSON(raw json.RawMessage) bool {
+	trimmed := bytes.TrimSpace(raw)
+	return len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null"))
 }
 
 // confineURI verifies that uri is a file URI inside the workspace, resolving
@@ -601,7 +751,7 @@ func (f *lspFilter) confineURI(uri string) error {
 	if ok {
 		return nil
 	}
-	p, err := lspURIToPath(uri)
+	p, err := lspURIToPath(uri, f.isWindows)
 	if err != nil {
 		return err
 	}
@@ -626,15 +776,11 @@ func (f *lspFilter) confineURI(uri string) error {
 // lexicalTarget maps p onto the canonical root when it sits under either the
 // canonical or the alias root, reporting false when it is outside both.
 func (f *lspFilter) lexicalTarget(p string) (string, bool) {
-	if lspPathWithin(f.root, p) {
+	if lspPathWithin(f.root, p, f.isWindows) {
 		return p, true
 	}
-	if f.aliasRoot != f.root && lspPathWithin(f.aliasRoot, p) {
-		rel, err := filepath.Rel(f.aliasRoot, p)
-		if err != nil {
-			return "", false
-		}
-		return filepath.Join(f.root, rel), true
+	if f.aliasRoot != f.root && lspPathWithin(f.aliasRoot, p, f.isWindows) {
+		return lspRebasePath(f.aliasRoot, f.root, p, f.isWindows)
 	}
 	return "", false
 }
@@ -653,10 +799,14 @@ func (f *lspFilter) FromServer(raw []byte) lspServerVerdict {
 	if err := json.Unmarshal(raw, &msg); err != nil {
 		return lspServerVerdict{Fatal: "language server sent malformed JSON-RPC"}
 	}
+	id, hasID, err := canonicalLSPID(msg.ID)
+	if err != nil {
+		return lspServerVerdict{Fatal: "language server sent malformed JSON-RPC: " + err.Error()}
+	}
 	switch {
-	case msg.Method == "" && msg.hasID():
-		return f.serverResponse(raw, &msg)
-	case msg.Method != "" && msg.hasID():
+	case msg.Method == "" && hasID:
+		return f.serverResponse(raw, &msg, id)
+	case msg.Method != "" && hasID:
 		return lspServerVerdict{ToServer: f.answerServerRequest(&msg)}
 	case msg.Method != "":
 		return f.serverNotification(raw, &msg)
@@ -665,22 +815,80 @@ func (f *lspFilter) FromServer(raw []byte) lspServerVerdict {
 	}
 }
 
-func (f *lspFilter) serverResponse(raw []byte, msg *lspMessage) lspServerVerdict {
-	id := compactLSPID(msg.ID)
-	if id == lspShutdownRequestID {
+func (f *lspFilter) serverResponse(raw []byte, msg *lspMessage, id string) lspServerVerdict {
+	hasResult := isNonNullJSON(msg.Result)
+	hasError := isNonNullJSON(msg.Error)
+	if hasResult && hasError {
+		return lspServerVerdict{Fatal: "language server sent malformed JSON-RPC: response contains both result and error"}
+	}
+	if id == lspShutdownCanonicalID {
 		return lspServerVerdict{ShutdownAck: true}
 	}
+	renameKey := lspPendingRenameKey(id)
 	f.mu.Lock()
 	if f.initState == lspInitPending && id == f.initID {
-		if len(msg.Error) == 0 && len(msg.Result) > 0 {
+		if !hasError && len(msg.Result) > 0 {
 			f.initResult = append(json.RawMessage(nil), msg.Result...)
 			f.initState = lspInitDone
 		} else {
 			f.initState = lspInitNone
 		}
 	}
+	_, isRename := f.pendingRename[renameKey]
+	if isRename {
+		delete(f.pendingRename, renameKey)
+	}
 	f.mu.Unlock()
+	if isRename && hasResult {
+		if err := f.confineWorkspaceEdit(msg.Result); err != nil {
+			return lspServerVerdict{ToClient: lspErrorReply(msg.ID, lspCodeInternalError, "rename response rejected: "+err.Error())}
+		}
+	}
 	return lspServerVerdict{ToClient: raw}
+}
+
+type lspWorkspaceEdit struct {
+	Changes         map[string]json.RawMessage `json:"changes"`
+	DocumentChanges []json.RawMessage          `json:"documentChanges"`
+}
+
+type lspDocumentChange struct {
+	Kind         string `json:"kind"`
+	TextDocument *struct {
+		URI string `json:"uri"`
+	} `json:"textDocument"`
+}
+
+// confineWorkspaceEdit validates every target URI in a textDocument/rename
+// WorkspaceEdit response and refuses filesystem-level resource operations
+// (create/rename/delete). It fails closed on any invalid or out-of-root entry
+// so a compromised server cannot modify files outside the workspace.
+func (f *lspFilter) confineWorkspaceEdit(result json.RawMessage) error {
+	var edit lspWorkspaceEdit
+	if err := json.Unmarshal(result, &edit); err != nil {
+		return errors.New("invalid WorkspaceEdit payload")
+	}
+	for uri := range edit.Changes {
+		if err := f.confineURI(uri); err != nil {
+			return err
+		}
+	}
+	for _, rawEntry := range edit.DocumentChanges {
+		var dc lspDocumentChange
+		if err := json.Unmarshal(rawEntry, &dc); err != nil {
+			return errors.New("invalid documentChanges entry")
+		}
+		if dc.Kind != "" {
+			return fmt.Errorf("resource operation %q is not allowed", dc.Kind)
+		}
+		if dc.TextDocument == nil || dc.TextDocument.URI == "" {
+			return errors.New("documentChanges entry missing textDocument.uri")
+		}
+		if err := f.confineURI(dc.TextDocument.URI); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 type lspPublishDiagnosticsParams struct {
@@ -696,11 +904,11 @@ func (f *lspFilter) serverNotification(raw []byte, msg *lspMessage) lspServerVer
 		if json.Unmarshal(msg.Params, &p) != nil {
 			return lspServerVerdict{}
 		}
-		path, err := lspURIToPath(p.URI)
+		pPath, err := lspURIToPath(p.URI, f.isWindows)
 		if err != nil {
 			return lspServerVerdict{}
 		}
-		if _, ok := f.lexicalTarget(path); !ok {
+		if _, ok := f.lexicalTarget(pPath); !ok {
 			return lspServerVerdict{}
 		}
 	}
@@ -754,10 +962,88 @@ func lspExitNotification() []byte {
 	return []byte(`{"jsonrpc":"2.0","method":"exit"}`)
 }
 
-// lspURIToPath converts a file URI to a clean absolute OS path. Percent
+// isASCIIAlpha reports whether b is an ASCII drive letter A-Z or a-z.
+func isASCIIAlpha(b byte) bool {
+	return (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z')
+}
+
+// isWindowsDriveAbs reports whether slash-normalized p starts with a drive
+// root such as "C:/".
+func isWindowsDriveAbs(p string) bool {
+	return len(p) >= 3 && isASCIIAlpha(p[0]) && p[1] == ':' && p[2] == '/'
+}
+
+// lspCleanPath normalizes p according to the target workspace OS without
+// consulting the local daemon's runtime.GOOS.
+func lspCleanPath(p string, isWindows bool) string {
+	if !isWindows {
+		return path.Clean(p)
+	}
+	slash := strings.ReplaceAll(p, `\`, `/`)
+	if isWindowsDriveAbs(slash) {
+		drive := slash[:2]
+		rest := path.Clean(slash[2:])
+		return drive + strings.ReplaceAll(rest, `/`, `\`)
+	}
+	return strings.ReplaceAll(path.Clean(slash), `/`, `\`)
+}
+
+// lspBaseName returns the last path element of p using target-OS separators.
+func lspBaseName(p string, isWindows bool) string {
+	if !isWindows {
+		return path.Base(path.Clean(p))
+	}
+	slash := strings.ReplaceAll(p, `\`, `/`)
+	if isWindowsDriveAbs(slash) {
+		rest := path.Clean(slash[2:])
+		if rest == "/" {
+			return slash[:2] + `\`
+		}
+		return path.Base(rest)
+	}
+	return path.Base(path.Clean(slash))
+}
+
+// lspRebasePath maps clean path p under aliasRoot onto canonical root using
+// target-OS path semantics.
+func lspRebasePath(aliasRoot, root, p string, isWindows bool) (string, bool) {
+	if !isWindows {
+		if p == aliasRoot {
+			return root, true
+		}
+		prefix := aliasRoot
+		if !strings.HasSuffix(prefix, "/") {
+			prefix += "/"
+		}
+		if !strings.HasPrefix(p, prefix) {
+			return "", false
+		}
+		return path.Join(root, strings.TrimPrefix(p, prefix)), true
+	}
+	aliasClean := lspCleanPath(aliasRoot, true)
+	pClean := lspCleanPath(p, true)
+	if strings.EqualFold(pClean, aliasClean) {
+		return lspCleanPath(root, true), true
+	}
+	aliasParts := strings.Split(strings.TrimRight(aliasClean, `\`), `\`)
+	pParts := strings.Split(strings.TrimRight(pClean, `\`), `\`)
+	if len(pParts) <= len(aliasParts) {
+		return "", false
+	}
+	for i := range aliasParts {
+		if !strings.EqualFold(pParts[i], aliasParts[i]) {
+			return "", false
+		}
+	}
+	rel := strings.Join(pParts[len(aliasParts):], `\`)
+	rootClean := strings.TrimRight(lspCleanPath(root, true), `\`)
+	return lspCleanPath(rootClean+`\`+rel, true), true
+}
+
+// lspURIToPath converts a file URI to a clean absolute target-OS path. Percent
 // decoding happens before cleaning, so an encoded traversal such as %2e%2e is
 // normalized and then caught by the root check.
-func lspURIToPath(uri string) (string, error) {
+func lspURIToPath(uri string, isWindows bool) (string, error) {
 	u, err := url.Parse(uri)
 	if err != nil {
 		return "", fmt.Errorf("invalid document URI: %w", err)
@@ -772,19 +1058,30 @@ func lspURIToPath(uri string) (string, error) {
 	if strings.ContainsRune(p, 0) {
 		return "", errors.New("document URI contains a NUL byte")
 	}
-	if runtime.GOOS == "windows" && len(p) >= 3 && p[0] == '/' && p[2] == ':' {
+	if !isWindows {
+		if !strings.HasPrefix(p, "/") {
+			return "", errors.New("document URI path is not absolute")
+		}
+		return path.Clean(p), nil
+	}
+	p = strings.ReplaceAll(p, `\`, `/`)
+	if len(p) >= 3 && p[0] == '/' && isASCIIAlpha(p[1]) && p[2] == ':' {
 		p = p[1:]
 	}
-	p = filepath.FromSlash(p)
-	if !filepath.IsAbs(p) {
+	if !isWindowsDriveAbs(p) {
 		return "", errors.New("document URI path is not absolute")
 	}
-	return filepath.Clean(p), nil
+	return lspCleanPath(p, true), nil
 }
 
-// lspPathToURI renders an absolute OS path as a file URI.
-func lspPathToURI(p string) string {
-	slash := filepath.ToSlash(p)
+// lspPathToURI renders an absolute target-OS path as a file URI.
+func lspPathToURI(p string, isWindows bool) string {
+	var slash string
+	if !isWindows {
+		slash = path.Clean(p)
+	} else {
+		slash = strings.ReplaceAll(lspCleanPath(p, true), `\`, `/`)
+	}
 	if !strings.HasPrefix(slash, "/") {
 		slash = "/" + slash
 	}
@@ -792,18 +1089,29 @@ func lspPathToURI(p string) string {
 }
 
 // lspPathWithin reports whether clean path p equals root or sits below it.
-// Windows paths compare case-insensitively.
-func lspPathWithin(root, p string) bool {
-	if runtime.GOOS == "windows" {
-		root = strings.ToLower(root)
-		p = strings.ToLower(p)
+// Windows paths compare case-insensitively with backslash separators; POSIX
+// paths compare case-sensitively with forward-slash separators.
+func lspPathWithin(root, p string, isWindows bool) bool {
+	if !isWindows {
+		root = path.Clean(root)
+		p = path.Clean(p)
+		if p == root {
+			return true
+		}
+		prefix := root
+		if !strings.HasSuffix(prefix, "/") {
+			prefix += "/"
+		}
+		return strings.HasPrefix(p, prefix)
 	}
+	root = strings.ToLower(lspCleanPath(root, true))
+	p = strings.ToLower(lspCleanPath(p, true))
 	if p == root {
 		return true
 	}
 	prefix := root
-	if !strings.HasSuffix(prefix, string(filepath.Separator)) {
-		prefix += string(filepath.Separator)
+	if !strings.HasSuffix(prefix, `\`) {
+		prefix += `\`
 	}
 	return strings.HasPrefix(p, prefix)
 }

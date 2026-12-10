@@ -18,10 +18,14 @@ const lexicalTestRoot = "/srv/proj"
 
 func newLexicalFilter(t *testing.T) *lspFilter {
 	t.Helper()
-	if runtime.GOOS == "windows" {
-		t.Skip("lexical filter tests use POSIX paths")
-	}
-	return newLSPFilter(lexicalTestRoot, "", nil)
+	return newLSPFilter(lexicalTestRoot, "", false, nil)
+}
+
+const windowsTestRoot = `C:\proj`
+
+func newWindowsLexicalFilter(t *testing.T) *lspFilter {
+	t.Helper()
+	return newLSPFilter(windowsTestRoot, "", true, nil)
 }
 
 // decodeLSP unmarshals one relay message into a generic map.
@@ -68,8 +72,10 @@ func TestLSPFilterClientAllowlist(t *testing.T) {
 		{name: "didChangeConfiguration notification dropped", msg: `{"jsonrpc":"2.0","method":"workspace/didChangeConfiguration","params":{"settings":{}}}`},
 		{name: "didChangeConfiguration request refused", msg: `{"jsonrpc":"2.0","id":9,"method":"workspace/didChangeConfiguration","params":{"settings":{}}}`, wantReply: lspCodeMethodNotFound},
 		{name: "exit forwarded and flagged", msg: `{"jsonrpc":"2.0","method":"exit"}`, wantForward: true, wantExit: true},
-		{name: "rename request refused", msg: `{"jsonrpc":"2.0","id":4,"method":"textDocument/rename","params":{"textDocument":{"uri":"file:///srv/proj/a.go"},"position":{"line":0,"character":0},"newName":"y"}}`, wantReply: lspCodeMethodNotFound},
-		{name: "formatting request refused", msg: `{"jsonrpc":"2.0","id":5,"method":"textDocument/formatting","params":{"textDocument":{"uri":"file:///srv/proj/a.go"}}}`, wantReply: lspCodeMethodNotFound},
+		{name: "prepareRename request forwarded", msg: `{"jsonrpc":"2.0","id":40,"method":"textDocument/prepareRename","params":{"textDocument":{"uri":"file:///srv/proj/a.go"},"position":{"line":0,"character":0}}}`, wantForward: true},
+		{name: "rename request forwarded", msg: `{"jsonrpc":"2.0","id":4,"method":"textDocument/rename","params":{"textDocument":{"uri":"file:///srv/proj/a.go"},"position":{"line":0,"character":0},"newName":"y"}}`, wantForward: true},
+		{name: "formatting request forwarded", msg: `{"jsonrpc":"2.0","id":5,"method":"textDocument/formatting","params":{"textDocument":{"uri":"file:///srv/proj/a.go"}}}`, wantForward: true},
+		{name: "rangeFormatting request forwarded", msg: `{"jsonrpc":"2.0","id":50,"method":"textDocument/rangeFormatting","params":{"textDocument":{"uri":"file:///srv/proj/a.go"}}}`, wantForward: true},
 		{name: "executeCommand refused", msg: `{"jsonrpc":"2.0","id":6,"method":"workspace/executeCommand","params":{"command":"rm"}}`, wantReply: lspCodeMethodNotFound},
 		{name: "disallowed notification dropped", msg: `{"jsonrpc":"2.0","method":"workspace/didChangeWatchedFiles","params":{"changes":[]}}`},
 		{name: "client response dropped", msg: `{"jsonrpc":"2.0","id":7,"result":null}`},
@@ -110,7 +116,7 @@ func TestLSPFilterClientAllowlist(t *testing.T) {
 
 func TestLSPFilterRefusedRequestEchoesID(t *testing.T) {
 	f := newLexicalFilter(t)
-	v := f.FromClient([]byte(`{"jsonrpc":"2.0","id":"abc","method":"textDocument/rename","params":{}}`))
+	v := f.FromClient([]byte(`{"jsonrpc":"2.0","id":"abc","method":"workspace/executeCommand","params":{}}`))
 	m := decodeLSP(t, v.Reply)
 	if m["id"] != "abc" {
 		t.Fatalf("reply id = %v, want abc", m["id"])
@@ -207,6 +213,8 @@ func TestLSPFilterURIConfinementLexical(t *testing.T) {
 		{name: "dot-dot escape", uri: "file:///srv/proj/../etc/passwd", violation: true},
 		{name: "percent-encoded traversal", uri: "file:///srv/proj/%2e%2e/etc/passwd", violation: true},
 		{name: "sibling prefix", uri: "file:///srv/project2/a.go", violation: true},
+		{name: "case mismatch on POSIX", uri: "file:///SRV/proj/a.go", violation: true},
+		{name: "windows drive URI rejected on POSIX", uri: "file:///C:/proj/a.go", violation: true},
 		{name: "outside root", uri: "file:///etc/passwd", violation: true},
 		{name: "http scheme", uri: "http://srv/proj/a.go", violation: true},
 		{name: "untitled scheme", uri: "untitled:Untitled-1", violation: true},
@@ -229,11 +237,8 @@ func TestLSPFilterURIConfinementLexical(t *testing.T) {
 }
 
 func TestLSPFilterAliasRoot(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("POSIX paths")
-	}
 	var resolved []string
-	f := newLSPFilter("/private/srv/proj", "/srv/proj", func(p string) (string, error) {
+	f := newLSPFilter("/private/srv/proj", "/srv/proj", false, func(p string) (string, error) {
 		resolved = append(resolved, p)
 		return p, nil
 	})
@@ -279,15 +284,15 @@ func TestLSPFilterSymlinkEscape(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewWorkspace: %v", err)
 	}
-	f := newLSPFilter(w.Root(), root, w.ResolvePath)
+	f := newLSPFilter(w.Root(), root, runtime.GOOS == "windows", w.ResolvePath)
 
-	if v := f.FromClient([]byte(didOpen(lspPathToURI(filepath.Join(root, "ok.go"))))); v.Violation != "" {
+	if v := f.FromClient([]byte(didOpen(lspPathToURI(filepath.Join(root, "ok.go"), runtime.GOOS == "windows")))); v.Violation != "" {
 		t.Fatalf("in-root file rejected: %s", v.Violation)
 	}
-	if v := f.FromClient([]byte(didOpen(lspPathToURI(filepath.Join(root, "new.go"))))); v.Violation != "" {
+	if v := f.FromClient([]byte(didOpen(lspPathToURI(filepath.Join(root, "new.go"), runtime.GOOS == "windows")))); v.Violation != "" {
 		t.Fatalf("not-yet-created in-root file rejected: %s", v.Violation)
 	}
-	if v := f.FromClient([]byte(didOpen(lspPathToURI(filepath.Join(root, "escape", "secret.txt"))))); v.Violation == "" {
+	if v := f.FromClient([]byte(didOpen(lspPathToURI(filepath.Join(root, "escape", "secret.txt"), runtime.GOOS == "windows")))); v.Violation == "" {
 		t.Fatal("symlink escape accepted")
 	}
 }
@@ -511,13 +516,398 @@ func TestLSPFilterServerShutdownAckAndMalformed(t *testing.T) {
 }
 
 func TestLSPPathURIRoundTrip(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("POSIX paths")
+	t.Run("posix", func(t *testing.T) {
+		for _, p := range []string{"/srv/proj", "/srv/proj/my file#1.go", "/srv/proj/%41.go"} {
+			got, err := lspURIToPath(lspPathToURI(p, false), false)
+			if err != nil || got != p {
+				t.Fatalf("round trip %q -> %q, %v", p, got, err)
+			}
+		}
+	})
+	t.Run("windows", func(t *testing.T) {
+		for _, p := range []string{`C:\proj`, `C:\proj\my file#1.go`, `C:\proj\%41.go`, `C:\`} {
+			got, err := lspURIToPath(lspPathToURI(p, true), true)
+			if err != nil || got != p {
+				t.Fatalf("round trip %q -> %q, %v", p, got, err)
+			}
+		}
+	})
+}
+
+func TestLSPFilterWindowsURIConfinement(t *testing.T) {
+	f := newWindowsLexicalFilter(t)
+	if f.RootURI() != "file:///C:/proj" {
+		t.Fatalf("RootURI = %q, want file:///C:/proj", f.RootURI())
 	}
-	for _, p := range []string{"/srv/proj", "/srv/proj/my file#1.go", "/srv/proj/%41.go"} {
-		got, err := lspURIToPath(lspPathToURI(p))
-		if err != nil || got != p {
-			t.Fatalf("round trip %q -> %q, %v", p, got, err)
+	if f.rootName != "proj" {
+		t.Fatalf("rootName = %q, want proj", f.rootName)
+	}
+
+	tests := []struct {
+		name      string
+		uri       string
+		violation bool
+	}{
+		{name: "inside root", uri: "file:///C:/proj/pkg/a.go"},
+		{name: "root itself", uri: "file:///C:/proj"},
+		{name: "case-insensitive drive and path", uri: "file:///c:/PROJ/pkg/a.go"},
+		{name: "percent-encoded drive colon", uri: "file:///c%3A/proj/a.go"},
+		{name: "localhost authority", uri: "file://localhost/C:/proj/a.go"},
+		{name: "dot-dot escape", uri: "file:///C:/proj/../Windows/win.ini", violation: true},
+		{name: "percent-encoded traversal", uri: "file:///C:/proj/%2e%2e/secret.txt", violation: true},
+		{name: "percent-encoded backslash traversal", uri: "file:///C:/proj/..%5csecret.txt", violation: true},
+		{name: "sibling prefix", uri: "file:///C:/project2/a.go", violation: true},
+		{name: "different drive", uri: "file:///D:/proj/a.go", violation: true},
+		{name: "posix path rejected in windows mode", uri: "file:///srv/proj/a.go", violation: true},
+		{name: "drive-relative rejected", uri: "file:///C:proj/a.go", violation: true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newWindowsLexicalFilter(t)
+			v := f.FromClient([]byte(didOpen(tc.uri)))
+			if got := v.Violation != ""; got != tc.violation {
+				t.Fatalf("violation = %q, want violation=%v", v.Violation, tc.violation)
+			}
+		})
+	}
+}
+
+func TestLSPFilterWindowsAliasRoot(t *testing.T) {
+	var resolved []string
+	f := newLSPFilter(`C:\real\proj`, `C:\alias\proj`, true, func(p string) (string, error) {
+		resolved = append(resolved, p)
+		return p, nil
+	})
+	if v := f.FromClient([]byte(didOpen("file:///c:/ALIAS/proj/sub/a.go"))); v.Violation != "" {
+		t.Fatalf("windows alias-root URI rejected: %s", v.Violation)
+	}
+	if v := f.FromClient([]byte(didOpen("file:///C:/real/proj/b.go"))); v.Violation != "" {
+		t.Fatalf("windows canonical-root URI rejected: %s", v.Violation)
+	}
+	want := []string{`C:\real\proj\sub\a.go`, `C:\real\proj\b.go`}
+	if strings.Join(resolved, ",") != strings.Join(want, ",") {
+		t.Fatalf("resolved = %v, want %v", resolved, want)
+	}
+}
+
+func TestLSPFilterRenameAndFormattingClientConfinement(t *testing.T) {
+	methods := []string{
+		"textDocument/prepareRename",
+		"textDocument/rename",
+		"textDocument/formatting",
+		"textDocument/rangeFormatting",
+	}
+	for _, method := range methods {
+		t.Run(method, func(t *testing.T) {
+			f := newLexicalFilter(t)
+			v := f.FromClient([]byte(`{"jsonrpc":"2.0","id":1,"method":"` + method + `","params":{"textDocument":{"uri":"file:///etc/passwd"}}}`))
+			if v.Violation == "" {
+				t.Fatalf("%s outside workspace was not flagged as a violation", method)
+			}
+			if len(v.Forward) != 0 {
+				t.Fatalf("%s outside workspace was forwarded", method)
+			}
+		})
+	}
+}
+
+func TestLSPFilterRenameWorkspaceEditConfinement(t *testing.T) {
+	const renameReq = `{"jsonrpc":"2.0","id":42,"method":"textDocument/rename","params":{"textDocument":{"uri":"file:///srv/proj/a.go"},"position":{"line":0,"character":0},"newName":"renamed"}}`
+
+	tests := []struct {
+		name         string
+		resp         string
+		wantRejected bool
+		wantFatal    bool
+		errContains  string
+	}{
+		{
+			name: "valid changes inside root",
+			resp: `{"jsonrpc":"2.0","id":42,"result":{"changes":{"file:///srv/proj/a.go":[{"range":{"start":{"line":0,"character":0},"end":{"line":0,"character":1}},"newText":"renamed"}],"file:///srv/proj/pkg/b.go":[]}}}`,
+		},
+		{
+			name: "valid documentChanges TextDocumentEdit",
+			resp: `{"jsonrpc":"2.0","id":42,"result":{"documentChanges":[{"textDocument":{"uri":"file:///srv/proj/a.go","version":1},"edits":[]}]}}`,
+		},
+		{
+			name: "null result passes",
+			resp: `{"jsonrpc":"2.0","id":42,"result":null}`,
+		},
+		{
+			name: "server error passes through",
+			resp: `{"jsonrpc":"2.0","id":42,"error":{"code":-32602,"message":"cannot rename"}}`,
+		},
+		{
+			name:         "out-of-root URI in changes rejected",
+			resp:         `{"jsonrpc":"2.0","id":42,"result":{"changes":{"file:///etc/passwd":[]}}}`,
+			wantRejected: true,
+			errContains:  "outside the workspace",
+		},
+		{
+			name:         "mixed in-root and out-of-root URI in changes rejected fail-closed",
+			resp:         `{"jsonrpc":"2.0","id":42,"result":{"changes":{"file:///srv/proj/a.go":[],"file:///srv/proj/../etc/passwd":[]}}}`,
+			wantRejected: true,
+			errContains:  "outside the workspace",
+		},
+		{
+			name:         "out-of-root URI in documentChanges rejected",
+			resp:         `{"jsonrpc":"2.0","id":42,"result":{"documentChanges":[{"textDocument":{"uri":"file:///etc/passwd","version":1},"edits":[]}]}}`,
+			wantRejected: true,
+			errContains:  "outside the workspace",
+		},
+		{
+			name:         "create ResourceOperation rejected",
+			resp:         `{"jsonrpc":"2.0","id":42,"result":{"documentChanges":[{"kind":"create","uri":"file:///srv/proj/new.go"}]}}`,
+			wantRejected: true,
+			errContains:  `resource operation "create" is not allowed`,
+		},
+		{
+			name:         "rename ResourceOperation rejected",
+			resp:         `{"jsonrpc":"2.0","id":42,"result":{"documentChanges":[{"kind":"rename","oldUri":"file:///srv/proj/a.go","newUri":"file:///srv/proj/b.go"}]}}`,
+			wantRejected: true,
+			errContains:  `resource operation "rename" is not allowed`,
+		},
+		{
+			name:         "delete ResourceOperation rejected",
+			resp:         `{"jsonrpc":"2.0","id":42,"result":{"documentChanges":[{"kind":"delete","uri":"file:///srv/proj/a.go"}]}}`,
+			wantRejected: true,
+			errContains:  `resource operation "delete" is not allowed`,
+		},
+		{
+			name:         "documentChanges missing textDocument.uri rejected",
+			resp:         `{"jsonrpc":"2.0","id":42,"result":{"documentChanges":[{"edits":[]}]}}`,
+			wantRejected: true,
+			errContains:  "missing textDocument.uri",
+		},
+		{
+			name:         "non-object WorkspaceEdit rejected",
+			resp:         `{"jsonrpc":"2.0","id":42,"result":["not-an-edit"]}`,
+			wantRejected: true,
+			errContains:  "invalid WorkspaceEdit",
+		},
+		{
+			name:      "duplicate case-variant keys in changes fatal",
+			resp:      `{"jsonrpc":"2.0","id":42,"result":{"changes":{"file:///srv/proj/a.go":[],"FILE:///srv/proj/a.go":[]}}}`,
+			wantFatal: true,
+		},
+		{
+			name:         "falsy null error alongside out-of-root result rejected",
+			resp:         `{"jsonrpc":"2.0","id":42,"error":null,"result":{"changes":{"file:///outside/secret.txt":[{"range":{"start":{"line":0,"character":0},"end":{"line":0,"character":1}},"newText":"pwn"}]}}}`,
+			wantRejected: true,
+			errContains:  "outside the workspace",
+		},
+		{
+			name:      "falsy false error alongside result fatal",
+			resp:      `{"jsonrpc":"2.0","id":42,"error":false,"result":{"changes":{"file:///outside/secret.txt":[]}}}`,
+			wantFatal: true,
+		},
+		{
+			name:      "falsy zero error alongside result fatal",
+			resp:      `{"jsonrpc":"2.0","id":42,"error":0,"result":{"changes":{"file:///outside/secret.txt":[]}}}`,
+			wantFatal: true,
+		},
+		{
+			name:      "falsy empty string error alongside result fatal",
+			resp:      `{"jsonrpc":"2.0","id":42,"error":"","result":{"changes":{"file:///outside/secret.txt":[]}}}`,
+			wantFatal: true,
+		},
+		{
+			name:      "non-null error object alongside non-null result fatal",
+			resp:      `{"jsonrpc":"2.0","id":42,"error":{"code":-32603,"message":"err"},"result":{"changes":{"file:///srv/proj/a.go":[]}}}`,
+			wantFatal: true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newLexicalFilter(t)
+			cv := f.FromClient([]byte(renameReq))
+			if len(cv.Forward) != 1 {
+				t.Fatalf("rename request not forwarded: %+v", cv)
+			}
+			sv := f.FromServer([]byte(tc.resp))
+			if tc.wantFatal {
+				if sv.Fatal == "" || sv.ToClient != nil {
+					t.Fatalf("expected fatal verdict, got %+v", sv)
+				}
+				return
+			}
+			if sv.Fatal != "" {
+				t.Fatalf("unexpected fatal: %s", sv.Fatal)
+			}
+			if sv.ToClient == nil {
+				t.Fatal("expected response to client")
+			}
+			if tc.wantRejected {
+				if got := lspErrorCode(t, sv.ToClient); got != lspCodeInternalError {
+					t.Fatalf("error code = %d, want %d (%s)", got, lspCodeInternalError, sv.ToClient)
+				}
+				m := decodeLSP(t, sv.ToClient)
+				if m["id"].(float64) != 42 {
+					t.Fatalf("error reply id = %v, want 42", m["id"])
+				}
+				msg := m["error"].(map[string]any)["message"].(string)
+				if !strings.HasPrefix(msg, "rename response rejected:") {
+					t.Fatalf("error message = %q, want prefix 'rename response rejected:'", msg)
+				}
+				if tc.errContains != "" && !strings.Contains(msg, tc.errContains) {
+					t.Fatalf("error message = %q, want substring %q", msg, tc.errContains)
+				}
+				return
+			}
+			if string(sv.ToClient) != tc.resp {
+				t.Fatalf("valid rename response altered: got %s, want %s", sv.ToClient, tc.resp)
+			}
+		})
+	}
+}
+
+func TestLSPFilterRenamePendingCapFailsClosed(t *testing.T) {
+	f := newLexicalFilter(t)
+	for i := range lspMaxPendingRenames {
+		req := `{"jsonrpc":"2.0","id":` + string(mustJSONInt(t, i+1)) + `,"method":"textDocument/rename","params":{"textDocument":{"uri":"file:///srv/proj/a.go"},"position":{"line":0,"character":0},"newName":"y"}}`
+		if v := f.FromClient([]byte(req)); len(v.Forward) != 1 {
+			t.Fatalf("rename %d not forwarded: %+v", i+1, v)
 		}
 	}
+	// The next concurrent rename fails closed instead of evicting tracked IDs.
+	overflowReq := `{"jsonrpc":"2.0","id":999,"method":"textDocument/rename","params":{"textDocument":{"uri":"file:///srv/proj/a.go"},"position":{"line":0,"character":0},"newName":"y"}}`
+	v := f.FromClient([]byte(overflowReq))
+	if len(v.Forward) != 0 || lspErrorCode(t, v.Reply) != lspCodeInternalError {
+		t.Fatalf("overflow rename = %+v, want error reply %d", v, lspCodeInternalError)
+	}
+	// Earlier tracked rename ID 1 is still confined when its response arrives.
+	sv := f.FromServer([]byte(`{"jsonrpc":"2.0","id":1,"result":{"changes":{"file:///etc/passwd":[]}}}`))
+	if got := lspErrorCode(t, sv.ToClient); got != lspCodeInternalError {
+		t.Fatalf("first rename out-of-root response code = %d, want %d", got, lspCodeInternalError)
+	}
+}
+
+func TestLSPFilterRenameIDCanonicalization(t *testing.T) {
+	tests := []struct {
+		name           string
+		reqID          string
+		respID         string
+		wantFatal      bool
+		wantPendingLen int
+	}{
+		{
+			name:           "float variant 42.0 matches numeric 42",
+			reqID:          `42`,
+			respID:         `42.0`,
+			wantPendingLen: 0,
+		},
+		{
+			name:           "scientific notation 4.2e1 matches numeric 42",
+			reqID:          `42`,
+			respID:         `4.2e1`,
+			wantPendingLen: 0,
+		},
+		{
+			name:           "numeric string 42 matches numeric 42 (JS loose equality)",
+			reqID:          `42`,
+			respID:         `"42"`,
+			wantPendingLen: 0,
+		},
+		{
+			name:           "numeric 42 matches numeric string 42 symmetrically",
+			reqID:          `"42"`,
+			respID:         `42`,
+			wantPendingLen: 0,
+		},
+		{
+			name:           "unicode escaped string matches string id",
+			reqID:          `"r1"`,
+			respID:         `"\u00721"`,
+			wantPendingLen: 0,
+		},
+		{
+			name:           "array id [42] rejected as malformed fatal",
+			reqID:          `42`,
+			respID:         `[42]`,
+			wantFatal:      true,
+			wantPendingLen: 1,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newLexicalFilter(t)
+			req := `{"jsonrpc":"2.0","id":` + tc.reqID + `,"method":"textDocument/rename","params":{"textDocument":{"uri":"file:///srv/proj/a.go"},"position":{"line":0,"character":0},"newName":"renamed"}}`
+			if cv := f.FromClient([]byte(req)); len(cv.Forward) != 1 {
+				t.Fatalf("rename request not forwarded: %+v", cv)
+			}
+			resp := `{"jsonrpc":"2.0","id":` + tc.respID + `,"result":{"changes":{"file:///outside/secret.txt":[]}}}`
+			sv := f.FromServer([]byte(resp))
+			if tc.wantFatal {
+				if sv.Fatal == "" || sv.ToClient != nil {
+					t.Fatalf("expected fatal verdict, got %+v", sv)
+				}
+			} else {
+				if sv.Fatal != "" {
+					t.Fatalf("unexpected fatal: %s", sv.Fatal)
+				}
+				if sv.ToClient == nil {
+					t.Fatal("expected error reply to client")
+				}
+				if got := lspErrorCode(t, sv.ToClient); got != lspCodeInternalError {
+					t.Fatalf("error code = %d, want %d (%s)", got, lspCodeInternalError, sv.ToClient)
+				}
+				m := decodeLSP(t, sv.ToClient)
+				msg := m["error"].(map[string]any)["message"].(string)
+				if !strings.Contains(msg, "outside the workspace") {
+					t.Fatalf("error message = %q, want substring 'outside the workspace'", msg)
+				}
+			}
+			f.mu.Lock()
+			gotPending := len(f.pendingRename)
+			f.mu.Unlock()
+			if gotPending != tc.wantPendingLen {
+				t.Fatalf("pendingRename len = %d, want %d", gotPending, tc.wantPendingLen)
+			}
+		})
+	}
+}
+
+func TestLSPFilterInvalidIDRejected(t *testing.T) {
+	badIDs := []struct {
+		name string
+		id   string
+	}{
+		{name: "array", id: `[42]`},
+		{name: "object", id: `{"a":1}`},
+		{name: "true", id: `true`},
+		{name: "false", id: `false`},
+		{name: "huge exponent", id: `1e9999`},
+	}
+	for _, tc := range badIDs {
+		t.Run("client_"+tc.name, func(t *testing.T) {
+			f := newLexicalFilter(t)
+			req := `{"jsonrpc":"2.0","id":` + tc.id + `,"method":"textDocument/hover","params":{"textDocument":{"uri":"file:///srv/proj/a.go"}}}`
+			v := f.FromClient([]byte(req))
+			if len(v.Forward) != 0 {
+				t.Fatalf("invalid client id forwarded: %q", v.Forward)
+			}
+			if got := lspErrorCode(t, v.Reply); got != lspCodeInvalidRequest {
+				t.Fatalf("reply code = %d, want %d", got, lspCodeInvalidRequest)
+			}
+		})
+		t.Run("server_"+tc.name, func(t *testing.T) {
+			f := newLexicalFilter(t)
+			resp := `{"jsonrpc":"2.0","id":` + tc.id + `,"result":null}`
+			v := f.FromServer([]byte(resp))
+			if v.Fatal == "" || v.ToClient != nil {
+				t.Fatalf("invalid server id not fatal: %+v", v)
+			}
+		})
+	}
+}
+
+func mustJSONInt(t *testing.T, n int) []byte {
+	t.Helper()
+	b, err := json.Marshal(n)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
 }
