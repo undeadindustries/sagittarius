@@ -5,6 +5,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"testing"
 )
@@ -224,15 +225,25 @@ func TestUIStateSplitEditorPersistence(t *testing.T) {
 		}
 		manyTabs = append([]string{"file:f00.go", "  "}, manyTabs...)
 
+		groups := make([]WorkspaceGroupState, 0, maxWorkspaceGroups+2)
+		groups = append(groups,
+			WorkspaceGroupState{ID: " g1 ", OpenTabs: manyTabs, ActiveTab: " file:f01.go "},
+			WorkspaceGroupState{ID: "g2", OpenTabs: []string{"file:z.go", "file:a.go", "file:z.go"}, ActiveTab: "file:z.go"},
+		)
+		for i := 3; i <= maxWorkspaceGroups+2; i++ {
+			tab := fmt.Sprintf("file:g%02d.go", i)
+			groups = append(groups, WorkspaceGroupState{
+				ID:        fmt.Sprintf("g%d", i),
+				OpenTabs:  []string{tab},
+				ActiveTab: tab,
+			})
+		}
+
 		if err := svc.SaveUIState(DesktopUIState{
 			Panel: &PanelUIState{
 				Workspaces: map[string]WorkspacePanelState{
 					"/proj/split": {
-						Groups: []WorkspaceGroupState{
-							{OpenTabs: manyTabs, ActiveTab: " file:f01.go "},
-							{OpenTabs: []string{"file:z.go", "file:a.go", "file:z.go"}, ActiveTab: "file:z.go"},
-							{OpenTabs: []string{"file:dropped.go"}, ActiveTab: "file:dropped.go"},
-						},
+						Groups:       groups,
 						SplitRatio:   0.6,
 						FocusedGroup: 1,
 						LastUsed:     20,
@@ -247,6 +258,9 @@ func TestUIStateSplitEditorPersistence(t *testing.T) {
 		ws := got.Panel.Workspaces["/proj/split"]
 		if len(ws.Groups) != maxWorkspaceGroups {
 			t.Fatalf("len(Groups) = %d, want %d", len(ws.Groups), maxWorkspaceGroups)
+		}
+		if ws.Groups[0].ID != "g1" {
+			t.Fatalf("Groups[0].ID = %q, want g1", ws.Groups[0].ID)
 		}
 		if len(ws.Groups[0].OpenTabs) != maxWorkspaceOpenTabs {
 			t.Fatalf("len(Groups[0].OpenTabs) = %d, want %d", len(ws.Groups[0].OpenTabs), maxWorkspaceOpenTabs)
@@ -318,6 +332,306 @@ func TestUIStateSplitEditorPersistence(t *testing.T) {
 		}
 		if got := svc.loadUIState().Panel.Workspaces["/proj/nan"].SplitRatio; got != 0 {
 			t.Fatalf("reloaded NaN SplitRatio = %v, want 0", got)
+		}
+	})
+}
+
+func TestUIStateEditorLayoutPersistence(t *testing.T) {
+	leaf := func(gid string) *EditorLayoutNode {
+		return &EditorLayoutNode{Kind: layoutNodeKindLeaf, GroupID: gid}
+	}
+	split := func(id, dir string, ratio float64, a, b *EditorLayoutNode) *EditorLayoutNode {
+		return &EditorLayoutNode{Kind: layoutNodeKindSplit, ID: id, Dir: dir, Ratio: ratio, A: a, B: b}
+	}
+	makeGroups := func(n int) []WorkspaceGroupState {
+		out := make([]WorkspaceGroupState, 0, n)
+		for i := 1; i <= n; i++ {
+			id := fmt.Sprintf("g%d", i)
+			tab := fmt.Sprintf("file:%s.go", id)
+			out = append(out, WorkspaceGroupState{ID: id, OpenTabs: []string{tab}, ActiveTab: tab})
+		}
+		return out
+	}
+
+	t.Run("nested row and col N-group roundtrip", func(t *testing.T) {
+		home := t.TempDir()
+		t.Setenv(sagittariusHomeEnv, home)
+		svc := New(LaunchFlags{}, "test")
+
+		inputLayout := split(" s-root ", " row ", 0.4,
+			leaf(" g1 "),
+			split(" s-right ", " col ", 0.65,
+				leaf("g2"),
+				leaf("g3"),
+			),
+		)
+		wantLayout := split("s-root", "row", 0.4,
+			leaf("g1"),
+			split("s-right", "col", 0.65,
+				leaf("g2"),
+				leaf("g3"),
+			),
+		)
+
+		if err := svc.SaveUIState(DesktopUIState{
+			Panel: &PanelUIState{
+				Workspaces: map[string]WorkspacePanelState{
+					"/proj/grid": {
+						Groups:       makeGroups(3),
+						Layout:       inputLayout,
+						FocusedGroup: 2,
+						LastUsed:     100,
+					},
+				},
+			},
+		}); err != nil {
+			t.Fatalf("SaveUIState: %v", err)
+		}
+
+		got := svc.loadUIState()
+		ws := got.Panel.Workspaces["/proj/grid"]
+		if len(ws.Groups) != 3 {
+			t.Fatalf("len(Groups) = %d, want 3", len(ws.Groups))
+		}
+		if ws.FocusedGroup != 2 {
+			t.Fatalf("FocusedGroup = %d, want 2", ws.FocusedGroup)
+		}
+		if !reflect.DeepEqual(ws.Layout, wantLayout) {
+			t.Fatalf("Layout = %#v, want %#v", ws.Layout, wantLayout)
+		}
+	})
+
+	t.Run("normalization edge cases", func(t *testing.T) {
+		// Build a chain of `splits` nested splits (tree height = splits+1, with `splits+1` leaves).
+		buildChain := func(splits int) *EditorLayoutNode {
+			cur := leaf(fmt.Sprintf("g%d", splits+1))
+			for i := splits; i >= 1; i-- {
+				cur = split(fmt.Sprintf("s%d", i), "row", 0.5, leaf(fmt.Sprintf("g%d", i)), cur)
+			}
+			return cur
+		}
+		// Build a balanced 10-leaf tree (depth 4, exceeding maxWorkspaceGroups=9).
+		tenLeafTree := split("r", "row", 0.5,
+			split("l", "col", 0.5,
+				split("ll", "row", 0.5, leaf("g1"), leaf("g2")),
+				split("lr", "row", 0.5, leaf("g3"), split("lrr", "col", 0.5, leaf("g4"), leaf("g5"))),
+			),
+			split("ri", "col", 0.5,
+				split("rl", "row", 0.5, leaf("g6"), leaf("g7")),
+				split("rr", "row", 0.5, leaf("g8"), split("rrr", "col", 0.5, leaf("g9"), leaf("g10"))),
+			),
+		)
+
+		cases := []struct {
+			name       string
+			groups     []WorkspaceGroupState
+			layout     *EditorLayoutNode
+			wantLayout *EditorLayoutNode
+			wantLeaves int
+		}{
+			{
+				name:       "backward compat when layout absent",
+				groups:     []WorkspaceGroupState{{OpenTabs: []string{"file:a.go"}, ActiveTab: "file:a.go"}},
+				layout:     nil,
+				wantLayout: nil,
+			},
+			{
+				name:       "invalid dir rejected at root",
+				groups:     makeGroups(2),
+				layout:     split("s1", "diagonal", 0.5, leaf("g1"), leaf("g2")),
+				wantLayout: nil,
+			},
+			{
+				name:   "invalid nested dir promotes valid sibling",
+				groups: makeGroups(3),
+				layout: split("s1", "row", 0.5,
+					leaf("g1"),
+					split("bad", "invalid", 0.5, leaf("g2"), leaf("g3")),
+				),
+				wantLayout: leaf("g1"),
+			},
+			{
+				name:       "ratio unset defaults to 0.5",
+				groups:     makeGroups(2),
+				layout:     split("s1", "row", 0, leaf("g1"), leaf("g2")),
+				wantLayout: split("s1", "row", defaultSplitRatio, leaf("g1"), leaf("g2")),
+			},
+			{
+				name:       "ratio NaN defaults to 0.5",
+				groups:     makeGroups(2),
+				layout:     split("s1", "row", math.NaN(), leaf("g1"), leaf("g2")),
+				wantLayout: split("s1", "row", defaultSplitRatio, leaf("g1"), leaf("g2")),
+			},
+			{
+				name:       "ratio +Inf defaults to 0.5",
+				groups:     makeGroups(2),
+				layout:     split("s1", "col", math.Inf(1), leaf("g1"), leaf("g2")),
+				wantLayout: split("s1", "col", defaultSplitRatio, leaf("g1"), leaf("g2")),
+			},
+			{
+				name:       "ratio -Inf defaults to 0.5",
+				groups:     makeGroups(2),
+				layout:     split("s1", "col", math.Inf(-1), leaf("g1"), leaf("g2")),
+				wantLayout: split("s1", "col", defaultSplitRatio, leaf("g1"), leaf("g2")),
+			},
+			{
+				name:       "ratio below min clamps to 0.2",
+				groups:     makeGroups(2),
+				layout:     split("s1", "row", 0.05, leaf("g1"), leaf("g2")),
+				wantLayout: split("s1", "row", minSplitRatio, leaf("g1"), leaf("g2")),
+			},
+			{
+				name:       "ratio above max clamps to 0.8",
+				groups:     makeGroups(2),
+				layout:     split("s1", "row", 0.95, leaf("g1"), leaf("g2")),
+				wantLayout: split("s1", "row", maxSplitRatio, leaf("g1"), leaf("g2")),
+			},
+			{
+				name:   "duplicate leaf pruned and sibling promoted",
+				groups: makeGroups(2),
+				layout: split("s1", "row", 0.5,
+					leaf("g1"),
+					split("s2", "col", 0.5, leaf("g1"), leaf("g2")),
+				),
+				wantLayout: split("s1", "row", 0.5, leaf("g1"), leaf("g2")),
+			},
+			{
+				name:   "orphan leaf not in Groups pruned and sibling promoted",
+				groups: makeGroups(2),
+				layout: split("s1", "row", 0.5,
+					leaf("g1"),
+					split("s2", "col", 0.5, leaf("orphan"), leaf("g2")),
+				),
+				wantLayout: split("s1", "row", 0.5, leaf("g1"), leaf("g2")),
+			},
+			{
+				name:       "all leaves invalid returns nil",
+				groups:     makeGroups(1),
+				layout:     split("s1", "row", 0.5, leaf("orphan-a"), leaf(" ")),
+				wantLayout: nil,
+			},
+			{
+				name: "leaf groupId containing colon rejected and sibling promoted",
+				groups: []WorkspaceGroupState{
+					{ID: "g:1", OpenTabs: []string{"file:a.go"}, ActiveTab: "file:a.go"},
+					{ID: "g2", OpenTabs: []string{"file:b.go"}, ActiveTab: "file:b.go"},
+				},
+				layout:     split("s1", "row", 0.5, leaf("g:1"), leaf("g2")),
+				wantLayout: leaf("g2"),
+			},
+			{
+				name:       "empty split id rejected at root",
+				groups:     makeGroups(2),
+				layout:     split("", "row", 0.5, leaf("g1"), leaf("g2")),
+				wantLayout: nil,
+			},
+			{
+				name:   "empty nested split id rejected and sibling promoted",
+				groups: makeGroups(3),
+				layout: split("s1", "row", 0.5,
+					leaf("g1"),
+					split("   ", "col", 0.5, leaf("g2"), leaf("g3")),
+				),
+				wantLayout: leaf("g1"),
+			},
+			{
+				name:   "duplicate split id rejected and sibling promoted",
+				groups: makeGroups(3),
+				layout: split("s1", "row", 0.5,
+					leaf("g1"),
+					split("s1", "col", 0.5, leaf("g2"), leaf("g3")),
+				),
+				wantLayout: leaf("g1"),
+			},
+			{
+				name:   "duplicate sibling split id rejected and first subtree promoted",
+				groups: makeGroups(4),
+				layout: split("s-root", "row", 0.5,
+					split("s-dup", "col", 0.5, leaf("g1"), leaf("g2")),
+					split("s-dup", "col", 0.5, leaf("g3"), leaf("g4")),
+				),
+				wantLayout: split("s-dup", "col", 0.5, leaf("g1"), leaf("g2")),
+			},
+			{
+				name:       "exact max depth 8 preserved (8 leaves)",
+				groups:     makeGroups(8),
+				layout:     buildChain(maxLayoutTreeDepth - 1),
+				wantLeaves: 8,
+			},
+			{
+				name:   "depth exceeding maxLayoutTreeDepth pruned",
+				groups: makeGroups(9),
+				// 8 nested splits push deepest leaves to depth 9 (> maxLayoutTreeDepth=8).
+				layout:     buildChain(maxLayoutTreeDepth),
+				wantLeaves: 7,
+			},
+			{
+				name:       "more than 9 leaves capped to 9 even without Groups",
+				groups:     nil,
+				layout:     tenLeafTree,
+				wantLeaves: maxWorkspaceGroups,
+			},
+			{
+				name:       "more than 9 groups caps Groups and prunes 10th leaf",
+				groups:     makeGroups(11),
+				layout:     tenLeafTree,
+				wantLeaves: maxWorkspaceGroups,
+			},
+		}
+
+		var countLeaves func(n *EditorLayoutNode) int
+		countLeaves = func(n *EditorLayoutNode) int {
+			if n == nil {
+				return 0
+			}
+			if n.Kind == layoutNodeKindLeaf {
+				return 1
+			}
+			return countLeaves(n.A) + countLeaves(n.B)
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				norm := normalizePanelState(&PanelUIState{
+					Workspaces: map[string]WorkspacePanelState{
+						"/proj": {
+							Groups: tc.groups,
+							Layout: tc.layout,
+						},
+					},
+				})
+				ws := norm.Workspaces["/proj"]
+				if tc.wantLeaves > 0 {
+					if gotLeaves := countLeaves(ws.Layout); gotLeaves != tc.wantLeaves {
+						t.Fatalf("leaf count = %d, want %d (layout=%#v)", gotLeaves, tc.wantLeaves, ws.Layout)
+					}
+					return
+				}
+				if !reflect.DeepEqual(ws.Layout, tc.wantLayout) {
+					t.Fatalf("Layout = %#v, want %#v", ws.Layout, tc.wantLayout)
+				}
+			})
+		}
+
+		// SaveUIState with NaN layout ratio must succeed because normalizeUIState runs before JSON encoding.
+		home := t.TempDir()
+		t.Setenv(sagittariusHomeEnv, home)
+		svc := New(LaunchFlags{}, "test")
+		if err := svc.SaveUIState(DesktopUIState{
+			Panel: &PanelUIState{
+				Workspaces: map[string]WorkspacePanelState{
+					"/proj/nan-layout": {
+						Groups: makeGroups(2),
+						Layout: split("s1", "row", math.NaN(), leaf("g1"), leaf("g2")),
+					},
+				},
+			},
+		}); err != nil {
+			t.Fatalf("SaveUIState with NaN layout ratio: %v", err)
+		}
+		got := svc.loadUIState().Panel.Workspaces["/proj/nan-layout"].Layout
+		if got == nil || got.Ratio != defaultSplitRatio {
+			t.Fatalf("reloaded NaN layout = %#v, want Ratio=%v", got, defaultSplitRatio)
 		}
 	})
 }

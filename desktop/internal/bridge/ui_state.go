@@ -25,17 +25,37 @@ const (
 	maxWorkspaceOpenTabs  = 20
 	maxWorkspaceRecents   = 20
 	maxWorkspaceExpanded  = 500
-	maxWorkspaceGroups    = 2
+	maxWorkspaceGroups    = 9
+	maxLayoutTreeDepth    = 8
 	minSplitRatio         = 0.2
 	maxSplitRatio         = 0.8
+	defaultSplitRatio     = 0.5
 	minPersistedPaneWidth = 160
 	maxPersistedPaneWidth = 4096
+
+	layoutNodeKindLeaf  = "leaf"
+	layoutNodeKindSplit = "split"
+	layoutSplitDirRow   = "row"
+	layoutSplitDirCol   = "col"
 )
 
 // WorkspaceGroupState persists one editor group's open tabs and active tab.
 type WorkspaceGroupState struct {
+	ID        string   `json:"id,omitempty"`
 	OpenTabs  []string `json:"openTabs,omitempty"`
 	ActiveTab string   `json:"activeTab,omitempty"`
+}
+
+// EditorLayoutNode is a recursive binary split tree describing how editor
+// groups are arranged in the desktop right panel.
+type EditorLayoutNode struct {
+	Kind    string            `json:"kind"`              // "leaf" | "split"
+	GroupID string            `json:"groupId,omitempty"` // for kind == "leaf"
+	ID      string            `json:"id,omitempty"`      // for kind == "split"
+	Dir     string            `json:"dir,omitempty"`     // "row" (left|right) | "col" (top/bottom)
+	Ratio   float64           `json:"ratio,omitempty"`   // clamped [0.2, 0.8]
+	A       *EditorLayoutNode `json:"a,omitempty"`
+	B       *EditorLayoutNode `json:"b,omitempty"`
 }
 
 // WorkspacePanelState persists per-workspace right-panel state. OpenTabs and
@@ -47,6 +67,7 @@ type WorkspacePanelState struct {
 	Recents      []string              `json:"recents,omitempty"`
 	LastUsed     int64                 `json:"lastUsed,omitempty"`
 	Groups       []WorkspaceGroupState `json:"groups,omitempty"`
+	Layout       *EditorLayoutNode     `json:"layout,omitempty"`
 	SplitRatio   float64               `json:"splitRatio,omitempty"`
 	FocusedGroup int                   `json:"focusedGroup,omitempty"`
 }
@@ -172,6 +193,8 @@ func normalizePanelState(in *PanelUIState) *PanelUIState {
 				continue
 			}
 			normGroups := normalizeWorkspaceGroups(ws.Groups)
+			validGroupIDs := collectValidGroupIDs(normGroups)
+			normLayout := normalizeEditorLayout(ws.Layout, 1, make(map[string]struct{}), make(map[string]struct{}), validGroupIDs)
 			normWS := WorkspacePanelState{
 				OpenTabs:     normalizeOrderedList(ws.OpenTabs, maxWorkspaceOpenTabs),
 				ActiveTab:    strings.TrimSpace(ws.ActiveTab),
@@ -179,6 +202,7 @@ func normalizePanelState(in *PanelUIState) *PanelUIState {
 				Recents:      normalizeOrderedList(ws.Recents, maxWorkspaceRecents),
 				LastUsed:     max(int64(0), ws.LastUsed),
 				Groups:       normGroups,
+				Layout:       normLayout,
 				SplitRatio:   clampSplitRatio(ws.SplitRatio),
 				FocusedGroup: clampFocusedGroup(ws.FocusedGroup, len(normGroups)),
 			}
@@ -226,11 +250,107 @@ func normalizeWorkspaceGroups(in []WorkspaceGroupState) []WorkspaceGroupState {
 	out := make([]WorkspaceGroupState, 0, n)
 	for _, g := range in[:n] {
 		out = append(out, WorkspaceGroupState{
+			ID:        strings.TrimSpace(g.ID),
 			OpenTabs:  normalizeOrderedList(g.OpenTabs, maxWorkspaceOpenTabs),
 			ActiveTab: strings.TrimSpace(g.ActiveTab),
 		})
 	}
 	return out
+}
+
+func collectValidGroupIDs(groups []WorkspaceGroupState) map[string]struct{} {
+	if len(groups) == 0 {
+		return nil
+	}
+	ids := make(map[string]struct{}, len(groups))
+	for _, g := range groups {
+		if g.ID != "" {
+			ids[g.ID] = struct{}{}
+		}
+	}
+	return ids
+}
+
+// normalizeEditorLayout validates and prunes a persisted binary split tree so
+// malformed, over-deep, duplicate, or orphaned nodes cannot corrupt layout
+// restoration on startup.
+func normalizeEditorLayout(
+	node *EditorLayoutNode,
+	depth int,
+	seenGroupIDs map[string]struct{},
+	seenSplitIDs map[string]struct{},
+	validGroupIDs map[string]struct{},
+) *EditorLayoutNode {
+	if node == nil || depth > maxLayoutTreeDepth || len(seenGroupIDs) >= maxWorkspaceGroups {
+		return nil
+	}
+	switch strings.TrimSpace(node.Kind) {
+	case layoutNodeKindLeaf:
+		gid := strings.TrimSpace(node.GroupID)
+		if gid == "" || strings.Contains(gid, ":") {
+			return nil
+		}
+		if _, dup := seenGroupIDs[gid]; dup {
+			return nil
+		}
+		if len(validGroupIDs) > 0 {
+			if _, ok := validGroupIDs[gid]; !ok {
+				return nil
+			}
+		}
+		seenGroupIDs[gid] = struct{}{}
+		return &EditorLayoutNode{
+			Kind:    layoutNodeKindLeaf,
+			GroupID: gid,
+		}
+	case layoutNodeKindSplit:
+		splitID := strings.TrimSpace(node.ID)
+		if splitID == "" {
+			return nil
+		}
+		if _, dup := seenSplitIDs[splitID]; dup {
+			return nil
+		}
+		dir := strings.TrimSpace(node.Dir)
+		if dir != layoutSplitDirRow && dir != layoutSplitDirCol {
+			return nil
+		}
+		seenSplitIDs[splitID] = struct{}{}
+		a := normalizeEditorLayout(node.A, depth+1, seenGroupIDs, seenSplitIDs, validGroupIDs)
+		b := normalizeEditorLayout(node.B, depth+1, seenGroupIDs, seenSplitIDs, validGroupIDs)
+		if a == nil && b == nil {
+			return nil
+		}
+		if a == nil {
+			return b
+		}
+		if b == nil {
+			return a
+		}
+		return &EditorLayoutNode{
+			Kind:  layoutNodeKindSplit,
+			ID:    splitID,
+			Dir:   dir,
+			Ratio: clampLayoutRatio(node.Ratio),
+			A:     a,
+			B:     b,
+		}
+	default:
+		return nil
+	}
+}
+
+func clampLayoutRatio(ratio float64) float64 {
+	if ratio == 0 || math.IsNaN(ratio) || math.IsInf(ratio, 0) {
+		return defaultSplitRatio
+	}
+	if ratio < minSplitRatio {
+		return minSplitRatio
+	}
+	if ratio > maxSplitRatio {
+		return maxSplitRatio
+	}
+	return ratio
 }
 
 func clampSplitRatio(ratio float64) float64 {

@@ -181,8 +181,17 @@ func setupApplicationMenu(app *application.App, win *application.WebviewWindow) 
 	viewMenu.Add("Review Changes").SetAccelerator("CmdOrCtrl+Shift+G").OnClick(func(_ *application.Context) {
 		focusAndEmitMenu(app, win, "focus-changes")
 	})
-	viewMenu.Add("Split Editor").SetAccelerator("CmdOrCtrl+\\").OnClick(func(_ *application.Context) {
+	viewMenu.Add("Split Editor Right").SetAccelerator("CmdOrCtrl+\\").OnClick(func(_ *application.Context) {
 		focusAndEmitMenu(app, win, "view:split-editor")
+	})
+	viewMenu.Add("Split Editor Down").SetAccelerator("CmdOrCtrl+Shift+\\").OnClick(func(_ *application.Context) {
+		focusAndEmitMenu(app, win, "view:split-editor-down")
+	})
+	viewMenu.Add("Close Editor Group").OnClick(func(_ *application.Context) {
+		focusAndEmitMenu(app, win, "view:close-editor-group")
+	})
+	viewMenu.Add("Join All Editor Groups").OnClick(func(_ *application.Context) {
+		focusAndEmitMenu(app, win, "view:join-editor-groups")
 	})
 	viewMenu.Add("Toggle Terminal").SetAccelerator("Ctrl+`").OnClick(func(_ *application.Context) {
 		focusAndEmitMenu(app, win, "focus-terminal")
