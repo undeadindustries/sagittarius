@@ -31,6 +31,7 @@ const (
 	MethodDaemonInfo      = "daemon/info"
 	MethodDaemonShutdown  = "daemon/shutdown"
 	MethodDaemonTLSReload = "daemon/tls.reload"
+	MethodAppCheckUpdate  = "app/checkUpdate"
 
 	MethodProjectList   = "project/list"
 	MethodProjectOpen   = "project/open"

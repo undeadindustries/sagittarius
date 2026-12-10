@@ -87,6 +87,15 @@ type DaemonShutdownResult struct {
 	RestartPending bool `json:"restartPending,omitempty"`
 }
 
+// AppCheckUpdateResult reports the current build version and latest published
+// release for app/checkUpdate.
+type AppCheckUpdateResult struct {
+	CurrentVersion  string `json:"currentVersion"`
+	LatestVersion   string `json:"latestVersion"`
+	UpdateAvailable bool   `json:"updateAvailable"`
+	ReleaseURL      string `json:"releaseUrl"`
+}
+
 // ProjectRef describes one registered workspace project.
 type ProjectRef struct {
 	Root     string `json:"root"`
@@ -153,9 +162,18 @@ type SessionSummary struct {
 	// RecordID is the saved chat a live session is writing when it differs
 	// from SessionID (after /clear, /chat fork, or /chat resume inside the
 	// session). session/delete needs the record, not the handle.
-	RecordID  string `json:"recordId,omitempty"`
-	Archived  bool   `json:"archived,omitempty"`
-	Temporary bool   `json:"temporary,omitempty"`
+	RecordID     string `json:"recordId,omitempty"`
+	MessageCount int    `json:"messageCount,omitempty"`
+	Archived     bool   `json:"archived,omitempty"`
+	Temporary    bool   `json:"temporary,omitempty"`
+}
+
+// CheckpointSummary describes a saved /chat checkpoint in session/list.
+type CheckpointSummary struct {
+	Tag          string `json:"tag"`
+	UpdatedAt    string `json:"updatedAt,omitempty"`
+	MessageCount int    `json:"messageCount,omitempty"`
+	Model        string `json:"model,omitempty"`
 }
 
 // SessionListParams filters session/list.
@@ -168,7 +186,8 @@ type SessionListParams struct {
 
 // SessionListResult is the reply to session/list.
 type SessionListResult struct {
-	Sessions []SessionSummary `json:"sessions"`
+	Sessions    []SessionSummary    `json:"sessions"`
+	Checkpoints []CheckpointSummary `json:"checkpoints,omitempty"`
 }
 
 // SessionNewParams opens a fresh managed session in the daemon.

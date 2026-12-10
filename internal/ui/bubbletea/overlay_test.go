@@ -106,7 +106,9 @@ func (stubDialogDeps) ProviderSettings(string, config.SettingScope) map[string]s
 func (stubDialogDeps) ValidSettingKeys(string) []string {
 	return config.ValidSettingKeys(config.WireFormatOpenAIChat)
 }
-func (stubDialogDeps) ActiveModels(string) []string { return nil }
+func (stubDialogDeps) ActiveModels(string) []string        { return nil }
+func (stubDialogDeps) GlobalActiveModels(string) []string  { return nil }
+func (stubDialogDeps) ProjectActiveModels(string) []string { return nil }
 func (stubDialogDeps) SetActiveModels(context.Context, string, []string, config.SettingScope) error {
 	return nil
 }

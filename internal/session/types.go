@@ -283,6 +283,14 @@ type SessionInfo struct {
 	Index int
 }
 
+// CheckpointInfo summarizes a saved /chat checkpoint under chatsDir/checkpoints.
+type CheckpointInfo struct {
+	Tag          string
+	UpdatedAt    string
+	MessageCount int
+	Model        string
+}
+
 // SelectionResult is returned by Selector.ResolveSession.
 type SelectionResult struct {
 	SessionPath string

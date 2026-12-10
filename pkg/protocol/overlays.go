@@ -69,6 +69,8 @@ type ProviderItem struct {
 	GlobalSettings       map[string]string     `json:"globalSettings,omitempty"`
 	ProjectSettings      map[string]string     `json:"projectSettings,omitempty"`
 	ActiveModels         []string              `json:"activeModels,omitempty"`
+	GlobalActiveModels   []string              `json:"globalActiveModels,omitempty"`
+	ProjectActiveModels  []string              `json:"projectActiveModels,omitempty"`
 	SystemPromptPresetID string                `json:"systemPromptPresetId,omitempty"`
 	CustomDef            *CustomProviderFields `json:"customDef,omitempty"`
 }
@@ -109,12 +111,16 @@ type ProvidersSaveCustomParams struct {
 	DefaultContextLimit int     `json:"defaultContextLimit,omitempty"`
 	WorkspaceID         *string `json:"workspaceId,omitempty"`
 	APIKey              string  `json:"apiKey,omitempty"`
+	Scope               string  `json:"scope,omitempty"`
 	IsNew               bool    `json:"isNew,omitempty"`
+	Activate            bool    `json:"activate,omitempty"`
 }
 
-// ProvidersSaveCustomResult returns the canonical provider ID written.
+// ProvidersSaveCustomResult returns the canonical provider ID written and, when
+// Activate was requested, the updated live session status.
 type ProvidersSaveCustomResult struct {
-	ProviderID string `json:"providerId"`
+	ProviderID string          `json:"providerId"`
+	Status     *StatusSnapshot `json:"status,omitempty"`
 }
 
 // ProvidersRemoveCustomParams deletes a custom provider definition.
@@ -167,6 +173,15 @@ type ProvidersCurateParams struct {
 	ProviderID string   `json:"providerId"`
 	Scope      string   `json:"scope,omitempty"`
 	Models     []string `json:"models"`
+}
+
+// ProvidersCurateResult reports the outcome of providers/curate, including any
+// live-model coercion applied when the active model was removed from the
+// curated set.
+type ProvidersCurateResult struct {
+	OK           bool            `json:"ok"`
+	CoercedModel string          `json:"coercedModel,omitempty"`
+	Status       *StatusSnapshot `json:"status,omitempty"`
 }
 
 // ProvidersTestResult reports the one-line summary from a live connection test.
@@ -305,33 +320,35 @@ type ModesSetParams struct {
 // MCPServerForm carries the editable configuration fields for an MCP server.
 // Bearer is write-only and stored in the credentials layer when non-empty.
 type MCPServerForm struct {
-	Name        string `json:"name"`
-	Transport   string `json:"transport"`
-	Command     string `json:"command,omitempty"`
-	Args        string `json:"args,omitempty"`
-	URL         string `json:"url,omitempty"`
-	Env         string `json:"env,omitempty"`
-	Headers     string `json:"headers,omitempty"`
-	Bearer      string `json:"bearer,omitempty"`
-	Timeout     string `json:"timeout,omitempty"`
-	Description string `json:"description,omitempty"`
-	RunsOn      string `json:"runsOn,omitempty"`
-	Trust       bool   `json:"trust,omitempty"`
-	Disabled    bool   `json:"disabled,omitempty"`
+	Name             string `json:"name"`
+	Transport        string `json:"transport"`
+	Command          string `json:"command,omitempty"`
+	Args             string `json:"args,omitempty"`
+	URL              string `json:"url,omitempty"`
+	Env              string `json:"env,omitempty"`
+	Headers          string `json:"headers,omitempty"`
+	Bearer           string `json:"bearer,omitempty"`
+	Timeout          string `json:"timeout,omitempty"`
+	Description      string `json:"description,omitempty"`
+	RunsOn           string `json:"runsOn,omitempty"`
+	Trust            bool   `json:"trust,omitempty"`
+	Disabled         bool   `json:"disabled,omitempty"`
+	ClearBearerToken bool   `json:"clearBearerToken,omitempty"`
 }
 
 // MCPServerItem describes one configured MCP server and its editable form.
 type MCPServerItem struct {
-	Name      string         `json:"name"`
-	Transport string         `json:"transport"`
-	Detail    string         `json:"detail,omitempty"`
-	Status    string         `json:"status,omitempty"`
-	ToolCount int            `json:"toolCount"`
-	Disabled  bool           `json:"disabled"`
-	Editable  bool           `json:"editable"`
-	Source    string         `json:"source,omitempty"`
-	Scope     string         `json:"scope,omitempty"`
-	Form      *MCPServerForm `json:"form,omitempty"`
+	Name           string         `json:"name"`
+	Transport      string         `json:"transport"`
+	Detail         string         `json:"detail,omitempty"`
+	Status         string         `json:"status,omitempty"`
+	ToolCount      int            `json:"toolCount"`
+	Disabled       bool           `json:"disabled"`
+	Editable       bool           `json:"editable"`
+	Source         string         `json:"source,omitempty"`
+	Scope          string         `json:"scope,omitempty"`
+	HasBearerToken bool           `json:"hasBearerToken,omitempty"`
+	Form           *MCPServerForm `json:"form,omitempty"`
 }
 
 // MCPListResult returns every configured MCP server.
@@ -342,10 +359,11 @@ type MCPListResult struct {
 
 // MCPSaveParams adds or updates an MCP server in Scope.
 type MCPSaveParams struct {
-	SessionID    string        `json:"sessionId"`
-	OriginalName string        `json:"originalName,omitempty"`
-	Scope        string        `json:"scope,omitempty"`
-	Form         MCPServerForm `json:"form"`
+	SessionID        string        `json:"sessionId"`
+	OriginalName     string        `json:"originalName,omitempty"`
+	Scope            string        `json:"scope,omitempty"`
+	ClearBearerToken bool          `json:"clearBearerToken,omitempty"`
+	Form             MCPServerForm `json:"form"`
 }
 
 // MCPNameParams identifies one MCP server in SessionID.

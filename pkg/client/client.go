@@ -565,6 +565,16 @@ func (c *Client) DaemonTLSReload(ctx context.Context) (*protocol.DaemonTLSReload
 	return &out, nil
 }
 
+// AppCheckUpdate queries the daemon for the latest published Sagittarius
+// release and reports whether an update is available.
+func (c *Client) AppCheckUpdate(ctx context.Context) (*protocol.AppCheckUpdateResult, error) {
+	var out protocol.AppCheckUpdateResult
+	if err := c.conn.Call(ctx, protocol.MethodAppCheckUpdate, struct{}{}, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
 // ProjectList lists registered workspaces.
 func (c *Client) ProjectList(ctx context.Context) (*protocol.ProjectListResult, error) {
 	var out protocol.ProjectListResult

@@ -1579,11 +1579,7 @@ func (h *appHooks) ResumeSession(ctx context.Context, ref string) (string, []pro
 	if h.app == nil || h.app.runner == nil {
 		return "", nil, fmt.Errorf("runner not available")
 	}
-	workDir := h.app.runner.WorkDir()
-	if strings.TrimSpace(workDir) == "" {
-		return "", nil, fmt.Errorf("no workspace available")
-	}
-	chatsDir, err := session.ChatsDir(workDir)
+	chatsDir, err := h.chatsDir()
 	if err != nil {
 		return "", nil, err
 	}
@@ -2023,15 +2019,13 @@ func (h *appHooks) WorkspaceHost() tools.Host {
 }
 
 // checkpointsDir resolves the per-project checkpoints directory
-// (~/.sagittarius/tmp/<slug>/chats/checkpoints) from the runner's workspace.
+// (~/.sagittarius/tmp/<slug>/chats/checkpoints) from the runner's workspace,
+// preferring the recorder's chats directory so remote SSH workspaces resolve
+// under their ssh://<host>/<root> slug.
 func (h *appHooks) checkpointsDir() (string, error) {
-	wd, err := h.projectRoot()
+	dir, err := h.chatsDir()
 	if err != nil {
 		return "", err
-	}
-	dir, err := session.ChatsDir(wd)
-	if err != nil {
-		return "", fmt.Errorf("resolve chats directory: %w", err)
 	}
 	return filepath.Join(dir, "checkpoints"), nil
 }
@@ -2212,7 +2206,7 @@ func (h *appHooks) ResumeCheckpoint(ctx context.Context, tag string) (string, []
 	history := session.ConvertToProviderHistory(record)
 	h.app.runner.ReplaceHistory(history, record.SessionGrants)
 	h.app.runner.SeedCalibrationFromRecord(record)
-	h.app.runner.RotateSession()
+	h.app.runner.RotateSessionWithHistory("Checkpoint: "+trimmed, history, record.SessionGrants)
 
 	var b strings.Builder
 	// Sagittarius history is provider-neutral, so cross-provider resume is safe;

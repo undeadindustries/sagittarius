@@ -102,9 +102,14 @@ func (c *Client) ProvidersDiscover(ctx context.Context, sessionID, providerID st
 	return &out, nil
 }
 
-// ProvidersCurate persists the curated active-model set for a provider.
-func (c *Client) ProvidersCurate(ctx context.Context, p protocol.ProvidersCurateParams) error {
-	return c.conn.Call(ctx, protocol.MethodProvidersCurate, p, nil)
+// ProvidersCurate persists the curated active-model set for a provider and
+// returns any coerced live model and refreshed session status.
+func (c *Client) ProvidersCurate(ctx context.Context, p protocol.ProvidersCurateParams) (*protocol.ProvidersCurateResult, error) {
+	var out protocol.ProvidersCurateResult
+	if err := c.conn.Call(ctx, protocol.MethodProvidersCurate, p, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
 }
 
 // ProvidersTest executes a live connection check against providerID.

@@ -122,7 +122,9 @@ func (f *fakeDeps) ValidSettingKeys(id string) []string {
 	}
 	return nil
 }
-func (f *fakeDeps) ActiveModels(id string) []string { return f.activeModels[id] }
+func (f *fakeDeps) ActiveModels(id string) []string       { return f.activeModels[id] }
+func (f *fakeDeps) GlobalActiveModels(id string) []string { return f.activeModels[id] }
+func (f *fakeDeps) ProjectActiveModels(string) []string   { return nil }
 func (f *fakeDeps) SetActiveModels(_ context.Context, id string, models []string, scope config.SettingScope) error {
 	f.scopes = append(f.scopes, scope)
 	if f.activeModels == nil {

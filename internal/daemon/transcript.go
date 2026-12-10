@@ -101,9 +101,10 @@ func (ms *managedSession) fullTranscript() transcriptPage {
 	if path != "" {
 		page, err := ms.transcriptFromFile(path)
 		if err == nil {
-			return page
-		}
-		if !errors.Is(err, fs.ErrNotExist) && ms.logger != nil {
+			if len(page.entries) > 0 || len(ms.eng.Runner.History()) == 0 {
+				return page
+			}
+		} else if !errors.Is(err, fs.ErrNotExist) && ms.logger != nil {
 			ms.logger.Warn("transcript: falling back to in-memory history", "file", path, "error", err)
 		}
 	}

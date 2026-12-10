@@ -78,6 +78,30 @@
       ],
       "type": "object"
     },
+    "AppCheckUpdateResult": {
+      "additionalProperties": false,
+      "properties": {
+        "currentVersion": {
+          "type": "string"
+        },
+        "latestVersion": {
+          "type": "string"
+        },
+        "releaseUrl": {
+          "type": "string"
+        },
+        "updateAvailable": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "currentVersion",
+        "latestVersion",
+        "releaseUrl",
+        "updateAvailable"
+      ],
+      "type": "object"
+    },
     "AskAnswerPayload": {
       "additionalProperties": false,
       "properties": {
@@ -658,6 +682,27 @@
       "required": [
         "paths",
         "rev"
+      ],
+      "type": "object"
+    },
+    "CheckpointSummary": {
+      "additionalProperties": false,
+      "properties": {
+        "messageCount": {
+          "type": "integer"
+        },
+        "model": {
+          "type": "string"
+        },
+        "tag": {
+          "type": "string"
+        },
+        "updatedAt": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "tag"
       ],
       "type": "object"
     },
@@ -3161,6 +3206,9 @@
     "MCPSaveParams": {
       "additionalProperties": false,
       "properties": {
+        "clearBearerToken": {
+          "type": "boolean"
+        },
         "form": {
           "$ref": "#/$defs/MCPServerForm"
         },
@@ -3188,6 +3236,9 @@
         },
         "bearer": {
           "type": "string"
+        },
+        "clearBearerToken": {
+          "type": "boolean"
         },
         "command": {
           "type": "string"
@@ -3243,6 +3294,9 @@
         },
         "form": {
           "$ref": "#/$defs/MCPServerForm"
+        },
+        "hasBearerToken": {
+          "type": "boolean"
         },
         "name": {
           "type": "string"
@@ -4306,6 +4360,12 @@
           },
           "type": "object"
         },
+        "globalActiveModels": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
         "globalSettings": {
           "additionalProperties": {
             "type": "string"
@@ -4323,6 +4383,12 @@
         },
         "model": {
           "type": "string"
+        },
+        "projectActiveModels": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
         },
         "projectSettings": {
           "additionalProperties": {
@@ -4415,6 +4481,24 @@
       ],
       "type": "object"
     },
+    "ProvidersCurateResult": {
+      "additionalProperties": false,
+      "properties": {
+        "coercedModel": {
+          "type": "string"
+        },
+        "ok": {
+          "type": "boolean"
+        },
+        "status": {
+          "$ref": "#/$defs/StatusSnapshot"
+        }
+      },
+      "required": [
+        "ok"
+      ],
+      "type": "object"
+    },
     "ProvidersDiscoverResult": {
       "additionalProperties": false,
       "properties": {
@@ -4503,6 +4587,9 @@
     "ProvidersSaveCustomParams": {
       "additionalProperties": false,
       "properties": {
+        "activate": {
+          "type": "boolean"
+        },
         "apiKey": {
           "type": "string"
         },
@@ -4527,6 +4614,9 @@
         "providerId": {
           "type": "string"
         },
+        "scope": {
+          "type": "string"
+        },
         "sessionId": {
           "type": "string"
         },
@@ -4547,6 +4637,9 @@
       "properties": {
         "providerId": {
           "type": "string"
+        },
+        "status": {
+          "$ref": "#/$defs/StatusSnapshot"
         }
       },
       "required": [
@@ -5183,6 +5276,12 @@
     "SessionListResult": {
       "additionalProperties": false,
       "properties": {
+        "checkpoints": {
+          "items": {
+            "$ref": "#/$defs/CheckpointSummary"
+          },
+          "type": "array"
+        },
         "sessions": {
           "items": {
             "$ref": "#/$defs/SessionSummary"
@@ -5386,6 +5485,9 @@
         },
         "live": {
           "type": "boolean"
+        },
+        "messageCount": {
+          "type": "integer"
         },
         "model": {
           "type": "string"

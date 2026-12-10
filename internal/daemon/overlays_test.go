@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -16,6 +17,7 @@ import (
 	"github.com/undeadindustries/sagittarius/internal/daemon"
 	"github.com/undeadindustries/sagittarius/pkg/client"
 	"github.com/undeadindustries/sagittarius/pkg/protocol"
+	"github.com/undeadindustries/sagittarius/pkg/protocol/jsonrpc"
 )
 
 func startOverlayMockServer(t *testing.T) *httptest.Server {
@@ -65,6 +67,14 @@ func TestOverlayRPCConformance(t *testing.T) {
 	srv, err := daemon.NewServer(daemon.ServerOptions{
 		SkipLoginShellEnv: true,
 		CoalesceWindow:    5 * time.Millisecond,
+		CheckUpdateFunc: func(context.Context) (protocol.AppCheckUpdateResult, error) {
+			return protocol.AppCheckUpdateResult{
+				CurrentVersion:  "v0.29.7",
+				LatestVersion:   "v0.30.0",
+				UpdateAvailable: true,
+				ReleaseURL:      "https://github.com/undeadindustries/sagittarius/releases/tag/v0.30.0",
+			}, nil
+		},
 	})
 	if err != nil {
 		t.Fatalf("NewServer: %v", err)
@@ -183,13 +193,59 @@ func TestOverlayRPCConformance(t *testing.T) {
 			t.Fatalf("ProvidersSaveCustom(restore env var): %v", err)
 		}
 
-		if err := cli.ProvidersCurate(ctx, protocol.ProvidersCurateParams{
+		if _, err := cli.ProvidersCurate(ctx, protocol.ProvidersCurateParams{
 			SessionID:  sess.SessionID,
 			ProviderID: "local-vllm",
 			Scope:      "global",
 			Models:     []string{"mock-alpha", "mock-beta"},
 		}); err != nil {
 			t.Fatalf("ProvidersCurate: %v", err)
+		}
+
+		// Global curation with zero models must be rejected with ErrInvalidParams.
+		if _, err := cli.ProvidersCurate(ctx, protocol.ProvidersCurateParams{
+			SessionID:  sess.SessionID,
+			ProviderID: "local-vllm",
+			Scope:      "global",
+			Models:     []string{},
+		}); !client.IsRPCErrorCode(err, jsonrpc.ErrInvalidParams) {
+			t.Fatalf("ProvidersCurate(empty global) err = %v, want ErrInvalidParams", err)
+		}
+
+		// Project-scoped curation populates ProjectActiveModels independently of
+		// GlobalActiveModels, and an empty project curation clears the override.
+		if _, err := cli.ProvidersCurate(ctx, protocol.ProvidersCurateParams{
+			SessionID:  sess.SessionID,
+			ProviderID: "local-vllm",
+			Scope:      "project",
+			Models:     []string{"mock-beta"},
+		}); err != nil {
+			t.Fatalf("ProvidersCurate(project): %v", err)
+		}
+		scopedItem := findProviderItem(t, cli, sess.SessionID, "local-vllm")
+		if !reflect.DeepEqual(scopedItem.GlobalActiveModels, []string{"mock-alpha", "mock-beta"}) {
+			t.Fatalf("GlobalActiveModels = %v, want [mock-alpha mock-beta]", scopedItem.GlobalActiveModels)
+		}
+		if !reflect.DeepEqual(scopedItem.ProjectActiveModels, []string{"mock-beta"}) {
+			t.Fatalf("ProjectActiveModels = %v, want [mock-beta]", scopedItem.ProjectActiveModels)
+		}
+		if !reflect.DeepEqual(scopedItem.ActiveModels, []string{"mock-beta"}) {
+			t.Fatalf("ActiveModels (merged) = %v, want [mock-beta]", scopedItem.ActiveModels)
+		}
+		if _, err := cli.ProvidersCurate(ctx, protocol.ProvidersCurateParams{
+			SessionID:  sess.SessionID,
+			ProviderID: "local-vllm",
+			Scope:      "project",
+			Models:     []string{},
+		}); err != nil {
+			t.Fatalf("ProvidersCurate(clear project): %v", err)
+		}
+		clearedItem := findProviderItem(t, cli, sess.SessionID, "local-vllm")
+		if len(clearedItem.ProjectActiveModels) != 0 {
+			t.Fatalf("ProjectActiveModels after clear = %v, want empty", clearedItem.ProjectActiveModels)
+		}
+		if !reflect.DeepEqual(clearedItem.ActiveModels, []string{"mock-alpha", "mock-beta"}) {
+			t.Fatalf("ActiveModels after project clear = %v, want [mock-alpha mock-beta]", clearedItem.ActiveModels)
 		}
 
 		disc, err := cli.ProvidersDiscover(ctx, sess.SessionID, "local-vllm")
@@ -215,6 +271,122 @@ func TestOverlayRPCConformance(t *testing.T) {
 		}
 		if list.ActiveProviderID != "local-vllm" || len(list.Presets) == 0 {
 			t.Fatalf("ProvidersList = %+v", list)
+		}
+
+		// Live-model coercion: select mock-beta on active provider, then curate
+		// activeModels to [mock-alpha] only; live model must coerce to mock-alpha.
+		if _, err := cli.ModelsSelect(ctx, protocol.ModelsSelectParams{
+			SessionID:  sess.SessionID,
+			ProviderID: "local-vllm",
+			Model:      "mock-beta",
+			Scope:      "global",
+		}); err != nil {
+			t.Fatalf("ModelsSelect(mock-beta before coercion): %v", err)
+		}
+		coercedRes, err := cli.ProvidersCurate(ctx, protocol.ProvidersCurateParams{
+			SessionID:  sess.SessionID,
+			ProviderID: "local-vllm",
+			Scope:      "global",
+			Models:     []string{"mock-alpha"},
+		})
+		if err != nil {
+			t.Fatalf("ProvidersCurate(coercion): %v", err)
+		}
+		if coercedRes.CoercedModel != "mock-alpha" || coercedRes.Status == nil || coercedRes.Status.Model != "mock-alpha" {
+			t.Fatalf("ProvidersCurate coercion = %+v, status=%+v; want coercedModel=mock-alpha", coercedRes, coercedRes.Status)
+		}
+		// Restore full curated list for subsequent subtests.
+		if _, err := cli.ProvidersCurate(ctx, protocol.ProvidersCurateParams{
+			SessionID:  sess.SessionID,
+			ProviderID: "local-vllm",
+			Scope:      "global",
+			Models:     []string{"mock-alpha", "mock-beta"},
+		}); err != nil {
+			t.Fatalf("ProvidersCurate(restore): %v", err)
+		}
+
+		// Adding a custom provider with Activate=true switches the active provider.
+		activated, err := cli.ProvidersSaveCustom(ctx, protocol.ProvidersSaveCustomParams{
+			SessionID:    sess.SessionID,
+			ProviderID:   "local-vllm-2",
+			DisplayName:  "Local vLLM 2",
+			BaseURL:      llm.URL + "/v1",
+			APIKeyEnvVar: stringPtr("OVERLAY_TEST_KEY"),
+			WireFormat:   "openai-chat",
+			DefaultModel: "mock-beta",
+			IsNew:        true,
+			Activate:     true,
+		})
+		if err != nil || activated.ProviderID != "local-vllm-2" || activated.Status == nil {
+			t.Fatalf("ProvidersSaveCustom(activate) = %+v, err=%v", activated, err)
+		}
+		listAfterActivate, err := cli.ProvidersList(ctx, sess.SessionID)
+		if err != nil || listAfterActivate.ActiveProviderID != "local-vllm-2" {
+			t.Fatalf("ActiveProviderID after Activate = %q, err=%v; want local-vllm-2", listAfterActivate.ActiveProviderID, err)
+		}
+		// Switch back to local-vllm and clean up local-vllm-2.
+		if _, err := cli.ProvidersSwitch(ctx, protocol.ProvidersSwitchParams{
+			SessionID:  sess.SessionID,
+			ProviderID: "local-vllm",
+			Scope:      "global",
+		}); err != nil {
+			t.Fatalf("ProvidersSwitch back: %v", err)
+		}
+		if err := cli.ProvidersRemoveCustom(ctx, sess.SessionID, "local-vllm-2"); err != nil {
+			t.Fatalf("ProvidersRemoveCustom(local-vllm-2): %v", err)
+		}
+
+		// Adding a preset/custom provider requiring an API key without supplying
+		// one upfront (Activate=true, APIKey="") must save the definition cleanly
+		// while keeping the previously active working provider active on disk and
+		// in session state.
+		t.Setenv("OPENROUTER_TEST_UNSET_API_KEY", "")
+		deferred, err := cli.ProvidersSaveCustom(ctx, protocol.ProvidersSaveCustomParams{
+			SessionID:    sess.SessionID,
+			ProviderID:   "openrouter",
+			DisplayName:  "OpenRouter",
+			BaseURL:      "https://openrouter.ai/api/v1",
+			APIKeyEnvVar: stringPtr("OPENROUTER_TEST_UNSET_API_KEY"),
+			WireFormat:   "openai-chat",
+			DefaultModel: "openai/gpt-4o",
+			APIKey:       "",
+			IsNew:        true,
+			Activate:     true,
+		})
+		if err != nil {
+			t.Fatalf("ProvidersSaveCustom(openrouter without key) unexpected err: %v", err)
+		}
+		if deferred.ProviderID != "openrouter" || deferred.Status != nil {
+			t.Fatalf("ProvidersSaveCustom(openrouter without key) = %+v, want ProviderID=openrouter Status=nil", deferred)
+		}
+		listAfterNoKey, err := cli.ProvidersList(ctx, sess.SessionID)
+		if err != nil {
+			t.Fatalf("ProvidersList after openrouter add: %v", err)
+		}
+		if listAfterNoKey.ActiveProviderID != "local-vllm" {
+			t.Fatalf("ActiveProviderID after unkeyed save_custom = %q, want local-vllm", listAfterNoKey.ActiveProviderID)
+		}
+		orItem := findProviderItem(t, cli, sess.SessionID, "openrouter")
+		if orItem.CustomDef == nil || orItem.CustomDef.APIKeyEnvVar != "OPENROUTER_TEST_UNSET_API_KEY" {
+			t.Fatalf("openrouter CustomDef = %+v, want APIKeyEnvVar=OPENROUTER_TEST_UNSET_API_KEY", orItem.CustomDef)
+		}
+		rawGlobalSettings, err := os.ReadFile(filepath.Join(home, ".sagittarius", "settings.json"))
+		if err != nil {
+			t.Fatalf("read global settings.json: %v", err)
+		}
+		var diskSettings struct {
+			Providers struct {
+				Active string `json:"active"`
+			} `json:"providers"`
+		}
+		if err := json.Unmarshal(rawGlobalSettings, &diskSettings); err != nil {
+			t.Fatalf("decode global settings.json: %v", err)
+		}
+		if diskSettings.Providers.Active != "local-vllm" {
+			t.Fatalf("on-disk providers.active = %q, want local-vllm", diskSettings.Providers.Active)
+		}
+		if err := cli.ProvidersRemoveCustom(ctx, sess.SessionID, "openrouter"); err != nil {
+			t.Fatalf("ProvidersRemoveCustom(openrouter): %v", err)
 		}
 	})
 
@@ -252,9 +424,83 @@ func TestOverlayRPCConformance(t *testing.T) {
 		if cyc.Status.ReasoningEffort != cyc.Level || cyc.Status.Model == "" {
 			t.Fatalf("ReasoningCycle status = %+v, want effort=%q and non-empty model", cyc.Status, cyc.Level)
 		}
+
+		// Removing the live model ("mock-beta") from the curated set must coerce
+		// the active model to "mock-alpha" and report CoercedModel.
+		curRes, err := cli.ProvidersCurate(ctx, protocol.ProvidersCurateParams{
+			SessionID:  sess.SessionID,
+			ProviderID: "local-vllm",
+			Scope:      "global",
+			Models:     []string{"mock-alpha"},
+		})
+		if err != nil {
+			t.Fatalf("ProvidersCurate(coerce): %v", err)
+		}
+		if curRes.CoercedModel != "mock-alpha" || curRes.Status == nil || curRes.Status.Model != "mock-alpha" {
+			t.Fatalf("ProvidersCurate(coerce) = %+v, want CoercedModel=mock-alpha", curRes)
+		}
+		// Restore both models for subsequent subtests.
+		if _, err := cli.ProvidersCurate(ctx, protocol.ProvidersCurateParams{
+			SessionID:  sess.SessionID,
+			ProviderID: "local-vllm",
+			Scope:      "global",
+			Models:     []string{"mock-alpha", "mock-beta"},
+		}); err != nil {
+			t.Fatalf("ProvidersCurate(restore): %v", err)
+		}
 	})
 
 	t.Run("modes and subagents routing", func(t *testing.T) {
+		// Set utility subagent routes in BOTH global and project scopes while
+		// Subagents remains nil (no coding/research/reviewer overrides yet).
+		if _, err := cli.ModesSet(ctx, protocol.ModesSetParams{
+			SessionID:  sess.SessionID,
+			Target:     "subagents",
+			Slot:       "utility",
+			ProviderID: "local-vllm",
+			Model:      "mock-alpha",
+			Scope:      "global",
+		}); err != nil {
+			t.Fatalf("ModesSet(utility global): %v", err)
+		}
+		if _, err := cli.ModesSet(ctx, protocol.ModesSetParams{
+			SessionID:  sess.SessionID,
+			Target:     "subagents",
+			Slot:       "utility",
+			ProviderID: "local-vllm",
+			Model:      "mock-beta",
+			Scope:      "project",
+		}); err != nil {
+			t.Fatalf("ModesSet(utility project): %v", err)
+		}
+		gotUtil, err := cli.ModesGet(ctx, sess.SessionID)
+		if err != nil {
+			t.Fatalf("ModesGet(utility): %v", err)
+		}
+		foundUtility := false
+		for _, sub := range gotUtil.Subagents {
+			if sub.Slot == "utility" {
+				foundUtility = true
+				if sub.GlobalProvider != "local-vllm" || sub.GlobalModel != "mock-alpha" {
+					t.Fatalf("utility global route = (%q, %q), want (local-vllm, mock-alpha)", sub.GlobalProvider, sub.GlobalModel)
+				}
+				if sub.ProjectProvider != "local-vllm" || sub.ProjectModel != "mock-beta" {
+					t.Fatalf("utility project route = (%q, %q), want (local-vllm, mock-beta)", sub.ProjectProvider, sub.ProjectModel)
+				}
+			}
+		}
+		if !foundUtility {
+			t.Fatalf("ModesGet missing utility slot: %+v", gotUtil.Subagents)
+		}
+		if _, err := cli.ModesSet(ctx, protocol.ModesSetParams{
+			SessionID: sess.SessionID,
+			Target:    "subagents",
+			Scope:     "global",
+			ResetAll:  true,
+		}); err != nil {
+			t.Fatalf("ModesSet(resetAll subagents global): %v", err)
+		}
+
 		if _, err := cli.ModesSet(ctx, protocol.ModesSetParams{
 			SessionID:  sess.SessionID,
 			Target:     "modes",
@@ -306,8 +552,9 @@ func TestOverlayRPCConformance(t *testing.T) {
 			Scope:     "project",
 			Form: protocol.MCPServerForm{
 				Name:      "demo-mcp",
-				Transport: "stdio",
-				Command:   "true",
+				Transport: "http",
+				URL:       "http://127.0.0.1:9999/mcp",
+				Bearer:    "super-secret-bearer",
 				Disabled:  true,
 			},
 		}); err != nil {
@@ -317,6 +564,36 @@ func TestOverlayRPCConformance(t *testing.T) {
 		if err != nil || len(mcpList.Servers) != 1 || mcpList.Servers[0].Name != "demo-mcp" {
 			t.Fatalf("MCPList = %+v, err=%v", mcpList, err)
 		}
+		if !mcpList.Servers[0].HasBearerToken {
+			t.Fatalf("MCPList HasBearerToken = false, want true")
+		}
+		if mcpList.Servers[0].Form != nil && mcpList.Servers[0].Form.Bearer != "" {
+			t.Fatalf("MCPList leaked secret bearer in Form: %q", mcpList.Servers[0].Form.Bearer)
+		}
+
+		// Clear stored bearer token via ClearBearerToken without sending a new secret.
+		if err := cli.MCPSave(ctx, protocol.MCPSaveParams{
+			SessionID:        sess.SessionID,
+			OriginalName:     "demo-mcp",
+			Scope:            "project",
+			ClearBearerToken: true,
+			Form: protocol.MCPServerForm{
+				Name:      "demo-mcp",
+				Transport: "http",
+				URL:       "http://127.0.0.1:9999/mcp",
+				Disabled:  true,
+			},
+		}); err != nil {
+			t.Fatalf("MCPSave(clearBearerToken): %v", err)
+		}
+		mcpListAfterClear, err := cli.MCPList(ctx, sess.SessionID)
+		if err != nil || len(mcpListAfterClear.Servers) != 1 {
+			t.Fatalf("MCPList after clear = %+v, err=%v", mcpListAfterClear, err)
+		}
+		if mcpListAfterClear.Servers[0].HasBearerToken {
+			t.Fatalf("MCPList HasBearerToken after clear = true, want false")
+		}
+
 		toolsList, err := cli.ToolsList(ctx, sess.SessionID)
 		if err != nil || len(toolsList.Builtins) == 0 {
 			t.Fatalf("ToolsList = %+v, err=%v", toolsList, err)
@@ -486,6 +763,113 @@ func TestOverlayRPCConformance(t *testing.T) {
 			t.Fatalf("CatalogReload: %v", err)
 		}
 	})
+
+	t.Run("session list message count, checkpoints save/resume/delete, and app/checkUpdate", func(t *testing.T) {
+		upd, err := cli.AppCheckUpdate(ctx)
+		if err != nil {
+			t.Fatalf("AppCheckUpdate: %v", err)
+		}
+		if !upd.UpdateAvailable || upd.CurrentVersion != "v0.29.7" || upd.LatestVersion != "v0.30.0" || upd.ReleaseURL == "" {
+			t.Fatalf("AppCheckUpdate = %+v", upd)
+		}
+
+		// Run one prompt turn so the session has recorded messages.
+		doneCh := make(chan struct{}, 1)
+		unsub := cli.SubscribeSession(sess.SessionID, func(ev protocol.Event) {
+			if ev.Type == protocol.EventTurnDone {
+				select {
+				case doneCh <- struct{}{}:
+				default:
+				}
+			}
+		})
+		defer unsub()
+		if _, err := cli.SessionAttach(ctx, sess.SessionID, 0); err != nil {
+			t.Fatalf("SessionAttach: %v", err)
+		}
+		if _, err := cli.Prompt(ctx, sess.SessionID, []protocol.ContentBlock{{
+			Type: protocol.ContentText,
+			Text: "hello checkpoint test",
+		}}); err != nil {
+			t.Fatalf("Prompt: %v", err)
+		}
+		select {
+		case <-doneCh:
+		case <-ctx.Done():
+			t.Fatal("timed out waiting for turn_done")
+		}
+
+		// Save checkpoint via ops/invoke (/chat save alpha).
+		if _, err := cli.OpsInvoke(ctx, protocol.OpsInvokeParams{
+			SessionID: sess.SessionID,
+			Path:      []string{"chat", "save"},
+			Args:      "alpha",
+		}); err != nil {
+			t.Fatalf("OpsInvoke(chat save alpha): %v", err)
+		}
+
+		listed, err := cli.SessionList(ctx, root, "")
+		if err != nil {
+			t.Fatalf("SessionList: %v", err)
+		}
+		foundSess := false
+		for _, s := range listed.Sessions {
+			if s.SessionID == sess.SessionID {
+				foundSess = true
+				if s.MessageCount < 2 {
+					t.Fatalf("SessionSummary.MessageCount = %d, want >= 2", s.MessageCount)
+				}
+			}
+		}
+		if !foundSess {
+			t.Fatalf("SessionList missing active session %q: %+v", sess.SessionID, listed.Sessions)
+		}
+		if len(listed.Checkpoints) != 1 || listed.Checkpoints[0].Tag != "alpha" {
+			t.Fatalf("SessionList.Checkpoints = %+v, want [alpha]", listed.Checkpoints)
+		}
+		if listed.Checkpoints[0].MessageCount < 2 || listed.Checkpoints[0].UpdatedAt == "" || listed.Checkpoints[0].Model == "" {
+			t.Fatalf("CheckpointSummary missing metadata: %+v", listed.Checkpoints[0])
+		}
+
+		// Clear history, then restore checkpoint via ops/invoke (/chat resume alpha)
+		// and verify SessionSnapshot returns the restored transcript!
+		if _, err := cli.OpsInvoke(ctx, protocol.OpsInvokeParams{
+			SessionID: sess.SessionID,
+			Path:      []string{"clear"},
+		}); err != nil {
+			t.Fatalf("OpsInvoke(clear): %v", err)
+		}
+		if _, err := cli.OpsInvoke(ctx, protocol.OpsInvokeParams{
+			SessionID: sess.SessionID,
+			Path:      []string{"chat", "resume"},
+			Args:      "alpha",
+		}); err != nil {
+			t.Fatalf("OpsInvoke(chat resume alpha): %v", err)
+		}
+		snapAfterResume, err := cli.SessionSnapshot(ctx, sess.SessionID)
+		if err != nil {
+			t.Fatalf("SessionSnapshot after checkpoint resume: %v", err)
+		}
+		if len(snapAfterResume.Transcript) < 2 {
+			t.Fatalf("Transcript after checkpoint resume = %+v, want >= 2 entries", snapAfterResume.Transcript)
+		}
+
+		// Delete checkpoint via ops/invoke (/chat delete alpha).
+		if _, err := cli.OpsInvoke(ctx, protocol.OpsInvokeParams{
+			SessionID: sess.SessionID,
+			Path:      []string{"chat", "delete"},
+			Args:      "alpha",
+		}); err != nil {
+			t.Fatalf("OpsInvoke(chat delete alpha): %v", err)
+		}
+		listedAfterDelete, err := cli.SessionList(ctx, root, "")
+		if err != nil {
+			t.Fatalf("SessionList after checkpoint delete: %v", err)
+		}
+		if len(listedAfterDelete.Checkpoints) != 0 {
+			t.Fatalf("Checkpoints after delete = %+v, want empty", listedAfterDelete.Checkpoints)
+		}
+	})
 }
 
 // stringPtr returns a pointer to v for the clearable *string protocol fields.
@@ -509,4 +893,19 @@ func customProviderEnvVar(t *testing.T, cli *client.Client, sessionID, providerI
 	}
 	t.Fatalf("provider %q not in ProvidersList", providerID)
 	return ""
+}
+
+func findProviderItem(t *testing.T, cli *client.Client, sessionID, providerID string) protocol.ProviderItem {
+	t.Helper()
+	list, err := cli.ProvidersList(context.Background(), sessionID)
+	if err != nil {
+		t.Fatalf("ProvidersList: %v", err)
+	}
+	for _, p := range list.Providers {
+		if p.ID == providerID {
+			return p
+		}
+	}
+	t.Fatalf("provider %q not in ProvidersList", providerID)
+	return protocol.ProviderItem{}
 }

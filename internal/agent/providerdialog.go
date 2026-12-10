@@ -662,6 +662,21 @@ func (d *providerDialogDeps) ActiveModels(id string) []string {
 	return provider.CuratedActiveModels(d.settings(), id)
 }
 
+// GlobalActiveModels returns the curated active-model set saved in the global
+// settings tier for id, without project overrides or fallbacks.
+func (d *providerDialogDeps) GlobalActiveModels(id string) []string {
+	return provider.CuratedActiveModels(d.app.scopeDocument(config.ScopeGlobal), id)
+}
+
+// ProjectActiveModels returns the curated active-model set saved in the project
+// settings tier for id, without global inheritance or fallbacks.
+func (d *providerDialogDeps) ProjectActiveModels(id string) []string {
+	if !d.ProjectAvailable() {
+		return nil
+	}
+	return provider.CuratedActiveModels(d.app.scopeDocument(config.ScopeProject), id)
+}
+
 // SetActiveModels persists the curated active-model set and caches reasoning
 // capability for the selected models only (one discovery call when needed).
 // Activation does not change the live model, so no runner rebuild is required.

@@ -28,6 +28,7 @@ import (
 	"github.com/undeadindustries/sagittarius/internal/modes"
 	"github.com/undeadindustries/sagittarius/internal/provider"
 	"github.com/undeadindustries/sagittarius/internal/remote"
+	"github.com/undeadindustries/sagittarius/internal/selfupdate"
 	"github.com/undeadindustries/sagittarius/internal/session"
 	"github.com/undeadindustries/sagittarius/internal/storage"
 	"github.com/undeadindustries/sagittarius/internal/termservice"
@@ -105,9 +106,16 @@ type ServerOptions struct {
 	// TemporaryOrphanGrace overrides how long an unattached temporary session
 	// stays alive before being closed and deleted (default 2m; tests inject short durations).
 	TemporaryOrphanGrace time.Duration
+	// CheckUpdateFunc optionally overrides GitHub release probing in app/checkUpdate
+	// (used by deterministic unit tests).
+	CheckUpdateFunc func(ctx context.Context) (protocol.AppCheckUpdateResult, error)
 }
 
 const (
+	// defaultUpdateRepo is the GitHub repository queried by app/checkUpdate.
+	defaultUpdateRepo = "undeadindustries/sagittarius"
+	// appUpdateCheckTimeout bounds outbound GitHub release lookups.
+	appUpdateCheckTimeout = 10 * time.Second
 	// maxPrewarmProjects bounds how many registered workspaces warm their
 	// login-shell environment at daemon startup so historical projects.json
 	// entries cannot trigger unbounded shell startups.
@@ -805,6 +813,7 @@ func (s *Server) registerHandlers(conn *jsonrpc.Conn, connID string) {
 	s.registerGuarded(conn, protocol.MethodDaemonInfo, s.handleDaemonInfo)
 	s.registerGuarded(conn, protocol.MethodDaemonShutdown, s.handleDaemonShutdown)
 	s.registerGuarded(conn, protocol.MethodDaemonTLSReload, s.handleDaemonTLSReload)
+	s.registerGuarded(conn, protocol.MethodAppCheckUpdate, s.handleAppCheckUpdate)
 
 	s.registerGuarded(conn, protocol.MethodProjectList, s.handleProjectList)
 	s.registerGuarded(conn, protocol.MethodProjectOpen, s.handleProjectOpen)
@@ -890,6 +899,29 @@ func (s *Server) handleInitialize(ctx context.Context, raw json.RawMessage) (any
 
 func (s *Server) handleDaemonInfo(_ context.Context, _ json.RawMessage) (any, error) {
 	return s.descriptor(true), nil
+}
+
+func (s *Server) handleAppCheckUpdate(ctx context.Context, _ json.RawMessage) (any, error) {
+	if s.opts.CheckUpdateFunc != nil {
+		return s.opts.CheckUpdateFunc(ctx)
+	}
+	checkCtx, cancel := context.WithTimeout(ctx, appUpdateCheckTimeout)
+	defer cancel()
+
+	currentVer := strings.TrimSpace(version.Version)
+	if currentVer == "" {
+		currentVer = "dev"
+	}
+	rel, err := selfupdate.CheckLatest(checkCtx, defaultUpdateRepo)
+	if err != nil {
+		return nil, fmt.Errorf("check for updates: %w", err)
+	}
+	return protocol.AppCheckUpdateResult{
+		CurrentVersion:  currentVer,
+		LatestVersion:   rel.TagName,
+		UpdateAvailable: selfupdate.IsNewer(currentVer, rel.TagName),
+		ReleaseURL:      rel.HTMLURL,
+	}, nil
 }
 
 func (s *Server) handleDaemonShutdown(_ context.Context, raw json.RawMessage) (any, error) {
@@ -1105,11 +1137,11 @@ func (s *Server) handleSessionList(ctx context.Context, raw json.RawMessage) (an
 			if pErr == nil {
 				ws.HostID = resolvedID
 				if prof.BrainRemote.Enabled {
-					remoteSessions, bErr := s.listBrainRemoteSessions(ctx, ws.HostID, ws.Root, in.Scope, in.IncludeArchived, prof)
+					remoteRes, bErr := s.listBrainRemoteSessions(ctx, ws.HostID, ws.Root, in.Scope, in.IncludeArchived, prof)
 					if bErr != nil {
 						return nil, bErr
 					}
-					return protocol.SessionListResult{Sessions: remoteSessions}, nil
+					return *remoteRes, nil
 				}
 			}
 		}
@@ -1134,11 +1166,11 @@ func (s *Server) handleSessionList(ctx context.Context, raw json.RawMessage) (an
 			if pErr == nil {
 				filterHostOnly = resolvedID
 				if prof.BrainRemote.Enabled {
-					remoteSessions, bErr := s.listBrainRemoteSessions(ctx, filterHostOnly, "", in.Scope, in.IncludeArchived, prof)
+					remoteRes, bErr := s.listBrainRemoteSessions(ctx, filterHostOnly, "", in.Scope, in.IncludeArchived, prof)
 					if bErr != nil {
 						return nil, bErr
 					}
-					return protocol.SessionListResult{Sessions: remoteSessions}, nil
+					return *remoteRes, nil
 				}
 			}
 		}
@@ -1195,6 +1227,7 @@ func (s *Server) handleSessionList(ctx context.Context, raw json.RawMessage) (an
 		tmpDir, _ := storage.ProjectTmpDir(projKey)
 		for _, info := range infos {
 			listID, live, recordID, model := info.ID, false, "", ""
+			msgCount := info.MessageCount
 			isTemp := info.Temporary
 			if owner, ok := byRecord[info.ID]; ok {
 				listID, live = owner.id, true
@@ -1207,6 +1240,7 @@ func (s *Server) handleSessionList(ctx context.Context, raw json.RawMessage) (an
 				// not-yet-persisted rows below, so /model shows up here.
 				if owner.eng != nil && owner.eng.Runner != nil {
 					model = owner.eng.Runner.Model()
+					msgCount = max(msgCount, len(owner.eng.Runner.History()))
 				}
 			} else if _, handleTaken := liveIDs[info.ID]; handleTaken {
 				// The live handle that started this record has rotated to
@@ -1230,18 +1264,19 @@ func (s *Server) handleSessionList(ctx context.Context, raw json.RawMessage) (an
 				continue
 			}
 			out = append(out, protocol.SessionSummary{
-				SessionID: listID,
-				Slug:      slug,
-				Root:      ws.Root,
-				HostID:    ws.HostID,
-				Title:     info.DisplayName,
-				Branch:    info.Branch,
-				Model:     model,
-				Live:      live,
-				Updated:   info.LastUpdated,
-				RecordID:  recordID,
-				Archived:  info.Archived,
-				Temporary: isTemp,
+				SessionID:    listID,
+				Slug:         slug,
+				Root:         ws.Root,
+				HostID:       ws.HostID,
+				Title:        info.DisplayName,
+				Branch:       info.Branch,
+				Model:        model,
+				Live:         live,
+				Updated:      info.LastUpdated,
+				RecordID:     recordID,
+				MessageCount: msgCount,
+				Archived:     info.Archived,
+				Temporary:    isTemp,
 			})
 		}
 	}
@@ -1272,18 +1307,23 @@ func (s *Server) handleSessionList(ctx context.Context, raw json.RawMessage) (an
 		if ms.eng.Workspace.HostID == "" {
 			branch = session.CurrentBranch(ms.eng.Root)
 		}
+		msgCount := 0
+		if ms.eng != nil && ms.eng.Runner != nil {
+			msgCount = len(ms.eng.Runner.History())
+		}
 		out = append(out, protocol.SessionSummary{
-			SessionID: id,
-			RecordID:  recordID,
-			Branch:    branch,
-			Slug:      slug,
-			Root:      ms.eng.Root,
-			HostID:    ms.eng.Workspace.HostID,
-			Title:     ms.liveTitle(),
-			Model:     ms.eng.Runner.Model(),
-			Live:      true,
-			Updated:   updated,
-			Temporary: ms.isTemporary(),
+			SessionID:    id,
+			RecordID:     recordID,
+			Branch:       branch,
+			Slug:         slug,
+			Root:         ms.eng.Root,
+			HostID:       ms.eng.Workspace.HostID,
+			Title:        ms.liveTitle(),
+			Model:        ms.eng.Runner.Model(),
+			Live:         true,
+			Updated:      updated,
+			MessageCount: msgCount,
+			Temporary:    ms.isTemporary(),
 		})
 	}
 	for id, ps := range proxiedLive {
@@ -1315,7 +1355,28 @@ func (s *Server) handleSessionList(ctx context.Context, raw json.RawMessage) (an
 			Temporary: h.Status.Temporary,
 		})
 	}
-	return protocol.SessionListResult{Sessions: out}, nil
+	var checkpoints []protocol.CheckpointSummary
+	if filterKey != "" {
+		if _, registered := projects[filterKey]; registered {
+			if chatsDir, cErr := session.ChatsDir(filterKey); cErr == nil {
+				if cpInfos, lErr := session.ListCheckpoints(chatsDir); lErr == nil && len(cpInfos) > 0 {
+					checkpoints = make([]protocol.CheckpointSummary, 0, len(cpInfos))
+					for _, cp := range cpInfos {
+						checkpoints = append(checkpoints, protocol.CheckpointSummary{
+							Tag:          cp.Tag,
+							UpdatedAt:    cp.UpdatedAt,
+							MessageCount: cp.MessageCount,
+							Model:        cp.Model,
+						})
+					}
+				}
+			}
+		}
+	}
+	return protocol.SessionListResult{
+		Sessions:    out,
+		Checkpoints: checkpoints,
+	}, nil
 }
 
 func (s *Server) handleSessionNew(ctx context.Context, raw json.RawMessage) (any, error) {

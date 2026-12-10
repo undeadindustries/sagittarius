@@ -3,15 +3,19 @@ package daemon
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
 	"github.com/undeadindustries/sagittarius/internal/bgproc"
 	"github.com/undeadindustries/sagittarius/internal/config"
+	"github.com/undeadindustries/sagittarius/internal/credentials"
 	"github.com/undeadindustries/sagittarius/internal/session"
 	"github.com/undeadindustries/sagittarius/internal/ui/mcpdialog"
 	"github.com/undeadindustries/sagittarius/internal/ui/modesdialog"
+	"github.com/undeadindustries/sagittarius/internal/ui/providersdialog"
 	"github.com/undeadindustries/sagittarius/pkg/protocol"
 	"github.com/undeadindustries/sagittarius/pkg/protocol/jsonrpc"
 )
@@ -349,17 +353,22 @@ func (s *Server) handleProvidersList(_ context.Context, raw json.RawMessage) (an
 	ms.opMu.Lock()
 	defer ms.opMu.Unlock()
 
-	deps := ms.app.ProviderDialogDeps()
+	return buildProvidersListResult(ms, ms.app.ProviderDialogDeps()), nil
+}
+
+func buildProvidersListResult(ms *managedSession, deps providersdialog.Deps) protocol.ProvidersListResult {
 	projAvail := deps.ProjectAvailable()
 	entries := deps.ListProviders()
 	items := make([]protocol.ProviderItem, 0, len(entries))
 	for _, e := range entries {
 		var projSettings map[string]string
+		var projActiveModels []string
 		if projAvail {
 			projSettings = deps.ProviderSettings(e.ID, config.ScopeProject)
+			projActiveModels = deps.ProjectActiveModels(e.ID)
 		}
 		var customDef *protocol.CustomProviderFields
-		if e.IsCustom && ms.eng != nil && ms.eng.Docs != nil && ms.eng.Docs.Merged() != nil {
+		if e.IsCustom && ms != nil && ms.eng != nil && ms.eng.Docs != nil && ms.eng.Docs.Merged() != nil {
 			if merged := ms.eng.Docs.Merged(); merged.Providers != nil {
 				if def, ok := merged.Providers.Custom[e.ID]; ok {
 					customDef = &protocol.CustomProviderFields{
@@ -386,6 +395,8 @@ func (s *Server) handleProvidersList(_ context.Context, raw json.RawMessage) (an
 			GlobalSettings:       deps.ProviderSettings(e.ID, config.ScopeGlobal),
 			ProjectSettings:      projSettings,
 			ActiveModels:         deps.ActiveModels(e.ID),
+			GlobalActiveModels:   deps.GlobalActiveModels(e.ID),
+			ProjectActiveModels:  projActiveModels,
 			SystemPromptPresetID: deps.SystemPromptPresetID(e.ID),
 			CustomDef:            customDef,
 		})
@@ -410,7 +421,7 @@ func (s *Server) handleProvidersList(_ context.Context, raw json.RawMessage) (an
 		ProjectAvailable: projAvail,
 		Providers:        items,
 		Presets:          presets,
-	}, nil
+	}
 }
 
 func (s *Server) handleProvidersSwitch(ctx context.Context, raw json.RawMessage) (any, error) {
@@ -445,9 +456,23 @@ func (s *Server) handleProvidersSaveCustom(ctx context.Context, raw json.RawMess
 		return nil, err
 	}
 	deps := ms.app.ProviderDialogDeps()
+	scope := config.ScopeGlobal
+	if strings.TrimSpace(in.Scope) != "" {
+		var sErr error
+		scope, sErr = resolveEffectiveScope(in.Scope, deps.ProjectAvailable())
+		if sErr != nil {
+			return nil, sErr
+		}
+	}
 	id := strings.TrimSpace(in.ProviderID)
 
+	var docs *config.Documents
+	if ms.eng != nil {
+		docs = ms.eng.Docs
+	}
+	var activated bool
 	if err := ms.withIdleOp(func() error {
+		prevActive := strings.TrimSpace(deps.ActiveProviderID())
 		if in.IsNew {
 			if id == "" {
 				id = deps.GenerateProviderID(in.BaseURL)
@@ -470,13 +495,17 @@ func (s *Server) handleProvidersSaveCustom(ctx context.Context, raw json.RawMess
 				DefaultContextLimit: ctxLimPtr,
 				WorkspaceID:         strings.TrimSpace(derefString(in.WorkspaceID)),
 			}
-			hadActive := strings.TrimSpace(deps.ActiveProviderID()) != ""
 			if err := deps.AddCustomProvider(ctx, id, def, in.APIKey); err != nil {
 				return err
 			}
+			if in.Activate {
+				var aErr error
+				activated, aErr = activateSavedProvider(ctx, docs, deps, id, prevActive, scope)
+				return aErr
+			}
 			// Auto-activate only when configuring the very first provider.
-			if !hadActive && def.DefaultModel != "" {
-				_ = deps.SwitchProvider(ctx, id, config.ScopeGlobal)
+			if prevActive == "" && def.DefaultModel != "" {
+				_, _ = activateSavedProvider(ctx, docs, deps, id, prevActive, config.ScopeGlobal)
 			}
 			return nil
 		}
@@ -493,11 +522,130 @@ func (s *Server) handleProvidersSaveCustom(ctx context.Context, raw json.RawMess
 				return kErr
 			}
 		}
+		if in.Activate {
+			var aErr error
+			activated, aErr = activateSavedProvider(ctx, docs, deps, id, prevActive, scope)
+			return aErr
+		}
 		return nil
 	}); err != nil {
 		return nil, err
 	}
-	return protocol.ProvidersSaveCustomResult{ProviderID: id}, nil
+	res := protocol.ProvidersSaveCustomResult{ProviderID: id}
+	if activated {
+		st := ms.statusSnapshot()
+		res.Status = &st
+	}
+	return res, nil
+}
+
+// activateSavedProvider switches the active provider to id in scope and reports
+// whether id became active. SwitchProvider persists providers.active before
+// RebuildRunner validates credentials and constructs the generator, so any
+// failure rolls back providers.active to prevActive rather than leaving
+// settings.json pointed at an unbuildable provider. When activation fails only
+// because no API key is configured yet (credentials.ErrAPIKeyMissing), the
+// rollback succeeds without failing providers/save_custom so newly added
+// preset/custom definitions open cleanly in Configure ready for key entry.
+func activateSavedProvider(
+	ctx context.Context,
+	docs *config.Documents,
+	deps providersdialog.Deps,
+	id, prevActive string,
+	scope config.SettingScope,
+) (bool, error) {
+	prevGlobalActive := settingsActiveRaw(docs, config.ScopeGlobal)
+	prevProjectActive := settingsActiveRaw(docs, config.ScopeProject)
+
+	err := deps.SwitchProvider(ctx, id, scope)
+	if err == nil {
+		return true, nil
+	}
+
+	restoreSavedActiveProvider(ctx, docs, deps, id, prevActive, prevGlobalActive, prevProjectActive, scope)
+	if errors.Is(err, credentials.ErrAPIKeyMissing) {
+		return false, nil
+	}
+	return false, fmt.Errorf("activate provider %q: %w", id, err)
+}
+
+func restoreSavedActiveProvider(
+	ctx context.Context,
+	docs *config.Documents,
+	deps providersdialog.Deps,
+	failedID, prevActive, prevGlobalActive, prevProjectActive string,
+	scope config.SettingScope,
+) {
+	if docs != nil {
+		if docs.ProjectAvailable() && settingsActiveRaw(docs, config.ScopeProject) != prevProjectActive {
+			// Best-effort rollback of project providers.active written before RebuildRunner failed.
+			_ = docs.MutateProject(func(project, _ *config.Settings) error {
+				restoreSettingsActiveField(project, prevProjectActive)
+				return nil
+			})
+		}
+		if settingsActiveRaw(docs, config.ScopeGlobal) != prevGlobalActive {
+			// Best-effort rollback of global providers.active written before RebuildRunner failed.
+			_ = docs.MutateGlobal(func(global *config.Settings) error {
+				restoreSettingsActiveField(global, prevGlobalActive)
+				return nil
+			})
+		}
+	}
+
+	normPrev := config.NormalizeProviderID(prevActive)
+	if normPrev != "" && normPrev != config.NormalizeProviderID(failedID) {
+		restoreScope := scope
+		if docs != nil {
+			if strings.TrimSpace(prevProjectActive) != "" {
+				restoreScope = config.ScopeProject
+			} else {
+				restoreScope = config.ScopeGlobal
+			}
+		}
+		// Best-effort switch back so App.baseProviderID and the live runner match prevActive.
+		_ = deps.SwitchProvider(ctx, prevActive, restoreScope)
+	}
+}
+
+func settingsActiveRaw(docs *config.Documents, scope config.SettingScope) string {
+	if docs == nil {
+		return ""
+	}
+	var s *config.Settings
+	if scope == config.ScopeProject {
+		s = docs.Project
+	} else {
+		s = docs.Global
+	}
+	if s == nil || s.Providers == nil {
+		return ""
+	}
+	return s.Providers.Active
+}
+
+func restoreSettingsActiveField(s *config.Settings, active string) {
+	if s == nil {
+		return
+	}
+	if active == "" {
+		if s.Providers == nil {
+			return
+		}
+		s.Providers.Active = ""
+		if s.Providers.OpenAI == nil &&
+			s.Providers.GeminiAPIKey == nil &&
+			s.Providers.OpenAIResponses == nil &&
+			len(s.Providers.Extra) == 0 &&
+			len(s.Providers.Custom) == 0 {
+			s.Providers = nil
+		}
+		return
+	}
+	if s.Providers == nil {
+		s.Providers = &config.ProvidersSettings{}
+	}
+	s.Providers.Active = active
 }
 
 // customDefinitionUpdate is one field write against a custom provider definition.
@@ -682,12 +830,63 @@ func (s *Server) handleProvidersCurate(ctx context.Context, raw json.RawMessage)
 			return nil, sErr
 		}
 	}
+	cleaned := cleanCuratedModels(in.Models)
+	if scope == config.ScopeGlobal && len(cleaned) == 0 {
+		return nil, &jsonrpc.RPCError{
+			Code:    jsonrpc.ErrInvalidParams,
+			Message: "select at least one model before saving",
+		}
+	}
+	var coercedModel string
 	if err := ms.withIdleOp(func() error {
-		return deps.SetActiveModels(ctx, in.ProviderID, in.Models, scope)
+		if err := deps.SetActiveModels(ctx, in.ProviderID, cleaned, scope); err != nil {
+			return err
+		}
+		eff := deps.ActiveModels(in.ProviderID)
+		if len(eff) > 0 &&
+			config.NormalizeProviderID(in.ProviderID) == config.NormalizeProviderID(deps.ActiveProviderID()) &&
+			!slices.Contains(eff, deps.CurrentModel(in.ProviderID)) {
+			if err := deps.SetModel(ctx, in.ProviderID, eff[0], scope); err != nil {
+				return err
+			}
+			coercedModel = eff[0]
+		}
+		return nil
 	}); err != nil {
 		return nil, err
 	}
-	return protocol.OKResult{OK: true}, nil
+	res := protocol.ProvidersCurateResult{
+		OK:           true,
+		CoercedModel: coercedModel,
+	}
+	if coercedModel != "" {
+		st := ms.statusSnapshot()
+		res.Status = &st
+	}
+	return res, nil
+}
+
+func cleanCuratedModels(models []string) []string {
+	if len(models) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(models))
+	out := make([]string, 0, len(models))
+	for _, raw := range models {
+		m := strings.TrimSpace(raw)
+		if m == "" {
+			continue
+		}
+		if _, dup := seen[m]; dup {
+			continue
+		}
+		seen[m] = struct{}{}
+		out = append(out, m)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
 }
 
 func (s *Server) handleProvidersTest(ctx context.Context, raw json.RawMessage) (any, error) {
@@ -1004,9 +1203,8 @@ func (s *Server) handleMCPList(ctx context.Context, raw json.RawMessage) (any, e
 		return nil, err
 	}
 	ms.opMu.Lock()
-	defer ms.opMu.Unlock()
-
 	deps := ms.app.MCPDialogDeps()
+	projAvail := deps.ProjectAvailable()
 	entries := deps.ListServers()
 	items := make([]protocol.MCPServerItem, 0, len(entries))
 	for _, e := range entries {
@@ -1042,8 +1240,17 @@ func (s *Server) handleMCPList(ctx context.Context, raw json.RawMessage) (any, e
 			Form:      formPtr,
 		})
 	}
+	ms.opMu.Unlock()
+
+	// Probe credential storage outside opMu so a slow or locked OS keyring
+	// never blocks turn starts or concurrent session operations.
+	for i := range items {
+		if tok, bErr := credentials.ResolveMCPServerBearer(ctx, items[i].Name); bErr == nil && strings.TrimSpace(tok) != "" {
+			items[i].HasBearerToken = true
+		}
+	}
 	return protocol.MCPListResult{
-		ProjectAvailable: deps.ProjectAvailable(),
+		ProjectAvailable: projAvail,
 		Servers:          items,
 	}, nil
 }
@@ -1076,6 +1283,7 @@ func (s *Server) handleMCPSave(ctx context.Context, raw json.RawMessage) (any, e
 		RunsOn:      in.Form.RunsOn,
 		Trust:       in.Form.Trust,
 		Disabled:    in.Form.Disabled,
+		ClearBearer: in.ClearBearerToken || in.Form.ClearBearerToken,
 	}
 	if err := ms.withIdleOp(func() error {
 		return deps.SaveServer(ctx, in.OriginalName, form, scope)
@@ -1443,27 +1651,40 @@ func modeRouteInSettings(s *config.Settings, slot string) (providerID, model str
 }
 
 func subagentRouteInSettings(s *config.Settings, slot string) (providerID, model string) {
-	if s == nil || s.Sagittarius == nil || s.Sagittarius.Subagents == nil {
+	if s == nil || s.Sagittarius == nil {
+		return "", ""
+	}
+	norm := strings.ToLower(strings.TrimSpace(slot))
+	if norm == config.SubagentSlotUtility {
+		if s.Sagittarius.Goal == nil {
+			return "", ""
+		}
+		return s.Sagittarius.Goal.EvaluatorProvider, s.Sagittarius.Goal.EvaluatorModel
+	}
+	if s.Sagittarius.Subagents == nil {
 		return "", ""
 	}
 	sub := s.Sagittarius.Subagents
-	switch strings.ToLower(strings.TrimSpace(slot)) {
-	case "default":
+	switch norm {
+	case config.SubagentSlotDefault:
 		return sub.Default.Provider, sub.Default.Model
-	case "research":
+	case string(config.SubagentResearch):
 		if sub.Research != nil {
 			return sub.Research.Provider, sub.Research.Model
 		}
-	case "coding":
+	case string(config.SubagentCoding):
 		if sub.Coding != nil {
 			return sub.Coding.Provider, sub.Coding.Model
 		}
-	case "reviewer":
+	case string(config.SubagentReviewer):
 		if sub.Reviewer != nil {
 			return sub.Reviewer.Provider, sub.Reviewer.Model
 		}
 	default:
 		if cfg, ok := sub.Named[slot]; ok {
+			return cfg.Provider, cfg.Model
+		}
+		if cfg, ok := sub.Named[norm]; ok {
 			return cfg.Provider, cfg.Model
 		}
 	}

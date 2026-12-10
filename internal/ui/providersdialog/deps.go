@@ -70,6 +70,12 @@ type Deps interface {
 	// saved set, no fallback). Empty means the provider is not yet curated, in
 	// which case the activation screen checks every discovered model by default.
 	ActiveModels(id string) []string
+	// GlobalActiveModels returns the curated active-model set saved in the
+	// global settings tier for id, without project overrides or fallbacks.
+	GlobalActiveModels(id string) []string
+	// ProjectActiveModels returns the curated active-model set saved in the
+	// project settings tier for id, without global inheritance or fallbacks.
+	ProjectActiveModels(id string) []string
 	// SetActiveModels persists the curated active-model set in scope.
 	SetActiveModels(ctx context.Context, id string, models []string, scope config.SettingScope) error
 	// EffectiveProviderSettings returns resolved display values (defaults +

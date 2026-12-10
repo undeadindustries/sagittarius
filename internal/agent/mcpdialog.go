@@ -222,7 +222,7 @@ func (d *mcpDialogDeps) SaveServer(ctx context.Context, originalName string, for
 			}
 		}
 	}
-	if err := d.persistMCPBearer(ctx, originalName, name, form.Bearer, renamed); err != nil {
+	if err := d.persistMCPBearer(ctx, originalName, name, form.Bearer, form.ClearBearer, renamed); err != nil {
 		return err
 	}
 	if err := d.persistMCPHeaderSecrets(ctx, originalName, name, headerSecretsToSet, cfg.Headers, oldHeaders, renamed); err != nil {
@@ -235,13 +235,24 @@ func (d *mcpDialogDeps) SaveServer(ctx context.Context, originalName string, for
 	return nil
 }
 
-// persistMCPBearer stores the server's bearer token and, on rename, keeps the
-// secret consistent with the new server name: it migrates the existing token to
-// the new key when no new secret was entered, and always clears the stale token
-// keyed under the old name so the renamed server stays authenticated and no
-// orphaned secret is left behind.
-func (d *mcpDialogDeps) persistMCPBearer(ctx context.Context, originalName, name, bearer string, renamed bool) error {
+// persistMCPBearer stores or clears the server's bearer token and, on rename,
+// keeps the secret consistent with the new server name: it migrates the
+// existing token to the new key when no new secret was entered (unless
+// clearBearer was requested), and always clears the stale token keyed under the
+// old name so the renamed server stays authenticated and no orphaned secret is
+// left behind.
+func (d *mcpDialogDeps) persistMCPBearer(ctx context.Context, originalName, name, bearer string, clearBearer, renamed bool) error {
 	bearer = strings.TrimSpace(bearer)
+	if clearBearer && bearer == "" {
+		if err := credentials.DeleteMCPServerBearer(ctx, name); err != nil {
+			return fmt.Errorf("server saved but bearer delete failed: %w", err)
+		}
+		if renamed {
+			// Best-effort cleanup; the old key may not have held a token.
+			_ = credentials.DeleteMCPServerBearer(ctx, originalName)
+		}
+		return nil
+	}
 	if bearer == "" && renamed {
 		if existing, err := credentials.ResolveMCPServerBearer(ctx, originalName); err == nil {
 			bearer = strings.TrimSpace(existing)

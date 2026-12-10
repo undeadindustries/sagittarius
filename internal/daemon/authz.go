@@ -114,6 +114,7 @@ var daemonMethodPolicies = map[string]methodPolicy{
 	protocol.MethodDaemonInfo:      {kind: policyCap, cap: tlsca.CapRead},
 	protocol.MethodDaemonShutdown:  {kind: policyCap, cap: tlsca.CapAdmin},
 	protocol.MethodDaemonTLSReload: {kind: policyLocalOnly},
+	protocol.MethodAppCheckUpdate:  {kind: policyCap, cap: tlsca.CapRead},
 
 	protocol.MethodProjectList:   {kind: policyCap, cap: tlsca.CapRead},
 	protocol.MethodProjectOpen:   {kind: policyCap, cap: tlsca.CapPrompt},

@@ -992,6 +992,87 @@ func deduplicateLoads(loads []sessionLoad) []sessionLoad {
 	return out
 }
 
+const (
+	checkpointsSubdir    = "checkpoints"
+	checkpointFilePrefix = "checkpoint-"
+	checkpointFileSuffix = ".jsonl"
+	checkpointMetaSuffix = ".meta.json"
+)
+
+type checkpointSidecar struct {
+	Model   string `json:"model"`
+	SavedAt string `json:"savedAt"`
+}
+
+// ListCheckpoints returns saved /chat checkpoints in chatsDir/checkpoints,
+// sorted by Tag ascending. Missing directories return nil, nil; corrupted
+// checkpoint files are skipped so a bad file never breaks session/list.
+func ListCheckpoints(chatsDir string) ([]CheckpointInfo, error) {
+	if strings.TrimSpace(chatsDir) == "" {
+		return nil, nil
+	}
+	dir := filepath.Join(chatsDir, checkpointsSubdir)
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("session: read checkpoints dir %s: %w", dir, err)
+	}
+
+	var out []CheckpointInfo
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
+		}
+		name := e.Name()
+		if !strings.HasPrefix(name, checkpointFilePrefix) || !strings.HasSuffix(name, checkpointFileSuffix) {
+			continue
+		}
+		tag := strings.TrimSuffix(strings.TrimPrefix(name, checkpointFilePrefix), checkpointFileSuffix)
+		if tag == "" {
+			continue
+		}
+
+		fullPath := filepath.Join(dir, name)
+		fi, iErr := e.Info()
+		var sl *sessionLoad
+		if iErr == nil {
+			sl, err = loadSessionInfoCached(fullPath, fi.ModTime().UnixNano(), fi.Size(), "")
+		} else {
+			sl, err = loadSessionInfo(fullPath, "")
+		}
+		if err != nil {
+			slog.Debug("session: skipping corrupted checkpoint file", "file", name, "err", err)
+			continue
+		}
+
+		var sidecar checkpointSidecar
+		if rawMeta, mErr := os.ReadFile(filepath.Join(dir, checkpointFilePrefix+tag+checkpointMetaSuffix)); mErr == nil {
+			_ = json.Unmarshal(rawMeta, &sidecar) // sidecar is optional metadata; malformed sidecar falls back cleanly
+		}
+
+		updatedAt := strings.TrimSpace(sidecar.SavedAt)
+		if updatedAt == "" {
+			updatedAt = sl.info.LastUpdated
+		}
+		if updatedAt == "" && iErr == nil {
+			updatedAt = fi.ModTime().UTC().Format(time.RFC3339)
+		}
+		out = append(out, CheckpointInfo{
+			Tag:          tag,
+			UpdatedAt:    updatedAt,
+			MessageCount: sl.info.MessageCount,
+			Model:        strings.TrimSpace(sidecar.Model),
+		})
+	}
+
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].Tag < out[j].Tag
+	})
+	return out, nil
+}
+
 func coalesce(a, b string) string {
 	if a != "" {
 		return a

@@ -3903,6 +3903,65 @@ func (r *Runner) RotateSession() {
 	}
 }
 
+// RotateSessionWithHistory rotates the session recorder onto a fresh session
+// file pre-populated with history (used by /chat resume <checkpoint> so daemon
+// session/snapshot, session/list MessageCount, and post-resume turns retain the
+// restored conversation on disk). Falls back to RotateSession when history is
+// empty or recording is disabled.
+func (r *Runner) RotateSessionWithHistory(summary string, history []provider.Message, grants []string) {
+	if r.sessionRecorder == nil || len(history) == 0 {
+		r.RotateSession()
+		return
+	}
+	chatsDir := strings.TrimSpace(r.sessionRecorder.ChatsDir())
+	if chatsDir == "" {
+		if wd := strings.TrimSpace(r.WorkDir()); wd != "" {
+			chatsDir, _ = session.ChatsDir(wd)
+		}
+	}
+	if chatsDir == "" {
+		r.RotateSession()
+		return
+	}
+	if err := os.MkdirAll(chatsDir, 0o700); err != nil {
+		r.RotateSession()
+		return
+	}
+	newID := session.NewSessionID()
+	filename := session.FilenameForSessionID(newID)
+	path := filepath.Join(chatsDir, filename)
+	if err := session.WriteHistory(path, newID, "", summary, history, grants); err != nil {
+		slog.Warn("session: write checkpoint history on rotate failed; rotating empty", "err", err)
+		r.RotateSession()
+		return
+	}
+
+	r.resetSessionScopedRuntime()
+	r.sessionRecorder.RotateToFile(newID, filename)
+	r.followRecorderLiveness()
+	if strings.TrimSpace(summary) != "" {
+		if sErr := r.sessionRecorder.SetSummary(summary); sErr != nil && !errors.Is(sErr, session.ErrRecordingDisabled) {
+			slog.Debug("re-assert checkpoint summary failed", "session", newID, "err", sErr)
+		}
+	}
+	if r.lastBranch != "" {
+		if bErr := r.sessionRecorder.SetBranch(r.lastBranch); bErr != nil {
+			slog.Debug("re-assert checkpoint branch failed", "session", newID, "err", bErr)
+		}
+	}
+
+	r.autoTitleMu.Lock()
+	r.autoTitleDone = strings.TrimSpace(summary) != ""
+	r.titleAnnouncement = ""
+	r.autoTitleMu.Unlock()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_, _ = r.FireHookEvent(ctx, hooks.EventSessionStart, "resume", func(inp *hooks.HookInput) {
+		inp.SessionStartSource = "resume"
+	}, nil)
+}
+
 // CurrentSessionID returns the session ID currently being recorded. After a
 // Rotate (e.g. /clear or /chat resume) the recorder issues a new UUID; this
 // always reflects that latest ID so the exit summary and resume hint stay
@@ -3983,13 +4042,17 @@ func (r *Runner) ForkSession() (newSessionID, path string, err error) {
 	if len(history) == 0 {
 		return "", "", fmt.Errorf("no conversation to fork yet — send a message first")
 	}
-	workDir := r.WorkDir()
-	if strings.TrimSpace(workDir) == "" {
-		return "", "", fmt.Errorf("no workspace available")
-	}
-	chatsDir, err := session.ChatsDir(workDir)
-	if err != nil {
-		return "", "", err
+	chatsDir := strings.TrimSpace(r.sessionRecorder.ChatsDir())
+	if chatsDir == "" {
+		workDir := r.WorkDir()
+		if strings.TrimSpace(workDir) == "" {
+			return "", "", fmt.Errorf("no workspace available")
+		}
+		var cErr error
+		chatsDir, cErr = session.ChatsDir(workDir)
+		if cErr != nil {
+			return "", "", cErr
+		}
 	}
 	if err := os.MkdirAll(chatsDir, 0o700); err != nil {
 		return "", "", fmt.Errorf("create chats dir: %w", err)

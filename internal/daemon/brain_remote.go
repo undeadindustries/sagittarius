@@ -460,6 +460,18 @@ func (ps *proxiedRemoteSession) forwardRPC(ctx context.Context, method string, r
 			stampBrainRemoteStatus(&st, ps.ws.HostID, state)
 			return st, nil
 		}
+	case protocol.MethodProvidersSaveCustom:
+		var sr protocol.ProvidersSaveCustomResult
+		if json.Unmarshal(res, &sr) == nil {
+			stampBrainRemoteStatus(sr.Status, ps.ws.HostID, state)
+			return sr, nil
+		}
+	case protocol.MethodProvidersCurate:
+		var cr protocol.ProvidersCurateResult
+		if json.Unmarshal(res, &cr) == nil {
+			stampBrainRemoteStatus(cr.Status, ps.ws.HostID, state)
+			return cr, nil
+		}
 	case protocol.MethodSessionYolo:
 		var yr protocol.SessionYoloResult
 		if json.Unmarshal(res, &yr) == nil {
@@ -843,7 +855,7 @@ func (s *Server) registerSessionAware(conn *jsonrpc.Conn, method string, local j
 	})
 }
 
-func (s *Server) listBrainRemoteSessions(ctx context.Context, hostID, root, scope string, includeArchived bool, prof config.RemoteHostProfile) ([]protocol.SessionSummary, error) {
+func (s *Server) listBrainRemoteSessions(ctx context.Context, hostID, root, scope string, includeArchived bool, prof config.RemoteHostProfile) (*protocol.SessionListResult, error) {
 	peer, err := s.getBrainPeer(ctx, hostID, prof)
 	if err != nil {
 		return nil, err
@@ -868,7 +880,10 @@ func (s *Server) listBrainRemoteSessions(ctx context.Context, hostID, root, scop
 		}
 		out = append(out, item)
 	}
-	return out, nil
+	return &protocol.SessionListResult{
+		Sessions:    out,
+		Checkpoints: res.Checkpoints,
+	}, nil
 }
 
 func (s *Server) maybeForwardBrainRemoteSettings(ctx context.Context, method, rawScope, rawHostID, rawRoot string, raw json.RawMessage) (any, bool, error) {

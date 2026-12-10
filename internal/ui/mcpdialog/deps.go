@@ -58,6 +58,7 @@ type ServerForm struct {
 	RunsOn      string // "client" (default) | "host" (stdio only)
 	Trust       bool
 	Disabled    bool
+	ClearBearer bool
 }
 
 // Deps performs the settings and credential side effects the wizard needs.
