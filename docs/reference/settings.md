@@ -17,11 +17,11 @@ built-in default.
 | Key | Type | Default | Purpose |
 |-----|------|---------|---------|
 | `contextLimit` | int (tokens) | `32768` | Assumed model context window. Scales the masking thresholds and drives pre-turn budget math. Custom providers may instead set `defaultContextLimit`. |
-| `compressionThreshold` | float (0–1) | `0.4` | Fraction of `contextLimit` at which chat history is summarized. Setting it explicitly **pins** the value and disables adaptive tightening. |
-| `preserveFraction` | float (0–1) | `0.2` | Fraction of the most recent history kept verbatim after a compression. |
+| `compressionThreshold` | float (0 to 1) | `0.4` | Fraction of `contextLimit` at which chat history is summarized. Setting it explicitly **pins** the value and disables adaptive tightening. |
+| `preserveFraction` | float (0 to 1) | `0.2` | Fraction of the most recent history kept verbatim after a compression. |
 | `toolOutputMaskingEnabled` | bool | `true` | Offload bulky tool outputs to disk and replace them with a compact marker. |
-| `toolOutputMaskingProtectionFraction` | float (0.05–0.5) | `0.15` | Fraction of `contextLimit` of newest tool output kept unmasked (floored at 2000 tokens). |
-| `toolOutputMaskingPrunableFraction` | float (0.05–0.5) | `0.10` | Prunable buffer that must accumulate before masking fires (floored at 1000 tokens). |
+| `toolOutputMaskingProtectionFraction` | float (0.05 to 0.5) | `0.15` | Fraction of `contextLimit` of newest tool output kept unmasked (floored at 2000 tokens). |
+| `toolOutputMaskingPrunableFraction` | float (0.05 to 0.5) | `0.10` | Prunable buffer that must accumulate before masking fires (floored at 1000 tokens). |
 | `toolOutputMaskingProtectLatestTurn` | bool | `true` | Never mask tool outputs in the most recent turn. |
 
 Write-file ejection, the pre-turn token budget, and adaptive-threshold
@@ -62,8 +62,8 @@ a mode whose override names a different model re-resolves the window
 immediately, whether or not the provider changed.
 
 The conversation is fitted lazily: nothing is compressed at the moment you
-switch. The next turn applies the usual defenses — masking, compression, then
-truncation — against the new window. When the history is already larger than
+switch. The next turn applies the usual defenses (masking, compression, then
+truncation) against the new window. When the history is already larger than
 the destination model's usable window, the switch prints one line saying so, so
 a long conversation moving to a smaller model is not a surprise on the next
 prompt.
@@ -116,13 +116,13 @@ You can also set either key in `settings.json`:
 ## Thinking budget (`providers.<id>.models.<model>.*`)
 
 Caps how long a model may reason before it has to act. Both keys are per-model
-only — there is no provider-wide fallback, because a budget that suits a local
+only; there is no provider-wide fallback, because a budget that suits a local
 reasoning model is wrong for every other model behind the same endpoint. Edit
 them in `/models`.
 
 | Key | Type | Default | Purpose |
 |-----|------|---------|---------|
-| `thinkingBudgetTokens` | int (tokens) | unset | Reasoning tokens allowed per round. When set, it is advertised on every request as `reasoning_budget_tokens` (llama-server, with a wrap-up message) and as `ThinkingConfig.ThinkingBudget` (Gemini 2.5). `0` or absent means no budget. Gemini 3+ takes a level, not a number — use `/reasoning` there. |
+| `thinkingBudgetTokens` | int (tokens) | unset | Reasoning tokens allowed per round. When set, it is advertised on every request as `reasoning_budget_tokens` (llama-server, with a wrap-up message) and as `ThinkingConfig.ThinkingBudget` (Gemini 2.5). `0` or absent means no budget. Gemini 3+ takes a level, not a number; use `/reasoning` there. |
 | `hardThinkingBudget` | bool | `false` | Enforce the budget client-side for servers that ignore the advertised one (vLLM, SGLang). The over-budget round is abandoned and re-issued with the model's partial reasoning quoted back and thinking switched off. Costs one extra round per cut, so leave it off unless a model actually loops. |
 
 A cut only happens while the model is still purely thinking; once answer text or
@@ -161,7 +161,7 @@ validated; unknown keys pass through untouched.
 
 | Key | Type | Default | Purpose |
 |-----|------|---------|---------|
-| `scratchpadEnabled` | bool | `true` | Register the `update_scratchpad` tool, letting the model keep a short note in the system prompt where context compression cannot reach it. Capped at 4,096 characters, which costs about 1,000 tokens on every request once populated — that cost is the only reason this toggle exists. Live-toggled from `/settings`. |
+| `scratchpadEnabled` | bool | `true` | Register the `update_scratchpad` tool, letting the model keep a short note in the system prompt where context compression cannot reach it. Capped at 4,096 characters, which costs about 1,000 tokens on every request once populated. That cost is the only reason this toggle exists. Live-toggled from `/settings`. |
 
 The companion `search_session` tool, which scans this session's transcript for an
 exact detail compression has summarized away, has no setting: it is always
@@ -193,7 +193,7 @@ single up-front prompt.
 | Key | Type | Default | Purpose |
 |-----|------|---------|---------|
 | `maxTurns` | int | `25` | Cap on autonomous `/goal` loop iterations. |
-| `evaluatorProvider` | string | empty | Provider used by the `/goal` judge. Prefer a different family from the worker — same-family models share self-approval. Empty uses the worker's provider. |
+| `evaluatorProvider` | string | empty | Provider used by the `/goal` judge. Prefer a different family from the worker because same-family models share self-approval. Empty uses the worker's provider. |
 | `evaluatorModel` | string | empty | Model that judges goal completion. Prefer a different family from the worker. Stronger helps; empty means the worker grades its own work. |
 | `evaluatorTimeout` | int (seconds) | `120` | Cap on the judge's read-only tool loop. |
 | `defaultBudget` | int | unset | Token budget applied when `/goal start` does not specify one. |
@@ -204,24 +204,13 @@ The judge is a read-only sub-runner (ask-mode tools, 6 tool-round cap) with its 
 
 | Key | Type | Default | Purpose |
 |-----|------|---------|---------|
-| `autoTitle` | string | `prompt` | Automatic session titling after your first full exchange. `prompt` applies the proposed title and shows a one-time `Named "…" — Ctrl+E rename` hint on the status row (Ctrl+E opens a rename editor, Enter on an empty input dismisses, everything else stays passive). `auto` applies the title silently. `off` disables titling entirely and leaves the first-message fallback. `/chat rename` always overrides manually. |
+| `autoTitle` | string | `prompt` | Automatic session titling after your first full exchange. `prompt` applies the proposed title and shows a one-time `Named "..." - Ctrl+E rename` hint on the status row (Ctrl+E opens a rename editor, Enter on an empty input dismisses, everything else stays passive). `auto` applies the title silently. `off` disables titling entirely and leaves the first-message fallback. `/chat rename` always overrides manually. |
 
 ### Model Switching (`sagittarius.modelSwitchConfirmTokens`)
 
 | Key | Type | Default | Purpose |
 |-----|------|---------|---------|
 | `modelSwitchConfirmTokens` | int (tokens) | `100000` | Live-context threshold above which interactive TUI switches (`Ctrl+/`, `/model` picker) confirm before resetting the prompt cache. `0` disables the prompt. |
-
-### Files Explorer (`sagittarius.files.*`)
-
-Controls the Desktop app's Files explorer, Quick Open filter, undo history depth, and project trash budgets (see [desktop.md](../desktop.md)). Can be set globally or per project.
-
-| Key | Type | Default | Purpose |
-|-----|------|---------|---------|
-| `exclude` | string[] | `[".git", ".DS_Store", "Thumbs.db"]` | Glob patterns hidden from the file tree and Quick Open (`name`, `*.ext`, or `dir/**`). `.sagittarius/trash` and `.sagittarius/snapshots` are always hidden. |
-| `undoSteps` | int | `50` | Maximum workspace file-operation undo steps kept in memory per workspace (`1` to `500`). |
-| `trashRetentionDays` | int (days) | `7` | Days deleted items remain in `<workspace>/.sagittarius/trash` before background sweeps hand local items to the OS trash or purge remote items (`1` to `365`). |
-| `trashMaxMB` | int (MiB) | `2048` | Per-workspace project trash size cap in MiB (`64` to `65536`); oldest entries sweep first when exceeded. |
 
 ### Google Chat Bridge (`sagittarius.chat.googleChat.*`)
 
@@ -261,3 +250,25 @@ See [google-chat.md](../google-chat.md) for Google Cloud Console setup and archi
   }
 }
 ```
+
+## Desktop files and editor (`files.*`, `editor.*`)
+
+These are top-level keys in `settings.json` controlling the desktop app's Files explorer, hot exit, autosave, and code editor (see [desktop.md](../desktop.md)).
+
+### Files explorer, hot exit, and autosave (`files.*`)
+
+| Key | Type | Default | Scope | Purpose |
+|-----|------|---------|-------|---------|
+| `exclude` | string[] | `[".git", ".DS_Store", "Thumbs.db"]` | Global or project | Glob patterns hidden from the file tree and Quick Open (`name`, `*.ext`, or `dir/**`). `.sagittarius/trash` and `.sagittarius/snapshots` are always hidden. |
+| `undoSteps` | int | `50` | Global or project | Maximum workspace file-operation undo steps kept in memory per workspace (`1` to `500`). |
+| `trashRetentionDays` | int (days) | `7` | Global or project | Days deleted items remain in `<workspace>/.sagittarius/trash` before background sweeps hand local items to the OS trash or purge remote items (`1` to `90`). |
+| `trashMaxMB` | int (MiB) | `2048` | Global or project | Per-workspace project trash size cap in MiB (`64` to `65536`); oldest entries sweep first when exceeded. |
+| `hotExit` | string | `onExit` | Global only | Controls whether the desktop app backs up unsaved editor buffers on quit and restores them on startup (`onExit` or `off`). Project overrides are ignored. |
+| `autoSave` | string | `off` | Global or project | Automatic editor save policy: `off`, `afterDelay`, `onFocusChange`, or `onWindowChange`. Defers writes while an agent turn is running. |
+| `autoSaveDelay` | int (ms) | `1000` | Global or project | Quiet period in milliseconds before `files.autoSave: "afterDelay"` saves a dirty buffer (`1000` to `60000`). |
+
+### Editor (`editor.*`)
+
+| Key | Type | Default | Scope | Purpose |
+|-----|------|---------|-------|---------|
+| `minimap` | string | `auto` | Global only | Controls the desktop editor's canvas minimap: `never`, `auto` (shown when the editor is wide enough), or `always`. Project overrides are ignored. |
