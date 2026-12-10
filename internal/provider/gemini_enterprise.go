@@ -1783,7 +1783,14 @@ func decodeEnterpriseToolCallPayload(raw string) (string, map[string]any, bool) 
 	}
 	var payload shimToolCallPayload
 	if err := json.Unmarshal([]byte(cleaned), &payload); err != nil {
-		return "", nil, false
+		// Fallback for the text-based :streamAssist tool shim: models writing
+		// bash/Python scripts inside JSON strings frequently emit invalid RFC
+		// 8259 escapes (\$ or \') or literal control chars. Repair those inside
+		// JSON strings and retry once.
+		repaired := repairEnterpriseToolJSON(cleaned)
+		if rErr := json.Unmarshal([]byte(repaired), &payload); rErr != nil {
+			return "", nil, false
+		}
 	}
 	name := strings.TrimSpace(payload.Name)
 	if name == "" {
@@ -1797,6 +1804,75 @@ func decodeEnterpriseToolCallPayload(raw string) (string, map[string]any, bool) 
 		args = map[string]any{}
 	}
 	return name, args, true
+}
+
+func isEnterpriseHexByte(c byte) bool {
+	return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+}
+
+// repairEnterpriseToolJSON fixes common non-RFC-8259 escapes (such as \$, \',
+// \d, or incomplete \u) and unescaped control characters inside JSON string
+// literals while leaving valid JSON escapes and structural tokens untouched.
+func repairEnterpriseToolJSON(raw string) string {
+	var b strings.Builder
+	b.Grow(len(raw) + 16)
+	inString := false
+	for i := 0; i < len(raw); i++ {
+		ch := raw[i]
+		if !inString {
+			if ch == '"' {
+				inString = true
+			}
+			b.WriteByte(ch)
+			continue
+		}
+		switch ch {
+		case '"':
+			inString = false
+			b.WriteByte(ch)
+		case '\\':
+			if i+1 >= len(raw) {
+				b.WriteString(`\\`)
+				continue
+			}
+			next := raw[i+1]
+			switch next {
+			case '"', '\\', '/', 'b', 'f', 'n', 'r', 't':
+				b.WriteByte('\\')
+				b.WriteByte(next)
+				i++
+			case 'u':
+				if i+5 < len(raw) &&
+					isEnterpriseHexByte(raw[i+2]) &&
+					isEnterpriseHexByte(raw[i+3]) &&
+					isEnterpriseHexByte(raw[i+4]) &&
+					isEnterpriseHexByte(raw[i+5]) {
+					b.WriteString(raw[i : i+6])
+					i += 5
+				} else {
+					b.WriteString(`\\u`)
+					i++
+				}
+			default:
+				b.WriteString(`\\`)
+				b.WriteByte(next)
+				i++
+			}
+		case '\n':
+			b.WriteString(`\n`)
+		case '\r':
+			b.WriteString(`\r`)
+		case '\t':
+			b.WriteString(`\t`)
+		default:
+			if ch < 0x20 {
+				fmt.Fprintf(&b, `\u%04x`, ch)
+			} else {
+				b.WriteByte(ch)
+			}
+		}
+	}
+	return b.String()
 }
 
 func parseEnterpriseToolCallJSON(raw string) (ToolCall, bool) {

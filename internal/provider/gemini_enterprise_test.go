@@ -1479,3 +1479,47 @@ func TestDiscoverGeminiEnterpriseModelsQueriesEngineModelConfigs(t *testing.T) {
 		t.Fatal("expected HTTP 403 error to be surfaced")
 	}
 }
+
+func TestDecodeEnterpriseToolCallPayloadEscapeRepair(t *testing.T) {
+	t.Parallel()
+
+	t.Run("repairs shell dollar and single-quote escapes in run_shell_command", func(t *testing.T) {
+		t.Parallel()
+		raw := `{"name":"run_shell_command","arguments":{"command":"python3 - <<'EOF'\nprint(f\"price: \${val:.6f} it\'s ok\")\nEOF"}}`
+		var filter enterpriseToolStreamFilter
+		safe := filter.push(openSagittariusToolCallTag + raw + closeSagittariusToolCallTag)
+		trailing, calls := filter.finish()
+		if safe != "" || trailing != "" {
+			t.Fatalf("unexpected leaked text: safe=%q trailing=%q", safe, trailing)
+		}
+		if len(calls) != 1 || calls[0].Name != "run_shell_command" {
+			t.Fatalf("calls = %+v, want 1 run_shell_command", calls)
+		}
+		cmd, _ := calls[0].Args["command"].(string)
+		if !strings.Contains(cmd, `\${val:.6f}`) || !strings.Contains(cmd, `it\'s ok`) {
+			t.Fatalf("command = %q, want repaired escapes preserved", cmd)
+		}
+	})
+
+	t.Run("repairs regex escapes, incomplete unicode escape, and raw newlines while keeping valid \\uXXXX", func(t *testing.T) {
+		t.Parallel()
+		raw := "{\"name\":\"grep_search\",\"arguments\":{\"pattern\":\"\\d+\\s+\\u0041\",\"path\":\"C:\\users\\app\nnext\"}}"
+		name, args, ok := decodeEnterpriseToolCallPayload(raw)
+		if !ok || name != "grep_search" {
+			t.Fatalf("decode = (%q, %+v, %v), want grep_search", name, args, ok)
+		}
+		if got := args["pattern"]; got != `\d+\s+A` {
+			t.Fatalf("pattern = %q, want %q", got, `\d+\s+A`)
+		}
+		if got := args["path"]; got != "C:\\users\\app\nnext" {
+			t.Fatalf("path = %q, want %q", got, "C:\\users\\app\nnext")
+		}
+	})
+
+	t.Run("genuinely malformed JSON still fails closed", func(t *testing.T) {
+		t.Parallel()
+		if _, _, ok := decodeEnterpriseToolCallPayload(`{"name":"run_shell_command","arguments":{not valid json}`); ok {
+			t.Fatal("expected malformed JSON to fail")
+		}
+	})
+}
