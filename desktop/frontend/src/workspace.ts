@@ -1,5 +1,5 @@
 import { RightPanel } from "./right_panel.ts";
-import { normalizePersistedGroups, type EditorGroupIndex } from "./panel_layout.ts";
+import { listLeaves, normalizePersistedLayout, type EditorGroupId } from "./split_tree.ts";
 import { ChangesTab, type ChangesOpenTarget } from "./changes_tab.ts";
 import {
   CHANGES_TAB_ID,
@@ -1769,14 +1769,30 @@ export class WorkspaceController {
         this.rightPanel.navigateForward();
         break;
       case "view:split-editor":
-        this.rightPanel.toggleSplitEditor();
+        this.rightPanel.splitFocusedGroup("row");
+        break;
+      case "view:split-editor-down":
+        this.rightPanel.splitFocusedGroup("col");
+        break;
+      case "view:close-editor-group":
+        this.rightPanel.closeFocusedGroup();
+        break;
+      case "view:join-editor-groups":
+        this.rightPanel.joinAllGroups();
         break;
       case "focus-group-0":
-        this.rightPanel.focusGroup(0);
-        break;
       case "focus-group-1":
-        this.rightPanel.focusGroup(1);
+      case "focus-group-2":
+      case "focus-group-3":
+      case "focus-group-4":
+      case "focus-group-5":
+      case "focus-group-6":
+      case "focus-group-7":
+      case "focus-group-8": {
+        const groupIdx = Number(action.slice("focus-group-".length));
+        this.rightPanel.focusGroupByIndex(groupIdx);
         break;
+      }
       default:
         break;
     }
@@ -2125,7 +2141,7 @@ export class WorkspaceController {
             this.lastActiveFileTabByWs.delete(wsKey);
           }
           const prev = this.panelWorkspaces.get(wsKey);
-          this.panelWorkspaces.set(wsKey, {
+          const nextState: WorkspacePanelState = {
             ...prev,
             openTabs: snap.openFilePaths,
             activeTab: snap.activeTabId,
@@ -2133,7 +2149,13 @@ export class WorkspaceController {
             splitRatio: snap.splitRatio,
             focusedGroup: snap.focusedGroup,
             lastUsed: Date.now(),
-          });
+          };
+          if (snap.layout) {
+            nextState.layout = snap.layout;
+          } else {
+            delete nextState.layout;
+          }
+          this.panelWorkspaces.set(wsKey, nextState);
           this.schedulePersistUIState();
         }
         this.scheduleActiveEditorGutterRefresh();
@@ -3478,21 +3500,25 @@ export class WorkspaceController {
       const pinnedRef: FSRef = { root, ...(hostId ? { hostId } : {}) };
       this.workspaceRefs.set(wsKey, pinnedRef);
       const nextState = wsKey ? this.panelWorkspaces.get(wsKey) : undefined;
-      const norm = normalizePersistedGroups(nextState);
-      const g0Paths = this.collectTabsToMountForWorkspace(
+      const norm = normalizePersistedLayout(nextState);
+      const primaryGroup = norm.groups[0] ?? { id: "g0", openTabs: [], activeTab: "" };
+      const secondaryTabs = norm.groups.slice(1).flatMap((g) => g.openTabs);
+      const primaryPaths = this.collectTabsToMountForWorkspace(
         wsKey,
-        norm.groups[0].openTabs,
-        norm.groups[1].openTabs,
+        primaryGroup.openTabs,
+        secondaryTabs,
       );
+      const mountSpecs = norm.groups.map((g, idx) => ({
+        id: g.id,
+        filePaths: idx === 0 ? primaryPaths : g.openTabs,
+        activeTab: g.activeTab || undefined,
+      }));
       const wasOpen = this.rightPanel.isOpen();
       this.rightPanel.replaceWorkspaceFileGroups(
-        [
-          { filePaths: g0Paths, activeTab: norm.groups[0].activeTab || undefined },
-          { filePaths: norm.groups[1].openTabs, activeTab: norm.groups[1].activeTab || undefined },
-        ],
-        norm.splitRatio,
-        norm.focusedGroup,
-        (rel, group) => this.getOrCreateWorkspaceFileEditor(wsKey, pinnedRef, rel, group),
+        norm.tree,
+        mountSpecs,
+        norm.focusedGroupId,
+        (rel, groupId) => this.getOrCreateWorkspaceFileEditor(wsKey, pinnedRef, rel, groupId),
         { disposeRemoved: false },
       );
       const wsDocs = this.workspaceFileDocs.get(wsKey);
@@ -3505,8 +3531,8 @@ export class WorkspaceController {
             const dirty = doc.isDirtyBuffer();
             const restored = dirty && doc.isRestoredUnconfirmed();
             let mountedAny = false;
-            for (const g of [0, 1] as const) {
-              const ed = wsEditors?.get(`${g}:${rel}`);
+            for (const g of norm.groups) {
+              const ed = wsEditors?.get(`${g.id}:${rel}`);
               if (!ed) continue;
               this.rightPanel.openBodyTab(
                 {
@@ -3520,13 +3546,13 @@ export class WorkspaceController {
                 },
                 ed,
                 false,
-                g,
+                g.id,
               );
               mountedAny = true;
               remountedUntitled = true;
             }
             if (!mountedAny) {
-              const ed = this.getOrCreateWorkspaceFileEditor(wsKey, pinnedRef, rel, 0, {
+              const ed = this.getOrCreateWorkspaceFileEditor(wsKey, pinnedRef, rel, primaryGroup.id, {
                 untitled: true,
                 untitledTitle: doc.getUntitledTitle(),
               });
@@ -3542,7 +3568,7 @@ export class WorkspaceController {
                 },
                 ed,
                 false,
-                0,
+                primaryGroup.id,
               );
               remountedUntitled = true;
             }
@@ -3554,13 +3580,13 @@ export class WorkspaceController {
         }
       }
       if (remountedUntitled) {
-        for (const g of [0, 1] as const) {
-          const preferred = norm.groups[g].activeTab;
-          if (!preferred || this.rightPanel.getActiveTabId(g) === preferred) continue;
+        for (const g of norm.groups) {
+          const preferred = g.activeTab;
+          if (!preferred || this.rightPanel.getActiveTabId(g.id) === preferred) continue;
           const rel = parseFileTabPath(preferred);
           const isUntitled = isUntitledTabId(preferred);
           if (!rel && !isUntitled) continue;
-          const ctrl = this.rightPanel.getController(preferred, g);
+          const ctrl = this.rightPanel.getController(preferred, g.id);
           if (!ctrl) continue;
           const docKey = rel ?? preferred;
           const doc = wsDocs?.get(docKey);
@@ -3578,13 +3604,14 @@ export class WorkspaceController {
             },
             ctrl,
             false,
-            g,
+            g.id,
           );
         }
         if (!wasOpen) {
           this.rightPanel.setCollapsed(true, false);
         }
       }
+      this.rightPanel.pruneEmptyGroups();
       const activeTabRel = parseFileTabPath(this.rightPanel.getActiveTabId());
       if (activeTabRel) {
         this.lastActiveFileTabByWs.set(wsKey, activeTabRel);
@@ -3609,11 +3636,11 @@ export class WorkspaceController {
       const records = await rpc.hotExitList(wsKey);
       if (!records || records.length === 0) return;
       const prev = this.panelWorkspaces.get(wsKey);
-      const norm = normalizePersistedGroups(prev);
-      const mergedG0 = [...norm.groups[0].openTabs];
-      const g1Tabs = norm.groups[1].openTabs;
-      const activeGroupBefore: EditorGroupIndex =
-        this.currentWorkspaceKey() === wsKey ? this.rightPanel.getFocusedGroup() : 0;
+      const norm = normalizePersistedLayout(prev);
+      const primaryGroup = norm.groups[0] ?? { id: "g0", openTabs: [], activeTab: "" };
+      const mergedPrimary = [...primaryGroup.openTabs];
+      const activeGroupBefore: EditorGroupId =
+        this.currentWorkspaceKey() === wsKey ? this.rightPanel.getFocusedGroup() : primaryGroup.id;
       const activeBefore =
         this.currentWorkspaceKey() === wsKey ? this.rightPanel.getActiveTabId(activeGroupBefore) : "";
 
@@ -3622,7 +3649,7 @@ export class WorkspaceController {
           const untitledKey = rec.relPath;
           if (!isUntitledTabId(untitledKey)) continue;
           const untitledTitle = rec.title || "Untitled";
-          const ed = this.getOrCreateWorkspaceFileEditor(wsKey, ref, untitledKey, 0, {
+          const ed = this.getOrCreateWorkspaceFileEditor(wsKey, ref, untitledKey, primaryGroup.id, {
             untitled: true,
             untitledTitle,
           });
@@ -3643,7 +3670,7 @@ export class WorkspaceController {
               },
               ed,
               false,
-              0,
+              primaryGroup.id,
             );
             this.rightPanel.setTabDirty(id, dirty);
             this.rightPanel.setTabRestored(id, true);
@@ -3652,13 +3679,15 @@ export class WorkspaceController {
         }
         const cleanRel = rec.relPath.replace(/^\/+|\/+$/g, "");
         if (!cleanRel) continue;
-        const targetGroup: EditorGroupIndex =
-          !mergedG0.includes(cleanRel) && g1Tabs.includes(cleanRel) ? 1 : 0;
+        const existingGroup = norm.groups.find((g, idx) =>
+          idx === 0 ? mergedPrimary.includes(cleanRel) : g.openTabs.includes(cleanRel),
+        );
+        const targetGroup: EditorGroupId = existingGroup?.id ?? primaryGroup.id;
         const ed = this.getOrCreateWorkspaceFileEditor(wsKey, ref, cleanRel, targetGroup);
         if (ed.document.isDirtyBuffer()) continue;
         ed.document.hydrateFromHotExit({ ...rec, relPath: cleanRel });
-        if (targetGroup === 0 && !mergedG0.includes(cleanRel)) {
-          mergedG0.push(cleanRel);
+        if (targetGroup === primaryGroup.id && !mergedPrimary.includes(cleanRel)) {
+          mergedPrimary.push(cleanRel);
         }
         if (this.currentWorkspaceKey() === wsKey) {
           const id = fileTabId(cleanRel);
@@ -3681,20 +3710,24 @@ export class WorkspaceController {
           this.rightPanel.setTabRestored(id, true);
         }
       }
-      const nextGroups = [
-        { openTabs: mergedG0, activeTab: norm.groups[0].activeTab },
-        ...(g1Tabs.length > 0 || norm.groups[1].activeTab
-          ? [{ openTabs: g1Tabs, activeTab: norm.groups[1].activeTab }]
-          : []),
-      ];
-      this.panelWorkspaces.set(wsKey, {
+      const nextGroups = norm.groups.map((g, idx) => ({
+        id: g.id,
+        openTabs: idx === 0 ? mergedPrimary : g.openTabs,
+        activeTab: g.activeTab,
+      }));
+      const nextWsState: WorkspacePanelState = {
         ...prev,
-        openTabs: mergedG0,
+        openTabs: mergedPrimary,
         groups: nextGroups,
-        splitRatio: norm.splitRatio,
-        focusedGroup: norm.focusedGroup,
+        focusedGroup: norm.focusedGroupIndex,
         lastUsed: Date.now(),
-      });
+      };
+      if (listLeaves(norm.tree).length > 1) {
+        nextWsState.layout = norm.tree;
+      } else {
+        delete nextWsState.layout;
+      }
+      this.panelWorkspaces.set(wsKey, nextWsState);
       if (this.currentWorkspaceKey() === wsKey && activeBefore && activeBefore !== FILES_TAB_ID) {
         const existing = this.rightPanel.getController(activeBefore, activeGroupBefore);
         if (existing) {
@@ -3737,16 +3770,17 @@ export class WorkspaceController {
     const edMap = this.workspaceFileEditors.get(wsKey);
     if (!docMap) return;
     const prev = this.panelWorkspaces.get(wsKey);
-    const norm = normalizePersistedGroups(prev);
-    const mergedG0 = [...norm.groups[0].openTabs];
-    const g1Set = new Set(norm.groups[1].openTabs);
+    const norm = normalizePersistedLayout(prev);
+    const primaryGroup = norm.groups[0] ?? { id: "g0", openTabs: [], activeTab: "" };
+    const mergedPrimary = [...primaryGroup.openTabs];
+    const otherSet = new Set(norm.groups.slice(1).flatMap((g) => g.openTabs));
     for (const [rel, doc] of docMap) {
       if (doc.isUntitled()) continue;
       if (doc.isDirtyBuffer()) {
-        if (!mergedG0.includes(rel) && !g1Set.has(rel)) {
-          mergedG0.push(rel);
+        if (!mergedPrimary.includes(rel) && !otherSet.has(rel)) {
+          mergedPrimary.push(rel);
         }
-      } else if (!mergedG0.includes(rel) && !g1Set.has(rel)) {
+      } else if (!mergedPrimary.includes(rel) && !otherSet.has(rel)) {
         // Dispose detached preview tabs that had no unsaved changes when leaving the workspace.
         if (edMap) {
           for (const [k, ed] of edMap) {
@@ -3760,20 +3794,24 @@ export class WorkspaceController {
         docMap.delete(rel);
       }
     }
-    const nextGroups = [
-      { openTabs: mergedG0, activeTab: norm.groups[0].activeTab },
-      ...(norm.groups[1].openTabs.length > 0 || norm.groups[1].activeTab
-        ? [{ openTabs: norm.groups[1].openTabs, activeTab: norm.groups[1].activeTab }]
-        : []),
-    ];
-    this.panelWorkspaces.set(wsKey, {
+    const nextGroups = norm.groups.map((g, idx) => ({
+      id: g.id,
+      openTabs: idx === 0 ? mergedPrimary : g.openTabs,
+      activeTab: g.activeTab,
+    }));
+    const nextWsState: WorkspacePanelState = {
       ...prev,
-      openTabs: mergedG0,
+      openTabs: mergedPrimary,
       groups: nextGroups,
-      splitRatio: norm.splitRatio,
-      focusedGroup: norm.focusedGroup,
+      focusedGroup: norm.focusedGroupIndex,
       lastUsed: Date.now(),
-    });
+    };
+    if (listLeaves(norm.tree).length > 1) {
+      nextWsState.layout = norm.tree;
+    } else {
+      delete nextWsState.layout;
+    }
+    this.panelWorkspaces.set(wsKey, nextWsState);
   }
 
   private collectTabsToMountForWorkspace(
@@ -3822,20 +3860,21 @@ export class WorkspaceController {
               }
               docMap.set(detachedKey, existingTarget);
               if (edMap) {
-                for (const g of [0, 1] as const) {
-                  const existingEd = edMap.get(`${g}:${newRel}`);
-                  if (existingEd) {
-                    edMap.set(`${g}:${detachedKey}`, existingEd);
+                for (const [k, existingEd] of [...edMap.entries()]) {
+                  const sep = k.indexOf(":");
+                  if (sep > 0 && k.slice(sep + 1) === newRel) {
+                    const groupId = k.slice(0, sep);
+                    edMap.set(`${groupId}:${detachedKey}`, existingEd);
                   }
                 }
               }
             } else {
               if (edMap) {
-                for (const g of [0, 1] as const) {
-                  const existingEd = edMap.get(`${g}:${newRel}`);
-                  if (existingEd) {
+                for (const [k, existingEd] of [...edMap.entries()]) {
+                  const sep = k.indexOf(":");
+                  if (sep > 0 && k.slice(sep + 1) === newRel) {
                     existingEd.dispose();
-                    edMap.delete(`${g}:${newRel}`);
+                    edMap.delete(k);
                   }
                 }
               }
@@ -3848,11 +3887,12 @@ export class WorkspaceController {
         doc.updateRelPath(newRel);
         docMap.set(newRel, doc);
         if (edMap && oldRel !== newRel) {
-          for (const g of [0, 1] as const) {
-            const movedEd = edMap.get(`${g}:${oldRel}`);
-            if (movedEd) {
-              edMap.delete(`${g}:${oldRel}`);
-              edMap.set(`${g}:${newRel}`, movedEd);
+          for (const [k, movedEd] of [...edMap.entries()]) {
+            const sep = k.indexOf(":");
+            if (sep > 0 && k.slice(sep + 1) === oldRel) {
+              const groupId = k.slice(0, sep);
+              edMap.delete(k);
+              edMap.set(`${groupId}:${newRel}`, movedEd);
             }
           }
         }
@@ -3875,6 +3915,7 @@ export class WorkspaceController {
         ? Array.from(new Set(prev.openTabs.map(remapPath)))
         : prev.openTabs;
       const nextGroups = prev.groups?.map((g) => ({
+        ...(g.id ? { id: g.id } : {}),
         openTabs: g.openTabs ? Array.from(new Set(g.openTabs.map(remapPath))) : g.openTabs,
         activeTab: remapTabId(g.activeTab),
       }));
@@ -4069,7 +4110,7 @@ export class WorkspaceController {
     wsKey: string,
     ref: FSRef,
     relPath: string,
-    group: EditorGroupIndex = 0,
+    group: EditorGroupId = "g0",
     untitledOpts?: { untitled: true; untitledTitle: string },
   ): FileEditorTab {
     let wsMap = this.workspaceFileEditors.get(wsKey);
@@ -4305,8 +4346,20 @@ export class WorkspaceController {
           if (!ok) {
             if (wsKey === this.currentWorkspaceKey()) {
               const edMap = this.workspaceFileEditors.get(wsKey);
-              const targetGroup: EditorGroupIndex = edMap?.has(`0:${doc.relPath}`) ? 0 : 1;
-              const ed = edMap?.get(`${targetGroup}:${doc.relPath}`);
+              let targetGroup: EditorGroupId = this.rightPanel.getFocusedGroup();
+              let ed: FileEditorTab | undefined;
+              if (edMap) {
+                for (const [k, candidate] of edMap.entries()) {
+                  if (candidate.relPath === doc.relPath) {
+                    const sep = k.indexOf(":");
+                    if (sep > 0) {
+                      targetGroup = k.slice(0, sep);
+                    }
+                    ed = candidate;
+                    break;
+                  }
+                }
+              }
               if (ed) {
                 const isDirty = doc.isDirtyBuffer();
                 this.rightPanel.openBodyTab(
@@ -4362,7 +4415,7 @@ export class WorkspaceController {
     return untitledTabId(`${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`);
   }
 
-  private createUntitledBuffer(group?: EditorGroupIndex): FileEditorTab | null {
+  private createUntitledBuffer(group?: EditorGroupId): FileEditorTab | null {
     const ref = this.fsClient.getRef();
     const wsKey = this.currentWorkspaceKey();
     if (!ref || !wsKey) {
@@ -4513,11 +4566,11 @@ export class WorkspaceController {
       const disposedCollision = Boolean(collidedDoc && collidedDoc !== doc);
       if (collidedDoc && collidedDoc !== doc) {
         if (edMap) {
-          for (const g of [0, 1] as const) {
-            const collidedEd = edMap.get(`${g}:${targetRel}`);
-            if (collidedEd) {
+          for (const [k, collidedEd] of [...edMap.entries()]) {
+            const sep = k.indexOf(":");
+            if (sep > 0 && k.slice(sep + 1) === targetRel) {
               collidedEd.dispose();
-              edMap.delete(`${g}:${targetRel}`);
+              edMap.delete(k);
             }
           }
         }
@@ -4535,11 +4588,12 @@ export class WorkspaceController {
         docMap.set(targetRel, doc);
       }
       if (edMap) {
-        for (const g of [0, 1] as const) {
-          const movedEd = edMap.get(`${g}:${oldRel}`);
-          if (movedEd) {
-            edMap.delete(`${g}:${oldRel}`);
-            edMap.set(`${g}:${targetRel}`, movedEd);
+        for (const [k, movedEd] of [...edMap.entries()]) {
+          const sep = k.indexOf(":");
+          if (sep > 0 && k.slice(sep + 1) === oldRel) {
+            const groupId = k.slice(0, sep);
+            edMap.delete(k);
+            edMap.set(`${groupId}:${targetRel}`, movedEd);
           }
         }
       }
@@ -4560,7 +4614,7 @@ export class WorkspaceController {
     relPath: string,
     pin: boolean,
     line?: number,
-    group?: EditorGroupIndex,
+    group?: EditorGroupId,
   ): void {
     const clean = relPath.replace(/^\/+|\/+$/g, "");
     if (!clean) return;

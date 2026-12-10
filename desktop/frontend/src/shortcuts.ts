@@ -47,11 +47,34 @@ export type ShortcutAction =
   | "panel-back"
   | "panel-forward"
   | "view:split-editor"
+  | "view:split-editor-down"
+  | "view:close-editor-group"
+  | "view:join-editor-groups"
   | "focus-group-0"
-  | "focus-group-1";
+  | "focus-group-1"
+  | "focus-group-2"
+  | "focus-group-3"
+  | "focus-group-4"
+  | "focus-group-5"
+  | "focus-group-6"
+  | "focus-group-7"
+  | "focus-group-8";
 
 /** Interaction modes in TUI cycle order (internal/modes.CycleMode). */
 export const MODE_CYCLE = ["agent", "plan", "ask", "debug"] as const;
+
+/** Primary+digit physical keys mapped to editor group focus (Cmd/Ctrl+1..9). */
+const PRIMARY_DIGIT_GROUPS: Record<string, ShortcutAction> = {
+  Digit1: "focus-group-0",
+  Digit2: "focus-group-1",
+  Digit3: "focus-group-2",
+  Digit4: "focus-group-3",
+  Digit5: "focus-group-4",
+  Digit6: "focus-group-5",
+  Digit7: "focus-group-6",
+  Digit8: "focus-group-7",
+  Digit9: "focus-group-8",
+};
 
 /** Alt+digit physical keys mapped to modes, matching TUI Alt+1..4. */
 const ALT_DIGIT_MODES: Record<string, ShortcutAction> = {
@@ -109,8 +132,10 @@ export function shortcutAction(
     if (key === "-" || ev.code === "Minus" || ev.code === "NumpadSubtract") return "zoom-out";
     if (key === "0" || ev.code === "Digit0" || ev.code === "Numpad0") return "zoom-reset";
     if (key === "\\" || ev.code === "Backslash") return "view:split-editor";
-    if (key === "1" || ev.code === "Digit1") return "focus-group-0";
-    if (key === "2" || ev.code === "Digit2") return "focus-group-1";
+    const groupAction =
+      PRIMARY_DIGIT_GROUPS[ev.code] ??
+      (key >= "1" && key <= "9" ? PRIMARY_DIGIT_GROUPS[`Digit${key}`] : undefined);
+    if (groupAction) return groupAction;
   }
   if (primary && !ev.altKey) {
     if (key === "=" || key === "+" || ev.code === "Equal" || ev.code === "NumpadAdd") {
@@ -124,6 +149,7 @@ export function shortcutAction(
     if (key === "r" || ev.code === "KeyR") return "open-sessions";
     if (key === "e" || ev.code === "KeyE") return "focus-files";
     if (key === "g" || ev.code === "KeyG") return "focus-changes";
+    if (key === "\\" || key === "|" || ev.code === "Backslash") return "view:split-editor-down";
   }
   // Option rewrites `key` on macOS (Option+N types "˜"), so match the code
   // there. On Windows and Linux, AltGr arrives as Ctrl+Alt and types a

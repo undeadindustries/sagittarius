@@ -90,7 +90,7 @@ export interface PanelTabStoreOptions {
  * Pure state container for right-panel tabs and back/forward navigation history.
  */
 export class PanelTabStore {
-  private readonly includeFilesHome: boolean;
+  private includeFilesHome: boolean;
   private tabs: PanelTabDescriptor[];
   private activeId: string;
   private backStack: string[] = [];
@@ -109,6 +109,27 @@ export class PanelTabStore {
 
   public isEmpty(): boolean {
     return this.tabs.length === 0;
+  }
+
+  /** Transfers ownership of the pinned Files home tab onto or off this group store. */
+  public setIncludeFilesHome(include: boolean): void {
+    if (this.includeFilesHome === include) return;
+    this.includeFilesHome = include;
+    if (include) {
+      if (!this.tabs.some((t) => t.id === FILES_TAB_ID)) {
+        this.tabs.unshift(createFilesHomeTab());
+      }
+      if (!this.activeId) {
+        this.activeId = FILES_TAB_ID;
+      }
+    } else {
+      this.tabs = this.tabs.filter((t) => t.id !== FILES_TAB_ID);
+      this.backStack = this.backStack.filter((id) => id !== FILES_TAB_ID);
+      this.forwardStack = this.forwardStack.filter((id) => id !== FILES_TAB_ID);
+      if (this.activeId === FILES_TAB_ID) {
+        this.activeId = this.tabs[0]?.id ?? "";
+      }
+    }
   }
 
   public tabCount(): number {

@@ -1,5 +1,8 @@
 // Wire types mirroring pkg/protocol and desktop/internal/bridge.
 
+import type { EditorLayoutNode } from "./split_tree.ts";
+export type { EditorLayoutLeaf, EditorLayoutNode, EditorLayoutSplit, SplitDirection } from "./split_tree.ts";
+
 export interface DaemonDescriptor {
   version: string;
   commit?: string;
@@ -1081,6 +1084,7 @@ export interface LaunchFlags {
 }
 
 export interface WorkspaceGroupState {
+  id?: string | undefined;
   openTabs?: string[] | undefined;
   activeTab?: string | undefined;
 }
@@ -1092,6 +1096,7 @@ export interface WorkspacePanelState {
   recents?: string[] | undefined;
   lastUsed?: number | undefined;
   groups?: WorkspaceGroupState[] | undefined;
+  layout?: EditorLayoutNode | undefined;
   splitRatio?: number | undefined;
   focusedGroup?: number | undefined;
 }

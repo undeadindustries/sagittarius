@@ -238,7 +238,7 @@ test("normalizePersistedGroups migrates legacy openTabs/activeTab and clamps 2-g
   assert.equal(lowClamped.focusedGroup, 0);
 });
 
-test("split-editor and group-focus shortcuts map Cmd/Ctrl+\\, Cmd/Ctrl+1, and Cmd/Ctrl+2", () => {
+test("split-editor and group-focus shortcuts map Cmd/Ctrl+\\, Cmd/Ctrl+Shift+\\, and Cmd/Ctrl+1..9", () => {
   assert.equal(
     shortcutAction(
       { key: "\\", code: "Backslash", metaKey: true, ctrlKey: false, altKey: false, shiftKey: false },
@@ -255,16 +255,32 @@ test("split-editor and group-focus shortcuts map Cmd/Ctrl+\\, Cmd/Ctrl+1, and Cm
   );
   assert.equal(
     shortcutAction(
-      { key: "1", code: "Digit1", metaKey: true, ctrlKey: false, altKey: false, shiftKey: false },
+      { key: "|", code: "Backslash", metaKey: true, ctrlKey: false, altKey: false, shiftKey: true },
       true,
     ),
-    "focus-group-0",
+    "view:split-editor-down",
   );
   assert.equal(
     shortcutAction(
-      { key: "2", code: "Digit2", metaKey: false, ctrlKey: true, altKey: false, shiftKey: false },
+      { key: "|", code: "Backslash", metaKey: false, ctrlKey: true, altKey: false, shiftKey: true },
       false,
     ),
-    "focus-group-1",
+    "view:split-editor-down",
   );
+  for (let i = 1; i <= 9; i++) {
+    assert.equal(
+      shortcutAction(
+        { key: String(i), code: `Digit${i}`, metaKey: true, ctrlKey: false, altKey: false, shiftKey: false },
+        true,
+      ),
+      `focus-group-${i - 1}`,
+    );
+    assert.equal(
+      shortcutAction(
+        { key: String(i), code: `Digit${i}`, metaKey: false, ctrlKey: true, altKey: false, shiftKey: false },
+        false,
+      ),
+      `focus-group-${i - 1}`,
+    );
+  }
 });

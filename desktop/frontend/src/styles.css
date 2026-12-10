@@ -1852,6 +1852,23 @@ dialog.sag-dialog.sag-confirm-dialog {
   overflow: hidden;
 }
 
+.sag-rpanel-split {
+  display: grid;
+  min-width: 0;
+  min-height: 0;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+}
+
+.sag-rpanel-split[data-dir="row"] {
+  grid-template-rows: minmax(0, 1fr);
+}
+
+.sag-rpanel-split[data-dir="col"] {
+  grid-template-columns: minmax(0, 1fr);
+}
+
 .sag-rpanel-group {
   display: flex;
   flex-direction: column;
@@ -1865,7 +1882,7 @@ dialog.sag-dialog.sag-confirm-dialog {
   display: none;
 }
 
-.sag-rpanel-content-host.is-split > .sag-rpanel-group.is-focused {
+.sag-rpanel-content-host.is-split .sag-rpanel-group.is-focused {
   border-top-color: var(--sag-accent);
 }
 
@@ -1879,6 +1896,10 @@ dialog.sag-dialog.sag-confirm-dialog {
   background-color: var(--sag-bg-sidebar);
   border-bottom: 1px solid var(--sag-border);
   flex-shrink: 0;
+}
+
+.sag-rpanel-group-header[hidden] {
+  display: none;
 }
 
 .sag-rpanel-group-body {
@@ -1919,6 +1940,32 @@ dialog.sag-dialog.sag-confirm-dialog {
 .sag-rpanel-split-divider.is-dragging::after {
   left: 0;
   width: 3px;
+  background-color: var(--sag-accent);
+}
+
+.sag-rpanel-split-divider[data-dir="col"] {
+  width: auto;
+  height: 4px;
+  cursor: row-resize;
+}
+
+.sag-rpanel-split-divider[data-dir="col"]::after {
+  top: 1px;
+  bottom: auto;
+  left: 0;
+  right: 0;
+  width: auto;
+  height: 1px;
+  transition: background-color 120ms ease, height 120ms ease;
+}
+
+.sag-rpanel-split-divider[data-dir="col"]:hover::after,
+.sag-rpanel-split-divider[data-dir="col"]:focus-visible::after,
+.sag-rpanel-split-divider[data-dir="col"].is-dragging::after {
+  top: 0;
+  left: 0;
+  width: auto;
+  height: 3px;
   background-color: var(--sag-accent);
 }
 
