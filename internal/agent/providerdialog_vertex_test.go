@@ -284,8 +284,13 @@ func TestGeminiEnterpriseCredentialStatusAndValidation(t *testing.T) {
 }
 
 func TestOnboardingPrepareGeminiEnterprise(t *testing.T) {
+	isolateCredentials(t)
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("APPDATA", t.TempDir())
 	t.Setenv("GOOGLE_CLOUD_PROJECT", "")
 	t.Setenv("CLOUDSDK_CORE_PROJECT", "")
+	t.Setenv("CLOUDSDK_CONFIG", "")
+	t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", "")
 	t.Setenv("SAGITTARIUS_GEMINI_ENTERPRISE_PROJECT", "")
 	t.Setenv("SAGITTARIUS_GEMINI_ENTERPRISE_ENGINE", "")
 	t.Setenv("SAGITTARIUS_GEMINI_ENTERPRISE_APP_ID", "")

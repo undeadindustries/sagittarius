@@ -1110,7 +1110,7 @@ function buildModelsCuratorSection(
   discoveringStatusEl.hidden = true;
 
   const refreshBtn = btn("Refresh Models", "btn btn-sm btn-outline-info", () => {
-    runDiscover();
+    runDiscover(true);
   });
 
   const syncProjectScopeHeader = (): void => {
@@ -1161,12 +1161,16 @@ function buildModelsCuratorSection(
   discoverWarningEl.hidden = true;
   wrap.appendChild(discoverWarningEl);
 
-  const setDiscoverWarning = (msg: string): void => {
+  const setDiscoverStatus = (msg: string, kind: "warning" | "info" = "warning"): void => {
     if (!msg) {
       discoverWarningEl.hidden = true;
       discoverWarningEl.textContent = "";
       return;
     }
+    discoverWarningEl.className =
+      kind === "info"
+        ? "alert alert-info py-1 px-2 small mb-2"
+        : "alert alert-warning py-1 px-2 small mb-2";
     discoverWarningEl.textContent = msg;
     discoverWarningEl.hidden = false;
   };
@@ -1493,12 +1497,12 @@ function buildModelsCuratorSection(
     syncView();
   });
 
-  const runDiscover = (): void => {
+  const runDiscover = (manual = false): void => {
     const seq = ++discoverSeq;
     discovering = true;
     discoveringStatusEl.hidden = false;
     refreshBtn.disabled = true;
-    setDiscoverWarning("");
+    setDiscoverStatus("");
     if (catalog.length === 0) {
       syncView();
     }
@@ -1525,11 +1529,16 @@ function buildModelsCuratorSection(
           );
           checked = seedCuratedModels(catalog, scopedBaselineList, effectiveCurrentModel);
         }
+        if (manual) {
+          const noun = discovered.length === 1 ? "model" : "models";
+          setDiscoverStatus(`Refreshed ${discovered.length} ${noun} from ${p.displayName}.`, "info");
+        }
       })
       .catch((e) => {
         if (seq !== discoverSeq) return;
-        setDiscoverWarning(
+        setDiscoverStatus(
           `Could not discover models: ${formatError(e)}. Existing models remain available below, and you can add model IDs manually.`,
+          "warning",
         );
       })
       .finally(() => {

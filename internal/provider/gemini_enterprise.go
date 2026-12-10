@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -118,10 +119,10 @@ func ValidateEnterpriseLocation(location string) error {
 	return nil
 }
 
-// StreamAssistURL constructs the Discovery Engine v1 :streamAssist endpoint URL
-// after validating every resource path segment. When baseURL is non-empty (for
-// local test servers or private gateways), it replaces the default Google host.
-func StreamAssistURL(baseURL, project, location, collection, engine, assistant string) (string, error) {
+// enterpriseEngineBaseAndPath validates project, location, collection, and
+// engine segments and returns the resolved scheme+host base URL alongside the
+// Discovery Engine v1 engine resource path.
+func enterpriseEngineBaseAndPath(baseURL, project, location, collection, engine string) (hostBase, engineResource string, err error) {
 	for _, seg := range []struct {
 		field string
 		val   string
@@ -130,30 +131,28 @@ func StreamAssistURL(baseURL, project, location, collection, engine, assistant s
 		{"location", location},
 		{"collection", collection},
 		{"engine", engine},
-		{"assistant", assistant},
 	} {
 		if err := ValidateEnterpriseSegment(seg.field, seg.val); err != nil {
-			return "", err
+			return "", "", err
 		}
 	}
 	if err := ValidateEnterpriseLocation(location); err != nil {
-		return "", err
+		return "", "", err
 	}
 
-	assistantResource := fmt.Sprintf(
-		"projects/%s/locations/%s/collections/%s/engines/%s/assistants/%s",
+	engineResource = fmt.Sprintf(
+		"projects/%s/locations/%s/collections/%s/engines/%s",
 		strings.TrimSpace(project),
 		strings.TrimSpace(location),
 		strings.TrimSpace(collection),
 		strings.TrimSpace(engine),
-		strings.TrimSpace(assistant),
 	)
 
 	if trimmedBase := strings.TrimRight(strings.TrimSpace(baseURL), "/"); trimmedBase != "" {
 		if err := ValidateCustomProviderBaseURL(trimmedBase); err != nil {
-			return "", fmt.Errorf("gemini enterprise baseUrl: %w", err)
+			return "", "", fmt.Errorf("gemini enterprise baseUrl: %w", err)
 		}
-		return trimmedBase + "/v1/" + assistantResource + ":streamAssist", nil
+		return trimmedBase, engineResource, nil
 	}
 
 	loc := strings.TrimSpace(location)
@@ -161,7 +160,31 @@ func StreamAssistURL(baseURL, project, location, collection, engine, assistant s
 	if loc != "global" {
 		host = fmt.Sprintf("https://%s-discoveryengine.googleapis.com", loc)
 	}
-	return host + "/v1/" + assistantResource + ":streamAssist", nil
+	return host, engineResource, nil
+}
+
+// EngineURL constructs the Discovery Engine v1 engine resource URL used to
+// inspect engine configuration (including enabled modelConfigs).
+func EngineURL(baseURL, project, location, collection, engine string) (string, error) {
+	host, engineResource, err := enterpriseEngineBaseAndPath(baseURL, project, location, collection, engine)
+	if err != nil {
+		return "", err
+	}
+	return host + "/v1/" + engineResource, nil
+}
+
+// StreamAssistURL constructs the Discovery Engine v1 :streamAssist endpoint URL
+// after validating every resource path segment. When baseURL is non-empty (for
+// local test servers or private gateways), it replaces the default Google host.
+func StreamAssistURL(baseURL, project, location, collection, engine, assistant string) (string, error) {
+	host, engineResource, err := enterpriseEngineBaseAndPath(baseURL, project, location, collection, engine)
+	if err != nil {
+		return "", err
+	}
+	if err := ValidateEnterpriseSegment("assistant", assistant); err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("%s/v1/%s/assistants/%s:streamAssist", host, engineResource, strings.TrimSpace(assistant)), nil
 }
 
 // GeminiEnterpriseConnection is a resolved Gemini Enterprise Discovery Engine
@@ -180,10 +203,19 @@ type GeminiEnterpriseConnection struct {
 	transport   http.RoundTripper
 }
 
+// EngineURL returns the validated v1 engine resource URL for conn.
+func (conn GeminiEnterpriseConnection) EngineURL() (string, error) {
+	return EngineURL(conn.BaseURL, conn.Project, conn.Location, conn.Collection, conn.Engine)
+}
+
 // StreamAssistURL returns the validated v1 :streamAssist endpoint URL for conn.
 func (conn GeminiEnterpriseConnection) StreamAssistURL() (string, error) {
 	return StreamAssistURL(conn.BaseURL, conn.Project, conn.Location, conn.Collection, conn.Engine, conn.Assistant)
 }
+
+type enterpriseIncompleteConfigError string
+
+func (e enterpriseIncompleteConfigError) Error() string { return string(e) }
 
 // ResolveGeminiEnterpriseConnection resolves environment fallbacks, validates
 // Discovery Engine resource segments, enforces human OAuth/ADC credentials
@@ -269,13 +301,13 @@ func ResolveGeminiEnterpriseConnection(ctx context.Context, ep *GeminiEnterprise
 	}
 
 	if project == "" {
-		return GeminiEnterpriseConnection{}, errors.New(
+		return GeminiEnterpriseConnection{}, enterpriseIncompleteConfigError(
 			"gemini enterprise needs a Google Cloud project: set project in /providers (Gemini Enterprise), " +
 				"SAGITTARIUS_GEMINI_ENTERPRISE_PROJECT, or GOOGLE_CLOUD_PROJECT",
 		)
 	}
 	if engine == "" {
-		return GeminiEnterpriseConnection{}, errors.New(
+		return GeminiEnterpriseConnection{}, enterpriseIncompleteConfigError(
 			"gemini enterprise needs an Engine / App ID: set engine in /providers (Gemini Enterprise) " +
 				"or SAGITTARIUS_GEMINI_ENTERPRISE_ENGINE",
 		)
@@ -566,18 +598,105 @@ func newGeminiEnterpriseGenerator(ctx context.Context, endpoint EndpointConfig) 
 	return gen, nil
 }
 
-// DiscoverGeminiEnterpriseModels returns the curated list of model IDs accepted
-// by Discovery Engine generationSpec.modelId ("default" omits modelId so the
-// enterprise app uses its configured default model).
-func DiscoverGeminiEnterpriseModels(ctx context.Context, _ *GeminiEnterpriseEndpoint) ([]ModelInfo, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
+func defaultEnterpriseModelInfos() []ModelInfo {
 	return []ModelInfo{
 		{ID: "default", ContextLimit: enterpriseDefaultContextWindow},
 		{ID: "gemini-2.5-pro", ContextLimit: enterpriseDefaultContextWindow},
 		{ID: "gemini-2.5-flash", ContextLimit: enterpriseDefaultContextWindow},
-	}, nil
+	}
+}
+
+func enterpriseModelContextLimit(modelID string) int {
+	if limit := StaticContextLimit(modelID); limit > 0 {
+		return limit
+	}
+	return enterpriseDefaultContextWindow
+}
+
+// DiscoverGeminiEnterpriseModels queries the configured Discovery Engine
+// engine's modelConfigs map to return "default" plus all MODEL_ENABLED models.
+// When project, engine, or human ADC credentials are not configured yet, it
+// falls back cleanly to the baseline curated model list so unconfigured
+// onboarding and offline setup continue to work.
+func DiscoverGeminiEnterpriseModels(ctx context.Context, ep *GeminiEnterpriseEndpoint) ([]ModelInfo, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	conn, err := ResolveGeminiEnterpriseConnection(ctx, ep)
+	if err != nil {
+		var incomplete enterpriseIncompleteConfigError
+		if errors.As(err, &incomplete) || errors.Is(err, creds.ErrAPIKeyMissing) {
+			return defaultEnterpriseModelInfos(), nil
+		}
+		return nil, err
+	}
+
+	engineURL, err := conn.EngineURL()
+	if err != nil {
+		return nil, err
+	}
+	reqCtx, cancel := context.WithTimeout(ctx, defaultDiscoveryTimeout)
+	defer cancel()
+
+	hc, err := conn.NewHTTPClient(reqCtx)
+	if err != nil {
+		return nil, err
+	}
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, engineURL, nil)
+	if err != nil {
+		return nil, fmt.Errorf("create Gemini Enterprise engine request: %w", err)
+	}
+	req.Header.Set("Accept", "application/json")
+
+	resp, err := hc.Do(req)
+	if err != nil {
+		return nil, mapHTTPTransportError(err)
+	}
+	defer func() {
+		// Read-only engine metadata response teardown.
+		_ = resp.Body.Close()
+	}()
+
+	body, readErr := io.ReadAll(io.LimitReader(resp.Body, maxEnterpriseErrorBodyBytes))
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		if len(body) == 0 && readErr != nil {
+			body = []byte(readErr.Error())
+		}
+		return nil, explainEnterpriseHTTPError(resp.StatusCode, body, conn)
+	}
+	if readErr != nil {
+		return nil, fmt.Errorf("read Gemini Enterprise engine metadata: %w", readErr)
+	}
+
+	var meta struct {
+		ModelConfigs map[string]string `json:"modelConfigs"`
+	}
+	if err := json.Unmarshal(body, &meta); err != nil {
+		return nil, fmt.Errorf("decode Gemini Enterprise engine metadata: %w", err)
+	}
+	if len(meta.ModelConfigs) == 0 {
+		return defaultEnterpriseModelInfos(), nil
+	}
+
+	enabled := make([]string, 0, len(meta.ModelConfigs))
+	for rawID, rawState := range meta.ModelConfigs {
+		id := strings.TrimSpace(rawID)
+		if id == "" || strings.EqualFold(id, "default") {
+			continue
+		}
+		if strings.EqualFold(strings.TrimSpace(rawState), "MODEL_ENABLED") {
+			enabled = append(enabled, id)
+		}
+	}
+	slices.Sort(enabled)
+
+	out := make([]ModelInfo, 0, 1+len(enabled))
+	out = append(out, ModelInfo{ID: "default", ContextLimit: enterpriseDefaultContextWindow})
+	for _, id := range enabled {
+		out = append(out, ModelInfo{ID: id, ContextLimit: enterpriseModelContextLimit(id)})
+	}
+	return out, nil
 }
 
 // GeminiEnterpriseTestResult describes a verified Gemini Enterprise connection.

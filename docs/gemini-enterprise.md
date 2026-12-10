@@ -87,9 +87,11 @@ Quota checks use the quota project stored in your ADC file (or
 `credentialsFile` are global-only connection settings. Project
 `.sagittarius/settings.json` files cannot override them.
 
-Model discovery exposes `default` (omits `generationSpec.modelId` so the
-enterprise app uses its configured default model), `gemini-2.5-pro`, and
-`gemini-2.5-flash`.
+Model discovery queries the engine resource (`GET .../engines/{engine}`) for
+`MODEL_ENABLED` entries in `modelConfigs` and prefixes `"default"` (which omits
+`generationSpec.modelId` so the enterprise app uses its configured default
+model). When `project`, `engine`, or human ADC is not configured yet, it falls
+back to `"default"`, `"gemini-2.5-pro"`, and `"gemini-2.5-flash"`.
 
 ```json
 {

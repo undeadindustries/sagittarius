@@ -1239,7 +1239,7 @@ func TestGeminiEnterpriseEndpointSettingsDiscoveryAndGuides(t *testing.T) {
 		t.Fatalf("assistant after clear = %q, want empty", got)
 	}
 
-	// DiscoverGeminiEnterpriseModels returns ["default", "gemini-2.5-pro", "gemini-2.5-flash"].
+	// DiscoverGeminiEnterpriseModels falls back to ["default", "gemini-2.5-pro", "gemini-2.5-flash"] when no ADC is configured.
 	discovered, err := DiscoverGeminiEnterpriseModels(context.Background(), epConfigured.Enterprise)
 	if err != nil {
 		t.Fatalf("DiscoverGeminiEnterpriseModels: %v", err)
@@ -1397,5 +1397,85 @@ func TestOpenAIChatAndGeminiToolsDisabled(t *testing.T) {
 	}
 	if capDisabled.gotCfg == nil || len(capDisabled.gotCfg.Tools) != 0 {
 		t.Fatalf("ToolsDisabled GeminiGenerator sent Tools: %+v", capDisabled.gotCfg.Tools)
+	}
+}
+
+func TestDiscoverGeminiEnterpriseModelsQueriesEngineModelConfigs(t *testing.T) {
+	clearEnterpriseEnv(t)
+	stubEnterpriseTokenServer(t, "ent-discover-token")
+
+	credPath := filepath.Join(t.TempDir(), "user-adc.json")
+	if err := os.WriteFile(credPath, []byte(`{"type":"authorized_user","client_id":"cid","client_secret":"sec","refresh_token":"rt","quota_project_id":"qp-1"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var mode string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			t.Errorf("method = %s, want GET", r.Method)
+		}
+		if r.URL.Path != "/v1/projects/proj-1/locations/global/collections/default_collection/engines/app-1" {
+			t.Errorf("path = %s", r.URL.Path)
+		}
+		if got := r.Header.Get("X-Goog-User-Project"); got != "qp-1" {
+			t.Errorf("X-Goog-User-Project = %q, want qp-1", got)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		switch mode {
+		case "empty":
+			_, _ = w.Write([]byte(`{"name":"projects/1/locations/global/collections/default_collection/engines/app-1"}`))
+		case "forbidden":
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte(`{"error":{"code":403,"status":"PERMISSION_DENIED","message":"denied"}}`))
+		default:
+			_, _ = w.Write([]byte(`{
+				"modelConfigs": {
+					"gemini-4-neon": "MODEL_ENABLED",
+					"gemini-2.5-pro": "MODEL_DISABLED",
+					"claude-opus-5-5": "MODEL_ENABLED",
+					"gemini-4-hydrogen": "MODEL_ENABLED"
+				}
+			}`))
+		}
+	}))
+	defer srv.Close()
+
+	ep := &GeminiEnterpriseEndpoint{
+		Project:         "proj-1",
+		Location:        "global",
+		Engine:          "app-1",
+		CredentialsFile: credPath,
+		BaseURL:         srv.URL,
+	}
+
+	got, err := DiscoverGeminiEnterpriseModels(context.Background(), ep)
+	if err != nil {
+		t.Fatalf("DiscoverGeminiEnterpriseModels: %v", err)
+	}
+	wantIDs := []string{"default", "claude-opus-5-5", "gemini-4-hydrogen", "gemini-4-neon"}
+	if len(got) != len(wantIDs) {
+		t.Fatalf("got %+v, want %v", got, wantIDs)
+	}
+	for i, w := range wantIDs {
+		if got[i].ID != w {
+			t.Fatalf("got[%d].ID = %q, want %q", i, got[i].ID, w)
+		}
+	}
+	if got[1].ContextLimit != 1_000_000 {
+		t.Fatalf("claude-opus-5-5 ContextLimit = %d, want 1000000", got[1].ContextLimit)
+	}
+
+	mode = "empty"
+	fallback, err := DiscoverGeminiEnterpriseModels(context.Background(), ep)
+	if err != nil {
+		t.Fatalf("DiscoverGeminiEnterpriseModels empty modelConfigs: %v", err)
+	}
+	if len(fallback) != 3 || fallback[0].ID != "default" {
+		t.Fatalf("empty modelConfigs fallback = %+v", fallback)
+	}
+
+	mode = "forbidden"
+	if _, err := DiscoverGeminiEnterpriseModels(context.Background(), ep); err == nil {
+		t.Fatal("expected HTTP 403 error to be surfaced")
 	}
 }
