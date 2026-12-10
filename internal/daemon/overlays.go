@@ -388,6 +388,7 @@ func buildProvidersListResult(ms *managedSession, deps providersdialog.Deps) pro
 			WireFormat:           string(e.WireFormat),
 			IsCustom:             e.IsCustom,
 			IsActive:             e.IsActive,
+			Configured:           e.Configured,
 			Model:                e.Model,
 			CurrentModel:         deps.CurrentModel(e.ID),
 			CredentialStatus:     e.CredentialStatus,

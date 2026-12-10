@@ -19,8 +19,9 @@ type ProviderEntry struct {
 	WireFormat       config.WireFormat
 	IsCustom         bool
 	IsActive         bool
+	Configured       bool
 	Model            string
-	CredentialStatus string // offline auth status ("file", "adc", "missing") when applicable
+	CredentialStatus string // offline auth status ("stored", "env", "file", "adc", "none", "missing")
 }
 
 // Deps performs the settings and credential side effects the dialog needs.

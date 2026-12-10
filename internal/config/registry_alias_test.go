@@ -37,8 +37,8 @@ func TestGeminiEnterpriseAliasesAndRegistry(t *testing.T) {
 			t.Fatalf("NormalizeProviderID(%q) = %q, want %q", alias, got, BuiltInGeminiEnterprise)
 		}
 	}
-	if got := ProviderDisplayID(string(BuiltInGeminiEnterprise)); got != "enterprise" {
-		t.Fatalf("ProviderDisplayID(%q) = %q, want enterprise", BuiltInGeminiEnterprise, got)
+	if got := ProviderDisplayID(string(BuiltInGeminiEnterprise)); got != "gemini-enterprise" {
+		t.Fatalf("ProviderDisplayID(%q) = %q, want gemini-enterprise", BuiltInGeminiEnterprise, got)
 	}
 	def, ok := LookupBuiltInProvider("enterprise")
 	if !ok {

@@ -391,3 +391,140 @@ export function normalizeProviderBaseUrl(raw: string, port = ""): string {
   }
   return candidate;
 }
+
+export interface ProviderSummaryInput {
+  id: string;
+  isCustom: boolean;
+  configured?: boolean;
+  credentialStatus?: string;
+  effectiveSettings?: Record<string, string>;
+  globalSettings?: Record<string, string>;
+  activeModels?: string[];
+  globalActiveModels?: string[];
+  projectActiveModels?: string[];
+  customDef?: { baseUrl?: string };
+}
+
+export interface ProviderRowSummary {
+  statusText: string;
+  modelCount: number;
+  ready: boolean;
+}
+
+function effectiveField(p: ProviderSummaryInput, key: string): string {
+  return (p.effectiveSettings?.[key] ?? p.globalSettings?.[key] ?? "").trim();
+}
+
+/**
+ * Reports whether a provider has been set up and should appear in the
+ * configured Providers list rather than the "+ Add Provider" catalog.
+ */
+export function isProviderConfigured(p: ProviderSummaryInput): boolean {
+  if (typeof p.configured === "boolean") {
+    return p.configured;
+  }
+  if (p.isCustom) return true;
+  const hasModels =
+    (p.globalActiveModels?.length ?? 0) > 0 || (p.activeModels?.length ?? 0) > 0;
+  if (p.id === "gemini-enterprise") {
+    return hasModels || effectiveField(p, "engine") !== "" || effectiveField(p, "project") !== "";
+  }
+  if (p.id === "gemini-vertex") {
+    return (
+      hasModels ||
+      effectiveField(p, "project") !== "" ||
+      effectiveField(p, "credentialsFile") !== "" ||
+      p.credentialStatus === "stored"
+    );
+  }
+  return hasModels || (p.credentialStatus !== undefined && p.credentialStatus !== "missing");
+}
+
+/**
+ * Reports whether a provider has the required connection fields and
+ * credentials to query models from its endpoint. Unready providers skip
+ * auto-discovery and prompt the user to finish Connection setup first.
+ */
+export function isProviderReadyForDiscovery(p: ProviderSummaryInput): boolean {
+  const status = (p.credentialStatus ?? "").trim();
+  if (p.id === "gemini-enterprise") {
+    const hasEngine = effectiveField(p, "engine") !== "";
+    const hasProject = effectiveField(p, "project") !== "";
+    const hasCred = status === "adc" || status === "file";
+    return hasEngine && hasProject && hasCred;
+  }
+  if (p.id === "gemini-vertex") {
+    const hasProject = effectiveField(p, "project") !== "";
+    const hasCred = status === "stored" || status === "file" || status === "adc";
+    return hasProject && hasCred;
+  }
+  if (p.id === "gemini-apikey") {
+    if (status === "") return isProviderConfigured(p);
+    return status === "stored" || status === "env";
+  }
+  const baseUrl = (p.customDef?.baseUrl ?? effectiveField(p, "baseUrl")).trim();
+  if (baseUrl === "") return false;
+  if (status === "") return true;
+  return status === "stored" || status === "env" || status === "none";
+}
+
+function humanCredentialLabel(providerId: string, status: string): string {
+  switch (status) {
+    case "stored":
+      return providerId === "gemini-vertex" ? "Service account saved" : "API key saved";
+    case "env":
+      return "Env key";
+    case "adc":
+      return "ADC detected";
+    case "file":
+      return "Credentials file";
+    case "none":
+      return "Local endpoint";
+    default:
+      return "Credentials needed";
+  }
+}
+
+/**
+ * Produces the calm, single-line status summary displayed under a provider's
+ * name in the Providers list (never showing a single random model ID).
+ */
+export function formatProviderRowSummary(
+  p: ProviderSummaryInput,
+  scope: CuratorScope,
+): ProviderRowSummary {
+  const scopedModels =
+    scope === "project" && p.projectActiveModels && p.projectActiveModels.length > 0
+      ? p.projectActiveModels
+      : p.globalActiveModels && p.globalActiveModels.length > 0
+        ? p.globalActiveModels
+        : p.activeModels ?? [];
+  const modelCount = scopedModels.length;
+  const ready = isProviderReadyForDiscovery(p);
+  const credLabel = humanCredentialLabel(p.id, (p.credentialStatus ?? "").trim());
+
+  if (!ready) {
+    if (p.id === "gemini-enterprise") {
+      if (effectiveField(p, "project") === "" || effectiveField(p, "engine") === "") {
+        return { statusText: "Needs project & engine ID", modelCount, ready: false };
+      }
+      return { statusText: "Needs gcloud ADC login", modelCount, ready: false };
+    }
+    if (p.id === "gemini-vertex" && effectiveField(p, "project") === "") {
+      return { statusText: "Needs Google Cloud project", modelCount, ready: false };
+    }
+    return { statusText: credLabel, modelCount, ready: false };
+  }
+
+  const modelsPart =
+    modelCount === 0
+      ? "No models enabled"
+      : modelCount === 1
+        ? "1 model enabled"
+        : `${modelCount} models enabled`;
+  return {
+    statusText: `${modelsPart} · ${credLabel}`,
+    modelCount,
+    ready: true,
+  };
+}

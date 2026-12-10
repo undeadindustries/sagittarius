@@ -795,6 +795,29 @@ export class WorkspaceController {
     }
   }
 
+  /**
+   * Synchronizes the main-screen model selector and active session status
+   * immediately after providers, credentials, or curated models change.
+   */
+  public async notifyProvidersChanged(): Promise<void> {
+    this.popoverModelsData = null;
+    await this.refreshActiveSessionSnapshot();
+    const sid = this.activeSessionId;
+    if (this.openPopover === "model" && sid) {
+      try {
+        const data = await rpc.modelsList(sid);
+        if (this.openPopover === "model" && this.activeSessionId === sid) {
+          this.popoverModelsData = data;
+          this.renderComposerControls();
+        }
+      } catch {
+        // Ignore transient reload error; user can reopen the popover.
+      }
+    } else {
+      this.renderComposerControls();
+    }
+  }
+
   public async openAndSelectProject(
     root: string,
     hostId = "",

@@ -4348,6 +4348,9 @@
           },
           "type": "array"
         },
+        "configured": {
+          "type": "boolean"
+        },
         "credentialStatus": {
           "type": "string"
         },

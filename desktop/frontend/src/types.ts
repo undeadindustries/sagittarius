@@ -358,6 +358,7 @@ export interface ProviderItem {
   wireFormat: string;
   isCustom: boolean;
   isActive: boolean;
+  configured?: boolean;
   model?: string;
   currentModel?: string;
   validSettingKeys?: string[];

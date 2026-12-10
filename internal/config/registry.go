@@ -180,7 +180,7 @@ func ProviderDisplayID(canonicalID string) string {
 	case string(BuiltInGeminiVertex):
 		return "vertex"
 	case string(BuiltInGeminiEnterprise):
-		return "enterprise"
+		return "gemini-enterprise"
 	}
 	return canonicalID
 }

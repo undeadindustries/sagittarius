@@ -124,14 +124,16 @@ func (d *providerDialogDeps) ListProviders() []providersdialog.ProviderEntry {
 	builtins := make([]providersdialog.ProviderEntry, 0, len(config.BuiltInProviders))
 	for id, def := range config.BuiltInProviders {
 		canonical := string(id)
+		credStatus := builtInCredentialStatus(s, canonical)
 		builtins = append(builtins, providersdialog.ProviderEntry{
 			ID:               canonical,
 			DisplayID:        config.ProviderDisplayID(canonical),
 			DisplayName:      def.DisplayName,
 			WireFormat:       def.WireFormat,
 			IsActive:         canonical == active,
+			Configured:       isBuiltInProviderConfigured(s, canonical, credStatus),
 			Model:            d.modelFor(canonical),
-			CredentialStatus: enterpriseCredentialStatusForProvider(s, canonical),
+			CredentialStatus: credStatus,
 		})
 	}
 	sort.Slice(builtins, func(i, j int) bool {
@@ -151,13 +153,15 @@ func (d *providerDialogDeps) ListProviders() []providersdialog.ProviderEntry {
 				wf = config.WireFormatOpenAIChat
 			}
 			customs = append(customs, providersdialog.ProviderEntry{
-				ID:          id,
-				DisplayID:   id,
-				DisplayName: name,
-				WireFormat:  wf,
-				IsCustom:    true,
-				IsActive:    id == active,
-				Model:       d.modelFor(id),
+				ID:               id,
+				DisplayID:        id,
+				DisplayName:      name,
+				WireFormat:       wf,
+				IsCustom:         true,
+				IsActive:         id == active,
+				Configured:       true,
+				Model:            d.modelFor(id),
+				CredentialStatus: customCredentialStatus(id, custom),
 			})
 		}
 	}
@@ -174,6 +178,110 @@ func (d *providerDialogDeps) modelFor(id string) string {
 		return ""
 	}
 	return endpoint.Model
+}
+
+// builtInCredentialStatus reports offline credential readiness for a built-in
+// provider without performing network or GCE metadata calls.
+func builtInCredentialStatus(s *config.Settings, canonicalID string) string {
+	switch canonicalID {
+	case string(config.BuiltInGeminiEnterprise):
+		return enterpriseCredentialStatusForProvider(s, canonicalID)
+	case string(config.BuiltInGeminiVertex):
+		if raw, err := credentials.ResolveVertexServiceAccountJSON(context.Background()); err == nil && len(raw) > 0 {
+			return "stored"
+		}
+		if s != nil {
+			if inst := s.ProviderInstance(canonicalID); inst != nil && strings.TrimSpace(inst.CredentialsFile) != "" {
+				return "file"
+			}
+		}
+		if hasLocalVertexADC() {
+			return "adc"
+		}
+		return "missing"
+	case string(config.BuiltInGeminiAPIKey):
+		if strings.TrimSpace(os.Getenv("GEMINI_API_KEY")) != "" || strings.TrimSpace(os.Getenv("GOOGLE_API_KEY")) != "" {
+			return "env"
+		}
+		if key, err := credentials.ResolveProviderAPIKey(context.Background(), canonicalID); err == nil && strings.TrimSpace(key) != "" {
+			return "stored"
+		}
+		return "missing"
+	default:
+		return ""
+	}
+}
+
+// isBuiltInProviderConfigured reports whether a built-in provider has been
+// explicitly set up (credentials, required connection fields, or curated
+// models) so the UI can distinguish configured providers from unconfigured
+// templates in "+ Add Provider".
+func isBuiltInProviderConfigured(s *config.Settings, canonicalID, credStatus string) bool {
+	var inst *config.ProviderInstanceConfig
+	if s != nil {
+		inst = s.ProviderInstance(canonicalID)
+	}
+	hasModels := inst != nil && len(inst.ActiveModels) > 0
+	switch canonicalID {
+	case string(config.BuiltInGeminiEnterprise):
+		if hasModels {
+			return true
+		}
+		if inst != nil && (strings.TrimSpace(inst.Engine) != "" || strings.TrimSpace(inst.Project) != "" || strings.TrimSpace(inst.CredentialsFile) != "") {
+			return true
+		}
+		return strings.TrimSpace(os.Getenv("SAGITTARIUS_GEMINI_ENTERPRISE_ENGINE")) != "" ||
+			strings.TrimSpace(os.Getenv("SAGITTARIUS_GEMINI_ENTERPRISE_APP_ID")) != ""
+	case string(config.BuiltInGeminiVertex):
+		if hasModels || credStatus == "stored" {
+			return true
+		}
+		return inst != nil && (strings.TrimSpace(inst.Project) != "" || strings.TrimSpace(inst.CredentialsFile) != "")
+	case string(config.BuiltInGeminiAPIKey):
+		if hasModels || credStatus == "stored" || credStatus == "env" {
+			return true
+		}
+		return inst != nil && strings.TrimSpace(inst.Model) != ""
+	default:
+		return hasModels
+	}
+}
+
+func customCredentialStatus(id string, custom config.CustomProviderDefinition) string {
+	if envVar := strings.TrimSpace(custom.APIKeyEnvVar); envVar != "" {
+		if strings.TrimSpace(os.Getenv(envVar)) != "" {
+			return "env"
+		}
+	}
+	if key, err := credentials.ResolveProviderAPIKey(context.Background(), id); err == nil && strings.TrimSpace(key) != "" {
+		return "stored"
+	}
+	if strings.TrimSpace(custom.APIKeyEnvVar) == "" && isLikelyKeylessLocalURL(custom.BaseURL) {
+		return "none"
+	}
+	return "missing"
+}
+
+func isLikelyKeylessLocalURL(raw string) bool {
+	lower := strings.ToLower(strings.TrimSpace(raw))
+	return strings.Contains(lower, "localhost") ||
+		strings.Contains(lower, "127.0.0.1") ||
+		strings.Contains(lower, "[::1]") ||
+		strings.Contains(lower, ".local")
+}
+
+func hasLocalVertexADC() bool {
+	if envPath := strings.TrimSpace(os.Getenv("GOOGLE_APPLICATION_CREDENTIALS")); envPath != "" {
+		if info, err := os.Stat(envPath); err == nil && !info.IsDir() && info.Size() > 0 {
+			return true
+		}
+	}
+	adcPath := provider.WellKnownGcloudADCPath()
+	if adcPath == "" {
+		return false
+	}
+	info, err := os.Stat(adcPath)
+	return err == nil && !info.IsDir() && info.Size() > 0
 }
 
 // enterpriseCredentialStatusForProvider reports the offline credential status

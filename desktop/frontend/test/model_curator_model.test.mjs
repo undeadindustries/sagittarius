@@ -4,6 +4,9 @@ import test from "node:test";
 import {
   addCustomModelId,
   computeCuratorView,
+  formatProviderRowSummary,
+  isProviderConfigured,
+  isProviderReadyForDiscovery,
   mergeCatalogAndActive,
   normalizeProviderBaseUrl,
   selectModels,
@@ -337,5 +340,60 @@ test("500-model curator projection runs well under 10ms", () => {
   assert.ok(
     elapsedMs < 10,
     `Expected 500-model computeCuratorView < 10ms, took ${elapsedMs.toFixed(3)}ms`,
+  );
+});
+
+test("isProviderConfigured and isProviderReadyForDiscovery gate discovery cleanly", () => {
+  const unconfiguredVertex = {
+    id: "gemini-vertex",
+    isCustom: false,
+    configured: false,
+    credentialStatus: "adc",
+    effectiveSettings: {},
+  };
+  assert.equal(isProviderConfigured(unconfiguredVertex), false);
+  assert.equal(isProviderReadyForDiscovery(unconfiguredVertex), false);
+
+  const enterpriseMissingEngine = {
+    id: "gemini-enterprise",
+    isCustom: false,
+    configured: true,
+    credentialStatus: "adc",
+    effectiveSettings: { project: "my-enterprise-project" },
+  };
+  assert.equal(isProviderConfigured(enterpriseMissingEngine), true);
+  assert.equal(isProviderReadyForDiscovery(enterpriseMissingEngine), false);
+  assert.equal(
+    formatProviderRowSummary(enterpriseMissingEngine, "global").statusText,
+    "Needs project & engine ID",
+  );
+
+  const enterpriseReady = {
+    id: "gemini-enterprise",
+    isCustom: false,
+    configured: true,
+    credentialStatus: "adc",
+    effectiveSettings: { project: "my-enterprise-project", engine: "my-enterprise-app" },
+    globalActiveModels: ["default", "gemini-4-hydrogen"],
+  };
+  assert.equal(isProviderReadyForDiscovery(enterpriseReady), true);
+  assert.deepEqual(formatProviderRowSummary(enterpriseReady, "global"), {
+    statusText: "2 models enabled · ADC detected",
+    modelCount: 2,
+    ready: true,
+  });
+
+  const localVllm = {
+    id: "local-gpu",
+    isCustom: true,
+    configured: true,
+    credentialStatus: "none",
+    customDef: { baseUrl: "http://localhost:8000/v1" },
+    globalActiveModels: ["qwen-3"],
+  };
+  assert.equal(isProviderReadyForDiscovery(localVllm), true);
+  assert.equal(
+    formatProviderRowSummary(localVllm, "global").statusText,
+    "1 model enabled · Local endpoint",
   );
 });
