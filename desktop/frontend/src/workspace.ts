@@ -2430,7 +2430,7 @@ export class WorkspaceController {
 
     this.composerBoxEl = el(
       "div",
-      { className: "sag-composer-box" },
+      { className: "sag-composer-box", attrs: { "data-mode": "agent" } },
       [this.composerChipsEl, this.composerInput],
     );
     this.composerBoxEl.addEventListener("mousedown", (ev) => {
@@ -6840,6 +6840,12 @@ export class WorkspaceController {
     const hadSearchFocus = prevSearch !== null && document.activeElement === prevSearch;
     const prevSelStart = hadSearchFocus ? prevSearch.selectionStart : null;
     const prevSelEnd = hadSearchFocus ? prevSearch.selectionEnd : null;
+
+    const activeMode = (cur?.handle.mode ?? "agent").toLowerCase();
+    this.composerBoxEl.dataset.mode =
+      activeMode === "plan" || activeMode === "ask" || activeMode === "debug"
+        ? activeMode
+        : "agent";
 
     clearNode(this.statusFooterEl);
     if (cur) {

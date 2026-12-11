@@ -889,19 +889,23 @@ body {
   gap: 0.35rem 0.45rem;
   padding: 0.42rem 0.68rem;
   background-color: var(--bs-dark, #16181f);
-  border: 1px solid var(--sag-border);
+  border: 1.5px solid var(--sag-border);
   border-radius: 0.5rem;
   cursor: text;
   transition: border-color 120ms ease, box-shadow 120ms ease;
 }
 
 .sag-composer-box:focus-within {
-  border-color: rgba(77, 171, 247, 0.72);
-  box-shadow: 0 0 0 0.2rem rgba(77, 171, 247, 0.16);
+  border-color: transparent;
+  background:
+    linear-gradient(var(--bs-dark, #16181f), var(--bs-dark, #16181f)) padding-box,
+    var(--composer-focus-grad, var(--sag-title-gradient)) border-box;
+  box-shadow: 0 0 0 0.2rem color-mix(in srgb, var(--composer-mode-c, var(--sag-purple)) 20%, transparent);
 }
 
 [data-sag-theme="greyscale"] .sag-composer-box:focus-within {
   border-color: var(--sag-accent);
+  background: var(--bs-dark, #16181f);
   box-shadow: 0 0 0 0.18rem rgba(255, 255, 255, 0.14);
 }
 
@@ -1161,9 +1165,43 @@ dialog.sag-dialog.sag-dialog-wide .sag-dialog-body {
 
 /* Per-mode pills: soft tinted gradient fill + matching glow */
 .sag-mode-pill[data-mode="agent"] { --mode-c: var(--sag-purple); }
-.sag-mode-pill[data-mode="plan"]  { --mode-c: var(--sag-blue); }
-.sag-mode-pill[data-mode="ask"]   { --mode-c: var(--sag-teal); }
-.sag-mode-pill[data-mode="debug"] { --mode-c: var(--sag-yellow); }
+.sag-mode-pill[data-mode="plan"]  { --mode-c: var(--sag-yellow); }
+.sag-mode-pill[data-mode="ask"]   { --mode-c: var(--sag-green); }
+.sag-mode-pill[data-mode="debug"] { --mode-c: var(--sag-red); }
+
+/* Composer focus gradient: brand gradient in agent mode, mode-weighted gradient otherwise */
+.sag-composer-box,
+.sag-composer-box[data-mode="agent"] {
+  --composer-mode-c: var(--sag-purple);
+  --composer-focus-grad: var(--sag-title-gradient);
+}
+.sag-composer-box[data-mode="plan"] {
+  --composer-mode-c: var(--sag-yellow);
+  --composer-focus-grad: linear-gradient(
+    90deg,
+    color-mix(in srgb, var(--sag-yellow) 62%, #4796e4),
+    color-mix(in srgb, var(--sag-yellow) 72%, #847ace),
+    color-mix(in srgb, var(--sag-yellow) 58%, #c3677f)
+  );
+}
+.sag-composer-box[data-mode="ask"] {
+  --composer-mode-c: var(--sag-green);
+  --composer-focus-grad: linear-gradient(
+    90deg,
+    color-mix(in srgb, var(--sag-green) 62%, #4796e4),
+    color-mix(in srgb, var(--sag-green) 72%, #847ace),
+    color-mix(in srgb, var(--sag-green) 58%, #c3677f)
+  );
+}
+.sag-composer-box[data-mode="debug"] {
+  --composer-mode-c: var(--sag-red);
+  --composer-focus-grad: linear-gradient(
+    90deg,
+    color-mix(in srgb, var(--sag-red) 62%, #4796e4),
+    color-mix(in srgb, var(--sag-red) 72%, #847ace),
+    color-mix(in srgb, var(--sag-red) 58%, #c3677f)
+  );
+}
 
 .sag-mode-pill:hover { color: var(--mode-c, var(--bs-body-color)); }
 
@@ -1189,13 +1227,6 @@ dialog.sag-dialog.sag-dialog-wide .sag-dialog-body {
 }
 
 .sag-mode-pills { border-color: var(--sag-border); }
-
-.sag-composer-bar {
-  border-top: 1px solid transparent;
-  border-image: var(--sag-title-gradient) 1;
-  border-image-slice: 1 0 0 0;
-  padding-top: 0.45rem;
-}
 
 .sag-popover-menu,
 .sag-popover-submenu {
