@@ -602,6 +602,7 @@ type SettingValueRow struct {
 	DefinedHere  bool     `json:"definedHere,omitempty"`
 	Choices      []string `json:"choices,omitempty"`
 	ReadOnly     bool     `json:"readOnly,omitempty"`
+	GlobalOnly   bool     `json:"globalOnly,omitempty"`
 	StatusText   string   `json:"statusText,omitempty"`
 }
 

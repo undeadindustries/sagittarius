@@ -1082,11 +1082,48 @@ dialog.sag-dialog.sag-dialog-wide .sag-dialog-body {
   color: var(--bs-body-color);
 }
 
+.sag-settings-tab:focus-visible {
+  outline: 2px solid var(--sag-accent);
+  outline-offset: -2px;
+}
+
 .sag-settings-tab.active {
   background-color: rgba(155, 126, 222, 0.18);
   border-color: rgba(155, 126, 222, 0.45);
   color: var(--bs-body-color);
   font-weight: 600;
+}
+
+.sag-settings-tab.is-session-gated {
+  opacity: 0.5;
+}
+
+.sag-settings-tab.is-session-gated:hover {
+  opacity: 0.78;
+}
+
+.sag-settings-tab.is-session-gated.active {
+  opacity: 0.85;
+}
+
+.sag-settings-ws-pill {
+  display: inline-block;
+  max-width: 18rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding: 0.125rem 0.5rem;
+  border-radius: 999px;
+  font-size: 0.72rem;
+  font-family: var(--bs-font-monospace);
+  color: var(--bs-secondary-color);
+  background-color: var(--sag-bg-elevated);
+  border: 1px solid var(--sag-border);
+}
+
+[data-sag-theme="greyscale"] .sag-settings-tab.active {
+  background-color: rgba(255, 255, 255, 0.12);
+  border-color: rgba(255, 255, 255, 0.28);
 }
 
 .sag-settings-content {
@@ -5017,6 +5054,133 @@ mark.sag-fuzzy-hit {
   .sag-prov-template-grid {
     grid-template-columns: 1fr;
   }
+}
+
+/* ============================================================================
+   Settings Overhaul: Collapsible Category Cards & Memory Usage Progress
+   ============================================================================ */
+
+.sag-settings-categories {
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+}
+
+.sag-settings-cat-card {
+  border: 1px solid var(--sag-border);
+  border-radius: 0.5rem;
+  background-color: var(--sag-bg-surface);
+  overflow: hidden;
+}
+
+.sag-settings-cat-card > .sag-prov-list {
+  border: 0;
+  border-radius: 0;
+}
+
+.sag-settings-cat-summary {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  padding: 0.6rem 0.9rem;
+  cursor: pointer;
+  user-select: none;
+  font-size: 0.85rem;
+  font-weight: 600;
+  color: var(--bs-body-color);
+  background-color: var(--sag-bg-elevated);
+  list-style: none;
+  transition: background-color 150ms ease;
+}
+
+.sag-settings-cat-summary::-webkit-details-marker {
+  display: none;
+}
+
+.sag-settings-cat-summary::before {
+  content: "";
+  width: 0.42rem;
+  height: 0.42rem;
+  border-right: 1.5px solid currentColor;
+  border-bottom: 1.5px solid currentColor;
+  transform: rotate(-45deg);
+  transition: transform 150ms ease;
+  flex: 0 0 auto;
+  opacity: 0.7;
+}
+
+.sag-settings-cat-card[open] > .sag-settings-cat-summary {
+  border-bottom: 1px solid var(--sag-border);
+}
+
+.sag-settings-cat-card[open] > .sag-settings-cat-summary::before {
+  transform: rotate(45deg);
+}
+
+.sag-settings-cat-summary:hover {
+  background-color: rgba(255, 255, 255, 0.06);
+}
+
+.sag-settings-cat-summary:focus-visible {
+  outline: 2px solid var(--sag-accent);
+  outline-offset: -2px;
+}
+
+.sag-mem-progress {
+  appearance: none;
+  -webkit-appearance: none;
+  display: block;
+  height: 0.4rem;
+  border: 0;
+  border-radius: 999px;
+  overflow: hidden;
+  background-color: var(--sag-bg-elevated);
+}
+
+.sag-mem-progress::-webkit-progress-bar {
+  background-color: var(--sag-bg-elevated);
+  border-radius: 999px;
+}
+
+.sag-mem-progress::-webkit-progress-value {
+  border-radius: 999px;
+  background-color: var(--sag-git-added, #5fd787);
+}
+
+.sag-mem-progress::-moz-progress-bar {
+  border-radius: 999px;
+  background-color: var(--sag-git-added, #5fd787);
+}
+
+.sag-mem-progress-warn::-webkit-progress-value {
+  background-color: var(--sag-git-modified, #ffd75f);
+}
+
+.sag-mem-progress-warn::-moz-progress-bar {
+  background-color: var(--sag-git-modified, #ffd75f);
+}
+
+.sag-mem-progress-danger::-webkit-progress-value {
+  background-color: var(--sag-git-deleted, #ff6b6b);
+}
+
+.sag-mem-progress-danger::-moz-progress-bar {
+  background-color: var(--sag-git-deleted, #ff6b6b);
+}
+
+[data-sag-theme="greyscale"] .sag-mem-progress-ok::-webkit-progress-value,
+[data-sag-theme="greyscale"] .sag-mem-progress-ok::-moz-progress-bar {
+  background-color: #a8b0ba;
+}
+
+[data-sag-theme="greyscale"] .sag-mem-progress-warn::-webkit-progress-value,
+[data-sag-theme="greyscale"] .sag-mem-progress-warn::-moz-progress-bar {
+  background-color: #d0d5dc;
+}
+
+[data-sag-theme="greyscale"] .sag-mem-progress-danger::-webkit-progress-value,
+[data-sag-theme="greyscale"] .sag-mem-progress-danger::-moz-progress-bar {
+  background-color: #f0f2f5;
 }
 
 /* --- Left Panel: 5-State Session Dot, Host Dividers & Right-Justified Dates --- */

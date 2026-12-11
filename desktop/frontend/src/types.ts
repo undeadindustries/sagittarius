@@ -307,6 +307,7 @@ export interface SettingValueRow {
   definedHere?: boolean;
   choices?: string[];
   readOnly?: boolean;
+  globalOnly?: boolean;
   statusText?: string;
 }
 
@@ -486,6 +487,7 @@ export interface MCPServerItem {
   transport: string;
   detail?: string;
   status?: string;
+  lastError?: string;
   toolCount: number;
   disabled: boolean;
   editable: boolean;
@@ -520,6 +522,7 @@ export interface MCPToolGroup {
   status?: string;
   err?: string;
   scope?: string;
+  trust?: boolean;
   tools: MCPToolItem[];
 }
 
@@ -537,6 +540,8 @@ export interface SystemPromptPresetItem {
 
 export interface PromptsListResult {
   currentId?: string;
+  globalId?: string;
+  projectId?: string;
   projectAvailable: boolean;
   presets: SystemPromptPresetItem[];
   customNames: string[];

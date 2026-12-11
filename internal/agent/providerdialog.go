@@ -1568,6 +1568,15 @@ func (d *modesDialogDeps) ClearModeOverride(ctx context.Context, modeName string
 	return d.app.clearModeOverride(ctx, modeName, scope)
 }
 
+// ResetAllOverrides clears all four interaction-mode routing pins in scope. It
+// satisfies modesdialog.Resetter so both /modes and modes/set resetAll work.
+func (d *modesDialogDeps) ResetAllOverrides(ctx context.Context, scope config.SettingScope) (string, error) {
+	if d.app == nil {
+		return "", fmt.Errorf("settings not loaded")
+	}
+	return d.app.resetModeOverrides(ctx, scope)
+}
+
 // SubagentsDialogDeps returns the side-effect adapter the /subagents routing
 // editor uses. It implements modesdialog.Deps over the five routing slots
 // (default/research/coding/reviewer/utility), so the slot-override editor is

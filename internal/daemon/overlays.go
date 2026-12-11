@@ -12,6 +12,7 @@ import (
 	"github.com/undeadindustries/sagittarius/internal/bgproc"
 	"github.com/undeadindustries/sagittarius/internal/config"
 	"github.com/undeadindustries/sagittarius/internal/credentials"
+	"github.com/undeadindustries/sagittarius/internal/customprompt"
 	"github.com/undeadindustries/sagittarius/internal/session"
 	"github.com/undeadindustries/sagittarius/internal/ui/mcpdialog"
 	"github.com/undeadindustries/sagittarius/internal/ui/modesdialog"
@@ -1187,7 +1188,7 @@ func (s *Server) handleModesSet(ctx context.Context, raw json.RawMessage) (any, 
 		case in.ResetAll:
 			r, ok := deps.(modesdialog.Resetter)
 			if !ok {
-				return &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: "resetAll is only supported for subagents"}
+				return &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: "resetAll is not supported for this target"}
 			}
 			var rErr error
 			info, rErr = r.ResetAllOverrides(ctx, scope)
@@ -1245,6 +1246,7 @@ func (s *Server) handleMCPList(ctx context.Context, raw json.RawMessage) (any, e
 			Transport: e.Transport,
 			Detail:    e.Detail,
 			Status:    e.Status,
+			LastError: e.LastError,
 			ToolCount: e.ToolCount,
 			Disabled:  e.Disabled,
 			Editable:  e.Editable,
@@ -1409,6 +1411,7 @@ func (s *Server) handleToolsList(ctx context.Context, raw json.RawMessage) (any,
 			Status: g.Status,
 			Err:    g.Err,
 			Scope:  g.Scope.String(),
+			Trust:  g.Trust,
 			Tools:  tools,
 		})
 	}
@@ -1490,8 +1493,19 @@ func (s *Server) handlePromptsList(_ context.Context, raw json.RawMessage) (any,
 			Variant:     p.Variant,
 		})
 	}
+	var globalID, projectID string
+	if ms.eng != nil && ms.eng.Docs != nil {
+		if ms.eng.Docs.Global != nil {
+			globalID = config.ProjectSystemPromptPresetID(ms.eng.Docs.Global)
+		}
+		if ms.eng.Docs.Project != nil {
+			projectID = config.ProjectSystemPromptPresetID(ms.eng.Docs.Project)
+		}
+	}
 	return protocol.PromptsListResult{
 		CurrentID:        deps.CurrentPresetID(),
+		GlobalID:         globalID,
+		ProjectID:        projectID,
 		ProjectAvailable: deps.ProjectAvailable(),
 		Presets:          presets,
 		CustomNames:      custom,
@@ -1554,7 +1568,24 @@ func (s *Server) handlePromptsSave(ctx context.Context, raw json.RawMessage) (an
 		var pErr error
 		switch {
 		case strings.TrimSpace(in.RenameFrom) != "":
-			info, pErr = deps.RenameCustomPrompt(ctx, in.RenameFrom, in.Name)
+			if in.Body != "" {
+				if _, vErr := customprompt.ValidateBody(in.Body); vErr != nil {
+					return vErr
+				}
+			}
+			renameInfo, rErr := deps.RenameCustomPrompt(ctx, in.RenameFrom, in.Name)
+			if rErr != nil {
+				return rErr
+			}
+			if in.Body != "" {
+				saveInfo, sErr := deps.SaveCustomPrompt(ctx, in.Name, in.Body, false)
+				if sErr != nil {
+					return sErr
+				}
+				info = strings.TrimSpace(renameInfo + " " + saveInfo)
+			} else {
+				info = renameInfo
+			}
 		case strings.TrimSpace(in.ImportPath) != "":
 			info, pErr = deps.ImportCustomPrompt(ctx, in.Name, in.ImportPath, in.Create)
 		default:

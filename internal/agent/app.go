@@ -2634,6 +2634,45 @@ func (a *App) clearModeOverride(ctx context.Context, modeName string, scope conf
 	return nil
 }
 
+// resetModeOverrides clears all four interaction-mode routing overrides
+// (agent, ask, debug, plan) in scope, preserving any system-prompt suffixes or
+// extra fields on each slot.
+func (a *App) resetModeOverrides(ctx context.Context, scope config.SettingScope) (string, error) {
+	if a.docs == nil {
+		return "", fmt.Errorf("settings not loaded")
+	}
+	if scope == config.ScopeProject && !a.docs.ProjectAvailable() {
+		return "", fmt.Errorf("save project settings: %w", config.ErrNoProjectScope)
+	}
+	modeNames := []string{"agent", "ask", "debug", "plan"}
+	var modesCfg *config.SagittariusModes
+	if doc := a.scopeDocument(scope); doc != nil && doc.Sagittarius != nil {
+		modesCfg = doc.Sagittarius.Modes
+	}
+	hasPins := false
+	for _, name := range modeNames {
+		if prov, model := modeModeConfigValues(modesCfg, name); prov != "" || model != "" {
+			hasPins = true
+			break
+		}
+	}
+	if !hasPins {
+		return fmt.Sprintf("No mode routing pins in %s settings.", scope), nil
+	}
+	if err := a.persistScope(scope, func(s *config.Settings) error {
+		for _, name := range modeNames {
+			config.ClearModeOverride(s, name)
+		}
+		return nil
+	}); err != nil {
+		return "", err
+	}
+	for _, name := range modeNames {
+		a.maybeRebuildActiveMode(ctx, name)
+	}
+	return fmt.Sprintf("Mode routing reset in %s settings (all modes use defaults).", scope), nil
+}
+
 // maybeRebuildActiveMode triggers a runner rebuild if the user just edited the
 // override for the mode they are currently in. This ensures the main screen
 // reflects the change immediately without requiring them to switch modes.

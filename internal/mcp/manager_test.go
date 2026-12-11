@@ -122,6 +122,45 @@ func TestToolInventoryEnabledFlags(t *testing.T) {
 	}
 }
 
+func TestToolInventoryReportsTrust(t *testing.T) {
+	t.Parallel()
+
+	trustTrue := true
+	trustFalse := false
+	session := &mockSession{tools: []*sdkmcp.Tool{{Name: "echo"}}}
+	manager := NewManager(ManagerConfig{Connector: &mockConnector{session: session}})
+
+	err := manager.Reload(context.Background(), map[string]config.MCPServerConfig{
+		"trusted":   {Command: "mock", Trust: &trustTrue},
+		"untrusted": {Command: "mock", Trust: &trustFalse},
+		"default":   {Command: "mock"},
+	}, false)
+	if err != nil {
+		t.Fatalf("Reload() error = %v", err)
+	}
+
+	inv := manager.ToolInventory(context.Background())
+	got := make(map[string]bool, len(inv))
+	for _, g := range inv {
+		got[g.Server] = g.Trust
+	}
+	cases := []struct {
+		server string
+		want   bool
+	}{
+		{server: "trusted", want: true},
+		{server: "untrusted", want: false},
+		{server: "default", want: false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.server, func(t *testing.T) {
+			if got[tc.server] != tc.want {
+				t.Fatalf("server %q Trust = %v, want %v", tc.server, got[tc.server], tc.want)
+			}
+		})
+	}
+}
+
 func TestToolInventoryIncludeAllowlist(t *testing.T) {
 	t.Parallel()
 

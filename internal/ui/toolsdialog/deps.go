@@ -42,6 +42,8 @@ type ServerGroup struct {
 	// Scope is the settings file that defines the server; tool toggles are
 	// saved there so a project server's filters stay with the project.
 	Scope config.SettingScope
+	// Trust reports whether the server is configured as trusted (auto-approved).
+	Trust bool
 	Tools []ServerTool
 }
 

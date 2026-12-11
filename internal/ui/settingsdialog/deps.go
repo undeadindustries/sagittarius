@@ -40,6 +40,7 @@ type SettingEntry struct {
 	Kind         SettingKind
 	Choices      []string // for KindEnum only
 	ReadOnly     bool     // show but do not allow editing
+	GlobalOnly   bool     // key is global-only and cannot be set in project scope
 	// StatusText describes a KindSecret row's state, e.g. "stored in keychain".
 	// It is filled in asynchronously by SecretStatus, because probing the
 	// keychain can block; until it arrives the row renders as checking.

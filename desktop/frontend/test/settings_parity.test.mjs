@@ -266,8 +266,8 @@ test("dialogNameToSettingsTab maps every settings dialog into the 8-tab shell", 
   assert.deepEqual(dialogNameToSettingsTab("models"), { tab: "models" });
   assert.deepEqual(dialogNameToSettingsTab("modes"), { tab: "modes", subTab: "modes" });
   assert.deepEqual(dialogNameToSettingsTab("subagents"), { tab: "modes", subTab: "subagents" });
-  assert.deepEqual(dialogNameToSettingsTab("prompts"), { tab: "prompts" });
-  assert.deepEqual(dialogNameToSettingsTab("memory"), { tab: "prompts" });
+  assert.deepEqual(dialogNameToSettingsTab("prompts"), { tab: "prompts", subTab: "prompts" });
+  assert.deepEqual(dialogNameToSettingsTab("memory"), { tab: "prompts", subTab: "memory" });
   assert.deepEqual(dialogNameToSettingsTab("mcp"), { tab: "mcp", subTab: "mcp" });
   assert.deepEqual(dialogNameToSettingsTab("tools"), { tab: "mcp", subTab: "tools" });
   assert.deepEqual(dialogNameToSettingsTab("hooks"), { tab: "hooks" });

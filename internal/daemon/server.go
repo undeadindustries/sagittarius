@@ -2173,6 +2173,7 @@ func (s *Server) handleSettingsGet(ctx context.Context, raw json.RawMessage) (an
 			DefinedHere:  e.DefinedHere,
 			Choices:      e.Choices,
 			ReadOnly:     e.ReadOnly,
+			GlobalOnly:   e.GlobalOnly,
 			StatusText:   e.StatusText,
 		})
 	}

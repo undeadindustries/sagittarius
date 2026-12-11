@@ -52,6 +52,7 @@ func (d *toolsDialogDeps) ServerTools(ctx context.Context) []toolsdialog.ServerG
 		group := toolsdialog.ServerGroup{
 			Server: g.Server, Status: string(g.Status), Err: g.Err,
 			Scope: d.serverScope(g.Server),
+			Trust: g.Trust,
 		}
 		for _, t := range g.Tools {
 			group.Tools = append(group.Tools, toolsdialog.ServerTool{

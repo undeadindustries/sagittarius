@@ -96,6 +96,7 @@ func mcpServerEntry(name string, cfg config.MCPServerConfig, state mcp.ServerSta
 		Transport: mcpTransport(cfg),
 		Detail:    mcpDetail(cfg),
 		Status:    string(state.Status),
+		LastError: state.LastError,
 		ToolCount: state.ToolCount,
 		Disabled:  cfg.Disabled != nil && *cfg.Disabled,
 		Editable:  editable,

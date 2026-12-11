@@ -979,3 +979,280 @@ func TestOnboardingPrepareGeminiEnterpriseRPC(t *testing.T) {
 		t.Fatalf("CredentialStatus = %q, want missing", item.CredentialStatus)
 	}
 }
+
+func TestPhase0SettingsOverhaulProtocolAdditions(t *testing.T) {
+	llm := startOverlayMockServer(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+	defer cancel()
+
+	home := t.TempDir()
+	t.Setenv("SAGITTARIUS_HOME", home)
+
+	srv, err := daemon.NewServer(daemon.ServerOptions{
+		SkipLoginShellEnv: true,
+		CoalesceWindow:    5 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	t.Cleanup(func() { _ = srv.Close() })
+
+	c1, c2 := net.Pipe()
+	go srv.ServeStream(ctx, c1)
+	cli := client.New(c2)
+	go func() { _ = cli.Serve(ctx) }()
+	t.Cleanup(func() { _ = cli.Close() })
+
+	if _, err := cli.Initialize(ctx, protocol.PeerInfo{Name: "phase0-test", Version: "1"}); err != nil {
+		t.Fatalf("Initialize: %v", err)
+	}
+
+	root := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(root, ".sagittarius"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, ".sagittarius", "settings.json"), []byte("{}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	sess, err := cli.SessionNew(ctx, protocol.SessionNewParams{Root: root})
+	if err != nil {
+		t.Fatalf("SessionNew: %v", err)
+	}
+	prep, err := cli.OnboardingPrepare(ctx, protocol.OnboardingPrepareParams{
+		SessionID: sess.SessionID,
+		Kind:      "custom",
+		BaseURL:   llm.URL + "/v1",
+		APIKey:    "test-secret-key",
+	})
+	if err != nil {
+		t.Fatalf("OnboardingPrepare: %v", err)
+	}
+	if _, err := cli.OnboardingComplete(ctx, protocol.OnboardingCompleteParams{
+		SessionID:  sess.SessionID,
+		ProviderID: prep.ProviderID,
+		Model:      "mock-alpha",
+	}); err != nil {
+		t.Fatalf("OnboardingComplete: %v", err)
+	}
+
+	t.Run("settings/get exposes GlobalOnly", func(t *testing.T) {
+		for _, scope := range []string{"global", "project"} {
+			t.Run(scope, func(t *testing.T) {
+				got, err := cli.SettingsGet(ctx, scope, root)
+				if err != nil {
+					t.Fatalf("SettingsGet(%s): %v", scope, err)
+				}
+				rowsByKey := make(map[string]protocol.SettingValueRow, len(got.Rows))
+				for _, r := range got.Rows {
+					if r.Key != "" {
+						rowsByKey[r.Key] = r
+					}
+				}
+				if !rowsByKey["daemon.tcp.enabled"].GlobalOnly {
+					t.Fatalf("daemon.tcp.enabled GlobalOnly = false in %s scope, want true", scope)
+				}
+				if !rowsByKey["files.hotExit"].GlobalOnly {
+					t.Fatalf("files.hotExit GlobalOnly = false in %s scope, want true", scope)
+				}
+				if rowsByKey["ui.theme"].GlobalOnly {
+					t.Fatalf("ui.theme GlobalOnly = true in %s scope, want false", scope)
+				}
+			})
+		}
+	})
+
+	t.Run("prompts/list exposes GlobalID and ProjectID and prompts/save validates body before rename", func(t *testing.T) {
+		if _, err := cli.PromptsSelect(ctx, protocol.PromptsSelectParams{
+			SessionID: sess.SessionID,
+			PresetID:  "programmer-lite",
+			Scope:     "global",
+		}); err != nil {
+			t.Fatalf("PromptsSelect(global): %v", err)
+		}
+		if _, err := cli.PromptsSelect(ctx, protocol.PromptsSelectParams{
+			SessionID: sess.SessionID,
+			PresetID:  "sysadmin",
+			Scope:     "project",
+		}); err != nil {
+			t.Fatalf("PromptsSelect(project): %v", err)
+		}
+
+		listed, err := cli.PromptsList(ctx, sess.SessionID)
+		if err != nil {
+			t.Fatalf("PromptsList: %v", err)
+		}
+		if listed.GlobalID != "programmer-lite" {
+			t.Fatalf("GlobalID = %q, want programmer-lite", listed.GlobalID)
+		}
+		if listed.ProjectID != "sysadmin" {
+			t.Fatalf("ProjectID = %q, want sysadmin", listed.ProjectID)
+		}
+		if listed.CurrentID != "sysadmin" {
+			t.Fatalf("CurrentID = %q, want sysadmin", listed.CurrentID)
+		}
+
+		// Create a custom prompt, then attempt rename + invalid body.
+		if _, err := cli.PromptsSave(ctx, protocol.PromptsSaveParams{
+			SessionID: sess.SessionID,
+			Name:      "alpha",
+			Body:      "original body",
+			Create:    true,
+		}); err != nil {
+			t.Fatalf("PromptsSave(create): %v", err)
+		}
+
+		if _, err := cli.PromptsSave(ctx, protocol.PromptsSaveParams{
+			SessionID:  sess.SessionID,
+			Name:       "beta",
+			RenameFrom: "alpha",
+			Body:       "   \t\n  ",
+		}); err == nil {
+			t.Fatal("PromptsSave(rename+invalid body) succeeded, want error")
+		}
+
+		// Original prompt must still exist untouched and target must not exist.
+		gotAlpha, err := cli.PromptsGet(ctx, sess.SessionID, "alpha")
+		if err != nil {
+			t.Fatalf("PromptsGet(alpha) after failed rename+body: %v", err)
+		}
+		if gotAlpha.Body != "original body" {
+			t.Fatalf("alpha body = %q, want %q", gotAlpha.Body, "original body")
+		}
+		if _, err := cli.PromptsGet(ctx, sess.SessionID, "beta"); err == nil {
+			t.Fatal("beta exists after failed rename+body; rename was not prevented")
+		}
+
+		// Now rename + update body atomically in one RPC.
+		if _, err := cli.PromptsSave(ctx, protocol.PromptsSaveParams{
+			SessionID:  sess.SessionID,
+			Name:       "beta",
+			RenameFrom: "alpha",
+			Body:       "updated body",
+		}); err != nil {
+			t.Fatalf("PromptsSave(rename+valid body): %v", err)
+		}
+		gotBeta, err := cli.PromptsGet(ctx, sess.SessionID, "beta")
+		if err != nil {
+			t.Fatalf("PromptsGet(beta): %v", err)
+		}
+		if gotBeta.Body != "updated body" {
+			t.Fatalf("beta body = %q, want %q", gotBeta.Body, "updated body")
+		}
+		if _, err := cli.PromptsGet(ctx, sess.SessionID, "alpha"); err == nil {
+			t.Fatal("alpha still exists after successful rename+body")
+		}
+	})
+
+	t.Run("modes/set resetAll clears all mode slots in target scope", func(t *testing.T) {
+		for _, slot := range []string{"agent", "ask", "debug", "plan"} {
+			if _, err := cli.ModesSet(ctx, protocol.ModesSetParams{
+				SessionID:  sess.SessionID,
+				Target:     "modes",
+				Slot:       slot,
+				ProviderID: prep.ProviderID,
+				Model:      "mock-alpha",
+				Scope:      "global",
+			}); err != nil {
+				t.Fatalf("ModesSet(global, %s): %v", slot, err)
+			}
+		}
+		if _, err := cli.ModesSet(ctx, protocol.ModesSetParams{
+			SessionID:  sess.SessionID,
+			Target:     "modes",
+			Slot:       "plan",
+			ProviderID: prep.ProviderID,
+			Model:      "mock-alpha",
+			Scope:      "project",
+		}); err != nil {
+			t.Fatalf("ModesSet(project, plan): %v", err)
+		}
+
+		if _, err := cli.ModesSet(ctx, protocol.ModesSetParams{
+			SessionID: sess.SessionID,
+			Target:    "modes",
+			Scope:     "global",
+			ResetAll:  true,
+		}); err != nil {
+			t.Fatalf("ModesSet(resetAll global): %v", err)
+		}
+
+		got, err := cli.ModesGet(ctx, sess.SessionID)
+		if err != nil {
+			t.Fatalf("ModesGet: %v", err)
+		}
+		for _, m := range got.Modes {
+			if m.GlobalProvider != "" || m.GlobalModel != "" {
+				t.Fatalf("mode %q still has global pin (%q, %q) after resetAll", m.Slot, m.GlobalProvider, m.GlobalModel)
+			}
+			if m.Slot == "plan" && m.ProjectModel != "mock-alpha" {
+				t.Fatalf("project pin for plan was unexpectedly cleared: %+v", m)
+			}
+		}
+
+		// Idempotent second reset when no pins exist.
+		res, err := cli.ModesSet(ctx, protocol.ModesSetParams{
+			SessionID: sess.SessionID,
+			Target:    "modes",
+			Scope:     "global",
+			ResetAll:  true,
+		})
+		if err != nil {
+			t.Fatalf("second ModesSet(resetAll global): %v", err)
+		}
+		if !strings.Contains(res.Info, "No mode routing pins") {
+			t.Fatalf("Info = %q, want no-pins message", res.Info)
+		}
+	})
+
+	t.Run("mcp/list surfaces LastError and tools/list surfaces Trust", func(t *testing.T) {
+		if err := cli.MCPSave(ctx, protocol.MCPSaveParams{
+			SessionID: sess.SessionID,
+			Scope:     "global",
+			Form: protocol.MCPServerForm{
+				Name:      "broken-trusted",
+				Transport: "stdio",
+				Command:   "/nonexistent-sagittarius-mcp-binary-for-test",
+				Trust:     true,
+			},
+		}); err != nil {
+			t.Fatalf("MCPSave: %v", err)
+		}
+
+		mcpList, err := cli.MCPList(ctx, sess.SessionID)
+		if err != nil {
+			t.Fatalf("MCPList: %v", err)
+		}
+		var foundServer *protocol.MCPServerItem
+		for i := range mcpList.Servers {
+			if mcpList.Servers[i].Name == "broken-trusted" {
+				foundServer = &mcpList.Servers[i]
+				break
+			}
+		}
+		if foundServer == nil {
+			t.Fatalf("broken-trusted not in MCPList: %+v", mcpList.Servers)
+		}
+		if strings.TrimSpace(foundServer.LastError) == "" {
+			t.Fatalf("broken-trusted LastError is empty, want connection error")
+		}
+
+		toolsList, err := cli.ToolsList(ctx, sess.SessionID)
+		if err != nil {
+			t.Fatalf("ToolsList: %v", err)
+		}
+		var foundGroup *protocol.MCPToolGroup
+		for i := range toolsList.Servers {
+			if toolsList.Servers[i].Server == "broken-trusted" {
+				foundGroup = &toolsList.Servers[i]
+				break
+			}
+		}
+		if foundGroup == nil {
+			t.Fatalf("broken-trusted not in ToolsList: %+v", toolsList.Servers)
+		}
+		if !foundGroup.Trust {
+			t.Fatalf("broken-trusted Trust = false, want true")
+		}
+	})
+}

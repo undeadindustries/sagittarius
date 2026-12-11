@@ -352,6 +352,7 @@ type MCPServerItem struct {
 	Transport      string         `json:"transport"`
 	Detail         string         `json:"detail,omitempty"`
 	Status         string         `json:"status,omitempty"`
+	LastError      string         `json:"lastError,omitempty"`
 	ToolCount      int            `json:"toolCount"`
 	Disabled       bool           `json:"disabled"`
 	Editable       bool           `json:"editable"`
@@ -412,6 +413,7 @@ type MCPToolGroup struct {
 	Status string        `json:"status,omitempty"`
 	Err    string        `json:"err,omitempty"`
 	Scope  string        `json:"scope,omitempty"`
+	Trust  bool          `json:"trust,omitempty"`
 	Tools  []MCPToolItem `json:"tools"`
 }
 
@@ -442,6 +444,8 @@ type SystemPromptPresetItem struct {
 // the active selection.
 type PromptsListResult struct {
 	CurrentID        string                   `json:"currentId,omitempty"`
+	GlobalID         string                   `json:"globalId,omitempty"`
+	ProjectID        string                   `json:"projectId,omitempty"`
 	ProjectAvailable bool                     `json:"projectAvailable"`
 	Presets          []SystemPromptPresetItem `json:"presets"`
 	CustomNames      []string                 `json:"customNames"`

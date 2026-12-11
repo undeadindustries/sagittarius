@@ -3302,6 +3302,9 @@
         "hasBearerToken": {
           "type": "boolean"
         },
+        "lastError": {
+          "type": "string"
+        },
         "name": {
           "type": "string"
         },
@@ -3370,6 +3373,9 @@
             "$ref": "#/$defs/MCPToolItem"
           },
           "type": "array"
+        },
+        "trust": {
+          "type": "boolean"
         }
       },
       "required": [
@@ -4280,6 +4286,9 @@
           },
           "type": "array"
         },
+        "globalId": {
+          "type": "string"
+        },
         "presets": {
           "items": {
             "$ref": "#/$defs/SystemPromptPresetItem"
@@ -4288,6 +4297,9 @@
         },
         "projectAvailable": {
           "type": "boolean"
+        },
+        "projectId": {
+          "type": "string"
         }
       },
       "required": [
@@ -5623,6 +5635,9 @@
         },
         "description": {
           "type": "string"
+        },
+        "globalOnly": {
+          "type": "boolean"
         },
         "inherited": {
           "type": "boolean"

@@ -130,6 +130,49 @@ function skewDialogTitle(status: string): string {
   }
 }
 
+/** Copy for an in-flight, succeeded, or failed remote provisioning action. */
+export interface ProvisionOutcome {
+  inProgressText: string;
+  successNote: string;
+  errorPrefix: string;
+}
+
+/**
+ * Returns status-specific provisioning copy so installing, updating,
+ * downgrading, and syncing dev builds each report the action that ran.
+ */
+export function describeProvisionOutcome(
+  prevStatus: string | undefined,
+  hostName: string,
+): ProvisionOutcome {
+  switch (prevStatus) {
+    case REMOTE_BINARY_OUTDATED:
+      return {
+        inProgressText: `Updating Sagittarius on ${hostName}...`,
+        successNote: `Updated Sagittarius on ${hostName}.`,
+        errorPrefix: "Update",
+      };
+    case REMOTE_BINARY_NEWER:
+      return {
+        inProgressText: `Downgrading Sagittarius on ${hostName}...`,
+        successNote: `Downgraded Sagittarius on ${hostName}.`,
+        errorPrefix: "Downgrade",
+      };
+    case REMOTE_BINARY_MISMATCH:
+      return {
+        inProgressText: `Syncing Sagittarius on ${hostName}...`,
+        successNote: `Synced Sagittarius on ${hostName}.`,
+        errorPrefix: "Sync",
+      };
+    default:
+      return {
+        inProgressText: `Installing Sagittarius on ${hostName}...`,
+        successNote: `Installed Sagittarius on ${hostName}.`,
+        errorPrefix: "Install",
+      };
+  }
+}
+
 /** Builds the status card for a Test result. */
 export function describeTestResult(res: RemoteTestResult, hostName: string): TestSummary {
   if (!res.ok) {
@@ -144,10 +187,26 @@ export function describeTestResult(res: RemoteTestResult, hostName: string): Tes
   }
   const status = binaryStatusOf(res);
   if (status === REMOTE_BINARY_CURRENT) {
+    const details: string[] = [];
+    const os = res.os?.trim() ?? "";
+    const arch = res.arch?.trim() ?? "";
+    const platform = os && arch ? `${os}/${arch}` : os || arch;
+    const version = res.remoteVersion?.trim() ?? "";
+    if (platform && version) {
+      details.push(`${platform} · ${version}`);
+    } else if (platform) {
+      details.push(platform);
+    } else if (version) {
+      details.push(version);
+    }
+    const binaryPath = res.remoteBinaryPath?.trim() ?? "";
+    if (binaryPath) {
+      details.push(binaryPath);
+    }
     return {
       tone: "success",
       headline: `Sagittarius is up to date on ${hostName}.`,
-      details: [],
+      details,
       canInstall: false,
       installLabel: "",
       guidance: "",

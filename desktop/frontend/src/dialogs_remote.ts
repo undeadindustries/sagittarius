@@ -1,7 +1,14 @@
+import { confirmAction } from "./confirm.ts";
 import { btn, clearNode, el, formatError } from "./dom.ts";
 import { formatHostStateBadge } from "./format.ts";
 import { attachPathAutocomplete, REMOTE_DEBOUNCE_MS, type PathSource } from "./path_autocomplete.ts";
-import { describeTestResult, findExistingHostForAlias, type StatusTone } from "./remote_status.ts";
+import {
+  binaryStatusOf,
+  describeProvisionOutcome,
+  describeTestResult,
+  findExistingHostForAlias,
+  type StatusTone,
+} from "./remote_status.ts";
 import { rpc } from "./rpc.ts";
 import type { RemoteBrowseResult, RemoteHostItem, RemoteTestResult } from "./types.ts";
 import type { WorkspaceController } from "./workspace.ts";
@@ -12,9 +19,15 @@ import type { WorkspaceController } from "./workspace.ts";
  */
 type HostStatus =
   | { kind: "testing" }
-  | { kind: "installing" }
+  | { kind: "installing"; message: string }
   | { kind: "result"; res: RemoteTestResult; note?: string | undefined }
   | { kind: "error"; message: string };
+
+interface HostRowControls {
+  testBtn: HTMLButtonElement;
+  editBtn: HTMLButtonElement;
+  removeBtn: HTMLButtonElement;
+}
 
 const TONE_ALERT_CLASS: Record<StatusTone, string> = {
   success: "alert-success",
@@ -45,10 +58,7 @@ function renderHostStatus(
       el("div", {
         className: "alert alert-secondary py-2 small mb-0 mt-2",
         attrs: { role: "status" },
-        text:
-          st.kind === "testing"
-            ? `Checking ${hostName} over SSH...`
-            : `Installing Sagittarius on ${hostName}...`,
+        text: st.kind === "testing" ? `Checking ${hostName} over SSH...` : st.message,
       }),
     );
     return;
@@ -73,6 +83,8 @@ function renderHostStatus(
   } else if (sum.tone === "warning") {
     actionButtons.push(btn("Cancel", "btn btn-sm btn-outline-secondary py-0", onCancel));
   }
+  const detailCls =
+    sum.tone === "success" ? "font-monospace small opacity-75" : "font-monospace small";
   slot.appendChild(
     el(
       "div",
@@ -83,7 +95,7 @@ function renderHostStatus(
       [
         ...(st.note ? [el("div", { className: "mb-1", text: st.note })] : []),
         el("div", { className: "fw-semibold", text: sum.headline }),
-        ...sum.details.map((d) => el("div", { className: "font-monospace small", text: d })),
+        ...sum.details.map((d) => el("div", { className: detailCls, text: d })),
         ...(sum.guidance ? [el("div", { className: "mt-1", text: sum.guidance })] : []),
         ...(actionButtons.length > 0
           ? [el("div", { className: "d-flex gap-2 mt-2" }, actionButtons)]
@@ -93,30 +105,478 @@ function renderHostStatus(
   );
 }
 
+interface RemoteHostModalOptions {
+  editing: RemoteHostItem | null;
+  existingHosts: readonly RemoteHostItem[];
+  aliases: readonly string[];
+  initialAlias?: string;
+  onSaved: (saved: RemoteHostItem) => Promise<void>;
+}
+
+/**
+ * Opens a stacked <dialog> modal for adding or editing an SSH host profile
+ * with grouped Connection and Binary & Daemon sections, inline validation,
+ * double-submit locking, and a dirty-state close guard.
+ */
+function openRemoteHostModal(opts: RemoteHostModalOptions): void {
+  const { editing, existingHosts, aliases, onSaved } = opts;
+  const initialAlias = editing ? "" : (opts.initialAlias?.trim() ?? "");
+
+  const dlg = el("dialog", {
+    className: "sag-dialog-prov shadow-lg",
+    attrs: { "aria-label": editing ? `Edit SSH Host ${editing.id}` : "Add SSH Host" },
+  });
+  document.body.appendChild(dlg);
+  dlg.addEventListener("close", () => {
+    dlg.remove();
+  });
+
+  const idInp = el("input", {
+    id: "rem-host-id",
+    className: "form-control form-control-sm bg-black text-light border-secondary font-monospace",
+    attrs: {
+      type: "text",
+      value: editing?.id ?? initialAlias,
+      placeholder: "dev-server (optional; derived from SSH host if blank)",
+      ...(editing ? { readonly: "readonly" } : {}),
+    },
+  });
+  const sshInp = el("input", {
+    id: "rem-host-ssh",
+    className: "form-control form-control-sm bg-black text-light border-secondary font-monospace",
+    attrs: {
+      type: "text",
+      value: editing?.ssh ?? initialAlias,
+      placeholder: "user@hostname or ~/.ssh/config alias",
+      list: "rem-ssh-aliases-list",
+    },
+  });
+  const aliasDatalist = el(
+    "datalist",
+    { id: "rem-ssh-aliases-list" },
+    aliases.map((a) => el("option", { attrs: { value: a } })),
+  );
+  const labelInp = el("input", {
+    id: "rem-host-label",
+    className: "form-control form-control-sm bg-black text-light border-secondary",
+    attrs: {
+      type: "text",
+      value: editing?.label ?? "",
+      placeholder: "Dev Server (optional display label)",
+    },
+  });
+  const portInp = el("input", {
+    id: "rem-host-port",
+    className: "form-control form-control-sm bg-black text-light border-secondary font-monospace",
+    attrs: {
+      type: "number",
+      min: "1",
+      max: "65535",
+      value: editing?.port ? String(editing.port) : "",
+      placeholder: "22",
+    },
+  });
+  const defaultRootInp = el("input", {
+    id: "rem-host-root",
+    className: "form-control form-control-sm bg-black text-light border-secondary font-monospace",
+    attrs: {
+      type: "text",
+      value: editing?.defaultRoot ?? "",
+      placeholder: "/home/user/projects (optional default path)",
+    },
+  });
+  const proxyPathInp = el("input", {
+    id: "rem-host-proxy",
+    className: "form-control form-control-sm bg-black text-light border-secondary font-monospace",
+    attrs: {
+      type: "text",
+      value: editing?.proxyPath ?? "",
+      placeholder: "optional: remote binary path, or local:/path/to/binary to upload",
+    },
+  });
+  const currentProvisioning = normalizeProvisioning(editing?.provisioning);
+  const provSel = el(
+    "select",
+    {
+      id: "rem-host-prov",
+      className: "form-select form-select-sm bg-black text-light border-secondary",
+    },
+    PROVISIONING_CHOICES.map(([value, text]) =>
+      el("option", {
+        text,
+        attrs: {
+          value,
+          ...(value === currentProvisioning ? { selected: "selected" } : {}),
+        },
+      }),
+    ),
+  );
+
+  const brainRemoteCb = el("input", {
+    id: "rem-brain-enable",
+    className: "form-check-input me-2",
+    attrs: { type: "checkbox" },
+  });
+  brainRemoteCb.checked = Boolean(editing?.brainRemoteEnabled);
+
+  const consentCb = el("input", {
+    id: "rem-brain-consent",
+    className: "form-check-input me-2",
+    attrs: { type: "checkbox" },
+  });
+  consentCb.checked = Boolean(editing?.brainRemoteConsented);
+
+  const consentCard = el(
+    "div",
+    { className: "alert alert-warning py-2 px-3 small mt-2 mb-0" },
+    [
+      el("div", {
+        className: "fw-semibold mb-1",
+        text: "Brain-Remote Security Boundary",
+      }),
+      el("p", {
+        className: "mb-2",
+        text: "In brain-remote mode, the agent daemon runs directly on the remote host using that machine's own API keys and continues running after this machine disconnects. Your local credentials are never sent.",
+      }),
+      el("div", { className: "form-check" }, [
+        consentCb,
+        el("label", {
+          className: "form-check-label",
+          text: "I understand and consent to running the remote daemon on this host.",
+          attrs: { for: "rem-brain-consent" },
+        }),
+      ]),
+    ],
+  );
+  consentCard.hidden = !brainRemoteCb.checked;
+
+  const snapshotValues = (): string =>
+    JSON.stringify({
+      id: idInp.value,
+      ssh: sshInp.value,
+      port: portInp.value,
+      label: labelInp.value,
+      defaultRoot: defaultRootInp.value,
+      proxyPath: proxyPathInp.value,
+      provisioning: provSel.value,
+      brainRemoteEnabled: brainRemoteCb.checked,
+      brainRemoteConsented: consentCb.checked,
+    });
+
+  const initialSnapshot = snapshotValues();
+  let saving = false;
+  let closingConfirmed = false;
+
+  const isDirty = (): boolean => snapshotValues() !== initialSnapshot;
+
+  const dirtyBadgeEl = el("span", {
+    className: "badge text-bg-warning text-dark",
+    text: "Unsaved",
+  });
+  dirtyBadgeEl.hidden = true;
+
+  const syncDirty = (): void => {
+    dirtyBadgeEl.hidden = !isDirty();
+  };
+
+  brainRemoteCb.addEventListener("change", () => {
+    consentCard.hidden = !brainRemoteCb.checked;
+    syncDirty();
+  });
+  consentCb.addEventListener("change", syncDirty);
+  provSel.addEventListener("change", syncDirty);
+  for (const inp of [idInp, sshInp, portInp, labelInp, defaultRootInp, proxyPathInp]) {
+    inp.addEventListener("input", syncDirty);
+  }
+
+  const formErrEl = el("div", {
+    className: "alert alert-danger py-2 px-3 small mb-3 pre-wrap",
+    attrs: { role: "alert" },
+  });
+  formErrEl.hidden = true;
+  const setFormErr = (msg: string): void => {
+    formErrEl.textContent = msg;
+    formErrEl.hidden = !msg;
+  };
+
+  const requestClose = async (): Promise<void> => {
+    if (saving) return;
+    if (isDirty() && !closingConfirmed) {
+      const discard = await confirmAction({
+        title: "Unsaved SSH host changes",
+        body: "You have unsaved changes. Discard them and close?",
+        confirmLabel: "Discard",
+        danger: true,
+      });
+      if (!discard) return;
+    }
+    closingConfirmed = true;
+    dlg.close();
+  };
+
+  dlg.addEventListener("cancel", (ev) => {
+    if (saving || (isDirty() && !closingConfirmed)) {
+      ev.preventDefault();
+      void requestClose();
+    }
+  });
+  dlg.addEventListener("click", (ev) => {
+    if (ev.target === dlg) {
+      void requestClose();
+    }
+  });
+
+  const closeBtn = btn(
+    "Close (Esc)",
+    "btn btn-sm btn-outline-secondary py-0",
+    () => {
+      void requestClose();
+    },
+    { "aria-label": "Close SSH host form" },
+  );
+
+  const headEl = el("div", { className: "sag-prov-modal-head" }, [
+    el("div", { className: "sag-prov-modal-title-wrap" }, [
+      el("h3", {
+        className: "h6 mb-0 fw-semibold",
+        text: editing ? `Edit SSH Host "${editing.id}"` : "Add SSH Host",
+      }),
+    ]),
+    closeBtn,
+  ]);
+
+  const aliasChips = el("div", { className: "d-flex flex-wrap gap-1 mb-2" });
+  if (!editing && aliases.length > 0) {
+    aliasChips.appendChild(
+      el("span", { className: "small text-secondary me-1 align-self-center", text: "~/.ssh/config:" }),
+    );
+    for (const alias of aliases.slice(0, 10)) {
+      const existing = findExistingHostForAlias(alias, existingHosts);
+      if (existing) {
+        const chip = btn(
+          `${alias} ✓`,
+          "btn btn-sm btn-outline-secondary py-0 font-monospace",
+          () => {},
+        );
+        chip.disabled = true;
+        chip.title = `Already configured as "${existing.id}"`;
+        aliasChips.appendChild(chip);
+      } else {
+        aliasChips.appendChild(
+          btn(alias, "btn btn-sm btn-outline-secondary py-0 font-monospace", () => {
+            sshInp.value = alias;
+            if (!idInp.value.trim()) {
+              idInp.value = alias;
+            }
+            setFormErr("");
+            syncDirty();
+          }),
+        );
+      }
+    }
+  }
+
+  const folderPickerSlot = el("div", { className: "mt-2" });
+  let folderPickerOpen = false;
+  const defaultRootRow = editing
+    ? el("div", { className: "d-flex gap-1" }, [
+        defaultRootInp,
+        btn("Browse...", "btn btn-sm btn-outline-secondary text-nowrap", () => {
+          if (folderPickerOpen) {
+            clearNode(folderPickerSlot);
+            folderPickerOpen = false;
+            return;
+          }
+          folderPickerOpen = true;
+          clearNode(folderPickerSlot);
+          folderPickerSlot.appendChild(
+            renderInlineRemoteFolderPicker({
+              hostId: editing.id,
+              initialPath: defaultRootInp.value.trim(),
+              onPick: (pickedPath) => {
+                defaultRootInp.value = pickedPath;
+                clearNode(folderPickerSlot);
+                folderPickerOpen = false;
+                syncDirty();
+              },
+              onClose: () => {
+                clearNode(folderPickerSlot);
+                folderPickerOpen = false;
+              },
+            }),
+          );
+        }),
+      ])
+    : defaultRootInp;
+
+  const bodyEl = el("div", { className: "sag-prov-modal-body" }, [
+    formErrEl,
+    el("div", { className: "small fw-semibold text-uppercase text-secondary mb-2", text: "Connection" }),
+    ...(aliasChips.childNodes.length > 0 ? [aliasChips] : []),
+    aliasDatalist,
+    el("div", { className: "row g-2 mb-2" }, [
+      el("div", { className: "col-12 col-md-5" }, [
+        el("label", { className: "form-label small mb-1", text: "SSH Host / Alias", attrs: { for: "rem-host-ssh" } }),
+        sshInp,
+      ]),
+      el("div", { className: "col-8 col-md-4" }, [
+        el("label", { className: "form-label small mb-1", text: "Profile ID", attrs: { for: "rem-host-id" } }),
+        idInp,
+      ]),
+      el("div", { className: "col-4 col-md-3" }, [
+        el("label", { className: "form-label small mb-1", text: "Port", attrs: { for: "rem-host-port" } }),
+        portInp,
+      ]),
+    ]),
+    el("div", { className: "row g-2 mb-2" }, [
+      el("div", { className: "col-12 col-md-5" }, [
+        el("label", { className: "form-label small mb-1", text: "Display Label", attrs: { for: "rem-host-label" } }),
+        labelInp,
+      ]),
+      el("div", { className: "col-12 col-md-7" }, [
+        el("label", { className: "form-label small mb-1", text: "Default Remote Path", attrs: { for: "rem-host-root" } }),
+        defaultRootRow,
+        folderPickerSlot,
+      ]),
+    ]),
+    el("div", { className: "border-top border-secondary pt-3 mt-3" }, [
+      el("div", { className: "small fw-semibold text-uppercase text-secondary mb-2", text: "Binary & Daemon" }),
+      el("div", { className: "mb-2" }, [
+        el("label", { className: "form-label small mb-1", text: "Binary Provisioning", attrs: { for: "rem-host-prov" } }),
+        provSel,
+      ]),
+      el("div", { className: "mb-2" }, [
+        el("label", { className: "form-label small mb-1", text: "Sagittarius Binary Path", attrs: { for: "rem-host-proxy" } }),
+        proxyPathInp,
+      ]),
+      el("div", { className: "form-check mt-2" }, [
+        brainRemoteCb,
+        el("label", {
+          className: "form-check-label small",
+          text: "Enable brain-remote mode (attach to remote daemon with remote API keys)",
+          attrs: { for: "rem-brain-enable" },
+        }),
+      ]),
+      consentCard,
+    ]),
+  ]);
+
+  const saveLabel = editing ? "Save Changes" : "Add Host";
+  const cancelBtn = btn("Cancel", "btn btn-sm btn-outline-secondary", () => {
+    void requestClose();
+  });
+  const saveBtn = btn(saveLabel, "btn btn-sm btn-primary", () => {
+    void handleSave();
+  });
+
+  const handleSave = async (): Promise<void> => {
+    if (saving) return;
+    const ssh = sshInp.value.trim();
+    if (!ssh) {
+      setFormErr("SSH destination or host alias is required.");
+      sshInp.focus();
+      return;
+    }
+    const rawPort = portInp.value.trim();
+    let port: number | undefined;
+    if (rawPort !== "") {
+      const parsedPort = Number(rawPort);
+      if (!Number.isInteger(parsedPort) || parsedPort < 1 || parsedPort > 65535) {
+        setFormErr("Port must be a whole number between 1 and 65535.");
+        portInp.focus();
+        return;
+      }
+      port = parsedPort;
+    }
+    if (brainRemoteCb.checked && !consentCb.checked) {
+      setFormErr("Explicit consent is required to enable brain-remote mode.");
+      consentCb.focus();
+      return;
+    }
+
+    setFormErr("");
+    saving = true;
+    saveBtn.disabled = true;
+    saveBtn.textContent = "Saving...";
+    cancelBtn.disabled = true;
+    closeBtn.disabled = true;
+
+    try {
+      const saved = await rpc.remoteSave({
+        id: idInp.value.trim(),
+        ssh,
+        ...(port !== undefined ? { port } : {}),
+        label: labelInp.value.trim(),
+        defaultRoot: defaultRootInp.value.trim(),
+        proxyPath: proxyPathInp.value.trim(),
+        provisioning: provSel.value,
+        brainRemoteEnabled: brainRemoteCb.checked,
+        grantBrainConsent: brainRemoteCb.checked && consentCb.checked,
+        createOnly: !editing,
+      });
+      closingConfirmed = true;
+      dlg.close();
+      await onSaved(saved);
+    } catch (e) {
+      setFormErr(formatError(e));
+    } finally {
+      if (!closingConfirmed) {
+        saving = false;
+        saveBtn.disabled = false;
+        saveBtn.textContent = saveLabel;
+        cancelBtn.disabled = false;
+        closeBtn.disabled = false;
+      }
+    }
+  };
+
+  bodyEl.addEventListener("keydown", (ev) => {
+    if (ev.key === "Enter" && ev.target instanceof HTMLInputElement && ev.target.type !== "checkbox" && !ev.defaultPrevented) {
+      ev.preventDefault();
+      void handleSave();
+    }
+  });
+
+  const footerEl = el("div", { className: "sag-prov-modal-footer" }, [
+    el("div", { className: "d-flex align-items-center gap-2" }, [dirtyBadgeEl]),
+    el("div", { className: "d-flex align-items-center gap-2" }, [cancelBtn, saveBtn]),
+  ]);
+
+  dlg.append(headEl, bodyEl, footerEl);
+  dlg.showModal();
+  requestAnimationFrame(() => sshInp.focus());
+}
+
 export async function renderRemoteHostsBody(
   bodyEl: HTMLElement,
   ws: WorkspaceController,
   openBrowseForHost: (hostId: string) => void,
 ): Promise<void> {
-  let editing: RemoteHostItem | null = null;
   const hostStatus = new Map<string, HostStatus>();
   const statusSlots = new Map<string, HTMLElement>();
-  const testButtons = new Map<string, HTMLButtonElement>();
+  const rowControls = new Map<string, HostRowControls>();
+
+  const setRowBusy = (hostId: string, st: HostStatus | undefined): void => {
+    const ctrls = rowControls.get(hostId);
+    if (!ctrls) return;
+    const busy = isBusy(st);
+    ctrls.testBtn.disabled = busy;
+    ctrls.testBtn.textContent = st?.kind === "testing" ? "Testing..." : "Test";
+    ctrls.editBtn.disabled = busy;
+    ctrls.removeBtn.disabled = busy;
+  };
 
   const dismissStatus = (h: RemoteHostItem): void => {
     hostStatus.delete(h.id);
+    setRowBusy(h.id, undefined);
     const slot = statusSlots.get(h.id);
     if (slot) clearNode(slot);
   };
 
   const showStatus = (h: RemoteHostItem, st: HostStatus, scroll = true): void => {
     hostStatus.set(h.id, st);
+    setRowBusy(h.id, st);
     const slot = statusSlots.get(h.id);
-    const testBtn = testButtons.get(h.id);
-    if (testBtn) {
-      testBtn.disabled = isBusy(st);
-      testBtn.textContent = st.kind === "testing" ? "Testing..." : "Test";
-    }
     if (!slot) return;
     renderHostStatus(
       slot,
@@ -145,21 +605,20 @@ export async function renderRemoteHostsBody(
   const installOn = async (h: RemoteHostItem): Promise<void> => {
     if (isBusy(hostStatus.get(h.id))) return;
     const prev = hostStatus.get(h.id);
-    const wasUpdate =
-      prev?.kind === "result" && prev.res.binaryStatus === "outdated";
-    showStatus(h, { kind: "installing" });
-    let note: string;
+    const prevStatus = prev?.kind === "result" ? binaryStatusOf(prev.res) : undefined;
+    const outcome = describeProvisionOutcome(prevStatus, h.label || h.id);
+    showStatus(h, { kind: "installing", message: outcome.inProgressText });
     try {
       await rpc.remoteProvision(h.id, true);
-      note = wasUpdate
-        ? `Updated Sagittarius on ${h.label || h.id}.`
-        : `Installed Sagittarius on ${h.label || h.id}.`;
     } catch (e) {
-      showStatus(h, { kind: "error", message: `${wasUpdate ? "Update" : "Install"} failed: ${formatError(e)}` });
+      showStatus(h, {
+        kind: "error",
+        message: `${outcome.errorPrefix} failed: ${formatError(e)}`,
+      });
       return;
     }
     // Re-test so the card shows what is actually on the host now.
-    await testHost(h, note);
+    await testHost(h, outcome.successNote);
     await ws.refreshLists();
     await load();
     statusSlots.get(h.id)?.scrollIntoView({ block: "nearest" });
@@ -168,7 +627,7 @@ export async function renderRemoteHostsBody(
   const load = async (flash = "", isErr = false): Promise<void> => {
     clearNode(bodyEl);
     statusSlots.clear();
-    testButtons.clear();
+    rowControls.clear();
     let hosts: RemoteHostItem[] = [];
     let aliases: string[] = [];
     try {
@@ -183,6 +642,36 @@ export async function renderRemoteHostsBody(
       return;
     }
 
+    const openHostModal = (editing: RemoteHostItem | null, initialAlias?: string): void => {
+      openRemoteHostModal({
+        editing,
+        existingHosts: hosts,
+        aliases,
+        ...(initialAlias ? { initialAlias } : {}),
+        onSaved: async (saved) => {
+          await ws.refreshLists();
+          await load(`Saved remote host "${saved.id}".`);
+        },
+      });
+    };
+
+    bodyEl.appendChild(
+      el("div", { className: "sag-prov-header" }, [
+        el("div", undefined, [
+          el("h3", { className: "sag-prov-title", text: "SSH Hosts" }),
+          el("p", {
+            className: "sag-prov-subtitle",
+            text: "Manage remote workspaces over OpenSSH on this machine.",
+          }),
+        ]),
+        el("div", { className: "sag-prov-header-actions" }, [
+          btn("+ Add SSH Host", "btn btn-sm btn-primary", () => {
+            openHostModal(null);
+          }),
+        ]),
+      ]),
+    );
+
     if (flash) {
       bodyEl.appendChild(
         el("div", {
@@ -191,337 +680,143 @@ export async function renderRemoteHostsBody(
         }),
       );
     }
-    bodyEl.appendChild(
-      el("p", {
-        className: "small text-secondary mb-2",
-        text: "Run tools on a remote Linux or macOS machine over system OpenSSH while keeping your LLM API keys and turn loop on this Mac.",
-      }),
-    );
 
-    if (hosts.length > 0) {
-      const list = el("div", { className: "list-group mb-3" });
-      for (const h of hosts) {
-        const badge = formatHostStateBadge(h.id, h.state, h.brainRemoteEnabled);
-        const titleRow = el("div", { className: "d-flex align-items-center gap-2 flex-wrap" }, [
-          el("span", {
-            className: badge ? badge.dotClass : "sag-status-dot",
-            attrs: { "aria-hidden": "true" },
-          }),
-          el("span", { className: "fw-semibold", text: h.label || h.id }),
-          el("code", { className: "small text-info", text: h.ssh }),
-          ...(h.port ? [el("span", { className: "small text-secondary", text: `:${h.port}` })] : []),
-          ...(badge
-            ? [
-                el("span", {
-                  className: `small font-monospace ${badge.toneClass}`,
-                  text: `(${badge.stateWord})`,
-                }),
-              ]
-            : []),
-          ...(h.brainRemoteEnabled
-            ? [
-                el("span", {
-                  className: h.brainRemoteConsented
-                    ? "badge text-bg-warning"
-                    : "badge text-bg-danger",
-                  text: h.brainRemoteConsented ? "Brain-Remote" : "Consent Required",
-                }),
-              ]
-            : []),
-        ]);
-
-        const subParts: string[] = [`id: ${h.id}`];
-        if (h.defaultRoot) subParts.push(`default: ${h.defaultRoot}`);
-        if (h.remoteOS && h.remoteArch) subParts.push(`${h.remoteOS}/${h.remoteArch}`);
-        if (h.remoteVersion) subParts.push(h.remoteVersion);
-
-        const testBtn = btn("Test", "btn btn-sm btn-outline-light py-0", () => {
-          if (!isBusy(hostStatus.get(h.id))) void testHost(h);
-        });
-        testButtons.set(h.id, testBtn);
-        const statusSlot = el("div", { className: "w-100" });
-        statusSlots.set(h.id, statusSlot);
-
-        const actions = el("div", { className: "d-flex flex-wrap gap-1 flex-shrink-0" }, [
-          btn("Open Folder…", "btn btn-sm btn-outline-info py-0", () => {
-            openBrowseForHost(h.id);
-          }),
-          testBtn,
-          btn("Edit", "btn btn-sm btn-outline-secondary py-0", () => {
-            editing = h;
-            void load();
-          }),
-          btn("Remove", "btn btn-sm btn-outline-danger py-0", () => {
-            void rpc
-              .remoteRemove(h.id)
-              .then(async () => {
-                await ws.refreshLists();
-                await load(`Removed remote host "${h.id}".`);
-              })
-              .catch((e) => load(formatError(e), true));
-          }),
-        ]);
-
-        list.appendChild(
-          el(
-            "div",
-            {
-              className:
-                "list-group-item bg-dark text-light border-secondary d-flex justify-content-between align-items-center gap-2 flex-wrap",
-            },
-            [
-              el("div", { className: "min-w-0" }, [
-                titleRow,
-                el("div", {
-                  className: "small text-secondary font-monospace text-truncate",
-                  text: subParts.join(" · "),
-                }),
-                ...(h.lastError
-                  ? [el("div", { className: "small text-danger mt-1", text: h.lastError })]
-                  : []),
-              ]),
-              actions,
-              statusSlot,
-            ],
-          ),
-        );
-        const prior = hostStatus.get(h.id);
-        if (prior) showStatus(h, prior, false);
-      }
-      bodyEl.appendChild(list);
-    }
-
-    // Add / Edit form
-    const formTitle = editing ? `Edit Remote Host "${editing.id}"` : "Add Remote SSH Host";
-    const idInp = el("input", {
-      id: "rem-host-id",
-      className: "form-control form-control-sm bg-black text-light border-secondary font-monospace",
-      attrs: {
-        type: "text",
-        value: editing?.id ?? "",
-        placeholder: "dev-server (optional; derived from SSH host if blank)",
-        ...(editing ? { readonly: "readonly" } : {}),
-      },
-    });
-    const sshInp = el("input", {
-      id: "rem-host-ssh",
-      className: "form-control form-control-sm bg-black text-light border-secondary font-monospace",
-      attrs: {
-        type: "text",
-        value: editing?.ssh ?? "",
-        placeholder: "user@hostname or ~/.ssh/config alias",
-        list: "rem-ssh-aliases-list",
-      },
-    });
-    const aliasDatalist = el("datalist", { id: "rem-ssh-aliases-list" });
-    for (const a of aliases) {
-      aliasDatalist.appendChild(el("option", { attrs: { value: a } }));
-    }
-
-    const labelInp = el("input", {
-      id: "rem-host-label",
-      className: "form-control form-control-sm bg-black text-light border-secondary",
-      attrs: {
-        type: "text",
-        value: editing?.label ?? "",
-        placeholder: "Dev Server (optional display label)",
-      },
-    });
-    const portInp = el("input", {
-      id: "rem-host-port",
-      className: "form-control form-control-sm bg-black text-light border-secondary font-monospace",
-      attrs: {
-        type: "number",
-        value: editing?.port ? String(editing.port) : "",
-        placeholder: "22",
-      },
-    });
-    const proxyPathInp = el("input", {
-      id: "rem-host-proxy",
-      className: "form-control form-control-sm bg-black text-light border-secondary font-monospace",
-      attrs: {
-        type: "text",
-        value: editing?.proxyPath ?? "",
-        placeholder: "optional: remote binary path, or local:/path/to/binary to upload",
-      },
-    });
-    const defaultRootInp = el("input", {
-      id: "rem-host-root",
-      className: "form-control form-control-sm bg-black text-light border-secondary font-monospace",
-      attrs: {
-        type: "text",
-        value: editing?.defaultRoot ?? "",
-        placeholder: "/home/user/projects (optional default path)",
-      },
-    });
-    const currentProvisioning = normalizeProvisioning(editing?.provisioning);
-    const provSel = el(
-      "select",
-      {
-        id: "rem-host-prov",
-        className: "form-select form-select-sm bg-black text-light border-secondary",
-      },
-      PROVISIONING_CHOICES.map(([value, text]) =>
-        el("option", {
-          text,
-          attrs: {
-            value,
-            ...(value === currentProvisioning ? { selected: "selected" } : {}),
-          },
-        }),
-      ),
-    );
-
-    const brainRemoteCb = el("input", {
-      id: "rem-brain-enable",
-      className: "form-check-input me-2",
-      attrs: { type: "checkbox" },
-    });
-    brainRemoteCb.checked = Boolean(editing?.brainRemoteEnabled);
-
-    const consentCb = el("input", {
-      id: "rem-brain-consent",
-      className: "form-check-input me-2",
-      attrs: { type: "checkbox" },
-    });
-    consentCb.checked = Boolean(editing?.brainRemoteConsented);
-
-    const consentCard = el(
-      "div",
-      { className: "alert alert-warning py-2 px-3 small mt-2 mb-2" },
-      [
-        el("div", {
-          className: "fw-semibold mb-1",
-          text: "Brain-Remote Security Boundary",
-        }),
+    if (hosts.length === 0) {
+      const emptyChildren: HTMLElement[] = [
+        el("div", { className: "fw-semibold mb-1", text: "No SSH hosts configured yet" }),
         el("p", {
-          className: "mb-2",
-          text: "In brain-remote mode, the agent daemon runs directly on the remote host using that machine's own API keys and continues running after your Mac disconnects. Your local credentials are never sent.",
+          className: "small text-secondary mb-3",
+          text: "Run tools on a remote Linux or macOS machine over system OpenSSH while keeping your LLM API keys and turn loop on this machine.",
         }),
-        el("div", { className: "form-check" }, [
-          consentCb,
-          el("label", {
-            className: "form-check-label",
-            text: "I understand and consent to running the remote daemon on this host.",
-            attrs: { for: "rem-brain-consent" },
-          }),
-        ]),
-      ],
-    );
-    consentCard.hidden = !brainRemoteCb.checked;
-    brainRemoteCb.addEventListener("change", () => {
-      consentCard.hidden = !brainRemoteCb.checked;
-    });
-
-    const aliasChips = el("div", { className: "d-flex flex-wrap gap-1 mb-2" });
-    if (aliases.length > 0 && !editing) {
-      aliasChips.appendChild(
-        el("span", { className: "small text-secondary me-1 align-self-center", text: "~/.ssh/config:" }),
-      );
-      for (const alias of aliases.slice(0, 10)) {
-        aliasChips.appendChild(
-          btn(alias, "btn btn-sm btn-outline-secondary py-0 font-monospace", () => {
-            sshInp.value = alias;
-            if (!idInp.value.trim()) {
-              idInp.value = alias;
-            }
-          }),
+        btn("+ Add SSH Host", "btn btn-sm btn-primary", () => {
+          openHostModal(null);
+        }),
+      ];
+      if (aliases.length > 0) {
+        const quickChips = el("div", {
+          className: "d-flex flex-wrap justify-content-center align-items-center gap-1 mt-3",
+        });
+        quickChips.appendChild(
+          el("span", { className: "small text-secondary me-1", text: "Quick-add from ~/.ssh/config:" }),
         );
+        for (const alias of aliases.slice(0, 10)) {
+          quickChips.appendChild(
+            btn(alias, "btn btn-sm btn-outline-secondary py-0 font-monospace", () => {
+              openHostModal(null, alias);
+            }),
+          );
+        }
+        emptyChildren.push(quickChips);
       }
+      bodyEl.appendChild(el("div", { className: "sag-prov-empty" }, emptyChildren));
+      return;
     }
 
-    const saveBtn = btn(editing ? "Update Host" : "Add Host", "btn btn-sm btn-primary", () => {
-      const ssh = sshInp.value.trim();
-      if (!ssh) {
-        void load("SSH destination or host alias is required.", true);
-        return;
-      }
-      if (brainRemoteCb.checked && !consentCb.checked) {
-        void load("Explicit consent is required to enable brain-remote mode.", true);
-        return;
-      }
-      const parsedPort = Number.parseInt(portInp.value.trim(), 10);
-      const port = Number.isFinite(parsedPort) && parsedPort > 0 ? parsedPort : undefined;
-      void rpc
-        .remoteSave({
-          id: idInp.value.trim(),
-          ssh,
-          ...(port !== undefined ? { port } : {}),
-          label: labelInp.value.trim(),
-          defaultRoot: defaultRootInp.value.trim(),
-          proxyPath: proxyPathInp.value.trim(),
-          provisioning: provSel.value,
-          brainRemoteEnabled: brainRemoteCb.checked,
-          grantBrainConsent: brainRemoteCb.checked && consentCb.checked,
-          createOnly: !editing,
-        })
-        .then(async (saved) => {
-          editing = null;
-          await ws.refreshLists();
-          await load(`Saved remote host "${saved.id}".`);
-        })
-        .catch((e) => load(formatError(e), true));
-    });
-
-    const formSection = el("fieldset", { className: "border border-secondary rounded p-3" }, [
-      el("legend", { className: "float-none w-auto px-2 h6 small mb-2 text-info", text: formTitle }),
-      aliasChips,
-      aliasDatalist,
-      el("div", { className: "row g-2 mb-2" }, [
-        el("div", { className: "col-12 col-md-5" }, [
-          el("label", { className: "form-label small mb-1", text: "SSH Host / Alias", attrs: { for: "rem-host-ssh" } }),
-          sshInp,
-        ]),
-        el("div", { className: "col-8 col-md-4" }, [
-          el("label", { className: "form-label small mb-1", text: "Profile ID", attrs: { for: "rem-host-id" } }),
-          idInp,
-        ]),
-        el("div", { className: "col-4 col-md-3" }, [
-          el("label", { className: "form-label small mb-1", text: "Port", attrs: { for: "rem-host-port" } }),
-          portInp,
-        ]),
-      ]),
-      el("div", { className: "row g-2 mb-2" }, [
-        el("div", { className: "col-12 col-md-5" }, [
-          el("label", { className: "form-label small mb-1", text: "Display Label", attrs: { for: "rem-host-label" } }),
-          labelInp,
-        ]),
-        el("div", { className: "col-12 col-md-7" }, [
-          el("label", { className: "form-label small mb-1", text: "Default Remote Path", attrs: { for: "rem-host-root" } }),
-          defaultRootInp,
-        ]),
-      ]),
-      el("div", { className: "mb-2" }, [
-        el("label", { className: "form-label small mb-1", text: "Sagittarius Binary Path", attrs: { for: "rem-host-proxy" } }),
-        proxyPathInp,
-      ]),
-      el("div", { className: "mb-2" }, [
-        el("label", { className: "form-label small mb-1", text: "Binary Provisioning", attrs: { for: "rem-host-prov" } }),
-        provSel,
-      ]),
-      el("div", { className: "form-check mt-2" }, [
-        brainRemoteCb,
-        el("label", {
-          className: "form-check-label small",
-          text: "Enable brain-remote mode (attach to remote daemon with remote API keys)",
-          attrs: { for: "rem-brain-enable" },
+    const list = el("div", { className: "list-group mb-3" });
+    for (const h of hosts) {
+      const badge = formatHostStateBadge(h.id, h.state, h.brainRemoteEnabled);
+      const titleRow = el("div", { className: "d-flex align-items-center gap-2 flex-wrap" }, [
+        el("span", {
+          className: badge ? badge.dotClass : "sag-status-dot",
+          attrs: { "aria-hidden": "true" },
         }),
-      ]),
-      consentCard,
-      el("div", { className: "d-flex gap-2 mt-3" }, [
-        saveBtn,
-        ...(editing
+        el("span", { className: "fw-semibold", text: h.label || h.id }),
+        el("code", { className: "small text-info", text: h.ssh }),
+        ...(h.port ? [el("span", { className: "small text-secondary", text: `:${h.port}` })] : []),
+        ...(badge
           ? [
-              btn("Cancel Edit", "btn btn-sm btn-outline-secondary", () => {
-                editing = null;
-                void load();
+              el("span", {
+                className: `small font-monospace ${badge.toneClass}`,
+                text: `(${badge.stateWord})`,
               }),
             ]
           : []),
-      ]),
-    ]);
+        ...(h.brainRemoteEnabled
+          ? [
+              el("span", {
+                className: h.brainRemoteConsented
+                  ? "badge text-bg-warning"
+                  : "badge text-bg-danger",
+                text: h.brainRemoteConsented ? "Brain-Remote" : "Consent Required",
+              }),
+            ]
+          : []),
+      ]);
 
-    bodyEl.appendChild(formSection);
+      const subParts: string[] = [`id: ${h.id}`];
+      if (h.defaultRoot) subParts.push(`default: ${h.defaultRoot}`);
+      if (h.remoteOS && h.remoteArch) subParts.push(`${h.remoteOS}/${h.remoteArch}`);
+      if (h.remoteVersion) subParts.push(h.remoteVersion);
+
+      const testBtn = btn("Test", "btn btn-sm btn-outline-light py-0", () => {
+        if (!isBusy(hostStatus.get(h.id))) void testHost(h);
+      });
+      const editBtn = btn("Edit", "btn btn-sm btn-outline-secondary py-0", () => {
+        if (!isBusy(hostStatus.get(h.id))) openHostModal(h);
+      });
+      const removeBtn = btn("Remove", "btn btn-sm btn-outline-danger py-0", () => {
+        if (isBusy(hostStatus.get(h.id))) return;
+        void (async () => {
+          const confirmed = await confirmAction({
+            title: `Remove SSH Host "${h.label || h.id}"`,
+            body: `Remove "${h.id}" (${h.ssh})? Active remote sessions and terminals on this host will be disconnected.`,
+            confirmLabel: "Remove Host",
+            danger: true,
+          });
+          if (!confirmed) return;
+          testBtn.disabled = true;
+          editBtn.disabled = true;
+          removeBtn.disabled = true;
+          try {
+            await rpc.remoteRemove(h.id);
+            hostStatus.delete(h.id);
+            await ws.refreshLists();
+            await load(`Removed remote host "${h.id}".`);
+          } catch (e) {
+            await load(formatError(e), true);
+          }
+        })();
+      });
+      rowControls.set(h.id, { testBtn, editBtn, removeBtn });
+      const statusSlot = el("div", { className: "w-100" });
+      statusSlots.set(h.id, statusSlot);
+
+      const actions = el("div", { className: "d-flex flex-wrap gap-1 flex-shrink-0" }, [
+        btn("Open Folder...", "btn btn-sm btn-outline-info py-0", () => {
+          openBrowseForHost(h.id);
+        }),
+        testBtn,
+        editBtn,
+        removeBtn,
+      ]);
+
+      list.appendChild(
+        el(
+          "div",
+          {
+            className:
+              "list-group-item bg-dark text-light border-secondary d-flex justify-content-between align-items-center gap-2 flex-wrap",
+          },
+          [
+            el("div", { className: "min-w-0" }, [
+              titleRow,
+              el("div", {
+                className: "small text-secondary font-monospace text-truncate",
+                text: subParts.join(" · "),
+              }),
+              ...(h.lastError
+                ? [el("div", { className: "small text-danger mt-1", text: h.lastError })]
+                : []),
+            ]),
+            actions,
+            statusSlot,
+          ],
+        ),
+      );
+      const prior = hostStatus.get(h.id);
+      if (prior) showStatus(h, prior, false);
+    }
+    bodyEl.appendChild(list);
   };
 
   await load();
@@ -625,7 +920,7 @@ export function renderInlineAddHostForm(opts: InlineAddHostOptions): HTMLElement
           "btn btn-sm btn-outline-info py-0 font-monospace",
           () => void opts.onSelectExisting?.(existing.id),
         );
-        chip.title = `Already added as "${existing.id}" — click to select`;
+        chip.title = `Already added as "${existing.id}". Click to select.`;
         chips.appendChild(chip);
       } else {
         chips.appendChild(

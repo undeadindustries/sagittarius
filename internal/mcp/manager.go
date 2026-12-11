@@ -258,6 +258,7 @@ type ServerToolInventory struct {
 	Server string
 	Status ServerStatus
 	Err    string
+	Trust  bool
 	Tools  []ToolInfo
 }
 
@@ -285,7 +286,7 @@ func (m *Manager) ToolInventory(ctx context.Context) []ServerToolInventory {
 	for i, st := range states {
 		i, st := i, st
 		g.Go(func() error {
-			inv := ServerToolInventory{Server: st.Name, Status: st.Status, Err: st.LastError}
+			inv := ServerToolInventory{Server: st.Name, Status: st.Status, Err: st.LastError, Trust: st.Config.Trust}
 			if client := clients[st.Name]; client != nil && st.Status == ServerConnected {
 				all, err := client.ListAllTools(gctx)
 				if err != nil {

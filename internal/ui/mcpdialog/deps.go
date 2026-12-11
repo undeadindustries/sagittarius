@@ -24,6 +24,7 @@ type ServerEntry struct {
 	Transport string
 	Detail    string // command or URL summary
 	Status    string // connection status text
+	LastError string // most recent connection or discovery error, if any
 	ToolCount int
 	Disabled  bool
 	// Editable is false for extension-sourced servers, which can be viewed but

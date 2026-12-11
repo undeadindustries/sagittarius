@@ -3,6 +3,7 @@ import test from "node:test";
 import {
   HOST_VERSION_SKEW_CODE,
   binaryStatusOf,
+  describeProvisionOutcome,
   describeTestResult,
   parseSkewError,
   skewPrompt,
@@ -34,7 +35,7 @@ test("describeTestResult reports an unreachable host as danger without install",
   assert.equal(sum.canInstall, false);
 });
 
-test("describeTestResult reports a current binary as success", () => {
+test("describeTestResult reports a current binary as success with platform, version, and binary path", () => {
   const sum = describeTestResult(
     {
       ...base,
@@ -47,7 +48,56 @@ test("describeTestResult reports a current binary as success", () => {
   assert.equal(sum.tone, "success");
   assert.equal(sum.headline, "Sagittarius is up to date on devbox.");
   assert.equal(sum.canInstall, false);
-  assert.deepEqual(sum.details, []);
+  assert.deepEqual(sum.details, [
+    "linux/amd64 · v1.2.3",
+    "/home/dev/.sagittarius/bin/sagittarius",
+  ]);
+});
+
+test("describeTestResult omits missing metadata on a current binary", () => {
+  const minimal = describeTestResult({ ok: true, binaryStatus: "current" }, "devbox");
+  assert.equal(minimal.tone, "success");
+  assert.deepEqual(minimal.details, []);
+
+  const osOnly = describeTestResult(
+    { ok: true, binaryStatus: "current", os: "darwin", arch: "arm64" },
+    "mac-mini",
+  );
+  assert.deepEqual(osOnly.details, ["darwin/arm64"]);
+
+  const versionOnly = describeTestResult(
+    { ok: true, binaryStatus: "current", remoteVersion: "v1.2.3" },
+    "devbox",
+  );
+  assert.deepEqual(versionOnly.details, ["v1.2.3"]);
+});
+
+test("describeProvisionOutcome returns status-specific copy for install, update, downgrade, and sync", () => {
+  assert.deepEqual(describeProvisionOutcome("missing", "devbox"), {
+    inProgressText: "Installing Sagittarius on devbox...",
+    successNote: "Installed Sagittarius on devbox.",
+    errorPrefix: "Install",
+  });
+  assert.deepEqual(describeProvisionOutcome(undefined, "devbox"), {
+    inProgressText: "Installing Sagittarius on devbox...",
+    successNote: "Installed Sagittarius on devbox.",
+    errorPrefix: "Install",
+  });
+  assert.deepEqual(describeProvisionOutcome("outdated", "gpu-box"), {
+    inProgressText: "Updating Sagittarius on gpu-box...",
+    successNote: "Updated Sagittarius on gpu-box.",
+    errorPrefix: "Update",
+  });
+  assert.deepEqual(describeProvisionOutcome("newer", "build-box"), {
+    inProgressText: "Downgrading Sagittarius on build-box...",
+    successNote: "Downgraded Sagittarius on build-box.",
+    errorPrefix: "Downgrade",
+  });
+  assert.deepEqual(describeProvisionOutcome("mismatch", "build-box"), {
+    inProgressText: "Syncing Sagittarius on build-box...",
+    successNote: "Synced Sagittarius on build-box.",
+    errorPrefix: "Sync",
+  });
 });
 
 test("describeTestResult shows human-readable Install prompt for a missing binary", () => {

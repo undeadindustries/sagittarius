@@ -7,8 +7,32 @@ import (
 
 	"github.com/undeadindustries/sagittarius/internal/config"
 	"github.com/undeadindustries/sagittarius/internal/credentials"
+	"github.com/undeadindustries/sagittarius/internal/mcp"
 	"github.com/undeadindustries/sagittarius/internal/ui/mcpdialog"
 )
+
+func TestMCPServerEntryPopulatesLastError(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name      string
+		lastError string
+	}{
+		{name: "no error", lastError: ""},
+		{name: "connection error", lastError: "dial tcp 127.0.0.1:9999: connection refused"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			entry := mcpServerEntry("demo", config.MCPServerConfig{Command: "demo-mcp"}, mcp.ServerState{
+				Name:      "demo",
+				Status:    mcp.ServerDisconnected,
+				LastError: tc.lastError,
+			}, true, "settings")
+			if entry.LastError != tc.lastError {
+				t.Fatalf("LastError = %q, want %q", entry.LastError, tc.lastError)
+			}
+		})
+	}
+}
 
 // Env is only consumed by the stdio transport (it becomes the child process
 // environment). For HTTP/SSE servers it is inert, so saving an HTTP form must
