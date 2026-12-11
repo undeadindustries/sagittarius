@@ -471,7 +471,7 @@ func (s *Server) requiredCapsForCall(method string, base tlsca.Cap, raw json.Raw
 				return nil, &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: err.Error()}
 			}
 		}
-		prompt, err := decodePromptBlocks(in.Content)
+		prompt, err := decodePromptBlocksNoStage(in.Content)
 		if err != nil {
 			return nil, err
 		}

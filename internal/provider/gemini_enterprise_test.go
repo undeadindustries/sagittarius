@@ -1411,6 +1411,12 @@ func TestDiscoverGeminiEnterpriseModelsQueriesEngineModelConfigs(t *testing.T) {
 		switch mode {
 		case "empty":
 			_, _ = w.Write([]byte(`{"name":"projects/1/locations/global/collections/default_collection/engines/app-1"}`))
+		case "disable-only":
+			_, _ = w.Write([]byte(`{
+				"modelConfigs": {
+					"gemini-2.0-flash": "MODEL_DISABLED"
+				}
+			}`))
 		case "forbidden":
 			w.WriteHeader(http.StatusForbidden)
 			_, _ = w.Write([]byte(`{"error":{"code":403,"status":"PERMISSION_DENIED","message":"denied"}}`))
@@ -1439,7 +1445,7 @@ func TestDiscoverGeminiEnterpriseModelsQueriesEngineModelConfigs(t *testing.T) {
 	if err != nil {
 		t.Fatalf("DiscoverGeminiEnterpriseModels: %v", err)
 	}
-	wantIDs := []string{"default", "claude-opus-5-5", "gemini-4-hydrogen", "gemini-4-neon"}
+	wantIDs := []string{"default", "gemini-2.5-flash", "claude-opus-5-5", "gemini-4-hydrogen", "gemini-4-neon"}
 	if len(got) != len(wantIDs) {
 		t.Fatalf("got %+v, want %v", got, wantIDs)
 	}
@@ -1448,8 +1454,28 @@ func TestDiscoverGeminiEnterpriseModelsQueriesEngineModelConfigs(t *testing.T) {
 			t.Fatalf("got[%d].ID = %q, want %q", i, got[i].ID, w)
 		}
 	}
-	if got[1].ContextLimit != 1_000_000 {
-		t.Fatalf("claude-opus-5-5 ContextLimit = %d, want 1000000", got[1].ContextLimit)
+	if got[2].ContextLimit != 1_000_000 {
+		t.Fatalf("claude-opus-5-5 ContextLimit = %d, want 1000000", got[2].ContextLimit)
+	}
+
+	mode = "disable-only"
+	disableOnly, err := DiscoverGeminiEnterpriseModels(context.Background(), ep)
+	if err != nil {
+		t.Fatalf("DiscoverGeminiEnterpriseModels disable-only modelConfigs: %v", err)
+	}
+	wantDisableOnly := []string{"default", "gemini-2.5-pro", "gemini-2.5-flash"}
+	if len(disableOnly) != len(wantDisableOnly) {
+		t.Fatalf("disable-only got %+v, want %v", disableOnly, wantDisableOnly)
+	}
+	for i, w := range wantDisableOnly {
+		if disableOnly[i].ID != w {
+			t.Fatalf("disable-only[%d].ID = %q, want %q", i, disableOnly[i].ID, w)
+		}
+	}
+	for _, m := range disableOnly {
+		if m.ID == "gemini-2.0-flash" {
+			t.Fatalf("disable-only unexpectedly included disabled model %q", m.ID)
+		}
 	}
 
 	mode = "empty"

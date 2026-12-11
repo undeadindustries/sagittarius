@@ -2,6 +2,7 @@ import {
   attachmentChipInfo,
   browserFileToContentBlock,
   extractClipboardFiles,
+  isWailsNativeFileDropEnabled,
   openAttachModal,
   type AttachModalHandle,
 } from "./attach_modal.ts";
@@ -99,9 +100,12 @@ import { rpc } from "./rpc.ts";
 import {
   addComposerChip,
   buildChipSubmission,
+  decodeComposerDraftText,
+  encodeComposerDraftText,
   popupItemToChip,
   rankSlashPopupItems,
   removeComposerChip,
+  shouldFallThroughToArgCompletion,
   type ComposerSlashChip,
   type SlashPopupItem,
 } from "./slash_chips_model.ts";
@@ -335,14 +339,16 @@ export function buildComposerDraftRecord(
   text: string,
   rawQueue: readonly string[],
   savedAt: string,
+  rawChips: readonly ComposerSlashChip[] = [],
 ): { kind: "empty" } | { kind: "oversize" } | { kind: "record"; record: ComposerDraftRecord } {
   const queue = rawQueue
     .filter((t) => t.length > 0)
     .slice(0, MAX_COMPOSER_DRAFT_QUEUE_ITEMS);
-  if (text === "" && queue.length === 0) {
+  const encodedText = encodeComposerDraftText(text, rawChips);
+  if (encodedText === "" && queue.length === 0) {
     return { kind: "empty" };
   }
-  let totalBytes = utf8ByteLength(text);
+  let totalBytes = utf8ByteLength(encodedText);
   for (const q of queue) {
     totalBytes += utf8ByteLength(q);
   }
@@ -354,7 +360,7 @@ export function buildComposerDraftRecord(
     record: {
       v: 1,
       key: composerDraftKey(sessionId),
-      text,
+      text: encodedText,
       ...(queue.length > 0 ? { queue } : {}),
       savedAt,
     },
@@ -2498,6 +2504,10 @@ export class WorkspaceController {
       const dropped = ev.dataTransfer?.files ? Array.from(ev.dataTransfer.files) : [];
       if (dropped.length > 0) {
         ev.preventDefault();
+        if (isWailsNativeFileDropEnabled()) {
+          return;
+        }
+        ev.stopPropagation();
         void this.attachBrowserFiles(dropped);
       }
     });
@@ -2531,6 +2541,13 @@ export class WorkspaceController {
     });
     workspace.addEventListener("drop", (ev) => {
       ev.preventDefault();
+      if (
+        isWailsNativeFileDropEnabled() &&
+        ev.target instanceof Element &&
+        ev.target.closest("[data-file-drop-target]") !== null
+      ) {
+        return;
+      }
       if (ev.dataTransfer?.files && ev.dataTransfer.files.length > 0) {
         void this.attachBrowserFiles(ev.dataTransfer.files);
       }
@@ -7793,6 +7810,7 @@ export class WorkspaceController {
       if (primary?.modeTarget === "debug") return "Describe what to debug (or press Enter to switch to Debug mode)...";
       if (primary?.modeTarget === "agent") return "Describe what to build (or press Enter to switch to Agent mode)...";
       if (primary?.isBang) return "Enter shell command to run...";
+      if (primary?.op === "proceed") return "Press Enter to execute the pending plan, or enter a plan file path...";
       if (primary?.op.startsWith("grill")) return "Enter a topic to grill on...";
       if (primary?.op.startsWith("goal")) return "Describe the autonomous goal objective...";
       if (primary) return `Enter arguments for /${primary.op}...`;
@@ -7824,6 +7842,7 @@ export class WorkspaceController {
           this.sessionComposerChips.set(this.activeSessionId, [...this.composerChips]);
         }
         this.renderComposerChips();
+        this.noteActiveComposerChanged();
         this.composerInput.focus();
       });
 
@@ -7873,25 +7892,27 @@ export class WorkspaceController {
 
     // Unified `/` popup searches built-in slash commands, `/run`, and enabled skills locally.
     if (isSlash && !hasAtMention) {
-      const items = rankSlashPopupItems(
-        trimmed,
-        this.operations,
-        this.sessionSkills,
-        this.sessionSkillsEnabled,
-        this.composerChips,
-        14,
-      );
-      if (items.length > 0) {
-        this.completeSeq++; // cancel any in-flight RPC completion
-        this.completionMode = "slash";
-        this.slashPopupItems = items;
-        this.completions = [];
-        this.completionIndex = 0;
-        this.renderCompletions();
-        return;
+      if (!shouldFallThroughToArgCompletion(trimmed, this.operations)) {
+        const items = rankSlashPopupItems(
+          trimmed,
+          this.operations,
+          this.sessionSkills,
+          this.sessionSkillsEnabled,
+          this.composerChips,
+          14,
+        );
+        if (items.length > 0) {
+          this.completeSeq++; // cancel any in-flight RPC completion
+          this.completionMode = "slash";
+          this.slashPopupItems = items;
+          this.completions = [];
+          this.completionIndex = 0;
+          this.renderCompletions();
+          return;
+        }
       }
-      // No local command/skill match: fall back to daemon argument completion
-      // only when the user typed spaces (e.g. "/theme g", "/chat resume ").
+      // No local command/skill match (or trailing args): fall back to daemon
+      // argument completion only when the user typed spaces (e.g. "/theme ", "/chat resume ").
       if (!trimmed.includes(" ")) {
         this.hideCompletions();
         return;
@@ -8006,12 +8027,21 @@ export class WorkspaceController {
     this.completionsEl.hidden = true;
   }
 
-  private acceptCompletion(idx: number): void {
+  private acceptCompletion(idx: number, mode: "execute" | "complete" = "execute"): void {
     if (this.completionMode === "slash") {
       const item = this.slashPopupItems[idx];
       if (!item) return;
       this.hideCompletions();
       if (item.behavior === "immediate") {
+        if (mode === "complete") {
+          const filled = `/${item.op}`;
+          this.composerInput.value = filled;
+          this.composerInput.setSelectionRange(filled.length, filled.length);
+          this.syncComposerHeight();
+          this.noteActiveComposerChanged();
+          this.composerInput.focus();
+          return;
+        }
         const cur = this.getActiveSession();
         if (cur?.activeTurnId && !opAllowedMidTurn(item.op, this.operations)) {
           this.showToast(`Wait for the current turn to finish before running /${item.op}.`, true);
@@ -8072,9 +8102,14 @@ export class WorkspaceController {
         this.renderCompletions();
         return;
       }
-      if (ev.key === "Tab" || (ev.key === "Enter" && !ev.shiftKey)) {
+      if (ev.key === "Tab") {
         ev.preventDefault();
-        this.acceptCompletion(this.completionIndex);
+        this.acceptCompletion(this.completionIndex, "complete");
+        return;
+      }
+      if (ev.key === "Enter" && !ev.shiftKey) {
+        ev.preventDefault();
+        this.acceptCompletion(this.completionIndex, "execute");
         return;
       }
       if (ev.key === "Escape") {
@@ -8106,6 +8141,7 @@ export class WorkspaceController {
           this.sessionComposerChips.set(this.activeSessionId, [...this.composerChips]);
         }
         this.renderComposerChips();
+        this.noteActiveComposerChanged();
         return;
       }
       if (
@@ -8301,6 +8337,23 @@ export class WorkspaceController {
         return;
       }
       if (sub.kind === "slash_op") {
+        if (sub.op === "proceed" && sub.args === "") {
+          const pending = pendingPlanItem(cur.items);
+          if (pending?.kind === "plan") {
+            if (cur.activeTurnId || this.planRespondInFlight.has(cur.handle.sessionId)) {
+              if (cur.activeTurnId) {
+                this.showToast("Wait for the current turn to finish before responding to the plan.", true);
+              }
+              return;
+            }
+            this.clearComposerChips(cur.handle.sessionId);
+            this.composerInput.value = "";
+            this.syncComposerHeight();
+            this.noteActiveComposerChanged();
+            await this.respondToPlan(cur.handle.sessionId, pending.plan.path, "proceed");
+            return;
+          }
+        }
         if (cur.activeTurnId && !opAllowedMidTurn(sub.op, this.operations)) {
           this.showToast(`Wait for the current turn to finish before running /${sub.op}.`, true);
           return;
@@ -8366,6 +8419,22 @@ export class WorkspaceController {
       if (!match) {
         this.noteActiveComposerChanged();
         return;
+      }
+      if (match.op === "proceed" && match.args === "") {
+        const pending = pendingPlanItem(cur.items);
+        if (pending?.kind === "plan") {
+          if (cur.activeTurnId || this.planRespondInFlight.has(cur.handle.sessionId)) {
+            this.composerInput.value = raw;
+            this.syncComposerHeight();
+            if (cur.activeTurnId) {
+              this.showToast("Wait for the current turn to finish before responding to the plan.", true);
+            }
+            return;
+          }
+          this.noteActiveComposerChanged();
+          await this.respondToPlan(cur.handle.sessionId, pending.plan.path, "proceed");
+          return;
+        }
       }
       if (cur.activeTurnId && !opAllowedMidTurn(match.op, this.operations)) {
         // The daemon refuses these mid-turn too; keep the text so the user
@@ -8530,17 +8599,23 @@ export class WorkspaceController {
     const sid = this.activeSessionId;
     if (!sid) return;
     this.sessionComposerText.set(sid, this.composerInput.value);
+    this.sessionComposerChips.set(sid, [...this.composerChips]);
     this.scheduleComposerDraftSync(sid);
   }
 
   private collectSessionComposerSnapshot(sessionId: string): {
     text: string;
     queue: string[];
+    chips: ComposerSlashChip[];
   } {
     const text =
       sessionId === this.activeSessionId
         ? this.composerInput.value
         : (this.sessionComposerText.get(sessionId) ?? "");
+    const chips =
+      sessionId === this.activeSessionId
+        ? [...this.composerChips]
+        : [...(this.sessionComposerChips.get(sessionId) ?? [])];
     const state = this.sessions.get(sessionId);
     const queue = state
       ? state.queued
@@ -8548,7 +8623,7 @@ export class WorkspaceController {
           .filter((t) => t.length > 0)
           .slice(0, MAX_COMPOSER_DRAFT_QUEUE_ITEMS)
       : [];
-    return { text, queue };
+    return { text, queue, chips };
   }
 
   private isTemporarySession(sessionId: string): boolean {
@@ -8600,8 +8675,8 @@ export class WorkspaceController {
       return;
     }
 
-    const { text, queue } = this.collectSessionComposerSnapshot(sessionId);
-    if (text === "" && queue.length === 0) {
+    const { text, queue, chips } = this.collectSessionComposerSnapshot(sessionId);
+    if (text === "" && queue.length === 0 && chips.length === 0) {
       this.syncUnsavedEditorCount();
       if (this.composerDraftOnDisk.has(sessionId) || prevTimer !== undefined) {
         this.composerDraftOnDisk.delete(sessionId);
@@ -8612,7 +8687,7 @@ export class WorkspaceController {
           }
           if (!this.isTemporarySession(sessionId)) {
             const latest = this.collectSessionComposerSnapshot(sessionId);
-            if (latest.text !== "" || latest.queue.length > 0) return;
+            if (latest.text !== "" || latest.queue.length > 0 || latest.chips.length > 0) return;
           }
           await rpc.composerDraftDelete(composerDraftKey(sessionId)).catch(() => undefined);
         };
@@ -8650,12 +8725,13 @@ export class WorkspaceController {
       }
       return;
     }
-    const { text, queue } = this.collectSessionComposerSnapshot(sessionId);
+    const { text, queue, chips } = this.collectSessionComposerSnapshot(sessionId);
     const built = buildComposerDraftRecord(
       sessionId,
       text,
       queue,
       new Date().toISOString(),
+      chips,
     );
     if (built.kind === "empty") {
       if (this.composerDraftOnDisk.has(sessionId)) {
@@ -8688,6 +8764,7 @@ export class WorkspaceController {
     if (this.hotExitMode !== "onExit") return;
     if (this.activeSessionId) {
       this.sessionComposerText.set(this.activeSessionId, this.composerInput.value);
+      this.sessionComposerChips.set(this.activeSessionId, [...this.composerChips]);
     }
     const pendingIds = new Set<string>();
     for (const sid of this.composerDraftTimers.keys()) {
@@ -8699,7 +8776,7 @@ export class WorkspaceController {
     }
     if (this.activeSessionId && !this.isTemporarySession(this.activeSessionId)) {
       const snap = this.collectSessionComposerSnapshot(this.activeSessionId);
-      if (snap.text !== "" || snap.queue.length > 0) {
+      if (snap.text !== "" || snap.queue.length > 0 || snap.chips.length > 0) {
         pendingIds.add(this.activeSessionId);
       }
     }
@@ -8751,7 +8828,11 @@ export class WorkspaceController {
       sessionId === this.activeSessionId
         ? this.composerInput.value
         : (this.sessionComposerText.get(sessionId) ?? "");
-    if (existingText !== "") return;
+    const existingChips =
+      sessionId === this.activeSessionId
+        ? this.composerChips
+        : (this.sessionComposerChips.get(sessionId) ?? []);
+    if (existingText !== "" || existingChips.length > 0) return;
 
     let rec: ComposerDraftRecord | null = null;
     try {
@@ -8759,7 +8840,13 @@ export class WorkspaceController {
     } catch {
       return;
     }
-    if (!rec || (rec.text === "" && (!rec.queue || rec.queue.length === 0))) {
+    if (!rec) return;
+    const decoded = decodeComposerDraftText(rec.text);
+    if (
+      decoded.text === "" &&
+      decoded.chips.length === 0 &&
+      (!rec.queue || rec.queue.length === 0)
+    ) {
       return;
     }
     if (!canPersistSessionComposerDraft(this.hotExitMode, this.isTemporarySession(sessionId))) {
@@ -8775,14 +8862,26 @@ export class WorkspaceController {
       sessionId === this.activeSessionId
         ? this.composerInput.value
         : (this.sessionComposerText.get(sessionId) ?? "");
-    if (liveText !== "") return;
+    const liveChips =
+      sessionId === this.activeSessionId
+        ? this.composerChips
+        : (this.sessionComposerChips.get(sessionId) ?? []);
+    if (liveText !== "" || liveChips.length > 0) return;
 
     this.composerDraftOnDisk.add(sessionId);
     let restoredAny = false;
-    if (rec.text !== "") {
-      this.sessionComposerText.set(sessionId, rec.text);
+    if (decoded.chips.length > 0) {
+      this.sessionComposerChips.set(sessionId, [...decoded.chips]);
       if (sessionId === this.activeSessionId) {
-        this.composerInput.value = rec.text;
+        this.composerChips = [...decoded.chips];
+        this.renderComposerChips();
+      }
+      restoredAny = true;
+    }
+    if (decoded.text !== "") {
+      this.sessionComposerText.set(sessionId, decoded.text);
+      if (sessionId === this.activeSessionId) {
+        this.composerInput.value = decoded.text;
         this.syncComposerHeight();
       }
       restoredAny = true;
@@ -9290,41 +9389,41 @@ export class WorkspaceController {
       return;
     }
 
-    let execSelection: ResolvedPlanExecModel | null = null;
-    if (action === "proceed") {
-      this.closePlanExecModelMenu();
-      if (state.handle.status.readOnly) {
-        this.showToast(
-          "Read-only mode (/readonly) is active. Turn off read-only mode before executing this plan.",
-          true,
-        );
-        return;
-      }
-      if (!this.sessionModelsList.has(sessionId)) {
-        await this.refreshSessionModelsList(sessionId);
-      }
-      execSelection = this.resolvePlanExecForSession(state);
-      if (!execSelection.toolsEnabled) {
-        this.showToast(
-          `${execSelection.label} has client-side tools disabled. Choose a tool-enabled model or enable tools in Providers.`,
-          true,
-        );
-        return;
-      }
-      if (execSelection.switchWarning) {
-        const ok = await confirmAction({
-          title: "Switch execution model?",
-          body: execSelection.switchWarning,
-          confirmLabel: "Proceed",
-        });
-        if (!ok) return;
-      }
-    }
-
     this.planRespondInFlight.add(sessionId);
     this.syncActivePlanViewerStatus();
     this.scheduleRender();
     try {
+      let execSelection: ResolvedPlanExecModel | null = null;
+      if (action === "proceed") {
+        this.closePlanExecModelMenu();
+        if (state.handle.status.readOnly) {
+          this.showToast(
+            "Read-only mode (/readonly) is active. Turn off read-only mode before executing this plan.",
+            true,
+          );
+          return;
+        }
+        if (!this.sessionModelsList.has(sessionId)) {
+          await this.refreshSessionModelsList(sessionId);
+        }
+        execSelection = this.resolvePlanExecForSession(state);
+        if (!execSelection.toolsEnabled) {
+          this.showToast(
+            `${execSelection.label} has client-side tools disabled. Choose a tool-enabled model or enable tools in Providers.`,
+            true,
+          );
+          return;
+        }
+        if (execSelection.switchWarning) {
+          const ok = await confirmAction({
+            title: "Switch execution model?",
+            body: execSelection.switchWarning,
+            confirmLabel: "Proceed",
+          });
+          if (!ok) return;
+        }
+      }
+
       const payload: PlanRespondParams = {
         sessionId,
         path,

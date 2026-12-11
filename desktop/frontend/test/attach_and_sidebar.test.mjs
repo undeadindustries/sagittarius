@@ -4,6 +4,7 @@ import test from "node:test";
 import {
   attachmentChipInfo,
   classifyAttachmentBytes,
+  isWailsNativeFileDropEnabled,
   MAX_ATTACHMENT_BYTES,
 } from "../src/attach_modal.ts";
 import { formatSessionSubtitleParts } from "../src/format.ts";
@@ -167,4 +168,12 @@ test("formatSessionSubtitleParts separates left metadata from right-aligned date
   );
   assert.equal(dateOnly.meta, "");
   assert.equal(dateOnly.date, "Nov 3");
+});
+
+test("isWailsNativeFileDropEnabled detects Wails file-drop flag accurately", () => {
+  assert.equal(isWailsNativeFileDropEnabled(undefined), false);
+  assert.equal(isWailsNativeFileDropEnabled({}), false);
+  assert.equal(isWailsNativeFileDropEnabled({ _wails: { flags: { enableFileDrop: false } } }), false);
+  assert.equal(isWailsNativeFileDropEnabled({ _wails: { flags: { enableFileDrop: true } } }), true);
+  assert.equal(isWailsNativeFileDropEnabled({ _wails: {} }), true);
 });

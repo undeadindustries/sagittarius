@@ -137,24 +137,27 @@ type modelsLoadedMsg struct {
 // the credential/disk write never blocks the Bubble Tea loop and a spinner can
 // animate while it runs.
 type addResultMsg struct {
-	id  string
-	err error
+	id        string
+	providers []ProviderEntry
+	err       error
 }
 
 // credentialResultMsg carries the outcome of an off-Update Vertex credential
 // action (save key, clear key, test connection): keychain and network calls
 // must never run on the Bubble Tea loop.
 type credentialResultMsg struct {
-	id   string
-	info string
-	err  error
+	id        string
+	info      string
+	providers []ProviderEntry
+	err       error
 }
 
 // removeResultMsg carries the outcome of an off-Update RemoveCustomProvider
 // delete (definition + instance settings + stored key) for the same reason.
 type removeResultMsg struct {
-	name string
-	err  error
+	name      string
+	providers []ProviderEntry
+	err       error
 }
 
 // Model is the providers wizard overlay. It is driven by the parent Bubble Tea
@@ -770,7 +773,11 @@ func (m Model) doRemove() (Model, tea.Cmd) {
 		m.spin.Tick,
 		func() tea.Msg {
 			err := deps.RemoveCustomProvider(ctx, id)
-			return removeResultMsg{name: name, err: err}
+			var providers []ProviderEntry
+			if err == nil {
+				providers = deps.ListProviders()
+			}
+			return removeResultMsg{name: name, providers: providers, err: err}
 		},
 	)
 }
@@ -786,7 +793,11 @@ func (m Model) handleRemoveResult(msg removeResultMsg) (Model, tea.Cmd) {
 		return m, nil
 	}
 	m.removeTarget = ""
-	m.providers = m.deps.ListProviders()
+	if msg.providers != nil {
+		m.providers = msg.providers
+	} else {
+		m.providers = m.deps.ListProviders()
+	}
 	m.info = fmt.Sprintf("Removed %s.", msg.name)
 	m.status = m.info
 	if m.cursor >= len(m.providers) && m.cursor > 0 {
@@ -1036,10 +1047,14 @@ func (m Model) runCredentialAction(pending string, fn func(context.Context) (str
 	m.info = pending
 	m.errMsg = ""
 	m.screen = screenEdit
-	ctx, id := m.ctx, m.targetID
+	ctx, id, deps := m.ctx, m.targetID, m.deps
 	run := func() tea.Msg {
 		info, err := fn(ctx)
-		return credentialResultMsg{id: id, info: info, err: err}
+		var providers []ProviderEntry
+		if err == nil {
+			providers = deps.ListProviders()
+		}
+		return credentialResultMsg{id: id, info: info, providers: providers, err: err}
 	}
 	return m, tea.Batch(m.spin.Tick, run)
 }
@@ -1054,7 +1069,14 @@ func (m Model) handleCredentialResult(msg credentialResultMsg) Model {
 		m.status = msg.info
 	}
 	if msg.id == m.targetID {
-		m.refreshEditItems()
+		if msg.providers != nil {
+			m.providers = msg.providers
+			if p, ok := m.findProvider(m.targetID); ok {
+				m.editItems = m.buildEditItems(p)
+			}
+		} else {
+			m.refreshEditItems()
+		}
 	}
 	return m
 }
@@ -1401,7 +1423,11 @@ func (m Model) submitAdd() (Model, tea.Cmd) {
 		m.spin.Tick,
 		func() tea.Msg {
 			err := deps.AddCustomProvider(ctx, id, def, apiKey)
-			return addResultMsg{id: id, err: err}
+			var providers []ProviderEntry
+			if err == nil {
+				providers = deps.ListProviders()
+			}
+			return addResultMsg{id: id, providers: providers, err: err}
 		},
 	)
 }
@@ -1416,7 +1442,11 @@ func (m Model) handleAddResult(msg addResultMsg) (Model, tea.Cmd) {
 		m.info = ""
 		return m, m.input.Focus()
 	}
-	m.providers = m.deps.ListProviders()
+	if msg.providers != nil {
+		m.providers = msg.providers
+	} else {
+		m.providers = m.deps.ListProviders()
+	}
 	m.targetID = msg.id
 	m.loading = true
 	m.models = nil

@@ -5,9 +5,14 @@ import {
   buildChipSubmission,
   buildDescSnippet,
   classifySlashBehavior,
+  decodeComposerDraftText,
+  encodeComposerDraftText,
+  escapeAtMentionToken,
+  iconKindForCommand,
   popupItemToChip,
   rankSlashPopupItems,
   removeComposerChip,
+  shouldFallThroughToArgCompletion,
 } from "../src/slash_chips_model.ts";
 
 const SAMPLE_OPS = [
@@ -20,6 +25,9 @@ const SAMPLE_OPS = [
   { op: "clear", description: "Clear conversation history" },
   { op: "providers", description: "Configure AI providers" },
   { op: "chat rename", description: "Rename current session", args: "<name>" },
+  { op: "chat resume", description: "Resume a previous session", args: "[<id>]" },
+  { op: "theme", description: "Switch UI theme", args: "[<name>]" },
+  { op: "proceed", description: "Execute pending plan", args: "[<path>]" },
   { op: "screen fullscreen", description: "Terminal fullscreen mode" },
 ];
 
@@ -46,6 +54,8 @@ test("classifySlashBehavior separates chip commands from immediate ops", () => {
   assert.equal(classifySlashBehavior(SAMPLE_OPS[8]), "chip"); // chat rename <name>
   assert.equal(classifySlashBehavior(SAMPLE_OPS[6]), "immediate"); // clear
   assert.equal(classifySlashBehavior(SAMPLE_OPS[7]), "immediate"); // providers
+  assert.equal(classifySlashBehavior(SAMPLE_OPS[11]), "chip"); // proceed [<path>]
+  assert.equal(iconKindForCommand("proceed"), "plan");
 });
 
 test("rankSlashPopupItems searches commands and enabled skills with highlight offsets", () => {
@@ -163,5 +173,83 @@ test("buildChipSubmission handles mode_only, mode_and_prompt, slash_op, bang, an
   assert.deepEqual(buildChipSubmission([skillChip], "review PR", false), {
     kind: "prompt",
     text: "@skill:bug-review review PR",
+  });
+
+  // Skill names with spaces, delimiter punctuation, and trailing dots are escaped
+  // to round-trip through internal/atmention scanPath as a single token.
+  const spacedSkill = {
+    id: "skill:my skill (v1).",
+    kind: "skill",
+    op: "my skill (v1).",
+    label: "my skill (v1).",
+    icon: "skill",
+  };
+  assert.equal(escapeAtMentionToken("my skill (v1)."), "my\\ skill\\ \\(v1\\)\\.");
+  assert.deepEqual(buildChipSubmission([spacedSkill], "run audit", false), {
+    kind: "prompt",
+    text: "@skill:my\\ skill\\ \\(v1\\)\\. run audit",
+  });
+});
+
+test("shouldFallThroughToArgCompletion triggers on trailing space or args after leaf ops", () => {
+  assert.equal(shouldFallThroughToArgCompletion("/", SAMPLE_OPS), false);
+  assert.equal(shouldFallThroughToArgCompletion("/theme", SAMPLE_OPS), false);
+  assert.equal(shouldFallThroughToArgCompletion("/theme ", SAMPLE_OPS), true);
+  assert.equal(shouldFallThroughToArgCompletion("/theme dracula", SAMPLE_OPS), true);
+  assert.equal(shouldFallThroughToArgCompletion("/chat ", SAMPLE_OPS), false);
+  assert.equal(shouldFallThroughToArgCompletion("/chat res", SAMPLE_OPS), false);
+  assert.equal(shouldFallThroughToArgCompletion("/chat resume ", SAMPLE_OPS), true);
+  assert.equal(shouldFallThroughToArgCompletion("/chat resume s1", SAMPLE_OPS), true);
+});
+
+test("encodeComposerDraftText and decodeComposerDraftText round-trip chips and plain text", () => {
+  const planChip = {
+    id: "cmd:plan",
+    kind: "command",
+    op: "plan",
+    label: "plan",
+    icon: "plan",
+    modeTarget: "plan",
+  };
+  const skillChip = {
+    id: "skill:golang",
+    kind: "skill",
+    op: "golang",
+    label: "golang",
+    icon: "skill",
+  };
+
+  // Plain text without chips passes through untouched.
+  assert.equal(encodeComposerDraftText("hello world", []), "hello world");
+  assert.deepEqual(decodeComposerDraftText("hello world"), {
+    text: "hello world",
+    chips: [],
+  });
+
+  // Chip-only draft is non-empty and restores cleanly.
+  const chipOnly = encodeComposerDraftText("", [planChip]);
+  assert.ok(chipOnly.length > 0);
+  assert.deepEqual(decodeComposerDraftText(chipOnly), {
+    text: "",
+    chips: [planChip],
+  });
+
+  // Chip + text round-trip.
+  const combined = encodeComposerDraftText("delete old migrations", [planChip, skillChip]);
+  assert.deepEqual(decodeComposerDraftText(combined), {
+    text: "delete old migrations",
+    chips: [planChip, skillChip],
+  });
+
+  // Literal envelope prefix in plain text round-trips losslessly.
+  const literal = "\x1esag-chips-v1:not-json";
+  const wrapped = encodeComposerDraftText(literal, []);
+  assert.notEqual(wrapped, literal);
+  assert.deepEqual(decodeComposerDraftText(wrapped), { text: literal, chips: [] });
+
+  // Corrupt envelope payload falls back gracefully without throwing.
+  assert.deepEqual(decodeComposerDraftText("\x1esag-chips-v1:{bad json"), {
+    text: "\x1esag-chips-v1:{bad json",
+    chips: [],
   });
 });

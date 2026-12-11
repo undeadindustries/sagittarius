@@ -8,6 +8,8 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/undeadindustries/sagittarius/internal/config"
 	"github.com/undeadindustries/sagittarius/internal/credentials"
@@ -113,18 +115,175 @@ func settingScope(key string, scope config.SettingScope) config.SettingScope {
 	return scope
 }
 
+const (
+	// credProbeTimeout bounds any single OS keychain lookup performed during
+	// offline credential-status checks so a stalled keychain daemon cannot hang
+	// the UI or daemon RPC handler.
+	credProbeTimeout = 2 * time.Second
+	// credCacheTTL is how long positive and negative keychain existence probes
+	// are reused before re-probing. Mutations invalidate immediately.
+	credCacheTTL = 30 * time.Second
+
+	credCacheVertexSAKey = "vertex-sa"
+	credCacheAPIKeyPref  = "apikey:"
+)
+
+type credCacheEntry struct {
+	present   bool
+	expiresAt time.Time
+}
+
+// credentialStatusCache caches offline OS keychain existence probes so
+// repeated ListProviders calls do not shell out on every keypress or RPC.
+// The zero value is ready to use; mu is never held across keychain I/O.
+type credentialStatusCache struct {
+	mu      sync.RWMutex
+	gen     uint64
+	entries map[string]credCacheEntry
+
+	// Injectable hooks for deterministic unit tests.
+	now           func() time.Time
+	probeAPIKey   func(ctx context.Context, providerID string) bool
+	probeVertexSA func(ctx context.Context) bool
+}
+
+func (c *credentialStatusCache) nowTime() time.Time {
+	if c != nil && c.now != nil {
+		return c.now()
+	}
+	return time.Now()
+}
+
+func (c *credentialStatusCache) hasStoredAPIKey(providerID string) bool {
+	normID := config.NormalizeProviderID(providerID)
+	if normID == "" {
+		return false
+	}
+	probe := func() bool {
+		ctx, cancel := context.WithTimeout(context.Background(), credProbeTimeout)
+		defer cancel()
+		if c != nil && c.probeAPIKey != nil {
+			return c.probeAPIKey(ctx, normID)
+		}
+		key, err := credentials.ResolveProviderAPIKey(ctx, normID)
+		return err == nil && strings.TrimSpace(key) != ""
+	}
+	if c == nil {
+		return probe()
+	}
+	return c.lookupOrProbe(credCacheAPIKeyPref+normID, probe)
+}
+
+func (c *credentialStatusCache) hasStoredVertexSA() bool {
+	probe := func() bool {
+		ctx, cancel := context.WithTimeout(context.Background(), credProbeTimeout)
+		defer cancel()
+		if c != nil && c.probeVertexSA != nil {
+			return c.probeVertexSA(ctx)
+		}
+		raw, err := credentials.ResolveVertexServiceAccountJSON(ctx)
+		return err == nil && len(raw) > 0
+	}
+	if c == nil {
+		return probe()
+	}
+	return c.lookupOrProbe(credCacheVertexSAKey, probe)
+}
+
+func (c *credentialStatusCache) lookupOrProbe(key string, probe func() bool) bool {
+	now := c.nowTime()
+	c.mu.RLock()
+	gen := c.gen
+	entry, ok := c.entries[key]
+	c.mu.RUnlock()
+	if ok && now.Before(entry.expiresAt) {
+		return entry.present
+	}
+
+	present := probe()
+	expiresAt := c.nowTime().Add(credCacheTTL)
+
+	c.mu.Lock()
+	if c.gen == gen {
+		if c.entries == nil {
+			c.entries = make(map[string]credCacheEntry)
+		}
+		c.entries[key] = credCacheEntry{
+			present:   present,
+			expiresAt: expiresAt,
+		}
+	}
+	c.mu.Unlock()
+	return present
+}
+
+func (c *credentialStatusCache) invalidateProvider(providerID string) {
+	if c == nil {
+		return
+	}
+	normID := config.NormalizeProviderID(providerID)
+	c.mu.Lock()
+	c.gen++
+	if c.entries != nil {
+		delete(c.entries, credCacheAPIKeyPref+normID)
+		if normID == string(config.BuiltInGeminiVertex) {
+			delete(c.entries, credCacheVertexSAKey)
+		}
+	}
+	c.mu.Unlock()
+}
+
+func (c *credentialStatusCache) invalidateVertexSA() {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	c.gen++
+	if c.entries != nil {
+		delete(c.entries, credCacheVertexSAKey)
+	}
+	c.mu.Unlock()
+}
+
+// WarmCredentialCache populates the offline keychain status cache for all
+// built-in and custom providers in the current merged settings. Callers that
+// hold a session mutex (such as daemon RPC handlers) should invoke this before
+// locking so keychain I/O never runs under the session lock.
+func (a *App) WarmCredentialCache() {
+	if a == nil {
+		return
+	}
+	s := a.effectiveSettings()
+	for id := range config.BuiltInProviders {
+		_ = builtInCredentialStatus(s, string(id), &a.credCache)
+	}
+	if s != nil && s.Providers != nil {
+		for id, custom := range s.Providers.Custom {
+			_ = customCredentialStatus(id, custom, &a.credCache)
+		}
+	}
+}
+
+func (d *providerDialogDeps) credCache() *credentialStatusCache {
+	if d == nil || d.app == nil {
+		return nil
+	}
+	return &d.app.credCache
+}
+
 func (d *providerDialogDeps) ListProviders() []providersdialog.ProviderEntry {
 	s := d.settings()
 	active := ""
 	if s != nil {
 		active = s.ActiveProvider()
 	}
+	cache := d.credCache()
 
 	// Built-ins first, sorted by display name.
 	builtins := make([]providersdialog.ProviderEntry, 0, len(config.BuiltInProviders))
 	for id, def := range config.BuiltInProviders {
 		canonical := string(id)
-		credStatus := builtInCredentialStatus(s, canonical)
+		credStatus := builtInCredentialStatus(s, canonical, cache)
 		builtins = append(builtins, providersdialog.ProviderEntry{
 			ID:               canonical,
 			DisplayID:        config.ProviderDisplayID(canonical),
@@ -161,7 +320,7 @@ func (d *providerDialogDeps) ListProviders() []providersdialog.ProviderEntry {
 				IsActive:         id == active,
 				Configured:       true,
 				Model:            d.modelFor(id),
-				CredentialStatus: customCredentialStatus(id, custom),
+				CredentialStatus: customCredentialStatus(id, custom, cache),
 			})
 		}
 	}
@@ -182,12 +341,12 @@ func (d *providerDialogDeps) modelFor(id string) string {
 
 // builtInCredentialStatus reports offline credential readiness for a built-in
 // provider without performing network or GCE metadata calls.
-func builtInCredentialStatus(s *config.Settings, canonicalID string) string {
+func builtInCredentialStatus(s *config.Settings, canonicalID string, cache *credentialStatusCache) string {
 	switch canonicalID {
 	case string(config.BuiltInGeminiEnterprise):
 		return enterpriseCredentialStatusForProvider(s, canonicalID)
 	case string(config.BuiltInGeminiVertex):
-		if raw, err := credentials.ResolveVertexServiceAccountJSON(context.Background()); err == nil && len(raw) > 0 {
+		if cache.hasStoredVertexSA() {
 			return "stored"
 		}
 		if s != nil {
@@ -203,7 +362,7 @@ func builtInCredentialStatus(s *config.Settings, canonicalID string) string {
 		if strings.TrimSpace(os.Getenv("GEMINI_API_KEY")) != "" || strings.TrimSpace(os.Getenv("GOOGLE_API_KEY")) != "" {
 			return "env"
 		}
-		if key, err := credentials.ResolveProviderAPIKey(context.Background(), canonicalID); err == nil && strings.TrimSpace(key) != "" {
+		if cache.hasStoredAPIKey(canonicalID) {
 			return "stored"
 		}
 		return "missing"
@@ -247,27 +406,22 @@ func isBuiltInProviderConfigured(s *config.Settings, canonicalID, credStatus str
 	}
 }
 
-func customCredentialStatus(id string, custom config.CustomProviderDefinition) string {
+func customCredentialStatus(id string, custom config.CustomProviderDefinition, cache *credentialStatusCache) string {
 	if envVar := strings.TrimSpace(custom.APIKeyEnvVar); envVar != "" {
 		if strings.TrimSpace(os.Getenv(envVar)) != "" {
 			return "env"
 		}
 	}
-	if key, err := credentials.ResolveProviderAPIKey(context.Background(), id); err == nil && strings.TrimSpace(key) != "" {
+	if cache.hasStoredAPIKey(id) {
 		return "stored"
 	}
-	if strings.TrimSpace(custom.APIKeyEnvVar) == "" && isLikelyKeylessLocalURL(custom.BaseURL) {
+	// Custom endpoints with a base URL and no APIKeyEnvVar (e.g. local or LAN
+	// vLLM / llama-server instances) are keyless by default; vendor presets
+	// always declare APIKeyEnvVar and stay "missing" until configured.
+	if strings.TrimSpace(custom.APIKeyEnvVar) == "" && strings.TrimSpace(custom.BaseURL) != "" {
 		return "none"
 	}
 	return "missing"
-}
-
-func isLikelyKeylessLocalURL(raw string) bool {
-	lower := strings.ToLower(strings.TrimSpace(raw))
-	return strings.Contains(lower, "localhost") ||
-		strings.Contains(lower, "127.0.0.1") ||
-		strings.Contains(lower, "[::1]") ||
-		strings.Contains(lower, ".local")
 }
 
 func hasLocalVertexADC() bool {
@@ -354,6 +508,7 @@ func (d *providerDialogDeps) SetAPIKey(ctx context.Context, id, key string) erro
 	if err := credentials.SetProviderAPIKey(ctx, id, key); err != nil {
 		return err
 	}
+	d.credCache().invalidateProvider(id)
 	if d.ActiveProviderID() == config.NormalizeProviderID(id) {
 		_, _, err := d.app.deps.Hooks.RebuildRunner(ctx)
 		return err
@@ -375,6 +530,7 @@ func (d *providerDialogDeps) AddCustomProvider(ctx context.Context, id string, d
 			return fmt.Errorf("provider added but key save failed: %w", err)
 		}
 	}
+	d.credCache().invalidateProvider(id)
 	return nil
 }
 
@@ -391,6 +547,7 @@ func (d *providerDialogDeps) RemoveCustomProvider(ctx context.Context, id string
 	d.pruneProjectPins()
 	// Best-effort credential cleanup; ignore errors (key may not be stored).
 	_ = credentials.DeleteProviderAPIKey(ctx, id)
+	d.credCache().invalidateProvider(id)
 
 	if !wasActive {
 		return nil
@@ -692,6 +849,7 @@ func (d *providerDialogDeps) SetServiceAccountKey(ctx context.Context, id, raw s
 	if err != nil {
 		return "", err
 	}
+	d.credCache().invalidateVertexSA()
 	project := provider.InstanceSettingValues(d.settings(), id)["project"]
 	if project == "" {
 		if err := d.app.persistGlobal(func(s *config.Settings) error {
@@ -716,6 +874,7 @@ func (d *providerDialogDeps) ClearServiceAccountKey(ctx context.Context, id stri
 	if err := credentials.DeleteVertexServiceAccountJSON(ctx); err != nil {
 		return err
 	}
+	d.credCache().invalidateVertexSA()
 	return d.rebuildIfActive(ctx, id)
 }
 

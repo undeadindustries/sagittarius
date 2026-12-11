@@ -45,6 +45,7 @@ func (d *onboardingDeps) PrepareGemini(ctx context.Context, apiKey string) (stri
 	if err := credentials.SetProviderAPIKey(ctx, geminiProviderID, apiKey); err != nil {
 		return "", err
 	}
+	d.inner.credCache().invalidateProvider(geminiProviderID)
 	if err := d.persistGlobal(func(s *config.Settings) error {
 		return provider.SetActiveProvider(s, geminiProviderID)
 	}); err != nil {
@@ -65,6 +66,7 @@ func (d *onboardingDeps) PrepareVertex(ctx context.Context, serviceAccountJSON, 
 		if err != nil {
 			return "", err
 		}
+		d.inner.credCache().invalidateVertexSA()
 		if project == "" {
 			project = sa.ProjectID
 		}
@@ -144,6 +146,7 @@ func (d *onboardingDeps) PreparePreset(ctx context.Context, presetID, apiKey str
 	if err := credentials.SetProviderAPIKey(ctx, id, apiKey); err != nil {
 		return "", err
 	}
+	d.inner.credCache().invalidateProvider(id)
 	if err := d.persistGlobal(func(s *config.Settings) error {
 		return provider.SetActiveProvider(s, id)
 	}); err != nil {
@@ -176,6 +179,7 @@ func (d *onboardingDeps) PrepareCustom(ctx context.Context, baseURL, apiKey stri
 	if err := credentials.SetProviderAPIKey(ctx, id, apiKey); err != nil {
 		return "", fmt.Errorf("provider added but key save failed: %w", err)
 	}
+	d.inner.credCache().invalidateProvider(id)
 	if err := d.persistGlobal(func(s *config.Settings) error {
 		return provider.SetActiveProvider(s, id)
 	}); err != nil {

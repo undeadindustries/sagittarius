@@ -1368,10 +1368,23 @@ func (ms *managedSession) Close(reason string) error {
 }
 
 const (
-	attachmentDirPerm     = 0o700
-	attachmentFilePerm    = 0o600
-	maxAttachmentNameByte = 80
+	attachmentDirPerm      = 0o700
+	attachmentFilePerm     = 0o600
+	maxAttachmentNameByte  = 80
+	unstagedAttachmentPath = "<unstaged>"
 )
+
+func noopAttachmentStager(_, _ string, _ []byte) (string, error) {
+	return unstagedAttachmentPath, nil
+}
+
+// decodePromptBlocksNoStage validates and decodes prompt content blocks
+// without staging binary attachments to disk. Pre-authorization inspection
+// must use this helper so unauthenticated or under-privileged requests cannot
+// write files before capability checks succeed.
+func decodePromptBlocksNoStage(blocks []protocol.ContentBlock) (ui.Prompt, error) {
+	return decodePromptBlocksWithStager(blocks, noopAttachmentStager)
+}
 
 func decodePromptBlocks(blocks []protocol.ContentBlock) (ui.Prompt, error) {
 	return decodePromptBlocksWithStager(blocks, nil)

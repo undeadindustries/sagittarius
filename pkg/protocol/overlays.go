@@ -62,7 +62,7 @@ type ProviderItem struct {
 	WireFormat           string                `json:"wireFormat"`
 	IsCustom             bool                  `json:"isCustom"`
 	IsActive             bool                  `json:"isActive"`
-	Configured           bool                  `json:"configured,omitempty"`
+	Configured           bool                  `json:"configured"`
 	Model                string                `json:"model,omitempty"`
 	CurrentModel         string                `json:"currentModel,omitempty"`
 	CredentialStatus     string                `json:"credentialStatus,omitempty"`

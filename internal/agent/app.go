@@ -130,6 +130,9 @@ type App struct {
 	// clobbered by every unrelated rebuild.
 	readOnlySettingMu sync.Mutex
 	readOnlySetting   bool
+	// credCache memoizes offline OS keychain existence probes for ListProviders
+	// so repeated UI refreshes and daemon RPCs never shell out on every call.
+	credCache credentialStatusCache
 }
 
 // NewApp wraps runner for interactive use and exposes footer metadata.
@@ -1095,7 +1098,13 @@ func (h *appHooks) DiscoverModels(ctx context.Context) []provider.ModelInfo {
 }
 
 func (h *appHooks) SetProviderAPIKey(ctx context.Context, providerID, apiKey string) error {
-	return credentials.SetProviderAPIKey(ctx, providerID, apiKey)
+	if err := credentials.SetProviderAPIKey(ctx, providerID, apiKey); err != nil {
+		return err
+	}
+	if h.app != nil {
+		h.app.credCache.invalidateProvider(providerID)
+	}
+	return nil
 }
 
 func (h *appHooks) ReloadMCP(ctx context.Context) (string, error) {
@@ -2322,12 +2331,8 @@ func (a *App) ResolveAgentExecutionTarget() (providerID, model string, fromMode 
 			}
 			return p, a.runner.Model(), false
 		}
-		if override := a.runner.AgentExecModelOverride(); override != "" {
-			p := config.NormalizeProviderID(a.runner.ActiveProviderID())
-			if p == "" && eff != nil {
-				p = config.NormalizeProviderID(eff.ActiveProvider())
-			}
-			return p, override, false
+		if ovProv, ovModel := a.runner.AgentExecModelOverride(); ovProv != "" && ovModel != "" {
+			return ovProv, ovModel, false
 		}
 	}
 
@@ -2389,13 +2394,13 @@ func (a *App) SwitchToAgentForPlan(ctx context.Context, providerID, model string
 
 	prevMode := a.runner.InteractionMode()
 	prevRuntime := a.runtimeProvider()
-	prevAgentOverride := a.runner.AgentExecModelOverride()
+	prevOverrideProv, prevOverrideModel := a.runner.AgentExecModelOverride()
 	prevPinned := a.runner.ModelPinned()
 	prevProvider := config.NormalizeProviderID(a.runner.ActiveProviderID())
 	prevModel := a.runner.Model()
 
 	restore := func(rctx context.Context) {
-		a.runner.SetAgentExecModelOverride(prevAgentOverride)
+		a.runner.SetAgentExecModelOverride(prevOverrideProv, prevOverrideModel)
 		a.runner.restoreModelPin(prevPinned, prevModel)
 		a.setRuntimeProvider(prevRuntime)
 		a.runner.SetInteractionMode(prevMode)
@@ -2429,6 +2434,9 @@ func (a *App) SwitchToAgentForPlan(ctx context.Context, providerID, model string
 		merged = a.docs.Merged()
 	}
 	if merged == nil {
+		merged = a.deps.Settings
+	}
+	if merged == nil {
 		merged = a.effectiveSettings()
 	}
 	normProv, normModel, err := provider.ValidateModelSelection(merged, providerID, model)
@@ -2439,13 +2447,16 @@ func (a *App) SwitchToAgentForPlan(ctx context.Context, providerID, model string
 		return nil, fmt.Errorf("%w: provider %q has client-side tools disabled; enable tools or choose another execution model", ErrPlanExecRejected, config.ProviderDisplayID(normProv))
 	}
 
-	base := a.baseProvider()
+	mergedActive := ""
+	if merged != nil {
+		mergedActive = config.NormalizeProviderID(merged.ActiveProvider())
+	}
 	nextRuntime := ""
-	if normProv != base {
+	if normProv != mergedActive {
 		nextRuntime = normProv
 	}
 	a.runner.UnpinModel()
-	a.runner.SetAgentExecModelOverride(normModel)
+	a.runner.SetAgentExecModelOverride(normProv, normModel)
 	a.setRuntimeProvider(nextRuntime)
 	a.runner.SetInteractionMode(modes.ModeAgent)
 
@@ -2453,6 +2464,11 @@ func (a *App) SwitchToAgentForPlan(ctx context.Context, providerID, model string
 	if err != nil {
 		restore(ctx)
 		return nil, fmt.Errorf("switch to execution model %s/%s: %w", config.ProviderDisplayID(normProv), normModel, err)
+	}
+	if actualProv := config.NormalizeProviderID(a.runner.ActiveProviderID()); actualProv != normProv {
+		restore(ctx)
+		return nil, fmt.Errorf("switch to execution model %s/%s: runner rebuilt on provider %q",
+			config.ProviderDisplayID(normProv), normModel, config.ProviderDisplayID(actualProv))
 	}
 	if !a.runner.ToolsEnabled() {
 		restore(ctx)
@@ -2478,11 +2494,13 @@ func (h *appHooks) SetInteractionMode(ctx context.Context, mode modes.Mode) (str
 		return "", fmt.Errorf("runner not available")
 	}
 
-	// Leaving ModeAgent clears any session-ephemeral plan-execution model
-	// override so future mode switches resolve from configured mode routing.
-	prevAgentOverride := h.app.runner.AgentExecModelOverride()
-	if mode != modes.ModeAgent && prevAgentOverride != "" {
-		h.app.runner.SetAgentExecModelOverride("")
+	// Every explicit mode switch (including agent -> agent via /agent, /mode
+	// agent, or modes.agent edits) clears any session-ephemeral plan-execution
+	// override so routing returns to the configured mode/base provider and
+	// model. The previous pair is restored if RebuildRunner fails below.
+	prevOverrideProv, prevOverrideModel := h.app.runner.AgentExecModelOverride()
+	if prevOverrideProv != "" || prevOverrideModel != "" {
+		h.app.runner.SetAgentExecModelOverride("", "")
 	}
 
 	// While a CLI --model pin is active, mode switches keep the pinned
@@ -2523,7 +2541,7 @@ func (h *appHooks) SetInteractionMode(ctx context.Context, mode modes.Mode) (str
 			h.app.setRuntimeProvider(nextRuntime)
 			if _, _, err := h.RebuildRunner(ctx); err != nil {
 				h.app.setRuntimeProvider(prevRuntime)
-				h.app.runner.SetAgentExecModelOverride(prevAgentOverride)
+				h.app.runner.SetAgentExecModelOverride(prevOverrideProv, prevOverrideModel)
 				return "", fmt.Errorf("mode %s: rebuild runner: %w", mode.String(), err)
 			}
 		}
@@ -2626,6 +2644,10 @@ func (a *App) maybeRebuildActiveMode(ctx context.Context, modifiedModeName strin
 	currentMode := a.runner.InteractionMode()
 	if strings.EqualFold(currentMode.String(), modifiedModeName) {
 		_, _ = a.deps.Hooks.SetInteractionMode(ctx, currentMode)
+		return
+	}
+	if strings.EqualFold(modifiedModeName, modes.ModeAgent.String()) {
+		a.runner.SetAgentExecModelOverride("", "")
 	}
 }
 
@@ -2807,7 +2829,7 @@ func (a *App) selectLiveModel(ctx context.Context, providerID, model string, sco
 
 	a.setProvidersState(providerID, "")
 	if a.runner != nil {
-		a.runner.SetAgentExecModelOverride("")
+		a.runner.SetAgentExecModelOverride("", "")
 		if model != "" || (prevProvider != "" && prevProvider != providerID) {
 			a.runner.UnpinModel()
 		}

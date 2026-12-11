@@ -392,6 +392,31 @@ export interface AttachModalHandle {
   isOpen: () => boolean;
 }
 
+/**
+ * Reports whether Wails v3 native file-drop handling is active for this window.
+ * When true, elements carrying `[data-file-drop-target]` and
+ * `data-attach-drop="true"` receive OS file drops through Go's
+ * `WindowFilesDropped` -> `HandlePromptAttachmentsDropped` pipeline on macOS,
+ * Linux, and Windows, so DOM `drop` handlers must skip `attachBrowserFiles`
+ * (and let the event bubble to `documentElement` for Windows WebView2).
+ */
+export function isWailsNativeFileDropEnabled(
+  win: unknown = typeof window !== "undefined" ? window : undefined,
+): boolean {
+  if (!win || typeof win !== "object") return false;
+  const wails = (win as { _wails?: unknown })._wails;
+  if (!wails || typeof wails !== "object") return false;
+  const flags = (wails as { flags?: unknown }).flags;
+  if (
+    flags &&
+    typeof flags === "object" &&
+    (flags as { enableFileDrop?: unknown }).enableFileDrop === false
+  ) {
+    return false;
+  }
+  return true;
+}
+
 export function openAttachModal(opts: AttachModalOptions): AttachModalHandle {
   const dlg = el("dialog", {
     className: "sag-dialog-attach shadow-lg",
@@ -492,6 +517,10 @@ export function openAttachModal(opts: AttachModalOptions): AttachModalHandle {
     ev.preventDefault();
     dragDepth = 0;
     dropzone.classList.remove("is-dragover");
+    if (isWailsNativeFileDropEnabled()) {
+      return;
+    }
+    ev.stopPropagation();
     const dropped = ev.dataTransfer?.files ? Array.from(ev.dataTransfer.files) : [];
     if (dropped.length > 0) {
       void opts.onBrowserFiles(dropped).then((attached) => {

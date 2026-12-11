@@ -4441,6 +4441,7 @@
         }
       },
       "required": [
+        "configured",
         "displayId",
         "displayName",
         "id",

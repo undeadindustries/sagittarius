@@ -133,14 +133,25 @@ export async function openProviderConfigModal(opts: OpenProviderConfigOptions): 
   let modelsDirty = false;
   let closingConfirmed = false;
 
+  const confirmDiscardModels = async (body: string): Promise<boolean> => {
+    if (!modelsDirty) return true;
+    const discard = await confirmAction({
+      title: "Unsaved model selection",
+      body,
+      confirmLabel: "Discard",
+      danger: true,
+    });
+    if (discard) {
+      modelsDirty = false;
+    }
+    return discard;
+  };
+
   const requestClose = async (): Promise<void> => {
     if (modelsDirty && !closingConfirmed) {
-      const discard = await confirmAction({
-        title: "Unsaved model selection",
-        body: "You have unsaved model changes. Discard them and close?",
-        confirmLabel: "Discard",
-        danger: true,
-      });
+      const discard = await confirmDiscardModels(
+        "You have unsaved model changes. Discard them and close?",
+      );
       if (!discard) return;
     }
     closingConfirmed = true;
@@ -184,10 +195,18 @@ export async function openProviderConfigModal(opts: OpenProviderConfigOptions): 
     ]);
     const rightControls: HTMLElement[] = [];
     const scopeCtrl = buildInlineScopeToggle(scope, projectAvailable, (next) => {
-      scope = next;
-      modelsDirty = false;
-      statusBanner = "";
-      renderModal();
+      void (async () => {
+        if (modelsDirty) {
+          const discard = await confirmDiscardModels(
+            "You have unsaved model changes. Discard them and switch scope?",
+          );
+          if (!discard) return;
+        }
+        scope = next;
+        modelsDirty = false;
+        statusBanner = "";
+        renderModal();
+      })();
     });
     if (scopeCtrl) rightControls.push(scopeCtrl);
     rightControls.push(
@@ -216,9 +235,17 @@ export async function openProviderConfigModal(opts: OpenProviderConfigOptions): 
           "sag-prov-tab-btn",
           () => {
             if (activeTab === spec.id) return;
-            activeTab = spec.id;
-            statusBanner = "";
-            renderModal();
+            void (async () => {
+              if (activeTab === "models" && modelsDirty) {
+                const discard = await confirmDiscardModels(
+                  `You have unsaved model changes. Discard them and switch to ${spec.label}?`,
+                );
+                if (!discard) return;
+              }
+              activeTab = spec.id;
+              statusBanner = "";
+              renderModal();
+            })();
           },
           { role: "tab", "aria-selected": activeTab === spec.id ? "true" : "false" },
         ),
@@ -299,6 +326,7 @@ export async function openProviderConfigModal(opts: OpenProviderConfigOptions): 
 
     let catalog = mergeCatalogAndActive([], scopedBaselineList, effectiveCurrentModel);
     let checked = seedCuratedModels(catalog, scopedBaselineList, effectiveCurrentModel);
+    modelsDirty = false;
     let userModified = false;
     let query = "";
     let tab: CuratorFilterTab = "all";
@@ -705,6 +733,16 @@ export async function openProviderConfigModal(opts: OpenProviderConfigOptions): 
           placeholder: "~/.sagittarius/gemini-enterprise-adc.json (optional)",
         },
       });
+      const dataStoresMeta = describeProviderSetting(p.id, "dataStores");
+      const dataStoresInp = el("input", {
+        id: "conn-ent-datastores",
+        className: "form-control form-control-sm bg-black text-light border-secondary font-monospace",
+        attrs: {
+          type: "text",
+          value: globalVals["dataStores"] ?? "",
+          placeholder: dataStoresMeta.placeholder ?? "Comma-separated IDs or full dataStore paths",
+        },
+      });
 
       const testBtn = btn("Test Connection", "btn btn-sm btn-outline-success", () => {
         testBtn.disabled = true;
@@ -767,6 +805,17 @@ export async function openProviderConfigModal(opts: OpenProviderConfigOptions): 
           el("label", { className: "form-label small mb-1", text: "Credentials File (optional)", attrs: { for: "conn-ent-credfile" } }),
           credFileInp,
         ]),
+        el("div", { className: "sag-prov-field-full" }, [
+          el("label", {
+            className: "form-label small mb-1",
+            text: dataStoresMeta.label ?? "Data Stores (Optional)",
+            attrs: { for: "conn-ent-datastores" },
+          }),
+          dataStoresInp,
+          ...(dataStoresMeta.hint
+            ? [el("div", { className: "form-text text-secondary small mt-1 mb-0", text: dataStoresMeta.hint })]
+            : []),
+        ]),
       );
       bodyEl.appendChild(grid);
 
@@ -778,6 +827,7 @@ export async function openProviderConfigModal(opts: OpenProviderConfigOptions): 
           ["location", locationInp.value.trim()],
           ["engine", engineInp.value.trim()],
           ["credentialsFile", credFileInp.value.trim()],
+          ["dataStores", dataStoresInp.value.trim()],
         ];
         void (async () => {
           try {

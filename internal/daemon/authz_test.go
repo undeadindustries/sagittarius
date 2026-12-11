@@ -2,17 +2,20 @@ package daemon
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/undeadindustries/sagittarius/internal/storage"
 	"github.com/undeadindustries/sagittarius/internal/tlsca"
 	"github.com/undeadindustries/sagittarius/pkg/protocol"
 	"github.com/undeadindustries/sagittarius/pkg/protocol/jsonrpc"
@@ -244,4 +247,96 @@ func TestAuthorizeMatrix(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestAuthorizeSessionPromptDoesNotStageBinaryAttachments(t *testing.T) {
+	tmpHome := t.TempDir()
+	t.Setenv("SAGITTARIUS_HOME", tmpHome)
+
+	srv, err := NewServer(ServerOptions{SkipLoginShellEnv: true})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	t.Cleanup(func() { _ = srv.Close() })
+
+	tmpDir, err := storage.TmpDir()
+	if err != nil {
+		t.Fatalf("storage.TmpDir: %v", err)
+	}
+	attachDir := filepath.Join(tmpDir, "attachments")
+	countStaged := func(t *testing.T) int {
+		t.Helper()
+		entries, err := os.ReadDir(attachDir)
+		if errors.Is(err, os.ErrNotExist) {
+			return 0
+		}
+		if err != nil {
+			t.Fatalf("ReadDir(%s): %v", attachDir, err)
+		}
+		return len(entries)
+	}
+
+	binPayload := []byte{0x50, 0x4b, 0x03, 0x04, 0xde, 0xad, 0xbe, 0xef}
+	params := protocol.PromptParams{
+		SessionID: "sess-1",
+		Content: []protocol.ContentBlock{
+			{Type: protocol.ContentText, Text: "Inspect this archive"},
+			{
+				Type:     protocol.ContentResource,
+				MIMEType: "application/zip",
+				URI:      "bundle.zip",
+				Data:     base64.StdEncoding.EncodeToString(binPayload),
+			},
+		},
+	}
+	raw, err := json.Marshal(params)
+	if err != nil {
+		t.Fatalf("marshal params: %v", err)
+	}
+
+	tcpCtx := func(caps ...tlsca.Cap) context.Context {
+		return withPrincipal(context.Background(), principal{
+			transport:   transportTCP,
+			certName:    "test-client",
+			fingerprint: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+			remoteAddr:  "127.0.0.1:54321",
+			caps:        tlsca.ExpandCaps(caps),
+		})
+	}
+
+	t.Run("cap-read denied without staging", func(t *testing.T) {
+		err := srv.authorize(tcpCtx(tlsca.CapRead), protocol.MethodSessionPrompt, raw)
+		if err == nil {
+			t.Fatal("expected authorization error for CapRead, got nil")
+		}
+		var rpcErr *jsonrpc.RPCError
+		if !errors.As(err, &rpcErr) || rpcErr.Code != protocol.ErrCodeCapabilityRequired {
+			t.Fatalf("got err %v, want ErrCodeCapabilityRequired", err)
+		}
+		if n := countStaged(t); n != 0 {
+			t.Fatalf("staged files after denied authorize = %d, want 0", n)
+		}
+	})
+
+	t.Run("cap-prompt authorize does not stage and StartPrompt stages once", func(t *testing.T) {
+		if err := srv.authorize(tcpCtx(tlsca.CapPrompt), protocol.MethodSessionPrompt, raw); err != nil {
+			t.Fatalf("authorize(CapPrompt): %v", err)
+		}
+		if n := countStaged(t); n != 0 {
+			t.Fatalf("staged files after allowed authorize = %d, want 0", n)
+		}
+
+		// Closed session exercises the full StartPrompt staging path without
+		// spawning a model turn; canStartTurnLocked returns ErrCodeUnknownSession
+		// immediately after decodePromptBlocksWithStager completes.
+		ms := &managedSession{closed: true}
+		_, err := ms.StartPrompt(context.Background(), params.Content)
+		var rpcErr *jsonrpc.RPCError
+		if !errors.As(err, &rpcErr) || rpcErr.Code != protocol.ErrCodeUnknownSession {
+			t.Fatalf("StartPrompt on closed session = %v, want ErrCodeUnknownSession", err)
+		}
+		if n := countStaged(t); n != 1 {
+			t.Fatalf("staged files after authorize + StartPrompt = %d, want 1", n)
+		}
+	})
 }

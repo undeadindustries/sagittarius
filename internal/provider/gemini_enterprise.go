@@ -741,10 +741,12 @@ func enterpriseModelContextLimit(modelID string) int {
 }
 
 // DiscoverGeminiEnterpriseModels queries the configured Discovery Engine
-// engine's modelConfigs map to return "default" plus all MODEL_ENABLED models.
-// When project, engine, or human ADC credentials are not configured yet, it
-// falls back cleanly to the baseline curated model list so unconfigured
-// onboarding and offline setup continue to work.
+// engine's sparse modelConfigs override map, starting from the baseline default
+// models unioned with any MODEL_ENABLED overrides and excluding MODEL_DISABLED
+// entries (while always retaining "default"). When project, engine, or human
+// ADC credentials are not configured yet, it falls back cleanly to the baseline
+// curated model list so unconfigured onboarding and offline setup continue to
+// work.
 func DiscoverGeminiEnterpriseModels(ctx context.Context, ep *GeminiEnterpriseEndpoint) ([]ModelInfo, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -806,21 +808,44 @@ func DiscoverGeminiEnterpriseModels(ctx context.Context, ep *GeminiEnterpriseEnd
 		return defaultEnterpriseModelInfos(), nil
 	}
 
+	disabled := make(map[string]struct{}, len(meta.ModelConfigs))
 	enabled := make([]string, 0, len(meta.ModelConfigs))
 	for rawID, rawState := range meta.ModelConfigs {
 		id := strings.TrimSpace(rawID)
 		if id == "" || strings.EqualFold(id, "default") {
 			continue
 		}
-		if strings.EqualFold(strings.TrimSpace(rawState), "MODEL_ENABLED") {
+		switch state := strings.TrimSpace(rawState); {
+		case strings.EqualFold(state, "MODEL_DISABLED"):
+			disabled[strings.ToLower(id)] = struct{}{}
+		case strings.EqualFold(state, "MODEL_ENABLED"):
 			enabled = append(enabled, id)
 		}
 	}
 	slices.Sort(enabled)
 
-	out := make([]ModelInfo, 0, 1+len(enabled))
-	out = append(out, ModelInfo{ID: "default", ContextLimit: enterpriseDefaultContextWindow})
+	defaults := defaultEnterpriseModelInfos()
+	out := make([]ModelInfo, 0, len(defaults)+len(enabled))
+	seen := make(map[string]struct{}, len(defaults)+len(enabled))
+	for _, info := range defaults {
+		key := strings.ToLower(info.ID)
+		if key != "default" {
+			if _, isDisabled := disabled[key]; isDisabled {
+				continue
+			}
+		}
+		seen[key] = struct{}{}
+		out = append(out, info)
+	}
 	for _, id := range enabled {
+		key := strings.ToLower(id)
+		if _, exists := seen[key]; exists {
+			continue
+		}
+		if _, isDisabled := disabled[key]; isDisabled {
+			continue
+		}
+		seen[key] = struct{}{}
 		out = append(out, ModelInfo{ID: id, ContextLimit: enterpriseModelContextLimit(id)})
 	}
 	return out, nil

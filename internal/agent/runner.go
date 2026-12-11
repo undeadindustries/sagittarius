@@ -220,13 +220,14 @@ type Runner struct {
 
 	runtime *Runtime
 	// modelMu guards model, providerDefaultModel, modelPinned,
-	// agentExecModelOverride, and the system-prompt fields (system, systemBase,
-	// memory) that model resolution rewrites together.
-	modelMu                sync.RWMutex
-	model                  string
-	providerDefaultModel   string
-	modelPinned            bool
-	agentExecModelOverride string
+	// agentExecOverrideProvider/agentExecOverrideModel, and the system-prompt
+	// fields (system, systemBase, memory) that model resolution rewrites together.
+	modelMu                   sync.RWMutex
+	model                     string
+	providerDefaultModel      string
+	modelPinned               bool
+	agentExecOverrideProvider string
+	agentExecOverrideModel    string
 	// readOnlyPosture tracks the durable session-wide read-only state. It is
 	// the only source of the inspection gate: it is set deliberately, by
 	// /readonly on or --read-only, never inferred from what the user said.
@@ -873,38 +874,49 @@ func (r *Runner) restoreModelPin(pinned bool, model string) {
 	r.modelMu.Unlock()
 }
 
-// AgentExecModelOverride returns the session-ephemeral model override applied
-// when executing an approved plan in ModeAgent, or "".
-func (r *Runner) AgentExecModelOverride() string {
+// AgentExecModelOverride returns the session-ephemeral (providerID, model)
+// override applied when executing an approved plan in ModeAgent, or ("", "").
+func (r *Runner) AgentExecModelOverride() (providerID, model string) {
 	if r == nil {
-		return ""
+		return "", ""
 	}
 	r.modelMu.RLock()
 	defer r.modelMu.RUnlock()
-	return r.agentExecModelOverride
+	return r.agentExecOverrideProvider, r.agentExecOverrideModel
 }
 
-// SetAgentExecModelOverride sets or clears the session-ephemeral model override
-// used while ModeAgent executes an approved plan. It takes precedence over
-// sagittarius.modes.agent.model without mutating settings.json, and is cleared
-// when leaving ModeAgent or selecting a model manually.
-func (r *Runner) SetAgentExecModelOverride(model string) {
+// SetAgentExecModelOverride sets or clears the session-ephemeral (providerID,
+// model) override used while ModeAgent executes an approved plan. It takes
+// precedence over sagittarius.modes.agent.model only when the active provider
+// matches providerID, without mutating settings.json. Passing an empty
+// providerID or model clears the override.
+func (r *Runner) SetAgentExecModelOverride(providerID, model string) {
 	if r == nil {
 		return
 	}
+	normProv := config.NormalizeProviderID(providerID)
+	normModel := strings.TrimSpace(model)
+	if normProv == "" || normModel == "" {
+		normProv, normModel = "", ""
+	}
 	r.modelMu.Lock()
-	r.agentExecModelOverride = strings.TrimSpace(model)
+	r.agentExecOverrideProvider = normProv
+	r.agentExecOverrideModel = normModel
 	r.modelMu.Unlock()
 }
 
 // resolveModeModel returns the effective model for mode, honoring a
-// session-ephemeral ModeAgent plan-execution override ahead of modes.ResolveModel.
+// session-ephemeral ModeAgent plan-execution override ahead of
+// modes.ResolveModel only when the active provider matches the override's
+// provider.
 func (r *Runner) resolveModeModel(mode modes.Mode, providerID, providerDefault string) string {
 	r.modelMu.RLock()
-	agentOverride := r.agentExecModelOverride
+	overrideProv := r.agentExecOverrideProvider
+	overrideModel := r.agentExecOverrideModel
 	r.modelMu.RUnlock()
-	if mode == modes.ModeAgent && agentOverride != "" {
-		return agentOverride
+	if mode == modes.ModeAgent && overrideProv != "" && overrideModel != "" &&
+		config.NormalizeProviderID(providerID) == overrideProv {
+		return overrideModel
 	}
 	return modes.ResolveModel(mode, r.sagittariusSettings(), providerID, providerDefault)
 }

@@ -91,6 +91,7 @@ const CHIP_WORKFLOW_OPS = new Set<string>([
   "ask",
   "debug",
   "agent",
+  "proceed",
   "goal",
   "goal start",
   "goal set",
@@ -141,7 +142,7 @@ const DESC_SNIPPET_LEFT_CONTEXT = 24;
 export function iconKindForCommand(opPath: string): SlashIconKind {
   const norm = normalizeOpPath(opPath).toLowerCase();
   const root = norm.split(" ")[0] ?? "";
-  if (root === "plan" || norm === "mode plan") return "plan";
+  if (root === "plan" || norm === "mode plan" || root === "proceed") return "plan";
   if (root === "ask" || norm === "mode ask") return "ask";
   if (root === "debug" || norm === "mode debug") return "debug";
   if (root === "agent" || norm === "mode agent") return "agent";
@@ -475,6 +476,155 @@ export function rankSlashPopupItems(
 }
 
 /**
+ * Reports whether a `/` composer query should skip local command/skill ranking
+ * and fall through to daemon `rpc.complete` for argument completion (e.g.
+ * `/theme `, `/theme dr`, or `/chat resume `).
+ */
+export function shouldFallThroughToArgCompletion(
+  rawQuery: string,
+  operations: readonly OperationDescriptor[],
+): boolean {
+  const afterSlash = rawQuery.replace(/^\/+/, "");
+  if (!/\s/.test(afterSlash)) {
+    return false;
+  }
+  const opPaths = new Set<string>();
+  for (const op of operations) {
+    const norm = normalizeOpPath(op.op).toLowerCase();
+    if (norm) opPaths.add(norm);
+  }
+  const trimmed = afterSlash.replace(/\s+/g, " ").trim().toLowerCase();
+  if (!trimmed) return false;
+
+  const hasSubcommand = (prefix: string): boolean => {
+    const withSpace = `${prefix} `;
+    for (const p of opPaths) {
+      if (p.startsWith(withSpace)) return true;
+    }
+    return false;
+  };
+
+  if (/\s$/.test(afterSlash) && opPaths.has(trimmed) && !hasSubcommand(trimmed)) {
+    return true;
+  }
+
+  const tokens = trimmed.split(" ");
+  for (let i = 1; i < tokens.length; i++) {
+    const candidate = tokens.slice(0, i).join(" ");
+    if (opPaths.has(candidate) && !hasSubcommand(candidate)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Escapes a skill name for `@skill:<name>` serialization so `internal/atmention`
+ * `scanPath` parses spaces, backslashes, delimiter punctuation, and trailing
+ * dots as a single token.
+ */
+export function escapeAtMentionToken(name: string): string {
+  const escaped = name.replace(/[\\\s,;!?()[\]{}]/g, "\\$&");
+  return escaped.endsWith(".") ? `${escaped.slice(0, -1)}\\.` : escaped;
+}
+
+const DRAFT_CHIPS_ENVELOPE_PREFIX = "\x1esag-chips-v1:";
+
+const VALID_SLASH_ICON_KINDS = new Set<SlashIconKind>([
+  "plan",
+  "ask",
+  "debug",
+  "agent",
+  "grill",
+  "goal",
+  "skill",
+  "shell",
+  "chat",
+  "settings",
+  "tools",
+  "info",
+  "memory",
+  "command",
+]);
+
+const VALID_MODE_TARGETS = new Set<ModeTarget>(["plan", "ask", "debug", "agent"]);
+
+function parseDraftChip(raw: unknown): ComposerSlashChip | null {
+  if (!raw || typeof raw !== "object") return null;
+  const obj = raw as Record<string, unknown>;
+  const id = typeof obj.id === "string" ? obj.id : "";
+  const kind = obj.kind === "command" || obj.kind === "skill" ? obj.kind : null;
+  const op = typeof obj.op === "string" ? obj.op : "";
+  const label = typeof obj.label === "string" ? obj.label : "";
+  const icon =
+    typeof obj.icon === "string" && VALID_SLASH_ICON_KINDS.has(obj.icon as SlashIconKind)
+      ? (obj.icon as SlashIconKind)
+      : null;
+  if (!id || !kind || !op || !label || !icon) return null;
+
+  const modeTarget =
+    typeof obj.modeTarget === "string" && VALID_MODE_TARGETS.has(obj.modeTarget as ModeTarget)
+      ? (obj.modeTarget as ModeTarget)
+      : undefined;
+  const isBang = obj.isBang === true ? true : undefined;
+  return {
+    id,
+    kind,
+    op,
+    label,
+    icon,
+    ...(modeTarget !== undefined ? { modeTarget } : {}),
+    ...(isBang ? { isBang: true } : {}),
+  };
+}
+
+/**
+ * Serializes composer text and active chips into the string persisted in
+ * `ComposerDraftRecord.text`. Plain text without chips passes through unchanged
+ * for backward compatibility with existing drafts.
+ */
+export function encodeComposerDraftText(
+  text: string,
+  chips: readonly ComposerSlashChip[],
+): string {
+  if (chips.length === 0 && !text.startsWith(DRAFT_CHIPS_ENVELOPE_PREFIX)) {
+    return text;
+  }
+  return `${DRAFT_CHIPS_ENVELOPE_PREFIX}${JSON.stringify({ chips, text })}`;
+}
+
+/**
+ * Restores composer text and chips from `ComposerDraftRecord.text`. Unwrapped
+ * plain-text drafts decode with an empty chip list.
+ */
+export function decodeComposerDraftText(raw: string): {
+  text: string;
+  chips: ComposerSlashChip[];
+} {
+  if (!raw.startsWith(DRAFT_CHIPS_ENVELOPE_PREFIX)) {
+    return { text: raw, chips: [] };
+  }
+  try {
+    const parsed: unknown = JSON.parse(raw.slice(DRAFT_CHIPS_ENVELOPE_PREFIX.length));
+    if (!parsed || typeof parsed !== "object") {
+      return { text: raw, chips: [] };
+    }
+    const obj = parsed as Record<string, unknown>;
+    if (typeof obj.text !== "string" || !Array.isArray(obj.chips)) {
+      return { text: raw, chips: [] };
+    }
+    const chips: ComposerSlashChip[] = [];
+    for (const item of obj.chips) {
+      const chip = parseDraftChip(item);
+      if (chip) chips.push(chip);
+    }
+    return { text: obj.text, chips };
+  } catch {
+    return { text: raw, chips: [] };
+  }
+}
+
+/**
  * Computes the submission payload when the user presses Enter with one or more
  * composer chips active. Skill chips serialize to `@skill:<name>` prefixes so
  * `internal/atmention` expands them cleanly on the daemon.
@@ -488,7 +638,7 @@ export function buildChipSubmission(
   const primary = chips.find((c) => c.kind === "command") ?? null;
   const skillChips = chips.filter((c) => c.kind === "skill");
 
-  const skillPrefix = skillChips.map((s) => `@skill:${s.op}`).join(" ");
+  const skillPrefix = skillChips.map((s) => `@skill:${escapeAtMentionToken(s.op)}`).join(" ");
   const body = [skillPrefix, trimmed].filter((p) => p !== "").join(" ");
 
   if (!primary && skillChips.length === 0) {

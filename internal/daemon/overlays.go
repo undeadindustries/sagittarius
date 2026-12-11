@@ -350,6 +350,10 @@ func (s *Server) handleProvidersList(_ context.Context, raw json.RawMessage) (an
 		return nil, err
 	}
 
+	// Pre-warm offline keychain probes outside opMu so slow keychain lookups
+	// never block concurrent session operations.
+	ms.app.WarmCredentialCache()
+
 	ms.opMu.Lock()
 	defer ms.opMu.Unlock()
 

@@ -402,7 +402,7 @@ export interface ProviderSummaryInput {
   activeModels?: string[];
   globalActiveModels?: string[];
   projectActiveModels?: string[];
-  customDef?: { baseUrl?: string };
+  customDef?: { baseUrl?: string; apiKeyEnvVar?: string };
 }
 
 export interface ProviderRowSummary {
@@ -464,11 +464,14 @@ export function isProviderReadyForDiscovery(p: ProviderSummaryInput): boolean {
   }
   const baseUrl = (p.customDef?.baseUrl ?? effectiveField(p, "baseUrl")).trim();
   if (baseUrl === "") return false;
-  if (status === "") return true;
-  return status === "stored" || status === "env" || status === "none";
+  if (status === "" || status === "stored" || status === "env" || status === "none") return true;
+  if (status === "missing") {
+    return (p.customDef?.apiKeyEnvVar ?? "").trim() === "";
+  }
+  return false;
 }
 
-function humanCredentialLabel(providerId: string, status: string): string {
+function humanCredentialLabel(providerId: string, status: string, keylessCustom = false): string {
   switch (status) {
     case "stored":
       return providerId === "gemini-vertex" ? "Service account saved" : "API key saved";
@@ -481,7 +484,7 @@ function humanCredentialLabel(providerId: string, status: string): string {
     case "none":
       return "Local endpoint";
     default:
-      return "Credentials needed";
+      return keylessCustom ? "No API key" : "Credentials needed";
   }
 }
 
@@ -501,7 +504,10 @@ export function formatProviderRowSummary(
         : p.activeModels ?? [];
   const modelCount = scopedModels.length;
   const ready = isProviderReadyForDiscovery(p);
-  const credLabel = humanCredentialLabel(p.id, (p.credentialStatus ?? "").trim());
+  const status = (p.credentialStatus ?? "").trim();
+  const keylessCustom =
+    ready && p.isCustom && (status === "" || status === "missing") && (p.customDef?.apiKeyEnvVar ?? "").trim() === "";
+  const credLabel = humanCredentialLabel(p.id, status, keylessCustom);
 
   if (!ready) {
     if (p.id === "gemini-enterprise") {

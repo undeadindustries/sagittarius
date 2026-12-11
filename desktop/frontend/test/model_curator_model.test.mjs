@@ -396,4 +396,56 @@ test("isProviderConfigured and isProviderReadyForDiscovery gate discovery cleanl
     formatProviderRowSummary(localVllm, "global").statusText,
     "1 model enabled · Local endpoint",
   );
+
+  const lanIpKeyless = {
+    id: "lan-vllm",
+    isCustom: true,
+    configured: true,
+    credentialStatus: "missing",
+    customDef: { baseUrl: "http://192.168.1.20:8000/v1", apiKeyEnvVar: "" },
+    globalActiveModels: ["qwen3-32b"],
+  };
+  assert.equal(isProviderReadyForDiscovery(lanIpKeyless), true);
+  assert.deepEqual(formatProviderRowSummary(lanIpKeyless, "global"), {
+    statusText: "1 model enabled · No API key",
+    modelCount: 1,
+    ready: true,
+  });
+
+  const lanHostKeyless = {
+    id: "gpu-box",
+    isCustom: true,
+    configured: true,
+    credentialStatus: "missing",
+    customDef: { baseUrl: "http://gpu-box:8000/v1" },
+  };
+  assert.equal(isProviderReadyForDiscovery(lanHostKeyless), true);
+  assert.deepEqual(formatProviderRowSummary(lanHostKeyless, "global"), {
+    statusText: "No models enabled · No API key",
+    modelCount: 0,
+    ready: true,
+  });
+
+  const customRequiringKey = {
+    id: "openrouter",
+    isCustom: true,
+    configured: true,
+    credentialStatus: "missing",
+    customDef: { baseUrl: "https://openrouter.ai/api/v1", apiKeyEnvVar: "OPENROUTER_API_KEY" },
+  };
+  assert.equal(isProviderReadyForDiscovery(customRequiringKey), false);
+  assert.deepEqual(formatProviderRowSummary(customRequiringKey, "global"), {
+    statusText: "Credentials needed",
+    modelCount: 0,
+    ready: false,
+  });
+
+  const customMissingUrl = {
+    id: "empty-custom",
+    isCustom: true,
+    configured: true,
+    credentialStatus: "missing",
+    customDef: { baseUrl: "" },
+  };
+  assert.equal(isProviderReadyForDiscovery(customMissingUrl), false);
 });
