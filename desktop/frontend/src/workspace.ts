@@ -395,6 +395,22 @@ class RemoteSkewCancelled extends Error {
   }
 }
 
+/**
+ * Returns the default bottom-bar popover scope for a workspace. When a project
+ * workspace is open, Model and System Prompt picks default to `"project"` so
+ * multi-project GUI sessions stay isolated from one another; without an open
+ * workspace, picks fall back to `"global"`.
+ */
+export function defaultPopoverScopeForWorkspace(
+  wsKey: string,
+  pinnedForWs: string,
+  currentScope: "global" | "project",
+): "global" | "project" {
+  if (!wsKey) return "global";
+  if (pinnedForWs === wsKey) return currentScope;
+  return "project";
+}
+
 export class WorkspaceController {
   private readonly rootEl: HTMLElement;
   private readonly callbacks: WorkspaceCallbacks;
@@ -423,7 +439,7 @@ export class WorkspaceController {
   private sessionSkillsEnabled = true;
 
   private openPopover: "model" | "prompt" | null = null;
-  private popoverScope: "global" | "project" = "global";
+  private popoverScope: "global" | "project" = "project";
   private popoverScopePinnedForWs = "";
   private modelPopoverFilter = "";
   private focusModelSearchOnOpen = false;
@@ -1470,20 +1486,17 @@ export class WorkspaceController {
         const autoSaveMode = parseAutoSaveMode(valueOf(FILES_AUTO_SAVE_KEY));
         const autoSaveDelay = clampAutoSaveDelay(valueOf(FILES_AUTO_SAVE_DELAY_KEY));
         this.autoSave.setWorkspaceConfig(wsKey, autoSaveMode, autoSaveDelay);
-        if (this.popoverScopePinnedForWs !== wsKey) {
-          const projRes = await rpc.settingsGet("project", root, hostId).catch(() => null);
-          if (projRes && this.popoverScopePinnedForWs !== wsKey) {
-            const anyProjectDefined = projRes.rows.some((r) => Boolean(r.definedHere));
-            if (projRes.projectAvailable && anyProjectDefined) {
-              this.popoverScope = "project";
-              this.popoverScopePinnedForWs = wsKey;
-            } else {
-              this.popoverScope = "global";
-            }
-          }
-        }
-      } else if (!this.popoverScopePinnedForWs) {
-        this.popoverScope = "global";
+        this.popoverScope = defaultPopoverScopeForWorkspace(
+          wsKey,
+          this.popoverScopePinnedForWs,
+          this.popoverScope,
+        );
+      } else {
+        this.popoverScope = defaultPopoverScopeForWorkspace(
+          "",
+          this.popoverScopePinnedForWs,
+          this.popoverScope,
+        );
       }
     } catch {
       // Non-fatal: keep previous preferences.
@@ -7002,16 +7015,6 @@ export class WorkspaceController {
         .modelsList(sid)
         .then((data) => {
           if (this.openPopover !== "model" || this.activeSessionId !== sid) return;
-          const pinKey = this.currentWorkspaceKey() || "__pinned__";
-          if (this.popoverScopePinnedForWs !== pinKey && data.projectAvailable) {
-            const hasProjModelCfg = data.models.some(
-              (m) => m.projectSettings !== undefined && Object.keys(m.projectSettings).length > 0,
-            );
-            if (hasProjModelCfg) {
-              this.popoverScope = "project";
-              this.popoverScopePinnedForWs = pinKey;
-            }
-          }
           this.popoverModelsData = data;
           this.renderComposerControls();
         })
@@ -7745,13 +7748,17 @@ export class WorkspaceController {
     menu.appendChild(scrollEl);
     menu.appendChild(el("div", { className: "sag-popover-divider" }));
 
+    const promptResetLabel =
+      this.effectivePopoverScope(data.projectAvailable) === "project"
+        ? "Clear Project Override (Use Global)"
+        : "Reset Global to Default";
     const resetRow = el(
       "button",
       {
         className: "sag-popover-row",
         attrs: { type: "button", role: "menuitem" },
       },
-      [el("span", { className: "sag-trigger-sub", text: "Reset to Default" })],
+      [el("span", { className: "sag-trigger-sub", text: promptResetLabel })],
     );
     resetRow.addEventListener("mouseenter", () => {
       hideSubmenu();

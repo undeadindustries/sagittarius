@@ -13,6 +13,7 @@ async function loadWorkspaceHelpers() {
         clampPopoverSubmenuTop,
         classifyRunSlashInput,
         composerDraftKey,
+        defaultPopoverScopeForWorkspace,
         filterActiveModels,
         goalBadgeChoices,
         grillBadgeChoices,
@@ -41,6 +42,7 @@ const {
   clampPopoverSubmenuTop,
   classifyRunSlashInput,
   composerDraftKey,
+  defaultPopoverScopeForWorkspace,
   filterActiveModels,
   goalBadgeChoices,
   grillBadgeChoices,
@@ -239,6 +241,21 @@ test("resolveGlobalActiveModels and resolveScopedActiveModels prevent project-on
     activeModels: ["gemini-2.5-pro"],
   };
   assert.deepEqual(resolveGlobalActiveModels(legacyProvider), ["gemini-2.5-pro"]);
+});
+
+test("defaultPopoverScopeForWorkspace defaults to project when a workspace is open and resets across workspace switches", () => {
+  assert.equal(defaultPopoverScopeForWorkspace("local:/repo-a", "", "global"), "project");
+  assert.equal(defaultPopoverScopeForWorkspace("", "", "project"), "global");
+  // Manual Global pin sticks within the same workspace.
+  assert.equal(
+    defaultPopoverScopeForWorkspace("local:/repo-a", "local:/repo-a", "global"),
+    "global",
+  );
+  // Switching to another workspace resets back to project so changes stay isolated.
+  assert.equal(
+    defaultPopoverScopeForWorkspace("local:/repo-b", "local:/repo-a", "global"),
+    "project",
+  );
 });
 
 test("canPersistSessionComposerDraft blocks temporary sessions even when hotExit is onExit", () => {

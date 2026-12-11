@@ -473,7 +473,7 @@ export async function renderModelsSettingsTab(
   sessionId: string,
   callbacks?: ModelsModesCallbacks,
 ): Promise<void> {
-  let scope: SettingsScope = "global";
+  let scope: SettingsScope = "project";
   let selectedKey = "";
   let modelFilter = "";
   let busy = false;
