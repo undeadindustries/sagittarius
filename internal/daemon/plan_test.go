@@ -627,3 +627,334 @@ func TestProxiedMethodStartsTurn(t *testing.T) {
 		t.Error("plan/get is read-only and must not be blocked by turn-draining check")
 	}
 }
+
+func TestPlanRespondModelSelectionAndGuards(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	var (
+		reqMu      sync.Mutex
+		seenModels []string
+	)
+	llm := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/models") {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": []map[string]any{
+					{"id": "plan-model"},
+					{"id": "agent-mode-model"},
+					{"id": "override-model"},
+					{"id": "no-tools-model"},
+				},
+			})
+			return
+		}
+		var body struct {
+			Model string `json:"model"`
+			Tools []any  `json:"tools"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		// Main agent execution turns always send client-side tool declarations,
+		// distinguishing them cleanly from background auto-title requests.
+		if len(body.Tools) > 0 {
+			reqMu.Lock()
+			seenModels = append(seenModels, body.Model)
+			reqMu.Unlock()
+		}
+
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		chunk, _ := json.Marshal(map[string]any{
+			"id":     "c-model",
+			"object": "chat.completion.chunk",
+			"choices": []map[string]any{{
+				"index":         0,
+				"delta":         map[string]any{"role": "assistant", "content": "ok"},
+				"finish_reason": "stop",
+			}},
+		})
+		_, _ = fmt.Fprintf(w, "data: %s\n\ndata: [DONE]\n\n", chunk)
+		if f, ok := w.(http.Flusher); ok {
+			f.Flush()
+		}
+	}))
+	t.Cleanup(llm.Close)
+
+	home := t.TempDir()
+	t.Setenv("SAGITTARIUS_HOME", home)
+
+	workDir := t.TempDir()
+	plansDir := filepath.Join(workDir, tools.PlansDirRelative)
+	if err := os.MkdirAll(plansDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(plansDir, "beta.md"), []byte("# Beta Plan\n\nSteps.\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	srv, err := NewServer(ServerOptions{
+		SkipLoginShellEnv: true,
+		CoalesceWindow:    5 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	t.Cleanup(func() { _ = srv.Close() })
+
+	c1, c2 := net.Pipe()
+	go srv.ServeStream(ctx, c1)
+	cli := client.New(c2)
+	go func() { _ = cli.Serve(ctx) }()
+	t.Cleanup(func() { _ = cli.Close() })
+
+	if _, err := cli.Initialize(ctx, protocol.PeerInfo{Name: "plan-model-test", Version: "1"}); err != nil {
+		t.Fatalf("Initialize: %v", err)
+	}
+	if _, err := cli.ProjectOpen(ctx, workDir); err != nil {
+		t.Fatalf("ProjectOpen: %v", err)
+	}
+	sess, err := cli.SessionNew(ctx, protocol.SessionNewParams{Root: workDir})
+	if err != nil {
+		t.Fatalf("SessionNew: %v", err)
+	}
+
+	// Configure primary custom provider with three curated models.
+	prepA, err := cli.OnboardingPrepare(ctx, protocol.OnboardingPrepareParams{
+		SessionID: sess.SessionID,
+		Kind:      "custom",
+		BaseURL:   llm.URL + "/v1",
+		APIKey:    "test-key-a",
+	})
+	if err != nil {
+		t.Fatalf("OnboardingPrepare(A): %v", err)
+	}
+	if _, err := cli.OnboardingComplete(ctx, protocol.OnboardingCompleteParams{
+		SessionID:  sess.SessionID,
+		ProviderID: prepA.ProviderID,
+		Model:      "plan-model",
+	}); err != nil {
+		t.Fatalf("OnboardingComplete(A): %v", err)
+	}
+	if _, err := cli.ProvidersCurate(ctx, protocol.ProvidersCurateParams{
+		SessionID:  sess.SessionID,
+		ProviderID: prepA.ProviderID,
+		Models:     []string{"plan-model", "agent-mode-model", "override-model"},
+		Scope:      "global",
+	}); err != nil {
+		t.Fatalf("ProvidersCurate(A): %v", err)
+	}
+
+	// Add a second custom provider with enableTools=false.
+	provB, err := cli.ProvidersSaveCustom(ctx, protocol.ProvidersSaveCustomParams{
+		SessionID:    sess.SessionID,
+		ProviderID:   "notools",
+		DisplayName:  "NoTools",
+		BaseURL:      llm.URL + "/v1",
+		WireFormat:   "openai-chat",
+		DefaultModel: "no-tools-model",
+		APIKey:       "test-key-b",
+		Scope:        "global",
+		IsNew:        true,
+	})
+	if err != nil {
+		t.Fatalf("ProvidersSaveCustom(NoTools): %v", err)
+	}
+	if _, err := cli.ProvidersCurate(ctx, protocol.ProvidersCurateParams{
+		SessionID:  sess.SessionID,
+		ProviderID: provB.ProviderID,
+		Models:     []string{"no-tools-model"},
+		Scope:      "global",
+	}); err != nil {
+		t.Fatalf("ProvidersCurate(B): %v", err)
+	}
+	if _, err := cli.ProvidersSetting(ctx, protocol.ProvidersSettingParams{
+		SessionID:  sess.SessionID,
+		ProviderID: provB.ProviderID,
+		Key:        "enableTools",
+		Value:      "false",
+		Scope:      "global",
+	}); err != nil {
+		t.Fatalf("ProvidersSetting(enableTools=false): %v", err)
+	}
+
+	// Configure distinct plan and agent mode overrides on Provider A.
+	if _, err := cli.ModesSet(ctx, protocol.ModesSetParams{
+		SessionID:  sess.SessionID,
+		Target:     "modes",
+		Slot:       "plan",
+		ProviderID: prepA.ProviderID,
+		Model:      "plan-model",
+		Scope:      "global",
+	}); err != nil {
+		t.Fatalf("ModesSet(plan): %v", err)
+	}
+	if _, err := cli.ModesSet(ctx, protocol.ModesSetParams{
+		SessionID:  sess.SessionID,
+		Target:     "modes",
+		Slot:       "agent",
+		ProviderID: prepA.ProviderID,
+		Model:      "agent-mode-model",
+		Scope:      "global",
+	}); err != nil {
+		t.Fatalf("ModesSet(agent): %v", err)
+	}
+
+	turnDones := make(chan string, 4)
+	cli.OnEvent(func(ev protocol.Event) {
+		if ev.Type == protocol.EventTurnDone {
+			select {
+			case turnDones <- ev.TurnID:
+			default:
+			}
+		}
+	})
+	if _, err := cli.SessionAttach(ctx, sess.SessionID, 0); err != nil {
+		t.Fatalf("SessionAttach: %v", err)
+	}
+
+	// Switch to plan mode (live model becomes plan-model).
+	if _, err := cli.OpsInvoke(ctx, protocol.OpsInvokeParams{SessionID: sess.SessionID, Path: []string{"mode"}, Args: "plan"}); err != nil {
+		t.Fatalf("/mode plan: %v", err)
+	}
+
+	// 1. ModelsList exposes true ModeAgent target and per-model ToolsEnabled.
+	ml, err := cli.ModelsList(ctx, sess.SessionID)
+	if err != nil {
+		t.Fatalf("ModelsList: %v", err)
+	}
+	if ml.AgentTargetProviderID != prepA.ProviderID || ml.AgentTargetModel != "agent-mode-model" || !ml.AgentTargetFromMode {
+		t.Fatalf("ModelsList agent target = (%q, %q, fromMode=%v), want (%q, %q, true)",
+			ml.AgentTargetProviderID, ml.AgentTargetModel, ml.AgentTargetFromMode, prepA.ProviderID, "agent-mode-model")
+	}
+	foundA, foundB := false, false
+	for _, m := range ml.Models {
+		if m.ProviderID == prepA.ProviderID && m.Model == "override-model" {
+			foundA = true
+			if !m.ToolsEnabled {
+				t.Errorf("provider A override-model ToolsEnabled = false, want true")
+			}
+		}
+		if m.ProviderID == provB.ProviderID && m.Model == "no-tools-model" {
+			foundB = true
+			if m.ToolsEnabled {
+				t.Errorf("provider B no-tools-model ToolsEnabled = true, want false")
+			}
+		}
+	}
+	if !foundA || !foundB {
+		t.Fatalf("expected both providers in ModelsList (foundA=%v foundB=%v): %+v", foundA, foundB, ml.Models)
+	}
+
+	// 2. Feedback with providerId/model is rejected.
+	if _, err := cli.PlanRespond(ctx, protocol.PlanRespondParams{
+		SessionID:  sess.SessionID,
+		Path:       "docs/plans/beta.md",
+		Action:     planflow.ActionFeedback,
+		Comments:   []protocol.PlanComment{{Body: "fix"}},
+		ProviderID: prepA.ProviderID,
+		Model:      "override-model",
+	}); err == nil {
+		t.Error("expected error when passing providerId/model on feedback action")
+	}
+
+	// 3. Durable /readonly rejects proceed before switching out of plan mode.
+	if _, err := cli.OpsInvoke(ctx, protocol.OpsInvokeParams{SessionID: sess.SessionID, Path: []string{"readonly", "on"}}); err != nil {
+		t.Fatalf("/readonly on: %v", err)
+	}
+	if _, err := cli.PlanRespond(ctx, protocol.PlanRespondParams{
+		SessionID: sess.SessionID,
+		Path:      "docs/plans/beta.md",
+		Action:    planflow.ActionProceed,
+	}); err == nil || !strings.Contains(strings.ToLower(err.Error()), "read-only") {
+		t.Fatalf("PlanRespond(proceed) while readonly err = %v, want read-only error", err)
+	}
+	if _, err := cli.OpsInvoke(ctx, protocol.OpsInvokeParams{SessionID: sess.SessionID, Path: []string{"readonly", "off"}}); err != nil {
+		t.Fatalf("/readonly off: %v", err)
+	}
+
+	// 4. Selecting a provider with enableTools=false is rejected without leaving plan mode.
+	if _, err := cli.PlanRespond(ctx, protocol.PlanRespondParams{
+		SessionID:  sess.SessionID,
+		Path:       "docs/plans/beta.md",
+		Action:     planflow.ActionProceed,
+		ProviderID: provB.ProviderID,
+		Model:      "no-tools-model",
+	}); err == nil || !strings.Contains(strings.ToLower(err.Error()), "tools disabled") {
+		t.Fatalf("PlanRespond(proceed, tools=false) err = %v, want tools disabled error", err)
+	}
+	snapAfterReject, err := cli.SessionSnapshot(ctx, sess.SessionID)
+	if err != nil {
+		t.Fatalf("SessionSnapshot: %v", err)
+	}
+	if snapAfterReject.Session.Mode != "plan" {
+		t.Fatalf("mode after rejected tools=false proceed = %q, want plan", snapAfterReject.Session.Mode)
+	}
+
+	// 5. Explicit (providerId, model) overrides modes.agent for this session without mutating settings.json.
+	procRes, err := cli.PlanRespond(ctx, protocol.PlanRespondParams{
+		SessionID:  sess.SessionID,
+		Path:       "docs/plans/beta.md",
+		Action:     planflow.ActionProceed,
+		ProviderID: prepA.ProviderID,
+		Model:      "override-model",
+	})
+	if err != nil {
+		t.Fatalf("PlanRespond(proceed, override-model): %v", err)
+	}
+	if procRes.Mode != "agent" {
+		t.Fatalf("procRes.Mode = %q, want agent", procRes.Mode)
+	}
+	select {
+	case <-turnDones:
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for override-model turn_done")
+	}
+
+	reqMu.Lock()
+	if len(seenModels) != 1 || seenModels[0] != "override-model" {
+		reqMu.Unlock()
+		t.Fatalf("outbound model = %v, want [override-model]", seenModels)
+	}
+	reqMu.Unlock()
+
+	// Verify settings.json was NOT rewritten with override-model.
+	rawSettings, err := os.ReadFile(filepath.Join(home, ".sagittarius", "settings.json"))
+	if err != nil {
+		t.Fatalf("read global settings.json: %v", err)
+	}
+	if strings.Contains(string(rawSettings), `"model": "override-model"`) {
+		t.Fatalf("one-off plan execution override leaked into settings.json:\n%s", string(rawSettings))
+	}
+
+	// 6. Returning to /mode plan clears the ephemeral override so a subsequent
+	// default proceed uses modes.agent (agent-mode-model) again.
+	if _, err := cli.OpsInvoke(ctx, protocol.OpsInvokeParams{SessionID: sess.SessionID, Path: []string{"mode"}, Args: "plan"}); err != nil {
+		t.Fatalf("/mode plan (second): %v", err)
+	}
+	ml2, err := cli.ModelsList(ctx, sess.SessionID)
+	if err != nil {
+		t.Fatalf("ModelsList (after returning to plan): %v", err)
+	}
+	if ml2.AgentTargetModel != "agent-mode-model" || !ml2.AgentTargetFromMode {
+		t.Fatalf("ModelsList after returning to plan = (%q, fromMode=%v), want (agent-mode-model, true)",
+			ml2.AgentTargetModel, ml2.AgentTargetFromMode)
+	}
+	if _, err := cli.PlanRespond(ctx, protocol.PlanRespondParams{
+		SessionID: sess.SessionID,
+		Path:      "docs/plans/beta.md",
+		Action:    planflow.ActionProceed,
+	}); err != nil {
+		t.Fatalf("PlanRespond(proceed, default): %v", err)
+	}
+	select {
+	case <-turnDones:
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for default agent-mode-model turn_done")
+	}
+	reqMu.Lock()
+	if len(seenModels) != 2 || seenModels[1] != "agent-mode-model" {
+		reqMu.Unlock()
+		t.Fatalf("outbound models = %v, want [override-model agent-mode-model]", seenModels)
+	}
+	reqMu.Unlock()
+}

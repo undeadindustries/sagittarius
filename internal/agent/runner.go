@@ -219,13 +219,14 @@ type Runner struct {
 	genErr error
 
 	runtime *Runtime
-	// modelMu guards model, providerDefaultModel, modelPinned, and the
-	// system-prompt fields (system, systemBase, memory) that model resolution
-	// rewrites together.
-	modelMu              sync.RWMutex
-	model                string
-	providerDefaultModel string
-	modelPinned          bool
+	// modelMu guards model, providerDefaultModel, modelPinned,
+	// agentExecModelOverride, and the system-prompt fields (system, systemBase,
+	// memory) that model resolution rewrites together.
+	modelMu                sync.RWMutex
+	model                  string
+	providerDefaultModel   string
+	modelPinned            bool
+	agentExecModelOverride string
 	// readOnlyPosture tracks the durable session-wide read-only state. It is
 	// the only source of the inspection gate: it is set deliberately, by
 	// /readonly on or --read-only, never inferred from what the user said.
@@ -858,6 +859,56 @@ func (r *Runner) UnpinModel() {
 	r.modelMu.Unlock()
 }
 
+// restoreModelPin reinstates a previously saved modelPinned flag and model id
+// when rolling back a failed plan-execution model switch.
+func (r *Runner) restoreModelPin(pinned bool, model string) {
+	if r == nil {
+		return
+	}
+	r.modelMu.Lock()
+	r.modelPinned = pinned
+	if pinned && strings.TrimSpace(model) != "" {
+		r.model = strings.TrimSpace(model)
+	}
+	r.modelMu.Unlock()
+}
+
+// AgentExecModelOverride returns the session-ephemeral model override applied
+// when executing an approved plan in ModeAgent, or "".
+func (r *Runner) AgentExecModelOverride() string {
+	if r == nil {
+		return ""
+	}
+	r.modelMu.RLock()
+	defer r.modelMu.RUnlock()
+	return r.agentExecModelOverride
+}
+
+// SetAgentExecModelOverride sets or clears the session-ephemeral model override
+// used while ModeAgent executes an approved plan. It takes precedence over
+// sagittarius.modes.agent.model without mutating settings.json, and is cleared
+// when leaving ModeAgent or selecting a model manually.
+func (r *Runner) SetAgentExecModelOverride(model string) {
+	if r == nil {
+		return
+	}
+	r.modelMu.Lock()
+	r.agentExecModelOverride = strings.TrimSpace(model)
+	r.modelMu.Unlock()
+}
+
+// resolveModeModel returns the effective model for mode, honoring a
+// session-ephemeral ModeAgent plan-execution override ahead of modes.ResolveModel.
+func (r *Runner) resolveModeModel(mode modes.Mode, providerID, providerDefault string) string {
+	r.modelMu.RLock()
+	agentOverride := r.agentExecModelOverride
+	r.modelMu.RUnlock()
+	if mode == modes.ModeAgent && agentOverride != "" {
+		return agentOverride
+	}
+	return modes.ResolveModel(mode, r.sagittariusSettings(), providerID, providerDefault)
+}
+
 // ApprovalMode returns the active tool-approval policy (default/autoEdit/yolo).
 func (r *Runner) ApprovalMode() ApprovalMode {
 	r.approvalMu.RLock()
@@ -996,7 +1047,7 @@ func (r *Runner) ApplyEndpointState(s *config.Settings, providerDefault string) 
 	if !pinned {
 		mode := r.InteractionMode()
 		providerID := r.activeProviderID()
-		resolved := modes.ResolveModel(mode, r.sagittariusSettings(), providerID, providerDefault)
+		resolved := r.resolveModeModel(mode, providerID, providerDefault)
 		modes.LogModeSelection(mode, resolved, providerID, providerDefault)
 		r.modelMu.Lock()
 		r.model = resolved
@@ -2246,7 +2297,7 @@ func (r *Runner) refreshModelFromMode() {
 	providerDefault := r.providerDefaultModel
 	prevModel := r.model
 	r.modelMu.RUnlock()
-	resolved := modes.ResolveModel(mode, r.sagittariusSettings(), providerID, providerDefault)
+	resolved := r.resolveModeModel(mode, providerID, providerDefault)
 	modes.LogModeSelection(mode, resolved, providerID, providerDefault)
 	r.modelMu.Lock()
 	r.model = resolved
@@ -2269,7 +2320,7 @@ func (r *Runner) syncModeModel() {
 	providerDefault := r.providerDefaultModel
 	prevModel := r.model
 	r.modelMu.RUnlock()
-	resolved := modes.ResolveModel(mode, r.sagittariusSettings(), providerID, providerDefault)
+	resolved := r.resolveModeModel(mode, providerID, providerDefault)
 	if resolved == prevModel {
 		return
 	}

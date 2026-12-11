@@ -44,13 +44,17 @@
         },
         "switchWarning": {
           "type": "string"
+        },
+        "toolsEnabled": {
+          "type": "boolean"
         }
       },
       "required": [
         "displayId",
         "displayName",
         "model",
-        "providerId"
+        "providerId",
+        "toolsEnabled"
       ],
       "type": "object"
     },
@@ -3571,6 +3575,15 @@
     "ModelsListResult": {
       "additionalProperties": false,
       "properties": {
+        "agentTargetFromMode": {
+          "type": "boolean"
+        },
+        "agentTargetModel": {
+          "type": "string"
+        },
+        "agentTargetProviderId": {
+          "type": "string"
+        },
         "currentModel": {
           "type": "string"
         },
@@ -4032,7 +4045,13 @@
           },
           "type": "array"
         },
+        "model": {
+          "type": "string"
+        },
         "path": {
+          "type": "string"
+        },
+        "providerId": {
           "type": "string"
         },
         "sessionId": {

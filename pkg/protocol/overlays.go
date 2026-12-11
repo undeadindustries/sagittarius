@@ -226,6 +226,7 @@ type ActiveModelItem struct {
 	DisplayID        string            `json:"displayId"`
 	DisplayName      string            `json:"displayName"`
 	Model            string            `json:"model"`
+	ToolsEnabled     bool              `json:"toolsEnabled"`
 	SwitchWarning    string            `json:"switchWarning,omitempty"`
 	GlobalSettings   map[string]string `json:"globalSettings,omitempty"`
 	ProjectSettings  map[string]string `json:"projectSettings,omitempty"`
@@ -235,12 +236,17 @@ type ActiveModelItem struct {
 	ReasoningKnown   bool              `json:"reasoningKnown,omitempty"`
 }
 
-// ModelsListResult returns all activated models across providers.
+// ModelsListResult returns all activated models across providers, together
+// with the live session selection and the resolved agent-mode execution target
+// used as the default when approving a pending plan.
 type ModelsListResult struct {
-	CurrentProviderID string            `json:"currentProviderId,omitempty"`
-	CurrentModel      string            `json:"currentModel,omitempty"`
-	ProjectAvailable  bool              `json:"projectAvailable"`
-	Models            []ActiveModelItem `json:"models"`
+	CurrentProviderID     string            `json:"currentProviderId,omitempty"`
+	CurrentModel          string            `json:"currentModel,omitempty"`
+	AgentTargetProviderID string            `json:"agentTargetProviderId,omitempty"`
+	AgentTargetModel      string            `json:"agentTargetModel,omitempty"`
+	AgentTargetFromMode   bool              `json:"agentTargetFromMode,omitempty"`
+	ProjectAvailable      bool              `json:"projectAvailable"`
+	Models                []ActiveModelItem `json:"models"`
 }
 
 // ModelsSelectParams switches the active provider and model in Scope.

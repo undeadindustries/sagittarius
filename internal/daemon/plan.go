@@ -9,7 +9,6 @@ import (
 	"strings"
 
 	"github.com/undeadindustries/sagittarius/internal/agent"
-	"github.com/undeadindustries/sagittarius/internal/modes"
 	"github.com/undeadindustries/sagittarius/internal/planflow"
 	"github.com/undeadindustries/sagittarius/internal/provider"
 	"github.com/undeadindustries/sagittarius/internal/tools"
@@ -152,6 +151,12 @@ func (ms *managedSession) PlanRespond(ctx context.Context, in protocol.PlanRespo
 	if action == planflow.ActionProceed {
 		prompt, err = planflow.ProceedPrompt(card, comments)
 	} else {
+		if strings.TrimSpace(in.ProviderID) != "" || strings.TrimSpace(in.Model) != "" {
+			return protocol.PlanRespondResult{}, &jsonrpc.RPCError{
+				Code:    jsonrpc.ErrInvalidParams,
+				Message: "providerId and model are only supported for proceed action",
+			}
+		}
 		prompt, err = planflow.FeedbackPrompt(card, comments)
 	}
 	if err != nil {
@@ -169,10 +174,23 @@ func (ms *managedSession) PlanRespond(ctx context.Context, in protocol.PlanRespo
 		return protocol.PlanRespondResult{}, err
 	}
 
-	prevMode := ms.eng.Runner.InteractionMode()
-	if action == planflow.ActionProceed && prevMode != modes.ModeAgent {
-		if _, modeErr := ms.app.SetInteractionMode(ctx, modes.ModeAgent); modeErr != nil {
-			return protocol.PlanRespondResult{}, fmt.Errorf("switch to agent mode: %w", modeErr)
+	var rollback func(context.Context)
+	if action == planflow.ActionProceed {
+		if ms.eng.Runner.ReadOnlyActive() {
+			return protocol.PlanRespondResult{}, &jsonrpc.RPCError{
+				Code:    jsonrpc.ErrInvalidParams,
+				Message: "read-only mode (/readonly) is active; disable read-only mode before executing this plan",
+			}
+		}
+		rollback, err = ms.app.SwitchToAgentForPlan(ctx, in.ProviderID, in.Model)
+		if err != nil {
+			if errors.Is(err, agent.ErrPlanExecRejected) {
+				return protocol.PlanRespondResult{}, &jsonrpc.RPCError{
+					Code:    jsonrpc.ErrInvalidParams,
+					Message: strings.TrimPrefix(err.Error(), agent.ErrPlanExecRejected.Error()+": "),
+				}
+			}
+			return protocol.PlanRespondResult{}, err
 		}
 	}
 
@@ -183,10 +201,19 @@ func (ms *managedSession) PlanRespond(ctx context.Context, in protocol.PlanRespo
 		return ms.eng.Runner.RunTurn(turnCtx, prompt)
 	})
 	if err != nil {
-		if ms.eng.Runner.InteractionMode() != prevMode {
-			_, _ = ms.app.SetInteractionMode(ctx, prevMode)
+		if rollback != nil {
+			rollback(ctx)
 		}
 		return protocol.PlanRespondResult{}, err
+	}
+
+	if action == planflow.ActionProceed {
+		if notice := strings.TrimSpace(ms.eng.Runner.ContextFitNotice()); notice != "" {
+			ms.emit(protocol.Event{
+				Type: protocol.EventInfo,
+				Text: notice + "\n",
+			})
+		}
 	}
 
 	snap := ms.statusSnapshot()

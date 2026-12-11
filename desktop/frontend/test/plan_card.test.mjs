@@ -4,9 +4,11 @@ import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import {
+  filterPlanExecModels,
   parsePlanResponse,
   pendingPlanId,
   planCardState,
+  resolvePlanExecSelection,
   shouldShortcutProceed,
 } from "../src/plan_card.ts";
 import {
@@ -160,5 +162,80 @@ test("state.ts replaces present_plan tool card with plan item and restores snaps
   assert.deepEqual(
     snapped.items.map((it) => it.kind),
     ["plan", "plan_feedback", "plan_proceed"],
+  );
+});
+
+test("resolvePlanExecSelection prioritizes explicit pick > modes.agent > current model and guards toolsEnabled", () => {
+  const modelsData = {
+    currentProviderId: "gemini-apikey",
+    currentModel: "gemini-4-neon",
+    agentTargetProviderId: "anthropic",
+    agentTargetModel: "claude-sonnet-4",
+    agentTargetFromMode: true,
+    projectAvailable: true,
+    models: [
+      {
+        providerId: "gemini-apikey",
+        displayId: "gemini",
+        displayName: "Gemini",
+        model: "gemini-4-neon",
+        toolsEnabled: true,
+      },
+      {
+        providerId: "anthropic",
+        displayId: "anthropic",
+        displayName: "Anthropic",
+        model: "claude-sonnet-4",
+        toolsEnabled: true,
+        switchWarning: "Context is ~50k tokens; cache resets.",
+      },
+      {
+        providerId: "gemini-enterprise",
+        displayId: "gemini-enterprise",
+        displayName: "Gemini Enterprise",
+        model: "default",
+        toolsEnabled: false,
+      },
+    ],
+  };
+
+  // 1. Default falls to daemon's resolved ModeAgent target even while current model is gemini-4-neon (plan mode).
+  const def = resolvePlanExecSelection(modelsData, null, "gemini", "gemini-4-neon");
+  assert.equal(def.providerId, "anthropic");
+  assert.equal(def.model, "claude-sonnet-4");
+  assert.equal(def.label, "anthropic/claude-sonnet-4");
+  assert.equal(def.isExplicit, false);
+  assert.equal(def.isAgentModeOverride, true);
+  assert.equal(def.toolsEnabled, true);
+  assert.equal(def.switchWarning, "Context is ~50k tokens; cache resets.");
+
+  // 2. Explicit tool-capable selection overrides the modes.agent default.
+  const picked = resolvePlanExecSelection(
+    modelsData,
+    { providerId: "gemini-apikey", model: "gemini-4-neon" },
+    "gemini",
+    "gemini-4-neon",
+  );
+  assert.equal(picked.providerId, "gemini-apikey");
+  assert.equal(picked.label, "gemini/gemini-4-neon");
+  assert.equal(picked.isExplicit, true);
+  assert.equal(picked.isAgentModeOverride, false);
+
+  // 3. Explicit pick pointing to a toolsEnabled=false model falls back to default.
+  const disabledPick = resolvePlanExecSelection(
+    modelsData,
+    { providerId: "gemini-enterprise", model: "default" },
+    "gemini",
+    "gemini-4-neon",
+  );
+  assert.equal(disabledPick.providerId, "anthropic");
+  assert.equal(disabledPick.isExplicit, false);
+
+  // 4. filterPlanExecModels places tool-capable models ahead of Tools off models.
+  const ordered = filterPlanExecModels(modelsData.models, "");
+  assert.equal(ordered[ordered.length - 1]?.providerId, "gemini-enterprise");
+  assert.deepEqual(
+    filterPlanExecModels(modelsData.models, "sonnet").map((m) => m.model),
+    ["claude-sonnet-4"],
   );
 });

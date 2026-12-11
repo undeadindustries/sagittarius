@@ -987,6 +987,7 @@ func (s *Server) handleModelsList(_ context.Context, raw json.RawMessage) (any, 
 			DisplayID:        e.DisplayID,
 			DisplayName:      e.DisplayName,
 			Model:            e.Model,
+			ToolsEnabled:     ms.app.ProviderToolsEnabled(e.ProviderID),
 			SwitchWarning:    pickDeps.ModelSwitchWarning(e.ProviderID, e.Model),
 			GlobalSettings:   cfgDeps.GetModelSettings(e.ProviderID, e.Model, config.ScopeGlobal),
 			ProjectSettings:  projSettings,
@@ -996,11 +997,15 @@ func (s *Server) handleModelsList(_ context.Context, raw json.RawMessage) (any, 
 			ReasoningKnown:   known,
 		})
 	}
+	agentProv, agentModel, agentFromMode := ms.app.ResolveAgentExecutionTarget()
 	return protocol.ModelsListResult{
-		CurrentProviderID: pickDeps.CurrentProviderID(),
-		CurrentModel:      pickDeps.CurrentModel(),
-		ProjectAvailable:  projAvail,
-		Models:            items,
+		CurrentProviderID:     pickDeps.CurrentProviderID(),
+		CurrentModel:          pickDeps.CurrentModel(),
+		AgentTargetProviderID: agentProv,
+		AgentTargetModel:      agentModel,
+		AgentTargetFromMode:   agentFromMode,
+		ProjectAvailable:      projAvail,
+		Models:                items,
 	}, nil
 }
 

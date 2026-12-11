@@ -1,6 +1,7 @@
 import type { DocTab } from "./doc_pane";
 import { btn, clearNode, el, formatError } from "./dom";
 import { parseMarkdownBlocks, renderMarkdownBlock } from "./markdown";
+import type { ResolvedPlanExecModel } from "./plan_card";
 import {
   MAX_COMMENTS,
   MAX_COMMENT_RUNES,
@@ -22,6 +23,8 @@ export interface PlanViewerOptions {
   busy: boolean;
   getDrafts: () => DraftComment[];
   setDrafts: (next: DraftComment[]) => void;
+  getExecModel: () => ResolvedPlanExecModel;
+  onOpenExecModelMenu: (anchor: HTMLElement) => void;
   onRespond: (action: "proceed" | "feedback") => Promise<void>;
   onCopyCode: (code: string) => void;
 }
@@ -41,6 +44,8 @@ export class PlanViewerTab implements DocTab {
   private readonly isMac: boolean;
   private readonly getDrafts: () => DraftComment[];
   private readonly setDrafts: (next: DraftComment[]) => void;
+  private readonly getExecModel: () => ResolvedPlanExecModel;
+  private readonly onOpenExecModelMenu: (anchor: HTMLElement) => void;
   private readonly onRespond: (action: "proceed" | "feedback") => Promise<void>;
   private readonly onCopyCode: (code: string) => void;
 
@@ -90,6 +95,8 @@ export class PlanViewerTab implements DocTab {
     this.busy = opts.busy;
     this.getDrafts = opts.getDrafts;
     this.setDrafts = opts.setDrafts;
+    this.getExecModel = opts.getExecModel;
+    this.onOpenExecModelMenu = opts.onOpenExecModelMenu;
     this.onRespond = opts.onRespond;
     this.onCopyCode = opts.onCopyCode;
 
@@ -130,6 +137,11 @@ export class PlanViewerTab implements DocTab {
 
   public refresh(): void {
     void this.reload(true);
+  }
+
+  /** Re-renders the sticky footer (e.g. after execution model selection changes). */
+  public refreshFooter(): void {
+    this.renderFooter();
   }
 
   public dispose(): void {
@@ -749,6 +761,42 @@ export class PlanViewerTab implements DocTab {
     );
     feedbackBtn.disabled = this.busy || count === 0;
 
+    const execModel = this.getExecModel();
+    const modelBtnChildren: HTMLElement[] = [
+      el("span", { className: "sag-plan-model-label text-truncate", text: execModel.label }),
+    ];
+    if (execModel.isAgentModeOverride) {
+      modelBtnChildren.push(
+        el("span", { className: "sag-plan-model-tag", text: "agent mode" }),
+      );
+    } else if (!execModel.toolsEnabled) {
+      modelBtnChildren.push(
+        el("span", { className: "sag-plan-model-tag is-warn", text: "Tools off" }),
+      );
+    }
+    modelBtnChildren.push(
+      el("span", { className: "sag-plan-model-caret", text: "▾" }),
+    );
+    const modelBtn = el(
+      "button",
+      {
+        className: `btn btn-sm btn-outline-secondary sag-plan-model-btn${execModel.toolsEnabled ? "" : " is-warn"}`,
+        attrs: {
+          type: "button",
+          "aria-haspopup": "menu",
+          title: execModel.toolsEnabled
+            ? `Execute plan with ${execModel.label} (click to change)`
+            : `${execModel.label} has tools disabled; choose a tool-enabled model to execute`,
+        },
+      },
+      modelBtnChildren,
+    ) as HTMLButtonElement;
+    modelBtn.disabled = this.busy;
+    modelBtn.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      this.onOpenExecModelMenu(modelBtn);
+    });
+
     const proceedLabel = this.isMac ? "Proceed ⌘↵" : "Proceed Ctrl+↵";
     const proceedBtn = btn(
       proceedLabel,
@@ -759,8 +807,8 @@ export class PlanViewerTab implements DocTab {
       {
         title:
           count > 0
-            ? "Switch to agent mode and implement with your comments as binding notes"
-            : "Switch to agent mode and implement this plan",
+            ? `Switch to agent mode (${execModel.label}) and implement with your comments as binding notes`
+            : `Switch to agent mode (${execModel.label}) and implement this plan`,
       },
     );
     proceedBtn.disabled = this.busy;
@@ -769,8 +817,9 @@ export class PlanViewerTab implements DocTab {
       el("span", { className: "small text-body-secondary sag-plan-footer-count", text: countLabel }),
     );
     this.footerEl.appendChild(
-      el("div", { className: "d-flex align-items-center gap-2 flex-shrink-0" }, [
+      el("div", { className: "d-flex align-items-center gap-2 flex-shrink-0 sag-plan-exec-bar" }, [
         feedbackBtn,
+        modelBtn,
         proceedBtn,
       ]),
     );

@@ -81,10 +81,14 @@ import {
 import { InputHistory } from "./history.ts";
 import { renderMarkdownInto, renderUnifiedDiff } from "./markdown.ts";
 import {
+  filterPlanExecModels,
   pendingPlanItem,
   planCardState,
+  resolvePlanExecSelection,
   shouldShortcutProceed,
   type PlanCardStatus,
+  type PlanExecModelChoice,
+  type ResolvedPlanExecModel,
 } from "./plan_card.ts";
 import { toPayload, type DraftComment } from "./plan_comments.ts";
 import { PlanViewerTab } from "./plan_viewer.ts";
@@ -92,6 +96,20 @@ import { QuickOpenController } from "./quick_open.ts";
 import { openRowMenu, type RowMenuItem, type RowMenuPosition } from "./rowmenu.ts";
 import { parseSkewError, skewPrompt } from "./remote_status.ts";
 import { rpc } from "./rpc.ts";
+import {
+  addComposerChip,
+  buildChipSubmission,
+  popupItemToChip,
+  rankSlashPopupItems,
+  removeComposerChip,
+  type ComposerSlashChip,
+  type SlashPopupItem,
+} from "./slash_chips_model.ts";
+import {
+  appendDescSnippet,
+  appendHighlightedText,
+  createSlashIconSvg,
+} from "./slash_icons.ts";
 import {
   matchSlashOp,
   normalizeOpPath,
@@ -143,8 +161,10 @@ import type {
   ModelsListResult,
   OperationDescriptor,
   PanelUIState,
+  PlanRespondParams,
   ProjectRef,
   PromptsListResult,
+  SkillInfoItem,
   WorkspacePanelState,
   FSRef,
   FSStatBatchResult,
@@ -393,6 +413,8 @@ export class WorkspaceController {
   /** Monotonic counter so only the newest attachAndActivate commits focus. */
   private attachGeneration = 0;
   private operations: OperationDescriptor[] = [];
+  private sessionSkills: SkillInfoItem[] = [];
+  private sessionSkillsEnabled = true;
 
   private openPopover: "model" | "prompt" | null = null;
   private popoverScope: "global" | "project" = "global";
@@ -405,9 +427,13 @@ export class WorkspaceController {
   private attachedImages: ContentBlock[] = [];
   private activeAttachModal: AttachModalHandle | null = null;
   private completions: CompleteItem[] = [];
+  private slashPopupItems: SlashPopupItem[] = [];
+  private completionMode: "at" | "slash" = "at";
   private completionReplaceFrom = 0;
   private completionIndex = 0;
   private completeSeq = 0;
+  private composerChips: ComposerSlashChip[] = [];
+  private readonly sessionComposerChips = new Map<string, ComposerSlashChip[]>();
   private expandedProjectLists = new Set<string>();
   private readonly inputHistory = new InputHistory();
   private spinnerTimer: number | null = null;
@@ -457,6 +483,8 @@ export class WorkspaceController {
   private attachmentsEl!: HTMLElement;
   private queuedEl!: HTMLElement;
   private completionsEl!: HTMLElement;
+  private composerBoxEl!: HTMLElement;
+  private composerChipsEl!: HTMLElement;
   private composerInput!: HTMLTextAreaElement;
   private sendBtn!: HTMLButtonElement;
   private cancelBtn!: HTMLButtonElement;
@@ -496,6 +524,13 @@ export class WorkspaceController {
   private planDrafts = new Map<string, DraftComment[]>();
   /** Sessions with an in-flight plan/respond RPC, blocking double-submit before turnId arrives. */
   private planRespondInFlight = new Set<string>();
+  /** Cached models/list responses per session for Plan Card & PlanViewer execution pickers. */
+  private readonly sessionModelsList = new Map<string, ModelsListResult>();
+  /** Per-session explicit model choice for executing the next pending plan (null = agent default). */
+  private readonly selectedPlanExecModel = new Map<string, PlanExecModelChoice | null>();
+  /** Active floating Plan Execution Model selector cleanup handle, if open. */
+  private planExecMenuCleanup: (() => void) | null = null;
+  private planExecMenuAnchor: HTMLElement | null = null;
   /** Per-session unsent composer text kept across session switches in this window. */
   private readonly sessionComposerText = new Map<string, string>();
   /** Sessions whose persisted composer draft has already been checked in this window. */
@@ -825,16 +860,19 @@ export class WorkspaceController {
     this.popoverModelsData = null;
     await this.refreshActiveSessionSnapshot();
     const sid = this.activeSessionId;
-    if (this.openPopover === "model" && sid) {
+    if (sid) {
+      void this.refreshSessionCatalog(sid);
       try {
         const data = await rpc.modelsList(sid);
+        this.sessionModelsList.set(sid, data);
         if (this.openPopover === "model" && this.activeSessionId === sid) {
           this.popoverModelsData = data;
-          this.renderComposerControls();
         }
       } catch {
         // Ignore transient reload error; user can reopen the popover.
       }
+      this.syncActivePlanViewerStatus();
+      this.scheduleRender();
     } else {
       this.renderComposerControls();
     }
@@ -1198,6 +1236,19 @@ export class WorkspaceController {
     }
     if (this.sessions.has(sessionId)) {
       await this.refreshOperations(sessionId);
+      const opRoot = cleanOp.split(" ")[0] ?? "";
+      if (opRoot === "skills" || opRoot === "agents") {
+        void this.refreshSessionCatalog(sessionId);
+      }
+      if (
+        opRoot === "mode" ||
+        opRoot === "modes" ||
+        opRoot === "model" ||
+        opRoot === "models" ||
+        opRoot === "providers"
+      ) {
+        void this.refreshSessionModelsList(sessionId);
+      }
     }
     await this.refreshLists();
   }
@@ -1629,6 +1680,8 @@ export class WorkspaceController {
     this.restoreSessionDocPane(handle.sessionId);
 
     await this.refreshOperations(handle.sessionId);
+    void this.refreshSessionCatalog(handle.sessionId);
+    void this.refreshSessionModelsList(handle.sessionId);
     this.resetTranscriptView();
     this.forceScrollBottom = true;
     this.scheduleRender();
@@ -1680,6 +1733,35 @@ export class WorkspaceController {
     }
   }
 
+  private async refreshSessionCatalog(sessionId: string): Promise<void> {
+    try {
+      const res = await rpc.catalogGet(sessionId);
+      if (sessionId === this.activeSessionId) {
+        this.sessionSkillsEnabled = res.skillsEnabled;
+        this.sessionSkills = res.skills ?? [];
+        if (this.completionMode === "slash" && !this.completionsEl.hidden) {
+          this.onComposerInput();
+        }
+      }
+    } catch {
+      // Non-fatal; installed skills remain cached.
+    }
+  }
+
+  private async refreshSessionModelsList(sessionId: string): Promise<ModelsListResult | null> {
+    try {
+      const data = await rpc.modelsList(sessionId);
+      this.sessionModelsList.set(sessionId, data);
+      if (sessionId === this.activeSessionId) {
+        this.syncActivePlanViewerStatus();
+        this.scheduleRender();
+      }
+      return data;
+    } catch {
+      return null;
+    }
+  }
+
   private handleDaemonEvent(ev: DaemonEvent): void {
     if (ev.type === "settings_changed") {
       void this.refreshUIPrefs();
@@ -1687,6 +1769,8 @@ export class WorkspaceController {
       // snapshot resolves, and its handle must not land on the new one.
       const sid = this.activeSessionId;
       if (sid) {
+        void this.refreshSessionCatalog(sid);
+        void this.refreshSessionModelsList(sid);
         void rpc.sessionSnapshotOpts(sid, 0, true).then((snap) => {
           const cur = this.sessions.get(sid);
           if (cur) {
@@ -1759,11 +1843,15 @@ export class WorkspaceController {
         const turnWsKey = projectWorkspaceKey(state.handle.hostId ?? "", state.handle.root);
         this.autoSave.onAgentTurnDone(turnWsKey);
       }
+      if (pendingPlanItem(state.items)) {
+        void this.refreshSessionModelsList(sid);
+      }
       void this.refreshLists();
       void this.drainQueue(state);
     }
     if (effects.planReady) {
       this.reloadOpenPlanTab(effects.planReady.sessionId, effects.planReady.path);
+      void this.refreshSessionModelsList(effects.planReady.sessionId);
     }
     if (ev.type === "changes_updated" && sid === this.activeSessionId) {
       this.changesTab.onChangesUpdated(ev.pendingFiles);
@@ -2307,9 +2395,15 @@ export class WorkspaceController {
       text: "Prompt or slash command",
       attrs: { for: "composer-input" },
     });
+    this.composerChipsEl = el("div", {
+      className: "sag-composer-chips",
+      attrs: { role: "list", "aria-label": "Active slash commands and skills" },
+    });
+    this.composerChipsEl.hidden = true;
+
     this.composerInput = el("textarea", {
       id: "composer-input",
-      className: "form-control bg-dark text-light border-secondary",
+      className: "sag-composer-textarea",
       attrs: {
         rows: "2",
         placeholder:
@@ -2326,6 +2420,20 @@ export class WorkspaceController {
     });
     this.composerInput.addEventListener("paste", (ev) => {
       this.onComposerPaste(ev);
+    });
+
+    this.composerBoxEl = el(
+      "div",
+      { className: "sag-composer-box" },
+      [this.composerChipsEl, this.composerInput],
+    );
+    this.composerBoxEl.addEventListener("mousedown", (ev) => {
+      const target = ev.target as HTMLElement | null;
+      if (target && target.closest("button")) return;
+      if (target !== this.composerInput) {
+        ev.preventDefault();
+        this.composerInput.focus();
+      }
     });
 
     const attachBtn = btn(
@@ -2370,7 +2478,7 @@ export class WorkspaceController {
         this.queuedEl,
         composerLabel,
         el("div", { className: "d-flex gap-2 align-items-end" }, [
-          this.composerInput,
+          this.composerBoxEl,
           el("div", { className: "d-flex flex-column gap-1" }, [
             attachBtn,
             this.cancelBtn,
@@ -2802,6 +2910,7 @@ export class WorkspaceController {
         if (
           cur &&
           pending?.kind === "plan" &&
+          this.composerChips.length === 0 &&
           shouldShortcutProceed(
             ev,
             this.isMac,
@@ -2816,6 +2925,11 @@ export class WorkspaceController {
         }
       }
       if (ev.key === "Escape" && !document.querySelector("dialog[open]")) {
+        if (this.planExecMenuCleanup) {
+          ev.preventDefault();
+          this.closePlanExecModelMenu();
+          return;
+        }
         if (this.openPopover) {
           ev.preventDefault();
           this.closePopover();
@@ -3766,14 +3880,21 @@ export class WorkspaceController {
       this.discardComposerDraft(sessionId);
     }
     this.sessionComposerText.delete(sessionId);
+    this.sessionComposerChips.delete(sessionId);
+    this.sessionModelsList.delete(sessionId);
+    this.selectedPlanExecModel.delete(sessionId);
     this.sessions.delete(sessionId);
     this.clearSessionDocPaneState(sessionId);
     this.clearSessionDetailsState(sessionId);
     if (this.activeSessionId !== sessionId) return;
+    this.closePlanExecModelMenu();
     this.activeSessionId = "";
     this.composerInput.value = "";
+    this.composerChips = [];
+    this.renderComposerChips();
     this.syncComposerHeight();
     this.operations = [];
+    this.sessionSkills = [];
     this.rightPanel.replacePlanTabs([], null, false);
     this.resetTranscriptView();
     // Re-point Changes/Terminal/gutter at the no-session context so the right
@@ -6052,8 +6173,15 @@ export class WorkspaceController {
       case "plan": {
         const st = planCardState(item.id, cur.items);
         const draftCount = this.getPlanDrafts(cur.handle.sessionId, item.plan.path).length;
-        const busy = cur.activeTurnId ? 1 : 0;
-        return `p:${st}:${busy}:${draftCount}:${item.plan.path}:${item.plan.title.length}:${(item.plan.summary ?? "").length}`;
+        const busy = this.isSessionPlanBusy(cur) ? 1 : 0;
+        const execKey =
+          st === "pending"
+            ? (() => {
+                const ex = this.resolvePlanExecForSession(cur);
+                return `${ex.providerId}/${ex.model}:${ex.isAgentModeOverride ? 1 : 0}:${ex.toolsEnabled ? 1 : 0}`;
+              })()
+            : "";
+        return `p:${st}:${busy}:${draftCount}:${execKey}:${item.plan.path}:${item.plan.title.length}:${(item.plan.summary ?? "").length}`;
       }
       case "plan_proceed":
       case "plan_feedback":
@@ -6452,9 +6580,7 @@ export class WorkspaceController {
   private renderComposerControls(): void {
     const cur = this.getActiveSession();
     const busy = Boolean(cur?.activeTurnId);
-    this.composerInput.placeholder = cur?.handle.status.temporary
-      ? "Temporary chat. Deleted when you close it."
-      : "Ask Sagittarius, reference @file / @skill:, or run a /command (Enter to send, Shift+Enter for newline)";
+    this.composerInput.placeholder = this.composerPlaceholderFor(cur);
     this.cancelBtn.hidden = !busy;
     this.sendBtn.disabled = !cur;
     this.sendBtn.textContent = busy || cur?.pendingOpLabel ? "Queue" : "Send";
@@ -7304,7 +7430,9 @@ export class WorkspaceController {
         model: item.model,
         scope,
       });
+      this.selectedPlanExecModel.delete(cur.handle.sessionId);
       this.applySessionHandleUpdate(res.session, res.notice);
+      void this.refreshSessionModelsList(cur.handle.sessionId);
     } catch (err) {
       this.showToast(`Switch model failed: ${formatError(err)}`, true);
     }
@@ -7338,6 +7466,7 @@ export class WorkspaceController {
           model: item.model,
           scope,
         });
+        this.selectedPlanExecModel.delete(sid);
         cur.handle = { ...sel.session, status: { ...sel.session.status } };
       }
       await rpc.modelsSetting({
@@ -7355,6 +7484,7 @@ export class WorkspaceController {
         live.handle = snap.session;
         this.scheduleRender();
       }
+      void this.refreshSessionModelsList(sid);
     } catch (err) {
       this.showToast(`Set reasoning effort failed: ${formatError(err)}`, true);
     }
@@ -7655,6 +7785,74 @@ export class WorkspaceController {
     }
   }
 
+  private composerPlaceholderFor(cur: SessionViewState | null | undefined): string {
+    if (this.composerChips.length > 0) {
+      const primary = this.composerChips.find((c) => c.kind === "command");
+      if (primary?.modeTarget === "plan") return "Describe what to plan (or press Enter to switch to Plan mode)...";
+      if (primary?.modeTarget === "ask") return "Ask a read-only question (or press Enter to switch to Ask mode)...";
+      if (primary?.modeTarget === "debug") return "Describe what to debug (or press Enter to switch to Debug mode)...";
+      if (primary?.modeTarget === "agent") return "Describe what to build (or press Enter to switch to Agent mode)...";
+      if (primary?.isBang) return "Enter shell command to run...";
+      if (primary?.op.startsWith("grill")) return "Enter a topic to grill on...";
+      if (primary?.op.startsWith("goal")) return "Describe the autonomous goal objective...";
+      if (primary) return `Enter arguments for /${primary.op}...`;
+      return "Ask or instruct using selected skills...";
+    }
+    return cur?.handle.status.temporary
+      ? "Temporary chat. Deleted when you close it."
+      : "Ask Sagittarius, reference @file / @skill:, or run a /command (Enter to send, Shift+Enter for newline)";
+  }
+
+  private renderComposerChips(): void {
+    clearNode(this.composerChipsEl);
+    this.composerChipsEl.hidden = this.composerChips.length === 0;
+    this.composerBoxEl.classList.toggle("has-chips", this.composerChips.length > 0);
+    for (const chip of this.composerChips) {
+      const removeBtn = el("button", {
+        className: "sag-slash-chip-remove",
+        text: "×",
+        attrs: {
+          type: "button",
+          "aria-label": `Remove ${chip.label}`,
+          title: `Remove ${chip.label}`,
+        },
+      });
+      removeBtn.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        this.composerChips = removeComposerChip(this.composerChips, chip.id);
+        if (this.activeSessionId) {
+          this.sessionComposerChips.set(this.activeSessionId, [...this.composerChips]);
+        }
+        this.renderComposerChips();
+        this.composerInput.focus();
+      });
+
+      const pill = el(
+        "span",
+        {
+          className: `sag-slash-chip is-${chip.kind}${chip.modeTarget ? ` is-mode-${chip.modeTarget}` : ""}`,
+          attrs: { role: "listitem" },
+        },
+        [
+          createSlashIconSvg(chip.icon, "sag-slash-chip-icon"),
+          el("span", { className: "sag-slash-chip-label", text: chip.label }),
+          removeBtn,
+        ],
+      );
+      this.composerChipsEl.appendChild(pill);
+    }
+    this.composerInput.placeholder = this.composerPlaceholderFor(this.getActiveSession());
+  }
+
+  private clearComposerChips(sessionId?: string): void {
+    this.composerChips = [];
+    const sid = sessionId ?? this.activeSessionId;
+    if (sid) {
+      this.sessionComposerChips.set(sid, []);
+    }
+    this.renderComposerChips();
+  }
+
   private onComposerInput(): void {
     const cur = this.getActiveSession();
     if (!cur) {
@@ -7673,11 +7871,40 @@ export class WorkspaceController {
       return;
     }
 
+    // Unified `/` popup searches built-in slash commands, `/run`, and enabled skills locally.
+    if (isSlash && !hasAtMention) {
+      const items = rankSlashPopupItems(
+        trimmed,
+        this.operations,
+        this.sessionSkills,
+        this.sessionSkillsEnabled,
+        this.composerChips,
+        14,
+      );
+      if (items.length > 0) {
+        this.completeSeq++; // cancel any in-flight RPC completion
+        this.completionMode = "slash";
+        this.slashPopupItems = items;
+        this.completions = [];
+        this.completionIndex = 0;
+        this.renderCompletions();
+        return;
+      }
+      // No local command/skill match: fall back to daemon argument completion
+      // only when the user typed spaces (e.g. "/theme g", "/chat resume ").
+      if (!trimmed.includes(" ")) {
+        this.hideCompletions();
+        return;
+      }
+    }
+
     const reqSeq = ++this.completeSeq;
     void rpc
       .complete(cur.handle.sessionId, val, cursor)
       .then((res) => {
         if (reqSeq !== this.completeSeq) return;
+        this.completionMode = "at";
+        this.slashPopupItems = [];
         this.completions = res.items ?? [];
         this.completionReplaceFrom = res.replaceFrom ?? 0;
         this.completionIndex = 0;
@@ -7690,12 +7917,57 @@ export class WorkspaceController {
 
   private renderCompletions(): void {
     clearNode(this.completionsEl);
+    if (this.completionMode === "slash") {
+      if (this.slashPopupItems.length === 0) {
+        this.completionsEl.hidden = true;
+        return;
+      }
+      this.completionsEl.hidden = false;
+      this.slashPopupItems.slice(0, 14).forEach((item, idx) => {
+        const selected = idx === this.completionIndex;
+        const nameEl = el("span", { className: "sag-comp-name" });
+        appendHighlightedText(nameEl, item.label, item.nameMatch);
+
+        const descEl = el("span", { className: "sag-comp-desc" });
+        appendDescSnippet(descEl, item.descSnippet);
+
+        const b = el(
+          "button",
+          {
+            className: "sag-completion-item sag-comp-row",
+            attrs: {
+              type: "button",
+              role: "option",
+              "aria-selected": selected ? "true" : "false",
+            },
+          },
+          [
+            createSlashIconSvg(item.icon, "sag-comp-icon"),
+            nameEl,
+            descEl,
+          ],
+        );
+        b.addEventListener("mousedown", (ev) => {
+          ev.preventDefault();
+        });
+        b.addEventListener("click", () => {
+          this.acceptCompletion(idx);
+        });
+        this.completionsEl.appendChild(b);
+        if (selected) {
+          b.scrollIntoView({ block: "nearest" });
+        }
+      });
+      return;
+    }
+
     if (this.completions.length === 0) {
       this.completionsEl.hidden = true;
       return;
     }
     this.completionsEl.hidden = false;
     this.completions.slice(0, 14).forEach((item, idx) => {
+      const selected = idx === this.completionIndex;
       const b = el(
         "button",
         {
@@ -7704,7 +7976,7 @@ export class WorkspaceController {
           attrs: {
             type: "button",
             role: "option",
-            "aria-selected": idx === this.completionIndex ? "true" : "false",
+            "aria-selected": selected ? "true" : "false",
           },
         },
         [
@@ -7715,19 +7987,57 @@ export class WorkspaceController {
           }),
         ],
       );
+      b.addEventListener("mousedown", (ev) => {
+        ev.preventDefault();
+      });
       b.addEventListener("click", () => {
         this.acceptCompletion(idx);
       });
       this.completionsEl.appendChild(b);
+      if (selected) {
+        b.scrollIntoView({ block: "nearest" });
+      }
     });
   }
 
   private hideCompletions(): void {
     this.completions = [];
+    this.slashPopupItems = [];
     this.completionsEl.hidden = true;
   }
 
   private acceptCompletion(idx: number): void {
+    if (this.completionMode === "slash") {
+      const item = this.slashPopupItems[idx];
+      if (!item) return;
+      this.hideCompletions();
+      if (item.behavior === "immediate") {
+        const cur = this.getActiveSession();
+        if (cur?.activeTurnId && !opAllowedMidTurn(item.op, this.operations)) {
+          this.showToast(`Wait for the current turn to finish before running /${item.op}.`, true);
+          return;
+        }
+        this.composerInput.value = "";
+        this.syncComposerHeight();
+        this.noteActiveComposerChanged();
+        this.composerInput.focus();
+        void this.invokeSlashOp(item.op, "");
+        return;
+      }
+
+      const chip = popupItemToChip(item);
+      this.composerChips = addComposerChip(this.composerChips, chip);
+      if (this.activeSessionId) {
+        this.sessionComposerChips.set(this.activeSessionId, [...this.composerChips]);
+      }
+      this.composerInput.value = "";
+      this.renderComposerChips();
+      this.syncComposerHeight();
+      this.noteActiveComposerChanged();
+      this.composerInput.focus();
+      return;
+    }
+
     const item = this.completions[idx];
     if (!item) return;
     const val = this.composerInput.value;
@@ -7745,8 +8055,10 @@ export class WorkspaceController {
   }
 
   private onComposerKeyDown(ev: KeyboardEvent): void {
-    if (!this.completionsEl.hidden && this.completions.length > 0) {
-      const visibleCount = Math.min(14, this.completions.length);
+    const activeCount =
+      this.completionMode === "slash" ? this.slashPopupItems.length : this.completions.length;
+    if (!this.completionsEl.hidden && activeCount > 0) {
+      const visibleCount = Math.min(14, activeCount);
       if (ev.key === "ArrowDown") {
         ev.preventDefault();
         this.completionIndex = (this.completionIndex + 1) % visibleCount;
@@ -7783,30 +8095,47 @@ export class WorkspaceController {
       const start = this.composerInput.selectionStart ?? 0;
       const end = this.composerInput.selectionEnd ?? 0;
       if (
+        ev.key === "Backspace" &&
+        start === 0 &&
+        end === 0 &&
+        this.composerChips.length > 0
+      ) {
+        ev.preventDefault();
+        this.composerChips = this.composerChips.slice(0, -1);
+        if (this.activeSessionId) {
+          this.sessionComposerChips.set(this.activeSessionId, [...this.composerChips]);
+        }
+        this.renderComposerChips();
+        return;
+      }
+      if (
         ev.key === "ArrowUp" &&
         start === end &&
         !val.slice(0, start).includes("\n")
       ) {
         const cur = this.getActiveSession();
-        if (val === "" && cur && cur.queued.length > 0) {
+        if (val === "" && this.composerChips.length === 0 && cur && cur.queued.length > 0) {
           ev.preventDefault();
           this.editQueued(cur);
           return;
         }
-        const prev = this.inputHistory.up(val);
-        if (prev !== null) {
-          ev.preventDefault();
-          this.composerInput.value = prev;
-          this.composerInput.setSelectionRange(prev.length, prev.length);
-          this.syncComposerHeight();
-          this.noteActiveComposerChanged();
-          return;
+        if (this.composerChips.length === 0) {
+          const prev = this.inputHistory.up(val);
+          if (prev !== null) {
+            ev.preventDefault();
+            this.composerInput.value = prev;
+            this.composerInput.setSelectionRange(prev.length, prev.length);
+            this.syncComposerHeight();
+            this.noteActiveComposerChanged();
+            return;
+          }
         }
       }
       if (
         ev.key === "ArrowDown" &&
         start === end &&
-        !val.slice(end).includes("\n")
+        !val.slice(end).includes("\n") &&
+        this.composerChips.length === 0
       ) {
         const next = this.inputHistory.down(val);
         if (next !== null) {
@@ -7825,6 +8154,7 @@ export class WorkspaceController {
     if (
       cur &&
       pending?.kind === "plan" &&
+      this.composerChips.length === 0 &&
       shouldShortcutProceed(
         ev,
         this.isMac,
@@ -7915,11 +8245,104 @@ export class WorkspaceController {
 
     const raw = this.composerInput.value;
     const trimmed = raw.trim();
-    if (!trimmed && this.attachedImages.length === 0) return;
+    const activeChips = [...this.composerChips];
+    if (!trimmed && this.attachedImages.length === 0 && activeChips.length === 0) return;
 
     this.hideCompletions();
     if (trimmed) {
       this.inputHistory.record(trimmed);
+    }
+
+    // Inline command and skill chips inside .sag-composer-box route here.
+    if (activeChips.length > 0) {
+      const sub = buildChipSubmission(activeChips, raw, this.attachedImages.length > 0);
+      if (sub.kind === "empty") return;
+      if (sub.kind === "error") {
+        this.showToast(sub.message);
+        return;
+      }
+      if (sub.kind === "mode_only") {
+        if (cur.activeTurnId && !opAllowedMidTurn("mode", this.operations)) {
+          this.showToast(`Wait for the current turn to finish before switching to /${sub.modeTarget}.`, true);
+          return;
+        }
+        this.clearComposerChips(cur.handle.sessionId);
+        this.composerInput.value = "";
+        this.syncComposerHeight();
+        this.noteActiveComposerChanged();
+        await this.invokeSlashOp("mode", sub.modeTarget);
+        return;
+      }
+      if (sub.kind === "mode_and_prompt") {
+        if (cur.handle.mode.toLowerCase() !== sub.modeTarget) {
+          if (cur.activeTurnId || cur.pendingOpLabel) {
+            this.showToast(`Wait for the current turn to finish before switching to /${sub.modeTarget}.`, true);
+            return;
+          }
+          const switched = await this.invokeSlashOp("mode", sub.modeTarget);
+          if (!switched) {
+            return;
+          }
+        }
+        const imgs = [...this.attachedImages];
+        this.clearComposerChips(cur.handle.sessionId);
+        this.composerInput.value = "";
+        this.attachedImages = [];
+        this.syncComposerHeight();
+        this.sessionComposerText.set(cur.handle.sessionId, "");
+        if (cur.activeTurnId || cur.pendingOpLabel) {
+          cur.queued.push({ text: sub.text, images: imgs });
+          this.scheduleComposerDraftSync(cur.handle.sessionId);
+          this.renderComposerControls();
+          return;
+        }
+        this.scheduleComposerDraftSync(cur.handle.sessionId);
+        await this.sendPrompt(cur, { text: sub.text, images: imgs }, sub.text);
+        return;
+      }
+      if (sub.kind === "slash_op") {
+        if (cur.activeTurnId && !opAllowedMidTurn(sub.op, this.operations)) {
+          this.showToast(`Wait for the current turn to finish before running /${sub.op}.`, true);
+          return;
+        }
+        this.clearComposerChips(cur.handle.sessionId);
+        this.composerInput.value = "";
+        this.syncComposerHeight();
+        this.noteActiveComposerChanged();
+        await this.invokeSlashOp(sub.op, sub.args);
+        return;
+      }
+      if (sub.kind === "bang") {
+        this.clearComposerChips(cur.handle.sessionId);
+        this.composerInput.value = "";
+        this.syncComposerHeight();
+        this.sessionComposerText.set(cur.handle.sessionId, "");
+        if (cur.activeTurnId || cur.pendingOpLabel) {
+          cur.queued.push({ text: sub.text, images: [] });
+          this.scheduleComposerDraftSync(cur.handle.sessionId);
+          this.renderComposerControls();
+          return;
+        }
+        this.scheduleComposerDraftSync(cur.handle.sessionId);
+        await this.sendPrompt(cur, { text: sub.text, images: [] }, sub.text);
+        return;
+      }
+      // Skill chips only -> normal prompt with @skill:<name> prefixes.
+      const imgs = [...this.attachedImages];
+      this.clearComposerChips(cur.handle.sessionId);
+      this.composerInput.value = "";
+      this.attachedImages = [];
+      this.syncComposerHeight();
+      this.sessionComposerText.set(cur.handle.sessionId, "");
+      if (cur.activeTurnId || cur.pendingOpLabel) {
+        cur.queued.push({ text: sub.text, images: imgs });
+        this.scheduleComposerDraftSync(cur.handle.sessionId);
+        this.renderComposerControls();
+        return;
+      }
+      this.scheduleComposerDraftSync(cur.handle.sessionId);
+      await this.sendPrompt(cur, { text: sub.text, images: imgs }, sub.text);
+      return;
     }
 
     // /run <cmd> is a bang alias (slash.IsBangInput), not a slash.Registry op.
@@ -8077,6 +8500,7 @@ export class WorkspaceController {
     const prev = this.sessionComposerText.get(sessionId) ?? "";
     const curVal = this.composerInput.value;
     this.sessionComposerText.set(sessionId, curVal);
+    this.sessionComposerChips.set(sessionId, [...this.composerChips]);
     if (curVal !== prev) {
       this.scheduleComposerDraftSync(sessionId);
     }
@@ -8084,17 +8508,21 @@ export class WorkspaceController {
 
   private restoreInMemoryComposerText(prevSessionId: string, nextSessionId: string): void {
     if (prevSessionId === nextSessionId) return;
+    this.closePlanExecModelMenu();
     if (prevSessionId === "") {
       // Initial attach: keep anything the user already started typing while
       // the session spun up, and bind it to nextSessionId.
-      if (this.composerInput.value !== "") {
+      if (this.composerInput.value !== "" || this.composerChips.length > 0) {
         this.sessionComposerText.set(nextSessionId, this.composerInput.value);
+        this.sessionComposerChips.set(nextSessionId, [...this.composerChips]);
         this.scheduleComposerDraftSync(nextSessionId);
         return;
       }
     }
     const saved = this.sessionComposerText.get(nextSessionId) ?? "";
     this.composerInput.value = saved;
+    this.composerChips = [...(this.sessionComposerChips.get(nextSessionId) ?? [])];
+    this.renderComposerChips();
     this.syncComposerHeight();
   }
 
@@ -8543,6 +8971,251 @@ export class WorkspaceController {
     if (!cur || !viewer || viewer.sessionId !== cur.handle.sessionId) return;
     const ro = this.planReadOnlyLabelForPath(cur, viewer.path);
     viewer.setSessionStatus(ro, this.isSessionPlanBusy(cur));
+    viewer.refreshFooter();
+  }
+
+  private resolvePlanExecForSession(cur: SessionViewState): ResolvedPlanExecModel {
+    const sid = cur.handle.sessionId;
+    return resolvePlanExecSelection(
+      this.sessionModelsList.get(sid) ?? null,
+      this.selectedPlanExecModel.get(sid) ?? null,
+      cur.handle.status.provider ?? "",
+      cur.handle.status.model ?? "",
+    );
+  }
+
+  private closePlanExecModelMenu(): void {
+    if (this.planExecMenuCleanup) {
+      const cleanup = this.planExecMenuCleanup;
+      this.planExecMenuCleanup = null;
+      this.planExecMenuAnchor = null;
+      cleanup();
+    }
+  }
+
+  private openPlanExecModelMenu(sessionId: string, anchor: HTMLElement): void {
+    if (this.planExecMenuAnchor === anchor && this.planExecMenuCleanup) {
+      this.closePlanExecModelMenu();
+      return;
+    }
+    this.closePopover();
+    this.closePlanExecModelMenu();
+
+    const state = this.sessions.get(sessionId);
+    if (!state) return;
+
+    const menu = el("div", {
+      className: "sag-plan-model-menu",
+      attrs: { role: "menu", "aria-label": "Select plan execution model" },
+    });
+    const searchInput = el("input", {
+      className: "form-control form-control-sm sag-popover-search",
+      attrs: {
+        type: "search",
+        placeholder: "Filter execution models...",
+        "aria-label": "Filter execution models",
+        autocomplete: "off",
+      },
+    }) as HTMLInputElement;
+    const listEl = el("div", { className: "sag-plan-model-list" });
+    menu.append(
+      el("div", { className: "sag-plan-model-menu-header" }, [searchInput]),
+      listEl,
+    );
+
+    let disposed = false;
+    let currentData: ModelsListResult | null = this.sessionModelsList.get(sessionId) ?? null;
+
+    const positionMenu = (): void => {
+      if (disposed || !anchor.isConnected) return;
+      const rect = anchor.getBoundingClientRect();
+      const menuWidth = Math.min(340, Math.max(260, window.innerWidth - 16));
+      menu.style.width = `${menuWidth}px`;
+      const left = Math.max(8, Math.min(rect.left, window.innerWidth - menuWidth - 8));
+      menu.style.left = `${Math.round(left)}px`;
+
+      const menuH = menu.offsetHeight || 280;
+      const spaceAbove = rect.top - 12;
+      const spaceBelow = window.innerHeight - rect.bottom - 12;
+      if (spaceAbove >= menuH || spaceAbove > spaceBelow) {
+        const top = Math.max(8, rect.top - menuH - 6);
+        menu.style.top = `${Math.round(top)}px`;
+      } else {
+        const top = Math.min(window.innerHeight - menuH - 8, rect.bottom + 6);
+        menu.style.top = `${Math.round(Math.max(8, top))}px`;
+      }
+    };
+
+    const renderRows = (): void => {
+      clearNode(listEl);
+      const liveState = this.sessions.get(sessionId);
+      if (!liveState) return;
+      if (!currentData) {
+        listEl.appendChild(
+          el("div", { className: "small text-body-secondary px-2 py-2", text: "Loading models..." }),
+        );
+        positionMenu();
+        return;
+      }
+
+      const resolved = this.resolvePlanExecForSession(liveState);
+      const items = filterPlanExecModels(currentData.models, searchInput.value);
+      if (items.length === 0) {
+        listEl.appendChild(
+          el("div", {
+            className: "small text-body-secondary px-2 py-2",
+            text: currentData.models.length === 0
+              ? "No active models. Activate models in Settings -> Providers."
+              : "No matching models.",
+          }),
+        );
+        positionMenu();
+        return;
+      }
+
+      const defaultProv = (
+        currentData.agentTargetProviderId || currentData.currentProviderId || ""
+      ).toLowerCase();
+      const defaultModel = currentData.agentTargetModel || currentData.currentModel || "";
+
+      for (const item of items) {
+        const toolsOn = item.toolsEnabled !== false;
+        const isSelected =
+          item.providerId.toLowerCase() === resolved.providerId.toLowerCase() &&
+          item.model === resolved.model;
+        const isDefaultTarget =
+          item.providerId.toLowerCase() === defaultProv && item.model === defaultModel;
+
+        const badges: HTMLElement[] = [];
+        if (isDefaultTarget) {
+          badges.push(
+            el("span", {
+              className: "sag-plan-model-row-badge",
+              text: currentData.agentTargetFromMode ? "agent mode" : "default",
+            }),
+          );
+        }
+        if (!toolsOn) {
+          badges.push(
+            el("span", {
+              className: "sag-plan-model-row-badge is-warn",
+              text: "Tools off",
+            }),
+          );
+        } else if (item.switchWarning) {
+          badges.push(
+            el("span", {
+              className: "sag-plan-model-row-badge is-warn",
+              text: "Cache reset",
+              attrs: { title: item.switchWarning },
+            }),
+          );
+        }
+
+        const labelText = item.displayId ? `${item.displayId}/${item.model}` : item.model;
+        const rowChildren: HTMLElement[] = [
+          el("span", { className: "sag-plan-model-row-check", text: isSelected ? "✓" : "" }),
+          el("span", { className: "sag-plan-model-row-name text-truncate", text: labelText }),
+        ];
+        if (badges.length > 0) {
+          rowChildren.push(el("span", { className: "sag-plan-model-row-badges" }, badges));
+        }
+
+        const row = el(
+          "button",
+          {
+            className: `sag-plan-model-row${isSelected ? " is-selected" : ""}${toolsOn ? "" : " is-disabled"}`,
+            attrs: {
+              type: "button",
+              role: "menuitemradio",
+              "aria-checked": isSelected ? "true" : "false",
+              title: toolsOn
+                ? (item.switchWarning || labelText)
+                : `${labelText} has client-side tools disabled; enable tools in Providers to execute plans with this model`,
+            },
+          },
+          rowChildren,
+        ) as HTMLButtonElement;
+        row.disabled = !toolsOn;
+        row.addEventListener("click", (ev) => {
+          ev.stopPropagation();
+          if (!toolsOn) return;
+          if (isDefaultTarget) {
+            this.selectedPlanExecModel.set(sessionId, null);
+          } else {
+            this.selectedPlanExecModel.set(sessionId, {
+              providerId: item.providerId,
+              model: item.model,
+            });
+          }
+          this.closePlanExecModelMenu();
+          this.syncActivePlanViewerStatus();
+          this.scheduleRender();
+        });
+        listEl.appendChild(row);
+      }
+      positionMenu();
+    };
+
+    searchInput.addEventListener("input", () => {
+      renderRows();
+    });
+    searchInput.addEventListener("keydown", (ev) => {
+      if (ev.key === "Escape") {
+        ev.preventDefault();
+        ev.stopPropagation();
+        this.closePlanExecModelMenu();
+        anchor.focus();
+        return;
+      }
+      if (ev.key === "Enter") {
+        const firstEnabled = listEl.querySelector<HTMLButtonElement>(
+          ".sag-plan-model-row:not(:disabled)",
+        );
+        if (firstEnabled) {
+          ev.preventDefault();
+          ev.stopPropagation();
+          firstEnabled.click();
+        }
+      }
+    });
+
+    const onDocPointerDown = (ev: MouseEvent): void => {
+      const target = ev.target as Node | null;
+      if (target && (menu.contains(target) || anchor.contains(target))) return;
+      this.closePlanExecModelMenu();
+    };
+    const onResize = (): void => {
+      positionMenu();
+    };
+
+    document.body.appendChild(menu);
+    document.addEventListener("mousedown", onDocPointerDown, true);
+    window.addEventListener("resize", onResize);
+
+    this.planExecMenuAnchor = anchor;
+    this.planExecMenuCleanup = () => {
+      disposed = true;
+      document.removeEventListener("mousedown", onDocPointerDown, true);
+      window.removeEventListener("resize", onResize);
+      menu.remove();
+    };
+
+    renderRows();
+    searchInput.focus({ preventScroll: true });
+
+    // Refresh models/list in background so live switchWarning and recent edits are reflected.
+    void rpc
+      .modelsList(sessionId)
+      .then((fresh) => {
+        this.sessionModelsList.set(sessionId, fresh);
+        if (disposed) return;
+        currentData = fresh;
+        renderRows();
+      })
+      .catch(() => {
+        // Keep cached list if refresh fails transiently.
+      });
   }
 
   private openPlanInPane(cur: SessionViewState, path: string, title: string): void {
@@ -8568,6 +9241,8 @@ export class WorkspaceController {
       busy: this.isSessionPlanBusy(cur),
       getDrafts: () => this.getPlanDrafts(sessionId, path),
       setDrafts: (next) => this.setPlanDrafts(sessionId, path, next),
+      getExecModel: () => this.resolvePlanExecForSession(this.sessions.get(sessionId) ?? cur),
+      onOpenExecModelMenu: (anchor) => this.openPlanExecModelMenu(sessionId, anchor),
       onRespond: (action) => this.respondToPlan(sessionId, path, action),
       onCopyCode: (code) => {
         void rpc
@@ -8615,17 +9290,60 @@ export class WorkspaceController {
       return;
     }
 
+    let execSelection: ResolvedPlanExecModel | null = null;
+    if (action === "proceed") {
+      this.closePlanExecModelMenu();
+      if (state.handle.status.readOnly) {
+        this.showToast(
+          "Read-only mode (/readonly) is active. Turn off read-only mode before executing this plan.",
+          true,
+        );
+        return;
+      }
+      if (!this.sessionModelsList.has(sessionId)) {
+        await this.refreshSessionModelsList(sessionId);
+      }
+      execSelection = this.resolvePlanExecForSession(state);
+      if (!execSelection.toolsEnabled) {
+        this.showToast(
+          `${execSelection.label} has client-side tools disabled. Choose a tool-enabled model or enable tools in Providers.`,
+          true,
+        );
+        return;
+      }
+      if (execSelection.switchWarning) {
+        const ok = await confirmAction({
+          title: "Switch execution model?",
+          body: execSelection.switchWarning,
+          confirmLabel: "Proceed",
+        });
+        if (!ok) return;
+      }
+    }
+
     this.planRespondInFlight.add(sessionId);
     this.syncActivePlanViewerStatus();
     this.scheduleRender();
     try {
-      const res = await rpc.planRespond({
+      const payload: PlanRespondParams = {
         sessionId,
         path,
         action,
-        comments: comments.length > 0 ? comments : undefined,
-      });
+        ...(comments.length > 0 ? { comments } : {}),
+        ...(action === "proceed" &&
+        execSelection &&
+        execSelection.isExplicit &&
+        execSelection.providerId &&
+        execSelection.model
+          ? { providerId: execSelection.providerId, model: execSelection.model }
+          : {}),
+      };
+      const res = await rpc.planRespond(payload);
       this.setPlanDrafts(sessionId, path, []);
+      if (action === "proceed") {
+        this.selectedPlanExecModel.delete(sessionId);
+        void this.refreshSessionModelsList(sessionId);
+      }
       if (res.mode) {
         state.handle.mode = res.mode;
         state.handle.status.mode = res.mode;
@@ -8681,6 +9399,8 @@ export class WorkspaceController {
 
     const actionChildren: HTMLElement[] = [];
     if (status === "pending") {
+      const busy = this.isSessionPlanBusy(cur);
+      const execModel = this.resolvePlanExecForSession(cur);
       const shortcutHint = this.isMac ? "⌘↵" : "Ctrl+↵";
       const proceedBtn = el(
         "button",
@@ -8690,8 +9410,8 @@ export class WorkspaceController {
             type: "button",
             title:
               drafts.length > 0
-                ? "Switch to agent mode and implement with your review comments"
-                : "Switch to agent mode and implement this plan",
+                ? `Switch to agent mode (${execModel.label}) and implement with your review comments`
+                : `Switch to agent mode (${execModel.label}) and implement this plan`,
           },
         },
         [
@@ -8699,11 +9419,48 @@ export class WorkspaceController {
           el("span", { className: "sag-plan-kbd", text: shortcutHint }),
         ],
       ) as HTMLButtonElement;
-      proceedBtn.disabled = this.isSessionPlanBusy(cur);
+      proceedBtn.disabled = busy;
       proceedBtn.addEventListener("click", () => {
         void this.respondToPlan(cur.handle.sessionId, item.plan.path, "proceed");
       });
-      actionChildren.push(proceedBtn);
+
+      const modelBtnChildren: HTMLElement[] = [
+        el("span", { className: "sag-plan-model-prefix", text: "with" }),
+        el("span", { className: "sag-plan-model-label text-truncate", text: execModel.label }),
+      ];
+      if (execModel.isAgentModeOverride) {
+        modelBtnChildren.push(
+          el("span", { className: "sag-plan-model-tag", text: "agent mode" }),
+        );
+      } else if (!execModel.toolsEnabled) {
+        modelBtnChildren.push(
+          el("span", { className: "sag-plan-model-tag is-warn", text: "Tools off" }),
+        );
+      }
+      modelBtnChildren.push(
+        el("span", { className: "sag-plan-model-caret", text: "▾" }),
+      );
+      const modelBtn = el(
+        "button",
+        {
+          className: `btn btn-sm btn-outline-secondary sag-plan-model-btn${execModel.toolsEnabled ? "" : " is-warn"}`,
+          attrs: {
+            type: "button",
+            "aria-haspopup": "menu",
+            title: execModel.toolsEnabled
+              ? `Execute plan with ${execModel.label} (click to choose another model)`
+              : `${execModel.label} has tools disabled; choose another model to execute`,
+          },
+        },
+        modelBtnChildren,
+      ) as HTMLButtonElement;
+      modelBtn.disabled = busy;
+      modelBtn.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        this.openPlanExecModelMenu(cur.handle.sessionId, modelBtn);
+      });
+
+      actionChildren.push(proceedBtn, modelBtn);
 
       if (drafts.length > 0) {
         const commentBadge = btn(

@@ -196,6 +196,8 @@ export interface PlanRespondParams {
   path: string;
   action: "proceed" | "feedback";
   comments?: PlanComment[] | undefined;
+  providerId?: string | undefined;
+  model?: string | undefined;
 }
 
 export interface PlanRespondResult {
@@ -406,6 +408,7 @@ export interface ActiveModelItem {
   displayId: string;
   displayName: string;
   model: string;
+  toolsEnabled?: boolean;
   switchWarning?: string;
   globalSettings?: Record<string, string>;
   projectSettings?: Record<string, string>;
@@ -418,6 +421,9 @@ export interface ActiveModelItem {
 export interface ModelsListResult {
   currentProviderId?: string;
   currentModel?: string;
+  agentTargetProviderId?: string;
+  agentTargetModel?: string;
+  agentTargetFromMode?: boolean;
   projectAvailable: boolean;
   models: ActiveModelItem[];
 }

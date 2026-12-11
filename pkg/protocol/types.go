@@ -357,11 +357,15 @@ type PlanComment struct {
 
 // PlanRespondParams submits either a "proceed" approval (auto-switching to
 // agent mode) or a "feedback" revision request (staying in plan mode).
+// When Action is "proceed", optional ProviderID and Model select a
+// session-ephemeral execution model for agent mode without mutating settings.
 type PlanRespondParams struct {
-	SessionID string        `json:"sessionId"`
-	Path      string        `json:"path"`
-	Action    string        `json:"action"` // "proceed" | "feedback"
-	Comments  []PlanComment `json:"comments,omitempty"`
+	SessionID  string        `json:"sessionId"`
+	Path       string        `json:"path"`
+	Action     string        `json:"action"` // "proceed" | "feedback"
+	Comments   []PlanComment `json:"comments,omitempty"`
+	ProviderID string        `json:"providerId,omitempty"`
+	Model      string        `json:"model,omitempty"`
 }
 
 // PlanRespondResult reports the accepted turn and resulting interaction mode.

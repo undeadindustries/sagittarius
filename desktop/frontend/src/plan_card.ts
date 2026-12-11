@@ -3,7 +3,7 @@
  * internal/planflow.ParseResponse so Go and TypeScript agree on the exact
  * wire format (verified against internal/planflow/testdata/responses.txt).
  */
-import type { PlanCard } from "./types.ts";
+import type { ActiveModelItem, ModelsListResult, PlanCard } from "./types.ts";
 
 export const MAX_PLAN_COMMENTS = 50;
 
@@ -160,4 +160,152 @@ export function shouldShortcutProceed(
   if (composerValue.trim() !== "") return false;
   if (ev.key !== "Enter" || ev.altKey || ev.shiftKey) return false;
   return isMac ? ev.metaKey && !ev.ctrlKey : ev.ctrlKey && !ev.metaKey;
+}
+
+/** Explicit execution model override chosen in a pending plan's model selector. */
+export interface PlanExecModelChoice {
+  providerId: string;
+  model: string;
+}
+
+/**
+ * Resolved execution model displayed on the inline Plan Card and PlanViewer
+ * footer, plus validation metadata used before invoking plan/respond.
+ */
+export interface ResolvedPlanExecModel {
+  providerId: string;
+  displayId: string;
+  model: string;
+  label: string;
+  isExplicit: boolean;
+  isAgentModeOverride: boolean;
+  toolsEnabled: boolean;
+  switchWarning: string;
+}
+
+function sameProvider(a: string, b: string): boolean {
+  return a.trim().toLowerCase() === b.trim().toLowerCase();
+}
+
+function findActiveModelItem(
+  modelsData: ModelsListResult | null,
+  providerId: string,
+  model: string,
+): ActiveModelItem | null {
+  if (!modelsData || !model.trim()) return null;
+  const wantModel = model.trim();
+  const wantProv = providerId.trim().toLowerCase();
+  for (const item of modelsData.models) {
+    if (item.model !== wantModel) continue;
+    if (!wantProv) return item;
+    if (
+      item.providerId.toLowerCase() === wantProv ||
+      item.displayId.toLowerCase() === wantProv
+    ) {
+      return item;
+    }
+  }
+  return null;
+}
+
+function formatPlanModelLabel(displayId: string, model: string): string {
+  const d = displayId.trim();
+  const m = model.trim();
+  if (d && m) return `${d}/${m}`;
+  return m || d || "Default model";
+}
+
+/**
+ * Resolves the model that will execute a pending plan:
+ *   1. An explicit user selection in the Plan Card / PlanViewer dropdown
+ *      (kept only while still present and tool-enabled in modelsData),
+ *   2. The daemon's resolved ModeAgent target (`modes.agent` override if set,
+ *      otherwise the session's agent-mode base/current model),
+ *   3. The live session status provider/model as a fallback before modelsList loads.
+ */
+export function resolvePlanExecSelection(
+  modelsData: ModelsListResult | null,
+  explicit: PlanExecModelChoice | null,
+  fallbackProvider: string,
+  fallbackModel: string,
+): ResolvedPlanExecModel {
+  const hasAgentTarget = Boolean(modelsData?.agentTargetModel?.trim());
+  const defaultProv = (
+    (hasAgentTarget ? modelsData?.agentTargetProviderId : modelsData?.currentProviderId) ??
+    fallbackProvider
+  ).trim();
+  const defaultModel = (
+    (hasAgentTarget ? modelsData?.agentTargetModel : modelsData?.currentModel) ??
+    fallbackModel
+  ).trim();
+  const defaultFromMode = hasAgentTarget && Boolean(modelsData?.agentTargetFromMode);
+
+  if (explicit && explicit.providerId.trim() && explicit.model.trim()) {
+    const matched = findActiveModelItem(modelsData, explicit.providerId, explicit.model);
+    const explicitUsable = !modelsData || (matched !== null && matched.toolsEnabled !== false);
+    if (explicitUsable) {
+      const prov = matched?.providerId ?? explicit.providerId.trim();
+      const disp = matched?.displayId ?? prov;
+      const mod = matched?.model ?? explicit.model.trim();
+      const matchesDefault =
+        sameProvider(prov, defaultProv) && mod === defaultModel;
+      return {
+        providerId: prov,
+        displayId: disp,
+        model: mod,
+        label: formatPlanModelLabel(disp, mod),
+        isExplicit: !matchesDefault,
+        isAgentModeOverride: matchesDefault && defaultFromMode,
+        toolsEnabled: matched ? matched.toolsEnabled !== false : true,
+        switchWarning: matched?.switchWarning ?? "",
+      };
+    }
+  }
+
+  const defItem = findActiveModelItem(modelsData, defaultProv, defaultModel);
+  const prov = defItem?.providerId ?? defaultProv;
+  const disp = defItem?.displayId ?? defaultProv;
+  return {
+    providerId: prov,
+    displayId: disp,
+    model: defaultModel,
+    label: formatPlanModelLabel(disp, defaultModel),
+    isExplicit: false,
+    isAgentModeOverride: defaultFromMode,
+    toolsEnabled: defItem ? defItem.toolsEnabled !== false : true,
+    switchWarning: defItem?.switchWarning ?? "",
+  };
+}
+
+/**
+ * Sorts and filters activated models for the Plan Execution selector.
+ * Tool-capable models always appear ahead of `toolsEnabled === false` models.
+ */
+export function filterPlanExecModels(
+  models: readonly ActiveModelItem[],
+  query: string,
+): ActiveModelItem[] {
+  const tokens = query
+    .trim()
+    .toLowerCase()
+    .split(/\s+/)
+    .filter((t) => t !== "");
+
+  const filtered =
+    tokens.length === 0
+      ? [...models]
+      : models.filter((m) => {
+          const hay = `${m.displayId}/${m.model} ${m.displayName} ${m.providerId}`.toLowerCase();
+          return tokens.every((tok) => hay.includes(tok));
+        });
+
+  filtered.sort((a, b) => {
+    const aOn = a.toolsEnabled !== false ? 0 : 1;
+    const bOn = b.toolsEnabled !== false ? 0 : 1;
+    if (aOn !== bOn) return aOn - bOn;
+    const dCmp = a.displayId.localeCompare(b.displayId, undefined, { sensitivity: "base" });
+    if (dCmp !== 0) return dCmp;
+    return a.model.localeCompare(b.model, undefined, { sensitivity: "base" });
+  });
+  return filtered;
 }

@@ -2268,6 +2268,202 @@ func (h *appHooks) ForkSession() (string, string, error) {
 	return h.app.runner.ForkSession()
 }
 
+// ErrPlanExecRejected marks client-correctable validation or policy errors
+// when approving a pending plan (e.g., unknown execution model or a provider
+// with client-side tools disabled) so RPC layers can map them to invalid params.
+var ErrPlanExecRejected = errors.New("plan execution rejected")
+
+// ProviderToolsEnabled reports whether client-side workspace tools are enabled
+// for providerID under the current merged settings.
+func (a *App) ProviderToolsEnabled(providerID string) bool {
+	if a == nil {
+		return true
+	}
+	var s *config.Settings
+	if a.docs != nil {
+		s = a.docs.Merged()
+	}
+	if s == nil {
+		s = a.effectiveSettings()
+	}
+	if s == nil {
+		return true
+	}
+	id := config.NormalizeProviderID(providerID)
+	if id == "" {
+		id = config.NormalizeProviderID(s.ActiveProvider())
+	}
+	if id == "" {
+		return true
+	}
+	ep, err := provider.ResolveEndpointForProvider(s, id)
+	if err != nil {
+		if inst := s.ProviderInstance(id); inst != nil && inst.EnableTools != nil {
+			return *inst.EnableTools
+		}
+		return true
+	}
+	return ep.ToolsEnabled
+}
+
+// ResolveAgentExecutionTarget returns the (providerID, model) pair that
+// ModeAgent will use when executing an approved plan, along with whether that
+// target comes from an explicit sagittarius.modes.agent override.
+func (a *App) ResolveAgentExecutionTarget() (providerID, model string, fromMode bool) {
+	if a == nil {
+		return "", "", false
+	}
+	eff := a.effectiveSettings()
+	if a.runner != nil {
+		if a.runner.ModelPinned() {
+			p := config.NormalizeProviderID(a.runner.ActiveProviderID())
+			if p == "" && eff != nil {
+				p = config.NormalizeProviderID(eff.ActiveProvider())
+			}
+			return p, a.runner.Model(), false
+		}
+		if override := a.runner.AgentExecModelOverride(); override != "" {
+			p := config.NormalizeProviderID(a.runner.ActiveProviderID())
+			if p == "" && eff != nil {
+				p = config.NormalizeProviderID(eff.ActiveProvider())
+			}
+			return p, override, false
+		}
+	}
+
+	var merged *config.Settings
+	if a.docs != nil {
+		merged = a.docs.Merged()
+	}
+	if merged == nil {
+		merged = a.deps.Settings
+	}
+	if merged == nil {
+		merged = eff
+	}
+
+	var sag *config.SagittariusSettings
+	if merged != nil {
+		sag = merged.Sagittarius
+	}
+	modeProv, modeModel := modes.ResolveModeOverride(modes.ModeAgent, sag)
+	modeProv = config.NormalizeProviderID(modeProv)
+
+	targetProvider := modeProv
+	if targetProvider == "" {
+		targetProvider = a.baseProvider()
+	}
+	if targetProvider == "" && merged != nil {
+		targetProvider = config.NormalizeProviderID(merged.ActiveProvider())
+	}
+	if targetProvider == "" && eff != nil {
+		targetProvider = config.NormalizeProviderID(eff.ActiveProvider())
+	}
+
+	providerDefault := ""
+	if merged != nil && targetProvider != "" {
+		if ep, err := provider.ResolveEndpointForProvider(merged, targetProvider); err == nil {
+			providerDefault = ep.Model
+		}
+	}
+	resolved := modes.ResolveModel(modes.ModeAgent, sag, targetProvider, providerDefault)
+	fromMode = modeProv != "" || modeModel != ""
+	return targetProvider, resolved, fromMode
+}
+
+// SwitchToAgentForPlan transitions the session into ModeAgent to execute an
+// approved plan, optionally applying a session-ephemeral (providerID, model)
+// override without mutating settings.json. It rejects providers whose
+// client-side tools are disabled and returns a rollback function that restores
+// the prior mode, provider, pin state, and ephemeral override if starting the
+// execution turn fails.
+func (a *App) SwitchToAgentForPlan(ctx context.Context, providerID, model string) (func(context.Context), error) {
+	if a == nil || a.runner == nil || a.deps.Hooks == nil {
+		return nil, fmt.Errorf("runner not available")
+	}
+	providerID = config.NormalizeProviderID(providerID)
+	model = strings.TrimSpace(model)
+	if (providerID == "") != (model == "") {
+		return nil, fmt.Errorf("%w: providerId and model must both be set or both be empty", ErrPlanExecRejected)
+	}
+
+	prevMode := a.runner.InteractionMode()
+	prevRuntime := a.runtimeProvider()
+	prevAgentOverride := a.runner.AgentExecModelOverride()
+	prevPinned := a.runner.ModelPinned()
+	prevProvider := config.NormalizeProviderID(a.runner.ActiveProviderID())
+	prevModel := a.runner.Model()
+
+	restore := func(rctx context.Context) {
+		a.runner.SetAgentExecModelOverride(prevAgentOverride)
+		a.runner.restoreModelPin(prevPinned, prevModel)
+		a.setRuntimeProvider(prevRuntime)
+		a.runner.SetInteractionMode(prevMode)
+		if _, _, err := a.deps.Hooks.RebuildRunner(rctx); err != nil {
+			slog.Warn("rollback plan execution switch failed", "error", err)
+		}
+	}
+
+	if providerID == "" {
+		targetProv, _, _ := a.ResolveAgentExecutionTarget()
+		if targetProv != "" && !a.ProviderToolsEnabled(targetProv) {
+			return nil, fmt.Errorf("%w: provider %q has client-side tools disabled; enable tools or choose another execution model", ErrPlanExecRejected, config.ProviderDisplayID(targetProv))
+		}
+		if prevMode != modes.ModeAgent {
+			if _, err := a.SetInteractionMode(ctx, modes.ModeAgent); err != nil {
+				return nil, fmt.Errorf("switch to agent mode: %w", err)
+			}
+		}
+		if !a.runner.ToolsEnabled() {
+			restore(ctx)
+			return nil, fmt.Errorf("%w: active provider has client-side tools disabled; enable tools or choose another execution model", ErrPlanExecRejected)
+		}
+		if curProv := config.NormalizeProviderID(a.runner.ActiveProviderID()); (prevProvider != "" && prevProvider != curProv) || (prevModel != "" && prevModel != a.runner.Model()) {
+			a.runner.ResetModelScopedTelemetry()
+		}
+		return restore, nil
+	}
+
+	var merged *config.Settings
+	if a.docs != nil {
+		merged = a.docs.Merged()
+	}
+	if merged == nil {
+		merged = a.effectiveSettings()
+	}
+	normProv, normModel, err := provider.ValidateModelSelection(merged, providerID, model)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrPlanExecRejected, err)
+	}
+	if !a.ProviderToolsEnabled(normProv) {
+		return nil, fmt.Errorf("%w: provider %q has client-side tools disabled; enable tools or choose another execution model", ErrPlanExecRejected, config.ProviderDisplayID(normProv))
+	}
+
+	base := a.baseProvider()
+	nextRuntime := ""
+	if normProv != base {
+		nextRuntime = normProv
+	}
+	a.runner.UnpinModel()
+	a.runner.SetAgentExecModelOverride(normModel)
+	a.setRuntimeProvider(nextRuntime)
+	a.runner.SetInteractionMode(modes.ModeAgent)
+
+	_, resolvedModel, err := a.deps.Hooks.RebuildRunner(ctx)
+	if err != nil {
+		restore(ctx)
+		return nil, fmt.Errorf("switch to execution model %s/%s: %w", config.ProviderDisplayID(normProv), normModel, err)
+	}
+	if !a.runner.ToolsEnabled() {
+		restore(ctx)
+		return nil, fmt.Errorf("%w: provider %q has client-side tools disabled; enable tools or choose another execution model", ErrPlanExecRejected, config.ProviderDisplayID(normProv))
+	}
+	if (prevProvider != "" && prevProvider != normProv) || (prevModel != "" && prevModel != resolvedModel) {
+		a.runner.ResetModelScopedTelemetry()
+	}
+	return restore, nil
+}
+
 // SetInteractionMode switches the active interaction mode using the same
 // per-mode provider and model routing as the /mode slash command.
 func (a *App) SetInteractionMode(ctx context.Context, mode modes.Mode) (string, error) {
@@ -2280,6 +2476,13 @@ func (a *App) SetInteractionMode(ctx context.Context, mode modes.Mode) (string, 
 func (h *appHooks) SetInteractionMode(ctx context.Context, mode modes.Mode) (string, error) {
 	if h.app == nil || h.app.runner == nil {
 		return "", fmt.Errorf("runner not available")
+	}
+
+	// Leaving ModeAgent clears any session-ephemeral plan-execution model
+	// override so future mode switches resolve from configured mode routing.
+	prevAgentOverride := h.app.runner.AgentExecModelOverride()
+	if mode != modes.ModeAgent && prevAgentOverride != "" {
+		h.app.runner.SetAgentExecModelOverride("")
 	}
 
 	// While a CLI --model pin is active, mode switches keep the pinned
@@ -2320,6 +2523,7 @@ func (h *appHooks) SetInteractionMode(ctx context.Context, mode modes.Mode) (str
 			h.app.setRuntimeProvider(nextRuntime)
 			if _, _, err := h.RebuildRunner(ctx); err != nil {
 				h.app.setRuntimeProvider(prevRuntime)
+				h.app.runner.SetAgentExecModelOverride(prevAgentOverride)
 				return "", fmt.Errorf("mode %s: rebuild runner: %w", mode.String(), err)
 			}
 		}
@@ -2602,8 +2806,11 @@ func (a *App) selectLiveModel(ctx context.Context, providerID, model string, sco
 	}
 
 	a.setProvidersState(providerID, "")
-	if a.runner != nil && (model != "" || (prevProvider != "" && prevProvider != providerID)) {
-		a.runner.UnpinModel()
+	if a.runner != nil {
+		a.runner.SetAgentExecModelOverride("")
+		if model != "" || (prevProvider != "" && prevProvider != providerID) {
+			a.runner.UnpinModel()
+		}
 	}
 
 	_, resolvedModel, err = a.deps.Hooks.RebuildRunner(ctx)
