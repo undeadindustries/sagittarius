@@ -119,9 +119,12 @@ func resolveLocalBuildFrom(exe, selfGOOS, selfGOARCH string, want localBuildTarg
 	return "", searched, fmt.Errorf("%w for %s/%s version %s", ErrLocalBuildNotFound, want.goos, want.goarch, ver)
 }
 
-// validateCompanion checks the embedded Go build info of path: GOOS, GOARCH,
-// and the stamped version must all match, otherwise uploading it would leave
-// the host on a different build than the client.
+// validateCompanion checks the embedded Go build info of path: GOOS and GOARCH
+// must match, and the stamped version must equal ver or be a strictly newer
+// build on the same major version (for example, when `make desktop-app` rebuilt
+// the app bundle while an older daemon process is still running). Stale (older)
+// or incomparable companions are rejected so an outdated binary is never
+// uploaded to a remote host.
 func validateCompanion(path, goos, goarch, ver string) error {
 	info, err := buildinfo.ReadFile(path)
 	if err != nil {
@@ -137,10 +140,29 @@ func validateCompanion(path, goos, goarch, ver string) error {
 	if got := settings["GOARCH"]; got != goarch {
 		return fmt.Errorf("%s: GOARCH is %q, want %q", path, got, goarch)
 	}
-	if got := stampedVersion(settings["-ldflags"]); got != ver {
+	got := stampedVersion(settings["-ldflags"])
+	if got == ver {
+		return nil
+	}
+	if !isNewerSameMajorCompanion(got, ver) {
 		return fmt.Errorf("%s: built as version %q, want %q (rebuild with make remote-binaries)", path, got, ver)
 	}
 	return nil
+}
+
+// isNewerSameMajorCompanion reports whether companionVer is a valid stamped
+// version that is strictly newer than clientVer on the same major version.
+func isNewerSameMajorCompanion(companionVer, clientVer string) bool {
+	if companionVer == "" {
+		return false
+	}
+	cmp, ok := compareVersions(companionVer, clientVer)
+	if !ok || cmp <= 0 {
+		return false
+	}
+	gotParsed, okGot := parseVersion(companionVer)
+	wantParsed, okWant := parseVersion(clientVer)
+	return okGot && okWant && gotParsed.major == wantParsed.major
 }
 
 // stampedVersion extracts the internal/version.Version value from a -ldflags

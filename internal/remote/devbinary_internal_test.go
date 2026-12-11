@@ -62,8 +62,12 @@ func TestResolveLocalBuildFrom(t *testing.T) {
 	const goodVer = "v1.2.3-4-gabc1234"
 	tmpl := t.TempDir()
 	good := filepath.Join(tmpl, "good")
+	newer := filepath.Join(tmpl, "newer")
+	nextMajor := filepath.Join(tmpl, "next-major")
 	stale := filepath.Join(tmpl, "stale")
 	buildCompanion(t, good, goodVer)
+	buildCompanion(t, newer, "v1.2.3-7-g9999999")
+	buildCompanion(t, nextMajor, "v2.0.0-1-g8888888")
 	buildCompanion(t, stale, "v1.2.3-3-gdef5678")
 
 	place := func(t *testing.T, src, dst string) {
@@ -112,6 +116,23 @@ func TestResolveLocalBuildFrom(t *testing.T) {
 		_, _, err := resolveLocalBuildFrom(filepath.Join(binDir, "sagittarius"), "darwin", "arm64", linux)
 		if !errors.Is(err, ErrLocalBuildNotFound) || !strings.Contains(err.Error(), "built as version") {
 			t.Fatalf("err = %v, want stale-version rejection", err)
+		}
+	})
+	t.Run("newer same-major companion accepted after bundle rebuild", func(t *testing.T) {
+		contents := filepath.Join(t.TempDir(), "Sagittarius.app", "Contents")
+		want := filepath.Join(contents, "Resources", "remote", CompanionFileName("linux", "amd64"))
+		place(t, newer, want)
+		got, _, err := resolveLocalBuildFrom(filepath.Join(contents, "Helpers", "sagittarius"), "darwin", "arm64", linux)
+		if err != nil || got != want {
+			t.Fatalf("got %q, %v; want newer companion %q", got, err, want)
+		}
+	})
+	t.Run("cross-major newer companion rejected", func(t *testing.T) {
+		binDir := t.TempDir()
+		place(t, nextMajor, filepath.Join(binDir, "remote", CompanionFileName("linux", "amd64")))
+		_, _, err := resolveLocalBuildFrom(filepath.Join(binDir, "sagittarius"), "darwin", "arm64", linux)
+		if !errors.Is(err, ErrLocalBuildNotFound) || !strings.Contains(err.Error(), "built as version") {
+			t.Fatalf("err = %v, want cross-major rejection", err)
 		}
 	})
 	t.Run("wrong arch rejected", func(t *testing.T) {
