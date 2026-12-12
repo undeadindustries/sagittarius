@@ -379,6 +379,25 @@ func (a *App) baseProvider() string {
 	return a.baseProviderID
 }
 
+// BaseProviderID returns the session's canonical base provider ID under
+// providerMu so callers (such as daemon next-turn preview simulation) can read
+// it without races.
+func (a *App) BaseProviderID() string {
+	if a == nil {
+		return ""
+	}
+	return a.baseProvider()
+}
+
+// RuntimeProviderID returns the temporary mode-override provider ID active on
+// the session (or "" when none is active) under providerMu.
+func (a *App) RuntimeProviderID() string {
+	if a == nil {
+		return ""
+	}
+	return a.runtimeProvider()
+}
+
 func (a *App) setProvidersState(base, runtime string) {
 	a.providerMu.Lock()
 	a.baseProviderID = config.NormalizeProviderID(base)
@@ -431,7 +450,7 @@ func (a *App) coerceLiveModel() bool {
 		return false
 	}
 	scope := config.ScopeGlobal
-	if projectOwnsModel(a.docs.Project, activeID) {
+	if projectOwnsModel(a.docs.ProjectSnapshot(), activeID) {
 		scope = config.ScopeProject
 	}
 	if err := a.persistScope(scope, func(s *config.Settings) error {
@@ -1270,11 +1289,11 @@ func (h *appHooks) ReloadHooks(ctx context.Context) (string, error) {
 		return "", fmt.Errorf("load settings documents: %w", err)
 	}
 	var globalHooks, projectHooks *config.HooksConfig
-	if docs.Global != nil {
-		globalHooks = docs.Global.GetHooks()
+	if g := docs.GlobalSnapshot(); g != nil {
+		globalHooks = g.GetHooks()
 	}
-	if docs.Project != nil {
-		projectHooks = docs.Project.GetHooks()
+	if p := docs.ProjectSnapshot(); p != nil {
+		projectHooks = p.GetHooks()
 	}
 	reg := h.app.runner.HooksRegistry()
 	if reg == nil {
@@ -2128,7 +2147,7 @@ func (h *appHooks) SaveCheckpoint(tag string, overwrite bool) (string, error) {
 // Failures are non-fatal (logged): the sidecar only powers a resume-time warning.
 func (h *appHooks) writeCheckpointMeta(dir, tag string) {
 	meta := checkpointMeta{
-		Provider: h.app.providerDisplay,
+		Provider: h.app.providerDisplayLabel(),
 		Model:    h.app.runner.Model(),
 		SavedAt:  time.Now().UTC().Format(time.RFC3339),
 	}
@@ -2229,8 +2248,9 @@ func (h *appHooks) ResumeCheckpoint(ctx context.Context, tag string) (string, []
 	// Sagittarius history is provider-neutral, so cross-provider resume is safe;
 	// we still warn (rather than block, as gemini-cli does) because thought
 	// signatures and reasoning state are provider-specific and not replayed.
-	if meta := h.readCheckpointMeta(dir, trimmed); meta != nil && meta.Provider != "" && meta.Provider != h.app.providerDisplay {
-		fmt.Fprintf(&b, "Note: checkpoint was saved under %q; you are now on %q.\n", meta.Provider, h.app.providerDisplay)
+	curProv := h.app.providerDisplayLabel()
+	if meta := h.readCheckpointMeta(dir, trimmed); meta != nil && meta.Provider != "" && meta.Provider != curProv {
+		fmt.Fprintf(&b, "Note: checkpoint was saved under %q; you are now on %q.\n", meta.Provider, curProv)
 	}
 	fmt.Fprintf(&b, "Resumed checkpoint %q (%d messages). New turns record to a fresh session.", trimmed, len(history))
 	return b.String(), history, nil
@@ -2833,29 +2853,34 @@ func (a *App) selectLiveModel(ctx context.Context, providerID, model string, sco
 		return provider.SetActiveProvider(s, providerID)
 	}
 
-	if scope == config.ScopeGlobal && a.docs != nil && a.docs.Project != nil {
-		proj := a.docs.Project
-		projOwnsActive := proj.Providers != nil && strings.TrimSpace(proj.Providers.Active) != ""
-		projOwnsMod := projectOwnsModel(proj, providerID)
-		switch {
-		case projOwnsActive:
-			if err := a.persistScope(config.ScopeProject, writeFn); err != nil {
-				return "", "", err
+	if scope == config.ScopeGlobal && a.docs != nil {
+		if proj := a.docs.ProjectSnapshot(); proj != nil {
+			projOwnsActive := proj.Providers != nil && strings.TrimSpace(proj.Providers.Active) != ""
+			projOwnsMod := projectOwnsModel(proj, providerID)
+			switch {
+			case projOwnsActive:
+				if err := a.persistScope(config.ScopeProject, writeFn); err != nil {
+					return "", "", err
+				}
+				shadowNotice = " (project settings own providers.active; updated project selection)"
+			case projOwnsMod && model != "":
+				if err := a.persistGlobal(func(s *config.Settings) error {
+					return provider.SetActiveProvider(s, providerID)
+				}); err != nil {
+					return "", "", err
+				}
+				if err := a.persistScope(config.ScopeProject, func(s *config.Settings) error {
+					return provider.SetProviderModel(s, providerID, model)
+				}); err != nil {
+					return "", "", err
+				}
+				shadowNotice = " (project settings own model for this provider; updated project model)"
+			default:
+				if err := a.persistScope(scope, writeFn); err != nil {
+					return "", "", err
+				}
 			}
-			shadowNotice = " (project settings own providers.active; updated project selection)"
-		case projOwnsMod && model != "":
-			if err := a.persistGlobal(func(s *config.Settings) error {
-				return provider.SetActiveProvider(s, providerID)
-			}); err != nil {
-				return "", "", err
-			}
-			if err := a.persistScope(config.ScopeProject, func(s *config.Settings) error {
-				return provider.SetProviderModel(s, providerID, model)
-			}); err != nil {
-				return "", "", err
-			}
-			shadowNotice = " (project settings own model for this provider; updated project model)"
-		default:
+		} else {
 			if err := a.persistScope(scope, writeFn); err != nil {
 				return "", "", err
 			}
@@ -3080,9 +3105,10 @@ func (a *App) systemPromptShadowWarning(writtenScope config.SettingScope) string
 			}
 		}
 	}
-	if writtenScope == config.ScopeGlobal && a.docs != nil && a.docs.Project != nil &&
-		a.docs.Project.Sagittarius != nil && !a.docs.Project.Sagittarius.SystemPrompt.IsEmpty() {
-		notes = append(notes, "Note: .sagittarius/settings.json still sets a project system prompt for this workspace. Clear it with /system-prompt clear (or press r on Project scope).")
+	if writtenScope == config.ScopeGlobal && a.docs != nil {
+		if proj := a.docs.ProjectSnapshot(); proj != nil && proj.Sagittarius != nil && !proj.Sagittarius.SystemPrompt.IsEmpty() {
+			notes = append(notes, "Note: .sagittarius/settings.json still sets a project system prompt for this workspace. Clear it with /system-prompt clear (or press r on Project scope).")
+		}
 	}
 	return strings.Join(notes, "\n")
 }
@@ -3199,7 +3225,7 @@ func (h *appHooks) CheckForUpdate(ctx context.Context, force bool) (*selfupdate.
 	}
 
 	effective := h.app.docs.Merged()
-	if !force && !config.UpdateAutoCheckEnabled(h.app.docs.Global, h.app.docs.Project) {
+	if !force && !config.UpdateAutoCheckEnabled(h.app.docs.GlobalSnapshot(), h.app.docs.ProjectSnapshot()) {
 		return nil, nil // Skipped because autoCheck is disabled
 	}
 
@@ -3429,6 +3455,62 @@ func resolveSystemPromptLabel(runner *Runner, settings *config.Settings) string 
 		return p.Label
 	}
 	return "Programmer"
+}
+
+// NextReasoningCycleStep computes the next reasoning effort level and human
+// description for (providerID, model) against s without mutating s or persisting
+// to disk, using the exact same cycle order as App.CycleReasoningEffort.
+func NextReasoningCycleStep(s *config.Settings, providerID, model string) (level, desc string, err error) {
+	providerID = config.NormalizeProviderID(providerID)
+	model = strings.TrimSpace(model)
+	if s == nil {
+		return "", "", fmt.Errorf("settings not loaded")
+	}
+	if model == "" {
+		return "", "", fmt.Errorf("no active model")
+	}
+	efforts, _, mandatory, known := config.ModelReasoningOptions(s, providerID, model)
+	cycle := reasoningCycle(efforts, mandatory, known)
+	if len(cycle) < 2 {
+		return "", "", fmt.Errorf("%s has no reasoning levels to switch between", model)
+	}
+	current := currentModelReasoningPin(s, providerID, model)
+	next := nextInCycle(cycle, current)
+
+	preview := s
+	if cloned, cErr := config.CloneSettings(s); cErr == nil && cloned != nil {
+		if next == "" {
+			_ = provider.ClearModelConfig(cloned, providerID, model, "reasoningEffort")
+		} else {
+			_ = provider.SetModelReasoningEffort(cloned, providerID, model, next)
+		}
+		preview = cloned
+	}
+	return next, describeReasoningStep(preview, providerID, model, next), nil
+}
+
+// ResolveSystemPromptPreview returns the effective system-prompt preset ID and
+// footer detail string ("System Prompt: <label>") for (providerID, model)
+// against s without requiring a live Runner rebuild.
+func ResolveSystemPromptPreview(s *config.Settings, providerID, model string) (presetID, detail string) {
+	if s == nil {
+		return config.PersonalityProgrammer, "System Prompt: Programmer"
+	}
+	providerID = config.NormalizeProviderID(providerID)
+	if providerID == "" {
+		providerID = config.NormalizeProviderID(s.ActiveProvider())
+	}
+	model = strings.TrimSpace(model)
+	presetID = config.EffectiveSystemPromptID(s, providerID, model)
+	if name := config.ResolveCustomPrompt(s, providerID, model); name != "" {
+		return presetID, "System Prompt: " + customPromptLabel(name)
+	}
+	personality := config.ResolvePersonality(s, providerID, model)
+	variant := config.ResolveVariant(s, providerID, model)
+	if p, ok := config.PresetForPersonalityVariant(personality, variant); ok {
+		return presetID, "System Prompt: " + p.Label
+	}
+	return presetID, "System Prompt: Programmer"
 }
 
 // workspaceLeft returns a tilde-shortened workspace path for the footer's

@@ -132,9 +132,63 @@ func sameSettingsFile(a, b string) bool {
 // concurrently with the persistence writers; the returned *Settings is read-only
 // for runtime decisions (never mutate or persist through it).
 func (d *Documents) Merged() *Settings {
+	if d == nil {
+		return nil
+	}
 	d.mu.RLock()
 	defer d.mu.RUnlock()
 	return d.merged
+}
+
+// GlobalSnapshot returns the current global settings document under d.mu.
+// The returned *Settings is read-only; mutations must go through MutateGlobal
+// or Save.
+func (d *Documents) GlobalSnapshot() *Settings {
+	if d == nil {
+		return nil
+	}
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	return d.Global
+}
+
+// ProjectSnapshot returns the current project settings document under d.mu, or
+// nil when no project settings file is loaded. The returned *Settings is
+// read-only; mutations must go through MutateProject or Save.
+func (d *Documents) ProjectSnapshot() *Settings {
+	if d == nil {
+		return nil
+	}
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	return d.Project
+}
+
+// CloneSettings returns a deep copy of s suitable for dry-run validation or
+// preview simulation without mutating live settings documents.
+func CloneSettings(s *Settings) (*Settings, error) {
+	return cloneSettingsSnapshot(s)
+}
+
+// PreviewMerged computes the effective merged settings from candidate global
+// and project snapshots using the same host-profile and remote-project rules as
+// d, without mutating d.
+func (d *Documents) PreviewMerged(global, project *Settings) *Settings {
+	hostID := ""
+	if d != nil {
+		hostID = d.hostID
+	}
+	base := global
+	if hostID != "" {
+		if hostSettings := hostProfileSettingsOverlay(global, hostID); hostSettings != nil {
+			base = mergeSettings(base, hostSettings)
+		}
+	}
+	proj := project
+	if hostID != "" && proj != nil {
+		proj = enforceRemoteProjectMCPHostOnly(proj)
+	}
+	return mergeSettings(base, proj)
 }
 
 // Loader returns the global-file Loader (for backward-compatible saves via
@@ -395,6 +449,10 @@ func (d *Documents) TargetSettings(scope SettingScope) *Settings {
 // explicitly set in the given scope's settings file, not inherited from the
 // other tier or a compiled-in default.
 func (d *Documents) IsDefined(scope SettingScope, key string) bool {
+	if d == nil {
+		return false
+	}
+	d.mu.RLock()
 	var s *Settings
 	switch scope {
 	case ScopeGlobal:
@@ -402,13 +460,20 @@ func (d *Documents) IsDefined(scope SettingScope, key string) bool {
 	case ScopeProject:
 		s = d.Project
 	}
+	d.mu.RUnlock()
 	return settingsHasKey(s, key)
 }
 
 // ScopeOf returns the scope that supplies the effective value for key, or
 // ScopeGlobal when neither scope defines it (inheriting the default).
 func (d *Documents) ScopeOf(key string) SettingScope {
-	if settingsHasKey(d.Project, key) {
+	if d == nil {
+		return ScopeGlobal
+	}
+	d.mu.RLock()
+	proj := d.Project
+	d.mu.RUnlock()
+	if settingsHasKey(proj, key) {
 		return ScopeProject
 	}
 	return ScopeGlobal
@@ -435,16 +500,23 @@ func (d *Documents) MCPServerScope(name string) SettingScope {
 // ScopeHint returns a short parenthetical note for dialogs showing where the
 // effective value comes from versus where the user is currently editing.
 func (d *Documents) ScopeHint(editingScope SettingScope, key string) string {
+	if d == nil {
+		return ""
+	}
+	d.mu.RLock()
+	global := d.Global
+	project := d.Project
+	d.mu.RUnlock()
 	switch editingScope {
 	case ScopeProject:
-		if settingsHasKey(d.Global, key) && settingsHasKey(d.Project, key) {
+		if settingsHasKey(global, key) && settingsHasKey(project, key) {
 			return "(Also modified in Global)"
 		}
-		if settingsHasKey(d.Global, key) {
+		if settingsHasKey(global, key) {
 			return "(Inherited from Global)"
 		}
 	case ScopeGlobal:
-		if settingsHasKey(d.Project, key) {
+		if settingsHasKey(project, key) {
 			return "(Modified in Project)"
 		}
 	}

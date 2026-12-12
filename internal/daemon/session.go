@@ -96,6 +96,7 @@ type managedSession struct {
 	subs                 map[uint64]*subscriber
 	connSubs             map[*jsonrpc.Conn]uint64
 	interactions         map[string]*pendingInteraction
+	pending              []pendingEntry
 	activeTurnID         string
 	turnCancel           context.CancelFunc
 	rebuildPending       bool
@@ -168,12 +169,14 @@ func newManagedSession(p sessionParams) *managedSession {
 		ms.builtProjectVer = p.eng.Docs.ProjectVersion()
 	}
 	ms.lastActive.Store(time.Now().UnixNano())
-	if p.eng != nil && p.eng.Docs != nil && p.eng.Docs.Project != nil {
-		if ignored := config.AuditDisallowedProjectSettings(p.eng.Docs.Project); len(ignored) > 0 {
-			ms.emit(protocol.Event{
-				Type: protocol.EventInfo,
-				Text: fmt.Sprintf("Ignored disallowed global-only project settings (%s).", strings.Join(ignored, ", ")),
-			})
+	if p.eng != nil && p.eng.Docs != nil {
+		if proj := p.eng.Docs.ProjectSnapshot(); proj != nil {
+			if ignored := config.AuditDisallowedProjectSettings(proj); len(ignored) > 0 {
+				ms.emit(protocol.Event{
+					Type: protocol.EventInfo,
+					Text: fmt.Sprintf("Ignored disallowed global-only project settings (%s).", strings.Join(ignored, ", ")),
+				})
+			}
 		}
 	}
 	if p.eng != nil && p.eng.Runner != nil {
@@ -512,18 +515,27 @@ func (ms *managedSession) StartPrompt(ctx context.Context, blocks []protocol.Con
 	}
 
 	ms.opMu.Lock()
-	opLocked := true
-	defer func() {
-		if opLocked {
-			ms.opMu.Unlock()
-		}
-	}()
+	defer ms.opMu.Unlock()
+
+	if err := ms.canStartTurnLocked(); err != nil {
+		return "", err
+	}
+	prePending := ms.takePending()
+	if !ms.isWarmingUp() {
+		ms.applyPendingEntriesLocked(ctx, prePending)
+		prePending = nil
+		ms.refreshIfStaleLocked(ctx)
+	}
+
 	return ms.startTurnOpLocked(func(turnCtx context.Context) (<-chan ui.StreamEvent, error) {
 		if err := ms.waitWarmup(turnCtx); err != nil {
 			return nil, err
 		}
 		ms.opMu.Lock()
 		defer ms.opMu.Unlock()
+		if len(prePending) > 0 {
+			ms.applyPendingEntriesLocked(turnCtx, prePending)
+		}
 		ms.refreshIfStaleLocked(turnCtx)
 		return ms.app.HandlePrompt(turnCtx, prompt)
 	})
@@ -532,6 +544,10 @@ func (ms *managedSession) StartPrompt(ctx context.Context, blocks []protocol.Con
 // refreshIfStaleLocked applies any settings change that landed while warmup
 // was still in flight before the turn starts. Caller must hold opMu.
 func (ms *managedSession) refreshIfStaleLocked(ctx context.Context) {
+	ms.refreshIfStaleWithEmitLocked(ctx, true)
+}
+
+func (ms *managedSession) refreshIfStaleWithEmitLocked(ctx context.Context, emitStatus bool) {
 	if ms.eng == nil || ms.eng.Docs == nil {
 		return
 	}
@@ -553,9 +569,11 @@ func (ms *managedSession) refreshIfStaleLocked(ctx context.Context) {
 	}
 	ms.builtGlobalVer = globalVer
 	ms.builtProjectVer = projectVer
-	// The rebuilt runner may carry a new model, provider, or posture; push it
-	// so attached clients do not keep showing the pre-change status.
-	ms.emitCurrentStatus()
+	if emitStatus {
+		// The rebuilt runner may carry a new model, provider, or posture; push it
+		// so attached clients do not keep showing the pre-change status.
+		ms.emitCurrentStatus()
+	}
 }
 
 // canStartTurnLocked verifies that the daemon is accepting new turns and that
@@ -639,16 +657,15 @@ func (ms *managedSession) runSupervisedTurn(
 	defer func() {
 		r := recover()
 		turnCancel()
-		ms.mu.Lock()
-		if ms.activeTurnID == turnID {
-			ms.activeTurnID = ""
-			ms.turnCancel = nil
-		}
-		rebuild := ms.rebuildPending && r == nil
-		ms.rebuildPending = false
-		ms.mu.Unlock()
-
 		if r != nil {
+			ms.mu.Lock()
+			if ms.activeTurnID == turnID {
+				ms.activeTurnID = ""
+				ms.turnCancel = nil
+			}
+			ms.rebuildPending = false
+			ms.mu.Unlock()
+
 			stack := string(debug.Stack())
 			ms.logger.Error("session turn panicked; isolating crash to session",
 				"panic", fmt.Sprint(r),
@@ -664,10 +681,35 @@ func (ms *managedSession) runSupervisedTurn(
 			if ms.onSessionDead != nil {
 				ms.onSessionDead(ms.id)
 			}
+			if ms.onTurnEnd != nil {
+				ms.onTurnEnd()
+			}
+			return
 		}
-		if rebuild {
-			go ms.rebuildForSettings(ms.ctx, rebuildForce)
+
+		// Flush any staged next-turn configuration and deferred settings
+		// rebuild synchronously under opMu, then clear activeTurnID before
+		// emitting final status and turn_done so a client draining its prompt
+		// queue on turn_done never hits ErrCodeTurnInProgress or stale config.
+		ms.opMu.Lock()
+		ms.mu.Lock()
+		open := !ms.closed && ms.ctx.Err() == nil
+		ms.mu.Unlock()
+		if open {
+			ms.applyPendingNextTurnLocked(ms.ctx)
+			ms.refreshIfStaleWithEmitLocked(ms.ctx, false)
 		}
+		ms.mu.Lock()
+		if ms.activeTurnID == turnID {
+			ms.activeTurnID = ""
+			ms.turnCancel = nil
+		}
+		ms.rebuildPending = false
+		ms.mu.Unlock()
+		ms.opMu.Unlock()
+
+		ms.emitCurrentStatus()
+		emitTurnDone()
 		if ms.onTurnEnd != nil {
 			ms.onTurnEnd()
 		}
@@ -688,20 +730,15 @@ func (ms *managedSession) runSupervisedTurn(
 				IsError: true,
 			})
 		}
-		emitTurnDone()
-		ms.emitCurrentStatus()
 		return
 	}
 
 	for ev := range events {
 		if ev.Type == ui.StreamDone {
-			emitTurnDone()
 			continue
 		}
 		ms.handleStreamEvent(turnCtx, turnID, ev)
 	}
-	emitTurnDone()
-	ms.emitCurrentStatus()
 }
 
 func (ms *managedSession) handleStreamEvent(turnCtx context.Context, turnID string, ev ui.StreamEvent) {
@@ -1097,8 +1134,6 @@ type rebuildTarget struct {
 	version uint64
 }
 
-var rebuildForce = rebuildTarget{}
-
 // rebuildForSettings rebuilds the runner so it picks up a settings change. It
 // skips the rebuild when the runner already reflects target.version, and
 // defers it to the end of the active turn instead of swapping the runner
@@ -1164,13 +1199,34 @@ func (ms *managedSession) InvokeOperation(ctx context.Context, path []string, ar
 		if err := ms.canStartTurnLocked(); err != nil {
 			return protocol.OpsInvokeResult{}, err
 		}
-	} else if ms.HasActiveTurn() && !operationAllowedMidTurn(ms.app.SlashOperations(), path) {
-		// Match the TUI: only commands flagged MidTurn run beside a live
-		// turn. Holding opMu keeps a new turn from starting under us.
-		return protocol.OpsInvokeResult{}, &jsonrpc.RPCError{
-			Code:    protocol.ErrCodeTurnInProgress,
-			Message: fmt.Sprintf("/%s can't run while a turn is in progress", strings.Join(path, " ")),
+	} else if ms.HasActiveTurn() {
+		if targetMode, isModeSwitch, modeErr := parseMidTurnModeSwitch(path, args); isModeSwitch {
+			if modeErr != nil {
+				return protocol.OpsInvokeResult{}, modeErr
+			}
+			ms.stagePending(pendingEntry{
+				kind: pendingKindMode,
+				mode: targetMode,
+			})
+			ms.emitCurrentStatus()
+			return protocol.OpsInvokeResult{
+				Handled:  true,
+				Messages: fmt.Sprintf("Mode set to %s for next turn.", targetMode.String()),
+				Deferred: true,
+			}, nil
 		}
+		if !operationAllowedMidTurn(ms.app.SlashOperations(), path) {
+			// Match the TUI: only commands flagged MidTurn run beside a live
+			// turn. Holding opMu keeps a new turn from starting under us.
+			return protocol.OpsInvokeResult{}, &jsonrpc.RPCError{
+				Code:    protocol.ErrCodeTurnInProgress,
+				Message: fmt.Sprintf("/%s can't run while a turn is in progress", strings.Join(path, " ")),
+			}
+		}
+	}
+	if !ms.HasActiveTurn() {
+		ms.applyPendingNextTurnLocked(ctx)
+		ms.refreshIfStaleLocked(ctx)
 	}
 	prevMode := ms.eng.Runner.InteractionMode()
 	res := ms.app.InvokeOperation(ctx, path, args)
@@ -1343,6 +1399,7 @@ func (ms *managedSession) Close(reason string) error {
 	}
 	ms.mu.Lock()
 	ms.closed = true
+	ms.pending = nil
 	ms.cancelOrphanTimerLocked()
 	ms.cancelChangesTimerLocked()
 	subs := make([]*subscriber, 0, len(ms.subs))

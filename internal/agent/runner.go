@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -439,9 +440,14 @@ type Runner struct {
 
 // LoadedMemoryFiles returns the AGENTS.md paths that contributed to the system
 // instruction (global first, then project files). Used by the UI to show which
-// memory files were loaded.
+// memory files were loaded. Safe for concurrent calls while a turn is running.
 func (r *Runner) LoadedMemoryFiles() []string {
-	return r.loadedMemoryFiles
+	if r == nil {
+		return nil
+	}
+	r.modelMu.RLock()
+	defer r.modelMu.RUnlock()
+	return slices.Clone(r.loadedMemoryFiles)
 }
 
 // Workspace returns the runner's trusted workspace root for path validation.

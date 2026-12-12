@@ -57,6 +57,7 @@ import {
   configuredModelEffort,
   DEFAULT_CODE_FONT_SIZE_PX,
   DEFAULT_FONT_SIZE_PX,
+  defaultModelEffortLabel,
   describeSystemPrompt,
   effectiveModelEffortLabel,
   filterProjectSessions,
@@ -178,6 +179,7 @@ import type {
   SessionAttachResult,
   SessionHandle,
   SessionSummary,
+  StatusSnapshot,
 } from "./types.ts";
 
 export type DialogName =
@@ -411,6 +413,276 @@ export function defaultPopoverScopeForWorkspace(
   return "project";
 }
 
+export type CanonicalMode = "agent" | "plan" | "ask" | "debug";
+
+/** Reports whether `raw` names one of the four interaction modes. */
+export function isCanonicalMode(raw: string | undefined): raw is CanonicalMode {
+  const m = (raw ?? "").trim().toLowerCase();
+  return m === "agent" || m === "plan" || m === "ask" || m === "debug";
+}
+
+/** Normalizes any mode string to one of the four canonical footer modes. */
+export function normalizeCanonicalMode(raw: string | undefined): CanonicalMode {
+  const m = (raw ?? "").trim().toLowerCase();
+  return m === "plan" || m === "ask" || m === "debug" ? m : "agent";
+}
+
+/** Reports whether a slash op invocation is a `/mode <target>` switch allowed mid-turn. */
+export function isMidTurnModeInvoke(op: string, args: string): boolean {
+  return normalizeOpPath(op).toLowerCase() === "mode" && isCanonicalMode(args);
+}
+
+/** Maps built-in provider IDs to their short display IDs (`gemini-apikey` -> `gemini`). */
+export function normalizeProviderDisplayId(provider: string | undefined): string {
+  const p = (provider ?? "").trim();
+  const lower = p.toLowerCase();
+  if (lower === "gemini-apikey") return "gemini";
+  if (lower === "gemini-vertex") return "vertex";
+  if (lower === "gemini-enterprise") return "enterprise";
+  return p;
+}
+
+/** Matches a `PendingConfig.provider` value (either `providerId` or `displayId`) against an `ActiveModelItem`. */
+export function matchesPendingProvider(
+  pendingProvider: string | undefined,
+  item: Pick<ActiveModelItem, "providerId" | "displayId">,
+): boolean {
+  const p = (pendingProvider ?? "").trim().toLowerCase();
+  if (!p) return false;
+  if (p === item.providerId.toLowerCase()) return true;
+  const itemDisp = (item.displayId || normalizeProviderDisplayId(item.providerId)).toLowerCase();
+  return p === itemDisp || normalizeProviderDisplayId(p).toLowerCase() === itemDisp;
+}
+
+export interface DisplayedFooterState {
+  liveMode: CanonicalMode;
+  pendingMode: CanonicalMode | null;
+  composerMode: CanonicalMode;
+  modelName: string;
+  modelEffort: string;
+  modelPending: boolean;
+  modelTitle: string;
+  promptLabel: string;
+  promptVariantBadge: string;
+  promptPending: boolean;
+  promptTitle: string;
+}
+
+/**
+ * Computes the bottom-bar mode, model/effort, and system-prompt display state
+ * from a session handle, overlaying `status.pending` when changes are staged
+ * for the next turn while keeping `liveMode` truthful to the active turn.
+ */
+export function resolveDisplayedFooterState(handle: SessionHandle): DisplayedFooterState {
+  const pending = handle.status.pending;
+  const liveMode = normalizeCanonicalMode(handle.mode || handle.status.mode);
+  const rawPendingMode = (pending?.mode ?? "").trim().toLowerCase();
+  const pendingMode: CanonicalMode | null =
+    isCanonicalMode(rawPendingMode) && rawPendingMode !== liveMode ? rawPendingMode : null;
+  const composerMode: CanonicalMode = pendingMode ?? liveMode;
+
+  const liveProvider = normalizeProviderDisplayId(handle.provider ?? handle.status.provider);
+  const liveModel = (handle.model ?? handle.status.model ?? "").trim();
+  const liveFull = formatProviderModelLabel(liveProvider, liveModel);
+  const liveEffortRaw = (
+    handle.status.reasoningEffort ||
+    handle.status.defaultReasoningEffort ||
+    ""
+  ).trim();
+
+  const pendingModelVal = (pending?.model ?? "").trim();
+  const pendingProviderVal = normalizeProviderDisplayId(pending?.provider);
+  const hasPendingModel = pendingModelVal !== "";
+  const hasPendingEffort = pending?.reasoningEffort !== undefined;
+  const modelPending = hasPendingModel || hasPendingEffort;
+
+  let modelName: string;
+  let modelEffort: string;
+  let modelTitle: string;
+  if (modelPending) {
+    const dispProvider = hasPendingModel ? pendingProviderVal || liveProvider : liveProvider;
+    const dispModel = hasPendingModel ? pendingModelVal : liveModel;
+    const dispFull = formatProviderModelLabel(dispProvider, dispModel);
+    modelName = dispFull || "Select Model";
+    if (hasPendingEffort) {
+      const rawEff = (pending?.reasoningEffort ?? "").trim();
+      if (rawEff === "" || rawEff.toLowerCase() === "default") {
+        modelEffort = !hasPendingModel
+          ? formatEffortLabel(handle.status.defaultReasoningEffort)
+          : "";
+      } else {
+        modelEffort = formatEffortLabel(rawEff);
+      }
+    } else if (dispProvider === liveProvider && dispModel === liveModel) {
+      modelEffort = formatEffortLabel(liveEffortRaw);
+    } else {
+      modelEffort = "";
+    }
+    modelTitle = liveFull
+      ? `Queued for next turn (currently running ${liveFull})`
+      : "Queued for next turn";
+  } else {
+    modelName = liveFull || "Select Model";
+    modelEffort = formatEffortLabel(liveEffortRaw);
+    modelTitle = liveFull
+      ? `Model: ${liveFull}${modelEffort ? ` (${modelEffort})` : ""}. Click to switch model or reasoning effort.`
+      : "Select model and reasoning effort";
+  }
+
+  const promptPending =
+    pending?.systemPromptId !== undefined ||
+    Boolean((pending?.systemPromptDetail ?? "").trim());
+  const desc = promptPending
+    ? describeSystemPrompt(pending?.systemPromptId, pending?.systemPromptDetail)
+    : describeSystemPrompt(handle.status.systemPromptId, handle.status.detail);
+  const promptLabel = desc.label;
+  const promptVariantBadge =
+    desc.variant === "lite" ? "Lite" : desc.variant === "custom" ? "Custom" : "";
+  const variantSuffix =
+    desc.variant === "lite"
+      ? " (Lite)"
+      : desc.variant === "custom"
+        ? " (Custom)"
+        : " (Normal)";
+  const promptTitle = promptPending
+    ? "Queued for next turn"
+    : `System Prompt: ${desc.label}${variantSuffix}`;
+
+  return {
+    liveMode,
+    pendingMode,
+    composerMode,
+    modelName,
+    modelEffort,
+    modelPending,
+    modelTitle,
+    promptLabel,
+    promptVariantBadge,
+    promptPending,
+    promptTitle,
+  };
+}
+
+export interface EffectiveModelPopoverSelection {
+  providerId: string;
+  model: string;
+  effort: string;
+  hasPendingEffort: boolean;
+  isPending: boolean;
+}
+
+/**
+ * Resolves the effective `(providerId, model, effort)` to highlight inside the
+ * Model popover or advance from in `Ctrl+/`, preferring `status.pending` when a
+ * next-turn selection is staged.
+ */
+export function resolveEffectiveModelPopoverSelection(
+  data: Pick<ModelsListResult, "currentProviderId" | "currentModel" | "models">,
+  status: StatusSnapshot,
+): EffectiveModelPopoverSelection {
+  const pending = status.pending;
+  const pendingModel = (pending?.model ?? "").trim();
+  const hasPendingEffort = pending?.reasoningEffort !== undefined;
+  const normalizeStagedEffort = (raw: string | undefined): string => {
+    const trimmed = (raw ?? "").trim();
+    return trimmed.toLowerCase() === "default" ? "" : trimmed;
+  };
+
+  if (pendingModel) {
+    const matched = data.models.find(
+      (item) =>
+        item.model === pendingModel &&
+        (!pending?.provider || matchesPendingProvider(pending.provider, item)),
+    );
+    const providerId =
+      matched?.providerId ??
+      (pending?.provider ?? "").trim() ??
+      (data.currentProviderId ?? "");
+    const sameAsLive =
+      providerId === (data.currentProviderId ?? "") &&
+      pendingModel === (data.currentModel ?? "");
+    const effort = hasPendingEffort
+      ? normalizeStagedEffort(pending?.reasoningEffort)
+      : sameAsLive
+        ? (status.reasoningEffort ?? "").trim()
+        : "";
+    return {
+      providerId,
+      model: pendingModel,
+      effort,
+      hasPendingEffort,
+      isPending: true,
+    };
+  }
+
+  if (hasPendingEffort) {
+    return {
+      providerId: data.currentProviderId ?? "",
+      model: data.currentModel ?? "",
+      effort: normalizeStagedEffort(pending?.reasoningEffort),
+      hasPendingEffort: true,
+      isPending: true,
+    };
+  }
+
+  return {
+    providerId: data.currentProviderId ?? "",
+    model: data.currentModel ?? "",
+    effort: (status.reasoningEffort ?? "").trim(),
+    hasPendingEffort: false,
+    isPending: false,
+  };
+}
+
+const REVERSE_BUILTIN_PROMPT_IDS: Readonly<Record<string, string>> = {
+  programmer: "programmer",
+  "system administrator": "sysadmin",
+  "personal assistant": "personal-assistant",
+  "creative assistant": "creative-assistant",
+};
+
+/**
+ * Resolves the effective system prompt ID to highlight with `✓` inside the
+ * System Prompt popover, preferring `status.pending` when staged.
+ */
+export function resolveEffectivePromptPopoverId(
+  data: Pick<PromptsListResult, "currentId">,
+  status: StatusSnapshot,
+): string {
+  const pending = status.pending;
+  if (pending?.systemPromptId !== undefined) {
+    const trimmed = pending.systemPromptId.trim();
+    if (trimmed !== "" && trimmed.toLowerCase() !== "default") {
+      return trimmed;
+    }
+  }
+  if (
+    pending?.systemPromptId !== undefined ||
+    Boolean((pending?.systemPromptDetail ?? "").trim())
+  ) {
+    const desc = describeSystemPrompt(pending?.systemPromptId, pending?.systemPromptDetail);
+    if (desc.variant === "custom") {
+      return desc.label;
+    }
+    const baseId = REVERSE_BUILTIN_PROMPT_IDS[desc.label.toLowerCase()] ?? "programmer";
+    return desc.variant === "lite" ? `${baseId}-lite` : baseId;
+  }
+  return (data.currentId || status.systemPromptId || "").trim();
+}
+
+/** Returns the scope-aware reset action label for the System Prompt popover. */
+export function promptResetLabelForScope(scope: "global" | "project"): string {
+  return scope === "project"
+    ? "Clear Project Override (Use Global)"
+    : "Reset Global to Default";
+}
+
+interface ModePillRefs {
+  btn: HTMLButtonElement;
+  labelSpan: HTMLElement;
+  pendingSpan: HTMLElement;
+}
+
 export class WorkspaceController {
   private readonly rootEl: HTMLElement;
   private readonly callbacks: WorkspaceCallbacks;
@@ -439,10 +711,12 @@ export class WorkspaceController {
   private sessionSkillsEnabled = true;
 
   private openPopover: "model" | "prompt" | null = null;
+  private activePopoverMenuEl: HTMLElement | null = null;
+  private activePopoverCleanup: (() => void) | null = null;
+  private repositionPopoverSubmenu: (() => void) | null = null;
   private popoverScope: "global" | "project" = "project";
   private popoverScopePinnedForWs = "";
   private modelPopoverFilter = "";
-  private focusModelSearchOnOpen = false;
   private popoverModelsData: ModelsListResult | null = null;
   private popoverPromptsData: PromptsListResult | null = null;
 
@@ -511,6 +785,20 @@ export class WorkspaceController {
   private sendBtn!: HTMLButtonElement;
   private cancelBtn!: HTMLButtonElement;
   private statusFooterEl!: HTMLElement;
+  private readonly modePillRefs = new Map<CanonicalMode, ModePillRefs>();
+  private modelAnchorEl!: HTMLElement;
+  private modelTriggerBtn!: HTMLButtonElement;
+  private modelNameSpan!: HTMLElement;
+  private modelEffortSpan!: HTMLElement;
+  private modelPendingSpan!: HTMLElement;
+  private promptAnchorEl!: HTMLElement;
+  private promptTriggerBtn!: HTMLButtonElement;
+  private promptLabelSpan!: HTMLElement;
+  private promptVariantSpan!: HTMLElement;
+  private promptPendingSpan!: HTMLElement;
+  private yoloBtn!: HTMLButtonElement;
+  private thinkingBtn!: HTMLButtonElement;
+  private metricsEl!: HTMLElement;
   private toastBannerEl!: HTMLElement;
   private rightPanel!: RightPanel;
   private changesTab!: ChangesTab;
@@ -889,6 +1177,26 @@ export class WorkspaceController {
         this.sessionModelsList.set(sid, data);
         if (this.openPopover === "model" && this.activeSessionId === sid) {
           this.popoverModelsData = data;
+          const prevScrollTop =
+            this.activePopoverMenuEl?.querySelector<HTMLElement>(".sag-popover-scroll")?.scrollTop ??
+            0;
+          const prevSearch =
+            this.activePopoverMenuEl?.querySelector<HTMLInputElement>(".sag-popover-search") ??
+            null;
+          const hadSearchFocus = prevSearch !== null && document.activeElement === prevSearch;
+          const prevSelStart = hadSearchFocus ? prevSearch.selectionStart : null;
+          const prevSelEnd = hadSearchFocus ? prevSearch.selectionEnd : null;
+          const built = this.buildModelPopoverMenu(sid);
+          this.replaceActivePopoverMenu("model", built.menu, built.repositionSubmenu, {
+            focusSearch: hadSearchFocus,
+            preserveScrollTop: prevScrollTop,
+          });
+          if (hadSearchFocus && prevSelStart !== null && prevSelEnd !== null) {
+            const nextSearch =
+              this.activePopoverMenuEl?.querySelector<HTMLInputElement>(".sag-popover-search") ??
+              null;
+            nextSearch?.setSelectionRange(prevSelStart, prevSelEnd);
+          }
         }
       } catch {
         // Ignore transient reload error; user can reopen the popover.
@@ -1175,6 +1483,20 @@ export class WorkspaceController {
 
     try {
       const res = await rpc.opsInvoke({ sessionId, op, args });
+      if (res.deferred) {
+        const msg = (res.messages ?? "").trim();
+        this.showToast(
+          msg ||
+            (cleanOp === "mode" && trimmedArgs
+              ? `Mode set to ${trimmedArgs} for next turn`
+              : "Queued for next turn"),
+          false,
+        );
+        if (sessionId === this.activeSessionId) {
+          await this.refreshActiveSessionSnapshot();
+        }
+        return true;
+      }
       if (res.clipboard !== undefined) {
         await rpc.copyText(res.clipboard);
         this.showToast("Copied to clipboard.");
@@ -1396,6 +1718,10 @@ export class WorkspaceController {
     try {
       const res = await rpc.reasoningCycle(cur.handle.sessionId);
       cur.handle.status = res.status;
+      if (res.deferred) {
+        const lvl = formatEffortLabel(res.level) || res.level;
+        this.showToast(`Reasoning effort set to ${lvl} for next turn`);
+      }
       this.scheduleRender();
     } catch (err) {
       this.showToast(formatError(err), true);
@@ -1794,7 +2120,7 @@ export class WorkspaceController {
           const cur = this.sessions.get(sid);
           if (cur) {
             const wasTemp = this.isTemporarySession(sid);
-            cur.handle = snap.session;
+            applyStatusSnapshot(cur, snap);
             this.reconcileTemporaryComposerDraft(sid, wasTemp);
             // Settings now drive ui.showThinking again; drop the optimistic
             // toggle so /settings and other clients take effect here.
@@ -2080,7 +2406,10 @@ export class WorkspaceController {
         break;
       case "cycle-mode": {
         const cur = this.getActiveSession();
-        if (cur) await this.switchModeShortcut(nextMode(cur.handle.mode));
+        if (cur) {
+          const effective = cur.handle.status.pending?.mode || cur.handle.mode;
+          await this.switchModeShortcut(nextMode(effective));
+        }
         break;
       }
       case "next-model":
@@ -2216,23 +2545,12 @@ export class WorkspaceController {
     }
   }
 
-  /**
-   * Reports whether the active session is mid-turn and, if so, tells the
-   * user. The TUI ignores mode and model keys while a turn runs because the
-   * switch would apply to the next request, not the one in flight.
-   */
-  private blockedMidTurn(what: string): boolean {
-    const cur = this.getActiveSession();
-    if (!cur?.activeTurnId) return false;
-    this.showToast(`Can't change ${what} while a turn is running.`);
-    return true;
-  }
-
-  /** Alt+1..4 and Ctrl+Shift+M: switch interaction mode like the TUI. */
+  /** Alt+1..4 and Ctrl+Shift+M: switch interaction mode (queues for next turn when busy). */
   private async switchModeShortcut(mode: string): Promise<void> {
     const cur = this.getActiveSession();
-    if (!cur || this.blockedMidTurn("mode")) return;
-    if (cur.handle.mode.toLowerCase() === mode) return;
+    if (!cur) return;
+    const effective = (cur.handle.status.pending?.mode || cur.handle.mode).toLowerCase();
+    if (effective === mode) return;
     await this.invokeSlashOp("mode", mode);
   }
 
@@ -2243,26 +2561,30 @@ export class WorkspaceController {
    */
   private async cycleModel(step: 1 | -1): Promise<void> {
     const cur = this.getActiveSession();
-    if (!cur || this.blockedMidTurn("model")) return;
+    if (!cur) return;
+    const sid = cur.handle.sessionId;
     let data: ModelsListResult;
     try {
-      data = await rpc.modelsList(cur.handle.sessionId);
+      data = await rpc.modelsList(sid);
     } catch (err) {
       this.showToast(`Model list failed: ${formatError(err)}`, true);
       return;
     }
+    const live = this.sessions.get(sid);
+    if (!live) return;
     const sortedModels = sortActiveModels(data.models);
+    const eff = resolveEffectiveModelPopoverSelection(data, live.handle.status);
     const target = cycleModelTarget(
       sortedModels,
-      data.currentProviderId,
-      data.currentModel,
+      eff.providerId,
+      eff.model,
       step,
     );
     if (!target) {
-      this.showToast("No other models to switch to. Activate more in Providers → Manage Models.");
+      this.showToast("No other models to switch to. Activate more in Providers -> Manage Models.");
       return;
     }
-    await this.selectModelFromPopover(cur, data, target);
+    await this.selectModelFromPopover(sid, data, target);
   }
 
   private mapServerDialog(serverDialog: string): void {
@@ -2477,9 +2799,136 @@ export class WorkspaceController {
       void this.submitComposer();
     });
 
-    this.statusFooterEl = el("div", {
-      className: "sag-composer-bar",
+    // Persistent bottom-bar controls patched in place during streaming.
+    this.modePillRefs.clear();
+    const modeGroup = el("div", {
+      className: "sag-mode-pills",
+      attrs: { role: "group", "aria-label": "Interaction mode" },
     });
+    for (const m of ["agent", "plan", "ask", "debug"] as const) {
+      const labelSpan = el("span", { text: m });
+      const pendingSpan = el("span", { className: "sag-pending-pill", text: "Next" });
+      pendingSpan.hidden = true;
+      const pillBtn = el(
+        "button",
+        {
+          className: "sag-mode-pill",
+          attrs: {
+            type: "button",
+            "aria-pressed": m === "agent" ? "true" : "false",
+            "data-mode": m,
+          },
+        },
+        [labelSpan, pendingSpan],
+      );
+      pillBtn.addEventListener("click", () => {
+        this.closePopover();
+        void this.invokeSlashOp("mode", m);
+      });
+      this.modePillRefs.set(m, { btn: pillBtn, labelSpan, pendingSpan });
+      modeGroup.appendChild(pillBtn);
+    }
+
+    this.modelNameSpan = el("span", { text: "Select Model" });
+    this.modelEffortSpan = el("span", { className: "sag-trigger-sub" });
+    this.modelEffortSpan.hidden = true;
+    this.modelPendingSpan = el("span", { className: "sag-pending-pill", text: "Next" });
+    this.modelPendingSpan.hidden = true;
+    const modelCaretSpan = el("span", {
+      className: "sag-trigger-caret",
+      text: "⌄",
+      attrs: { "aria-hidden": "true" },
+    });
+    this.modelTriggerBtn = el(
+      "button",
+      {
+        className: "sag-quiet-trigger sag-trigger-model",
+        title: "Select model and reasoning effort",
+        attrs: {
+          type: "button",
+          "aria-haspopup": "menu",
+          "aria-expanded": "false",
+        },
+      },
+      [this.modelNameSpan, this.modelEffortSpan, this.modelPendingSpan, modelCaretSpan],
+    );
+    this.modelTriggerBtn.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      this.togglePopover("model");
+    });
+    this.modelAnchorEl = el("div", { className: "sag-popover-anchor" }, [this.modelTriggerBtn]);
+
+    this.promptLabelSpan = el("span", { text: "Programmer" });
+    this.promptVariantSpan = el("span", { className: "sag-trigger-sub" });
+    this.promptVariantSpan.hidden = true;
+    this.promptPendingSpan = el("span", { className: "sag-pending-pill", text: "Next" });
+    this.promptPendingSpan.hidden = true;
+    const promptCaretSpan = el("span", {
+      className: "sag-trigger-caret",
+      text: "⌄",
+      attrs: { "aria-hidden": "true" },
+    });
+    this.promptTriggerBtn = el(
+      "button",
+      {
+        className: "sag-quiet-trigger sag-trigger-prompt",
+        title: "System Prompt: Programmer (Normal)",
+        attrs: {
+          type: "button",
+          "aria-haspopup": "menu",
+          "aria-expanded": "false",
+        },
+      },
+      [this.promptLabelSpan, this.promptVariantSpan, this.promptPendingSpan, promptCaretSpan],
+    );
+    this.promptTriggerBtn.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      this.togglePopover("prompt");
+    });
+    this.promptAnchorEl = el("div", { className: "sag-popover-anchor" }, [this.promptTriggerBtn]);
+
+    this.yoloBtn = btn(
+      "Yolo",
+      "sag-yolo-pill",
+      () => {
+        this.closePopover();
+        void this.toggleYolo();
+      },
+      {
+        "aria-pressed": "false",
+        title: "Toggle session yolo auto-approval (Alt+Y)",
+      },
+    );
+
+    this.thinkingBtn = btn(
+      "Thinking",
+      "sag-thinking-pill",
+      () => {
+        this.closePopover();
+        void this.toggleShowThinking();
+      },
+      {
+        "aria-pressed": "false",
+        title: "Toggle reasoning display (Ctrl+T)",
+      },
+    );
+
+    this.metricsEl = el("div", {
+      className: "sag-metrics-strip font-monospace",
+    });
+
+    const footerControls = el("div", { className: "sag-composer-controls" }, [
+      modeGroup,
+      this.modelAnchorEl,
+      this.promptAnchorEl,
+      this.yoloBtn,
+      this.thinkingBtn,
+    ]);
+    this.statusFooterEl = el("div", { className: "sag-composer-bar" }, [
+      footerControls,
+      this.metricsEl,
+    ]);
+    this.statusFooterEl.hidden = true;
 
     const composerFooter = el(
       "footer",
@@ -2570,6 +3019,7 @@ export class WorkspaceController {
     this.rightPanel = new RightPanel(this.rootEl, {
       isMac: this.isMac,
       onGeometryChange: () => {
+        this.repositionPopoverSubmenu?.();
         this.ensureFileTreeLoadedForActiveWorkspace();
         this.scheduleActiveEditorGutterRefresh();
         this.refreshVisibleEditorMinimaps();
@@ -2843,14 +3293,18 @@ export class WorkspaceController {
   }
 
   private bindGlobalShortcuts(): void {
-    document.addEventListener("mousedown", (ev) => {
-      if (!this.openPopover) return;
-      const target = ev.target;
-      if (target instanceof Element && target.closest(".sag-popover-anchor")) {
-        return;
-      }
-      this.closePopover();
-    });
+    document.addEventListener(
+      "mousedown",
+      (ev) => {
+        if (!this.openPopover) return;
+        const target = ev.target;
+        if (target instanceof Element && target.closest(".sag-popover-anchor")) {
+          return;
+        }
+        this.closePopover();
+      },
+      true,
+    );
 
     // If a native menu accelerator already handled Undo/Redo within 150ms,
     // block the trailing WebView keydown before CodeMirror or <textarea> runs a second undo.
@@ -2962,7 +3416,7 @@ export class WorkspaceController {
         }
         if (this.openPopover) {
           ev.preventDefault();
-          this.closePopover();
+          this.closePopover({ restoreFocus: true });
           return;
         }
         if (!this.completionsEl.hidden) {
@@ -6849,97 +7303,68 @@ export class WorkspaceController {
       });
     }
 
-    const prevSearch = this.statusFooterEl.querySelector<HTMLInputElement>(".sag-popover-search");
-    const hadSearchFocus = prevSearch !== null && document.activeElement === prevSearch;
-    const prevSelStart = hadSearchFocus ? prevSearch.selectionStart : null;
-    const prevSelEnd = hadSearchFocus ? prevSearch.selectionEnd : null;
+    if (!cur) {
+      this.composerBoxEl.dataset["mode"] = "agent";
+      this.closePopover();
+      this.statusFooterEl.hidden = true;
+      return;
+    }
 
-    const activeMode = (cur?.handle.mode ?? "agent").toLowerCase();
-    this.composerBoxEl.dataset.mode =
-      activeMode === "plan" || activeMode === "ask" || activeMode === "debug"
-        ? activeMode
-        : "agent";
+    const footer = resolveDisplayedFooterState(cur.handle);
+    this.composerBoxEl.dataset["mode"] = footer.composerMode;
+    this.statusFooterEl.hidden = false;
 
-    clearNode(this.statusFooterEl);
-    if (cur) {
-      const controls = el("div", { className: "sag-composer-controls" });
-
-      // 1. Interaction mode selector (agent | plan | ask | debug)
-      const modeGroup = el("div", {
-        className: "sag-mode-pills",
-        attrs: { role: "group", "aria-label": "Interaction mode" },
-      });
-      for (const m of ["agent", "plan", "ask", "debug"]) {
-        const active = cur.handle.mode.toLowerCase() === m;
-        modeGroup.appendChild(
-          btn(
-            m,
-            "sag-mode-pill",
-            () => {
-              this.closePopover();
-              void this.invokeSlashOp("mode", m);
-            },
-            { "aria-pressed": active ? "true" : "false", "data-mode": m },
-          ),
-        );
+    for (const m of ["agent", "plan", "ask", "debug"] as const) {
+      const refs = this.modePillRefs.get(m);
+      if (!refs) continue;
+      const isLive = footer.liveMode === m;
+      const isPending = footer.pendingMode === m;
+      refs.btn.setAttribute("aria-pressed", isLive ? "true" : "false");
+      refs.btn.classList.toggle("is-pending", isPending);
+      refs.pendingSpan.hidden = !isPending;
+      if (isPending) {
+        refs.btn.title = `Switches to ${m} on next turn`;
+      } else {
+        refs.btn.removeAttribute("title");
       }
+    }
 
-      // 2. Model + Effort cascading option box (Antigravity-style)
-      const modelAnchor = this.buildModelPopoverAnchor(cur);
+    this.modelTriggerBtn.setAttribute(
+      "aria-expanded",
+      this.openPopover === "model" ? "true" : "false",
+    );
+    this.modelTriggerBtn.classList.toggle("is-pending", footer.modelPending);
+    this.modelTriggerBtn.title = footer.modelTitle;
+    this.modelNameSpan.textContent = footer.modelName;
+    this.modelEffortSpan.textContent = footer.modelEffort;
+    this.modelEffortSpan.hidden = footer.modelEffort === "";
+    this.modelPendingSpan.hidden = !footer.modelPending;
 
-      // 3. System Prompt + Normal/Lite cascading option box
-      const promptAnchor = this.buildPromptPopoverAnchor(cur);
+    this.promptTriggerBtn.setAttribute(
+      "aria-expanded",
+      this.openPopover === "prompt" ? "true" : "false",
+    );
+    this.promptTriggerBtn.classList.toggle("is-pending", footer.promptPending);
+    this.promptTriggerBtn.title = footer.promptTitle;
+    this.promptLabelSpan.textContent = footer.promptLabel;
+    this.promptVariantSpan.textContent = footer.promptVariantBadge;
+    this.promptVariantSpan.hidden = footer.promptVariantBadge === "";
+    this.promptPendingSpan.hidden = !footer.promptPending;
 
-      // 4. Yolo toggle pill & Show-Thinking toggle pill
-      const yoloBtn = btn(
-        cur.handle.yolo ? "Yolo: ON" : "Yolo",
-        "sag-yolo-pill",
-        () => {
-          this.closePopover();
-          void this.toggleYolo();
-        },
-        {
-          "aria-pressed": cur.handle.yolo ? "true" : "false",
-          title: "Toggle session yolo auto-approval (Alt+Y)",
-        },
-      );
+    const yoloOn = Boolean(cur.handle.yolo);
+    this.yoloBtn.textContent = yoloOn ? "Yolo: ON" : "Yolo";
+    this.yoloBtn.setAttribute("aria-pressed", yoloOn ? "true" : "false");
 
-      const showThinking = effectiveShowThinking(cur);
-      const thinkingBtn = btn(
-        showThinking ? "Thinking: ON" : "Thinking",
-        "sag-thinking-pill",
-        () => {
-          this.closePopover();
-          void this.toggleShowThinking();
-        },
-        {
-          "aria-pressed": showThinking ? "true" : "false",
-          title: "Toggle reasoning display (Ctrl+T)",
-        },
-      );
+    const showThinking = effectiveShowThinking(cur);
+    this.thinkingBtn.textContent = showThinking ? "Thinking: ON" : "Thinking";
+    this.thinkingBtn.setAttribute("aria-pressed", showThinking ? "true" : "false");
 
-      controls.append(modeGroup, modelAnchor, promptAnchor, yoloBtn, thinkingBtn);
-
-      // Right side: live tokens, context %, speed, and cost telemetry
-      const met = formatMetricsSummary(cur.handle.status.metrics);
-      const metricsEl = el("div", {
-        className: "sag-metrics-strip font-monospace",
-        text: met.text,
-        ...(met.title ? { title: met.title } : {}),
-      });
-
-      this.statusFooterEl.append(controls, metricsEl);
-
-      if (this.openPopover === "model" && (this.focusModelSearchOnOpen || hadSearchFocus)) {
-        const nextSearch = this.statusFooterEl.querySelector<HTMLInputElement>(".sag-popover-search");
-        if (nextSearch) {
-          this.focusModelSearchOnOpen = false;
-          nextSearch.focus({ preventScroll: true });
-          if (hadSearchFocus && prevSelStart !== null && prevSelEnd !== null) {
-            nextSearch.setSelectionRange(prevSelStart, prevSelEnd);
-          }
-        }
-      }
+    const met = formatMetricsSummary(cur.handle.status.metrics);
+    this.metricsEl.textContent = met.text;
+    if (met.title) {
+      this.metricsEl.title = met.title;
+    } else {
+      this.metricsEl.removeAttribute("title");
     }
   }
 
@@ -6989,12 +7414,72 @@ export class WorkspaceController {
     }
   }
 
-  private closePopover(): void {
-    if (!this.openPopover) return;
+  private closePopover(opts?: { restoreFocus?: boolean }): void {
+    const prevKind = this.openPopover;
+    if (!prevKind && !this.activePopoverMenuEl && !this.activePopoverCleanup) {
+      return;
+    }
     this.openPopover = null;
     this.modelPopoverFilter = "";
-    this.focusModelSearchOnOpen = false;
-    this.renderComposerControls();
+    this.repositionPopoverSubmenu = null;
+    if (this.activePopoverCleanup) {
+      const cleanup = this.activePopoverCleanup;
+      this.activePopoverCleanup = null;
+      cleanup();
+    }
+    if (this.activePopoverMenuEl) {
+      this.activePopoverMenuEl.remove();
+      this.activePopoverMenuEl = null;
+    }
+    this.modelTriggerBtn?.setAttribute("aria-expanded", "false");
+    this.promptTriggerBtn?.setAttribute("aria-expanded", "false");
+    if (opts?.restoreFocus) {
+      if (prevKind === "model") {
+        this.modelTriggerBtn?.focus();
+      } else if (prevKind === "prompt") {
+        this.promptTriggerBtn?.focus();
+      }
+    }
+  }
+
+  private replaceActivePopoverMenu(
+    kind: "model" | "prompt",
+    nextMenu: HTMLElement,
+    repositionSubmenu: (() => void) | null,
+    opts?: { focusSearch?: boolean; preserveScrollTop?: number },
+  ): void {
+    if (this.activePopoverCleanup) {
+      const cleanup = this.activePopoverCleanup;
+      this.activePopoverCleanup = null;
+      cleanup();
+    }
+    if (this.activePopoverMenuEl) {
+      this.activePopoverMenuEl.remove();
+      this.activePopoverMenuEl = null;
+    }
+    const anchor = kind === "model" ? this.modelAnchorEl : this.promptAnchorEl;
+    anchor.appendChild(nextMenu);
+    this.activePopoverMenuEl = nextMenu;
+    this.repositionPopoverSubmenu = repositionSubmenu;
+
+    const onWindowResize = (): void => {
+      this.repositionPopoverSubmenu?.();
+    };
+    window.addEventListener("resize", onWindowResize);
+    this.activePopoverCleanup = () => {
+      window.removeEventListener("resize", onWindowResize);
+    };
+
+    if (opts?.preserveScrollTop !== undefined && opts.preserveScrollTop > 0) {
+      const scrollEl = nextMenu.querySelector<HTMLElement>(".sag-popover-scroll");
+      if (scrollEl) {
+        scrollEl.scrollTop = opts.preserveScrollTop;
+      }
+    }
+    if (opts?.focusSearch && kind === "model" && !document.querySelector("dialog[open]")) {
+      const searchInput = nextMenu.querySelector<HTMLInputElement>(".sag-popover-search");
+      searchInput?.focus({ preventScroll: true });
+    }
   }
 
   private togglePopover(kind: "model" | "prompt"): void {
@@ -7004,36 +7489,55 @@ export class WorkspaceController {
       this.closePopover();
       return;
     }
+    this.closePlanExecModelMenu();
+    this.closePopover();
+    this.popoverScope = defaultPopoverScopeForWorkspace(
+      this.currentWorkspaceKey(),
+      this.popoverScopePinnedForWs,
+      this.popoverScope,
+    );
     this.openPopover = kind;
     this.modelPopoverFilter = "";
-    this.focusModelSearchOnOpen = kind === "model";
     const sid = cur.handle.sessionId;
     if (kind === "model") {
       this.popoverModelsData = null;
-      this.renderComposerControls();
+      this.modelTriggerBtn.setAttribute("aria-expanded", "true");
+      const loading = this.buildModelPopoverMenu(sid);
+      this.replaceActivePopoverMenu("model", loading.menu, loading.repositionSubmenu);
       void rpc
         .modelsList(sid)
         .then((data) => {
+          this.sessionModelsList.set(sid, data);
           if (this.openPopover !== "model" || this.activeSessionId !== sid) return;
           this.popoverModelsData = data;
-          this.renderComposerControls();
+          const loaded = this.buildModelPopoverMenu(sid);
+          this.replaceActivePopoverMenu("model", loaded.menu, loaded.repositionSubmenu, {
+            focusSearch: true,
+          });
         })
         .catch((err) => {
-          this.closePopover();
+          if (this.openPopover === "model") {
+            this.closePopover();
+          }
           this.showToast(`Load models failed: ${formatError(err)}`, true);
         });
     } else {
       this.popoverPromptsData = null;
-      this.renderComposerControls();
+      this.promptTriggerBtn.setAttribute("aria-expanded", "true");
+      const loading = this.buildPromptPopoverMenu(sid);
+      this.replaceActivePopoverMenu("prompt", loading.menu, loading.repositionSubmenu);
       void rpc
         .promptsList(sid)
         .then((data) => {
           if (this.openPopover !== "prompt" || this.activeSessionId !== sid) return;
           this.popoverPromptsData = data;
-          this.renderComposerControls();
+          const loaded = this.buildPromptPopoverMenu(sid);
+          this.replaceActivePopoverMenu("prompt", loaded.menu, loaded.repositionSubmenu);
         })
         .catch((err) => {
-          this.closePopover();
+          if (this.openPopover === "prompt") {
+            this.closePopover();
+          }
           this.showToast(`Load system prompts failed: ${formatError(err)}`, true);
         });
     }
@@ -7103,59 +7607,10 @@ export class WorkspaceController {
     submenuHost.style.top = `${topPx}px`;
   }
 
-  private buildModelPopoverAnchor(cur: SessionViewState): HTMLElement {
-    const isOpen = this.openPopover === "model";
-    const modelName =
-      formatProviderModelLabel(cur.handle.provider, cur.handle.model) || "Select Model";
-    const effortLabel = formatEffortLabel(
-      cur.handle.status.reasoningEffort || cur.handle.status.defaultReasoningEffort,
-    );
-    const fullTitle = formatProviderModelLabel(cur.handle.provider, cur.handle.model);
-
-    const triggerChildren: HTMLElement[] = [
-      el("span", { text: modelName }),
-    ];
-    if (effortLabel) {
-      triggerChildren.push(
-        el("span", { className: "sag-trigger-sub", text: effortLabel }),
-      );
-    }
-    triggerChildren.push(
-      el("span", {
-        className: "sag-trigger-caret",
-        text: "⌄",
-        attrs: { "aria-hidden": "true" },
-      }),
-    );
-
-    const trigger = el(
-      "button",
-      {
-        className: "sag-quiet-trigger sag-trigger-model",
-        title: fullTitle
-          ? `Model: ${fullTitle}${effortLabel ? ` (${effortLabel})` : ""}. Click to switch model or reasoning effort.`
-          : "Select model and reasoning effort",
-        attrs: {
-          type: "button",
-          "aria-haspopup": "menu",
-          "aria-expanded": isOpen ? "true" : "false",
-        },
-      },
-      triggerChildren,
-    );
-    trigger.addEventListener("click", (ev) => {
-      ev.stopPropagation();
-      this.togglePopover("model");
-    });
-
-    const anchorChildren: HTMLElement[] = [trigger];
-    if (isOpen) {
-      anchorChildren.push(this.buildModelPopoverMenu(cur));
-    }
-    return el("div", { className: "sag-popover-anchor" }, anchorChildren);
-  }
-
-  private buildModelPopoverMenu(cur: SessionViewState): HTMLElement {
+  private buildModelPopoverMenu(sessionId: string): {
+    menu: HTMLElement;
+    repositionSubmenu: (() => void) | null;
+  } {
     const menu = el("div", {
       className: "sag-popover-menu",
       attrs: { role: "menu", "aria-label": "Select model and reasoning effort" },
@@ -7165,7 +7620,7 @@ export class WorkspaceController {
       menu.appendChild(
         el("div", { className: "sag-popover-heading", text: "Loading models..." }),
       );
-      return menu;
+      return { menu, repositionSubmenu: null };
     }
 
     const submenuHost = el("div", { className: "sag-popover-submenu" });
@@ -7183,11 +7638,24 @@ export class WorkspaceController {
       }
     };
 
+    const syncOpenSubmenuPosition = (): void => {
+      if (!openSubmenuTarget || submenuHost.hidden) return;
+      const scrollRect = scrollEl.getBoundingClientRect();
+      const rowRect = openSubmenuTarget.row.getBoundingClientRect();
+      if (rowRect.bottom <= scrollRect.top || rowRect.top >= scrollRect.bottom) {
+        hideSubmenu();
+      } else {
+        this.positionPopoverSubmenu(menu, submenuHost, openSubmenuTarget.row);
+      }
+    };
+
     const showEffortSubmenu = (
       item: ActiveModelItem,
       rowKey: string,
       rowEl: HTMLButtonElement,
     ): void => {
+      const liveSession = this.sessions.get(sessionId);
+      if (!liveSession) return;
       const options = modelEffortOptions(item);
       for (const r of rowEls) {
         r.row.classList.toggle("sag-popover-row-open", r.key === rowKey && options.length > 0);
@@ -7204,16 +7672,18 @@ export class WorkspaceController {
         el("div", { className: "sag-popover-heading", text: "Thinking effort" }),
       );
 
-      const isCurrentModel =
-        item.providerId === data.currentProviderId && item.model === data.currentModel;
+      const sel = resolveEffectiveModelPopoverSelection(data, liveSession.handle.status);
+      const isSelectedModel =
+        item.providerId === sel.providerId && item.model === sel.model;
       const scope = this.effectivePopoverScope(data.projectAvailable);
       const pinned =
         scope === "project"
           ? configuredModelEffort(item)
           : (item.globalSettings?.["reasoningEffort"] ?? "").trim();
       const activeEffort =
-        pinned ||
-        (isCurrentModel ? (cur.handle.status.reasoningEffort ?? "").trim() : "");
+        isSelectedModel && sel.hasPendingEffort
+          ? sel.effort
+          : pinned || (isSelectedModel ? sel.effort : "");
 
       for (const opt of options) {
         const optLabel = formatEffortMenuOption(opt, item);
@@ -7240,7 +7710,7 @@ export class WorkspaceController {
         );
         optBtn.addEventListener("click", (ev) => {
           ev.stopPropagation();
-          void this.selectEffortFromPopover(cur, data, item, opt);
+          void this.selectEffortFromPopover(sessionId, data, item, opt);
         });
         submenuHost.appendChild(optBtn);
       }
@@ -7253,6 +7723,8 @@ export class WorkspaceController {
       hideSubmenu();
       clearNode(scrollEl);
       rowEls = [];
+      const liveSession = this.sessions.get(sessionId);
+      if (!liveSession) return;
       if (sortedModels.length === 0) {
         scrollEl.appendChild(
           el("div", {
@@ -7274,16 +7746,18 @@ export class WorkspaceController {
         return;
       }
 
+      const sel = resolveEffectiveModelPopoverSelection(data, liveSession.handle.status);
       for (const item of filtered) {
         const rowKey = `${item.providerId}::${item.model}`;
-        const isCurrent =
-          item.providerId === data.currentProviderId && item.model === data.currentModel;
+        const isSelected =
+          item.providerId === sel.providerId && item.model === sel.model;
         const effortOpts = modelEffortOptions(item);
-        const itemEffort = effectiveModelEffortLabel(
-          item,
-          cur.handle.status.reasoningEffort,
-          isCurrent,
-        );
+        const itemEffort =
+          isSelected && sel.hasPendingEffort
+            ? sel.effort
+              ? formatEffortLabel(sel.effort)
+              : defaultModelEffortLabel(item)
+            : effectiveModelEffortLabel(item, sel.effort, isSelected);
         const rowLabel = formatProviderModelLabel(
           item.displayId || item.providerId,
           item.model,
@@ -7297,7 +7771,7 @@ export class WorkspaceController {
         }
 
         const metaParts: HTMLElement[] = [];
-        if (isCurrent) {
+        if (isSelected) {
           metaParts.push(el("span", { className: "sag-popover-check", text: "✓" }));
         }
         if (effortOpts.length > 0) {
@@ -7323,7 +7797,7 @@ export class WorkspaceController {
         });
         row.addEventListener("click", (ev) => {
           ev.stopPropagation();
-          void this.selectModelFromPopover(cur, data, item);
+          void this.selectModelFromPopover(sessionId, data, item);
         });
         rowEls.push({ key: rowKey, item, row });
         scrollEl.appendChild(row);
@@ -7357,7 +7831,7 @@ export class WorkspaceController {
           this.modelPopoverFilter = "";
           renderModelRows();
         } else {
-          this.closePopover();
+          this.closePopover({ restoreFocus: true });
         }
         return;
       }
@@ -7371,7 +7845,7 @@ export class WorkspaceController {
         ev.stopPropagation();
         const first = rowEls[0];
         if (first) {
-          void this.selectModelFromPopover(cur, data, first.item);
+          void this.selectModelFromPopover(sessionId, data, first.item);
         }
       }
     });
@@ -7394,14 +7868,7 @@ export class WorkspaceController {
     scrollEl.addEventListener(
       "scroll",
       () => {
-        if (!openSubmenuTarget) return;
-        const scrollRect = scrollEl.getBoundingClientRect();
-        const rowRect = openSubmenuTarget.row.getBoundingClientRect();
-        if (rowRect.bottom <= scrollRect.top || rowRect.top >= scrollRect.bottom) {
-          hideSubmenu();
-        } else {
-          this.positionPopoverSubmenu(menu, submenuHost, openSubmenuTarget.row);
-        }
+        syncOpenSubmenuPosition();
       },
       { passive: true },
     );
@@ -7430,11 +7897,11 @@ export class WorkspaceController {
     menu.appendChild(manageRow);
     menu.appendChild(submenuHost);
 
-    return menu;
+    return { menu, repositionSubmenu: syncOpenSubmenuPosition };
   }
 
   private async selectModelFromPopover(
-    cur: SessionViewState,
+    sessionId: string,
     data: ModelsListResult,
     item: ActiveModelItem,
   ): Promise<void> {
@@ -7448,29 +7915,32 @@ export class WorkspaceController {
       });
       if (!ok) return;
     }
+    if (!this.sessions.has(sessionId)) return;
     this.popoverScopePinnedForWs = this.currentWorkspaceKey() || "__pinned__";
     try {
       const res = await rpc.modelsSelect({
-        sessionId: cur.handle.sessionId,
+        sessionId,
         providerId: item.providerId,
         model: item.model,
         scope,
       });
-      this.selectedPlanExecModel.delete(cur.handle.sessionId);
-      this.applySessionHandleUpdate(res.session, res.notice);
-      void this.refreshSessionModelsList(cur.handle.sessionId);
+      this.selectedPlanExecModel.delete(sessionId);
+      const label = formatProviderModelLabel(item.displayId || item.providerId, item.model);
+      const toastMsg =
+        res.notice || (res.deferred ? `Model ${label} queued for next turn` : undefined);
+      this.applySessionHandleUpdate(res.session, toastMsg);
+      void this.refreshSessionModelsList(sessionId);
     } catch (err) {
       this.showToast(`Switch model failed: ${formatError(err)}`, true);
     }
   }
 
   private async selectEffortFromPopover(
-    cur: SessionViewState,
+    sessionId: string,
     data: ModelsListResult,
     item: ActiveModelItem,
     effort: string,
   ): Promise<void> {
-    const sid = cur.handle.sessionId;
     const isCurrent =
       item.providerId === data.currentProviderId && item.model === data.currentModel;
     const scope = this.effectivePopoverScope(data.projectAvailable);
@@ -7483,20 +7953,26 @@ export class WorkspaceController {
       });
       if (!ok) return;
     }
+    if (!this.sessions.has(sessionId)) return;
     this.popoverScopePinnedForWs = this.currentWorkspaceKey() || "__pinned__";
     try {
+      let deferred = false;
       if (!isCurrent) {
         const sel = await rpc.modelsSelect({
-          sessionId: sid,
+          sessionId,
           providerId: item.providerId,
           model: item.model,
           scope,
         });
-        this.selectedPlanExecModel.delete(sid);
-        cur.handle = { ...sel.session, status: { ...sel.session.status } };
+        deferred = deferred || Boolean(sel.deferred);
+        this.selectedPlanExecModel.delete(sessionId);
+        const cur = this.sessions.get(sessionId);
+        if (cur) {
+          cur.handle = { ...sel.session, status: { ...sel.session.status } };
+        }
       }
       await rpc.modelsSetting({
-        sessionId: sid,
+        sessionId,
         providerId: item.providerId,
         model: item.model,
         scope,
@@ -7504,67 +7980,30 @@ export class WorkspaceController {
         value: effort,
         clear: effort === "",
       });
-      const snap = await rpc.sessionSnapshotOpts(sid, 0, true);
-      const live = this.sessions.get(sid);
+      const snap = await rpc.sessionSnapshotOpts(sessionId, 0, true);
+      deferred =
+        deferred ||
+        snap.session.status.pending?.reasoningEffort !== undefined ||
+        Boolean(snap.session.status.pending?.model);
+      const live = this.sessions.get(sessionId);
       if (live) {
-        live.handle = snap.session;
+        applyStatusSnapshot(live, snap);
         this.scheduleRender();
       }
-      void this.refreshSessionModelsList(sid);
+      if (deferred) {
+        const effLabel = effort ? formatEffortLabel(effort) : "Default";
+        this.showToast(`Reasoning effort (${effLabel}) queued for next turn`);
+      }
+      void this.refreshSessionModelsList(sessionId);
     } catch (err) {
       this.showToast(`Set reasoning effort failed: ${formatError(err)}`, true);
     }
   }
 
-  private buildPromptPopoverAnchor(cur: SessionViewState): HTMLElement {
-    const isOpen = this.openPopover === "prompt";
-    const desc = describeSystemPrompt(
-      cur.handle.status.systemPromptId,
-      cur.handle.status.detail,
-    );
-
-    const triggerChildren: HTMLElement[] = [
-      el("span", { text: desc.label }),
-    ];
-    if (desc.variant === "lite") {
-      triggerChildren.push(el("span", { className: "sag-trigger-sub", text: "Lite" }));
-    } else if (desc.variant === "custom") {
-      triggerChildren.push(el("span", { className: "sag-trigger-sub", text: "Custom" }));
-    }
-    triggerChildren.push(
-      el("span", {
-        className: "sag-trigger-caret",
-        text: "⌄",
-        attrs: { "aria-hidden": "true" },
-      }),
-    );
-
-    const trigger = el(
-      "button",
-      {
-        className: "sag-quiet-trigger sag-trigger-prompt",
-        title: `System Prompt: ${desc.label}${desc.variant === "lite" ? " (Lite)" : desc.variant === "custom" ? " (Custom)" : " (Normal)"}`,
-        attrs: {
-          type: "button",
-          "aria-haspopup": "menu",
-          "aria-expanded": isOpen ? "true" : "false",
-        },
-      },
-      triggerChildren,
-    );
-    trigger.addEventListener("click", (ev) => {
-      ev.stopPropagation();
-      this.togglePopover("prompt");
-    });
-
-    const anchorChildren: HTMLElement[] = [trigger];
-    if (isOpen) {
-      anchorChildren.push(this.buildPromptPopoverMenu(cur));
-    }
-    return el("div", { className: "sag-popover-anchor" }, anchorChildren);
-  }
-
-  private buildPromptPopoverMenu(cur: SessionViewState): HTMLElement {
+  private buildPromptPopoverMenu(sessionId: string): {
+    menu: HTMLElement;
+    repositionSubmenu: (() => void) | null;
+  } {
     const menu = el("div", {
       className: "sag-popover-menu",
       attrs: { role: "menu", "aria-label": "Select system prompt" },
@@ -7574,13 +8013,16 @@ export class WorkspaceController {
       menu.appendChild(
         el("div", { className: "sag-popover-heading", text: "Loading prompts..." }),
       );
-      return menu;
+      return { menu, repositionSubmenu: null };
     }
 
     const submenuHost = el("div", { className: "sag-popover-submenu" });
     submenuHost.hidden = true;
     const scrollEl = el("div", { className: "sag-popover-scroll" });
-    const currentId = (data.currentId || cur.handle.status.systemPromptId || "").trim();
+    const initialSession = this.sessions.get(sessionId);
+    const currentId = initialSession
+      ? resolveEffectivePromptPopoverId(data, initialSession.handle.status)
+      : (data.currentId ?? "").trim();
     const groups = groupPromptPresets(data.presets);
     const rowEls: Array<{ personality: string; row: HTMLButtonElement }> = [];
     let openRowEl: HTMLButtonElement | null = null;
@@ -7593,10 +8035,25 @@ export class WorkspaceController {
       }
     };
 
+    const syncOpenSubmenuPosition = (): void => {
+      if (!openRowEl || submenuHost.hidden) return;
+      const scrollRect = scrollEl.getBoundingClientRect();
+      const rowRect = openRowEl.getBoundingClientRect();
+      if (rowRect.bottom <= scrollRect.top || rowRect.top >= scrollRect.bottom) {
+        hideSubmenu();
+      } else {
+        this.positionPopoverSubmenu(menu, submenuHost, openRowEl);
+      }
+    };
+
     const showVariantSubmenu = (
       group: (typeof groups)[number],
       rowEl: HTMLButtonElement,
     ): void => {
+      const liveSession = this.sessions.get(sessionId);
+      const activeId = liveSession
+        ? resolveEffectivePromptPopoverId(data, liveSession.handle.status)
+        : currentId;
       for (const r of rowEls) {
         r.row.classList.toggle("sag-popover-row-open", r.personality === group.personality);
       }
@@ -7613,7 +8070,7 @@ export class WorkspaceController {
       ].filter((v) => v.id !== "");
 
       for (const v of variants) {
-        const selected = currentId.toLowerCase() === v.id.toLowerCase();
+        const selected = activeId.toLowerCase() === v.id.toLowerCase();
         const optBtn = el(
           "button",
           {
@@ -7633,17 +8090,26 @@ export class WorkspaceController {
         );
         optBtn.addEventListener("click", (ev) => {
           ev.stopPropagation();
-          void this.selectPromptFromPopover(cur, data, v.id);
+          void this.selectPromptFromPopover(sessionId, data, v.id);
         });
         submenuHost.appendChild(optBtn);
       }
       this.positionPopoverSubmenu(menu, submenuHost, rowEl);
     };
 
+    const resetLabelSpan = el("span", {
+      className: "sag-trigger-sub",
+      text: promptResetLabelForScope(this.effectivePopoverScope(data.projectAvailable)),
+    });
+
     if (data.projectAvailable) {
       const headerRow = el("div", { className: "sag-popover-header" }, [
         el("span", { className: "sag-popover-heading p-0", text: "Scope" }),
-        this.buildPopoverScopeToggle(),
+        this.buildPopoverScopeToggle(() => {
+          resetLabelSpan.textContent = promptResetLabelForScope(
+            this.effectivePopoverScope(data.projectAvailable),
+          );
+        }),
       ]);
       headerRow.addEventListener("mouseenter", () => {
         hideSubmenu();
@@ -7690,9 +8156,14 @@ export class WorkspaceController {
       });
       row.addEventListener("click", (ev) => {
         ev.stopPropagation();
-        const targetId = isLite ? g.liteId : g.normalId || g.liteId;
+        const liveSession = this.sessions.get(sessionId);
+        const activeId = liveSession
+          ? resolveEffectivePromptPopoverId(data, liveSession.handle.status)
+          : currentId;
+        const preferLite = activeId.toLowerCase() === g.liteId.toLowerCase();
+        const targetId = preferLite ? g.liteId : g.normalId || g.liteId;
         if (targetId) {
-          void this.selectPromptFromPopover(cur, data, targetId);
+          void this.selectPromptFromPopover(sessionId, data, targetId);
         }
       });
       rowEls.push({ personality: g.personality, row });
@@ -7724,7 +8195,7 @@ export class WorkspaceController {
         });
         row.addEventListener("click", (ev) => {
           ev.stopPropagation();
-          void this.selectPromptFromPopover(cur, data, cname);
+          void this.selectPromptFromPopover(sessionId, data, cname);
         });
         scrollEl.appendChild(row);
       }
@@ -7733,14 +8204,7 @@ export class WorkspaceController {
     scrollEl.addEventListener(
       "scroll",
       () => {
-        if (!openRowEl) return;
-        const scrollRect = scrollEl.getBoundingClientRect();
-        const rowRect = openRowEl.getBoundingClientRect();
-        if (rowRect.bottom <= scrollRect.top || rowRect.top >= scrollRect.bottom) {
-          hideSubmenu();
-        } else {
-          this.positionPopoverSubmenu(menu, submenuHost, openRowEl);
-        }
+        syncOpenSubmenuPosition();
       },
       { passive: true },
     );
@@ -7748,24 +8212,20 @@ export class WorkspaceController {
     menu.appendChild(scrollEl);
     menu.appendChild(el("div", { className: "sag-popover-divider" }));
 
-    const promptResetLabel =
-      this.effectivePopoverScope(data.projectAvailable) === "project"
-        ? "Clear Project Override (Use Global)"
-        : "Reset Global to Default";
     const resetRow = el(
       "button",
       {
         className: "sag-popover-row",
         attrs: { type: "button", role: "menuitem" },
       },
-      [el("span", { className: "sag-trigger-sub", text: promptResetLabel })],
+      [resetLabelSpan],
     );
     resetRow.addEventListener("mouseenter", () => {
       hideSubmenu();
     });
     resetRow.addEventListener("click", (ev) => {
       ev.stopPropagation();
-      void this.selectPromptFromPopover(cur, data, "");
+      void this.selectPromptFromPopover(sessionId, data, "");
     });
     menu.appendChild(resetRow);
 
@@ -7788,25 +8248,31 @@ export class WorkspaceController {
     menu.appendChild(manageRow);
     menu.appendChild(submenuHost);
 
-    return menu;
+    return { menu, repositionSubmenu: syncOpenSubmenuPosition };
   }
 
   private async selectPromptFromPopover(
-    cur: SessionViewState,
+    sessionId: string,
     data: PromptsListResult,
     presetId: string,
   ): Promise<void> {
     const scope = this.effectivePopoverScope(data.projectAvailable);
     this.closePopover();
+    if (!this.sessions.has(sessionId)) return;
     this.popoverScopePinnedForWs = this.currentWorkspaceKey() || "__pinned__";
     try {
       const res = await rpc.promptsSelect({
-        sessionId: cur.handle.sessionId,
+        sessionId,
         presetId,
         scope,
       });
-      cur.handle.status = res.status;
-      if (presetId === "" && res.info) {
+      const live = this.sessions.get(sessionId);
+      if (live) {
+        live.handle.status = res.status;
+      }
+      if (res.deferred) {
+        this.showToast(res.info || "System prompt queued for next turn");
+      } else if (presetId === "" && res.info) {
         this.showToast(res.info);
       }
       this.scheduleRender();
@@ -8311,10 +8777,6 @@ export class WorkspaceController {
         return;
       }
       if (sub.kind === "mode_only") {
-        if (cur.activeTurnId && !opAllowedMidTurn("mode", this.operations)) {
-          this.showToast(`Wait for the current turn to finish before switching to /${sub.modeTarget}.`, true);
-          return;
-        }
         this.clearComposerChips(cur.handle.sessionId);
         this.composerInput.value = "";
         this.syncComposerHeight();
@@ -8323,11 +8785,8 @@ export class WorkspaceController {
         return;
       }
       if (sub.kind === "mode_and_prompt") {
-        if (cur.handle.mode.toLowerCase() !== sub.modeTarget) {
-          if (cur.activeTurnId || cur.pendingOpLabel) {
-            this.showToast(`Wait for the current turn to finish before switching to /${sub.modeTarget}.`, true);
-            return;
-          }
+        const effectiveMode = (cur.handle.status.pending?.mode || cur.handle.mode).toLowerCase();
+        if (effectiveMode !== sub.modeTarget) {
           const switched = await this.invokeSlashOp("mode", sub.modeTarget);
           if (!switched) {
             return;
@@ -8367,7 +8826,11 @@ export class WorkspaceController {
             return;
           }
         }
-        if (cur.activeTurnId && !opAllowedMidTurn(sub.op, this.operations)) {
+        if (
+          cur.activeTurnId &&
+          !isMidTurnModeInvoke(sub.op, sub.args) &&
+          !opAllowedMidTurn(sub.op, this.operations)
+        ) {
           this.showToast(`Wait for the current turn to finish before running /${sub.op}.`, true);
           return;
         }
@@ -8449,7 +8912,38 @@ export class WorkspaceController {
           return;
         }
       }
-      if (cur.activeTurnId && !opAllowedMidTurn(match.op, this.operations)) {
+      if (isCanonicalMode(match.op) && (cur.activeTurnId || cur.pendingOpLabel)) {
+        const targetMode = match.op.trim().toLowerCase() as CanonicalMode;
+        if (match.args === "") {
+          this.noteActiveComposerChanged();
+          await this.invokeSlashOp("mode", targetMode);
+          return;
+        }
+        const effectiveMode = (cur.handle.status.pending?.mode || cur.handle.mode).toLowerCase();
+        if (effectiveMode !== targetMode) {
+          const switched = await this.invokeSlashOp("mode", targetMode);
+          if (!switched) {
+            this.composerInput.value = raw;
+            this.syncComposerHeight();
+            return;
+          }
+        }
+        this.sessionComposerText.set(cur.handle.sessionId, "");
+        if (cur.activeTurnId || cur.pendingOpLabel) {
+          cur.queued.push({ text: match.args, images: [] });
+          this.scheduleComposerDraftSync(cur.handle.sessionId);
+          this.renderComposerControls();
+          return;
+        }
+        this.scheduleComposerDraftSync(cur.handle.sessionId);
+        await this.sendPrompt(cur, { text: match.args, images: [] }, match.args);
+        return;
+      }
+      if (
+        cur.activeTurnId &&
+        !isMidTurnModeInvoke(match.op, match.args) &&
+        !opAllowedMidTurn(match.op, this.operations)
+      ) {
         // The daemon refuses these mid-turn too; keep the text so the user
         // can send it once the turn ends.
         this.composerInput.value = raw;
@@ -8590,6 +9084,7 @@ export class WorkspaceController {
 
   private restoreInMemoryComposerText(prevSessionId: string, nextSessionId: string): void {
     if (prevSessionId === nextSessionId) return;
+    this.closePopover();
     this.closePlanExecModelMenu();
     if (prevSessionId === "") {
       // Initial attach: keep anything the user already started typing while

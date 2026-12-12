@@ -9,10 +9,12 @@ import (
 	"strings"
 	"time"
 
+	"github.com/undeadindustries/sagittarius/internal/agent"
 	"github.com/undeadindustries/sagittarius/internal/bgproc"
 	"github.com/undeadindustries/sagittarius/internal/config"
 	"github.com/undeadindustries/sagittarius/internal/credentials"
 	"github.com/undeadindustries/sagittarius/internal/customprompt"
+	"github.com/undeadindustries/sagittarius/internal/provider"
 	"github.com/undeadindustries/sagittarius/internal/session"
 	"github.com/undeadindustries/sagittarius/internal/ui/mcpdialog"
 	"github.com/undeadindustries/sagittarius/internal/ui/modesdialog"
@@ -195,6 +197,7 @@ func (ms *managedSession) statusSnapshot() protocol.StatusSnapshot {
 		}
 		snap.Metrics = m
 	}
+	snap.Pending = ms.computePendingConfig(activeID, modelName, snap.Detail)
 	return snap
 }
 
@@ -621,9 +624,9 @@ func settingsActiveRaw(docs *config.Documents, scope config.SettingScope) string
 	}
 	var s *config.Settings
 	if scope == config.ScopeProject {
-		s = docs.Project
+		s = docs.ProjectSnapshot()
 	} else {
-		s = docs.Global
+		s = docs.GlobalSnapshot()
 	}
 	if s == nil || s.Providers == nil {
 		return ""
@@ -1028,16 +1031,33 @@ func (s *Server) handleModelsSelect(ctx context.Context, raw json.RawMessage) (a
 	if err != nil {
 		return nil, err
 	}
-	var notice string
-	if err := ms.withIdleOp(func() error {
-		if sErr := deps.SelectCurrentModel(ctx, in.ProviderID, in.Model, scope); sErr != nil {
-			return sErr
-		}
-		notice = deps.ContextFitNotice()
-		return nil
-	}); err != nil {
+	busy, err := ms.lockOpState(ctx)
+	if err != nil {
 		return nil, err
 	}
+	defer ms.opMu.Unlock()
+
+	if busy {
+		normProv, normModel, vErr := provider.ValidateModelSelection(ms.effectiveSettingsSnapshot(), in.ProviderID, in.Model)
+		if vErr != nil {
+			return nil, &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: vErr.Error()}
+		}
+		ms.stagePending(pendingEntry{
+			kind:       pendingKindModel,
+			providerID: normProv,
+			model:      normModel,
+			scope:      scope,
+		})
+		ms.emitCurrentStatus()
+		return protocol.ModelsSelectResult{Deferred: true, Session: ms.Handle()}, nil
+	}
+
+	ms.applyPendingNextTurnLocked(ctx)
+	if sErr := deps.SelectCurrentModel(ctx, in.ProviderID, in.Model, scope); sErr != nil {
+		return nil, sErr
+	}
+	notice := deps.ContextFitNotice()
+	ms.emitCurrentStatus()
 	return protocol.ModelsSelectResult{Notice: notice, Session: ms.Handle()}, nil
 }
 
@@ -1059,18 +1079,45 @@ func (s *Server) handleModelsSetting(ctx context.Context, raw json.RawMessage) (
 			return nil, sErr
 		}
 	}
-	if err := ms.withIdleOp(func() error {
-		if in.Clear {
-			return deps.ClearModelSetting(ctx, in.ProviderID, in.Model, in.Key, scope)
-		}
-		return deps.SetModelSetting(ctx, in.ProviderID, in.Model, in.Key, in.Value, scope)
-	}); err != nil {
+	busy, err := ms.lockOpState(ctx)
+	if err != nil {
 		return nil, err
 	}
+	defer ms.opMu.Unlock()
+
+	if busy {
+		normProv, normModel, normKey, vErr := validateModelSettingParams(ms.effectiveSettingsSnapshot(), in)
+		if vErr != nil {
+			return nil, vErr
+		}
+		ms.stagePending(pendingEntry{
+			kind:       pendingKindModelSetting,
+			providerID: normProv,
+			model:      normModel,
+			scope:      scope,
+			key:        normKey,
+			value:      strings.TrimSpace(in.Value),
+			clear:      in.Clear,
+		})
+		ms.emitCurrentStatus()
+		return protocol.OKResult{OK: true, Deferred: true}, nil
+	}
+
+	ms.applyPendingNextTurnLocked(ctx)
+	if in.Clear {
+		if err := deps.ClearModelSetting(ctx, in.ProviderID, in.Model, in.Key, scope); err != nil {
+			return nil, err
+		}
+	} else {
+		if err := deps.SetModelSetting(ctx, in.ProviderID, in.Model, in.Key, in.Value, scope); err != nil {
+			return nil, err
+		}
+	}
+	ms.emitCurrentStatus()
 	return protocol.OKResult{OK: true}, nil
 }
 
-func (s *Server) handleReasoningCycle(_ context.Context, raw json.RawMessage) (any, error) {
+func (s *Server) handleReasoningCycle(ctx context.Context, raw json.RawMessage) (any, error) {
 	var in protocol.SessionIDParams
 	if err := json.Unmarshal(raw, &in); err != nil {
 		return nil, &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: err.Error()}
@@ -1079,18 +1126,51 @@ func (s *Server) handleReasoningCycle(_ context.Context, raw json.RawMessage) (a
 	if err != nil {
 		return nil, err
 	}
-	var level, desc string
-	if err := ms.withIdleOp(func() error {
-		var cErr error
-		level, desc, cErr = ms.app.CycleReasoningEffort()
-		return cErr
-	}); err != nil {
+	busy, err := ms.lockOpState(ctx)
+	if err != nil {
 		return nil, err
 	}
+	defer ms.opMu.Unlock()
+
+	if busy {
+		sim := ms.simulateNextTurn()
+		nextLevel, desc, cErr := agent.NextReasoningCycleStep(sim.effective, sim.providerID, sim.model)
+		if cErr != nil {
+			return nil, cErr
+		}
+		scope := config.ScopeGlobal
+		if ms.eng != nil && ms.eng.Docs != nil && ms.eng.Docs.ProjectAvailable() &&
+			projectDefinesModelReasoningEffort(ms.eng.Docs.ProjectSnapshot(), sim.providerID, sim.model) {
+			scope = config.ScopeProject
+		}
+		ms.stagePending(pendingEntry{
+			kind:       pendingKindModelSetting,
+			providerID: sim.providerID,
+			model:      sim.model,
+			scope:      scope,
+			key:        "reasoningEffort",
+			value:      nextLevel,
+			clear:      nextLevel == "",
+		})
+		st := ms.emitCurrentStatus()
+		return protocol.ReasoningCycleResult{
+			Level:       nextLevel,
+			Description: desc,
+			Status:      st,
+			Deferred:    true,
+		}, nil
+	}
+
+	ms.applyPendingNextTurnLocked(ctx)
+	level, desc, cErr := ms.app.CycleReasoningEffort()
+	if cErr != nil {
+		return nil, cErr
+	}
+	st := ms.emitCurrentStatus()
 	return protocol.ReasoningCycleResult{
 		Level:       level,
 		Description: desc,
-		Status:      ms.statusSnapshot(),
+		Status:      st,
 	}, nil
 }
 
@@ -1115,8 +1195,8 @@ func (s *Server) handleModesGet(_ context.Context, raw json.RawMessage) (any, er
 	}
 	var globalSettings, projectSettings *config.Settings
 	if ms.eng != nil && ms.eng.Docs != nil {
-		globalSettings = ms.eng.Docs.Global
-		projectSettings = ms.eng.Docs.Project
+		globalSettings = ms.eng.Docs.GlobalSnapshot()
+		projectSettings = ms.eng.Docs.ProjectSnapshot()
 	}
 	modeItems := make([]protocol.ModeRouteItem, 0, 4)
 	for _, m := range mDeps.ListModes() {
@@ -1174,33 +1254,69 @@ func (s *Server) handleModesSet(ctx context.Context, raw json.RawMessage) (any, 
 	if err != nil {
 		return nil, err
 	}
+	rawTarget := strings.ToLower(strings.TrimSpace(in.Target))
+	if rawTarget != "" && rawTarget != "modes" && rawTarget != "subagents" {
+		return nil, &jsonrpc.RPCError{
+			Code:    jsonrpc.ErrInvalidParams,
+			Message: fmt.Sprintf("unknown modes/set target %q (expected \"modes\" or \"subagents\")", in.Target),
+		}
+	}
 	deps := ms.app.ModesDialogDeps()
-	if strings.EqualFold(strings.TrimSpace(in.Target), "subagents") {
+	if rawTarget == "subagents" {
 		deps = ms.app.SubagentsDialogDeps()
 	}
 	scope, err := resolveEffectiveScope(in.Scope, deps.ProjectAvailable())
 	if err != nil {
 		return nil, err
 	}
-	var info string
-	if err := ms.withIdleOp(func() error {
-		switch {
-		case in.ResetAll:
-			r, ok := deps.(modesdialog.Resetter)
-			if !ok {
-				return &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: "resetAll is not supported for this target"}
-			}
-			var rErr error
-			info, rErr = r.ResetAllOverrides(ctx, scope)
-			return rErr
-		case in.Clear:
-			return deps.ClearModeOverride(ctx, in.Slot, scope)
-		default:
-			return deps.SetModeOverride(ctx, in.Slot, in.ProviderID, in.Model, scope)
-		}
-	}); err != nil {
+	busy, err := ms.lockOpState(ctx)
+	if err != nil {
 		return nil, err
 	}
+	defer ms.opMu.Unlock()
+
+	if busy {
+		target, slot, normProv, normModel, clearSlot, vErr := validateModesSetParams(ms.effectiveSettingsSnapshot(), in)
+		if vErr != nil {
+			return nil, vErr
+		}
+		ms.stagePending(pendingEntry{
+			kind:       pendingKindModeRoute,
+			target:     target,
+			slot:       slot,
+			providerID: normProv,
+			model:      normModel,
+			scope:      scope,
+			clear:      clearSlot,
+			resetAll:   in.ResetAll,
+		})
+		ms.emitCurrentStatus()
+		return protocol.OKResult{OK: true, Deferred: true}, nil
+	}
+
+	ms.applyPendingNextTurnLocked(ctx)
+	var info string
+	switch {
+	case in.ResetAll:
+		r, ok := deps.(modesdialog.Resetter)
+		if !ok {
+			return nil, &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: "resetAll is not supported for this target"}
+		}
+		var rErr error
+		info, rErr = r.ResetAllOverrides(ctx, scope)
+		if rErr != nil {
+			return nil, rErr
+		}
+	case in.Clear:
+		if err := deps.ClearModeOverride(ctx, in.Slot, scope); err != nil {
+			return nil, err
+		}
+	default:
+		if err := deps.SetModeOverride(ctx, in.Slot, in.ProviderID, in.Model, scope); err != nil {
+			return nil, err
+		}
+	}
+	ms.emitCurrentStatus()
 	return protocol.OKResult{OK: true, Info: info}, nil
 }
 
@@ -1495,11 +1611,11 @@ func (s *Server) handlePromptsList(_ context.Context, raw json.RawMessage) (any,
 	}
 	var globalID, projectID string
 	if ms.eng != nil && ms.eng.Docs != nil {
-		if ms.eng.Docs.Global != nil {
-			globalID = config.ProjectSystemPromptPresetID(ms.eng.Docs.Global)
+		if g := ms.eng.Docs.GlobalSnapshot(); g != nil {
+			globalID = config.ProjectSystemPromptPresetID(g)
 		}
-		if ms.eng.Docs.Project != nil {
-			projectID = config.ProjectSystemPromptPresetID(ms.eng.Docs.Project)
+		if p := ms.eng.Docs.ProjectSnapshot(); p != nil {
+			projectID = config.ProjectSystemPromptPresetID(p)
 		}
 	}
 	return protocol.PromptsListResult{
@@ -1542,15 +1658,39 @@ func (s *Server) handlePromptsSelect(ctx context.Context, raw json.RawMessage) (
 	if err != nil {
 		return nil, err
 	}
-	var info string
-	if err := ms.withIdleOp(func() error {
-		var aErr error
-		info, aErr = deps.ApplyPreset(ctx, in.PresetID, scope)
-		return aErr
-	}); err != nil {
+	// Validate preset / custom prompt file outside session locks so disk I/O
+	// never holds opMu or ms.mu and invalid names fail synchronously mid-turn.
+	validatedPreset, err := validatePresetID(deps, in.PresetID)
+	if err != nil {
 		return nil, err
 	}
-	return protocol.PromptsSelectResult{Info: info, Status: ms.statusSnapshot()}, nil
+	busy, err := ms.lockOpState(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer ms.opMu.Unlock()
+
+	if busy {
+		ms.stagePending(pendingEntry{
+			kind:     pendingKindPrompt,
+			presetID: validatedPreset,
+			scope:    scope,
+		})
+		st := ms.emitCurrentStatus()
+		return protocol.PromptsSelectResult{
+			Info:     "System prompt queued for next turn",
+			Status:   st,
+			Deferred: true,
+		}, nil
+	}
+
+	ms.applyPendingNextTurnLocked(ctx)
+	info, aErr := deps.ApplyPreset(ctx, validatedPreset, scope)
+	if aErr != nil {
+		return nil, aErr
+	}
+	st := ms.emitCurrentStatus()
+	return protocol.PromptsSelectResult{Info: info, Status: st}, nil
 }
 
 func (s *Server) handlePromptsSave(ctx context.Context, raw json.RawMessage) (any, error) {

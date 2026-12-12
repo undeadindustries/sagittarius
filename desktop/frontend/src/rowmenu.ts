@@ -59,6 +59,41 @@ export function menuPositionAtPoint(
   };
 }
 
+/**
+ * Reports whether a scroll event from `scrollTarget` can move `anchor` on
+ * screen and should therefore dismiss an open fixed-positioned menu.
+ * Unrelated scroll containers (such as the chat transcript streaming tokens)
+ * do not move sidebar or explorer row anchors and are ignored.
+ */
+export function shouldCloseMenuOnScroll(
+  scrollTarget: EventTarget | null,
+  anchor: Node,
+): boolean {
+  if (scrollTarget === null) {
+    return true;
+  }
+  if (typeof window !== "undefined" && scrollTarget === window) {
+    return true;
+  }
+  if (
+    typeof document !== "undefined" &&
+    (scrollTarget === document || scrollTarget === document.documentElement)
+  ) {
+    return true;
+  }
+  if (typeof Node !== "undefined" && scrollTarget instanceof Node) {
+    return scrollTarget.contains(anchor);
+  }
+  const candidate = scrollTarget as { nodeType?: unknown; contains?: unknown };
+  if (candidate.nodeType === 9) {
+    return true;
+  }
+  if (typeof candidate.contains === "function") {
+    return Boolean((candidate.contains as (other: Node) => boolean).call(scrollTarget, anchor));
+  }
+  return false;
+}
+
 /** Closes the open row menu, if any. */
 export function closeRowMenu(): void {
   closeActive?.();
@@ -140,15 +175,20 @@ export function openRowMenu(
   const onPointer = (ev: MouseEvent): void => {
     if (!menu.contains(ev.target as Node) && ev.target !== anchor) close();
   };
-  const onViewportChange = (): void => close();
+  const onScroll = (ev: Event): void => {
+    if (shouldCloseMenuOnScroll(ev.target, anchor)) {
+      close();
+    }
+  };
+  const onResize = (): void => close();
 
   function close(): void {
     if (closeActive !== close) return;
     closeActive = null;
     document.removeEventListener("keydown", onKey, true);
     document.removeEventListener("mousedown", onPointer, true);
-    window.removeEventListener("scroll", onViewportChange, true);
-    window.removeEventListener("resize", onViewportChange);
+    window.removeEventListener("scroll", onScroll, true);
+    window.removeEventListener("resize", onResize);
     anchor.setAttribute("aria-expanded", "false");
     clearNode(menu);
     menu.remove();
@@ -186,7 +226,7 @@ export function openRowMenu(
 
   document.addEventListener("keydown", onKey, true);
   document.addEventListener("mousedown", onPointer, true);
-  window.addEventListener("scroll", onViewportChange, true);
-  window.addEventListener("resize", onViewportChange);
+  window.addEventListener("scroll", onScroll, true);
+  window.addEventListener("resize", onResize);
   buttons[0]?.focus();
 }

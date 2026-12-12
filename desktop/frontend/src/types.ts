@@ -127,6 +127,17 @@ export interface StatusSnapshot {
   hasPendingChanges?: boolean;
   /** Number of unreviewed pending files in the snapshot store (drives Changes badge). */
   pendingChangesCount?: number;
+  /** Staged next-turn configuration waiting for the active turn to finish. */
+  pending?: PendingConfig;
+}
+
+export interface PendingConfig {
+  mode?: string;
+  provider?: string;
+  model?: string;
+  reasoningEffort?: string;
+  systemPromptId?: string;
+  systemPromptDetail?: string;
 }
 
 export interface SessionHandle {
@@ -281,6 +292,7 @@ export interface OpsInvokeResult {
   turnId?: string;
   themeName?: string;
   clipboard?: string;
+  deferred?: boolean;
 }
 
 export interface CompleteItem {
@@ -327,6 +339,7 @@ export interface SettingsWriteResult {
 export interface OKResult {
   ok: boolean;
   info?: string;
+  deferred?: boolean;
 }
 
 export interface SessionYoloResult {
@@ -432,12 +445,14 @@ export interface ModelsListResult {
 export interface ModelsSelectResult {
   notice?: string;
   session: SessionHandle;
+  deferred?: boolean;
 }
 
 export interface ReasoningCycleResult {
   level: string;
   description: string;
   status: StatusSnapshot;
+  deferred?: boolean;
 }
 
 export interface ModeRouteItem {
@@ -555,6 +570,7 @@ export interface PromptsGetResult {
 export interface PromptsSelectResult {
   info?: string;
   status: StatusSnapshot;
+  deferred?: boolean;
 }
 
 export interface MemoryEntryItem {

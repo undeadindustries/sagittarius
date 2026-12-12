@@ -184,9 +184,19 @@ export interface EventSideEffects {
   scrollbackReset?: boolean;
 }
 
+function cloneStatusSnapshot(status: StatusSnapshot): StatusSnapshot {
+  const copy: StatusSnapshot = { ...status };
+  if (status.pending !== undefined) {
+    copy.pending = { ...status.pending };
+  } else {
+    delete copy.pending;
+  }
+  return copy;
+}
+
 export function createSessionState(handle: SessionHandle): SessionViewState {
   return {
-    handle: { ...handle, status: { ...handle.status } },
+    handle: { ...handle, status: cloneStatusSnapshot(handle.status) },
     latestSeq: handle.latestSeq,
     activeTurnId: "",
     completedTurnIds: new Set<string>(),
@@ -382,7 +392,7 @@ export function applySnapshotToSession(
  * position, and loaded history stay as they are.
  */
 export function applyStatusSnapshot(state: SessionViewState, snap: SessionSnapshotResult): void {
-  state.handle = { ...snap.session, status: { ...snap.session.status } };
+  state.handle = { ...snap.session, status: cloneStatusSnapshot(snap.session.status) };
   if (snap.latestSeq > state.latestSeq) state.latestSeq = snap.latestSeq;
   state.pendingInteractions = snap.pending ? [...snap.pending] : [];
 }
@@ -498,7 +508,7 @@ function findToolItem(
 }
 
 function updateStatus(handle: SessionHandle, status: StatusSnapshot): void {
-  handle.status = { ...status };
+  handle.status = cloneStatusSnapshot(status);
   if (status.mode) {
     handle.mode = status.mode;
   }
@@ -840,6 +850,7 @@ export function applyDaemonEvent(
       if (ev.turnId && ev.turnId === state.abandonedTurnId) {
         // The force-stopped turn finally drained; nothing else to settle.
         state.abandonedTurnId = "";
+        delete state.handle.status.pending;
         break;
       }
       state.cancelRequestedAtMs = 0;
@@ -848,6 +859,7 @@ export function applyDaemonEvent(
         state.turnStartedAtMs = 0;
         state.lastTextDeltaAtMs = 0;
         state.stepThinking = "";
+        delete state.handle.status.pending;
       }
       for (const item of state.items) {
         if (item.kind === "tool" && item.tool.state === "running") {

@@ -173,6 +173,8 @@ func (ms *managedSession) PlanRespond(ctx context.Context, in protocol.PlanRespo
 	if err := ms.canStartTurnLocked(); err != nil {
 		return protocol.PlanRespondResult{}, err
 	}
+	ms.applyPendingNextTurnLocked(ctx)
+	ms.refreshIfStaleLocked(ctx)
 
 	var rollback func(context.Context)
 	if action == planflow.ActionProceed {

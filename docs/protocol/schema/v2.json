@@ -3638,6 +3638,9 @@
     "ModelsSelectResult": {
       "additionalProperties": false,
       "properties": {
+        "deferred": {
+          "type": "boolean"
+        },
         "notice": {
           "type": "string"
         },
@@ -3756,6 +3759,9 @@
     "OKResult": {
       "additionalProperties": false,
       "properties": {
+        "deferred": {
+          "type": "boolean"
+        },
         "info": {
           "type": "string"
         },
@@ -3902,6 +3908,9 @@
         "clipboard": {
           "type": "string"
         },
+        "deferred": {
+          "type": "boolean"
+        },
         "handled": {
           "type": "boolean"
         },
@@ -3955,6 +3964,30 @@
         "name",
         "version"
       ],
+      "type": "object"
+    },
+    "PendingConfig": {
+      "additionalProperties": false,
+      "properties": {
+        "mode": {
+          "type": "string"
+        },
+        "model": {
+          "type": "string"
+        },
+        "provider": {
+          "type": "string"
+        },
+        "reasoningEffort": {
+          "type": "string"
+        },
+        "systemPromptDetail": {
+          "type": "string"
+        },
+        "systemPromptId": {
+          "type": "string"
+        }
+      },
       "type": "object"
     },
     "PlanCard": {
@@ -4358,6 +4391,9 @@
     "PromptsSelectResult": {
       "additionalProperties": false,
       "properties": {
+        "deferred": {
+          "type": "boolean"
+        },
         "info": {
           "type": "string"
         },
@@ -4785,6 +4821,9 @@
     "ReasoningCycleResult": {
       "additionalProperties": false,
       "properties": {
+        "deferred": {
+          "type": "boolean"
+        },
         "description": {
           "type": "string"
         },
@@ -5901,6 +5940,9 @@
         },
         "model": {
           "type": "string"
+        },
+        "pending": {
+          "$ref": "#/$defs/PendingConfig"
         },
         "pendingChangesCount": {
           "type": "integer"

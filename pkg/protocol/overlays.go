@@ -3,8 +3,9 @@ package protocol
 // OKResult acknowledges a mutating RPC with an optional human-readable status
 // or summary line.
 type OKResult struct {
-	OK   bool   `json:"ok"`
-	Info string `json:"info,omitempty"`
+	OK       bool   `json:"ok"`
+	Info     string `json:"info,omitempty"`
+	Deferred bool   `json:"deferred,omitempty"`
 }
 
 // SessionYoloResult reports the updated session approval state after
@@ -260,8 +261,9 @@ type ModelsSelectParams struct {
 // ModelsSelectResult returns the updated session handle and any context-window
 // fit warning.
 type ModelsSelectResult struct {
-	Notice  string        `json:"notice,omitempty"`
-	Session SessionHandle `json:"session"`
+	Notice   string        `json:"notice,omitempty"`
+	Session  SessionHandle `json:"session"`
+	Deferred bool          `json:"deferred,omitempty"`
 }
 
 // ModelsSettingParams sets or clears a per-model override in Scope.
@@ -281,6 +283,7 @@ type ReasoningCycleResult struct {
 	Level       string         `json:"level"`
 	Description string         `json:"description"`
 	Status      StatusSnapshot `json:"status"`
+	Deferred    bool           `json:"deferred,omitempty"`
 }
 
 // ModeRouteItem describes one mode or subagent slot override, including
@@ -473,8 +476,9 @@ type PromptsSelectParams struct {
 
 // PromptsSelectResult returns the confirmation message and refreshed status.
 type PromptsSelectResult struct {
-	Info   string         `json:"info,omitempty"`
-	Status StatusSnapshot `json:"status"`
+	Info     string         `json:"info,omitempty"`
+	Status   StatusSnapshot `json:"status"`
+	Deferred bool           `json:"deferred,omitempty"`
 }
 
 // PromptsSaveParams creates, updates, imports, or renames a custom prompt.

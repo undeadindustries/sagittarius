@@ -278,6 +278,21 @@ type StatusSnapshot struct {
 	// pending changes in the session's snapshot store, driving the right-panel
 	// Changes badge without issuing extra RPCs while collapsed.
 	PendingChangesCount *int `json:"pendingChangesCount,omitempty"`
+	// Pending holds configuration changes staged during an active turn to be
+	// applied atomically at the turn boundary before the next turn starts,
+	// keeping live StatusSnapshot fields truthful to the currently running turn.
+	Pending *PendingConfig `json:"pending,omitempty"`
+}
+
+// PendingConfig describes staged next-turn configuration overrides waiting for
+// the active turn to finish.
+type PendingConfig struct {
+	Mode               string `json:"mode,omitempty"`
+	Provider           string `json:"provider,omitempty"`
+	Model              string `json:"model,omitempty"`
+	ReasoningEffort    string `json:"reasoningEffort,omitempty"`
+	SystemPromptID     string `json:"systemPromptId,omitempty"`
+	SystemPromptDetail string `json:"systemPromptDetail,omitempty"`
 }
 
 // SessionHandle describes an opened or resumed managed session.
@@ -542,6 +557,7 @@ type OpsInvokeResult struct {
 	TurnID     string `json:"turnId,omitempty"`
 	ThemeName  string `json:"themeName,omitempty"`
 	Clipboard  string `json:"clipboard,omitempty"`
+	Deferred   bool   `json:"deferred,omitempty"`
 }
 
 // CompleteParams requests slash or @mention completions for Input at Cursor.
