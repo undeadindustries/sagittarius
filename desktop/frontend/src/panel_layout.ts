@@ -158,6 +158,26 @@ export function shouldShowContentColumn(
   return effectivePanelWidthPx >= FILES_HOME_SPLIT_MIN_PX;
 }
 
+/**
+ * Determines whether the right-hand File Explorer tree column should be shown
+ * inside the expanded panel. Always shown when the content column is hidden
+ * (compact Files view) or when the active tab itself is the Files tab;
+ * otherwise controlled by the companion sidebar `treeHidden` toggle.
+ */
+export function shouldShowTreeColumn(
+  activeTabKind: "files" | "file" | "untitled" | "plan" | "changes" | "terminal" | "btw",
+  showContent: boolean,
+  treeHidden: boolean,
+): boolean {
+  if (!showContent) {
+    return true;
+  }
+  if (activeTabKind === "files") {
+    return true;
+  }
+  return !treeHidden;
+}
+
 /** Clamps a persisted or dragged split ratio into [0.2, 0.8], defaulting 0/invalid to 0.5. */
 export function clampSplitRatio(ratio: number): number {
   if (!Number.isFinite(ratio) || ratio <= 0) {

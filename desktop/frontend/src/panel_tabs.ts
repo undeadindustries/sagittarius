@@ -26,7 +26,7 @@ export interface PanelTabDescriptor {
   restored?: boolean | undefined;
   /** File was deleted on disk while open. */
   deleted?: boolean | undefined;
-  /** Closable via × or Cmd/Ctrl+W (false for the pinned Files home tab). */
+  /** Closable via × or Cmd/Ctrl+W. */
   closable: boolean;
 }
 
@@ -79,13 +79,13 @@ export function baseNameOfRel(relPath: string): string {
   return idx >= 0 ? clean.slice(idx + 1) : clean;
 }
 
-/** Creates the always-present pinned Files home tab descriptor. */
+/** Creates a closable Files explorer tab descriptor. */
 export function createFilesHomeTab(): PanelTabDescriptor {
   return {
     id: FILES_TAB_ID,
     kind: "files",
     title: "Files",
-    closable: false,
+    closable: true,
   };
 }
 
@@ -95,7 +95,7 @@ export function isSingletonTabKind(kind: PanelTabKind): boolean {
 }
 
 export interface PanelTabStoreOptions {
-  /** Whether to seed and preserve the pinned Files home tab (true for group 0, false for group 1). */
+  /** Whether to seed an initial Files tab on construction (defaults to false). */
   includeFilesHome?: boolean | undefined;
 }
 
@@ -103,15 +103,13 @@ export interface PanelTabStoreOptions {
  * Pure state container for right-panel tabs and back/forward navigation history.
  */
 export class PanelTabStore {
-  private includeFilesHome: boolean;
   private tabs: PanelTabDescriptor[];
   private activeId: string;
   private backStack: string[] = [];
   private forwardStack: string[] = [];
 
   constructor(options?: PanelTabStoreOptions) {
-    this.includeFilesHome = options?.includeFilesHome ?? true;
-    if (this.includeFilesHome) {
+    if (options?.includeFilesHome) {
       this.tabs = [createFilesHomeTab()];
       this.activeId = FILES_TAB_ID;
     } else {
@@ -122,27 +120,6 @@ export class PanelTabStore {
 
   public isEmpty(): boolean {
     return this.tabs.length === 0;
-  }
-
-  /** Transfers ownership of the pinned Files home tab onto or off this group store. */
-  public setIncludeFilesHome(include: boolean): void {
-    if (this.includeFilesHome === include) return;
-    this.includeFilesHome = include;
-    if (include) {
-      if (!this.tabs.some((t) => t.id === FILES_TAB_ID)) {
-        this.tabs.unshift(createFilesHomeTab());
-      }
-      if (!this.activeId) {
-        this.activeId = FILES_TAB_ID;
-      }
-    } else {
-      this.tabs = this.tabs.filter((t) => t.id !== FILES_TAB_ID);
-      this.backStack = this.backStack.filter((id) => id !== FILES_TAB_ID);
-      this.forwardStack = this.forwardStack.filter((id) => id !== FILES_TAB_ID);
-      if (this.activeId === FILES_TAB_ID) {
-        this.activeId = this.tabs[0]?.id ?? "";
-      }
-    }
   }
 
   public tabCount(): number {
@@ -281,16 +258,12 @@ export class PanelTabStore {
     this.forwardStack = this.forwardStack.filter((h) => h !== id);
 
     if (this.tabs.length === 0) {
-      if (this.includeFilesHome) {
-        this.tabs.push(createFilesHomeTab());
-      } else {
-        this.activeId = "";
-        return true;
-      }
+      this.activeId = "";
+      return true;
     }
     if (this.activeId === id) {
       const neighbor = this.tabs[Math.min(idx, this.tabs.length - 1)] ?? this.tabs[0];
-      this.activeId = neighbor ? neighbor.id : this.includeFilesHome ? FILES_TAB_ID : "";
+      this.activeId = neighbor ? neighbor.id : "";
     }
     return true;
   }
@@ -319,7 +292,7 @@ export class PanelTabStore {
     if (preferredActiveId && this.tabs.some((t) => t.id === preferredActiveId)) {
       this.activeId = preferredActiveId;
     } else if (!this.tabs.some((t) => t.id === this.activeId)) {
-      this.activeId = this.tabs[this.tabs.length - 1]?.id ?? (this.includeFilesHome ? FILES_TAB_ID : "");
+      this.activeId = this.tabs[this.tabs.length - 1]?.id ?? "";
     }
     return removedIds;
   }
@@ -348,7 +321,7 @@ export class PanelTabStore {
     if (preferredActiveId && this.tabs.some((t) => t.id === preferredActiveId)) {
       this.activeId = preferredActiveId;
     } else if (!this.tabs.some((t) => t.id === this.activeId)) {
-      this.activeId = this.tabs[this.tabs.length - 1]?.id ?? (this.includeFilesHome ? FILES_TAB_ID : "");
+      this.activeId = this.tabs[this.tabs.length - 1]?.id ?? "";
     }
     return removedIds;
   }
@@ -377,22 +350,16 @@ export class PanelTabStore {
       preview: false,
       closable: true,
     }));
-    if (this.includeFilesHome) {
-      // Keep Files home first, then restored file tabs, then any plan/stub tabs.
-      const home = keptNonFile.find((t) => t.id === FILES_TAB_ID) ?? createFilesHomeTab();
-      const others = keptNonFile.filter((t) => t.id !== FILES_TAB_ID);
-      this.tabs = [home, ...restoredFiles, ...others];
-    } else {
-      const others = keptNonFile.filter((t) => t.id !== FILES_TAB_ID);
-      this.tabs = [...restoredFiles, ...others];
-    }
+    const existingHome = keptNonFile.find((t) => t.id === FILES_TAB_ID);
+    const others = keptNonFile.filter((t) => t.id !== FILES_TAB_ID);
+    this.tabs = existingHome
+      ? [existingHome, ...restoredFiles, ...others]
+      : [...restoredFiles, ...others];
     this.backStack = [];
     this.forwardStack = [];
 
     if (preferredActiveTab && this.tabs.some((t) => t.id === preferredActiveTab)) {
       this.activeId = preferredActiveTab;
-    } else if (this.includeFilesHome) {
-      this.activeId = FILES_TAB_ID;
     } else {
       this.activeId = this.tabs[0]?.id ?? "";
     }

@@ -6,6 +6,7 @@ import {
   PanelTabStore,
   TERMINAL_TAB_ID,
   buildBreadcrumbs,
+  createFilesHomeTab,
   fileTabId,
   isSingletonTabKind,
   isUntitledTabId,
@@ -15,8 +16,51 @@ import {
 } from "../src/panel_tabs.ts";
 import { resolveFileVisual } from "../src/file_icons.ts";
 
-test("PanelTabStore preview replacement, pinning, dirty auto-pin, and close fallback", () => {
+test("PanelTabStore starts empty by default, makes Files closable, and collapses cleanly when last tab closes", () => {
   const store = new PanelTabStore();
+  assert.equal(store.isEmpty(), true);
+  assert.equal(store.getActiveId(), "");
+  assert.equal(store.getActiveTabOrNull(), null);
+  assert.equal(store.isEditorTierActive(), false);
+
+  // Opening Terminal on an empty store opens ONLY Terminal (no auto-seeded Files tab).
+  store.openTab({
+    id: TERMINAL_TAB_ID,
+    kind: "terminal",
+    title: "Terminal",
+    closable: true,
+  });
+  assert.deepEqual(
+    store.getTabs().map((t) => t.id),
+    [TERMINAL_TAB_ID],
+  );
+  assert.equal(store.getActiveId(), TERMINAL_TAB_ID);
+  assert.equal(store.isEditorTierActive(), true);
+
+  // Closing the last tab leaves the store empty without injecting a Files tab.
+  assert.equal(store.closeTab(TERMINAL_TAB_ID), true);
+  assert.equal(store.isEmpty(), true);
+  assert.equal(store.getActiveId(), "");
+  assert.equal(store.isEditorTierActive(), false);
+
+  // Files tab is explicitly closable and can be opened and closed cleanly.
+  const filesTab = createFilesHomeTab();
+  assert.equal(filesTab.closable, true);
+  store.openTab(filesTab);
+  assert.equal(store.getActiveId(), FILES_TAB_ID);
+  assert.equal(store.isEditorTierActive(), false);
+  assert.equal(store.closeTab(FILES_TAB_ID), true);
+  assert.equal(store.isEmpty(), true);
+  assert.equal(store.getActiveId(), "");
+
+  // Workspace file replacement on an empty store never resurrects Files.
+  store.replaceWorkspaceFileTabs([], FILES_TAB_ID);
+  assert.equal(store.isEmpty(), true);
+  assert.equal(store.getActiveId(), "");
+});
+
+test("PanelTabStore preview replacement, pinning, dirty auto-pin, and close fallback", () => {
+  const store = new PanelTabStore({ includeFilesHome: true });
   assert.equal(store.getActiveId(), FILES_TAB_ID);
   assert.equal(store.isEditorTierActive(), false);
 

@@ -14,6 +14,7 @@ import {
   panelDisplayMode,
   rightPanelGridColumns,
   shouldShowContentColumn,
+  shouldShowTreeColumn,
   type PanelDisplayMode,
 } from "./panel_layout.ts";
 import {
@@ -23,6 +24,7 @@ import {
   TERMINAL_TAB_ID,
   baseNameOfRel,
   buildBreadcrumbs,
+  createFilesHomeTab,
   fileTabId,
   isSingletonTabKind,
   type PanelTabDescriptor,
@@ -248,7 +250,7 @@ export class RightPanel {
   private compactWidth = DEFAULT_COMPACT_PANE_PX;
   private editorWidth = 0;
   private treeWidth = DEFAULT_TREE_COL_PX;
-  private treeHidden = false;
+  private treeHidden = true;
   private displayMode: PanelDisplayMode = "rail";
 
   private splitVisible = false;
@@ -337,7 +339,7 @@ export class RightPanel {
     this.wireOuterSplitter();
 
     // 3. Expanded panel header (single-pane tab strip + + button + maximize + collapse).
-    const rootGroup = this.createGroupRecord(DEFAULT_ROOT_GROUP_ID, true);
+    const rootGroup = this.createGroupRecord(DEFAULT_ROOT_GROUP_ID);
     this.groups.set(DEFAULT_ROOT_GROUP_ID, rootGroup);
 
     this.plusBtn = iconBtn("plus", "sag-rpanel-icon-btn sag-no-drag", "Open panel tab", (ev) => {
@@ -464,7 +466,6 @@ export class RightPanel {
 
     this.recentsListEl = el("div", { className: "sag-files-home-recents-list" });
     this.filesHomeEl = this.buildFilesHomeElement(modQuick);
-    this.mountBuiltInHomeController(DEFAULT_ROOT_GROUP_ID);
 
     this.liveAnnounceEl = el("div", {
       className: "visually-hidden",
@@ -573,6 +574,9 @@ export class RightPanel {
     if (slice.treeWidth && slice.treeWidth > 0) this.treeWidth = slice.treeWidth;
     if (typeof slice.treeHidden === "boolean") this.treeHidden = slice.treeHidden;
     this.syncLayout();
+    if (!this.collapsed) {
+      this.renderTabsAndActiveBody();
+    }
   }
 
   public setWorkspaceMeta(label: string, recents: readonly string[], fsSupported: boolean): void {
@@ -590,6 +594,14 @@ export class RightPanel {
       }
       return;
     }
+    let openedDefaultFiles = false;
+    if (!next && !this.hasAnyTabs()) {
+      const targetId = this.effectiveFocusedGroupId();
+      this.ensureFilesTabInGroup(targetId);
+      this.focusedGroupId = targetId;
+      this.treeHidden = false;
+      openedDefaultFiles = true;
+    }
     this.collapsed = next;
     if (next) {
       this.maximized = false;
@@ -602,6 +614,9 @@ export class RightPanel {
       // controllers (e.g. xterm FitAddon / focus) observe live dimensions.
       this.syncLayout();
       this.renderTabsAndActiveBody();
+      if (openedDefaultFiles) {
+        this.emitTabs();
+      }
     }
     this.emitGeometry();
     if (!next && focusPanel && !this.panelEl.contains(document.activeElement)) {
@@ -621,13 +636,29 @@ export class RightPanel {
   }
 
   public toggleMaximize(): void {
+    const wasCollapsed = this.collapsed;
+    let openedDefaultFiles = false;
     if (this.collapsed) {
+      if (!this.hasAnyTabs()) {
+        const targetId = this.effectiveFocusedGroupId();
+        this.ensureFilesTabInGroup(targetId);
+        this.focusedGroupId = targetId;
+        this.treeHidden = false;
+        openedDefaultFiles = true;
+      }
       this.collapsed = false;
       this.maximized = true;
     } else {
       this.maximized = !this.maximized;
     }
     this.syncLayout();
+    if (wasCollapsed) {
+      this.renderTabsAndActiveBody();
+      if (openedDefaultFiles) {
+        this.emitTabs();
+      }
+      this.emitGeometry();
+    }
   }
 
   /**
@@ -698,7 +729,7 @@ export class RightPanel {
 
     let target = group.store.getActiveTabOrNull();
     if (!target || target.kind === "files") {
-      const fallback = group.store.getTabs().find((t) => t.closable);
+      const fallback = group.store.getTabs().find((t) => t.closable && t.kind !== "files");
       if (!fallback) {
         this.announce("Open a file to split the editor.");
         return;
@@ -712,7 +743,7 @@ export class RightPanel {
   public splitTab(tabId: string, fromGroupId: EditorGroupId, dir: SplitDirection): void {
     const fromGroup = this.groups.get(fromGroupId);
     const tab = fromGroup?.store.findTab(tabId);
-    if (!fromGroup || !tab || !tab.closable) return;
+    if (!fromGroup || !tab || !tab.closable || tab.kind === "files") return;
 
     const leaves = listLeaves(this.layoutTree);
     if (leaves.length >= MAX_EDITOR_GROUPS) {
@@ -733,7 +764,7 @@ export class RightPanel {
       if (!secondCtrl) return;
       this.setCollapsed(false);
       this.layoutTree = nextTree;
-      const nextGroup = this.createGroupRecord(newGroupId, false);
+      const nextGroup = this.createGroupRecord(newGroupId);
       this.groups.set(newGroupId, nextGroup);
       this.openBodyTab(
         {
@@ -755,7 +786,7 @@ export class RightPanel {
 
     this.setCollapsed(false);
     this.layoutTree = nextTree;
-    const nextGroup = this.createGroupRecord(newGroupId, false);
+    const nextGroup = this.createGroupRecord(newGroupId);
     this.groups.set(newGroupId, nextGroup);
     this.moveTabToGroup(tab.id, fromGroupId, newGroupId);
   }
@@ -788,13 +819,13 @@ export class RightPanel {
     const closingActiveId = group.store.getActiveId();
 
     if (groupId === this.homeGroupId) {
-      this.transferFilesHome(groupId, targetId);
+      this.homeGroupId = targetId;
     }
 
     const tabs = [...group.store.getTabs()];
     for (const tab of tabs) {
       if (!tab.closable) continue;
-      if (tab.kind === "file" && targetGroup.store.findTab(tab.id)) {
+      if (targetGroup.store.findTab(tab.id)) {
         this.disposeTabController(groupId, tab.id);
       } else {
         this.relocateControllerAndContainer(tab.id, groupId, targetId);
@@ -837,7 +868,7 @@ export class RightPanel {
       const tabs = [...group.store.getTabs()];
       for (const tab of tabs) {
         if (!tab.closable) continue;
-        if (tab.kind === "file" && targetGroup.store.findTab(tab.id)) {
+        if (targetGroup.store.findTab(tab.id)) {
           this.disposeTabController(leafId, tab.id);
         } else {
           this.relocateControllerAndContainer(tab.id, leafId, targetId);
@@ -931,15 +962,28 @@ export class RightPanel {
 
   /** Expands the panel and activates `Files`, `Changes`, or `Terminal`. */
   public openSurfaceTab(tabId: typeof FILES_TAB_ID | typeof CHANGES_TAB_ID | typeof TERMINAL_TAB_ID): void {
+    const wasCollapsed = this.collapsed;
+    const prevTreeHidden = this.treeHidden;
+
     if (tabId === FILES_TAB_ID) {
-      const home = this.groups.get(this.homeGroupId);
-      if (home) {
-        home.store.activate(FILES_TAB_ID);
-        this.focusedGroupId = this.homeGroupId;
-      }
+      const existingGroupId = this.findTabGroup(FILES_TAB_ID);
+      const targetGroupId = existingGroupId ?? this.effectiveFocusedGroupId();
+      if (!this.groups.has(targetGroupId)) return;
+      this.ensureFilesTabInGroup(targetGroupId);
+      this.focusedGroupId = targetGroupId;
+      this.treeHidden = false;
       this.collapsed = false;
       this.afterTabStoreMutation();
+      if (wasCollapsed !== this.collapsed || prevTreeHidden !== this.treeHidden) {
+        this.emitGeometry();
+      }
       return;
+    }
+
+    // Expanding from collapsed into Terminal or Changes must not drag along a
+    // stale companion File Explorer tree column from a prior session or default.
+    if (wasCollapsed && this.findTabGroup(FILES_TAB_ID) === null) {
+      this.treeHidden = true;
     }
 
     const existingGroupId = this.findTabGroup(tabId);
@@ -951,6 +995,9 @@ export class RightPanel {
       }
       this.collapsed = false;
       this.afterTabStoreMutation();
+      if (wasCollapsed !== this.collapsed || prevTreeHidden !== this.treeHidden) {
+        this.emitGeometry();
+      }
       return;
     }
 
@@ -980,6 +1027,9 @@ export class RightPanel {
     this.focusedGroupId = targetGroupId;
     this.collapsed = false;
     this.afterTabStoreMutation();
+    if (wasCollapsed !== this.collapsed || prevTreeHidden !== this.treeHidden) {
+      this.emitGeometry();
+    }
   }
 
   /**
@@ -992,12 +1042,12 @@ export class RightPanel {
     focusPanel = true,
     targetGroupId?: EditorGroupId,
   ): void {
+    const wasCollapsed = this.collapsed;
+    const prevTreeHidden = this.treeHidden;
     const resolvedId: EditorGroupId =
-      desc.id === FILES_TAB_ID
-        ? this.homeGroupId
-        : targetGroupId && this.groups.has(targetGroupId)
-          ? targetGroupId
-          : this.effectiveFocusedGroupId();
+      targetGroupId && this.groups.has(targetGroupId)
+        ? targetGroupId
+        : this.effectiveFocusedGroupId();
 
     const targetGroup = this.groups.get(resolvedId);
     if (!targetGroup) return;
@@ -1031,9 +1081,17 @@ export class RightPanel {
     if (evictedTabId && evictedTabId !== desc.id) {
       this.disposeTabController(resolvedId, evictedTabId);
     }
+    if (desc.kind === "files") {
+      this.treeHidden = false;
+    } else if (wasCollapsed && this.findTabGroup(FILES_TAB_ID) === null) {
+      this.treeHidden = true;
+    }
     this.focusedGroupId = resolvedId;
     this.collapsed = false;
     this.afterTabStoreMutation();
+    if (wasCollapsed !== this.collapsed || prevTreeHidden !== this.treeHidden) {
+      this.emitGeometry();
+    }
     if (focusPanel) {
       this.panelEl.focus({ preventScroll: true });
     }
@@ -1081,18 +1139,33 @@ export class RightPanel {
   /** Closes a tab immediately without prompting canClose() (used after explicit Discard). */
   public forceCloseTab(id: string, groupId?: EditorGroupId): void {
     let closed = false;
+    let closedFiles = false;
     const targets: EditorGroupId[] = groupId !== undefined ? [groupId] : [...this.groups.keys()];
     for (const gId of targets) {
       const group = this.groups.get(gId);
       const desc = group?.store.findTab(id);
       if (!group || !desc || !desc.closable) continue;
+      if (desc.kind === "files") {
+        closedFiles = true;
+      }
       this.disposeTabController(gId, id);
       group.store.closeTab(id);
       this.pruneIfEmptyGroup(gId);
       closed = true;
     }
     if (!closed) return;
+    let geomChanged = false;
+    if (closedFiles && !this.treeHidden) {
+      this.treeHidden = true;
+      geomChanged = true;
+    }
+    if (this.collapseIfEmpty()) {
+      geomChanged = true;
+    }
     this.afterTabStoreMutation();
+    if (geomChanged) {
+      this.emitGeometry();
+    }
   }
 
   public setTabDeleted(id: string, deleted: boolean): void {
@@ -1135,9 +1208,13 @@ export class RightPanel {
   public getActiveTab(groupId?: EditorGroupId): PanelTabDescriptor {
     const gId = groupId ?? this.effectiveFocusedGroupId();
     const group = this.groups.get(gId) ?? this.groups.get(this.homeGroupId);
-    return group
-      ? group.store.getActiveTab()
-      : { id: FILES_TAB_ID, kind: "files", title: "Files", closable: false };
+    return group ? group.store.getActiveTab() : createFilesHomeTab();
+  }
+
+  public getActiveTabOrNull(groupId?: EditorGroupId): PanelTabDescriptor | null {
+    const gId = groupId ?? this.effectiveFocusedGroupId();
+    const group = this.groups.get(gId) ?? this.groups.get(this.homeGroupId);
+    return group ? group.store.getActiveTabOrNull() : null;
   }
 
   public getActiveController(): PanelBodyTab | undefined {
@@ -1195,10 +1272,22 @@ export class RightPanel {
       if (!ok) return false;
     }
     const closeId = ctrl?.id || targetId;
+    const closedFiles = desc.kind === "files";
     this.disposeTabController(gId, closeId);
     group.store.closeTab(closeId);
     this.pruneIfEmptyGroup(gId);
+    let geomChanged = false;
+    if (closedFiles && !this.treeHidden) {
+      this.treeHidden = true;
+      geomChanged = true;
+    }
+    if (this.collapseIfEmpty()) {
+      geomChanged = true;
+    }
     this.afterTabStoreMutation();
+    if (geomChanged) {
+      this.emitGeometry();
+    }
     return true;
   }
 
@@ -1261,13 +1350,23 @@ export class RightPanel {
       this.controllers.set(key, pc);
     }
 
+    const wasCollapsed = this.collapsed;
+    const prevTreeHidden = this.treeHidden;
     if (autoExpandIfActivePlan && preferredActiveId?.startsWith("plan:")) {
+      if (wasCollapsed && this.findTabGroup(FILES_TAB_ID) === null) {
+        this.treeHidden = true;
+      }
       this.collapsed = false;
       this.focusedGroupId = this.homeGroupId;
+    } else if (!this.collapsed && !this.hasAnyTabs()) {
+      this.collapseIfEmpty();
     }
     this.renderRailPlanIcons();
     this.syncLayout();
     this.renderTabsAndActiveBody();
+    if (wasCollapsed !== this.collapsed || prevTreeHidden !== this.treeHidden) {
+      this.emitGeometry();
+    }
   }
 
   /**
@@ -1328,13 +1427,23 @@ export class RightPanel {
       this.controllers.set(key, bc);
     }
 
+    const wasCollapsed = this.collapsed;
+    const prevTreeHidden = this.treeHidden;
     if (autoExpandIfActiveBtw && preferredActiveId?.startsWith("btw:")) {
+      if (wasCollapsed && this.findTabGroup(FILES_TAB_ID) === null) {
+        this.treeHidden = true;
+      }
       this.collapsed = false;
       this.focusedGroupId = this.homeGroupId;
+    } else if (!this.collapsed && !this.hasAnyTabs()) {
+      this.collapseIfEmpty();
     }
     this.renderRailBtwIcons();
     this.syncLayout();
     this.renderTabsAndActiveBody();
+    if (wasCollapsed !== this.collapsed || prevTreeHidden !== this.treeHidden) {
+      this.emitGeometry();
+    }
   }
 
   /**
@@ -1353,15 +1462,15 @@ export class RightPanel {
     const nextLeafSet = new Set(nextLeaves);
     const primaryLeafId = nextLeaves[0] ?? DEFAULT_ROOT_GROUP_ID;
 
-    // Preserve any live Changes/Terminal singleton tabs across workspace switch by moving
+    // Preserve any live Files/Changes/Terminal singleton tabs across workspace switch by moving
     // them into the primary leaf if their previous group is going away.
-    for (const singletonId of [CHANGES_TAB_ID, TERMINAL_TAB_ID] as const) {
+    for (const singletonId of [FILES_TAB_ID, CHANGES_TAB_ID, TERMINAL_TAB_ID] as const) {
       const curGroupId = this.findTabGroup(singletonId);
       if (curGroupId && !nextLeafSet.has(curGroupId)) {
         const curGroup = this.groups.get(curGroupId);
         if (curGroup) {
           if (!this.groups.has(primaryLeafId)) {
-            this.groups.set(primaryLeafId, this.createGroupRecord(primaryLeafId, false));
+            this.groups.set(primaryLeafId, this.createGroupRecord(primaryLeafId));
           }
           const primaryGroup = this.groups.get(primaryLeafId);
           const desc = curGroup.store.findTab(singletonId);
@@ -1377,20 +1486,11 @@ export class RightPanel {
     // Ensure every leaf in the new tree has a GroupRecord.
     for (const leafId of nextLeaves) {
       if (!this.groups.has(leafId)) {
-        this.groups.set(leafId, this.createGroupRecord(leafId, false));
+        this.groups.set(leafId, this.createGroupRecord(leafId));
       }
     }
 
-    // Ensure Files home lives on the primary leaf.
-    if (this.homeGroupId !== primaryLeafId) {
-      if (this.groups.has(this.homeGroupId)) {
-        this.transferFilesHome(this.homeGroupId, primaryLeafId);
-      } else {
-        this.groups.get(primaryLeafId)?.store.setIncludeFilesHome(true);
-        this.mountBuiltInHomeController(primaryLeafId);
-        this.homeGroupId = primaryLeafId;
-      }
-    }
+    this.homeGroupId = primaryLeafId;
 
     // Clean up groups that are no longer in the new tree.
     for (const [oldId, oldGroup] of [...this.groups.entries()]) {
@@ -1448,9 +1548,26 @@ export class RightPanel {
       }
     }
 
+    let geomChanged = false;
+    if (!this.collapsed && !this.hasAnyTabs()) {
+      const wantsFilesHome = specs.some((s) => s.activeTab === FILES_TAB_ID);
+      if (wantsFilesHome) {
+        this.ensureFilesTabInGroup(primaryLeafId);
+        if (this.treeHidden) {
+          this.treeHidden = false;
+          geomChanged = true;
+        }
+      } else if (this.collapseIfEmpty()) {
+        geomChanged = true;
+      }
+    }
+
     this.focusedGroupId = nextLeafSet.has(focusedGroupId) ? focusedGroupId : primaryLeafId;
     this.syncLayout();
     this.renderTabsAndActiveBody();
+    if (geomChanged) {
+      this.emitGeometry();
+    }
   }
 
   /** Single-group convenience wrapper for callers resetting to one leaf. */
@@ -1478,7 +1595,6 @@ export class RightPanel {
   public pruneEmptyGroups(): void {
     let changed = false;
     for (const leafId of listLeaves(this.layoutTree)) {
-      if (leafId === this.homeGroupId) continue;
       const group = this.groups.get(leafId);
       if (!group || !group.store.isEmpty()) continue;
       const before = this.groups.size;
@@ -1647,8 +1763,8 @@ export class RightPanel {
     return false;
   }
 
-  private createGroupRecord(groupId: EditorGroupId, includeFilesHome: boolean): GroupRecord {
-    const store = new PanelTabStore({ includeFilesHome });
+  private createGroupRecord(groupId: EditorGroupId): GroupRecord {
+    const store = new PanelTabStore({ includeFilesHome: false });
     const tabListEl = el("div", {
       className: "sag-rpanel-tabs sag-no-drag",
       attrs: {
@@ -1728,36 +1844,40 @@ export class RightPanel {
     return node;
   }
 
-  private transferFilesHome(fromGroupId: EditorGroupId, toGroupId: EditorGroupId): void {
-    if (fromGroupId === toGroupId) return;
-    const fromGroup = this.groups.get(fromGroupId);
-    const toGroup = this.groups.get(toGroupId);
-    if (!fromGroup || !toGroup) return;
+  private hasAnyTabs(): boolean {
+    for (const leafId of listLeaves(this.layoutTree)) {
+      const group = this.groups.get(leafId);
+      if (group && !group.store.isEmpty()) {
+        return true;
+      }
+    }
+    return false;
+  }
 
-    const oldKey = groupControllerKey(fromGroupId, FILES_TAB_ID);
-    const newKey = groupControllerKey(toGroupId, FILES_TAB_ID);
-    const ctrl = this.controllers.get(oldKey);
-    if (ctrl) {
-      this.controllers.delete(oldKey);
-      this.controllers.set(newKey, ctrl);
+  private ensureFilesTabInGroup(groupId: EditorGroupId): void {
+    const group = this.groups.get(groupId);
+    if (!group) return;
+    const key = groupControllerKey(groupId, FILES_TAB_ID);
+    if (!this.controllers.has(key)) {
+      this.mountBuiltInHomeController(groupId);
+    }
+    if (group.store.findTab(FILES_TAB_ID)) {
+      group.store.activate(FILES_TAB_ID);
     } else {
-      this.mountBuiltInHomeController(toGroupId);
+      group.store.openTab(createFilesHomeTab());
     }
-    const box = this.bodyContainers.get(oldKey);
-    if (box) {
-      this.bodyContainers.delete(oldKey);
-      const domId = safeDomId(newKey);
-      box.id = `rpanel-body-${domId}`;
-      box.setAttribute("aria-labelledby", `rpanel-tab-${domId}`);
-      toGroup.bodyHostEl.appendChild(box);
-      this.bodyContainers.set(newKey, box);
+  }
+
+  private collapseIfEmpty(): boolean {
+    if (this.hasAnyTabs()) return false;
+    const changed = !this.collapsed || this.maximized || !this.treeHidden;
+    this.collapsed = true;
+    this.maximized = false;
+    this.treeHidden = true;
+    for (const groupId of this.groups.keys()) {
+      this.deactivateGroup(groupId);
     }
-    if (fromGroup.lastActivatedKey === oldKey) {
-      fromGroup.lastActivatedKey = null;
-    }
-    toGroup.store.setIncludeFilesHome(true);
-    fromGroup.store.setIncludeFilesHome(false);
-    this.homeGroupId = toGroupId;
+    return changed;
   }
 
   private pruneIfEmptyGroup(groupId: EditorGroupId, fallbackFocusId?: EditorGroupId): void {
@@ -1775,8 +1895,11 @@ export class RightPanel {
     this.groups.delete(groupId);
     this.layoutTree = nextTree;
 
+    const remaining = listLeaves(this.layoutTree);
+    if (this.homeGroupId === groupId) {
+      this.homeGroupId = remaining[0] ?? DEFAULT_ROOT_GROUP_ID;
+    }
     if (this.focusedGroupId === groupId) {
-      const remaining = listLeaves(this.layoutTree);
       this.focusedGroupId =
         fallbackFocusId && remaining.includes(fallbackFocusId)
           ? fallbackFocusId
@@ -1881,9 +2004,9 @@ export class RightPanel {
         }
       }
     }
-    const active = this.getActiveTab();
-    this.cb.onPlanTabsChange?.(openPlanIds, active.kind === "plan" ? active.id : null);
-    this.cb.onBtwTabsChange?.(openBtwIds, active.kind === "btw" ? active.id : null);
+    const active = this.getActiveTabOrNull();
+    this.cb.onPlanTabsChange?.(openPlanIds, active?.kind === "plan" ? active.id : null);
+    this.cb.onBtwTabsChange?.(openBtwIds, active?.kind === "btw" ? active.id : null);
   }
 
   private emitGeometry(): void {
@@ -1945,10 +2068,18 @@ export class RightPanel {
       const planTabs = group.store.getTabs().filter((t) => t.kind === "plan");
       for (const pt of planTabs) {
         const b = iconBtn("plan", "sag-rail-btn sag-rail-plan-btn", `Open plan: ${pt.title}`, () => {
+          const wasCollapsed = this.collapsed;
+          const prevTreeHidden = this.treeHidden;
+          if (wasCollapsed && this.findTabGroup(FILES_TAB_ID) === null) {
+            this.treeHidden = true;
+          }
           group.store.activate(pt.id);
           this.focusedGroupId = leafId;
           this.collapsed = false;
           this.afterTabStoreMutation();
+          if (wasCollapsed !== this.collapsed || prevTreeHidden !== this.treeHidden) {
+            this.emitGeometry();
+          }
         });
         this.railPlanSlot.appendChild(b);
       }
@@ -1963,10 +2094,18 @@ export class RightPanel {
       const btwTabs = group.store.getTabs().filter((t) => t.kind === "btw");
       for (const bt of btwTabs) {
         const b = iconBtn("btw", "sag-rail-btn sag-rail-btw-btn", `Open side question: ${bt.title}`, () => {
+          const wasCollapsed = this.collapsed;
+          const prevTreeHidden = this.treeHidden;
+          if (wasCollapsed && this.findTabGroup(FILES_TAB_ID) === null) {
+            this.treeHidden = true;
+          }
           group.store.activate(bt.id);
           this.focusedGroupId = leafId;
           this.collapsed = false;
           this.afterTabStoreMutation();
+          if (wasCollapsed !== this.collapsed || prevTreeHidden !== this.treeHidden) {
+            this.emitGeometry();
+          }
         });
         this.railBtwSlot.appendChild(b);
       }
@@ -2204,7 +2343,8 @@ export class RightPanel {
 
   private renderBreadcrumbs(): void {
     clearNode(this.breadcrumbEl);
-    const active = this.getActiveTab();
+    const active = this.getActiveTabOrNull();
+    if (!active) return;
     const segs = buildBreadcrumbs(active, this.workspaceLabel);
     segs.forEach((seg, idx) => {
       if (idx > 0) {
@@ -2246,7 +2386,7 @@ export class RightPanel {
     const leafCount = listLeaves(this.layoutTree).length;
     const canSplitMore = leafCount < MAX_EDITOR_GROUPS;
 
-    if (tab.closable && canSplitMore) {
+    if (tab.closable && tab.kind !== "files" && canSplitMore) {
       items.push({
         label: "Split Right",
         onSelect: () => this.splitTab(tab.id, groupId, "row"),
@@ -2422,17 +2562,19 @@ export class RightPanel {
     this.maxBtn.setAttribute("aria-label", maxLabel);
 
     // Split content vs right-hand tree column inside the panel.
-    const activeKind = editorActive ? "file" : this.getActiveTab().kind;
+    const focusedTab = this.getActiveTabOrNull();
+    const focusedKind = focusedTab?.kind ?? "files";
+    const activeKind = editorActive ? "file" : focusedKind;
     const effectiveW = this.maximized
       ? Math.max(clampedPaneW, shellW - sidebarW)
       : clampedPaneW;
     const showContent = shouldShowContentColumn(activeKind, effectiveW, this.maximized);
-    const showTree = !showContent || !this.treeHidden;
+    const showTree = shouldShowTreeColumn(focusedKind, showContent, this.treeHidden);
 
     this.contentHostEl.hidden = !showContent;
     this.treeColumnEl.hidden = !showTree;
     this.innerSplitterEl.hidden = !(showContent && showTree);
-    this.treeToggleBtn.hidden = !showContent;
+    this.treeToggleBtn.hidden = !showContent || focusedKind === "files";
     this.treeToggleBtn.classList.toggle("is-active", showTree);
 
     let clampedTree = 0;
@@ -2760,7 +2902,7 @@ export class RightPanel {
   }
 
   private openMoreMenu(modSplit: string, modSplitDown: string, modUntitled: string): void {
-    const active = this.getActiveTab();
+    const active = this.getActiveTabOrNull();
     const leafCount = listLeaves(this.layoutTree).length;
     const items: RowMenuItem[] = [];
     items.push({
@@ -2775,7 +2917,7 @@ export class RightPanel {
       });
     }
     this.appendSideQuestionMenuItems(items);
-    if (active.path) {
+    if (active?.path) {
       const targetPath = active.path;
       items.push({
         label: "Reveal in Tree",

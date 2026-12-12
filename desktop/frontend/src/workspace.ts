@@ -4704,9 +4704,6 @@ export class WorkspaceController {
     } catch {
       // Ignore storage access errors.
     }
-    if (saved) {
-      this.rightPanel.setCollapsed(saved.collapsed);
-    }
     if (saved || migratedEditorWidth > 0) {
       this.rightPanel.applyPersistedSlice({
         collapsed: saved ? saved.collapsed : true,

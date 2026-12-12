@@ -25,6 +25,7 @@ import {
   panelDisplayMode,
   rightPanelGridColumns,
   shouldShowContentColumn,
+  shouldShowTreeColumn,
   splitGridColumns,
 } from "../src/panel_layout.ts";
 import { ShortcutDeduper, shortcutAction } from "../src/shortcuts.ts";
@@ -74,6 +75,20 @@ test("shouldShowContentColumn keeps compact Files tree-only until widened or swi
   assert.equal(shouldShowContentColumn("file", 280, false), true);
   assert.equal(shouldShowContentColumn("plan", 280, false), true);
   assert.equal(shouldShowContentColumn("changes", 280, false), true);
+});
+
+test("shouldShowTreeColumn keeps Files tree visible while respecting treeHidden on Terminal and content tabs", () => {
+  // Compact Files view (content hidden) always shows the tree.
+  assert.equal(shouldShowTreeColumn("files", false, true), true);
+  assert.equal(shouldShowTreeColumn("files", false, false), true);
+  // Wide/maximized Files tab still keeps the tree visible even if companion treeHidden is true.
+  assert.equal(shouldShowTreeColumn("files", true, true), true);
+  assert.equal(shouldShowTreeColumn("files", true, false), true);
+  // Terminal, Changes, Side Question, File, and Plan respect treeHidden.
+  for (const kind of ["terminal", "changes", "btw", "file", "untitled", "plan"]) {
+    assert.equal(shouldShowTreeColumn(kind, true, true), false, `${kind} should hide tree when treeHidden=true`);
+    assert.equal(shouldShowTreeColumn(kind, true, false), true, `${kind} should show tree when treeHidden=false`);
+  }
 });
 
 test("right-panel shortcuts map toggle-right-panel, focus-files, quick-open, save, and ignore AltGr", () => {
