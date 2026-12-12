@@ -8,6 +8,12 @@ import {
   parseSkewError,
   skewPrompt,
 } from "../src/remote_status.ts";
+import {
+  activateTurn,
+  applyDaemonEvent,
+  createSessionState,
+  resolveWorkingIndicator,
+} from "../src/state.ts";
 
 const base = {
   ok: true,
@@ -285,4 +291,142 @@ test("findExistingHostForAlias matches configured hosts by id or ssh destination
   assert.equal(findExistingHostForAlias("rob@spark1.local", hosts)?.id, "spark1");
   assert.equal(findExistingHostForAlias("brand-new", hosts), undefined);
   assert.equal(findExistingHostForAlias("   ", hosts), undefined);
+});
+
+test("resolveWorkingIndicator shows Reconnecting to <endpoint> during idle, pending, and mid-turn SSH reconnects and Cannot reach on failure", () => {
+  const st = createSessionState({
+    sessionId: "sess-ssh-1",
+    root: "/srv/app",
+    hostId: "gpu-host",
+    mode: "agent",
+    status: {
+      mode: "agent",
+      hostId: "gpu-host",
+      hostState: "ready",
+    },
+    latestSeq: 1,
+  });
+
+  // Idle and ready -> hidden.
+  assert.equal(resolveWorkingIndicator(st, "GPU Box", 10_000).visible, false);
+
+  // Idle drop enters reconnecting -> shows spinning "Reconnecting to GPU Box…".
+  applyDaemonEvent(st, {
+    type: "remote_state",
+    sessionId: "sess-ssh-1",
+    hostId: "gpu-host",
+    hostState: "reconnecting",
+  });
+  st.hostReconnectStartedAtMs = 10_000;
+  const idleReconn = resolveWorkingIndicator(st, "GPU Box", 13_400);
+  assert.deepEqual(idleReconn, {
+    visible: true,
+    spinning: true,
+    isError: false,
+    text: "Reconnecting to GPU Box… (3s)",
+  });
+
+  // Background reconnect recovers -> disappears quietly.
+  applyDaemonEvent(st, {
+    type: "remote_state",
+    sessionId: "sess-ssh-1",
+    hostId: "gpu-host",
+    hostState: "ready",
+  });
+  assert.equal(resolveWorkingIndicator(st, "GPU Box", 14_000).visible, false);
+
+  // Idle reconnect fails (reconnecting -> down) -> quiet non-spinning "Cannot reach GPU Box".
+  applyDaemonEvent(st, {
+    type: "remote_state",
+    sessionId: "sess-ssh-1",
+    hostId: "gpu-host",
+    hostState: "reconnecting",
+  });
+  applyDaemonEvent(st, {
+    type: "remote_state",
+    sessionId: "sess-ssh-1",
+    hostId: "gpu-host",
+    hostState: "down",
+    text: "connection refused",
+  });
+  const idleDown = resolveWorkingIndicator(st, "GPU Box", 20_000);
+  assert.deepEqual(idleDown, {
+    visible: true,
+    spinning: false,
+    isError: true,
+    text: "Cannot reach GPU Box",
+  });
+
+  // Sending a prompt while reconnecting shows Reconnecting with Esc hint even if a tool card is running.
+  activateTurn(st, "turn-1", 25_000);
+  applyDaemonEvent(st, {
+    type: "remote_state",
+    sessionId: "sess-ssh-1",
+    hostId: "gpu-host",
+    hostState: "reconnecting",
+  });
+  st.hostReconnectStartedAtMs = 25_000;
+  st.items.push({
+    kind: "tool",
+    id: "tc-1",
+    turnId: "turn-1",
+    tool: {
+      id: "tc-1",
+      toolName: "run_shell_command",
+      displayName: "Shell",
+      mcpServer: "",
+      badge: "",
+      summary: "uptime",
+      liveStatus: "",
+      state: "running",
+      output: "",
+      outputRev: 0,
+      resultText: "",
+      diff: "",
+      isShell: true,
+      isSubagent: false,
+    },
+  });
+  const midToolReconn = resolveWorkingIndicator(st, "GPU Box", 27_200);
+  assert.deepEqual(midToolReconn, {
+    visible: true,
+    spinning: true,
+    isError: false,
+    text: "Reconnecting to GPU Box… (2s · Esc to stop)",
+  });
+
+  // Once reconnected while tool still runs, normal suppression resumes.
+  applyDaemonEvent(st, {
+    type: "remote_state",
+    sessionId: "sess-ssh-1",
+    hostId: "gpu-host",
+    hostState: "ready",
+  });
+  assert.equal(resolveWorkingIndicator(st, "GPU Box", 28_000).visible, false);
+
+  // If a turn fails with an error event while down, workingEl stays hidden (no duplicate below transcript error card).
+  applyDaemonEvent(st, {
+    type: "remote_state",
+    sessionId: "sess-ssh-1",
+    hostId: "gpu-host",
+    hostState: "reconnecting",
+  });
+  applyDaemonEvent(st, {
+    type: "remote_state",
+    sessionId: "sess-ssh-1",
+    hostId: "gpu-host",
+    hostState: "down",
+  });
+  applyDaemonEvent(st, {
+    type: "error",
+    sessionId: "sess-ssh-1",
+    turnId: "turn-1",
+    text: "Cannot reach GPU Box: connection refused",
+  });
+  applyDaemonEvent(st, {
+    type: "turn_done",
+    sessionId: "sess-ssh-1",
+    turnId: "turn-1",
+  });
+  assert.equal(resolveWorkingIndicator(st, "GPU Box", 30_000).visible, false);
 });

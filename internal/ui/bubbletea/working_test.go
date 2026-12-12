@@ -222,3 +222,43 @@ func TestWorkingLabelSwitchesToThinkingOnReasoningDelta(t *testing.T) {
 		t.Fatalf("after StreamDone: show=%v busy=%v", m.showWorkingIndicator(), m.busy)
 	}
 }
+
+func TestWorkingIndicatorShowsRemoteReconnecting(t *testing.T) {
+	t.Parallel()
+	app := &statusApp{cs: ui.ComposerStatus{
+		RemoteHostID:    "devbox",
+		RemoteHostState: "reconnecting",
+	}}
+	m := newModel(ui.Options{ThemeName: "greyscale"}, app, NewTerminal(ui.Options{}))
+	m.busy = true
+	m.turnStart = time.Now()
+	m.setWorkingLabel(m.busyLabel())
+
+	if m.workingLabel != "Reconnecting to devbox…" {
+		t.Fatalf("workingLabel = %q, want %q", m.workingLabel, "Reconnecting to devbox…")
+	}
+	if !strings.Contains(m.workingDisplayLabel(), "Reconnecting to devbox…") {
+		t.Fatalf("workingDisplayLabel = %q, want Reconnecting to devbox…", m.workingDisplayLabel())
+	}
+
+	// Even when a tool card is running (blocked on SSH reconnect), the working
+	// indicator remains visible so the user sees why the tool is waiting.
+	m.handleStream(ui.StreamEvent{Type: ui.StreamToolStart, ToolName: "run_shell_command", ToolCallID: "t1"})
+	if !m.showWorkingIndicator() {
+		t.Fatal("expected working indicator to stay visible while remote host is reconnecting during tool call")
+	}
+	if !strings.Contains(m.workingDisplayLabel(), "Reconnecting to devbox…") {
+		t.Fatalf("mid-tool workingDisplayLabel = %q, want Reconnecting to devbox…", m.workingDisplayLabel())
+	}
+
+	// Once reconnected (ready), tool card suppresses the working row and idle
+	// label returns to Working….
+	app.cs.RemoteHostState = "ready"
+	if m.showWorkingIndicator() {
+		t.Fatal("running tool card should suppress working indicator once host is ready")
+	}
+	m.handleStream(ui.StreamEvent{Type: ui.StreamToolResult, ToolName: "run_shell_command", ToolCallID: "t1", Text: "ok"})
+	if m.workingLabel != "Working…" {
+		t.Fatalf("workingLabel after reconnect + tool result = %q, want %q", m.workingLabel, "Working…")
+	}
+}

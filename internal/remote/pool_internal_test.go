@@ -244,3 +244,89 @@ func TestTryReconnectHostRecoversFromStateDown(t *testing.T) {
 		t.Fatalf("TryReconnectHost transitions = %v, want [reconnecting ... down]", gotStates)
 	}
 }
+
+func TestEnsureConnectedEmitsReconnectingAndWakesSleepingLoop(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell fake-ssh helper uses POSIX sh")
+	}
+	tmp := t.TempDir()
+	fakeSSH := filepath.Join(tmp, "fail-ssh")
+	if err := os.WriteFile(fakeSSH, []byte("#!/bin/sh\necho 'connection refused' >&2\nexit 255\n"), 0o755); err != nil {
+		t.Fatalf("write fail-ssh: %v", err)
+	}
+
+	var (
+		mu     sync.Mutex
+		states []ConnState
+	)
+	p := NewPool(PoolOptions{
+		BatchMode:             true,
+		SSHBinary:             fakeSSH,
+		InitialReconnectDelay: 30 * time.Second,
+		MaxReconnectDelay:     30 * time.Second,
+		MaxReconnectAttempts:  2,
+		OnStateChange: func(ev StateEvent) {
+			mu.Lock()
+			states = append(states, ev.State)
+			mu.Unlock()
+		},
+	})
+	defer func() { _ = p.Close() }()
+
+	f := false
+	e := &poolEntry{
+		pool:         p,
+		key:          poolKey("devbox", "/srv/repo"),
+		hostID:       "devbox",
+		root:         "/srv/repo",
+		profile:      config.RemoteHostProfile{SSH: "dev@devbox", ControlMaster: &f},
+		state:        StateDown,
+		hasConnected: true,
+		closedCh:     make(chan struct{}),
+		wakeCh:       make(chan struct{}, 1),
+		refs:         1,
+	}
+	e.cond = sync.NewCond(&e.mu)
+	lease := &Lease{entry: e}
+
+	// 1. EnsureConnected from StateDown emits StateReconnecting (not StateConnecting)
+	// before returning the dial error and settling in StateDown.
+	err := lease.EnsureConnected(context.Background())
+	if err == nil {
+		t.Fatal("expected EnsureConnected with failing ssh to error")
+	}
+	mu.Lock()
+	gotStates := append([]ConnState(nil), states...)
+	mu.Unlock()
+	if len(gotStates) < 2 || gotStates[0] != StateReconnecting || gotStates[len(gotStates)-1] != StateDown {
+		t.Fatalf("EnsureConnected from StateDown states = %v, want [reconnecting ... down]", gotStates)
+	}
+
+	// 2. While reconnectLoop is sleeping in a 30s backoff, EnsureConnected wakes it
+	// immediately instead of blocking for 30 seconds.
+	e.mu.Lock()
+	e.reconnecting = true
+	e.state = StateReconnecting
+	e.mu.Unlock()
+
+	loopDone := make(chan struct{})
+	go func() {
+		defer close(loopDone)
+		e.reconnectLoop()
+	}()
+	// Let attempt 1 fail and enter the 30s timer select.
+	time.Sleep(80 * time.Millisecond)
+
+	start := time.Now()
+	if err := lease.EnsureConnected(context.Background()); err == nil {
+		t.Fatal("expected EnsureConnected to return error when ssh still fails")
+	}
+	if elapsed := time.Since(start); elapsed > 3*time.Second {
+		t.Fatalf("EnsureConnected took %v; did not wake sleeping reconnectLoop promptly", elapsed)
+	}
+	select {
+	case <-loopDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("reconnectLoop did not finish after wake")
+	}
+}

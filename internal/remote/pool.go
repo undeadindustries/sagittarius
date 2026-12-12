@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io/fs"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -113,10 +114,12 @@ type poolEntry struct {
 	remoteVersion string
 	host          *toolhost.RemoteHost
 	stream        *SSHStream
+	hasConnected  bool
 	reconnecting  bool
 	closed        bool
 	closedCh      chan struct{}
 	closeChOnce   sync.Once
+	wakeCh        chan struct{}
 
 	// watchMu serializes every fs.watch/fs.unwatch RPC for this entry
 	// (Lease.WatchFS, Lease.UnwatchFS, reapplyFSWatchAfterReconnect) so the
@@ -212,6 +215,7 @@ func (p *Pool) Acquire(ctx context.Context, req AcquireRequest) (*Lease, error) 
 			policy:   req.Policy,
 			state:    StateIdle,
 			closedCh: make(chan struct{}),
+			wakeCh:   make(chan struct{}, 1),
 		}
 		e.cond = sync.NewCond(&e.mu)
 		p.entries[key] = e
@@ -306,6 +310,16 @@ func (e *poolEntry) signalClosed() {
 	})
 }
 
+func (e *poolEntry) signalWake() {
+	if e.wakeCh == nil {
+		return
+	}
+	select {
+	case e.wakeCh <- struct{}{}:
+	default:
+	}
+}
+
 func (e *poolEntry) shutdown() {
 	e.mu.Lock()
 	e.closed = true
@@ -354,9 +368,14 @@ func (e *poolEntry) ensureConnected(ctx context.Context) (*toolhost.RemoteHost, 
 	e.mu.Lock()
 	for e.reconnecting && !e.closed {
 		if ctx.Err() != nil {
+			lastErr := strings.TrimSpace(e.lastErr)
 			e.mu.Unlock()
+			if lastErr != "" && !errors.Is(ctx.Err(), context.Canceled) {
+				return nil, fmt.Errorf("%s (%w)", lastErr, ctx.Err())
+			}
 			return nil, ctx.Err()
 		}
+		e.signalWake()
 		done := make(chan struct{})
 		go func() {
 			select {
@@ -381,7 +400,11 @@ func (e *poolEntry) ensureConnected(ctx context.Context) (*toolhost.RemoteHost, 
 	}
 
 	e.reconnecting = true
-	e.state = StateConnecting
+	if e.hasConnected || e.state == StateDown {
+		e.state = StateReconnecting
+	} else {
+		e.state = StateConnecting
+	}
 	e.mu.Unlock()
 	e.notifyState()
 
@@ -401,6 +424,7 @@ func (e *poolEntry) ensureConnected(ctx context.Context) (*toolhost.RemoteHost, 
 	e.host = rh
 	e.stream = st
 	rh.SetFSWatchHandler(e.dispatchFSWatchEvent)
+	e.hasConnected = true
 	e.state = StateReady
 	e.lastErr = ""
 	e.remoteOS = info.OS
@@ -545,6 +569,7 @@ func (e *poolEntry) reconnectOnceFromDown() {
 		e.host = rh
 		e.stream = st
 		rh.SetFSWatchHandler(e.dispatchFSWatchEvent)
+		e.hasConnected = true
 		e.reconnecting = false
 		e.state = StateReady
 		e.lastErr = ""
@@ -585,14 +610,15 @@ func (e *poolEntry) reconnectLoop() {
 			return
 		}
 		if attempt > 1 {
-			timer := time.NewTicker(delay)
+			timer := time.NewTimer(delay)
 			select {
 			case <-timer.C:
+			case <-e.wakeCh:
+				timer.Stop()
 			case <-e.closedCh:
 				timer.Stop()
 				return
 			}
-			timer.Stop()
 			delay = min(delay*2, maxDelay)
 		}
 
@@ -613,6 +639,7 @@ func (e *poolEntry) reconnectLoop() {
 			e.host = rh
 			e.stream = st
 			rh.SetFSWatchHandler(e.dispatchFSWatchEvent)
+			e.hasConnected = true
 			e.reconnecting = false
 			e.state = StateReady
 			e.lastErr = ""
@@ -676,6 +703,17 @@ func (l *Lease) TryReconnect() {
 		return
 	}
 	l.entry.tryAsyncReconnect()
+}
+
+// EnsureConnected verifies that the underlying SSH ToolHost link is ready,
+// waking or triggering a reconnect when the link is degraded or down. It
+// returns nil immediately when the connection is already StateReady.
+func (l *Lease) EnsureConnected(ctx context.Context) error {
+	if l == nil || l.entry == nil {
+		return toolhost.ErrHostUnavailable
+	}
+	_, err := l.entry.ensureConnected(ctx)
+	return err
 }
 
 // HostDone returns a channel that closes when the lease's active RemoteHost

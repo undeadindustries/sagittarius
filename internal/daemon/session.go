@@ -41,7 +41,16 @@ const (
 	// Short enough to reap crashed clients; long enough to survive a bridge
 	// reconnect blip.
 	defaultTemporaryOrphanGrace = 2 * time.Minute
+	// remotePromptReconnectTimeout bounds how long a turn waits to re-establish
+	// a dropped SSH connection before reporting the endpoint as unreachable.
+	remotePromptReconnectTimeout = 15 * time.Second
 )
+
+// remoteConnector abstracts the remote SSH link check required before starting
+// a turn on a remote workspace session.
+type remoteConnector interface {
+	EnsureConnected(ctx context.Context) error
+}
 
 type pendingInteraction struct {
 	payload      protocol.InteractionPayload
@@ -102,6 +111,8 @@ type managedSession struct {
 	rebuildPending       bool
 	leasedRoot           string
 	hostStateVal         string
+	remoteConn           remoteConnector
+	remoteHostLabel      string
 	sideQuestion         bool
 	parentSessionID      string
 	branchedFromPreview  string
@@ -113,23 +124,25 @@ type managedSession struct {
 type sessionParams struct {
 	// handleID is the daemon handle clients address; empty means
 	// eng.SessionID. See openManagedSession for when they differ.
-	handleID       string
-	eng            *engine.Session
-	app            *agent.App
-	leasedRoot     string
-	hostState      string
-	parentCtx      context.Context
-	logger         *slog.Logger
-	ringMaxEvents  int
-	ringMaxBytes   int
-	subQueueCap    int
-	coalesceWindow time.Duration
-	confirmTimeout time.Duration
-	orphanGrace    time.Duration
-	beforeTurnHook func(sessionID string)
-	onSessionDead  func(sessionID string)
-	onTurnEnd      func()
-	allowNewTurn   func() error
+	handleID        string
+	eng             *engine.Session
+	app             *agent.App
+	leasedRoot      string
+	hostState       string
+	remoteConn      remoteConnector
+	remoteHostLabel string
+	parentCtx       context.Context
+	logger          *slog.Logger
+	ringMaxEvents   int
+	ringMaxBytes    int
+	subQueueCap     int
+	coalesceWindow  time.Duration
+	confirmTimeout  time.Duration
+	orphanGrace     time.Duration
+	beforeTurnHook  func(sessionID string)
+	onSessionDead   func(sessionID string)
+	onTurnEnd       func()
+	allowNewTurn    func() error
 }
 
 func newManagedSession(p sessionParams) *managedSession {
@@ -147,26 +160,28 @@ func newManagedSession(p sessionParams) *managedSession {
 		handleID = p.eng.SessionID
 	}
 	ms := &managedSession{
-		id:             handleID,
-		eng:            p.eng,
-		app:            p.app,
-		logger:         p.logger,
-		ctx:            ctx,
-		cancel:         cancel,
-		confirmTimeout: timeout,
-		orphanGrace:    orphanGrace,
-		subQueueCap:    p.subQueueCap,
-		coalesceWindow: p.coalesceWindow,
-		beforeTurnHook: p.beforeTurnHook,
-		onSessionDead:  p.onSessionDead,
-		onTurnEnd:      p.onTurnEnd,
-		allowNewTurn:   p.allowNewTurn,
-		ring:           newEventRing(p.ringMaxEvents, p.ringMaxBytes),
-		subs:           make(map[uint64]*subscriber),
-		connSubs:       make(map[*jsonrpc.Conn]uint64),
-		interactions:   make(map[string]*pendingInteraction),
-		leasedRoot:     p.leasedRoot,
-		hostStateVal:   p.hostState,
+		id:              handleID,
+		eng:             p.eng,
+		app:             p.app,
+		logger:          p.logger,
+		ctx:             ctx,
+		cancel:          cancel,
+		confirmTimeout:  timeout,
+		orphanGrace:     orphanGrace,
+		subQueueCap:     p.subQueueCap,
+		coalesceWindow:  p.coalesceWindow,
+		beforeTurnHook:  p.beforeTurnHook,
+		onSessionDead:   p.onSessionDead,
+		onTurnEnd:       p.onTurnEnd,
+		allowNewTurn:    p.allowNewTurn,
+		ring:            newEventRing(p.ringMaxEvents, p.ringMaxBytes),
+		subs:            make(map[uint64]*subscriber),
+		connSubs:        make(map[*jsonrpc.Conn]uint64),
+		interactions:    make(map[string]*pendingInteraction),
+		leasedRoot:      p.leasedRoot,
+		hostStateVal:    p.hostState,
+		remoteConn:      p.remoteConn,
+		remoteHostLabel: p.remoteHostLabel,
 	}
 	if p.eng != nil {
 		ms.sideQuestion = p.eng.SideQuestion
@@ -299,6 +314,37 @@ func (ms *managedSession) setHostState(state string) {
 	ms.mu.Lock()
 	ms.hostStateVal = state
 	ms.mu.Unlock()
+}
+
+func (ms *managedSession) remoteEndpointName() string {
+	if label := strings.TrimSpace(ms.remoteHostLabel); label != "" {
+		return label
+	}
+	if ms.eng != nil {
+		if hostID := strings.TrimSpace(ms.eng.Workspace.HostID); hostID != "" {
+			return hostID
+		}
+	}
+	return "remote host"
+}
+
+// ensureRemoteConnected verifies the remote SSH ToolHost link before a turn
+// invokes the model. It is a fast no-op for local sessions and already-ready
+// SSH leases; when a host is degraded or down it wakes or triggers a bounded
+// reconnect cancellable via turnCtx.
+func (ms *managedSession) ensureRemoteConnected(turnCtx context.Context) error {
+	if ms.remoteConn == nil {
+		return nil
+	}
+	dialCtx, cancel := context.WithTimeout(turnCtx, remotePromptReconnectTimeout)
+	defer cancel()
+	if err := ms.remoteConn.EnsureConnected(dialCtx); err != nil {
+		if turnCtx.Err() != nil {
+			return turnCtx.Err()
+		}
+		return fmt.Errorf("cannot reach %s: %w", ms.remoteEndpointName(), err)
+	}
+	return nil
 }
 
 func (ms *managedSession) isSideQuestion() bool {
@@ -750,6 +796,23 @@ func (ms *managedSession) runSupervisedTurn(
 
 	if ms.beforeTurnHook != nil {
 		ms.beforeTurnHook(ms.id)
+	}
+
+	if err := ms.ensureRemoteConnected(turnCtx); err != nil {
+		userCanceled := errors.Is(err, context.Canceled) && turnCtx.Err() != nil && ms.ctx.Err() == nil
+		if !userCanceled {
+			msg := err.Error()
+			if strings.HasPrefix(msg, "cannot reach ") {
+				msg = "C" + msg[1:]
+			}
+			ms.emit(protocol.Event{
+				TurnID:  turnID,
+				Type:    protocol.EventError,
+				Text:    msg,
+				IsError: true,
+			})
+		}
+		return
 	}
 
 	events, err := start(turnCtx)

@@ -156,8 +156,10 @@ import {
   HISTORY_LOAD_ALL_MAX,
   HISTORY_MAX_PAGE_LIMIT,
   HISTORY_PAGE_LIMIT,
+  isHostReconnectingState,
   prependHistoryPage,
   removeTranscriptItem,
+  resolveWorkingIndicator,
   resyncTranscriptLimit,
   type SessionViewState,
   type TranscriptItem,
@@ -2230,6 +2232,9 @@ export class WorkspaceController {
         this.renderSidebar();
         return;
       }
+      if (hostItem?.brainRemoteEnabled) {
+        this.renderSidebar();
+      }
     }
 
     if (ev.type === "terminal_output" || ev.type === "terminal_exit") {
@@ -3612,9 +3617,21 @@ export class WorkspaceController {
     this.scheduleRender();
   }
 
+  private resolveRemoteEndpointName(cur: SessionViewState): string {
+    const hostId = (cur.handle.hostId ?? cur.handle.status.hostId ?? "").trim();
+    if (!hostId) return "";
+    const host = this.remoteHosts.find((h) => h.id === hostId);
+    return host?.label?.trim() || hostId;
+  }
+
   private syncSpinnerTimer(): void {
     const cur = this.getActiveSession();
-    const active = Boolean(cur && (cur.activeTurnId || cur.pendingOpLabel));
+    const active = Boolean(
+      cur &&
+        (cur.activeTurnId ||
+          cur.pendingOpLabel ||
+          isHostReconnectingState(cur.handle.status.hostState)),
+    );
     if (active && this.spinnerTimer === null) {
       this.spinnerTimer = window.setInterval(() => {
         this.updateLiveSpinners();
@@ -3644,48 +3661,23 @@ export class WorkspaceController {
     this.renderCancelButton(this.getActiveSession());
 
     const cur = this.getActiveSession();
-    if (!cur || (!cur.activeTurnId && !cur.pendingOpLabel)) {
+    const endpointName = cur ? this.resolveRemoteEndpointName(cur) : "";
+    const indicator = resolveWorkingIndicator(cur, endpointName, nowMs);
+    if (!indicator.visible) {
       this.workingEl.hidden = true;
+      this.workingEl.classList.remove("is-error");
       return;
     }
 
-    if (!cur.activeTurnId && cur.pendingOpLabel) {
-      const started = cur.pendingOpStartedAtMs || nowMs;
-      const secs = Math.max(0, Math.floor((nowMs - started) / 1000));
+    this.workingEl.classList.toggle("is-error", indicator.isError);
+    if (indicator.spinning) {
       this.workingGlyphEl.textContent = frame;
       this.workingGlyphEl.style.color = color;
-      this.workingTextEl.textContent = `${cur.pendingOpLabel} (${secs}s)`;
-      this.workingEl.hidden = false;
-      return;
+    } else {
+      this.workingGlyphEl.textContent = "!";
+      this.workingGlyphEl.style.color = "";
     }
-
-    const hasPending = cur.pendingInteractions.length > 0;
-    const hasRunningTool = cur.items.some(
-      (it) => it.kind === "tool" && it.tool.state === "running",
-    );
-    const showingLiveThinking =
-      effectiveShowThinking(cur) && cur.stepThinking !== "";
-    const activelyStreamingText =
-      cur.lastTextDeltaAtMs > 0 && nowMs - cur.lastTextDeltaAtMs < 400;
-
-    if (hasPending || hasRunningTool || showingLiveThinking || activelyStreamingText) {
-      this.workingEl.hidden = true;
-      return;
-    }
-
-    const label = cur.stepThinking
-      ? "Thinking…"
-      : cur.handle.status.warmingUp
-        ? "Connecting MCP servers…"
-        : cur.handle.status.goalStatus
-          ? "Pursuing goal…"
-          : "Working…";
-    const started = cur.turnStartedAtMs || nowMs;
-    const secs = Math.max(0, Math.floor((nowMs - started) / 1000));
-
-    this.workingGlyphEl.textContent = frame;
-    this.workingGlyphEl.style.color = color;
-    this.workingTextEl.textContent = `${label} (${secs}s · Esc to stop)`;
+    this.workingTextEl.textContent = indicator.text;
     this.workingEl.hidden = false;
   }
 
@@ -9161,9 +9153,20 @@ export class WorkspaceController {
       prompt.text || "(attachment)",
       prompt.images.length,
     );
-    cur.pendingOpLabel = cur.handle.status.warmingUp
-      ? "Connecting MCP servers…"
-      : "Sending…";
+    cur.hostUnreachableNotice = false;
+    const hostId = (cur.handle.hostId ?? cur.handle.status.hostId ?? "").trim();
+    const hostSt = (cur.handle.status.hostState ?? "").trim().toLowerCase();
+    const optimisticReconnect = Boolean(hostId && hostSt === "down");
+    if (optimisticReconnect) {
+      cur.handle.status = { ...cur.handle.status, hostState: "reconnecting" };
+      cur.hostReconnectStartedAtMs = startedAtMs;
+    }
+    cur.pendingOpLabel =
+      hostId && (hostSt === "down" || isHostReconnectingState(hostSt))
+        ? `Reconnecting to ${this.resolveRemoteEndpointName(cur)}…`
+        : cur.handle.status.warmingUp
+          ? "Connecting MCP servers…"
+          : "Sending…";
     cur.pendingOpStartedAtMs = startedAtMs;
     this.scheduleRender();
 
@@ -9176,6 +9179,10 @@ export class WorkspaceController {
     } catch (err) {
       cur.pendingOpLabel = "";
       cur.pendingOpStartedAtMs = 0;
+      if (optimisticReconnect && (cur.handle.status.hostState ?? "").toLowerCase() === "reconnecting") {
+        cur.handle.status = { ...cur.handle.status, hostState: "down" };
+        cur.hostReconnectStartedAtMs = 0;
+      }
       cur.lastTurnErrored = true;
       removeTranscriptItem(cur, userItemId);
       if (rawComposer !== null && cur.handle.sessionId === this.activeSessionId) {
@@ -9185,7 +9192,11 @@ export class WorkspaceController {
         this.scheduleComposerDraftSync(cur.handle.sessionId);
       }
       this.scheduleRender();
-      this.showToast(`Prompt failed: ${formatError(err)}`, true);
+      const errMsg = formatError(err);
+      this.showToast(
+        /^cannot reach /i.test(errMsg) ? errMsg : `Prompt failed: ${errMsg}`,
+        true,
+      );
     }
   }
 

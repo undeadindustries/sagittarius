@@ -90,6 +90,154 @@ export interface SessionViewState {
   loadingHistory: boolean;
   /** True when the most recent turn emitted an error event. */
   lastTurnErrored: boolean;
+  /** Timestamp (ms) when the session's SSH host entered connecting/reconnecting (0 otherwise). */
+  hostReconnectStartedAtMs: number;
+  /** Last error reported on a remote_state event for this session's SSH host. */
+  hostLastError: string;
+  /** True after an idle SSH reconnect gave up so the working slot can show "Cannot reach <endpoint>". */
+  hostUnreachableNotice: boolean;
+}
+
+export interface WorkingIndicatorState {
+  visible: boolean;
+  spinning: boolean;
+  isError: boolean;
+  text: string;
+}
+
+/** Returns true when an SSH host connection state is actively connecting or reconnecting. */
+export function isHostReconnectingState(hostState: string | undefined): boolean {
+  const st = (hostState ?? "").trim().toLowerCase();
+  return st === "reconnecting" || st === "connecting";
+}
+
+function syncHostStateTransition(
+  state: SessionViewState,
+  nextState: string | undefined,
+  errText?: string,
+  nowMs = Date.now(),
+): void {
+  const prev = (state.handle.status.hostState ?? "").trim().toLowerCase();
+  const next = (nextState ?? "").trim().toLowerCase();
+  if (isHostReconnectingState(next)) {
+    if (state.hostReconnectStartedAtMs === 0) {
+      state.hostReconnectStartedAtMs = nowMs;
+    }
+    state.hostUnreachableNotice = false;
+  } else if (next === "ready") {
+    state.hostReconnectStartedAtMs = 0;
+    state.hostLastError = "";
+    state.hostUnreachableNotice = false;
+  } else if (next === "down") {
+    const wasReconnecting = isHostReconnectingState(prev) || state.hostReconnectStartedAtMs > 0;
+    state.hostReconnectStartedAtMs = 0;
+    if (errText !== undefined && errText.trim() !== "") {
+      state.hostLastError = errText.trim();
+    }
+    if (wasReconnecting && !state.activeTurnId) {
+      state.hostUnreachableNotice = true;
+    }
+  } else if (next === "idle" || next === "") {
+    state.hostReconnectStartedAtMs = 0;
+    state.hostUnreachableNotice = false;
+  }
+}
+
+/**
+ * Computes the single-line activity indicator rendered above the composer
+ * (where "Working…" appears). Surfaces SSH reconnections in-place during
+ * idle drops, prompt submission, and active turns (even when a tool is
+ * blocked on SSH), and shows a quiet non-spinning "Cannot reach <endpoint>"
+ * notice when an idle background reconnect exhausts its retries.
+ */
+export function resolveWorkingIndicator(
+  cur: SessionViewState | undefined,
+  endpointName: string,
+  nowMs: number,
+): WorkingIndicatorState {
+  const hidden: WorkingIndicatorState = { visible: false, spinning: false, isError: false, text: "" };
+  if (!cur) {
+    return hidden;
+  }
+
+  const hostId = (cur.handle.hostId ?? cur.handle.status.hostId ?? "").trim();
+  const hostState = (cur.handle.status.hostState ?? "").trim().toLowerCase();
+  const hasRemoteHost = hostId !== "";
+  const targetName = endpointName.trim() || hostId || "remote host";
+  const remoteReconnecting = hasRemoteHost && isHostReconnectingState(hostState);
+
+  if (!cur.activeTurnId && cur.pendingOpLabel) {
+    const started = cur.pendingOpStartedAtMs || nowMs;
+    const secs = Math.max(0, Math.floor((nowMs - started) / 1000));
+    const label = remoteReconnecting
+      ? `Reconnecting to ${targetName}…`
+      : cur.pendingOpLabel;
+    return { visible: true, spinning: true, isError: false, text: `${label} (${secs}s)` };
+  }
+
+  if (cur.activeTurnId) {
+    if (remoteReconnecting) {
+      const started = cur.hostReconnectStartedAtMs || cur.turnStartedAtMs || nowMs;
+      const secs = Math.max(0, Math.floor((nowMs - started) / 1000));
+      return {
+        visible: true,
+        spinning: true,
+        isError: false,
+        text: `Reconnecting to ${targetName}… (${secs}s · Esc to stop)`,
+      };
+    }
+
+    const hasPending = cur.pendingInteractions.length > 0;
+    const hasRunningTool = cur.items.some(
+      (it) => it.kind === "tool" && it.tool.state === "running",
+    );
+    const showingLiveThinking =
+      effectiveShowThinking(cur) && cur.stepThinking !== "";
+    const activelyStreamingText =
+      cur.lastTextDeltaAtMs > 0 && nowMs - cur.lastTextDeltaAtMs < 400;
+
+    if (hasPending || hasRunningTool || showingLiveThinking || activelyStreamingText) {
+      return hidden;
+    }
+
+    const label = cur.stepThinking
+      ? "Thinking…"
+      : cur.handle.status.warmingUp
+        ? "Connecting MCP servers…"
+        : cur.handle.status.goalStatus
+          ? "Pursuing goal…"
+          : "Working…";
+    const started = cur.turnStartedAtMs || nowMs;
+    const secs = Math.max(0, Math.floor((nowMs - started) / 1000));
+    return {
+      visible: true,
+      spinning: true,
+      isError: false,
+      text: `${label} (${secs}s · Esc to stop)`,
+    };
+  }
+
+  if (remoteReconnecting) {
+    const started = cur.hostReconnectStartedAtMs || nowMs;
+    const secs = Math.max(0, Math.floor((nowMs - started) / 1000));
+    return {
+      visible: true,
+      spinning: true,
+      isError: false,
+      text: `Reconnecting to ${targetName}… (${secs}s)`,
+    };
+  }
+
+  if (hasRemoteHost && hostState === "down" && cur.hostUnreachableNotice) {
+    return {
+      visible: true,
+      spinning: false,
+      isError: true,
+      text: `Cannot reach ${targetName}`,
+    };
+  }
+
+  return hidden;
 }
 
 export type SessionDotState =
@@ -218,6 +366,9 @@ export function createSessionState(handle: SessionHandle): SessionViewState {
     historyTotal: 0,
     loadingHistory: false,
     lastTurnErrored: false,
+    hostReconnectStartedAtMs: isHostReconnectingState(handle.status.hostState) ? Date.now() : 0,
+    hostLastError: "",
+    hostUnreachableNotice: false,
   };
 }
 
@@ -383,6 +534,14 @@ export function applySnapshotToSession(
   next.lastTurnErrored = next.activeTurnId
     ? false
     : lastEntry?.role === "error" || Boolean(prev?.lastTurnErrored);
+  next.hostLastError = prev?.hostLastError ?? "";
+  next.hostReconnectStartedAtMs = isHostReconnectingState(next.handle.status.hostState)
+    ? (prev?.hostReconnectStartedAtMs || Date.now())
+    : 0;
+  next.hostUnreachableNotice =
+    (next.handle.status.hostState ?? "").trim().toLowerCase() === "down"
+      ? Boolean(prev?.hostUnreachableNotice)
+      : false;
   return next;
 }
 
@@ -392,6 +551,7 @@ export function applySnapshotToSession(
  * position, and loaded history stay as they are.
  */
 export function applyStatusSnapshot(state: SessionViewState, snap: SessionSnapshotResult): void {
+  syncHostStateTransition(state, snap.session.status.hostState);
   state.handle = { ...snap.session, status: cloneStatusSnapshot(snap.session.status) };
   if (snap.latestSeq > state.latestSeq) state.latestSeq = snap.latestSeq;
   state.pendingInteractions = snap.pending ? [...snap.pending] : [];
@@ -715,6 +875,7 @@ export function applyDaemonEvent(
     }
     case "error": {
       state.lastTurnErrored = true;
+      state.hostUnreachableNotice = false;
       const trimmed = (ev.text ?? "").trim();
       if (trimmed) {
         state.items.push({
@@ -793,6 +954,7 @@ export function applyDaemonEvent(
     }
     case "status": {
       if (ev.status) {
+        syncHostStateTransition(state, ev.status.hostState);
         updateStatus(state.handle, ev.status);
         // The optimistic thinking toggle only bridges the settings round
         // trip; once the daemon reports the same value, defer to it so later
@@ -893,6 +1055,7 @@ export function applyDaemonEvent(
     }
     case "remote_state": {
       if (ev.hostId) {
+        syncHostStateTransition(state, ev.hostState, ev.text);
         state.handle.hostId = ev.hostId;
         state.handle.status = {
           ...state.handle.status,

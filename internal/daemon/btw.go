@@ -36,15 +36,13 @@ func (s *Server) handleSessionFork(ctx context.Context, raw json.RawMessage) (an
 	}
 
 	if ps := s.lookupProxiedSession(parentID); ps != nil {
-		if ps.peer == nil || ps.peer.cli == nil || !ps.peer.alive() {
-			return nil, &jsonrpc.RPCError{
-				Code:    protocol.ErrCodeHostUnavailable,
-				Message: fmt.Sprintf("brain-remote host %q is disconnected", ps.ws.HostID),
-			}
+		peer, err := s.ensureProxiedPeerConnected(ctx, ps)
+		if err != nil {
+			return nil, err
 		}
 		fwd := in
 		fwd.ParentSessionID = ps.id
-		res, err := ps.peer.cli.SessionFork(ctx, fwd)
+		res, err := peer.cli.SessionFork(ctx, fwd)
 		if err != nil {
 			return nil, err
 		}
@@ -55,7 +53,7 @@ func (s *Server) handleSessionFork(ctx context.Context, raw json.RawMessage) (an
 			}
 		}
 		_, _ = storage.ProjectSlug(ws.Key())
-		childPS, err := s.ensureProxiedSession(ctx, ps.peer, res.Session, ws)
+		childPS, err := s.ensureProxiedSession(ctx, peer, res.Session, ws)
 		if err != nil {
 			return nil, fmt.Errorf("session/fork: attach proxied child: %w", err)
 		}

@@ -2614,15 +2614,19 @@ func (m *model) clearTurn() {
 // and a contextual hint: "esc to cancel" while running, "esc to force stop"
 // while waiting for the canceled turn's goroutine to drain.
 func (m *model) workingDisplayLabel() string {
+	label := m.workingLabel
+	if reconn := m.remoteReconnectingLabel(); reconn != "" {
+		label = reconn
+	}
 	if m.turnStart.IsZero() {
-		return m.workingLabel
+		return label
 	}
 	secs := int(time.Since(m.turnStart).Seconds())
 	hint := "esc to cancel"
 	if m.turnCanceled {
 		hint = "esc to force stop"
 	}
-	return fmt.Sprintf("%s (%ds · %s)", m.workingLabel, secs, hint)
+	return fmt.Sprintf("%s (%ds · %s)", label, secs, hint)
 }
 
 func (m *model) handleSubmit(msg submitMsg) (tea.Model, tea.Cmd) {
@@ -3135,11 +3139,33 @@ func (m *model) closeResponse() {
 	m.openResponseIdx = -1
 }
 
-// busyLabel returns the activity label for the working indicator. When a tool is
-// executing, it returns "Running <display name>". While the model is reasoning
-// (thinking buffer is non-empty), it returns "Thinking…". Otherwise it defaults
-// to "Pursuing goal…" or "Working…" depending on the goal state.
+// remoteReconnectingLabel returns "Reconnecting to <host>…" when the session's
+// remote SSH host is actively connecting or reconnecting.
+func (m *model) remoteReconnectingLabel() string {
+	cs, ok := m.composerStatus()
+	if !ok {
+		return ""
+	}
+	hostID := strings.TrimSpace(cs.RemoteHostID)
+	if hostID == "" {
+		return ""
+	}
+	switch strings.ToLower(strings.TrimSpace(cs.RemoteHostState)) {
+	case "reconnecting", "connecting":
+		return fmt.Sprintf("Reconnecting to %s…", hostID)
+	default:
+		return ""
+	}
+}
+
+// busyLabel returns the activity label for the working indicator. When the
+// remote SSH host is reconnecting, it surfaces that directly; otherwise when a
+// tool is executing it returns "Running <display name>", while reasoning it
+// returns "Thinking…", and otherwise "Pursuing goal…" or "Working…".
 func (m *model) busyLabel() string {
+	if reconn := m.remoteReconnectingLabel(); reconn != "" {
+		return reconn
+	}
 	if m.runningTool != "" {
 		return "Running " + toolDisplayName(m.runningTool)
 	}
@@ -3181,6 +3207,9 @@ func (m *model) showWorkingIndicator() bool {
 	}
 	if m.confirmReply != nil || m.askReply != nil {
 		return false
+	}
+	if m.remoteReconnectingLabel() != "" {
+		return true
 	}
 	if m.activeCard != nil && m.activeCard.phase == toolRunning {
 		return false

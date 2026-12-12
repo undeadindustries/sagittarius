@@ -1694,6 +1694,8 @@ func (s *Server) openManagedSession(ctx context.Context, p openManagedParams) (*
 	var host tools.Host
 	var hostEnv []string
 	var releaseLease func()
+	var remoteConn remoteConnector
+	remoteHostLabel := ""
 	leasedRoot := ws.Root
 	initialHostState := ""
 
@@ -1703,6 +1705,10 @@ func (s *Server) openManagedSession(ctx context.Context, p openManagedParams) (*
 			return nil, false, pErr
 		}
 		ws.HostID = resolvedID
+		remoteHostLabel = strings.TrimSpace(prof.Label)
+		if remoteHostLabel == "" {
+			remoteHostLabel = ws.HostID
+		}
 		if gErr := s.ensureRemoteBinary(ctx, ws.HostID, prof); gErr != nil {
 			return nil, false, gErr
 		}
@@ -1720,6 +1726,7 @@ func (s *Server) openManagedSession(ctx context.Context, p openManagedParams) (*
 			return nil, false, lErr
 		}
 		host = lease
+		remoteConn = lease
 		releaseLease = lease.Release
 		initialHostState = string(lease.State().State)
 		hostEnv, _ = lease.Env(ctx)
@@ -1817,20 +1824,22 @@ func (s *Server) openManagedSession(ctx context.Context, p openManagedParams) (*
 	s.mu.Unlock()
 
 	ms := newManagedSession(sessionParams{
-		handleID:       handleID,
-		eng:            engSess,
-		app:            app,
-		leasedRoot:     leasedRoot,
-		hostState:      initialHostState,
-		parentCtx:      context.Background(),
-		logger:         sessLogger,
-		ringMaxEvents:  s.opts.RingMaxEvents,
-		ringMaxBytes:   s.opts.RingMaxBytes,
-		subQueueCap:    s.opts.SubQueueCap,
-		coalesceWindow: s.opts.CoalesceWindow,
-		confirmTimeout: s.opts.ConfirmTimeout,
-		orphanGrace:    s.opts.TemporaryOrphanGrace,
-		beforeTurnHook: s.opts.BeforeTurnHook,
+		handleID:        handleID,
+		eng:             engSess,
+		app:             app,
+		leasedRoot:      leasedRoot,
+		hostState:       initialHostState,
+		remoteConn:      remoteConn,
+		remoteHostLabel: remoteHostLabel,
+		parentCtx:       context.Background(),
+		logger:          sessLogger,
+		ringMaxEvents:   s.opts.RingMaxEvents,
+		ringMaxBytes:    s.opts.RingMaxBytes,
+		subQueueCap:     s.opts.SubQueueCap,
+		coalesceWindow:  s.opts.CoalesceWindow,
+		confirmTimeout:  s.opts.ConfirmTimeout,
+		orphanGrace:     s.opts.TemporaryOrphanGrace,
+		beforeTurnHook:  s.opts.BeforeTurnHook,
 		onSessionDead: func(deadID string) {
 			s.mu.Lock()
 			delete(s.sessions, deadID)
@@ -1940,7 +1949,9 @@ func (s *Server) handleSessionClose(ctx context.Context, raw json.RawMessage) (a
 	s.mu.Unlock()
 	if okProxied {
 		_ = ps.closeLocal()
-		_ = ps.peer.cli.SessionClose(ctx, sid)
+		if peer := ps.currentPeer(); peer != nil && peer.cli != nil {
+			_ = peer.cli.SessionClose(ctx, sid)
+		}
 		return map[string]bool{"ok": true}, nil
 	}
 	if !ok {
@@ -1956,6 +1967,9 @@ func (s *Server) handleSessionSnapshot(ctx context.Context, raw json.RawMessage)
 		return nil, &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: err.Error()}
 	}
 	if ps := s.lookupProxiedSession(in.SessionID); ps != nil {
+		if _, err := s.ensureProxiedPeerConnected(ctx, ps); err != nil {
+			return nil, err
+		}
 		return ps.Snapshot(ctx, in)
 	}
 	ms, err := s.lookupSession(in.SessionID)

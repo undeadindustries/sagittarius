@@ -78,6 +78,31 @@ func (s *Server) onRemoteStateChange(ev remote.StateEvent) {
 	}
 }
 
+// broadcastRemoteHostState pushes a host-level remote_state event to every
+// connected daemon client so sidebar and session indicators reflect brain-remote
+// disconnects, reconnects, and recoveries immediately.
+func (s *Server) broadcastRemoteHostState(hostID, root string, state remote.ConnState, lastErr string) {
+	s.mu.Lock()
+	conns := make([]*jsonrpc.Conn, 0, len(s.conns))
+	for c := range s.conns {
+		conns = append(conns, c)
+	}
+	s.mu.Unlock()
+	if len(conns) == 0 {
+		return
+	}
+	evMsg := protocol.Event{
+		Type:      protocol.EventRemoteState,
+		HostID:    hostID,
+		Root:      root,
+		HostState: string(state),
+		Text:      lastErr,
+	}
+	for _, c := range conns {
+		_ = c.Notify(context.Background(), protocol.NotifyEvent, evMsg)
+	}
+}
+
 func (s *Server) resolveWorkspaceArg(rawHostID, rawRoot, what string) (storage.Workspace, error) {
 	hostID := strings.TrimSpace(rawHostID)
 	root := strings.TrimSpace(rawRoot)

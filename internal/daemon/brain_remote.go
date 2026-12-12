@@ -79,25 +79,30 @@ const brainRemoteOrphanCloseTimeout = 10 * time.Second
 type proxiedRemoteSession struct {
 	id             string
 	ws             storage.Workspace
-	peer           *brainRemotePeer
 	ring           *eventRing
 	subQueueCap    int
 	coalesceWindow time.Duration
 	orphanGrace    time.Duration
-	unsub          func()
 	onSessionDead  func(string)
 
-	mu           sync.Mutex
-	handle       protocol.SessionHandle
-	activeTurnID string
-	hostStateVal string
-	pending      map[string]protocol.InteractionPayload
-	subSeq       atomic.Uint64
-	subs         map[uint64]*subscriber
-	connSubs     map[*jsonrpc.Conn]uint64
-	lastActive   atomic.Int64
-	orphanTimer  *time.Timer
-	closed       bool
+	// reconnectMu serializes on-demand peer reconnections for this proxied
+	// session without blocking reads of ps.mu. Lock order: reconnectMu -> s.mu -> ps.mu.
+	reconnectMu sync.Mutex
+
+	mu              sync.Mutex
+	peer            *brainRemotePeer
+	unsub           func()
+	remoteLatestSeq uint64
+	handle          protocol.SessionHandle
+	activeTurnID    string
+	hostStateVal    string
+	pending         map[string]protocol.InteractionPayload
+	subSeq          atomic.Uint64
+	subs            map[uint64]*subscriber
+	connSubs        map[*jsonrpc.Conn]uint64
+	lastActive      atomic.Int64
+	orphanTimer     *time.Timer
+	closed          bool
 }
 
 func newProxiedRemoteSession(
@@ -153,10 +158,72 @@ func stampBrainRemoteHandle(h *protocol.SessionHandle, hostID, hostState string)
 	stampBrainRemoteStatus(&h.Status, hostID, hostState)
 }
 
+func (ps *proxiedRemoteSession) currentPeer() *brainRemotePeer {
+	ps.mu.Lock()
+	defer ps.mu.Unlock()
+	return ps.peer
+}
+
 func (ps *proxiedRemoteSession) hostState() string {
 	ps.mu.Lock()
 	defer ps.mu.Unlock()
 	return ps.hostStateVal
+}
+
+// rebindPeer attaches this proxied session to a freshly dialed brain-remote
+// peer, replaying only missed events when the remote daemon stayed up and
+// resetting the remote sequence cursor when the remote daemon restarted.
+func (ps *proxiedRemoteSession) rebindPeer(ctx context.Context, peer *brainRemotePeer, resumed *protocol.SessionHandle) error {
+	if peer == nil || peer.cli == nil {
+		return &jsonrpc.RPCError{Code: protocol.ErrCodeHostUnavailable, Message: "remote peer is unavailable"}
+	}
+	ps.mu.Lock()
+	if ps.closed {
+		ps.mu.Unlock()
+		return &jsonrpc.RPCError{Code: protocol.ErrCodeUnknownSession, Message: "session is closed"}
+	}
+	afterSeq := ps.remoteLatestSeq
+	if resumed != nil && resumed.LatestSeq < afterSeq {
+		// Remote daemon restarted with a fresh ring; attach from seq 0.
+		afterSeq = 0
+		ps.remoteLatestSeq = 0
+	}
+	ps.mu.Unlock()
+
+	newUnsub := peer.cli.SubscribeSession(ps.id, ps.onRemoteEvent)
+	attachRes, err := peer.cli.SessionAttach(ctx, ps.id, afterSeq)
+	if err != nil {
+		newUnsub()
+		return err
+	}
+	if attachRes != nil && attachRes.ResyncRequired {
+		// Ring wrapped while disconnected; re-attach from the remote's current tail
+		// so subsequent live events flow without duplicating ancient history.
+		tailSeq := attachRes.Session.LatestSeq
+		if _, err := peer.cli.SessionAttach(ctx, ps.id, tailSeq); err != nil {
+			newUnsub()
+			return err
+		}
+		ps.mu.Lock()
+		ps.remoteLatestSeq = tailSeq
+		ps.mu.Unlock()
+	}
+
+	ps.mu.Lock()
+	if ps.closed {
+		ps.mu.Unlock()
+		newUnsub()
+		return &jsonrpc.RPCError{Code: protocol.ErrCodeUnknownSession, Message: "session is closed"}
+	}
+	oldUnsub := ps.unsub
+	ps.peer = peer
+	ps.unsub = newUnsub
+	ps.mu.Unlock()
+
+	if oldUnsub != nil {
+		oldUnsub()
+	}
+	return nil
 }
 
 func (ps *proxiedRemoteSession) setHostState(state, errMsg string) {
@@ -221,6 +288,9 @@ func (ps *proxiedRemoteSession) onRemoteEvent(ev protocol.Event) {
 	if ps.closed {
 		ps.mu.Unlock()
 		return
+	}
+	if ev.Seq > ps.remoteLatestSeq {
+		ps.remoteLatestSeq = ev.Seq
 	}
 	state := ps.hostStateVal
 	if ev.Status != nil {
@@ -387,9 +457,9 @@ func (ps *proxiedRemoteSession) maybeArmOrphanTimerLocked() {
 		ps.orphanTimer = nil
 		ps.mu.Unlock()
 
-		if ps.peer != nil && ps.peer.cli != nil {
+		if peer := ps.currentPeer(); peer != nil && peer.cli != nil {
 			ctx, cancel := context.WithTimeout(context.Background(), brainRemoteOrphanCloseTimeout)
-			err := ps.peer.cli.SessionClose(ctx, ps.id)
+			err := peer.cli.SessionClose(ctx, ps.id)
 			cancel()
 			if err != nil {
 				slog.Warn("daemon: close orphaned brain-remote temporary session failed",
@@ -406,7 +476,11 @@ func (ps *proxiedRemoteSession) maybeArmOrphanTimerLocked() {
 
 func (ps *proxiedRemoteSession) Snapshot(ctx context.Context, p protocol.SessionSnapshotParams) (*protocol.SessionSnapshotResult, error) {
 	p.SessionID = ps.id
-	snap, err := ps.peer.cli.SessionSnapshotWithParams(ctx, p)
+	peer := ps.currentPeer()
+	if peer == nil || peer.cli == nil {
+		return nil, &jsonrpc.RPCError{Code: protocol.ErrCodeHostUnavailable, Message: fmt.Sprintf("brain-remote host %q is disconnected", ps.ws.HostID)}
+	}
+	snap, err := peer.cli.SessionSnapshotWithParams(ctx, p)
 	if err != nil {
 		return nil, err
 	}
@@ -421,7 +495,11 @@ func (ps *proxiedRemoteSession) Snapshot(ctx context.Context, p protocol.Session
 
 func (ps *proxiedRemoteSession) forwardRPC(ctx context.Context, method string, raw json.RawMessage) (any, error) {
 	ps.lastActive.Store(time.Now().UnixNano())
-	res, err := ps.peer.cli.CallRaw(ctx, method, raw)
+	peer := ps.currentPeer()
+	if peer == nil || peer.cli == nil {
+		return nil, &jsonrpc.RPCError{Code: protocol.ErrCodeHostUnavailable, Message: fmt.Sprintf("brain-remote host %q is disconnected", ps.ws.HostID)}
+	}
+	res, err := peer.cli.CallRaw(ctx, method, raw)
 	if err != nil {
 		return nil, err
 	}
@@ -522,6 +600,8 @@ func (ps *proxiedRemoteSession) closeLocal() error {
 	}
 	ps.closed = true
 	ps.cancelOrphanTimerLocked()
+	unsub := ps.unsub
+	ps.unsub = nil
 	subs := make([]*subscriber, 0, len(ps.subs))
 	for id, sub := range ps.subs {
 		subs = append(subs, sub)
@@ -530,8 +610,8 @@ func (ps *proxiedRemoteSession) closeLocal() error {
 	ps.connSubs = make(map[*jsonrpc.Conn]uint64)
 	ps.mu.Unlock()
 
-	if ps.unsub != nil {
-		ps.unsub()
+	if unsub != nil {
+		unsub()
 	}
 	for _, sub := range subs {
 		sub.Drain(50 * time.Millisecond)
@@ -635,7 +715,7 @@ func (s *Server) getBrainPeer(ctx context.Context, hostID string, prof config.Re
 		}
 		var affected []*proxiedRemoteSession
 		for _, ps := range s.proxiedSessions {
-			if ps.peer == peer {
+			if ps.currentPeer() == peer {
 				affected = append(affected, ps)
 			}
 		}
@@ -643,10 +723,96 @@ func (s *Server) getBrainPeer(ctx context.Context, hostID string, prof config.Re
 		for _, ps := range affected {
 			ps.setHostState(string(remote.StateDown), "remote daemon bridge disconnected")
 		}
+		s.broadcastRemoteHostState(hostID, "", remote.StateDown, "remote daemon bridge disconnected")
 		s.onBrainPeerDisconnectedTerminals(hostID, peer)
 		s.onBrainPeerDisconnectedFSWatches(hostID, peer)
 		s.onBrainPeerDisconnectedLSP(hostID, peer)
 	})
+	return peer, nil
+}
+
+// ensureProxiedPeerConnected guarantees that ps holds a live brain-remote peer,
+// reconnecting over SSH and resuming/re-attaching the remote session after a
+// transient drop or server reboot. State transitions (reconnecting -> ready or
+// down) are pushed to attached clients so the UI shows live progress.
+func (s *Server) ensureProxiedPeerConnected(ctx context.Context, ps *proxiedRemoteSession) (*brainRemotePeer, error) {
+	if ps == nil {
+		return nil, &jsonrpc.RPCError{Code: protocol.ErrCodeUnknownSession, Message: "unknown proxied session"}
+	}
+	if cur := ps.currentPeer(); cur != nil && cur.alive() {
+		return cur, nil
+	}
+
+	ps.reconnectMu.Lock()
+	defer ps.reconnectMu.Unlock()
+
+	if cur := ps.currentPeer(); cur != nil && cur.alive() {
+		return cur, nil
+	}
+	if ps.isClosed() {
+		return nil, &jsonrpc.RPCError{Code: protocol.ErrCodeUnknownSession, Message: "session is closed"}
+	}
+
+	prof, resolvedID, err := s.lookupRemoteProfile(ps.ws.HostID)
+	if err != nil {
+		return nil, err
+	}
+	endpoint := strings.TrimSpace(prof.Label)
+	if endpoint == "" {
+		endpoint = resolvedID
+	}
+
+	ps.setHostState(string(remote.StateReconnecting), "")
+	s.broadcastRemoteHostState(resolvedID, ps.ws.Root, remote.StateReconnecting, "")
+
+	dialCtx, cancel := context.WithTimeout(ctx, remotePromptReconnectTimeout)
+	defer cancel()
+
+	peer, err := s.getBrainPeer(dialCtx, resolvedID, prof)
+	if err != nil {
+		ps.setHostState(string(remote.StateDown), err.Error())
+		s.broadcastRemoteHostState(resolvedID, ps.ws.Root, remote.StateDown, err.Error())
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return nil, &jsonrpc.RPCError{
+			Code:    protocol.ErrCodeHostUnavailable,
+			Message: fmt.Sprintf("Cannot reach %s: %v", endpoint, err),
+		}
+	}
+
+	resumed, rErr := peer.cli.SessionResume(dialCtx, protocol.SessionResumeParams{
+		Root: ps.ws.Root,
+		Ref:  ps.id,
+	})
+	if rErr != nil {
+		ps.setHostState(string(remote.StateDown), rErr.Error())
+		s.broadcastRemoteHostState(resolvedID, ps.ws.Root, remote.StateDown, rErr.Error())
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return nil, &jsonrpc.RPCError{
+			Code:    protocol.ErrCodeHostUnavailable,
+			Message: fmt.Sprintf("Cannot reach %s: %v", endpoint, rErr),
+		}
+	}
+	if resumed != nil {
+		ps.updateHandle(*resumed)
+	}
+	if err := ps.rebindPeer(dialCtx, peer, resumed); err != nil {
+		ps.setHostState(string(remote.StateDown), err.Error())
+		s.broadcastRemoteHostState(resolvedID, ps.ws.Root, remote.StateDown, err.Error())
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return nil, &jsonrpc.RPCError{
+			Code:    protocol.ErrCodeHostUnavailable,
+			Message: fmt.Sprintf("Cannot reach %s: %v", endpoint, err),
+		}
+	}
+
+	ps.setHostState(string(remote.StateReady), "")
+	s.broadcastRemoteHostState(resolvedID, ps.ws.Root, remote.StateReady, "")
 	return peer, nil
 }
 
@@ -681,7 +847,7 @@ func (s *Server) ensureProxiedSession(ctx context.Context, peer *brainRemotePeer
 	if s.proxiedSessions == nil {
 		s.proxiedSessions = make(map[string]*proxiedRemoteSession)
 	}
-	if existing, ok := s.proxiedSessions[h.SessionID]; ok && existing.peer == peer && !existing.isClosed() {
+	if existing, ok := s.proxiedSessions[h.SessionID]; ok && existing.currentPeer() == peer && !existing.isClosed() {
 		s.mu.Unlock()
 		existing.updateHandle(h)
 		return existing, nil
@@ -709,7 +875,7 @@ func (s *Server) ensureProxiedSession(ctx context.Context, peer *brainRemotePeer
 	}
 
 	s.mu.Lock()
-	if existing, ok := s.proxiedSessions[h.SessionID]; ok && existing.peer == peer && !existing.isClosed() {
+	if existing, ok := s.proxiedSessions[h.SessionID]; ok && existing.currentPeer() == peer && !existing.isClosed() {
 		s.mu.Unlock()
 		_ = ps.closeLocal()
 		existing.updateHandle(h)
@@ -833,6 +999,11 @@ func (s *Server) registerSessionAware(conn *jsonrpc.Conn, method string, local j
 							return nil, err
 						}
 					}
+					if shouldReconnectProxiedMethod(method) {
+						if _, err := s.ensureProxiedPeerConnected(ctx, ps); err != nil {
+							return nil, err
+						}
+					}
 					return ps.forwardRPC(ctx, method, fwdRaw)
 				}
 			}
@@ -842,7 +1013,9 @@ func (s *Server) registerSessionAware(conn *jsonrpc.Conn, method string, local j
 			s.mu.Lock()
 			proxied := make([]*proxiedRemoteSession, 0, len(s.proxiedSessions))
 			for _, ps := range s.proxiedSessions {
-				proxied = append(proxied, ps)
+				if peer := ps.currentPeer(); peer != nil && peer.alive() {
+					proxied = append(proxied, ps)
+				}
 			}
 			s.mu.Unlock()
 			for _, ps := range proxied {
@@ -933,6 +1106,15 @@ func (s *Server) maybeForwardBrainRemoteSettings(ctx context.Context, method, ra
 		}
 	}
 	return resBytes, true, nil
+}
+
+func shouldReconnectProxiedMethod(method string) bool {
+	switch method {
+	case protocol.MethodSessionCancel, protocol.MethodSubagentCancel, protocol.MethodComplete:
+		return false
+	default:
+		return true
+	}
 }
 
 func proxiedMethodStartsTurn(method string, opPath []string) bool {
