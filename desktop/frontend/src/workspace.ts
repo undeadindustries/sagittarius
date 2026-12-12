@@ -3968,7 +3968,7 @@ export class WorkspaceController {
           }
         }
 
-        const list = el("div", { className: "d-flex flex-column gap-1" });
+        const list = el("div", { className: "sag-project-sessions d-flex flex-column gap-1" });
         for (const s of visible) {
           const isCurrent = s.sessionId === this.activeSessionId;
           const localState = this.sessions.get(s.sessionId);
@@ -4016,8 +4016,8 @@ export class WorkspaceController {
             dotEl,
             el("span", {
               className: isTemp
-                ? "small text-truncate fw-medium fst-italic"
-                : "small text-truncate fw-medium",
+                ? "sag-session-title small text-truncate fst-italic"
+                : "sag-session-title small text-truncate",
               text: isBusy ? `${titleText} (running)` : titleText,
             }),
           ];

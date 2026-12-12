@@ -208,24 +208,40 @@ body {
   flex-shrink: 0;
 }
 
+.sag-project-sessions {
+  margin-left: 0.85rem;
+  padding-left: 0.45rem;
+  border-left: 1px solid color-mix(in srgb, var(--sag-border) 60%, transparent);
+}
+
 .sag-session-btn {
   width: 100%;
   text-align: left;
   background: transparent;
   border: 1px solid transparent;
   border-radius: 0.45rem;
-  padding: 0.4rem 0.55rem;
-  color: var(--bs-body-color);
-  transition: opacity 120ms ease;
+  padding: 0.38rem 0.45rem;
+  color: color-mix(in srgb, var(--bs-body-color) 72%, var(--sag-bg-sidebar));
+  transition: opacity 120ms ease, color 120ms ease, background-color 120ms ease;
+}
+
+.sag-session-title {
+  font-weight: 400;
 }
 
 .sag-session-btn:hover {
   background-color: var(--sag-bg-surface);
+  color: color-mix(in srgb, var(--bs-body-color) 90%, var(--sag-bg-sidebar));
 }
 
 .sag-session-btn[aria-current="true"] {
   background-color: var(--sag-bg-elevated);
   border-color: var(--sag-accent);
+  color: var(--bs-body-color);
+}
+
+.sag-session-btn[aria-current="true"] .sag-session-title {
+  font-weight: 500;
 }
 
 .sag-live-dot {
@@ -267,7 +283,7 @@ body {
   align-items: center;
   background: transparent;
   border: 0;
-  padding: 0.1rem 0.55rem 0.25rem;
+  padding: 0.1rem 0.55rem 0.25rem 1.3rem;
   font-size: 0.72rem;
   color: var(--bs-secondary-color);
   cursor: pointer;
