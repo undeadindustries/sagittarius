@@ -134,6 +134,9 @@ type Hooks interface {
 	// LastAssistantText returns the most recent assistant response text, or ""
 	// when there is none. Used by /copy and /copy code.
 	LastAssistantText() string
+	// LastBtwAnswer returns the most recent completed /btw side-question answer,
+	// or "" when there is none. Used by /copy btw.
+	LastBtwAnswer() string
 	// SessionStatsText returns session telemetry formatted as plain text for the
 	// /stats command. section is "" or "session" (full summary), "model", or "tools".
 	SessionStatsText(section string) string

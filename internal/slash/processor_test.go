@@ -35,6 +35,7 @@ type mockHooks struct {
 	rebuildModel  string
 	workDir       string
 	lastAssistant string
+	lastBtw       string
 	lastUITheme   string
 	lastUIMouse   *bool
 	renamedTitle  string
@@ -391,6 +392,7 @@ func (m *mockHooks) ForceCompressHistory(context.Context) (string, error) {
 }
 
 func (m *mockHooks) LastAssistantText() string { return m.lastAssistant }
+func (m *mockHooks) LastBtwAnswer() string     { return m.lastBtw }
 
 func (m *mockHooks) SessionStatsText(section string) string { return "stats[" + section + "]" }
 

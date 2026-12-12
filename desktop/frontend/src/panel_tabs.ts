@@ -3,12 +3,13 @@
  * for the Desktop right panel. DOM-free for deterministic Node unit tests.
  */
 
-export type PanelTabKind = "files" | "file" | "untitled" | "plan" | "changes" | "terminal";
+export type PanelTabKind = "files" | "file" | "untitled" | "plan" | "changes" | "terminal" | "btw";
 
 export const FILES_TAB_ID = "files";
 export const CHANGES_TAB_ID = "changes";
 export const TERMINAL_TAB_ID = "terminal";
 export const UNTITLED_TAB_PREFIX = "untitled:";
+export const BTW_TAB_PREFIX = "btw:";
 export const MAX_NAV_HISTORY = 50;
 
 export interface PanelTabDescriptor {
@@ -58,6 +59,18 @@ export function isUntitledTabId(tabId: string): boolean {
 
 export function parseUntitledTabId(tabId: string): string | null {
   return isUntitledTabId(tabId) ? tabId.slice(UNTITLED_TAB_PREFIX.length) : null;
+}
+
+export function btwTabId(id: string): string {
+  return id.startsWith(BTW_TAB_PREFIX) ? id : `${BTW_TAB_PREFIX}${id}`;
+}
+
+export function isBtwTabId(tabId: string): boolean {
+  return tabId.startsWith(BTW_TAB_PREFIX) && tabId.length > BTW_TAB_PREFIX.length;
+}
+
+export function parseBtwTabId(tabId: string): string | null {
+  return isBtwTabId(tabId) ? tabId.slice(BTW_TAB_PREFIX.length) : null;
 }
 
 export function baseNameOfRel(relPath: string): string {
@@ -242,6 +255,14 @@ export class PanelTabStore {
     return true;
   }
 
+  /** Updates the displayed title on an open tab (e.g. after renaming a Side Question). */
+  public setTabTitle(id: string, title: string): boolean {
+    const tab = this.tabs.find((t) => t.id === id);
+    if (!tab || tab.title === title) return false;
+    tab.title = title;
+    return true;
+  }
+
   public activate(id: string): boolean {
     if (!this.tabs.some((t) => t.id === id)) return false;
     this.activateInternal(id, true);
@@ -289,6 +310,35 @@ export class PanelTabStore {
     this.tabs = this.tabs.filter((t) => t.kind !== "plan");
     for (const pt of planTabs) {
       this.tabs.push({ ...pt, kind: "plan", closable: true });
+    }
+    if (removedIds.length > 0) {
+      const removedSet = new Set(removedIds);
+      this.backStack = this.backStack.filter((id) => !removedSet.has(id));
+      this.forwardStack = this.forwardStack.filter((id) => !removedSet.has(id));
+    }
+    if (preferredActiveId && this.tabs.some((t) => t.id === preferredActiveId)) {
+      this.activeId = preferredActiveId;
+    } else if (!this.tabs.some((t) => t.id === this.activeId)) {
+      this.activeId = this.tabs[this.tabs.length - 1]?.id ?? (this.includeFilesHome ? FILES_TAB_ID : "");
+    }
+    return removedIds;
+  }
+
+  /**
+   * Replaces only session-scoped `btw:*` tabs while keeping workspace-scoped
+   * `Files`, `file:*`, and other tabs intact across conversation switches.
+   */
+  public replaceBtwTabs(btwTabs: readonly PanelTabDescriptor[], preferredActiveId: string | null): string[] {
+    const removedIds: string[] = [];
+    const nextBtwIds = new Set(btwTabs.map((t) => t.id));
+    for (const t of this.tabs) {
+      if (t.kind === "btw" && !nextBtwIds.has(t.id)) {
+        removedIds.push(t.id);
+      }
+    }
+    this.tabs = this.tabs.filter((t) => t.kind !== "btw");
+    for (const bt of btwTabs) {
+      this.tabs.push({ ...bt, kind: "btw", closable: true });
     }
     if (removedIds.length > 0) {
       const removedSet = new Set(removedIds);
@@ -549,6 +599,16 @@ export function buildBreadcrumbs(
   }
   if (tab.kind === "terminal") {
     return [{ label: "Terminal", isCurrent: true }];
+  }
+  if (tab.kind === "btw") {
+    const label = tab.title.trim() || "Side Question";
+    if (label === "Side Question") {
+      return [{ label: "Side Question", isCurrent: true }];
+    }
+    return [
+      { label: "Side Question", isCurrent: false },
+      { label, isCurrent: true },
+    ];
   }
   return [{ label: workspaceLabel || "Files", dirPath: "", isCurrent: true }];
 }

@@ -783,7 +783,19 @@ func runWorktreeStub(projectRoot, name string) int {
 	return 1
 }
 
+func isBtwHeadlessPrompt(prompt string) bool {
+	trimmed := strings.TrimSpace(prompt)
+	if strings.EqualFold(trimmed, "/btw") {
+		return true
+	}
+	return len(trimmed) > 4 && strings.EqualFold(trimmed[:4], "/btw") && (trimmed[4] == ' ' || trimmed[4] == '\t')
+}
+
 func runHeadless(prompt string, opts runnerOptions, fmt_ outputFormat) int {
+	if isBtwHeadlessPrompt(prompt) {
+		fmt.Fprintln(os.Stderr, "/btw requires an interactive session and cannot run in headless -p mode")
+		return 1
+	}
 	if opts.sshTarget != nil && opts.sshTarget.Profile.BrainRemote.Enabled {
 		return runBrainRemoteHeadless(prompt, opts, fmt_)
 	}

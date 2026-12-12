@@ -1896,14 +1896,16 @@ dialog.sag-dialog.sag-confirm-dialog {
   border-radius: 10px;
 }
 
-.sag-rail-plan-slot {
+.sag-rail-plan-slot,
+.sag-rail-btw-slot {
   display: flex;
   flex-direction: column;
   align-items: center;
   gap: 0.25rem;
 }
 
-.sag-rail-plan-slot:empty {
+.sag-rail-plan-slot:empty,
+.sag-rail-btw-slot:empty {
   display: none;
 }
 
@@ -5416,4 +5418,481 @@ mark.sag-fuzzy-hit {
   background: rgba(132, 122, 206, 0.2);
   color: var(--bs-body-color, #e6edf3);
   flex-shrink: 0;
+}
+
+/* ---------------------------------------------------------------------------
+   Side Questions (/btw) Right-Panel Tab & Floating Selection Pill
+   --------------------------------------------------------------------------- */
+
+.sag-btw-tab {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 0;
+  min-width: 0;
+  background-color: var(--sag-bg-main);
+  color: var(--bs-body-color, #e6edf3);
+}
+
+.sag-btw-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.4rem 0.5rem;
+  padding: 0.5rem 0.65rem;
+  border-bottom: 1px solid var(--sag-border);
+  background-color: var(--sag-bg-surface);
+  flex-shrink: 0;
+}
+
+.sag-btw-title-wrap {
+  display: flex;
+  align-items: center;
+  gap: 0.25rem;
+  min-width: 0;
+  flex: 1 1 120px;
+}
+
+.sag-btw-title {
+  font-size: 0.85rem;
+  font-weight: 600;
+  line-height: 1.3;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  cursor: text;
+}
+
+.sag-btw-rename-btn {
+  padding: 0.1rem 0.2rem;
+  color: var(--bs-secondary-color, #8b949e);
+  text-decoration: none;
+  flex-shrink: 0;
+  line-height: 1;
+}
+
+.sag-btw-rename-btn:hover,
+.sag-btw-rename-btn:focus-visible {
+  color: var(--sag-accent);
+}
+
+.sag-btw-title-input {
+  flex: 1 1 auto;
+  min-width: 0;
+  padding: 0.15rem 0.4rem;
+  font-size: 0.82rem;
+  background-color: var(--sag-bg-main);
+  border-color: var(--sag-accent);
+  color: var(--bs-body-color, #e6edf3);
+}
+
+.sag-btw-header-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.3rem;
+  flex-shrink: 0;
+}
+
+.sag-btw-stop-btn,
+.sag-btw-promote-btn,
+.sag-btw-delete-btn {
+  padding: 0.15rem 0.45rem;
+  font-size: 0.72rem;
+  line-height: 1.3;
+  white-space: nowrap;
+}
+
+.sag-btw-origin {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+  padding: 0.35rem 0.65rem;
+  border-bottom: 1px solid var(--sag-border);
+  background-color: color-mix(in srgb, var(--sag-bg-surface) 75%, var(--sag-bg-main));
+  font-size: 0.75rem;
+  min-width: 0;
+  flex-shrink: 0;
+}
+
+.sag-btw-origin-label {
+  color: var(--bs-secondary-color, #8b949e);
+  font-weight: 600;
+  flex-shrink: 0;
+}
+
+.sag-btw-origin-preview {
+  min-width: 0;
+  flex: 1 1 auto;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--bs-body-color, #c9d1d9);
+}
+
+.sag-btw-origin-link {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  text-align: left;
+  cursor: pointer;
+  color: var(--sag-accent);
+}
+
+.sag-btw-origin-link:hover,
+.sag-btw-origin-link:focus-visible {
+  text-decoration: underline;
+}
+
+.sag-btw-scroll {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 0.65rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.65rem;
+}
+
+.sag-btw-thread {
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+  min-width: 0;
+}
+
+.sag-btw-interactions {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  min-width: 0;
+}
+
+.sag-btw-empty {
+  padding: 1.25rem 0.75rem;
+  text-align: center;
+  color: var(--bs-secondary-color, #8b949e);
+  font-size: 0.82rem;
+  line-height: 1.45;
+}
+
+.sag-btw-turn {
+  display: flex;
+  flex-direction: column;
+  gap: 0.45rem;
+  min-width: 0;
+}
+
+.sag-btw-user-msg {
+  padding: 0.45rem 0.65rem;
+  border-radius: 0.5rem;
+  background-color: var(--sag-bg-elevated);
+  border: 1px solid var(--sag-border);
+  font-size: 0.84rem;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.sag-btw-steps {
+  border: 1px solid var(--sag-border);
+  border-radius: 0.45rem;
+  background-color: var(--sag-bg-surface);
+  font-size: 0.76rem;
+  min-width: 0;
+}
+
+.sag-btw-steps-summary {
+  display: flex;
+  align-items: center;
+  gap: 0.35rem;
+  padding: 0.35rem 0.55rem;
+  cursor: pointer;
+  color: var(--bs-secondary-color, #9aa4b2);
+  list-style: none;
+  user-select: none;
+}
+
+.sag-btw-steps-summary::-webkit-details-marker {
+  display: none;
+}
+
+.sag-btw-steps-summary::before {
+  content: "▸";
+  font-size: 0.7rem;
+  opacity: 0.75;
+  flex-shrink: 0;
+}
+
+.sag-btw-steps[open] > .sag-btw-steps-summary::before {
+  content: "▾";
+}
+
+.sag-btw-spinner {
+  font-family: var(--bs-font-monospace, monospace);
+  flex-shrink: 0;
+}
+
+.sag-btw-steps-label {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.sag-btw-reasoning {
+  padding: 0.35rem 0.55rem;
+  border-top: 1px solid var(--sag-border);
+  color: var(--bs-secondary-color, #9aa4b2);
+  font-family: var(--bs-font-monospace, monospace);
+  font-size: 0.73rem;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 10rem;
+  overflow-y: auto;
+}
+
+.sag-btw-tool-list {
+  list-style: none;
+  margin: 0;
+  padding: 0.35rem 0.55rem;
+  border-top: 1px solid var(--sag-border);
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+}
+
+.sag-btw-tool-row {
+  display: flex;
+  align-items: baseline;
+  gap: 0.35rem;
+  min-width: 0;
+  font-family: var(--bs-font-monospace, monospace);
+  font-size: 0.73rem;
+}
+
+.sag-btw-tool-glyph {
+  flex-shrink: 0;
+  width: 0.9rem;
+  text-align: center;
+  font-weight: 700;
+}
+
+.sag-btw-tool-glyph.is-done {
+  color: var(--sag-git-added);
+}
+
+.sag-btw-tool-glyph.is-error {
+  color: var(--sag-git-deleted);
+}
+
+.sag-btw-tool-glyph.is-running {
+  color: var(--sag-git-modified);
+}
+
+.sag-btw-tool-name {
+  font-weight: 600;
+  color: var(--bs-body-color, #e6edf3);
+  flex-shrink: 0;
+}
+
+.sag-btw-tool-summary {
+  min-width: 0;
+  flex: 1 1 auto;
+  color: var(--bs-secondary-color, #8b949e);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.sag-btw-note {
+  padding: 0.35rem 0.55rem;
+  border-radius: 0.4rem;
+  border: 1px solid var(--sag-border);
+  background-color: var(--sag-bg-surface);
+  font-size: 0.76rem;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.sag-btw-note.is-error {
+  border-color: var(--sag-yolo-border);
+  color: var(--sag-git-deleted);
+}
+
+.sag-btw-assistant-msg {
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+  min-width: 0;
+}
+
+.sag-btw-assistant-body {
+  font-size: 0.84rem;
+  line-height: 1.5;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.sag-btw-assistant-body pre {
+  max-width: 100%;
+  overflow-x: auto;
+  font-size: var(--sag-code-font-size);
+}
+
+.sag-btw-assistant-actions {
+  display: flex;
+  justify-content: flex-end;
+}
+
+.sag-btw-copy-btn {
+  padding: 0.1rem 0.35rem;
+  font-size: 0.72rem;
+  color: var(--bs-secondary-color, #8b949e);
+  text-decoration: none;
+}
+
+.sag-btw-copy-btn:hover,
+.sag-btw-copy-btn:focus-visible {
+  color: var(--sag-accent);
+}
+
+.sag-btw-footer {
+  display: flex;
+  flex-direction: column;
+  gap: 0.4rem;
+  padding: 0.5rem 0.65rem;
+  border-top: 1px solid var(--sag-border);
+  background-color: var(--sag-bg-surface);
+  flex-shrink: 0;
+}
+
+.sag-btw-quote-wrap {
+  min-width: 0;
+}
+
+.sag-btw-quote-pill {
+  display: flex;
+  align-items: flex-start;
+  gap: 0.4rem;
+  padding: 0.3rem 0.5rem;
+  border-radius: 0.4rem;
+  border: 1px solid var(--sag-border);
+  border-left: 3px solid var(--sag-accent);
+  background-color: var(--sag-bg-elevated);
+  font-size: 0.75rem;
+  min-width: 0;
+}
+
+.sag-btw-quote-text {
+  flex: 1 1 auto;
+  min-width: 0;
+  color: var(--bs-secondary-color, #b1bac4);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.sag-btw-quote-clear {
+  border: 0;
+  background: transparent;
+  color: var(--bs-secondary-color, #8b949e);
+  font-size: 0.95rem;
+  line-height: 1;
+  padding: 0 0.15rem;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.sag-btw-quote-clear:hover,
+.sag-btw-quote-clear:focus-visible {
+  color: var(--bs-body-color, #ffffff);
+}
+
+.sag-btw-composer-row {
+  display: flex;
+  align-items: flex-end;
+  gap: 0.4rem;
+  min-width: 0;
+}
+
+.sag-btw-input {
+  flex: 1 1 auto;
+  min-width: 0;
+  resize: none;
+  background-color: var(--sag-bg-main);
+  border-color: var(--sag-border);
+  color: var(--bs-body-color, #e6edf3);
+  font-size: 0.82rem;
+  line-height: 1.4;
+}
+
+.sag-btw-input:focus {
+  background-color: var(--sag-bg-main);
+  border-color: var(--sag-accent);
+  color: var(--bs-body-color, #e6edf3);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--sag-accent) 25%, transparent);
+}
+
+.sag-btw-send-btn {
+  flex-shrink: 0;
+  padding: 0.3rem 0.65rem;
+  font-size: 0.78rem;
+}
+
+.sag-btw-selection-pill {
+  position: fixed;
+  z-index: 1090;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  padding: 0.25rem 0.6rem;
+  border-radius: 999px;
+  border: 1px solid var(--sag-border);
+  background-color: var(--sag-bg-elevated);
+  color: var(--bs-body-color, #e6edf3);
+  font-size: 0.76rem;
+  font-weight: 600;
+  line-height: 1.25;
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.45);
+  cursor: pointer;
+  user-select: none;
+  white-space: nowrap;
+}
+
+.sag-btw-selection-pill:hover,
+.sag-btw-selection-pill:focus-visible {
+  border-color: var(--sag-accent);
+  background-color: var(--sag-bg-surface);
+  color: var(--sag-accent);
+  outline: none;
+}
+
+.sag-btw-sel-icon {
+  width: 13px;
+  height: 13px;
+  flex-shrink: 0;
+}
+
+[data-sag-theme="greyscale"] .sag-btw-quote-pill {
+  border-left-color: var(--sag-accent);
+}
+
+[data-sag-theme="greyscale"] .sag-btw-note.is-error {
+  border-color: var(--sag-border);
+  color: var(--sag-git-deleted);
+}
+
+[data-sag-theme="greyscale"] .sag-btw-selection-pill {
+  background-color: var(--sag-bg-elevated);
+  border-color: var(--sag-border);
+  color: #e5e5e5;
+}
+
+[data-sag-theme="greyscale"] .sag-btw-selection-pill:hover,
+[data-sag-theme="greyscale"] .sag-btw-selection-pill:focus-visible {
+  border-color: var(--sag-accent);
+  color: #ffffff;
 }

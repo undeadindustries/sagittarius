@@ -82,18 +82,41 @@ type Options struct {
 	// Temporary marks the session for deletion (transcript, child transcripts,
 	// and snapshot index) when Session.Close() runs. Cannot be combined with Resume.
 	Temporary bool
+	// SideQuestion marks the session as a /btw Side Question forked from
+	// ParentSessionID, applying the read-only side-question system suffix and
+	// hiding it from default chat listings until promoted.
+	SideQuestion bool
+	// ParentSessionID links a forked session back to its parent record ID.
+	ParentSessionID string
+	// BranchedFromPreview stores a short snippet of the parent turn/selection
+	// this session forked from.
+	BranchedFromPreview string
+	// BranchedDuringTurn records whether the fork occurred while the parent
+	// session had an active turn in flight.
+	BranchedDuringTurn bool
+	// InitialHistory optionally seeds RunnerConfig.InitialHistory directly from
+	// an in-memory deep clone (preserving ThoughtSignature / RedactedThinking
+	// that JSONL persistence omits).
+	InitialHistory []provider.Message
+	// InitialSummary optionally seeds the new session's display title when
+	// opening a non-resumed forked session.
+	InitialSummary string
 }
 
 // Session bundles a constructed Runner, Runtime, and settings Documents for one
 // workspace session.
 type Session struct {
-	Runner         *agent.Runner
-	Docs           *config.Documents
-	Runtime        *agent.Runtime
-	SessionID      string
-	BaseProviderID string
-	Root           string
-	Workspace      storage.Workspace
+	Runner              *agent.Runner
+	Docs                *config.Documents
+	Runtime             *agent.Runtime
+	SessionID           string
+	BaseProviderID      string
+	Root                string
+	Workspace           storage.Workspace
+	SideQuestion        bool
+	ParentSessionID     string
+	BranchedFromPreview string
+	BranchedDuringTurn  bool
 	// Warmup finishes deferred MCP discovery and SessionStart hooks when
 	// OpenSession was called with DeferWarmup. Idempotent and safe to omit
 	// when DeferWarmup is false.
@@ -105,6 +128,15 @@ type Session struct {
 	onClose     func()
 	closeOnce   sync.Once
 	closeErr    error
+}
+
+// Recorder returns the session's active JSONL recorder, or nil when recording
+// is disabled. Nil-safe.
+func (s *Session) Recorder() *session.Recorder {
+	if s == nil {
+		return nil
+	}
+	return s.recorder
 }
 
 // SessionFilePath returns the JSONL file currently receiving this session's
@@ -456,6 +488,10 @@ func OpenSession(ctx context.Context, opts Options) (*Session, error) {
 	var initialConstraints []string
 	var initialReadOnly *bool
 	var initialScratchpad string
+	var initialSideQuestion bool
+	var parentSessionID string
+	var branchedFromPreview string
+	var branchedDuringTurn bool
 	var resumedRecord *session.ConversationRecord
 
 	if opts.Resume != "" {
@@ -476,12 +512,25 @@ func OpenSession(ctx context.Context, opts Options) (*Session, error) {
 		slog.Info("resuming session", "info", result.DisplayInfo)
 		resumedRecord = result.Record
 		initialHistory = session.ConvertToProviderHistory(result.Record)
+		if len(opts.InitialHistory) > 0 {
+			initialHistory = opts.InitialHistory
+		}
 		initialGrants = result.Record.SessionGrants
 		initialGoal = result.Record.Goal
 		initialGrill = result.Record.Grill
 		initialConstraints = result.Record.Constraints
 		initialReadOnly = result.Record.ReadOnly
 		initialScratchpad = result.Record.Scratchpad
+		initialSideQuestion = result.Record.SideQuestion || opts.SideQuestion
+		parentSessionID = strings.TrimSpace(result.Record.ParentSessionID)
+		if parentSessionID == "" {
+			parentSessionID = strings.TrimSpace(opts.ParentSessionID)
+		}
+		branchedFromPreview = strings.TrimSpace(result.Record.BranchedFromPreview)
+		if branchedFromPreview == "" {
+			branchedFromPreview = strings.TrimSpace(opts.BranchedFromPreview)
+		}
+		branchedDuringTurn = result.Record.BranchedDuringTurn || opts.BranchedDuringTurn
 		effectivePreset := ""
 		if effectiveSettings != nil {
 			effectivePreset = config.EffectiveSystemPromptID(effectiveSettings, effectiveSettings.ActiveProvider(), model)
@@ -496,6 +545,11 @@ func OpenSession(ctx context.Context, opts Options) (*Session, error) {
 			sessRecorder = mgr.Recorder()
 		}
 	} else {
+		initialHistory = opts.InitialHistory
+		initialSideQuestion = opts.SideQuestion
+		parentSessionID = strings.TrimSpace(opts.ParentSessionID)
+		branchedFromPreview = strings.TrimSpace(opts.BranchedFromPreview)
+		branchedDuringTurn = opts.BranchedDuringTurn
 		hash := session.ProjectHash(workspaceKey)
 		chatsDir, cdErr := session.ChatsDir(workspaceKey)
 		if cdErr != nil {
@@ -506,10 +560,19 @@ func OpenSession(ctx context.Context, opts Options) (*Session, error) {
 				preset = config.EffectiveSystemPromptID(effectiveSettings, effectiveSettings.ActiveProvider(), model)
 			}
 			sessRecorder = session.NewRecorderWithConfig(chatsDir, sessID, hash, "main", session.RecorderConfig{
-				AgentVersion:  version.String(),
-				PersonaPreset: preset,
-				Temporary:     opts.Temporary,
+				ParentSessionID:     parentSessionID,
+				AgentVersion:        version.String(),
+				PersonaPreset:       preset,
+				Temporary:           opts.Temporary,
+				SideQuestion:        initialSideQuestion,
+				BranchedFromPreview: branchedFromPreview,
+				BranchedDuringTurn:  branchedDuringTurn,
 			})
+			if summary := strings.TrimSpace(opts.InitialSummary); summary != "" && sessRecorder != nil {
+				if err := sessRecorder.SetSummary(summary); err != nil {
+					slog.Warn("session: failed to record initial summary", "err", err)
+				}
+			}
 		}
 	}
 
@@ -598,6 +661,7 @@ func OpenSession(ctx context.Context, opts Options) (*Session, error) {
 		HooksRegistry:        hooksReg,
 		SpillDir:             spillDir,
 		ScriptToolEnabled:    config.ScriptToolEnabled(settings, nil),
+		SideQuestion:         initialSideQuestion,
 	}
 	if verboseLog != nil {
 		runnerCfg.VerboseLog = verboseLog
@@ -653,18 +717,22 @@ func OpenSession(ctx context.Context, opts Options) (*Session, error) {
 	}
 
 	return &Session{
-		Runner:         runner,
-		Docs:           docs,
-		Runtime:        runtime,
-		SessionID:      sessID,
-		BaseProviderID: baseProviderID,
-		Root:           runner.WorkDir(),
-		Workspace:      storage.Workspace{HostID: wsIdent.HostID, Root: runner.WorkDir()},
-		Warmup:         warmupFn,
-		recorder:       sessRecorder,
-		snapMgr:        snapMgr,
-		docsRelease:    docsRelease,
-		onClose:        opts.OnClose,
+		Runner:              runner,
+		Docs:                docs,
+		Runtime:             runtime,
+		SessionID:           sessID,
+		BaseProviderID:      baseProviderID,
+		Root:                runner.WorkDir(),
+		Workspace:           storage.Workspace{HostID: wsIdent.HostID, Root: runner.WorkDir()},
+		SideQuestion:        initialSideQuestion,
+		ParentSessionID:     parentSessionID,
+		BranchedFromPreview: branchedFromPreview,
+		BranchedDuringTurn:  branchedDuringTurn,
+		Warmup:              warmupFn,
+		recorder:            sessRecorder,
+		snapMgr:             snapMgr,
+		docsRelease:         docsRelease,
+		onClose:             opts.OnClose,
 	}, nil
 }
 

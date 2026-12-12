@@ -20,6 +20,12 @@ func copyCommand() Command {
 				Args:        "[N|all]",
 				Handler:     handleCopyCode,
 			},
+			{
+				Name:        "btw",
+				Description: "Copy the last /btw side question answer",
+				MidTurn:     true,
+				Handler:     handleCopyBtw,
+			},
 		},
 	}
 }
@@ -33,6 +39,17 @@ func handleCopy(ctx *Context) Result {
 
 func handleCopyCode(ctx *Context) Result {
 	return copyLastAssistant(ctx, true)
+}
+
+func handleCopyBtw(ctx *Context) Result {
+	if ctx.Deps.Hooks == nil {
+		return InfoResult("Clipboard unavailable.")
+	}
+	answer := ctx.Deps.Hooks.LastBtwAnswer()
+	if strings.TrimSpace(answer) == "" {
+		return InfoResult("No /btw answer to copy yet.")
+	}
+	return Result{Handled: true, Clipboard: answer}
 }
 
 func copyLastAssistant(ctx *Context, codeOnly bool) Result {

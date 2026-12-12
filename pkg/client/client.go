@@ -629,6 +629,26 @@ func (c *Client) SessionResume(ctx context.Context, p protocol.SessionResumePara
 	return &out, nil
 }
 
+// SessionFork forks an existing session into an isolated child session (for
+// example a /btw Side Question) and returns the new session handle.
+func (c *Client) SessionFork(ctx context.Context, params protocol.SessionForkParams) (*protocol.SessionForkResult, error) {
+	var out protocol.SessionForkResult
+	if err := c.conn.Call(ctx, protocol.MethodSessionFork, params, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// SessionPromote promotes a Side Question session into a standalone main
+// conversation and returns the updated session handle.
+func (c *Client) SessionPromote(ctx context.Context, sessionID string) (*protocol.SessionPromoteResult, error) {
+	var out protocol.SessionPromoteResult
+	if err := c.conn.Call(ctx, protocol.MethodSessionPromote, protocol.SessionPromoteParams{SessionID: sessionID}, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
 // SessionAttach attaches this connection to sessionID, replaying events after
 // afterSeq.
 func (c *Client) SessionAttach(ctx context.Context, sessionID string, afterSeq uint64) (*protocol.SessionAttachResult, error) {

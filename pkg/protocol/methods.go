@@ -48,6 +48,8 @@ const (
 	MethodSessionHistory  = "session/history"
 	MethodSessionDelete   = "session/delete"
 	MethodSessionArchive  = "session/archive"
+	MethodSessionFork     = "session/fork"
+	MethodSessionPromote  = "session/promote"
 
 	MethodSessionPrompt = "session/prompt"
 	MethodSessionCancel = "session/cancel"

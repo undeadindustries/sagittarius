@@ -823,6 +823,8 @@ func (s *Server) registerHandlers(conn *jsonrpc.Conn, connID string) {
 	s.registerGuarded(conn, protocol.MethodSessionList, s.handleSessionList)
 	s.registerGuarded(conn, protocol.MethodSessionNew, s.handleSessionNew)
 	s.registerGuarded(conn, protocol.MethodSessionResume, s.handleSessionResume)
+	s.registerGuarded(conn, protocol.MethodSessionFork, s.handleSessionFork)
+	s.registerSessionAware(conn, protocol.MethodSessionPromote, s.handleSessionPromote)
 	s.registerGuarded(conn, protocol.MethodSessionAttach, func(ctx context.Context, raw json.RawMessage) (any, error) {
 		return s.handleSessionAttach(ctx, conn, raw)
 	})
@@ -971,7 +973,7 @@ func (s *Server) handleProjectList(_ context.Context, _ json.RawMessage) (any, e
 		count := 0
 		if chatsDir, cErr := session.ChatsDir(key); cErr == nil {
 			if infos, lErr := session.ListSessions(chatsDir, ""); lErr == nil {
-				count = len(infos)
+				count = len(session.FilterSessions(infos, session.ListFilter{IncludeArchived: true}))
 			}
 		}
 		out = append(out, protocol.ProjectRef{
@@ -1040,7 +1042,7 @@ func (s *Server) handleProjectOpen(ctx context.Context, raw json.RawMessage) (an
 	count := 0
 	if chatsDir, cErr := session.ChatsDir(wsKey); cErr == nil {
 		if infos, lErr := session.ListSessions(chatsDir, ""); lErr == nil {
-			count = len(infos)
+			count = len(session.FilterSessions(infos, session.ListFilter{IncludeArchived: true}))
 		}
 	}
 	return protocol.ProjectRef{Root: ws.Root, HostID: ws.HostID, Slug: slug, Sessions: count}, nil
@@ -1127,6 +1129,7 @@ func (s *Server) handleSessionList(ctx context.Context, raw json.RawMessage) (an
 	projects := map[string]string{}
 	filterKey := ""
 	filterHostOnly := strings.TrimSpace(in.HostID)
+	parentFilter := strings.TrimSpace(in.ParentSessionID)
 	if strings.TrimSpace(in.Root) != "" {
 		ws, err := s.resolveWorkspaceArg(in.HostID, in.Root, "root")
 		if err != nil {
@@ -1137,7 +1140,7 @@ func (s *Server) handleSessionList(ctx context.Context, raw json.RawMessage) (an
 			if pErr == nil {
 				ws.HostID = resolvedID
 				if prof.BrainRemote.Enabled {
-					remoteRes, bErr := s.listBrainRemoteSessions(ctx, ws.HostID, ws.Root, in.Scope, in.IncludeArchived, prof)
+					remoteRes, bErr := s.listBrainRemoteSessions(ctx, ws.HostID, ws.Root, in.Scope, parentFilter, in.IncludeArchived, prof)
 					if bErr != nil {
 						return nil, bErr
 					}
@@ -1166,7 +1169,7 @@ func (s *Server) handleSessionList(ctx context.Context, raw json.RawMessage) (an
 			if pErr == nil {
 				filterHostOnly = resolvedID
 				if prof.BrainRemote.Enabled {
-					remoteRes, bErr := s.listBrainRemoteSessions(ctx, filterHostOnly, "", in.Scope, in.IncludeArchived, prof)
+					remoteRes, bErr := s.listBrainRemoteSessions(ctx, filterHostOnly, "", in.Scope, parentFilter, in.IncludeArchived, prof)
 					if bErr != nil {
 						return nil, bErr
 					}
@@ -1202,6 +1205,21 @@ func (s *Server) handleSessionList(ctx context.Context, raw json.RawMessage) (an
 	}
 	s.mu.Unlock()
 
+	parentRecordFilter := parentFilter
+	if parentFilter != "" {
+		if parentMS, ok := liveIDs[parentFilter]; ok {
+			if recID := parentMS.recordID(); recID != "" {
+				parentRecordFilter = recID
+			}
+		}
+	}
+	matchesParent := func(pid string) bool {
+		if pid == "" {
+			return false
+		}
+		return pid == parentFilter || pid == parentRecordFilter
+	}
+
 	seen := make(map[string]bool)
 	var out []protocol.SessionSummary
 	keys := make([]string, 0, len(projects))
@@ -1220,7 +1238,17 @@ func (s *Server) handleSessionList(ctx context.Context, raw json.RawMessage) (an
 		if err != nil {
 			continue
 		}
-		infos, err := session.ListSessions(chatsDir, "")
+		var infos []session.SessionInfo
+		if parentFilter != "" {
+			infos, err = session.ListSideQuestions(chatsDir, parentRecordFilter)
+			if err == nil && parentFilter != parentRecordFilter {
+				if extra, eErr := session.ListSideQuestions(chatsDir, parentFilter); eErr == nil {
+					infos = append(infos, extra...)
+				}
+			}
+		} else {
+			infos, err = session.ListSessions(chatsDir, "")
+		}
 		if err != nil {
 			continue
 		}
@@ -1229,10 +1257,23 @@ func (s *Server) handleSessionList(ctx context.Context, raw json.RawMessage) (an
 			listID, live, recordID, model := info.ID, false, "", ""
 			msgCount := info.MessageCount
 			isTemp := info.Temporary
+			isSideQ := info.SideQuestion
+			parentID := info.ParentSessionID
+			preview := info.BranchedFromPreview
+			duringTurn := info.BranchedDuringTurn
 			if owner, ok := byRecord[info.ID]; ok {
 				listID, live = owner.id, true
 				seen[owner.id] = true
 				isTemp = owner.isTemporary()
+				liveSideQ, liveParent, livePreview, liveDuring := owner.sideQuestionMeta()
+				isSideQ = liveSideQ
+				if liveParent != "" {
+					parentID = liveParent
+				}
+				if livePreview != "" {
+					preview = livePreview
+				}
+				duringTurn = duringTurn || liveDuring
 				if owner.id != info.ID {
 					recordID = info.ID
 				}
@@ -1255,6 +1296,15 @@ func (s *Server) handleSessionList(ctx context.Context, raw json.RawMessage) (an
 				st, _ := session.Probe(tmpDir, info.ID)
 				live = st == session.ProbeLive
 			}
+			if parentFilter != "" {
+				if !isSideQ || !matchesParent(parentID) {
+					continue
+				}
+			} else {
+				if isSideQ || (info.Kind != "" && info.Kind != "main") {
+					continue
+				}
+			}
 			// Non-live temporary records are never listed (even before a sweep runs).
 			if isTemp && !live {
 				continue
@@ -1264,19 +1314,23 @@ func (s *Server) handleSessionList(ctx context.Context, raw json.RawMessage) (an
 				continue
 			}
 			out = append(out, protocol.SessionSummary{
-				SessionID:    listID,
-				Slug:         slug,
-				Root:         ws.Root,
-				HostID:       ws.HostID,
-				Title:        info.DisplayName,
-				Branch:       info.Branch,
-				Model:        model,
-				Live:         live,
-				Updated:      info.LastUpdated,
-				RecordID:     recordID,
-				MessageCount: msgCount,
-				Archived:     info.Archived,
-				Temporary:    isTemp,
+				SessionID:           listID,
+				Slug:                slug,
+				Root:                ws.Root,
+				HostID:              ws.HostID,
+				Title:               info.DisplayName,
+				Branch:              info.Branch,
+				Model:               model,
+				Live:                live,
+				Updated:             info.LastUpdated,
+				RecordID:            recordID,
+				MessageCount:        msgCount,
+				Archived:            info.Archived,
+				Temporary:           isTemp,
+				SideQuestion:        isSideQ,
+				ParentSessionID:     parentID,
+				BranchedFromPreview: preview,
+				BranchedDuringTurn:  duringTurn,
 			})
 		}
 	}
@@ -1285,6 +1339,14 @@ func (s *Server) handleSessionList(ctx context.Context, raw json.RawMessage) (an
 	// turn to JSONL.
 	for id, ms := range liveIDs {
 		if seen[id] {
+			continue
+		}
+		isSideQ, parentID, preview, duringTurn := ms.sideQuestionMeta()
+		if parentFilter != "" {
+			if !isSideQ || !matchesParent(parentID) {
+				continue
+			}
+		} else if isSideQ {
 			continue
 		}
 		msKey := ms.workspaceKey()
@@ -1312,22 +1374,34 @@ func (s *Server) handleSessionList(ctx context.Context, raw json.RawMessage) (an
 			msgCount = len(ms.eng.Runner.History())
 		}
 		out = append(out, protocol.SessionSummary{
-			SessionID:    id,
-			RecordID:     recordID,
-			Branch:       branch,
-			Slug:         slug,
-			Root:         ms.eng.Root,
-			HostID:       ms.eng.Workspace.HostID,
-			Title:        ms.liveTitle(),
-			Model:        ms.eng.Runner.Model(),
-			Live:         true,
-			Updated:      updated,
-			MessageCount: msgCount,
-			Temporary:    ms.isTemporary(),
+			SessionID:           id,
+			RecordID:            recordID,
+			Branch:              branch,
+			Slug:                slug,
+			Root:                ms.eng.Root,
+			HostID:              ms.eng.Workspace.HostID,
+			Title:               ms.liveTitle(),
+			Model:               ms.eng.Runner.Model(),
+			Live:                true,
+			Updated:             updated,
+			MessageCount:        msgCount,
+			Temporary:           ms.isTemporary(),
+			SideQuestion:        isSideQ,
+			ParentSessionID:     parentID,
+			BranchedFromPreview: preview,
+			BranchedDuringTurn:  duringTurn,
 		})
 	}
 	for id, ps := range proxiedLive {
 		if seen[id] {
+			continue
+		}
+		h := ps.Handle()
+		if parentFilter != "" {
+			if !h.SideQuestion || !matchesParent(h.ParentSessionID) {
+				continue
+			}
+		} else if h.SideQuestion {
 			continue
 		}
 		psKey := ps.ws.Key()
@@ -1337,22 +1411,25 @@ func (s *Server) handleSessionList(ctx context.Context, raw json.RawMessage) (an
 		if filterHostOnly != "" && ps.ws.HostID != filterHostOnly {
 			continue
 		}
-		h := ps.Handle()
 		slug, _ := storage.ProjectSlug(psKey)
 		updated := ""
 		if ts := ps.lastActive.Load(); ts > 0 {
 			updated = time.Unix(0, ts).UTC().Format(time.RFC3339Nano)
 		}
 		out = append(out, protocol.SessionSummary{
-			SessionID: id,
-			Slug:      slug,
-			Root:      ps.ws.Root,
-			HostID:    ps.ws.HostID,
-			Title:     "Remote chat",
-			Model:     h.Model,
-			Live:      true,
-			Updated:   updated,
-			Temporary: h.Status.Temporary,
+			SessionID:           id,
+			Slug:                slug,
+			Root:                ps.ws.Root,
+			HostID:              ps.ws.HostID,
+			Title:               "Remote chat",
+			Model:               h.Model,
+			Live:                true,
+			Updated:             updated,
+			Temporary:           h.Status.Temporary,
+			SideQuestion:        h.SideQuestion,
+			ParentSessionID:     h.ParentSessionID,
+			BranchedFromPreview: h.BranchedFromPreview,
+			BranchedDuringTurn:  h.BranchedDuringTurn,
 		})
 	}
 	var checkpoints []protocol.CheckpointSummary
@@ -1532,7 +1609,7 @@ func (s *Server) latestLiveSessionLocked(workspaceKey string) *managedSession {
 	var best *managedSession
 	var bestAt int64
 	for _, ms := range s.sessions {
-		if ms.workspaceKey() != workspaceKey || ms.isTemporary() {
+		if ms.workspaceKey() != workspaceKey || ms.isTemporary() || ms.isSideQuestion() {
 			continue
 		}
 		at := ms.lastActive.Load()
@@ -1560,15 +1637,22 @@ func canonicalProjectRoot(raw, what string) (string, error) {
 }
 
 type openManagedParams struct {
-	root      string
-	hostID    string
-	resume    string
-	mode      string
-	model     string
-	approval  string
-	yolo      bool
-	readOnly  bool
-	temporary bool
+	sessionID           string
+	root                string
+	hostID              string
+	resume              string
+	mode                string
+	model               string
+	approval            string
+	yolo                bool
+	readOnly            bool
+	temporary           bool
+	sideQuestion        bool
+	parentSessionID     string
+	branchedFromPreview string
+	branchedDuringTurn  bool
+	initialHistory      []provider.Message
+	initialSummary      string
 }
 
 // openManagedSession opens an engine session and registers it. The bool is
@@ -1657,22 +1741,32 @@ func (s *Server) openManagedSession(ctx context.Context, p openManagedParams) (*
 		})
 	}
 
+	sessID := strings.TrimSpace(p.sessionID)
+	if sessID == "" {
+		sessID = engine.NewSessionID()
+	}
 	engSess, err := engine.OpenSession(ctx, engine.Options{
-		Root:          ws.Root,
-		Workspace:     ws,
-		SessionID:     engine.NewSessionID(),
-		Interactive:   true,
-		ModelOverride: p.model,
-		Resume:        p.resume,
-		Temporary:     p.temporary,
-		ApprovalMode:  approvalMode,
-		ModeOverride:  modeOverride,
-		ReadOnly:      readOnlyPtr,
-		Host:          host,
-		StoreRegistry: s.storeReg,
-		LSPPool:       pool,
-		OnClose:       onClose,
-		DeferWarmup:   true,
+		Root:                ws.Root,
+		Workspace:           ws,
+		SessionID:           sessID,
+		Interactive:         true,
+		ModelOverride:       p.model,
+		Resume:              p.resume,
+		Temporary:           p.temporary,
+		SideQuestion:        p.sideQuestion,
+		ParentSessionID:     p.parentSessionID,
+		BranchedFromPreview: p.branchedFromPreview,
+		BranchedDuringTurn:  p.branchedDuringTurn,
+		InitialHistory:      p.initialHistory,
+		InitialSummary:      p.initialSummary,
+		ApprovalMode:        approvalMode,
+		ModeOverride:        modeOverride,
+		ReadOnly:            readOnlyPtr,
+		Host:                host,
+		StoreRegistry:       s.storeReg,
+		LSPPool:             pool,
+		OnClose:             onClose,
+		DeferWarmup:         true,
 	})
 	if err != nil {
 		onClose()

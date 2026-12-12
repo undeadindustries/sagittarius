@@ -307,6 +307,8 @@ func (a *AttachedApp) Complete(input string) ui.Completions {
 	}
 }
 
+var _ ui.BtwAsker = (*AttachedApp)(nil)
+
 // HandleInput implements ui.App.
 func (a *AttachedApp) HandleInput(ctx context.Context, input string) (<-chan ui.StreamEvent, error) {
 	return a.HandlePrompt(ctx, ui.Prompt{Text: input})
@@ -371,6 +373,181 @@ func (a *AttachedApp) HandlePrompt(ctx context.Context, prompt ui.Prompt) (<-cha
 		a.mu.Unlock()
 		if stillActive {
 			_ = a.client.Cancel(context.Background(), a.sessionID, turnID)
+		}
+	}()
+
+	return out, nil
+}
+
+// AskBtw implements ui.BtwAsker by forking an isolated Side Question session on
+// the daemon, streaming its single turn into a dedicated event channel without
+// touching the attached main session's stream, auto-denying any interactive
+// tool confirmations, and closing/deleting the ephemeral fork on completion or
+// cancellation.
+func (a *AttachedApp) AskBtw(ctx context.Context, question string) (<-chan ui.StreamEvent, error) {
+	q := strings.TrimSpace(question)
+	if q == "" {
+		return nil, errors.New("side question cannot be empty")
+	}
+
+	forkRes, err := a.client.SessionFork(ctx, protocol.SessionForkParams{
+		ParentSessionID: a.sessionID,
+		SideQuestion:    true,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("fork side question: %w", err)
+	}
+	child := forkRes.Session
+	childID := child.SessionID
+
+	cleanupChild := func() {
+		cleanCtx, cancel := context.WithTimeout(context.Background(), backgroundRPCTimeout)
+		defer cancel()
+		_ = a.client.SessionClose(cleanCtx, childID)
+		if !child.Status.Temporary {
+			_, _ = a.client.SessionDelete(cleanCtx, protocol.SessionDeleteParams{
+				Root:      child.Root,
+				HostID:    child.HostID,
+				SessionID: childID,
+			})
+		}
+	}
+
+	var qMu sync.Mutex
+	var evQueue []protocol.Event
+	wake := make(chan struct{}, 1)
+	enqueue := func(ev protocol.Event) {
+		qMu.Lock()
+		evQueue = append(evQueue, ev)
+		qMu.Unlock()
+		select {
+		case wake <- struct{}{}:
+		default:
+		}
+	}
+
+	unsub := a.client.SubscribeSession(childID, enqueue)
+	if _, err := a.client.SessionAttach(ctx, childID, 0); err != nil {
+		unsub()
+		cleanupChild()
+		return nil, fmt.Errorf("attach side question: %w", err)
+	}
+	turnID, err := a.client.Prompt(ctx, childID, []protocol.ContentBlock{
+		{Type: protocol.ContentText, Text: q},
+	})
+	if err != nil {
+		unsub()
+		cleanupChild()
+		return nil, fmt.Errorf("prompt side question: %w", err)
+	}
+
+	out := make(chan ui.StreamEvent, turnStreamBuffer)
+	go func() {
+		defer close(out)
+		defer cleanupChild()
+		defer unsub()
+
+		send := func(ev ui.StreamEvent) bool {
+			select {
+			case out <- ev:
+				return true
+			case <-ctx.Done():
+				return false
+			}
+		}
+
+		for {
+			select {
+			case <-ctx.Done():
+				cancelCtx, cancel := context.WithTimeout(context.Background(), backgroundRPCTimeout)
+				_ = a.client.Cancel(cancelCtx, childID, turnID)
+				cancel()
+				return
+			case <-wake:
+			}
+
+			for {
+				qMu.Lock()
+				if len(evQueue) == 0 {
+					qMu.Unlock()
+					break
+				}
+				ev := evQueue[0]
+				evQueue = evQueue[1:]
+				qMu.Unlock()
+
+				switch ev.Type {
+				case protocol.EventText:
+					if !send(ui.StreamEvent{Type: ui.StreamTextDelta, Text: ev.Text}) {
+						return
+					}
+				case protocol.EventReasoning:
+					if !send(ui.StreamEvent{Type: ui.StreamReasoningDelta, Text: ev.Text}) {
+						return
+					}
+				case protocol.EventToolStart:
+					if !send(ui.StreamEvent{
+						Type:       ui.StreamToolStart,
+						ToolName:   ev.ToolName,
+						ToolCallID: ev.ToolCallID,
+						Text:       ev.Text,
+						Badge:      ev.Badge,
+					}) {
+						return
+					}
+				case protocol.EventToolOutput:
+					if !send(ui.StreamEvent{
+						Type:       ui.StreamToolOutput,
+						ToolName:   ev.ToolName,
+						ToolCallID: ev.ToolCallID,
+						Text:       ev.Text,
+					}) {
+						return
+					}
+				case protocol.EventToolResult:
+					if !send(ui.StreamEvent{
+						Type:       ui.StreamToolResult,
+						ToolName:   ev.ToolName,
+						ToolCallID: ev.ToolCallID,
+						Text:       ev.Text,
+						Diff:       ev.Diff,
+						ExitCode:   ev.ExitCode,
+						IsError:    ev.IsError,
+					}) {
+						return
+					}
+				case protocol.EventInfo:
+					if !send(ui.StreamEvent{Type: ui.StreamInfo, Text: ev.Text}) {
+						return
+					}
+				case protocol.EventError:
+					if !send(ui.StreamEvent{Type: ui.StreamError, Text: ev.Text, IsError: true}) {
+						return
+					}
+				case protocol.EventInteractionRequest:
+					// TUI /btw cards auto-deny interactive approvals so the
+					// lightweight overlay never blocks waiting for prompts.
+					if ev.Interaction != nil && ev.Interaction.InteractionID != "" {
+						in := *ev.Interaction
+						go func() {
+							resp := protocol.InteractionRespondParams{
+								SessionID:     childID,
+								InteractionID: in.InteractionID,
+								ClientID:      a.clientID,
+							}
+							if in.Kind == protocol.InteractionAsk {
+								resp.Answer = &protocol.AskAnswerPayload{Index: -1, Text: ""}
+							} else {
+								resp.Decision = protocol.DecisionDeny
+							}
+							a.respond(resp)
+						}()
+					}
+				case protocol.EventTurnDone, protocol.EventSessionClosed:
+					send(ui.StreamEvent{Type: ui.StreamDone})
+					return
+				}
+			}
 		}
 	}()
 

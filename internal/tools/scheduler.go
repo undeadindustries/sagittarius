@@ -79,6 +79,12 @@ type Scheduler struct {
 
 	beforeHook BeforeToolHookFunc
 	afterHook  AfterToolHookFunc
+
+	// autoDenyConfirmReason, when non-empty, allows read-only built-ins,
+	// read-only MCP tools, and VerdictReadOnly shell commands without prompting,
+	// and immediately denies any other confirmation-requiring tool call with
+	// this reason instead of waiting on an interactive approval prompt.
+	autoDenyConfirmReason string
 }
 
 // BeforeToolHookFunc is called before executing a tool.
@@ -197,6 +203,14 @@ type SubagentBatchItem struct {
 // function value, like WithSubagentConcurrency.
 func WithSubagentBatchFinalizer(fn func(ctx context.Context, batch []SubagentBatchItem, emit func(ui.StreamEvent)) error) SchedulerOption {
 	return func(s *Scheduler) { s.batchFinalizer = fn }
+}
+
+// WithAutoDenyConfirmations enables non-interactive read-only approval mode:
+// read-only built-ins, read-only MCP tools, and VerdictReadOnly shell commands
+// run without confirmation, while any other call that would require
+// confirmation is immediately denied with reason.
+func WithAutoDenyConfirmations(reason string) SchedulerOption {
+	return func(s *Scheduler) { s.autoDenyConfirmReason = reason }
 }
 
 // NewScheduler constructs a scheduler for the given registry and policy.
@@ -673,7 +687,15 @@ func (s *Scheduler) executeOne(
 		}
 	}
 
+	if s.autoDenyConfirmReason != "" && autoDenyConfirmReadOnlyAllowed(tool, canonicalToolName(name), args) {
+		needsConfirm = false
+	}
+
 	if needsConfirm && !s.sessionGranted(grantKey) {
+		if s.autoDenyConfirmReason != "" {
+			emitErr(s.autoDenyConfirmReason)
+			return errorResponse(call, ErrCodeUserDenied, s.autoDenyConfirmReason), nil
+		}
 		if batchTimedOut != nil && batchTimedOut.Load() {
 			emitErr(approvalSkippedUserMessage)
 			return errorResponse(call, ErrCodeApprovalTimeout, approvalTimeoutModelMessage), nil

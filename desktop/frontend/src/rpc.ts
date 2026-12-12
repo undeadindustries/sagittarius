@@ -119,9 +119,12 @@ import type {
   RemoteSaveParams,
   RemoteTestResult,
   SessionAttachResult,
+  SessionForkParams,
+  SessionForkResult,
   SessionHandle,
   SessionListResult,
   SessionHistoryResult,
+  SessionPromoteResult,
   SessionSnapshotResult,
   SessionYoloResult,
   SettingsGetResult,
@@ -200,8 +203,21 @@ export const rpc = {
     return invoke<ProjectRef>("ProjectCreate", path, gitInit);
   },
 
-  sessionList(root = "", scope = ""): Promise<SessionListResult> {
+  sessionList(root = "", scope = "", parentSessionId = ""): Promise<SessionListResult> {
+    if (parentSessionId) {
+      return invoke<SessionListResult>("SessionListFiltered", {
+        root,
+        scope,
+        parentSessionId,
+      });
+    }
     return invoke<SessionListResult>("SessionList", root, scope);
+  },
+  sessionFork(params: SessionForkParams): Promise<SessionForkResult> {
+    return invoke<SessionForkResult>("SessionFork", params);
+  },
+  sessionPromote(sessionId: string): Promise<SessionPromoteResult> {
+    return invoke<SessionPromoteResult>("SessionPromote", sessionId);
   },
   sessionNew(params: {
     root: string;

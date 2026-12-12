@@ -211,6 +211,13 @@ type RunnerConfig struct {
 	// and replaces tool-calling instructions in the system prompt and mode
 	// suffixes with advisory guidance. Defaults to false (tools enabled).
 	ToolsDisabled bool
+	// SideQuestion appends prompt.SideQuestionSuffix() to the system prompt so
+	// the model answers an isolated /btw side question without mutating state.
+	SideQuestion bool
+	// AutoDenyConfirmations configures the tool scheduler to allow read-only
+	// built-ins, read-only MCP tools, and VerdictReadOnly shell commands without
+	// prompting, and immediately deny any other confirmation-requiring tool call.
+	AutoDenyConfirmations bool
 }
 
 // Runner orchestrates conversation history and provider streaming for the agent loop.
@@ -436,6 +443,17 @@ type Runner struct {
 	pendingSidebar []sidebarExchange
 	sidebarCancel  context.CancelFunc
 	sidebarWg      sync.WaitGroup
+
+	// sideQuestion is guarded by modelMu; when true, applyModeSystemSuffix
+	// appends prompt.SideQuestionSuffix().
+	sideQuestion          bool
+	autoDenyConfirmations bool
+
+	// btwMu guards btwCancel and lastBtwAnswer; never held across child I/O.
+	btwMu         sync.Mutex
+	btwCancel     context.CancelFunc
+	btwWg         sync.WaitGroup
+	lastBtwAnswer string
 }
 
 // LoadedMemoryFiles returns the AGENTS.md paths that contributed to the system
@@ -510,6 +528,7 @@ func (r *Runner) Close() error {
 	if r == nil {
 		return nil
 	}
+	r.cancelBtw(btwCancelWait)
 	// Fire SessionEnd hook synchronously with a bounded 5s timeout.
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -640,6 +659,8 @@ func NewRunner(cfg RunnerConfig) (*Runner, error) {
 		agentID:               cfg.AgentID,
 		fileState:             cfg.FileState,
 		subagentCharter:       cfg.SubagentCharter,
+		sideQuestion:          cfg.SideQuestion,
+		autoDenyConfirmations: cfg.AutoDenyConfirmations,
 		env:                   cfg.Environment,
 		newSubagentGenerator:  cfg.SubagentGenerator,
 		loadCustomPrompt:      loadStoredCustomPrompt,
@@ -2626,6 +2647,7 @@ func (r *Runner) applyModeSystemSuffix() {
 	// Add the read-only gate directive if the durable posture is active.
 	r.modelMu.RLock()
 	roPosture := r.readOnlyPosture
+	sideQuestion := r.sideQuestion
 	r.modelMu.RUnlock()
 
 	if roPosture {
@@ -2634,6 +2656,9 @@ func (r *Runner) applyModeSystemSuffix() {
 		} else {
 			suffix = appendDirective(suffix, "**CRITICAL:** You are currently in READ-ONLY INSPECTION MODE. Report findings from the supplied context only and do not propose mutating actions unless the user runs `/readonly off` (or switches to agent mode).")
 		}
+	}
+	if sideQuestion {
+		suffix = appendDirective(suffix, prompt.SideQuestionSuffix())
 	}
 
 	r.modelMu.Lock()
@@ -2840,6 +2865,9 @@ func (r *Runner) schedulerOptions() []tools.SchedulerOption {
 	)
 	if r.writeLease != nil {
 		opts = append(opts, tools.WithWriteLease(*r.writeLease))
+	}
+	if r.autoDenyConfirmations {
+		opts = append(opts, tools.WithAutoDenyConfirmations(btwAutoDenyReason))
 	}
 	return opts
 }

@@ -42,6 +42,38 @@ var readOnlyBuiltinTools = map[string]bool{
 	WaitUntilToolName:        true,
 }
 
+var autoDenyReadOnlyBuiltins = map[string]bool{
+	ReadFileToolName:        true,
+	ListDirectoryToolName:   true,
+	GrepToolName:            true,
+	FindSymbolToolName:      true,
+	GoogleWebSearchToolName: true,
+	WebFetchToolName:        true,
+	activateSkillToolName:   true,
+	SearchSessionToolName:   true,
+}
+
+// autoDenyConfirmReadOnlyAllowed reports whether a tool call is safe to run
+// without interactive confirmation when WithAutoDenyConfirmations is active
+// (such as TUI /btw side questions).
+func autoDenyConfirmReadOnlyAllowed(tool Tool, canonicalName string, args map[string]any) bool {
+	if canonicalName == ProjectChecksToolName {
+		return !projectChecksFixRequested(args)
+	}
+	if autoDenyReadOnlyBuiltins[canonicalName] {
+		return true
+	}
+	if canonicalName == ShellToolName {
+		cmd, err := stringArg(args, ShellParamCommand)
+		if err != nil {
+			return false
+		}
+		verdict, _ := ClassifyShellReadOnly(cmd)
+		return verdict == VerdictReadOnly
+	}
+	return toolIsReadOnly(tool)
+}
+
 // projectChecksFixRequested reports whether a run_project_checks call asks for
 // mutating fix mode. Used to keep check-only runs read-only while denying
 // file-rewriting runs in plan/ask.

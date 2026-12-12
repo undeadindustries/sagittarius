@@ -87,6 +87,7 @@ func NewManagerForResumeWithConfig(projectRoot, sessionID string, result *Select
 		kind:          kind,
 		agentVersion:  agentVersion,
 		personaPreset: personaPreset,
+		sideQuestion:  result.Record.SideQuestion,
 	}
 	// Seed the in-memory title so auto-titling does not overwrite a title that
 	// already exists on disk.
@@ -388,13 +389,6 @@ func WriteHistory(path, sessionID, projectHash, summary string, history []provid
 	if strings.TrimSpace(sessionID) == "" {
 		sessionID = newID()
 	}
-	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
-	if err != nil {
-		return fmt.Errorf("session: create %s: %w", path, err)
-	}
-	defer func() { _ = f.Close() }()
-
-	w := bufio.NewWriter(f)
 	ts := time.Now().UTC().Format(time.RFC3339Nano)
 	meta := MetadataRecord{
 		SessionID:     sessionID,
@@ -405,6 +399,47 @@ func WriteHistory(path, sessionID, projectHash, summary string, history []provid
 		Kind:          "main",
 		SessionGrants: grants,
 	}
+	return writeHistoryFile(path, meta, history)
+}
+
+// WriteHistoryWithMeta creates a session JSONL file inside chatsDir using the
+// caller-supplied MetadataRecord (filling in defaults for blank SessionID,
+// StartTime, LastUpdated, and Kind) followed by msgs, and returns the written
+// file path. Used by session/fork to pre-write a forked Side Question file with
+// ParentSessionID, SideQuestion, BranchedFromPreview, BranchedDuringTurn,
+// Summary, and Temporary preserved in the initial metadata header.
+func WriteHistoryWithMeta(chatsDir string, meta MetadataRecord, msgs []provider.Message) (string, error) {
+	if err := os.MkdirAll(chatsDir, 0o700); err != nil {
+		return "", fmt.Errorf("session: create chats dir %s: %w", chatsDir, err)
+	}
+	if strings.TrimSpace(meta.SessionID) == "" {
+		meta.SessionID = newID()
+	}
+	ts := time.Now().UTC().Format(time.RFC3339Nano)
+	if meta.StartTime == "" {
+		meta.StartTime = ts
+	}
+	if meta.LastUpdated == "" {
+		meta.LastUpdated = meta.StartTime
+	}
+	if meta.Kind == "" {
+		meta.Kind = "main"
+	}
+	path := filepath.Join(chatsDir, FilenameForSessionID(meta.SessionID))
+	if err := writeHistoryFile(path, meta, msgs); err != nil {
+		return "", err
+	}
+	return path, nil
+}
+
+func writeHistoryFile(path string, meta MetadataRecord, history []provider.Message) error {
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+	if err != nil {
+		return fmt.Errorf("session: create %s: %w", path, err)
+	}
+	defer func() { _ = f.Close() }()
+
+	w := bufio.NewWriter(f)
 	if err := writeJSONLine(w, meta); err != nil {
 		return err
 	}

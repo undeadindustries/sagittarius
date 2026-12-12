@@ -46,6 +46,8 @@ func mapDialogKind(kind slash.DialogKind) ui.DialogKind {
 		return ui.DialogSettings
 	case slash.DialogSessionPick:
 		return ui.DialogSessionPick
+	case slash.DialogBtw:
+		return ui.DialogBtw
 	default:
 		return ""
 	}

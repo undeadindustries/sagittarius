@@ -14,8 +14,10 @@ import {
   FILES_TAB_ID,
   TERMINAL_TAB_ID,
   baseNameOfRel,
+  btwTabId,
   fileTabId,
   isUntitledTabId,
+  parseBtwTabId,
   parseFileTabPath,
   untitledTabId,
 } from "./panel_tabs.ts";
@@ -94,6 +96,13 @@ import {
 } from "./plan_card.ts";
 import { toPayload, type DraftComment } from "./plan_comments.ts";
 import { PlanViewerTab } from "./plan_viewer.ts";
+import {
+  DEFAULT_SIDE_QUESTION_TITLE,
+  deriveSideQuestionTitle,
+  extractLatestSideQuestionAnswer,
+  formatQuotedSelectionForBtw,
+} from "./side_question_model.ts";
+import { SideQuestionTab } from "./side_question_tab.ts";
 import { QuickOpenController } from "./quick_open.ts";
 import { openRowMenu, type RowMenuItem, type RowMenuPosition } from "./rowmenu.ts";
 import { parseSkewError, skewPrompt } from "./remote_status.ts";
@@ -142,6 +151,7 @@ import {
   applySnapshotToSession,
   applyStatusSnapshot,
   computeSessionDotState,
+  createSessionState,
   effectiveShowThinking,
   HISTORY_LOAD_ALL_MAX,
   HISTORY_MAX_PAGE_LIMIT,
@@ -204,6 +214,24 @@ export type DialogName =
 
 export interface WorkspaceCallbacks {
   openDialog: (name: DialogName) => void;
+}
+
+interface SideQuestionRecord {
+  key: string;
+  parentSessionId: string;
+  sessionId: string;
+  title: string;
+  branchedDuringTurn: boolean;
+  branchedFromPreview: string;
+  originItemId: string;
+  quotedSnippet: string;
+  sessionView: SessionViewState | null;
+  running: boolean;
+  stopping: boolean;
+  startedAtMs: number;
+  cancelRequestedAtMs: number;
+  updatedAtMs: number;
+  tab: SideQuestionTab | null;
 }
 
 /** How long a go to definition waits for the target file tab to load. */
@@ -830,6 +858,21 @@ export class WorkspaceController {
   private uiStateSaveTimer: ReturnType<typeof setTimeout> | null = null;
   /** Per-session open plan viewer tabs so switching sessions restores the right pane. */
   private sessionDocTabs = new Map<string, { tabs: PlanViewerTab[]; activeId: string | null }>();
+  /** Isolated Side Question (/btw) threads keyed by child sessionId or "draft:<n>". */
+  private sideQuestions = new Map<string, SideQuestionRecord>();
+  /** Open btw:* tab keys per parent conversation so switching chats swaps them cleanly. */
+  private parentBtwTabState = new Map<string, { openKeys: string[]; activeKey: string | null }>();
+  private nextSideQuestionDraftSeq = 0;
+  /** Floating "Ask /btw" pill mounted on document.body for transcript text selections. */
+  private btwSelectionPillEl: HTMLButtonElement | null = null;
+  private btwSelectionRafId: number | null = null;
+  private btwSelectionPending: {
+    selectedText: string;
+    originItemId: string;
+    originSnippet: string;
+  } | null = null;
+  /** Tracks whether composer input currently starts with /btw to keep Send vs Queue accurate. */
+  private lastComposerStartsWithBtw = false;
   /** Draft inline comments keyed by `${sessionId}::${path}`. */
   private planDrafts = new Map<string, DraftComment[]>();
   /** Sessions with an in-flight plan/respond RPC, blocking double-submit before turnId arrives. */
@@ -1460,6 +1503,9 @@ export class WorkspaceController {
     }
 
     const cleanOp = normalizeOpPath(op);
+    if (cleanOp === "copy btw" || (cleanOp === "copy" && trimmedArgs.toLowerCase() === "btw")) {
+      return await this.copyLatestSideQuestionAnswer(cur.handle.sessionId);
+    }
     const tuiNotice = tuiOnlyOpNotice(cleanOp);
     if (tuiNotice) {
       opts?.onError?.(tuiNotice);
@@ -2022,7 +2068,9 @@ export class WorkspaceController {
     this.activeSessionId = handle.sessionId;
     this.restoreInMemoryComposerText(prevSessionId, handle.sessionId);
     this.syncActiveWorkspacePanel();
+    this.hideBtwSelectionPill();
     this.restoreSessionDocPane(handle.sessionId);
+    void this.hydrateSessionSideQuestions(handle.sessionId, handle.root, handle.hostId ?? "");
 
     await this.refreshOperations(handle.sessionId);
     void this.refreshSessionCatalog(handle.sessionId);
@@ -2161,6 +2209,11 @@ export class WorkspaceController {
 
     const sid = ev.sessionId ?? "";
     if (!sid) return;
+    const sqRec = this.sideQuestions.get(sid);
+    if (sqRec && !this.sessions.has(sid)) {
+      this.handleSideQuestionDaemonEvent(sqRec, ev);
+      return;
+    }
     const state = this.sessions.get(sid);
     if (!state) return;
 
@@ -2219,11 +2272,13 @@ export class WorkspaceController {
       }
     }
     if (effects.scrollbackReset) {
-      // /clear and /chat resume replace the conversation, so plan tabs and
-      // drafts from the old one no longer apply.
+      // /clear and /chat resume replace the conversation, so plan and side-question
+      // tabs from the old one no longer apply.
       this.clearSessionDocPaneState(sid);
+      this.parentBtwTabState.delete(sid);
       if (sid === this.activeSessionId) {
         this.rightPanel.replacePlanTabs([], null, false);
+        this.rightPanel.replaceBtwTabs([], null, false);
       }
     }
 
@@ -2706,9 +2761,13 @@ export class WorkspaceController {
       },
       [this.transcriptItemsEl, this.workingEl, this.interactionsEl],
     );
-    this.transcriptEl.addEventListener("scroll", () => this.onTranscriptScroll(), {
+    this.transcriptEl.addEventListener("scroll", () => {
+      this.onTranscriptScroll();
+      this.hideBtwSelectionPill();
+    }, {
       passive: true,
     });
+    this.initBtwSelectionPill();
 
     // Composer footer
     this.completionsEl = el("div", {
@@ -3126,6 +3185,18 @@ export class WorkspaceController {
           entry.activeId = activePlanId;
         }
       },
+      onBtwTabsChange: (openBtwIds, activeBtwId) => {
+        if (!this.activeSessionId) return;
+        this.recordParentBtwTabState(this.activeSessionId, openBtwIds, activeBtwId);
+      },
+      onRequestNewSideQuestion: () => {
+        if (!this.activeSessionId) return;
+        this.openNewDraftSideQuestion(this.activeSessionId);
+      },
+      getSessionSideQuestions: () => this.getSessionSideQuestionSummaries(this.activeSessionId),
+      onOpenSideQuestion: (sessionId) => {
+        void this.openSideQuestionById(sessionId);
+      },
       onRequestQuickOpen: () => {
         void this.handleMenuAction("quick-open");
       },
@@ -3409,6 +3480,9 @@ export class WorkspaceController {
         }
       }
       if (ev.key === "Escape" && !document.querySelector("dialog[open]")) {
+        if (this.btwSelectionPillEl && !this.btwSelectionPillEl.hidden) {
+          this.hideBtwSelectionPill();
+        }
         if (this.planExecMenuCleanup) {
           ev.preventDefault();
           this.closePlanExecModelMenu();
@@ -4369,8 +4443,10 @@ export class WorkspaceController {
     this.selectedPlanExecModel.delete(sessionId);
     this.sessions.delete(sessionId);
     this.clearSessionDocPaneState(sessionId);
+    this.clearSessionSideQuestions(sessionId);
     this.clearSessionDetailsState(sessionId);
     if (this.activeSessionId !== sessionId) return;
+    this.hideBtwSelectionPill();
     this.closePlanExecModelMenu();
     this.activeSessionId = "";
     this.composerInput.value = "";
@@ -4380,6 +4456,7 @@ export class WorkspaceController {
     this.operations = [];
     this.sessionSkills = [];
     this.rightPanel.replacePlanTabs([], null, false);
+    this.rightPanel.replaceBtwTabs([], null, false);
     this.resetTranscriptView();
     // Re-point Changes/Terminal/gutter at the no-session context so the right
     // panel stops issuing requests for the closed session.
@@ -6699,7 +6776,7 @@ export class WorkspaceController {
               : []),
           ],
         );
-        return el("article", { className: "sag-msg-user" }, [
+        return el("article", { className: "sag-msg-user", attrs: { "data-item-id": item.id } }, [
           header,
           el("div", { text: item.text }),
         ]);
@@ -6762,7 +6839,11 @@ export class WorkspaceController {
             mdBody,
           );
         }
-        return el("article", { className: "sag-msg-assistant" }, children);
+        return el(
+          "article",
+          { className: "sag-msg-assistant", attrs: { "data-item-id": item.id } },
+          children,
+        );
       }
 
       case "tool": {
@@ -6935,7 +7016,10 @@ export class WorkspaceController {
 
         return el(
           "section",
-          { className: `sag-tool-card sag-tool-${t.state}` },
+          {
+            className: `sag-tool-card sag-tool-${t.state}`,
+            attrs: { "data-item-id": item.id },
+          },
           cardChildren,
         );
       }
@@ -7064,13 +7148,16 @@ export class WorkspaceController {
   private renderComposerControls(): void {
     const cur = this.getActiveSession();
     const busy = Boolean(cur?.activeTurnId);
+    const isBtw = this.hasBtwComposerIntent();
     this.composerInput.placeholder = this.composerPlaceholderFor(cur);
     this.cancelBtn.hidden = !busy;
     this.sendBtn.disabled = !cur;
-    this.sendBtn.textContent = busy || cur?.pendingOpLabel ? "Queue" : "Send";
-    this.sendBtn.title = busy
-      ? "Queue this prompt; it runs when the current turn finishes"
-      : "Send (Enter)";
+    this.sendBtn.textContent = !isBtw && (busy || cur?.pendingOpLabel) ? "Queue" : "Send";
+    this.sendBtn.title = isBtw
+      ? "Ask a side question without interrupting the conversation (Enter)"
+      : busy
+        ? "Queue this prompt; it runs when the current turn finishes"
+        : "Send (Enter)";
     this.renderCancelButton(cur);
     this.renderQueuedPill(cur);
 
@@ -8289,6 +8376,7 @@ export class WorkspaceController {
       if (primary?.modeTarget === "debug") return "Describe what to debug (or press Enter to switch to Debug mode)...";
       if (primary?.modeTarget === "agent") return "Describe what to build (or press Enter to switch to Agent mode)...";
       if (primary?.isBang) return "Enter shell command to run...";
+      if (primary?.op === "btw") return "Ask a side question without interrupting the conversation...";
       if (primary?.op === "proceed") return "Press Enter to execute the pending plan, or enter a plan file path...";
       if (primary?.op.startsWith("grill")) return "Enter a topic to grill on...";
       if (primary?.op.startsWith("goal")) return "Describe the autonomous goal objective...";
@@ -8340,6 +8428,7 @@ export class WorkspaceController {
       this.composerChipsEl.appendChild(pill);
     }
     this.composerInput.placeholder = this.composerPlaceholderFor(this.getActiveSession());
+    this.renderComposerControls();
   }
 
   private clearComposerChips(sessionId?: string): void {
@@ -8360,6 +8449,11 @@ export class WorkspaceController {
     const val = this.composerInput.value;
     const cursor = this.composerInput.selectionStart ?? val.length;
     const trimmed = val.trimStart();
+    const startsWithBtw = trimmed.startsWith("/btw");
+    if (startsWithBtw !== this.lastComposerStartsWithBtw) {
+      this.lastComposerStartsWithBtw = startsWithBtw;
+      this.renderComposerControls();
+    }
     const beforeCursor = val.slice(0, cursor);
     const hasAtMention = /(?:^|\s)@[^\s]*$/.test(beforeCursor);
     const isSlash = trimmed.startsWith("/") && !trimmed.includes("\n");
@@ -8809,6 +8903,18 @@ export class WorkspaceController {
         return;
       }
       if (sub.kind === "slash_op") {
+        if (sub.op === "btw") {
+          const imgs = [...this.attachedImages];
+          this.clearComposerChips(cur.handle.sessionId);
+          this.composerInput.value = "";
+          this.attachedImages = [];
+          this.syncComposerHeight();
+          this.sessionComposerText.set(cur.handle.sessionId, "");
+          this.scheduleComposerDraftSync(cur.handle.sessionId);
+          this.renderComposerControls();
+          await this.handleBtwSubmission(cur, sub.args, imgs);
+          return;
+        }
         if (sub.op === "proceed" && sub.args === "") {
           const pending = pendingPlanItem(cur.items);
           if (pending?.kind === "plan") {
@@ -8871,6 +8977,22 @@ export class WorkspaceController {
       }
       this.scheduleComposerDraftSync(cur.handle.sessionId);
       await this.sendPrompt(cur, { text: sub.text, images: imgs }, sub.text);
+      return;
+    }
+
+    // /btw runs in an isolated Side Question tab without touching pendingOpLabel or queued prompts.
+    const rawBtwMatch = /^\/btw(?:\s+([\s\S]*))?$/i.exec(trimmed);
+    if (rawBtwMatch) {
+      const btwArgs = (rawBtwMatch[1] ?? "").trim();
+      const imgs = [...this.attachedImages];
+      this.composerInput.value = "";
+      this.attachedImages = [];
+      this.lastComposerStartsWithBtw = false;
+      this.syncComposerHeight();
+      this.sessionComposerText.set(cur.handle.sessionId, "");
+      this.scheduleComposerDraftSync(cur.handle.sessionId);
+      this.renderComposerControls();
+      await this.handleBtwSubmission(cur, btwArgs, imgs);
       return;
     }
 
@@ -9509,10 +9631,11 @@ export class WorkspaceController {
     const saved = this.sessionDocTabs.get(sessionId);
     if (!saved || saved.tabs.length === 0) {
       this.rightPanel.replacePlanTabs([], null, false);
-      return;
+    } else {
+      this.rightPanel.replacePlanTabs(saved.tabs, saved.activeId, true);
+      this.syncActivePlanViewerStatus();
     }
-    this.rightPanel.replacePlanTabs(saved.tabs, saved.activeId, true);
-    this.syncActivePlanViewerStatus();
+    this.restoreSessionBtwTabs(sessionId);
   }
 
   private getActivePlanViewer(): PlanViewerTab | null {
@@ -10152,6 +10275,797 @@ export class WorkspaceController {
     return el("div", { className: "sag-plan-chip-row" }, [
       el("div", { className: "sag-plan-chip" }, chipChildren),
     ]);
+  }
+
+  // ---------------------------------------------------------------------------
+  // Side Questions (/btw) & Floating Text-Selection Pill
+  // ---------------------------------------------------------------------------
+
+  private hasBtwComposerIntent(): boolean {
+    if (this.composerChips.some((c) => c.kind === "command" && c.op === "btw")) {
+      return true;
+    }
+    return this.composerInput?.value.trimStart().startsWith("/btw") ?? false;
+  }
+
+  private findSideQuestionByTabId(tabId: string): SideQuestionRecord | undefined {
+    const parsed = parseBtwTabId(tabId);
+    if (parsed) {
+      const direct = this.sideQuestions.get(parsed);
+      if (direct) return direct;
+    }
+    for (const rec of this.sideQuestions.values()) {
+      if (rec.tab?.id === tabId || btwTabId(rec.key) === tabId) {
+        return rec;
+      }
+    }
+    return undefined;
+  }
+
+  private getSessionSideQuestionRecords(parentSessionId: string): SideQuestionRecord[] {
+    if (!parentSessionId) return [];
+    const list: SideQuestionRecord[] = [];
+    for (const rec of this.sideQuestions.values()) {
+      if (rec.parentSessionId === parentSessionId) {
+        list.push(rec);
+      }
+    }
+    list.sort((a, b) => b.updatedAtMs - a.updatedAtMs);
+    return list;
+  }
+
+  private getSessionSideQuestionSummaries(parentSessionId: string): SessionSummary[] {
+    return this.getSessionSideQuestionRecords(parentSessionId)
+      .filter((rec) => rec.sessionId.length > 0)
+      .map((rec) => ({
+        sessionId: rec.sessionId,
+        title: rec.title,
+        live: rec.sessionView !== null,
+        sideQuestion: true,
+        parentSessionId: rec.parentSessionId,
+        branchedFromPreview: rec.branchedFromPreview,
+        branchedDuringTurn: rec.branchedDuringTurn,
+      }));
+  }
+
+  private recordParentBtwTabState(
+    parentSessionId: string,
+    openBtwIds: readonly string[],
+    activeBtwId: string | null,
+  ): void {
+    const openKeys: string[] = [];
+    for (const tabId of openBtwIds) {
+      const rec = this.findSideQuestionByTabId(tabId);
+      if (rec && rec.parentSessionId === parentSessionId && !openKeys.includes(rec.key)) {
+        openKeys.push(rec.key);
+      }
+    }
+    let activeKey: string | null = null;
+    if (activeBtwId) {
+      const activeRec = this.findSideQuestionByTabId(activeBtwId);
+      if (activeRec && activeRec.parentSessionId === parentSessionId) {
+        activeKey = activeRec.key;
+      }
+    }
+    if (openKeys.length === 0) {
+      this.parentBtwTabState.delete(parentSessionId);
+      return;
+    }
+    this.parentBtwTabState.set(parentSessionId, { openKeys, activeKey });
+  }
+
+  private restoreSessionBtwTabs(parentSessionId: string): void {
+    const saved = this.parentBtwTabState.get(parentSessionId);
+    if (!saved || saved.openKeys.length === 0) {
+      this.rightPanel.replaceBtwTabs([], null, false);
+      return;
+    }
+    const tabs: SideQuestionTab[] = [];
+    let preferredActiveId: string | null = null;
+    for (const key of saved.openKeys) {
+      const rec = this.sideQuestions.get(key);
+      if (!rec || rec.parentSessionId !== parentSessionId) continue;
+      const tab = this.ensureSideQuestionTab(rec);
+      tabs.push(tab);
+      if (saved.activeKey === key) {
+        preferredActiveId = tab.id;
+      }
+    }
+    this.rightPanel.replaceBtwTabs(tabs, preferredActiveId, false);
+  }
+
+  private clearSessionSideQuestions(parentSessionId: string): void {
+    this.parentBtwTabState.delete(parentSessionId);
+    for (const [key, rec] of [...this.sideQuestions.entries()]) {
+      if (rec.parentSessionId === parentSessionId) {
+        this.sideQuestions.delete(key);
+      }
+    }
+  }
+
+  private ensureSideQuestionTab(rec: SideQuestionRecord): SideQuestionTab {
+    if (rec.tab) return rec.tab;
+    const tab = new SideQuestionTab({
+      key: rec.key,
+      getState: () => ({
+        sessionId: rec.sessionId,
+        title: rec.title,
+        branchedDuringTurn: rec.branchedDuringTurn,
+        branchedFromPreview: rec.branchedFromPreview,
+        originItemId: rec.originItemId || undefined,
+        quotedSnippet: rec.quotedSnippet || undefined,
+        sessionView: rec.sessionView,
+        running: rec.running,
+        stopping: rec.stopping,
+        startedAtMs: rec.startedAtMs,
+        cancelRequestedAtMs: rec.cancelRequestedAtMs || undefined,
+        escapeAtOnPaste: this.escapeAtOnPaste,
+        greyscaleSpinner:
+          document.documentElement.getAttribute("data-sag-theme") === "greyscale",
+      }),
+      onSend: async (text) => {
+        await this.sendSideQuestionPrompt(rec, text, []);
+      },
+      onStop: async (force) => {
+        await this.stopSideQuestion(rec, force);
+      },
+      onRename: async (newTitle) => {
+        await this.renameSideQuestion(rec, newTitle);
+      },
+      onPromote: async () => {
+        await this.promoteSideQuestion(rec);
+      },
+      onDelete: async () => {
+        await this.deleteSideQuestion(rec);
+      },
+      onRespondInteraction: async (interactionId, decision, answer) => {
+        await this.respondSideQuestionInteraction(rec, interactionId, decision, answer);
+      },
+      onScrollToOrigin: (itemId) => {
+        this.scrollTranscriptToItem(itemId);
+      },
+      onCopyText: async (text) => {
+        await rpc.copyText(text);
+        this.showToast("Copied to clipboard.");
+      },
+      onClearQuote: () => {
+        rec.quotedSnippet = "";
+        rec.tab?.refresh();
+      },
+    });
+    rec.tab = tab;
+    return tab;
+  }
+
+  private openSideQuestionTabInPanel(rec: SideQuestionRecord, focusComposer: boolean): void {
+    const tab = this.ensureSideQuestionTab(rec);
+    this.rightPanel.openBodyTab(
+      {
+        id: tab.id,
+        kind: "btw",
+        title: rec.title,
+        closable: true,
+      },
+      tab,
+      false,
+    );
+    this.rightPanel.setCollapsed(false);
+    tab.refresh();
+    if (focusComposer) {
+      window.requestAnimationFrame(() => tab.focusComposer());
+    }
+  }
+
+  private openNewDraftSideQuestion(
+    parentSessionId: string,
+    seed?: {
+      quotedSnippet?: string;
+      originItemId?: string;
+      branchedFromPreview?: string;
+    },
+  ): SideQuestionRecord {
+    const parent = this.sessions.get(parentSessionId);
+    const key = `draft:${++this.nextSideQuestionDraftSeq}`;
+    const rec: SideQuestionRecord = {
+      key,
+      parentSessionId,
+      sessionId: "",
+      title: DEFAULT_SIDE_QUESTION_TITLE,
+      branchedDuringTurn: Boolean(parent?.activeTurnId),
+      branchedFromPreview: seed?.branchedFromPreview ?? "",
+      originItemId: seed?.originItemId ?? "",
+      quotedSnippet: seed?.quotedSnippet ?? "",
+      sessionView: null,
+      running: false,
+      stopping: false,
+      startedAtMs: 0,
+      cancelRequestedAtMs: 0,
+      updatedAtMs: Date.now(),
+      tab: null,
+    };
+    this.sideQuestions.set(key, rec);
+    this.openSideQuestionTabInPanel(rec, true);
+    return rec;
+  }
+
+  private async hydrateSessionSideQuestions(
+    parentSessionId: string,
+    root: string,
+    hostId: string,
+  ): Promise<void> {
+    if (!parentSessionId) return;
+    try {
+      const res = await rpc.sessionList(root, "", parentSessionId);
+      const list = res.sessions ?? [];
+      for (const s of list) {
+        if (!s.sessionId) continue;
+        if (s.hostId && hostId && s.hostId !== hostId) continue;
+        const existing = this.sideQuestions.get(s.sessionId);
+        if (existing) {
+          if (s.title?.trim()) {
+            existing.title = s.title.trim();
+          }
+          if (s.branchedFromPreview && !existing.branchedFromPreview) {
+            existing.branchedFromPreview = s.branchedFromPreview;
+          }
+          if (s.branchedDuringTurn) {
+            existing.branchedDuringTurn = true;
+          }
+          continue;
+        }
+        const parsedUpdated = s.updated ? Date.parse(s.updated) : 0;
+        const rec: SideQuestionRecord = {
+          key: s.sessionId,
+          parentSessionId,
+          sessionId: s.sessionId,
+          title: s.title?.trim() || DEFAULT_SIDE_QUESTION_TITLE,
+          branchedDuringTurn: Boolean(s.branchedDuringTurn),
+          branchedFromPreview: s.branchedFromPreview ?? "",
+          originItemId: "",
+          quotedSnippet: "",
+          sessionView: null,
+          running: false,
+          stopping: false,
+          startedAtMs: 0,
+          cancelRequestedAtMs: 0,
+          updatedAtMs: Number.isFinite(parsedUpdated) ? parsedUpdated : 0,
+          tab: null,
+        };
+        this.sideQuestions.set(s.sessionId, rec);
+      }
+    } catch {
+      // Non-fatal; saved Side Questions can still be opened on demand.
+    }
+  }
+
+  private async hydrateLiveSideQuestion(rec: SideQuestionRecord): Promise<void> {
+    if (!rec.sessionId || rec.sessionView) return;
+    const parent = this.sessions.get(rec.parentSessionId);
+    const root = parent?.handle.root || this.activeRoot;
+    const hostId = parent?.handle.hostId ?? this.activeHostId;
+    try {
+      const resumed = await rpc.sessionResume({
+        root,
+        ...(hostId ? { hostId } : {}),
+        ref: rec.sessionId,
+      });
+      const snap = await rpc.sessionSnapshotOpts(resumed.sessionId, 200, false);
+      const view = applySnapshotToSession(undefined, snap);
+      const attachRes = await rpc.sessionAttach(resumed.sessionId, snap.latestSeq);
+      view.handle = attachRes.session;
+      if (attachRes.pending) {
+        view.pendingInteractions = [...attachRes.pending];
+      }
+      rec.sessionView = view;
+      rec.running = Boolean(view.activeTurnId);
+      rec.tab?.refresh();
+    } catch (err) {
+      this.showToast(`Failed to open side question: ${formatError(err)}`, true);
+    }
+  }
+
+  private async openSideQuestionById(sessionId: string): Promise<void> {
+    const rec = this.sideQuestions.get(sessionId);
+    if (!rec) return;
+    this.openSideQuestionTabInPanel(rec, true);
+    if (!rec.sessionView && rec.sessionId) {
+      await this.hydrateLiveSideQuestion(rec);
+    }
+  }
+
+  private async handleBtwSubmission(
+    cur: SessionViewState,
+    args: string,
+    extraBlocks: ContentBlock[],
+  ): Promise<void> {
+    const parentSessionId = cur.handle.sessionId;
+    const trimmed = args.trim();
+    if (!trimmed && extraBlocks.length === 0) {
+      const existing = this.getSessionSideQuestionRecords(parentSessionId);
+      const latest = existing[0];
+      if (latest) {
+        this.openSideQuestionTabInPanel(latest, true);
+        if (!latest.sessionView && latest.sessionId) {
+          await this.hydrateLiveSideQuestion(latest);
+        }
+        return;
+      }
+      this.openNewDraftSideQuestion(parentSessionId);
+      return;
+    }
+
+    const title = deriveSideQuestionTitle(trimmed);
+    try {
+      const forked = await rpc.sessionFork({
+        parentSessionId,
+        sideQuestion: true,
+        title,
+      });
+      const attachRes = await rpc.sessionAttach(
+        forked.session.sessionId,
+        forked.session.latestSeq,
+      );
+      const view = createSessionState(attachRes.session);
+      if (attachRes.pending) {
+        view.pendingInteractions = [...attachRes.pending];
+      }
+      const sid = attachRes.session.sessionId;
+      const rec: SideQuestionRecord = {
+        key: sid,
+        parentSessionId,
+        sessionId: sid,
+        title,
+        branchedDuringTurn: Boolean(attachRes.session.branchedDuringTurn ?? cur.activeTurnId),
+        branchedFromPreview: attachRes.session.branchedFromPreview ?? "",
+        originItemId: "",
+        quotedSnippet: "",
+        sessionView: view,
+        running: false,
+        stopping: false,
+        startedAtMs: 0,
+        cancelRequestedAtMs: 0,
+        updatedAtMs: Date.now(),
+        tab: null,
+      };
+      this.sideQuestions.set(sid, rec);
+      this.openSideQuestionTabInPanel(rec, false);
+      await this.sendSideQuestionPrompt(rec, trimmed, extraBlocks);
+    } catch (err) {
+      this.showToast(`Side question failed: ${formatError(err)}`, true);
+    }
+  }
+
+  private async sendSideQuestionPrompt(
+    rec: SideQuestionRecord,
+    text: string,
+    extraBlocks: ContentBlock[],
+  ): Promise<void> {
+    const trimmed = text.trim();
+    if (!trimmed && extraBlocks.length === 0) return;
+
+    const quote = formatQuotedSelectionForBtw(rec.quotedSnippet);
+    const promptText = quote
+      ? `> ${quote.replace(/\n/g, "\n> ")}\n\n${trimmed}`
+      : trimmed;
+    rec.quotedSnippet = "";
+
+    if (!rec.sessionId) {
+      const derivedTitle =
+        rec.title && rec.title !== DEFAULT_SIDE_QUESTION_TITLE
+          ? rec.title
+          : deriveSideQuestionTitle(trimmed);
+      try {
+        const forked = await rpc.sessionFork({
+          parentSessionId: rec.parentSessionId,
+          sideQuestion: true,
+          title: derivedTitle,
+          ...(rec.branchedFromPreview
+            ? { branchedFromPreview: rec.branchedFromPreview }
+            : {}),
+        });
+        const attachRes = await rpc.sessionAttach(
+          forked.session.sessionId,
+          forked.session.latestSeq,
+        );
+        const view = createSessionState(attachRes.session);
+        if (attachRes.pending) {
+          view.pendingInteractions = [...attachRes.pending];
+        }
+        const oldKey = rec.key;
+        const newSid = attachRes.session.sessionId;
+        rec.sessionId = newSid;
+        rec.sessionView = view;
+        rec.title = derivedTitle;
+        rec.branchedDuringTurn = Boolean(
+          attachRes.session.branchedDuringTurn ?? rec.branchedDuringTurn,
+        );
+        rec.branchedFromPreview =
+          attachRes.session.branchedFromPreview || rec.branchedFromPreview;
+        rec.updatedAtMs = Date.now();
+
+        this.sideQuestions.delete(oldKey);
+        rec.key = newSid;
+        this.sideQuestions.set(newSid, rec);
+        const tabState = this.parentBtwTabState.get(rec.parentSessionId);
+        if (tabState) {
+          tabState.openKeys = tabState.openKeys.map((k) => (k === oldKey ? newSid : k));
+          if (tabState.activeKey === oldKey) {
+            tabState.activeKey = newSid;
+          }
+        }
+        if (rec.tab) {
+          this.rightPanel.setTabTitle(rec.tab.id, rec.title);
+        }
+      } catch (err) {
+        rec.quotedSnippet = quote;
+        this.showToast(`Side question failed: ${formatError(err)}`, true);
+        rec.tab?.refresh();
+        return;
+      }
+    }
+
+    if (!rec.sessionView) {
+      await this.hydrateLiveSideQuestion(rec);
+    }
+    if (!rec.sessionView) return;
+
+    const blocks: ContentBlock[] = [];
+    if (promptText) {
+      blocks.push({ type: "text", text: promptText });
+    }
+    blocks.push(...extraBlocks);
+
+    const optimisticId = appendOptimisticUserItem(
+      rec.sessionView,
+      promptText,
+      extraBlocks.length,
+    );
+    rec.running = true;
+    rec.stopping = false;
+    rec.startedAtMs = Date.now();
+    rec.cancelRequestedAtMs = 0;
+    rec.updatedAtMs = Date.now();
+    rec.tab?.refresh();
+
+    try {
+      const turnId = await rpc.prompt(rec.sessionId, blocks);
+      if (turnId && rec.sessionView) {
+        activateTurn(rec.sessionView, turnId);
+      }
+      rec.tab?.refresh();
+    } catch (err) {
+      if (rec.sessionView) {
+        removeTranscriptItem(rec.sessionView, optimisticId);
+      }
+      rec.running = false;
+      rec.stopping = false;
+      rec.cancelRequestedAtMs = 0;
+      this.showToast(`Side question failed: ${formatError(err)}`, true);
+      rec.tab?.refresh();
+    }
+  }
+
+  private handleSideQuestionDaemonEvent(rec: SideQuestionRecord, ev: DaemonEvent): void {
+    if (!rec.sessionView) {
+      if (ev.type === "session_closed") {
+        rec.running = false;
+        rec.stopping = false;
+        rec.tab?.refresh();
+      }
+      return;
+    }
+
+    const wasRunning = rec.running;
+    const effects = applyDaemonEvent(rec.sessionView, ev);
+    rec.running = Boolean(rec.sessionView.activeTurnId);
+
+    if (ev.type === "turn_start" || (!wasRunning && rec.running)) {
+      rec.startedAtMs = Date.now();
+      rec.stopping = false;
+      rec.cancelRequestedAtMs = 0;
+    }
+    if (ev.type === "turn_done" || effects.sessionClosed) {
+      rec.running = false;
+      rec.stopping = false;
+      rec.cancelRequestedAtMs = 0;
+      rec.updatedAtMs = Date.now();
+    }
+    if (effects.resyncSessionId) {
+      void this.resyncSideQuestion(rec);
+      return;
+    }
+    rec.tab?.refresh();
+  }
+
+  private async resyncSideQuestion(rec: SideQuestionRecord): Promise<void> {
+    if (!rec.sessionId) return;
+    try {
+      const snap = await rpc.sessionSnapshotOpts(rec.sessionId, 200, false);
+      const updated = applySnapshotToSession(rec.sessionView ?? undefined, snap);
+      rec.sessionView = updated;
+      rec.running = Boolean(updated.activeTurnId);
+      await rpc.sessionAttach(rec.sessionId, snap.latestSeq);
+      rec.tab?.refresh();
+    } catch {
+      // Non-fatal; user can reopen or continue.
+    }
+  }
+
+  private async stopSideQuestion(rec: SideQuestionRecord, force: boolean): Promise<void> {
+    if (!rec.sessionId) return;
+    if (force && rec.sessionView) {
+      abandonTurn(rec.sessionView);
+      rec.running = false;
+      rec.stopping = false;
+      rec.cancelRequestedAtMs = 0;
+      rec.tab?.refresh();
+      void rpc.cancel(rec.sessionId).catch(() => undefined);
+      return;
+    }
+    rec.stopping = true;
+    rec.cancelRequestedAtMs = Date.now();
+    rec.tab?.refresh();
+    try {
+      await rpc.cancel(rec.sessionId);
+    } catch (err) {
+      this.showToast(formatError(err), true);
+    }
+  }
+
+  private async renameSideQuestion(rec: SideQuestionRecord, newTitle: string): Promise<void> {
+    if (!rec.sessionId) return;
+    try {
+      await rpc.opsInvoke({
+        sessionId: rec.sessionId,
+        path: ["chat", "rename"],
+        args: newTitle,
+      });
+      rec.title = newTitle;
+      if (rec.tab) {
+        this.rightPanel.setTabTitle(rec.tab.id, newTitle);
+      }
+      rec.tab?.refresh();
+    } catch (err) {
+      this.showToast(`Rename failed: ${formatError(err)}`, true);
+      rec.tab?.refresh();
+    }
+  }
+
+  private async promoteSideQuestion(rec: SideQuestionRecord): Promise<void> {
+    if (!rec.sessionId) return;
+    try {
+      const res = await rpc.sessionPromote(rec.sessionId);
+      const tabId = rec.tab?.id ?? btwTabId(rec.key);
+      this.sideQuestions.delete(rec.key);
+      this.removeKeyFromParentBtwState(rec.parentSessionId, rec.key);
+      this.rightPanel.forceCloseTab(tabId);
+      await this.refreshLists();
+      await this.attachAndActivate(res.session);
+    } catch (err) {
+      this.showToast(`Promote failed: ${formatError(err)}`, true);
+    }
+  }
+
+  private async deleteSideQuestion(rec: SideQuestionRecord): Promise<void> {
+    const tabId = rec.tab?.id ?? btwTabId(rec.key);
+    if (!rec.sessionId) {
+      this.sideQuestions.delete(rec.key);
+      this.removeKeyFromParentBtwState(rec.parentSessionId, rec.key);
+      this.rightPanel.forceCloseTab(tabId);
+      return;
+    }
+    const parent = this.sessions.get(rec.parentSessionId);
+    const root = rec.sessionView?.handle.root || parent?.handle.root || this.activeRoot;
+    const hostId = rec.sessionView?.handle.hostId ?? parent?.handle.hostId ?? this.activeHostId;
+    try {
+      await rpc.sessionClose(rec.sessionId).catch(() => undefined);
+      await rpc.sessionDelete(root, rec.sessionId, hostId);
+      this.sideQuestions.delete(rec.key);
+      this.removeKeyFromParentBtwState(rec.parentSessionId, rec.key);
+      this.rightPanel.forceCloseTab(tabId);
+    } catch (err) {
+      this.showToast(`Delete failed: ${formatError(err)}`, true);
+    }
+  }
+
+  private removeKeyFromParentBtwState(parentSessionId: string, key: string): void {
+    const state = this.parentBtwTabState.get(parentSessionId);
+    if (!state) return;
+    state.openKeys = state.openKeys.filter((k) => k !== key);
+    if (state.activeKey === key) {
+      state.activeKey = state.openKeys[state.openKeys.length - 1] ?? null;
+    }
+    if (state.openKeys.length === 0) {
+      this.parentBtwTabState.delete(parentSessionId);
+    }
+  }
+
+  private async respondSideQuestionInteraction(
+    rec: SideQuestionRecord,
+    interactionId: string,
+    decision: string,
+    answer?: string,
+  ): Promise<void> {
+    if (!rec.sessionId) return;
+    try {
+      if (answer !== undefined) {
+        const parsed = decision === "custom" ? -1 : Number.parseInt(decision, 10);
+        await rpc.respondInteraction({
+          sessionId: rec.sessionId,
+          interactionId,
+          answer: { index: Number.isNaN(parsed) ? -1 : parsed, text: answer },
+        });
+      } else {
+        await rpc.respondInteraction({
+          sessionId: rec.sessionId,
+          interactionId,
+          decision,
+        });
+      }
+      rec.tab?.refresh();
+    } catch (err) {
+      this.showToast(formatError(err), true);
+    }
+  }
+
+  private async copyLatestSideQuestionAnswer(parentSessionId: string): Promise<boolean> {
+    const activeCtrl = this.rightPanel?.getActiveController();
+    let targetRec: SideQuestionRecord | undefined;
+    if (activeCtrl instanceof SideQuestionTab) {
+      const candidate = this.findSideQuestionByTabId(activeCtrl.id);
+      if (candidate && candidate.parentSessionId === parentSessionId) {
+        targetRec = candidate;
+      }
+    }
+    const candidates = targetRec
+      ? [targetRec, ...this.getSessionSideQuestionRecords(parentSessionId).filter((r) => r !== targetRec)]
+      : this.getSessionSideQuestionRecords(parentSessionId);
+
+    for (const rec of candidates) {
+      const answer = extractLatestSideQuestionAnswer(rec.sessionView?.items ?? []);
+      if (answer) {
+        await rpc.copyText(answer);
+        this.showToast("Copied side question reply to clipboard.");
+        return true;
+      }
+    }
+    this.showToast("No side question response to copy yet.");
+    return false;
+  }
+
+  private scrollTranscriptToItem(itemId: string): void {
+    if (!itemId) return;
+    const target = this.transcriptItemsEl.querySelector<HTMLElement>(
+      `[data-item-id="${CSS.escape(itemId)}"]`,
+    );
+    target?.scrollIntoView({ behavior: "smooth", block: "center" });
+  }
+
+  private initBtwSelectionPill(): void {
+    const pill = el(
+      "button",
+      {
+        className: "sag-btw-selection-pill",
+        attrs: {
+          type: "button",
+          hidden: "",
+          "aria-label": "Ask side question about selected text",
+        },
+      },
+      [
+        createSlashIconSvg("btw", "sag-btw-sel-icon"),
+        el("span", { text: "Ask /btw" }),
+      ],
+    );
+    pill.addEventListener("mousedown", (ev) => {
+      // Preserve WebKit text selection until click captures it.
+      ev.preventDefault();
+    });
+    pill.addEventListener("click", (ev) => {
+      ev.preventDefault();
+      ev.stopPropagation();
+      this.onBtwSelectionPillClick();
+    });
+    document.body.appendChild(pill);
+    this.btwSelectionPillEl = pill;
+
+    document.addEventListener("selectionchange", () => this.scheduleBtwSelectionCheck());
+    this.transcriptEl.addEventListener("mouseup", () => this.scheduleBtwSelectionCheck());
+    this.transcriptEl.addEventListener("keyup", () => this.scheduleBtwSelectionCheck());
+    window.addEventListener("resize", () => this.hideBtwSelectionPill());
+  }
+
+  private scheduleBtwSelectionCheck(): void {
+    if (this.btwSelectionRafId !== null) return;
+    this.btwSelectionRafId = window.requestAnimationFrame(() => {
+      this.btwSelectionRafId = null;
+      this.updateBtwSelectionPill();
+    });
+  }
+
+  private hideBtwSelectionPill(): void {
+    this.btwSelectionPending = null;
+    if (this.btwSelectionPillEl) {
+      this.btwSelectionPillEl.hidden = true;
+    }
+  }
+
+  private updateBtwSelectionPill(): void {
+    const pill = this.btwSelectionPillEl;
+    if (!pill || !this.activeSessionId) {
+      this.hideBtwSelectionPill();
+      return;
+    }
+    const sel = window.getSelection();
+    if (!sel || sel.isCollapsed || sel.rangeCount === 0) {
+      this.hideBtwSelectionPill();
+      return;
+    }
+    const selectedText = sel.toString().trim();
+    if (!selectedText) {
+      this.hideBtwSelectionPill();
+      return;
+    }
+    const range = sel.getRangeAt(0);
+    if (
+      !this.transcriptItemsEl.contains(range.startContainer) ||
+      !this.transcriptItemsEl.contains(range.endContainer)
+    ) {
+      this.hideBtwSelectionPill();
+      return;
+    }
+    const excludedSelector = "input, textarea, button, .sag-interaction-card";
+    const startEl =
+      range.startContainer instanceof Element
+        ? range.startContainer
+        : range.startContainer.parentElement;
+    const endEl =
+      range.endContainer instanceof Element
+        ? range.endContainer
+        : range.endContainer.parentElement;
+    if (startEl?.closest(excludedSelector) || endEl?.closest(excludedSelector)) {
+      this.hideBtwSelectionPill();
+      return;
+    }
+
+    const rect = range.getBoundingClientRect();
+    if (rect.width === 0 && rect.height === 0) {
+      this.hideBtwSelectionPill();
+      return;
+    }
+
+    const originNode = startEl?.closest<HTMLElement>("[data-item-id]");
+    const originItemId = originNode?.getAttribute("data-item-id") ?? "";
+    const originSnippet = formatQuotedSelectionForBtw(selectedText, 120);
+    this.btwSelectionPending = { selectedText, originItemId, originSnippet };
+
+    pill.hidden = false;
+    const pillRect = pill.getBoundingClientRect();
+    const pillW = pillRect.width || 104;
+    const pillH = pillRect.height || 28;
+    const margin = 8;
+    const rawLeft = rect.left + rect.width / 2 - pillW / 2;
+    const left = Math.max(margin, Math.min(window.innerWidth - pillW - margin, rawLeft));
+    const aboveTop = rect.top - pillH - margin;
+    const top =
+      aboveTop >= margin
+        ? aboveTop
+        : Math.min(window.innerHeight - pillH - margin, rect.bottom + margin);
+
+    pill.style.left = `${Math.round(left)}px`;
+    pill.style.top = `${Math.round(top)}px`;
+  }
+
+  private onBtwSelectionPillClick(): void {
+    const pending = this.btwSelectionPending;
+    window.getSelection()?.removeAllRanges();
+    this.hideBtwSelectionPill();
+    if (!pending || !this.activeSessionId) return;
+    this.openNewDraftSideQuestion(this.activeSessionId, {
+      quotedSnippet: formatQuotedSelectionForBtw(pending.selectedText),
+      originItemId: pending.originItemId,
+      branchedFromPreview: pending.originSnippet,
+    });
   }
 }
 

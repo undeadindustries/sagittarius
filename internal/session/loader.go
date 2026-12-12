@@ -56,31 +56,34 @@ func loadSessionWithLimit(filePath string, maxLineBytes int) (*ConversationRecor
 	}
 
 	return &ConversationRecord{
-		SessionID:       meta.SessionID,
-		ProjectHash:     meta.ProjectHash,
-		StartTime:       coalesce(meta.StartTime, time.Now().UTC().Format(time.RFC3339)),
-		LastUpdated:     coalesce(meta.LastUpdated, time.Now().UTC().Format(time.RFC3339)),
-		Summary:         meta.Summary,
-		Branch:          meta.Branch,
-		Kind:            meta.Kind,
-		ParentSessionID: meta.ParentSessionID,
-		ParentCallID:    meta.ParentCallID,
-		SubagentClass:   meta.SubagentClass,
-		AgentVersion:    meta.AgentVersion,
-		PersonaPreset:   meta.PersonaPreset,
-		Outcome:         meta.Outcome,
-		CleanExit:       meta.CleanExit,
-		SessionGrants:   meta.SessionGrants,
-		Goal:            meta.Goal,
-		Grill:           meta.Grill,
-		Constraints:     derefConstraints(meta.Constraints),
-		ReadOnly:        meta.ReadOnly,
-		Scratchpad:      derefString(meta.Scratchpad),
-		Archived:        derefBool(meta.Archived),
-		Temporary:       derefBool(meta.Temporary),
-		LastCompaction:  compaction,
-		Events:          events,
-		Messages:        messages,
+		SessionID:           meta.SessionID,
+		ProjectHash:         meta.ProjectHash,
+		StartTime:           coalesce(meta.StartTime, time.Now().UTC().Format(time.RFC3339)),
+		LastUpdated:         coalesce(meta.LastUpdated, time.Now().UTC().Format(time.RFC3339)),
+		Summary:             meta.Summary,
+		Branch:              meta.Branch,
+		Kind:                meta.Kind,
+		ParentSessionID:     meta.ParentSessionID,
+		ParentCallID:        meta.ParentCallID,
+		SubagentClass:       meta.SubagentClass,
+		AgentVersion:        meta.AgentVersion,
+		PersonaPreset:       meta.PersonaPreset,
+		Outcome:             meta.Outcome,
+		CleanExit:           meta.CleanExit,
+		SessionGrants:       meta.SessionGrants,
+		Goal:                meta.Goal,
+		Grill:               meta.Grill,
+		Constraints:         derefConstraints(meta.Constraints),
+		ReadOnly:            meta.ReadOnly,
+		Scratchpad:          derefString(meta.Scratchpad),
+		Archived:            derefBool(meta.Archived),
+		Temporary:           derefBool(meta.Temporary),
+		SideQuestion:        derefBool(meta.SideQuestion),
+		BranchedFromPreview: meta.BranchedFromPreview,
+		BranchedDuringTurn:  meta.BranchedDuringTurn,
+		LastCompaction:      compaction,
+		Events:              events,
+		Messages:            messages,
 	}, nil
 }
 
@@ -479,20 +482,24 @@ func loadSessionInfoWithLimit(filePath, currentSessionID string, maxLineBytes in
 
 	return &sessionLoad{
 		info: SessionInfo{
-			ID:               meta.SessionID,
-			File:             baseName,
-			FileName:         fileName,
-			StartTime:        startTime,
-			LastUpdated:      lastUpdated,
-			MessageCount:     msgCount,
-			DisplayName:      displayName,
-			Branch:           meta.Branch,
-			CleanExit:        meta.CleanExit,
-			FirstUserMessage: cleanMessage(firstUserMsg),
-			IsCurrentSession: isCurrentSession,
-			Archived:         derefBool(meta.Archived),
-			Temporary:        derefBool(meta.Temporary),
-			ParentSessionID:  meta.ParentSessionID,
+			ID:                  meta.SessionID,
+			File:                baseName,
+			FileName:            fileName,
+			StartTime:           startTime,
+			LastUpdated:         lastUpdated,
+			MessageCount:        msgCount,
+			DisplayName:         displayName,
+			Branch:              meta.Branch,
+			CleanExit:           meta.CleanExit,
+			FirstUserMessage:    cleanMessage(firstUserMsg),
+			IsCurrentSession:    isCurrentSession,
+			Archived:            derefBool(meta.Archived),
+			Temporary:           derefBool(meta.Temporary),
+			ParentSessionID:     meta.ParentSessionID,
+			Kind:                meta.Kind,
+			SideQuestion:        derefBool(meta.SideQuestion),
+			BranchedFromPreview: meta.BranchedFromPreview,
+			BranchedDuringTurn:  meta.BranchedDuringTurn,
 		},
 		hasUOrA: hasUOrA,
 	}, nil
@@ -562,10 +569,15 @@ type ListFilter struct {
 }
 
 // FilterSessions returns the subset of infos matching f, re-indexing Index
-// (1-based) on the returned copy without mutating the input slice.
+// (1-based) on the returned copy without mutating the input slice. Side
+// Questions and non-main child transcripts (subagents, evaluators) are always
+// excluded so they never pollute default chat listings.
 func FilterSessions(infos []SessionInfo, f ListFilter) []SessionInfo {
 	out := make([]SessionInfo, 0, len(infos))
 	for _, info := range infos {
+		if info.SideQuestion || (info.Kind != "" && info.Kind != "main") {
+			continue
+		}
 		if info.Temporary {
 			if f.IsLive == nil || !f.IsLive(info.ID) {
 				continue
@@ -582,6 +594,29 @@ func FilterSessions(infos []SessionInfo, f ListFilter) []SessionInfo {
 		out = append(out, info)
 	}
 	return out
+}
+
+// ListSideQuestions returns all saved Side Question sessions in chatsDir whose
+// ParentSessionID matches parentSessionID, sorted oldest-first by StartTime
+// with 1-based Index values. Returns nil when parentSessionID is blank.
+func ListSideQuestions(chatsDir, parentSessionID string) ([]SessionInfo, error) {
+	parentSessionID = strings.TrimSpace(parentSessionID)
+	if parentSessionID == "" {
+		return nil, nil
+	}
+	all, err := ListSessions(chatsDir, "")
+	if err != nil {
+		return nil, err
+	}
+	out := make([]SessionInfo, 0)
+	for _, info := range all {
+		if !info.SideQuestion || info.ParentSessionID != parentSessionID {
+			continue
+		}
+		info.Index = len(out) + 1
+		out = append(out, info)
+	}
+	return out, nil
 }
 
 // SetArchivedByID appends a $set {archived: archived} line to every session
@@ -942,6 +977,15 @@ func applyMetaUpdate(dst, src *MetadataRecord) {
 	}
 	if src.Temporary != nil {
 		dst.Temporary = src.Temporary
+	}
+	if src.SideQuestion != nil {
+		dst.SideQuestion = src.SideQuestion
+	}
+	if src.BranchedFromPreview != "" {
+		dst.BranchedFromPreview = src.BranchedFromPreview
+	}
+	if src.BranchedDuringTurn {
+		dst.BranchedDuringTurn = true
 	}
 	if len(src.SessionGrants) > 0 {
 		for _, g := range src.SessionGrants {

@@ -1264,6 +1264,45 @@ func (s *Service) SessionList(ctx context.Context, root, scope string) (*protoco
 	})
 }
 
+// SessionListFiltered queries daemon sessions with full filter parameters
+// (including ParentSessionID for listing a conversation's Side Questions).
+func (s *Service) SessionListFiltered(ctx context.Context, p protocol.SessionListParams) (*protocol.SessionListResult, error) {
+	cli, _, err := s.ensureClient(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return cli.SessionListFiltered(ctx, p)
+}
+
+// SessionFork forks a live session into an isolated child session (such as a
+// /btw Side Question) and tracks it for exit cleanup when temporary.
+func (s *Service) SessionFork(ctx context.Context, p protocol.SessionForkParams) (*protocol.SessionForkResult, error) {
+	cli, _, err := s.ensureClient(ctx)
+	if err != nil {
+		return nil, err
+	}
+	res, err := cli.SessionFork(ctx, p)
+	if err != nil {
+		return nil, err
+	}
+	if res != nil && res.Session.Status.Temporary {
+		s.mu.Lock()
+		s.tempSessions[res.Session.SessionID] = struct{}{}
+		s.mu.Unlock()
+	}
+	return res, nil
+}
+
+// SessionPromote promotes an idle Side Question into a standalone main
+// conversation.
+func (s *Service) SessionPromote(ctx context.Context, sessionID string) (*protocol.SessionPromoteResult, error) {
+	cli, _, err := s.ensureClient(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return cli.SessionPromote(ctx, sessionID)
+}
+
 func (s *Service) SessionNew(ctx context.Context, p protocol.SessionNewParams) (*protocol.SessionHandle, error) {
 	cli, _, err := s.ensureClient(ctx)
 	if err != nil {

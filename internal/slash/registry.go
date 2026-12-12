@@ -183,6 +183,7 @@ func (r *Registry) registerBuiltins() {
 	r.commands = []Command{
 		helpCommand(),
 		aboutCommand(),
+		btwCommand(),
 		quitCommand(),
 		resumeCommand(),
 		chatCommand(),

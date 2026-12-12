@@ -855,7 +855,7 @@ func (s *Server) registerSessionAware(conn *jsonrpc.Conn, method string, local j
 	})
 }
 
-func (s *Server) listBrainRemoteSessions(ctx context.Context, hostID, root, scope string, includeArchived bool, prof config.RemoteHostProfile) (*protocol.SessionListResult, error) {
+func (s *Server) listBrainRemoteSessions(ctx context.Context, hostID, root, scope, parentSessionID string, includeArchived bool, prof config.RemoteHostProfile) (*protocol.SessionListResult, error) {
 	peer, err := s.getBrainPeer(ctx, hostID, prof)
 	if err != nil {
 		return nil, err
@@ -864,6 +864,7 @@ func (s *Server) listBrainRemoteSessions(ctx context.Context, hostID, root, scop
 		Root:            root,
 		Scope:           scope,
 		IncludeArchived: includeArchived,
+		ParentSessionID: parentSessionID,
 	})
 	if err != nil {
 		return nil, err

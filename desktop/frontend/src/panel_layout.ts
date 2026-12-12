@@ -145,7 +145,7 @@ export function rightPanelGridColumns(mode: PanelDisplayMode, paneWidthPx: numbe
  * shows the split content pane.
  */
 export function shouldShowContentColumn(
-  activeTabKind: "files" | "file" | "untitled" | "plan" | "changes" | "terminal",
+  activeTabKind: "files" | "file" | "untitled" | "plan" | "changes" | "terminal" | "btw",
   effectivePanelWidthPx: number,
   maximized: boolean,
 ): boolean {

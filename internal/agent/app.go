@@ -566,6 +566,23 @@ func (a *App) AskSidebar(ctx context.Context, question string) (<-chan ui.Stream
 	return a.runner.AskSidebar(ctx, question)
 }
 
+// AskBtw implements ui.BtwAsker: it answers an isolated /btw side question on a
+// forked child runner without disturbing the parent turn or history.
+func (a *App) AskBtw(ctx context.Context, question string) (<-chan ui.StreamEvent, error) {
+	if a == nil || a.runner == nil {
+		return nil, fmt.Errorf("side questions are unavailable in this session")
+	}
+	return a.runner.AskBtw(ctx, question)
+}
+
+// LastBtwAnswer returns the most recent completed /btw answer for /copy btw.
+func (a *App) LastBtwAnswer() string {
+	if a == nil || a.runner == nil {
+		return ""
+	}
+	return a.runner.LastBtwAnswer()
+}
+
 // CycleTheme implements ui.ThemeController: it toggles the TUI color theme
 // between "default" and "greyscale", persists the choice (ui.theme), and returns
 // the new name so the TUI applies it live. Backs the Alt+T shortcut.
@@ -1212,6 +1229,14 @@ func (h *appHooks) LastAssistantText() string {
 		return ""
 	}
 	return h.app.runner.LastAssistantText()
+}
+
+// LastBtwAnswer returns the most recent /btw side-question answer for /copy btw.
+func (h *appHooks) LastBtwAnswer() string {
+	if h.app == nil || h.app.runner == nil {
+		return ""
+	}
+	return h.app.runner.LastBtwAnswer()
 }
 
 // SessionStatsText implements slash.Hooks. It renders live session telemetry as

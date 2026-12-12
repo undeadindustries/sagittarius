@@ -32,6 +32,8 @@ const (
 	DialogSettings DialogKind = "settings"
 	// DialogSessionPick opens the session/checkpoint switcher for /chat resume.
 	DialogSessionPick DialogKind = "session-pick"
+	// DialogBtw requests the interactive /btw side-question surface.
+	DialogBtw DialogKind = "btw"
 )
 
 // Result is the outcome of processing one slash command.

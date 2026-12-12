@@ -12,6 +12,7 @@ export type SlashIconKind =
   | "agent"
   | "grill"
   | "goal"
+  | "btw"
   | "skill"
   | "shell"
   | "chat"
@@ -98,6 +99,7 @@ const CHIP_WORKFLOW_OPS = new Set<string>([
   "goal create",
   "grill",
   "grill start",
+  "btw",
   "run",
 ]);
 
@@ -106,6 +108,7 @@ const DEFAULT_PRIORITY_OPS: readonly string[] = [
   "plan",
   "grill",
   "goal",
+  "btw",
   "ask",
   "debug",
   "agent",
@@ -148,6 +151,7 @@ export function iconKindForCommand(opPath: string): SlashIconKind {
   if (root === "agent" || norm === "mode agent") return "agent";
   if (root === "grill") return "grill";
   if (root === "goal") return "goal";
+  if (root === "btw") return "btw";
   if (root === "run") return "shell";
   if (root === "skills" || root === "agents") return "skill";
   if (root === "chat" || root === "resume" || root === "clear" || root === "compress") return "chat";
@@ -537,6 +541,7 @@ const VALID_SLASH_ICON_KINDS = new Set<SlashIconKind>([
   "agent",
   "grill",
   "goal",
+  "btw",
   "skill",
   "shell",
   "chat",

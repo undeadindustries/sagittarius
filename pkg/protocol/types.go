@@ -162,10 +162,14 @@ type SessionSummary struct {
 	// RecordID is the saved chat a live session is writing when it differs
 	// from SessionID (after /clear, /chat fork, or /chat resume inside the
 	// session). session/delete needs the record, not the handle.
-	RecordID     string `json:"recordId,omitempty"`
-	MessageCount int    `json:"messageCount,omitempty"`
-	Archived     bool   `json:"archived,omitempty"`
-	Temporary    bool   `json:"temporary,omitempty"`
+	RecordID            string `json:"recordId,omitempty"`
+	MessageCount        int    `json:"messageCount,omitempty"`
+	Archived            bool   `json:"archived,omitempty"`
+	Temporary           bool   `json:"temporary,omitempty"`
+	SideQuestion        bool   `json:"sideQuestion,omitempty"`
+	ParentSessionID     string `json:"parentSessionId,omitempty"`
+	BranchedFromPreview string `json:"branchedFromPreview,omitempty"`
+	BranchedDuringTurn  bool   `json:"branchedDuringTurn,omitempty"`
 }
 
 // CheckpointSummary describes a saved /chat checkpoint in session/list.
@@ -182,6 +186,7 @@ type SessionListParams struct {
 	HostID          string `json:"hostId,omitempty"`
 	Scope           string `json:"scope,omitempty"`
 	IncludeArchived bool   `json:"includeArchived,omitempty"`
+	ParentSessionID string `json:"parentSessionId,omitempty"`
 }
 
 // SessionListResult is the reply to session/list.
@@ -212,6 +217,31 @@ type SessionResumeParams struct {
 	Approval string `json:"approval,omitempty"`
 	Yolo     bool   `json:"yolo,omitempty"`
 	ReadOnly bool   `json:"readOnly,omitempty"`
+}
+
+// SessionForkParams forks an existing session into an isolated child session
+// (for example a /btw Side Question).
+type SessionForkParams struct {
+	ParentSessionID     string `json:"parentSessionId"`
+	SideQuestion        bool   `json:"sideQuestion,omitempty"`
+	Title               string `json:"title,omitempty"`
+	BranchedFromPreview string `json:"branchedFromPreview,omitempty"`
+}
+
+// SessionForkResult returns the handle for the newly forked session.
+type SessionForkResult struct {
+	Session SessionHandle `json:"session"`
+}
+
+// SessionPromoteParams promotes a Side Question into a standalone main
+// conversation.
+type SessionPromoteParams struct {
+	SessionID string `json:"sessionId"`
+}
+
+// SessionPromoteResult returns the updated handle for the promoted session.
+type SessionPromoteResult struct {
+	Session SessionHandle `json:"session"`
 }
 
 // SessionMetricsSnapshot carries live token, context, decode-rate, and cost
@@ -313,7 +343,11 @@ type SessionHandle struct {
 	// session in the daemon, and false when it returned a session that was
 	// already live. A caller that fails after opening uses it to close only
 	// sessions it owns, never one another client is using.
-	Created bool `json:"created,omitempty"`
+	Created             bool   `json:"created,omitempty"`
+	SideQuestion        bool   `json:"sideQuestion,omitempty"`
+	ParentSessionID     string `json:"parentSessionId,omitempty"`
+	BranchedFromPreview string `json:"branchedFromPreview,omitempty"`
+	BranchedDuringTurn  bool   `json:"branchedDuringTurn,omitempty"`
 }
 
 // SessionAttachParams subscribes the connection to a live session's event

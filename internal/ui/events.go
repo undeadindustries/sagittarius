@@ -138,6 +138,8 @@ const (
 	DialogSettings DialogKind = "settings"
 	// DialogSessionPick opens the session/checkpoint switcher for /chat resume.
 	DialogSessionPick DialogKind = "session-pick"
+	// DialogBtw requests the interactive /btw side-question surface.
+	DialogBtw DialogKind = "btw"
 )
 
 // StreamEvent is a single streaming update rendered in the scrollback viewport.
@@ -196,6 +198,13 @@ type StreamEvent struct {
 // keeps its existing queued-input behavior during a wait.
 type SidebarAsker interface {
 	AskSidebar(ctx context.Context, question string) (<-chan StreamEvent, error)
+}
+
+// BtwAsker answers an isolated /btw side question branched from the current
+// conversation without interrupting an in-flight main turn or mutating the main
+// conversation history. Implemented by *agent.App and *client.AttachedApp.
+type BtwAsker interface {
+	AskBtw(ctx context.Context, question string) (<-chan StreamEvent, error)
 }
 
 // ConfirmDecision is the user's answer to a tool confirmation prompt.

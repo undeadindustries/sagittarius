@@ -40,6 +40,7 @@ type Recorder struct {
 	agentVersion  string
 	personaPreset string
 	temporary     bool
+	sideQuestion  bool
 	writtenIDs    []string // record IDs created or marked temporary by this recorder
 	tempIDs       []string // subset of writtenIDs still expected to be temporary on close
 	disabled      bool     // set on ENOSPC or init failure
@@ -47,12 +48,15 @@ type Recorder struct {
 
 // RecorderConfig carries optional metadata for initial recorder construction.
 type RecorderConfig struct {
-	ParentSessionID string
-	ParentCallID    string
-	SubagentClass   string
-	AgentVersion    string
-	PersonaPreset   string
-	Temporary       bool
+	ParentSessionID     string
+	ParentCallID        string
+	SubagentClass       string
+	AgentVersion        string
+	PersonaPreset       string
+	Temporary           bool
+	SideQuestion        bool
+	BranchedFromPreview string
+	BranchedDuringTurn  bool
 }
 
 // NewRecorderWithConfig creates a new session file under chatsDir and writes the initial
@@ -66,6 +70,7 @@ func NewRecorderWithConfig(chatsDir, sessionID, projectHash, kind string, cfg Re
 		agentVersion:  cfg.AgentVersion,
 		personaPreset: cfg.PersonaPreset,
 		temporary:     cfg.Temporary,
+		sideQuestion:  cfg.SideQuestion,
 	}
 	if sessionID != "" {
 		r.writtenIDs = []string{sessionID}
@@ -93,18 +98,26 @@ func NewRecorderWithConfig(chatsDir, sessionID, projectHash, kind string, cfg Re
 		t := true
 		tempPtr = &t
 	}
+	var sideQuestionPtr *bool
+	if cfg.SideQuestion {
+		sq := true
+		sideQuestionPtr = &sq
+	}
 	meta := MetadataRecord{
-		SessionID:       sessionID,
-		ProjectHash:     projectHash,
-		StartTime:       time.Now().UTC().Format(time.RFC3339Nano),
-		LastUpdated:     time.Now().UTC().Format(time.RFC3339Nano),
-		Kind:            kind,
-		ParentSessionID: cfg.ParentSessionID,
-		ParentCallID:    cfg.ParentCallID,
-		SubagentClass:   cfg.SubagentClass,
-		AgentVersion:    cfg.AgentVersion,
-		PersonaPreset:   cfg.PersonaPreset,
-		Temporary:       tempPtr,
+		SessionID:           sessionID,
+		ProjectHash:         projectHash,
+		StartTime:           time.Now().UTC().Format(time.RFC3339Nano),
+		LastUpdated:         time.Now().UTC().Format(time.RFC3339Nano),
+		Kind:                kind,
+		ParentSessionID:     cfg.ParentSessionID,
+		ParentCallID:        cfg.ParentCallID,
+		SubagentClass:       cfg.SubagentClass,
+		AgentVersion:        cfg.AgentVersion,
+		PersonaPreset:       cfg.PersonaPreset,
+		Temporary:           tempPtr,
+		SideQuestion:        sideQuestionPtr,
+		BranchedFromPreview: cfg.BranchedFromPreview,
+		BranchedDuringTurn:  cfg.BranchedDuringTurn,
 	}
 	if err := r.appendLine(meta); err != nil {
 		slog.Warn("session: cannot write initial metadata, recording disabled", "err", err)
@@ -196,6 +209,17 @@ func (r *Recorder) Temporary() bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return r.temporary
+}
+
+// SideQuestion reports whether the currently recorded session is a /btw side
+// question fork.
+func (r *Recorder) SideQuestion() bool {
+	if r == nil {
+		return false
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.sideQuestion
 }
 
 // WrittenIDs returns a snapshot of the session record IDs created or marked
@@ -327,6 +351,7 @@ func (r *Recorder) AttachToFile(path, sessionID, summary string) error {
 	r.sessionID = sessionID
 	r.summary = summary
 	r.temporary = false
+	r.sideQuestion = false
 	r.disabled = false
 	return nil
 }
@@ -342,6 +367,7 @@ func (r *Recorder) rotateLocked(newSessionID, filename string) {
 	r.filePath = filepath.Join(r.chatsDir, filename)
 	r.sessionID = newSessionID
 	r.summary = ""
+	r.sideQuestion = false
 	r.disabled = false
 	r.trackWrittenIDLocked(newSessionID)
 	if r.temporary {
@@ -696,6 +722,28 @@ func (r *Recorder) SetArchived(archived bool) error {
 		},
 	}
 	return r.appendLineLocked(set)
+}
+
+// SetSideQuestion appends a sideQuestion metadata update to the current session
+// file and updates the in-memory flag (used when session/promote clears
+// sideQuestion to promote a /btw fork into a standalone conversation). Returns
+// ErrRecordingDisabled when recording is disabled.
+func (r *Recorder) SetSideQuestion(sideQuestion bool) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.disabled {
+		return ErrRecordingDisabled
+	}
+	set := SetRecord{
+		Set: &MetadataRecord{
+			SideQuestion: &sideQuestion,
+		},
+	}
+	if err := r.appendLineLocked(set); err != nil {
+		return err
+	}
+	r.sideQuestion = sideQuestion
+	return nil
 }
 
 // SetSummary appends a session-title metadata update to the session file. The

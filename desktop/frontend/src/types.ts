@@ -64,6 +64,18 @@ export interface SessionSummary {
   archived?: boolean;
   temporary?: boolean;
   messageCount?: number;
+  sideQuestion?: boolean;
+  parentSessionId?: string;
+  branchedFromPreview?: string;
+  branchedDuringTurn?: boolean;
+}
+
+export interface SessionListParams {
+  root?: string | undefined;
+  hostId?: string | undefined;
+  scope?: string | undefined;
+  includeArchived?: boolean | undefined;
+  parentSessionId?: string | undefined;
 }
 
 export interface CheckpointSummary {
@@ -154,6 +166,29 @@ export interface SessionHandle {
   status: StatusSnapshot;
   latestSeq: number;
   created?: boolean;
+  sideQuestion?: boolean;
+  parentSessionId?: string;
+  branchedFromPreview?: string;
+  branchedDuringTurn?: boolean;
+}
+
+export interface SessionForkParams {
+  parentSessionId: string;
+  sideQuestion?: boolean | undefined;
+  title?: string | undefined;
+  branchedFromPreview?: string | undefined;
+}
+
+export interface SessionForkResult {
+  session: SessionHandle;
+}
+
+export interface SessionPromoteParams {
+  sessionId: string;
+}
+
+export interface SessionPromoteResult {
+  session: SessionHandle;
 }
 
 export interface AskOption {

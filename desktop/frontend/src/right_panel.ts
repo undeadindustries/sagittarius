@@ -48,7 +48,7 @@ import {
   type EditorLayoutNode,
   type SplitDirection,
 } from "./split_tree.ts";
-import type { WorkspaceGroupState } from "./types.ts";
+import type { SessionSummary, WorkspaceGroupState } from "./types.ts";
 
 /** Body controller mounted inside a kept-alive right-panel tab panel. */
 export interface PanelBodyTab {
@@ -96,6 +96,10 @@ export interface RightPanelCallbacks {
     | ((tabId: string, fromGroupId: EditorGroupId, toGroupId: EditorGroupId, ctrl: PanelBodyTab) => void)
     | undefined;
   onPlanTabsChange?: ((openPlanIds: readonly string[], activePlanId: string | null) => void) | undefined;
+  onBtwTabsChange?: ((openBtwIds: readonly string[], activeBtwId: string | null) => void) | undefined;
+  onRequestNewSideQuestion?: (() => void) | undefined;
+  getSessionSideQuestions?: (() => readonly SessionSummary[]) | undefined;
+  onOpenSideQuestion?: ((sessionId: string) => void) | undefined;
   onBuildFileController?: ((relPath: string, groupId: EditorGroupId) => PanelBodyTab | null) | undefined;
   onRequestQuickOpen?: (() => void) | undefined;
   onRequestNewFile?: ((parentDirRel: string) => void) | undefined;
@@ -217,6 +221,7 @@ export class RightPanel {
 
   private readonly railEl: HTMLElement;
   private readonly railPlanSlot: HTMLDivElement;
+  private readonly railBtwSlot: HTMLDivElement;
   private readonly railChangesBadge: HTMLSpanElement;
   private readonly backdropEl: HTMLDivElement;
   private readonly outerSplitterEl: HTMLDivElement;
@@ -280,6 +285,7 @@ export class RightPanel {
 
     // 1. Collapsed right rail (44px).
     this.railPlanSlot = el("div", { className: "sag-rail-plan-slot" });
+    this.railBtwSlot = el("div", { className: "sag-rail-btw-slot" });
     this.railChangesBadge = el("span", {
       className: "sag-rail-badge",
       attrs: { hidden: "", "aria-hidden": "true" },
@@ -300,6 +306,7 @@ export class RightPanel {
         this.openSurfaceTab(TERMINAL_TAB_ID);
       }),
       this.railPlanSlot,
+      this.railBtwSlot,
     ]);
     this.railEl = el(
       "aside",
@@ -337,11 +344,15 @@ export class RightPanel {
       ev.stopPropagation();
       const items: RowMenuItem[] = [
         { label: "New Untitled File", shortcut: modUntitled, onSelect: () => this.cb.onRequestNewUntitledFile?.() },
+        ...(this.cb.onRequestNewSideQuestion
+          ? [{ label: "New Side Question", onSelect: () => this.cb.onRequestNewSideQuestion?.() }]
+          : []),
         { label: "Files", separatorBefore: true, onSelect: () => this.openSurfaceTab(FILES_TAB_ID) },
         { label: `Quick Open (${modQuick})`, onSelect: () => this.cb.onRequestQuickOpen?.() },
         { label: "Changes", onSelect: () => this.openSurfaceTab(CHANGES_TAB_ID) },
         { label: "Terminal", onSelect: () => this.openSurfaceTab(TERMINAL_TAB_ID) },
       ];
+      this.appendSideQuestionMenuItems(items);
       openRowMenu(this.plusBtn, items);
     }, 14);
 
@@ -1096,6 +1107,26 @@ export class RightPanel {
     }
   }
 
+  /** Updates the title of an open tab across groups and refreshes tab/rail chrome. */
+  public setTabTitle(id: string, title: string): void {
+    let changed = false;
+    for (const [gId, group] of this.groups) {
+      if (group.store.setTabTitle(id, title)) {
+        changed = true;
+      }
+      const ctrl = this.controllers.get(groupControllerKey(gId, id));
+      if (ctrl && ctrl.title !== title) {
+        ctrl.title = title;
+        changed = true;
+      }
+    }
+    if (changed) {
+      this.renderRailPlanIcons();
+      this.renderRailBtwIcons();
+      this.renderTabsAndActiveBody();
+    }
+  }
+
   public getActiveTabId(groupId?: EditorGroupId): string {
     const gId = groupId ?? this.effectiveFocusedGroupId();
     return this.groups.get(gId)?.store.getActiveId() ?? "";
@@ -1235,6 +1266,73 @@ export class RightPanel {
       this.focusedGroupId = this.homeGroupId;
     }
     this.renderRailPlanIcons();
+    this.syncLayout();
+    this.renderTabsAndActiveBody();
+  }
+
+  /**
+   * Swaps session-scoped `btw:*` tabs when activating a different chat session
+   * while preserving open `file:*`, `plan:*`, and workspace tabs.
+   */
+  public replaceBtwTabs(
+    btwControllers: readonly PanelBodyTab[],
+    preferredActiveId: string | null,
+    autoExpandIfActiveBtw = false,
+  ): void {
+    const descriptors: PanelTabDescriptor[] = btwControllers.map((bc) => ({
+      id: bc.id,
+      kind: "btw",
+      title: bc.title,
+      closable: true,
+    }));
+
+    // Remove stale btw tabs from non-home groups first; restore session btw tabs into homeGroupId.
+    for (const [gId, group] of [...this.groups.entries()]) {
+      if (gId === this.homeGroupId) continue;
+      const removed = group.store.replaceBtwTabs([], null);
+      for (const oldId of removed) {
+        const key = groupControllerKey(gId, oldId);
+        const ctrl = this.controllers.get(key);
+        ctrl?.dispose?.();
+        this.controllers.delete(key);
+        this.removeBodyContainer(key);
+        if (group.lastActivatedKey === key) {
+          group.lastActivatedKey = null;
+        }
+      }
+      this.pruneIfEmptyGroup(gId);
+    }
+
+    const homeGroup = this.groups.get(this.homeGroupId);
+    if (homeGroup) {
+      const removedHome = homeGroup.store.replaceBtwTabs(descriptors, preferredActiveId);
+      for (const oldId of removedHome) {
+        const key = groupControllerKey(this.homeGroupId, oldId);
+        const ctrl = this.controllers.get(key);
+        ctrl?.dispose?.();
+        this.controllers.delete(key);
+        this.removeBodyContainer(key);
+        if (homeGroup.lastActivatedKey === key) {
+          homeGroup.lastActivatedKey = null;
+        }
+      }
+    }
+
+    for (const bc of btwControllers) {
+      const key = groupControllerKey(this.homeGroupId, bc.id);
+      const prev = this.controllers.get(key);
+      if (prev && prev !== bc) {
+        prev.dispose?.();
+        this.removeBodyContainer(key);
+      }
+      this.controllers.set(key, bc);
+    }
+
+    if (autoExpandIfActiveBtw && preferredActiveId?.startsWith("btw:")) {
+      this.collapsed = false;
+      this.focusedGroupId = this.homeGroupId;
+    }
+    this.renderRailBtwIcons();
     this.syncLayout();
     this.renderTabsAndActiveBody();
   }
@@ -1765,22 +1863,27 @@ export class RightPanel {
 
   private afterTabStoreMutation(): void {
     this.renderRailPlanIcons();
+    this.renderRailBtwIcons();
     this.syncLayout();
     this.renderTabsAndActiveBody();
     this.emitTabs();
 
     const openPlanIds: string[] = [];
+    const openBtwIds: string[] = [];
     for (const leafId of listLeaves(this.layoutTree)) {
       const store = this.groups.get(leafId)?.store;
       if (!store) continue;
       for (const t of store.getTabs()) {
         if (t.kind === "plan") {
           openPlanIds.push(t.id);
+        } else if (t.kind === "btw") {
+          openBtwIds.push(t.id);
         }
       }
     }
     const active = this.getActiveTab();
     this.cb.onPlanTabsChange?.(openPlanIds, active.kind === "plan" ? active.id : null);
+    this.cb.onBtwTabsChange?.(openBtwIds, active.kind === "btw" ? active.id : null);
   }
 
   private emitGeometry(): void {
@@ -1850,6 +1953,37 @@ export class RightPanel {
         this.railPlanSlot.appendChild(b);
       }
     }
+  }
+
+  private renderRailBtwIcons(): void {
+    clearNode(this.railBtwSlot);
+    for (const leafId of listLeaves(this.layoutTree)) {
+      const group = this.groups.get(leafId);
+      if (!group) continue;
+      const btwTabs = group.store.getTabs().filter((t) => t.kind === "btw");
+      for (const bt of btwTabs) {
+        const b = iconBtn("btw", "sag-rail-btn sag-rail-btw-btn", `Open side question: ${bt.title}`, () => {
+          group.store.activate(bt.id);
+          this.focusedGroupId = leafId;
+          this.collapsed = false;
+          this.afterTabStoreMutation();
+        });
+        this.railBtwSlot.appendChild(b);
+      }
+    }
+  }
+
+  private appendSideQuestionMenuItems(items: RowMenuItem[]): void {
+    const existing = this.cb.getSessionSideQuestions?.() ?? [];
+    if (existing.length === 0) return;
+    existing.forEach((sq, idx) => {
+      const label = sq.title?.trim() || "Side Question";
+      items.push({
+        label: `Side Question: ${label}`,
+        ...(idx === 0 ? { separatorBefore: true } : {}),
+        onSelect: () => this.cb.onOpenSideQuestion?.(sq.sessionId),
+      });
+    });
   }
 
   private renderTabsAndActiveBody(): void {
@@ -2060,6 +2194,8 @@ export class RightPanel {
         return renderPanelIcon("changes", 13);
       case "terminal":
         return renderPanelIcon("terminal", 13);
+      case "btw":
+        return renderPanelIcon("btw", 13);
       case "files":
       default:
         return renderPanelIcon("files", 13);
@@ -2632,6 +2768,13 @@ export class RightPanel {
       shortcut: modUntitled,
       onSelect: () => this.cb.onRequestNewUntitledFile?.(),
     });
+    if (this.cb.onRequestNewSideQuestion) {
+      items.push({
+        label: "New Side Question",
+        onSelect: () => this.cb.onRequestNewSideQuestion?.(),
+      });
+    }
+    this.appendSideQuestionMenuItems(items);
     if (active.path) {
       const targetPath = active.path;
       items.push({

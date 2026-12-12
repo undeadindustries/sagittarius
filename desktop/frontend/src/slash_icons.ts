@@ -67,6 +67,11 @@ export function createSlashIconSvg(kind: SlashIconKind, className: string): SVGS
       addCircle("8", "8", "2.75");
       addPath("M8 8h.01");
       break;
+    case "btw":
+      // Side-question speech bubble with question mark.
+      addPath("M3 3h10a1.25 1.25 0 0 1 1.25 1.25v6A1.25 1.25 0 0 1 13 11.5H6.5L3.5 13.75V11.5H3a1.25 1.25 0 0 1-1.25-1.25v-6A1.25 1.25 0 0 1 3 3Z");
+      addPath("M6.6 5.9a1.45 1.45 0 0 1 2.7.6c0 .9-1.3 1.15-1.3 1.9M8 10h.01");
+      break;
     case "ask":
       // Question circle.
       addCircle("8", "8", "5.75");

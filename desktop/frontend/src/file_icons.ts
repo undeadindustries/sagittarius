@@ -43,6 +43,7 @@ export type PanelIconName =
   | "changes"
   | "terminal"
   | "plan"
+  | "btw"
   | "plus"
   | "maximize"
   | "restore"
@@ -88,6 +89,11 @@ const PANEL_ICONS: Record<PanelIconName, readonly SvgShape[]> = {
     { tag: "line", attrs: { x1: "5.3", y1: "5.5", x2: "10.7", y2: "5.5", stroke: "currentColor", "stroke-width": "1.3", "stroke-linecap": "round" } },
     { tag: "line", attrs: { x1: "5.3", y1: "8.2", x2: "10.7", y2: "8.2", stroke: "currentColor", "stroke-width": "1.3", "stroke-linecap": "round" } },
     { tag: "line", attrs: { x1: "5.3", y1: "10.9", x2: "8.6", y2: "10.9", stroke: "currentColor", "stroke-width": "1.3", "stroke-linecap": "round" } },
+  ],
+  btw: [
+    { tag: "path", attrs: { d: "M3.2 2.8h9.6a1.4 1.4 0 0 1 1.4 1.4v6.2a1.4 1.4 0 0 1-1.4 1.4H6.8l-3 2.4v-2.4h-.6a1.4 1.4 0 0 1-1.4-1.4V4.2a1.4 1.4 0 0 1 1.4-1.4Z", stroke: "currentColor", "stroke-width": "1.3", "stroke-linejoin": "round" } },
+    { tag: "path", attrs: { d: "M6.7 5.7a1.4 1.4 0 0 1 2.6.6c0 .9-1.3 1.1-1.3 1.9", stroke: "currentColor", "stroke-width": "1.3", "stroke-linecap": "round" } },
+    { tag: "circle", attrs: { cx: "8", cy: "9.8", r: "0.65", fill: "currentColor" } },
   ],
   plus: [
     { tag: "line", attrs: { x1: "8", y1: "3.3", x2: "8", y2: "12.7", stroke: "currentColor", "stroke-width": "1.4", "stroke-linecap": "round" } },

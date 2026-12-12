@@ -5225,9 +5225,48 @@
       ],
       "type": "object"
     },
+    "SessionForkParams": {
+      "additionalProperties": false,
+      "properties": {
+        "branchedFromPreview": {
+          "type": "string"
+        },
+        "parentSessionId": {
+          "type": "string"
+        },
+        "sideQuestion": {
+          "type": "boolean"
+        },
+        "title": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "parentSessionId"
+      ],
+      "type": "object"
+    },
+    "SessionForkResult": {
+      "additionalProperties": false,
+      "properties": {
+        "session": {
+          "$ref": "#/$defs/SessionHandle"
+        }
+      },
+      "required": [
+        "session"
+      ],
+      "type": "object"
+    },
     "SessionHandle": {
       "additionalProperties": false,
       "properties": {
+        "branchedDuringTurn": {
+          "type": "boolean"
+        },
+        "branchedFromPreview": {
+          "type": "string"
+        },
         "created": {
           "type": "boolean"
         },
@@ -5255,6 +5294,9 @@
         "notice": {
           "type": "string"
         },
+        "parentSessionId": {
+          "type": "string"
+        },
         "provider": {
           "type": "string"
         },
@@ -5263,6 +5305,9 @@
         },
         "sessionId": {
           "type": "string"
+        },
+        "sideQuestion": {
+          "type": "boolean"
         },
         "status": {
           "$ref": "#/$defs/StatusSnapshot"
@@ -5346,6 +5391,9 @@
         },
         "includeArchived": {
           "type": "boolean"
+        },
+        "parentSessionId": {
+          "type": "string"
         },
         "root": {
           "type": "string"
@@ -5464,6 +5512,30 @@
       ],
       "type": "object"
     },
+    "SessionPromoteParams": {
+      "additionalProperties": false,
+      "properties": {
+        "sessionId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "sessionId"
+      ],
+      "type": "object"
+    },
+    "SessionPromoteResult": {
+      "additionalProperties": false,
+      "properties": {
+        "session": {
+          "$ref": "#/$defs/SessionHandle"
+        }
+      },
+      "required": [
+        "session"
+      ],
+      "type": "object"
+    },
     "SessionResumeParams": {
       "additionalProperties": false,
       "properties": {
@@ -5563,6 +5635,12 @@
         "branch": {
           "type": "string"
         },
+        "branchedDuringTurn": {
+          "type": "boolean"
+        },
+        "branchedFromPreview": {
+          "type": "string"
+        },
         "hostId": {
           "type": "string"
         },
@@ -5575,6 +5653,9 @@
         "model": {
           "type": "string"
         },
+        "parentSessionId": {
+          "type": "string"
+        },
         "recordId": {
           "type": "string"
         },
@@ -5583,6 +5664,9 @@
         },
         "sessionId": {
           "type": "string"
+        },
+        "sideQuestion": {
+          "type": "boolean"
         },
         "slug": {
           "type": "string"

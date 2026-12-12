@@ -402,6 +402,14 @@ type model struct {
 	// sidebarCancel cancels an in-flight mid-wait question. Esc while this is
 	// set cancels only the question, not the wait.
 	sidebarCancel context.CancelFunc
+	// Session-scoped /btw side-question card state. Streams run independently
+	// of the main turn and never write to m.blocks.
+	btwEntries []btwEntry
+	btwVisible bool
+	btwIdx     int
+	btwCancel  context.CancelFunc
+	btwStream  <-chan ui.StreamEvent
+	btwGen     uint64
 	// pendingModelCycle holds +1 or -1 when a large-context Ctrl+/ or
 	// Ctrl+Shift+P model switch is awaiting user confirmation.
 	pendingModelCycle int
@@ -599,6 +607,7 @@ func (m *model) Init() tea.Cmd {
 // Terminal can print it after teardown), and returns the quit command. Calling
 // it more than once keeps the first captured summary.
 func (m *model) beginQuit() tea.Cmd {
+	m.cancelBtw(false)
 	if !m.quitting {
 		m.quitting = true
 		m.exitSummary = m.renderExitSummary()
@@ -694,6 +703,10 @@ func (m *model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, tea.Batch(cmd, waitConcurrentStream(msg.ch, msg.gen))
 	case sidebarStreamEventMsg:
 		return m.handleSidebarStream(msg)
+	case btwStreamEventMsg:
+		return m.handleBtwStreamEvent(msg)
+	case btwStreamDoneMsg:
+		return m.handleBtwStreamDone(msg)
 	case streamEventMsg:
 		return m.handleStreamGen(msg.gen, msg.event)
 	case turnDrainDoneMsg:
@@ -739,7 +752,7 @@ func (m *model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// Keep the working indicator animating for the whole busy period; the
 		// chain self-perpetuates via spinner.Update and dies once idle. Each tick
 		// also advances the spinner's gradient color (no-op on greyscale).
-		if !m.busy {
+		if !m.busy && !m.btwRunning() {
 			return m, nil
 		}
 		applySpinnerColor(&m.spin, m.th)
@@ -836,6 +849,10 @@ func (m *model) updateOverlay(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 	case streamEventMsg:
 		return m.handleStreamGen(msg.gen, msg.event)
+	case btwStreamEventMsg:
+		return m.handleBtwStreamEvent(msg)
+	case btwStreamDoneMsg:
+		return m.handleBtwStreamDone(msg)
 	case turnDrainDoneMsg:
 		return m.finishTurnDrain(msg)
 	case tea.QuitMsg:
@@ -1159,6 +1176,9 @@ func (m *model) openDialog(kind ui.DialogKind) tea.Cmd {
 		procs := host.ListBackgroundProcesses()
 		o := bgprocdialog.New(m.width, m.height, m.th, procs, host.BackgroundProcessOutput, host.KillBackgroundProcess)
 		m.bgProcOverlay = o
+	case ui.DialogBtw:
+		_, cmd := m.dispatchBtw("")
+		return cmd
 	}
 	return nil
 }
@@ -1207,6 +1227,9 @@ func (m *model) appendActivityAndHints(sections []string) []string {
 		sections = append(sections, box)
 	} else if m.showWorkingIndicator() {
 		sections = append(sections, renderWorkingLine(m.spin, m.workingDisplayLabel(), m.th, m.width))
+	}
+	if card := m.renderBtwCard(); card != "" {
+		sections = append(sections, card)
 	}
 	if row := m.renderStatusRow(); row != "" {
 		sections = append(sections, row)
@@ -1598,6 +1621,12 @@ func (m *model) handleWindowSize(msg tea.WindowSizeMsg) (tea.Model, tea.Cmd) {
 }
 
 func (m *model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	// Expanded /btw card scrolling takes precedence over main viewport scrolling
+	// when the card is visible, expanded, scrollable, and the input is empty.
+	if m.handleBtwScrollKey(msg.String()) {
+		return m, nil
+	}
+
 	// Conversation scrolling works in every state (idle, busy, confirming) and
 	// uses dedicated keys that do not collide with the input cursor or history.
 	if m.handleScrollKey(msg.String()) {
@@ -1674,6 +1703,10 @@ func (m *model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	if m.busy {
 		switch msg.String() {
 		case "esc":
+			if m.btwCancel != nil {
+				m.cancelBtw(true)
+				return m, nil
+			}
 			if m.sidebarCancel != nil {
 				m.cancelSidebar()
 				return m, nil
@@ -1712,10 +1745,17 @@ func (m *model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 				m.refreshSuggestions()
 				return m, nil
 			}
+			if m.handleBtwTab() {
+				return m, nil
+			}
 			if m.ptyToolCallID != "" {
 				return m, m.enterPtyFocus()
 			}
 			return m.handleBusyTab()
+		case "left", "right":
+			if m.handleBtwHistoryKey(msg.String()) {
+				return m, nil
+			}
 		case "ctrl+shift+m", "shift+tab", "ctrl+/",
 			reasoningKeyAlt, reasoningKeyMac, reasoningKeyCtrlShift,
 			yoloKeyAlt, yoloKeyMac:
@@ -1851,9 +1891,25 @@ func (m *model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.refreshSuggestions()
 			return m, nil
 		}
+		if m.handleBtwTab() {
+			return m, nil
+		}
+	case "left", "right":
+		if m.handleBtwHistoryKey(msg.String()) {
+			return m, nil
+		}
 	case "esc":
+		if m.btwCancel != nil {
+			m.cancelBtw(true)
+			return m, nil
+		}
 		if len(m.suggestions) > 0 {
 			m.clearSuggestions()
+			return m, nil
+		}
+		if m.btwVisible {
+			m.btwVisible = false
+			m.syncViewportContent()
 			return m, nil
 		}
 	case "enter":
@@ -1861,6 +1917,9 @@ func (m *model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		// consumed here so it never submits an empty message.
 		if m.titleAnnouncement != "" && !m.titleDismissed && strings.TrimSpace(m.input.Value()) == "" {
 			m.titleDismissed = true
+			return m, nil
+		}
+		if m.handleBtwEmptyEnter() {
 			return m, nil
 		}
 		return m.handleEnter()
@@ -1976,6 +2035,24 @@ func (m *model) handleEnter() (tea.Model, tea.Cmd) {
 	}
 	display := strings.TrimSpace(m.input.Value())
 	line := m.pastes.expand(display)
+	if question, ok := parseBtwCommand(line); ok {
+		m.history.record(line)
+		m.input.SetValue("")
+		m.pastes = newPasteStore()
+		m.clearSuggestions()
+		m.syncInputLayout()
+		return m.dispatchBtw(question)
+	}
+	if isCopyBtwCommand(line) {
+		if ans := m.btwAnswerForCopy(); ans != "" {
+			m.history.record(line)
+			m.input.SetValue("")
+			m.pastes = newPasteStore()
+			m.clearSuggestions()
+			m.syncInputLayout()
+			return m, m.copyToClipboard(ans)
+		}
+	}
 	if display != "" {
 		// The user moved on to the next message; the title announcement has
 		// served its purpose and must not linger as a stale status line.
@@ -1995,10 +2072,36 @@ func (m *model) handleEnter() (tea.Model, tea.Cmd) {
 // session state), so they are rejected with a brief notice. However, specific
 // safe slash commands (like /goal pause) can be executed concurrently.
 func (m *model) handleBusyEnter() (tea.Model, tea.Cmd) {
+	if m.suggestionIdx >= 0 && m.suggestionIdx < len(m.suggestions) {
+		s := m.suggestions[m.suggestionIdx]
+		m.acceptSuggestion(m.suggestionIdx)
+		if s.AppendSpace {
+			return m, nil
+		}
+	}
 	display := strings.TrimSpace(m.input.Value())
 	line := m.pastes.expand(display)
 	if display == "" {
+		m.handleBtwEmptyEnter()
 		return m, nil
+	}
+	if question, ok := parseBtwCommand(line); ok {
+		m.history.record(line)
+		m.input.SetValue("")
+		m.pastes = newPasteStore()
+		m.clearSuggestions()
+		m.syncInputLayout()
+		return m.dispatchBtw(question)
+	}
+	if isCopyBtwCommand(line) {
+		if ans := m.btwAnswerForCopy(); ans != "" {
+			m.history.record(line)
+			m.input.SetValue("")
+			m.pastes = newPasteStore()
+			m.clearSuggestions()
+			m.syncInputLayout()
+			return m, m.copyToClipboard(ans)
+		}
 	}
 	if strings.HasPrefix(display, "/") {
 		// Allow safe read-only or goal-pausing commands to run concurrently.
@@ -2041,6 +2144,7 @@ func isConcurrentSafeSlash(line string) bool {
 		// read is admitted.
 		l == "/scratchpad" || l == "/scratchpad show" ||
 		l == "/chat debug" ||
+		l == "/copy btw" ||
 		strings.HasPrefix(l, "/stats ")
 }
 
@@ -2993,6 +3097,7 @@ func (m *model) toolCardFor(ev ui.StreamEvent) *toolCard {
 // visible history instead of being appended beneath it. The static welcome
 // banner is preserved. The copy hint dies with the reply it pointed at.
 func (m *model) clearScrollbackBlocks() {
+	m.resetBtwSession()
 	m.blocks = nil
 	m.openResponseIdx = -1
 	m.copyHint = ""
@@ -3617,7 +3722,7 @@ func (m *model) bodyHeight() int {
 	if m.inline {
 		headerRows = 0
 	}
-	chrome := 5 + headerRows + m.suggestionRows() + m.statusRowRows() + m.activityRows() + separatorRows + (m.inputHeight() - 1)
+	chrome := 5 + headerRows + m.suggestionRows() + m.statusRowRows() + m.activityRows() + m.btwCardRows() + separatorRows + (m.inputHeight() - 1)
 	h := m.height - chrome
 	if h < 3 {
 		return 3

@@ -102,6 +102,10 @@ type managedSession struct {
 	rebuildPending       bool
 	leasedRoot           string
 	hostStateVal         string
+	sideQuestion         bool
+	parentSessionID      string
+	branchedFromPreview  string
+	branchedDuringTurn   bool
 	orphanTimer          *time.Timer
 	changesTimer         *time.Timer
 }
@@ -163,6 +167,12 @@ func newManagedSession(p sessionParams) *managedSession {
 		interactions:   make(map[string]*pendingInteraction),
 		leasedRoot:     p.leasedRoot,
 		hostStateVal:   p.hostState,
+	}
+	if p.eng != nil {
+		ms.sideQuestion = p.eng.SideQuestion
+		ms.parentSessionID = p.eng.ParentSessionID
+		ms.branchedFromPreview = p.eng.BranchedFromPreview
+		ms.branchedDuringTurn = p.eng.BranchedDuringTurn
 	}
 	if p.eng.Docs != nil {
 		ms.builtGlobalVer = p.eng.Docs.GlobalVersion()
@@ -291,6 +301,24 @@ func (ms *managedSession) setHostState(state string) {
 	ms.mu.Unlock()
 }
 
+func (ms *managedSession) isSideQuestion() bool {
+	if ms == nil {
+		return false
+	}
+	ms.mu.Lock()
+	defer ms.mu.Unlock()
+	return ms.sideQuestion
+}
+
+func (ms *managedSession) sideQuestionMeta() (sideQ bool, parentID, preview string, duringTurn bool) {
+	if ms == nil {
+		return false, "", "", false
+	}
+	ms.mu.Lock()
+	defer ms.mu.Unlock()
+	return ms.sideQuestion, ms.parentSessionID, ms.branchedFromPreview, ms.branchedDuringTurn
+}
+
 func (ms *managedSession) Handle() protocol.SessionHandle {
 	activeID := config.NormalizeProviderID(ms.eng.Runner.ActiveProviderID())
 	provLabel := config.ProviderDisplayID(activeID)
@@ -301,19 +329,24 @@ func (ms *managedSession) Handle() protocol.SessionHandle {
 			notice = genErr.Error()
 		}
 	}
+	sideQ, parentID, preview, duringTurn := ms.sideQuestionMeta()
 	return protocol.SessionHandle{
-		SessionID:         ms.id,
-		Root:              ms.eng.Root,
-		HostID:            ms.eng.Workspace.HostID,
-		Mode:              ms.eng.Runner.InteractionMode().String(),
-		Model:             ms.eng.Runner.Model(),
-		Provider:          provLabel,
-		Yolo:              ms.eng.Runner.ApprovalMode() == agent.ApprovalYolo,
-		NeedsOnboarding:   needsOnboarding,
-		Notice:            notice,
-		LoadedMemoryFiles: ms.eng.Runner.LoadedMemoryFiles(),
-		Status:            ms.statusSnapshot(),
-		LatestSeq:         ms.ring.LatestSeq(),
+		SessionID:           ms.id,
+		Root:                ms.eng.Root,
+		HostID:              ms.eng.Workspace.HostID,
+		Mode:                ms.eng.Runner.InteractionMode().String(),
+		Model:               ms.eng.Runner.Model(),
+		Provider:            provLabel,
+		Yolo:                ms.eng.Runner.ApprovalMode() == agent.ApprovalYolo,
+		NeedsOnboarding:     needsOnboarding,
+		Notice:              notice,
+		LoadedMemoryFiles:   ms.eng.Runner.LoadedMemoryFiles(),
+		Status:              ms.statusSnapshot(),
+		LatestSeq:           ms.ring.LatestSeq(),
+		SideQuestion:        sideQ,
+		ParentSessionID:     parentID,
+		BranchedFromPreview: preview,
+		BranchedDuringTurn:  duringTurn,
 	}
 }
 

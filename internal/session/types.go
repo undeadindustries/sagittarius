@@ -174,6 +174,15 @@ type MetadataRecord struct {
 	// Temporary marks a session record that must be deleted when its session
 	// closes. Pointer so /chat keep can write an explicit false.
 	Temporary *bool `json:"temporary,omitempty"`
+	// SideQuestion marks a /btw side-question fork. Pointer so session/promote
+	// can write an explicit false to promote it into a standalone main chat.
+	SideQuestion *bool `json:"sideQuestion,omitempty"`
+	// BranchedFromPreview holds a short excerpt of the parent conversation
+	// message at the fork point for origin-banner display.
+	BranchedFromPreview string `json:"branchedFromPreview,omitempty"`
+	// BranchedDuringTurn records whether the fork was created while the parent
+	// session had an active turn in progress.
+	BranchedDuringTurn bool `json:"branchedDuringTurn,omitempty"`
 }
 
 // SetRecord carries a $set metadata update appended mid-session.
@@ -241,6 +250,12 @@ type ConversationRecord struct {
 	Archived bool
 	// Temporary is true when the chat is marked for deletion on close.
 	Temporary bool
+	// SideQuestion is true when the session is an isolated /btw side question.
+	SideQuestion bool
+	// BranchedFromPreview is the parent message excerpt captured at fork time.
+	BranchedFromPreview string
+	// BranchedDuringTurn is true when the fork happened during an active parent turn.
+	BranchedDuringTurn bool
 	// LastCompaction is the latest surviving $compact checkpoint, or nil when
 	// the session has never been compacted (or was rewound past its marker).
 	LastCompaction *CompactionMarker
@@ -279,6 +294,14 @@ type SessionInfo struct {
 	// ParentSessionID links child records (subagents, evaluators, sidebars) to
 	// their parent so temporary sweeps can resolve the root ancestor.
 	ParentSessionID string
+	// Kind is the session kind ("main", "subagent", "evaluator", or "" for legacy).
+	Kind string
+	// SideQuestion is true when the session is an isolated /btw side question.
+	SideQuestion bool
+	// BranchedFromPreview is the parent message excerpt captured at fork time.
+	BranchedFromPreview string
+	// BranchedDuringTurn is true when the fork happened during an active parent turn.
+	BranchedDuringTurn bool
 	// Index is the 1-based position in the sorted list.
 	Index int
 }
