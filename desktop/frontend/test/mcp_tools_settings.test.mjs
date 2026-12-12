@@ -7,8 +7,11 @@ import {
   filterToolsByChip,
   isSecretPlaceholder,
   parseKVString,
+  renderMCPAndToolsTab,
   serializeKVPairs,
+  validateKVPairs,
 } from "../src/dialogs_mcp_tools.ts";
+import { rpc } from "../src/rpc.ts";
 
 test("parseKVString and serializeKVPairs handle empty input, = inside values, and secret placeholders", () => {
   assert.deepEqual(parseKVString(""), []);
@@ -182,6 +185,272 @@ test("filterSkillsAndAgents filters case-insensitively across name, description,
     ["reviewer"],
   );
   assert.deepEqual(filterSkillsAndAgents(items, "nonexistent"), []);
+});
+
+test("validateKVPairs rejects commas in values, = or , in keys, and missing keys, while allowing = in values", () => {
+  // Commas in env and header values would split or corrupt wire-format parsing.
+  const noProxyErr = validateKVPairs(
+    [{ key: "NO_PROXY", value: "localhost,127.0.0.1" }],
+    "Environment variables",
+  );
+  assert.ok(noProxyErr !== null, "expected NO_PROXY comma value to be rejected");
+  assert.match(noProxyErr, /Environment variables/);
+  assert.match(noProxyErr, /NO_PROXY/);
+  assert.match(noProxyErr, /comma/i);
+
+  const cacheControlErr = validateKVPairs(
+    [{ key: "Cache-Control", value: "max-age=60, s-maxage=120" }],
+    "HTTP headers",
+  );
+  assert.ok(cacheControlErr !== null, "expected Cache-Control comma value to be rejected");
+  assert.match(cacheControlErr, /HTTP headers/);
+  assert.match(cacheControlErr, /Cache-Control/);
+
+  // Keys containing '=' or ','.
+  const eqKeyErr = validateKVPairs([{ key: "FOO=BAR", value: "baz" }], "Environment variables");
+  assert.ok(eqKeyErr !== null, "expected key with = to be rejected");
+  assert.match(eqKeyErr, /FOO=BAR/);
+
+  const commaKeyErr = validateKVPairs([{ key: "X-A,X-B", value: "1" }], "HTTP headers");
+  assert.ok(commaKeyErr !== null, "expected key with , to be rejected");
+
+  // Non-empty value with empty key.
+  const missingKeyErr = validateKVPairs(
+    [
+      { key: "GOOD", value: "1" },
+      { key: "   ", value: "orphan-value" },
+    ],
+    "Environment variables",
+  );
+  assert.ok(missingKeyErr !== null, "expected empty key with value to be rejected");
+  assert.match(missingKeyErr, /row 2/);
+
+  // Valid pairs: '=' inside values, empty values, blank rows, and keychain placeholders.
+  assert.equal(
+    validateKVPairs(
+      [
+        { key: "FLAGS", value: "--foo=bar" },
+        { key: "TOKEN", value: "abc==" },
+        { key: "BASE_URL", value: "https://example.com/api?a=1&b=2" },
+        { key: "EMPTY_VAL", value: "" },
+        { key: "Authorization", value: "${secret:Authorization}" },
+        { key: "   ", value: "   " },
+      ],
+      "Environment variables",
+    ),
+    null,
+  );
+});
+
+class FakeElement {
+  constructor(tag) {
+    this.tagName = tag.toUpperCase();
+    this.className = "";
+    this.id = "";
+    this.textContent = "";
+    this.title = "";
+    this.value = "";
+    this.type = "";
+    this.placeholder = "";
+    this.disabled = false;
+    this.checked = false;
+    this.hidden = false;
+    this.open = false;
+    this.attrs = {};
+    this.children = [];
+    this.parentNode = null;
+    this.listeners = new Map();
+    this.classList = {
+      add: (...cls) => {
+        const set = new Set(this.className.split(/\s+/).filter(Boolean));
+        for (const c of cls) set.add(c);
+        this.className = Array.from(set).join(" ");
+      },
+      remove: (...cls) => {
+        const set = new Set(this.className.split(/\s+/).filter(Boolean));
+        for (const c of cls) set.delete(c);
+        this.className = Array.from(set).join(" ");
+      },
+      toggle: (c, force) => {
+        const set = new Set(this.className.split(/\s+/).filter(Boolean));
+        const shouldAdd = force !== undefined ? Boolean(force) : !set.has(c);
+        if (shouldAdd) set.add(c);
+        else set.delete(c);
+        this.className = Array.from(set).join(" ");
+        return shouldAdd;
+      },
+      contains: (c) => this.className.split(/\s+/).filter(Boolean).includes(c),
+    };
+  }
+  get firstChild() {
+    return this.children[0] ?? null;
+  }
+  setAttribute(k, v) {
+    this.attrs[k] = String(v);
+    if (k === "value") this.value = String(v);
+    if (k === "type") this.type = String(v);
+    if (k === "placeholder") this.placeholder = String(v);
+    if (k === "disabled") this.disabled = true;
+  }
+  getAttribute(k) {
+    return this.attrs[k] ?? null;
+  }
+  appendChild(child) {
+    if (child && typeof child === "object") child.parentNode = this;
+    this.children.push(child);
+    return child;
+  }
+  append(...nodes) {
+    for (const n of nodes) this.appendChild(n);
+  }
+  removeChild(child) {
+    const idx = this.children.indexOf(child);
+    if (idx >= 0) {
+      this.children.splice(idx, 1);
+      if (child && typeof child === "object") child.parentNode = null;
+    }
+    return child;
+  }
+  remove() {
+    if (this.parentNode) this.parentNode.removeChild(this);
+  }
+  addEventListener(type, fn) {
+    const list = this.listeners.get(type) ?? [];
+    list.push(fn);
+    this.listeners.set(type, list);
+  }
+  dispatchEvent(ev) {
+    const event = { target: this, preventDefault() {}, stopPropagation() {}, ...ev };
+    for (const fn of this.listeners.get(event.type) ?? []) {
+      fn(event);
+    }
+  }
+  click() {
+    if (this.disabled) return;
+    this.dispatchEvent({ type: "click" });
+  }
+  focus() {}
+  showModal() {
+    this.open = true;
+  }
+  close() {
+    this.open = false;
+    this.dispatchEvent({ type: "close" });
+  }
+  findAll(pred) {
+    const out = [];
+    const walk = (node) => {
+      if (!node || typeof node !== "object") return;
+      if (pred(node)) out.push(node);
+      for (const c of node.children ?? []) walk(c);
+    };
+    walk(this);
+    return out;
+  }
+}
+
+async function flushMicrotasks(turns = 8) {
+  for (let i = 0; i < turns; i += 1) {
+    await Promise.resolve();
+  }
+}
+
+test("openMCPServerModal blocks invalid Env and Header K/V pairs inline without wiping fields", async (t) => {
+  const prevDoc = globalThis.document;
+  const prevMcpList = rpc.mcpList;
+  const prevMcpSave = rpc.mcpSave;
+
+  const body = new FakeElement("body");
+  globalThis.document = {
+    body,
+    createElement: (tag) => new FakeElement(tag),
+    createTextNode: (txt) => ({ nodeType: 3, textContent: txt }),
+  };
+
+  const savedForms = [];
+  rpc.mcpList = async () => ({
+    projectAvailable: false,
+    servers: [],
+  });
+  rpc.mcpSave = async (params) => {
+    savedForms.push(params.form);
+    return { ok: true };
+  };
+
+  t.after(() => {
+    globalThis.document = prevDoc;
+    rpc.mcpList = prevMcpList;
+    rpc.mcpSave = prevMcpSave;
+  });
+
+  const container = new FakeElement("div");
+  await renderMCPAndToolsTab(container, "sess-1", "mcp");
+
+  const addServerBtn = container
+    .findAll((n) => n.tagName === "BUTTON" && n.textContent.includes("Add MCP Server"))
+    .at(0);
+  assert.ok(addServerBtn, "expected Add Server button");
+  addServerBtn.click();
+
+  const dlg = body.findAll((n) => n.tagName === "DIALOG").at(0);
+  assert.ok(dlg, "expected stacked MCP modal dialog");
+
+  const byId = (id) => dlg.findAll((n) => n.id === id).at(0);
+  const nameInput = byId("mcp-modal-name");
+  const transportSel = byId("mcp-modal-transport");
+  const cmdInput = byId("mcp-modal-cmd");
+  const urlInput = byId("mcp-modal-url");
+  const addEnvBtn = byId("mcp-modal-env-add");
+  const addHeaderBtn = byId("mcp-modal-headers-add");
+  const saveBtn = dlg.findAll((n) => n.tagName === "BUTTON" && n.textContent === "Save Server").at(0);
+  const errorBox = dlg.findAll((n) => n.attrs.role === "alert").at(0);
+
+  nameInput.value = "my-srv";
+  cmdInput.value = "npx";
+  addEnvBtn.click();
+
+  const envKey = dlg.findAll((n) => n.attrs["aria-label"] === "Environment Variables key").at(0);
+  const envVal = dlg.findAll((n) => n.attrs["aria-label"] === "Environment Variables value").at(0);
+  envKey.value = "NO_PROXY";
+  envVal.value = "localhost,127.0.0.1";
+
+  saveBtn.click();
+  await flushMicrotasks();
+
+  assert.equal(savedForms.length, 0, "rpc.mcpSave must not be called for comma in env value");
+  assert.equal(errorBox.classList.contains("d-none"), false, "inline error must be shown");
+  assert.match(errorBox.textContent, /NO_PROXY/);
+  assert.equal(nameInput.value, "my-srv", "fields must not be wiped on validation error");
+  assert.equal(envVal.value, "localhost,127.0.0.1");
+
+  // Switch to http and test comma in HTTP header value.
+  transportSel.value = "http";
+  transportSel.dispatchEvent({ type: "change" });
+  urlInput.value = "https://example.com/mcp";
+  addHeaderBtn.click();
+
+  const hdrKey = dlg.findAll((n) => n.attrs["aria-label"] === "HTTP Headers key").at(0);
+  const hdrVal = dlg.findAll((n) => n.attrs["aria-label"] === "HTTP Headers value").at(0);
+  hdrKey.value = "Cache-Control";
+  hdrVal.value = "max-age=60, s-maxage=120";
+
+  saveBtn.click();
+  await flushMicrotasks();
+
+  assert.equal(savedForms.length, 0, "rpc.mcpSave must not be called for comma in header value");
+  assert.equal(errorBox.classList.contains("d-none"), false);
+  assert.match(errorBox.textContent, /Cache-Control/);
+  assert.equal(urlInput.value, "https://example.com/mcp");
+  assert.equal(hdrVal.value, "max-age=60, s-maxage=120");
+
+  // Fix header to valid value containing '=' and save.
+  hdrKey.value = "X-Flags";
+  hdrVal.value = "--foo=bar";
+  saveBtn.click();
+  await flushMicrotasks();
+
+  assert.equal(savedForms.length, 1, "valid K/V pairs should save");
+  assert.equal(savedForms[0].headers, "X-Flags=--foo=bar");
 });
 
 test("dialogs_mcp_tools.ts adheres to CSP, XSS, em-dash, and strict-TS rules", () => {

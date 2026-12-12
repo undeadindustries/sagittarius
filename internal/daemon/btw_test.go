@@ -8,13 +8,16 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/undeadindustries/sagittarius/internal/daemon"
+	"github.com/undeadindustries/sagittarius/internal/prompt"
 	"github.com/undeadindustries/sagittarius/internal/session"
 	"github.com/undeadindustries/sagittarius/internal/storage"
 	pkgclient "github.com/undeadindustries/sagittarius/pkg/client"
@@ -600,5 +603,705 @@ func TestSessionForkTemporaryParentInheritsCleanup(t *testing.T) {
 		if strings.HasSuffix(e.Name(), ".jsonl") {
 			t.Fatalf("temporary session file left behind after close: %s", e.Name())
 		}
+	}
+}
+
+func TestSessionForkBrainRemoteProxiedSession(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+
+	var authMu sync.Mutex
+	var authHeaders []string
+	llm := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req chatCompletionReq
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		authMu.Lock()
+		authHeaders = append(authHeaders, r.Header.Get("Authorization"))
+		authMu.Unlock()
+
+		lastText := ""
+		if len(req.Messages) > 0 {
+			if s, ok := req.Messages[len(req.Messages)-1].Content.(string); ok {
+				lastText = s
+			}
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		flusher, _ := w.(http.Flusher)
+		if strings.Contains(lastText, "REMOTE_SIDE_Q") {
+			writeSSEChunk(w, flusher, "remote side answer", "")
+		} else {
+			writeSSEChunk(w, flusher, "remote parent answer", "")
+		}
+		writeSSEChunk(w, flusher, "", "stop")
+		_, _ = fmt.Fprint(w, "data: [DONE]\n\n")
+		flusher.Flush()
+	}))
+	defer llm.Close()
+
+	remoteHome := t.TempDir()
+	remoteWorkspace := filepath.Join(remoteHome, "work", "repo")
+	if err := os.MkdirAll(remoteWorkspace, 0o755); err != nil {
+		t.Fatalf("mkdir remote workspace: %v", err)
+	}
+	remoteSagDir := filepath.Join(remoteHome, ".sagittarius")
+	if err := os.MkdirAll(remoteSagDir, 0o700); err != nil {
+		t.Fatalf("mkdir remote .sagittarius: %v", err)
+	}
+	remoteSettings := fmt.Sprintf(`{
+  "sagittarius": {
+    "sessions": { "autoTitle": "off" },
+    "verify": { "autoCheckAfterWrite": false }
+  },
+  "providers": {
+    "active": "remote-prov",
+    "custom": {
+      "remote-prov": {
+        "displayName": "Remote vLLM",
+        "wireFormat": "openai-chat",
+        "baseUrl": %q,
+        "apiKeyEnvVar": "REMOTE_FORK_API_KEY",
+        "defaultModel": "qwen3-coder"
+      }
+    }
+  }
+}`, llm.URL+"/v1")
+	if err := os.WriteFile(filepath.Join(remoteSagDir, "settings.json"), []byte(remoteSettings), 0o600); err != nil {
+		t.Fatalf("write remote settings.json: %v", err)
+	}
+
+	sockDir := shortTempSocketDir(t)
+	remoteSock := filepath.Join(sockDir, "rem-fork.sock")
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable: %v", err)
+	}
+	remCmd := exec.CommandContext(ctx, exe, "--socket", remoteSock)
+	remCmd.Env = append(os.Environ(),
+		"SAGITTARIUS_DAEMON_TEST_ROLE=fake-remote-daemon",
+		"HOME="+remoteHome,
+		"SAGITTARIUS_HOME="+remoteHome,
+		"SAGITTARIUS_FORCE_FILE_STORAGE=true",
+		"REMOTE_FORK_API_KEY=sk-remote-fork-only",
+	)
+	remCmd.Stderr = os.Stderr
+	if err := remCmd.Start(); err != nil {
+		t.Fatalf("start remote daemon subprocess: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = remCmd.Process.Kill()
+		_ = remCmd.Wait()
+	})
+	waitForUnixSocket(t, remoteSock, 5*time.Second)
+
+	clientHome := t.TempDir()
+	t.Setenv("HOME", clientHome)
+	t.Setenv("SAGITTARIUS_HOME", clientHome)
+	t.Setenv("SAGITTARIUS_FORCE_FILE_STORAGE", "true")
+	seedDaemonSettingsWithURL(t, clientHome, llm.URL+"/v1")
+	t.Setenv("DAEMON_TEST_KEY", "sk-client-never-used")
+
+	envDump := filepath.Join(t.TempDir(), "ssh_env.json")
+	sshScript := installDaemonFakeSSH(t, t.TempDir(), remoteHome, envDump)
+
+	localSock := filepath.Join(sockDir, "loc-fork.sock")
+	localSrv, err := daemon.NewServer(daemon.ServerOptions{
+		SocketPath:        localSock,
+		SkipLoginShellEnv: true,
+		CoalesceWindow:    5 * time.Millisecond,
+		SSHBinary:         sshScript,
+		SSHBaseEnv:        os.Environ(),
+		BrainExtraArgs:    []string{"--socket", remoteSock},
+	})
+	if err != nil {
+		t.Fatalf("NewServer(local): %v", err)
+	}
+	srvCtx, srvCancel := context.WithCancel(ctx)
+	srvDone := make(chan struct{})
+	go func() {
+		defer close(srvDone)
+		_ = localSrv.ListenAndServe(srvCtx)
+	}()
+	t.Cleanup(func() {
+		srvCancel()
+		_ = localSrv.Close()
+		<-srvDone
+	})
+	waitForUnixSocket(t, localSock, 5*time.Second)
+
+	cli, _, err := pkgclient.DialOrStartDaemon(ctx, pkgclient.DialOptions{
+		SocketPath:    localSock,
+		ClientName:    "brain-remote-fork-test",
+		ClientVersion: "dev",
+	})
+	if err != nil {
+		t.Fatalf("DialOrStartDaemon(local): %v", err)
+	}
+	defer func() { _ = cli.Close() }()
+
+	brTrue := true
+	if _, err := cli.RemoteSave(ctx, protocol.RemoteSaveParams{
+		ID:                 "devbox",
+		SSH:                "alice@buildbox",
+		BrainRemoteEnabled: &brTrue,
+		GrantBrainConsent:  true,
+	}); err != nil {
+		t.Fatalf("RemoteSave: %v", err)
+	}
+
+	parent, err := cli.SessionNew(ctx, protocol.SessionNewParams{
+		HostID: "devbox",
+		Root:   remoteWorkspace,
+		Yolo:   true,
+	})
+	if err != nil {
+		t.Fatalf("SessionNew(brain-remote): %v", err)
+	}
+
+	parentDone := make(chan struct{}, 1)
+	unsubParent := cli.SubscribeSession(parent.SessionID, func(ev protocol.Event) {
+		if ev.Type == protocol.EventTurnDone {
+			select {
+			case parentDone <- struct{}{}:
+			default:
+			}
+		}
+	})
+	defer unsubParent()
+
+	if _, err := cli.SessionAttach(ctx, parent.SessionID, 0); err != nil {
+		t.Fatalf("SessionAttach(parent): %v", err)
+	}
+	if _, err := cli.Prompt(ctx, parent.SessionID, []protocol.ContentBlock{
+		{Type: protocol.ContentText, Text: "Parent remote question"},
+	}); err != nil {
+		t.Fatalf("Prompt(parent): %v", err)
+	}
+	select {
+	case <-parentDone:
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for brain-remote parent turn")
+	}
+
+	forkRes, err := cli.SessionFork(ctx, protocol.SessionForkParams{
+		ParentSessionID:       parent.SessionID,
+		SideQuestion:          true,
+		Title:                 "Remote Side Q",
+		AutoDenyConfirmations: true,
+	})
+	if err != nil {
+		t.Fatalf("SessionFork(brain-remote): %v", err)
+	}
+	child := forkRes.Session
+	if child.HostID != "devbox" || child.Status.HostID != "devbox" || !child.Status.BrainRemote {
+		t.Fatalf("forked brain-remote handle stamping = %+v, want HostID=devbox BrainRemote=true", child)
+	}
+	if !child.SideQuestion || child.ParentSessionID != parent.SessionID {
+		t.Fatalf("forked handle metadata = %+v, want SideQuestion=true ParentSessionID=%q", child, parent.SessionID)
+	}
+
+	childDone := make(chan struct{}, 1)
+	var childMu sync.Mutex
+	var childText strings.Builder
+	unsubChild := cli.SubscribeSession(child.SessionID, func(ev protocol.Event) {
+		switch ev.Type {
+		case protocol.EventText:
+			childMu.Lock()
+			childText.WriteString(ev.Text)
+			childMu.Unlock()
+		case protocol.EventTurnDone:
+			select {
+			case childDone <- struct{}{}:
+			default:
+			}
+		}
+	})
+	defer unsubChild()
+
+	if _, err := cli.SessionAttach(ctx, child.SessionID, 0); err != nil {
+		t.Fatalf("SessionAttach(child): %v", err)
+	}
+	if _, err := cli.Prompt(ctx, child.SessionID, []protocol.ContentBlock{
+		{Type: protocol.ContentText, Text: "REMOTE_SIDE_Q"},
+	}); err != nil {
+		t.Fatalf("Prompt(child): %v", err)
+	}
+	select {
+	case <-childDone:
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for brain-remote child turn")
+	}
+
+	childMu.Lock()
+	got := childText.String()
+	childMu.Unlock()
+	if !strings.Contains(got, "remote side answer") {
+		t.Fatalf("brain-remote forked child text = %q, want substring %q", got, "remote side answer")
+	}
+
+	authMu.Lock()
+	if len(authHeaders) < 2 {
+		t.Fatalf("expected >= 2 remote LLM requests, got %d", len(authHeaders))
+	}
+	for i, hdr := range authHeaders {
+		if hdr != "Bearer sk-remote-fork-only" {
+			t.Fatalf("LLM request %d Authorization = %q, want remote key", i, hdr)
+		}
+	}
+	authMu.Unlock()
+
+	sqList, err := cli.SessionListFiltered(ctx, protocol.SessionListParams{
+		HostID:          "devbox",
+		Root:            remoteWorkspace,
+		ParentSessionID: parent.SessionID,
+	})
+	if err != nil {
+		t.Fatalf("SessionListFiltered(brain-remote): %v", err)
+	}
+	if len(sqList.Sessions) != 1 || sqList.Sessions[0].SessionID != child.SessionID || sqList.Sessions[0].HostID != "devbox" {
+		t.Fatalf("brain-remote Side Questions list = %+v, want [%s on devbox]", sqList.Sessions, child.SessionID)
+	}
+}
+
+func TestSessionForkAutoDenyConfirmations(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("SAGITTARIUS_HOME", home)
+	t.Setenv("SAGITTARIUS_FORCE_FILE_STORAGE", "true")
+	t.Setenv("DAEMON_TEST_KEY", "test-secret")
+
+	var step atomic.Int32
+	var reqMu sync.Mutex
+	var toolResponses []string
+
+	llm := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Messages []struct {
+				Role    string `json:"role"`
+				Content any    `json:"content"`
+			} `json:"messages"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		for _, m := range body.Messages {
+			if m.Role == "tool" {
+				if s, ok := m.Content.(string); ok {
+					reqMu.Lock()
+					toolResponses = append(toolResponses, s)
+					reqMu.Unlock()
+				}
+			}
+		}
+
+		w.Header().Set("Content-Type", "text/event-stream")
+		flusher, _ := w.(http.Flusher)
+		emit := func(chunk map[string]any) {
+			b, _ := json.Marshal(chunk)
+			_, _ = fmt.Fprintf(w, "data: %s\n\n", b)
+			flusher.Flush()
+		}
+
+		switch step.Add(1) {
+		case 1:
+			// First tool call: read-only shell command (`pwd`) must succeed without prompting.
+			args, _ := json.Marshal(map[string]string{"command": "pwd"})
+			emit(toolCallChunk("call-ro-shell", "run_shell_command", string(args)))
+		case 2:
+			// Second tool call: mutating write_file must be auto-denied without prompting.
+			args, _ := json.Marshal(map[string]string{"file_path": "denied.txt", "content": "nope"})
+			emit(toolCallChunk("call-rw-write", "write_file", string(args)))
+		default:
+			writeSSEChunk(w, flusher, "done inspecting", "")
+			writeSSEChunk(w, flusher, "", "stop")
+		}
+		_, _ = fmt.Fprint(w, "data: [DONE]\n\n")
+		flusher.Flush()
+	}))
+	defer llm.Close()
+
+	seedDaemonSettingsWithURL(t, home, llm.URL+"/v1")
+
+	srv, err := daemon.NewServer(daemon.ServerOptions{
+		SkipLoginShellEnv: true,
+		CoalesceWindow:    5 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	defer func() { _ = srv.Close() }()
+
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	cli := newTestDaemonClient(t, ctx, srv)
+
+	repo, err := storage.CanonicalRoot(t.TempDir())
+	if err != nil {
+		t.Fatalf("CanonicalRoot: %v", err)
+	}
+
+	parent, err := cli.SessionNew(ctx, protocol.SessionNewParams{Root: repo})
+	if err != nil {
+		t.Fatalf("SessionNew: %v", err)
+	}
+
+	forkRes, err := cli.SessionFork(ctx, protocol.SessionForkParams{
+		ParentSessionID:       parent.SessionID,
+		SideQuestion:          true,
+		AutoDenyConfirmations: true,
+	})
+	if err != nil {
+		t.Fatalf("SessionFork: %v", err)
+	}
+	child := forkRes.Session
+
+	var (
+		evMu        sync.Mutex
+		confirmReqs int
+		shellResult *protocol.Event
+		writeResult *protocol.Event
+		childDone   = make(chan struct{}, 1)
+	)
+	unsub := cli.SubscribeSession(child.SessionID, func(ev protocol.Event) {
+		evMu.Lock()
+		switch ev.Type {
+		case protocol.EventInteractionRequest:
+			confirmReqs++
+		case protocol.EventToolResult:
+			cp := ev
+			switch ev.ToolName {
+			case "run_shell_command":
+				shellResult = &cp
+			case "write_file":
+				writeResult = &cp
+			}
+		case protocol.EventTurnDone:
+			select {
+			case childDone <- struct{}{}:
+			default:
+			}
+		}
+		evMu.Unlock()
+	})
+	defer unsub()
+
+	if _, err := cli.SessionAttach(ctx, child.SessionID, 0); err != nil {
+		t.Fatalf("SessionAttach: %v", err)
+	}
+	if _, err := cli.Prompt(ctx, child.SessionID, []protocol.ContentBlock{
+		{Type: protocol.ContentText, Text: "check pwd then try write"},
+	}); err != nil {
+		t.Fatalf("Prompt: %v", err)
+	}
+	select {
+	case <-childDone:
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for AutoDenyConfirmations turn")
+	}
+
+	evMu.Lock()
+	gotConfirms := confirmReqs
+	gotShell := shellResult
+	gotWrite := writeResult
+	evMu.Unlock()
+
+	if gotConfirms != 0 {
+		t.Fatalf("emitted %d EventInteractionRequest events, want 0", gotConfirms)
+	}
+	if gotShell == nil || gotShell.IsError {
+		t.Fatalf("VerdictReadOnly shell tool result = %+v, want allowed (IsError=false)", gotShell)
+	}
+	if gotWrite == nil || !gotWrite.IsError {
+		t.Fatalf("write_file tool result = %+v, want auto-denied (IsError=true)", gotWrite)
+	}
+	if _, statErr := os.Stat(filepath.Join(repo, "denied.txt")); !os.IsNotExist(statErr) {
+		t.Fatalf("denied.txt was written despite AutoDenyConfirmations (statErr=%v)", statErr)
+	}
+	reqMu.Lock()
+	sawAutoDenyMsg := false
+	for _, r := range toolResponses {
+		if strings.Contains(r, "side question (/btw) cannot prompt for tool approval") {
+			sawAutoDenyMsg = true
+			break
+		}
+	}
+	reqMu.Unlock()
+	if !sawAutoDenyMsg {
+		t.Fatalf("expected auto-deny reason in tool responses, got %v", toolResponses)
+	}
+}
+
+func TestSessionForkCleansOrphanHistoryOnOpenError(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("SAGITTARIUS_HOME", home)
+	t.Setenv("SAGITTARIUS_FORCE_FILE_STORAGE", "true")
+	t.Setenv("DAEMON_TEST_KEY", "test-secret")
+
+	llm := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		flusher, _ := w.(http.Flusher)
+		writeSSEChunk(w, flusher, "parent reply", "")
+		writeSSEChunk(w, flusher, "", "stop")
+		_, _ = fmt.Fprint(w, "data: [DONE]\n\n")
+		flusher.Flush()
+	}))
+	defer llm.Close()
+	seedDaemonSettingsWithURL(t, home, llm.URL+"/v1")
+
+	srv, err := daemon.NewServer(daemon.ServerOptions{
+		SkipLoginShellEnv: true,
+		CoalesceWindow:    5 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	defer func() { _ = srv.Close() }()
+
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	cli := newTestDaemonClient(t, ctx, srv)
+
+	repo, err := storage.CanonicalRoot(t.TempDir())
+	if err != nil {
+		t.Fatalf("CanonicalRoot: %v", err)
+	}
+
+	parent, err := cli.SessionNew(ctx, protocol.SessionNewParams{Root: repo})
+	if err != nil {
+		t.Fatalf("SessionNew: %v", err)
+	}
+	parentDone := make(chan struct{}, 1)
+	unsub := cli.SubscribeSession(parent.SessionID, func(ev protocol.Event) {
+		if ev.Type == protocol.EventTurnDone {
+			select {
+			case parentDone <- struct{}{}:
+			default:
+			}
+		}
+	})
+	defer unsub()
+
+	if _, err := cli.SessionAttach(ctx, parent.SessionID, 0); err != nil {
+		t.Fatalf("SessionAttach: %v", err)
+	}
+	if _, err := cli.Prompt(ctx, parent.SessionID, []protocol.ContentBlock{
+		{Type: protocol.ContentText, Text: "seed parent history"},
+	}); err != nil {
+		t.Fatalf("Prompt: %v", err)
+	}
+	select {
+	case <-parentDone:
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for parent turn")
+	}
+
+	chatsDir, err := session.ChatsDir(repo)
+	if err != nil {
+		t.Fatalf("ChatsDir: %v", err)
+	}
+	countJSONL := func() []string {
+		entries, rErr := os.ReadDir(chatsDir)
+		if rErr != nil {
+			t.Fatalf("ReadDir(%s): %v", chatsDir, rErr)
+		}
+		var names []string
+		for _, e := range entries {
+			if strings.HasSuffix(e.Name(), ".jsonl") {
+				names = append(names, e.Name())
+			}
+		}
+		return names
+	}
+	before := countJSONL()
+	if len(before) != 1 {
+		t.Fatalf("expected 1 parent jsonl before fork error, got %v", before)
+	}
+
+	// Remove the workspace root so WriteHistoryWithMeta succeeds into chatsDir
+	// and s.openManagedSession fails on storage.CanonicalRoot(repo).
+	if err := os.RemoveAll(repo); err != nil {
+		t.Fatalf("RemoveAll(%s): %v", repo, err)
+	}
+
+	if _, err := cli.SessionFork(ctx, protocol.SessionForkParams{
+		ParentSessionID: parent.SessionID,
+		SideQuestion:    true,
+		Title:           "Should not orphan",
+	}); err == nil {
+		t.Fatal("expected SessionFork to fail after workspace removal, got nil")
+	}
+
+	after := countJSONL()
+	if len(after) != 1 || after[0] != before[0] {
+		t.Fatalf("orphaned JSONL left in chatsDir after fork failure: before=%v after=%v", before, after)
+	}
+}
+
+func TestSessionPromotePersistenceFailurePreservesRunnerState(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("chmod read-only does not block root")
+	}
+
+	home := t.TempDir()
+	t.Setenv("SAGITTARIUS_HOME", home)
+	t.Setenv("SAGITTARIUS_FORCE_FILE_STORAGE", "true")
+	t.Setenv("DAEMON_TEST_KEY", "test-secret")
+
+	var reqMu sync.Mutex
+	var lastSystem string
+	llm := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req chatCompletionReq
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		for _, m := range req.Messages {
+			if m.Role == "system" {
+				if s, ok := m.Content.(string); ok {
+					reqMu.Lock()
+					lastSystem = s
+					reqMu.Unlock()
+				}
+			}
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		flusher, _ := w.(http.Flusher)
+		writeSSEChunk(w, flusher, "ok", "")
+		writeSSEChunk(w, flusher, "", "stop")
+		_, _ = fmt.Fprint(w, "data: [DONE]\n\n")
+		flusher.Flush()
+	}))
+	defer llm.Close()
+	seedDaemonSettingsWithURL(t, home, llm.URL+"/v1")
+
+	srv, err := daemon.NewServer(daemon.ServerOptions{
+		SkipLoginShellEnv: true,
+		CoalesceWindow:    5 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	defer func() { _ = srv.Close() }()
+
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	cli := newTestDaemonClient(t, ctx, srv)
+
+	repo, err := storage.CanonicalRoot(t.TempDir())
+	if err != nil {
+		t.Fatalf("CanonicalRoot: %v", err)
+	}
+
+	parent, err := cli.SessionNew(ctx, protocol.SessionNewParams{Root: repo})
+	if err != nil {
+		t.Fatalf("SessionNew: %v", err)
+	}
+	parentDone := make(chan struct{}, 1)
+	unsubParent := cli.SubscribeSession(parent.SessionID, func(ev protocol.Event) {
+		if ev.Type == protocol.EventTurnDone {
+			select {
+			case parentDone <- struct{}{}:
+			default:
+			}
+		}
+	})
+	defer unsubParent()
+
+	if _, err := cli.SessionAttach(ctx, parent.SessionID, 0); err != nil {
+		t.Fatalf("SessionAttach(parent): %v", err)
+	}
+	if _, err := cli.Prompt(ctx, parent.SessionID, []protocol.ContentBlock{
+		{Type: protocol.ContentText, Text: "parent turn"},
+	}); err != nil {
+		t.Fatalf("Prompt(parent): %v", err)
+	}
+	<-parentDone
+
+	forkRes, err := cli.SessionFork(ctx, protocol.SessionForkParams{
+		ParentSessionID: parent.SessionID,
+		SideQuestion:    true,
+		Title:           "Read-only jsonl child",
+	})
+	if err != nil {
+		t.Fatalf("SessionFork: %v", err)
+	}
+	child := forkRes.Session
+
+	chatsDir, err := session.ChatsDir(repo)
+	if err != nil {
+		t.Fatalf("ChatsDir: %v", err)
+	}
+	entries, err := os.ReadDir(chatsDir)
+	if err != nil {
+		t.Fatalf("ReadDir: %v", err)
+	}
+	var childFile string
+	for _, e := range entries {
+		if strings.Contains(e.Name(), child.SessionID[:8]) && strings.HasSuffix(e.Name(), ".jsonl") {
+			childFile = filepath.Join(chatsDir, e.Name())
+			break
+		}
+	}
+	if childFile == "" {
+		t.Fatalf("could not locate child JSONL for %s in %s", child.SessionID, chatsDir)
+	}
+	if err := os.Chmod(childFile, 0o400); err != nil {
+		t.Fatalf("Chmod(0400): %v", err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(childFile, 0o600) })
+
+	if _, err := cli.SessionPromote(ctx, child.SessionID); err == nil {
+		t.Fatal("expected SessionPromote to fail when child JSONL is read-only")
+	}
+
+	// Restore file permissions so the next turn records cleanly, then confirm the
+	// live Runner still carries SideQuestionSuffix and SideQuestion=true.
+	if err := os.Chmod(childFile, 0o600); err != nil {
+		t.Fatalf("Chmod(0600): %v", err)
+	}
+
+	snap, err := cli.SessionSnapshotWithParams(ctx, protocol.SessionSnapshotParams{
+		SessionID:      child.SessionID,
+		OmitTranscript: true,
+	})
+	if err != nil {
+		t.Fatalf("SessionSnapshot(child): %v", err)
+	}
+	if !snap.Session.SideQuestion {
+		t.Fatal("child SessionHandle.SideQuestion became false after failed promote")
+	}
+
+	childDone := make(chan struct{}, 1)
+	unsubChild := cli.SubscribeSession(child.SessionID, func(ev protocol.Event) {
+		if ev.Type == protocol.EventTurnDone {
+			select {
+			case childDone <- struct{}{}:
+			default:
+			}
+		}
+	})
+	defer unsubChild()
+
+	if _, err := cli.SessionAttach(ctx, child.SessionID, 0); err != nil {
+		t.Fatalf("SessionAttach(child): %v", err)
+	}
+	if _, err := cli.Prompt(ctx, child.SessionID, []protocol.ContentBlock{
+		{Type: protocol.ContentText, Text: "still a side question?"},
+	}); err != nil {
+		t.Fatalf("Prompt(child): %v", err)
+	}
+	select {
+	case <-childDone:
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for child turn")
+	}
+
+	reqMu.Lock()
+	gotSystem := lastSystem
+	reqMu.Unlock()
+	if !strings.Contains(gotSystem, prompt.SideQuestionSuffix()) {
+		t.Fatalf("live Runner lost SideQuestionSuffix after failed promote:\n%s", gotSystem)
 	}
 }

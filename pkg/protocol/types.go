@@ -222,10 +222,11 @@ type SessionResumeParams struct {
 // SessionForkParams forks an existing session into an isolated child session
 // (for example a /btw Side Question).
 type SessionForkParams struct {
-	ParentSessionID     string `json:"parentSessionId"`
-	SideQuestion        bool   `json:"sideQuestion,omitempty"`
-	Title               string `json:"title,omitempty"`
-	BranchedFromPreview string `json:"branchedFromPreview,omitempty"`
+	ParentSessionID       string `json:"parentSessionId"`
+	SideQuestion          bool   `json:"sideQuestion,omitempty"`
+	Title                 string `json:"title,omitempty"`
+	BranchedFromPreview   string `json:"branchedFromPreview,omitempty"`
+	AutoDenyConfirmations bool   `json:"autoDenyConfirmations,omitempty"`
 }
 
 // SessionForkResult returns the handle for the newly forked session.

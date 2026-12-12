@@ -5228,6 +5228,9 @@
     "SessionForkParams": {
       "additionalProperties": false,
       "properties": {
+        "autoDenyConfirmations": {
+          "type": "boolean"
+        },
         "branchedFromPreview": {
           "type": "string"
         },

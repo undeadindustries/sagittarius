@@ -57,19 +57,20 @@ func (e pendingEntry) slotKey() string {
 	case pendingKindModel:
 		return "model"
 	case pendingKindPrompt:
-		return "prompt"
+		return fmt.Sprintf("prompt:%s", e.scope.String())
 	case pendingKindModelSetting:
 		return fmt.Sprintf(
-			"modelSetting:%s:%s:%s",
+			"modelSetting:%s:%s:%s:%s",
 			config.NormalizeProviderID(e.providerID),
 			strings.TrimSpace(e.model),
 			strings.TrimSpace(e.key),
+			e.scope.String(),
 		)
 	case pendingKindModeRoute:
 		if e.resetAll {
 			return fmt.Sprintf("modeRoute:%s:*:%s", e.target, e.scope.String())
 		}
-		return fmt.Sprintf("modeRoute:%s:%s", e.target, e.slot)
+		return fmt.Sprintf("modeRoute:%s:%s:%s", e.target, e.slot, e.scope.String())
 	default:
 		return ""
 	}

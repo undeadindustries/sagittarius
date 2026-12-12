@@ -391,8 +391,9 @@ func (a *AttachedApp) AskBtw(ctx context.Context, question string) (<-chan ui.St
 	}
 
 	forkRes, err := a.client.SessionFork(ctx, protocol.SessionForkParams{
-		ParentSessionID: a.sessionID,
-		SideQuestion:    true,
+		ParentSessionID:       a.sessionID,
+		SideQuestion:          true,
+		AutoDenyConfirmations: true,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("fork side question: %w", err)

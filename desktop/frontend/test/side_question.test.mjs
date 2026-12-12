@@ -1,5 +1,8 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
+import * as esbuild from "esbuild";
 import { shouldShowContentColumn } from "../src/panel_layout.ts";
 import {
   FILES_TAB_ID,
@@ -19,6 +22,7 @@ import {
   formatWorkedForSummary,
   groupSideQuestionTurns,
 } from "../src/side_question_model.ts";
+import { handleSideQuestionRootKeydown } from "../src/side_question_tab.ts";
 import {
   classifySlashBehavior,
   decodeComposerDraftText,
@@ -218,4 +222,145 @@ test("PanelTabStore setTabTitle, replaceBtwTabs, breadcrumbs, and layout support
   assert.ok(store.findTab(fileTabId("src/app.ts")), "File tab must stay intact");
   assert.ok(store.findTab(planTabId("docs/plans/p.md")), "Plan tab must stay intact");
   assert.equal(store.findTab(btwTabId("s1")), undefined);
+});
+
+async function loadBundledHelpers() {
+  const out = await esbuild.build({
+    stdin: {
+      contents: `
+        export { buildSessionListFilteredParams } from "./rpc.ts";
+        export { recordDeferredParentBtwTab } from "./workspace.ts";
+      `,
+      resolveDir: fileURLToPath(new URL("../src", import.meta.url)),
+      loader: "ts",
+    },
+    bundle: true,
+    write: false,
+    format: "esm",
+    treeShaking: true,
+    target: ["es2022"],
+    logLevel: "silent",
+  });
+  const code = out.outputFiles[0].text;
+  return import(`data:text/javascript;base64,${Buffer.from(code).toString("base64")}`);
+}
+
+const { buildSessionListFilteredParams, recordDeferredParentBtwTab } = await loadBundledHelpers();
+
+test("buildSessionListFilteredParams forwards hostId and parentSessionId without undefined keys", () => {
+  const both = buildSessionListFilteredParams("/srv/repo", "", "parent-1", "ssh-prod");
+  assert.deepEqual(both, {
+    root: "/srv/repo",
+    scope: "",
+    parentSessionId: "parent-1",
+    hostId: "ssh-prod",
+  });
+
+  const localOnly = buildSessionListFilteredParams("/local/repo", "", "parent-1", "");
+  assert.deepEqual(localOnly, {
+    root: "/local/repo",
+    scope: "",
+    parentSessionId: "parent-1",
+  });
+  assert.equal("hostId" in localOnly, false);
+
+  const hostOnly = buildSessionListFilteredParams("/srv/repo", "all", "", "ssh-prod");
+  assert.deepEqual(hostOnly, {
+    root: "/srv/repo",
+    scope: "all",
+    hostId: "ssh-prod",
+  });
+  assert.equal("parentSessionId" in hostOnly, false);
+
+  const wsSrc = readFileSync(new URL("../src/workspace.ts", import.meta.url), "utf8");
+  assert.match(
+    wsSrc,
+    /rpc\.sessionList\(root,\s*"",\s*parentSessionId,\s*hostId\)/,
+    "hydrateSessionSideQuestions must forward hostId for remote SSH workspaces",
+  );
+});
+
+test("handleSideQuestionRootKeydown contains Escape inside docked SideQuestionTab unless a dialog is open", () => {
+  const mkEvent = (key) => {
+    let prevented = false;
+    let stopped = false;
+    return {
+      key,
+      preventDefault() {
+        prevented = true;
+      },
+      stopPropagation() {
+        stopped = true;
+      },
+      get prevented() {
+        return prevented;
+      },
+      get stopped() {
+        return stopped;
+      },
+    };
+  };
+
+  const escNoDialog = mkEvent("Escape");
+  assert.equal(handleSideQuestionRootKeydown(escNoDialog, false), true);
+  assert.equal(escNoDialog.prevented, true);
+  assert.equal(escNoDialog.stopped, true);
+
+  const escWithDialog = mkEvent("Escape");
+  assert.equal(handleSideQuestionRootKeydown(escWithDialog, true), false);
+  assert.equal(escWithDialog.prevented, false);
+  assert.equal(escWithDialog.stopped, false);
+
+  const enterEv = mkEvent("Enter");
+  assert.equal(handleSideQuestionRootKeydown(enterEv, false), false);
+  assert.equal(enterEv.prevented, false);
+  assert.equal(enterEv.stopped, false);
+
+  const tabSrc = readFileSync(new URL("../src/side_question_tab.ts", import.meta.url), "utf8");
+  assert.match(
+    tabSrc,
+    /rootEl\.addEventListener\("keydown",\s*\(ev:\s*KeyboardEvent\)\s*=>\s*\{\s*handleSideQuestionRootKeydown\(ev,\s*Boolean\(document\.querySelector\("dialog\[open\]"\)\)\);/,
+    "SideQuestionTab rootEl must contain Escape keydown events",
+  );
+});
+
+test("recordDeferredParentBtwTab preserves background-forked tabs for inactive parent sessions", () => {
+  const stateMap = new Map();
+
+  recordDeferredParentBtwTab(stateMap, "parent-a", "sq-1");
+  assert.deepEqual(stateMap.get("parent-a"), {
+    openKeys: ["sq-1"],
+    activeKey: "sq-1",
+  });
+
+  recordDeferredParentBtwTab(stateMap, "parent-a", "sq-2");
+  assert.deepEqual(stateMap.get("parent-a"), {
+    openKeys: ["sq-1", "sq-2"],
+    activeKey: "sq-2",
+  });
+
+  // Duplicate key moves activeKey without duplicating openKeys.
+  recordDeferredParentBtwTab(stateMap, "parent-a", "sq-1");
+  assert.deepEqual(stateMap.get("parent-a"), {
+    openKeys: ["sq-1", "sq-2"],
+    activeKey: "sq-1",
+  });
+
+  // Ignores empty parentSessionId or key.
+  recordDeferredParentBtwTab(stateMap, "", "sq-3");
+  recordDeferredParentBtwTab(stateMap, "parent-b", "");
+  assert.equal(stateMap.has(""), false);
+  assert.equal(stateMap.has("parent-b"), false);
+
+  const wsSrc = readFileSync(new URL("../src/workspace.ts", import.meta.url), "utf8");
+  assert.match(
+    wsSrc,
+    /if\s*\(this\.activeSessionId === parentSessionId\)\s*\{\s*this\.openSideQuestionTabInPanel\(rec,\s*false\);\s*\}\s*else\s*\{\s*recordDeferredParentBtwTab\(this\.parentBtwTabState,\s*parentSessionId,\s*rec\.key\);/,
+    "handleBtwSubmission must guard openSideQuestionTabInPanel against session switches during sessionFork",
+  );
+  assert.match(
+    wsSrc,
+    /if\s*\(rec\.sessionView === null && rec\.sessionId !== ""\)\s*\{\s*await this\.hydrateLiveSideQuestion\(rec,\s*\{\s*silent:\s*true\s*\}\);/,
+    "copyLatestSideQuestionAnswer must lazily hydrate saved unhydrated Side Questions",
+  );
 });

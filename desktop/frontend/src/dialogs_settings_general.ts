@@ -1,6 +1,7 @@
 // General Settings tab: Providers-aligned header, live search + Modified filter,
 // collapsible category cards, in-place row patching, and per-kind validation.
 
+import { confirmAction } from "./confirm.ts";
 import { btn, clearNode, el, formatError } from "./dom.ts";
 import { rpc } from "./rpc.ts";
 import type { SettingValueRow, SettingsGetResult } from "./types.ts";
@@ -246,6 +247,15 @@ interface CategorySummaryRefs {
   modBadge: HTMLElement;
 }
 
+interface RefreshRowOptions {
+  key: string;
+  nextVersion: number;
+  statusText: string;
+  fallbackPatch: (prev: SettingValueRow) => SettingValueRow;
+  reqSeq: number;
+  reqScope: GeneralSettingsScope;
+}
+
 /**
  * Renders the redesigned General Settings tab with Providers-aligned header,
  * search + Modified filter toolbar, collapsible category cards, and in-place
@@ -268,6 +278,7 @@ export async function renderGeneralSettingsTab(
   let query = "";
   let onlyModified = false;
   let loadSeq = 0;
+  let switchingScope = false;
 
   const categoryOpenState = new Map<string, boolean>();
   const dirtyDrafts = new Map<string, string>();
@@ -278,15 +289,37 @@ export async function renderGeneralSettingsTab(
 
   clearNode(container);
 
+  const switchScope = async (nextScope: GeneralSettingsScope): Promise<void> => {
+    if (switchingScope) return;
+    if (scope === nextScope) return;
+    if (nextScope === "project" && !projectAvailable) return;
+    if (dirtyDrafts.size > 0) {
+      switchingScope = true;
+      try {
+        const discard = await confirmAction({
+          title: "Discard unsaved changes?",
+          body: "You have unsaved setting edits in this scope. Switch scopes and discard them?",
+          confirmLabel: "Discard",
+          danger: true,
+        });
+        if (!discard) return;
+      } finally {
+        switchingScope = false;
+      }
+    }
+    if (scope === nextScope) return;
+    if (nextScope === "project" && !projectAvailable) return;
+    scope = nextScope;
+    dirtyDrafts.clear();
+    await loadScope();
+  };
+
   // Persistent shell: header, toolbar, error slot, and category list host.
   const globalScopeBtn = btn(
     "Global",
     "sag-prov-scope-btn",
     () => {
-      if (scope === "global") return;
-      scope = "global";
-      dirtyDrafts.clear();
-      void loadScope();
+      void switchScope("global");
     },
     { "aria-pressed": "true" },
   );
@@ -294,10 +327,7 @@ export async function renderGeneralSettingsTab(
     "Project",
     "sag-prov-scope-btn",
     () => {
-      if (!projectAvailable || scope === "project") return;
-      scope = "project";
-      dirtyDrafts.clear();
-      void loadScope();
+      void switchScope("project");
     },
     { "aria-pressed": "false", disabled: "disabled" },
   );
@@ -420,26 +450,28 @@ export async function renderGeneralSettingsTab(
     }
   };
 
-  const refreshRowInPlace = async (
-    key: string,
-    nextVersion: number,
-    statusText: string,
-    fallbackPatch: (prev: SettingValueRow) => SettingValueRow,
-  ): Promise<void> => {
+  const refreshRowInPlace = async (opts: RefreshRowOptions): Promise<void> => {
+    const { key, nextVersion, statusText, fallbackPatch, reqSeq, reqScope } = opts;
+    if (reqSeq !== loadSeq || reqScope !== scope) return;
     version = nextVersion;
-    let updatedRow: SettingValueRow | undefined;
+    let fresh: SettingsGetResult | null = null;
 
     try {
-      const fresh = await rpc.settingsGet(scope, root, scope === "project" ? hostId : "");
+      fresh = await rpc.settingsGet(reqScope, root, reqScope === "project" ? hostId : "");
+    } catch {
+      // Fallback to local patch below if silent refresh fails after a successful write.
+    }
+
+    if (reqSeq !== loadSeq || reqScope !== scope) return;
+
+    if (fresh) {
       version = fresh.version;
       projectAvailable = fresh.projectAvailable;
       rows = fresh.rows;
-      updatedRow = rows.find((r) => r.key === key);
-    } catch {
-      // Fallback to local patch if silent refresh fails after a successful write.
+    } else {
       rows = rows.map((r) => (r.key === key ? fallbackPatch(r) : r));
-      updatedRow = rows.find((r) => r.key === key);
     }
+    const updatedRow = rows.find((r) => r.key === key);
 
     syncScopeButtons();
     syncFilterButtons();
@@ -521,9 +553,7 @@ export async function renderGeneralSettingsTab(
         if (isGlobalOnlyInProject) {
           items.push(
             btn("Switch to Global", "btn btn-sm btn-link p-0 text-decoration-none", () => {
-              scope = "global";
-              dirtyDrafts.clear();
-              void loadScope();
+              void switchScope("global");
             }),
           );
         }
@@ -547,22 +577,31 @@ export async function renderGeneralSettingsTab(
         let resetBtn: HTMLButtonElement | undefined;
         if (row.definedHere) {
           resetBtn = btn("Reset", "btn btn-sm btn-outline-secondary", () => {
+            const reqSeq = loadSeq;
+            const reqScope = scope;
             checkbox.disabled = true;
             if (resetBtn) resetBtn.disabled = true;
             void rpc
               .settingsClear({
-                scope,
+                scope: reqScope,
                 root,
                 ...hostField,
                 key,
                 ifVersion: version,
               })
               .then((res) =>
-                refreshRowInPlace(key, res.version, "Reset", (prev) => ({
-                  ...prev,
-                  value: "",
-                  definedHere: false,
-                })),
+                refreshRowInPlace({
+                  key,
+                  nextVersion: res.version,
+                  statusText: "Reset",
+                  fallbackPatch: (prev) => ({
+                    ...prev,
+                    value: "",
+                    definedHere: false,
+                  }),
+                  reqSeq,
+                  reqScope,
+                }),
               )
               .catch((e) => {
                 checkbox.disabled = false;
@@ -576,12 +615,14 @@ export async function renderGeneralSettingsTab(
         }
 
         checkbox.addEventListener("change", () => {
+          const reqSeq = loadSeq;
+          const reqScope = scope;
           const nextVal = checkbox.checked ? "true" : "false";
           checkbox.disabled = true;
           if (resetBtn) resetBtn.disabled = true;
           void rpc
             .settingsSet({
-              scope,
+              scope: reqScope,
               root,
               ...hostField,
               key,
@@ -589,11 +630,18 @@ export async function renderGeneralSettingsTab(
               ifVersion: version,
             })
             .then((res) =>
-              refreshRowInPlace(key, res.version, "Saved", (prev) => ({
-                ...prev,
-                value: nextVal,
-                definedHere: true,
-              })),
+              refreshRowInPlace({
+                key,
+                nextVersion: res.version,
+                statusText: "Saved",
+                fallbackPatch: (prev) => ({
+                  ...prev,
+                  value: nextVal,
+                  definedHere: true,
+                }),
+                reqSeq,
+                reqScope,
+              }),
             )
             .catch((e) => {
               checkbox.checked = curBool;
@@ -635,22 +683,31 @@ export async function renderGeneralSettingsTab(
         let resetBtn: HTMLButtonElement | undefined;
         if (row.definedHere) {
           resetBtn = btn("Reset", "btn btn-sm btn-outline-secondary", () => {
+            const reqSeq = loadSeq;
+            const reqScope = scope;
             sel.disabled = true;
             if (resetBtn) resetBtn.disabled = true;
             void rpc
               .settingsClear({
-                scope,
+                scope: reqScope,
                 root,
                 ...hostField,
                 key,
                 ifVersion: version,
               })
               .then((res) =>
-                refreshRowInPlace(key, res.version, "Reset", (prev) => ({
-                  ...prev,
-                  value: "",
-                  definedHere: false,
-                })),
+                refreshRowInPlace({
+                  key,
+                  nextVersion: res.version,
+                  statusText: "Reset",
+                  fallbackPatch: (prev) => ({
+                    ...prev,
+                    value: "",
+                    definedHere: false,
+                  }),
+                  reqSeq,
+                  reqScope,
+                }),
               )
               .catch((e) => {
                 sel.disabled = false;
@@ -664,12 +721,14 @@ export async function renderGeneralSettingsTab(
         }
 
         sel.addEventListener("change", () => {
+          const reqSeq = loadSeq;
+          const reqScope = scope;
           const nextVal = sel.value;
           sel.disabled = true;
           if (resetBtn) resetBtn.disabled = true;
           void rpc
             .settingsSet({
-              scope,
+              scope: reqScope,
               root,
               ...hostField,
               key,
@@ -677,11 +736,18 @@ export async function renderGeneralSettingsTab(
               ifVersion: version,
             })
             .then((res) =>
-              refreshRowInPlace(key, res.version, "Saved", (prev) => ({
-                ...prev,
-                value: nextVal,
-                definedHere: true,
-              })),
+              refreshRowInPlace({
+                key,
+                nextVersion: res.version,
+                statusText: "Saved",
+                fallbackPatch: (prev) => ({
+                  ...prev,
+                  value: nextVal,
+                  definedHere: true,
+                }),
+                reqSeq,
+                reqScope,
+              }),
             )
             .catch((e) => {
               sel.value = effectiveChoice;
@@ -753,23 +819,33 @@ export async function renderGeneralSettingsTab(
           inp.focus();
           return;
         }
+        const reqSeq = loadSeq;
+        const reqScope = scope;
         showStatus("", false);
         setBusy(true);
         try {
           const res = await rpc.settingsSet({
-            scope,
+            scope: reqScope,
             root,
             ...hostField,
             key,
             value: validation.value,
             ifVersion: version,
           });
+          if (reqSeq !== loadSeq || reqScope !== scope) return;
           dirtyDrafts.delete(key);
-          await refreshRowInPlace(key, res.version, "Saved", (prev) => ({
-            ...prev,
-            value: isSecret ? "" : validation.value,
-            ...(isSecret ? { statusText: "stored securely" } : { definedHere: true }),
-          }));
+          await refreshRowInPlace({
+            key,
+            nextVersion: res.version,
+            statusText: "Saved",
+            fallbackPatch: (prev) => ({
+              ...prev,
+              value: isSecret ? "" : validation.value,
+              ...(isSecret ? { statusText: "stored securely" } : { definedHere: true }),
+            }),
+            reqSeq,
+            reqScope,
+          });
         } catch (e) {
           setBusy(false);
           const msg = formatError(e);
@@ -785,29 +861,34 @@ export async function renderGeneralSettingsTab(
           isSecret ? "Clear" : "Reset",
           "btn btn-sm btn-outline-secondary",
           () => {
+            const reqSeq = loadSeq;
+            const reqScope = scope;
             showStatus("", false);
             setBusy(true);
             void rpc
               .settingsClear({
-                scope,
+                scope: reqScope,
                 root,
                 ...hostField,
                 key,
                 ifVersion: version,
               })
               .then((res) => {
+                if (reqSeq !== loadSeq || reqScope !== scope) return;
                 dirtyDrafts.delete(key);
-                return refreshRowInPlace(
+                return refreshRowInPlace({
                   key,
-                  res.version,
-                  isSecret ? "Cleared" : "Reset",
-                  (prev) => ({
+                  nextVersion: res.version,
+                  statusText: isSecret ? "Cleared" : "Reset",
+                  fallbackPatch: (prev) => ({
                     ...prev,
                     value: "",
                     definedHere: false,
                     ...(isSecret ? { statusText: "not set" } : {}),
                   }),
-                );
+                  reqSeq,
+                  reqScope,
+                });
               })
               .catch((e) => {
                 setBusy(false);

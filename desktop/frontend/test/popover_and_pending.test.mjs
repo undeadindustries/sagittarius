@@ -11,6 +11,7 @@ async function loadPendingHelpers() {
   const out = await esbuild.build({
     stdin: {
       contents: `export {
+        isEffectivePopoverModel,
         isMidTurnModeInvoke,
         matchesPendingProvider,
         promptResetLabelForScope,
@@ -33,6 +34,7 @@ async function loadPendingHelpers() {
 }
 
 const {
+  isEffectivePopoverModel,
   isMidTurnModeInvoke,
   matchesPendingProvider,
   promptResetLabelForScope,
@@ -338,4 +340,116 @@ test("workspace.ts never calls clearNode(this.statusFooterEl) and styles.css def
   assert.match(css, /\.sag-pending-pill\s*\{/);
   assert.match(css, /\.sag-mode-pill\.is-pending\s*\{/);
   assert.match(css, /\[data-sag-theme="greyscale"\]\s+\.sag-pending-pill/);
+});
+
+test("isEffectivePopoverModel detects mid-turn switch back to Turn-1 model from effort submenu", () => {
+  const modelsData = {
+    currentProviderId: "gemini-apikey",
+    currentModel: "gemini-2.5-pro",
+    models: [
+      {
+        providerId: "gemini-apikey",
+        displayId: "gemini",
+        model: "gemini-2.5-pro",
+      },
+      {
+        providerId: "anthropic",
+        displayId: "anthropic",
+        model: "claude-opus-4-6",
+      },
+      {
+        providerId: "gemini-vertex",
+        displayId: "vertex",
+        model: "gemini-2.5-pro",
+      },
+    ],
+  };
+
+  // Without pending model: Turn-1 model is current, other models are not.
+  assert.equal(
+    isEffectivePopoverModel(
+      modelsData,
+      { mode: "agent" },
+      { providerId: "gemini-apikey", model: "gemini-2.5-pro" },
+    ),
+    true,
+  );
+  assert.equal(
+    isEffectivePopoverModel(
+      modelsData,
+      { mode: "agent" },
+      { providerId: "anthropic", model: "claude-opus-4-6" },
+    ),
+    false,
+  );
+
+  // Mid-turn with Model B staged: Turn-1 Model A is NOT current, so picking an
+  // effort on Model A must run modelsSelect to stage Model A back before modelsSetting.
+  const stagedBStatus = {
+    mode: "agent",
+    pending: { provider: "anthropic", model: "claude-opus-4-6" },
+  };
+  assert.equal(
+    isEffectivePopoverModel(
+      modelsData,
+      stagedBStatus,
+      { providerId: "gemini-apikey", model: "gemini-2.5-pro" },
+    ),
+    false,
+  );
+  assert.equal(
+    isEffectivePopoverModel(
+      modelsData,
+      stagedBStatus,
+      { providerId: "anthropic", model: "claude-opus-4-6" },
+    ),
+    true,
+  );
+
+  // Disambiguates duplicate model IDs across providers via displayId.
+  const stagedVertexStatus = {
+    mode: "agent",
+    pending: { provider: "vertex", model: "gemini-2.5-pro" },
+  };
+  assert.equal(
+    isEffectivePopoverModel(
+      modelsData,
+      stagedVertexStatus,
+      { providerId: "gemini-apikey", model: "gemini-2.5-pro" },
+    ),
+    false,
+  );
+  assert.equal(
+    isEffectivePopoverModel(
+      modelsData,
+      stagedVertexStatus,
+      { providerId: "gemini-vertex", model: "gemini-2.5-pro" },
+    ),
+    true,
+  );
+});
+
+test("styles.css splits greyscale progress bar vendor pseudo-elements into separate rules", () => {
+  const css = readFileSync(new URL("../src/styles.css", import.meta.url), "utf8");
+  assert.doesNotMatch(
+    css,
+    /::-(webkit|moz)-[a-z-]+\s*,/,
+    "vendor pseudo-elements must not be comma-combined or WebKit/Gecko drops the entire rule",
+  );
+  for (const variant of ["ok", "warn", "danger"]) {
+    assert.match(
+      css,
+      new RegExp(
+        `\\[data-sag-theme="greyscale"\\]\\s+\\.sag-mem-progress-${variant}::-webkit-progress-value\\s*\\{`,
+      ),
+      `missing separate webkit rule for greyscale .sag-mem-progress-${variant}`,
+    );
+    assert.match(
+      css,
+      new RegExp(
+        `\\[data-sag-theme="greyscale"\\]\\s+\\.sag-mem-progress-${variant}::-moz-progress-bar\\s*\\{`,
+      ),
+      `missing separate moz rule for greyscale .sag-mem-progress-${variant}`,
+    );
+  }
 });

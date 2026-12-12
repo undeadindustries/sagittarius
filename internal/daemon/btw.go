@@ -3,13 +3,17 @@ package daemon
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"log/slog"
+	"os"
 	"strings"
 
 	"github.com/undeadindustries/sagittarius/internal/agent"
 	"github.com/undeadindustries/sagittarius/internal/config"
 	"github.com/undeadindustries/sagittarius/internal/engine"
 	"github.com/undeadindustries/sagittarius/internal/session"
+	"github.com/undeadindustries/sagittarius/internal/storage"
 	"github.com/undeadindustries/sagittarius/pkg/protocol"
 	"github.com/undeadindustries/sagittarius/pkg/protocol/jsonrpc"
 )
@@ -29,6 +33,33 @@ func (s *Server) handleSessionFork(ctx context.Context, raw json.RawMessage) (an
 	parentID := strings.TrimSpace(in.ParentSessionID)
 	if parentID == "" {
 		return nil, &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: "parentSessionId is required"}
+	}
+
+	if ps := s.lookupProxiedSession(parentID); ps != nil {
+		if ps.peer == nil || ps.peer.cli == nil || !ps.peer.alive() {
+			return nil, &jsonrpc.RPCError{
+				Code:    protocol.ErrCodeHostUnavailable,
+				Message: fmt.Sprintf("brain-remote host %q is disconnected", ps.ws.HostID),
+			}
+		}
+		fwd := in
+		fwd.ParentSessionID = ps.id
+		res, err := ps.peer.cli.SessionFork(ctx, fwd)
+		if err != nil {
+			return nil, err
+		}
+		ws := ps.ws
+		if res.Session.Root != "" {
+			if resolvedWs, wErr := storage.NewRemoteWorkspace(ws.HostID, res.Session.Root); wErr == nil {
+				ws = resolvedWs
+			}
+		}
+		_, _ = storage.ProjectSlug(ws.Key())
+		childPS, err := s.ensureProxiedSession(ctx, ps.peer, res.Session, ws)
+		if err != nil {
+			return nil, fmt.Errorf("session/fork: attach proxied child: %w", err)
+		}
+		return protocol.SessionForkResult{Session: childPS.Handle()}, nil
 	}
 
 	s.mu.Lock()
@@ -69,21 +100,22 @@ func (s *Server) handleSessionFork(ctx context.Context, raw json.RawMessage) (an
 	newID := engine.NewSessionID()
 
 	openParams := openManagedParams{
-		sessionID:           newID,
-		root:                root,
-		hostID:              hostID,
-		mode:                parentMS.eng.Runner.InteractionMode().String(),
-		model:               modelOverride,
-		approval:            string(approvalMode),
-		yolo:                approvalMode == agent.ApprovalYolo,
-		readOnly:            parentMS.eng.Runner.ReadOnlyActive(),
-		temporary:           temporary,
-		sideQuestion:        in.SideQuestion,
-		parentSessionID:     parentRecordID,
-		branchedFromPreview: preview,
-		branchedDuringTurn:  snap.BranchedDuringTurn,
-		initialHistory:      snap.Messages,
-		initialSummary:      title,
+		sessionID:             newID,
+		root:                  root,
+		hostID:                hostID,
+		mode:                  parentMS.eng.Runner.InteractionMode().String(),
+		model:                 modelOverride,
+		approval:              string(approvalMode),
+		yolo:                  approvalMode == agent.ApprovalYolo,
+		readOnly:              parentMS.eng.Runner.ReadOnlyActive(),
+		temporary:             temporary,
+		sideQuestion:          in.SideQuestion,
+		parentSessionID:       parentRecordID,
+		branchedFromPreview:   preview,
+		branchedDuringTurn:    snap.BranchedDuringTurn,
+		initialHistory:        snap.Messages,
+		initialSummary:        title,
+		autoDenyConfirmations: in.AutoDenyConfirmations,
 	}
 
 	// Pre-write the forked JSONL file with full metadata when there are
@@ -92,6 +124,7 @@ func (s *Server) handleSessionFork(ctx context.Context, raw json.RawMessage) (an
 	// and 0-message forks open directly via NewRecorderWithConfig (because
 	// session.Selector skips 0-message and temporary files, and temporary
 	// cleanup requires Recorder.tempIDs to be registered).
+	var writtenPath string
 	if len(snap.Messages) > 0 && !temporary {
 		chatsDir, err := session.ChatsDir(wsKey)
 		if err != nil {
@@ -113,23 +146,30 @@ func (s *Server) handleSessionFork(ctx context.Context, raw json.RawMessage) (an
 			BranchedDuringTurn:  snap.BranchedDuringTurn,
 			SessionGrants:       parentMS.eng.Runner.SessionGrants(),
 		}
-		if _, err := session.WriteHistoryWithMeta(chatsDir, meta, snap.Messages); err != nil {
+		path, err := session.WriteHistoryWithMeta(chatsDir, meta, snap.Messages)
+		if err != nil {
 			return nil, fmt.Errorf("session/fork: write forked history: %w", err)
 		}
+		writtenPath = path
 		openParams.resume = newID
 		openParams.temporary = false
 	}
 
 	childMS, _, err := s.openManagedSession(ctx, openParams)
 	if err != nil {
+		if writtenPath != "" {
+			if rmErr := os.Remove(writtenPath); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+				slog.Warn("session/fork: remove orphaned forked history failed", "path", writtenPath, "err", rmErr)
+			}
+		}
 		return nil, err
 	}
 	return protocol.SessionForkResult{Session: childMS.Handle()}, nil
 }
 
 // handleSessionPromote promotes an idle Side Question into a standalone main
-// conversation: it removes the read-only side-question system prompt suffix,
-// persists sideQuestion=false to the JSONL metadata stream, and updates the
+// conversation: it persists sideQuestion=false to the JSONL metadata stream,
+// removes the read-only side-question system prompt suffix, and updates the
 // live handle so default session/list includes it.
 func (s *Server) handleSessionPromote(_ context.Context, raw json.RawMessage) (any, error) {
 	var in protocol.SessionPromoteParams
@@ -141,12 +181,12 @@ func (s *Server) handleSessionPromote(_ context.Context, raw json.RawMessage) (a
 		return nil, err
 	}
 	if err := ms.withIdleOp(func() error {
-		ms.eng.Runner.SetSideQuestion(false)
 		if rec := ms.eng.Recorder(); rec != nil {
 			if err := rec.SetSideQuestion(false); err != nil {
 				return fmt.Errorf("session/promote: persist metadata: %w", err)
 			}
 		}
+		ms.eng.Runner.SetSideQuestion(false)
 		ms.mu.Lock()
 		ms.sideQuestion = false
 		ms.mu.Unlock()

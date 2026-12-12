@@ -101,6 +101,23 @@ function toolStatusGlyph(state: "running" | "done" | "error"): string {
 }
 
 /**
+ * Stops `Escape` keydown events inside a docked Side Question tab from bubbling
+ * to the main workspace handler (which cancels the active main turn) unless a
+ * modal `<dialog open>` is currently open.
+ */
+export function handleSideQuestionRootKeydown(
+  ev: Pick<KeyboardEvent, "key" | "preventDefault" | "stopPropagation">,
+  hasOpenDialog: boolean,
+): boolean {
+  if (ev.key === "Escape" && !hasOpenDialog) {
+    ev.preventDefault();
+    ev.stopPropagation();
+    return true;
+  }
+  return false;
+}
+
+/**
  * Right-panel tab controller for an isolated Side Question (/btw) thread.
  * Calling `dispose()` detaches only DOM and timers; it never cancels or deletes
  * the underlying forked session.
@@ -306,10 +323,7 @@ export class SideQuestionTab implements PanelBodyTab {
       this.insertTextAtSelection(escaped);
     });
     this.composerInputEl.addEventListener("keydown", (ev: KeyboardEvent) => {
-      if (ev.key === "Escape") {
-        // Never bubble Escape to the main workspace handler that cancels the main turn.
-        ev.preventDefault();
-        ev.stopPropagation();
+      if (handleSideQuestionRootKeydown(ev, Boolean(document.querySelector("dialog[open]")))) {
         return;
       }
       if (ev.key === "Enter" && !ev.shiftKey && !ev.isComposing) {
@@ -341,6 +355,9 @@ export class SideQuestionTab implements PanelBodyTab {
       className: "sag-btw-tab",
       attrs: { "aria-label": "Side Question" },
     }, [headerEl, this.originEl, this.scrollEl, footerEl]);
+    rootEl.addEventListener("keydown", (ev: KeyboardEvent) => {
+      handleSideQuestionRootKeydown(ev, Boolean(document.querySelector("dialog[open]")));
+    });
     this.rootEl = rootEl;
 
     container.appendChild(rootEl);

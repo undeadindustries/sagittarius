@@ -14,7 +14,8 @@ import type {
   SystemPromptPresetItem,
 } from "./types.ts";
 
-export const DEFAULT_MAX_CUSTOM_PROMPT_BYTES = 32_768;
+// Matches internal/customprompt.MaxPromptBytes and bridge.MaxPromptFileBytes (64 KiB).
+export const DEFAULT_MAX_CUSTOM_PROMPT_BYTES = 65_536;
 const MAX_CUSTOM_PROMPT_NAME_LEN = 48;
 const HOOKS_FILTER_THRESHOLD = 5;
 const UTF8_ENCODER = new TextEncoder();
@@ -940,22 +941,26 @@ async function renderMemorySubTab(
       compacting = true;
       compactBtn.disabled = true;
       compactBtn.textContent = "Compacting...";
-      void rpc
-        .memoryMutate({ sessionId, action: "compactPreview", scope: addScope })
-        .then((res) => {
+      void (async () => {
+        let flashMsg = "";
+        let isErr = false;
+        try {
+          const res = await rpc.memoryMutate({
+            sessionId,
+            action: "compactPreview",
+            scope: addScope,
+          });
           pendingCompactPreview = res.info ?? "";
-          const msg = "Compaction preview ready below. Review and Apply or Discard.";
-          notify(msg);
-          return load(msg);
-        })
-        .catch((err: unknown) => {
-          const msg = formatError(err);
-          notify(msg, true);
-          return load(msg, true);
-        })
-        .finally(() => {
+          flashMsg = "Compaction preview ready below. Review and Apply or Discard.";
+        } catch (err: unknown) {
+          flashMsg = formatError(err);
+          isErr = true;
+        } finally {
           compacting = false;
-        });
+        }
+        notify(flashMsg, isErr);
+        await load(flashMsg, isErr);
+      })();
     });
     compactBtn.disabled = compacting;
 

@@ -651,3 +651,132 @@ func TestSlashCopyBtwAndBtwFallback(t *testing.T) {
 		t.Fatalf("/copy btw command metadata = %+v, want MidTurn=true", copyBtw)
 	}
 }
+
+type writeAttemptGenerator struct {
+	mu       sync.Mutex
+	calls    int
+	reqs     []*provider.GenerateRequest
+	filePath string
+}
+
+func (g *writeAttemptGenerator) GenerateContentStream(_ context.Context, req *provider.GenerateRequest) (<-chan provider.StreamResponse, error) {
+	g.mu.Lock()
+	g.calls++
+	callNum := g.calls
+	g.reqs = append(g.reqs, req)
+	fp := g.filePath
+	g.mu.Unlock()
+
+	ch := make(chan provider.StreamResponse, 2)
+	if callNum == 1 {
+		ch <- provider.StreamResponse{
+			ToolCalls: []provider.ToolCall{{
+				ID:   "call-write-1",
+				Name: tools.WriteFileToolName,
+				Args: map[string]any{
+					tools.ParamFilePath:         fp,
+					tools.WriteFileParamContent: "must not be written",
+				},
+			}},
+			Done: true,
+		}
+	} else {
+		ch <- provider.StreamResponse{TextDelta: "write blocked", Done: true}
+	}
+	close(ch)
+	return ch, nil
+}
+
+func TestAskBtwInheritsReadOnlyPosture(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name         string
+		approvalMode ApprovalMode
+		grants       []string
+	}{
+		{
+			name:         "readonly on with ApprovalYolo hard-denies write_file",
+			approvalMode: ApprovalYolo,
+		},
+		{
+			name:         "readonly on with ApprovalAutoEdit hard-denies write_file",
+			approvalMode: ApprovalAutoEdit,
+		},
+		{
+			name:         "readonly on with write_file session grant hard-denies write_file",
+			approvalMode: ApprovalDefault,
+			grants:       []string{tools.WriteFileToolName},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			dir := t.TempDir()
+			childGen := &writeAttemptGenerator{filePath: "blocked.txt"}
+
+			runner, err := NewRunner(RunnerConfig{
+				Generator:            &fakeGenerator{},
+				Model:                "test-model",
+				WorkDir:              dir,
+				ApprovalMode:         tc.approvalMode,
+				InitialMode:          modes.ModeAgent,
+				InitialSessionGrants: tc.grants,
+				Interactive:          false,
+				SubagentGenerator: func(context.Context, *config.Settings) (provider.ContentGenerator, error) {
+					return childGen, nil
+				},
+			})
+			if err != nil {
+				t.Fatalf("NewRunner: %v", err)
+			}
+			defer func() { _ = runner.Close() }()
+
+			if err := runner.SetReadOnly(true); err != nil {
+				t.Fatalf("SetReadOnly(true): %v", err)
+			}
+
+			stream, err := runner.AskBtw(t.Context(), "create blocked.txt")
+			if err != nil {
+				t.Fatalf("AskBtw: %v", err)
+			}
+
+			var sawToolError bool
+			for ev := range stream {
+				if ev.Type == ui.StreamError {
+					t.Fatalf("unexpected StreamError: %v", ev.Err)
+				}
+				if ev.Type == ui.StreamToolResult && ev.ToolName == tools.WriteFileToolName && ev.IsError {
+					sawToolError = true
+				}
+			}
+
+			if !sawToolError {
+				t.Fatal("expected write_file StreamToolResult with IsError=true under /readonly on")
+			}
+			if _, statErr := os.Stat(filepath.Join(dir, "blocked.txt")); !os.IsNotExist(statErr) {
+				t.Fatalf("blocked.txt was created despite /readonly on (statErr=%v)", statErr)
+			}
+
+			childGen.mu.Lock()
+			reqs := childGen.reqs
+			childGen.mu.Unlock()
+			if len(reqs) < 2 {
+				t.Fatalf("child generator saw %d requests, want >= 2", len(reqs))
+			}
+			var gotErr string
+			for _, msg := range reqs[1].Messages {
+				for _, p := range msg.Parts {
+					if p.FunctionResponse != nil && p.FunctionResponse.Name == tools.WriteFileToolName {
+						gotErr, _ = p.FunctionResponse.Response["error"].(string)
+					}
+				}
+			}
+			if !strings.Contains(strings.ToLower(gotErr), "read-only") {
+				t.Fatalf("write_file FunctionResponse error = %q, want read-only denial", gotErr)
+			}
+		})
+	}
+}

@@ -6,8 +6,11 @@ import {
   describeSlotMetadata,
   filterPickerModels,
   parseSubagentEnablementSummary,
+  renderModelsSettingsTab,
+  renderModesAndSubagentsTab,
   resolveReasoningEffortDefaultLabel,
 } from "../src/dialogs_models_modes.ts";
+import { rpc } from "../src/rpc.ts";
 
 test("resolveReasoningEffortDefaultLabel prioritizes global override in project scope over model default", () => {
   // Regression check for dialogs.ts:1196: project scope must show global override
@@ -164,6 +167,368 @@ test("filterPickerModels matches multi-token queries across provider and model f
     ["gemini-2.5-pro"],
   );
   assert.deepEqual(filterPickerModels(models, "nonexistent-model"), []);
+});
+
+class FakeElement {
+  constructor(tag) {
+    this.tagName = tag.toUpperCase();
+    this.className = "";
+    this.id = "";
+    this.textContent = "";
+    this.title = "";
+    this.value = "";
+    this.type = "";
+    this.disabled = false;
+    this.checked = false;
+    this.hidden = false;
+    this.open = false;
+    this.attrs = {};
+    this.children = [];
+    this.parentNode = null;
+    this.listeners = new Map();
+    this.classList = {
+      add: (...cls) => {
+        const set = new Set(this.className.split(/\s+/).filter(Boolean));
+        for (const c of cls) set.add(c);
+        this.className = Array.from(set).join(" ");
+      },
+      remove: (...cls) => {
+        const set = new Set(this.className.split(/\s+/).filter(Boolean));
+        for (const c of cls) set.delete(c);
+        this.className = Array.from(set).join(" ");
+      },
+      toggle: (c, force) => {
+        const set = new Set(this.className.split(/\s+/).filter(Boolean));
+        const shouldAdd = force !== undefined ? Boolean(force) : !set.has(c);
+        if (shouldAdd) set.add(c);
+        else set.delete(c);
+        this.className = Array.from(set).join(" ");
+        return shouldAdd;
+      },
+      contains: (c) => this.className.split(/\s+/).filter(Boolean).includes(c),
+    };
+  }
+  get firstChild() {
+    return this.children[0] ?? null;
+  }
+  setAttribute(k, v) {
+    this.attrs[k] = String(v);
+    if (k === "value") this.value = String(v);
+    if (k === "type") this.type = String(v);
+    if (k === "disabled") this.disabled = true;
+  }
+  getAttribute(k) {
+    return this.attrs[k] ?? null;
+  }
+  appendChild(child) {
+    if (child && typeof child === "object") child.parentNode = this;
+    this.children.push(child);
+    return child;
+  }
+  append(...nodes) {
+    for (const n of nodes) this.appendChild(n);
+  }
+  removeChild(child) {
+    const idx = this.children.indexOf(child);
+    if (idx >= 0) {
+      this.children.splice(idx, 1);
+      if (child && typeof child === "object") child.parentNode = null;
+    }
+    return child;
+  }
+  remove() {
+    if (this.parentNode) this.parentNode.removeChild(this);
+  }
+  addEventListener(type, fn) {
+    const list = this.listeners.get(type) ?? [];
+    list.push(fn);
+    this.listeners.set(type, list);
+  }
+  dispatchEvent(ev) {
+    let defaultPrevented = false;
+    let propagationStopped = false;
+    const event = {
+      target: this,
+      ...ev,
+      get defaultPrevented() {
+        return defaultPrevented;
+      },
+      get propagationStopped() {
+        return propagationStopped;
+      },
+      preventDefault() {
+        defaultPrevented = true;
+      },
+      stopPropagation() {
+        propagationStopped = true;
+      },
+    };
+    for (const fn of this.listeners.get(event.type) ?? []) {
+      fn(event);
+    }
+    return event;
+  }
+  click() {
+    if (this.disabled) return;
+    this.dispatchEvent({ type: "click" });
+  }
+  focus() {
+    if (globalThis.document) {
+      globalThis.document.activeElement = this;
+    }
+    this.dispatchEvent({ type: "focus" });
+  }
+  scrollIntoView() {}
+  showModal() {
+    this.open = true;
+  }
+  close() {
+    this.open = false;
+    this.dispatchEvent({ type: "close" });
+  }
+  findAll(pred) {
+    const out = [];
+    const walk = (node) => {
+      if (!node || typeof node !== "object") return;
+      if (pred(node)) out.push(node);
+      for (const c of node.children ?? []) walk(c);
+    };
+    walk(this);
+    return out;
+  }
+}
+
+async function flushMicrotasks(turns = 8) {
+  for (let i = 0; i < turns; i += 1) {
+    await Promise.resolve();
+  }
+}
+
+test("route picker modal only intercepts Enter on searchInput and syncs focusIndex on option focus", async (t) => {
+  const prevDoc = globalThis.document;
+  const prevModesGet = rpc.modesGet;
+  const prevModesSet = rpc.modesSet;
+  const prevMemoryGet = rpc.memoryGet;
+
+  const body = new FakeElement("body");
+  globalThis.document = {
+    body,
+    activeElement: null,
+    createElement: (tag) => new FakeElement(tag),
+    createTextNode: (txt) => ({ nodeType: 3, textContent: txt }),
+  };
+
+  const modeWrites = [];
+  rpc.modesGet = async () => ({
+    projectAvailable: false,
+    modes: [{ slot: "plan", provider: "", model: "" }],
+    subagents: [],
+    activeModels: [
+      { providerId: "anthropic", displayId: "anthropic", model: "claude-sonnet-4-6" },
+      { providerId: "gemini-apikey", displayId: "gemini", model: "gemini-2.5-pro" },
+    ],
+  });
+  rpc.memoryGet = async () => ({
+    projectAvailable: false,
+    readOnly: false,
+    usage: [],
+    entries: [],
+    constraints: [],
+  });
+  rpc.modesSet = async (params) => {
+    modeWrites.push(params);
+    return { ok: true };
+  };
+
+  t.after(() => {
+    globalThis.document = prevDoc;
+    rpc.modesGet = prevModesGet;
+    rpc.modesSet = prevModesSet;
+    rpc.memoryGet = prevMemoryGet;
+  });
+
+  const container = new FakeElement("div");
+  await renderModesAndSubagentsTab(container, "sess-1", "modes");
+
+  const openPicker = () => {
+    const changeBtn = container
+      .findAll((n) => n.tagName === "BUTTON" && n.textContent === "Change")
+      .at(0);
+    assert.ok(changeBtn, "expected Change button for mode slot");
+    changeBtn.click();
+    const dlg = body.findAll((n) => n.tagName === "DIALOG").at(-1);
+    assert.ok(dlg, "expected route picker dialog");
+    return dlg;
+  };
+
+  // 1. Pressing Enter on Cancel or Close must NOT be intercepted by dlg's keydown listener.
+  const dlg1 = openPicker();
+  const cancelBtn = dlg1.findAll((n) => n.tagName === "BUTTON" && n.textContent === "Cancel").at(0);
+  const closeBtn = dlg1.findAll((n) => n.tagName === "BUTTON" && n.textContent === "Close").at(0);
+  assert.ok(cancelBtn && closeBtn);
+
+  const cancelEnter = dlg1.dispatchEvent({ type: "keydown", key: "Enter", target: cancelBtn });
+  assert.equal(cancelEnter.defaultPrevented, false, "Enter on Cancel must not be intercepted");
+  const closeEnter = dlg1.dispatchEvent({ type: "keydown", key: "Enter", target: closeBtn });
+  assert.equal(closeEnter.defaultPrevented, false, "Enter on Close must not be intercepted");
+  cancelBtn.click();
+  await flushMicrotasks();
+  assert.equal(modeWrites.length, 0, "cancelling must not call rpc.modesSet");
+
+  // 2. Focusing an option row updates aria-selected/highlight and Enter on that button is not intercepted.
+  const dlg2 = openPicker();
+  const optionBtns = dlg2.findAll((n) => n.tagName === "BUTTON" && n.attrs.role === "option");
+  assert.equal(optionBtns.length, 3, "expected default + 2 model options");
+  assert.equal(optionBtns[0].getAttribute("aria-selected"), "true");
+
+  optionBtns[2].focus();
+  assert.equal(optionBtns[0].getAttribute("aria-selected"), "false");
+  assert.equal(optionBtns[2].getAttribute("aria-selected"), "true");
+
+  const optionEnter = dlg2.dispatchEvent({ type: "keydown", key: "Enter", target: optionBtns[2] });
+  assert.equal(optionEnter.defaultPrevented, false, "Enter on focused option button should activate it natively");
+  optionBtns[2].click();
+  await flushMicrotasks();
+  assert.equal(modeWrites.length, 1);
+  assert.equal(modeWrites[0].model, "gemini-2.5-pro");
+
+  // 3. Pressing ArrowDown + Enter while focused in searchInput selects the highlighted option.
+  const dlg3 = openPicker();
+  const searchInput = dlg3.findAll((n) => n.tagName === "INPUT" && n.type === "search").at(0);
+  assert.ok(searchInput);
+  dlg3.dispatchEvent({ type: "keydown", key: "ArrowDown", target: searchInput });
+  const searchEnter = dlg3.dispatchEvent({ type: "keydown", key: "Enter", target: searchInput });
+  assert.equal(searchEnter.defaultPrevented, true, "Enter in searchInput should select highlighted option");
+  await flushMicrotasks();
+  assert.equal(modeWrites.length, 2);
+  assert.equal(modeWrites[1].model, "claude-sonnet-4-6");
+});
+
+test("Escape in Models free-text effort and numeric inputs calls preventDefault and stopPropagation", async (t) => {
+  const prevDoc = globalThis.document;
+  const prevModelsList = rpc.modelsList;
+
+  const body = new FakeElement("body");
+  globalThis.document = {
+    body,
+    activeElement: null,
+    createElement: (tag) => new FakeElement(tag),
+    createTextNode: (txt) => ({ nodeType: 3, textContent: txt }),
+  };
+
+  rpc.modelsList = async () => ({
+    currentProviderId: "openrouter",
+    currentModel: "custom/model",
+    projectAvailable: false,
+    models: [
+      {
+        providerId: "openrouter",
+        displayId: "openrouter",
+        displayName: "OpenRouter",
+        model: "custom/model",
+        // No reasoningEfforts array -> renders free-text reasoning effort input.
+        globalSettings: {
+          reasoningEffort: "medium",
+          temperature: "0.4",
+        },
+      },
+    ],
+  });
+
+  t.after(() => {
+    globalThis.document = prevDoc;
+    rpc.modelsList = prevModelsList;
+  });
+
+  const container = new FakeElement("div");
+  await renderModelsSettingsTab(container, "sess-1");
+
+  const effortInput = container.findAll((n) => n.id === "sag-pm-reasoningEffort").at(0);
+  const tempInput = container.findAll((n) => n.id === "sag-pm-temperature").at(0);
+  assert.ok(effortInput && effortInput.tagName === "INPUT", "expected free-text reasoningEffort input");
+  assert.ok(tempInput && tempInput.tagName === "INPUT", "expected numeric temperature input");
+
+  effortInput.value = "high";
+  const effortEsc = effortInput.dispatchEvent({ type: "keydown", key: "Escape" });
+  assert.equal(effortEsc.defaultPrevented, true, "Escape in reasoning effort input must call preventDefault()");
+  assert.equal(effortEsc.propagationStopped, true, "Escape in reasoning effort input must call stopPropagation()");
+  assert.equal(effortInput.value, "medium", "Escape must revert reasoning effort draft");
+
+  tempInput.value = "0.9";
+  const tempEsc = tempInput.dispatchEvent({ type: "keydown", key: "Escape" });
+  assert.equal(tempEsc.defaultPrevented, true, "Escape in numeric input must call preventDefault()");
+  assert.equal(tempEsc.propagationStopped, true, "Escape in numeric input must call stopPropagation()");
+  assert.equal(tempInput.value, "0.4", "Escape must revert temperature draft");
+});
+
+test("Read-Only toggle in Modes notifies onModelsChanged and dialogs.ts wires it to workspace refresh", async (t) => {
+  const prevDoc = globalThis.document;
+  const prevModesGet = rpc.modesGet;
+  const prevMemoryGet = rpc.memoryGet;
+  const prevMemoryMutate = rpc.memoryMutate;
+
+  const body = new FakeElement("body");
+  globalThis.document = {
+    body,
+    activeElement: null,
+    createElement: (tag) => new FakeElement(tag),
+    createTextNode: (txt) => ({ nodeType: 3, textContent: txt }),
+  };
+
+  let currentReadOnly = false;
+  rpc.modesGet = async () => ({
+    projectAvailable: false,
+    modes: [{ slot: "agent" }],
+    subagents: [],
+    activeModels: [],
+  });
+  rpc.memoryGet = async () => ({
+    projectAvailable: false,
+    readOnly: currentReadOnly,
+    usage: [],
+    entries: [],
+    constraints: [],
+  });
+  rpc.memoryMutate = async (params) => {
+    assert.equal(params.action, "setReadOnly");
+    currentReadOnly = Boolean(params.readOnly);
+    return { info: "ok" };
+  };
+
+  t.after(() => {
+    globalThis.document = prevDoc;
+    rpc.modesGet = prevModesGet;
+    rpc.memoryGet = prevMemoryGet;
+    rpc.memoryMutate = prevMemoryMutate;
+  });
+
+  let modelsChangedCalls = 0;
+  const container = new FakeElement("div");
+  await renderModesAndSubagentsTab(container, "sess-1", "modes", undefined, {
+    onModelsChanged: () => {
+      modelsChangedCalls += 1;
+    },
+  });
+
+  const roBtn = container
+    .findAll((n) => n.tagName === "BUTTON" && n.textContent === "Read-Only: OFF")
+    .at(0);
+  assert.ok(roBtn, "expected Read-Only toggle button");
+  roBtn.click();
+  await flushMicrotasks();
+
+  assert.equal(currentReadOnly, true);
+  assert.equal(modelsChangedCalls, 1, "toggling Read-Only must invoke onModelsChanged");
+
+  // Verify dialogs.ts wires onModelsChanged into renderModesAndSubagentsTab.
+  const dialogsSrc = readFileSync(new URL("../src/dialogs.ts", import.meta.url), "utf8");
+  const modesCaseMatch = /case "modes":[\s\S]*?case "prompts":/.exec(dialogsSrc);
+  assert.ok(modesCaseMatch, "expected case 'modes' in dialogs.ts");
+  assert.match(
+    modesCaseMatch[0],
+    /onModelsChanged:\s*\(\)\s*=>\s*\{\s*void ws\.notifyProvidersChanged\(\);/,
+    "dialogs.ts must pass onModelsChanged calling ws.notifyProvidersChanged() to renderModesAndSubagentsTab",
+  );
 });
 
 test("dialogs_models_modes.ts honors CSP, no-any, no-innerHTML, and clean copy rules", () => {

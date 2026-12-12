@@ -288,6 +288,7 @@ func (r *Runner) newBtwRunner(ctx context.Context) (*Runner, error) {
 	snap := r.SnapshotForFork()
 	subID := uuid.New().String()
 	root := r.workspace.Root()
+	ro := r.ReadOnlyActive()
 
 	child, err := NewRunner(RunnerConfig{
 		Generator:             gen,
@@ -309,6 +310,7 @@ func (r *Runner) newBtwRunner(ctx context.Context) (*Runner, error) {
 		FileState:             r.fileState,
 		Environment:           r.environment(),
 		InitialConstraints:    r.Constraints(),
+		InitialReadOnly:       &ro,
 		InitialSessionGrants:  r.SessionGrants(),
 		ExtraTools:            r.runtimeToolsForChild(ApprovalYolo),
 		SubagentGenerator:     r.newSubagentGenerator,

@@ -1707,6 +1707,11 @@ func (m *model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 				m.cancelBtw(true)
 				return m, nil
 			}
+			if m.btwVisible {
+				m.btwVisible = false
+				m.syncViewportContent()
+				return m, nil
+			}
 			if m.sidebarCancel != nil {
 				m.cancelSidebar()
 				return m, nil

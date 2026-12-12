@@ -5231,17 +5231,26 @@ mark.sag-fuzzy-hit {
   background-color: var(--sag-git-deleted, #ff6b6b);
 }
 
-[data-sag-theme="greyscale"] .sag-mem-progress-ok::-webkit-progress-value,
+[data-sag-theme="greyscale"] .sag-mem-progress-ok::-webkit-progress-value {
+  background-color: #a8b0ba;
+}
+
 [data-sag-theme="greyscale"] .sag-mem-progress-ok::-moz-progress-bar {
   background-color: #a8b0ba;
 }
 
-[data-sag-theme="greyscale"] .sag-mem-progress-warn::-webkit-progress-value,
+[data-sag-theme="greyscale"] .sag-mem-progress-warn::-webkit-progress-value {
+  background-color: #d0d5dc;
+}
+
 [data-sag-theme="greyscale"] .sag-mem-progress-warn::-moz-progress-bar {
   background-color: #d0d5dc;
 }
 
-[data-sag-theme="greyscale"] .sag-mem-progress-danger::-webkit-progress-value,
+[data-sag-theme="greyscale"] .sag-mem-progress-danger::-webkit-progress-value {
+  background-color: #f0f2f5;
+}
+
 [data-sag-theme="greyscale"] .sag-mem-progress-danger::-moz-progress-bar {
   background-color: #f0f2f5;
 }

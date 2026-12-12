@@ -1637,22 +1637,23 @@ func canonicalProjectRoot(raw, what string) (string, error) {
 }
 
 type openManagedParams struct {
-	sessionID           string
-	root                string
-	hostID              string
-	resume              string
-	mode                string
-	model               string
-	approval            string
-	yolo                bool
-	readOnly            bool
-	temporary           bool
-	sideQuestion        bool
-	parentSessionID     string
-	branchedFromPreview string
-	branchedDuringTurn  bool
-	initialHistory      []provider.Message
-	initialSummary      string
+	sessionID             string
+	root                  string
+	hostID                string
+	resume                string
+	mode                  string
+	model                 string
+	approval              string
+	yolo                  bool
+	readOnly              bool
+	temporary             bool
+	sideQuestion          bool
+	parentSessionID       string
+	branchedFromPreview   string
+	branchedDuringTurn    bool
+	initialHistory        []provider.Message
+	initialSummary        string
+	autoDenyConfirmations bool
 }
 
 // openManagedSession opens an engine session and registers it. The bool is
@@ -1746,27 +1747,28 @@ func (s *Server) openManagedSession(ctx context.Context, p openManagedParams) (*
 		sessID = engine.NewSessionID()
 	}
 	engSess, err := engine.OpenSession(ctx, engine.Options{
-		Root:                ws.Root,
-		Workspace:           ws,
-		SessionID:           sessID,
-		Interactive:         true,
-		ModelOverride:       p.model,
-		Resume:              p.resume,
-		Temporary:           p.temporary,
-		SideQuestion:        p.sideQuestion,
-		ParentSessionID:     p.parentSessionID,
-		BranchedFromPreview: p.branchedFromPreview,
-		BranchedDuringTurn:  p.branchedDuringTurn,
-		InitialHistory:      p.initialHistory,
-		InitialSummary:      p.initialSummary,
-		ApprovalMode:        approvalMode,
-		ModeOverride:        modeOverride,
-		ReadOnly:            readOnlyPtr,
-		Host:                host,
-		StoreRegistry:       s.storeReg,
-		LSPPool:             pool,
-		OnClose:             onClose,
-		DeferWarmup:         true,
+		Root:                  ws.Root,
+		Workspace:             ws,
+		SessionID:             sessID,
+		Interactive:           true,
+		ModelOverride:         p.model,
+		Resume:                p.resume,
+		Temporary:             p.temporary,
+		SideQuestion:          p.sideQuestion,
+		ParentSessionID:       p.parentSessionID,
+		BranchedFromPreview:   p.branchedFromPreview,
+		BranchedDuringTurn:    p.branchedDuringTurn,
+		InitialHistory:        p.initialHistory,
+		InitialSummary:        p.initialSummary,
+		AutoDenyConfirmations: p.autoDenyConfirmations,
+		ApprovalMode:          approvalMode,
+		ModeOverride:          modeOverride,
+		ReadOnly:              readOnlyPtr,
+		Host:                  host,
+		StoreRegistry:         s.storeReg,
+		LSPPool:               pool,
+		OnClose:               onClose,
+		DeferWarmup:           true,
 	})
 	if err != nil {
 		onClose()

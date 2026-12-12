@@ -386,7 +386,7 @@ func TestBtwEscCancelsOnlyBtwNotMainTurn(t *testing.T) {
 	m.btwVisible = true
 	m.btwIdx = 0
 
-	// First Esc cancels ONLY /btw.
+	// First Esc cancels ONLY /btw (card remains visible showing "Canceled.").
 	m.handleKey(tea.KeyMsg{Type: tea.KeyEsc})
 	if !btwCanceled {
 		t.Fatal("expected first Esc to cancel running /btw")
@@ -397,11 +397,58 @@ func TestBtwEscCancelsOnlyBtwNotMainTurn(t *testing.T) {
 	if m.btwEntries[0].running {
 		t.Fatal("expected /btw entry to be marked not running after cancel")
 	}
+	if !m.btwVisible {
+		t.Fatal("expected /btw card to stay visible after canceling running /btw")
+	}
 
-	// Second Esc (now /btw is finished, main turn still busy) cancels main turn.
+	// Second Esc dismisses the now-finished /btw card without canceling main turn.
+	m.handleKey(tea.KeyMsg{Type: tea.KeyEsc})
+	if m.btwVisible {
+		t.Fatal("expected second Esc to dismiss finished /btw card while busy")
+	}
+	if turnCanceled {
+		t.Fatal("second Esc dismissing /btw card must NOT cancel the active main turn")
+	}
+
+	// Third Esc (now /btw is dismissed, main turn still busy) cancels main turn.
 	m.handleKey(tea.KeyMsg{Type: tea.KeyEsc})
 	if !turnCanceled {
-		t.Fatal("expected second Esc to cancel active main turn once /btw is finished")
+		t.Fatal("expected third Esc to cancel active main turn once /btw is dismissed")
+	}
+}
+
+func TestBtwEscDismissesFinishedCardWhileBusyWithoutCancelingMainTurn(t *testing.T) {
+	t.Parallel()
+
+	turnCanceled := false
+	sidebarCanceled := false
+
+	m := newBtwTestModel(&btwRecordingApp{}, 80, 30)
+	m.busy = true
+	m.turnCancel = func() { turnCanceled = true }
+	m.sidebarCancel = func() { sidebarCanceled = true }
+	m.btwCancel = nil
+	m.btwEntries = []btwEntry{{question: "finished check", answer: "all good", running: false}}
+	m.btwVisible = true
+	m.btwIdx = 0
+
+	// First Esc dismisses the finished /btw card without canceling main turn or sidebar.
+	m.handleKey(tea.KeyMsg{Type: tea.KeyEsc})
+	if m.btwVisible {
+		t.Fatal("expected first Esc to dismiss finished /btw card while busy")
+	}
+	if sidebarCanceled {
+		t.Fatal("first Esc dismissing /btw card must NOT cancel sidebar")
+	}
+	if turnCanceled {
+		t.Fatal("first Esc dismissing /btw card must NOT cancel active main turn")
+	}
+
+	// Clear sidebar cancel and confirm the next Esc cancels the main turn.
+	m.sidebarCancel = nil
+	m.handleKey(tea.KeyMsg{Type: tea.KeyEsc})
+	if !turnCanceled {
+		t.Fatal("expected second Esc to cancel active main turn after /btw card is dismissed")
 	}
 }
 

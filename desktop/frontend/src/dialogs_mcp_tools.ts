@@ -74,6 +74,35 @@ export function parseKVString(raw: string): KVPair[] {
 }
 
 /**
+ * Validates structured K/V rows against the comma-separated `K=V` wire format
+ * accepted by the daemon. Returns a clear user-facing error for the first
+ * invalid non-empty row, or null when all rows can be serialized losslessly.
+ */
+export function validateKVPairs(
+  pairs: ReadonlyArray<KVPair>,
+  fieldLabel: string,
+): string | null {
+  for (let i = 0; i < pairs.length; i += 1) {
+    const pair = pairs[i];
+    if (!pair) continue;
+    const key = pair.key.trim();
+    const value = pair.value.trim();
+    if (!key && !value) continue;
+    const rowNum = i + 1;
+    if (!key) {
+      return `${fieldLabel} row ${rowNum} has a value without a key.`;
+    }
+    if (key.includes("=") || key.includes(",")) {
+      return `${fieldLabel} key "${key}" cannot contain "=" or ",".`;
+    }
+    if (value.includes(",")) {
+      return `${fieldLabel} value for "${key}" cannot contain commas (",") because entries are comma-separated.`;
+    }
+  }
+  return null;
+}
+
+/**
  * Serializes structured key/value rows back into the comma-separated `K=V`
  * format expected by the daemon, skipping rows with blank keys.
  */
@@ -219,6 +248,7 @@ function createFlashSlot(): {
 
 interface KVEditorHandle {
   el: HTMLElement;
+  pairs: () => KVPair[];
   serialize: () => string;
 }
 
@@ -355,14 +385,17 @@ function createKVEditor(opts: {
   );
   addBtn.id = `${opts.idPrefix}-add`;
 
+  const readPairs = (): KVPair[] =>
+    rows.map((r) => ({
+      key: r.keyInput.value,
+      value: r.secretPlaceholder !== null ? r.secretPlaceholder : r.valueInput.value,
+    }));
+
   return {
     el: wrap,
+    pairs: readPairs,
     serialize(): string {
-      const pairs: KVPair[] = rows.map((r) => ({
-        key: r.keyInput.value,
-        value: r.secretPlaceholder !== null ? r.secretPlaceholder : r.valueInput.value,
-      }));
-      return serializeKVPairs(pairs);
+      return serializeKVPairs(readPairs());
     },
   };
 }
@@ -830,6 +863,19 @@ function openMCPServerModal(opts: OpenMCPServerModalOptions): void {
       setModalError("Timeout must be a non-negative integer in milliseconds.");
       timeoutInput.focus();
       return;
+    }
+    if (isStdio) {
+      const envErr = validateKVPairs(envEditor.pairs(), "Environment variables");
+      if (envErr) {
+        setModalError(envErr);
+        return;
+      }
+    } else {
+      const headersErr = validateKVPairs(headersEditor.pairs(), "HTTP headers");
+      if (headersErr) {
+        setModalError(headersErr);
+        return;
+      }
     }
 
     const shouldClearBearer = !isStdio && Boolean(clearBearerCb?.checked);

@@ -959,3 +959,212 @@ func TestMidTurnValidationAndDestructiveOpGates(t *testing.T) {
 		t.Fatal("timed out waiting for Turn 1 completion")
 	}
 }
+
+func TestMidTurnClearProjectThenSetGlobalScopeCoalescing(t *testing.T) {
+	h := newPendingTestHarness(t, 1)
+
+	// Seed Project-scope overrides for prompt, model setting (temperature), and
+	// mode route (plan) before Turn 1 starts so clearing Project + setting Global
+	// mid-turn proves the two scopes coalesce independently and apply in order.
+	if _, err := h.cli.PromptsSelect(h.ctx, protocol.PromptsSelectParams{
+		SessionID: h.sess.SessionID,
+		PresetID:  "sysadmin",
+		Scope:     "project",
+	}); err != nil {
+		t.Fatalf("seed project prompt: %v", err)
+	}
+	if err := h.cli.ModelsSetting(h.ctx, protocol.ModelsSettingParams{
+		SessionID:  h.sess.SessionID,
+		ProviderID: h.providerID,
+		Model:      "model-alpha",
+		Scope:      "project",
+		Key:        "temperature",
+		Value:      "0.9",
+	}); err != nil {
+		t.Fatalf("seed project temperature: %v", err)
+	}
+	if _, err := h.cli.ModesSet(h.ctx, protocol.ModesSetParams{
+		SessionID:  h.sess.SessionID,
+		Target:     "modes",
+		Slot:       "plan",
+		ProviderID: h.providerID,
+		Model:      "model-beta",
+		Scope:      "project",
+	}); err != nil {
+		t.Fatalf("seed project mode route: %v", err)
+	}
+
+	doneCh := make(chan struct{}, 4)
+	unsub := h.cli.SubscribeSession(h.sess.SessionID, func(ev protocol.Event) {
+		if ev.Type == protocol.EventTurnDone {
+			doneCh <- struct{}{}
+		}
+	})
+	defer unsub()
+
+	if _, err := h.cli.Prompt(h.ctx, h.sess.SessionID, []protocol.ContentBlock{{
+		Type: protocol.ContentText,
+		Text: "turn one with project overrides",
+	}}); err != nil {
+		t.Fatalf("Prompt(turn 1): %v", err)
+	}
+	h.llm.waitTurnStreaming(t, h.ctx, 0)
+
+	// Mid-turn: clear Project overrides, then set Global overrides. Without scope
+	// in slotKey(), the Global calls would evict the Project clears, leaving the
+	// stale Project overrides shadowing Global on Turn 2.
+	if res, err := h.cli.PromptsSelect(h.ctx, protocol.PromptsSelectParams{
+		SessionID: h.sess.SessionID,
+		PresetID:  "",
+		Scope:     "project",
+	}); err != nil || !res.Deferred {
+		t.Fatalf("clear project prompt mid-turn: res=%+v err=%v", res, err)
+	}
+	pRes, err := h.cli.PromptsSelect(h.ctx, protocol.PromptsSelectParams{
+		SessionID: h.sess.SessionID,
+		PresetID:  "sysadmin-lite",
+		Scope:     "global",
+	})
+	if err != nil || !pRes.Deferred {
+		t.Fatalf("set global prompt mid-turn: res=%+v err=%v", pRes, err)
+	}
+	if pRes.Status.Pending == nil || pRes.Status.Pending.SystemPromptID != "sysadmin-lite" {
+		t.Fatalf("mid-turn Status.Pending after clear-project + set-global = %+v, want SystemPromptID=sysadmin-lite", pRes.Status.Pending)
+	}
+
+	if err := h.cli.ModelsSetting(h.ctx, protocol.ModelsSettingParams{
+		SessionID:  h.sess.SessionID,
+		ProviderID: h.providerID,
+		Model:      "model-alpha",
+		Scope:      "project",
+		Key:        "temperature",
+		Clear:      true,
+	}); err != nil {
+		t.Fatalf("clear project temperature mid-turn: %v", err)
+	}
+	if err := h.cli.ModelsSetting(h.ctx, protocol.ModelsSettingParams{
+		SessionID:  h.sess.SessionID,
+		ProviderID: h.providerID,
+		Model:      "model-alpha",
+		Scope:      "global",
+		Key:        "temperature",
+		Value:      "0.15",
+	}); err != nil {
+		t.Fatalf("set global temperature mid-turn: %v", err)
+	}
+
+	if _, err := h.cli.ModesSet(h.ctx, protocol.ModesSetParams{
+		SessionID: h.sess.SessionID,
+		Target:    "modes",
+		Slot:      "plan",
+		Scope:     "project",
+		Clear:     true,
+	}); err != nil {
+		t.Fatalf("clear project plan route mid-turn: %v", err)
+	}
+	if _, err := h.cli.ModesSet(h.ctx, protocol.ModesSetParams{
+		SessionID:  h.sess.SessionID,
+		Target:     "modes",
+		Slot:       "plan",
+		ProviderID: h.providerID,
+		Model:      "model-gamma",
+		Scope:      "global",
+	}); err != nil {
+		t.Fatalf("set global plan route mid-turn: %v", err)
+	}
+
+	h.llm.releaseTurn(0)
+	select {
+	case <-doneCh:
+	case <-h.ctx.Done():
+		t.Fatal("timed out waiting for Turn 1 completion")
+	}
+
+	snapAfter, err := h.cli.SessionSnapshotWithParams(h.ctx, protocol.SessionSnapshotParams{
+		SessionID:      h.sess.SessionID,
+		OmitTranscript: true,
+	})
+	if err != nil {
+		t.Fatalf("SessionSnapshot after Turn 1: %v", err)
+	}
+	if snapAfter.Session.Status.SystemPromptID != "sysadmin-lite" {
+		t.Fatalf("Status.SystemPromptID after flush = %q, want sysadmin-lite (global)", snapAfter.Session.Status.SystemPromptID)
+	}
+
+	modesGot, err := h.cli.ModesGet(h.ctx, h.sess.SessionID)
+	if err != nil {
+		t.Fatalf("ModesGet after flush: %v", err)
+	}
+	foundPlan := false
+	for _, m := range modesGot.Modes {
+		if m.Slot == "plan" {
+			foundPlan = true
+			if m.Model != "model-gamma" {
+				t.Fatalf("plan mode route after flush = %q, want model-gamma (global, not stale project model-beta)", m.Model)
+			}
+		}
+	}
+	if !foundPlan {
+		t.Fatalf("ModesGet missing plan slot: %+v", modesGot.Modes)
+	}
+
+	if _, err := h.cli.Prompt(h.ctx, h.sess.SessionID, []protocol.ContentBlock{{
+		Type: protocol.ContentText,
+		Text: "turn two expecting global settings",
+	}}); err != nil {
+		t.Fatalf("Prompt(turn 2): %v", err)
+	}
+	select {
+	case <-doneCh:
+	case <-h.ctx.Done():
+		t.Fatal("timed out waiting for Turn 2 completion")
+	}
+
+	reqs := h.llm.capturedRequests()
+	if len(reqs) != 2 {
+		t.Fatalf("captured %d requests, want 2", len(reqs))
+	}
+	if reqs[1].Temperature == nil || *reqs[1].Temperature != 0.15 {
+		t.Fatalf("Turn 2 temperature = %v, want 0.15 (global, not stale project 0.9)", reqs[1].Temperature)
+	}
+	if reqs[0].systemText() == reqs[1].systemText() {
+		t.Fatalf("Turn 2 system prompt stayed identical to Turn 1 (project sysadmin still shadowing global sysadmin-lite)")
+	}
+}
+
+func TestMemoryMutateSetReadOnlyEmitsStatusEvent(t *testing.T) {
+	h := newPendingTestHarness(t, 0)
+
+	statusCh := make(chan protocol.StatusSnapshot, 8)
+	unsub := h.cli.SubscribeSession(h.sess.SessionID, func(ev protocol.Event) {
+		if ev.Type == protocol.EventStatus && ev.Status != nil {
+			statusCh <- *ev.Status
+		}
+	})
+	defer unsub()
+
+	for _, want := range []bool{true, false} {
+		if _, err := h.cli.MemoryMutate(h.ctx, protocol.MemoryMutateParams{
+			SessionID: h.sess.SessionID,
+			Action:    "setReadOnly",
+			ReadOnly:  want,
+		}); err != nil {
+			t.Fatalf("MemoryMutate(setReadOnly=%v): %v", want, err)
+		}
+		select {
+		case st := <-statusCh:
+			if st.ReadOnly != want {
+				t.Fatalf("EventStatus ReadOnly = %v, want %v", st.ReadOnly, want)
+			}
+		case <-h.ctx.Done():
+			t.Fatalf("timed out waiting for EventStatus after setReadOnly=%v", want)
+		}
+	}
+
+	// Verify withIdleOp did not double-emit EventStatus.
+	select {
+	case extra := <-statusCh:
+		t.Fatalf("unexpected duplicate EventStatus after setReadOnly: %+v", extra)
+	default:
+	}
+}

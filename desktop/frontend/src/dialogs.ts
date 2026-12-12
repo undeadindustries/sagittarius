@@ -356,6 +356,9 @@ export class DialogController {
                   void shell.selectTab(t);
                 },
                 onNotify,
+                onModelsChanged: () => {
+                  void ws.notifyProvidersChanged();
+                },
               },
             );
           case "prompts":

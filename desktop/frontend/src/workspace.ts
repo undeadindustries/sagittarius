@@ -662,6 +662,46 @@ export function resolveEffectiveModelPopoverSelection(
   };
 }
 
+/**
+ * Returns true when `item` already matches the effective Model popover
+ * selection (including any mid-turn staged model), so applying a reasoning
+ * effort for `item` does not need a preceding `models/select` call.
+ */
+export function isEffectivePopoverModel(
+  data: Pick<ModelsListResult, "currentProviderId" | "currentModel" | "models">,
+  status: StatusSnapshot,
+  item: Pick<ActiveModelItem, "providerId" | "model">,
+): boolean {
+  const sel = resolveEffectiveModelPopoverSelection(data, status);
+  return item.providerId === sel.providerId && item.model === sel.model;
+}
+
+/**
+ * Records a newly forked Side Question key into the per-parent tab restore map
+ * when the user switched away from `parentSessionId` while `sessionFork` was in
+ * flight, so it does not open inside another session's Right Panel and restores
+ * cleanly when returning to `parentSessionId`.
+ */
+export function recordDeferredParentBtwTab(
+  stateMap: Map<string, { openKeys: string[]; activeKey: string | null }>,
+  parentSessionId: string,
+  key: string,
+): void {
+  if (!parentSessionId || !key) return;
+  const existing = stateMap.get(parentSessionId);
+  if (existing) {
+    if (!existing.openKeys.includes(key)) {
+      existing.openKeys.push(key);
+    }
+    existing.activeKey = key;
+    return;
+  }
+  stateMap.set(parentSessionId, {
+    openKeys: [key],
+    activeKey: key,
+  });
+}
+
 const REVERSE_BUILTIN_PROMPT_IDS: Readonly<Record<string, string>> = {
   programmer: "programmer",
   "system administrator": "sysadmin",
@@ -8028,8 +8068,12 @@ export class WorkspaceController {
     item: ActiveModelItem,
     effort: string,
   ): Promise<void> {
-    const isCurrent =
-      item.providerId === data.currentProviderId && item.model === data.currentModel;
+    const curSession = this.sessions.get(sessionId);
+    if (!curSession) {
+      this.closePopover();
+      return;
+    }
+    const isCurrent = isEffectivePopoverModel(data, curSession.handle.status, item);
     const scope = this.effectivePopoverScope(data.projectAvailable);
     this.closePopover();
     if (!isCurrent && item.switchWarning) {
@@ -10495,7 +10539,7 @@ export class WorkspaceController {
   ): Promise<void> {
     if (!parentSessionId) return;
     try {
-      const res = await rpc.sessionList(root, "", parentSessionId);
+      const res = await rpc.sessionList(root, "", parentSessionId, hostId);
       const list = res.sessions ?? [];
       for (const s of list) {
         if (!s.sessionId) continue;
@@ -10538,7 +10582,10 @@ export class WorkspaceController {
     }
   }
 
-  private async hydrateLiveSideQuestion(rec: SideQuestionRecord): Promise<void> {
+  private async hydrateLiveSideQuestion(
+    rec: SideQuestionRecord,
+    opts?: { silent?: boolean },
+  ): Promise<void> {
     if (!rec.sessionId || rec.sessionView) return;
     const parent = this.sessions.get(rec.parentSessionId);
     const root = parent?.handle.root || this.activeRoot;
@@ -10560,7 +10607,9 @@ export class WorkspaceController {
       rec.running = Boolean(view.activeTurnId);
       rec.tab?.refresh();
     } catch (err) {
-      this.showToast(`Failed to open side question: ${formatError(err)}`, true);
+      if (!opts?.silent) {
+        this.showToast(`Failed to open side question: ${formatError(err)}`, true);
+      }
     }
   }
 
@@ -10628,7 +10677,11 @@ export class WorkspaceController {
         tab: null,
       };
       this.sideQuestions.set(sid, rec);
-      this.openSideQuestionTabInPanel(rec, false);
+      if (this.activeSessionId === parentSessionId) {
+        this.openSideQuestionTabInPanel(rec, false);
+      } else {
+        recordDeferredParentBtwTab(this.parentBtwTabState, parentSessionId, rec.key);
+      }
       await this.sendSideQuestionPrompt(rec, trimmed, extraBlocks);
     } catch (err) {
       this.showToast(`Side question failed: ${formatError(err)}`, true);
@@ -10909,6 +10962,14 @@ export class WorkspaceController {
   }
 
   private async copyLatestSideQuestionAnswer(parentSessionId: string): Promise<boolean> {
+    const parent = this.sessions.get(parentSessionId);
+    if (this.getSessionSideQuestionRecords(parentSessionId).length === 0 && parent) {
+      await this.hydrateSessionSideQuestions(
+        parentSessionId,
+        parent.handle.root,
+        parent.handle.hostId ?? "",
+      );
+    }
     const activeCtrl = this.rightPanel?.getActiveController();
     let targetRec: SideQuestionRecord | undefined;
     if (activeCtrl instanceof SideQuestionTab) {
@@ -10922,6 +10983,9 @@ export class WorkspaceController {
       : this.getSessionSideQuestionRecords(parentSessionId);
 
     for (const rec of candidates) {
+      if (rec.sessionView === null && rec.sessionId !== "") {
+        await this.hydrateLiveSideQuestion(rec, { silent: true });
+      }
       const answer = extractLatestSideQuestionAnswer(rec.sessionView?.items ?? []);
       if (answer) {
         await rpc.copyText(answer);

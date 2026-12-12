@@ -122,6 +122,7 @@ import type {
   SessionForkParams,
   SessionForkResult,
   SessionHandle,
+  SessionListParams,
   SessionListResult,
   SessionHistoryResult,
   SessionPromoteResult,
@@ -140,6 +141,21 @@ const SERVICE_PREFIX =
 async function invoke<T>(method: string, ...args: unknown[]): Promise<T> {
   const result: unknown = await Call.ByName(`${SERVICE_PREFIX}.${method}`, ...args);
   return result as T;
+}
+
+/** Builds a `SessionListParams` payload omitting unset optional fields. */
+export function buildSessionListFilteredParams(
+  root: string,
+  scope: string,
+  parentSessionId: string,
+  hostId: string,
+): SessionListParams {
+  return {
+    root,
+    scope,
+    ...(parentSessionId ? { parentSessionId } : {}),
+    ...(hostId ? { hostId } : {}),
+  };
 }
 
 export const rpc = {
@@ -203,13 +219,17 @@ export const rpc = {
     return invoke<ProjectRef>("ProjectCreate", path, gitInit);
   },
 
-  sessionList(root = "", scope = "", parentSessionId = ""): Promise<SessionListResult> {
-    if (parentSessionId) {
-      return invoke<SessionListResult>("SessionListFiltered", {
-        root,
-        scope,
-        parentSessionId,
-      });
+  sessionList(
+    root = "",
+    scope = "",
+    parentSessionId = "",
+    hostId = "",
+  ): Promise<SessionListResult> {
+    if (parentSessionId || hostId) {
+      return invoke<SessionListResult>(
+        "SessionListFiltered",
+        buildSessionListFilteredParams(root, scope, parentSessionId, hostId),
+      );
     }
     return invoke<SessionListResult>("SessionList", root, scope);
   },

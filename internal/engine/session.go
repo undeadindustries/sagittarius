@@ -101,6 +101,12 @@ type Options struct {
 	// InitialSummary optionally seeds the new session's display title when
 	// opening a non-resumed forked session.
 	InitialSummary string
+	// AutoDenyConfirmations configures the tool scheduler for non-interactive
+	// read-only approval mode (used by TUI --attach /btw forks): read-only
+	// built-ins, VerdictReadOnly shell commands, ReadOnlyHint MCP tools, and
+	// pre-seeded session grants execute without prompting, while calls that
+	// would require interactive confirmation are auto-denied.
+	AutoDenyConfirmations bool
 }
 
 // Session bundles a constructed Runner, Runtime, and settings Documents for one
@@ -632,36 +638,38 @@ func OpenSession(ctx context.Context, opts Options) (*Session, error) {
 	}
 	hooksReg.LoadConfig(globalHooks, projectHooks)
 
+	runnerInteractive := opts.Interactive && !opts.AutoDenyConfirmations
 	runnerCfg := agent.RunnerConfig{
-		Runtime:              runtime,
-		Generator:            gen,
-		Model:                model,
-		WorkDir:              root,
-		Host:                 host,
-		Interactive:          opts.Interactive,
-		ApprovalMode:         opts.ApprovalMode,
-		SessionRecorder:      sessRecorder,
-		InitialHistory:       initialHistory,
-		InitialSessionGrants: initialGrants,
-		InitialGoal:          initialGoal,
-		InitialGrill:         initialGrill,
-		InitialConstraints:   initialConstraints,
-		InitialReadOnly:      initialReadOnly,
-		InitialScratchpad:    initialScratchpad,
-		Settings:             effectiveSettings,
-		InitialMode:          initialMode,
-		ModelPinned:          modelPinned,
-		ProviderDefaultModel: providerDefaultModel,
-		ProjectBoundary:      boundary,
-		Snapshotter:          snapMgr,
-		AllowFix:             allowFix,
-		LivenessRelease:      livenessRelease,
-		LivenessDir:          livenessDir,
-		LivenessKey:          sessID,
-		HooksRegistry:        hooksReg,
-		SpillDir:             spillDir,
-		ScriptToolEnabled:    config.ScriptToolEnabled(settings, nil),
-		SideQuestion:         initialSideQuestion,
+		Runtime:               runtime,
+		Generator:             gen,
+		Model:                 model,
+		WorkDir:               root,
+		Host:                  host,
+		Interactive:           runnerInteractive,
+		ApprovalMode:          opts.ApprovalMode,
+		SessionRecorder:       sessRecorder,
+		InitialHistory:        initialHistory,
+		InitialSessionGrants:  initialGrants,
+		InitialGoal:           initialGoal,
+		InitialGrill:          initialGrill,
+		InitialConstraints:    initialConstraints,
+		InitialReadOnly:       initialReadOnly,
+		InitialScratchpad:     initialScratchpad,
+		Settings:              effectiveSettings,
+		InitialMode:           initialMode,
+		ModelPinned:           modelPinned,
+		ProviderDefaultModel:  providerDefaultModel,
+		ProjectBoundary:       boundary,
+		Snapshotter:           snapMgr,
+		AllowFix:              allowFix,
+		LivenessRelease:       livenessRelease,
+		LivenessDir:           livenessDir,
+		LivenessKey:           sessID,
+		HooksRegistry:         hooksReg,
+		SpillDir:              spillDir,
+		ScriptToolEnabled:     config.ScriptToolEnabled(settings, nil),
+		SideQuestion:          initialSideQuestion,
+		AutoDenyConfirmations: opts.AutoDenyConfirmations,
 	}
 	if verboseLog != nil {
 		runnerCfg.VerboseLog = verboseLog

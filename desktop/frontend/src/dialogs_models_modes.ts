@@ -781,6 +781,7 @@ export async function renderModelsSettingsTab(
           ev.preventDefault();
           if (!saveBtn.disabled) saveBtn.click();
         } else if (ev.key === "Escape") {
+          ev.preventDefault();
           ev.stopPropagation();
           inp.value = curVal;
           showInlineError("");
@@ -858,6 +859,7 @@ export async function renderModelsSettingsTab(
           ev.preventDefault();
           if (!saveBtn.disabled) saveBtn.click();
         } else if (ev.key === "Escape") {
+          ev.preventDefault();
           ev.stopPropagation();
           inp.value = curVal;
           showInlineError("");
@@ -1354,6 +1356,10 @@ function openRouteModelPickerModal(opts: {
           focusIndex = idx;
           syncHighlight();
         });
+        rowBtn.addEventListener("focus", () => {
+          focusIndex = idx;
+          syncHighlight();
+        });
         rowBtn.addEventListener("click", () => {
           chooseOption(opt);
         });
@@ -1413,11 +1419,17 @@ function openRouteModelPickerModal(opts: {
         ev.preventDefault();
         focusIndex = (focusIndex + 1) % flatOptions.length;
         syncHighlight();
+        if (optionButtons.some((b) => b === ev.target)) {
+          optionButtons[focusIndex]?.focus();
+        }
       } else if (ev.key === "ArrowUp") {
         ev.preventDefault();
         focusIndex = (focusIndex - 1 + flatOptions.length) % flatOptions.length;
         syncHighlight();
-      } else if (ev.key === "Enter") {
+        if (optionButtons.some((b) => b === ev.target)) {
+          optionButtons[focusIndex]?.focus();
+        }
+      } else if (ev.key === "Enter" && ev.target === searchInput) {
         ev.preventDefault();
         const chosen = flatOptions[focusIndex];
         if (chosen) chooseOption(chosen);
