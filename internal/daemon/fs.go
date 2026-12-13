@@ -33,6 +33,8 @@ func (s *Server) registerFSHandlers(conn *jsonrpc.Conn) {
 	s.registerGuarded(conn, protocol.MethodFSIndex, s.handleFSIndex)
 	s.registerGuarded(conn, protocol.MethodFSGitStatus, s.handleFSGitStatus)
 	s.registerGuarded(conn, protocol.MethodFSGitDiff, s.handleFSGitDiff)
+	s.registerGuarded(conn, protocol.MethodFSGitBranches, s.handleFSGitBranches)
+	s.registerGuarded(conn, protocol.MethodFSGitCheckout, s.handleFSGitCheckout)
 	s.registerGuarded(conn, protocol.MethodFSCreate, s.handleFSCreate)
 	s.registerGuarded(conn, protocol.MethodFSWrite, s.handleFSWrite)
 	s.registerGuarded(conn, protocol.MethodFSWriteBegin, s.handleFSWriteBegin)
@@ -164,6 +166,49 @@ func (s *Server) handleFSGitDiff(ctx context.Context, raw json.RawMessage) (any,
 	}
 	defer func() { _ = b.Close() }()
 	return b.GitDiff(ctx, in.Path, in.Staged)
+}
+
+func (s *Server) handleFSGitBranches(ctx context.Context, raw json.RawMessage) (any, error) {
+	var in protocol.FSGitBranchesParams
+	if err := json.Unmarshal(raw, &in); err != nil {
+		return nil, &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: err.Error()}
+	}
+	if fwd, handled, err := s.maybeForwardBrainRemoteFS(ctx, protocol.MethodFSGitBranches, in.Ref, raw); handled {
+		return fwd, err
+	}
+	b, err := s.openFSBackend(ctx, in.Ref, true)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = b.Close() }()
+	return b.GitBranches(ctx)
+}
+
+func (s *Server) handleFSGitCheckout(ctx context.Context, raw json.RawMessage) (any, error) {
+	var in protocol.FSGitCheckoutParams
+	if err := json.Unmarshal(raw, &in); err != nil {
+		return nil, &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: err.Error()}
+	}
+	if fwd, handled, err := s.maybeForwardBrainRemoteFS(ctx, protocol.MethodFSGitCheckout, in.Ref, raw); handled {
+		return fwd, err
+	}
+	if s.workspaceHasActiveTurn(in.Ref) {
+		return nil, &jsonrpc.RPCError{
+			Code:    protocol.ErrCodeTurnInProgress,
+			Message: "cannot switch branches while an agent turn is running in this project",
+		}
+	}
+	b, err := s.openFSBackend(ctx, in.Ref, false)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = b.Close() }()
+	res, err := b.GitCheckout(ctx, in)
+	if err != nil {
+		return nil, err
+	}
+	s.emitWorkspaceGitChanged(in.Ref)
+	return res, nil
 }
 
 func (s *Server) handleFSCreate(ctx context.Context, raw json.RawMessage) (any, error) {
@@ -563,13 +608,10 @@ func (s *Server) openFSBackendNoSweep(ctx context.Context, ref protocol.FSRef) (
 	})
 }
 
-func (s *Server) emitWorkspaceFilesChanged(ref protocol.FSRef, relPaths []string) {
-	if len(relPaths) == 0 {
-		return
-	}
+func (s *Server) workspaceSessions(ref protocol.FSRef) []*managedSession {
 	ws, err := s.resolveWorkspaceArg(ref.HostID, ref.Root, "ref.root")
 	if err != nil {
-		return
+		return nil
 	}
 	if ws.HostID != "" {
 		if _, resolvedID, lErr := s.lookupRemoteProfile(ws.HostID); lErr == nil {
@@ -586,8 +628,37 @@ func (s *Server) emitWorkspaceFilesChanged(ref protocol.FSRef, relPaths []string
 		}
 	}
 	s.mu.Unlock()
+	return targets
+}
 
-	for _, ms := range targets {
+func (s *Server) workspaceHasActiveTurn(ref protocol.FSRef) bool {
+	for _, ms := range s.workspaceSessions(ref) {
+		ms.mu.Lock()
+		busy := ms.activeTurnID != ""
+		ms.mu.Unlock()
+		if busy {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Server) emitWorkspaceGitChanged(ref protocol.FSRef) {
+	for _, ms := range s.workspaceSessions(ref) {
+		ms.emitCurrentStatus()
+		ms.emit(protocol.Event{
+			Type:       protocol.EventFilesChanged,
+			GitChanged: true,
+			Overflow:   true,
+		})
+	}
+}
+
+func (s *Server) emitWorkspaceFilesChanged(ref protocol.FSRef, relPaths []string) {
+	if len(relPaths) == 0 {
+		return
+	}
+	for _, ms := range s.workspaceSessions(ref) {
 		ms.emit(protocol.Event{
 			Type:  protocol.EventFilesChanged,
 			Paths: relPaths,

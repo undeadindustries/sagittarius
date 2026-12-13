@@ -934,6 +934,46 @@ export interface FSGitStatusResult {
   truncated?: boolean | undefined;
 }
 
+export interface FSGitBranchesParams {
+  ref: FSRef;
+}
+
+export interface FSGitBranch {
+  name: string;
+  remote?: string | undefined;
+  current?: boolean | undefined;
+  upstream?: string | undefined;
+  ahead?: number | undefined;
+  behind?: number | undefined;
+  commitSha?: string | undefined;
+  commitSubject?: string | undefined;
+  lastCommitUnix?: number | undefined;
+}
+
+export interface FSGitBranchesResult {
+  isRepo: boolean;
+  current?: string | undefined;
+  detached?: boolean | undefined;
+  headSha?: string | undefined;
+  dirty?: boolean | undefined;
+  inProgressOp?: string | undefined;
+  branches?: FSGitBranch[] | undefined;
+}
+
+export interface FSGitCheckoutParams {
+  ref: FSRef;
+  branch?: string | undefined;
+  create?: boolean | undefined;
+  trackRemote?: string | undefined;
+}
+
+export interface FSGitCheckoutResult {
+  branch?: string | undefined;
+  previousBranch?: string | undefined;
+  headSha?: string | undefined;
+  detached?: boolean | undefined;
+}
+
 export interface FSCreateParams {
   ref: FSRef;
   path: string;

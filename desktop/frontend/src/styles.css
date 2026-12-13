@@ -214,8 +214,12 @@ body {
   border-left: 1px solid color-mix(in srgb, var(--sag-border) 60%, transparent);
 }
 
-.sag-session-btn {
+.sag-session-btn,
+.sag-session-card {
+  position: relative;
+  display: block;
   width: 100%;
+  min-width: 0;
   text-align: left;
   background: transparent;
   border: 1px solid transparent;
@@ -225,22 +229,53 @@ body {
   transition: opacity 120ms ease, color 120ms ease, background-color 120ms ease;
 }
 
+.sag-session-select-btn {
+  display: block;
+  width: 100%;
+  min-width: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.sag-session-select-btn::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+}
+
+.sag-session-select-btn:focus-visible {
+  outline: none;
+}
+
+.sag-session-card:has(.sag-session-select-btn:focus-visible) {
+  outline: 2px solid var(--sag-accent);
+  outline-offset: 1px;
+}
+
 .sag-session-title {
   font-weight: 400;
 }
 
-.sag-session-btn:hover {
+.sag-session-btn:hover,
+.sag-session-card:hover {
   background-color: var(--sag-bg-surface);
   color: color-mix(in srgb, var(--bs-body-color) 90%, var(--sag-bg-sidebar));
 }
 
-.sag-session-btn[aria-current="true"] {
+.sag-session-btn[aria-current="true"],
+.sag-session-card[data-current="true"] {
   background-color: var(--sag-bg-elevated);
   border-color: var(--sag-accent);
   color: var(--bs-body-color);
 }
 
-.sag-session-btn[aria-current="true"] .sag-session-title {
+.sag-session-btn[aria-current="true"] .sag-session-title,
+.sag-session-card[data-current="true"] .sag-session-title {
   font-weight: 500;
 }
 
@@ -265,7 +300,8 @@ body {
 }
 
 .sag-session-archived:hover,
-.sag-session-archived[aria-current="true"] {
+.sag-session-archived[aria-current="true"],
+.sag-session-archived[data-current="true"] {
   opacity: 0.92;
 }
 
@@ -1364,7 +1400,8 @@ dialog.sag-dialog.sag-dialog-wide .sag-dialog-body {
 .sag-project-count { color: var(--sag-purple-dim); }
 
 .sag-session-btn[aria-current="true"],
-.sag-session-btn.active {
+.sag-session-btn.active,
+.sag-session-card[data-current="true"] {
   background: linear-gradient(90deg, rgba(108, 92, 231, 0.32), rgba(108, 92, 231, 0.05));
   box-shadow: inset 2px 0 0 var(--sag-purple);
 }
@@ -1847,11 +1884,44 @@ dialog.sag-dialog.sag-confirm-dialog {
 }
 
 .sag-branch-badge {
-  max-width: 16rem;
-  padding: 0 0.4rem;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3rem;
+  max-width: 17rem;
+  padding: 0.05rem 0.42rem;
   border: 1px solid var(--sag-purple-dim);
   border-radius: 0.4rem;
   color: var(--sag-purple-light);
+  background: transparent;
+}
+
+.sag-branch-badge-btn {
+  cursor: pointer;
+  line-height: 1.35;
+  transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease;
+}
+
+.sag-branch-badge-btn:hover,
+.sag-branch-badge-btn:focus-visible,
+.sag-branch-badge-btn[aria-expanded="true"] {
+  background-color: color-mix(in srgb, var(--sag-purple) 18%, transparent);
+  border-color: var(--sag-purple-light);
+  color: var(--bs-body-color);
+  outline: none;
+}
+
+.sag-branch-badge-label {
+  min-width: 0;
+}
+
+.sag-branch-badge-caret {
+  font-size: 0.7rem;
+  opacity: 0.75;
+  flex-shrink: 0;
+}
+
+.sag-git-branch-icon {
+  flex-shrink: 0;
 }
 
 .sag-bg-pill {
@@ -5339,14 +5409,57 @@ mark.sag-fuzzy-hit {
 
 .sag-session-sub {
   display: flex;
-  align-items: baseline;
-  gap: 0.5rem;
+  align-items: center;
+  gap: 0.3rem;
   min-width: 0;
   width: 100%;
+  margin-top: 0.14rem;
+}
+
+.sag-session-branch-btn {
+  position: relative;
+  z-index: 1;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.24rem;
+  min-width: 0;
+  max-width: 68%;
+  padding: 0.02rem 0.3rem;
+  margin-left: -0.3rem;
+  border: 1px solid transparent;
+  border-radius: 0.3rem;
+  background: transparent;
+  color: color-mix(in srgb, var(--sag-purple-light) 78%, var(--bs-secondary-color));
+  font: inherit;
+  line-height: 1.25;
+  cursor: pointer;
+  transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease;
+}
+
+.sag-session-branch-btn:hover,
+.sag-session-branch-btn:focus-visible,
+.sag-session-branch-btn[aria-expanded="true"] {
+  background-color: color-mix(in srgb, var(--sag-purple) 20%, transparent);
+  border-color: var(--sag-purple-dim);
+  color: var(--bs-body-color);
+  outline: none;
+}
+
+.sag-session-branch-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sag-session-sub-sep {
+  flex-shrink: 0;
+  opacity: 0.6;
 }
 
 .sag-session-sub-meta {
   min-width: 0;
+  flex: 1 1 auto;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -5357,6 +5470,177 @@ mark.sag-fuzzy-hit {
   flex-shrink: 0;
   text-align: right;
   white-space: nowrap;
+}
+
+/* --- Anchored Git Branch Switcher Popover --- */
+
+.sag-branch-popover {
+  position: fixed;
+  bottom: auto;
+  left: 0;
+  top: 0;
+  width: min(21rem, calc(100vw - 20px));
+  min-width: 17.5rem;
+  max-width: calc(100vw - 20px);
+  z-index: calc(var(--z-popup) + 5);
+}
+
+.sag-branch-popover-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.4rem;
+  padding: 0.25rem 0.45rem 0.2rem;
+}
+
+.sag-branch-popover-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  min-width: 0;
+  font-size: 0.78rem;
+  font-weight: 600;
+  color: var(--bs-body-color);
+}
+
+.sag-branch-popover-badges {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.25rem;
+  flex-shrink: 0;
+}
+
+.sag-branch-status-pill {
+  font-size: 0.66rem;
+  line-height: 1.2;
+  padding: 0.08rem 0.34rem;
+  border-radius: 0.3rem;
+  border: 1px solid var(--sag-border);
+  white-space: nowrap;
+}
+
+.sag-branch-pill-dirty {
+  color: var(--sag-yellow, #ffd75f);
+  border-color: rgba(255, 215, 95, 0.38);
+  background-color: rgba(255, 215, 95, 0.09);
+}
+
+.sag-branch-pill-warn {
+  color: var(--sag-orange, #ff9f43);
+  border-color: rgba(255, 159, 67, 0.42);
+  background-color: rgba(255, 159, 67, 0.1);
+}
+
+.sag-branch-popover-banners:empty {
+  display: none;
+}
+
+.sag-branch-banner {
+  margin: 0.2rem 0.25rem 0.3rem;
+  padding: 0.4rem 0.55rem;
+  border-radius: 0.42rem;
+  font-size: 0.76rem;
+  line-height: 1.35;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.sag-branch-banner-info {
+  background-color: color-mix(in srgb, var(--sag-purple) 14%, transparent);
+  border: 1px solid var(--sag-purple-dim);
+  color: var(--bs-body-color);
+}
+
+.sag-branch-banner-warn {
+  background-color: rgba(255, 215, 95, 0.1);
+  border: 1px solid rgba(255, 215, 95, 0.35);
+  color: var(--sag-yellow, #ffd75f);
+}
+
+.sag-branch-banner-error {
+  background-color: rgba(255, 95, 135, 0.12);
+  border: 1px solid rgba(255, 95, 135, 0.45);
+  color: var(--sag-red, #ff5f87);
+}
+
+.sag-branch-popover-list {
+  max-height: min(19rem, 52vh);
+}
+
+.sag-branch-row .sag-popover-check {
+  width: 0.85rem;
+  flex-shrink: 0;
+  text-align: center;
+}
+
+.sag-branch-row:disabled {
+  opacity: 0.46;
+  cursor: default;
+}
+
+.sag-branch-row-current .sag-popover-row-label {
+  color: var(--sag-purple-light);
+  font-weight: 500;
+}
+
+.sag-branch-chip-tag {
+  font-size: 0.64rem;
+  line-height: 1.15;
+  padding: 0.05rem 0.3rem;
+  border-radius: 0.28rem;
+  border: 1px solid var(--sag-purple-dim);
+  color: var(--sag-purple-light);
+}
+
+.sag-branch-ab {
+  font-size: 0.72rem;
+  color: var(--sag-purple-light);
+}
+
+.sag-branch-age {
+  font-size: 0.7rem;
+  opacity: 0.72;
+}
+
+.sag-branch-section-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0.25rem 0.6rem 0.2rem;
+}
+
+.sag-branch-section-toggle {
+  border: 0;
+  background: transparent;
+  color: var(--bs-secondary-color);
+  font-size: 0.72rem;
+  cursor: pointer;
+  padding: 0 0.2rem;
+}
+
+.sag-branch-section-toggle:hover {
+  color: var(--bs-body-color);
+}
+
+.sag-branch-empty {
+  padding: 0.75rem 0.6rem;
+  font-size: 0.8rem;
+  text-align: center;
+}
+
+.sag-branch-create-btn .sag-popover-row-label {
+  color: var(--sag-purple-light);
+  font-weight: 500;
+}
+
+.sag-branch-create-form {
+  padding: 0.35rem 0.45rem 0.4rem;
+}
+
+.sag-branch-create-feedback {
+  margin-top: 0.3rem;
+  font-size: 0.73rem;
+  line-height: 1.3;
 }
 
 /* --- Universal Attach Modal & Attachment Chips --- */

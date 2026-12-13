@@ -138,6 +138,8 @@ const (
 	MethodFSIndex       = "fs/index"
 	MethodFSGitStatus   = "fs/gitStatus"
 	MethodFSGitDiff     = "fs/gitDiff"
+	MethodFSGitBranches = "fs/gitBranches"
+	MethodFSGitCheckout = "fs/gitCheckout"
 	MethodFSCreate      = "fs/create"
 	MethodFSWrite       = "fs/write"
 	MethodFSWriteBegin  = "fs/writeBegin"

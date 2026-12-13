@@ -1313,6 +1313,126 @@
       ],
       "type": "object"
     },
+    "FSGitBranch": {
+      "additionalProperties": false,
+      "properties": {
+        "ahead": {
+          "type": "integer"
+        },
+        "behind": {
+          "type": "integer"
+        },
+        "commitSha": {
+          "type": "string"
+        },
+        "commitSubject": {
+          "type": "string"
+        },
+        "current": {
+          "type": "boolean"
+        },
+        "lastCommitUnix": {
+          "type": "integer"
+        },
+        "name": {
+          "type": "string"
+        },
+        "remote": {
+          "type": "string"
+        },
+        "upstream": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "type": "object"
+    },
+    "FSGitBranchesParams": {
+      "additionalProperties": false,
+      "properties": {
+        "ref": {
+          "$ref": "#/$defs/FSRef"
+        }
+      },
+      "required": [
+        "ref"
+      ],
+      "type": "object"
+    },
+    "FSGitBranchesResult": {
+      "additionalProperties": false,
+      "properties": {
+        "branches": {
+          "items": {
+            "$ref": "#/$defs/FSGitBranch"
+          },
+          "type": "array"
+        },
+        "current": {
+          "type": "string"
+        },
+        "detached": {
+          "type": "boolean"
+        },
+        "dirty": {
+          "type": "boolean"
+        },
+        "headSha": {
+          "type": "string"
+        },
+        "inProgressOp": {
+          "type": "string"
+        },
+        "isRepo": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "isRepo"
+      ],
+      "type": "object"
+    },
+    "FSGitCheckoutParams": {
+      "additionalProperties": false,
+      "properties": {
+        "branch": {
+          "type": "string"
+        },
+        "create": {
+          "type": "boolean"
+        },
+        "ref": {
+          "$ref": "#/$defs/FSRef"
+        },
+        "trackRemote": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "ref"
+      ],
+      "type": "object"
+    },
+    "FSGitCheckoutResult": {
+      "additionalProperties": false,
+      "properties": {
+        "branch": {
+          "type": "string"
+        },
+        "detached": {
+          "type": "boolean"
+        },
+        "headSha": {
+          "type": "string"
+        },
+        "previousBranch": {
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
     "FSGitDiffFile": {
       "additionalProperties": false,
       "properties": {

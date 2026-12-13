@@ -6,6 +6,8 @@ import {
   openAttachModal,
   type AttachModalHandle,
 } from "./attach_modal.ts";
+import { closeBranchPopover, openBranchPopover } from "./branch_popover.ts";
+import { renderGitBranchIcon } from "./file_icons.ts";
 import { RightPanel } from "./right_panel.ts";
 import { listLeaves, normalizePersistedLayout, type EditorGroupId } from "./split_tree.ts";
 import { ChangesTab, type ChangesOpenTarget } from "./changes_tab.ts";
@@ -801,6 +803,8 @@ export class WorkspaceController {
   private composerChips: ComposerSlashChip[] = [];
   private readonly sessionComposerChips = new Map<string, ComposerSlashChip[]>();
   private expandedProjectLists = new Set<string>();
+  private readonly workspaceBranchCache = new Map<string, { isRepo: boolean; branch: string }>();
+  private readonly workspaceBranchProbing = new Set<string>();
   private readonly inputHistory = new InputHistory();
   private spinnerTimer: number | null = null;
   /** Polls bgproc/list while the BG pill shows; see syncBgPollTimer. */
@@ -4040,16 +4044,83 @@ export class WorkspaceController {
             );
           }
 
-          const rowContent: HTMLElement[] = [
-            el("div", { className: "d-flex align-items-center gap-2" }, titleRowChildren),
-          ];
-          if (subParts.meta || subParts.date) {
+          const cachedWsBranch = this.workspaceBranchCache.get(projKey);
+          let displayBranch = subParts.branch;
+          if (s.live) {
+            const liveStatusBranch = localState?.handle.status.branch ?? "";
+            if (liveStatusBranch) {
+              displayBranch = liveStatusBranch;
+            } else if (cachedWsBranch?.isRepo && cachedWsBranch.branch) {
+              displayBranch = cachedWsBranch.branch;
+            }
+          }
+
+          const selectBtn = el(
+            "button",
+            {
+              className: "sag-session-select-btn",
+              attrs: {
+                type: "button",
+                ...(isCurrent ? { "aria-current": "true" } : {}),
+              },
+            },
+            [el("div", { className: "d-flex align-items-center gap-2" }, titleRowChildren)],
+          );
+          selectBtn.addEventListener("click", () => {
+            void this.resumeAndActivate(proj.root, s.sessionId, projHostId);
+          });
+
+          const cardContent: HTMLElement[] = [selectBtn];
+          if (displayBranch || subParts.model || subParts.date) {
             const subChildren: HTMLElement[] = [];
-            if (subParts.meta) {
+            if (displayBranch) {
+              const branchBtn = el(
+                "button",
+                {
+                  className: "sag-session-branch-btn",
+                  title: s.live
+                    ? `Git branch: ${displayBranch} (click to switch branch in ${projLabel})`
+                    : `Branch when chat ran: ${displayBranch} (click to switch branch in ${projLabel})`,
+                  attrs: {
+                    type: "button",
+                    "aria-haspopup": "dialog",
+                    "aria-expanded": "false",
+                  },
+                },
+                [
+                  renderGitBranchIcon(11),
+                  el("span", {
+                    className: "sag-session-branch-name",
+                    text: displayBranch,
+                  }),
+                ],
+              );
+              branchBtn.addEventListener("click", (ev) => {
+                ev.stopPropagation();
+                this.openWorkspaceBranchSwitcher(
+                  branchBtn,
+                  proj.root,
+                  projHostId,
+                  projLabel,
+                  !s.live ? displayBranch : undefined,
+                );
+              });
+              subChildren.push(branchBtn);
+            }
+            if (displayBranch && subParts.model) {
+              subChildren.push(
+                el("span", {
+                  className: "sag-session-sub-sep",
+                  text: "·",
+                  attrs: { "aria-hidden": "true" },
+                }),
+              );
+            }
+            if (subParts.model) {
               subChildren.push(
                 el("span", {
                   className: "sag-session-sub-meta",
-                  text: subParts.meta,
+                  text: subParts.model,
                 }),
               );
             }
@@ -4061,7 +4132,7 @@ export class WorkspaceController {
                 }),
               );
             }
-            rowContent.push(
+            cardContent.push(
               el(
                 "div",
                 { className: "sag-session-sub text-secondary small font-monospace" },
@@ -4070,33 +4141,29 @@ export class WorkspaceController {
             );
           }
 
-          const rowBtn = el(
-            "button",
+          const rowCard = el(
+            "div",
             {
               className: isArchived
-                ? "sag-session-btn sag-session-archived flex-grow-1 text-truncate"
-                : "sag-session-btn flex-grow-1 text-truncate",
+                ? "sag-session-card sag-session-archived flex-grow-1"
+                : "sag-session-card flex-grow-1",
               title: `${titleText} (${s.sessionId})`,
               attrs: {
-                type: "button",
-                ...(isCurrent ? { "aria-current": "true" } : {}),
+                ...(isCurrent ? { "data-current": "true" } : {}),
               },
             },
-            rowContent,
+            cardContent,
           );
-          rowBtn.addEventListener("click", () => {
-            void this.resumeAndActivate(proj.root, s.sessionId, projHostId);
-          });
-          rowBtn.addEventListener("contextmenu", (ev) => {
+          rowCard.addEventListener("contextmenu", (ev) => {
             ev.preventDefault();
-            this.openSessionMenu(rowBtn, proj.root, projHostId, s, {
+            this.openSessionMenu(rowCard, proj.root, projHostId, s, {
               x: ev.clientX,
               y: ev.clientY,
             });
           });
 
           const rowWrap = el("div", { className: "sag-session-row d-flex align-items-center gap-1" }, [
-            rowBtn,
+            rowCard,
             this.rowMenuButton(`Actions for ${titleText}`, (anchor) => {
               this.openSessionMenu(anchor, proj.root, projHostId, s);
             }),
@@ -4746,6 +4813,7 @@ export class WorkspaceController {
     this.rightPanel.setWorkspaceMeta(label, wsState?.recents ?? [], fsSupported);
     this.fileTree.setWorkspaceHeader(label, wsKey);
     if (wsKey !== this.syncedWorkspaceKey || wsChanged) {
+      closeBranchPopover();
       const prevWsKey = this.syncedWorkspaceKey;
       if (prevWsKey) {
         this.retainDirtyTabsInWorkspaceState(prevWsKey);
@@ -6076,12 +6144,121 @@ export class WorkspaceController {
           const st = this.sessions.get(sid);
           if (!st) return;
           st.handle = snap.session;
+          const hostId = st.handle.hostId ?? st.handle.status.hostId ?? "";
+          const wsKey = projectWorkspaceKey(hostId, st.handle.root);
+          if (st.handle.status.branch) {
+            this.workspaceBranchCache.set(wsKey, {
+              isRepo: true,
+              branch: st.handle.status.branch,
+            });
+          } else if (hostId) {
+            this.probeWorkspaceBranch(st.handle.root, hostId, true);
+          }
+          void this.refreshLists();
           if (sid === this.activeSessionId) {
             this.scheduleRender();
           }
         })
         .catch(() => undefined);
     }, 250);
+  }
+
+  private isWorkspaceTurnBusy(root: string, hostId: string): boolean {
+    for (const st of this.sessions.values()) {
+      const stHost = st.handle.hostId ?? st.handle.status.hostId ?? "";
+      if (stHost === hostId && st.handle.root === root && st.activeTurnId) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private getWorkspaceUnsavedFiles(root: string, hostId: string): string[] {
+    const wsKey = projectWorkspaceKey(hostId, root);
+    const docMap = this.workspaceFileDocs.get(wsKey);
+    if (!docMap) return [];
+    const dirty: string[] = [];
+    for (const [rel, doc] of docMap) {
+      if (doc.isDirtyBuffer()) {
+        dirty.push(rel);
+      }
+    }
+    return dirty;
+  }
+
+  private probeWorkspaceBranch(root: string, hostId: string, force = false): void {
+    if (!root) return;
+    const wsKey = projectWorkspaceKey(hostId, root);
+    if (this.workspaceBranchProbing.has(wsKey)) return;
+    if (!force && this.workspaceBranchCache.has(wsKey)) return;
+    this.workspaceBranchProbing.add(wsKey);
+    const ref: FSRef = { root, ...(hostId ? { hostId } : {}) };
+    void rpc
+      .fsGitBranches({ ref })
+      .then((res) => {
+        const nextBranch = res.current || (res.detached && res.headSha ? res.headSha : "");
+        const prev = this.workspaceBranchCache.get(wsKey);
+        this.workspaceBranchCache.set(wsKey, { isRepo: res.isRepo, branch: nextBranch });
+        if (!prev || prev.isRepo !== res.isRepo || prev.branch !== nextBranch) {
+          this.scheduleRender();
+        }
+      })
+      .catch(() => undefined)
+      .finally(() => {
+        this.workspaceBranchProbing.delete(wsKey);
+      });
+  }
+
+  private openWorkspaceBranchSwitcher(
+    anchor: HTMLElement,
+    root: string,
+    hostId: string,
+    projectLabel: string,
+    preferredBranch?: string,
+  ): void {
+    const ref: FSRef = { root, ...(hostId ? { hostId } : {}) };
+    const wsKey = projectWorkspaceKey(hostId, root);
+    openBranchPopover({
+      anchor,
+      ref,
+      projectLabel,
+      preferredBranch,
+      onBeforeOpen: () => {
+        this.closePlanExecModelMenu();
+        this.closePopover();
+      },
+      isWorkspaceBusy: () => this.isWorkspaceTurnBusy(root, hostId),
+      getUnsavedFiles: () => this.getWorkspaceUnsavedFiles(root, hostId),
+      loadBranches: () => this.withRemoteBinaryCheck(() => rpc.fsGitBranches({ ref })),
+      checkout: (params) => this.withRemoteBinaryCheck(() => rpc.fsGitCheckout(params)),
+      onSwitched: (res) => {
+        const nextBranch = res.branch || res.headSha || "";
+        this.workspaceBranchCache.set(wsKey, { isRepo: true, branch: nextBranch });
+        for (const st of this.sessions.values()) {
+          const stHost = st.handle.hostId ?? st.handle.status.hostId ?? "";
+          if (stHost === hostId && st.handle.root === root) {
+            st.handle.status.branch = nextBranch;
+          }
+        }
+        if (nextBranch) {
+          this.showToast(`Switched ${projectLabel} to ${nextBranch}`);
+        }
+        void this.refreshLists();
+        const active = this.getActiveSession();
+        const activeHost = active?.handle.hostId ?? active?.handle.status.hostId ?? "";
+        if (active && active.handle.root === root && activeHost === hostId) {
+          void this.refreshActiveSessionSnapshot();
+          if (this.rightPanel.isOpen()) {
+            this.notifyAllFileEditors();
+            void this.fileTree.refreshAllExpanded();
+            if (this.rightPanel.getActiveTabId() === CHANGES_TAB_ID) {
+              this.changesTab.refresh();
+            }
+          }
+        }
+        this.scheduleRender();
+      },
+    });
   }
 
   private handleWorkspaceWatchEvent(ev: DaemonEvent): void {
@@ -6323,25 +6500,66 @@ export class WorkspaceController {
       ? projectWorkspaceKey(curHostId, cur.handle.root)
       : "Open a project to start a session";
 
+    const curWsKey = cur ? projectWorkspaceKey(curHostId, cur.handle.root) : "";
+    const curProjLabel = cur
+      ? formatProjectLabel(cur.handle.root, curHostId ? "" : this.userHome)
+      : "Sagittarius";
+    if (cur && cur.handle.status.branch) {
+      this.workspaceBranchCache.set(curWsKey, {
+        isRepo: true,
+        branch: cur.handle.status.branch,
+      });
+    } else if (cur && curHostId && !this.workspaceBranchCache.has(curWsKey)) {
+      this.probeWorkspaceBranch(cur.handle.root, curHostId);
+    }
+    const curCachedBranch = curWsKey ? this.workspaceBranchCache.get(curWsKey) : undefined;
+    const curBranch =
+      cur?.handle.status.branch || (curCachedBranch?.isRepo ? curCachedBranch.branch : "") || "";
+
+    const branchBadgeNodes: HTMLElement[] = [];
+    if (cur && curBranch) {
+      const topBranchBtn = el(
+        "button",
+        {
+          className:
+            "sag-branch-badge sag-branch-badge-btn sag-no-drag small font-monospace flex-shrink-0",
+          title: `Git branch: ${curBranch} (click to switch branch in ${curProjLabel})`,
+          attrs: {
+            type: "button",
+            "aria-haspopup": "dialog",
+            "aria-expanded": "false",
+          },
+        },
+        [
+          renderGitBranchIcon(12),
+          el("span", {
+            className: "sag-branch-badge-label text-truncate",
+            text: curBranch,
+          }),
+          el("span", {
+            className: "sag-branch-badge-caret",
+            text: "▾",
+            attrs: { "aria-hidden": "true" },
+          }),
+        ],
+      );
+      topBranchBtn.addEventListener("click", () => {
+        this.openWorkspaceBranchSwitcher(topBranchBtn, cur.handle.root, curHostId, curProjLabel);
+      });
+      branchBadgeNodes.push(topBranchBtn);
+    }
+
     const titleWrap = el("div", { className: "d-flex flex-column min-w-0" }, [
       el("h1", {
         className: "h6 mb-0 fw-semibold text-truncate",
-        text: cur ? formatProjectLabel(cur.handle.root, curHostId ? "" : this.userHome) : "Sagittarius",
+        text: curProjLabel,
       }),
       el("div", { className: "d-flex align-items-center gap-2 min-w-0" }, [
         el("span", {
           className: "text-secondary small font-monospace text-truncate",
           text: subtitleText,
         }),
-        ...(cur?.handle.status.branch
-          ? [
-              el("span", {
-                className: "sag-branch-badge small font-monospace text-truncate flex-shrink-0",
-                text: `⎇ ${cur.handle.status.branch}`,
-                title: `Git branch: ${cur.handle.status.branch}`,
-              }),
-            ]
-          : []),
+        ...branchBadgeNodes,
       ]),
     ]);
 
@@ -7606,6 +7824,7 @@ export class WorkspaceController {
       return;
     }
     this.closePlanExecModelMenu();
+    closeBranchPopover();
     this.closePopover();
     this.popoverScope = defaultPopoverScopeForWorkspace(
       this.currentWorkspaceKey(),

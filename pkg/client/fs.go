@@ -70,6 +70,25 @@ func (c *Client) FSGitDiff(ctx context.Context, in protocol.FSGitDiffParams) (*p
 	return &out, nil
 }
 
+// FSGitBranches returns the repository's current checkout state and available
+// local and remote-tracking branches for in.Ref.
+func (c *Client) FSGitBranches(ctx context.Context, in protocol.FSGitBranchesParams) (*protocol.FSGitBranchesResult, error) {
+	var out protocol.FSGitBranchesResult
+	if err := c.conn.Call(ctx, protocol.MethodFSGitBranches, in, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// FSGitCheckout switches or creates a Git branch in in.Ref without force.
+func (c *Client) FSGitCheckout(ctx context.Context, in protocol.FSGitCheckoutParams) (*protocol.FSGitCheckoutResult, error) {
+	var out protocol.FSGitCheckoutResult
+	if err := c.conn.Call(ctx, protocol.MethodFSGitCheckout, in, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
 // FSCreate creates a new empty file or directory at in.Path.
 func (c *Client) FSCreate(ctx context.Context, in protocol.FSCreateParams) (*protocol.FSCreateResult, error) {
 	var out protocol.FSCreateResult

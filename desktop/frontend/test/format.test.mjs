@@ -16,6 +16,7 @@ import {
   formatProjectLabel,
   formatProviderModelLabel,
   formatSessionSubtitle,
+  formatSessionSubtitleParts,
   formatToolDisplay,
   groupPromptPresets,
   looksLikeUnifiedDiff,
@@ -53,6 +54,21 @@ test("formatSessionSubtitle never slices default CLI session IDs into 'sagittar'
   );
   assert.match(withBranchAndDate, /^main · /);
   assert.doesNotMatch(withBranchAndDate, /sagittar/);
+
+  const split = formatSessionSubtitleParts(
+    {
+      sessionId: "sagittarius-4242",
+      branch: "feat/demo",
+      model: "gemini-2.5-pro",
+      updated: "2026-12-03T14:20:00Z",
+      live: true,
+    },
+    Date.parse("2026-12-04T10:00:00Z"),
+  );
+  assert.equal(split.branch, "feat/demo");
+  assert.equal(split.model, "gemini-2.5-pro");
+  assert.equal(split.meta, "feat/demo · gemini-2.5-pro");
+  assert.notEqual(split.date, "");
 });
 
 test("formatMetricsSummary formats tokens, context %, speed, and cost", () => {

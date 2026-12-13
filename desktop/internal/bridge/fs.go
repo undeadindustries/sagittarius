@@ -69,6 +69,25 @@ func (s *Service) FsGitDiff(ctx context.Context, in protocol.FSGitDiffParams) (*
 	return cli.FSGitDiff(ctx, in)
 }
 
+// FsGitBranches returns the repository checkout state and available local and
+// remote-tracking branches for the workspace.
+func (s *Service) FsGitBranches(ctx context.Context, in protocol.FSGitBranchesParams) (*protocol.FSGitBranchesResult, error) {
+	cli, _, err := s.ensureClient(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return cli.FSGitBranches(ctx, in)
+}
+
+// FsGitCheckout switches or creates a Git branch in the workspace without force.
+func (s *Service) FsGitCheckout(ctx context.Context, in protocol.FSGitCheckoutParams) (*protocol.FSGitCheckoutResult, error) {
+	cli, _, err := s.ensureClient(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return cli.FSGitCheckout(ctx, in)
+}
+
 // FsCreate creates an empty file or folder inside the workspace via the daemon.
 func (s *Service) FsCreate(ctx context.Context, in protocol.FSCreateParams) (*protocol.FSCreateResult, error) {
 	cli, _, err := s.ensureClient(ctx)

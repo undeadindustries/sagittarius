@@ -33,6 +33,8 @@ type Backend interface {
 	Index(ctx context.Context) (*protocol.FSIndexResult, error)
 	GitStatus(ctx context.Context) (*protocol.FSGitStatusResult, error)
 	GitDiff(ctx context.Context, relPath string, staged bool) (*protocol.FSGitDiffResult, error)
+	GitBranches(ctx context.Context) (*protocol.FSGitBranchesResult, error)
+	GitCheckout(ctx context.Context, in protocol.FSGitCheckoutParams) (*protocol.FSGitCheckoutResult, error)
 	Create(ctx context.Context, in protocol.FSCreateParams) (*protocol.FSCreateResult, error)
 	Write(ctx context.Context, in protocol.FSWriteParams) (*protocol.FSWriteResult, error)
 	BeginUpload(ctx context.Context, in protocol.FSWriteBeginParams) (UploadSession, error)

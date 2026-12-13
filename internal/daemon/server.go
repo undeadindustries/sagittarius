@@ -1255,6 +1255,7 @@ func (s *Server) handleSessionList(ctx context.Context, raw json.RawMessage) (an
 		tmpDir, _ := storage.ProjectTmpDir(projKey)
 		for _, info := range infos {
 			listID, live, recordID, model := info.ID, false, "", ""
+			branch := info.Branch
 			msgCount := info.MessageCount
 			isTemp := info.Temporary
 			isSideQ := info.SideQuestion
@@ -1277,11 +1278,17 @@ func (s *Server) handleSessionList(ctx context.Context, raw json.RawMessage) (an
 				if owner.id != info.ID {
 					recordID = info.ID
 				}
-				// Live rows show the runner's current model, like the
-				// not-yet-persisted rows below, so /model shows up here.
+				// Live rows show the runner's current model and live local
+				// branch, like the not-yet-persisted rows below, so /model and
+				// branch switches show up immediately.
 				if owner.eng != nil && owner.eng.Runner != nil {
 					model = owner.eng.Runner.Model()
 					msgCount = max(msgCount, len(owner.eng.Runner.History()))
+				}
+				if owner.eng != nil && owner.eng.Workspace.HostID == "" {
+					if liveBranch := session.CurrentBranch(owner.eng.Root); liveBranch != "" {
+						branch = liveBranch
+					}
 				}
 			} else if _, handleTaken := liveIDs[info.ID]; handleTaken {
 				// The live handle that started this record has rotated to
@@ -1319,7 +1326,7 @@ func (s *Server) handleSessionList(ctx context.Context, raw json.RawMessage) (an
 				Root:                ws.Root,
 				HostID:              ws.HostID,
 				Title:               info.DisplayName,
-				Branch:              info.Branch,
+				Branch:              branch,
 				Model:               model,
 				Live:                live,
 				Updated:             info.LastUpdated,

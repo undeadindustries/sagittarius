@@ -250,6 +250,21 @@ export function resolveFileVisual(name: string): FileTypeVisual | null {
   return null;
 }
 
+/** Creates a crisp monochrome Git branch fork SVG icon (stroke="currentColor"). */
+export function renderGitBranchIcon(size = 12): SVGSVGElement {
+  return makeSvg(
+    [
+      { tag: "circle", attrs: { cx: "5", cy: "4.2", r: "1.6", stroke: "currentColor", "stroke-width": "1.35" } },
+      { tag: "circle", attrs: { cx: "11", cy: "6.8", r: "1.6", stroke: "currentColor", "stroke-width": "1.35" } },
+      { tag: "circle", attrs: { cx: "5", cy: "11.8", r: "1.6", stroke: "currentColor", "stroke-width": "1.35" } },
+      { tag: "line", attrs: { x1: "5", y1: "5.8", x2: "5", y2: "10.2", stroke: "currentColor", "stroke-width": "1.35" } },
+      { tag: "path", attrs: { d: "M9.4 6.8H7.2a2.2 2.2 0 0 0-2.2 2.2", stroke: "currentColor", "stroke-width": "1.35" } },
+    ],
+    size,
+    "sag-svg-icon sag-git-branch-icon",
+  );
+}
+
 /** Creates a compact 16×16 file or folder icon element for tabs and tree rows. */
 export function renderEntryIcon(
   name: string,

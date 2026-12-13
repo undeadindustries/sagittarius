@@ -18,6 +18,8 @@ const (
 	MaxFSIndexPaths = 100000
 	// MaxFSGitStatusBytes caps git status porcelain output parsed by fs/gitStatus.
 	MaxFSGitStatusBytes = 4 * 1024 * 1024
+	// MaxFSGitBranchesBytes caps git for-each-ref output parsed by fs/gitBranches.
+	MaxFSGitBranchesBytes = 4 * 1024 * 1024
 	// MaxFSCopyEntries caps entries duplicated in one recursive fs/copy call.
 	MaxFSCopyEntries = 20000
 	// MaxFSCopyBytes caps total bytes duplicated in one recursive fs/copy call (4 GiB).
@@ -156,6 +158,56 @@ type FSGitStatusResult struct {
 	Branch    string             `json:"branch,omitempty"`
 	Entries   []FSGitStatusEntry `json:"entries,omitempty"`
 	Truncated bool               `json:"truncated,omitempty"`
+}
+
+// FSGitBranchesParams is the input to fs/gitBranches.
+type FSGitBranchesParams struct {
+	Ref FSRef `json:"ref"`
+}
+
+// FSGitBranch describes one local or remote-tracking Git branch returned by
+// fs/gitBranches.
+type FSGitBranch struct {
+	Name           string `json:"name"`
+	Remote         string `json:"remote,omitempty"`
+	Current        bool   `json:"current,omitempty"`
+	Upstream       string `json:"upstream,omitempty"`
+	Ahead          int    `json:"ahead,omitempty"`
+	Behind         int    `json:"behind,omitempty"`
+	CommitSHA      string `json:"commitSha,omitempty"`
+	CommitSubject  string `json:"commitSubject,omitempty"`
+	LastCommitUnix int64  `json:"lastCommitUnix,omitempty"`
+}
+
+// FSGitBranchesResult reports the workspace repository's current checkout
+// state, working-tree cleanliness, any blocking in-progress Git operation, and
+// available local and remote-tracking branches.
+type FSGitBranchesResult struct {
+	IsRepo       bool          `json:"isRepo"`
+	Current      string        `json:"current,omitempty"`
+	Detached     bool          `json:"detached,omitempty"`
+	HeadSHA      string        `json:"headSha,omitempty"`
+	Dirty        bool          `json:"dirty,omitempty"`
+	InProgressOp string        `json:"inProgressOp,omitempty"`
+	Branches     []FSGitBranch `json:"branches,omitempty"`
+}
+
+// FSGitCheckoutParams requests switching the workspace working tree to Branch,
+// creating a new local branch from HEAD when Create is true, or creating a
+// local tracking branch from TrackRemote (for example "origin/feat/foo").
+type FSGitCheckoutParams struct {
+	Ref         FSRef  `json:"ref"`
+	Branch      string `json:"branch,omitempty"`
+	Create      bool   `json:"create,omitempty"`
+	TrackRemote string `json:"trackRemote,omitempty"`
+}
+
+// FSGitCheckoutResult reports the resulting HEAD state after fs/gitCheckout.
+type FSGitCheckoutResult struct {
+	Branch         string `json:"branch,omitempty"`
+	PreviousBranch string `json:"previousBranch,omitempty"`
+	HeadSHA        string `json:"headSha,omitempty"`
+	Detached       bool   `json:"detached,omitempty"`
 }
 
 // FSCreateParams creates an empty file or directory (plus missing parent

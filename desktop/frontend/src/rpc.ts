@@ -30,6 +30,10 @@ import type {
   FSCreateResult,
   FSWriteParams,
   FSWriteResult,
+  FSGitBranchesParams,
+  FSGitBranchesResult,
+  FSGitCheckoutParams,
+  FSGitCheckoutResult,
   FSGitDiffParams,
   FSGitDiffResult,
   FSGitStatusParams,
@@ -678,6 +682,12 @@ export const rpc = {
   },
   fsGitDiff(params: FSGitDiffParams): Promise<FSGitDiffResult> {
     return invoke<FSGitDiffResult>("FsGitDiff", params);
+  },
+  fsGitBranches(params: FSGitBranchesParams): Promise<FSGitBranchesResult> {
+    return invoke<FSGitBranchesResult>("FsGitBranches", params);
+  },
+  fsGitCheckout(params: FSGitCheckoutParams): Promise<FSGitCheckoutResult> {
+    return invoke<FSGitCheckoutResult>("FsGitCheckout", params);
   },
   changesList(params: ChangesListParams): Promise<ChangesListResult> {
     return invoke<ChangesListResult>("ChangesList", params);

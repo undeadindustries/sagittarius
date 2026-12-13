@@ -41,6 +41,8 @@ export function formatProjectLabel(root: string, userHome: string): string {
 }
 
 export interface SessionSubtitleParts {
+  branch: string;
+  model: string;
   meta: string;
   date: string;
 }
@@ -49,11 +51,15 @@ export function formatSessionSubtitleParts(
   s: SessionSummary,
   nowMs = Date.now(),
 ): SessionSubtitleParts {
+  const branch = s.branch ?? "";
+  const model = s.model ?? "";
   const metaParts: string[] = [];
-  if (s.branch) metaParts.push(s.branch);
-  if (s.model) metaParts.push(s.model);
+  if (branch) metaParts.push(branch);
+  if (model) metaParts.push(model);
   const date = s.updated ? formatShortTimestamp(s.updated, nowMs) : "";
   return {
+    branch,
+    model,
     meta: metaParts.join(" · "),
     date,
   };
