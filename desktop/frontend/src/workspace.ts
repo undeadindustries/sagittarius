@@ -8,6 +8,11 @@ import {
 } from "./attach_modal.ts";
 import { closeBranchPopover, openBranchPopover } from "./branch_popover.ts";
 import { renderGitBranchIcon } from "./file_icons.ts";
+import {
+  computeWindowTitle,
+  filterProjectsForWindow,
+  shellWindowModeAttr,
+} from "./window_mode_model.ts";
 import { RightPanel } from "./right_panel.ts";
 import { listLeaves, normalizePersistedLayout, type EditorGroupId } from "./split_tree.ts";
 import { ChangesTab, type ChangesOpenTarget } from "./changes_tab.ts";
@@ -194,6 +199,7 @@ import type {
   SessionHandle,
   SessionSummary,
   StatusSnapshot,
+  WindowSpec,
 } from "./types.ts";
 
 export type DialogName =
@@ -805,6 +811,9 @@ export class WorkspaceController {
   private expandedProjectLists = new Set<string>();
   private readonly workspaceBranchCache = new Map<string, { isRepo: boolean; branch: string }>();
   private readonly workspaceBranchProbing = new Set<string>();
+  private windowSpec: WindowSpec = { name: "main", kind: "all" };
+  private lastWindowTitle = "";
+  private listsChangedTimer: number | null = null;
   private readonly inputHistory = new InputHistory();
   private spinnerTimer: number | null = null;
   /** Polls bgproc/list while the BG pill shows; see syncBgPollTimer. */
@@ -1125,7 +1134,13 @@ export class WorkspaceController {
       void this.handleDaemonReconnected(initInfo);
     });
     rpc.onConfirmQuit(() => {
-      void this.handleConfirmUnsavedQuit();
+      void this.handleConfirmUnsavedQuit("app");
+    });
+    rpc.onConfirmCloseWindow(() => {
+      void this.handleConfirmUnsavedQuit("window");
+    });
+    rpc.onListsChanged(() => {
+      this.scheduleCrossWindowListRefresh();
     });
     rpc.onFilesDropped((ev) => {
       void this.explorerActions.handleNativeFilesDropped(ev);
@@ -1156,6 +1171,8 @@ export class WorkspaceController {
 
     try {
       const boot = await rpc.bootstrap();
+      this.windowSpec = boot.window ?? { name: "main", kind: "all" };
+      this.rootEl.setAttribute("data-window-mode", shellWindowModeAttr(this.windowSpec));
       this.initInfo = boot.init;
       this.terminalTab.setSupported(Boolean(this.initInfo?.capabilities?.terminal ?? true));
       this.fsClient.setWatchSupported(Boolean(this.initInfo?.capabilities?.fsWatch));
@@ -1208,6 +1225,75 @@ export class WorkspaceController {
           this.showNotificationWarningOnce(msg);
         }
       });
+  }
+
+  private scheduleCrossWindowListRefresh(): void {
+    if (this.listsChangedTimer !== null) {
+      window.clearTimeout(this.listsChangedTimer);
+    }
+    this.listsChangedTimer = window.setTimeout(() => {
+      this.listsChangedTimer = null;
+      void this.refreshLists();
+    }, 100);
+  }
+
+  private async openProjectInNewWindow(root: string, hostId: string, label: string): Promise<void> {
+    try {
+      await rpc.openWindow({
+        kind: "project",
+        root,
+        ...(hostId ? { hostId } : {}),
+        title: `${label} — Sagittarius`,
+      });
+    } catch (err) {
+      this.showToast(`Open project window failed: ${formatError(err)}`, true);
+    }
+  }
+
+  private async openChatInNewWindow(
+    root: string,
+    hostId: string,
+    sessionId: string,
+    chatTitle: string,
+    projLabel: string,
+  ): Promise<void> {
+    try {
+      await rpc.openWindow({
+        kind: "chat",
+        root,
+        sessionId,
+        ...(hostId ? { hostId } : {}),
+        title: computeWindowTitle({ name: "", kind: "chat", root, sessionId }, projLabel, chatTitle),
+      });
+    } catch (err) {
+      this.showToast(`Open chat window failed: ${formatError(err)}`, true);
+    }
+  }
+
+  private async openSummaryInNewWindow(
+    root: string,
+    hostId: string,
+    s: SessionSummary,
+    chatTitle: string,
+    projLabel: string,
+  ): Promise<void> {
+    try {
+      let sid = s.sessionId;
+      if (!s.live) {
+        const handle = await this.withRemoteBinaryCheck(() =>
+          rpc.sessionResume({
+            root,
+            ref: s.sessionId,
+            ...(hostId ? { hostId } : {}),
+          }),
+        );
+        sid = handle.sessionId;
+      }
+      await this.openChatInNewWindow(root, hostId, sid, chatTitle, projLabel);
+    } catch (err) {
+      if (err instanceof RemoteSkewCancelled) return;
+      this.showToast(`Open chat window failed: ${formatError(err)}`, true);
+    }
   }
 
   public async refreshLists(): Promise<void> {
@@ -2015,14 +2101,14 @@ export class WorkspaceController {
         (s) => s.sessionId === launch.sessionId,
       );
       const root = launch.workDir || matched?.root || this.projects[0]?.root || "";
-      const hostId = matched?.hostId ?? "";
+      const hostId = launch.hostId || matched?.hostId || "";
       if (root) {
         await this.resumeAndActivate(root, launch.sessionId, hostId);
         return;
       }
     }
     if (launch.workDir) {
-      await this.openAndSelectProject(launch.workDir);
+      await this.openAndSelectProject(launch.workDir, launch.hostId ?? "");
       return;
     }
     const firstLive = pickStartupLiveSession(this.sessionSummaries);
@@ -2442,6 +2528,44 @@ export class WorkspaceController {
       case "open-project":
         await this.pickAndOpenProject();
         break;
+      case "open-project-window": {
+        const root = this.getActiveRoot();
+        const hostId = this.getActiveHostId();
+        if (!root) {
+          this.showToast("Open a project first to launch it in a new window.", true);
+          break;
+        }
+        const label = formatProjectLabel(root, hostId ? "" : this.userHome);
+        await this.openProjectInNewWindow(root, hostId, label);
+        break;
+      }
+      case "open-chat-window": {
+        const cur = this.getActiveSession();
+        if (!cur) {
+          this.showToast("Open a chat first to pop it out into a new window.", true);
+          break;
+        }
+        const hostId = cur.handle.hostId ?? cur.handle.status.hostId ?? "";
+        const label = formatProjectLabel(cur.handle.root, hostId ? "" : this.userHome);
+        const title =
+          this.sessionSummaries.find((s) => s.sessionId === cur.handle.sessionId)?.title || "Chat";
+        await this.openChatInNewWindow(cur.handle.root, hostId, cur.handle.sessionId, title, label);
+        break;
+      }
+      case "open-main-window": {
+        const cur = this.getActiveSession();
+        const hostId = cur?.handle.hostId ?? cur?.handle.status.hostId ?? this.getActiveHostId();
+        const root = cur?.handle.root ?? this.getActiveRoot();
+        await rpc
+          .openWindow({
+            kind: "all",
+            ...(hostId ? { hostId } : {}),
+            ...(root ? { root } : {}),
+            ...(cur?.handle.sessionId ? { sessionId: cur.handle.sessionId } : {}),
+          })
+          .catch((e) => this.showToast(`Open window failed: ${formatError(e)}`, true));
+        break;
+      }
       case "new-workspace":
         this.callbacks.openDialog("new-project");
         break;
@@ -3699,39 +3823,45 @@ export class WorkspaceController {
         }),
         el("span", { className: "sag-brand-name sag-gradient-text", text: "Sagittarius" }),
       ]),
-      btn(
-        "SSH…",
-        "btn btn-sm btn-link text-secondary text-decoration-none py-0 px-1 small",
-        () => this.openRemoteHostsDialog(),
-        { title: "Manage Remote SSH Hosts", "aria-label": "Manage Remote SSH Hosts" },
-      ),
+      ...(this.windowSpec.kind === "all"
+        ? [
+            btn(
+              "SSH…",
+              "btn btn-sm btn-link text-secondary text-decoration-none py-0 px-1 small",
+              () => this.openRemoteHostsDialog(),
+              { title: "Manage Remote SSH Hosts", "aria-label": "Manage Remote SSH Hosts" },
+            ),
+          ]
+        : []),
     ]);
     this.sidebarHostEl.appendChild(brandRow);
 
-    // Primary project actions sit at the top, under the brand and above the
-    // host filter, so they stay visible without scrolling a long list.
-    this.sidebarHostEl.appendChild(
-      el("div", { className: "d-flex gap-2 mt-2 mb-1" }, [
-        btn(
-          "Open Project",
-          "btn btn-sm btn-outline-light flex-grow-1",
-          () => {
-            void this.pickAndOpenProject();
-          },
-          { title: "Open an existing project folder" },
-        ),
-        btn(
-          "New...",
-          "btn btn-sm btn-outline-secondary",
-          () => {
-            this.callbacks.openDialog("new-project");
-          },
-          { title: "Create a new workspace folder" },
-        ),
-      ]),
-    );
+    // Primary project actions and host filter sit at the top of the All-Projects
+    // window only; single-project windows keep the sidebar focused on that repo.
+    if (this.windowSpec.kind === "all") {
+      this.sidebarHostEl.appendChild(
+        el("div", { className: "d-flex gap-2 mt-2 mb-1" }, [
+          btn(
+            "Open Project",
+            "btn btn-sm btn-outline-light flex-grow-1",
+            () => {
+              void this.pickAndOpenProject();
+            },
+            { title: "Open an existing project folder" },
+          ),
+          btn(
+            "New...",
+            "btn btn-sm btn-outline-secondary",
+            () => {
+              this.callbacks.openDialog("new-project");
+            },
+            { title: "Create a new workspace folder" },
+          ),
+        ]),
+      );
+    }
 
-    if (this.remoteHosts.length > 0) {
+    if (this.windowSpec.kind === "all" && this.remoteHosts.length > 0) {
       const switcher = el("div", {
         className: "sag-host-switcher",
         attrs: { role: "group", "aria-label": "Filter workspaces by host" },
@@ -3774,7 +3904,9 @@ export class WorkspaceController {
     }
 
     clearNode(this.sidebarListEl);
-    const filteredProjects = this.projects.filter((p) => {
+    const windowProjects = filterProjectsForWindow(this.projects, this.windowSpec);
+    const filteredProjects = windowProjects.filter((p) => {
+      if (this.windowSpec.kind === "project") return true;
       const hid = p.hostId ?? "";
       if (!this.selectedHostFilter) return true;
       if (this.selectedHostFilter === "local") return hid === "";
@@ -3815,10 +3947,11 @@ export class WorkspaceController {
       return a.root.localeCompare(b.root);
     });
 
+    const isProjectScopedWindow = this.windowSpec.kind === "project";
     for (const proj of sortedProjects) {
       const projHostId = proj.hostId ?? "";
       const hostKey = hostCollapseKey(projHostId);
-      if (this.remoteHosts.length > 0 && projHostId !== lastGroupHost) {
+      if (!isProjectScopedWindow && this.remoteHosts.length > 0 && projHostId !== lastGroupHost) {
         const isFirstHostGroup = lastGroupHost === "__none__";
         lastGroupHost = projHostId;
         const hostMeta = projHostId ? this.remoteHosts.find((h) => h.id === projHostId) : undefined;
@@ -3869,7 +4002,7 @@ export class WorkspaceController {
         );
         this.sidebarListEl.appendChild(groupHeader);
       }
-      if (this.remoteHosts.length > 0 && this.collapsedHosts.has(hostKey)) {
+      if (!isProjectScopedWindow && this.remoteHosts.length > 0 && this.collapsedHosts.has(hostKey)) {
         continue;
       }
 
@@ -3885,7 +4018,7 @@ export class WorkspaceController {
         showArchived,
         this.activeSessionId,
       );
-      const collapsed = this.collapsedProjects.has(projKey);
+      const collapsed = !isProjectScopedWindow && this.collapsedProjects.has(projKey);
       const projLabel = formatProjectLabel(proj.root, projHostId ? "" : this.userHome);
 
       const toggleBtn = el(
@@ -4243,9 +4376,15 @@ export class WorkspaceController {
     const localState = this.sessions.get(s.sessionId);
     const isTemp = Boolean(s.temporary || localState?.handle.status.temporary);
     const title = s.title || (isTemp ? "Temporary chat" : "New chat");
+    const projLabel = formatProjectLabel(root, hostId ? "" : this.userHome);
     const items: RowMenuItem[] = [
       {
+        label: "Open in New Window",
+        onSelect: () => void this.openSummaryInNewWindow(root, hostId, s, title, projLabel),
+      },
+      {
         label: "Rename...",
+        separatorBefore: true,
         onSelect: () => void this.renameSession(root, hostId, s),
       },
       {
@@ -4575,7 +4714,12 @@ export class WorkspaceController {
     const showArchived = this.showArchivedProjects.has(projKey);
     const items: RowMenuItem[] = [
       {
+        label: "Open in New Window",
+        onSelect: () => void this.openProjectInNewWindow(root, hostId, label),
+      },
+      {
         label: "New chat",
+        separatorBefore: true,
         onSelect: () => void this.createNewSession(root, hostId),
       },
       {
@@ -4978,6 +5122,8 @@ export class WorkspaceController {
     if (!wsKey || this.hotExitRestoredWorkspaces.has(wsKey)) return;
     this.hotExitRestoredWorkspaces.add(wsKey);
     try {
+      const claimed = await rpc.claimHotExitWorkspace(wsKey).catch(() => true);
+      if (!claimed) return;
       const records = await rpc.hotExitList(wsKey);
       if (!records || records.length === 0) return;
       const prev = this.panelWorkspaces.get(wsKey);
@@ -5628,14 +5774,21 @@ export class WorkspaceController {
 
   private quitPromptOpen = false;
 
-  private async handleConfirmUnsavedQuit(): Promise<void> {
+  private async handleConfirmUnsavedQuit(scope: "app" | "window" = "app"): Promise<void> {
     if (this.quitPromptOpen) return;
+    const finishClose = async (): Promise<void> => {
+      if (scope === "window") {
+        await rpc.confirmCloseWindow();
+      } else {
+        await rpc.confirmForceQuit();
+      }
+    };
     if (this.hotExitMode === "onExit") {
       await this.flushAllComposerDrafts();
     }
     let dirty = this.getDirtyFileDocuments();
     if (dirty.length === 0) {
-      await rpc.confirmForceQuit();
+      await finishClose();
       return;
     }
     this.quitPromptOpen = true;
@@ -5661,13 +5814,13 @@ export class WorkspaceController {
         }
         const flush = await this.hotExitScheduler.flushAll(snapshots);
         if (flush.ok) {
-          await rpc.confirmForceQuit();
+          await finishClose();
           return;
         }
         const failedKeys = new Set(flush.failures.map((f) => `${f.wsKey}\0${f.relPath}`));
         dirty = dirty.filter(({ wsKey, doc }) => failedKeys.has(`${wsKey}\0${doc.relPath}`));
         if (dirty.length === 0) {
-          await rpc.confirmForceQuit();
+          await finishClose();
           return;
         }
       }
@@ -5677,23 +5830,25 @@ export class WorkspaceController {
         .map(({ doc }) => `• ${doc.isUntitled() ? doc.getUntitledTitle() : doc.relPath}`)
         .join("\n");
       const more = dirty.length > 8 ? `\n…and ${dirty.length - 8} more` : "";
+      const actionVerb = scope === "window" ? "closing this window" : "quitting Sagittarius";
+      const buttonVerb = scope === "window" ? "Close" : "Quit";
       const promptBody =
         this.hotExitMode === "onExit"
-          ? `Hot Exit could not back up ${dirty.length === 1 ? "this file" : "these files"}. Save before quitting?\n\n${names}${more}`
-          : `Save your changes before quitting Sagittarius?\n\n${names}${more}`;
+          ? `Hot Exit could not back up ${dirty.length === 1 ? "this file" : "these files"}. Save before ${actionVerb}?\n\n${names}${more}`
+          : `Save your changes before ${actionVerb}?\n\n${names}${more}`;
       const choice = await chooseAction({
         title: `You have ${dirty.length} unsaved ${dirty.length === 1 ? "file" : "files"}`,
         body: promptBody,
         choices: [
-          { id: "discard", label: "Discard & Quit", className: "btn btn-sm btn-outline-danger" },
-          { id: "save-all", label: "Save All & Quit", className: "btn btn-sm btn-primary" },
+          { id: "discard", label: `Discard & ${buttonVerb}`, className: "btn btn-sm btn-outline-danger" },
+          { id: "save-all", label: `Save All & ${buttonVerb}`, className: "btn btn-sm btn-primary" },
         ],
       });
       if (choice === "discard") {
         await Promise.all(
           dirty.map(({ wsKey, doc }) => this.hotExitScheduler.markClean(wsKey, doc.relPath)),
         );
-        await rpc.confirmForceQuit();
+        await finishClose();
         return;
       }
       if (choice === "save-all") {
@@ -5740,7 +5895,7 @@ export class WorkspaceController {
           }
         }
         this.syncUnsavedEditorCount();
-        await rpc.confirmForceQuit();
+        await finishClose();
       }
     } finally {
       this.quitPromptOpen = false;
@@ -6586,6 +6741,52 @@ export class WorkspaceController {
               { title: "Save this chat permanently (/chat keep)" },
             ),
           ],
+        ),
+      );
+    }
+
+    const curTitle = cur
+      ? (this.sessionSummaries.find((s) => s.sessionId === cur.handle.sessionId)?.title ?? "")
+      : "";
+    const desiredTitle = computeWindowTitle(this.windowSpec, cur ? curProjLabel : "", curTitle);
+    if (desiredTitle !== this.lastWindowTitle) {
+      this.lastWindowTitle = desiredTitle;
+      void rpc.setWindowTitle(desiredTitle).catch(() => undefined);
+    }
+
+    if (this.windowSpec.kind !== "all") {
+      controls.append(
+        btn(
+          "All Projects",
+          "btn btn-sm btn-outline-secondary",
+          () => {
+            void rpc
+              .openWindow({
+                kind: "all",
+                ...(curHostId ? { hostId: curHostId } : {}),
+                ...(cur?.handle.root ? { root: cur.handle.root } : {}),
+                ...(cur?.handle.sessionId ? { sessionId: cur.handle.sessionId } : {}),
+              })
+              .catch((e) => this.showToast(`Open window failed: ${formatError(e)}`, true));
+          },
+          { title: "Open or focus the combined All Projects window" },
+        ),
+      );
+    } else if (cur) {
+      controls.append(
+        btn(
+          "Pop Out ↗",
+          "btn btn-sm btn-outline-secondary",
+          () => {
+            void this.openChatInNewWindow(
+              cur.handle.root,
+              curHostId,
+              cur.handle.sessionId,
+              curTitle || "Chat",
+              curProjLabel,
+            );
+          },
+          { title: "Open this chat in its own window" },
         ),
       );
     }

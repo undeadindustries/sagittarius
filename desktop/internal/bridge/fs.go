@@ -214,17 +214,27 @@ func (s *Service) FsUnwatch(ctx context.Context, in protocol.FSUnwatchParams) er
 	return cli.FSUnwatch(ctx, in)
 }
 
-// SetUnsavedEditors updates the count of dirty editor buffers so ShouldQuit and
-// WindowClosing hooks can block accidental data loss synchronously on the OS UI thread.
-func (s *Service) SetUnsavedEditors(count int) {
+// SetUnsavedEditors updates the calling window's count of dirty editor buffers
+// so ShouldQuit and WindowClosing hooks can block accidental data loss
+// synchronously on the OS UI thread.
+func (s *Service) SetUnsavedEditors(ctx context.Context, count int) {
 	if count < 0 {
 		count = 0
 	}
-	s.unsavedEditors.Store(int32(count))
+	winName := s.windowName(ctx)
+	s.mu.Lock()
+	slot := s.slotLocked(winName)
+	slot.unsavedEditors = count
+	total := 0
+	for _, sl := range s.slots {
+		total += sl.unsavedEditors
+	}
+	s.mu.Unlock()
+	s.unsavedEditors.Store(int32(total))
 }
 
-// AllowForceQuit permits the next window close or app quit after the user
-// confirms discarding unsaved editor changes.
+// AllowForceQuit permits the next app quit after the user confirms discarding
+// or backing up unsaved editor changes.
 func (s *Service) AllowForceQuit() {
 	s.forceQuit.Store(true)
 }
@@ -235,11 +245,28 @@ func (s *Service) checkCanCloseOrEmitPrompt() bool {
 	}
 	s.mu.Lock()
 	h := s.host
+	var dirtyWin string
+	var dirtyCount int
+	for name, slot := range s.slots {
+		if slot.unsavedEditors > 0 {
+			dirtyWin = name
+			dirtyCount = slot.unsavedEditors
+			break
+		}
+	}
+	total := int(s.unsavedEditors.Load())
 	s.mu.Unlock()
 	if h != nil {
+		if mw, ok := h.(MultiWindowHost); ok && dirtyWin != "" {
+			mw.FocusWindow(dirtyWin)
+			mw.EmitWindowEvent(dirtyWin, EventConfirmUnsavedQuit, map[string]int{
+				"count": dirtyCount,
+			})
+			return false
+		}
 		h.ShowAndFocusWindow()
 		h.EmitEvent(EventConfirmUnsavedQuit, map[string]int{
-			"count": int(s.unsavedEditors.Load()),
+			"count": total,
 		})
 	}
 	return false

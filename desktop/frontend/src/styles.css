@@ -1954,6 +1954,33 @@ dialog.sag-dialog.sag-confirm-dialog {
   display: none;
 }
 
+/* Dedicated single-chat window hides the left project/chat sidebar. */
+.sag-shell[data-window-mode="chat"] > .sag-sidebar {
+  display: none;
+}
+
+.sag-shell[data-window-mode="chat"][data-pane="rail"] {
+  grid-template-columns: minmax(0, 1fr) 44px;
+}
+
+.sag-shell[data-window-mode="chat"][data-pane="open"] {
+  grid-template-columns: minmax(400px, 1fr) 6px var(--sag-pane-w);
+}
+
+.sag-shell[data-window-mode="chat"][data-pane="max"] {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+/* On macOS, reserve space for the native traffic-light buttons when the left sidebar is hidden. */
+.sag-shell[data-window-mode="chat"] .sag-topbar {
+  padding-left: 5rem;
+}
+
+.sag-shell[data-window-mode="chat"][data-os="linux"] .sag-topbar,
+.sag-shell[data-window-mode="chat"][data-os="windows"] .sag-topbar {
+  padding-left: 1rem;
+}
+
 .sag-shell.sag-is-resizing {
   user-select: none;
   cursor: col-resize;

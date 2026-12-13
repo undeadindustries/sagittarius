@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -182,4 +183,52 @@ func TestResolveSurfaceMatrix(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestBuildDesktopArgs(t *testing.T) {
+	t.Parallel()
+	handle := &protocol.SessionHandle{SessionID: "sess-1", Root: "/repo/a"}
+
+	t.Run("default main window", func(t *testing.T) {
+		got := launcher.BuildDesktopArgs("/tmp/d.sock", handle, launcher.HandOffRequest{})
+		want := []string{"--socket", "/tmp/d.sock", "--session", "sess-1", "--cwd", "/repo/a"}
+		if !slices.Equal(got, want) {
+			t.Fatalf("got %v, want %v", got, want)
+		}
+	})
+
+	t.Run("new project window with ssh host", func(t *testing.T) {
+		got := launcher.BuildDesktopArgs("/tmp/d.sock", handle, launcher.HandOffRequest{
+			HostID:    "remote-box",
+			NewWindow: true,
+		})
+		want := []string{
+			"--socket", "/tmp/d.sock",
+			"--session", "sess-1",
+			"--cwd", "/repo/a",
+			"--host", "remote-box",
+			"--new-window",
+			"--window-kind", "project",
+		}
+		if !slices.Equal(got, want) {
+			t.Fatalf("got %v, want %v", got, want)
+		}
+	})
+
+	t.Run("new chat window with resume", func(t *testing.T) {
+		got := launcher.BuildDesktopArgs("/tmp/d.sock", handle, launcher.HandOffRequest{
+			Resume:    "sess-1",
+			NewWindow: true,
+		})
+		want := []string{
+			"--socket", "/tmp/d.sock",
+			"--session", "sess-1",
+			"--cwd", "/repo/a",
+			"--new-window",
+			"--window-kind", "chat",
+		}
+		if !slices.Equal(got, want) {
+			t.Fatalf("got %v, want %v", got, want)
+		}
+	})
 }

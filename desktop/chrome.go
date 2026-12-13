@@ -10,7 +10,7 @@ import (
 	"github.com/undeadindustries/sagittarius/desktop/internal/bridge"
 )
 
-func setupApplicationMenu(app *application.App, win *application.WebviewWindow) {
+func setupApplicationMenu(app *application.App, wm *windowManager) {
 	menu := app.NewMenu()
 
 	if runtime.GOOS == "darwin" {
@@ -19,14 +19,14 @@ func setupApplicationMenu(app *application.App, win *application.WebviewWindow) 
 			app.Menu.ShowAbout()
 		})
 		appSub.Add("Check for Updates...").OnClick(func(_ *application.Context) {
-			focusAndEmitMenu(app, win, "app:check-updates")
+			focusAndEmitMenu(wm, "app:check-updates")
 		})
 		appSub.AddSeparator()
 		appSub.Add("Settings...").SetAccelerator("CmdOrCtrl+,").OnClick(func(_ *application.Context) {
-			focusAndEmitMenu(app, win, "open-settings")
+			focusAndEmitMenu(wm, "open-settings")
 		})
 		appSub.Add("Providers...").SetAccelerator("CmdOrCtrl+Shift+P").OnClick(func(_ *application.Context) {
-			focusAndEmitMenu(app, win, "open-providers")
+			focusAndEmitMenu(wm, "open-providers")
 		})
 		appSub.AddSeparator()
 		appSub.Add("Hide Sagittarius").SetAccelerator("CmdOrCtrl+H").OnClick(func(_ *application.Context) {
@@ -47,10 +47,10 @@ func setupApplicationMenu(app *application.App, win *application.WebviewWindow) 
 		newSessItem.SetAccelerator("CmdOrCtrl+N")
 	}
 	newSessItem.OnClick(func(_ *application.Context) {
-		focusAndEmitMenu(app, win, "new-session")
+		focusAndEmitMenu(wm, "new-session")
 	})
 	fileMenu.Add("New Temporary Chat").SetAccelerator("CmdOrCtrl+Shift+N").OnClick(func(_ *application.Context) {
-		focusAndEmitMenu(app, win, "new-temp-session")
+		focusAndEmitMenu(wm, "new-temp-session")
 	})
 	newUntitledItem := fileMenu.Add("New Untitled File")
 	// On Windows and Linux, Ctrl+Alt+N collides with AltGr+N on international
@@ -60,10 +60,10 @@ func setupApplicationMenu(app *application.App, win *application.WebviewWindow) 
 		newUntitledItem.SetAccelerator("CmdOrCtrl+Alt+N")
 	}
 	newUntitledItem.OnClick(func(_ *application.Context) {
-		focusAndEmitMenu(app, win, "file:new-untitled")
+		focusAndEmitMenu(wm, "file:new-untitled")
 	})
 	fileMenu.Add("New Workspace...").OnClick(func(_ *application.Context) {
-		focusAndEmitMenu(app, win, "new-workspace")
+		focusAndEmitMenu(wm, "new-workspace")
 	})
 	fileMenu.AddSeparator()
 	openProjItem := fileMenu.Add("Open Project...")
@@ -71,17 +71,23 @@ func setupApplicationMenu(app *application.App, win *application.WebviewWindow) 
 		openProjItem.SetAccelerator("CmdOrCtrl+O")
 	}
 	openProjItem.OnClick(func(_ *application.Context) {
-		focusAndEmitMenu(app, win, "open-project")
+		focusAndEmitMenu(wm, "open-project")
 	})
 	fileMenu.Add("Open Remote Project (SSH)...").SetAccelerator("CmdOrCtrl+Shift+O").OnClick(func(_ *application.Context) {
-		focusAndEmitMenu(app, win, "open-remote-project")
+		focusAndEmitMenu(wm, "open-remote-project")
 	})
 	fileMenu.Add("Remote SSH Hosts...").OnClick(func(_ *application.Context) {
-		focusAndEmitMenu(app, win, "open-remote-hosts")
+		focusAndEmitMenu(wm, "open-remote-hosts")
+	})
+	fileMenu.Add("Open Project in New Window").OnClick(func(_ *application.Context) {
+		focusAndEmitMenu(wm, "open-project-window")
+	})
+	fileMenu.Add("Open Chat in New Window").OnClick(func(_ *application.Context) {
+		focusAndEmitMenu(wm, "open-chat-window")
 	})
 	fileMenu.AddSeparator()
 	fileMenu.Add("Resume Session...").SetAccelerator("CmdOrCtrl+Shift+R").OnClick(func(_ *application.Context) {
-		focusAndEmitMenu(app, win, "open-sessions")
+		focusAndEmitMenu(wm, "open-sessions")
 	})
 	fileMenu.AddSeparator()
 	quickOpenItem := fileMenu.Add("Quick Open...")
@@ -89,38 +95,38 @@ func setupApplicationMenu(app *application.App, win *application.WebviewWindow) 
 		quickOpenItem.SetAccelerator("CmdOrCtrl+P")
 	}
 	quickOpenItem.OnClick(func(_ *application.Context) {
-		focusAndEmitMenu(app, win, "quick-open")
+		focusAndEmitMenu(wm, "quick-open")
 	})
 	saveItem := fileMenu.Add("Save")
 	if runtime.GOOS == "darwin" {
 		saveItem.SetAccelerator("CmdOrCtrl+S")
 	}
 	saveItem.OnClick(func(_ *application.Context) {
-		focusAndEmitMenu(app, win, "file-save")
+		focusAndEmitMenu(wm, "file-save")
 	})
 	paletteItem := fileMenu.Add("Command Palette...")
 	if runtime.GOOS == "darwin" {
 		paletteItem.SetAccelerator("CmdOrCtrl+K")
 	}
 	paletteItem.OnClick(func(_ *application.Context) {
-		focusAndEmitMenu(app, win, "command-palette")
+		focusAndEmitMenu(wm, "command-palette")
 	})
 	if runtime.GOOS != "darwin" {
 		fileMenu.AddSeparator()
 		fileMenu.Add("Settings...").SetAccelerator("CmdOrCtrl+,").OnClick(func(_ *application.Context) {
-			focusAndEmitMenu(app, win, "open-settings")
+			focusAndEmitMenu(wm, "open-settings")
 		})
 		// No accelerator here: Ctrl+Shift+P is the TUI's cycle-model-back key
 		// on Linux and Windows, and the macOS Cmd+Shift+P has no clash.
 		fileMenu.Add("Providers...").OnClick(func(_ *application.Context) {
-			focusAndEmitMenu(app, win, "open-providers")
+			focusAndEmitMenu(wm, "open-providers")
 		})
 		fileMenu.Add("Quit").SetAccelerator("CmdOrCtrl+Q").OnClick(func(_ *application.Context) {
 			app.Quit()
 		})
 	}
 
-	appendEditMenu(menu, app, win)
+	appendEditMenu(menu, wm)
 
 	sessionMenu := menu.AddSubmenu("Session")
 	switchModelItem := sessionMenu.Add("Switch Model...")
@@ -128,44 +134,44 @@ func setupApplicationMenu(app *application.App, win *application.WebviewWindow) 
 		switchModelItem.SetAccelerator("CmdOrCtrl+M")
 	}
 	switchModelItem.OnClick(func(_ *application.Context) {
-		focusAndEmitMenu(app, win, "open-model-picker")
+		focusAndEmitMenu(wm, "open-model-picker")
 	})
 	sessionMenu.Add("Per-Model Settings...").OnClick(func(_ *application.Context) {
-		focusAndEmitMenu(app, win, "open-models")
+		focusAndEmitMenu(wm, "open-models")
 	})
 	sessionMenu.Add("Mode & Subagent Routing...").OnClick(func(_ *application.Context) {
-		focusAndEmitMenu(app, win, "open-modes")
+		focusAndEmitMenu(wm, "open-modes")
 	})
 	sessionMenu.Add("System Prompts & Memory...").OnClick(func(_ *application.Context) {
-		focusAndEmitMenu(app, win, "open-prompts")
+		focusAndEmitMenu(wm, "open-prompts")
 	})
 	sessionMenu.Add("MCP Servers & Skills...").OnClick(func(_ *application.Context) {
-		focusAndEmitMenu(app, win, "open-mcp")
+		focusAndEmitMenu(wm, "open-mcp")
 	})
 	sessionMenu.Add("Tools Inventory...").OnClick(func(_ *application.Context) {
-		focusAndEmitMenu(app, win, "open-tools")
+		focusAndEmitMenu(wm, "open-tools")
 	})
 	sessionMenu.Add("Lifecycle Hooks...").OnClick(func(_ *application.Context) {
-		focusAndEmitMenu(app, win, "open-hooks")
+		focusAndEmitMenu(wm, "open-hooks")
 	})
 	sessionMenu.Add("Background Processes...").OnClick(func(_ *application.Context) {
-		focusAndEmitMenu(app, win, "open-bgproc")
+		focusAndEmitMenu(wm, "open-bgproc")
 	})
 	sessionMenu.AddSeparator()
 	// Keep Alt+R, Alt+Y, and Ctrl+T in the webview shortcut router rather than
 	// native accelerators so POSIX shells and readline receive them inside the
 	// integrated terminal while non-terminal focus still triggers the actions.
 	sessionMenu.Add("Cycle Reasoning Effort").OnClick(func(_ *application.Context) {
-		focusAndEmitMenu(app, win, "cycle-reasoning")
+		focusAndEmitMenu(wm, "cycle-reasoning")
 	})
 	sessionMenu.Add("Toggle Session Yolo").OnClick(func(_ *application.Context) {
-		focusAndEmitMenu(app, win, "toggle-yolo")
+		focusAndEmitMenu(wm, "toggle-yolo")
 	})
 	sessionMenu.Add("Toggle Show Thinking").OnClick(func(_ *application.Context) {
-		focusAndEmitMenu(app, win, "toggle-thinking")
+		focusAndEmitMenu(wm, "toggle-thinking")
 	})
 	sessionMenu.Add("Cancel Active Turn").OnClick(func(_ *application.Context) {
-		focusAndEmitMenu(app, win, "cancel-turn")
+		focusAndEmitMenu(wm, "cancel-turn")
 	})
 
 	viewMenu := menu.AddSubmenu("View")
@@ -176,41 +182,41 @@ func setupApplicationMenu(app *application.App, win *application.WebviewWindow) 
 		togglePanelItem.SetAccelerator("CmdOrCtrl+Alt+B")
 	}
 	togglePanelItem.OnClick(func(_ *application.Context) {
-		focusAndEmitMenu(app, win, "toggle-right-panel")
+		focusAndEmitMenu(wm, "toggle-right-panel")
 	})
 	viewMenu.Add("Focus Files Explorer").SetAccelerator("CmdOrCtrl+Shift+E").OnClick(func(_ *application.Context) {
-		focusAndEmitMenu(app, win, "focus-files")
+		focusAndEmitMenu(wm, "focus-files")
 	})
 	viewMenu.Add("Review Changes").SetAccelerator("CmdOrCtrl+Shift+G").OnClick(func(_ *application.Context) {
-		focusAndEmitMenu(app, win, "focus-changes")
+		focusAndEmitMenu(wm, "focus-changes")
 	})
 	viewMenu.Add("Split Editor Right").SetAccelerator("CmdOrCtrl+\\").OnClick(func(_ *application.Context) {
-		focusAndEmitMenu(app, win, "view:split-editor")
+		focusAndEmitMenu(wm, "view:split-editor")
 	})
 	viewMenu.Add("Split Editor Down").SetAccelerator("CmdOrCtrl+Shift+\\").OnClick(func(_ *application.Context) {
-		focusAndEmitMenu(app, win, "view:split-editor-down")
+		focusAndEmitMenu(wm, "view:split-editor-down")
 	})
 	viewMenu.Add("Close Editor Group").OnClick(func(_ *application.Context) {
-		focusAndEmitMenu(app, win, "view:close-editor-group")
+		focusAndEmitMenu(wm, "view:close-editor-group")
 	})
 	viewMenu.Add("Join All Editor Groups").OnClick(func(_ *application.Context) {
-		focusAndEmitMenu(app, win, "view:join-editor-groups")
+		focusAndEmitMenu(wm, "view:join-editor-groups")
 	})
 	viewMenu.Add("Toggle Terminal").SetAccelerator("Ctrl+`").OnClick(func(_ *application.Context) {
-		focusAndEmitMenu(app, win, "focus-terminal")
+		focusAndEmitMenu(wm, "focus-terminal")
 	})
 	viewMenu.Add("New Terminal").SetAccelerator("Ctrl+Shift+`").OnClick(func(_ *application.Context) {
-		focusAndEmitMenu(app, win, "new-terminal")
+		focusAndEmitMenu(wm, "new-terminal")
 	})
 	viewMenu.AddSeparator()
 	viewMenu.Add("Increase Font Size").SetAccelerator("CmdOrCtrl+=").OnClick(func(_ *application.Context) {
-		focusAndEmitMenu(app, win, "zoom-in")
+		focusAndEmitMenu(wm, "zoom-in")
 	})
 	viewMenu.Add("Decrease Font Size").SetAccelerator("CmdOrCtrl+-").OnClick(func(_ *application.Context) {
-		focusAndEmitMenu(app, win, "zoom-out")
+		focusAndEmitMenu(wm, "zoom-out")
 	})
 	viewMenu.Add("Reset Font Size").SetAccelerator("CmdOrCtrl+0").OnClick(func(_ *application.Context) {
-		focusAndEmitMenu(app, win, "zoom-reset")
+		focusAndEmitMenu(wm, "zoom-reset")
 	})
 	viewMenu.AddSeparator()
 	fsAccel := "F11"
@@ -218,23 +224,30 @@ func setupApplicationMenu(app *application.App, win *application.WebviewWindow) 
 		fsAccel = "Ctrl+Cmd+F"
 	}
 	viewMenu.Add("Toggle Full Screen").SetAccelerator(fsAccel).OnClick(func(_ *application.Context) {
-		if win != nil {
-			win.ToggleFullscreen()
+		if w := wm.ActiveWindow(); w != nil {
+			w.ToggleFullscreen()
 		}
 	})
-	menu.Append(application.NewMenuFromItems(application.NewWindowMenu()))
+	winMenu := application.NewMenuFromItems(application.NewWindowMenu())
+	if sub := winMenu.ItemAt(0); sub != nil && sub.GetSubmenu() != nil {
+		sub.GetSubmenu().AddSeparator()
+		sub.GetSubmenu().Add("All Projects Window").OnClick(func(_ *application.Context) {
+			_, _ = wm.OpenOrFocus(bridge.OpenWindowParams{Kind: bridge.WindowKindAll})
+		})
+	}
+	menu.Append(winMenu)
 
 	if runtime.GOOS != "darwin" {
 		helpMenu := menu.AddSubmenu("Help")
 		helpMenu.Add("Check for Updates...").OnClick(func(_ *application.Context) {
-			focusAndEmitMenu(app, win, "app:check-updates")
+			focusAndEmitMenu(wm, "app:check-updates")
 		})
 	}
 
 	app.Menu.SetApplicationMenu(menu)
 }
 
-func setupSystemTray(app *application.App, win *application.WebviewWindow) func(pendingCount int) {
+func setupSystemTray(app *application.App, wm *windowManager) func(pendingCount int) {
 	tray := app.SystemTray.New()
 	if runtime.GOOS == "darwin" {
 		tray.SetTemplateIcon(buildTrayTemplateIcon())
@@ -250,17 +263,22 @@ func setupSystemTray(app *application.App, win *application.WebviewWindow) func(
 	statusItem.SetEnabled(false)
 	trayMenu.AddSeparator()
 	trayMenu.Add("Show Sagittarius").OnClick(func(_ *application.Context) {
-		win.Show()
-		win.Focus()
+		if w := wm.EnsureActiveOrMain(); w != nil {
+			w.Show()
+			w.Focus()
+		}
+	})
+	trayMenu.Add("All Projects Window").OnClick(func(_ *application.Context) {
+		_, _ = wm.OpenOrFocus(bridge.OpenWindowParams{Kind: bridge.WindowKindAll})
 	})
 	trayMenu.Add("New Session").OnClick(func(_ *application.Context) {
-		focusAndEmitMenu(app, win, "new-session")
+		focusAndEmitMenu(wm, "new-session")
 	})
 	trayMenu.Add("Open Project...").OnClick(func(_ *application.Context) {
-		focusAndEmitMenu(app, win, "open-project")
+		focusAndEmitMenu(wm, "open-project")
 	})
 	trayMenu.Add("Command Palette...").OnClick(func(_ *application.Context) {
-		focusAndEmitMenu(app, win, "command-palette")
+		focusAndEmitMenu(wm, "command-palette")
 	})
 	trayMenu.AddSeparator()
 	trayMenu.Add("Quit Sagittarius").OnClick(func(_ *application.Context) {
@@ -284,7 +302,7 @@ func setupSystemTray(app *application.App, win *application.WebviewWindow) func(
 	}
 }
 
-func setupNotificationClicks(app *application.App, win *application.WebviewWindow, notifSvc *notifications.NotificationService) {
+func setupNotificationClicks(_ *application.App, wm *windowManager, notifSvc *notifications.NotificationService) {
 	if notifSvc == nil {
 		return
 	}
@@ -294,16 +312,15 @@ func setupNotificationClicks(app *application.App, win *application.WebviewWindo
 		}
 		sid, _ := result.Response.UserInfo["sessionId"].(string)
 		application.InvokeAsync(func() {
-			win.Show()
-			win.Focus()
-			if sid != "" {
-				app.Event.Emit(bridge.EventLaunchHandOff, LaunchFlags{SessionID: sid})
+			targetName := wm.FocusWindowForSession(sid)
+			if sid != "" && targetName != "" {
+				wm.EmitWindowEvent(targetName, bridge.EventLaunchHandOff, LaunchFlags{SessionID: sid})
 			}
 		})
 	})
 }
 
-func appendEditMenu(menu *application.Menu, app *application.App, win *application.WebviewWindow) {
+func appendEditMenu(menu *application.Menu, wm *windowManager) {
 	editMenu := menu.AddSubmenu("Edit")
 	undoItem := editMenu.Add("Undo")
 	redoItem := editMenu.Add("Redo")
@@ -312,10 +329,10 @@ func appendEditMenu(menu *application.Menu, app *application.App, win *applicati
 		redoItem.SetAccelerator("CmdOrCtrl+Shift+Z")
 	}
 	undoItem.OnClick(func(_ *application.Context) {
-		focusAndEmitMenu(app, win, "edit-undo")
+		focusAndEmitMenu(wm, "edit-undo")
 	})
 	redoItem.OnClick(func(_ *application.Context) {
-		focusAndEmitMenu(app, win, "edit-redo")
+		focusAndEmitMenu(wm, "edit-redo")
 	})
 	editMenu.AddSeparator()
 	editMenu.AddRole(application.Cut)
@@ -334,12 +351,15 @@ func appendEditMenu(menu *application.Menu, app *application.App, win *applicati
 	}
 }
 
-func focusAndEmitMenu(app *application.App, win *application.WebviewWindow, action string) {
-	if win != nil {
-		win.Show()
-		win.Focus()
+func focusAndEmitMenu(wm *windowManager, action string) {
+	if wm == nil {
+		return
 	}
-	if app != nil {
-		app.Event.Emit(bridge.EventMenuAction, action)
+	w := wm.EnsureActiveOrMain()
+	if w == nil {
+		return
 	}
+	w.Show()
+	w.Focus()
+	w.EmitEvent(bridge.EventMenuAction, action)
 }

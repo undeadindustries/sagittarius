@@ -116,6 +116,7 @@ func run(args []string) int {
 	proxyBinaryFlag := fs.String("proxy-binary", "", "local cross-compiled sagittarius binary to upload when provisioning a remote host")
 	tuiFlag := fs.Bool("tui", false, "force interactive terminal UI mode (override GUI auto-launch)")
 	guiFlag := fs.Bool("gui", false, "open session in the Sagittarius desktop GUI")
+	newWindowFlag := fs.Bool("new-window", false, "open project (or --resume chat) in its own desktop GUI window")
 	listSessions := fs.Bool("list-sessions", false, "list available sessions for the current project and exit")
 	archivedFlag := fs.Bool("archived", false, "with --list-sessions, list archived sessions instead of active ones")
 	tempFlag := fs.Bool("temp", false, "start a temporary chat that is deleted when you close it (cannot combine with --resume)")
@@ -231,8 +232,8 @@ func run(args []string) int {
 		case strings.TrimSpace(*attachFlag) != "" || strings.TrimSpace(*tlsFlag) != "":
 			fmt.Fprintln(os.Stderr, "sagittarius: cannot use --temp together with --attach or --tls (start a temporary chat from the attached client)")
 			return 2
-		case *guiFlag || forceSubcmdGUI:
-			fmt.Fprintln(os.Stderr, "sagittarius: cannot use --temp together with --gui (use File -> New Temporary Chat in the app)")
+		case *guiFlag || forceSubcmdGUI || *newWindowFlag:
+			fmt.Fprintln(os.Stderr, "sagittarius: cannot use --temp together with --gui or --new-window (use File -> New Temporary Chat in the app)")
 			return 2
 		}
 	}
@@ -341,8 +342,8 @@ func run(args []string) int {
 			fmt.Fprintln(os.Stderr, "sagittarius: --tls and --ssh are mutually exclusive")
 			return 2
 		}
-		if *guiFlag || forceSubcmdGUI {
-			fmt.Fprintln(os.Stderr, "sagittarius: --tls cannot be combined with --gui")
+		if *guiFlag || forceSubcmdGUI || *newWindowFlag {
+			fmt.Fprintln(os.Stderr, "sagittarius: --tls cannot be combined with --gui or --new-window")
 			return 2
 		}
 		if googleChat || googleChatOnly {
@@ -385,6 +386,17 @@ func run(args []string) int {
 		return runGoogleChatOnly(*debug || *debugShort, opts)
 	}
 
+	if *newWindowFlag {
+		if strings.TrimSpace(*slashFlag) != "" {
+			fmt.Fprintln(os.Stderr, "sagittarius: --new-window cannot be combined with --slash")
+			return 2
+		}
+		if query != "" {
+			fmt.Fprintln(os.Stderr, "sagittarius: --new-window cannot be combined with a headless prompt (-p)")
+			return 2
+		}
+	}
+
 	// --slash: run a single slash command headlessly and exit. Mutually
 	// exclusive with a prompt (the two are different headless entry points).
 	if slashCmd := strings.TrimSpace(*slashFlag); slashCmd != "" {
@@ -416,15 +428,23 @@ func run(args []string) int {
 		return 2
 	}
 
-	forceGUI := *guiFlag || forceSubcmdGUI
+	forceGUI := *guiFlag || forceSubcmdGUI || *newWindowFlag
 	if *tuiFlag && forceGUI {
-		fmt.Fprintln(os.Stderr, "sagittarius: cannot use both --tui and --gui together")
+		if *newWindowFlag && !*guiFlag && !forceSubcmdGUI {
+			fmt.Fprintln(os.Stderr, "sagittarius: cannot use both --tui and --new-window together")
+		} else {
+			fmt.Fprintln(os.Stderr, "sagittarius: cannot use both --tui and --gui together")
+		}
 		return 2
 	}
 
 	if attachRef := strings.TrimSpace(*attachFlag); attachRef != "" {
 		if forceGUI {
-			fmt.Fprintln(os.Stderr, "sagittarius: cannot use both --attach and --gui together")
+			if *newWindowFlag && !*guiFlag && !forceSubcmdGUI {
+				fmt.Fprintln(os.Stderr, "sagittarius: cannot use both --attach and --new-window together")
+			} else {
+				fmt.Fprintln(os.Stderr, "sagittarius: cannot use both --attach and --gui together")
+			}
 			return 2
 		}
 		if !shouldRunInteractive(fs) {
@@ -480,6 +500,7 @@ func run(args []string) int {
 			Approval:      string(approvalMode),
 			Yolo:          yolo,
 			ReadOnly:      *readOnlyFlag,
+			NewWindow:     *newWindowFlag,
 		}); err != nil {
 			fmt.Fprintln(os.Stderr, "sagittarius:", err)
 			return 1

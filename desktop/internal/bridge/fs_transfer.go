@@ -166,6 +166,10 @@ func (s *Service) FsDiscardDrop(token string) {
 }
 
 func (s *Service) handleFilesDropped(rawPaths []string, targetRel string) string {
+	return s.handleFilesDroppedForWindow(DefaultWindowName, rawPaths, targetRel)
+}
+
+func (s *Service) handleFilesDroppedForWindow(winName string, rawPaths []string, targetRel string) string {
 	cleanPaths := make([]string, 0, len(rawPaths))
 	seen := make(map[string]bool, len(rawPaths))
 	for _, p := range rawPaths {
@@ -229,20 +233,15 @@ func (s *Service) handleFilesDropped(rawPaths []string, targetRel string) string
 	s.transferMu.Unlock()
 
 	normTarget := normalizeSlashRel(targetRel)
-	s.mu.Lock()
-	h := s.host
-	s.mu.Unlock()
-	if h != nil {
-		h.EmitEvent(EventFilesDropped, FilesDroppedEvent{
-			Token:           token,
-			TargetRel:       normTarget,
-			Names:           stats.names,
-			EntryCount:      stats.entryCount,
-			TotalBytes:      stats.totalBytes,
-			SkippedSymlinks: stats.skippedSymlinks,
-			TooManyEntries:  stats.tooManyEntries,
-		})
-	}
+	s.emitToWindow(winName, EventFilesDropped, FilesDroppedEvent{
+		Token:           token,
+		TargetRel:       normTarget,
+		Names:           stats.names,
+		EntryCount:      stats.entryCount,
+		TotalBytes:      stats.totalBytes,
+		SkippedSymlinks: stats.skippedSymlinks,
+		TooManyEntries:  stats.tooManyEntries,
+	})
 	return token
 }
 

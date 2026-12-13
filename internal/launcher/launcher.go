@@ -232,6 +232,33 @@ type HandOffRequest struct {
 	Approval      string
 	Yolo          bool
 	ReadOnly      bool
+	NewWindow     bool
+}
+
+// BuildDesktopArgs constructs the argv passed to the desktop executable for a
+// daemon-backed session hand-off.
+func BuildDesktopArgs(sockPath string, handle *protocol.SessionHandle, req HandOffRequest) []string {
+	args := []string{
+		"--socket", sockPath,
+		"--session", handle.SessionID,
+		"--cwd", handle.Root,
+	}
+	hostID := strings.TrimSpace(handle.HostID)
+	if hostID == "" {
+		hostID = strings.TrimSpace(req.HostID)
+	}
+	if hostID != "" {
+		args = append(args, "--host", hostID)
+	}
+	if req.NewWindow {
+		args = append(args, "--new-window")
+		if strings.TrimSpace(req.Resume) != "" {
+			args = append(args, "--window-kind", "chat")
+		} else {
+			args = append(args, "--window-kind", "project")
+		}
+	}
+	return args
 }
 
 // LaunchDesktop connects (or auto-spawns) the local daemon, opens or resumes
@@ -285,11 +312,7 @@ func LaunchDesktop(ctx context.Context, req HandOffRequest) (*protocol.SessionHa
 		return nil, err
 	}
 
-	cmd := exec.Command(req.DesktopBinary,
-		"--socket", sockPath,
-		"--session", handle.SessionID,
-		"--cwd", handle.Root,
-	)
+	cmd := exec.Command(req.DesktopBinary, BuildDesktopArgs(sockPath, handle, req)...)
 	cmd.Stdin = nil
 	cmd.Stdout = nil
 	cmd.Stderr = nil

@@ -1,6 +1,7 @@
 package bridge
 
 import (
+	"context"
 	"fmt"
 	"math"
 	"os"
@@ -27,7 +28,7 @@ func TestUIStateRoundTripAndNormalization(t *testing.T) {
 		CollapsedHosts:       []string{"5090s", "local", " ", "5090s"},
 		ShowArchivedProjects: []string{"/b/proj", " ", "/a/proj", "/b/proj"},
 	}
-	if err := svc.SaveUIState(input); err != nil {
+	if err := svc.SaveUIState(context.Background(), input); err != nil {
 		t.Fatalf("SaveUIState: %v", err)
 	}
 
@@ -82,7 +83,7 @@ func TestUIStatePanelOrderAndLRUEviction(t *testing.T) {
 		}
 	}
 
-	if err := svc.SaveUIState(DesktopUIState{
+	if err := svc.SaveUIState(context.Background(), DesktopUIState{
 		Panel: &PanelUIState{
 			Collapsed:    false,
 			CompactWidth: 260,
@@ -167,7 +168,7 @@ func TestUIStateLegacyMigration(t *testing.T) {
 	}
 
 	// Subsequent loads must read the new path rather than re-migrating legacy.
-	if err := svc.SaveUIState(DesktopUIState{
+	if err := svc.SaveUIState(context.Background(), DesktopUIState{
 		CollapsedProjects: []string{"/srv/proj-b"},
 	}); err != nil {
 		t.Fatalf("SaveUIState after migration: %v", err)
@@ -184,7 +185,7 @@ func TestUIStateSplitEditorPersistence(t *testing.T) {
 		t.Setenv(sagittariusHomeEnv, home)
 		svc := New(LaunchFlags{}, "test")
 
-		if err := svc.SaveUIState(DesktopUIState{
+		if err := svc.SaveUIState(context.Background(), DesktopUIState{
 			Panel: &PanelUIState{
 				Workspaces: map[string]WorkspacePanelState{
 					"/proj/legacy": {
@@ -239,7 +240,7 @@ func TestUIStateSplitEditorPersistence(t *testing.T) {
 			})
 		}
 
-		if err := svc.SaveUIState(DesktopUIState{
+		if err := svc.SaveUIState(context.Background(), DesktopUIState{
 			Panel: &PanelUIState{
 				Workspaces: map[string]WorkspacePanelState{
 					"/proj/split": {
@@ -321,7 +322,7 @@ func TestUIStateSplitEditorPersistence(t *testing.T) {
 		home := t.TempDir()
 		t.Setenv(sagittariusHomeEnv, home)
 		svc := New(LaunchFlags{}, "test")
-		if err := svc.SaveUIState(DesktopUIState{
+		if err := svc.SaveUIState(context.Background(), DesktopUIState{
 			Panel: &PanelUIState{
 				Workspaces: map[string]WorkspacePanelState{
 					"/proj/nan": {SplitRatio: math.NaN()},
@@ -373,7 +374,7 @@ func TestUIStateEditorLayoutPersistence(t *testing.T) {
 			),
 		)
 
-		if err := svc.SaveUIState(DesktopUIState{
+		if err := svc.SaveUIState(context.Background(), DesktopUIState{
 			Panel: &PanelUIState{
 				Workspaces: map[string]WorkspacePanelState{
 					"/proj/grid": {
@@ -617,7 +618,7 @@ func TestUIStateEditorLayoutPersistence(t *testing.T) {
 		home := t.TempDir()
 		t.Setenv(sagittariusHomeEnv, home)
 		svc := New(LaunchFlags{}, "test")
-		if err := svc.SaveUIState(DesktopUIState{
+		if err := svc.SaveUIState(context.Background(), DesktopUIState{
 			Panel: &PanelUIState{
 				Workspaces: map[string]WorkspacePanelState{
 					"/proj/nan-layout": {

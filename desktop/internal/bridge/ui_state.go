@@ -489,6 +489,66 @@ func saveUIStateToPath(path string, st DesktopUIState) error {
 	return nil
 }
 
+// scopedWorkspaceKey builds the canonical workspace key matching the frontend's
+// projectWorkspaceKey(hostId, root) ("root" for local, "ssh://hostId/root" for
+// remote SSH workspaces).
+func scopedWorkspaceKey(hostID, root string) string {
+	h := strings.TrimSpace(hostID)
+	r := strings.TrimSpace(root)
+	if h == "" {
+		return r
+	}
+	return "ssh://" + h + "/" + strings.TrimPrefix(r, "/")
+}
+
+// mergeScopedWindowUIState merges only the scoped window's workspace panel and
+// archived-toggle state into existing on-disk DesktopUIState so a project or
+// chat window never clobbers the All-Projects window's sidebar collapse state
+// or unrelated projects' right-panel layouts.
+func mergeScopedWindowUIState(existing, incoming DesktopUIState, spec WindowSpec) DesktopUIState {
+	out := existing
+	wsKey := scopedWorkspaceKey(spec.HostID, spec.Root)
+	if wsKey == "" {
+		return out
+	}
+
+	// Update ShowArchivedProjects only for wsKey.
+	wantArchived := false
+	for _, k := range incoming.ShowArchivedProjects {
+		if k == wsKey {
+			wantArchived = true
+			break
+		}
+	}
+	nextArchived := make([]string, 0, len(existing.ShowArchivedProjects)+1)
+	for _, k := range existing.ShowArchivedProjects {
+		if k != wsKey {
+			nextArchived = append(nextArchived, k)
+		}
+	}
+	if wantArchived {
+		nextArchived = append(nextArchived, wsKey)
+	}
+	out.ShowArchivedProjects = nextArchived
+
+	if incoming.Panel != nil {
+		if wsState, ok := incoming.Panel.Workspaces[wsKey]; ok {
+			mergedPanel := PanelUIState{Collapsed: true}
+			if existing.Panel != nil {
+				mergedPanel = *existing.Panel
+			}
+			nextWorkspaces := make(map[string]WorkspacePanelState, len(mergedPanel.Workspaces)+1)
+			for k, v := range mergedPanel.Workspaces {
+				nextWorkspaces[k] = v
+			}
+			nextWorkspaces[wsKey] = wsState
+			mergedPanel.Workspaces = nextWorkspaces
+			out.Panel = &mergedPanel
+		}
+	}
+	return out
+}
+
 // syncDir flushes directory metadata after an atomic rename so the new entry
 // survives power loss. Filesystems and platforms that do not support syncing
 // directory handles (such as Windows or filesystems returning EINVAL/ENOSYS/EBADF)

@@ -130,63 +130,28 @@ func main() {
 		},
 	})
 
-	win := app.Window.NewWithOptions(application.WebviewWindowOptions{
-		Name:               "main",
-		Title:              "Sagittarius",
-		Width:              1320,
-		Height:             860,
-		MinWidth:           920,
-		MinHeight:          600,
-		URL:                "/",
-		EnableFileDrop:     true,
-		UseApplicationMenu: true,
-		Mac: application.MacWindow{
-			TitleBar: application.MacTitleBarHiddenInsetUnified,
-		},
-		// Linux has no bundle icon, so the window carries it for the taskbar
-		// and alt-tab switcher.
-		Linux: application.LinuxWindow{
-			Icon:             dockIcon(),
-			WebviewGpuPolicy: gpuPolicy,
-		},
-	})
+	wm := newWindowManager(app, shell, gpuPolicy)
 
-	updateTray := setupSystemTray(app, win)
-	setupApplicationMenu(app, win)
-	setupNotificationClicks(app, win, notifSvc)
-	win.RegisterHook(events.Common.WindowClosing, func(ev *application.WindowEvent) {
-		if !shell.CheckCanCloseOrEmitPrompt() {
-			ev.Cancel()
-		}
-	})
-	win.OnWindowEvent(events.Common.WindowFilesDropped, func(ev *application.WindowEvent) {
-		if ev == nil {
-			return
-		}
-		details := ev.Context().DropTargetDetails()
-		if details == nil {
-			return
-		}
-		dropped := ev.Context().DroppedFiles()
-		if len(dropped) == 0 {
-			return
-		}
-		if details.Attributes["data-attach-drop"] == "true" {
-			go shell.HandlePromptAttachmentsDropped(dropped)
-			return
-		}
-		targetRel, ok := details.Attributes["data-fs-path"]
-		if !ok {
-			return
-		}
-		go shell.HandleFilesDropped(dropped, targetRel)
-	})
+	updateTray := setupSystemTray(app, wm)
+	setupApplicationMenu(app, wm)
+	setupNotificationClicks(app, wm, notifSvc)
 	shell.AttachHost(&wailsHost{
 		app:        app,
-		window:     win,
+		wm:         wm,
 		notifSvc:   notifSvc,
 		dockSvc:    dockSvc,
 		updateTray: updateTray,
+	})
+
+	if _, err := wm.OpenInitial(launch); err != nil {
+		fmt.Fprintln(os.Stderr, "sagittarius-desktop: open initial window:", err)
+		os.Exit(1)
+	}
+
+	app.Event.OnApplicationEvent(events.Mac.ApplicationShouldHandleReopen, func(_ *application.ApplicationEvent) {
+		if w := wm.EnsureActiveOrMain(); w != nil {
+			focusWindowAsync(w)
+		}
 	})
 
 	if err := app.Run(); err != nil {

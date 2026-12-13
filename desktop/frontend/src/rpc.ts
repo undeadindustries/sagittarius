@@ -86,6 +86,7 @@ import type {
   ModelsSelectResult,
   ModesGetResult,
   OKResult,
+  OpenWindowParams,
   OpsInvokeParams,
   OpsInvokeResult,
   OpsListResult,
@@ -137,6 +138,7 @@ import type {
   StatusSnapshot,
   ToolsListResult,
   UploadProgressEvent,
+  WindowSpec,
 } from "./types.ts";
 
 const SERVICE_PREFIX =
@@ -202,6 +204,19 @@ export const rpc = {
   async confirmForceQuit(): Promise<void> {
     await invoke<void>("AllowForceQuit");
     return Application.Quit();
+  },
+  async confirmCloseWindow(): Promise<void> {
+    await invoke<void>("AllowCloseWindow");
+    return invoke<void>("CloseCurrentWindow");
+  },
+  openWindow(params: OpenWindowParams): Promise<WindowSpec> {
+    return invoke<WindowSpec>("OpenWindow", params);
+  },
+  setWindowTitle(title: string): Promise<void> {
+    return invoke<void>("SetWindowTitle", title);
+  },
+  claimHotExitWorkspace(wsKey: string): Promise<boolean> {
+    return invoke<boolean>("ClaimHotExitWorkspace", wsKey);
   },
   requestNotificationPermission(): Promise<boolean> {
     return invoke<boolean>("RequestNotificationPermission");
@@ -867,6 +882,16 @@ export const rpc = {
   },
   onConfirmQuit(cb: () => void): () => void {
     return Events.On("sagittarius:confirm-quit", () => {
+      cb();
+    });
+  },
+  onConfirmCloseWindow(cb: () => void): () => void {
+    return Events.On("sagittarius:confirm-close-window", () => {
+      cb();
+    });
+  },
+  onListsChanged(cb: () => void): () => void {
+    return Events.On("sagittarius:lists-changed", () => {
       cb();
     });
   },

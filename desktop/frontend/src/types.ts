@@ -1226,10 +1226,31 @@ export interface FsCopyAcrossResult {
   errors?: string[] | undefined;
 }
 
+export type WindowKind = "all" | "project" | "chat";
+
+export interface WindowSpec {
+  name: string;
+  kind: WindowKind;
+  hostId?: string | undefined;
+  root?: string | undefined;
+  sessionId?: string | undefined;
+}
+
+export interface OpenWindowParams {
+  kind: WindowKind;
+  hostId?: string | undefined;
+  root?: string | undefined;
+  sessionId?: string | undefined;
+  title?: string | undefined;
+}
+
 export interface LaunchFlags {
   socketPath?: string;
   sessionId?: string;
   workDir?: string;
+  hostId?: string;
+  newWindow?: boolean;
+  windowKind?: WindowKind;
 }
 
 export interface WorkspaceGroupState {
@@ -1276,6 +1297,7 @@ export interface BootstrapResult {
   remoteHosts?: RemoteHostItem[];
   sshAliases?: string[];
   initialLaunch: LaunchFlags;
+  window?: WindowSpec;
   clientId: string;
   uiState?: DesktopUIState;
   userHome?: string;

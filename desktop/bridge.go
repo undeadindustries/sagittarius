@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -15,11 +16,11 @@ import (
 	"github.com/undeadindustries/sagittarius/desktop/internal/bridge"
 )
 
-// wailsHost adapts the Wails v3 App, WebviewWindow, SystemTray, DockService,
-// and NotificationService to bridge.Host.
+// wailsHost adapts the Wails v3 App, windowManager, SystemTray, DockService,
+// and NotificationService to bridge.Host and bridge.MultiWindowHost.
 type wailsHost struct {
 	app        *application.App
-	window     *application.WebviewWindow
+	wm         *windowManager
 	notifSvc   *notifications.NotificationService
 	dockSvc    *dock.DockService
 	updateTray func(pendingCount int)
@@ -31,7 +32,10 @@ type wailsHost struct {
 	attentionBusy bool
 }
 
-var _ bridge.Host = (*wailsHost)(nil)
+var (
+	_ bridge.Host            = (*wailsHost)(nil)
+	_ bridge.MultiWindowHost = (*wailsHost)(nil)
+)
 
 func (h *wailsHost) EmitEvent(name string, data any) {
 	if h.app != nil {
@@ -39,20 +43,76 @@ func (h *wailsHost) EmitEvent(name string, data any) {
 	}
 }
 
+func (h *wailsHost) WindowNameFromContext(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	if w, ok := ctx.Value(application.WindowKey).(application.Window); ok && w != nil {
+		return w.Name()
+	}
+	return ""
+}
+
+func (h *wailsHost) EmitWindowEvent(winName, name string, data any) {
+	if h.wm != nil {
+		h.wm.EmitWindowEvent(winName, name, data)
+		return
+	}
+	h.EmitEvent(name, data)
+}
+
+func (h *wailsHost) OpenOrFocusWindow(params bridge.OpenWindowParams) (bridge.WindowSpec, error) {
+	if h.wm == nil {
+		return bridge.WindowSpec{}, errors.New("window manager not initialized")
+	}
+	return h.wm.OpenOrFocus(params)
+}
+
+func (h *wailsHost) FocusWindow(winName string) {
+	if h.wm != nil {
+		h.wm.FocusWindow(winName)
+	}
+}
+
+func (h *wailsHost) FocusWindowForSession(sessionID string) string {
+	if h.wm != nil {
+		return h.wm.FocusWindowForSession(sessionID)
+	}
+	return ""
+}
+
+func (h *wailsHost) SetWindowTitle(winName, title string) {
+	if h.wm != nil {
+		h.wm.SetWindowTitle(winName, title)
+	}
+}
+
+func (h *wailsHost) CloseWindow(winName string) {
+	if h.wm != nil {
+		h.wm.CloseWindow(winName)
+	}
+}
+
 func (h *wailsHost) ShowAndFocusWindow() {
-	if h.window != nil {
-		application.InvokeAsync(func() {
-			h.window.Show()
-			h.window.Focus()
-		})
+	if h.wm != nil {
+		if w := h.wm.EnsureActiveOrMain(); w != nil {
+			focusWindowAsync(w)
+		}
 	}
 }
 
 func (h *wailsHost) IsWindowFocused() bool {
-	if h.window == nil {
+	if h.wm == nil {
 		return false
 	}
-	return h.window.IsFocused()
+	return h.wm.IsAnyWindowFocused()
+}
+
+func (h *wailsHost) activeWindow() *application.WebviewWindow {
+	if h.wm == nil {
+		return nil
+	}
+	return h.wm.ActiveWindow()
 }
 
 func (h *wailsHost) PickDirectory(title, button string) (string, error) {
@@ -65,8 +125,8 @@ func (h *wailsHost) PickDirectory(title, button string) (string, error) {
 		CanChooseDirectories(true).
 		CanChooseFiles(false).
 		CanCreateDirectories(true)
-	if h.window != nil {
-		dlg.AttachToWindow(h.window)
+	if w := h.activeWindow(); w != nil {
+		dlg.AttachToWindow(w)
 	}
 	// Wails v3.1.0 reports a cancelled chooser as ("", nil), so any error here
 	// is a real failure (dialog could not open) that the UI must surface.
@@ -87,8 +147,8 @@ func (h *wailsHost) PickImageFiles() ([]string, error) {
 		CanChooseDirectories(false).
 		CanChooseFiles(true).
 		AddFilter("Images (PNG, JPEG, WebP, GIF)", "*.png;*.jpg;*.jpeg;*.webp;*.gif")
-	if h.window != nil {
-		dlg.AttachToWindow(h.window)
+	if w := h.activeWindow(); w != nil {
+		dlg.AttachToWindow(w)
 	}
 	// A cancelled chooser returns (nil, nil); see PickDirectory.
 	paths, err := dlg.PromptForMultipleSelection()
@@ -107,8 +167,8 @@ func (h *wailsHost) PickAttachFiles() ([]string, error) {
 		SetButtonText("Attach").
 		CanChooseDirectories(false).
 		CanChooseFiles(true)
-	if h.window != nil {
-		dlg.AttachToWindow(h.window)
+	if w := h.activeWindow(); w != nil {
+		dlg.AttachToWindow(w)
 	}
 	// A cancelled chooser returns (nil, nil); see PickDirectory.
 	paths, err := dlg.PromptForMultipleSelection()
@@ -128,8 +188,8 @@ func (h *wailsHost) PickTextFile(title, button string) (string, error) {
 		CanChooseDirectories(false).
 		CanChooseFiles(true).
 		AddFilter("Markdown or text", "*.md;*.markdown;*.txt")
-	if h.window != nil {
-		dlg.AttachToWindow(h.window)
+	if w := h.activeWindow(); w != nil {
+		dlg.AttachToWindow(w)
 	}
 	// A cancelled chooser returns ("", nil); see PickDirectory.
 	path, err := dlg.PromptForSingleSelection()
@@ -148,8 +208,8 @@ func (h *wailsHost) SaveFileDialog(title, defaultFilename string) (string, error
 		SetButtonText("Save").
 		SetFilename(defaultFilename).
 		CanCreateDirectories(true)
-	if h.window != nil {
-		dlg.AttachToWindow(h.window)
+	if w := h.activeWindow(); w != nil {
+		dlg.AttachToWindow(w)
 	}
 	path, err := dlg.PromptForSingleSelection()
 	if err != nil {
@@ -248,7 +308,7 @@ func (h *wailsHost) RequestUserAttention() {
 // calls dispatch_sync(dispatch_get_main_queue(), ...) directly, so invoking it
 // from inside application.InvokeAsync on the main thread would deadlock.
 func (h *wailsHost) enqueueAttention(badge int, updateBadge, flash bool) {
-	if h.dockSvc == nil && h.window == nil {
+	if h.dockSvc == nil && h.wm == nil {
 		return
 	}
 	h.attentionMu.Lock()
@@ -256,7 +316,7 @@ func (h *wailsHost) enqueueAttention(badge int, updateBadge, flash bool) {
 		h.desiredBadge = badge
 		h.badgeDirty = true
 	}
-	if flash && h.window != nil {
+	if flash && h.wm != nil {
 		h.wantFlash = true
 	}
 	if h.attentionBusy || (!h.badgeDirty && !h.wantFlash) {
@@ -295,8 +355,10 @@ func (h *wailsHost) drainAttention() {
 				)
 			}
 		}
-		if doFlash && h.window != nil {
-			h.window.Flash(true)
+		if doFlash {
+			if w := h.activeWindow(); w != nil {
+				w.Flash(true)
+			}
 		}
 
 		h.attentionMu.Lock()

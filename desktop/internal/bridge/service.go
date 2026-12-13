@@ -36,9 +36,15 @@ const (
 	// EventDaemonReconnected fires after a lost daemon connection is re-established
 	// so the frontend can resync attached sessions it may have missed events for.
 	EventDaemonReconnected = "sagittarius:reconnected"
-	// EventConfirmUnsavedQuit fires when the user attempts to close the window or
-	// quit the app while one or more editor buffers have unsaved changes.
+	// EventConfirmUnsavedQuit fires when the user attempts to quit the app
+	// while one or more editor buffers have unsaved changes.
 	EventConfirmUnsavedQuit = "sagittarius:confirm-quit"
+	// EventConfirmCloseWindow fires when the user attempts to close a single
+	// window that holds unsaved editor buffers.
+	EventConfirmCloseWindow = "sagittarius:confirm-close-window"
+	// EventListsChanged notifies all open windows to refresh their sidebar
+	// project/session lists after any window mutates projects or chats.
+	EventListsChanged = "sagittarius:lists-changed"
 	// EventFilesDropped fires when OS files/folders are dropped onto a
 	// `[data-file-drop-target]` element carrying `data-fs-path`.
 	EventFilesDropped = "sagittarius:files-dropped"
@@ -55,10 +61,13 @@ const (
 // LaunchFlags holds startup arguments passed by internal/launcher.LaunchDesktop
 // or a direct CLI invocation of the desktop binary.
 type LaunchFlags struct {
-	SocketPath     string `json:"socketPath,omitempty"`
-	SessionID      string `json:"sessionId,omitempty"`
-	WorkDir        string `json:"workDir,omitempty"`
-	SmokeBootstrap bool   `json:"-"`
+	SocketPath     string     `json:"socketPath,omitempty"`
+	SessionID      string     `json:"sessionId,omitempty"`
+	WorkDir        string     `json:"workDir,omitempty"`
+	HostID         string     `json:"hostId,omitempty"`
+	NewWindow      bool       `json:"newWindow,omitempty"`
+	WindowKind     WindowKind `json:"windowKind,omitempty"`
+	SmokeBootstrap bool       `json:"-"`
 }
 
 // macOS-injected launch arguments that are not ours to parse.
@@ -69,7 +78,7 @@ const (
 
 // LaunchUsage lists the only arguments the desktop binary accepts. It is
 // printed when ParseLaunchFlags rejects an invocation.
-const LaunchUsage = "usage: Sagittarius [--socket PATH] [--session ID] [--cwd DIR]"
+const LaunchUsage = "usage: Sagittarius [--socket PATH] [--session ID] [--cwd DIR] [--host ID] [--new-window] [--window-kind all|project|chat]"
 
 // ParseLaunchFlags parses --socket, --session, and --cwd while ignoring macOS
 // LaunchServices process-serial-number arguments (-psn_*) and Xcode's
@@ -97,11 +106,15 @@ func ParseLaunchFlags(args []string) (LaunchFlags, error) {
 	}
 
 	var out LaunchFlags
+	var rawKind string
 	fs := flag.NewFlagSet("sagittarius-desktop", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	fs.StringVar(&out.SocketPath, "socket", "", "daemon Unix socket path")
 	fs.StringVar(&out.SessionID, "session", "", "initial session ID to attach")
 	fs.StringVar(&out.WorkDir, "cwd", "", "initial workspace root")
+	fs.StringVar(&out.HostID, "host", "", "initial remote SSH host ID")
+	fs.BoolVar(&out.NewWindow, "new-window", false, "open target project or chat in its own window")
+	fs.StringVar(&rawKind, "window-kind", "", "scoped window layout: all|project|chat")
 	fs.BoolVar(&out.SmokeBootstrap, "smoke-bootstrap", false, "verify daemon bootstrap/attach and exit")
 	if err := fs.Parse(filtered); err != nil {
 		return LaunchFlags{}, fmt.Errorf("parse desktop launch flags: %w", err)
@@ -109,10 +122,18 @@ func ParseLaunchFlags(args []string) (LaunchFlags, error) {
 	if fs.NArg() > 0 {
 		return LaunchFlags{}, fmt.Errorf("unexpected argument %q: the desktop app does not take subcommands", fs.Arg(0))
 	}
+	if rawKind != "" {
+		parsedKind, ok := ParseWindowKind(rawKind)
+		if !ok {
+			return LaunchFlags{}, fmt.Errorf("invalid --window-kind %q (use: all|project|chat)", rawKind)
+		}
+		out.WindowKind = parsedKind
+	}
 
 	out.SocketPath = strings.TrimSpace(out.SocketPath)
 	out.SessionID = strings.TrimSpace(out.SessionID)
 	out.WorkDir = strings.TrimSpace(out.WorkDir)
+	out.HostID = strings.TrimSpace(out.HostID)
 	return out, nil
 }
 
@@ -127,6 +148,15 @@ func (f LaunchFlags) ToAdditionalData() map[string]string {
 	}
 	if f.WorkDir != "" {
 		m["cwd"] = f.WorkDir
+	}
+	if f.HostID != "" {
+		m["host"] = f.HostID
+	}
+	if f.NewWindow {
+		m["newWindow"] = "1"
+	}
+	if f.WindowKind != "" {
+		m["windowKind"] = string(f.WindowKind)
 	}
 	return m
 }
@@ -153,6 +183,17 @@ func LaunchFlagsFromSecondInstance(args []string, data map[string]string) Launch
 	}
 	if v := strings.TrimSpace(data["cwd"]); v != "" {
 		parsed.WorkDir = v
+	}
+	if v := strings.TrimSpace(data["host"]); v != "" {
+		parsed.HostID = v
+	}
+	if data["newWindow"] == "1" {
+		parsed.NewWindow = true
+	}
+	if v := strings.TrimSpace(data["windowKind"]); v != "" {
+		if k, ok := ParseWindowKind(v); ok {
+			parsed.WindowKind = k
+		}
 	}
 	return parsed
 }
@@ -193,6 +234,7 @@ type BootstrapResult struct {
 	RemoteHosts   []protocol.RemoteHostItem `json:"remoteHosts,omitempty"`
 	SSHAliases    []string                  `json:"sshAliases,omitempty"`
 	InitialLaunch LaunchFlags               `json:"initialLaunch"`
+	Window        WindowSpec                `json:"window"`
 	ClientID      string                    `json:"clientId"`
 	UIState       DesktopUIState            `json:"uiState"`
 	UserHome      string                    `json:"userHome,omitempty"`
@@ -226,23 +268,13 @@ type Service struct {
 	dial     dialFunc
 	now      func() time.Time
 
-	mu          sync.Mutex
-	launchFlags LaunchFlags
-	socketPath  string
-	cli         *client.Client
-	initRes     *protocol.InitializeResult
-	unsubEvents func()
-	host        Host
-
-	// Connection lifecycle, guarded by mu.
-	dialing         chan struct{} // non-nil while one goroutine dials; closed when it finishes
-	gen             uint64        // bumped on socket change and Close; stale dials are discarded
-	dialFailures    int
-	lastDialErr     error
-	nextDialAt      time.Time
-	connectedBefore bool
-	closed          bool
-	tempSessions    map[string]struct{}
+	mu           sync.Mutex
+	launchFlags  LaunchFlags
+	socketPath   string
+	host         Host
+	slots        map[string]*windowSlot
+	closed       bool
+	tempSessions map[string]struct{}
 
 	// pendingMu guards pendingApprovals. Lock order: mu before pendingMu
 	// (detachClientLocked nests them); never take mu while holding pendingMu.
@@ -274,6 +306,7 @@ func New(launch LaunchFlags, version string) *Service {
 		now:              time.Now,
 		launchFlags:      launch,
 		socketPath:       launch.SocketPath,
+		slots:            make(map[string]*windowSlot),
 		tempSessions:     make(map[string]struct{}),
 		pendingApprovals: make(map[string]string),
 	}
@@ -352,15 +385,16 @@ func (h *ShellHooks) HandlePromptAttachmentsDropped(rawPaths []string) {
 }
 
 func (s *Service) handlePromptAttachmentsDropped(rawPaths []string) {
-	s.mu.Lock()
-	host := s.host
-	s.mu.Unlock()
-	if host == nil || len(rawPaths) == 0 {
+	s.handlePromptAttachmentsDroppedForWindow(DefaultWindowName, rawPaths)
+}
+
+func (s *Service) handlePromptAttachmentsDroppedForWindow(winName string, rawPaths []string) {
+	if len(rawPaths) == 0 {
 		return
 	}
 	blocks, err := ReadAttachmentBlocks(rawPaths)
 	if err != nil {
-		host.EmitEvent(EventPromptAttachmentsDropped, PromptAttachmentsDroppedEvent{
+		s.emitToWindow(winName, EventPromptAttachmentsDropped, PromptAttachmentsDroppedEvent{
 			Error: err.Error(),
 		})
 		return
@@ -368,7 +402,7 @@ func (s *Service) handlePromptAttachmentsDropped(rawPaths []string) {
 	if len(blocks) == 0 {
 		return
 	}
-	host.EmitEvent(EventPromptAttachmentsDropped, PromptAttachmentsDroppedEvent{
+	s.emitToWindow(winName, EventPromptAttachmentsDropped, PromptAttachmentsDroppedEvent{
 		Blocks: blocks,
 	})
 }
@@ -382,9 +416,18 @@ func (s *Service) attachHost(h Host) {
 func (s *Service) closeService() error {
 	s.mu.Lock()
 	s.closed = true
-	s.gen++
-	detached := s.detachClientLocked()
-	cli, unsub := detached.cli, detached.unsub
+	detachedList := make([]detachedConn, 0, len(s.slots))
+	for _, slot := range s.slots {
+		slot.gen++
+		d := s.detachSlotClientLocked(slot, false)
+		if d.cli != nil || d.unsub != nil {
+			detachedList = append(detachedList, d)
+		}
+		clear(slot.attachedSessions)
+		clear(slot.hotExitClaims)
+	}
+	clear(s.slots)
+	staleApprovals := s.dropAllApprovals()
 	tempIDs := make([]string, 0, len(s.tempSessions))
 	for id := range s.tempSessions {
 		tempIDs = append(tempIDs, id)
@@ -392,82 +435,154 @@ func (s *Service) closeService() error {
 	clear(s.tempSessions)
 	s.mu.Unlock()
 
-	s.publishApprovalRemoval(detached.staleApprovals)
+	s.publishApprovalRemoval(staleApprovals)
 	s.cancelAllUploads()
 
-	if unsub != nil {
-		unsub()
+	var firstErr error
+	for _, d := range detachedList {
+		if d.unsub != nil {
+			d.unsub()
+		}
 	}
-	if cli != nil {
+	if len(detachedList) > 0 {
 		closeCtx, cancel := context.WithTimeout(context.Background(), tempCloseBudget)
 		var wg sync.WaitGroup
-		wg.Go(func() {
-			if _, err := cli.TerminalKillClient(closeCtx); err != nil && !hasRPCCode(err, jsonrpc.ErrMethodNotFound) {
-				slog.Warn("desktop: reap client terminals on exit failed", "error", err)
+		var primaryCli *client.Client
+		for _, d := range detachedList {
+			if d.cli == nil {
+				continue
 			}
-		})
-		for _, id := range tempIDs {
+			if primaryCli == nil {
+				primaryCli = d.cli
+			}
+			cli := d.cli
 			wg.Go(func() {
-				if err := cli.SessionClose(closeCtx, id); err != nil && !hasRPCCode(err, protocol.ErrCodeUnknownSession) {
-					slog.Warn("desktop: close temporary session on exit failed", "sessionId", id, "error", err)
+				if _, err := cli.TerminalKillClient(closeCtx); err != nil && !hasRPCCode(err, jsonrpc.ErrMethodNotFound) {
+					slog.Warn("desktop: reap client terminals on exit failed", "error", err)
 				}
 			})
 		}
+		if primaryCli != nil {
+			for _, id := range tempIDs {
+				wg.Go(func() {
+					if err := primaryCli.SessionClose(closeCtx, id); err != nil && !hasRPCCode(err, protocol.ErrCodeUnknownSession) {
+						slog.Warn("desktop: close temporary session on exit failed", "sessionId", id, "error", err)
+					}
+				})
+			}
+		}
 		wg.Wait()
 		cancel()
-		return cli.Close()
+		for _, d := range detachedList {
+			if d.cli != nil {
+				if err := d.cli.Close(); err != nil && firstErr == nil {
+					firstErr = err
+				}
+			}
+		}
 	}
-	return nil
+	return firstErr
 }
 
 func (s *Service) handleSecondInstance(flags LaunchFlags) {
 	s.mu.Lock()
-	var stale detachedConn
+	var staleList []detachedConn
+	var staleApprovals []string
 	if flags.SocketPath != "" && flags.SocketPath != s.socketPath {
-		stale = s.detachClientLocked()
+		for _, slot := range s.slots {
+			d := s.detachSlotClientLocked(slot, false)
+			if d.cli != nil || d.unsub != nil {
+				staleList = append(staleList, d)
+			}
+			slot.gen++
+			s.resetSlotDialBackoffLocked(slot)
+		}
+		staleApprovals = s.dropAllApprovals()
 		s.socketPath = flags.SocketPath
-		s.gen++
-		s.resetDialBackoffLocked()
 	}
 	s.launchFlags = flags
 	host := s.host
 	s.mu.Unlock()
 
-	// Close the old connection outside mu: Close does socket I/O.
-	s.closeDetached(stale)
-
-	if host != nil {
-		host.ShowAndFocusWindow()
-		host.EmitEvent(EventLaunchHandOff, flags)
+	// Close old connections outside mu: Close does socket I/O.
+	for _, d := range staleList {
+		closeDetachedClient(d.cli, d.unsub)
 	}
+	s.publishApprovalRemoval(staleApprovals)
+
+	if host == nil {
+		return
+	}
+	if mw, ok := host.(MultiWindowHost); ok {
+		if flags.NewWindow {
+			kind := flags.WindowKind
+			if kind == "" || kind == WindowKindAll {
+				if flags.SessionID != "" {
+					kind = WindowKindChat
+				} else {
+					kind = WindowKindProject
+				}
+			}
+			spec, err := mw.OpenOrFocusWindow(OpenWindowParams{
+				Kind:      kind,
+				HostID:    flags.HostID,
+				Root:      flags.WorkDir,
+				SessionID: flags.SessionID,
+			})
+			if err == nil && spec.Name != "" {
+				mw.EmitWindowEvent(spec.Name, EventLaunchHandOff, flags)
+			}
+			return
+		}
+		// Dock / Finder re-open with no target: just focus an active window
+		// (or open main if all windows were closed on macOS).
+		if flags.SessionID == "" && flags.WorkDir == "" {
+			host.ShowAndFocusWindow()
+			return
+		}
+		spec, err := mw.OpenOrFocusWindow(OpenWindowParams{
+			Kind:      WindowKindAll,
+			HostID:    flags.HostID,
+			Root:      flags.WorkDir,
+			SessionID: flags.SessionID,
+		})
+		if err == nil && spec.Name != "" {
+			mw.EmitWindowEvent(spec.Name, EventLaunchHandOff, flags)
+		}
+		return
+	}
+
+	host.ShowAndFocusWindow()
+	host.EmitEvent(EventLaunchHandOff, flags)
 }
 
-// ensureClient returns the live daemon client, dialing (and auto-spawning the
-// daemon) only when there is none. Concurrent callers share one in-flight
-// dial, and failures back off exponentially (1s doubling to 30s) so a broken
-// install cannot turn frontend refreshes into a spawn storm. Liveness comes
-// from Client.Done rather than a per-RPC probe round-trip.
+// ensureClient returns the live daemon client for the calling window, dialing
+// (and auto-spawning the daemon) only when that window has none. Concurrent
+// callers in the same window share one in-flight dial, and failures back off
+// exponentially (1s doubling to 30s).
 func (s *Service) ensureClient(ctx context.Context) (*client.Client, *protocol.InitializeResult, error) {
+	winName := s.windowName(ctx)
 	for {
 		s.mu.Lock()
 		if s.closed {
 			s.mu.Unlock()
 			return nil, nil, errServiceClosed
 		}
-		if s.cli != nil {
+		slot := s.slotLocked(winName)
+		if slot.cli != nil {
 			select {
-			case <-s.cli.Done():
-				stale := s.detachClientLocked()
+			case <-slot.cli.Done():
+				stale := s.detachSlotClientLocked(slot, true)
 				s.mu.Unlock()
 				s.closeDetached(stale)
 				continue
 			default:
-				cli, initRes := s.cli, s.initRes
+				cli, initRes := slot.cli, slot.initRes
 				s.mu.Unlock()
 				return cli, initRes, nil
 			}
 		}
-		if wait := s.dialing; wait != nil {
+		if wait := slot.dialing; wait != nil {
 			s.mu.Unlock()
 			select {
 			case <-wait:
@@ -476,49 +591,46 @@ func (s *Service) ensureClient(ctx context.Context) (*client.Client, *protocol.I
 				return nil, nil, fmt.Errorf("wait for daemon connection: %w", ctx.Err())
 			}
 		}
-		if now := s.now(); now.Before(s.nextDialAt) {
-			retryIn := s.nextDialAt.Sub(now).Round(100 * time.Millisecond)
-			lastErr := s.lastDialErr
+		if now := s.now(); now.Before(slot.nextDialAt) {
+			retryIn := slot.nextDialAt.Sub(now).Round(100 * time.Millisecond)
+			lastErr := slot.lastDialErr
 			s.mu.Unlock()
 			return nil, nil, fmt.Errorf("daemon unavailable; retrying in %s: %w", retryIn, lastErr)
 		}
 
 		done := make(chan struct{})
-		s.dialing = done
-		gen := s.gen
+		slot.dialing = done
+		gen := slot.gen
 		sockPath := s.socketPath
-		preserveLive := s.launchFlags.SessionID != ""
+		preserveLive := s.launchFlags.SessionID != "" || slot.spec.SessionID != ""
 		s.mu.Unlock()
 
 		cli, initRes, err := s.dialDaemon(sockPath, preserveLive)
 
 		s.mu.Lock()
-		s.dialing = nil
+		slot.dialing = nil
 		close(done)
-		if gen != s.gen || s.closed {
-			// Socket changed or app shut down mid-dial: discard and retry
-			// (the retry returns errServiceClosed after Close).
+		if gen != slot.gen || s.closed {
 			s.mu.Unlock()
 			if cli != nil {
-				_ = cli.Close() // stale connection; nothing useful to report
+				_ = cli.Close()
 			}
 			continue
 		}
 		if err != nil {
-			s.dialFailures++
-			s.lastDialErr = err
-			s.nextDialAt = s.now().Add(dialBackoff(s.dialFailures))
+			slot.dialFailures++
+			slot.lastDialErr = err
+			slot.nextDialAt = s.now().Add(dialBackoff(slot.dialFailures))
 			s.mu.Unlock()
 			return nil, nil, fmt.Errorf("connect to sagittarius daemon: %w", err)
 		}
-		reconnected := s.connectedBefore
-		s.installClientLocked(cli, initRes)
-		s.resetDialBackoffLocked()
-		host := s.host
+		reconnected := slot.connectedBefore
+		s.installSlotClientLocked(slot, cli, initRes)
+		s.resetSlotDialBackoffLocked(slot)
 		s.mu.Unlock()
 
-		if reconnected && host != nil {
-			host.EmitEvent(EventDaemonReconnected, initRes)
+		if reconnected {
+			s.emitToWindow(winName, EventDaemonReconnected, initRes)
 		}
 		return cli, initRes, nil
 	}
@@ -549,12 +661,20 @@ func dialBackoff(failures int) time.Duration {
 	return min(d, dialBackoffMax)
 }
 
-// installClientLocked makes cli the active connection. Caller holds s.mu.
+// installClientLocked makes cli the active connection on DefaultWindowName
+// (used by single-window unit tests). Caller holds s.mu.
 func (s *Service) installClientLocked(cli *client.Client, initRes *protocol.InitializeResult) {
-	s.cli = cli
-	s.initRes = initRes
-	s.unsubEvents = cli.OnEvent(s.onDaemonEvent)
-	s.connectedBefore = true
+	s.installSlotClientLocked(s.slotLocked(DefaultWindowName), cli, initRes)
+}
+
+func (s *Service) installSlotClientLocked(slot *windowSlot, cli *client.Client, initRes *protocol.InitializeResult) {
+	slot.cli = cli
+	slot.initRes = initRes
+	winName := slot.name
+	slot.unsubEvents = cli.OnEvent(func(ev protocol.Event) {
+		s.onDaemonEventForWindow(winName, ev)
+	})
+	slot.connectedBefore = true
 }
 
 // detachedConn is a connection removed by detachClientLocked, along with the
@@ -566,20 +686,24 @@ type detachedConn struct {
 	staleApprovals []string // interaction IDs dropped with the connection
 }
 
-// detachClientLocked clears the active connection and returns it so the
-// caller can close it after releasing s.mu. Caller holds s.mu.
-//
-// Pending approvals are dropped here, under s.mu, rather than after unlock:
-// they were learned through the connection being removed (daemon death, a
-// socket switch, or shutdown), so they no longer correspond to prompts this
-// client can answer, and a replacement connection installed concurrently must
-// not have its freshly recorded prompts wiped. Live prompts come back through
-// syncSessionApprovals when the frontend re-attaches after reconnecting.
 func (s *Service) detachClientLocked() detachedConn {
-	d := detachedConn{cli: s.cli, unsub: s.unsubEvents}
-	s.cli, s.initRes, s.unsubEvents = nil, nil, nil
-	if d.cli != nil {
-		d.staleApprovals = s.dropAllApprovals()
+	return s.detachSlotClientLocked(s.slotLocked(DefaultWindowName), true)
+}
+
+func (s *Service) detachSlotClientLocked(slot *windowSlot, pruneOrphanApprovals bool) detachedConn {
+	d := detachedConn{cli: slot.cli, unsub: slot.unsubEvents}
+	slot.cli, slot.initRes, slot.unsubEvents = nil, nil, nil
+	if d.cli != nil && pruneOrphanApprovals {
+		hasOtherConn := false
+		for _, other := range s.slots {
+			if other != slot && other.cli != nil {
+				hasOtherConn = true
+				break
+			}
+		}
+		if !hasOtherConn {
+			d.staleApprovals = s.dropAllApprovals()
+		}
 	}
 	return d
 }
@@ -593,11 +717,10 @@ func (s *Service) closeDetached(d detachedConn) {
 	s.publishApprovalRemoval(d.staleApprovals)
 }
 
-// resetDialBackoffLocked forgets prior dial failures. Caller holds s.mu.
-func (s *Service) resetDialBackoffLocked() {
-	s.dialFailures = 0
-	s.lastDialErr = nil
-	s.nextDialAt = time.Time{}
+func (s *Service) resetSlotDialBackoffLocked(slot *windowSlot) {
+	slot.dialFailures = 0
+	slot.lastDialErr = nil
+	slot.nextDialAt = time.Time{}
 }
 
 // closeDetachedClient unsubscribes and closes a connection detached by
@@ -611,7 +734,7 @@ func closeDetachedClient(cli *client.Client, unsub func()) {
 	}
 }
 
-func (s *Service) onDaemonEvent(ev protocol.Event) {
+func (s *Service) onDaemonEventForWindow(winName string, ev protocol.Event) {
 	switch ev.Type {
 	case protocol.EventInteractionRequest:
 		if ev.Interaction != nil && ev.Interaction.InteractionID != "" {
@@ -628,6 +751,9 @@ func (s *Service) onDaemonEvent(ev protocol.Event) {
 			s.clearSessionApprovals(ev.SessionID)
 			s.mu.Lock()
 			delete(s.tempSessions, ev.SessionID)
+			for _, slot := range s.slots {
+				delete(slot.attachedSessions, ev.SessionID)
+			}
 			s.mu.Unlock()
 		}
 	case protocol.EventStatus:
@@ -642,12 +768,7 @@ func (s *Service) onDaemonEvent(ev protocol.Event) {
 		}
 	}
 
-	s.mu.Lock()
-	host := s.host
-	s.mu.Unlock()
-	if host != nil {
-		host.EmitEvent(EventDaemonNotification, ev)
-	}
+	s.emitToWindow(winName, EventDaemonNotification, ev)
 }
 
 func (s *Service) recordPendingApproval(interactionID, sessionID string) bool {
@@ -830,9 +951,23 @@ func (s *Service) Bootstrap(ctx context.Context) (*BootstrapResult, error) {
 		sshAliases = remRes.SSHAliases
 	}
 
+	winName := s.windowName(ctx)
 	s.mu.Lock()
-	launch := s.launchFlags
-	s.launchFlags.SessionID = ""
+	slot := s.slotLocked(winName)
+	spec := slot.spec
+	var launch LaunchFlags
+	if spec.Kind == WindowKindAll {
+		launch = s.launchFlags
+		s.launchFlags.SessionID = ""
+	} else {
+		launch = LaunchFlags{
+			SessionID:  spec.SessionID,
+			WorkDir:    spec.Root,
+			HostID:     spec.HostID,
+			NewWindow:  true,
+			WindowKind: spec.Kind,
+		}
+	}
 	s.mu.Unlock()
 
 	userHome, _ := os.UserHomeDir()
@@ -843,6 +978,7 @@ func (s *Service) Bootstrap(ctx context.Context) (*BootstrapResult, error) {
 		RemoteHosts:   remoteHosts,
 		SSHAliases:    sshAliases,
 		InitialLaunch: launch,
+		Window:        spec,
 		ClientID:      s.clientID,
 		UIState:       s.loadUIState(),
 		UserHome:      userHome,
@@ -859,14 +995,28 @@ func (s *Service) loadUIState() DesktopUIState {
 	return st
 }
 
-// SaveUIState atomically persists desktop presentation state (such as collapsed
-// sidebar project groups) to ~/.sagittarius/desktop-ui.json.
-func (s *Service) SaveUIState(state DesktopUIState) error {
+// SaveUIState atomically persists desktop presentation state to
+// ~/.sagittarius/desktop-ui.json. Scoped project/chat windows merge only their
+// own workspace's panel and archive state so they never clobber the combined
+// All-Projects window's sidebar collapse state or unrelated workspace layouts.
+func (s *Service) SaveUIState(ctx context.Context, state DesktopUIState) error {
+	winName := s.windowName(ctx)
+	s.mu.Lock()
+	spec := s.slotLocked(winName).spec
+	s.mu.Unlock()
+
 	s.uiStateMu.Lock()
 	defer s.uiStateMu.Unlock()
 	path, err := desktopUIStatePath()
 	if err != nil {
 		return err
+	}
+	if spec.Kind != WindowKindAll && spec.Root != "" {
+		existing, loadErr := loadDesktopUIState()
+		if loadErr != nil {
+			existing = emptyUIState()
+		}
+		state = mergeScopedWindowUIState(existing, state, spec)
 	}
 	return saveUIStateToPath(path, state)
 }
@@ -1192,7 +1342,11 @@ func (s *Service) ProjectOpenWithHost(ctx context.Context, hostID, root string) 
 	if err != nil {
 		return nil, err
 	}
-	return cli.ProjectOpenWithHost(ctx, hostID, root)
+	res, err := cli.ProjectOpenWithHost(ctx, hostID, root)
+	if err == nil {
+		s.emitBroadcast(EventListsChanged, nil)
+	}
+	return res, err
 }
 
 // ProjectForget removes a project from the sidebar list. The daemon keeps its
@@ -1202,7 +1356,11 @@ func (s *Service) ProjectForget(ctx context.Context, hostID, root string) (*prot
 	if err != nil {
 		return nil, err
 	}
-	return cli.ProjectForget(ctx, protocol.ProjectForgetParams{Root: root, HostID: hostID})
+	res, err := cli.ProjectForget(ctx, protocol.ProjectForgetParams{Root: root, HostID: hostID})
+	if err == nil {
+		s.emitBroadcast(EventListsChanged, nil)
+	}
+	return res, err
 }
 
 // SessionDelete permanently deletes a saved session by exact ID. The daemon
@@ -1212,7 +1370,11 @@ func (s *Service) SessionDelete(ctx context.Context, hostID, root, sessionID str
 	if err != nil {
 		return nil, err
 	}
-	return cli.SessionDelete(ctx, protocol.SessionDeleteParams{Root: root, HostID: hostID, SessionID: sessionID})
+	res, err := cli.SessionDelete(ctx, protocol.SessionDeleteParams{Root: root, HostID: hostID, SessionID: sessionID})
+	if err == nil {
+		s.emitBroadcast(EventListsChanged, nil)
+	}
+	return res, err
 }
 
 // SessionArchive archives or unarchives a session by exact ID. Archiving a live
@@ -1228,11 +1390,17 @@ func (s *Service) SessionArchive(ctx context.Context, hostID, root, sessionID st
 		SessionID: sessionID,
 		Archived:  archived,
 	})
-	if err == nil && archived {
-		s.clearSessionApprovals(sessionID)
-		s.mu.Lock()
-		delete(s.tempSessions, sessionID)
-		s.mu.Unlock()
+	if err == nil {
+		if archived {
+			s.clearSessionApprovals(sessionID)
+			s.mu.Lock()
+			delete(s.tempSessions, sessionID)
+			for _, slot := range s.slots {
+				delete(slot.attachedSessions, sessionID)
+			}
+			s.mu.Unlock()
+		}
+		s.emitBroadcast(EventListsChanged, nil)
 	}
 	return res, err
 }
@@ -1246,7 +1414,11 @@ func (s *Service) ProjectCreateWithHost(ctx context.Context, hostID, path string
 	if err != nil {
 		return nil, err
 	}
-	return cli.ProjectCreateWithHost(ctx, hostID, path, gitInit)
+	res, err := cli.ProjectCreateWithHost(ctx, hostID, path, gitInit)
+	if err == nil {
+		s.emitBroadcast(EventListsChanged, nil)
+	}
+	return res, err
 }
 
 func (s *Service) SessionList(ctx context.Context, root, scope string) (*protocol.SessionListResult, error) {
@@ -1300,7 +1472,11 @@ func (s *Service) SessionPromote(ctx context.Context, sessionID string) (*protoc
 	if err != nil {
 		return nil, err
 	}
-	return cli.SessionPromote(ctx, sessionID)
+	res, err := cli.SessionPromote(ctx, sessionID)
+	if err == nil {
+		s.emitBroadcast(EventListsChanged, nil)
+	}
+	return res, err
 }
 
 func (s *Service) SessionNew(ctx context.Context, p protocol.SessionNewParams) (*protocol.SessionHandle, error) {
@@ -1317,6 +1493,7 @@ func (s *Service) SessionNew(ctx context.Context, p protocol.SessionNewParams) (
 		s.tempSessions[h.SessionID] = struct{}{}
 		s.mu.Unlock()
 	}
+	s.emitBroadcast(EventListsChanged, nil)
 	return h, nil
 }
 
@@ -1325,7 +1502,11 @@ func (s *Service) SessionResume(ctx context.Context, p protocol.SessionResumePar
 	if err != nil {
 		return nil, err
 	}
-	return cli.SessionResume(ctx, p)
+	h, err := cli.SessionResume(ctx, p)
+	if err == nil {
+		s.emitBroadcast(EventListsChanged, nil)
+	}
+	return h, err
 }
 
 func (s *Service) SessionAttach(ctx context.Context, sessionID string, afterSeq uint64) (*protocol.SessionAttachResult, error) {
@@ -1338,15 +1519,17 @@ func (s *Service) SessionAttach(ctx context.Context, sessionID string, afterSeq 
 		s.forgetUnknownSession(sessionID, err)
 		return nil, err
 	}
+	winName := s.windowName(ctx)
+	s.mu.Lock()
+	s.slotLocked(winName).attachedSessions[sessionID] = struct{}{}
+	s.mu.Unlock()
 	s.syncSessionApprovals(sessionID, res.Pending)
 	return res, nil
 }
 
-// SessionDetach stops this client's subscription to sessionID. Once detached
-// the client receives no interaction_resolved events for the session, so its
-// pending approvals are cleared on success (or when the daemon no longer knows
-// the session) instead of lingering in the tray badge. A transport failure
-// keeps them: the session may still be attached.
+// SessionDetach stops the calling window's subscription to sessionID. Pending
+// approvals for sessionID are cleared only when no other open window remains
+// attached to it.
 func (s *Service) SessionDetach(ctx context.Context, sessionID string) error {
 	cli, _, err := s.ensureClient(ctx)
 	if err != nil {
@@ -1354,7 +1537,15 @@ func (s *Service) SessionDetach(ctx context.Context, sessionID string) error {
 	}
 	err = cli.SessionDetach(ctx, sessionID)
 	if err == nil || hasRPCCode(err, protocol.ErrCodeUnknownSession) {
-		s.clearSessionApprovals(sessionID)
+		winName := s.windowName(ctx)
+		s.mu.Lock()
+		delete(s.slotLocked(winName).attachedSessions, sessionID)
+		s.mu.Unlock()
+		if hasRPCCode(err, protocol.ErrCodeUnknownSession) {
+			s.clearSessionApprovals(sessionID)
+		} else {
+			s.clearSessionApprovalsIfUnattached(sessionID)
+		}
 	}
 	return err
 }
@@ -1382,7 +1573,11 @@ func (s *Service) SessionClose(ctx context.Context, sessionID string) error {
 		s.clearSessionApprovals(sessionID)
 		s.mu.Lock()
 		delete(s.tempSessions, sessionID)
+		for _, slot := range s.slots {
+			delete(slot.attachedSessions, sessionID)
+		}
 		s.mu.Unlock()
+		s.emitBroadcast(EventListsChanged, nil)
 	}
 	return err
 }
@@ -1511,7 +1706,14 @@ func (s *Service) OpsInvoke(ctx context.Context, p protocol.OpsInvokeParams) (*p
 	if err != nil {
 		return nil, err
 	}
-	return cli.OpsInvoke(ctx, p)
+	res, err := cli.OpsInvoke(ctx, p)
+	if err == nil && len(p.Path) >= 2 && p.Path[0] == "chat" {
+		switch p.Path[1] {
+		case "rename", "fork", "temp", "keep", "save":
+			s.emitBroadcast(EventListsChanged, nil)
+		}
+	}
+	return res, err
 }
 
 func (s *Service) Complete(ctx context.Context, p protocol.CompleteParams) (*protocol.CompleteResult, error) {
