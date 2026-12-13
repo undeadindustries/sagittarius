@@ -4716,11 +4716,14 @@ export class WorkspaceController {
     s: SessionSummary,
     title: string,
   ): Promise<void> {
+    const isTemporary = Boolean(s.temporary || this.isTemporarySession(s.sessionId));
     const ok = await confirmAction({
       title: "Delete chat?",
-      body: s.live
-        ? `"${title}" is open. It will be closed, then its saved history deleted. This can't be undone.`
-        : `"${title}" and its saved history will be deleted. This can't be undone.`,
+      body: isTemporary
+        ? `"${title}" is a temporary chat. Deleting it will close and permanently discard it. This can't be undone.`
+        : s.live
+          ? `"${title}" is open. It will be closed, then its saved history deleted. This can't be undone.`
+          : `"${title}" and its saved history will be deleted. This can't be undone.`,
       confirmLabel: "Delete",
       danger: true,
     });
@@ -4733,7 +4736,17 @@ export class WorkspaceController {
         // keep showing a chat that no longer exists.
         this.forgetLocalSession(s.sessionId);
       }
-      await rpc.sessionDelete(root, s.recordId ?? s.sessionId, hostId);
+      if (!isTemporary) {
+        try {
+          await rpc.sessionDelete(root, s.recordId ?? s.sessionId, hostId);
+        } catch (delErr) {
+          // A live chat that was never persisted to disk (e.g. a brand-new empty
+          // chat or a temporary chat) has no JSONL record to delete after close.
+          if (!(s.live && isUnknownSessionError(delErr))) {
+            throw delErr;
+          }
+        }
+      }
       if (s.recordId) {
         this.discardComposerDraft(s.recordId);
         this.forgetLocalSession(s.recordId);
@@ -11426,7 +11439,13 @@ export class WorkspaceController {
     const hostId = rec.sessionView?.handle.hostId ?? parent?.handle.hostId ?? this.activeHostId;
     try {
       await rpc.sessionClose(rec.sessionId).catch(() => undefined);
-      await rpc.sessionDelete(root, rec.sessionId, hostId);
+      try {
+        await rpc.sessionDelete(root, rec.sessionId, hostId);
+      } catch (delErr) {
+        if (!isUnknownSessionError(delErr)) {
+          throw delErr;
+        }
+      }
       this.sideQuestions.delete(rec.key);
       this.removeKeyFromParentBtwState(rec.parentSessionId, rec.key);
       this.rightPanel.forceCloseTab(tabId);
@@ -11685,4 +11704,17 @@ function createDocIconSvg(className: string): SVGSVGElement {
 
   svg.append(page, fold, l1, l2);
   return svg;
+}
+
+/**
+ * Returns true when an RPC error is the daemon's ErrCodeUnknownSession (-32002),
+ * which occurs when deleting a live chat that never persisted a JSONL file on
+ * disk (such as a temporary chat or an empty new chat).
+ */
+function isUnknownSessionError(err: unknown): boolean {
+  if (err && typeof err === "object" && "code" in err && err.code === -32002) {
+    return true;
+  }
+  const msg = formatError(err);
+  return msg.includes("-32002") || /unknown session/i.test(msg);
 }
