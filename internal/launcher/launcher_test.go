@@ -197,6 +197,18 @@ func TestBuildDesktopArgs(t *testing.T) {
 		}
 	})
 
+	t.Run("default main window with ssh host omits --host for older desktop compatibility", func(t *testing.T) {
+		got := launcher.BuildDesktopArgs("/tmp/d.sock", &protocol.SessionHandle{
+			SessionID: "sess-1",
+			Root:      "/repo/a",
+			HostID:    "remote-box",
+		}, launcher.HandOffRequest{HostID: "remote-box"})
+		want := []string{"--socket", "/tmp/d.sock", "--session", "sess-1", "--cwd", "/repo/a"}
+		if !slices.Equal(got, want) {
+			t.Fatalf("got %v, want %v", got, want)
+		}
+	})
+
 	t.Run("new project window with ssh host", func(t *testing.T) {
 		got := launcher.BuildDesktopArgs("/tmp/d.sock", handle, launcher.HandOffRequest{
 			HostID:    "remote-box",

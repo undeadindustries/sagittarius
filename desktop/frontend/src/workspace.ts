@@ -1391,6 +1391,17 @@ export class WorkspaceController {
     try {
       const proj = await this.withRemoteBinaryCheck(() => rpc.projectOpen(root, hostId));
       const effHost = proj.hostId ?? hostId;
+      // Scoped project/chat windows stay pinned to their workspace; route an
+      // out-of-scope project open into its own project window instead.
+      if (
+        this.windowSpec.kind !== "all" &&
+        this.windowSpec.root &&
+        (proj.root !== this.windowSpec.root || effHost !== (this.windowSpec.hostId ?? ""))
+      ) {
+        const label = formatProjectLabel(proj.root, effHost ? "" : this.userHome);
+        await this.openProjectInNewWindow(proj.root, effHost, label);
+        return;
+      }
       this.activeRoot = proj.root;
       this.activeHostId = effHost;
       this.syncActiveWorkspacePanel();
@@ -2441,6 +2452,41 @@ export class WorkspaceController {
     // A Dock/Finder re-open carries no session or workspace: the Go side has
     // already focused the window, so do nothing else (no RPCs, no "/" project).
     if (!flags.sessionId && !flags.workDir) return;
+    // Keep scoped windows pinned to their initial session/project by forwarding
+    // out-of-scope hand-offs to the All-Projects main window.
+    if (
+      this.windowSpec.kind === "chat" &&
+      flags.sessionId &&
+      this.windowSpec.sessionId &&
+      flags.sessionId !== this.windowSpec.sessionId
+    ) {
+      await rpc
+        .openWindow({
+          kind: "all",
+          ...(flags.hostId ? { hostId: flags.hostId } : {}),
+          ...(flags.workDir ? { root: flags.workDir } : {}),
+          sessionId: flags.sessionId,
+        })
+        .catch(() => undefined);
+      return;
+    }
+    if (
+      this.windowSpec.kind === "project" &&
+      flags.workDir &&
+      this.windowSpec.root &&
+      (flags.workDir !== this.windowSpec.root ||
+        (flags.hostId ?? "") !== (this.windowSpec.hostId ?? ""))
+    ) {
+      await rpc
+        .openWindow({
+          kind: "all",
+          ...(flags.hostId ? { hostId: flags.hostId } : {}),
+          root: flags.workDir,
+          ...(flags.sessionId ? { sessionId: flags.sessionId } : {}),
+        })
+        .catch(() => undefined);
+      return;
+    }
     await this.refreshLists();
     await this.openInitialSession(flags);
   }
@@ -2520,10 +2566,37 @@ export class WorkspaceController {
     if (!this.shortcutDeduper.shouldRun(action, Date.now(), source)) return;
     switch (action) {
       case "new-session":
-        await this.createNewSession();
+        if (this.windowSpec.kind === "chat") {
+          await rpc
+            .openWindow({
+              kind: "all",
+              ...(this.windowSpec.hostId ? { hostId: this.windowSpec.hostId } : {}),
+              ...(this.windowSpec.root ? { root: this.windowSpec.root } : {}),
+            })
+            .catch((e) => this.showToast(`Open window failed: ${formatError(e)}`, true));
+          break;
+        }
+        await this.createNewSession(
+          this.windowSpec.kind === "project" ? this.windowSpec.root : undefined,
+          this.windowSpec.kind === "project" ? this.windowSpec.hostId : undefined,
+        );
         break;
       case "new-temp-session":
-        await this.createNewSession(undefined, undefined, true);
+        if (this.windowSpec.kind === "chat") {
+          await rpc
+            .openWindow({
+              kind: "all",
+              ...(this.windowSpec.hostId ? { hostId: this.windowSpec.hostId } : {}),
+              ...(this.windowSpec.root ? { root: this.windowSpec.root } : {}),
+            })
+            .catch((e) => this.showToast(`Open window failed: ${formatError(e)}`, true));
+          break;
+        }
+        await this.createNewSession(
+          this.windowSpec.kind === "project" ? this.windowSpec.root : undefined,
+          this.windowSpec.kind === "project" ? this.windowSpec.hostId : undefined,
+          true,
+        );
         break;
       case "open-project":
         await this.pickAndOpenProject();
@@ -2576,6 +2649,17 @@ export class WorkspaceController {
         this.openRemoteHostsDialog();
         break;
       case "open-sessions":
+        if (this.windowSpec.kind === "chat") {
+          await rpc
+            .openWindow({
+              kind: "all",
+              ...(this.windowSpec.hostId ? { hostId: this.windowSpec.hostId } : {}),
+              ...(this.windowSpec.root ? { root: this.windowSpec.root } : {}),
+              ...(this.windowSpec.sessionId ? { sessionId: this.windowSpec.sessionId } : {}),
+            })
+            .catch((e) => this.showToast(`Open window failed: ${formatError(e)}`, true));
+          break;
+        }
         this.callbacks.openDialog("sessions");
         break;
       case "command-palette":
@@ -4218,6 +4302,7 @@ export class WorkspaceController {
                     type: "button",
                     "aria-haspopup": "dialog",
                     "aria-expanded": "false",
+                    "data-branch-anchor": `sidebar:${s.sessionId}`,
                   },
                 },
                 [
@@ -6683,6 +6768,7 @@ export class WorkspaceController {
             type: "button",
             "aria-haspopup": "dialog",
             "aria-expanded": "false",
+            "data-branch-anchor": `topbar:${cur.handle.sessionId}`,
           },
         },
         [

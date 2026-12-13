@@ -20,7 +20,9 @@ import (
 
 const (
 	gitBranchesTimeout       = 10 * time.Second
-	gitCheckoutTimeout       = 15 * time.Second
+	gitCheckoutProbeTimeout  = 10 * time.Second
+	gitCheckoutWriteTimeout  = 2 * time.Minute
+	gitGracefulCancelWait    = 3 * time.Second
 	maxGitBranchNameLen      = 255
 	maxGitCheckoutStderrSize = 64 * 1024
 	maxGitCommitSubjectRunes = 140
@@ -300,6 +302,18 @@ func (b *LocalBackend) newLocalGitRunner(env []string) gitOpRunner {
 		cmd.Env = env
 		cmd.Stdout = out
 		cmd.Stderr = errBuf
+		// Send SIGINT first so mutating git operations (e.g. git switch) can
+		// remove .git/index.lock before falling back to SIGKILL after WaitDelay.
+		cmd.Cancel = func() error {
+			if cmd.Process == nil {
+				return nil
+			}
+			if err := cmd.Process.Signal(os.Interrupt); err != nil {
+				return cmd.Process.Kill()
+			}
+			return nil
+		}
+		cmd.WaitDelay = gitGracefulCancelWait
 		err := cmd.Run()
 		if err != nil {
 			var exitErr *exec.ExitError
@@ -424,9 +438,8 @@ func runGitBranches(ctx context.Context, run gitOpRunner, exists pathExistsFunc,
 	current, headSHA, detached := queryGitHead(cmdCtx, run)
 	inProgressOp := detectInProgressGitOp(cmdCtx, gitDir, run, exists, join)
 
-	statusOut, _, _, statusCode, statusErr := run(cmdCtx, 64*1024, "-c", "core.fsmonitor=false", "status", "--porcelain=v1", "-unormal")
-	dirty := statusErr == nil && statusCode == 0 && len(bytes.TrimSpace(statusOut)) > 0
-
+	// Fetch branch refs before scanning working-tree status so a slow status
+	// check cannot starve ref enumeration.
 	refOut, _, _, refCode, refErr := run(
 		cmdCtx,
 		protocol.MaxFSGitBranchesBytes,
@@ -437,13 +450,24 @@ func runGitBranches(ctx context.Context, run gitOpRunner, exists pathExistsFunc,
 		"refs/heads",
 		"refs/remotes",
 	)
-	if ctx.Err() != nil {
-		return nil, mapFSError("gitBranches", "", ctx.Err())
+	if cmdCtx.Err() != nil {
+		return nil, mapGitTimeoutError("gitBranches", ctx, cmdCtx)
 	}
-	var branches []protocol.FSGitBranch
-	if refErr == nil && refCode == 0 {
-		branches = ParseGitForEachRefOutput(refOut)
+	if refErr != nil {
+		return nil, rpcErr(jsonrpc.ErrInternal, fmt.Sprintf("list git branches failed: %v", refErr))
 	}
+	if refCode != 0 {
+		return nil, rpcErr(jsonrpc.ErrInternal, fmt.Sprintf("list git branches exited with status %d", refCode))
+	}
+	branches := ParseGitForEachRefOutput(refOut)
+
+	// Use -uno to check tracked/staged modifications without scanning huge
+	// untracked directory trees that can exhaust the branch-list budget.
+	statusOut, _, _, statusCode, statusErr := run(cmdCtx, 64*1024, "-c", "core.fsmonitor=false", "status", "--porcelain=v1", "-uno")
+	if cmdCtx.Err() != nil {
+		return nil, mapGitTimeoutError("gitBranches", ctx, cmdCtx)
+	}
+	dirty := statusErr == nil && statusCode == 0 && len(bytes.TrimSpace(statusOut)) > 0
 	// On an unborn repository (git init with zero commits), symbolic-ref reports
 	// the initial branch name while for-each-ref returns empty. Surface it so
 	// callers see the active branch consistently.
@@ -519,18 +543,18 @@ func runGitCheckout(
 		return nil, err
 	}
 
-	cmdCtx, cancel := context.WithTimeout(ctx, gitCheckoutTimeout)
-	defer cancel()
+	probeCtx, probeCancel := context.WithTimeout(ctx, gitCheckoutProbeTimeout)
+	defer probeCancel()
 
-	isRepo, gitDir, err := probeGitWorktree(cmdCtx, readRun)
+	isRepo, gitDir, err := probeGitWorktree(probeCtx, readRun)
 	if err != nil {
-		return nil, mapFSError("gitCheckout", "", err)
+		return nil, mapGitTimeoutError("gitCheckout", ctx, probeCtx)
 	}
 	if !isRepo {
 		return nil, rpcErr(jsonrpc.ErrInvalidParams, "workspace is not a git repository")
 	}
 
-	if op := detectInProgressGitOp(cmdCtx, gitDir, readRun, exists, join); op != "" {
+	if op := detectInProgressGitOp(probeCtx, gitDir, readRun, exists, join); op != "" {
 		return nil, rpcErrWithKind(
 			protocol.ErrCodeFSConflict,
 			"git_in_progress",
@@ -538,11 +562,19 @@ func runGitCheckout(
 		)
 	}
 
-	prevBranch, _, _ := queryGitHead(cmdCtx, readRun)
+	prevBranch, _, _ := queryGitHead(probeCtx, readRun)
+	if probeCtx.Err() != nil {
+		return nil, mapGitTimeoutError("gitCheckout", ctx, probeCtx)
+	}
 
-	_, stderrBytes, _, code, runErr := writeRun(cmdCtx, maxGitCheckoutStderrSize, args...)
-	if ctx.Err() != nil {
-		return nil, mapFSError("gitCheckout", "", ctx.Err())
+	// Give the mutating git switch a generous budget so large checkouts, LFS
+	// smudges, or post-checkout hooks are not SIGKILLed mid-flight.
+	writeCtx, writeCancel := context.WithTimeout(ctx, gitCheckoutWriteTimeout)
+	defer writeCancel()
+
+	_, stderrBytes, _, code, runErr := writeRun(writeCtx, maxGitCheckoutStderrSize, args...)
+	if writeCtx.Err() != nil {
+		return nil, mapGitTimeoutError("gitCheckout", ctx, writeCtx)
 	}
 	if runErr != nil {
 		return nil, rpcErr(jsonrpc.ErrInternal, fmt.Sprintf("git switch failed: %v", runErr))
@@ -551,13 +583,28 @@ func runGitCheckout(
 		return nil, classifyGitSwitchError(string(stderrBytes))
 	}
 
-	newBranch, headSHA, detached := queryGitHead(cmdCtx, readRun)
+	postCtx, postCancel := context.WithTimeout(ctx, gitCheckoutProbeTimeout)
+	defer postCancel()
+	newBranch, headSHA, detached := queryGitHead(postCtx, readRun)
 	return &protocol.FSGitCheckoutResult{
 		Branch:         newBranch,
 		PreviousBranch: prevBranch,
 		HeadSHA:        headSHA,
 		Detached:       detached,
 	}, nil
+}
+
+// mapGitTimeoutError converts a parent cancellation or internal command deadline
+// into an actionable JSON-RPC error instead of a silent empty result or generic
+// exit-code failure.
+func mapGitTimeoutError(op string, parentCtx, cmdCtx context.Context) error {
+	if parentCtx.Err() != nil {
+		return mapFSError(op, "", parentCtx.Err())
+	}
+	if errors.Is(cmdCtx.Err(), context.DeadlineExceeded) {
+		return rpcErr(jsonrpc.ErrInternal, fmt.Sprintf("%s timed out", op))
+	}
+	return mapFSError(op, "", cmdCtx.Err())
 }
 
 func classifyGitSwitchError(stderr string) error {

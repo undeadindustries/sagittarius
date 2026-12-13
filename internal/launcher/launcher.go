@@ -40,6 +40,9 @@ const (
 	// orphanCloseTimeout bounds the cleanup call after a failed desktop start,
 	// which runs even when the caller's context is already done.
 	orphanCloseTimeout = 5 * time.Second
+	// desktopEarlyExitGrace is how long LaunchDesktop waits after cmd.Start() to
+	// detect an immediate non-zero exit (such as CLI/desktop flag version skew).
+	desktopEarlyExitGrace = 500 * time.Millisecond
 )
 
 // EnvProbe captures host environment signals consulted by ResolveSurface.
@@ -243,14 +246,14 @@ func BuildDesktopArgs(sockPath string, handle *protocol.SessionHandle, req HandO
 		"--session", handle.SessionID,
 		"--cwd", handle.Root,
 	}
-	hostID := strings.TrimSpace(handle.HostID)
-	if hostID == "" {
-		hostID = strings.TrimSpace(req.HostID)
-	}
-	if hostID != "" {
-		args = append(args, "--host", hostID)
-	}
 	if req.NewWindow {
+		hostID := strings.TrimSpace(handle.HostID)
+		if hostID == "" {
+			hostID = strings.TrimSpace(req.HostID)
+		}
+		if hostID != "" {
+			args = append(args, "--host", hostID)
+		}
 		args = append(args, "--new-window")
 		if strings.TrimSpace(req.Resume) != "" {
 			args = append(args, "--window-kind", "chat")
@@ -320,6 +323,25 @@ func LaunchDesktop(ctx context.Context, req HandOffRequest) (*protocol.SessionHa
 	if err := cmd.Start(); err != nil {
 		startErr := fmt.Errorf("launch desktop app %q: %w", req.DesktopBinary, err)
 		return nil, closeOrphanedSession(ctx, cli, handle, startErr)
+	}
+
+	// Catch immediate startup failures (for example version skew where an older
+	// desktop binary exits non-zero on --new-window) without blocking normal GUI
+	// startup or a fast exit-0 single-instance hand-off.
+	waitCh := make(chan error, 1)
+	go func() {
+		waitCh <- cmd.Wait()
+	}()
+	timer := time.NewTimer(desktopEarlyExitGrace)
+	defer timer.Stop()
+	select {
+	case waitErr := <-waitCh:
+		if waitErr != nil {
+			exitErr := fmt.Errorf("desktop app %q exited immediately (%w); ensure the desktop app is up to date", req.DesktopBinary, waitErr)
+			return nil, closeOrphanedSession(ctx, cli, handle, exitErr)
+		}
+	case <-timer.C:
+	case <-ctx.Done():
 	}
 	return handle, nil
 }

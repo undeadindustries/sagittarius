@@ -343,4 +343,80 @@ func TestScopedWindowSaveUIStatePreservesMainState(t *testing.T) {
 	if !slices.Equal(persisted.Panel.Workspaces["/repo/b"].OpenTabs, []string{"file:b.go"}) {
 		t.Fatalf("Workspaces[/repo/b] = %+v, want [file:b.go]", persisted.Panel.Workspaces["/repo/b"])
 	}
+
+	// Main saves again with its stale boot-time /repo/a layout and a new /repo/b tab;
+	// the 3-way merge must preserve win-1's newer /repo/a layout and archive toggle.
+	if err := svc.SaveUIState(ctxForWindow("main"), bridge.DesktopUIState{
+		CollapsedProjects:    []string{"/repo/b"},
+		CollapsedHosts:       []string{"remote-x"},
+		ShowArchivedProjects: []string{},
+		Panel: &bridge.PanelUIState{
+			Collapsed: false,
+			Workspaces: map[string]bridge.WorkspacePanelState{
+				"/repo/a": {OpenTabs: []string{"file:a.go"}},
+				"/repo/b": {OpenTabs: []string{"file:b2.go"}},
+			},
+		},
+	}); err != nil {
+		t.Fatalf("main second SaveUIState: %v", err)
+	}
+	raw2, err := os.ReadFile(filepath.Join(home, ".sagittarius", "desktop-ui.json"))
+	if err != nil {
+		t.Fatalf("re-read desktop-ui.json: %v", err)
+	}
+	var persisted2 bridge.DesktopUIState
+	if err := json.Unmarshal(raw2, &persisted2); err != nil {
+		t.Fatalf("unmarshal desktop-ui.json (2): %v", err)
+	}
+	if !slices.Equal(persisted2.ShowArchivedProjects, []string{"/repo/a"}) {
+		t.Fatalf("ShowArchivedProjects after main save = %v, want [/repo/a]", persisted2.ShowArchivedProjects)
+	}
+	if !slices.Equal(persisted2.Panel.Workspaces["/repo/a"].OpenTabs, []string{"file:a2.go"}) {
+		t.Fatalf("Workspaces[/repo/a] after main save = %+v, want [file:a2.go]", persisted2.Panel.Workspaces["/repo/a"])
+	}
+	if !slices.Equal(persisted2.Panel.Workspaces["/repo/b"].OpenTabs, []string{"file:b2.go"}) {
+		t.Fatalf("Workspaces[/repo/b] after main save = %+v, want [file:b2.go]", persisted2.Panel.Workspaces["/repo/b"])
+	}
+}
+
+func TestMultiWindowQuitPromptsEveryDirtyWindow(t *testing.T) {
+	t.Parallel()
+
+	svc := bridge.New(bridge.LaunchFlags{}, "test")
+	host := newMultiWindowMockHost()
+	shell := bridge.BindShell(svc)
+	shell.AttachHost(host)
+	t.Cleanup(func() { _ = shell.Close() })
+
+	shell.RegisterWindowSpec(bridge.WindowSpec{Name: "main", Kind: bridge.WindowKindAll})
+	shell.RegisterWindowSpec(bridge.WindowSpec{Name: "win-1", Kind: bridge.WindowKindProject, Root: "/repo/a"})
+
+	svc.SetUnsavedEditors(ctxForWindow("main"), 1)
+	svc.SetUnsavedEditors(ctxForWindow("win-1"), 2)
+
+	// First quit attempt prompts main and blocks quit.
+	if shell.CheckCanCloseOrEmitPrompt() {
+		t.Fatal("first quit attempt should be blocked while main and win-1 are dirty")
+	}
+	if got := host.eventsFor("main"); len(got) != 1 || got[0].name != bridge.EventConfirmUnsavedQuit {
+		t.Fatalf("main quit events = %+v, want 1 EventConfirmUnsavedQuit", got)
+	}
+	if got := host.eventsFor("win-1"); len(got) != 0 {
+		t.Fatalf("win-1 should not be prompted yet, got %+v", got)
+	}
+
+	// Main resolves its dirty buffers; quit must STILL block and now prompt win-1.
+	svc.AllowForceQuit(ctxForWindow("main"))
+	if shell.CheckCanCloseOrEmitPrompt() {
+		t.Fatal("second quit attempt must still block while win-1 has unsaved editors")
+	}
+	if got := host.eventsFor("win-1"); len(got) != 1 || got[0].name != bridge.EventConfirmUnsavedQuit {
+		t.Fatalf("win-1 quit events = %+v, want 1 EventConfirmUnsavedQuit", got)
+	}
+
+	// Once win-1 resolves too, quit is permitted.
+	svc.AllowForceQuit(ctxForWindow("win-1"))
+	if !shell.CheckCanCloseOrEmitPrompt() {
+		t.Fatal("quit should be permitted once every dirty window has confirmed")
+	}
 }

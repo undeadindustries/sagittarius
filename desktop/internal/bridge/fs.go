@@ -2,6 +2,7 @@ package bridge
 
 import (
 	"context"
+	"sort"
 
 	"github.com/undeadindustries/sagittarius/pkg/protocol"
 )
@@ -225,6 +226,9 @@ func (s *Service) SetUnsavedEditors(ctx context.Context, count int) {
 	s.mu.Lock()
 	slot := s.slotLocked(winName)
 	slot.unsavedEditors = count
+	if count > 0 {
+		slot.allowClose = false
+	}
 	total := 0
 	for _, sl := range s.slots {
 		total += sl.unsavedEditors
@@ -233,10 +237,26 @@ func (s *Service) SetUnsavedEditors(ctx context.Context, count int) {
 	s.unsavedEditors.Store(int32(total))
 }
 
-// AllowForceQuit permits the next app quit after the user confirms discarding
-// or backing up unsaved editor changes.
-func (s *Service) AllowForceQuit() {
-	s.forceQuit.Store(true)
+// AllowForceQuit records that the calling window has resolved (saved,
+// discarded, or Hot-Exit flushed) its unsaved editor buffers during an app quit.
+// It only enables the global forceQuit flag once every open window is clean, so
+// multi-window quits prompt each dirty window in turn without losing edits.
+func (s *Service) AllowForceQuit(ctx context.Context) {
+	winName := s.windowName(ctx)
+	s.mu.Lock()
+	if slot, ok := s.slots[winName]; ok {
+		slot.unsavedEditors = 0
+		slot.allowClose = true
+	}
+	total := 0
+	for _, sl := range s.slots {
+		total += sl.unsavedEditors
+	}
+	s.mu.Unlock()
+	s.unsavedEditors.Store(int32(total))
+	if total == 0 {
+		s.forceQuit.Store(true)
+	}
 }
 
 func (s *Service) checkCanCloseOrEmitPrompt() bool {
@@ -245,9 +265,23 @@ func (s *Service) checkCanCloseOrEmitPrompt() bool {
 	}
 	s.mu.Lock()
 	h := s.host
+	names := make([]string, 0, len(s.slots))
+	for name := range s.slots {
+		names = append(names, name)
+	}
+	sort.Slice(names, func(i, j int) bool {
+		if names[i] == DefaultWindowName {
+			return true
+		}
+		if names[j] == DefaultWindowName {
+			return false
+		}
+		return names[i] < names[j]
+	})
 	var dirtyWin string
 	var dirtyCount int
-	for name, slot := range s.slots {
+	for _, name := range names {
+		slot := s.slots[name]
 		if slot.unsavedEditors > 0 {
 			dirtyWin = name
 			dirtyCount = slot.unsavedEditors

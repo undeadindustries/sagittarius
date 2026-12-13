@@ -549,6 +549,118 @@ func mergeScopedWindowUIState(existing, incoming DesktopUIState, spec WindowSpec
 	return out
 }
 
+// cloneDesktopUIState makes a deep copy of the slices and workspace maps in
+// DesktopUIState so cached 3-way merge baselines cannot alias later mutations.
+func cloneDesktopUIState(st DesktopUIState) DesktopUIState {
+	out := st
+	if st.CollapsedProjects != nil {
+		out.CollapsedProjects = append([]string(nil), st.CollapsedProjects...)
+	}
+	if st.CollapsedHosts != nil {
+		out.CollapsedHosts = append([]string(nil), st.CollapsedHosts...)
+	}
+	if st.ShowArchivedProjects != nil {
+		out.ShowArchivedProjects = append([]string(nil), st.ShowArchivedProjects...)
+	}
+	if st.Panel != nil {
+		p := *st.Panel
+		if st.Panel.Workspaces != nil {
+			p.Workspaces = make(map[string]WorkspacePanelState, len(st.Panel.Workspaces))
+			for k, v := range st.Panel.Workspaces {
+				p.Workspaces[k] = v
+			}
+		}
+		out.Panel = &p
+	}
+	return out
+}
+
+// mergeMainWindowUIState performs a per-workspace 3-way merge when the
+// All-Projects ("main") window persists state, so stale boot-time entries held
+// in memory by the main window do not overwrite panel layouts or archive toggles
+// that a scoped project/chat window saved more recently.
+func mergeMainWindowUIState(base *DesktopUIState, existing, incoming DesktopUIState) DesktopUIState {
+	out := cloneDesktopUIState(incoming)
+
+	// Per-key 3-way merge for ShowArchivedProjects.
+	baseArchived := make(map[string]bool)
+	if base != nil {
+		for _, k := range base.ShowArchivedProjects {
+			baseArchived[k] = true
+		}
+	}
+	existingArchived := make(map[string]bool, len(existing.ShowArchivedProjects))
+	for _, k := range existing.ShowArchivedProjects {
+		existingArchived[k] = true
+	}
+	incomingArchived := make(map[string]bool, len(incoming.ShowArchivedProjects))
+	for _, k := range incoming.ShowArchivedProjects {
+		incomingArchived[k] = true
+	}
+	allKeys := make(map[string]struct{}, len(existingArchived)+len(incomingArchived))
+	for k := range existingArchived {
+		allKeys[k] = struct{}{}
+	}
+	for k := range incomingArchived {
+		allKeys[k] = struct{}{}
+	}
+	mergedArchived := make([]string, 0, len(allKeys))
+	for k := range allKeys {
+		inVal := incomingArchived[k]
+		exVal := existingArchived[k]
+		baseVal := baseArchived[k]
+		// If main did not change this key relative to its baseline, keep the
+		// on-disk value (which may have been updated by a scoped window).
+		finalVal := inVal
+		if inVal == baseVal {
+			finalVal = exVal
+		}
+		if finalVal {
+			mergedArchived = append(mergedArchived, k)
+		}
+	}
+	sort.Strings(mergedArchived)
+	out.ShowArchivedProjects = mergedArchived
+
+	// Per-workspace 3-way merge for Panel.Workspaces.
+	if existing.Panel != nil && len(existing.Panel.Workspaces) > 0 {
+		if out.Panel == nil {
+			p := PanelUIState{Collapsed: existing.Panel.Collapsed}
+			out.Panel = &p
+		}
+		if out.Panel.Workspaces == nil {
+			out.Panel.Workspaces = make(map[string]WorkspacePanelState, len(existing.Panel.Workspaces))
+		}
+		var baseWS map[string]WorkspacePanelState
+		if base != nil && base.Panel != nil {
+			baseWS = base.Panel.Workspaces
+		}
+		for k, exState := range existing.Panel.Workspaces {
+			inState, inOK := out.Panel.Workspaces[k]
+			baseState, baseOK := baseWS[k]
+			if !inOK && !baseOK {
+				// Scoped window added a workspace the main window never knew about.
+				out.Panel.Workspaces[k] = exState
+				continue
+			}
+			if inOK && baseOK && workspacePanelStateEqual(inState, baseState) {
+				// Main window still holds its unmodified baseline; keep disk state.
+				out.Panel.Workspaces[k] = exState
+			}
+		}
+	}
+	return out
+}
+
+func workspacePanelStateEqual(a, b WorkspacePanelState) bool {
+	ja, errA := json.Marshal(a)
+	jb, errB := json.Marshal(b)
+	if errA != nil || errB != nil {
+		return false
+	}
+	return string(ja) == string(jb)
+}
+
 // syncDir flushes directory metadata after an atomic rename so the new entry
 // survives power loss. Filesystems and platforms that do not support syncing
 // directory handles (such as Windows or filesystems returning EINVAL/ENOSYS/EBADF)

@@ -301,11 +301,13 @@ func (wm *windowManager) FocusWindowForSession(sessionID string) string {
 		focusWindowAsync(target.win)
 		return target.spec.Name
 	}
-	if w := wm.EnsureActiveOrMain(); w != nil {
-		focusWindowAsync(w)
-		return w.Name()
+	// Never hijack an unrelated scoped project/chat window with a notification
+	// for another session; open or focus the All-Projects main window instead.
+	spec, err := wm.OpenOrFocus(bridge.OpenWindowParams{Kind: bridge.WindowKindAll})
+	if err != nil {
+		return ""
 	}
-	return ""
+	return spec.Name
 }
 
 func (wm *windowManager) EmitWindowEvent(winName, eventName string, data any) {

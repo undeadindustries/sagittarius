@@ -3,6 +3,7 @@ package daemon
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"slices"
@@ -204,10 +205,15 @@ func (s *Server) handleFSGitCheckout(ctx context.Context, raw json.RawMessage) (
 	}
 	defer func() { _ = b.Close() }()
 	res, err := b.GitCheckout(ctx, in)
+	// Always notify subscribers after a checkout attempt ran: a hook failure or
+	// timeout can still have updated HEAD or working-tree files.
+	var rpcErr *jsonrpc.RPCError
+	if err == nil || !errors.As(err, &rpcErr) || rpcErr.Code != jsonrpc.ErrInvalidParams {
+		s.emitWorkspaceGitChanged(in.Ref)
+	}
 	if err != nil {
 		return nil, err
 	}
-	s.emitWorkspaceGitChanged(in.Ref)
 	return res, nil
 }
 

@@ -230,6 +230,24 @@ func (s *Service) closeWindow(winName string) error {
 	for sid := range slot.attachedSessions {
 		detachedSessions = append(detachedSessions, sid)
 	}
+
+	// When the last open window closes while sessions are still attached (e.g.
+	// macOS tray mode), promote its daemon connection to a headless tray
+	// monitor so background approval requests still trigger the tray badge and
+	// OS notifications instead of silently stalling.
+	var prevTray detachedConn
+	promotedToTray := false
+	if len(s.slots) == 0 && !s.closed && detached.cli != nil && len(detachedSessions) > 0 {
+		prevTray = s.detachTrayClientLocked()
+		s.trayCli = detached.cli
+		s.trayUnsub = s.trayCli.OnEvent(s.onTrayDaemonEvent)
+		s.traySessions = make(map[string]struct{}, len(detachedSessions))
+		for _, sid := range detachedSessions {
+			s.traySessions[sid] = struct{}{}
+		}
+		promotedToTray = true
+	}
+
 	clear(slot.attachedSessions)
 	clear(slot.hotExitClaims)
 	totalUnsaved := 0
@@ -239,6 +257,13 @@ func (s *Service) closeWindow(winName string) error {
 	s.mu.Unlock()
 	s.unsavedEditors.Store(int32(totalUnsaved))
 
+	if promotedToTray {
+		if detached.unsub != nil {
+			detached.unsub()
+		}
+		closeDetachedClient(prevTray.cli, prevTray.unsub)
+		return nil
+	}
 	closeDetachedClient(detached.cli, detached.unsub)
 	for _, sid := range detachedSessions {
 		s.clearSessionApprovalsIfUnattached(sid)
@@ -246,9 +271,12 @@ func (s *Service) closeWindow(winName string) error {
 	return nil
 }
 
-// sessionAttachedInAnyWindowLocked reports whether any open windowSlot is still
-// attached to sessionID. Caller must hold s.mu.
+// sessionAttachedInAnyWindowLocked reports whether any open windowSlot (or the
+// headless tray monitor) is still attached to sessionID. Caller must hold s.mu.
 func (s *Service) sessionAttachedInAnyWindowLocked(sessionID string) bool {
+	if _, ok := s.traySessions[sessionID]; ok {
+		return true
+	}
 	for _, slot := range s.slots {
 		if _, ok := slot.attachedSessions[sessionID]; ok {
 			return true

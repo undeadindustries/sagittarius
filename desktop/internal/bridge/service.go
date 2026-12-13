@@ -273,6 +273,9 @@ type Service struct {
 	socketPath   string
 	host         Host
 	slots        map[string]*windowSlot
+	trayCli      *client.Client
+	trayUnsub    func()
+	traySessions map[string]struct{}
 	closed       bool
 	tempSessions map[string]struct{}
 
@@ -283,6 +286,7 @@ type Service struct {
 	notifWarned      atomic.Bool
 
 	uiStateMu      sync.Mutex
+	mainUIBase     *DesktopUIState
 	unsavedEditors atomic.Int32
 	forceQuit      atomic.Bool
 
@@ -427,6 +431,9 @@ func (s *Service) closeService() error {
 		clear(slot.hotExitClaims)
 	}
 	clear(s.slots)
+	if tray := s.detachTrayClientLocked(); tray.cli != nil || tray.unsub != nil {
+		detachedList = append(detachedList, tray)
+	}
 	staleApprovals := s.dropAllApprovals()
 	tempIDs := make([]string, 0, len(s.tempSessions))
 	for id := range s.tempSessions {
@@ -496,6 +503,9 @@ func (s *Service) handleSecondInstance(flags LaunchFlags) {
 			}
 			slot.gen++
 			s.resetSlotDialBackoffLocked(slot)
+		}
+		if tray := s.detachTrayClientLocked(); tray.cli != nil || tray.unsub != nil {
+			staleList = append(staleList, tray)
 		}
 		staleApprovals = s.dropAllApprovals()
 		s.socketPath = flags.SocketPath
@@ -734,7 +744,14 @@ func closeDetachedClient(cli *client.Client, unsub func()) {
 	}
 }
 
-func (s *Service) onDaemonEventForWindow(winName string, ev protocol.Event) {
+func (s *Service) detachTrayClientLocked() detachedConn {
+	d := detachedConn{cli: s.trayCli, unsub: s.trayUnsub}
+	s.trayCli, s.trayUnsub = nil, nil
+	s.traySessions = nil
+	return d
+}
+
+func (s *Service) handleDaemonLifecycleEvent(ev protocol.Event) {
 	switch ev.Type {
 	case protocol.EventInteractionRequest:
 		if ev.Interaction != nil && ev.Interaction.InteractionID != "" {
@@ -751,6 +768,7 @@ func (s *Service) onDaemonEventForWindow(winName string, ev protocol.Event) {
 			s.clearSessionApprovals(ev.SessionID)
 			s.mu.Lock()
 			delete(s.tempSessions, ev.SessionID)
+			delete(s.traySessions, ev.SessionID)
 			for _, slot := range s.slots {
 				delete(slot.attachedSessions, ev.SessionID)
 			}
@@ -767,6 +785,14 @@ func (s *Service) onDaemonEventForWindow(winName string, ev protocol.Event) {
 			s.mu.Unlock()
 		}
 	}
+}
+
+func (s *Service) onTrayDaemonEvent(ev protocol.Event) {
+	s.handleDaemonLifecycleEvent(ev)
+}
+
+func (s *Service) onDaemonEventForWindow(winName string, ev protocol.Event) {
+	s.handleDaemonLifecycleEvent(ev)
 
 	s.emitToWindow(winName, EventDaemonNotification, ev)
 }
@@ -980,25 +1006,34 @@ func (s *Service) Bootstrap(ctx context.Context) (*BootstrapResult, error) {
 		InitialLaunch: launch,
 		Window:        spec,
 		ClientID:      s.clientID,
-		UIState:       s.loadUIState(),
+		UIState:       s.loadUIStateForKind(spec.Kind),
 		UserHome:      userHome,
 	}, nil
 }
 
 func (s *Service) loadUIState() DesktopUIState {
+	return s.loadUIStateForKind(WindowKindAll)
+}
+
+func (s *Service) loadUIStateForKind(kind WindowKind) DesktopUIState {
 	s.uiStateMu.Lock()
 	defer s.uiStateMu.Unlock()
 	st, err := loadDesktopUIState()
 	if err != nil {
-		return emptyUIState()
+		st = emptyUIState()
+	}
+	if kind == WindowKindAll {
+		cloned := cloneDesktopUIState(st)
+		s.mainUIBase = &cloned
 	}
 	return st
 }
 
 // SaveUIState atomically persists desktop presentation state to
 // ~/.sagittarius/desktop-ui.json. Scoped project/chat windows merge only their
-// own workspace's panel and archive state so they never clobber the combined
-// All-Projects window's sidebar collapse state or unrelated workspace layouts.
+// own workspace's panel and archive state, and the All-Projects window performs
+// a 3-way per-workspace merge so stale boot-time entries cannot clobber edits
+// saved more recently by a scoped window.
 func (s *Service) SaveUIState(ctx context.Context, state DesktopUIState) error {
 	winName := s.windowName(ctx)
 	s.mu.Lock()
@@ -1011,12 +1046,16 @@ func (s *Service) SaveUIState(ctx context.Context, state DesktopUIState) error {
 	if err != nil {
 		return err
 	}
+	existing, loadErr := loadDesktopUIState()
+	if loadErr != nil {
+		existing = emptyUIState()
+	}
 	if spec.Kind != WindowKindAll && spec.Root != "" {
-		existing, loadErr := loadDesktopUIState()
-		if loadErr != nil {
-			existing = emptyUIState()
-		}
 		state = mergeScopedWindowUIState(existing, state, spec)
+	} else if spec.Kind == WindowKindAll {
+		state = mergeMainWindowUIState(s.mainUIBase, existing, state)
+		cloned := cloneDesktopUIState(state)
+		s.mainUIBase = &cloned
 	}
 	return saveUIStateToPath(path, state)
 }

@@ -210,8 +210,37 @@ func run(args []string) int {
 	if query == "" {
 		query = strings.TrimSpace(*promptShort)
 	}
-	// Support positional argument as prompt (e.g. sagittarius "hello").
-	if query == "" && fs.NArg() > 0 {
+	// With --new-window, a positional argument specifies the local project
+	// directory to open (e.g. `sagittarius --new-window /path/to/repo`) rather
+	// than a headless prompt.
+	if *newWindowFlag && query == "" && fs.NArg() > 0 {
+		if fs.NArg() > 1 {
+			fmt.Fprintln(os.Stderr, "sagittarius: --new-window accepts at most one project directory path")
+			return 2
+		}
+		if sshTarget != nil {
+			fmt.Fprintln(os.Stderr, "sagittarius: --new-window with --ssh takes the remote path in --ssh host:/path, not as a positional argument")
+			return 2
+		}
+		rawPath := strings.TrimSpace(fs.Arg(0))
+		targetPath := rawPath
+		if !filepath.IsAbs(targetPath) && workDir != "" {
+			targetPath = filepath.Join(workDir, targetPath)
+		}
+		absPath, err := filepath.Abs(targetPath)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "sagittarius: invalid --new-window path %q: %v\n", rawPath, err)
+			return 2
+		}
+		info, err := os.Stat(absPath)
+		if err != nil || !info.IsDir() {
+			fmt.Fprintf(os.Stderr, "sagittarius: --new-window path %q is not an existing directory\n", rawPath)
+			return 2
+		}
+		workDir = absPath
+		cwdErr = nil
+	} else if query == "" && fs.NArg() > 0 {
+		// Support positional argument as prompt (e.g. sagittarius "hello").
 		query = strings.TrimSpace(fs.Arg(0))
 	}
 

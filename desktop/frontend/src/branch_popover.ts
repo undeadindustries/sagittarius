@@ -41,6 +41,18 @@ export interface BranchPopoverOptions {
 
 let closeActiveBranchPopover: (() => void) | null = null;
 let activeBranchPopoverAnchor: HTMLElement | null = null;
+let activeBranchPopoverAnchorKey = "";
+
+function findAnchorByKey(key: string): HTMLElement | null {
+  if (!key) return null;
+  const nodes = document.querySelectorAll<HTMLElement>("[data-branch-anchor]");
+  for (const node of nodes) {
+    if (node.dataset.branchAnchor === key) {
+      return node;
+    }
+  }
+  return null;
+}
 
 /** Closes the open Git branch switcher popover, if any. */
 export function closeBranchPopover(): void {
@@ -58,13 +70,24 @@ export function isBranchPopoverOpen(): boolean {
  * replaces the previous popover cleanly.
  */
 export function openBranchPopover(opts: BranchPopoverOptions): void {
-  if (activeBranchPopoverAnchor === opts.anchor && closeActiveBranchPopover) {
+  const anchorKey = opts.anchor.dataset.branchAnchor ?? "";
+  if (
+    (activeBranchPopoverAnchor === opts.anchor ||
+      (anchorKey !== "" && activeBranchPopoverAnchorKey === anchorKey)) &&
+    closeActiveBranchPopover
+  ) {
     closeBranchPopover();
     return;
   }
   closeRowMenu();
   opts.onBeforeOpen?.();
   closeBranchPopover();
+
+  const resolveAnchor = (): HTMLElement | null => {
+    if (opts.anchor.isConnected) return opts.anchor;
+    return findAnchorByKey(anchorKey);
+  };
+  let cachedAnchorRect = opts.anchor.getBoundingClientRect();
 
   const popover = el("div", {
     className: "sag-popover-menu sag-branch-popover",
@@ -114,7 +137,11 @@ export function openBranchPopover(opts: BranchPopoverOptions): void {
 
   const reposition = (): void => {
     if (closed) return;
-    const rect = opts.anchor.getBoundingClientRect();
+    const liveAnchor = resolveAnchor();
+    if (liveAnchor) {
+      cachedAnchorRect = liveAnchor.getBoundingClientRect();
+    }
+    const rect = cachedAnchorRect;
     const popRect = popover.getBoundingClientRect();
     const vw = window.innerWidth;
     const vh = window.innerHeight;
@@ -142,18 +169,21 @@ export function openBranchPopover(opts: BranchPopoverOptions): void {
     closed = true;
     closeActiveBranchPopover = null;
     activeBranchPopoverAnchor = null;
+    activeBranchPopoverAnchorKey = "";
     document.removeEventListener("mousedown", onOutsideMouseDown, true);
     document.removeEventListener("keydown", onKeyDown, true);
     window.removeEventListener("scroll", onScroll, true);
     window.removeEventListener("resize", onResize);
-    opts.anchor.setAttribute("aria-expanded", "false");
+    const liveAnchor = resolveAnchor();
+    (liveAnchor ?? opts.anchor).setAttribute("aria-expanded", "false");
     popover.remove();
-    if (opts.anchor.isConnected) {
-      opts.anchor.focus({ preventScroll: true });
+    if (liveAnchor?.isConnected) {
+      liveAnchor.focus({ preventScroll: true });
     }
   };
   closeActiveBranchPopover = cleanup;
   activeBranchPopoverAnchor = opts.anchor;
+  activeBranchPopoverAnchorKey = anchorKey;
   opts.anchor.setAttribute("aria-expanded", "true");
 
   const getInteractiveRows = (): HTMLButtonElement[] =>
@@ -171,7 +201,8 @@ export function openBranchPopover(opts: BranchPopoverOptions): void {
 
   const onOutsideMouseDown = (ev: MouseEvent): void => {
     const target = ev.target as Node | null;
-    if (!target || popover.contains(target) || opts.anchor.contains(target)) {
+    const liveAnchor = resolveAnchor();
+    if (!target || popover.contains(target) || liveAnchor?.contains(target)) {
       return;
     }
     cleanup();
@@ -182,7 +213,7 @@ export function openBranchPopover(opts: BranchPopoverOptions): void {
     if (target instanceof Node && popover.contains(target)) {
       return;
     }
-    if (!shouldCloseMenuOnScroll(target, opts.anchor)) {
+    if (!shouldCloseMenuOnScroll(target, resolveAnchor() ?? opts.anchor)) {
       return;
     }
     cleanup();
