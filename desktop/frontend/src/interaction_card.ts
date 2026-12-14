@@ -41,8 +41,9 @@ export function buildInteractionCardDom(
 
   if (p.kind === "ask") {
     const optionsWrap = el("div", { className: "d-flex flex-column gap-2 my-2" });
+    const recIdx = p.recommended ?? 0;
     (p.options ?? []).forEach((opt, idx) => {
-      const isRec = p.recommended === idx;
+      const isRec = recIdx === idx;
       const optBtn = btn(
         `${isRec ? "* " : ""}${opt.label}${opt.description ? ` (${opt.description})` : ""}`,
         isRec ? "btn btn-sm btn-primary text-start" : "btn btn-sm btn-outline-light text-start",
@@ -86,7 +87,10 @@ export function buildInteractionCardDom(
       headerChildren.push(dlNode);
     }
 
-    return el("section", { className: "sag-interaction-card" }, [
+    return el(
+      "section",
+      { className: "sag-interaction-card", attrs: { "data-interaction-id": p.interactionId } },
+      [
       el("div", { className: "d-flex justify-content-between align-items-center mb-1" }, headerChildren),
       el("p", { className: "mb-2", text: p.question || p.text || "" }),
       optionsWrap,
@@ -142,5 +146,9 @@ export function buildInteractionCardDom(
       btn("Deny", "btn btn-sm btn-outline-danger", () => handlers.onConfirm("deny")),
     ]),
   );
-  return el("section", { className: "sag-interaction-card" }, children);
+  return el(
+    "section",
+    { className: "sag-interaction-card", attrs: { "data-interaction-id": p.interactionId } },
+    children,
+  );
 }

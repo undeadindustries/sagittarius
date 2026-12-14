@@ -16,6 +16,7 @@ import (
 
 	"github.com/undeadindustries/sagittarius/internal/agent"
 	"github.com/undeadindustries/sagittarius/internal/config"
+	"github.com/undeadindustries/sagittarius/internal/credentials"
 	"github.com/undeadindustries/sagittarius/internal/remote"
 	"github.com/undeadindustries/sagittarius/internal/version"
 	"github.com/undeadindustries/sagittarius/pkg/client"
@@ -40,6 +41,8 @@ func runRemoteCommand(args []string) int {
 		return runRemoteProvision(args[1:])
 	case "import-compute-ini", "import-ini":
 		return runRemoteImportComputeINI(args[1:])
+	case "gcp-auth":
+		return runRemoteGCPAuth(args[1:])
 	case "-h", "--help", "help":
 		printRemoteUsage()
 		return 0
@@ -56,6 +59,7 @@ func printRemoteUsage() {
   sagittarius remote add <id> <ssh-dest> [--port N] [--label NAME] [--default-root /abs/path] [--proxy-path PATH] [--provisioning ask|auto|never] [--brain-remote [--yes]]
   sagittarius remote add <id> --iap --project ID --instance VM [--zone ZONE] [--account EMAIL] [--ssh-user USER] [--nic NIC] [--credentials-file PATH] [--default-root /abs/path] [--provisioning ask|auto|never]
   sagittarius remote import-compute-ini <path> [--dry-run] [--overwrite]
+  sagittarius remote gcp-auth <account> (--file <json> | --clear)
   sagittarius remote remove <id>
   sagittarius remote test <id-or-ssh> [--json]
   sagittarius remote provision <id-or-ssh> [--yes] [--proxy-binary /local/path]`)
@@ -137,9 +141,6 @@ func runRemoteList(args []string) int {
 		for _, id := range ids {
 			prof := hosts[id]
 			line := fmt.Sprintf("  %-18s %s", id, prof.TargetSummary())
-			if prof.IsGCPIAP() && prof.IAP != nil && prof.IAP.Account != "" {
-				line += fmt.Sprintf(" (%s)", prof.IAP.Account)
-			}
 			if prof.Port > 0 {
 				line += fmt.Sprintf(" (port %d)", prof.Port)
 			}
@@ -228,13 +229,10 @@ func runRemoteAdd(args []string) int {
 		}
 	}
 
-	root := strings.TrimSpace(*defaultRoot)
-	if root != "" {
-		if !strings.HasPrefix(root, "/") {
-			fmt.Fprintln(os.Stderr, "sagittarius remote add: --default-root must be an absolute path")
-			return 2
-		}
-		root = remote.CleanRemotePath(root)
+	root, err := config.NormalizeRemoteDefaultRoot(*defaultRoot)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "sagittarius remote add: --default-root: %v\n", err)
+		return 2
 	}
 
 	gs, err := config.NewGlobalStore(nil)
@@ -320,7 +318,7 @@ func runRemoteImportComputeINI(args []string) int {
 	}
 	if *dryRun {
 		for _, e := range parsed.Entries {
-			fmt.Printf("  %-24s %s (%s)\n", e.ID, e.Profile.TargetSummary(), e.Profile.IAP.Account)
+			fmt.Printf("  %-24s %s\n", e.ID, e.Profile.TargetSummary())
 		}
 		fmt.Printf("Dry run: %d host(s) ready to import.\n", len(parsed.Entries))
 		return 0
@@ -355,6 +353,75 @@ func runRemoteImportComputeINI(args []string) int {
 		fmt.Printf(" (%d skipped; pass --overwrite to update existing profiles)", skipped)
 	}
 	fmt.Println(".")
+	return 0
+}
+
+const maxGCPAuthFileBytes = 1 << 20 // 1 MiB safety cap for credential JSON files
+
+func runRemoteGCPAuth(args []string) int {
+	fs := flag.NewFlagSet("sagittarius remote gcp-auth", flag.ContinueOnError)
+	fs.SetOutput(os.Stderr)
+	filePath := fs.String("file", "", "path to Google Cloud credentials JSON (authorized_user or service_account)")
+	clearFlag := fs.Bool("clear", false, "remove stored Google Cloud credentials for this account")
+
+	pos, flagArgs := splitPositionalAndFlags(args, map[string]bool{
+		"--file": true, "-file": true,
+	})
+	if err := fs.Parse(flagArgs); err != nil {
+		return 2
+	}
+	pos = append(pos, fs.Args()...)
+	if len(pos) != 1 {
+		fmt.Fprintln(os.Stderr, "sagittarius remote gcp-auth: expected <account> (--file <json> | --clear)")
+		return 2
+	}
+	account := strings.TrimSpace(pos[0])
+	if account == "" || strings.ContainsAny(account, " \t\r\n\x00/?#") || !strings.Contains(account, "@") {
+		fmt.Fprintf(os.Stderr, "sagittarius remote gcp-auth: invalid account %q (expected Google account email)\n", pos[0])
+		return 2
+	}
+	trimmedFile := strings.TrimSpace(*filePath)
+	if (trimmedFile != "") == *clearFlag {
+		fmt.Fprintln(os.Stderr, "sagittarius remote gcp-auth: specify exactly one of --file <json> or --clear")
+		return 2
+	}
+
+	ctx := context.Background()
+	if *clearFlag {
+		if err := credentials.DeleteGCPAccountCredentials(ctx, account); err != nil {
+			fmt.Fprintln(os.Stderr, "sagittarius remote gcp-auth:", err)
+			return 1
+		}
+		fmt.Printf("Cleared stored GCP credentials for %s.\n", account)
+		return 0
+	}
+
+	info, err := os.Stat(trimmedFile)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "sagittarius remote gcp-auth:", err)
+		return 1
+	}
+	if !info.Mode().IsRegular() || info.Size() == 0 || info.Size() > maxGCPAuthFileBytes {
+		fmt.Fprintf(os.Stderr, "sagittarius remote gcp-auth: %q must be a non-empty regular file (<= %d bytes)\n", trimmedFile, maxGCPAuthFileBytes)
+		return 2
+	}
+	raw, err := os.ReadFile(trimmedFile)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "sagittarius remote gcp-auth:", err)
+		return 1
+	}
+	var credMeta struct {
+		Type string `json:"type"`
+	}
+	if err := json.Unmarshal(raw, &credMeta); err != nil || strings.TrimSpace(credMeta.Type) == "" {
+		fmt.Fprintf(os.Stderr, "sagittarius remote gcp-auth: %q is not a valid Google Cloud credentials JSON file (missing \"type\")\n", trimmedFile)
+		return 2
+	}
+	if err := credentials.SetGCPAccountCredentials(ctx, account, strings.TrimSpace(string(raw))); err != nil {
+		fmt.Fprintln(os.Stderr, "sagittarius remote gcp-auth:", err)
+		return 1
+	}
+	fmt.Printf("Stored GCP credentials for %s.\n", account)
 	return 0
 }
 
@@ -448,7 +515,7 @@ func runRemoteTest(args []string) int {
 		fmt.Fprintln(os.Stderr, "sagittarius remote test:", probeErr)
 		return 1
 	}
-	fmt.Printf("Host:    %s (%s/%s)\n", prof.SSH, res.OS, res.Arch)
+	fmt.Printf("Host:    %s (%s/%s)\n", prof.TargetSummary(), res.OS, res.Arch)
 	fmt.Printf("Home:    %s\n", res.Home)
 	if res.RemoteBinaryPath == "" {
 		fmt.Printf("Binary:  missing\n")
@@ -645,14 +712,14 @@ func ensureCLIBrainRemoteConsent(target *remote.ResolvedTarget, interactive bool
 			remote.ErrBrainConsentRequired,
 			target.Workspace.HostID,
 			target.Workspace.HostID,
-			target.Profile.SSH,
+			target.Profile.TargetSummary(),
 		)
 	}
 	fmt.Fprintf(
 		os.Stderr,
 		"Brain-remote mode runs the full Sagittarius daemon on %s (%s) using that host's own credentials, settings, and sessions.\nRecord consent (v%d) for host %q and continue? [y/N]: ",
 		target.Workspace.HostID,
-		target.Profile.SSH,
+		target.Profile.TargetSummary(),
 		config.CurrentBrainRemoteConsentVersion,
 		target.Workspace.HostID,
 	)

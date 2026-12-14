@@ -3563,7 +3563,7 @@ func completeInterruptedToolResponses(
 		return nil
 	}
 	byID := make(map[string]provider.FunctionResponse, len(partial))
-	byName := make(map[string]provider.FunctionResponse, len(partial))
+	byName := make(map[string][]provider.FunctionResponse, len(partial))
 	for _, resp := range partial {
 		if resp.CallID != "" {
 			if _, exists := byID[resp.CallID]; !exists {
@@ -3572,9 +3572,7 @@ func completeInterruptedToolResponses(
 			continue
 		}
 		if resp.Name != "" {
-			if _, exists := byName[resp.Name]; !exists {
-				byName[resp.Name] = resp
-			}
+			byName[resp.Name] = append(byName[resp.Name], resp)
 		}
 	}
 	msg := "tool execution canceled by user"
@@ -3589,9 +3587,13 @@ func completeInterruptedToolResponses(
 				continue
 			}
 		} else if call.Name != "" {
-			if resp, ok := byName[call.Name]; ok {
-				delete(byName, call.Name)
-				out = append(out, resp)
+			if queue := byName[call.Name]; len(queue) > 0 {
+				out = append(out, queue[0])
+				if len(queue) == 1 {
+					delete(byName, call.Name)
+				} else {
+					byName[call.Name] = queue[1:]
+				}
 				continue
 			}
 		}

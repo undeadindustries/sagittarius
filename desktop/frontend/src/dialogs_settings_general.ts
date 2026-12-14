@@ -271,6 +271,7 @@ export async function renderGeneralSettingsTab(
   let root = callbacks?.root ?? "";
   let hostId = callbacks?.hostId ?? "";
   const credBackend = callbacks?.credentialBackend ?? "";
+  const effectiveHostId = (): string => (root && hostId ? hostId : "");
 
   let projectAvailable = false;
   let version = 0;
@@ -457,7 +458,7 @@ export async function renderGeneralSettingsTab(
     let fresh: SettingsGetResult | null = null;
 
     try {
-      fresh = await rpc.settingsGet(reqScope, root, reqScope === "project" ? hostId : "");
+      fresh = await rpc.settingsGet(reqScope, root, effectiveHostId());
     } catch {
       // Fallback to local patch below if silent refresh fails after a successful write.
     }
@@ -489,7 +490,8 @@ export async function renderGeneralSettingsTab(
     let currentRow = initialRow;
     const key = currentRow.key ?? "";
     const ctrlId = controlIdForKey(key);
-    const hostField = scope === "project" && hostId ? { hostId } : {};
+    const effHost = effectiveHostId();
+    const hostField = effHost ? { hostId: effHost } : {};
 
     const provenanceWrap = el("div", { className: "d-flex flex-wrap align-items-center gap-1" });
     const controlSlot = el("div");
@@ -1073,22 +1075,40 @@ export async function renderGeneralSettingsTab(
     loadAlertEl.hidden = true;
     loadAlertEl.textContent = "";
 
+    const effHost = effectiveHostId();
     let res: SettingsGetResult;
+    let fallbackWarning = "";
     try {
-      res = await rpc.settingsGet(scope, root, scope === "project" ? hostId : "");
+      res = await rpc.settingsGet(scope, root, effHost);
     } catch (e) {
       if (seq !== loadSeq) return;
-      if (scope === "project") {
+      if (effHost) {
+        scope = "global";
+        try {
+          res = await rpc.settingsGet("global", "");
+          hostId = "";
+          root = "";
+          fallbackWarning = `Remote host "${effHost}" is offline (${formatError(e)}). Showing local global settings.`;
+        } catch (fallbackErr) {
+          if (seq !== loadSeq) return;
+          loadAlertEl.className = "alert alert-danger py-2 small mb-3";
+          loadAlertEl.textContent = formatError(fallbackErr);
+          loadAlertEl.hidden = false;
+          return;
+        }
+      } else if (scope === "project") {
         scope = "global";
         try {
           res = await rpc.settingsGet("global", root);
         } catch (fallbackErr) {
           if (seq !== loadSeq) return;
+          loadAlertEl.className = "alert alert-danger py-2 small mb-3";
           loadAlertEl.textContent = formatError(fallbackErr);
           loadAlertEl.hidden = false;
           return;
         }
       } else {
+        loadAlertEl.className = "alert alert-danger py-2 small mb-3";
         loadAlertEl.textContent = formatError(e);
         loadAlertEl.hidden = false;
         return;
@@ -1098,10 +1118,16 @@ export async function renderGeneralSettingsTab(
     if (seq !== loadSeq) return;
     version = res.version;
     projectAvailable = res.projectAvailable;
-    if (res.root && !root) root = res.root;
-    if (res.hostId && !hostId) hostId = res.hostId;
+    if (res.root && !root && !fallbackWarning) root = res.root;
+    if (res.hostId && !hostId && !fallbackWarning) hostId = res.hostId;
     if (!projectAvailable) scope = "global";
     rows = res.rows;
+
+    if (fallbackWarning) {
+      loadAlertEl.className = "alert alert-warning py-2 small mb-3";
+      loadAlertEl.textContent = fallbackWarning;
+      loadAlertEl.hidden = false;
+    }
 
     syncScopeButtons();
     syncFilterButtons();

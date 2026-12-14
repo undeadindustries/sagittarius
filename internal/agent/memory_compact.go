@@ -2,6 +2,7 @@ package agent
 
 import (
 	"context"
+	"crypto/sha256"
 	"fmt"
 	"strings"
 	"time"
@@ -34,11 +35,12 @@ Rules:
 // compactProposal is a previewed MEMORY.md rewrite awaiting confirmation.
 // Nothing is written until ApplyMemoryCompact consumes it.
 type compactProposal struct {
-	Path     string
-	Scope    config.SettingScope
-	Rendered string
-	Before   int
-	After    int
+	Path         string
+	Scope        config.SettingScope
+	OriginalHash [sha256.Size]byte
+	Rendered     string
+	Before       int
+	After        int
 }
 
 // PreviewMemoryCompact asks a model to merge scope's MEMORY.md and stores the
@@ -77,11 +79,12 @@ func (r *Runner) PreviewMemoryCompact(ctx context.Context, scope config.SettingS
 	}
 
 	proposal := &compactProposal{
-		Path:     path,
-		Scope:    scope,
-		Rendered: rendered,
-		Before:   len(before),
-		After:    len(after),
+		Path:         path,
+		Scope:        scope,
+		OriginalHash: sha256.Sum256([]byte(original)),
+		Rendered:     rendered,
+		Before:       len(before),
+		After:        len(after),
 	}
 	r.compactMu.Lock()
 	r.pendingCompact = proposal
@@ -90,9 +93,48 @@ func (r *Runner) PreviewMemoryCompact(ctx context.Context, scope config.SettingS
 	return formatCompactPreview(proposal, original, r.compactModelLabel()), nil
 }
 
+// InvalidatePendingMemoryCompact discards a pending compaction proposal when
+// it targets scope so subsequent memory additions never get silently clobbered.
+func (r *Runner) InvalidatePendingMemoryCompact(scope config.SettingScope) {
+	if r == nil {
+		return
+	}
+	r.compactMu.Lock()
+	if r.pendingCompact != nil && r.pendingCompact.Scope == scope {
+		r.pendingCompact = nil
+	}
+	r.compactMu.Unlock()
+}
+
+// InvalidatePendingMemoryCompactIfStale checks whether a pending compaction
+// proposal's backing file changed (for example after an indexed memory
+// removal) and clears the proposal if so.
+func (r *Runner) InvalidatePendingMemoryCompactIfStale() {
+	if r == nil {
+		return
+	}
+	r.compactMu.Lock()
+	proposal := r.pendingCompact
+	r.compactMu.Unlock()
+	if proposal == nil {
+		return
+	}
+	targetHost := memoryHostForScope(proposal.Scope, r.hostOrLocal())
+	current, err := readFileIfExistsWithHost(targetHost, proposal.Path)
+	if err != nil || sha256.Sum256([]byte(current)) != proposal.OriginalHash {
+		r.compactMu.Lock()
+		if r.pendingCompact == proposal {
+			r.pendingCompact = nil
+		}
+		r.compactMu.Unlock()
+	}
+}
+
 // ApplyMemoryCompact writes the stored proposal and reloads the system
 // instruction. The proposal is consumed whether or not the write succeeds, so
-// a failed apply cannot be retried against stale content.
+// a failed apply cannot be retried against stale content. If the file changed
+// since PreviewMemoryCompact read it, ApplyMemoryCompact refuses to overwrite
+// the newer edits.
 func (r *Runner) ApplyMemoryCompact(ctx context.Context) (string, error) {
 	_ = ctx
 	r.compactMu.Lock()
@@ -104,6 +146,13 @@ func (r *Runner) ApplyMemoryCompact(ctx context.Context) (string, error) {
 		return "", fmt.Errorf("no compaction is pending; run /memory compact first")
 	}
 	targetHost := memoryHostForScope(proposal.Scope, r.hostOrLocal())
+	current, err := readFileIfExistsWithHost(targetHost, proposal.Path)
+	if err != nil {
+		return "", fmt.Errorf("verify %s before applying compaction: %w", proposal.Path, err)
+	}
+	if sha256.Sum256([]byte(current)) != proposal.OriginalHash {
+		return "", fmt.Errorf("%s changed since the compaction preview was generated; re-run /memory compact before applying", proposal.Path)
+	}
 	if err := writeFileAtomicWithHost(targetHost, proposal.Path, proposal.Rendered); err != nil {
 		return "", err
 	}

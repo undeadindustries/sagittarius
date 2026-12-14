@@ -424,7 +424,8 @@ function openMCPServerModal(opts: OpenMCPServerModalOptions): void {
       : { name: "", transport: "stdio" };
   const hasBearerToken = Boolean(existingServer?.hasBearerToken);
 
-  let scope: "global" | "project" = projectAvailable ? opts.initialScope : "global";
+  const initialScope: "global" | "project" = projectAvailable ? opts.initialScope : "global";
+  let scope: "global" | "project" = initialScope;
   let dirty = false;
   let saving = false;
   let closingConfirmed = false;
@@ -910,7 +911,7 @@ function openMCPServerModal(opts: OpenMCPServerModalOptions): void {
     try {
       await rpc.mcpSave({
         sessionId,
-        ...(originalName ? { originalName } : {}),
+        ...(originalName ? { originalName, originalScope: initialScope } : {}),
         scope,
         ...(shouldClearBearer ? { clearBearerToken: true } : {}),
         form,

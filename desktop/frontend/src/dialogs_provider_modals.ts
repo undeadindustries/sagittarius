@@ -52,6 +52,34 @@ const CONNECTION_TAB_KEYS: ReadonlySet<string> = new Set([
   "workspaceId",
 ]);
 
+/**
+ * Derives the system prompt preset ID explicitly stored in a single settings
+ * scope (`globalSettings` or `projectSettings`) from its `personality` and
+ * `promptMode` keys, returning `""` when that scope inherits defaults.
+ */
+export function resolveScopedSystemPromptPreset(
+  scopedVals: Readonly<Record<string, string>>,
+  promptPresets: readonly SystemPromptPresetItem[],
+  fallbackPersonality = "",
+): string {
+  const rawPersonality = (scopedVals["personality"] ?? "").trim().toLowerCase();
+  const rawMode = (scopedVals["promptMode"] ?? "").trim().toLowerCase();
+  if (!rawPersonality && !rawMode) {
+    return "";
+  }
+  const variant = rawMode === "lite" ? "lite" : "full";
+  const personality = rawPersonality || fallbackPersonality.trim().toLowerCase() || "programmer";
+  const exact = promptPresets.find(
+    (pr) => pr.personality.toLowerCase() === personality && pr.variant.toLowerCase() === variant,
+  );
+  if (exact) return exact.id;
+  if (rawPersonality) {
+    const byId = promptPresets.find((pr) => pr.id.toLowerCase() === rawPersonality);
+    if (byId) return byId.id;
+  }
+  return "";
+}
+
 function buildInlineScopeToggle(
   scope: CuratorScope,
   projectAvailable: boolean,
@@ -744,31 +772,65 @@ export async function openProviderConfigModal(opts: OpenProviderConfigOptions): 
         },
       });
 
+      const savedEnterpriseVals: Record<string, string> = { ...globalVals };
+      const persistEnterpriseInputs = async (): Promise<boolean> => {
+        const pairs: [string, string][] = [
+          ["project", projectInp.value.trim()],
+          ["location", locationInp.value.trim()],
+          ["engine", engineInp.value.trim()],
+          ["credentialsFile", credFileInp.value.trim()],
+          ["dataStores", dataStoresInp.value.trim()],
+        ];
+        let changed = false;
+        for (const [k, v] of pairs) {
+          const prev = (savedEnterpriseVals[k] ?? "").trim();
+          if (v === prev) continue;
+          if (v === "") {
+            await rpc.providersSetting({ sessionId, providerId: p.id, scope: "global", key: k, clear: true });
+          } else {
+            await rpc.providersSetting({ sessionId, providerId: p.id, scope: "global", key: k, value: v });
+          }
+          savedEnterpriseVals[k] = v;
+          if (p.globalSettings) {
+            p.globalSettings[k] = v;
+          }
+          changed = true;
+        }
+        return changed;
+      };
+
       const testBtn = btn("Test Connection", "btn btn-sm btn-outline-success", () => {
         testBtn.disabled = true;
+        setFormErr("");
         testFeedbackEl.className = "small text-secondary mt-2 mb-0";
         testFeedbackEl.textContent = "Testing Gemini Enterprise connection...";
         testFeedbackEl.hidden = false;
-        void rpc
-          .providersTest(sessionId, p.id)
-          .then((res) => {
-            const nextAuth = resolveEnterpriseAuthStatus(p, { ok: true, message: res.summary });
+        void (async () => {
+          try {
+            const changed = await persistEnterpriseInputs();
+            if (changed) {
+              await workspace.notifyProvidersChanged();
+              const updated = await fetchProvider();
+              if (updated) currentProvider = updated;
+              await onChanged();
+            }
+            const res = await rpc.providersTest(sessionId, p.id);
+            const nextAuth = resolveEnterpriseAuthStatus(currentProvider ?? p, { ok: true, message: res.summary });
             authBadge.className = nextAuth.badgeClass;
             authBadge.textContent = nextAuth.label;
             testFeedbackEl.className = "alert alert-success py-1 px-2 small mt-2 mb-0";
             testFeedbackEl.textContent = res.summary;
-          })
-          .catch((e) => {
+          } catch (e) {
             const errMsg = formatError(e);
-            const nextAuth = resolveEnterpriseAuthStatus(p, { ok: false, message: errMsg });
+            const nextAuth = resolveEnterpriseAuthStatus(currentProvider ?? p, { ok: false, message: errMsg });
             authBadge.className = nextAuth.badgeClass;
             authBadge.textContent = nextAuth.label;
             testFeedbackEl.className = "alert alert-danger py-1 px-2 small mt-2 mb-0";
             testFeedbackEl.textContent = errMsg;
-          })
-          .finally(() => {
+          } finally {
             testBtn.disabled = false;
-          });
+          }
+        })();
       });
 
       bodyEl.appendChild(
@@ -822,24 +884,9 @@ export async function openProviderConfigModal(opts: OpenProviderConfigOptions): 
       const saveBtn = btn("Save Connection", "btn btn-sm btn-primary", () => {
         saveBtn.disabled = true;
         setFormErr("");
-        const pairs: [string, string][] = [
-          ["project", projectInp.value.trim()],
-          ["location", locationInp.value.trim()],
-          ["engine", engineInp.value.trim()],
-          ["credentialsFile", credFileInp.value.trim()],
-          ["dataStores", dataStoresInp.value.trim()],
-        ];
         void (async () => {
           try {
-            for (const [k, v] of pairs) {
-              const prev = (globalVals[k] ?? "").trim();
-              if (v === prev) continue;
-              if (v === "") {
-                await rpc.providersSetting({ sessionId, providerId: p.id, scope: "global", key: k, clear: true });
-              } else {
-                await rpc.providersSetting({ sessionId, providerId: p.id, scope: "global", key: k, value: v });
-              }
-            }
+            await persistEnterpriseInputs();
             const nextTab: ConfigTab = projectInp.value.trim() && engineInp.value.trim() ? "models" : "connection";
             await refreshProviderAndParent("Saved Gemini Enterprise connection.", false, nextTab);
           } catch (e) {
@@ -881,36 +928,113 @@ export async function openProviderConfigModal(opts: OpenProviderConfigOptions): 
         attrs: { type: "text", value: globalVals["credentialsFile"] ?? "", placeholder: "Optional path to JSON key file" },
       });
 
+      const savedVertexVals: Record<string, string> = { ...globalVals };
+      let hasStoredSaKey = p.credentialStatus === "stored";
+
+      const clearSaBtn = btn("Clear Stored SA Key", "btn btn-sm btn-outline-secondary", () => {
+        if (!hasStoredSaKey || clearSaBtn.disabled) return;
+        void confirmAction({
+          title: "Clear stored service-account key?",
+          body: "Remove the stored Vertex AI service-account key from secure storage? ADC or a credentials file will be used instead.",
+          confirmLabel: "Clear Key",
+          danger: true,
+        }).then((ok) => {
+          if (!ok) return;
+          clearSaBtn.disabled = true;
+          setFormErr("");
+          return rpc
+            .providersSecret({ sessionId, providerId: p.id, kind: "serviceAccount", clear: true })
+            .then(async () => {
+              hasStoredSaKey = false;
+              clearSaBtn.disabled = true;
+              clearSaBtn.title = "No stored service-account key in secure storage";
+              testFeedbackEl.className = "alert alert-info py-1 px-2 small mt-2 mb-0";
+              testFeedbackEl.textContent = "Cleared stored service-account key.";
+              testFeedbackEl.hidden = false;
+              await workspace.notifyProvidersChanged();
+              const updated = await fetchProvider();
+              if (updated) currentProvider = updated;
+              await onChanged();
+            })
+            .catch((e) => {
+              clearSaBtn.disabled = !hasStoredSaKey;
+              setFormErr(formatError(e));
+            });
+        });
+      });
+      clearSaBtn.disabled = !hasStoredSaKey;
+      if (!hasStoredSaKey) {
+        clearSaBtn.title = "No stored service-account key in secure storage";
+      }
+
+      const persistVertexInputs = async (): Promise<boolean> => {
+        let changed = false;
+        if (saInp.value.trim() !== "") {
+          await rpc.providersSecret({
+            sessionId,
+            providerId: p.id,
+            kind: "serviceAccount",
+            value: saInp.value.trim(),
+          });
+          saInp.value = "";
+          hasStoredSaKey = true;
+          clearSaBtn.disabled = false;
+          clearSaBtn.title = "";
+          changed = true;
+        }
+        for (const [k, v] of [
+          ["project", projectInp.value.trim()],
+          ["location", locationInp.value.trim()],
+          ["credentialsFile", credFileInp.value.trim()],
+        ] as const) {
+          const prev = (savedVertexVals[k] ?? "").trim();
+          if (v === prev) continue;
+          if (v === "") {
+            await rpc.providersSetting({ sessionId, providerId: p.id, scope: "global", key: k, clear: true });
+          } else {
+            await rpc.providersSetting({ sessionId, providerId: p.id, scope: "global", key: k, value: v });
+          }
+          savedVertexVals[k] = v;
+          if (p.globalSettings) {
+            p.globalSettings[k] = v;
+          }
+          changed = true;
+        }
+        return changed;
+      };
+
       const testBtn = btn("Test Connection", "btn btn-sm btn-outline-success", () => {
         testBtn.disabled = true;
+        setFormErr("");
         testFeedbackEl.className = "small text-secondary mt-2 mb-0";
         testFeedbackEl.textContent = "Testing Vertex AI connection...";
         testFeedbackEl.hidden = false;
-        void rpc
-          .providersTest(sessionId, p.id)
-          .then((res) => {
+        void (async () => {
+          try {
+            const changed = await persistVertexInputs();
+            if (changed) {
+              await workspace.notifyProvidersChanged();
+              const updated = await fetchProvider();
+              if (updated) currentProvider = updated;
+              await onChanged();
+            }
+            const res = await rpc.providersTest(sessionId, p.id);
             testFeedbackEl.className = "alert alert-success py-1 px-2 small mt-2 mb-0";
             testFeedbackEl.textContent = res.summary;
-          })
-          .catch((e) => {
+          } catch (e) {
             testFeedbackEl.className = "alert alert-danger py-1 px-2 small mt-2 mb-0";
             testFeedbackEl.textContent = formatError(e);
-          })
-          .finally(() => {
+          } finally {
             testBtn.disabled = false;
-          });
+          }
+        })();
       });
 
       bodyEl.appendChild(
         el("div", { className: "d-flex flex-wrap align-items-center justify-content-between gap-2 mb-3" }, [
           el("div", { className: "d-flex align-items-center gap-2" }, [
             testBtn,
-            btn("Clear Stored SA Key", "btn btn-sm btn-outline-secondary", () => {
-              void rpc
-                .providersSecret({ sessionId, providerId: p.id, kind: "serviceAccount", clear: true })
-                .then(() => refreshProviderAndParent("Cleared stored service-account key.", false, "connection"))
-                .catch((e) => setFormErr(formatError(e)));
-            }),
+            clearSaBtn,
           ]),
           btn("Setup Guide", "btn btn-sm btn-outline-info py-0 px-2", () => {
             openVertexHowToModal(projectInp.value.trim() || effVals["project"] || "");
@@ -944,28 +1068,13 @@ export async function openProviderConfigModal(opts: OpenProviderConfigOptions): 
         setFormErr("");
         void (async () => {
           try {
-            if (saInp.value.trim() !== "") {
-              await rpc.providersSecret({
-                sessionId,
-                providerId: p.id,
-                kind: "serviceAccount",
-                value: saInp.value.trim(),
-              });
-            }
-            for (const [k, v] of [
-              ["project", projectInp.value.trim()],
-              ["location", locationInp.value.trim()],
-              ["credentialsFile", credFileInp.value.trim()],
-            ] as const) {
-              const prev = (globalVals[k] ?? "").trim();
-              if (v === prev) continue;
-              if (v === "") {
-                await rpc.providersSetting({ sessionId, providerId: p.id, scope: "global", key: k, clear: true });
-              } else {
-                await rpc.providersSetting({ sessionId, providerId: p.id, scope: "global", key: k, value: v });
-              }
-            }
-            await refreshProviderAndParent("Saved Vertex AI connection.", false, "models");
+            await persistVertexInputs();
+            const hasProject = Boolean(
+              projectInp.value.trim() ||
+                (!(globalVals["project"] ?? "").trim() && (effVals["project"] ?? "").trim()),
+            );
+            const nextTab: ConfigTab = hasProject ? "models" : "connection";
+            await refreshProviderAndParent("Saved Vertex AI connection.", false, nextTab);
           } catch (e) {
             saveBtn.disabled = false;
             setFormErr(formatError(e));
@@ -1061,6 +1170,12 @@ export async function openProviderConfigModal(opts: OpenProviderConfigOptions): 
       const saveBtn = btn("Save Connection", "btn btn-sm btn-primary", () => {
         const normalizedUrl = normalizeProviderBaseUrl(urlInp.value);
         urlInp.value = normalizedUrl;
+        if (!normalizedUrl) {
+          saveBtn.disabled = false;
+          setFormErr("Endpoint Base URL is required.");
+          urlInp.focus();
+          return;
+        }
         saveBtn.disabled = true;
         setFormErr("");
         void (async () => {
@@ -1200,7 +1315,16 @@ export async function openProviderConfigModal(opts: OpenProviderConfigOptions): 
     const controls = new Map<string, HTMLInputElement | HTMLSelectElement>();
     const initialVals = new Map<string, string>();
     let presetSel: HTMLSelectElement | null = null;
-    const initialPreset = p.systemPromptPresetId ?? "";
+    const initialPreset = resolveScopedSystemPromptPreset(
+      scopedVals,
+      promptPresets,
+      scope === "project" ? globalVals["personality"] ?? "" : "",
+    );
+    const inheritedGlobalPreset =
+      scope === "project" ? resolveScopedSystemPromptPreset(globalVals, promptPresets) : "";
+    const inheritPresetLabel = inheritedGlobalPreset
+      ? `(inherit global: ${inheritedGlobalPreset})`
+      : "(inherit / default)";
 
     if (keys.includes("personality")) {
       const id = `adv-${p.id}-preset`;
@@ -1208,7 +1332,7 @@ export async function openProviderConfigModal(opts: OpenProviderConfigOptions): 
         "select",
         { id, className: "form-select form-select-sm bg-black text-light border-secondary" },
         [
-          el("option", { text: "(inherit / default)", attrs: { value: "" } }),
+          el("option", { text: inheritPresetLabel, attrs: { value: "" } }),
           ...promptPresets.map((pr) => {
             const opt = el("option", { text: `${pr.label} (${pr.id})`, attrs: { value: pr.id } });
             if (initialPreset === pr.id) opt.selected = true;

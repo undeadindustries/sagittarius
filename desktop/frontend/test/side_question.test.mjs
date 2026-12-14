@@ -22,7 +22,7 @@ import {
   formatWorkedForSummary,
   groupSideQuestionTurns,
 } from "../src/side_question_model.ts";
-import { handleSideQuestionRootKeydown } from "../src/side_question_tab.ts";
+import { SideQuestionTab, handleSideQuestionRootKeydown } from "../src/side_question_tab.ts";
 import {
   classifySlashBehavior,
   decodeComposerDraftText,
@@ -369,4 +369,275 @@ test("recordDeferredParentBtwTab preserves background-forked tabs for inactive p
     /setTextIfChanged\(this\.stopBtnEl,\s*nextText\)/,
     "SideQuestionTab syncStopButton must avoid detaching button Text nodes on spinner ticks",
   );
+});
+
+test("SideQuestionTab preserves DOM nodes across streaming chunks and guards promote double-click", async () => {
+  class MiniClassList {
+    constructor() {
+      this.set = new Set();
+    }
+    setFromString(raw) {
+      this.set.clear();
+      for (const p of String(raw || "").split(/\s+/)) if (p) this.set.add(p);
+    }
+    contains(n) {
+      return this.set.has(n);
+    }
+    toString() {
+      return [...this.set].join(" ");
+    }
+  }
+  class MiniNode {
+    constructor() {
+      this.parentNode = null;
+      this.childNodes = [];
+    }
+    get firstChild() {
+      return this.childNodes[0] ?? null;
+    }
+    get isConnected() {
+      let cur = this;
+      while (cur.parentNode) cur = cur.parentNode;
+      return cur === body;
+    }
+    appendChild(c) {
+      if (c.parentNode) c.parentNode.removeChild(c);
+      c.parentNode = this;
+      this.childNodes.push(c);
+      return c;
+    }
+    insertBefore(c, ref) {
+      if (c.parentNode) c.parentNode.removeChild(c);
+      c.parentNode = this;
+      const idx = ref ? this.childNodes.indexOf(ref) : -1;
+      if (idx < 0) this.childNodes.push(c);
+      else this.childNodes.splice(idx, 0, c);
+      return c;
+    }
+    prepend(c) {
+      this.insertBefore(c, this.firstChild);
+    }
+    removeChild(c) {
+      const idx = this.childNodes.indexOf(c);
+      if (idx >= 0) {
+        this.childNodes.splice(idx, 1);
+        c.parentNode = null;
+      }
+      return c;
+    }
+    remove() {
+      if (this.parentNode) this.parentNode.removeChild(this);
+    }
+    replaceWith(next) {
+      if (!this.parentNode) return;
+      const idx = this.parentNode.childNodes.indexOf(this);
+      if (next.parentNode) next.parentNode.removeChild(next);
+      next.parentNode = this.parentNode;
+      this.parentNode.childNodes[idx] = next;
+      this.parentNode = null;
+    }
+    before(next) {
+      this.parentNode?.insertBefore(next, this);
+    }
+    after(next) {
+      if (!this.parentNode) return;
+      const idx = this.parentNode.childNodes.indexOf(this);
+      this.parentNode.insertBefore(next, this.parentNode.childNodes[idx + 1] ?? null);
+    }
+  }
+  class MiniText extends MiniNode {
+    constructor(text) {
+      super();
+      this.textContent = text;
+    }
+  }
+  class MiniEl extends MiniNode {
+    constructor(tag) {
+      super();
+      this.tagName = String(tag).toUpperCase();
+      this.id = "";
+      this.title = "";
+      this.value = "";
+      this.disabled = false;
+      this.open = false;
+      this.scrollHeight = 100;
+      this.scrollTop = 100;
+      this.clientHeight = 100;
+      this.attributes = new Map();
+      this.classList = new MiniClassList();
+      this.listeners = new Map();
+      this.style = {};
+    }
+    get className() {
+      return this.classList.toString();
+    }
+    set className(v) {
+      this.classList.setFromString(v);
+    }
+    get hidden() {
+      return this.attributes.has("hidden");
+    }
+    set hidden(v) {
+      if (v) this.attributes.set("hidden", "");
+      else this.attributes.delete("hidden");
+    }
+    get textContent() {
+      return this.childNodes.map((c) => c.textContent ?? "").join("");
+    }
+    set textContent(v) {
+      this.childNodes = [];
+      if (v !== "" && v !== null && v !== undefined) this.appendChild(new MiniText(String(v)));
+    }
+    setAttribute(k, v) {
+      this.attributes.set(k, String(v));
+    }
+    getAttribute(k) {
+      return this.attributes.get(k) ?? null;
+    }
+    addEventListener(type, fn) {
+      const arr = this.listeners.get(type) ?? [];
+      arr.push(fn);
+      this.listeners.set(type, arr);
+    }
+    click() {
+      if (this.disabled) return;
+      for (const fn of [...(this.listeners.get("click") ?? [])]) {
+        fn({ target: this, preventDefault() {}, stopPropagation() {} });
+      }
+    }
+    querySelectorAll(sel) {
+      const out = [];
+      const visit = (n) => {
+        for (const c of n.childNodes) {
+          if (!(c instanceof MiniEl)) continue;
+          if (sel.startsWith(".") ? c.classList.contains(sel.slice(1)) : c.tagName === sel.toUpperCase()) {
+            out.push(c);
+          }
+          visit(c);
+        }
+      };
+      visit(this);
+      return out;
+    }
+    querySelector(sel) {
+      return this.querySelectorAll(sel)[0] ?? null;
+    }
+  }
+
+  const body = new MiniEl("body");
+  const prev = {
+    window: globalThis.window,
+    document: globalThis.document,
+    Node: globalThis.Node,
+    HTMLElement: globalThis.HTMLElement,
+  };
+  globalThis.Node = MiniNode;
+  globalThis.HTMLElement = MiniEl;
+  globalThis.document = {
+    body,
+    createElement: (tag) => new MiniEl(tag),
+    createElementNS: (_ns, tag) => new MiniEl(tag),
+    createTextNode: (t) => new MiniText(t),
+    querySelector: () => null,
+  };
+  globalThis.window = {
+    setInterval: () => 1,
+    clearInterval: () => {},
+    setTimeout: () => 1,
+    getComputedStyle: () => ({ lineHeight: "20", paddingTop: "0", paddingBottom: "0" }),
+  };
+
+  try {
+    let copied = [];
+    let promoteCalls = 0;
+    let releasePromote;
+    const state = {
+      sessionId: "sq-1",
+      title: "Check auth",
+      branchedDuringTurn: false,
+      branchedFromPreview: "Origin message",
+      originItemId: "item-1",
+      quotedSnippet: "selected quote",
+      running: true,
+      stopping: false,
+      startedAtMs: Date.now() - 1000,
+      sessionView: {
+        items: [
+          { kind: "user", id: "u1", text: "Explain?", imageCount: 0 },
+          { kind: "assistant", id: "a1", turnId: "t1", reasoning: "Thinking 1", text: "Chunk 1" },
+        ],
+        pendingInteractions: [],
+      },
+    };
+
+    const tab = new SideQuestionTab({
+      getState: () => state,
+      onSend: async () => {},
+      onStop: async () => {},
+      onRename: async () => {},
+      onPromote: async () => {
+        promoteCalls++;
+        await new Promise((resolve) => {
+          releasePromote = resolve;
+        });
+      },
+      onDelete: async () => {},
+      onRespondInteraction: async () => {},
+      onScrollToOrigin: () => {},
+      onCopyText: async (text) => {
+        copied.push(text);
+      },
+      onClearQuote: () => {},
+    });
+
+    const host = document.createElement("div");
+    body.appendChild(host);
+    tab.render(host);
+
+    const originLink1 = host.querySelector(".sag-btw-origin-link");
+    const quoteClear1 = host.querySelector(".sag-btw-quote-clear");
+    const details1 = host.querySelector(".sag-btw-steps");
+    const copyBtn1 = host.querySelector(".sag-btw-copy-btn");
+    assert.ok(originLink1 && quoteClear1 && details1 && copyBtn1);
+
+    // Stream new reasoning + assistant chunks and refresh.
+    state.sessionView.items[1] = {
+      kind: "assistant",
+      id: "a1",
+      turnId: "t1",
+      reasoning: "Thinking 1 -> Thinking 2",
+      text: "Chunk 1 + Chunk 2",
+    };
+    tab.refresh();
+
+    assert.equal(host.querySelector(".sag-btw-origin-link"), originLink1, "origin link must not rebuild");
+    assert.equal(host.querySelector(".sag-btw-quote-clear"), quoteClear1, "quote clear button must not rebuild");
+    assert.equal(host.querySelector(".sag-btw-steps"), details1, "<details> must stay connected while streaming");
+    assert.equal(host.querySelector(".sag-btw-copy-btn"), copyBtn1, "Copy button must stay connected while streaming");
+    assert.equal(host.querySelector(".sag-btw-reasoning")?.textContent, "Thinking 1 -> Thinking 2");
+
+    // Clicking the preserved Copy button copies the latest streamed text.
+    copyBtn1.click();
+    assert.deepEqual(copied, ["Chunk 1 + Chunk 2"]);
+
+    // Turn finishes; promoteBtn becomes visible and guards against double-click.
+    state.running = false;
+    tab.refresh();
+    const promoteBtn = host.querySelector(".sag-btw-promote-btn");
+    assert.ok(promoteBtn && !promoteBtn.hidden);
+    promoteBtn.click();
+    assert.equal(promoteBtn.disabled, true, "promoteBtn must disable while in flight");
+    promoteBtn.click();
+    assert.equal(promoteCalls, 1, "second click while in flight must be ignored");
+    releasePromote();
+    await new Promise((r) => setTimeout(r, 0));
+    assert.equal(promoteBtn.disabled, false, "promoteBtn must re-enable in finally");
+
+    tab.dispose();
+  } finally {
+    for (const [k, v] of Object.entries(prev)) {
+      if (v === undefined) delete globalThis[k];
+      else globalThis[k] = v;
+    }
+  }
 });

@@ -125,10 +125,15 @@ func ParseComputeINI(content string) (ComputeINIImport, error) {
 			out.Warnings = append(out.Warnings, fmt.Sprintf("[%s]: skipped (%v)", sec.name, err))
 			continue
 		}
+		cleanRoot, rootErr := config.NormalizeRemoteDefaultRoot(sec.root)
+		if rootErr != nil {
+			out.Warnings = append(out.Warnings, fmt.Sprintf("[%s]: ignored invalid default_root %q (%v)", sec.name, sec.root, rootErr))
+			cleanRoot = ""
+		}
 		prof := config.RemoteHostProfile{
 			Transport:   config.TransportGCPIAP,
 			IAP:         iapCfg,
-			DefaultRoot: sec.root,
+			DefaultRoot: cleanRoot,
 		}
 		out.Entries = append(out.Entries, ComputeINIEntry{
 			ID:      sec.name,

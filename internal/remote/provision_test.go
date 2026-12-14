@@ -354,3 +354,60 @@ func TestProvisionGzippedUploadDecompressesAndVerifiesSHA256(t *testing.T) {
 		t.Fatalf("installed binary len = %d, want exact uncompressed len %d", len(installed), len(payload))
 	}
 }
+
+func TestProvisionGzipMissingExit43FallsBackToRawUpload(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX shell fake ssh test")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	remoteHome := t.TempDir()
+	// Create a restricted PATH directory with sh, awk, tr, cat, mkdir, chmod,
+	// mv, rm, and sha256sum/shasum symlinks — intentionally omitting gzip/gunzip
+	// so the remote install script exits 43 on the first (gzip) attempt and
+	// succeeds on the uncompressed fallback attempt.
+	noGzipBinDir := filepath.Join(t.TempDir(), "nogzip-bin")
+	if err := os.MkdirAll(noGzipBinDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, tool := range []string{"sh", "uname", "awk", "tr", "cat", "mkdir", "chmod", "mv", "rm", "sha256sum", "shasum", "printf"} {
+		for _, dir := range filepath.SplitList(os.Getenv("PATH")) {
+			cand := filepath.Join(dir, tool)
+			if st, err := os.Stat(cand); err == nil && !st.IsDir() {
+				_ = os.Symlink(cand, filepath.Join(noGzipBinDir, tool))
+				break
+			}
+		}
+	}
+
+	sshBin := writeBareFakeSSH(t, t.TempDir(), remoteHome)
+	localBin := filepath.Join(t.TempDir(), "sagittarius-dev-nogzip")
+	payload := "#!/bin/sh\nif [ \"${1:-}\" = \"--version\" ]; then echo 'v0.30.0-nogzip'; exit 0; fi\necho ok\n"
+	if err := os.WriteFile(localBin, []byte(payload), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	res, err := remote.Provision(ctx, remote.ProvisionOptions{
+		Profile:             config.RemoteHostProfile{SSH: "alice@devbox"},
+		Confirm:             true,
+		ClientVersion:       "v0.30.0-nogzip",
+		LocalBinaryOverride: localBin,
+		SSHBinary:           sshBin,
+		ControlDir:          t.TempDir(),
+		BaseEnv:             []string{"PATH=" + noGzipBinDir, "HOME=" + remoteHome},
+	})
+	if err != nil {
+		t.Fatalf("Provision(gzip-less fallback): %v", err)
+	}
+	if !res.OK || res.Version != "v0.30.0-nogzip" {
+		t.Fatalf("Provision result = %+v, want OK and v0.30.0-nogzip", res)
+	}
+	installed, err := os.ReadFile(filepath.Join(remoteHome, ".sagittarius", "bin", "sagittarius"))
+	if err != nil {
+		t.Fatalf("read installed binary: %v", err)
+	}
+	if string(installed) != payload {
+		t.Fatalf("installed binary mismatch after raw fallback")
+	}
+}

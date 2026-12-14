@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -165,7 +166,55 @@ func extractSecretHeaderRefs(headers map[string]string) []string {
 	return refs
 }
 
+func (d *mcpDialogDeps) findServerConfigInScope(scope config.SettingScope, name string) (config.MCPServerConfig, bool) {
+	if name == "" {
+		return config.MCPServerConfig{}, false
+	}
+	docs := d.docs()
+	if docs == nil {
+		return config.MCPServerConfig{}, false
+	}
+	if scope == config.ScopeProject && !docs.ProjectAvailable() {
+		return config.MCPServerConfig{}, false
+	}
+	doc := d.app.scopeDocument(scope)
+	if doc == nil {
+		return config.MCPServerConfig{}, false
+	}
+	servers, err := doc.MCPServers()
+	if err != nil {
+		return config.MCPServerConfig{}, false
+	}
+	cfg, ok := servers[name]
+	return cfg, ok
+}
+
 func (d *mcpDialogDeps) SaveServer(ctx context.Context, originalName string, form mcpdialog.ServerForm, scope config.SettingScope) error {
+	return d.saveServer(ctx, originalName, config.ScopeGlobal, false, form, scope)
+}
+
+// SaveServerFromScope adds or replaces an MCP server into scope, using
+// originalScope to read preserved non-form fields and to clean up the previous
+// scope when an existing server moves between Global and Project without
+// renaming.
+func (d *mcpDialogDeps) SaveServerFromScope(
+	ctx context.Context,
+	originalName string,
+	originalScope config.SettingScope,
+	form mcpdialog.ServerForm,
+	scope config.SettingScope,
+) error {
+	return d.saveServer(ctx, originalName, originalScope, true, form, scope)
+}
+
+func (d *mcpDialogDeps) saveServer(
+	ctx context.Context,
+	originalName string,
+	originalScope config.SettingScope,
+	hasOriginalScope bool,
+	form mcpdialog.ServerForm,
+	scope config.SettingScope,
+) error {
 	docs := d.docs()
 	if docs == nil {
 		return fmt.Errorf("settings not loaded")
@@ -179,10 +228,32 @@ func (d *mcpDialogDeps) SaveServer(ctx context.Context, originalName string, for
 		return err
 	}
 
+	otherScope := config.ScopeGlobal
+	if scope == config.ScopeGlobal {
+		otherScope = config.ScopeProject
+	}
+	_, existedInTarget := d.findServerConfigInScope(scope, originalName)
+	_, existedInOther := d.findServerConfigInScope(otherScope, originalName)
+
 	var oldHeaders map[string]string
 	if originalName != "" {
-		if oldCfg, ok := d.findServerConfig(originalName); ok {
+		var oldCfg config.MCPServerConfig
+		var ok bool
+		if hasOriginalScope {
+			oldCfg, ok = d.findServerConfigInScope(originalScope, originalName)
+		}
+		if !ok {
+			oldCfg, ok = d.findServerConfig(originalName)
+		}
+		if ok {
 			oldHeaders = oldCfg.Headers
+			// Preserve settings managed outside the server edit form (the
+			// /tools filter toggles and hand-edited stdio cwd) so editing
+			// unrelated fields never silently re-enables disabled tools.
+			cfg.IncludeTools = slices.Clone(oldCfg.IncludeTools)
+			cfg.ExcludeTools = slices.Clone(oldCfg.ExcludeTools)
+			cfg.ReadOnlyTools = slices.Clone(oldCfg.ReadOnlyTools)
+			cfg.Cwd = oldCfg.Cwd
 		}
 	}
 
@@ -203,24 +274,15 @@ func (d *mcpDialogDeps) SaveServer(ctx context.Context, originalName string, for
 	}); err != nil {
 		return err
 	}
-	if renamed {
-		// If the original server lived in the other scope, remove it there too
-		// without allocating an absent project document.
-		otherScope := config.ScopeGlobal
-		if scope == config.ScopeGlobal {
-			otherScope = config.ScopeProject
-		}
-		if otherDoc := d.app.scopeDocument(otherScope); otherDoc != nil &&
-			(otherScope == config.ScopeGlobal || docs.ProjectAvailable()) {
-			if existing, err := otherDoc.MCPServers(); err == nil {
-				if _, ok := existing[originalName]; ok {
-					if err := d.app.persistScope(otherScope, func(s *config.Settings) error {
-						return s.RemoveMCPServer(originalName)
-					}); err != nil {
-						return err
-					}
-				}
-			}
+	movedScope := originalName != "" && ((hasOriginalScope && originalScope != scope) || (!hasOriginalScope && !existedInTarget))
+	if (renamed || movedScope) && existedInOther {
+		// Remove the old entry from the other scope without allocating an
+		// absent project document (existedInOther is already false when
+		// ProjectAvailable() is false).
+		if err := d.app.persistScope(otherScope, func(s *config.Settings) error {
+			return s.RemoveMCPServer(originalName)
+		}); err != nil {
+			return err
 		}
 	}
 	if err := d.persistMCPBearer(ctx, originalName, name, form.Bearer, form.ClearBearer, renamed); err != nil {

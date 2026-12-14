@@ -1,7 +1,12 @@
 import { confirmAction } from "./confirm.ts";
 import { btn, clearNode, el, formatError } from "./dom.ts";
 import { formatHostStateBadge } from "./format.ts";
-import { attachPathAutocomplete, REMOTE_DEBOUNCE_MS, type PathSource } from "./path_autocomplete.ts";
+import {
+  attachPathAutocomplete,
+  expandLeadingTilde,
+  REMOTE_DEBOUNCE_MS,
+  type PathSource,
+} from "./path_autocomplete.ts";
 import {
   binaryStatusOf,
   describeProvisionOutcome,
@@ -231,6 +236,24 @@ function openRemoteHostModal(opts: RemoteHostModalOptions): void {
       placeholder: "optional POSIX user override (when OS Login is off)",
     },
   });
+  const iapNicInp = el("input", {
+    id: "rem-iap-nic",
+    className: "form-control form-control-sm bg-black text-light border-secondary font-monospace",
+    attrs: {
+      type: "text",
+      value: editing?.iap?.nic ?? "",
+      placeholder: "nic0",
+    },
+  });
+  const iapCredFileInp = el("input", {
+    id: "rem-iap-credfile",
+    className: "form-control form-control-sm bg-black text-light border-secondary font-monospace",
+    attrs: {
+      type: "text",
+      value: editing?.iap?.credentialsFile ?? "",
+      placeholder: "optional path to credentials / ADC JSON file",
+    },
+  });
 
   const labelInp = el("input", {
     id: "rem-host-label",
@@ -337,6 +360,8 @@ function openRemoteHostModal(opts: RemoteHostModalOptions): void {
       iapZone: iapZoneInp.value,
       iapAccount: iapAccountInp.value,
       iapSshUser: iapSshUserInp.value,
+      iapNic: iapNicInp.value,
+      iapCredFile: iapCredFileInp.value,
       label: labelInp.value,
       defaultRoot: defaultRootInp.value,
       proxyPath: proxyPathInp.value,
@@ -376,6 +401,8 @@ function openRemoteHostModal(opts: RemoteHostModalOptions): void {
     iapZoneInp,
     iapAccountInp,
     iapSshUserInp,
+    iapNicInp,
+    iapCredFileInp,
     labelInp,
     defaultRootInp,
     proxyPathInp,
@@ -506,15 +533,9 @@ function openRemoteHostModal(opts: RemoteHostModalOptions): void {
   const sshSection = el("div", undefined, [
     ...(aliasChips.childNodes.length > 0 ? [aliasChips] : []),
     aliasDatalist,
-    el("div", { className: "row g-2 mb-2" }, [
-      el("div", { className: "col-12 col-md-8" }, [
-        el("label", { className: "form-label small mb-1", text: "SSH Host / Alias", attrs: { for: "rem-host-ssh" } }),
-        sshInp,
-      ]),
-      el("div", { className: "col-12 col-md-4" }, [
-        el("label", { className: "form-label small mb-1", text: "Port", attrs: { for: "rem-host-port" } }),
-        portInp,
-      ]),
+    el("div", { className: "mb-2" }, [
+      el("label", { className: "form-label small mb-1", text: "SSH Host / Alias", attrs: { for: "rem-host-ssh" } }),
+      sshInp,
     ]),
   ]);
 
@@ -543,6 +564,16 @@ function openRemoteHostModal(opts: RemoteHostModalOptions): void {
         iapSshUserInp,
       ]),
     ]),
+    el("div", { className: "row g-2 mb-2" }, [
+      el("div", { className: "col-12 col-md-4" }, [
+        el("label", { className: "form-label small mb-1", text: "Network Interface (NIC)", attrs: { for: "rem-iap-nic" } }),
+        iapNicInp,
+      ]),
+      el("div", { className: "col-12 col-md-8" }, [
+        el("label", { className: "form-label small mb-1", text: "Credentials / ADC File (optional)", attrs: { for: "rem-iap-credfile" } }),
+        iapCredFileInp,
+      ]),
+    ]),
   ]);
 
   const syncTransportFields = (): void => {
@@ -561,13 +592,17 @@ function openRemoteHostModal(opts: RemoteHostModalOptions): void {
     formErrEl,
     el("div", { className: "small fw-semibold text-uppercase text-secondary mb-2", text: "Connection" }),
     el("div", { className: "row g-2 mb-2" }, [
-      el("div", { className: "col-12 col-md-7" }, [
+      el("div", { className: "col-12 col-md-5" }, [
         el("label", { className: "form-label small mb-1", text: "Connection Type", attrs: { for: "rem-host-transport" } }),
         transportSel,
       ]),
-      el("div", { className: "col-12 col-md-5" }, [
+      el("div", { className: "col-12 col-md-4" }, [
         el("label", { className: "form-label small mb-1", text: "Profile ID", attrs: { for: "rem-host-id" } }),
         idInp,
+      ]),
+      el("div", { className: "col-12 col-md-3" }, [
+        el("label", { className: "form-label small mb-1", text: "Port", attrs: { for: "rem-host-port" } }),
+        portInp,
       ]),
     ]),
     sshSection,
@@ -622,6 +657,8 @@ function openRemoteHostModal(opts: RemoteHostModalOptions): void {
     const zone = iapZoneInp.value.trim();
     const account = iapAccountInp.value.trim();
     const sshUser = iapSshUserInp.value.trim();
+    const nic = iapNicInp.value.trim();
+    const credentialsFile = iapCredFileInp.value.trim();
 
     let port: number | undefined;
     if (isIAP) {
@@ -635,22 +672,20 @@ function openRemoteHostModal(opts: RemoteHostModalOptions): void {
         iapInstanceInp.focus();
         return;
       }
-    } else {
-      if (!ssh) {
-        setFormErr("SSH destination or host alias is required.");
-        sshInp.focus();
+    } else if (!ssh) {
+      setFormErr("SSH destination or host alias is required.");
+      sshInp.focus();
+      return;
+    }
+    const rawPort = portInp.value.trim();
+    if (rawPort !== "") {
+      const parsedPort = Number(rawPort);
+      if (!Number.isInteger(parsedPort) || parsedPort < 1 || parsedPort > 65535) {
+        setFormErr("Port must be a whole number between 1 and 65535.");
+        portInp.focus();
         return;
       }
-      const rawPort = portInp.value.trim();
-      if (rawPort !== "") {
-        const parsedPort = Number(rawPort);
-        if (!Number.isInteger(parsedPort) || parsedPort < 1 || parsedPort > 65535) {
-          setFormErr("Port must be a whole number between 1 and 65535.");
-          portInp.focus();
-          return;
-        }
-        port = parsedPort;
-      }
+      port = parsedPort;
     }
     if (brainRemoteCb.checked && !consentCb.checked) {
       setFormErr("Explicit consent is required to enable brain-remote mode.");
@@ -678,6 +713,8 @@ function openRemoteHostModal(opts: RemoteHostModalOptions): void {
                 ...(zone ? { zone } : {}),
                 ...(account ? { account } : {}),
                 ...(sshUser ? { sshUser } : {}),
+                ...(nic ? { nic } : {}),
+                ...(credentialsFile ? { credentialsFile } : {}),
               },
             }
           : {}),
@@ -1501,13 +1538,46 @@ export async function renderRemoteBrowseBody(
 
   // Install / update prompts come from the daemon's binary check, which
   // WorkspaceController.openAndSelectProject turns into a dialog.
+  let opening = false;
+  const openBtn = btn("Open Remote Workspace", "btn btn-sm btn-primary", () => {
+    void openSelected();
+  });
   const openSelected = async (): Promise<void> => {
-    const target = pathInp.value.trim() || currentPath;
-    if (!target) {
+    if (opening) return;
+    const reqHostId = activeHostId;
+    if (!reqHostId) return;
+    const raw = pathInp.value.trim() || "~";
+    opening = true;
+    openBtn.disabled = true;
+    let target = raw;
+    try {
+      if (raw.startsWith("~")) {
+        let home = pathAc.homeFor(`ssh:${reqHostId}`);
+        if (!home) {
+          const res = await rpc.remoteBrowse(reqHostId, "~");
+          home = (res.home || res.path || "").trim();
+        }
+        target = expandLeadingTilde(raw, home, "/");
+      }
+      while (target.length > 1 && target.endsWith("/")) {
+        target = target.slice(0, -1);
+      }
+      if (!target || !target.startsWith("/")) {
+        throw new Error("Could not resolve remote home directory. Enter an absolute POSIX path.");
+      }
+    } catch (e) {
+      clearNode(entriesList);
+      entriesList.appendChild(
+        el("div", { className: "alert alert-danger small py-2 mb-0", text: formatError(e) }),
+      );
+      opening = false;
+      openBtn.disabled = false;
       return;
     }
+    opening = false;
+    openBtn.disabled = false;
     onOpened();
-    await ws.openAndSelectProject(target, activeHostId, temporary ? { temporary: true } : undefined);
+    await ws.openAndSelectProject(target, reqHostId, temporary ? { temporary: true } : undefined);
   };
 
   bodyEl.append(
@@ -1528,9 +1598,7 @@ export async function renderRemoteBrowseBody(
       btn("Manage Hosts…", "btn btn-sm btn-outline-secondary", () => {
         ws.openRemoteHostsDialog();
       }),
-      btn("Open Remote Workspace", "btn btn-sm btn-primary", () => {
-        void openSelected();
-      }),
+      openBtn,
     ]),
   );
 

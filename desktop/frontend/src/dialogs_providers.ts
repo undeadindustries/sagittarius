@@ -626,7 +626,11 @@ export async function renderOnboardingBody(
       );
     }
   };
-  kindSelect.addEventListener("change", refreshFields);
+  let connectSeq = 0;
+  kindSelect.addEventListener("change", () => {
+    connectSeq++;
+    refreshFields();
+  });
   refreshFields();
 
   const connectBtn = btn("Connect & Discover Models", "btn btn-sm btn-primary", () => {
@@ -635,17 +639,21 @@ export async function renderOnboardingBody(
       setErr("Enter your Gemini Enterprise App / Engine ID.");
       return;
     }
+    const seq = ++connectSeq;
+    const reqKind = selectedKind;
+    const reqPresetId = selectedPresetId;
     connectBtn.disabled = true;
+    kindSelect.disabled = true;
     void (async () => {
       try {
         let normalizedBaseUrl = baseUrlInput.value;
-        if (selectedKind === "custom") {
+        if (reqKind === "custom") {
           normalizedBaseUrl = normalizeProviderBaseUrl(baseUrlInput.value);
           baseUrlInput.value = normalizedBaseUrl;
         }
 
         const prep =
-          selectedKind === "enterprise"
+          reqKind === "enterprise"
             ? await rpc.onboardingPrepare({
                 sessionId,
                 kind: "enterprise",
@@ -655,13 +663,14 @@ export async function renderOnboardingBody(
               })
             : await rpc.onboardingPrepare({
                 sessionId,
-                kind: selectedKind,
-                presetId: selectedPresetId,
+                kind: reqKind,
+                presetId: reqPresetId,
                 apiKey: apiKeyInput.value,
                 baseUrl: normalizedBaseUrl,
                 serviceAccountJson: saArea.value,
                 project: projectInput.value,
               });
+        if (seq !== connectSeq || !body.isConnected) return;
 
         let models: string[] = [];
         let discoverErr = "";
@@ -671,6 +680,7 @@ export async function renderOnboardingBody(
         } catch (err) {
           discoverErr = formatError(err);
         }
+        if (seq !== connectSeq || !body.isConnected) return;
 
         clearNode(modelStepWrap);
         modelStepWrap.appendChild(el("hr", { className: "border-secondary" }));
@@ -826,9 +836,14 @@ export async function renderOnboardingBody(
           );
         }
       } catch (e) {
-        setErr(formatError(e));
+        if (seq === connectSeq && body.isConnected) {
+          setErr(formatError(e));
+        }
       } finally {
-        connectBtn.disabled = false;
+        if (seq === connectSeq) {
+          connectBtn.disabled = false;
+          kindSelect.disabled = false;
+        }
       }
     })();
   });

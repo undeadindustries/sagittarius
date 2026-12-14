@@ -107,6 +107,16 @@ class FakeNode {
     }
     return child;
   }
+  replaceChild(next, prev) {
+    const idx = this.childNodes.indexOf(prev);
+    if (idx >= 0) {
+      if (next.parentNode) next.parentNode.removeChild(next);
+      prev.parentNode = null;
+      next.parentNode = this;
+      this.childNodes[idx] = next;
+    }
+    return prev;
+  }
   remove() {
     if (this.parentNode) {
       this.parentNode.removeChild(this);
@@ -389,6 +399,76 @@ test("RightPanel Files tab renders a close button, closes cleanly, hides compani
     assert.equal(panel.isCollapsed(), false);
     assert.equal(panel.getActiveTabId(), FILES_TAB_ID);
     assert.equal(panel.getTreeSlot().hidden, false);
+  } finally {
+    restore();
+  }
+});
+
+test("RightPanel reconciles tabs, close buttons, and breadcrumbs in place across dirty/blur updates", async () => {
+  const restore = installFakeDom();
+  try {
+    const { RightPanel } = await import("../src/right_panel.ts");
+    const shell = document.createElement("div");
+    const nav = document.createElement("nav");
+    nav.clientWidth = 296;
+    shell.appendChild(nav);
+
+    const panel = new RightPanel(shell, { isMac: true });
+
+    const tabAId = fileTabId("src/pkg/a.ts");
+    const tabBId = fileTabId("src/pkg/b.ts");
+    panel.openBodyTab(
+      {
+        id: tabAId,
+        kind: "file",
+        title: "a.ts",
+        path: "src/pkg/a.ts",
+        preview: false,
+        closable: true,
+        dirty: true,
+      },
+      makeStubController(tabAId, "a.ts"),
+      false,
+    );
+    panel.openBodyTab(
+      {
+        id: tabBId,
+        kind: "file",
+        title: "b.ts",
+        path: "src/pkg/b.ts",
+        preview: true,
+        closable: true,
+        dirty: false,
+      },
+      makeStubController(tabBId, "b.ts"),
+      false,
+    );
+
+    const root = panel.getElement();
+    const tabABtnBefore = root.querySelector(`[data-tab-id="${tabAId}"]`);
+    const tabBBtnBefore = root.querySelector(`[data-tab-id="${tabBId}"]`);
+    const closeBtnsBefore = root.querySelectorAll(".sag-rpanel-tab-close");
+    const crumbsBefore = root.querySelectorAll(".sag-breadcrumb-btn");
+    assert.ok(tabABtnBefore && tabBBtnBefore);
+    assert.equal(closeBtnsBefore.length, 2);
+    assert.ok(crumbsBefore.length >= 2);
+
+    // Simulate blur-triggered autosave clearing dirty state on tab A and pinning tab B.
+    panel.setTabDirty(tabAId, false);
+    panel.pinTab(tabBId);
+
+    const tabABtnAfter = root.querySelector(`[data-tab-id="${tabAId}"]`);
+    const tabBBtnAfter = root.querySelector(`[data-tab-id="${tabBId}"]`);
+    const closeBtnsAfter = root.querySelectorAll(".sag-rpanel-tab-close");
+    const crumbsAfter = root.querySelectorAll(".sag-breadcrumb-btn");
+
+    assert.equal(tabABtnAfter, tabABtnBefore, "tab A button must stay mounted in place");
+    assert.equal(tabBBtnAfter, tabBBtnBefore, "tab B button must stay mounted in place");
+    assert.equal(closeBtnsAfter[0], closeBtnsBefore[0], "tab A close button must not detach");
+    assert.equal(closeBtnsAfter[1], closeBtnsBefore[1], "tab B close button must not detach");
+    assert.equal(crumbsAfter[0], crumbsBefore[0], "breadcrumb buttons must not detach on unchanged path");
+    assert.equal(crumbsAfter[1], crumbsBefore[1], "folder breadcrumb button must stay mounted");
+    assert.equal(root.querySelectorAll(".sag-rpanel-dirty-dot").length, 0);
   } finally {
     restore();
   }

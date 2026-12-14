@@ -34,7 +34,7 @@ import {
   renderRemoteBrowseBody,
   renderRemoteHostsBody,
 } from "./dialogs_remote.ts";
-import { btn, clearNode, el, formatError, shortPath } from "./dom.ts";
+import { btn, clearNode, el, formatError, setTextIfChanged, shortPath } from "./dom.ts";
 import {
   formatProviderModelLabel,
   projectWorkspaceKey,
@@ -135,6 +135,7 @@ export class DialogController {
   private readonly bodyEl: HTMLElement;
   private workspace: WorkspaceController | null = null;
   private settingsShell: SettingsTabShellHandle | null = null;
+  private openSeq = 0;
 
   constructor() {
     this.titleEl = el("h2", { id: "sag-modal-title", className: "h6 mb-0 fw-semibold" });
@@ -204,6 +205,7 @@ export class DialogController {
   }
 
   public close(): void {
+    this.openSeq++;
     this.resetHeaderContext();
     if (this.dialogEl.open) {
       this.dialogEl.close();
@@ -214,6 +216,7 @@ export class DialogController {
     const ws = this.workspace;
     if (!ws) return;
 
+    const seq = ++this.openSeq;
     this.resetHeaderContext();
     clearNode(this.bodyEl);
     this.bodyEl.appendChild(
@@ -240,6 +243,26 @@ export class DialogController {
       return true;
     };
 
+    const runAsync = (render: (pane: HTMLElement) => Promise<void>): void => {
+      const pane = el("div");
+      pane.appendChild(
+        el("div", { className: "text-secondary small py-2", text: "Loading..." }),
+      );
+      clearNode(this.bodyEl);
+      this.bodyEl.appendChild(pane);
+      void render(pane).catch((err: unknown) => {
+        if (seq !== this.openSeq || !pane.isConnected) return;
+        clearNode(pane);
+        pane.appendChild(
+          el("div", {
+            className: "alert alert-danger small mb-0",
+            attrs: { role: "alert" },
+            text: formatError(err),
+          }),
+        );
+      });
+    };
+
     const settingsTarget = dialogNameToSettingsTab(name);
     this.dialogEl.classList.toggle("sag-dialog-wide", settingsTarget !== null);
 
@@ -263,24 +286,24 @@ export class DialogController {
       case "onboarding":
         this.titleEl.textContent = "First-Run Provider Setup";
         if (requireSession()) {
-          void renderOnboardingBody(this.bodyEl, sid, ws, () => this.close());
+          runAsync((pane) => renderOnboardingBody(pane, sid, ws, () => this.close()));
         }
         break;
       case "model-picker":
         this.titleEl.textContent = "Switch Active Model";
         if (requireSession()) {
-          void this.renderModelPicker(sid, ws);
+          runAsync((pane) => this.renderModelPicker(pane, sid, ws, seq));
         }
         break;
       case "bgproc":
         this.titleEl.textContent = "Background Processes";
         if (requireSession()) {
-          void this.renderBgProc(sid);
+          runAsync((pane) => this.renderBgProc(pane, sid, seq));
         }
         break;
       case "sessions":
         this.titleEl.textContent = "Resume or Switch Session";
-        void this.renderSessions(ws);
+        runAsync((pane) => this.renderSessions(pane, ws, seq));
         break;
       case "new-project":
         this.titleEl.textContent = "Create New Workspace";
@@ -288,12 +311,14 @@ export class DialogController {
         break;
       case "remote-browse":
         this.titleEl.textContent = "Open Remote Project (SSH)";
-        void renderRemoteBrowseBody(
-          this.bodyEl,
-          ws,
-          ws.getPendingBrowseHostId(),
-          () => this.close(),
-          ws.consumePendingBrowseTemporary(),
+        runAsync((pane) =>
+          renderRemoteBrowseBody(
+            pane,
+            ws,
+            ws.getPendingBrowseHostId(),
+            () => this.close(),
+            ws.consumePendingBrowseTemporary(),
+          ),
         );
         break;
     }
@@ -340,6 +365,7 @@ export class DialogController {
               onOpenTab: (t) => {
                 void shell.selectTab(t);
               },
+              onRegisterUnsavedGuard: (fn) => shell.registerUnsavedGuard(fn),
               onNotify,
               onModelsChanged: () => {
                 void ws.notifyProvidersChanged();
@@ -657,11 +683,14 @@ export class DialogController {
   }
 
   private async renderModelPicker(
+    pane: HTMLElement,
     sessionId: string,
     ws: WorkspaceController,
+    seq: number,
   ): Promise<void> {
-    clearNode(this.bodyEl);
     const data = await rpc.modelsList(sessionId);
+    if (seq !== this.openSeq || !pane.isConnected) return;
+    clearNode(pane);
     let scope: "global" | "project" = data.projectAvailable ? "project" : "global";
 
     const scopeContainer = el("div");
@@ -816,7 +845,7 @@ export class DialogController {
         chosen.activate();
       }
     });
-    this.bodyEl.append(
+    pane.append(
       scopeContainer,
       warnBox,
       el("label", { className: "visually-hidden", text: "Filter models", attrs: { for: filterId } }),
@@ -827,16 +856,34 @@ export class DialogController {
     filterInput.focus();
   }
 
-  private async renderBgProc(sessionId: string): Promise<void> {
-    clearNode(this.bodyEl);
+  private async renderBgProc(
+    pane: HTMLElement,
+    sessionId: string,
+    seq: number,
+  ): Promise<void> {
+    clearNode(pane);
     const container = el("div");
-    this.bodyEl.appendChild(container);
+    pane.appendChild(container);
+
+    interface BgProcRowRefs {
+      rowEl: HTMLElement;
+      statusBadge: HTMLElement;
+      startedEl: HTMLElement;
+      commandEl: HTMLElement;
+      logPathEl: HTMLElement;
+      logsBtn: HTMLButtonElement;
+      killBtn: HTMLButtonElement;
+      killing: boolean;
+    }
 
     let selectedPid = 0;
     let latestProcs: BgProcItem[] = [];
-    let renderedOutputPid = 0;
+    let lastRenderedPid = 0;
+    let lastRenderedOutput = "";
     let outputPreEl: HTMLPreElement | null = null;
     let pollInFlight = false;
+    let pendingRefresh = false;
+    const rowMap = new Map<number, BgProcRowRefs>();
 
     const flashBox = el("div");
     const filterId = "bgproc-filter";
@@ -856,9 +903,17 @@ export class DialogController {
         void refresh();
       }),
     ]);
-    const listBox = el("div");
+    const emptyMsgEl = el("p", {
+      className: "text-secondary small",
+    });
+    emptyMsgEl.hidden = true;
+    const listEl = el("div", { className: "list-group mb-3" });
+    listEl.hidden = true;
+    const listBox = el("div", undefined, [emptyMsgEl, listEl]);
     const outputBox = el("div");
     container.append(flashBox, toolbar, listBox, outputBox);
+
+    const isAlive = (): boolean => seq === this.openSeq && container.isConnected;
 
     const setFlash = (msg: string, isErr = false): void => {
       clearNode(flashBox);
@@ -871,15 +926,90 @@ export class DialogController {
       );
     };
 
+    const clearRows = (): void => {
+      for (const refs of rowMap.values()) {
+        refs.rowEl.remove();
+      }
+      rowMap.clear();
+    };
+
+    const createRowRefs = (p: BgProcItem): BgProcRowRefs => {
+      const statusBadge = el("span", {
+        className: p.status === "running" ? "badge text-bg-success" : "badge text-bg-secondary",
+        text: p.status === "running" ? "running" : `exited (${p.exitCode})`,
+      });
+      const startedEl = el("span", {
+        className: "small text-secondary font-monospace",
+      });
+      const commandEl = el("div", {
+        className: "small font-monospace text-truncate mt-1",
+        text: p.command,
+        title: p.command,
+      });
+      const logPathEl = el("div", {
+        className: "small text-secondary font-monospace text-truncate",
+      });
+      const logsBtn = btn(
+        "Logs",
+        selectedPid === p.pid ? "btn btn-sm btn-info" : "btn btn-sm btn-outline-light",
+        () => {
+          selectedPid = p.pid;
+          renderList();
+          void refresh();
+        },
+      );
+      const refs: BgProcRowRefs = {
+        rowEl: el("div"),
+        statusBadge,
+        startedEl,
+        commandEl,
+        logPathEl,
+        logsBtn,
+        killBtn: el("button"),
+        killing: false,
+      };
+      const killBtn = btn("Kill", "btn btn-sm btn-outline-danger", () => {
+        if (refs.killing) return;
+        refs.killing = true;
+        killBtn.disabled = true;
+        void rpc
+          .bgProcKill(sessionId, p.pid)
+          .then(() => refresh(`Terminated PID ${p.pid}.`))
+          .catch((e) => {
+            refs.killing = false;
+            killBtn.disabled = false;
+            setFlash(formatError(e), true);
+          });
+      });
+      refs.killBtn = killBtn;
+      refs.rowEl = el(
+        "div",
+        {
+          className:
+            "list-group-item bg-dark text-light border-secondary d-flex justify-content-between align-items-start gap-2",
+        },
+        [
+          el("div", { className: "min-w-0" }, [
+            el("div", { className: "d-flex flex-wrap align-items-center gap-2" }, [
+              el("code", { className: "text-info", text: `PID ${p.pid}` }),
+              statusBadge,
+              startedEl,
+            ]),
+            commandEl,
+            logPathEl,
+          ]),
+          el("div", { className: "d-flex gap-1 flex-shrink-0" }, [logsBtn, killBtn]),
+        ],
+      );
+      return refs;
+    };
+
     const renderList = (): void => {
-      clearNode(listBox);
       if (latestProcs.length === 0) {
-        listBox.appendChild(
-          el("p", {
-            className: "text-secondary small",
-            text: "No background processes in this session.",
-          }),
-        );
+        clearRows();
+        listEl.hidden = true;
+        setTextIfChanged(emptyMsgEl, "No background processes in this session.");
+        emptyMsgEl.hidden = false;
         return;
       }
 
@@ -894,99 +1024,102 @@ export class DialogController {
       });
 
       if (filtered.length === 0) {
-        listBox.appendChild(
-          el("p", {
-            className: "text-secondary small",
-            text: "No background processes match filter.",
-          }),
-        );
+        clearRows();
+        listEl.hidden = true;
+        setTextIfChanged(emptyMsgEl, "No background processes match filter.");
+        emptyMsgEl.hidden = false;
         return;
       }
 
-      const nowMs = Date.now();
-      const list = el("div", { className: "list-group mb-3" });
-      for (const p of filtered) {
-        const isSelected = selectedPid === p.pid;
-        list.appendChild(
-          el(
-            "div",
-            {
-              className:
-                "list-group-item bg-dark text-light border-secondary d-flex justify-content-between align-items-start gap-2",
-            },
-            [
-              el("div", { className: "min-w-0" }, [
-                el("div", { className: "d-flex flex-wrap align-items-center gap-2" }, [
-                  el("code", { className: "text-info", text: `PID ${p.pid}` }),
-                  el("span", {
-                    className:
-                      p.status === "running"
-                        ? "badge text-bg-success"
-                        : "badge text-bg-secondary",
-                    text: p.status === "running" ? "running" : `exited (${p.exitCode})`,
-                  }),
-                  ...(p.startedAt
-                    ? [
-                        el("span", {
-                          className: "small text-secondary font-monospace",
-                          text: formatBgStartedAt(p.startedAt, p.status, nowMs),
-                          title: p.startedAt,
-                        }),
-                      ]
-                    : []),
-                ]),
-                el("div", {
-                  className: "small font-monospace text-truncate mt-1",
-                  text: p.command,
-                  title: p.command,
-                }),
-                ...(p.logPath
-                  ? [
-                      el("div", {
-                        className: "small text-secondary font-monospace text-truncate",
-                        text: p.logPath,
-                        title: p.logPath,
-                      }),
-                    ]
-                  : []),
-              ]),
-              el("div", { className: "d-flex gap-1 flex-shrink-0" }, [
-                btn(
-                  "Logs",
-                  isSelected ? "btn btn-sm btn-info" : "btn btn-sm btn-outline-light",
-                  () => {
-                    selectedPid = p.pid;
-                    void refresh();
-                  },
-                ),
-                ...(p.status === "running"
-                  ? [
-                      btn("Kill", "btn btn-sm btn-outline-danger", () => {
-                        void rpc
-                          .bgProcKill(sessionId, p.pid)
-                          .then(() => refresh(`Terminated PID ${p.pid}.`))
-                          .catch((e) => setFlash(formatError(e), true));
-                      }),
-                    ]
-                  : []),
-              ]),
-            ],
-          ),
-        );
+      emptyMsgEl.hidden = true;
+      listEl.hidden = false;
+
+      const visiblePids = new Set<number>(filtered.map((p) => p.pid));
+      for (const [pid, refs] of rowMap.entries()) {
+        if (!visiblePids.has(pid)) {
+          refs.rowEl.remove();
+          rowMap.delete(pid);
+        }
       }
-      listBox.appendChild(list);
+
+      const nowMs = Date.now();
+      for (let i = 0; i < filtered.length; i++) {
+        const p = filtered[i];
+        if (!p) continue;
+        let refs = rowMap.get(p.pid);
+        if (!refs) {
+          refs = createRowRefs(p);
+          rowMap.set(p.pid, refs);
+          listEl.appendChild(refs.rowEl);
+        } else if (listEl.children[i] !== refs.rowEl) {
+          listEl.insertBefore(refs.rowEl, listEl.children[i] ?? null);
+        }
+
+        const isRunning = p.status === "running";
+        const badgeCls = isRunning ? "badge text-bg-success" : "badge text-bg-secondary";
+        if (refs.statusBadge.className !== badgeCls) {
+          refs.statusBadge.className = badgeCls;
+        }
+        setTextIfChanged(refs.statusBadge, isRunning ? "running" : `exited (${p.exitCode})`);
+
+        if (p.startedAt) {
+          refs.startedEl.hidden = false;
+          setTextIfChanged(refs.startedEl, formatBgStartedAt(p.startedAt, p.status, nowMs));
+          if (refs.startedEl.title !== p.startedAt) {
+            refs.startedEl.title = p.startedAt;
+          }
+        } else {
+          refs.startedEl.hidden = true;
+        }
+
+        setTextIfChanged(refs.commandEl, p.command);
+        if (refs.commandEl.title !== p.command) {
+          refs.commandEl.title = p.command;
+        }
+
+        if (p.logPath) {
+          refs.logPathEl.hidden = false;
+          setTextIfChanged(refs.logPathEl, p.logPath);
+          if (refs.logPathEl.title !== p.logPath) {
+            refs.logPathEl.title = p.logPath;
+          }
+        } else {
+          refs.logPathEl.hidden = true;
+        }
+
+        const logsCls = selectedPid === p.pid ? "btn btn-sm btn-info" : "btn btn-sm btn-outline-light";
+        if (refs.logsBtn.className !== logsCls) {
+          refs.logsBtn.className = logsCls;
+        }
+
+        refs.killBtn.hidden = !isRunning;
+        if (!isRunning) {
+          refs.killing = false;
+        }
+        refs.killBtn.disabled = !isRunning || refs.killing;
+      }
     };
 
     const renderOutput = (pid: number, text: string): void => {
       if (pid <= 0) {
         clearNode(outputBox);
-        renderedOutputPid = 0;
+        lastRenderedPid = 0;
+        lastRenderedOutput = "";
         outputPreEl = null;
         return;
       }
       const display = text || "(empty output)";
-      if (renderedOutputPid === pid && outputPreEl && outputPreEl.isConnected) {
+      if (
+        lastRenderedPid === pid &&
+        lastRenderedOutput === display &&
+        outputPreEl &&
+        outputPreEl.isConnected
+      ) {
+        return;
+      }
+      if (lastRenderedPid === pid && outputPreEl && outputPreEl.isConnected) {
         renderAnsiInto(outputPreEl, display);
+        lastRenderedOutput = display;
         return;
       }
       clearNode(outputBox);
@@ -994,7 +1127,8 @@ export class DialogController {
         className: "sag-pty-screen font-monospace",
       });
       renderAnsiInto(outputPreEl, display);
-      renderedOutputPid = pid;
+      lastRenderedPid = pid;
+      lastRenderedOutput = display;
       outputBox.appendChild(
         el("section", undefined, [
           el("h3", { className: "h6 small text-secondary", text: `Tail Log: PID ${pid}` }),
@@ -1007,27 +1141,36 @@ export class DialogController {
       if (flash !== undefined) {
         setFlash(flash, isErr);
       }
-      if (pollInFlight) return;
+      if (pollInFlight) {
+        pendingRefresh = true;
+        return;
+      }
       pollInFlight = true;
       try {
         const data = await rpc.bgProcList(sessionId);
-        if (!container.isConnected) return;
+        if (!isAlive()) return;
         latestProcs = data.processes;
         this.workspace?.noteBgProcs(sessionId, data.processes);
         renderList();
-        if (selectedPid > 0) {
-          const out = await rpc.bgProcOutput(sessionId, selectedPid);
-          if (!container.isConnected) return;
-          renderOutput(selectedPid, out.output);
+        const targetPid = selectedPid;
+        if (targetPid > 0) {
+          const out = await rpc.bgProcOutput(sessionId, targetPid);
+          if (!isAlive()) return;
+          if (targetPid !== selectedPid) return;
+          renderOutput(targetPid, out.output);
         } else {
           renderOutput(0, "");
         }
       } catch (e) {
-        if (container.isConnected) {
+        if (isAlive()) {
           setFlash(formatError(e), true);
         }
       } finally {
         pollInFlight = false;
+        if (pendingRefresh && isAlive()) {
+          pendingRefresh = false;
+          void refresh();
+        }
       }
     };
 
@@ -1041,7 +1184,7 @@ export class DialogController {
       }
     };
     pollTimer = window.setInterval(() => {
-      if (!container.isConnected) {
+      if (!isAlive()) {
         stopPolling();
         return;
       }
@@ -1066,8 +1209,12 @@ export class DialogController {
     await refresh();
   }
 
-  private async renderSessions(ws: WorkspaceController): Promise<void> {
-    clearNode(this.bodyEl);
+  private async renderSessions(
+    pane: HTMLElement,
+    ws: WorkspaceController,
+    seq: number,
+  ): Promise<void> {
+    clearNode(pane);
 
     const flashBox = el("div");
     const filterId = "sess-pick-filter";
@@ -1090,7 +1237,7 @@ export class DialogController {
       className: "mt-3 pt-3 border-top border-secondary",
     });
 
-    this.bodyEl.append(
+    pane.append(
       flashBox,
       el("label", { className: "visually-hidden", text: "Filter sessions", attrs: { for: filterId } }),
       filter,
@@ -1356,12 +1503,22 @@ export class DialogController {
     const reloadData = async (flash = "", isErr = false, isInitial = false): Promise<void> => {
       showFlash(flash, isErr);
       await ws.refreshLists();
-      sessions = ws.getSessionSummaries();
+      if (seq !== this.openSeq || !pane.isConnected) return;
       const activeRoot = ws.getActiveRoot();
       const activeHostId = ws.getActiveHostId();
+      const windowMode =
+        document.querySelector?.("[data-window-mode]")?.getAttribute("data-window-mode") ?? "all";
+      const allSessions = ws.getSessionSummaries();
+      sessions =
+        windowMode === "project" && activeRoot
+          ? allSessions.filter(
+              (s) => s.root === activeRoot && (s.hostId ?? "") === activeHostId,
+            )
+          : allSessions;
       if (activeRoot) {
         try {
           const res = await rpc.sessionList(projectWorkspaceKey(activeHostId, activeRoot), "");
+          if (seq !== this.openSeq || !pane.isConnected) return;
           checkpoints = res.checkpoints ?? [];
         } catch {
           checkpoints = [];
@@ -1414,6 +1571,7 @@ export class DialogController {
     });
 
     await reloadData("", false, true);
+    if (seq !== this.openSeq || !pane.isConnected) return;
     filter.focus();
   }
 

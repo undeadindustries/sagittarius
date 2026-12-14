@@ -90,6 +90,8 @@ export class ChangesTab implements PanelBodyTab {
   private expandSeq = 0;
 
   private source: ChangesSource = "session";
+  private loadedSource: ChangesSource | null = null;
+  private activeDiffKey: string | null = null;
   private groupBy: ChangesGroupBy = "file";
   private viewMode: DiffViewMode = "unified";
   private filterText = "";
@@ -150,7 +152,9 @@ export class ChangesTab implements PanelBodyTab {
     this.worktreeTruncated = false;
     this.selectedPath = null;
     this.selectedTurn = null;
+    this.loadedSource = null;
     this.activeDiff = null;
+    this.activeDiffKey = null;
     this.activeWorktreeFile = null;
     this.activeHunkIndex = -1;
     this.expandedGaps = {};
@@ -312,6 +316,7 @@ export class ChangesTab implements PanelBodyTab {
   public dispose(): void {
     this.mounted = false;
     this.active = false;
+    this.dirtyData = true;
     this.diffView.dispose();
     this.rootEl = null;
   }
@@ -327,17 +332,23 @@ export class ChangesTab implements PanelBodyTab {
     const capturedTarget = this.pendingTarget;
     this.pendingTarget = null;
 
+    const hasPriorList = this.loadedSource === mySource;
+    const prevSelectedPath = this.selectedPath;
+
     this.dirtyData = false;
-    this.loadingList = true;
     this.listError = null;
     this.hostUpgradeMessage = null;
-    this.renderHeader();
-    this.renderList();
+    if (!hasPriorList) {
+      this.loadingList = true;
+      this.renderHeader();
+      this.renderList();
+    }
 
     try {
       if (mySource === "session") {
         const res = await this.client.list();
         if (!res || myListSeq !== this.listSeq || this.source !== "session") return;
+        this.loadedSource = "session";
         this.snapshotsEnabled = res.enabled;
         this.files = res.files ?? [];
         this.turns = res.turns ?? [];
@@ -352,6 +363,7 @@ export class ChangesTab implements PanelBodyTab {
       } else {
         const res = await this.client.gitDiff();
         if (!res || myListSeq !== this.listSeq || this.source !== "worktree") return;
+        this.loadedSource = "worktree";
         this.worktreeIsRepo = res.isRepo;
         this.worktreeFiles = res.files ?? [];
         this.worktreeTruncated = Boolean(res.truncated);
@@ -363,9 +375,19 @@ export class ChangesTab implements PanelBodyTab {
         this.selectedPath = reconcileSelectedPath(this.selectedPath, visible);
         this.activeWorktreeFile =
           this.worktreeFiles.find((f) => f.path === this.selectedPath) ?? null;
-        this.expandedGaps = {};
-        this.activeHunkIndex =
-          this.activeWorktreeFile?.hunks && this.activeWorktreeFile.hunks.length > 0 ? 0 : -1;
+        const sameFile =
+          hasPriorList && this.selectedPath !== null && this.selectedPath === prevSelectedPath;
+        const hunkCount = this.activeWorktreeFile?.hunks?.length ?? 0;
+        if (!sameFile) {
+          this.expandedGaps = {};
+          this.activeHunkIndex = hunkCount > 0 ? 0 : -1;
+        } else if (hunkCount === 0) {
+          this.activeHunkIndex = -1;
+        } else if (this.activeHunkIndex < 0) {
+          this.activeHunkIndex = 0;
+        } else if (this.activeHunkIndex >= hunkCount) {
+          this.activeHunkIndex = hunkCount - 1;
+        }
         this.loadingList = false;
         this.renderAll();
       }
@@ -444,32 +466,50 @@ export class ChangesTab implements PanelBodyTab {
     const reqPath = this.selectedPath;
     if (!reqPath || !this.snapshotsEnabled) {
       this.activeDiff = null;
+      this.activeDiffKey = null;
       this.activeHunkIndex = -1;
       this.expandedGaps = {};
       this.loadingDiff = false;
       this.renderDetail();
       return;
     }
-    // Clear stale diff immediately so wrong-file hunks and actions are never shown.
-    this.activeDiff = null;
-    this.activeHunkIndex = -1;
-    this.expandedGaps = {};
-    this.loadingDiff = true;
-    this.conflictPath = null;
-    this.renderDetail();
+
+    const mode =
+      this.groupBy === "turn" && this.selectedTurn !== null ? "turn" : "session";
+    const turn = mode === "turn" && this.selectedTurn !== null ? this.selectedTurn : undefined;
+    const diffKey = `${reqPath}\x1f${mode}\x1f${turn ?? ""}`;
+    const isSameDiff = this.activeDiff !== null && this.activeDiffKey === diffKey;
+
+    if (!isSameDiff) {
+      // Clear stale diff immediately so wrong-file hunks and actions are never shown.
+      this.activeDiff = null;
+      this.activeDiffKey = null;
+      this.activeHunkIndex = -1;
+      this.expandedGaps = {};
+      this.loadingDiff = true;
+      this.conflictPath = null;
+      this.renderDetail();
+    }
 
     try {
-      const mode =
-        this.groupBy === "turn" && this.selectedTurn !== null ? "turn" : "session";
-      const turn = mode === "turn" && this.selectedTurn !== null ? this.selectedTurn : undefined;
       const diffRes = await this.client.diff(reqPath, mode, turn);
       if (!diffRes || myDiffSeq !== this.diffSeq || this.source !== "session" || this.selectedPath !== reqPath) {
         return;
       }
+      const preserveView = isSameDiff && this.activeDiff?.path === diffRes.path;
       this.activeDiff = diffRes;
-      this.expandedGaps = {};
+      this.activeDiffKey = diffKey;
       const hunkCount = diffRes.hunks?.length ?? 0;
-      this.activeHunkIndex = hunkCount > 0 ? 0 : -1;
+      if (!preserveView) {
+        this.expandedGaps = {};
+        this.activeHunkIndex = hunkCount > 0 ? 0 : -1;
+      } else if (hunkCount === 0) {
+        this.activeHunkIndex = -1;
+      } else if (this.activeHunkIndex < 0) {
+        this.activeHunkIndex = 0;
+      } else if (this.activeHunkIndex >= hunkCount) {
+        this.activeHunkIndex = hunkCount - 1;
+      }
       this.loadingDiff = false;
       this.renderDetail();
 
@@ -481,6 +521,7 @@ export class ChangesTab implements PanelBodyTab {
       if (myDiffSeq !== this.diffSeq) return;
       this.loadingDiff = false;
       this.activeDiff = null;
+      this.activeDiffKey = null;
       if (err instanceof ChangesHostUpgradeError) {
         this.hostUpgradeMessage = err.message;
       } else {
@@ -651,11 +692,19 @@ export class ChangesTab implements PanelBodyTab {
   }
 
   private async performUndoReject(entry: RejectUndoEntry): Promise<void> {
+    if (this.undoStack[this.undoStack.length - 1]?.seq !== entry.seq) {
+      this.cb.onShowToast("Undo the most recent rejection first.", true);
+      return;
+    }
     // Undo seqs are session-scoped; setContext clears undoStack, so abort if
     // the session changed while the dirty-editor prompt was open.
     const epoch = this.client.getEpoch();
     if (!(await this.guardCleanEditors(entry.paths))) return;
     if (this.client.getEpoch() !== epoch) return;
+    if (this.undoStack[this.undoStack.length - 1]?.seq !== entry.seq) {
+      this.cb.onShowToast("Undo the most recent rejection first.", true);
+      return;
+    }
     try {
       const res = await this.client.undo(entry.seq, entry.count);
       if (!res || this.client.getEpoch() !== epoch) return;

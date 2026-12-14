@@ -1046,6 +1046,7 @@ func (h *appHooks) AddMemory(ctx context.Context, text string, scope config.Sett
 	if err != nil {
 		return "", err
 	}
+	h.app.runner.InvalidatePendingMemoryCompact(scope)
 	if err := h.ReloadSystemInstruction(ctx); err != nil {
 		return "", fmt.Errorf("memory saved to %s, but reload failed: %w", result.Path, err)
 	}
@@ -1085,6 +1086,7 @@ func (h *appHooks) RemoveMemory(ctx context.Context, index int) (string, error) 
 	if err != nil {
 		return "", err
 	}
+	h.app.runner.InvalidatePendingMemoryCompactIfStale()
 	if err := h.ReloadSystemInstruction(ctx); err != nil {
 		return "", fmt.Errorf("removed %q, but reload failed: %w", removed, err)
 	}
@@ -1309,7 +1311,23 @@ func (h *appHooks) ReloadHooks(ctx context.Context) (string, error) {
 		return "", fmt.Errorf("runner not active")
 	}
 	wd := h.app.runner.WorkDir()
-	docs, err := config.LoadDocuments(wd)
+	hostID := ""
+	if h.app.docs != nil {
+		hostID = strings.TrimSpace(h.app.docs.HostID())
+	}
+	host := h.app.runner.Host()
+	if hostID == "" && host != nil {
+		if info, err := host.Info(ctx); err == nil {
+			hostID = strings.TrimSpace(info.HostID)
+		}
+	}
+	var projectFS config.ProjectFS
+	if host != nil {
+		if _, isLocalDefault := host.(tools.LocalHost); !isLocalDefault || hostID != "" {
+			projectFS = host
+		}
+	}
+	docs, err := config.LoadDocumentsWithHost(wd, hostID, projectFS)
 	if err != nil {
 		return "", fmt.Errorf("load settings documents: %w", err)
 	}
@@ -1328,20 +1346,26 @@ func (h *appHooks) ReloadHooks(ctx context.Context) (string, error) {
 	return "Lifecycle hooks reloaded from settings.", nil
 }
 
-func (h *appHooks) TestHook(ctx context.Context, name string) (string, error) {
-	if h.app == nil || h.app.runner == nil {
+// TestHookMatch executes one lifecycle hook for manual testing, using optional
+// event, source, and command filters to disambiguate colliding hook names.
+func (a *App) TestHookMatch(ctx context.Context, name, event, source, command string) (string, error) {
+	if a == nil || a.runner == nil {
 		return "", fmt.Errorf("runner not active")
 	}
-	reg := h.app.runner.HooksRegistry()
+	reg := a.runner.HooksRegistry()
 	if reg == nil {
 		return "", fmt.Errorf("hooks registry not active")
 	}
-	wd := h.app.runner.WorkDir()
-	sessID := h.app.runner.CurrentSessionID()
-	transcriptPath := h.app.runner.SessionFilePath()
-	turnIndex := h.app.runner.TurnCounter()
-	input := hooks.NewHookInput(sessID, transcriptPath, wd, hooks.EventBeforeAgent, turnIndex)
-	res, err := reg.ExecuteTestHook(ctx, name, input)
+	wd := a.runner.WorkDir()
+	sessID := a.runner.CurrentSessionID()
+	transcriptPath := a.runner.SessionFilePath()
+	turnIndex := a.runner.TurnCounter()
+	evtName := hooks.EventBeforeAgent
+	if trimmed := strings.TrimSpace(event); trimmed != "" {
+		evtName = hooks.HookEventName(trimmed)
+	}
+	input := hooks.NewHookInput(sessID, transcriptPath, wd, evtName, turnIndex)
+	res, err := reg.ExecuteTestHookMatch(ctx, name, event, source, command, input)
 	if err != nil {
 		return "", err
 	}
@@ -1351,11 +1375,21 @@ func (h *appHooks) TestHook(ctx context.Context, name string) (string, error) {
 	return fmt.Sprintf("Hook %q succeeded (exit code 0):\nStdout: %s", res.HookConfig.Key(), res.Stdout), nil
 }
 
-func (h *appHooks) TrustHook(name string) error {
-	if h.app == nil || h.app.runner == nil || h.app.runner.HooksRegistry() == nil {
+// TrustHookMatch records a lifecycle hook in the workspace trust store, using
+// optional event, source, and command filters to disambiguate colliding names.
+func (a *App) TrustHookMatch(name, event, source, command string) error {
+	if a == nil || a.runner == nil || a.runner.HooksRegistry() == nil {
 		return fmt.Errorf("hooks registry not active")
 	}
-	return h.app.runner.HooksRegistry().TrustNamed(name)
+	return a.runner.HooksRegistry().TrustHookMatch(name, event, source, command)
+}
+
+func (h *appHooks) TestHook(ctx context.Context, name string) (string, error) {
+	return h.app.TestHookMatch(ctx, name, "", "", "")
+}
+
+func (h *appHooks) TrustHook(name string) error {
+	return h.app.TrustHookMatch(name, "", "", "")
 }
 
 func (h *appHooks) TrustAllHooks() error {

@@ -1,4 +1,4 @@
-import { clearNode, el, formatError } from "./dom.ts";
+import { clearNode, el, formatError, setTextIfChanged } from "./dom.ts";
 import { renderEntryIcon, renderPanelIcon } from "./file_icons.ts";
 import { joinRelPath, parentDirRel, splitBaseAndExt, validateEntryName } from "./file_naming.ts";
 import type { WorkspaceFSClient } from "./fs_client.ts";
@@ -29,6 +29,24 @@ export interface FileTreeCallbacks {
   onDirsRefreshed?(): void;
 }
 
+interface StatusRowRefs {
+  textEl: HTMLSpanElement;
+  retryBtn: HTMLButtonElement | null;
+  rowPath: string;
+}
+
+interface EntryRowRefs {
+  chevronSlot: HTMLSpanElement;
+  iconSlot: HTMLSpanElement;
+  nameEl: HTMLSpanElement;
+  hoverActions: HTMLSpanElement;
+  newFileBtn: HTMLButtonElement;
+  newFolderBtn: HTMLButtonElement;
+  badgeEl: HTMLSpanElement;
+  lastChevronKey: string;
+  lastIconKey: string;
+}
+
 /**
  * Virtualized, keyboard-navigable WAI-ARIA `role="tree"` component supporting
  * 100k+ entries at 60fps, lazy per-folder loading, git decorations, multi-select,
@@ -48,6 +66,8 @@ export class FileTree {
   private readonly rowsHostEl: HTMLDivElement;
   private readonly bottomSpacerEl: HTMLDivElement;
   private readonly rowDomCache = new Map<string, HTMLElement>();
+  private readonly statusRowRefs = new WeakMap<HTMLElement, StatusRowRefs>();
+  private readonly entryRowRefs = new WeakMap<HTMLElement, EntryRowRefs>();
 
   private workspaceLabel = "Workspace";
   private workspaceFullTitle = "";
@@ -732,10 +752,35 @@ export class FileTree {
 
   private createRowElement(row: VisibleTreeRow): HTMLElement {
     if (row.rowKind !== "entry") {
-      const statusEl = el("div", {
-        className: `sag-tree-status-row is-${row.rowKind}`,
-        attrs: { role: "treeitem", "aria-level": String(row.depth) },
-      });
+      const textEl = el("span", { text: row.name });
+      let retryBtn: HTMLButtonElement | null = null;
+      const children: HTMLElement[] = [textEl];
+      const refs: StatusRowRefs = {
+        textEl,
+        retryBtn: null,
+        rowPath: row.path,
+      };
+      if (row.rowKind === "error") {
+        retryBtn = el("button", {
+          className: "sag-tree-retry-btn",
+          text: "Retry",
+          attrs: { type: "button" },
+        });
+        retryBtn.addEventListener("click", () => {
+          void this.loadDirectory(refs.rowPath, false);
+        });
+        refs.retryBtn = retryBtn;
+        children.push(retryBtn);
+      }
+      const statusEl = el(
+        "div",
+        {
+          className: `sag-tree-status-row is-${row.rowKind}`,
+          attrs: { role: "treeitem", "aria-level": String(row.depth) },
+        },
+        children,
+      );
+      this.statusRowRefs.set(statusEl, refs);
       return statusEl;
     }
 
@@ -756,6 +801,45 @@ export class FileTree {
       },
       [chevronSlot, iconSlot, nameEl, hoverActions, badgeEl],
     );
+
+    const newFileBtn = this.makeHeaderBtn(
+      "new-file",
+      "New File",
+      (ev) => {
+        ev.stopPropagation();
+        const rowPath = item.getAttribute("data-rel-path") ?? "";
+        if (rowPath) {
+          this.cb.onRequestNewItem?.(rowPath, "file");
+        }
+      },
+      12,
+    );
+    const newFolderBtn = this.makeHeaderBtn(
+      "new-folder",
+      "New Folder",
+      (ev) => {
+        ev.stopPropagation();
+        const rowPath = item.getAttribute("data-rel-path") ?? "";
+        if (rowPath) {
+          this.cb.onRequestNewItem?.(rowPath, "dir");
+        }
+      },
+      12,
+    );
+    hoverActions.append(newFileBtn, newFolderBtn);
+    hoverActions.hidden = !row.isExpandable;
+
+    this.entryRowRefs.set(item, {
+      chevronSlot,
+      iconSlot,
+      nameEl,
+      hoverActions,
+      newFileBtn,
+      newFolderBtn,
+      badgeEl,
+      lastChevronKey: "",
+      lastIconKey: "",
+    });
 
     item.addEventListener("click", (ev) => {
       const rowPath = item.getAttribute("data-rel-path") ?? "";
@@ -816,18 +900,32 @@ export class FileTree {
     node.setAttribute("aria-setsize", String(row.setSize));
 
     if (row.rowKind !== "entry") {
-      clearNode(node);
-      node.appendChild(el("span", { text: row.name }));
-      if (row.rowKind === "error") {
-        const retry = el("button", {
-          className: "sag-tree-retry-btn",
-          text: "Retry",
-          attrs: { type: "button" },
-        });
-        retry.addEventListener("click", () => {
-          void this.loadDirectory(row.path, false);
-        });
-        node.appendChild(retry);
+      const nextStatusClass = `sag-tree-status-row is-${row.rowKind}`;
+      if (node.className !== nextStatusClass) {
+        node.className = nextStatusClass;
+      }
+      const refs = this.statusRowRefs.get(node);
+      if (refs) {
+        refs.rowPath = row.path;
+        setTextIfChanged(refs.textEl, row.name);
+        if (row.rowKind === "error") {
+          if (!refs.retryBtn) {
+            const retry = el("button", {
+              className: "sag-tree-retry-btn",
+              text: "Retry",
+              attrs: { type: "button" },
+            });
+            retry.addEventListener("click", () => {
+              void this.loadDirectory(refs.rowPath, false);
+            });
+            refs.retryBtn = retry;
+            node.appendChild(retry);
+          } else {
+            refs.retryBtn.hidden = false;
+          }
+        } else if (refs.retryBtn) {
+          refs.retryBtn.hidden = true;
+        }
       }
       return;
     }
@@ -861,42 +959,46 @@ export class FileTree {
       ? `${row.path} — Points outside the workspace`
       : row.path;
 
-    const chevronSlot = node.children.item(0);
-    const iconSlot = node.children.item(1);
-    const nameEl = node.children.item(2);
-    const hoverActions = node.children.item(3);
-    const badgeEl = node.children.item(4);
+    const refs = this.entryRowRefs.get(node);
+    if (!refs) return;
 
-    if (chevronSlot instanceof HTMLElement) {
-      clearNode(chevronSlot);
+    const chevronKey = row.isExpandable ? (row.expanded ? "down" : "right") : "none";
+    if (refs.lastChevronKey !== chevronKey) {
+      refs.lastChevronKey = chevronKey;
+      clearNode(refs.chevronSlot);
       if (row.isExpandable) {
-        chevronSlot.appendChild(renderPanelIcon(row.expanded ? "chevron-down" : "chevron-right", 11));
+        refs.chevronSlot.appendChild(
+          renderPanelIcon(row.expanded ? "chevron-down" : "chevron-right", 11),
+        );
       }
     }
-    if (iconSlot instanceof HTMLElement) {
-      clearNode(iconSlot);
-      iconSlot.appendChild(renderEntryIcon(row.name, row.entryKind, row.expanded, row.symlinkTarget));
+
+    const iconKey = `${row.name}\x1f${row.entryKind}\x1f${row.expanded ? "1" : "0"}\x1f${row.symlinkTarget ?? ""}`;
+    if (refs.lastIconKey !== iconKey) {
+      refs.lastIconKey = iconKey;
+      clearNode(refs.iconSlot);
+      refs.iconSlot.appendChild(
+        renderEntryIcon(row.name, row.entryKind, row.expanded, row.symlinkTarget),
+      );
     }
-    if (nameEl instanceof HTMLElement) {
-      nameEl.textContent = row.name;
-    }
-    if (hoverActions instanceof HTMLElement) {
-      clearNode(hoverActions);
-      if (row.isExpandable) {
-        const nf = this.makeHeaderBtn("new-file", `New File in ${row.name}`, (ev) => {
-          ev.stopPropagation();
-          this.cb.onRequestNewItem?.(row.path, "file");
-        }, 12);
-        const nd = this.makeHeaderBtn("new-folder", `New Folder in ${row.name}`, (ev) => {
-          ev.stopPropagation();
-          this.cb.onRequestNewItem?.(row.path, "dir");
-        }, 12);
-        hoverActions.append(nf, nd);
+
+    setTextIfChanged(refs.nameEl, row.name);
+
+    refs.hoverActions.hidden = !row.isExpandable;
+    if (row.isExpandable) {
+      const nfLabel = `New File in ${row.name}`;
+      if (refs.newFileBtn.title !== nfLabel) {
+        refs.newFileBtn.title = nfLabel;
+        refs.newFileBtn.setAttribute("aria-label", nfLabel);
+      }
+      const ndLabel = `New Folder in ${row.name}`;
+      if (refs.newFolderBtn.title !== ndLabel) {
+        refs.newFolderBtn.title = ndLabel;
+        refs.newFolderBtn.setAttribute("aria-label", ndLabel);
       }
     }
-    if (badgeEl instanceof HTMLElement) {
-      badgeEl.textContent = row.gitBadge ?? "";
-    }
+
+    setTextIfChanged(refs.badgeEl, row.gitBadge ?? "");
   }
 
   private wireRowDragAndDrop(item: HTMLElement): void {

@@ -367,6 +367,38 @@ func TestBrainRemote_ConsentEnforcementAndEndToEndDaemonBridge(t *testing.T) {
 	}
 	authMu.Unlock()
 
+	// 8b. Fork a /btw Side Question on brain-remote and promote it to a standalone
+	// conversation; MethodSessionPromote must stamp HostID/BrainRemote and update
+	// the proxied handle so SideQuestion becomes false.
+	forked, err := cli.SessionFork(ctx, protocol.SessionForkParams{
+		ParentSessionID: handle.SessionID,
+		SideQuestion:    true,
+		Title:           "brain-remote btw",
+	})
+	if err != nil {
+		t.Fatalf("SessionFork(brain-remote): %v", err)
+	}
+	if !forked.Session.SideQuestion || forked.Session.HostID != "devbox" || !forked.Session.Status.BrainRemote {
+		t.Fatalf("unexpected forked brain-remote handle: %+v", forked.Session)
+	}
+	promoted, err := cli.SessionPromote(ctx, forked.Session.SessionID)
+	if err != nil {
+		t.Fatalf("SessionPromote(brain-remote): %v", err)
+	}
+	if promoted.Session.SideQuestion {
+		t.Fatalf("promoted brain-remote session still marked SideQuestion=true: %+v", promoted.Session)
+	}
+	if promoted.Session.HostID != "devbox" || promoted.Session.Status.HostID != "devbox" || !promoted.Session.Status.BrainRemote {
+		t.Fatalf("promoted brain-remote session missing host stamping: %+v", promoted.Session)
+	}
+	attachAfterPromote, err := cli.SessionAttach(ctx, forked.Session.SessionID, 0)
+	if err != nil {
+		t.Fatalf("SessionAttach(promoted): %v", err)
+	}
+	if attachAfterPromote.Session.SideQuestion || attachAfterPromote.Session.HostID != "devbox" {
+		t.Fatalf("cached proxied handle not updated after promote: %+v", attachAfterPromote.Session)
+	}
+
 	// 9. Start a second turn, disconnect the laptop client + laptop daemon
 	// mid-turn, and verify the remote daemon finishes the turn autonomously.
 	if _, err := cli.Prompt(ctx, handle.SessionID, []protocol.ContentBlock{{

@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
+	"strings"
 	"sync"
 
 	"github.com/undeadindustries/sagittarius/internal/config"
@@ -243,16 +245,20 @@ func (r *Registry) FireEvent(ctx context.Context, event HookEventName, target st
 	return allResults, nil
 }
 
-// ListHooks returns a list of all configured hooks and their status.
+// ListHooks returns a deterministic list of all configured hooks sorted by
+// event name. HookInfo.Enabled reports per-hook enablement independent of
+// IsGlobalEnabled so callers can distinguish individual toggles from a global
+// pause.
 func (r *Registry) ListHooks() []HookInfo {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 
+	events := r.sortedEventsLocked()
 	var list []HookInfo
-	for evt, defs := range r.events {
-		for _, d := range defs {
+	for _, evt := range events {
+		for _, d := range r.events[evt] {
 			for _, h := range d.Hooks {
-				enabled := r.globalEnabled && !r.disabledNames[h.Key()]
+				enabled := !r.disabledNames[h.Key()]
 				trusted := r.trustMgr.IsTrusted(r.trustKey, h)
 				list = append(list, HookInfo{
 					Event:       evt,
@@ -271,6 +277,15 @@ func (r *Registry) ListHooks() []HookInfo {
 		}
 	}
 	return list
+}
+
+func (r *Registry) sortedEventsLocked() []HookEventName {
+	events := make([]HookEventName, 0, len(r.events))
+	for evt := range r.events {
+		events = append(events, evt)
+	}
+	slices.Sort(events)
+	return events
 }
 
 // SetEnabled toggles global hooks execution.
@@ -312,42 +327,92 @@ var ErrUntrustedHook = errors.New("untrusted project hook")
 // of the trust prompt. Disabled hooks may still be tested so a user can check
 // one before re-enabling it.
 func (r *Registry) ExecuteTestHook(ctx context.Context, key string, input HookInput) (ExecutionResult, error) {
-	h, evt, ok := r.findHook(key)
+	return r.ExecuteTestHookMatch(ctx, key, "", "", "", input)
+}
+
+// ExecuteTestHookMatch executes a specific hook disambiguated by optional
+// event, source, and command filters so colliding global/project hook names
+// test the exact selected row.
+func (r *Registry) ExecuteTestHookMatch(ctx context.Context, key, event, source, command string, input HookInput) (ExecutionResult, error) {
+	h, evt, trustKey, ok := r.findHookMatch(key, event, source, command, false)
 	if !ok {
 		return ExecutionResult{}, fmt.Errorf("hook %q not found", key)
 	}
-	r.mu.RLock()
-	trustKey := r.trustKey
-	r.mu.RUnlock()
 	if !r.trustMgr.IsTrusted(trustKey, h) {
 		return ExecutionResult{}, fmt.Errorf("%w %q: trust this project hook first (/hooks trust %s)", ErrUntrustedHook, h.Key(), h.Key())
 	}
 	return r.runner.ExecuteHook(ctx, h, evt, input), nil
 }
 
-func (r *Registry) findHook(key string) (HookConfig, HookEventName, bool) {
+type matchedHook struct {
+	hook  HookConfig
+	event HookEventName
+}
+
+func (r *Registry) findHookMatch(key, event, source, command string, preferUntrustedProject bool) (HookConfig, HookEventName, string, bool) {
+	key = strings.TrimSpace(key)
+	event = strings.TrimSpace(event)
+	source = strings.TrimSpace(source)
+	command = strings.TrimSpace(command)
+
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	for evt, defGroup := range r.events {
-		for _, d := range defGroup {
+
+	trustKey := r.trustKey
+	var matches []matchedHook
+	for _, evt := range r.sortedEventsLocked() {
+		if event != "" && string(evt) != event {
+			continue
+		}
+		for _, d := range r.events[evt] {
 			for _, h := range d.Hooks {
-				if h.Key() == key || h.Name == key || h.Command == key {
-					return h, evt, true
+				if source != "" && string(h.Source) != source {
+					continue
 				}
+				if command != "" && h.Command != command {
+					continue
+				}
+				if key != "" && h.Key() != key && h.Name != key && h.Command != key {
+					continue
+				}
+				matches = append(matches, matchedHook{hook: h, event: evt})
 			}
 		}
 	}
-	return HookConfig{}, "", false
+	if len(matches) == 0 {
+		return HookConfig{}, "", trustKey, false
+	}
+	if preferUntrustedProject {
+		for _, m := range matches {
+			if m.hook.Source == SourceProject && !r.trustMgr.IsTrusted(trustKey, m.hook) {
+				return m.hook, m.event, trustKey, true
+			}
+		}
+		for _, m := range matches {
+			if m.hook.Source == SourceProject {
+				return m.hook, m.event, trustKey, true
+			}
+		}
+	}
+	return matches[0].hook, matches[0].event, trustKey, true
 }
 
-// TrustNamed records the named hook in the trust store. Global hooks are
-// already trusted and this is a no-op for them.
+// TrustNamed records the named hook in the trust store. When both a global and
+// project hook share a name, TrustNamed prefers the untrusted project hook so
+// approving a project hook is never shadowed by a same-named global hook.
 func (r *Registry) TrustNamed(name string) error {
-	h, _, ok := r.findHook(name)
+	return r.TrustHookMatch(name, "", "", "")
+}
+
+// TrustHookMatch records a hook matching name and optional event, source, and
+// command filters in the trust store. Global hooks are already trusted and
+// trusting one is a no-op.
+func (r *Registry) TrustHookMatch(name, event, source, command string) error {
+	h, _, trustKey, ok := r.findHookMatch(name, event, source, command, true)
 	if !ok {
 		return fmt.Errorf("hook %q not found", name)
 	}
-	return r.trustMgr.TrustHook(r.trustKey, h)
+	return r.trustMgr.TrustHook(trustKey, h)
 }
 
 // TrustAll records every loaded project hook in the trust store.

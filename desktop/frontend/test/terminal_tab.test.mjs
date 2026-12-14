@@ -1,0 +1,226 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { TerminalTab } from "../src/terminal_tab.ts";
+
+class FakeClassList {
+  constructor() {
+    this.set = new Set();
+  }
+  setFromString(raw) {
+    this.set.clear();
+    for (const p of String(raw || "").split(/\s+/)) if (p) this.set.add(p);
+  }
+  contains(n) {
+    return this.set.has(n);
+  }
+  toString() {
+    return [...this.set].join(" ");
+  }
+}
+
+class FakeNode {
+  constructor() {
+    this.parentNode = null;
+    this.childNodes = [];
+  }
+  get firstChild() {
+    return this.childNodes[0] ?? null;
+  }
+  appendChild(c) {
+    if (c.parentNode) c.parentNode.removeChild(c);
+    c.parentNode = this;
+    this.childNodes.push(c);
+    return c;
+  }
+  removeChild(c) {
+    const i = this.childNodes.indexOf(c);
+    if (i >= 0) {
+      this.childNodes.splice(i, 1);
+      c.parentNode = null;
+    }
+    return c;
+  }
+  remove() {
+    if (this.parentNode) this.parentNode.removeChild(this);
+  }
+}
+
+class FakeText extends FakeNode {
+  constructor(text) {
+    super();
+    this.textContent = text;
+  }
+}
+
+class FakeElement extends FakeNode {
+  constructor(tag) {
+    super();
+    this.tagName = String(tag).toUpperCase();
+    this.id = "";
+    this.title = "";
+    this.value = "";
+    this.disabled = false;
+    this.attributes = new Map();
+    this.classList = new FakeClassList();
+    this.listeners = new Map();
+  }
+  get className() {
+    return this.classList.toString();
+  }
+  set className(v) {
+    this.classList.setFromString(v);
+  }
+  get hidden() {
+    return this.attributes.has("hidden");
+  }
+  set hidden(v) {
+    if (v) this.attributes.set("hidden", "");
+    else this.attributes.delete("hidden");
+  }
+  get textContent() {
+    return this.childNodes.map((c) => c.textContent ?? "").join("");
+  }
+  set textContent(v) {
+    this.childNodes = [];
+    if (v !== "" && v !== null && v !== undefined) this.appendChild(new FakeText(String(v)));
+  }
+  setAttribute(k, v) {
+    this.attributes.set(k, String(v));
+  }
+  getAttribute(k) {
+    return this.attributes.get(k) ?? null;
+  }
+  addEventListener(type, fn) {
+    const arr = this.listeners.get(type) ?? [];
+    arr.push(fn);
+    this.listeners.set(type, arr);
+  }
+  click() {
+    if (this.disabled) return;
+    for (const fn of [...(this.listeners.get("click") ?? [])]) {
+      fn({ target: this, preventDefault() {}, stopPropagation() {} });
+    }
+  }
+  focus() {}
+  select() {}
+  querySelectorAll(sel) {
+    const out = [];
+    const visit = (n) => {
+      for (const c of n.childNodes) {
+        if (!(c instanceof FakeElement)) continue;
+        if (sel.startsWith(".") ? c.classList.contains(sel.slice(1)) : c.tagName === sel.toUpperCase()) {
+          out.push(c);
+        }
+        visit(c);
+      }
+    };
+    visit(this);
+    return out;
+  }
+  querySelector(sel) {
+    return this.querySelectorAll(sel)[0] ?? null;
+  }
+}
+
+function installFakeDom() {
+  const prev = {
+    document: globalThis.document,
+    Node: globalThis.Node,
+    HTMLElement: globalThis.HTMLElement,
+  };
+  const body = new FakeElement("body");
+  globalThis.Node = FakeNode;
+  globalThis.HTMLElement = FakeElement;
+  globalThis.document = {
+    body,
+    createElement: (tag) => new FakeElement(tag),
+    createElementNS: (_ns, tag) => new FakeElement(tag),
+    createTextNode: (t) => new FakeText(t),
+  };
+  return {
+    body,
+    restore() {
+      for (const [k, v] of Object.entries(prev)) {
+        if (v === undefined) delete globalThis[k];
+        else globalThis[k] = v;
+      }
+    },
+  };
+}
+
+test("TerminalTab disables toolbar when empty, hides exit banner immediately on kill, and disables Restart on click", async () => {
+  const dom = installFakeDom();
+  try {
+    let releaseKill;
+    let killCalls = 0;
+    const fakeClient = {
+      currentWorkspaceKey: () => "local:/repo",
+      currentRef: () => ({ hostId: "", root: "/repo" }),
+      currentEpoch: () => 1,
+      isEpochCurrent: (e) => e === 1,
+      setWorkspace: () => {},
+      list: async () => [],
+      create: async () => null,
+      kill: async () => {
+        killCalls++;
+        await new Promise((r) => {
+          releaseKill = r;
+        });
+      },
+      detach: async () => {},
+    };
+
+    const tab = new TerminalTab(
+      {
+        isMac: true,
+        onShowToast: () => {},
+        onPromptRename: async () => null,
+      },
+      fakeClient,
+    );
+
+    const host = document.createElement("div");
+    dom.body.appendChild(host);
+    tab.render(host);
+
+    const actionBtns = host.querySelectorAll(".sag-term-action-btn");
+    // Order: [newBtn, findBtn, clearBtn, renameBtn, killBtn]
+    assert.equal(actionBtns.length, 5);
+    assert.equal(actionBtns[0].disabled, false, "New terminal button stays enabled");
+    assert.equal(actionBtns[1].disabled, true, "Find disabled when no active terminal");
+    assert.equal(actionBtns[2].disabled, true, "Clear disabled when no active terminal");
+    assert.equal(actionBtns[3].disabled, true, "Rename disabled when no active terminal");
+    assert.equal(actionBtns[4].disabled, true, "Kill disabled when no active terminal");
+
+    // Simulate an exited terminal being active with an exit banner shown.
+    tab["terminals"] = [
+      { id: "term-1", title: "zsh", cwd: "/repo", running: false, exitCode: 1 },
+    ];
+    tab["activeTermId"] = "term-1";
+    tab["renderPills"]();
+    tab["renderExitBannerIfNeeded"]();
+
+    assert.equal(actionBtns[1].disabled, false);
+    assert.equal(actionBtns[2].disabled, false);
+    assert.equal(actionBtns[3].disabled, false);
+    assert.equal(actionBtns[4].disabled, false);
+
+    const banner = host.querySelector(".sag-term-banner");
+    const restartBtn = host.querySelector(".sag-term-restart-btn");
+    assert.ok(banner && !banner.hidden);
+    assert.ok(restartBtn && !restartBtn.disabled);
+
+    // Clicking Restart immediately disables restartBtn and hides the exit banner before kill resolves.
+    restartBtn.click();
+    assert.equal(restartBtn.disabled, true, "restartBtn must disable on click");
+    assert.equal(banner.hidden, true, "exit banner must hide immediately before client.kill resolves");
+    assert.equal(killCalls, 1);
+    assert.equal(actionBtns[1].disabled, true, "toolbar buttons disable immediately when activeTermId becomes null");
+
+    releaseKill();
+    await new Promise((r) => setTimeout(r, 0));
+    tab.dispose();
+  } finally {
+    dom.restore();
+  }
+});

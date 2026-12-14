@@ -2,6 +2,7 @@ package agent
 
 import (
 	"context"
+	"slices"
 	"sync"
 	"testing"
 
@@ -306,5 +307,177 @@ func TestMCPRemoveServerDeletesHeaderSecrets(t *testing.T) {
 	}
 	if bearerVal != "" {
 		t.Fatalf("bearer token still present after remove: %q", bearerVal)
+	}
+}
+
+func TestMCPSaveServerPreservesToolFiltersAndCwd(t *testing.T) {
+	deps, docs, _ := testMCPDialogDeps(t)
+	ctx := testContext(t)
+
+	initial := config.MCPServerConfig{
+		Command:       "npx",
+		Args:          []string{"-y", "demo-mcp"},
+		Cwd:           "/workspace/sub",
+		IncludeTools:  []string{"read_item"},
+		ExcludeTools:  []string{"delete_item"},
+		ReadOnlyTools: []string{"read_item"},
+	}
+	if err := docs.MutateGlobal(func(s *config.Settings) error {
+		return s.SetMCPServer("demo", initial)
+	}); err != nil {
+		t.Fatalf("seed global MCP server: %v", err)
+	}
+
+	// Editing description via SaveServer must preserve non-form fields.
+	form := mcpdialog.ServerForm{
+		Name:        "demo",
+		Transport:   mcpdialog.TransportStdio,
+		Command:     "npx",
+		Args:        "-y demo-mcp",
+		Description: "updated description",
+	}
+	if err := deps.SaveServer(ctx, "demo", form, config.ScopeGlobal); err != nil {
+		t.Fatalf("SaveServer edit: %v", err)
+	}
+
+	servers, err := docs.Global.MCPServers()
+	if err != nil {
+		t.Fatalf("MCPServers: %v", err)
+	}
+	got := servers["demo"]
+	if got.Cwd != "/workspace/sub" {
+		t.Errorf("Cwd = %q, want /workspace/sub", got.Cwd)
+	}
+	if !slices.Equal(got.IncludeTools, []string{"read_item"}) {
+		t.Errorf("IncludeTools = %v, want [read_item]", got.IncludeTools)
+	}
+	if !slices.Equal(got.ExcludeTools, []string{"delete_item"}) {
+		t.Errorf("ExcludeTools = %v, want [delete_item]", got.ExcludeTools)
+	}
+	if !slices.Equal(got.ReadOnlyTools, []string{"read_item"}) {
+		t.Errorf("ReadOnlyTools = %v, want [read_item]", got.ReadOnlyTools)
+	}
+	if got.Description != "updated description" {
+		t.Errorf("Description = %q, want updated description", got.Description)
+	}
+}
+
+func TestMCPSaveServerMovesScopeWithoutRename(t *testing.T) {
+	cases := []struct {
+		name              string
+		seedGlobal        bool
+		seedProject       bool
+		useOriginalScope  bool
+		originalScope     config.SettingScope
+		targetScope       config.SettingScope
+		wantInGlobal      bool
+		wantInProject     bool
+		wantExcludeCopied bool
+	}{
+		{
+			name:              "project to global implicit move without rename",
+			seedProject:       true,
+			targetScope:       config.ScopeGlobal,
+			wantInGlobal:      true,
+			wantInProject:     false,
+			wantExcludeCopied: true,
+		},
+		{
+			name:              "global to project implicit move without rename",
+			seedGlobal:        true,
+			targetScope:       config.ScopeProject,
+			wantInGlobal:      false,
+			wantInProject:     true,
+			wantExcludeCopied: true,
+		},
+		{
+			name:              "project override moved to global via originalScope",
+			seedGlobal:        true,
+			seedProject:       true,
+			useOriginalScope:  true,
+			originalScope:     config.ScopeProject,
+			targetScope:       config.ScopeGlobal,
+			wantInGlobal:      true,
+			wantInProject:     false,
+			wantExcludeCopied: true,
+		},
+		{
+			name:          "project override edited in place keeps global intact",
+			seedGlobal:    true,
+			seedProject:   true,
+			targetScope:   config.ScopeProject,
+			wantInGlobal:  true,
+			wantInProject: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			deps, docs, _ := testMCPDialogDeps(t)
+			ctx := testContext(t)
+
+			if tc.seedGlobal {
+				if err := docs.MutateGlobal(func(s *config.Settings) error {
+					return s.SetMCPServer("demo", config.MCPServerConfig{
+						Command:      "global-cmd",
+						ExcludeTools: []string{"danger"},
+					})
+				}); err != nil {
+					t.Fatalf("seed global: %v", err)
+				}
+			}
+			if tc.seedProject {
+				if err := docs.MutateProject(func(p, _ *config.Settings) error {
+					return p.SetMCPServer("demo", config.MCPServerConfig{
+						Command:      "project-cmd",
+						ExcludeTools: []string{"danger"},
+					})
+				}); err != nil {
+					t.Fatalf("seed project: %v", err)
+				}
+			}
+
+			form := mcpdialog.ServerForm{
+				Name:      "demo",
+				Transport: mcpdialog.TransportStdio,
+				Command:   "updated-cmd",
+			}
+			var err error
+			if tc.useOriginalScope {
+				err = deps.(*mcpDialogDeps).SaveServerFromScope(ctx, "demo", tc.originalScope, form, tc.targetScope)
+			} else {
+				err = deps.SaveServer(ctx, "demo", form, tc.targetScope)
+			}
+			if err != nil {
+				t.Fatalf("SaveServer: %v", err)
+			}
+
+			gServers, _ := docs.Global.MCPServers()
+			_, inGlobal := gServers["demo"]
+			if inGlobal != tc.wantInGlobal {
+				t.Errorf("inGlobal = %v, want %v", inGlobal, tc.wantInGlobal)
+			}
+
+			var pServers map[string]config.MCPServerConfig
+			if docs.Project != nil {
+				pServers, _ = docs.Project.MCPServers()
+			}
+			_, inProject := pServers["demo"]
+			if inProject != tc.wantInProject {
+				t.Errorf("inProject = %v, want %v", inProject, tc.wantInProject)
+			}
+
+			if tc.wantExcludeCopied {
+				var targetCfg config.MCPServerConfig
+				if tc.targetScope == config.ScopeGlobal {
+					targetCfg = gServers["demo"]
+				} else {
+					targetCfg = pServers["demo"]
+				}
+				if !slices.Equal(targetCfg.ExcludeTools, []string{"danger"}) {
+					t.Errorf("moved server ExcludeTools = %v, want [danger]", targetCfg.ExcludeTools)
+				}
+			}
+		})
 	}
 }

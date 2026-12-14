@@ -51,6 +51,10 @@ export class TerminalTab implements PanelBodyTab {
 
   private rootEl: HTMLDivElement | null = null;
   private pillsEl: HTMLDivElement | null = null;
+  private findBtnEl: HTMLButtonElement | null = null;
+  private clearBtnEl: HTMLButtonElement | null = null;
+  private renameBtnEl: HTMLButtonElement | null = null;
+  private killBtnEl: HTMLButtonElement | null = null;
   private findBarEl: HTMLDivElement | null = null;
   private findInputEl: HTMLInputElement | null = null;
   private stageEl: HTMLDivElement | null = null;
@@ -225,6 +229,10 @@ export class TerminalTab implements PanelBodyTab {
 
     this.rootEl = root;
     this.pillsEl = pills;
+    this.findBtnEl = findBtn;
+    this.clearBtnEl = clearBtn;
+    this.renameBtnEl = renameBtn;
+    this.killBtnEl = killBtn;
     this.findBarEl = findBar;
     this.findInputEl = findInput;
     this.statusBannerEl = statusBanner;
@@ -437,6 +445,10 @@ export class TerminalTab implements PanelBodyTab {
     this.detachAndDisposeAllMounted();
     this.rootEl = null;
     this.pillsEl = null;
+    this.findBtnEl = null;
+    this.clearBtnEl = null;
+    this.renameBtnEl = null;
+    this.killBtnEl = null;
     this.findBarEl = null;
     this.findInputEl = null;
     this.stageEl = null;
@@ -698,6 +710,7 @@ export class TerminalTab implements PanelBodyTab {
     this.terminals = this.terminals.filter((t) => t.id !== victimId);
     this.activeTermId = reconcileActiveTerminalId(this.terminals, null);
     this.renderPills();
+    this.renderExitBannerIfNeeded();
 
     try {
       await this.client.kill(victimId);
@@ -727,6 +740,11 @@ export class TerminalTab implements PanelBodyTab {
   }
 
   private renderPills(): void {
+    const noActive = !this.activeTermId;
+    if (this.findBtnEl) this.findBtnEl.disabled = noActive;
+    if (this.clearBtnEl) this.clearBtnEl.disabled = noActive;
+    if (this.renameBtnEl) this.renameBtnEl.disabled = noActive;
+    if (this.killBtnEl) this.killBtnEl.disabled = noActive;
     if (!this.pillsEl) return;
     clearNode(this.pillsEl);
     for (let i = 0; i < this.terminals.length; i++) {
@@ -787,6 +805,7 @@ export class TerminalTab implements PanelBodyTab {
         attrs: { type: "button" },
       });
       restartBtn.addEventListener("click", () => {
+        restartBtn.disabled = true;
         void this.restartActiveTerminal();
       });
       this.statusBannerEl.appendChild(restartBtn);

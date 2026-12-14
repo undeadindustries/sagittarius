@@ -122,12 +122,22 @@ export function openRecentlyDeletedDialog(deps: RecentlyDeletedDialogDeps): void
   );
 
   let currentItems: FSTrashEntry[] = [];
+  let inFlight = false;
+  let actionButtons: HTMLButtonElement[] = [];
+
+  const syncButtonsDisabled = () => {
+    emptyAllBtn.disabled = inFlight || currentItems.length === 0;
+    for (const button of actionButtons) {
+      button.disabled = inFlight;
+    }
+  };
 
   const renderItems = (items: FSTrashEntry[]) => {
     currentItems = items;
-    emptyAllBtn.disabled = items.length === 0;
+    actionButtons = [];
     clearNode(listEl);
     if (items.length === 0) {
+      syncButtonsDisabled();
       listEl.appendChild(
         el("div", {
           className: "text-secondary small py-4 text-center",
@@ -149,6 +159,7 @@ export function openRecentlyDeletedDialog(deps: RecentlyDeletedDialogDeps): void
       const purgeBtn = btn("Delete Permanently", "btn btn-sm btn-outline-danger", () => {
         void handlePurgeSingle(item);
       });
+      actionButtons.push(restoreBtn, purgeBtn);
 
       listEl.appendChild(
         el("div", { className: "sag-trash-row" }, [
@@ -164,10 +175,13 @@ export function openRecentlyDeletedDialog(deps: RecentlyDeletedDialogDeps): void
         ]),
       );
     }
+    syncButtonsDisabled();
   };
 
   const reload = async () => {
     clearNode(listEl);
+    actionButtons = [];
+    emptyAllBtn.disabled = true;
     listEl.appendChild(
       el("div", { className: "text-secondary small py-3 text-center", text: "Loading…" }),
     );
@@ -186,6 +200,9 @@ export function openRecentlyDeletedDialog(deps: RecentlyDeletedDialogDeps): void
   };
 
   const handleRestore = async (item: FSTrashEntry) => {
+    if (inFlight) return;
+    inFlight = true;
+    syncButtonsDisabled();
     try {
       const res = await deps.restoreItems([item.trashId], false);
       if (res.conflicts.length > 0) {
@@ -205,39 +222,53 @@ export function openRecentlyDeletedDialog(deps: RecentlyDeletedDialogDeps): void
       await reload();
     } catch (err) {
       deps.onToast(`Restore failed: ${formatError(err)}`, true);
+    } finally {
+      inFlight = false;
+      syncButtonsDisabled();
     }
   };
 
   const handlePurgeSingle = async (item: FSTrashEntry) => {
-    const ok = await confirmAction({
-      title: `Permanently delete "${baseNameOfRel(item.path)}"?`,
-      body: `This permanently deletes "${item.path}" from project trash and cannot be undone.`,
-      confirmLabel: "Delete Permanently",
-      danger: true,
-    });
-    if (!ok) return;
+    if (inFlight) return;
+    inFlight = true;
+    syncButtonsDisabled();
     try {
+      const ok = await confirmAction({
+        title: `Permanently delete "${baseNameOfRel(item.path)}"?`,
+        body: `This permanently deletes "${item.path}" from project trash and cannot be undone.`,
+        confirmLabel: "Delete Permanently",
+        danger: true,
+      });
+      if (!ok) return;
       await deps.purgeItems([item.trashId]);
       await reload();
     } catch (err) {
       deps.onToast(`Permanent delete failed: ${formatError(err)}`, true);
+    } finally {
+      inFlight = false;
+      syncButtonsDisabled();
     }
   };
 
   const handleEmptyAll = async () => {
-    if (currentItems.length === 0) return;
-    const ok = await confirmAction({
-      title: `Empty project trash (${currentItems.length} ${currentItems.length === 1 ? "item" : "items"})?`,
-      body: "All items in Recently Deleted for this workspace will be permanently removed. This cannot be undone.",
-      confirmLabel: "Empty Trash",
-      danger: true,
-    });
-    if (!ok) return;
+    if (inFlight || currentItems.length === 0) return;
+    inFlight = true;
+    syncButtonsDisabled();
     try {
+      const ok = await confirmAction({
+        title: `Empty project trash (${currentItems.length} ${currentItems.length === 1 ? "item" : "items"})?`,
+        body: "All items in Recently Deleted for this workspace will be permanently removed. This cannot be undone.",
+        confirmLabel: "Empty Trash",
+        danger: true,
+      });
+      if (!ok) return;
       await deps.purgeItems(currentItems.map((i) => i.trashId));
       await reload();
     } catch (err) {
       deps.onToast(`Empty trash failed: ${formatError(err)}`, true);
+    } finally {
+      inFlight = false;
+      syncButtonsDisabled();
     }
   };
 

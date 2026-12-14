@@ -296,6 +296,7 @@ func ResetProviderInstanceOverrides(settings *config.Settings, providerID string
 		Engine:          inst.Engine,
 		Assistant:       inst.Assistant,
 		Collection:      inst.Collection,
+		DataStores:      inst.DataStores,
 		CredentialsFile: inst.CredentialsFile,
 		ActiveModels:    inst.ActiveModels,
 		Extra:           inst.Extra,
@@ -331,8 +332,12 @@ func ClearProviderSetting(settings *config.Settings, providerID, key string) err
 		cfg.Assistant = ""
 	case "collection":
 		cfg.Collection = ""
+	case "dataStores":
+		cfg.DataStores = ""
 	case "credentialsFile":
 		cfg.CredentialsFile = ""
+	case "webGrounding":
+		cfg.WebGrounding = nil
 	case "promptMode":
 		cfg.PromptMode = ""
 	case "personality":
@@ -360,6 +365,8 @@ func ClearProviderSetting(settings *config.Settings, providerID, key string) err
 		cfg.Temperature = nil
 	case "enableTools":
 		cfg.EnableTools = nil
+	case "showThinking":
+		cfg.ShowThinking = nil
 	case "useResponseChaining":
 		cfg.UseResponseChaining = nil
 	case "toolOutputMaskingEnabled":

@@ -570,6 +570,13 @@ func (ps *proxiedRemoteSession) forwardRPC(ctx context.Context, method string, r
 			ps.updateHandle(mr.Session)
 			return mr, nil
 		}
+	case protocol.MethodSessionPromote:
+		var pr protocol.SessionPromoteResult
+		if json.Unmarshal(res, &pr) == nil {
+			stampBrainRemoteHandle(&pr.Session, ps.ws.HostID, state)
+			ps.updateHandle(pr.Session)
+			return pr, nil
+		}
 	case protocol.MethodReasoningCycle:
 		var rr protocol.ReasoningCycleResult
 		if json.Unmarshal(res, &rr) == nil {

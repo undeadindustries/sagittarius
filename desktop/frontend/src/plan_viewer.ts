@@ -1,7 +1,7 @@
-import type { DocTab } from "./doc_pane";
-import { btn, clearNode, el, formatError } from "./dom";
-import { parseMarkdownBlocks, renderMarkdownBlock } from "./markdown";
-import type { ResolvedPlanExecModel } from "./plan_card";
+import type { DocTab } from "./doc_pane.ts";
+import { btn, clearNode, el, formatError, setTextIfChanged } from "./dom.ts";
+import { parseMarkdownBlocks, renderMarkdownBlock } from "./markdown.ts";
+import type { ResolvedPlanExecModel } from "./plan_card.ts";
 import {
   MAX_COMMENTS,
   MAX_COMMENT_RUNES,
@@ -10,9 +10,9 @@ import {
   selectionQuote,
   type DraftComment,
   type PlanAnchor,
-} from "./plan_comments";
-import { rpc } from "./rpc";
-import type { PlanGetResult } from "./types";
+} from "./plan_comments.ts";
+import { rpc } from "./rpc.ts";
+import type { PlanGetResult } from "./types.ts";
 
 export interface PlanViewerOptions {
   sessionId: string;
@@ -55,6 +55,14 @@ export class PlanViewerTab implements DocTab {
   private container: HTMLElement | null = null;
   private scrollEl: HTMLDivElement | null = null;
   private footerEl: HTMLDivElement | null = null;
+  private footerReadOnlyEl: HTMLSpanElement | null = null;
+  private footerCountEl: HTMLSpanElement | null = null;
+  private footerExecBarEl: HTMLDivElement | null = null;
+  private feedbackBtnEl: HTMLButtonElement | null = null;
+  private modelBtnEl: HTMLButtonElement | null = null;
+  private modelLabelEl: HTMLSpanElement | null = null;
+  private modelTagEl: HTMLSpanElement | null = null;
+  private proceedBtnEl: HTMLButtonElement | null = null;
 
   private loaded: PlanGetResult | null = null;
   private stale = false;
@@ -151,6 +159,14 @@ export class PlanViewerTab implements DocTab {
     this.container = null;
     this.scrollEl = null;
     this.footerEl = null;
+    this.footerReadOnlyEl = null;
+    this.footerCountEl = null;
+    this.footerExecBarEl = null;
+    this.feedbackBtnEl = null;
+    this.modelBtnEl = null;
+    this.modelLabelEl = null;
+    this.modelTagEl = null;
+    this.proceedBtnEl = null;
   }
 
   /** Updates read-only / busy footer state without refetching the file. */
@@ -176,6 +192,7 @@ export class PlanViewerTab implements DocTab {
     if (!this.activeEditor) return false;
     this.activeEditor = null;
     this.renderDocument();
+    this.renderFooter();
     return true;
   }
 
@@ -269,9 +286,28 @@ export class PlanViewerTab implements DocTab {
     return null;
   }
 
+  private getActiveEditorText(): string {
+    if (!this.activeEditor) return "";
+    const ta = this.scrollEl?.querySelector<HTMLTextAreaElement>(".sag-plan-comment-textarea");
+    return ta ? ta.value : this.activeEditor.initialBody;
+  }
+
+  private commitActiveEditorIfNonEmpty(rerender: boolean): boolean {
+    if (!this.activeEditor) return false;
+    const trimmed = this.getActiveEditorText().trim();
+    if (!trimmed) return false;
+    this.commitEditorText(trimmed, rerender);
+    return true;
+  }
+
   private openNewComment(anchor: PlanAnchor, selectedText = ""): void {
     if (this.isReadOnly()) return;
+    const committed = this.commitActiveEditorIfNonEmpty(false);
     if (this.getDrafts().length >= MAX_COMMENTS) {
+      if (committed) {
+        this.renderDocument();
+        this.renderFooter();
+      }
       return;
     }
     const quote = selectionQuote(anchor.fullText, selectedText);
@@ -287,6 +323,7 @@ export class PlanViewerTab implements DocTab {
       initialBody: "",
     };
     this.renderDocument();
+    this.renderFooter();
     this.focusEditorTextarea();
   }
 
@@ -334,16 +371,19 @@ export class PlanViewerTab implements DocTab {
 
   private openEditComment(comment: DraftComment): void {
     if (this.isReadOnly()) return;
+    this.commitActiveEditorIfNonEmpty(false);
+    const latest = this.getDrafts().find((d) => d.id === comment.id) ?? comment;
     const anchor =
-      this.anchors.find((a) => a.ordinal === comment.anchor.ordinal && !comment.outdated) ?? null;
+      this.anchors.find((a) => a.ordinal === latest.anchor.ordinal && !latest.outdated) ?? null;
     this.activeEditor = {
       mode: "edit",
-      commentId: comment.id,
+      commentId: latest.id,
       anchor,
-      quote: comment.anchor.quote,
-      initialBody: comment.body,
+      quote: latest.anchor.quote,
+      initialBody: latest.body,
     };
     this.renderDocument();
+    this.renderFooter();
     this.focusEditorTextarea();
   }
 
@@ -359,11 +399,19 @@ export class PlanViewerTab implements DocTab {
 
   private saveEditor(bodyText: string): void {
     const trimmed = bodyText.trim();
+    if (!trimmed) return;
+    this.commitEditorText(trimmed, true);
+  }
+
+  private commitEditorText(trimmed: string, rerender: boolean): void {
     const editor = this.activeEditor;
     if (!trimmed || !editor) return;
     const drafts = [...this.getDrafts()];
     if (editor.mode === "new") {
-      if (drafts.length >= MAX_COMMENTS) return;
+      if (drafts.length >= MAX_COMMENTS) {
+        this.activeEditor = null;
+        return;
+      }
       const a = editor.anchor;
       drafts.push({
         id: `c-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
@@ -387,8 +435,10 @@ export class PlanViewerTab implements DocTab {
     }
     this.activeEditor = null;
     this.setDrafts(drafts);
-    this.renderDocument();
-    this.renderFooter();
+    if (rerender) {
+      this.renderDocument();
+      this.renderFooter();
+    }
   }
 
   private deleteComment(commentId: string): void {
@@ -691,6 +741,7 @@ export class PlanViewerTab implements DocTab {
       () => {
         this.activeEditor = null;
         this.renderDocument();
+        this.renderFooter();
       },
     );
 
@@ -699,6 +750,7 @@ export class PlanViewerTab implements DocTab {
         this.activeEditor.initialBody = textarea.value;
       }
       saveBtn.disabled = textarea.value.trim() === "";
+      this.renderFooter();
     });
     textarea.addEventListener("keydown", (ev: KeyboardEvent) => {
       if (ev.key === "Escape") {
@@ -706,6 +758,7 @@ export class PlanViewerTab implements DocTab {
         ev.stopPropagation();
         this.activeEditor = null;
         this.renderDocument();
+        this.renderFooter();
         return;
       }
       const primary = this.isMac ? ev.metaKey && !ev.ctrlKey : ev.ctrlKey && !ev.metaKey;
@@ -729,99 +782,152 @@ export class PlanViewerTab implements DocTab {
     return el("div", { className: "sag-plan-comment-editor" }, children);
   }
 
-  private renderFooter(): void {
+  private ensureFooterMounted(): void {
     if (!this.footerEl) return;
-    clearNode(this.footerEl);
-
-    if (this.isReadOnly()) {
-      this.footerEl.appendChild(
-        el("span", {
-          className: "small text-body-secondary",
-          text: `Read-only (${this.readOnlyLabel})`,
-        }),
-      );
+    if (this.footerExecBarEl && this.footerEl.contains(this.footerExecBarEl)) {
       return;
     }
 
-    const count = this.getDrafts().length;
-    const countLabel =
-      count === 0
-        ? "Hover a section or press C to comment"
-        : `${count} ${count === 1 ? "comment" : "comments"}`;
+    this.footerReadOnlyEl = el("span", {
+      className: "small text-body-secondary",
+    });
+    this.footerCountEl = el("span", {
+      className: "small text-body-secondary sag-plan-footer-count",
+    });
 
-    const feedbackBtn = btn(
+    this.feedbackBtnEl = btn(
       "Send feedback",
       "btn btn-sm btn-outline-light",
       () => {
+        this.commitActiveEditorIfNonEmpty(true);
+        if (this.getDrafts().length === 0) return;
         void this.onRespond("feedback");
       },
       {
         title: "Stay in plan mode and revise the plan from your comments",
       },
     );
-    feedbackBtn.disabled = this.busy || count === 0;
 
-    const execModel = this.getExecModel();
-    const modelBtnChildren: HTMLElement[] = [
-      el("span", { className: "sag-plan-model-label text-truncate", text: execModel.label }),
-    ];
-    if (execModel.isAgentModeOverride) {
-      modelBtnChildren.push(
-        el("span", { className: "sag-plan-model-tag", text: "agent mode" }),
-      );
-    } else if (!execModel.toolsEnabled) {
-      modelBtnChildren.push(
-        el("span", { className: "sag-plan-model-tag is-warn", text: "Tools off" }),
-      );
-    }
-    modelBtnChildren.push(
-      el("span", { className: "sag-plan-model-caret", text: "▾" }),
-    );
+    this.modelLabelEl = el("span", { className: "sag-plan-model-label text-truncate" });
+    this.modelTagEl = el("span", { className: "sag-plan-model-tag" });
+    this.modelTagEl.hidden = true;
+    const caretEl = el("span", { className: "sag-plan-model-caret", text: "▾" });
     const modelBtn = el(
       "button",
       {
-        className: `btn btn-sm btn-outline-secondary sag-plan-model-btn${execModel.toolsEnabled ? "" : " is-warn"}`,
+        className: "btn btn-sm btn-outline-secondary sag-plan-model-btn",
         attrs: {
           type: "button",
           "aria-haspopup": "menu",
-          title: execModel.toolsEnabled
-            ? `Execute plan with ${execModel.label} (click to change)`
-            : `${execModel.label} has tools disabled; choose a tool-enabled model to execute`,
         },
       },
-      modelBtnChildren,
+      [this.modelLabelEl, this.modelTagEl, caretEl],
     ) as HTMLButtonElement;
-    modelBtn.disabled = this.busy;
     modelBtn.addEventListener("click", (ev) => {
       ev.stopPropagation();
       this.onOpenExecModelMenu(modelBtn);
     });
+    this.modelBtnEl = modelBtn;
 
     const proceedLabel = this.isMac ? "Proceed ⌘↵" : "Proceed Ctrl+↵";
-    const proceedBtn = btn(
+    this.proceedBtnEl = btn(
       proceedLabel,
       "btn btn-sm btn-primary sag-plan-proceed-btn",
       () => {
+        this.commitActiveEditorIfNonEmpty(true);
         void this.onRespond("proceed");
       },
-      {
-        title:
-          count > 0
-            ? `Switch to agent mode (${execModel.label}) and implement with your comments as binding notes`
-            : `Switch to agent mode (${execModel.label}) and implement this plan`,
-      },
     );
-    proceedBtn.disabled = this.busy;
 
-    this.footerEl.appendChild(
-      el("span", { className: "small text-body-secondary sag-plan-footer-count", text: countLabel }),
+    this.footerExecBarEl = el(
+      "div",
+      { className: "d-flex align-items-center gap-2 flex-shrink-0 sag-plan-exec-bar" },
+      [this.feedbackBtnEl, this.modelBtnEl, this.proceedBtnEl],
     );
-    this.footerEl.appendChild(
-      el("div", { className: "d-flex align-items-center gap-2 flex-shrink-0 sag-plan-exec-bar" }, [
-        feedbackBtn,
-        modelBtn,
-        proceedBtn,
-      ]),
-    );
+
+    this.footerEl.appendChild(this.footerReadOnlyEl);
+    this.footerEl.appendChild(this.footerCountEl);
+    this.footerEl.appendChild(this.footerExecBarEl);
+  }
+
+  private renderFooter(): void {
+    if (!this.footerEl) return;
+    this.ensureFooterMounted();
+    if (
+      !this.footerReadOnlyEl ||
+      !this.footerCountEl ||
+      !this.footerExecBarEl ||
+      !this.feedbackBtnEl ||
+      !this.modelBtnEl ||
+      !this.modelLabelEl ||
+      !this.modelTagEl ||
+      !this.proceedBtnEl
+    ) {
+      return;
+    }
+
+    if (this.isReadOnly()) {
+      this.footerReadOnlyEl.hidden = false;
+      setTextIfChanged(this.footerReadOnlyEl, `Read-only (${this.readOnlyLabel})`);
+      this.footerCountEl.hidden = true;
+      this.footerExecBarEl.hidden = true;
+      return;
+    }
+
+    this.footerReadOnlyEl.hidden = true;
+    this.footerCountEl.hidden = false;
+    this.footerExecBarEl.hidden = false;
+
+    const savedCount = this.getDrafts().length;
+    const activeEditorTrimmed = this.getActiveEditorText().trim();
+    const hasFeedback = savedCount > 0 || activeEditorTrimmed.length > 0;
+    const effectiveCount =
+      savedCount + (this.activeEditor?.mode === "new" && activeEditorTrimmed.length > 0 ? 1 : 0);
+    const countLabel =
+      effectiveCount === 0
+        ? "Hover a section or press C to comment"
+        : `${effectiveCount} ${effectiveCount === 1 ? "comment" : "comments"}`;
+
+    setTextIfChanged(this.footerCountEl, countLabel);
+    this.feedbackBtnEl.disabled = this.busy || !hasFeedback;
+
+    const execModel = this.getExecModel();
+    setTextIfChanged(this.modelLabelEl, execModel.label);
+    if (execModel.isAgentModeOverride) {
+      this.modelTagEl.hidden = false;
+      if (this.modelTagEl.className !== "sag-plan-model-tag") {
+        this.modelTagEl.className = "sag-plan-model-tag";
+      }
+      setTextIfChanged(this.modelTagEl, "agent mode");
+    } else if (!execModel.toolsEnabled) {
+      this.modelTagEl.hidden = false;
+      if (this.modelTagEl.className !== "sag-plan-model-tag is-warn") {
+        this.modelTagEl.className = "sag-plan-model-tag is-warn";
+      }
+      setTextIfChanged(this.modelTagEl, "Tools off");
+    } else {
+      this.modelTagEl.hidden = true;
+    }
+
+    const nextModelBtnClass = `btn btn-sm btn-outline-secondary sag-plan-model-btn${execModel.toolsEnabled ? "" : " is-warn"}`;
+    if (this.modelBtnEl.className !== nextModelBtnClass) {
+      this.modelBtnEl.className = nextModelBtnClass;
+    }
+    const nextModelTitle = execModel.toolsEnabled
+      ? `Execute plan with ${execModel.label} (click to change)`
+      : `${execModel.label} has tools disabled; choose a tool-enabled model to execute`;
+    if (this.modelBtnEl.title !== nextModelTitle) {
+      this.modelBtnEl.title = nextModelTitle;
+    }
+    this.modelBtnEl.disabled = this.busy;
+
+    const nextProceedTitle =
+      effectiveCount > 0
+        ? `Switch to agent mode (${execModel.label}) and implement with your comments as binding notes`
+        : `Switch to agent mode (${execModel.label}) and implement this plan`;
+    if (this.proceedBtnEl.title !== nextProceedTitle) {
+      this.proceedBtnEl.title = nextProceedTitle;
+    }
+    this.proceedBtnEl.disabled = this.busy;
   }
 }

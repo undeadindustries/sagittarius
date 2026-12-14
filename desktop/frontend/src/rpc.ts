@@ -561,6 +561,7 @@ export const rpc = {
   mcpSave(params: {
     sessionId: string;
     originalName?: string;
+    originalScope?: string;
     scope?: string;
     clearBearerToken?: boolean;
     form: MCPServerForm;
@@ -658,6 +659,9 @@ export const rpc = {
       | "reload"
       | "test";
     name?: string;
+    event?: string;
+    source?: string;
+    command?: string;
   }): Promise<OKResult> {
     return invoke<OKResult>("HooksMutate", params);
   },

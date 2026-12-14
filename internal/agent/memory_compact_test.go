@@ -300,3 +300,82 @@ func TestCompactModelLabel_NamesPrimaryModelFallback(t *testing.T) {
 		t.Fatalf("label = %q, want it to name the primary-model fallback", label)
 	}
 }
+
+func TestApplyMemoryCompact_RejectsWhenFileChangedSincePreview(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("SAGITTARIUS_HOME", home)
+	workDir := t.TempDir()
+
+	mustAdd(t, config.ScopeProject, workDir, "deploy target is gs://foo")
+	mustAdd(t, config.ScopeProject, workDir, "deploy target is gs://foo-prod")
+	path := config.ProjectMemoryPath(workDir)
+
+	runner := newCompactRunner(t, workDir, "- ("+today()+") deploy target is gs://foo-prod\n")
+	if _, err := runner.PreviewMemoryCompact(testContext(t), config.ScopeProject); err != nil {
+		t.Fatalf("PreviewMemoryCompact: %v", err)
+	}
+
+	// Simulate an intervening external edit (e.g. save_memory tool or editor).
+	mustAdd(t, config.ScopeProject, workDir, "brand new critical fact")
+	afterAdd, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("ReadFile: %v", err)
+	}
+
+	if _, err := runner.ApplyMemoryCompact(testContext(t)); err == nil || !strings.Contains(err.Error(), "changed since") {
+		t.Fatalf("ApplyMemoryCompact err = %v, want stale-file rejection", err)
+	}
+	assertFileContent(t, path, string(afterAdd))
+}
+
+func TestAppMemoryAddAndRemoveInvalidatePendingCompact(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("SAGITTARIUS_HOME", home)
+	workDir := t.TempDir()
+
+	mustAdd(t, config.ScopeProject, workDir, "alpha one")
+	mustAdd(t, config.ScopeProject, workDir, "alpha two")
+	projPath := config.ProjectMemoryPath(workDir)
+
+	runner := newCompactRunner(t, workDir, "- ("+today()+") alpha merged\n")
+	app := NewApp(AppConfig{Runner: runner})
+	h := app.SlashHooks()
+	ctx := testContext(t)
+
+	// Preview project compaction, then add a global memory: project proposal stays valid.
+	if _, err := h.PreviewMemoryCompact(ctx, config.ScopeProject); err != nil {
+		t.Fatalf("PreviewMemoryCompact(1): %v", err)
+	}
+	if _, err := h.AddMemory(ctx, "unrelated global fact", config.ScopeGlobal); err != nil {
+		t.Fatalf("AddMemory(global): %v", err)
+	}
+	// Adding a project memory invalidates the project proposal.
+	if _, err := h.AddMemory(ctx, "fresh project fact", config.ScopeProject); err != nil {
+		t.Fatalf("AddMemory(project): %v", err)
+	}
+	if _, err := h.ApplyMemoryCompact(ctx); err == nil {
+		t.Fatal("ApplyMemoryCompact succeeded after same-scope AddMemory; want rejection")
+	}
+	data, err := os.ReadFile(projPath)
+	if err != nil {
+		t.Fatalf("ReadFile: %v", err)
+	}
+	if !strings.Contains(string(data), "fresh project fact") {
+		t.Fatalf("fresh project fact was lost: %q", string(data))
+	}
+
+	// Preview project compaction again, then remove a project entry via RemoveMemory.
+	runner2 := newCompactRunner(t, workDir, "- ("+today()+") alpha merged\n- ("+today()+") fresh project fact\n")
+	app2 := NewApp(AppConfig{Runner: runner2})
+	h2 := app2.SlashHooks()
+	if _, err := h2.PreviewMemoryCompact(ctx, config.ScopeProject); err != nil {
+		t.Fatalf("PreviewMemoryCompact(2): %v", err)
+	}
+	// Global has 1 entry (index 1), project starts at index 2.
+	if _, err := h2.RemoveMemory(ctx, 2); err != nil {
+		t.Fatalf("RemoveMemory(project entry): %v", err)
+	}
+	if _, err := h2.ApplyMemoryCompact(ctx); err == nil {
+		t.Fatal("ApplyMemoryCompact succeeded after RemoveMemory mutated target file; want rejection")
+	}
+}

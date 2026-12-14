@@ -596,4 +596,99 @@ describe("FileDocument broadcasts (banners, hunks, diagnostics)", () => {
 
     doc.dispose();
   });
+
+  it("SVG preview toggle preserves unsaved edits without reloading from disk", async () => {
+    let readCalls = 0;
+    const diskSvg = "<svg><circle r=\"1\"/></svg>";
+    const doc = new FileDocument({
+      relPath: "assets/logo.svg",
+      editable: true,
+      statFile: async () => ({
+        path: "assets/logo.svg",
+        size: diskSvg.length,
+        mtimeNano: 100,
+      }),
+      readFile: async () => {
+        readCalls++;
+        return {
+          text: diskSvg,
+          encoding: "utf-8",
+          binary: false,
+          truncated: false,
+          size: diskSvg.length,
+          hash: "h-svg-1",
+          mtimeNano: 100,
+          eol: "lf",
+          bom: false,
+        };
+      },
+    });
+
+    await doc.loadFromDisk(false);
+    assert.equal(readCalls, 1);
+    assert.equal(doc.getContent()?.kind, "image");
+
+    // Switch to SVG source while clean -> loads from disk.
+    doc.setPreferSvgSource(true);
+    await new Promise((r) => setTimeout(r, 0));
+    assert.equal(readCalls, 2);
+    assert.equal(doc.getContent()?.kind, "text");
+
+    const view = new HeadlessEditorView(doc);
+    assert.equal(view.text, diskSvg);
+
+    // Edit SVG source so buffer becomes dirty.
+    const editedSvg = "<svg><circle r=\"9\"/></svg>";
+    view.target.dispatch({
+      changes: { from: 0, to: view.text.length, insert: editedSvg },
+    });
+    assert.equal(doc.isDirtyBuffer(), true);
+
+    // Toggle to preview while dirty -> renders preview from currentText without disk reload.
+    doc.setPreferSvgSource(false);
+    assert.equal(readCalls, 2, "must not reload from disk when dirty");
+    assert.equal(doc.isDirtyBuffer(), true, "dirty flag must remain true");
+    const previewContent = doc.getContent();
+    assert.equal(previewContent?.kind, "image");
+    assert.equal(
+      previewContent?.dataUrl,
+      `data:image/svg+xml;utf8,${encodeURIComponent(editedSvg)}`,
+    );
+    assert.deepEqual(view.banners.at(-1), { kind: "svg-toggle", showingSource: false });
+
+    // Toggle back to source while dirty -> remounts unsaved text without disk reload.
+    doc.setPreferSvgSource(true);
+    assert.equal(readCalls, 2, "must not reload from disk when switching back to source");
+    assert.equal(doc.isDirtyBuffer(), true, "dirty flag must still remain true");
+    assert.equal(doc.getContent()?.kind, "text");
+    assert.equal(view.text, editedSvg);
+    assert.deepEqual(view.banners.at(-1), { kind: "svg-toggle", showingSource: true });
+
+    doc.dispose();
+  });
+
+  it("loadRemainingReadOnlyChunks resets banner loadingAll=false on failure", async () => {
+    const toasts = [];
+    const doc = new FileDocument({
+      relPath: "big.log",
+      editable: true,
+      readFile: async () => {
+        throw new Error("network timeout");
+      },
+      onToast: (msg, isErr) => toasts.push({ msg, isErr }),
+    });
+    const view = new HeadlessEditorView(doc, { mount: false });
+
+    await doc.loadRemainingReadOnlyChunks(4096, 20000);
+
+    assert.deepEqual(view.banners.at(-1), {
+      kind: "large-readonly",
+      totalBytes: 20000,
+      loadedBytes: 4096,
+      loadingAll: false,
+    });
+    assert.equal(toasts.length, 1);
+    assert.equal(toasts[0]?.isErr, true);
+    doc.dispose();
+  });
 });

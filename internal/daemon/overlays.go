@@ -847,14 +847,34 @@ func (s *Server) handleProvidersCurate(ctx context.Context, raw json.RawMessage)
 			Message: "select at least one model before saving",
 		}
 	}
+	var docs *config.Documents
+	if ms.eng != nil {
+		docs = ms.eng.Docs
+	}
 	var coercedModel string
 	if err := ms.withIdleOp(func() error {
 		if err := deps.SetActiveModels(ctx, in.ProviderID, cleaned, scope); err != nil {
 			return err
 		}
 		eff := deps.ActiveModels(in.ProviderID)
-		if len(eff) > 0 &&
-			config.NormalizeProviderID(in.ProviderID) == config.NormalizeProviderID(deps.ActiveProviderID()) &&
+		if len(eff) == 0 {
+			return nil
+		}
+		activeID := strings.TrimSpace(deps.ActiveProviderID())
+		if activeID == "" {
+			if err := deps.SetModel(ctx, in.ProviderID, eff[0], scope); err != nil {
+				return err
+			}
+			activated, aErr := activateSavedProvider(ctx, docs, deps, in.ProviderID, "", scope)
+			if aErr != nil {
+				return aErr
+			}
+			if activated {
+				coercedModel = eff[0]
+			}
+			return nil
+		}
+		if config.NormalizeProviderID(in.ProviderID) == config.NormalizeProviderID(activeID) &&
 			!slices.Contains(eff, deps.CurrentModel(in.ProviderID)) {
 			if err := deps.SetModel(ctx, in.ProviderID, eff[0], scope); err != nil {
 				return err
@@ -870,7 +890,7 @@ func (s *Server) handleProvidersCurate(ctx context.Context, raw json.RawMessage)
 		CoercedModel: coercedModel,
 	}
 	if coercedModel != "" {
-		st := ms.statusSnapshot()
+		st := ms.emitCurrentStatus()
 		res.Status = &st
 	}
 	return res, nil
@@ -1386,6 +1406,10 @@ func (s *Server) handleMCPList(ctx context.Context, raw json.RawMessage) (any, e
 	}, nil
 }
 
+type mcpScopeMoveSaver interface {
+	SaveServerFromScope(ctx context.Context, originalName string, originalScope config.SettingScope, form mcpdialog.ServerForm, scope config.SettingScope) error
+}
+
 func (s *Server) handleMCPSave(ctx context.Context, raw json.RawMessage) (any, error) {
 	var in protocol.MCPSaveParams
 	if err := json.Unmarshal(raw, &in); err != nil {
@@ -1399,6 +1423,14 @@ func (s *Server) handleMCPSave(ctx context.Context, raw json.RawMessage) (any, e
 	scope, err := resolveEffectiveScope(in.Scope, deps.ProjectAvailable())
 	if err != nil {
 		return nil, err
+	}
+	var origScope config.SettingScope
+	hasOrigScope := strings.TrimSpace(in.OriginalScope) != ""
+	if hasOrigScope {
+		origScope, err = resolveEffectiveScope(in.OriginalScope, deps.ProjectAvailable())
+		if err != nil {
+			return nil, err
+		}
 	}
 	form := mcpdialog.ServerForm{
 		Name:        in.Form.Name,
@@ -1417,6 +1449,11 @@ func (s *Server) handleMCPSave(ctx context.Context, raw json.RawMessage) (any, e
 		ClearBearer: in.ClearBearerToken || in.Form.ClearBearerToken,
 	}
 	if err := ms.withIdleOp(func() error {
+		if hasOrigScope {
+			if mover, ok := deps.(mcpScopeMoveSaver); ok {
+				return mover.SaveServerFromScope(ctx, in.OriginalName, origScope, form, scope)
+			}
+		}
 		return deps.SaveServer(ctx, in.OriginalName, form, scope)
 	}); err != nil {
 		return nil, err
@@ -2117,12 +2154,15 @@ func (s *Server) handleHooksMutate(ctx context.Context, raw json.RawMessage) (an
 		// so it must not run under opMu (see ensureIdle).
 		name := strings.TrimSpace(in.Name)
 		if name == "" {
+			name = strings.TrimSpace(in.Command)
+		}
+		if name == "" {
 			return nil, &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: "name is required"}
 		}
 		if iErr := ms.ensureIdle(); iErr != nil {
 			return nil, iErr
 		}
-		out, mErr := h.TestHook(ctx, name)
+		out, mErr := ms.app.TestHookMatch(ctx, name, in.Event, in.Source, in.Command)
 		if mErr != nil {
 			return nil, mErr
 		}
@@ -2154,9 +2194,12 @@ func (s *Server) handleHooksMutate(ctx context.Context, raw json.RawMessage) (an
 		case "trust":
 			name := strings.TrimSpace(in.Name)
 			if name == "" {
+				name = strings.TrimSpace(in.Command)
+			}
+			if name == "" {
 				return &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: "name is required"}
 			}
-			if mErr := h.TrustHook(name); mErr != nil {
+			if mErr := ms.app.TrustHookMatch(name, in.Event, in.Source, in.Command); mErr != nil {
 				return mErr
 			}
 			info = fmt.Sprintf("Trusted project hook %q.", name)

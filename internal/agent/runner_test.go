@@ -1143,3 +1143,59 @@ func TestRunTurnCancelDuringMultiToolBatchEndsTurnAndKeepsPairing(t *testing.T) 
 		t.Fatalf("unstarted call-2 response missing error field: %+v", respParts[1].FunctionResponse.Response)
 	}
 }
+
+func TestCompleteInterruptedToolResponses(t *testing.T) {
+	t.Parallel()
+
+	t.Run("duplicate tool names with empty CallID preserve FIFO results", func(t *testing.T) {
+		calls := []provider.ToolCall{
+			{Name: "read_file"},
+			{Name: "read_file"},
+			{Name: "read_file"},
+		}
+		partial := []provider.FunctionResponse{
+			{Name: "read_file", Response: map[string]any{"output": "first.txt"}},
+			{Name: "read_file", Response: map[string]any{"output": "second.txt"}},
+		}
+
+		got := completeInterruptedToolResponses(calls, partial, context.Canceled)
+		if len(got) != 3 {
+			t.Fatalf("len(got) = %d, want 3", len(got))
+		}
+		if got[0].Response["output"] != "first.txt" {
+			t.Fatalf("got[0] = %+v, want first.txt", got[0].Response)
+		}
+		if got[1].Response["output"] != "second.txt" {
+			t.Fatalf("got[1] = %+v, want second.txt", got[1].Response)
+		}
+		if got[2].Response["error"] != "tool execution canceled by user" {
+			t.Fatalf("got[2] = %+v, want synthetic cancel error", got[2].Response)
+		}
+	})
+
+	t.Run("mixed CallID and empty CallID preserve order and custom cause", func(t *testing.T) {
+		calls := []provider.ToolCall{
+			{ID: "c1", Name: "grep"},
+			{Name: "read_file"},
+			{ID: "c3", Name: "shell"},
+		}
+		partial := []provider.FunctionResponse{
+			{Name: "read_file", Response: map[string]any{"output": "ok"}},
+			{CallID: "c1", Name: "grep", Response: map[string]any{"matches": 2}},
+		}
+
+		got := completeInterruptedToolResponses(calls, partial, errors.New("deadline reached"))
+		if len(got) != 3 {
+			t.Fatalf("len(got) = %d, want 3", len(got))
+		}
+		if got[0].CallID != "c1" || got[0].Response["matches"] != 2 {
+			t.Fatalf("got[0] = %+v, want c1 matches=2", got[0])
+		}
+		if got[1].Name != "read_file" || got[1].Response["output"] != "ok" {
+			t.Fatalf("got[1] = %+v, want read_file ok", got[1])
+		}
+		if got[2].CallID != "c3" || got[2].Response["error"] != "deadline reached" {
+			t.Fatalf("got[2] = %+v, want c3 deadline reached", got[2])
+		}
+	})
+}

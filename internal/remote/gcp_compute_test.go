@@ -10,9 +10,11 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"golang.org/x/crypto/ssh"
 	"golang.org/x/crypto/ssh/knownhosts"
@@ -263,5 +265,173 @@ func TestGCEResolverMetadataPushAndHostKeyVerification(t *testing.T) {
 	}
 	if err := cbGCE("compute.555666777:22", addr, badKey); err == nil {
 		t.Fatal("expected mismatch against google_compute_known_hosts")
+	}
+}
+
+func TestGCEHostKeyCallbackTOFUWithIAPAddr(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("SAGITTARIUS_HOME", home)
+	t.Setenv("HOME", home)
+
+	resolver := NewGCEResolver(NewGCPTokenProvider())
+	res := &resolvedGCEInstance{
+		Project:    "example-proj-123",
+		Zone:       "us-central1-a",
+		Instance:   "worker-vm-01",
+		InstanceID: "1234567890",
+	}
+
+	goodKey := testPublicKey(t)
+	badKey := testPublicKey(t)
+
+	// Exercise both the new single-colon IAP RemoteAddr and a legacy multi-colon
+	// label to ensure HostKeyCallback always normalizes to compute.<id>:22.
+	addrs := []net.Addr{
+		iapAddr{label: net.JoinHostPort("worker-vm-01.us-central1-a.example-proj-123.iap", "22")},
+		iapAddr{label: "iap://example-proj-123/us-central1-a/worker-vm-01:22"},
+	}
+
+	cb := resolver.HostKeyCallback(res)
+	// First-run TOFU persists into ~/.sagittarius/ssh/gcp_known_hosts.
+	if err := cb("compute.1234567890:22", addrs[0], goodKey); err != nil {
+		t.Fatalf("first-run TOFU with IAP addr failed: %v", err)
+	}
+
+	// Second connection against the same gcp_known_hosts succeeds (even with a
+	// fresh GCEResolver and multi-colon remote addr).
+	resolver2 := NewGCEResolver(NewGCPTokenProvider())
+	cb2 := resolver2.HostKeyCallback(res)
+	for _, a := range addrs {
+		if err := cb2("compute.1234567890:22", a, goodKey); err != nil {
+			t.Fatalf("second connection verification with remote %q failed: %v", a.String(), err)
+		}
+	}
+
+	// Mismatched host key must be rejected.
+	if err := cb2("compute.1234567890:22", addrs[0], badKey); err == nil {
+		t.Fatal("expected mismatched host key to be rejected")
+	}
+}
+
+func TestGCEResolverCacheKeyIsolation(t *testing.T) {
+	t.Parallel()
+
+	base := &config.GCPIAPConfig{
+		Project:  "proj-1",
+		Zone:     "us-central1-a",
+		Instance: "vm-1",
+		Account:  "alice@example.com",
+		SSHUser:  "alice",
+	}
+	baseWithDefaultNIC := &config.GCPIAPConfig{
+		Project:  "proj-1",
+		Zone:     "us-central1-a",
+		Instance: "vm-1",
+		Account:  "ALICE@example.com",
+		SSHUser:  "alice",
+		NIC:      "nic0",
+	}
+	if gceResolverCacheKey(base) != gceResolverCacheKey(baseWithDefaultNIC) {
+		t.Fatalf("empty NIC and nic0 (or account case) should share cache key: %q vs %q",
+			gceResolverCacheKey(base), gceResolverCacheKey(baseWithDefaultNIC))
+	}
+
+	diffNIC := *base
+	diffNIC.NIC = "nic1"
+	if gceResolverCacheKey(base) == gceResolverCacheKey(&diffNIC) {
+		t.Fatal("distinct NICs collided in gceResolverCacheKey")
+	}
+
+	diffCreds := *base
+	diffCreds.CredentialsFile = "/tmp/sa-a.json"
+	diffCredsB := *base
+	diffCredsB.CredentialsFile = "/tmp/sa-b.json"
+	if gceResolverCacheKey(base) == gceResolverCacheKey(&diffCreds) || gceResolverCacheKey(&diffCreds) == gceResolverCacheKey(&diffCredsB) {
+		t.Fatal("distinct CredentialsFile values collided in gceResolverCacheKey")
+	}
+
+	uncleanCreds := *base
+	uncleanCreds.CredentialsFile = "/tmp/sub/../sa-a.json"
+	if gceResolverCacheKey(&diffCreds) != gceResolverCacheKey(&uncleanCreds) {
+		t.Fatal("equivalent CredentialsFile paths should normalize to the same cache key")
+	}
+}
+
+func TestEnsureGCPSshKeyPairConcurrent(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("SAGITTARIUS_HOME", home)
+	t.Setenv("HOME", home)
+
+	const workers = 16
+	start := make(chan struct{})
+	type result struct {
+		privPath string
+		pubLine  string
+		pubBytes []byte
+		err      error
+	}
+	results := make([]result, workers)
+	var wg sync.WaitGroup
+	for i := range workers {
+		wg.Go(func() {
+			<-start
+			p, s, pub, err := ensureGCPSshKeyPair()
+			var pubBytes []byte
+			if s != nil {
+				pubBytes = s.PublicKey().Marshal()
+			}
+			results[i] = result{privPath: p, pubLine: pub, pubBytes: pubBytes, err: err}
+		})
+	}
+	close(start)
+	wg.Wait()
+
+	for i, r := range results {
+		if r.err != nil {
+			t.Fatalf("worker %d failed: %v", i, r.err)
+		}
+		if r.privPath != results[0].privPath || r.pubLine != results[0].pubLine || string(r.pubBytes) != string(results[0].pubBytes) {
+			t.Fatalf("worker %d returned divergent keypair from worker 0", i)
+		}
+	}
+
+	if runtime.GOOS != "windows" {
+		st, err := os.Stat(results[0].privPath)
+		if err != nil {
+			t.Fatalf("stat private key: %v", err)
+		}
+		if st.Mode().Perm() != 0o600 {
+			t.Fatalf("private key mode = %o, want 0600", st.Mode().Perm())
+		}
+	}
+}
+
+func TestPruneAndAppendSSHKeys(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 6, 15, 12, 0, 0, 0, time.UTC)
+	existing := strings.Join([]string{
+		"existing:ssh-ed25519 AAAApermanent existing@host",
+		`alice:ssh-ed25519 AAAAexpired google-ssh {"userName":"alice@example.com","expireOn":"2026-06-14T12:00:00+0000"}`,
+		`carol:ssh-ed25519 AAAAvalid google-ssh {"userName":"carol@example.com","expireOn":"2026-06-16T12:00:00+0000"}`,
+		`bob:ssh-ed25519 AAAAbobkey google-ssh {"userName":"bob@example.com","expireOn":"2026-06-16T12:00:00+0000"}`,
+		`dave:ssh-ed25519 AAAAexpRFC3339 google-ssh {"userName":"dave@example.com","expireOn":"2026-06-01T00:00:00Z"}`,
+	}, "\n")
+
+	newEntry := `bob:ssh-ed25519 AAAAbobkey google-ssh {"userName":"bob@example.com","expireOn":"2026-06-16T12:00:00+0000"}`
+	got := pruneAndAppendSSHKeys(existing, "bob", "ssh-ed25519", "AAAAbobkey", newEntry, now)
+
+	lines := strings.Split(got, "\n")
+	if len(lines) != 3 {
+		t.Fatalf("expected 3 lines after pruning expired & duplicate entries, got %d:\n%s", len(lines), got)
+	}
+	if lines[0] != "existing:ssh-ed25519 AAAApermanent existing@host" {
+		t.Fatalf("permanent key not preserved: %q", lines[0])
+	}
+	if !strings.Contains(lines[1], "carol:ssh-ed25519 AAAAvalid") {
+		t.Fatalf("non-expired other-user google-ssh key not preserved: %q", lines[1])
+	}
+	if lines[2] != newEntry {
+		t.Fatalf("new entry not appended: %q", lines[2])
 	}
 }

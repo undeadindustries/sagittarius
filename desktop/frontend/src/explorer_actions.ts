@@ -140,7 +140,7 @@ export class ExplorerActionsController {
         });
       }
     }
-    if (hasSelection && this.deps.onDownloadPaths) {
+    if (hasSelection && !isLocal && this.deps.onDownloadPaths) {
       items.push({
         label: "Download…",
         separatorBefore: !isLocal && items.length > 0,
@@ -485,29 +485,34 @@ export class ExplorerActionsController {
   }
 
   public openRecentlyDeleted(): void {
-    if (!this.deps.getWorkspaceKey()) return;
+    const wsKey = this.deps.getWorkspaceKey();
+    const ref = this.deps.fsClient.getRef();
+    if (!wsKey || !ref) return;
+    const pinnedRef: FSRef = { ...ref };
     openRecentlyDeletedDialog({
       workspaceLabel: this.deps.getWorkspaceLabel(),
       listTrash: async () => {
-        const res = await this.deps.fsClient.trashList();
+        const res = await this.deps.fsClient.trashList(pinnedRef);
         return res?.items ?? [];
       },
       restoreItems: async (trashIds, overwrite) => {
-        const res = await this.deps.fsClient.restore(trashIds, overwrite);
+        const res = await this.deps.fsClient.restore(trashIds, overwrite, pinnedRef);
         return {
           restoredPaths: (res?.restored ?? []).map((r) => r.path),
           conflicts: res?.conflicts ?? [],
         };
       },
       trashExistingPath: async (relPath) => {
-        await this.deps.fsClient.trash([relPath], false);
+        await this.deps.fsClient.trash([relPath], false, pinnedRef);
       },
       purgeItems: async (trashIds) => {
-        await this.deps.fsClient.trashPurge(trashIds);
+        await this.deps.fsClient.trashPurge(trashIds, pinnedRef);
       },
       onRestored: (restoredPaths) => {
-        this.markTabsUnderPathsDeleted(restoredPaths, false);
-        void this.deps.fileTree.refreshDirsForPaths(restoredPaths);
+        if (this.deps.getWorkspaceKey() === wsKey) {
+          this.markTabsUnderPathsDeleted(restoredPaths, false);
+          void this.deps.fileTree.refreshDirsForPaths(restoredPaths);
+        }
       },
       onToast: (msg, isErr) => this.deps.onToast(msg, isErr),
     });

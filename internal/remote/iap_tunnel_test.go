@@ -491,3 +491,280 @@ func TestIAPErrorClassification(t *testing.T) {
 		t.Fatalf("expected ErrIAPFirewallOrPort for 4003, got %v", err)
 	}
 }
+
+func TestIAPConnRemoteAddrValidHostPort(t *testing.T) {
+	t.Parallel()
+
+	upgrader := websocket.Upgrader{
+		Subprotocols: []string{iapSubprotocol},
+		CheckOrigin:  func(*http.Request) bool { return true },
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ws, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer func() { _ = ws.Close() }()
+		_ = ws.WriteMessage(websocket.BinaryMessage, encodeIAPTestFrame(iapTagConnectSuccessSID, []byte("sid-addr")))
+		for {
+			if _, _, err := ws.ReadMessage(); err != nil {
+				return
+			}
+		}
+	}))
+	defer srv.Close()
+
+	baseURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/v4"
+	tests := []struct {
+		name     string
+		project  string
+		zone     string
+		instance string
+		port     int
+		wantHost string
+		wantPort string
+	}{
+		{
+			name:     "standard project",
+			project:  "example-proj-123",
+			zone:     "us-central1-a",
+			instance: "worker-vm-01",
+			port:     22,
+			wantHost: "worker-vm-01.us-central1-a.example-proj-123.iap",
+			wantPort: "22",
+		},
+		{
+			name:     "domain-scoped project containing colon",
+			project:  "example.com:legacy-proj",
+			zone:     "us-west1-b",
+			instance: "vm-2",
+			port:     2222,
+			wantHost: "vm-2.us-west1-b.example.com:legacy-proj.iap",
+			wantPort: "2222",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			conn, err := DialIAP(ctx, IAPDialConfig{
+				Project:   tc.project,
+				Zone:      tc.zone,
+				Instance:  tc.instance,
+				Port:      tc.port,
+				BaseURL:   baseURL,
+				TokenFunc: func(context.Context) (string, error) { return "tok", nil },
+			})
+			if err != nil {
+				t.Fatalf("DialIAP: %v", err)
+			}
+			defer func() { _ = conn.Close() }()
+
+			host, port, err := net.SplitHostPort(conn.RemoteAddr().String())
+			if err != nil {
+				t.Fatalf("net.SplitHostPort(%q) failed: %v", conn.RemoteAddr().String(), err)
+			}
+			if host != tc.wantHost || port != tc.wantPort {
+				t.Fatalf("SplitHostPort(%q) = (%q, %q), want (%q, %q)", conn.RemoteAddr().String(), host, port, tc.wantHost, tc.wantPort)
+			}
+		})
+	}
+}
+
+func TestIAPStalePreReconnectACKIgnored(t *testing.T) {
+	t.Parallel()
+
+	upgrader := websocket.Upgrader{
+		Subprotocols: []string{iapSubprotocol},
+		CheckOrigin:  func(*http.Request) bool { return true },
+	}
+
+	reconnected := make(chan struct{})
+	var (
+		mu          sync.Mutex
+		serverAcked uint64
+		ws1         *websocket.Conn
+	)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ws, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer func() { _ = ws.Close() }()
+
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/v4/connect"):
+			mu.Lock()
+			ws1 = ws
+			mu.Unlock()
+			_ = ws.WriteMessage(websocket.BinaryMessage, encodeIAPTestFrame(iapTagConnectSuccessSID, []byte("sid-stale-ack")))
+			for {
+				mt, payload, rErr := ws.ReadMessage()
+				if rErr != nil {
+					return
+				}
+				if mt != websocket.BinaryMessage || len(payload) < 2 {
+					continue
+				}
+				if binary.BigEndian.Uint16(payload[:2]) == iapTagData {
+					data, _, _ := decodeIAPVarBytes(payload[2:])
+					mu.Lock()
+					serverAcked += uint64(len(data))
+					acked := serverAcked
+					mu.Unlock()
+					var ackBuf [8]byte
+					binary.BigEndian.PutUint64(ackBuf[:], acked)
+					_ = ws.WriteMessage(websocket.BinaryMessage, encodeIAPTestFrame(iapTagAck, ackBuf[:]))
+					// Drop the first socket right after accepting the initial payload.
+					_ = ws.Close()
+					return
+				}
+			}
+
+		case strings.HasSuffix(r.URL.Path, "/v4/reconnect"):
+			mu.Lock()
+			acked := serverAcked
+			mu.Unlock()
+			var ackBuf [8]byte
+			binary.BigEndian.PutUint64(ackBuf[:], acked)
+			_ = ws.WriteMessage(websocket.BinaryMessage, encodeIAPTestFrame(iapTagReconnectSuccessAck, ackBuf[:]))
+			select {
+			case <-reconnected:
+			default:
+				close(reconnected)
+			}
+			// Echo subsequent DATA frames back to verify the tunnel stays healthy.
+			for {
+				mt, payload, rErr := ws.ReadMessage()
+				if rErr != nil {
+					return
+				}
+				if mt != websocket.BinaryMessage || len(payload) < 2 {
+					continue
+				}
+				if binary.BigEndian.Uint16(payload[:2]) == iapTagData {
+					data, _, _ := decodeIAPVarBytes(payload[2:])
+					_ = ws.WriteMessage(websocket.BinaryMessage, encodeIAPTestFrame(iapTagData, data))
+				}
+			}
+		}
+	}))
+	defer srv.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	rawConn, err := DialIAP(ctx, IAPDialConfig{
+		Project:   "example-proj-123",
+		Zone:      "us-central1-a",
+		Instance:  "worker-vm-01",
+		Port:      22,
+		BaseURL:   "ws" + strings.TrimPrefix(srv.URL, "http") + "/v4",
+		TokenFunc: func(context.Context) (string, error) { return "tok", nil },
+	})
+	if err != nil {
+		t.Fatalf("DialIAP: %v", err)
+	}
+	defer func() { _ = rawConn.Close() }()
+
+	if _, err := rawConn.Write([]byte("initial-payload-16")); err != nil {
+		t.Fatalf("initial Write: %v", err)
+	}
+	select {
+	case <-reconnected:
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for /v4/reconnect")
+	}
+	_ = ws1
+
+	// Inject a stale gen=1 ACK with a smaller byte count than confirmed (18).
+	// Before the fix, sendLoop checked sig.code == -1 before sig.gen != gen and
+	// killed the reconnected tunnel with "out-of-order IAP ACK".
+	ic := rawConn.(*iapConn)
+	select {
+	case ic.reconnectCh <- iapReconnectSignal{gen: 1, code: -1, err: ackUpdateErr(1)}:
+	case <-ctx.Done():
+		t.Fatal("timed out queueing stale gen=1 ACK")
+	}
+
+	// Send and read back a frame on gen=2 to prove the tunnel is still alive.
+	want := []byte("post-reconnect-ok")
+	if _, err := rawConn.Write(want); err != nil {
+		t.Fatalf("post-reconnect Write failed: %v", err)
+	}
+	_ = rawConn.SetReadDeadline(time.Now().Add(3 * time.Second))
+	buf := make([]byte, len(want))
+	if _, err := io.ReadFull(rawConn, buf); err != nil {
+		t.Fatalf("post-reconnect Read failed (stale ACK killed tunnel?): %v", err)
+	}
+	if !bytes.Equal(buf, want) {
+		t.Fatalf("echoed payload = %q, want %q", buf, want)
+	}
+}
+
+func TestIAPCloseCancelsInFlightReconnectPromptly(t *testing.T) {
+	t.Parallel()
+
+	upgrader := websocket.Upgrader{
+		Subprotocols: []string{iapSubprotocol},
+		CheckOrigin:  func(*http.Request) bool { return true },
+	}
+
+	reconnectStarted := make(chan struct{})
+	releaseReconnect := make(chan struct{})
+	defer close(releaseReconnect)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/v4/connect"):
+			ws, err := upgrader.Upgrade(w, r, nil)
+			if err != nil {
+				return
+			}
+			_ = ws.WriteMessage(websocket.BinaryMessage, encodeIAPTestFrame(iapTagConnectSuccessSID, []byte("sid-cancel-close")))
+			// Close immediately to force sendLoop into reconnect().
+			_ = ws.Close()
+		case strings.HasSuffix(r.URL.Path, "/v4/reconnect"):
+			select {
+			case <-reconnectStarted:
+			default:
+				close(reconnectStarted)
+			}
+			// Stall the reconnect handshake until either the client cancels or test ends.
+			select {
+			case <-r.Context().Done():
+			case <-releaseReconnect:
+			}
+		}
+	}))
+	defer srv.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	conn, err := DialIAP(ctx, IAPDialConfig{
+		Project:   "example-proj-123",
+		Zone:      "us-central1-a",
+		Instance:  "worker-vm-01",
+		Port:      22,
+		BaseURL:   "ws" + strings.TrimPrefix(srv.URL, "http") + "/v4",
+		TokenFunc: func(context.Context) (string, error) { return "tok", nil },
+	})
+	if err != nil {
+		t.Fatalf("DialIAP: %v", err)
+	}
+
+	select {
+	case <-reconnectStarted:
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for reconnect() to start")
+	}
+
+	start := time.Now()
+	if err := conn.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("Close() blocked for %s waiting on in-flight reconnect (expected prompt cancel)", elapsed)
+	}
+}

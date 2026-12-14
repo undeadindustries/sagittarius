@@ -20,6 +20,7 @@ import (
 const (
 	iapSSHHandshakeTimeout  = 25 * time.Second
 	iapSSHKeepAliveInterval = 15 * time.Second
+	iapSSHKeepAliveTimeout  = 10 * time.Second
 	iapSSHKeepAliveMaxMiss  = 3
 )
 
@@ -37,6 +38,10 @@ type iapSSHPool struct {
 	tokens   *GCPTokenProvider
 	resolver *GCEResolver
 	dialIAP  func(ctx context.Context, cfg IAPDialConfig) (net.Conn, error)
+
+	// Optional test overrides; default to package constants when <= 0.
+	keepAliveInterval time.Duration
+	keepAliveTimeout  time.Duration
 
 	mu      sync.Mutex
 	clients map[string]*iapSSHClientEntry
@@ -63,9 +68,10 @@ func iapClientPoolKey(cfg *config.GCPIAPConfig, port int) string {
 		strings.TrimSpace(cfg.Project),
 		strings.TrimSpace(cfg.Zone),
 		strings.TrimSpace(cfg.Instance),
-		strings.TrimSpace(cfg.Account),
+		strings.ToLower(strings.TrimSpace(cfg.Account)),
 		strings.TrimSpace(cfg.SSHUser),
-		strings.TrimSpace(cfg.NIC),
+		normalizedIAPNIC(cfg.NIC),
+		normalizedIAPCredentialsFile(cfg.CredentialsFile),
 		strconv.Itoa(p),
 	}, "\x00")
 }
@@ -187,8 +193,21 @@ func (p *iapSSHPool) dialSSHOverIAP(
 		Timeout:         iapSSHHandshakeTimeout,
 	}
 
-	targetAddr := fmt.Sprintf("compute.%s:%d", res.InstanceID, port)
+	targetAddr := net.JoinHostPort("compute."+res.InstanceID, strconv.Itoa(port))
+	stopCancel := context.AfterFunc(dialCtx, func() {
+		_ = rawConn.Close()
+	})
 	c, chans, reqs, err := ssh.NewClientConn(rawConn, targetAddr, sshCfg)
+	if !stopCancel() {
+		if c != nil {
+			_ = c.Close()
+		}
+		_ = rawConn.Close()
+		if err == nil {
+			err = dialCtx.Err()
+		}
+		return nil, fmt.Errorf("SSH handshake over IAP (%s/%s/%s as %s): %w", res.Project, res.Zone, res.Instance, res.SSHUser, err)
+	}
 	if err != nil {
 		_ = rawConn.Close()
 		return nil, fmt.Errorf("SSH handshake over IAP (%s/%s/%s as %s): %w", res.Project, res.Zone, res.Instance, res.SSHUser, err)
@@ -198,7 +217,16 @@ func (p *iapSSHPool) dialSSHOverIAP(
 
 func (p *iapSSHPool) monitorClient(entry *iapSSHClientEntry) {
 	missed := 0
-	ticker := time.NewTicker(iapSSHKeepAliveInterval)
+	interval := p.keepAliveInterval
+	if interval <= 0 {
+		interval = iapSSHKeepAliveInterval
+	}
+	probeTimeout := p.keepAliveTimeout
+	if probeTimeout <= 0 {
+		probeTimeout = iapSSHKeepAliveTimeout
+	}
+
+	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	defer close(entry.doneCh)
 
@@ -214,12 +242,29 @@ func (p *iapSSHPool) monitorClient(entry *iapSSHClientEntry) {
 			p.evict(entry)
 			return
 		case <-ticker.C:
-			_, _, err := entry.client.SendRequest("keepalive@openssh.com", true, nil)
-			if err != nil {
+			probeCh := make(chan error, 1)
+			go func() {
+				_, _, err := entry.client.SendRequest("keepalive@openssh.com", true, nil)
+				probeCh <- err
+			}()
+			timer := time.NewTimer(probeTimeout)
+			var probeErr error
+			select {
+			case err := <-waitErrCh:
+				timer.Stop()
+				entry.closeErr = err
+				p.evict(entry)
+				return
+			case probeErr = <-probeCh:
+				timer.Stop()
+			case <-timer.C:
+				probeErr = fmt.Errorf("IAP SSH keepalive timed out after %s", probeTimeout)
+			}
+			if probeErr != nil {
 				missed++
 				if missed >= iapSSHKeepAliveMaxMiss {
 					_ = entry.client.Close()
-					entry.closeErr = err
+					entry.closeErr = probeErr
 					p.evict(entry)
 					return
 				}
@@ -275,8 +320,14 @@ func startIAPSSHWithPool(ctx context.Context, pool *iapSSHPool, opts SSHDialOpti
 	if opts.IAP == nil {
 		return nil, errors.New("startIAPSSH requires IAP configuration")
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	entry, err := pool.acquireClient(ctx, opts.IAP, opts.Port)
 	if err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	sess, err := entry.client.NewSession()

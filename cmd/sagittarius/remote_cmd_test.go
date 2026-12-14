@@ -1,11 +1,16 @@
 package main
 
 import (
+	"context"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/undeadindustries/sagittarius/internal/config"
+	"github.com/undeadindustries/sagittarius/internal/credentials"
+	"github.com/undeadindustries/sagittarius/internal/remote"
+	"github.com/undeadindustries/sagittarius/internal/storage"
 )
 
 func TestRemoteSubcommands_AddListRemoveAndSSHTargetResolution(t *testing.T) {
@@ -136,5 +141,132 @@ connection=iap
 	hostsAfter, _ := reloaded.RemoteHosts()
 	if hostsAfter["vm-one"].IAP.Project != "other-proj-999" {
 		t.Fatalf("expected --overwrite to update vm-one project, got %+v", hostsAfter["vm-one"].IAP)
+	}
+}
+
+func TestEnsureEphemeralRemoteSavedIAPAccountIsolation(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("SAGITTARIUS_HOME", home)
+	t.Setenv("SAGITTARIUS_FORCE_FILE_STORAGE", "true")
+
+	alice, err := resolveCLISSHTarget("iap://alice@example.com@example-proj-123/us-central1-a/vm-1:/srv/app", "")
+	if err != nil {
+		t.Fatalf("resolve alice: %v", err)
+	}
+	bob, err := resolveCLISSHTarget("iap://bob@example.com@example-proj-123/us-central1-a/vm-1:/srv/app", "")
+	if err != nil {
+		t.Fatalf("resolve bob: %v", err)
+	}
+	if alice.Workspace.HostID == bob.Workspace.HostID {
+		t.Fatalf("alice and bob ad-hoc IAP targets shared HostID %q", alice.Workspace.HostID)
+	}
+	if err := ensureEphemeralRemoteSaved(alice); err != nil {
+		t.Fatalf("save alice: %v", err)
+	}
+	if err := ensureEphemeralRemoteSaved(bob); err != nil {
+		t.Fatalf("save bob: %v", err)
+	}
+
+	loader, err := config.NewLoader()
+	if err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := loader.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	hosts, err := loaded.RemoteHosts()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if hosts[alice.Workspace.HostID].IAP.Account != "alice@example.com" {
+		t.Fatalf("alice profile account = %q", hosts[alice.Workspace.HostID].IAP.Account)
+	}
+	if hosts[bob.Workspace.HostID].IAP.Account != "bob@example.com" {
+		t.Fatalf("bob profile account = %q", hosts[bob.Workspace.HostID].IAP.Account)
+	}
+
+	// Even if a conflicting profile shares the same HostID under another account,
+	// ensureEphemeralRemoteSaved must refuse to reuse it.
+	conflict := bob
+	conflict.Workspace.HostID = alice.Workspace.HostID
+	if err := ensureEphemeralRemoteSaved(conflict); err == nil {
+		t.Fatal("expected conflict error when reusing same HostID for different GCP account")
+	}
+}
+
+func TestRemoteGCPAuthSubcommand(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("SAGITTARIUS_HOME", home)
+	t.Setenv("SAGITTARIUS_FORCE_FILE_STORAGE", "true")
+
+	credJSON := `{"type":"authorized_user","client_id":"cid","client_secret":"csec","refresh_token":"rtok"}`
+	credFile := filepath.Join(t.TempDir(), "adc.json")
+	if err := os.WriteFile(credFile, []byte(credJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Store credentials.
+	if code := run([]string{"remote", "gcp-auth", "alice@example.com", "--file", credFile}); code != 0 {
+		t.Fatalf("remote gcp-auth --file exited with %d", code)
+	}
+	got, err := credentials.ResolveGCPAccountCredentials(context.Background(), "alice@example.com")
+	if err != nil {
+		t.Fatalf("ResolveGCPAccountCredentials: %v", err)
+	}
+	if got != credJSON {
+		t.Fatalf("stored credentials mismatch: got %q", got)
+	}
+
+	// Clear credentials.
+	if code := run([]string{"remote", "gcp-auth", "alice@example.com", "--clear"}); code != 0 {
+		t.Fatalf("remote gcp-auth --clear exited with %d", code)
+	}
+	after, err := credentials.ResolveGCPAccountCredentials(context.Background(), "alice@example.com")
+	if err != nil {
+		t.Fatalf("ResolveGCPAccountCredentials after clear: %v", err)
+	}
+	if after != "" {
+		t.Fatalf("expected cleared credentials, still got %q", after)
+	}
+
+	// Invalid usages return exit code 2.
+	badJSONFile := filepath.Join(t.TempDir(), "bad.json")
+	if err := os.WriteFile(badJSONFile, []byte(`not-json`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, args := range [][]string{
+		{"remote", "gcp-auth"},
+		{"remote", "gcp-auth", "not-an-email", "--clear"},
+		{"remote", "gcp-auth", "alice@example.com"},
+		{"remote", "gcp-auth", "alice@example.com", "--file", credFile, "--clear"},
+		{"remote", "gcp-auth", "alice@example.com", "--file", badJSONFile},
+	} {
+		if code := run(args); code != 2 {
+			t.Fatalf("run(%v) = %d, want 2", args, code)
+		}
+	}
+}
+
+func TestEnsureCLIBrainRemoteConsentUsesTargetSummary(t *testing.T) {
+	target := &remote.ResolvedTarget{
+		Workspace: storage.Workspace{HostID: "vm-1", Root: "/srv/app"},
+		Profile: config.RemoteHostProfile{
+			Transport: config.TransportGCPIAP,
+			IAP: &config.GCPIAPConfig{
+				Project:  "example-proj-123",
+				Zone:     "us-central1-a",
+				Instance: "vm-1",
+				Account:  "alice@example.com",
+			},
+			BrainRemote: config.BrainRemoteConfig{Enabled: true},
+		},
+	}
+	err := ensureCLIBrainRemoteConsent(target, false)
+	if err == nil {
+		t.Fatal("expected ErrBrainConsentRequired")
+	}
+	if !strings.Contains(err.Error(), "iap://alice@example.com@example-proj-123/us-central1-a/vm-1") {
+		t.Fatalf("expected IAP TargetSummary in consent error, got: %v", err)
 	}
 }

@@ -228,16 +228,17 @@ type Host interface {
 // BootstrapResult returns the initial daemon handshake, project/session lists,
 // persisted desktop UI state, and CLI hand-off flags when the frontend boots.
 type BootstrapResult struct {
-	Init          protocol.InitializeResult `json:"init"`
-	Projects      []protocol.ProjectRef     `json:"projects"`
-	Sessions      []protocol.SessionSummary `json:"sessions"`
-	RemoteHosts   []protocol.RemoteHostItem `json:"remoteHosts,omitempty"`
-	SSHAliases    []string                  `json:"sshAliases,omitempty"`
-	InitialLaunch LaunchFlags               `json:"initialLaunch"`
-	Window        WindowSpec                `json:"window"`
-	ClientID      string                    `json:"clientId"`
-	UIState       DesktopUIState            `json:"uiState"`
-	UserHome      string                    `json:"userHome,omitempty"`
+	Init               protocol.InitializeResult `json:"init"`
+	Projects           []protocol.ProjectRef     `json:"projects"`
+	Sessions           []protocol.SessionSummary `json:"sessions"`
+	RemoteHosts        []protocol.RemoteHostItem `json:"remoteHosts,omitempty"`
+	SSHAliases         []string                  `json:"sshAliases,omitempty"`
+	InitialLaunch      LaunchFlags               `json:"initialLaunch"`
+	PendingMenuActions []string                  `json:"pendingMenuActions,omitempty"`
+	Window             WindowSpec                `json:"window"`
+	ClientID           string                    `json:"clientId"`
+	UIState            DesktopUIState            `json:"uiState"`
+	UserHome           string                    `json:"userHome,omitempty"`
 }
 
 // Daemon connection tuning. Every frontend RPC funnels through ensureClient,
@@ -540,7 +541,7 @@ func (s *Service) handleSecondInstance(flags LaunchFlags) {
 				SessionID: flags.SessionID,
 			})
 			if err == nil && spec.Name != "" {
-				mw.EmitWindowEvent(spec.Name, EventLaunchHandOff, flags)
+				s.deliverWindowLaunch(spec.Name, flags)
 			}
 			return
 		}
@@ -557,13 +558,13 @@ func (s *Service) handleSecondInstance(flags LaunchFlags) {
 			SessionID: flags.SessionID,
 		})
 		if err == nil && spec.Name != "" {
-			mw.EmitWindowEvent(spec.Name, EventLaunchHandOff, flags)
+			s.deliverWindowLaunch(spec.Name, flags)
 		}
 		return
 	}
 
 	host.ShowAndFocusWindow()
-	host.EmitEvent(EventLaunchHandOff, flags)
+	s.deliverWindowLaunch(DefaultWindowName, flags)
 }
 
 // ensureClient returns the live daemon client for the calling window, dialing
@@ -980,10 +981,37 @@ func (s *Service) Bootstrap(ctx context.Context) (*BootstrapResult, error) {
 	winName := s.windowName(ctx)
 	s.mu.Lock()
 	slot := s.slotLocked(winName)
+	slot.bootstrapped = true
 	spec := slot.spec
+	pendingActions := slot.pendingMenuActions
+	slot.pendingMenuActions = nil
 	var launch LaunchFlags
-	if spec.Kind == WindowKindAll {
-		launch = s.launchFlags
+	if slot.pendingLaunch != nil {
+		launch = *slot.pendingLaunch
+		slot.pendingLaunch = nil
+		if spec.Kind == WindowKindAll {
+			slot.spec.SessionID = ""
+			slot.spec.Root = ""
+			slot.spec.HostID = ""
+			s.launchFlags.SessionID = ""
+		} else {
+			launch.NewWindow = true
+			launch.WindowKind = spec.Kind
+		}
+	} else if spec.Kind == WindowKindAll {
+		if spec.SessionID != "" || spec.Root != "" || spec.HostID != "" {
+			launch = LaunchFlags{
+				SocketPath: s.launchFlags.SocketPath,
+				SessionID:  spec.SessionID,
+				WorkDir:    spec.Root,
+				HostID:     spec.HostID,
+			}
+			slot.spec.SessionID = ""
+			slot.spec.Root = ""
+			slot.spec.HostID = ""
+		} else {
+			launch = s.launchFlags
+		}
 		s.launchFlags.SessionID = ""
 	} else {
 		launch = LaunchFlags{
@@ -998,16 +1026,17 @@ func (s *Service) Bootstrap(ctx context.Context) (*BootstrapResult, error) {
 
 	userHome, _ := os.UserHomeDir()
 	return &BootstrapResult{
-		Init:          *initRes,
-		Projects:      projRes.Projects,
-		Sessions:      sessRes.Sessions,
-		RemoteHosts:   remoteHosts,
-		SSHAliases:    sshAliases,
-		InitialLaunch: launch,
-		Window:        spec,
-		ClientID:      s.clientID,
-		UIState:       s.loadUIStateForKind(spec.Kind),
-		UserHome:      userHome,
+		Init:               *initRes,
+		Projects:           projRes.Projects,
+		Sessions:           sessRes.Sessions,
+		RemoteHosts:        remoteHosts,
+		SSHAliases:         sshAliases,
+		InitialLaunch:      launch,
+		PendingMenuActions: pendingActions,
+		Window:             spec,
+		ClientID:           s.clientID,
+		UIState:            s.loadUIStateForKind(spec.Kind),
+		UserHome:           userHome,
 	}, nil
 }
 
@@ -1746,13 +1775,29 @@ func (s *Service) OpsInvoke(ctx context.Context, p protocol.OpsInvokeParams) (*p
 		return nil, err
 	}
 	res, err := cli.OpsInvoke(ctx, p)
-	if err == nil && len(p.Path) >= 2 && p.Path[0] == "chat" {
-		switch p.Path[1] {
-		case "rename", "fork", "temp", "keep", "save":
-			s.emitBroadcast(EventListsChanged, nil)
-		}
+	if err == nil && isChatListMutatingOp(p) {
+		s.emitBroadcast(EventListsChanged, nil)
 	}
 	return res, err
+}
+
+// isChatListMutatingOp reports whether p invokes a /chat operation that alters
+// sidebar session listings across open windows, handling both structured Path
+// slices and raw Op strings (such as "chat keep" or "/chat rename").
+func isChatListMutatingOp(p protocol.OpsInvokeParams) bool {
+	path := p.Path
+	if len(path) == 0 && strings.TrimSpace(p.Op) != "" {
+		path = strings.Fields(strings.TrimPrefix(strings.TrimSpace(p.Op), "/"))
+	}
+	if len(path) < 2 || strings.ToLower(path[0]) != "chat" {
+		return false
+	}
+	switch strings.ToLower(path[1]) {
+	case "rename", "fork", "temp", "keep", "save":
+		return true
+	default:
+		return false
+	}
 }
 
 func (s *Service) Complete(ctx context.Context, p protocol.CompleteParams) (*protocol.CompleteResult, error) {

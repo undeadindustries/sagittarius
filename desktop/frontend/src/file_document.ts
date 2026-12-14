@@ -755,6 +755,27 @@ export class FileDocument {
 
   public setPreferSvgSource(prefer: boolean): void {
     this.preferSvgSource = prefer;
+    if (this.isDirty && this.currentText !== null) {
+      if (!prefer) {
+        const sizeBytes = new TextEncoder().encode(this.currentText).byteLength;
+        this.setBanner({ kind: "svg-toggle", showingSource: false });
+        this.setContentAndBroadcast({
+          kind: "image",
+          mime: "image/svg+xml",
+          sizeBytes,
+          dataUrl: `data:image/svg+xml;utf8,${encodeURIComponent(this.currentText)}`,
+        });
+        return;
+      }
+      this.setBanner({ kind: "svg-toggle", showingSource: true });
+      this.setContentAndBroadcast({
+        kind: "text",
+        text: this.currentText,
+        readOnly: false,
+        preserveViewport: false,
+      });
+      return;
+    }
     void this.loadFromDisk(false);
   }
 
@@ -1182,6 +1203,14 @@ export class FileDocument {
         this.setBanner({ kind: "large-readonly-full", totalBytes });
       }
     } catch (err) {
+      if (!this.disposed) {
+        this.setBanner({
+          kind: "large-readonly",
+          totalBytes,
+          loadedBytes: offset,
+          loadingAll: false,
+        });
+      }
       this.opts.onToast?.(`Failed loading remaining file chunks: ${formatError(err)}`, true);
     }
   }

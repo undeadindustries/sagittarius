@@ -151,14 +151,19 @@ export class SideQuestionTab implements PanelBodyTab {
   private active = true;
   private editingTitle = false;
   private sending = false;
+  private promoting = false;
   private syncingDetails = false;
   private spinnerTimerId: number | null = null;
   private localCancelRequestedAtMs = 0;
+  private lastOriginKey: string | null = null;
+  private lastQuoteKey: string | null = null;
 
   /** Tracks explicit user expand/collapse toggles on `<details class="sag-btw-steps">`. */
   private readonly manualStepsOpen = new Map<string, boolean>();
   /** Frozen elapsed duration (ms) captured when a running turn completes. */
   private readonly turnElapsedMs = new Map<string, number>();
+  /** Latest assistant markdown per turn group so in-place patched Copy buttons copy current text. */
+  private readonly latestAssistantText = new Map<string, string>();
   /** Live references to the currently running turn's spinner & summary elements. */
   private liveSpinnerEl: HTMLSpanElement | null = null;
   private liveSummaryTextEl: HTMLSpanElement | null = null;
@@ -177,6 +182,8 @@ export class SideQuestionTab implements PanelBodyTab {
     clearNode(container);
     this.mounted = true;
     this.active = true;
+    this.lastOriginKey = null;
+    this.lastQuoteKey = null;
 
     this.titleSpanEl = el("span", {
       className: "sag-btw-title",
@@ -248,7 +255,7 @@ export class SideQuestionTab implements PanelBodyTab {
       "Continue as New Conversation",
       "btn btn-sm btn-outline-light sag-btw-promote-btn",
       () => {
-        void this.opts.onPromote();
+        void this.handlePromoteClick();
       },
     );
     this.promoteBtnEl.hidden = true;
@@ -372,7 +379,7 @@ export class SideQuestionTab implements PanelBodyTab {
     const nextTitle = snap.title.trim() || DEFAULT_SIDE_QUESTION_TITLE;
     this.title = nextTitle;
     if (this.titleSpanEl && !this.editingTitle) {
-      this.titleSpanEl.textContent = nextTitle;
+      setTextIfChanged(this.titleSpanEl, nextTitle);
     }
 
     if (!snap.running && !snap.stopping) {
@@ -412,6 +419,10 @@ export class SideQuestionTab implements PanelBodyTab {
     this.mounted = false;
     this.active = false;
     this.editingTitle = false;
+    this.promoting = false;
+    this.lastOriginKey = null;
+    this.lastQuoteKey = null;
+    this.latestAssistantText.clear();
     this.liveSpinnerEl = null;
     this.liveSummaryTextEl = null;
     this.liveSummaryToolNames = [];
@@ -473,6 +484,22 @@ export class SideQuestionTab implements PanelBodyTab {
       this.titleSpanEl.textContent = next;
     }
     await this.opts.onRename(next);
+  }
+
+  private async handlePromoteClick(): Promise<void> {
+    if (this.promoting) return;
+    this.promoting = true;
+    if (this.promoteBtnEl) {
+      this.promoteBtnEl.disabled = true;
+    }
+    try {
+      await this.opts.onPromote();
+    } finally {
+      this.promoting = false;
+      if (this.promoteBtnEl) {
+        this.promoteBtnEl.disabled = false;
+      }
+    }
   }
 
   private async handleDeleteClick(): Promise<void> {
@@ -539,6 +566,7 @@ export class SideQuestionTab implements PanelBodyTab {
     this.syncStopButton(snap, nowMs);
     if (this.promoteBtnEl) {
       this.promoteBtnEl.hidden = !hasSession || snap.running;
+      this.promoteBtnEl.disabled = this.promoting;
     }
     if (this.deleteBtnEl) {
       this.deleteBtnEl.hidden = !hasSession;
@@ -580,8 +608,15 @@ export class SideQuestionTab implements PanelBodyTab {
   private syncOriginBanner(snap: SideQuestionTabSnapshot): void {
     if (!this.originEl) return;
     const preview = snap.branchedFromPreview.trim();
+    const originItemId = snap.originItemId ?? "";
+    const hasScrollCb = Boolean(originItemId && this.opts.onScrollToOrigin);
+    const key = `${snap.branchedDuringTurn ? "1" : "0"}\x1f${preview}\x1f${hasScrollCb ? originItemId : ""}`;
+    if (key === this.lastOriginKey) return;
+    this.lastOriginKey = key;
+
     if (!preview && !snap.branchedDuringTurn) {
       this.originEl.hidden = true;
+      clearNode(this.originEl);
       return;
     }
     this.originEl.hidden = false;
@@ -592,7 +627,6 @@ export class SideQuestionTab implements PanelBodyTab {
       el("span", { className: "sag-btw-origin-label", text: labelText }),
     );
     if (preview) {
-      const originItemId = snap.originItemId;
       if (originItemId && this.opts.onScrollToOrigin) {
         const scrollCb = this.opts.onScrollToOrigin;
         const linkBtn = el("button", {
@@ -616,6 +650,9 @@ export class SideQuestionTab implements PanelBodyTab {
   private syncQuotePill(snap: SideQuestionTabSnapshot): void {
     if (!this.quoteWrapEl) return;
     const formatted = formatQuotedSelectionForBtw(snap.quotedSnippet ?? "");
+    if (formatted === this.lastQuoteKey) return;
+    this.lastQuoteKey = formatted;
+
     if (!formatted) {
       this.quoteWrapEl.hidden = true;
       clearNode(this.quoteWrapEl);
@@ -686,9 +723,11 @@ export class SideQuestionTab implements PanelBodyTab {
       this.activeRunningGroupId = "";
     }
 
-    this.liveSpinnerEl = null;
-    this.liveSummaryTextEl = null;
-    this.liveSummaryToolNames = [];
+    if (!snap.running) {
+      this.liveSpinnerEl = null;
+      this.liveSummaryTextEl = null;
+      this.liveSummaryToolNames = [];
+    }
 
     const entries: TranscriptEntry<HTMLElement>[] = [];
 
@@ -729,6 +768,12 @@ export class SideQuestionTab implements PanelBodyTab {
     }
 
     this.reconciler.reconcile(reconcileKey, entries);
+    if (snap.running && (!this.liveSpinnerEl || !this.liveSpinnerEl.isConnected)) {
+      this.liveSpinnerEl =
+        this.threadEl?.querySelector<HTMLSpanElement>(".sag-btw-spinner") ?? null;
+      this.liveSummaryTextEl =
+        this.threadEl?.querySelector<HTMLSpanElement>(".sag-btw-steps-label") ?? null;
+    }
     if (stickBottom) {
       this.scrollToBottom();
     }
@@ -765,12 +810,12 @@ export class SideQuestionTab implements PanelBodyTab {
         const spinner = node.querySelector<HTMLSpanElement>(".sag-btw-spinner");
         const label = node.querySelector<HTMLSpanElement>(".sag-btw-steps-label");
         if (spinner) {
-          spinner.textContent = brailleSpinnerFrame(nowMs);
+          setTextIfChanged(spinner, brailleSpinnerFrame(nowMs));
           spinner.style.color = spinnerColorHex(nowMs, Boolean(snap.greyscaleSpinner));
           this.liveSpinnerEl = spinner;
         }
         if (label) {
-          label.textContent = formatWorkedForSummary(elapsedMs, []);
+          setTextIfChanged(label, formatWorkedForSummary(elapsedMs, []));
           this.liveSummaryTextEl = label;
           this.liveSummaryToolNames = [];
         }
@@ -787,26 +832,26 @@ export class SideQuestionTab implements PanelBodyTab {
     nowMs: number,
   ): TranscriptEntry<HTMLElement> {
     const toolSig = group.tools
-      .map(
-        (t) =>
-          `${t.id}:${t.tool.state}:${t.tool.summary}:${t.tool.liveStatus}:${t.tool.outputRev}`,
-      )
+      .map((t) => `${t.id}:${t.tool.state}:${t.tool.summary}:${t.tool.liveStatus}`)
       .join("|");
     const notesSig = group.notes.map((n) => `${n.id}:${n.kind}:${n.text}`).join("|");
+    const assistantText = group.assistant?.text ?? "";
     const sig = [
       group.user?.text ?? "",
       isTurnRunning ? "run" : "done",
       toolSig,
-      group.reasoning,
-      group.assistant?.text ?? "",
       notesSig,
-      isTurnRunning ? "live" : String(Math.round(elapsedMs / 1000)),
+      isTurnRunning
+        ? "live"
+        : `${group.reasoning}\x1e${assistantText}\x1e${String(Math.round(elapsedMs / 1000))}`,
     ].join("\x1f");
 
     return {
       id: `btw-turn-${group.id}`,
       signature: sig,
-      liveKey: isTurnRunning ? `${toolSig}:${Math.floor(elapsedMs / 1000)}` : "static",
+      liveKey: isTurnRunning
+        ? `${Math.floor(elapsedMs / 1000)}\x1f${group.reasoning}\x1f${assistantText}`
+        : "static",
       build: () =>
         this.buildTurnDom(group, isTurnRunning, elapsedMs, toolNames, snap, nowMs),
       patch: (node) => {
@@ -814,14 +859,63 @@ export class SideQuestionTab implements PanelBodyTab {
         const spinner = node.querySelector<HTMLSpanElement>(".sag-btw-spinner");
         const label = node.querySelector<HTMLSpanElement>(".sag-btw-steps-label");
         if (spinner) {
-          spinner.textContent = brailleSpinnerFrame(nowMs);
+          setTextIfChanged(spinner, brailleSpinnerFrame(nowMs));
           spinner.style.color = spinnerColorHex(nowMs, Boolean(snap.greyscaleSpinner));
           this.liveSpinnerEl = spinner;
         }
         if (label) {
-          label.textContent = formatWorkedForSummary(elapsedMs, toolNames);
+          setTextIfChanged(label, formatWorkedForSummary(elapsedMs, toolNames));
           this.liveSummaryTextEl = label;
           this.liveSummaryToolNames = toolNames;
+        }
+
+        const details = node.querySelector<HTMLDetailsElement>(".sag-btw-steps");
+        if (details) {
+          const existingReasoning =
+            details.querySelector<HTMLDivElement>(".sag-btw-reasoning");
+          if (group.reasoning) {
+            if (existingReasoning) {
+              setTextIfChanged(existingReasoning, group.reasoning);
+            } else {
+              const reasoningEl = el("div", {
+                className: "sag-btw-reasoning",
+                text: group.reasoning,
+              });
+              const toolList = details.querySelector(".sag-btw-tool-list");
+              if (toolList) {
+                details.insertBefore(reasoningEl, toolList);
+              } else {
+                details.appendChild(reasoningEl);
+              }
+            }
+          } else if (existingReasoning) {
+            existingReasoning.remove();
+          }
+        }
+
+        const prevAssistantText = this.latestAssistantText.get(group.id);
+        const existingAssistant =
+          node.querySelector<HTMLDivElement>(".sag-btw-assistant-msg");
+        if (assistantText.length > 0) {
+          if (!existingAssistant) {
+            node.appendChild(this.buildAssistantMessageEl(group.id, assistantText));
+          } else {
+            this.latestAssistantText.set(group.id, assistantText);
+            if (prevAssistantText !== assistantText) {
+              const mdContainer = existingAssistant.querySelector<HTMLDivElement>(
+                ".sag-btw-assistant-body",
+              );
+              if (mdContainer) {
+                clearNode(mdContainer);
+                renderMarkdownInto(mdContainer, assistantText, (code) => {
+                  void this.opts.onCopyText(code);
+                });
+              }
+            }
+          }
+        } else if (existingAssistant) {
+          existingAssistant.remove();
+          this.latestAssistantText.delete(group.id);
         }
       },
     };
@@ -933,32 +1027,37 @@ export class SideQuestionTab implements PanelBodyTab {
     }
 
     if (group.assistant && group.assistant.text.length > 0) {
-      const answerMarkdown = group.assistant.text;
-      const mdContainer = el("div", { className: "sag-btw-assistant-body" });
-      renderMarkdownInto(mdContainer, answerMarkdown, (code) => {
-        void this.opts.onCopyText(code);
-      });
-
-      const copyBtn = btn("Copy", "btn btn-sm btn-link sag-btw-copy-btn", () => {
-        void this.opts.onCopyText(answerMarkdown).then(() => {
-          copyBtn.textContent = "Copied";
-          window.setTimeout(() => {
-            if (copyBtn.isConnected) {
-              copyBtn.textContent = "Copy";
-            }
-          }, 1400);
-        });
-      });
-
-      children.push(
-        el("div", { className: "sag-btw-assistant-msg" }, [
-          mdContainer,
-          el("div", { className: "sag-btw-assistant-actions" }, [copyBtn]),
-        ]),
-      );
+      children.push(this.buildAssistantMessageEl(group.id, group.assistant.text));
+    } else {
+      this.latestAssistantText.delete(group.id);
     }
 
     return el("article", { className: "sag-btw-turn" }, children);
+  }
+
+  private buildAssistantMessageEl(groupId: string, answerMarkdown: string): HTMLDivElement {
+    this.latestAssistantText.set(groupId, answerMarkdown);
+    const mdContainer = el("div", { className: "sag-btw-assistant-body" });
+    renderMarkdownInto(mdContainer, answerMarkdown, (code) => {
+      void this.opts.onCopyText(code);
+    });
+
+    const copyBtn = btn("Copy", "btn btn-sm btn-link sag-btw-copy-btn", () => {
+      const currentText = this.latestAssistantText.get(groupId) ?? answerMarkdown;
+      void this.opts.onCopyText(currentText).then(() => {
+        setTextIfChanged(copyBtn, "Copied");
+        window.setTimeout(() => {
+          if (copyBtn.isConnected) {
+            setTextIfChanged(copyBtn, "Copy");
+          }
+        }, 1400);
+      });
+    });
+
+    return el("div", { className: "sag-btw-assistant-msg" }, [
+      mdContainer,
+      el("div", { className: "sag-btw-assistant-actions" }, [copyBtn]),
+    ]);
   }
 
   private reconcileInteractions(snap: SideQuestionTabSnapshot, nowMs: number): void {
@@ -1021,7 +1120,7 @@ export class SideQuestionTab implements PanelBodyTab {
     }
     const now = Date.now();
     if (this.liveSpinnerEl && this.liveSpinnerEl.isConnected) {
-      this.liveSpinnerEl.textContent = brailleSpinnerFrame(now);
+      setTextIfChanged(this.liveSpinnerEl, brailleSpinnerFrame(now));
       this.liveSpinnerEl.style.color = spinnerColorHex(
         now,
         Boolean(snap.greyscaleSpinner),
@@ -1029,9 +1128,9 @@ export class SideQuestionTab implements PanelBodyTab {
     }
     if (this.liveSummaryTextEl && this.liveSummaryTextEl.isConnected) {
       const elapsedMs = snap.startedAtMs > 0 ? Math.max(0, now - snap.startedAtMs) : 0;
-      this.liveSummaryTextEl.textContent = formatWorkedForSummary(
-        elapsedMs,
-        this.liveSummaryToolNames,
+      setTextIfChanged(
+        this.liveSummaryTextEl,
+        formatWorkedForSummary(elapsedMs, this.liveSummaryToolNames),
       );
     }
     if (snap.stopping) {

@@ -208,7 +208,7 @@ func TestRemoteHostGCPIAPValidationAndRoundTrip(t *testing.T) {
 				},
 			},
 			wantValid: true,
-			wantSum:   "iap://example-proj-123/us-central1-a/worker-vm-01",
+			wantSum:   "iap://alice@example.com@example-proj-123/us-central1-a/worker-vm-01",
 		},
 		{
 			name: "valid iap without zone inferred transport",
@@ -220,7 +220,20 @@ func TestRemoteHostGCPIAPValidationAndRoundTrip(t *testing.T) {
 				},
 			},
 			wantValid: true,
-			wantSum:   "iap://example-proj-123/auto/worker-vm-02",
+			wantSum:   "iap://alice@example.com@example-proj-123/auto/worker-vm-02",
+		},
+		{
+			name: "valid iap without account",
+			prof: config.RemoteHostProfile{
+				Transport: config.TransportGCPIAP,
+				IAP: &config.GCPIAPConfig{
+					Project:  "example-proj-123",
+					Zone:     "us-central1-a",
+					Instance: "worker-vm-03",
+				},
+			},
+			wantValid: true,
+			wantSum:   "iap://example-proj-123/us-central1-a/worker-vm-03",
 		},
 		{
 			name: "missing iap config rejected",
@@ -307,6 +320,67 @@ func TestRemoteHostGCPIAPValidationAndRoundTrip(t *testing.T) {
 			}
 			if sum := got.TargetSummary(); sum != tc.wantSum {
 				t.Fatalf("TargetSummary = %q, want %q", sum, tc.wantSum)
+			}
+		})
+	}
+}
+
+func TestNormalizeRemoteDefaultRootAndSetRemoteHost(t *testing.T) {
+	t.Setenv("SAGITTARIUS_HOME", t.TempDir())
+
+	tests := []struct {
+		name      string
+		raw       string
+		wantClean string
+		wantValid bool
+	}{
+		{"empty allowed", "", "", true},
+		{"whitespace empty", "   ", "", true},
+		{"root slash", "/", "/", true},
+		{"clean absolute", "/srv//work/../app/", "/srv/app", true},
+		{"bare tilde", "~", "~", true},
+		{"tilde slash", "~/", "~", true},
+		{"clean tilde subpath", "~/src//repo/", "~/src/repo", true},
+		{"relative path rejected", "work/repo", "", false},
+		{"tilde traversal rejected", "~/../etc", "", false},
+		{"other user tilde rejected", "~bob/repo", "", false},
+		{"nul byte rejected", "/srv/\x00app", "", false},
+		{"newline rejected", "/srv/app\n", "", false},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := config.NormalizeRemoteDefaultRoot(tc.raw)
+			if (err == nil) != tc.wantValid {
+				t.Fatalf("NormalizeRemoteDefaultRoot(%q) err = %v, wantValid=%v", tc.raw, err, tc.wantValid)
+			}
+			if tc.wantValid && got != tc.wantClean {
+				t.Fatalf("NormalizeRemoteDefaultRoot(%q) = %q, want %q", tc.raw, got, tc.wantClean)
+			}
+
+			loader, err := config.NewLoader()
+			if err != nil {
+				t.Fatalf("NewLoader: %v", err)
+			}
+			s, err := loader.Load()
+			if err != nil {
+				t.Fatalf("Load: %v", err)
+			}
+			err = s.SetRemoteHost("devbox", config.RemoteHostProfile{
+				SSH:         "alice@devbox",
+				DefaultRoot: tc.raw,
+			})
+			if (err == nil) != tc.wantValid {
+				t.Fatalf("SetRemoteHost(defaultRoot=%q) err = %v, wantValid=%v", tc.raw, err, tc.wantValid)
+			}
+			if tc.wantValid {
+				hosts, err := s.RemoteHosts()
+				if err != nil {
+					t.Fatalf("RemoteHosts: %v", err)
+				}
+				if hosts["devbox"].DefaultRoot != tc.wantClean {
+					t.Fatalf("stored DefaultRoot = %q, want %q", hosts["devbox"].DefaultRoot, tc.wantClean)
+				}
 			}
 		})
 	}

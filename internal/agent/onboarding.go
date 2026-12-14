@@ -3,7 +3,9 @@ package agent
 import (
 	"context"
 	"fmt"
+	"net/url"
 	"os"
+	"slices"
 	"strings"
 
 	"github.com/undeadindustries/sagittarius/internal/config"
@@ -161,11 +163,15 @@ func (d *onboardingDeps) PrepareCustom(ctx context.Context, baseURL, apiKey stri
 	if baseURL == "" {
 		return "", fmt.Errorf("base URL is required")
 	}
-	if apiKey == "" {
-		return "", fmt.Errorf("API key is required")
+	if err := provider.ValidateCustomProviderBaseURL(baseURL); err != nil {
+		return "", fmt.Errorf("add custom provider: %w", err)
 	}
 	var id string
 	if err := d.persistGlobal(func(s *config.Settings) error {
+		if existingID, ok := findCustomProviderByBaseURL(s, baseURL); ok {
+			id = existingID
+			return nil
+		}
 		id = claimCustomProviderID(s, baseURL)
 		def := config.CustomProviderDefinition{
 			DisplayName: "Custom",
@@ -176,8 +182,10 @@ func (d *onboardingDeps) PrepareCustom(ctx context.Context, baseURL, apiKey stri
 	}); err != nil {
 		return "", err
 	}
-	if err := credentials.SetProviderAPIKey(ctx, id, apiKey); err != nil {
-		return "", fmt.Errorf("provider added but key save failed: %w", err)
+	if apiKey != "" {
+		if err := credentials.SetProviderAPIKey(ctx, id, apiKey); err != nil {
+			return "", fmt.Errorf("provider added but key save failed: %w", err)
+		}
 	}
 	d.inner.credCache().invalidateProvider(id)
 	if err := d.persistGlobal(func(s *config.Settings) error {
@@ -240,4 +248,40 @@ func ensurePresetProvider(settings *config.Settings, presetID string) (string, e
 
 func claimCustomProviderID(settings *config.Settings, baseURL string) string {
 	return provider.ClaimCustomProviderID(settings, baseURL)
+}
+
+func findCustomProviderByBaseURL(settings *config.Settings, baseURL string) (string, bool) {
+	if settings == nil || settings.Providers == nil || len(settings.Providers.Custom) == 0 {
+		return "", false
+	}
+	want := normalizeCustomBaseURL(baseURL)
+	if want == "" {
+		return "", false
+	}
+	ids := make([]string, 0, len(settings.Providers.Custom))
+	for id := range settings.Providers.Custom {
+		ids = append(ids, id)
+	}
+	slices.Sort(ids)
+	for _, id := range ids {
+		if normalizeCustomBaseURL(settings.Providers.Custom[id].BaseURL) == want {
+			return id, true
+		}
+	}
+	return "", false
+}
+
+func normalizeCustomBaseURL(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || u.Host == "" {
+		return strings.TrimRight(strings.ToLower(trimmed), "/")
+	}
+	u.Scheme = strings.ToLower(u.Scheme)
+	u.Host = strings.ToLower(u.Host)
+	u.Path = strings.TrimRight(u.Path, "/")
+	return u.String()
 }

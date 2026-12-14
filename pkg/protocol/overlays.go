@@ -375,6 +375,7 @@ type MCPListResult struct {
 type MCPSaveParams struct {
 	SessionID        string        `json:"sessionId"`
 	OriginalName     string        `json:"originalName,omitempty"`
+	OriginalScope    string        `json:"originalScope,omitempty"`
 	Scope            string        `json:"scope,omitempty"`
 	ClearBearerToken bool          `json:"clearBearerToken,omitempty"`
 	Form             MCPServerForm `json:"form"`
@@ -563,11 +564,15 @@ type HooksListResult struct {
 
 // HooksMutateParams performs one lifecycle hooks action.
 // Action values: "enable", "disable", "enableAll", "disableAll", "trust",
-// "trustAll", "reload", "test".
+// "trustAll", "reload", "test". Optional Event, Source, and Command fields
+// disambiguate colliding hook names on "trust" and "test".
 type HooksMutateParams struct {
 	SessionID string `json:"sessionId"`
 	Action    string `json:"action"`
 	Name      string `json:"name,omitempty"`
+	Event     string `json:"event,omitempty"`
+	Source    string `json:"source,omitempty"`
+	Command   string `json:"command,omitempty"`
 }
 
 // SkillInfoItem describes one discovered agent skill.

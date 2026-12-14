@@ -314,7 +314,7 @@ func setupNotificationClicks(_ *application.App, wm *windowManager, notifSvc *no
 		application.InvokeAsync(func() {
 			targetName := wm.FocusWindowForSession(sid)
 			if sid != "" && targetName != "" {
-				wm.EmitWindowEvent(targetName, bridge.EventLaunchHandOff, LaunchFlags{SessionID: sid})
+				wm.DeliverLaunch(targetName, LaunchFlags{SessionID: sid})
 			}
 		})
 	})
@@ -361,5 +361,5 @@ func focusAndEmitMenu(wm *windowManager, action string) {
 	}
 	w.Show()
 	w.Focus()
-	w.EmitEvent(bridge.EventMenuAction, action)
+	wm.DeliverMenuAction(w.Name(), action)
 }

@@ -638,6 +638,9 @@ func InstanceSettingValues(settings *config.Settings, providerID string) map[str
 	if inst.PromptMode != "" {
 		out["promptMode"] = string(inst.PromptMode)
 	}
+	if inst.Personality != "" {
+		out["personality"] = inst.Personality
+	}
 	if inst.ToolCallParsing != "" {
 		out["toolCallParsing"] = string(inst.ToolCallParsing)
 	}

@@ -103,8 +103,37 @@ func (r *GCEResolver) newOSLoginService(ctx context.Context, cfg *config.GCPIAPC
 	return oslogin.NewService(ctx, opts...)
 }
 
+// gcpSSHKeyMu serializes first-run Ed25519 keypair reads/generation on
+// ~/.sagittarius/ssh/gcp_ed25519 so concurrent IAP dials never observe a
+// half-written PEM file or clobber each other's generated keys.
+var gcpSSHKeyMu sync.Mutex
+
+func normalizedIAPNIC(nic string) string {
+	n := strings.TrimSpace(nic)
+	if n == "" {
+		return "nic0"
+	}
+	return n
+}
+
+func normalizedIAPCredentialsFile(p string) string {
+	trimmed := strings.TrimSpace(p)
+	if trimmed == "" {
+		return ""
+	}
+	return filepath.Clean(trimmed)
+}
+
 func gceResolverCacheKey(cfg *config.GCPIAPConfig) string {
-	return strings.TrimSpace(cfg.Project) + "\x00" + strings.TrimSpace(cfg.Zone) + "\x00" + strings.TrimSpace(cfg.Instance) + "\x00" + strings.TrimSpace(cfg.Account) + "\x00" + strings.TrimSpace(cfg.SSHUser)
+	return strings.Join([]string{
+		strings.TrimSpace(cfg.Project),
+		strings.TrimSpace(cfg.Zone),
+		strings.TrimSpace(cfg.Instance),
+		strings.ToLower(strings.TrimSpace(cfg.Account)),
+		strings.TrimSpace(cfg.SSHUser),
+		normalizedIAPNIC(cfg.NIC),
+		normalizedIAPCredentialsFile(cfg.CredentialsFile),
+	}, "\x00")
 }
 
 // Invalidate removes cached GCE instance metadata matching cfg.
@@ -287,18 +316,14 @@ func (r *GCEResolver) PushExpiringInstanceSSHKey(ctx context.Context, cfg *confi
 		md = &compute.Metadata{}
 	}
 	updated := false
+	now := r.now().UTC()
 	for _, item := range md.Items {
 		if item.Key == "ssh-keys" {
 			existing := ""
 			if item.Value != nil {
-				existing = strings.TrimSpace(*item.Value)
+				existing = *item.Value
 			}
-			var next string
-			if existing == "" {
-				next = newEntry
-			} else {
-				next = existing + "\n" + newEntry
-			}
+			next := pruneAndAppendSSHKeys(existing, res.SSHUser, fields[0], fields[1], newEntry, now)
 			item.Value = &next
 			updated = true
 			break
@@ -339,11 +364,15 @@ func (r *GCEResolver) HostKeyCallback(res *resolvedGCEInstance) ssh.HostKeyCallb
 
 		aliasHost := "compute." + res.InstanceID
 		aliasAddr := net.JoinHostPort(aliasHost, "22")
+		// Pass a single-colon host:port net.Addr matching compute.<instanceID>
+		// so knownhosts.New always parses remote.String() via net.SplitHostPort
+		// and stays consistent with gcloud's google_compute_known_hosts format.
+		aliasRemote := iapAddr{label: aliasAddr}
 
 		// 2. Existing ~/.ssh/google_compute_known_hosts (read-only compatibility with gcloud).
 		if home, err := os.UserHomeDir(); err == nil && home != "" {
 			gKh := filepath.Join(home, ".ssh", "google_compute_known_hosts")
-			if matched, vErr := checkKnownHostsFile(gKh, aliasAddr, remote, key); matched || vErr != nil {
+			if matched, vErr := checkKnownHostsFile(gKh, aliasAddr, aliasRemote, key); matched || vErr != nil {
 				return vErr
 			}
 		}
@@ -356,7 +385,7 @@ func (r *GCEResolver) HostKeyCallback(res *resolvedGCEInstance) ssh.HostKeyCallb
 		if err != nil {
 			return err
 		}
-		if matched, vErr := checkKnownHostsFile(khPath, aliasAddr, remote, key); matched || vErr != nil {
+		if matched, vErr := checkKnownHostsFile(khPath, aliasAddr, aliasRemote, key); matched || vErr != nil {
 			return vErr
 		}
 		return appendKnownHostLine(khPath, aliasHost, key)
@@ -476,7 +505,68 @@ func sanitizePosixUsername(u string) string {
 	return strings.TrimSpace(u)
 }
 
+// pruneAndAppendSSHKeys removes expired `google-ssh` metadata lines (expireOn
+// strictly before now) and any prior lines matching (newUser, newKeyType,
+// newKeyBlob) before appending newEntry so repeated metadata pushes do not
+// accumulate unbounded ssh-keys entries.
+func pruneAndAppendSSHKeys(existing, newUser, newKeyType, newKeyBlob, newEntry string, now time.Time) string {
+	var kept []string
+	for _, rawLine := range strings.Split(existing, "\n") {
+		line := strings.TrimSpace(strings.TrimRight(rawLine, "\r"))
+		if line == "" {
+			continue
+		}
+		if shouldPruneInstanceSSHKeyLine(line, newUser, newKeyType, newKeyBlob, now) {
+			continue
+		}
+		kept = append(kept, line)
+	}
+	kept = append(kept, newEntry)
+	return strings.Join(kept, "\n")
+}
+
+func shouldPruneInstanceSSHKeyLine(line, newUser, newKeyType, newKeyBlob string, now time.Time) bool {
+	lineUser, rest, hasColon := strings.Cut(line, ":")
+	if !hasColon {
+		return false
+	}
+	fields := strings.Fields(rest)
+	if len(fields) < 2 {
+		return false
+	}
+	keyType, keyBlob := fields[0], fields[1]
+	if lineUser == newUser && keyType == newKeyType && keyBlob == newKeyBlob {
+		return true
+	}
+	if len(fields) >= 4 && fields[2] == "google-ssh" {
+		if _, afterMarker, ok := strings.Cut(rest, "google-ssh"); ok {
+			var meta struct {
+				ExpireOn string `json:"expireOn"`
+			}
+			if err := json.Unmarshal([]byte(strings.TrimSpace(afterMarker)), &meta); err == nil && strings.TrimSpace(meta.ExpireOn) != "" {
+				if exp, pErr := parseGoogleSSHExpireOn(meta.ExpireOn); pErr == nil && exp.Before(now) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func parseGoogleSSHExpireOn(raw string) (time.Time, error) {
+	s := strings.TrimSpace(raw)
+	for _, layout := range []string{"2006-01-02T15:04:05-0700", time.RFC3339} {
+		if t, err := time.Parse(layout, s); err == nil {
+			return t, nil
+		}
+	}
+	return time.Time{}, fmt.Errorf("unrecognized google-ssh expireOn %q", raw)
+}
+
 func ensureGCPSshKeyPair() (privPath string, signer ssh.Signer, pubLine string, err error) {
+	gcpSSHKeyMu.Lock()
+	defer gcpSSHKeyMu.Unlock()
+
 	home, err := storage.EnsureGlobalHome()
 	if err != nil {
 		return "", nil, "", fmt.Errorf("resolve sagittarius home for SSH keys: %w", err)
@@ -509,7 +599,7 @@ func ensureGCPSshKeyPair() (privPath string, signer ssh.Signer, pubLine string, 
 		return "", nil, "", fmt.Errorf("marshal gcp ed25519 private key: %w", err)
 	}
 	privPEM := pem.EncodeToMemory(block)
-	if err := os.WriteFile(privPath, privPEM, 0o600); err != nil {
+	if err := writeFileAtomicMode(privPath, privPEM, 0o600); err != nil {
 		return "", nil, "", fmt.Errorf("write %s: %w", privPath, err)
 	}
 	signer, err = ssh.NewSignerFromKey(priv)
@@ -517,8 +607,48 @@ func ensureGCPSshKeyPair() (privPath string, signer ssh.Signer, pubLine string, 
 		return "", nil, "", err
 	}
 	pubLine = strings.TrimSpace(string(ssh.MarshalAuthorizedKey(signer.PublicKey()))) + " sagittarius-gcp-iap"
-	_ = os.WriteFile(pubPath, []byte(pubLine+"\n"), 0o644)
+	if err := writeFileAtomicMode(pubPath, []byte(pubLine+"\n"), 0o644); err != nil {
+		return "", nil, "", fmt.Errorf("write %s: %w", pubPath, err)
+	}
 	return privPath, signer, pubLine, nil
+}
+
+// writeFileAtomicMode writes data to a sibling temp file, enforces perm via
+// os.Chmod before revealing the file, and atomically renames it into dst.
+func writeFileAtomicMode(dst string, data []byte, perm os.FileMode) error {
+	dir := filepath.Dir(dst)
+	tmp, err := os.CreateTemp(dir, "."+filepath.Base(dst)+".tmp-*")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+
+	if err := os.Chmod(tmpPath, perm); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpPath, dst); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
 }
 
 func collectNonOSLoginSigners(sagPrivPath string, sagSigner ssh.Signer) []ssh.Signer {

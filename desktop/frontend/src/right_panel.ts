@@ -1,4 +1,4 @@
-import { clearNode, el } from "./dom.ts";
+import { clearNode, el, setTextIfChanged } from "./dom.ts";
 import { renderEntryIcon, renderPanelIcon, type PanelIconName } from "./file_icons.ts";
 import {
   DEFAULT_COMPACT_PANE_PX,
@@ -114,12 +114,30 @@ export interface RightPanelCallbacks {
   onRefreshWorkspace?: (() => void) | undefined;
 }
 
+interface TabDomEntry {
+  wrapEl: HTMLDivElement;
+  tabBtn: HTMLButtonElement;
+  iconSlot: Node;
+  iconKey: string;
+  labelEl: HTMLSpanElement;
+  dirtyDotEl: HTMLSpanElement | null;
+  closeBtn: HTMLButtonElement | null;
+  tab: PanelTabDescriptor;
+}
+
+interface BreadcrumbDomEntry {
+  key: string;
+  sepEl: HTMLSpanElement | null;
+  nodeEl: HTMLElement;
+}
+
 interface GroupRecord {
   id: EditorGroupId;
   store: PanelTabStore;
   containerEl: HTMLDivElement;
   headerEl: HTMLDivElement;
   tabListEl: HTMLDivElement;
+  tabNodes: Map<string, TabDomEntry>;
   closeGroupBtn: HTMLButtonElement;
   bodyHostEl: HTMLDivElement;
   lastActivatedKey: string | null;
@@ -234,6 +252,8 @@ export class RightPanel {
   private readonly backBtn: HTMLButtonElement;
   private readonly forwardBtn: HTMLButtonElement;
   private readonly breadcrumbEl: HTMLElement;
+  private breadcrumbEntries: BreadcrumbDomEntry[] = [];
+  private lastBreadcrumbSig = "";
   private readonly treeToggleBtn: HTMLButtonElement;
   private readonly moreBtn: HTMLButtonElement;
   private readonly contentHostEl: HTMLDivElement;
@@ -1810,6 +1830,7 @@ export class RightPanel {
       containerEl,
       headerEl,
       tabListEl,
+      tabNodes: new Map(),
       closeGroupBtn,
       bodyHostEl,
       lastActivatedKey: null,
@@ -2137,133 +2158,217 @@ export class RightPanel {
     this.syncNavBar();
   }
 
+  private createTabDomEntry(group: GroupRecord, tab: PanelTabDescriptor): TabDomEntry {
+    const groupId = group.id;
+    const store = group.store;
+    const key = groupControllerKey(groupId, tab.id);
+    const domId = safeDomId(key);
+    const iconKey = `${tab.kind}:${tab.kind === "file" ? tab.title : ""}`;
+    const iconSlot = this.renderTabIcon(tab);
+    const labelEl = el("span", {
+      className: "sag-rpanel-tab-label",
+      text: tab.deleted ? `${tab.title} (deleted)` : tab.title,
+    });
+    const tabBtn = el(
+      "button",
+      {
+        id: `rpanel-tab-${domId}`,
+        className: "sag-rpanel-tab-btn",
+        attrs: {
+          type: "button",
+          role: "tab",
+          "aria-selected": "false",
+          "aria-controls": `rpanel-body-${domId}`,
+          tabindex: "-1",
+          "data-tab-id": tab.id,
+        },
+      },
+      [iconSlot, labelEl],
+    );
+
+    const wrapEl = el("div", { className: "sag-rpanel-tab" }, [tabBtn]);
+    const entry: TabDomEntry = {
+      wrapEl,
+      tabBtn,
+      iconSlot,
+      iconKey,
+      labelEl,
+      dirtyDotEl: null,
+      closeBtn: null,
+      tab,
+    };
+
+    tabBtn.addEventListener("click", () => {
+      this.focusedGroupId = groupId;
+      if (store.activate(entry.tab.id)) {
+        this.afterTabStoreMutation();
+      } else {
+        this.syncFocusClasses();
+        this.syncNavBar();
+      }
+    });
+    tabBtn.addEventListener("dblclick", () => {
+      if (entry.tab.preview) {
+        this.pinTab(entry.tab.id, groupId);
+      }
+    });
+    tabBtn.addEventListener("auxclick", (ev) => {
+      if (ev.button === 1 && entry.tab.closable) {
+        ev.preventDefault();
+        void this.requestCloseTab(entry.tab.id, groupId);
+      }
+    });
+
+    wrapEl.addEventListener("dragstart", (ev: DragEvent) => {
+      if (!entry.tab.closable) {
+        ev.preventDefault();
+        return;
+      }
+      this.draggingTab = { groupId, tabId: entry.tab.id };
+      wrapEl.classList.add("is-dragging-tab");
+      if (ev.dataTransfer) {
+        ev.dataTransfer.effectAllowed = "move";
+        ev.dataTransfer.setData(TAB_DRAG_MIME, JSON.stringify({ groupId, tabId: entry.tab.id }));
+      }
+    });
+    wrapEl.addEventListener("dragend", () => {
+      this.draggingTab = null;
+      wrapEl.classList.remove("is-dragging-tab");
+      for (const g of this.groups.values()) {
+        g.tabListEl.classList.remove("is-drop-target");
+      }
+    });
+    wrapEl.addEventListener("contextmenu", (ev: MouseEvent) => {
+      ev.preventDefault();
+      ev.stopPropagation();
+      this.openTabContextMenu(wrapEl, entry.tab, groupId, ev);
+    });
+
+    return entry;
+  }
+
   private renderGroupTabs(groupId: EditorGroupId): void {
     const group = this.groups.get(groupId);
     if (!group) return;
     const tabListEl = group.tabListEl;
-    clearNode(tabListEl);
     const store = group.store;
     const tabs = store.getTabs();
     const activeId = store.getActiveId();
+    const liveIds = new Set<string>();
+    const desiredWraps: HTMLDivElement[] = [];
 
     for (const tab of tabs) {
+      liveIds.add(tab.id);
       const isActive = tab.id === activeId;
-      const key = groupControllerKey(groupId, tab.id);
-      const domId = safeDomId(key);
-      const tabBtn = el(
-        "button",
-        {
-          id: `rpanel-tab-${domId}`,
-          className: [
-            "sag-rpanel-tab-btn",
-            tab.preview ? "is-preview" : "",
-            tab.deleted ? "is-deleted" : "",
-          ]
-            .filter(Boolean)
-            .join(" "),
-          title:
-            tab.restored && tab.dirty
-              ? `${tab.path ?? tab.title} (Restored unsaved changes)`
-              : (tab.path ?? tab.title),
-          attrs: {
-            type: "button",
-            role: "tab",
-            "aria-selected": isActive ? "true" : "false",
-            "aria-controls": `rpanel-body-${domId}`,
-            tabindex: isActive ? "0" : "-1",
-            "data-tab-id": tab.id,
-          },
-        },
-        [
-          this.renderTabIcon(tab),
-          el("span", {
-            className: "sag-rpanel-tab-label",
-            text: tab.deleted ? `${tab.title} (deleted)` : tab.title,
-          }),
-        ],
-      );
-      tabBtn.addEventListener("click", () => {
-        this.focusedGroupId = groupId;
-        if (store.activate(tab.id)) {
-          this.afterTabStoreMutation();
-        } else {
-          this.syncFocusClasses();
-          this.syncNavBar();
-        }
-      });
-      tabBtn.addEventListener("dblclick", () => {
-        if (tab.preview) {
-          this.pinTab(tab.id, groupId);
-        }
-      });
-      tabBtn.addEventListener("auxclick", (ev) => {
-        if (ev.button === 1 && tab.closable) {
-          ev.preventDefault();
-          void this.requestCloseTab(tab.id, groupId);
-        }
-      });
+      let entry = group.tabNodes.get(tab.id);
+      if (!entry) {
+        entry = this.createTabDomEntry(group, tab);
+        group.tabNodes.set(tab.id, entry);
+      } else {
+        entry.tab = tab;
+      }
 
-      const children: HTMLElement[] = [tabBtn];
+      const tabBtnClass = [
+        "sag-rpanel-tab-btn",
+        tab.preview ? "is-preview" : "",
+        tab.deleted ? "is-deleted" : "",
+      ]
+        .filter(Boolean)
+        .join(" ");
+      if (entry.tabBtn.className !== tabBtnClass) {
+        entry.tabBtn.className = tabBtnClass;
+      }
+
+      const tabTitle =
+        tab.restored && tab.dirty
+          ? `${tab.path ?? tab.title} (Restored unsaved changes)`
+          : (tab.path ?? tab.title);
+      if (entry.tabBtn.title !== tabTitle) {
+        entry.tabBtn.title = tabTitle;
+      }
+
+      const ariaSelected = isActive ? "true" : "false";
+      if (entry.tabBtn.getAttribute("aria-selected") !== ariaSelected) {
+        entry.tabBtn.setAttribute("aria-selected", ariaSelected);
+      }
+      const tabIndexVal = isActive ? "0" : "-1";
+      if (entry.tabBtn.getAttribute("tabindex") !== tabIndexVal) {
+        entry.tabBtn.setAttribute("tabindex", tabIndexVal);
+      }
+
+      const nextIconKey = `${tab.kind}:${tab.kind === "file" ? tab.title : ""}`;
+      if (entry.iconKey !== nextIconKey) {
+        const nextIcon = this.renderTabIcon(tab);
+        entry.tabBtn.replaceChild(nextIcon, entry.iconSlot);
+        entry.iconSlot = nextIcon;
+        entry.iconKey = nextIconKey;
+      }
+
+      setTextIfChanged(entry.labelEl, tab.deleted ? `${tab.title} (deleted)` : tab.title);
+
+      if (tab.closable) {
+        const closeLabel = `Close ${tab.title}`;
+        if (!entry.closeBtn) {
+          const closeBtn = el("button", {
+            className: "sag-rpanel-tab-close",
+            text: "×",
+            title: closeLabel,
+            attrs: { type: "button", "aria-label": closeLabel, tabindex: "-1" },
+          });
+          const curEntry = entry;
+          closeBtn.addEventListener("click", (ev) => {
+            ev.stopPropagation();
+            void this.requestCloseTab(curEntry.tab.id, groupId);
+          });
+          entry.closeBtn = closeBtn;
+          entry.wrapEl.appendChild(closeBtn);
+        } else {
+          if (entry.closeBtn.title !== closeLabel) {
+            entry.closeBtn.title = closeLabel;
+          }
+          if (entry.closeBtn.getAttribute("aria-label") !== closeLabel) {
+            entry.closeBtn.setAttribute("aria-label", closeLabel);
+          }
+        }
+      } else if (entry.closeBtn) {
+        entry.closeBtn.remove();
+        entry.closeBtn = null;
+      }
+
       if (tab.dirty) {
         const dirtyLabel = tab.restored ? "Restored unsaved changes" : "Unsaved changes";
-        children.push(
-          el("span", {
+        if (!entry.dirtyDotEl) {
+          const dot = el("span", {
             className: "sag-rpanel-dirty-dot",
             title: dirtyLabel,
             attrs: { "aria-label": dirtyLabel },
-          }),
-        );
-      }
-      if (tab.closable) {
-        const closeBtn = el(
-          "button",
-          {
-            className: "sag-rpanel-tab-close",
-            text: "×",
-            title: `Close ${tab.title}`,
-            attrs: { type: "button", "aria-label": `Close ${tab.title}`, tabindex: "-1" },
-          },
-        );
-        closeBtn.addEventListener("click", (ev) => {
-          ev.stopPropagation();
-          void this.requestCloseTab(tab.id, groupId);
-        });
-        children.push(closeBtn);
-      }
-
-      const wrap = el(
-        "div",
-        { className: `sag-rpanel-tab${isActive ? " is-active" : ""}` },
-        children,
-      );
-
-      if (tab.closable) {
-        wrap.draggable = true;
-        wrap.addEventListener("dragstart", (ev: DragEvent) => {
-          this.draggingTab = { groupId, tabId: tab.id };
-          wrap.classList.add("is-dragging-tab");
-          if (ev.dataTransfer) {
-            ev.dataTransfer.effectAllowed = "move";
-            ev.dataTransfer.setData(TAB_DRAG_MIME, JSON.stringify({ groupId, tabId: tab.id }));
+          });
+          entry.dirtyDotEl = dot;
+          entry.wrapEl.insertBefore(dot, entry.closeBtn);
+        } else {
+          if (entry.dirtyDotEl.title !== dirtyLabel) {
+            entry.dirtyDotEl.title = dirtyLabel;
           }
-        });
-        wrap.addEventListener("dragend", () => {
-          this.draggingTab = null;
-          wrap.classList.remove("is-dragging-tab");
-          for (const g of this.groups.values()) {
-            g.tabListEl.classList.remove("is-drop-target");
+          if (entry.dirtyDotEl.getAttribute("aria-label") !== dirtyLabel) {
+            entry.dirtyDotEl.setAttribute("aria-label", dirtyLabel);
           }
-        });
+        }
+      } else if (entry.dirtyDotEl) {
+        entry.dirtyDotEl.remove();
+        entry.dirtyDotEl = null;
       }
 
-      wrap.addEventListener("contextmenu", (ev: MouseEvent) => {
-        ev.preventDefault();
-        ev.stopPropagation();
-        this.openTabContextMenu(wrap, tab, groupId, ev);
-      });
-
-      tabListEl.appendChild(wrap);
+      entry.wrapEl.classList.toggle("is-active", isActive);
+      entry.wrapEl.draggable = tab.closable;
+      desiredWraps.push(entry.wrapEl);
     }
+
+    for (const tabId of [...group.tabNodes.keys()]) {
+      if (!liveIds.has(tabId)) {
+        group.tabNodes.delete(tabId);
+      }
+    }
+    reconcileChildren(tabListEl, desiredWraps);
   }
 
   private renderGroupBody(groupId: EditorGroupId, visible: boolean): void {
@@ -2342,17 +2447,42 @@ export class RightPanel {
   }
 
   private renderBreadcrumbs(): void {
-    clearNode(this.breadcrumbEl);
     const active = this.getActiveTabOrNull();
-    if (!active) return;
-    const segs = buildBreadcrumbs(active, this.workspaceLabel);
-    segs.forEach((seg, idx) => {
-      if (idx > 0) {
-        this.breadcrumbEl.appendChild(
-          el("span", { className: "sag-breadcrumb-sep", text: "›", attrs: { "aria-hidden": "true" } }),
-        );
+    const segs = active ? buildBreadcrumbs(active, this.workspaceLabel) : [];
+    const sig = `${this.workspaceLabel}\x1d${segs
+      .map((s) => `${s.label}\x1e${s.dirPath ?? ""}\x1e${s.isCurrent ? "1" : "0"}`)
+      .join("\x1f")}`;
+    if (sig === this.lastBreadcrumbSig) {
+      return;
+    }
+    this.lastBreadcrumbSig = sig;
+
+    const nextEntries: BreadcrumbDomEntry[] = [];
+    const desiredNodes: HTMLElement[] = [];
+
+    for (let idx = 0; idx < segs.length; idx++) {
+      const seg = segs[idx];
+      if (!seg) continue;
+      const isBtn = seg.dirPath !== undefined && !seg.isCurrent;
+      const key = `${idx > 0 ? "1" : "0"}\x1e${isBtn ? "btn" : "cur"}\x1e${seg.label}\x1e${seg.dirPath ?? ""}\x1e${seg.isCurrent ? "1" : "0"}\x1e${this.workspaceLabel}`;
+      const existing = this.breadcrumbEntries[idx];
+      if (existing && existing.key === key) {
+        nextEntries.push(existing);
+        if (existing.sepEl) desiredNodes.push(existing.sepEl);
+        desiredNodes.push(existing.nodeEl);
+        continue;
       }
-      if (seg.dirPath !== undefined && !seg.isCurrent) {
+
+      const sepEl =
+        idx > 0
+          ? el("span", {
+              className: "sag-breadcrumb-sep",
+              text: "›",
+              attrs: { "aria-hidden": "true" },
+            })
+          : null;
+      let nodeEl: HTMLElement;
+      if (isBtn && seg.dirPath !== undefined) {
         const dirPath = seg.dirPath;
         const crumbBtn = el("button", {
           className: "sag-breadcrumb-btn",
@@ -2363,17 +2493,22 @@ export class RightPanel {
         crumbBtn.addEventListener("click", () => {
           this.cb.onRevealInTree?.(dirPath);
         });
-        this.breadcrumbEl.appendChild(crumbBtn);
+        nodeEl = crumbBtn;
       } else {
-        this.breadcrumbEl.appendChild(
-          el("span", {
-            className: "sag-breadcrumb-current",
-            text: seg.label,
-            attrs: seg.isCurrent ? { "aria-current": "page" } : {},
-          }),
-        );
+        nodeEl = el("span", {
+          className: "sag-breadcrumb-current",
+          text: seg.label,
+          attrs: seg.isCurrent ? { "aria-current": "page" } : {},
+        });
       }
-    });
+      const entry: BreadcrumbDomEntry = { key, sepEl, nodeEl };
+      nextEntries.push(entry);
+      if (sepEl) desiredNodes.push(sepEl);
+      desiredNodes.push(nodeEl);
+    }
+
+    this.breadcrumbEntries = nextEntries;
+    reconcileChildren(this.breadcrumbEl, desiredNodes);
   }
 
   private openTabContextMenu(

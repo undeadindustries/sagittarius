@@ -1256,3 +1256,85 @@ func TestPhase0SettingsOverhaulProtocolAdditions(t *testing.T) {
 		}
 	})
 }
+
+func TestProvidersCurateActivatesFirstProvider(t *testing.T) {
+	llm := startOverlayMockServer(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	home := t.TempDir()
+	t.Setenv("SAGITTARIUS_HOME", home)
+	t.Setenv("SAGITTARIUS_FORCE_FILE_STORAGE", "true")
+
+	srv, err := daemon.NewServer(daemon.ServerOptions{
+		SkipLoginShellEnv: true,
+		CoalesceWindow:    5 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	t.Cleanup(func() { _ = srv.Close() })
+
+	c1, c2 := net.Pipe()
+	go srv.ServeStream(ctx, c1)
+	cli := client.New(c2)
+	go func() { _ = cli.Serve(ctx) }()
+	t.Cleanup(func() { _ = cli.Close() })
+
+	if _, err := cli.Initialize(ctx, protocol.PeerInfo{Name: "curate-first-test", Version: "1"}); err != nil {
+		t.Fatalf("Initialize: %v", err)
+	}
+
+	root := t.TempDir()
+	sess, err := cli.SessionNew(ctx, protocol.SessionNewParams{Root: root})
+	if err != nil {
+		t.Fatalf("SessionNew: %v", err)
+	}
+	if !sess.NeedsOnboarding {
+		t.Fatalf("fresh session expected NeedsOnboarding=true, got %+v", sess)
+	}
+
+	// Save a keyless custom provider with no DefaultModel so providers.active
+	// remains empty until the user curates models.
+	saved, err := cli.ProvidersSaveCustom(ctx, protocol.ProvidersSaveCustomParams{
+		SessionID:   sess.SessionID,
+		DisplayName: "Local vLLM",
+		BaseURL:     llm.URL + "/v1",
+		WireFormat:  "openai-chat",
+		IsNew:       true,
+	})
+	if err != nil {
+		t.Fatalf("ProvidersSaveCustom: %v", err)
+	}
+	beforeList, err := cli.ProvidersList(ctx, sess.SessionID)
+	if err != nil {
+		t.Fatalf("ProvidersList(before): %v", err)
+	}
+	if beforeList.ActiveProviderID != "" {
+		t.Fatalf("expected empty ActiveProviderID before curate, got %q", beforeList.ActiveProviderID)
+	}
+
+	res, err := cli.ProvidersCurate(ctx, protocol.ProvidersCurateParams{
+		SessionID:  sess.SessionID,
+		ProviderID: saved.ProviderID,
+		Scope:      "global",
+		Models:     []string{"mock-alpha", "mock-beta"},
+	})
+	if err != nil {
+		t.Fatalf("ProvidersCurate: %v", err)
+	}
+	if !res.OK || res.CoercedModel != "mock-alpha" {
+		t.Fatalf("ProvidersCurate = %+v, want OK=true CoercedModel=mock-alpha", res)
+	}
+	if res.Status == nil || res.Status.Provider != saved.ProviderID || res.Status.Model != "mock-alpha" {
+		t.Fatalf("ProvidersCurate Status = %+v, want provider=%q model=mock-alpha", res.Status, saved.ProviderID)
+	}
+
+	afterList, err := cli.ProvidersList(ctx, sess.SessionID)
+	if err != nil {
+		t.Fatalf("ProvidersList(after): %v", err)
+	}
+	if afterList.ActiveProviderID != saved.ProviderID {
+		t.Fatalf("ActiveProviderID after curate = %q, want %q", afterList.ActiveProviderID, saved.ProviderID)
+	}
+}

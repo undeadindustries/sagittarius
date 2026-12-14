@@ -2,6 +2,8 @@ package remote
 
 import (
 	"bufio"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"os"
 	"path"
@@ -120,7 +122,7 @@ func parseAdHocIAPTarget(raw string) (ResolvedTarget, error) {
 	if err := config.ValidateGCPIAPConfig(iapCfg); err != nil {
 		return ResolvedTarget{}, fmt.Errorf("invalid iap --ssh target %q: %w", raw, err)
 	}
-	hostID := DeriveHostID(instance)
+	hostID := deriveIAPHostID(account, project, instance)
 	ws, err := storage.NewRemoteWorkspace(hostID, pathPart)
 	if err != nil {
 		return ResolvedTarget{}, err
@@ -133,6 +135,35 @@ func parseAdHocIAPTarget(raw string) (ResolvedTarget, error) {
 		},
 		Ephemeral: true,
 	}, nil
+}
+
+// deriveIAPHostID builds a collision-resistant workspace HostID for an ad-hoc
+// IAP target incorporating account, project, and instance so distinct Google
+// accounts or projects targeting identically named VMs never share a saved
+// ephemeral profile.
+func deriveIAPHostID(account, project, instance string) string {
+	var parts []string
+	if acc := strings.ToLower(strings.TrimSpace(account)); acc != "" {
+		parts = append(parts, acc)
+	}
+	if proj := strings.TrimSpace(project); proj != "" {
+		parts = append(parts, proj)
+	}
+	if inst := strings.TrimSpace(instance); inst != "" {
+		parts = append(parts, inst)
+	}
+	raw := strings.Join(parts, "-")
+	sanitized := strings.Trim(sanitizeHostIDRe.ReplaceAllString(strings.TrimSpace(raw), "-"), "-._")
+	if len(sanitized) > 64 {
+		sum := sha256.Sum256([]byte(raw))
+		suffix := "-" + hex.EncodeToString(sum[:4])
+		prefix := strings.TrimRight(sanitized[:64-len(suffix)], "-._")
+		if prefix == "" {
+			return "iap" + suffix
+		}
+		return prefix + suffix
+	}
+	return DeriveHostID(raw)
 }
 
 // DeriveHostID converts an SSH destination like `alice@build-01.local` into a

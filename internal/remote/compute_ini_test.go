@@ -112,3 +112,49 @@ func TestParseSSHTargetAdHocIAP(t *testing.T) {
 		t.Fatalf("unexpected auto-zone IAP target: %+v", rtAuto)
 	}
 }
+
+func TestParseComputeINIDefaultRootValidation(t *testing.T) {
+	t.Parallel()
+
+	sample := `
+[vm-clean]
+project=example-proj-a
+default_root=/srv//work/../app/
+
+[vm-tilde]
+project=example-proj-a
+default_root=~/projects//repo/
+
+[vm-bad-rel]
+project=example-proj-a
+default_root=relative/path
+
+[vm-bad-trav]
+project=example-proj-a
+default_root=~/../etc
+`
+	got, err := ParseComputeINI(sample)
+	if err != nil {
+		t.Fatalf("ParseComputeINI: %v", err)
+	}
+	if len(got.Entries) != 4 {
+		t.Fatalf("Entries count = %d, want 4", len(got.Entries))
+	}
+	if got.Entries[0].Profile.DefaultRoot != "/srv/app" {
+		t.Fatalf("vm-clean DefaultRoot = %q, want /srv/app", got.Entries[0].Profile.DefaultRoot)
+	}
+	if got.Entries[1].Profile.DefaultRoot != "~/projects/repo" {
+		t.Fatalf("vm-tilde DefaultRoot = %q, want ~/projects/repo", got.Entries[1].Profile.DefaultRoot)
+	}
+	if got.Entries[2].Profile.DefaultRoot != "" {
+		t.Fatalf("vm-bad-rel DefaultRoot = %q, want empty", got.Entries[2].Profile.DefaultRoot)
+	}
+	if got.Entries[3].Profile.DefaultRoot != "" {
+		t.Fatalf("vm-bad-trav DefaultRoot = %q, want empty", got.Entries[3].Profile.DefaultRoot)
+	}
+	joined := strings.Join(got.Warnings, "\n")
+	if !strings.Contains(joined, "[vm-bad-rel]: ignored invalid default_root") ||
+		!strings.Contains(joined, "[vm-bad-trav]: ignored invalid default_root") {
+		t.Fatalf("expected invalid default_root warnings, got: %q", joined)
+	}
+}

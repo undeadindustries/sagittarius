@@ -104,6 +104,8 @@ type iapConn struct {
 	fatalErr      error
 	writeDeadline time.Time
 
+	connCtx     context.Context
+	connCancel  context.CancelFunc
 	closedCh    chan struct{}
 	closeOnce   sync.Once
 	outboundCh  chan []byte
@@ -136,11 +138,14 @@ func DialIAP(ctx context.Context, cfg IAPDialConfig) (net.Conn, error) {
 		return nil, err
 	}
 
+	connCtx, connCancel := context.WithCancel(context.Background())
 	c := &iapConn{
 		cfg:         cfg,
 		sid:         sid,
 		localAddr:   iapAddr{label: "local"},
-		remoteAddr:  iapAddr{label: fmt.Sprintf("iap://%s/%s/%s:%d", cfg.Project, cfg.Zone, cfg.Instance, cfg.Port)},
+		remoteAddr:  iapAddr{label: net.JoinHostPort(fmt.Sprintf("%s.%s.%s.iap", cfg.Instance, cfg.Zone, cfg.Project), strconv.Itoa(cfg.Port))},
+		connCtx:     connCtx,
+		connCancel:  connCancel,
 		closedCh:    make(chan struct{}),
 		outboundCh:  make(chan []byte, iapOutboundQueueCap),
 		ackCh:       make(chan struct{}, 1),
@@ -212,7 +217,70 @@ func dialIAPWS(ctx context.Context, cfg IAPDialConfig, wsURL, token string) (*we
 	headers.Set("Origin", iapOriginHeader)
 	headers.Set("User-Agent", cfg.UserAgent)
 
+	// gorilla/websocket only honors ctx.Deadline() (not ctx cancellation) once
+	// the underlying TCP socket is open and reading the HTTP upgrade response.
+	// Track the dialed net.Conn and close it via context.AfterFunc so cancelling
+	// ctx (e.g. from iapConn.Close) aborts an in-flight handshake immediately.
+	var (
+		connMu     sync.Mutex
+		dialedConn net.Conn
+	)
+	stopCancel := context.AfterFunc(ctx, func() {
+		connMu.Lock()
+		nc := dialedConn
+		connMu.Unlock()
+		if nc != nil {
+			_ = nc.Close()
+		}
+	})
+	trackConn := func(nc net.Conn) net.Conn {
+		connMu.Lock()
+		dialedConn = nc
+		connMu.Unlock()
+		if ctx.Err() != nil {
+			_ = nc.Close()
+		}
+		return nc
+	}
+	baseNetDial := dialer.NetDialContext
+	if baseNetDial == nil {
+		if dialer.NetDial != nil {
+			nd := dialer.NetDial
+			baseNetDial = func(_ context.Context, network, addr string) (net.Conn, error) {
+				return nd(network, addr)
+			}
+		} else {
+			baseNetDial = (&net.Dialer{}).DialContext
+		}
+	}
+	dialer.NetDialContext = func(dCtx context.Context, network, addr string) (net.Conn, error) {
+		nc, err := baseNetDial(dCtx, network, addr)
+		if err != nil {
+			return nil, err
+		}
+		return trackConn(nc), nil
+	}
+	if dialer.NetDialTLSContext != nil {
+		baseTLSDial := dialer.NetDialTLSContext
+		dialer.NetDialTLSContext = func(dCtx context.Context, network, addr string) (net.Conn, error) {
+			nc, err := baseTLSDial(dCtx, network, addr)
+			if err != nil {
+				return nil, err
+			}
+			return trackConn(nc), nil
+		}
+	}
+
 	ws, resp, err := dialer.DialContext(ctx, wsURL, headers)
+	if !stopCancel() {
+		if ws != nil {
+			_ = ws.Close()
+		}
+		if err == nil {
+			err = ctx.Err()
+		}
+		return nil, classifyIAPHandshakeError(resp, cfg.Project, cfg.Zone, cfg.Instance, err)
+	}
 	if err != nil {
 		return nil, classifyIAPHandshakeError(resp, cfg.Project, cfg.Zone, cfg.Instance, err)
 	}
@@ -241,10 +309,18 @@ func awaitIAPConnectSID(ctx context.Context, ws *websocket.Conn, port int) (stri
 	}
 	defer func() { _ = ws.SetReadDeadline(time.Time{}) }()
 
+	stopCancel := context.AfterFunc(ctx, func() {
+		_ = ws.Close()
+	})
+	defer stopCancel()
+
 	var buffered []byte
 	for {
 		mt, payload, err := ws.ReadMessage()
 		if err != nil {
+			if ctx.Err() != nil {
+				return "", nil, classifyIAPCloseError(ctx.Err(), port, "await CONNECT_SUCCESS_SID")
+			}
 			return "", nil, classifyIAPCloseError(err, port, "await CONNECT_SUCCESS_SID")
 		}
 		if mt != websocket.BinaryMessage {
@@ -259,6 +335,9 @@ func awaitIAPConnectSID(ctx context.Context, ws *websocket.Conn, port int) (stri
 			sidBytes, _, err := decodeIAPVarBytes(body)
 			if err != nil {
 				return "", nil, fmt.Errorf("invalid CONNECT_SUCCESS_SID frame: %w", err)
+			}
+			if !stopCancel() {
+				return "", nil, classifyIAPCloseError(ctx.Err(), port, "await CONNECT_SUCCESS_SID")
 			}
 			return string(sidBytes), buffered, nil
 		case iapTagData:
@@ -410,7 +489,12 @@ type ackUpdateErr uint64
 func (a ackUpdateErr) Error() string { return fmt.Sprintf("ack:%d", uint64(a)) }
 
 func (c *iapConn) sendLoop(initialWS *websocket.Conn) {
-	defer close(c.sendDoneCh)
+	defer func() {
+		if c.connCancel != nil {
+			c.connCancel()
+		}
+		close(c.sendDoneCh)
+	}()
 
 	ws := initialWS
 	var gen uint64 = 1
@@ -494,7 +578,7 @@ func (c *iapConn) sendLoop(initialWS *websocket.Conn) {
 				c.failFatal(fmt.Errorf("IAP tunnel reconnect timed out: %w", lastErr))
 				return false
 			}
-			rCtx, rCancel := context.WithTimeout(context.Background(), min(rem, iapDialHandshakeMax))
+			rCtx, rCancel := context.WithTimeout(c.connCtx, min(rem, iapDialHandshakeMax))
 			newWS, acked, err := c.dialReconnect(rCtx)
 			rCancel()
 			if err == nil {
@@ -558,6 +642,9 @@ func (c *iapConn) sendLoop(initialWS *websocket.Conn) {
 			return
 
 		case sig := <-c.reconnectCh:
+			if sig.gen != gen {
+				continue
+			}
 			if sig.code == -1 {
 				if ackVal, ok := sig.err.(ackUpdateErr); ok {
 					if err := confirmUpTo(uint64(ackVal)); err != nil {
@@ -565,9 +652,6 @@ func (c *iapConn) sendLoop(initialWS *websocket.Conn) {
 						return
 					}
 				}
-				continue
-			}
-			if sig.gen != gen {
 				continue
 			}
 			if !reconnect(sig.err, sig.code) {
@@ -630,10 +714,23 @@ func (c *iapConn) dialReconnect(ctx context.Context) (*websocket.Conn, uint64, e
 	}
 	defer func() { _ = ws.SetReadDeadline(time.Time{}) }()
 
+	stopCancel := context.AfterFunc(ctx, func() {
+		_ = ws.Close()
+	})
+	keepWS := false
+	defer func() {
+		if !keepWS {
+			stopCancel()
+			_ = ws.Close()
+		}
+	}()
+
 	for {
 		mt, payload, err := ws.ReadMessage()
 		if err != nil {
-			_ = ws.Close()
+			if ctx.Err() != nil {
+				return nil, 0, classifyIAPCloseError(ctx.Err(), c.cfg.Port, "reconnect")
+			}
 			return nil, 0, classifyIAPCloseError(err, c.cfg.Port, "reconnect")
 		}
 		if mt != websocket.BinaryMessage {
@@ -641,15 +738,17 @@ func (c *iapConn) dialReconnect(ctx context.Context) (*websocket.Conn, uint64, e
 		}
 		tag, body, err := decodeIAPTag(payload)
 		if err != nil {
-			_ = ws.Close()
 			return nil, 0, fmt.Errorf("invalid IAP reconnect frame: %w", err)
 		}
 		if tag == iapTagReconnectSuccessAck {
 			acked, _, err := decodeIAPUint64(body)
 			if err != nil {
-				_ = ws.Close()
 				return nil, 0, fmt.Errorf("invalid RECONNECT_SUCCESS_ACK: %w", err)
 			}
+			if !stopCancel() {
+				return nil, 0, classifyIAPCloseError(ctx.Err(), c.cfg.Port, "reconnect")
+			}
+			keepWS = true
 			return ws, acked, nil
 		}
 		if tag == iapTagData {
@@ -663,7 +762,6 @@ func (c *iapConn) dialReconnect(ctx context.Context) (*websocket.Conn, uint64, e
 			}
 			continue
 		}
-		_ = ws.Close()
 		return nil, 0, fmt.Errorf("unexpected tag 0x%04x on reconnect", tag)
 	}
 }
@@ -684,6 +782,9 @@ func (c *iapConn) failFatal(err error) {
 	c.readMu.Unlock()
 
 	c.closeOnce.Do(func() {
+		if c.connCancel != nil {
+			c.connCancel()
+		}
 		close(c.closedCh)
 	})
 }
@@ -779,6 +880,9 @@ func (c *iapConn) Close() error {
 	c.readMu.Unlock()
 
 	c.closeOnce.Do(func() {
+		if c.connCancel != nil {
+			c.connCancel()
+		}
 		close(c.closedCh)
 	})
 	<-c.sendDoneCh

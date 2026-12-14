@@ -6,6 +6,7 @@ import {
   isWailsNativeFileDropEnabled,
   openAttachModal,
   type AttachModalHandle,
+  type AttachModalOutcome,
 } from "./attach_modal.ts";
 import { closeBranchPopover, openBranchPopover } from "./branch_popover.ts";
 import { renderGitBranchIcon } from "./file_icons.ts";
@@ -91,7 +92,7 @@ import {
   stepFontSizes,
 } from "./format.ts";
 import { InputHistory } from "./history.ts";
-import { renderMarkdownInto, renderUnifiedDiff } from "./markdown.ts";
+import { patchMarkdownInto, renderUnifiedDiff } from "./markdown.ts";
 import {
   filterPlanExecModels,
   pendingPlanItem,
@@ -346,7 +347,10 @@ export function clampPopoverSubmenuTop(
 }
 
 /** Builds action choices for an active `/goal` posture strip badge. */
-export function goalBadgeChoices(goalText: string): ChoiceButton[] {
+export function goalBadgeChoices(goalText: string, busy = false): ChoiceButton[] {
+  if (busy) {
+    return [{ id: "pause", label: "Pause", className: "btn btn-sm btn-outline-light" }];
+  }
   const lower = goalText.toLowerCase();
   const isPausedOrBlocked = lower.includes("paused") || lower.includes("blocked");
   return [
@@ -359,7 +363,10 @@ export function goalBadgeChoices(goalText: string): ChoiceButton[] {
 }
 
 /** Builds action choices for an active `/grill` posture strip badge. */
-export function grillBadgeChoices(grillText: string): ChoiceButton[] {
+export function grillBadgeChoices(grillText: string, busy = false): ChoiceButton[] {
+  if (busy) {
+    return [{ id: "pause", label: "Pause", className: "btn btn-sm btn-outline-light" }];
+  }
   const isPaused = grillText.toLowerCase().includes("paused");
   return [
     isPaused
@@ -411,6 +418,78 @@ export function buildComposerDraftRecord(
 /** A shell tool still running owns a live PTY screen patched in place. */
 function isLiveShell(t: { isShell: boolean; state: string }): boolean {
   return t.isShell && t.state === "running";
+}
+
+/** A subagent tool still running patches its live status in place so Cancel stays clickable. */
+function isLiveSubagent(t: { isSubagent: boolean; state: string }): boolean {
+  return t.isSubagent && t.state === "running";
+}
+
+/** An assistant bubble belonging to the active turn patches reasoning/markdown in place. */
+function isLiveAssistant(
+  cur: Pick<SessionViewState, "activeTurnId">,
+  item: Extract<TranscriptItem, { kind: "assistant" }>,
+): boolean {
+  return Boolean(cur.activeTurnId && item.turnId === cur.activeTurnId);
+}
+
+/** Deterministic view-state signature for the queued-prompt pill. */
+export function computeQueuedSignature(
+  sessionId: string,
+  queued: readonly QueuedPrompt[],
+): string {
+  if (!sessionId || queued.length === 0) return "";
+  return JSON.stringify([
+    sessionId,
+    queued.map((q) => [q.text, q.images.length]),
+  ]);
+}
+
+/** Deterministic view-state signature for the composer attachment chip strip. */
+export function computeAttachmentsSignature(images: readonly ContentBlock[]): string {
+  if (images.length === 0) return "";
+  return JSON.stringify(
+    images.map((img, idx) => [
+      idx,
+      img.type,
+      img.mimeType ?? "",
+      img.uri ?? "",
+      img.text ?? "",
+      (img.data ?? "").length,
+      (img.data ?? "").slice(0, 16),
+    ]),
+  );
+}
+
+/**
+ * Reconciles keyed card elements inside `container` without clearing existing
+ * nodes whose keys remain present, preserving focused inputs and in-flight clicks.
+ */
+export function reconcileKeyedCards<T>(
+  container: HTMLElement,
+  nodes: Map<string, HTMLElement>,
+  items: readonly T[],
+  keyOf: (item: T) => string,
+  build: (item: T) => HTMLElement,
+): void {
+  const activeKeys = new Set<string>();
+  for (const item of items) {
+    activeKeys.add(keyOf(item));
+  }
+  for (const [key, node] of nodes) {
+    if (!activeKeys.has(key)) {
+      node.remove();
+      nodes.delete(key);
+    }
+  }
+  for (const item of items) {
+    const key = keyOf(item);
+    if (!nodes.has(key)) {
+      const card = build(item);
+      nodes.set(key, card);
+      container.appendChild(card);
+    }
+  }
 }
 
 /** Collapse key for the local machine's sidebar group (matches the host filter sentinel). */
@@ -800,6 +879,7 @@ export class WorkspaceController {
   private popoverPromptsData: PromptsListResult | null = null;
 
   private attachedImages: ContentBlock[] = [];
+  private readonly sessionAttachedImages = new Map<string, ContentBlock[]>();
   private activeAttachModal: AttachModalHandle | null = null;
   private completions: CompleteItem[] = [];
   private slashPopupItems: SlashPopupItem[] = [];
@@ -859,6 +939,14 @@ export class WorkspaceController {
   private workingGlyphEl!: HTMLElement;
   private workingTextEl!: HTMLElement;
   private interactionsEl!: HTMLElement;
+  private readonly interactionCardNodes = new Map<string, HTMLElement>();
+  private interactionCardSessionId = "";
+  private lastSidebarHostSig: string | null = null;
+  private lastSidebarSig: string | null = null;
+  private lastTopbarSig: string | null = null;
+  private lastQueuedSig: string | null = null;
+  private lastPostureSig: string | null = null;
+  private lastAttachmentsSig: string | null = null;
   private postureStripEl!: HTMLElement;
   private attachmentsEl!: HTMLElement;
   private queuedEl!: HTMLElement;
@@ -1148,11 +1236,15 @@ export class WorkspaceController {
     });
     rpc.onPromptAttachmentsDropped((ev) => {
       if (ev.error) {
+        if (this.activeAttachModal?.isOpen()) {
+          this.activeAttachModal.showError(ev.error);
+        }
         this.showToast(ev.error, true);
         return;
       }
       if (ev.blocks && ev.blocks.length > 0) {
         this.attachedImages.push(...ev.blocks);
+        this.syncActiveAttachedImages();
         this.renderComposerControls();
         if (this.activeAttachModal?.isOpen()) {
           this.activeAttachModal.close();
@@ -1193,6 +1285,9 @@ export class WorkspaceController {
 
       await this.openInitialSession(boot.initialLaunch);
       this.syncActiveWorkspacePanel();
+      for (const action of boot.pendingMenuActions ?? []) {
+        void this.handleMenuAction(action);
+      }
       this.checkNotificationPermission();
     } catch (err) {
       this.showToast(`Failed to connect to Sagittarius daemon: ${formatError(err)}`, true);
@@ -1392,7 +1487,20 @@ export class WorkspaceController {
     try {
       const proj = await this.withRemoteBinaryCheck(() => rpc.projectOpen(root, hostId));
       const effHost = proj.hostId ?? hostId;
-      // Scoped project/chat windows stay pinned to their workspace; route an
+      // Pinned chat windows never swap away from their bound session: delegate
+      // any project open (even for the same root) to the All-Projects window.
+      if (this.windowSpec.kind === "chat") {
+        await rpc
+          .openWindow({
+            kind: "all",
+            ...(effHost ? { hostId: effHost } : {}),
+            root: proj.root,
+            ...(opts?.temporary ? { action: "new-temp-session" } : {}),
+          })
+          .catch((e) => this.showToast(`Open window failed: ${formatError(e)}`, true));
+        return;
+      }
+      // Scoped project windows stay pinned to their workspace; route an
       // out-of-scope project open into its own project window instead.
       if (
         this.windowSpec.kind !== "all" &&
@@ -1423,6 +1531,24 @@ export class WorkspaceController {
     hostId?: string,
     temporary = false,
   ): Promise<void> {
+    if (this.windowSpec.kind === "chat") {
+      const delegateRoot = root || this.windowSpec.root || this.getActiveRoot();
+      const delegateHost =
+        hostId !== undefined
+          ? hostId
+          : root
+            ? ""
+            : (this.windowSpec.hostId ?? this.getActiveHostId());
+      await rpc
+        .openWindow({
+          kind: "all",
+          ...(delegateHost ? { hostId: delegateHost } : {}),
+          ...(delegateRoot ? { root: delegateRoot } : {}),
+          action: temporary ? "new-temp-session" : "new-session",
+        })
+        .catch((e) => this.showToast(`Open window failed: ${formatError(e)}`, true));
+      return;
+    }
     const targetRoot = root || this.getActiveRoot();
     const targetHostId = hostId !== undefined ? hostId : root ? "" : this.getActiveHostId();
     if (!targetRoot) {
@@ -1457,6 +1583,25 @@ export class WorkspaceController {
 
   /** Resumes (or re-attaches) a session and makes it active. Resolves true on success. */
   public async resumeAndActivate(root: string, ref: string, hostId = ""): Promise<boolean> {
+    const outOfScopeChat =
+      this.windowSpec.kind === "chat" &&
+      Boolean(this.windowSpec.sessionId) &&
+      ref !== this.windowSpec.sessionId;
+    const outOfScopeProject =
+      this.windowSpec.kind === "project" &&
+      Boolean(this.windowSpec.root) &&
+      (root !== this.windowSpec.root || hostId !== (this.windowSpec.hostId ?? ""));
+    if (outOfScopeChat || outOfScopeProject) {
+      await rpc
+        .openWindow({
+          kind: "all",
+          ...(hostId ? { hostId } : {}),
+          ...(root ? { root } : {}),
+          sessionId: ref,
+        })
+        .catch((e) => this.showToast(`Open window failed: ${formatError(e)}`, true));
+      return false;
+    }
     const done = this.beginLoading("Loading session…");
     let activated = false;
     try {
@@ -1647,6 +1792,25 @@ export class WorkspaceController {
     }
 
     const cleanOp = normalizeOpPath(op);
+    if (cleanOp === "btw") {
+      await this.handleBtwSubmission(cur, trimmedArgs, []);
+      return true;
+    }
+    if (cleanOp === "proceed" && trimmedArgs === "") {
+      const pending = pendingPlanItem(cur.items);
+      if (pending?.kind === "plan") {
+        if (cur.activeTurnId || this.planRespondInFlight.has(cur.handle.sessionId)) {
+          const busyMsg = "Wait for the current turn to finish before responding to the plan.";
+          if (cur.activeTurnId) {
+            opts?.onError?.(busyMsg);
+            this.showToast(busyMsg, true);
+          }
+          return false;
+        }
+        await this.respondToPlan(cur.handle.sessionId, pending.plan.path, "proceed");
+        return true;
+      }
+    }
     if (cleanOp === "copy btw" || (cleanOp === "copy" && trimmedArgs.toLowerCase() === "btw")) {
       return await this.copyLatestSideQuestionAnswer(cur.handle.sessionId);
     }
@@ -1890,8 +2054,12 @@ export class WorkspaceController {
     cur.showThinkingOverride = next;
     this.scheduleRender();
     try {
+      const root = this.getActiveRoot();
+      const hostId = this.getActiveHostId();
       await rpc.settingsSet({
         scope: "global",
+        ...(root ? { root } : {}),
+        ...(hostId ? { hostId } : {}),
         key: "ui.showThinking",
         value: next ? "true" : "false",
       });
@@ -1964,14 +2132,25 @@ export class WorkspaceController {
       const root = this.getActiveRoot();
       const hostId = this.getActiveHostId();
       const wsKey = root ? projectWorkspaceKey(hostId, root) : "";
-      const res = await rpc.settingsGet("global", root, hostId);
+      // Font sizes live on local global settings so zooming on a brainRemote
+      // session or a repo with overrides never snaps back on settings_changed.
+      const localFontRes = hostId ? await rpc.settingsGet("global", "").catch(() => null) : null;
+      const res = await rpc.settingsGet("global", root, hostId).catch((err) => {
+        if (localFontRes) return localFontRes;
+        throw err;
+      });
       const valueOf = (key: string): string => {
         const row = res.rows.find((r) => r.key === key);
         return row?.mergedValue ?? row?.value ?? "";
       };
+      const fontRows = (localFontRes ?? res).rows;
+      const fontValueOf = (key: string): string => {
+        const row = fontRows.find((r) => r.key === key);
+        return row?.value || row?.mergedValue || "";
+      };
       this.escapeAtOnPaste = valueOf(ESCAPE_AT_ON_PASTE_KEY) === "true";
-      const uiPx = clampFontSizePx(valueOf(UI_FONT_SIZE_KEY), DEFAULT_FONT_SIZE_PX);
-      const codePx = clampFontSizePx(valueOf(UI_CODE_FONT_SIZE_KEY), DEFAULT_CODE_FONT_SIZE_PX);
+      const uiPx = clampFontSizePx(fontValueOf(UI_FONT_SIZE_KEY), DEFAULT_FONT_SIZE_PX);
+      const codePx = clampFontSizePx(fontValueOf(UI_CODE_FONT_SIZE_KEY), DEFAULT_CODE_FONT_SIZE_PX);
       this.applyFontSizes(uiPx, codePx);
 
       const rawExclude = valueOf(FILES_EXCLUDE_KEY).trim();
@@ -2091,16 +2270,13 @@ export class WorkspaceController {
         : `Font size: ${next.fontSize}px (code ${next.codeFontSize}px).`,
     );
     try {
-      const root = this.getActiveRoot();
       await rpc.settingsSet({
         scope: "global",
-        root,
         key: UI_FONT_SIZE_KEY,
         value: String(next.fontSize),
       });
       await rpc.settingsSet({
         scope: "global",
-        root,
         key: UI_CODE_FONT_SIZE_KEY,
         value: String(next.codeFontSize),
       });
@@ -2246,6 +2422,8 @@ export class WorkspaceController {
       this.invalidateSessionPlanTabs(sessionId);
       if (sessionId === this.activeSessionId) {
         this.resetTranscriptView();
+        this.lastQueuedSig = null;
+        this.lastPostureSig = null;
         this.scheduleRender();
       }
     } catch (err) {
@@ -2316,9 +2494,14 @@ export class WorkspaceController {
             const wasTemp = this.isTemporarySession(sid);
             applyStatusSnapshot(cur, snap);
             this.reconcileTemporaryComposerDraft(sid, wasTemp);
-            // Settings now drive ui.showThinking again; drop the optimistic
-            // toggle so /settings and other clients take effect here.
-            cur.showThinkingOverride = null;
+            // Settings now drive ui.showThinking again once the daemon reports
+            // the same value (matching state.ts status handling).
+            if (
+              cur.showThinkingOverride !== null &&
+              Boolean(snap.session.status.showThinking) === cur.showThinkingOverride
+            ) {
+              cur.showThinkingOverride = null;
+            }
             this.scheduleRender();
           }
         }).catch(() => undefined);
@@ -2368,6 +2551,8 @@ export class WorkspaceController {
 
     const wasTemp = this.isTemporarySession(sid);
     const wasCancelRequested = ev.type === "turn_done" && state.cancelRequestedAtMs > 0;
+    const prevDotState =
+      sid !== this.activeSessionId ? computeSessionDotState({ live: true }, state) : null;
     const effects = applyDaemonEvent(state, ev);
     this.reconcileTemporaryComposerDraft(sid, wasTemp);
     if (effects.resyncSessionId) {
@@ -2459,7 +2644,12 @@ export class WorkspaceController {
     if (sid === this.activeSessionId) {
       this.scheduleRender();
     } else {
-      this.renderSidebar();
+      const isStreamDelta =
+        ev.type === "text" || ev.type === "reasoning" || ev.type === "tool_output";
+      const nextDotState = computeSessionDotState({ live: true }, state);
+      if (!isStreamDelta || nextDotState !== prevDotState) {
+        this.renderSidebar();
+      }
     }
   }
 
@@ -2587,6 +2777,7 @@ export class WorkspaceController {
               kind: "all",
               ...(this.windowSpec.hostId ? { hostId: this.windowSpec.hostId } : {}),
               ...(this.windowSpec.root ? { root: this.windowSpec.root } : {}),
+              action: "new-session",
             })
             .catch((e) => this.showToast(`Open window failed: ${formatError(e)}`, true));
           break;
@@ -2603,6 +2794,7 @@ export class WorkspaceController {
               kind: "all",
               ...(this.windowSpec.hostId ? { hostId: this.windowSpec.hostId } : {}),
               ...(this.windowSpec.root ? { root: this.windowSpec.root } : {}),
+              action: "new-temp-session",
             })
             .catch((e) => this.showToast(`Open window failed: ${formatError(e)}`, true));
           break;
@@ -2671,6 +2863,7 @@ export class WorkspaceController {
               ...(this.windowSpec.hostId ? { hostId: this.windowSpec.hostId } : {}),
               ...(this.windowSpec.root ? { root: this.windowSpec.root } : {}),
               ...(this.windowSpec.sessionId ? { sessionId: this.windowSpec.sessionId } : {}),
+              action: "open-sessions",
             })
             .catch((e) => this.showToast(`Open window failed: ${formatError(e)}`, true));
           break;
@@ -2915,6 +3108,13 @@ export class WorkspaceController {
   }
 
   private mapServerDialog(serverDialog: string): void {
+    if (serverDialog.trim().toLowerCase() === "btw") {
+      const cur = this.getActiveSession();
+      if (cur) {
+        void this.handleBtwSubmission(cur, "", []);
+      }
+      return;
+    }
     const target = serverDialogTarget(serverDialog);
     if (target === null) {
       this.showToast(`Dialog "${serverDialog}" is not available.`);
@@ -2968,9 +3168,7 @@ export class WorkspaceController {
       this.terminalActivityTimer = null;
       if (this.rightPanel.isOpen()) {
         void this.fileTree.refreshAllExpanded();
-        if (this.rightPanel.getActiveTabId() === CHANGES_TAB_ID) {
-          this.changesTab.refresh();
-        }
+        this.changesTab.refresh();
       }
       this.scheduleActiveEditorGutterRefresh();
     }, 350);
@@ -3883,7 +4081,7 @@ export class WorkspaceController {
       }
     }
     for (const node of document.querySelectorAll<HTMLElement>(".sag-deadline")) {
-      node.textContent = formatDeadline(node.dataset["deadline"], nowMs);
+      setTextIfChanged(node, formatDeadline(node.dataset["deadline"], nowMs));
     }
     this.renderCancelButton(this.getActiveSession());
 
@@ -3909,100 +4107,115 @@ export class WorkspaceController {
   }
 
   private renderSidebar(): void {
-    clearNode(this.sidebarHostEl);
     const connected = this.initInfo !== null && this.initInfo !== undefined;
     const daemonMeta = this.initInfo
       ? `Local (${this.initInfo.hostOS}/${this.initInfo.hostArch}) · daemon pid ${this.initInfo.daemon.pid} · ${this.initInfo.daemon.version}`
       : "Connecting to daemon…";
-    const brandRow = el("div", { className: "d-flex align-items-center justify-content-between gap-2" }, [
-      el("div", { className: "sag-brand", title: daemonMeta }, [
-        el("span", {
-          className: connected ? "sag-status-dot sag-status-dot-ok" : "sag-status-dot",
-          attrs: { "aria-hidden": "true" },
-        }),
-        el("span", { className: "sag-brand-name sag-gradient-text", text: "Sagittarius" }),
+    const hostSig = JSON.stringify([
+      connected ? 1 : 0,
+      daemonMeta,
+      this.windowSpec.kind,
+      this.selectedHostFilter,
+      this.remoteHosts.map((h) => [
+        h.id,
+        h.label ?? "",
+        h.state ?? "",
+        h.brainRemoteEnabled ? 1 : 0,
       ]),
-      ...(this.windowSpec.kind === "all"
-        ? [
-            btn(
-              "SSH…",
-              "btn btn-sm btn-link text-secondary text-decoration-none py-0 px-1 small",
-              () => this.openRemoteHostsDialog(),
-              { title: "Manage Remote SSH Hosts", "aria-label": "Manage Remote SSH Hosts" },
-            ),
-          ]
-        : []),
     ]);
-    this.sidebarHostEl.appendChild(brandRow);
-
-    // Primary project actions and host filter sit at the top of the All-Projects
-    // window only; single-project windows keep the sidebar focused on that repo.
-    if (this.windowSpec.kind === "all") {
-      this.sidebarHostEl.appendChild(
-        el("div", { className: "d-flex gap-2 mt-2 mb-1" }, [
-          btn(
-            "Open Project",
-            "btn btn-sm btn-outline-light flex-grow-1",
-            () => {
-              void this.pickAndOpenProject();
-            },
-            { title: "Open an existing project folder" },
-          ),
-          btn(
-            "New...",
-            "btn btn-sm btn-outline-secondary",
-            () => {
-              this.callbacks.openDialog("new-project");
-            },
-            { title: "Create a new workspace folder" },
-          ),
-        ]),
+    if (hostSig !== this.lastSidebarHostSig) {
+      this.lastSidebarHostSig = hostSig;
+      clearNode(this.sidebarHostEl);
+      const brandRow = el(
+        "div",
+        { className: "d-flex align-items-center justify-content-between gap-2" },
+        [
+          el("div", { className: "sag-brand", title: daemonMeta }, [
+            el("span", {
+              className: connected ? "sag-status-dot sag-status-dot-ok" : "sag-status-dot",
+              attrs: { "aria-hidden": "true" },
+            }),
+            el("span", { className: "sag-brand-name sag-gradient-text", text: "Sagittarius" }),
+          ]),
+          ...(this.windowSpec.kind === "all"
+            ? [
+                btn(
+                  "SSH…",
+                  "btn btn-sm btn-link text-secondary text-decoration-none py-0 px-1 small",
+                  () => this.openRemoteHostsDialog(),
+                  { title: "Manage Remote SSH Hosts", "aria-label": "Manage Remote SSH Hosts" },
+                ),
+              ]
+            : []),
+        ],
       );
-    }
+      this.sidebarHostEl.appendChild(brandRow);
 
-    if (this.windowSpec.kind === "all" && this.remoteHosts.length > 0) {
-      const switcher = el("div", {
-        className: "sag-host-switcher",
-        attrs: { role: "group", "aria-label": "Filter workspaces by host" },
-      });
-      const makeChip = (filterVal: string, labelText: string, dotCls = ""): HTMLButtonElement => {
-        const active = this.selectedHostFilter === filterVal;
-        const chip = el(
-          "button",
-          {
-            className: "sag-host-chip",
-            attrs: {
-              type: "button",
-              "aria-pressed": active ? "true" : "false",
-            },
-          },
-          [
-            ...(dotCls
-              ? [el("span", { className: dotCls, attrs: { "aria-hidden": "true" } })]
-              : []),
-            el("span", { className: "text-truncate", text: labelText }),
-          ],
-        );
-        chip.addEventListener("click", () => {
-          this.selectedHostFilter = filterVal;
-          this.renderSidebar();
-        });
-        return chip;
-      };
-      switcher.append(
-        makeChip("", "All"),
-        makeChip("local", "Local"),
-      );
-      for (const h of this.remoteHosts) {
-        const badge = formatHostStateBadge(h.id, h.state, h.brainRemoteEnabled);
-        switcher.appendChild(
-          makeChip(h.id, h.label || h.id, badge ? badge.dotClass : "sag-status-dot"),
+      // Primary project actions and host filter sit at the top of the All-Projects
+      // window only; single-project windows keep the sidebar focused on that repo.
+      if (this.windowSpec.kind === "all") {
+        this.sidebarHostEl.appendChild(
+          el("div", { className: "d-flex gap-2 mt-2 mb-1" }, [
+            btn(
+              "Open Project",
+              "btn btn-sm btn-outline-light flex-grow-1",
+              () => {
+                void this.pickAndOpenProject();
+              },
+              { title: "Open an existing project folder" },
+            ),
+            btn(
+              "New...",
+              "btn btn-sm btn-outline-secondary",
+              () => {
+                this.callbacks.openDialog("new-project");
+              },
+              { title: "Create a new workspace folder" },
+            ),
+          ]),
         );
       }
-      this.sidebarHostEl.appendChild(switcher);
+
+      if (this.windowSpec.kind === "all" && this.remoteHosts.length > 0) {
+        const switcher = el("div", {
+          className: "sag-host-switcher",
+          attrs: { role: "group", "aria-label": "Filter workspaces by host" },
+        });
+        const makeChip = (filterVal: string, labelText: string, dotCls = ""): HTMLButtonElement => {
+          const active = this.selectedHostFilter === filterVal;
+          const chip = el(
+            "button",
+            {
+              className: "sag-host-chip",
+              attrs: {
+                type: "button",
+                "aria-pressed": active ? "true" : "false",
+              },
+            },
+            [
+              ...(dotCls
+                ? [el("span", { className: dotCls, attrs: { "aria-hidden": "true" } })]
+                : []),
+              el("span", { className: "text-truncate", text: labelText }),
+            ],
+          );
+          chip.addEventListener("click", () => {
+            this.selectedHostFilter = filterVal;
+            this.renderSidebar();
+          });
+          return chip;
+        };
+        switcher.append(makeChip("", "All"), makeChip("local", "Local"));
+        for (const h of this.remoteHosts) {
+          const badge = formatHostStateBadge(h.id, h.state, h.brainRemoteEnabled);
+          switcher.appendChild(
+            makeChip(h.id, h.label || h.id, badge ? badge.dotClass : "sag-status-dot"),
+          );
+        }
+        this.sidebarHostEl.appendChild(switcher);
+      }
     }
 
-    clearNode(this.sidebarListEl);
     const windowProjects = filterProjectsForWindow(this.projects, this.windowSpec);
     const filteredProjects = windowProjects.filter((p) => {
       if (this.windowSpec.kind === "project") return true;
@@ -4013,6 +4226,12 @@ export class WorkspaceController {
     });
 
     if (filteredProjects.length === 0) {
+      const emptySig = JSON.stringify(["empty", this.windowSpec.kind, this.selectedHostFilter]);
+      if (emptySig === this.lastSidebarSig) {
+        return;
+      }
+      this.lastSidebarSig = emptySig;
+      clearNode(this.sidebarListEl);
       const isRemoteFilter = Boolean(this.selectedHostFilter && this.selectedHostFilter !== "local");
       this.sidebarListEl.appendChild(
         el("div", { className: "px-2 py-3" }, [
@@ -4034,7 +4253,6 @@ export class WorkspaceController {
       return;
     }
 
-    let lastGroupHost = "__none__";
     const sortedProjects = [...filteredProjects].sort((a, b) => {
       const ha = a.hostId ?? "";
       const hb = b.hostId ?? "";
@@ -4047,6 +4265,103 @@ export class WorkspaceController {
     });
 
     const isProjectScopedWindow = this.windowSpec.kind === "project";
+    const sidebarNowMs = Date.now();
+    const projectSigEntries: unknown[] = [];
+    for (const proj of sortedProjects) {
+      const projHostId = proj.hostId ?? "";
+      const hostKey = hostCollapseKey(projHostId);
+      const hostMeta = projHostId ? this.remoteHosts.find((h) => h.id === projHostId) : undefined;
+      const hostCollapsed =
+        !isProjectScopedWindow && this.remoteHosts.length > 0 && this.collapsedHosts.has(hostKey);
+      const projKey = projectWorkspaceKey(projHostId, proj.root);
+      if (hostCollapsed) {
+        projectSigEntries.push([projKey, hostMeta?.label ?? "", 1]);
+        continue;
+      }
+      const sortedAll = sortSessionsNewestFirst(
+        this.sessionSummaries.filter(
+          (s) => (s.hostId ?? "") === projHostId && s.root === proj.root,
+        ),
+      );
+      const showArchived = this.showArchivedProjects.has(projKey);
+      const { visible: sorted, archivedCount, activeCount } = filterProjectSessions(
+        sortedAll,
+        showArchived,
+        this.activeSessionId,
+      );
+      const collapsed = !isProjectScopedWindow && this.collapsedProjects.has(projKey);
+      const isExpanded = this.expandedProjectLists.has(projKey);
+      const visible = collapsed
+        ? []
+        : (() => {
+            const list = isExpanded ? [...sorted] : sorted.slice(0, 12);
+            if (!isExpanded && sorted.length > 12 && this.activeSessionId) {
+              const activeHidden = sorted
+                .slice(12)
+                .find((s) => s.sessionId === this.activeSessionId);
+              if (activeHidden) list.push(activeHidden);
+            }
+            return list;
+          })();
+      const cachedWsBranch = this.workspaceBranchCache.get(projKey);
+      const sessionSigRows = visible.map((s) => {
+        const localState = this.sessions.get(s.sessionId);
+        const subParts = formatSessionSubtitleParts(s, sidebarNowMs);
+        let displayBranch = subParts.branch;
+        if (s.live) {
+          const liveStatusBranch = localState?.handle.status.branch ?? "";
+          if (liveStatusBranch) {
+            displayBranch = liveStatusBranch;
+          } else if (cachedWsBranch?.isRepo && cachedWsBranch.branch) {
+            displayBranch = cachedWsBranch.branch;
+          }
+        }
+        return [
+          s.sessionId,
+          s.recordId ?? "",
+          s.title ?? "",
+          s.live ? 1 : 0,
+          s.sessionId === this.activeSessionId ? 1 : 0,
+          localState?.activeTurnId ? 1 : 0,
+          s.temporary || localState?.handle.status.temporary ? 1 : 0,
+          s.archived ? 1 : 0,
+          computeSessionDotState(s, localState),
+          localState?.pendingInteractions.length ?? 0,
+          displayBranch,
+          subParts.model,
+          subParts.date,
+        ];
+      });
+      projectSigEntries.push([
+        projKey,
+        hostMeta?.label ?? "",
+        0,
+        collapsed ? 1 : 0,
+        showArchived ? 1 : 0,
+        isExpanded ? 1 : 0,
+        archivedCount,
+        activeCount,
+        sorted.length,
+        sessionSigRows,
+      ]);
+    }
+
+    const sidebarSig = JSON.stringify([
+      this.windowSpec.kind,
+      this.windowSpec.root ?? "",
+      this.windowSpec.hostId ?? "",
+      this.selectedHostFilter,
+      this.userHome,
+      this.remoteHosts.length > 0 ? 1 : 0,
+      projectSigEntries,
+    ]);
+    if (sidebarSig === this.lastSidebarSig) {
+      return;
+    }
+    this.lastSidebarSig = sidebarSig;
+
+    clearNode(this.sidebarListEl);
+    let lastGroupHost = "__none__";
     for (const proj of sortedProjects) {
       const projHostId = proj.hostId ?? "";
       const hostKey = hostCollapseKey(projHostId);
@@ -4120,45 +4435,66 @@ export class WorkspaceController {
       const collapsed = !isProjectScopedWindow && this.collapsedProjects.has(projKey);
       const projLabel = formatProjectLabel(proj.root, projHostId ? "" : this.userHome);
 
-      const toggleBtn = el(
-        "button",
-        {
-          className: "sag-project-toggle",
-          title: projKey,
-          attrs: {
-            type: "button",
-            "aria-expanded": collapsed ? "false" : "true",
-          },
-        },
-        [
-          el("span", {
-            className: "sag-project-chevron",
-            text: collapsed ? "▸" : "▾",
-            attrs: { "aria-hidden": "true" },
-          }),
-          el("span", {
-            className: "fw-semibold small text-truncate",
-            text: projLabel,
-          }),
-          el("span", {
-            className: "sag-project-count",
-            text: `(${activeCount})`,
-          }),
-        ],
-      );
-      toggleBtn.addEventListener("click", () => {
-        this.toggleProjectCollapsed(projKey);
-      });
-      toggleBtn.addEventListener("contextmenu", (ev) => {
+      const headerLabelNode: HTMLElement = isProjectScopedWindow
+        ? el(
+            "div",
+            {
+              className: "sag-project-toggle",
+              title: projKey,
+            },
+            [
+              el("span", {
+                className: "fw-semibold small text-truncate",
+                text: projLabel,
+              }),
+              el("span", {
+                className: "sag-project-count",
+                text: `(${activeCount})`,
+              }),
+            ],
+          )
+        : (() => {
+            const toggleBtn = el(
+              "button",
+              {
+                className: "sag-project-toggle",
+                title: projKey,
+                attrs: {
+                  type: "button",
+                  "aria-expanded": collapsed ? "false" : "true",
+                },
+              },
+              [
+                el("span", {
+                  className: "sag-project-chevron",
+                  text: collapsed ? "▸" : "▾",
+                  attrs: { "aria-hidden": "true" },
+                }),
+                el("span", {
+                  className: "fw-semibold small text-truncate",
+                  text: projLabel,
+                }),
+                el("span", {
+                  className: "sag-project-count",
+                  text: `(${activeCount})`,
+                }),
+              ],
+            );
+            toggleBtn.addEventListener("click", () => {
+              this.toggleProjectCollapsed(projKey);
+            });
+            return toggleBtn;
+          })();
+      headerLabelNode.addEventListener("contextmenu", (ev) => {
         ev.preventDefault();
-        this.openProjectMenu(toggleBtn, proj.root, projHostId, projLabel, archivedCount, {
+        this.openProjectMenu(headerLabelNode, proj.root, projHostId, projLabel, archivedCount, {
           x: ev.clientX,
           y: ev.clientY,
         });
       });
 
       const header = el("div", { className: "sag-project-header" }, [
-        toggleBtn,
+        headerLabelNode,
         btn(
           "+ New",
           "btn btn-sm btn-link text-info text-decoration-none py-0 px-1 flex-shrink-0",
@@ -4527,10 +4863,7 @@ export class WorkspaceController {
         label: "Close",
         separatorBefore: true,
         onSelect: () => {
-          void rpc
-            .sessionClose(s.sessionId)
-            .then(() => this.refreshLists())
-            .catch((e) => this.showToast(formatError(e), true));
+          void this.closeSessionFromMenu(s, isTemp);
         },
       });
     }
@@ -4541,6 +4874,28 @@ export class WorkspaceController {
       onSelect: () => void this.deleteSession(root, hostId, s, title),
     });
     openRowMenu(anchor, items, pos);
+  }
+
+  private async closeSessionFromMenu(s: SessionSummary, isTemp: boolean): Promise<void> {
+    if (isTemp) {
+      const ok = await confirmAction({
+        title: "Close temporary chat?",
+        body: "Closing this temporary chat permanently deletes its history.",
+        confirmLabel: "Close & Delete",
+        danger: true,
+      });
+      if (!ok) return;
+    }
+    try {
+      await rpc.sessionClose(s.sessionId);
+      this.forgetLocalSession(s.sessionId);
+      if (s.recordId && s.recordId !== s.sessionId) {
+        this.forgetLocalSession(s.recordId);
+      }
+      await this.refreshLists();
+    } catch (err) {
+      this.showToast(formatError(err), true);
+    }
   }
 
   private async forkSessionFromMenu(
@@ -4790,6 +5145,7 @@ export class WorkspaceController {
     }
     this.sessionComposerText.delete(sessionId);
     this.sessionComposerChips.delete(sessionId);
+    this.sessionAttachedImages.delete(sessionId);
     this.sessionModelsList.delete(sessionId);
     this.selectedPlanExecModel.delete(sessionId);
     this.sessions.delete(sessionId);
@@ -4802,6 +5158,7 @@ export class WorkspaceController {
     this.activeSessionId = "";
     this.composerInput.value = "";
     this.composerChips = [];
+    this.attachedImages = [];
     this.renderComposerChips();
     this.syncComposerHeight();
     this.operations = [];
@@ -4848,11 +5205,13 @@ export class WorkspaceController {
         onSelect: () => this.toggleShowArchived(projKey),
       });
     }
-    items.push({
-      label: "Remove from list…",
-      danger: true,
-      onSelect: () => void this.forgetProject(root, hostId, label),
-    });
+    if (this.windowSpec.kind !== "project") {
+      items.push({
+        label: "Remove from list…",
+        danger: true,
+        onSelect: () => void this.forgetProject(root, hostId, label),
+      });
+    }
     openRowMenu(anchor, items, pos);
   }
 
@@ -5764,13 +6123,19 @@ export class WorkspaceController {
           if (!editors) return null;
           const focusedGroup = this.rightPanel.getFocusedGroup();
           const preferred = editors.get(`${focusedGroup}:${rel}`);
-          let match: FileEditorTab | undefined = preferred;
+          let mountedMatch: FileEditorTab | undefined =
+            preferred && preferred.getEditorTarget() !== null ? preferred : undefined;
+          let fallbackMatch: FileEditorTab | undefined = preferred;
           let lspTooLarge = preferred ? preferred.isLspTooLarge() : false;
           for (const tab of editors.values()) {
             if (tab.relPath !== rel) continue;
-            if (!match) match = tab;
+            if (!fallbackMatch) fallbackMatch = tab;
+            if (!mountedMatch && tab.getEditorTarget() !== null) {
+              mountedMatch = tab;
+            }
             if (tab.isLspTooLarge()) lspTooLarge = true;
           }
+          const match = mountedMatch ?? fallbackMatch;
           if (!match) return null;
           return {
             view: match.getEditorTarget(),
@@ -6519,9 +6884,7 @@ export class WorkspaceController {
           if (this.rightPanel.isOpen()) {
             this.notifyAllFileEditors();
             void this.fileTree.refreshAllExpanded();
-            if (this.rightPanel.getActiveTabId() === CHANGES_TAB_ID) {
-              this.changesTab.refresh();
-            }
+            this.changesTab.refresh();
           }
         }
         this.scheduleRender();
@@ -6571,7 +6934,7 @@ export class WorkspaceController {
         this.scheduleWatchGitRefresh();
       }
     }
-    if (plan.refreshWorktreeChanges && this.rightPanel.getActiveTabId() === CHANGES_TAB_ID) {
+    if (plan.refreshWorktreeChanges) {
       this.changesTab.refresh();
     }
     if (plan.refreshGutter) {
@@ -6761,7 +7124,6 @@ export class WorkspaceController {
   }
 
   private renderTopbarAndBanners(): void {
-    clearNode(this.topbarEl);
     const cur = this.getActiveSession();
     const curHostId = cur?.handle.hostId ?? cur?.handle.status.hostId ?? "";
     const subtitleText = cur
@@ -6783,6 +7145,32 @@ export class WorkspaceController {
     const curCachedBranch = curWsKey ? this.workspaceBranchCache.get(curWsKey) : undefined;
     const curBranch =
       cur?.handle.status.branch || (curCachedBranch?.isRepo ? curCachedBranch.branch : "") || "";
+
+    const curTitle = cur
+      ? (this.sessionSummaries.find((s) => s.sessionId === cur.handle.sessionId)?.title ?? "")
+      : "";
+    const desiredTitle = computeWindowTitle(this.windowSpec, cur ? curProjLabel : "", curTitle);
+    if (desiredTitle !== this.lastWindowTitle) {
+      this.lastWindowTitle = desiredTitle;
+      void rpc.setWindowTitle(desiredTitle).catch(() => undefined);
+    }
+
+    const topbarSig = JSON.stringify([
+      cur?.handle.sessionId ?? "",
+      curHostId,
+      cur?.handle.root ?? "",
+      curProjLabel,
+      curBranch,
+      cur?.handle.status.temporary ? 1 : 0,
+      curTitle,
+      this.windowSpec.kind,
+      this.isMac ? 1 : 0,
+    ]);
+    if (topbarSig === this.lastTopbarSig) {
+      return;
+    }
+    this.lastTopbarSig = topbarSig;
+    clearNode(this.topbarEl);
 
     const branchBadgeNodes: HTMLElement[] = [];
     if (cur && curBranch) {
@@ -6859,15 +7247,6 @@ export class WorkspaceController {
       );
     }
 
-    const curTitle = cur
-      ? (this.sessionSummaries.find((s) => s.sessionId === cur.handle.sessionId)?.title ?? "")
-      : "";
-    const desiredTitle = computeWindowTitle(this.windowSpec, cur ? curProjLabel : "", curTitle);
-    if (desiredTitle !== this.lastWindowTitle) {
-      this.lastWindowTitle = desiredTitle;
-      void rpc.setWindowTitle(desiredTitle).catch(() => undefined);
-    }
-
     if (this.windowSpec.kind !== "all") {
       controls.append(
         btn(
@@ -6930,6 +7309,8 @@ export class WorkspaceController {
     if (!cur) {
       clearNode(this.transcriptItemsEl);
       clearNode(this.interactionsEl);
+      this.interactionCardNodes.clear();
+      this.interactionCardSessionId = "";
       // The welcome card now occupies the container; force a full rebuild
       // when any session (even the previous one) becomes active again.
       this.transcript.reset();
@@ -7005,25 +7386,39 @@ export class WorkspaceController {
         id: item.id,
         signature: this.itemSignature(cur, item),
         build: () => this.buildTranscriptItemNode(cur, item),
-        ...this.liveShellPatch(item),
+        ...this.liveItemPatch(cur, item),
       });
     }
     try {
       this.transcript.reconcile(sessionId, entries);
     } finally {
       // Render pending approvals and ask_user prompts even if a transcript row fails.
-      clearNode(this.interactionsEl);
-      for (const p of cur.pendingInteractions) {
-        this.interactionsEl.appendChild(
-          this.buildInteractionCard(sessionId, p),
-        );
-      }
+      // Reconcile by interactionId so active inputs and buttons survive streaming renders.
+      this.reconcileInteractionCards(sessionId, cur.pendingInteractions);
 
       if (nearBottom || this.forceScrollBottom) {
         this.forceScrollBottom = false;
         this.transcriptEl.scrollTop = this.transcriptEl.scrollHeight;
       }
     }
+  }
+
+  private reconcileInteractionCards(
+    sessionId: string,
+    pending: readonly InteractionPayload[],
+  ): void {
+    if (this.interactionCardSessionId !== sessionId) {
+      clearNode(this.interactionsEl);
+      this.interactionCardNodes.clear();
+      this.interactionCardSessionId = sessionId;
+    }
+    reconcileKeyedCards(
+      this.interactionsEl,
+      this.interactionCardNodes,
+      pending,
+      (p) => p.interactionId,
+      (p) => this.buildInteractionCard(sessionId, p),
+    );
   }
 
   /** Scroll offset (px) from the top at which the next history page loads. */
@@ -7255,23 +7650,96 @@ export class WorkspaceController {
     );
   }
 
+  private copyCodeToClipboard(code: string): Promise<boolean> {
+    return rpc.copyText(code).then(
+      () => true,
+      (err) => {
+        this.showToast(`Copy failed: ${formatError(err)}`, true);
+        return false;
+      },
+    );
+  }
+
+  private currentAssistantText(sessionId: string, itemId: string): string {
+    const state = this.sessions.get(sessionId);
+    const found = state?.items.find((it) => it.id === itemId && it.kind === "assistant");
+    return found && found.kind === "assistant" ? found.text : "";
+  }
+
   /**
-   * For a running shell tool, returns the reconciler fast path that rewrites
-   * only the PTY `<pre>` when a new frame arrives. Keyed on outputRev because
-   * full-screen redraws can keep the same length.
+   * Reconciler fast path for rows whose outer shell and buttons must stay
+   * mounted across streaming frames:
+   * - Running shell tools: patch the PTY `<pre>` in place (preserves input focus).
+   * - Running subagents: patch `.sag-subagent-live-status` in place (keeps Cancel Subagent clickable).
+   * - Streaming assistant bubbles: patch `<details>` reasoning and markdown body in place
+   *   (preserves `<details>` open state, message Copy, and already-completed code block Copy buttons).
    */
-  private liveShellPatch(
+  private liveItemPatch(
+    cur: SessionViewState,
     item: TranscriptItem,
   ): Pick<TranscriptEntry<HTMLElement>, "liveKey" | "patch"> {
-    if (item.kind !== "tool" || !isLiveShell(item.tool)) return {};
-    const t = item.tool;
-    return {
-      liveKey: String(t.outputRev),
-      patch: (node) => {
-        const screen = node.querySelector<HTMLElement>(".sag-pty-live");
-        if (screen) renderAnsiInto(screen, t.output || PTY_WAITING_TEXT);
-      },
-    };
+    if (item.kind === "tool" && isLiveShell(item.tool)) {
+      const t = item.tool;
+      return {
+        liveKey: String(t.outputRev),
+        patch: (node) => {
+          const screen = node.querySelector<HTMLElement>(".sag-pty-live");
+          if (screen) renderAnsiInto(screen, t.output || PTY_WAITING_TEXT);
+        },
+      };
+    }
+    if (item.kind === "tool" && isLiveSubagent(item.tool)) {
+      const t = item.tool;
+      return {
+        liveKey: t.liveStatus,
+        patch: (node) => {
+          const statusEl = node.querySelector<HTMLElement>(".sag-subagent-live-status");
+          if (statusEl) {
+            setTextIfChanged(statusEl, t.liveStatus);
+            statusEl.hidden = !t.liveStatus;
+          }
+        },
+      };
+    }
+    if (item.kind === "assistant" && isLiveAssistant(cur, item)) {
+      const showThinking = effectiveShowThinking(cur);
+      const lastItem = cur.items[cur.items.length - 1];
+      const isActivelyThinking = Boolean(
+        cur.activeTurnId && cur.stepThinking && lastItem?.id === item.id,
+      );
+      return {
+        liveKey: `${isActivelyThinking ? 1 : 0}:${item.reasoning.length}:${item.text.length}`,
+        patch: (node) => {
+          const details = node.querySelector<HTMLDetailsElement>(".sag-thinking-box");
+          if (details) {
+            const visible = showThinking && Boolean(item.reasoning);
+            details.hidden = !visible;
+            if (visible) {
+              const glyph = details.querySelector<HTMLElement>(".sag-live-braille");
+              if (glyph) glyph.hidden = !isActivelyThinking;
+              const label = details.querySelector<HTMLElement>(".sag-thinking-label");
+              if (label) {
+                setTextIfChanged(label, isActivelyThinking ? "Thinking" : "Thought process");
+              }
+              const pre = details.querySelector<HTMLElement>(".sag-thinking-pre");
+              if (pre) setTextIfChanged(pre, item.reasoning);
+            }
+          }
+          const copyBtn = node.querySelector<HTMLButtonElement>(".sag-msg-copy");
+          if (copyBtn) {
+            copyBtn.hidden = !item.text;
+          }
+          const mdBody = node.querySelector<HTMLElement>(".sag-msg-md-body");
+          if (mdBody) {
+            mdBody.hidden = !item.text;
+            if (item.text) {
+              patchMarkdownInto(mdBody, item.text, (code) => this.copyCodeToClipboard(code));
+            }
+          }
+        },
+      };
+    }
+    return {};
   }
 
   private itemSignature(cur: SessionViewState, item: TranscriptItem): string {
@@ -7280,6 +7748,9 @@ export class WorkspaceController {
         return `u:${item.text.length}:${item.imageCount}`;
       case "assistant": {
         const showThinking = effectiveShowThinking(cur);
+        if (isLiveAssistant(cur, item)) {
+          return `a:live:${showThinking ? 1 : 0}`;
+        }
         const lastItem = cur.items[cur.items.length - 1];
         const isActivelyThinking = Boolean(
           cur.activeTurnId && cur.stepThinking && lastItem?.id === item.id,
@@ -7288,10 +7759,11 @@ export class WorkspaceController {
       }
       case "tool": {
         const t = item.tool;
-        // A running shell card patches its PTY screen in place (see
-        // liveShellPatch); rebuilding per frame would drop input focus.
+        // Running shell and subagent cards patch their live output/status in
+        // place (see liveItemPatch); rebuilding per frame drops focus/clicks.
         const outputKey = isLiveShell(t) ? "live" : String(t.outputRev);
-        return `t:${t.state}:${t.badge}:${t.summary}:${t.liveStatus}:${outputKey}:${t.resultText.length}:${t.diff.length}:${t.exitCode ?? ""}`;
+        const liveStatusKey = isLiveSubagent(t) ? "live" : t.liveStatus;
+        return `t:${t.state}:${t.badge}:${t.summary}:${liveStatusKey}:${outputKey}:${t.resultText.length}:${t.diff.length}:${t.exitCode ?? ""}`;
       }
       case "plan": {
         const st = planCardState(item.id, cur.items);
@@ -7351,55 +7823,59 @@ export class WorkspaceController {
         const isActivelyThinking = Boolean(
           cur.activeTurnId && cur.stepThinking && lastItem?.id === item.id,
         );
-        if (showThinking && item.reasoning) {
+        const live = isLiveAssistant(cur, item);
+        if (showThinking && (live || item.reasoning)) {
           const nowMs = Date.now();
           const greyscale =
             document.documentElement.getAttribute("data-sag-theme") === "greyscale";
-          const summaryContent: HTMLElement[] = isActivelyThinking
-            ? [
-                (() => {
-                  const glyph = el("span", {
-                    className: "sag-braille-glyph sag-live-braille me-1",
-                    text: brailleSpinnerFrame(nowMs),
-                    attrs: { "aria-hidden": "true" },
-                  });
-                  glyph.style.color = spinnerColorHex(nowMs, greyscale);
-                  return glyph;
-                })(),
-                el("span", { text: "Thinking" }),
-              ]
-            : [el("span", { text: "Thought process" })];
-          const details = el(
-            "details",
-            { className: "sag-thinking-box" },
-            [
-              el("summary", { className: "fw-medium text-info" }, summaryContent),
-              el("pre", { className: "sag-thinking-pre font-monospace", text: item.reasoning }),
-            ],
-          );
+          const glyph = el("span", {
+            className: "sag-braille-glyph sag-live-braille me-1",
+            text: brailleSpinnerFrame(nowMs),
+            attrs: { "aria-hidden": "true" },
+          });
+          glyph.style.color = spinnerColorHex(nowMs, greyscale);
+          glyph.hidden = !isActivelyThinking;
+          const labelSpan = el("span", {
+            className: "sag-thinking-label",
+            text: isActivelyThinking ? "Thinking" : "Thought process",
+          });
+          const summaryContent: HTMLElement[] = live
+            ? [glyph, labelSpan]
+            : isActivelyThinking
+              ? [glyph, labelSpan]
+              : [labelSpan];
+          const details = el("details", { className: "sag-thinking-box" }, [
+            el("summary", { className: "fw-medium text-info" }, summaryContent),
+            el("pre", { className: "sag-thinking-pre font-monospace", text: item.reasoning }),
+          ]);
+          details.hidden = !item.reasoning;
           this.bindDetailsOpenState(details, `${sessionId}:thinking:${item.id}`, true);
           children.push(details);
         }
-        if (item.text) {
-          const mdBody = el("div");
-          renderMarkdownInto(mdBody, item.text, (code) => {
-            void rpc.copyText(code);
-          });
-          const text = item.text;
-          children.push(
-            btn(
-              "Copy",
-              "btn btn-sm btn-link sag-msg-copy",
-              () => {
-                void rpc
-                  .copyText(text)
-                  .then(() => this.showToast("Copied to clipboard."))
-                  .catch((e) => this.showToast(formatError(e), true));
-              },
-              { title: "Copy this response as Markdown", "aria-label": "Copy response" },
-            ),
-            mdBody,
+        if (live || item.text) {
+          const mdBody = el("div", { className: "sag-msg-md-body" });
+          if (item.text) {
+            patchMarkdownInto(mdBody, item.text, (code) => this.copyCodeToClipboard(code));
+          }
+          mdBody.hidden = !item.text;
+          const itemId = item.id;
+          const staticText = item.text;
+          const copyBtn = btn(
+            "Copy",
+            "btn btn-sm btn-link sag-msg-copy",
+            () => {
+              const copyPayload = live
+                ? this.currentAssistantText(sessionId, itemId)
+                : staticText;
+              void rpc
+                .copyText(copyPayload)
+                .then(() => this.showToast("Copied to clipboard."))
+                .catch((e) => this.showToast(formatError(e), true));
+            },
+            { title: "Copy this response as Markdown", "aria-label": "Copy response" },
           );
+          copyBtn.hidden = !item.text;
+          children.push(copyBtn, mdBody);
         }
         return el(
           "article",
@@ -7513,11 +7989,17 @@ export class WorkspaceController {
           );
         }
         if (t.state === "running" && t.isSubagent) {
-          headerRight.push(
-            btn("Cancel Subagent", "btn btn-sm btn-outline-danger py-0", () => {
-              void rpc.subagentCancel(sessionId, t.id);
-            }),
-          );
+          const cancelSubBtn = btn("Cancel Subagent", "btn btn-sm btn-outline-danger py-0", () => {
+            if (cancelSubBtn.disabled) return;
+            cancelSubBtn.disabled = true;
+            setTextIfChanged(cancelSubBtn, "Cancelling…");
+            void rpc.subagentCancel(sessionId, t.id).catch((err) => {
+              cancelSubBtn.disabled = false;
+              setTextIfChanged(cancelSubBtn, "Cancel Subagent");
+              this.showToast(`Cancel subagent failed: ${formatError(err)}`, true);
+            });
+          });
+          headerRight.push(cancelSubBtn);
         }
 
         const header = el(
@@ -7531,13 +8013,13 @@ export class WorkspaceController {
 
         const cardChildren: HTMLElement[] = [header];
 
-        if (t.isSubagent && t.state === "running" && t.liveStatus) {
-          cardChildren.push(
-            el("div", {
-              className: "small text-secondary font-monospace mt-1 text-truncate",
-              text: t.liveStatus,
-            }),
-          );
+        if (isLiveSubagent(t)) {
+          const statusEl = el("div", {
+            className: "sag-subagent-live-status small text-secondary font-monospace mt-1 text-truncate",
+            text: t.liveStatus,
+          });
+          statusEl.hidden = !t.liveStatus;
+          cardChildren.push(statusEl);
         }
 
         const diffText =
@@ -7667,6 +8149,11 @@ export class WorkspaceController {
 
   /** Shows prompts queued behind the active turn, with Edit and Cancel. */
   private renderQueuedPill(cur: SessionViewState | undefined): void {
+    const queuedSig = computeQueuedSignature(cur?.handle.sessionId ?? "", cur?.queued ?? []);
+    if (queuedSig === this.lastQueuedSig) {
+      return;
+    }
+    this.lastQueuedSig = queuedSig;
     clearNode(this.queuedEl);
     if (!cur || cur.queued.length === 0) {
       this.queuedEl.hidden = true;
@@ -7685,15 +8172,20 @@ export class WorkspaceController {
       btn(
         "Edit",
         "btn btn-sm btn-link text-decoration-none p-0",
-        () => this.editQueued(cur),
+        () => {
+          const active = this.getActiveSession();
+          if (active) this.editQueued(active);
+        },
         { title: "Move queued prompts back into the composer (Up)" },
       ),
       btn(
         "Cancel",
         "btn btn-sm btn-link text-danger text-decoration-none p-0",
         () => {
-          cur.queued = [];
-          this.scheduleComposerDraftSync(cur.handle.sessionId);
+          const active = this.getActiveSession();
+          if (!active) return;
+          active.queued = [];
+          this.scheduleComposerDraftSync(active.handle.sessionId);
           this.renderComposerControls();
         },
         { title: "Discard queued prompts" },
@@ -7735,233 +8227,269 @@ export class WorkspaceController {
     this.renderCancelButton(cur);
     this.renderQueuedPill(cur);
 
-    clearNode(this.postureStripEl);
-    if (!cur) {
-      this.postureStripEl.hidden = true;
-    } else {
-      const postureBadges: HTMLElement[] = [];
-      // Prefer the daemon's snapshot-store answer so /undo hides the badges;
-      // fall back to scanning the transcript for older daemons.
-      const pendingChanges = cur.handle.status.hasPendingChanges ?? hasFileEdits(cur.items);
-      if (!busy && pendingChanges) {
-        postureBadges.push(
-          btn(
-            "Review changes",
-            "btn btn-sm sag-posture-badge sag-chip-btn",
-            () => {
-              this.openChangesReview();
-            },
-            { title: "Review agent file changes in the Changes panel (Cmd/Ctrl+Shift+G)" },
-          ),
-          btn(
-            "Undo",
-            "btn btn-sm sag-posture-badge sag-chip-btn text-warning",
-            () => {
-              void this.confirmUndo();
-            },
-            { title: "Revert the most recent file edit (/undo)" },
-          ),
-        );
-      }
-      const hostBadge = formatHostStateBadge(
-        cur.handle.hostId ?? cur.handle.status.hostId,
-        cur.handle.status.hostState,
-        Boolean(cur.handle.status.brainRemote),
-      );
-      if (hostBadge) {
-        postureBadges.push(
-          el(
-            "span",
-            {
-              className: `sag-posture-badge d-inline-flex align-items-center gap-1 font-monospace ${hostBadge.toneClass}`,
-              title: `Remote SSH connection (${hostBadge.stateWord})`,
-            },
-            [
-              el("span", { className: hostBadge.dotClass, attrs: { "aria-hidden": "true" } }),
-              el("span", { text: hostBadge.label }),
-            ],
-          ),
-        );
-      }
-      if (cur.handle.status.readOnly) {
-        postureBadges.push(
-          el("span", {
-            className: "sag-posture-badge text-warning",
-            text: "Read-only",
-            title: "Session is in read-only mode",
-          }),
-        );
-      }
-      if (cur.handle.status.warmingUp) {
-        postureBadges.push(
-          el("span", {
-            className: "sag-posture-badge text-info",
-            text: "Starting MCP…",
-            title: "Connecting MCP servers and running SessionStart hooks in the background",
-          }),
-        );
-      }
-      if (cur.handle.status.goalStatus) {
-        const goalText = cur.handle.status.goalStatus;
-        postureBadges.push(
-          btn(
-            goalText,
-            "btn btn-sm sag-posture-badge sag-chip-btn text-info",
-            () => {
-              void this.openGoalBadgeActions(cur, goalText);
-            },
-            { title: "Manage active goal (/goal)" },
-          ),
-        );
-      }
-      if (cur.handle.status.grillStatus) {
-        const grillText = cur.handle.status.grillStatus;
-        postureBadges.push(
-          btn(
-            grillText,
-            "btn btn-sm sag-posture-badge sag-chip-btn text-info",
-            () => {
-              void this.openGrillBadgeActions(cur, grillText);
-            },
-            { title: "Manage active grill session (/grill)" },
-          ),
-        );
-      }
-      const bgCount = cur.handle.status.runningBgProcs ?? 0;
-      if (bgCount > 0) {
-        postureBadges.push(
-          btn(
-            `BG (${bgCount})`,
-            "sag-posture-badge sag-bg-pill text-info",
-            () => this.callbacks.openDialog("bgproc"),
-            {
-              title: "Background processes running. Click to view logs or stop them (Ctrl+B)",
-              "aria-label": `${bgCount} background processes running`,
-            },
-          ),
-        );
-      }
-      // The status snapshot carries the live list (refreshed after /memory
-      // reload); the handle's copy is only the value at open time.
-      const memFiles = cur.handle.status.loadedMemoryFiles ?? cur.handle.loadedMemoryFiles ?? [];
-      const skillCount = cur.handle.status.skillCount ?? 0;
-      const skillsDisabled = Boolean(cur.handle.status.skillsDisabled);
-      const ctxSummary = formatLoadedContextSummary(
-        memFiles,
-        skillCount,
-        skillsDisabled,
-        cur.handle.root,
-        this.userHome,
-        cur.handle.hostId ?? cur.handle.status.hostId ?? "",
-      );
-      if (ctxSummary.text) {
-        const badgeEl = el("span", {
-          className: "sag-posture-badge",
-          text: ctxSummary.text,
-        });
-        if (ctxSummary.files.length > 0) {
-          const tipChildren: HTMLElement[] = [
-            el("div", {
-              className: "sag-context-tooltip-heading",
-              text: "Loaded context files",
-            }),
-            ...ctxSummary.files.map((f) =>
-              el("div", { className: "sag-context-tooltip-row" }, [
-                el("span", {
-                  className:
-                    f.kind === "MEMORY"
-                      ? "sag-context-kind sag-context-kind-memory"
-                      : "sag-context-kind",
-                  text: f.kind,
-                }),
-                el("span", {
-                  className: "font-monospace text-truncate text-light",
-                  text: f.shortPath,
-                }),
-              ]),
-            ),
-          ];
-          postureBadges.push(
-            el("span", { className: "sag-context-badge-wrap" }, [
-              badgeEl,
-              el("div", { className: "sag-context-tooltip" }, tipChildren),
-            ]),
-          );
-        } else {
-          postureBadges.push(badgeEl);
-        }
-      }
-      if (cur.pendingInteractions.length > 0) {
-        const count = cur.pendingInteractions.length;
-        postureBadges.unshift(
-          btn(
-            count > 1 ? `Approval waiting (${count}): Show` : "Approval waiting: Show",
-            "sag-posture-badge sag-chip-btn sag-posture-btn-approval",
-            () => {
-              this.transcriptEl.scrollTop = this.transcriptEl.scrollHeight;
-            },
-            { title: "Scroll to the pending approval prompt" },
-          ),
-        );
-      }
-      if (postureBadges.length === 0) {
+    const pendingChanges = cur
+      ? Boolean(cur.handle.status.hasPendingChanges ?? hasFileEdits(cur.items))
+      : false;
+    const postureHostId = cur ? (cur.handle.hostId ?? cur.handle.status.hostId ?? "") : "";
+    const memFiles = cur
+      ? (cur.handle.status.loadedMemoryFiles ?? cur.handle.loadedMemoryFiles ?? [])
+      : [];
+    const skillCount = cur?.handle.status.skillCount ?? 0;
+    const skillsDisabled = Boolean(cur?.handle.status.skillsDisabled);
+    const postureSig = cur
+      ? JSON.stringify([
+          cur.handle.sessionId,
+          busy ? 1 : 0,
+          pendingChanges ? 1 : 0,
+          postureHostId,
+          cur.handle.status.hostState ?? "",
+          cur.handle.status.brainRemote ? 1 : 0,
+          cur.handle.status.readOnly ? 1 : 0,
+          cur.handle.status.warmingUp ? 1 : 0,
+          cur.handle.status.goalStatus ?? "",
+          cur.handle.status.grillStatus ?? "",
+          cur.handle.status.runningBgProcs ?? 0,
+          memFiles,
+          skillCount,
+          skillsDisabled ? 1 : 0,
+          cur.handle.root,
+          this.userHome,
+          cur.pendingInteractions.length,
+        ])
+      : "none";
+    if (postureSig !== this.lastPostureSig) {
+      this.lastPostureSig = postureSig;
+      clearNode(this.postureStripEl);
+      if (!cur) {
         this.postureStripEl.hidden = true;
       } else {
-        this.postureStripEl.hidden = false;
-        this.postureStripEl.append(...postureBadges);
+        const postureBadges: HTMLElement[] = [];
+        // Prefer the daemon's snapshot-store answer so /undo hides the badges;
+        // fall back to scanning the transcript for older daemons.
+        if (!busy && pendingChanges) {
+          postureBadges.push(
+            btn(
+              "Review changes",
+              "btn btn-sm sag-posture-badge sag-chip-btn",
+              () => {
+                this.openChangesReview();
+              },
+              { title: "Review agent file changes in the Changes panel (Cmd/Ctrl+Shift+G)" },
+            ),
+            btn(
+              "Undo",
+              "btn btn-sm sag-posture-badge sag-chip-btn text-warning",
+              () => {
+                void this.confirmUndo();
+              },
+              { title: "Revert the most recent file edit (/undo)" },
+            ),
+          );
+        }
+        const hostBadge = formatHostStateBadge(
+          postureHostId,
+          cur.handle.status.hostState,
+          Boolean(cur.handle.status.brainRemote),
+        );
+        if (hostBadge) {
+          postureBadges.push(
+            el(
+              "span",
+              {
+                className: `sag-posture-badge d-inline-flex align-items-center gap-1 font-monospace ${hostBadge.toneClass}`,
+                title: `Remote SSH connection (${hostBadge.stateWord})`,
+              },
+              [
+                el("span", { className: hostBadge.dotClass, attrs: { "aria-hidden": "true" } }),
+                el("span", { text: hostBadge.label }),
+              ],
+            ),
+          );
+        }
+        if (cur.handle.status.readOnly) {
+          postureBadges.push(
+            el("span", {
+              className: "sag-posture-badge text-warning",
+              text: "Read-only",
+              title: "Session is in read-only mode",
+            }),
+          );
+        }
+        if (cur.handle.status.warmingUp) {
+          postureBadges.push(
+            el("span", {
+              className: "sag-posture-badge text-info",
+              text: "Starting MCP…",
+              title: "Connecting MCP servers and running SessionStart hooks in the background",
+            }),
+          );
+        }
+        if (cur.handle.status.goalStatus) {
+          const goalText = cur.handle.status.goalStatus;
+          postureBadges.push(
+            btn(
+              goalText,
+              "btn btn-sm sag-posture-badge sag-chip-btn text-info",
+              () => {
+                const active = this.getActiveSession();
+                if (active) void this.openGoalBadgeActions(active, goalText);
+              },
+              { title: "Manage active goal (/goal)" },
+            ),
+          );
+        }
+        if (cur.handle.status.grillStatus) {
+          const grillText = cur.handle.status.grillStatus;
+          postureBadges.push(
+            btn(
+              grillText,
+              "btn btn-sm sag-posture-badge sag-chip-btn text-info",
+              () => {
+                const active = this.getActiveSession();
+                if (active) void this.openGrillBadgeActions(active, grillText);
+              },
+              { title: "Manage active grill session (/grill)" },
+            ),
+          );
+        }
+        const bgCount = cur.handle.status.runningBgProcs ?? 0;
+        if (bgCount > 0) {
+          postureBadges.push(
+            btn(
+              `BG (${bgCount})`,
+              "sag-posture-badge sag-bg-pill text-info",
+              () => this.callbacks.openDialog("bgproc"),
+              {
+                title: "Background processes running. Click to view logs or stop them (Ctrl+B)",
+                "aria-label": `${bgCount} background processes running`,
+              },
+            ),
+          );
+        }
+        // The status snapshot carries the live list (refreshed after /memory
+        // reload); the handle's copy is only the value at open time.
+        const ctxSummary = formatLoadedContextSummary(
+          memFiles,
+          skillCount,
+          skillsDisabled,
+          cur.handle.root,
+          this.userHome,
+          postureHostId,
+        );
+        if (ctxSummary.text) {
+          const badgeEl = el("span", {
+            className: "sag-posture-badge",
+            text: ctxSummary.text,
+          });
+          if (ctxSummary.files.length > 0) {
+            const tipChildren: HTMLElement[] = [
+              el("div", {
+                className: "sag-context-tooltip-heading",
+                text: "Loaded context files",
+              }),
+              ...ctxSummary.files.map((f) =>
+                el("div", { className: "sag-context-tooltip-row" }, [
+                  el("span", {
+                    className:
+                      f.kind === "MEMORY"
+                        ? "sag-context-kind sag-context-kind-memory"
+                        : "sag-context-kind",
+                    text: f.kind,
+                  }),
+                  el("span", {
+                    className: "font-monospace text-truncate text-light",
+                    text: f.shortPath,
+                  }),
+                ]),
+              ),
+            ];
+            postureBadges.push(
+              el("span", { className: "sag-context-badge-wrap" }, [
+                badgeEl,
+                el("div", { className: "sag-context-tooltip" }, tipChildren),
+              ]),
+            );
+          } else {
+            postureBadges.push(badgeEl);
+          }
+        }
+        if (cur.pendingInteractions.length > 0) {
+          const count = cur.pendingInteractions.length;
+          postureBadges.unshift(
+            btn(
+              count > 1 ? `Approval waiting (${count}): Show` : "Approval waiting: Show",
+              "sag-posture-badge sag-chip-btn sag-posture-btn-approval",
+              () => {
+                this.transcriptEl.scrollTop = this.transcriptEl.scrollHeight;
+              },
+              { title: "Scroll to the pending approval prompt" },
+            ),
+          );
+        }
+        if (postureBadges.length === 0) {
+          this.postureStripEl.hidden = true;
+        } else {
+          this.postureStripEl.hidden = false;
+          this.postureStripEl.append(...postureBadges);
+        }
       }
     }
 
-    clearNode(this.attachmentsEl);
-    if (this.attachedImages.length === 0) {
-      this.attachmentsEl.hidden = true;
-    } else {
-      this.attachmentsEl.hidden = false;
-      this.attachedImages.forEach((img, idx) => {
-        const info = attachmentChipInfo(img, idx);
-        const previewNodes: HTMLElement[] = info.isImage
-          ? [
-              el("img", {
-                className: "sag-attach-thumb",
-                attrs: {
-                  src: `data:${img.mimeType ?? "image/png"};base64,${img.data ?? ""}`,
-                  alt: info.label,
-                  width: "40",
-                  height: "40",
-                },
-              }),
-            ]
-          : [
+    const attachmentsSig = computeAttachmentsSignature(this.attachedImages);
+    if (attachmentsSig !== this.lastAttachmentsSig) {
+      this.lastAttachmentsSig = attachmentsSig;
+      clearNode(this.attachmentsEl);
+      if (this.attachedImages.length === 0) {
+        this.attachmentsEl.hidden = true;
+      } else {
+        this.attachmentsEl.hidden = false;
+        this.attachedImages.forEach((img, idx) => {
+          const info = attachmentChipInfo(img, idx);
+          const previewNodes: HTMLElement[] = info.isImage
+            ? [
+                el("img", {
+                  className: "sag-attach-thumb",
+                  attrs: {
+                    src: `data:${img.mimeType ?? "image/png"};base64,${img.data ?? ""}`,
+                    alt: info.label,
+                    width: "40",
+                    height: "40",
+                  },
+                }),
+              ]
+            : [
+                el("span", {
+                  className: "sag-attach-type-badge",
+                  text: info.badge,
+                }),
+              ];
+          const chip = el(
+            "div",
+            {
+              className: "sag-attach-chip",
+              title: info.label,
+            },
+            [
+              ...previewNodes,
               el("span", {
-                className: "sag-attach-type-badge",
-                text: info.badge,
+                className: "sag-attach-chip-name small text-truncate",
+                text: info.label,
               }),
-            ];
-        const chip = el(
-          "div",
-          {
-            className: "sag-attach-chip",
-            title: info.label,
-          },
-          [
-            ...previewNodes,
-            el("span", {
-              className: "sag-attach-chip-name small text-truncate",
-              text: info.label,
-            }),
-            btn(
-              "×",
-              "btn btn-sm btn-link text-danger text-decoration-none p-0",
-              () => {
-                this.attachedImages.splice(idx, 1);
-                this.renderComposerControls();
-              },
-              { "aria-label": `Remove attachment ${info.label}` },
-            ),
-          ],
-        );
-        this.attachmentsEl.appendChild(chip);
-      });
+              btn(
+                "×",
+                "btn btn-sm btn-link text-danger text-decoration-none p-0",
+                () => {
+                  this.attachedImages.splice(idx, 1);
+                  this.syncActiveAttachedImages();
+                  this.renderComposerControls();
+                },
+                { "aria-label": `Remove attachment ${info.label}` },
+              ),
+            ],
+          );
+          this.attachmentsEl.appendChild(chip);
+        });
+      }
     }
 
     if (!cur) {
@@ -8034,10 +8562,13 @@ export class WorkspaceController {
   }
 
   private async openGoalBadgeActions(cur: SessionViewState, goalText: string): Promise<void> {
+    const busy = Boolean(cur.activeTurnId);
     const chosen = await chooseAction({
       title: "Autonomous Goal",
-      body: goalText,
-      choices: goalBadgeChoices(goalText),
+      body: busy
+        ? `${goalText}\n\nActive turn running — Pause or Stop first before marking done or clearing.`
+        : goalText,
+      choices: goalBadgeChoices(goalText, busy),
     });
     if (!chosen) return;
     try {
@@ -8057,10 +8588,13 @@ export class WorkspaceController {
   }
 
   private async openGrillBadgeActions(cur: SessionViewState, grillText: string): Promise<void> {
+    const busy = Boolean(cur.activeTurnId);
     const chosen = await chooseAction({
       title: "Grill Session",
-      body: grillText,
-      choices: grillBadgeChoices(grillText),
+      body: busy
+        ? `${grillText}\n\nActive turn running — Pause or Stop first before finishing or clearing.`
+        : grillText,
+      choices: grillBadgeChoices(grillText, busy),
     });
     if (!chosen) return;
     try {
@@ -9376,18 +9910,31 @@ export class WorkspaceController {
     });
   }
 
-  private async pickNativeAttachments(): Promise<boolean> {
+  private syncActiveAttachedImages(): void {
+    if (!this.activeSessionId) return;
+    if (this.attachedImages.length > 0) {
+      this.sessionAttachedImages.set(this.activeSessionId, [...this.attachedImages]);
+    } else {
+      this.sessionAttachedImages.delete(this.activeSessionId);
+    }
+  }
+
+  private async pickNativeAttachments(): Promise<AttachModalOutcome> {
     try {
       const picked = await rpc.pickPromptAttachments();
       if (picked && picked.length > 0) {
         this.attachedImages.push(...picked);
+        this.syncActiveAttachedImages();
         this.renderComposerControls();
-        return true;
+        return { attached: true };
       }
-      return false;
+      return { attached: false };
     } catch (err) {
-      this.showToast(formatError(err), true);
-      return false;
+      const msg = formatError(err);
+      if (!this.activeAttachModal?.isOpen()) {
+        this.showToast(msg, true);
+      }
+      return { attached: false, error: msg };
     }
   }
 
@@ -9414,21 +9961,29 @@ export class WorkspaceController {
     }
   }
 
-  private async attachBrowserFiles(files: FileList | File[]): Promise<boolean> {
+  private async attachBrowserFiles(files: FileList | File[]): Promise<AttachModalOutcome> {
     let added = 0;
+    const errors: string[] = [];
     for (const f of Array.from(files)) {
       const res = await browserFileToContentBlock(f);
       if (!res.ok) {
-        this.showToast(res.error, true);
+        errors.push(res.error);
+        if (!this.activeAttachModal?.isOpen()) {
+          this.showToast(res.error, true);
+        }
         continue;
       }
       this.attachedImages.push(res.block);
       added++;
     }
     if (added > 0) {
+      this.syncActiveAttachedImages();
       this.renderComposerControls();
     }
-    return added > 0;
+    return {
+      attached: added > 0,
+      ...(errors.length > 0 ? { error: errors.join(" ") } : {}),
+    };
   }
 
   private async submitComposer(): Promise<void> {
@@ -9473,6 +10028,7 @@ export class WorkspaceController {
         this.clearComposerChips(cur.handle.sessionId);
         this.composerInput.value = "";
         this.attachedImages = [];
+        this.syncActiveAttachedImages();
         this.syncComposerHeight();
         this.sessionComposerText.set(cur.handle.sessionId, "");
         if (cur.activeTurnId || cur.pendingOpLabel) {
@@ -9491,6 +10047,7 @@ export class WorkspaceController {
           this.clearComposerChips(cur.handle.sessionId);
           this.composerInput.value = "";
           this.attachedImages = [];
+          this.syncActiveAttachedImages();
           this.syncComposerHeight();
           this.sessionComposerText.set(cur.handle.sessionId, "");
           this.scheduleComposerDraftSync(cur.handle.sessionId);
@@ -9550,6 +10107,7 @@ export class WorkspaceController {
       this.clearComposerChips(cur.handle.sessionId);
       this.composerInput.value = "";
       this.attachedImages = [];
+      this.syncActiveAttachedImages();
       this.syncComposerHeight();
       this.sessionComposerText.set(cur.handle.sessionId, "");
       if (cur.activeTurnId || cur.pendingOpLabel) {
@@ -9570,6 +10128,7 @@ export class WorkspaceController {
       const imgs = [...this.attachedImages];
       this.composerInput.value = "";
       this.attachedImages = [];
+      this.syncActiveAttachedImages();
       this.lastComposerStartsWithBtw = false;
       this.syncComposerHeight();
       this.sessionComposerText.set(cur.handle.sessionId, "");
@@ -9664,6 +10223,7 @@ export class WorkspaceController {
     const imgs = [...this.attachedImages];
     this.composerInput.value = "";
     this.attachedImages = [];
+    this.syncActiveAttachedImages();
     this.syncComposerHeight();
     this.sessionComposerText.set(cur.handle.sessionId, "");
 
@@ -9775,6 +10335,7 @@ export class WorkspaceController {
     this.composerInput.value =
       existing.trim() && text ? `${existing}\n\n${text}` : existing.trim() ? existing : text;
     this.attachedImages.push(...images);
+    this.syncActiveAttachedImages();
     const end = this.composerInput.value.length;
     this.composerInput.focus();
     this.composerInput.setSelectionRange(end, end);
@@ -9801,6 +10362,11 @@ export class WorkspaceController {
     const curVal = this.composerInput.value;
     this.sessionComposerText.set(sessionId, curVal);
     this.sessionComposerChips.set(sessionId, [...this.composerChips]);
+    if (this.attachedImages.length > 0) {
+      this.sessionAttachedImages.set(sessionId, [...this.attachedImages]);
+    } else {
+      this.sessionAttachedImages.delete(sessionId);
+    }
     if (curVal !== prev) {
       this.scheduleComposerDraftSync(sessionId);
     }
@@ -9811,11 +10377,18 @@ export class WorkspaceController {
     this.closePopover();
     this.closePlanExecModelMenu();
     if (prevSessionId === "") {
-      // Initial attach: keep anything the user already started typing while
-      // the session spun up, and bind it to nextSessionId.
-      if (this.composerInput.value !== "" || this.composerChips.length > 0) {
+      // Initial attach: keep anything the user already started typing or
+      // attaching while the session spun up, and bind it to nextSessionId.
+      if (
+        this.composerInput.value !== "" ||
+        this.composerChips.length > 0 ||
+        this.attachedImages.length > 0
+      ) {
         this.sessionComposerText.set(nextSessionId, this.composerInput.value);
         this.sessionComposerChips.set(nextSessionId, [...this.composerChips]);
+        if (this.attachedImages.length > 0) {
+          this.sessionAttachedImages.set(nextSessionId, [...this.attachedImages]);
+        }
         this.scheduleComposerDraftSync(nextSessionId);
         return;
       }
@@ -9823,6 +10396,7 @@ export class WorkspaceController {
     const saved = this.sessionComposerText.get(nextSessionId) ?? "";
     this.composerInput.value = saved;
     this.composerChips = [...(this.sessionComposerChips.get(nextSessionId) ?? [])];
+    this.attachedImages = [...(this.sessionAttachedImages.get(nextSessionId) ?? [])];
     this.renderComposerChips();
     this.syncComposerHeight();
   }
@@ -10299,11 +10873,16 @@ export class WorkspaceController {
 
   private syncActivePlanViewerStatus(): void {
     const cur = this.getActiveSession();
-    const viewer = this.getActivePlanViewer();
-    if (!cur || !viewer || viewer.sessionId !== cur.handle.sessionId) return;
-    const ro = this.planReadOnlyLabelForPath(cur, viewer.path);
-    viewer.setSessionStatus(ro, this.isSessionPlanBusy(cur));
-    viewer.refreshFooter();
+    if (!cur) return;
+    const entry = this.sessionDocTabs.get(cur.handle.sessionId);
+    if (!entry) return;
+    const busy = this.isSessionPlanBusy(cur);
+    for (const viewer of entry.tabs) {
+      if (!viewer.isMounted()) continue;
+      const ro = this.planReadOnlyLabelForPath(cur, viewer.path);
+      viewer.setSessionStatus(ro, busy);
+      viewer.refreshFooter();
+    }
   }
 
   private resolvePlanExecForSession(cur: SessionViewState): ResolvedPlanExecModel {
@@ -11451,7 +12030,19 @@ export class WorkspaceController {
       this.removeKeyFromParentBtwState(rec.parentSessionId, rec.key);
       this.rightPanel.forceCloseTab(tabId);
       await this.refreshLists();
-      await this.attachAndActivate(res.session);
+      if (this.windowSpec.kind === "chat") {
+        const promotedHost = res.session.hostId ?? res.session.status.hostId ?? "";
+        await rpc
+          .openWindow({
+            kind: "all",
+            ...(promotedHost ? { hostId: promotedHost } : {}),
+            root: res.session.root,
+            sessionId: res.session.sessionId,
+          })
+          .catch((e) => this.showToast(`Open window failed: ${formatError(e)}`, true));
+      } else {
+        await this.attachAndActivate(res.session);
+      }
     } catch (err) {
       this.showToast(`Promote failed: ${formatError(err)}`, true);
     }

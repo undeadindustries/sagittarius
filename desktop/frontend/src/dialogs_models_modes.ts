@@ -19,6 +19,7 @@ export type SettingsScope = "global" | "project";
 
 export interface ModelsModesCallbacks {
   onOpenTab?: (tab: "providers" | "general") => void;
+  onRegisterUnsavedGuard?: (fn: (() => boolean) | null) => void;
   onNotify?: (msg: string, isError?: boolean) => void;
   onModelsChanged?: () => void;
 }
@@ -480,6 +481,9 @@ export async function renderModelsSettingsTab(
   let reloadSeq = 0;
   let latestData: ModelsListResult | null = null;
   let sortedModels: ActiveModelItem[] = [];
+  const dirtyDrafts = new Map<string, string>();
+
+  callbacks?.onRegisterUnsavedGuard?.(() => dirtyDrafts.size > 0);
 
   clearNode(container);
 
@@ -588,7 +592,7 @@ export async function renderModelsSettingsTab(
   };
 
   const runModelMutation = async (
-    task: () => Promise<void>,
+    task: () => Promise<string | void>,
     successMsg: string,
     notifyModelsChanged = false,
   ): Promise<void> => {
@@ -596,12 +600,13 @@ export async function renderModelsSettingsTab(
     busy = true;
     renderAllViews();
     try {
-      await task();
+      const customMsg = await task();
+      const finalMsg = typeof customMsg === "string" && customMsg !== "" ? customMsg : successMsg;
       if (notifyModelsChanged) {
         callbacks?.onModelsChanged?.();
       }
       busy = false;
-      await refreshData(successMsg, false);
+      await refreshData(finalMsg, false);
     } catch (err) {
       busy = false;
       setFlash(formatError(err), true);
@@ -609,10 +614,47 @@ export async function renderModelsSettingsTab(
     }
   };
 
+  const selectActiveModel = (target: ActiveModelItem): void => {
+    if (busy) return;
+    const label = formatProviderModelLabel(target.displayId || target.providerId, target.model);
+    void (async () => {
+      if (target.switchWarning) {
+        const ok = await confirmAction({
+          title: `Switch active model to ${label}?`,
+          body: target.switchWarning,
+          confirmLabel: "Switch Model",
+        });
+        if (!ok) return;
+      }
+      await runModelMutation(
+        async () => {
+          const res = await rpc.modelsSelect({
+            sessionId,
+            providerId: target.providerId,
+            model: target.model,
+            scope,
+          });
+          const parts: string[] = [
+            res.deferred
+              ? "Model switch queued for next turn."
+              : `Active model switched to ${label}.`,
+          ];
+          if (res.notice) {
+            parts.push(res.notice);
+          }
+          return parts.join(" ");
+        },
+        `Active model switched to ${label}.`,
+        true,
+      );
+    })();
+  };
+
   const renderFieldRow = (target: ActiveModelItem, spec: TuningFieldSpec): HTMLElement => {
     const globalVal = (target.globalSettings?.[spec.key] ?? "").trim();
     const projectVal = (target.projectSettings?.[spec.key] ?? "").trim();
     const curVal = scope === "project" ? projectVal : globalVal;
+    const draftKey = `${scope}:${modelKeyOf(target)}:${spec.key}`;
     const inputId = `sag-pm-${spec.key}`;
     const inheritHint =
       scope === "project" && globalVal !== "" ? `(inherit global: ${globalVal})` : "(inherit)";
@@ -632,30 +674,34 @@ export async function renderModelsSettingsTab(
 
     const saveValue = (val: string): void => {
       void runModelMutation(
-        () =>
-          rpc.modelsSetting({
+        async () => {
+          await rpc.modelsSetting({
             sessionId,
             providerId: target.providerId,
             model: target.model,
             scope,
             key: spec.key,
             value: val,
-          }),
+          });
+          dirtyDrafts.delete(draftKey);
+        },
         `Saved ${spec.label} (${val}).`,
       );
     };
 
     const clearValue = (): void => {
       void runModelMutation(
-        () =>
-          rpc.modelsSetting({
+        async () => {
+          await rpc.modelsSetting({
             sessionId,
             providerId: target.providerId,
             model: target.model,
             scope,
             key: spec.key,
             clear: true,
-          }),
+          });
+          dirtyDrafts.delete(draftKey);
+        },
         `Cleared ${spec.label} in ${scope} scope.`,
       );
     };
@@ -742,17 +788,19 @@ export async function renderModelsSettingsTab(
         globalVal,
         target.defaultEffort ?? "",
       );
+      const savedDraft = dirtyDrafts.get(draftKey);
+      const initialVal = savedDraft !== undefined ? savedDraft : curVal;
       const inp = el("input", {
         id: inputId,
         className: "form-control form-control-sm bg-black text-light border-secondary font-monospace",
         attrs: {
           type: "text",
-          value: curVal,
+          value: initialVal,
           placeholder,
           autocomplete: "off",
         },
       });
-      inp.value = curVal;
+      inp.value = initialVal;
       inp.disabled = busy;
 
       const saveBtn = btn("Save", "btn btn-sm btn-primary", () => {
@@ -768,13 +816,18 @@ export async function renderModelsSettingsTab(
         showInlineError("");
         saveValue(trimmed);
       });
-      saveBtn.disabled = true;
 
       const syncDirty = (): void => {
         const dirty = inp.value.trim() !== curVal;
+        if (dirty) {
+          dirtyDrafts.set(draftKey, inp.value);
+        } else {
+          dirtyDrafts.delete(draftKey);
+        }
         saveBtn.disabled = busy || !dirty;
         if (dirty) showInlineError("");
       };
+      syncDirty();
       inp.addEventListener("input", syncDirty);
       inp.addEventListener("keydown", (ev) => {
         if (ev.key === "Enter") {
@@ -784,6 +837,7 @@ export async function renderModelsSettingsTab(
           ev.preventDefault();
           ev.stopPropagation();
           inp.value = curVal;
+          dirtyDrafts.delete(draftKey);
           showInlineError("");
           syncDirty();
         }
@@ -813,9 +867,11 @@ export async function renderModelsSettingsTab(
       actionButtons.push(saveBtn);
     } else {
       // Numeric input (number-float or number-int)
+      const savedDraft = dirtyDrafts.get(draftKey);
+      const initialVal = savedDraft !== undefined ? savedDraft : curVal;
       const attrs: Record<string, string> = {
         type: "number",
-        value: curVal,
+        value: initialVal,
         placeholder: inheritHint,
         autocomplete: "off",
       };
@@ -828,7 +884,7 @@ export async function renderModelsSettingsTab(
         className: "form-control form-control-sm bg-black text-light border-secondary font-monospace",
         attrs,
       });
-      inp.value = curVal;
+      inp.value = initialVal;
       inp.disabled = busy;
 
       const saveBtn = btn("Save", "btn btn-sm btn-primary", () => {
@@ -846,13 +902,18 @@ export async function renderModelsSettingsTab(
         showInlineError("");
         saveValue(checked.value);
       });
-      saveBtn.disabled = true;
 
       const syncDirty = (): void => {
         const dirty = inp.value.trim() !== curVal;
+        if (dirty) {
+          dirtyDrafts.set(draftKey, inp.value);
+        } else {
+          dirtyDrafts.delete(draftKey);
+        }
         saveBtn.disabled = busy || !dirty;
         if (dirty) showInlineError("");
       };
+      syncDirty();
       inp.addEventListener("input", syncDirty);
       inp.addEventListener("keydown", (ev) => {
         if (ev.key === "Enter") {
@@ -862,6 +923,7 @@ export async function renderModelsSettingsTab(
           ev.preventDefault();
           ev.stopPropagation();
           inp.value = curVal;
+          dirtyDrafts.delete(draftKey);
           showInlineError("");
           syncDirty();
         }
@@ -950,18 +1012,7 @@ export async function renderModelsSettingsTab(
     const headerActions: HTMLElement[] = [];
     if (!isCurrent) {
       const setActiveBtn = btn("Set Active", "btn btn-sm btn-outline-light", () => {
-        void runModelMutation(
-          async () => {
-            await rpc.modelsSelect({
-              sessionId,
-              providerId: target.providerId,
-              model: target.model,
-              scope,
-            });
-          },
-          `Active model switched to ${formatProviderModelLabel(target.displayId || target.providerId, target.model)}.`,
-          true,
-        );
+        selectActiveModel(target);
       });
       setActiveBtn.disabled = busy;
       headerActions.push(setActiveBtn);
@@ -1057,18 +1108,7 @@ export async function renderModelsSettingsTab(
           const activeBtn = btn("Set Active", "btn btn-sm btn-outline-light", (ev) => {
             ev.stopPropagation();
             selectedKey = key;
-            void runModelMutation(
-              async () => {
-                await rpc.modelsSelect({
-                  sessionId,
-                  providerId: m.providerId,
-                  model: m.model,
-                  scope,
-                });
-              },
-              `Active model switched to ${formatProviderModelLabel(m.displayId || m.providerId, m.model)}.`,
-              true,
-            );
+            selectActiveModel(m);
           });
           activeBtn.disabled = busy;
           rowActions.push(activeBtn);

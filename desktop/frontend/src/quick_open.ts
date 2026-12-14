@@ -121,6 +121,7 @@ export class QuickOpenController {
 
     let results: FuzzyMatchResult[] = [];
     let selectedIdx = 0;
+    let accepted = false;
 
     const syncSelectionDom = (): void => {
       const children = listEl.children;
@@ -141,6 +142,7 @@ export class QuickOpenController {
       const item = results[idx];
       if (!item) return;
       if (pin) {
+        accepted = true;
         dialog.close();
       }
       this.cb.onOpenFile(item.path, pin);
@@ -218,6 +220,9 @@ export class QuickOpenController {
             syncSelectionDom();
           }
         });
+        row.addEventListener("mousedown", (ev) => {
+          ev.preventDefault();
+        });
         row.addEventListener("click", (ev) => {
           pickItem(idx, !ev.altKey);
         });
@@ -269,7 +274,9 @@ export class QuickOpenController {
       if (this.activeDialog === dialog) {
         this.activeDialog = null;
       }
-      previouslyFocused?.focus();
+      if (!accepted) {
+        previouslyFocused?.focus();
+      }
     });
 
     this.activeDialog = dialog;

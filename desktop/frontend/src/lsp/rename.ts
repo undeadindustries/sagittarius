@@ -354,7 +354,11 @@ async function runRename(view: EditorView, plugin: LSPPlugin, host: LspRenameHos
   for (const [relPath, edits] of normalized.fileEdits) {
     const info = host.getOpenFile(relPath);
     if (info) {
-      openTargets.push({ relPath, edits, info });
+      if (!info.view && !info.readOnly && !info.lspTooLarge) {
+        unopenedTargets.push({ relPath, edits });
+      } else {
+        openTargets.push({ relPath, edits, info });
+      }
     } else {
       unopenedTargets.push({ relPath, edits });
     }

@@ -108,3 +108,66 @@ func TestResetProviderInstanceOverridesPreservesStructural(t *testing.T) {
 		t.Errorf("activeModels should be preserved, got %v", inst.ActiveModels)
 	}
 }
+
+func TestClearProviderSettingEnterpriseAndThinkingKeys(t *testing.T) {
+	t.Parallel()
+	grounding := true
+	showThinking := false
+	id := string(config.BuiltInGeminiEnterprise)
+	s := &config.Settings{Providers: &config.ProvidersSettings{Active: id}}
+	if err := setProviderInstance(s, id, &config.ProviderInstanceConfig{
+		DataStores:   "ds-1,ds-2",
+		WebGrounding: &grounding,
+		ShowThinking: &showThinking,
+	}); err != nil {
+		t.Fatalf("setProviderInstance: %v", err)
+	}
+
+	for _, key := range []string{"dataStores", "webGrounding", "showThinking"} {
+		t.Run("clear "+key, func(t *testing.T) {
+			if err := ClearProviderSetting(s, id, key); err != nil {
+				t.Fatalf("ClearProviderSetting(%q): %v", key, err)
+			}
+		})
+	}
+	inst := providerInstance(s, id)
+	if inst.DataStores != "" {
+		t.Errorf("DataStores = %q, want empty", inst.DataStores)
+	}
+	if inst.WebGrounding != nil {
+		t.Errorf("WebGrounding = %v, want nil", *inst.WebGrounding)
+	}
+	if inst.ShowThinking != nil {
+		t.Errorf("ShowThinking = %v, want nil", *inst.ShowThinking)
+	}
+}
+
+func TestResetProviderInstanceOverridesPreservesDataStores(t *testing.T) {
+	t.Parallel()
+	grounding := true
+	showThinking := true
+	id := string(config.BuiltInGeminiEnterprise)
+	s := &config.Settings{Providers: &config.ProvidersSettings{Active: id}}
+	if err := setProviderInstance(s, id, &config.ProviderInstanceConfig{
+		Project:      "my-gcp-project",
+		Engine:       "my-engine",
+		DataStores:   "ds-alpha,ds-beta",
+		WebGrounding: &grounding,
+		ShowThinking: &showThinking,
+		Personality:  config.PersonalitySysadmin,
+	}); err != nil {
+		t.Fatalf("setProviderInstance: %v", err)
+	}
+
+	if err := ResetProviderInstanceOverrides(s, id); err != nil {
+		t.Fatalf("ResetProviderInstanceOverrides: %v", err)
+	}
+	inst := providerInstance(s, id)
+	if inst.DataStores != "ds-alpha,ds-beta" {
+		t.Errorf("DataStores = %q, want ds-alpha,ds-beta preserved", inst.DataStores)
+	}
+	if inst.WebGrounding != nil || inst.ShowThinking != nil || inst.Personality != "" {
+		t.Errorf("behavioral overrides not cleared: webGrounding=%v showThinking=%v personality=%q",
+			inst.WebGrounding, inst.ShowThinking, inst.Personality)
+	}
+}

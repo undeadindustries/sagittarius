@@ -2371,10 +2371,19 @@
         "action": {
           "type": "string"
         },
+        "command": {
+          "type": "string"
+        },
+        "event": {
+          "type": "string"
+        },
         "name": {
           "type": "string"
         },
         "sessionId": {
+          "type": "string"
+        },
+        "source": {
           "type": "string"
         }
       },
@@ -3368,6 +3377,9 @@
           "$ref": "#/$defs/MCPServerForm"
         },
         "originalName": {
+          "type": "string"
+        },
+        "originalScope": {
           "type": "string"
         },
         "scope": {

@@ -1267,6 +1267,7 @@ export interface OpenWindowParams {
   root?: string | undefined;
   sessionId?: string | undefined;
   title?: string | undefined;
+  action?: string | undefined;
 }
 
 export interface LaunchFlags {
@@ -1322,6 +1323,7 @@ export interface BootstrapResult {
   remoteHosts?: RemoteHostItem[];
   sshAliases?: string[];
   initialLaunch: LaunchFlags;
+  pendingMenuActions?: string[];
   window?: WindowSpec;
   clientId: string;
   uiState?: DesktopUIState;

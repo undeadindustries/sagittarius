@@ -261,3 +261,110 @@ func TestRegistry_ExecuteTestHookRequiresTrust(t *testing.T) {
 		})
 	}
 }
+
+func TestRegistry_ListHooksDeterministicOrderAndIndependentEnabled(t *testing.T) {
+	t.Parallel()
+	globalHome := t.TempDir()
+	projectRoot := t.TempDir()
+	reg := hooks.NewRegistry(globalHome, projectRoot, filepath.Join(projectRoot, "docs", "plans"))
+
+	reg.LoadConfig(&config.HooksConfig{
+		Events: map[string][]config.HookDefConfig{
+			"BeforeTool":  {{Matcher: "*", Hooks: []config.HookExecConfig{{Name: "h-bt", Command: "echo bt"}}}},
+			"AfterAgent":  {{Matcher: "*", Hooks: []config.HookExecConfig{{Name: "h-aa", Command: "echo aa"}}}},
+			"BeforeAgent": {{Matcher: "*", Hooks: []config.HookExecConfig{{Name: "h-ba", Command: "echo ba"}}}},
+			"AfterTool":   {{Matcher: "*", Hooks: []config.HookExecConfig{{Name: "h-at", Command: "echo at"}}}},
+		},
+	}, nil)
+
+	reg.DisableHook("h-bt")
+	reg.SetEnabled(false) // Global pause must not flip per-hook Enabled flags.
+
+	wantOrder := []hooks.HookEventName{
+		hooks.EventAfterAgent,
+		hooks.EventAfterTool,
+		hooks.EventBeforeAgent,
+		hooks.EventBeforeTool,
+	}
+	for iter := 0; iter < 10; iter++ {
+		list := reg.ListHooks()
+		if len(list) != len(wantOrder) {
+			t.Fatalf("iter %d: got %d hooks, want %d", iter, len(list), len(wantOrder))
+		}
+		for i, wantEvt := range wantOrder {
+			if list[i].Event != wantEvt {
+				t.Fatalf("iter %d: index %d event = %q, want %q", iter, i, list[i].Event, wantEvt)
+			}
+			wantEnabled := list[i].Name != "h-bt"
+			if list[i].Enabled != wantEnabled {
+				t.Fatalf("iter %d: hook %q Enabled = %t, want %t (globalEnabled=false)", iter, list[i].Name, list[i].Enabled, wantEnabled)
+			}
+		}
+	}
+	if reg.IsGlobalEnabled() {
+		t.Fatal("expected IsGlobalEnabled() == false")
+	}
+}
+
+func TestRegistry_TrustNamedAndMatchDisambiguatorsOnCollision(t *testing.T) {
+	t.Parallel()
+	globalHome := t.TempDir()
+	projectRoot := t.TempDir()
+	reg := hooks.NewRegistry(globalHome, projectRoot, filepath.Join(projectRoot, "docs", "plans"))
+
+	globalCfg := &config.HooksConfig{
+		Events: map[string][]config.HookDefConfig{
+			"BeforeAgent": {{
+				Matcher: "*",
+				Hooks:   []config.HookExecConfig{{Name: "shared", Command: fakeHookCommand("json_allow")}},
+			}},
+		},
+	}
+	projectCfg := &config.HooksConfig{
+		Events: map[string][]config.HookDefConfig{
+			"BeforeAgent": {{
+				Matcher: "*",
+				Hooks: []config.HookExecConfig{
+					{Name: "shared", Command: fakeHookCommand("json_allow") + " #proj1"},
+				},
+			}},
+			"AfterAgent": {{
+				Matcher: "*",
+				Hooks: []config.HookExecConfig{
+					{Name: "shared", Command: fakeHookCommand("json_allow") + " #proj2"},
+				},
+			}},
+		},
+	}
+	reg.LoadConfig(globalCfg, projectCfg)
+
+	// Bare TrustNamed("shared") must prefer an untrusted project hook rather
+	// than matching the already-trusted global hook as a no-op.
+	if err := reg.TrustNamed("shared"); err != nil {
+		t.Fatalf("TrustNamed(shared): %v", err)
+	}
+	trustedProj := 0
+	for _, h := range reg.ListHooks() {
+		if h.Source == hooks.SourceProject && h.Trusted {
+			trustedProj++
+		}
+	}
+	if trustedProj != 1 {
+		t.Fatalf("after first TrustNamed(shared), trusted project hooks = %d, want 1", trustedProj)
+	}
+
+	// Exact disambiguation via TrustHookMatch trusts the specific BeforeAgent project hook.
+	beforeProjCmd := fakeHookCommand("json_allow") + " #proj1"
+	if err := reg.TrustHookMatch("shared", string(hooks.EventBeforeAgent), string(hooks.SourceProject), beforeProjCmd); err != nil {
+		t.Fatalf("TrustHookMatch(BeforeAgent project): %v", err)
+	}
+	// ExecuteTestHookMatch targets the exact hook even with colliding names.
+	input := hooks.NewHookInput("sess-1", "/tmp/transcript.jsonl", projectRoot, hooks.EventBeforeAgent, 1)
+	res, err := reg.ExecuteTestHookMatch(context.Background(), "shared", string(hooks.EventBeforeAgent), string(hooks.SourceProject), beforeProjCmd, input)
+	if err != nil {
+		t.Fatalf("ExecuteTestHookMatch: %v", err)
+	}
+	if !res.Success || res.HookConfig.Source != hooks.SourceProject || res.HookConfig.Command != beforeProjCmd {
+		t.Fatalf("ExecuteTestHookMatch ran unexpected hook: %+v", res)
+	}
+}

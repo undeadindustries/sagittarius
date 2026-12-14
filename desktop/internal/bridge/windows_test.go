@@ -420,3 +420,270 @@ func TestMultiWindowQuitPromptsEveryDirtyWindow(t *testing.T) {
 		t.Fatal("quit should be permitted once every dirty window has confirmed")
 	}
 }
+
+func newBootstrapServiceForTest(t *testing.T, launch bridge.LaunchFlags) (*bridge.Service, *bridge.ShellHooks) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	t.Cleanup(cancel)
+
+	svc := bridge.New(launch, "test")
+	shell := bridge.BindShell(svc)
+	t.Cleanup(func() { _ = shell.Close() })
+
+	svc.SetDialForTest(func(_ context.Context, _ client.DialOptions) (*client.Client, *protocol.InitializeResult, error) {
+		c1, c2 := net.Pipe()
+		sc := jsonrpc.New(c1)
+		sc.Handle(protocol.MethodProjectList, func(_ context.Context, _ json.RawMessage) (any, error) {
+			return protocol.ProjectListResult{}, nil
+		})
+		sc.Handle(protocol.MethodSessionList, func(_ context.Context, _ json.RawMessage) (any, error) {
+			return protocol.SessionListResult{}, nil
+		})
+		sc.Handle(protocol.MethodRemoteList, func(_ context.Context, _ json.RawMessage) (any, error) {
+			return protocol.RemoteListResult{}, nil
+		})
+		go func() { _ = sc.Serve(ctx) }()
+		t.Cleanup(func() { _ = sc.Close() })
+
+		cli := client.New(c2)
+		go func() { _ = cli.Serve(ctx) }()
+		t.Cleanup(func() { _ = cli.Close() })
+
+		return cli, &protocol.InitializeResult{ProtocolVersion: protocol.ProtocolVersion}, nil
+	}, nil)
+
+	return svc, shell
+}
+
+func TestZeroWindowWakeupQueuesAndDrainsOnBootstrap(t *testing.T) {
+	t.Parallel()
+
+	svc, shell := newBootstrapServiceForTest(t, bridge.LaunchFlags{})
+	host := newMultiWindowMockHost()
+	shell.AttachHost(host)
+
+	shell.RegisterWindowSpec(bridge.WindowSpec{Name: "main", Kind: bridge.WindowKindAll})
+
+	// Before Bootstrap, launch hand-offs and menu actions must queue instead of
+	// emitting prematurely into an unmounted WebView.
+	shell.DeliverWindowLaunch("main", bridge.LaunchFlags{SessionID: "s-notif"})
+	shell.DeliverWindowMenuAction("main", "new-session")
+	shell.DeliverWindowMenuAction("main", "command-palette")
+	shell.DeliverWindowMenuAction("main", "   ") // whitespace ignored
+
+	if got := host.eventsFor("main"); len(got) != 0 {
+		t.Fatalf("events before Bootstrap = %+v, want none", got)
+	}
+
+	boot, err := svc.Bootstrap(ctxForWindow("main"))
+	if err != nil {
+		t.Fatalf("Bootstrap(main): %v", err)
+	}
+	if boot.InitialLaunch.SessionID != "s-notif" {
+		t.Fatalf("InitialLaunch = %+v, want SessionID s-notif", boot.InitialLaunch)
+	}
+	if !slices.Equal(boot.PendingMenuActions, []string{"new-session", "command-palette"}) {
+		t.Fatalf("PendingMenuActions = %v, want [new-session command-palette]", boot.PendingMenuActions)
+	}
+
+	// Re-registering spec on an already booted slot must not clobber bootstrapped.
+	shell.RegisterWindowSpec(bridge.WindowSpec{Name: "main", Kind: bridge.WindowKindAll})
+
+	// After Bootstrap, deliveries emit directly via EmitWindowEvent.
+	shell.DeliverWindowMenuAction("main", "open-settings")
+	shell.DeliverWindowLaunch("main", bridge.LaunchFlags{SessionID: "s-live"})
+
+	got := host.eventsFor("main")
+	if len(got) != 2 {
+		t.Fatalf("post-Bootstrap events = %+v, want 2", got)
+	}
+	if got[0].name != bridge.EventMenuAction || got[0].data != "open-settings" {
+		t.Fatalf("event[0] = %+v, want EventMenuAction open-settings", got[0])
+	}
+	if launch, ok := got[1].data.(bridge.LaunchFlags); !ok || got[1].name != bridge.EventLaunchHandOff || launch.SessionID != "s-live" {
+		t.Fatalf("event[1] = %+v, want EventLaunchHandOff s-live", got[1])
+	}
+
+	// Closing "main" (macOS zero-window state) resets its slot so the next
+	// freshly opened "main" queues again until it completes Bootstrap.
+	if err := shell.CloseWindow("main"); err != nil {
+		t.Fatalf("CloseWindow(main): %v", err)
+	}
+	shell.RegisterWindowSpec(bridge.WindowSpec{Name: "main", Kind: bridge.WindowKindAll})
+	shell.DeliverWindowMenuAction("main", "new-temp-session")
+
+	if afterClose := host.eventsFor("main"); len(afterClose) != 2 {
+		t.Fatalf("events after zero-window wakeup before Bootstrap = %+v, want still 2", afterClose)
+	}
+	boot2, err := svc.Bootstrap(ctxForWindow("main"))
+	if err != nil {
+		t.Fatalf("second Bootstrap(main): %v", err)
+	}
+	if !slices.Equal(boot2.PendingMenuActions, []string{"new-temp-session"}) {
+		t.Fatalf("second PendingMenuActions = %v, want [new-temp-session]", boot2.PendingMenuActions)
+	}
+	if boot2.InitialLaunch.SessionID != "" {
+		t.Fatalf("second InitialLaunch = %+v, want empty SessionID", boot2.InitialLaunch)
+	}
+}
+
+func TestOpenWindowAllHandoffAndAction(t *testing.T) {
+	t.Parallel()
+
+	t.Run("already booted main emits handoff and action immediately", func(t *testing.T) {
+		t.Parallel()
+
+		svc, shell := newBootstrapServiceForTest(t, bridge.LaunchFlags{})
+		host := newMultiWindowMockHost()
+		shell.AttachHost(host)
+
+		shell.RegisterWindowSpec(bridge.WindowSpec{Name: "main", Kind: bridge.WindowKindAll})
+		if _, err := svc.Bootstrap(ctxForWindow("main")); err != nil {
+			t.Fatalf("Bootstrap(main): %v", err)
+		}
+
+		spec, err := svc.OpenWindow(ctxForWindow("win-1"), bridge.OpenWindowParams{
+			Kind:      bridge.WindowKindAll,
+			HostID:    "remote-a",
+			Root:      "/srv/app",
+			SessionID: "s-42",
+			Action:    "new-session",
+		})
+		if err != nil {
+			t.Fatalf("OpenWindow: %v", err)
+		}
+		if spec.Name != bridge.DefaultWindowName {
+			t.Fatalf("spec.Name = %q, want %q", spec.Name, bridge.DefaultWindowName)
+		}
+
+		got := host.eventsFor("main")
+		if len(got) != 2 {
+			t.Fatalf("main events = %+v, want 2", got)
+		}
+		launch, ok := got[0].data.(bridge.LaunchFlags)
+		if !ok || got[0].name != bridge.EventLaunchHandOff ||
+			launch.HostID != "remote-a" || launch.WorkDir != "/srv/app" || launch.SessionID != "s-42" {
+			t.Fatalf("event[0] = %+v, want EventLaunchHandOff{remote-a, /srv/app, s-42}", got[0])
+		}
+		if got[1].name != bridge.EventMenuAction || got[1].data != "new-session" {
+			t.Fatalf("event[1] = %+v, want EventMenuAction new-session", got[1])
+		}
+	})
+
+	t.Run("freshly created main drains handoff and action in BootstrapResult", func(t *testing.T) {
+		t.Parallel()
+
+		svc, shell := newBootstrapServiceForTest(t, bridge.LaunchFlags{})
+		host := newMultiWindowMockHost()
+		shell.AttachHost(host)
+
+		spec, err := svc.OpenWindow(ctxForWindow("win-1"), bridge.OpenWindowParams{
+			Kind:      bridge.WindowKindAll,
+			HostID:    "remote-b",
+			Root:      "/srv/beta",
+			SessionID: "s-99",
+			Action:    "open-sessions",
+		})
+		if err != nil {
+			t.Fatalf("OpenWindow: %v", err)
+		}
+		if spec.Name != bridge.DefaultWindowName {
+			t.Fatalf("spec.Name = %q, want %q", spec.Name, bridge.DefaultWindowName)
+		}
+		if got := host.eventsFor("main"); len(got) != 0 {
+			t.Fatalf("events before Bootstrap = %+v, want none", got)
+		}
+
+		boot, err := svc.Bootstrap(ctxForWindow("main"))
+		if err != nil {
+			t.Fatalf("Bootstrap(main): %v", err)
+		}
+		if boot.InitialLaunch.HostID != "remote-b" || boot.InitialLaunch.WorkDir != "/srv/beta" || boot.InitialLaunch.SessionID != "s-99" {
+			t.Fatalf("InitialLaunch = %+v, want {HostID:remote-b WorkDir:/srv/beta SessionID:s-99}", boot.InitialLaunch)
+		}
+		if !slices.Equal(boot.PendingMenuActions, []string{"open-sessions"}) {
+			t.Fatalf("PendingMenuActions = %v, want [open-sessions]", boot.PendingMenuActions)
+		}
+	})
+
+	t.Run("freshly created scoped window preserves NewWindow and WindowKind", func(t *testing.T) {
+		t.Parallel()
+
+		svc, shell := newBootstrapServiceForTest(t, bridge.LaunchFlags{})
+		host := newMultiWindowMockHost()
+		shell.AttachHost(host)
+
+		spec, err := svc.OpenWindow(ctxForWindow("main"), bridge.OpenWindowParams{
+			Kind:      bridge.WindowKindProject,
+			HostID:    "h1",
+			Root:      "/repo/a",
+			SessionID: "s-7",
+			Action:    "focus-files",
+		})
+		if err != nil {
+			t.Fatalf("OpenWindow(project): %v", err)
+		}
+		// Mirror native windowManager.OpenOrFocus calling RegisterWindowSpec.
+		shell.RegisterWindowSpec(*spec)
+
+		boot, err := svc.Bootstrap(ctxForWindow(spec.Name))
+		if err != nil {
+			t.Fatalf("Bootstrap(%s): %v", spec.Name, err)
+		}
+		if !boot.InitialLaunch.NewWindow || boot.InitialLaunch.WindowKind != bridge.WindowKindProject {
+			t.Fatalf("InitialLaunch scope = %+v, want NewWindow=true WindowKind=project", boot.InitialLaunch)
+		}
+		if boot.InitialLaunch.HostID != "h1" || boot.InitialLaunch.WorkDir != "/repo/a" || boot.InitialLaunch.SessionID != "s-7" {
+			t.Fatalf("InitialLaunch target = %+v, want h1 /repo/a s-7", boot.InitialLaunch)
+		}
+		if !slices.Equal(boot.PendingMenuActions, []string{"focus-files"}) {
+			t.Fatalf("PendingMenuActions = %v, want [focus-files]", boot.PendingMenuActions)
+		}
+	})
+
+	t.Run("single-window host fallback delivers to DefaultWindowName", func(t *testing.T) {
+		t.Parallel()
+
+		svc, shell := newBootstrapServiceForTest(t, bridge.LaunchFlags{})
+		host := &mockHost{}
+		shell.AttachHost(host)
+
+		// Before Bootstrap: queues for Bootstrap.
+		if _, err := svc.OpenWindow(context.Background(), bridge.OpenWindowParams{
+			Kind:      bridge.WindowKindAll,
+			Root:      "/repo/single",
+			SessionID: "s-single",
+			Action:    "new-session",
+		}); err != nil {
+			t.Fatalf("OpenWindow(pre-boot): %v", err)
+		}
+		if !host.IsWindowFocused() {
+			t.Fatal("expected single-window fallback to focus host window")
+		}
+		boot, err := svc.Bootstrap(context.Background())
+		if err != nil {
+			t.Fatalf("Bootstrap: %v", err)
+		}
+		if boot.InitialLaunch.SessionID != "s-single" || boot.InitialLaunch.WorkDir != "/repo/single" {
+			t.Fatalf("InitialLaunch = %+v, want s-single /repo/single", boot.InitialLaunch)
+		}
+		if !slices.Equal(boot.PendingMenuActions, []string{"new-session"}) {
+			t.Fatalf("PendingMenuActions = %v, want [new-session]", boot.PendingMenuActions)
+		}
+
+		// After Bootstrap: emits directly via Host.EmitEvent.
+		if _, err := svc.OpenWindow(context.Background(), bridge.OpenWindowParams{
+			Kind:      bridge.WindowKindAll,
+			SessionID: "s-after",
+			Action:    "command-palette",
+		}); err != nil {
+			t.Fatalf("OpenWindow(post-boot): %v", err)
+		}
+		host.mu.Lock()
+		events := slices.Clone(host.events)
+		host.mu.Unlock()
+		if !slices.Equal(events, []string{bridge.EventLaunchHandOff, bridge.EventMenuAction}) {
+			t.Fatalf("single-window post-boot events = %v, want [%s %s]", events, bridge.EventLaunchHandOff, bridge.EventMenuAction)
+		}
+	})
+}

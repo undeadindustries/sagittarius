@@ -837,20 +837,41 @@ export interface RenderMarkdownBlockOptions {
  */
 export function renderMarkdownBlock(
   block: MarkdownBlock,
-  onCopy: (code: string) => void,
+  onCopy: (code: string) => Promise<boolean> | void,
   opts?: RenderMarkdownBlockOptions,
 ): HTMLElement {
   switch (block.kind) {
     case "code": {
+      let resetTimer: number | null = null;
+      const flashCopied = (): void => {
+        copyButton.textContent = "Copied";
+        if (resetTimer !== null) {
+          window.clearTimeout(resetTimer);
+        }
+        resetTimer = window.setTimeout(() => {
+          resetTimer = null;
+          copyButton.textContent = "Copy";
+        }, 1400);
+      };
       const copyButton = btn(
         "Copy",
         "btn btn-sm btn-outline-secondary py-0 px-2",
         () => {
-          onCopy(block.code);
-          copyButton.textContent = "Copied";
-          window.setTimeout(() => {
-            copyButton.textContent = "Copy";
-          }, 1400);
+          const result = onCopy(block.code);
+          if (result && typeof (result as PromiseLike<boolean>).then === "function") {
+            void Promise.resolve(result).then(
+              (ok) => {
+                if (ok !== false) {
+                  flashCopied();
+                }
+              },
+              () => {
+                // Caller reports clipboard errors; do not flash "Copied".
+              },
+            );
+          } else {
+            flashCopied();
+          }
         },
         { "aria-label": "Copy code block" },
       );
@@ -933,16 +954,84 @@ export function renderMarkdownBlock(
   }
 }
 
+const renderedBlockKeys = new WeakMap<HTMLElement, string[]>();
+
+function markdownBlockKey(block: MarkdownBlock): string {
+  switch (block.kind) {
+    case "code":
+      return `code:${block.lang}\0${block.code}`;
+    case "heading":
+      return `h${block.level}:${block.text}`;
+    case "hr":
+      return "hr";
+    case "blockquote":
+      return `bq:${block.lines.join("\n")}`;
+    case "list":
+      return `list:${block.ordered ? 1 : 0}:${block.items.join("\0")}`;
+    case "table":
+      return `tbl:${block.headers.join("\0")}\x1f${block.rows.map((r) => r.join("\0")).join("\x1e")}`;
+    case "paragraph":
+      return `p:${block.text}`;
+  }
+}
+
 export function renderMarkdownInto(
   container: HTMLElement,
   markdown: string,
-  onCopy: (code: string) => void,
+  onCopy: (code: string) => Promise<boolean> | void,
 ): void {
   clearNode(container);
   const blocks = parseMarkdownBlocks(markdown);
   for (const block of blocks) {
     container.appendChild(renderMarkdownBlock(block, onCopy));
   }
+  renderedBlockKeys.set(container, blocks.map(markdownBlockKey));
+}
+
+/**
+ * Incrementally patches parsed markdown blocks inside `container`, preserving
+ * unchanged prefix blocks (such as already-completed code blocks and their
+ * Copy buttons) across streaming token updates.
+ */
+export function patchMarkdownInto(
+  container: HTMLElement,
+  markdown: string,
+  onCopy: (code: string) => Promise<boolean> | void,
+): void {
+  const blocks = parseMarkdownBlocks(markdown);
+  const nextKeys = blocks.map(markdownBlockKey);
+  const prevKeys = renderedBlockKeys.get(container);
+  if (!prevKeys || container.childNodes.length !== prevKeys.length) {
+    clearNode(container);
+    for (const block of blocks) {
+      container.appendChild(renderMarkdownBlock(block, onCopy));
+    }
+    renderedBlockKeys.set(container, nextKeys);
+    return;
+  }
+  let firstDiff = 0;
+  while (
+    firstDiff < prevKeys.length &&
+    firstDiff < nextKeys.length &&
+    prevKeys[firstDiff] === nextKeys[firstDiff]
+  ) {
+    firstDiff++;
+  }
+  if (firstDiff === prevKeys.length && firstDiff === nextKeys.length) {
+    return;
+  }
+  while (container.childNodes.length > firstDiff) {
+    const last = container.lastChild;
+    if (!last) break;
+    container.removeChild(last);
+  }
+  for (let i = firstDiff; i < blocks.length; i++) {
+    const block = blocks[i];
+    if (block) {
+      container.appendChild(renderMarkdownBlock(block, onCopy));
+    }
+  }
+  renderedBlockKeys.set(container, nextKeys);
 }
 
 export interface DiffLine {

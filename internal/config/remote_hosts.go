@@ -3,6 +3,7 @@ package config
 import (
 	"encoding/json"
 	"fmt"
+	"path"
 	"regexp"
 	"sort"
 	"strings"
@@ -150,6 +151,37 @@ func (p RemoteHostProfile) IsGCPIAP() bool {
 	return p.EffectiveTransport() == TransportGCPIAP
 }
 
+// NormalizeRemoteDefaultRoot validates and cleans an optional remote workspace
+// defaultRoot path. Empty values are allowed; non-empty values must be an
+// absolute POSIX path ("/...") or home-relative ("~" or "~/...") without NUL,
+// newline, or above-home traversal segments.
+func NormalizeRemoteDefaultRoot(raw string) (string, error) {
+	if strings.ContainsAny(raw, "\x00\r\n") {
+		return "", fmt.Errorf("defaultRoot contains invalid control characters")
+	}
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", nil
+	}
+	if trimmed == "~" {
+		return "~", nil
+	}
+	if after, ok := strings.CutPrefix(trimmed, "~/"); ok {
+		rel := path.Clean(after)
+		if rel == "." || rel == "" {
+			return "~", nil
+		}
+		if rel == ".." || strings.HasPrefix(rel, "../") {
+			return "", fmt.Errorf("defaultRoot %q must not traverse above ~", raw)
+		}
+		return "~/" + rel, nil
+	}
+	if !path.IsAbs(trimmed) {
+		return "", fmt.Errorf("defaultRoot %q must be an absolute POSIX path or start with ~/", raw)
+	}
+	return path.Clean(trimmed), nil
+}
+
 // TargetSummary returns a concise human-readable connection target for logs and
 // error messages without exposing credentials.
 func (p RemoteHostProfile) TargetSummary() string {
@@ -157,6 +189,9 @@ func (p RemoteHostProfile) TargetSummary() string {
 		zone := strings.TrimSpace(p.IAP.Zone)
 		if zone == "" {
 			zone = "auto"
+		}
+		if acct := strings.TrimSpace(p.IAP.Account); acct != "" {
+			return fmt.Sprintf("iap://%s@%s/%s/%s", acct, strings.TrimSpace(p.IAP.Project), zone, strings.TrimSpace(p.IAP.Instance))
 		}
 		return fmt.Sprintf("iap://%s/%s/%s", strings.TrimSpace(p.IAP.Project), zone, strings.TrimSpace(p.IAP.Instance))
 	}
@@ -247,6 +282,11 @@ func (s *Settings) SetRemoteHost(id string, profile RemoteHostProfile) error {
 		!strings.EqualFold(prov, ProvisioningAuto) {
 		return fmt.Errorf("remote host %q provisioning must be %q, %q, or %q", id, ProvisioningAsk, ProvisioningAuto, ProvisioningNever)
 	}
+	cleanRoot, err := NormalizeRemoteDefaultRoot(profile.DefaultRoot)
+	if err != nil {
+		return fmt.Errorf("remote host %q: %w", id, err)
+	}
+	profile.DefaultRoot = cleanRoot
 	hosts, err := s.RemoteHosts()
 	if err != nil {
 		return err

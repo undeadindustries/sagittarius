@@ -56,7 +56,14 @@ func DialBrainRemote(ctx context.Context, opts BrainDialOptions) (*client.Client
 	if opts.Profile.ControlMaster != nil {
 		controlMaster = *opts.Profile.ControlMaster
 	}
-	stream, err := StartSSH(context.Background(), SSHDialOptions{
+	if err := ctx.Err(); err != nil {
+		return nil, nil, nil, err
+	}
+	startCtx := context.Background()
+	if opts.Profile.IAP != nil {
+		startCtx = ctx
+	}
+	stream, err := StartSSH(startCtx, SSHDialOptions{
 		Destination:   opts.Profile.SSH,
 		IAP:           opts.Profile.IAP,
 		Port:          opts.Profile.Port,

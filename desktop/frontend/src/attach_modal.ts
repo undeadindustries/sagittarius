@@ -382,14 +382,23 @@ function createUploadCloudIcon(): SVGSVGElement {
   return svg;
 }
 
+export interface AttachModalOutcome {
+  attached: boolean;
+  error?: string | undefined;
+}
+
+export type AttachActionResult = boolean | AttachModalOutcome;
+
 export interface AttachModalOptions {
-  onBrowse: () => Promise<boolean>;
-  onBrowserFiles: (files: File[]) => Promise<boolean>;
+  onBrowse: () => Promise<AttachActionResult>;
+  onBrowserFiles: (files: File[]) => Promise<AttachActionResult>;
 }
 
 export interface AttachModalHandle {
   close: () => void;
   isOpen: () => boolean;
+  showError: (message: string) => void;
+  clearError: () => void;
 }
 
 /**
@@ -448,17 +457,50 @@ export function openAttachModal(opts: AttachModalOptions): AttachModalHandle {
     ],
   );
 
+  const errorBanner = el("div", {
+    className: "alert alert-danger py-2 px-3 small mb-2",
+    attrs: { role: "alert" },
+  });
+  errorBanner.hidden = true;
+
+  const showError = (message: string): void => {
+    const trimmed = message.trim();
+    errorBanner.textContent = trimmed;
+    errorBanner.hidden = trimmed === "";
+  };
+
+  const clearError = (): void => {
+    errorBanner.textContent = "";
+    errorBanner.hidden = true;
+  };
+
+  const handleActionOutcome = (outcome: AttachActionResult): void => {
+    if (typeof outcome === "boolean") {
+      if (outcome) {
+        closeModal();
+      }
+      return;
+    }
+    if (outcome.error) {
+      showError(outcome.error);
+      return;
+    }
+    clearError();
+    if (outcome.attached) {
+      closeModal();
+    }
+  };
+
   const browseBtn = btn(
     "Browse",
     "btn btn-primary px-4",
     () => {
       browseBtn.disabled = true;
+      clearError();
       void opts
         .onBrowse()
-        .then((attached) => {
-          if (attached) {
-            closeModal();
-          }
+        .then(handleActionOutcome, (err: unknown) => {
+          showError(err instanceof Error ? err.message : String(err));
         })
         .finally(() => {
           browseBtn.disabled = false;
@@ -523,10 +565,9 @@ export function openAttachModal(opts: AttachModalOptions): AttachModalHandle {
     ev.stopPropagation();
     const dropped = ev.dataTransfer?.files ? Array.from(ev.dataTransfer.files) : [];
     if (dropped.length > 0) {
-      void opts.onBrowserFiles(dropped).then((attached) => {
-        if (attached) {
-          closeModal();
-        }
+      clearError();
+      void opts.onBrowserFiles(dropped).then(handleActionOutcome, (err: unknown) => {
+        showError(err instanceof Error ? err.message : String(err));
       });
     }
   });
@@ -535,10 +576,9 @@ export function openAttachModal(opts: AttachModalOptions): AttachModalHandle {
     const pasted = extractClipboardFiles(ev.clipboardData);
     if (pasted.length === 0) return;
     ev.preventDefault();
-    void opts.onBrowserFiles(pasted).then((attached) => {
-      if (attached) {
-        closeModal();
-      }
+    clearError();
+    void opts.onBrowserFiles(pasted).then(handleActionOutcome, (err: unknown) => {
+      showError(err instanceof Error ? err.message : String(err));
     });
   });
 
@@ -559,7 +599,7 @@ export function openAttachModal(opts: AttachModalOptions): AttachModalHandle {
     dlg.remove();
   });
 
-  dlg.append(header, dropzone);
+  dlg.append(header, errorBanner, dropzone);
   document.body.appendChild(dlg);
   dlg.showModal();
   browseBtn.focus();
@@ -567,5 +607,7 @@ export function openAttachModal(opts: AttachModalOptions): AttachModalHandle {
   return {
     close: closeModal,
     isOpen: () => dlg.open,
+    showError,
+    clearError,
   };
 }

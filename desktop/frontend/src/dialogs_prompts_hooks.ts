@@ -608,14 +608,20 @@ async function renderSystemPromptsSubTab(
     clearNode(body);
     if (!data.projectAvailable) scope = "global";
 
-    if (flash) {
-      body.appendChild(
+    const flashBox = el("div");
+    const showInlineFlash = (msg: string, err = false): void => {
+      clearNode(flashBox);
+      if (!msg) return;
+      flashBox.appendChild(
         el("div", {
-          className: isErr ? "alert alert-danger py-2 small mb-3" : "alert alert-info py-2 small mb-3",
-          text: flash,
+          className: err ? "alert alert-danger py-2 small mb-3" : "alert alert-info py-2 small mb-3",
+          attrs: { role: err ? "alert" : "status" },
+          text: msg,
         }),
       );
-    }
+    };
+    showInlineFlash(flash, isErr);
+    body.appendChild(flashBox);
 
     const activeScopeOverride = scope === "project" ? (data.projectId ?? "") : (data.globalId ?? "");
     const hasScopeOverride = activeScopeOverride.length > 0;
@@ -988,14 +994,20 @@ async function renderMemorySubTab(
       ]),
     );
 
-    if (flash) {
-      body.appendChild(
+    const flashBox = el("div");
+    const showInlineFlash = (msg: string, err = false): void => {
+      clearNode(flashBox);
+      if (!msg) return;
+      flashBox.appendChild(
         el("div", {
-          className: isErr ? "alert alert-danger py-2 small mb-3" : "alert alert-info py-2 small mb-3",
-          text: flash,
+          className: err ? "alert alert-danger py-2 small mb-3" : "alert alert-info py-2 small mb-3",
+          attrs: { role: err ? "alert" : "status" },
+          text: msg,
         }),
       );
-    }
+    };
+    showInlineFlash(flash, isErr);
+    body.appendChild(flashBox);
 
     // Usage progress bars with native <progress> (100% CSP-clean, zero inline style=).
     if (data.usage.length > 0) {
@@ -1055,6 +1067,7 @@ async function renderMemorySubTab(
             return load(msg);
           })
           .catch((err: unknown) => {
+            pendingCompactPreview = "";
             const msg = formatError(err);
             notify(msg, true);
             return load(msg, true);
@@ -1071,6 +1084,7 @@ async function renderMemorySubTab(
             return load(msg);
           })
           .catch((err: unknown) => {
+            pendingCompactPreview = "";
             const msg = formatError(err);
             notify(msg, true);
             return load(msg, true);
@@ -1121,22 +1135,32 @@ async function renderMemorySubTab(
       addScope = scopeSel.value === "project" ? "project" : "global";
       compactBtn.textContent = compactLabel();
     });
+    let addingMem = false;
     const submitMem = (): void => {
+      if (addingMem) return;
       const text = memInput.value.trim();
       if (!text) return;
+      addingMem = true;
+      addBtn.disabled = true;
+      memInput.disabled = true;
       void rpc
         .memoryMutate({ sessionId, action: "add", scope: addScope, text })
         .then((res) => {
+          pendingCompactPreview = "";
           const msg = res.info || "Saved memory.";
           notify(msg);
           return load(msg);
         })
         .catch((err: unknown) => {
+          addingMem = false;
+          addBtn.disabled = false;
+          memInput.disabled = false;
           const msg = formatError(err);
           notify(msg, true);
-          return load(msg, true);
+          showInlineFlash(msg, true);
         });
     };
+    const addBtn = btn("Add", "btn btn-sm btn-primary text-nowrap", submitMem);
     memInput.addEventListener("keydown", (ev) => {
       if (ev.key === "Enter") {
         ev.preventDefault();
@@ -1147,7 +1171,7 @@ async function renderMemorySubTab(
       el("div", { className: "d-flex gap-2 mb-3" }, [
         scopeSel,
         memInput,
-        btn("Add", "btn btn-sm btn-primary text-nowrap", submitMem),
+        addBtn,
       ]),
     );
 
@@ -1247,6 +1271,7 @@ async function renderMemorySubTab(
             return rpc
               .memoryMutate({ sessionId, action: "remove", index: entry.index })
               .then((res) => {
+                pendingCompactPreview = "";
                 const msg = res.info || "Removed memory.";
                 notify(msg);
                 return load(msg);
@@ -1355,9 +1380,14 @@ async function renderMemorySubTab(
         placeholder: "Add a standing constraint for this session (survives compression)...",
       },
     });
+    let addingConstraint = false;
     const addConstraint = (): void => {
+      if (addingConstraint) return;
       const text = cInp.value.trim();
       if (!text) return;
+      addingConstraint = true;
+      addConstraintBtn.disabled = true;
+      cInp.disabled = true;
       void rpc
         .memoryMutate({ sessionId, action: "constraintAdd", text })
         .then((res) => {
@@ -1366,11 +1396,19 @@ async function renderMemorySubTab(
           return load(msg);
         })
         .catch((err: unknown) => {
+          addingConstraint = false;
+          addConstraintBtn.disabled = false;
+          cInp.disabled = false;
           const msg = formatError(err);
           notify(msg, true);
-          return load(msg, true);
+          showInlineFlash(msg, true);
         });
     };
+    const addConstraintBtn = btn(
+      "Add Constraint",
+      "btn btn-sm btn-outline-primary text-nowrap",
+      addConstraint,
+    );
     cInp.addEventListener("keydown", (ev) => {
       if (ev.key === "Enter") {
         ev.preventDefault();
@@ -1381,7 +1419,7 @@ async function renderMemorySubTab(
     body.appendChild(
       el("div", { className: "d-flex gap-2 mb-2" }, [
         cInp,
-        btn("Add Constraint", "btn btn-sm btn-outline-primary text-nowrap", addConstraint),
+        addConstraintBtn,
       ]),
     );
 
@@ -1501,7 +1539,7 @@ function buildHookStatusBadge(h: HookInfoItem, globalEnabled: boolean): HTMLElem
 function openHookInspectModal(
   h: HookInfoItem,
   globalEnabled: boolean,
-  onTrust?: () => Promise<void>,
+  onTrust?: () => Promise<boolean>,
 ): void {
   const display = hookDisplayTitle(h);
   const dlg = createStackedDialog(`Inspect Hook ${display.title}`);
@@ -1555,13 +1593,21 @@ function openHookInspectModal(
 
   const footerActions: HTMLElement[] = [];
   if (!h.trusted && onTrust) {
-    footerActions.push(
-      btn("Trust Hook...", "btn btn-sm btn-warning", () => {
-        void onTrust().then(() => {
-          dlg.close();
+    const trustBtn = btn("Trust Hook...", "btn btn-sm btn-warning", () => {
+      trustBtn.disabled = true;
+      void onTrust()
+        .then((trusted) => {
+          if (trusted) {
+            dlg.close();
+          } else {
+            trustBtn.disabled = false;
+          }
+        })
+        .catch(() => {
+          trustBtn.disabled = false;
         });
-      }),
-    );
+    });
+    footerActions.push(trustBtn);
   }
   footerActions.push(
     btn("Close", "btn btn-sm btn-outline-secondary", () => {
@@ -1597,23 +1643,35 @@ export async function renderHooksSettingsTab(
     callbacks?.onNotify?.(msg, isError);
   };
 
-  const confirmAndTrustHook = async (h: HookInfoItem, reloadFn: (flash?: string, isErr?: boolean) => Promise<void>): Promise<void> => {
+  const confirmAndTrustHook = async (
+    h: HookInfoItem,
+    reloadFn: (flash?: string, isErr?: boolean) => Promise<void>,
+  ): Promise<boolean> => {
     const hookName = h.name || h.command;
     const ok = await confirmAction({
       title: `Trust hook "${hookName}"?`,
       body: `Allow this ${h.source} hook on ${h.event} to execute the following command?\n\n${h.command}`,
       confirmLabel: "Trust Hook",
     });
-    if (!ok) return;
+    if (!ok) return false;
     try {
-      const res = await rpc.hooksMutate({ sessionId, action: "trust", name: hookName });
+      const res = await rpc.hooksMutate({
+        sessionId,
+        action: "trust",
+        name: hookName,
+        event: h.event,
+        source: h.source,
+        command: h.command,
+      });
       const msg = res.info || `Trusted hook "${hookName}".`;
       notify(msg);
       await reloadFn(msg);
+      return true;
     } catch (err: unknown) {
       const msg = formatError(err);
       notify(msg, true);
       await reloadFn(msg, true);
+      return false;
     }
   };
 
@@ -1960,10 +2018,18 @@ export async function renderHooksSettingsTab(
           rowActions.push(toggleBtn);
 
           const testBtn = btn("Test", "btn btn-sm btn-outline-info py-0", () => {
+            if (!h.trusted) return;
             testBtn.disabled = true;
             testBtn.textContent = "Testing...";
             void rpc
-              .hooksMutate({ sessionId, action: "test", name: hookName })
+              .hooksMutate({
+                sessionId,
+                action: "test",
+                name: hookName,
+                event: h.event,
+                source: h.source,
+                command: h.command,
+              })
               .then((res) => {
                 lastTestedHookName = display.title;
                 lastTestOutput = res.info || "(no output)";
@@ -1977,6 +2043,10 @@ export async function renderHooksSettingsTab(
                 return load(msg, true);
               });
           });
+          if (!h.trusted) {
+            testBtn.disabled = true;
+            testBtn.title = "Trust this project hook before testing";
+          }
           rowActions.push(testBtn);
 
           listEl.appendChild(

@@ -8,9 +8,13 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
+
+	"golang.org/x/crypto/ssh"
 
 	"github.com/undeadindustries/sagittarius/internal/config"
 	"github.com/undeadindustries/sagittarius/internal/selfupdate"
@@ -251,10 +255,10 @@ func provisionDownloadOnHost(ctx context.Context, opts ProvisionOptions, assetUR
 	}, nil)
 	if runErr != nil {
 		lower := strings.ToLower(stderr + " " + runErr.Error())
-		if strings.Contains(lower, "exit status 42") || strings.Contains(lower, "sha-256") || strings.Contains(lower, "checksum") {
+		if isExitStatus(runErr, exitCodeBadChecksum) || strings.Contains(lower, "sha-256") || strings.Contains(lower, "checksum") {
 			return protocol.RemoteProvisionResult{}, fmt.Errorf("%w: %s", ErrChecksumMismatch, strings.TrimSpace(stderr)), false
 		}
-		if strings.Contains(lower, fmt.Sprintf("exit status %d", exitCodeNoDownloader)) {
+		if isExitStatus(runErr, exitCodeNoDownloader) {
 			return protocol.RemoteProvisionResult{}, runErr, true
 		}
 		return protocol.RemoteProvisionResult{}, runErr, true
@@ -476,10 +480,10 @@ func streamBinaryOnce(
 	}, wireReader)
 	if runErr != nil {
 		lower := strings.ToLower(stderr + " " + runErr.Error())
-		if compressed && strings.Contains(lower, fmt.Sprintf("exit status %d", exitCodeNoGzip)) {
+		if compressed && isExitStatus(runErr, exitCodeNoGzip) {
 			return protocol.RemoteProvisionResult{}, true, runErr
 		}
-		if strings.Contains(lower, fmt.Sprintf("exit status %d", exitCodeBadChecksum)) ||
+		if isExitStatus(runErr, exitCodeBadChecksum) ||
 			strings.Contains(lower, "mismatch") ||
 			strings.Contains(lower, "empty") ||
 			strings.Contains(lower, "corrupted") ||
@@ -489,6 +493,41 @@ func streamBinaryOnce(
 		return protocol.RemoteProvisionResult{}, false, runErr
 	}
 	return parseProvisionOutput(stdout, method), false, nil
+}
+
+// isExitStatus reports whether err represents a remote or subprocess exit with
+// the given numeric code across both native Go SSH (*ssh.ExitError, formatted
+// as "Process exited with status N") and OpenSSH subprocesses (*exec.ExitError,
+// formatted as "exit status N").
+func isExitStatus(err error, code int) bool {
+	if err == nil {
+		return false
+	}
+	if sshExit, ok := errors.AsType[*ssh.ExitError](err); ok {
+		return sshExit.ExitStatus() == code
+	}
+	if execExit, ok := errors.AsType[*exec.ExitError](err); ok {
+		return execExit.ExitCode() == code
+	}
+	lower := strings.ToLower(err.Error())
+	return containsExitStatusToken(lower, "exit status ", code) ||
+		containsExitStatusToken(lower, "status ", code)
+}
+
+func containsExitStatusToken(lower, prefix string, code int) bool {
+	needle := prefix + strconv.Itoa(code)
+	idx := 0
+	for {
+		pos := strings.Index(lower[idx:], needle)
+		if pos < 0 {
+			return false
+		}
+		end := idx + pos + len(needle)
+		if end >= len(lower) || lower[end] < '0' || lower[end] > '9' {
+			return true
+		}
+		idx = end
+	}
 }
 
 func parseProvisionOutput(stdout, method string) protocol.RemoteProvisionResult {

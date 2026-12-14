@@ -316,6 +316,31 @@ func (wm *windowManager) EmitWindowEvent(winName, eventName string, data any) {
 	}
 }
 
+// DeliverMenuAction routes a native menu or tray action through ShellHooks so
+// newly created windows queue it until their WebView completes Bootstrap.
+func (wm *windowManager) DeliverMenuAction(winName, action string) {
+	action = strings.TrimSpace(action)
+	if action == "" {
+		return
+	}
+	if wm.shell != nil {
+		wm.shell.DeliverWindowMenuAction(winName, action)
+		return
+	}
+	wm.EmitWindowEvent(winName, bridge.EventMenuAction, action)
+}
+
+// DeliverLaunch routes a session or workspace hand-off through ShellHooks so
+// newly created windows receive it via Bootstrap instead of dropping an early
+// WebView event.
+func (wm *windowManager) DeliverLaunch(winName string, launch bridge.LaunchFlags) {
+	if wm.shell != nil {
+		wm.shell.DeliverWindowLaunch(winName, launch)
+		return
+	}
+	wm.EmitWindowEvent(winName, bridge.EventLaunchHandOff, launch)
+}
+
 func (wm *windowManager) SetWindowTitle(winName, title string) {
 	if strings.TrimSpace(title) == "" {
 		return

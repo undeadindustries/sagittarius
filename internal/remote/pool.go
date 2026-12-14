@@ -461,9 +461,19 @@ func (e *poolEntry) dialOnce(ctx context.Context) (*toolhost.RemoteHost, *SSHStr
 		controlMaster = *prof.ControlMaster
 	}
 
-	// Process context is background-scoped so the ssh tunnel outlives the
-	// caller's short open/connect context.
-	stream, err := StartSSH(context.Background(), SSHDialOptions{
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
+	}
+
+	// OpenSSH subprocess lifetime is bound to StartSSH's ctx via exec.CommandContext,
+	// so keep it on context.Background() past the caller's connect context.
+	// Native GCP IAP uses ctx only during token/GCE/WebSocket/SSH handshakes and
+	// leaves the multiplexed client and session decoupled once started.
+	startCtx := context.Background()
+	if prof.IAP != nil {
+		startCtx = ctx
+	}
+	stream, err := StartSSH(startCtx, SSHDialOptions{
 		Destination:   prof.SSH,
 		IAP:           prof.IAP,
 		Port:          prof.Port,

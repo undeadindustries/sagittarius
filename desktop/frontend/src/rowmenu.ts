@@ -26,6 +26,7 @@ const MENU_ANCHOR_GAP_PX = 4;
 const MENU_VIEWPORT_MARGIN_PX = 8;
 
 let closeActive: (() => void) | null = null;
+let activeAnchor: HTMLElement | null = null;
 
 /** Viewport point (clientX/clientY) where a context menu was requested. */
 export interface RowMenuPosition {
@@ -110,8 +111,9 @@ export function openRowMenu(
   items: readonly RowMenuItem[],
   pos?: RowMenuPosition,
 ): void {
+  const wasSameAnchor = !pos && activeAnchor === anchor;
   closeRowMenu();
-  if (items.length === 0) return;
+  if (wasSameAnchor || items.length === 0) return;
 
   const menu = el("div", { className: "sag-row-menu", attrs: { role: "menu" } });
   const buttons: HTMLButtonElement[] = [];
@@ -173,7 +175,8 @@ export function openRowMenu(
     }
   };
   const onPointer = (ev: MouseEvent): void => {
-    if (!menu.contains(ev.target as Node) && ev.target !== anchor) close();
+    const target = ev.target as Node | null;
+    if (!target || (!menu.contains(target) && !anchor.contains(target))) close();
   };
   const onScroll = (ev: Event): void => {
     if (shouldCloseMenuOnScroll(ev.target, anchor)) {
@@ -185,6 +188,7 @@ export function openRowMenu(
   function close(): void {
     if (closeActive !== close) return;
     closeActive = null;
+    activeAnchor = null;
     document.removeEventListener("keydown", onKey, true);
     document.removeEventListener("mousedown", onPointer, true);
     window.removeEventListener("scroll", onScroll, true);
@@ -194,6 +198,7 @@ export function openRowMenu(
     menu.remove();
   }
   closeActive = close;
+  activeAnchor = anchor;
 
   document.body.appendChild(menu);
   const width = menu.offsetWidth;

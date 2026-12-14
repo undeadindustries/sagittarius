@@ -227,11 +227,20 @@ function stripNonPrintables(s: string): string {
   return out;
 }
 
-// Matches ANSI CSI (`\x1b[...`), OSC (`\x1b]...\x07|\x1b\\`), DCS/PM/APC (`\x1b[P_^]...\x1b\\`),
-// and 2-byte ESC sequences. Capture group 1 holds raw SGR params when CSI ends in `m`.
+// Matches full ECMA-48 CSI (`\x1b[ params intermediates final`), OSC, DCS/PM/APC,
+// and 2-byte ESC sequences. Capture groups 1..3 hold CSI params, intermediates, and final byte.
 const ANSI_TOKEN_RE =
   // eslint-disable-next-line no-control-regex
-  /\x1b\[([0-9:;?]*)([@A-Za-z~])|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)?|\x1b[P_^][^\x1b]*(?:\x1b\\)?|\x1b[@-Z\\-_]|\x1b./g;
+  /\x1b\[([\x30-\x3f]*)([\x20-\x2f]*)([\x40-\x7e])|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)?|\x1b[P_^][^\x1b]*(?:\x1b\\)?|\x1b[@-Z\\-_]|\x1b./g;
+
+// Normalizes CRLF broken by intervening CSI sequences (e.g. `\r\x1b[0m\n`)
+// without emitting a spurious double newline or losing SGR state changes.
+const CRLF_WITH_CSI_RE =
+  // eslint-disable-next-line no-control-regex
+  /\r((?:\x1b\[[\x30-\x3f]*[\x20-\x2f]*[\x40-\x7e])+)\n/g;
+
+/** Tracks the last raw ANSI string rendered per element so unchanged polls preserve selection. */
+const lastRenderedAnsi = new WeakMap<HTMLElement, string>();
 
 /**
  * Parses ANSI-escaped terminal output into normalized text segments tagged with
@@ -245,6 +254,7 @@ export function parseAnsiSegments(raw: string): AnsiSegment[] {
     return clean ? [{ text: clean, className: "" }] : [];
   }
 
+  const normalized = raw.includes("\r") ? raw.replace(CRLF_WITH_CSI_RE, "$1\n") : raw;
   const state = emptyState();
   const segments: AnsiSegment[] = [];
   const pushText = (chunk: string, cls: string): void => {
@@ -261,19 +271,25 @@ export function parseAnsiSegments(raw: string): AnsiSegment[] {
   ANSI_TOKEN_RE.lastIndex = 0;
   let lastIndex = 0;
   let m: RegExpExecArray | null;
-  while ((m = ANSI_TOKEN_RE.exec(raw)) !== null) {
+  while ((m = ANSI_TOKEN_RE.exec(normalized)) !== null) {
     if (m.index > lastIndex) {
-      pushText(raw.slice(lastIndex, m.index), stateToClassName(state));
+      pushText(normalized.slice(lastIndex, m.index), stateToClassName(state));
     }
     const csiParams = m[1];
-    const csiFinal = m[2];
-    if (csiParams !== undefined && csiFinal === "m") {
+    const csiIntermediates = m[2];
+    const csiFinal = m[3];
+    if (
+      csiParams !== undefined &&
+      csiIntermediates === "" &&
+      csiFinal === "m" &&
+      !/[<=>?]/.test(csiParams)
+    ) {
       applySgrParams(state, csiParams);
     }
     lastIndex = ANSI_TOKEN_RE.lastIndex;
   }
-  if (lastIndex < raw.length) {
-    pushText(raw.slice(lastIndex), stateToClassName(state));
+  if (lastIndex < normalized.length) {
+    pushText(normalized.slice(lastIndex), stateToClassName(state));
   }
   return segments;
 }
@@ -281,8 +297,14 @@ export function parseAnsiSegments(raw: string): AnsiSegment[] {
 /**
  * Renders terminal or tool output into `target`, converting ANSI SGR codes into
  * styled `<span>` nodes using safe `textContent` and `.sag-ansi-*` CSS classes.
+ * Skips DOM replacement when `raw` matches the last string rendered into
+ * `target` so polling refreshes preserve user text selection.
  */
 export function renderAnsiInto(target: HTMLElement, raw: string): void {
+  if (lastRenderedAnsi.get(target) === raw) {
+    return;
+  }
+  lastRenderedAnsi.set(target, raw);
   if (!raw.includes("\x1b")) {
     const clean = stripNonPrintables(raw);
     if (target.childNodes.length === 0 && target.textContent === clean) {

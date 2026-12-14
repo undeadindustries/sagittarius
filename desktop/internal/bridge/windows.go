@@ -3,6 +3,7 @@ package bridge
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"time"
 
@@ -55,6 +56,7 @@ type OpenWindowParams struct {
 	Root      string     `json:"root,omitempty"`
 	SessionID string     `json:"sessionId,omitempty"`
 	Title     string     `json:"title,omitempty"`
+	Action    string     `json:"action,omitempty"`
 }
 
 // MultiWindowHost is an optional interface implemented by native Host shells
@@ -89,10 +91,13 @@ type windowSlot struct {
 	nextDialAt      time.Time
 	connectedBefore bool
 
-	attachedSessions map[string]struct{}
-	unsavedEditors   int
-	allowClose       bool
-	hotExitClaims    map[string]struct{}
+	attachedSessions   map[string]struct{}
+	unsavedEditors     int
+	allowClose         bool
+	hotExitClaims      map[string]struct{}
+	bootstrapped       bool
+	pendingLaunch      *LaunchFlags
+	pendingMenuActions []string
 }
 
 func newWindowSlot(name string, spec WindowSpec) *windowSlot {
@@ -125,12 +130,17 @@ func (s *Service) windowName(ctx context.Context) string {
 	return DefaultWindowName
 }
 
+func normalizeWindowName(winName string) string {
+	if name := strings.TrimSpace(winName); name != "" {
+		return name
+	}
+	return DefaultWindowName
+}
+
 // slotLocked returns (creating if needed) the windowSlot for winName.
 // Caller must hold s.mu.
 func (s *Service) slotLocked(winName string) *windowSlot {
-	if strings.TrimSpace(winName) == "" {
-		winName = DefaultWindowName
-	}
+	winName = normalizeWindowName(winName)
 	if s.slots == nil {
 		s.slots = make(map[string]*windowSlot)
 	}
@@ -197,11 +207,56 @@ func (h *ShellHooks) HandlePromptAttachmentsDroppedForWindow(winName string, raw
 	h.svc.handlePromptAttachmentsDroppedForWindow(winName, rawPaths)
 }
 
-func (s *Service) registerWindowSpec(spec WindowSpec) {
-	name := strings.TrimSpace(spec.Name)
-	if name == "" {
-		name = DefaultWindowName
+// DeliverWindowMenuAction sends a menu action to winName immediately once its
+// WebView has completed Bootstrap, or queues it on the window's slot so
+// Bootstrap drains it after a zero-window wakeup instead of dropping it.
+func (h *ShellHooks) DeliverWindowMenuAction(winName, action string) {
+	h.svc.deliverWindowMenuAction(winName, action)
+}
+
+// DeliverWindowLaunch sends a LaunchFlags hand-off to winName immediately once
+// its WebView has completed Bootstrap, or queues it on the window's slot so
+// Bootstrap returns it as InitialLaunch once the WebView finishes loading.
+func (h *ShellHooks) DeliverWindowLaunch(winName string, launch LaunchFlags) {
+	h.svc.deliverWindowLaunch(winName, launch)
+}
+
+func (s *Service) deliverWindowMenuAction(winName, action string) {
+	action = strings.TrimSpace(action)
+	if action == "" {
+		return
 	}
+	name := normalizeWindowName(winName)
+	s.mu.Lock()
+	slot := s.slotLocked(name)
+	if !slot.bootstrapped {
+		slot.pendingMenuActions = append(slot.pendingMenuActions, action)
+		s.mu.Unlock()
+		return
+	}
+	s.mu.Unlock()
+	s.emitToWindow(name, EventMenuAction, action)
+}
+
+func (s *Service) deliverWindowLaunch(winName string, launch LaunchFlags) {
+	if launch == (LaunchFlags{}) {
+		return
+	}
+	name := normalizeWindowName(winName)
+	s.mu.Lock()
+	slot := s.slotLocked(name)
+	if !slot.bootstrapped {
+		launchCopy := launch
+		slot.pendingLaunch = &launchCopy
+		s.mu.Unlock()
+		return
+	}
+	s.mu.Unlock()
+	s.emitToWindow(name, EventLaunchHandOff, launch)
+}
+
+func (s *Service) registerWindowSpec(spec WindowSpec) {
+	name := normalizeWindowName(spec.Name)
 	spec.Name = name
 	if spec.Kind == "" {
 		spec.Kind = WindowKindAll
@@ -298,21 +353,50 @@ func (s *Service) clearSessionApprovalsIfUnattached(sessionID string) {
 }
 
 // OpenWindow opens a new scoped desktop window (or focuses an existing matching
-// window) for the requested kind, workspace, or session.
+// window) for the requested kind, workspace, or session, delivering any target
+// hand-off and post-open menu action safely across both booted and freshly
+// created WebViews.
 func (s *Service) OpenWindow(_ context.Context, params OpenWindowParams) (*WindowSpec, error) {
 	if params.Kind == "" {
 		params.Kind = WindowKindAll
 	}
+	launch := LaunchFlags{
+		SessionID: strings.TrimSpace(params.SessionID),
+		WorkDir:   strings.TrimSpace(params.Root),
+		HostID:    strings.TrimSpace(params.HostID),
+	}
+	action := strings.TrimSpace(params.Action)
+
 	s.mu.Lock()
 	h := s.host
 	s.mu.Unlock()
-	mw, ok := h.(MultiWindowHost)
-	if !ok || mw == nil {
+	if h == nil {
 		return nil, errors.New("multi-window host is unavailable")
 	}
-	spec, err := mw.OpenOrFocusWindow(params)
-	if err != nil {
-		return nil, err
+
+	var spec WindowSpec
+	if mw, ok := h.(MultiWindowHost); ok && mw != nil {
+		opened, err := mw.OpenOrFocusWindow(params)
+		if err != nil {
+			return nil, fmt.Errorf("open window: %w", err)
+		}
+		spec = opened
+	} else {
+		h.ShowAndFocusWindow()
+		spec = WindowSpec{
+			Name:      DefaultWindowName,
+			Kind:      WindowKindAll,
+			HostID:    launch.HostID,
+			Root:      launch.WorkDir,
+			SessionID: launch.SessionID,
+		}
+	}
+
+	if launch.SessionID != "" || launch.WorkDir != "" || launch.HostID != "" {
+		s.deliverWindowLaunch(spec.Name, launch)
+	}
+	if action != "" {
+		s.deliverWindowMenuAction(spec.Name, action)
 	}
 	return &spec, nil
 }

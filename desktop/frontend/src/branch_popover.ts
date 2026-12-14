@@ -585,6 +585,7 @@ export function openBranchPopover(opts: BranchPopoverOptions): void {
       backBtn.addEventListener("click", () => {
         creating = false;
         createInputVal = "";
+        pendingConfirm = null;
         actionError = "";
         renderContent();
         searchInput.focus({ preventScroll: true });
@@ -645,6 +646,7 @@ export function openBranchPopover(opts: BranchPopoverOptions): void {
                   });
                   hideBtn.addEventListener("click", () => {
                     showRemote = false;
+                    pendingConfirm = null;
                     renderContent();
                   });
                   return hideBtn;
@@ -676,6 +678,7 @@ export function openBranchPopover(opts: BranchPopoverOptions): void {
         ]);
         showBtn.addEventListener("click", () => {
           showRemote = true;
+          pendingConfirm = null;
           renderContent();
         });
         bodySlot.appendChild(showBtn);
@@ -713,6 +716,7 @@ export function openBranchPopover(opts: BranchPopoverOptions): void {
     createBtn.addEventListener("click", () => {
       creating = true;
       createInputVal = queryValidation && queryValidation.valid ? queryValidation.normalized : query.trim();
+      pendingConfirm = null;
       actionError = "";
       renderContent();
     });
@@ -724,6 +728,7 @@ export function openBranchPopover(opts: BranchPopoverOptions): void {
 
   searchInput.addEventListener("input", () => {
     query = searchInput.value;
+    pendingConfirm = null;
     actionError = "";
     renderContent();
   });

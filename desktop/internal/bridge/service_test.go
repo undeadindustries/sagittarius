@@ -351,3 +351,105 @@ func TestReadImageBlocksValidatesLimitAndMIME(t *testing.T) {
 		t.Fatal("ReadImageBlocks(.txt) succeeded, want unsupported format error")
 	}
 }
+
+func TestOpsInvokeBroadcastsListsChanged(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name          string
+		params        protocol.OpsInvokeParams
+		rpcErr        error
+		wantBroadcast bool
+	}{
+		{
+			name:          "raw op chat keep with empty path",
+			params:        protocol.OpsInvokeParams{SessionID: "s-1", Op: "chat keep"},
+			wantBroadcast: true,
+		},
+		{
+			name:          "raw op chat rename with empty path",
+			params:        protocol.OpsInvokeParams{SessionID: "s-1", Op: "chat rename New Title"},
+			wantBroadcast: true,
+		},
+		{
+			name:          "leading slash op chat fork",
+			params:        protocol.OpsInvokeParams{SessionID: "s-1", Op: "/chat fork"},
+			wantBroadcast: true,
+		},
+		{
+			name:          "raw op chat temp",
+			params:        protocol.OpsInvokeParams{SessionID: "s-1", Op: "chat temp"},
+			wantBroadcast: true,
+		},
+		{
+			name:          "raw op chat save",
+			params:        protocol.OpsInvokeParams{SessionID: "s-1", Op: "chat save"},
+			wantBroadcast: true,
+		},
+		{
+			name:          "structured path chat rename",
+			params:        protocol.OpsInvokeParams{SessionID: "s-1", Path: []string{"chat", "rename"}, Args: "Title"},
+			wantBroadcast: true,
+		},
+		{
+			name:          "non-mutating chat op",
+			params:        protocol.OpsInvokeParams{SessionID: "s-1", Op: "chat list"},
+			wantBroadcast: false,
+		},
+		{
+			name:          "unrelated op",
+			params:        protocol.OpsInvokeParams{SessionID: "s-1", Op: "/help"},
+			wantBroadcast: false,
+		},
+		{
+			name:          "mutating op that fails on daemon does not broadcast",
+			params:        protocol.OpsInvokeParams{SessionID: "s-1", Op: "chat keep"},
+			rpcErr:        &jsonrpc.RPCError{Code: jsonrpc.ErrInternal, Message: "boom"},
+			wantBroadcast: false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+
+			c1, c2 := net.Pipe()
+			sc := jsonrpc.New(c1)
+			sc.Handle(protocol.MethodOpsInvoke, func(_ context.Context, _ json.RawMessage) (any, error) {
+				if tc.rpcErr != nil {
+					return nil, tc.rpcErr
+				}
+				return protocol.OpsInvokeResult{Handled: true}, nil
+			})
+			go func() { _ = sc.Serve(ctx) }()
+			t.Cleanup(func() { _ = sc.Close() })
+
+			cli := client.New(c2)
+			go func() { _ = cli.Serve(ctx) }()
+			t.Cleanup(func() { _ = cli.Close() })
+
+			host := &mockHost{focused: true}
+			svc := bridge.New(bridge.LaunchFlags{}, "test")
+			shell := bridge.BindShell(svc)
+			shell.AttachHost(host)
+			t.Cleanup(func() { _ = shell.Close() })
+			svc.AttachClientForTest(cli, protocol.InitializeResult{ProtocolVersion: protocol.ProtocolVersion})
+
+			_, err := svc.OpsInvoke(ctx, tc.params)
+			if (err != nil) != (tc.rpcErr != nil) {
+				t.Fatalf("OpsInvoke err = %v, want rpcErr=%v", err, tc.rpcErr)
+			}
+
+			host.mu.Lock()
+			broadcasted := slices.Contains(host.events, bridge.EventListsChanged)
+			events := slices.Clone(host.events)
+			host.mu.Unlock()
+			if broadcasted != tc.wantBroadcast {
+				t.Fatalf("EventListsChanged broadcasted=%v (events=%v), want %v", broadcasted, events, tc.wantBroadcast)
+			}
+		})
+	}
+}
