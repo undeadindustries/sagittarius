@@ -46,7 +46,7 @@ import { ExplorerActionsController } from "./explorer_actions.ts";
 import { FileTree } from "./file_tree.ts";
 import { WorkspaceFSClient } from "./fs_client.ts";
 import { classifyExternalChange } from "./fs_watch_model.ts";
-import { btn, clearNode, el, formatError } from "./dom.ts";
+import { btn, clearNode, el, formatError, setTextIfChanged } from "./dom.ts";
 import {
   combineQueued,
   composerHeightPx,
@@ -1945,6 +1945,7 @@ export class WorkspaceController {
    * is lost; they decide whether to resend.
    */
   private forceStopTurn(cur: SessionViewState): void {
+    const turnId = cur.activeTurnId;
     if (!abandonTurn(cur)) return;
     const queued = combineQueued(cur.queued);
     cur.queued = [];
@@ -1954,6 +1955,7 @@ export class WorkspaceController {
       this.scheduleComposerDraftSync(cur.handle.sessionId);
     }
     this.scheduleRender();
+    void rpc.cancel(cur.handle.sessionId, turnId).catch(() => undefined);
   }
 
   /** Loads the ui.* preferences the desktop honors (paste @ escaping and font sizes). */
@@ -2365,6 +2367,7 @@ export class WorkspaceController {
     if (!state) return;
 
     const wasTemp = this.isTemporarySession(sid);
+    const wasCancelRequested = ev.type === "turn_done" && state.cancelRequestedAtMs > 0;
     const effects = applyDaemonEvent(state, ev);
     this.reconcileTemporaryComposerDraft(sid, wasTemp);
     if (effects.resyncSessionId) {
@@ -2392,7 +2395,18 @@ export class WorkspaceController {
         void this.refreshSessionModelsList(sid);
       }
       void this.refreshLists();
-      void this.drainQueue(state);
+      if (wasCancelRequested) {
+        if (state.queued.length > 0 && sid === this.activeSessionId) {
+          const queued = combineQueued(state.queued);
+          state.queued = [];
+          this.scheduleComposerDraftSync(sid);
+          if (queued) {
+            this.restoreToComposer(queued.text, queued.images);
+          }
+        }
+      } else {
+        void this.drainQueue(state);
+      }
     }
     if (effects.planReady) {
       this.reloadOpenPlanTab(effects.planReady.sessionId, effects.planReady.path);
@@ -7630,21 +7644,25 @@ export class WorkspaceController {
    */
   private renderCancelButton(cur: SessionViewState | undefined): void {
     const requested = cur?.cancelRequestedAtMs ?? 0;
-    if (requested === 0) {
-      this.cancelBtn.textContent = CANCEL_LABEL_STOP;
-      this.cancelBtn.disabled = false;
-      this.cancelBtn.title = "Cancel active turn (Esc)";
-      return;
+    let nextLabel = CANCEL_LABEL_STOP;
+    let nextDisabled = false;
+    let nextTitle = "Cancel active turn (Esc)";
+    if (requested > 0 && forceStopAvailable(requested, Date.now())) {
+      nextLabel = CANCEL_LABEL_FORCE;
+      nextDisabled = false;
+      nextTitle = "Stop waiting for this turn (Esc again)";
+    } else if (requested > 0) {
+      nextLabel = CANCEL_LABEL_STOPPING;
+      nextDisabled = true;
+      nextTitle = "Waiting for the turn to stop";
     }
-    if (forceStopAvailable(requested, Date.now())) {
-      this.cancelBtn.textContent = CANCEL_LABEL_FORCE;
-      this.cancelBtn.disabled = false;
-      this.cancelBtn.title = "Stop waiting for this turn (Esc again)";
-      return;
+    setTextIfChanged(this.cancelBtn, nextLabel);
+    if (this.cancelBtn.disabled !== nextDisabled) {
+      this.cancelBtn.disabled = nextDisabled;
     }
-    this.cancelBtn.textContent = CANCEL_LABEL_STOPPING;
-    this.cancelBtn.disabled = true;
-    this.cancelBtn.title = "Waiting for the turn to stop";
+    if (this.cancelBtn.title !== nextTitle) {
+      this.cancelBtn.title = nextTitle;
+    }
   }
 
   /** Shows prompts queued behind the active turn, with Edit and Cancel. */
@@ -7700,13 +7718,20 @@ export class WorkspaceController {
     const isBtw = this.hasBtwComposerIntent();
     this.composerInput.placeholder = this.composerPlaceholderFor(cur);
     this.cancelBtn.hidden = !busy;
-    this.sendBtn.disabled = !cur;
-    this.sendBtn.textContent = !isBtw && (busy || cur?.pendingOpLabel) ? "Queue" : "Send";
-    this.sendBtn.title = isBtw
+    const nextSendDisabled = !cur;
+    if (this.sendBtn.disabled !== nextSendDisabled) {
+      this.sendBtn.disabled = nextSendDisabled;
+    }
+    const nextSendLabel = !isBtw && (busy || cur?.pendingOpLabel) ? "Queue" : "Send";
+    setTextIfChanged(this.sendBtn, nextSendLabel);
+    const nextSendTitle = isBtw
       ? "Ask a side question without interrupting the conversation (Enter)"
       : busy
         ? "Queue this prompt; it runs when the current turn finishes"
         : "Send (Enter)";
+    if (this.sendBtn.title !== nextSendTitle) {
+      this.sendBtn.title = nextSendTitle;
+    }
     this.renderCancelButton(cur);
     this.renderQueuedPill(cur);
 
@@ -7970,9 +7995,11 @@ export class WorkspaceController {
       this.openPopover === "model" ? "true" : "false",
     );
     this.modelTriggerBtn.classList.toggle("is-pending", footer.modelPending);
-    this.modelTriggerBtn.title = footer.modelTitle;
-    this.modelNameSpan.textContent = footer.modelName;
-    this.modelEffortSpan.textContent = footer.modelEffort;
+    if (this.modelTriggerBtn.title !== footer.modelTitle) {
+      this.modelTriggerBtn.title = footer.modelTitle;
+    }
+    setTextIfChanged(this.modelNameSpan, footer.modelName);
+    setTextIfChanged(this.modelEffortSpan, footer.modelEffort);
     this.modelEffortSpan.hidden = footer.modelEffort === "";
     this.modelPendingSpan.hidden = !footer.modelPending;
 
@@ -7981,22 +8008,24 @@ export class WorkspaceController {
       this.openPopover === "prompt" ? "true" : "false",
     );
     this.promptTriggerBtn.classList.toggle("is-pending", footer.promptPending);
-    this.promptTriggerBtn.title = footer.promptTitle;
-    this.promptLabelSpan.textContent = footer.promptLabel;
-    this.promptVariantSpan.textContent = footer.promptVariantBadge;
+    if (this.promptTriggerBtn.title !== footer.promptTitle) {
+      this.promptTriggerBtn.title = footer.promptTitle;
+    }
+    setTextIfChanged(this.promptLabelSpan, footer.promptLabel);
+    setTextIfChanged(this.promptVariantSpan, footer.promptVariantBadge);
     this.promptVariantSpan.hidden = footer.promptVariantBadge === "";
     this.promptPendingSpan.hidden = !footer.promptPending;
 
     const yoloOn = Boolean(cur.handle.yolo);
-    this.yoloBtn.textContent = yoloOn ? "Yolo: ON" : "Yolo";
+    setTextIfChanged(this.yoloBtn, yoloOn ? "Yolo: ON" : "Yolo");
     this.yoloBtn.setAttribute("aria-pressed", yoloOn ? "true" : "false");
 
     const showThinking = effectiveShowThinking(cur);
-    this.thinkingBtn.textContent = showThinking ? "Thinking: ON" : "Thinking";
+    setTextIfChanged(this.thinkingBtn, showThinking ? "Thinking: ON" : "Thinking");
     this.thinkingBtn.setAttribute("aria-pressed", showThinking ? "true" : "false");
 
     const met = formatMetricsSummary(cur.handle.status.metrics);
-    this.metricsEl.textContent = met.text;
+    setTextIfChanged(this.metricsEl, met.text);
     if (met.title) {
       this.metricsEl.title = met.title;
     } else {

@@ -9,7 +9,7 @@ import {
   forceStopAvailable,
 } from "./composer.ts";
 import { confirmAction } from "./confirm.ts";
-import { btn, clearNode, el } from "./dom.ts";
+import { btn, clearNode, el, setTextIfChanged } from "./dom.ts";
 import {
   brailleSpinnerFrame,
   formatToolDisplay,
@@ -548,26 +548,32 @@ export class SideQuestionTab implements PanelBodyTab {
   private syncStopButton(snap: SideQuestionTabSnapshot, nowMs: number): void {
     if (!this.stopBtnEl) return;
     if (!snap.running) {
-      this.stopBtnEl.hidden = true;
-      this.stopBtnEl.disabled = false;
-      this.stopBtnEl.textContent = "Stop";
-      this.stopBtnEl.className = "btn btn-sm btn-outline-warning sag-btw-stop-btn";
+      if (!this.stopBtnEl.hidden) this.stopBtnEl.hidden = true;
+      if (this.stopBtnEl.disabled) this.stopBtnEl.disabled = false;
+      setTextIfChanged(this.stopBtnEl, "Stop");
+      const nextCls = "btn btn-sm btn-outline-warning sag-btw-stop-btn";
+      if (this.stopBtnEl.className !== nextCls) this.stopBtnEl.className = nextCls;
       return;
     }
-    this.stopBtnEl.hidden = false;
+    if (this.stopBtnEl.hidden) this.stopBtnEl.hidden = false;
     const cancelAt = snap.cancelRequestedAtMs || this.localCancelRequestedAtMs;
+    let nextText = "Stop";
+    let nextDisabled = false;
+    let nextClass = "btn btn-sm btn-outline-warning sag-btw-stop-btn";
     if (snap.stopping && forceStopAvailable(cancelAt, nowMs)) {
-      this.stopBtnEl.textContent = "Force Stop";
-      this.stopBtnEl.disabled = false;
-      this.stopBtnEl.className = "btn btn-sm btn-danger sag-btw-stop-btn";
+      nextText = "Force Stop";
+      nextDisabled = false;
+      nextClass = "btn btn-sm btn-danger sag-btw-stop-btn";
     } else if (snap.stopping) {
-      this.stopBtnEl.textContent = "Stopping...";
-      this.stopBtnEl.disabled = true;
-      this.stopBtnEl.className = "btn btn-sm btn-outline-warning sag-btw-stop-btn";
-    } else {
-      this.stopBtnEl.textContent = "Stop";
-      this.stopBtnEl.disabled = false;
-      this.stopBtnEl.className = "btn btn-sm btn-outline-warning sag-btw-stop-btn";
+      nextText = "Stopping...";
+      nextDisabled = true;
+    }
+    setTextIfChanged(this.stopBtnEl, nextText);
+    if (this.stopBtnEl.disabled !== nextDisabled) {
+      this.stopBtnEl.disabled = nextDisabled;
+    }
+    if (this.stopBtnEl.className !== nextClass) {
+      this.stopBtnEl.className = nextClass;
     }
   }
 

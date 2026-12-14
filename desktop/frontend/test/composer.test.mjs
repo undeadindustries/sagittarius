@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import test from "node:test";
+import { setTextIfChanged } from "../src/dom.ts";
 import {
   COMPOSER_MAX_ROWS,
   COMPOSER_MIN_ROWS,
@@ -260,4 +262,54 @@ test("snapshots carry the queue and the abandoned turn while it still runs", () 
   const finished = applySnapshotToSession(st, snap(""));
   assert.equal(finished.abandonedTurnId, "");
   assert.equal(finished.activeTurnId, "");
+});
+
+test("setTextIfChanged preserves child Text node identity when text is unchanged", () => {
+  let child = { nodeValue: "" };
+  let writes = 0;
+  let value = "";
+  const fakeButton = {
+    get firstChild() {
+      return child;
+    },
+    get textContent() {
+      return value;
+    },
+    set textContent(next) {
+      writes++;
+      value = next;
+      // Mirrors DOM spec: assigning textContent replaces child Text nodes.
+      child = { nodeValue: next };
+    },
+  };
+
+  setTextIfChanged(fakeButton, "Stop");
+  const stopNode = fakeButton.firstChild;
+  assert.equal(writes, 1);
+
+  // Repeated 80ms ticks with the same label must not replace the Text node,
+  // otherwise WebKit drops click events between mousedown and mouseup.
+  for (let i = 0; i < 5; i++) {
+    setTextIfChanged(fakeButton, "Stop");
+  }
+  assert.equal(writes, 1);
+  assert.equal(fakeButton.firstChild, stopNode);
+
+  setTextIfChanged(fakeButton, "Stopping…");
+  assert.equal(writes, 2);
+  assert.notEqual(fakeButton.firstChild, stopNode);
+});
+
+test("workspace cancel button and turn_done queue handling guard DOM writes and restore on cancel", () => {
+  const wsSrc = readFileSync(new URL("../src/workspace.ts", import.meta.url), "utf8");
+  assert.match(wsSrc, /setTextIfChanged\(this\.cancelBtn,\s*nextLabel\)/);
+  assert.match(wsSrc, /setTextIfChanged\(this\.sendBtn,\s*nextSendLabel\)/);
+  assert.match(
+    wsSrc,
+    /const wasCancelRequested = ev\.type === "turn_done" && state\.cancelRequestedAtMs > 0;/,
+  );
+  assert.match(
+    wsSrc,
+    /void rpc\.cancel\(cur\.handle\.sessionId,\s*turnId\)\.catch\(\(\) => undefined\);/,
+  );
 });

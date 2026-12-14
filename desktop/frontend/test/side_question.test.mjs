@@ -363,4 +363,10 @@ test("recordDeferredParentBtwTab preserves background-forked tabs for inactive p
     /if\s*\(rec\.sessionView === null && rec\.sessionId !== ""\)\s*\{\s*await this\.hydrateLiveSideQuestion\(rec,\s*\{\s*silent:\s*true\s*\}\);/,
     "copyLatestSideQuestionAnswer must lazily hydrate saved unhydrated Side Questions",
   );
+  const tabSrc = readFileSync(new URL("../src/side_question_tab.ts", import.meta.url), "utf8");
+  assert.match(
+    tabSrc,
+    /setTextIfChanged\(this\.stopBtnEl,\s*nextText\)/,
+    "SideQuestionTab syncStopButton must avoid detaching button Text nodes on spinner ticks",
+  );
 });

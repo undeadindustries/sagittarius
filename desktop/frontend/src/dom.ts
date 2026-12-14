@@ -60,6 +60,19 @@ export function clearNode(node: Element): void {
   }
 }
 
+/**
+ * Sets `node.textContent` only when it differs from `text`. Assigning the same
+ * string unconditionally detaches the existing child `Text` node and inserts a
+ * new one per the DOM spec, which causes WebKit (`WKWebView`) to drop `click`
+ * events if the `Text` node hit by `mousedown` is replaced before `mouseup`
+ * (for example, by an 80 ms spinner interval or streaming render).
+ */
+export function setTextIfChanged(node: Node, text: string): void {
+  if (node.textContent !== text) {
+    node.textContent = text;
+  }
+}
+
 export function formatError(err: unknown): string {
   if (err instanceof Error) {
     return err.message;

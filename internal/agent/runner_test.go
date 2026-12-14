@@ -1002,3 +1002,144 @@ func TestGeneratedTokensForDecode(t *testing.T) {
 		t.Errorf("zero usage estimate = %d, want 20", got)
 	}
 }
+
+type cancelTestTool struct {
+	name      string
+	started   chan struct{}
+	once      sync.Once
+	mu        sync.Mutex
+	callCount int
+}
+
+func (t *cancelTestTool) Name() string               { return t.name }
+func (t *cancelTestTool) Description() string        { return "cancel test tool" }
+func (t *cancelTestTool) RequiresConfirmation() bool { return false }
+func (t *cancelTestTool) Declaration() provider.ToolDeclaration {
+	return provider.ToolDeclaration{Name: t.name}
+}
+func (t *cancelTestTool) Execute(ctx context.Context, _ map[string]any) (map[string]any, error) {
+	t.mu.Lock()
+	t.callCount++
+	t.mu.Unlock()
+	if t.started != nil {
+		t.once.Do(func() { close(t.started) })
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	return map[string]any{"ok": true}, nil
+}
+
+func TestRunTurnCancelDuringMultiToolBatchEndsTurnAndKeepsPairing(t *testing.T) {
+	t.Parallel()
+
+	blockTool := &cancelTestTool{name: "block_tool", started: make(chan struct{})}
+	secondTool := &cancelTestTool{name: "second_tool"}
+
+	gen := &fakeGenerator{
+		batches: [][]provider.StreamResponse{
+			{
+				{
+					ToolCalls: []provider.ToolCall{
+						{ID: "call-1", Name: "block_tool"},
+						{ID: "call-2", Name: "second_tool"},
+					},
+					Done: true,
+				},
+			},
+			{
+				{TextDelta: "recovered after cancel", Done: true},
+			},
+		},
+	}
+
+	ws, err := tools.NewWorkspace(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewWorkspace: %v", err)
+	}
+	reg := tools.NewBuiltinRegistry(ws)
+	reg.Register(blockTool)
+	reg.Register(secondTool)
+
+	runner, err := NewRunner(RunnerConfig{
+		Generator:   gen,
+		Model:       "test-model",
+		WorkDir:     ws.Root(),
+		Interactive: false,
+	})
+	if err != nil {
+		t.Fatalf("NewRunner: %v", err)
+	}
+	runner.SetRegistry(reg)
+
+	ctx, cancel := context.WithCancel(testContext(t))
+	defer cancel()
+
+	events, err := runner.RunTurn(ctx, "run two tools")
+	if err != nil {
+		t.Fatalf("RunTurn(1): %v", err)
+	}
+
+	select {
+	case <-blockTool.started:
+	case <-testContext(t).Done():
+		t.Fatal("timed out waiting for block_tool to start")
+	}
+	cancel()
+
+	var sawCancel bool
+	for ev := range events {
+		if ev.Type == ui.StreamError && errors.Is(ev.Err, context.Canceled) {
+			sawCancel = true
+		}
+	}
+	if !sawCancel {
+		t.Fatal("expected context.Canceled stream error on mid-tool cancel")
+	}
+	if gotCalls := gen.calls(); gotCalls != 1 {
+		t.Fatalf("generator calls after cancel = %d, want 1 (no extra round)", gotCalls)
+	}
+
+	secondTool.mu.Lock()
+	secondCalls := secondTool.callCount
+	secondTool.mu.Unlock()
+	if secondCalls != 0 {
+		t.Fatalf("second_tool ran %d times after cancel, want 0", secondCalls)
+	}
+
+	// Subsequent turn must receive paired FunctionResponses in original call
+	// order so provider APIs never reject orphaned FunctionCalls.
+	events2, err := runner.RunTurn(testContext(t), "continue")
+	if err != nil {
+		t.Fatalf("RunTurn(2): %v", err)
+	}
+	var gotReply strings.Builder
+	for ev := range events2 {
+		if ev.Type == ui.StreamError {
+			t.Fatalf("unexpected Turn 2 StreamError: %v %s", ev.Err, ev.Text)
+		}
+		if ev.Type == ui.StreamTextDelta {
+			gotReply.WriteString(ev.Text)
+		}
+	}
+	if gotReply.String() != "recovered after cancel" {
+		t.Fatalf("Turn 2 reply = %q, want %q", gotReply.String(), "recovered after cancel")
+	}
+
+	req := gen.lastRequest()
+	if req == nil || len(req.Messages) != 4 {
+		t.Fatalf("Turn 2 messages count = %d, want 4", len(req.Messages))
+	}
+	respParts := req.Messages[2].Parts
+	if len(respParts) != 2 {
+		t.Fatalf("Turn 1 paired FunctionResponse count = %d, want 2", len(respParts))
+	}
+	if respParts[0].FunctionResponse == nil || respParts[0].FunctionResponse.CallID != "call-1" {
+		t.Fatalf("respParts[0] = %+v, want call-1", respParts[0].FunctionResponse)
+	}
+	if respParts[1].FunctionResponse == nil || respParts[1].FunctionResponse.CallID != "call-2" {
+		t.Fatalf("respParts[1] = %+v, want call-2", respParts[1].FunctionResponse)
+	}
+	if _, hasErr := respParts[1].FunctionResponse.Response["error"]; !hasErr {
+		t.Fatalf("unstarted call-2 response missing error field: %+v", respParts[1].FunctionResponse.Response)
+	}
+}

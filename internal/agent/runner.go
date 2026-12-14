@@ -1847,6 +1847,7 @@ outerLoop:
 
 			responses, err := r.toolScheduler().Execute(ctx, toolCalls, emit)
 			if err != nil {
+				r.appendFunctionResponses(completeInterruptedToolResponses(toolCalls, responses, err))
 				r.verboseLog.LogError(err)
 				out <- ui.StreamEvent{Type: ui.StreamError, Err: err}
 				return
@@ -3547,6 +3548,60 @@ func (r *Runner) appendModelParts(
 	if r.sessionRecorder != nil {
 		r.sessionRecorder.RecordModelMessage(text, toolCalls, telemetry...)
 	}
+}
+
+// completeInterruptedToolResponses returns one FunctionResponse per call in
+// calls' exact order (AD-052). Completed calls keep their partial results;
+// interrupted or unstarted calls receive a synthetic error response so the
+// model's FunctionCall message in history stays paired across providers.
+func completeInterruptedToolResponses(
+	calls []provider.ToolCall,
+	partial []provider.FunctionResponse,
+	cause error,
+) []provider.FunctionResponse {
+	if len(calls) == 0 {
+		return nil
+	}
+	byID := make(map[string]provider.FunctionResponse, len(partial))
+	byName := make(map[string]provider.FunctionResponse, len(partial))
+	for _, resp := range partial {
+		if resp.CallID != "" {
+			if _, exists := byID[resp.CallID]; !exists {
+				byID[resp.CallID] = resp
+			}
+			continue
+		}
+		if resp.Name != "" {
+			if _, exists := byName[resp.Name]; !exists {
+				byName[resp.Name] = resp
+			}
+		}
+	}
+	msg := "tool execution canceled by user"
+	if cause != nil && !errors.Is(cause, context.Canceled) {
+		msg = cause.Error()
+	}
+	out := make([]provider.FunctionResponse, 0, len(calls))
+	for _, call := range calls {
+		if call.ID != "" {
+			if resp, ok := byID[call.ID]; ok {
+				out = append(out, resp)
+				continue
+			}
+		} else if call.Name != "" {
+			if resp, ok := byName[call.Name]; ok {
+				delete(byName, call.Name)
+				out = append(out, resp)
+				continue
+			}
+		}
+		out = append(out, provider.FunctionResponse{
+			Name:     call.Name,
+			CallID:   call.ID,
+			Response: map[string]any{"error": msg},
+		})
+	}
+	return out
 }
 
 func (r *Runner) appendFunctionResponses(responses []provider.FunctionResponse) {

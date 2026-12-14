@@ -138,10 +138,9 @@ func (d *dispatchTaskStub) Execute(ctx context.Context, args map[string]any) (ma
 }
 
 // TestPerChildCancelParentStillPropagates: canceling the parent context (turn
-// cancel) still reaches the child as plain context.Canceled — never the
-// per-child sentinel — and the slot carries the error. (Execute converts tool
-// errors into error slots rather than failing the batch; the turn ends when
-// the next round's request fails on the canceled context.)
+// cancel) reaches the child as plain context.Canceled — never the per-child
+// sentinel — and propagates out of Execute so the turn ends without running
+// remaining tools.
 func TestPerChildCancelParentStillPropagates(t *testing.T) {
 	t.Parallel()
 
@@ -155,23 +154,116 @@ func TestPerChildCancelParentStillPropagates(t *testing.T) {
 		WithSubagentCancelRegistry(func(string, context.CancelCauseFunc) func() { return func() {} }))
 
 	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan []provider.FunctionResponse, 1)
+	type outcome struct {
+		responses []provider.FunctionResponse
+		err       error
+	}
+	done := make(chan outcome, 1)
 	go func() {
-		responses, _ := s.Execute(ctx, []provider.ToolCall{
+		responses, err := s.Execute(ctx, []provider.ToolCall{
 			{ID: "a", Name: TaskToolName, Args: map[string]any{"which": "blocking"}},
 		}, func(ui.StreamEvent) {})
-		done <- responses
+		done <- outcome{responses, err}
 	}()
 	<-blocking.started
 	cancel()
-	responses := <-done
+	got := <-done
+	if !errors.Is(got.err, context.Canceled) {
+		t.Errorf("Execute err = %v, want context.Canceled", got.err)
+	}
 	if !errors.Is(blocking.cause, context.Canceled) {
 		t.Errorf("cause = %v, want plain context.Canceled for a turn cancel", blocking.cause)
 	}
 	if errors.Is(blocking.cause, ErrSubagentCanceledByUser) {
 		t.Error("a turn cancel must not masquerade as a user cancel of one child")
 	}
-	if len(responses) != 1 || responses[0].Response["error"] == nil {
-		t.Errorf("responses = %+v, want one error slot", responses)
+	if len(got.responses) != 1 || got.responses[0].Response["error"] == nil {
+		t.Errorf("responses = %+v, want one error slot", got.responses)
+	}
+}
+
+type simpleBlockingTool struct {
+	name    string
+	started chan struct{}
+	ran     *bool
+	mu      sync.Mutex
+}
+
+func (t *simpleBlockingTool) Name() string               { return t.name }
+func (t *simpleBlockingTool) Description() string        { return "test tool" }
+func (t *simpleBlockingTool) RequiresConfirmation() bool { return false }
+func (t *simpleBlockingTool) Declaration() provider.ToolDeclaration {
+	return provider.ToolDeclaration{Name: t.name}
+}
+func (t *simpleBlockingTool) Execute(ctx context.Context, _ map[string]any) (map[string]any, error) {
+	t.mu.Lock()
+	if t.ran != nil {
+		*t.ran = true
+	}
+	t.mu.Unlock()
+	if t.started != nil {
+		close(t.started)
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	return map[string]any{"ok": true}, nil
+}
+
+// TestTurnCancelStopsRemainingSequentialTools proves that canceling a parent
+// context during a sequential tool aborts the batch immediately without starting
+// later tools in the same round.
+func TestTurnCancelStopsRemainingSequentialTools(t *testing.T) {
+	t.Parallel()
+
+	first := &simpleBlockingTool{name: "probe_block", started: make(chan struct{})}
+	secondRan := false
+	second := &simpleBlockingTool{name: "probe_next", ran: &secondRan}
+	registry := &Registry{
+		byName: map[string]Tool{
+			first.Name():  first,
+			second.Name(): second,
+		},
+		aliases: map[string]string{},
+	}
+	s := NewScheduler(registry, Policy{}, false, nil, nil)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	type outcome struct {
+		responses []provider.FunctionResponse
+		err       error
+	}
+	done := make(chan outcome, 1)
+	var eventsMu sync.Mutex
+	var events []ui.StreamEvent
+	go func() {
+		responses, err := s.Execute(ctx, []provider.ToolCall{
+			{ID: "c1", Name: first.Name()},
+			{ID: "c2", Name: second.Name()},
+		}, func(ev ui.StreamEvent) {
+			eventsMu.Lock()
+			events = append(events, ev)
+			eventsMu.Unlock()
+		})
+		done <- outcome{responses, err}
+	}()
+
+	<-first.started
+	cancel()
+	got := <-done
+	if !errors.Is(got.err, context.Canceled) {
+		t.Fatalf("Execute err = %v, want context.Canceled", got.err)
+	}
+	second.mu.Lock()
+	ran := secondRan
+	second.mu.Unlock()
+	if ran {
+		t.Fatal("trailing tool executed despite turn cancel")
+	}
+	eventsMu.Lock()
+	defer eventsMu.Unlock()
+	for _, ev := range events {
+		if ev.ToolCallID == "c2" {
+			t.Fatalf("unexpected stream event for unstarted call c2: %+v", ev)
+		}
 	}
 }

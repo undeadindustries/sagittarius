@@ -299,6 +299,9 @@ func (s *Scheduler) Execute(
 			continue
 		}
 		eg.Go(func() error {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 			// Each subagent gets its own cancel scope so the TUI can stop one
 			// child without cancelling its siblings or the parent's turn
 			// (AD-154). The cause distinguishes a user-cancel from a turn
@@ -315,23 +318,26 @@ func (s *Scheduler) Execute(
 				}
 			}
 			resp, err := s.executeOne(callCtx, call, emit, &approvalTimedOut)
+			if resp != nil {
+				responses[i] = *resp
+			}
 			if err != nil {
 				// A child that dies must not throw away the work its siblings
 				// already committed to disk. Record the failure in that child's
-				// own slot and let the rest of the batch finish. Cancellation
-				// is different: nothing is running any more, so it propagates.
+				// own slot and let the rest of the batch finish. Parent-turn
+				// cancellation is different: nothing is running any more, so
+				// it propagates immediately and halts the batch.
 				if ctx.Err() != nil {
 					return err
 				}
-				emit(ui.StreamEvent{
-					Type: ui.StreamToolResult, ToolName: call.Name, ToolCallID: call.ID,
-					Text: err.Error(), IsError: true,
-				})
-				responses[i] = *errorResponseFromErr(call, err)
+				if resp == nil {
+					emit(ui.StreamEvent{
+						Type: ui.StreamToolResult, ToolName: call.Name, ToolCallID: call.ID,
+						Text: err.Error(), IsError: true,
+					})
+					responses[i] = *errorResponseFromErr(call, err)
+				}
 				return nil
-			}
-			if resp != nil {
-				responses[i] = *resp
 			}
 			return nil
 		})
@@ -369,12 +375,15 @@ func (s *Scheduler) Execute(
 		if IsSubagentTool(call.Name) {
 			continue
 		}
-		resp, err := s.executeOne(ctx, call, emit, &approvalTimedOut)
-		if err != nil {
+		if err := ctx.Err(); err != nil {
 			return filterValidResponses(responses), err
 		}
+		resp, err := s.executeOne(ctx, call, emit, &approvalTimedOut)
 		if resp != nil {
 			responses[i] = *resp
+		}
+		if err != nil {
+			return filterValidResponses(responses), err
 		}
 	}
 
@@ -807,7 +816,11 @@ func (s *Scheduler) executeOne(
 			batchTimedOut.Store(true)
 		}
 		emitErr(execErr.Error())
-		return errorResponseFromErr(call, execErr), nil
+		resp := errorResponseFromErr(call, execErr)
+		if ctx.Err() != nil {
+			return resp, ctx.Err()
+		}
+		return resp, nil
 	}
 
 	if snapAbs != "" {
