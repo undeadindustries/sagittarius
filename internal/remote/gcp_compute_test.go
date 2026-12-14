@@ -1,0 +1,267 @@
+package remote
+
+import (
+	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"encoding/json"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+
+	"golang.org/x/crypto/ssh"
+	"golang.org/x/crypto/ssh/knownhosts"
+
+	"github.com/undeadindustries/sagittarius/internal/config"
+)
+
+func testPublicKey(t *testing.T) ssh.PublicKey {
+	t.Helper()
+	pub, _, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pk, err := ssh.NewPublicKey(pub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return pk
+}
+
+func TestGCEResolverZoneDiscoveryAndOSLogin(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("SAGITTARIUS_HOME", home)
+	t.Setenv("HOME", home)
+
+	var (
+		mu             sync.Mutex
+		importedKeyReq map[string]any
+		importedParent string
+	)
+
+	computeSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/projects/example-proj-123/aggregated/instances":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"items": map[string]any{
+					"zones/us-central1-c": map[string]any{
+						"instances": []map[string]any{
+							{
+								"id":   "42424242",
+								"name": "worker-vm-01",
+								"zone": "https://www.googleapis.com/compute/v1/projects/example-proj-123/zones/us-central1-c",
+								"networkInterfaces": []map[string]any{
+									{"name": "nic0"},
+								},
+								"metadata": map[string]any{
+									"items": []map[string]any{
+										{"key": "enable-oslogin", "value": "TRUE"},
+										{"key": "enable-guest-attributes", "value": "true"},
+									},
+								},
+							},
+						},
+					},
+				},
+			})
+		case "/projects/example-proj-123":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"name": "example-proj-123",
+			})
+		case "/projects/example-proj-123/zones/us-central1-c/instances/worker-vm-01/getGuestAttributes":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"queryValue": map[string]any{
+					"items": []map[string]any{},
+				},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer computeSrv.Close()
+
+	oslSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		mu.Lock()
+		importedParent = r.URL.Path
+		_ = json.NewDecoder(r.Body).Decode(&importedKeyReq)
+		mu.Unlock()
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"loginProfile": map[string]any{
+				"name": "alice@example.com",
+				"posixAccounts": []map[string]any{
+					{"username": "alice_example_com", "primary": true},
+				},
+			},
+		})
+	}))
+	defer oslSrv.Close()
+
+	tp := NewGCPTokenProvider()
+	tp.storeCache(gcpTokenCacheKey(&config.GCPIAPConfig{Account: "alice@example.com"}), cachedGCPToken{
+		token: "test-token",
+		email: "alice@example.com",
+	})
+
+	resolver := NewGCEResolver(tp)
+	resolver.computeEndpoint = computeSrv.URL + "/"
+	resolver.osloginEndpoint = oslSrv.URL + "/"
+
+	res, err := resolver.Resolve(context.Background(), &config.GCPIAPConfig{
+		Project:  "example-proj-123",
+		Instance: "worker-vm-01",
+		Account:  "alice@example.com",
+	})
+	if err != nil {
+		t.Fatalf("Resolve failed: %v", err)
+	}
+	if res.Zone != "us-central1-c" {
+		t.Fatalf("Zone = %q, want us-central1-c", res.Zone)
+	}
+	if !res.OSLoginEnabled || res.SSHUser != "alice_example_com" {
+		t.Fatalf("OSLogin = %v user=%q, want true / alice_example_com", res.OSLoginEnabled, res.SSHUser)
+	}
+	if len(res.Signers) == 0 {
+		t.Fatal("expected generated ed25519 signer")
+	}
+	if !strings.Contains(importedParent, "users/alice@example.com") {
+		t.Fatalf("OS Login import path = %q", importedParent)
+	}
+	mu.Lock()
+	hasExp := importedKeyReq["expirationTimeUsec"] != nil
+	mu.Unlock()
+	if !hasExp {
+		t.Fatal("expected expirationTimeUsec on OS Login importSshPublicKey")
+	}
+}
+
+func TestGCEResolverMetadataPushAndHostKeyVerification(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("SAGITTARIUS_HOME", home)
+	t.Setenv("HOME", home)
+
+	var (
+		mu             sync.Mutex
+		pushedMetadata map[string]any
+	)
+
+	computeSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/projects/example-proj-123/zones/us-west1-a/instances/legacy-vm":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id":   "777888999",
+				"name": "legacy-vm",
+				"zone": "https://www.googleapis.com/compute/v1/projects/example-proj-123/zones/us-west1-a",
+				"metadata": map[string]any{
+					"fingerprint": "fp-1",
+					"items": []map[string]any{
+						{"key": "ssh-keys", "value": "existing:ssh-ed25519 AAAAold existing"},
+					},
+				},
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/projects/example-proj-123":
+			_ = json.NewEncoder(w).Encode(map[string]any{"name": "example-proj-123"})
+		case r.Method == http.MethodPost && r.URL.Path == "/projects/example-proj-123/zones/us-west1-a/instances/legacy-vm/setMetadata":
+			mu.Lock()
+			_ = json.NewDecoder(r.Body).Decode(&pushedMetadata)
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]any{"name": "op-1"})
+		case r.Method == http.MethodPost && r.URL.Path == "/projects/example-proj-123/zones/us-west1-a/operations/op-1/wait":
+			_ = json.NewEncoder(w).Encode(map[string]any{"status": "DONE"})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer computeSrv.Close()
+
+	tp := NewGCPTokenProvider()
+	tp.storeCache(gcpTokenCacheKey(&config.GCPIAPConfig{Account: "bob@example.com"}), cachedGCPToken{
+		token: "tok",
+		email: "bob@example.com",
+	})
+	resolver := NewGCEResolver(tp)
+	resolver.computeEndpoint = computeSrv.URL + "/"
+
+	cfg := &config.GCPIAPConfig{
+		Project:  "example-proj-123",
+		Zone:     "us-west1-a",
+		Instance: "legacy-vm",
+		Account:  "bob@example.com",
+		SSHUser:  "bob",
+	}
+	res, err := resolver.Resolve(context.Background(), cfg)
+	if err != nil {
+		t.Fatalf("Resolve failed: %v", err)
+	}
+	if res.OSLoginEnabled || res.SSHUser != "bob" {
+		t.Fatalf("unexpected resolved posture: %+v", res)
+	}
+
+	if err := resolver.PushExpiringInstanceSSHKey(context.Background(), cfg, res); err != nil {
+		t.Fatalf("PushExpiringInstanceSSHKey failed: %v", err)
+	}
+	mu.Lock()
+	rawItems, _ := pushedMetadata["items"].([]any)
+	mu.Unlock()
+	if len(rawItems) == 0 {
+		t.Fatal("expected metadata items in setMetadata")
+	}
+	firstItem := rawItems[0].(map[string]any)
+	valStr, _ := firstItem["value"].(string)
+	if !strings.Contains(valStr, "existing:ssh-ed25519") || !strings.Contains(valStr, "bob:ssh-ed25519") || !strings.Contains(valStr, "google-ssh") {
+		t.Fatalf("ssh-keys value missing existing or google-ssh entry: %q", valStr)
+	}
+
+	// Host key callback tests:
+	// 1. Guest attributes takes precedence and rejects mismatch.
+	goodKey := testPublicKey(t)
+	badKey := testPublicKey(t)
+	resWithGuest := *res
+	resWithGuest.GuestHostKeys = []ssh.PublicKey{goodKey}
+	cbGuest := resolver.HostKeyCallback(&resWithGuest)
+	addr := &net.TCPAddr{IP: net.ParseIP("127.0.0.1"), Port: 22}
+	if err := cbGuest("compute.777888999:22", addr, goodKey); err != nil {
+		t.Fatalf("guest key verify failed: %v", err)
+	}
+	if err := cbGuest("compute.777888999:22", addr, badKey); err == nil {
+		t.Fatal("expected mismatch against guest attributes key")
+	}
+
+	// 2. TOFU persistence in ~/.sagittarius/ssh/gcp_known_hosts accepts first key and rejects key swap.
+	cbTOFU := resolver.HostKeyCallback(res)
+	if err := cbTOFU("compute.777888999:22", addr, goodKey); err != nil {
+		t.Fatalf("initial TOFU failed: %v", err)
+	}
+	if err := cbTOFU("compute.777888999:22", addr, goodKey); err != nil {
+		t.Fatalf("repeat TOFU failed: %v", err)
+	}
+	if err := cbTOFU("compute.777888999:22", addr, badKey); err == nil {
+		t.Fatal("expected hard failure on changed host key for same compute.<id>")
+	}
+
+	// 3. Existing ~/.ssh/google_compute_known_hosts is honored read-only.
+	if err := os.MkdirAll(filepath.Join(home, ".ssh"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	otherKey := testPublicKey(t)
+	gceRes := *res
+	gceRes.InstanceID = "555666777"
+	line := knownhosts.Line([]string{"compute.555666777"}, otherKey)
+	if err := os.WriteFile(filepath.Join(home, ".ssh", "google_compute_known_hosts"), []byte(line+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cbGCE := resolver.HostKeyCallback(&gceRes)
+	if err := cbGCE("compute.555666777:22", addr, otherKey); err != nil {
+		t.Fatalf("google_compute_known_hosts verification failed: %v", err)
+	}
+	if err := cbGCE("compute.555666777:22", addr, badKey); err == nil {
+		t.Fatal("expected mismatch against google_compute_known_hosts")
+	}
+}

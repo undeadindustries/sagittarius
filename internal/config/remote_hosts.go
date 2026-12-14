@@ -3,11 +3,17 @@ package config
 import (
 	"encoding/json"
 	"fmt"
+	"regexp"
 	"sort"
 	"strings"
 )
 
 const (
+	// TransportSSH connects via OpenSSH (`ssh` / ControlMaster).
+	TransportSSH = "ssh"
+	// TransportGCPIAP connects natively in-process via Google Cloud IAP TCP
+	// forwarding (WebSocket relay) and in-process SSH.
+	TransportGCPIAP = "gcp-iap"
 	// ProvisioningAsk prompts before installing or upgrading sagittarius on a remote host.
 	ProvisioningAsk = "ask"
 	// ProvisioningNever disables remote binary installation for a host profile.
@@ -37,12 +43,79 @@ func (c BrainRemoteConfig) HasValidConsent() bool {
 	return c.Enabled && strings.TrimSpace(c.ConsentedAt) != "" && c.ConsentVersion >= CurrentBrainRemoteConsentVersion
 }
 
-// RemoteHostProfile configures an SSH remote host in global settings.json under
-// top-level "remoteHosts". Secrets are never stored here; authentication is
-// delegated to the system ssh client and ssh-agent.
+// GCPIAPConfig configures a native Google Cloud Identity-Aware Proxy (IAP) TCP
+// forwarding SSH tunnel to a Compute Engine VM without shelling out to gcloud.
+type GCPIAPConfig struct {
+	Project         string `json:"project"`
+	Zone            string `json:"zone,omitempty"`
+	Instance        string `json:"instance"`
+	Account         string `json:"account,omitempty"`
+	SSHUser         string `json:"sshUser,omitempty"`
+	NIC             string `json:"nic,omitempty"`
+	CredentialsFile string `json:"credentialsFile,omitempty"`
+}
+
+var (
+	gcpProjectRe  = regexp.MustCompile(`^[a-z][a-z0-9-]{4,28}[a-z0-9]$|^[A-Za-z0-9._:-]+$`)
+	gcpZoneRe     = regexp.MustCompile(`^[a-z0-9-]+$`)
+	gcpInstanceRe = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]*[a-z0-9])?$`)
+	gcpNICRe      = regexp.MustCompile(`^[a-zA-Z0-9_-]+$`)
+)
+
+// ValidateGCPIAPConfig checks that cfg identifies a valid GCP Compute Engine
+// instance without path traversal, whitespace, control characters, or URL
+// query injection.
+func ValidateGCPIAPConfig(cfg *GCPIAPConfig) error {
+	if cfg == nil {
+		return fmt.Errorf("gcp-iap configuration is required")
+	}
+	project := strings.TrimSpace(cfg.Project)
+	if project == "" || strings.Contains(project, "..") || strings.ContainsAny(project, " \t\r\n/?#&") || !gcpProjectRe.MatchString(project) {
+		return fmt.Errorf("invalid gcp-iap project %q", cfg.Project)
+	}
+	instance := strings.TrimSpace(cfg.Instance)
+	if instance == "" || len(instance) > 63 || !gcpInstanceRe.MatchString(instance) {
+		return fmt.Errorf("invalid gcp-iap instance %q", cfg.Instance)
+	}
+	if zone := strings.TrimSpace(cfg.Zone); zone != "" {
+		if strings.Contains(zone, "..") || !gcpZoneRe.MatchString(zone) {
+			return fmt.Errorf("invalid gcp-iap zone %q", cfg.Zone)
+		}
+	}
+	if nic := strings.TrimSpace(cfg.NIC); nic != "" {
+		if !gcpNICRe.MatchString(nic) {
+			return fmt.Errorf("invalid gcp-iap nic %q", cfg.NIC)
+		}
+	}
+	if acc := strings.TrimSpace(cfg.Account); acc != "" {
+		if strings.ContainsAny(acc, " \t\r\n\x00/?#") || !strings.Contains(acc, "@") {
+			return fmt.Errorf("invalid gcp-iap account %q", cfg.Account)
+		}
+	}
+	if user := strings.TrimSpace(cfg.SSHUser); user != "" {
+		if strings.ContainsAny(user, " \t\r\n\x00:") || strings.HasPrefix(user, "-") {
+			return fmt.Errorf("invalid gcp-iap sshUser %q", cfg.SSHUser)
+		}
+	}
+	if credsFile := strings.TrimSpace(cfg.CredentialsFile); credsFile != "" {
+		if strings.ContainsRune(credsFile, 0) {
+			return fmt.Errorf("invalid gcp-iap credentialsFile")
+		}
+	}
+	return nil
+}
+
+// RemoteHostProfile configures a remote host in global settings.json under
+// top-level "remoteHosts". Secrets are never stored here; SSH authentication is
+// delegated to ssh/ssh-agent and GCP IAP authentication uses OAuth2/ADC/Keychain.
 type RemoteHostProfile struct {
-	// SSH is the ssh destination ("[user@]host" or ~/.ssh/config Host alias).
-	SSH string `json:"ssh"`
+	// Transport is "ssh" (default) or "gcp-iap".
+	Transport string `json:"transport,omitempty"`
+	// SSH is the ssh destination ("[user@]host" or ~/.ssh/config Host alias)
+	// when Transport is "ssh".
+	SSH string `json:"ssh,omitempty"`
+	// IAP configures native Google Cloud IAP tunneling when Transport is "gcp-iap".
+	IAP *GCPIAPConfig `json:"iap,omitempty"`
 	// Port optionally overrides the SSH port when > 0.
 	Port int `json:"port,omitempty"`
 	// Label is an optional human-friendly display name in the UI.
@@ -62,6 +135,32 @@ type RemoteHostProfile struct {
 	// Settings holds optional per-host settings overrides layered between
 	// client global settings and remote project .sagittarius/settings.json.
 	Settings json.RawMessage `json:"settings,omitempty"`
+}
+
+// EffectiveTransport returns "gcp-iap" when configured, otherwise "ssh".
+func (p RemoteHostProfile) EffectiveTransport() string {
+	if strings.EqualFold(strings.TrimSpace(p.Transport), TransportGCPIAP) || (strings.TrimSpace(p.Transport) == "" && p.IAP != nil && strings.TrimSpace(p.SSH) == "") {
+		return TransportGCPIAP
+	}
+	return TransportSSH
+}
+
+// IsGCPIAP reports whether p connects via native Google Cloud IAP.
+func (p RemoteHostProfile) IsGCPIAP() bool {
+	return p.EffectiveTransport() == TransportGCPIAP
+}
+
+// TargetSummary returns a concise human-readable connection target for logs and
+// error messages without exposing credentials.
+func (p RemoteHostProfile) TargetSummary() string {
+	if p.IsGCPIAP() && p.IAP != nil {
+		zone := strings.TrimSpace(p.IAP.Zone)
+		if zone == "" {
+			zone = "auto"
+		}
+		return fmt.Sprintf("iap://%s/%s/%s", strings.TrimSpace(p.IAP.Project), zone, strings.TrimSpace(p.IAP.Instance))
+	}
+	return strings.TrimSpace(p.SSH)
 }
 
 // EffectiveProvisioning returns "never" or "auto" when configured, otherwise
@@ -104,9 +203,44 @@ func (s *Settings) SetRemoteHost(id string, profile RemoteHostProfile) error {
 	if strings.ContainsAny(id, " \t\n/\\") || strings.Contains(id, "..") {
 		return fmt.Errorf("remote host id %q contains invalid characters", id)
 	}
-	profile.SSH = strings.TrimSpace(profile.SSH)
-	if profile.SSH == "" {
-		return fmt.Errorf("remote host %q requires an ssh destination", id)
+	switch {
+	case profile.Transport == "" || strings.EqualFold(strings.TrimSpace(profile.Transport), TransportSSH):
+		if profile.IAP != nil && strings.TrimSpace(profile.SSH) == "" && strings.TrimSpace(profile.Transport) == "" {
+			profile.Transport = TransportGCPIAP
+		} else {
+			profile.Transport = TransportSSH
+		}
+	case strings.EqualFold(strings.TrimSpace(profile.Transport), TransportGCPIAP):
+		profile.Transport = TransportGCPIAP
+	default:
+		return fmt.Errorf("remote host %q transport must be %q or %q", id, TransportSSH, TransportGCPIAP)
+	}
+	if profile.Transport == TransportGCPIAP {
+		if profile.IAP == nil {
+			return fmt.Errorf("remote host %q with transport %q requires iap config", id, TransportGCPIAP)
+		}
+		cleaned := *profile.IAP
+		cleaned.Project = strings.TrimSpace(cleaned.Project)
+		cleaned.Zone = strings.TrimSpace(cleaned.Zone)
+		cleaned.Instance = strings.TrimSpace(cleaned.Instance)
+		cleaned.Account = strings.TrimSpace(cleaned.Account)
+		cleaned.SSHUser = strings.TrimSpace(cleaned.SSHUser)
+		cleaned.NIC = strings.TrimSpace(cleaned.NIC)
+		cleaned.CredentialsFile = strings.TrimSpace(cleaned.CredentialsFile)
+		if err := ValidateGCPIAPConfig(&cleaned); err != nil {
+			return fmt.Errorf("remote host %q: %w", id, err)
+		}
+		profile.IAP = &cleaned
+		profile.SSH = ""
+	} else {
+		profile.SSH = strings.TrimSpace(profile.SSH)
+		if profile.SSH == "" {
+			return fmt.Errorf("remote host %q requires an ssh destination", id)
+		}
+		profile.IAP = nil
+		if profile.Transport == TransportSSH {
+			profile.Transport = ""
+		}
 	}
 	if prov := strings.TrimSpace(profile.Provisioning); prov != "" &&
 		!strings.EqualFold(prov, ProvisioningAsk) && !strings.EqualFold(prov, ProvisioningNever) &&

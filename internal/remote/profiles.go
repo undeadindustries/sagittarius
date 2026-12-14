@@ -23,14 +23,18 @@ type ResolvedTarget struct {
 	Ephemeral bool
 }
 
-// ParseSSHTarget resolves a `--ssh <host-or-profile>[:<abs-path>]` specification
-// against settings' configured `remoteHosts`. When `<host>` is not yet saved in
-// settings, an ephemeral profile with `SSH: <host>` and a sanitized HostID is
-// synthesized so ad-hoc `sagittarius --ssh user@box:/repo` works immediately.
+// ParseSSHTarget resolves a `--ssh <host-or-profile>[:<abs-path>]` or ad-hoc
+// `iap://[account@]project/[zone/]instance:<abs-path>` specification against
+// settings' configured `remoteHosts`. When `<host>` is not yet saved in
+// settings, an ephemeral profile is synthesized so ad-hoc `--ssh` works
+// immediately.
 func ParseSSHTarget(spec string, settings *config.Settings) (ResolvedTarget, error) {
 	raw := strings.TrimSpace(spec)
 	if raw == "" {
 		return ResolvedTarget{}, fmt.Errorf("ssh target is required (expected <host>:<abs-path>)")
+	}
+	if strings.HasPrefix(raw, "iap://") {
+		return parseAdHocIAPTarget(raw)
 	}
 
 	hostPart, pathPart, hasColon := strings.Cut(raw, ":")
@@ -78,6 +82,54 @@ func ParseSSHTarget(spec string, settings *config.Settings) (ResolvedTarget, err
 		Workspace: ws,
 		Profile: config.RemoteHostProfile{
 			SSH: hostPart,
+		},
+		Ephemeral: true,
+	}, nil
+}
+
+// parseAdHocIAPTarget parses `iap://[account@]project/[zone/]instance:/abs/path`.
+func parseAdHocIAPTarget(raw string) (ResolvedTarget, error) {
+	body := strings.TrimPrefix(raw, "iap://")
+	targetPart, pathPart, hasColon := strings.Cut(body, ":")
+	targetPart = strings.TrimSpace(targetPart)
+	pathPart = strings.TrimSpace(pathPart)
+	if !hasColon || pathPart == "" {
+		return ResolvedTarget{}, fmt.Errorf("invalid iap --ssh target %q: expected iap://[account@]project/[zone/]instance:/abs/path", raw)
+	}
+	var account string
+	if atIdx := strings.LastIndexByte(targetPart, '@'); atIdx >= 0 {
+		account = strings.TrimSpace(targetPart[:atIdx])
+		targetPart = strings.TrimSpace(targetPart[atIdx+1:])
+	}
+	segs := strings.Split(strings.Trim(targetPart, "/"), "/")
+	var project, zone, instance string
+	switch len(segs) {
+	case 2:
+		project, instance = segs[0], segs[1]
+	case 3:
+		project, zone, instance = segs[0], segs[1], segs[2]
+	default:
+		return ResolvedTarget{}, fmt.Errorf("invalid iap --ssh target %q: expected iap://[account@]project/[zone/]instance:/abs/path", raw)
+	}
+	iapCfg := &config.GCPIAPConfig{
+		Project:  project,
+		Zone:     zone,
+		Instance: instance,
+		Account:  account,
+	}
+	if err := config.ValidateGCPIAPConfig(iapCfg); err != nil {
+		return ResolvedTarget{}, fmt.Errorf("invalid iap --ssh target %q: %w", raw, err)
+	}
+	hostID := DeriveHostID(instance)
+	ws, err := storage.NewRemoteWorkspace(hostID, pathPart)
+	if err != nil {
+		return ResolvedTarget{}, err
+	}
+	return ResolvedTarget{
+		Workspace: ws,
+		Profile: config.RemoteHostProfile{
+			Transport: config.TransportGCPIAP,
+			IAP:       iapCfg,
 		},
 		Ephemeral: true,
 	}, nil

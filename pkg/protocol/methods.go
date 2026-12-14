@@ -120,12 +120,13 @@ const (
 	MethodBgProcOutput = "bgproc/output"
 	MethodBgProcKill   = "bgproc/kill"
 
-	MethodRemoteList      = "remote/list"
-	MethodRemoteSave      = "remote/save"
-	MethodRemoteRemove    = "remote/remove"
-	MethodRemoteTest      = "remote/test"
-	MethodRemoteProvision = "remote/provision"
-	MethodRemoteBrowse    = "remote/browse"
+	MethodRemoteList             = "remote/list"
+	MethodRemoteSave             = "remote/save"
+	MethodRemoteRemove           = "remote/remove"
+	MethodRemoteTest             = "remote/test"
+	MethodRemoteProvision        = "remote/provision"
+	MethodRemoteBrowse           = "remote/browse"
+	MethodRemoteImportComputeINI = "remote/importComputeIni"
 	// MethodRemoteAcceptSkew records, for the daemon's lifetime, that the user
 	// chose to keep an outdated remote binary for host id instead of updating.
 	MethodRemoteAcceptSkew = "remote/acceptSkew"

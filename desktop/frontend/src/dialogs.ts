@@ -26,6 +26,7 @@ import {
 import {
   ADD_SSH_HOST_VALUE,
   addSshHostOption,
+  formatRemoteHostTarget,
   remotePathSource,
   renderInlineAddHostForm,
   renderInlineRemoteFolderPicker,
@@ -1450,7 +1451,10 @@ export class DialogController {
       hostSel.append(
         el("option", { text: isMac ? "Local (this Mac)" : "Local (this computer)", attrs: { value: "" } }),
         ...hosts.map((h) =>
-          el("option", { text: `SSH: ${h.label || h.id} (${h.ssh})`, attrs: { value: h.id } }),
+          el("option", {
+            text: `${h.transport === "gcp-iap" ? "IAP" : "SSH"}: ${h.label || h.id} (${formatRemoteHostTarget(h)})`,
+            attrs: { value: h.id },
+          }),
         ),
         addSshHostOption(),
       );

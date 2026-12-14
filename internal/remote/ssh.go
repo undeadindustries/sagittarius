@@ -14,6 +14,10 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"golang.org/x/crypto/ssh"
+
+	"github.com/undeadindustries/sagittarius/internal/config"
 )
 
 const (
@@ -145,9 +149,11 @@ func BuildRemoteBridgeCommand(proxyPath string, extraArgs ...string) (string, er
 	), nil
 }
 
-// SSHDialOptions configures one `ssh` subprocess invocation.
+// SSHDialOptions configures one SSH transport invocation (OpenSSH subprocess
+// or in-process GCP IAP SSH session).
 type SSHDialOptions struct {
 	Destination   string
+	IAP           *config.GCPIAPConfig
 	Port          int
 	RemoteCommand string
 	BatchMode     bool
@@ -237,10 +243,12 @@ func resolveSSHBinary(override string) string {
 	return "ssh"
 }
 
-// SSHStream wraps a live `ssh` child process as an io.ReadWriteCloser suitable
-// for jsonrpc.New / toolhost.Connect, capturing bounded stderr diagnostics.
+// SSHStream wraps a live `ssh` child process or an in-process *ssh.Session
+// as an io.ReadWriteCloser suitable for jsonrpc.New / toolhost.Connect,
+// capturing bounded stderr diagnostics.
 type SSHStream struct {
 	cmd       *exec.Cmd
+	sess      *ssh.Session
 	stdin     io.WriteCloser
 	stdout    io.ReadCloser
 	stderr    *ringBuffer
@@ -250,9 +258,13 @@ type SSHStream struct {
 	waitErr   error
 }
 
-// StartSSH spawns `ssh` with scrubbed environment variables and returns its
-// bidirectional stdio stream.
+// StartSSH spawns `ssh` with scrubbed environment variables (or opens an
+// in-process SSH session over Google Cloud IAP when opts.IAP != nil) and
+// returns its bidirectional stdio stream.
 func StartSSH(ctx context.Context, opts SSHDialOptions) (*SSHStream, error) {
+	if opts.IAP != nil {
+		return startIAPSSHWithPool(ctx, defaultIAPSSHPool, opts)
+	}
 	argv, err := BuildSSHArgs(opts)
 	if err != nil {
 		return nil, err
@@ -310,6 +322,9 @@ func (s *SSHStream) FormatError(err error) error {
 		return err
 	}
 	lower := strings.ToLower(stderr)
+	if s.sess != nil {
+		return fmt.Errorf("%w: remote stderr: %s", err, stderr)
+	}
 	hint := ""
 	if strings.Contains(lower, "host key verification failed") ||
 		strings.Contains(lower, "permission denied") ||
@@ -320,7 +335,7 @@ func (s *SSHStream) FormatError(err error) error {
 }
 
 // Close closes stdin, waits briefly for clean exit, and kills the ssh process
-// if it lingers.
+// or session if it lingers.
 func (s *SSHStream) Close() error {
 	s.closeOnce.Do(func() {
 		_ = s.stdin.Close()
@@ -335,18 +350,26 @@ func (s *SSHStream) Close() error {
 			if s.cmd != nil && s.cmd.Process != nil {
 				_ = s.cmd.Process.Kill()
 			}
+			if s.sess != nil {
+				_ = s.sess.Close()
+			}
 			<-done
+		}
+		if s.sess != nil {
+			_ = s.sess.Close()
 		}
 		_ = s.stdout.Close()
 	})
 	return s.waitErr
 }
 
-// Wait waits for the underlying ssh process to exit.
+// Wait waits for the underlying ssh process or session to exit.
 func (s *SSHStream) Wait() error {
 	s.waitOnce.Do(func() {
 		if s.cmd != nil {
 			s.waitErr = s.cmd.Wait()
+		} else if s.sess != nil {
+			s.waitErr = s.sess.Wait()
 		}
 	})
 	return s.waitErr
@@ -356,6 +379,9 @@ func (s *SSHStream) Wait() error {
 // stdin and returns bounded stdout/stderr. Used for OS/version probes,
 // directory browsing, and provisioning bootstrap.
 func ExecSSH(ctx context.Context, opts SSHDialOptions, stdin io.Reader) (stdout string, stderr string, err error) {
+	if opts.IAP != nil {
+		return execIAPSSHWithPool(ctx, defaultIAPSSHPool, opts, stdin)
+	}
 	argv, err := BuildSSHArgs(opts)
 	if err != nil {
 		return "", "", err

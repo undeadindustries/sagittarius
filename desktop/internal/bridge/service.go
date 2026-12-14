@@ -2184,3 +2184,11 @@ func (s *Service) RemoteBrowse(ctx context.Context, id, path string) (*protocol.
 	}
 	return cli.RemoteBrowse(ctx, id, path)
 }
+
+func (s *Service) RemoteImportComputeINI(ctx context.Context, p protocol.RemoteImportComputeINIParams) (*protocol.RemoteImportComputeINIResult, error) {
+	cli, _, err := s.ensureClient(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return cli.RemoteImportComputeINI(ctx, p)
+}

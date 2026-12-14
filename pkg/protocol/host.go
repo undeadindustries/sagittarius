@@ -281,23 +281,37 @@ type HostEvent struct {
 	Overflow   bool     `json:"overflow,omitempty"`
 }
 
-// RemoteHostItem describes one configured SSH host profile (plus optional
-// discovered ~/.ssh/config aliases) in daemon remote/list responses.
+// GCPIAPConfig configures a native Google Cloud Identity-Aware Proxy (IAP)
+// tunnel to a Compute Engine VM instance.
+type GCPIAPConfig struct {
+	Project         string `json:"project"`
+	Zone            string `json:"zone,omitempty"`
+	Instance        string `json:"instance"`
+	Account         string `json:"account,omitempty"`
+	SSHUser         string `json:"sshUser,omitempty"`
+	NIC             string `json:"nic,omitempty"`
+	CredentialsFile string `json:"credentialsFile,omitempty"`
+}
+
+// RemoteHostItem describes one configured SSH or GCP IAP host profile (plus
+// optional discovered ~/.ssh/config aliases) in daemon remote/list responses.
 type RemoteHostItem struct {
-	ID                   string `json:"id"`
-	SSH                  string `json:"ssh"`
-	Port                 int    `json:"port,omitempty"`
-	Label                string `json:"label,omitempty"`
-	DefaultRoot          string `json:"defaultRoot,omitempty"`
-	ProxyPath            string `json:"proxyPath,omitempty"`
-	Provisioning         string `json:"provisioning,omitempty"`
-	BrainRemoteEnabled   bool   `json:"brainRemoteEnabled,omitempty"`
-	BrainRemoteConsented bool   `json:"brainRemoteConsented,omitempty"`
-	State                string `json:"state,omitempty"` // "idle" | "connecting" | "ready" | "reconnecting" | "down"
-	LastError            string `json:"lastError,omitempty"`
-	RemoteOS             string `json:"remoteOS,omitempty"`
-	RemoteArch           string `json:"remoteArch,omitempty"`
-	RemoteVersion        string `json:"remoteVersion,omitempty"`
+	ID                   string        `json:"id"`
+	Transport            string        `json:"transport,omitempty"` // "ssh" | "gcp-iap"
+	SSH                  string        `json:"ssh"`
+	IAP                  *GCPIAPConfig `json:"iap,omitempty"`
+	Port                 int           `json:"port,omitempty"`
+	Label                string        `json:"label,omitempty"`
+	DefaultRoot          string        `json:"defaultRoot,omitempty"`
+	ProxyPath            string        `json:"proxyPath,omitempty"`
+	Provisioning         string        `json:"provisioning,omitempty"`
+	BrainRemoteEnabled   bool          `json:"brainRemoteEnabled,omitempty"`
+	BrainRemoteConsented bool          `json:"brainRemoteConsented,omitempty"`
+	State                string        `json:"state,omitempty"` // "idle" | "connecting" | "ready" | "reconnecting" | "down"
+	LastError            string        `json:"lastError,omitempty"`
+	RemoteOS             string        `json:"remoteOS,omitempty"`
+	RemoteArch           string        `json:"remoteArch,omitempty"`
+	RemoteVersion        string        `json:"remoteVersion,omitempty"`
 }
 
 // RemoteListResult returns configured remote host profiles and discovered SSH
@@ -309,19 +323,37 @@ type RemoteListResult struct {
 
 // RemoteSaveParams creates or updates a remote host profile in global settings.
 type RemoteSaveParams struct {
-	ID                 string `json:"id"`
-	SSH                string `json:"ssh"`
-	Port               int    `json:"port,omitempty"`
-	Label              string `json:"label,omitempty"`
-	DefaultRoot        string `json:"defaultRoot,omitempty"`
-	ProxyPath          string `json:"proxyPath,omitempty"`
-	Provisioning       string `json:"provisioning,omitempty"`
-	BrainRemoteEnabled *bool  `json:"brainRemoteEnabled,omitempty"`
-	GrantBrainConsent  bool   `json:"grantBrainConsent,omitempty"`
+	ID                 string        `json:"id"`
+	Transport          string        `json:"transport,omitempty"` // "ssh" | "gcp-iap"
+	SSH                string        `json:"ssh"`
+	IAP                *GCPIAPConfig `json:"iap,omitempty"`
+	Port               int           `json:"port,omitempty"`
+	Label              string        `json:"label,omitempty"`
+	DefaultRoot        string        `json:"defaultRoot,omitempty"`
+	ProxyPath          string        `json:"proxyPath,omitempty"`
+	Provisioning       string        `json:"provisioning,omitempty"`
+	BrainRemoteEnabled *bool         `json:"brainRemoteEnabled,omitempty"`
+	GrantBrainConsent  bool          `json:"grantBrainConsent,omitempty"`
 	// CreateOnly makes remote/save reject the request when the target profile ID
-	// (explicit or derived from SSH) already exists, so "Add Host" forms cannot
-	// silently overwrite an existing host configuration.
+	// (explicit or derived from SSH/instance) already exists, so "Add Host" forms
+	// cannot silently overwrite an existing host configuration.
 	CreateOnly bool `json:"createOnly,omitempty"`
+}
+
+// MaxComputeINIBytes bounds remote/importComputeIni payloads (256 KiB).
+const MaxComputeINIBytes = 256 * 1024
+
+// RemoteImportComputeINIParams parses and saves compute.ini host sections.
+type RemoteImportComputeINIParams struct {
+	Content   string `json:"content"`
+	Overwrite bool   `json:"overwrite,omitempty"`
+}
+
+// RemoteImportComputeINIResult reports imported, skipped, and malformed lines.
+type RemoteImportComputeINIResult struct {
+	Imported []RemoteHostItem `json:"imported"`
+	Skipped  []string         `json:"skipped,omitempty"`
+	Warnings []string         `json:"warnings,omitempty"`
 }
 
 // RemoteIDParams identifies a remote host profile by ID.

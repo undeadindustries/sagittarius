@@ -185,3 +185,129 @@ func TestRemoteHostProvisioningPolicy(t *testing.T) {
 		})
 	}
 }
+
+func TestRemoteHostGCPIAPValidationAndRoundTrip(t *testing.T) {
+	t.Setenv("SAGITTARIUS_HOME", t.TempDir())
+
+	tests := []struct {
+		name      string
+		prof      config.RemoteHostProfile
+		wantValid bool
+		wantSum   string
+	}{
+		{
+			name: "valid complete iap profile",
+			prof: config.RemoteHostProfile{
+				Transport: config.TransportGCPIAP,
+				IAP: &config.GCPIAPConfig{
+					Project:  "example-proj-123",
+					Zone:     "us-central1-a",
+					Instance: "worker-vm-01",
+					Account:  "alice@example.com",
+					NIC:      "nic0",
+				},
+			},
+			wantValid: true,
+			wantSum:   "iap://example-proj-123/us-central1-a/worker-vm-01",
+		},
+		{
+			name: "valid iap without zone inferred transport",
+			prof: config.RemoteHostProfile{
+				IAP: &config.GCPIAPConfig{
+					Project:  "example-proj-123",
+					Instance: "worker-vm-02",
+					Account:  "alice@example.com",
+				},
+			},
+			wantValid: true,
+			wantSum:   "iap://example-proj-123/auto/worker-vm-02",
+		},
+		{
+			name: "missing iap config rejected",
+			prof: config.RemoteHostProfile{
+				Transport: config.TransportGCPIAP,
+			},
+			wantValid: false,
+		},
+		{
+			name: "bad project rejected",
+			prof: config.RemoteHostProfile{
+				Transport: config.TransportGCPIAP,
+				IAP: &config.GCPIAPConfig{
+					Project:  "bad/project?foo=1",
+					Instance: "vm-1",
+				},
+			},
+			wantValid: false,
+		},
+		{
+			name: "bad instance rejected",
+			prof: config.RemoteHostProfile{
+				Transport: config.TransportGCPIAP,
+				IAP: &config.GCPIAPConfig{
+					Project:  "example-proj-123",
+					Instance: "VM_INVALID",
+				},
+			},
+			wantValid: false,
+		},
+		{
+			name: "bad account without @ rejected",
+			prof: config.RemoteHostProfile{
+				Transport: config.TransportGCPIAP,
+				IAP: &config.GCPIAPConfig{
+					Project:  "example-proj-123",
+					Instance: "vm-1",
+					Account:  "not-an-email",
+				},
+			},
+			wantValid: false,
+		},
+		{
+			name: "unknown transport rejected",
+			prof: config.RemoteHostProfile{
+				Transport: "carrier-pigeon",
+				SSH:       "devbox",
+			},
+			wantValid: false,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			loader, err := config.NewLoader()
+			if err != nil {
+				t.Fatalf("NewLoader: %v", err)
+			}
+			s, err := loader.Load()
+			if err != nil {
+				t.Fatalf("Load: %v", err)
+			}
+			err = s.SetRemoteHost("iap-test", tc.prof)
+			if (err == nil) != tc.wantValid {
+				t.Fatalf("SetRemoteHost err = %v, wantValid=%v", err, tc.wantValid)
+			}
+			if !tc.wantValid {
+				return
+			}
+			if err := loader.Save(s); err != nil {
+				t.Fatalf("Save: %v", err)
+			}
+			reloaded, err := loader.Load()
+			if err != nil {
+				t.Fatalf("reload: %v", err)
+			}
+			hosts, err := reloaded.RemoteHosts()
+			if err != nil {
+				t.Fatalf("RemoteHosts: %v", err)
+			}
+			got := hosts["iap-test"]
+			if !got.IsGCPIAP() {
+				t.Fatalf("expected IsGCPIAP()=true, got %+v", got)
+			}
+			if sum := got.TargetSummary(); sum != tc.wantSum {
+				t.Fatalf("TargetSummary = %q, want %q", sum, tc.wantSum)
+			}
+		})
+	}
+}

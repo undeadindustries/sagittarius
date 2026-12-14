@@ -465,6 +465,7 @@ func (e *poolEntry) dialOnce(ctx context.Context) (*toolhost.RemoteHost, *SSHStr
 	// caller's short open/connect context.
 	stream, err := StartSSH(context.Background(), SSHDialOptions{
 		Destination:   prof.SSH,
+		IAP:           prof.IAP,
 		Port:          prof.Port,
 		RemoteCommand: remoteCmd,
 		BatchMode:     e.pool.opts.BatchMode,

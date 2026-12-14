@@ -2268,6 +2268,37 @@
       ],
       "type": "object"
     },
+    "GCPIAPConfig": {
+      "additionalProperties": false,
+      "properties": {
+        "account": {
+          "type": "string"
+        },
+        "credentialsFile": {
+          "type": "string"
+        },
+        "instance": {
+          "type": "string"
+        },
+        "nic": {
+          "type": "string"
+        },
+        "project": {
+          "type": "string"
+        },
+        "sshUser": {
+          "type": "string"
+        },
+        "zone": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "instance",
+        "project"
+      ],
+      "type": "object"
+    },
     "HookInfoItem": {
       "additionalProperties": false,
       "properties": {
@@ -5030,6 +5061,9 @@
         "defaultRoot": {
           "type": "string"
         },
+        "iap": {
+          "$ref": "#/$defs/GCPIAPConfig"
+        },
         "id": {
           "type": "string"
         },
@@ -5062,6 +5096,9 @@
         },
         "state": {
           "type": "string"
+        },
+        "transport": {
+          "type": "string"
         }
       },
       "required": [
@@ -5079,6 +5116,48 @@
       },
       "required": [
         "id"
+      ],
+      "type": "object"
+    },
+    "RemoteImportComputeINIParams": {
+      "additionalProperties": false,
+      "properties": {
+        "content": {
+          "type": "string"
+        },
+        "overwrite": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "content"
+      ],
+      "type": "object"
+    },
+    "RemoteImportComputeINIResult": {
+      "additionalProperties": false,
+      "properties": {
+        "imported": {
+          "items": {
+            "$ref": "#/$defs/RemoteHostItem"
+          },
+          "type": "array"
+        },
+        "skipped": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "warnings": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "imported"
       ],
       "type": "object"
     },
@@ -5155,6 +5234,9 @@
         "grantBrainConsent": {
           "type": "boolean"
         },
+        "iap": {
+          "$ref": "#/$defs/GCPIAPConfig"
+        },
         "id": {
           "type": "string"
         },
@@ -5171,6 +5253,9 @@
           "type": "string"
         },
         "ssh": {
+          "type": "string"
+        },
+        "transport": {
           "type": "string"
         }
       },

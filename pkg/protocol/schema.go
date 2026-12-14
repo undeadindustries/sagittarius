@@ -152,6 +152,8 @@ func GenerateSchema() ([]byte, error) {
 		HostEvent{},
 		RemoteListResult{},
 		RemoteSaveParams{},
+		RemoteImportComputeINIParams{},
+		RemoteImportComputeINIResult{},
 		RemoteIDParams{},
 		RemoteTestResult{},
 		RemoteProvisionParams{},

@@ -51,8 +51,15 @@ const probeHashScript = "  sha=$( (sha256sum \"$cand\" 2>/dev/null || shasum -a 
 // to comparing version strings.
 func ProbeHost(ctx context.Context, opts ProbeOptions) (protocol.RemoteTestResult, error) {
 	prof := opts.Profile
-	if err := ValidateSSHDestination(prof.SSH); err != nil {
-		return protocol.RemoteTestResult{OK: false, Error: err.Error()}, err
+	targetSummary := prof.TargetSummary()
+	if prof.IsGCPIAP() {
+		if err := config.ValidateGCPIAPConfig(prof.IAP); err != nil {
+			return protocol.RemoteTestResult{OK: false, Error: err.Error()}, err
+		}
+	} else {
+		if err := ValidateSSHDestination(prof.SSH); err != nil {
+			return protocol.RemoteTestResult{OK: false, Error: err.Error()}, err
+		}
 	}
 
 	proxySpec := strings.TrimSpace(prof.ProxyPath)
@@ -102,6 +109,7 @@ func ProbeHost(ctx context.Context, opts ProbeOptions) (protocol.RemoteTestResul
 	}
 	stdout, stderr, err := ExecSSH(ctx, SSHDialOptions{
 		Destination:   prof.SSH,
+		IAP:           prof.IAP,
 		Port:          prof.Port,
 		RemoteCommand: "sh -c " + quotedScript,
 		BatchMode:     opts.BatchMode,
@@ -115,14 +123,14 @@ func ProbeHost(ctx context.Context, opts ProbeOptions) (protocol.RemoteTestResul
 		if msg == "" {
 			msg = err.Error()
 		}
-		if opts.BatchMode && (strings.Contains(strings.ToLower(msg), "host key verification failed") || strings.Contains(strings.ToLower(msg), "permission denied")) {
+		if opts.BatchMode && !prof.IsGCPIAP() && (strings.Contains(strings.ToLower(msg), "host key verification failed") || strings.Contains(strings.ToLower(msg), "permission denied")) {
 			msg += fmt.Sprintf(" (hint: run `ssh %s` in a terminal once to verify keys/agent)", prof.SSH)
 		}
 		return protocol.RemoteTestResult{
 			OK:            false,
 			ClientVersion: opts.ClientVersion,
 			Error:         msg,
-		}, fmt.Errorf("remote probe %q: %s", prof.SSH, msg)
+		}, fmt.Errorf("remote probe %q: %s", targetSummary, msg)
 	}
 
 	res := protocol.RemoteTestResult{
@@ -391,6 +399,7 @@ func ResolveRemoteDir(ctx context.Context, opts ProbeOptions, targetPath string)
 	cmd := "cd -- " + quoted + " && pwd -P"
 	stdout, stderr, err := ExecSSH(ctx, SSHDialOptions{
 		Destination:   opts.Profile.SSH,
+		IAP:           opts.Profile.IAP,
 		Port:          opts.Profile.Port,
 		RemoteCommand: cmd,
 		BatchMode:     opts.BatchMode,
@@ -404,7 +413,7 @@ func ResolveRemoteDir(ctx context.Context, opts ProbeOptions, targetPath string)
 		if msg == "" {
 			msg = err.Error()
 		}
-		return "", fmt.Errorf("remote directory %q on %s: %s", clean, opts.Profile.SSH, msg)
+		return "", fmt.Errorf("remote directory %q on %s: %s", clean, opts.Profile.TargetSummary(), msg)
 	}
 	resolved := strings.TrimSpace(stdout)
 	if resolved == "" || !strings.HasPrefix(resolved, "/") {
@@ -435,6 +444,7 @@ func CreateRemoteDir(ctx context.Context, opts ProbeOptions, targetPath string, 
 	cmd += " && cd -- " + quoted + " && pwd -P"
 	stdout, stderr, err := ExecSSH(ctx, SSHDialOptions{
 		Destination:   opts.Profile.SSH,
+		IAP:           opts.Profile.IAP,
 		Port:          opts.Profile.Port,
 		RemoteCommand: cmd,
 		BatchMode:     opts.BatchMode,
@@ -448,7 +458,7 @@ func CreateRemoteDir(ctx context.Context, opts ProbeOptions, targetPath string, 
 		if msg == "" {
 			msg = err.Error()
 		}
-		return "", fmt.Errorf("create remote directory %q on %s: %s", clean, opts.Profile.SSH, msg)
+		return "", fmt.Errorf("create remote directory %q on %s: %s", clean, opts.Profile.TargetSummary(), msg)
 	}
 	resolved := strings.TrimSpace(stdout)
 	if resolved == "" || !strings.HasPrefix(resolved, "/") {
@@ -521,6 +531,7 @@ func BrowseRemoteDir(ctx context.Context, opts ProbeOptions, targetPath string) 
 	}
 	stdout, stderr, err := ExecSSH(ctx, SSHDialOptions{
 		Destination:   opts.Profile.SSH,
+		IAP:           opts.Profile.IAP,
 		Port:          opts.Profile.Port,
 		RemoteCommand: "sh -c " + quotedScript,
 		BatchMode:     opts.BatchMode,
@@ -534,7 +545,7 @@ func BrowseRemoteDir(ctx context.Context, opts ProbeOptions, targetPath string) 
 		if msg == "" {
 			msg = err.Error()
 		}
-		return protocol.RemoteBrowseResult{}, fmt.Errorf("browse remote directory on %s: %s", opts.Profile.SSH, msg)
+		return protocol.RemoteBrowseResult{}, fmt.Errorf("browse remote directory on %s: %s", opts.Profile.TargetSummary(), msg)
 	}
 
 	return parseRemoteBrowseTokens(stdout, protocol.MaxBrowseEntries), nil

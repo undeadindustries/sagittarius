@@ -144,3 +144,12 @@ func (c *Client) RemoteBrowse(ctx context.Context, id, path string) (*protocol.R
 func (c *Client) RemoteAcceptSkew(ctx context.Context, id string) error {
 	return c.conn.Call(ctx, protocol.MethodRemoteAcceptSkew, protocol.RemoteIDParams{ID: id}, nil)
 }
+
+// RemoteImportComputeINI imports GCP IAP host profiles from compute.ini text.
+func (c *Client) RemoteImportComputeINI(ctx context.Context, p protocol.RemoteImportComputeINIParams) (*protocol.RemoteImportComputeINIResult, error) {
+	var out protocol.RemoteImportComputeINIResult
+	if err := c.conn.Call(ctx, protocol.MethodRemoteImportComputeINI, p, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}

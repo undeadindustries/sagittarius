@@ -58,6 +58,7 @@ func DialBrainRemote(ctx context.Context, opts BrainDialOptions) (*client.Client
 	}
 	stream, err := StartSSH(context.Background(), SSHDialOptions{
 		Destination:   opts.Profile.SSH,
+		IAP:           opts.Profile.IAP,
 		Port:          opts.Profile.Port,
 		RemoteCommand: remoteCmd,
 		BatchMode:     opts.BatchMode,

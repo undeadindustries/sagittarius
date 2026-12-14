@@ -1,0 +1,628 @@
+package remote
+
+import (
+	"bufio"
+	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"encoding/json"
+	"encoding/pem"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"os"
+	"os/user"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"golang.org/x/crypto/ssh"
+	"golang.org/x/crypto/ssh/agent"
+	"golang.org/x/crypto/ssh/knownhosts"
+	"google.golang.org/api/compute/v1"
+	"google.golang.org/api/option"
+	"google.golang.org/api/oslogin/v1"
+
+	"github.com/undeadindustries/sagittarius/internal/config"
+	"github.com/undeadindustries/sagittarius/internal/storage"
+)
+
+const (
+	gceMetadataCacheTTL = 5 * time.Minute
+	gceKeyTTL           = 24 * time.Hour
+	gceSSHKeyDirName    = "ssh"
+	gceSSHKeyFileName   = "gcp_ed25519"
+	gceKnownHostsName   = "gcp_known_hosts"
+)
+
+// resolvedGCEInstance captures resolved Compute Engine instance routing, auth
+// posture, and host verification keys for one IAP target.
+type resolvedGCEInstance struct {
+	Project               string
+	Zone                  string
+	Instance              string
+	InstanceID            string
+	NIC                   string
+	SSHUser               string
+	OSLoginEnabled        bool
+	GuestAttributesEnable bool
+	OSLoginUser           string
+	PubKeyEntry           string
+	Signers               []ssh.Signer
+	GuestHostKeys         []ssh.PublicKey
+	FetchedAt             time.Time
+}
+
+// GCEResolver resolves GCE zone, OS Login / metadata SSH credentials, and
+// instance host keys for native IAP SSH connections.
+type GCEResolver struct {
+	tokens *GCPTokenProvider
+	now    func() time.Time
+
+	computeEndpoint string
+	osloginEndpoint string
+
+	mu    sync.Mutex
+	cache map[string]*resolvedGCEInstance
+
+	hostKeyMu sync.Mutex
+}
+
+// NewGCEResolver builds a GCE metadata/OS Login resolver backed by tokens.
+func NewGCEResolver(tokens *GCPTokenProvider) *GCEResolver {
+	if tokens == nil {
+		tokens = NewGCPTokenProvider()
+	}
+	return &GCEResolver{
+		tokens: tokens,
+		now:    time.Now,
+		cache:  make(map[string]*resolvedGCEInstance),
+	}
+}
+
+func (r *GCEResolver) newComputeService(ctx context.Context, cfg *config.GCPIAPConfig) (*compute.Service, error) {
+	opts := []option.ClientOption{
+		option.WithTokenSource(r.tokens.TokenSource(ctx, cfg)),
+	}
+	if r.computeEndpoint != "" {
+		opts = append(opts, option.WithEndpoint(r.computeEndpoint))
+	}
+	return compute.NewService(ctx, opts...)
+}
+
+func (r *GCEResolver) newOSLoginService(ctx context.Context, cfg *config.GCPIAPConfig) (*oslogin.Service, error) {
+	opts := []option.ClientOption{
+		option.WithTokenSource(r.tokens.TokenSource(ctx, cfg)),
+	}
+	if r.osloginEndpoint != "" {
+		opts = append(opts, option.WithEndpoint(r.osloginEndpoint))
+	}
+	return oslogin.NewService(ctx, opts...)
+}
+
+func gceResolverCacheKey(cfg *config.GCPIAPConfig) string {
+	return strings.TrimSpace(cfg.Project) + "\x00" + strings.TrimSpace(cfg.Zone) + "\x00" + strings.TrimSpace(cfg.Instance) + "\x00" + strings.TrimSpace(cfg.Account) + "\x00" + strings.TrimSpace(cfg.SSHUser)
+}
+
+// Invalidate removes cached GCE instance metadata matching cfg.
+func (r *GCEResolver) Invalidate(cfg *config.GCPIAPConfig) {
+	if cfg == nil {
+		return
+	}
+	key := gceResolverCacheKey(cfg)
+	r.mu.Lock()
+	delete(r.cache, key)
+	r.mu.Unlock()
+}
+
+// Resolve prepares the zone, SSH username, SSH signers, and host-key verifier
+// for an IAP Compute Engine connection.
+func (r *GCEResolver) Resolve(ctx context.Context, cfg *config.GCPIAPConfig) (*resolvedGCEInstance, error) {
+	if cfg == nil {
+		return nil, errors.New("gcp-iap configuration is required")
+	}
+	key := gceResolverCacheKey(cfg)
+	r.mu.Lock()
+	if cached, ok := r.cache[key]; ok && r.now().Sub(cached.FetchedAt) < gceMetadataCacheTTL {
+		cp := *cached
+		cp.Signers = append([]ssh.Signer(nil), cached.Signers...)
+		cp.GuestHostKeys = append([]ssh.PublicKey(nil), cached.GuestHostKeys...)
+		r.mu.Unlock()
+		return &cp, nil
+	}
+	r.mu.Unlock()
+
+	computeSvc, err := r.newComputeService(ctx, cfg)
+	if err != nil {
+		return nil, fmt.Errorf("init Compute Engine client: %w", err)
+	}
+
+	zone := strings.TrimSpace(cfg.Zone)
+	var inst *compute.Instance
+	if zone == "" {
+		zone, inst, err = discoverInstanceZone(ctx, computeSvc, cfg.Project, cfg.Instance)
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		inst, err = computeSvc.Instances.Get(cfg.Project, zone, cfg.Instance).Context(ctx).Do()
+		if err != nil {
+			return nil, fmt.Errorf("fetch instance %s/%s/%s: %w", cfg.Project, zone, cfg.Instance, err)
+		}
+	}
+
+	proj, projErr := computeSvc.Projects.Get(cfg.Project).Context(ctx).Do()
+	var projItems []*compute.MetadataItems
+	if projErr == nil && proj != nil && proj.CommonInstanceMetadata != nil {
+		projItems = proj.CommonInstanceMetadata.Items
+	}
+	var instItems []*compute.MetadataItems
+	if inst.Metadata != nil {
+		instItems = inst.Metadata.Items
+	}
+
+	osLoginEnabled := resolveMetadataBool(instItems, projItems, "enable-oslogin")
+	guestAttrsEnabled := resolveMetadataBool(instItems, projItems, "enable-guest-attributes")
+
+	nic := strings.TrimSpace(cfg.NIC)
+	if nic == "" {
+		nic = "nic0"
+		if len(inst.NetworkInterfaces) > 0 && strings.TrimSpace(inst.NetworkInterfaces[0].Name) != "" {
+			nic = strings.TrimSpace(inst.NetworkInterfaces[0].Name)
+		}
+	}
+
+	keyPath, signer, pubAuthorized, err := ensureGCPSshKeyPair()
+	if err != nil {
+		return nil, err
+	}
+
+	var guestKeys []ssh.PublicKey
+	if guestAttrsEnabled {
+		guestKeys, _ = fetchGuestAttributeHostKeys(ctx, computeSvc, cfg.Project, zone, cfg.Instance)
+	}
+
+	res := &resolvedGCEInstance{
+		Project:               cfg.Project,
+		Zone:                  zone,
+		Instance:              cfg.Instance,
+		InstanceID:            strconv.FormatUint(inst.Id, 10),
+		NIC:                   nic,
+		OSLoginEnabled:        osLoginEnabled,
+		GuestAttributesEnable: guestAttrsEnabled,
+		PubKeyEntry:           strings.TrimSpace(pubAuthorized),
+		GuestHostKeys:         guestKeys,
+		FetchedAt:             r.now(),
+	}
+
+	if osLoginEnabled {
+		accountEmail, eErr := r.tokens.AccountEmail(ctx, cfg)
+		if eErr != nil {
+			return nil, eErr
+		}
+		oslSvc, oErr := r.newOSLoginService(ctx, cfg)
+		if oErr != nil {
+			return nil, fmt.Errorf("init OS Login client: %w", oErr)
+		}
+		importResp, iErr := oslSvc.Users.ImportSshPublicKey("users/"+accountEmail, &oslogin.SshPublicKey{
+			Key:                res.PubKeyEntry,
+			ExpirationTimeUsec: r.now().Add(gceKeyTTL).UnixMicro(),
+		}).ProjectId(cfg.Project).Context(ctx).Do()
+		if iErr != nil {
+			return nil, fmt.Errorf("OS Login importSshPublicKey for %s: %w", accountEmail, iErr)
+		}
+		posixUser := extractOSLoginUsername(importResp)
+		if posixUser == "" {
+			return nil, fmt.Errorf("OS Login profile for %s has no POSIX username", accountEmail)
+		}
+		res.SSHUser = posixUser
+		res.OSLoginUser = posixUser
+		res.Signers = []ssh.Signer{signer}
+	} else {
+		posixUser := strings.TrimSpace(cfg.SSHUser)
+		if posixUser == "" {
+			if cur, uErr := user.Current(); uErr == nil && strings.TrimSpace(cur.Username) != "" {
+				posixUser = sanitizePosixUsername(cur.Username)
+			}
+		}
+		if posixUser == "" {
+			return nil, fmt.Errorf("could not determine POSIX SSH username for non-OS-Login VM %s (set iap.sshUser)", cfg.Instance)
+		}
+		res.SSHUser = posixUser
+		res.Signers = collectNonOSLoginSigners(keyPath, signer)
+	}
+
+	r.mu.Lock()
+	r.cache[key] = res
+	r.mu.Unlock()
+	return res, nil
+}
+
+// PushExpiringInstanceSSHKey adds a 24-hour expiring google-ssh public key to
+// the instance's `ssh-keys` metadata when OS Login is disabled and existing
+// keys were rejected.
+func (r *GCEResolver) PushExpiringInstanceSSHKey(ctx context.Context, cfg *config.GCPIAPConfig, res *resolvedGCEInstance) error {
+	if res == nil || res.OSLoginEnabled {
+		return nil
+	}
+	computeSvc, err := r.newComputeService(ctx, cfg)
+	if err != nil {
+		return fmt.Errorf("init Compute Engine client for metadata ssh key push: %w", err)
+	}
+	inst, err := computeSvc.Instances.Get(res.Project, res.Zone, res.Instance).Context(ctx).Do()
+	if err != nil {
+		return fmt.Errorf("re-fetch instance %s/%s/%s metadata: %w", res.Project, res.Zone, res.Instance, err)
+	}
+	ownerEmail := strings.TrimSpace(cfg.Account)
+	if ownerEmail == "" {
+		ownerEmail, _ = r.tokens.AccountEmail(ctx, cfg)
+	}
+	if ownerEmail == "" {
+		ownerEmail = res.SSHUser
+	}
+
+	type googleSSHMeta struct {
+		UserName string `json:"userName"`
+		ExpireOn string `json:"expireOn"`
+	}
+	metaJSON, err := json.Marshal(googleSSHMeta{
+		UserName: ownerEmail,
+		ExpireOn: r.now().UTC().Add(gceKeyTTL).Format("2006-01-02T15:04:05+0000"),
+	})
+	if err != nil {
+		return err
+	}
+	// Match GCE accounts daemon format: "<user>:<type> <b64> google-ssh {json}".
+	fields := strings.Fields(res.PubKeyEntry)
+	if len(fields) < 2 {
+		return errors.New("invalid SSH public key format")
+	}
+	newEntry := fmt.Sprintf("%s:%s %s google-ssh %s", res.SSHUser, fields[0], fields[1], string(metaJSON))
+
+	md := inst.Metadata
+	if md == nil {
+		md = &compute.Metadata{}
+	}
+	updated := false
+	for _, item := range md.Items {
+		if item.Key == "ssh-keys" {
+			existing := ""
+			if item.Value != nil {
+				existing = strings.TrimSpace(*item.Value)
+			}
+			var next string
+			if existing == "" {
+				next = newEntry
+			} else {
+				next = existing + "\n" + newEntry
+			}
+			item.Value = &next
+			updated = true
+			break
+		}
+	}
+	if !updated {
+		md.Items = append(md.Items, &compute.MetadataItems{
+			Key:   "ssh-keys",
+			Value: &newEntry,
+		})
+	}
+	op, err := computeSvc.Instances.SetMetadata(res.Project, res.Zone, res.Instance, md).Context(ctx).Do()
+	if err != nil {
+		return fmt.Errorf("compute instances.setMetadata ssh-keys: %w", err)
+	}
+	if op != nil && op.Name != "" {
+		waitCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+		defer cancel()
+		_, _ = computeSvc.ZoneOperations.Wait(res.Project, res.Zone, op.Name).Context(waitCtx).Do()
+	}
+	return nil
+}
+
+// HostKeyCallback verifies the remote SSH server host key via (1) Compute Engine
+// Guest Attributes hostkeys/, (2) ~/.ssh/google_compute_known_hosts, or (3) TOFU
+// persistence in ~/.sagittarius/ssh/gcp_known_hosts keyed by immutable instanceID.
+func (r *GCEResolver) HostKeyCallback(res *resolvedGCEInstance) ssh.HostKeyCallback {
+	return func(hostname string, remote net.Addr, key ssh.PublicKey) error {
+		// 1. Authoritative Compute Guest Attributes host keys when present.
+		for _, gk := range res.GuestHostKeys {
+			if keysEqual(gk, key) {
+				return nil
+			}
+		}
+		if len(res.GuestHostKeys) > 0 {
+			return fmt.Errorf("host key mismatch for GCE instance %s (compute.%s): presented key does not match Guest Attributes hostkeys/", res.Instance, res.InstanceID)
+		}
+
+		aliasHost := "compute." + res.InstanceID
+		aliasAddr := net.JoinHostPort(aliasHost, "22")
+
+		// 2. Existing ~/.ssh/google_compute_known_hosts (read-only compatibility with gcloud).
+		if home, err := os.UserHomeDir(); err == nil && home != "" {
+			gKh := filepath.Join(home, ".ssh", "google_compute_known_hosts")
+			if matched, vErr := checkKnownHostsFile(gKh, aliasAddr, remote, key); matched || vErr != nil {
+				return vErr
+			}
+		}
+
+		// 3. Dedicated Sagittarius TOFU known_hosts keyed by immutable compute.<id>.
+		r.hostKeyMu.Lock()
+		defer r.hostKeyMu.Unlock()
+
+		khPath, err := sagittariusGCPKnownHostsPath()
+		if err != nil {
+			return err
+		}
+		if matched, vErr := checkKnownHostsFile(khPath, aliasAddr, remote, key); matched || vErr != nil {
+			return vErr
+		}
+		return appendKnownHostLine(khPath, aliasHost, key)
+	}
+}
+
+func discoverInstanceZone(ctx context.Context, svc *compute.Service, project, instance string) (string, *compute.Instance, error) {
+	req := svc.Instances.AggregatedList(project).
+		Filter(fmt.Sprintf(`name eq "%s"`, instance)).
+		ReturnPartialSuccess(true).
+		Context(ctx)
+
+	var matches []*compute.Instance
+	var matchedZones []string
+	err := req.Pages(ctx, func(list *compute.InstanceAggregatedList) error {
+		for scope, scoped := range list.Items {
+			for _, inst := range scoped.Instances {
+				if inst != nil && inst.Name == instance {
+					zone := zoneBasename(inst.Zone)
+					if zone == "" {
+						zone = strings.TrimPrefix(scope, "zones/")
+					}
+					matches = append(matches, inst)
+					matchedZones = append(matchedZones, zone)
+				}
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return "", nil, fmt.Errorf("discover zone for instance %q in project %q: %w", instance, project, err)
+	}
+	switch len(matches) {
+	case 0:
+		return "", nil, fmt.Errorf("instance %q not found in any zone of project %q", instance, project)
+	case 1:
+		return matchedZones[0], matches[0], nil
+	default:
+		return "", nil, fmt.Errorf("instance %q exists in multiple zones (%s) of project %q; specify zone explicitly",
+			instance, strings.Join(matchedZones, ", "), project)
+	}
+}
+
+func zoneBasename(zoneURL string) string {
+	idx := strings.LastIndex(zoneURL, "/")
+	if idx >= 0 {
+		return zoneURL[idx+1:]
+	}
+	return strings.TrimSpace(zoneURL)
+}
+
+func resolveMetadataBool(instItems, projItems []*compute.MetadataItems, key string) bool {
+	if val, ok := findMetadataValue(instItems, key); ok {
+		return strings.EqualFold(val, "true") || val == "1"
+	}
+	if val, ok := findMetadataValue(projItems, key); ok {
+		return strings.EqualFold(val, "true") || val == "1"
+	}
+	return false
+}
+
+func findMetadataValue(items []*compute.MetadataItems, key string) (string, bool) {
+	for _, it := range items {
+		if it != nil && strings.EqualFold(it.Key, key) && it.Value != nil {
+			return strings.TrimSpace(*it.Value), true
+		}
+	}
+	return "", false
+}
+
+func fetchGuestAttributeHostKeys(ctx context.Context, svc *compute.Service, project, zone, instance string) ([]ssh.PublicKey, error) {
+	resp, err := svc.Instances.GetGuestAttributes(project, zone, instance).QueryPath("hostkeys/").Context(ctx).Do()
+	if err != nil || resp == nil || resp.QueryValue == nil {
+		return nil, err
+	}
+	var keys []ssh.PublicKey
+	for _, item := range resp.QueryValue.Items {
+		if item == nil {
+			continue
+		}
+		val := strings.TrimSpace(item.Value)
+		if val == "" {
+			continue
+		}
+		line := val
+		if !strings.Contains(line, " ") && strings.TrimSpace(item.Key) != "" {
+			line = strings.TrimSpace(item.Key) + " " + val
+		}
+		if pk, _, _, _, pErr := ssh.ParseAuthorizedKey([]byte(line)); pErr == nil {
+			keys = append(keys, pk)
+		}
+	}
+	return keys, nil
+}
+
+func extractOSLoginUsername(resp *oslogin.ImportSshPublicKeyResponse) string {
+	if resp == nil || resp.LoginProfile == nil {
+		return ""
+	}
+	for _, acc := range resp.LoginProfile.PosixAccounts {
+		if acc != nil && acc.Primary && strings.TrimSpace(acc.Username) != "" {
+			return strings.TrimSpace(acc.Username)
+		}
+	}
+	for _, acc := range resp.LoginProfile.PosixAccounts {
+		if acc != nil && strings.TrimSpace(acc.Username) != "" {
+			return strings.TrimSpace(acc.Username)
+		}
+	}
+	return ""
+}
+
+func sanitizePosixUsername(u string) string {
+	if idx := strings.IndexByte(u, '\\'); idx >= 0 {
+		u = u[idx+1:]
+	}
+	return strings.TrimSpace(u)
+}
+
+func ensureGCPSshKeyPair() (privPath string, signer ssh.Signer, pubLine string, err error) {
+	home, err := storage.EnsureGlobalHome()
+	if err != nil {
+		return "", nil, "", fmt.Errorf("resolve sagittarius home for SSH keys: %w", err)
+	}
+	sshDir := filepath.Join(home, gceSSHKeyDirName)
+	if err := os.MkdirAll(sshDir, 0o700); err != nil {
+		return "", nil, "", fmt.Errorf("create %s: %w", sshDir, err)
+	}
+	privPath = filepath.Join(sshDir, gceSSHKeyFileName)
+	pubPath := privPath + ".pub"
+
+	rawPriv, rErr := os.ReadFile(privPath)
+	if rErr == nil {
+		s, pErr := ssh.ParsePrivateKey(rawPriv)
+		if pErr == nil {
+			authLine := strings.TrimSpace(string(ssh.MarshalAuthorizedKey(s.PublicKey())))
+			if rawPub, _ := os.ReadFile(pubPath); len(rawPub) > 0 {
+				authLine = strings.TrimSpace(string(rawPub))
+			}
+			return privPath, s, authLine, nil
+		}
+	}
+
+	_, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		return "", nil, "", fmt.Errorf("generate gcp ed25519 key: %w", err)
+	}
+	block, err := ssh.MarshalPrivateKey(priv, "sagittarius-gcp-iap")
+	if err != nil {
+		return "", nil, "", fmt.Errorf("marshal gcp ed25519 private key: %w", err)
+	}
+	privPEM := pem.EncodeToMemory(block)
+	if err := os.WriteFile(privPath, privPEM, 0o600); err != nil {
+		return "", nil, "", fmt.Errorf("write %s: %w", privPath, err)
+	}
+	signer, err = ssh.NewSignerFromKey(priv)
+	if err != nil {
+		return "", nil, "", err
+	}
+	pubLine = strings.TrimSpace(string(ssh.MarshalAuthorizedKey(signer.PublicKey()))) + " sagittarius-gcp-iap"
+	_ = os.WriteFile(pubPath, []byte(pubLine+"\n"), 0o644)
+	return privPath, signer, pubLine, nil
+}
+
+func collectNonOSLoginSigners(sagPrivPath string, sagSigner ssh.Signer) []ssh.Signer {
+	var out []ssh.Signer
+
+	// 1. Standard gcloud GCE private key (~/.ssh/google_compute_engine) if unencrypted.
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		gceKey := filepath.Join(home, ".ssh", "google_compute_engine")
+		if raw, err := os.ReadFile(gceKey); err == nil {
+			if s, pErr := ssh.ParsePrivateKey(raw); pErr == nil {
+				out = append(out, s)
+			}
+		}
+	}
+
+	// 2. Dedicated Sagittarius key (~/.sagittarius/ssh/gcp_ed25519).
+	if sagSigner != nil {
+		out = append(out, sagSigner)
+	}
+	_ = sagPrivPath
+	return out
+}
+
+// collectSSHAgentSigners dials SSH_AUTH_SOCK for the duration of one SSH
+// handshake and returns its signers plus the connection closer so sockets are
+// never leaked in cached metadata.
+func collectSSHAgentSigners() ([]ssh.Signer, io.Closer) {
+	sock := strings.TrimSpace(os.Getenv("SSH_AUTH_SOCK"))
+	if sock == "" {
+		return nil, nil
+	}
+	conn, err := net.DialTimeout("unix", sock, time.Second)
+	if err != nil {
+		return nil, nil
+	}
+	ag := agent.NewClient(conn)
+	signers, err := ag.Signers()
+	if err != nil || len(signers) == 0 {
+		_ = conn.Close()
+		return nil, nil
+	}
+	return signers, conn
+}
+
+func sagittariusGCPKnownHostsPath() (string, error) {
+	home, err := storage.EnsureGlobalHome()
+	if err != nil {
+		return "", err
+	}
+	dir := filepath.Join(home, gceSSHKeyDirName)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return "", err
+	}
+	return filepath.Join(dir, gceKnownHostsName), nil
+}
+
+func checkKnownHostsFile(path, hostname string, remote net.Addr, key ssh.PublicKey) (matched bool, err error) {
+	f, oErr := os.Open(path)
+	if oErr != nil {
+		return false, nil
+	}
+	_ = f.Close()
+
+	cb, err := knownhosts.New(path)
+	if err != nil {
+		return false, nil
+	}
+	verifyErr := cb(hostname, remote, key)
+	if verifyErr == nil {
+		return true, nil
+	}
+	var keyErr *knownhosts.KeyError
+	if errors.As(verifyErr, &keyErr) && len(keyErr.Want) == 0 {
+		// Unknown host in this file; allow caller to fall through / TOFU.
+		return false, nil
+	}
+	return false, fmt.Errorf("SSH host key verification failed for %s (%s): %w", hostname, path, verifyErr)
+}
+
+func appendKnownHostLine(path, hostAlias string, key ssh.PublicKey) error {
+	line := knownhosts.Line([]string{hostAlias}, key)
+	// Avoid duplicating lines if a concurrent caller already wrote it.
+	if existing, err := os.ReadFile(path); err == nil {
+		sc := bufio.NewScanner(strings.NewReader(string(existing)))
+		for sc.Scan() {
+			if sc.Text() == line {
+				return nil
+			}
+		}
+	}
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		return fmt.Errorf("open known_hosts %s: %w", path, err)
+	}
+	defer func() { _ = f.Close() }()
+	if _, err := fmt.Fprintln(f, line); err != nil {
+		return fmt.Errorf("write known_hosts %s: %w", path, err)
+	}
+	return nil
+}
+
+func keysEqual(a, b ssh.PublicKey) bool {
+	if a == nil || b == nil {
+		return false
+	}
+	return a.Type() == b.Type() && string(a.Marshal()) == string(b.Marshal())
+}

@@ -9,12 +9,17 @@ import (
 	"time"
 
 	"github.com/undeadindustries/sagittarius/internal/config"
+	creds "github.com/undeadindustries/sagittarius/internal/credentials"
 	"github.com/undeadindustries/sagittarius/internal/remote"
 	"github.com/undeadindustries/sagittarius/internal/storage"
 	"github.com/undeadindustries/sagittarius/internal/version"
 	"github.com/undeadindustries/sagittarius/pkg/protocol"
 	"github.com/undeadindustries/sagittarius/pkg/protocol/jsonrpc"
 )
+
+func init() {
+	remote.RegisterGCPAccountCredentialResolver(creds.ResolveGCPAccountCredentials)
+}
 
 func (s *Server) registerRemoteHandlers(conn *jsonrpc.Conn) {
 	s.registerGuarded(conn, protocol.MethodRemoteList, s.handleRemoteList)
@@ -24,6 +29,7 @@ func (s *Server) registerRemoteHandlers(conn *jsonrpc.Conn) {
 	s.registerGuarded(conn, protocol.MethodRemoteProvision, s.handleRemoteProvision)
 	s.registerGuarded(conn, protocol.MethodRemoteBrowse, s.handleRemoteBrowse)
 	s.registerGuarded(conn, protocol.MethodRemoteAcceptSkew, s.handleRemoteAcceptSkew)
+	s.registerGuarded(conn, protocol.MethodRemoteImportComputeINI, s.handleRemoteImportComputeINI)
 }
 
 func (s *Server) onRemoteStateChange(ev remote.StateEvent) {
@@ -194,6 +200,36 @@ func (s *Server) handleRemoteList(_ context.Context, _ json.RawMessage) (any, er
 	}, nil
 }
 
+func protocolIAPFromConfig(cfg *config.GCPIAPConfig) *protocol.GCPIAPConfig {
+	if cfg == nil {
+		return nil
+	}
+	return &protocol.GCPIAPConfig{
+		Project:         cfg.Project,
+		Zone:            cfg.Zone,
+		Instance:        cfg.Instance,
+		Account:         cfg.Account,
+		SSHUser:         cfg.SSHUser,
+		NIC:             cfg.NIC,
+		CredentialsFile: cfg.CredentialsFile,
+	}
+}
+
+func configIAPFromProtocol(cfg *protocol.GCPIAPConfig) *config.GCPIAPConfig {
+	if cfg == nil {
+		return nil
+	}
+	return &config.GCPIAPConfig{
+		Project:         strings.TrimSpace(cfg.Project),
+		Zone:            strings.TrimSpace(cfg.Zone),
+		Instance:        strings.TrimSpace(cfg.Instance),
+		Account:         strings.TrimSpace(cfg.Account),
+		SSHUser:         strings.TrimSpace(cfg.SSHUser),
+		NIC:             strings.TrimSpace(cfg.NIC),
+		CredentialsFile: strings.TrimSpace(cfg.CredentialsFile),
+	}
+}
+
 func remoteHostItemFromProfile(id string, prof config.RemoteHostProfile, st remote.StateEvent) protocol.RemoteHostItem {
 	state := string(st.State)
 	if state == "" {
@@ -201,7 +237,9 @@ func remoteHostItemFromProfile(id string, prof config.RemoteHostProfile, st remo
 	}
 	return protocol.RemoteHostItem{
 		ID:                   id,
+		Transport:            prof.EffectiveTransport(),
 		SSH:                  prof.SSH,
+		IAP:                  protocolIAPFromConfig(prof.IAP),
 		Port:                 prof.Port,
 		Label:                prof.Label,
 		DefaultRoot:          prof.DefaultRoot,
@@ -222,13 +260,35 @@ func (s *Server) handleRemoteSave(_ context.Context, raw json.RawMessage) (any, 
 	if err := json.Unmarshal(raw, &in); err != nil {
 		return nil, &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: err.Error()}
 	}
-	sshDest := strings.TrimSpace(in.SSH)
-	if err := remote.ValidateSSHDestination(sshDest); err != nil {
-		return nil, &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: err.Error()}
+	transport := strings.ToLower(strings.TrimSpace(in.Transport))
+	if transport == "" && in.IAP != nil && strings.TrimSpace(in.SSH) == "" {
+		transport = config.TransportGCPIAP
 	}
+	if transport == "" {
+		transport = config.TransportSSH
+	}
+	if transport != config.TransportSSH && transport != config.TransportGCPIAP {
+		return nil, &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: fmt.Sprintf("transport must be %q or %q", config.TransportSSH, config.TransportGCPIAP)}
+	}
+
+	sshDest := strings.TrimSpace(in.SSH)
+	iapCfg := configIAPFromProtocol(in.IAP)
 	id := strings.TrimSpace(in.ID)
-	if id == "" {
-		id = remote.DeriveHostID(sshDest)
+
+	if transport == config.TransportGCPIAP {
+		if err := config.ValidateGCPIAPConfig(iapCfg); err != nil {
+			return nil, &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: err.Error()}
+		}
+		if id == "" {
+			id = remote.DeriveHostID(iapCfg.Instance)
+		}
+	} else {
+		if err := remote.ValidateSSHDestination(sshDest); err != nil {
+			return nil, &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: err.Error()}
+		}
+		if id == "" {
+			id = remote.DeriveHostID(sshDest)
+		}
 	}
 	defaultRoot := strings.TrimSpace(in.DefaultRoot)
 	if defaultRoot != "" {
@@ -246,7 +306,14 @@ func (s *Server) handleRemoteSave(_ context.Context, raw json.RawMessage) (any, 
 		}
 		prevProf = existing[id]
 		prof := prevProf
-		prof.SSH = sshDest
+		prof.Transport = transport
+		if transport == config.TransportGCPIAP {
+			prof.IAP = iapCfg
+			prof.SSH = ""
+		} else {
+			prof.SSH = sshDest
+			prof.IAP = nil
+		}
 		prof.Port = in.Port
 		prof.Label = strings.TrimSpace(in.Label)
 		prof.DefaultRoot = defaultRoot
@@ -274,17 +341,21 @@ func (s *Server) handleRemoteSave(_ context.Context, raw json.RawMessage) (any, 
 	if err != nil {
 		return nil, &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: err.Error()}
 	}
-	// If brain-remote consent was revoked or the SSH endpoint changed, tear down
+	endpointChanged := prevProf.TargetSummary() != savedProf.TargetSummary() ||
+		prevProf.Port != savedProf.Port ||
+		prevProf.EffectiveTransport() != savedProf.EffectiveTransport() ||
+		iapCredentialsChanged(prevProf.IAP, savedProf.IAP)
+	// If brain-remote consent was revoked or the endpoint changed, tear down
 	// any cached peer and active proxied sessions immediately.
-	if !savedProf.BrainRemote.HasValidConsent() ||
-		strings.TrimSpace(prevProf.SSH) != strings.TrimSpace(savedProf.SSH) ||
-		prevProf.Port != savedProf.Port {
+	if !savedProf.BrainRemote.HasValidConsent() || endpointChanged {
 		s.evictBrainHost(id)
 	}
-	if strings.TrimSpace(prevProf.SSH) != strings.TrimSpace(savedProf.SSH) ||
-		prevProf.Port != savedProf.Port ||
+	if endpointChanged ||
 		strings.TrimSpace(prevProf.ProxyPath) != strings.TrimSpace(savedProf.ProxyPath) ||
 		prevProf.BrainRemote.Enabled != savedProf.BrainRemote.Enabled {
+		if endpointChanged && prevProf.IsGCPIAP() {
+			remote.EvictIAPClient(prevProf.IAP, prevProf.Port)
+		}
 		// Terminals and watches bound to the old transport or mode must not
 		// outlive the profile change.
 		if s.fsWatchMgr != nil {
@@ -298,6 +369,71 @@ func (s *Server) handleRemoteSave(_ context.Context, raw json.RawMessage) (any, 
 	return remoteHostItemFromProfile(id, savedProf, remote.StateEvent{}), nil
 }
 
+func iapCredentialsChanged(a, b *config.GCPIAPConfig) bool {
+	if a == nil && b == nil {
+		return false
+	}
+	if a == nil || b == nil {
+		return true
+	}
+	return a.Account != b.Account || a.SSHUser != b.SSHUser || a.NIC != b.NIC || a.CredentialsFile != b.CredentialsFile
+}
+
+func (s *Server) handleRemoteImportComputeINI(_ context.Context, raw json.RawMessage) (any, error) {
+	var in protocol.RemoteImportComputeINIParams
+	if err := json.Unmarshal(raw, &in); err != nil {
+		return nil, &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: err.Error()}
+	}
+	if len(in.Content) > protocol.MaxComputeINIBytes {
+		return nil, &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: fmt.Sprintf("compute.ini exceeds %d bytes", protocol.MaxComputeINIBytes)}
+	}
+	parsed, err := remote.ParseComputeINI(in.Content)
+	if err != nil {
+		return nil, &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: err.Error()}
+	}
+	res := protocol.RemoteImportComputeINIResult{
+		Imported: make([]protocol.RemoteHostItem, 0, len(parsed.Entries)),
+		Warnings: parsed.Warnings,
+	}
+	if len(parsed.Entries) == 0 {
+		return res, nil
+	}
+
+	var saved []remote.ComputeINIEntry
+	var evicted []config.RemoteHostProfile
+	_, _, err = s.storeReg.Global().Mutate(0, func(gs *config.Settings) error {
+		existing, _ := gs.RemoteHosts()
+		for _, entry := range parsed.Entries {
+			if prev, exists := existing[entry.ID]; exists {
+				if !in.Overwrite {
+					res.Skipped = append(res.Skipped, entry.ID)
+					continue
+				}
+				evicted = append(evicted, prev)
+			}
+			if err := gs.SetRemoteHost(entry.ID, entry.Profile); err != nil {
+				return err
+			}
+			saved = append(saved, entry)
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: err.Error()}
+	}
+	for _, prev := range evicted {
+		if prev.IsGCPIAP() {
+			remote.EvictIAPClient(prev.IAP, prev.Port)
+		}
+	}
+	for _, entry := range saved {
+		s.evictBrainHost(entry.ID)
+		s.forgetRemoteHost(entry.ID)
+		res.Imported = append(res.Imported, remoteHostItemFromProfile(entry.ID, entry.Profile, remote.StateEvent{}))
+	}
+	return res, nil
+}
+
 func (s *Server) handleRemoteRemove(_ context.Context, raw json.RawMessage) (any, error) {
 	var in protocol.RemoteIDParams
 	if err := json.Unmarshal(raw, &in); err != nil {
@@ -307,11 +443,17 @@ func (s *Server) handleRemoteRemove(_ context.Context, raw json.RawMessage) (any
 	if id == "" {
 		return nil, &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: "id is required"}
 	}
+	var prevProf config.RemoteHostProfile
 	_, _, err := s.storeReg.Global().Mutate(0, func(gs *config.Settings) error {
+		hosts, _ := gs.RemoteHosts()
+		prevProf = hosts[id]
 		return gs.RemoveRemoteHost(id)
 	})
 	if err != nil {
 		return nil, err
+	}
+	if prevProf.IsGCPIAP() {
+		remote.EvictIAPClient(prevProf.IAP, prevProf.Port)
 	}
 	s.evictBrainHost(id)
 	s.forgetRemoteHost(id)

@@ -113,14 +113,27 @@ interface RemoteHostModalOptions {
   onSaved: (saved: RemoteHostItem) => Promise<void>;
 }
 
+/** Formats a concise target string for either an SSH or GCP IAP host profile. */
+export function formatRemoteHostTarget(h: Pick<RemoteHostItem, "transport" | "ssh" | "iap">): string {
+  if ((h.transport === "gcp-iap" || (!h.ssh && h.iap)) && h.iap) {
+    const zone = h.iap.zone?.trim() || "auto";
+    return `iap://${h.iap.project}/${zone}/${h.iap.instance}`;
+  }
+  return h.ssh;
+}
+
 /**
- * Opens a stacked <dialog> modal for adding or editing an SSH host profile
- * with grouped Connection and Binary & Daemon sections, inline validation,
- * double-submit locking, and a dirty-state close guard.
+ * Opens a stacked <dialog> modal for adding or editing an SSH or GCP IAP host
+ * profile with grouped Connection and Binary & Daemon sections, inline
+ * validation, double-submit locking, and a dirty-state close guard.
  */
 function openRemoteHostModal(opts: RemoteHostModalOptions): void {
   const { editing, existingHosts, aliases, onSaved } = opts;
   const initialAlias = editing ? "" : (opts.initialAlias?.trim() ?? "");
+  let transportMode: "ssh" | "gcp-iap" =
+    editing && (editing.transport === "gcp-iap" || (!editing.ssh && editing.iap))
+      ? "gcp-iap"
+      : "ssh";
 
   const dlg = el("dialog", {
     className: "sag-dialog-prov shadow-lg",
@@ -156,6 +169,69 @@ function openRemoteHostModal(opts: RemoteHostModalOptions): void {
     { id: "rem-ssh-aliases-list" },
     aliases.map((a) => el("option", { attrs: { value: a } })),
   );
+  const transportSel = el(
+    "select",
+    {
+      id: "rem-host-transport",
+      className: "form-select form-select-sm bg-black text-light border-secondary",
+    },
+    [
+      el("option", {
+        text: "OpenSSH (ssh / ControlMaster)",
+        attrs: { value: "ssh", ...(transportMode === "ssh" ? { selected: "selected" } : {}) },
+      }),
+      el("option", {
+        text: "Google Cloud IAP (Native Tunnel)",
+        attrs: { value: "gcp-iap", ...(transportMode === "gcp-iap" ? { selected: "selected" } : {}) },
+      }),
+    ],
+  );
+  const iapProjectInp = el("input", {
+    id: "rem-iap-project",
+    className: "form-control form-control-sm bg-black text-light border-secondary font-monospace",
+    attrs: {
+      type: "text",
+      value: editing?.iap?.project ?? "",
+      placeholder: "my-gcp-project-id",
+    },
+  });
+  const iapInstanceInp = el("input", {
+    id: "rem-iap-instance",
+    className: "form-control form-control-sm bg-black text-light border-secondary font-monospace",
+    attrs: {
+      type: "text",
+      value: editing?.iap?.instance ?? "",
+      placeholder: "gce-vm-name",
+    },
+  });
+  const iapZoneInp = el("input", {
+    id: "rem-iap-zone",
+    className: "form-control form-control-sm bg-black text-light border-secondary font-monospace",
+    attrs: {
+      type: "text",
+      value: editing?.iap?.zone ?? "",
+      placeholder: "us-central1-a (optional; auto-discovered if blank)",
+    },
+  });
+  const iapAccountInp = el("input", {
+    id: "rem-iap-account",
+    className: "form-control form-control-sm bg-black text-light border-secondary font-monospace",
+    attrs: {
+      type: "text",
+      value: editing?.iap?.account ?? "",
+      placeholder: "you@company.com (Google account for IAP / OS Login)",
+    },
+  });
+  const iapSshUserInp = el("input", {
+    id: "rem-iap-ssh-user",
+    className: "form-control form-control-sm bg-black text-light border-secondary font-monospace",
+    attrs: {
+      type: "text",
+      value: editing?.iap?.sshUser ?? "",
+      placeholder: "optional POSIX user override (when OS Login is off)",
+    },
+  });
+
   const labelInp = el("input", {
     id: "rem-host-label",
     className: "form-control form-control-sm bg-black text-light border-secondary",
@@ -252,9 +328,15 @@ function openRemoteHostModal(opts: RemoteHostModalOptions): void {
 
   const snapshotValues = (): string =>
     JSON.stringify({
+      transport: transportSel.value,
       id: idInp.value,
       ssh: sshInp.value,
       port: portInp.value,
+      iapProject: iapProjectInp.value,
+      iapInstance: iapInstanceInp.value,
+      iapZone: iapZoneInp.value,
+      iapAccount: iapAccountInp.value,
+      iapSshUser: iapSshUserInp.value,
       label: labelInp.value,
       defaultRoot: defaultRootInp.value,
       proxyPath: proxyPathInp.value,
@@ -285,7 +367,19 @@ function openRemoteHostModal(opts: RemoteHostModalOptions): void {
   });
   consentCb.addEventListener("change", syncDirty);
   provSel.addEventListener("change", syncDirty);
-  for (const inp of [idInp, sshInp, portInp, labelInp, defaultRootInp, proxyPathInp]) {
+  for (const inp of [
+    idInp,
+    sshInp,
+    portInp,
+    iapProjectInp,
+    iapInstanceInp,
+    iapZoneInp,
+    iapAccountInp,
+    iapSshUserInp,
+    labelInp,
+    defaultRootInp,
+    proxyPathInp,
+  ]) {
     inp.addEventListener("input", syncDirty);
   }
 
@@ -409,25 +503,75 @@ function openRemoteHostModal(opts: RemoteHostModalOptions): void {
       ])
     : defaultRootInp;
 
-  const bodyEl = el("div", { className: "sag-prov-modal-body" }, [
-    formErrEl,
-    el("div", { className: "small fw-semibold text-uppercase text-secondary mb-2", text: "Connection" }),
+  const sshSection = el("div", undefined, [
     ...(aliasChips.childNodes.length > 0 ? [aliasChips] : []),
     aliasDatalist,
     el("div", { className: "row g-2 mb-2" }, [
-      el("div", { className: "col-12 col-md-5" }, [
+      el("div", { className: "col-12 col-md-8" }, [
         el("label", { className: "form-label small mb-1", text: "SSH Host / Alias", attrs: { for: "rem-host-ssh" } }),
         sshInp,
       ]),
-      el("div", { className: "col-8 col-md-4" }, [
-        el("label", { className: "form-label small mb-1", text: "Profile ID", attrs: { for: "rem-host-id" } }),
-        idInp,
-      ]),
-      el("div", { className: "col-4 col-md-3" }, [
+      el("div", { className: "col-12 col-md-4" }, [
         el("label", { className: "form-label small mb-1", text: "Port", attrs: { for: "rem-host-port" } }),
         portInp,
       ]),
     ]),
+  ]);
+
+  const iapSection = el("div", undefined, [
+    el("div", { className: "row g-2 mb-2" }, [
+      el("div", { className: "col-12 col-md-6" }, [
+        el("label", { className: "form-label small mb-1", text: "GCP Project ID", attrs: { for: "rem-iap-project" } }),
+        iapProjectInp,
+      ]),
+      el("div", { className: "col-12 col-md-6" }, [
+        el("label", { className: "form-label small mb-1", text: "GCE VM Instance", attrs: { for: "rem-iap-instance" } }),
+        iapInstanceInp,
+      ]),
+    ]),
+    el("div", { className: "row g-2 mb-2" }, [
+      el("div", { className: "col-12 col-md-4" }, [
+        el("label", { className: "form-label small mb-1", text: "Zone (optional)", attrs: { for: "rem-iap-zone" } }),
+        iapZoneInp,
+      ]),
+      el("div", { className: "col-12 col-md-4" }, [
+        el("label", { className: "form-label small mb-1", text: "Google Account", attrs: { for: "rem-iap-account" } }),
+        iapAccountInp,
+      ]),
+      el("div", { className: "col-12 col-md-4" }, [
+        el("label", { className: "form-label small mb-1", text: "SSH User (optional)", attrs: { for: "rem-iap-ssh-user" } }),
+        iapSshUserInp,
+      ]),
+    ]),
+  ]);
+
+  const syncTransportFields = (): void => {
+    transportMode = transportSel.value === "gcp-iap" ? "gcp-iap" : "ssh";
+    sshSection.hidden = transportMode === "gcp-iap";
+    iapSection.hidden = transportMode !== "gcp-iap";
+  };
+  syncTransportFields();
+  transportSel.addEventListener("change", () => {
+    syncTransportFields();
+    setFormErr("");
+    syncDirty();
+  });
+
+  const bodyEl = el("div", { className: "sag-prov-modal-body" }, [
+    formErrEl,
+    el("div", { className: "small fw-semibold text-uppercase text-secondary mb-2", text: "Connection" }),
+    el("div", { className: "row g-2 mb-2" }, [
+      el("div", { className: "col-12 col-md-7" }, [
+        el("label", { className: "form-label small mb-1", text: "Connection Type", attrs: { for: "rem-host-transport" } }),
+        transportSel,
+      ]),
+      el("div", { className: "col-12 col-md-5" }, [
+        el("label", { className: "form-label small mb-1", text: "Profile ID", attrs: { for: "rem-host-id" } }),
+        idInp,
+      ]),
+    ]),
+    sshSection,
+    iapSection,
     el("div", { className: "row g-2 mb-2" }, [
       el("div", { className: "col-12 col-md-5" }, [
         el("label", { className: "form-label small mb-1", text: "Display Label", attrs: { for: "rem-host-label" } }),
@@ -471,22 +615,42 @@ function openRemoteHostModal(opts: RemoteHostModalOptions): void {
 
   const handleSave = async (): Promise<void> => {
     if (saving) return;
+    const isIAP = transportSel.value === "gcp-iap";
     const ssh = sshInp.value.trim();
-    if (!ssh) {
-      setFormErr("SSH destination or host alias is required.");
-      sshInp.focus();
-      return;
-    }
-    const rawPort = portInp.value.trim();
+    const project = iapProjectInp.value.trim();
+    const instance = iapInstanceInp.value.trim();
+    const zone = iapZoneInp.value.trim();
+    const account = iapAccountInp.value.trim();
+    const sshUser = iapSshUserInp.value.trim();
+
     let port: number | undefined;
-    if (rawPort !== "") {
-      const parsedPort = Number(rawPort);
-      if (!Number.isInteger(parsedPort) || parsedPort < 1 || parsedPort > 65535) {
-        setFormErr("Port must be a whole number between 1 and 65535.");
-        portInp.focus();
+    if (isIAP) {
+      if (!project) {
+        setFormErr("GCP Project ID is required for IAP connections.");
+        iapProjectInp.focus();
         return;
       }
-      port = parsedPort;
+      if (!instance) {
+        setFormErr("GCE VM Instance name is required for IAP connections.");
+        iapInstanceInp.focus();
+        return;
+      }
+    } else {
+      if (!ssh) {
+        setFormErr("SSH destination or host alias is required.");
+        sshInp.focus();
+        return;
+      }
+      const rawPort = portInp.value.trim();
+      if (rawPort !== "") {
+        const parsedPort = Number(rawPort);
+        if (!Number.isInteger(parsedPort) || parsedPort < 1 || parsedPort > 65535) {
+          setFormErr("Port must be a whole number between 1 and 65535.");
+          portInp.focus();
+          return;
+        }
+        port = parsedPort;
+      }
     }
     if (brainRemoteCb.checked && !consentCb.checked) {
       setFormErr("Explicit consent is required to enable brain-remote mode.");
@@ -504,7 +668,19 @@ function openRemoteHostModal(opts: RemoteHostModalOptions): void {
     try {
       const saved = await rpc.remoteSave({
         id: idInp.value.trim(),
-        ssh,
+        transport: isIAP ? "gcp-iap" : "ssh",
+        ssh: isIAP ? "" : ssh,
+        ...(isIAP
+          ? {
+              iap: {
+                project,
+                instance,
+                ...(zone ? { zone } : {}),
+                ...(account ? { account } : {}),
+                ...(sshUser ? { sshUser } : {}),
+              },
+            }
+          : {}),
         ...(port !== undefined ? { port } : {}),
         label: labelInp.value.trim(),
         defaultRoot: defaultRootInp.value.trim(),
@@ -544,7 +720,13 @@ function openRemoteHostModal(opts: RemoteHostModalOptions): void {
 
   dlg.append(headEl, bodyEl, footerEl);
   dlg.showModal();
-  requestAnimationFrame(() => sshInp.focus());
+  requestAnimationFrame(() => {
+    if (transportMode === "gcp-iap") {
+      iapProjectInp.focus();
+    } else {
+      sshInp.focus();
+    }
+  });
 }
 
 export async function renderRemoteHostsBody(
@@ -655,16 +837,47 @@ export async function renderRemoteHostsBody(
       });
     };
 
+    const iniFileInp = el("input", {
+      className: "d-none",
+      attrs: { type: "file", accept: ".ini,text/plain" },
+    });
+    iniFileInp.addEventListener("change", () => {
+      const file = iniFileInp.files?.[0];
+      iniFileInp.value = "";
+      if (!file) return;
+      void (async () => {
+        try {
+          const content = await file.text();
+          const res = await rpc.remoteImportComputeIni({ content, overwrite: false });
+          await ws.refreshLists();
+          const parts: string[] = [`Imported ${res.imported.length} GCP IAP host(s).`];
+          if (res.skipped && res.skipped.length > 0) {
+            parts.push(`Skipped ${res.skipped.length} existing.`);
+          }
+          if (res.warnings && res.warnings.length > 0) {
+            parts.push(`Warnings: ${res.warnings.join(" | ")}`);
+          }
+          await load(parts.join(" "), res.imported.length === 0 && (res.warnings?.length ?? 0) > 0);
+        } catch (e) {
+          await load(`Import compute.ini failed: ${formatError(e)}`, true);
+        }
+      })();
+    });
+
     bodyEl.appendChild(
       el("div", { className: "sag-prov-header" }, [
         el("div", undefined, [
           el("h3", { className: "sag-prov-title", text: "SSH Hosts" }),
           el("p", {
             className: "sag-prov-subtitle",
-            text: "Manage remote workspaces over OpenSSH on this machine.",
+            text: "Manage remote workspaces over OpenSSH or native Google Cloud IAP.",
           }),
         ]),
-        el("div", { className: "sag-prov-header-actions" }, [
+        el("div", { className: "sag-prov-header-actions d-flex gap-2" }, [
+          iniFileInp,
+          btn("Import compute.ini…", "btn btn-sm btn-outline-secondary", () => {
+            iniFileInp.click();
+          }),
           btn("+ Add SSH Host", "btn btn-sm btn-primary", () => {
             openHostModal(null);
           }),
@@ -714,6 +927,8 @@ export async function renderRemoteHostsBody(
 
     const list = el("div", { className: "list-group mb-3" });
     for (const h of hosts) {
+      const isIAP = h.transport === "gcp-iap" || (!h.ssh && Boolean(h.iap));
+      const targetText = formatRemoteHostTarget(h);
       const badge = formatHostStateBadge(h.id, h.state, h.brainRemoteEnabled);
       const titleRow = el("div", { className: "d-flex align-items-center gap-2 flex-wrap" }, [
         el("span", {
@@ -721,7 +936,10 @@ export async function renderRemoteHostsBody(
           attrs: { "aria-hidden": "true" },
         }),
         el("span", { className: "fw-semibold", text: h.label || h.id }),
-        el("code", { className: "small text-info", text: h.ssh }),
+        ...(isIAP
+          ? [el("span", { className: "badge text-bg-info text-dark", text: "IAP" })]
+          : []),
+        el("code", { className: "small text-info", text: targetText }),
         ...(h.port ? [el("span", { className: "small text-secondary", text: `:${h.port}` })] : []),
         ...(badge
           ? [
@@ -744,6 +962,7 @@ export async function renderRemoteHostsBody(
       ]);
 
       const subParts: string[] = [`id: ${h.id}`];
+      if (isIAP && h.iap?.account) subParts.push(`account: ${h.iap.account}`);
       if (h.defaultRoot) subParts.push(`default: ${h.defaultRoot}`);
       if (h.remoteOS && h.remoteArch) subParts.push(`${h.remoteOS}/${h.remoteArch}`);
       if (h.remoteVersion) subParts.push(h.remoteVersion);
@@ -759,7 +978,7 @@ export async function renderRemoteHostsBody(
         void (async () => {
           const confirmed = await confirmAction({
             title: `Remove SSH Host "${h.label || h.id}"`,
-            body: `Remove "${h.id}" (${h.ssh})? Active remote sessions and terminals on this host will be disconnected.`,
+            body: `Remove "${h.id}" (${targetText})? Active remote sessions and terminals on this host will be disconnected.`,
             confirmLabel: "Remove Host",
             danger: true,
           });
@@ -1189,7 +1408,7 @@ export async function renderRemoteBrowseBody(
     [
       ...hosts.map((h) =>
         el("option", {
-          text: `${h.label || h.id} (${h.ssh})`,
+          text: `${h.label || h.id} (${formatRemoteHostTarget(h)})`,
           attrs: {
             value: h.id,
             ...(h.id === activeHostId ? { selected: "selected" } : {}),

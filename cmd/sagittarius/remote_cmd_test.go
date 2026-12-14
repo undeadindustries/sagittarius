@@ -1,6 +1,7 @@
 package main
 
 import (
+	"os"
 	"path/filepath"
 	"testing"
 
@@ -65,5 +66,75 @@ func TestRemoteSubcommands_AddListRemoveAndSSHTargetResolution(t *testing.T) {
 	hostsAfter, _ := loadedAfter.RemoteHosts()
 	if _, ok := hostsAfter["devbox"]; ok {
 		t.Fatalf("expected devbox removed from %s, still present", filepath.Join(home, ".sagittarius", "settings.json"))
+	}
+}
+
+func TestRemoteSubcommands_GCPIAPAddAndImportComputeINI(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("SAGITTARIUS_HOME", home)
+	t.Setenv("SAGITTARIUS_FORCE_FILE_STORAGE", "true")
+
+	if code := run([]string{
+		"remote", "add", "vm-one", "--iap",
+		"--project", "example-proj-123",
+		"--zone", "us-central1-a",
+		"--account", "alice@example.com",
+		"--default-root", "/srv/work",
+	}); code != 0 {
+		t.Fatalf("remote add --iap exited with %d", code)
+	}
+
+	iniPath := filepath.Join(t.TempDir(), "compute.ini")
+	iniContent := `
+[vm-one]
+project=other-proj-999
+username=alice@example.com
+connection=iap
+
+[vm-two]
+project=example-proj-456
+username=bob@example.com
+connection=iap
+`
+	if err := os.WriteFile(iniPath, []byte(iniContent), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if code := run([]string{"remote", "import-compute-ini", "--dry-run", iniPath}); code != 0 {
+		t.Fatalf("remote import-compute-ini --dry-run exited with %d", code)
+	}
+	if code := run([]string{"remote", "import-compute-ini", iniPath}); code != 0 {
+		t.Fatalf("remote import-compute-ini exited with %d", code)
+	}
+
+	loader, err := config.NewLoader()
+	if err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := loader.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	hosts, err := loaded.RemoteHosts()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// vm-one should NOT have been overwritten without --overwrite.
+	if hosts["vm-one"].IAP == nil || hosts["vm-one"].IAP.Project != "example-proj-123" {
+		t.Fatalf("vm-one overwritten unexpectedly: %+v", hosts["vm-one"])
+	}
+	// vm-two imported with empty zone (auto-discover).
+	if hosts["vm-two"].IAP == nil || !hosts["vm-two"].IsGCPIAP() || hosts["vm-two"].IAP.Zone != "" || hosts["vm-two"].IAP.Account != "bob@example.com" {
+		t.Fatalf("unexpected vm-two profile: %+v", hosts["vm-two"])
+	}
+
+	// --overwrite updates vm-one cleanly.
+	if code := run([]string{"remote", "import-compute-ini", "--overwrite", iniPath}); code != 0 {
+		t.Fatalf("remote import-compute-ini --overwrite exited with %d", code)
+	}
+	reloaded, _ := loader.Load()
+	hostsAfter, _ := reloaded.RemoteHosts()
+	if hostsAfter["vm-one"].IAP.Project != "other-proj-999" {
+		t.Fatalf("expected --overwrite to update vm-one project, got %+v", hostsAfter["vm-one"].IAP)
 	}
 }

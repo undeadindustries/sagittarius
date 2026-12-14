@@ -747,9 +747,21 @@ export interface DaemonEvent {
   lspReason?: LSPExitReason | undefined;
 }
 
+export interface GCPIAPConfig {
+  project: string;
+  zone?: string;
+  instance: string;
+  account?: string;
+  sshUser?: string;
+  nic?: string;
+  credentialsFile?: string;
+}
+
 export interface RemoteHostItem {
   id: string;
+  transport?: "ssh" | "gcp-iap" | string;
   ssh: string;
+  iap?: GCPIAPConfig;
   port?: number;
   label?: string;
   defaultRoot?: string;
@@ -771,7 +783,9 @@ export interface RemoteListResult {
 
 export interface RemoteSaveParams {
   id: string;
+  transport?: "ssh" | "gcp-iap" | string;
   ssh: string;
+  iap?: GCPIAPConfig;
   port?: number;
   label?: string;
   defaultRoot?: string;
@@ -780,6 +794,17 @@ export interface RemoteSaveParams {
   brainRemoteEnabled?: boolean;
   grantBrainConsent?: boolean;
   createOnly?: boolean;
+}
+
+export interface RemoteImportComputeINIParams {
+  content: string;
+  overwrite?: boolean;
+}
+
+export interface RemoteImportComputeINIResult {
+  imported: RemoteHostItem[];
+  skipped?: string[];
+  warnings?: string[];
 }
 
 export interface RemoteTestResult {

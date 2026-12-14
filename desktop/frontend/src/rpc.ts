@@ -119,6 +119,8 @@ import type {
   ReasoningCycleResult,
   RemoteBrowseResult,
   RemoteHostItem,
+  RemoteImportComputeINIParams,
+  RemoteImportComputeINIResult,
   RemoteListResult,
   RemoteProvisionResult,
   RemoteSaveParams,
@@ -409,6 +411,9 @@ export const rpc = {
   },
   remoteBrowse(id: string, path = ""): Promise<RemoteBrowseResult> {
     return invoke<RemoteBrowseResult>("RemoteBrowse", id, path);
+  },
+  remoteImportComputeIni(params: RemoteImportComputeINIParams): Promise<RemoteImportComputeINIResult> {
+    return invoke<RemoteImportComputeINIResult>("RemoteImportComputeINI", params);
   },
 
   providersList(sessionId: string): Promise<ProvidersListResult> {

@@ -38,6 +38,8 @@ func runRemoteCommand(args []string) int {
 		return runRemoteTest(args[1:])
 	case "provision":
 		return runRemoteProvision(args[1:])
+	case "import-compute-ini", "import-ini":
+		return runRemoteImportComputeINI(args[1:])
 	case "-h", "--help", "help":
 		printRemoteUsage()
 		return 0
@@ -52,6 +54,8 @@ func printRemoteUsage() {
 	fmt.Fprintln(os.Stderr, `Usage:
   sagittarius remote list [--json]
   sagittarius remote add <id> <ssh-dest> [--port N] [--label NAME] [--default-root /abs/path] [--proxy-path PATH] [--provisioning ask|auto|never] [--brain-remote [--yes]]
+  sagittarius remote add <id> --iap --project ID --instance VM [--zone ZONE] [--account EMAIL] [--ssh-user USER] [--nic NIC] [--credentials-file PATH] [--default-root /abs/path] [--provisioning ask|auto|never]
+  sagittarius remote import-compute-ini <path> [--dry-run] [--overwrite]
   sagittarius remote remove <id>
   sagittarius remote test <id-or-ssh> [--json]
   sagittarius remote provision <id-or-ssh> [--yes] [--proxy-binary /local/path]`)
@@ -92,9 +96,23 @@ func runRemoteList(args []string) int {
 		items := make([]protocol.RemoteHostItem, 0, len(ids))
 		for _, id := range ids {
 			prof := hosts[id]
+			var protocolIAP *protocol.GCPIAPConfig
+			if prof.IAP != nil {
+				protocolIAP = &protocol.GCPIAPConfig{
+					Project:         prof.IAP.Project,
+					Zone:            prof.IAP.Zone,
+					Instance:        prof.IAP.Instance,
+					Account:         prof.IAP.Account,
+					SSHUser:         prof.IAP.SSHUser,
+					NIC:             prof.IAP.NIC,
+					CredentialsFile: prof.IAP.CredentialsFile,
+				}
+			}
 			items = append(items, protocol.RemoteHostItem{
 				ID:                   id,
+				Transport:            prof.EffectiveTransport(),
 				SSH:                  prof.SSH,
+				IAP:                  protocolIAP,
 				Port:                 prof.Port,
 				Label:                prof.Label,
 				DefaultRoot:          prof.DefaultRoot,
@@ -118,7 +136,10 @@ func runRemoteList(args []string) int {
 		fmt.Println("Configured remote hosts:")
 		for _, id := range ids {
 			prof := hosts[id]
-			line := fmt.Sprintf("  %-18s %s", id, prof.SSH)
+			line := fmt.Sprintf("  %-18s %s", id, prof.TargetSummary())
+			if prof.IsGCPIAP() && prof.IAP != nil && prof.IAP.Account != "" {
+				line += fmt.Sprintf(" (%s)", prof.IAP.Account)
+			}
 			if prof.Port > 0 {
 				line += fmt.Sprintf(" (port %d)", prof.Port)
 			}
@@ -148,26 +169,65 @@ func runRemoteAdd(args []string) int {
 	brainRemote := fs.Bool("brain-remote", false, "enable opt-in brain-remote daemon mode for this host")
 	yes := fs.Bool("yes", false, "record explicit per-host consent when --brain-remote is set")
 	yesShort := fs.Bool("y", false, "shorthand for --yes")
+	iapFlag := fs.Bool("iap", false, "connect natively via Google Cloud IAP TCP forwarding")
+	iapProject := fs.String("project", "", "GCP project ID for --iap")
+	iapZone := fs.String("zone", "", "GCP zone for --iap (optional; auto-discovered if blank)")
+	iapInstance := fs.String("instance", "", "GCE instance name for --iap (defaults to <id>)")
+	iapAccount := fs.String("account", "", "Google account email for --iap")
+	iapSSHUser := fs.String("ssh-user", "", "POSIX SSH username override when OS Login is disabled")
+	iapNIC := fs.String("nic", "", "GCE network interface name (default nic0)")
+	iapCredsFile := fs.String("credentials-file", "", "optional service account / credentials JSON path for --iap")
 
-	// Allow flags either before or after positional <id> <ssh-dest>.
+	// Allow flags either before or after positional arguments.
 	pos, flagArgs := splitPositionalAndFlags(args, map[string]bool{
 		"--port": true, "--label": true, "--default-root": true, "--proxy-path": true, "--provisioning": true,
 		"-port": true, "-label": true, "-default-root": true, "-proxy-path": true, "-provisioning": true,
+		"--project": true, "--zone": true, "--instance": true, "--account": true, "--ssh-user": true, "--nic": true, "--credentials-file": true,
+		"-project": true, "-zone": true, "-instance": true, "-account": true, "-ssh-user": true, "-nic": true, "-credentials-file": true,
 	})
 	if err := fs.Parse(flagArgs); err != nil {
 		return 2
 	}
 	pos = append(pos, fs.Args()...)
-	if len(pos) != 2 {
-		fmt.Fprintln(os.Stderr, "sagittarius remote add: expected <id> <ssh-dest>")
-		return 2
+
+	var id, sshDest string
+	var iapCfg *config.GCPIAPConfig
+	if *iapFlag {
+		if len(pos) != 1 {
+			fmt.Fprintln(os.Stderr, "sagittarius remote add --iap: expected <id>")
+			return 2
+		}
+		id = strings.TrimSpace(pos[0])
+		inst := strings.TrimSpace(*iapInstance)
+		if inst == "" {
+			inst = id
+		}
+		iapCfg = &config.GCPIAPConfig{
+			Project:         strings.TrimSpace(*iapProject),
+			Zone:            strings.TrimSpace(*iapZone),
+			Instance:        inst,
+			Account:         strings.TrimSpace(*iapAccount),
+			SSHUser:         strings.TrimSpace(*iapSSHUser),
+			NIC:             strings.TrimSpace(*iapNIC),
+			CredentialsFile: strings.TrimSpace(*iapCredsFile),
+		}
+		if err := config.ValidateGCPIAPConfig(iapCfg); err != nil {
+			fmt.Fprintln(os.Stderr, "sagittarius remote add:", err)
+			return 2
+		}
+	} else {
+		if len(pos) != 2 {
+			fmt.Fprintln(os.Stderr, "sagittarius remote add: expected <id> <ssh-dest> (or pass --iap --project ... --instance ...)")
+			return 2
+		}
+		id = strings.TrimSpace(pos[0])
+		sshDest = strings.TrimSpace(pos[1])
+		if err := remote.ValidateSSHDestination(sshDest); err != nil {
+			fmt.Fprintln(os.Stderr, "sagittarius remote add:", err)
+			return 2
+		}
 	}
-	id := strings.TrimSpace(pos[0])
-	sshDest := strings.TrimSpace(pos[1])
-	if err := remote.ValidateSSHDestination(sshDest); err != nil {
-		fmt.Fprintln(os.Stderr, "sagittarius remote add:", err)
-		return 2
-	}
+
 	root := strings.TrimSpace(*defaultRoot)
 	if root != "" {
 		if !strings.HasPrefix(root, "/") {
@@ -183,12 +243,21 @@ func runRemoteAdd(args []string) int {
 		return 1
 	}
 	existed := false
+	var targetSummary string
 	_, _, err = gs.Mutate(0, func(s *config.Settings) error {
 		existing, _ := s.RemoteHosts()
 		prev, ok := existing[id]
 		existed = ok
 		prof := prev
-		prof.SSH = sshDest
+		if iapCfg != nil {
+			prof.Transport = config.TransportGCPIAP
+			prof.IAP = iapCfg
+			prof.SSH = ""
+		} else {
+			prof.Transport = config.TransportSSH
+			prof.SSH = sshDest
+			prof.IAP = nil
+		}
 		prof.Port = *port
 		prof.Label = strings.TrimSpace(*label)
 		prof.DefaultRoot = root
@@ -203,6 +272,7 @@ func runRemoteAdd(args []string) int {
 				prof.BrainRemote.ConsentedAt = time.Now().UTC().Format(time.RFC3339)
 			}
 		}
+		targetSummary = prof.TargetSummary()
 		return s.SetRemoteHost(id, prof)
 	})
 	if err != nil {
@@ -210,10 +280,81 @@ func runRemoteAdd(args []string) int {
 		return 1
 	}
 	if existed {
-		fmt.Printf("Updated remote host %q (%s).\n", id, sshDest)
+		fmt.Printf("Updated remote host %q (%s).\n", id, targetSummary)
 	} else {
-		fmt.Printf("Saved remote host %q (%s).\n", id, sshDest)
+		fmt.Printf("Saved remote host %q (%s).\n", id, targetSummary)
 	}
+	return 0
+}
+
+func runRemoteImportComputeINI(args []string) int {
+	fs := flag.NewFlagSet("sagittarius remote import-compute-ini", flag.ContinueOnError)
+	fs.SetOutput(os.Stderr)
+	dryRun := fs.Bool("dry-run", false, "parse and print what would be imported without saving")
+	overwrite := fs.Bool("overwrite", false, "overwrite existing remote host profiles with matching IDs")
+	pos, flagArgs := splitPositionalAndFlags(args, nil)
+	if err := fs.Parse(flagArgs); err != nil {
+		return 2
+	}
+	pos = append(pos, fs.Args()...)
+	if len(pos) != 1 {
+		fmt.Fprintln(os.Stderr, "sagittarius remote import-compute-ini: expected <path>")
+		return 2
+	}
+	raw, err := os.ReadFile(pos[0])
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "sagittarius remote import-compute-ini:", err)
+		return 1
+	}
+	parsed, err := remote.ParseComputeINI(string(raw))
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "sagittarius remote import-compute-ini:", err)
+		return 1
+	}
+	for _, w := range parsed.Warnings {
+		fmt.Fprintln(os.Stderr, "warning:", w)
+	}
+	if len(parsed.Entries) == 0 {
+		fmt.Fprintln(os.Stderr, "No valid GCP IAP host sections found.")
+		return 1
+	}
+	if *dryRun {
+		for _, e := range parsed.Entries {
+			fmt.Printf("  %-24s %s (%s)\n", e.ID, e.Profile.TargetSummary(), e.Profile.IAP.Account)
+		}
+		fmt.Printf("Dry run: %d host(s) ready to import.\n", len(parsed.Entries))
+		return 0
+	}
+
+	gs, err := config.NewGlobalStore(nil)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "sagittarius remote import-compute-ini:", err)
+		return 1
+	}
+	var imported, skipped int
+	_, _, err = gs.Mutate(0, func(s *config.Settings) error {
+		existing, _ := s.RemoteHosts()
+		for _, e := range parsed.Entries {
+			if _, exists := existing[e.ID]; exists && !*overwrite {
+				skipped++
+				continue
+			}
+			if sErr := s.SetRemoteHost(e.ID, e.Profile); sErr != nil {
+				return sErr
+			}
+			imported++
+		}
+		return nil
+	})
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "sagittarius remote import-compute-ini:", err)
+		return 1
+	}
+	fmt.Printf("Imported %d GCP IAP host(s)", imported)
+	if skipped > 0 {
+		fmt.Printf(" (%d skipped; pass --overwrite to update existing profiles)", skipped)
+	}
+	fmt.Println(".")
 	return 0
 }
 
@@ -254,6 +395,13 @@ func loadProfileOrAdHoc(target string) (config.RemoteHostProfile, string, error)
 				return prof, target, nil
 			}
 		}
+	}
+	if strings.HasPrefix(target, "iap://") {
+		rt, err := remote.ParseSSHTarget(target+":/", nil)
+		if err != nil {
+			return config.RemoteHostProfile{}, "", err
+		}
+		return rt.Profile, rt.Workspace.HostID, nil
 	}
 	if err := remote.ValidateSSHDestination(target); err != nil {
 		return config.RemoteHostProfile{}, "", err
@@ -372,7 +520,7 @@ func runRemoteProvision(args []string) int {
 			src = "local:" + strings.TrimSpace(*proxyBin)
 		}
 		fmt.Fprintf(os.Stderr, "Install sagittarius (%s) on %s (%s/%s) at %s/.sagittarius/bin/sagittarius [source: %s]? [y/N]: ",
-			version.String(), prof.SSH, probe.OS, probe.Arch, probe.Home, src)
+			version.String(), prof.TargetSummary(), probe.OS, probe.Arch, probe.Home, src)
 		confirmed = readYes(os.Stdin)
 		if !confirmed {
 			fmt.Fprintln(os.Stderr, "Canceled.")
@@ -391,7 +539,7 @@ func runRemoteProvision(args []string) int {
 		fmt.Fprintln(os.Stderr, "sagittarius remote provision:", err)
 		return 1
 	}
-	fmt.Printf("Installed %s on %s (%s, via %s).\n", res.Version, prof.SSH, res.InstalledPath, res.Method)
+	fmt.Printf("Installed %s on %s (%s, via %s).\n", res.Version, prof.TargetSummary(), res.InstalledPath, res.Method)
 	return 0
 }
 
@@ -424,9 +572,9 @@ func ensureEphemeralRemoteSaved(target remote.ResolvedTarget) error {
 			return rErr
 		}
 		if existing, exists := hosts[target.Workspace.HostID]; exists {
-			if strings.TrimSpace(existing.SSH) != strings.TrimSpace(target.Profile.SSH) {
+			if existing.TargetSummary() != target.Profile.TargetSummary() {
 				return fmt.Errorf("ephemeral host ID %q conflicts with saved remote host pointing to %q (wanted %q); add an explicit profile with `sagittarius remote add`",
-					target.Workspace.HostID, existing.SSH, target.Profile.SSH)
+					target.Workspace.HostID, existing.TargetSummary(), target.Profile.TargetSummary())
 			}
 			return nil
 		}

@@ -75,7 +75,7 @@ func Provision(ctx context.Context, opts ProvisionOptions) (protocol.RemoteProvi
 	}
 	prof := opts.Profile
 	if prof.EffectiveProvisioning() == config.ProvisioningNever {
-		return protocol.RemoteProvisionResult{}, fmt.Errorf("provisioning is disabled (`provisioning: never`) for %s", prof.SSH)
+		return protocol.RemoteProvisionResult{}, fmt.Errorf("provisioning is disabled (`provisioning: never`) for %s", prof.TargetSummary())
 	}
 
 	targetVer := extractVersionToken(opts.ClientVersion)
@@ -98,10 +98,10 @@ func Provision(ctx context.Context, opts ProvisionOptions) (protocol.RemoteProvi
 		return protocol.RemoteProvisionResult{}, err
 	}
 	if probe.OS != "linux" && probe.OS != "darwin" {
-		return protocol.RemoteProvisionResult{}, fmt.Errorf("unsupported remote OS %q on %s (Phase 4 supports linux and darwin)", probe.OS, prof.SSH)
+		return protocol.RemoteProvisionResult{}, fmt.Errorf("unsupported remote OS %q on %s (Phase 4 supports linux and darwin)", probe.OS, prof.TargetSummary())
 	}
 	if probe.Arch != "amd64" && probe.Arch != "arm64" {
-		return protocol.RemoteProvisionResult{}, fmt.Errorf("unsupported remote architecture %q on %s (Phase 4 supports amd64 and arm64)", probe.Arch, prof.SSH)
+		return protocol.RemoteProvisionResult{}, fmt.Errorf("unsupported remote architecture %q on %s (Phase 4 supports amd64 and arm64)", probe.Arch, prof.TargetSummary())
 	}
 
 	localBin := strings.TrimSpace(opts.LocalBinaryOverride)
@@ -240,6 +240,7 @@ func provisionDownloadOnHost(ctx context.Context, opts ProvisionOptions, assetUR
 	}
 	stdout, stderr, runErr := ExecSSH(ctx, SSHDialOptions{
 		Destination:   opts.Profile.SSH,
+		IAP:           opts.Profile.IAP,
 		Port:          opts.Profile.Port,
 		RemoteCommand: remoteCmd,
 		BatchMode:     opts.BatchMode,
@@ -464,6 +465,7 @@ func streamBinaryOnce(
 	}
 	stdout, stderr, runErr := ExecSSH(ctx, SSHDialOptions{
 		Destination:   opts.Profile.SSH,
+		IAP:           opts.Profile.IAP,
 		Port:          opts.Profile.Port,
 		RemoteCommand: fmt.Sprintf("sh -c %s sh %s %s", qScript, qExpected, qEncoding),
 		BatchMode:     opts.BatchMode,
