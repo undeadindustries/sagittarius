@@ -763,6 +763,61 @@ body {
   font-size: var(--sag-code-font-size, 12px);
 }
 
+.sag-ansi-bold { font-weight: 700; }
+.sag-ansi-dim { opacity: 0.65; }
+.sag-ansi-italic { font-style: italic; }
+.sag-ansi-ul { text-decoration: underline; }
+.sag-ansi-strike { text-decoration: line-through; }
+
+.sag-ansi-fg-0 { color: #5c6370; }
+.sag-ansi-fg-1 { color: #f87171; }
+.sag-ansi-fg-2 { color: #86efac; }
+.sag-ansi-fg-3 { color: #fde047; }
+.sag-ansi-fg-4 { color: #60a5fa; }
+.sag-ansi-fg-5 { color: #c084fc; }
+.sag-ansi-fg-6 { color: #67e8f9; }
+.sag-ansi-fg-7 { color: #d1d5db; }
+.sag-ansi-fg-8 { color: #8b949e; }
+.sag-ansi-fg-9 { color: #fca5a5; }
+.sag-ansi-fg-10 { color: #a7f3d0; }
+.sag-ansi-fg-11 { color: #fef08a; }
+.sag-ansi-fg-12 { color: #93c5fd; }
+.sag-ansi-fg-13 { color: #d8b4fe; }
+.sag-ansi-fg-14 { color: #a5f3fc; }
+.sag-ansi-fg-15 { color: #f9fafb; }
+
+.sag-ansi-bg-0 { background-color: #161b22; }
+.sag-ansi-bg-1 { background-color: rgba(248, 113, 113, 0.22); }
+.sag-ansi-bg-2 { background-color: rgba(134, 239, 172, 0.2); }
+.sag-ansi-bg-3 { background-color: rgba(253, 224, 71, 0.2); }
+.sag-ansi-bg-4 { background-color: rgba(96, 165, 250, 0.22); }
+.sag-ansi-bg-5 { background-color: rgba(192, 132, 252, 0.22); }
+.sag-ansi-bg-6 { background-color: rgba(103, 232, 249, 0.2); }
+.sag-ansi-bg-7 { background-color: rgba(209, 213, 219, 0.2); }
+.sag-ansi-bg-8 { background-color: rgba(139, 148, 158, 0.25); }
+.sag-ansi-bg-9 { background-color: rgba(252, 165, 165, 0.26); }
+.sag-ansi-bg-10 { background-color: rgba(167, 243, 208, 0.24); }
+.sag-ansi-bg-11 { background-color: rgba(254, 240, 138, 0.24); }
+.sag-ansi-bg-12 { background-color: rgba(147, 197, 253, 0.26); }
+.sag-ansi-bg-13 { background-color: rgba(216, 180, 254, 0.26); }
+.sag-ansi-bg-14 { background-color: rgba(165, 243, 252, 0.24); }
+.sag-ansi-bg-15 { background-color: rgba(249, 250, 251, 0.22); }
+
+:root[data-sag-theme="greyscale"] .sag-ansi-fg-1,
+:root[data-sag-theme="greyscale"] .sag-ansi-fg-2,
+:root[data-sag-theme="greyscale"] .sag-ansi-fg-3,
+:root[data-sag-theme="greyscale"] .sag-ansi-fg-4,
+:root[data-sag-theme="greyscale"] .sag-ansi-fg-5,
+:root[data-sag-theme="greyscale"] .sag-ansi-fg-6,
+:root[data-sag-theme="greyscale"] .sag-ansi-fg-9,
+:root[data-sag-theme="greyscale"] .sag-ansi-fg-10,
+:root[data-sag-theme="greyscale"] .sag-ansi-fg-11,
+:root[data-sag-theme="greyscale"] .sag-ansi-fg-12,
+:root[data-sag-theme="greyscale"] .sag-ansi-fg-13,
+:root[data-sag-theme="greyscale"] .sag-ansi-fg-14 {
+  color: #e5e5e5;
+}
+
 .sag-code-block {
   border: 1px solid var(--sag-border);
   border-radius: 0.45rem;

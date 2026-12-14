@@ -1,3 +1,4 @@
+import { renderAnsiInto } from "./ansi.ts";
 import {
   attachmentChipInfo,
   browserFileToContentBlock,
@@ -7254,7 +7255,7 @@ export class WorkspaceController {
       liveKey: String(t.outputRev),
       patch: (node) => {
         const screen = node.querySelector<HTMLElement>(".sag-pty-live");
-        if (screen) screen.textContent = t.output || PTY_WAITING_TEXT;
+        if (screen) renderAnsiInto(screen, t.output || PTY_WAITING_TEXT);
       },
     };
   }
@@ -7534,8 +7535,8 @@ export class WorkspaceController {
         if (t.isShell && (t.output || t.state === "running")) {
           const ptyScreen = el("pre", {
             className: `sag-pty-screen font-monospace mt-2 mb-0${t.state === "running" ? " sag-pty-live" : ""}`,
-            text: t.output || PTY_WAITING_TEXT,
           });
+          renderAnsiInto(ptyScreen, t.output || PTY_WAITING_TEXT);
           cardChildren.push(ptyScreen);
 
           if (t.state === "running") {
@@ -7546,15 +7547,16 @@ export class WorkspaceController {
           const outText = [t.output, remainingResult].filter(Boolean).join("\n");
           if (outText) {
             const lineCount = outText.split("\n").length;
+            const outPre = el("pre", {
+              className: "sag-pty-screen font-monospace mt-1 mb-0",
+            });
+            renderAnsiInto(outPre, outText);
             const details = el("details", { className: "mt-2" }, [
               el("summary", {
                 className: "small text-secondary",
                 text: `Output (${lineCount} ${lineCount === 1 ? "line" : "lines"})`,
               }),
-              el("pre", {
-                className: "sag-pty-screen font-monospace mt-1 mb-0",
-                text: outText,
-              }),
+              outPre,
             ]);
             this.bindDetailsOpenState(details, `${sessionId}:tool:${item.id}`, false);
             cardChildren.push(details);

@@ -1,3 +1,4 @@
+import { renderAnsiInto } from "./ansi.ts";
 import { confirmAction, promptInput } from "./confirm.ts";
 import {
   renderMCPAndToolsTab,
@@ -985,16 +986,14 @@ export class DialogController {
       }
       const display = text || "(empty output)";
       if (renderedOutputPid === pid && outputPreEl && outputPreEl.isConnected) {
-        if (outputPreEl.textContent !== display) {
-          outputPreEl.textContent = display;
-        }
+        renderAnsiInto(outputPreEl, display);
         return;
       }
       clearNode(outputBox);
       outputPreEl = el("pre", {
         className: "sag-pty-screen font-monospace",
-        text: display,
       });
+      renderAnsiInto(outputPreEl, display);
       renderedOutputPid = pid;
       outputBox.appendChild(
         el("section", undefined, [
