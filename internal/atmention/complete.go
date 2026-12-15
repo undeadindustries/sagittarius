@@ -39,10 +39,12 @@ type Index struct {
 	ws         *tools.Workspace
 	skillNames func() []string
 
-	mu         sync.Mutex
-	cached     []string
-	cachedAt   time.Time
-	refreshing bool
+	mu               sync.Mutex
+	projectDir       string
+	cached           []string
+	cachedProjectDir string
+	cachedAt         time.Time
+	refreshing       bool
 }
 
 // NewIndex builds a completion index over ws, with skillNames supplying the
@@ -51,10 +53,53 @@ type Index struct {
 // complete against" as "no completion". skillNames is called on the UI thread
 // per keystroke and must not block.
 func NewIndex(ws *tools.Workspace, skillNames func() []string) *Index {
+	return NewIndexWithProjectDir(ws, "", skillNames)
+}
+
+// NewIndexWithProjectDir builds a completion index over ws that skips
+// projectDir in addition to ".sagittarius" when walking workspace files. When
+// projectDir is blank, the index dynamically follows ws.ProjectDirName().
+func NewIndexWithProjectDir(ws *tools.Workspace, projectDir string, skillNames func() []string) *Index {
 	if ws == nil && skillNames == nil {
 		return nil
 	}
-	return &Index{ws: ws, skillNames: skillNames}
+	return &Index{
+		ws:         ws,
+		skillNames: skillNames,
+		projectDir: strings.TrimSpace(projectDir),
+	}
+}
+
+// SetProjectDirName sets an explicit project directory name to skip during "@"
+// file completion (in addition to ".sagittarius"), invalidating any cached
+// listing when the value changes. Passing an empty string reverts to following
+// ws.ProjectDirName().
+func (idx *Index) SetProjectDirName(name string) {
+	if idx == nil {
+		return
+	}
+	trimmed := strings.TrimSpace(name)
+	idx.mu.Lock()
+	if idx.projectDir != trimmed {
+		idx.projectDir = trimmed
+		idx.cached = nil
+		idx.cachedProjectDir = ""
+		idx.cachedAt = time.Time{}
+	}
+	idx.mu.Unlock()
+}
+
+func (idx *Index) effectiveProjectDir() string {
+	idx.mu.Lock()
+	explicit := idx.projectDir
+	idx.mu.Unlock()
+	if explicit != "" {
+		return explicit
+	}
+	if idx.ws != nil {
+		return idx.ws.ProjectDirName()
+	}
+	return tools.SagittariusDirName
 }
 
 // Complete returns file-path and skill suggestions for an active "@" token
@@ -212,9 +257,10 @@ func (idx *Index) files() []string {
 	if idx.ws == nil {
 		return nil
 	}
+	projectDir := idx.effectiveProjectDir()
 	idx.mu.Lock()
 	cached := idx.cached
-	stale := cached == nil || time.Since(idx.cachedAt) >= indexTTL
+	stale := cached == nil || idx.cachedProjectDir != projectDir || time.Since(idx.cachedAt) >= indexTTL
 	startRefresh := stale && !idx.refreshing
 	if startRefresh {
 		idx.refreshing = true
@@ -223,9 +269,10 @@ func (idx *Index) files() []string {
 
 	if startRefresh {
 		go func() {
-			files := walkFiles(idx.ws.Host(), idx.ws.Root())
+			files := walkFiles(idx.ws.Host(), idx.ws.Root(), projectDir)
 			idx.mu.Lock()
 			idx.cached = files
+			idx.cachedProjectDir = projectDir
 			idx.cachedAt = time.Now()
 			idx.refreshing = false
 			idx.mu.Unlock()
@@ -234,18 +281,35 @@ func (idx *Index) files() []string {
 	return cached
 }
 
+// skipDirsFor returns the directory names excluded from completion walks,
+// always skipping ".sagittarius" and adding projectDir when non-empty.
+func skipDirsFor(projectDir string) map[string]bool {
+	trimmed := strings.TrimSpace(projectDir)
+	if trimmed == "" || skipDirs[trimmed] {
+		return skipDirs
+	}
+	out := make(map[string]bool, len(skipDirs)+1)
+	for k, v := range skipDirs {
+		out[k] = v
+	}
+	out[trimmed] = true
+	return out
+}
+
 // walkFiles lists workspace-relative file paths (forward-slashed), skipping
-// well-known noise directories and stopping after maxIndexEntries. When host
-// implements tools.Walker (LocalHost and remote ToolHost accelerators), it
-// runs in a single call; otherwise it walks via host.ReadDir.
-func walkFiles(host tools.Host, root string) []string {
+// well-known noise directories (plus projectDir) and stopping after
+// maxIndexEntries. When host implements tools.Walker (LocalHost and remote
+// ToolHost accelerators), it runs in a single call; otherwise it walks via
+// host.ReadDir.
+func walkFiles(host tools.Host, root, projectDir string) []string {
 	if host == nil {
 		host = tools.LocalHost{}
 	}
+	skip := skipDirsFor(projectDir)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	if walker, ok := host.(tools.Walker); ok {
-		files, err := walker.WalkFiles(ctx, root, skipDirs, maxIndexEntries)
+		files, err := walker.WalkFiles(ctx, root, skip, maxIndexEntries)
 		if err == nil {
 			return files
 		}
@@ -270,7 +334,7 @@ func walkFiles(host tools.Host, root string) []string {
 				rel = relPrefix + "/" + name
 			}
 			if d.IsDir() {
-				if skipDirs[name] {
+				if skip[name] {
 					continue
 				}
 				walkDir(filepath.Join(absDir, name), rel)

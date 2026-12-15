@@ -47,7 +47,7 @@ type compactProposal struct {
 // result for ApplyMemoryCompact. It writes nothing: compaction deletes
 // user-owned content, so it does not get to be fire-and-forget.
 func (r *Runner) PreviewMemoryCompact(ctx context.Context, scope config.SettingScope) (string, error) {
-	path, err := writeMemoryPath(scope, r.WorkDir())
+	path, err := writeMemoryPathFor(scope, r.WorkDir(), r.ProjectDirName())
 	if err != nil {
 		return "", err
 	}

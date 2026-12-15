@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 )
 
 const (
@@ -30,9 +31,11 @@ var (
 // Workspace is the trusted root directory and execution host for path
 // validation and tool I/O.
 type Workspace struct {
-	root  string
-	host  Host
-	posix bool
+	root       string
+	host       Host
+	posix      bool
+	mu         sync.RWMutex
+	projectDir string
 }
 
 // NewWorkspace resolves and validates workDir as the trusted workspace root.
@@ -80,12 +83,45 @@ func NewWorkspace(workDir string, hosts ...Host) (*Workspace, error) {
 	if !info.IsDir() {
 		return nil, fmt.Errorf("workspace: %s is not a directory", real)
 	}
-	return &Workspace{root: real, host: h, posix: posix}, nil
+	return &Workspace{root: real, host: h, posix: posix, projectDir: SagittariusDirName}, nil
 }
 
 // Root returns the absolute trusted workspace path.
 func (w *Workspace) Root() string {
 	return w.root
+}
+
+// ProjectDirName returns the active per-project metadata directory name (such
+// as ".sagittarius" or ".agent"), defaulting to SagittariusDirName when w is
+// nil or unconfigured.
+func (w *Workspace) ProjectDirName() string {
+	if w == nil {
+		return SagittariusDirName
+	}
+	w.mu.RLock()
+	dir := w.projectDir
+	w.mu.RUnlock()
+	if dir == "" {
+		return SagittariusDirName
+	}
+	return dir
+}
+
+// SetProjectDirName updates the workspace's active per-project metadata
+// directory name so boundary guards and search exclusions track project
+// directory overrides without recreating the Workspace. A blank name resets to
+// SagittariusDirName.
+func (w *Workspace) SetProjectDirName(name string) {
+	if w == nil {
+		return
+	}
+	trimmed := strings.TrimSpace(name)
+	if trimmed == "" {
+		trimmed = SagittariusDirName
+	}
+	w.mu.Lock()
+	w.projectDir = trimmed
+	w.mu.Unlock()
 }
 
 // Host returns the workspace's execution host, defaulting to LocalHost when

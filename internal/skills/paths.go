@@ -26,7 +26,13 @@ func UserAgentSkillsDir() (string, error) {
 
 // ProjectSkillsDir returns <workDir>/.sagittarius/skills.
 func ProjectSkillsDir(workDir string) string {
-	return filepath.Join(workDir, config.SagittariusDir, "skills")
+	return ProjectSkillsDirFor(workDir, config.SagittariusDir)
+}
+
+// ProjectSkillsDirFor returns <workDir>/<projectDir>/skills, defaulting a
+// blank projectDir to config.SagittariusDir (".sagittarius").
+func ProjectSkillsDirFor(workDir, projectDir string) string {
+	return filepath.Join(config.ProjectSagittariusDirFor(workDir, projectDir), "skills")
 }
 
 // ProjectAgentSkillsDir returns <workDir>/.agents/skills.

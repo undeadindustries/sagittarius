@@ -21,11 +21,22 @@ type Snapshotter interface {
 // the agent and editor must never write to directly, regardless of boundary
 // enforcement: <root>/.sagittarius/snapshots and <root>/.sagittarius/trash.
 func IsProtectedWritePath(root, absPath string) bool {
+	return IsProtectedWritePathFor(root, absPath, SagittariusDirName)
+}
+
+// IsProtectedWritePathFor reports whether absPath is Sagittarius-managed
+// metadata the agent and editor must never write to directly. It always
+// protects both <root>/<projectDir>/{snapshots,trash} and
+// <root>/.sagittarius/{snapshots,trash} for defense-in-depth.
+func IsProtectedWritePathFor(root, absPath, projectDir string) bool {
 	target := GuardPathKey(absPath)
-	for _, sub := range []string{"snapshots", "trash"} {
-		protected := GuardPathKey(filepath.Join(root, SagittariusDirName, sub))
-		if target == protected || isSubpath(protected, target) {
-			return true
+	dirs := protectedProjectDirs(projectDir)
+	for _, dir := range dirs {
+		for _, sub := range []string{"snapshots", "trash"} {
+			protected := GuardPathKey(filepath.Join(root, dir, sub))
+			if target == protected || isSubpath(protected, target) {
+				return true
+			}
 		}
 	}
 	return false
@@ -37,7 +48,15 @@ func IsProtectedWritePath(root, absPath string) bool {
 // Shared across the local tool Scheduler, remote toolhost, and workspace
 // fsservice so local and remote writes enforce identical protection.
 func IsProtectedEditPath(root, absPath string, extraGlobs []string) bool {
-	if IsProtectedWritePath(root, absPath) {
+	return IsProtectedEditPathFor(root, absPath, SagittariusDirName, extraGlobs)
+}
+
+// IsProtectedEditPathFor reports whether absPath under root is a protected
+// Sagittarius metadata path (for either projectDir or ".sagittarius"), a Git
+// control path (.git/config, .git/hooks/**), or matches any caller-configured
+// extraGlobs.
+func IsProtectedEditPathFor(root, absPath, projectDir string, extraGlobs []string) bool {
+	if IsProtectedWritePathFor(root, absPath, projectDir) {
 		return true
 	}
 	foldedRoot := GuardPathKey(root)
@@ -60,6 +79,41 @@ func IsProtectedEditPath(root, absPath string, extraGlobs []string) bool {
 		}
 	}
 	return false
+}
+
+// protectedProjectDirs returns the project metadata directory names whose
+// snapshots/ and trash/ subdirectories must be guarded. It always includes
+// SagittariusDirName and appends a validated single-segment projectDir when
+// different.
+func protectedProjectDirs(projectDir string) []string {
+	dir := normalizeProjectDirName(projectDir)
+	if strings.EqualFold(dir, SagittariusDirName) {
+		return []string{SagittariusDirName}
+	}
+	return []string{SagittariusDirName, dir}
+}
+
+func normalizeProjectDirName(projectDir string) string {
+	dir := strings.TrimSpace(projectDir)
+	if dir == "" || dir == "." || dir == ".." || strings.ContainsAny(dir, `/\:`) {
+		return SagittariusDirName
+	}
+	return dir
+}
+
+// protectedSearchExcludeArgs returns ripgrep `-g` negative globs excluding
+// internal trash/ and snapshots/ directories for both projectDir and the
+// default ".sagittarius" directory.
+func protectedSearchExcludeArgs(projectDir string) []string {
+	dirs := protectedProjectDirs(projectDir)
+	args := make([]string, 0, len(dirs)*4)
+	for _, dir := range dirs {
+		args = append(args,
+			"-g", "!"+dir+"/trash/**",
+			"-g", "!"+dir+"/snapshots/**",
+		)
+	}
+	return args
 }
 
 // GuardPathKey folds a path into the spelling a protected-path guard must
@@ -108,16 +162,17 @@ func ProjectBoundaryAllow(enforce bool, toolName string, args map[string]any, ws
 	name := canonicalToolName(toolName)
 
 	if IsFileMutatingTool(name) {
+		projectDir := ws.ProjectDirName()
 		if p, err := stringArg(args, ParamFilePath); err == nil {
 			abs := resolveCandidate(p, ws.Root())
-			if IsProtectedEditPath(ws.Root(), abs, nil) {
+			if IsProtectedEditPathFor(ws.Root(), abs, projectDir, nil) {
 				return false, "project boundary: writing to protected Sagittarius or Git metadata is not allowed"
 			}
-			if resolved, rErr := ws.ResolvePath(p); rErr == nil && IsProtectedEditPath(ws.Root(), resolved, nil) {
+			if resolved, rErr := ws.ResolvePath(p); rErr == nil && IsProtectedEditPathFor(ws.Root(), resolved, projectDir, nil) {
 				return false, "project boundary: writing to protected Sagittarius or Git metadata is not allowed"
 			}
 			if _, isLocal := ws.Host().(LocalHost); isLocal {
-				if target, tErr := resolveAtomicWriteTarget(abs); tErr == nil && IsProtectedEditPath(ws.Root(), target, nil) {
+				if target, tErr := resolveAtomicWriteTarget(abs); tErr == nil && IsProtectedEditPathFor(ws.Root(), target, projectDir, nil) {
 					return false, "project boundary: writing to protected Sagittarius or Git metadata is not allowed"
 				}
 			}

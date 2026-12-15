@@ -289,11 +289,10 @@ func resolveUserHome() (string, error) {
 }
 
 func ensureGlobalHome() (string, error) {
-	home, err := resolveUserHome()
+	dir, err := ResolveGlobalHomeDir()
 	if err != nil {
-		return "", fmt.Errorf("resolve home: %w", err)
+		return "", fmt.Errorf("resolve global home: %w", err)
 	}
-	dir := filepath.Join(home, sagittariusDirName)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return "", fmt.Errorf("create sagittarius home %q: %w", dir, err)
 	}
@@ -323,8 +322,8 @@ func platformCLIDirs(goos, home string, getenv func(string) string) []string {
 			dirs = append(dirs, filepath.Join(home, ".local", "bin"))
 		}
 	}
-	if home != "" {
-		dirs = append(dirs, filepath.Join(home, sagittariusDirName, "bin"))
+	if globalDir, err := resolveGlobalHomeDirWith(home, nil, getenv); err == nil && globalDir != "" {
+		dirs = append(dirs, filepath.Join(globalDir, "bin"))
 	}
 	return dirs
 }

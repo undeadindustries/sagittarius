@@ -83,12 +83,15 @@ const (
 
 // RunnerConfig configures a multi-turn agent loop backed by a ContentGenerator.
 type RunnerConfig struct {
-	Runtime      *Runtime
-	Generator    provider.ContentGenerator
-	Model        string
-	WorkDir      string
-	Host         tools.Host
-	ApprovalMode ApprovalMode
+	Runtime   *Runtime
+	Generator provider.ContentGenerator
+	Model     string
+	WorkDir   string
+	// ProjectDirName overrides the workspace-local metadata directory name
+	// (defaults to config.SagittariusDir or Runtime's workspace dir when blank).
+	ProjectDirName string
+	Host           tools.Host
+	ApprovalMode   ApprovalMode
 	// Interactive enables TUI confirmation prompts; headless mode sets false.
 	Interactive bool
 	// ContextManager applies local-context defenses pre-turn and post-tool. Nil
@@ -474,6 +477,24 @@ func (r *Runner) Workspace() *tools.Workspace {
 	return r.workspace
 }
 
+// ProjectDirName returns the active workspace-local metadata directory name
+// (such as ".sagittarius" or an override like ".agent").
+func (r *Runner) ProjectDirName() string {
+	if r == nil || r.workspace == nil {
+		return config.SagittariusDir
+	}
+	return r.workspace.ProjectDirName()
+}
+
+// SetProjectDirName updates the runner's workspace-local metadata directory
+// name (defaulting to config.SagittariusDir when blank).
+func (r *Runner) SetProjectDirName(name string) {
+	if r == nil || r.workspace == nil {
+		return
+	}
+	r.workspace.SetProjectDirName(name)
+}
+
 // skillResolver returns the skill manager backing "@skill:name" mentions, or
 // nil when no catalog is attached (tests, degraded startup). The nil checks are
 // explicit rather than a single return: handing back a nil *skills.Manager
@@ -579,8 +600,15 @@ func NewRunner(cfg RunnerConfig) (*Runner, error) {
 	if err != nil {
 		return nil, fmt.Errorf("agent runner: workspace: %w", err)
 	}
+	projectDir := strings.TrimSpace(cfg.ProjectDirName)
+	if projectDir == "" && cfg.Runtime != nil && cfg.Runtime.Catalog != nil && cfg.Runtime.Catalog.Workspace() != nil {
+		projectDir = cfg.Runtime.Catalog.Workspace().ProjectDirName()
+	}
+	if projectDir != "" {
+		ws.SetProjectDirName(projectDir)
+	}
 
-	memory, memoryFiles, err := DiscoverSystemInstructionAndFilesWithHost(ws.Root(), ws.Host())
+	memory, memoryFiles, err := DiscoverSystemInstructionAndFilesWithHostAndDir(ws.Root(), ws.ProjectDirName(), ws.Host())
 	if err != nil {
 		return nil, fmt.Errorf("agent runner: %w", err)
 	}
@@ -2412,7 +2440,7 @@ func (r *Runner) flushDirtyMemoryIfNeeded() {
 	if !dirty {
 		return
 	}
-	memory, files, err := DiscoverSystemInstructionAndFilesWithHost(r.workDir, r.hostOrLocal())
+	memory, files, err := DiscoverSystemInstructionAndFilesWithHostAndDir(r.workDir, r.ProjectDirName(), r.hostOrLocal())
 	if err != nil {
 		slog.Warn("system: failed to reload dirty memory at rebuild point", "error", err)
 		return

@@ -8,6 +8,7 @@ import (
 
 	"github.com/charmbracelet/lipgloss"
 
+	"github.com/undeadindustries/sagittarius/internal/config"
 	"github.com/undeadindustries/sagittarius/internal/ui"
 	"github.com/undeadindustries/sagittarius/internal/ui/theme"
 )
@@ -113,6 +114,9 @@ func shortenMemoryPath(p, workDir string) string {
 			}
 			return "./" + rel
 		}
+	}
+	if home, err := config.ResolveHome(); err == nil && home != "" && strings.HasPrefix(p, home+string(os.PathSeparator)) {
+		return "~" + p[len(home):]
 	}
 	if home, err := os.UserHomeDir(); err == nil && strings.HasPrefix(p, home+string(os.PathSeparator)) {
 		return "~" + p[len(home):]

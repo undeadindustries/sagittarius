@@ -5,11 +5,15 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"os"
 	"path"
+	"path/filepath"
 	"regexp"
 	"sort"
 	"strings"
 	"sync"
+
+	"github.com/undeadindustries/sagittarius/internal/config"
 )
 
 // errSkillsDisabled is returned by Content when the global skills toggle is off.
@@ -21,6 +25,7 @@ type Manager struct {
 	skills          []Definition
 	active          map[string]struct{}
 	workDir         string
+	projectDir      string
 	projectFS       FS
 	syncer          func(skill Definition, dir string) (string, error)
 	trusted         bool
@@ -41,12 +46,29 @@ func NewManagerWithFS(workDir string, trusted bool, projectFS FS) *Manager {
 		projectFS = osFS{}
 	}
 	return &Manager{
-		workDir:   workDir,
-		projectFS: projectFS,
-		trusted:   trusted,
-		enabled:   true,
-		active:    make(map[string]struct{}),
+		workDir:    workDir,
+		projectDir: config.SagittariusDir,
+		projectFS:  projectFS,
+		trusted:    trusted,
+		enabled:    true,
+		active:     make(map[string]struct{}),
 	}
+}
+
+// SetProjectDirName configures the workspace-local project directory name (for
+// example ".agent") scanned by Discover for project-scoped skills. A blank
+// name resets to config.SagittariusDir (".sagittarius").
+func (m *Manager) SetProjectDirName(name string) {
+	if m == nil {
+		return
+	}
+	trimmed := strings.TrimSpace(name)
+	if trimmed == "" {
+		trimmed = config.SagittariusDir
+	}
+	m.mu.Lock()
+	m.projectDir = trimmed
+	m.mu.Unlock()
 }
 
 // SetSyncer installs an optional callback invoked on ActivateContent / Content
@@ -96,32 +118,37 @@ func (m *Manager) Discover(ctx context.Context, extensionSkills []Definition) er
 	if len(extensionSkills) > 0 {
 		ordered = append(ordered, extensionSkills)
 	}
-	if dir, err := UserSkillsDir(); err == nil {
-		if skills, err := LoadFromDir(dir); err == nil {
+	userDir, userDirErr := UserSkillsDir()
+	if userDirErr == nil {
+		if skills, err := LoadFromDir(userDir); err == nil {
 			ordered = append(ordered, skills)
 		} else {
 			slog.Warn("user skills discovery failed", "error", err)
 		}
 	}
-	if dir, err := UserAgentSkillsDir(); err == nil {
-		if skills, err := LoadFromDir(dir); err == nil {
+	if agentDir, err := UserAgentSkillsDir(); err == nil && (userDirErr != nil || !sameSkillsDir(userDir, agentDir, osFS{})) {
+		if skills, err := LoadFromDir(agentDir); err == nil {
 			ordered = append(ordered, skills)
 		} else {
 			slog.Warn("user agent skills discovery failed", "error", err)
 		}
 	}
 	if m.trusted {
-		if skills, err := LoadFromDirWithFS(ProjectSkillsDir(m.workDir), m.projectFS); err == nil {
+		projSkillsDir := ProjectSkillsDirFor(m.workDir, m.projectDir)
+		if skills, err := LoadFromDirWithFS(projSkillsDir, m.projectFS); err == nil {
 			markProjectScoped(skills)
 			ordered = append(ordered, skills)
 		} else {
 			slog.Warn("project skills discovery failed", "error", err)
 		}
-		if skills, err := LoadFromDirWithFS(ProjectAgentSkillsDir(m.workDir), m.projectFS); err == nil {
-			markProjectScoped(skills)
-			ordered = append(ordered, skills)
-		} else {
-			slog.Warn("project agent skills discovery failed", "error", err)
+		agentSkillsDir := ProjectAgentSkillsDir(m.workDir)
+		if !sameSkillsDir(projSkillsDir, agentSkillsDir, m.projectFS) {
+			if skills, err := LoadFromDirWithFS(agentSkillsDir, m.projectFS); err == nil {
+				markProjectScoped(skills)
+				ordered = append(ordered, skills)
+			} else {
+				slog.Warn("project agent skills discovery failed", "error", err)
+			}
 		}
 	}
 
@@ -341,6 +368,25 @@ func markProjectScoped(defs []Definition) {
 	for i := range defs {
 		defs[i].ProjectScoped = true
 	}
+}
+
+// sameSkillsDir reports whether a and b resolve to the same skills directory,
+// avoiding duplicate discovery and spurious conflict logs when projectDir is
+// ".agents" (or globalDir is "~/.agents").
+func sameSkillsDir(a, b string, fsys FS) bool {
+	ca := filepath.Clean(a)
+	cb := filepath.Clean(b)
+	if ca == cb {
+		return true
+	}
+	if fsys != nil {
+		ai, errA := fsys.Stat(ca)
+		bi, errB := fsys.Stat(cb)
+		if errA == nil && errB == nil && os.SameFile(ai, bi) {
+			return true
+		}
+	}
+	return false
 }
 
 func folderListingWithFS(dir string, fsys FS) (string, error) {

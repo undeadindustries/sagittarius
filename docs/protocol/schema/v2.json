@@ -2692,6 +2692,9 @@
         "boundaryEnforced": {
           "type": "boolean"
         },
+        "projectDirName": {
+          "type": "string"
+        },
         "protectedGlobs": {
           "items": {
             "type": "string"
@@ -6059,11 +6062,17 @@
     "SettingsGetResult": {
       "additionalProperties": false,
       "properties": {
+        "globalDirDisplay": {
+          "type": "string"
+        },
         "hostId": {
           "type": "string"
         },
         "projectAvailable": {
           "type": "boolean"
+        },
+        "projectDirName": {
+          "type": "string"
         },
         "root": {
           "type": "string"
@@ -6136,6 +6145,12 @@
     "SettingsWriteResult": {
       "additionalProperties": false,
       "properties": {
+        "notice": {
+          "type": "string"
+        },
+        "restartRequired": {
+          "type": "boolean"
+        },
         "version": {
           "type": "integer"
         }

@@ -191,6 +191,22 @@
     "defaultValue": "1000"
   },
   {
+    "label": "Paths",
+    "kind": "header"
+  },
+  {
+    "key": "paths.globalDir",
+    "label": "Global directory (restart required)",
+    "kind": "string",
+    "defaultValue": "~/.sagittarius"
+  },
+  {
+    "key": "paths.projectDir",
+    "label": "Project directory name",
+    "kind": "string",
+    "defaultValue": ".sagittarius"
+  },
+  {
     "label": "Secrets",
     "kind": "header"
   },

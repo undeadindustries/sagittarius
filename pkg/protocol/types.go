@@ -665,6 +665,8 @@ type SettingsGetResult struct {
 	HostID           string            `json:"hostId,omitempty"`
 	Version          uint64            `json:"version"`
 	ProjectAvailable bool              `json:"projectAvailable"`
+	GlobalDirDisplay string            `json:"globalDirDisplay,omitempty"`
+	ProjectDirName   string            `json:"projectDirName,omitempty"`
 	Rows             []SettingValueRow `json:"rows"`
 }
 
@@ -690,9 +692,12 @@ type SettingsClearParams struct {
 }
 
 // SettingsWriteResult returns the new version after settings/set or
-// settings/clear.
+// settings/clear, plus optional migration notices and restart guidance when a
+// global directory override requires re-binding daemon resources.
 type SettingsWriteResult struct {
-	Version uint64 `json:"version"`
+	Version         uint64 `json:"version"`
+	Notice          string `json:"notice,omitempty"`
+	RestartRequired bool   `json:"restartRequired,omitempty"`
 }
 
 // Event is the single sequenced notification payload emitted on NotifyEvent.

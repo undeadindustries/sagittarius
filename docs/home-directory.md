@@ -1,7 +1,8 @@
 # Sagittarius home directory
 
 Sagittarius keeps all of its global state under a dedicated home directory,
-`~/.sagittarius`. This is separate from the gemini-cli fork's `~/.gemini`:
+`~/.sagittarius` by default (configurable via `paths.globalDir` or
+`SAGITTARIUS_DIR`). This is separate from the gemini-cli fork's `~/.gemini`:
 Sagittarius never reads or writes `~/.gemini`.
 
 ## First run
@@ -53,16 +54,91 @@ a folder name, the second one gets a numeric suffix (`my-app-1`).
 
 ## Project-level directory
 
-Per-project configuration lives in `<repo>/.sagittarius/`:
+Per-project configuration lives in `<repo>/.sagittarius/` by default
+(configurable via `paths.projectDir`, globally or per project):
 
 | Path | Purpose |
 |------|---------|
-| `<repo>/.sagittarius/settings.json` | Project settings (merged over global, trusted workspaces only) |
-| `<repo>/.sagittarius/skills/` | Project skills |
-| `<repo>/.sagittarius/agents/` | Project agent definitions |
+| `<repo>/<projectDir>/settings.json` | Project settings (merged over global, trusted workspaces only) |
+| `<repo>/<projectDir>/MEMORY.md` | Project-scoped memory entries |
+| `<repo>/<projectDir>/skills/` | Project skills |
+| `<repo>/<projectDir>/agents/` | Project agent definitions |
+| `<repo>/<projectDir>/trash/` | Soft-deleted workspace files (hidden from explorer, search, and watchers) |
+| `<repo>/<projectDir>/snapshots/` | File snapshots for `/diff` and `/undo` |
 
 The sibling `<repo>/.agents/skills/` and `~/.agents/skills/` skill roots are
-still read when present.
+still read when present. If you set `paths.projectDir` to `.agents`, Sagittarius
+deduplicates `<repo>/.agents/skills/` automatically.
+
+## Custom directory overrides
+
+You can move both the global directory (`~/.sagittarius`) and the per-project
+directory (`.sagittarius`) from **Settings -> General -> Paths**, `/settings` in
+the TUI, or `settings.json`. Both settings are blocked while any session has an
+active turn so in-flight transcripts and snapshots cannot be torn.
+
+### Global directory (`paths.globalDir`, Global only)
+
+Set `paths.globalDir` to any absolute path or `~/subdir` path (for example
+`~/.agent`). Paths cannot point to `/`, bare `~`, `$HOME` itself, or a directory
+nested inside the current global folder.
+
+When you save `paths.globalDir`:
+
+1. Sagittarius runs a recursive pre-flight check before moving anything. If a
+   target file already exists with different contents, the move stops with a
+   conflict error naming the colliding paths and leaves every file where it is.
+   Non-conflicting sibling files in a shared folder (such as `~/.agent/skills/`
+   entries from another tool) merge cleanly file by file.
+2. All global Sagittarius files (`settings.json`, `AGENTS.md`, `MEMORY.md`,
+   `skills/`, `agents/`, `prompts/`, `extensions/`, `projects.json`, `tmp/`,
+   `history/`, `logs/`, `ssh/`, `client-tls/`, `desktop-ui.json`,
+   `composer-drafts/`, `hot-exit/`, `sagittarius-credentials.json`,
+   `hooks-trust.json`, `bin/`, `cache/`) move to the new folder. Any mid-move
+   failure rolls back every completed move.
+3. Sagittarius writes a small bootstrap pointer at `~/.sagittarius/home.json`
+   recording `globalDir` and the exact `managedEntries` it moved in. CLI runs,
+   the daemon, and `Sagittarius.app` read `home.json` on startup to locate the
+   active global directory before opening `settings.json`.
+4. The live daemon re-points its settings store to `<newGlobalDir>/settings.json`
+   right away so further edits stay in sync. Because a running daemon cannot
+   re-bind its live Unix socket (`run/daemon.sock`) or open log file in place,
+   restart Sagittarius and the daemon so `run/` and `logs/` switch over cleanly.
+   On the next daemon start, any empty leftover `~/.sagittarius/run/` folder is
+   removed automatically.
+
+To move everything back, clear or reset `paths.globalDir` (or set it back to
+`~/.sagittarius`). Sagittarius moves only its own managed entries back to
+`~/.sagittarius/`, deletes `~/.sagittarius/home.json`, and leaves unrelated
+files from other tools untouched in the shared directory.
+
+### Project directory (`paths.projectDir`, Global or Project scope)
+
+`paths.projectDir` accepts a single clean folder name (for example `.agent`).
+Path separators (`/`, `\`), `:`, `.`, `..`, `.git`, trailing dots or spaces,
+control characters, Windows reserved device names, and names over 64 bytes are
+rejected. Project `settings.json` files cannot supply `paths.*`: the merge
+ignores `paths` from project files so a cloned repository cannot redirect your
+directories.
+
+- **Project scope (single workspace)**: Overrides the folder name for that
+  repository only. Sagittarius moves `<repo>/<oldDir>/` to `<repo>/<newDir>/`
+  (works on both local and remote SSH workspaces), stores the mapping under
+  `paths.projectDirOverrides` in global `settings.json`, and leaves no
+  `.sagittarius/` folder behind in the repository. Clearing the override moves
+  the folder back to the global default.
+- **Global scope (all projects)**: Changes the default project directory name
+  for every project without a per-project override. Sagittarius migrates the
+  active workspace and every reachable local registered project in
+  `projects.json` that has `<root>/<oldDir>` on disk. Registered projects with
+  conflicts or missing permissions are skipped safely and counted in the
+  returned status notice. Clearing the global setting restores `.sagittarius`
+  and moves non-overridden projects back.
+
+Protected-path guards, file explorer hiding, `@` mention completion, grep and
+symbol exclusions, trash operations, and filesystem watchers (local and remote)
+follow the active project directory name immediately while keeping
+`.sagittarius/{trash,snapshots}` protected as well.
 
 ### Project settings merge (dual-scope model)
 
@@ -128,7 +204,7 @@ Sagittarius reads `AGENTS.md` into the system prompt, never `GEMINI.md`.
 
 **These files are yours.** Write them by hand, or generate one with `/init`. The
 memory subsystem does not touch them at all: `/memory` and the `save_memory` tool
-never read, create, edit, or delete an `AGENTS.md` — see `MEMORY.md` below. Asking
+never read, create, edit, or delete an `AGENTS.md` (see `MEMORY.md` below). Asking
 Sagittarius to "put this rule in AGENTS.md" still works and goes through the
 ordinary confirmation-gated file tools, which show you a diff.
 
@@ -160,7 +236,7 @@ the cap.
 
 Earlier versions appended memories under a `## Sagittarius Added Memories`
 heading inside an `AGENTS.md`. Those entries are left exactly where they are.
-There is no migration — moving your file content uninvited is the behavior this
+There is no migration: moving your file content uninvited is the behavior this
 separation exists to stop.
 
 They are still part of your standards, since `AGENTS.md` is read on every
@@ -173,7 +249,8 @@ its bullets by hand when you want them gone, or copy any you want to keep into
 
 | Variable | Effect |
 |----------|--------|
-| `SAGITTARIUS_HOME` | Overrides the home directory root. Paths become `$SAGITTARIUS_HOME/.sagittarius/…`. |
+| `SAGITTARIUS_HOME` | Overrides the user home root. The canonical pointer lives at `$SAGITTARIUS_HOME/.sagittarius/home.json` and default paths become `$SAGITTARIUS_HOME/.sagittarius/…`. |
+| `SAGITTARIUS_DIR` | Overrides the active global Sagittarius directory directly (absolute path or `~/subdir`), taking precedence over `~/.sagittarius/home.json` and the default `~/.sagittarius`. |
 | `SAGITTARIUS_FORCE_FILE_STORAGE=true` | Store credentials in the encrypted file instead of the OS keychain. |
 | `SAGITTARIUS_SYSTEM_SETTINGS_PATH` | Override the system settings path (`/etc/sagittarius/settings.json`). |
 | `SAGITTARIUS_SYSTEM_DEFAULTS_PATH` | Override the system defaults path. |

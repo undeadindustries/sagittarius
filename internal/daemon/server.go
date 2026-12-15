@@ -170,6 +170,7 @@ type Server struct {
 	brainOrphans    brainTermOrphans
 	connSeq         atomic.Uint64
 	remoteGate      remoteGate
+	pathMigrateMu   sync.Mutex
 	conns           map[*jsonrpc.Conn]struct{}
 	restartPending  bool
 	idleShutdown    bool
@@ -1719,10 +1720,7 @@ func (s *Server) openManagedSession(ctx context.Context, p openManagedParams) (*
 		if gErr := s.ensureRemoteBinary(ctx, ws.HostID, prof); gErr != nil {
 			return nil, false, gErr
 		}
-		gSnap, _ := s.storeReg.Global().Snapshot()
-		policy := protocol.HostPolicy{
-			BoundaryEnforced: config.ProjectBoundaryEnforced(gSnap, nil),
-		}
+		policy := s.hostPolicyFor(ws.Key())
 		lease, lErr := s.remotePool.Acquire(ctx, remote.AcquireRequest{
 			HostID:  ws.HostID,
 			Root:    ws.Root,
@@ -2188,10 +2186,7 @@ func (s *Server) openSettingsDocs(ctx context.Context, scope config.SettingScope
 			return nil, storage.Workspace{}, nil, pErr
 		}
 		ws.HostID = resolvedID
-		gSnap, _ := s.storeReg.Global().Snapshot()
-		policy := protocol.HostPolicy{
-			BoundaryEnforced: config.ProjectBoundaryEnforced(gSnap, nil),
-		}
+		policy := s.hostPolicyFor(ws.Key())
 		lease, lErr := s.remotePool.Acquire(ctx, remote.AcquireRequest{
 			HostID:  ws.HostID,
 			Root:    ws.Root,
@@ -2299,12 +2294,15 @@ func (s *Server) handleSettingsGet(ctx context.Context, raw json.RawMessage) (an
 	if scope == config.ScopeProject {
 		ver = docs.ProjectVersion()
 	}
+	globalDir, _ := config.ResolveSagittariusDir()
 	return protocol.SettingsGetResult{
 		Scope:            scope.String(),
 		Root:             docs.WorkDir(),
 		HostID:           ws.HostID,
 		Version:          ver,
 		ProjectAvailable: docs.ProjectAvailable(),
+		GlobalDirDisplay: config.FormatGlobalDirDisplay(globalDir),
+		ProjectDirName:   docs.ProjectDirName(),
 		Rows:             rows,
 	}, nil
 }
@@ -2321,21 +2319,48 @@ func (s *Server) handleSettingsSet(ctx context.Context, raw json.RawMessage) (an
 	if err != nil {
 		return nil, err
 	}
+	isPathSetting := in.Key == config.GlobalDirSettingKey || in.Key == config.ProjectDirSettingKey
+	if isPathSetting {
+		s.pathMigrateMu.Lock()
+		defer s.pathMigrateMu.Unlock()
+		if s.anyActiveTurn() {
+			return nil, &jsonrpc.RPCError{
+				Code:    protocol.ErrCodeTurnInProgress,
+				Message: "cannot change directory paths while a turn is active",
+			}
+		}
+	}
 	docs, ws, rel, err := s.openSettingsDocs(ctx, scope, in.HostID, in.Root)
 	if err != nil {
 		return nil, err
 	}
 	defer rel()
 
-	ver, err := agent.ApplyScopedSetting(ctx, docs, scope, in.IfVersion, in.Key, in.Value)
+	res, err := agent.ApplyScopedSettingWithResult(ctx, docs, scope, in.IfVersion, in.Key, in.Value)
 	if err != nil {
 		if errors.Is(err, config.ErrSettingsConflict) {
 			return nil, &jsonrpc.RPCError{Code: protocol.ErrCodeSettingsConflict, Message: err.Error()}
 		}
 		return nil, err
 	}
-	s.rebuildMatchingSessions(ctx, rebuildTarget{scope: scope, version: ver}, ws.Key())
-	return protocol.SettingsWriteResult{Version: ver}, nil
+	for _, p := range res.ReboundProjects {
+		if rErr := s.storeReg.RebindProjectDir(p.WorkspaceKey, p.WorkDir, p.ProjectDir, nil); rErr != nil {
+			s.logger.Warn("rebind project store after global projectDir change failed",
+				"workspace", p.WorkspaceKey, "projectDir", p.ProjectDir, "error", rErr)
+		}
+	}
+	targetVer := res.Version
+	if isPathSetting {
+		// Force synchronous rebuild so live sessions reflect rebound ProjectStores
+		// and migrated project folders before the RPC returns.
+		targetVer = 0
+	}
+	s.rebuildMatchingSessions(ctx, rebuildTarget{scope: scope, version: targetVer}, ws.Key())
+	return protocol.SettingsWriteResult{
+		Version:         res.Version,
+		Notice:          res.Notice,
+		RestartRequired: res.RestartRequired,
+	}, nil
 }
 
 func (s *Server) handleSettingsClear(ctx context.Context, raw json.RawMessage) (any, error) {
@@ -2350,21 +2375,92 @@ func (s *Server) handleSettingsClear(ctx context.Context, raw json.RawMessage) (
 	if err != nil {
 		return nil, err
 	}
+	isPathSetting := in.Key == config.GlobalDirSettingKey || in.Key == config.ProjectDirSettingKey
+	if isPathSetting {
+		s.pathMigrateMu.Lock()
+		defer s.pathMigrateMu.Unlock()
+		if s.anyActiveTurn() {
+			return nil, &jsonrpc.RPCError{
+				Code:    protocol.ErrCodeTurnInProgress,
+				Message: "cannot change directory paths while a turn is active",
+			}
+		}
+	}
 	docs, ws, rel, err := s.openSettingsDocs(ctx, scope, in.HostID, in.Root)
 	if err != nil {
 		return nil, err
 	}
 	defer rel()
 
-	ver, err := agent.ClearScopedSetting(ctx, docs, scope, in.IfVersion, in.Key)
+	res, err := agent.ClearScopedSettingWithResult(ctx, docs, scope, in.IfVersion, in.Key)
 	if err != nil {
 		if errors.Is(err, config.ErrSettingsConflict) {
 			return nil, &jsonrpc.RPCError{Code: protocol.ErrCodeSettingsConflict, Message: err.Error()}
 		}
 		return nil, err
 	}
-	s.rebuildMatchingSessions(ctx, rebuildTarget{scope: scope, version: ver}, ws.Key())
-	return protocol.SettingsWriteResult{Version: ver}, nil
+	for _, p := range res.ReboundProjects {
+		if rErr := s.storeReg.RebindProjectDir(p.WorkspaceKey, p.WorkDir, p.ProjectDir, nil); rErr != nil {
+			s.logger.Warn("rebind project store after global projectDir clear failed",
+				"workspace", p.WorkspaceKey, "projectDir", p.ProjectDir, "error", rErr)
+		}
+	}
+	targetVer := res.Version
+	if isPathSetting {
+		targetVer = 0
+	}
+	s.rebuildMatchingSessions(ctx, rebuildTarget{scope: scope, version: targetVer}, ws.Key())
+	return protocol.SettingsWriteResult{
+		Version:         res.Version,
+		Notice:          res.Notice,
+		RestartRequired: res.RestartRequired,
+	}, nil
+}
+
+// anyActiveTurn reports whether any managed session currently has a turn in
+// flight. Path-override migrations refuse to run while any turn is active to
+// avoid torn JSONL or snapshot writes.
+func (s *Server) anyActiveTurn() bool {
+	s.mu.Lock()
+	sessions := make([]*managedSession, 0, len(s.sessions))
+	for _, ms := range s.sessions {
+		if ms != nil {
+			sessions = append(sessions, ms)
+		}
+	}
+	s.mu.Unlock()
+	for _, ms := range sessions {
+		ms.mu.Lock()
+		busy := ms.activeTurnID != ""
+		ms.mu.Unlock()
+		if busy {
+			return true
+		}
+	}
+	return false
+}
+
+// resolveProjectDirName returns the effective project directory name for wsKey
+// from the current global settings snapshot.
+func (s *Server) resolveProjectDirName(wsKey string) string {
+	if s == nil || s.storeReg == nil || s.storeReg.Global() == nil {
+		return config.SagittariusDir
+	}
+	gSnap, _ := s.storeReg.Global().Snapshot()
+	return config.ResolveProjectDirName(gSnap, wsKey)
+}
+
+// hostPolicyFor builds the remote ToolHost confinement policy for wsKey from
+// the latest global settings snapshot.
+func (s *Server) hostPolicyFor(wsKey string) protocol.HostPolicy {
+	var gSnap *config.Settings
+	if s != nil && s.storeReg != nil && s.storeReg.Global() != nil {
+		gSnap, _ = s.storeReg.Global().Snapshot()
+	}
+	return protocol.HostPolicy{
+		BoundaryEnforced: config.ProjectBoundaryEnforced(gSnap, nil),
+		ProjectDirName:   config.ResolveProjectDirName(gSnap, wsKey),
+	}
 }
 
 // rebuildMatchingSessions rebuilds affected sessions before the settings RPC

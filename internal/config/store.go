@@ -87,8 +87,36 @@ func NewGlobalStore(loader *Loader) (*GlobalStore, error) {
 	}, nil
 }
 
-// Loader returns the underlying settings Loader.
-func (g *GlobalStore) Loader() *Loader { return g.loader }
+// Loader returns the underlying settings Loader. Safe for concurrent use with
+// SetLoaderPath.
+func (g *GlobalStore) Loader() *Loader {
+	g.mu.RLock()
+	defer g.mu.RUnlock()
+	return g.loader
+}
+
+// SetLoaderPath re-points the store's backing Loader to newPath (for example
+// after migrating the global Sagittarius directory) so subsequent saves write
+// directly to the new settings.json without split-brain.
+func (g *GlobalStore) SetLoaderPath(newPath string) {
+	if g == nil {
+		return
+	}
+	trimmed := strings.TrimSpace(newPath)
+	if trimmed == "" {
+		return
+	}
+	g.mu.Lock()
+	var notifier *ReloadNotifier
+	if g.loader != nil {
+		notifier = g.loader.notifier
+	}
+	g.loader = &Loader{
+		path:     filepath.Clean(trimmed),
+		notifier: notifier,
+	}
+	g.mu.Unlock()
+}
 
 // Snapshot returns an isolated copy of the current global Settings and its
 // monotonic version counter.
@@ -184,14 +212,15 @@ func (g *GlobalStore) notify(ev ChangeEvent) {
 }
 
 // ProjectStore coordinates atomic reads and writes to a single workspace's
-// <workDir>/.sagittarius/settings.json across sessions sharing that project.
+// <workDir>/<projectDirName>/settings.json across sessions sharing that project.
 type ProjectStore struct {
-	mu        sync.RWMutex
-	key       string
-	workDir   string
-	projectFS ProjectFS
-	current   *Settings // nil when no project file exists yet
-	version   uint64
+	mu             sync.RWMutex
+	key            string
+	workDir        string
+	projectDirName string
+	projectFS      ProjectFS
+	current        *Settings // nil when no project file exists yet
+	version        uint64
 
 	subSeq atomic.Uint64
 	subsMu sync.RWMutex
@@ -201,13 +230,20 @@ type ProjectStore struct {
 // NewProjectStore loads the project settings for workDir (missing file yields a
 // nil snapshot at version 1).
 func NewProjectStore(workDir string) (*ProjectStore, error) {
-	return NewProjectStoreWithFS(workDir, workDir, nil)
+	return NewProjectStoreWithFSAndDir(workDir, workDir, SagittariusDir, nil)
 }
 
 // NewProjectStoreWithFS loads project settings for workDir via pfs (local OS
 // when nil), keying ChangeEvents under key (for example "ssh://<host>/<root>"
 // on remote workspaces).
 func NewProjectStoreWithFS(key, workDir string, pfs ProjectFS) (*ProjectStore, error) {
+	return NewProjectStoreWithFSAndDir(key, workDir, SagittariusDir, pfs)
+}
+
+// NewProjectStoreWithFSAndDir loads project settings from
+// <workDir>/<dirName>/settings.json via pfs (local OS when nil), defaulting
+// dirName to SagittariusDir when blank.
+func NewProjectStoreWithFSAndDir(key, workDir, dirName string, pfs ProjectFS) (*ProjectStore, error) {
 	if workDir == "" {
 		return nil, fmt.Errorf("project store: %w", ErrNoProjectScope)
 	}
@@ -215,9 +251,13 @@ func NewProjectStoreWithFS(key, workDir string, pfs ProjectFS) (*ProjectStore, e
 	if key == "" {
 		key = clean
 	}
-	loaded, err := LoadProjectSettingsWithFS(clean, pfs)
+	dirName = strings.TrimSpace(dirName)
+	if dirName == "" {
+		dirName = SagittariusDir
+	}
+	loaded, err := LoadProjectSettingsWithFSAndDir(clean, dirName, pfs)
 	if err != nil {
-		slog.Warn("could not load project settings", "workDir", clean, "error", err)
+		slog.Warn("could not load project settings", "workDir", clean, "projectDir", dirName, "error", err)
 		loaded = nil
 	}
 	snap, err := cloneSettingsSnapshot(loaded)
@@ -225,17 +265,83 @@ func NewProjectStoreWithFS(key, workDir string, pfs ProjectFS) (*ProjectStore, e
 		return nil, fmt.Errorf("project store snapshot: %w", err)
 	}
 	return &ProjectStore{
-		key:       key,
-		workDir:   clean,
-		projectFS: pfs,
-		current:   snap,
-		version:   1,
-		subs:      make(map[uint64]func(ChangeEvent)),
+		key:            key,
+		workDir:        clean,
+		projectDirName: dirName,
+		projectFS:      pfs,
+		current:        snap,
+		version:        1,
+		subs:           make(map[uint64]func(ChangeEvent)),
 	}, nil
 }
 
 // WorkDir returns the project root directory governed by p.
 func (p *ProjectStore) WorkDir() string { return p.workDir }
+
+// ProjectDirName returns the active project directory name governed by p.
+func (p *ProjectStore) ProjectDirName() string {
+	if p == nil {
+		return SagittariusDir
+	}
+	p.mu.RLock()
+	name := p.projectDirName
+	p.mu.RUnlock()
+	if strings.TrimSpace(name) == "" {
+		return SagittariusDir
+	}
+	return name
+}
+
+// Reload re-reads the project settings file from disk (or remote ProjectFS)
+// using the store's active projectDirName, publishes the new snapshot, bumps
+// the version, and notifies subscribers off-lock.
+func (p *ProjectStore) Reload() error {
+	if p == nil {
+		return nil
+	}
+	p.mu.RLock()
+	dirName := p.projectDirName
+	pfs := p.projectFS
+	p.mu.RUnlock()
+	return p.rebindDir(dirName, pfs)
+}
+
+func (p *ProjectStore) rebindDir(newDirName string, pfs ProjectFS) error {
+	dirName := strings.TrimSpace(newDirName)
+	if dirName == "" {
+		dirName = SagittariusDir
+	}
+	p.mu.RLock()
+	activeFS := p.projectFS
+	workDir := p.workDir
+	p.mu.RUnlock()
+	if pfs != nil {
+		activeFS = pfs
+	}
+
+	loaded, err := LoadProjectSettingsWithFSAndDir(workDir, dirName, activeFS)
+	if err != nil {
+		return fmt.Errorf("reload project settings (%s): %w", dirName, err)
+	}
+	snap, err := cloneSettingsSnapshot(loaded)
+	if err != nil {
+		return fmt.Errorf("clone reloaded project settings: %w", err)
+	}
+
+	p.mu.Lock()
+	p.projectDirName = dirName
+	if pfs != nil {
+		p.projectFS = pfs
+	}
+	p.current = snap
+	p.version++
+	rootKey := gOrKey(p.key, p.workDir)
+	verNum := p.version
+	p.mu.Unlock()
+
+	p.notify(ChangeEvent{Scope: ScopeProject, Root: rootKey, Version: verNum})
+	return nil
+}
 
 // SetProjectFS replaces the active ProjectFS (e.g. a fresh remote Lease) used
 // by subsequent mutations on p. Safe for concurrent use.
@@ -315,7 +421,11 @@ func (p *ProjectStore) Mutate(ifVersion uint64, globalSnap *Settings, fn func(pr
 		p.mu.Unlock()
 		return nil, 0, err
 	}
-	if err := writeProjectSettingsAtomicWithFS(p.workDir, working, p.projectFS); err != nil {
+	dirName := p.projectDirName
+	if strings.TrimSpace(dirName) == "" {
+		dirName = SagittariusDir
+	}
+	if err := writeProjectSettingsAtomicWithFSAndDir(p.workDir, dirName, working, p.projectFS); err != nil {
 		p.mu.Unlock()
 		return nil, 0, err
 	}
@@ -354,14 +464,14 @@ func (p *ProjectStore) notify(ev ChangeEvent) {
 	}
 }
 
-func writeProjectSettingsAtomicWithFS(workDir string, project *Settings, pfs ProjectFS) error {
+func writeProjectSettingsAtomicWithFSAndDir(workDir, dirName string, project *Settings, pfs ProjectFS) error {
 	if workDir == "" {
 		return fmt.Errorf("save project settings: %w", ErrNoProjectScope)
 	}
 	if project == nil {
 		project = &Settings{Raw: map[string]json.RawMessage{}}
 	}
-	path := ResolveProjectSettingsPath(workDir)
+	path := ResolveProjectSettingsPathFor(workDir, dirName)
 	out, err := encodeSettingsDocument(project)
 	if err != nil {
 		return err
@@ -479,12 +589,14 @@ func (r *StoreRegistry) ProjectWithHost(workspaceKey, workDir, hostID string, pf
 		return nil, nil
 	}
 	clean := filepath.Clean(workDir)
-	if hostID == "" && pfs == nil && sameSettingsFile(ResolveProjectSettingsPath(clean), r.global.Loader().Path()) {
-		return nil, nil
-	}
-	key := workspaceKey
+	key := strings.TrimSpace(workspaceKey)
 	if key == "" {
-		key = clean
+		key = workspaceKeyForHost(clean, hostID)
+	}
+	gSnap, _ := r.global.Snapshot()
+	projectDirName := ResolveProjectDirName(gSnap, key)
+	if hostID == "" && pfs == nil && sameSettingsFile(ResolveProjectSettingsPathFor(clean, projectDirName), r.global.Loader().Path()) {
+		return nil, nil
 	}
 	r.mu.Lock()
 	if ps, ok := r.projects[key]; ok {
@@ -509,7 +621,7 @@ func (r *StoreRegistry) ProjectWithHost(workspaceKey, workDir, hostID string, pf
 	r.loading[key] = ld
 	r.mu.Unlock()
 
-	ps, err := NewProjectStoreWithFS(key, clean, pfs)
+	ps, err := NewProjectStoreWithFSAndDir(key, clean, projectDirName, pfs)
 
 	r.mu.Lock()
 	delete(r.loading, key)
@@ -524,6 +636,58 @@ func (r *StoreRegistry) ProjectWithHost(workspaceKey, workDir, hostID string, pf
 		return nil, err
 	}
 	return ps, nil
+}
+
+// RebindProjectDir updates an open ProjectStore's directory name after a
+// project-directory migration, reloads its snapshot from
+// <workDir>/<newDirName>/settings.json, advances its version, and notifies
+// subscribers so every attached Documents view refreshes immediately. When no
+// ProjectStore is currently open for key, RebindProjectDir is a no-op.
+func (r *StoreRegistry) RebindProjectDir(key, workDir, newDirName string, pfs ProjectFS) error {
+	if r == nil {
+		return nil
+	}
+	dirName := SagittariusDir
+	if strings.TrimSpace(newDirName) != "" {
+		cleanDir, err := ValidateProjectDirName(newDirName)
+		if err != nil {
+			return fmt.Errorf("rebind project dir: %w", err)
+		}
+		if cleanDir != "" {
+			dirName = cleanDir
+		}
+	}
+	lookupKey := strings.TrimSpace(key)
+	cleanWorkDir := ""
+	if strings.TrimSpace(workDir) != "" {
+		cleanWorkDir = filepath.Clean(workDir)
+	}
+	if lookupKey == "" {
+		lookupKey = cleanWorkDir
+	}
+	if lookupKey == "" {
+		return nil
+	}
+
+	r.mu.Lock()
+	ps := r.projects[lookupKey]
+	if ps == nil && cleanWorkDir != "" && cleanWorkDir != lookupKey {
+		ps = r.projects[cleanWorkDir]
+	}
+	if ps == nil {
+		for existingKey, candidate := range r.projects {
+			if workspaceKeysMatch(existingKey, lookupKey) {
+				ps = candidate
+				break
+			}
+		}
+	}
+	r.mu.Unlock()
+
+	if ps == nil {
+		return nil
+	}
+	return ps.rebindDir(dirName, pfs)
 }
 
 // Subscribe registers fn to receive ChangeEvents from the GlobalStore and every
@@ -579,20 +743,28 @@ func (r *StoreRegistry) OpenDocumentsWithHost(workspaceKey, workDir, hostID stri
 	if ps != nil {
 		effWorkDir = ps.WorkDir()
 	}
+	key := strings.TrimSpace(workspaceKey)
+	if key == "" && workDir != "" {
+		key = workspaceKeyForHost(filepath.Clean(workDir), hostID)
+	}
 	gSnap, _ := r.global.Snapshot()
+	projectDirName := ResolveProjectDirName(gSnap, key)
 	var pSnap *Settings
 	if ps != nil {
 		pSnap, _ = ps.Snapshot()
+		projectDirName = ps.ProjectDirName()
 	}
 	d := &Documents{
-		Global:       gSnap,
-		Project:      pSnap,
-		workDir:      effWorkDir,
-		hostID:       strings.TrimSpace(hostID),
-		projectFS:    pfs,
-		loader:       r.global.Loader(),
-		globalStore:  r.global,
-		projectStore: ps,
+		Global:         gSnap,
+		Project:        pSnap,
+		workDir:        effWorkDir,
+		workspaceKey:   key,
+		projectDirName: projectDirName,
+		hostID:         strings.TrimSpace(hostID),
+		projectFS:      pfs,
+		loader:         r.global.Loader(),
+		globalStore:    r.global,
+		projectStore:   ps,
 	}
 	d.merged = d.computeMergedLocked()
 

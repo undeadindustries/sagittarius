@@ -33,13 +33,30 @@ const (
 // LocalBackend serves workspace-confined fs/* calls over a kernel-enforced
 // *os.Root handle on the local filesystem.
 type LocalBackend struct {
-	absRoot string
-	osRoot  *os.Root
-	gitEnv  []string
+	absRoot    string
+	projectDir string
+	osRoot     *os.Root
+	gitEnv     []string
 }
 
-// OpenLocal opens canonicalized directory workDir under *os.Root confinement.
+// OpenLocal opens canonicalized directory workDir under *os.Root confinement
+// using the default ".sagittarius" project directory name.
 func OpenLocal(workDir string, baseEnv []string) (*LocalBackend, error) {
+	return openLocalWithDir(workDir, tools.SagittariusDirName, baseEnv)
+}
+
+// OpenLocalWithDir opens canonicalized directory root under *os.Root
+// confinement using projectDir as the active project metadata directory name
+// (defaulting to ".sagittarius" when blank).
+func OpenLocalWithDir(root, projectDir string, baseEnv []string) (Backend, error) {
+	b, err := openLocalWithDir(root, projectDir, baseEnv)
+	if err != nil {
+		return nil, err
+	}
+	return b, nil
+}
+
+func openLocalWithDir(workDir, projectDir string, baseEnv []string) (*LocalBackend, error) {
 	trimmed := strings.TrimSpace(workDir)
 	if trimmed == "" || !filepath.IsAbs(trimmed) {
 		return nil, rpcErr(protocol.ErrCodeWorkspaceReq, "workspace root must be an absolute path")
@@ -61,10 +78,19 @@ func OpenLocal(workDir string, baseEnv []string) (*LocalBackend, error) {
 		return nil, mapFSError("open root", real, err)
 	}
 	return &LocalBackend{
-		absRoot: real,
-		osRoot:  r,
-		gitEnv:  withGitNoLocks(baseEnv),
+		absRoot:    real,
+		projectDir: normalizeProjectDir(projectDir),
+		osRoot:     r,
+		gitEnv:     withGitNoLocks(baseEnv),
 	}, nil
+}
+
+func (b *LocalBackend) projectDirName() string {
+	return normalizeProjectDir(b.projectDir)
+}
+
+func (b *LocalBackend) trashRelDir() string {
+	return path.Join(b.projectDirName(), "trash")
 }
 
 // Root returns the canonical absolute root path of b.
@@ -83,7 +109,7 @@ func (b *LocalBackend) List(ctx context.Context, in protocol.FSListParams) (*pro
 	if err := ctx.Err(); err != nil {
 		return nil, mapFSError("list", in.Path, err)
 	}
-	rel, err := CleanRelPath(in.Path, true, runtime.GOOS == "windows")
+	rel, err := CleanRelPathFor(in.Path, true, runtime.GOOS == "windows", b.projectDirName())
 	if err != nil {
 		return nil, err
 	}
@@ -117,7 +143,7 @@ func (b *LocalBackend) List(ctx context.Context, in protocol.FSListParams) (*pro
 			return nil, mapFSError("list", rel, err)
 		}
 		name := de.Name()
-		if ShouldSkipListingEntry(rel, name) {
+		if ShouldSkipListingEntryFor(rel, name, b.projectDirName()) {
 			continue
 		}
 		childRel := name
@@ -180,7 +206,7 @@ func (b *LocalBackend) Stat(ctx context.Context, in protocol.FSStatParams) (*pro
 	if err := ctx.Err(); err != nil {
 		return nil, mapFSError("stat", in.Path, err)
 	}
-	rel, err := CleanRelPath(in.Path, true, runtime.GOOS == "windows")
+	rel, err := CleanRelPathFor(in.Path, true, runtime.GOOS == "windows", b.projectDirName())
 	if err != nil {
 		return nil, err
 	}
@@ -251,7 +277,7 @@ func (b *LocalBackend) StatBatch(ctx context.Context, in protocol.FSStatBatchPar
 		if strings.TrimSpace(raw) == "" {
 			continue
 		}
-		rel, err := CleanRelPath(raw, true, runtime.GOOS == "windows")
+		rel, err := CleanRelPathFor(raw, true, runtime.GOOS == "windows", b.projectDirName())
 		if err != nil {
 			return nil, err
 		}
@@ -277,7 +303,7 @@ func (b *LocalBackend) Read(ctx context.Context, in protocol.FSReadParams) (*pro
 	if in.Offset < 0 {
 		return nil, rpcErr(jsonrpc.ErrInvalidParams, "offset must be >= 0")
 	}
-	rel, err := CleanRelPath(in.Path, false, runtime.GOOS == "windows")
+	rel, err := CleanRelPathFor(in.Path, false, runtime.GOOS == "windows", b.projectDirName())
 	if err != nil {
 		return nil, err
 	}
@@ -388,7 +414,7 @@ func (b *LocalBackend) Index(ctx context.Context) (*protocol.FSIndexResult, erro
 		if dir := path.Dir(slashP); dir != "." {
 			parentRel = dir
 		}
-		if ShouldSkipListingEntry(parentRel, d.Name()) {
+		if ShouldSkipListingEntryFor(parentRel, d.Name(), b.projectDirName()) {
 			if d.IsDir() {
 				return fs.SkipDir
 			}
@@ -435,7 +461,7 @@ func (b *LocalBackend) GitStatus(ctx context.Context) (*protocol.FSGitStatusResu
 		}
 		return &protocol.FSGitStatusResult{IsRepo: false}, nil
 	}
-	parsed := ParseGitStatusPorcelainV2(out.buf.Bytes(), out.truncated)
+	parsed := ParseGitStatusPorcelainV2For(out.buf.Bytes(), out.truncated, b.projectDirName())
 	return &parsed, nil
 }
 
@@ -452,10 +478,10 @@ func (b *LocalBackend) gitIndex(ctx context.Context) ([]string, bool, bool) {
 	if err := cmd.Run(); err != nil {
 		return nil, false, false
 	}
-	return parseGitLsFilesNUL(out.buf.Bytes(), out.truncated)
+	return parseGitLsFilesNUL(out.buf.Bytes(), out.truncated, b.projectDirName())
 }
 
-func parseGitLsFilesNUL(raw []byte, byteTruncated bool) ([]string, bool, bool) {
+func parseGitLsFilesNUL(raw []byte, byteTruncated bool, projectDir string) ([]string, bool, bool) {
 	tokens := bytes.Split(raw, []byte{0})
 	paths := make([]string, 0, len(tokens))
 	truncated := byteTruncated
@@ -464,7 +490,7 @@ func parseGitLsFilesNUL(raw []byte, byteTruncated bool) ([]string, bool, bool) {
 			continue
 		}
 		p := cleanGitRel(string(tok))
-		if p == "" || IsProtectedInternalRel(p) {
+		if p == "" || IsProtectedInternalRelFor(p, projectDir) {
 			continue
 		}
 		if len(paths) >= protocol.MaxFSIndexPaths {
@@ -485,7 +511,7 @@ func (b *LocalBackend) classifySymlinkTarget(slashRel, osRel string) string {
 		}
 		return "broken"
 	}
-	if IsProtectedInternalRel(resolved) {
+	if IsProtectedInternalRelFor(resolved, b.projectDirName()) {
 		return "outside"
 	}
 	fi, err := b.osRoot.Stat(toOSRel(resolved))
@@ -635,14 +661,15 @@ func (b *LocalBackend) resolveReadableRel(rel string, followLeaf bool) (string, 
 	if err != nil {
 		return "", err
 	}
-	if IsProtectedInternalRel(resolved) {
+	if IsProtectedInternalRelFor(resolved, b.projectDirName()) {
 		return "", rpcErr(protocol.ErrCodeFSProtected, "access to internal Sagittarius metadata is not allowed")
 	}
 	return resolved, nil
 }
 
 func (b *LocalBackend) resolveMutableRel(raw string, followLeaf bool) (rel, resolvedRel string, err error) {
-	rel, err = cleanMutableRel(raw, runtime.GOOS == "windows", b.absRoot)
+	projectDir := b.projectDirName()
+	rel, err = cleanMutableRelFor(raw, runtime.GOOS == "windows", b.absRoot, projectDir)
 	if err != nil {
 		return "", "", err
 	}
@@ -650,11 +677,11 @@ func (b *LocalBackend) resolveMutableRel(raw string, followLeaf bool) (rel, reso
 	if err != nil {
 		return "", "", err
 	}
-	if resolvedRel == "" || IsProtectedMutationRel(resolvedRel) {
+	if resolvedRel == "" || IsProtectedMutationRelFor(resolvedRel, projectDir) {
 		return "", "", rpcErr(protocol.ErrCodeFSProtected, fmt.Sprintf("%s points to a protected path and cannot be modified", rel))
 	}
 	resolvedAbs := filepath.Join(b.absRoot, filepath.FromSlash(resolvedRel))
-	if tools.IsProtectedEditPath(b.absRoot, resolvedAbs, nil) {
+	if tools.IsProtectedEditPathFor(b.absRoot, resolvedAbs, projectDir, nil) {
 		return "", "", rpcErr(protocol.ErrCodeFSProtected, fmt.Sprintf("%s points to a protected path and cannot be modified", rel))
 	}
 	return rel, resolvedRel, nil

@@ -116,9 +116,10 @@ func (s *Server) handleFSWatch(_ context.Context, conn *jsonrpc.Conn, raw json.R
 	if s.watcher == nil {
 		pump := newHostWatchPump(conn)
 		w, wErr := fswatch.New(fswatch.Config{
-			Root:     s.sandbox.wsRoot,
-			MaxDirs:  protocol.MaxFSWatchDirs,
-			MaxFiles: protocol.MaxFSWatchFiles,
+			Root:           s.sandbox.wsRoot,
+			ProjectDirName: s.sandbox.projectDirName(),
+			MaxDirs:        protocol.MaxFSWatchDirs,
+			MaxFiles:       protocol.MaxFSWatchFiles,
 		}, pump.push)
 		if wErr != nil {
 			pump.close()

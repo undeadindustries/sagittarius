@@ -778,12 +778,11 @@ func (s *Server) openTerminalHost(ctx context.Context, ws storage.Workspace, pro
 	if err := s.ensureRemoteBinary(ctx, ws.HostID, prof); err != nil {
 		return nil, nil, nil, err
 	}
-	gSnap, _ := s.storeReg.Global().Snapshot()
 	lease, err := s.remotePool.Acquire(ctx, remote.AcquireRequest{
 		HostID:  ws.HostID,
 		Root:    ws.Root,
 		Profile: prof,
-		Policy:  protocol.HostPolicy{BoundaryEnforced: config.ProjectBoundaryEnforced(gSnap, nil)},
+		Policy:  s.hostPolicyFor(ws.Key()),
 	})
 	if err != nil {
 		return nil, nil, nil, err

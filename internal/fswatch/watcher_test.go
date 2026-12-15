@@ -251,3 +251,88 @@ func TestWatcherRewatchesDeletedAndRecreatedDir(t *testing.T) {
 		return slices.Contains(b.Paths, "dist/bundle.js")
 	})
 }
+
+func TestWatcherCustomProjectDirBlocksTrashAndSnapshots(t *testing.T) {
+	t.Parallel()
+
+	root := t.TempDir()
+	for _, rel := range []string{
+		".agent/trash",
+		".agent/snapshots",
+		".sagittarius/trash",
+		".sagittarius/snapshots",
+	} {
+		if err := os.MkdirAll(filepath.Join(root, filepath.FromSlash(rel)), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	batches := make(chan Batch, 16)
+	w, err := New(Config{
+		Root:           root,
+		ProjectDirName: ".agent",
+		Debounce:       25 * time.Millisecond,
+		MaxWait:        100 * time.Millisecond,
+	}, func(b Batch) {
+		batches <- b
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer func() { _ = w.Close() }()
+
+	// Explicit watches on .agent/{trash,snapshots} and .sagittarius/{trash,snapshots}
+	// must all be rejected while watching .agent itself succeeds.
+	st, err := w.SetTargets([]string{
+		".agent",
+		".agent/trash",
+		".agent/snapshots",
+		".sagittarius/trash",
+		".sagittarius/snapshots",
+	}, nil, false)
+	if err != nil {
+		t.Fatalf("SetTargets: %v", err)
+	}
+	if st.WatchedDirs != 1 {
+		t.Fatalf("Status = %+v, want WatchedDirs=1 (only .agent)", st)
+	}
+
+	// Verify event-level suppression inside .agent/trash and .agent/snapshots.
+	for _, tc := range []struct {
+		rel  string
+		want bool
+	}{
+		{".agent/trash", true},
+		{".agent/trash/t-1/payload", true},
+		{".AGENT/Snapshots/s.jsonl", true},
+		{".sagittarius/trash/t-1/payload", true},
+		{".sagittarius/snapshots/s.jsonl", true},
+		{".agent/settings.json", false},
+		{"src/main.go", false},
+	} {
+		if got := isBlockedRelPath(tc.rel, ".agent"); got != tc.want {
+			t.Errorf("isBlockedRelPath(%q, .agent) = %v, want %v", tc.rel, got, tc.want)
+		}
+	}
+
+	// Touching .agent/settings.json emits an event while creating/removing a
+	// nested entry under .agent/trash must remain suppressed.
+	if err := os.WriteFile(filepath.Join(root, ".agent", "trash", "noise.txt"), []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, ".agent", "snapshots", "snap.jsonl"), []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case b := <-batches:
+		t.Fatalf("expected .agent/{trash,snapshots} writes to be suppressed, got %+v", b)
+	case <-time.After(150 * time.Millisecond):
+	}
+
+	if err := os.WriteFile(filepath.Join(root, ".agent", "settings.json"), []byte("{}"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	waitBatch(t, batches, 2*time.Second, func(b Batch) bool {
+		return slices.Contains(b.Paths, ".agent/settings.json")
+	})
+}

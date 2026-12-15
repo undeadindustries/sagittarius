@@ -108,8 +108,13 @@ export interface HookDisplayTitle {
   showCommandLine: boolean;
 }
 
+const DEFAULT_GLOBAL_DIR_DISPLAY = "~/.sagittarius";
+const DEFAULT_PROJECT_DIR_NAME = ".sagittarius";
+
 export interface PromptsHooksCallbacks {
   onNotify?: (msg: string, isError?: boolean) => void;
+  globalDirDisplay?: string | undefined;
+  projectDirName?: string | undefined;
 }
 
 /**
@@ -331,6 +336,7 @@ interface CustomPromptModalOptions {
   isCreate: boolean;
   initialName: string;
   initialBody: string;
+  globalDirDisplay?: string | undefined;
   onSaved: (info: string) => Promise<void>;
 }
 
@@ -341,6 +347,7 @@ interface CustomPromptModalOptions {
  */
 function openCustomPromptModal(opts: CustomPromptModalOptions): void {
   const { sessionId, isCreate, initialName, initialBody, onSaved } = opts;
+  const globalDir = opts.globalDirDisplay?.trim() || DEFAULT_GLOBAL_DIR_DISPLAY;
   const dlg = createStackedDialog(
     isCreate ? "New Custom System Prompt" : `Edit Custom Prompt ${initialName}`,
   );
@@ -528,7 +535,7 @@ function openCustomPromptModal(opts: CustomPromptModalOptions): void {
     errorBox,
     el("p", {
       className: "small text-secondary mb-3",
-      text: "Saved to ~/.sagittarius/prompts/ (shared across all workspaces).",
+      text: `Saved to ${globalDir}/prompts/ (shared across all workspaces).`,
     }),
     el("label", {
       className: "form-label small fw-medium mb-1",
@@ -592,6 +599,7 @@ async function renderSystemPromptsSubTab(
   const notify = (msg: string, isError = false): void => {
     callbacks?.onNotify?.(msg, isError);
   };
+  const globalDir = callbacks?.globalDirDisplay?.trim() || DEFAULT_GLOBAL_DIR_DISPLAY;
 
   const load = async (flash = "", isErr = false): Promise<void> => {
     const seq = ++reloadSeq;
@@ -768,6 +776,7 @@ async function renderSystemPromptsSubTab(
         isCreate: true,
         initialName: prefillName,
         initialBody: prefillBody,
+        globalDirDisplay: globalDir,
         onSaved: async (info) => {
           notify(info);
           await load(info);
@@ -795,7 +804,7 @@ async function renderSystemPromptsSubTab(
           el("h4", { className: "h6 fw-semibold mb-0", text: "Custom Prompts" }),
           el("p", {
             className: "sag-prov-subtitle",
-            text: "Saved to ~/.sagittarius/prompts/ (shared across all workspaces)",
+            text: `Saved to ${globalDir}/prompts/ (shared across all workspaces)`,
           }),
         ]),
         el("div", { className: "d-flex align-items-center gap-2" }, [
@@ -837,6 +846,7 @@ async function renderSystemPromptsSubTab(
               isCreate: false,
               initialName: res.name,
               initialBody: res.body,
+              globalDirDisplay: globalDir,
               onSaved: async (info) => {
                 notify(info);
                 await load(info);
@@ -855,7 +865,7 @@ async function renderSystemPromptsSubTab(
       const deleteBtn = btn("Delete", "btn btn-sm btn-outline-danger", () => {
         void confirmAction({
           title: "Delete custom prompt",
-          body: `Delete custom system prompt "${cname}" from ~/.sagittarius/prompts/?`,
+          body: `Delete custom system prompt "${cname}" from ${globalDir}/prompts/?`,
           confirmLabel: "Delete",
           danger: true,
         }).then((ok) => {
@@ -1859,12 +1869,14 @@ export async function renderHooksSettingsTab(
         copyBtn,
       ]);
 
+      const globalDir = callbacks?.globalDirDisplay?.trim() || DEFAULT_GLOBAL_DIR_DISPLAY;
+      const projectDir = callbacks?.projectDirName?.trim() || DEFAULT_PROJECT_DIR_NAME;
       container.appendChild(
         el("div", { className: "sag-prov-empty" }, [
           el("div", { className: "fw-semibold mb-1", text: "No lifecycle hooks configured" }),
           el("p", {
             className: "small text-secondary mb-2",
-            text: "Add hooks to ~/.sagittarius/settings.json (global) or .sagittarius/settings.json (project). Supported events include BeforeTool, AfterTool, BeforeAgent, AfterAgent, and SessionStart.",
+            text: `Add hooks to ${globalDir}/settings.json (global) or ${projectDir}/settings.json (project). Supported events include BeforeTool, AfterTool, BeforeAgent, AfterAgent, and SessionStart.`,
           }),
           detailsEl,
         ]),

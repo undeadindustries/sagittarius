@@ -12,6 +12,8 @@ import (
 	"sort"
 	"strings"
 	"syscall"
+
+	"github.com/undeadindustries/sagittarius/pkg/client"
 )
 
 const (
@@ -101,18 +103,16 @@ type DesktopUIState struct {
 	Panel *PanelUIState `json:"panel,omitempty"`
 }
 
-// desktopStateDir returns the desktop state directory (<home>/.sagittarius),
-// matching pkg/client/paths.go so SAGITTARIUS_HOME overrides resolve to
-// $SAGITTARIUS_HOME/.sagittarius rather than writing directly into the parent.
+// desktopStateDir returns the active global Sagittarius directory (honoring
+// SAGITTARIUS_DIR, ~/.sagittarius/home.json, and SAGITTARIUS_HOME) so
+// desktop-ui.json, composer-drafts/, and desktop-backups/ follow global
+// directory overrides alongside daemon and CLI state.
 func desktopStateDir() (string, error) {
-	if env := strings.TrimSpace(os.Getenv(sagittariusHomeEnv)); env != "" {
-		return filepath.Join(env, sagittariusDirName), nil
-	}
-	home, err := os.UserHomeDir()
+	dir, err := client.ResolveGlobalHomeDir()
 	if err != nil {
-		return "", fmt.Errorf("resolve user home for desktop state dir: %w", err)
+		return "", fmt.Errorf("resolve desktop state dir: %w", err)
 	}
-	return filepath.Join(home, sagittariusDirName), nil
+	return dir, nil
 }
 
 func desktopUIStatePath() (string, error) {

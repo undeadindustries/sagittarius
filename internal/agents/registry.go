@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"sort"
+	"strings"
 	"sync"
 
 	"github.com/undeadindustries/sagittarius/internal/config"
@@ -21,12 +22,19 @@ type ReloadSummary struct {
 
 // Registry discovers local agent definitions (execution deferred to Phase 13+).
 type Registry struct {
-	mu        sync.RWMutex
-	workDir   string
-	projectFS FS
-	trusted   bool
-	agents    []Definition
-	previous  map[string]struct{}
+	mu         sync.RWMutex
+	workDir    string
+	projectDir string
+	projectFS  FS
+	trusted    bool
+	agents     []Definition
+	previous   map[string]struct{}
+}
+
+// ProjectAgentsDirFor returns <workDir>/<projectDir>/agents, defaulting a
+// blank projectDir to config.SagittariusDir (".sagittarius").
+func ProjectAgentsDirFor(workDir, projectDir string) string {
+	return filepath.Join(config.ProjectSagittariusDirFor(workDir, projectDir), "agents")
 }
 
 // NewRegistry constructs an agent registry for workDir.
@@ -41,11 +49,28 @@ func NewRegistryWithFS(workDir string, trusted bool, projectFS FS) *Registry {
 		projectFS = osFS{}
 	}
 	return &Registry{
-		workDir:   workDir,
-		projectFS: projectFS,
-		trusted:   trusted,
-		previous:  make(map[string]struct{}),
+		workDir:    workDir,
+		projectDir: config.SagittariusDir,
+		projectFS:  projectFS,
+		trusted:    trusted,
+		previous:   make(map[string]struct{}),
 	}
+}
+
+// SetProjectDirName configures the workspace-local project directory name (for
+// example ".agent") scanned by Reload for project-scoped agent definitions. A
+// blank name resets to config.SagittariusDir (".sagittarius").
+func (r *Registry) SetProjectDirName(name string) {
+	if r == nil {
+		return
+	}
+	trimmed := strings.TrimSpace(name)
+	if trimmed == "" {
+		trimmed = config.SagittariusDir
+	}
+	r.mu.Lock()
+	r.projectDir = trimmed
+	r.mu.Unlock()
 }
 
 // Reload rescans user and project agent directories plus extension agents.
@@ -70,7 +95,7 @@ func (r *Registry) Reload(ctx context.Context, extensionAgents []Definition) (Re
 		}
 	}
 	if r.trusted {
-		projectAgents := filepath.Join(r.workDir, config.SagittariusDir, "agents")
+		projectAgents := ProjectAgentsDirFor(r.workDir, r.projectDir)
 		agents, loadErrs := LoadFromDirectoryWithFS(projectAgents, r.projectFS)
 		collected = append(collected, agents...)
 		for _, e := range loadErrs {

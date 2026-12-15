@@ -363,6 +363,14 @@ func (c *Catalog) SetSettings(s *config.Settings) {
 	}
 }
 
+// Workspace exposes the workspace bound to c (nil when c is nil).
+func (c *Catalog) Workspace() *tools.Workspace {
+	if c == nil {
+		return nil
+	}
+	return c.ws
+}
+
 // MCPManager exposes the underlying MCP manager for slash status output.
 func (c *Catalog) MCPManager() *mcp.Manager { return c.mcp }
 

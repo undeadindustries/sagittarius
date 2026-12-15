@@ -40,8 +40,86 @@ export interface GeneralSettingsTabCallbacks {
 
 const DEFAULT_CATEGORY_NAME = "General";
 const SECRETS_CATEGORY_NAME = "Secrets";
+const DEFAULT_GLOBAL_DIR = "~/.sagittarius";
+const DEFAULT_PROJECT_DIR = ".sagittarius";
+const PATHS_GLOBAL_DIR_KEY = "paths.globalDir";
+const PATHS_PROJECT_DIR_KEY = "paths.projectDir";
+const DEFAULT_RESTART_NOTICE =
+  "Restart Sagittarius (and the daemon) to switch the daemon socket and log file to the new global directory.";
 const INLINE_STATUS_CLEAR_MS = 2_500;
 const STRICT_INT_RE = /^-?\d+$/;
+
+export interface DirectoryOverrideConfirmSpec {
+  title: string;
+  body: string;
+  confirmLabel: string;
+}
+
+/**
+ * Returns confirmation dialog copy before saving or resetting `paths.globalDir`
+ * or `paths.projectDir` so accidental typos cannot trigger unexpected file moves.
+ * Returns null for all other settings keys.
+ */
+export function confirmDirectoryOverrideChange(
+  key: string,
+  scope: GeneralSettingsScope,
+  nextValue: string,
+  currentGlobalDir: string,
+  currentProjectDir: string,
+  isReset: boolean,
+): DirectoryOverrideConfirmSpec | null {
+  const fromGlobal = currentGlobalDir.trim() || DEFAULT_GLOBAL_DIR;
+  const fromProject = currentProjectDir.trim() || DEFAULT_PROJECT_DIR;
+  const target = nextValue.trim();
+
+  if (key === PATHS_GLOBAL_DIR_KEY) {
+    if (isReset || !target) {
+      return {
+        title: "Reset global directory?",
+        body: `Move global Sagittarius files from ${fromGlobal} back to ${DEFAULT_GLOBAL_DIR}? Only Sagittarius-managed files will move, and you will need to restart Sagittarius afterward.`,
+        confirmLabel: "Move Back",
+      };
+    }
+    return {
+      title: "Move global directory?",
+      body: `Move global Sagittarius files from ${fromGlobal} to ${target}? Existing files will move to the new folder and move back if you change or reset this setting later. You will need to restart Sagittarius afterward.`,
+      confirmLabel: "Move Files",
+    };
+  }
+
+  if (key === PATHS_PROJECT_DIR_KEY) {
+    if (scope === "project") {
+      if (isReset || !target) {
+        const dest = target || DEFAULT_PROJECT_DIR;
+        return {
+          title: "Reset project directory?",
+          body: `Move project files from ${fromProject} back to ${dest}? Only Sagittarius project files will move.`,
+          confirmLabel: "Move Back",
+        };
+      }
+      return {
+        title: "Move project directory?",
+        body: `Move project files from ${fromProject} to ${target}? Existing project files will move to ${target}/ without leaving a ${DEFAULT_PROJECT_DIR}/ folder in this repository.`,
+        confirmLabel: "Move Files",
+      };
+    }
+
+    if (isReset || !target) {
+      return {
+        title: "Reset default project directory?",
+        body: `Move project files from ${fromProject} back to ${DEFAULT_PROJECT_DIR} for the active workspace and reachable local projects without a per-project override?`,
+        confirmLabel: "Move Back",
+      };
+    }
+    return {
+      title: "Move default project directory?",
+      body: `Move project files from ${fromProject} to ${target} for the active workspace and reachable local projects without a per-project override?`,
+      confirmLabel: "Move Files",
+    };
+  }
+
+  return null;
+}
 
 function isHeaderRow(row: SettingValueRow): boolean {
   return !row.key || row.kind === "header";
@@ -251,6 +329,7 @@ interface RefreshRowOptions {
   key: string;
   nextVersion: number;
   statusText: string;
+  notifyText?: string;
   fallbackPatch: (prev: SettingValueRow) => SettingValueRow;
   reqSeq: number;
   reqScope: GeneralSettingsScope;
@@ -274,6 +353,8 @@ export async function renderGeneralSettingsTab(
   const effectiveHostId = (): string => (root && hostId ? hostId : "");
 
   let projectAvailable = false;
+  let globalDirDisplay = DEFAULT_GLOBAL_DIR;
+  let projectDirName = DEFAULT_PROJECT_DIR;
   let version = 0;
   let rows: SettingValueRow[] = [];
   let query = "";
@@ -408,19 +489,31 @@ export async function renderGeneralSettingsTab(
     ],
   );
 
+  const restartAlertEl = el("div", {
+    className: "alert alert-warning py-2 small mb-3",
+    attrs: { role: "status" },
+  });
+  restartAlertEl.hidden = true;
+
+  const showRestartBanner = (notice?: string): void => {
+    restartAlertEl.textContent = notice?.trim() || DEFAULT_RESTART_NOTICE;
+    restartAlertEl.hidden = false;
+  };
+
   const loadAlertEl = el("div", { className: "alert alert-danger small" });
   loadAlertEl.hidden = true;
 
   const categoriesHost = el("div", { className: "sag-settings-categories" });
 
-  container.append(headerEl, toolbarEl, loadAlertEl, categoriesHost);
+  container.append(headerEl, restartAlertEl, toolbarEl, loadAlertEl, categoriesHost);
 
   const syncScopeButtons = (): void => {
     globalScopeBtn.setAttribute("aria-pressed", scope === "global" ? "true" : "false");
     projectScopeBtn.setAttribute("aria-pressed", scope === "project" ? "true" : "false");
+    globalScopeBtn.title = `Edit global settings (${globalDirDisplay}/settings.json)`;
     projectScopeBtn.disabled = !projectAvailable;
     projectScopeBtn.title = projectAvailable
-      ? "Edit settings for the active project"
+      ? `Edit settings for the active project (${projectDirName}/settings.json)`
       : "Open a project session to edit project settings";
   };
 
@@ -468,6 +561,8 @@ export async function renderGeneralSettingsTab(
     if (fresh) {
       version = fresh.version;
       projectAvailable = fresh.projectAvailable;
+      globalDirDisplay = fresh.globalDirDisplay?.trim() || DEFAULT_GLOBAL_DIR;
+      projectDirName = fresh.projectDirName?.trim() || DEFAULT_PROJECT_DIR;
       rows = fresh.rows;
     } else {
       rows = rows.map((r) => (r.key === key ? fallbackPatch(r) : r));
@@ -483,7 +578,7 @@ export async function renderGeneralSettingsTab(
       handle.patch(updatedRow);
       handle.showStatus(statusText, false);
     }
-    callbacks?.onNotify?.(`${statusText} ${key}.`, false);
+    callbacks?.onNotify?.(opts.notifyText ?? `${statusText} ${key}.`, false);
   };
 
   const buildRowElement = (initialRow: SettingValueRow): HTMLElement => {
@@ -823,6 +918,24 @@ export async function renderGeneralSettingsTab(
         }
         const reqSeq = loadSeq;
         const reqScope = scope;
+        const activeGlobalDir =
+          key === PATHS_GLOBAL_DIR_KEY ? currentRow.value?.trim() || globalDirDisplay : globalDirDisplay;
+        const activeProjectDir =
+          key === PATHS_PROJECT_DIR_KEY
+            ? currentRow.value?.trim() || currentRow.mergedValue?.trim() || projectDirName
+            : projectDirName;
+        const confirmSpec = confirmDirectoryOverrideChange(
+          key,
+          reqScope,
+          validation.value,
+          activeGlobalDir,
+          activeProjectDir,
+          false,
+        );
+        if (confirmSpec) {
+          const confirmed = await confirmAction(confirmSpec);
+          if (!confirmed || reqSeq !== loadSeq || reqScope !== scope) return;
+        }
         showStatus("", false);
         setBusy(true);
         try {
@@ -836,14 +949,79 @@ export async function renderGeneralSettingsTab(
           });
           if (reqSeq !== loadSeq || reqScope !== scope) return;
           dirtyDrafts.delete(key);
+          const notice = res.notice?.trim() || "";
+          if (res.restartRequired) {
+            showRestartBanner(notice);
+          }
           await refreshRowInPlace({
             key,
             nextVersion: res.version,
-            statusText: "Saved",
+            statusText: notice || "Saved",
+            ...(notice ? { notifyText: notice } : {}),
             fallbackPatch: (prev) => ({
               ...prev,
               value: isSecret ? "" : validation.value,
               ...(isSecret ? { statusText: "stored securely" } : { definedHere: true }),
+            }),
+            reqSeq,
+            reqScope,
+          });
+        } catch (e) {
+          setBusy(false);
+          const msg = formatError(e);
+          showStatus(msg, true);
+          callbacks?.onNotify?.(msg, true);
+        }
+      };
+
+      const clearValue = async (): Promise<void> => {
+        const reqSeq = loadSeq;
+        const reqScope = scope;
+        const activeGlobalDir =
+          key === PATHS_GLOBAL_DIR_KEY ? currentRow.value?.trim() || globalDirDisplay : globalDirDisplay;
+        const activeProjectDir =
+          key === PATHS_PROJECT_DIR_KEY
+            ? currentRow.value?.trim() || currentRow.mergedValue?.trim() || projectDirName
+            : projectDirName;
+        const confirmSpec = confirmDirectoryOverrideChange(
+          key,
+          reqScope,
+          "",
+          activeGlobalDir,
+          activeProjectDir,
+          true,
+        );
+        if (confirmSpec) {
+          const confirmed = await confirmAction(confirmSpec);
+          if (!confirmed || reqSeq !== loadSeq || reqScope !== scope) return;
+        }
+        showStatus("", false);
+        setBusy(true);
+        try {
+          const res = await rpc.settingsClear({
+            scope: reqScope,
+            root,
+            ...hostField,
+            key,
+            ifVersion: version,
+          });
+          if (reqSeq !== loadSeq || reqScope !== scope) return;
+          dirtyDrafts.delete(key);
+          const notice = res.notice?.trim() || "";
+          if (res.restartRequired) {
+            showRestartBanner(notice);
+          }
+          const defaultStatus = isSecret ? "Cleared" : "Reset";
+          await refreshRowInPlace({
+            key,
+            nextVersion: res.version,
+            statusText: notice || defaultStatus,
+            ...(notice ? { notifyText: notice } : {}),
+            fallbackPatch: (prev) => ({
+              ...prev,
+              value: "",
+              definedHere: false,
+              ...(isSecret ? { statusText: "not set" } : {}),
             }),
             reqSeq,
             reqScope,
@@ -863,41 +1041,7 @@ export async function renderGeneralSettingsTab(
           isSecret ? "Clear" : "Reset",
           "btn btn-sm btn-outline-secondary",
           () => {
-            const reqSeq = loadSeq;
-            const reqScope = scope;
-            showStatus("", false);
-            setBusy(true);
-            void rpc
-              .settingsClear({
-                scope: reqScope,
-                root,
-                ...hostField,
-                key,
-                ifVersion: version,
-              })
-              .then((res) => {
-                if (reqSeq !== loadSeq || reqScope !== scope) return;
-                dirtyDrafts.delete(key);
-                return refreshRowInPlace({
-                  key,
-                  nextVersion: res.version,
-                  statusText: isSecret ? "Cleared" : "Reset",
-                  fallbackPatch: (prev) => ({
-                    ...prev,
-                    value: "",
-                    definedHere: false,
-                    ...(isSecret ? { statusText: "not set" } : {}),
-                  }),
-                  reqSeq,
-                  reqScope,
-                });
-              })
-              .catch((e) => {
-                setBusy(false);
-                const msg = formatError(e);
-                showStatus(msg, true);
-                callbacks?.onNotify?.(msg, true);
-              });
+            void clearValue();
           },
         );
       }
@@ -1118,6 +1262,8 @@ export async function renderGeneralSettingsTab(
     if (seq !== loadSeq) return;
     version = res.version;
     projectAvailable = res.projectAvailable;
+    globalDirDisplay = res.globalDirDisplay?.trim() || DEFAULT_GLOBAL_DIR;
+    projectDirName = res.projectDirName?.trim() || DEFAULT_PROJECT_DIR;
     if (res.root && !root && !fallbackWarning) root = res.root;
     if (res.hostId && !hostId && !fallbackWarning) hostId = res.hostId;
     if (!projectAvailable) scope = "global";

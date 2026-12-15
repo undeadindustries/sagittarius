@@ -476,7 +476,7 @@ func (s *Server) openFSBackend(ctx context.Context, ref protocol.FSRef, needGitE
 		if needGitEnv && !s.opts.SkipLoginShellEnv && s.envCache != nil {
 			baseEnv, _ = s.envCache.Get(ctx, ws.Root)
 		}
-		return fsservice.OpenLocal(ws.Root, baseEnv)
+		return fsservice.OpenLocalWithDir(ws.Root, s.resolveProjectDirName(ws.Key()), baseEnv)
 	}
 
 	prof, resolvedID, err := s.lookupRemoteProfile(ws.HostID)
@@ -496,10 +496,7 @@ func (s *Server) openFSBackend(ctx context.Context, ref protocol.FSRef, needGitE
 		return nil, &jsonrpc.RPCError{Code: jsonrpc.ErrInternal, Message: err.Error()}
 	}
 
-	gSnap, _ := s.storeReg.Global().Snapshot()
-	policy := protocol.HostPolicy{
-		BoundaryEnforced: config.ProjectBoundaryEnforced(gSnap, nil),
-	}
+	policy := s.hostPolicyFor(ws.Key())
 	lease, err := s.remotePool.Acquire(ctx, remote.AcquireRequest{
 		HostID:  ws.HostID,
 		Root:    ws.Root,
@@ -511,7 +508,7 @@ func (s *Server) openFSBackend(ctx context.Context, ref protocol.FSRef, needGitE
 		return nil, err
 	}
 	s.maybeScheduleTrashSweep(ref, ws.Key(), "")
-	return fsservice.OpenHost(ctx, ws.Root, lease, func() {
+	return fsservice.OpenHostWithDir(ctx, ws.Root, policy.ProjectDirName, lease, func() {
 		lease.Release()
 		releaseSem()
 	})
@@ -580,7 +577,7 @@ func (s *Server) openFSBackendNoSweep(ctx context.Context, ref protocol.FSRef) (
 		if err := s.requireAuthorizedWorkspace(ws); err != nil {
 			return nil, err
 		}
-		return fsservice.OpenLocal(ws.Root, nil)
+		return fsservice.OpenLocalWithDir(ws.Root, s.resolveProjectDirName(ws.Key()), nil)
 	}
 	prof, resolvedID, err := s.lookupRemoteProfile(ws.HostID)
 	if err != nil {
@@ -597,18 +594,18 @@ func (s *Server) openFSBackendNoSweep(ctx context.Context, ref protocol.FSRef) (
 	if err != nil {
 		return nil, err
 	}
-	gSnap, _ := s.storeReg.Global().Snapshot()
+	policy := s.hostPolicyFor(ws.Key())
 	lease, err := s.remotePool.Acquire(ctx, remote.AcquireRequest{
 		HostID:  ws.HostID,
 		Root:    ws.Root,
 		Profile: prof,
-		Policy:  protocol.HostPolicy{BoundaryEnforced: config.ProjectBoundaryEnforced(gSnap, nil)},
+		Policy:  policy,
 	})
 	if err != nil {
 		releaseSem()
 		return nil, err
 	}
-	return fsservice.OpenHost(ctx, ws.Root, lease, func() {
+	return fsservice.OpenHostWithDir(ctx, ws.Root, policy.ProjectDirName, lease, func() {
 		lease.Release()
 		releaseSem()
 	})

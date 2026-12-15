@@ -24,6 +24,11 @@ type HostPolicy struct {
 	BoundaryEnforced bool     `json:"boundaryEnforced"`
 	AllowedRoots     []string `json:"allowedRoots,omitempty"`
 	ProtectedGlobs   []string `json:"protectedGlobs,omitempty"`
+	// ProjectDirName propagates the workspace's configured project metadata
+	// directory name (for example ".agent", defaulting to ".sagittarius") so
+	// remote `sagittarius proxy` confinement and trash guards protect the
+	// active project folder alongside ".sagittarius".
+	ProjectDirName string `json:"projectDirName,omitempty"`
 }
 
 // HostInfoPayload describes the remote host OS, user home, and tool presence.

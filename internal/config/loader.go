@@ -29,6 +29,8 @@ func (osProjectFS) WriteFile(path string, data []byte, perm fs.FileMode) error {
 func (osProjectFS) MkdirAll(path string, perm fs.FileMode) error { return os.MkdirAll(path, perm) }
 func (osProjectFS) Remove(path string) error                     { return os.Remove(path) }
 func (osProjectFS) Rename(oldPath, newPath string) error         { return os.Rename(oldPath, newPath) }
+func (osProjectFS) ReadDir(path string) ([]fs.DirEntry, error)   { return os.ReadDir(path) }
+func (osProjectFS) Stat(path string) (fs.FileInfo, error)        { return os.Stat(path) }
 
 // Loader reads and writes settings.json with fork-compatible paths and behavior.
 type Loader struct {
@@ -159,10 +161,17 @@ func LoadProjectSettings(workDir string) (*Settings, error) {
 // LoadProjectSettingsWithFS reads <workDir>/.sagittarius/settings.json through
 // pfs (or the local OS when nil).
 func LoadProjectSettingsWithFS(workDir string, pfs ProjectFS) (*Settings, error) {
+	return LoadProjectSettingsWithFSAndDir(workDir, SagittariusDir, pfs)
+}
+
+// LoadProjectSettingsWithFSAndDir reads <workDir>/<dirName>/settings.json
+// through pfs (or the local OS when nil). A blank dirName defaults to
+// SagittariusDir.
+func LoadProjectSettingsWithFSAndDir(workDir, dirName string, pfs ProjectFS) (*Settings, error) {
 	if pfs == nil {
 		pfs = osProjectFS{}
 	}
-	path := ResolveProjectSettingsPath(workDir)
+	path := ResolveProjectSettingsPathFor(workDir, dirName)
 	raw, err := pfs.ReadFile(path)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
@@ -175,6 +184,19 @@ func LoadProjectSettingsWithFS(workDir string, pfs ProjectFS) (*Settings, error)
 		return nil, err
 	}
 	return decodeSettingsDocument(cleaned)
+}
+
+// SaveProjectSettingsWithFS atomically persists s to
+// <workDir>/.sagittarius/settings.json through pfs (or the local OS when nil).
+func SaveProjectSettingsWithFS(workDir string, pfs ProjectFS, s *Settings) error {
+	return SaveProjectSettingsWithFSAndDir(workDir, SagittariusDir, pfs, s)
+}
+
+// SaveProjectSettingsWithFSAndDir atomically persists s to
+// <workDir>/<dirName>/settings.json through pfs (or the local OS when nil). A
+// blank dirName defaults to SagittariusDir.
+func SaveProjectSettingsWithFSAndDir(workDir, dirName string, pfs ProjectFS, s *Settings) error {
+	return writeProjectSettingsAtomicWithFSAndDir(workDir, dirName, s, pfs)
 }
 
 func (l *Loader) saveDocument(s *Settings) error {

@@ -30,6 +30,7 @@ func TestDefaultSocketPathHonorsOverrideAndLengthCap(t *testing.T) {
 	t.Run("long SAGITTARIUS_HOME falls back under sun_path limit", func(t *testing.T) {
 		t.Setenv("SAGITTARIUS_DAEMON_SOCKET", "")
 		t.Setenv("XDG_RUNTIME_DIR", "")
+		t.Setenv(client.GlobalDirEnvOverride, "")
 		longHome := filepath.Join(t.TempDir(), strings.Repeat("deep-", 25))
 		t.Setenv("SAGITTARIUS_HOME", longHome)
 
@@ -39,6 +40,38 @@ func TestDefaultSocketPathHonorsOverrideAndLengthCap(t *testing.T) {
 		}
 		if len(got) >= client.UnixSocketPathLimit {
 			t.Fatalf("DefaultSocketPath %q (%d bytes) >= limit %d", got, len(got), client.UnixSocketPathLimit)
+		}
+	})
+
+	t.Run("exported home pointer API resolves redirected dir", func(t *testing.T) {
+		home := t.TempDir()
+		target := filepath.Join(t.TempDir(), "alt-global")
+		t.Setenv("SAGITTARIUS_HOME", home)
+		t.Setenv(client.GlobalDirEnvOverride, "")
+
+		ptrPath, err := client.HomePointerPath()
+		if err != nil {
+			t.Fatalf("HomePointerPath: %v", err)
+		}
+		canonical, err := client.CanonicalGlobalHomeDir()
+		if err != nil {
+			t.Fatalf("CanonicalGlobalHomeDir: %v", err)
+		}
+		if ptrPath != filepath.Join(canonical, client.HomePointerFileName) {
+			t.Fatalf("HomePointerPath = %q, want under %q", ptrPath, canonical)
+		}
+		if err := os.MkdirAll(canonical, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(ptrPath, []byte(fmt.Sprintf(`{"version":1,"globalDir":%q}`, target)), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		got, err := client.ResolveGlobalHomeDir()
+		if err != nil {
+			t.Fatalf("ResolveGlobalHomeDir: %v", err)
+		}
+		if got != target {
+			t.Fatalf("ResolveGlobalHomeDir = %q, want %q", got, target)
 		}
 	})
 }

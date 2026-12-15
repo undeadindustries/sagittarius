@@ -152,3 +152,72 @@ func TestIsProtectedWritePath(t *testing.T) {
 		}
 	}
 }
+
+func TestProtectedPathsCustomProjectDir(t *testing.T) {
+	ws := newTestWorkspace(t)
+	if got := ws.ProjectDirName(); got != SagittariusDirName {
+		t.Fatalf("default ProjectDirName() = %q, want %q", got, SagittariusDirName)
+	}
+	var nilWS *Workspace
+	if got := nilWS.ProjectDirName(); got != SagittariusDirName {
+		t.Fatalf("nil Workspace.ProjectDirName() = %q, want %q", got, SagittariusDirName)
+	}
+
+	ws.SetProjectDirName("  .agent  ")
+	if got := ws.ProjectDirName(); got != ".agent" {
+		t.Fatalf("ProjectDirName() = %q, want %q", got, ".agent")
+	}
+
+	root := ws.Root()
+	cases := []struct {
+		name      string
+		absPath   string
+		wantWrite bool
+	}{
+		{"custom trash dir", filepath.Join(root, ".agent", "trash"), true},
+		{"custom trash file", filepath.Join(root, ".agent", "trash", "t-123", "payload"), true},
+		{"custom snapshots dir", filepath.Join(root, ".agent", "snapshots"), true},
+		{"custom snapshots file", filepath.Join(root, ".agent", "snapshots", "s.jsonl"), true},
+		{"custom folded case", filepath.Join(root, ".AGENT", "Snapshots", "s.jsonl"), true},
+		{"default trash still blocked", filepath.Join(root, ".sagittarius", "trash", "t-123", "payload"), true},
+		{"default snapshots still blocked", filepath.Join(root, ".sagittarius", "snapshots", "s.jsonl"), true},
+		{"custom settings allowed", filepath.Join(root, ".agent", "settings.json"), false},
+		{"regular source allowed", filepath.Join(root, "src", "main.go"), false},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := IsProtectedWritePathFor(root, tc.absPath, ".agent"); got != tc.wantWrite {
+				t.Fatalf("IsProtectedWritePathFor(%q, .agent) = %v, want %v", tc.absPath, got, tc.wantWrite)
+			}
+			if got := IsProtectedEditPathFor(root, tc.absPath, ".agent", nil); got != tc.wantWrite {
+				t.Fatalf("IsProtectedEditPathFor(%q, .agent) = %v, want %v", tc.absPath, got, tc.wantWrite)
+			}
+			allowed, reason := ProjectBoundaryAllow(false, WriteFileToolName, map[string]any{ParamFilePath: tc.absPath}, ws)
+			if allowed == tc.wantWrite {
+				t.Fatalf("ProjectBoundaryAllow(enforce=false, %q) = %v (%q), want %v", tc.absPath, allowed, reason, !tc.wantWrite)
+			}
+		})
+	}
+
+	if runtime.GOOS != "windows" {
+		t.Run("symlink into custom snapshots blocked", func(t *testing.T) {
+			snapDir := filepath.Join(root, ".agent", "snapshots")
+			if err := os.MkdirAll(snapDir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			link := filepath.Join(root, "snap-link.jsonl")
+			if err := os.Symlink(filepath.Join(snapDir, "s.jsonl"), link); err != nil {
+				t.Fatal(err)
+			}
+			if allowed, _ := ProjectBoundaryAllow(true, WriteFileToolName, map[string]any{ParamFilePath: "snap-link.jsonl"}, ws); allowed {
+				t.Fatal("expected symlink targeting .agent/snapshots to be blocked")
+			}
+		})
+	}
+
+	ws.SetProjectDirName("   ")
+	if got := ws.ProjectDirName(); got != SagittariusDirName {
+		t.Fatalf("reset ProjectDirName() = %q, want %q", got, SagittariusDirName)
+	}
+}

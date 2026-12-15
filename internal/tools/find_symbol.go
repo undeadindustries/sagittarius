@@ -208,7 +208,8 @@ func (t *findSymbolTool) resolveKind(args map[string]any, symbolQuery string) (s
 // itself; a directory is enumerated with ripgrep (which honors .gitignore) and
 // capped at findSymbolMaxScanFiles.
 func (t *findSymbolTool) collectFiles(ctx context.Context, searchPath string) ([]string, error) {
-	if IsProtectedWritePath(t.ws.Root(), searchPath) {
+	projectDir := t.ws.ProjectDirName()
+	if IsProtectedWritePathFor(t.ws.Root(), searchPath, projectDir) {
 		return nil, fmt.Errorf("find_symbol cannot scan internal Sagittarius directory %q", searchPath)
 	}
 	host := t.ws.Host()
@@ -229,15 +230,13 @@ func (t *findSymbolTool) collectFiles(ctx context.Context, searchPath string) ([
 		return nil, fmt.Errorf("ripgrep (rg) not found in PATH. Please ask the user to install ripgrep to use find_symbol")
 	}
 
+	rgArgs := append([]string{"--files"}, protectedSearchExcludeArgs(projectDir)...)
+	rgArgs = append(rgArgs, searchPath)
+
 	var stdout, stderr bytes.Buffer
 	proc, err := host.Command(ctx, ProcessSpec{
-		Path: rgPath,
-		Args: []string{
-			"--files",
-			"-g", "!.sagittarius/trash/**",
-			"-g", "!.sagittarius/snapshots/**",
-			searchPath,
-		},
+		Path:   rgPath,
+		Args:   rgArgs,
 		Dir:    t.ws.Root(),
 		Env:    env,
 		Stdout: &stdout,

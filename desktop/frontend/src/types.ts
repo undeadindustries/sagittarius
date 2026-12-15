@@ -364,11 +364,15 @@ export interface SettingsGetResult {
   hostId?: string;
   version: number;
   projectAvailable: boolean;
+  globalDirDisplay?: string | undefined;
+  projectDirName?: string | undefined;
   rows: SettingValueRow[];
 }
 
 export interface SettingsWriteResult {
   version: number;
+  notice?: string | undefined;
+  restartRequired?: boolean | undefined;
 }
 
 export interface OKResult {

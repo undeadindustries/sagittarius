@@ -71,8 +71,8 @@ func listSettings(docs *config.Documents, scope config.SettingScope) []settingsd
 	if docs == nil {
 		return nil
 	}
-	global := docs.Global
-	project := docs.Project
+	global := docs.GlobalSnapshot()
+	project := docs.ProjectSnapshot()
 	scopeSettings := global
 	if scope == config.ScopeProject {
 		scopeSettings = project
@@ -96,6 +96,38 @@ func listSettings(docs *config.Documents, scope config.SettingScope) []settingsd
 			GlobalOnly:   desc.GlobalOnly,
 		}
 		if desc.Kind == settingsdialog.KindHeader || desc.Kind == settingsdialog.KindSecret {
+			entries = append(entries, entry)
+			continue
+		}
+		if desc.Key == config.ProjectDirSettingKey {
+			wsKey := docs.WorkspaceKey()
+			globalVal := global.GetPaths().ProjectDir
+			overrideVal, hasOverride := global.ProjectDirOverride(wsKey)
+			if scope == config.ScopeProject {
+				if hasOverride {
+					entry.Value = overrideVal
+					entry.DefinedHere = true
+					entry.Inherited = false
+					entry.MergedValue = overrideVal
+				} else {
+					entry.Value = ""
+					entry.DefinedHere = false
+					entry.Inherited = true
+					entry.MergedValue = config.ResolveProjectDirName(global, wsKey)
+				}
+			} else {
+				if globalVal != "" {
+					entry.Value = globalVal
+					entry.DefinedHere = true
+				}
+				switch {
+				case hasOverride:
+					entry.MergedValue = overrideVal
+				case globalVal != "":
+					entry.MergedValue = globalVal
+				}
+				entry.Inherited = entry.Value == "" && entry.MergedValue != ""
+			}
 			entries = append(entries, entry)
 			continue
 		}
@@ -129,6 +161,13 @@ func readSettingScopeValue(s *config.Settings, activeProviderID, key string) str
 		return ""
 	}
 	switch key {
+	case config.GlobalDirSettingKey:
+		if gd := s.GetPaths().GlobalDir; gd != "" {
+			return config.FormatGlobalDirDisplay(gd)
+		}
+		return ""
+	case config.ProjectDirSettingKey:
+		return s.GetPaths().ProjectDir
 	case "sagittarius.maxToolRounds":
 		return sagMaxRounds(s)
 	case "sagittarius.modelSwitchConfirmTokens":
@@ -341,6 +380,15 @@ func (d *settingsDialogDeps) SetValue(ctx context.Context, scope config.SettingS
 	if d.app == nil || d.docs() == nil {
 		return fmt.Errorf("settings not loaded")
 	}
+	if key == config.GlobalDirSettingKey || key == config.ProjectDirSettingKey {
+		if _, err := ApplyScopedSettingWithResult(ctx, d.docs(), scope, 0, key, value); err != nil {
+			return err
+		}
+		if d.app.deps.Hooks != nil {
+			_, _, _ = d.app.deps.Hooks.RebuildRunner(ctx)
+		}
+		return nil
+	}
 	if err := d.app.persistScope(scope, func(target *config.Settings) error {
 		return applySettingValue(target, key, value)
 	}); err != nil {
@@ -365,6 +413,15 @@ func (d *settingsDialogDeps) ClearValue(ctx context.Context, scope config.Settin
 	if d.app == nil || d.docs() == nil {
 		return fmt.Errorf("settings not loaded")
 	}
+	if key == config.GlobalDirSettingKey || key == config.ProjectDirSettingKey {
+		if _, err := ClearScopedSettingWithResult(ctx, d.docs(), scope, 0, key); err != nil {
+			return err
+		}
+		if d.app.deps.Hooks != nil {
+			_, _, _ = d.app.deps.Hooks.RebuildRunner(ctx)
+		}
+		return nil
+	}
 	if err := d.app.persistScope(scope, func(target *config.Settings) error {
 		return clearSettingValue(target, key)
 	}); err != nil {
@@ -382,6 +439,10 @@ func applySettingValue(s *config.Settings, key, value string) error {
 		return fmt.Errorf("settings not initialized")
 	}
 	switch key {
+	case config.GlobalDirSettingKey:
+		return s.SetGlobalDir(value)
+	case config.ProjectDirSettingKey:
+		return s.SetProjectDir(value)
 	case "sagittarius.maxToolRounds":
 		n, err := strconv.Atoi(value)
 		if err != nil {
@@ -1005,6 +1066,10 @@ func clearSettingValue(s *config.Settings, key string) error {
 		return nil
 	}
 	switch key {
+	case config.GlobalDirSettingKey:
+		return s.ClearGlobalDir()
+	case config.ProjectDirSettingKey:
+		return s.ClearProjectDir()
 	case "sagittarius.maxToolRounds":
 		if s.Sagittarius != nil {
 			s.Sagittarius.MaxToolRounds = nil

@@ -460,9 +460,10 @@ func (m *fsWatchManager) applyWatch(
 	case "local":
 		if ww.localWatcher == nil {
 			w, wErr := fswatch.New(fswatch.Config{
-				Root:     ww.ws.Root,
-				MaxDirs:  protocol.MaxFSWatchDirs,
-				MaxFiles: protocol.MaxFSWatchFiles,
+				Root:           ww.ws.Root,
+				ProjectDirName: m.srv.resolveProjectDirName(ww.ws.Key()),
+				MaxDirs:        protocol.MaxFSWatchDirs,
+				MaxFiles:       protocol.MaxFSWatchFiles,
 			}, ww.onLocalBatch)
 			if wErr != nil {
 				detachSub()
@@ -496,12 +497,11 @@ func (m *fsWatchManager) applyWatch(
 				rollback()
 				return protocol.FSWatchResult{}, false, bErr
 			}
-			gSnap, _ := m.srv.storeReg.Global().Snapshot()
 			lease, aErr := m.srv.remotePool.Acquire(ctx, remote.AcquireRequest{
 				HostID:  ww.ws.HostID,
 				Root:    ww.ws.Root,
 				Profile: prof,
-				Policy:  protocol.HostPolicy{BoundaryEnforced: config.ProjectBoundaryEnforced(gSnap, nil)},
+				Policy:  m.srv.hostPolicyFor(ww.ws.Key()),
 			})
 			if aErr != nil {
 				rollback()

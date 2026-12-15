@@ -110,6 +110,7 @@ type sandbox struct {
 	wsRoot         string
 	homeDir        string
 	enforce        bool
+	projectDir     string
 	protectedGlobs []string
 	mounts         []confinedMount
 	sagHomeAbs     string
@@ -210,11 +211,16 @@ func openSandbox(wsRoot, homeDir string, enforce bool, extraAllowedRoots []strin
 		wsRoot:         cleanWS,
 		homeDir:        strings.TrimSpace(homeDir),
 		enforce:        enforce,
+		projectDir:     tools.SagittariusDirName,
 		mounts:         mounts,
 		sagHomeAbs:     sagHomeAbs,
 		sagHomeAliases: sagHomeAliases,
 		sagHomeRoot:    sagHomeRoot,
 	}, nil
+}
+
+func (s *sandbox) projectDirName() string {
+	return normalizeHostProjectDir(s.projectDir)
 }
 
 func (s *sandbox) Close() error {
@@ -286,7 +292,8 @@ func (s *sandbox) resolveMount(targetPath string, write bool) (*os.Root, string,
 	}
 	abs = filepath.Clean(abs)
 
-	if write && isProtectedHostWrite(s.wsRoot, abs, s.protectedGlobs) {
+	projectDir := s.projectDirName()
+	if write && isProtectedHostWriteFor(s.wsRoot, abs, projectDir, s.protectedGlobs) {
 		return nil, "", rpcPermDenied(fmt.Sprintf("writing to protected path %q is not allowed", targetPath))
 	}
 
@@ -299,7 +306,7 @@ func (s *sandbox) resolveMount(targetPath string, write bool) (*os.Root, string,
 			if write && m.readOnly {
 				return nil, "", rpcPermDenied(fmt.Sprintf("path %q is read-only", targetPath))
 			}
-			if write && m.workspace && isProtectedHostWrite(m.abs, filepath.Join(m.abs, rel), s.protectedGlobs) {
+			if write && m.workspace && isProtectedHostWriteFor(m.abs, filepath.Join(m.abs, rel), projectDir, s.protectedGlobs) {
 				return nil, "", rpcPermDenied(fmt.Sprintf("writing to protected path %q is not allowed", targetPath))
 			}
 			return m.root, rel, nil
@@ -357,28 +364,61 @@ func (s *sandbox) isAllowedAncestorDir(dir string) bool {
 	return true
 }
 
-func isProtectedHostWrite(wsRoot, absPath string, extraGlobs []string) bool {
-	if isAllowedHostTrashWrite(wsRoot, absPath) {
-		return false
+const maxHostProjectDirLen = 64
+
+// normalizeHostProjectDir validates a client-supplied HostPolicy.ProjectDirName
+// as a safe single-segment directory name, failing closed to ".sagittarius" on
+// blank or suspicious inputs (such as ".git", "..", separators, colons, trailing
+// dots, or control characters) so an untrusted policy can never widen host
+// trash write exemptions.
+func normalizeHostProjectDir(raw string) string {
+	name := strings.TrimSpace(raw)
+	if name == "" || len(name) > maxHostProjectDirLen {
+		return tools.SagittariusDirName
 	}
-	return tools.IsProtectedEditPath(wsRoot, absPath, extraGlobs)
+	for _, r := range name {
+		if r < 0x20 || r == 0x7f {
+			return tools.SagittariusDirName
+		}
+	}
+	if name == "." || name == ".." || strings.ContainsAny(name, `/\:`) || strings.HasSuffix(name, ".") || strings.EqualFold(name, ".git") {
+		return tools.SagittariusDirName
+	}
+	if filepath.Base(name) != name {
+		return tools.SagittariusDirName
+	}
+	return name
 }
 
-// isAllowedHostTrashWrite permits the daemon's fsservice HostBackend to manage
-// well-formed entries inside <wsRoot>/.sagittarius/trash (.gitignore and
-// t-<32hex> trash buckets) while keeping .sagittarius/snapshots, .git/hooks,
-// .git/config, and arbitrary paths blocked. Agent tools remain blocked from
-// .sagittarius/trash by ProjectBoundaryAllow in the scheduler.
-func isAllowedHostTrashWrite(wsRoot, absPath string) bool {
+func isProtectedHostWrite(wsRoot, absPath string, extraGlobs []string) bool {
+	return isProtectedHostWriteFor(wsRoot, absPath, tools.SagittariusDirName, extraGlobs)
+}
+
+func isProtectedHostWriteFor(wsRoot, absPath, projectDir string, extraGlobs []string) bool {
+	if isAllowedHostTrashWriteFor(wsRoot, absPath, projectDir) {
+		return false
+	}
+	return tools.IsProtectedEditPathFor(wsRoot, absPath, projectDir, extraGlobs)
+}
+
+// isAllowedHostTrashWriteFor permits the daemon's fsservice HostBackend to
+// manage well-formed entries inside <wsRoot>/<projectDir>/trash (.gitignore,
+// .sag-tmp-*, and t-<32hex> trash buckets) and the <projectDir> directory
+// itself while keeping <projectDir>/snapshots, .sagittarius/{trash,snapshots},
+// .git/hooks, .git/config, and arbitrary paths blocked. Agent tools remain
+// blocked from <projectDir>/trash by ProjectBoundaryAllow in the scheduler.
+func isAllowedHostTrashWriteFor(wsRoot, absPath, projectDir string) bool {
 	rel, ok := relWithin(wsRoot, absPath)
 	if !ok {
 		return false
 	}
+	dir := normalizeHostProjectDir(projectDir)
 	slash := filepath.ToSlash(rel)
-	if slash == ".sagittarius" || slash == ".sagittarius/trash" || slash == ".sagittarius/trash/.gitignore" {
+	trashRoot := dir + "/trash"
+	if slash == dir || slash == trashRoot || slash == trashRoot+"/.gitignore" {
 		return true
 	}
-	const prefix = ".sagittarius/trash/"
+	prefix := trashRoot + "/"
 	if !strings.HasPrefix(slash, prefix) {
 		return false
 	}

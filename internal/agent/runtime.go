@@ -54,7 +54,10 @@ func (r *Runtime) FileState() *tools.FileStateRegistry {
 type RuntimeConfig struct {
 	Settings *config.Settings
 	WorkDir  string
-	Host     tools.Host
+	// ProjectDirName overrides the workspace-local metadata directory name
+	// (defaults to config.SagittariusDir when blank).
+	ProjectDirName string
+	Host           tools.Host
 	// LSPPool, when non-nil, shares an externally refcounted project LSP pool
 	// across sessions on the same workspace; Runtime.Close leaves its lifecycle
 	// to the caller.
@@ -106,6 +109,9 @@ func NewRuntime(ctx context.Context, cfg RuntimeConfig) (*Runtime, error) {
 	if err != nil {
 		return nil, fmt.Errorf("runtime workspace: %w", err)
 	}
+	if pd := strings.TrimSpace(cfg.ProjectDirName); pd != "" {
+		ws.SetProjectDirName(pd)
+	}
 	hostEnv, _ := ws.Host().Env(ctx)
 	var clientEnv []string
 	if !isDefaultLocalHost(ws.Host()) {
@@ -113,6 +119,7 @@ func NewRuntime(ctx context.Context, cfg RuntimeConfig) (*Runtime, error) {
 	}
 	extLoader := extensions.NewLoader()
 	skillMgr := skills.NewManagerWithFS(ws.Root(), cfg.Trusted, ws.Host())
+	skillMgr.SetProjectDirName(ws.ProjectDirName())
 	skillMgr.SetSyncer(newHostSkillSyncer(ws.Host()))
 	bgMgr := bgproc.NewManagerWithOps(newHostBgProcOps(ws.Host()))
 	catalog, err := NewCatalog(CatalogConfig{
@@ -163,9 +170,11 @@ func NewRuntime(ctx context.Context, cfg RuntimeConfig) (*Runtime, error) {
 		pool = NewHostLSPPool(ws.Host(), hostEnv)
 		ownsPool = true
 	}
+	agentsReg := agents.NewRegistryWithFS(ws.Root(), cfg.Trusted, ws.Host())
+	agentsReg.SetProjectDirName(ws.ProjectDirName())
 	rt := &Runtime{
 		Catalog:     catalog,
-		Agents:      agents.NewRegistryWithFS(ws.Root(), cfg.Trusted, ws.Host()),
+		Agents:      agentsReg,
 		Settings:    cfg.Settings,
 		BgMgr:       bgMgr,
 		LSPPool:     pool,
@@ -188,6 +197,26 @@ func (r *Runtime) Registry() *tools.Registry {
 		return nil
 	}
 	return r.Catalog.BuildRegistry()
+}
+
+// SetProjectDirName updates the runtime's workspace, skills manager, and
+// agents registry to read project-scoped metadata from name (defaulting to
+// config.SagittariusDir when blank).
+func (r *Runtime) SetProjectDirName(name string) {
+	if r == nil {
+		return
+	}
+	if r.Catalog != nil {
+		if ws := r.Catalog.Workspace(); ws != nil {
+			ws.SetProjectDirName(name)
+		}
+		if sm := r.Catalog.SkillManager(); sm != nil {
+			sm.SetProjectDirName(name)
+		}
+	}
+	if r.Agents != nil {
+		r.Agents.SetProjectDirName(name)
+	}
 }
 
 // SetSettings updates the settings pointer used by ReloadTools and ReloadSkills.

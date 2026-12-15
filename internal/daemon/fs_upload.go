@@ -9,7 +9,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/undeadindustries/sagittarius/internal/config"
 	"github.com/undeadindustries/sagittarius/internal/fsservice"
 	"github.com/undeadindustries/sagittarius/internal/remote"
 	"github.com/undeadindustries/sagittarius/pkg/protocol"
@@ -98,7 +97,7 @@ func (s *Server) openBackendForUploadBegin(ctx context.Context, ref protocol.FSR
 			return nil, "", false, err
 		}
 		s.maybeScheduleTrashSweep(ref, ws.Key(), ws.Root)
-		b, oErr := fsservice.OpenLocal(ws.Root, nil)
+		b, oErr := fsservice.OpenLocalWithDir(ws.Root, s.resolveProjectDirName(ws.Key()), nil)
 		if oErr != nil {
 			return nil, "", false, oErr
 		}
@@ -116,18 +115,18 @@ func (s *Server) openBackendForUploadBegin(ctx context.Context, ref protocol.FSR
 	if err := s.ensureRemoteBinary(ctx, ws.HostID, prof); err != nil {
 		return nil, "", false, err
 	}
-	gSnap, _ := s.storeReg.Global().Snapshot()
+	policy := s.hostPolicyFor(ws.Key())
 	lease, err := s.remotePool.Acquire(ctx, remote.AcquireRequest{
 		HostID:  ws.HostID,
 		Root:    ws.Root,
 		Profile: prof,
-		Policy:  protocol.HostPolicy{BoundaryEnforced: config.ProjectBoundaryEnforced(gSnap, nil)},
+		Policy:  policy,
 	})
 	if err != nil {
 		return nil, "", false, err
 	}
 	s.maybeScheduleTrashSweep(ref, ws.Key(), "")
-	b, oErr := fsservice.OpenHost(ctx, ws.Root, lease, func() {
+	b, oErr := fsservice.OpenHostWithDir(ctx, ws.Root, policy.ProjectDirName, lease, func() {
 		lease.Release()
 	})
 	if oErr != nil {

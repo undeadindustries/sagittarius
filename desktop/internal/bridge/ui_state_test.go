@@ -9,6 +9,8 @@ import (
 	"reflect"
 	"slices"
 	"testing"
+
+	"github.com/undeadindustries/sagittarius/pkg/client"
 )
 
 func TestUIStateRoundTripAndNormalization(t *testing.T) {
@@ -635,4 +637,43 @@ func TestUIStateEditorLayoutPersistence(t *testing.T) {
 			t.Fatalf("reloaded NaN layout = %#v, want Ratio=%v", got, defaultSplitRatio)
 		}
 	})
+}
+
+func TestUIStateFollowsHomePointerRedirect(t *testing.T) {
+	home := t.TempDir()
+	redirected := filepath.Join(t.TempDir(), "custom-agent")
+	t.Setenv(sagittariusHomeEnv, home)
+	t.Setenv(client.GlobalDirEnvOverride, "")
+
+	canonical := filepath.Join(home, sagittariusDirName)
+	if err := os.MkdirAll(canonical, uiStateDirPerm); err != nil {
+		t.Fatalf("mkdir canonical dir: %v", err)
+	}
+	ptrPath := filepath.Join(canonical, client.HomePointerFileName)
+	ptrBody := fmt.Sprintf(`{"version":1,"globalDir":%q}`, redirected)
+	if err := os.WriteFile(ptrPath, []byte(ptrBody), uiStateFilePerm); err != nil {
+		t.Fatalf("write home pointer: %v", err)
+	}
+
+	svc := New(LaunchFlags{}, "test")
+	wantProjects := []string{"/proj/alpha", "/proj/beta"}
+	if err := svc.SaveUIState(context.Background(), DesktopUIState{
+		CollapsedProjects: wantProjects,
+	}); err != nil {
+		t.Fatalf("SaveUIState: %v", err)
+	}
+
+	redirectedPath := filepath.Join(redirected, desktopUIStateFile)
+	if _, err := os.Stat(redirectedPath); err != nil {
+		t.Fatalf("expected desktop-ui.json in redirected dir %q: %v", redirectedPath, err)
+	}
+	canonicalStatePath := filepath.Join(canonical, desktopUIStateFile)
+	if _, err := os.Stat(canonicalStatePath); !os.IsNotExist(err) {
+		t.Fatalf("expected no desktop-ui.json in canonical dir %q, got err=%v", canonicalStatePath, err)
+	}
+
+	reloaded := svc.loadUIState()
+	if !slices.Equal(reloaded.CollapsedProjects, wantProjects) {
+		t.Fatalf("reloaded CollapsedProjects = %v, want %v", reloaded.CollapsedProjects, wantProjects)
+	}
 }

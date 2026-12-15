@@ -332,6 +332,7 @@ func (s *Server) handleInitialize(ctx context.Context, raw json.RawMessage) (any
 		}
 	}
 
+	projectDir := normalizeHostProjectDir(in.Policy.ProjectDirName)
 	s.policyMu.Lock()
 	if s.opts.AllowUnconfined && !in.Policy.BoundaryEnforced {
 		s.sandbox.enforce = false
@@ -339,8 +340,12 @@ func (s *Server) handleInitialize(ctx context.Context, raw json.RawMessage) (any
 		s.sandbox.enforce = true
 	}
 	s.sandbox.protectedGlobs = slices.Clone(in.Policy.ProtectedGlobs)
+	s.sandbox.projectDir = projectDir
 	s.initDone = true
 	s.policyMu.Unlock()
+	if s.ws != nil {
+		s.ws.SetProjectDirName(projectDir)
+	}
 
 	info, err := s.hostInfoPayload(ctx)
 	if err != nil {
@@ -640,6 +645,7 @@ func (s *Server) resolveConfinedMutateRel(r *os.Root, rel, origPath string, foll
 	}
 	s.policyMu.RLock()
 	wsRoot := s.sandbox.wsRoot
+	projectDir := s.sandbox.projectDirName()
 	globs := slices.Clone(s.sandbox.protectedGlobs)
 	var mountAbs string
 	var isWorkspaceMount bool
@@ -740,10 +746,10 @@ func (s *Server) resolveConfinedMutateRel(r *os.Root, rel, origPath string, foll
 	if isWorkspaceMount && mountAbs != "" {
 		resolvedAbs := filepath.Join(mountAbs, resolvedRel)
 		if hadSymlink {
-			if tools.IsProtectedEditPath(wsRoot, resolvedAbs, globs) {
+			if tools.IsProtectedEditPathFor(wsRoot, resolvedAbs, projectDir, globs) {
 				return "", rpcPermDenied(fmt.Sprintf("writing to protected path %q is not allowed", origPath))
 			}
-		} else if isProtectedHostWrite(wsRoot, resolvedAbs, globs) {
+		} else if isProtectedHostWriteFor(wsRoot, resolvedAbs, projectDir, globs) {
 			return "", rpcPermDenied(fmt.Sprintf("writing to protected path %q is not allowed", origPath))
 		}
 	}

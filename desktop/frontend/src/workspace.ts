@@ -259,6 +259,8 @@ const FILES_HOT_EXIT_KEY = "files.hotExit";
 const FILES_AUTO_SAVE_KEY = "files.autoSave";
 const FILES_AUTO_SAVE_DELAY_KEY = "files.autoSaveDelay";
 const EDITOR_MINIMAP_KEY = "editor.minimap";
+const DEFAULT_GLOBAL_DIR_DISPLAY = "~/.sagittarius";
+const DEFAULT_PROJECT_DIR_NAME = ".sagittarius";
 
 /** Stop button labels across the cancel → force-stop progression. */
 const CANCEL_LABEL_STOP = "Stop";
@@ -910,6 +912,8 @@ export class WorkspaceController {
   private announcedTitles = new Map<string, string>();
   /** Mirrors ui.escapeAtOnPaste so GUI paste matches the TUI. */
   private escapeAtOnPaste = false;
+  private globalDirDisplay = DEFAULT_GLOBAL_DIR_DISPLAY;
+  private projectDirName = DEFAULT_PROJECT_DIR_NAME;
   private uiFontSize = DEFAULT_FONT_SIZE_PX;
   private codeFontSize = DEFAULT_CODE_FONT_SIZE_PX;
 
@@ -1189,6 +1193,16 @@ export class WorkspaceController {
 
   public getCredentialBackend(): string {
     return this.initInfo?.credentialBackend ?? "";
+  }
+
+  /** Returns the display label for the active global directory (e.g. "~/.sagittarius" or "~/.agent"). */
+  public getGlobalDirDisplay(): string {
+    return this.globalDirDisplay;
+  }
+
+  /** Returns the active workspace's project directory name (e.g. ".sagittarius" or ".agent"). */
+  public getProjectDirName(): string {
+    return this.projectDirName;
   }
 
   public showToast(msg: string, isError = false): void {
@@ -2148,6 +2162,8 @@ export class WorkspaceController {
         const row = fontRows.find((r) => r.key === key);
         return row?.value || row?.mergedValue || "";
       };
+      this.globalDirDisplay = (localFontRes ?? res).globalDirDisplay?.trim() || DEFAULT_GLOBAL_DIR_DISPLAY;
+      this.projectDirName = res.projectDirName?.trim() || DEFAULT_PROJECT_DIR_NAME;
       this.escapeAtOnPaste = valueOf(ESCAPE_AT_ON_PASTE_KEY) === "true";
       const uiPx = clampFontSizePx(fontValueOf(UI_FONT_SIZE_KEY), DEFAULT_FONT_SIZE_PX);
       const codePx = clampFontSizePx(fontValueOf(UI_CODE_FONT_SIZE_KEY), DEFAULT_CODE_FONT_SIZE_PX);
@@ -8375,6 +8391,7 @@ export class WorkspaceController {
           cur.handle.root,
           this.userHome,
           postureHostId,
+          this.globalDirDisplay,
         );
         if (ctxSummary.text) {
           const badgeEl = el("span", {
@@ -8775,8 +8792,8 @@ export class WorkspaceController {
           "data-scope": scope,
           title:
             scope === "project"
-              ? "Save selection to project settings (.sagittarius/settings.json)"
-              : "Save selection to global settings (~/.sagittarius/settings.json)",
+              ? `Save selection to project settings (${this.projectDirName}/settings.json)`
+              : `Save selection to global settings (${this.globalDirDisplay}/settings.json)`,
         },
       );
     };

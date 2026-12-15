@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/undeadindustries/sagittarius/internal/config"
 	"github.com/undeadindustries/sagittarius/internal/customprompt"
 	"github.com/undeadindustries/sagittarius/internal/ui/overlay"
 )
@@ -44,7 +45,7 @@ func (m Model) viewPick() string {
 		scopeLine = m.scopeSel.View(m.th)
 		hints = "↑/↓ move • Enter apply • Tab scope • r clear • Esc close"
 	} else {
-		scopeLine = overlay.Hints(m.th, "Saved to ~/.sagittarius/settings.json (home directory)")
+		scopeLine = overlay.Hints(m.th, fmt.Sprintf("Saved to %s/settings.json (home directory)", currentGlobalDirDisplay()))
 	}
 	head := overlay.Title(m.th, "System Prompt") + "\n" + scopeLine + "\n"
 	opts := m.pickOptions()
@@ -59,7 +60,7 @@ func (m Model) viewPick() string {
 
 func (m Model) viewManage() string {
 	head := overlay.Title(m.th, "Custom Prompts") + "\n\n" +
-		overlay.Hints(m.th, "Stored in ~/.sagittarius/prompts/ and shared by every workspace") + "\n"
+		overlay.Hints(m.th, fmt.Sprintf("Stored in %s/prompts/ and shared by every workspace", currentGlobalDirDisplay())) + "\n"
 	rows := make([]string, 0, m.manageRows())
 	for i, name := range m.customs {
 		rows = append(rows, overlay.Row(m.th, name, i == m.manageCursor))
@@ -119,6 +120,13 @@ func (m Model) viewConfirmDelete() string {
 	body := overlay.Title(m.th, "Delete Custom Prompt") + "\n\n" + msg + "\n" +
 		overlay.Foot(m.th, m.infoLine(), m.errMsg, "y delete • any other key cancel")
 	return m.frame(body)
+}
+
+func currentGlobalDirDisplay() string {
+	if dir, err := config.ResolveSagittariusDir(); err == nil && strings.TrimSpace(dir) != "" {
+		return config.FormatGlobalDirDisplay(dir)
+	}
+	return "~/" + config.SagittariusDir
 }
 
 // frame draws a non-list screen and clips it to the terminal height.

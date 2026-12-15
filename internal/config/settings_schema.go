@@ -279,6 +279,23 @@ func SettingsSchema(docs *Documents) []SettingDescriptor {
 			Kind:         KindInt,
 		},
 
+		{Label: "Paths", Kind: KindHeader},
+		{
+			Key:          GlobalDirSettingKey,
+			Label:        "Global directory (restart required)",
+			Description:  "Override ~/.sagittarius with a custom global directory (e.g. ~/.agent). Moves global Sagittarius files there and leaves a tiny ~/.sagittarius/home.json pointer; clear to move files back. Requires a restart.",
+			DefaultValue: "~/" + SagittariusDir,
+			Kind:         KindString,
+			GlobalOnly:   true,
+		},
+		{
+			Key:          ProjectDirSettingKey,
+			Label:        "Project directory name",
+			Description:  "Override the per-project .sagittarius folder name (e.g. .agent). Global sets the default for all projects; Project overrides only this workspace without leaving .sagittarius/ in the repo.",
+			DefaultValue: SagittariusDir,
+			Kind:         KindString,
+		},
+
 		{Label: "Secrets", Kind: KindHeader},
 		{
 			Key:         BraveAPIKeySettingKey,

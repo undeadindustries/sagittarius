@@ -104,12 +104,13 @@ func (t *grepTool) Execute(ctx context.Context, args map[string]any) (map[string
 	}
 
 	searchPath := t.ws.Root()
+	projectDir := t.ws.ProjectDirName()
 	if dir := optionalStringArg(args, ParamDirPath); dir != "" {
 		resolved, err := t.ws.ResolvePath(dir)
 		if err != nil {
 			return nil, err
 		}
-		if IsProtectedWritePath(t.ws.Root(), resolved) {
+		if IsProtectedWritePathFor(t.ws.Root(), resolved, projectDir) {
 			return nil, fmt.Errorf("grep cannot search internal Sagittarius directory %q", dir)
 		}
 		searchPath = resolved
@@ -129,9 +130,8 @@ func (t *grepTool) Execute(ctx context.Context, args map[string]any) (map[string
 		"--line-number",
 		"--color=never",
 		"--max-columns=500",
-		"-g", "!.sagittarius/trash/**",
-		"-g", "!.sagittarius/snapshots/**",
 	}
+	rgArgs = append(rgArgs, protectedSearchExcludeArgs(projectDir)...)
 	if include := optionalStringArg(args, GrepParamIncludePattern); include != "" {
 		rgArgs = append(rgArgs, "-g", include)
 	}

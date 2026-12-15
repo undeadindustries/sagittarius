@@ -41,6 +41,11 @@ type Config struct {
 	// directories). Zero uses the platform default (512 on darwin, unlimited
 	// elsewhere); negative disables the check.
 	MaxDirEntries int
+	// ProjectDirName is the active per-project metadata directory name (for
+	// example ".agent"). When empty, it defaults to ".sagittarius". Both
+	// <ProjectDirName>/{trash,snapshots} and .sagittarius/{trash,snapshots}
+	// are always suppressed.
+	ProjectDirName string
 }
 
 // Batch is one debounced, deduplicated filesystem change notification.
@@ -61,6 +66,7 @@ type Status struct {
 type Watcher struct {
 	rootAbs       string
 	isWindows     bool
+	projectDir    string
 	debounce      time.Duration
 	maxWait       time.Duration
 	maxDirs       int
@@ -135,9 +141,12 @@ func New(cfg Config, onBatch func(Batch)) (*Watcher, error) {
 		return nil, fmt.Errorf("fswatch: create fsnotify watcher: %w", err)
 	}
 
+	projectDir := normalizeWatchProjectDir(cfg.ProjectDirName)
+
 	w := &Watcher{
 		rootAbs:       filepath.Clean(resolvedRoot),
 		isWindows:     cfg.IsWindows || runtime.GOOS == "windows",
+		projectDir:    projectDir,
 		debounce:      debounce,
 		maxWait:       maxWait,
 		maxDirs:       maxDirs,
@@ -187,7 +196,7 @@ func (w *Watcher) SetTargets(dirs []string, files []string, watchGit bool) (Stat
 			return
 		}
 		cleanRel, ok := cleanRelPath(rel, true)
-		if !ok || isBlockedRelPath(cleanRel) {
+		if !ok || isBlockedRelPath(cleanRel, w.projectDir) {
 			return
 		}
 		absDir, ok := w.resolveConfinedDir(cleanRel)
@@ -220,7 +229,7 @@ func (w *Watcher) SetTargets(dirs []string, files []string, watchGit bool) (Stat
 			break
 		}
 		cleanRel, ok := cleanRelPath(f, false)
-		if !ok || isBlockedRelPath(cleanRel) {
+		if !ok || isBlockedRelPath(cleanRel, w.projectDir) {
 			continue
 		}
 		parent := path.Dir(cleanRel)
@@ -385,7 +394,7 @@ func (w *Watcher) loop() {
 				scheduleFlush()
 				continue
 			}
-			if isIgnoredEventPath(rel) {
+			if isIgnoredEventPath(rel, w.projectDir) {
 				continue
 			}
 			if len(pendingPaths) < w.maxBatchPaths {
@@ -442,7 +451,7 @@ func (w *Watcher) isBlockedResolvedDir(absDir string) bool {
 	if !ok {
 		return false
 	}
-	return isBlockedRelPath(resolvedRel)
+	return isBlockedRelPath(resolvedRel, w.projectDir)
 }
 
 func (w *Watcher) relPathForEvent(evName string) (string, bool) {
@@ -501,21 +510,41 @@ func cleanRelPath(raw string, allowRoot bool) (string, bool) {
 	return strings.Join(out, "/"), true
 }
 
-func isBlockedRelPath(rel string) bool {
+const defaultWatchProjectDir = ".sagittarius"
+
+func normalizeWatchProjectDir(name string) string {
+	trimmed := strings.TrimSpace(name)
+	if trimmed == "" || trimmed == "." || trimmed == ".." || strings.ContainsAny(trimmed, `/\:`) {
+		return defaultWatchProjectDir
+	}
+	return trimmed
+}
+
+func isBlockedRelPath(rel, projectDir string) bool {
 	if rel == "" {
 		return false
 	}
 	lower := strings.ToLower(rel)
-	if lower == ".sagittarius/trash" || strings.HasPrefix(lower, ".sagittarius/trash/") {
+	if hasBlockedInternalSubtree(lower, defaultWatchProjectDir) {
 		return true
 	}
-	if lower == ".sagittarius/snapshots" || strings.HasPrefix(lower, ".sagittarius/snapshots/") {
+	pdir := strings.ToLower(normalizeWatchProjectDir(projectDir))
+	if pdir != defaultWatchProjectDir && hasBlockedInternalSubtree(lower, pdir) {
 		return true
 	}
 	if lower == "library/cloudstorage" || strings.HasPrefix(lower, "library/cloudstorage/") {
 		return true
 	}
 	return false
+}
+
+func hasBlockedInternalSubtree(lowerRel, lowerDir string) bool {
+	trash := lowerDir + "/trash"
+	if lowerRel == trash || strings.HasPrefix(lowerRel, trash+"/") {
+		return true
+	}
+	snaps := lowerDir + "/snapshots"
+	return lowerRel == snaps || strings.HasPrefix(lowerRel, snaps+"/")
 }
 
 func isGitSentinelPath(rel string) bool {
@@ -529,8 +558,8 @@ func isGitSentinelPath(rel string) bool {
 	return false
 }
 
-func isIgnoredEventPath(rel string) bool {
-	if isBlockedRelPath(rel) {
+func isIgnoredEventPath(rel, projectDir string) bool {
+	if isBlockedRelPath(rel, projectDir) {
 		return true
 	}
 	if rel == ".git" || strings.HasPrefix(rel, ".git/") {

@@ -3,6 +3,7 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"strings"
 )
 
 const (
@@ -31,14 +32,15 @@ func ResolveHome() (string, error) {
 	return os.UserHomeDir()
 }
 
-// ResolveSagittariusDir returns the global ~/.sagittarius directory
-// (or $SAGITTARIUS_HOME/.sagittarius).
+// ResolveSagittariusDir returns the active global Sagittarius directory in
+// strict precedence order:
+//  1. SAGITTARIUS_DIR environment variable (errors if explicitly invalid).
+//  2. <ResolveHome()>/.sagittarius/home.json bootstrap pointer (falls back to
+//     canonical on missing/corrupt files).
+//  3. Canonical <ResolveHome()>/.sagittarius.
 func ResolveSagittariusDir() (string, error) {
-	home, err := ResolveHome()
-	if err != nil {
-		return "", err
-	}
-	return filepath.Join(home, SagittariusDir), nil
+	home, homeErr := ResolveHome()
+	return resolveSagittariusDirWith(home, homeErr, os.Getenv)
 }
 
 // ResolveSettingsPath returns the path to the user settings.json file.
@@ -71,21 +73,43 @@ func ResolveGlobalMemoryPath() (string, error) {
 	return filepath.Join(dir, MemoryFileName), nil
 }
 
+// ProjectMemoryPathFor returns <workDir>/<dirName>/MEMORY.md, defaulting
+// dirName to SagittariusDir when blank.
+func ProjectMemoryPathFor(workDir, dirName string) string {
+	return filepath.Join(ProjectSagittariusDirFor(workDir, dirName), MemoryFileName)
+}
+
 // ProjectMemoryPath returns <workDir>/.sagittarius/MEMORY.md, the
 // project-scope write target for /memory add --project and save_memory.
 func ProjectMemoryPath(workDir string) string {
-	return filepath.Join(ProjectSagittariusDir(workDir), MemoryFileName)
+	return ProjectMemoryPathFor(workDir, SagittariusDir)
+}
+
+// ProjectSagittariusDirFor returns <workDir>/<dirName>, defaulting dirName to
+// SagittariusDir when blank.
+func ProjectSagittariusDirFor(workDir, dirName string) string {
+	name := strings.TrimSpace(dirName)
+	if name == "" {
+		name = SagittariusDir
+	}
+	return filepath.Join(workDir, name)
 }
 
 // ProjectSagittariusDir returns <workDir>/.sagittarius.
 func ProjectSagittariusDir(workDir string) string {
-	return filepath.Join(workDir, SagittariusDir)
+	return ProjectSagittariusDirFor(workDir, SagittariusDir)
+}
+
+// ResolveProjectSettingsPathFor returns <workDir>/<dirName>/settings.json,
+// defaulting dirName to SagittariusDir when blank.
+func ResolveProjectSettingsPathFor(workDir, dirName string) string {
+	return filepath.Join(ProjectSagittariusDirFor(workDir, dirName), settingsFileName)
 }
 
 // ResolveProjectSettingsPath returns <workDir>/.sagittarius/settings.json, the
 // per-project settings file merged over the global one for trusted workspaces.
 func ResolveProjectSettingsPath(workDir string) string {
-	return filepath.Join(ProjectSagittariusDir(workDir), settingsFileName)
+	return ResolveProjectSettingsPathFor(workDir, SagittariusDir)
 }
 
 // ResolveSystemSettingsPath returns the system-wide settings path.

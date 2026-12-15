@@ -610,22 +610,35 @@ export function spinnerColorHex(nowMs: number, greyscale = false): string {
   return `#${toHex(r)}${toHex(g)}${toHex(b)}`;
 }
 
+const DEFAULT_GLOBAL_DIR_DISPLAY = "~/.sagittarius";
+
+function customGlobalDirSegment(globalDirDisplay: string): string {
+  const clean = globalDirDisplay.trim().replace(/\\/g, "/").replace(/\/+$/, "");
+  if (clean.startsWith("~/") && clean.length > 2) {
+    const seg = clean.slice(1);
+    return seg === "/.sagittarius" ? "" : seg;
+  }
+  return "";
+}
+
 /**
  * Shortens an absolute context/memory file path for compact tooltip display:
- * remote SSH global files become "<host>:~/.sagittarius/…", paths inside a
- * non-home workspace become "./…", and paths under the user's home directory
- * become "~/…".
+ * remote SSH global files become "<host>:~/.sagittarius/…" (or the configured
+ * custom global dir), paths inside a non-home workspace become "./…", and
+ * paths under the user's home directory become "~/…".
  */
 export function shortenContextPath(
   filePath: string,
   root: string,
   userHome: string,
   hostId = "",
+  globalDirDisplay = DEFAULT_GLOBAL_DIR_DISPLAY,
 ): string {
   const normFile = filePath.replace(/\\/g, "/");
   const normRoot = root.replace(/\\/g, "/").replace(/\/+$/, "");
   const normHome = userHome.replace(/\\/g, "/").replace(/\/+$/, "");
   const cleanHost = hostId.trim();
+  const customSeg = customGlobalDirSegment(globalDirDisplay);
 
   if (normFile.startsWith("ssh://")) {
     const rest = normFile.slice("ssh://".length);
@@ -636,6 +649,12 @@ export function shortenContextPath(
       const sagIdx = remotePath.indexOf("/.sagittarius/");
       if (sagIdx >= 0) {
         return `${remoteHost}:~/.sagittarius/${remotePath.slice(sagIdx + "/.sagittarius/".length)}`;
+      }
+      if (customSeg) {
+        const customIdx = remotePath.indexOf(`${customSeg}/`);
+        if (customIdx >= 0) {
+          return `${remoteHost}:~${customSeg}/${remotePath.slice(customIdx + customSeg.length + 1)}`;
+        }
       }
       return `${remoteHost}:${remotePath}`;
     }
@@ -655,6 +674,12 @@ export function shortenContextPath(
     const sagIdx = normFile.indexOf("/.sagittarius/");
     if (sagIdx > 0) {
       return `${cleanHost}:~/.sagittarius/${normFile.slice(sagIdx + "/.sagittarius/".length)}`;
+    }
+    if (customSeg) {
+      const customIdx = normFile.indexOf(`${customSeg}/`);
+      if (customIdx > 0) {
+        return `${cleanHost}:~${customSeg}/${normFile.slice(customIdx + customSeg.length + 1)}`;
+      }
     }
   }
   return filePath;
@@ -683,6 +708,7 @@ export function formatLoadedContextSummary(
   root: string,
   userHome: string,
   hostId = "",
+  globalDirDisplay = DEFAULT_GLOBAL_DIR_DISPLAY,
 ): FormattedContextSummary {
   let agentsCount = 0;
   let memoryCount = 0;
@@ -690,7 +716,7 @@ export function formatLoadedContextSummary(
   for (const p of loadedFiles) {
     const norm = p.replace(/\\/g, "/");
     const base = norm.slice(norm.lastIndexOf("/") + 1);
-    const short = shortenContextPath(p, root, userHome, hostId);
+    const short = shortenContextPath(p, root, userHome, hostId, globalDirDisplay);
     if (base.toUpperCase() === "MEMORY.MD") {
       memoryCount++;
       files.push({ kind: "MEMORY", shortPath: short });

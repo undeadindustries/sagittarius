@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 import {
+  confirmDirectoryOverrideChange,
   filterGeneralSettings,
   groupSettingsByCategory,
   renderGeneralSettingsTab,
@@ -689,6 +690,268 @@ test("switching scope with unsaved drafts prompts via confirmAction on Project, 
 
   assert.equal(globalBtn.getAttribute("aria-pressed"), "true");
   assert.deepEqual(getCalls, ["global", "project", "global"]);
+});
+
+test("confirmDirectoryOverrideChange returns confirmation copy for paths overrides and null for other keys", () => {
+  assert.equal(
+    confirmDirectoryOverrideChange(
+      "sagittarius.maxToolRounds",
+      "global",
+      "50",
+      "~/.sagittarius",
+      ".sagittarius",
+      false,
+    ),
+    null,
+  );
+  assert.equal(
+    confirmDirectoryOverrideChange("ui.theme", "project", "light", "~/.sagittarius", ".sagittarius", true),
+    null,
+  );
+
+  const globalSave = confirmDirectoryOverrideChange(
+    "paths.globalDir",
+    "global",
+    "~/.agent",
+    "~/.sagittarius",
+    ".sagittarius",
+    false,
+  );
+  assert.ok(globalSave);
+  assert.match(globalSave.title, /Move global directory/i);
+  assert.match(globalSave.body, /~\/\.sagittarius/);
+  assert.match(globalSave.body, /~\/\.agent/);
+  assert.match(globalSave.body, /restart/i);
+  assert.equal(globalSave.confirmLabel, "Move Files");
+
+  const globalReset = confirmDirectoryOverrideChange(
+    "paths.globalDir",
+    "global",
+    "",
+    "~/.agent",
+    ".sagittarius",
+    true,
+  );
+  assert.ok(globalReset);
+  assert.match(globalReset.title, /Reset global directory/i);
+  assert.match(globalReset.body, /~\/\.agent/);
+  assert.match(globalReset.body, /~\/\.sagittarius/);
+  assert.match(globalReset.body, /restart/i);
+  assert.equal(globalReset.confirmLabel, "Move Back");
+
+  const projSave = confirmDirectoryOverrideChange(
+    "paths.projectDir",
+    "project",
+    ".agent",
+    "~/.sagittarius",
+    ".sagittarius",
+    false,
+  );
+  assert.ok(projSave);
+  assert.match(projSave.body, /Move project files from \.sagittarius to \.agent\?/);
+  assert.equal(projSave.confirmLabel, "Move Files");
+
+  const projReset = confirmDirectoryOverrideChange(
+    "paths.projectDir",
+    "project",
+    "",
+    "~/.sagittarius",
+    ".agent",
+    true,
+  );
+  assert.ok(projReset);
+  assert.match(projReset.body, /Move project files from \.agent back to \.sagittarius\?/);
+  assert.equal(projReset.confirmLabel, "Move Back");
+
+  const globalProjSave = confirmDirectoryOverrideChange(
+    "paths.projectDir",
+    "global",
+    ".agent",
+    "~/.sagittarius",
+    ".sagittarius",
+    false,
+  );
+  assert.ok(globalProjSave);
+  assert.match(globalProjSave.title, /default project directory/i);
+  assert.match(globalProjSave.body, /Move project files from \.sagittarius to \.agent/);
+  assert.equal(globalProjSave.confirmLabel, "Move Files");
+
+  const globalProjReset = confirmDirectoryOverrideChange(
+    "paths.projectDir",
+    "global",
+    "",
+    "~/.sagittarius",
+    ".agent",
+    true,
+  );
+  assert.ok(globalProjReset);
+  assert.match(globalProjReset.title, /Reset default project directory/i);
+  assert.match(globalProjReset.body, /from \.agent back to \.sagittarius/);
+  assert.equal(globalProjReset.confirmLabel, "Move Back");
+});
+
+test("renderGeneralSettingsTab confirms paths.globalDir Save and Reset, cancels cleanly, and renders restartRequired warning banner", async (t) => {
+  const prevDoc = globalThis.document;
+  const prevSettingsGet = rpc.settingsGet;
+  const prevSettingsSet = rpc.settingsSet;
+  const prevSettingsClear = rpc.settingsClear;
+
+  const body = new FakeElement("body");
+  globalThis.document = {
+    body,
+    createElement: (tag) => new FakeElement(tag),
+    createTextNode: (txt) => ({ nodeType: 3, textContent: txt }),
+  };
+
+  let currentGlobalDir = "~/.sagittarius";
+  let currentValue = "";
+  let definedHere = false;
+  let ver = 1;
+  const setCalls = [];
+  const clearCalls = [];
+  const notices = [];
+
+  rpc.settingsGet = async () => ({
+    scope: "global",
+    version: ver,
+    projectAvailable: true,
+    globalDirDisplay: currentGlobalDir,
+    projectDirName: ".sagittarius",
+    rows: [
+      { label: "Paths", kind: "header" },
+      {
+        key: "paths.globalDir",
+        label: "Global Directory",
+        description: "Global Sagittarius folder.",
+        kind: "string",
+        value: currentValue,
+        defaultValue: "~/.sagittarius",
+        mergedValue: currentGlobalDir,
+        definedHere,
+        globalOnly: true,
+      },
+    ],
+  });
+
+  rpc.settingsSet = async (params) => {
+    setCalls.push(params);
+    ver += 1;
+    currentValue = params.value;
+    currentGlobalDir = params.value;
+    definedHere = true;
+    return {
+      version: ver,
+      notice: "Moved global files to ~/.agent. Restart Sagittarius to switch daemon socket.",
+      restartRequired: true,
+    };
+  };
+
+  rpc.settingsClear = async (params) => {
+    clearCalls.push(params);
+    ver += 1;
+    currentValue = "";
+    currentGlobalDir = "~/.sagittarius";
+    definedHere = false;
+    return {
+      version: ver,
+      notice: "Moved global files back to ~/.sagittarius. Restart Sagittarius to switch daemon socket.",
+      restartRequired: true,
+    };
+  };
+
+  t.after(() => {
+    globalThis.document = prevDoc;
+    rpc.settingsGet = prevSettingsGet;
+    rpc.settingsSet = prevSettingsSet;
+    rpc.settingsClear = prevSettingsClear;
+  });
+
+  const container = new FakeElement("div");
+  await renderGeneralSettingsTab(container, "sess-1", {
+    root: "/repo",
+    onNotify: (msg, isError) => notices.push({ msg, isError: Boolean(isError) }),
+  });
+
+  const restartAlert = container
+    .findAll((n) => n.className.includes("alert-warning"))
+    .at(0);
+  assert.ok(restartAlert, "expected persistent alert-warning restart banner element");
+  assert.equal(restartAlert.hidden, true, "restart banner must start hidden");
+
+  const globalDirInput = container.findAll((n) => n.id === "set-paths-globalDir").at(0);
+  assert.ok(globalDirInput);
+  globalDirInput.value = "~/.agent";
+  globalDirInput.dispatchEvent({ type: "input" });
+
+  const saveBtn = container
+    .findAll((n) => n.tagName === "BUTTON" && n.textContent === "Save")
+    .at(0);
+  assert.ok(saveBtn);
+
+  // 1. Declining confirmation aborts without calling settingsSet.
+  saveBtn.click();
+  let dlg = body.findAll((n) => n.tagName === "DIALOG").at(-1);
+  assert.ok(dlg, "expected confirmation dialog for paths.globalDir save");
+  assert.ok(
+    dlg.findAll((n) => n.textContent.includes("Move global Sagittarius files from ~/.sagittarius to ~/.agent?")).length === 1,
+  );
+  dlg.findAll((n) => n.tagName === "BUTTON" && n.textContent === "Cancel").at(0).click();
+  await flushMicrotasks();
+
+  assert.equal(setCalls.length, 0, "declining confirmation must not call settingsSet");
+  assert.equal(restartAlert.hidden, true, "restart banner must remain hidden after cancel");
+
+  // 2. Confirming calls settingsSet, shows res.notice in row status + onNotify, and shows alert-warning banner.
+  saveBtn.click();
+  dlg = body.findAll((n) => n.tagName === "DIALOG").at(-1);
+  assert.ok(dlg);
+  dlg.findAll((n) => n.tagName === "BUTTON" && n.textContent === "Move Files").at(0).click();
+  await flushMicrotasks();
+
+  assert.equal(setCalls.length, 1);
+  assert.equal(setCalls[0].key, "paths.globalDir");
+  assert.equal(setCalls[0].value, "~/.agent");
+
+  const expectedSaveNotice =
+    "Moved global files to ~/.agent. Restart Sagittarius to switch daemon socket.";
+  assert.equal(restartAlert.hidden, false, "restart banner must become visible");
+  assert.equal(restartAlert.textContent, expectedSaveNotice);
+  assert.ok(
+    container.findAll((n) => n.className.includes("text-success") && n.textContent === expectedSaveNotice).length === 1,
+    "expected row status text to show res.notice",
+  );
+  assert.deepEqual(notices.at(-1), { msg: expectedSaveNotice, isError: false });
+
+  // Scope tooltip should reflect the updated globalDirDisplay.
+  const globalScopeBtn = container.findAll((n) => n.tagName === "BUTTON" && n.textContent === "Global").at(0);
+  assert.ok(globalScopeBtn);
+  assert.match(globalScopeBtn.title, /~\/\.agent\/settings\.json/);
+
+  // 3. Reset prompts via confirmation; Cancel aborts, Confirm calls settingsClear and updates notice.
+  const resetBtn = container
+    .findAll((n) => n.tagName === "BUTTON" && n.textContent === "Reset")
+    .at(0);
+  assert.ok(resetBtn, "expected Reset button after paths.globalDir is saved");
+
+  resetBtn.click();
+  dlg = body.findAll((n) => n.tagName === "DIALOG").at(-1);
+  assert.ok(dlg, "expected confirmation dialog for paths.globalDir reset");
+  dlg.findAll((n) => n.tagName === "BUTTON" && n.textContent === "Cancel").at(0).click();
+  await flushMicrotasks();
+  assert.equal(clearCalls.length, 0, "declining reset must not call settingsClear");
+
+  resetBtn.click();
+  dlg = body.findAll((n) => n.tagName === "DIALOG").at(-1);
+  assert.ok(dlg);
+  dlg.findAll((n) => n.tagName === "BUTTON" && n.textContent === "Move Back").at(0).click();
+  await flushMicrotasks();
+
+  assert.equal(clearCalls.length, 1);
+  assert.equal(clearCalls[0].key, "paths.globalDir");
+  const expectedResetNotice =
+    "Moved global files back to ~/.sagittarius. Restart Sagittarius to switch daemon socket.";
+  assert.equal(restartAlert.textContent, expectedResetNotice);
+  assert.deepEqual(notices.at(-1), { msg: expectedResetNotice, isError: false });
 });
 
 test("dialogs_settings_general.ts adheres to CSP, em-dash, and safe-DOM rules", () => {

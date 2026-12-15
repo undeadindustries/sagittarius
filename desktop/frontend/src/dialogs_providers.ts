@@ -363,15 +363,19 @@ export function applyVendorChipToQuery(
   return [`${vendor}/`, ...remaining].join(" ");
 }
 
+const DEFAULT_GLOBAL_DIR_DISPLAY = "~/.sagittarius";
+
 export function renderScopeBar(
   scope: "global" | "project",
   projectAvailable: boolean,
   onChange: (next: "global" | "project") => void,
+  globalDirDisplay = DEFAULT_GLOBAL_DIR_DISPLAY,
 ): HTMLElement {
+  const dirLabel = globalDirDisplay.trim() || DEFAULT_GLOBAL_DIR_DISPLAY;
   if (!projectAvailable) {
     return el("div", {
       className: "small text-secondary mb-3",
-      text: "Scope: Global (~/.sagittarius/settings.json; project scope unavailable here)",
+      text: `Scope: Global (${dirLabel}/settings.json; project scope unavailable here)`,
     });
   }
   return el(

@@ -23,14 +23,32 @@ func newSaveMemoryTool(r *Runner) tools.Tool {
 
 func (t *saveMemoryTool) Name() string { return tools.SaveMemoryToolName }
 
+func (t *saveMemoryTool) projectDirName() string {
+	if t.runner != nil {
+		return t.runner.ProjectDirName()
+	}
+	return config.SagittariusDir
+}
+
 func (t *saveMemoryTool) Description() string {
-	return "Save a durable fact, preference, or instruction for future sessions. " +
-		"Appends one dated line to MEMORY.md (global ~/.sagittarius/MEMORY.md by default, " +
-		"or the current project's .sagittarius/MEMORY.md). " +
-		"Use sparingly, for things worth remembering across the whole conversation history, not one-off task details."
+	globalDisplay := "~/" + config.SagittariusDir
+	if gDir, err := config.ResolveSagittariusDir(); err == nil && gDir != "" {
+		globalDisplay = config.FormatGlobalDirDisplay(gDir)
+	}
+	projDir := t.projectDirName()
+	return fmt.Sprintf("Save a durable fact, preference, or instruction for future sessions. "+
+		"Appends one dated line to MEMORY.md (global %s/MEMORY.md by default, "+
+		"or the current project's %s/MEMORY.md). "+
+		"Use sparingly, for things worth remembering across the whole conversation history, not one-off task details.",
+		globalDisplay, projDir)
 }
 
 func (t *saveMemoryTool) Declaration() provider.ToolDeclaration {
+	globalDisplay := "~/" + config.SagittariusDir
+	if gDir, err := config.ResolveSagittariusDir(); err == nil && gDir != "" {
+		globalDisplay = config.FormatGlobalDirDisplay(gDir)
+	}
+	projDir := t.projectDirName()
 	return provider.ToolDeclaration{
 		Name:        t.Name(),
 		Description: t.Description(),
@@ -44,7 +62,7 @@ func (t *saveMemoryTool) Declaration() provider.ToolDeclaration {
 				tools.SaveMemoryParamScope: map[string]any{
 					"type":        "string",
 					"enum":        []string{"global", "project"},
-					"description": "Where to save it: \"global\" (default, ~/.sagittarius/MEMORY.md) or \"project\" (this repository's .sagittarius/MEMORY.md).",
+					"description": fmt.Sprintf("Where to save it: \"global\" (default, %s/MEMORY.md) or \"project\" (this repository's %s/MEMORY.md).", globalDisplay, projDir),
 				},
 			},
 			"required": []string{tools.SaveMemoryParamText},
@@ -62,7 +80,7 @@ func (t *saveMemoryTool) Execute(ctx context.Context, args map[string]any) (map[
 	scope := parseMemoryScopeArg(args)
 
 	maxRunes := memoryMaxRunes(t.runner)
-	result, err := AddMemoryWithHost(scope, t.runner.workDir, text, maxRunes, t.runner.hostOrLocal())
+	result, err := AddMemoryWithHostAndDir(scope, t.runner.workDir, t.projectDirName(), text, maxRunes, t.runner.hostOrLocal())
 	if err != nil {
 		return nil, fmt.Errorf("save memory: %w", err)
 	}

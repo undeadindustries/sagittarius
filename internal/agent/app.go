@@ -948,6 +948,7 @@ func (h *appHooks) RebuildRunner(ctx context.Context) (string, string, error) {
 
 	// Reload merged settings (global + project) and apply any runtime
 	// mode-provider override on a shallow copy without mutating docs.Merged().
+	prevProjectDir := h.app.runner.ProjectDirName()
 	if h.app.docs != nil {
 		h.app.docs.ReloadMerged()
 	}
@@ -955,6 +956,43 @@ func (h *appHooks) RebuildRunner(ctx context.Context) (string, string, error) {
 		h.app.docs.ReloadMerged()
 	}
 	effectiveSettings := h.app.effectiveSettings()
+
+	// Propagate any project directory override change to workspace, skills,
+	// agents, memory, and hooks before provider resolution so live sessions
+	// immediately reflect a migrated project folder even during onboarding.
+	if h.app.docs != nil {
+		nextProjectDir := h.app.docs.ProjectDirName()
+		h.app.runner.SetProjectDirName(nextProjectDir)
+		if h.app.runtime != nil {
+			h.app.runtime.SetProjectDirName(nextProjectDir)
+		}
+		if nextProjectDir != prevProjectDir {
+			if h.app.runtime != nil {
+				h.app.runtime.SetSettings(effectiveSettings)
+				if reg, sErr := h.app.runtime.ReloadSkills(ctx); sErr != nil {
+					slog.Warn("reload skills after project directory change", "error", sErr)
+				} else if reg != nil {
+					h.app.runner.SetRegistry(reg)
+				}
+				if _, aErr := h.app.runtime.ReloadAgents(ctx); aErr != nil {
+					slog.Warn("reload agents after project directory change", "error", aErr)
+				}
+			}
+			if err := h.app.runner.ReloadSystemInstruction(); err != nil {
+				slog.Warn("reload memory after project directory change", "error", err)
+			}
+			if reg := h.app.runner.HooksRegistry(); reg != nil {
+				var globalHooks, projectHooks *config.HooksConfig
+				if g := h.app.docs.GlobalSnapshot(); g != nil {
+					globalHooks = g.GetHooks()
+				}
+				if p := h.app.docs.ProjectSnapshot(); p != nil {
+					projectHooks = p.GetHooks()
+				}
+				reg.LoadConfig(globalHooks, projectHooks)
+			}
+		}
+	}
 
 	gen, err := h.app.generatorCache.GetOrCreate(ctx, effectiveSettings)
 	if err != nil {
@@ -1042,7 +1080,7 @@ func (h *appHooks) AddMemory(ctx context.Context, text string, scope config.Sett
 	if h.app == nil || h.app.runner == nil {
 		return "", fmt.Errorf("runner not available")
 	}
-	result, err := AddMemoryWithHost(scope, h.app.runner.WorkDir(), text, memoryMaxRunes(h.app.runner), h.app.runner.Host())
+	result, err := AddMemoryWithHostAndDir(scope, h.app.runner.WorkDir(), h.app.runner.ProjectDirName(), text, memoryMaxRunes(h.app.runner), h.app.runner.Host())
 	if err != nil {
 		return "", err
 	}
@@ -1061,7 +1099,7 @@ func (h *appHooks) ListMemories() ([]slash.MemoryEntry, []slash.MemoryUsage, err
 	if h.app == nil || h.app.runner == nil {
 		return nil, nil, fmt.Errorf("runner not available")
 	}
-	entries, stats, err := ListMemoriesWithHost(h.app.runner.WorkDir(), memoryMaxRunes(h.app.runner), h.app.runner.Host())
+	entries, stats, err := ListMemoriesWithHostAndDir(h.app.runner.WorkDir(), h.app.runner.ProjectDirName(), memoryMaxRunes(h.app.runner), h.app.runner.Host())
 	if err != nil {
 		return nil, nil, err
 	}
@@ -1082,7 +1120,7 @@ func (h *appHooks) RemoveMemory(ctx context.Context, index int) (string, error) 
 	if h.app == nil || h.app.runner == nil {
 		return "", fmt.Errorf("runner not available")
 	}
-	removed, err := RemoveMemoryWithHost(h.app.runner.WorkDir(), index, h.app.runner.Host())
+	removed, err := RemoveMemoryWithHostAndDir(h.app.runner.WorkDir(), h.app.runner.ProjectDirName(), index, h.app.runner.Host())
 	if err != nil {
 		return "", err
 	}
@@ -3072,23 +3110,28 @@ func (h *appHooks) ApplySystemPromptPreset(ctx context.Context, presetID string,
 	// there is to write is the global one; say so rather than claim a project
 	// save that would change the default for every other directory silently.
 	targetScope := scope
+	globalDirDisplay := "~/" + config.SagittariusDir
+	if gDir, gErr := config.ResolveSagittariusDir(); gErr == nil && gDir != "" {
+		globalDirDisplay = config.FormatGlobalDirDisplay(gDir)
+	}
+	projectDirDisplay := h.app.docs.ProjectDirName()
 	var where string
 	switch {
 	case targetScope == config.ScopeGlobal:
-		where = "saved to ~/.sagittarius/settings.json"
+		where = fmt.Sprintf("saved to %s/settings.json", globalDirDisplay)
 		if clearing {
-			where = "cleared in ~/.sagittarius/settings.json"
+			where = fmt.Sprintf("cleared in %s/settings.json", globalDirDisplay)
 		}
 	case !h.app.docs.ProjectAvailable():
 		targetScope = config.ScopeGlobal
-		where = "saved globally to ~/.sagittarius/settings.json; this directory has no separate project settings"
+		where = fmt.Sprintf("saved globally to %s/settings.json; this directory has no separate project settings", globalDirDisplay)
 		if clearing {
-			where = "cleared globally in ~/.sagittarius/settings.json; this directory has no separate project settings"
+			where = fmt.Sprintf("cleared globally in %s/settings.json; this directory has no separate project settings", globalDirDisplay)
 		}
 	default:
-		where = "saved to .sagittarius/settings.json"
+		where = fmt.Sprintf("saved to %s/settings.json", projectDirDisplay)
 		if clearing {
-			where = "cleared in .sagittarius/settings.json"
+			where = fmt.Sprintf("cleared in %s/settings.json", projectDirDisplay)
 		}
 	}
 
@@ -3166,7 +3209,7 @@ func (a *App) systemPromptShadowWarning(writtenScope config.SettingScope) string
 	}
 	if writtenScope == config.ScopeGlobal && a.docs != nil {
 		if proj := a.docs.ProjectSnapshot(); proj != nil && proj.Sagittarius != nil && !proj.Sagittarius.SystemPrompt.IsEmpty() {
-			notes = append(notes, "Note: .sagittarius/settings.json still sets a project system prompt for this workspace. Clear it with /system-prompt clear (or press r on Project scope).")
+			notes = append(notes, fmt.Sprintf("Note: %s/settings.json still sets a project system prompt for this workspace. Clear it with /system-prompt clear (or press r on Project scope).", a.docs.ProjectDirName()))
 		}
 	}
 	return strings.Join(notes, "\n")
@@ -3737,7 +3780,7 @@ func (r *Runner) Registry() *tools.Registry {
 // prompt file, then recomposes the system prompt (personality or custom prompt
 // + memory + mode suffix).
 func (r *Runner) ReloadSystemInstruction() error {
-	memory, files, err := DiscoverSystemInstructionAndFilesWithHost(r.workDir, r.hostOrLocal())
+	memory, files, err := DiscoverSystemInstructionAndFilesWithHostAndDir(r.workDir, r.ProjectDirName(), r.hostOrLocal())
 	if err != nil {
 		return err
 	}

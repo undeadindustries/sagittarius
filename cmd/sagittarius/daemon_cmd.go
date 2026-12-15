@@ -9,12 +9,14 @@ import (
 	"net"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
 
 	"golang.org/x/term"
 
+	"github.com/undeadindustries/sagittarius/internal/config"
 	"github.com/undeadindustries/sagittarius/internal/daemon"
 	"github.com/undeadindustries/sagittarius/internal/storage"
 	"github.com/undeadindustries/sagittarius/pkg/client"
@@ -71,6 +73,8 @@ func runDaemonForeground(sockPath string) int {
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
 
+	cleanupRedirectedCanonicalRunDir()
+
 	idleExit, idleExplicit, err := daemonIdleExitFromEnv()
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "sagittarius daemon:", err)
@@ -95,6 +99,33 @@ func runDaemonForeground(sockPath string) int {
 		return 1
 	}
 	return 0
+}
+
+// cleanupRedirectedCanonicalRunDir removes an empty leftover <canonical>/run
+// directory when home.json redirects the global home away from ~/.sagittarius.
+// os.Remove only succeeds when the directory is empty, so an in-use socket or
+// lock file is never touched.
+func cleanupRedirectedCanonicalRunDir() {
+	ptrPath, err := config.HomePointerPath()
+	if err != nil {
+		return
+	}
+	if _, statErr := os.Stat(ptrPath); statErr != nil {
+		return
+	}
+	canonicalDir, err := config.CanonicalSagittariusDir()
+	if err != nil {
+		return
+	}
+	activeDir, err := config.ResolveSagittariusDir()
+	if err != nil {
+		return
+	}
+	if filepath.Clean(activeDir) == filepath.Clean(canonicalDir) {
+		return
+	}
+	// Best-effort cleanup of an empty directory left by a pre-restart daemon.
+	_ = os.Remove(filepath.Join(canonicalDir, "run"))
 }
 
 const (

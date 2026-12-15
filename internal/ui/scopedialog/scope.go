@@ -51,13 +51,9 @@ type ScopeSelector struct {
 }
 
 // NewScopeSelector returns a ScopeSelector with the given default scope and
-// standard labels.
+// standard labels reflecting the active global Sagittarius directory.
 func NewScopeSelector(defaultScope config.SettingScope) ScopeSelector {
-	return ScopeSelector{
-		Scope:        defaultScope,
-		GlobalLabel:  "Global (~/.sagittarius)",
-		ProjectLabel: "Project (.sagittarius/)",
-	}
+	return NewScopeSelectorWithDirs(defaultScope, true, "", "")
 }
 
 // NewScopeSelectorFor constructs a ScopeSelector for a session whose project
@@ -66,12 +62,38 @@ func NewScopeSelector(defaultScope config.SettingScope) ScopeSelector {
 // ScopeGlobal so callers can never submit ScopeProject while the toggle is
 // hidden.
 func NewScopeSelectorFor(defaultScope config.SettingScope, projectAvailable bool) ScopeSelector {
-	if !projectAvailable {
-		s := NewScopeSelector(config.ScopeGlobal)
-		s.Disabled = true
-		return s
+	return NewScopeSelectorWithDirs(defaultScope, projectAvailable, "", "")
+}
+
+// NewScopeSelectorWithDirs constructs a ScopeSelector whose labels display the
+// active global and project directory names (falling back to the resolved
+// global directory and ".sagittarius" when empty).
+func NewScopeSelectorWithDirs(defaultScope config.SettingScope, projectAvailable bool, globalDisplay, projectDir string) ScopeSelector {
+	gLabel := strings.TrimSpace(globalDisplay)
+	if gLabel == "" {
+		gLabel = defaultGlobalDirDisplay()
 	}
-	return NewScopeSelector(defaultScope)
+	pLabel := strings.TrimSpace(projectDir)
+	if pLabel == "" {
+		pLabel = config.SagittariusDir
+	}
+	s := ScopeSelector{
+		Scope:        defaultScope,
+		GlobalLabel:  "Global (" + gLabel + ")",
+		ProjectLabel: "Project (" + pLabel + "/)",
+	}
+	if !projectAvailable {
+		s.Scope = config.ScopeGlobal
+		s.Disabled = true
+	}
+	return s
+}
+
+func defaultGlobalDirDisplay() string {
+	if dir, err := config.ResolveSagittariusDir(); err == nil && strings.TrimSpace(dir) != "" {
+		return config.FormatGlobalDirDisplay(dir)
+	}
+	return "~/" + config.SagittariusDir
 }
 
 // WithScope sets the active scope while preserving the invariant that a
@@ -200,7 +222,7 @@ func SaveToLabel(scope config.SettingScope, globalPath, projectPath string) stri
 		if globalPath != "" {
 			return "Saving to: " + globalPath
 		}
-		return "Saving to: ~/.sagittarius/settings.json"
+		return "Saving to: " + defaultGlobalDirDisplay() + "/settings.json"
 	}
 }
 

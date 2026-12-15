@@ -52,13 +52,15 @@ type Documents struct {
 	// Save → recompute merged) and the merged pointer swap/read, so concurrent
 	// MutateGlobal calls from background tea.Cmd goroutines cannot interleave on
 	// Global's map or lose the merged recompute.
-	mu           sync.RWMutex
-	workDir      string
-	hostID       string
-	projectFS    ProjectFS
-	loader       *Loader
-	globalStore  *GlobalStore
-	projectStore *ProjectStore
+	mu             sync.RWMutex
+	workDir        string
+	workspaceKey   string
+	projectDirName string
+	hostID         string
+	projectFS      ProjectFS
+	loader         *Loader
+	globalStore    *GlobalStore
+	projectStore   *ProjectStore
 }
 
 // LoadDocuments loads both settings files for workDir (may be "") and returns
@@ -87,15 +89,18 @@ func LoadDocumentsWithHost(workDir, hostID string, pfs ProjectFS) (*Documents, e
 	}
 
 	hostID = strings.TrimSpace(hostID)
+	wsKey := workspaceKeyForHost(workDir, hostID)
+	projectDirName := ResolveProjectDirName(global, wsKey)
 	var project *Settings
-	if hostID == "" && workDir != "" && pfs == nil && sameSettingsFile(ResolveProjectSettingsPath(workDir), loader.Path()) {
-		// Launched from the home directory: <workDir>/.sagittarius/settings.json
-		// is the global file. Loading it again as a project tier would let a
-		// "project" save and a global save overwrite each other's changes.
+	if hostID == "" && workDir != "" && pfs == nil && sameSettingsFile(ResolveProjectSettingsPathFor(workDir, projectDirName), loader.Path()) {
+		// Launched from the home directory (or a dir whose configured project
+		// folder resolves to the active global directory): loading it again as
+		// a project tier would let a "project" save and a global save overwrite
+		// each other's changes.
 		workDir = ""
 	}
 	if workDir != "" {
-		project, err = LoadProjectSettingsWithFS(workDir, pfs)
+		project, err = LoadProjectSettingsWithFSAndDir(workDir, projectDirName, pfs)
 		if err != nil {
 			slog.Warn("could not load project settings", "error", err)
 			project = nil
@@ -103,19 +108,23 @@ func LoadDocumentsWithHost(workDir, hostID string, pfs ProjectFS) (*Documents, e
 	}
 
 	d := &Documents{
-		Global:    global,
-		Project:   project,
-		workDir:   workDir,
-		hostID:    hostID,
-		projectFS: pfs,
-		loader:    loader,
+		Global:         global,
+		Project:        project,
+		workDir:        workDir,
+		workspaceKey:   wsKey,
+		projectDirName: projectDirName,
+		hostID:         hostID,
+		projectFS:      pfs,
+		loader:         loader,
 	}
 	d.merged = d.computeMergedLocked()
 	return d, nil
 }
 
 // sameSettingsFile reports whether two settings paths name one file, following
-// symlinks when both exist so a linked home directory is still detected.
+// symlinks when both exist (or through their existing parent directories when
+// the settings file itself does not exist yet) so a linked home directory is
+// still detected.
 func sameSettingsFile(a, b string) bool {
 	if a == "" || b == "" {
 		return false
@@ -125,7 +134,12 @@ func sameSettingsFile(a, b string) bool {
 	}
 	ai, errA := os.Stat(a)
 	bi, errB := os.Stat(b)
-	return errA == nil && errB == nil && os.SameFile(ai, bi)
+	if errA == nil && errB == nil {
+		return os.SameFile(ai, bi)
+	}
+	ra, errRA := resolveExistingAncestor(a)
+	rb, errRB := resolveExistingAncestor(b)
+	return errRA == nil && errRB == nil && ra == rb
 }
 
 // Merged returns the effective (global+project) settings view. It is safe to call
@@ -192,9 +206,134 @@ func (d *Documents) PreviewMerged(global, project *Settings) *Settings {
 }
 
 // Loader returns the global-file Loader (for backward-compatible saves via
-// Loader.Save).
+// Loader.Save). When backed by a GlobalStore, it returns the store's current
+// Loader so re-pointing the global directory takes effect immediately.
 func (d *Documents) Loader() *Loader {
+	if d == nil {
+		return nil
+	}
+	if d.globalStore != nil {
+		return d.globalStore.Loader()
+	}
+	d.mu.RLock()
+	defer d.mu.RUnlock()
 	return d.loader
+}
+
+// ProjectDirName returns the effective per-project directory name (for example
+// ".sagittarius" or an override like ".agent") resolved for this Documents view.
+func (d *Documents) ProjectDirName() string {
+	if d == nil {
+		return SagittariusDir
+	}
+	d.mu.RLock()
+	name := d.projectDirName
+	d.mu.RUnlock()
+	if strings.TrimSpace(name) == "" {
+		return SagittariusDir
+	}
+	return name
+}
+
+// WorkspaceKey returns the canonical workspace key associated with d (cleaned
+// local path or "ssh://<host>/<root>"), used for paths.projectDirOverrides.
+func (d *Documents) WorkspaceKey() string {
+	if d == nil {
+		return ""
+	}
+	d.mu.RLock()
+	key := d.workspaceKey
+	wd := d.workDir
+	hostID := d.hostID
+	d.mu.RUnlock()
+	if strings.TrimSpace(key) != "" {
+		return key
+	}
+	return workspaceKeyForHost(wd, hostID)
+}
+
+// ProjectFS returns the optional ProjectFS bound to d (nil for local OS I/O).
+func (d *Documents) ProjectFS() ProjectFS {
+	if d == nil {
+		return nil
+	}
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	return d.projectFS
+}
+
+// SetGlobalLoaderPath re-points the global settings loader (and backing
+// GlobalStore when present) to newPath after migrating the global Sagittarius
+// directory so subsequent saves write directly to the new settings.json.
+func (d *Documents) SetGlobalLoaderPath(newPath string) {
+	if d == nil {
+		return
+	}
+	trimmed := strings.TrimSpace(newPath)
+	if trimmed == "" {
+		return
+	}
+	if d.globalStore != nil {
+		d.globalStore.SetLoaderPath(trimmed)
+		d.mu.Lock()
+		d.loader = d.globalStore.Loader()
+		d.mu.Unlock()
+		return
+	}
+	d.mu.Lock()
+	var notifier *ReloadNotifier
+	if d.loader != nil {
+		notifier = d.loader.notifier
+	}
+	d.loader = &Loader{
+		path:     filepath.Clean(trimmed),
+		notifier: notifier,
+	}
+	d.mu.Unlock()
+}
+
+// RebindProjectDir updates d (and its backing ProjectStore when present) to
+// load and save project settings under newDirName, refreshing Merged().
+func (d *Documents) RebindProjectDir(newDirName string) error {
+	if d == nil {
+		return nil
+	}
+	dirName := SagittariusDir
+	if strings.TrimSpace(newDirName) != "" {
+		cleanDir, err := ValidateProjectDirName(newDirName)
+		if err != nil {
+			return fmt.Errorf("rebind project dir: %w", err)
+		}
+		if cleanDir != "" {
+			dirName = cleanDir
+		}
+	}
+	if d.projectStore != nil {
+		if err := d.projectStore.rebindDir(dirName, d.projectFS); err != nil {
+			return err
+		}
+		d.refreshFromStores()
+		return nil
+	}
+	d.mu.Lock()
+	workDir := d.workDir
+	pfs := d.projectFS
+	d.mu.Unlock()
+
+	var reloaded *Settings
+	if workDir != "" {
+		var err error
+		reloaded, err = LoadProjectSettingsWithFSAndDir(workDir, dirName, pfs)
+		if err != nil {
+			return fmt.Errorf("reload project settings (%s): %w", dirName, err)
+		}
+	}
+	d.mu.Lock()
+	d.projectDirName = dirName
+	d.Project = reloaded
+	d.merged = d.computeMergedLocked()
+	d.mu.Unlock()
+	return nil
 }
 
 // WorkDir returns the working directory used when loading project settings.
@@ -244,9 +383,13 @@ func (d *Documents) refreshFromStores() (globalVer, projectVer uint64) {
 	defer d.mu.Unlock()
 	if d.globalStore != nil {
 		d.Global, globalVer = d.globalStore.Snapshot()
+		d.loader = d.globalStore.Loader()
 	}
 	if d.projectStore != nil {
 		d.Project, projectVer = d.projectStore.Snapshot()
+		d.projectDirName = d.projectStore.ProjectDirName()
+	} else if d.Global != nil {
+		d.projectDirName = ResolveProjectDirName(d.Global, d.workspaceKey)
 	}
 	d.merged = d.computeMergedLocked()
 	return globalVer, projectVer
@@ -397,7 +540,11 @@ func (d *Documents) SaveProject() error {
 }
 
 func (d *Documents) saveProjectLocked() error {
-	return writeProjectSettingsAtomicWithFS(d.workDir, d.Project, d.projectFS)
+	dirName := d.projectDirName
+	if strings.TrimSpace(dirName) == "" {
+		dirName = SagittariusDir
+	}
+	return writeProjectSettingsAtomicWithFSAndDir(d.workDir, dirName, d.Project, d.projectFS)
 }
 
 // ReloadMerged recomputes Merged from the current in-memory Global and Project.
@@ -526,15 +673,19 @@ func (d *Documents) ScopeHint(editingScope SettingScope, key string) string {
 // ProjectPath returns the expected project settings file path, whether or not
 // the file exists.
 func (d *Documents) ProjectPath() string {
-	if d.workDir == "" {
+	if d == nil || d.workDir == "" {
 		return ""
 	}
-	return ResolveProjectSettingsPath(d.workDir)
+	return ResolveProjectSettingsPathFor(d.workDir, d.ProjectDirName())
 }
 
 // GlobalPath returns the global settings file path.
 func (d *Documents) GlobalPath() string {
-	return d.loader.Path()
+	l := d.Loader()
+	if l == nil {
+		return ""
+	}
+	return l.Path()
 }
 
 // settingsHasKey reports whether s has the key set in the JSON document.
@@ -641,6 +792,9 @@ func mergeRaw(global, project map[string]json.RawMessage) map[string]json.RawMes
 			continue
 		case "daemon":
 			slog.Warn("ignoring project settings field; daemon is global-only")
+			continue
+		case pathsSectionKey:
+			slog.Warn("ignoring project settings field; paths is global-only")
 			continue
 		case "mcpServers":
 			merged[k] = mergeMCPServersRaw(global[k], v)

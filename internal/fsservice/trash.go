@@ -22,7 +22,6 @@ import (
 )
 
 const (
-	trashRelDir        = ".sagittarius/trash"
 	trashPayloadName   = "payload"
 	trashManifestName  = "manifest.json"
 	trashGitignoreBody = "*\n"
@@ -91,18 +90,19 @@ func collapseRedundantRoots(rels []string) []string {
 // ── LocalBackend Trash ───────────────────────────────────────────────────────
 
 func (b *LocalBackend) ensureLocalTrashDir() error {
-	osTrash := toOSRel(trashRelDir)
+	trashDir := b.trashRelDir()
+	osTrash := toOSRel(trashDir)
 	if err := b.osRoot.MkdirAll(osTrash, 0o700); err != nil {
-		return mapFSError("init trash", trashRelDir, err)
+		return mapFSError("init trash", trashDir, err)
 	}
-	gi := toOSRel(trashRelDir + "/.gitignore")
+	gi := toOSRel(trashDir + "/.gitignore")
 	if _, err := b.osRoot.Lstat(gi); errors.Is(err, fs.ErrNotExist) {
 		_ = b.osRoot.WriteFile(gi, []byte(trashGitignoreBody), 0o644)
 	}
 	return nil
 }
 
-// Trash moves each path in in.Paths into <root>/.sagittarius/trash/<id>/payload
+// Trash moves each path in in.Paths into <root>/<projectDir>/trash/<id>/payload
 // (or permanently removes it when in.Permanent is true).
 func (b *LocalBackend) Trash(ctx context.Context, in protocol.FSTrashParams) (*protocol.FSTrashResult, error) {
 	if len(in.Paths) == 0 {
@@ -190,7 +190,7 @@ func (b *LocalBackend) Trash(ctx context.Context, in protocol.FSTrashParams) (*p
 			rollbackMoved()
 			return nil, rpcErr(jsonrpc.ErrInternal, err.Error())
 		}
-		bucketRel := trashRelDir + "/" + tid
+		bucketRel := b.trashRelDir() + "/" + tid
 		bucketOS := toOSRel(bucketRel)
 		if mErr := b.osRoot.MkdirAll(bucketOS, 0o700); mErr != nil {
 			rollbackMoved()
@@ -282,7 +282,7 @@ func (b *LocalBackend) Restore(ctx context.Context, in protocol.FSRestoreParams)
 		if !IsValidTrashID(tid) {
 			return nil, rpcErr(jsonrpc.ErrInvalidParams, fmt.Sprintf("invalid trashId %q", tid))
 		}
-		bucketRel := trashRelDir + "/" + tid
+		bucketRel := b.trashRelDir() + "/" + tid
 		manifestBytes, err := b.osRoot.ReadFile(toOSRel(bucketRel + "/" + trashManifestName))
 		if err != nil {
 			return nil, mapFSError("restore", tid, err)
@@ -328,22 +328,23 @@ func (b *LocalBackend) Restore(ctx context.Context, in protocol.FSRestoreParams)
 	return out, nil
 }
 
-// TrashList lists recoverable items in <root>/.sagittarius/trash newest-first.
+// TrashList lists recoverable items in <root>/<projectDir>/trash newest-first.
 func (b *LocalBackend) TrashList(ctx context.Context) (*protocol.FSTrashListResult, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, mapFSError("trashList", "", err)
 	}
-	f, err := b.osRoot.Open(toOSRel(trashRelDir))
+	trashDir := b.trashRelDir()
+	f, err := b.osRoot.Open(toOSRel(trashDir))
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
 			return &protocol.FSTrashListResult{Items: []protocol.FSTrashEntry{}}, nil
 		}
-		return nil, mapFSError("trashList", trashRelDir, err)
+		return nil, mapFSError("trashList", trashDir, err)
 	}
 	entries, err := f.ReadDir(-1)
 	_ = f.Close()
 	if err != nil {
-		return nil, mapFSError("trashList", trashRelDir, err)
+		return nil, mapFSError("trashList", trashDir, err)
 	}
 
 	items := make([]protocol.FSTrashEntry, 0, len(entries))
@@ -352,7 +353,7 @@ func (b *LocalBackend) TrashList(ctx context.Context) (*protocol.FSTrashListResu
 			continue
 		}
 		tid := de.Name()
-		bucketRel := trashRelDir + "/" + tid
+		bucketRel := trashDir + "/" + tid
 		if _, pErr := b.osRoot.Lstat(toOSRel(bucketRel + "/" + trashPayloadName)); pErr != nil {
 			continue
 		}
@@ -384,11 +385,12 @@ func (b *LocalBackend) TrashList(ctx context.Context) (*protocol.FSTrashListResu
 	return &protocol.FSTrashListResult{Items: items}, nil
 }
 
-// TrashPurge permanently removes specific trash entries from <root>/.sagittarius/trash.
+// TrashPurge permanently removes specific trash entries from <root>/<projectDir>/trash.
 func (b *LocalBackend) TrashPurge(ctx context.Context, in protocol.FSTrashPurgeParams) (*protocol.FSTrashPurgeResult, error) {
 	if len(in.TrashIDs) == 0 {
 		return nil, rpcErr(jsonrpc.ErrInvalidParams, "trashIds must not be empty")
 	}
+	trashDir := b.trashRelDir()
 	purged := 0
 	for _, tid := range in.TrashIDs {
 		if err := ctx.Err(); err != nil {
@@ -397,7 +399,7 @@ func (b *LocalBackend) TrashPurge(ctx context.Context, in protocol.FSTrashPurgeP
 		if !IsValidTrashID(tid) {
 			return nil, rpcErr(jsonrpc.ErrInvalidParams, fmt.Sprintf("invalid trashId %q", tid))
 		}
-		bucketOS := toOSRel(trashRelDir + "/" + tid)
+		bucketOS := toOSRel(trashDir + "/" + tid)
 		if _, err := b.osRoot.Lstat(bucketOS); errors.Is(err, fs.ErrNotExist) {
 			continue
 		}
@@ -409,14 +411,15 @@ func (b *LocalBackend) TrashPurge(ctx context.Context, in protocol.FSTrashPurgeP
 	return &protocol.FSTrashPurgeResult{Purged: purged}, nil
 }
 
-// SweepTrash enforces retention and total-byte caps on <root>/.sagittarius/trash,
+// SweepTrash enforces retention and total-byte caps on <root>/<projectDir>/trash,
 // hands expired local entries off to the OS trash, and cleans orphaned buckets
 // and stale `.sag-tmp-*` files.
 func (b *LocalBackend) SweepTrash(ctx context.Context, retention time.Duration, maxBytes int64) error {
 	now := time.Now().UTC()
 	b.sweepLocalStaleTemps(now)
 
-	f, err := b.osRoot.Open(toOSRel(trashRelDir))
+	trashDir := b.trashRelDir()
+	f, err := b.osRoot.Open(toOSRel(trashDir))
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
 			return nil
@@ -446,7 +449,7 @@ func (b *LocalBackend) SweepTrash(ctx context.Context, retention time.Duration, 
 		if name == ".gitignore" {
 			continue
 		}
-		bucketRel := trashRelDir + "/" + name
+		bucketRel := trashDir + "/" + name
 		bucketOS := toOSRel(bucketRel)
 		if !de.IsDir() || !IsValidTrashID(name) {
 			if info, iErr := de.Info(); iErr == nil && now.Sub(info.ModTime()) > orphanGracePeriod {
@@ -506,7 +509,7 @@ func (b *LocalBackend) SweepTrash(ctx context.Context, retention time.Duration, 
 }
 
 func (b *LocalBackend) evictLocalBucketToOSTrash(ctx context.Context, tid, origBase string) {
-	bucketRel := trashRelDir + "/" + tid
+	bucketRel := b.trashRelDir() + "/" + tid
 	bucketAbs := filepath.Join(b.absRoot, filepath.FromSlash(bucketRel))
 	payloadAbs := filepath.Join(bucketAbs, trashPayloadName)
 
@@ -549,14 +552,14 @@ func (b *LocalBackend) sweepLocalStaleTemps(now time.Time) {
 // ── HostBackend Trash ────────────────────────────────────────────────────────
 
 func (b *HostBackend) hostTrashDirAbs() string {
-	sagDir := joinHostPath(b.windows, b.ws.Root(), ".sagittarius")
-	return joinHostPath(b.windows, sagDir, "trash")
+	projDir := joinHostPath(b.windows, b.ws.Root(), b.projectDirName())
+	return joinHostPath(b.windows, projDir, "trash")
 }
 
 func (b *HostBackend) ensureHostTrashDir() (string, error) {
 	trashAbs := b.hostTrashDirAbs()
 	if err := b.host.MkdirAll(trashAbs, 0o700); err != nil {
-		return "", mapFSError("init trash", trashRelDir, err)
+		return "", mapFSError("init trash", b.trashRelDir(), err)
 	}
 	giAbs := joinHostPath(b.windows, trashAbs, ".gitignore")
 	if _, err := b.host.Lstat(giAbs); errors.Is(err, fs.ErrNotExist) {
@@ -565,7 +568,7 @@ func (b *HostBackend) ensureHostTrashDir() (string, error) {
 	return trashAbs, nil
 }
 
-// Trash moves each path in in.Paths into <root>/.sagittarius/trash/<id>/payload
+// Trash moves each path in in.Paths into <root>/<projectDir>/trash/<id>/payload
 // on the remote/host workspace via a single atomic Host.Rename per root.
 func (b *HostBackend) Trash(ctx context.Context, in protocol.FSTrashParams) (*protocol.FSTrashResult, error) {
 	if len(in.Paths) == 0 {
@@ -573,7 +576,7 @@ func (b *HostBackend) Trash(ctx context.Context, in protocol.FSTrashParams) (*pr
 	}
 	cleaned := make([]string, 0, len(in.Paths))
 	for _, raw := range in.Paths {
-		rel, err := cleanMutableRel(raw, b.windows, b.ws.Root())
+		rel, err := cleanMutableRelFor(raw, b.windows, b.ws.Root(), b.projectDirName())
 		if err != nil {
 			return nil, err
 		}
@@ -738,7 +741,7 @@ func (b *HostBackend) Restore(ctx context.Context, in protocol.FSRestoreParams) 
 			if uErr := json.Unmarshal(rawManifest, &m); uErr != nil {
 				return nil, rpcErr(jsonrpc.ErrInternal, fmt.Sprintf("corrupt trash manifest %s: %v", tid, uErr))
 			}
-			origRel, err := cleanMutableRel(m.OrigPath, b.windows, b.ws.Root())
+			origRel, err := cleanMutableRelFor(m.OrigPath, b.windows, b.ws.Root(), b.projectDirName())
 			if err != nil {
 				return nil, err
 			}
@@ -782,7 +785,7 @@ func (b *HostBackend) Restore(ctx context.Context, in protocol.FSRestoreParams) 
 	})
 }
 
-// TrashList lists recoverable items in <root>/.sagittarius/trash on the target Host.
+// TrashList lists recoverable items in <root>/<projectDir>/trash on the target Host.
 func (b *HostBackend) TrashList(ctx context.Context) (*protocol.FSTrashListResult, error) {
 	return runHostOp(ctx, b, func() (*protocol.FSTrashListResult, error) {
 		trashAbs := b.hostTrashDirAbs()
@@ -791,7 +794,7 @@ func (b *HostBackend) TrashList(ctx context.Context) (*protocol.FSTrashListResul
 			if errors.Is(err, fs.ErrNotExist) {
 				return &protocol.FSTrashListResult{Items: []protocol.FSTrashEntry{}}, nil
 			}
-			return nil, mapFSError("trashList", trashRelDir, err)
+			return nil, mapFSError("trashList", b.trashRelDir(), err)
 		}
 		items := make([]protocol.FSTrashEntry, 0, len(entries))
 		for _, de := range entries {

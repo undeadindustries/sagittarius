@@ -76,6 +76,13 @@ var windowsReservedNames = map[string]bool{
 // allowRoot is true). Escapes, absolute paths, and protected internal paths
 // return typed JSON-RPC errors.
 func CleanRelPath(raw string, allowRoot bool, windowsHost bool) (string, error) {
+	return CleanRelPathFor(raw, allowRoot, windowsHost, tools.SagittariusDirName)
+}
+
+// CleanRelPathFor validates and normalizes raw like CleanRelPath while also
+// guarding internal trash/snapshots paths under projectDir (in addition to
+// ".sagittarius").
+func CleanRelPathFor(raw string, allowRoot bool, windowsHost bool, projectDir string) (string, error) {
 	for i := 0; i < len(raw); i++ {
 		b := raw[i]
 		if b < 0x20 || b == 0x7f {
@@ -121,7 +128,7 @@ func CleanRelPath(raw string, allowRoot bool, windowsHost bool) (string, error) 
 		return "", rpcErr(jsonrpc.ErrInvalidParams, "path is required")
 	}
 	rel := strings.Join(cleanParts, "/")
-	if IsProtectedInternalRel(rel) {
+	if IsProtectedInternalRelFor(rel, projectDir) {
 		return "", rpcErr(protocol.ErrCodeFSProtected, "access to internal Sagittarius metadata is not allowed")
 	}
 	return rel, nil
@@ -148,10 +155,48 @@ func validateWindowsSegment(seg string) error {
 	return nil
 }
 
+func normalizeProjectDir(projectDir string) string {
+	dir := strings.TrimSpace(projectDir)
+	if dir == "" || dir == "." || dir == ".." || strings.ContainsAny(dir, `/\:`) {
+		return tools.SagittariusDirName
+	}
+	return dir
+}
+
+func matchesProtectedProjectDir(foldedSeg, projectDir string) bool {
+	if foldedSeg == tools.SagittariusDirName {
+		return true
+	}
+	return foldedSeg == foldGuardSegment(normalizeProjectDir(projectDir))
+}
+
+func cleanMutableRelFor(raw string, windowsHost bool, root, projectDir string) (string, error) {
+	rel, err := CleanRelPathFor(raw, false, windowsHost, projectDir)
+	if err != nil {
+		return "", err
+	}
+	if IsProtectedMutationRelFor(rel, projectDir) {
+		return "", rpcErr(protocol.ErrCodeFSProtected, fmt.Sprintf("%s is a protected path and cannot be modified", rel))
+	}
+	abs := filepath.Join(root, filepath.FromSlash(rel))
+	if tools.IsProtectedEditPathFor(root, abs, projectDir, nil) {
+		return "", rpcErr(protocol.ErrCodeFSProtected, fmt.Sprintf("%s is a protected path and cannot be modified", rel))
+	}
+	return rel, nil
+}
+
 // IsProtectedInternalRel reports whether rel addresses Sagittarius-private
 // in-workspace directories (.sagittarius/trash or .sagittarius/snapshots) or
 // atomic write temp artifacts (.sag-tmp-*).
 func IsProtectedInternalRel(rel string) bool {
+	return IsProtectedInternalRelFor(rel, tools.SagittariusDirName)
+}
+
+// IsProtectedInternalRelFor reports whether rel addresses Sagittarius-private
+// in-workspace directories (<projectDir>/trash, <projectDir>/snapshots,
+// .sagittarius/trash, or .sagittarius/snapshots) or atomic write temp
+// artifacts (.sag-tmp-*).
+func IsProtectedInternalRelFor(rel, projectDir string) bool {
 	if rel == "" {
 		return false
 	}
@@ -161,7 +206,7 @@ func IsProtectedInternalRel(rel string) bool {
 		if strings.HasPrefix(folded, ".sag-tmp-") {
 			return true
 		}
-		if i == 0 && folded == tools.SagittariusDirName && len(segs) >= 2 {
+		if i == 0 && matchesProtectedProjectDir(folded, projectDir) && len(segs) >= 2 {
 			second := foldGuardSegment(segs[1])
 			if second == "trash" || second == "snapshots" {
 				return true
@@ -174,7 +219,14 @@ func IsProtectedInternalRel(rel string) bool {
 // IsProtectedMutationRel reports whether rel targets a protected Sagittarius
 // internal directory or the workspace's .git repository metadata directory.
 func IsProtectedMutationRel(rel string) bool {
-	if IsProtectedInternalRel(rel) {
+	return IsProtectedMutationRelFor(rel, tools.SagittariusDirName)
+}
+
+// IsProtectedMutationRelFor reports whether rel targets a protected Sagittarius
+// internal directory (for either projectDir or ".sagittarius") or the
+// workspace's .git repository metadata directory.
+func IsProtectedMutationRelFor(rel, projectDir string) bool {
+	if IsProtectedInternalRelFor(rel, projectDir) {
 		return true
 	}
 	if rel == "" {
@@ -199,13 +251,21 @@ func isCrossDeviceErr(err error) bool {
 	return strings.Contains(lower, "cross-device") || strings.Contains(lower, "exdev") || strings.Contains(lower, "different disk drive")
 }
 
-// inside `parentRel` should be omitted from directory listings and walks.
+// ShouldSkipListingEntry reports whether an entry named name inside parentRel
+// should be omitted from directory listings and walks.
 func ShouldSkipListingEntry(parentRel, name string) bool {
+	return ShouldSkipListingEntryFor(parentRel, name, tools.SagittariusDirName)
+}
+
+// ShouldSkipListingEntryFor reports whether an entry named name inside
+// parentRel should be omitted from directory listings and walks, hiding both
+// <projectDir>/{trash,snapshots} and .sagittarius/{trash,snapshots}.
+func ShouldSkipListingEntryFor(parentRel, name, projectDir string) bool {
 	folded := foldGuardSegment(name)
 	if strings.HasPrefix(folded, ".sag-tmp-") {
 		return true
 	}
-	if foldGuardSegment(parentRel) == tools.SagittariusDirName && (folded == "trash" || folded == "snapshots") {
+	if matchesProtectedProjectDir(foldGuardSegment(parentRel), projectDir) && (folded == "trash" || folded == "snapshots") {
 		return true
 	}
 	return false
@@ -405,6 +465,13 @@ func detectEOL(b []byte) string {
 // ParseGitStatusPorcelainV2 parses NUL-delimited output from
 // `git status --porcelain=v2 -z --branch --ignored=matching -unormal`.
 func ParseGitStatusPorcelainV2(data []byte, truncated bool) protocol.FSGitStatusResult {
+	return ParseGitStatusPorcelainV2For(data, truncated, tools.SagittariusDirName)
+}
+
+// ParseGitStatusPorcelainV2For parses git status porcelain v2 output while
+// filtering internal trash/snapshots entries under both projectDir and
+// ".sagittarius".
+func ParseGitStatusPorcelainV2For(data []byte, truncated bool, projectDir string) protocol.FSGitStatusResult {
 	res := protocol.FSGitStatusResult{
 		IsRepo:    true,
 		Truncated: truncated,
@@ -425,12 +492,12 @@ func ParseGitStatusPorcelainV2(data []byte, truncated bool) protocol.FSGitStatus
 			}
 		case strings.HasPrefix(tok, "1 "):
 			// 1 <XY> <sub> <mH> <mI> <mW> <hH> <hI> <path>
-			if xy, p, ok := splitPorcelainFields(tok, 8); ok && !IsProtectedInternalRel(p) {
+			if xy, p, ok := splitPorcelainFields(tok, 8); ok && !IsProtectedInternalRelFor(p, projectDir) {
 				res.Entries = append(res.Entries, protocol.FSGitStatusEntry{Path: p, XY: xy})
 			}
 		case strings.HasPrefix(tok, "2 "):
 			// 2 <XY> <sub> <mH> <mI> <mW> <hH> <hI> <Xscore> <path>\0<origPath>\0
-			if xy, p, ok := splitPorcelainFields(tok, 9); ok && !IsProtectedInternalRel(p) {
+			if xy, p, ok := splitPorcelainFields(tok, 9); ok && !IsProtectedInternalRelFor(p, projectDir) {
 				res.Entries = append(res.Entries, protocol.FSGitStatusEntry{Path: p, XY: xy})
 			}
 			if i+1 < len(tokens) {
@@ -438,17 +505,17 @@ func ParseGitStatusPorcelainV2(data []byte, truncated bool) protocol.FSGitStatus
 			}
 		case strings.HasPrefix(tok, "u "):
 			// u <XY> <sub> <m1> <m2> <m3> <mW> <h1> <h2> <h3> <path>
-			if xy, p, ok := splitPorcelainFields(tok, 10); ok && !IsProtectedInternalRel(p) {
+			if xy, p, ok := splitPorcelainFields(tok, 10); ok && !IsProtectedInternalRelFor(p, projectDir) {
 				res.Entries = append(res.Entries, protocol.FSGitStatusEntry{Path: p, XY: xy})
 			}
 		case strings.HasPrefix(tok, "? "):
 			p := cleanGitRel(tok[2:])
-			if p != "" && !IsProtectedInternalRel(p) {
+			if p != "" && !IsProtectedInternalRelFor(p, projectDir) {
 				res.Entries = append(res.Entries, protocol.FSGitStatusEntry{Path: p, XY: "??"})
 			}
 		case strings.HasPrefix(tok, "! "):
 			p := cleanGitRel(tok[2:])
-			if p != "" && !IsProtectedInternalRel(p) {
+			if p != "" && !IsProtectedInternalRelFor(p, projectDir) {
 				res.Entries = append(res.Entries, protocol.FSGitStatusEntry{Path: p, Ignored: true})
 			}
 		}

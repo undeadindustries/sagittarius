@@ -444,10 +444,12 @@ func OpenSession(ctx context.Context, opts Options) (*Session, error) {
 		spillDir = filepath.Join(tmpDir, "spill")
 	}
 
+	projectDir := docs.ProjectDirName()
 	skillsEnabled := config.SkillsEnabled(settings, nil)
 	runtime, err := agent.NewRuntime(ctx, agent.RuntimeConfig{
 		Settings:                 settings,
 		WorkDir:                  root,
+		ProjectDirName:           projectDir,
 		Host:                     host,
 		LSPPool:                  opts.LSPPool,
 		ClientName:               "sagittarius",
@@ -644,6 +646,7 @@ func OpenSession(ctx context.Context, opts Options) (*Session, error) {
 		Generator:             gen,
 		Model:                 model,
 		WorkDir:               root,
+		ProjectDirName:        projectDir,
 		Host:                  host,
 		Interactive:           runnerInteractive,
 		ApprovalMode:          opts.ApprovalMode,

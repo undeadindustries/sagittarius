@@ -22,9 +22,10 @@ import (
 // HostBackend serves workspace-confined fs/* calls over a tools.Host (such as a
 // remote SSH `sagittarius proxy` lease) without requiring any new ToolHost RPCs.
 type HostBackend struct {
-	ws      *tools.Workspace
-	host    tools.Host
-	windows bool
+	ws         *tools.Workspace
+	host       tools.Host
+	projectDir string
+	windows    bool
 
 	mu       sync.Mutex
 	inFlight int
@@ -32,9 +33,25 @@ type HostBackend struct {
 	release  func()
 }
 
-// OpenHost constructs a HostBackend over host rooted at workDir. When release
-// is non-nil, Close invokes it once.
+// OpenHost constructs a HostBackend over host rooted at workDir using the
+// default ".sagittarius" project directory name. When release is non-nil, Close
+// invokes it once.
 func OpenHost(ctx context.Context, workDir string, host tools.Host, release func()) (*HostBackend, error) {
+	return openHostWithDir(ctx, workDir, tools.SagittariusDirName, host, release)
+}
+
+// OpenHostWithDir constructs a HostBackend over host rooted at root using
+// projectDir as the active project metadata directory name (defaulting to
+// ".sagittarius" when blank). When onClose is non-nil, Close invokes it once.
+func OpenHostWithDir(ctx context.Context, root, projectDir string, host tools.Host, onClose func()) (Backend, error) {
+	b, err := openHostWithDir(ctx, root, projectDir, host, onClose)
+	if err != nil {
+		return nil, err
+	}
+	return b, nil
+}
+
+func openHostWithDir(ctx context.Context, workDir, projectDir string, host tools.Host, release func()) (*HostBackend, error) {
 	if host == nil {
 		if release != nil {
 			release()
@@ -53,12 +70,23 @@ func OpenHost(ctx context.Context, workDir string, host tools.Host, release func
 		}
 		return nil, mapFSError("open remote workspace", workDir, err)
 	}
+	dir := normalizeProjectDir(projectDir)
+	ws.SetProjectDirName(dir)
 	return &HostBackend{
-		ws:      ws,
-		host:    host,
-		windows: isWin,
-		release: release,
+		ws:         ws,
+		host:       host,
+		projectDir: dir,
+		windows:    isWin,
+		release:    release,
 	}, nil
+}
+
+func (b *HostBackend) projectDirName() string {
+	return normalizeProjectDir(b.projectDir)
+}
+
+func (b *HostBackend) trashRelDir() string {
+	return path.Join(b.projectDirName(), "trash")
 }
 
 // Root returns the canonical workspace root resolved on the target host.
@@ -136,7 +164,7 @@ func runHostOp[T any](ctx context.Context, b *HostBackend, fn func() (T, error))
 
 // List returns one sorted page of directory entries on the target host.
 func (b *HostBackend) List(ctx context.Context, in protocol.FSListParams) (*protocol.FSListResult, error) {
-	rel, err := CleanRelPath(in.Path, true, b.windows)
+	rel, err := CleanRelPathFor(in.Path, true, b.windows, b.projectDirName())
 	if err != nil {
 		return nil, err
 	}
@@ -160,7 +188,7 @@ func (b *HostBackend) List(ctx context.Context, in protocol.FSListParams) (*prot
 		entries := make([]protocol.FSEntry, 0, len(rawEntries))
 		for _, de := range rawEntries {
 			name := de.Name()
-			if ShouldSkipListingEntry(rel, name) {
+			if ShouldSkipListingEntryFor(rel, name, b.projectDirName()) {
 				continue
 			}
 			childRel := name
@@ -212,7 +240,7 @@ func (b *HostBackend) List(ctx context.Context, in protocol.FSListParams) (*prot
 // Stat inspects one entry on the target host without following a trailing
 // symlink outside the workspace root.
 func (b *HostBackend) Stat(ctx context.Context, in protocol.FSStatParams) (*protocol.FSStatResult, error) {
-	rel, err := CleanRelPath(in.Path, true, b.windows)
+	rel, err := CleanRelPathFor(in.Path, true, b.windows, b.projectDirName())
 	if err != nil {
 		return nil, err
 	}
@@ -295,7 +323,7 @@ func (b *HostBackend) StatBatch(ctx context.Context, in protocol.FSStatBatchPara
 		if strings.TrimSpace(raw) == "" {
 			continue
 		}
-		rel, err := CleanRelPath(raw, true, b.windows)
+		rel, err := CleanRelPathFor(raw, true, b.windows, b.projectDirName())
 		if err != nil {
 			return nil, err
 		}
@@ -319,7 +347,7 @@ func (b *HostBackend) Read(ctx context.Context, in protocol.FSReadParams) (*prot
 	if in.Offset < 0 {
 		return nil, rpcErr(jsonrpc.ErrInvalidParams, "offset must be >= 0")
 	}
-	rel, err := CleanRelPath(in.Path, false, b.windows)
+	rel, err := CleanRelPathFor(in.Path, false, b.windows, b.projectDirName())
 	if err != nil {
 		return nil, err
 	}
@@ -428,7 +456,7 @@ func (b *HostBackend) Index(ctx context.Context) (*protocol.FSIndexResult, error
 		truncated := false
 		for _, item := range raw {
 			rel, rErr := b.toHostRel(item)
-			if rErr != nil || rel == "" || IsProtectedInternalRel(rel) {
+			if rErr != nil || rel == "" || IsProtectedInternalRelFor(rel, b.projectDirName()) {
 				continue
 			}
 			if len(paths) >= protocol.MaxFSIndexPaths {
@@ -478,7 +506,7 @@ func (b *HostBackend) GitStatus(ctx context.Context) (*protocol.FSGitStatusResul
 		}
 		return &protocol.FSGitStatusResult{IsRepo: false}, nil
 	}
-	parsed := ParseGitStatusPorcelainV2(out.buf.Bytes(), out.truncated)
+	parsed := ParseGitStatusPorcelainV2For(out.buf.Bytes(), out.truncated, b.projectDirName())
 	return &parsed, nil
 }
 
@@ -502,7 +530,7 @@ func (b *HostBackend) hostGitIndex(ctx context.Context) ([]string, bool, bool) {
 	if wErr := proc.Wait(); wErr != nil || proc.ExitCode() != 0 {
 		return nil, false, false
 	}
-	return parseGitLsFilesNUL(out.buf.Bytes(), out.truncated)
+	return parseGitLsFilesNUL(out.buf.Bytes(), out.truncated, b.projectDirName())
 }
 
 func (b *HostBackend) walkHostReadDir(ctx context.Context) (*protocol.FSIndexResult, error) {
@@ -525,7 +553,7 @@ func (b *HostBackend) walkHostReadDir(ctx context.Context) (*protocol.FSIndexRes
 		}
 		for _, de := range entries {
 			name := de.Name()
-			if ShouldSkipListingEntry(cur, name) {
+			if ShouldSkipListingEntryFor(cur, name, b.projectDirName()) {
 				continue
 			}
 			childRel := name
@@ -576,7 +604,7 @@ func (b *HostBackend) checkReadableResolvedAbs(abs string) error {
 	if err != nil {
 		return err
 	}
-	if IsProtectedInternalRel(resolvedRel) {
+	if IsProtectedInternalRelFor(resolvedRel, b.projectDirName()) {
 		return rpcErr(protocol.ErrCodeFSProtected, "access to internal Sagittarius metadata is not allowed")
 	}
 	return nil
@@ -587,7 +615,8 @@ func (b *HostBackend) checkMutableResolvedAbs(origRel, abs string) error {
 	if err != nil {
 		return err
 	}
-	if resolvedRel == "" || IsProtectedMutationRel(resolvedRel) || tools.IsProtectedEditPath(b.ws.Root(), abs, nil) {
+	projectDir := b.projectDirName()
+	if resolvedRel == "" || IsProtectedMutationRelFor(resolvedRel, projectDir) || tools.IsProtectedEditPathFor(b.ws.Root(), abs, projectDir, nil) {
 		return rpcErr(protocol.ErrCodeFSProtected, fmt.Sprintf("%s points to a protected path and cannot be modified", origRel))
 	}
 	return nil
@@ -608,7 +637,7 @@ func (b *HostBackend) classifyHostSymlinkInfo(rel string) (targetKind, linkTarge
 		return "broken", "", nil
 	}
 	resolvedRel, rErr := b.toHostRel(resolved)
-	if rErr != nil || IsProtectedInternalRel(resolvedRel) {
+	if rErr != nil || IsProtectedInternalRelFor(resolvedRel, b.projectDirName()) {
 		return "outside", "", nil
 	}
 	fromDir := "."
@@ -634,7 +663,7 @@ func (b *HostBackend) toHostRel(item string) (string, error) {
 	if strings.HasPrefix(slash, rootSlash+"/") {
 		return strings.TrimPrefix(slash, rootSlash+"/"), nil
 	}
-	return CleanRelPath(slash, false, b.windows)
+	return CleanRelPathFor(slash, false, b.windows, b.projectDirName())
 }
 
 func joinHostPath(windows bool, dir, base string) string {
