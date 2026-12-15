@@ -264,8 +264,8 @@ column is appended to the breakdown.
 Non-OpenRouter providers (Gemini, direct OpenAI) report token counts but not
 cost; they appear in the table without a cost value.
 
-## Deferred
+## Theme switching (`/theme`) and deferred items
 
-The following fork-adjacent features are deferred (tracked in
-`docs/PARITY_CHECKLIST.md`): a `/theme` command and interactive picker, a fully
-configurable footer column registry, and extended screen-reader prefixes.
+Switch between `default` and `greyscale` at any time with `/theme` (`/theme default`, `/theme greyscale`) or `Alt+T` (`Option+T` on macOS). See [reference/commands.md](reference/commands.md#theme).
+
+The following fork-adjacent features remain deferred (tracked in `docs/PARITY_CHECKLIST.md`): a configurable footer column registry (`ui.footer.items`) and extended screen-reader prefixes.

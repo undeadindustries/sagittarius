@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"os/user"
@@ -22,7 +23,7 @@ const (
 	loginEnvTimeout   = 5 * time.Second
 	loginEnvWaitDelay = time.Second
 	loginEnvMarker    = "__SAGITTARIUS_ENV_START__"
-	loginEnvScript    = `printf '__SAGITTARIUS_ENV_START__\000'; awk 'BEGIN{for(k in ENVIRON) printf "%s=%s%c", k, ENVIRON[k], 0}'`
+	loginEnvScript    = `printf '__SAGITTARIUS_ENV_START__\000'; awk 'BEGIN{for(k in ENVIRON) printf "%s=%s%c", k, ENVIRON[k], 0}'; exit 0`
 )
 
 // CaptureLoginEnv spawns an interactive login shell ($SHELL -ilc ...) in dir
@@ -41,17 +42,56 @@ func captureLoginEnvWithShell(ctx context.Context, shellPath, dir string) ([]str
 	runCtx, cancel := context.WithTimeout(ctx, loginEnvTimeout)
 	defer cancel()
 
+	outR, outW, pipeErr := os.Pipe()
+	if pipeErr != nil {
+		return os.Environ(), fmt.Errorf("capture login env (%s): pipe: %w", shellPath, pipeErr)
+	}
+
 	cmd := exec.CommandContext(runCtx, shellPath, "-ilc", loginEnvScript)
 	if dir != "" {
 		cmd.Dir = dir
 	}
 	cmd.Env = os.Environ()
-	var stdout bytes.Buffer
-	cmd.Stdout = &stdout
+	cmd.Stdin = nil
+	cmd.Stdout = outW
 	cmd.Stderr = nil
 	cmd.WaitDelay = loginEnvWaitDelay
+	configureLoginEnvCmd(cmd)
 
-	err := cmd.Run()
+	if startErr := cmd.Start(); startErr != nil {
+		_ = outW.Close()
+		_ = outR.Close()
+		return os.Environ(), fmt.Errorf("capture login env (%s): %w", shellPath, startErr)
+	}
+	_ = outW.Close()
+
+	pid := cmd.Process.Pid
+	defer func() {
+		_ = killLoginEnvProcessGroup(pid)
+	}()
+
+	var stdout bytes.Buffer
+	readDone := make(chan struct{})
+	go func() {
+		defer close(readDone)
+		_, _ = io.Copy(&stdout, outR)
+	}()
+
+	err := cmd.Wait()
+	// Terminate the entire login-shell process group immediately after the
+	// shell exits or times out so background daemons spawned by .zshrc cannot
+	// survive reparented to PPID=1 or hold stdout open.
+	_ = killLoginEnvProcessGroup(pid)
+
+	drainTimer := time.NewTimer(loginEnvWaitDelay)
+	select {
+	case <-readDone:
+		drainTimer.Stop()
+	case <-drainTimer.C:
+		_ = outR.Close()
+		<-readDone
+	}
+	_ = outR.Close()
 	parsed, ok := parseNullDelimitedEnvAfterMarker(stdout.Bytes())
 	if !ok {
 		if err != nil {

@@ -1,9 +1,14 @@
 # Settings reference
 
-Sagittarius reads `~/.gemini/settings.json` (shared with the fork where
-practical). Provider-scoped options live under `providers.<id>.*`, where `<id>`
-is a built-in provider (`openai`, `gemini-apikey`, `openai-responses`) or a key
-under `providers.custom.<id>`.
+Sagittarius reads `~/.sagittarius/settings.json` globally and
+`<repo>/.sagittarius/settings.json` per project (configurable via
+`paths.globalDir` and `paths.projectDir`, see
+[home-directory.md](../home-directory.md)). Sagittarius never reads
+`~/.gemini/settings.json`. Provider-scoped options live under `providers.<id>.*`,
+where `<id>` is a built-in provider (`gemini-apikey`, `gemini-vertex`, or
+`gemini-enterprise`) or a key under `providers.custom.<id>` (created from
+presets for OpenRouter, Anthropic, OpenAI, OpenAI Responses, DeepSeek, xAI,
+Groq, Mistral, or local servers).
 
 ## Context-management settings
 
@@ -51,8 +56,11 @@ and are not yet user-configurable.
 }
 ```
 
-Compression and summarization always use the **active provider model**; there is
-no separate summarizer/compressor model setting.
+Compression and summarization default to the **active provider model**. Set
+`sagittarius.compression.model` (in `settings.json` or `/settings`) to override
+the summarizer model when compatible with the active provider. When empty or
+incompatible with the active provider, compression falls back to the active
+model.
 
 ### Switching models mid-conversation
 

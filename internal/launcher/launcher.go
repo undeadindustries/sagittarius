@@ -147,7 +147,7 @@ func desktopCandidates(goos, home string, getenv func(string) string) []string {
 func desktopInstallHint(goos string) string {
 	switch goos {
 	case "darwin":
-		return "install via `brew install --cask undeadindustries/tap/sagittarius`"
+		return "install Sagittarius.app in /Applications from GitHub Releases or build with `make desktop-app`"
 	case "windows":
 		return "install sagittarius-desktop.exe from the GitHub release zip next to sagittarius.exe"
 	default:

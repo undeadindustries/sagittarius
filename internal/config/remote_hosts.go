@@ -89,7 +89,7 @@ func ValidateGCPIAPConfig(cfg *GCPIAPConfig) error {
 		}
 	}
 	if acc := strings.TrimSpace(cfg.Account); acc != "" {
-		if strings.ContainsAny(acc, " \t\r\n\x00/?#") || !strings.Contains(acc, "@") {
+		if strings.HasPrefix(acc, "-") || strings.ContainsAny(acc, " \t\r\n\x00/?#") || !strings.Contains(acc, "@") {
 			return fmt.Errorf("invalid gcp-iap account %q", cfg.Account)
 		}
 	}

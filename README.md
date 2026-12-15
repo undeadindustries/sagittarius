@@ -24,7 +24,7 @@ We test Sagittarius against OpenCode, Hermes, and DeepSeek. The goal of these co
 
 **It has a real shell.** The shell tool runs in a PTY. Press `Tab` on a running command to type into it, for example a `sudo` password or an interactive prompt. Long-running processes can move to the background, and `Ctrl+B` lists them.
 
-**It talks to the providers you already use.** Sagittarius has native adapters for Google Gemini (with an API key, or through Vertex AI on Google Cloud for Gemini Enterprise projects; see [docs/vertex-ai.md](docs/vertex-ai.md)), Anthropic Messages (Claude with prompt caching, tool use, and adaptive or extended thinking), OpenAI Chat Completions (OpenRouter, DeepSeek, local vLLM, llama-server, and other compatible endpoints), and the OpenAI Responses API. A connect timeout and a first-token timeout catch a server that accepts a request and then stops responding. No Node.js or Python runtime is necessary.
+**It talks to the providers you already use.** Sagittarius includes three built-in Google providers: Gemini API key (`gemini-apikey`), Vertex AI (`gemini-vertex`), and Gemini Enterprise (`gemini-enterprise`). Vertex AI bills pay-as-you-go on `aiplatform.googleapis.com` ([docs/vertex-ai.md](docs/vertex-ai.md)), whereas per-seat Gemini Enterprise licenses use Discovery Engine `:streamAssist` with human OAuth or ADC ([docs/gemini-enterprise.md](docs/gemini-enterprise.md)). Do not use raw Vertex AI for a per-seat Gemini Enterprise license. Sagittarius also has native adapters for Anthropic Messages (Claude with prompt caching, tool use, and adaptive or extended thinking), OpenAI Chat Completions (OpenRouter, DeepSeek, local vLLM, llama-server, and compatible endpoints), and the OpenAI Responses API. Separate connect and first-token timeouts catch a server that accepts a request and stops responding. No Node.js or Python runtime is necessary.
 
 **Each mode can use a different model.** The modes are `agent`, `plan` (read-only, except for `docs/plans/`), `ask` (read-only), and `debug`. You can route each mode to a different provider and model, and switch with `Shift+Tab`.
 
@@ -85,7 +85,7 @@ Run `/update` in the TUI to check for a new version, and `/update install` to re
 
 ## Quick start
 
-Run `sagittarius` in a project directory. On the first launch, a setup screen asks for a provider (Gemini, Vertex AI, Anthropic, OpenRouter, or a custom OpenAI-compatible endpoint), its credentials, and a starting model. Later, use `/providers` and `/models` to change them.
+Run `sagittarius` in a project directory. On the first launch, a setup screen asks for a provider (Gemini, Vertex AI, Gemini Enterprise, Anthropic, OpenRouter, another vendor preset, or a custom OpenAI-compatible endpoint), its credentials, and a starting model. Later, use `/providers` and `/models` to change them.
 
 Write your standards in `AGENTS.md`. Sagittarius reads `~/.sagittarius/AGENTS.md` for all projects and `AGENTS.md` in the project root for that project. The agent never edits these files through its memory tools. Facts it learns go to a separate `MEMORY.md`, which you manage with `/memory`.
 
@@ -101,7 +101,7 @@ The most common controls:
 | Scroll conversation | `PgUp` / `PgDn` | `Fn+Up` / `Fn+Down` |
 | Copy the last reply, or only its code | `/copy`, `/copy code` | `/copy`, `/copy code` |
 | Run one prompt without the TUI | `sagittarius -p "your prompt"` | `sagittarius -p "your prompt"` |
-| Resume a session | `sagittarius --resume latest`, or `/resume` | `sagittarius --resume latest`, or `/resume` |
+| Resume a session | `sagittarius --resume latest` on startup, or `/chat resume` in-app (`/resume` lists saved sessions) | `sagittarius --resume latest` on startup, or `/chat resume` in-app (`/resume` lists saved sessions) |
 | Start a temporary chat (deleted on close) | `sagittarius --temp` | `sagittarius --temp` |
 
 On macOS, Option chords work even when the terminal sends special characters (`®`, `¥`, etc.). The complete keyboard reference, scrolling, and copy over SSH are in [docs/terminal-and-keyboard.md](docs/terminal-and-keyboard.md). All slash commands and flags are in [docs/reference/commands.md](docs/reference/commands.md).

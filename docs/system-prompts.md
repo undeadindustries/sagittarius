@@ -2,10 +2,10 @@
 
 Sagittarius composes the model's system instruction from three parts, in order:
 
-1. **Personality base prompt** — the agent's "brain" (ported and adapted from the
+1. **Personality base prompt**: the agent's "brain" (ported and adapted from the
    gemini-cli programmer prompt).
-2. **Project memory** — the contents of discovered `AGENTS.md` files.
-3. **Mode suffix** — the optional `sagittarius.modes.<mode>.systemPromptSuffix`
+2. **Project memory**: the contents of discovered `AGENTS.md` files.
+3. **Mode suffix**: the optional `sagittarius.modes.<mode>.systemPromptSuffix`
    for the active interaction mode.
 
 The personality base prompt is the part this document covers. Memory discovery
@@ -18,17 +18,17 @@ A **personality** is what the agent is specialized for.
 
 | Personality | Status | Notes |
 |-------------|--------|-------|
-| `programmer` | Implemented (default) | Software-engineering assistant. Full prompt is an adaptation of the fork programmer prompt; lite is a faithful port of the fork local prompt. |
-| `sysadmin`   | Stub | Distinct short role preamble (system/infra focus) over the shared lite core. |
-| `personal-assistant` | Stub | Distinct short role preamble (productivity/organization focus). |
-| `creative-assistant` | Stub | Distinct short role preamble (writing/ideation focus). |
+| `programmer` | Implemented (default) | Software-engineering assistant. Full prompt adapts the fork programmer prompt; lite ports the fork local prompt. |
+| `sysadmin`   | Implemented | Dedicated systems-administration prompt (`full` and `lite` variants): OS, release, init system, and package manager detection (re-detected over SSH and in containers), read-only triage before changes, and backup/rollback gates. |
+| `personal-assistant` | Stub | Distinct short role preamble (productivity/organization focus) over the shared core. |
+| `creative-assistant` | Stub | Distinct short role preamble (writing/ideation focus) over the shared core. |
 | `assistant` | Legacy alias | Reads as `personal-assistant`. |
 
-The stub personalities each produce a **distinct** prompt (a role-specific
-identity line plus a few role bullets over the shared tool/workflow/shell-safety
-core), so picking one is meaningful today; their full dedicated content is still
-deferred. The legacy `assistant` id is canonicalized to `personal-assistant` on
-read.
+The stub personalities (`personal-assistant` and `creative-assistant`) each
+produce a **distinct** prompt (a role-specific identity line plus role bullets
+over the shared tool, workflow, and shell-safety core), so picking one is
+meaningful today while their full dedicated content remains deferred. The legacy
+`assistant` id is canonicalized to `personal-assistant` on read.
 
 ## System prompt presets
 
@@ -52,12 +52,12 @@ Selecting a preset does **not** persist `temperature` or `compressionThreshold`.
 Those resolve dynamically so model-family rules always win and an unset value is
 distinguishable from a user-pinned one:
 
-- **temperature** — user pin → model-family rule → personality default → omit.
+- **temperature**: user pin → model-family rule → personality default → omit.
   Personality defaults (generic openai-chat models): programmer 0.35, sysadmin
   0.25, personal assistant 0.55, creative assistant 0.85. Model-family rules
   **omit** temperature for `gemini-3*`/`gemini-2.5*`, `gpt-5*`/`o3*`/`o4*`, and
   Anthropic Opus 4.7+, and force `1.0` for Qwen3-Coder families.
-- **compressionThreshold** — user pin → variant default (`full` 0.45, `lite`
+- **compressionThreshold**: user pin → variant default (`full` 0.45, `lite`
   0.38).
 
 When the user applies a preset the wizard shows an info line describing the
@@ -92,11 +92,11 @@ A **variant** controls prompt size.
 
 Both personality and variant resolve by **first non-empty wins**:
 
-1. **Provider override** — `providers.<id>.{personality,promptMode}`
-2. **Project default** — `sagittarius.systemPrompt` in `<repo>/.sagittarius/settings.json`
+1. **Provider override**: `providers.<id>.{personality,promptMode}`
+2. **Project default**: `sagittarius.systemPrompt` in `<repo>/.sagittarius/settings.json`
    (set via `/system-prompt`; merged over the global `~/.sagittarius` default)
-3. **Global default** — `sagittarius.systemPrompt` in `~/.sagittarius/settings.json`
-4. **Built-in default** — `programmer` / `full`
+3. **Global default**: `sagittarius.systemPrompt` in `~/.sagittarius/settings.json`
+4. **Built-in default**: `programmer` / `full`
 
 `sagittarius.systemPrompt` holds one selection per file: either `custom` (a
 [custom prompt](#custom-prompts) name) or `personality` and `variant`. If the
@@ -281,10 +281,10 @@ The providers edit sheet shows each advanced row's **effective** value (the
 resolved default in parentheses when unset, `= value` when overridden) and
 supports two resets:
 
-- **Per field** — press `r` on a highlighted row to clear that single override
+- **Per field**: press `r` on a highlighted row to clear that single override
   (`Deps.ClearSetting` → `provider.ClearProviderSetting`). On the System prompt
   row this clears both `personality` and `promptMode`.
-- **Whole provider** — the "Reset all settings to defaults" row clears every
+- **Whole provider**: the "Reset all settings to defaults" row clears every
   behavioral override (`Deps.ResetSettings` →
   `provider.ResetProviderInstanceOverrides`) while preserving the model, base
   URL, wire format, API key, and curated `activeModels`.

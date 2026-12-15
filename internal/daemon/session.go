@@ -76,6 +76,7 @@ type managedSession struct {
 	onSessionDead  func(sessionID string)
 	onTurnEnd      func()
 	allowNewTurn   func() error
+	turnStartRLock func() func()
 	warmupDone     chan struct{}
 
 	// opMu serializes App-level mutations (RebuildRunner, InvokeOperation) and
@@ -143,6 +144,7 @@ type sessionParams struct {
 	onSessionDead   func(sessionID string)
 	onTurnEnd       func()
 	allowNewTurn    func() error
+	turnStartRLock  func() func()
 }
 
 func newManagedSession(p sessionParams) *managedSession {
@@ -174,6 +176,7 @@ func newManagedSession(p sessionParams) *managedSession {
 		onSessionDead:   p.onSessionDead,
 		onTurnEnd:       p.onTurnEnd,
 		allowNewTurn:    p.allowNewTurn,
+		turnStartRLock:  p.turnStartRLock,
 		ring:            newEventRing(p.ringMaxEvents, p.ringMaxBytes),
 		subs:            make(map[uint64]*subscriber),
 		connSubs:        make(map[*jsonrpc.Conn]uint64),
@@ -189,7 +192,7 @@ func newManagedSession(p sessionParams) *managedSession {
 		ms.branchedFromPreview = p.eng.BranchedFromPreview
 		ms.branchedDuringTurn = p.eng.BranchedDuringTurn
 	}
-	if p.eng.Docs != nil {
+	if p.eng != nil && p.eng.Docs != nil {
 		ms.builtGlobalVer = p.eng.Docs.GlobalVersion()
 		ms.builtProjectVer = p.eng.Docs.ProjectVersion()
 	}
@@ -690,16 +693,29 @@ func (ms *managedSession) startTurnOpWithHookLocked(
 	onClaimed func(),
 	start func(context.Context) (<-chan ui.StreamEvent, error),
 ) (string, error) {
+	var unlockTurnStart func()
+	if ms.turnStartRLock != nil {
+		unlockTurnStart = ms.turnStartRLock()
+	}
 	if err := ms.canStartTurnLocked(); err != nil {
+		if unlockTurnStart != nil {
+			unlockTurnStart()
+		}
 		return "", err
 	}
 	ms.mu.Lock()
 	if ms.closed {
 		ms.mu.Unlock()
+		if unlockTurnStart != nil {
+			unlockTurnStart()
+		}
 		return "", &jsonrpc.RPCError{Code: protocol.ErrCodeUnknownSession, Message: "session is closed"}
 	}
 	if ms.activeTurnID != "" {
 		ms.mu.Unlock()
+		if unlockTurnStart != nil {
+			unlockTurnStart()
+		}
 		return "", &jsonrpc.RPCError{Code: protocol.ErrCodeTurnInProgress, Message: "a turn is already in progress"}
 	}
 	turnID := "turn-" + uuid.NewString()
@@ -707,6 +723,9 @@ func (ms *managedSession) startTurnOpWithHookLocked(
 	ms.activeTurnID = turnID
 	ms.turnCancel = turnCancel
 	ms.mu.Unlock()
+	if unlockTurnStart != nil {
+		unlockTurnStart()
+	}
 
 	if onClaimed != nil {
 		onClaimed()

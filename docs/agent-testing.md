@@ -93,9 +93,10 @@ The reminder fires at most once per turn and never runs checks automatically.
 
 ## Verifying prompt-cache stability (`assertPromptCache`)
 
-Set `sagittarius.debug.assertPromptCache` to `true` in `settings.json` (or via
-`/settings`) to assert that Sagittarius never mutates the sent prompt prefix
-unexpectedly between rounds:
+Set `sagittarius.debug.assertPromptCache` to `true` in `settings.json` (this
+developer-only flag is edited directly in `settings.json`, not in `/settings`)
+to assert that Sagittarius never mutates the sent prompt prefix unexpectedly
+between rounds:
 
 - Before every model request, Sagittarius hashes the system prompt, the tool
   schema list, and each message in history.

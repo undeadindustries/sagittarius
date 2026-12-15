@@ -708,13 +708,26 @@ func sagittariusGCPKnownHostsPath() (string, error) {
 func checkKnownHostsFile(path, hostname string, remote net.Addr, key ssh.PublicKey) (matched bool, err error) {
 	f, oErr := os.Open(path)
 	if oErr != nil {
+		if errors.Is(oErr, os.ErrNotExist) {
+			return false, nil
+		}
+		return false, fmt.Errorf("open known_hosts %s: %w", path, oErr)
+	}
+	info, statErr := f.Stat()
+	_ = f.Close()
+	if statErr != nil {
+		return false, fmt.Errorf("stat known_hosts %s: %w", path, statErr)
+	}
+	if !info.Mode().IsRegular() {
+		return false, fmt.Errorf("known_hosts %s is not a regular file", path)
+	}
+	if info.Size() == 0 {
 		return false, nil
 	}
-	_ = f.Close()
 
 	cb, err := knownhosts.New(path)
 	if err != nil {
-		return false, nil
+		return false, fmt.Errorf("parse known_hosts %s: %w", path, err)
 	}
 	verifyErr := cb(hostname, remote, key)
 	if verifyErr == nil {
@@ -738,6 +751,8 @@ func appendKnownHostLine(path, hostAlias string, key ssh.PublicKey) error {
 				return nil
 			}
 		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("read known_hosts %s: %w", path, err)
 	}
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 	if err != nil {

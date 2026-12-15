@@ -362,10 +362,17 @@ func cmpInt(a, b int) int {
 	return 0
 }
 
-// versionDiffers compares stamped version strings, ignoring unstamped clients.
+func normalizeComparableVersion(ver string) string {
+	return strings.TrimPrefix(extractVersionToken(ver), "v")
+}
+
+// versionDiffers compares stamped version strings, ignoring unstamped clients
+// and normalizing an optional leading "v" prefix.
 func versionDiffers(res *protocol.RemoteTestResult) bool {
-	return res.ClientVersion != "" && res.ClientVersion != devVersion &&
-		res.RemoteVersion != "" && res.RemoteVersion != res.ClientVersion
+	clientVer := normalizeComparableVersion(res.ClientVersion)
+	remoteVer := normalizeComparableVersion(res.RemoteVersion)
+	return clientVer != "" && clientVer != devVersion &&
+		remoteVer != "" && remoteVer != clientVer
 }
 
 // supportedRemotePlatform reports whether Provision can target goos/goarch.

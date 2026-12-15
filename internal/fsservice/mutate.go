@@ -8,7 +8,6 @@ import (
 	"io/fs"
 	"os"
 	"path"
-	"path/filepath"
 	"strings"
 
 	"github.com/undeadindustries/sagittarius/internal/tools"
@@ -17,18 +16,7 @@ import (
 )
 
 func cleanMutableRel(raw string, windowsHost bool, root string) (string, error) {
-	rel, err := CleanRelPath(raw, false, windowsHost)
-	if err != nil {
-		return "", err
-	}
-	if IsProtectedMutationRel(rel) {
-		return "", rpcErr(protocol.ErrCodeFSProtected, fmt.Sprintf("%s is a protected path and cannot be modified", rel))
-	}
-	abs := filepath.Join(root, filepath.FromSlash(rel))
-	if tools.IsProtectedEditPath(root, abs, nil) {
-		return "", rpcErr(protocol.ErrCodeFSProtected, fmt.Sprintf("%s is a protected path and cannot be modified", rel))
-	}
-	return rel, nil
+	return cleanMutableRelFor(raw, windowsHost, root, tools.SagittariusDirName)
 }
 
 func checkSourceAndDestDisjoint(op, fromRel, toRel string) error {
@@ -282,7 +270,7 @@ func (b *LocalBackend) planLocalCopy(ctx context.Context, fromRel, toRel string)
 				return mapFSError("copy", srcRel, dErr)
 			}
 			for _, de := range entries {
-				if ShouldSkipListingEntry(srcRel, de.Name()) {
+				if ShouldSkipListingEntryFor(srcRel, de.Name(), b.projectDirName()) {
 					continue
 				}
 				if err := walk(srcRel+"/"+de.Name(), dstRel+"/"+de.Name()); err != nil {
@@ -378,7 +366,7 @@ func (b *HostBackend) Create(ctx context.Context, in protocol.FSCreateParams) (*
 	if kind != "file" && kind != "dir" {
 		return nil, rpcErr(jsonrpc.ErrInvalidParams, "kind must be \"file\" or \"dir\"")
 	}
-	rel, err := cleanMutableRel(in.Path, b.windows, b.ws.Root())
+	rel, err := cleanMutableRelFor(in.Path, b.windows, b.ws.Root(), b.projectDirName())
 	if err != nil {
 		return nil, err
 	}
@@ -418,11 +406,11 @@ func (b *HostBackend) Create(ctx context.Context, in protocol.FSCreateParams) (*
 
 // Rename renames or moves in.From to in.To on the target Host.
 func (b *HostBackend) Rename(ctx context.Context, in protocol.FSRenameParams) (*protocol.FSRenameResult, error) {
-	fromRel, err := cleanMutableRel(in.From, b.windows, b.ws.Root())
+	fromRel, err := cleanMutableRelFor(in.From, b.windows, b.ws.Root(), b.projectDirName())
 	if err != nil {
 		return nil, err
 	}
-	toRel, err := cleanMutableRel(in.To, b.windows, b.ws.Root())
+	toRel, err := cleanMutableRelFor(in.To, b.windows, b.ws.Root(), b.projectDirName())
 	if err != nil {
 		return nil, err
 	}
@@ -479,11 +467,11 @@ func (b *HostBackend) Rename(ctx context.Context, in protocol.FSRenameParams) (*
 // Copy recursively duplicates in.From to in.To on the target Host within entry
 // and byte budgets.
 func (b *HostBackend) Copy(ctx context.Context, in protocol.FSCopyParams) (*protocol.FSCopyResult, error) {
-	fromRel, err := cleanMutableRel(in.From, b.windows, b.ws.Root())
+	fromRel, err := cleanMutableRelFor(in.From, b.windows, b.ws.Root(), b.projectDirName())
 	if err != nil {
 		return nil, err
 	}
-	toRel, err := cleanMutableRel(in.To, b.windows, b.ws.Root())
+	toRel, err := cleanMutableRelFor(in.To, b.windows, b.ws.Root(), b.projectDirName())
 	if err != nil {
 		return nil, err
 	}
@@ -620,7 +608,7 @@ func (b *HostBackend) planHostCopy(ctx context.Context, fromRel, toRel string) (
 				return mapFSError("copy", srcRel, dErr)
 			}
 			for _, de := range entries {
-				if ShouldSkipListingEntry(srcRel, de.Name()) {
+				if ShouldSkipListingEntryFor(srcRel, de.Name(), b.projectDirName()) {
 					continue
 				}
 				if err := walk(srcRel+"/"+de.Name(), dstRel+"/"+de.Name()); err != nil {

@@ -46,7 +46,8 @@ On a Windows host the shell tool runs PowerShell (`pwsh`, or Windows PowerShell 
    logged once and further output is discarded while the PTY is still drained so the
    child does not block; the tool result then carries that error instead of a silent
    `(empty)` (AD-111). At most 16
-   exited-process logs are retained (`/bgproc` still lists the row with an empty path);
+   exited-process logs are retained (`Ctrl+B` still lists the row with an empty path
+   in the background processes dialog).
    `Close` deletes exited logs and a startup sweep removes `/tmp` artifacts older than
    24 hours. Unlinking an open log does not free space: only the writer stopping
    (or a process exit that closes the fd) does.

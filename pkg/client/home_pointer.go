@@ -31,9 +31,10 @@ const (
 // clients resolve a user-configured global directory override before
 // reading settings.json.
 type HomePointer struct {
-	Version        int      `json:"version"`
-	GlobalDir      string   `json:"globalDir"`
-	ManagedEntries []string `json:"managedEntries,omitempty"`
+	Version            int      `json:"version"`
+	GlobalDir          string   `json:"globalDir"`
+	ManagedEntries     []string `json:"managedEntries,omitempty"`
+	PreexistingEntries []string `json:"preexistingEntries,omitempty"`
 }
 
 // CanonicalGlobalHomeDir returns the default global Sagittarius directory

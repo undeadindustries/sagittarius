@@ -4,10 +4,13 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"golang.org/x/sync/errgroup"
 )
@@ -160,4 +163,112 @@ func TestEnvCacheSharesBaseEnvUnlessEnvrcPresent(t *testing.T) {
 	if !slices.Contains(envD, "CAPTURED_DIR="+projDirenv) {
 		t.Fatalf(".envrc dir should receive its own capture, got %v", envD)
 	}
+}
+
+func TestCaptureLoginEnvKillsBackgroundGrandchildHoldingStdout(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX process-group test")
+	}
+
+	waitForPIDDead := func(t *testing.T, pid int) {
+		t.Helper()
+		t.Cleanup(func() {
+			if loginEnvProcessAlive(pid) {
+				_ = killProcessGroup(pid)
+				if p, err := os.FindProcess(pid); err == nil {
+					_ = p.Kill()
+				}
+			}
+		})
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			if !loginEnvProcessAlive(pid) {
+				return
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		t.Fatalf("grandchild PID %d survived captureLoginEnvWithShell (leaked to PPID=1)", pid)
+	}
+
+	t.Run("shell_exits_with_background_child_holding_stdout", func(t *testing.T) {
+		dir := t.TempDir()
+		pidFile := filepath.Join(dir, "grandchild.pid")
+		fakeShell := filepath.Join(dir, "rc-bg-shell.sh")
+		script := "#!/bin/sh\n" +
+			"sleep 60 &\n" +
+			"echo \"$!\" > " + strconv.Quote(pidFile) + "\n" +
+			"export LOGIN_BG_SURVIVED='captured'\n" +
+			"exec /bin/sh \"$@\"\n"
+		if err := os.WriteFile(fakeShell, []byte(script), 0o755); err != nil {
+			t.Fatalf("WriteFile: %v", err)
+		}
+
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+
+		env, err := captureLoginEnvWithShell(ctx, fakeShell, dir)
+		if err != nil {
+			t.Fatalf("captureLoginEnvWithShell: %v", err)
+		}
+		if !slices.Contains(env, "LOGIN_BG_SURVIVED=captured") {
+			t.Fatalf("missing LOGIN_BG_SURVIVED in captured env: %v", env)
+		}
+
+		rawPID, err := os.ReadFile(pidFile)
+		if err != nil {
+			t.Fatalf("ReadFile(pidFile): %v", err)
+		}
+		grandchildPID, err := strconv.Atoi(strings.TrimSpace(string(rawPID)))
+		if err != nil || grandchildPID <= 0 {
+			t.Fatalf("invalid grandchild PID %q: %v", string(rawPID), err)
+		}
+		waitForPIDDead(t, grandchildPID)
+	})
+
+	t.Run("shell_times_out_with_background_child_holding_stdout", func(t *testing.T) {
+		dir := t.TempDir()
+		pidFile := filepath.Join(dir, "grandchild-timeout.pid")
+		pidTmp := pidFile + ".tmp"
+		fakeShell := filepath.Join(dir, "rc-hang-shell.sh")
+		script := "#!/bin/sh\n" +
+			"sleep 60 &\n" +
+			"echo \"$!\" > " + strconv.Quote(pidTmp) + "\n" +
+			"mv " + strconv.Quote(pidTmp) + " " + strconv.Quote(pidFile) + "\n" +
+			"sleep 60\n"
+		if err := os.WriteFile(fakeShell, []byte(script), 0o755); err != nil {
+			t.Fatalf("WriteFile: %v", err)
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		done := make(chan error, 1)
+		go func() {
+			_, err := captureLoginEnvWithShell(ctx, fakeShell, dir)
+			done <- err
+		}()
+
+		var grandchildPID int
+		deadline := time.Now().Add(4 * time.Second)
+		for time.Now().Before(deadline) {
+			if raw, rErr := os.ReadFile(pidFile); rErr == nil {
+				if p, pErr := strconv.Atoi(strings.TrimSpace(string(raw))); pErr == nil && p > 0 {
+					grandchildPID = p
+					break
+				}
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		if grandchildPID <= 0 {
+			cancel()
+			t.Fatal("timed out waiting for fake shell to spawn background sleep 60")
+		}
+
+		// Trigger cancellation/timeout once the grandchild is live and holding stdout open.
+		cancel()
+		if err := <-done; err == nil {
+			t.Fatal("expected error on cancelled/timed-out login shell capture")
+		}
+		waitForPIDDead(t, grandchildPID)
+	})
 }

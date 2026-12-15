@@ -144,19 +144,27 @@ func run(o options) error {
 	return nil
 }
 
-// debianVersion turns a git-describe style version into a valid Debian
-// upstream version. Hyphens become "+" so post-release snapshots
-// (v1.2.3-4-gabc) sort after the release and are not mistaken for a Debian
-// revision. Versions that do not start with a digit (for example "dev") are
-// prefixed with "0.0.0~" so they sort before any real release.
+// debianVersion turns a git-describe or SemVer version into a valid Debian
+// upstream version. SemVer pre-release tags (such as v2.0.0-rc.1) map the
+// leading pre-release "-" to "~" so dpkg sorts them before the final release,
+// while post-release git-describe snapshots (v1.2.3-4-gabc) and "-dirty" /
+// "-SNAPSHOT" suffixes use "+" so they sort after the base version. Versions
+// that do not start with a digit (for example "dev") are prefixed with
+// "0.0.0~" so they sort before any real release.
 func debianVersion(raw string) (string, error) {
 	v := strings.TrimPrefix(strings.TrimSpace(raw), "v")
 	if v == "" {
 		return "", errors.New("-version is required")
 	}
-	v = strings.ReplaceAll(v, "-", "+")
 	if v[0] < '0' || v[0] > '9' {
-		v = "0.0.0~" + v
+		v = "0.0.0~" + strings.ReplaceAll(v, "-", "+")
+	} else if idx := strings.IndexByte(v, '-'); idx >= 0 {
+		base, rest := v[:idx], v[idx+1:]
+		if !strings.Contains(base, "+") && isSemverPrereleaseSuffix(rest) {
+			v = base + "~" + strings.ReplaceAll(rest, "-", "+")
+		} else {
+			v = strings.ReplaceAll(v, "-", "+")
+		}
 	}
 	for _, r := range v {
 		ok := r >= '0' && r <= '9' || r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || strings.ContainsRune(".+~", r)
@@ -165,6 +173,22 @@ func debianVersion(raw string) (string, error) {
 		}
 	}
 	return v, nil
+}
+
+func isSemverPrereleaseSuffix(rest string) bool {
+	first := rest
+	if idx := strings.IndexByte(rest, '-'); idx >= 0 {
+		first = rest[:idx]
+	}
+	if first == "" || strings.EqualFold(first, "dirty") || strings.EqualFold(first, "snapshot") {
+		return false
+	}
+	for _, r := range first {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') {
+			return true
+		}
+	}
+	return false
 }
 
 // collect reads every payload file and assigns its prefix-relative path.

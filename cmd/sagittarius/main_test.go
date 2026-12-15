@@ -700,3 +700,66 @@ func TestTempFlagConflicts(t *testing.T) {
 		})
 	}
 }
+
+func TestRootHelpAndDaemonHelpListSubcommands(t *testing.T) {
+	for _, flagArg := range []string{"--help", "-h"} {
+		stderr := captureStderr(t, func() {
+			if code := run([]string{flagArg}); code != 0 {
+				t.Fatalf("run(%s) = %d, want 0", flagArg, code)
+			}
+		})
+		if !strings.Contains(stderr, "Subcommands:") {
+			t.Fatalf("root %s missing Subcommands section:\n%s", flagArg, stderr)
+		}
+		for _, sub := range []string{"gui", "daemon", "remote", "attach", "tls", "proxy", "version"} {
+			if !strings.Contains(stderr, "  "+sub+" ") {
+				t.Fatalf("root %s missing subcommand %q:\n%s", flagArg, sub, stderr)
+			}
+		}
+		if !strings.Contains(stderr, "not yet implemented") {
+			t.Fatalf("root %s expected --worktree to mention 'not yet implemented':\n%s", flagArg, stderr)
+		}
+	}
+
+	for _, args := range [][]string{
+		{"daemon", "help"},
+		{"daemon", "--help"},
+		{"daemon", "-h"},
+	} {
+		stderr := captureStderr(t, func() {
+			if code := run(args); code != 0 {
+				t.Fatalf("run(%v) = %d, want 0", args, code)
+			}
+		})
+		for _, sub := range []string{"run", "status", "stop", "install", "uninstall", "bridge", "tls"} {
+			if !strings.Contains(stderr, "  "+sub+" ") {
+				t.Fatalf("run(%v) missing daemon subcommand %q:\n%s", args, sub, stderr)
+			}
+		}
+	}
+}
+
+func TestWorktreeStubOmitsInternalJargon(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("SAGITTARIUS_HOME", home)
+	projDir := t.TempDir()
+	sagDir := filepath.Join(projDir, ".sagittarius")
+	if err := os.MkdirAll(sagDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(sagDir, "settings.json"), []byte(`{"experimental":{"worktrees":true}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	stderr := captureStderr(t, func() {
+		if code := runWorktreeStub(projDir, "feat-wt"); code != 1 {
+			t.Fatalf("runWorktreeStub = %d, want 1", code)
+		}
+	})
+	if strings.Contains(stderr, "AD-020") {
+		t.Fatalf("runWorktreeStub leaked internal ADR label in user error: %q", stderr)
+	}
+	if !strings.Contains(stderr, "not yet implemented") {
+		t.Fatalf("runWorktreeStub expected 'not yet implemented', got: %q", stderr)
+	}
+}

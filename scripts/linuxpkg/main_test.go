@@ -22,7 +22,16 @@ func TestDebianVersion(t *testing.T) {
 		wantErr   bool
 	}{
 		{raw: "v0.29.7", want: "0.29.7"},
+		{raw: "v2.0.0", want: "2.0.0"},
+		{raw: "v2.0.0-rc.1", want: "2.0.0~rc.1"},
+		{raw: "2.0.0-beta.2", want: "2.0.0~beta.2"},
+		{raw: "2.0.0-alpha.1", want: "2.0.0~alpha.1"},
+		{raw: "v0.30.0-dev", want: "0.30.0~dev"},
+		{raw: "v2.0.0-rc.1-5-gabcdef", want: "2.0.0~rc.1+5+gabcdef"},
+		{raw: "v0.29.7-218-g1993c10", want: "0.29.7+218+g1993c10"},
 		{raw: "0.30.0-12-gabc1234-dirty", want: "0.30.0+12+gabc1234+dirty"},
+		{raw: "0.29.7-SNAPSHOT-1993c10", want: "0.29.7+SNAPSHOT+1993c10"},
+		{raw: "v0.29.7-dirty", want: "0.29.7+dirty"},
 		{raw: "dev", want: "0.0.0~dev"},
 		{raw: "", wantErr: true},
 		{raw: "1.0/evil", wantErr: true},

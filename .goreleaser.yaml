@@ -39,6 +39,8 @@ archives:
 checksum:
   name_template: "checksums.txt"
 
+# Migrating to homebrew_casks requires adding tap_migrations.json and removing
+# Formula/sagittarius.rb in undeadindustries/homebrew-tap first.
 brews:
   - repository:
       owner: undeadindustries

@@ -245,9 +245,10 @@ type ProjectDirFS interface {
 }
 
 const (
-	globalRunDirName   = "run"
-	projectTempPrefix  = ".sag-tmp-"
-	copyBufferByteSize = 32 * 1024
+	globalRunDirName       = "run"
+	projectTempPrefix      = ".sag-tmp-"
+	copyBufferByteSize     = 32 * 1024
+	maxPointerPayloadBytes = 48 * 1024
 )
 
 // canonicalGlobalEntries is the allowlist of Sagittarius-owned top-level
@@ -268,17 +269,75 @@ var canonicalGlobalEntries = []string{
 	"logs",
 	"ssh",
 	"client-tls",
+	"daemon",
 	"desktop-ui.json",
 	"composer-drafts",
 	"desktop-backups",
 	"hot-exit",
+	"tui-drafts",
 	"sagittarius-credentials.json",
-	"hooks-trust.json",
+	"credentials.enc",
+	"trusted_hooks.json",
 	"bin",
 	"cache",
-	"tls",
-	"drafts",
 	"googlechat-state.json",
+}
+
+// unambiguousGlobalEntries lists Sagittarius-specific runtime files and
+// subtrees that are never shared with other agent tools. When leaving a custom
+// directory whose home.json lacks a preexisting-entry snapshot (for example a
+// manually authored home.json), only ManagedEntries plus these unambiguous
+// paths are eligible to move; shared ecosystem names (skills, agents, prompts,
+// extensions, bin, AGENTS.md, MEMORY.md) stay untouched unless recorded.
+var unambiguousGlobalEntries = []string{
+	"settings.json",
+	"projects.json",
+	"sagittarius-credentials.json",
+	"credentials.enc",
+	"trusted_hooks.json",
+	"desktop-ui.json",
+	"desktop-backups",
+	"composer-drafts",
+	"hot-exit",
+	"tui-drafts",
+	"daemon/tls",
+	"client-tls",
+	"history",
+	"tmp",
+	"logs",
+	"cache",
+	"ssh",
+	"googlechat-state.json",
+}
+
+// canonicalGlobalDirSet marks top-level directory entries in
+// canonicalGlobalEntries whose immediate children are recorded in
+// PreexistingEntries when migrating into an already-populated directory.
+var canonicalGlobalDirSet = map[string]bool{
+	"skills":          true,
+	"agents":          true,
+	"prompts":         true,
+	"extensions":      true,
+	"tmp":             true,
+	"history":         true,
+	"logs":            true,
+	"ssh":             true,
+	"client-tls":      true,
+	"daemon":          true,
+	"composer-drafts": true,
+	"desktop-backups": true,
+	"hot-exit":        true,
+	"tui-drafts":      true,
+	"bin":             true,
+	"cache":           true,
+}
+
+type homePointerRecord struct {
+	Version            int      `json:"version"`
+	GlobalDir          string   `json:"globalDir"`
+	ManagedEntries     []string `json:"managedEntries,omitempty"`
+	PreexistingEntries []string `json:"preexistingEntries"`
+	hasPreexisting     bool
 }
 
 // canonicalProjectEntries is the allowlist of Sagittarius-owned entries inside
@@ -324,6 +383,12 @@ type completedOSMove struct {
 }
 
 func migrateGlobalDirWithMover(targetRaw string, mover osMover) (GlobalMigrationResult, error) {
+	if envOverride := strings.TrimSpace(os.Getenv(GlobalDirEnvOverride)); envOverride != "" {
+		return GlobalMigrationResult{}, fmt.Errorf(
+			"migrate global dir: cannot migrate %s while $%s (%q) overrides the global directory in the environment; unset %s first",
+			GlobalDirSettingKey, GlobalDirEnvOverride, envOverride, GlobalDirEnvOverride,
+		)
+	}
 	canonicalDir, err := CanonicalSagittariusDir()
 	if err != nil {
 		return GlobalMigrationResult{}, fmt.Errorf("migrate global dir: %w", err)
@@ -354,9 +419,15 @@ func migrateGlobalDirWithMover(targetRaw string, mover osMover) (GlobalMigration
 	}
 
 	ptrPath := filepath.Join(canonicalDir, HomePointerFileName)
-	var prevManaged []string
-	if ptr, ok := readHomePointer(ptrPath); ok {
-		prevManaged = ptr.ManagedEntries
+	var prevPtr *homePointerRecord
+	if !sameDirPath(oldDir, canonicalDir) {
+		if rec, ok := readHomePointerRecord(ptrPath); ok {
+			prevPtr = rec
+		}
+	}
+	prevPreexistingSet := buildSanitizedRelSet(nil)
+	if prevPtr != nil {
+		prevPreexistingSet = buildSanitizedRelSet(prevPtr.PreexistingEntries)
 	}
 
 	oldInfo, statErr := os.Stat(oldDir)
@@ -372,7 +443,7 @@ func migrateGlobalDirWithMover(targetRaw string, mover osMover) (GlobalMigration
 	var dedupeOps []moveOp
 	var mergedSrcDirs []string
 	if oldExists {
-		candidates, candErr := collectGlobalCandidates(oldDir, canonicalDir, prevManaged)
+		candidates, candErr := collectGlobalCandidates(oldDir, canonicalDir, prevPtr)
 		if candErr != nil {
 			return GlobalMigrationResult{}, fmt.Errorf("migrate global dir: list entries: %w", candErr)
 		}
@@ -383,6 +454,15 @@ func migrateGlobalDirWithMover(targetRaw string, mover osMover) (GlobalMigration
 		if len(conflicts) > 0 {
 			sort.Strings(conflicts)
 			return GlobalMigrationResult{OldDir: oldDir, NewDir: newDir}, fmt.Errorf("%w: %s", ErrMigrationConflict, strings.Join(conflicts, ", "))
+		}
+	}
+
+	var nextPreexisting []string
+	if !sameDirPath(newDir, canonicalDir) {
+		var preErr error
+		nextPreexisting, preErr = scanPreexistingGlobalEntries(newDir, mergedSrcDirs, oldDir)
+		if preErr != nil {
+			return GlobalMigrationResult{}, fmt.Errorf("migrate global dir: inspect target %q: %w", newDir, preErr)
 		}
 	}
 
@@ -410,6 +490,7 @@ func migrateGlobalDirWithMover(targetRaw string, mover osMover) (GlobalMigration
 
 	moved := make([]string, 0, len(ops)+len(dedupeOps))
 	managed := make([]string, 0, len(ops))
+	var cleanupSrcParents []string
 	for _, op := range ops {
 		if err := mkdirAllTracked(filepath.Dir(op.dst), 0o700, &createdDirs); err != nil {
 			rollback()
@@ -423,6 +504,11 @@ func migrateGlobalDirWithMover(targetRaw string, mover osMover) (GlobalMigration
 		completed = append(completed, completedOSMove{src: op.src, dst: op.dst, copied: copied})
 		moved = append(moved, op.rel)
 		managed = append(managed, op.rel)
+		for dirRel := path.Dir(op.rel); dirRel != "." && dirRel != ""; dirRel = path.Dir(dirRel) {
+			if _, pre := prevPreexistingSet[dirRel]; !pre {
+				cleanupSrcParents = append(cleanupSrcParents, filepath.Join(oldDir, filepath.FromSlash(dirRel)))
+			}
+		}
 	}
 	for _, op := range dedupeOps {
 		moved = append(moved, op.rel)
@@ -438,19 +524,20 @@ func migrateGlobalDirWithMover(targetRaw string, mover osMover) (GlobalMigration
 			return GlobalMigrationResult{}, fmt.Errorf("migrate global dir: remove %s: %w", HomePointerFileName, err)
 		}
 	} else {
-		ptr := HomePointer{
-			Version:        HomePointerVersion,
-			GlobalDir:      newDir,
-			ManagedEntries: managed,
+		rec := homePointerRecord{
+			Version:            HomePointerVersion,
+			GlobalDir:          newDir,
+			ManagedEntries:     managed,
+			PreexistingEntries: nextPreexisting,
 		}
-		if err := writeHomePointerAtomic(canonicalDir, ptr); err != nil {
+		if err := writeHomePointerRecordAtomic(canonicalDir, rec); err != nil {
 			rollback()
 			return GlobalMigrationResult{}, fmt.Errorf("migrate global dir: write %s: %w", HomePointerFileName, err)
 		}
 	}
 
 	// Post-commit cleanup: remove EXDEV-copied sources, deduped sources, and
-	// any now-empty source directories. Never deletes non-empty shared dirs.
+	// any now-empty source directories that did not pre-exist before migration.
 	for _, m := range completed {
 		if m.copied {
 			_ = os.RemoveAll(m.src)
@@ -459,8 +546,17 @@ func migrateGlobalDirWithMover(targetRaw string, mover osMover) (GlobalMigration
 	for _, op := range dedupeOps {
 		_ = os.Remove(op.src)
 	}
-	removeEmptyDirsBottomUp(mergedSrcDirs, os.Remove)
-	if !sameDirPath(oldDir, canonicalDir) {
+	nonPreexistingMerged := make([]string, 0, len(mergedSrcDirs))
+	for _, d := range mergedSrcDirs {
+		if rel, rErr := filepath.Rel(oldDir, d); rErr == nil {
+			if _, pre := prevPreexistingSet[filepath.ToSlash(rel)]; pre {
+				continue
+			}
+		}
+		nonPreexistingMerged = append(nonPreexistingMerged, d)
+	}
+	removeEmptyDirsBottomUp(append(nonPreexistingMerged, cleanupSrcParents...), os.Remove)
+	if !sameDirPath(oldDir, canonicalDir) && len(prevPreexistingSet) == 0 {
 		_ = os.Remove(oldDir)
 	}
 
@@ -472,7 +568,7 @@ func migrateGlobalDirWithMover(targetRaw string, mover osMover) (GlobalMigration
 	}, nil
 }
 
-func collectGlobalCandidates(oldDir, canonicalDir string, prevManaged []string) ([]string, error) {
+func collectGlobalCandidates(oldDir, canonicalDir string, prevPtr *homePointerRecord) ([]string, error) {
 	if sameDirPath(oldDir, canonicalDir) {
 		entries, err := os.ReadDir(oldDir)
 		if err != nil {
@@ -491,21 +587,46 @@ func collectGlobalCandidates(oldDir, canonicalDir string, prevManaged []string) 
 	}
 
 	// Custom directory (potentially shared with other tools): collect recorded
-	// ManagedEntries plus canonical Sagittarius entries, without expanding a
-	// whole directory whose children were merged into a pre-existing shared dir.
+	// ManagedEntries plus Sagittarius entries created after migration, while
+	// never moving files or directories that pre-existed in oldDir before
+	// Sagittarius migrated into it.
+	var prevManaged []string
+	hasPreexistingSnapshot := false
+	preexistingSet := map[string]struct{}{}
+	if prevPtr != nil {
+		prevManaged = prevPtr.ManagedEntries
+		hasPreexistingSnapshot = prevPtr.hasPreexisting
+		preexistingSet = buildSanitizedRelSet(prevPtr.PreexistingEntries)
+	}
+
 	cleanManaged := make([]string, 0, len(prevManaged))
 	partialTopDirs := make(map[string]bool)
 	exactTopDirs := make(map[string]bool)
+	expandableDirs := make(map[string]bool)
 	for _, raw := range prevManaged {
 		rel, ok := sanitizeManagedRelPath(raw)
 		if !ok {
 			continue
 		}
+		if _, pre := preexistingSet[rel]; pre {
+			continue
+		}
 		cleanManaged = append(cleanManaged, rel)
 		if top, _, hasSub := strings.Cut(rel, "/"); hasSub {
 			partialTopDirs[top] = true
+			for dir := path.Dir(rel); dir != "." && dir != ""; dir = path.Dir(dir) {
+				expandableDirs[dir] = true
+			}
 		} else {
 			exactTopDirs[rel] = true
+		}
+	}
+	for rel := range preexistingSet {
+		if canonicalGlobalDirSet[rel] {
+			expandableDirs[rel] = true
+		}
+		for dir := path.Dir(rel); dir != "." && dir != ""; dir = path.Dir(dir) {
+			expandableDirs[dir] = true
 		}
 	}
 
@@ -525,19 +646,172 @@ func collectGlobalCandidates(oldDir, canonicalDir string, prevManaged []string) 
 	for _, rel := range cleanManaged {
 		addIfExists(rel)
 	}
-	for _, name := range canonicalGlobalEntries {
-		if name == HomePointerFileName || name == globalRunDirName {
-			continue
+
+	var collectRel func(rel string)
+	collectRel = func(rel string) {
+		top, _, _ := strings.Cut(rel, "/")
+		if top == HomePointerFileName || top == globalRunDirName {
+			return
 		}
-		if partialTopDirs[name] && !exactTopDirs[name] {
-			// This directory was merged into a pre-existing shared folder; move
-			// only the recorded Sagittarius-owned subpaths inside it.
-			continue
+		full := filepath.Join(oldDir, filepath.FromSlash(rel))
+		info, err := os.Lstat(full)
+		if err != nil {
+			return
 		}
-		addIfExists(name)
+		if _, pre := preexistingSet[rel]; !pre {
+			if !hasPreexistingSnapshot && !strings.Contains(rel, "/") && partialTopDirs[rel] && !exactTopDirs[rel] {
+				return
+			}
+			addIfExists(rel)
+			return
+		}
+		// Entry pre-existed in oldDir. Only inspect inside known shared
+		// container directories whose pre-existing children were snapshotted;
+		// pre-existing files and opaque sibling folders (e.g. skills/other)
+		// remain completely untouched.
+		if !info.IsDir() || !expandableDirs[rel] {
+			return
+		}
+		entries, readErr := os.ReadDir(full)
+		if readErr != nil {
+			return
+		}
+		for _, e := range entries {
+			collectRel(path.Join(rel, e.Name()))
+		}
+	}
+
+	entryAllowlist := unambiguousGlobalEntries
+	if hasPreexistingSnapshot {
+		entryAllowlist = canonicalGlobalEntries
+	}
+	for _, rel := range entryAllowlist {
+		collectRel(rel)
 	}
 
 	return pruneNestedRelPaths(rawList), nil
+}
+
+func buildSanitizedRelSet(raws []string) map[string]struct{} {
+	out := make(map[string]struct{}, len(raws))
+	for _, raw := range raws {
+		if rel, ok := sanitizeManagedRelPath(raw); ok {
+			out[rel] = struct{}{}
+		}
+	}
+	return out
+}
+
+func scanPreexistingGlobalEntries(targetDir string, mergedSrcDirs []string, oldDir string) ([]string, error) {
+	info, err := os.Lstat(targetDir)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return []string{}, nil
+		}
+		return nil, err
+	}
+	if !info.IsDir() {
+		return []string{}, nil
+	}
+
+	topEntries, err := os.ReadDir(targetDir)
+	if err != nil {
+		return nil, err
+	}
+
+	seen := make(map[string]struct{}, len(topEntries)*2)
+	var topOnly []string
+	var full []string
+	add := func(rel string, isTop bool) {
+		clean, ok := sanitizeManagedRelPath(rel)
+		if !ok {
+			return
+		}
+		if _, dup := seen[clean]; dup {
+			return
+		}
+		seen[clean] = struct{}{}
+		full = append(full, clean)
+		if isTop {
+			topOnly = append(topOnly, clean)
+		}
+	}
+
+	for _, e := range topEntries {
+		name := e.Name()
+		if name == HomePointerFileName || name == globalRunDirName {
+			continue
+		}
+		add(name, true)
+		if !canonicalGlobalDirSet[name] {
+			continue
+		}
+		subPath := filepath.Join(targetDir, name)
+		subInfo, subErr := os.Lstat(subPath)
+		if subErr != nil || !subInfo.IsDir() {
+			continue
+		}
+		children, readErr := os.ReadDir(subPath)
+		if readErr != nil {
+			continue
+		}
+		for _, c := range children {
+			childRel := name + "/" + c.Name()
+			add(childRel, false)
+			if name == "daemon" && c.Name() == "tls" {
+				tlsPath := filepath.Join(subPath, "tls")
+				if tInfo, tErr := os.Lstat(tlsPath); tErr == nil && tInfo.IsDir() {
+					if tlsChildren, tcErr := os.ReadDir(tlsPath); tcErr == nil {
+						for _, tc := range tlsChildren {
+							add("daemon/tls/"+tc.Name(), false)
+						}
+					}
+				}
+			}
+		}
+	}
+
+	for _, srcDir := range mergedSrcDirs {
+		relDir, relErr := filepath.Rel(oldDir, srcDir)
+		if relErr != nil {
+			continue
+		}
+		slashDir := filepath.ToSlash(relDir)
+		add(slashDir, false)
+		dstMerged := filepath.Join(targetDir, relDir)
+		if mInfo, mErr := os.Lstat(dstMerged); mErr == nil && mInfo.IsDir() {
+			if children, cErr := os.ReadDir(dstMerged); cErr == nil {
+				for _, c := range children {
+					add(path.Join(slashDir, c.Name()), false)
+				}
+			}
+		}
+	}
+
+	sort.Strings(full)
+	sort.Strings(topOnly)
+	if encoded, mErr := json.Marshal(full); mErr == nil && len(encoded) <= maxPointerPayloadBytes {
+		return full, nil
+	}
+	return topOnly, nil
+}
+
+func readHomePointerRecord(pointerPath string) (*homePointerRecord, bool) {
+	raw, ok := readBoundedRegularFile(pointerPath, maxHomePointerBytes)
+	if !ok {
+		return nil, false
+	}
+	var rec homePointerRecord
+	if err := json.Unmarshal(raw, &rec); err != nil {
+		return nil, false
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &fields); err == nil {
+		if rawPre, exists := fields["preexistingEntries"]; exists && string(bytes.TrimSpace(rawPre)) != "null" {
+			rec.hasPreexisting = true
+		}
+	}
+	return &rec, true
 }
 
 func sanitizeManagedRelPath(raw string) (string, bool) {
@@ -594,6 +868,13 @@ func planOSMoveOne(oldDir, newDir, rel string, ops, dedupeOps *[]moveOp, mergedS
 		}
 		return fmt.Errorf("stat source %q: %w", rel, err)
 	}
+	srcMode := srcInfo.Mode()
+	if isSkippedSpecialMode(srcMode) {
+		return nil
+	}
+	if !srcMode.IsDir() && !srcMode.IsRegular() && srcMode&os.ModeSymlink == 0 {
+		return fmt.Errorf("unsupported non-regular file %q (%s)", rel, srcMode)
+	}
 
 	dstInfo, err := os.Lstat(dst)
 	if err != nil {
@@ -611,7 +892,6 @@ func planOSMoveOne(oldDir, newDir, rel string, ops, dedupeOps *[]moveOp, mergedS
 
 	// Destination already exists: merge directories recursively, dedupe
 	// byte-identical files/symlinks, and fail closed on any real conflict.
-	srcMode := srcInfo.Mode()
 	dstMode := dstInfo.Mode()
 	if srcMode.IsDir() && dstMode.IsDir() {
 		*mergedSrcDirs = append(*mergedSrcDirs, src)
@@ -760,7 +1040,17 @@ func copyOSTreeSynced(src, dst string) error {
 		}
 		return nil
 	}
+	if isSkippedSpecialMode(mode) {
+		return nil
+	}
+	if !mode.IsRegular() {
+		return fmt.Errorf("cannot copy non-regular file %q (%s)", src, mode)
+	}
 	return copyOSFileSynced(src, dst, mode.Perm())
+}
+
+func isSkippedSpecialMode(mode fs.FileMode) bool {
+	return mode&(fs.ModeSocket|fs.ModeNamedPipe) != 0
 }
 
 func copyOSFileSynced(src, dst string, perm fs.FileMode) error {
@@ -807,10 +1097,21 @@ func copyOSFileSynced(src, dst string, perm fs.FileMode) error {
 }
 
 func writeHomePointerAtomic(canonicalDir string, ptr HomePointer) error {
+	return writeHomePointerValueAtomic(canonicalDir, ptr)
+}
+
+func writeHomePointerRecordAtomic(canonicalDir string, rec homePointerRecord) error {
+	if rec.PreexistingEntries == nil {
+		rec.PreexistingEntries = []string{}
+	}
+	return writeHomePointerValueAtomic(canonicalDir, rec)
+}
+
+func writeHomePointerValueAtomic(canonicalDir string, payload any) error {
 	if err := os.MkdirAll(canonicalDir, 0o700); err != nil {
 		return fmt.Errorf("create canonical dir %q: %w", canonicalDir, err)
 	}
-	out, err := json.MarshalIndent(ptr, "", "  ")
+	out, err := json.MarshalIndent(payload, "", "  ")
 	if err != nil {
 		return fmt.Errorf("encode home pointer: %w", err)
 	}

@@ -64,9 +64,10 @@ func TestResolveGlobalHomeDir(t *testing.T) {
 			setup: func(t *testing.T, home string) (string, string) {
 				target := filepath.Join(t.TempDir(), "custom-global")
 				raw, err := json.Marshal(HomePointer{
-					Version:        1,
-					GlobalDir:      target + string(filepath.Separator),
-					ManagedEntries: []string{"settings.json"},
+					Version:            1,
+					GlobalDir:          target + string(filepath.Separator),
+					ManagedEntries:     []string{"settings.json"},
+					PreexistingEntries: []string{"AGENTS.md", "skills/other"},
 				})
 				if err != nil {
 					t.Fatal(err)

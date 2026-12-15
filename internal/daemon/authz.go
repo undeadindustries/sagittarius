@@ -98,7 +98,6 @@ type methodPolicy struct {
 // can mutate settings, MCP servers, hooks, or memory.
 var promptSafeOps = map[string]bool{
 	"diff":     true,
-	"undo":     true,
 	"compress": true,
 	"clear":    true,
 	"stats":    true,
@@ -462,8 +461,63 @@ func (s *Server) requiredCapsForCall(method string, base tlsca.Cap, raw json.Raw
 			require(tlsca.CapApprove)
 		}
 
+	case protocol.MethodProjectForget:
+		var in protocol.ProjectForgetParams
+		if len(raw) > 0 {
+			if err := json.Unmarshal(raw, &in); err != nil {
+				return nil, &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: err.Error()}
+			}
+		}
+		if isRemoteWorkspaceRef(in.HostID, in.Root) {
+			require(tlsca.CapApprove)
+		}
+
+	case protocol.MethodSessionDelete:
+		var in protocol.SessionDeleteParams
+		if len(raw) > 0 {
+			if err := json.Unmarshal(raw, &in); err != nil {
+				return nil, &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: err.Error()}
+			}
+		}
+		if isRemoteWorkspaceRef(in.HostID, in.Root) {
+			require(tlsca.CapApprove)
+		}
+
+	case protocol.MethodSessionArchive:
+		var in protocol.SessionArchiveParams
+		if len(raw) > 0 {
+			if err := json.Unmarshal(raw, &in); err != nil {
+				return nil, &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: err.Error()}
+			}
+		}
+		if isRemoteWorkspaceRef(in.HostID, in.Root) {
+			require(tlsca.CapApprove)
+		}
+
 	case protocol.MethodSettingsGet:
 		var in protocol.SettingsGetParams
+		if len(raw) > 0 {
+			if err := json.Unmarshal(raw, &in); err != nil {
+				return nil, &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: err.Error()}
+			}
+		}
+		if isRemoteWorkspaceRef(in.HostID, in.Root) {
+			require(tlsca.CapApprove)
+		}
+
+	case protocol.MethodSettingsSet:
+		var in protocol.SettingsSetParams
+		if len(raw) > 0 {
+			if err := json.Unmarshal(raw, &in); err != nil {
+				return nil, &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: err.Error()}
+			}
+		}
+		if isRemoteWorkspaceRef(in.HostID, in.Root) {
+			require(tlsca.CapApprove)
+		}
+
+	case protocol.MethodSettingsClear:
+		var in protocol.SettingsClearParams
 		if len(raw) > 0 {
 			if err := json.Unmarshal(raw, &in); err != nil {
 				return nil, &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: err.Error()}
@@ -506,7 +560,9 @@ func (s *Server) requiredCapsForCall(method string, base tlsca.Cap, raw json.Raw
 		if slash.IsBangInput(prompt.Text) {
 			require(tlsca.CapAdmin)
 		} else if slash.IsSlashInput(prompt.Text) {
-			if !isPromptSafeOp(nil, prompt.Text) {
+			if isApproveOp(nil, prompt.Text) {
+				require(tlsca.CapApprove)
+			} else if !isPromptSafeOp(nil, prompt.Text) {
 				require(tlsca.CapAdmin)
 			}
 		}
@@ -534,7 +590,9 @@ func (s *Server) requiredCapsForCall(method string, base tlsca.Cap, raw json.Raw
 				return nil, &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: err.Error()}
 			}
 		}
-		if isPromptSafeOp(in.Path, in.Op) {
+		if isApproveOp(in.Path, in.Op) {
+			needed = []tlsca.Cap{tlsca.CapApprove}
+		} else if isPromptSafeOp(in.Path, in.Op) {
 			needed = []tlsca.Cap{tlsca.CapPrompt}
 		} else {
 			needed = []tlsca.Cap{tlsca.CapAdmin}
@@ -583,15 +641,33 @@ func isElevatedApproval(raw string) bool {
 }
 
 func isPromptSafeOp(path []string, rawOp string) bool {
-	parts := path
-	if len(parts) == 0 && strings.TrimSpace(rawOp) != "" {
-		trimmed := strings.TrimPrefix(strings.TrimSpace(rawOp), "/")
-		parts = strings.Fields(trimmed)
-	}
+	parts := parseOpParts(path, rawOp)
 	if len(parts) != 1 {
 		return false
 	}
 	return promptSafeOps[strings.ToLower(strings.TrimSpace(parts[0]))]
+}
+
+// isApproveOp reports whether the invoked slash operation mutates workspace
+// files on disk via snapshot rollback (/undo), which requires CapApprove to
+// match MethodChangesUndo rather than CapPrompt or CapAdmin-only.
+func isApproveOp(path []string, rawOp string) bool {
+	parts := parseOpParts(path, rawOp)
+	if len(parts) == 0 {
+		return false
+	}
+	return strings.EqualFold(strings.TrimSpace(parts[0]), "undo")
+}
+
+func parseOpParts(path []string, rawOp string) []string {
+	if len(path) > 0 {
+		return path
+	}
+	if strings.TrimSpace(rawOp) == "" {
+		return nil
+	}
+	trimmed := strings.TrimPrefix(strings.TrimSpace(rawOp), "/")
+	return strings.Fields(trimmed)
 }
 
 func (s *Server) sessionTargetCapFloor(method string, raw json.RawMessage) tlsca.Cap {

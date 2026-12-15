@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -173,6 +174,9 @@ func TestResolveSurfaceMatrix(t *testing.T) {
 				if err == nil || !strings.Contains(err.Error(), tc.errContains) {
 					t.Fatalf("ResolveSurface error = %v, want substring %q", err, tc.errContains)
 				}
+				if strings.Contains(err.Error(), "brew install --cask") {
+					t.Fatalf("ResolveSurface error referenced nonexistent Homebrew cask: %v", err)
+				}
 				return
 			}
 			if err != nil {
@@ -243,4 +247,27 @@ func TestBuildDesktopArgs(t *testing.T) {
 			t.Fatalf("got %v, want %v", got, want)
 		}
 	})
+}
+
+func TestResolveSurfaceMissingGUIGuidance(t *testing.T) {
+	t.Parallel()
+
+	_, err := launcher.ResolveSurface(false, true, "", "", launcher.EnvProbe{
+		IsSSH:         false,
+		HasDisplay:    true,
+		DesktopBinary: "",
+	})
+	if err == nil {
+		t.Fatal("expected error when --gui is requested without desktop binary")
+	}
+	msg := err.Error()
+	if strings.Contains(msg, "brew install --cask") {
+		t.Fatalf("unexpected Homebrew cask instruction in error: %q", msg)
+	}
+	if !strings.Contains(msg, "--tui") {
+		t.Fatalf("expected --tui fallback hint in error: %q", msg)
+	}
+	if runtime.GOOS == "darwin" && (!strings.Contains(msg, "Sagittarius.app") || !strings.Contains(msg, "make desktop-app")) {
+		t.Fatalf("expected Sagittarius.app / make desktop-app hint on darwin, got: %q", msg)
+	}
 }

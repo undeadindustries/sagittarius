@@ -11,7 +11,7 @@ The table lists interactive shortcuts, headless flags, and the slash commands fo
 | **Interaction mode** (agent / plan / ask / debug) | `Shift+Tab` (cycle), `Alt+1` … `Alt+4` (direct), `Ctrl+Shift+M` (cycle alias); or `/mode`, `/modes` | `--mode` (`agent`, `plan`, `ask`, `debug`) |
 | **Model** (pick or cycle active set) | `Ctrl+/` (forward), `Ctrl+Shift+P` (back); or `/model`, `/models` | `-m`, `--model <id>` (pins the model for this run and disables mode-based model routing) |
 | **Tool approval** (confirm or auto-run tools) | Tool cards: Allow once / session / deny. `Alt+Y` turns yolo on or off for this session (off restores the mode you started with). The footer shows the policy. | `--approval-mode` (`default`, `autoEdit`, `yolo`); `-y`, `--yolo` (shorthand for yolo, not combinable with `--approval-mode`) |
-| **Reasoning effort** | `Alt+R` steps through the levels the current model accepts, then back to its default (this session only, shown as `effort:` in the footer) | `/reasoning <level>`; `/reasoning save <level>` keeps it |
+| **Reasoning effort** | `Alt+R` steps through the levels the current model accepts, then back to its default, and saves the choice globally per model (shown as `effort:` in the footer) | `/reasoning <level>` (also `/reasoning save <level>`) |
 | **Thinking / reasoning box** | `Ctrl+T` (persists `ui.showThinking`) | None (use `/settings` or per-model `showThinking` in `/models`) |
 | **Export last provider request** | `Ctrl+Shift+D`; or `/chat debug` (works while a turn is running) | None |
 | **Color theme** | `Alt+T` (persists `ui.theme`) | `/theme` (no startup flag) |
@@ -25,7 +25,7 @@ The table lists interactive shortcuts, headless flags, and the slash commands fo
 | **Non-interactive turn** | None | `-p`, `--prompt <text>` (also accepts a single positional argument) |
 | **Headless output shape** | None | `--output-format` (`text`, `json`, `stream-json`) |
 | **Slash command (no TTY)** | None | `--slash "<command>"` (for example `--slash "/diff"`, mutually exclusive with `-p`) |
-| **Resume session** | `/resume`, `/chat resume` | `--resume`, `-r` (id, index, or `latest`) |
+| **Resume session** | `/chat resume` opens the interactive picker (`/resume` lists saved sessions) | `--resume`, `-r` (id, index, or `latest`) |
 | **List / delete sessions** | None | `--list-sessions`; `--delete-session` (id or index) |
 | **Debug logging** | None | `--debug`, `-d` (writes to `~/.sagittarius/logs/sagittarius.log` in the TUI) |
 | **Full chat transcript for bug reports** | None | `--log-verbose` (every request, response, and tool result goes to `~/.sagittarius/logs/chat-verbose-<session>.log`, with or without `--debug`) |
@@ -102,8 +102,8 @@ The thinking box is off by default. These controls turn it on:
 
 Not every provider sends readable reasoning text, even when the box is on:
 
-- **OpenRouter** and **OpenAI Responses** (`openai-responses` wire format) can stream reasoning into the box.
-- **Gemini native** does not send readable reasoning. It sends only opaque `thoughtSignature` bytes, which tool loops need.
+- **OpenRouter**, **Anthropic**, and **OpenAI Responses** (`openai-responses` wire format) can stream reasoning into the box.
+- **Gemini native** (`gemini-apikey` and `gemini-vertex`) streams readable thoughts when the thinking box is active (`IncludeThoughts`), alongside the opaque `thoughtSignature` bytes preserved for tool loops.
 - **OpenAI Chat** and local vLLM endpoints usually send answer text only, unless the model has a separate reasoning field.
 
 When the box is on and the model supports reasoning, you can see "Listening for reasoning from the model." before the first tokens arrive.
@@ -113,7 +113,7 @@ When the box is on and the model supports reasoning, you can see "Listening for 
 - `Shift+Tab` or `Ctrl+Shift+M` cycles the modes in order: agent, plan, ask, debug.
 - `Alt+1` … `Alt+4` (or the macOS Option keys) selects agent, plan, ask, or debug directly.
 - `Ctrl+/` and `Ctrl+Shift+P` cycle the active models forward and back.
-- `Alt+R` (or `Option+R`) steps the reasoning effort for the current model. The level lasts for this session and resets when you switch models. `/reasoning save` keeps a level.
+- `Alt+R` (or `Option+R`) steps and saves the reasoning effort globally for the current model (`providers.<id>.models.<model>.reasoningEffort`). Switching models and returning or restarting restores each model's choice. `/reasoning <level>` sets a specific level directly.
 - `/mode`, `/model`, and `/modes` open the full pickers and override editors.
 
 Every dialog that saves settings shows a `Save to:` line under its title. Press `Tab` to switch it between Global and Project. `/model`, `/modes`, and `/subagents` open on Project. `/settings`, `/providers`, and `/models` open on Global. `/model --project provider/model` saves for one project without the picker. API keys, provider URLs, and provider definitions are always global, so a project file cannot send your requests to a different endpoint. See [home-directory.md](home-directory.md).

@@ -1,6 +1,6 @@
-# Remote Workspaces Over SSH
+# Remote Workspaces Over SSH and Google Cloud IAP
 
-Sagittarius can work on repositories hosted on remote Linux or macOS machines over standard OpenSSH. By default, the agent loop, provider credentials, session transcripts, and undo snapshots stay on your client machine while file, search, symbol, and PTY shell tools run on the remote host ("brain local, hands remote").
+Sagittarius can work on repositories hosted on remote Linux or macOS machines over standard OpenSSH or native Google Cloud IAP TCP forwarding. By default, the agent loop, provider credentials, session transcripts, and undo snapshots stay on your client machine while file, search, symbol, and PTY shell tools run on the remote host ("brain local, hands remote").
 
 If you need to reach a daemon from a client without OpenSSH, see the opt-in [TCP + mTLS daemon listener](tcp-listener.md) (off by default).
 
@@ -94,11 +94,43 @@ SAGITTARIUS_SESSION_ID=deploy-1 sagittarius --ssh buildbox:/srv/app --slash "/di
 SAGITTARIUS_SESSION_ID=deploy-1 sagittarius --ssh buildbox:/srv/app --slash "/undo"
 ```
 
-macOS Desktop app (`Sagittarius.app`):
+Desktop GUI (macOS, Linux, and Windows):
 
-- Click the host selector in the top-left sidebar header (`Local` by default) to add, test, or provision an SSH host.
-- Select the remote host, then click **Open Project** or **New...** to browse remote directories over SSH without blocking the UI.
+- Click the host selector in the top-left sidebar header (`Local` by default) to add, test, or provision an OpenSSH or Google Cloud IAP host (or import a `compute.ini` file).
+- Select the remote host, then click **Open Project** or **New...** to browse remote directories without blocking the UI.
 - Or hand off directly from a terminal: `sagittarius --gui --ssh buildbox:/srv/app`.
+
+## Google Cloud IAP TCP Forwarding (`transport: "gcp-iap"`)
+
+Sagittarius includes a built-in Google Cloud Identity-Aware Proxy (IAP) v4 WebSocket tunnel and in-process SSH client for Compute Engine VMs without public IP addresses. No external `gcloud` proxy subprocess is needed at connection time.
+
+Save an IAP host profile (zone is optional and auto-discovered when omitted):
+
+```bash
+sagittarius remote add dev-vm --iap --project my-gcp-project --instance dev-vm --zone us-central1-a --default-root /srv/app
+sagittarius remote test dev-vm
+```
+
+Connect ad-hoc without saving a profile first using an `iap://` target (`iap://[account@]project/[zone/]instance:/abs/path`):
+
+```bash
+sagittarius --ssh iap://my-gcp-project/us-central1-a/dev-vm:/srv/app
+sagittarius --ssh iap://alice@example.com@my-gcp-project/dev-vm:/srv/app
+```
+
+Import `[instance]` sections (`project`, `zone`, `username`, `connection=iap`, `ssh_user`, `default_root`) from an existing `compute.ini` file:
+
+```bash
+sagittarius remote import-compute-ini ~/compute.ini --dry-run
+sagittarius remote import-compute-ini ~/compute.ini
+```
+
+Store or clear Google Cloud credentials JSON (`authorized_user` or `service_account`) in secure storage for a named Google account (otherwise IAP uses `credentialsFile` or Application Default Credentials, and provisions ephemeral OS Login SSH keys automatically unless `--ssh-user` overrides OS Login):
+
+```bash
+sagittarius remote gcp-auth alice@example.com --file ~/adc.json
+sagittarius remote gcp-auth alice@example.com --clear
+```
 
 ## Settings Precedence and Placement Rules
 
@@ -119,7 +151,7 @@ Remote `~/.sagittarius/settings.json` is never read in brain-local mode. Project
 | Project hooks (`<repo>/.sagittarius/settings.json`) | Remote host (`ToolHost`) | Always runs on remote host |
 | Global hooks (`~/.sagittarius/settings.json`) | Client machine | Set `"runsOn": "host"` on the hook entry |
 | Stdio MCP servers | Client machine | Set `"runsOn": "host"` on the server entry |
-| HTTP / SSE MCP servers | Client machine | Client-only in Phase 4 |
+| HTTP / SSE MCP servers | Client machine | Client-only (`runsOn: "host"` applies to stdio servers only) |
 | Workspace skills (`<repo>/.agents/skills/`, `.sagittarius/skills/`) | Remote host | Discovered directly from remote repo |
 | Global skills (`~/.sagittarius/skills/`, `~/.agents/skills/`) | Synced on `activate_skill` | Staged to remote `~/.sagittarius/cache/skills/<name>-<sha256>/` (16 MiB cap) |
 
@@ -141,12 +173,26 @@ Host profiles live under top-level `remoteHosts` in your client global `~/.sagit
       "brainRemote": {
         "enabled": false
       }
+    },
+    "dev-vm": {
+      "transport": "gcp-iap",
+      "iap": {
+        "project": "my-gcp-project",
+        "zone": "us-central1-a",
+        "instance": "dev-vm",
+        "account": "alice@example.com",
+        "nic": "nic0"
+      },
+      "defaultRoot": "/srv/app",
+      "provisioning": "ask"
     }
   }
 }
 ```
 
-- `ssh`: OpenSSH destination (`user@host` or `~/.ssh/config` alias). Must not start with `-` or contain whitespace.
+- `transport`: `"ssh"` (default) or `"gcp-iap"`.
+- `ssh`: OpenSSH destination (`user@host` or `~/.ssh/config` alias) when `transport` is `"ssh"`. Must not start with `-` or contain whitespace.
+- `iap`: Google Cloud IAP target block when `transport` is `"gcp-iap"` (`project`, `instance`, optional `zone`, `account`, `sshUser`, `nic`, and `credentialsFile`).
 - `port`: Optional SSH port (`1` to `65535`).
 - `defaultRoot`: Default absolute remote directory when `--ssh <id>` omits `:/abs/path`.
 - `proxyPath`: Optional absolute path to `sagittarius` on the remote host, or `local:/abs/path` for local dev uploads.

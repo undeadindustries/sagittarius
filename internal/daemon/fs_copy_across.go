@@ -179,23 +179,34 @@ func (s *Server) execFSCopyAcross(
 	s.maybeScheduleTrashSweep(in.SrcRef, srcWS.Key(), srcWS.Root)
 	s.maybeScheduleTrashSweep(in.DstRef, dstWS.Key(), dstWS.Root)
 
-	srcBackend, err := fsservice.OpenLocal(srcWS.Root, nil)
-	if err != nil {
-		return nil, err
-	}
-	defer func() {
-		// Best-effort descriptor close on handler exit.
-		_ = srcBackend.Close()
-	}()
+	srcProjDir := s.resolveProjectDirName(srcWS.Key())
+	dstProjDir := s.resolveProjectDirName(dstWS.Key())
 
-	dstBackend, err := fsservice.OpenLocal(dstWS.Root, nil)
+	srcBackendIface, err := fsservice.OpenLocalWithDir(srcWS.Root, srcProjDir, nil)
 	if err != nil {
 		return nil, err
 	}
 	defer func() {
 		// Best-effort descriptor close on handler exit.
-		_ = dstBackend.Close()
+		_ = srcBackendIface.Close()
 	}()
+	srcBackend, ok := srcBackendIface.(*fsservice.LocalBackend)
+	if !ok {
+		return nil, &jsonrpc.RPCError{Code: jsonrpc.ErrInternal, Message: "unexpected local source backend type"}
+	}
+
+	dstBackendIface, err := fsservice.OpenLocalWithDir(dstWS.Root, dstProjDir, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		// Best-effort descriptor close on handler exit.
+		_ = dstBackendIface.Close()
+	}()
+	dstBackend, ok := dstBackendIface.(*fsservice.LocalBackend)
+	if !ok {
+		return nil, &jsonrpc.RPCError{Code: jsonrpc.ErrInternal, Message: "unexpected local destination backend type"}
+	}
 
 	srcRoot, err := os.OpenRoot(srcBackend.Root())
 	if err != nil {
@@ -215,7 +226,7 @@ func (s *Server) execFSCopyAcross(
 		_ = dstRoot.Close()
 	}()
 
-	return s.runLocalCopyAcross(ctx, in, srcBackend, dstBackend, srcRoot, dstRoot, opts)
+	return s.runLocalCopyAcross(ctx, in, srcBackend, dstBackend, srcRoot, dstRoot, srcProjDir, dstProjDir, opts)
 }
 
 func (s *Server) runLocalCopyAcross(
@@ -223,6 +234,7 @@ func (s *Server) runLocalCopyAcross(
 	in protocol.FSCopyAcrossParams,
 	srcBackend, dstBackend *fsservice.LocalBackend,
 	srcRoot, dstRoot *os.Root,
+	srcProjDir, dstProjDir string,
 	opts copyAcrossOptions,
 ) (*protocol.FSCopyAcrossResult, error) {
 	mode := strings.ToLower(strings.TrimSpace(in.Mode))
@@ -238,7 +250,7 @@ func (s *Server) runLocalCopyAcross(
 	}
 
 	windowsHost := runtime.GOOS == "windows"
-	srcPaths, err := cleanAndDedupeCopySrcPaths(in.SrcPaths, srcBackend.Root(), srcRoot, windowsHost)
+	srcPaths, err := cleanAndDedupeCopySrcPaths(in.SrcPaths, srcBackend.Root(), srcRoot, windowsHost, srcProjDir)
 	if err != nil {
 		return nil, err
 	}
@@ -246,7 +258,7 @@ func (s *Server) runLocalCopyAcross(
 		return nil, &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: "at least one source path is required"}
 	}
 
-	dstDir, err := fsservice.CleanRelPath(in.DstDir, true, windowsHost)
+	dstDir, err := fsservice.CleanRelPathFor(in.DstDir, true, windowsHost, dstProjDir)
 	if err != nil {
 		return nil, err
 	}
@@ -254,7 +266,7 @@ func (s *Server) runLocalCopyAcross(
 		if err := rejectSymlinkAncestors(dstRoot, dstDir); err != nil {
 			return nil, err
 		}
-		if err := checkProtectedCopyPath(dstBackend.Root(), dstDir); err != nil {
+		if err := checkProtectedCopyPath(dstBackend.Root(), dstDir, dstProjDir); err != nil {
 			return nil, err
 		}
 		if fi, lErr := dstRoot.Lstat(filepath.FromSlash(dstDir)); lErr == nil {
@@ -282,7 +294,7 @@ func (s *Server) runLocalCopyAcross(
 	}
 
 	// Phase 1: Plan the transfer, skipping symlinks and enforcing entry/byte caps.
-	plan, err := planLocalCopyAcross(ctx, srcRoot, srcPaths, opts)
+	plan, err := planLocalCopyAcross(ctx, srcRoot, srcPaths, srcProjDir, opts)
 	if err != nil {
 		return nil, err
 	}
@@ -322,7 +334,7 @@ func (s *Server) runLocalCopyAcross(
 	}
 	for i, r := range plan.roots {
 		dp := joinCopyRel(dstDir, r.name)
-		if err := checkProtectedCopyPath(dstBackend.Root(), dp); err != nil {
+		if err := checkProtectedCopyPath(dstBackend.Root(), dp, dstProjDir); err != nil {
 			return nil, err
 		}
 		topDests[i] = dp
@@ -497,7 +509,7 @@ func (s *Server) runLocalCopyAcross(
 				taken[strings.ToLower(newName)] = true
 				dstRel = joinCopyRel(dstDir, newName)
 				claimedDst[copyAcrossDestKey(dstRel)] = struct{}{}
-				if pErr := checkProtectedCopyPath(dstBackend.Root(), dstRel); pErr != nil {
+				if pErr := checkProtectedCopyPath(dstBackend.Root(), dstRel, dstProjDir); pErr != nil {
 					res.Errors = append(res.Errors, fmt.Sprintf("%s: %v", root.srcRel, pErr))
 					continue
 				}
@@ -587,7 +599,7 @@ func (s *Server) runLocalCopyAcross(
 			if root.isDir {
 				fileDst = joinCopyRel(dstRel, f.subRel)
 			}
-			if pErr := checkProtectedCopyPath(dstBackend.Root(), fileDst); pErr != nil {
+			if pErr := checkProtectedCopyPath(dstBackend.Root(), fileDst, dstProjDir); pErr != nil {
 				rootFailed = true
 				res.Errors = append(res.Errors, fmt.Sprintf("%s: %v", f.srcRel, pErr))
 				if !root.isDir {
@@ -697,6 +709,7 @@ func planLocalCopyAcross(
 	ctx context.Context,
 	srcRoot *os.Root,
 	srcPaths []string,
+	srcProjDir string,
 	opts copyAcrossOptions,
 ) (*localCopyPlan, error) {
 	plan := &localCopyPlan{}
@@ -749,7 +762,10 @@ func planLocalCopyAcross(
 				return err
 			}
 			name := de.Name()
-			if fsservice.ShouldSkipListingEntry(dirRel, name) {
+			if fsservice.ShouldSkipListingEntryFor(dirRel, name, srcProjDir) {
+				if !strings.HasPrefix(strings.ToLower(name), ".sag-tmp-") {
+					root.hasSkippedSymlinks = true
+				}
 				continue
 			}
 			childRel := dirRel + "/" + name
@@ -1038,11 +1054,11 @@ func copyAcrossDestKey(rel string) string {
 	return rel
 }
 
-func cleanAndDedupeCopySrcPaths(rawPaths []string, absRoot string, srcRoot *os.Root, windowsHost bool) ([]string, error) {
+func cleanAndDedupeCopySrcPaths(rawPaths []string, absRoot string, srcRoot *os.Root, windowsHost bool, projDir string) ([]string, error) {
 	out := make([]string, 0, len(rawPaths))
 	seen := make(map[string]bool, len(rawPaths))
 	for _, raw := range rawPaths {
-		rel, err := fsservice.CleanRelPath(raw, false, windowsHost)
+		rel, err := fsservice.CleanRelPathFor(raw, false, windowsHost, projDir)
 		if err != nil {
 			return nil, err
 		}
@@ -1051,7 +1067,7 @@ func cleanAndDedupeCopySrcPaths(rawPaths []string, absRoot string, srcRoot *os.R
 				return nil, err
 			}
 		}
-		if err := checkProtectedCopyPath(absRoot, rel); err != nil {
+		if err := checkProtectedCopyPath(absRoot, rel, projDir); err != nil {
 			return nil, err
 		}
 		if seen[rel] {
@@ -1063,15 +1079,15 @@ func cleanAndDedupeCopySrcPaths(rawPaths []string, absRoot string, srcRoot *os.R
 	return out, nil
 }
 
-func checkProtectedCopyPath(absRoot, rel string) error {
-	if fsservice.IsProtectedMutationRel(rel) {
+func checkProtectedCopyPath(absRoot, rel, projDir string) error {
+	if fsservice.IsProtectedMutationRelFor(rel, projDir) {
 		return &jsonrpc.RPCError{
 			Code:    protocol.ErrCodeFSProtected,
 			Message: fmt.Sprintf("%s is a protected path and cannot be modified", rel),
 		}
 	}
 	abs := filepath.Join(absRoot, filepath.FromSlash(rel))
-	if tools.IsProtectedEditPath(absRoot, abs, nil) {
+	if tools.IsProtectedEditPathFor(absRoot, abs, projDir, nil) {
 		return &jsonrpc.RPCError{
 			Code:    protocol.ErrCodeFSProtected,
 			Message: fmt.Sprintf("%s is a protected path and cannot be modified", rel),

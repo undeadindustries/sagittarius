@@ -817,3 +817,145 @@ func TestFSCopyAcrossDuplicateSourceBasenamesCutMode(t *testing.T) {
 		}
 	})
 }
+
+func TestFSCopyAcrossCustomProjectDirProtectionAndTrash(t *testing.T) {
+	_, cli, srcDir, dstDir := setupCopyAcrossTestServer(t)
+
+	// Configure custom paths.projectDir = ".agent" globally (applies to both workspaces).
+	if _, err := cli.SettingsSet(t.Context(), protocol.SettingsSetParams{
+		Scope: "global",
+		Key:   "paths.projectDir",
+		Value: ".agent",
+	}); err != nil {
+		t.Fatalf("SettingsSet(paths.projectDir=.agent): %v", err)
+	}
+
+	if err := os.MkdirAll(filepath.Join(srcDir, ".agent", "trash"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(srcDir, ".agent", "snapshots"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(srcDir, ".agent", "trash", "t1"), []byte("secret-trash"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(srcDir, ".agent", "snapshots", "s1"), []byte("secret-snap"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(srcDir, "doc.txt"), []byte("incoming-v2"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dstDir, "doc.txt"), []byte("original-v1"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	protectedCases := []struct {
+		name   string
+		params protocol.FSCopyAcrossParams
+	}{
+		{
+			name: "copy from .agent/trash rejected",
+			params: protocol.FSCopyAcrossParams{
+				SrcRef:   protocol.FSRef{Root: srcDir},
+				SrcPaths: []string{".agent/trash/t1"},
+				DstRef:   protocol.FSRef{Root: dstDir},
+				Mode:     "copy",
+			},
+		},
+		{
+			name: "cut from .agent/snapshots rejected",
+			params: protocol.FSCopyAcrossParams{
+				SrcRef:   protocol.FSRef{Root: srcDir},
+				SrcPaths: []string{".agent/snapshots/s1"},
+				DstRef:   protocol.FSRef{Root: dstDir},
+				Mode:     "cut",
+			},
+		},
+		{
+			name: "copy into .agent/trash rejected",
+			params: protocol.FSCopyAcrossParams{
+				SrcRef:   protocol.FSRef{Root: srcDir},
+				SrcPaths: []string{"doc.txt"},
+				DstRef:   protocol.FSRef{Root: dstDir},
+				DstDir:   ".agent/trash",
+				Mode:     "copy",
+			},
+		},
+		{
+			name: "copy into .agent/snapshots rejected",
+			params: protocol.FSCopyAcrossParams{
+				SrcRef:   protocol.FSRef{Root: srcDir},
+				SrcPaths: []string{"doc.txt"},
+				DstRef:   protocol.FSRef{Root: dstDir},
+				DstDir:   ".agent/snapshots",
+				Mode:     "copy",
+			},
+		},
+	}
+
+	for _, tc := range protectedCases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := cli.FSCopyAcross(t.Context(), tc.params)
+			if !client.IsRPCErrorCode(err, protocol.ErrCodeFSProtected) {
+				t.Fatalf("got err=%v, want RPC code %d (ErrCodeFSProtected)", err, protocol.ErrCodeFSProtected)
+			}
+		})
+	}
+
+	// Replace dstDir/doc.txt: replaced file must land in dstDir/.agent/trash,
+	// appear in fs/trashList, and be restorable via fs/restore.
+	res, err := cli.FSCopyAcross(t.Context(), protocol.FSCopyAcrossParams{
+		SrcRef:         protocol.FSRef{Root: srcDir},
+		SrcPaths:       []string{"doc.txt"},
+		DstRef:         protocol.FSRef{Root: dstDir},
+		Mode:           "copy",
+		ConflictPolicy: "replace",
+	})
+	if err != nil {
+		t.Fatalf("FSCopyAcross(replace): %v", err)
+	}
+	if len(res.ReplacedItems) != 1 || res.ReplacedItems[0].TrashID == "" {
+		t.Fatalf("expected 1 ReplacedItem with TrashID, got %+v", res.ReplacedItems)
+	}
+	trashID := res.ReplacedItems[0].TrashID
+
+	if _, err := os.Stat(filepath.Join(dstDir, ".agent", "trash", trashID)); err != nil {
+		t.Fatalf("expected trashed item under %s/.agent/trash/%s: %v", dstDir, trashID, err)
+	}
+	if _, err := os.Stat(filepath.Join(dstDir, ".sagittarius", "trash")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("did not expect default .sagittarius/trash when projectDir=.agent, err=%v", err)
+	}
+
+	listRes, err := cli.FSTrashList(t.Context(), protocol.FSTrashListParams{
+		Ref: protocol.FSRef{Root: dstDir},
+	})
+	if err != nil {
+		t.Fatalf("FSTrashList: %v", err)
+	}
+	foundInList := false
+	for _, item := range listRes.Items {
+		if item.TrashID == trashID && item.Path == "doc.txt" {
+			foundInList = true
+			break
+		}
+	}
+	if !foundInList {
+		t.Fatalf("trashID %q not visible in fs/trashList: %+v", trashID, listRes.Items)
+	}
+
+	restoreRes, err := cli.FSRestore(t.Context(), protocol.FSRestoreParams{
+		Ref:       protocol.FSRef{Root: dstDir},
+		TrashIDs:  []string{trashID},
+		Overwrite: true,
+	})
+	if err != nil {
+		t.Fatalf("FSRestore: %v", err)
+	}
+	if len(restoreRes.Conflicts) != 0 || len(restoreRes.Restored) != 1 {
+		t.Fatalf("FSRestore unexpected result: %+v", restoreRes)
+	}
+	restored, err := os.ReadFile(filepath.Join(dstDir, "doc.txt"))
+	if err != nil || string(restored) != "original-v1" {
+		t.Fatalf("doc.txt after fs/restore = (%q, %v), want original-v1", restored, err)
+	}
+}

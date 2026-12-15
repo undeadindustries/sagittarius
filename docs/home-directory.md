@@ -17,8 +17,8 @@ feature is used, matching the fork's behavior.
 If you launch the TUI with no active provider or no API key for the active
 provider, Sagittarius opens a first-run setup overlay instead of exiting:
 
-1. Choose **Gemini**, **OpenRouter**, or a **custom OpenAI-compatible** endpoint.
-2. Enter your API key (and base URL for custom endpoints).
+1. Choose **Gemini** (API key), **Google Cloud Vertex AI** (pay-as-you-go), **Google Gemini Enterprise** (per-seat Standard or Plus license), a **vendor preset** (OpenAI, OpenAI Responses, OpenRouter, Anthropic, DeepSeek, xAI, Groq, Mistral, and others), or a **custom OpenAI-compatible** endpoint.
+2. Enter your credentials or project details (API key, service-account key or ADC project for Vertex AI, project/location/engine for Gemini Enterprise, or base URL for custom endpoints).
 3. Pick a starting model from a live discovery list.
 
 Completing the wizard writes `settings.json`, stores credentials, and switches
@@ -92,10 +92,10 @@ When you save `paths.globalDir`:
    entries from another tool) merge cleanly file by file.
 2. All global Sagittarius files (`settings.json`, `AGENTS.md`, `MEMORY.md`,
    `skills/`, `agents/`, `prompts/`, `extensions/`, `projects.json`, `tmp/`,
-   `history/`, `logs/`, `ssh/`, `client-tls/`, `desktop-ui.json`,
-   `composer-drafts/`, `hot-exit/`, `sagittarius-credentials.json`,
-   `hooks-trust.json`, `bin/`, `cache/`) move to the new folder. Any mid-move
-   failure rolls back every completed move.
+   `history/`, `logs/`, `ssh/`, `daemon/tls/`, `client-tls/`, `desktop-ui.json`,
+   `desktop-backups/`, `composer-drafts/`, `tui-drafts/`,
+   `sagittarius-credentials.json`, `trusted_hooks.json`, `bin/`, `cache/`) move
+   to the new folder. Any mid-move failure rolls back every completed move.
 3. Sagittarius writes a small bootstrap pointer at `~/.sagittarius/home.json`
    recording `globalDir` and the exact `managedEntries` it moved in. CLI runs,
    the daemon, and `Sagittarius.app` read `home.json` on startup to locate the

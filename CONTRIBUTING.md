@@ -11,7 +11,7 @@ workflow for this Go project.
 
 ## Development setup
 
-1. Install Go **1.26.4+** from [go.dev/dl](https://go.dev/dl/).
+1. Install Go **1.27.4+** from [go.dev/dl](https://go.dev/dl/).
 2. Clone the repository and enter the project root.
 3. Build and verify:
 
@@ -40,7 +40,7 @@ workflow for this Go project.
 
 - Idiomatic Go: explicit error handling, `context.Context` on I/O, minimal dependencies.
 - `gofmt` / `goimports` on all Go files.
-- Structured logging via `log/slog` in libraries — no `fmt.Println` in library code.
+- Structured logging via `log/slog` in libraries: no `fmt.Println` in library code.
 - GoDoc comments on exported symbols.
 
 ## Pull request review
@@ -64,8 +64,8 @@ To create a new release:
    ```bash
    git push origin v0.1.0
    ```
-3. The Release GitHub Actions workflow will automatically run, compile the binaries for all target platforms, and publish a draft release on GitHub.
-4. Review the drafted release, verify the checksums, and publish it when ready.
+3. The Release GitHub Actions workflow runs tests, builds CLI and desktop binaries for all target platforms with GoReleaser, and publishes a live GitHub Release (`draft: false`).
+4. Verify the published release assets and SHA-256 checksums on GitHub Releases.
 
 ## License
 

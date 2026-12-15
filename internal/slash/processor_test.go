@@ -581,6 +581,10 @@ func TestHelpListsCommands(t *testing.T) {
 		"/mode show",
 		"List slash commands",
 		"!<command>",
+		"@skill:<name>",
+		"Alt+R",
+		"Alt+Y",
+		"Ctrl+X",
 	}
 	for _, want := range checks {
 		if !strings.Contains(help, want) {

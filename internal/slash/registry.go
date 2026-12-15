@@ -134,8 +134,10 @@ func (r *Registry) RenderHelp() string {
 		"run a shell command here; output is not sent to the model. Tab types into it")
 	fmt.Fprintf(&b, "  %-28s %s\n", "@path/to/file",
 		"reference a file; its contents are sent to the model (tab to autocomplete)")
+	fmt.Fprintf(&b, "  %-28s %s\n", "@skill:<name>",
+		"load a skill's instructions for this message (tab to autocomplete)")
 	fmt.Fprintf(&b, "  %-28s %s\n", "Web Tools",
-		"google_web_search and web_fetch are available for any model (Gemini, Brave, or DuckDuckGo)")
+		"google_web_search and web_fetch are available for any model (Gemini, Vertex AI, Gemini Enterprise, Brave, or DuckDuckGo)")
 
 	b.WriteString("\nKeyboard shortcuts:\n\n")
 	fmt.Fprintf(&b, "  %-28s %s\n", "Alt+1..4 (or ⌥+1..4)", "Switch mode (agent/plan/ask/debug)")
@@ -143,11 +145,14 @@ func (r *Registry) RenderHelp() string {
 	fmt.Fprintf(&b, "  %-28s %s\n", "Ctrl+Shift+M", "Cycle mode (alias of Shift+Tab)")
 	fmt.Fprintf(&b, "  %-28s %s\n", "Ctrl+/", "Cycle active models forward")
 	fmt.Fprintf(&b, "  %-28s %s\n", "Ctrl+Shift+P", "Cycle active models backward")
+	fmt.Fprintf(&b, "  %-28s %s\n", "Alt+R (or ⌥+R)", "Cycle and save reasoning effort for active model")
+	fmt.Fprintf(&b, "  %-28s %s\n", "Alt+Y (or ⌥+Y)", "Toggle yolo tool approval for this session")
 	fmt.Fprintf(&b, "  %-28s %s\n", "Alt+T (or ⌥+T)", "Cycle color theme (default ↔ greyscale)")
 	fmt.Fprintf(&b, "  %-28s %s\n", "Alt+M (or ⌥+M)", "Toggle mouse mode (wheel scroll, drag-to-copy)")
 	fmt.Fprintf(&b, "  %-28s %s\n", "Ctrl+T", "Toggle thinking box")
 	fmt.Fprintf(&b, "  %-28s %s\n", "Ctrl+Shift+D", "Export last provider request (/chat debug)")
 	fmt.Fprintf(&b, "  %-28s %s\n", "Ctrl+O", "Expand/collapse pasted text in place")
+	fmt.Fprintf(&b, "  %-28s %s\n", "Ctrl+X", "Cancel selected subagent in a task group")
 	fmt.Fprintf(&b, "  %-28s %s\n", "Ctrl+B", "Open background process viewer")
 	fmt.Fprintf(&b, "  %-28s %s\n", "PgUp/PgDn, Shift+Up/Down", "Scroll conversation")
 	fmt.Fprintf(&b, "  %-28s %s\n", "Esc / Ctrl+C", "Cancel turn / Quit")

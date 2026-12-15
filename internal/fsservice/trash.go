@@ -197,16 +197,6 @@ func (b *LocalBackend) Trash(ctx context.Context, in protocol.FSTrashParams) (*p
 			return nil, mapFSError("trash", p.rel, mErr)
 		}
 
-		payloadOS := toOSRel(bucketRel + "/" + trashPayloadName)
-		if rErr := b.osRoot.Rename(p.srcOS, payloadOS); rErr != nil {
-			_ = b.osRoot.RemoveAll(bucketOS)
-			rollbackMoved()
-			if isCrossDeviceErr(rErr) {
-				return nil, rpcErr(protocol.ErrCodeFSTrashUnavailable, fmt.Sprintf("trash %s: item sits on a separate filesystem; confirm permanent delete", p.rel))
-			}
-			return nil, mapFSError("trash", p.rel, rErr)
-		}
-
 		manifest := trashManifest{
 			Version:   1,
 			TrashID:   tid,
@@ -215,14 +205,27 @@ func (b *LocalBackend) Trash(ctx context.Context, in protocol.FSTrashParams) (*p
 			Bytes:     p.sizeBytes,
 			DeletedAt: time.Now().UTC().Format(time.RFC3339Nano),
 		}
-		rawManifest, _ := json.Marshal(manifest)
+		rawManifest, mErr := json.Marshal(manifest)
+		if mErr != nil {
+			_ = b.osRoot.RemoveAll(bucketOS)
+			rollbackMoved()
+			return nil, rpcErr(jsonrpc.ErrInternal, mErr.Error())
+		}
 		manifestOS := toOSRel(bucketRel + "/" + trashManifestName)
-		if wErr := b.osRoot.WriteFile(manifestOS, rawManifest, 0o600); wErr != nil {
-			// Roll back rename so an item never sits in trash without a manifest.
-			_ = b.osRoot.Rename(payloadOS, p.srcOS)
+		if wErr := b.atomicWriteInOSRoot(bucketRel, manifestOS, rawManifest, 0o600); wErr != nil {
 			_ = b.osRoot.RemoveAll(bucketOS)
 			rollbackMoved()
 			return nil, mapFSError("trash", p.rel, wErr)
+		}
+
+		payloadOS := toOSRel(bucketRel + "/" + trashPayloadName)
+		if rErr := b.osRoot.Rename(p.srcOS, payloadOS); rErr != nil {
+			_ = b.osRoot.RemoveAll(bucketOS)
+			rollbackMoved()
+			if isCrossDeviceErr(rErr) {
+				return nil, rpcErr(protocol.ErrCodeFSTrashUnavailable, fmt.Sprintf("trash %s: item sits on a separate filesystem; confirm permanent delete", p.rel))
+			}
+			return nil, mapFSError("trash", p.rel, rErr)
 		}
 
 		moved = append(moved, movedLocal{
@@ -471,7 +474,9 @@ func (b *LocalBackend) SweepTrash(ctx context.Context, retention time.Duration, 
 
 		var m trashManifest
 		if json.Unmarshal(rawManifest, &m) != nil {
-			_ = b.osRoot.RemoveAll(bucketOS)
+			if info, iErr := de.Info(); iErr == nil && now.Sub(info.ModTime()) > orphanGracePeriod {
+				_ = b.osRoot.RemoveAll(bucketOS)
+			}
 			continue
 		}
 		deletedTime, tErr := time.Parse(time.RFC3339Nano, m.DeletedAt)
@@ -666,16 +671,6 @@ func (b *HostBackend) Trash(ctx context.Context, in protocol.FSTrashParams) (*pr
 				rollbackMoved()
 				return nil, mapFSError("trash", p.rel, mErr)
 			}
-			payloadAbs := joinHostPath(b.windows, bucketAbs, trashPayloadName)
-			if rErr := b.host.Rename(p.srcAbs, payloadAbs); rErr != nil {
-				_ = b.removeHostTree(context.Background(), bucketAbs)
-				rollbackMoved()
-				if isCrossDeviceErr(rErr) {
-					return nil, rpcErr(protocol.ErrCodeFSTrashUnavailable, fmt.Sprintf("trash %s: item sits on a separate filesystem; confirm permanent delete", p.rel))
-				}
-				return nil, mapFSError("trash", p.rel, rErr)
-			}
-
 			manifest := trashManifest{
 				Version:   1,
 				TrashID:   tid,
@@ -684,13 +679,26 @@ func (b *HostBackend) Trash(ctx context.Context, in protocol.FSTrashParams) (*pr
 				Bytes:     p.sizeBytes,
 				DeletedAt: time.Now().UTC().Format(time.RFC3339Nano),
 			}
-			rawManifest, _ := json.Marshal(manifest)
-			manifestAbs := joinHostPath(b.windows, bucketAbs, trashManifestName)
-			if wErr := b.host.WriteFile(manifestAbs, rawManifest, 0o600); wErr != nil {
-				_ = b.host.Rename(payloadAbs, p.srcAbs)
+			rawManifest, mErr := json.Marshal(manifest)
+			if mErr != nil {
+				_ = b.removeHostTree(context.Background(), bucketAbs)
+				rollbackMoved()
+				return nil, rpcErr(jsonrpc.ErrInternal, mErr.Error())
+			}
+			if wErr := b.writeHostManifestAtomic(bucketAbs, rawManifest); wErr != nil {
 				_ = b.removeHostTree(context.Background(), bucketAbs)
 				rollbackMoved()
 				return nil, mapFSError("trash", p.rel, wErr)
+			}
+
+			payloadAbs := joinHostPath(b.windows, bucketAbs, trashPayloadName)
+			if rErr := b.host.Rename(p.srcAbs, payloadAbs); rErr != nil {
+				_ = b.removeHostTree(context.Background(), bucketAbs)
+				rollbackMoved()
+				if isCrossDeviceErr(rErr) {
+					return nil, rpcErr(protocol.ErrCodeFSTrashUnavailable, fmt.Sprintf("trash %s: item sits on a separate filesystem; confirm permanent delete", p.rel))
+				}
+				return nil, mapFSError("trash", p.rel, rErr)
 			}
 
 			moved = append(moved, movedHost{
@@ -707,6 +715,24 @@ func (b *HostBackend) Trash(ctx context.Context, in protocol.FSTrashParams) (*pr
 		}
 		return &protocol.FSTrashResult{Items: items}, nil
 	})
+}
+
+func (b *HostBackend) writeHostManifestAtomic(bucketAbs string, rawManifest []byte) error {
+	var rnd [8]byte
+	if _, err := rand.Read(rnd[:]); err != nil {
+		return err
+	}
+	tmpAbs := joinHostPath(b.windows, bucketAbs, ".sag-tmp-manifest-"+hex.EncodeToString(rnd[:]))
+	manifestAbs := joinHostPath(b.windows, bucketAbs, trashManifestName)
+	if wErr := b.host.WriteFile(tmpAbs, rawManifest, 0o600); wErr != nil {
+		_ = b.host.Remove(tmpAbs)
+		return wErr
+	}
+	if rErr := b.host.Rename(tmpAbs, manifestAbs); rErr != nil {
+		_ = b.host.Remove(tmpAbs)
+		return rErr
+	}
+	return nil
 }
 
 // Restore restores trashed items on the target Host back to their recorded paths.
@@ -912,7 +938,9 @@ func (b *HostBackend) SweepTrash(ctx context.Context, retention time.Duration, m
 			}
 			var m trashManifest
 			if json.Unmarshal(rawManifest, &m) != nil {
-				_ = b.removeHostTree(ctx, bucketAbs)
+				if info, iErr := de.Info(); iErr == nil && now.Sub(info.ModTime()) > orphanGracePeriod {
+					_ = b.removeHostTree(ctx, bucketAbs)
+				}
 				continue
 			}
 			deletedTime, tErr := time.Parse(time.RFC3339Nano, m.DeletedAt)

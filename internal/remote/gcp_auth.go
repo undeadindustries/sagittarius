@@ -3,11 +3,11 @@ package remote
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
-	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -23,11 +23,12 @@ import (
 )
 
 const (
-	gcpCloudPlatformScope = "https://www.googleapis.com/auth/cloud-platform"
-	gcpTokenRefreshSkew   = 5 * time.Minute
-	gcpGcloudTokenTTL     = 50 * time.Minute
-	gcpGcloudCmdTimeout   = 15 * time.Second
-	gcpTokenInfoBaseURL   = "https://oauth2.googleapis.com/tokeninfo"
+	gcpCloudPlatformScope   = "https://www.googleapis.com/auth/cloud-platform"
+	gcpTokenRefreshSkew     = 5 * time.Minute
+	gcpGcloudTokenTTL       = 50 * time.Minute
+	gcpGcloudCmdTimeout     = 15 * time.Second
+	gcpTokenInfoBaseURL     = "https://oauth2.googleapis.com/tokeninfo"
+	maxADCEmailCacheEntries = 64
 )
 
 type cachedGCPToken struct {
@@ -43,7 +44,7 @@ type cachedGCPToken struct {
 type GCPTokenProvider struct {
 	mu           sync.Mutex
 	cache        map[string]cachedGCPToken
-	adcEmailOnce map[string]string
+	adcEmailOnce map[[32]byte]string
 	now          func() time.Time
 	httpClient   *http.Client
 	tokenInfoURL string
@@ -82,7 +83,7 @@ func resolveStoredGCPAccount(ctx context.Context, account string) (string, error
 func NewGCPTokenProvider() *GCPTokenProvider {
 	return &GCPTokenProvider{
 		cache:          make(map[string]cachedGCPToken),
-		adcEmailOnce:   make(map[string]string),
+		adcEmailOnce:   make(map[[32]byte]string),
 		now:            time.Now,
 		httpClient:     &http.Client{Timeout: 10 * time.Second},
 		tokenInfoURL:   gcpTokenInfoBaseURL,
@@ -108,6 +109,7 @@ func (p *GCPTokenProvider) Invalidate(cfg *config.GCPIAPConfig) {
 	key := gcpTokenCacheKey(cfg)
 	p.mu.Lock()
 	delete(p.cache, key)
+	clear(p.adcEmailOnce)
 	p.mu.Unlock()
 }
 
@@ -117,6 +119,9 @@ func (p *GCPTokenProvider) Token(ctx context.Context, cfg *config.GCPIAPConfig) 
 	if cfg != nil {
 		account = strings.ToLower(strings.TrimSpace(cfg.Account))
 		credsFile = strings.TrimSpace(cfg.CredentialsFile)
+	}
+	if strings.HasPrefix(account, "-") {
+		return "", fmt.Errorf("%w: invalid gcp-iap account %q", ErrIAPAuthNonRetryable, cfg.Account)
 	}
 	cacheKey := gcpTokenCacheKey(cfg)
 
@@ -134,14 +139,18 @@ func (p *GCPTokenProvider) Token(ctx context.Context, cfg *config.GCPIAPConfig) 
 		tried []string
 	)
 
-	// 1. Explicit credentials file on host profile.
+	// 1. Explicit credentials file on host profile must fail closed instead of
+	// falling back to ambient ADC or gcloud credentials.
 	if credsFile != "" {
-		tried = append(tried, "credentialsFile")
 		tok, err = p.tokenFromFile(ctx, expandTildePath(credsFile))
-		if err == nil && tok.token != "" {
-			p.storeCache(cacheKey, tok)
-			return tok.token, nil
+		if err != nil {
+			return "", fmt.Errorf("%w: load credentials file %q: %v", ErrIAPAuthNonRetryable, credsFile, err)
 		}
+		if tok.token == "" {
+			return "", fmt.Errorf("%w: load credentials file %q: empty access token", ErrIAPAuthNonRetryable, credsFile)
+		}
+		p.storeCache(cacheKey, tok)
+		return tok.token, nil
 	}
 
 	// 2. Per-account credential JSON stored in Sagittarius's OS keychain / encrypted store.
@@ -196,10 +205,10 @@ func (p *GCPTokenProvider) Token(ctx context.Context, cfg *config.GCPIAPConfig) 
 		err = adcErr
 	}
 	if account != "" {
-		return "", fmt.Errorf("%w: no Google Cloud credentials for account %q (tried %s): %v — run `gcloud auth login %s` or configure credentialsFile",
+		return "", fmt.Errorf("%w: no Google Cloud credentials for account %q (tried %s): %v; run `gcloud auth login %s` or configure credentialsFile",
 			ErrIAPAuthNonRetryable, account, strings.Join(tried, ", "), err, account)
 	}
-	return "", fmt.Errorf("%w: no Google Cloud credentials found (tried %s): %v — run `gcloud auth application-default login`",
+	return "", fmt.Errorf("%w: no Google Cloud credentials found (tried %s): %v; run `gcloud auth application-default login`",
 		ErrIAPAuthNonRetryable, strings.Join(tried, ", "), err)
 }
 
@@ -295,18 +304,19 @@ func (p *GCPTokenProvider) resolveEmailForToken(ctx context.Context, accessToken
 	if accessToken == "" {
 		return ""
 	}
+	digest := sha256.Sum256([]byte(accessToken))
 	p.mu.Lock()
-	if email, ok := p.adcEmailOnce[accessToken]; ok {
+	if email, ok := p.adcEmailOnce[digest]; ok {
 		p.mu.Unlock()
 		return email
 	}
 	p.mu.Unlock()
 
-	u := p.tokenInfoURL + "?access_token=" + url.QueryEscape(accessToken)
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, p.tokenInfoURL, nil)
 	if err != nil {
 		return ""
 	}
+	req.Header.Set("Authorization", "Bearer "+accessToken)
 	resp, err := p.httpClient.Do(req)
 	if err != nil {
 		return ""
@@ -324,7 +334,10 @@ func (p *GCPTokenProvider) resolveEmailForToken(ctx context.Context, accessToken
 	email := strings.TrimSpace(payload.Email)
 	if email != "" {
 		p.mu.Lock()
-		p.adcEmailOnce[accessToken] = email
+		if len(p.adcEmailOnce) >= maxADCEmailCacheEntries {
+			clear(p.adcEmailOnce)
+		}
+		p.adcEmailOnce[digest] = email
 		p.mu.Unlock()
 	}
 	return email
@@ -349,6 +362,10 @@ func (s *gcpOAuthTokenSource) Token() (*oauth2.Token, error) {
 }
 
 func execGcloudAccessToken(ctx context.Context, account string) (string, error) {
+	trimmedAccount := strings.TrimSpace(account)
+	if strings.HasPrefix(trimmedAccount, "-") {
+		return "", fmt.Errorf("%w: invalid gcloud account %q", ErrIAPAuthNonRetryable, account)
+	}
 	if _, err := exec.LookPath("gcloud"); err != nil {
 		return "", fmt.Errorf("gcloud CLI not found in PATH")
 	}
@@ -356,8 +373,8 @@ func execGcloudAccessToken(ctx context.Context, account string) (string, error) 
 	defer cancel()
 
 	args := []string{"auth", "print-access-token"}
-	if strings.TrimSpace(account) != "" {
-		args = append(args, strings.TrimSpace(account))
+	if trimmedAccount != "" {
+		args = append(args, "--", trimmedAccount)
 	}
 	cmd := exec.CommandContext(cmdCtx, "gcloud", args...)
 	cmd.Env = scrubbedGcloudEnv()

@@ -270,3 +270,38 @@ func TestEnsureCLIBrainRemoteConsentUsesTargetSummary(t *testing.T) {
 		t.Fatalf("expected IAP TargetSummary in consent error, got: %v", err)
 	}
 }
+
+func TestRemoteTestInstallHintIncludesYesFlag(t *testing.T) {
+	if os.PathSeparator == '\\' {
+		t.Skip("POSIX shell stub test")
+	}
+	home := t.TempDir()
+	t.Setenv("SAGITTARIUS_HOME", home)
+	t.Setenv("SAGITTARIUS_FORCE_FILE_STORAGE", "true")
+
+	binDir := t.TempDir()
+	fakeSSH := filepath.Join(binDir, "ssh")
+	script := "#!/bin/sh\nprintf 'OS=linux\\nARCH=x86_64\\nHOME=/home/alice\\n'\n"
+	if err := os.WriteFile(fakeSSH, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	localBin := filepath.Join(t.TempDir(), "sagittarius-linux")
+	if err := os.WriteFile(localBin, []byte("binary"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if code := run([]string{"remote", "add", "devbox", "alice@buildbox", "--proxy-path", "local:" + localBin}); code != 0 {
+		t.Fatalf("remote add exited %d", code)
+	}
+
+	stdout := captureStdout(t, func() {
+		if code := run([]string{"remote", "test", "devbox"}); code != 0 {
+			t.Fatalf("remote test exited %d", code)
+		}
+	})
+	const want = "(run `sagittarius remote provision devbox --yes`)"
+	if !strings.Contains(stdout, want) {
+		t.Fatalf("remote test output missing %q:\n%s", want, stdout)
+	}
+}

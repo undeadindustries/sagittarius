@@ -88,7 +88,7 @@ jobs:
 
       - name: Package
         run: |
-          make desktop-linux-dist VERSION="${GITHUB_REF_NAME}"
+          make desktop-linux-dist VERSION="${GITHUB_REF_NAME#v}"
           (cd dist/linux && sha256sum -- * > "../SHA256SUMS-desktop-linux-${{ matrix.arch }}.txt")
 
       - name: Upload to release

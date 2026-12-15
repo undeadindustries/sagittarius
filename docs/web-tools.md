@@ -5,10 +5,10 @@ Sagittarius supports first-class web search and web fetch tools, available to ev
 ## Available Tools
 
 1. **`google_web_search`**: Searches the web for up-to-date information. It cascades across available backends:
-   - **Gemini Google Search Grounding** (preferred when a Gemini API key is configured): Returns cited prose with source links.
-   - **Brave Search API** (when a Brave key is configured — see [Brave Search API key](#brave-search-api-key)): Returns structured organic search results.
+   - **Gemini Google Search Grounding** (via **Gemini Enterprise** `:streamAssist` web grounding when `gemini-enterprise` is the active provider with `webGrounding: true`, or otherwise **Gemini API key** first, then **Google Cloud Vertex AI**, then a configured **Gemini Enterprise** provider): Returns cited prose with source links.
+   - **Brave Search API** (when a Brave key is configured, see [Brave Search API key](#brave-search-api-key)): Returns structured organic search results.
    - **DuckDuckGo Organic HTML Search** (key-free fallback): Returns organic search results without requiring any API keys.
-2. **`web_fetch`**: Fetches content from specified HTTP/HTTPS URLs. It attempts to use Gemini's `URLContext` for optimal extraction and summarization, falling back to a custom, SSRF-protected and rate-limited HTTP fetcher with heuristic HTML-to-text conversion if needed.
+2. **`web_fetch`**: Fetches content from specified HTTP/HTTPS URLs. When a Gemini API key or Vertex AI provider is configured (and `directWebFetch` is `false`), it attempts to use Gemini `URLContext` for extraction and summarization, falling back to an SSRF-protected and rate-limited Go HTTP fetcher with HTML-to-text conversion when needed.
 
 ## Configuration
 
@@ -56,7 +56,7 @@ so, because a key you store there would be shadowed and the search would keep
 using the environment value.
 
 Get a key from [Brave Search API](https://brave.com/search/api/). Without one,
-search still works — it falls back to DuckDuckGo.
+search still works because it falls back to DuckDuckGo.
 
 ## Security and Confirmation
 
@@ -69,5 +69,5 @@ search still works — it falls back to DuckDuckGo.
 
 ## Fallback Behavior
 
-- **`google_web_search`**: When a Gemini utility client is configured, searches execute via Gemini GoogleSearch grounding with citations. If no Gemini key is configured, the tool resolves a Brave key from the environment or the secure store; if present, it calls the Brave Search API. If Brave is not configured or errors, it falls back to DuckDuckGo HTML organic search.
-- **`web_fetch`**: If a Gemini API key is missing (or if `directWebFetch` is true), the tool falls back to a Go-native HTTP client. This client resolves the URL, enforces SSRF protections, handles retries with exponential backoff for rate limits (HTTP 429) and server errors (HTTP 5xx), and converts the raw HTML response into readable plain text, preserving basic hyperlinks.
+- **`google_web_search`**: When `gemini-enterprise` is the active provider (with `webGrounding` enabled), searches run through Discovery Engine `:streamAssist` (`webGroundingSpec`) so they draw on your seat license. Otherwise Sagittarius tries a Gemini API key (`gemini-apikey`), then a configured Vertex AI provider (`gemini-vertex`), and then a configured Gemini Enterprise provider (`gemini-enterprise`). If none of those Google backends is configured, the tool resolves a Brave key from `BRAVE_API_KEY` or secure storage and calls the Brave Search API, falling back to DuckDuckGo HTML organic search when Brave is unconfigured or returns an error.
+- **`web_fetch`**: If neither a Gemini API key nor Vertex AI is configured (or if `directWebFetch` is `true`), the tool falls back to a Go-native HTTP client. This client resolves the URL, enforces SSRF protections, retries HTTP 429 and 5xx responses with exponential backoff, and converts HTML into readable plain text while preserving basic hyperlinks.

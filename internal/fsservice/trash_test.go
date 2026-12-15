@@ -2,11 +2,15 @@ package fsservice_test
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"net"
 	"os"
 	"path/filepath"
 	"slices"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/undeadindustries/sagittarius/internal/fsservice"
 	"github.com/undeadindustries/sagittarius/internal/toolhost"
@@ -257,5 +261,231 @@ func TestProtectedRelHelpersCustomProjectDir(t *testing.T) {
 		if got := fsservice.ShouldSkipListingEntryFor(tc.parent, tc.name, ".agent"); got != tc.wantSkip {
 			t.Errorf("ShouldSkipListingEntryFor(%q, %q, .agent) = %v, want %v", tc.parent, tc.name, got, tc.wantSkip)
 		}
+	}
+}
+
+func TestSweepTrashHonorsOrphanGracePeriodOnCorruptManifest(t *testing.T) {
+	t.Parallel()
+
+	factories := []struct {
+		name string
+		open func(t *testing.T, root string) fsservice.Backend
+	}{
+		{
+			name: "local",
+			open: func(t *testing.T, root string) fsservice.Backend {
+				b, err := fsservice.OpenLocal(root, nil)
+				if err != nil {
+					t.Fatalf("OpenLocal: %v", err)
+				}
+				t.Cleanup(func() { _ = b.Close() })
+				return b
+			},
+		},
+		{
+			name: "host_proxy",
+			open: func(t *testing.T, root string) fsservice.Backend {
+				return openProxyHostBackendWithDir(t, root, ".sagittarius")
+			},
+		},
+	}
+
+	for _, fac := range factories {
+		t.Run(fac.name, func(t *testing.T) {
+			t.Parallel()
+			ctx := context.Background()
+			root := t.TempDir()
+
+			const (
+				youngEmptyID   = "t-11111111111111111111111111111111"
+				youngPartialID = "t-22222222222222222222222222222222"
+				agedCorruptID  = "t-33333333333333333333333333333333"
+			)
+
+			seedBucket := func(tid, payloadBody, rawManifest string, modTime time.Time) string {
+				bucketDir := filepath.Join(root, ".sagittarius", "trash", tid)
+				if err := os.MkdirAll(bucketDir, 0o700); err != nil {
+					t.Fatalf("MkdirAll(%q): %v", bucketDir, err)
+				}
+				payloadPath := filepath.Join(bucketDir, "payload")
+				if err := os.WriteFile(payloadPath, []byte(payloadBody), 0o600); err != nil {
+					t.Fatalf("WriteFile(payload): %v", err)
+				}
+				manifestPath := filepath.Join(bucketDir, "manifest.json")
+				if err := os.WriteFile(manifestPath, []byte(rawManifest), 0o600); err != nil {
+					t.Fatalf("WriteFile(manifest): %v", err)
+				}
+				if err := os.Chtimes(manifestPath, modTime, modTime); err != nil {
+					t.Fatalf("Chtimes(manifest): %v", err)
+				}
+				if err := os.Chtimes(bucketDir, modTime, modTime); err != nil {
+					t.Fatalf("Chtimes(bucket): %v", err)
+				}
+				return bucketDir
+			}
+
+			now := time.Now().UTC()
+			youngEmptyDir := seedBucket(youngEmptyID, "precious-empty-manifest", "", now)
+			youngPartialDir := seedBucket(youngPartialID, "precious-partial-manifest", `{"version":1,"origPath":`, now)
+			agedCorruptDir := seedBucket(agedCorruptID, "stale-corrupt", `{"broken`, now.Add(-10*time.Minute))
+
+			b := fac.open(t, root)
+			if err := b.SweepTrash(ctx, 7*24*time.Hour, 0); err != nil {
+				t.Fatalf("SweepTrash: %v", err)
+			}
+
+			// Newly created buckets (< orphanGracePeriod) with empty/partial manifests MUST survive.
+			for _, tc := range []struct {
+				dir  string
+				want string
+			}{
+				{youngEmptyDir, "precious-empty-manifest"},
+				{youngPartialDir, "precious-partial-manifest"},
+			} {
+				got, err := os.ReadFile(filepath.Join(tc.dir, "payload"))
+				if err != nil {
+					t.Fatalf("young bucket payload deleted by SweepTrash (%s): %v", tc.dir, err)
+				}
+				if string(got) != tc.want {
+					t.Fatalf("payload(%s) = %q, want %q", tc.dir, string(got), tc.want)
+				}
+			}
+
+			// Corrupt bucket older than orphanGracePeriod MUST be cleaned up.
+			if _, err := os.Stat(agedCorruptDir); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("expected aged corrupt bucket removed, stat err = %v", err)
+			}
+		})
+	}
+}
+
+func TestConcurrentTrashAndSweepTrashNeverLosesData(t *testing.T) {
+	t.Parallel()
+
+	factories := []struct {
+		name string
+		open func(t *testing.T, root string) fsservice.Backend
+	}{
+		{
+			name: "local",
+			open: func(t *testing.T, root string) fsservice.Backend {
+				b, err := fsservice.OpenLocal(root, nil)
+				if err != nil {
+					t.Fatalf("OpenLocal: %v", err)
+				}
+				t.Cleanup(func() { _ = b.Close() })
+				return b
+			},
+		},
+		{
+			name: "host_proxy",
+			open: func(t *testing.T, root string) fsservice.Backend {
+				return openProxyHostBackendWithDir(t, root, ".sagittarius")
+			},
+		},
+	}
+
+	for _, fac := range factories {
+		t.Run(fac.name, func(t *testing.T) {
+			t.Parallel()
+			ctx := context.Background()
+			root := t.TempDir()
+			b := fac.open(t, root)
+			ref := protocol.FSRef{Root: root}
+
+			const itemCount = 32
+			wantContent := make(map[string]string, itemCount)
+			for i := range itemCount {
+				rel := fmt.Sprintf("file-%02d.txt", i)
+				body := fmt.Sprintf("important-payload-%02d\n", i)
+				wantContent[rel] = body
+				if err := os.WriteFile(filepath.Join(root, rel), []byte(body), 0o644); err != nil {
+					t.Fatalf("seed %s: %v", rel, err)
+				}
+			}
+
+			stopSweep := make(chan struct{})
+			var sweepWG sync.WaitGroup
+			for range 2 {
+				sweepWG.Add(1)
+				go func() {
+					defer sweepWG.Done()
+					for {
+						select {
+						case <-stopSweep:
+							return
+						default:
+							_ = b.SweepTrash(ctx, 7*24*time.Hour, 1<<30)
+						}
+					}
+				}()
+			}
+
+			trashIDs := make([]string, 0, itemCount)
+			var trashMu sync.Mutex
+			var trashWG sync.WaitGroup
+			errCh := make(chan error, itemCount)
+			for i := range itemCount {
+				rel := fmt.Sprintf("file-%02d.txt", i)
+				trashWG.Add(1)
+				go func() {
+					defer trashWG.Done()
+					res, err := b.Trash(ctx, protocol.FSTrashParams{
+						Ref:   ref,
+						Paths: []string{rel},
+					})
+					if err != nil {
+						errCh <- fmt.Errorf("Trash(%s): %w", rel, err)
+						return
+					}
+					if len(res.Items) != 1 || !fsservice.IsValidTrashID(res.Items[0].TrashID) {
+						errCh <- fmt.Errorf("Trash(%s): unexpected items %+v", rel, res.Items)
+						return
+					}
+					trashMu.Lock()
+					trashIDs = append(trashIDs, res.Items[0].TrashID)
+					trashMu.Unlock()
+				}()
+			}
+			trashWG.Wait()
+			close(stopSweep)
+			sweepWG.Wait()
+			close(errCh)
+			for err := range errCh {
+				t.Fatal(err)
+			}
+
+			if err := b.SweepTrash(ctx, 7*24*time.Hour, 1<<30); err != nil {
+				t.Fatalf("final SweepTrash: %v", err)
+			}
+
+			listed, err := b.TrashList(ctx)
+			if err != nil {
+				t.Fatalf("TrashList: %v", err)
+			}
+			if len(listed.Items) != itemCount {
+				t.Fatalf("TrashList count = %d, want %d (items=%+v)", len(listed.Items), itemCount, listed.Items)
+			}
+
+			restored, err := b.Restore(ctx, protocol.FSRestoreParams{
+				Ref:      ref,
+				TrashIDs: trashIDs,
+			})
+			if err != nil {
+				t.Fatalf("Restore: %v", err)
+			}
+			if len(restored.Restored) != itemCount {
+				t.Fatalf("Restore count = %d, want %d", len(restored.Restored), itemCount)
+			}
+			for rel, want := range wantContent {
+				got, rErr := os.ReadFile(filepath.Join(root, rel))
+				if rErr != nil {
+					t.Fatalf("ReadFile(%s) after Restore: %v", rel, rErr)
+				}
+				if string(got) != want {
+					t.Fatalf("content(%s) = %q, want %q", rel, string(got), want)
+				}
+			}
+		})
 	}
 }

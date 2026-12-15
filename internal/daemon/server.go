@@ -170,7 +170,7 @@ type Server struct {
 	brainOrphans    brainTermOrphans
 	connSeq         atomic.Uint64
 	remoteGate      remoteGate
-	pathMigrateMu   sync.Mutex
+	pathMigrateMu   sync.RWMutex
 	conns           map[*jsonrpc.Conn]struct{}
 	restartPending  bool
 	idleShutdown    bool
@@ -1852,6 +1852,10 @@ func (s *Server) openManagedSession(ctx context.Context, p openManagedParams) (*
 		},
 		onTurnEnd:    s.maybeDrainIdle,
 		allowNewTurn: s.checkCanStartTurn,
+		turnStartRLock: func() func() {
+			s.pathMigrateMu.RLock()
+			return s.pathMigrateMu.RUnlock
+		},
 	})
 
 	s.mu.Lock()
@@ -2320,9 +2324,15 @@ func (s *Server) handleSettingsSet(ctx context.Context, raw json.RawMessage) (an
 		return nil, err
 	}
 	isPathSetting := in.Key == config.GlobalDirSettingKey || in.Key == config.ProjectDirSettingKey
+	pathMigrateLocked := false
 	if isPathSetting {
 		s.pathMigrateMu.Lock()
-		defer s.pathMigrateMu.Unlock()
+		pathMigrateLocked = true
+		defer func() {
+			if pathMigrateLocked {
+				s.pathMigrateMu.Unlock()
+			}
+		}()
 		if s.anyActiveTurn() {
 			return nil, &jsonrpc.RPCError{
 				Code:    protocol.ErrCodeTurnInProgress,
@@ -2352,8 +2362,13 @@ func (s *Server) handleSettingsSet(ctx context.Context, raw json.RawMessage) (an
 	targetVer := res.Version
 	if isPathSetting {
 		// Force synchronous rebuild so live sessions reflect rebound ProjectStores
-		// and migrated project folders before the RPC returns.
+		// and migrated project folders before the RPC returns. Mark rebuildPending
+		// before releasing pathMigrateMu so any turn blocked on RLock refreshes
+		// before executing, while avoiding holding pathMigrateMu across ms.opMu.
 		targetVer = 0
+		s.markMatchingSessionsRebuildPending(scope, ws.Key())
+		pathMigrateLocked = false
+		s.pathMigrateMu.Unlock()
 	}
 	s.rebuildMatchingSessions(ctx, rebuildTarget{scope: scope, version: targetVer}, ws.Key())
 	return protocol.SettingsWriteResult{
@@ -2376,9 +2391,15 @@ func (s *Server) handleSettingsClear(ctx context.Context, raw json.RawMessage) (
 		return nil, err
 	}
 	isPathSetting := in.Key == config.GlobalDirSettingKey || in.Key == config.ProjectDirSettingKey
+	pathMigrateLocked := false
 	if isPathSetting {
 		s.pathMigrateMu.Lock()
-		defer s.pathMigrateMu.Unlock()
+		pathMigrateLocked = true
+		defer func() {
+			if pathMigrateLocked {
+				s.pathMigrateMu.Unlock()
+			}
+		}()
 		if s.anyActiveTurn() {
 			return nil, &jsonrpc.RPCError{
 				Code:    protocol.ErrCodeTurnInProgress,
@@ -2408,6 +2429,9 @@ func (s *Server) handleSettingsClear(ctx context.Context, raw json.RawMessage) (
 	targetVer := res.Version
 	if isPathSetting {
 		targetVer = 0
+		s.markMatchingSessionsRebuildPending(scope, ws.Key())
+		pathMigrateLocked = false
+		s.pathMigrateMu.Unlock()
 	}
 	s.rebuildMatchingSessions(ctx, rebuildTarget{scope: scope, version: targetVer}, ws.Key())
 	return protocol.SettingsWriteResult{
@@ -2415,6 +2439,28 @@ func (s *Server) handleSettingsClear(ctx context.Context, raw json.RawMessage) (
 		Notice:          res.Notice,
 		RestartRequired: res.RestartRequired,
 	}, nil
+}
+
+func (s *Server) markMatchingSessionsRebuildPending(scope config.SettingScope, wsKey string) {
+	s.mu.Lock()
+	list := make([]*managedSession, 0, len(s.sessions))
+	for _, ms := range s.sessions {
+		if ms == nil {
+			continue
+		}
+		if scope == config.ScopeGlobal || ms.workspaceKey() == wsKey || (ms.eng != nil && ms.eng.Root == wsKey) {
+			list = append(list, ms)
+		}
+	}
+	s.mu.Unlock()
+
+	for _, ms := range list {
+		ms.mu.Lock()
+		if !ms.closed {
+			ms.rebuildPending = true
+		}
+		ms.mu.Unlock()
+	}
 }
 
 // anyActiveTurn reports whether any managed session currently has a turn in

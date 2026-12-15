@@ -23,6 +23,38 @@ to later phases — see [Deferred commands](#deferred-commands).
 - **Description:** List slash commands and subcommands with short descriptions.
 - **Usage:** `/help`
 
+### `/about`
+
+- **Description:** Print the Sagittarius CLI version, Go toolchain version, and `GOOS/GOARCH` platform string for bug reports.
+- **Usage:** `/about`
+
+### `/btw`
+
+- **Description:** Ask a read-only side question on a forked snapshot of the conversation without interrupting or writing to the main transcript. Works while a main turn is streaming.
+- **Usage:** `/btw <question>` (or bare `/btw` to reopen the latest side-question card in this session).
+- **Controls:** Answers render in a collapsible card above the composer. Press `Tab` to expand or collapse the card, `Up`/`Down`/`PgUp`/`PgDn` to scroll when expanded, `Left`/`Right` to step across earlier `/btw` cards in the session, and `Esc` to cancel an active `/btw` turn or dismiss a finished card. Tool calls that require interactive approval are automatically denied. Run `/copy btw` to copy the latest `/btw` answer.
+
+### `/clear`
+
+- **Description:** Clear the in-memory conversation history and scrollback to start fresh in the current session.
+- **Usage:** `/clear`
+
+### `/compress`
+
+- **Description:** Manually summarize and compress the conversation history to save context tokens. Uses `sagittarius.compression.model` when set and compatible with the active provider, or the active model otherwise.
+- **Usage:** `/compress`
+
+### `/init`
+
+- **Description:** Analyze the workspace and generate a tailored `AGENTS.md` context file in the workspace root (local or remote SSH), then reload memory into the system prompt. If `AGENTS.md` already exists, `/init` makes no changes.
+- **Usage:** `/init`
+
+### `/resume`
+
+- **Description:** List saved sessions for the current project in the chat output.
+- **Usage:** `/resume` or `/resume list`
+- **Notes:** `/resume` prints the session list only and does not switch the running session. Pass `--resume` (`-r`) on startup, or run `/chat resume` in-app to open the interactive picker and switch sessions.
+
 ### `/goal`
 
 - **Description:** Manage autonomous run-until-done goals. Starts an objective that evaluates automatically across turns without user input until complete or blocked.
@@ -300,10 +332,11 @@ Screen reader mode stays in the plain terminal and refuses the switch.
 - **Usage:**
   - `/copy`: the full last reply, including markdown fences and prose.
   - `/copy code`: the body of the **last** fenced code block in that reply
-    (language tags and fence markers stripped) — the safe default when a reply
-    holds both dry-run and destructive commands.
+    (language tags and fence markers stripped), which is the safe default when a
+    reply holds both dry-run and destructive commands.
   - `/copy code N`: block `N` only (1-based, in document order).
   - `/copy code all`: every block, joined with a blank line.
+  - `/copy btw`: the latest `/btw` side-question answer (works mid-turn).
 
   Use these when the model asked you to paste commands into a shell or another
   prompt.
@@ -326,16 +359,18 @@ Screen reader mode stays in the plain terminal and refuses the switch.
 
 ### `/providers`
 
-- **Description:** Manage provider connections — edit definitions, API keys, and
+- **Description:** Manage provider connections: edit definitions, API keys, and
   activate models per provider.
 - **Menu-first:** `/providers` opens directly at a provider list (the native
   built-ins first, then custom providers alphabetically). Select a provider
-  to open its edit sheet. Press `a` to add a provider; press `x` on a custom
+  to open its edit sheet. Press `a` to add a provider. Press `x` on a custom
   provider to open a delete confirmation screen (`y` or Enter confirms, Esc
-  cancels). The native built-ins are **Gemini** (API key) and **Vertex AI**
-  (Google Cloud credentials). You cannot delete them. OpenAI,
-  OpenAI-Responses, OpenRouter, and the other big-name providers are **templates**
-  that create ordinary custom providers you can edit or remove.
+  cancels). The native built-ins are **Gemini** (`gemini-apikey`, API key),
+  **Vertex AI** (`gemini-vertex`, pay-as-you-go Google Cloud credentials), and
+  **Gemini Enterprise** (`gemini-enterprise`, per-seat Discovery Engine
+  `:streamAssist` via human OAuth or ADC). You cannot delete them. OpenAI,
+  OpenAI-Responses, OpenRouter, Anthropic, and the other vendor presets are
+  **templates** that create ordinary custom providers you can edit or remove.
 - **Vertex AI edit sheet:** replaces **Set API key** with **Paste service
   account key (JSON)**, **Use key file or gcloud login instead (remove stored
   key)**, and **Test connection**, plus `project`, `location`, and
@@ -343,6 +378,12 @@ Screen reader mode stays in the plain terminal and refuses the switch.
   sends a free `countTokens` request and names the missing step (API not
   enabled, missing `roles/aiplatform.user`, or model not available). See
   [Vertex AI](../vertex-ai.md).
+- **Gemini Enterprise edit sheet:** configures `project`, `location` (`global`,
+  `us`, or `eu`), `engine`, `assistant`, `collection`, `dataStores`,
+  `webGrounding`, `enableTools`, and `credentialsFile`, plus **Test connection**
+  and **Setup guide**. Connection fields save globally and require human OAuth
+  or Workforce Identity ADC (`gcloud auth application-default login`). See
+  [Gemini Enterprise](../gemini-enterprise.md).
 - **Adding a provider (`a`) — template picker:** pressing `a` first shows a list
   of provider **templates** (OpenAI, OpenAI-Responses, OpenRouter, Anthropic,
   DeepSeek, xAI, z.ai, Groq, Together, Mistral, Fireworks) plus a **Custom Local (blank)**
@@ -802,12 +843,12 @@ the model, use an [`@skill:<name>` mention](#skillname).
 
 ### `/export`
 
-- **Description:** Export session data.
+- **Description:** Export session data in standard formats.
 
 #### Sub-commands
 
 - **`atif [path]`**
-  - **Description:** Export the current active session (along with any embedded subagent child trajectories) as a Harbor ATIF v1.7 trajectory JSON file. If `path` is omitted, saves to `<workDir>/trajectory-<sessionID>.json`.
+  - **Description:** Export the current session and any child subagent trajectories as a Harbor ATIF v1.7 trajectory JSON file. If `path` is omitted, the file is written to `<workDir>/trajectory-<session-id>.json` (relative `path` values resolve under `<workDir>`). Secret redaction is always enabled in `/export`. To export without redaction from the CLI, pass `--no-redact` with `--export-atif` (or `-p --atif-out`).
   - **Usage:** `/export atif` or `/export atif ./run.json`
 
 ### `/mcp`
@@ -941,16 +982,6 @@ See also: [MCP server configuration](../tools/mcp-server.md).
   OpenRouter data) reports "not applicable" — the command is always safe to
   run, but has no effect for such models beyond the best-effort wire field.
 
-### `/export`
-
-- **Description:** Export session trajectories in standard formats.
-
-#### Sub-commands
-
-- **`atif [path]`**
-  - **Description:** Export the current session and any child subagents as a Harbor ATIF v1.7 trajectory JSON file. If `path` is omitted, the trajectory is saved to `~/.sagittarius/chats/<session-id>.atif.json`. Sensitive tokens and keys are automatically redacted unless `--no-redact` was supplied at startup.
-  - **Usage:** `/export atif` or `/export atif /tmp/session.atif.json`
-
 ### `/stats`
 
 - **Description:** Show live session token, tool, model, and prompt-cache statistics.
@@ -965,7 +996,7 @@ See also: [MCP server configuration](../tools/mcp-server.md).
 
 - **Description:** Show the net unified diff of files Sagittarius changed this session (Sagittarius-specific; no fork equivalent).
 - **Usage:** `/diff` for all changed files, or `/diff <path>` to filter by a path substring.
-- **Notes:** Tracks `write_file` changes only. See [snapshots-and-undo.md](../snapshots-and-undo.md).
+- **Notes:** Snapshots both `write_file` and `edit` changes. See [snapshots-and-undo.md](../snapshots-and-undo.md).
 
 ### `/undo`
 
@@ -1009,42 +1040,52 @@ quietly dropping the context you asked for.
   stays available; a mention is the manual override for when you already know
   which skill applies.
 
-## Headless CLI flags
+## CLI flags
 
-Mentions work in headless runs too, since every entry point shares the same turn
-loop: `sagittarius -p "@skill:golang fix the retry logic"`.
+Mentions work in headless runs too, because every entry point shares the same
+turn loop: `sagittarius -p "@skill:golang fix the retry logic"`.
 
-Unified keyboard + CLI quick reference: [terminal-and-keyboard.md § Quick reference](../terminal-and-keyboard.md#quick-reference).
+Unified keyboard and CLI quick reference: [terminal-and-keyboard.md](../terminal-and-keyboard.md#quick-reference).
 
-These flags drive Sagittarius without a terminal, which is how agents (and CI)
-exercise it. See [agent-testing.md](../agent-testing.md) for end-to-end recipes.
+These flags configure interactive launches, session management, and headless runs (for CI and scripts, see [agent-testing.md](../agent-testing.md)):
 
 | Flag | Purpose |
 |------|---------|
-| `-p`, `--prompt <text>` | Run a single non-interactive turn and exit. |
+| `-p`, `--prompt <text>` | Run a single non-interactive turn and exit (a single positional argument also runs as a prompt unless `--new-window` is set). |
+| `-m`, `--model <id>` | Override the active provider model for this run and disable mode-based model routing. |
 | `--output-format <text\|json\|stream-json>` | Headless output shape. `stream-json` emits one JSON object per line. |
-| `--approval-mode <default\|autoEdit\|yolo>` | Tool approval policy. `default` denies destructive tools headlessly; `yolo` runs all tools (path validation still applies). The fork alias `auto_edit` maps to `autoEdit`. |
+| `--approval-mode <default\|autoEdit\|yolo>` | Tool approval policy. `default` denies destructive tools headlessly. `yolo` runs all tools while keeping path validation active. The fork alias `auto_edit` maps to `autoEdit`. |
 | `-y`, `--yolo` | Shorthand for `--approval-mode=yolo`. Cannot be combined with `--approval-mode`. |
-| `--mode <agent\|plan\|ask\|debug>` | Interaction mode for this run, overriding `sagittarius.defaultMode`. `ask` and `plan` enforce read-only tool policy. The fork's `--approval-mode plan` is not accepted; use `--mode plan` (AD-022). |
-| `--read-only` | Start with the durable read-only inspection posture set (see [`/readonly`](#readonly)). Independent of `--mode`; lift it in-session with `/readonly off` or by switching to agent or debug. |
+| `--mode <agent\|plan\|ask\|debug>` | Interaction mode for this run, overriding `sagittarius.defaultMode`. `ask` and `plan` enforce read-only tool policy. Use `--mode plan` instead of `--approval-mode plan`. |
+| `--read-only` | Start with the durable read-only inspection posture set (see [`/readonly`](#readonly)). Lift it in-session with `/readonly off` or by switching to `agent` or `debug`. |
+| `-r`, `--resume [id\|index\|latest]` | Resume a saved session by ID, index, or `latest` (omitting the value defaults to `latest`). |
+| `--temp` | Start a temporary chat that deletes its transcript, child sessions, and snapshots on close. Cannot combine with `--resume`, `--attach`, `--tls`, `--gui`, or `--new-window`. |
+| `--list-sessions` | List saved sessions for the current workspace and exit. |
+| `--archived` | With `--list-sessions`, list archived sessions instead of active ones. |
+| `--delete-session <id\|index>` | Delete a saved session by ID or list index and exit. |
 | `--export-atif <id\|index\|latest>` | Export a session and its subagents as a Harbor ATIF v1.7 trajectory JSON. |
 | `--atif-out <path>` | Destination path for ATIF export (used with `--export-atif` or with `-p` for benchmark runs). |
-| `--analyze-trajectory <file\|sessionID>` | Run efficiency, tool health, loop hazard, and hygiene diagnostics on any ATIF trajectory. |
+| `--analyze-trajectory <file\|sessionID>` | Run efficiency, tool health, loop hazard, and hygiene diagnostics on an ATIF trajectory. |
 | `--compare <fileB>` | Compare `--analyze-trajectory` output against a second trajectory. |
-| `--no-redact` | Disable automatic secret redaction during ATIF export. |
-| `--google-chat` | Attach Google Chat DM bridge alongside the TUI; multiplexes turns via an internal hub. Refuses `--yolo`. See [docs/google-chat.md](../google-chat.md). |
-| `--google-chat-only` | Run headless Google Chat bridge without a terminal (for systemd or screen daemons). Refuses `--yolo`. |
-| `--slash <command>` | Run a single slash command headlessly (e.g. `--slash "/mode show"`, `--slash "/diff"`, `--slash "/undo"`) and exit. Mutually exclusive with `-p`. Commands that open an interactive dialog (bare `/providers`, `/models`) print a message and exit 2. |
-| `--screen <fullscreen\|inline\|auto>` | Terminal layout for this run. `fullscreen` is the default. `auto` is full screen locally, and inline scrollback over SSH unless the terminal is known to allow OSC 52. Overrides `ui.screen` for this process. See [Screen layout](#screen-layout). |
-| `--ssh <host-or-profile>[:/abs/path]` | Open a remote workspace over OpenSSH (`sagittarius proxy` on the target host, or `sagittarius daemon bridge` when `brainRemote` is enabled and consented). Works with interactive TUI, `--gui`, `--attach`, `-p`, and `--slash`. See [remote.md](../remote.md). |
+| `--no-redact` | Disable automatic secret redaction during CLI ATIF export (`--export-atif` or `-p --atif-out`). |
+| `--google-chat` | Attach the Google Chat DM bridge alongside the TUI. Refuses `--yolo`. See [google-chat.md](../google-chat.md). |
+| `--google-chat-only` | Run the headless Google Chat bridge without a terminal (for systemd or screen services). Refuses `--yolo`. |
+| `--slash <command>` | Run one slash command headlessly (for example `--slash "/mode show"`, `--slash "/diff"`, or `--slash "/undo"`) and exit. Mutually exclusive with `-p`. Interactive-only dialogs exit with status 2. |
+| `--screen <fullscreen\|inline\|auto>` | Terminal layout for this run (`fullscreen` default). Overrides `ui.screen` for this process. See [Screen layout](#screen-layout). |
+| `--screen-reader` | Plain terminal mode for screen readers (disables the alternate screen and mouse capture). |
+| `--ssh <target>[:/abs/path]` | Open a remote workspace over OpenSSH (`<host-or-profile>[:/abs/path]`) or Google Cloud IAP (`iap://[account@]project/[zone/]instance:/abs/path`). Works with interactive TUI, `--gui`, `--attach`, `-p`, and `--slash`. See [remote.md](../remote.md). |
 | `--proxy-binary <path>` | Local cross-compiled `sagittarius` binary to upload when provisioning a remote host during development builds. |
 | `--attach [id\|latest\|new]` | Attach the interactive TUI to a session managed by the per-user daemon (`sagittarius daemon`). |
-| `--tls <host:port>` | Connect to a remote daemon's opt-in TCP + mTLS 1.3 listener (requires `--identity`; mutually exclusive with `--ssh`, `--gui`, `--worktree`, `--slash`, and Google Chat flags). See [tcp-listener.md](../tcp-listener.md). |
+| `--tls <host:port>` | Connect to a remote daemon TCP + mTLS 1.3 listener (requires `--identity`). Mutually exclusive with `--ssh`, `--gui`, `--new-window`, `--worktree`, `--slash`, and Google Chat flags. See [tcp-listener.md](../tcp-listener.md). |
 | `--identity <name>` | Client mTLS identity stored under `~/.sagittarius/client-tls/<name>` (used with `--tls`). |
 | `--tls-server-name <name>` | Override the TLS SNI server name when dialing `--tls`. |
-| `--tui` / `--gui` | Force the interactive terminal UI (`--tui`) or hand off to the `Sagittarius.app` desktop GUI (`--gui`). |
-| `-d`, `--debug` | Raise `slog`'s level to debug for operational log lines (interactive: `~/.sagittarius/logs/sagittarius.log`; headless: stderr). Independent of `--log-verbose` below. |
-| `--log-verbose` | Write a full, human-readable transcript of every request sent to the model, every response, and every tool result to `~/.sagittarius/logs/chat-verbose-<session>.log`. Works with or without `--debug`, in interactive, headless (`-p`), and `--slash` runs. Intended for attaching to bug reports; rarely needed otherwise. Appends across `--resume` of the same session; a failure to open the file is a non-fatal warning, not a startup error. |
+| `--tui` / `--gui` | Force the interactive terminal UI (`--tui`) or open the cross-platform Sagittarius desktop GUI (`--gui`, on macOS, Linux, and Windows). |
+| `--new-window [<dir>]` | Open the current workspace (or `<dir>`, or a `--resume` session) in its own desktop GUI window. |
+| `-w`, `--worktree <name>` | Experimental git worktree flag (validated stub; requires `experimental.worktrees: true`). |
+| `--self-update` | Download, verify, and install the latest release binary in place, notify a running daemon, and exit. |
+| `-v`, `--version` | Print the version string and exit. |
+| `-d`, `--debug` | Enable debug-level `slog` output (`~/.sagittarius/logs/sagittarius.log` in the TUI, `stderr` headlessly). |
+| `--log-verbose` | Write every model request, response, and tool result to `~/.sagittarius/logs/chat-verbose-<session>.log` for bug reports. Appends across `--resume` of the same session. |
 
 The `stream-json` format emits these line types:
 
@@ -1062,14 +1103,29 @@ history (see [snapshots-and-undo.md](../snapshots-and-undo.md)).
 
 ## Subcommands
 
+### `sagittarius gui`
+
+Open the workspace in the cross-platform Sagittarius desktop GUI (macOS, Linux, and Windows):
+
+- `sagittarius gui [--new-window [<dir>]] [--ssh <target>[:/abs/path]] [--resume [id|index|latest]] [--mode <mode>] [-m <model>] [--approval-mode <policy>] [-y|--yolo] [--read-only]`
+
+### `sagittarius version`
+
+Print CLI version information:
+
+- `sagittarius version [--json]`: Print the human-readable version string, or JSON metadata (`version`, `protocolVersion`, `os`, `arch`) when `--json` is passed.
+
 ### `sagittarius remote`
 
-Manage SSH remote host profiles and provision remote `sagittarius` binaries (see [remote.md](../remote.md)):
+Manage OpenSSH and Google Cloud IAP remote host profiles and provision remote `sagittarius` binaries (see [remote.md](../remote.md)):
 
 - `sagittarius remote list [--json]`: List saved profiles in `remoteHosts` and host aliases discovered from `~/.ssh/config`.
-- `sagittarius remote add <id> <ssh-dest> [--port N] [--label NAME] [--default-root /abs/path] [--proxy-path PATH] [--provisioning ask|never] [--brain-remote [--yes]]`: Save or update a global remote host profile.
+- `sagittarius remote add <id> <ssh-dest> [--port N] [--label NAME] [--default-root /abs/path] [--proxy-path PATH] [--provisioning ask|auto|never] [--brain-remote [--yes]]`: Save or update an OpenSSH remote host profile.
+- `sagittarius remote add <id> --iap --project ID [--instance VM] [--zone ZONE] [--account EMAIL] [--ssh-user USER] [--nic NIC] [--credentials-file PATH] [--default-root /abs/path] [--provisioning ask|auto|never]`: Save or update a native Google Cloud IAP TCP-forwarding host profile (`transport: "gcp-iap"`).
+- `sagittarius remote import-compute-ini <path> [--dry-run] [--overwrite]`: Import `[instance]` sections (`project`, `zone`, `username`, `connection=iap`, `ssh_user`, `default_root`) from a `compute.ini` file into global `remoteHosts`.
+- `sagittarius remote gcp-auth <account> (--file <json> | --clear)`: Store or remove Google Cloud credentials JSON (`authorized_user` or `service_account`) in secure storage for `<account>`.
 - `sagittarius remote remove <id>`: Delete a saved remote host profile.
-- `sagittarius remote test <id-or-ssh> [--json]`: Probe SSH reachability, remote OS/architecture, `$HOME`, and remote `sagittarius` binary version.
+- `sagittarius remote test <id-or-ssh> [--json]`: Probe reachability (SSH or `iap://...`), remote OS/architecture, `$HOME`, and remote `sagittarius` binary version.
 - `sagittarius remote provision <id-or-ssh> [--yes] [--proxy-binary /local/path]`: Install or update `~/.sagittarius/bin/sagittarius` on the remote host with SHA-256 verification.
 
 ### `sagittarius daemon`
@@ -1080,7 +1136,7 @@ Control the local per-user Protocol v2 multi-session daemon:
 - `install` writes a launchd agent on macOS, a systemd `--user` unit on Linux, or a `sagittarius-daemon.cmd` script in the Startup folder on Windows. None of them need administrator rights. See [desktop.md](../desktop.md#daemon-on-windows).
 - The daemon holds an exclusive lock on `<socket>.lock` and checks its socket every 2 seconds. If only the socket file is deleted, the daemon recreates it in place without dropping sessions. If the socket directory is removed (for example at Linux logout) or another daemon owns the path, the daemon refuses new turns, finishes running turns, and exits.
 - Auto-spawned daemons exit after `3h` with no clients, no running turns, and no background shell processes (skipped while a TCP+mTLS listener is active). Explicit `sagittarius daemon run` processes and installed services stay up until stopped. Set `SAGITTARIUS_DAEMON_IDLE_EXIT=<duration>` (for example `30m`, or `0` / `off` to disable) to override either default.
-- `sagittarius daemon bridge [--socket <path>]`: Pipe non-TTY SSH stdio to the user's Unix daemon socket for consented brain-remote sessions without opening a TCP listener.
+- `sagittarius daemon bridge [--socket <path>]`: Pipe non-TTY SSH stdio to the user's daemon socket for consented brain-remote sessions without opening a TCP listener.
 - `sagittarius daemon tls init [--name <ca>] [--san <host-or-ip>,...] [--force-rotate]`: Initialize the per-daemon local CA (private key stored in keychain/credentials), server certificate, and empty client registry. See [tcp-listener.md](../tcp-listener.md).
 - `sagittarius daemon tls enroll --name <client> --cap <read|prompt|approve|admin[,...]> (--csr <file> [--cert-out <file>] | --out <bundle>) [--days 365]`: Sign and pin a client certificate.
 - `sagittarius daemon tls list`: List enrolled client certificates, capabilities, expiry, and revocation status.
@@ -1097,7 +1153,8 @@ Manage client-side mTLS identities under `~/.sagittarius/client-tls/<name>` (see
 
 Attach to a daemon session (local Unix socket or remote `--tls`):
 
-- `sagittarius attach [--tls <host:port> --identity <name>] [--root <path>] [--session <id|latest|new>] [-p <prompt>] [--mode <mode>] [-m <model>] [-y|--yolo]`
+- `sagittarius attach [--tls <host:port> --identity <name> [--server-name <name>]] [--root <path>] [--session <id|latest|new>] [-p <prompt>] [--mode <mode>] [-m <model>] [--approval-mode <policy>] [-y|--yolo] [--read-only] [--screen-reader] [-d|--debug]`
+- Note: `sagittarius attach` uses `--server-name <name>` for TLS SNI overrides, whereas top-level `sagittarius --tls <host:port>` uses `--tls-server-name <name>`.
 
 ### `sagittarius proxy`
 
@@ -1105,8 +1162,8 @@ Internal stdio RPC server invoked on remote hosts by `sagittarius --ssh` (`sagit
 
 ## Deferred commands
 
-The following fork commands are **not** implemented yet. They will be added
-incrementally; track gaps in `AGENTS.md`.
+The following fork commands are **not** implemented yet. See
+[PARITY_CHECKLIST.md](../PARITY_CHECKLIST.md) for fork parity status.
 
 | Command | Planned phase |
 |---------|----------------|

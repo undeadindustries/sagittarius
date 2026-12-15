@@ -256,8 +256,8 @@ func SettingsSchema(docs *Documents) []SettingDescriptor {
 		},
 		{
 			Key:          FilesHotExitKey,
-			Label:        "Hot exit (desktop)",
-			Description:  "Desktop-only: back up unsaved editor buffers on quit and restore them on startup (global only)",
+			Label:        "Hot exit",
+			Description:  "Back up unsaved desktop editor buffers and terminal composer drafts on quit and restore them on startup (global only)",
 			DefaultValue: DefaultFilesHotExit,
 			Kind:         KindEnum,
 			Choices:      []string{FilesHotExitOff, FilesHotExitOnExit},
@@ -571,7 +571,7 @@ func SettingsSchema(docs *Documents) []SettingDescriptor {
 		{
 			Key:         "sagittarius.chat.googleChat.authorizedUsers",
 			Label:       "Authorized users",
-			Description: "Comma-separated list of allowed user resource names or emails (e.g. users/12345, rob@undeadindustries.com)",
+			Description: "Comma-separated list of allowed user resource names or emails (e.g. users/12345, you@example.com)",
 			Kind:        KindString,
 		},
 		{

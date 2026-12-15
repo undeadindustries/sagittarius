@@ -83,6 +83,25 @@ func run(args []string) int {
 
 	fs := flag.NewFlagSet("sagittarius", flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
+	fs.Usage = func() {
+		out := fs.Output()
+		// Best-effort stderr usage output.
+		_, _ = fmt.Fprintln(out, `Usage:
+  sagittarius [flags] [prompt]
+  sagittarius <subcommand> [args]
+
+Subcommands:
+  gui       Open a session in the Sagittarius desktop GUI
+  daemon    Manage the per-user background daemon (run, status, stop, install, uninstall, bridge, tls)
+  remote    Manage SSH and GCP IAP remote host profiles
+  attach    Attach the terminal UI to a running daemon session
+  tls       Manage client mTLS identities for remote daemons
+  proxy     Run the workspace-confined remote ToolHost server over stdio
+  version   Print build version information
+
+Flags:`)
+		fs.PrintDefaults()
+	}
 
 	showVersion := fs.Bool("version", false, "print version and exit")
 	showVersionShort := fs.Bool("v", false, "print version and exit")
@@ -122,7 +141,7 @@ func run(args []string) int {
 	tempFlag := fs.Bool("temp", false, "start a temporary chat that is deleted when you close it (cannot combine with --resume)")
 	deleteSession := fs.String("delete-session", "", "delete a session by id or index and exit")
 	outputFmt := fs.String("output-format", "text", "headless output format: text|json|stream-json")
-	worktreeFlag := fs.String("worktree", "", "start in an isolated git worktree (experimental; requires experimental.worktrees: true in settings)")
+	worktreeFlag := fs.String("worktree", "", "start in an isolated git worktree (not yet implemented; requires experimental.worktrees: true in settings)")
 	worktreeShort := fs.String("w", "", "shorthand for --worktree")
 	readOnlyFlag := fs.Bool("read-only", false, "force the agent into a read-only inspection posture")
 	googleChatFlag := fs.Bool("google-chat", false, "attach Google Chat bridge alongside TUI")
@@ -136,6 +155,9 @@ func run(args []string) int {
 	noRedactFlag := fs.Bool("no-redact", false, "disable automatic secret redaction during ATIF export")
 
 	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
 		return 2
 	}
 
@@ -814,8 +836,8 @@ func runWorktreeStub(projectRoot, name string) int {
 				if v, ok := exp["worktrees"]; ok {
 					if enabled, ok := v.(bool); ok && enabled {
 						fmt.Fprintf(os.Stderr,
-							"sagittarius: --worktree is experimental and not yet fully implemented.\n"+
-								"  The flag is accepted but git worktree creation is deferred (see AD-020).\n"+
+							"sagittarius: --worktree is experimental and not yet implemented.\n"+
+								"  Automatic git worktree creation is not available yet.\n"+
 								"  To manually set up a worktree: git worktree add .sagittarius/worktrees/%s -b %s\n",
 							name, name,
 						)

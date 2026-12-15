@@ -164,7 +164,7 @@
   },
   {
     "key": "files.hotExit",
-    "label": "Hot exit (desktop)",
+    "label": "Hot exit",
     "kind": "enum",
     "defaultValue": "onExit",
     "choices": [

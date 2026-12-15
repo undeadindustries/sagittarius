@@ -526,7 +526,7 @@ func runRemoteTest(args []string) int {
 	fmt.Printf("Status:  %s\n", firstNonBlank(res.BinaryStatus, "unknown"))
 	if res.NeedsProvision {
 		if res.Installable {
-			fmt.Printf("Install: %s (run `sagittarius remote provision %s`)\n", res.ProvisionSource, pos[0])
+			fmt.Printf("Install: %s (run `sagittarius remote provision %s --yes`)\n", res.ProvisionSource, pos[0])
 		} else {
 			fmt.Printf("Install: unavailable. %s\n", notInstallableHint(res.ProvisionSource))
 		}

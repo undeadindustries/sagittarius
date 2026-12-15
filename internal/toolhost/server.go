@@ -169,21 +169,21 @@ func NewServer(opts ServerOptions) (*Server, error) {
 		envCache = tools.NewEnvCache()
 		local = envCache.HostFor(sbx.wsRoot)
 	}
-	ws, err := tools.NewWorkspace(sbx.wsRoot, local)
-	if err != nil {
-		_ = sbx.Close()
-		return nil, err
-	}
-
-	return &Server{
+	srv := &Server{
 		opts:     opts,
 		sandbox:  sbx,
 		envCache: envCache,
 		local:    local,
-		ws:       ws,
 		uploads:  make(map[string]*stagedUpload),
 		procs:    make(map[string]*managedProc),
-	}, nil
+	}
+	ws, err := tools.NewWorkspace(sbx.wsRoot, serverSymbolHost{LocalHost: local, srv: srv})
+	if err != nil {
+		_ = sbx.Close()
+		return nil, err
+	}
+	srv.ws = ws
+	return srv, nil
 }
 
 // Root returns the canonical workspace root served by s.
@@ -1009,6 +1009,138 @@ func (s *Server) handleRename(_ context.Context, raw json.RawMessage) (any, erro
 	return nil, err
 }
 
+type serverSymbolHost struct {
+	tools.LocalHost
+	srv *Server
+}
+
+func (h serverSymbolHost) Stat(p string) (fs.FileInfo, error) {
+	r, _, relInMount, resolvedAbs, _, _, err := h.srv.resolveConfinedScanTarget("stat", p)
+	if err != nil {
+		return nil, err
+	}
+	if r != nil {
+		return r.Stat(relInMount)
+	}
+	return os.Stat(resolvedAbs)
+}
+
+func (h serverSymbolHost) ReadFile(p string) ([]byte, error) {
+	r, _, relInMount, resolvedAbs, _, _, err := h.srv.resolveConfinedScanTarget("read", p)
+	if err != nil {
+		return nil, err
+	}
+	if r != nil {
+		return r.ReadFile(relInMount)
+	}
+	return os.ReadFile(resolvedAbs)
+}
+
+func (s *Server) resolveConfinedScanTarget(op, targetPath string) (mountRoot *os.Root, mountAbs, relInMount, resolvedAbs, wsRoot, projectDir string, err error) {
+	s.policyMu.RLock()
+	r, rel, rErr := s.sandbox.resolveMount(targetPath, false)
+	mountAbs = s.sandbox.mountAbsForRoot(r)
+	wsRoot = s.sandbox.wsRoot
+	projectDir = s.sandbox.projectDirName()
+	var abs string
+	if rErr == nil {
+		abs, rErr = s.sandbox.absForResolved(r, rel)
+	}
+	s.policyMu.RUnlock()
+	if rErr != nil {
+		return nil, "", "", "", "", "", rErr
+	}
+
+	if wsRoot != "" && tools.IsProtectedWritePathFor(wsRoot, abs, projectDir) {
+		return nil, "", "", "", "", "", rpcPermDenied(fmt.Sprintf("%s %q: access to internal Sagittarius metadata is not allowed", op, targetPath))
+	}
+
+	if r != nil {
+		if _, sErr := r.Stat(rel); sErr != nil {
+			return nil, "", "", "", "", "", classifyFSError(op, targetPath, sErr)
+		}
+		resolved, eErr := filepath.EvalSymlinks(abs)
+		if eErr != nil {
+			return nil, "", "", "", "", "", classifyFSError(op, targetPath, eErr)
+		}
+		resolvedRel, ok := relWithin(mountAbs, resolved)
+		if !ok {
+			return nil, "", "", "", "", "", rpcPermDenied(fmt.Sprintf("%s %q resolved outside confined root", op, targetPath))
+		}
+		if wsRoot != "" && tools.IsProtectedWritePathFor(wsRoot, resolved, projectDir) {
+			return nil, "", "", "", "", "", rpcPermDenied(fmt.Sprintf("%s %q: access to internal Sagittarius metadata is not allowed", op, targetPath))
+		}
+		return r, mountAbs, resolvedRel, resolved, wsRoot, projectDir, nil
+	}
+
+	resolved, eErr := filepath.EvalSymlinks(abs)
+	if eErr != nil {
+		return nil, "", "", "", "", "", classifyFSError(op, targetPath, eErr)
+	}
+	if wsRoot != "" && tools.IsProtectedWritePathFor(wsRoot, resolved, projectDir) {
+		return nil, "", "", "", "", "", rpcPermDenied(fmt.Sprintf("%s %q: access to internal Sagittarius metadata is not allowed", op, targetPath))
+	}
+	return nil, "", "", resolved, wsRoot, projectDir, nil
+}
+
+func walkConfinedFiles(ctx context.Context, mountRoot *os.Root, mountAbs, walkRoot, wsRoot, projectDir string, skipDirs map[string]bool, maxEntries int) ([]string, error) {
+	stopErr := errors.New("max entries reached")
+	var out []string
+	err := filepath.WalkDir(walkRoot, func(p string, d fs.DirEntry, walkErr error) error {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if walkErr != nil {
+			return nil
+		}
+		if d.IsDir() {
+			if p != walkRoot && (skipDirs[d.Name()] || (wsRoot != "" && tools.IsProtectedWritePathFor(wsRoot, p, projectDir))) {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if d.Type()&fs.ModeSymlink != 0 {
+			if mountRoot != nil {
+				relToMount, ok := relWithin(mountAbs, p)
+				if !ok {
+					return nil
+				}
+				fi, sErr := mountRoot.Stat(relToMount)
+				if sErr != nil || fi.IsDir() {
+					return nil
+				}
+				targetAbs, eErr := filepath.EvalSymlinks(p)
+				if eErr != nil {
+					return nil
+				}
+				if _, ok := relWithin(mountAbs, targetAbs); !ok {
+					return nil
+				}
+				if wsRoot != "" && tools.IsProtectedWritePathFor(wsRoot, targetAbs, projectDir) {
+					return nil
+				}
+			} else if wsRoot != "" {
+				if targetAbs, eErr := filepath.EvalSymlinks(p); eErr == nil && tools.IsProtectedWritePathFor(wsRoot, targetAbs, projectDir) {
+					return nil
+				}
+			}
+		}
+		rel, relErr := filepath.Rel(walkRoot, p)
+		if relErr != nil {
+			return nil
+		}
+		out = append(out, filepath.ToSlash(rel))
+		if maxEntries > 0 && len(out) >= maxEntries {
+			return stopErr
+		}
+		return nil
+	})
+	if err != nil && !errors.Is(err, stopErr) {
+		return nil, err
+	}
+	return out, nil
+}
+
 func (s *Server) handleWalk(ctx context.Context, raw json.RawMessage) (any, error) {
 	in, err := decodeParams[protocol.HostWalkParams](raw)
 	if err != nil {
@@ -1018,13 +1150,7 @@ func (s *Server) handleWalk(ctx context.Context, raw json.RawMessage) (any, erro
 	if strings.TrimSpace(target) == "" {
 		target = s.sandbox.wsRoot
 	}
-	s.policyMu.RLock()
-	r, rel, err := s.sandbox.resolveMount(target, false)
-	var walkRoot string
-	if err == nil {
-		walkRoot, err = s.sandbox.absForResolved(r, rel)
-	}
-	s.policyMu.RUnlock()
+	mountRoot, mountAbs, _, walkRoot, wsRoot, projectDir, err := s.resolveConfinedScanTarget("walk", target)
 	if err != nil {
 		return nil, err
 	}
@@ -1032,7 +1158,7 @@ func (s *Server) handleWalk(ctx context.Context, raw json.RawMessage) (any, erro
 	for _, d := range in.SkipDirs {
 		skip[d] = true
 	}
-	files, err := s.local.WalkFiles(ctx, walkRoot, skip, in.MaxEntries)
+	files, err := walkConfinedFiles(ctx, mountRoot, mountAbs, walkRoot, wsRoot, projectDir, skip, in.MaxEntries)
 	if err != nil {
 		return nil, classifyFSError("walk", target, err)
 	}
@@ -1044,19 +1170,13 @@ func (s *Server) handleSymbolsFind(ctx context.Context, raw json.RawMessage) (an
 	if err != nil {
 		return nil, err
 	}
-	s.policyMu.RLock()
-	r, rel, err := s.sandbox.resolveMount(in.SearchPath, false)
-	var searchAbs string
-	if err == nil {
-		searchAbs, err = s.sandbox.absForResolved(r, rel)
-	}
-	s.policyMu.RUnlock()
+	_, _, _, searchAbs, _, _, err := s.resolveConfinedScanTarget("symbols.find", in.SearchPath)
 	if err != nil {
 		return nil, err
 	}
 	scanned, tags, truncated, err := tools.FindSymbolsLocal(ctx, s.ws, searchAbs, in.Symbol, in.Kind, in.MaxResults)
 	if err != nil {
-		return nil, err
+		return nil, classifyFSError("symbols.find", in.SearchPath, err)
 	}
 	wireTags := make([]protocol.HostSymbolTag, len(tags))
 	for i, t := range tags {

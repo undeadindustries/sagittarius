@@ -1,13 +1,13 @@
 # Interaction Modes
 
 Sagittarius interaction modes control **model selection**, **tool restrictions**, and
-optional **system-prompt suffixes**. They are separate from the fork’s **approval
+optional **system-prompt suffixes**. They are separate from the fork's **approval
 modes** (`default`, `autoEdit`, `plan`, `yolo`), which only change **confirmation
 policy** for destructive tools.
 
 | Fork concept | Sagittarius equivalent |
 |--------------|------------------------|
-| `--approval-mode plan` | Fork tool policy (read-only + plan writes) — **not** wired to `/mode plan` |
+| `--approval-mode plan` | Fork tool policy (read-only + plan writes), **not** wired to `/mode plan` |
 | Sagittarius `/mode plan` | Read-only exploration + writes under `docs/plans/` only |
 | Sagittarius `/mode ask` | Read-only Q&A (no writes, no shell) |
 
@@ -48,7 +48,7 @@ All keys live under the top-level `sagittarius` object so fork keys are never cl
     },
     "subagents": {
       "default": { "model": "gpt-4o-mini" },
-      "codebase_investigator": { "model": "o3-mini" }
+      "research": { "model": "o3-mini" }
     }
   }
 }
@@ -75,23 +75,23 @@ provider's configured model when switching providers.
 
 **Main agent loop** (each turn, unless `-m` CLI override pins the model):
 
-1. `sagittarius.modes.<mode>.model` — the per-mode override always wins
-2. `sagittarius.defaultModels[<activeProvider>]` — provider-scoped default
-3. Active provider’s default model (`providers.<id>.model` or built-in default)
-4. `sagittarius.defaultModel` — legacy single global default (last resort)
+1. `sagittarius.modes.<mode>.model`: the per-mode override always wins
+2. `sagittarius.defaultModels[<activeProvider>]`: provider-scoped default
+3. Active provider's default model (`providers.<id>.model` or built-in default)
+4. `sagittarius.defaultModel`: legacy single global default (last resort)
 
 ### Auxiliary model roles
 
 Context compression, tool-utility calls, and subagents **default to the live
-model** — whatever the main loop currently resolves (so they automatically
+model** (whatever the main loop currently resolves, so they automatically
 follow a `/mode` switch or provider change). Each role can be pinned to a fixed
 model with an override, the same way mode models are overridden:
 
 | Role | Override (first non-empty wins) | Default |
 |------|----------------------------------|---------|
 | Context compression / summarization | `sagittarius.compression.model` | live model |
-| Tool-utility calls (reserved; no consumer yet) | `sagittarius.tools.model` | live model |
-| Subagents (execution still stubbed) | `sagittarius.subagents.<name>.model` → `sagittarius.subagents.default.model` | live model |
+| Tool-utility calls (reserved) | `sagittarius.tools.model` | live model |
+| Subagents (`task` and `code_task`, see [subagents.md](subagents.md)) | `sagittarius.subagents.<name>.model`, then `sagittarius.subagents.default.model` | live model |
 
 Because the live model already encodes the full mode/provider chain above, an
 auxiliary role without its own override needs no separate configuration.

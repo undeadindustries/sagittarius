@@ -165,6 +165,12 @@ func ClearScopedSettingWithResult(ctx context.Context, docs *config.Documents, s
 	}
 }
 
+// afterPathMigrateHookForTesting is an optional test seam invoked between
+// on-disk directory migration and the subsequent optimistic-concurrency
+// settings commit so unit tests can deterministically inject mid-flight version
+// conflicts and verify compensating disk rollback.
+var afterPathMigrateHookForTesting func()
+
 func applyGlobalDirSetting(docs *config.Documents, ifVersion uint64, value string, clearing bool) (SettingWriteResult, error) {
 	var targetRaw string
 	if !clearing {
@@ -179,6 +185,9 @@ func applyGlobalDirSetting(docs *config.Documents, ifVersion uint64, value strin
 		return SettingWriteResult{}, fmt.Errorf("%w: have %d, got ifVersion %d", config.ErrSettingsConflict, docs.GlobalVersion(), ifVersion)
 	}
 
+	prevLoaderPath := docs.GlobalPath()
+	canonicalDir, canonErr := config.CanonicalSagittariusDir()
+
 	migRes, err := config.MigrateGlobalDir(targetRaw)
 	if err != nil {
 		return SettingWriteResult{}, err
@@ -188,7 +197,10 @@ func applyGlobalDirSetting(docs *config.Documents, ifVersion uint64, value strin
 		docs.SetGlobalLoaderPath(filepath.Join(migRes.NewDir, "settings.json"))
 	}
 
-	canonicalDir, canonErr := config.CanonicalSagittariusDir()
+	if hook := afterPathMigrateHookForTesting; hook != nil {
+		hook()
+	}
+
 	isCanonical := clearing || targetRaw == "" || (canonErr == nil && sameLocalDirPath(migRes.NewDir, canonicalDir))
 
 	if err := docs.MutateGlobalIfVersion(ifVersion, func(target *config.Settings) error {
@@ -197,6 +209,20 @@ func applyGlobalDirSetting(docs *config.Documents, ifVersion uint64, value strin
 		}
 		return target.SetGlobalDir(migRes.NewDir)
 	}); err != nil {
+		if migRes.Changed {
+			rollbackTarget := migRes.OldDir
+			if canonErr == nil && sameLocalDirPath(migRes.OldDir, canonicalDir) {
+				rollbackTarget = ""
+			}
+			if _, rbErr := config.MigrateGlobalDir(rollbackTarget); rbErr != nil {
+				slog.Error("rollback global dir migration after settings write failure",
+					"oldDir", migRes.OldDir, "newDir", migRes.NewDir, "error", rbErr)
+			} else if prevLoaderPath != "" {
+				docs.SetGlobalLoaderPath(prevLoaderPath)
+			} else {
+				docs.SetGlobalLoaderPath(filepath.Join(migRes.OldDir, "settings.json"))
+			}
+		}
 		return SettingWriteResult{}, err
 	}
 
@@ -250,6 +276,11 @@ func applyProjectDirProjectScope(docs *config.Documents, ifVersion uint64, clean
 	wsRoot := docs.WorkDir()
 	pfs := docs.ProjectFS()
 	globalSnap := docs.GlobalSnapshot()
+	var prevOverride string
+	var hadPrevOverride bool
+	if globalSnap != nil {
+		prevOverride, hadPrevOverride = globalSnap.ProjectDirOverride(wsKey)
+	}
 
 	oldDir := config.ResolveProjectDirName(globalSnap, wsKey)
 	newDir := cleanVal
@@ -261,6 +292,24 @@ func applyProjectDirProjectScope(docs *config.Documents, ifVersion uint64, clean
 	if err != nil {
 		return SettingWriteResult{}, err
 	}
+	rollbackProjectDisk := func() {
+		if !migRes.Changed {
+			return
+		}
+		if _, rbErr := config.MigrateProjectDir(wsRoot, newDir, oldDir, pfs); rbErr != nil {
+			slog.Error("rollback project dir migration after settings write failure",
+				"root", wsRoot, "oldDir", oldDir, "newDir", newDir, "error", rbErr)
+		}
+	}
+
+	if hook := afterPathMigrateHookForTesting; hook != nil {
+		hook()
+	}
+
+	if ifVersion != 0 && docs.ProjectVersion() != 0 && docs.ProjectVersion() != ifVersion {
+		rollbackProjectDisk()
+		return SettingWriteResult{}, fmt.Errorf("%w: have %d, got ifVersion %d", config.ErrSettingsConflict, docs.ProjectVersion(), ifVersion)
+	}
 
 	// Per-project directory overrides are stored in GlobalStore so the repo
 	// never needs a lingering .sagittarius/ directory to record its own rename.
@@ -270,10 +319,19 @@ func applyProjectDirProjectScope(docs *config.Documents, ifVersion uint64, clean
 		}
 		return g.SetProjectDirOverride(wsKey, cleanVal)
 	}); err != nil {
+		rollbackProjectDisk()
 		return SettingWriteResult{}, err
 	}
 
 	if err := docs.RebindProjectDir(newDir); err != nil {
+		_ = docs.MutateGlobal(func(g *config.Settings) error {
+			if hadPrevOverride {
+				return g.SetProjectDirOverride(wsKey, prevOverride)
+			}
+			return g.ClearProjectDirOverride(wsKey)
+		})
+		rollbackProjectDisk()
+		_ = docs.RebindProjectDir(oldDir)
 		return SettingWriteResult{}, err
 	}
 
@@ -301,6 +359,10 @@ func applyProjectDirGlobalScope(docs *config.Documents, ifVersion uint64, cleanV
 	}
 
 	globalSnap := docs.GlobalSnapshot()
+	var prevGlobalProjectDir string
+	if globalSnap != nil {
+		prevGlobalProjectDir = strings.TrimSpace(globalSnap.GetPaths().ProjectDir)
+	}
 	oldGlobalDir := effectiveGlobalProjectDir(globalSnap)
 	newGlobalDir := cleanVal
 	if clearing || newGlobalDir == "" {
@@ -310,7 +372,9 @@ func applyProjectDirGlobalScope(docs *config.Documents, ifVersion uint64, cleanV
 	migratedCount := 0
 	skippedCount := 0
 	activeNeedsRebind := false
+	activeMigrated := false
 	activeRoot := ""
+	var migratedRoots []string
 	var rebound []ReboundProject
 
 	if oldGlobalDir != newGlobalDir {
@@ -324,6 +388,7 @@ func applyProjectDirGlobalScope(docs *config.Documents, ifVersion uint64, cleanV
 				activeNeedsRebind = true
 				activeRoot = filepath.Clean(docs.WorkDir())
 				if migRes.Changed {
+					activeMigrated = true
 					migratedCount++
 				}
 			}
@@ -380,6 +445,7 @@ func applyProjectDirGlobalScope(docs *config.Documents, ifVersion uint64, cleanV
 					continue
 				}
 				if migRes.Changed {
+					migratedRoots = append(migratedRoots, root)
 					migratedCount++
 				}
 				rebound = append(rebound, ReboundProject{
@@ -391,17 +457,46 @@ func applyProjectDirGlobalScope(docs *config.Documents, ifVersion uint64, cleanV
 		}
 	}
 
+	rollbackProjectMigrations := func() {
+		for i := len(migratedRoots) - 1; i >= 0; i-- {
+			root := migratedRoots[i]
+			if _, rbErr := config.MigrateProjectDir(root, newGlobalDir, oldGlobalDir, nil); rbErr != nil {
+				slog.Error("rollback registered project dir migration after settings write failure",
+					"root", root, "oldDir", oldGlobalDir, "newDir", newGlobalDir, "error", rbErr)
+			}
+		}
+		if activeMigrated {
+			if _, rbErr := config.MigrateProjectDir(docs.WorkDir(), newGlobalDir, oldGlobalDir, docs.ProjectFS()); rbErr != nil {
+				slog.Error("rollback active project dir migration after settings write failure",
+					"root", docs.WorkDir(), "oldDir", oldGlobalDir, "newDir", newGlobalDir, "error", rbErr)
+			}
+		}
+	}
+
+	if hook := afterPathMigrateHookForTesting; hook != nil {
+		hook()
+	}
+
 	if err := docs.MutateGlobalIfVersion(ifVersion, func(g *config.Settings) error {
 		if clearing || cleanVal == "" {
 			return g.ClearProjectDir()
 		}
 		return g.SetProjectDir(cleanVal)
 	}); err != nil {
+		rollbackProjectMigrations()
 		return SettingWriteResult{}, err
 	}
 
 	if activeNeedsRebind {
 		if err := docs.RebindProjectDir(newGlobalDir); err != nil {
+			_ = docs.MutateGlobal(func(g *config.Settings) error {
+				if prevGlobalProjectDir == "" {
+					return g.ClearProjectDir()
+				}
+				return g.SetProjectDir(prevGlobalProjectDir)
+			})
+			rollbackProjectMigrations()
+			_ = docs.RebindProjectDir(oldGlobalDir)
 			return SettingWriteResult{}, err
 		}
 	}

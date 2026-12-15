@@ -15,8 +15,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/undeadindustries/sagittarius/internal/agent"
+	"github.com/undeadindustries/sagittarius/internal/engine"
 	"github.com/undeadindustries/sagittarius/internal/storage"
 	"github.com/undeadindustries/sagittarius/internal/tlsca"
+	"github.com/undeadindustries/sagittarius/internal/ui"
 	"github.com/undeadindustries/sagittarius/pkg/protocol"
 	"github.com/undeadindustries/sagittarius/pkg/protocol/jsonrpc"
 )
@@ -202,6 +205,29 @@ func TestAuthorizeMatrix(t *testing.T) {
 		{name: "admin without approve denied admin slash on proxied brain-remote session", ctx: tcpCtx(tlsca.CapAdmin), method: protocol.MethodSessionPrompt, params: protocol.PromptParams{SessionID: "sess-remote", Content: []protocol.ContentBlock{{Type: protocol.ContentText, Text: "/hooks trust-all"}}}, wantCode: protocol.ErrCodeCapabilityRequired},
 		{name: "admin+approve allows admin slash on proxied brain-remote session", ctx: tcpCtx(tlsca.CapAdmin, tlsca.CapApprove), method: protocol.MethodSessionPrompt, params: protocol.PromptParams{SessionID: "sess-remote", Content: []protocol.ContentBlock{{Type: protocol.ContentText, Text: "/hooks trust-all"}}}, wantCode: 0},
 
+		// P1-11: /undo via ops/invoke or session/prompt requires CapApprove (matching changes/undo).
+		{name: "prompt denied ops/invoke undo path", ctx: tcpCtx(tlsca.CapPrompt), method: protocol.MethodOpsInvoke, params: protocol.OpsInvokeParams{Path: []string{"undo"}}, wantCode: protocol.ErrCodeCapabilityRequired},
+		{name: "prompt denied ops/invoke /undo op", ctx: tcpCtx(tlsca.CapPrompt), method: protocol.MethodOpsInvoke, params: protocol.OpsInvokeParams{Op: "/undo"}, wantCode: protocol.ErrCodeCapabilityRequired},
+		{name: "admin without approve denied ops/invoke undo", ctx: tcpCtx(tlsca.CapAdmin), method: protocol.MethodOpsInvoke, params: protocol.OpsInvokeParams{Path: []string{"undo"}}, wantCode: protocol.ErrCodeCapabilityRequired},
+		{name: "approve allows ops/invoke undo", ctx: tcpCtx(tlsca.CapApprove), method: protocol.MethodOpsInvoke, params: protocol.OpsInvokeParams{Path: []string{"undo"}}, wantCode: 0},
+		{name: "prompt denied /undo in session/prompt", ctx: tcpCtx(tlsca.CapPrompt), method: protocol.MethodSessionPrompt, params: protocol.PromptParams{SessionID: "sess-1", Content: []protocol.ContentBlock{{Type: protocol.ContentText, Text: "/undo"}}}, wantCode: protocol.ErrCodeCapabilityRequired},
+		{name: "admin without approve denied /undo in session/prompt", ctx: tcpCtx(tlsca.CapAdmin), method: protocol.MethodSessionPrompt, params: protocol.PromptParams{SessionID: "sess-1", Content: []protocol.ContentBlock{{Type: protocol.ContentText, Text: "/undo"}}}, wantCode: protocol.ErrCodeCapabilityRequired},
+		{name: "approve allows /undo in session/prompt", ctx: tcpCtx(tlsca.CapApprove), method: protocol.MethodSessionPrompt, params: protocol.PromptParams{SessionID: "sess-1", Content: []protocol.ContentBlock{{Type: protocol.ContentText, Text: "/undo"}}}, wantCode: 0},
+
+		// P1-10: remote workspace refs on settings/set, settings/clear, project/forget, session/delete, session/archive require CapApprove in addition to CapAdmin.
+		{name: "admin without approve denied remote hostId settings/set", ctx: tcpCtx(tlsca.CapAdmin), method: protocol.MethodSettingsSet, params: protocol.SettingsSetParams{Scope: "project", HostID: "devbox", Root: "/srv/app", Key: "ui.theme", Value: "dark"}, wantCode: protocol.ErrCodeCapabilityRequired},
+		{name: "admin without approve denied ssh:// URI settings/set", ctx: tcpCtx(tlsca.CapAdmin), method: protocol.MethodSettingsSet, params: protocol.SettingsSetParams{Scope: "project", Root: "ssh://devbox/srv/app", Key: "ui.theme", Value: "dark"}, wantCode: protocol.ErrCodeCapabilityRequired},
+		{name: "admin+approve allows remote settings/set", ctx: tcpCtx(tlsca.CapAdmin, tlsca.CapApprove), method: protocol.MethodSettingsSet, params: protocol.SettingsSetParams{Scope: "project", HostID: "devbox", Root: "/srv/app", Key: "ui.theme", Value: "dark"}, wantCode: 0},
+		{name: "admin without approve denied remote hostId settings/clear", ctx: tcpCtx(tlsca.CapAdmin), method: protocol.MethodSettingsClear, params: protocol.SettingsClearParams{Scope: "project", HostID: "devbox", Root: "/srv/app", Key: "ui.theme"}, wantCode: protocol.ErrCodeCapabilityRequired},
+		{name: "admin without approve denied ssh:// URI settings/clear", ctx: tcpCtx(tlsca.CapAdmin), method: protocol.MethodSettingsClear, params: protocol.SettingsClearParams{Scope: "project", Root: "ssh://devbox/srv/app", Key: "ui.theme"}, wantCode: protocol.ErrCodeCapabilityRequired},
+		{name: "admin+approve allows remote settings/clear", ctx: tcpCtx(tlsca.CapAdmin, tlsca.CapApprove), method: protocol.MethodSettingsClear, params: protocol.SettingsClearParams{Scope: "project", HostID: "devbox", Root: "/srv/app", Key: "ui.theme"}, wantCode: 0},
+		{name: "admin without approve denied remote project/forget", ctx: tcpCtx(tlsca.CapAdmin), method: protocol.MethodProjectForget, params: protocol.ProjectForgetParams{HostID: "devbox", Root: "/srv/app"}, wantCode: protocol.ErrCodeCapabilityRequired},
+		{name: "admin+approve allows remote project/forget", ctx: tcpCtx(tlsca.CapAdmin, tlsca.CapApprove), method: protocol.MethodProjectForget, params: protocol.ProjectForgetParams{HostID: "devbox", Root: "/srv/app"}, wantCode: 0},
+		{name: "admin without approve denied remote session/delete", ctx: tcpCtx(tlsca.CapAdmin), method: protocol.MethodSessionDelete, params: protocol.SessionDeleteParams{HostID: "devbox", Root: "/srv/app", SessionID: "s-1"}, wantCode: protocol.ErrCodeCapabilityRequired},
+		{name: "admin+approve allows remote session/delete", ctx: tcpCtx(tlsca.CapAdmin, tlsca.CapApprove), method: protocol.MethodSessionDelete, params: protocol.SessionDeleteParams{HostID: "devbox", Root: "/srv/app", SessionID: "s-1"}, wantCode: 0},
+		{name: "admin without approve denied remote session/archive", ctx: tcpCtx(tlsca.CapAdmin), method: protocol.MethodSessionArchive, params: protocol.SessionArchiveParams{HostID: "devbox", Root: "/srv/app", SessionID: "s-1", Archived: true}, wantCode: protocol.ErrCodeCapabilityRequired},
+		{name: "admin+approve allows remote session/archive", ctx: tcpCtx(tlsca.CapAdmin, tlsca.CapApprove), method: protocol.MethodSessionArchive, params: protocol.SessionArchiveParams{HostID: "devbox", Root: "/srv/app", SessionID: "s-1", Archived: true}, wantCode: 0},
+
 		// Finding 5: expired cert on live connection rejected immediately on next RPC.
 		{
 			name: "expired tcp principal denied on next rpc",
@@ -339,4 +365,99 @@ func TestAuthorizeSessionPromptDoesNotStageBinaryAttachments(t *testing.T) {
 			t.Fatalf("staged files after authorize + StartPrompt = %d, want 1", n)
 		}
 	})
+}
+
+func TestPathMigrateTurnStartSerialization(t *testing.T) {
+	t.Setenv("SAGITTARIUS_HOME", t.TempDir())
+	srv, err := NewServer(ServerOptions{SkipLoginShellEnv: true})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	t.Cleanup(func() { _ = srv.Close() })
+
+	turnDone := make(chan struct{})
+	ms := newManagedSession(sessionParams{
+		handleID:     "sess-race",
+		eng:          &engine.Session{SessionID: "sess-race"},
+		app:          agent.NewApp(agent.AppConfig{}),
+		parentCtx:    t.Context(),
+		logger:       srv.logger,
+		allowNewTurn: srv.checkCanStartTurn,
+		onTurnEnd:    func() { close(turnDone) },
+		turnStartRLock: func() func() {
+			srv.pathMigrateMu.RLock()
+			return srv.pathMigrateMu.RUnlock
+		},
+	})
+	t.Cleanup(func() { _ = ms.Close("test_done") })
+
+	srv.mu.Lock()
+	srv.sessions[ms.id] = ms
+	srv.mu.Unlock()
+
+	// 1. Hold pathMigrateMu.Lock(): turn start must block until migration unlocks,
+	// and once claimed, RLock must be released even while the turn is still running.
+	srv.pathMigrateMu.Lock()
+
+	enteredStart := make(chan struct{})
+	turnClaimed := make(chan string, 1)
+	finishTurn := make(chan struct{})
+
+	go func() {
+		ms.opMu.Lock()
+		defer ms.opMu.Unlock()
+		close(enteredStart)
+		tid, startErr := ms.startTurnOpLocked(func(context.Context) (<-chan ui.StreamEvent, error) {
+			ch := make(chan ui.StreamEvent)
+			go func() {
+				<-finishTurn
+				close(ch)
+			}()
+			return ch, nil
+		})
+		if startErr != nil {
+			t.Errorf("startTurnOpLocked: %v", startErr)
+		}
+		turnClaimed <- tid
+	}()
+
+	<-enteredStart
+	select {
+	case tid := <-turnClaimed:
+		srv.pathMigrateMu.Unlock()
+		_ = ms.Close("abort")
+		close(finishTurn)
+		t.Fatalf("startTurnOpLocked claimed %q while pathMigrateMu write lock was held", tid)
+	default:
+	}
+
+	srv.pathMigrateMu.Unlock()
+	if tid := <-turnClaimed; tid == "" {
+		_ = ms.Close("abort")
+		close(finishTurn)
+		t.Fatal("expected non-empty turnID after pathMigrateMu unlocked")
+	}
+
+	// 2. While the turn is still running (finishTurn still open), handleSettingsSet
+	// for paths.projectDir must acquire pathMigrateMu.Lock() without deadlocking
+	// (proving RLock was released!) and immediately return ErrCodeTurnInProgress.
+	setRaw, err := json.Marshal(protocol.SettingsSetParams{
+		Scope: "global",
+		Key:   "paths.projectDir",
+		Value: ".agent",
+	})
+	if err != nil {
+		_ = ms.Close("abort")
+		close(finishTurn)
+		t.Fatal(err)
+	}
+	_, setErr := srv.handleSettingsSet(t.Context(), setRaw)
+	_ = ms.Close("test_done")
+	close(finishTurn)
+	<-turnDone
+
+	var rpcErr *jsonrpc.RPCError
+	if !errors.As(setErr, &rpcErr) || rpcErr.Code != protocol.ErrCodeTurnInProgress {
+		t.Fatalf("handleSettingsSet during active turn = %v, want ErrCodeTurnInProgress", setErr)
+	}
 }

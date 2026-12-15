@@ -23,6 +23,13 @@ import (
 )
 
 func runDaemonCommand(args []string) int {
+	if len(args) > 0 {
+		switch strings.ToLower(strings.TrimSpace(args[0])) {
+		case "help", "-h", "--help":
+			printDaemonUsage()
+			return 0
+		}
+	}
 	sub := "run"
 	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
 		sub = strings.ToLower(strings.TrimSpace(args[0]))
@@ -37,6 +44,9 @@ func runDaemonCommand(args []string) int {
 	socketFlag := fs.String("socket", "", "override Unix domain socket path")
 	whenIdleFlag := fs.Bool("when-idle", false, "wait for in-flight turns to finish before stopping")
 	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
 		return 2
 	}
 
@@ -67,6 +77,23 @@ func runDaemonCommand(args []string) int {
 		fmt.Fprintf(os.Stderr, "sagittarius daemon: unknown subcommand %q (expected run|status|stop|install|uninstall|bridge|tls)\n", sub)
 		return 2
 	}
+}
+
+func printDaemonUsage() {
+	fmt.Fprintln(os.Stderr, `Usage: sagittarius daemon [subcommand] [flags]
+
+Subcommands:
+  run        Run the per-user daemon in the foreground (default)
+  status     Show running daemon PID, version, active sessions, and socket
+  stop       Stop the running daemon (--when-idle waits for active turns)
+  install    Install the per-user background service manifest
+  uninstall  Remove the per-user background service manifest
+  bridge     Bridge stdin/stdout to the local Unix daemon socket
+  tls        Manage daemon TCP+mTLS certificates and enrolled clients
+
+Flags:
+  --socket string   override Unix domain socket path
+  --when-idle       wait for in-flight turns to finish before stopping`)
 }
 
 func runDaemonForeground(sockPath string) int {

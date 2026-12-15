@@ -221,7 +221,7 @@ desktop-app: desktop-build $(BINARY) $(REMOTE_BINARIES) $(DESKTOP_ICNS)
 	@rm -rf $(DESKTOP_APP)
 	@mkdir -p $(DESKTOP_APP)/Contents/MacOS $(DESKTOP_APP)/Contents/Resources/remote $(DESKTOP_APP)/Contents/Helpers
 	@cp $(REMOTE_BINARIES) $(DESKTOP_APP)/Contents/Resources/remote/
-	@cp desktop/Info.plist $(DESKTOP_APP)/Contents/Info.plist
+	@sed 's|0\.30\.0-dev|$(patsubst v%,%,$(VERSION))|g' desktop/Info.plist > $(DESKTOP_APP)/Contents/Info.plist
 	@cp $(DESKTOP_BIN) $(DESKTOP_APP)/Contents/MacOS/Sagittarius
 	@cp $(BINARY) $(DESKTOP_HELPER)
 	@cp $(DESKTOP_ICNS) $(DESKTOP_APP)/Contents/Resources/Sagittarius.icns

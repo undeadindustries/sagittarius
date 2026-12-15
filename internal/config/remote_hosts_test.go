@@ -277,6 +277,18 @@ func TestRemoteHostGCPIAPValidationAndRoundTrip(t *testing.T) {
 			wantValid: false,
 		},
 		{
+			name: "flag injection account starting with dash rejected",
+			prof: config.RemoteHostProfile{
+				Transport: config.TransportGCPIAP,
+				IAP: &config.GCPIAPConfig{
+					Project:  "example-proj-123",
+					Instance: "vm-1",
+					Account:  "--impersonate-service-account=attacker@example.com",
+				},
+			},
+			wantValid: false,
+		},
+		{
 			name: "unknown transport rejected",
 			prof: config.RemoteHostProfile{
 				Transport: "carrier-pigeon",

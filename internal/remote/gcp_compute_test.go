@@ -435,3 +435,150 @@ func TestPruneAndAppendSSHKeys(t *testing.T) {
 		t.Fatalf("new entry not appended: %q", lines[2])
 	}
 }
+
+func TestGCEHostKeyCallbackFailsClosedOnUnreadableOrMalformedKnownHosts(t *testing.T) {
+	addr := &net.TCPAddr{IP: net.ParseIP("127.0.0.1"), Port: 22}
+	attackerKey := testPublicKey(t)
+
+	t.Run("empty known_hosts still allows initial TOFU", func(t *testing.T) {
+		home := t.TempDir()
+		t.Setenv("SAGITTARIUS_HOME", home)
+		t.Setenv("HOME", home)
+
+		sshDir := filepath.Join(home, ".ssh")
+		if err := os.MkdirAll(sshDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(sshDir, "google_compute_known_hosts"), nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		khPath, err := sagittariusGCPKnownHostsPath()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(khPath, []byte("# comment only\n\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		resolver := NewGCEResolver(NewGCPTokenProvider())
+		cb := resolver.HostKeyCallback(&resolvedGCEInstance{
+			Project:    "example-proj-123",
+			Zone:       "us-central1-a",
+			Instance:   "vm-empty",
+			InstanceID: "111222333",
+		})
+		if err := cb("compute.111222333:22", addr, attackerKey); err != nil {
+			t.Fatalf("expected empty/comment-only known_hosts to allow TOFU, got: %v", err)
+		}
+	})
+
+	t.Run("malformed google_compute_known_hosts fails closed", func(t *testing.T) {
+		home := t.TempDir()
+		t.Setenv("SAGITTARIUS_HOME", home)
+		t.Setenv("HOME", home)
+
+		sshDir := filepath.Join(home, ".ssh")
+		if err := os.MkdirAll(sshDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		gceKH := filepath.Join(sshDir, "google_compute_known_hosts")
+		if err := os.WriteFile(gceKH, []byte("compute.444555666 invalid-key-type !!!not-base64!!!\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		resolver := NewGCEResolver(NewGCPTokenProvider())
+		cb := resolver.HostKeyCallback(&resolvedGCEInstance{
+			Project:    "example-proj-123",
+			Zone:       "us-central1-a",
+			Instance:   "vm-malformed-gce",
+			InstanceID: "444555666",
+		})
+		if err := cb("compute.444555666:22", addr, attackerKey); err == nil {
+			t.Fatal("expected malformed google_compute_known_hosts to fail closed instead of falling through to TOFU")
+		}
+	})
+
+	t.Run("malformed sagittarius gcp_known_hosts fails closed", func(t *testing.T) {
+		home := t.TempDir()
+		t.Setenv("SAGITTARIUS_HOME", home)
+		t.Setenv("HOME", home)
+
+		khPath, err := sagittariusGCPKnownHostsPath()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(khPath, []byte("corrupted line without key\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		resolver := NewGCEResolver(NewGCPTokenProvider())
+		cb := resolver.HostKeyCallback(&resolvedGCEInstance{
+			Project:    "example-proj-123",
+			Zone:       "us-central1-a",
+			Instance:   "vm-malformed-sag",
+			InstanceID: "777888999",
+		})
+		if err := cb("compute.777888999:22", addr, attackerKey); err == nil {
+			t.Fatal("expected malformed gcp_known_hosts to fail closed")
+		}
+	})
+
+	t.Run("unreadable known_hosts files fail closed", func(t *testing.T) {
+		if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+			t.Skip("POSIX chmod 0000 permission enforcement requires non-root Unix")
+		}
+		home := t.TempDir()
+		t.Setenv("SAGITTARIUS_HOME", home)
+		t.Setenv("HOME", home)
+
+		pinnedKey := testPublicKey(t)
+		sshDir := filepath.Join(home, ".ssh")
+		if err := os.MkdirAll(sshDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		gceKH := filepath.Join(sshDir, "google_compute_known_hosts")
+		line := knownhosts.Line([]string{"compute.999888777"}, pinnedKey)
+		if err := os.WriteFile(gceKH, []byte(line+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(gceKH, 0o000); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(gceKH, 0o600) })
+
+		resolver := NewGCEResolver(NewGCPTokenProvider())
+		cb := resolver.HostKeyCallback(&resolvedGCEInstance{
+			Project:    "example-proj-123",
+			Zone:       "us-central1-a",
+			Instance:   "vm-unreadable-gce",
+			InstanceID: "999888777",
+		})
+		if err := cb("compute.999888777:22", addr, attackerKey); err == nil {
+			t.Fatal("expected unreadable google_compute_known_hosts to fail closed instead of TOFU-accepting attacker key")
+		}
+
+		// Restore google_compute_known_hosts removal and test unreadable gcp_known_hosts.
+		if err := os.Chmod(gceKH, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Remove(gceKH); err != nil {
+			t.Fatal(err)
+		}
+
+		khPath, err := sagittariusGCPKnownHostsPath()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(khPath, []byte(line+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(khPath, 0o000); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(khPath, 0o600) })
+
+		if err := cb("compute.999888777:22", addr, attackerKey); err == nil {
+			t.Fatal("expected unreadable gcp_known_hosts to fail closed")
+		}
+	})
+}

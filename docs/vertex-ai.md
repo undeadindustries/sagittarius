@@ -121,7 +121,7 @@ Gemini models for that project.
 }
 ```
 
-`vertex` is an alias for `gemini-vertex` in `/model` and `/provider use`.
+`vertex` is an alias for `gemini-vertex` in `/model`, and you can configure or switch providers in `/providers`.
 
 ## Web tools
 

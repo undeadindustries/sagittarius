@@ -542,12 +542,16 @@ func FormatSessionList(infos []SessionInfo) string {
 		if len(title) > 100 {
 			title = title[:97] + "..."
 		}
+		shortID := s.ID
+		if len(shortID) > 8 {
+			shortID = shortID[:8]
+		}
 		fmt.Fprintf(&sb, "  %d. %s (%s%s) [%s]\n",
 			s.Index,
 			title,
 			FormatRelativeTime(s.LastUpdated),
 			current,
-			s.ID[:8],
+			shortID,
 		)
 	}
 	return sb.String()

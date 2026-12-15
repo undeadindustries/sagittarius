@@ -442,3 +442,167 @@ func TestMigrateProjectDir_RemoteProjectDirFS(t *testing.T) {
 		}
 	})
 }
+
+func TestMigrateGlobalDir_RuntimeArtifactsAndPreexistingSharedDir(t *testing.T) {
+	t.Run("moves runtime artifacts and preserves pre-existing skills and AGENTS.md when source had no skills", func(t *testing.T) {
+		home := t.TempDir()
+		t.Setenv("SAGITTARIUS_HOME", home)
+		t.Setenv(GlobalDirEnvOverride, "")
+
+		canonical := filepath.Join(home, SagittariusDir)
+		agentDir := filepath.Join(home, ".agent")
+
+		// Pre-populate ~/.agent with another tool's skills, AGENTS.md, and daemon config.
+		mustWriteTestFile(t, filepath.Join(agentDir, "AGENTS.md"), "# other-tool rules")
+		mustWriteTestFile(t, filepath.Join(agentDir, "skills", "other-skill", "SKILL.md"), "other tool skill")
+		mustWriteTestFile(t, filepath.Join(agentDir, "daemon", "other-daemon.conf"), "port=9000")
+		mustWriteTestFile(t, filepath.Join(agentDir, "rules", "style.md"), "keep rules")
+
+		// Source ~/.sagittarius has NO skills/ and NO AGENTS.md (only settings.json).
+		mustWriteTestFile(t, filepath.Join(canonical, "settings.json"), `{"ui":{"theme":"dark"}}`)
+
+		if _, err := MigrateGlobalDir("~/.agent"); err != nil {
+			t.Fatalf("MigrateGlobalDir(~/.agent): %v", err)
+		}
+
+		// Simulate runtime artifacts created while active in ~/.agent.
+		mustWriteTestFile(t, filepath.Join(agentDir, "trusted_hooks.json"), `{"trusted":{"fp1":{}}}`)
+		mustWriteTestFile(t, filepath.Join(agentDir, "daemon", "tls", "ca.crt"), "CERT-DATA")
+		mustWriteTestFile(t, filepath.Join(agentDir, "tui-drafts", "draft-1.json"), `{"text":"wip"}`)
+		mustWriteTestFile(t, filepath.Join(agentDir, "MEMORY.md"), "- learned fact")
+		mustWriteTestFile(t, filepath.Join(agentDir, "skills", "my-new-skill", "SKILL.md"), "new sag skill")
+
+		// Reset back to canonical ~/.sagittarius.
+		res, err := MigrateGlobalDir("")
+		if err != nil {
+			t.Fatalf("MigrateGlobalDir(reset): %v", err)
+		}
+		if !res.Changed {
+			t.Fatal("expected Changed=true on reset")
+		}
+
+		// Pre-existing files in ~/.agent MUST remain untouched.
+		if got := mustReadTestFile(t, filepath.Join(agentDir, "AGENTS.md")); got != "# other-tool rules" {
+			t.Fatalf("pre-existing AGENTS.md stolen or altered: %q", got)
+		}
+		if got := mustReadTestFile(t, filepath.Join(agentDir, "skills", "other-skill", "SKILL.md")); got != "other tool skill" {
+			t.Fatalf("pre-existing skills/other-skill stolen or altered: %q", got)
+		}
+		if got := mustReadTestFile(t, filepath.Join(agentDir, "daemon", "other-daemon.conf")); got != "port=9000" {
+			t.Fatalf("pre-existing daemon/other-daemon.conf stolen or altered: %q", got)
+		}
+		if got := mustReadTestFile(t, filepath.Join(agentDir, "rules", "style.md")); got != "keep rules" {
+			t.Fatalf("pre-existing rules/style.md stolen or altered: %q", got)
+		}
+
+		// Newly created Sagittarius runtime artifacts MUST move back to ~/.sagittarius.
+		if got := mustReadTestFile(t, filepath.Join(canonical, "trusted_hooks.json")); !strings.Contains(got, "fp1") {
+			t.Fatalf("trusted_hooks.json not migrated back: %q", got)
+		}
+		if got := mustReadTestFile(t, filepath.Join(canonical, "daemon", "tls", "ca.crt")); got != "CERT-DATA" {
+			t.Fatalf("daemon/tls/ca.crt not migrated back: %q", got)
+		}
+		if got := mustReadTestFile(t, filepath.Join(canonical, "tui-drafts", "draft-1.json")); !strings.Contains(got, "wip") {
+			t.Fatalf("tui-drafts not migrated back: %q", got)
+		}
+		if got := mustReadTestFile(t, filepath.Join(canonical, "MEMORY.md")); got != "- learned fact" {
+			t.Fatalf("MEMORY.md not migrated back: %q", got)
+		}
+		if got := mustReadTestFile(t, filepath.Join(canonical, "skills", "my-new-skill", "SKILL.md")); got != "new sag skill" {
+			t.Fatalf("newly created skills/my-new-skill not migrated back: %q", got)
+		}
+		assertNotExist(t, filepath.Join(agentDir, "trusted_hooks.json"))
+		assertNotExist(t, filepath.Join(agentDir, "daemon", "tls"))
+		assertNotExist(t, filepath.Join(agentDir, "tui-drafts"))
+		assertNotExist(t, filepath.Join(agentDir, "MEMORY.md"))
+		assertNotExist(t, filepath.Join(agentDir, "skills", "my-new-skill"))
+	})
+
+	t.Run("deduped identical AGENTS.md in shared target is preserved on reset", func(t *testing.T) {
+		home := t.TempDir()
+		t.Setenv("SAGITTARIUS_HOME", home)
+		t.Setenv(GlobalDirEnvOverride, "")
+
+		canonical := filepath.Join(home, SagittariusDir)
+		agentDir := filepath.Join(home, ".agent")
+
+		mustWriteTestFile(t, filepath.Join(canonical, "settings.json"), `{}`)
+		mustWriteTestFile(t, filepath.Join(canonical, "AGENTS.md"), "# shared rules")
+		mustWriteTestFile(t, filepath.Join(agentDir, "AGENTS.md"), "# shared rules")
+
+		if _, err := MigrateGlobalDir("~/.agent"); err != nil {
+			t.Fatalf("MigrateGlobalDir(~/.agent): %v", err)
+		}
+		if _, err := MigrateGlobalDir(""); err != nil {
+			t.Fatalf("MigrateGlobalDir(reset): %v", err)
+		}
+
+		// ~/.agent/AGENTS.md pre-existed in ~/.agent and must NOT be stolen on reset.
+		if got := mustReadTestFile(t, filepath.Join(agentDir, "AGENTS.md")); got != "# shared rules" {
+			t.Fatalf("expected pre-existing ~/.agent/AGENTS.md to remain intact, got %q", got)
+		}
+	})
+
+	t.Run("manual home.json without preexistingEntries never steals shared skills or AGENTS.md", func(t *testing.T) {
+		home := t.TempDir()
+		t.Setenv("SAGITTARIUS_HOME", home)
+		t.Setenv(GlobalDirEnvOverride, "")
+
+		canonical := filepath.Join(home, SagittariusDir)
+		agentDir := filepath.Join(home, ".agent")
+
+		mustWriteTestFile(t, filepath.Join(agentDir, "AGENTS.md"), "# manual shared")
+		mustWriteTestFile(t, filepath.Join(agentDir, "skills", "other", "SKILL.md"), "other")
+		mustWriteTestFile(t, filepath.Join(agentDir, "settings.json"), `{"a":1}`)
+		mustWriteTestFile(t, filepath.Join(agentDir, "trusted_hooks.json"), `{}`)
+		mustWriteTestFile(t, filepath.Join(agentDir, "daemon", "tls", "server.crt"), "CRT")
+		mustWriteTestFile(t, filepath.Join(agentDir, "tui-drafts", "d.json"), `{}`)
+
+		if err := writeHomePointerAtomic(canonical, HomePointer{
+			Version:   1,
+			GlobalDir: agentDir,
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		if _, err := MigrateGlobalDir(""); err != nil {
+			t.Fatalf("MigrateGlobalDir(reset): %v", err)
+		}
+		if got := mustReadTestFile(t, filepath.Join(agentDir, "AGENTS.md")); got != "# manual shared" {
+			t.Fatalf("manual pointer reset stole AGENTS.md: %q", got)
+		}
+		if got := mustReadTestFile(t, filepath.Join(agentDir, "skills", "other", "SKILL.md")); got != "other" {
+			t.Fatalf("manual pointer reset stole skills/other: %q", got)
+		}
+		if got := mustReadTestFile(t, filepath.Join(canonical, "daemon", "tls", "server.crt")); got != "CRT" {
+			t.Fatalf("daemon/tls not moved back: %q", got)
+		}
+		if got := mustReadTestFile(t, filepath.Join(canonical, "trusted_hooks.json")); got != `{}` {
+			t.Fatalf("trusted_hooks.json not moved back: %q", got)
+		}
+		if got := mustReadTestFile(t, filepath.Join(canonical, "tui-drafts", "d.json")); got != `{}` {
+			t.Fatalf("tui-drafts not moved back: %q", got)
+		}
+	})
+}
+
+func TestMigrateGlobalDir_RejectsWhenEnvOverrideSet(t *testing.T) {
+	home := t.TempDir()
+	envDir := filepath.Join(t.TempDir(), "env-sag")
+	t.Setenv("SAGITTARIUS_HOME", home)
+	t.Setenv(GlobalDirEnvOverride, envDir)
+
+	mustWriteTestFile(t, filepath.Join(envDir, "settings.json"), `{"env":true}`)
+
+	_, err := MigrateGlobalDir("~/.agent")
+	if err == nil {
+		t.Fatalf("expected MigrateGlobalDir to fail when %s is set", GlobalDirEnvOverride)
+	}
+	if !strings.Contains(err.Error(), GlobalDirEnvOverride) {
+		t.Fatalf("error %q should mention %s", err.Error(), GlobalDirEnvOverride)
+	}
+	assertNotExist(t, filepath.Join(home, SagittariusDir, HomePointerFileName))
+	if got := mustReadTestFile(t, filepath.Join(envDir, "settings.json")); got != `{"env":true}` {
+		t.Fatalf("env settings.json should be untouched: %q", got)
+	}
+}
