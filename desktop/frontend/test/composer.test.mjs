@@ -313,3 +313,14 @@ test("workspace cancel button and turn_done queue handling guard DOM writes and 
     /void rpc\.cancel\(cur\.handle\.sessionId,\s*turnId\)\.catch\(\(\) => undefined\);/,
   );
 });
+
+test("Send button shares active mode pill color, gradient, and outline tokens across all modes", () => {
+  const wsSrc = readFileSync(new URL("../src/workspace.ts", import.meta.url), "utf8");
+  const cssSrc = readFileSync(new URL("../src/styles.css", import.meta.url), "utf8");
+  assert.match(wsSrc, /btn\(\s*"Send",\s*"btn btn-sm sag-send-btn px-3"/);
+  assert.match(wsSrc, /this\.sendBtn\.dataset\["mode"\]\s*=\s*footer\.composerMode/);
+  for (const mode of ["agent", "plan", "ask", "debug"]) {
+    assert.match(cssSrc, new RegExp(`\\.btn\\.sag-send-btn\\[data-mode="${mode}"\\]`));
+  }
+  assert.match(cssSrc, /\.sag-mode-pill\[aria-pressed="true"\],\s*\.btn\.sag-send-btn\s*\{/);
+});

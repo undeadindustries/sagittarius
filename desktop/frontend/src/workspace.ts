@@ -3340,9 +3340,14 @@ export class WorkspaceController {
     );
     this.cancelBtn.hidden = true;
 
-    this.sendBtn = btn("Send", "btn btn-sm btn-primary px-3", () => {
-      void this.submitComposer();
-    });
+    this.sendBtn = btn(
+      "Send",
+      "btn btn-sm sag-send-btn px-3",
+      () => {
+        void this.submitComposer();
+      },
+      { "data-mode": "agent" },
+    );
 
     // Persistent bottom-bar controls patched in place during streaming.
     this.modePillRefs.clear();
@@ -8510,14 +8515,24 @@ export class WorkspaceController {
     }
 
     if (!cur) {
-      this.composerBoxEl.dataset["mode"] = "agent";
+      if (this.composerBoxEl.dataset["mode"] !== "agent") {
+        this.composerBoxEl.dataset["mode"] = "agent";
+      }
+      if (this.sendBtn.dataset["mode"] !== "agent") {
+        this.sendBtn.dataset["mode"] = "agent";
+      }
       this.closePopover();
       this.statusFooterEl.hidden = true;
       return;
     }
 
     const footer = resolveDisplayedFooterState(cur.handle);
-    this.composerBoxEl.dataset["mode"] = footer.composerMode;
+    if (this.composerBoxEl.dataset["mode"] !== footer.composerMode) {
+      this.composerBoxEl.dataset["mode"] = footer.composerMode;
+    }
+    if (this.sendBtn.dataset["mode"] !== footer.composerMode) {
+      this.sendBtn.dataset["mode"] = footer.composerMode;
+    }
     this.statusFooterEl.hidden = false;
 
     for (const m of ["agent", "plan", "ask", "debug"] as const) {

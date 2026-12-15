@@ -1311,11 +1311,16 @@ dialog.sag-dialog.sag-dialog-wide .sag-dialog-body {
 
 .sag-metrics-strip { font-weight: 500; }
 
-/* Per-mode pills: soft tinted gradient fill + matching glow */
-.sag-mode-pill[data-mode="agent"] { --mode-c: var(--sag-purple); }
-.sag-mode-pill[data-mode="plan"]  { --mode-c: var(--sag-yellow); }
-.sag-mode-pill[data-mode="ask"]   { --mode-c: var(--sag-green); }
-.sag-mode-pill[data-mode="debug"] { --mode-c: var(--sag-red); }
+/* Per-mode pills & Send button: soft tinted gradient fill + matching outline/glow */
+.sag-mode-pill[data-mode="agent"],
+.btn.sag-send-btn,
+.btn.sag-send-btn[data-mode="agent"] { --mode-c: var(--sag-purple); }
+.sag-mode-pill[data-mode="plan"],
+.btn.sag-send-btn[data-mode="plan"]  { --mode-c: var(--sag-yellow); }
+.sag-mode-pill[data-mode="ask"],
+.btn.sag-send-btn[data-mode="ask"]   { --mode-c: var(--sag-green); }
+.sag-mode-pill[data-mode="debug"],
+.btn.sag-send-btn[data-mode="debug"] { --mode-c: var(--sag-red); }
 
 /* Composer focus gradient: brand gradient in agent mode, mode-weighted gradient otherwise */
 .sag-composer-box,
@@ -1353,7 +1358,8 @@ dialog.sag-dialog.sag-dialog-wide .sag-dialog-body {
 
 .sag-mode-pill:hover { color: var(--mode-c, var(--bs-body-color)); }
 
-.sag-mode-pill[aria-pressed="true"] {
+.sag-mode-pill[aria-pressed="true"],
+.btn.sag-send-btn {
   color: var(--mode-c);
   background: linear-gradient(
     135deg,
@@ -1363,6 +1369,60 @@ dialog.sag-dialog.sag-dialog-wide .sag-dialog-body {
   box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--mode-c) 45%, transparent),
     0 0 10px color-mix(in srgb, var(--mode-c) 18%, transparent);
   font-weight: 600;
+}
+
+.btn.sag-send-btn {
+  --bs-btn-color: var(--mode-c);
+  --bs-btn-bg: transparent;
+  --bs-btn-border-color: transparent;
+  --bs-btn-hover-color: var(--mode-c);
+  --bs-btn-hover-bg: transparent;
+  --bs-btn-hover-border-color: transparent;
+  --bs-btn-active-color: var(--mode-c);
+  --bs-btn-active-bg: transparent;
+  --bs-btn-active-border-color: transparent;
+  --bs-btn-disabled-color: var(--mode-c);
+  --bs-btn-disabled-bg: transparent;
+  --bs-btn-disabled-border-color: transparent;
+  border: 0;
+  padding-block: calc(var(--bs-btn-padding-y) + var(--bs-btn-border-width));
+  transition: background 120ms ease, color 120ms ease, box-shadow 120ms ease, opacity 120ms ease;
+}
+
+.btn.sag-send-btn:hover:not(:disabled) {
+  color: var(--mode-c);
+  background: linear-gradient(
+    135deg,
+    color-mix(in srgb, var(--mode-c) 40%, transparent),
+    color-mix(in srgb, var(--mode-c) 16%, transparent)
+  );
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--mode-c) 65%, transparent),
+    0 0 14px color-mix(in srgb, var(--mode-c) 26%, transparent);
+}
+
+.btn.sag-send-btn:active:not(:disabled),
+:not(.btn-check) + .btn.sag-send-btn:active:not(:disabled) {
+  color: var(--mode-c);
+  background: linear-gradient(
+    135deg,
+    color-mix(in srgb, var(--mode-c) 46%, transparent),
+    color-mix(in srgb, var(--mode-c) 20%, transparent)
+  );
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--mode-c) 72%, transparent),
+    0 0 8px color-mix(in srgb, var(--mode-c) 22%, transparent);
+}
+
+.btn.sag-send-btn:focus-visible {
+  color: var(--mode-c);
+  outline: 2px solid color-mix(in srgb, var(--mode-c) 75%, transparent);
+  outline-offset: 2px;
+}
+
+.btn.sag-send-btn:disabled {
+  color: var(--mode-c);
+  opacity: 0.45;
+  cursor: not-allowed;
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--mode-c) 30%, transparent);
 }
 
 .sag-mode-pill.is-pending {
