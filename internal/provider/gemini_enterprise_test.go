@@ -1500,8 +1500,11 @@ func TestDecodeEnterpriseToolCallPayloadEscapeRepair(t *testing.T) {
 		t.Parallel()
 		raw := `{"name":"run_shell_command","arguments":{"command":"python3 - <<'EOF'\nprint(f\"price: \${val:.6f} it\'s ok\")\nEOF"}}`
 		var filter enterpriseToolStreamFilter
-		safe := filter.push(openSagittariusToolCallTag + raw + closeSagittariusToolCallTag)
-		trailing, calls := filter.finish()
+		safe, stopped := filter.push(openSagittariusToolCallTag + raw + closeSagittariusToolCallTag)
+		trailing, calls, hallucinated := filter.finish()
+		if stopped || hallucinated {
+			t.Fatalf("unexpected stop/hallucination: stopped=%v hallucinated=%v", stopped, hallucinated)
+		}
 		if safe != "" || trailing != "" {
 			t.Fatalf("unexpected leaked text: safe=%q trailing=%q", safe, trailing)
 		}
@@ -1763,5 +1766,632 @@ func TestEnterpriseWebUtilityClientSearchAndSummarize(t *testing.T) {
 	summary, err := util.Summarize(context.Background(), "summarize this")
 	if err != nil || !strings.Contains(summary, "Latest release is v1.27.") {
 		t.Fatalf("Summarize = (%q, %v)", summary, err)
+	}
+}
+
+func TestGeminiEnterpriseToolStreamFilterHallucinationTruncation(t *testing.T) {
+	t.Parallel()
+
+	call := func(cmd string) string {
+		return openSagittariusToolCallTag +
+			fmt.Sprintf(`{"name":"run_shell_command","arguments":{"command":%q}}`, cmd) +
+			closeSagittariusToolCallTag
+	}
+
+	r41Full := call("bq query 1") + "\n" +
+		call("bq query 2") + "\n" +
+		call("bq query 3") + "\n" +
+		call("bq query 4") + "\n\n" +
+		"[User]\n" +
+		`<sagittarius_tool_result id="call_run_shell_command_912679e8_153" name="run_shell_command">{"output":"fake1"}</sagittarius_tool_result>` + "\n\n" +
+		"[Assistant]\nWhoa, crystal clear!\n" +
+		call("bq hallucinated 5") + "\n\n" +
+		"[User]\n" +
+		`<sagittarius_tool_result id="call_run_shell_command_ef279a50_157" name="run_shell_command">{"output":"148 vs 139"}</sagittarius_tool_result>` + "\n\n" +
+		"[Assistant]\nWe have 100% query-verified answers."
+
+	tests := []struct {
+		name             string
+		chunks           []string
+		wantProse        string
+		wantCalls        []string // expected command args
+		wantStopped      bool
+		wantHallucinated bool
+	}{
+		{
+			name:             "record 41 multi-turn hallucination in single chunk rescues only first 4 calls",
+			chunks:           []string{r41Full},
+			wantProse:        "",
+			wantCalls:        []string{"bq query 1", "bq query 2", "bq query 3", "bq query 4"},
+			wantStopped:      true,
+			wantHallucinated: true,
+		},
+		{
+			name: "record 41 multi-turn hallucination split across chunks stops at [User]",
+			chunks: []string{
+				call("bq query 1") + "\n" + call("bq query 2") + "\n",
+				call("bq query 3") + "\n" + call("bq query 4") + "\n\n[User",
+				"]\n<sagittarius_tool_result id=\"call_run_shell_command_912679e8_153\" name=\"run_shell_command\">{\"output\":\"fake\"}</sagittarius_tool_result>\n\n[Assistant]\n" + call("bq hallucinated 5"),
+			},
+			wantProse:        "",
+			wantCalls:        []string{"bq query 1", "bq query 2", "bq query 3", "bq query 4"},
+			wantStopped:      true,
+			wantHallucinated: true,
+		},
+		{
+			name: "multi-call turn suppresses inter-call newlines without marking hallucinated",
+			chunks: []string{
+				call("cmd1") + "\n",
+				call("cmd2") + "\n\n",
+				call("cmd3") + "\n",
+			},
+			wantProse:        "",
+			wantCalls:        []string{"cmd1", "cmd2", "cmd3"},
+			wantStopped:      false,
+			wantHallucinated: false,
+		},
+		{
+			name: "short trailing prose after tool call is dropped and marks hallucinated",
+			chunks: []string{
+				"Checking BigQuery.\n" + call("bq check") + "\nBased on the output, the answer is 42.",
+			},
+			wantProse:        "Checking BigQuery.\n",
+			wantCalls:        []string{"bq check"},
+			wantStopped:      false,
+			wantHallucinated: true,
+		},
+		{
+			name: "runaway post-call prose without [User] triggers early stop",
+			chunks: []string{
+				call("bq check") + "\n" + strings.Repeat("Fabricated report sentence. ", 30),
+			},
+			wantProse:        "",
+			wantCalls:        []string{"bq check"},
+			wantStopped:      true,
+			wantHallucinated: true,
+		},
+		{
+			name: "pre-call hallucinated [User] tool_result with zero tool calls stops cleanly",
+			chunks: []string{
+				"[User]\n<sagittarius_tool",
+				"_result id=\"call_run_shell_command_912679e8_153\" name=\"run_shell_command\">{\"output\":\"fake\"}</sagittarius_tool_result>\n[Assistant]\n" + call("never run"),
+			},
+			wantProse:        "",
+			wantCalls:        nil,
+			wantStopped:      true,
+			wantHallucinated: true,
+		},
+		{
+			name: "pre-call hallucinated tool_result after real prose preserves clean prose only",
+			chunks: []string{
+				"Here is what I found.\n\n[User]\n",
+				`<sagittarius_tool_result id="call_read_file_12345678_1" name="read_file">{"content":"fake"}</sagittarius_tool_result>`,
+			},
+			wantProse:        "Here is what I found.\n\n",
+			wantCalls:        nil,
+			wantStopped:      true,
+			wantHallucinated: true,
+		},
+		{
+			name: "fenced code block quoting [User] and sagittarius_tool_result passes through untouched",
+			chunks: []string{
+				"Format example:\n``",
+				"`xml\n[User]\n<sagittarius_tool_result id=\"call_read_file_12345678_1\" name=\"read_file\">{}</sagittarius_tool_result>\n```\nDone.",
+			},
+			wantProse:        "Format example:\n```xml\n[User]\n<sagittarius_tool_result id=\"call_read_file_12345678_1\" name=\"read_file\">{}</sagittarius_tool_result>\n```\nDone.",
+			wantCalls:        nil,
+			wantStopped:      false,
+			wantHallucinated: false,
+		},
+		{
+			name: "inline backtick quoting sagittarius_tool_result id= passes through untouched",
+			chunks: []string{
+				"The host formats results as `<sagittarius_tool_result id=\"...\">`.",
+			},
+			wantProse:        "The host formats results as `<sagittarius_tool_result id=\"...\">`.",
+			wantCalls:        nil,
+			wantStopped:      false,
+			wantHallucinated: false,
+		},
+		{
+			name: "invalid JSON inside sagittarius_tool_call in prose does not trigger post-call buffering",
+			chunks: []string{
+				"Example: <sagittarius_tool_call>not-json</sagittarius_tool_call> followed by normal prose.",
+			},
+			wantProse:        "Example: <sagittarius_tool_call>not-json</sagittarius_tool_call> followed by normal prose.",
+			wantCalls:        nil,
+			wantStopped:      false,
+			wantHallucinated: false,
+		},
+		{
+			name: "unclosed sagittarius_tool_call followed by hallucinated [User] tool_result recovers valid call",
+			chunks: []string{
+				openSagittariusToolCallTag + `{"name":"run_shell_command","arguments":{"command":"ls -la"}}` +
+					"\n[User]\n<sagittarius_tool_result id=\"call_run_shell_command_abcd1234_1\" name=\"run_shell_command\">{\"output\":\"fake\"}</sagittarius_tool_result>",
+			},
+			wantProse:        "",
+			wantCalls:        []string{"ls -la"},
+			wantStopped:      true,
+			wantHallucinated: true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var (
+				filter  enterpriseToolStreamFilter
+				prose   strings.Builder
+				stopped bool
+			)
+			for _, ch := range tc.chunks {
+				safe, s := filter.push(ch)
+				prose.WriteString(safe)
+				if s {
+					stopped = true
+					break
+				}
+			}
+			trailing, calls, hallucinated := filter.finish()
+			prose.WriteString(trailing)
+
+			if prose.String() != tc.wantProse {
+				t.Fatalf("prose = %q, want %q", prose.String(), tc.wantProse)
+			}
+			if stopped != tc.wantStopped {
+				t.Fatalf("stopped = %v, want %v", stopped, tc.wantStopped)
+			}
+			if hallucinated != tc.wantHallucinated {
+				t.Fatalf("hallucinated = %v, want %v", hallucinated, tc.wantHallucinated)
+			}
+			if len(calls) != len(tc.wantCalls) {
+				t.Fatalf("len(calls) = %d (%+v), want %d (%v)", len(calls), calls, len(tc.wantCalls), tc.wantCalls)
+			}
+			for i, wantCmd := range tc.wantCalls {
+				if gotCmd, _ := calls[i].Args["command"].(string); gotCmd != wantCmd {
+					t.Fatalf("calls[%d].command = %q, want %q", i, gotCmd, wantCmd)
+				}
+			}
+		})
+	}
+}
+
+func TestGeminiEnterpriseHallucinationAbortsStreamAndResetsSession(t *testing.T) {
+	t.Parallel()
+
+	var (
+		mu             sync.Mutex
+		requests       []streamAssistRequest
+		turn           int
+		abortedEarlyCh = make(chan bool, 1)
+	)
+
+	callJSON := func(cmd string) string {
+		return openSagittariusToolCallTag +
+			fmt.Sprintf(`{"name":"run_shell_command","arguments":{"command":%q}}`, cmd) +
+			closeSagittariusToolCallTag
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req streamAssistRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		mu.Lock()
+		turn++
+		cur := turn
+		requests = append(requests, req)
+		mu.Unlock()
+
+		w.Header().Set("Content-Type", "application/json")
+		flusher, _ := w.(http.Flusher)
+
+		switch cur {
+		case 1:
+			// Normal multi-call turn with newlines between calls: should keep session chain alive.
+			payload := callJSON("cmd-a") + "\n" + callJSON("cmd-b") + "\n"
+			chunk, _ := json.Marshal(streamAssistResponse{
+				Answer: &streamAssistAnswer{
+					State: "SUCCEEDED",
+					Replies: []streamAssistReply{{
+						GroundedContent: &streamAssistGroundedContent{
+							Content: &streamAssistContent{Text: payload},
+						},
+					}},
+				},
+				SessionInfo: &streamAssistSessionInfo{Session: "sess-chain-1"},
+			})
+			_, _ = w.Write([]byte("[" + string(chunk) + "]"))
+			return
+
+		case 2:
+			// Record 41 reproduction: 4 real tool calls, then hallucinated [User]\n<sagittarius_tool_result>,
+			// then server stalls waiting to send a 5th hallucinated tool call. Client must cancel early.
+			firstText := callJSON("q1") + "\n" + callJSON("q2") + "\n" + callJSON("q3") + "\n" + callJSON("q4") + "\n"
+			secondText := "\n[User]\n<sagittarius_tool_result id=\"call_run_shell_command_912679e8_153\" name=\"run_shell_command\">{\"output\":\"fake\"}</sagittarius_tool_result>\n\n[Assistant]\n" + callJSON("hallucinated-q5")
+			c1, _ := json.Marshal(streamAssistResponse{
+				Answer: &streamAssistAnswer{
+					State: "IN_PROGRESS",
+					Replies: []streamAssistReply{{
+						GroundedContent: &streamAssistGroundedContent{
+							Content: &streamAssistContent{Text: firstText},
+						},
+					}},
+				},
+				SessionInfo: &streamAssistSessionInfo{Session: "sess-chain-1"},
+			})
+			c2, _ := json.Marshal(streamAssistResponse{
+				Answer: &streamAssistAnswer{
+					State: "IN_PROGRESS",
+					Replies: []streamAssistReply{{
+						GroundedContent: &streamAssistGroundedContent{
+							Content: &streamAssistContent{Text: secondText},
+						},
+					}},
+				},
+				SessionInfo: &streamAssistSessionInfo{Session: "sess-chain-1"},
+			})
+			_, _ = w.Write([]byte("[\n" + string(c1) + ",\n" + string(c2)))
+			if flusher != nil {
+				flusher.Flush()
+			}
+			select {
+			case <-r.Context().Done():
+				abortedEarlyCh <- true
+			case <-time.After(5 * time.Second):
+				abortedEarlyCh <- false
+			}
+			return
+
+		case 3:
+			// Turn after poisoned session must arrive with Session == "" (fresh bootstrap).
+			// Return a pre-call hallucination with 0 tool calls to verify malformed_response finish reason.
+			hallucOnly := "[User]\n<sagittarius_tool_result id=\"call_run_shell_command_deadbeef_1\" name=\"run_shell_command\">{\"output\":\"fake\"}</sagittarius_tool_result>"
+			c, _ := json.Marshal(streamAssistResponse{
+				Answer: &streamAssistAnswer{
+					State: "SUCCEEDED",
+					Replies: []streamAssistReply{{
+						GroundedContent: &streamAssistGroundedContent{
+							Content: &streamAssistContent{Text: hallucOnly},
+						},
+					}},
+				},
+				SessionInfo: &streamAssistSessionInfo{Session: "sess-chain-2"},
+			})
+			_, _ = w.Write([]byte("[" + string(c) + "]"))
+			return
+
+		default:
+			_, _ = w.Write([]byte(`[{"answer":{"state":"SUCCEEDED","replies":[{"groundedContent":{"content":{"text":"Verified answer."}}}]},"sessionInfo":{"session":"sess-chain-3"}}]`))
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	gen, err := NewGeminiEnterpriseGenerator(context.Background(), GeminiEnterpriseConfig{
+		Connection: GeminiEnterpriseConnection{
+			Project:    "p",
+			Location:   "global",
+			Collection: "default_collection",
+			Engine:     "e",
+			Assistant:  "default_assistant",
+			BaseURL:    srv.URL,
+		},
+		HTTPClient:   srv.Client(),
+		ToolsEnabled: true,
+	})
+	if err != nil {
+		t.Fatalf("NewGeminiEnterpriseGenerator: %v", err)
+	}
+
+	tools := []ToolDeclaration{{
+		Name:        "run_shell_command",
+		Description: "Run shell command",
+		Parameters: map[string]any{
+			"type":       "object",
+			"properties": map[string]any{"command": map[string]any{"type": "string"}},
+		},
+	}}
+
+	// Turn 1: clean multi-call turn with inter-call newlines.
+	u1 := Message{Role: RoleUser, Parts: []Part{{Text: "run checks"}}}
+	ch1, err := gen.GenerateContentStream(context.Background(), &GenerateRequest{
+		SystemInstruction: "Be accurate.",
+		Tools:             tools,
+		Messages:          []Message{u1},
+	})
+	if err != nil {
+		t.Fatalf("Turn 1: %v", err)
+	}
+	var text1 strings.Builder
+	var calls1 []ToolCall
+	for sr := range ch1 {
+		if sr.Error != nil {
+			t.Fatalf("Turn 1 error: %v", sr.Error)
+		}
+		text1.WriteString(sr.TextDelta)
+		calls1 = append(calls1, sr.ToolCalls...)
+	}
+	if text1.String() != "" {
+		t.Fatalf("Turn 1 leaked inter-call whitespace: %q", text1.String())
+	}
+	if len(calls1) != 2 {
+		t.Fatalf("Turn 1 calls = %d, want 2", len(calls1))
+	}
+
+	// Turn 2: chained session continues cleanly, then model hallucinates Record 41 pattern.
+	m1 := Message{
+		Role:     RoleModel,
+		Provider: string(config.BuiltInGeminiEnterprise),
+		Parts:    []Part{{FunctionCall: &calls1[0]}, {FunctionCall: &calls1[1]}},
+	}
+	u2 := Message{
+		Role: RoleUser,
+		Parts: []Part{
+			{FunctionResponse: &FunctionResponse{CallID: calls1[0].ID, Name: "run_shell_command", Response: map[string]any{"output": "ok-a"}}},
+			{FunctionResponse: &FunctionResponse{CallID: calls1[1].ID, Name: "run_shell_command", Response: map[string]any{"output": "ok-b"}}},
+		},
+	}
+	ch2, err := gen.GenerateContentStream(context.Background(), &GenerateRequest{
+		SystemInstruction: "Be accurate.",
+		Tools:             tools,
+		Messages:          []Message{u1, m1, u2},
+	})
+	if err != nil {
+		t.Fatalf("Turn 2: %v", err)
+	}
+	var text2 strings.Builder
+	var calls2 []ToolCall
+	for sr := range ch2 {
+		if sr.Error != nil {
+			t.Fatalf("Turn 2 error: %v", sr.Error)
+		}
+		text2.WriteString(sr.TextDelta)
+		calls2 = append(calls2, sr.ToolCalls...)
+	}
+	if text2.String() != "" {
+		t.Fatalf("Turn 2 leaked hallucinated text into TextDelta: %q", text2.String())
+	}
+	if len(calls2) != 4 {
+		t.Fatalf("Turn 2 calls = %d (%+v), want 4 (5th hallucinated call must be dropped)", len(calls2), calls2)
+	}
+	if aborted := <-abortedEarlyCh; !aborted {
+		t.Fatal("expected Turn 2 HTTP stream to be cancelled early on hallucination boundary")
+	}
+	mu.Lock()
+	if requests[1].Session != "sess-chain-1" {
+		t.Fatalf("Turn 2 session = %q, want sess-chain-1", requests[1].Session)
+	}
+	mu.Unlock()
+
+	// Turn 3: poisoned Turn 2 must have cleared assistChainState, forcing a fresh bootstrap.
+	m2 := Message{
+		Role:     RoleModel,
+		Provider: string(config.BuiltInGeminiEnterprise),
+		Parts: []Part{
+			{FunctionCall: &calls2[0]},
+			{FunctionCall: &calls2[1]},
+			{FunctionCall: &calls2[2]},
+			{FunctionCall: &calls2[3]},
+		},
+	}
+	u3 := Message{
+		Role: RoleUser,
+		Parts: []Part{
+			{FunctionResponse: &FunctionResponse{CallID: calls2[0].ID, Name: "run_shell_command", Response: map[string]any{"output": "real-1"}}},
+			{FunctionResponse: &FunctionResponse{CallID: calls2[1].ID, Name: "run_shell_command", Response: map[string]any{"output": "real-2"}}},
+			{FunctionResponse: &FunctionResponse{CallID: calls2[2].ID, Name: "run_shell_command", Response: map[string]any{"output": "real-3"}}},
+			{FunctionResponse: &FunctionResponse{CallID: calls2[3].ID, Name: "run_shell_command", Response: map[string]any{"output": "real-4"}}},
+		},
+	}
+	ch3, err := gen.GenerateContentStream(context.Background(), &GenerateRequest{
+		SystemInstruction: "Be accurate.",
+		Tools:             tools,
+		Messages:          []Message{u1, m1, u2, m2, u3},
+	})
+	if err != nil {
+		t.Fatalf("Turn 3: %v", err)
+	}
+	var text3 strings.Builder
+	var calls3 []ToolCall
+	var finish3 string
+	for sr := range ch3 {
+		if sr.Error != nil {
+			t.Fatalf("Turn 3 error: %v", sr.Error)
+		}
+		text3.WriteString(sr.TextDelta)
+		calls3 = append(calls3, sr.ToolCalls...)
+		if sr.FinishReason != "" {
+			finish3 = sr.FinishReason
+		}
+	}
+	mu.Lock()
+	req3 := requests[2]
+	mu.Unlock()
+	if req3.Session != "" {
+		t.Fatalf("Turn 3 reused poisoned session %q, want empty session (fresh bootstrap)", req3.Session)
+	}
+	if !strings.Contains(req3.Query.Text, "<conversation_history>") {
+		t.Fatalf("Turn 3 missing <conversation_history> on clean re-bootstrap: %q", req3.Query.Text)
+	}
+	if text3.String() != "" || len(calls3) != 0 {
+		t.Fatalf("Turn 3 leaked hallucinated output: text=%q calls=%+v", text3.String(), calls3)
+	}
+	if finish3 != "malformed_response" || !IsTransientFinish(finish3) {
+		t.Fatalf("Turn 3 finishReason = %q, want malformed_response (transient retryable)", finish3)
+	}
+
+	// Turn 4 (retry of Turn 3): must also bootstrap fresh since Turn 3 was poisoned.
+	ch4, err := gen.GenerateContentStream(context.Background(), &GenerateRequest{
+		SystemInstruction: "Be accurate.",
+		Tools:             tools,
+		Messages:          []Message{u1, m1, u2, m2, u3},
+	})
+	if err != nil {
+		t.Fatalf("Turn 4: %v", err)
+	}
+	var text4 strings.Builder
+	for sr := range ch4 {
+		if sr.Error != nil {
+			t.Fatalf("Turn 4 error: %v", sr.Error)
+		}
+		text4.WriteString(sr.TextDelta)
+	}
+	mu.Lock()
+	req4 := requests[3]
+	mu.Unlock()
+	if req4.Session != "" {
+		t.Fatalf("Turn 4 reused poisoned session %q, want empty session", req4.Session)
+	}
+	if text4.String() != "Verified answer." {
+		t.Fatalf("Turn 4 text = %q, want Verified answer.", text4.String())
+	}
+}
+
+func TestGeminiEnterpriseHistorySanitizationAndDebugWireAccuracy(t *testing.T) {
+	t.Parallel()
+
+	// 1. History replay sanitization strips legacy hallucinated [User]/<sagittarius_tool_result>
+	//    and whitespace-only text alongside FunctionCall parts.
+	pollutedHistory := []Message{
+		{Role: RoleUser, Parts: []Part{{Text: "check clinics"}}},
+		{
+			Role:     RoleModel,
+			Provider: string(config.BuiltInGeminiEnterprise),
+			Parts: []Part{
+				{Text: "\n\n\n\n\n[User]\n<sagittarius_tool_result id=\"call_run_shell_command_912679e8_153\" name=\"run_shell_command\">{\"output\":\"fake\"}</sagittarius_tool_result>\n\n[Assistant]\nFake report."},
+				{FunctionCall: &ToolCall{ID: "call_1", Name: "run_shell_command", Args: map[string]any{"command": "bq query"}}},
+			},
+		},
+		{
+			Role: RoleUser,
+			Parts: []Part{{
+				FunctionResponse: &FunctionResponse{CallID: "call_1", Name: "run_shell_command", Response: map[string]any{"output": "real"}},
+			}},
+		},
+		{
+			Role:     RoleModel,
+			Provider: string(config.BuiltInGeminiEnterprise),
+			Parts: []Part{
+				{Text: "\n\n\n"},
+				{FunctionCall: &ToolCall{ID: "call_2", Name: "run_shell_command", Args: map[string]any{"command": "bq query 2"}}},
+			},
+		},
+		{
+			Role: RoleUser,
+			Parts: []Part{{
+				FunctionResponse: &FunctionResponse{CallID: "call_2", Name: "run_shell_command", Response: map[string]any{"output": "real-2"}},
+			}},
+		},
+	}
+	formatted := formatEnterpriseHistory(pollutedHistory)
+	if strings.Contains(formatted, "912679e8_153") || strings.Contains(formatted, "Fake report.") {
+		t.Fatalf("legacy hallucinated model text leaked into formatted history:\n%s", formatted)
+	}
+	if strings.Contains(formatted, "[Assistant]\n\n\n") {
+		t.Fatalf("whitespace-only model text part leaked blank lines into formatted history:\n%s", formatted)
+	}
+	if !strings.Contains(formatted, `"command":"bq query"`) || !strings.Contains(formatted, `"output":"real"`) {
+		t.Fatalf("valid tool call/result missing from formatted history:\n%s", formatted)
+	}
+
+	// 2. Prompt hardening + post-turn DebugWireRequest returns exact transmitted wire body.
+	sessionSeq := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req streamAssistRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		sess := req.Session
+		if sess == "" {
+			sessionSeq++
+			sess = fmt.Sprintf("projects/p/locations/global/collections/default_collection/engines/e/sessions/s-%d", sessionSeq)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprintf(w, `[{"answer":{"state":"SUCCEEDED","replies":[{"groundedContent":{"content":{"text":"ok"}}}]},"sessionInfo":{"session":%q}}]`, sess)
+	}))
+	t.Cleanup(srv.Close)
+
+	gen, err := NewGeminiEnterpriseGenerator(context.Background(), GeminiEnterpriseConfig{
+		Connection: GeminiEnterpriseConnection{
+			Project:    "p",
+			Location:   "global",
+			Collection: "default_collection",
+			Engine:     "e",
+			Assistant:  "default_assistant",
+			BaseURL:    srv.URL,
+		},
+		HTTPClient:   srv.Client(),
+		ToolsEnabled: true,
+	})
+	if err != nil {
+		t.Fatalf("NewGeminiEnterpriseGenerator: %v", err)
+	}
+
+	tools := []ToolDeclaration{{Name: "read_file", Description: "Read file"}}
+	drain := func(req *GenerateRequest) {
+		t.Helper()
+		ch, err := gen.GenerateContentStream(context.Background(), req)
+		if err != nil {
+			t.Fatalf("GenerateContentStream: %v", err)
+		}
+		for sr := range ch {
+			if sr.Error != nil {
+				t.Fatalf("stream error: %v", sr.Error)
+			}
+		}
+	}
+
+	m0 := Message{Role: RoleUser, Parts: []Part{{Text: "first"}}}
+	m1 := Message{Role: RoleModel, Provider: string(config.BuiltInGeminiEnterprise), Parts: []Part{{Text: "ok"}}}
+	m2 := Message{Role: RoleUser, Parts: []Part{{Text: "second"}}}
+	m3 := Message{Role: RoleModel, Provider: string(config.BuiltInGeminiEnterprise), Parts: []Part{{Text: "ok"}}}
+	m4 := Message{Role: RoleUser, Parts: []Part{{Text: "third"}}}
+
+	req1 := &GenerateRequest{SystemInstruction: "Sys.", Tools: tools, Messages: []Message{m0}}
+	drain(req1)
+
+	raw1, err := gen.DebugWireRequest(req1)
+	if err != nil {
+		t.Fatalf("DebugWireRequest(req1): %v", err)
+	}
+	var wire1 streamAssistRequest
+	if err := json.Unmarshal(raw1, &wire1); err != nil {
+		t.Fatalf("unmarshal DebugWireRequest(req1): %v", err)
+	}
+	if !strings.Contains(wire1.Query.Text, "NEVER generate <sagittarius_tool_result>") {
+		t.Fatalf("system instructions missing Rule 4 negative constraint: %s", wire1.Query.Text)
+	}
+
+	req2 := &GenerateRequest{SystemInstruction: "Sys.", Tools: tools, Messages: []Message{m0, m1, m2}}
+	drain(req2)
+
+	// Post-turn DebugWireRequest on req2 (what /chat debug does) must return the
+	// actual chained session delta that was transmitted, NOT a synthetic bootstrap.
+	raw2, err := gen.DebugWireRequest(req2)
+	if err != nil {
+		t.Fatalf("DebugWireRequest(req2): %v", err)
+	}
+	var wire2 streamAssistRequest
+	if err := json.Unmarshal(raw2, &wire2); err != nil {
+		t.Fatalf("unmarshal DebugWireRequest(req2): %v", err)
+	}
+	if !strings.HasSuffix(wire2.Session, "/s-1") || wire2.Query.Text != "second" {
+		t.Fatalf("post-turn DebugWireRequest(req2) = %+v, want chained session /s-1 and delta query 'second'", wire2)
+	}
+
+	// Pre-turn DebugWireRequest on req3 still predicts Turn 3's chained delta.
+	req3 := &GenerateRequest{SystemInstruction: "Sys.", Tools: tools, Messages: []Message{m0, m1, m2, m3, m4}}
+	raw3, err := gen.DebugWireRequest(req3)
+	if err != nil {
+		t.Fatalf("DebugWireRequest(req3): %v", err)
+	}
+	var wire3 streamAssistRequest
+	if err := json.Unmarshal(raw3, &wire3); err != nil {
+		t.Fatalf("unmarshal DebugWireRequest(req3): %v", err)
+	}
+	if !strings.HasSuffix(wire3.Session, "/s-1") || wire3.Query.Text != "third" {
+		t.Fatalf("pre-turn DebugWireRequest(req3) = %+v, want chained session /s-1 and delta query 'third'", wire3)
 	}
 }

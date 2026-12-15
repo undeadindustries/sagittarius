@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -81,9 +82,35 @@ const (
 
 	openSagittariusToolCallTag  = "<sagittarius_tool_call>"
 	closeSagittariusToolCallTag = "</sagittarius_tool_call>"
+
+	// enterpriseToolResultTagPrefix identifies a host-generated tool-result
+	// block. The model must never emit this tag; seeing it after a tool call
+	// (or with an id= attribute outside a code fence) marks a hallucinated
+	// continuation.
+	enterpriseToolResultTagPrefix = "<sagittarius_tool_result"
+	// enterpriseMaxPostCallProseBytes bounds non-whitespace prose tolerated
+	// between or after valid <sagittarius_tool_call> blocks before treating
+	// the stream as a runaway hallucinated continuation and aborting early.
+	enterpriseMaxPostCallProseBytes = 512
 )
 
 var (
+	errEnterpriseHallucinatedStop = errors.New("enterprise stream truncated at hallucinated turn boundary")
+
+	enterprisePreCallHallucinationSentinels = []string{
+		"[User]\n" + enterpriseToolResultTagPrefix,
+		"[User]\r\n" + enterpriseToolResultTagPrefix,
+		enterpriseToolResultTagPrefix + " id=",
+	}
+
+	enterpriseInTagHallucinationSentinels = []string{
+		"\n[User]\n" + enterpriseToolResultTagPrefix,
+		"\n[User]\r\n" + enterpriseToolResultTagPrefix,
+		"\r\n[User]\r\n" + enterpriseToolResultTagPrefix,
+		"\n" + enterpriseToolResultTagPrefix + " id=",
+		"\r\n" + enterpriseToolResultTagPrefix + " id=",
+	}
+
 	enterpriseSegmentRE  = regexp.MustCompile(`^[A-Za-z0-9._-]+$`)
 	enterpriseLocationRE = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]*[a-z0-9])?$`)
 
@@ -942,6 +969,16 @@ type assistChainState struct {
 	syncedCount int
 }
 
+// enterpriseWireKey fingerprints a non-OneShot GenerateRequest so
+// DebugWireRequest can return the exact wire payload last transmitted for it
+// (including chained session IDs) rather than synthesizing a post-commit
+// bootstrap replay.
+type enterpriseWireKey struct {
+	model      string
+	sysHash    string
+	prefixHash string
+}
+
 // GeminiEnterpriseConfig holds construction options for GeminiEnterpriseGenerator.
 type GeminiEnterpriseConfig struct {
 	Connection           GeminiEnterpriseConnection
@@ -977,10 +1014,12 @@ type GeminiEnterpriseGenerator struct {
 	projectNumProbed bool
 	projectNumber    string
 
-	// chainMu guards chain and chainGen. It is NEVER held across network I/O.
-	chainMu  sync.Mutex
-	chain    assistChainState
-	chainGen uint64
+	// chainMu guards chain, chainGen, and lastWire*. It is NEVER held across network I/O.
+	chainMu      sync.Mutex
+	chain        assistChainState
+	chainGen     uint64
+	lastWireKey  enterpriseWireKey
+	lastWireBody []byte
 }
 
 // NewGeminiEnterpriseGenerator constructs a GeminiEnterpriseGenerator for a
@@ -1030,6 +1069,8 @@ func (g *GeminiEnterpriseGenerator) ResetResponseChain() {
 	g.chainMu.Lock()
 	g.chain = assistChainState{}
 	g.chainGen++
+	g.lastWireKey = enterpriseWireKey{}
+	g.lastWireBody = nil
 	g.chainMu.Unlock()
 }
 
@@ -1045,6 +1086,22 @@ func (g *GeminiEnterpriseGenerator) commitChainIfCurrent(gen uint64, next assist
 	if g.chainGen == gen {
 		g.chain = next
 	}
+}
+
+func (g *GeminiEnterpriseGenerator) recordLastWire(key enterpriseWireKey, body []byte) {
+	g.chainMu.Lock()
+	g.lastWireKey = key
+	g.lastWireBody = bytes.Clone(body)
+	g.chainMu.Unlock()
+}
+
+func (g *GeminiEnterpriseGenerator) lookupLastWire(key enterpriseWireKey) []byte {
+	g.chainMu.Lock()
+	defer g.chainMu.Unlock()
+	if g.lastWireKey != key || len(g.lastWireBody) == 0 {
+		return nil
+	}
+	return bytes.Clone(g.lastWireBody)
 }
 
 type streamAssistRequest struct {
@@ -1159,6 +1216,10 @@ type enterprisePreparedRequest struct {
 }
 
 // DebugWireRequest implements WireRequestDebugger without mutating chain state.
+// When called after GenerateContentStream with the same request (e.g. /chat
+// debug), it returns the exact wire body that was transmitted (preserving
+// chained session IDs, resolved dataStores, and fileIds) instead of synthesizing
+// a post-commit bootstrap replay.
 func (g *GeminiEnterpriseGenerator) DebugWireRequest(req *GenerateRequest) ([]byte, error) {
 	if req == nil {
 		return nil, fmt.Errorf("debug wire request: request is required")
@@ -1169,6 +1230,20 @@ func (g *GeminiEnterpriseGenerator) DebugWireRequest(req *GenerateRequest) ([]by
 	prep, err := g.prepareRequest(req)
 	if err != nil {
 		return nil, err
+	}
+	if !req.OneShot {
+		key := enterpriseWireKey{
+			model:      prep.model,
+			sysHash:    prep.sysHash,
+			prefixHash: prep.prefixHash,
+		}
+		if raw := g.lookupLastWire(key); len(raw) > 0 {
+			var pretty bytes.Buffer
+			if err := json.Indent(&pretty, raw, "", "  "); err == nil {
+				return pretty.Bytes(), nil
+			}
+			return raw, nil
+		}
 	}
 	return json.MarshalIndent(prep.wire, "", "  ")
 }
@@ -1218,11 +1293,22 @@ func (g *GeminiEnterpriseGenerator) GenerateContentStream(
 			sendOrDone(ctx, ch, StreamResponse{Error: fmt.Errorf("encode gemini enterprise request: %w", err)})
 			return
 		}
+		if !req.OneShot {
+			g.recordLastWire(enterpriseWireKey{
+				model:      prep.model,
+				sysHash:    prep.sysHash,
+				prefixHash: prep.prefixHash,
+			}, body)
+		}
 
-		var capturedSession string
+		var (
+			capturedSession string
+			poisonedSession bool
+		)
 		err = runWithPreOutputRetry(ctx, g.providerID, ch, g.retryBackoffs, func() preOutputAttempt {
 			capturedSession = ""
-			res := g.streamOnce(ctx, body, prep.shimActive, ch, &capturedSession)
+			poisonedSession = false
+			res := g.streamOnce(ctx, body, prep.shimActive, ch, &capturedSession, &poisonedSession)
 			res.onTransportRetry = func() { closeIdleConnections(g.client) }
 			return res
 		})
@@ -1236,6 +1322,13 @@ func (g *GeminiEnterpriseGenerator) GenerateContentStream(
 			return
 		}
 		if !req.OneShot {
+			if poisonedSession {
+				// The server-side session retained hallucinated turns/tool
+				// results that were truncated client-side. Drop the chain so
+				// the next turn bootstraps cleanly from verified history.
+				g.commitChainIfCurrent(prep.snapGen, assistChainState{})
+				return
+			}
 			nextSession := strings.TrimSpace(capturedSession)
 			if nextSession == "" {
 				nextSession = wire.Session
@@ -1607,7 +1700,8 @@ func (g *GeminiEnterpriseGenerator) effectiveSystemInstructions(req *GenerateReq
 		"1. To call a tool, output ONLY valid JSON wrapped in " + openSagittariusToolCallTag + "..." + closeSagittariusToolCallTag + ":\n" +
 		openSagittariusToolCallTag + `{"name":"tool_name","arguments":{"key":"value"}}` + closeSagittariusToolCallTag + "\n" +
 		"2. Do NOT wrap " + openSagittariusToolCallTag + " tags inside markdown code fences.\n" +
-		"3. After emitting one or more tool calls, stop immediately and wait for the <sagittarius_tool_result> reply.\n" +
+		"3. After emitting your final " + closeSagittariusToolCallTag + " tag for this turn, STOP generating immediately. Do NOT output any text, explanation, or summary after a tool call.\n" +
+		"4. NEVER generate " + enterpriseToolResultTagPrefix + ">, [User], or [Assistant] tags, and NEVER fabricate, predict, or simulate tool outputs or subsequent turns. Only the host executes tools and returns real " + enterpriseToolResultTagPrefix + "> blocks in the next turn.\n" +
 		"</sagittarius_tools>"
 	if base == "" {
 		return toolBlock
@@ -1644,8 +1738,8 @@ func buildBootstrapQueryText(effSys string, messages []Message) string {
 func formatEnterpriseHistory(messages []Message) string {
 	var blocks []string
 	for _, msg := range messages {
-		body := formatEnterpriseMessageParts(msg.Parts)
-		if body == "" {
+		body := formatEnterpriseMessageParts(msg.Role, msg.Parts)
+		if strings.TrimSpace(body) == "" {
 			continue
 		}
 		roleLabel := "User"
@@ -1660,26 +1754,55 @@ func formatEnterpriseHistory(messages []Message) string {
 func formatEnterpriseTurnSlice(messages []Message) string {
 	var blocks []string
 	for _, msg := range messages {
-		if body := formatEnterpriseMessageParts(msg.Parts); body != "" {
+		if body := formatEnterpriseMessageParts(msg.Role, msg.Parts); strings.TrimSpace(body) != "" {
 			blocks = append(blocks, body)
 		}
 	}
 	return strings.Join(blocks, "\n\n")
 }
 
-func formatEnterpriseMessageParts(parts []Part) string {
+func formatEnterpriseMessageParts(role Role, parts []Part) string {
+	hasStructured := false
+	for _, p := range parts {
+		if p.FunctionCall != nil || p.FunctionResponse != nil {
+			hasStructured = true
+			break
+		}
+	}
 	var frags []string
 	for _, p := range parts {
 		switch {
 		case p.FunctionResponse != nil:
 			frags = append(frags, formatEnterpriseToolResult(p.FunctionResponse))
 		case p.FunctionCall != nil:
-			frags = append(frags, formatEnterpriseToolCall(p.FunctionCall))
+			if call := formatEnterpriseToolCall(p.FunctionCall); call != "" {
+				frags = append(frags, call)
+			}
 		case p.Text != "":
-			frags = append(frags, p.Text)
+			text := p.Text
+			if role == RoleModel {
+				text = sanitizeEnterpriseModelHistoryText(text)
+			}
+			if hasStructured && strings.TrimSpace(text) == "" {
+				continue
+			}
+			if text != "" {
+				frags = append(frags, text)
+			}
 		}
 	}
 	return strings.Join(frags, "\n")
+}
+
+// sanitizeEnterpriseModelHistoryText strips any legacy hallucinated
+// [User]/<sagittarius_tool_result> continuation that may have been persisted in
+// an older session transcript before replay into <conversation_history>.
+func sanitizeEnterpriseModelHistoryText(text string) string {
+	idx := findPreCallHallucinationOutsideCodeFence(text, false, true)
+	if idx < 0 {
+		return text
+	}
+	return strings.TrimRight(text[:idx], " \t\r\n")
 }
 
 func formatEnterpriseToolCall(tc *ToolCall) string {
@@ -1781,6 +1904,7 @@ func (g *GeminiEnterpriseGenerator) streamOnce(
 	shimActive bool,
 	ch chan<- StreamResponse,
 	capturedSession *string,
+	poisonedSession *bool,
 ) (res preOutputAttempt) {
 	streamCtx := ctx
 	if g.timeout > 0 {
@@ -1796,7 +1920,13 @@ func (g *GeminiEnterpriseGenerator) streamOnce(
 	guard.headersReceived()
 	streamCtx = guard.ctx
 
-	httpReq, err := http.NewRequestWithContext(streamCtx, http.MethodPost, g.url, bytes.NewReader(body))
+	// Derive a dedicated request context so truncating a hallucinated
+	// continuation can abort the HTTP stream immediately without cancelling
+	// streamCtx (which still delivers rescued ToolCalls and Done to ch).
+	reqCtx, cancelReq := context.WithCancel(streamCtx)
+	defer cancelReq()
+
+	httpReq, err := http.NewRequestWithContext(reqCtx, http.MethodPost, g.url, bytes.NewReader(body))
 	if err != nil {
 		return preOutputAttempt{err: fmt.Errorf("create Gemini Enterprise request: %w", err)}
 	}
@@ -1821,6 +1951,7 @@ func (g *GeminiEnterpriseGenerator) streamOnce(
 	}
 
 	emitted := false
+	emittedNonWhitespaceText := false
 	var filter enterpriseToolStreamFilter
 	var groundingSources []enterpriseGroundingSource
 	seenSourceKeys := make(map[string]struct{})
@@ -1828,6 +1959,9 @@ func (g *GeminiEnterpriseGenerator) streamOnce(
 	emitChunk := func(sr StreamResponse) bool {
 		if chunkEmitsVisibleOutput(sr) {
 			emitted = true
+		}
+		if strings.TrimSpace(sr.TextDelta) != "" {
+			emittedNonWhitespaceText = true
 		}
 		return sendOrDone(streamCtx, ch, sr)
 	}
@@ -1881,10 +2015,15 @@ func (g *GeminiEnterpriseGenerator) streamOnce(
 				continue
 			}
 			if shimActive {
-				if safe := filter.push(content.Text); safe != "" {
+				safe, stopped := filter.push(content.Text)
+				if safe != "" {
 					if !emitChunk(StreamResponse{TextDelta: safe}) {
 						return streamCtx.Err()
 					}
+				}
+				if stopped {
+					cancelReq()
+					return errEnterpriseHallucinatedStop
 				}
 			} else {
 				if !emitChunk(StreamResponse{TextDelta: content.Text}) {
@@ -1896,23 +2035,35 @@ func (g *GeminiEnterpriseGenerator) streamOnce(
 	}
 
 	if err := readStreamAssistBody(resp.Body, handleAssistChunk); err != nil {
-		if errors.Is(err, context.Canceled) && streamCtx.Err() != nil {
-			return preOutputAttempt{emitted: emitted, err: streamCtx.Err()}
+		truncated := errors.Is(err, errEnterpriseHallucinatedStop) || (filter.stopped && streamCtx.Err() == nil)
+		if !truncated {
+			if errors.Is(err, context.Canceled) && streamCtx.Err() != nil {
+				return preOutputAttempt{emitted: emitted, err: streamCtx.Err()}
+			}
+			return preOutputAttempt{emitted: emitted, err: err}
 		}
-		return preOutputAttempt{emitted: emitted, err: err}
 	}
 
 	var toolCalls []ToolCall
+	var hallucinated bool
 	if shimActive {
-		trailingProse, calls := filter.finish()
-		toolCalls = calls
+		var trailingProse string
+		trailingProse, toolCalls, hallucinated = filter.finish()
+		if hallucinated {
+			*poisonedSession = true
+			slog.Warn("gemini enterprise stream truncated hallucinated continuation",
+				"provider", g.providerID,
+				"rescued_tool_calls", len(toolCalls),
+				"had_prose", emittedNonWhitespaceText || strings.TrimSpace(trailingProse) != "",
+			)
+		}
 		if trailingProse != "" {
 			if !emitChunk(StreamResponse{TextDelta: trailingProse}) {
 				return preOutputAttempt{emitted: emitted, err: streamCtx.Err()}
 			}
 		}
-		if len(calls) > 0 {
-			if !emitChunk(StreamResponse{ToolCalls: calls}) {
+		if len(toolCalls) > 0 {
+			if !emitChunk(StreamResponse{ToolCalls: toolCalls}) {
 				return preOutputAttempt{emitted: emitted, err: streamCtx.Err()}
 			}
 		}
@@ -1929,7 +2080,11 @@ func (g *GeminiEnterpriseGenerator) streamOnce(
 	if stall := guard.classify(nil); stall != nil {
 		return preOutputAttempt{emitted: emitted, err: stall}
 	}
-	if !sendOrDone(streamCtx, ch, StreamResponse{Done: true}) {
+	doneResp := StreamResponse{Done: true}
+	if hallucinated && len(toolCalls) == 0 && !emittedNonWhitespaceText {
+		doneResp.FinishReason = "malformed_response"
+	}
+	if !sendOrDone(streamCtx, ch, doneResp) {
 		return preOutputAttempt{emitted: emitted, err: streamCtx.Err()}
 	}
 	return preOutputAttempt{emitted: emitted}
@@ -2182,49 +2337,114 @@ func truncateUTF8Bytes(s string, maxBytes int) string {
 }
 
 // enterpriseToolStreamFilter holds back potential <sagittarius_tool_call> spans
-// during streaming so raw XML tool tags never leak into TextDelta, then parses
-// completed blocks into []ToolCall at stream end.
+// during streaming so raw XML tool tags never leak into TextDelta, parses
+// completed blocks into []ToolCall, suppresses inter-call whitespace, and stops
+// immediately if the model hallucinates a subsequent [User]/[Assistant] turn or
+// <sagittarius_tool_result> block instead of stopping after its tool calls.
+// Zero value is ready for use.
 type enterpriseToolStreamFilter struct {
-	inTag     bool
-	buf       string
-	rawBlocks []string
+	inTag            bool
+	sawValidToolCall bool
+	stopped          bool
+	hallucinated     bool
+	inCodeFence      bool
+	notAtLineStart   bool
+	buf              string
+	parsedCalls      []ToolCall
 }
 
-func (f *enterpriseToolStreamFilter) push(delta string) string {
-	if delta == "" {
-		return ""
+func (f *enterpriseToolStreamFilter) emitPreCall(dst *strings.Builder, s string) {
+	if s == "" {
+		return
+	}
+	dst.WriteString(s)
+	inFence, atStart := advanceFenceState(s, f.inCodeFence, !f.notAtLineStart)
+	f.inCodeFence = inFence
+	f.notAtLineStart = !atStart
+}
+
+func (f *enterpriseToolStreamFilter) push(delta string) (string, bool) {
+	if f.stopped || delta == "" {
+		return "", f.stopped
 	}
 	f.buf += delta
 	var safe strings.Builder
 
 	for {
-		if !f.inTag {
+		if f.inTag {
+			closeIdx := findClosingToolTagOutsideStrings(f.buf)
+			if closeIdx < 0 {
+				if cutIdx := findHallucinatedBoundaryOutsideStrings(f.buf); cutIdx >= 0 {
+					f.buf = f.buf[:cutIdx]
+					f.hallucinated = true
+					f.stopped = true
+				}
+				break
+			}
+			raw := f.buf[:closeIdx]
+			f.buf = f.buf[closeIdx+len(closeSagittariusToolCallTag):]
+			f.inTag = false
+			if tc, ok := parseEnterpriseToolCallJSON(raw); ok {
+				f.parsedCalls = append(f.parsedCalls, tc)
+				f.sawValidToolCall = true
+			} else if !f.sawValidToolCall {
+				f.emitPreCall(&safe, openSagittariusToolCallTag+raw+closeSagittariusToolCallTag)
+			} else {
+				f.hallucinated = true
+			}
+			continue
+		}
+
+		if f.sawValidToolCall {
 			openIdx := strings.Index(f.buf, openSagittariusToolCallTag)
 			if openIdx >= 0 {
-				safe.WriteString(f.buf[:openIdx])
+				gap := f.buf[:openIdx]
+				if detectPostCallHallucination(gap) {
+					f.buf = ""
+					f.hallucinated = true
+					f.stopped = true
+					break
+				}
 				f.buf = f.buf[openIdx+len(openSagittariusToolCallTag):]
 				f.inTag = true
 				continue
 			}
-			keep := longestSuffixMatchingPrefix(f.buf, openSagittariusToolCallTag)
-			emitLen := len(f.buf) - keep
-			if emitLen > 0 {
-				safe.WriteString(f.buf[:emitLen])
-				f.buf = f.buf[emitLen:]
+			if detectPostCallHallucination(f.buf) {
+				f.buf = ""
+				f.hallucinated = true
+				f.stopped = true
 			}
 			break
 		}
 
-		closeIdx := findClosingToolTagOutsideStrings(f.buf)
-		if closeIdx < 0 {
+		openIdx := strings.Index(f.buf, openSagittariusToolCallTag)
+		hallucIdx := findPreCallHallucinationOutsideCodeFence(f.buf, f.inCodeFence, !f.notAtLineStart)
+
+		if hallucIdx >= 0 && (openIdx < 0 || hallucIdx < openIdx) {
+			prefix := strings.TrimRight(f.buf[:hallucIdx], " \t\r\n")
+			f.emitPreCall(&safe, prefix)
+			f.buf = ""
+			f.hallucinated = true
+			f.stopped = true
 			break
 		}
-		f.rawBlocks = append(f.rawBlocks, f.buf[:closeIdx])
-		f.buf = f.buf[closeIdx+len(closeSagittariusToolCallTag):]
-		f.inTag = false
+		if openIdx >= 0 {
+			f.emitPreCall(&safe, f.buf[:openIdx])
+			f.buf = f.buf[openIdx+len(openSagittariusToolCallTag):]
+			f.inTag = true
+			continue
+		}
+
+		keep := longestPreCallHoldback(f.buf, f.inCodeFence, !f.notAtLineStart)
+		emitLen := len(f.buf) - keep
+		if emitLen > 0 {
+			f.emitPreCall(&safe, f.buf[:emitLen])
+			f.buf = f.buf[emitLen:]
+		}
+		break
 	}
 
-	return safe.String()
+	return safe.String(), f.stopped
 }
 
 func findClosingToolTagOutsideStrings(buf string) int {
@@ -2258,36 +2478,186 @@ func findClosingToolTagOutsideStrings(buf string) int {
 	return -1
 }
 
-func (f *enterpriseToolStreamFilter) finish() (string, []ToolCall) {
+// findHallucinatedBoundaryOutsideStrings detects a fabricated [User] or
+// <sagittarius_tool_result id=...> boundary appended after an unclosed
+// <sagittarius_tool_call> tag outside JSON string literals.
+func findHallucinatedBoundaryOutsideStrings(buf string) int {
+	inString := false
+	escaped := false
+	for i := 0; i < len(buf); i++ {
+		ch := buf[i]
+		if inString {
+			if escaped {
+				escaped = false
+				continue
+			}
+			if ch == '\\' {
+				escaped = true
+				continue
+			}
+			if ch == '"' {
+				inString = false
+			}
+			continue
+		}
+		if ch == '"' {
+			inString = true
+			continue
+		}
+		if ch == '\n' || ch == '\r' {
+			for _, sentinel := range enterpriseInTagHallucinationSentinels {
+				if strings.HasPrefix(buf[i:], sentinel) {
+					return i
+				}
+			}
+		}
+	}
+	return -1
+}
+
+func (f *enterpriseToolStreamFilter) finish() (string, []ToolCall, bool) {
 	var trailing string
 	if f.inTag {
-		if _, _, ok := decodeEnterpriseToolCallPayload(f.buf); ok {
-			f.rawBlocks = append(f.rawBlocks, f.buf)
-		} else {
+		if tc, ok := parseEnterpriseToolCallJSON(f.buf); ok {
+			f.parsedCalls = append(f.parsedCalls, tc)
+			f.sawValidToolCall = true
+		} else if !f.sawValidToolCall && !f.stopped {
 			trailing = openSagittariusToolCallTag + f.buf
+		} else if strings.TrimSpace(f.buf) != "" {
+			f.hallucinated = true
 		}
 		f.buf = ""
 		f.inTag = false
 	} else if f.buf != "" {
-		trailing = f.buf
+		if f.sawValidToolCall {
+			if strings.TrimSpace(f.buf) != "" {
+				f.hallucinated = true
+			}
+		} else if !f.stopped {
+			trailing = f.buf
+		}
 		f.buf = ""
 	}
+	return trailing, f.parsedCalls, f.hallucinated
+}
 
-	var calls []ToolCall
-	var unparsed strings.Builder
-	for _, raw := range f.rawBlocks {
-		if tc, ok := parseEnterpriseToolCallJSON(raw); ok {
-			calls = append(calls, tc)
-			continue
+func detectPostCallHallucination(buf string) bool {
+	if buf == "" {
+		return false
+	}
+	if strings.Contains(buf, enterpriseToolResultTagPrefix) {
+		return true
+	}
+	if hasLineMarker(buf, "[User]") || hasLineMarker(buf, "[Assistant]") {
+		return true
+	}
+	return len(strings.TrimSpace(buf)) > enterpriseMaxPostCallProseBytes
+}
+
+func hasLineMarker(s, marker string) bool {
+	mLen := len(marker)
+	atStart := true
+	for i := 0; i < len(s); i++ {
+		if atStart && strings.HasPrefix(s[i:], marker) {
+			rest := s[i+mLen:]
+			j := 0
+			for j < len(rest) && (rest[j] == ' ' || rest[j] == '\t') {
+				j++
+			}
+			if j < len(rest) && (rest[j] == '\n' || rest[j] == '\r') {
+				return true
+			}
 		}
-		unparsed.WriteString(openSagittariusToolCallTag)
-		unparsed.WriteString(raw)
-		unparsed.WriteString(closeSagittariusToolCallTag)
+		atStart = s[i] == '\n' || s[i] == '\r'
 	}
-	if unparsed.Len() > 0 {
-		trailing = unparsed.String() + trailing
+	return false
+}
+
+func startsCodeFenceLine(s string) bool {
+	spaces := 0
+	for spaces < len(s) && spaces < 3 && s[spaces] == ' ' {
+		spaces++
 	}
-	return trailing, calls
+	return strings.HasPrefix(s[spaces:], "```")
+}
+
+func advanceFenceState(s string, inFence, atLineStart bool) (bool, bool) {
+	for i := 0; i < len(s); {
+		if atLineStart && startsCodeFenceLine(s[i:]) {
+			inFence = !inFence
+		}
+		nl := strings.IndexByte(s[i:], '\n')
+		if nl < 0 {
+			return inFence, false
+		}
+		i += nl + 1
+		atLineStart = true
+	}
+	return inFence, atLineStart
+}
+
+func findPreCallHallucinationOutsideCodeFence(buf string, inFence, atLineStart bool) int {
+	for i := 0; i < len(buf); {
+		if atLineStart {
+			if startsCodeFenceLine(buf[i:]) {
+				inFence = !inFence
+				nl := strings.IndexByte(buf[i:], '\n')
+				if nl < 0 {
+					return -1
+				}
+				i += nl + 1
+				atLineStart = true
+				continue
+			}
+			if !inFence {
+				if strings.HasPrefix(buf[i:], "[User]\n"+enterpriseToolResultTagPrefix) ||
+					strings.HasPrefix(buf[i:], "[User]\r\n"+enterpriseToolResultTagPrefix) {
+					return i
+				}
+			}
+		}
+		if !inFence && strings.HasPrefix(buf[i:], enterpriseToolResultTagPrefix+" id=") {
+			if i == 0 || buf[i-1] != '`' {
+				return i
+			}
+		}
+		atLineStart = buf[i] == '\n'
+		i++
+	}
+	return -1
+}
+
+func longestPreCallHoldback(buf string, startInFence, startAtLineStart bool) int {
+	keep := longestSuffixMatchingPrefix(buf, openSagittariusToolCallTag)
+
+	// Hold back a partial line-start code fence (0..3 spaces + 1..2 backticks)
+	// split across stream chunks so fence state toggles accurately.
+	lastNL := strings.LastIndexByte(buf, '\n')
+	tailStart := -1
+	if lastNL >= 0 {
+		tailStart = lastNL + 1
+	} else if startAtLineStart {
+		tailStart = 0
+	}
+	if tailStart >= 0 && tailStart < len(buf) {
+		tail := buf[tailStart:]
+		spaces := 0
+		for spaces < len(tail) && spaces < 3 && tail[spaces] == ' ' {
+			spaces++
+		}
+		rem := tail[spaces:]
+		if rem == "`" || rem == "``" {
+			keep = max(keep, len(tail))
+		}
+	}
+
+	endInFence, _ := advanceFenceState(buf, startInFence, startAtLineStart)
+	if !endInFence {
+		for _, sentinel := range enterprisePreCallHallucinationSentinels {
+			keep = max(keep, longestSuffixMatchingPrefix(buf, sentinel))
+		}
+	}
+	return keep
 }
 
 func longestSuffixMatchingPrefix(s, prefix string) int {
