@@ -178,7 +178,7 @@ func askModeAllow(name string, args map[string]any, tool Tool) (bool, string) {
 	case WriteFileToolName:
 		return false, "ask mode: writing files is not allowed; switch to agent mode to make changes"
 	case ShellToolName:
-		return false, "ask mode: shell commands are not allowed; use read_file, grep_search, list_directory, find_symbol, google_web_search, or web_fetch instead"
+		return readOnlyShellAllow("ask mode", args, "")
 	default:
 		if strings.HasPrefix(name, "mcp_") {
 			if toolIsReadOnly(tool) {
@@ -191,11 +191,14 @@ func askModeAllow(name string, args map[string]any, tool Tool) (bool, string) {
 }
 
 // grillModeAllow enforces the grill-mode read-only gate: everything askModeAllow
-// permits is allowed, plus ask_user itself (the interrogation mechanism), so
-// the agent can keep asking questions while writes/shell stay blocked.
+// permits is allowed except run_shell_command, plus ask_user itself (the
+// interrogation mechanism), so the agent stays strictly non-shell during /grill.
 func grillModeAllow(name string, args map[string]any, tool Tool) (bool, string) {
 	if name == AskUserToolName {
 		return true, ""
+	}
+	if name == ShellToolName {
+		return false, "grill mode: shell commands are not allowed; use read_file, grep_search, list_directory, find_symbol, google_web_search, or web_fetch instead"
 	}
 	if allowed, reason := askModeAllow(name, args, tool); !allowed {
 		return false, "grill mode: " + strings.TrimPrefix(reason, "ask mode: ")
@@ -226,17 +229,7 @@ func inspectModeAllow(name string, args map[string]any, tool Tool) (bool, string
 	case SaveMemoryToolName:
 		return false, "inspect mode: modifying memory is not allowed in inspection mode" + readOnlyExit
 	case ShellToolName:
-		cmd, err := stringArg(args, ShellParamCommand)
-		if err != nil {
-			return false, "invalid command"
-		}
-		verdict, reason := ClassifyShellReadOnly(cmd)
-		if verdict == VerdictMutating {
-			return false, "inspect mode: mutating shell command denied (" + reason + ")" + readOnlyExit
-		}
-		// VerdictReadOnly and VerdictUnknown pass the hard-deny gate.
-		// Unknown will trigger an interactive confirmation downstream in requestApproval.
-		return true, ""
+		return readOnlyShellAllow("inspect mode", args, readOnlyExit)
 	default:
 		if strings.HasPrefix(name, "mcp_") {
 			if toolIsReadOnly(tool) {
@@ -246,6 +239,26 @@ func inspectModeAllow(name string, args map[string]any, tool Tool) (bool, string
 		}
 		return false, fmt.Sprintf("inspect mode: tool %q is not allowed", name) + readOnlyExit
 	}
+}
+
+// readOnlyShellAllow permits read-only and unverified shell commands to reach
+// the scheduler while hard-denying explicitly mutating shell commands or
+// redirects. Passing nil args reports true so declaration filtering advertises
+// run_shell_command in plan and ask modes.
+func readOnlyShellAllow(modeLabel string, args map[string]any, suffix string) (bool, string) {
+	if args == nil {
+		return true, ""
+	}
+	cmd, err := stringArg(args, ShellParamCommand)
+	if err != nil {
+		return false, "invalid command"
+	}
+	// VerdictReadOnly runs directly; VerdictUnknown escalates to one-shot
+	// confirmation downstream in Scheduler.executeOne.
+	if verdict, reason := ClassifyShellReadOnly(cmd); verdict == VerdictMutating {
+		return false, modeLabel + ": mutating shell command denied (" + reason + ")" + suffix
+	}
+	return true, ""
 }
 
 // shellVerdictEscalates reports whether a policy sends an unclassifiable shell
@@ -309,7 +322,7 @@ func planModeAllow(name string, args map[string]any, ws *Workspace, tool Tool) (
 		}
 		return true, ""
 	case ShellToolName:
-		return false, "plan mode: shell commands are not allowed; switch to agent mode to run commands"
+		return readOnlyShellAllow("plan mode", args, "")
 	default:
 		if strings.HasPrefix(name, "mcp_") {
 			if toolIsReadOnly(tool) {

@@ -3,6 +3,7 @@ package config
 import (
 	"encoding/json"
 	"fmt"
+	"path"
 	"sort"
 	"strings"
 )
@@ -72,6 +73,9 @@ func (s *Settings) SetMCPServer(name string, cfg MCPServerConfig) error {
 	if err := validateNoInlineMCPSecrets(cfg); err != nil {
 		return err
 	}
+	if err := ValidateMCPReadOnlyPatterns(cfg.ReadOnlyTools); err != nil {
+		return err
+	}
 	servers, err := s.MCPServers()
 	if err != nil {
 		return err
@@ -133,9 +137,31 @@ func (s *Settings) SetMCPServerReadOnlyTools(name string, readOnly []string) err
 	if !ok {
 		return fmt.Errorf("mcp server %q not found", name)
 	}
-	cfg.ReadOnlyTools = normalizeToolList(readOnly)
+	normalized := normalizeToolList(readOnly)
+	if err := ValidateMCPReadOnlyPatterns(normalized); err != nil {
+		return err
+	}
+	cfg.ReadOnlyTools = normalized
 	servers[name] = cfg
 	return s.writeMCPServers(servers)
+}
+
+// ValidateMCPReadOnlyPatterns checks that any glob metacharacter entry in
+// readOnlyTools parses with path.Match so broken patterns are caught on save
+// instead of silently failing closed at MCP connect time.
+func ValidateMCPReadOnlyPatterns(patterns []string) error {
+	for _, raw := range patterns {
+		p := strings.TrimSpace(raw)
+		if p == "" {
+			continue
+		}
+		if strings.ContainsAny(p, "*?[") {
+			if _, err := path.Match(p, ""); err != nil {
+				return fmt.Errorf("invalid readOnlyTools glob pattern %q: %w", p, err)
+			}
+		}
+	}
+	return nil
 }
 
 // SetMCPServerToolFilter replaces the include/exclude tool lists for a server.

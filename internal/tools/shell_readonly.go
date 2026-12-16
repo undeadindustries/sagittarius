@@ -26,6 +26,154 @@ func (v ShellVerdict) String() string {
 	}
 }
 
+type shellToken struct {
+	text                string
+	isOperator          bool
+	hasUnquotedRedirect bool
+}
+
+// tokenizeShellCommand splits command into quote-aware tokens so attached
+// operators ("ls;rm", "ls&&rm"), newlines ("ls\nrm"), and attached output
+// redirects ("echo hi>out.txt") cannot hide behind whitespace splitting, while
+// quoted literals ("a>b", 'foo;bar') stay ordinary arguments. Unclosed quotes
+// and process substitutions (<(, >() flag suspicious=true so the caller never
+// returns VerdictReadOnly.
+func tokenizeShellCommand(command string) ([]shellToken, bool) {
+	var tokens []shellToken
+	var buf strings.Builder
+	hasToken := false
+	hasUnquotedRedirect := false
+	suspicious := false
+	inSingle := false
+	inDouble := false
+
+	flush := func() {
+		if !hasToken {
+			return
+		}
+		tokens = append(tokens, shellToken{
+			text:                buf.String(),
+			hasUnquotedRedirect: hasUnquotedRedirect,
+		})
+		buf.Reset()
+		hasToken = false
+		hasUnquotedRedirect = false
+	}
+
+	for i := 0; i < len(command); i++ {
+		ch := command[i]
+		if inSingle {
+			if ch == '\'' {
+				inSingle = false
+				hasToken = true
+			} else {
+				buf.WriteByte(ch)
+				hasToken = true
+			}
+			continue
+		}
+		if inDouble {
+			if ch == '\\' && i+1 < len(command) {
+				next := command[i+1]
+				if next == '"' || next == '\\' || next == '$' || next == '`' {
+					buf.WriteByte(next)
+					hasToken = true
+					i++
+					continue
+				}
+			}
+			if ch == '"' {
+				inDouble = false
+				hasToken = true
+			} else {
+				buf.WriteByte(ch)
+				hasToken = true
+			}
+			continue
+		}
+
+		switch ch {
+		case ' ', '\t':
+			flush()
+		case '\n', '\r':
+			flush()
+			if len(tokens) == 0 || !tokens[len(tokens)-1].isOperator {
+				tokens = append(tokens, shellToken{text: ";", isOperator: true})
+			}
+		case '\'':
+			inSingle = true
+			hasToken = true
+		case '"':
+			inDouble = true
+			hasToken = true
+		case ';':
+			flush()
+			tokens = append(tokens, shellToken{text: ";", isOperator: true})
+		case '|':
+			flush()
+			if i+1 < len(command) && command[i+1] == '|' {
+				tokens = append(tokens, shellToken{text: "||", isOperator: true})
+				i++
+			} else {
+				tokens = append(tokens, shellToken{text: "|", isOperator: true})
+			}
+		case '&':
+			if i+1 < len(command) && command[i+1] == '>' {
+				if buf.Len() > 0 {
+					flush()
+				}
+				buf.WriteString("&>")
+				if i+2 < len(command) && command[i+2] == '>' {
+					buf.WriteByte('>')
+					i++
+				}
+				i++
+				hasToken = true
+				hasUnquotedRedirect = true
+				continue
+			}
+			flush()
+			if i+1 < len(command) && command[i+1] == '&' {
+				tokens = append(tokens, shellToken{text: "&&", isOperator: true})
+				i++
+			} else {
+				tokens = append(tokens, shellToken{text: "&", isOperator: true})
+			}
+		case '<':
+			if i+1 < len(command) && command[i+1] == '(' {
+				suspicious = true
+			}
+			buf.WriteByte(ch)
+			hasToken = true
+		case '>':
+			if i+1 < len(command) && command[i+1] == '(' {
+				suspicious = true
+				buf.WriteByte('>')
+				hasToken = true
+				continue
+			}
+			if !isRedirectPrefix(buf.String()) {
+				flush()
+			}
+			buf.WriteByte('>')
+			if i+1 < len(command) && (command[i+1] == '>' || command[i+1] == '|' || command[i+1] == '&') {
+				buf.WriteByte(command[i+1])
+				i++
+			}
+			hasToken = true
+			hasUnquotedRedirect = true
+		default:
+			buf.WriteByte(ch)
+			hasToken = true
+		}
+	}
+	flush()
+	if inSingle || inDouble {
+		suspicious = true
+	}
+	return tokens, suspicious
+}
+
 // ClassifyShellReadOnly evaluates a shell command to determine if it is safe to execute automatically
 // during a read-only inspection turn. It evaluates each command segment independently; the weakest verdict wins.
 // The fallback verdict is VerdictUnknown (deny-by-default allowlist polarity), which will escalate for user confirmation.
@@ -34,16 +182,24 @@ func ClassifyShellReadOnly(command string) (ShellVerdict, string) {
 	if command == "" {
 		return VerdictReadOnly, ""
 	}
-	tokens := strings.Fields(command)
 
-	// Check for command substitution - $(...) or backticks
+	// Check for command substitution - $(...) or backticks.
 	if strings.Contains(command, "$(") || strings.Contains(command, "`") {
 		return VerdictUnknown, "Command substitution may hide mutations"
 	}
 
-	// Output redirections are mutating.
+	tokens, suspicious := tokenizeShellCommand(command)
+	rawTexts := make([]string, len(tokens))
 	for i, tok := range tokens {
-		if _, ok := redirectTarget(tok, tokens, i); ok {
+		rawTexts[i] = tok.text
+	}
+
+	// Unquoted output redirections are mutating (fd dups & /dev/null sinks excluded).
+	for i, tok := range tokens {
+		if !tok.hasUnquotedRedirect {
+			continue
+		}
+		if _, ok := redirectTarget(tok.text, rawTexts, i); ok {
 			return VerdictMutating, "Output redirection is mutating"
 		}
 	}
@@ -57,11 +213,14 @@ func ClassifyShellReadOnly(command string) (ShellVerdict, string) {
 			overallReason = reason
 		}
 	}
+	if suspicious {
+		downgrade(VerdictUnknown, "Shell expression uses unclosed quotes or process substitution")
+	}
 
 	atSegmentStart := true
 	for i := 0; i < len(tokens); i++ {
 		tok := tokens[i]
-		if shellSeparators[tok] {
+		if tok.isOperator {
 			atSegmentStart = true
 			continue
 		}
@@ -70,8 +229,11 @@ func ClassifyShellReadOnly(command string) (ShellVerdict, string) {
 		}
 		atSegmentStart = false
 
-		segEnd := segmentEnd(tokens, i+1)
-		segmentTokens := tokens[i:segEnd]
+		segEnd := i + 1
+		for segEnd < len(tokens) && !tokens[segEnd].isOperator {
+			segEnd++
+		}
+		segmentTokens := rawTexts[i:segEnd]
 
 		v, reason := classifySegment(segmentTokens)
 		downgrade(v, reason)
@@ -130,10 +292,16 @@ func classifySegment(tokens []string) (ShellVerdict, string) {
 		})
 
 	case "git":
-		v, reason = classifySubcommand(args, map[string]ShellVerdict{
-			"status": VerdictReadOnly, "log": VerdictReadOnly, "diff": VerdictReadOnly, "show": VerdictReadOnly, "blame": VerdictReadOnly,
-			"checkout": VerdictMutating, "reset": VerdictMutating, "clean": VerdictMutating, "commit": VerdictMutating, "push": VerdictMutating, "pull": VerdictMutating, "fetch": VerdictMutating, "add": VerdictMutating, "rm": VerdictMutating,
-		})
+		v, reason = classifyGit(args)
+
+	case "bq":
+		v, reason = classifyBQ(args)
+
+	case "gcloud":
+		v, reason = classifyGCloud(args)
+
+	case "gh":
+		v, reason = classifyGH(args)
 
 	case "docker":
 		v, reason = classifySubcommand(args, map[string]ShellVerdict{
@@ -236,7 +404,22 @@ func classifySegment(tokens []string) (ShellVerdict, string) {
 	case "psql", "mysql", "sqlite3":
 		v, reason = classifySQL(args)
 
-	case "ls", "cat", "tail", "head", "less", "more", "grep", "rg", "ag", "ack", "stat", "file", "wc", "du", "df", "free", "uptime", "top", "htop", "ps", "pgrep", "netstat", "ss", "lsof", "ip", "ifconfig", "ping", "traceroute", "dig", "host", "nslookup", "whoami", "id", "groups", "pwd", "date", "cal", "echo", "printf", "dmesg", "journalctl", "test", "[":
+	case "yq":
+		if hasInPlaceFlag(args) {
+			v, reason = VerdictMutating, "yq with in-place flag is mutating"
+		} else {
+			v, reason = VerdictReadOnly, ""
+		}
+
+	case "sort", "base64":
+		if hasOutputFileFlag(args) {
+			v, reason = VerdictMutating, cmd+" writing to output file is mutating"
+		} else {
+			v, reason = VerdictReadOnly, ""
+		}
+
+	case "ls", "cat", "tail", "head", "less", "more", "grep", "rg", "ag", "ack", "stat", "file", "wc", "du", "df", "free", "uptime", "top", "htop", "ps", "pgrep", "netstat", "ss", "lsof", "ip", "ifconfig", "ping", "traceroute", "dig", "host", "nslookup", "whoami", "id", "groups", "pwd", "date", "cal", "echo", "printf", "dmesg", "journalctl", "test", "[",
+		"jq", "cut", "tr", "diff", "cmp", "comm", "basename", "dirname", "realpath", "readlink", "which", "uname", "hostname", "tree", "sha256sum", "shasum", "md5", "md5sum", "strings", "column", "nl", "rev", "true", "false":
 		v, reason = VerdictReadOnly, ""
 
 	default:
@@ -351,13 +534,301 @@ func classifySQL(args []string) (ShellVerdict, string) {
 	}
 
 	mutatingKeywords := []string{"INSERT", "UPDATE", "DELETE", "DROP", "ALTER", "CREATE", "GRANT", "REVOKE", "TRUNCATE", "REPLACE", "MERGE", "INTO"}
-	for _, kw := range mutatingKeywords {
-		// Basic boundary check to avoid matching inside words, e.g. "SELECT 'DROP'" is still a false positive but safe side.
-		// "INTO" catches "SELECT ... INTO tbl".
-		if strings.Contains(upperQuery, " "+kw+" ") || strings.Contains(upperQuery, "\t"+kw+" ") || strings.Contains(upperQuery, "\n"+kw+" ") || strings.HasPrefix(upperQuery, kw+" ") || strings.HasSuffix(upperQuery, " "+kw) {
-			return VerdictMutating, "SQL query contains mutating keyword: " + kw
-		}
+	if kw := firstMutatingSQLKeyword(upperQuery, mutatingKeywords); kw != "" {
+		return VerdictMutating, "SQL query contains mutating keyword: " + kw
 	}
 
 	return VerdictReadOnly, ""
+}
+
+func firstMutatingSQLKeyword(upperQuery string, keywords []string) string {
+	for _, kw := range keywords {
+		if strings.Contains(upperQuery, " "+kw+" ") || strings.Contains(upperQuery, "\t"+kw+" ") || strings.Contains(upperQuery, "\n"+kw+" ") || strings.HasPrefix(upperQuery, kw+" ") || strings.HasSuffix(upperQuery, " "+kw) {
+			return kw
+		}
+	}
+	return ""
+}
+
+func hasOutputFileFlag(args []string) bool {
+	for _, t := range args {
+		if t == "-o" || t == "--output" || strings.HasPrefix(t, "--output=") || (strings.HasPrefix(t, "-o") && len(t) > 2) {
+			return true
+		}
+	}
+	return false
+}
+
+// extractPositionals returns non-flag arguments in order while skipping value
+// tokens consumed by flags named in valueFlags.
+func extractPositionals(args []string, valueFlags map[string]bool) []string {
+	var pos []string
+	skipNext := false
+	for i, arg := range args {
+		if skipNext {
+			skipNext = false
+			continue
+		}
+		if arg == "--" {
+			pos = append(pos, args[i+1:]...)
+			break
+		}
+		if strings.HasPrefix(arg, "-") {
+			if !strings.Contains(arg, "=") && valueFlags[arg] {
+				skipNext = true
+			}
+			continue
+		}
+		pos = append(pos, arg)
+	}
+	return pos
+}
+
+func classifyGit(args []string) (ShellVerdict, string) {
+	gitValueFlags := map[string]bool{
+		"-C": true, "-c": true, "--git-dir": true, "--work-tree": true, "--namespace": true, "--super-prefix": true,
+	}
+	pos := extractPositionals(args, gitValueFlags)
+	if len(pos) == 0 {
+		return VerdictReadOnly, ""
+	}
+	subcmd := pos[0]
+	// Preserve trailing args after the subcommand for branch/tag/config checks.
+	var rest []string
+	subIdx := -1
+	skipNext := false
+	for i, arg := range args {
+		if skipNext {
+			skipNext = false
+			continue
+		}
+		if strings.HasPrefix(arg, "-") {
+			if !strings.Contains(arg, "=") && gitValueFlags[arg] {
+				skipNext = true
+			}
+			continue
+		}
+		subIdx = i
+		break
+	}
+	if subIdx >= 0 && subIdx+1 < len(args) {
+		rest = args[subIdx+1:]
+	}
+
+	switch subcmd {
+	case "branch":
+		return classifyGitBranch(rest)
+	case "tag":
+		return classifyGitTag(rest)
+	case "config":
+		return classifyGitConfig(rest)
+	}
+
+	actions := map[string]ShellVerdict{
+		"status": VerdictReadOnly, "log": VerdictReadOnly, "diff": VerdictReadOnly, "show": VerdictReadOnly,
+		"blame": VerdictReadOnly, "rev-parse": VerdictReadOnly, "describe": VerdictReadOnly, "ls-files": VerdictReadOnly,
+		"ls-tree": VerdictReadOnly, "cat-file": VerdictReadOnly, "shortlog": VerdictReadOnly, "merge-base": VerdictReadOnly,
+		"grep":     VerdictReadOnly,
+		"checkout": VerdictMutating, "switch": VerdictMutating, "reset": VerdictMutating, "clean": VerdictMutating,
+		"commit": VerdictMutating, "push": VerdictMutating, "pull": VerdictMutating, "fetch": VerdictMutating,
+		"add": VerdictMutating, "rm": VerdictMutating, "mv": VerdictMutating, "merge": VerdictMutating,
+		"rebase": VerdictMutating, "cherry-pick": VerdictMutating, "revert": VerdictMutating, "restore": VerdictMutating,
+	}
+	if verdict, ok := actions[subcmd]; ok {
+		if verdict == VerdictMutating {
+			return VerdictMutating, "Mutating git subcommand: " + subcmd
+		}
+		return VerdictReadOnly, ""
+	}
+	return VerdictUnknown, "Unknown subcommand: " + subcmd
+}
+
+func classifyGitBranch(args []string) (ShellVerdict, string) {
+	valueFlags := map[string]bool{
+		"--contains": true, "--no-contains": true, "--merged": true, "--no-merged": true,
+		"--points-at": true, "--format": true, "--sort": true, "--color": true, "--abbrev": true,
+	}
+	var pos []string
+	skipNext := false
+	for _, a := range args {
+		if skipNext {
+			skipNext = false
+			continue
+		}
+		if strings.HasPrefix(a, "-") {
+			switch a {
+			case "-d", "-D", "-m", "-M", "-c", "-C", "--delete", "--move", "--copy", "--unset-upstream", "-u", "--set-upstream-to":
+				return VerdictMutating, "Mutating git branch flag: " + a
+			}
+			if strings.HasPrefix(a, "--set-upstream-to=") {
+				return VerdictMutating, "Mutating git branch flag: " + a
+			}
+			if !strings.Contains(a, "=") && valueFlags[a] {
+				skipNext = true
+			}
+			continue
+		}
+		pos = append(pos, a)
+	}
+	if len(pos) > 0 {
+		return VerdictMutating, "git branch with positional argument creates a branch"
+	}
+	return VerdictReadOnly, ""
+}
+
+func classifyGitTag(args []string) (ShellVerdict, string) {
+	hasList := false
+	for _, a := range args {
+		if a == "-d" || a == "--delete" || a == "-a" || a == "-s" || a == "-u" || a == "-f" || a == "--force" || a == "-m" || a == "-F" {
+			return VerdictMutating, "Mutating git tag flag: " + a
+		}
+		if a == "-l" || a == "--list" {
+			hasList = true
+		}
+	}
+	if hasList || len(args) == 0 {
+		return VerdictReadOnly, ""
+	}
+	if len(extractPositionals(args, map[string]bool{"--sort": true, "--contains": true, "--no-contains": true, "--merged": true, "--no-merged": true, "--points-at": true, "--format": true})) == 0 {
+		return VerdictReadOnly, ""
+	}
+	return VerdictMutating, "git tag with name creates a tag"
+}
+
+func classifyGitConfig(args []string) (ShellVerdict, string) {
+	hasReadFlag := false
+	for _, a := range args {
+		switch a {
+		case "--unset", "--unset-all", "--replace-all", "--add",
+			"--remove-section", "--rename-section", "-e", "--edit":
+			return VerdictMutating, "Mutating git config flag: " + a
+		case "--get", "--get-all", "--get-regexp", "--list", "-l":
+			hasReadFlag = true
+		}
+	}
+	if hasReadFlag {
+		return VerdictReadOnly, ""
+	}
+	return VerdictUnknown, "git config without explicit read flag"
+}
+
+func classifyBQ(args []string) (ShellVerdict, string) {
+	bqValueFlags := map[string]bool{
+		"--project_id": true, "--format": true, "--location": true, "--max_rows": true,
+		"--max_rows_per_request": true, "--job_id": true, "--dataset_id": true, "--apilog": true,
+		"--use_legacy_sql": true, "--parameter": true, "--destination_table": true, "-n": true,
+	}
+	pos := extractPositionals(args, bqValueFlags)
+	if len(pos) == 0 {
+		return VerdictUnknown, "bq command without subcommand"
+	}
+	sub := pos[0]
+	switch sub {
+	case "ls", "show", "head", "version", "help":
+		return VerdictReadOnly, ""
+	case "mk", "rm", "cp", "load", "extract", "update", "insert", "cancel":
+		return VerdictMutating, "Mutating bq subcommand: " + sub
+	case "query":
+		dryRun := false
+		for _, a := range args {
+			if a == "--destination_table" || strings.HasPrefix(a, "--destination_table=") ||
+				a == "--replace" || a == "--append_table" {
+				return VerdictMutating, "bq query writing to destination table is mutating"
+			}
+			if a == "--dry_run" || a == "--dry-run" || a == "--dry_run=true" || a == "--dry-run=true" {
+				dryRun = true
+			}
+		}
+		if len(pos) > 1 {
+			upperSQL := strings.ToUpper(strings.Join(pos[1:], " "))
+			if kw := firstMutatingSQLKeyword(upperSQL, []string{
+				"INSERT", "UPDATE", "DELETE", "DROP", "ALTER", "CREATE", "MERGE", "TRUNCATE", "GRANT", "REVOKE",
+			}); kw != "" {
+				return VerdictMutating, "bq query contains mutating SQL keyword: " + kw
+			}
+		}
+		if dryRun {
+			return VerdictReadOnly, ""
+		}
+		return VerdictUnknown, "bq query requires confirmation unless --dry_run is set"
+	default:
+		return VerdictUnknown, "Unknown bq subcommand: " + sub
+	}
+}
+
+func classifyGCloud(args []string) (ShellVerdict, string) {
+	if hasFlag(args, "--version") {
+		return VerdictReadOnly, ""
+	}
+	gcloudValueFlags := map[string]bool{
+		"--project": true, "--zone": true, "--region": true, "--format": true, "--filter": true,
+		"--account": true, "--configuration": true, "--impersonate-service-account": true,
+		"--billing-project": true, "--limit": true, "--sort-by": true, "--page-size": true,
+		"--flatten": true, "--verbosity": true,
+	}
+	pos := extractPositionals(args, gcloudValueFlags)
+	if len(pos) == 0 {
+		return VerdictUnknown, "gcloud command without subcommand"
+	}
+	// Never auto-run `gcloud auth ...` (e.g. print-access-token, login).
+	if pos[0] == "auth" {
+		return VerdictUnknown, "gcloud auth commands require explicit confirmation"
+	}
+	if pos[0] == "version" || pos[0] == "info" {
+		return VerdictReadOnly, ""
+	}
+	if pos[0] == "init" {
+		return VerdictMutating, "Mutating gcloud action: init"
+	}
+	readActions := map[string]bool{
+		"list": true, "describe": true, "get-iam-policy": true, "get-value": true,
+		"version": true, "info": true, "lookup": true, "read": true, "tail": true,
+	}
+	mutActions := map[string]bool{
+		"create": true, "delete": true, "update": true, "set": true, "add": true, "remove": true,
+		"deploy": true, "destroy": true, "start": true, "stop": true, "reset": true,
+		"ssh": true, "scp": true, "copy": true, "cp": true, "mv": true, "rm": true, "rsync": true,
+		"import": true, "export": true, "enable": true, "disable": true, "patch": true, "replace": true,
+		"set-iam-policy": true, "add-iam-policy-binding": true, "remove-iam-policy-binding": true,
+		"revoke": true, "login": true, "resize": true, "migrate": true, "restore": true,
+		"submit": true, "run": true,
+	}
+	// Scan after pos[0] so top-level group names like `gcloud run services describe`
+	// are not mistaken for verbs like `gcloud workflows run`.
+	for _, tok := range pos[1:] {
+		if mutActions[tok] {
+			return VerdictMutating, "Mutating gcloud action: " + tok
+		}
+		if readActions[tok] {
+			return VerdictReadOnly, ""
+		}
+	}
+	return VerdictUnknown, "Unrecognized gcloud command"
+}
+
+func classifyGH(args []string) (ShellVerdict, string) {
+	ghValueFlags := map[string]bool{
+		"--repo": true, "-R": true, "--jq": true, "-q": true, "--template": true, "-t": true,
+		"--hostname": true, "--limit": true, "-L": true, "--state": true, "--author": true,
+		"--assignee": true, "--label": true, "--search": true, "-S": true, "--json": true,
+	}
+	pos := extractPositionals(args, ghValueFlags)
+	if len(pos) == 0 {
+		return VerdictUnknown, "gh command without subcommand"
+	}
+	if pos[0] == "status" || pos[0] == "search" {
+		return VerdictReadOnly, ""
+	}
+	readResources := map[string]bool{
+		"pr": true, "issue": true, "repo": true, "run": true, "release": true, "workflow": true, "label": true,
+	}
+	if readResources[pos[0]] && len(pos) >= 2 {
+		switch pos[1] {
+		case "list", "view", "diff", "checks", "status":
+			return VerdictReadOnly, ""
+		case "create", "delete", "edit", "merge", "close", "reopen", "comment", "review", "push", "clone", "rerun", "cancel":
+			return VerdictMutating, "Mutating gh action: " + pos[0] + " " + pos[1]
+		}
+	}
+	return VerdictUnknown, "Unrecognized gh command"
 }

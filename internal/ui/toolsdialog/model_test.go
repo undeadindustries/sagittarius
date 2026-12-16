@@ -184,6 +184,7 @@ func TestReadOnlyBadgeNamesProvenance(t *testing.T) {
 		want string
 	}{
 		{name: "declared", row: row{readOnly: true, readOnlyFromHint: true}, want: "  read-only (declared)"},
+		{name: "pattern", row: row{readOnly: true, readOnlyFromPattern: true}, want: "  read-only (pattern)"},
 		{name: "allowlisted", row: row{readOnly: true}, want: "  read-only"},
 		{name: "neither", row: row{}, want: ""},
 	}
@@ -194,6 +195,22 @@ func TestReadOnlyBadgeNamesProvenance(t *testing.T) {
 				t.Fatalf("readOnlyBadge() = %q, want %q", got, tc.want)
 			}
 		})
+	}
+}
+
+func TestReadOnlyToggleLeavesPatternToolsAlone(t *testing.T) {
+	f := newFake()
+	f.groups[0].Tools[0].ReadOnly = true
+	f.groups[0].Tools[0].ReadOnlyFromPattern = true
+	m := New(context.Background(), f)
+	m.cursor = findRow(t, m, "echo")
+
+	m, _ = m.Update(keyRunes("a"))
+	if len(f.readOnlySets) != 0 {
+		t.Fatalf("SetToolReadOnly called %d times for a pattern-matched tool, want 0", len(f.readOnlySets))
+	}
+	if !strings.Contains(m.info, "readOnlyTools pattern") {
+		t.Fatalf("info = %q, want explanation of readOnlyTools pattern", m.info)
 	}
 }
 

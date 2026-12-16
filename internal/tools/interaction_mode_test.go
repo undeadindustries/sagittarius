@@ -78,8 +78,22 @@ func TestInteractionModeAllowAskBlocksWrites(t *testing.T) {
 	allowed, _ = InteractionModeAllow(modes.ModeAsk, ShellToolName, map[string]any{
 		ShellParamCommand: "git status",
 	}, ws)
-	if allowed {
-		t.Fatal("ask mode should block shell")
+	if !allowed {
+		t.Fatal("ask mode should allow read-only shell commands")
+	}
+
+	allowed, reason = InteractionModeAllow(modes.ModeAsk, ShellToolName, map[string]any{
+		ShellParamCommand: "rm -rf foo",
+	}, ws)
+	if allowed || reason == "" {
+		t.Fatalf("ask mode should block mutating shell, got allowed=%v reason=%q", allowed, reason)
+	}
+
+	allowed, reason = grillModeAllow(ShellToolName, map[string]any{
+		ShellParamCommand: "git status",
+	}, nil)
+	if allowed || reason == "" {
+		t.Fatalf("grill mode should stay strictly non-shell, got allowed=%v reason=%q", allowed, reason)
 	}
 }
 
@@ -153,17 +167,16 @@ func TestListDeclarationsForMode(t *testing.T) {
 	if len(askDecls) >= len(agentDecls) {
 		t.Fatalf("ask declarations = %d, want fewer than agent %d", len(askDecls), len(agentDecls))
 	}
-	if len(planDecls) >= len(agentDecls) {
-		t.Fatalf("plan declarations = %d, want fewer than agent %d", len(planDecls), len(agentDecls))
-	}
 
 	assertHasTool(t, askDecls, ReadFileToolName)
 	assertHasTool(t, askDecls, GrepToolName)
+	assertHasTool(t, askDecls, ShellToolName)
 	assertMissingTool(t, askDecls, WriteFileToolName)
-	assertMissingTool(t, askDecls, ShellToolName)
+	assertMissingTool(t, askDecls, EditToolName)
 
 	assertHasTool(t, planDecls, WriteFileToolName)
-	assertMissingTool(t, planDecls, ShellToolName)
+	assertHasTool(t, planDecls, EditToolName)
+	assertHasTool(t, planDecls, ShellToolName)
 }
 
 func assertHasTool(t *testing.T, decls []provider.ToolDeclaration, name string) {
@@ -217,5 +230,124 @@ func TestSchedulerAskModeBlocksWrite(t *testing.T) {
 	}
 	if fileExists(filepath.Join(root, "out.txt")) {
 		t.Fatal("file should not have been written")
+	}
+}
+
+func TestSchedulerPlanAndAskShellGating(t *testing.T) {
+	t.Parallel()
+
+	for _, mode := range []modes.Mode{modes.ModePlan, modes.ModeAsk} {
+		t.Run(mode.String(), func(t *testing.T) {
+			t.Parallel()
+			root := t.TempDir()
+			ws, err := NewWorkspace(root)
+			if err != nil {
+				t.Fatal(err)
+			}
+			registry := NewBuiltinRegistry(ws)
+
+			t.Run("VerdictReadOnly auto-runs under ApprovalDefault", func(t *testing.T) {
+				scheduler := NewScheduler(registry, Policy{Mode: ApprovalDefault}, true, func() modes.Mode {
+					return mode
+				}, ws)
+				var confirms int
+				responses, err := scheduler.Execute(t.Context(), []provider.ToolCall{{
+					Name: ShellToolName,
+					Args: map[string]any{ShellParamCommand: "echo read-only-ok"},
+				}}, func(ev ui.StreamEvent) {
+					if ev.Type == ui.StreamToolConfirm {
+						confirms++
+						ev.ConfirmReply <- ui.ConfirmDeny
+					}
+				})
+				if err != nil {
+					t.Fatalf("Execute: %v", err)
+				}
+				if confirms != 0 {
+					t.Fatalf("confirms = %d, want 0 for VerdictReadOnly", confirms)
+				}
+				if responses[0].Response["error"] != nil {
+					t.Fatalf("unexpected error: %#v", responses[0].Response)
+				}
+			})
+
+			t.Run("VerdictMutating hard-denied even under ApprovalYolo", func(t *testing.T) {
+				scheduler := NewScheduler(registry, Policy{Mode: ApprovalYolo}, true, func() modes.Mode {
+					return mode
+				}, ws)
+				var confirms int
+				responses, err := scheduler.Execute(t.Context(), []provider.ToolCall{{
+					Name: ShellToolName,
+					Args: map[string]any{ShellParamCommand: "echo hi > blocked.txt"},
+				}}, func(ev ui.StreamEvent) {
+					if ev.Type == ui.StreamToolConfirm {
+						confirms++
+						ev.ConfirmReply <- ui.ConfirmOnce
+					}
+				})
+				if err != nil {
+					t.Fatalf("Execute: %v", err)
+				}
+				if confirms != 0 {
+					t.Fatalf("confirms = %d, want 0 for VerdictMutating", confirms)
+				}
+				if responses[0].Response["error"] == nil {
+					t.Fatalf("expected hard-deny error, got %#v", responses[0].Response)
+				}
+				if fileExists(filepath.Join(root, "blocked.txt")) {
+					t.Fatal("mutating redirect must not execute")
+				}
+			})
+
+			t.Run("VerdictUnknown triggers OneShotOnly confirmation even under ApprovalYolo and refuses ConfirmSession", func(t *testing.T) {
+				scheduler := NewScheduler(registry, Policy{Mode: ApprovalYolo}, true, func() modes.Mode {
+					return mode
+				}, ws)
+				var confirms int
+				var sawOneShot bool
+				call := provider.ToolCall{
+					Name: ShellToolName,
+					Args: map[string]any{ShellParamCommand: "python3 -c 'print(123)'"},
+				}
+				emit := func(ev ui.StreamEvent) {
+					if ev.Type == ui.StreamToolConfirm {
+						confirms++
+						if ev.OneShotOnly {
+							sawOneShot = true
+						}
+						// Attempt to smuggle ConfirmSession; scheduler must not record a grant.
+						ev.ConfirmReply <- ui.ConfirmSession
+					}
+				}
+				if _, err := scheduler.Execute(t.Context(), []provider.ToolCall{call}, emit); err != nil {
+					t.Fatalf("Execute 1: %v", err)
+				}
+				if _, err := scheduler.Execute(t.Context(), []provider.ToolCall{call}, emit); err != nil {
+					t.Fatalf("Execute 2: %v", err)
+				}
+				if confirms != 2 || !sawOneShot {
+					t.Fatalf("confirms=%d sawOneShot=%v, want confirms=2 sawOneShot=true", confirms, sawOneShot)
+				}
+				if grants := scheduler.SessionGrants(); len(grants) != 0 {
+					t.Fatalf("SessionGrants = %v, want empty on oneShotOnly", grants)
+				}
+			})
+
+			t.Run("VerdictUnknown fails closed when non-interactive even under ApprovalYolo", func(t *testing.T) {
+				scheduler := NewScheduler(registry, Policy{Mode: ApprovalYolo}, false, func() modes.Mode {
+					return mode
+				}, ws)
+				responses, err := scheduler.Execute(t.Context(), []provider.ToolCall{{
+					Name: ShellToolName,
+					Args: map[string]any{ShellParamCommand: "python3 -c 'print(123)'"},
+				}}, func(ui.StreamEvent) {})
+				if err != nil {
+					t.Fatalf("Execute: %v", err)
+				}
+				if responses[0].Response["error"] == nil {
+					t.Fatalf("expected non-interactive denial error, got %#v", responses[0].Response)
+				}
+			})
+		})
 	}
 }

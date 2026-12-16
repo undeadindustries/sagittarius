@@ -333,20 +333,21 @@ type ModesSetParams struct {
 // MCPServerForm carries the editable configuration fields for an MCP server.
 // Bearer is write-only and stored in the credentials layer when non-empty.
 type MCPServerForm struct {
-	Name             string `json:"name"`
-	Transport        string `json:"transport"`
-	Command          string `json:"command,omitempty"`
-	Args             string `json:"args,omitempty"`
-	URL              string `json:"url,omitempty"`
-	Env              string `json:"env,omitempty"`
-	Headers          string `json:"headers,omitempty"`
-	Bearer           string `json:"bearer,omitempty"`
-	Timeout          string `json:"timeout,omitempty"`
-	Description      string `json:"description,omitempty"`
-	RunsOn           string `json:"runsOn,omitempty"`
-	Trust            bool   `json:"trust,omitempty"`
-	Disabled         bool   `json:"disabled,omitempty"`
-	ClearBearerToken bool   `json:"clearBearerToken,omitempty"`
+	Name             string  `json:"name"`
+	Transport        string  `json:"transport"`
+	Command          string  `json:"command,omitempty"`
+	Args             string  `json:"args,omitempty"`
+	URL              string  `json:"url,omitempty"`
+	Env              string  `json:"env,omitempty"`
+	Headers          string  `json:"headers,omitempty"`
+	Bearer           string  `json:"bearer,omitempty"`
+	Timeout          string  `json:"timeout,omitempty"`
+	Description      string  `json:"description,omitempty"`
+	RunsOn           string  `json:"runsOn,omitempty"`
+	Trust            bool    `json:"trust,omitempty"`
+	Disabled         bool    `json:"disabled,omitempty"`
+	ClearBearerToken bool    `json:"clearBearerToken,omitempty"`
+	ReadOnlyTools    *string `json:"readOnlyTools,omitempty"`
 }
 
 // MCPServerItem describes one configured MCP server and its editable form.
@@ -403,12 +404,13 @@ type BuiltinToolItem struct {
 
 // MCPToolItem describes one discovered MCP tool and its filter flags.
 type MCPToolItem struct {
-	Name             string `json:"name"`
-	WireName         string `json:"wireName"`
-	Description      string `json:"description,omitempty"`
-	Enabled          bool   `json:"enabled"`
-	ReadOnly         bool   `json:"readOnly"`
-	ReadOnlyFromHint bool   `json:"readOnlyFromHint,omitempty"`
+	Name                string `json:"name"`
+	WireName            string `json:"wireName"`
+	Description         string `json:"description,omitempty"`
+	Enabled             bool   `json:"enabled"`
+	ReadOnly            bool   `json:"readOnly"`
+	ReadOnlyFromHint    bool   `json:"readOnlyFromHint,omitempty"`
+	ReadOnlyFromPattern bool   `json:"readOnlyFromPattern,omitempty"`
 }
 
 // MCPToolGroup groups one MCP server's tools and discovery status.

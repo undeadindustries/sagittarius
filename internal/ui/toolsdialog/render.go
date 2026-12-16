@@ -81,6 +81,8 @@ func readOnlyBadge(r row) string {
 	switch {
 	case r.readOnlyFromHint:
 		return "  read-only (declared)"
+	case r.readOnlyFromPattern:
+		return "  read-only (pattern)"
 	case r.readOnly:
 		return "  read-only"
 	default:

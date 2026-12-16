@@ -536,6 +536,9 @@ type InteractionPayload struct {
 	Options       []AskOption `json:"options,omitempty"`
 	Recommended   int         `json:"recommended,omitempty"`
 	Deadline      string      `json:"deadline,omitempty"`
+	// OneShotOnly hides session-wide approval in clients so escalated
+	// unverified shell commands in read-only modes stay single-invocation.
+	OneShotOnly bool `json:"oneShotOnly,omitempty"`
 }
 
 // AskAnswerPayload carries a user's answer to an ask_user interaction.

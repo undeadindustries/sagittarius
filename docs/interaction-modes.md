@@ -16,8 +16,8 @@ policy** for destructive tools.
 | Mode | Purpose |
 |------|---------|
 | **agent** | Normal operation (default). Uses global default model, then provider default. |
-| **plan** | Read-only exploration plus plan writes under `docs/plans/` and the `present_plan` handoff tool; shell and other writes blocked. Optional model override. |
-| **ask** | Strict read-only: `read_file`, `grep_search`, `list_directory`, `activate_skill` only; no writes or shell. Optional model override. |
+| **plan** | Read-only exploration plus plan writes under `docs/plans/` and `present_plan`. Safe read-only inspection shell commands run directly; unverified commands prompt once; mutating commands and other writes are blocked. Optional model override. |
+| **ask** | Read-only Q&A: read-only built-ins, read-only MCP tools, and read-only inspection shell commands (mutating commands blocked; unverified commands prompt once). Optional model override. |
 | **debug** | Extra verbose structured logging via `slog`; optional model override. Full tool access (same as agent). |
 
 When `sagittarius.defaultMode` is unset, new sessions start in **agent** mode.
@@ -165,12 +165,13 @@ tool list sent to the model:
 | `read_file`, `grep_search`, `list_directory`, `activate_skill` | yes | yes | yes |
 | `google_web_search`, `web_fetch`, `run_project_checks` | yes | yes | yes |
 | `write_file` | yes | `docs/plans/` only | no |
-| `run_shell_command` | yes | no | no |
+| `run_shell_command` | yes | read-only auto, unknown prompts once, mutating blocked | read-only auto, unknown prompts once, mutating blocked |
 | MCP tools | yes | read-only marked only | read-only marked only |
 
-An MCP tool counts as read-only marked when a trusted server declares
-`readOnlyHint` on it, or when you list it in that server's `readOnlyTools`
-(press `a` in `/tools`). See
+An MCP tool counts as read-only when a trusted server declares `readOnlyHint` on
+it, or when it matches an exact tool name or `path.Match` glob pattern (such as
+`*_get_*` or `*_list_*`) in that server's `readOnlyTools` list (configured in
+`/tools` or **Settings → MCP Servers**). See
 [tools/mcp-server.md](tools/mcp-server.md#mcp-tools-in-read-only-modes).
 
 Blocked calls return an error function response so the model can retry or explain

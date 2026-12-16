@@ -251,6 +251,9 @@ type ToolInfo struct {
 	// ReadOnlyFromHint means ReadOnly came from the server's own readOnlyHint
 	// annotation rather than the user's readOnlyTools allowlist.
 	ReadOnlyFromHint bool
+	// ReadOnlyFromPattern means ReadOnly came from a glob pattern in
+	// readOnlyTools rather than an exact tool name.
+	ReadOnlyFromPattern bool
 }
 
 // ServerToolInventory groups a server's tools with its connection status.
@@ -324,15 +327,17 @@ func toolInfos(server string, tools []*sdkmcp.Tool, cfg ServerConfig) []ToolInfo
 			enabled = false
 		}
 		readOnly := toolIsReadOnly(tool, cfg)
+		matched, exact := matchReadOnlyTools(cfg.ReadOnlyTools, tool.Name)
 		out = append(out, ToolInfo{
 			Name:        tool.Name,
 			WireName:    FormatToolName(server, tool.Name),
 			Description: tool.Description,
 			Enabled:     enabled,
 			ReadOnly:    readOnly,
-			// Declared means the server's own annotation carried it, not the
-			// user's allowlist — the inventory UI must not offer to edit it.
-			ReadOnlyFromHint: readOnly && !slices.Contains(cfg.ReadOnlyTools, tool.Name),
+			// Declared/Pattern mean the tool came from the server's own
+			// annotation or a glob pattern, so per-row inventory toggles stay off.
+			ReadOnlyFromHint:    readOnly && !matched,
+			ReadOnlyFromPattern: matched && !exact,
 		})
 	}
 	return out

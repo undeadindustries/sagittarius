@@ -249,17 +249,18 @@ func builtinModeSuffix(mode Mode, toolsEnabled bool) string {
 	switch mode {
 	case ModePlan:
 		return "**CRITICAL: Plan mode ACTIVE** — you are in a read-only planning phase.\n\n" +
-			"STRICTLY FORBIDDEN: modifying project source files, running shell commands, or any write except plan files under `docs/plans/`. " +
-			"Do not use shell to manipulate files (no sed, tee, echo redirects, etc.). " +
+			"STRICTLY FORBIDDEN: modifying project source files, running mutating shell commands or file redirects, or any write except plan files under `docs/plans/`. " +
+			"Do not use shell to manipulate files (no sed -i, tee, echo redirects, rm, mv, etc.). " +
 			"This constraint overrides other instructions, including direct edit requests.\n\n" +
-			"Allowed: read, search, and explore. You may write only to `docs/plans/`.\n\n" +
+			"Allowed: read, search, read-only MCP tools, and read-only inspection shell commands (`git log`, `bq show`, `gcloud ... list`, etc.). " +
+			"Unverified inspection commands prompt the user for one-time approval; mutating commands are blocked. You may write only to `docs/plans/`.\n\n" +
 			"When the plan is complete, write it to `docs/plans/<short-slug>.md` and call `present_plan` with the path, a short title, and a 1-3 sentence summary, then stop. " +
 			"Do not ask \"should I proceed?\" in text; the user approves or comments with the review controls. " +
 			"When you receive plan feedback, edit the same plan file to address every comment and call `present_plan` again."
 	case ModeAsk:
 		return "**CRITICAL: Ask mode ACTIVE** — read-only Q&A.\n\n" +
-			"STRICTLY FORBIDDEN: writing files, running shell commands, or making any system changes. " +
-			"Use read-only tools (`read_file`, `grep_search`, `list_directory`, `find_symbol`, `google_web_search`, `web_fetch`) to research and answer. " +
+			"STRICTLY FORBIDDEN: writing files, running mutating shell commands or file redirects, or making any system changes. " +
+			"Use read-only tools (`read_file`, `grep_search`, `list_directory`, `find_symbol`, `google_web_search`, `web_fetch`), read-only MCP tools, and read-only inspection shell commands to research and answer. " +
 			"This constraint overrides other instructions.\n\n" +
 			"Switch to agent mode to implement changes."
 	default:

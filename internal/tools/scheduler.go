@@ -678,12 +678,17 @@ func (s *Scheduler) executeOne(
 	needsConfirm := s.policy.NeedsConfirmation(tool)
 	grantKey := tool.Name()
 	isEscalation := false
-	if s.readOnlyPolicy != nil && shellVerdictEscalates(s.readOnlyPolicy()) && canonicalToolName(name) == ShellToolName {
+	oneShotOnly := false
+	if s.isReadOnlyShellEnforced() && canonicalToolName(name) == ShellToolName {
 		if cmd, err := stringArg(args, ShellParamCommand); err == nil {
 			verdict, _ := ClassifyShellReadOnly(cmd)
-			if verdict == VerdictUnknown {
+			switch verdict {
+			case VerdictReadOnly:
+				needsConfirm = false
+			case VerdictUnknown:
 				needsConfirm = true
 				isEscalation = true
+				oneShotOnly = true
 				tokens := strings.Fields(cmd)
 				if len(tokens) > 0 {
 					base := commandBase(tokens[0])
@@ -700,7 +705,7 @@ func (s *Scheduler) executeOne(
 		needsConfirm = false
 	}
 
-	if needsConfirm && !s.sessionGranted(grantKey) {
+	if needsConfirm && (oneShotOnly || !s.sessionGranted(grantKey)) {
 		if s.autoDenyConfirmReason != "" {
 			emitErr(s.autoDenyConfirmReason)
 			return errorResponse(call, ErrCodeUserDenied, s.autoDenyConfirmReason), nil
@@ -709,7 +714,7 @@ func (s *Scheduler) executeOne(
 			emitErr(approvalSkippedUserMessage)
 			return errorResponse(call, ErrCodeApprovalTimeout, approvalTimeoutModelMessage), nil
 		}
-		decision, err := s.requestApproval(ctx, tool.Name(), grantKey, id, args, emit, isEscalation)
+		decision, err := s.requestApproval(ctx, tool.Name(), grantKey, id, args, emit, isEscalation, oneShotOnly)
 		if err != nil {
 			return nil, err
 		}
@@ -962,6 +967,20 @@ func (s *Scheduler) recordFileAccess(name string, args map[string]any, mutAbs, s
 	}
 }
 
+// isReadOnlyShellEnforced reports whether run_shell_command must classify
+// commands via ClassifyShellReadOnly (auto-allowing VerdictReadOnly and
+// escalating VerdictUnknown as one-shot approvals even under --yolo).
+func (s *Scheduler) isReadOnlyShellEnforced() bool {
+	if s.readOnlyPolicy != nil && shellVerdictEscalates(s.readOnlyPolicy()) {
+		return true
+	}
+	if s.mode != nil {
+		m := s.mode()
+		return m == modes.ModePlan || m == modes.ModeAsk
+	}
+	return false
+}
+
 func (s *Scheduler) requestApproval(
 	ctx context.Context,
 	toolName string,
@@ -970,6 +989,7 @@ func (s *Scheduler) requestApproval(
 	args map[string]any,
 	emit func(ui.StreamEvent),
 	isEscalation bool,
+	oneShotOnly bool,
 ) (ui.ConfirmDecision, error) {
 	tool, ok := s.registry.Lookup(toolName)
 	if !ok {
@@ -994,6 +1014,7 @@ func (s *Scheduler) requestApproval(
 		Text:         formatConfirmSummary(toolName, args),
 		Diff:         s.mutationDiff(toolName, args),
 		ConfirmReply: replyCh,
+		OneShotOnly:  oneShotOnly,
 	})
 
 	select {
@@ -1002,6 +1023,11 @@ func (s *Scheduler) requestApproval(
 	case decision := <-replyCh:
 		switch decision {
 		case ui.ConfirmSession:
+			if oneShotOnly {
+				// Never record session-wide grants for escalated unverified
+				// shell commands in read-only modes.
+				return ui.ConfirmOnce, nil
+			}
 			s.grantSession(grantKey)
 			return ui.ConfirmSession, nil
 		case ui.ConfirmOnce:

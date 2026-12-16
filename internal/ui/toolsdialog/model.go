@@ -23,13 +23,14 @@ const (
 )
 
 type row struct {
-	kind             rowKind
-	text             string
-	server           string
-	tool             string
-	enabled          bool
-	readOnly         bool
-	readOnlyFromHint bool
+	kind                rowKind
+	text                string
+	server              string
+	tool                string
+	enabled             bool
+	readOnly            bool
+	readOnlyFromHint    bool
+	readOnlyFromPattern bool
 }
 
 // Model is the /tools inventory overlay driven by the parent Bubble Tea model.
@@ -118,13 +119,14 @@ func (m *Model) rebuild() {
 		}
 		for _, t := range g.Tools {
 			rows = append(rows, row{
-				kind:             rowMCPTool,
-				text:             t.Name,
-				server:           g.Server,
-				tool:             t.Name,
-				enabled:          t.Enabled,
-				readOnly:         t.ReadOnly,
-				readOnlyFromHint: t.ReadOnlyFromHint,
+				kind:                rowMCPTool,
+				text:                t.Name,
+				server:              g.Server,
+				tool:                t.Name,
+				enabled:             t.Enabled,
+				readOnly:            t.ReadOnly,
+				readOnlyFromHint:    t.ReadOnlyFromHint,
+				readOnlyFromPattern: t.ReadOnlyFromPattern,
 			})
 		}
 	}
@@ -247,6 +249,11 @@ func (m Model) toggleReadOnly() (Model, tea.Cmd) {
 	// own annotation, so the row would lie about what the toggle did.
 	if r.readOnlyFromHint {
 		m.info = fmt.Sprintf("%s declares readOnlyHint on a trusted server; already allowed.", r.tool)
+		m.errMsg = ""
+		return m, nil
+	}
+	if r.readOnlyFromPattern {
+		m.info = fmt.Sprintf("%s matches a readOnlyTools pattern on %s; edit server patterns to change it.", r.tool, r.server)
 		m.errMsg = ""
 		return m, nil
 	}

@@ -124,6 +124,37 @@ func TestConfirmSessionKeySendsDecision(t *testing.T) {
 	}
 }
 
+func TestConfirmOneShotHidesSessionChoiceAndMapsKey2ToDeny(t *testing.T) {
+	t.Parallel()
+	m := newTestModel()
+	reply := make(chan ui.ConfirmDecision, 1)
+	m.handleStream(ui.StreamEvent{Type: ui.StreamToolStart, ToolName: "run_shell_command", Text: "python3 inspect.py", ToolCallID: "c1"})
+	m.handleStream(ui.StreamEvent{
+		Type:         ui.StreamToolConfirm,
+		ToolName:     "run_shell_command",
+		Text:         "python3 inspect.py",
+		ToolCallID:   "c1",
+		ConfirmReply: reply,
+		OneShotOnly:  true,
+	})
+
+	rendered := stripANSI(strings.Join(m.renderToolCard(m.activeCard, 80), "\n"))
+	if strings.Contains(rendered, "Allow for this session") {
+		t.Fatalf("one-shot confirm rendered session option: %q", rendered)
+	}
+	if !strings.Contains(rendered, "1 Allow once") || !strings.Contains(rendered, "2 No") {
+		t.Fatalf("one-shot confirm missing expected choices: %q", rendered)
+	}
+
+	m.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'2'}})
+	if got := <-reply; got != ui.ConfirmDeny {
+		t.Fatalf("key 2 in oneShotOnly sent %v, want ConfirmDeny", got)
+	}
+	if m.confirmOneShot {
+		t.Fatal("confirmOneShot should reset after confirm clears")
+	}
+}
+
 func TestEscCancelsTurn(t *testing.T) {
 	t.Parallel()
 	m := newTestModel()

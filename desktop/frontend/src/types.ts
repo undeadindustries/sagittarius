@@ -207,6 +207,7 @@ export interface InteractionPayload {
   options?: AskOption[];
   recommended?: number;
   deadline?: string | undefined;
+  oneShotOnly?: boolean;
 }
 
 export interface SessionAttachResult {
@@ -534,6 +535,7 @@ export interface MCPServerForm {
   runsOn?: string;
   trust?: boolean;
   disabled?: boolean;
+  readOnlyTools?: string;
 }
 
 export interface MCPServerItem {
@@ -569,6 +571,7 @@ export interface MCPToolItem {
   enabled: boolean;
   readOnly: boolean;
   readOnlyFromHint?: boolean;
+  readOnlyFromPattern?: boolean;
 }
 
 export interface MCPToolGroup {

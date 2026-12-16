@@ -226,4 +226,15 @@ func TestSetMCPServerReadOnlyTools(t *testing.T) {
 	if err := s.SetMCPServerReadOnlyTools("missing", []string{"x"}); err == nil {
 		t.Fatal("expected error for missing server")
 	}
+
+	// Valid glob patterns save cleanly; malformed path.Match patterns are rejected.
+	if err := s.SetMCPServerReadOnlyTools("demo", []string{"gam_*_get_*", "gam_*_list_*"}); err != nil {
+		t.Fatalf("valid globs rejected: %v", err)
+	}
+	if err := s.SetMCPServerReadOnlyTools("demo", []string{"gam_["}); err == nil {
+		t.Fatal("expected error for malformed readOnlyTools glob pattern")
+	}
+	if err := s.SetMCPServer("bad", MCPServerConfig{Command: "echo", ReadOnlyTools: []string{"bad_["}}); err == nil {
+		t.Fatal("expected SetMCPServer error for malformed readOnlyTools glob pattern")
+	}
 }

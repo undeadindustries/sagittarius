@@ -138,12 +138,20 @@ test("filterToolsByChip filters by enabled, disabled, readonly (including hints)
       readOnly: false,
       readOnlyFromHint: true,
     },
+    {
+      name: "get_status",
+      wireName: "mcp__fs__get_status",
+      description: "Status pattern match",
+      enabled: true,
+      readOnly: false,
+      readOnlyFromPattern: true,
+    },
   ];
 
-  assert.equal(filterToolsByChip(tools, "all", "").length, 4);
+  assert.equal(filterToolsByChip(tools, "all", "").length, 5);
   assert.deepEqual(
     filterToolsByChip(tools, "enabled", "").map((t) => t.name),
-    ["read_file", "write_file", "list_dir"],
+    ["read_file", "write_file", "list_dir", "get_status"],
   );
   assert.deepEqual(
     filterToolsByChip(tools, "disabled", "").map((t) => t.name),
@@ -151,7 +159,7 @@ test("filterToolsByChip filters by enabled, disabled, readonly (including hints)
   );
   assert.deepEqual(
     filterToolsByChip(tools, "readonly", "").map((t) => t.name),
-    ["read_file", "list_dir"],
+    ["read_file", "list_dir", "get_status"],
   );
   assert.deepEqual(
     filterToolsByChip(tools, "enabled", "DIRECTORY").map((t) => t.name),

@@ -343,8 +343,11 @@ type model struct {
 	// choice. The decision is once / session / deny.
 	confirmReply chan ui.ConfirmDecision
 	// confirmChoice is the highlighted option in the confirming card's menu
-	// (0=once, 1=session, 2=no).
+	// (0=once, 1=session, 2=no; or 0=once, 1=no when confirmOneShot is true).
 	confirmChoice int
+	// confirmOneShot hides "Allow for this session" for escalated unverified
+	// commands in read-only modes.
+	confirmOneShot bool
 
 	// askReply is set while a grill-mode ask_user question is pending; the
 	// active tool card renders the structured picker (options + an automatic
@@ -1307,12 +1310,29 @@ func clampWidth(frame string, width int) string {
 // to match confirmChoice (0=once, 1=session, 2=no).
 var confirmChoices = []string{"Allow once", "Allow for this session", "No"}
 
+// confirmOneShotChoices omit "Allow for this session" on escalated unverified
+// shell commands in read-only modes.
+var confirmOneShotChoices = []string{"Allow once", "No"}
+
 // confirmDiffMaxLines caps the diff preview height in a confirming card so a
 // large write does not push the input off-screen.
 const confirmDiffMaxLines = 20
 
+func (m *model) activeConfirmChoices() []string {
+	if m.confirmOneShot {
+		return confirmOneShotChoices
+	}
+	return confirmChoices
+}
+
 // confirmDecisionForChoice maps a highlighted menu row to its decision.
-func confirmDecisionForChoice(choice int) ui.ConfirmDecision {
+func confirmDecisionForChoice(choice int, oneShot bool) ui.ConfirmDecision {
+	if oneShot {
+		if choice == 1 {
+			return ui.ConfirmDeny
+		}
+		return ui.ConfirmOnce
+	}
 	switch choice {
 	case 1:
 		return ui.ConfirmSession
@@ -1329,9 +1349,13 @@ func (m *model) sendConfirm(d ui.ConfirmDecision) {
 	if m.confirmReply == nil {
 		return
 	}
+	if m.confirmOneShot && d == ui.ConfirmSession {
+		d = ui.ConfirmOnce
+	}
 	m.confirmReply <- d
 	m.confirmReply = nil
 	m.confirmChoice = 0
+	m.confirmOneShot = false
 	m.status.Left = ""
 	if m.activeCard != nil && m.activeCard.phase == toolConfirming {
 		if m.activeCard.toolName == wireContinueAgent {
@@ -1507,6 +1531,7 @@ func (m *model) dismissResolvedPrompt(ev ui.StreamEvent) {
 	}
 	m.confirmReply = nil
 	m.confirmChoice = 0
+	m.confirmOneShot = false
 	m.askReply = nil
 	m.askChoice = 0
 	m.askOtherMode = false
@@ -1673,23 +1698,28 @@ func (m *model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	}
 
 	if m.confirmReply != nil {
+		n := len(m.activeConfirmChoices())
 		switch msg.String() {
 		case "up":
-			m.confirmChoice = (m.confirmChoice + 2) % 3
+			m.confirmChoice = (m.confirmChoice + n - 1) % n
 			m.syncViewportContent()
 			return m, nil
 		case "down":
-			m.confirmChoice = (m.confirmChoice + 1) % 3
+			m.confirmChoice = (m.confirmChoice + 1) % n
 			m.syncViewportContent()
 			return m, nil
 		case "enter":
-			m.sendConfirm(confirmDecisionForChoice(m.confirmChoice))
+			m.sendConfirm(confirmDecisionForChoice(m.confirmChoice, m.confirmOneShot))
 			return m, nil
 		case "1", "y", "Y":
 			m.sendConfirm(ui.ConfirmOnce)
 			return m, nil
 		case "2":
-			m.sendConfirm(ui.ConfirmSession)
+			if m.confirmOneShot {
+				m.sendConfirm(ui.ConfirmDeny)
+			} else {
+				m.sendConfirm(ui.ConfirmSession)
+			}
 			return m, nil
 		case "3", "n", "N", "esc":
 			m.sendConfirm(ui.ConfirmDeny)
@@ -2765,6 +2795,7 @@ func (m *model) handleStreamGen(gen uint64, ev ui.StreamEvent) (tea.Model, tea.C
 		}
 		m.confirmReply = ev.ConfirmReply
 		m.confirmChoice = 0
+		m.confirmOneShot = ev.OneShotOnly
 		// Keep the confirming card pinned in view; the spinner gives way to the
 		// card's own '?' icon and inline menu.
 		m.syncViewportContent()

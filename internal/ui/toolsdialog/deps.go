@@ -32,6 +32,9 @@ type ServerTool struct {
 	// readOnlyHint annotation from one the user listed explicitly. Only the
 	// latter is editable here; the former is the server's declaration.
 	ReadOnlyFromHint bool
+	// ReadOnlyFromPattern means ReadOnly matched a glob pattern in
+	// readOnlyTools; edit the server patterns rather than toggling one row.
+	ReadOnlyFromPattern bool
 }
 
 // ServerGroup groups an MCP server's tools with its connection status.

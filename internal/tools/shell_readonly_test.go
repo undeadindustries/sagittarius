@@ -85,6 +85,76 @@ func TestClassifyShellReadOnly(t *testing.T) {
 		{"psql -c 'EXPLAIN ANALYZE DELETE FROM users'", VerdictMutating},       // EXPLAIN ANALYZE is mutating
 		{"mysql -e 'SELECT * INTO backup FROM users'", VerdictMutating},        // Contains INTO
 		{"psql -f script.sql", VerdictUnknown},                                 // -f is unknown
+
+		// Tokenizer bypass regressions: unspaced redirects/separators, newlines, process substitution, unclosed quotes
+		{"echo hi>out.txt", VerdictMutating},
+		{"ls>>out.txt", VerdictMutating},
+		{"ls /tmp;rm -rf /", VerdictMutating},
+		{"ls&&rm -rf /", VerdictMutating},
+		{"cat foo|bash", VerdictUnknown},
+		{"ls\nrm -rf /", VerdictMutating},
+		{"ls\npwd", VerdictReadOnly},
+		{"diff <(ls) <(pwd)", VerdictUnknown},
+		{"cat <(ls) >(tee out.txt)", VerdictUnknown},
+		{`echo "unclosed`, VerdictUnknown},
+		{`grep "a>b" file.txt`, VerdictReadOnly},
+		{`rg 'foo;bar' src/`, VerdictReadOnly},
+
+		// Expanded git rules
+		{"git -C /repo log -5", VerdictReadOnly},
+		{"git -C /repo push origin main", VerdictMutating},
+		{"git rev-parse --abbrev-ref HEAD", VerdictReadOnly},
+		{"git describe --tags", VerdictReadOnly},
+		{"git ls-files", VerdictReadOnly},
+		{"git branch", VerdictReadOnly},
+		{"git branch -a --contains main", VerdictReadOnly},
+		{"git branch feature-x", VerdictMutating},
+		{"git branch -D feature-x", VerdictMutating},
+		{"git tag", VerdictReadOnly},
+		{"git tag -l 'v0.*'", VerdictReadOnly},
+		{"git tag v1.0", VerdictMutating},
+		{"git config --list", VerdictReadOnly},
+		{"git config --get user.email", VerdictReadOnly},
+		{"git config user.email a@b.com", VerdictUnknown},
+		{"git config --unset user.email", VerdictMutating},
+
+		// POSIX inspection & flag-guarded tools
+		{"cat foo.json | jq '.items[]'", VerdictReadOnly},
+		{"yq '.services' compose.yaml", VerdictReadOnly},
+		{"yq -i '.a = 1' compose.yaml", VerdictMutating},
+		{"sort -u items.txt", VerdictReadOnly},
+		{"sort -o out.txt items.txt", VerdictMutating},
+		{"base64 -d payload.b64", VerdictReadOnly},
+		{"base64 -o out.bin in.b64", VerdictMutating},
+		{"env", VerdictUnknown},
+		{"printenv HOME", VerdictUnknown},
+
+		// BigQuery CLI (bq)
+		{"bq ls example-proj:reports", VerdictReadOnly},
+		{"bq show --format=prettyjson example-proj:reports.v1", VerdictReadOnly},
+		{"bq head -n 10 dataset.table", VerdictReadOnly},
+		{"bq rm -t dataset.table", VerdictMutating},
+		{"bq query --dry_run --use_legacy_sql=false 'SELECT 1'", VerdictReadOnly},
+		{"bq query 'SELECT COUNT(*) FROM t'", VerdictUnknown},
+		{"bq query 'DELETE FROM dataset.table WHERE true'", VerdictMutating},
+		{"bq query --destination_table=d.t 'SELECT 1'", VerdictMutating},
+
+		// gcloud CLI
+		{"gcloud compute instances list --project=my-proj", VerdictReadOnly},
+		{"gcloud projects describe example-proj", VerdictReadOnly},
+		{"gcloud run services describe api --region=us-central1", VerdictReadOnly},
+		{"gcloud compute instances delete vm-1 --zone=us-central1-a", VerdictMutating},
+		{"gcloud compute ssh vm-1", VerdictMutating},
+		{"gcloud auth print-access-token", VerdictUnknown},
+		{"gcloud auth list", VerdictUnknown},
+
+		// GitHub CLI (gh)
+		{"gh status", VerdictReadOnly},
+		{"gh pr list --state open", VerdictReadOnly},
+		{"gh issue view 42", VerdictReadOnly},
+		{"gh pr merge 42", VerdictMutating},
+		{"gh issue close 42", VerdictMutating},
+		{"gh api repos/org/repo", VerdictUnknown},
 	}
 
 	for _, tt := range tests {

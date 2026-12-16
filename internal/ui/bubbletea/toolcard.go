@@ -369,7 +369,10 @@ func (m *model) toolConfirmBody(c *toolCard, inner int) []string {
 	}
 
 	lines = append(lines, m.th.Warning.Render(fmt.Sprintf("Allow %s?", c.displayName)))
-	for i, choice := range confirmChoices {
+	if m.confirmOneShot {
+		lines = append(lines, m.th.Dim.Render("Read-only mode: one-time approval only"))
+	}
+	for i, choice := range m.activeConfirmChoices() {
 		row := fmt.Sprintf("%d %s", i+1, choice)
 		if i == m.confirmChoice {
 			lines = append(lines, m.th.Selected.Render("› "+row))

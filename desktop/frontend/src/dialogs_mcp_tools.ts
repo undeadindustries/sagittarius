@@ -151,7 +151,7 @@ export function filterToolsByChip(
   return tools.filter((tool) => {
     if (chip === "enabled" && !tool.enabled) return false;
     if (chip === "disabled" && tool.enabled) return false;
-    if (chip === "readonly" && !tool.readOnly && !tool.readOnlyFromHint) return false;
+    if (chip === "readonly" && !tool.readOnly && !tool.readOnlyFromHint && !tool.readOnlyFromPattern) return false;
     if (!q) return true;
     return (
       tool.name.toLowerCase().includes(q) ||
@@ -801,9 +801,62 @@ function openMCPServerModal(opts: OpenMCPServerModalOptions): void {
   disabledCb.checked = Boolean(initialForm.disabled);
   disabledCb.addEventListener("change", markDirty);
 
+  const readOnlyInput = el("input", {
+    id: "mcp-modal-readonly",
+    className: "form-control form-control-sm bg-black text-light border-secondary font-monospace",
+    attrs: {
+      type: "text",
+      placeholder: "e.g. *_get_*, *_list_*, *_print_*, *_search_*",
+    },
+  });
+  readOnlyInput.value = initialForm.readOnlyTools ?? "";
+  readOnlyInput.addEventListener("input", markDirty);
+
+  const commonReadOnlyPatterns = [
+    "*_get_*",
+    "*_list_*",
+    "*_print_*",
+    "*_search_*",
+    "*_read_*",
+    "*_info",
+    "*_status",
+  ];
+  const addCommonPatternsBtn = btn(
+    "+ Common read-only patterns",
+    "btn btn-sm btn-outline-info py-0",
+    () => {
+      const existing = readOnlyInput.value
+        .split(/[,\n\r]+/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+      const merged = [...existing];
+      for (const pat of commonReadOnlyPatterns) {
+        if (!merged.includes(pat)) merged.push(pat);
+      }
+      readOnlyInput.value = merged.join(", ");
+      markDirty();
+      readOnlyInput.focus();
+    },
+  );
+
   const behaviorSection = el("section", { className: "mb-1" }, [
     el("h4", { className: "h6 text-info mb-2", text: "Behavior" }),
     el("div", { className: "sag-prov-field-grid mb-3" }, [timeoutWrap, descWrap]),
+    el("div", { className: "mb-3" }, [
+      el("div", { className: "d-flex justify-content-between align-items-center mb-1 gap-2" }, [
+        el("label", {
+          className: "form-label small mb-0 fw-semibold",
+          text: "Read-Only Tool Patterns (comma-separated names or globs)",
+          attrs: { for: "mcp-modal-readonly" },
+        }),
+        addCommonPatternsBtn,
+      ]),
+      readOnlyInput,
+      el("div", {
+        className: "small text-secondary mt-1",
+        text: "Tools matching these exact names or glob patterns are allowed in Plan, Ask, and /readonly modes.",
+      }),
+    ]),
     el("div", { className: "form-check" }, [
       trustCb,
       el("label", {
@@ -900,6 +953,7 @@ function openMCPServerModal(opts: OpenMCPServerModalOptions): void {
       description: descInput.value.trim(),
       trust: trustCb.checked,
       disabled: disabledCb.checked,
+      readOnlyTools: readOnlyInput.value.trim(),
     };
 
     saving = true;
@@ -1494,6 +1548,15 @@ async function renderToolsInventorySubTab(
               text: "Declared RO",
               title:
                 "Server declares readOnlyHint on a trusted server; automatically allowed in ask, plan, and /readonly.",
+              attrs: { type: "button", disabled: "disabled" },
+            });
+            roControl.disabled = true;
+          } else if (tool.readOnlyFromPattern) {
+            roControl = el("button", {
+              className: "btn btn-sm btn-outline-info py-0",
+              text: "Pattern RO",
+              title:
+                "Matched by a readOnlyTools glob pattern on this server; edit in Settings → MCP Servers.",
               attrs: { type: "button", disabled: "disabled" },
             });
             roControl.disabled = true;

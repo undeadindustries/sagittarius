@@ -360,6 +360,33 @@ func TestMCPSaveServerPreservesToolFiltersAndCwd(t *testing.T) {
 	if got.Description != "updated description" {
 		t.Errorf("Description = %q, want updated description", got.Description)
 	}
+
+	// Non-nil ReadOnlyTools updates, validates globs, and clears when empty.
+	patterns := "*_get_*, *_list_*, *_get_*"
+	form.ReadOnlyTools = &patterns
+	if err := deps.SaveServer(ctx, "demo", form, config.ScopeGlobal); err != nil {
+		t.Fatalf("SaveServer update patterns: %v", err)
+	}
+	servers, _ = docs.Global.MCPServers()
+	if !slices.Equal(servers["demo"].ReadOnlyTools, []string{"*_get_*", "*_list_*"}) {
+		t.Errorf("ReadOnlyTools = %v, want [*_get_* *_list_*]", servers["demo"].ReadOnlyTools)
+	}
+
+	badPat := "gam_["
+	form.ReadOnlyTools = &badPat
+	if err := deps.SaveServer(ctx, "demo", form, config.ScopeGlobal); err == nil {
+		t.Fatal("expected error for malformed glob pattern")
+	}
+
+	emptyPat := ""
+	form.ReadOnlyTools = &emptyPat
+	if err := deps.SaveServer(ctx, "demo", form, config.ScopeGlobal); err != nil {
+		t.Fatalf("SaveServer clear patterns: %v", err)
+	}
+	servers, _ = docs.Global.MCPServers()
+	if len(servers["demo"].ReadOnlyTools) != 0 {
+		t.Errorf("ReadOnlyTools = %v, want cleared", servers["demo"].ReadOnlyTools)
+	}
 }
 
 func TestMCPSaveServerMovesScopeWithoutRename(t *testing.T) {

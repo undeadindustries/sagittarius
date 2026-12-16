@@ -46,20 +46,21 @@ type ServerEntry struct {
 // Bearer is write-only: it is never read back into the form and, when set, is
 // stored in the credentials layer rather than settings.json.
 type ServerForm struct {
-	Name        string
-	Transport   string
-	Command     string
-	Args        string
-	URL         string
-	Env         string
-	Headers     string
-	Bearer      string
-	Timeout     string
-	Description string
-	RunsOn      string // "client" (default) | "host" (stdio only)
-	Trust       bool
-	Disabled    bool
-	ClearBearer bool
+	Name          string
+	Transport     string
+	Command       string
+	Args          string
+	URL           string
+	Env           string
+	Headers       string
+	Bearer        string
+	Timeout       string
+	Description   string
+	RunsOn        string // "client" (default) | "host" (stdio only)
+	Trust         bool
+	Disabled      bool
+	ClearBearer   bool
+	ReadOnlyTools *string
 }
 
 // Deps performs the settings and credential side effects the wizard needs.

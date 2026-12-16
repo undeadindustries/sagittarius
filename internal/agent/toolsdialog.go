@@ -56,12 +56,13 @@ func (d *toolsDialogDeps) ServerTools(ctx context.Context) []toolsdialog.ServerG
 		}
 		for _, t := range g.Tools {
 			group.Tools = append(group.Tools, toolsdialog.ServerTool{
-				Name:             t.Name,
-				WireName:         t.WireName,
-				Description:      t.Description,
-				Enabled:          t.Enabled,
-				ReadOnly:         t.ReadOnly,
-				ReadOnlyFromHint: t.ReadOnlyFromHint,
+				Name:                t.Name,
+				WireName:            t.WireName,
+				Description:         t.Description,
+				Enabled:             t.Enabled,
+				ReadOnly:            t.ReadOnly,
+				ReadOnlyFromHint:    t.ReadOnlyFromHint,
+				ReadOnlyFromPattern: t.ReadOnlyFromPattern,
 			})
 		}
 		out = append(out, group)

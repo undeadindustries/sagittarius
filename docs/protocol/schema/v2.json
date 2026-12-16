@@ -3200,6 +3200,9 @@
         "kind": {
           "type": "string"
         },
+        "oneShotOnly": {
+          "type": "boolean"
+        },
         "options": {
           "items": {
             "$ref": "#/$defs/AskOption"
@@ -3428,6 +3431,9 @@
         "name": {
           "type": "string"
         },
+        "readOnlyTools": {
+          "type": "string"
+        },
         "runsOn": {
           "type": "string"
         },
@@ -3566,6 +3572,9 @@
           "type": "boolean"
         },
         "readOnlyFromHint": {
+          "type": "boolean"
+        },
+        "readOnlyFromPattern": {
           "type": "boolean"
         },
         "wireName": {

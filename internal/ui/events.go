@@ -191,6 +191,10 @@ type StreamEvent struct {
 	// Paths carries root-relative slash paths mutated by a file-writing tool on
 	// StreamToolResult so desktop editors and trees can refresh or flag drift.
 	Paths []string
+	// OneShotOnly disables "Allow for session" on StreamToolConfirm so
+	// escalated unverified shell commands in read-only modes require approval
+	// every time they run.
+	OneShotOnly bool
 }
 
 // SidebarAsker answers a question without disturbing the in-flight turn.

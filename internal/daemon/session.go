@@ -953,6 +953,7 @@ func (ms *managedSession) registerConfirmInteraction(turnCtx context.Context, tu
 		Text:          ev.Text,
 		Diff:          ev.Diff,
 		Deadline:      deadlineStr,
+		OneShotOnly:   ev.OneShotOnly,
 	}
 
 	pi := &pendingInteraction{

@@ -248,11 +248,14 @@ func (d *mcpDialogDeps) saveServer(
 		if ok {
 			oldHeaders = oldCfg.Headers
 			// Preserve settings managed outside the server edit form (the
-			// /tools filter toggles and hand-edited stdio cwd) so editing
-			// unrelated fields never silently re-enables disabled tools.
+			// /tools filter toggles, hand-edited stdio cwd, and readOnlyTools
+			// when the caller did not send a readOnlyTools field) so editing
+			// unrelated fields never silently resets them.
 			cfg.IncludeTools = slices.Clone(oldCfg.IncludeTools)
 			cfg.ExcludeTools = slices.Clone(oldCfg.ExcludeTools)
-			cfg.ReadOnlyTools = slices.Clone(oldCfg.ReadOnlyTools)
+			if form.ReadOnlyTools == nil {
+				cfg.ReadOnlyTools = slices.Clone(oldCfg.ReadOnlyTools)
+			}
 			cfg.Cwd = oldCfg.Cwd
 		}
 	}
@@ -449,17 +452,19 @@ func mcpDetail(cfg config.MCPServerConfig) string {
 }
 
 func formFromConfig(name string, cfg config.MCPServerConfig) mcpdialog.ServerForm {
+	ro := strings.Join(cfg.ReadOnlyTools, ", ")
 	form := mcpdialog.ServerForm{
-		Name:        name,
-		Transport:   mcpTransport(cfg),
-		Command:     cfg.Command,
-		Args:        strings.Join(cfg.Args, " "),
-		Env:         joinKV(cfg.Env),
-		Headers:     joinKV(cfg.Headers),
-		Description: cfg.Description,
-		RunsOn:      cfg.RunsOn,
-		Trust:       cfg.Trust != nil && *cfg.Trust,
-		Disabled:    cfg.Disabled != nil && *cfg.Disabled,
+		Name:          name,
+		Transport:     mcpTransport(cfg),
+		Command:       cfg.Command,
+		Args:          strings.Join(cfg.Args, " "),
+		Env:           joinKV(cfg.Env),
+		Headers:       joinKV(cfg.Headers),
+		Description:   cfg.Description,
+		RunsOn:        cfg.RunsOn,
+		Trust:         cfg.Trust != nil && *cfg.Trust,
+		Disabled:      cfg.Disabled != nil && *cfg.Disabled,
+		ReadOnlyTools: &ro,
 	}
 	if cfg.HTTPURL != "" {
 		form.URL = cfg.HTTPURL
@@ -533,7 +538,34 @@ func configFromForm(form mcpdialog.ServerForm) (config.MCPServerConfig, error) {
 		disabled := true
 		cfg.Disabled = &disabled
 	}
+	if form.ReadOnlyTools != nil {
+		patterns := parseReadOnlyPatterns(*form.ReadOnlyTools)
+		if err := config.ValidateMCPReadOnlyPatterns(patterns); err != nil {
+			return cfg, err
+		}
+		cfg.ReadOnlyTools = patterns
+	}
 	return cfg, nil
+}
+
+func parseReadOnlyPatterns(raw string) []string {
+	parts := strings.FieldsFunc(raw, func(r rune) bool {
+		return r == ',' || r == '\n' || r == '\r'
+	})
+	var out []string
+	seen := make(map[string]struct{}, len(parts))
+	for _, p := range parts {
+		p = strings.TrimSpace(p)
+		if p == "" {
+			continue
+		}
+		if _, dup := seen[p]; dup {
+			continue
+		}
+		seen[p] = struct{}{}
+		out = append(out, p)
+	}
+	return out
 }
 
 func splitArgs(s string) []string {

@@ -1362,18 +1362,19 @@ func (s *Server) handleMCPList(ctx context.Context, raw json.RawMessage) (any, e
 		if e.Editable {
 			if f, ok := deps.GetServer(e.Name); ok {
 				formPtr = &protocol.MCPServerForm{
-					Name:        f.Name,
-					Transport:   f.Transport,
-					Command:     f.Command,
-					Args:        f.Args,
-					URL:         f.URL,
-					Env:         f.Env,
-					Headers:     f.Headers,
-					Timeout:     f.Timeout,
-					Description: f.Description,
-					RunsOn:      f.RunsOn,
-					Trust:       f.Trust,
-					Disabled:    f.Disabled,
+					Name:          f.Name,
+					Transport:     f.Transport,
+					Command:       f.Command,
+					Args:          f.Args,
+					URL:           f.URL,
+					Env:           f.Env,
+					Headers:       f.Headers,
+					Timeout:       f.Timeout,
+					Description:   f.Description,
+					RunsOn:        f.RunsOn,
+					Trust:         f.Trust,
+					Disabled:      f.Disabled,
+					ReadOnlyTools: f.ReadOnlyTools,
 				}
 			}
 		}
@@ -1433,20 +1434,21 @@ func (s *Server) handleMCPSave(ctx context.Context, raw json.RawMessage) (any, e
 		}
 	}
 	form := mcpdialog.ServerForm{
-		Name:        in.Form.Name,
-		Transport:   in.Form.Transport,
-		Command:     in.Form.Command,
-		Args:        in.Form.Args,
-		URL:         in.Form.URL,
-		Env:         in.Form.Env,
-		Headers:     in.Form.Headers,
-		Bearer:      in.Form.Bearer,
-		Timeout:     in.Form.Timeout,
-		Description: in.Form.Description,
-		RunsOn:      in.Form.RunsOn,
-		Trust:       in.Form.Trust,
-		Disabled:    in.Form.Disabled,
-		ClearBearer: in.ClearBearerToken || in.Form.ClearBearerToken,
+		Name:          in.Form.Name,
+		Transport:     in.Form.Transport,
+		Command:       in.Form.Command,
+		Args:          in.Form.Args,
+		URL:           in.Form.URL,
+		Env:           in.Form.Env,
+		Headers:       in.Form.Headers,
+		Bearer:        in.Form.Bearer,
+		Timeout:       in.Form.Timeout,
+		Description:   in.Form.Description,
+		RunsOn:        in.Form.RunsOn,
+		Trust:         in.Form.Trust,
+		Disabled:      in.Form.Disabled,
+		ClearBearer:   in.ClearBearerToken || in.Form.ClearBearerToken,
+		ReadOnlyTools: in.Form.ReadOnlyTools,
 	}
 	if err := ms.withIdleOp(func() error {
 		if hasOrigScope {
@@ -1551,12 +1553,13 @@ func (s *Server) handleToolsList(ctx context.Context, raw json.RawMessage) (any,
 		tools := make([]protocol.MCPToolItem, 0, len(g.Tools))
 		for _, t := range g.Tools {
 			tools = append(tools, protocol.MCPToolItem{
-				Name:             t.Name,
-				WireName:         t.WireName,
-				Description:      t.Description,
-				Enabled:          t.Enabled,
-				ReadOnly:         t.ReadOnly,
-				ReadOnlyFromHint: t.ReadOnlyFromHint,
+				Name:                t.Name,
+				WireName:            t.WireName,
+				Description:         t.Description,
+				Enabled:             t.Enabled,
+				ReadOnly:            t.ReadOnly,
+				ReadOnlyFromHint:    t.ReadOnlyFromHint,
+				ReadOnlyFromPattern: t.ReadOnlyFromPattern,
 			})
 		}
 		gItems = append(gItems, protocol.MCPToolGroup{

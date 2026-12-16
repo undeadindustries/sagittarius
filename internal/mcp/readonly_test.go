@@ -167,13 +167,59 @@ func TestToolInventoryReportsReadOnlyProvenance(t *testing.T) {
 		byName[tl.Name] = tl
 	}
 
-	if !byName["evaluate"].ReadOnly || !byName["evaluate"].ReadOnlyFromHint {
+	if !byName["evaluate"].ReadOnly || !byName["evaluate"].ReadOnlyFromHint || byName["evaluate"].ReadOnlyFromPattern {
 		t.Errorf("evaluate = %+v, want read-only from the server's own hint", byName["evaluate"])
 	}
-	if !byName["vouched"].ReadOnly || byName["vouched"].ReadOnlyFromHint {
-		t.Errorf("vouched = %+v, want read-only from the user allowlist", byName["vouched"])
+	if !byName["vouched"].ReadOnly || byName["vouched"].ReadOnlyFromHint || byName["vouched"].ReadOnlyFromPattern {
+		t.Errorf("vouched = %+v, want read-only from the exact user allowlist", byName["vouched"])
 	}
 	if byName["update"].ReadOnly {
 		t.Errorf("update = %+v, want not read-only", byName["update"])
+	}
+}
+
+func TestReadOnlyToolsGlobPatternsAndPrecedence(t *testing.T) {
+	t.Parallel()
+
+	session := &mockSession{
+		tools: []*sdkmcp.Tool{
+			{Name: "gam_drive_list_files"},
+			{Name: "gam_sheets_get_spreadsheet"},
+			{Name: "gam_drive_trash_file"},
+			{Name: "exact_read"},
+		},
+	}
+	manager := NewManager(ManagerConfig{Connector: &mockConnector{session: session}})
+	if err := manager.Reload(context.Background(), map[string]config.MCPServerConfig{
+		"gam-mcp": {
+			Command: "mock",
+			// Malformed pattern "gam_[" must fail closed rather than admit anything.
+			ReadOnlyTools: []string{"gam_*_list_*", "gam_*_get_*", "exact_read", "exact_*", "gam_["},
+		},
+	}, false); err != nil {
+		t.Fatalf("Reload() error = %v", err)
+	}
+
+	inv := manager.ToolInventory(context.Background())
+	if len(inv) != 1 {
+		t.Fatalf("ToolInventory() len = %d, want 1", len(inv))
+	}
+	byName := map[string]ToolInfo{}
+	for _, tl := range inv[0].Tools {
+		byName[tl.Name] = tl
+	}
+
+	if !byName["gam_drive_list_files"].ReadOnly || !byName["gam_drive_list_files"].ReadOnlyFromPattern || byName["gam_drive_list_files"].ReadOnlyFromHint {
+		t.Errorf("gam_drive_list_files = %+v, want ReadOnly + ReadOnlyFromPattern", byName["gam_drive_list_files"])
+	}
+	if !byName["gam_sheets_get_spreadsheet"].ReadOnly || !byName["gam_sheets_get_spreadsheet"].ReadOnlyFromPattern {
+		t.Errorf("gam_sheets_get_spreadsheet = %+v, want ReadOnly + ReadOnlyFromPattern", byName["gam_sheets_get_spreadsheet"])
+	}
+	if byName["gam_drive_trash_file"].ReadOnly {
+		t.Errorf("gam_drive_trash_file = %+v, want not read-only", byName["gam_drive_trash_file"])
+	}
+	// Exact entry takes precedence over glob so it remains individually toggleable.
+	if !byName["exact_read"].ReadOnly || byName["exact_read"].ReadOnlyFromPattern {
+		t.Errorf("exact_read = %+v, want ReadOnlyFromPattern=false when exact entry exists", byName["exact_read"])
 	}
 }

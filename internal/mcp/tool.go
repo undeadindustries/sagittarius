@@ -4,7 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"slices"
+	"path"
 	"strings"
 	"sync/atomic"
 
@@ -139,12 +139,36 @@ func newDiscoveredTool(client *Client, tool *sdkmcp.Tool, prune *atomic.Bool) *D
 	}
 }
 
+func hasGlobMeta(s string) bool {
+	return strings.ContainsAny(s, "*?[")
+}
+
+// matchReadOnlyTools reports whether toolName is admitted by cfg.ReadOnlyTools,
+// distinguishing exact tool-name matches from glob pattern matches so UI
+// provenance never lets a user toggle off a glob-matched entry one by one.
+func matchReadOnlyTools(patterns []string, toolName string) (matched, exact bool) {
+	for _, p := range patterns {
+		if p == toolName {
+			return true, true
+		}
+	}
+	for _, p := range patterns {
+		if hasGlobMeta(p) {
+			if ok, err := path.Match(p, toolName); err == nil && ok {
+				return true, false
+			}
+		}
+	}
+	return false, false
+}
+
 // toolIsReadOnly decides whether an MCP tool may run in a read-only mode.
 //
-// An explicit readOnlyTools entry always wins: it is the user vouching for a
-// tool directly, and it is the only route for the many servers that ship no
-// annotations at all (the SDK types readOnlyHint as a plain bool, so "omitted"
-// and "declared false" are indistinguishable and both must fail closed).
+// An explicit readOnlyTools entry (exact name or path.Match glob) always wins:
+// it is the user vouching for a tool directly, and it is the only route for
+// the many servers that ship no annotations at all (the SDK types readOnlyHint
+// as a plain bool, so "omitted" and "declared false" are indistinguishable and
+// both must fail closed).
 //
 // Otherwise the server's own readOnlyHint is honored, but only when the server
 // is trusted. The MCP spec states that annotations are hints which "are not
@@ -156,7 +180,7 @@ func toolIsReadOnly(tool *sdkmcp.Tool, cfg ServerConfig) bool {
 	if tool == nil {
 		return false
 	}
-	if slices.Contains(cfg.ReadOnlyTools, tool.Name) {
+	if matched, _ := matchReadOnlyTools(cfg.ReadOnlyTools, tool.Name); matched {
 		return true
 	}
 	if !cfg.Trust {

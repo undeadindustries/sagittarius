@@ -118,3 +118,38 @@ test("buildInteractionCardDom highlights explicit non-zero recommended option an
   assert.ok(!btnsNone[0].className.includes("btn-primary"));
   assert.ok(!btnsNone[1].className.includes("btn-primary"));
 });
+
+test("buildInteractionCardDom hides Allow for Session when oneShotOnly is true", (t) => {
+  installMiniDom(t);
+  const decisions = [];
+  const handlers = { onConfirm: (d) => decisions.push(d), onAsk: () => {} };
+
+  const normal = buildInteractionCardDom(
+    {
+      interactionId: "conf-normal",
+      kind: "confirm",
+      toolName: "run_shell_command",
+      text: "ls",
+    },
+    handlers,
+  );
+  assert.deepEqual(
+    normal.findButtons().map((b) => b.textContent),
+    ["Allow Once", "Allow for Session", "Deny"],
+  );
+
+  const oneShot = buildInteractionCardDom(
+    {
+      interactionId: "conf-oneshot",
+      kind: "confirm",
+      toolName: "run_shell_command",
+      text: "python3 inspect.py",
+      oneShotOnly: true,
+    },
+    handlers,
+  );
+  assert.deepEqual(
+    oneShot.findButtons().map((b) => b.textContent),
+    ["Allow Once", "Deny"],
+  );
+});

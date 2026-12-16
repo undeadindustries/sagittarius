@@ -882,6 +882,7 @@ func (a *AttachedApp) toStreamEvent(ev protocol.Event) (ui.StreamEvent, bool) {
 			Text:         in.Text,
 			Diff:         in.Diff,
 			ConfirmReply: replyCh,
+			OneShotOnly:  in.OneShotOnly,
 		}, true
 	case protocol.EventTurnDone, protocol.EventSessionClosed:
 		return ui.StreamEvent{Type: ui.StreamDone}, true

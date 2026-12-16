@@ -137,15 +137,26 @@ export function buildInteractionCardDom(
   if (p.diff) {
     children.push(renderUnifiedDiff(p.diff));
   }
-  children.push(
-    el("div", { className: "d-flex flex-wrap gap-2 mt-2" }, [
-      btn("Allow Once", "btn btn-sm btn-success", () => handlers.onConfirm("once")),
+  if (p.oneShotOnly) {
+    children.push(
+      el("p", {
+        className: "small text-secondary mb-2",
+        text: "Read-only mode: unverified command requires one-time approval.",
+      }),
+    );
+  }
+  const buttons: HTMLElement[] = [
+    btn("Allow Once", "btn btn-sm btn-success", () => handlers.onConfirm("once")),
+  ];
+  if (!p.oneShotOnly) {
+    buttons.push(
       btn("Allow for Session", "btn btn-sm btn-outline-success", () =>
         handlers.onConfirm("session"),
       ),
-      btn("Deny", "btn btn-sm btn-outline-danger", () => handlers.onConfirm("deny")),
-    ]),
-  );
+    );
+  }
+  buttons.push(btn("Deny", "btn btn-sm btn-outline-danger", () => handlers.onConfirm("deny")));
+  children.push(el("div", { className: "d-flex flex-wrap gap-2 mt-2" }, buttons));
   return el(
     "section",
     { className: "sag-interaction-card", attrs: { "data-interaction-id": p.interactionId } },
