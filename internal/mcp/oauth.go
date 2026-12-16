@@ -47,6 +47,14 @@ type OAuthFlowStart struct {
 	ExpiresAt   time.Time `json:"expiresAt"`
 }
 
+// NormalizeEndpointURL returns the canonical form of an MCP endpoint URL used
+// to bind stored OAuth records to a server. Callers outside this package use
+// it to decide whether a stored token still belongs to a (possibly edited)
+// server URL, so the comparison rules live in exactly one place.
+func NormalizeEndpointURL(raw string) (string, error) {
+	return normalizeEndpointURL(raw)
+}
+
 func normalizeEndpointURL(raw string) (string, error) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
@@ -557,6 +565,28 @@ func (m *OAuthFlowManager) CancelFlow(flowID string) {
 	m.mu.Unlock()
 	if ok && flow != nil {
 		flow.finish(errors.New("OAuth sign-in cancelled"))
+	}
+}
+
+// CancelServerFlows aborts every in-flight flow for serverName. It exists so
+// removing, renaming, re-pointing, or signing out of a server cannot leave a
+// stale flow that later persists a token under the old identity.
+func (m *OAuthFlowManager) CancelServerFlows(serverName string) {
+	name := strings.TrimSpace(serverName)
+	if name == "" {
+		return
+	}
+	m.mu.Lock()
+	var pending []*pendingOAuthFlow
+	for id, f := range m.flows {
+		if f != nil && f.serverName == name && !f.isDone() {
+			delete(m.flows, id)
+			pending = append(pending, f)
+		}
+	}
+	m.mu.Unlock()
+	for _, f := range pending {
+		f.finish(errors.New("OAuth sign-in cancelled: server configuration changed"))
 	}
 }
 
