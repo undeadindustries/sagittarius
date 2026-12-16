@@ -2,6 +2,7 @@ package config
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/url"
 	"path"
@@ -18,6 +19,67 @@ type MCPOAuthConfig struct {
 	ClientMetadataURL string   `json:"clientMetadataUrl,omitempty"`
 	Scopes            []string `json:"scopes,omitempty"`
 	RedirectPort      int      `json:"redirectPort,omitempty"`
+}
+
+// mcpOAuthForbiddenSecretKeys lists lower-cased JSON keys that would carry an
+// OAuth client secret inline. Settings files are often synced or committed, so
+// client secrets must live in internal/credentials instead.
+var mcpOAuthForbiddenSecretKeys = map[string]struct{}{
+	"clientsecret":  {},
+	"client_secret": {},
+}
+
+// IsMCPOAuthSecretKey reports whether key names an inline OAuth client secret
+// inside an mcpServers.<name>.oauth object. Matching is case-insensitive
+// because encoding/json field matching is too, so "ClientSecret" must not
+// slip past the check.
+func IsMCPOAuthSecretKey(key string) bool {
+	_, ok := mcpOAuthForbiddenSecretKeys[strings.ToLower(key)]
+	return ok
+}
+
+// errInlineMCPOAuthClientSecret explains where the secret belongs instead.
+var errInlineMCPOAuthClientSecret = errors.New(
+	"oauth.clientSecret must not be stored in settings.json; save the OAuth client secret through the MCP server dialog or credentials store",
+)
+
+// UnmarshalJSON decodes an OAuth override object and rejects inline client
+// secrets. The struct has no secret field, so encoding/json would silently
+// drop one; failing loudly stops a user (or a remote client) from believing a
+// secret took effect while it sits in plaintext on disk.
+func (c *MCPOAuthConfig) UnmarshalJSON(data []byte) error {
+	var keys map[string]json.RawMessage
+	if err := json.Unmarshal(data, &keys); err != nil {
+		return fmt.Errorf("decode mcp oauth config: %w", err)
+	}
+	for k := range keys {
+		if IsMCPOAuthSecretKey(k) {
+			return errInlineMCPOAuthClientSecret
+		}
+	}
+	type plain MCPOAuthConfig
+	var out plain
+	if err := json.Unmarshal(data, &out); err != nil {
+		return fmt.Errorf("decode mcp oauth config: %w", err)
+	}
+	*c = MCPOAuthConfig(out)
+	return nil
+}
+
+// ValidateMCPOAuthConfigJSON validates a raw oauth override object, rejecting
+// inline client secrets before decoding, then applies ValidateMCPOAuthConfig.
+// Callers that receive OAuth settings as raw JSON (protocol payloads, settings
+// edits) use it so the secret check cannot be bypassed by decoding into a
+// struct that simply drops unknown keys.
+func ValidateMCPOAuthConfigJSON(raw json.RawMessage) error {
+	if len(strings.TrimSpace(string(raw))) == 0 || strings.TrimSpace(string(raw)) == "null" {
+		return nil
+	}
+	var cfg MCPOAuthConfig
+	if err := json.Unmarshal(raw, &cfg); err != nil {
+		return fmt.Errorf("validate mcp oauth config: %w", err)
+	}
+	return ValidateMCPOAuthConfig(&cfg)
 }
 
 // MCPServerConfig mirrors fork MCPServerConfig for settings.json mcpServers entries.

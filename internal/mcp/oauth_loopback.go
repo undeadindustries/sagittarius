@@ -9,32 +9,48 @@ import (
 	"net/http"
 	"net/url"
 	"strconv"
+	"sync"
 	"time"
 )
 
-// startLoopbackCallbackServer binds a one-shot HTTP server strictly to IPv4
+// loopbackShutdownTimeout bounds graceful shutdown of the callback server.
+// Shutdown runs in the background, so this only caps goroutine lifetime.
+const loopbackShutdownTimeout = 2 * time.Second
+
+// loopbackCallbackServer is a bound-but-not-yet-serving OAuth redirect
+// receiver. Binding and serving are split so StartFlow can reserve the port
+// (and learn the redirect URL for client registration) before the flow is
+// fully initialized, and only start accepting callbacks once a callback can
+// safely observe a complete flow.
+type loopbackCallbackServer struct {
+	ln          net.Listener
+	srv         *http.Server
+	redirectURL string
+	serveOnce   sync.Once
+	closeOnce   sync.Once
+}
+
+// bindLoopbackCallbackServer binds a one-shot HTTP server strictly to IPv4
 // loopback (127.0.0.1) to receive an OAuth 2.1 authorization redirect per
-// RFC 8252 §7.3. Passing port == 0 selects an ephemeral port.
-func startLoopbackCallbackServer(port int, onCallback func(q url.Values) error) (redirectURL string, closeFn func(), err error) {
+// RFC 8252 §7.3. Passing port == 0 selects an ephemeral port. The returned
+// server does not accept connections until serve is called.
+func bindLoopbackCallbackServer(port int, onCallback func(q url.Values) error) (*loopbackCallbackServer, error) {
 	if port < 0 || port > 65535 {
-		return "", nil, fmt.Errorf("invalid loopback redirect port %d", port)
+		return nil, fmt.Errorf("invalid loopback redirect port %d", port)
 	}
 	ln, err := net.Listen("tcp4", "127.0.0.1:"+strconv.Itoa(port))
 	if err != nil {
-		return "", nil, fmt.Errorf("listen loopback oauth callback: %w", err)
+		return nil, fmt.Errorf("listen loopback oauth callback: %w", err)
 	}
 	tcpAddr, ok := ln.Addr().(*net.TCPAddr)
 	if !ok {
-		_ = ln.Close()
-		return "", nil, errors.New("unexpected non-TCP listener address")
+		if closeErr := ln.Close(); closeErr != nil {
+			return nil, fmt.Errorf("unexpected non-TCP listener address (close: %w)", closeErr)
+		}
+		return nil, errors.New("unexpected non-TCP listener address")
 	}
 
 	mux := http.NewServeMux()
-	srv := &http.Server{
-		Handler:           mux,
-		ReadHeaderTimeout: 10 * time.Second,
-	}
-
 	handle := func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
@@ -46,10 +62,12 @@ func startLoopbackCallbackServer(port int, onCallback func(q url.Values) error) 
 		cbErr := onCallback(r.URL.Query())
 		if cbErr != nil {
 			w.WriteHeader(http.StatusBadRequest)
+			// Write errors mean the browser went away; nothing left to report to.
 			_, _ = fmt.Fprint(w, oauthCallbackHTML("Sign-in failed", html.EscapeString(cbErr.Error()), true))
 			return
 		}
 		w.WriteHeader(http.StatusOK)
+		// Write errors mean the browser went away; the flow already completed.
 		_, _ = fmt.Fprint(w, oauthCallbackHTML(
 			"Signed in to MCP server",
 			"Authorization succeeded. You can close this browser tab and return to Sagittarius.",
@@ -65,18 +83,45 @@ func startLoopbackCallbackServer(port int, onCallback func(q url.Values) error) 
 		handle(w, r)
 	})
 
-	go func() {
-		_ = srv.Serve(ln)
-	}()
+	return &loopbackCallbackServer{
+		ln: ln,
+		srv: &http.Server{
+			Handler:           mux,
+			ReadHeaderTimeout: 10 * time.Second,
+		},
+		redirectURL: fmt.Sprintf("http://127.0.0.1:%d/callback", tcpAddr.Port),
+	}, nil
+}
 
-	closeServer := func() {
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		defer cancel()
-		_ = srv.Shutdown(shutdownCtx)
-		_ = ln.Close()
-	}
+// serve starts accepting callbacks. It is idempotent.
+func (s *loopbackCallbackServer) serve() {
+	s.serveOnce.Do(func() {
+		go func() {
+			// Serve returns http.ErrServerClosed / net.ErrClosed once close
+			// runs; there is no caller left to report either to.
+			_ = s.srv.Serve(s.ln)
+		}()
+	})
+}
 
-	return fmt.Sprintf("http://127.0.0.1:%d/callback", tcpAddr.Port), closeServer, nil
+// close releases the port synchronously so a follow-up sign-in on the same
+// fixed oauth.redirectPort can bind immediately, then drains in-flight
+// handlers in the background. Draining must not block because close is
+// reached from inside the callback handler itself (flow completion), where a
+// synchronous Shutdown would wait on its own request forever.
+func (s *loopbackCallbackServer) close() {
+	s.closeOnce.Do(func() {
+		// A close error on an already-closed listener is expected after
+		// Shutdown; the port is released either way.
+		_ = s.ln.Close()
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), loopbackShutdownTimeout)
+			defer cancel()
+			// Shutdown only reports the context deadline; handlers are bounded
+			// by the flow's own timeouts.
+			_ = s.srv.Shutdown(ctx)
+		}()
+	})
 }
 
 func oauthCallbackHTML(title, detail string, isErr bool) string {

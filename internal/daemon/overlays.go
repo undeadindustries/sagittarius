@@ -1349,8 +1349,19 @@ type mcpNoKeychainLister interface {
 	ListServersNoKeychain() []mcpdialog.ServerEntry
 }
 
-type mcpOAuthStarterWithReloader interface {
-	StartOAuthWithReloader(ctx context.Context, name string, onSuccess func(context.Context) error) (mcpdialog.OAuthStartInfo, error)
+// mcpOAuthTargetStarter splits an OAuth start into a lock-free snapshot of
+// the server config (taken under opMu, so it never races settings writes)
+// and the network-bound flow start (run outside opMu).
+type mcpOAuthTargetStarter interface {
+	SnapshotOAuthTarget(name string) (agent.MCPOAuthTarget, error)
+	StartOAuthTarget(ctx context.Context, target agent.MCPOAuthTarget, onSuccess func(context.Context) error) (mcpdialog.OAuthStartInfo, error)
+}
+
+// mcpOAuthEndpointLister reports each server's normalized OAuth endpoint so
+// the list only claims a token when the stored record is bound to the URL the
+// server is configured with now.
+type mcpOAuthEndpointLister interface {
+	MCPOAuthEndpoints() map[string]string
 }
 
 func (s *Server) handleMCPList(ctx context.Context, raw json.RawMessage) (any, error) {
@@ -1373,6 +1384,10 @@ func (s *Server) handleMCPList(ctx context.Context, raw json.RawMessage) (any, e
 		entries = nk.ListServersNoKeychain()
 	} else {
 		entries = deps.ListServers()
+	}
+	var endpoints map[string]string
+	if el, ok := deps.(mcpOAuthEndpointLister); ok {
+		endpoints = el.MCPOAuthEndpoints()
 	}
 	items := make([]protocol.MCPServerItem, 0, len(entries))
 	for _, e := range entries {
@@ -1423,9 +1438,7 @@ func (s *Server) handleMCPList(ctx context.Context, raw json.RawMessage) (any, e
 			items[i].HasBearerToken = true
 		}
 		if items[i].Transport != mcpdialog.TransportStdio {
-			if rec, oErr := credentials.ResolveMCPServerOAuth(ctx, items[i].Name); oErr == nil && rec != nil && strings.TrimSpace(rec.AccessToken) != "" {
-				items[i].HasOAuthToken = true
-			}
+			items[i].HasOAuthToken = agent.HasMatchingMCPOAuthToken(ctx, items[i].Name, endpoints[items[i].Name])
 			if sec, sErr := credentials.ResolveMCPServerOAuthClientSecret(ctx, items[i].Name); sErr == nil && strings.TrimSpace(sec) != "" {
 				items[i].HasOAuthClientSecret = true
 			}
@@ -1566,16 +1579,21 @@ func (s *Server) handleMCPOAuthStart(ctx context.Context, raw json.RawMessage) (
 		return nil, err
 	}
 	deps := ms.app.MCPDialogDeps()
-	reloader := func(rctx context.Context) error {
-		ms.opMu.Lock()
-		defer ms.opMu.Unlock()
-		_, rErr := deps.Reload(rctx)
-		ms.emitCurrentStatus()
-		return rErr
-	}
 	var start mcpdialog.OAuthStartInfo
-	if starter, ok := deps.(mcpOAuthStarterWithReloader); ok {
-		start, err = starter.StartOAuthWithReloader(ctx, in.Name, reloader)
+	if starter, ok := deps.(mcpOAuthTargetStarter); ok {
+		ms.opMu.Lock()
+		target, snapErr := starter.SnapshotOAuthTarget(in.Name)
+		ms.opMu.Unlock()
+		if snapErr != nil {
+			return nil, snapErr
+		}
+		// The reload is scheduled, not run inline: onSuccess executes inside
+		// the flow's completion, and taking opMu there would deadlock against
+		// a dialog op that holds opMu while cancelling this server's flows.
+		start, err = starter.StartOAuthTarget(ctx, target, func(context.Context) error {
+			ms.scheduleMCPOAuthReload(deps.Reload)
+			return nil
+		})
 	} else {
 		start, err = deps.StartOAuth(ctx, in.Name)
 	}

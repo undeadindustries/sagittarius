@@ -110,16 +110,20 @@ type managedSession struct {
 	activeTurnID         string
 	turnCancel           context.CancelFunc
 	rebuildPending       bool
-	leasedRoot           string
-	hostStateVal         string
-	remoteConn           remoteConnector
-	remoteHostLabel      string
-	sideQuestion         bool
-	parentSessionID      string
-	branchedFromPreview  string
-	branchedDuringTurn   bool
-	orphanTimer          *time.Timer
-	changesTimer         *time.Timer
+	// pendingMCPReload is the MCP reload an OAuth sign-in staged while a turn
+	// was running (swapping the tool registry mid-turn is unsafe). The
+	// supervised-turn teardown runs it under opMu; nil means none is staged.
+	pendingMCPReload    func(context.Context) (string, error)
+	leasedRoot          string
+	hostStateVal        string
+	remoteConn          remoteConnector
+	remoteHostLabel     string
+	sideQuestion        bool
+	parentSessionID     string
+	branchedFromPreview string
+	branchedDuringTurn  bool
+	orphanTimer         *time.Timer
+	changesTimer        *time.Timer
 }
 
 type sessionParams struct {
@@ -762,6 +766,7 @@ func (ms *managedSession) runSupervisedTurn(
 				ms.turnCancel = nil
 			}
 			ms.rebuildPending = false
+			ms.pendingMCPReload = nil
 			ms.mu.Unlock()
 
 			stack := string(debug.Stack())
@@ -796,6 +801,7 @@ func (ms *managedSession) runSupervisedTurn(
 		if open {
 			ms.applyPendingNextTurnLocked(ms.ctx)
 			ms.refreshIfStaleWithEmitLocked(ms.ctx, false)
+			ms.flushPendingMCPReloadLocked()
 		}
 		ms.mu.Lock()
 		if ms.activeTurnID == turnID {
@@ -803,6 +809,7 @@ func (ms *managedSession) runSupervisedTurn(
 			ms.turnCancel = nil
 		}
 		ms.rebuildPending = false
+		ms.pendingMCPReload = nil
 		ms.mu.Unlock()
 		ms.opMu.Unlock()
 

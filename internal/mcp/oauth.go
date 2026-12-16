@@ -32,7 +32,15 @@ const (
 	oauthCompletedFlowTTL = 30 * time.Second
 	maxActiveOAuthFlows   = 8
 	tokenExpirySkew       = 30 * time.Second
+	oauthProbeTimeout     = 10 * time.Second
+	// probeDrainLimit bounds how much of a non-streaming probe response is
+	// read so the connection can be reused without trusting the server.
+	probeDrainLimit = 16 << 10
 )
+
+// errOAuthFlowSuperseded finishes a pending flow replaced by a newer sign-in
+// attempt for the same server.
+var errOAuthFlowSuperseded = errors.New("superseded by newer OAuth sign-in attempt")
 
 // ErrOAuthAuthorizationRequired indicates an HTTP or SSE MCP server requires
 // interactive OAuth 2.1 sign-in (or re-authentication after token expiry/revocation).
@@ -89,24 +97,57 @@ type silentOAuthHandler struct {
 	serverName string
 	serverURL  string
 	httpClient *http.Client
+
+	// mu guards cached. go-sdk calls TokenSource on every request; handing
+	// out a fresh persistingTokenSource each time would give every request its
+	// own singleflight group, so concurrent requests holding an expired token
+	// would each spend the refresh token. With refresh-token rotation all but
+	// one of those refreshes fail, and reuse detection can revoke the grant.
+	mu     sync.Mutex
+	cached *persistingTokenSource
 }
 
 var _ sdkauth.OAuthHandler = (*silentOAuthHandler)(nil)
 
+// TokenSource returns the shared token source for this connection, or
+// (nil, nil) when no stored token is bound to the server URL so the request
+// proceeds unauthenticated and a 401 surfaces ErrOAuthAuthorizationRequired.
+// The lookup is not memoized while no record exists, so a sign-in completed
+// in another session is picked up on the next request.
 func (h *silentOAuthHandler) TokenSource(ctx context.Context) (oauth2.TokenSource, error) {
+	h.mu.Lock()
+	cached := h.cached
+	h.mu.Unlock()
+	if cached != nil {
+		return cached, nil
+	}
+
 	normURL, err := normalizeEndpointURL(h.serverURL)
 	if err != nil {
+		// Not an OAuth-eligible endpoint (for example plain http:// to a
+		// remote host); connect without a token rather than failing.
 		return nil, nil
 	}
 	rec, err := credentials.ResolveMCPServerOAuth(ctx, h.serverName)
-	if err != nil || rec == nil {
+	if err != nil {
+		return nil, fmt.Errorf("resolve stored OAuth token for %q: %w", h.serverName, err)
+	}
+	if rec == nil || rec.ServerURL != normURL {
+		// No token, or a token issued for a different endpoint: never send
+		// it to this URL.
 		return nil, nil
 	}
-	if rec.ServerURL != normURL {
-		// Refuse to send a token issued for one endpoint to a different URL.
-		return nil, nil
+
+	// Resolution above performed keychain I/O off-lock; publish the first
+	// source created so every caller shares one refresh singleflight.
+	ts := newPersistingTokenSource(h.serverName, *rec, h.httpClient)
+	h.mu.Lock()
+	if h.cached == nil {
+		h.cached = ts
 	}
-	return newPersistingTokenSource(h.serverName, *rec, h.httpClient), nil
+	ts = h.cached
+	h.mu.Unlock()
+	return ts, nil
 }
 
 func (h *silentOAuthHandler) Authorize(_ context.Context, _ *http.Request, resp *http.Response) error {
@@ -138,7 +179,14 @@ func (rt oauthRoundTripper) RoundTrip(req *http.Request) (*http.Response, error)
 		base = http.DefaultTransport
 	}
 	cloned := req.Clone(req.Context())
-	if rt.handler != nil && cloned.Header.Get("Authorization") == "" {
+	if rt.handler == nil {
+		return base.RoundTrip(cloned)
+	}
+	// Only the MCP server's own origin receives the bearer token; the SSE
+	// message endpoint is announced by the server and must not be able to
+	// redirect the token elsewhere.
+	sameOrigin := urlOrigin(cloned.URL) != "" && urlOrigin(cloned.URL) == endpointOrigin(rt.handler.serverURL)
+	if sameOrigin && cloned.Header.Get("Authorization") == "" {
 		ts, err := rt.handler.TokenSource(cloned.Context())
 		if err != nil {
 			return nil, err
@@ -212,12 +260,26 @@ func (s *persistingTokenSource) Token() (*oauth2.Token, error) {
 		ctx, cancel := context.WithTimeout(context.Background(), oauthMetadataTimeout)
 		defer cancel()
 
-		updated, err := refreshOAuthRecord(ctx, s.httpClient, latest)
+		stored, err := s.latestStoredRecord(ctx, latest)
+		if err != nil {
+			return nil, err
+		}
+		if tokenStillValid(stored) {
+			s.mu.Lock()
+			s.rec = stored
+			s.mu.Unlock()
+			return recordToToken(stored), nil
+		}
+		if strings.TrimSpace(stored.RefreshToken) == "" || strings.TrimSpace(stored.TokenURL) == "" {
+			return nil, fmt.Errorf("%w: token for %q expired (sign in again)", ErrOAuthAuthorizationRequired, s.serverName)
+		}
+
+		updated, err := refreshOAuthRecord(ctx, s.httpClient, stored)
 		if err != nil {
 			return nil, err
 		}
 		if saveErr := credentials.SetMCPServerOAuth(ctx, s.serverName, updated); saveErr != nil {
-			return nil, saveErr
+			return nil, fmt.Errorf("persist refreshed OAuth token for %q: %w", s.serverName, saveErr)
 		}
 		s.mu.Lock()
 		s.rec = updated
@@ -228,6 +290,26 @@ func (s *persistingTokenSource) Token() (*oauth2.Token, error) {
 		return nil, err
 	}
 	return val.(*oauth2.Token), nil
+}
+
+// latestStoredRecord re-reads the persisted record before a refresh. Another
+// session sharing the credential store (TUI and daemon) or a re-sign-in may
+// already have rotated the refresh token; refreshing with the stale in-memory
+// copy would be rejected, and under reuse detection could revoke the grant.
+// A removed or re-pointed record means the user signed out or changed the
+// endpoint, so the connection must stop using its cached token.
+func (s *persistingTokenSource) latestStoredRecord(ctx context.Context, cur credentials.MCPOAuthRecord) (credentials.MCPOAuthRecord, error) {
+	stored, err := credentials.ResolveMCPServerOAuth(ctx, s.serverName)
+	if err != nil {
+		return cur, fmt.Errorf("resolve stored OAuth token for %q: %w", s.serverName, err)
+	}
+	if stored == nil {
+		return cur, fmt.Errorf("%w: OAuth token for %q was removed (sign in again)", ErrOAuthAuthorizationRequired, s.serverName)
+	}
+	if stored.ServerURL != cur.ServerURL {
+		return cur, fmt.Errorf("%w: stored OAuth token for %q is bound to a different endpoint", ErrOAuthAuthorizationRequired, s.serverName)
+	}
+	return *stored, nil
 }
 
 func tokenStillValid(rec credentials.MCPOAuthRecord) bool {
@@ -270,7 +352,8 @@ func refreshOAuthRecord(ctx context.Context, httpClient *http.Client, rec creden
 	if rec.Resource != "" {
 		form.Set("resource", rec.Resource)
 	}
-	useBasic := oauth2.AuthStyle(rec.AuthStyle) == oauth2.AuthStyleInHeader && rec.ClientSecret != ""
+	useBasic := rec.ClientSecret != "" &&
+		effectiveAuthStyle(oauth2.AuthStyle(rec.AuthStyle), rec.ClientSecret) == oauth2.AuthStyleInHeader
 	if !useBasic && rec.ClientID != "" {
 		form.Set("client_id", rec.ClientID)
 		if rec.ClientSecret != "" {
@@ -285,7 +368,10 @@ func refreshOAuthRecord(ctx context.Context, httpClient *http.Client, rec creden
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	req.Header.Set("Accept", "application/json")
 	if useBasic {
-		req.SetBasicAuth(rec.ClientID, rec.ClientSecret)
+		// RFC 6749 §2.3.1 form-encodes credentials before Basic encoding;
+		// golang.org/x/oauth2 does the same for the code exchange, so the
+		// refresh must match or secrets with reserved characters fail.
+		req.SetBasicAuth(url.QueryEscape(rec.ClientID), url.QueryEscape(rec.ClientSecret))
 	}
 
 	resp, err := httpClient.Do(req)
@@ -302,6 +388,8 @@ func refreshOAuthRecord(ctx context.Context, httpClient *http.Client, rec creden
 	}
 
 	var tr tokenEndpointResponse
+	// A non-JSON body is diagnosed below from the HTTP status and the
+	// missing access_token, which is more useful than a JSON syntax error.
 	_ = json.Unmarshal(body, &tr)
 	if resp.StatusCode == http.StatusBadRequest || resp.StatusCode == http.StatusUnauthorized {
 		detail := tr.Error
@@ -349,13 +437,16 @@ type pendingOAuthFlow struct {
 	codeVerifier string
 	httpClient   *http.Client
 	onSuccess    func(context.Context) error
-	closeServer  func()
-	timer        *time.Timer
 
-	once   sync.Once
-	done   chan struct{}
-	mu     sync.Mutex
-	result error
+	once sync.Once
+	done chan struct{}
+	// mu guards callback, timer, and result. callback and timer are
+	// published before the flow becomes reachable (map insertion, serving),
+	// but the TTL timer goroutine reads them, so access stays locked.
+	mu       sync.Mutex
+	callback *loopbackCallbackServer
+	timer    *time.Timer
+	result   error
 }
 
 // OAuthFlowManager coordinates interactive OAuth 2.1 Authorization Code + PKCE
@@ -411,11 +502,13 @@ func (m *OAuthFlowManager) StartFlow(
 		return nil, fmt.Errorf("resolve headers for %q: %w", cfg.Name, err)
 	}
 	metaClient := &http.Client{
-		Timeout:   oauthMetadataTimeout,
-		Transport: headerRoundTripper{base: m.httpClient.Transport, headers: probeHeaders},
+		Timeout: oauthMetadataTimeout,
+		// Discovery documents may point at authorization servers on other
+		// origins; configured headers stay with the MCP server's origin.
+		Transport: newOriginHeaderRoundTripper(m.httpClient.Transport, probeHeaders, serverURL),
 	}
 
-	challenges := probeWWWAuthenticate(ctx, metaClient, serverURL)
+	challenges := probeWWWAuthenticate(ctx, metaClient, serverURL, cfg.Type)
 	prm, err := discoverProtectedResourceMetadata(ctx, metaClient, challenges, serverURL)
 	if err != nil {
 		return nil, fmt.Errorf("discover protected resource metadata for %q: %w", cfg.Name, err)
@@ -429,6 +522,15 @@ func (m *OAuthFlowManager) StartFlow(
 	if cfg.OAuth != nil && cfg.OAuth.RedirectPort > 0 {
 		redirectPort = cfg.OAuth.RedirectPort
 	}
+
+	// Retire older attempts for this server before binding: with a fixed
+	// oauth.redirectPort the old listener still owns the port, and finish
+	// releases it synchronously so the bind below can succeed.
+	evicted, err := m.evictServerFlows(cfg.Name)
+	if err != nil {
+		return nil, err
+	}
+	finishFlows(evicted, errOAuthFlowSuperseded)
 
 	flowID := "mcp-oauth-" + uuid.NewString()
 	flow := &pendingOAuthFlow{
@@ -445,19 +547,22 @@ func (m *OAuthFlowManager) StartFlow(
 		done:         make(chan struct{}),
 	}
 
-	redirectURL, closeServer, err := startLoopbackCallbackServer(redirectPort, func(q url.Values) error {
+	// Bound but not serving: no callback can observe flow until it is fully
+	// initialized and registered below.
+	callback, err := bindLoopbackCallbackServer(redirectPort, func(q url.Values) error {
 		return m.completeFlowValues(flow, q)
 	})
 	if err != nil {
 		return nil, err
 	}
-	flow.closeServer = closeServer
+	redirectURL := callback.redirectURL
 
 	clientID, clientSecret, authStyle, err := resolveOAuthClient(ctx, m.httpClient, cfg, asm, redirectURL)
 	if err != nil {
-		closeServer()
+		callback.close()
 		return nil, err
 	}
+	authStyle = effectiveAuthStyle(authStyle, clientSecret)
 
 	scopes := resolveOAuthScopes(cfg, challenges, prm)
 	oauthCfg := &oauth2.Config{
@@ -481,39 +586,11 @@ func (m *OAuthFlowManager) StartFlow(
 	authURL := oauthCfg.AuthCodeURL(flow.state, authOpts...)
 	expiresAt := time.Now().UTC().Add(oauthFlowTTL)
 
-	var evicted []*pendingOAuthFlow
-	m.mu.Lock()
-	activeCount := 0
-	for id, existing := range m.flows {
-		if existing.serverName == cfg.Name {
-			delete(m.flows, id)
-			if !existing.isDone() {
-				evicted = append(evicted, existing)
-			}
-			continue
-		}
-		if !existing.isDone() {
-			activeCount++
-		}
+	if err := m.registerFlow(flow, callback); err != nil {
+		callback.close()
+		return nil, err
 	}
-	if activeCount >= maxActiveOAuthFlows {
-		m.mu.Unlock()
-		closeServer()
-		for _, old := range evicted {
-			old.finish(errors.New("superseded by newer OAuth sign-in attempt"))
-		}
-		return nil, errors.New("too many concurrent MCP OAuth sign-in flows")
-	}
-	flow.timer = time.AfterFunc(oauthFlowTTL, func() {
-		flow.finish(errors.New("OAuth sign-in timed out after 5 minutes"))
-		m.scheduleFlowCleanup(flowID)
-	})
-	m.flows[flowID] = flow
-	m.mu.Unlock()
-
-	for _, old := range evicted {
-		old.finish(errors.New("superseded by newer OAuth sign-in attempt"))
-	}
+	callback.serve()
 
 	return &OAuthFlowStart{
 		FlowID:      flowID,
@@ -522,6 +599,83 @@ func (m *OAuthFlowManager) StartFlow(
 		RedirectURL: redirectURL,
 		ExpiresAt:   expiresAt,
 	}, nil
+}
+
+// evictServerFlows removes every flow for serverName and returns the ones
+// still pending so the caller can finish them off-lock. It refuses (without
+// evicting anything) when other servers already hold the flow budget, so a
+// rejected attempt never cancels the user's in-progress sign-in.
+func (m *OAuthFlowManager) evictServerFlows(serverName string) ([]*pendingOAuthFlow, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.activeFlowsExceptLocked(serverName) >= maxActiveOAuthFlows {
+		return nil, errors.New("too many concurrent MCP OAuth sign-in flows")
+	}
+	var evicted []*pendingOAuthFlow
+	for id, existing := range m.flows {
+		if existing.serverName != serverName {
+			continue
+		}
+		delete(m.flows, id)
+		if !existing.isDone() {
+			evicted = append(evicted, existing)
+		}
+	}
+	return evicted, nil
+}
+
+// registerFlow arms the TTL timer and publishes flow. Flows for the same
+// server that raced in while this one was being prepared are superseded;
+// the budget is re-checked because other servers may have started flows
+// during discovery and client registration.
+func (m *OAuthFlowManager) registerFlow(flow *pendingOAuthFlow, callback *loopbackCallbackServer) error {
+	m.mu.Lock()
+	if m.activeFlowsExceptLocked(flow.serverName) >= maxActiveOAuthFlows {
+		m.mu.Unlock()
+		return errors.New("too many concurrent MCP OAuth sign-in flows")
+	}
+	var raced []*pendingOAuthFlow
+	for id, existing := range m.flows {
+		if existing.serverName == flow.serverName {
+			delete(m.flows, id)
+			if !existing.isDone() {
+				raced = append(raced, existing)
+			}
+		}
+	}
+	flowID := flow.id
+	flow.mu.Lock()
+	flow.callback = callback
+	flow.timer = time.AfterFunc(oauthFlowTTL, func() {
+		flow.finish(errors.New("OAuth sign-in timed out after 5 minutes"))
+		m.scheduleFlowCleanup(flowID)
+	})
+	flow.mu.Unlock()
+	m.flows[flowID] = flow
+	m.mu.Unlock()
+
+	finishFlows(raced, errOAuthFlowSuperseded)
+	return nil
+}
+
+// activeFlowsExceptLocked counts pending flows for servers other than
+// serverName. The caller must hold m.mu.
+func (m *OAuthFlowManager) activeFlowsExceptLocked(serverName string) int {
+	n := 0
+	for _, existing := range m.flows {
+		if existing.serverName != serverName && !existing.isDone() {
+			n++
+		}
+	}
+	return n
+}
+
+// finishFlows completes each flow with err. Callers invoke it without holding
+// m.mu because finishing closes listeners.
+func finishFlows(flows []*pendingOAuthFlow, err error) {
+	for _, f := range flows {
+		f.finish(err)
+	}
 }
 
 // WaitFlow blocks until flowID finishes (via loopback callback, manual paste,
@@ -631,46 +785,70 @@ func (f *pendingOAuthFlow) isDone() bool {
 	}
 }
 
+// finish completes the flow with err if it has not completed yet.
 func (f *pendingOAuthFlow) finish(err error) {
+	// The returned error is err itself (or nothing when the flow already
+	// finished); callers observe the outcome through WaitFlow.
+	_, _ = f.finishWith(func() error { return err })
+}
+
+// finishWith runs resolve exactly once and publishes its result. The
+// listener is released synchronously before resolve runs, so a re-sign-in
+// on the same fixed redirect port can bind as soon as this flow ends. It
+// reports whether this call performed the completion.
+func (f *pendingOAuthFlow) finishWith(resolve func() error) (ran bool, err error) {
 	f.once.Do(func() {
-		if f.timer != nil {
-			f.timer.Stop()
+		ran = true
+		f.mu.Lock()
+		timer, callback := f.timer, f.callback
+		f.mu.Unlock()
+		if timer != nil {
+			timer.Stop()
 		}
-		if f.closeServer != nil {
-			go f.closeServer()
+		if callback != nil {
+			callback.close()
 		}
+		err = resolve()
 		f.mu.Lock()
 		f.result = err
 		f.mu.Unlock()
 		close(f.done)
 	})
+	return ran, err
+}
+
+// errOAuthCallbackStateMismatch rejects callbacks that do not belong to the
+// flow. Such a request leaves the flow pending.
+var errOAuthCallbackStateMismatch = errors.New("OAuth callback state mismatch")
+
+// validateCallbackOwnership checks that q is a genuine authorization response
+// for flow before it is allowed to consume the flow's one-shot completion.
+// Without this, a stray browser request (favicon prefetch, a stale tab, or a
+// hostile local page probing the port) would end the flow and force the user
+// to start over; a forged ?error= would be an unauthenticated cancel.
+func validateCallbackOwnership(flow *pendingOAuthFlow, q url.Values) error {
+	if strings.TrimSpace(q.Get("code")) == "" && strings.TrimSpace(q.Get("error")) == "" {
+		return errors.New("OAuth callback is missing both code and error parameters")
+	}
+	if subtle.ConstantTimeCompare([]byte(q.Get("state")), []byte(flow.state)) != 1 {
+		return errOAuthCallbackStateMismatch
+	}
+	return nil
 }
 
 func (m *OAuthFlowManager) completeFlowValues(flow *pendingOAuthFlow, q url.Values) error {
-	var runErr error
-	executed := false
-	flow.once.Do(func() {
-		executed = true
-		if flow.timer != nil {
-			flow.timer.Stop()
-		}
-		if flow.closeServer != nil {
-			go flow.closeServer()
-		}
-		runErr = redeemOAuthCallback(flow, q)
-		flow.mu.Lock()
-		flow.result = runErr
-		flow.mu.Unlock()
-		close(flow.done)
-		m.scheduleFlowCleanup(flow.id)
-	})
-	if !executed {
-		<-flow.done
-		flow.mu.Lock()
-		defer flow.mu.Unlock()
-		return flow.result
+	if err := validateCallbackOwnership(flow, q); err != nil {
+		return err
 	}
-	return runErr
+	ran, err := flow.finishWith(func() error { return redeemOAuthCallback(flow, q) })
+	if ran {
+		m.scheduleFlowCleanup(flow.id)
+		return err
+	}
+	<-flow.done
+	flow.mu.Lock()
+	defer flow.mu.Unlock()
+	return flow.result
 }
 
 func redeemOAuthCallback(flow *pendingOAuthFlow, q url.Values) error {
@@ -680,10 +858,6 @@ func redeemOAuthCallback(flow *pendingOAuthFlow, q url.Values) error {
 			return fmt.Errorf("authorization denied (%s): %s", errCode, desc)
 		}
 		return fmt.Errorf("authorization denied (%s)", errCode)
-	}
-	gotState := q.Get("state")
-	if subtle.ConstantTimeCompare([]byte(gotState), []byte(flow.state)) != 1 {
-		return errors.New("OAuth callback state mismatch")
 	}
 	gotIss := strings.TrimSpace(q.Get("iss"))
 	if flow.requireIss && gotIss == "" {
@@ -725,7 +899,7 @@ func redeemOAuthCallback(flow *pendingOAuthFlow, q url.Values) error {
 		Expiry:       tok.Expiry.UTC(),
 	}
 	if err := credentials.SetMCPServerOAuth(ctx, flow.serverName, rec); err != nil {
-		return err
+		return fmt.Errorf("save OAuth credentials for %q: %w", flow.serverName, err)
 	}
 	if flow.onSuccess != nil {
 		reloadCtx, reloadCancel := context.WithTimeout(context.Background(), time.Minute)
@@ -747,59 +921,118 @@ func parseCallbackInput(raw string) (url.Values, error) {
 		if err != nil {
 			return nil, fmt.Errorf("invalid callback URL: %w", err)
 		}
-		return u.Query(), nil
+		return requireCallbackResult(u.Query())
 	}
 	s = strings.TrimPrefix(s, "?")
 	q, err := url.ParseQuery(s)
 	if err != nil {
 		return nil, fmt.Errorf("invalid callback query: %w", err)
 	}
-	if q.Get("code") == "" && q.Get("error") == "" {
+	return requireCallbackResult(q)
+}
+
+// requireCallbackResult rejects pastes that are not an authorization response
+// (for example the authorization URL itself) so a copy/paste mistake gets a
+// clear hint instead of a confusing state or code error.
+func requireCallbackResult(q url.Values) (url.Values, error) {
+	if strings.TrimSpace(q.Get("code")) == "" && strings.TrimSpace(q.Get("error")) == "" {
 		return nil, errors.New("paste the full callback URL containing code and state query parameters")
 	}
 	return q, nil
 }
 
-func probeWWWAuthenticate(ctx context.Context, client *http.Client, serverURL string) []oauthex.Challenge {
-	probeCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+// probeWWWAuthenticate sends an unauthenticated request to the MCP endpoint
+// to collect its RFC 9728 WWW-Authenticate challenge. Streamable HTTP servers
+// are probed with an initialize POST; legacy SSE servers only answer GET, so
+// they are probed with GET first. Discovery falls back to well-known URLs when
+// no challenge is found, so probe failures are not errors.
+func probeWWWAuthenticate(ctx context.Context, client *http.Client, serverURL, transportType string) []oauthex.Challenge {
+	probeCtx, cancel := context.WithTimeout(ctx, oauthProbeTimeout)
 	defer cancel()
 
-	initPayload := []byte(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"sagittarius","version":"1.0"}}}`)
-	req, err := http.NewRequestWithContext(probeCtx, http.MethodPost, serverURL, bytes.NewReader(initPayload))
-	if err == nil {
-		req.Header.Set("Content-Type", "application/json")
-		req.Header.Set("Accept", "application/json, text/event-stream")
-		if resp, doErr := client.Do(req); doErr == nil {
-			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 16<<10))
-			_ = resp.Body.Close()
-			if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
-				if ch, pErr := oauthex.ParseWWWAuthenticate(resp.Header.Values("WWW-Authenticate")); pErr == nil && len(ch) > 0 {
-					return ch
-				}
-			}
-			if resp.StatusCode != http.StatusMethodNotAllowed {
-				return nil
-			}
+	if isSSETransport(transportType, serverURL) {
+		res, err := probeWithGET(probeCtx, client, serverURL)
+		if err != nil {
+			return nil
 		}
+		return res.challenges
 	}
 
-	getReq, err := http.NewRequestWithContext(probeCtx, http.MethodGet, serverURL, nil)
-	if err != nil {
-		return nil
-	}
-	getReq.Header.Set("Accept", "text/event-stream")
-	resp, err := client.Do(getReq)
-	if err != nil {
-		return nil
-	}
-	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 16<<10))
-	_ = resp.Body.Close()
-	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
-		if ch, pErr := oauthex.ParseWWWAuthenticate(resp.Header.Values("WWW-Authenticate")); pErr == nil {
-			return ch
+	res, err := probeWithPOST(probeCtx, client, serverURL)
+	if err == nil {
+		if len(res.challenges) > 0 {
+			return res.challenges
+		}
+		if !probeShouldRetryWithGET(res.status) {
+			return nil
 		}
 	}
-	return nil
+	res, err = probeWithGET(probeCtx, client, serverURL)
+	if err != nil {
+		return nil
+	}
+	return res.challenges
+}
+
+// probeResult is the part of a probe response discovery cares about.
+type probeResult struct {
+	status     int
+	challenges []oauthex.Challenge
+}
+
+// probeShouldRetryWithGET reports whether a POST probe that produced no
+// challenge may simply have hit a server that does not accept POST there
+// (SSE endpoints, method routing) or omitted the challenge on POST.
+func probeShouldRetryWithGET(status int) bool {
+	switch status {
+	case http.StatusBadRequest, http.StatusNotFound, http.StatusMethodNotAllowed,
+		http.StatusNotImplemented, http.StatusUnauthorized:
+		return true
+	default:
+		return false
+	}
+}
+
+func probeWithPOST(ctx context.Context, client *http.Client, serverURL string) (probeResult, error) {
+	initPayload := []byte(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"sagittarius","version":"1.0"}}}`)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, serverURL, bytes.NewReader(initPayload))
+	if err != nil {
+		return probeResult{}, fmt.Errorf("build POST probe: %w", err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json, text/event-stream")
+	return sendProbe(client, req, true)
+}
+
+func probeWithGET(ctx context.Context, client *http.Client, serverURL string) (probeResult, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, serverURL, nil)
+	if err != nil {
+		return probeResult{}, fmt.Errorf("build GET probe: %w", err)
+	}
+	req.Header.Set("Accept", "text/event-stream")
+	// Never drain a GET: an endpoint that accepts it unauthenticated opens an
+	// unbounded event stream, and reading it would stall until the timeout.
+	return sendProbe(client, req, false)
+}
+
+func sendProbe(client *http.Client, req *http.Request, drain bool) (probeResult, error) {
+	resp, err := client.Do(req)
+	if err != nil {
+		return probeResult{}, fmt.Errorf("send %s probe: %w", req.Method, err)
+	}
+	if drain {
+		// Bounded best-effort drain only enables connection reuse.
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, probeDrainLimit))
+	}
+	// Close errors on a probe body carry no information for discovery.
+	_ = resp.Body.Close()
+	res := probeResult{status: resp.StatusCode}
+	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+		if ch, pErr := oauthex.ParseWWWAuthenticate(resp.Header.Values("WWW-Authenticate")); pErr == nil {
+			res.challenges = ch
+		}
+	}
+	return res, nil
 }
 
 func discoverProtectedResourceMetadata(
@@ -923,7 +1156,14 @@ func resolveOAuthClient(
 	// 2. Pre-registered OAuth client ID (+ optional stored client secret).
 	if cfg.OAuth != nil && strings.TrimSpace(cfg.OAuth.ClientID) != "" {
 		cid := strings.TrimSpace(cfg.OAuth.ClientID)
-		secret, _ := credentials.ResolveMCPServerOAuthClientSecret(ctx, cfg.Name)
+		// The store reports "not found" as an empty secret, so any error is a
+		// real keychain/file failure. Silently continuing would fall back to a
+		// public-client flow the authorization server then rejects with an
+		// opaque invalid_client.
+		secret, err := credentials.ResolveMCPServerOAuthClientSecret(ctx, cfg.Name)
+		if err != nil {
+			return "", "", oauth2.AuthStyleAutoDetect, fmt.Errorf("resolve OAuth client secret for %q: %w", cfg.Name, err)
+		}
 		secret = strings.TrimSpace(secret)
 		if secret == "" {
 			return cid, "", oauth2.AuthStyleInParams, nil
@@ -966,20 +1206,35 @@ func resolveOAuthClient(
 		if regResp.ClientSecret == "" {
 			style = oauth2.AuthStyleInParams
 		} else {
-			style = selectClientAuthStyle(asm.TokenEndpointAuthMethodsSupported)
+			// RFC 7591 §2: an omitted token_endpoint_auth_method means the
+			// client was registered for client_secret_basic.
+			style = oauth2.AuthStyleInHeader
 		}
 	}
 	return regResp.ClientID, regResp.ClientSecret, style, nil
 }
 
+// selectClientAuthStyle picks how a confidential client authenticates at the
+// token endpoint. client_secret_post is preferred when advertised; otherwise
+// client_secret_basic, which RFC 6749 §2.3.1 requires every authorization
+// server to support and RFC 8414 defines as the default when
+// token_endpoint_auth_methods_supported is omitted.
 func selectClientAuthStyle(supported []string) oauth2.AuthStyle {
 	if slices.Contains(supported, "client_secret_post") {
 		return oauth2.AuthStyleInParams
 	}
-	if slices.Contains(supported, "client_secret_basic") {
+	return oauth2.AuthStyleInHeader
+}
+
+// effectiveAuthStyle resolves AutoDetect for a confidential client to HTTP
+// Basic. AutoDetect is meaningful only to golang.org/x/oauth2's retrying
+// exchange; the hand-rolled refresh cannot detect, so both the code exchange
+// and every later refresh must use the same concrete style.
+func effectiveAuthStyle(style oauth2.AuthStyle, clientSecret string) oauth2.AuthStyle {
+	if style == oauth2.AuthStyleAutoDetect && clientSecret != "" {
 		return oauth2.AuthStyleInHeader
 	}
-	return oauth2.AuthStyleAutoDetect
+	return style
 }
 
 func resolveOAuthScopes(cfg ServerConfig, challenges []oauthex.Challenge, prm *oauthex.ProtectedResourceMetadata) []string {

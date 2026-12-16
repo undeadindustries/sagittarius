@@ -118,6 +118,31 @@ export function serializeKVPairs(pairs: readonly KVPair[]): string {
   return parts.join(",");
 }
 
+/** Daemon MCP status reported when a server is waiting on OAuth sign-in. */
+const MCP_STATUS_AUTH_REQUIRED = "auth_required";
+
+/**
+ * Badge label for servers waiting on OAuth sign-in, shared by the MCP Servers
+ * rows and the Tools Inventory headers so both tabs describe the state the same way.
+ */
+const MCP_NEEDS_SIGN_IN_LABEL = "Needs Sign-In";
+
+/**
+ * Tooltip on the edit modal's OAuth button once the form has unsaved edits:
+ * sign-in uses the saved config, so signing in against stale settings would
+ * authenticate the wrong URL or client.
+ */
+const OAUTH_SIGN_IN_DIRTY_TITLE = "Save changes before signing in";
+
+/**
+ * Reports whether a raw daemon MCP status means the server needs OAuth sign-in.
+ * Centralized so the servers tab, the save auto-chain, and the Tools Inventory
+ * agree on the same case- and whitespace-insensitive comparison.
+ */
+export function isMCPAuthRequired(status: string | undefined): boolean {
+  return (status ?? "").trim().toLowerCase() === MCP_STATUS_AUTH_REQUIRED;
+}
+
 /**
  * Classifies an MCP server's health into a color-blind-safe label and tone so
  * rows clearly distinguish connected, errored, disabled, and idle servers.
@@ -127,8 +152,8 @@ export function classifyMCPServerHealth(srv: MCPServerItem): MCPServerHealth {
   if (srv.disabled || status === "disabled") {
     return { label: "Disabled", tone: "disabled" };
   }
-  if (status === "auth_required") {
-    return { label: "Needs Sign-In", tone: "warn" };
+  if (isMCPAuthRequired(status)) {
+    return { label: MCP_NEEDS_SIGN_IN_LABEL, tone: "warn" };
   }
   if ((srv.lastError ?? "").trim() !== "" || status === "error" || status === "failed") {
     return { label: "Error", tone: "error" };
@@ -456,16 +481,17 @@ function openMCPOAuthModal(opts: OpenMCPOAuthModalOptions): void {
     cancelAndClose();
   });
 
+  const headCancelBtn = btn(
+    "Cancel (Esc)",
+    "btn btn-sm btn-outline-secondary py-0",
+    cancelAndClose,
+    { "aria-label": "Cancel OAuth sign-in" },
+  );
   const headEl = el("div", { className: "sag-prov-modal-head" }, [
     el("div", { className: "sag-prov-modal-title-wrap" }, [
       el("h3", { className: "h6 mb-0 fw-semibold", text: `Sign In to MCP Server: ${serverName}` }),
     ]),
-    btn(
-      "Cancel (Esc)",
-      "btn btn-sm btn-outline-secondary py-0",
-      cancelAndClose,
-      { "aria-label": "Cancel OAuth sign-in" },
-    ),
+    headCancelBtn,
   ]);
 
   const bodyEl = el("div", { className: "sag-prov-modal-body" });
@@ -586,8 +612,12 @@ function openMCPOAuthModal(opts: OpenMCPOAuthModalOptions): void {
       await finishSuccess();
     } catch (err) {
       completingManual = false;
-      completeBtn.disabled = false;
       completeBtn.textContent = "Complete Sign-In";
+      // The loopback wait may have failed while this paste was in flight; a
+      // settled flow is dead server-side, so leave the controls locked.
+      if (!settled) {
+        completeBtn.disabled = false;
+      }
       setError(formatError(err));
     }
   };
@@ -633,14 +663,30 @@ function openMCPOAuthModal(opts: OpenMCPOAuthModalOptions): void {
   dlg.append(headEl, bodyEl, footerEl);
   dlg.showModal();
 
+  // settleWithError ends the flow after a terminal start or wait failure. The
+  // daemon has already discarded the flow, so every control that would act on
+  // it is locked and Cancel becomes a plain Close (cancelAndClose skips the
+  // cancel RPC once settled).
+  const settleWithError = (err: unknown): void => {
+    settled = true;
+    openBrowserBtn.disabled = true;
+    copyLinkBtn.disabled = true;
+    callbackInput.disabled = true;
+    completeBtn.disabled = true;
+    footerCancelBtn.textContent = "Close";
+    headCancelBtn.textContent = "Close (Esc)";
+    headCancelBtn.setAttribute("aria-label", "Close OAuth sign-in dialog");
+    statusRow.classList.add("d-none");
+    setError(formatError(err));
+  };
+
   void (async () => {
     let start: MCPOAuthStartResult;
     try {
       start = await rpc.mcpOAuthStart(sessionId, serverName);
     } catch (err) {
       if (cancelled) return;
-      statusRow.classList.add("d-none");
-      setError(formatError(err));
+      settleWithError(err);
       return;
     }
     if (cancelled) {
@@ -666,8 +712,7 @@ function openMCPOAuthModal(opts: OpenMCPOAuthModalOptions): void {
       await finishSuccess();
     } catch (err) {
       if (cancelled || settled) return;
-      statusRow.classList.add("d-none");
-      setError(formatError(err));
+      settleWithError(err);
     }
   })();
 }
@@ -704,9 +749,19 @@ function openMCPServerModal(opts: OpenMCPServerModalOptions): void {
   let dirty = false;
   let saving = false;
   let closingConfirmed = false;
+  // Sign-in runs against the SAVED server config, so the button is only
+  // offered for saved http/sse servers and goes inert once the form diverges.
+  let oauthSignInBtn: HTMLButtonElement | null = null;
+
+  const syncOAuthSignInBtn = (): void => {
+    if (!oauthSignInBtn) return;
+    oauthSignInBtn.disabled = saving || dirty;
+    oauthSignInBtn.title = dirty ? OAUTH_SIGN_IN_DIRTY_TITLE : "";
+  };
 
   const markDirty = (): void => {
     dirty = true;
+    syncOAuthSignInBtn();
   };
 
   const dlg = el("dialog", {
@@ -1170,18 +1225,24 @@ function openMCPServerModal(opts: OpenMCPServerModalOptions): void {
       text: hasBearerToken ? "Bearer token in keychain" : "No static bearer token",
     }),
   );
-  if (!isNew && onStartOAuth && !dirty) {
-    credHeaderBadges.push(
-      btn(
-        hasOAuthToken ? "Re-authenticate OAuth" : "Sign In with OAuth",
-        "btn btn-sm btn-outline-primary py-0 ms-auto",
-        () => {
-          closingConfirmed = true;
-          dlg.close();
-          onStartOAuth(originalName);
-        },
-      ),
+  const savedTransport = (existingServer?.transport || existingServer?.form?.transport || "")
+    .trim()
+    .toLowerCase();
+  const savedSupportsOAuth = savedTransport === "http" || savedTransport === "sse";
+  if (!isNew && onStartOAuth && savedSupportsOAuth) {
+    const signInBtn = btn(
+      hasOAuthToken ? "Re-authenticate OAuth" : "Sign In with OAuth",
+      "btn btn-sm btn-outline-primary py-0 ms-auto",
+      () => {
+        if (saving || dirty) return;
+        closingConfirmed = true;
+        dlg.close();
+        onStartOAuth(originalName);
+      },
     );
+    signInBtn.id = "mcp-modal-oauth-signin";
+    oauthSignInBtn = signInBtn;
+    credHeaderBadges.push(signInBtn);
   }
 
   const credentialsSection = el("section", { className: "mb-4" }, [
@@ -1437,6 +1498,7 @@ function openMCPServerModal(opts: OpenMCPServerModalOptions): void {
     saveBtn.disabled = true;
     cancelBtn.disabled = true;
     closeHeadBtn.disabled = true;
+    syncOAuthSignInBtn();
     saveBtn.textContent = "Saving & reconnecting...";
 
     try {
@@ -1458,6 +1520,7 @@ function openMCPServerModal(opts: OpenMCPServerModalOptions): void {
       cancelBtn.disabled = false;
       closeHeadBtn.disabled = false;
       saveBtn.textContent = "Save Server";
+      syncOAuthSignInBtn();
     }
   };
 
@@ -1500,7 +1563,7 @@ async function renderMCPServersSubTab(
     const refreshed = await load(msg, false);
     if (!refreshed) return;
     const savedSrv = refreshed.servers.find((s) => s.name === savedName);
-    if (savedSrv && !savedSrv.disabled && (savedSrv.status ?? "").trim().toLowerCase() === "auth_required") {
+    if (savedSrv && !savedSrv.disabled && isMCPAuthRequired(savedSrv.status)) {
       openSignIn(savedSrv.name);
     }
   };
@@ -1583,7 +1646,7 @@ async function renderMCPServersSubTab(
     const listEl = el("div", { className: "sag-prov-list" });
     for (const srv of data.servers) {
       const health = classifyMCPServerHealth(srv);
-      const isAuthRequired = !srv.disabled && (srv.status ?? "").trim().toLowerCase() === "auth_required";
+      const isAuthRequired = !srv.disabled && isMCPAuthRequired(srv.status);
       const isHttpOrSse = srv.transport === "http" || srv.transport === "sse";
       const readOnlyLabel = srv.source
         ? srv.source.toLowerCase().includes("read-only")
@@ -1978,8 +2041,10 @@ async function renderToolsInventorySubTab(
           (group.scope ?? "").toLowerCase().includes(q);
         const toolQuery = serverMatches ? "" : query;
         const matchingTools = filterToolsByChip(group.tools, activeChip, toolQuery);
+        const needsSignIn = isMCPAuthRequired(group.status);
+        const hasCallout = needsSignIn || Boolean(group.err);
 
-        if ((q || activeChip !== "all") && matchingTools.length === 0 && !group.err) {
+        if ((q || activeChip !== "all") && matchingTools.length === 0 && !hasCallout) {
           continue;
         }
         visibleGroups++;
@@ -1992,10 +2057,12 @@ async function renderToolsInventorySubTab(
 
         const headerBadges: HTMLElement[] = [
           el("span", { className: "fw-semibold", text: group.server }),
-          el("span", {
-            className: "badge text-bg-dark border border-secondary",
-            text: group.status || "idle",
-          }),
+          needsSignIn
+            ? el("span", { className: "badge text-bg-warning text-dark", text: MCP_NEEDS_SIGN_IN_LABEL })
+            : el("span", {
+                className: "badge text-bg-dark border border-secondary",
+                text: group.status || "idle",
+              }),
         ];
         if (group.scope) {
           headerBadges.push(
@@ -2025,7 +2092,26 @@ async function renderToolsInventorySubTab(
           ]),
         );
 
-        if (group.err) {
+        if (needsSignIn) {
+          // auth_required is an expected state, not a failure: point the user
+          // at sign-in instead of showing the raw daemon error in red.
+          groupCard.appendChild(
+            el(
+              "div",
+              {
+                className:
+                  "alert alert-warning py-2 px-3 small m-2 mb-0 d-flex flex-wrap align-items-center justify-content-between gap-2",
+                attrs: { role: "status" },
+              },
+              [
+                el("span", {
+                  text: "Sign in to this server to load its tools.",
+                }),
+                btn("Open MCP Servers", "btn btn-sm btn-outline-dark py-0", onManageMCP),
+              ],
+            ),
+          );
+        } else if (group.err) {
           groupCard.appendChild(
             el("div", {
               className: "alert alert-danger py-2 px-3 small m-2 mb-0",
@@ -2035,7 +2121,7 @@ async function renderToolsInventorySubTab(
           );
         }
 
-        if (matchingTools.length === 0 && !group.err) {
+        if (matchingTools.length === 0 && !hasCallout) {
           groupCard.appendChild(
             el("div", {
               className: "sag-prov-row py-2 small text-secondary",

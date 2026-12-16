@@ -2,6 +2,7 @@ package bubbletea
 
 import (
 	"context"
+	"strings"
 	"testing"
 
 	tea "github.com/charmbracelet/bubbletea"
@@ -20,16 +21,38 @@ type dialogApp struct {
 	quitApp
 	deps       providersdialog.Deps
 	modelsDeps modelsdialog.Deps
+	// mcpDeps overrides the default empty stubMCPDeps when non-nil.
+	mcpDeps mcpdialog.Deps
 }
 
 func (d dialogApp) ProviderDialogDeps() providersdialog.Deps { return d.deps }
 func (d dialogApp) ModelsDialogDeps() modelsdialog.Deps      { return d.modelsDeps }
-func (d dialogApp) MCPDialogDeps() mcpdialog.Deps            { return stubMCPDeps{} }
-func (d dialogApp) ToolsDialogDeps() toolsdialog.Deps        { return stubToolsDeps{} }
+func (d dialogApp) MCPDialogDeps() mcpdialog.Deps {
+	if d.mcpDeps != nil {
+		return d.mcpDeps
+	}
+	return stubMCPDeps{}
+}
+func (d dialogApp) ToolsDialogDeps() toolsdialog.Deps { return stubToolsDeps{} }
 
-type stubMCPDeps struct{}
+// stubMCPDeps is an MCP dialog backend. ListServers (the keychain-backed
+// list) reports servers with HasOAuthToken set while ListServersNoKeychain
+// does not, so tests can tell which list the overlay is showing.
+type stubMCPDeps struct {
+	servers []mcpdialog.ServerEntry
+}
 
-func (stubMCPDeps) ListServers() []mcpdialog.ServerEntry { return nil }
+func (s stubMCPDeps) ListServers() []mcpdialog.ServerEntry {
+	out := make([]mcpdialog.ServerEntry, len(s.servers))
+	for i, e := range s.servers {
+		e.HasOAuthToken = true
+		out[i] = e
+	}
+	return out
+}
+func (s stubMCPDeps) ListServersNoKeychain() []mcpdialog.ServerEntry {
+	return append([]mcpdialog.ServerEntry(nil), s.servers...)
+}
 func (stubMCPDeps) GetServer(string) (mcpdialog.ServerForm, bool) {
 	return mcpdialog.ServerForm{}, false
 }
@@ -258,6 +281,44 @@ func TestOpenMCPDialogOpensOverlay(t *testing.T) {
 	updated, _ := m.Update(tea.KeyMsg{Type: tea.KeyEsc})
 	if updated.(*model).mcpOverlay != nil {
 		t.Fatal("MCP overlay should be cleared after esc")
+	}
+}
+
+// TestOpenMCPDialogRunsAsyncServerLoad guards the AD-004/pure-Update wiring:
+// opening /mcp must render the in-memory list at once and return the
+// command that loads the keychain-backed list, whose result must reach the
+// overlay through the normal Update routing.
+func TestOpenMCPDialogRunsAsyncServerLoad(t *testing.T) {
+	t.Parallel()
+	app := dialogApp{
+		deps:       stubDialogDeps{},
+		modelsDeps: stubModelsDeps{},
+		mcpDeps: stubMCPDeps{servers: []mcpdialog.ServerEntry{
+			{Name: "remote", Transport: mcpdialog.TransportHTTP, Editable: true, Source: "settings"},
+		}},
+	}
+	m := newModel(ui.Options{}, app, NewTerminal(ui.Options{}))
+	m.ctx = context.Background()
+	m.width, m.height = 100, 30
+
+	_, cmd := m.handleStream(ui.StreamEvent{Type: ui.StreamOpenDialog, Dialog: ui.DialogMCP})
+	if m.mcpOverlay == nil {
+		t.Fatal("expected MCP overlay to open")
+	}
+	if cmd == nil {
+		t.Fatal("opening the MCP overlay must return the async server-list load command")
+	}
+	if v := m.mcpOverlay.View(); !strings.Contains(v, "remote") || strings.Contains(v, "oauth") {
+		t.Fatalf("first frame should show the in-memory list without keychain flags, got:\n%s", v)
+	}
+
+	updated, _ := m.Update(cmd())
+	got := updated.(*model)
+	if got.mcpOverlay == nil {
+		t.Fatal("overlay should stay open after the server list loads")
+	}
+	if v := got.mcpOverlay.View(); !strings.Contains(v, "oauth") {
+		t.Fatalf("loaded list should show keychain-derived oauth tag, got:\n%s", v)
 	}
 }
 

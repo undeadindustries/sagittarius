@@ -45,14 +45,13 @@ func (d *mcpDialogDeps) serverScope(name string) config.SettingScope {
 
 func (d *mcpDialogDeps) ListServers() []mcpdialog.ServerEntry {
 	entries := d.ListServersNoKeychain()
+	endpoints := d.MCPOAuthEndpoints()
 	ctx := context.Background()
 	for i := range entries {
 		if entries[i].Transport == mcpdialog.TransportStdio {
 			continue
 		}
-		if rec, err := credentials.ResolveMCPServerOAuth(ctx, entries[i].Name); err == nil && rec != nil && strings.TrimSpace(rec.AccessToken) != "" {
-			entries[i].HasOAuthToken = true
-		}
+		entries[i].HasOAuthToken = HasMatchingMCPOAuthToken(ctx, entries[i].Name, endpoints[entries[i].Name])
 		if sec, err := credentials.ResolveMCPServerOAuthClientSecret(ctx, entries[i].Name); err == nil && strings.TrimSpace(sec) != "" {
 			entries[i].HasOAuthClientSecret = true
 		}
@@ -60,23 +59,129 @@ func (d *mcpDialogDeps) ListServers() []mcpdialog.ServerEntry {
 	return entries
 }
 
-// ListServersNoKeychain builds the in-memory MCP server list without probing
-// OS keyring or encrypted file storage, allowing daemon RPCs to release session
-// locks before performing credential probes.
-func (d *mcpDialogDeps) ListServersNoKeychain() []mcpdialog.ServerEntry {
-	// Read merged settings (project overrides global via shallow merge).
-	docs := d.docs()
+// HasMatchingMCPOAuthToken reports whether name has a stored OAuth access
+// token that was issued for endpoint (the canonical URL from
+// MCPOAuthEndpoints). A record bound to a different URL is reported as absent
+// because the MCP token source refuses to send it; showing "signed in" for a
+// token that will never be used would mislead the user into skipping sign-in.
+// It probes the credential store, so callers must not hold session locks.
+func HasMatchingMCPOAuthToken(ctx context.Context, name, endpoint string) bool {
+	if strings.TrimSpace(endpoint) == "" {
+		return false
+	}
+	rec, err := credentials.ResolveMCPServerOAuth(ctx, name)
+	if err != nil || rec == nil {
+		return false
+	}
+	return strings.TrimSpace(rec.AccessToken) != "" && rec.ServerURL == endpoint
+}
+
+// MCPOAuthEndpoints maps every configured HTTP/SSE server (settings and
+// extensions, settings winning) to the canonical endpoint its OAuth record
+// must be bound to. It reads only in-memory state so the daemon can snapshot
+// it under its op lock and probe the keychain after releasing it. Servers
+// without a valid OAuth-capable URL are omitted.
+func (d *mcpDialogDeps) MCPOAuthEndpoints() map[string]string {
+	settingsServers, extServers := d.serverSources()
+	baseEnv := d.clientEnv()
+	out := make(map[string]string, len(settingsServers)+len(extServers))
+	for name, cfg := range extServers {
+		if ep := mcpOAuthEndpoint(cfg, baseEnv); ep != "" {
+			out[name] = ep
+		}
+	}
+	for name, cfg := range settingsServers {
+		// A settings entry shadows an extension entry of the same name, so its
+		// endpoint (or lack of one) must replace the extension's.
+		delete(out, name)
+		if ep := mcpOAuthEndpoint(cfg, baseEnv); ep != "" {
+			out[name] = ep
+		}
+	}
+	return out
+}
+
+// serverSources returns the merged settings servers (project overriding
+// global) and the active extension servers. It is the single source both the
+// list view and the OAuth endpoint map read, so they never disagree about
+// which definition of a name is live.
+func (d *mcpDialogDeps) serverSources() (settingsServers, extServers map[string]config.MCPServerConfig) {
+	settingsServers = map[string]config.MCPServerConfig{}
 	merged := d.settings()
-	if docs != nil {
+	if docs := d.docs(); docs != nil {
 		merged = docs.Merged()
 	}
-
-	settingsServers := map[string]config.MCPServerConfig{}
 	if merged != nil {
 		if got, err := merged.MCPServers(); err == nil {
 			settingsServers = got
 		}
 	}
+	extServers = map[string]config.MCPServerConfig{}
+	if d.app != nil && d.app.runtime != nil && d.app.runtime.Catalog != nil {
+		extServers = d.app.runtime.Catalog.ExtensionLoader().ActiveMCPServers()
+	}
+	return settingsServers, extServers
+}
+
+// clientEnv returns the environment the MCP manager expands ${VAR} URL
+// placeholders with. Using the same env as StartFlow keeps the endpoint we
+// compare stored records against identical to the one sign-in binds them to.
+func (d *mcpDialogDeps) clientEnv() []string {
+	if d.app != nil && d.app.runtime != nil && d.app.runtime.Catalog != nil {
+		if mgr := d.app.runtime.Catalog.MCPManager(); mgr != nil {
+			return mgr.ClientEnv()
+		}
+	}
+	return nil
+}
+
+// mcpOAuthEndpoint returns the canonical endpoint StartFlow would bind an
+// OAuth record to for cfg (HTTPURL before URL, env-expanded, normalized), or
+// "" for stdio servers and URLs OAuth cannot use.
+func mcpOAuthEndpoint(cfg config.MCPServerConfig, baseEnv []string) string {
+	if mcpTransport(cfg) == mcpdialog.TransportStdio {
+		return ""
+	}
+	raw := strings.TrimSpace(cfg.HTTPURL)
+	if raw == "" {
+		raw = strings.TrimSpace(cfg.URL)
+	}
+	if raw == "" {
+		return ""
+	}
+	endpoint, err := mcp.NormalizeEndpointURL(mcp.ExpandEnvVarsWith(raw, baseEnv))
+	if err != nil {
+		return ""
+	}
+	return endpoint
+}
+
+// mcpEndpointIdentity fingerprints the parts of a server config an in-flight
+// OAuth flow is bound to (transport and endpoint). When it changes, a pending
+// sign-in would otherwise finish against the old target, so saveServer
+// cancels it. URLs OAuth cannot normalize still contribute their raw expanded
+// form so any edit is detected.
+func mcpEndpointIdentity(cfg config.MCPServerConfig, baseEnv []string) string {
+	transport := mcpTransport(cfg)
+	if transport == mcpdialog.TransportStdio {
+		return transport
+	}
+	if ep := mcpOAuthEndpoint(cfg, baseEnv); ep != "" {
+		return transport + "|" + ep
+	}
+	raw := cfg.HTTPURL
+	if strings.TrimSpace(raw) == "" {
+		raw = cfg.URL
+	}
+	return transport + "|" + strings.TrimSpace(mcp.ExpandEnvVarsWith(raw, baseEnv))
+}
+
+// ListServersNoKeychain builds the in-memory MCP server list without probing
+// OS keyring or encrypted file storage, allowing daemon RPCs to release session
+// locks before performing credential probes.
+func (d *mcpDialogDeps) ListServersNoKeychain() []mcpdialog.ServerEntry {
+	docs := d.docs()
+	settingsServers, extServers := d.serverSources()
 
 	// Build a project-server set so we can badge entries with their scope.
 	projectServers := map[string]struct{}{}
@@ -88,10 +193,8 @@ func (d *mcpDialogDeps) ListServersNoKeychain() []mcpdialog.ServerEntry {
 		}
 	}
 
-	extServers := map[string]config.MCPServerConfig{}
 	statusByName := map[string]mcp.ServerState{}
 	if d.app.runtime != nil && d.app.runtime.Catalog != nil {
-		extServers = d.app.runtime.Catalog.ExtensionLoader().ActiveMCPServers()
 		for _, st := range d.app.runtime.Catalog.MCPManager().States() {
 			statusByName[st.Name] = st
 		}
@@ -261,17 +364,19 @@ func (d *mcpDialogDeps) saveServer(
 	_, existedInTarget := d.findServerConfigInScope(scope, originalName)
 	_, existedInOther := d.findServerConfigInScope(otherScope, originalName)
 
-	var oldHeaders map[string]string
+	var (
+		oldHeaders map[string]string
+		oldCfg     config.MCPServerConfig
+		oldFound   bool
+	)
 	if originalName != "" {
-		var oldCfg config.MCPServerConfig
-		var ok bool
 		if hasOriginalScope {
-			oldCfg, ok = d.findServerConfigInScope(originalScope, originalName)
+			oldCfg, oldFound = d.findServerConfigInScope(originalScope, originalName)
 		}
-		if !ok {
-			oldCfg, ok = d.findServerConfig(originalName)
+		if !oldFound {
+			oldCfg, oldFound = d.findServerConfig(originalName)
 		}
-		if ok {
+		if oldFound {
 			oldHeaders = oldCfg.Headers
 			// Preserve settings managed outside the server edit form (the
 			// /tools filter toggles, hand-edited stdio cwd, readOnlyTools, and
@@ -298,6 +403,10 @@ func (d *mcpDialogDeps) saveServer(
 	}
 
 	renamed := originalName != "" && originalName != name
+	baseEnv := d.clientEnv()
+	newEndpoint := mcpOAuthEndpoint(cfg, baseEnv)
+	identityChanged := renamed || !oldFound ||
+		mcpEndpointIdentity(oldCfg, baseEnv) != mcpEndpointIdentity(cfg, baseEnv)
 	if err := d.app.persistScope(scope, func(target *config.Settings) error {
 		if renamed {
 			_ = target.RemoveMCPServer(originalName)
@@ -317,13 +426,32 @@ func (d *mcpDialogDeps) saveServer(
 			return err
 		}
 	}
+	if identityChanged {
+		// Cancel after the new settings are durable and before credential
+		// cleanup: CancelServerFlows waits for an in-flight redemption, so any
+		// record it writes for the old identity exists by the time
+		// persistMCPOAuthCredentials drops mismatched records.
+		flows := d.app.oauthFlowManager()
+		flows.CancelServerFlows(name)
+		if renamed {
+			flows.CancelServerFlows(originalName)
+		}
+	}
 	if err := d.persistMCPBearer(ctx, originalName, name, form.Bearer, form.ClearBearer, renamed); err != nil {
 		return err
 	}
 	if err := d.persistMCPHeaderSecrets(ctx, originalName, name, headerSecretsToSet, cfg.Headers, oldHeaders, renamed); err != nil {
 		return err
 	}
-	if err := d.persistMCPOAuthCredentials(ctx, originalName, name, form.Transport, form.OAuthClientSecret, form.ClearOAuthClientSecret, renamed); err != nil {
+	if err := d.persistMCPOAuthCredentials(ctx, mcpOAuthCredentialChange{
+		originalName: originalName,
+		name:         name,
+		transport:    form.Transport,
+		endpoint:     newEndpoint,
+		clientSecret: form.OAuthClientSecret,
+		clearSecret:  form.ClearOAuthClientSecret,
+		renamed:      renamed,
+	}); err != nil {
 		return err
 	}
 	if d.app.deps.Hooks != nil {
@@ -417,6 +545,7 @@ func (d *mcpDialogDeps) RemoveServer(ctx context.Context, name string) error {
 	}
 	if oldCfg, ok := d.findServerConfig(name); ok {
 		for _, ref := range extractSecretHeaderRefs(oldCfg.Headers) {
+			// Best-effort: a missing header secret is not an error on removal.
 			_ = credentials.DeleteMCPServerHeader(ctx, name, ref)
 		}
 	}
@@ -426,6 +555,13 @@ func (d *mcpDialogDeps) RemoveServer(ctx context.Context, name string) error {
 	}); err != nil {
 		return err
 	}
+	// A pending sign-in for a removed server must not later persist a token
+	// that would silently re-authenticate a future server reusing the name.
+	// Cancelling waits for any in-flight redemption, so the deletes below also
+	// remove a record it just wrote.
+	d.app.oauthFlowManager().CancelServerFlows(name)
+	// Best-effort cleanup: the server is already gone from settings, the keys
+	// may never have held a value, and a store failure must not resurrect it.
 	_ = credentials.DeleteMCPServerBearer(ctx, name)
 	_ = credentials.DeleteMCPServerOAuth(ctx, name)
 	_ = credentials.DeleteMCPServerOAuthClientSecret(ctx, name)
@@ -457,51 +593,133 @@ func (d *mcpDialogDeps) Reload(ctx context.Context) (string, error) {
 	return d.app.deps.Hooks.ReloadMCP(ctx)
 }
 
-func (d *mcpDialogDeps) persistMCPOAuthCredentials(
-	ctx context.Context,
-	originalName, name, transport, clientSecret string,
-	clearSecret, renamed bool,
-) error {
-	if transport != mcpdialog.TransportHTTP && transport != mcpdialog.TransportSSE {
-		_ = credentials.DeleteMCPServerOAuth(ctx, name)
-		_ = credentials.DeleteMCPServerOAuthClientSecret(ctx, name)
-		if renamed {
-			_ = credentials.DeleteMCPServerOAuth(ctx, originalName)
-			_ = credentials.DeleteMCPServerOAuthClientSecret(ctx, originalName)
+// mcpOAuthCredentialChange describes how a saveServer call affects a
+// server's stored OAuth credentials. endpoint is the canonical URL of the
+// saved config ("" when OAuth cannot apply) that a token must be bound to.
+type mcpOAuthCredentialChange struct {
+	originalName string
+	name         string
+	transport    string
+	endpoint     string
+	clientSecret string
+	clearSecret  bool
+	renamed      bool
+}
+
+// persistMCPOAuthCredentials keeps stored OAuth state consistent with a saved
+// server. Tokens are bound to the endpoint they were issued for: a URL change
+// deletes the token rather than migrating it, because sending a token minted
+// for one resource server to another leaks it (RFC 8707 audience binding).
+// The pre-registered client secret is user configuration, not a grant, so it
+// survives URL edits and follows renames. On rename, an original credential is
+// deleted only after its copy succeeded (or it was deliberately discarded),
+// so a failing store never loses the only copy.
+func (d *mcpDialogDeps) persistMCPOAuthCredentials(ctx context.Context, ch mcpOAuthCredentialChange) error {
+	if ch.transport != mcpdialog.TransportHTTP && ch.transport != mcpdialog.TransportSSE {
+		// Best-effort purge: stdio servers cannot use OAuth, the keys usually
+		// hold nothing, and the token source refuses records for a server
+		// without an HTTP endpoint, so a failed delete cannot leak a token.
+		_ = credentials.DeleteMCPServerOAuth(ctx, ch.name)
+		_ = credentials.DeleteMCPServerOAuthClientSecret(ctx, ch.name)
+		if ch.renamed {
+			_ = credentials.DeleteMCPServerOAuth(ctx, ch.originalName)
+			_ = credentials.DeleteMCPServerOAuthClientSecret(ctx, ch.originalName)
 		}
 		return nil
 	}
+	if err := persistMCPOAuthClientSecret(ctx, ch); err != nil {
+		return err
+	}
+	if ch.renamed {
+		return migrateMCPOAuthToken(ctx, ch.originalName, ch.name, ch.endpoint)
+	}
+	return dropMismatchedMCPOAuthToken(ctx, ch.name, ch.endpoint)
+}
 
-	clientSecret = strings.TrimSpace(clientSecret)
+// persistMCPOAuthClientSecret applies an explicit secret set/clear and, on
+// rename, copies the original secret before deleting it.
+func persistMCPOAuthClientSecret(ctx context.Context, ch mcpOAuthCredentialChange) error {
+	secret := strings.TrimSpace(ch.clientSecret)
+	// originalHandled is true once the original's secret is either preserved
+	// under the new name or intentionally replaced, making deletion safe.
+	originalHandled := true
 	switch {
-	case clearSecret && clientSecret == "":
-		if err := credentials.DeleteMCPServerOAuthClientSecret(ctx, name); err != nil {
+	case ch.clearSecret && secret == "":
+		if err := credentials.DeleteMCPServerOAuthClientSecret(ctx, ch.name); err != nil {
 			return fmt.Errorf("server saved but OAuth client secret delete failed: %w", err)
 		}
-	case clientSecret != "":
-		if err := credentials.SetMCPServerOAuthClientSecret(ctx, name, clientSecret); err != nil {
+	case secret != "":
+		if err := credentials.SetMCPServerOAuthClientSecret(ctx, ch.name, secret); err != nil {
 			return fmt.Errorf("server saved but OAuth client secret store failed: %w", err)
 		}
-	case renamed:
-		if existing, err := credentials.ResolveMCPServerOAuthClientSecret(ctx, originalName); err == nil && strings.TrimSpace(existing) != "" {
-			if err := credentials.SetMCPServerOAuthClientSecret(ctx, name, existing); err != nil {
-				return fmt.Errorf("server saved but migrating OAuth client secret failed: %w", err)
+	case ch.renamed:
+		existing, err := credentials.ResolveMCPServerOAuthClientSecret(ctx, ch.originalName)
+		switch {
+		case err != nil:
+			// Unreadable: keep the original rather than delete a secret we
+			// could not copy.
+			originalHandled = false
+		case strings.TrimSpace(existing) != "":
+			if err := credentials.SetMCPServerOAuthClientSecret(ctx, ch.name, existing); err != nil {
+				return fmt.Errorf("server saved but migrating OAuth client secret from %q failed (original kept): %w", ch.originalName, err)
 			}
 		}
 	}
-
-	if renamed {
-		if rec, err := credentials.ResolveMCPServerOAuth(ctx, originalName); err == nil && rec != nil {
-			_ = credentials.SetMCPServerOAuth(ctx, name, *rec)
+	if ch.renamed && originalHandled {
+		if err := credentials.DeleteMCPServerOAuthClientSecret(ctx, ch.originalName); err != nil {
+			return fmt.Errorf("server saved but deleting OAuth client secret for %q failed: %w", ch.originalName, err)
 		}
-		_ = credentials.DeleteMCPServerOAuth(ctx, originalName)
-		_ = credentials.DeleteMCPServerOAuthClientSecret(ctx, originalName)
+	}
+	return nil
+}
+
+// migrateMCPOAuthToken moves the OAuth token stored under from to the key for to when it is
+// still bound to endpoint, and otherwise discards it. Any record already
+// stored under the new name for a different endpoint is dropped too.
+func migrateMCPOAuthToken(ctx context.Context, from, to, endpoint string) error {
+	rec, err := credentials.ResolveMCPServerOAuth(ctx, from)
+	if err != nil || rec == nil {
+		// Nothing readable to carry over. An unreadable record is equally
+		// unusable by the token source, and deleting it blind could destroy
+		// the only copy during a transient store failure.
+		return dropMismatchedMCPOAuthToken(ctx, to, endpoint)
+	}
+	if endpoint != "" && rec.ServerURL == endpoint {
+		if err := credentials.SetMCPServerOAuth(ctx, to, *rec); err != nil {
+			return fmt.Errorf("server saved but migrating OAuth token from %q to %q failed (original kept): %w", from, to, err)
+		}
+	} else if err := dropMismatchedMCPOAuthToken(ctx, to, endpoint); err != nil {
+		return err
+	}
+	if err := credentials.DeleteMCPServerOAuth(ctx, from); err != nil {
+		return fmt.Errorf("server saved but deleting OAuth token for %q failed: %w", from, err)
+	}
+	return nil
+}
+
+// dropMismatchedMCPOAuthToken deletes name's OAuth token when it was issued
+// for a different endpoint than the saved config now targets.
+func dropMismatchedMCPOAuthToken(ctx context.Context, name, endpoint string) error {
+	rec, err := credentials.ResolveMCPServerOAuth(ctx, name)
+	if err != nil || rec == nil {
+		// Absent, or unreadable and therefore never sent by the token source.
+		return nil
+	}
+	if endpoint != "" && rec.ServerURL == endpoint {
+		return nil
+	}
+	if err := credentials.DeleteMCPServerOAuth(ctx, name); err != nil {
+		return fmt.Errorf("server saved but deleting OAuth token for previous URL of %q failed: %w", name, err)
 	}
 	return nil
 }
 
 func (d *mcpDialogDeps) StartOAuth(ctx context.Context, name string) (mcpdialog.OAuthStartInfo, error) {
-	return d.StartOAuthWithReloader(ctx, name, func(rctx context.Context) error {
+	target, err := d.SnapshotOAuthTarget(name)
+	if err != nil {
+		return mcpdialog.OAuthStartInfo{}, err
+	}
+	return d.StartOAuthTarget(ctx, target, func(rctx context.Context) error {
 		if d.app == nil || d.app.deps.Hooks == nil || d.app.runtime == nil {
 			return nil
 		}
@@ -510,29 +728,49 @@ func (d *mcpDialogDeps) StartOAuth(ctx context.Context, name string) (mcpdialog.
 	})
 }
 
-// StartOAuthWithReloader initiates an OAuth 2.1 flow for name and invokes
-// onSuccess once token exchange succeeds. Daemon callers supply an opMu-guarded
-// reloader so background callback redemption serializes cleanly with session ops.
-func (d *mcpDialogDeps) StartOAuthWithReloader(
-	ctx context.Context,
-	name string,
-	onSuccess func(context.Context) error,
-) (mcpdialog.OAuthStartInfo, error) {
+// MCPOAuthTarget is an immutable snapshot of everything an OAuth sign-in needs
+// (server config, ${VAR} expansion env, and the flow manager). Splitting
+// snapshot from start lets the daemon read shared settings and runtime state
+// under its op lock, then run the network-bound StartFlow after releasing it.
+type MCPOAuthTarget struct {
+	cfg     mcp.ServerConfig
+	baseEnv []string
+	flows   *mcp.OAuthFlowManager
+}
+
+// SnapshotOAuthTarget captures the sign-in target for name from in-memory
+// settings and runtime state without any network or credential I/O.
+func (d *mcpDialogDeps) SnapshotOAuthTarget(name string) (MCPOAuthTarget, error) {
 	name = strings.TrimSpace(name)
 	if name == "" {
-		return mcpdialog.OAuthStartInfo{}, fmt.Errorf("server name is required")
+		return MCPOAuthTarget{}, fmt.Errorf("server name is required")
 	}
 	cfg, ok := d.findAnyServerConfig(name)
 	if !ok {
-		return mcpdialog.OAuthStartInfo{}, fmt.Errorf("unknown MCP server %q", name)
+		return MCPOAuthTarget{}, fmt.Errorf("unknown MCP server %q", name)
 	}
-	var baseEnv []string
-	if d.app != nil && d.app.runtime != nil && d.app.runtime.Catalog != nil && d.app.runtime.Catalog.MCPManager() != nil {
-		baseEnv = d.app.runtime.Catalog.MCPManager().ClientEnv()
+	return MCPOAuthTarget{
+		cfg:     mcp.FromSettings(name, cfg),
+		baseEnv: d.clientEnv(),
+		flows:   d.app.oauthFlowManager(),
+	}, nil
+}
+
+// StartOAuthTarget begins the OAuth 2.1 flow for a snapshot taken by
+// SnapshotOAuthTarget and invokes onSuccess once the token is persisted. It
+// performs metadata discovery over the network, so callers must not hold
+// session locks.
+func (d *mcpDialogDeps) StartOAuthTarget(
+	ctx context.Context,
+	target MCPOAuthTarget,
+	onSuccess func(context.Context) error,
+) (mcpdialog.OAuthStartInfo, error) {
+	if target.flows == nil {
+		return mcpdialog.OAuthStartInfo{}, fmt.Errorf("OAuth target not initialized")
 	}
-	start, err := d.app.oauthFlowManager().StartFlow(ctx, mcp.FromSettings(name, cfg), baseEnv, onSuccess)
+	start, err := target.flows.StartFlow(ctx, target.cfg, target.baseEnv, onSuccess)
 	if err != nil {
-		return mcpdialog.OAuthStartInfo{}, err
+		return mcpdialog.OAuthStartInfo{}, fmt.Errorf("start OAuth sign-in for %q: %w", target.cfg.Name, err)
 	}
 	return mcpdialog.OAuthStartInfo{
 		FlowID:      start.FlowID,
@@ -572,6 +810,9 @@ func (d *mcpDialogDeps) LogoutOAuth(ctx context.Context, name string) error {
 	if name == "" {
 		return fmt.Errorf("server name is required")
 	}
+	// Cancel first so a sign-in that is mid-redemption cannot re-persist a
+	// token right after it is deleted; cancellation waits for that redemption.
+	d.app.oauthFlowManager().CancelServerFlows(name)
 	if err := credentials.DeleteMCPServerOAuth(ctx, name); err != nil {
 		return fmt.Errorf("delete OAuth token for %q: %w", name, err)
 	}

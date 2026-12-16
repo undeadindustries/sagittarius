@@ -1132,7 +1132,10 @@ func (m *model) openDialog(kind ui.DialogKind) tea.Cmd {
 		}
 		sink := copySink{local: m.localCopy, out: m.osc52Out, getenv: m.getenv}
 		getenv := m.getenv
-		o := mcpdialog.New(ctx, host.MCPDialogDeps()).WithCopyFn(func(text string) (string, error) {
+		// New loads the keychain-backed server list in the returned command;
+		// it must run or the list never shows OAuth/secret state.
+		o, initCmd := mcpdialog.New(ctx, host.MCPDialogDeps())
+		o = o.WithCopyFn(func(text string) (string, error) {
 			res := sink.copy(text, false)
 			switch {
 			case res.osc52 && res.oscErr == nil && clipboard.IsRemoteSession(getenv):
@@ -1150,6 +1153,7 @@ func (m *model) openDialog(kind ui.DialogKind) tea.Cmd {
 		o = o.SetTheme(m.th)
 		o = o.SetSize(m.width, m.height)
 		m.mcpOverlay = &o
+		return initCmd
 	case ui.DialogTools:
 		host, ok := m.app.(toolsDialogHost)
 		if !ok {

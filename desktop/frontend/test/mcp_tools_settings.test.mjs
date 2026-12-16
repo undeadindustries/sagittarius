@@ -629,3 +629,255 @@ test("MCP OAuth 2.1 auto-chains Sign-In modal on save, handles remote callback p
   assert.ok(container.findAll((n) => n.textContent === "Needs Sign-In").length > 0);
   assert.ok(container.findAll((n) => n.tagName === "BUTTON" && n.textContent === "Sign In").length > 0);
 });
+
+// installMCPFakes swaps in a fake document plus the given rpc stubs and
+// restores every original on test teardown.
+function installMCPFakes(t, stubs) {
+  const prevDoc = globalThis.document;
+  const prevRpc = {};
+  for (const key of Object.keys(stubs)) {
+    prevRpc[key] = rpc[key];
+    rpc[key] = stubs[key];
+  }
+  const body = new FakeElement("body");
+  globalThis.document = {
+    body,
+    createElement: (tag) => new FakeElement(tag),
+    createTextNode: (txt) => ({ nodeType: 3, textContent: txt }),
+  };
+  t.after(() => {
+    globalThis.document = prevDoc;
+    for (const key of Object.keys(prevRpc)) rpc[key] = prevRpc[key];
+  });
+  return body;
+}
+
+function mcpServerItem(overrides) {
+  return {
+    name: "srv",
+    transport: "http",
+    detail: "https://example.com/mcp",
+    status: "connected",
+    toolCount: 1,
+    disabled: false,
+    editable: true,
+    scope: "global",
+    form: { name: "srv", transport: "http", url: "https://example.com/mcp" },
+    ...overrides,
+  };
+}
+
+const findById = (root, id) => root.findAll((n) => n.id === id).at(0);
+const findButton = (root, label) =>
+  root.findAll((n) => n.tagName === "BUTTON" && n.textContent === label).at(0);
+
+test("edit modal OAuth button only appears for saved http/sse servers and goes inert while dirty or saving", async (t) => {
+  let servers = [
+    mcpServerItem({ name: "remote", transport: "http" }),
+    mcpServerItem({
+      name: "local",
+      transport: "stdio",
+      detail: "npx",
+      form: { name: "local", transport: "stdio", command: "npx" },
+    }),
+  ];
+  const oauthStarts = [];
+  let releaseSave = null;
+  const body = installMCPFakes(t, {
+    mcpList: async () => ({ projectAvailable: false, servers }),
+    mcpSave: () =>
+      new Promise((resolve, reject) => {
+        releaseSave = { resolve, reject };
+      }),
+    mcpOAuthStart: async (_sid, name) => {
+      oauthStarts.push(name);
+      return new Promise(() => {});
+    },
+  });
+
+  const container = new FakeElement("div");
+  await renderMCPAndToolsTab(container, "sess-1", "mcp");
+  const editButtons = container.findAll((n) => n.tagName === "BUTTON" && n.textContent === "Edit");
+  assert.equal(editButtons.length, 2);
+
+  // Saved stdio server: no sign-in button even if the user flips the transport.
+  editButtons[1].click();
+  let dlg = body.findAll((n) => n.tagName === "DIALOG").at(0);
+  assert.equal(findById(dlg, "mcp-modal-oauth-signin"), undefined, "stdio server must not offer OAuth sign-in");
+  dlg.close();
+
+  // Saved http server: button present and enabled while the form is clean.
+  editButtons[0].click();
+  dlg = body.findAll((n) => n.tagName === "DIALOG").at(0);
+  const signIn = findById(dlg, "mcp-modal-oauth-signin");
+  assert.ok(signIn, "http server must offer OAuth sign-in");
+  assert.equal(signIn.disabled, false);
+
+  // Any edit disables it with an explanatory tooltip.
+  const urlInput = findById(dlg, "mcp-modal-url");
+  urlInput.value = "https://other.example.com/mcp";
+  urlInput.dispatchEvent({ type: "input" });
+  assert.equal(signIn.disabled, true);
+  assert.equal(signIn.title, "Save changes before signing in");
+
+  // The click handler itself refuses while dirty (bypassing the disabled guard).
+  signIn.dispatchEvent({ type: "click" });
+  await flushMicrotasks();
+  assert.equal(oauthStarts.length, 0, "dirty form must not start OAuth");
+  assert.equal(dlg.open, true, "dirty form must keep the modal open");
+
+  // Stays disabled while saving and after a failed save of a dirty form.
+  findButton(dlg, "Save Server").click();
+  await flushMicrotasks();
+  assert.equal(signIn.disabled, true, "sign-in must be disabled while saving");
+  releaseSave.reject(new Error("boom"));
+  await flushMicrotasks();
+  assert.equal(signIn.disabled, true, "failed save keeps the form dirty");
+  dlg.close();
+
+  // Clean form on a fresh modal: clicking starts OAuth for the saved name.
+  servers = [mcpServerItem({ name: "remote", transport: "sse" })];
+  await renderMCPAndToolsTab(container, "sess-1", "mcp");
+  container.findAll((n) => n.tagName === "BUTTON" && n.textContent === "Edit").at(0).click();
+  dlg = body.findAll((n) => n.tagName === "DIALOG").at(0);
+  findById(dlg, "mcp-modal-oauth-signin").click();
+  await flushMicrotasks();
+  assert.equal(dlg.open, false, "clean sign-in closes the edit modal");
+  assert.deepEqual(oauthStarts, ["remote"]);
+});
+
+test("OAuth modal locks its controls and relabels Cancel to Close when the wait fails", async (t) => {
+  let rejectWait = null;
+  let rejectComplete = null;
+  const cancels = [];
+  const body = installMCPFakes(t, {
+    mcpList: async () => ({
+      projectAvailable: false,
+      servers: [mcpServerItem({ name: "clickup", status: "auth_required", toolCount: 0 })],
+    }),
+    mcpOAuthStart: async (_sid, name) => ({
+      flowId: "flow-1",
+      serverName: name,
+      authUrl: "https://auth.example.com/authorize?state=s",
+      redirectUrl: "http://127.0.0.1:5000/callback",
+    }),
+    openExternalURL: async () => {},
+    mcpOAuthWait: () =>
+      new Promise((_resolve, reject) => {
+        rejectWait = reject;
+      }),
+    mcpOAuthComplete: () =>
+      new Promise((_resolve, reject) => {
+        rejectComplete = reject;
+      }),
+    mcpOAuthCancel: async (_sid, flowId) => {
+      cancels.push(flowId);
+    },
+  });
+
+  const container = new FakeElement("div");
+  await renderMCPAndToolsTab(container, "sess-1", "mcp");
+  findButton(container, "Sign In").click();
+  await flushMicrotasks(16);
+
+  const dlg = body.findAll((n) => n.tagName === "DIALOG").at(0);
+  assert.ok(dlg, "expected OAuth modal");
+  const openBtn = findById(dlg, "mcp-oauth-open-btn");
+  const copyBtn = findById(dlg, "mcp-oauth-copy-btn");
+  const cbInput = findById(dlg, "mcp-oauth-callback-input");
+  const completeBtn = findById(dlg, "mcp-oauth-complete-btn");
+  const cancelBtn = findById(dlg, "mcp-oauth-cancel-btn");
+  assert.equal(completeBtn.disabled, false);
+
+  // Paste a callback, then fail the loopback wait while the paste is in flight.
+  cbInput.value = "http://127.0.0.1:5000/callback?code=c&state=s";
+  completeBtn.click();
+  await flushMicrotasks();
+  rejectWait(new Error("oauth flow expired"));
+  await flushMicrotasks(16);
+
+  assert.equal(openBtn.disabled, true);
+  assert.equal(copyBtn.disabled, true);
+  assert.equal(cbInput.disabled, true);
+  assert.equal(completeBtn.disabled, true);
+  assert.equal(cancelBtn.textContent, "Close");
+  const errorBox = dlg.findAll((n) => n.attrs.role === "alert").at(0);
+  assert.match(errorBox.textContent, /oauth flow expired/);
+
+  // The in-flight paste failing afterwards must not re-enable Complete.
+  rejectComplete(new Error("unknown flow"));
+  await flushMicrotasks(16);
+  assert.equal(completeBtn.disabled, true, "settled flow keeps Complete disabled");
+  assert.equal(completeBtn.textContent, "Complete Sign-In");
+
+  // Close dismisses without cancelling a flow the daemon already dropped.
+  cancelBtn.click();
+  assert.equal(dlg.open, false);
+  assert.deepEqual(cancels, []);
+});
+
+test("Tools Inventory shows auth_required servers as Needs Sign-In with a link to MCP management", async (t) => {
+  let mcpListCalls = 0;
+  installMCPFakes(t, {
+    toolsList: async () => ({
+      builtins: [],
+      servers: [
+        {
+          server: "clickup",
+          status: "auth_required",
+          err: "mcp oauth sign-in required",
+          scope: "global",
+          tools: [],
+        },
+        {
+          server: "fs",
+          status: "connected",
+          scope: "global",
+          tools: [{ name: "read_file", wireName: "mcp__fs__read_file", enabled: true, readOnly: true }],
+        },
+        {
+          server: "broken",
+          status: "error",
+          err: "connection refused",
+          scope: "global",
+          tools: [],
+        },
+      ],
+    }),
+    mcpList: async () => {
+      mcpListCalls += 1;
+      return { projectAvailable: false, servers: [] };
+    },
+  });
+
+  const container = new FakeElement("div");
+  await renderMCPAndToolsTab(container, "sess-1", "tools");
+
+  const signInBadge = container.findAll((n) => n.textContent === "Needs Sign-In").at(0);
+  assert.ok(signInBadge, "expected Needs Sign-In badge");
+  assert.equal(signInBadge.classList.contains("text-bg-warning"), true);
+  assert.equal(
+    container.findAll((n) => n.textContent === "auth_required").length,
+    0,
+    "raw auth_required status must not be shown",
+  );
+  assert.equal(
+    container.findAll((n) => n.textContent === "mcp oauth sign-in required").length,
+    0,
+    "raw auth error must not be shown as a red alert",
+  );
+  const warnCallouts = container.findAll((n) => n.classList.contains("alert-warning"));
+  assert.equal(warnCallouts.length, 1);
+
+  // Other statuses keep their raw badge and red error alert.
+  assert.ok(container.findAll((n) => n.textContent === "connected").length > 0);
+  const dangerAlert = container.findAll((n) => n.classList.contains("alert-danger")).at(0);
+  assert.equal(dangerAlert?.textContent, "connection refused");
+
+  // The callout button routes to MCP server management.
+  const manageBtn = warnCallouts[0].findAll((n) => n.tagName === "BUTTON").at(0);
+  assert.ok(manageBtn, "expected a button in the sign-in callout");
+  manageBtn.click();
+  await flushMicrotasks(16);
+  assert.equal(mcpListCalls, 1, "callout button must open the MCP Servers sub-tab");
+});

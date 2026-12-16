@@ -118,28 +118,8 @@ func (m Model) serverList() overlay.List {
 	}
 	for i, srv := range m.servers {
 		label := srv.Name
-		meta := []string{}
-		if srv.Transport != "" {
-			meta = append(meta, srv.Transport)
-		}
-		if srv.Disabled {
-			meta = append(meta, "disabled")
-		} else if srv.Status == "auth_required" {
-			meta = append(meta, "sign-in required")
-		} else if srv.Status != "" {
-			meta = append(meta, srv.Status)
-		}
-		if srv.HasOAuthToken {
-			meta = append(meta, "oauth")
-		}
-		if srv.ToolCount > 0 {
-			meta = append(meta, fmt.Sprintf("%d tools", srv.ToolCount))
-		}
-		if !srv.Editable {
-			meta = append(meta, srv.Source)
-		}
-		if len(meta) > 0 {
-			label += dim.Render("  — " + strings.Join(meta, ", "))
+		if meta := m.serverMeta(srv); meta != "" {
+			label += dim.Render("  — ") + meta
 		}
 		rows = append(rows, m.renderRow(label, i == m.listCursor))
 	}
@@ -149,6 +129,35 @@ func (m Model) serverList() overlay.List {
 		Foot:   overlay.Foot(m.th, m.info, m.errMsg, "↑/↓ move • Enter edit • a add • o sign in • O sign out • x remove • d disable • r reload • t tools • Esc close"),
 		Cursor: m.listCursor,
 	}
+}
+
+// serverMeta renders the comma-separated tags after a server name. Each tag
+// is styled on its own so "sign-in required" can use the warning style: it is
+// the one state that needs the user to act, and dim text hides it.
+func (m Model) serverMeta(srv ServerEntry) string {
+	dim := m.th.Dim
+	var tags []string
+	if srv.Transport != "" {
+		tags = append(tags, dim.Render(srv.Transport))
+	}
+	switch {
+	case srv.Disabled:
+		tags = append(tags, dim.Render("disabled"))
+	case srv.Status == "auth_required":
+		tags = append(tags, m.th.Warning.Render("sign-in required"))
+	case srv.Status != "":
+		tags = append(tags, dim.Render(srv.Status))
+	}
+	if srv.HasOAuthToken {
+		tags = append(tags, dim.Render("oauth"))
+	}
+	if srv.ToolCount > 0 {
+		tags = append(tags, dim.Render(fmt.Sprintf("%d tools", srv.ToolCount)))
+	}
+	if !srv.Editable {
+		tags = append(tags, dim.Render(srv.Source))
+	}
+	return strings.Join(tags, dim.Render(", "))
 }
 
 func (m Model) formList() overlay.List {
@@ -195,7 +204,9 @@ func (m Model) fieldLabel(id fieldID) string {
 	case fOAuthClientID:
 		return "OAuth client ID (optional): " + m.valueOrPlaceholder(derefOpt(m.form.OAuthClientID))
 	case fOAuthClientSecret:
-		return "OAuth client secret (optional): " + m.secretPlaceholder(m.form.OAuthClientSecret)
+		return "OAuth client secret (optional): " + m.clientSecretPlaceholder()
+	case fClearOAuthSecret:
+		return "Remove stored client secret: " + boolLabel(m.form.ClearOAuthClientSecret)
 	case fOAuthScopes:
 		return "OAuth scopes (optional): " + m.valueOrPlaceholder(derefOpt(m.form.OAuthScopes))
 	case fOAuthRedirectPort:
@@ -236,6 +247,22 @@ func (m Model) secretPlaceholder(v string) string {
 	return m.th.Dim.Render("(set — write-only)")
 }
 
+// clientSecretPlaceholder describes the client secret row. Unlike the bearer
+// row it knows whether a secret is already stored (storedClientSecret), so it
+// can tell the user that leaving the field empty keeps it.
+func (m Model) clientSecretPlaceholder() string {
+	switch {
+	case strings.TrimSpace(m.form.OAuthClientSecret) != "":
+		return m.secretPlaceholder(m.form.OAuthClientSecret)
+	case m.form.ClearOAuthClientSecret:
+		return m.th.Dim.Render("(removed on save)")
+	case m.storedClientSecret:
+		return m.th.Dim.Render("(stored in keychain, leave empty to keep)")
+	default:
+		return m.secretPlaceholder("")
+	}
+}
+
 func boolLabel(v bool) string {
 	if v {
 		return "yes"
@@ -265,6 +292,9 @@ func (m Model) fieldEditLabel() string {
 	case fOAuthClientID:
 		return "Pre-registered OAuth Client ID (leave empty for Dynamic Client Registration):"
 	case fOAuthClientSecret:
+		if m.storedClientSecret {
+			return "OAuth client secret (stored in keychain, leave empty to keep):"
+		}
 		return "OAuth Client Secret (stored in keychain, not settings.json):"
 	case fOAuthScopes:
 		return "Space- or comma-separated OAuth scopes (leave empty for server defaults):"

@@ -60,6 +60,9 @@ func isSecretField(key, parentPath string) bool {
 	if strings.EqualFold(key, "apiKeyEnvVar") {
 		return false
 	}
+	if isMCPOAuthPath(parentPath) && IsMCPOAuthSecretKey(key) {
+		return true
+	}
 	if !isForbiddenSecretKey(key) {
 		return false
 	}
@@ -76,6 +79,27 @@ func isForbiddenSecretKey(key string) bool {
 	default:
 		return false
 	}
+}
+
+// mcpServersPathPrefix and mcpOAuthPathSuffix bracket the dotted path of an
+// mcpServers.<name>.oauth object. Server names may themselves contain dots,
+// so the match is prefix/suffix rather than an exact segment count.
+const (
+	mcpServersPathPrefix = "mcpServers."
+	mcpOAuthPathSuffix   = ".oauth"
+)
+
+// isMCPOAuthPath reports whether parentPath is an mcpServers.<name>.oauth
+// object. OAuth client secrets are only meaningful there, and scoping the
+// check avoids stripping unrelated "clientSecret" keys elsewhere in settings.
+func isMCPOAuthPath(parentPath string) bool {
+	// encoding/json matches the "oauth" field case-insensitively, so an
+	// "OAuth" object decodes into MCPServerConfig.OAuth and must be scanned too.
+	if len(parentPath) <= len(mcpServersPathPrefix)+len(mcpOAuthPathSuffix) {
+		return false
+	}
+	return strings.HasPrefix(parentPath, mcpServersPathPrefix) &&
+		strings.EqualFold(parentPath[len(parentPath)-len(mcpOAuthPathSuffix):], mcpOAuthPathSuffix)
 }
 
 func joinPath(base, key string) string {

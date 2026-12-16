@@ -81,6 +81,17 @@ func TestConfigFromFormKeepsEnvForStdio(t *testing.T) {
 
 func testMCPDialogDeps(t *testing.T) (mcpdialog.Deps, *config.Documents, []string) {
 	t.Helper()
+	return testMCPDialogDepsWithStores(t, nil)
+}
+
+// testMCPDialogDepsWithStores is testMCPDialogDeps with an optional wrap hook
+// that lets a test interpose on a service's in-memory store (for example to
+// inject Set failures) without touching the real keychain.
+func testMCPDialogDepsWithStores(
+	t *testing.T,
+	wrap func(service string, store *memoryCredStore) credentials.Store,
+) (mcpdialog.Deps, *config.Documents, []string) {
+	t.Helper()
 	t.Cleanup(credentials.LockTestGlobals())
 
 	stores := map[string]*memoryCredStore{}
@@ -90,6 +101,9 @@ func testMCPDialogDeps(t *testing.T) (mcpdialog.Deps, *config.Documents, []strin
 		defer mu.Unlock()
 		if stores[service] == nil {
 			stores[service] = &memoryCredStore{values: map[string]string{}}
+		}
+		if wrap != nil {
+			return wrap(service, stores[service])
 		}
 		return stores[service]
 	})

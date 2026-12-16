@@ -89,8 +89,16 @@ type ServerForm struct {
 
 // Deps performs the settings and credential side effects the wizard needs.
 type Deps interface {
-	// ListServers returns every configured server (settings + extension).
+	// ListServers returns every configured server (settings + extension),
+	// including HasOAuthToken and HasOAuthClientSecret. It probes the OS
+	// keychain, which can block for seconds, so the dialog only calls it
+	// from a tea.Cmd goroutine.
 	ListServers() []ServerEntry
+	// ListServersNoKeychain returns the same list from in-memory settings
+	// and MCP runtime state without credential probes (HasOAuthToken and
+	// HasOAuthClientSecret are always false). It is cheap enough to call
+	// from Update, which must never block.
+	ListServersNoKeychain() []ServerEntry
 	// GetServer returns the editable form for a server, or ok=false if absent.
 	GetServer(name string) (ServerForm, bool)
 	// SaveServer adds or replaces a server into the specified scope.

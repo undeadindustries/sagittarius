@@ -301,8 +301,7 @@ type ServerToolInventory struct {
 // with no tools. The manager lock is released before any network I/O.
 func (m *Manager) ToolInventory(ctx context.Context) []ServerToolInventory {
 	m.mu.Lock()
-	states := make([]ServerState, len(m.states))
-	copy(states, m.states)
+	states := m.liveStatesLocked()
 	clients := make(map[string]*Client, len(m.clients))
 	for name, client := range m.clients {
 		clients[name] = client
@@ -324,6 +323,11 @@ func (m *Manager) ToolInventory(ctx context.Context) []ServerToolInventory {
 				all, err := client.ListAllTools(gctx)
 				if err != nil {
 					inv.Err = err.Error()
+					// An expired or revoked token must read as "sign in
+					// required" so the UI offers sign-in, not a generic error.
+					if errors.Is(err, ErrOAuthAuthorizationRequired) {
+						inv.Status = ServerAuthRequired
+					}
 				} else {
 					infos := toolInfos(st.Name, all, st.Config)
 					sort.Slice(infos, func(a, b int) bool {
@@ -377,11 +381,34 @@ func toolInfos(server string, tools []*sdkmcp.Tool, cfg ServerConfig) []ToolInfo
 func (m *Manager) States() []ServerState {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	out := make([]ServerState, len(m.states))
-	copy(out, m.states)
+	out := m.liveStatesLocked()
 	sort.Slice(out, func(i, j int) bool {
 		return out[i].Name < out[j].Name
 	})
+	return out
+}
+
+// liveStatesLocked copies the Reload-time states and overlays OAuth failures
+// that clients observed afterwards. A token that expires or is revoked
+// mid-session flips the Client to ServerAuthRequired on the next
+// CallTool/ListAllTools; without the overlay the UI would keep reporting
+// "connected" and never offer sign-in until the next reload. Only the
+// auth-required transition is overlaid: other per-call errors are transient
+// and do not change connection status. The caller must hold m.mu (lock order
+// m.mu then Client.mu; Client never takes m.mu).
+func (m *Manager) liveStatesLocked() []ServerState {
+	out := make([]ServerState, len(m.states))
+	copy(out, m.states)
+	for i := range out {
+		client := m.clients[out[i].Name]
+		if client == nil || out[i].Status != ServerConnected {
+			continue
+		}
+		if live := client.State(0); live.Status == ServerAuthRequired {
+			out[i].Status = ServerAuthRequired
+			out[i].LastError = live.LastError
+		}
+	}
 	return out
 }
 

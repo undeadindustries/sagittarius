@@ -5,7 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	neturl "net/url"
 	"os"
 	"os/exec"
 	"slices"
@@ -154,7 +156,11 @@ func buildHTTPTransport(ctx context.Context, cfg ServerConfig, url string, baseE
 		return nil, fmt.Errorf("server %q: %w", cfg.Name, err)
 	}
 	hasStaticAuth := hasHeaderCaseInsensitive(headers, "Authorization")
-	baseRT := http.RoundTripper(headerRoundTripper{base: http.DefaultTransport, headers: headers})
+	// Configured headers (static bearer, API keys) are scoped to the MCP
+	// server's own origin. Token refresh and SSE message endpoints may live on
+	// other origins, and a malicious or compromised metadata document must not
+	// be able to harvest the server's credentials.
+	baseRT := http.RoundTripper(newOriginHeaderRoundTripper(http.DefaultTransport, headers, url))
 
 	var oauthHandler *silentOAuthHandler
 	if !hasStaticAuth {
@@ -182,24 +188,28 @@ func buildHTTPTransport(ctx context.Context, cfg ServerConfig, url string, baseE
 		Transport: baseRT,
 	}
 
-	switch strings.ToLower(strings.TrimSpace(cfg.Type)) {
-	case "sse":
+	if isSSETransport(cfg.Type, url) {
 		return &sdkmcp.SSEClientTransport{Endpoint: url, HTTPClient: sseClient}, nil
-	case "http", "":
-		if strings.EqualFold(cfg.Type, "") && strings.Contains(strings.ToLower(url), "/sse") {
-			return &sdkmcp.SSEClientTransport{Endpoint: url, HTTPClient: sseClient}, nil
-		}
-		t := &sdkmcp.StreamableClientTransport{Endpoint: url, HTTPClient: streamableClient}
-		if oauthHandler != nil {
-			t.OAuthHandler = oauthHandler
-		}
-		return t, nil
+	}
+	t := &sdkmcp.StreamableClientTransport{Endpoint: url, HTTPClient: streamableClient}
+	if oauthHandler != nil {
+		t.OAuthHandler = oauthHandler
+	}
+	return t, nil
+}
+
+// isSSETransport reports whether a URL-based server speaks the legacy
+// HTTP+SSE transport. Transport selection and the OAuth challenge probe must
+// agree: probing an SSE endpoint with a Streamable HTTP POST commonly yields
+// 404/405 without a WWW-Authenticate challenge.
+func isSSETransport(transportType, endpointURL string) bool {
+	switch strings.ToLower(strings.TrimSpace(transportType)) {
+	case "sse":
+		return true
+	case "":
+		return strings.Contains(strings.ToLower(endpointURL), "/sse")
 	default:
-		t := &sdkmcp.StreamableClientTransport{Endpoint: url, HTTPClient: streamableClient}
-		if oauthHandler != nil {
-			t.OAuthHandler = oauthHandler
-		}
-		return t, nil
+		return false
 	}
 }
 
@@ -212,9 +222,22 @@ func hasHeaderCaseInsensitive(headers map[string]string, target string) bool {
 	return false
 }
 
+// headerRoundTripper attaches the server's configured headers only to
+// requests addressed to the MCP server's own origin. The same HTTP client is
+// reused for OAuth discovery, token, and registration endpoints that may be
+// hosted elsewhere; sending Authorization or API-key headers there would hand
+// the server's credentials to a third party.
 type headerRoundTripper struct {
 	base    http.RoundTripper
 	headers map[string]string
+	// origin is the canonical scheme://host:port of the MCP server. An empty
+	// origin never matches, so an unparseable server URL fails closed.
+	origin string
+}
+
+// newOriginHeaderRoundTripper scopes headers to serverURL's origin.
+func newOriginHeaderRoundTripper(base http.RoundTripper, headers map[string]string, serverURL string) headerRoundTripper {
+	return headerRoundTripper{base: base, headers: headers, origin: endpointOrigin(serverURL)}
 }
 
 func (h headerRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
@@ -222,7 +245,7 @@ func (h headerRoundTripper) RoundTrip(req *http.Request) (*http.Response, error)
 	if base == nil {
 		base = http.DefaultTransport
 	}
-	if len(h.headers) == 0 {
+	if len(h.headers) == 0 || !h.sameOrigin(req.URL) {
 		return base.RoundTrip(req)
 	}
 	cloned := req.Clone(req.Context())
@@ -230,6 +253,45 @@ func (h headerRoundTripper) RoundTrip(req *http.Request) (*http.Response, error)
 		cloned.Header.Set(k, v)
 	}
 	return base.RoundTrip(cloned)
+}
+
+// sameOrigin reports whether u shares the configured server origin.
+func (h headerRoundTripper) sameOrigin(u *neturl.URL) bool {
+	return h.origin != "" && urlOrigin(u) == h.origin
+}
+
+// endpointOrigin returns the canonical origin of raw, or "" when raw is not
+// an absolute http(s) URL.
+func endpointOrigin(raw string) string {
+	u, err := neturl.Parse(strings.TrimSpace(raw))
+	if err != nil {
+		return ""
+	}
+	return urlOrigin(u)
+}
+
+// urlOrigin canonicalizes scheme, host, and port (RFC 6454) so
+// "https://Example.com" and "https://example.com:443" compare equal while a
+// different port or scheme does not.
+func urlOrigin(u *neturl.URL) string {
+	if u == nil || u.Host == "" {
+		return ""
+	}
+	scheme := strings.ToLower(u.Scheme)
+	port := u.Port()
+	if port == "" {
+		switch scheme {
+		case "https":
+			port = "443"
+		case "http":
+			port = "80"
+		default:
+			return ""
+		}
+	} else if scheme != "https" && scheme != "http" {
+		return ""
+	}
+	return scheme + "://" + net.JoinHostPort(strings.ToLower(u.Hostname()), port)
 }
 
 func flattenEnv(env map[string]string) []string {

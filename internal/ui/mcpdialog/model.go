@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
+	"sync/atomic"
 
 	"github.com/charmbracelet/bubbles/spinner"
 	"github.com/charmbracelet/bubbles/textinput"
@@ -42,6 +44,7 @@ const (
 	fReadOnlyTools
 	fOAuthClientID
 	fOAuthClientSecret
+	fClearOAuthSecret
 	fOAuthScopes
 	fOAuthRedirectPort
 	fOAuthClientMetadataURL
@@ -77,6 +80,9 @@ type Model struct {
 	screen     screen
 	servers    []ServerEntry
 	listCursor int
+	// listToken identifies the only server-list refresh whose result may
+	// still be applied; see nextListToken.
+	listToken uint64
 
 	// form state
 	adding       bool
@@ -84,6 +90,11 @@ type Model struct {
 	form         ServerForm
 	fields       []fieldID
 	fieldCursor  int
+	// storedClientSecret records that the server being edited already has
+	// an OAuth client secret in the keychain. ServerForm never carries the
+	// secret itself (write-only), so this flag is the only way the form can
+	// say "leave empty to keep" and offer the remove toggle.
+	storedClientSecret bool
 
 	// scopeSel is shown under the add/edit form title.
 	scopeSel scopedialog.ScopeSelector
@@ -111,15 +122,35 @@ type Model struct {
 	spin      spinner.Model
 }
 
+// Async result messages that change server state carry entries: the full
+// server list (including keychain-derived flags) computed inside the command
+// goroutine after the action finished. Update installs it without touching
+// the keychain. entries is nil when the action failed.
+
 type saveResultMsg struct {
-	err    error
-	adding bool
-	name   string
+	err     error
+	adding  bool
+	name    string
+	entries []ServerEntry
 }
 
 type reloadResultMsg struct {
-	err    error
-	status string
+	err     error
+	status  string
+	entries []ServerEntry
+}
+
+type removeResultMsg struct {
+	name    string
+	err     error
+	entries []ServerEntry
+}
+
+type disableResultMsg struct {
+	name     string
+	disabled bool
+	err      error
+	entries  []ServerEntry
 }
 
 type oauthStartResultMsg struct {
@@ -131,19 +162,26 @@ type oauthWaitResultMsg struct {
 	flowID     string
 	serverName string
 	err        error
+	entries    []ServerEntry
 }
 
 type oauthCompleteResultMsg struct {
 	flowID     string
 	serverName string
 	err        error
+	entries    []ServerEntry
 }
 
+// oauthBrowserMsg and oauthCopyMsg carry the flow they were issued for so a
+// late result from a cancelled or finished flow cannot overwrite the status
+// line of a newer one.
 type oauthBrowserMsg struct {
-	err error
+	flowID string
+	err    error
 }
 
 type oauthCopyMsg struct {
+	flowID string
 	notice string
 	err    error
 }
@@ -151,10 +189,29 @@ type oauthCopyMsg struct {
 type oauthLogoutResultMsg struct {
 	serverName string
 	err        error
+	entries    []ServerEntry
 }
 
-// New constructs the MCP server wizard.
-func New(ctx context.Context, deps Deps) Model {
+// serversLoadedMsg delivers a background ListServers result. token must match
+// Model.listToken or the result is stale and dropped.
+type serversLoadedMsg struct {
+	token   uint64
+	entries []ServerEntry
+}
+
+// listTokenSeq is process-wide rather than per Model so a refresh launched by
+// a dialog that was closed and reopened can never match the new instance's
+// token.
+var listTokenSeq atomic.Uint64
+
+// nextListToken returns a fresh, never-reused refresh token.
+func nextListToken() uint64 { return listTokenSeq.Add(1) }
+
+// New constructs the MCP server wizard. The first frame uses the in-memory
+// server list because ListServers probes the OS keychain, which can block for
+// seconds on a locked keyring. The returned command loads the full list off
+// the Update goroutine; the caller must run it.
+func New(ctx context.Context, deps Deps) (Model, tea.Cmd) {
 	m := Model{
 		deps:     deps,
 		ctx:      ctx,
@@ -163,8 +220,92 @@ func New(ctx context.Context, deps Deps) Model {
 		spin:     newDialogSpinner(theme.Default()),
 		scopeSel: scopedialog.NewScopeSelectorFor(config.ScopeProject, deps.ProjectAvailable()),
 	}
-	m.servers = deps.ListServers()
-	return m
+	m.servers = deps.ListServersNoKeychain()
+	cmd := m.scheduleRefresh()
+	return m, cmd
+}
+
+// scheduleRefresh returns a command that loads the full server list in the
+// background. It rotates listToken so any refresh already in flight is
+// treated as stale when it lands.
+func (m *Model) scheduleRefresh() tea.Cmd {
+	m.listToken = nextListToken()
+	return listServersCmd(m.deps, m.listToken)
+}
+
+func listServersCmd(deps Deps, token uint64) tea.Cmd {
+	return func() tea.Msg {
+		return serversLoadedMsg{token: token, entries: deps.ListServers()}
+	}
+}
+
+// applyServers installs a list computed after an action completed. A refresh
+// still in flight may have sampled state from before that action, so its
+// token is invalidated.
+func (m *Model) applyServers(entries []ServerEntry) {
+	m.listToken = nextListToken()
+	m.servers = entries
+	m.clampListCursor()
+}
+
+// refreshFromMemory re-reads the in-memory server list for synchronous user
+// actions and schedules a background keychain refresh. Credential flags from
+// the previous list are carried over so the "oauth" badge does not flicker
+// off until the refresh lands.
+func (m *Model) refreshFromMemory() tea.Cmd {
+	m.servers = carryCredentialFlags(m.deps.ListServersNoKeychain(), m.servers)
+	m.clampListCursor()
+	return m.scheduleRefresh()
+}
+
+// carryCredentialFlags returns a copy of fresh with HasOAuthToken and
+// HasOAuthClientSecret copied from same-named entries in prev.
+func carryCredentialFlags(fresh, prev []ServerEntry) []ServerEntry {
+	out := slices.Clone(fresh)
+	if len(prev) == 0 {
+		return out
+	}
+	byName := make(map[string]ServerEntry, len(prev))
+	for _, e := range prev {
+		byName[e.Name] = e
+	}
+	for i := range out {
+		if old, ok := byName[out[i].Name]; ok {
+			out[i].HasOAuthToken = old.HasOAuthToken
+			out[i].HasOAuthClientSecret = old.HasOAuthClientSecret
+		}
+	}
+	return out
+}
+
+func (m *Model) clampListCursor() {
+	if m.listCursor >= len(m.servers) {
+		m.listCursor = max(len(m.servers)-1, 0)
+	}
+	if m.listCursor < 0 {
+		m.listCursor = 0
+	}
+}
+
+// handleServersLoaded applies a background refresh unless a newer refresh or
+// action result superseded it. When the edit form is open it also picks up
+// the stored-client-secret flag, which the first in-memory list cannot know.
+func (m Model) handleServersLoaded(msg serversLoadedMsg) (Model, tea.Cmd) {
+	if msg.token != m.listToken {
+		return m, nil
+	}
+	m.servers = msg.entries
+	m.clampListCursor()
+	if !m.adding && (m.screen == screenForm || m.screen == screenField) {
+		for _, srv := range m.servers {
+			if srv.Name == m.originalName {
+				m.storedClientSecret = srv.HasOAuthClientSecret
+				m.rebuildFields()
+				break
+			}
+		}
+	}
+	return m, nil
 }
 
 // WithCopyFn configures a terminal-aware clipboard helper (local clipboard +
@@ -210,10 +351,16 @@ func (m Model) Update(msg tea.Msg) (Model, tea.Cmd) {
 		var cmd tea.Cmd
 		m.spin, cmd = m.spin.Update(msg)
 		return m, cmd
+	case serversLoadedMsg:
+		return m.handleServersLoaded(msg)
 	case saveResultMsg:
 		return m.handleSaveResult(msg)
 	case reloadResultMsg:
 		return m.handleReloadResult(msg)
+	case removeResultMsg:
+		return m.handleRemoveResult(msg)
+	case disableResultMsg:
+		return m.handleDisableResult(msg)
 	case oauthStartResultMsg:
 		return m.handleOAuthStartResult(msg)
 	case oauthWaitResultMsg:
@@ -221,32 +368,11 @@ func (m Model) Update(msg tea.Msg) (Model, tea.Cmd) {
 	case oauthCompleteResultMsg:
 		return m.handleOAuthCompleteResult(msg)
 	case oauthBrowserMsg:
-		if errors.Is(msg.err, ErrBrowserUnavailable) {
-			m.info = "Copy or open the link below in your browser, then press p to paste the callback URL."
-		} else if msg.err != nil {
-			m.info = "Could not open browser automatically (" + msg.err.Error() + ") — press c to copy the link."
-		} else {
-			m.info = "Opened authorization page in your browser."
-		}
-		return m, nil
+		return m.handleOAuthBrowser(msg)
 	case oauthCopyMsg:
-		if msg.err != nil {
-			m.errMsg = "Clipboard copy failed: " + msg.err.Error()
-		} else {
-			m.errMsg = ""
-			m.info = msg.notice
-		}
-		return m, nil
+		return m.handleOAuthCopy(msg)
 	case oauthLogoutResultMsg:
-		m.reloading = false
-		if msg.err != nil {
-			m.errMsg = msg.err.Error()
-			return m, nil
-		}
-		m.errMsg = ""
-		m.info = fmt.Sprintf("Signed out of %s.", msg.serverName)
-		m.servers = m.deps.ListServers()
-		return m, nil
+		return m.handleLogoutResult(msg)
 	}
 
 	if m.busy() {
@@ -360,17 +486,23 @@ func startOAuthCmd(ctx context.Context, deps Deps, name string) tea.Cmd {
 	}
 }
 
+// waitOAuthCmd lists servers after the flow ends on success and failure
+// alike: either way the server's auth state may have changed.
 func waitOAuthCmd(ctx context.Context, deps Deps, flowID, serverName string) tea.Cmd {
 	return func() tea.Msg {
 		err := deps.WaitOAuth(ctx, flowID)
-		return oauthWaitResultMsg{flowID: flowID, serverName: serverName, err: err}
+		return oauthWaitResultMsg{flowID: flowID, serverName: serverName, err: err, entries: deps.ListServers()}
 	}
 }
 
 func completeOAuthCmd(ctx context.Context, deps Deps, flowID, serverName, callbackURL string) tea.Cmd {
 	return func() tea.Msg {
 		err := deps.CompleteOAuth(ctx, flowID, callbackURL)
-		return oauthCompleteResultMsg{flowID: flowID, serverName: serverName, err: err}
+		msg := oauthCompleteResultMsg{flowID: flowID, serverName: serverName, err: err}
+		if err == nil {
+			msg.entries = deps.ListServers()
+		}
+		return msg
 	}
 }
 
@@ -381,30 +513,84 @@ func cancelOAuthCmd(deps Deps, flowID string) tea.Cmd {
 	}
 }
 
-func openBrowserCmd(deps Deps, rawURL string) tea.Cmd {
+func openBrowserCmd(deps Deps, flowID, rawURL string) tea.Cmd {
 	return func() tea.Msg {
-		return oauthBrowserMsg{err: deps.OpenBrowser(rawURL)}
+		return oauthBrowserMsg{flowID: flowID, err: deps.OpenBrowser(rawURL)}
 	}
 }
 
-func copyURLCmd(copyFn func(string) (string, error), text string) tea.Cmd {
+func copyURLCmd(copyFn func(string) (string, error), flowID, text string) tea.Cmd {
 	return func() tea.Msg {
 		if copyFn != nil {
 			notice, err := copyFn(text)
-			return oauthCopyMsg{notice: notice, err: err}
+			return oauthCopyMsg{flowID: flowID, notice: notice, err: err}
 		}
 		if err := clipboard.Copy(text); err != nil {
-			return oauthCopyMsg{err: err}
+			return oauthCopyMsg{flowID: flowID, err: err}
 		}
-		return oauthCopyMsg{notice: "Copied authorization URL to clipboard."}
+		return oauthCopyMsg{flowID: flowID, notice: "Copied authorization URL to clipboard."}
 	}
 }
 
 func logoutOAuthCmd(ctx context.Context, deps Deps, name string) tea.Cmd {
 	return func() tea.Msg {
 		err := deps.LogoutOAuth(ctx, name)
-		return oauthLogoutResultMsg{serverName: name, err: err}
+		msg := oauthLogoutResultMsg{serverName: name, err: err}
+		if err == nil {
+			msg.entries = deps.ListServers()
+		}
+		return msg
 	}
+}
+
+// isCurrentFlow reports whether a browser/copy result belongs to the flow the
+// user is looking at. Results for other flows, or arriving after the user left
+// the OAuth screens, are stale.
+func (m Model) isCurrentFlow(flowID string) bool {
+	if flowID == "" || flowID != m.oauthFlow.FlowID {
+		return false
+	}
+	return m.screen == screenOAuth || m.screen == screenOAuthPaste
+}
+
+func (m Model) handleOAuthBrowser(msg oauthBrowserMsg) (Model, tea.Cmd) {
+	if !m.isCurrentFlow(msg.flowID) {
+		return m, nil
+	}
+	switch {
+	case errors.Is(msg.err, ErrBrowserUnavailable):
+		m.info = "Copy or open the link below in your browser, then press p to paste the callback URL."
+	case msg.err != nil:
+		m.info = "Could not open browser automatically (" + msg.err.Error() + "). Press c to copy the link."
+	default:
+		m.info = "Opened authorization page in your browser."
+	}
+	return m, nil
+}
+
+func (m Model) handleOAuthCopy(msg oauthCopyMsg) (Model, tea.Cmd) {
+	if !m.isCurrentFlow(msg.flowID) {
+		return m, nil
+	}
+	if msg.err != nil {
+		m.errMsg = "Clipboard copy failed: " + msg.err.Error()
+		return m, nil
+	}
+	m.errMsg = ""
+	m.info = msg.notice
+	return m, nil
+}
+
+func (m Model) handleLogoutResult(msg oauthLogoutResultMsg) (Model, tea.Cmd) {
+	m.reloading = false
+	if msg.err != nil {
+		m.errMsg = msg.err.Error()
+		return m, nil
+	}
+	m.errMsg = ""
+	m.info = fmt.Sprintf("Signed out of %s.", msg.serverName)
+	m.applyServers(msg.entries)
+	return m, nil
 }
 
 func (m Model) handleOAuthStartResult(msg oauthStartResultMsg) (Model, tea.Cmd) {
@@ -420,7 +606,7 @@ func (m Model) handleOAuthStartResult(msg oauthStartResultMsg) (Model, tea.Cmd) 
 	m.screen = screenOAuth
 	return m, tea.Batch(
 		m.spin.Tick,
-		openBrowserCmd(m.deps, msg.info.AuthURL),
+		openBrowserCmd(m.deps, msg.info.FlowID, msg.info.AuthURL),
 		waitOAuthCmd(m.ctx, m.deps, msg.info.FlowID, msg.info.ServerName),
 	)
 }
@@ -432,9 +618,11 @@ func (m Model) handleOAuthWaitResult(msg oauthWaitResultMsg) (Model, tea.Cmd) {
 	m.waitingOAuth = false
 	m.completingOAuth = false
 	m.oauthFlow = OAuthStartInfo{}
-	m.servers = m.deps.ListServers()
+	m.applyServers(msg.entries)
 	m.screen = screenList
 	if msg.err != nil {
+		// Drop the browser hint left over from the flow; it no longer applies.
+		m.info = ""
 		m.errMsg = msg.err.Error()
 		return m, nil
 	}
@@ -458,7 +646,7 @@ func (m Model) handleOAuthCompleteResult(msg oauthCompleteResultMsg) (Model, tea
 	}
 	m.waitingOAuth = false
 	m.oauthFlow = OAuthStartInfo{}
-	m.servers = m.deps.ListServers()
+	m.applyServers(msg.entries)
 	m.screen = screenList
 	m.errMsg = ""
 	m.info = m.signedInSummary(msg.serverName)
@@ -493,9 +681,9 @@ func (m Model) updateOAuth(key tea.KeyMsg) (Model, tea.Cmd) {
 		}
 		return m, nil
 	case "o":
-		return m, openBrowserCmd(m.deps, m.oauthFlow.AuthURL)
+		return m, openBrowserCmd(m.deps, m.oauthFlow.FlowID, m.oauthFlow.AuthURL)
 	case "c":
-		return m, copyURLCmd(m.copyFn, m.oauthFlow.AuthURL)
+		return m, copyURLCmd(m.copyFn, m.oauthFlow.FlowID, m.oauthFlow.AuthURL)
 	case "p":
 		ti := textinput.New()
 		ti.CharLimit = 8192
@@ -523,7 +711,11 @@ func (m Model) updateOAuthPaste(msg tea.Msg) (Model, tea.Cmd) {
 				m.errMsg = "Paste the full callback URL from your browser address bar."
 				return m, nil
 			}
+			// Return to the OAuth screen so its view renders the
+			// "exchanging authorization code" spinner while the paste
+			// input would otherwise sit frozen behind busy().
 			m.completingOAuth = true
+			m.screen = screenOAuth
 			m.errMsg = ""
 			return m, tea.Batch(
 				m.spin.Tick,
@@ -540,6 +732,7 @@ func (m *Model) startAdd() {
 	m.adding = true
 	m.originalName = ""
 	m.form = ServerForm{Transport: TransportStdio}
+	m.storedClientSecret = false
 	m.fieldCursor = 0
 	m.errMsg = ""
 	m.info = ""
@@ -569,6 +762,7 @@ func (m Model) startEdit() (Model, tea.Cmd) {
 	m.adding = false
 	m.originalName = srv.Name
 	m.form = form
+	m.storedClientSecret = srv.HasOAuthClientSecret
 	m.fieldCursor = 0
 	m.errMsg = ""
 	m.info = ""
@@ -602,17 +796,41 @@ func (m Model) toggleDisabled() (Model, tea.Cmd) {
 		m.info = fmt.Sprintf("%s is provided by %s and cannot be changed here.", srv.Name, srv.Source)
 		return m, nil
 	}
-	if err := m.deps.SetDisabled(m.ctx, srv.Name, !srv.Disabled); err != nil {
-		m.errMsg = err.Error()
+	// SetDisabled writes settings and reconnects MCP servers, so it runs in a
+	// command behind the reconnect spinner rather than inline in Update.
+	m.reloading = true
+	m.errMsg = ""
+	m.info = ""
+	return m, tea.Batch(
+		m.spin.Tick,
+		setDisabledCmd(m.ctx, m.deps, srv.Name, !srv.Disabled),
+	)
+}
+
+func setDisabledCmd(ctx context.Context, deps Deps, name string, disabled bool) tea.Cmd {
+	return func() tea.Msg {
+		err := deps.SetDisabled(ctx, name, disabled)
+		msg := disableResultMsg{name: name, disabled: disabled, err: err}
+		if err == nil {
+			msg.entries = deps.ListServers()
+		}
+		return msg
+	}
+}
+
+func (m Model) handleDisableResult(msg disableResultMsg) (Model, tea.Cmd) {
+	m.reloading = false
+	if msg.err != nil {
+		m.errMsg = msg.err.Error()
 		return m, nil
 	}
 	state := "enabled"
-	if !srv.Disabled {
+	if msg.disabled {
 		state = "disabled"
 	}
-	m.info = fmt.Sprintf("%s %s.", srv.Name, state)
+	m.info = fmt.Sprintf("%s %s.", msg.name, state)
 	m.errMsg = ""
-	m.servers = m.deps.ListServers()
+	m.applyServers(msg.entries)
 	return m, nil
 }
 
@@ -631,7 +849,11 @@ func (m Model) reload() (Model, tea.Cmd) {
 func reloadServerCmd(ctx context.Context, deps Deps) tea.Cmd {
 	return func() tea.Msg {
 		status, err := deps.Reload(ctx)
-		return reloadResultMsg{err: err, status: status}
+		msg := reloadResultMsg{err: err, status: status}
+		if err == nil {
+			msg.entries = deps.ListServers()
+		}
+		return msg
 	}
 }
 
@@ -643,7 +865,7 @@ func (m Model) handleReloadResult(msg reloadResultMsg) (Model, tea.Cmd) {
 	}
 	m.info = msg.status
 	m.errMsg = ""
-	m.servers = m.deps.ListServers()
+	m.applyServers(msg.entries)
 	return m, nil
 }
 
@@ -664,8 +886,8 @@ func (m Model) updateForm(key tea.KeyMsg) (Model, tea.Cmd) {
 	switch key.String() {
 	case "esc":
 		m.screen = screenList
-		m.servers = m.deps.ListServers()
-		return m, nil
+		cmd := m.refreshFromMemory()
+		return m, cmd
 	case "up", "k":
 		m.fieldCursor = wrapDec(m.fieldCursor, len(m.fields))
 		return m, nil
@@ -709,6 +931,13 @@ func (m Model) activateField(keyStr string) (Model, tea.Cmd) {
 			m.form.Trust = !m.form.Trust
 		case fDisabled:
 			m.form.Disabled = !m.form.Disabled
+		case fClearOAuthSecret:
+			// Removing and replacing are mutually exclusive: the adapter
+			// stores a typed secret in preference to clearing.
+			m.form.ClearOAuthClientSecret = !m.form.ClearOAuthClientSecret
+			if m.form.ClearOAuthClientSecret {
+				m.form.OAuthClientSecret = ""
+			}
 		}
 		return m, nil
 	case kindAction:
@@ -737,7 +966,11 @@ func (m Model) save() (Model, tea.Cmd) {
 func saveServerCmd(ctx context.Context, deps Deps, originalName string, form ServerForm, adding bool, scope config.SettingScope) tea.Cmd {
 	return func() tea.Msg {
 		err := deps.SaveServer(ctx, originalName, form, scope)
-		return saveResultMsg{err: err, adding: adding, name: form.Name}
+		msg := saveResultMsg{err: err, adding: adding, name: form.Name}
+		if err == nil {
+			msg.entries = deps.ListServers()
+		}
+		return msg
 	}
 }
 
@@ -752,7 +985,7 @@ func (m Model) handleSaveResult(msg saveResultMsg) (Model, tea.Cmd) {
 		verb = "updated"
 	}
 	m.errMsg = ""
-	m.servers = m.deps.ListServers()
+	m.applyServers(msg.entries)
 	savedName := strings.TrimSpace(msg.name)
 	needsOAuth := false
 	for i, srv := range m.servers {
@@ -823,6 +1056,9 @@ func (m *Model) applyFieldValue(id fieldID, value string) {
 		m.form.OAuthClientID = &v
 	case fOAuthClientSecret:
 		m.form.OAuthClientSecret = value
+		if strings.TrimSpace(value) != "" {
+			m.form.ClearOAuthClientSecret = false
+		}
 	case fOAuthScopes:
 		v := value
 		m.form.OAuthScopes = &v
@@ -842,23 +1078,43 @@ func (m *Model) applyFieldValue(id fieldID, value string) {
 func (m Model) updateDelete(key tea.KeyMsg) (Model, tea.Cmd) {
 	switch key.String() {
 	case "y", "enter":
-		if err := m.deps.RemoveServer(m.ctx, m.deleteName); err != nil {
-			m.errMsg = err.Error()
-			m.screen = screenList
-			return m, nil
-		}
-		m.info = fmt.Sprintf("Removed %s.", m.deleteName)
+		// RemoveServer writes settings, deletes keychain entries, and
+		// reconnects MCP servers; run it off the Update goroutine.
+		m.reloading = true
 		m.errMsg = ""
-		m.servers = m.deps.ListServers()
-		if m.listCursor >= len(m.servers) {
-			m.listCursor = 0
-		}
+		m.info = ""
 		m.screen = screenList
-		return m, nil
+		return m, tea.Batch(
+			m.spin.Tick,
+			removeServerCmd(m.ctx, m.deps, m.deleteName),
+		)
 	case "esc", "n":
 		m.screen = screenList
 		return m, nil
 	}
+	return m, nil
+}
+
+func removeServerCmd(ctx context.Context, deps Deps, name string) tea.Cmd {
+	return func() tea.Msg {
+		err := deps.RemoveServer(ctx, name)
+		msg := removeResultMsg{name: name, err: err}
+		if err == nil {
+			msg.entries = deps.ListServers()
+		}
+		return msg
+	}
+}
+
+func (m Model) handleRemoveResult(msg removeResultMsg) (Model, tea.Cmd) {
+	m.reloading = false
+	if msg.err != nil {
+		m.errMsg = msg.err.Error()
+		return m, nil
+	}
+	m.info = fmt.Sprintf("Removed %s.", msg.name)
+	m.errMsg = ""
+	m.applyServers(msg.entries)
 	return m, nil
 }
 
@@ -873,6 +1129,12 @@ func (m *Model) rebuildFields() {
 			fBearer,
 			fOAuthClientID,
 			fOAuthClientSecret,
+		)
+		if m.offerClearClientSecret() {
+			fields = append(fields, fClearOAuthSecret)
+		}
+		fields = append(
+			fields,
 			fOAuthScopes,
 			fOAuthRedirectPort,
 			fOAuthClientMetadataURL,
@@ -887,9 +1149,23 @@ func (m *Model) rebuildFields() {
 	}
 	fields = append(fields, fReadOnlyTools, fTimeout, fDescription, fTrust, fDisabled, fSave)
 	m.fields = fields
+	if !slices.Contains(fields, fClearOAuthSecret) {
+		// Never submit a removal the user can no longer see on screen.
+		m.form.ClearOAuthClientSecret = false
+	}
 	if m.fieldCursor >= len(m.fields) {
 		m.fieldCursor = 0
 	}
+}
+
+// offerClearClientSecret reports whether the form should show the "remove
+// stored client secret" toggle: only when editing an HTTP/SSE server that
+// already has a secret in the keychain.
+func (m Model) offerClearClientSecret() bool {
+	if m.adding || !m.storedClientSecret {
+		return false
+	}
+	return m.form.Transport == TransportHTTP || m.form.Transport == TransportSSE
 }
 
 func (m Model) currentServer() (ServerEntry, bool) {
@@ -959,7 +1235,7 @@ func fieldKindOf(id fieldID) fieldKind {
 		return kindTransport
 	case fRunsOn:
 		return kindRunsOn
-	case fTrust, fDisabled:
+	case fTrust, fDisabled, fClearOAuthSecret:
 		return kindToggle
 	case fBearer, fOAuthClientSecret:
 		return kindSecret
