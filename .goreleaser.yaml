@@ -66,4 +66,6 @@ changelog:
       - "merge"
 
 release:
-  draft: false
+  # Keep releases as drafts until desktop-macos, desktop-linux, and
+  # desktop-windows finish uploading assets and the changelog is reviewed.
+  draft: true

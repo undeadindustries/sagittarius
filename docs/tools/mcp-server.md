@@ -101,8 +101,8 @@ of the box:
   Desktop).
 - **Optional pre-registered client settings:** Servers that disable Dynamic
   Client Registration can set an `oauth` block in `settings.json` (or under
-  **Advanced OAuth 2.1 Settings** in the UI). Any `OAuth Client Secret` is
-  stored in the credentials layer under `sagittarius-mcp-<server>`, never in
+  **Advanced OAuth 2.1 Settings** in the UI). OAuth tokens and any `OAuth Client Secret`
+  are stored in the credentials layer under `sagittarius-mcp-oauth-<server>`, never in
   `settings.json`:
   ```json
   {
