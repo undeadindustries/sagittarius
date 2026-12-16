@@ -10,7 +10,7 @@ permissions:
   contents: read
 
 env:
-  GO_VERSION: "1.27.4"
+  GO_VERSION: "1.27.5"
   NODE_VERSION: "24"
   # Release builds embed the curated Core100 grammar set; test what ships.
   GO_TAGS: grammar_set_core

@@ -1,6 +1,6 @@
 module github.com/undeadindustries/sagittarius/desktop
 
-go 1.27.4
+go 1.27.5
 
 require (
 	github.com/undeadindustries/sagittarius v0.0.0
