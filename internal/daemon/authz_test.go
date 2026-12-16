@@ -162,9 +162,11 @@ func TestAuthorizeMatrix(t *testing.T) {
 
 		{name: "approve denied settings/set", ctx: tcpCtx(tlsca.CapApprove), method: protocol.MethodSettingsSet, wantCode: protocol.ErrCodeCapabilityRequired},
 		{name: "approve denied mcp/save", ctx: tcpCtx(tlsca.CapApprove), method: protocol.MethodMCPSave, wantCode: protocol.ErrCodeCapabilityRequired},
+		{name: "approve denied mcp/oauthStart", ctx: tcpCtx(tlsca.CapApprove), method: protocol.MethodMCPOAuthStart, wantCode: protocol.ErrCodeCapabilityRequired},
 		{name: "approve denied providers/secret", ctx: tcpCtx(tlsca.CapApprove), method: protocol.MethodProvidersSecret, wantCode: protocol.ErrCodeCapabilityRequired},
 		{name: "admin allows settings/set", ctx: tcpCtx(tlsca.CapAdmin), method: protocol.MethodSettingsSet, wantCode: 0},
 		{name: "admin allows mcp/save", ctx: tcpCtx(tlsca.CapAdmin), method: protocol.MethodMCPSave, wantCode: 0},
+		{name: "admin allows mcp/oauthStart", ctx: tcpCtx(tlsca.CapAdmin), method: protocol.MethodMCPOAuthStart, wantCode: 0},
 		{name: "admin denied session/yolo without approve", ctx: tcpCtx(tlsca.CapAdmin), method: protocol.MethodSessionYolo, wantCode: protocol.ErrCodeCapabilityRequired},
 
 		{name: "read denied remote settings/get", ctx: tcpCtx(tlsca.CapRead), method: protocol.MethodSettingsGet, params: protocol.SettingsGetParams{HostID: "devbox"}, wantCode: protocol.ErrCodeCapabilityRequired},

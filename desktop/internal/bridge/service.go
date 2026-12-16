@@ -15,6 +15,7 @@ import (
 	"log/slog"
 	"mime"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -217,6 +218,8 @@ type Host interface {
 	RevealInFileManager(absPath string) error
 	// OpenInDefaultApp opens absPath using OS file associations.
 	OpenInDefaultApp(absPath string) error
+	// OpenURL opens an validated http(s) URL in the user's default browser.
+	OpenURL(rawURL string) error
 	SetClipboardText(text string) error
 	RequestNotificationAuth() (bool, error)
 	SendNotification(id, title, body, sessionID string) error
@@ -1359,6 +1362,39 @@ func (s *Service) CopyText(text string) error {
 	return host.SetClipboardText(text)
 }
 
+// OpenExternalURL opens an http:// or https:// URL in the system default
+// browser, rejecting any other URI scheme so WebView callers cannot invoke
+// arbitrary OS protocol handlers.
+func (s *Service) OpenExternalURL(rawURL string) error {
+	cleaned, err := validateExternalBrowserURL(rawURL)
+	if err != nil {
+		return err
+	}
+	s.mu.Lock()
+	host := s.host
+	s.mu.Unlock()
+	if host == nil {
+		return errors.New("host UI not initialized")
+	}
+	return host.OpenURL(cleaned)
+}
+
+func validateExternalBrowserURL(rawURL string) (string, error) {
+	trimmed := strings.TrimSpace(rawURL)
+	if trimmed == "" || strings.ContainsAny(trimmed, " \t\r\n") {
+		return "", errors.New("invalid external URL")
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || u.Host == "" {
+		return "", fmt.Errorf("invalid external URL %q", trimmed)
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "https" && scheme != "http" {
+		return "", fmt.Errorf("unsupported URL scheme %q (expected http or https)", u.Scheme)
+	}
+	return u.String(), nil
+}
+
 // RequestNotificationPermission requests OS notification permission once.
 func (s *Service) RequestNotificationPermission() (bool, error) {
 	s.mu.Lock()
@@ -2034,6 +2070,46 @@ func (s *Service) MCPReload(ctx context.Context, sessionID string) (*protocol.OK
 		return nil, err
 	}
 	return cli.MCPReload(ctx, sessionID)
+}
+
+func (s *Service) MCPOAuthStart(ctx context.Context, sessionID, name string) (*protocol.MCPOAuthStartResult, error) {
+	cli, _, err := s.ensureClient(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return cli.MCPOAuthStart(ctx, sessionID, name)
+}
+
+func (s *Service) MCPOAuthWait(ctx context.Context, sessionID, flowID string) (*protocol.OKResult, error) {
+	cli, _, err := s.ensureClient(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return cli.MCPOAuthWait(ctx, sessionID, flowID)
+}
+
+func (s *Service) MCPOAuthComplete(ctx context.Context, sessionID, flowID, callbackURL string) (*protocol.OKResult, error) {
+	cli, _, err := s.ensureClient(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return cli.MCPOAuthComplete(ctx, sessionID, flowID, callbackURL)
+}
+
+func (s *Service) MCPOAuthCancel(ctx context.Context, sessionID, flowID string) error {
+	cli, _, err := s.ensureClient(ctx)
+	if err != nil {
+		return err
+	}
+	return cli.MCPOAuthCancel(ctx, sessionID, flowID)
+}
+
+func (s *Service) MCPOAuthLogout(ctx context.Context, sessionID, name string) (*protocol.OKResult, error) {
+	cli, _, err := s.ensureClient(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return cli.MCPOAuthLogout(ctx, sessionID, name)
 }
 
 func (s *Service) ToolsList(ctx context.Context, sessionID string) (*protocol.ToolsListResult, error) {

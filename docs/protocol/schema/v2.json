@@ -3373,6 +3373,117 @@
       ],
       "type": "object"
     },
+    "MCPOAuthCancelParams": {
+      "additionalProperties": false,
+      "properties": {
+        "flowId": {
+          "type": "string"
+        },
+        "sessionId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "flowId",
+        "sessionId"
+      ],
+      "type": "object"
+    },
+    "MCPOAuthCompleteParams": {
+      "additionalProperties": false,
+      "properties": {
+        "callbackUrl": {
+          "type": "string"
+        },
+        "flowId": {
+          "type": "string"
+        },
+        "sessionId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "callbackUrl",
+        "flowId",
+        "sessionId"
+      ],
+      "type": "object"
+    },
+    "MCPOAuthLogoutParams": {
+      "additionalProperties": false,
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "sessionId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "sessionId"
+      ],
+      "type": "object"
+    },
+    "MCPOAuthStartParams": {
+      "additionalProperties": false,
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "sessionId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "sessionId"
+      ],
+      "type": "object"
+    },
+    "MCPOAuthStartResult": {
+      "additionalProperties": false,
+      "properties": {
+        "authUrl": {
+          "type": "string"
+        },
+        "expiresAt": {
+          "type": "string"
+        },
+        "flowId": {
+          "type": "string"
+        },
+        "redirectUrl": {
+          "type": "string"
+        },
+        "serverName": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "authUrl",
+        "flowId",
+        "redirectUrl",
+        "serverName"
+      ],
+      "type": "object"
+    },
+    "MCPOAuthWaitParams": {
+      "additionalProperties": false,
+      "properties": {
+        "flowId": {
+          "type": "string"
+        },
+        "sessionId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "flowId",
+        "sessionId"
+      ],
+      "type": "object"
+    },
     "MCPSaveParams": {
       "additionalProperties": false,
       "properties": {
@@ -3413,6 +3524,9 @@
         "clearBearerToken": {
           "type": "boolean"
         },
+        "clearOAuthClientSecret": {
+          "type": "boolean"
+        },
         "command": {
           "type": "string"
         },
@@ -3429,6 +3543,21 @@
           "type": "string"
         },
         "name": {
+          "type": "string"
+        },
+        "oauthClientId": {
+          "type": "string"
+        },
+        "oauthClientMetadataUrl": {
+          "type": "string"
+        },
+        "oauthClientSecret": {
+          "type": "string"
+        },
+        "oauthRedirectPort": {
+          "type": "string"
+        },
+        "oauthScopes": {
           "type": "string"
         },
         "readOnlyTools": {
@@ -3472,6 +3601,12 @@
           "$ref": "#/$defs/MCPServerForm"
         },
         "hasBearerToken": {
+          "type": "boolean"
+        },
+        "hasOAuthClientSecret": {
+          "type": "boolean"
+        },
+        "hasOAuthToken": {
           "type": "boolean"
         },
         "lastError": {

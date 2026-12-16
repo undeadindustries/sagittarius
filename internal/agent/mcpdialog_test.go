@@ -508,3 +508,97 @@ func TestMCPSaveServerMovesScopeWithoutRename(t *testing.T) {
 		})
 	}
 }
+
+func TestMCPOAuthFormSaveRenameLogoutAndBrowserGuard(t *testing.T) {
+	deps, docs, _ := testMCPDialogDeps(t)
+	ctx := testContext(t)
+
+	cid := "cid-clickup"
+	scopes := "read, write"
+	port := "49152"
+	metaURL := "https://app.example.com/oauth/client.json"
+	if err := deps.SaveServer(ctx, "", mcpdialog.ServerForm{
+		Name:                   "clickup",
+		Transport:              mcpdialog.TransportHTTP,
+		URL:                    "https://mcp.clickup.com/mcp",
+		OAuthClientID:          &cid,
+		OAuthClientSecret:      "super-secret-cs",
+		OAuthScopes:            &scopes,
+		OAuthRedirectPort:      &port,
+		OAuthClientMetadataURL: &metaURL,
+	}, config.ScopeGlobal); err != nil {
+		t.Fatalf("SaveServer(clickup) error = %v", err)
+	}
+
+	if err := credentials.SetMCPServerOAuth(ctx, "clickup", credentials.MCPOAuthRecord{
+		ServerURL:   "https://mcp.clickup.com/mcp",
+		TokenURL:    "https://mcp.clickup.com/oauth/token",
+		ClientID:    cid,
+		AccessToken: "at-initial",
+	}); err != nil {
+		t.Fatalf("SetMCPServerOAuth: %v", err)
+	}
+
+	gServers, _ := docs.Global.MCPServers()
+	saved := gServers["clickup"]
+	if saved.OAuth == nil || saved.OAuth.ClientID != cid || saved.OAuth.RedirectPort != 49152 {
+		t.Fatalf("saved OAuth config = %+v, want ClientID=%q RedirectPort=49152", saved.OAuth, cid)
+	}
+	if !slices.Equal(saved.OAuth.Scopes, []string{"read", "write"}) {
+		t.Fatalf("saved OAuth scopes = %v, want [read write]", saved.OAuth.Scopes)
+	}
+
+	// Rename clickup -> clickup2 without re-sending optional OAuth pointers or secret:
+	// both OAuth settings and stored OAuth tokens/client-secret migrate cleanly.
+	if err := deps.SaveServer(ctx, "clickup", mcpdialog.ServerForm{
+		Name:      "clickup2",
+		Transport: mcpdialog.TransportHTTP,
+		URL:       "https://mcp.clickup.com/mcp",
+	}, config.ScopeGlobal); err != nil {
+		t.Fatalf("SaveServer(rename) error = %v", err)
+	}
+
+	entries := deps.ListServers()
+	if len(entries) != 1 || entries[0].Name != "clickup2" || !entries[0].HasOAuthToken || !entries[0].HasOAuthClientSecret {
+		t.Fatalf("ListServers() after rename = %+v, want clickup2 with HasOAuthToken && HasOAuthClientSecret", entries)
+	}
+	if oldRec, _ := credentials.ResolveMCPServerOAuth(ctx, "clickup"); oldRec != nil {
+		t.Fatalf("old OAuth token should be deleted on rename, got %+v", oldRec)
+	}
+
+	// LogoutOAuth deletes the OAuth token while keeping client secret intact.
+	if err := deps.LogoutOAuth(ctx, "clickup2"); err != nil {
+		t.Fatalf("LogoutOAuth() error = %v", err)
+	}
+	entries = deps.ListServers()
+	if entries[0].HasOAuthToken || !entries[0].HasOAuthClientSecret {
+		t.Fatalf("after LogoutOAuth entry = %+v, want !HasOAuthToken && HasOAuthClientSecret", entries[0])
+	}
+
+	// RemoveServer deletes remaining OAuth client secret too.
+	if err := deps.RemoveServer(ctx, "clickup2"); err != nil {
+		t.Fatalf("RemoveServer() error = %v", err)
+	}
+	if cs, _ := credentials.ResolveMCPServerOAuthClientSecret(ctx, "clickup2"); cs != "" {
+		t.Fatalf("OAuth client secret should be deleted on RemoveServer, got %q", cs)
+	}
+
+	// Browser URL validator blocks non-HTTPS non-loopback schemes and SSH sessions.
+	if _, err := validateBrowserURL("javascript:alert(1)"); err == nil {
+		t.Fatal("validateBrowserURL should reject javascript: scheme")
+	}
+	if _, err := validateBrowserURL("http://evil.example.com/authorize"); err == nil {
+		t.Fatal("validateBrowserURL should reject non-loopback http://")
+	}
+	if _, err := validateBrowserURL("https://mcp.clickup.com/oauth/authorize?client_id=1"); err != nil {
+		t.Fatalf("validateBrowserURL(https) error = %v", err)
+	}
+	if err := openSystemBrowser("https://mcp.clickup.com/oauth/authorize", func(k string) string {
+		if k == "SSH_CONNECTION" {
+			return "10.0.0.1 55555 10.0.0.2 22"
+		}
+		return ""
+	}); err != mcpdialog.ErrBrowserUnavailable {
+		t.Fatalf("openSystemBrowser(SSH) = %v, want ErrBrowserUnavailable", err)
+	}
+}

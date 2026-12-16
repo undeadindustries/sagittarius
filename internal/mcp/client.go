@@ -2,6 +2,7 @@ package mcp
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -152,21 +153,63 @@ func buildHTTPTransport(ctx context.Context, cfg ServerConfig, url string, baseE
 	if err != nil {
 		return nil, fmt.Errorf("server %q: %w", cfg.Name, err)
 	}
-	client := &http.Client{
-		Timeout:   cfg.Timeout,
-		Transport: headerRoundTripper{base: http.DefaultTransport, headers: headers},
+	hasStaticAuth := hasHeaderCaseInsensitive(headers, "Authorization")
+	baseRT := http.RoundTripper(headerRoundTripper{base: http.DefaultTransport, headers: headers})
+
+	var oauthHandler *silentOAuthHandler
+	if !hasStaticAuth {
+		oauthHTTPClient := &http.Client{
+			Timeout:   oauthMetadataTimeout,
+			Transport: baseRT,
+		}
+		oauthHandler = &silentOAuthHandler{
+			serverName: cfg.Name,
+			serverURL:  url,
+			httpClient: oauthHTTPClient,
+		}
 	}
+
+	sseRT := baseRT
+	if oauthHandler != nil {
+		sseRT = oauthRoundTripper{base: baseRT, handler: oauthHandler}
+	}
+	sseClient := &http.Client{
+		Timeout:   cfg.Timeout,
+		Transport: sseRT,
+	}
+	streamableClient := &http.Client{
+		Timeout:   cfg.Timeout,
+		Transport: baseRT,
+	}
+
 	switch strings.ToLower(strings.TrimSpace(cfg.Type)) {
 	case "sse":
-		return &sdkmcp.SSEClientTransport{Endpoint: url, HTTPClient: client}, nil
+		return &sdkmcp.SSEClientTransport{Endpoint: url, HTTPClient: sseClient}, nil
 	case "http", "":
 		if strings.EqualFold(cfg.Type, "") && strings.Contains(strings.ToLower(url), "/sse") {
-			return &sdkmcp.SSEClientTransport{Endpoint: url, HTTPClient: client}, nil
+			return &sdkmcp.SSEClientTransport{Endpoint: url, HTTPClient: sseClient}, nil
 		}
-		return &sdkmcp.StreamableClientTransport{Endpoint: url, HTTPClient: client}, nil
+		t := &sdkmcp.StreamableClientTransport{Endpoint: url, HTTPClient: streamableClient}
+		if oauthHandler != nil {
+			t.OAuthHandler = oauthHandler
+		}
+		return t, nil
 	default:
-		return &sdkmcp.StreamableClientTransport{Endpoint: url, HTTPClient: client}, nil
+		t := &sdkmcp.StreamableClientTransport{Endpoint: url, HTTPClient: streamableClient}
+		if oauthHandler != nil {
+			t.OAuthHandler = oauthHandler
+		}
+		return t, nil
 	}
+}
+
+func hasHeaderCaseInsensitive(headers map[string]string, target string) bool {
+	for k, v := range headers {
+		if strings.EqualFold(k, target) && strings.TrimSpace(v) != "" {
+			return true
+		}
+	}
+	return false
 }
 
 type headerRoundTripper struct {
@@ -179,10 +222,14 @@ func (h headerRoundTripper) RoundTrip(req *http.Request) (*http.Response, error)
 	if base == nil {
 		base = http.DefaultTransport
 	}
-	for k, v := range h.headers {
-		req.Header.Set(k, v)
+	if len(h.headers) == 0 {
+		return base.RoundTrip(req)
 	}
-	return base.RoundTrip(req)
+	cloned := req.Clone(req.Context())
+	for k, v := range h.headers {
+		cloned.Header.Set(k, v)
+	}
+	return base.RoundTrip(cloned)
 }
 
 func flattenEnv(env map[string]string) []string {
@@ -209,6 +256,7 @@ const (
 	ServerConnecting   ServerStatus = "connecting"
 	ServerConnected    ServerStatus = "connected"
 	ServerDisabled     ServerStatus = "disabled"
+	ServerAuthRequired ServerStatus = "auth_required"
 )
 
 // ServerState holds runtime info for one MCP server.
@@ -244,13 +292,6 @@ func (c *Client) snapshotSession() Session {
 	return c.session
 }
 
-// setLastError records an error message under the write lock.
-func (c *Client) setLastError(msg string) {
-	c.mu.Lock()
-	c.lastErr = msg
-	c.mu.Unlock()
-}
-
 // NewClient connects to an MCP server using connector.
 func NewClient(ctx context.Context, cfg ServerConfig, connector Connector) (*Client, error) {
 	if cfg.Disabled {
@@ -259,7 +300,11 @@ func NewClient(ctx context.Context, cfg ServerConfig, connector Connector) (*Cli
 	c := &Client{cfg: cfg, status: ServerConnecting}
 	session, err := connector.Connect(ctx, cfg)
 	if err != nil {
-		c.status = ServerDisconnected
+		if errors.Is(err, ErrOAuthAuthorizationRequired) {
+			c.status = ServerAuthRequired
+		} else {
+			c.status = ServerDisconnected
+		}
 		c.lastErr = err.Error()
 		return c, err
 	}
@@ -305,7 +350,12 @@ func (c *Client) ListAllTools(ctx context.Context) ([]*sdkmcp.Tool, error) {
 	defer cancel()
 	result, err := session.ListTools(ctx, &sdkmcp.ListToolsParams{})
 	if err != nil {
-		c.setLastError(err.Error())
+		c.mu.Lock()
+		c.lastErr = err.Error()
+		if errors.Is(err, ErrOAuthAuthorizationRequired) {
+			c.status = ServerAuthRequired
+		}
+		c.mu.Unlock()
 		return nil, fmt.Errorf("list tools %q: %w", c.cfg.Name, err)
 	}
 	return result.Tools, nil
@@ -322,7 +372,14 @@ func (c *Client) CallTool(ctx context.Context, toolName string, args map[string]
 	}
 	ctx, cancel := context.WithTimeout(ctx, c.cfg.Timeout)
 	defer cancel()
-	return session.CallTool(ctx, &sdkmcp.CallToolParams{Name: toolName, Arguments: args})
+	res, err := session.CallTool(ctx, &sdkmcp.CallToolParams{Name: toolName, Arguments: args})
+	if err != nil && errors.Is(err, ErrOAuthAuthorizationRequired) {
+		c.mu.Lock()
+		c.status = ServerAuthRequired
+		c.lastErr = err.Error()
+		c.mu.Unlock()
+	}
+	return res, err
 }
 
 // State returns the current server state snapshot. status/lastErr are read under

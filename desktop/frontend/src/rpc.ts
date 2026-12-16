@@ -81,6 +81,7 @@ import type {
   LSPStartResult,
   LSPStopParams,
   MCPListResult,
+  MCPOAuthStartResult,
   MCPServerForm,
   ModelsListResult,
   ModelsSelectResult,
@@ -195,6 +196,9 @@ export const rpc = {
   },
   copyText(text: string): Promise<void> {
     return invoke<void>("CopyText", text);
+  },
+  openExternalURL(url: string): Promise<void> {
+    return invoke<void>("OpenExternalURL", url);
   },
   /** Quits the desktop app (same path as the Quit menu item). */
   quitApp(): Promise<void> {
@@ -576,6 +580,21 @@ export const rpc = {
   },
   mcpReload(sessionId: string): Promise<OKResult> {
     return invoke<OKResult>("MCPReload", sessionId);
+  },
+  mcpOAuthStart(sessionId: string, name: string): Promise<MCPOAuthStartResult> {
+    return invoke<MCPOAuthStartResult>("MCPOAuthStart", sessionId, name);
+  },
+  mcpOAuthWait(sessionId: string, flowId: string): Promise<OKResult> {
+    return invoke<OKResult>("MCPOAuthWait", sessionId, flowId);
+  },
+  mcpOAuthComplete(sessionId: string, flowId: string, callbackUrl: string): Promise<OKResult> {
+    return invoke<OKResult>("MCPOAuthComplete", sessionId, flowId, callbackUrl);
+  },
+  mcpOAuthCancel(sessionId: string, flowId: string): Promise<void> {
+    return invoke<void>("MCPOAuthCancel", sessionId, flowId);
+  },
+  mcpOAuthLogout(sessionId: string, name: string): Promise<OKResult> {
+    return invoke<OKResult>("MCPOAuthLogout", sessionId, name);
   },
 
   toolsList(sessionId: string): Promise<ToolsListResult> {

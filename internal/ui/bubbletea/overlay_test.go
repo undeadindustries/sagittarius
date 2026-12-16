@@ -40,6 +40,14 @@ func (stubMCPDeps) RemoveServer(context.Context, string) error      { return nil
 func (stubMCPDeps) SetDisabled(context.Context, string, bool) error { return nil }
 func (stubMCPDeps) Reload(context.Context) (string, error)          { return "", nil }
 func (stubMCPDeps) ProjectAvailable() bool                          { return false }
+func (stubMCPDeps) StartOAuth(context.Context, string) (mcpdialog.OAuthStartInfo, error) {
+	return mcpdialog.OAuthStartInfo{}, nil
+}
+func (stubMCPDeps) WaitOAuth(context.Context, string) error             { return nil }
+func (stubMCPDeps) CompleteOAuth(context.Context, string, string) error { return nil }
+func (stubMCPDeps) CancelOAuth(string)                                  {}
+func (stubMCPDeps) LogoutOAuth(context.Context, string) error           { return nil }
+func (stubMCPDeps) OpenBrowser(string) error                            { return nil }
 
 type stubToolsDeps struct{}
 

@@ -54,6 +54,11 @@ func (s *Server) registerOverlayHandlers(conn *jsonrpc.Conn) {
 	s.registerSessionAware(conn, protocol.MethodMCPRemove, s.handleMCPRemove)
 	s.registerSessionAware(conn, protocol.MethodMCPToggle, s.handleMCPToggle)
 	s.registerSessionAware(conn, protocol.MethodMCPReload, s.handleMCPReload)
+	s.registerSessionAware(conn, protocol.MethodMCPOAuthStart, s.handleMCPOAuthStart)
+	s.registerSessionAware(conn, protocol.MethodMCPOAuthWait, s.handleMCPOAuthWait)
+	s.registerSessionAware(conn, protocol.MethodMCPOAuthComplete, s.handleMCPOAuthComplete)
+	s.registerSessionAware(conn, protocol.MethodMCPOAuthCancel, s.handleMCPOAuthCancel)
+	s.registerSessionAware(conn, protocol.MethodMCPOAuthLogout, s.handleMCPOAuthLogout)
 
 	s.registerSessionAware(conn, protocol.MethodToolsList, s.handleToolsList)
 	s.registerSessionAware(conn, protocol.MethodToolsToggle, s.handleToolsToggle)
@@ -1340,6 +1345,14 @@ func (s *Server) handleModesSet(ctx context.Context, raw json.RawMessage) (any, 
 	return protocol.OKResult{OK: true, Info: info}, nil
 }
 
+type mcpNoKeychainLister interface {
+	ListServersNoKeychain() []mcpdialog.ServerEntry
+}
+
+type mcpOAuthStarterWithReloader interface {
+	StartOAuthWithReloader(ctx context.Context, name string, onSuccess func(context.Context) error) (mcpdialog.OAuthStartInfo, error)
+}
+
 func (s *Server) handleMCPList(ctx context.Context, raw json.RawMessage) (any, error) {
 	var in protocol.SessionIDParams
 	if err := json.Unmarshal(raw, &in); err != nil {
@@ -1355,26 +1368,35 @@ func (s *Server) handleMCPList(ctx context.Context, raw json.RawMessage) (any, e
 	ms.opMu.Lock()
 	deps := ms.app.MCPDialogDeps()
 	projAvail := deps.ProjectAvailable()
-	entries := deps.ListServers()
+	var entries []mcpdialog.ServerEntry
+	if nk, ok := deps.(mcpNoKeychainLister); ok {
+		entries = nk.ListServersNoKeychain()
+	} else {
+		entries = deps.ListServers()
+	}
 	items := make([]protocol.MCPServerItem, 0, len(entries))
 	for _, e := range entries {
 		var formPtr *protocol.MCPServerForm
 		if e.Editable {
 			if f, ok := deps.GetServer(e.Name); ok {
 				formPtr = &protocol.MCPServerForm{
-					Name:          f.Name,
-					Transport:     f.Transport,
-					Command:       f.Command,
-					Args:          f.Args,
-					URL:           f.URL,
-					Env:           f.Env,
-					Headers:       f.Headers,
-					Timeout:       f.Timeout,
-					Description:   f.Description,
-					RunsOn:        f.RunsOn,
-					Trust:         f.Trust,
-					Disabled:      f.Disabled,
-					ReadOnlyTools: f.ReadOnlyTools,
+					Name:                   f.Name,
+					Transport:              f.Transport,
+					Command:                f.Command,
+					Args:                   f.Args,
+					URL:                    f.URL,
+					Env:                    f.Env,
+					Headers:                f.Headers,
+					Timeout:                f.Timeout,
+					Description:            f.Description,
+					RunsOn:                 f.RunsOn,
+					Trust:                  f.Trust,
+					Disabled:               f.Disabled,
+					ReadOnlyTools:          f.ReadOnlyTools,
+					OAuthClientID:          f.OAuthClientID,
+					OAuthScopes:            f.OAuthScopes,
+					OAuthRedirectPort:      f.OAuthRedirectPort,
+					OAuthClientMetadataURL: f.OAuthClientMetadataURL,
 				}
 			}
 		}
@@ -1399,6 +1421,14 @@ func (s *Server) handleMCPList(ctx context.Context, raw json.RawMessage) (any, e
 	for i := range items {
 		if tok, bErr := credentials.ResolveMCPServerBearer(ctx, items[i].Name); bErr == nil && strings.TrimSpace(tok) != "" {
 			items[i].HasBearerToken = true
+		}
+		if items[i].Transport != mcpdialog.TransportStdio {
+			if rec, oErr := credentials.ResolveMCPServerOAuth(ctx, items[i].Name); oErr == nil && rec != nil && strings.TrimSpace(rec.AccessToken) != "" {
+				items[i].HasOAuthToken = true
+			}
+			if sec, sErr := credentials.ResolveMCPServerOAuthClientSecret(ctx, items[i].Name); sErr == nil && strings.TrimSpace(sec) != "" {
+				items[i].HasOAuthClientSecret = true
+			}
 		}
 	}
 	return protocol.MCPListResult{
@@ -1434,21 +1464,27 @@ func (s *Server) handleMCPSave(ctx context.Context, raw json.RawMessage) (any, e
 		}
 	}
 	form := mcpdialog.ServerForm{
-		Name:          in.Form.Name,
-		Transport:     in.Form.Transport,
-		Command:       in.Form.Command,
-		Args:          in.Form.Args,
-		URL:           in.Form.URL,
-		Env:           in.Form.Env,
-		Headers:       in.Form.Headers,
-		Bearer:        in.Form.Bearer,
-		Timeout:       in.Form.Timeout,
-		Description:   in.Form.Description,
-		RunsOn:        in.Form.RunsOn,
-		Trust:         in.Form.Trust,
-		Disabled:      in.Form.Disabled,
-		ClearBearer:   in.ClearBearerToken || in.Form.ClearBearerToken,
-		ReadOnlyTools: in.Form.ReadOnlyTools,
+		Name:                   in.Form.Name,
+		Transport:              in.Form.Transport,
+		Command:                in.Form.Command,
+		Args:                   in.Form.Args,
+		URL:                    in.Form.URL,
+		Env:                    in.Form.Env,
+		Headers:                in.Form.Headers,
+		Bearer:                 in.Form.Bearer,
+		Timeout:                in.Form.Timeout,
+		Description:            in.Form.Description,
+		RunsOn:                 in.Form.RunsOn,
+		Trust:                  in.Form.Trust,
+		Disabled:               in.Form.Disabled,
+		ClearBearer:            in.ClearBearerToken || in.Form.ClearBearerToken,
+		ReadOnlyTools:          in.Form.ReadOnlyTools,
+		OAuthClientID:          in.Form.OAuthClientID,
+		OAuthClientSecret:      in.Form.OAuthClientSecret,
+		ClearOAuthClientSecret: in.Form.ClearOAuthClientSecret,
+		OAuthScopes:            in.Form.OAuthScopes,
+		OAuthRedirectPort:      in.Form.OAuthRedirectPort,
+		OAuthClientMetadataURL: in.Form.OAuthClientMetadataURL,
 	}
 	if err := ms.withIdleOp(func() error {
 		if hasOrigScope {
@@ -1515,6 +1551,117 @@ func (s *Server) handleMCPReload(ctx context.Context, raw json.RawMessage) (any,
 		return nil, err
 	}
 	return protocol.OKResult{OK: true, Info: status}, nil
+}
+
+func (s *Server) handleMCPOAuthStart(ctx context.Context, raw json.RawMessage) (any, error) {
+	var in protocol.MCPOAuthStartParams
+	if err := json.Unmarshal(raw, &in); err != nil {
+		return nil, &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: err.Error()}
+	}
+	ms, err := s.lookupSession(in.SessionID)
+	if err != nil {
+		return nil, err
+	}
+	if err := ms.waitWarmup(ctx); err != nil {
+		return nil, err
+	}
+	deps := ms.app.MCPDialogDeps()
+	reloader := func(rctx context.Context) error {
+		ms.opMu.Lock()
+		defer ms.opMu.Unlock()
+		_, rErr := deps.Reload(rctx)
+		ms.emitCurrentStatus()
+		return rErr
+	}
+	var start mcpdialog.OAuthStartInfo
+	if starter, ok := deps.(mcpOAuthStarterWithReloader); ok {
+		start, err = starter.StartOAuthWithReloader(ctx, in.Name, reloader)
+	} else {
+		start, err = deps.StartOAuth(ctx, in.Name)
+	}
+	if err != nil {
+		return nil, err
+	}
+	var expires string
+	if !start.ExpiresAt.IsZero() {
+		expires = start.ExpiresAt.UTC().Format(time.RFC3339)
+	}
+	return protocol.MCPOAuthStartResult{
+		FlowID:      start.FlowID,
+		ServerName:  start.ServerName,
+		AuthURL:     start.AuthURL,
+		RedirectURL: start.RedirectURL,
+		ExpiresAt:   expires,
+	}, nil
+}
+
+func (s *Server) handleMCPOAuthWait(ctx context.Context, raw json.RawMessage) (any, error) {
+	var in protocol.MCPOAuthWaitParams
+	if err := json.Unmarshal(raw, &in); err != nil {
+		return nil, &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: err.Error()}
+	}
+	ms, err := s.lookupSession(in.SessionID)
+	if err != nil {
+		return nil, err
+	}
+	if err := ms.waitWarmup(ctx); err != nil {
+		return nil, err
+	}
+	if err := ms.app.MCPDialogDeps().WaitOAuth(ctx, in.FlowID); err != nil {
+		return nil, err
+	}
+	return protocol.OKResult{OK: true}, nil
+}
+
+func (s *Server) handleMCPOAuthComplete(ctx context.Context, raw json.RawMessage) (any, error) {
+	var in protocol.MCPOAuthCompleteParams
+	if err := json.Unmarshal(raw, &in); err != nil {
+		return nil, &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: err.Error()}
+	}
+	ms, err := s.lookupSession(in.SessionID)
+	if err != nil {
+		return nil, err
+	}
+	if err := ms.waitWarmup(ctx); err != nil {
+		return nil, err
+	}
+	if err := ms.app.MCPDialogDeps().CompleteOAuth(ctx, in.FlowID, in.CallbackURL); err != nil {
+		return nil, err
+	}
+	return protocol.OKResult{OK: true}, nil
+}
+
+func (s *Server) handleMCPOAuthCancel(ctx context.Context, raw json.RawMessage) (any, error) {
+	var in protocol.MCPOAuthCancelParams
+	if err := json.Unmarshal(raw, &in); err != nil {
+		return nil, &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: err.Error()}
+	}
+	ms, err := s.lookupSession(in.SessionID)
+	if err != nil {
+		return nil, err
+	}
+	if err := ms.waitWarmup(ctx); err != nil {
+		return nil, err
+	}
+	ms.app.MCPDialogDeps().CancelOAuth(in.FlowID)
+	return protocol.OKResult{OK: true}, nil
+}
+
+func (s *Server) handleMCPOAuthLogout(ctx context.Context, raw json.RawMessage) (any, error) {
+	var in protocol.MCPOAuthLogoutParams
+	if err := json.Unmarshal(raw, &in); err != nil {
+		return nil, &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: err.Error()}
+	}
+	ms, err := s.lookupSession(in.SessionID)
+	if err != nil {
+		return nil, err
+	}
+	if err := ms.withIdleOp(func() error {
+		return ms.app.MCPDialogDeps().LogoutOAuth(ctx, in.Name)
+	}); err != nil {
+		return nil, err
+	}
+	return protocol.OKResult{OK: true}, nil
 }
 
 func (s *Server) handleToolsList(ctx context.Context, raw json.RawMessage) (any, error) {

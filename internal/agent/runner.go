@@ -1517,7 +1517,8 @@ func (r *Runner) RunHeadless(ctx context.Context, prompt string, out io.Writer) 
 			}
 			return fmt.Errorf("stream error")
 		case ui.StreamDone:
-			return nil
+			// Continue draining until runAgentLoop's defer clears turnActive,
+			// flushes session outcome metadata, and closes events.
 		}
 	}
 	return nil

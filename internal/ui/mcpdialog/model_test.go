@@ -11,13 +11,21 @@ import (
 )
 
 type fakeDeps struct {
-	project     bool
-	servers     []ServerEntry
-	forms       map[string]ServerForm
-	saved       []ServerForm
-	savedScopes []config.SettingScope
-	removed     []string
-	reloads     int
+	project      bool
+	servers      []ServerEntry
+	forms        map[string]ServerForm
+	saved        []ServerForm
+	savedScopes  []config.SettingScope
+	removed      []string
+	reloads      int
+	oauthStart   OAuthStartInfo
+	oauthStartFn func(name string) (OAuthStartInfo, error)
+	oauthWaitFn  func(ctx context.Context, flowID string) error
+	completed    [][2]string
+	cancelled    []string
+	loggedOut    []string
+	openedURLs   []string
+	browserErr   error
 }
 
 func (f *fakeDeps) ListServers() []ServerEntry { return f.servers }
@@ -46,6 +54,47 @@ func (f *fakeDeps) SetDisabled(_ context.Context, _ string, _ bool) error { retu
 func (f *fakeDeps) Reload(context.Context) (string, error) {
 	f.reloads++
 	return "reloaded", nil
+}
+
+func (f *fakeDeps) StartOAuth(_ context.Context, name string) (OAuthStartInfo, error) {
+	if f.oauthStartFn != nil {
+		return f.oauthStartFn(name)
+	}
+	if f.oauthStart.FlowID != "" {
+		return f.oauthStart, nil
+	}
+	return OAuthStartInfo{
+		FlowID:      "flow-1",
+		ServerName:  name,
+		AuthURL:     "https://mcp.clickup.com/oauth/authorize?state=abc",
+		RedirectURL: "http://127.0.0.1:54321/callback",
+	}, nil
+}
+
+func (f *fakeDeps) WaitOAuth(ctx context.Context, flowID string) error {
+	if f.oauthWaitFn != nil {
+		return f.oauthWaitFn(ctx, flowID)
+	}
+	return nil
+}
+
+func (f *fakeDeps) CompleteOAuth(_ context.Context, flowID, callbackURL string) error {
+	f.completed = append(f.completed, [2]string{flowID, callbackURL})
+	return nil
+}
+
+func (f *fakeDeps) CancelOAuth(flowID string) {
+	f.cancelled = append(f.cancelled, flowID)
+}
+
+func (f *fakeDeps) LogoutOAuth(_ context.Context, name string) error {
+	f.loggedOut = append(f.loggedOut, name)
+	return nil
+}
+
+func (f *fakeDeps) OpenBrowser(rawURL string) error {
+	f.openedURLs = append(f.openedURLs, rawURL)
+	return f.browserErr
 }
 
 func keyRunes(s string) tea.KeyMsg { return tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune(s)} }
@@ -281,4 +330,145 @@ func containsField(fields []fieldID, id fieldID) bool {
 		}
 	}
 	return false
+}
+
+func TestOAuthSignInCopyPasteCancelAndLogout(t *testing.T) {
+	waitBlock := make(chan struct{})
+	defer close(waitBlock)
+
+	deps := &fakeDeps{
+		project: true,
+		servers: []ServerEntry{
+			{
+				Name:      "clickup",
+				Transport: TransportHTTP,
+				Status:    "auth_required",
+				Editable:  true,
+				Source:    "settings",
+				Scope:     config.ScopeGlobal,
+			},
+		},
+		forms: map[string]ServerForm{
+			"clickup": {Name: "clickup", Transport: TransportHTTP, URL: "https://mcp.clickup.com/mcp"},
+		},
+		browserErr: ErrBrowserUnavailable,
+		oauthWaitFn: func(ctx context.Context, _ string) error {
+			select {
+			case <-waitBlock:
+				return nil
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		},
+	}
+
+	var copiedText string
+	m := New(context.Background(), deps).SetSize(100, 30).WithCopyFn(func(text string) (string, error) {
+		copiedText = text
+		return "Copied via OSC 52.", nil
+	})
+
+	if !strings.Contains(m.View(), "sign-in required") {
+		t.Fatalf("expected 'sign-in required' in list view, got:\n%s", m.View())
+	}
+
+	// Save result with auth_required surfaces sign-in prompt.
+	m, _ = m.Update(saveResultMsg{name: "clickup", adding: true})
+	if !strings.Contains(m.info, "OAuth sign-in required") {
+		t.Fatalf("expected OAuth sign-in required info after save, got %q", m.info)
+	}
+
+	// Press 'o' to start OAuth sign-in.
+	m, cmd := m.Update(keyRunes("o"))
+	if !m.startingOAuth || cmd == nil {
+		t.Fatal("expected startingOAuth=true and batch cmd on 'o'")
+	}
+	if batch, ok := cmd().(tea.BatchMsg); ok {
+		for _, sub := range batch {
+			if sub != nil {
+				if startMsg, isStart := sub().(oauthStartResultMsg); isStart {
+					m, _ = m.Update(startMsg)
+				}
+			}
+		}
+	}
+	m, _ = m.Update(oauthBrowserMsg{err: deps.OpenBrowser(m.oauthFlow.AuthURL)})
+	if m.screen != screenOAuth {
+		t.Fatalf("screen = %v, want screenOAuth", m.screen)
+	}
+	if !strings.Contains(m.info, "paste the callback URL") {
+		t.Fatalf("expected remote browser fallback hint, got %q", m.info)
+	}
+
+	// Press 'c' to copy authorization URL.
+	var copyCmd tea.Cmd
+	m, copyCmd = m.Update(keyRunes("c"))
+	if copyCmd == nil {
+		t.Fatal("expected copy command on 'c'")
+	}
+	m, _ = m.Update(copyCmd())
+	if copiedText != "https://mcp.clickup.com/oauth/authorize?state=abc" || m.info != "Copied via OSC 52." {
+		t.Fatalf("copiedText=%q, info=%q", copiedText, m.info)
+	}
+
+	// Press 'p' to paste remote callback URL and press Enter.
+	m, _ = m.Update(keyRunes("p"))
+	if m.screen != screenOAuthPaste {
+		t.Fatalf("screen = %v, want screenOAuthPaste", m.screen)
+	}
+	m.input.SetValue("http://127.0.0.1:54321/callback?code=xyz&state=abc")
+	deps.servers[0].Status = "connected"
+	deps.servers[0].HasOAuthToken = true
+	deps.servers[0].ToolCount = 5
+
+	var completeBatch tea.Cmd
+	m, completeBatch = m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	if batch, ok := completeBatch().(tea.BatchMsg); ok {
+		for _, sub := range batch {
+			if sub != nil {
+				if doneMsg, isDone := sub().(oauthCompleteResultMsg); isDone {
+					m, _ = m.Update(doneMsg)
+				}
+			}
+		}
+	}
+	if m.screen != screenList {
+		t.Fatalf("screen after complete = %v, want screenList", m.screen)
+	}
+	if len(deps.completed) != 1 || deps.completed[0][0] != "flow-1" {
+		t.Fatalf("deps.completed = %+v, want flow-1", deps.completed)
+	}
+	if !strings.Contains(m.info, "Signed in to clickup (5 tools).") {
+		t.Fatalf("info after sign-in = %q", m.info)
+	}
+	if !strings.Contains(m.View(), "oauth") {
+		t.Fatalf("expected 'oauth' tag in list view after sign-in, got:\n%s", m.View())
+	}
+
+	// Start another OAuth flow and press Esc to cancel.
+	m, _ = m.Update(oauthStartResultMsg{info: OAuthStartInfo{FlowID: "flow-2", ServerName: "clickup", AuthURL: "https://mcp.clickup.com/oauth/authorize?state=def"}})
+	var cancelCmd tea.Cmd
+	m, cancelCmd = m.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	if cancelCmd != nil {
+		_ = cancelCmd()
+	}
+	if m.screen != screenList || len(deps.cancelled) != 1 || deps.cancelled[0] != "flow-2" {
+		t.Fatalf("expected flow-2 cancelled and screenList, got screen=%v cancelled=%v", m.screen, deps.cancelled)
+	}
+
+	// Press 'O' (Shift+O) to sign out.
+	var logoutBatch tea.Cmd
+	m, logoutBatch = m.Update(keyRunes("O"))
+	if batch, ok := logoutBatch().(tea.BatchMsg); ok {
+		for _, sub := range batch {
+			if sub != nil {
+				if outMsg, isOut := sub().(oauthLogoutResultMsg); isOut {
+					m, _ = m.Update(outMsg)
+				}
+			}
+		}
+	}
+	if len(deps.loggedOut) != 1 || deps.loggedOut[0] != "clickup" || m.info != "Signed out of clickup." {
+		t.Fatalf("loggedOut=%v, info=%q", deps.loggedOut, m.info)
+	}
 }

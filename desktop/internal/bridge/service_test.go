@@ -61,6 +61,7 @@ func (m *mockHost) SaveFileDialog(_, _ string) (string, error) {
 }
 func (m *mockHost) RevealInFileManager(string) error { return nil }
 func (m *mockHost) OpenInDefaultApp(string) error    { return nil }
+func (m *mockHost) OpenURL(string) error             { return nil }
 func (m *mockHost) SetClipboardText(string) error    { return nil }
 func (m *mockHost) RequestNotificationAuth() (bool, error) {
 	m.mu.Lock()
@@ -451,5 +452,34 @@ func TestOpsInvokeBroadcastsListsChanged(t *testing.T) {
 				t.Fatalf("EventListsChanged broadcasted=%v (events=%v), want %v", broadcasted, events, tc.wantBroadcast)
 			}
 		})
+	}
+}
+
+func TestOpenExternalURLRejectsUnsafeSchemes(t *testing.T) {
+	t.Parallel()
+
+	svc := bridge.New(bridge.LaunchFlags{}, "test")
+	shell := bridge.BindShell(svc)
+	shell.AttachHost(&mockHost{focused: true})
+	t.Cleanup(func() { _ = shell.Close() })
+
+	for _, bad := range []string{
+		"",
+		"javascript:alert(1)",
+		"file:///etc/passwd",
+		"smb://attacker/share",
+		"https://example.com/with space",
+	} {
+		if err := svc.OpenExternalURL(bad); err == nil {
+			t.Errorf("OpenExternalURL(%q) succeeded, want error", bad)
+		}
+	}
+	for _, good := range []string{
+		"https://mcp.clickup.com/oauth/authorize?client_id=1&state=abc",
+		"http://127.0.0.1:54321/callback",
+	} {
+		if err := svc.OpenExternalURL(good); err != nil {
+			t.Errorf("OpenExternalURL(%q) error = %v", good, err)
+		}
 	}
 }

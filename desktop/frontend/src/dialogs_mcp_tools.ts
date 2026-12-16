@@ -9,6 +9,7 @@ import type {
   AgentInfoItem,
   CatalogGetResult,
   MCPListResult,
+  MCPOAuthStartResult,
   MCPServerForm,
   MCPServerItem,
   MCPToolGroup,
@@ -18,7 +19,7 @@ import type {
 } from "./types.ts";
 
 export type MCPToolsSubTab = "mcp" | "tools" | "skills";
-export type MCPServerHealthTone = "ok" | "error" | "disabled" | "idle";
+export type MCPServerHealthTone = "ok" | "warn" | "error" | "disabled" | "idle";
 export type ToolsFilterChip = "all" | "enabled" | "disabled" | "readonly";
 
 export interface KVPair {
@@ -126,6 +127,9 @@ export function classifyMCPServerHealth(srv: MCPServerItem): MCPServerHealth {
   if (srv.disabled || status === "disabled") {
     return { label: "Disabled", tone: "disabled" };
   }
+  if (status === "auth_required") {
+    return { label: "Needs Sign-In", tone: "warn" };
+  }
   if ((srv.lastError ?? "").trim() !== "" || status === "error" || status === "failed") {
     return { label: "Error", tone: "error" };
   }
@@ -186,6 +190,8 @@ function healthDotClass(tone: MCPServerHealthTone): string {
   switch (tone) {
     case "ok":
       return "sag-prov-dot";
+    case "warn":
+      return "sag-prov-dot sag-prov-dot-warn";
     case "error":
       return "sag-prov-dot bg-danger";
     case "disabled":
@@ -201,6 +207,8 @@ function healthBadgeClass(tone: MCPServerHealthTone): string {
   switch (tone) {
     case "ok":
       return "badge text-bg-success";
+    case "warn":
+      return "badge text-bg-warning text-dark";
     case "error":
       return "badge text-bg-danger";
     case "disabled":
@@ -400,12 +408,277 @@ function createKVEditor(opts: {
   };
 }
 
+interface OpenMCPOAuthModalOptions {
+  sessionId: string;
+  serverName: string;
+  onSignedIn: (message: string) => Promise<void>;
+  onNotify?: (msg: string, isError?: boolean) => void;
+}
+
+/**
+ * Opens a stacked <dialog> modal to run an interactive MCP OAuth 2.1
+ * Authorization Code + PKCE flow. Opens the system browser automatically, waits
+ * for loopback callback completion, and exposes link copy + manual callback URL
+ * paste for remote SSH workspaces.
+ */
+function openMCPOAuthModal(opts: OpenMCPOAuthModalOptions): void {
+  const { sessionId, serverName, onSignedIn, onNotify } = opts;
+
+  let activeFlowId = "";
+  let settled = false;
+  let cancelled = false;
+  let completingManual = false;
+
+  const dlg = el("dialog", {
+    className: "sag-dialog-prov shadow-lg",
+    attrs: { "aria-label": `Sign in to ${serverName}` },
+  });
+  document.body.appendChild(dlg);
+  dlg.addEventListener("close", () => {
+    dlg.remove();
+  });
+
+  const cancelAndClose = (): void => {
+    if (settled) {
+      dlg.close();
+      return;
+    }
+    cancelled = true;
+    settled = true;
+    if (activeFlowId) {
+      void rpc.mcpOAuthCancel(sessionId, activeFlowId).catch(() => {});
+    }
+    dlg.close();
+  };
+
+  dlg.addEventListener("cancel", (ev) => {
+    ev.preventDefault();
+    cancelAndClose();
+  });
+
+  const headEl = el("div", { className: "sag-prov-modal-head" }, [
+    el("div", { className: "sag-prov-modal-title-wrap" }, [
+      el("h3", { className: "h6 mb-0 fw-semibold", text: `Sign In to MCP Server: ${serverName}` }),
+    ]),
+    btn(
+      "Cancel (Esc)",
+      "btn btn-sm btn-outline-secondary py-0",
+      cancelAndClose,
+      { "aria-label": "Cancel OAuth sign-in" },
+    ),
+  ]);
+
+  const bodyEl = el("div", { className: "sag-prov-modal-body" });
+  const errorBox = el("div", {
+    className: "alert alert-danger py-2 px-3 small mb-3 d-none",
+    attrs: { role: "alert" },
+  });
+  const infoBox = el("div", {
+    className: "alert alert-info py-2 px-3 small mb-3 d-none",
+    attrs: { role: "status" },
+  });
+  const setError = (msg: string): void => {
+    if (!msg) {
+      errorBox.classList.add("d-none");
+      errorBox.textContent = "";
+      return;
+    }
+    errorBox.textContent = msg;
+    errorBox.classList.remove("d-none");
+  };
+  const setInfo = (msg: string): void => {
+    if (!msg) {
+      infoBox.classList.add("d-none");
+      infoBox.textContent = "";
+      return;
+    }
+    infoBox.textContent = msg;
+    infoBox.classList.remove("d-none");
+  };
+
+  const statusText = el("span", {
+    className: "small fw-semibold",
+    text: "Discovering OAuth 2.1 metadata and registering client...",
+  });
+  const statusRow = el("div", { className: "d-flex align-items-center gap-2 mb-3" }, [
+    el("span", {
+      className: "spinner-border spinner-border-sm text-info flex-shrink-0",
+      attrs: { role: "status", "aria-hidden": "true" },
+    }),
+    statusText,
+  ]);
+
+  const authUrlInput = el("input", {
+    id: "mcp-oauth-auth-url",
+    className: "form-control form-control-sm bg-black text-light border-secondary font-monospace mb-2",
+    attrs: { type: "text", readonly: "readonly", "aria-label": "Authorization URL" },
+  });
+
+  const openBrowserBtn = btn("Open in Browser", "btn btn-sm btn-primary", () => {
+    if (!authUrlInput.value) return;
+    setError("");
+    void rpc.openExternalURL(authUrlInput.value).catch((err) => {
+      setInfo(`Could not launch browser automatically (${formatError(err)}). Copy the link below into your browser.`);
+    });
+  });
+  openBrowserBtn.id = "mcp-oauth-open-btn";
+  openBrowserBtn.disabled = true;
+
+  const copyLinkBtn = btn("Copy Sign-In Link", "btn btn-sm btn-outline-info", () => {
+    if (!authUrlInput.value) return;
+    void rpc
+      .copyText(authUrlInput.value)
+      .then(() => {
+        setInfo("Copied authorization link to clipboard.");
+      })
+      .catch((err) => {
+        setError(`Copy failed: ${formatError(err)}`);
+      });
+  });
+  copyLinkBtn.id = "mcp-oauth-copy-btn";
+  copyLinkBtn.disabled = true;
+
+  const callbackInput = el("input", {
+    id: "mcp-oauth-callback-input",
+    className: "form-control form-control-sm bg-black text-light border-secondary font-monospace",
+    attrs: {
+      type: "text",
+      placeholder: "http://127.0.0.1:.../callback?code=...&state=...",
+      "aria-label": "OAuth callback URL",
+    },
+  });
+  const completeBtn = btn("Complete Sign-In", "btn btn-sm btn-outline-success flex-shrink-0", () => {
+    void submitManualCallback();
+  });
+  completeBtn.id = "mcp-oauth-complete-btn";
+  completeBtn.disabled = true;
+
+  callbackInput.addEventListener("keydown", (ev) => {
+    if (ev.key === "Enter") {
+      ev.preventDefault();
+      void submitManualCallback();
+    }
+  });
+
+  const finishSuccess = async (): Promise<void> => {
+    if (settled || cancelled) return;
+    settled = true;
+    dlg.close();
+    const msg = `Signed in to "${serverName}".`;
+    onNotify?.(msg, false);
+    await onSignedIn(msg);
+  };
+
+  const submitManualCallback = async (): Promise<void> => {
+    if (completingManual || !activeFlowId || settled) return;
+    const rawCb = callbackInput.value.trim();
+    if (!rawCb) {
+      setError("Paste the full http://127.0.0.1 callback URL from your browser address bar.");
+      callbackInput.focus();
+      return;
+    }
+    completingManual = true;
+    completeBtn.disabled = true;
+    completeBtn.textContent = "Completing...";
+    setError("");
+    try {
+      await rpc.mcpOAuthComplete(sessionId, activeFlowId, rawCb);
+      await finishSuccess();
+    } catch (err) {
+      completingManual = false;
+      completeBtn.disabled = false;
+      completeBtn.textContent = "Complete Sign-In";
+      setError(formatError(err));
+    }
+  };
+
+  const remoteDetails = el("details", { className: "mt-3 border border-secondary rounded p-2" }, [
+    el("summary", {
+      className: "small text-secondary fw-semibold",
+      text: "Remote SSH host or browser did not redirect? Paste callback URL",
+    }),
+    el("p", {
+      className: "small text-secondary mt-2 mb-2",
+      text: "After approving in your browser, if 127.0.0.1 cannot reach a remote host directly, copy the full callback URL from your browser address bar and paste it here.",
+    }),
+    el("div", { className: "d-flex align-items-center gap-2" }, [callbackInput, completeBtn]),
+  ]);
+
+  const controlsSection = el("div", { className: "d-none" }, [
+    el("label", {
+      className: "form-label small mb-1 fw-semibold",
+      text: "Authorization Link",
+      attrs: { for: "mcp-oauth-auth-url" },
+    }),
+    authUrlInput,
+    el("div", { className: "d-flex flex-wrap align-items-center gap-2 mt-2" }, [
+      openBrowserBtn,
+      copyLinkBtn,
+    ]),
+    remoteDetails,
+  ]);
+
+  bodyEl.append(errorBox, infoBox, statusRow, controlsSection);
+
+  const footerCancelBtn = btn("Cancel", "btn btn-sm btn-outline-secondary", cancelAndClose);
+  footerCancelBtn.id = "mcp-oauth-cancel-btn";
+  const footerEl = el("div", { className: "sag-prov-modal-footer" }, [
+    el("span", {
+      className: "small text-secondary",
+      text: "Tokens are stored encrypted in your OS keychain and refresh automatically.",
+    }),
+    el("div", { className: "d-flex align-items-center gap-2" }, [footerCancelBtn]),
+  ]);
+
+  dlg.append(headEl, bodyEl, footerEl);
+  dlg.showModal();
+
+  void (async () => {
+    let start: MCPOAuthStartResult;
+    try {
+      start = await rpc.mcpOAuthStart(sessionId, serverName);
+    } catch (err) {
+      if (cancelled) return;
+      statusRow.classList.add("d-none");
+      setError(formatError(err));
+      return;
+    }
+    if (cancelled) {
+      void rpc.mcpOAuthCancel(sessionId, start.flowId).catch(() => {});
+      return;
+    }
+    activeFlowId = start.flowId;
+    authUrlInput.value = start.authUrl;
+    openBrowserBtn.disabled = false;
+    copyLinkBtn.disabled = false;
+    completeBtn.disabled = false;
+    controlsSection.classList.remove("d-none");
+    statusText.textContent = "Waiting for authorization in your browser...";
+
+    void rpc.openExternalURL(start.authUrl).catch((err) => {
+      if (!cancelled && !settled) {
+        setInfo(`Browser did not open automatically (${formatError(err)}). Click Copy Sign-In Link and open it in your browser.`);
+      }
+    });
+
+    try {
+      await rpc.mcpOAuthWait(sessionId, start.flowId);
+      await finishSuccess();
+    } catch (err) {
+      if (cancelled || settled) return;
+      statusRow.classList.add("d-none");
+      setError(formatError(err));
+    }
+  })();
+}
+
 interface OpenMCPServerModalOptions {
   sessionId: string;
   projectAvailable: boolean;
   initialScope: "global" | "project";
   existingServer?: MCPServerItem;
-  onSaved: (message: string) => Promise<void>;
+  onSaved: (savedName: string, message: string) => Promise<void>;
+  onStartOAuth?: (serverName: string) => void;
 }
 
 /**
@@ -414,7 +687,7 @@ interface OpenMCPServerModalOptions {
  * place without clearing any typed form fields.
  */
 function openMCPServerModal(opts: OpenMCPServerModalOptions): void {
-  const { sessionId, projectAvailable, existingServer, onSaved } = opts;
+  const { sessionId, projectAvailable, existingServer, onSaved, onStartOAuth } = opts;
   const isNew = existingServer === undefined;
   const originalName = existingServer?.name ?? "";
   const initialForm: MCPServerForm = existingServer?.form
@@ -423,6 +696,8 @@ function openMCPServerModal(opts: OpenMCPServerModalOptions): void {
       ? { name: existingServer.name, transport: existingServer.transport || "stdio" }
       : { name: "", transport: "stdio" };
   const hasBearerToken = Boolean(existingServer?.hasBearerToken);
+  const hasOAuthToken = Boolean(existingServer?.hasOAuthToken);
+  const hasOAuthClientSecret = Boolean(existingServer?.hasOAuthClientSecret);
 
   const initialScope: "global" | "project" = projectAvailable ? opts.initialScope : "global";
   let scope: "global" | "project" = initialScope;
@@ -726,18 +1001,195 @@ function openMCPServerModal(opts: OpenMCPServerModalOptions): void {
     );
   }
 
-  const credentialsSection = el("section", { className: "mb-4" }, [
-    el("div", { className: "d-flex align-items-center gap-2 mb-2" }, [
-      el("h4", { className: "h6 text-info mb-0", text: "Credentials" }),
-      el("span", {
-        className: hasBearerToken ? "badge text-bg-info" : "badge text-bg-secondary",
-        text: hasBearerToken ? "Bearer token in keychain" : "No bearer token stored",
+  const oauthClientIdInput = el("input", {
+    id: "mcp-modal-oauth-client-id",
+    className: "form-control form-control-sm bg-black text-light border-secondary font-monospace",
+    attrs: {
+      type: "text",
+      placeholder: "Leave blank for automatic Dynamic Client Registration",
+    },
+  });
+  oauthClientIdInput.value = initialForm.oauthClientId ?? "";
+  oauthClientIdInput.addEventListener("input", markDirty);
+
+  const oauthClientSecretInput = el("input", {
+    id: "mcp-modal-oauth-client-secret",
+    className: "form-control form-control-sm bg-black text-light border-secondary font-monospace",
+    attrs: {
+      type: "password",
+      placeholder: hasOAuthClientSecret
+        ? "Leave blank to keep stored client secret"
+        : "Optional pre-registered OAuth client secret",
+      autocomplete: "off",
+    },
+  });
+  oauthClientSecretInput.addEventListener("input", markDirty);
+
+  let clearOAuthSecretCb: HTMLInputElement | null = null;
+  const clearOAuthSecretChildren: HTMLElement[] = [];
+  if (hasOAuthClientSecret) {
+    clearOAuthSecretCb = el("input", {
+      id: "mcp-modal-clear-oauth-secret",
+      className: "form-check-input me-2",
+      attrs: { type: "checkbox" },
+    });
+    clearOAuthSecretCb.addEventListener("change", () => {
+      const clearing = Boolean(clearOAuthSecretCb?.checked);
+      oauthClientSecretInput.disabled = clearing;
+      if (clearing) {
+        oauthClientSecretInput.value = "";
+      }
+      markDirty();
+    });
+    clearOAuthSecretChildren.push(
+      el("div", { className: "form-check mt-2" }, [
+        clearOAuthSecretCb,
+        el("label", {
+          className: "form-check-label small text-warning",
+          text: "Clear stored OAuth client secret",
+          attrs: { for: "mcp-modal-clear-oauth-secret" },
+        }),
+      ]),
+    );
+  }
+
+  const oauthScopesInput = el("input", {
+    id: "mcp-modal-oauth-scopes",
+    className: "form-control form-control-sm bg-black text-light border-secondary font-monospace",
+    attrs: {
+      type: "text",
+      placeholder: "Leave blank to use scopes advertised by server",
+    },
+  });
+  oauthScopesInput.value = initialForm.oauthScopes ?? "";
+  oauthScopesInput.addEventListener("input", markDirty);
+
+  const oauthPortInput = el("input", {
+    id: "mcp-modal-oauth-port",
+    className: "form-control form-control-sm bg-black text-light border-secondary font-monospace",
+    attrs: {
+      type: "number",
+      min: "0",
+      max: "65535",
+      placeholder: "Automatic ephemeral port (recommended)",
+    },
+  });
+  oauthPortInput.value = initialForm.oauthRedirectPort ?? "";
+  oauthPortInput.addEventListener("input", markDirty);
+
+  const oauthCimdInput = el("input", {
+    id: "mcp-modal-oauth-cimd",
+    className: "form-control form-control-sm bg-black text-light border-secondary font-monospace",
+    attrs: {
+      type: "url",
+      placeholder: "https://example.com/oauth/client-metadata.json",
+    },
+  });
+  oauthCimdInput.value = initialForm.oauthClientMetadataUrl ?? "";
+  oauthCimdInput.addEventListener("input", markDirty);
+
+  const hasExistingOAuthOverrides = Boolean(
+    (initialForm.oauthClientId ?? "").trim() ||
+      (initialForm.oauthScopes ?? "").trim() ||
+      (initialForm.oauthRedirectPort ?? "").trim() ||
+      (initialForm.oauthClientMetadataUrl ?? "").trim() ||
+      hasOAuthClientSecret,
+  );
+  const advancedOAuthDetails = el(
+    "details",
+    {
+      className: "mt-3 border border-secondary rounded p-2",
+      ...(hasExistingOAuthOverrides ? { attrs: { open: "open" } } : {}),
+    },
+    [
+      el("summary", {
+        className: "small text-secondary fw-semibold",
+        text: "Advanced OAuth 2.1 Settings (Optional)",
       }),
-    ]),
+      el("p", {
+        className: "small text-secondary mt-2 mb-2",
+        text: "Most OAuth MCP servers (such as ClickUp) register automatically via Dynamic Client Registration and need none of these fields.",
+      }),
+      el("div", { className: "sag-prov-field-grid" }, [
+        el("div", undefined, [
+          el("label", {
+            className: "form-label small mb-1 fw-semibold",
+            text: "OAuth Client ID",
+            attrs: { for: "mcp-modal-oauth-client-id" },
+          }),
+          oauthClientIdInput,
+        ]),
+        el("div", undefined, [
+          el("label", {
+            className: "form-label small mb-1 fw-semibold",
+            text: "OAuth Scopes",
+            attrs: { for: "mcp-modal-oauth-scopes" },
+          }),
+          oauthScopesInput,
+        ]),
+        el("div", undefined, [
+          el("label", {
+            className: "form-label small mb-1 fw-semibold",
+            text: "OAuth Client Secret (write-only)",
+            attrs: { for: "mcp-modal-oauth-client-secret" },
+          }),
+          oauthClientSecretInput,
+          ...clearOAuthSecretChildren,
+        ]),
+        el("div", undefined, [
+          el("label", {
+            className: "form-label small mb-1 fw-semibold",
+            text: "Fixed Redirect Port",
+            attrs: { for: "mcp-modal-oauth-port" },
+          }),
+          oauthPortInput,
+        ]),
+        el("div", { className: "sag-prov-field-full" }, [
+          el("label", {
+            className: "form-label small mb-1 fw-semibold",
+            text: "Client Metadata URL (CIMD, https://)",
+            attrs: { for: "mcp-modal-oauth-cimd" },
+          }),
+          oauthCimdInput,
+        ]),
+      ]),
+    ],
+  );
+
+  const credHeaderBadges: HTMLElement[] = [
+    el("h4", { className: "h6 text-info mb-0", text: "Credentials" }),
+  ];
+  if (hasOAuthToken) {
+    credHeaderBadges.push(
+      el("span", { className: "badge text-bg-primary", text: "OAuth signed in" }),
+    );
+  }
+  credHeaderBadges.push(
+    el("span", {
+      className: hasBearerToken ? "badge text-bg-info" : "badge text-bg-secondary",
+      text: hasBearerToken ? "Bearer token in keychain" : "No static bearer token",
+    }),
+  );
+  if (!isNew && onStartOAuth && !dirty) {
+    credHeaderBadges.push(
+      btn(
+        hasOAuthToken ? "Re-authenticate OAuth" : "Sign In with OAuth",
+        "btn btn-sm btn-outline-primary py-0 ms-auto",
+        () => {
+          closingConfirmed = true;
+          dlg.close();
+          onStartOAuth(originalName);
+        },
+      ),
+    );
+  }
+
+  const credentialsSection = el("section", { className: "mb-4" }, [
+    el("div", { className: "d-flex flex-wrap align-items-center gap-2 mb-2" }, credHeaderBadges),
     el("div", { className: "mb-2" }, [
       el("label", {
         className: "form-label small mb-1 fw-semibold",
-        text: "Bearer Token (write-only)",
+        text: "Bearer Token (optional, leave blank for OAuth servers)",
         attrs: { for: "mcp-modal-bearer" },
       }),
       bearerInput,
@@ -745,8 +1197,9 @@ function openMCPServerModal(opts: OpenMCPServerModalOptions): void {
     ]),
     el("p", {
       className: "small text-secondary mb-0",
-      text: "Secret headers like Authorization and X-API-Key are automatically stored in your OS keychain as ${secret:...}.",
+      text: "Servers using OAuth 2.1 prompt for browser sign-in automatically after saving. Static Authorization and X-API-Key headers are stored in your OS keychain as ${secret:...}.",
     }),
+    advancedOAuthDetails,
   ]);
 
   // --- Behavior Section ---
@@ -930,9 +1383,27 @@ function openMCPServerModal(opts: OpenMCPServerModalOptions): void {
         setModalError(headersErr);
         return;
       }
+      const rawRedirectPort = oauthPortInput.value.trim();
+      if (
+        rawRedirectPort !== "" &&
+        (!/^\d+$/.test(rawRedirectPort) || Number(rawRedirectPort) < 0 || Number(rawRedirectPort) > 65535)
+      ) {
+        setModalError("OAuth redirect port must be an integer between 0 and 65535.");
+        advancedOAuthDetails.setAttribute("open", "open");
+        oauthPortInput.focus();
+        return;
+      }
+      const rawCimd = oauthCimdInput.value.trim();
+      if (rawCimd !== "" && !rawCimd.toLowerCase().startsWith("https://")) {
+        setModalError("OAuth Client Metadata URL must start with https://.");
+        advancedOAuthDetails.setAttribute("open", "open");
+        oauthCimdInput.focus();
+        return;
+      }
     }
 
     const shouldClearBearer = !isStdio && Boolean(clearBearerCb?.checked);
+    const shouldClearOAuthSecret = !isStdio && Boolean(clearOAuthSecretCb?.checked);
     const form: MCPServerForm = {
       name,
       transport,
@@ -948,6 +1419,12 @@ function openMCPServerModal(opts: OpenMCPServerModalOptions): void {
             headers: headersEditor.serialize(),
             bearer: shouldClearBearer ? "" : bearerInput.value,
             ...(shouldClearBearer ? { clearBearerToken: true } : {}),
+            oauthClientId: oauthClientIdInput.value.trim(),
+            oauthClientSecret: shouldClearOAuthSecret ? "" : oauthClientSecretInput.value,
+            ...(shouldClearOAuthSecret ? { clearOAuthClientSecret: true } : {}),
+            oauthScopes: oauthScopesInput.value.trim(),
+            oauthRedirectPort: oauthPortInput.value.trim(),
+            oauthClientMetadataUrl: oauthCimdInput.value.trim(),
           }),
       timeout: timeoutRaw,
       description: descInput.value.trim(),
@@ -973,7 +1450,7 @@ function openMCPServerModal(opts: OpenMCPServerModalOptions): void {
       dirty = false;
       closingConfirmed = true;
       dlg.close();
-      await onSaved(`Saved MCP server "${name}".`);
+      await onSaved(name, `Saved MCP server "${name}".`);
     } catch (err) {
       setModalError(formatError(err));
       saving = false;
@@ -1007,20 +1484,41 @@ async function renderMCPServersSubTab(
     callbacks?.onNotify?.(msg, isErr);
   };
 
-  const load = async (flash = "", isErr = false): Promise<void> => {
+  const openSignIn = (serverName: string): void => {
+    openMCPOAuthModal({
+      sessionId,
+      serverName,
+      onNotify: notify,
+      onSignedIn: async (msg) => {
+        await load(msg, false);
+      },
+    });
+  };
+
+  const handleSavedServer = async (savedName: string, msg: string): Promise<void> => {
+    notify(msg, false);
+    const refreshed = await load(msg, false);
+    if (!refreshed) return;
+    const savedSrv = refreshed.servers.find((s) => s.name === savedName);
+    if (savedSrv && !savedSrv.disabled && (savedSrv.status ?? "").trim().toLowerCase() === "auth_required") {
+      openSignIn(savedSrv.name);
+    }
+  };
+
+  const load = async (flash = "", isErr = false): Promise<MCPListResult | null> => {
     const seq = ++loadSeq;
     let data: MCPListResult;
     try {
       data = await rpc.mcpList(sessionId);
     } catch (err) {
-      if (seq !== loadSeq) return;
+      if (seq !== loadSeq) return null;
       clearNode(container);
       const msg = formatError(err);
       container.appendChild(el("div", { className: "alert alert-danger py-2 px-3 small", text: msg }));
       notify(msg, true);
-      return;
+      return null;
     }
-    if (seq !== loadSeq) return;
+    if (seq !== loadSeq) return null;
     if (!data.projectAvailable) {
       lastScope = "global";
     }
@@ -1037,10 +1535,7 @@ async function renderMCPServersSubTab(
         sessionId,
         projectAvailable: data.projectAvailable,
         initialScope: lastScope,
-        onSaved: async (msg) => {
-          notify(msg, false);
-          await load(msg, false);
-        },
+        onSaved: handleSavedServer,
       });
     };
 
@@ -1082,12 +1577,14 @@ async function renderMCPServersSubTab(
           btn("+ Add MCP Server", "btn btn-sm btn-primary", openAdd),
         ]),
       );
-      return;
+      return data;
     }
 
     const listEl = el("div", { className: "sag-prov-list" });
     for (const srv of data.servers) {
       const health = classifyMCPServerHealth(srv);
+      const isAuthRequired = !srv.disabled && (srv.status ?? "").trim().toLowerCase() === "auth_required";
+      const isHttpOrSse = srv.transport === "http" || srv.transport === "sse";
       const readOnlyLabel = srv.source
         ? srv.source.toLowerCase().includes("read-only")
           ? srv.source
@@ -1099,6 +1596,15 @@ async function renderMCPServersSubTab(
         el("span", { className: "sag-prov-row-name", text: srv.name }),
         el("span", { className: healthBadgeClass(health.tone), text: health.label }),
       ];
+      if (srv.hasOAuthToken) {
+        badges.push(
+          el("span", {
+            className: "badge text-bg-primary",
+            text: "OAuth",
+            title: "Authenticated via MCP OAuth 2.1",
+          }),
+        );
+      }
       if (srv.scope) {
         badges.push(
           el("span", {
@@ -1142,7 +1648,14 @@ async function renderMCPServersSubTab(
         el("div", { className: "sag-prov-row-meta" }, metaParts),
       ];
       const errText = (srv.lastError ?? "").trim();
-      if (errText) {
+      if (isAuthRequired) {
+        infoChildren.push(
+          el("div", {
+            className: "small text-warning mt-1",
+            text: "Sign in with OAuth to authorize Sagittarius and discover tools.",
+          }),
+        );
+      } else if (errText) {
         infoChildren.push(
           el("div", {
             className: "small text-danger font-monospace mt-1",
@@ -1152,6 +1665,35 @@ async function renderMCPServersSubTab(
       }
 
       const actionButtons: HTMLElement[] = [];
+      if (isHttpOrSse && isAuthRequired) {
+        actionButtons.push(
+          btn("Sign In", "btn btn-sm btn-primary", () => {
+            openSignIn(srv.name);
+          }),
+        );
+      }
+      if (isHttpOrSse && srv.hasOAuthToken) {
+        const signOutBtn = btn("Sign Out", "btn btn-sm btn-outline-secondary", () => {
+          if (signOutBtn.disabled) return;
+          signOutBtn.disabled = true;
+          signOutBtn.textContent = "Signing out...";
+          void rpc
+            .mcpOAuthLogout(sessionId, srv.name)
+            .then(() => {
+              const msg = `Signed out of ${srv.name}.`;
+              notify(msg, false);
+              return load(msg, false);
+            })
+            .catch((err) => {
+              const msg = formatError(err);
+              flashSlot.show(msg, true);
+              notify(msg, true);
+              signOutBtn.disabled = false;
+              signOutBtn.textContent = "Sign Out";
+            });
+        });
+        actionButtons.push(signOutBtn);
+      }
       if (srv.editable) {
         const toggleBtn = btn(
           srv.disabled ? "Enable" : "Disable",
@@ -1188,10 +1730,8 @@ async function renderMCPServersSubTab(
             projectAvailable: data.projectAvailable,
             initialScope,
             existingServer: srv,
-            onSaved: async (msg) => {
-              notify(msg, false);
-              await load(msg, false);
-            },
+            onSaved: handleSavedServer,
+            onStartOAuth: openSignIn,
           });
         });
 
@@ -1237,6 +1777,7 @@ async function renderMCPServersSubTab(
     }
 
     container.appendChild(listEl);
+    return data;
   };
 
   await load();

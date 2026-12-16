@@ -41,6 +41,7 @@ func (h *wmMockHost) PickTextFile(_, _ string) (string, error)   { return "", ni
 func (h *wmMockHost) SaveFileDialog(_, _ string) (string, error) { return "", nil }
 func (h *wmMockHost) RevealInFileManager(string) error           { return nil }
 func (h *wmMockHost) OpenInDefaultApp(string) error              { return nil }
+func (h *wmMockHost) OpenURL(string) error                       { return nil }
 func (h *wmMockHost) SetClipboardText(string) error              { return nil }
 func (h *wmMockHost) RequestNotificationAuth() (bool, error)     { return true, nil }
 func (h *wmMockHost) SendNotification(_, _, _, _ string) error   { return nil }

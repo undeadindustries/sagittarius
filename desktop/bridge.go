@@ -232,6 +232,13 @@ func (h *wailsHost) OpenInDefaultApp(absPath string) error {
 	return h.app.Browser.OpenFile(absPath)
 }
 
+func (h *wailsHost) OpenURL(rawURL string) error {
+	if h.app == nil {
+		return errors.New("application not initialized")
+	}
+	return h.app.Browser.OpenURL(rawURL)
+}
+
 func (h *wailsHost) SetClipboardText(text string) error {
 	if h.app == nil {
 		return errors.New("application not initialized")

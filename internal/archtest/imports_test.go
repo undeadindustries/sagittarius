@@ -678,6 +678,9 @@ func TestTCPListenRestrictedToDaemonTCP(t *testing.T) {
 						pos := fset.Position(node.Pos())
 						t.Errorf("forbidden TCP/HTTP listener %s in %s:%d (only internal/daemon/tcp.go may listen on TCP)", call, rel, pos.Line)
 					case "net.Listen":
+						if rel == "internal/mcp/oauth_loopback.go" && isLoopbackIPv4ListenCall(node) {
+							return true
+						}
 						if len(node.Args) > 0 {
 							if lit, ok := node.Args[0].(*ast.BasicLit); ok {
 								netw, _ := strconv.Unquote(lit.Value)
@@ -697,6 +700,32 @@ func TestTCPListenRestrictedToDaemonTCP(t *testing.T) {
 			t.Fatalf("walk %s: %v", top, err)
 		}
 	}
+}
+
+// isLoopbackIPv4ListenCall permits net.Listen("tcp4", "127.0.0.1:...") strictly
+// for the one-shot RFC 8252 loopback OAuth callback receiver.
+func isLoopbackIPv4ListenCall(call *ast.CallExpr) bool {
+	if len(call.Args) != 2 {
+		return false
+	}
+	netLit, ok := call.Args[0].(*ast.BasicLit)
+	if !ok {
+		return false
+	}
+	if netw, err := strconv.Unquote(netLit.Value); err != nil || netw != "tcp4" {
+		return false
+	}
+	switch addr := call.Args[1].(type) {
+	case *ast.BasicLit:
+		s, err := strconv.Unquote(addr.Value)
+		return err == nil && strings.HasPrefix(s, "127.0.0.1:")
+	case *ast.BinaryExpr:
+		if lit, ok := addr.X.(*ast.BasicLit); ok {
+			s, err := strconv.Unquote(lit.Value)
+			return err == nil && strings.HasPrefix(s, "127.0.0.1:")
+		}
+	}
+	return false
 }
 
 func allowedCharmFile(rel string) bool {

@@ -69,7 +69,7 @@ SAGITTARIUS_PARITY_FORK=1 SAGITTARIUS_FORK_DIR=../gemini-cli go test -v ./tests/
 | `/theme` / `/mouse` / `/screen` | Implemented | Persisted `default`/`greyscale` theme switcher (`Alt+T`), mouse capture toggle (`Alt+M`), and `fullscreen`/`inline` layout switch |
 | `/memory` / `/constraints` / `/scratchpad` / `/readonly` | Implemented | `MEMORY.md` management (`add`, `list`, `remove`, `compact`, `reload`), standing constraints, model scratchpad, and durable read-only posture |
 | `/skills` | Implemented | `list` and `reload`, plus inline `@skill:<name>` mentions |
-| `/mcp` | Implemented | Interactive server manager (`settings` / bare `/mcp`) plus `list` and `reload` |
+| `/mcp` | Implemented | Interactive server manager (`settings` / `auth` / bare `/mcp`, including OAuth 2.1 + PKCE sign-in/out) plus `list` and `reload` |
 | `/tools` | Implemented | Interactive built-in and MCP tool toggle / read-only allowlist view, plus `list` and `desc` |
 | `/agents` | Implemented | `list` and `reload` local agent definition discovery |
 | `/hooks` | Implemented | `list`, `enable`, `disable`, `enable-all`, `disable-all`, `reload`, `test`, `trust`, and `trust-all` |
@@ -81,7 +81,7 @@ SAGITTARIUS_PARITY_FORK=1 SAGITTARIUS_FORK_DIR=../gemini-cli go test -v ./tests/
 | Command | Reason |
 |---------|--------|
 | `/bug`, `/commands`, `/directory`, `/extensions` | Deferred post-parity |
-| `/mcp auth`, `/mcp enable`/`disable` (typed CLI subcommands) | Interactive `/mcp` wizard handles add/edit/enable/disable/remove; OAuth flow deferred |
+| `/mcp enable`/`disable` (typed CLI subcommands) | Interactive `/mcp` wizard handles add/edit/enable/disable/remove and OAuth 2.1 sign-in/out |
 | `/skills enable`/`disable`/`link` | Global `sagittarius.skillsEnabled` toggle implemented; per-skill CLI subcommands deferred |
 | `/agents enable`/`disable`/`config` | Built-in `task` and `code_task` subagents implemented (`/subagents`); custom agent runner deferred |
 | `/auth signin`/`signout` (consumer OAuth) | Consumer Gemini OAuth / Code Assist not supported (use `gemini-apikey`, `gemini-vertex`, or `gemini-enterprise`) |

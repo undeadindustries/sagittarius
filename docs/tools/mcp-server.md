@@ -68,14 +68,69 @@ directly to `settings.json`:
     secrets to the new server name. Removing a server deletes all of its stored
     header secrets alongside its bearer token.
 - Environment variable references (`${VAR}`) are also supported in header values.
-- OAuth MCP authentication is **deferred** in v1; complex OAuth flows will be
-  added in a follow-up.
+
+### OAuth 2.1 authentication (hosted HTTP / SSE servers)
+
+Hosted MCP servers such as ClickUp (`https://mcp.clickup.com/mcp`), Linear,
+Sentry, and Notion require OAuth 2.1 Authorization Code + PKCE (`S256`) rather
+than static API keys. Sagittarius supports the MCP OAuth 2.1 specification out
+of the box:
+
+- **Zero-config discovery and registration:** Sagittarius discovers Protected
+  Resource Metadata (RFC 9728) and Authorization Server Metadata (RFC 8414 /
+  OpenID Connect), and registers a public client automatically via Dynamic
+  Client Registration (RFC 7591) when no static client ID is configured.
+- **No background browser popups:** Session startup and background reloads never
+  open browser windows unprompted. Stored tokens refresh silently in the
+  background (persisting rotated refresh tokens to your OS keychain or encrypted
+  credentials file). When a server needs initial authorization or a revoked
+  token must be renewed, its status becomes `Needs Sign-In` (`sign-in required`
+  in the TUI).
+- **Desktop GUI:** Open **Settings -> MCP Servers -> + Add MCP Server**, set
+  Transport to `http` and URL to `https://mcp.clickup.com/mcp`, and click
+  **Save Server**. Saving automatically opens the OAuth sign-in dialog and
+  launches your default browser. You can also click **Sign In** or **Sign Out**
+  directly on any HTTP/SSE server row.
+- **Terminal UI:** Run `/mcp` (or `/mcp auth`), highlight the HTTP/SSE server,
+  and press `o` to sign in or `O` (`Shift+O`) to sign out.
+- **Remote SSH sessions:** When running over SSH where `http://127.0.0.1` on
+  your laptop cannot reach the remote host directly, copy the authorization link
+  (`c` in `/mcp`, or **Copy Sign-In Link** in Desktop), approve in your local
+  browser, and paste the resulting `http://127.0.0.1:<port>/callback?code=...&state=...`
+  URL back into Sagittarius (`p` in `/mcp`, or **Paste callback URL** in
+  Desktop).
+- **Optional pre-registered client settings:** Servers that disable Dynamic
+  Client Registration can set an `oauth` block in `settings.json` (or under
+  **Advanced OAuth 2.1 Settings** in the UI). Any `OAuth Client Secret` is
+  stored in the credentials layer under `sagittarius-mcp-<server>`, never in
+  `settings.json`:
+  ```json
+  {
+    "mcpServers": {
+      "clickup": {
+        "httpUrl": "https://mcp.clickup.com/mcp",
+        "type": "http"
+      },
+      "custom-oauth": {
+        "httpUrl": "https://mcp.example.com/mcp",
+        "type": "http",
+        "oauth": {
+          "clientId": "my-client-id",
+          "scopes": ["read", "write"],
+          "redirectPort": 49152,
+          "clientMetadataUrl": "https://app.example.com/oauth/client.json"
+        }
+      }
+    }
+  }
+  ```
 
 ## Slash commands
 
 | Command | Description |
 |---------|-------------|
-| `/mcp` | Open the server wizard: add, edit, enable/disable, remove, reload |
+| `/mcp` | Open the server wizard: add, edit, sign in/out (OAuth), enable/disable, remove, reload |
+| `/mcp auth` | Open the MCP manager to sign in or sign out of an OAuth server |
 | `/mcp settings` | Open the same server wizard (listed so it appears in completion) |
 | `/mcp list` | Show configured servers and connection status (text) |
 | `/mcp reload` | Reconnect servers and rediscover tools |

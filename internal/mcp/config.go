@@ -30,6 +30,7 @@ type ServerConfig struct {
 	ReadOnlyTools []string
 	Disabled      bool
 	RunsOn        string // "client" (default) | "host"
+	OAuth         *config.MCPOAuthConfig
 }
 
 // FromSettings converts a config.MCPServerConfig into a runtime ServerConfig.
@@ -45,6 +46,14 @@ func FromSettings(name string, cfg config.MCPServerConfig) ServerConfig {
 	disabled := false
 	if cfg.Disabled != nil {
 		disabled = *cfg.Disabled
+	}
+	var oauthCfg *config.MCPOAuthConfig
+	if cfg.OAuth != nil {
+		copied := *cfg.OAuth
+		copied.Scopes = append([]string(nil), cfg.OAuth.Scopes...)
+		if copied.ClientID != "" || copied.ClientMetadataURL != "" || len(copied.Scopes) > 0 || copied.RedirectPort > 0 {
+			oauthCfg = &copied
+		}
 	}
 	return ServerConfig{
 		Name:          name,
@@ -65,6 +74,7 @@ func FromSettings(name string, cfg config.MCPServerConfig) ServerConfig {
 		ReadOnlyTools: append([]string(nil), cfg.ReadOnlyTools...),
 		Disabled:      disabled,
 		RunsOn:        cfg.RunsOn,
+		OAuth:         oauthCfg,
 	}
 }
 

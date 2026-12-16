@@ -3,10 +3,22 @@ package config
 import (
 	"encoding/json"
 	"fmt"
+	"net/url"
 	"path"
 	"sort"
 	"strings"
 )
+
+// MCPOAuthConfig holds optional non-secret OAuth 2.1 client overrides for an
+// HTTP or SSE MCP server. Zero-config Dynamic Client Registration works when
+// omitted; pre-registered corporate OAuth apps can set ClientID, Scopes, or a
+// fixed loopback RedirectPort. Client secrets live in internal/credentials.
+type MCPOAuthConfig struct {
+	ClientID          string   `json:"clientId,omitempty"`
+	ClientMetadataURL string   `json:"clientMetadataUrl,omitempty"`
+	Scopes            []string `json:"scopes,omitempty"`
+	RedirectPort      int      `json:"redirectPort,omitempty"`
+}
 
 // MCPServerConfig mirrors fork MCPServerConfig for settings.json mcpServers entries.
 type MCPServerConfig struct {
@@ -36,7 +48,8 @@ type MCPServerConfig struct {
 	// RunsOn selects where a stdio MCP server runs in remote SSH sessions:
 	// "client" (default for global entries) or "host" (stdio only; enforced for
 	// remote project entries so a remote repo never spawns a local process).
-	RunsOn string `json:"runsOn,omitempty"`
+	RunsOn string          `json:"runsOn,omitempty"`
+	OAuth  *MCPOAuthConfig `json:"oauth,omitempty"`
 }
 
 // MCPServers returns configured MCP servers from settings Raw passthrough.
@@ -74,6 +87,9 @@ func (s *Settings) SetMCPServer(name string, cfg MCPServerConfig) error {
 		return err
 	}
 	if err := ValidateMCPReadOnlyPatterns(cfg.ReadOnlyTools); err != nil {
+		return err
+	}
+	if err := ValidateMCPOAuthConfig(cfg.OAuth); err != nil {
 		return err
 	}
 	servers, err := s.MCPServers()
@@ -159,6 +175,25 @@ func ValidateMCPReadOnlyPatterns(patterns []string) error {
 			if _, err := path.Match(p, ""); err != nil {
 				return fmt.Errorf("invalid readOnlyTools glob pattern %q: %w", p, err)
 			}
+		}
+	}
+	return nil
+}
+
+// ValidateMCPOAuthConfig validates optional non-secret OAuth overrides so
+// invalid loopback ports or non-HTTPS Client ID Metadata Document URLs are
+// caught at save time rather than failing mid-handshake.
+func ValidateMCPOAuthConfig(cfg *MCPOAuthConfig) error {
+	if cfg == nil {
+		return nil
+	}
+	if cfg.RedirectPort < 0 || cfg.RedirectPort > 65535 {
+		return fmt.Errorf("oauth.redirectPort must be between 0 and 65535, got %d", cfg.RedirectPort)
+	}
+	if raw := strings.TrimSpace(cfg.ClientMetadataURL); raw != "" {
+		u, err := url.Parse(raw)
+		if err != nil || !strings.EqualFold(u.Scheme, "https") || u.Host == "" || u.Path == "" || u.Path == "/" {
+			return fmt.Errorf("oauth.clientMetadataUrl %q must be a non-root https:// URL", raw)
 		}
 	}
 	return nil

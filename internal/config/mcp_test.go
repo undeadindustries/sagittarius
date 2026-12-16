@@ -237,4 +237,21 @@ func TestSetMCPServerReadOnlyTools(t *testing.T) {
 	if err := s.SetMCPServer("bad", MCPServerConfig{Command: "echo", ReadOnlyTools: []string{"bad_["}}); err == nil {
 		t.Fatal("expected SetMCPServer error for malformed readOnlyTools glob pattern")
 	}
+	if err := s.SetMCPServer("bad-port", MCPServerConfig{HTTPURL: "https://mcp.example.com/mcp", OAuth: &MCPOAuthConfig{RedirectPort: 70000}}); err == nil {
+		t.Fatal("expected SetMCPServer error for out-of-range oauth.redirectPort")
+	}
+	if err := s.SetMCPServer("bad-cimd", MCPServerConfig{HTTPURL: "https://mcp.example.com/mcp", OAuth: &MCPOAuthConfig{ClientMetadataURL: "http://example.com/client.json"}}); err == nil {
+		t.Fatal("expected SetMCPServer error for non-HTTPS oauth.clientMetadataUrl")
+	}
+	if err := s.SetMCPServer("ok-oauth", MCPServerConfig{
+		HTTPURL: "https://mcp.example.com/mcp",
+		OAuth: &MCPOAuthConfig{
+			ClientID:          "cid-1",
+			ClientMetadataURL: "https://app.example.com/oauth/client.json",
+			Scopes:            []string{"read", "write"},
+			RedirectPort:      3142,
+		},
+	}); err != nil {
+		t.Fatalf("valid MCPOAuthConfig rejected: %v", err)
+	}
 }

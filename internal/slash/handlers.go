@@ -10,6 +10,7 @@ import (
 
 	"github.com/undeadindustries/sagittarius/internal/agents"
 	"github.com/undeadindustries/sagittarius/internal/config"
+	"github.com/undeadindustries/sagittarius/internal/mcp"
 	"github.com/undeadindustries/sagittarius/internal/session"
 	"github.com/undeadindustries/sagittarius/internal/version"
 )
@@ -665,6 +666,13 @@ func mcpCommand() Command {
 				Handler:     handleMCPReload,
 			},
 			{
+				Name:        "auth",
+				Description: "Sign in or manage OAuth for an MCP server — opens the MCP manager",
+				Args:        "[server]",
+				Interactive: true,
+				Handler:     handleMCP,
+			},
+			{
 				// Registered so the wizard appears in the subcommand
 				// completion dropdown and /help; bare /mcp already opens it,
 				// but an unregistered entry point is undiscoverable there.
@@ -900,8 +908,12 @@ func handleMCPList(ctx *Context) Result {
 	}
 	lines := []string{"MCP servers:"}
 	for _, st := range states {
-		line := fmt.Sprintf("  %s: %s (%d tools)", st.Name, st.Status, st.ToolCount)
-		if st.LastError != "" {
+		statusLabel := string(st.Status)
+		if st.Status == mcp.ServerAuthRequired {
+			statusLabel = "sign-in required"
+		}
+		line := fmt.Sprintf("  %s: %s (%d tools)", st.Name, statusLabel, st.ToolCount)
+		if st.LastError != "" && st.Status != mcp.ServerAuthRequired {
 			line += " — " + st.LastError
 		}
 		lines = append(lines, line)

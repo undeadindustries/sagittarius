@@ -4,6 +4,7 @@ import (
 	"context"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 func TestMCPHeaderSecretRoundTrip(t *testing.T) {
@@ -79,6 +80,47 @@ func TestMCPHeaderSecretRoundTrip(t *testing.T) {
 	gotBearer, err = ResolveMCPServerBearer(ctx, server)
 	if err != nil || gotBearer != "" {
 		t.Fatalf("after delete ResolveMCPServerBearer() = %q, want empty", gotBearer)
+	}
+
+	exp := time.Date(2027, 1, 2, 3, 4, 5, 0, time.UTC)
+	rec := MCPOAuthRecord{
+		ServerURL:    "https://mcp.clickup.com/mcp",
+		Resource:     "https://mcp.clickup.com/mcp",
+		Issuer:       "https://mcp.clickup.com",
+		TokenURL:     "https://mcp.clickup.com/oauth/token",
+		ClientID:     "dcr-client-1",
+		AccessToken:  "at-123",
+		RefreshToken: "rt-456",
+		Expiry:       exp,
+	}
+	if err := SetMCPServerOAuth(ctx, server, rec); err != nil {
+		t.Fatalf("SetMCPServerOAuth() error = %v", err)
+	}
+	if err := SetMCPServerOAuthClientSecret(ctx, server, "cs-secret-789"); err != nil {
+		t.Fatalf("SetMCPServerOAuthClientSecret() error = %v", err)
+	}
+	gotOAuth, err := ResolveMCPServerOAuth(ctx, server)
+	if err != nil || gotOAuth == nil {
+		t.Fatalf("ResolveMCPServerOAuth() = %+v, err = %v", gotOAuth, err)
+	}
+	if gotOAuth.AccessToken != "at-123" || gotOAuth.RefreshToken != "rt-456" || !gotOAuth.Expiry.Equal(exp) {
+		t.Fatalf("ResolveMCPServerOAuth() = %+v, want matching record", gotOAuth)
+	}
+	gotCS, err := ResolveMCPServerOAuthClientSecret(ctx, server)
+	if err != nil || gotCS != "cs-secret-789" {
+		t.Fatalf("ResolveMCPServerOAuthClientSecret() = %q, err = %v", gotCS, err)
+	}
+	if err := DeleteMCPServerOAuth(ctx, server); err != nil {
+		t.Fatalf("DeleteMCPServerOAuth() error = %v", err)
+	}
+	if after, err := ResolveMCPServerOAuth(ctx, server); err != nil || after != nil {
+		t.Fatalf("after DeleteMCPServerOAuth() = %+v, err = %v", after, err)
+	}
+	if err := DeleteMCPServerOAuthClientSecret(ctx, server); err != nil {
+		t.Fatalf("DeleteMCPServerOAuthClientSecret() error = %v", err)
+	}
+	if afterCS, err := ResolveMCPServerOAuthClientSecret(ctx, server); err != nil || afterCS != "" {
+		t.Fatalf("after DeleteMCPServerOAuthClientSecret() = %q, err = %v", afterCS, err)
 	}
 }
 

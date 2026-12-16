@@ -20,6 +20,9 @@ func (m Model) View() string {
 	if m.reloading {
 		return m.wrapBox(m.viewReloading())
 	}
+	if m.startingOAuth {
+		return m.wrapBox(m.viewStartingOAuth())
+	}
 
 	switch m.screen {
 	case screenForm:
@@ -28,6 +31,10 @@ func (m Model) View() string {
 		return m.wrapBox(m.viewField() + m.statusLines())
 	case screenDelete:
 		return m.wrapBox(m.viewDelete() + m.statusLines())
+	case screenOAuth:
+		return m.wrapBox(m.viewOAuth() + m.statusLines())
+	case screenOAuthPaste:
+		return m.wrapBox(m.viewOAuthPaste() + m.statusLines())
 	default:
 		return m.fitBox(m.serverList())
 	}
@@ -72,6 +79,37 @@ func (m Model) viewReloading() string {
 	return b.String()
 }
 
+func (m Model) viewStartingOAuth() string {
+	var b strings.Builder
+	b.WriteString(overlay.Title(m.th, "OAuth Sign-In") + "\n\n")
+	b.WriteString(m.spin.View() + " " + m.th.Dim.Render("Discovering OAuth metadata and registering client…"))
+	return b.String()
+}
+
+func (m Model) viewOAuth() string {
+	var b strings.Builder
+	b.WriteString(overlay.Title(m.th, "OAuth Sign-In: "+m.oauthFlow.ServerName) + "\n\n")
+	if m.completingOAuth {
+		b.WriteString(m.spin.View() + " " + m.th.Dim.Render("Exchanging authorization code and reconnecting…") + "\n\n")
+	} else {
+		b.WriteString(m.spin.View() + " " + m.th.Dim.Render("Waiting for browser authorization…") + "\n\n")
+	}
+	b.WriteString(m.th.Dim.Render("Authorization URL:") + "\n")
+	b.WriteString(m.wrap(m.oauthFlow.AuthURL) + "\n\n")
+	b.WriteString(m.th.Dim.Render(m.wrap("Remote SSH session? Copy the URL (c), authorize in your local browser, then press p to paste the resulting http://127.0.0.1 callback URL.")))
+	b.WriteString("\n\n" + overlay.Hints(m.th, "o open browser • c copy URL • p paste callback URL • Esc cancel"))
+	return b.String()
+}
+
+func (m Model) viewOAuthPaste() string {
+	var b strings.Builder
+	b.WriteString(overlay.Title(m.th, "Complete OAuth Sign-In: "+m.oauthFlow.ServerName) + "\n\n")
+	b.WriteString(m.wrap("Paste the full http://127.0.0.1 callback URL from your browser address bar:") + "\n\n")
+	b.WriteString(m.input.View())
+	b.WriteString("\n\n" + overlay.Hints(m.th, "Enter complete sign-in • Esc back"))
+	return b.String()
+}
+
 func (m Model) serverList() overlay.List {
 	dim := m.th.Dim
 	rows := make([]string, 0, len(m.servers))
@@ -86,8 +124,13 @@ func (m Model) serverList() overlay.List {
 		}
 		if srv.Disabled {
 			meta = append(meta, "disabled")
+		} else if srv.Status == "auth_required" {
+			meta = append(meta, "sign-in required")
 		} else if srv.Status != "" {
 			meta = append(meta, srv.Status)
+		}
+		if srv.HasOAuthToken {
+			meta = append(meta, "oauth")
 		}
 		if srv.ToolCount > 0 {
 			meta = append(meta, fmt.Sprintf("%d tools", srv.ToolCount))
@@ -103,7 +146,7 @@ func (m Model) serverList() overlay.List {
 	return overlay.List{
 		Head:   overlay.Title(m.th, "MCP Servers") + "\n",
 		Rows:   rows,
-		Foot:   overlay.Foot(m.th, m.info, m.errMsg, "↑/↓ move • Enter edit • a add • x remove • d disable • r reload • t tools • Esc close"),
+		Foot:   overlay.Foot(m.th, m.info, m.errMsg, "↑/↓ move • Enter edit • a add • o sign in • O sign out • x remove • d disable • r reload • t tools • Esc close"),
 		Cursor: m.listCursor,
 	}
 }
@@ -147,6 +190,18 @@ func (m Model) fieldLabel(id fieldID) string {
 		return "HTTP headers (K=V,K=V): " + m.valueOrPlaceholder(m.form.Headers)
 	case fBearer:
 		return "Bearer token: " + m.secretPlaceholder(m.form.Bearer)
+	case fReadOnlyTools:
+		return "Read-only tool patterns: " + m.valueOrPlaceholder(derefOpt(m.form.ReadOnlyTools))
+	case fOAuthClientID:
+		return "OAuth client ID (optional): " + m.valueOrPlaceholder(derefOpt(m.form.OAuthClientID))
+	case fOAuthClientSecret:
+		return "OAuth client secret (optional): " + m.secretPlaceholder(m.form.OAuthClientSecret)
+	case fOAuthScopes:
+		return "OAuth scopes (optional): " + m.valueOrPlaceholder(derefOpt(m.form.OAuthScopes))
+	case fOAuthRedirectPort:
+		return "OAuth redirect port (optional): " + m.valueOrPlaceholder(derefOpt(m.form.OAuthRedirectPort))
+	case fOAuthClientMetadataURL:
+		return "OAuth client metadata URL (optional): " + m.valueOrPlaceholder(derefOpt(m.form.OAuthClientMetadataURL))
 	case fTimeout:
 		return "Timeout ms: " + m.valueOrPlaceholder(m.form.Timeout)
 	case fDescription:
@@ -205,6 +260,18 @@ func (m Model) fieldEditLabel() string {
 		return "Comma-separated K=V pairs:"
 	case fBearer:
 		return "Bearer token (stored in keychain, not settings.json):"
+	case fReadOnlyTools:
+		return "Comma-separated tool names or glob patterns (e.g. *_get_*, *_list_*):"
+	case fOAuthClientID:
+		return "Pre-registered OAuth Client ID (leave empty for Dynamic Client Registration):"
+	case fOAuthClientSecret:
+		return "OAuth Client Secret (stored in keychain, not settings.json):"
+	case fOAuthScopes:
+		return "Space- or comma-separated OAuth scopes (leave empty for server defaults):"
+	case fOAuthRedirectPort:
+		return "Fixed loopback callback port (0 or empty for automatic ephemeral port):"
+	case fOAuthClientMetadataURL:
+		return "HTTPS Client ID Metadata Document URL (CIMD, optional):"
 	default:
 		return "New value:"
 	}
@@ -213,7 +280,7 @@ func (m Model) fieldEditLabel() string {
 func (m Model) viewDelete() string {
 	var b strings.Builder
 	b.WriteString(overlay.Title(m.th, "Remove MCP Server") + "\n\n")
-	b.WriteString(m.wrap(fmt.Sprintf("Remove %q? This deletes its settings entry and stored bearer token.", m.deleteName)))
+	b.WriteString(m.wrap(fmt.Sprintf("Remove %q? This deletes its settings entry and stored credentials.", m.deleteName)))
 	b.WriteString("\n\n" + overlay.Hints(m.th, "y/Enter confirm • n/Esc cancel"))
 	return b.String()
 }

@@ -3,12 +3,18 @@ package agent
 import (
 	"context"
 	"fmt"
+	"net"
+	"net/url"
+	"os"
+	"os/exec"
 	"regexp"
+	"runtime"
 	"slices"
 	"sort"
 	"strconv"
 	"strings"
 
+	"github.com/undeadindustries/sagittarius/internal/clipboard"
 	"github.com/undeadindustries/sagittarius/internal/config"
 	"github.com/undeadindustries/sagittarius/internal/credentials"
 	"github.com/undeadindustries/sagittarius/internal/mcp"
@@ -38,6 +44,26 @@ func (d *mcpDialogDeps) serverScope(name string) config.SettingScope {
 }
 
 func (d *mcpDialogDeps) ListServers() []mcpdialog.ServerEntry {
+	entries := d.ListServersNoKeychain()
+	ctx := context.Background()
+	for i := range entries {
+		if entries[i].Transport == mcpdialog.TransportStdio {
+			continue
+		}
+		if rec, err := credentials.ResolveMCPServerOAuth(ctx, entries[i].Name); err == nil && rec != nil && strings.TrimSpace(rec.AccessToken) != "" {
+			entries[i].HasOAuthToken = true
+		}
+		if sec, err := credentials.ResolveMCPServerOAuthClientSecret(ctx, entries[i].Name); err == nil && strings.TrimSpace(sec) != "" {
+			entries[i].HasOAuthClientSecret = true
+		}
+	}
+	return entries
+}
+
+// ListServersNoKeychain builds the in-memory MCP server list without probing
+// OS keyring or encrypted file storage, allowing daemon RPCs to release session
+// locks before performing credential probes.
+func (d *mcpDialogDeps) ListServersNoKeychain() []mcpdialog.ServerEntry {
 	// Read merged settings (project overrides global via shallow merge).
 	docs := d.docs()
 	merged := d.settings()
@@ -248,13 +274,16 @@ func (d *mcpDialogDeps) saveServer(
 		if ok {
 			oldHeaders = oldCfg.Headers
 			// Preserve settings managed outside the server edit form (the
-			// /tools filter toggles, hand-edited stdio cwd, and readOnlyTools
-			// when the caller did not send a readOnlyTools field) so editing
+			// /tools filter toggles, hand-edited stdio cwd, readOnlyTools, and
+			// optional OAuth fields omitted by older/minimal callers) so editing
 			// unrelated fields never silently resets them.
 			cfg.IncludeTools = slices.Clone(oldCfg.IncludeTools)
 			cfg.ExcludeTools = slices.Clone(oldCfg.ExcludeTools)
 			if form.ReadOnlyTools == nil {
 				cfg.ReadOnlyTools = slices.Clone(oldCfg.ReadOnlyTools)
+			}
+			if (form.Transport == mcpdialog.TransportHTTP || form.Transport == mcpdialog.TransportSSE) && oldCfg.OAuth != nil {
+				cfg.OAuth = mergeOAuthConfig(oldCfg.OAuth, cfg.OAuth, form)
 			}
 			cfg.Cwd = oldCfg.Cwd
 		}
@@ -292,6 +321,9 @@ func (d *mcpDialogDeps) saveServer(
 		return err
 	}
 	if err := d.persistMCPHeaderSecrets(ctx, originalName, name, headerSecretsToSet, cfg.Headers, oldHeaders, renamed); err != nil {
+		return err
+	}
+	if err := d.persistMCPOAuthCredentials(ctx, originalName, name, form.Transport, form.OAuthClientSecret, form.ClearOAuthClientSecret, renamed); err != nil {
 		return err
 	}
 	if d.app.deps.Hooks != nil {
@@ -395,6 +427,8 @@ func (d *mcpDialogDeps) RemoveServer(ctx context.Context, name string) error {
 		return err
 	}
 	_ = credentials.DeleteMCPServerBearer(ctx, name)
+	_ = credentials.DeleteMCPServerOAuth(ctx, name)
+	_ = credentials.DeleteMCPServerOAuthClientSecret(ctx, name)
 	if d.app.deps.Hooks != nil {
 		_, err := d.app.deps.Hooks.ReloadMCP(ctx)
 		return err
@@ -421,6 +455,184 @@ func (d *mcpDialogDeps) SetDisabled(ctx context.Context, name string, disabled b
 
 func (d *mcpDialogDeps) Reload(ctx context.Context) (string, error) {
 	return d.app.deps.Hooks.ReloadMCP(ctx)
+}
+
+func (d *mcpDialogDeps) persistMCPOAuthCredentials(
+	ctx context.Context,
+	originalName, name, transport, clientSecret string,
+	clearSecret, renamed bool,
+) error {
+	if transport != mcpdialog.TransportHTTP && transport != mcpdialog.TransportSSE {
+		_ = credentials.DeleteMCPServerOAuth(ctx, name)
+		_ = credentials.DeleteMCPServerOAuthClientSecret(ctx, name)
+		if renamed {
+			_ = credentials.DeleteMCPServerOAuth(ctx, originalName)
+			_ = credentials.DeleteMCPServerOAuthClientSecret(ctx, originalName)
+		}
+		return nil
+	}
+
+	clientSecret = strings.TrimSpace(clientSecret)
+	switch {
+	case clearSecret && clientSecret == "":
+		if err := credentials.DeleteMCPServerOAuthClientSecret(ctx, name); err != nil {
+			return fmt.Errorf("server saved but OAuth client secret delete failed: %w", err)
+		}
+	case clientSecret != "":
+		if err := credentials.SetMCPServerOAuthClientSecret(ctx, name, clientSecret); err != nil {
+			return fmt.Errorf("server saved but OAuth client secret store failed: %w", err)
+		}
+	case renamed:
+		if existing, err := credentials.ResolveMCPServerOAuthClientSecret(ctx, originalName); err == nil && strings.TrimSpace(existing) != "" {
+			if err := credentials.SetMCPServerOAuthClientSecret(ctx, name, existing); err != nil {
+				return fmt.Errorf("server saved but migrating OAuth client secret failed: %w", err)
+			}
+		}
+	}
+
+	if renamed {
+		if rec, err := credentials.ResolveMCPServerOAuth(ctx, originalName); err == nil && rec != nil {
+			_ = credentials.SetMCPServerOAuth(ctx, name, *rec)
+		}
+		_ = credentials.DeleteMCPServerOAuth(ctx, originalName)
+		_ = credentials.DeleteMCPServerOAuthClientSecret(ctx, originalName)
+	}
+	return nil
+}
+
+func (d *mcpDialogDeps) StartOAuth(ctx context.Context, name string) (mcpdialog.OAuthStartInfo, error) {
+	return d.StartOAuthWithReloader(ctx, name, func(rctx context.Context) error {
+		if d.app == nil || d.app.deps.Hooks == nil || d.app.runtime == nil {
+			return nil
+		}
+		_, err := d.Reload(rctx)
+		return err
+	})
+}
+
+// StartOAuthWithReloader initiates an OAuth 2.1 flow for name and invokes
+// onSuccess once token exchange succeeds. Daemon callers supply an opMu-guarded
+// reloader so background callback redemption serializes cleanly with session ops.
+func (d *mcpDialogDeps) StartOAuthWithReloader(
+	ctx context.Context,
+	name string,
+	onSuccess func(context.Context) error,
+) (mcpdialog.OAuthStartInfo, error) {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return mcpdialog.OAuthStartInfo{}, fmt.Errorf("server name is required")
+	}
+	cfg, ok := d.findAnyServerConfig(name)
+	if !ok {
+		return mcpdialog.OAuthStartInfo{}, fmt.Errorf("unknown MCP server %q", name)
+	}
+	var baseEnv []string
+	if d.app != nil && d.app.runtime != nil && d.app.runtime.Catalog != nil && d.app.runtime.Catalog.MCPManager() != nil {
+		baseEnv = d.app.runtime.Catalog.MCPManager().ClientEnv()
+	}
+	start, err := d.app.oauthFlowManager().StartFlow(ctx, mcp.FromSettings(name, cfg), baseEnv, onSuccess)
+	if err != nil {
+		return mcpdialog.OAuthStartInfo{}, err
+	}
+	return mcpdialog.OAuthStartInfo{
+		FlowID:      start.FlowID,
+		ServerName:  start.ServerName,
+		AuthURL:     start.AuthURL,
+		RedirectURL: start.RedirectURL,
+		ExpiresAt:   start.ExpiresAt,
+	}, nil
+}
+
+func (d *mcpDialogDeps) findAnyServerConfig(name string) (config.MCPServerConfig, bool) {
+	if cfg, ok := d.findServerConfig(name); ok {
+		return cfg, true
+	}
+	if d.app != nil && d.app.runtime != nil && d.app.runtime.Catalog != nil {
+		if cfg, ok := d.app.runtime.Catalog.ExtensionLoader().ActiveMCPServers()[name]; ok {
+			return cfg, true
+		}
+	}
+	return config.MCPServerConfig{}, false
+}
+
+func (d *mcpDialogDeps) WaitOAuth(ctx context.Context, flowID string) error {
+	return d.app.oauthFlowManager().WaitFlow(ctx, flowID)
+}
+
+func (d *mcpDialogDeps) CompleteOAuth(ctx context.Context, flowID, callbackURL string) error {
+	return d.app.oauthFlowManager().CompleteFlow(ctx, flowID, callbackURL)
+}
+
+func (d *mcpDialogDeps) CancelOAuth(flowID string) {
+	d.app.oauthFlowManager().CancelFlow(flowID)
+}
+
+func (d *mcpDialogDeps) LogoutOAuth(ctx context.Context, name string) error {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return fmt.Errorf("server name is required")
+	}
+	if err := credentials.DeleteMCPServerOAuth(ctx, name); err != nil {
+		return fmt.Errorf("delete OAuth token for %q: %w", name, err)
+	}
+	if d.app != nil && d.app.deps.Hooks != nil && d.app.runtime != nil {
+		_, err := d.Reload(ctx)
+		return err
+	}
+	return nil
+}
+
+func (d *mcpDialogDeps) OpenBrowser(rawURL string) error {
+	return openSystemBrowser(rawURL, os.Getenv)
+}
+
+func openSystemBrowser(rawURL string, getenv func(string) string) error {
+	cleaned, err := validateBrowserURL(rawURL)
+	if err != nil {
+		return err
+	}
+	if clipboard.IsRemoteSession(getenv) {
+		return mcpdialog.ErrBrowserUnavailable
+	}
+	if runtime.GOOS == "linux" && getenv != nil && getenv("DISPLAY") == "" && getenv("WAYLAND_DISPLAY") == "" {
+		return mcpdialog.ErrBrowserUnavailable
+	}
+
+	var cmd *exec.Cmd
+	switch runtime.GOOS {
+	case "darwin":
+		cmd = exec.Command("open", cleaned)
+	case "windows":
+		cmd = exec.Command("rundll32", "url.dll,FileProtocolHandler", cleaned)
+	default:
+		cmd = exec.Command("xdg-open", cleaned)
+	}
+	cmd.Stdin = nil
+	cmd.Stdout = nil
+	cmd.Stderr = nil
+	if err := cmd.Start(); err != nil {
+		return fmt.Errorf("open browser: %w", err)
+	}
+	go func() { _ = cmd.Wait() }()
+	return nil
+}
+
+func validateBrowserURL(rawURL string) (string, error) {
+	trimmed := strings.TrimSpace(rawURL)
+	if trimmed == "" || strings.ContainsAny(trimmed, " \t\r\n") {
+		return "", fmt.Errorf("invalid authorization URL")
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || u.Host == "" {
+		return "", fmt.Errorf("invalid authorization URL %q", trimmed)
+	}
+	scheme := strings.ToLower(u.Scheme)
+	host := u.Hostname()
+	loopback := strings.EqualFold(host, "localhost") || (net.ParseIP(host) != nil && net.ParseIP(host).IsLoopback())
+	if scheme != "https" && (scheme != "http" || !loopback) {
+		return "", fmt.Errorf("refusing to open non-HTTPS authorization URL %q", trimmed)
+	}
+	return u.String(), nil
 }
 
 // mcpTransport classifies a server config into a transport label for display
@@ -453,18 +665,31 @@ func mcpDetail(cfg config.MCPServerConfig) string {
 
 func formFromConfig(name string, cfg config.MCPServerConfig) mcpdialog.ServerForm {
 	ro := strings.Join(cfg.ReadOnlyTools, ", ")
+	var oauthCID, oauthScopes, oauthPort, oauthMeta string
+	if cfg.OAuth != nil {
+		oauthCID = cfg.OAuth.ClientID
+		oauthScopes = strings.Join(cfg.OAuth.Scopes, " ")
+		if cfg.OAuth.RedirectPort > 0 {
+			oauthPort = strconv.Itoa(cfg.OAuth.RedirectPort)
+		}
+		oauthMeta = cfg.OAuth.ClientMetadataURL
+	}
 	form := mcpdialog.ServerForm{
-		Name:          name,
-		Transport:     mcpTransport(cfg),
-		Command:       cfg.Command,
-		Args:          strings.Join(cfg.Args, " "),
-		Env:           joinKV(cfg.Env),
-		Headers:       joinKV(cfg.Headers),
-		Description:   cfg.Description,
-		RunsOn:        cfg.RunsOn,
-		Trust:         cfg.Trust != nil && *cfg.Trust,
-		Disabled:      cfg.Disabled != nil && *cfg.Disabled,
-		ReadOnlyTools: &ro,
+		Name:                   name,
+		Transport:              mcpTransport(cfg),
+		Command:                cfg.Command,
+		Args:                   strings.Join(cfg.Args, " "),
+		Env:                    joinKV(cfg.Env),
+		Headers:                joinKV(cfg.Headers),
+		Description:            cfg.Description,
+		RunsOn:                 cfg.RunsOn,
+		Trust:                  cfg.Trust != nil && *cfg.Trust,
+		Disabled:               cfg.Disabled != nil && *cfg.Disabled,
+		ReadOnlyTools:          &ro,
+		OAuthClientID:          &oauthCID,
+		OAuthScopes:            &oauthScopes,
+		OAuthRedirectPort:      &oauthPort,
+		OAuthClientMetadataURL: &oauthMeta,
 	}
 	if cfg.HTTPURL != "" {
 		form.URL = cfg.HTTPURL
@@ -545,7 +770,105 @@ func configFromForm(form mcpdialog.ServerForm) (config.MCPServerConfig, error) {
 		}
 		cfg.ReadOnlyTools = patterns
 	}
+	if form.Transport == mcpdialog.TransportHTTP || form.Transport == mcpdialog.TransportSSE {
+		oauthCfg, err := oauthConfigFromForm(form)
+		if err != nil {
+			return cfg, err
+		}
+		cfg.OAuth = oauthCfg
+	}
 	return cfg, nil
+}
+
+func oauthConfigFromForm(form mcpdialog.ServerForm) (*config.MCPOAuthConfig, error) {
+	if form.OAuthClientID == nil && form.OAuthScopes == nil && form.OAuthRedirectPort == nil && form.OAuthClientMetadataURL == nil {
+		return nil, nil
+	}
+	var out config.MCPOAuthConfig
+	if form.OAuthClientID != nil {
+		out.ClientID = strings.TrimSpace(*form.OAuthClientID)
+	}
+	if form.OAuthClientMetadataURL != nil {
+		out.ClientMetadataURL = strings.TrimSpace(*form.OAuthClientMetadataURL)
+	}
+	if form.OAuthScopes != nil {
+		out.Scopes = parseOAuthScopes(*form.OAuthScopes)
+	}
+	if form.OAuthRedirectPort != nil {
+		if rawPort := strings.TrimSpace(*form.OAuthRedirectPort); rawPort != "" {
+			p, err := strconv.Atoi(rawPort)
+			if err != nil || p < 0 || p > 65535 {
+				return nil, fmt.Errorf("OAuth redirect port must be between 0 and 65535")
+			}
+			out.RedirectPort = p
+		}
+	}
+	if err := config.ValidateMCPOAuthConfig(&out); err != nil {
+		return nil, err
+	}
+	if out.ClientID == "" && out.ClientMetadataURL == "" && len(out.Scopes) == 0 && out.RedirectPort == 0 {
+		return nil, nil
+	}
+	return &out, nil
+}
+
+func mergeOAuthConfig(oldOAuth, newOAuth *config.MCPOAuthConfig, form mcpdialog.ServerForm) *config.MCPOAuthConfig {
+	if oldOAuth == nil {
+		return newOAuth
+	}
+	var merged config.MCPOAuthConfig
+	if form.OAuthClientID != nil {
+		if newOAuth != nil {
+			merged.ClientID = newOAuth.ClientID
+		}
+	} else {
+		merged.ClientID = oldOAuth.ClientID
+	}
+	if form.OAuthClientMetadataURL != nil {
+		if newOAuth != nil {
+			merged.ClientMetadataURL = newOAuth.ClientMetadataURL
+		}
+	} else {
+		merged.ClientMetadataURL = oldOAuth.ClientMetadataURL
+	}
+	if form.OAuthScopes != nil {
+		if newOAuth != nil {
+			merged.Scopes = slices.Clone(newOAuth.Scopes)
+		}
+	} else {
+		merged.Scopes = slices.Clone(oldOAuth.Scopes)
+	}
+	if form.OAuthRedirectPort != nil {
+		if newOAuth != nil {
+			merged.RedirectPort = newOAuth.RedirectPort
+		}
+	} else {
+		merged.RedirectPort = oldOAuth.RedirectPort
+	}
+	if merged.ClientID == "" && merged.ClientMetadataURL == "" && len(merged.Scopes) == 0 && merged.RedirectPort == 0 {
+		return nil
+	}
+	return &merged
+}
+
+func parseOAuthScopes(raw string) []string {
+	parts := strings.FieldsFunc(raw, func(r rune) bool {
+		return r == ' ' || r == ',' || r == '\t' || r == '\n' || r == '\r'
+	})
+	var out []string
+	seen := make(map[string]struct{}, len(parts))
+	for _, p := range parts {
+		p = strings.TrimSpace(p)
+		if p == "" {
+			continue
+		}
+		if _, dup := seen[p]; dup {
+			continue
+		}
+		seen[p] = struct{}{}
+		out = append(out, p)
+	}
+	return out
 }
 
 func parseReadOnlyPatterns(raw string) []string {

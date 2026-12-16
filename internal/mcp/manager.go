@@ -2,6 +2,7 @@ package mcp
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"slices"
@@ -22,9 +23,11 @@ const maxConcurrentMCPConnects = 8
 
 // Manager owns MCP server connections and discovered tools.
 type Manager struct {
-	mu        sync.Mutex
-	connector Connector
-	clients   map[string]*Client
+	mu         sync.Mutex
+	connector  Connector
+	clients    map[string]*Client
+	clientEnv  []string
+	oauthFlows *OAuthFlowManager
 	// pruneToolSchemas when true truncates tool descriptions to save tokens.
 	// Every DiscoveredTool holds this same pointer so toggling the setting
 	// re-derives the schemas the model sees without reconnecting any server.
@@ -67,11 +70,34 @@ func NewManager(cfg ManagerConfig) *Manager {
 	}
 	prune := &atomic.Bool{}
 	prune.Store(cfg.PruneToolSchemas)
+	clientEnv := slices.Clone(cfg.ClientEnv)
+	if clientEnv == nil {
+		clientEnv = slices.Clone(cfg.Env)
+	}
 	return &Manager{
 		connector:        connector,
 		clients:          make(map[string]*Client),
+		clientEnv:        clientEnv,
+		oauthFlows:       NewOAuthFlowManager(nil),
 		pruneToolSchemas: prune,
 	}
+}
+
+// OAuthFlows returns the interactive OAuth 2.1 flow manager owned by m.
+func (m *Manager) OAuthFlows() *OAuthFlowManager {
+	if m == nil {
+		return nil
+	}
+	return m.oauthFlows
+}
+
+// ClientEnv returns a copy of the client environment slice used for ${VAR}
+// URL and header expansion on client-side HTTP/SSE servers.
+func (m *Manager) ClientEnv() []string {
+	if m == nil || m.clientEnv == nil {
+		return nil
+	}
+	return slices.Clone(m.clientEnv)
 }
 
 // SetPruneToolSchemas updates the schema-pruning flag in place and reports
@@ -170,7 +196,11 @@ func connectOne(ctx context.Context, name string, cfg ServerConfig, connector Co
 		}
 		state := client.State(0)
 		state.LastError = err.Error()
-		state.Status = ServerDisconnected
+		if errors.Is(err, ErrOAuthAuthorizationRequired) {
+			state.Status = ServerAuthRequired
+		} else {
+			state.Status = ServerDisconnected
+		}
 		return serverResult{name: name, client: client, state: state}
 	}
 	discovered := make([]*DiscoveredTool, 0, len(mcpTools))
@@ -355,8 +385,11 @@ func (m *Manager) States() []ServerState {
 	return out
 }
 
-// Close disconnects all MCP servers.
+// Close disconnects all MCP servers and cancels any pending OAuth flows.
 func (m *Manager) Close() error {
+	if m.oauthFlows != nil {
+		m.oauthFlows.Close()
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return m.closeLocked()

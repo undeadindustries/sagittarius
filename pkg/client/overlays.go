@@ -250,6 +250,63 @@ func (c *Client) MCPReload(ctx context.Context, sessionID string) (*protocol.OKR
 	return &out, nil
 }
 
+// MCPOAuthStart initiates an interactive OAuth 2.1 flow for an HTTP/SSE MCP server.
+func (c *Client) MCPOAuthStart(ctx context.Context, sessionID, name string) (*protocol.MCPOAuthStartResult, error) {
+	var out protocol.MCPOAuthStartResult
+	if err := c.conn.Call(ctx, protocol.MethodMCPOAuthStart, protocol.MCPOAuthStartParams{
+		SessionID: sessionID,
+		Name:      name,
+	}, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// MCPOAuthWait awaits completion of an initiated MCP OAuth 2.1 flow.
+func (c *Client) MCPOAuthWait(ctx context.Context, sessionID, flowID string) (*protocol.OKResult, error) {
+	var out protocol.OKResult
+	if err := c.conn.Call(ctx, protocol.MethodMCPOAuthWait, protocol.MCPOAuthWaitParams{
+		SessionID: sessionID,
+		FlowID:    flowID,
+	}, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// MCPOAuthComplete completes a pending MCP OAuth 2.1 flow with a pasted callback URL.
+func (c *Client) MCPOAuthComplete(ctx context.Context, sessionID, flowID, callbackURL string) (*protocol.OKResult, error) {
+	var out protocol.OKResult
+	if err := c.conn.Call(ctx, protocol.MethodMCPOAuthComplete, protocol.MCPOAuthCompleteParams{
+		SessionID:   sessionID,
+		FlowID:      flowID,
+		CallbackURL: callbackURL,
+	}, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// MCPOAuthCancel cancels an in-flight MCP OAuth 2.1 flow.
+func (c *Client) MCPOAuthCancel(ctx context.Context, sessionID, flowID string) error {
+	return c.conn.Call(ctx, protocol.MethodMCPOAuthCancel, protocol.MCPOAuthCancelParams{
+		SessionID: sessionID,
+		FlowID:    flowID,
+	}, nil)
+}
+
+// MCPOAuthLogout clears stored OAuth tokens for name and reloads MCP servers.
+func (c *Client) MCPOAuthLogout(ctx context.Context, sessionID, name string) (*protocol.OKResult, error) {
+	var out protocol.OKResult
+	if err := c.conn.Call(ctx, protocol.MethodMCPOAuthLogout, protocol.MCPOAuthLogoutParams{
+		SessionID: sessionID,
+		Name:      name,
+	}, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
 // ToolsList returns built-in tools and per-server MCP tools.
 func (c *Client) ToolsList(ctx context.Context, sessionID string) (*protocol.ToolsListResult, error) {
 	var out protocol.ToolsListResult

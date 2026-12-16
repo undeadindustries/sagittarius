@@ -854,10 +854,10 @@ the model, use an [`@skill:<name>` mention](#skillname).
 ### `/mcp`
 
 - **Description:** Manage MCP servers configured in `settings.json` (`mcpServers`).
-  Bare `/mcp` opens an interactive wizard to add, edit, enable/disable, remove,
-  and reload servers. Extension-provided servers are shown read-only. Bearer
-  tokens entered in the wizard are stored in the credentials layer, never in
-  `settings.json`.
+  Bare `/mcp` opens an interactive wizard to add, edit, sign in/out with OAuth 2.1
+  (`o` / `O`), enable/disable, remove, and reload servers. Extension-provided
+  servers are shown read-only. Bearer tokens, OAuth tokens, and OAuth client
+  secrets are stored in the credentials layer, never in `settings.json`.
 - **Scope:** When adding or editing a server, an "Apply to" scope row (Tab to
   focus) lets you save the server to the **project** file (default) or the
   **global** file. The server list shows merged results from both scopes; each
@@ -871,6 +871,10 @@ the model, use an [`@skill:<name>` mention](#skillname).
 - **`reload`**
   - **Description:** Reconnect MCP servers and rediscover tools.
   - **Usage:** `/mcp reload`
+- **`auth [server]`**
+  - **Description:** Open the interactive MCP server manager to sign in (`o`) or
+    sign out (`O`) of an HTTP/SSE OAuth 2.1 server.
+  - **Usage:** `/mcp auth`
 - **`settings`**
   - **Description:** Open the interactive MCP server manager (same as bare
     `/mcp`). Registered so the wizard appears in the subcommand completion
@@ -1168,7 +1172,7 @@ The following fork commands are **not** implemented yet. See
 | Command | Planned phase |
 |---------|----------------|
 | `/bug`, `/commands`, `/directory`, `/extensions` | Post-parity / incremental |
-| `/mcp auth`, `/mcp enable`/`disable` | Phase 12+ incremental |
+| `/mcp enable`/`disable` (typed CLI subcommands) | Phase 12+ incremental (handled interactively in `/mcp`) |
 | `/skills enable`/`disable`/`link` | Phase 12+ incremental |
 | `/agents enable`/`disable`/`config` | Phase 12+ incremental |
 | `/auth signin` / OAuth dialogs | Deferred auth paths |
@@ -1177,7 +1181,7 @@ The following fork commands are **not** implemented yet. See
 Implemented: `/about`, `/agent`, `/ask`, `/chat`, `/clear`, `/compress`,
 `/constraints add|list|clear`,
 `/copy` (`code`), `/debug`, `/diff`, `/export atif`, `/goal`,
-`/grill`, `/init`, `/memory add|list|remove|reload`, `/mcp` (list, reload, add/edit/remove wizard),
+`/grill`, `/init`, `/memory add|list|remove|reload`, `/mcp` (list, reload, auth, add/edit/remove/OAuth wizard),
 `/mode` (show, switch), `/modes` (override, clear headlessly), `/model`, `/models`, `/mouse`, `/plan`, `/proceed`, `/reasoning`,
 `/resume`, `/screen` (fullscreen, inline), `/settings` (curated browser), `/skills` (list, reload), `/agents`
 (list, reload), `/stats`, `/subagents` (show, set, clear, reset headlessly),

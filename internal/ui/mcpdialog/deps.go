@@ -7,9 +7,15 @@ package mcpdialog
 
 import (
 	"context"
+	"errors"
+	"time"
 
 	"github.com/undeadindustries/sagittarius/internal/config"
 )
+
+// ErrBrowserUnavailable reports that automatic system-browser launch was
+// skipped because the session runs over SSH or without a local GUI display.
+var ErrBrowserUnavailable = errors.New("automatic browser launch unavailable in remote or headless session")
 
 // Transport identifiers for the form transport toggle.
 const (
@@ -17,6 +23,15 @@ const (
 	TransportHTTP  = "http"
 	TransportSSE   = "sse"
 )
+
+// OAuthStartInfo describes an initiated interactive OAuth 2.1 sign-in flow.
+type OAuthStartInfo struct {
+	FlowID      string
+	ServerName  string
+	AuthURL     string
+	RedirectURL string
+	ExpiresAt   time.Time
+}
 
 // ServerEntry is a row in the server list.
 type ServerEntry struct {
@@ -34,7 +49,9 @@ type ServerEntry struct {
 	Source string
 	// Scope indicates whether this server is defined in global or project settings.
 	// Only meaningful when Editable is true (Source == "settings").
-	Scope config.SettingScope
+	Scope                config.SettingScope
+	HasOAuthToken        bool
+	HasOAuthClientSecret bool
 }
 
 // ServerForm holds the editable string/bool fields for one server. Args, Env,
@@ -43,24 +60,31 @@ type ServerEntry struct {
 //   - Env:     comma-separated K=V pairs
 //   - Headers: comma-separated K=V pairs
 //
-// Bearer is write-only: it is never read back into the form and, when set, is
-// stored in the credentials layer rather than settings.json.
+// Bearer and OAuthClientSecret are write-only: they are never read back into
+// the form and, when set, are stored in the credentials layer rather than
+// settings.json.
 type ServerForm struct {
-	Name          string
-	Transport     string
-	Command       string
-	Args          string
-	URL           string
-	Env           string
-	Headers       string
-	Bearer        string
-	Timeout       string
-	Description   string
-	RunsOn        string // "client" (default) | "host" (stdio only)
-	Trust         bool
-	Disabled      bool
-	ClearBearer   bool
-	ReadOnlyTools *string
+	Name                   string
+	Transport              string
+	Command                string
+	Args                   string
+	URL                    string
+	Env                    string
+	Headers                string
+	Bearer                 string
+	Timeout                string
+	Description            string
+	RunsOn                 string // "client" (default) | "host" (stdio only)
+	Trust                  bool
+	Disabled               bool
+	ClearBearer            bool
+	ReadOnlyTools          *string
+	OAuthClientID          *string
+	OAuthClientSecret      string
+	ClearOAuthClientSecret bool
+	OAuthScopes            *string
+	OAuthRedirectPort      *string
+	OAuthClientMetadataURL *string
 }
 
 // Deps performs the settings and credential side effects the wizard needs.
@@ -82,4 +106,16 @@ type Deps interface {
 	Reload(ctx context.Context) (string, error)
 	// ProjectAvailable reports whether the project scope is writable.
 	ProjectAvailable() bool
+	// StartOAuth begins an interactive OAuth 2.1 Authorization Code + PKCE flow.
+	StartOAuth(ctx context.Context, name string) (OAuthStartInfo, error)
+	// WaitOAuth blocks until flowID finishes or ctx is cancelled.
+	WaitOAuth(ctx context.Context, flowID string) error
+	// CompleteOAuth finishes flowID using a manually pasted callback URL.
+	CompleteOAuth(ctx context.Context, flowID, callbackURL string) error
+	// CancelOAuth aborts flowID and closes its loopback callback listener.
+	CancelOAuth(flowID string)
+	// LogoutOAuth deletes the stored OAuth token for name and reloads MCP.
+	LogoutOAuth(ctx context.Context, name string) error
+	// OpenBrowser opens rawURL in the user's local system browser when available.
+	OpenBrowser(rawURL string) error
 }

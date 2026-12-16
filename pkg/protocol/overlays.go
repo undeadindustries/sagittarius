@@ -331,39 +331,48 @@ type ModesSetParams struct {
 }
 
 // MCPServerForm carries the editable configuration fields for an MCP server.
-// Bearer is write-only and stored in the credentials layer when non-empty.
+// Bearer and OAuthClientSecret are write-only and stored in the credentials
+// layer when non-empty.
 type MCPServerForm struct {
-	Name             string  `json:"name"`
-	Transport        string  `json:"transport"`
-	Command          string  `json:"command,omitempty"`
-	Args             string  `json:"args,omitempty"`
-	URL              string  `json:"url,omitempty"`
-	Env              string  `json:"env,omitempty"`
-	Headers          string  `json:"headers,omitempty"`
-	Bearer           string  `json:"bearer,omitempty"`
-	Timeout          string  `json:"timeout,omitempty"`
-	Description      string  `json:"description,omitempty"`
-	RunsOn           string  `json:"runsOn,omitempty"`
-	Trust            bool    `json:"trust,omitempty"`
-	Disabled         bool    `json:"disabled,omitempty"`
-	ClearBearerToken bool    `json:"clearBearerToken,omitempty"`
-	ReadOnlyTools    *string `json:"readOnlyTools,omitempty"`
+	Name                   string  `json:"name"`
+	Transport              string  `json:"transport"`
+	Command                string  `json:"command,omitempty"`
+	Args                   string  `json:"args,omitempty"`
+	URL                    string  `json:"url,omitempty"`
+	Env                    string  `json:"env,omitempty"`
+	Headers                string  `json:"headers,omitempty"`
+	Bearer                 string  `json:"bearer,omitempty"`
+	Timeout                string  `json:"timeout,omitempty"`
+	Description            string  `json:"description,omitempty"`
+	RunsOn                 string  `json:"runsOn,omitempty"`
+	Trust                  bool    `json:"trust,omitempty"`
+	Disabled               bool    `json:"disabled,omitempty"`
+	ClearBearerToken       bool    `json:"clearBearerToken,omitempty"`
+	ReadOnlyTools          *string `json:"readOnlyTools,omitempty"`
+	OAuthClientID          *string `json:"oauthClientId,omitempty"`
+	OAuthClientSecret      string  `json:"oauthClientSecret,omitempty"`
+	ClearOAuthClientSecret bool    `json:"clearOAuthClientSecret,omitempty"`
+	OAuthScopes            *string `json:"oauthScopes,omitempty"`
+	OAuthRedirectPort      *string `json:"oauthRedirectPort,omitempty"`
+	OAuthClientMetadataURL *string `json:"oauthClientMetadataUrl,omitempty"`
 }
 
 // MCPServerItem describes one configured MCP server and its editable form.
 type MCPServerItem struct {
-	Name           string         `json:"name"`
-	Transport      string         `json:"transport"`
-	Detail         string         `json:"detail,omitempty"`
-	Status         string         `json:"status,omitempty"`
-	LastError      string         `json:"lastError,omitempty"`
-	ToolCount      int            `json:"toolCount"`
-	Disabled       bool           `json:"disabled"`
-	Editable       bool           `json:"editable"`
-	Source         string         `json:"source,omitempty"`
-	Scope          string         `json:"scope,omitempty"`
-	HasBearerToken bool           `json:"hasBearerToken,omitempty"`
-	Form           *MCPServerForm `json:"form,omitempty"`
+	Name                 string         `json:"name"`
+	Transport            string         `json:"transport"`
+	Detail               string         `json:"detail,omitempty"`
+	Status               string         `json:"status,omitempty"`
+	LastError            string         `json:"lastError,omitempty"`
+	ToolCount            int            `json:"toolCount"`
+	Disabled             bool           `json:"disabled"`
+	Editable             bool           `json:"editable"`
+	Source               string         `json:"source,omitempty"`
+	Scope                string         `json:"scope,omitempty"`
+	HasBearerToken       bool           `json:"hasBearerToken,omitempty"`
+	HasOAuthToken        bool           `json:"hasOAuthToken,omitempty"`
+	HasOAuthClientSecret bool           `json:"hasOAuthClientSecret,omitempty"`
+	Form                 *MCPServerForm `json:"form,omitempty"`
 }
 
 // MCPListResult returns every configured MCP server.
@@ -393,6 +402,51 @@ type MCPToggleParams struct {
 	SessionID string `json:"sessionId"`
 	Name      string `json:"name"`
 	Disabled  bool   `json:"disabled"`
+}
+
+// MCPOAuthStartParams starts an interactive OAuth 2.1 Authorization Code + PKCE
+// sign-in flow for an HTTP or SSE MCP server.
+type MCPOAuthStartParams struct {
+	SessionID string `json:"sessionId"`
+	Name      string `json:"name"`
+}
+
+// MCPOAuthStartResult returns the authorization URL and loopback callback URI
+// for an initiated MCP OAuth flow.
+type MCPOAuthStartResult struct {
+	FlowID      string `json:"flowId"`
+	ServerName  string `json:"serverName"`
+	AuthURL     string `json:"authUrl"`
+	RedirectURL string `json:"redirectUrl"`
+	ExpiresAt   string `json:"expiresAt,omitempty"`
+}
+
+// MCPOAuthWaitParams awaits completion of a pending MCP OAuth flow.
+type MCPOAuthWaitParams struct {
+	SessionID string `json:"sessionId"`
+	FlowID    string `json:"flowId"`
+}
+
+// MCPOAuthCompleteParams completes a pending MCP OAuth flow using a manually
+// pasted callback URL (for remote SSH or brain-remote sessions).
+type MCPOAuthCompleteParams struct {
+	SessionID   string `json:"sessionId"`
+	FlowID      string `json:"flowId"`
+	CallbackURL string `json:"callbackUrl"`
+}
+
+// MCPOAuthCancelParams aborts a pending MCP OAuth flow and closes its loopback
+// callback listener.
+type MCPOAuthCancelParams struct {
+	SessionID string `json:"sessionId"`
+	FlowID    string `json:"flowId"`
+}
+
+// MCPOAuthLogoutParams deletes the stored OAuth token for Name and reloads MCP
+// connections.
+type MCPOAuthLogoutParams struct {
+	SessionID string `json:"sessionId"`
+	Name      string `json:"name"`
 }
 
 // BuiltinToolItem describes one built-in or skill tool in tools/list.

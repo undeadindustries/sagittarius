@@ -536,6 +536,12 @@ export interface MCPServerForm {
   trust?: boolean;
   disabled?: boolean;
   readOnlyTools?: string;
+  oauthClientId?: string;
+  oauthClientSecret?: string;
+  clearOAuthClientSecret?: boolean;
+  oauthScopes?: string;
+  oauthRedirectPort?: string;
+  oauthClientMetadataUrl?: string;
 }
 
 export interface MCPServerItem {
@@ -548,9 +554,19 @@ export interface MCPServerItem {
   disabled: boolean;
   editable: boolean;
   hasBearerToken?: boolean;
+  hasOAuthToken?: boolean;
+  hasOAuthClientSecret?: boolean;
   source?: string;
   scope?: string;
   form?: MCPServerForm;
+}
+
+export interface MCPOAuthStartResult {
+  flowId: string;
+  serverName: string;
+  authUrl: string;
+  redirectUrl: string;
+  expiresAt?: string;
 }
 
 export interface MCPListResult {

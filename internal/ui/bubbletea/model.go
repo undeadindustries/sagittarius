@@ -1130,7 +1130,23 @@ func (m *model) openDialog(kind ui.DialogKind) tea.Cmd {
 			m.addBlock(roleInfo, "MCP server wizard is unavailable in this session.")
 			return nil
 		}
-		o := mcpdialog.New(ctx, host.MCPDialogDeps())
+		sink := copySink{local: m.localCopy, out: m.osc52Out, getenv: m.getenv}
+		getenv := m.getenv
+		o := mcpdialog.New(ctx, host.MCPDialogDeps()).WithCopyFn(func(text string) (string, error) {
+			res := sink.copy(text, false)
+			switch {
+			case res.osc52 && res.oscErr == nil && clipboard.IsRemoteSession(getenv):
+				return "Copied authorization URL to terminal clipboard (OSC 52).", nil
+			case res.osc52 && res.oscErr == nil:
+				return "Sent authorization URL to terminal clipboard (OSC 52).", nil
+			case res.err == nil:
+				return "Copied authorization URL to clipboard.", nil
+			case res.oscErr != nil:
+				return "", errors.Join(res.err, res.oscErr)
+			default:
+				return "", res.err
+			}
+		})
 		o = o.SetTheme(m.th)
 		o = o.SetSize(m.width, m.height)
 		m.mcpOverlay = &o

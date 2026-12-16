@@ -132,7 +132,9 @@ type App struct {
 	readOnlySetting   bool
 	// credCache memoizes offline OS keychain existence probes for ListProviders
 	// so repeated UI refreshes and daemon RPCs never shell out on every call.
-	credCache credentialStatusCache
+	credCache          credentialStatusCache
+	oauthFlowsMu       sync.Mutex
+	fallbackOAuthFlows *mcp.OAuthFlowManager
 }
 
 // NewApp wraps runner for interactive use and exposes footer metadata.
@@ -182,6 +184,23 @@ func NewApp(cfg AppConfig) *App {
 	app.readOnlySetting = config.ResolveReadOnly(app.effectiveSettings(), false)
 	app.deps.Hooks = &appHooks{app: app}
 	return app
+}
+
+func (a *App) oauthFlowManager() *mcp.OAuthFlowManager {
+	if a == nil {
+		return mcp.NewOAuthFlowManager(nil)
+	}
+	if a.runtime != nil && a.runtime.Catalog != nil && a.runtime.Catalog.MCPManager() != nil {
+		if fm := a.runtime.Catalog.MCPManager().OAuthFlows(); fm != nil {
+			return fm
+		}
+	}
+	a.oauthFlowsMu.Lock()
+	defer a.oauthFlowsMu.Unlock()
+	if a.fallbackOAuthFlows == nil {
+		a.fallbackOAuthFlows = mcp.NewOAuthFlowManager(nil)
+	}
+	return a.fallbackOAuthFlows
 }
 
 // syncReadOnlySetting applies a changed sagittarius.readOnly setting to the

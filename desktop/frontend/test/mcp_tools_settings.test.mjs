@@ -67,6 +67,18 @@ test("classifyMCPServerHealth prioritizes disabled, then error, then connected, 
     tone: "ok",
   });
   assert.deepEqual(
+    classifyMCPServerHealth({
+      ...base,
+      transport: "http",
+      status: "auth_required",
+      lastError: "mcp oauth sign-in required",
+    }),
+    {
+      label: "Needs Sign-In",
+      tone: "warn",
+    },
+  );
+  assert.deepEqual(
     classifyMCPServerHealth({ ...base, status: "disconnected", lastError: "connection refused" }),
     {
       label: "Error",
@@ -466,4 +478,154 @@ test("dialogs_mcp_tools.ts adheres to CSP, XSS, em-dash, and strict-TS rules", (
   assert.equal(src.includes("\u2014"), false, "UI source must not contain em dashes");
   assert.equal(src.includes("innerHTML"), false, "UI source must not use innerHTML");
   assert.equal(/:\s*any\b|\bas\s+any\b/.test(src), false, "UI source must not use any");
+});
+
+test("MCP OAuth 2.1 auto-chains Sign-In modal on save, handles remote callback paste, and signs out", async (t) => {
+  const prevDoc = globalThis.document;
+  const prevMcpList = rpc.mcpList;
+  const prevMcpSave = rpc.mcpSave;
+  const prevOAuthStart = rpc.mcpOAuthStart;
+  const prevOAuthWait = rpc.mcpOAuthWait;
+  const prevOAuthComplete = rpc.mcpOAuthComplete;
+  const prevOAuthCancel = rpc.mcpOAuthCancel;
+  const prevOAuthLogout = rpc.mcpOAuthLogout;
+  const prevOpenExternal = rpc.openExternalURL;
+
+  const body = new FakeElement("body");
+  globalThis.document = {
+    body,
+    createElement: (tag) => new FakeElement(tag),
+    createTextNode: (txt) => ({ nodeType: 3, textContent: txt }),
+  };
+
+  let serverState = [];
+  const openedBrowserURLs = [];
+  const completedCallbacks = [];
+  const loggedOutServers = [];
+  let resolveWait = null;
+
+  rpc.mcpList = async () => ({
+    projectAvailable: false,
+    servers: serverState,
+  });
+  rpc.mcpSave = async (params) => {
+    serverState = [
+      {
+        name: params.form.name,
+        transport: params.form.transport,
+        detail: params.form.url,
+        status: "auth_required",
+        lastError: "mcp oauth sign-in required",
+        toolCount: 0,
+        disabled: false,
+        editable: true,
+        scope: "global",
+        form: params.form,
+      },
+    ];
+  };
+  rpc.mcpOAuthStart = async (_sid, name) => ({
+    flowId: "flow-clickup-1",
+    serverName: name,
+    authUrl: "https://mcp.clickup.com/oauth/authorize?state=xyz",
+    redirectUrl: "http://127.0.0.1:51234/callback",
+  });
+  rpc.openExternalURL = async (url) => {
+    openedBrowserURLs.push(url);
+  };
+  rpc.mcpOAuthWait = () =>
+    new Promise((resolve) => {
+      resolveWait = resolve;
+    });
+  rpc.mcpOAuthComplete = async (_sid, flowId, cbUrl) => {
+    completedCallbacks.push({ flowId, cbUrl });
+    serverState = [
+      {
+        ...serverState[0],
+        status: "connected",
+        lastError: "",
+        toolCount: 9,
+        hasOAuthToken: true,
+      },
+    ];
+    if (resolveWait) resolveWait({ ok: true });
+    return { ok: true };
+  };
+  rpc.mcpOAuthCancel = async () => {};
+  rpc.mcpOAuthLogout = async (_sid, name) => {
+    loggedOutServers.push(name);
+    serverState = [
+      {
+        ...serverState[0],
+        status: "auth_required",
+        toolCount: 0,
+        hasOAuthToken: false,
+      },
+    ];
+    return { ok: true };
+  };
+
+  t.after(() => {
+    globalThis.document = prevDoc;
+    rpc.mcpList = prevMcpList;
+    rpc.mcpSave = prevMcpSave;
+    rpc.mcpOAuthStart = prevOAuthStart;
+    rpc.mcpOAuthWait = prevOAuthWait;
+    rpc.mcpOAuthComplete = prevOAuthComplete;
+    rpc.mcpOAuthCancel = prevOAuthCancel;
+    rpc.mcpOAuthLogout = prevOAuthLogout;
+    rpc.openExternalURL = prevOpenExternal;
+  });
+
+  const container = new FakeElement("div");
+  await renderMCPAndToolsTab(container, "sess-1", "mcp");
+
+  // Add ClickUp HTTP MCP server -> saving auto-chains into the OAuth Sign-In modal!
+  const addBtn = container
+    .findAll((n) => n.tagName === "BUTTON" && n.textContent.includes("Add MCP Server"))
+    .at(0);
+  addBtn.click();
+
+  const serverModal = body.findAll((n) => n.tagName === "DIALOG").at(0);
+  const byId = (root, id) => root.findAll((n) => n.id === id).at(0);
+  byId(serverModal, "mcp-modal-name").value = "clickup";
+  const transportSel = byId(serverModal, "mcp-modal-transport");
+  transportSel.value = "http";
+  transportSel.dispatchEvent({ type: "change" });
+  byId(serverModal, "mcp-modal-url").value = "https://mcp.clickup.com/mcp";
+
+  const saveBtn = serverModal.findAll((n) => n.tagName === "BUTTON" && n.textContent === "Save Server").at(0);
+  saveBtn.click();
+  await flushMicrotasks(16);
+
+  // Verify the Needs Sign-In badge rendered and the OAuth modal opened + launched browser!
+  assert.ok(
+    container.findAll((n) => n.textContent === "Needs Sign-In").length > 0,
+    "expected Needs Sign-In badge on auth_required server row",
+  );
+  const oauthModal = body.findAll((n) => n.tagName === "DIALOG").at(0);
+  assert.ok(oauthModal, "expected OAuth Sign-In modal to auto-open after saving auth_required server");
+  assert.deepEqual(openedBrowserURLs, ["https://mcp.clickup.com/oauth/authorize?state=xyz"]);
+
+  // Complete via remote callback URL paste.
+  const cbInput = byId(oauthModal, "mcp-oauth-callback-input");
+  cbInput.value = "http://127.0.0.1:51234/callback?code=code123&state=xyz";
+  byId(oauthModal, "mcp-oauth-complete-btn").click();
+  await flushMicrotasks(16);
+
+  assert.equal(completedCallbacks.length, 1);
+  assert.equal(completedCallbacks[0].flowId, "flow-clickup-1");
+  assert.equal(body.findAll((n) => n.tagName === "DIALOG").length, 0, "OAuth modal should close on completion");
+  assert.ok(container.findAll((n) => n.textContent === "Connected").length > 0, "expected Connected badge");
+  assert.ok(container.findAll((n) => n.textContent === "OAuth").length > 0, "expected OAuth badge");
+
+  // Click Sign Out on the row.
+  const signOutBtn = container.findAll((n) => n.tagName === "BUTTON" && n.textContent === "Sign Out").at(0);
+  assert.ok(signOutBtn, "expected Sign Out button on OAuth-authenticated row");
+  signOutBtn.click();
+  await flushMicrotasks(16);
+
+  assert.deepEqual(loggedOutServers, ["clickup"]);
+  assert.ok(container.findAll((n) => n.textContent === "Needs Sign-In").length > 0);
+  assert.ok(container.findAll((n) => n.tagName === "BUTTON" && n.textContent === "Sign In").length > 0);
 });
