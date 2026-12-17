@@ -107,7 +107,7 @@ to later phases — see [Deferred commands](#deferred-commands).
 
 - **Description:** Check for and install Sagittarius updates.
 - **Usage:** `/update` (checks only), `/update install` (downloads and replaces binary).
-- **Note:** Downloads the latest GitHub Release matching your OS/arch and replaces the running executable in place. If it fails with a permission error (e.g. installed in `/usr/local/bin`), run `sudo sagittarius --self-update` outside the TUI.
+- **Note:** Downloads the latest GitHub Release matching your OS/arch and replaces the running executable in place. If the install directory is root-owned (e.g. `/usr/local/bin`), `/update install` fails fast before downloading and prompts to retry interactively with `sudo` (handing the real TTY to `sudo` in the TUI, or offering **Run in Terminal (`sudo`)…** + **Copy command** in the Desktop app). From a shell or headless run, use `sudo sagittarius --self-update`.
 
 ### `/quit`
 

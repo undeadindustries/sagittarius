@@ -83,7 +83,7 @@ make build
 
 ### Updates
 
-Run `/update` in the TUI to check for a new version, and `/update install` to replace the binary. If the binary is in a root-owned directory such as `/usr/local/bin`, run `sudo sagittarius --self-update` instead.
+Run `/update` to check for a new version, and `/update install` to replace the binary. If the binary sits in a root-owned directory such as `/usr/local/bin`, Sagittarius asks to retry with `sudo` interactively (handing the terminal directly to `sudo` in the TUI, or offering **Run in Terminal (`sudo`)…** in the Desktop app); you can also run `sudo sagittarius --self-update` directly from a shell.
 
 ## Quick start
 
