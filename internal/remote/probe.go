@@ -22,6 +22,10 @@ type ProbeOptions struct {
 	ControlDir    string
 	SSHBinary     string
 	BaseEnv       []string
+	// RunAsUser optionally runs remote directory resolution/creation via
+	// `sudo -n -H -u <RunAsUser> -- sh -c ...` so 0700 user-owned directories
+	// can be opened or created.
+	RunAsUser string
 	// LocalBuildResolver overrides ResolveLocalBuild when deciding whether a
 	// dev build can be uploaded and what its hash is.
 	LocalBuildResolver LocalBuildResolver
@@ -388,6 +392,25 @@ func validateRemoteAbsPath(raw string) (string, error) {
 	return CleanRemotePath(trimmed), nil
 }
 
+func wrapRemoteRunAs(cmd, runAsUser string) (string, error) {
+	cleanUser, err := config.ValidateRunAsUser(runAsUser)
+	if err != nil {
+		return "", fmt.Errorf("validate runAsUser: %w", err)
+	}
+	if cleanUser == "" {
+		return cmd, nil
+	}
+	quotedUser, err := ShellQuote(cleanUser)
+	if err != nil {
+		return "", fmt.Errorf("quote runAsUser: %w", err)
+	}
+	quotedCmd, err := ShellQuote(cmd)
+	if err != nil {
+		return "", fmt.Errorf("quote remote command: %w", err)
+	}
+	return fmt.Sprintf("sudo -n -H -u %s -- sh -c %s", quotedUser, quotedCmd), nil
+}
+
 // ResolveRemoteDir verifies targetPath exists as a directory on the remote host
 // and returns its canonical (`pwd -P`) path.
 func ResolveRemoteDir(ctx context.Context, opts ProbeOptions, targetPath string) (string, error) {
@@ -403,7 +426,10 @@ func ResolveRemoteDir(ctx context.Context, opts ProbeOptions, targetPath string)
 	if opts.Profile.ControlMaster != nil {
 		controlMaster = *opts.Profile.ControlMaster
 	}
-	cmd := "cd -- " + quoted + " && pwd -P"
+	cmd, err := wrapRemoteRunAs("cd -- "+quoted+" && pwd -P", opts.RunAsUser)
+	if err != nil {
+		return "", err
+	}
 	stdout, stderr, err := ExecSSH(ctx, SSHDialOptions{
 		Destination:   opts.Profile.SSH,
 		IAP:           opts.Profile.IAP,
@@ -414,6 +440,7 @@ func ResolveRemoteDir(ctx context.Context, opts ProbeOptions, targetPath string)
 		ControlDir:    opts.ControlDir,
 		SSHBinary:     opts.SSHBinary,
 		BaseEnv:       opts.BaseEnv,
+		RunAsUser:     opts.RunAsUser,
 	}, nil)
 	if err != nil {
 		msg := strings.TrimSpace(stderr)
@@ -444,11 +471,15 @@ func CreateRemoteDir(ctx context.Context, opts ProbeOptions, targetPath string, 
 	if opts.Profile.ControlMaster != nil {
 		controlMaster = *opts.Profile.ControlMaster
 	}
-	cmd := "mkdir -p -- " + quoted
+	rawCmd := "mkdir -p -- " + quoted
 	if gitInit {
-		cmd += " && git init -q -- " + quoted
+		rawCmd += " && git init -q -- " + quoted
 	}
-	cmd += " && cd -- " + quoted + " && pwd -P"
+	rawCmd += " && cd -- " + quoted + " && pwd -P"
+	cmd, err := wrapRemoteRunAs(rawCmd, opts.RunAsUser)
+	if err != nil {
+		return "", err
+	}
 	stdout, stderr, err := ExecSSH(ctx, SSHDialOptions{
 		Destination:   opts.Profile.SSH,
 		IAP:           opts.Profile.IAP,
@@ -459,6 +490,7 @@ func CreateRemoteDir(ctx context.Context, opts ProbeOptions, targetPath string, 
 		ControlDir:    opts.ControlDir,
 		SSHBinary:     opts.SSHBinary,
 		BaseEnv:       opts.BaseEnv,
+		RunAsUser:     opts.RunAsUser,
 	}, nil)
 	if err != nil {
 		msg := strings.TrimSpace(stderr)

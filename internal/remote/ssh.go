@@ -99,10 +99,14 @@ func ValidateSSHDestination(dest string) error {
 // remote host to launch `sagittarius proxy --root <remoteRoot>`.
 // When proxyPath is empty and no runAsUser is set, it tries
 // `~/.sagittarius/bin/sagittarius` first and falls back to `sagittarius` on PATH.
-// When an optional runAsUser is provided, it validates the POSIX username,
-// launches the proxy via non-interactive `sudo -n -u <user> -- ...`, and prefers
-// `command -v sagittarius` on PATH before `$HOME/.sagittarius/bin/sagittarius`
-// because `$HOME` is commonly 0700 and inaccessible to `<user>`.
+// When an optional runAsUser is provided, it validates the POSIX username and
+// launches the proxy via non-interactive `sudo -n -H -u <user> -- ...`. If no
+// custom proxyPath is set and `$HOME/.sagittarius/bin/sagittarius` exists, it
+// stages that binary into a world-traversable, login-user-owned directory
+// outside `$HOME` (`/var/tmp/sagittarius-bin-$(id -u)`, falling back to
+// `/tmp/sagittarius-bin-$(id -u)`) so `<user>` can execute it even when `$HOME`
+// or `$HOME/.sagittarius` is 0700 while keeping binary precedence consistent
+// with ProbeHost.
 func BuildRemoteProxyCommand(proxyPath, remoteRoot string, runAsUser ...string) (string, error) {
 	if len(runAsUser) > 1 {
 		return "", errors.New("build remote proxy command: at most one runAsUser may be specified")
@@ -145,11 +149,36 @@ func BuildRemoteProxyCommand(proxyPath, remoteRoot string, runAsUser ...string) 
 		if qErr != nil {
 			return "", fmt.Errorf("quote proxy path: %w", qErr)
 		}
-		return fmt.Sprintf("exec sudo -n -u %s -- %s proxy --root %s", quotedUser, quotedBin, quotedRoot), nil
+		return fmt.Sprintf("exec sudo -n -H -u %s -- %s proxy --root %s", quotedUser, quotedBin, quotedRoot), nil
 	}
 	return fmt.Sprintf(
-		`if p="$(command -v sagittarius 2>/dev/null)"; then exec sudo -n -u %s -- "$p" proxy --root %s; elif [ -x "$HOME/.sagittarius/bin/sagittarius" ]; then exec sudo -n -u %s -- "$HOME/.sagittarius/bin/sagittarius" proxy --root %s; else exec sudo -n -u %s -- sagittarius proxy --root %s; fi`,
-		quotedUser, quotedRoot, quotedUser, quotedRoot, quotedUser, quotedRoot,
+		`src="$HOME/.sagittarius/bin/sagittarius"; `+
+			`if [ -x "$src" ]; then `+
+			`uid="$(id -u)"; dst=""; `+
+			`for base in /var/tmp /tmp; do `+
+			`d="$base/sagittarius-bin-$uid"; `+
+			`if [ ! -e "$d" ] && [ ! -L "$d" ]; then mkdir -m 755 "$d" 2>/dev/null || true; fi; `+
+			`if [ -d "$d" ] && [ -O "$d" ] && [ ! -L "$d" ]; then `+
+			`chmod 755 "$d" 2>/dev/null || continue; `+
+			`cand="$d/sagittarius"; `+
+			`if [ -L "$cand" ]; then rm -f "$cand" 2>/dev/null || continue; fi; `+
+			`if [ ! -x "$cand" ] || ! cmp -s "$src" "$cand" 2>/dev/null; then `+
+			`tmp="$d/.sagittarius.$$"; `+
+			`if cp "$src" "$tmp" && chmod 755 "$tmp" && mv -f "$tmp" "$cand"; then :; else rm -f "$tmp" 2>/dev/null || true; continue; fi; `+
+			`fi; `+
+			`dst="$cand"; break; `+
+			`fi; `+
+			`done; `+
+			`if [ -n "$dst" ]; then exec sudo -n -H -u %s -- "$dst" proxy --root %s; else exec sudo -n -H -u %s -- "$src" proxy --root %s; fi; `+
+			`elif p="$(command -v sagittarius 2>/dev/null)"; then `+
+			`exec sudo -n -H -u %s -- "$p" proxy --root %s; `+
+			`else `+
+			`exec sudo -n -H -u %s -- sagittarius proxy --root %s; `+
+			`fi`,
+		quotedUser, quotedRoot,
+		quotedUser, quotedRoot,
+		quotedUser, quotedRoot,
+		quotedUser, quotedRoot,
 	), nil
 }
 
@@ -362,7 +391,13 @@ func (s *SSHStream) FormatError(err error) error {
 	lower := strings.ToLower(stderr)
 	if s.runAsUser != "" && isSudoPermissionError(lower) {
 		return fmt.Errorf(
-			"sudo -n -u %s requires NOPASSWD sudoers permission on the host (example: <me> ALL=(%s) NOPASSWD: /usr/local/bin/sagittarius proxy *): %s: %w",
+			"sudo -n -H -u %s requires NOPASSWD sudoers permission on the host (example: <me> ALL=(%s) NOPASSWD: /usr/local/bin/sagittarius proxy *): %s: %w",
+			s.runAsUser, s.runAsUser, stderr, err,
+		)
+	}
+	if s.runAsUser != "" && isSudoExecError(lower) {
+		return fmt.Errorf(
+			"sudo -n -H -u %s could not execute the remote sagittarius binary (ensure the binary and its parent directories are traversable/executable by %s, or set proxyPath to a shared path like /usr/local/bin/sagittarius): %s: %w",
 			s.runAsUser, s.runAsUser, stderr, err,
 		)
 	}
@@ -381,6 +416,11 @@ func (s *SSHStream) FormatError(err error) error {
 func isSudoPermissionError(lowerStderr string) bool {
 	return strings.Contains(lowerStderr, "a password is required") ||
 		strings.Contains(lowerStderr, "is not allowed to execute")
+}
+
+func isSudoExecError(lowerStderr string) bool {
+	return strings.Contains(lowerStderr, "sudo: unable to execute") ||
+		(strings.Contains(lowerStderr, "sudo:") && strings.Contains(lowerStderr, "permission denied"))
 }
 
 // Close closes stdin, waits briefly for clean exit, and kills the ssh process

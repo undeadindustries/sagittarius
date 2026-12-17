@@ -34,6 +34,7 @@ var ErrHostUnavailable = errors.New("remote tool host unavailable")
 // RemoteOptions configures a client-side RemoteHost connection.
 type RemoteOptions struct {
 	HostID        string
+	LocalSudo     bool
 	ClientVersion string
 	Policy        protocol.HostPolicy
 	// OnDisconnect is invoked asynchronously if the underlying connection ends.
@@ -50,6 +51,7 @@ type RemoteHost struct {
 	serveErr   error
 
 	hostID        string
+	localSudo     bool
 	hostVersion   string
 	skewWarning   string
 	capabilities  map[string]bool
@@ -84,6 +86,7 @@ func Connect(ctx context.Context, rw io.ReadWriteCloser, opts RemoteOptions) (*R
 		cancelConn:   cancel,
 		serveDone:    make(chan struct{}),
 		hostID:       strings.TrimSpace(opts.HostID),
+		localSudo:    opts.LocalSudo,
 		capabilities: make(map[string]bool),
 		procs:        make(map[string]*remoteProcState),
 	}
@@ -325,7 +328,7 @@ func classifyRPCError(rpcErr *jsonrpc.RPCError) error {
 	}
 	if rawMap, ok := rpcErr.Data.(map[string]any); ok {
 		switch rawMap["kind"] {
-		case "permission":
+		case "permission", "confinement":
 			return permission
 		case "not_exist":
 			return fs.ErrNotExist
@@ -343,6 +346,11 @@ func (h *RemoteHost) Info(_ context.Context) (tools.HostInfo, error) {
 	if h.closed.Load() {
 		return tools.HostInfo{}, ErrHostUnavailable
 	}
+	isRemote := !h.localSudo
+	hostID := h.hostID
+	if h.localSudo {
+		hostID = ""
+	}
 	return tools.HostInfo{
 		OS:       h.initInfo.OS,
 		Arch:     h.initInfo.Arch,
@@ -354,8 +362,8 @@ func (h *RemoteHost) Info(_ context.Context) (tools.HostInfo, error) {
 		User:     h.initInfo.User,
 		HasGit:   h.initInfo.HasGit,
 		HasRg:    h.initInfo.HasRg,
-		IsRemote: true,
-		HostID:   h.hostID,
+		IsRemote: isRemote,
+		HostID:   hostID,
 	}, nil
 }
 
@@ -1123,11 +1131,16 @@ func (s *remoteStreamPipe) sendAck(procID string, n int) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	_ = s.host.conn.Notify(ctx, protocol.MethodHostProcAck, protocol.HostProcAckParams{
+	// Use conn.Call instead of conn.Notify so host/proc.ack runs on the
+	// server's concurrent handler pool out-of-band from the single FIFO
+	// notifyCh worker and can never deadlock behind host/proc.write even on
+	// older remote proxy binaries.
+	var ok protocol.OKResult
+	_ = s.host.conn.Call(ctx, protocol.MethodHostProcAck, protocol.HostProcAckParams{
 		ProcID: procID,
 		Stream: s.stream,
 		Bytes:  n,
-	})
+	}, &ok)
 }
 
 type remoteFileInfo struct {

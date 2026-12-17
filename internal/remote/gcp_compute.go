@@ -156,13 +156,64 @@ func parseGcloudConfigProject(cfgPath string) string {
 	return ""
 }
 
+// validateGCEListInputs rejects malformed project IDs, accounts, or credential
+// file paths before initializing GCP credentials or making Compute Engine HTTP
+// calls so path traversal, query injection, or flag-like values fail closed.
+func validateGCEListInputs(project string, cfg *config.GCPIAPConfig) (string, error) {
+	proj := strings.TrimSpace(project)
+	if proj == "" {
+		return "", errors.New("GCP project ID is required to discover Compute Engine instances")
+	}
+	probe := &config.GCPIAPConfig{
+		Project:  proj,
+		Instance: "probe",
+	}
+	if cfg != nil {
+		probe.Account = cfg.Account
+		probe.CredentialsFile = cfg.CredentialsFile
+	}
+	if err := config.ValidateGCPIAPConfig(probe); err != nil {
+		return "", err
+	}
+	if proj == "." || strings.HasPrefix(proj, "-") {
+		return "", fmt.Errorf("invalid gcp-iap project %q", project)
+	}
+	if cfg != nil {
+		if acc := strings.TrimSpace(cfg.Account); acc != "" && hasASCIIControlOrWhitespace(acc) {
+			return "", fmt.Errorf("invalid gcp-iap account %q", cfg.Account)
+		}
+		if creds := strings.TrimSpace(cfg.CredentialsFile); creds != "" && hasASCIIControl(creds) {
+			return "", fmt.Errorf("invalid gcp-iap credentialsFile")
+		}
+	}
+	return proj, nil
+}
+
+func hasASCIIControl(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] < 0x20 || s[i] == 0x7f {
+			return true
+		}
+	}
+	return false
+}
+
+func hasASCIIControlOrWhitespace(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] <= 0x20 || s[i] == 0x7f {
+			return true
+		}
+	}
+	return false
+}
+
 // ListInstances lists Compute Engine VMs across all zones in project using the
 // caller's standard GCP credentials. Results are bounded to 500 instances and
 // sorted deterministically with RUNNING instances first, then by Name and Zone.
 func (r *GCEResolver) ListInstances(ctx context.Context, project string, cfg *config.GCPIAPConfig) ([]DiscoveredGCEInstance, error) {
-	proj := strings.TrimSpace(project)
-	if proj == "" {
-		return nil, errors.New("GCP project ID is required to discover Compute Engine instances")
+	proj, err := validateGCEListInputs(project, cfg)
+	if err != nil {
+		return nil, err
 	}
 	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
 		var cancel context.CancelFunc

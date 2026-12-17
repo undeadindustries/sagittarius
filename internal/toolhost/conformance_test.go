@@ -205,6 +205,114 @@ func TestServerWireErrorCode_PermissionDeniedIsMinus32009(t *testing.T) {
 	if !errors.As(callErr, &rpcErr) || rpcErr.Code != protocol.ErrCodePermissionDenied {
 		t.Fatalf("raw host/fs.read outside root = %v, want RPCError code %d", callErr, protocol.ErrCodePermissionDenied)
 	}
+	dataMap, _ := rpcErr.Data.(map[string]any)
+	if dataMap["kind"] != "confinement" {
+		t.Fatalf("out-of-root RPCError.Data[kind] = %v, want confinement", dataMap["kind"])
+	}
+
+	if runtime.GOOS != "windows" && os.Geteuid() != 0 {
+		lockedFile := filepath.Join(base, "locked.txt")
+		if err := os.WriteFile(lockedFile, []byte("secret"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(lockedFile, 0o000); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(lockedFile, 0o600) })
+
+		permErr := rawConn.Call(ctx, protocol.MethodHostFSRead, protocol.HostReadParams{
+			Path:   lockedFile,
+			Length: 64,
+		}, &readRes)
+		var osRPCErr *jsonrpc.RPCError
+		if !errors.As(permErr, &osRPCErr) || osRPCErr.Code != protocol.ErrCodePermissionDenied {
+			t.Fatalf("raw host/fs.read on 0000 file = %v, want RPCError code %d", permErr, protocol.ErrCodePermissionDenied)
+		}
+		osDataMap, _ := osRPCErr.Data.(map[string]any)
+		if osDataMap["kind"] != "permission" {
+			t.Fatalf("OS EACCES RPCError.Data[kind] = %v, want permission", osDataMap["kind"])
+		}
+	}
+}
+
+func TestServerTempDirFallback_ReadOnlyHome(t *testing.T) {
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		t.Skip("POSIX read-only home directory test requires non-root Unix")
+	}
+
+	base := t.TempDir()
+	roHome := filepath.Join(base, "var-www")
+	wsRoot := filepath.Join(base, "proj")
+	if err := os.MkdirAll(roHome, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(wsRoot, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(roHome, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(roHome, 0o755) })
+
+	srv, err := toolhost.NewServer(toolhost.ServerOptions{
+		Root:        wsRoot,
+		HomeDir:     roHome,
+		BaseEnv:     os.Environ(),
+		HostVersion: "v2.0.0-test",
+	})
+	if err != nil {
+		t.Fatalf("NewServer with read-only home: %v", err)
+	}
+
+	c1, c2 := net.Pipe()
+	ctx, cancel := context.WithCancel(context.Background())
+	serveDone := make(chan struct{})
+	go func() {
+		defer close(serveDone)
+		_ = srv.Serve(ctx, c2)
+		_ = c2.Close()
+	}()
+	rh, err := toolhost.Connect(ctx, c1, toolhost.RemoteOptions{
+		HostID: "ro-home-host",
+		Policy: protocol.HostPolicy{BoundaryEnforced: true},
+	})
+	if err != nil {
+		cancel()
+		_ = c1.Close()
+		<-serveDone
+		_ = srv.Close()
+		t.Fatalf("Connect: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = rh.Close()
+		cancel()
+		_ = c1.Close()
+		<-serveDone
+		_ = srv.Close()
+	})
+
+	info, err := rh.Info(ctx)
+	if err != nil {
+		t.Fatalf("Info: %v", err)
+	}
+	if info.TempDir == "" || strings.HasPrefix(info.TempDir, roHome) {
+		t.Fatalf("Info.TempDir = %q, want fallback outside read-only home %q", info.TempDir, roHome)
+	}
+	wantSuffix := fmt.Sprintf("sagittarius-%d", os.Geteuid())
+	if filepath.Base(info.TempDir) != wantSuffix {
+		t.Fatalf("Info.TempDir = %q, want base %q", info.TempDir, wantSuffix)
+	}
+
+	// Advertised TempDir must be mounted and writable through the confined host.
+	scratchFile := filepath.Join(info.TempDir, fmt.Sprintf("probe-%d.txt", time.Now().UnixNano()))
+	t.Cleanup(func() { _ = os.Remove(scratchFile) })
+	if err := rh.WriteFile(scratchFile, []byte("ok"), 0o600); err != nil {
+		t.Fatalf("WriteFile in fallback TempDir %q: %v", scratchFile, err)
+	}
+	got, err := rh.ReadFile(scratchFile)
+	if err != nil || string(got) != "ok" {
+		t.Fatalf("ReadFile in fallback TempDir = (%q, %v), want (ok, nil)", string(got), err)
+	}
 }
 
 func TestDisconnectKillsChildProcessGroupAndAbortsStagedUpload(t *testing.T) {

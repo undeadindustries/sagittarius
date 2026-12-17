@@ -17,6 +17,7 @@ import {
   createSessionState,
   resolveWorkingIndicator,
 } from "../src/state.ts";
+import { parseSudoSlashOp } from "../src/workspace.ts";
 
 const base = {
   ok: true,
@@ -499,4 +500,21 @@ test("isValidPosixUsername enforces POSIX username rules", () => {
   assert.equal(isValidPosixUsername("-flag"), false);
   assert.equal(isValidPosixUsername("a".repeat(33)), false);
   assert.equal(isValidPosixUsername("user;id"), false);
+});
+
+test("parseSudoSlashOp routes /sudo, /sudo status, /sudo off, and /sudo <user> cleanly", () => {
+  assert.deepEqual(parseSudoSlashOp("sudo", ""), { kind: "modal" });
+  assert.deepEqual(parseSudoSlashOp("sudo status", ""), { kind: "status" });
+  assert.deepEqual(parseSudoSlashOp("sudo", "status"), { kind: "status" });
+  assert.deepEqual(parseSudoSlashOp("sudo", "STATUS"), { kind: "status" });
+  assert.deepEqual(parseSudoSlashOp("sudo off", ""), { kind: "off" });
+  assert.deepEqual(parseSudoSlashOp("sudo", "off"), { kind: "off" });
+  assert.deepEqual(parseSudoSlashOp("sudo", "clear"), { kind: "off" });
+  assert.deepEqual(parseSudoSlashOp("sudo", "www-data"), { kind: "set", user: "www-data" });
+  assert.deepEqual(parseSudoSlashOp("sudo", "Root"), { kind: "set", user: "Root" });
+  assert.deepEqual(parseSudoSlashOp("sudo", "www-data extra"), { kind: "usage" });
+  assert.deepEqual(parseSudoSlashOp("sudo off", "extra"), { kind: "usage" });
+  assert.deepEqual(parseSudoSlashOp("sudo status", "extra"), { kind: "usage" });
+  assert.equal(parseSudoSlashOp("mode", "plan"), null);
+  assert.equal(parseSudoSlashOp("help", ""), null);
 });

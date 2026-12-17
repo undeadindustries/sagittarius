@@ -618,7 +618,7 @@ func (s *Server) maybeScheduleTrashSweep(ref protocol.FSRef, wsKey, localRoot st
 		var gSnap, pSnap *config.Settings
 		if s.storeReg != nil {
 			gSnap, _ = s.storeReg.Global().Snapshot()
-			if localRoot != "" {
+			if localRoot != "" && s.resolveRunAsUser(wsKey) == "" {
 				if ps, pErr := s.storeReg.Project(localRoot); pErr == nil && ps != nil {
 					pSnap, _ = ps.Snapshot()
 				}
@@ -821,7 +821,7 @@ func (s *Server) maybeForwardBrainRemoteFS(ctx context.Context, method string, r
 				Message: fmt.Sprintf("update Sagittarius on %s to browse files", ws.HostID),
 			}
 		}
-		return nil, true, err
+		return nil, true, enrichPermissionError(err, ws, "")
 	}
 	return resBytes, true, nil
 }

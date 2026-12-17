@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -343,15 +344,77 @@ func (p *ProjectStore) rebindDir(newDirName string, pfs ProjectFS) error {
 	return nil
 }
 
-// SetProjectFS replaces the active ProjectFS (e.g. a fresh remote Lease) used
-// by subsequent mutations on p. Safe for concurrent use.
+// ProjectFS returns the active ProjectFS bound to p (nil for local OS I/O).
+// Safe for concurrent use.
+func (p *ProjectStore) ProjectFS() ProjectFS {
+	if p == nil {
+		return nil
+	}
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	return p.projectFS
+}
+
+// SetProjectFS replaces the active ProjectFS (e.g. a fresh remote Lease, a
+// LocalSudoLease, or nil to reset back to local OS I/O) used by subsequent
+// reads and mutations on p. Whenever the ProjectFS changes, p reloads its
+// snapshot off-lock so a previously unreadable/empty store picks up project
+// settings (and clearing a sudo lease drops sudo-only state) immediately.
+// Safe for concurrent use.
 func (p *ProjectStore) SetProjectFS(pfs ProjectFS) {
-	if p == nil || pfs == nil {
+	if p == nil {
 		return
 	}
 	p.mu.Lock()
+	if sameProjectFS(p.projectFS, pfs) {
+		p.mu.Unlock()
+		return
+	}
 	p.projectFS = pfs
+	workDir := p.workDir
+	dirName := p.projectDirName
 	p.mu.Unlock()
+
+	if strings.TrimSpace(dirName) == "" {
+		dirName = SagittariusDir
+	}
+	loaded, err := LoadProjectSettingsWithFSAndDir(workDir, dirName, pfs)
+	if err != nil {
+		slog.Warn("could not reload project settings after ProjectFS change", "workDir", workDir, "projectDir", dirName, "error", err)
+		loaded = nil
+	}
+	snap, err := cloneSettingsSnapshot(loaded)
+	if err != nil {
+		slog.Warn("could not clone reloaded project settings", "workDir", workDir, "projectDir", dirName, "error", err)
+		return
+	}
+
+	p.mu.Lock()
+	if !sameProjectFS(p.projectFS, pfs) {
+		p.mu.Unlock()
+		return
+	}
+	p.current = snap
+	p.version++
+	rootKey := gOrKey(p.key, p.workDir)
+	verNum := p.version
+	p.mu.Unlock()
+
+	p.notify(ChangeEvent{Scope: ScopeProject, Root: rootKey, Version: verNum})
+}
+
+func sameProjectFS(a, b ProjectFS) bool {
+	if a == nil && b == nil {
+		return true
+	}
+	if a == nil || b == nil {
+		return false
+	}
+	ta, tb := reflect.TypeOf(a), reflect.TypeOf(b)
+	if ta != tb || !ta.Comparable() {
+		return false
+	}
+	return a == b
 }
 
 // Snapshot returns an isolated copy of the current project Settings (nil when
@@ -531,9 +594,10 @@ func writeProjectSettingsAtomicWithFSAndDir(workDir, dirName string, project *Se
 }
 
 type projectLoad struct {
-	done chan struct{}
-	ps   *ProjectStore
-	err  error
+	done    chan struct{}
+	ps      *ProjectStore
+	err     error
+	evicted bool
 }
 
 // StoreRegistry owns the single host GlobalStore and lazily opened per-project
@@ -541,9 +605,10 @@ type projectLoad struct {
 type StoreRegistry struct {
 	global *GlobalStore
 
-	mu       sync.Mutex
-	projects map[string]*ProjectStore
-	loading  map[string]*projectLoad
+	mu            sync.Mutex
+	projects      map[string]*ProjectStore
+	projectUnsubs map[string]func()
+	loading       map[string]*projectLoad
 
 	subSeq atomic.Uint64
 	subsMu sync.RWMutex
@@ -558,10 +623,11 @@ func NewStoreRegistry(loader *Loader) (*StoreRegistry, error) {
 		return nil, err
 	}
 	reg := &StoreRegistry{
-		global:   gs,
-		projects: make(map[string]*ProjectStore),
-		loading:  make(map[string]*projectLoad),
-		subs:     make(map[uint64]func(ChangeEvent)),
+		global:        gs,
+		projects:      make(map[string]*ProjectStore),
+		projectUnsubs: make(map[string]func()),
+		loading:       make(map[string]*projectLoad),
+		subs:          make(map[uint64]func(ChangeEvent)),
 	}
 	gs.Subscribe(reg.forward)
 	return reg, nil
@@ -624,10 +690,16 @@ func (r *StoreRegistry) ProjectWithHost(workspaceKey, workDir, hostID string, pf
 	ps, err := NewProjectStoreWithFSAndDir(key, clean, projectDirName, pfs)
 
 	r.mu.Lock()
-	delete(r.loading, key)
-	if err == nil {
-		ps.Subscribe(r.forward)
+	if r.loading[key] == ld {
+		delete(r.loading, key)
+	}
+	if err == nil && !ld.evicted {
+		unsub := ps.Subscribe(r.forward)
 		r.projects[key] = ps
+		if r.projectUnsubs == nil {
+			r.projectUnsubs = make(map[string]func())
+		}
+		r.projectUnsubs[key] = unsub
 	}
 	ld.ps, ld.err = ps, err
 	close(ld.done)
@@ -636,6 +708,62 @@ func (r *StoreRegistry) ProjectWithHost(workspaceKey, workDir, hostID string, pf
 		return nil, err
 	}
 	return ps, nil
+}
+
+// EvictProject removes any cached ProjectStore matching workspaceKey (exact,
+// cleaned path, or workspaceKeysMatch alias) from r so subsequent lookups load
+// a fresh ProjectStore with current host/ProjectFS settings. Existing live
+// Documents remain valid; matching in-flight singleflight loads are detached
+// so they cannot re-populate the cache with stale state.
+func (r *StoreRegistry) EvictProject(workspaceKey string) {
+	if r == nil {
+		return
+	}
+	trimmed := strings.TrimSpace(workspaceKey)
+	if trimmed == "" {
+		return
+	}
+	cleaned := ""
+	if !strings.HasPrefix(trimmed, sshWorkspacePrefix) {
+		cleaned = filepath.Clean(trimmed)
+	}
+	matches := func(existingKey string) bool {
+		if existingKey == trimmed {
+			return true
+		}
+		if cleaned != "" && existingKey == cleaned {
+			return true
+		}
+		if workspaceKeysMatch(existingKey, trimmed) {
+			return true
+		}
+		return cleaned != "" && workspaceKeysMatch(existingKey, cleaned)
+	}
+
+	var unsubs []func()
+	r.mu.Lock()
+	for existingKey := range r.projects {
+		if !matches(existingKey) {
+			continue
+		}
+		delete(r.projects, existingKey)
+		if unsub, ok := r.projectUnsubs[existingKey]; ok {
+			delete(r.projectUnsubs, existingKey)
+			unsubs = append(unsubs, unsub)
+		}
+	}
+	for existingKey, ld := range r.loading {
+		if !matches(existingKey) {
+			continue
+		}
+		ld.evicted = true
+		delete(r.loading, existingKey)
+	}
+	r.mu.Unlock()
+
+	for _, unsub := range unsubs {
+		unsub()
+	}
 }
 
 // RebindProjectDir updates an open ProjectStore's directory name after a
@@ -754,6 +882,10 @@ func (r *StoreRegistry) OpenDocumentsWithHost(workspaceKey, workDir, hostID stri
 		pSnap, _ = ps.Snapshot()
 		projectDirName = ps.ProjectDirName()
 	}
+	effPFS := pfs
+	if effPFS == nil && ps != nil {
+		effPFS = ps.ProjectFS()
+	}
 	d := &Documents{
 		Global:         gSnap,
 		Project:        pSnap,
@@ -761,7 +893,7 @@ func (r *StoreRegistry) OpenDocumentsWithHost(workspaceKey, workDir, hostID stri
 		workspaceKey:   key,
 		projectDirName: projectDirName,
 		hostID:         strings.TrimSpace(hostID),
-		projectFS:      pfs,
+		projectFS:      effPFS,
 		loader:         r.global.Loader(),
 		globalStore:    r.global,
 		projectStore:   ps,

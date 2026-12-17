@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
+import { DialogController } from "../src/dialogs.ts";
 import {
   openDiscoverGCPModal,
   openRunAsUserModal,
@@ -695,6 +696,91 @@ test("openRunAsUserModal validates POSIX usernames, applies projectSetRunAs, and
   assert.deepEqual(calls[1], { root: "/var/www/site", hostId: "prod-vm", user: "" });
   assert.equal(updated.length, 2);
   assert.equal(dlg2.open, false);
+});
+
+test("Create New Workspace suppresses sudo -u on remote Windows SSH hosts and clears errBox on apply", async (t) => {
+  const body = installFakeDOM(t);
+  const prevCreate = rpc.projectCreate;
+  const prevBrowse = rpc.remoteBrowse;
+  t.after(() => {
+    rpc.projectCreate = prevCreate;
+    rpc.remoteBrowse = prevBrowse;
+  });
+
+  rpc.remoteBrowse = async () => ({ path: "/srv", home: "/home/dev", entries: [] });
+  rpc.projectCreate = async (target, _initGit, hostId) => {
+    const err = new Error("mkdir /srv/site: permission denied");
+    err.cause = {
+      code: -32009,
+      message: "permission denied",
+      data: { kind: "permission", root: target, hostId, suggestedUser: "www-data" },
+    };
+    throw err;
+  };
+
+  const runAsCalls = [];
+  const hosts = [
+    { id: "win-ssh", transport: "ssh", ssh: "win.example.com", remoteOS: "windows" },
+    { id: "lin-ssh", transport: "ssh", ssh: "lin.example.com", remoteOS: "linux" },
+  ];
+  const ws = {
+    getActiveSession: () => undefined,
+    getRemoteHosts: () => hosts,
+    getSelectedRemoteHostId: () => "win-ssh",
+    isHostWindows: (hid) => (hosts.find((h) => h.id === hid)?.remoteOS ?? "") === "windows",
+    openRunAsModal: (opts) => {
+      runAsCalls.push(opts);
+    },
+    openAndSelectProject: async () => {},
+  };
+
+  const dc = new DialogController();
+  dc.bindWorkspace(ws);
+  dc.open("new-project");
+
+  const dlg = body.findAll((n) => n.tagName === "DIALOG").at(-1);
+  assert.ok(dlg);
+  const hostSel = dlg.findAll((n) => n.id === "new-proj-host").at(0);
+  const pathInp = dlg.findAll((n) => n.id === "new-proj-path").at(0);
+  const createBtn = dlg
+    .findAll((n) => n.tagName === "BUTTON" && n.textContent === "Create & Open Workspace")
+    .at(0);
+  assert.ok(hostSel && pathInp && createBtn);
+
+  // 1. Remote Windows SSH host must NOT offer "Run as user (sudo -u)…".
+  hostSel.value = "win-ssh";
+  hostSel.dispatchEvent({ type: "change" });
+  pathInp.value = "C:/srv/site";
+  createBtn.click();
+  await flushMicrotasks();
+
+  const winSudoBtns = dlg.findAll(
+    (n) => n.tagName === "BUTTON" && n.textContent === "Run as user (sudo -u)…",
+  );
+  assert.equal(winSudoBtns.length, 0, "must not offer sudo -u on remote Windows SSH host");
+
+  // 2. Remote Linux SSH host offers "Run as user (sudo -u)…", and applying clears errBox.
+  hostSel.value = "lin-ssh";
+  hostSel.dispatchEvent({ type: "change" });
+  pathInp.value = "/srv/site";
+  createBtn.click();
+  await flushMicrotasks();
+
+  const linSudoBtn = dlg
+    .findAll((n) => n.tagName === "BUTTON" && n.textContent === "Run as user (sudo -u)…")
+    .at(0);
+  assert.ok(linSudoBtn, "expected Run as user (sudo -u)… button on remote Linux SSH host");
+  linSudoBtn.click();
+  assert.equal(runAsCalls.length, 1);
+  assert.equal(runAsCalls[0].hostId, "lin-ssh");
+  assert.equal(runAsCalls[0].root, "/srv/site");
+  assert.equal(runAsCalls[0].reopenOnSuccess, false);
+  assert.equal(typeof runAsCalls[0].onUpdated, "function");
+
+  // Invoking onUpdated clears the stale permission error alert from errBox.
+  runAsCalls[0].onUpdated();
+  const remainingAlerts = dlg.findAll((n) => (n.className ?? "").includes("alert-danger"));
+  assert.equal(remainingAlerts.length, 0, "errBox should be cleared after sudo -u succeeds");
 });
 
 test("dialogs_remote.ts and remote_status.ts honor no-innerHTML, no-any, and no-em-dash rules", () => {

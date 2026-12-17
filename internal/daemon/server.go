@@ -1009,7 +1009,7 @@ func (s *Server) handleProjectOpen(ctx context.Context, raw json.RawMessage) (an
 	ws, err := s.resolveWorkspaceArg(in.HostID, in.Root, "project root")
 	if err != nil {
 		if strings.TrimSpace(in.HostID) == "" && !storage.IsRemoteWorkspaceKey(in.Root) && errors.Is(err, fs.ErrPermission) {
-			clean := filepath.Clean(strings.TrimSpace(in.Root))
+			clean := canonicalizeReadablePrefix(strings.TrimSpace(in.Root))
 			return nil, enrichPermissionError(err, storage.Workspace{Root: clean}, clean)
 		}
 		return nil, err
@@ -1027,7 +1027,7 @@ func (s *Server) handleProjectOpen(ctx context.Context, raw json.RawMessage) (an
 			}
 			ref, oErr := peer.cli.ProjectOpen(ctx, ws.Root)
 			if oErr != nil {
-				return nil, oErr
+				return nil, enrichPermissionError(oErr, ws, ws.Root)
 			}
 			if rws, wErr := storage.NewRemoteWorkspace(ws.HostID, ref.Root); wErr == nil {
 				ws = rws
@@ -1038,7 +1038,9 @@ func (s *Server) handleProjectOpen(ctx context.Context, raw json.RawMessage) (an
 			}
 			return protocol.ProjectRef{Root: ws.Root, HostID: ws.HostID, Slug: slug, Sessions: ref.Sessions, RunAsUser: ref.RunAsUser}, nil
 		}
-		resolvedRoot, rErr := remote.ResolveRemoteDir(ctx, s.probeOpts(prof), ws.Root)
+		probeOpts := s.probeOpts(prof)
+		probeOpts.RunAsUser = s.resolveRunAsUser(ws.Key())
+		resolvedRoot, rErr := remote.ResolveRemoteDir(ctx, probeOpts, ws.Root)
 		if rErr != nil {
 			return nil, enrichPermissionError(rErr, ws, ws.Root)
 		}
@@ -1109,7 +1111,7 @@ func (s *Server) handleProjectCreate(ctx context.Context, raw json.RawMessage) (
 			}
 			ref, cErr := peer.cli.ProjectCreate(ctx, ws.Root, in.GitInit)
 			if cErr != nil {
-				return nil, cErr
+				return nil, enrichPermissionError(cErr, ws, ws.Root)
 			}
 			if rws, wErr := storage.NewRemoteWorkspace(ws.HostID, ref.Root); wErr == nil {
 				ws = rws
@@ -1120,7 +1122,9 @@ func (s *Server) handleProjectCreate(ctx context.Context, raw json.RawMessage) (
 			}
 			return protocol.ProjectRef{Root: ws.Root, HostID: ws.HostID, Slug: slug, Sessions: ref.Sessions, RunAsUser: ref.RunAsUser}, nil
 		}
-		resolvedRoot, err := remote.CreateRemoteDir(ctx, s.probeOpts(prof), ws.Root, in.GitInit)
+		probeOpts := s.probeOpts(prof)
+		probeOpts.RunAsUser = s.resolveRunAsUser(ws.Key())
+		resolvedRoot, err := remote.CreateRemoteDir(ctx, probeOpts, ws.Root, in.GitInit)
 		if err != nil {
 			return nil, enrichPermissionError(err, ws, ws.Root)
 		}
@@ -1136,18 +1140,46 @@ func (s *Server) handleProjectCreate(ctx context.Context, raw json.RawMessage) (
 		return nil, &jsonrpc.RPCError{Code: protocol.ErrCodeWorkspaceReq, Message: "project path must be a non-empty absolute path"}
 	}
 	clean := filepath.Clean(path)
-	if err := os.MkdirAll(clean, 0o755); err != nil {
-		return nil, enrichPermissionError(fmt.Errorf("project/create: %w", err), storage.Workspace{Root: clean}, clean)
+	runAs := ""
+	if runtime.GOOS != "windows" {
+		runAs = s.resolveRunAsUser(canonicalizeReadablePrefix(clean))
+		if runAs == "" {
+			runAs = s.resolveRunAsUser(clean)
+		}
 	}
-	if in.GitInit {
-		cmd := exec.CommandContext(ctx, "git", "init", "-q", clean)
-		if out, err := cmd.CombinedOutput(); err != nil {
-			return nil, fmt.Errorf("git init: %w: %s", err, strings.TrimSpace(string(out)))
+	if runAs != "" {
+		mkdirCmd := exec.CommandContext(ctx, "sudo", "-n", "-H", "-u", runAs, "--", "mkdir", "-p", "--", clean)
+		if out, err := mkdirCmd.CombinedOutput(); err != nil {
+			msg := strings.TrimSpace(string(out))
+			if msg != "" {
+				return nil, enrichPermissionError(fmt.Errorf("project/create (sudo -u %s): %w: %s", runAs, err, msg), storage.Workspace{Root: clean}, clean)
+			}
+			return nil, enrichPermissionError(fmt.Errorf("project/create (sudo -u %s): %w", runAs, err), storage.Workspace{Root: clean}, clean)
+		}
+		if in.GitInit {
+			gitCmd := exec.CommandContext(ctx, "sudo", "-n", "-H", "-u", runAs, "--", "git", "init", "-q", clean)
+			if out, err := gitCmd.CombinedOutput(); err != nil {
+				return nil, fmt.Errorf("git init (sudo -u %s): %w: %s", runAs, err, strings.TrimSpace(string(out)))
+			}
+		}
+	} else {
+		if err := os.MkdirAll(clean, 0o755); err != nil {
+			return nil, enrichPermissionError(fmt.Errorf("project/create: %w", err), storage.Workspace{Root: clean}, clean)
+		}
+		if in.GitInit {
+			cmd := exec.CommandContext(ctx, "git", "init", "-q", clean)
+			if out, err := cmd.CombinedOutput(); err != nil {
+				return nil, fmt.Errorf("git init: %w: %s", err, strings.TrimSpace(string(out)))
+			}
 		}
 	}
 	root, err := canonicalProjectRoot(clean, "project path")
 	if err != nil {
-		return nil, err
+		if runAs != "" && errors.Is(err, fs.ErrPermission) {
+			root = canonicalizeReadablePrefix(clean)
+		} else {
+			return nil, err
+		}
 	}
 	slug, err := storage.ProjectSlug(root)
 	if err != nil {
@@ -1176,34 +1208,74 @@ func (s *Server) handleProjectSetRunAs(ctx context.Context, raw json.RawMessage)
 		// currently inaccessible to the unprivileged daemon user.
 		if strings.TrimSpace(in.HostID) == "" && !storage.IsRemoteWorkspaceKey(in.Root) &&
 			errors.Is(err, fs.ErrPermission) && filepath.IsAbs(strings.TrimSpace(in.Root)) {
-			ws = storage.Workspace{Root: filepath.Clean(strings.TrimSpace(in.Root))}
+			ws = storage.Workspace{Root: canonicalizeReadablePrefix(strings.TrimSpace(in.Root))}
 		} else {
 			return nil, err
 		}
 	}
+	return s.setRunAsForWorkspace(ctx, ws, cleanUser, "")
+}
+
+// setRunAsForWorkspace is the single authoritative daemon implementation for
+// changing a workspace's sudo -u target user, shared by project/setRunAs and
+// daemon-hosted /sudo slash invocations. When deferCloseID is non-empty, that
+// session is detached immediately from s.sessions and closed right after its
+// InvokeOperation releases opMu so the in-flight RPC returns cleanly.
+func (s *Server) setRunAsForWorkspace(ctx context.Context, ws storage.Workspace, rawUser, deferCloseID string) (protocol.ProjectSetRunAsResult, error) {
+	cleanUser, err := config.ValidateRunAsUser(rawUser)
+	if err != nil {
+		return protocol.ProjectSetRunAsResult{}, &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: err.Error()}
+	}
 	if ws.IsRemote() {
 		prof, resolvedID, pErr := s.lookupRemoteProfile(ws.HostID)
 		if pErr != nil {
-			return nil, pErr
+			return protocol.ProjectSetRunAsResult{}, pErr
 		}
 		ws.HostID = resolvedID
 		if prof.BrainRemote.Enabled {
 			peer, bErr := s.getBrainPeer(ctx, ws.HostID, prof)
 			if bErr != nil {
-				return nil, bErr
+				return protocol.ProjectSetRunAsResult{}, bErr
 			}
 			res, fErr := peer.cli.ProjectSetRunAs(ctx, protocol.ProjectSetRunAsParams{
 				Root: ws.Root,
 				User: cleanUser,
 			})
 			if fErr != nil {
-				return nil, fErr
+				return protocol.ProjectSetRunAsResult{}, fErr
+			}
+			wsKey := ws.Key()
+			_, ver, mErr := s.storeReg.Global().Mutate(0, func(gs *config.Settings) error {
+				if cleanUser == "" {
+					return gs.ClearRunAsUserForWorkspace(wsKey)
+				}
+				return gs.SetRunAsUserForWorkspace(wsKey, cleanUser)
+			})
+			if mErr != nil {
+				s.logger.Warn("mirror brain-remote runAsUser in local global settings failed", "workspace", wsKey, "error", mErr)
+			} else {
+				s.mu.Lock()
+				conns := make([]*jsonrpc.Conn, 0, len(s.conns))
+				for c := range s.conns {
+					conns = append(conns, c)
+				}
+				s.mu.Unlock()
+				evMsg := protocol.Event{
+					Type:        protocol.EventSettingsChanged,
+					Scope:       config.ScopeGlobal.String(),
+					HostID:      ws.HostID,
+					Root:        ws.Root,
+					SettingsVer: ver,
+				}
+				for _, c := range conns {
+					_ = c.Notify(context.Background(), protocol.NotifyEvent, evMsg)
+				}
 			}
 			res.HostID = ws.HostID
 			return *res, nil
 		}
 	} else if cleanUser != "" && runtime.GOOS == "windows" {
-		return nil, &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: "sudo -u is not supported on Windows"}
+		return protocol.ProjectSetRunAsResult{}, &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: "sudo -u is not supported on Windows"}
 	}
 
 	wsKey := ws.Key()
@@ -1211,7 +1283,7 @@ func (s *Server) handleProjectSetRunAs(ctx context.Context, raw json.RawMessage)
 	var matching []*managedSession
 	s.mu.Lock()
 	for _, ms := range s.sessions {
-		if ms != nil && ms.workspaceKey() == wsKey {
+		if ms != nil && workspaceKeysMatch(ms.workspaceKey(), wsKey) {
 			matching = append(matching, ms)
 		}
 	}
@@ -1220,7 +1292,7 @@ func (s *Server) handleProjectSetRunAs(ctx context.Context, raw json.RawMessage)
 	for _, ms := range matching {
 		if ms.HasActiveTurn() {
 			s.pathMigrateMu.Unlock()
-			return nil, &jsonrpc.RPCError{
+			return protocol.ProjectSetRunAsResult{}, &jsonrpc.RPCError{
 				Code:    protocol.ErrCodeTurnInProgress,
 				Message: "cannot change runAsUser while an agent turn is active in this workspace",
 			}
@@ -1235,17 +1307,27 @@ func (s *Server) handleProjectSetRunAs(ctx context.Context, raw json.RawMessage)
 	})
 	if err != nil {
 		s.pathMigrateMu.Unlock()
-		return nil, fmt.Errorf("project/setRunAs: %w", err)
+		return protocol.ProjectSetRunAsResult{}, fmt.Errorf("project/setRunAs: %w", err)
+	}
+	if s.storeReg != nil {
+		s.storeReg.EvictProject(wsKey)
 	}
 
 	// Detach idle workspace sessions while holding pathMigrateMu so no new turn
 	// can start on a session bound to the old ToolHost identity.
 	closing := make([]*managedSession, 0, len(matching))
+	var deferred *managedSession
+	reconnected := 0
 	s.mu.Lock()
 	for _, ms := range matching {
 		if cur, ok := s.sessions[ms.id]; ok && cur == ms {
 			delete(s.sessions, ms.id)
-			closing = append(closing, ms)
+			reconnected++
+			if deferCloseID != "" && ms.id == deferCloseID {
+				deferred = ms
+			} else {
+				closing = append(closing, ms)
+			}
 		}
 	}
 	conns := make([]*jsonrpc.Conn, 0, len(s.conns))
@@ -1264,6 +1346,8 @@ func (s *Server) handleProjectSetRunAs(ctx context.Context, raw json.RawMessage)
 	if s.fsWatchMgr != nil {
 		s.fsWatchMgr.CloseWorkspace(wsKey)
 	}
+	s.editorLSP.StopWorkspace(wsKey)
+	s.abortFSUploadsForWorkspace(wsKey)
 	if ws.IsRemote() {
 		if s.remotePool != nil {
 			s.remotePool.EvictWorkspace(ws.HostID, ws.Root)
@@ -1283,12 +1367,45 @@ func (s *Server) handleProjectSetRunAs(ctx context.Context, raw json.RawMessage)
 		_ = c.Notify(context.Background(), protocol.NotifyEvent, evMsg)
 	}
 
+	if deferred != nil {
+		msToClose := deferred
+		if !s.spawnBackground(func(context.Context) {
+			msToClose.opMu.Lock()
+			msToClose.mu.Lock()
+			alreadyClosed := msToClose.closed
+			msToClose.mu.Unlock()
+			msToClose.opMu.Unlock()
+			if !alreadyClosed {
+				_ = msToClose.Close("run_as_changed")
+			}
+		}) {
+			_ = msToClose.Close("run_as_changed")
+		}
+	}
+
 	return protocol.ProjectSetRunAsResult{
 		Root:        ws.Root,
 		HostID:      ws.HostID,
 		User:        cleanUser,
-		Reconnected: len(closing),
+		Reconnected: reconnected,
 	}, nil
+}
+
+func formatDaemonSudoConfirmation(res protocol.ProjectSetRunAsResult) string {
+	unit := "sessions"
+	if res.Reconnected == 1 {
+		unit = "session"
+	}
+	if strings.TrimSpace(res.User) == "" {
+		if res.Reconnected > 0 {
+			return fmt.Sprintf("Workspace sudo elevation disabled (reconnected %d %s).", res.Reconnected, unit)
+		}
+		return "Workspace sudo elevation disabled."
+	}
+	if res.Reconnected > 0 {
+		return fmt.Sprintf("Workspace sudo elevation set to %s (reconnected %d %s).", res.User, res.Reconnected, unit)
+	}
+	return fmt.Sprintf("Workspace sudo elevation set to %s.", res.User)
 }
 
 func (s *Server) handleSessionList(ctx context.Context, raw json.RawMessage) (any, error) {
@@ -1612,7 +1729,7 @@ func (s *Server) handleSessionList(ctx context.Context, raw json.RawMessage) (an
 			ParentSessionID:     h.ParentSessionID,
 			BranchedFromPreview: h.BranchedFromPreview,
 			BranchedDuringTurn:  h.BranchedDuringTurn,
-			RunAsUser:           s.resolveRunAsUser(psKey),
+			RunAsUser:           firstNonEmpty(h.RunAsUser, h.Status.RunAsUser, s.resolveRunAsUser(psKey)),
 		})
 	}
 	var checkpoints []protocol.CheckpointSummary
@@ -1987,6 +2104,20 @@ func (s *Server) openManagedSession(ctx context.Context, p openManagedParams) (*
 	}
 	runtimeProv := engine.StartupRuntimeProviderID(engSess.Docs, activeID, engSess.BaseProviderID)
 
+	// The record ID doubles as the handle ID unless a live session already
+	// holds that handle but its recorder has rotated to another record
+	// (/clear, /chat fork). Resuming the abandoned record is a distinct
+	// conversation, so it gets a fresh handle instead of aliasing the
+	// unrelated live one. Decided before construction because the session's
+	// warmup goroutine and /sudo callback reference its ID.
+	handleID := engSess.SessionID
+	s.mu.Lock()
+	if existing, ok := s.sessions[handleID]; ok && existing.recordID() != handleID {
+		handleID = engine.NewSessionID()
+	}
+	s.mu.Unlock()
+
+	wsForSudo := engSess.Workspace
 	app := agent.NewApp(agent.AppConfig{
 		Runner:            engSess.Runner,
 		Runtime:           engSess.Runtime,
@@ -1998,23 +2129,18 @@ func (s *Server) openManagedSession(ctx context.Context, p openManagedParams) (*
 		SessionID:         engSess.SessionID,
 		BaseProviderID:    engSess.BaseProviderID,
 		RuntimeProviderID: runtimeProv,
+		RunAsUser:         runAsUser,
+		SetRunAsUser: func(callCtx context.Context, user string) (string, error) {
+			res, sErr := s.setRunAsForWorkspace(callCtx, wsForSudo, user, handleID)
+			if sErr != nil {
+				return "", sErr
+			}
+			return formatDaemonSudoConfirmation(res), nil
+		},
 	})
 
 	slug, _ := storage.ProjectSlug(engSess.Workspace.Key())
 	sessLogger := s.logger.With("session", engSess.SessionID, "project", slug)
-
-	// The record ID doubles as the handle ID unless a live session already
-	// holds that handle but its recorder has rotated to another record
-	// (/clear, /chat fork). Resuming the abandoned record is a distinct
-	// conversation, so it gets a fresh handle instead of aliasing the
-	// unrelated live one. Decided before construction because the session's
-	// warmup goroutine reads its ID.
-	handleID := engSess.SessionID
-	s.mu.Lock()
-	if existing, ok := s.sessions[handleID]; ok && existing.recordID() != handleID {
-		handleID = engine.NewSessionID()
-	}
-	s.mu.Unlock()
 
 	ms := newManagedSession(sessionParams{
 		handleID:        handleID,
@@ -2404,6 +2530,25 @@ func (s *Server) openSettingsDocs(ctx context.Context, scope config.SettingScope
 			docsRel()
 			lease.Release()
 		}
+	} else if runAsUser := s.resolveRunAsUser(ws.Key()); runAsUser != "" {
+		wsKey := ws.Key()
+		lease, lErr := s.sudoPool.Acquire(ctx, ws.Root, runAsUser, s.hostPolicyFor(wsKey))
+		if lErr != nil {
+			return nil, storage.Workspace{}, nil, lErr
+		}
+		if resolved, eErr := lease.EvalSymlinks(ws.Root); eErr == nil && strings.TrimSpace(resolved) != "" {
+			ws.Root = resolved
+		}
+		var docsRel func()
+		docs, docsRel, err = s.storeReg.OpenDocumentsWithHost(ws.Key(), ws.Root, "", lease)
+		if err != nil {
+			lease.Release()
+			return nil, storage.Workspace{}, nil, err
+		}
+		rel = func() {
+			docsRel()
+			lease.Release()
+		}
 	} else {
 		docs, rel, err = s.storeReg.OpenDocuments(ws.Root)
 		if err != nil {
@@ -2542,10 +2687,13 @@ func (s *Server) handleSettingsSet(ctx context.Context, raw json.RawMessage) (an
 		if errors.Is(err, config.ErrSettingsConflict) {
 			return nil, &jsonrpc.RPCError{Code: protocol.ErrCodeSettingsConflict, Message: err.Error()}
 		}
+		if scope == config.ScopeProject {
+			return nil, enrichPermissionError(err, ws, ws.Root)
+		}
 		return nil, err
 	}
 	for _, p := range res.ReboundProjects {
-		if rErr := s.storeReg.RebindProjectDir(p.WorkspaceKey, p.WorkDir, p.ProjectDir, nil); rErr != nil {
+		if rErr := s.rebindProjectStore(ctx, p.WorkspaceKey, p.WorkDir, p.ProjectDir); rErr != nil {
 			s.logger.Warn("rebind project store after global projectDir change failed",
 				"workspace", p.WorkspaceKey, "projectDir", p.ProjectDir, "error", rErr)
 		}
@@ -2609,10 +2757,13 @@ func (s *Server) handleSettingsClear(ctx context.Context, raw json.RawMessage) (
 		if errors.Is(err, config.ErrSettingsConflict) {
 			return nil, &jsonrpc.RPCError{Code: protocol.ErrCodeSettingsConflict, Message: err.Error()}
 		}
+		if scope == config.ScopeProject {
+			return nil, enrichPermissionError(err, ws, ws.Root)
+		}
 		return nil, err
 	}
 	for _, p := range res.ReboundProjects {
-		if rErr := s.storeReg.RebindProjectDir(p.WorkspaceKey, p.WorkDir, p.ProjectDir, nil); rErr != nil {
+		if rErr := s.rebindProjectStore(ctx, p.WorkspaceKey, p.WorkDir, p.ProjectDir); rErr != nil {
 			s.logger.Warn("rebind project store after global projectDir clear failed",
 				"workspace", p.WorkspaceKey, "projectDir", p.ProjectDir, "error", rErr)
 		}
@@ -2630,6 +2781,28 @@ func (s *Server) handleSettingsClear(ctx context.Context, raw json.RawMessage) (
 		Notice:          res.Notice,
 		RestartRequired: res.RestartRequired,
 	}, nil
+}
+
+// rebindProjectStore reloads a cached ProjectStore after a projectDir change,
+// acquiring a local sudo lease when the workspace runs under sudo -u so reading
+// the migrated settings file does not hit EACCES.
+func (s *Server) rebindProjectStore(ctx context.Context, wsKey, workDir, projectDir string) error {
+	var pfs config.ProjectFS
+	var release func()
+	if !storage.IsRemoteWorkspaceKey(wsKey) && workDir != "" && s.sudoPool != nil {
+		if runAs := s.resolveRunAsUser(wsKey); runAs != "" {
+			lease, err := s.sudoPool.Acquire(ctx, workDir, runAs, s.hostPolicyFor(wsKey))
+			if err != nil {
+				return err
+			}
+			pfs = lease
+			release = lease.Release
+		}
+	}
+	if release != nil {
+		defer release()
+	}
+	return s.storeReg.RebindProjectDir(wsKey, workDir, projectDir, pfs)
 }
 
 func (s *Server) markMatchingSessionsRebuildPending(scope config.SettingScope, wsKey string) {
@@ -2737,6 +2910,19 @@ func enrichPermissionError(err error, ws storage.Workspace, targetPath string) e
 		case *protocol.PermissionErrorData:
 			if d != nil {
 				data = *d
+			}
+		case map[string]any:
+			if kind, _ := d["kind"].(string); kind != "permission" {
+				return err
+			}
+			data.Kind = "permission"
+			data.Path, _ = d["path"].(string)
+			data.SuggestedUser, _ = d["suggestedUser"].(string)
+			data.Root, _ = d["root"].(string)
+			data.HostID, _ = d["hostId"].(string)
+		case json.RawMessage:
+			if uErr := json.Unmarshal(d, &data); uErr != nil {
+				return err
 			}
 		default:
 			return err

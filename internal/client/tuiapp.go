@@ -35,15 +35,16 @@ const (
 // internal/client.
 type AttachedApp struct {
 	client    *pkgclient.Client
-	sessionID string
 	clientID  string
 	root      string
 	hostID    string
 	targetUI  ui.UI
-	unsub     func()
 	closeOnce sync.Once
 
 	mu          sync.Mutex
+	closed      bool
+	sessionID   string
+	unsub       func()
 	latestSeq   uint64
 	activeTurn  string
 	turnOut     chan ui.StreamEvent
@@ -105,7 +106,9 @@ func AttachSession(ctx context.Context, c *pkgclient.Client, sessionID, clientID
 	}
 	go app.runDelivery()
 
+	app.mu.Lock()
 	app.unsub = c.SubscribeSession(sessionID, app.onEvent)
+	app.mu.Unlock()
 	if _, err := c.SessionAttach(ctx, sessionID, snap.LatestSeq); err != nil {
 		app.Close()
 		return nil, nil, err
@@ -113,12 +116,29 @@ func AttachSession(ctx context.Context, c *pkgclient.Client, sessionID, clientID
 	return app, snap, nil
 }
 
+// currentSessionID returns the active daemon session ID safely under a.mu.
+func (a *AttachedApp) currentSessionID() string {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.sessionID
+}
+
+// SessionID returns the currently attached daemon session ID.
+func (a *AttachedApp) SessionID() string {
+	return a.currentSessionID()
+}
+
 // Close detaches the subscription, stops event delivery, and closes any turn
 // stream still open so a consumer ranging over it does not wait forever.
 func (a *AttachedApp) Close() {
 	a.closeOnce.Do(func() {
-		if a.unsub != nil {
-			a.unsub()
+		a.mu.Lock()
+		a.closed = true
+		unsub := a.unsub
+		a.unsub = nil
+		a.mu.Unlock()
+		if unsub != nil {
+			unsub()
 		}
 		close(a.deliverStop)
 		<-a.deliverDone
@@ -254,7 +274,7 @@ func (a *AttachedApp) refreshOpsAsync() {
 func (a *AttachedApp) fetchOps() bool {
 	ctx, cancel := context.WithTimeout(context.Background(), backgroundRPCTimeout)
 	defer cancel()
-	res, err := a.client.OpsList(ctx, a.sessionID)
+	res, err := a.client.OpsList(ctx, a.currentSessionID())
 	if err != nil || res == nil {
 		return false
 	}
@@ -346,11 +366,12 @@ func (a *AttachedApp) HandlePrompt(ctx context.Context, prompt ui.Prompt) (<-cha
 		a.mu.Unlock()
 		return nil, errors.New("a turn is already in progress")
 	}
+	sid := a.sessionID
 	a.turnOut = out
 	a.openOuts[out] = struct{}{}
 	a.mu.Unlock()
 
-	turnID, err := a.client.Prompt(ctx, a.sessionID, blocks)
+	turnID, err := a.client.Prompt(ctx, sid, blocks)
 	if err != nil {
 		a.mu.Lock()
 		if a.turnOut == out {
@@ -368,10 +389,10 @@ func (a *AttachedApp) HandlePrompt(ctx context.Context, prompt ui.Prompt) (<-cha
 	go func() {
 		<-ctx.Done()
 		a.mu.Lock()
-		stillActive := a.activeTurn == turnID
+		stillActive := a.activeTurn == turnID && a.sessionID == sid
 		a.mu.Unlock()
 		if stillActive {
-			_ = a.client.Cancel(context.Background(), a.sessionID, turnID)
+			_ = a.client.Cancel(context.Background(), sid, turnID)
 		}
 	}()
 
@@ -390,7 +411,7 @@ func (a *AttachedApp) AskBtw(ctx context.Context, question string) (<-chan ui.St
 	}
 
 	forkRes, err := a.client.SessionFork(ctx, protocol.SessionForkParams{
-		ParentSessionID:       a.sessionID,
+		ParentSessionID:       a.currentSessionID(),
 		SideQuestion:          true,
 		AutoDenyConfirmations: true,
 	})
@@ -571,7 +592,7 @@ func (a *AttachedApp) invokeSlash(ctx context.Context, line string) (<-chan ui.S
 		}
 		path, args := a.matchOpPath(fields)
 		res, err := a.client.OpsInvoke(ctx, protocol.OpsInvokeParams{
-			SessionID: a.sessionID,
+			SessionID: a.currentSessionID(),
 			Path:      path,
 			Args:      args,
 		})
@@ -636,6 +657,10 @@ func (a *AttachedApp) matchOpPath(fields []string) ([]string, string) {
 
 func (a *AttachedApp) onEvent(ev protocol.Event) {
 	a.mu.Lock()
+	if ev.SessionID != "" && ev.SessionID != a.sessionID {
+		a.mu.Unlock()
+		return
+	}
 	if ev.Seq > a.latestSeq {
 		a.latestSeq = ev.Seq
 	}
@@ -692,15 +717,20 @@ func (a *AttachedApp) onEvent(ev protocol.Event) {
 func (a *AttachedApp) resync() {
 	ctx, cancel := context.WithTimeout(context.Background(), backgroundRPCTimeout)
 	defer cancel()
-	snap, err := TranscriptSnapshot(ctx, a.client, a.sessionID)
+	sid := a.currentSessionID()
+	snap, err := TranscriptSnapshot(ctx, a.client, sid)
 	if err != nil {
 		return
 	}
-	if _, err := a.client.SessionAttach(ctx, a.sessionID, snap.LatestSeq); err != nil {
+	if _, err := a.client.SessionAttach(ctx, sid, snap.LatestSeq); err != nil {
 		return
 	}
 
 	a.mu.Lock()
+	if a.sessionID != sid {
+		a.mu.Unlock()
+		return
+	}
 	if snap.LatestSeq > a.latestSeq {
 		a.latestSeq = snap.LatestSeq
 	}
@@ -815,6 +845,10 @@ func (a *AttachedApp) toStreamEvent(ev protocol.Event) (ui.StreamEvent, bool) {
 			return ui.StreamEvent{}, false
 		}
 		in := ev.Interaction
+		eventSessID := ev.SessionID
+		if eventSessID == "" {
+			eventSessID = a.currentSessionID()
+		}
 		release := a.openPrompt(in.InteractionID, in.Kind)
 		if in.Kind == protocol.InteractionAsk {
 			replyCh := make(chan ui.AskAnswer, 1)
@@ -822,7 +856,7 @@ func (a *AttachedApp) toStreamEvent(ev protocol.Event) (ui.StreamEvent, bool) {
 			for _, o := range in.Options {
 				opts = append(opts, ui.AskOption{Label: o.Label, Description: o.Description})
 			}
-			go func(id string) {
+			go func(id, sid string) {
 				var ans ui.AskAnswer
 				select {
 				case ans = <-replyCh:
@@ -833,12 +867,12 @@ func (a *AttachedApp) toStreamEvent(ev protocol.Event) (ui.StreamEvent, bool) {
 					return
 				}
 				a.respond(protocol.InteractionRespondParams{
-					SessionID:     a.sessionID,
+					SessionID:     sid,
 					InteractionID: id,
 					Answer:        &protocol.AskAnswerPayload{Index: ans.Index, Text: ans.Text},
 					ClientID:      a.clientID,
 				})
-			}(in.InteractionID)
+			}(in.InteractionID, eventSessID)
 			return ui.StreamEvent{
 				Type:           ui.StreamAskUser,
 				AskQuestion:    in.Question,
@@ -848,7 +882,7 @@ func (a *AttachedApp) toStreamEvent(ev protocol.Event) (ui.StreamEvent, bool) {
 			}, true
 		}
 		replyCh := make(chan ui.ConfirmDecision, 1)
-		go func(id string) {
+		go func(id, sid string) {
 			var d ui.ConfirmDecision
 			select {
 			case d = <-replyCh:
@@ -866,12 +900,12 @@ func (a *AttachedApp) toStreamEvent(ev protocol.Event) (ui.StreamEvent, bool) {
 				dec = protocol.DecisionSession
 			}
 			a.respond(protocol.InteractionRespondParams{
-				SessionID:     a.sessionID,
+				SessionID:     sid,
 				InteractionID: id,
 				Decision:      dec,
 				ClientID:      a.clientID,
 			})
-		}(in.InteractionID)
+		}(in.InteractionID, eventSessID)
 		return ui.StreamEvent{
 			Type:         ui.StreamToolConfirm,
 			ToolName:     in.ToolName,
@@ -1058,7 +1092,13 @@ func (a *AttachedApp) invokeSudo(ctx context.Context, line string, out chan<- ui
 			if err != nil {
 				return "", fmt.Errorf("set workspace sudo user: %w", err)
 			}
-			a.applyRunAsUser(res.User)
+			if res.Reconnected > 0 {
+				if err := a.reattachAfterRunAs(callCtx, res.User); err != nil {
+					return "", err
+				}
+			} else {
+				a.applyRunAsUser(res.User)
+			}
 			return formatAttachedSudoConfirmation(res), nil
 		},
 	}
@@ -1070,6 +1110,95 @@ func (a *AttachedApp) invokeSudo(ctx context.Context, line string, out chan<- ui
 		out <- ui.StreamEvent{Type: ui.StreamError, Err: res.Err}
 	}
 	out <- ui.StreamEvent{Type: ui.StreamDone}
+}
+
+// reattachAfterRunAs opens and attaches a replacement daemon session after
+// project/setRunAs closes the prior session with "run_as_changed". It resumes
+// the prior persisted session when possible and falls back to session/new for
+// temporary or unpersisted conversations so subsequent prompts succeed.
+func (a *AttachedApp) reattachAfterRunAs(ctx context.Context, runAsUser string) error {
+	a.mu.Lock()
+	if a.closed {
+		a.mu.Unlock()
+		return errors.New("attached session closed")
+	}
+	prevSessID := a.sessionID
+	prevUnsub := a.unsub
+	a.unsub = nil
+	prevSnap := a.statusSnap
+	a.mu.Unlock()
+
+	if prevUnsub != nil {
+		prevUnsub()
+	}
+
+	var (
+		newHandle *protocol.SessionHandle
+		resumeErr error
+	)
+	if !prevSnap.Temporary && prevSessID != "" {
+		newHandle, resumeErr = a.client.SessionResume(ctx, protocol.SessionResumeParams{
+			Root:     a.root,
+			HostID:   a.hostID,
+			Ref:      prevSessID,
+			Mode:     prevSnap.Mode,
+			Model:    prevSnap.Model,
+			ReadOnly: prevSnap.ReadOnly,
+		})
+	}
+	if newHandle == nil {
+		var newErr error
+		newHandle, newErr = a.client.SessionNew(ctx, protocol.SessionNewParams{
+			Root:      a.root,
+			HostID:    a.hostID,
+			Mode:      prevSnap.Mode,
+			Model:     prevSnap.Model,
+			ReadOnly:  prevSnap.ReadOnly,
+			Temporary: prevSnap.Temporary,
+		})
+		if newErr != nil {
+			if resumeErr != nil {
+				return fmt.Errorf("re-attach session after sudo change (resume: %v; new: %w)", resumeErr, newErr)
+			}
+			return fmt.Errorf("re-attach session after sudo change: %w", newErr)
+		}
+	}
+
+	newUnsub := a.client.SubscribeSession(newHandle.SessionID, a.onEvent)
+	effectiveRunAs := strings.TrimSpace(newHandle.RunAsUser)
+	if effectiveRunAs == "" {
+		effectiveRunAs = strings.TrimSpace(newHandle.Status.RunAsUser)
+	}
+	if effectiveRunAs == "" {
+		effectiveRunAs = strings.TrimSpace(runAsUser)
+	}
+	stSnap := newHandle.Status
+	stSnap.RunAsUser = effectiveRunAs
+	stBar := statusBarFromSnapshot(stSnap, effectiveRunAs)
+
+	a.mu.Lock()
+	if a.closed {
+		a.mu.Unlock()
+		newUnsub()
+		return errors.New("attached session closed")
+	}
+	a.sessionID = newHandle.SessionID
+	a.unsub = newUnsub
+	a.latestSeq = newHandle.LatestSeq
+	a.statusSnap = stSnap
+	a.statusCache = stBar
+	tUI := a.targetUI
+	a.mu.Unlock()
+
+	if _, err := a.client.SessionAttach(ctx, newHandle.SessionID, newHandle.LatestSeq); err != nil {
+		return fmt.Errorf("attach reopened session after sudo change: %w", err)
+	}
+	if tUI != nil {
+		a.enqueue(func() {
+			_ = tUI.SetStatus(stBar)
+		}, false)
+	}
+	return nil
 }
 
 // applyRunAsUser updates the cached status bar and pushes it to targetUI so

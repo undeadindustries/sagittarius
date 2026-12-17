@@ -28,7 +28,7 @@ func rpcPermDenied(msg string) *jsonrpc.RPCError {
 	return &jsonrpc.RPCError{
 		Code:    protocol.ErrCodePermissionDenied,
 		Message: msg,
-		Data:    errorData{Kind: "permission"},
+		Data:    errorData{Kind: "confinement"},
 	}
 }
 
@@ -109,6 +109,7 @@ func mountAliases(logical, canonical string) []string {
 type sandbox struct {
 	wsRoot         string
 	homeDir        string
+	tempDir        string
 	enforce        bool
 	projectDir     string
 	protectedGlobs []string
@@ -146,6 +147,7 @@ func openSandbox(wsRoot, homeDir string, enforce bool, extraAllowedRoots []strin
 	var sagHomeAbs string
 	var sagHomeAliases []string
 	var sagHomeRoot *os.Root
+	var tempDir string
 
 	closeMounts := func() {
 		for _, m := range mounts {
@@ -167,19 +169,50 @@ func openSandbox(wsRoot, homeDir string, enforce bool, extraAllowedRoots []strin
 				}
 			}
 		}
-		for _, sub := range []string{
-			filepath.Join(homeDir, ".sagittarius", "tmp"),
-			filepath.Join(homeDir, ".sagittarius", "cache", "skills"),
-		} {
-			logicalSub := filepath.Clean(sub)
-			if err := os.MkdirAll(logicalSub, 0o700); err == nil {
-				if realSub, rErr := filepath.EvalSymlinks(logicalSub); rErr == nil {
-					if r, oErr := os.OpenRoot(realSub); oErr == nil {
-						mounts = append(mounts, confinedMount{
-							abs:     realSub,
-							aliases: mountAliases(logicalSub, realSub),
-							root:    r,
-						})
+		logicalTmp := filepath.Clean(filepath.Join(homeDir, ".sagittarius", "tmp"))
+		if err := os.MkdirAll(logicalTmp, 0o700); err == nil {
+			if realTmp, rErr := filepath.EvalSymlinks(logicalTmp); rErr == nil {
+				if r, oErr := os.OpenRoot(realTmp); oErr == nil {
+					mounts = append(mounts, confinedMount{
+						abs:     realTmp,
+						aliases: mountAliases(logicalTmp, realTmp),
+						root:    r,
+					})
+					tempDir = realTmp
+				}
+			}
+		}
+		logicalSkills := filepath.Clean(filepath.Join(homeDir, ".sagittarius", "cache", "skills"))
+		if err := os.MkdirAll(logicalSkills, 0o700); err == nil {
+			if realSkills, rErr := filepath.EvalSymlinks(logicalSkills); rErr == nil {
+				if r, oErr := os.OpenRoot(realSkills); oErr == nil {
+					mounts = append(mounts, confinedMount{
+						abs:     realSkills,
+						aliases: mountAliases(logicalSkills, realSkills),
+						root:    r,
+					})
+				}
+			}
+		}
+	}
+
+	// If <home>/.sagittarius/tmp could not be created (for example, service
+	// accounts like www-data whose home is root-owned /var/www 0755), fall back
+	// to a private per-UID scratch mount under os.TempDir().
+	if tempDir == "" {
+		logicalFallback := filepath.Clean(filepath.Join(os.TempDir(), fmt.Sprintf("sagittarius-%d", os.Geteuid())))
+		if err := os.MkdirAll(logicalFallback, 0o700); err == nil {
+			if fi, lErr := os.Lstat(logicalFallback); lErr == nil && fi.Mode()&os.ModeSymlink == 0 && fi.IsDir() {
+				if cErr := os.Chmod(logicalFallback, 0o700); cErr == nil {
+					if realFallback, rErr := filepath.EvalSymlinks(logicalFallback); rErr == nil {
+						if r, oErr := os.OpenRoot(realFallback); oErr == nil {
+							mounts = append(mounts, confinedMount{
+								abs:     realFallback,
+								aliases: mountAliases(logicalFallback, realFallback),
+								root:    r,
+							})
+							tempDir = realFallback
+						}
 					}
 				}
 			}
@@ -210,6 +243,7 @@ func openSandbox(wsRoot, homeDir string, enforce bool, extraAllowedRoots []strin
 	return &sandbox{
 		wsRoot:         cleanWS,
 		homeDir:        strings.TrimSpace(homeDir),
+		tempDir:        tempDir,
 		enforce:        enforce,
 		projectDir:     tools.SagittariusDirName,
 		mounts:         mounts,

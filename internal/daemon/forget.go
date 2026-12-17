@@ -7,6 +7,7 @@ import (
 	"runtime"
 	"strings"
 
+	"github.com/undeadindustries/sagittarius/internal/config"
 	"github.com/undeadindustries/sagittarius/internal/session"
 	"github.com/undeadindustries/sagittarius/internal/storage"
 	"github.com/undeadindustries/sagittarius/pkg/protocol"
@@ -123,6 +124,25 @@ func (s *Server) handleProjectForget(_ context.Context, raw json.RawMessage) (an
 	}
 	if s.fsWatchMgr != nil {
 		s.fsWatchMgr.CloseWorkspace(key)
+	}
+	s.editorLSP.StopWorkspace(key)
+	s.abortFSUploadsForWorkspace(key)
+	if ws.IsRemote() {
+		if s.remotePool != nil {
+			s.remotePool.EvictWorkspace(ws.HostID, ws.Root)
+		}
+	} else if s.sudoPool != nil {
+		s.sudoPool.EvictRoot(ws.Root)
+	}
+	if s.storeReg != nil {
+		s.storeReg.EvictProject(key)
+		if s.storeReg.Global() != nil && s.resolveRunAsUser(key) != "" {
+			if _, _, cErr := s.storeReg.Global().Mutate(0, func(gs *config.Settings) error {
+				return gs.ClearRunAsUserForWorkspace(key)
+			}); cErr != nil {
+				s.logger.Warn("clear runAsUser on project/forget failed", "workspace", key, "error", cErr)
+			}
+		}
 	}
 	if !removed {
 		return protocol.OKResult{OK: true, Info: "project was not in the list"}, nil

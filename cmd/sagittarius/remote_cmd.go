@@ -659,18 +659,21 @@ func openRemoteHostLease(ctx context.Context, target remote.ResolvedTarget, prox
 	if loader, err := config.NewLoader(); err == nil {
 		global, _ = loader.Load()
 	}
+	wsKey := target.Workspace.Key()
 	policy := protocol.HostPolicy{
 		BoundaryEnforced: config.ProjectBoundaryEnforced(global, nil),
+		ProjectDirName:   config.ResolveProjectDirName(global, wsKey),
 	}
 	pool := remote.NewPool(remote.PoolOptions{
 		BatchMode:     !isTTY,
 		ClientVersion: version.Version,
 	})
 	req := remote.AcquireRequest{
-		HostID:  target.Workspace.HostID,
-		Root:    target.Workspace.Root,
-		Profile: target.Profile,
-		Policy:  policy,
+		HostID:    target.Workspace.HostID,
+		Root:      target.Workspace.Root,
+		RunAsUser: config.ResolveRunAsUser(global, wsKey),
+		Profile:   target.Profile,
+		Policy:    policy,
 	}
 	check := remoteBinaryCheck{
 		probe:         remote.ProbeHost,

@@ -392,3 +392,166 @@ func TestSchedulerPlanAndAskShellGating(t *testing.T) {
 		})
 	}
 }
+
+func TestSchedulerReadOnlyPolicyYoloShellEscalation(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name           string
+		mode           modes.Mode
+		readOnlyPolicy ReadOnlyPolicy
+		interactive    bool
+		command        string
+		wantVerdict    ShellVerdict
+		confirmReply   ui.ConfirmDecision
+		wantConfirms   int
+		wantOneShot    bool
+		wantError      bool
+	}{
+		{
+			name:           "PolicyShellInspect headless YOLO denies VerdictUnknown script",
+			mode:           modes.ModeAgent,
+			readOnlyPolicy: PolicyShellInspect,
+			interactive:    false,
+			command:        "./script.sh",
+			wantVerdict:    VerdictUnknown,
+			wantConfirms:   0,
+			wantError:      true,
+		},
+		{
+			name:           "PolicyShellInspect headless YOLO denies VerdictUnknown python",
+			mode:           modes.ModeAgent,
+			readOnlyPolicy: PolicyShellInspect,
+			interactive:    false,
+			command:        "python3 -c 'print(1)'",
+			wantVerdict:    VerdictUnknown,
+			wantConfirms:   0,
+			wantError:      true,
+		},
+		{
+			name:           "PolicyShellInspect headless YOLO allows VerdictReadOnly git status",
+			mode:           modes.ModeAgent,
+			readOnlyPolicy: PolicyShellInspect,
+			interactive:    false,
+			command:        "git status",
+			wantVerdict:    VerdictReadOnly,
+			wantConfirms:   0,
+			wantError:      false,
+		},
+		{
+			name:           "PolicyInspect interactive YOLO escalates VerdictUnknown to one-shot confirm",
+			mode:           modes.ModeAgent,
+			readOnlyPolicy: PolicyInspect,
+			interactive:    true,
+			command:        "python3 -c 'print(1)'",
+			wantVerdict:    VerdictUnknown,
+			confirmReply:   ui.ConfirmSession, // scheduler must still treat as one-shot and not persist grant
+			wantConfirms:   1,
+			wantOneShot:    true,
+			wantError:      false,
+		},
+		{
+			name:           "PolicyInspect interactive YOLO denies VerdictUnknown when user denies",
+			mode:           modes.ModeAgent,
+			readOnlyPolicy: PolicyInspect,
+			interactive:    true,
+			command:        "./script.sh",
+			wantVerdict:    VerdictUnknown,
+			confirmReply:   ui.ConfirmDeny,
+			wantConfirms:   1,
+			wantOneShot:    true,
+			wantError:      true,
+		},
+		{
+			name:           "PolicyInspect interactive YOLO allows VerdictReadOnly without prompt",
+			mode:           modes.ModeAgent,
+			readOnlyPolicy: PolicyInspect,
+			interactive:    true,
+			command:        "echo ok",
+			wantVerdict:    VerdictReadOnly,
+			wantConfirms:   0,
+			wantError:      false,
+		},
+		{
+			name:           "ModePlan PolicyNone interactive YOLO auto-settles VerdictUnknown",
+			mode:           modes.ModePlan,
+			readOnlyPolicy: PolicyNone,
+			interactive:    true,
+			command:        "python3 -c 'print(1)'",
+			wantVerdict:    VerdictUnknown,
+			wantConfirms:   0,
+			wantError:      false,
+		},
+		{
+			name:           "ModeAsk PolicyNone interactive YOLO auto-settles VerdictUnknown",
+			mode:           modes.ModeAsk,
+			readOnlyPolicy: PolicyNone,
+			interactive:    true,
+			command:        "python3 -c 'print(1)'",
+			wantVerdict:    VerdictUnknown,
+			wantConfirms:   0,
+			wantError:      false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			if got, _ := ClassifyShellReadOnly(tt.command); got != tt.wantVerdict {
+				t.Fatalf("ClassifyShellReadOnly(%q) = %v, want %v", tt.command, got, tt.wantVerdict)
+			}
+
+			root := t.TempDir()
+			ws, err := NewWorkspace(root)
+			if err != nil {
+				t.Fatal(err)
+			}
+			registry := NewBuiltinRegistry(ws)
+			scheduler := NewScheduler(
+				registry,
+				Policy{Mode: ApprovalYolo},
+				tt.interactive,
+				func() modes.Mode { return tt.mode },
+				ws,
+				WithReadOnlyPolicy(func() ReadOnlyPolicy { return tt.readOnlyPolicy }),
+			)
+
+			var confirms int
+			var sawOneShot bool
+			responses, err := scheduler.Execute(t.Context(), []provider.ToolCall{{
+				Name: ShellToolName,
+				Args: map[string]any{ShellParamCommand: tt.command},
+			}}, func(ev ui.StreamEvent) {
+				if ev.Type == ui.StreamToolConfirm {
+					confirms++
+					if ev.OneShotOnly {
+						sawOneShot = true
+					}
+					ev.ConfirmReply <- tt.confirmReply
+				}
+			})
+			if err != nil {
+				t.Fatalf("Execute: %v", err)
+			}
+			if len(responses) != 1 {
+				t.Fatalf("responses = %d, want 1", len(responses))
+			}
+			if confirms != tt.wantConfirms {
+				t.Fatalf("confirms = %d, want %d (response=%#v)", confirms, tt.wantConfirms, responses[0].Response)
+			}
+			if tt.wantOneShot && !sawOneShot {
+				t.Fatalf("expected OneShotOnly=true on StreamToolConfirm")
+			}
+			if tt.wantOneShot {
+				if grants := scheduler.SessionGrants(); len(grants) != 0 {
+					t.Fatalf("SessionGrants = %v, want empty on one-shot escalation", grants)
+				}
+			}
+			hasErr := responses[0].Response["error"] != nil
+			if hasErr != tt.wantError {
+				t.Fatalf("hasError = %v, want %v (response=%#v)", hasErr, tt.wantError, responses[0].Response)
+			}
+		})
+	}
+}

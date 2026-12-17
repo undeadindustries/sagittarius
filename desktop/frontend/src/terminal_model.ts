@@ -6,6 +6,7 @@ import type { ShortcutKey } from "./shortcuts.ts";
 import type { FSRef, TerminalInfo } from "./types.ts";
 
 export const ACK_FLUSH_BYTES = 64 * 1024;
+export const TERMINAL_ACK_THRESHOLD_BYTES = 32 * 1024;
 export const ACK_FLUSH_DELAY_MS = 25;
 export const MAX_WRITE_CHUNK_BYTES = 32 * 1024;
 
@@ -143,7 +144,7 @@ export class AckBatcher {
       this.flush();
       return;
     }
-    if (this.timer === null) {
+    if (this.delayMs > 0 && this.timer === null) {
       this.timer = setTimeout(() => {
         this.timer = null;
         this.flush();

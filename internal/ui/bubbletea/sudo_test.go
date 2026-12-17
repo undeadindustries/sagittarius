@@ -115,45 +115,66 @@ func TestPermissionDeniedSudoTip(t *testing.T) {
 
 	cases := []struct {
 		name      string
+		goos      string
+		isRemote  bool
 		runAsUser string
 		errText   string
 		wantTip   bool
 	}{
 		{
-			name:    "permission denied triggers tip when inactive",
+			name:    "permission denied triggers tip when inactive on Unix",
+			goos:    "linux",
 			errText: "open /var/www/index.html: permission denied",
 			wantTip: true,
 		},
 		{
-			name:    "EACCES triggers tip when inactive",
+			name:    "EACCES triggers tip when inactive on Unix",
+			goos:    "darwin",
 			errText: "write failed (EACCES)",
 			wantTip: true,
 		},
 		{
 			name:      "suppressed when RunAsUser is active",
+			goos:      "linux",
 			runAsUser: "www-data",
 			errText:   "open /var/www/index.html: permission denied",
 			wantTip:   false,
 		},
 		{
 			name:    "unrelated error untouched",
+			goos:    "linux",
 			errText: "file not found",
 			wantTip: false,
 		},
 		{
 			name:    "not duplicated if tip already mentions /sudo",
+			goos:    "linux",
 			errText: "permission denied; run /sudo www-data",
 			wantTip: false,
+		},
+		{
+			name:     "suppressed on local Windows session",
+			goos:     "windows",
+			isRemote: false,
+			errText:  "open C:\\locked\\file.txt: permission denied",
+			wantTip:  false,
+		},
+		{
+			name:     "shown on Windows when connected to remote Unix host",
+			goos:     "windows",
+			isRemote: true,
+			errText:  "open /var/www/index.html: permission denied",
+			wantTip:  true,
 		},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			got := appendSudoPermissionTip(tc.errText, tc.runAsUser)
+			got := appendSudoPermissionTipForOS(tc.goos, tc.errText, tc.runAsUser, tc.isRemote)
 			hasTip := strings.Contains(got, sudoPermissionTip)
 			if hasTip != tc.wantTip {
-				t.Fatalf("appendSudoPermissionTip(%q, %q) = %q (hasTip=%v, want %v)", tc.errText, tc.runAsUser, got, hasTip, tc.wantTip)
+				t.Fatalf("appendSudoPermissionTipForOS(%q, %q, %q, %v) = %q (hasTip=%v, want %v)", tc.goos, tc.errText, tc.runAsUser, tc.isRemote, got, hasTip, tc.wantTip)
 			}
 		})
 	}

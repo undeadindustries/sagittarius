@@ -77,8 +77,9 @@ func TestLocalSudoPoolValidationAndLifecycle(t *testing.T) {
 			_ = srv.Serve(serveCtx, serverConn)
 		}()
 		rh, err := Connect(ctx, clientConn, RemoteOptions{
-			HostID: "local-sudo:" + runAsUser,
-			Policy: policy,
+			HostID:    "local-sudo:" + runAsUser,
+			LocalSudo: true,
+			Policy:    policy,
 		})
 		if err != nil {
 			cancelServe()
@@ -119,6 +120,13 @@ func TestLocalSudoPoolValidationAndLifecycle(t *testing.T) {
 	data, err := l1.ReadFile(filepath.Join(rootA, "hello.txt"))
 	if err != nil || string(data) != "hi" {
 		t.Fatalf("ReadFile via LocalSudoLease = (%q, %v), want (hi, nil)", string(data), err)
+	}
+	info, err := l1.Info(ctx)
+	if err != nil {
+		t.Fatalf("Info via LocalSudoLease: %v", err)
+	}
+	if info.IsRemote || info.HostID != "" {
+		t.Fatalf("LocalSudoLease.Info() = (IsRemote=%v, HostID=%q), want (false, empty)", info.IsRemote, info.HostID)
 	}
 
 	// Different user on same root gets a distinct proxy.
@@ -165,6 +173,102 @@ func TestLocalSudoPoolValidationAndLifecycle(t *testing.T) {
 	if _, err := p.Acquire(ctx, rootB, "appuser", protocol.HostPolicy{}); err == nil {
 		t.Fatal("expected Acquire after Close to fail")
 	}
+}
+
+func TestLocalSudoPool_CanonicalizesReadableAncestorPrefix(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX symlink canonicalization test")
+	}
+	t.Parallel()
+
+	base := t.TempDir()
+	realBase, err := filepath.EvalSymlinks(base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	realParent := filepath.Join(realBase, "real")
+	if err := os.MkdirAll(realParent, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	linkParent := filepath.Join(realBase, "link")
+	if err := os.Symlink(realParent, linkParent); err != nil {
+		t.Fatal(err)
+	}
+
+	// Non-existent / unreadable child beneath the symlinked ancestor must still
+	// normalize to the same canonical key.
+	viaLink := filepath.Join(linkParent, "locked", "repo")
+	viaReal := filepath.Join(realParent, "locked", "repo")
+
+	if got := canonicalLocalSudoRoot(viaLink); got != viaReal {
+		t.Fatalf("canonicalLocalSudoRoot(%q) = %q, want %q", viaLink, got, viaReal)
+	}
+
+	// Pool deduplicates Acquire across symlinked vs real ancestor paths and
+	// EvictRoot matches across both forms.
+	var dialCount atomic.Int32
+	p := NewLocalSudoPool()
+	p.dialFn = func(ctx context.Context, root, runAsUser string, policy protocol.HostPolicy) (*RemoteHost, io.Closer, error) {
+		dialCount.Add(1)
+		srv, err := NewServer(ServerOptions{
+			Root:        realParent,
+			BaseEnv:     []string{"PATH=/usr/bin:/bin"},
+			HostVersion: "test",
+		})
+		if err != nil {
+			return nil, nil, err
+		}
+		clientConn, serverConn := net.Pipe()
+		serveCtx, cancelServe := context.WithCancel(context.Background())
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			_ = srv.Serve(serveCtx, serverConn)
+		}()
+		rh, err := Connect(ctx, clientConn, RemoteOptions{
+			HostID:    "local-sudo:" + runAsUser,
+			LocalSudo: true,
+			Policy:    policy,
+		})
+		if err != nil {
+			cancelServe()
+			_ = clientConn.Close()
+			_ = serverConn.Close()
+			<-done
+			_ = srv.Close()
+			return nil, nil, err
+		}
+		closer := closerFunc(func() error {
+			cancelServe()
+			_ = serverConn.Close()
+			<-done
+			return srv.Close()
+		})
+		return rh, closer, nil
+	}
+	defer func() { _ = p.Close() }()
+
+	ctx := context.Background()
+	l1, err := p.Acquire(ctx, viaLink, "appuser", protocol.HostPolicy{BoundaryEnforced: true})
+	if err != nil {
+		t.Fatalf("Acquire viaLink: %v", err)
+	}
+	l2, err := p.Acquire(ctx, viaReal, "appuser", protocol.HostPolicy{BoundaryEnforced: true})
+	if err != nil {
+		t.Fatalf("Acquire viaReal: %v", err)
+	}
+	if got := dialCount.Load(); got != 1 {
+		t.Fatalf("dialCount = %d, want 1 (symlink alias must share pool entry)", got)
+	}
+
+	p.EvictRoot(viaLink)
+	select {
+	case <-l1.HostDone():
+	default:
+		t.Fatal("expected EvictRoot(viaLink) to close lease")
+	}
+	l1.Release()
+	l2.Release()
 }
 
 type closerFunc func() error

@@ -12,6 +12,7 @@ import (
 	"log/slog"
 	"os"
 	"os/exec"
+	"os/user"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -31,6 +32,7 @@ import (
 
 const (
 	streamReadChunkBytes = 32 * 1024
+	procStdinQueueCap    = 256
 )
 
 // ServerOptions configures a ToolHost proxy Server.
@@ -137,11 +139,135 @@ type managedProc struct {
 
 	streams map[string]*creditStream
 
-	stdinMu sync.Mutex
+	stdinMu      sync.Mutex
+	stdinCond    *sync.Cond
+	stdinQueue   [][]byte
+	stdinEOF     bool
+	stdinAborted bool
+	stdinErr     error
+	stdinDone    chan struct{}
 
 	doneCh   chan struct{}
 	exitCode int
 	waitErr  error
+}
+
+// startStdinWriter launches a dedicated per-process FIFO writer goroutine so
+// handleProcWrite never blocks jsonrpc.Conn's single notifyCh worker on kernel
+// PTY or pipe input-buffer backpressure.
+func (mp *managedProc) startStdinWriter() {
+	if mp.stdinW == nil {
+		return
+	}
+	mp.stdinCond = sync.NewCond(&mp.stdinMu)
+	mp.stdinDone = make(chan struct{})
+	w := mp.stdinW
+	isPTY := mp.isPTY
+	go func() {
+		defer close(mp.stdinDone)
+		for {
+			mp.stdinMu.Lock()
+			for len(mp.stdinQueue) == 0 && !mp.stdinEOF && !mp.stdinAborted {
+				mp.stdinCond.Wait()
+			}
+			if mp.stdinAborted {
+				mp.stdinQueue = nil
+				mp.stdinMu.Unlock()
+				if !isPTY {
+					_ = w.Close()
+				}
+				return
+			}
+			if len(mp.stdinQueue) == 0 && mp.stdinEOF {
+				mp.stdinMu.Unlock()
+				if !isPTY {
+					_ = w.Close()
+				}
+				return
+			}
+			chunk := mp.stdinQueue[0]
+			mp.stdinQueue[0] = nil
+			mp.stdinQueue = mp.stdinQueue[1:]
+			if len(mp.stdinQueue) == 0 {
+				if cap(mp.stdinQueue) > procStdinQueueCap {
+					mp.stdinQueue = nil
+				} else {
+					mp.stdinQueue = mp.stdinQueue[:0]
+				}
+			}
+			mp.stdinMu.Unlock()
+
+			if _, err := w.Write(chunk); err != nil {
+				mp.stdinMu.Lock()
+				if mp.stdinErr == nil {
+					mp.stdinErr = err
+				}
+				mp.stdinAborted = true
+				mp.stdinQueue = nil
+				mp.stdinMu.Unlock()
+				if !isPTY {
+					_ = w.Close()
+				}
+				return
+			}
+		}
+	}()
+}
+
+func (mp *managedProc) enqueueStdin(data []byte) error {
+	mp.stdinMu.Lock()
+	defer mp.stdinMu.Unlock()
+	if mp.stdinW == nil || mp.stdinEOF || mp.stdinAborted {
+		if mp.stdinErr != nil {
+			return mp.stdinErr
+		}
+		return os.ErrClosed
+	}
+	if len(data) == 0 {
+		return nil
+	}
+	if len(mp.stdinQueue) >= procStdinQueueCap {
+		return &jsonrpc.RPCError{
+			Code:    jsonrpc.ErrInternal,
+			Message: fmt.Sprintf("process %s stdin queue full", mp.id),
+		}
+	}
+	mp.stdinQueue = append(mp.stdinQueue, slices.Clone(data))
+	mp.stdinCond.Signal()
+	return nil
+}
+
+func (mp *managedProc) closeStdin() {
+	mp.stdinMu.Lock()
+	if mp.stdinW != nil && !mp.isPTY && !mp.stdinEOF {
+		mp.stdinEOF = true
+		if mp.stdinCond != nil {
+			mp.stdinCond.Broadcast()
+		}
+	}
+	mp.stdinMu.Unlock()
+}
+
+func (mp *managedProc) abortStdin() {
+	mp.stdinMu.Lock()
+	w := mp.stdinW
+	isPTY := mp.isPTY
+	mp.stdinAborted = true
+	mp.stdinQueue = nil
+	if mp.stdinCond != nil {
+		mp.stdinCond.Broadcast()
+	}
+	mp.stdinMu.Unlock()
+	if w != nil && !isPTY {
+		_ = w.Close()
+	}
+}
+
+func canCreateSagittariusHome(home string) bool {
+	if strings.TrimSpace(home) == "" {
+		return false
+	}
+	return os.MkdirAll(filepath.Join(home, ".sagittarius"), 0o700) == nil
 }
 
 // NewServer constructs a confined ToolHost Server rooted at opts.Root.
@@ -152,6 +278,13 @@ func NewServer(opts ServerOptions) (*Server, error) {
 	home := strings.TrimSpace(opts.HomeDir)
 	if home == "" {
 		home, _ = os.UserHomeDir()
+		if home == "" || !canCreateSagittariusHome(home) {
+			if u, uErr := user.Current(); uErr == nil {
+				if uHome := strings.TrimSpace(u.HomeDir); uHome != "" {
+					home = uHome
+				}
+			}
+		}
 	}
 	sbx, err := openSandbox(opts.Root, home, true, opts.AllowedRoots)
 	if err != nil {
@@ -234,9 +367,7 @@ func (s *Server) cleanupAll() {
 		for _, cs := range p.streams {
 			cs.close()
 		}
-		if p.stdinW != nil {
-			_ = p.stdinW.Close()
-		}
+		p.abortStdin()
 		if p.pty != nil {
 			_ = p.pty.Close()
 		}
@@ -377,13 +508,21 @@ func (s *Server) hostInfoPayload(ctx context.Context) (protocol.HostInfoPayload,
 	if home == "" {
 		home = info.Home
 	}
+	tempDir := s.sandbox.tempDir
+	if tempDir == "" {
+		if home != "" {
+			tempDir = filepath.Join(home, ".sagittarius", "tmp")
+		} else {
+			tempDir = os.TempDir()
+		}
+	}
 	return protocol.HostInfoPayload{
 		OS:       runtime.GOOS,
 		Arch:     runtime.GOARCH,
 		Hostname: info.Hostname,
 		Shell:    info.Shell,
 		Home:     home,
-		TempDir:  filepath.Join(home, ".sagittarius", "tmp"),
+		TempDir:  tempDir,
 		User:     info.User,
 		Root:     s.sandbox.wsRoot,
 		HasGit:   info.HasGit,
@@ -1383,12 +1522,15 @@ func (s *Server) handleProcStart(ctx context.Context, conn *jsonrpc.Conn, raw js
 		}
 	}
 
+	mp.startStdinWriter()
+
 	s.procsMu.Lock()
 	s.procs[procID] = mp
 	s.procsMu.Unlock()
 
 	go func() {
 		wErr := wait()
+		mp.abortStdin()
 		drainDone := make(chan struct{})
 		go func() {
 			drainWG.Wait()
@@ -1464,16 +1606,7 @@ func (s *Server) handleProcWrite(_ context.Context, raw json.RawMessage) (any, e
 	if err != nil {
 		return nil, err
 	}
-	mp.stdinMu.Lock()
-	w := mp.stdinW
-	var wErr error
-	if w == nil {
-		wErr = os.ErrClosed
-	} else if len(in.Data) > 0 {
-		_, wErr = w.Write(in.Data)
-	}
-	mp.stdinMu.Unlock()
-	if wErr != nil {
+	if wErr := mp.enqueueStdin(in.Data); wErr != nil {
 		return nil, classifyFSError("proc.write", in.ProcID, wErr)
 	}
 	return protocol.OKResult{OK: true}, nil
@@ -1488,12 +1621,7 @@ func (s *Server) handleProcCloseStdin(_ context.Context, raw json.RawMessage) (a
 	if err != nil {
 		return nil, err
 	}
-	mp.stdinMu.Lock()
-	if mp.stdinW != nil && !mp.isPTY {
-		_ = mp.stdinW.Close()
-		mp.stdinW = nil
-	}
-	mp.stdinMu.Unlock()
+	mp.closeStdin()
 	return protocol.OKResult{OK: true}, nil
 }
 

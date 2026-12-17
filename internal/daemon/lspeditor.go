@@ -372,6 +372,46 @@ func (m *editorLSPManager) StopConn(connID string) {
 	}
 }
 
+// StopWorkspace stops every editor language server running in workspace wsKey
+// (for example when workspace sudo elevation changes or a project is forgotten).
+func (m *editorLSPManager) StopWorkspace(wsKey string) {
+	if m == nil || strings.TrimSpace(wsKey) == "" {
+		return
+	}
+	m.mu.Lock()
+	var owned []*editorLSPSession
+	for _, sess := range m.byID {
+		if workspaceKeysMatch(sess.key.workspace, wsKey) {
+			owned = append(owned, sess)
+		}
+	}
+	m.mu.Unlock()
+	for _, sess := range owned {
+		sess.terminate(protocol.LSPExitStopped, "", true, true)
+	}
+}
+
+// StopRemoteHost stops every editor language server running on remote hostID
+// (for example when a remote host profile is removed).
+func (m *editorLSPManager) StopRemoteHost(hostID string) {
+	id := strings.TrimSpace(hostID)
+	if m == nil || id == "" {
+		return
+	}
+	prefix := "ssh://" + id + "/"
+	m.mu.Lock()
+	var owned []*editorLSPSession
+	for _, sess := range m.byID {
+		if strings.HasPrefix(sess.key.workspace, prefix) {
+			owned = append(owned, sess)
+		}
+	}
+	m.mu.Unlock()
+	for _, sess := range owned {
+		sess.terminate(protocol.LSPExitStopped, "", true, true)
+	}
+}
+
 // ActiveCount reports live sessions (tests and diagnostics).
 func (m *editorLSPManager) ActiveCount() int {
 	m.mu.Lock()

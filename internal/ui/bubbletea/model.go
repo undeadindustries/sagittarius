@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"runtime"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -2863,7 +2864,7 @@ func (m *model) handleStreamGen(gen uint64, ev ui.StreamEvent) (tea.Model, tea.C
 		if c := m.toolCardFor(ev); c != nil {
 			if c.planCard == nil || ev.IsError {
 				if ev.IsError {
-					c.body = appendSudoPermissionTip(ev.Text, m.status.RunAsUser)
+					c.body = appendSudoPermissionTip(ev.Text, m.status.RunAsUser, m.isRemoteWorkspace())
 				} else {
 					c.body = ev.Text
 				}
@@ -2891,7 +2892,7 @@ func (m *model) handleStreamGen(gen uint64, ev ui.StreamEvent) (tea.Model, tea.C
 			errText = ev.Text
 		}
 		if errText != "" {
-			m.addBlock(roleError, appendSudoPermissionTip(errText, m.status.RunAsUser))
+			m.addBlock(roleError, appendSudoPermissionTip(errText, m.status.RunAsUser, m.isRemoteWorkspace()))
 		}
 		m.activeCard = nil
 		m.runningTool = ""
@@ -4062,9 +4063,30 @@ func isPermissionDeniedText(errText string) bool {
 	return strings.Contains(lower, "permission denied") || strings.Contains(lower, "eacces")
 }
 
+// isRemoteWorkspace reports whether the active TUI session targets a remote
+// host rather than the local machine.
+func (m *model) isRemoteWorkspace() bool {
+	if strings.TrimSpace(m.opts.HostID) != "" {
+		return true
+	}
+	if cs, ok := m.composerStatus(); ok && strings.TrimSpace(cs.RemoteHostID) != "" {
+		return true
+	}
+	return false
+}
+
 // appendSudoPermissionTip appends a one-line /sudo recovery hint to errText
 // when a permission failure occurs while workspace sudo elevation is inactive.
-func appendSudoPermissionTip(errText, runAsUser string) string {
+// Local Windows sessions do not support `sudo -u`, so the tip is suppressed
+// unless the session targets a remote host.
+func appendSudoPermissionTip(errText, runAsUser string, isRemote bool) string {
+	return appendSudoPermissionTipForOS(runtime.GOOS, errText, runAsUser, isRemote)
+}
+
+func appendSudoPermissionTipForOS(goos, errText, runAsUser string, isRemote bool) string {
+	if goos == "windows" && !isRemote {
+		return errText
+	}
 	if strings.TrimSpace(runAsUser) != "" {
 		return errText
 	}

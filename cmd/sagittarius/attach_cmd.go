@@ -454,6 +454,11 @@ func runAttachedTUIWithHandle(ctx context.Context, cli *client.Client, handle *p
 	}
 	scrollback := tuiclient.ScrollbackEntries(snap)
 
+	initialRunAs := strings.TrimSpace(handle.RunAsUser)
+	if initialRunAs == "" {
+		initialRunAs = strings.TrimSpace(handle.Status.RunAsUser)
+	}
+
 	termUI := bubbletea.NewTerminal(ui.Options{
 		ScreenReader:              screenReader,
 		ScreenMode:                screenMode,
@@ -462,7 +467,7 @@ func runAttachedTUIWithHandle(ctx context.Context, cli *client.Client, handle *p
 		HotExitEnabled:            hotExitEnabled,
 		BannerTitle:               "Sagittarius",
 		Version:                   version.String(),
-		InitialStatus:             ui.StatusBar{Mode: handle.Status.Mode, Left: handle.Status.Left, Right: handle.Status.Right, Detail: handle.Status.Detail},
+		InitialStatus:             ui.StatusBar{Mode: handle.Status.Mode, Left: handle.Status.Left, Right: handle.Status.Right, Detail: handle.Status.Detail, RunAsUser: initialRunAs},
 		Notice:                    handle.Notice,
 		ThemeName:                 uiCfg.Theme,
 		NoColor:                   noColorEnv(),

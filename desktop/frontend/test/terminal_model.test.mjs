@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
   AckBatcher,
+  TERMINAL_ACK_THRESHOLD_BYTES,
   base64ToBytes,
   bytesToBase64,
   chunkUtf8Bytes,
@@ -107,6 +108,29 @@ describe("AckBatcher", () => {
     batcher.flush();
     await new Promise((r) => setTimeout(r, 30));
     assert.deepEqual(flushed, [110, 25]);
+  });
+
+  it("batches purely by threshold when delayMs <= 0 without scheduling a timer", async () => {
+    assert.equal(TERMINAL_ACK_THRESHOLD_BYTES, 32 * 1024);
+    const flushed = [];
+    const batcher = new AckBatcher((n) => flushed.push(n), TERMINAL_ACK_THRESHOLD_BYTES, 0);
+
+    batcher.add(1024);
+    batcher.add(4096);
+    await new Promise((r) => setTimeout(r, 40));
+    assert.deepEqual(flushed, [], "small writes below threshold must not trigger timed acks");
+
+    batcher.add(TERMINAL_ACK_THRESHOLD_BYTES - 5120);
+    assert.deepEqual(flushed, [TERMINAL_ACK_THRESHOLD_BYTES]);
+
+    // Subsequent sub-threshold bytes stay buffered without any timer flush.
+    batcher.add(128);
+    await new Promise((r) => setTimeout(r, 40));
+    assert.deepEqual(flushed, [TERMINAL_ACK_THRESHOLD_BYTES]);
+
+    batcher.flush();
+    assert.deepEqual(flushed, [TERMINAL_ACK_THRESHOLD_BYTES, 128]);
+    batcher.dispose();
   });
 });
 

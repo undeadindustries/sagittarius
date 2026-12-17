@@ -158,14 +158,23 @@ func (s *Server) handleLSPStart(ctx context.Context, conn *jsonrpc.Conn, connID 
 }
 
 // editorLSPEnabledFor resolves sagittarius.editorLsp.enabled with project
-// overrides for ws. Remote workspaces read their project file through host.
+// overrides for ws. Remote and elevated local sudo -u workspaces read their
+// project file through host so permission-restricted roots are accessible.
 func (s *Server) editorLSPEnabledFor(ws storage.Workspace, host tools.Host) (bool, error) {
 	var (
 		docs *config.Documents
 		rel  func()
 		err  error
 	)
-	if pfs, ok := host.(config.ProjectFS); ok && ws.IsRemote() {
+	var pfs config.ProjectFS
+	if host != nil {
+		if _, isLocalDefault := host.(tools.LocalHost); !isLocalDefault || ws.IsRemote() {
+			if hfs, ok := host.(config.ProjectFS); ok {
+				pfs = hfs
+			}
+		}
+	}
+	if pfs != nil {
 		docs, rel, err = s.storeReg.OpenDocumentsWithHost(ws.Key(), ws.Root, ws.HostID, pfs)
 	} else {
 		docs, rel, err = s.storeReg.OpenDocuments(ws.Root)

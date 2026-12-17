@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -100,7 +101,8 @@ func (p *LocalSudoPool) Acquire(ctx context.Context, root, runAsUser string, pol
 	if trimmedRoot == "" || !filepath.IsAbs(trimmedRoot) {
 		return nil, fmt.Errorf("acquire local sudo host: workspace root %q must be an absolute path", root)
 	}
-	cleanRoot := filepath.Clean(trimmedRoot)
+	logicalRoot := filepath.Clean(trimmedRoot)
+	cleanRoot := canonicalLocalSudoRoot(logicalRoot)
 	key := localSudoKey{root: cleanRoot, runAsUser: cleanUser}
 
 	p.mu.Lock()
@@ -144,7 +146,7 @@ func (p *LocalSudoPool) Acquire(ctx context.Context, root, runAsUser string, pol
 	}
 	p.mu.Unlock()
 
-	rh, closer, dialErr := dial(ctx, cleanRoot, cleanUser, policy)
+	rh, closer, dialErr := dial(ctx, logicalRoot, cleanUser, policy)
 
 	p.mu.Lock()
 	e.host = rh
@@ -176,11 +178,11 @@ func (p *LocalSudoPool) EvictRoot(root string) {
 	if p == nil {
 		return
 	}
-	cleanRoot := filepath.Clean(strings.TrimSpace(root))
+	cleanRoot := canonicalLocalSudoRoot(root)
 	p.mu.Lock()
 	var evicted []*localSudoEntry
 	for k, e := range p.entries {
-		if k.root == cleanRoot {
+		if localSudoRootsMatch(k.root, cleanRoot) {
 			e.evicted = true
 			evicted = append(evicted, e)
 			delete(p.entries, k)
@@ -191,6 +193,54 @@ func (p *LocalSudoPool) EvictRoot(root string) {
 	for _, e := range evicted {
 		e.closeTransport()
 	}
+}
+
+// canonicalLocalSudoRoot resolves symlinks on the deepest readable ancestor of
+// p and re-attaches any remaining suffix. This ensures aliases like
+// /var/tmp/locked/repo and /private/var/tmp/locked/repo collapse to one pool
+// key even when an intermediate directory is 0700 and owned by runAsUser.
+func canonicalLocalSudoRoot(p string) string {
+	trimmed := strings.TrimSpace(p)
+	if trimmed == "" {
+		return ""
+	}
+	clean := filepath.Clean(trimmed)
+	if !filepath.IsAbs(clean) {
+		return clean
+	}
+	var suffix []string
+	cur := clean
+	for {
+		if resolved, err := filepath.EvalSymlinks(cur); err == nil {
+			for i := len(suffix) - 1; i >= 0; i-- {
+				resolved = filepath.Join(resolved, suffix[i])
+			}
+			return filepath.Clean(resolved)
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return clean
+		}
+		suffix = append(suffix, filepath.Base(cur))
+		cur = parent
+	}
+}
+
+func localSudoRootsMatch(a, b string) bool {
+	if a == "" || b == "" {
+		return false
+	}
+	if a == b {
+		return true
+	}
+	ca := canonicalLocalSudoRoot(a)
+	cb := canonicalLocalSudoRoot(b)
+	if ca == cb {
+		return true
+	}
+	ai, errA := os.Stat(ca)
+	bi, errB := os.Stat(cb)
+	return errA == nil && errB == nil && os.SameFile(ai, bi)
 }
 
 // Close shuts down all pooled local sudo proxies idempotently.
@@ -437,4 +487,40 @@ func (l *LocalSudoLease) StartPTY(ctx context.Context, spec tools.ProcessSpec) (
 		return nil, err
 	}
 	return h.StartPTY(ctx, spec)
+}
+
+// SupportsFSWatch reports whether the elevated local proxy supports host/fs.watch.
+func (l *LocalSudoLease) SupportsFSWatch() bool {
+	h, err := l.activeHost()
+	if err != nil {
+		return false
+	}
+	return h.SupportsFSWatch()
+}
+
+// WatchFS configures workspace-confined fsnotify targets on the elevated local proxy.
+func (l *LocalSudoLease) WatchFS(ctx context.Context, params protocol.HostFSWatchParams) (protocol.HostFSWatchResult, error) {
+	h, err := l.activeHost()
+	if err != nil {
+		return protocol.HostFSWatchResult{}, err
+	}
+	return h.WatchFS(ctx, params)
+}
+
+// UnwatchFS clears active fsnotify targets on the elevated local proxy.
+func (l *LocalSudoLease) UnwatchFS(ctx context.Context) error {
+	h, err := l.activeHost()
+	if err != nil {
+		return err
+	}
+	return h.UnwatchFS(ctx)
+}
+
+// SetFSWatchHandler registers or clears the callback receiving host/fs.changed events.
+func (l *LocalSudoLease) SetFSWatchHandler(fn func(protocol.HostEvent)) {
+	h, err := l.activeHost()
+	if err != nil {
+		return
+	}
+	h.SetFSWatchHandler(fn)
 }

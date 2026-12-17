@@ -5,12 +5,14 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/undeadindustries/sagittarius/internal/fsservice"
 	"github.com/undeadindustries/sagittarius/internal/remote"
+	"github.com/undeadindustries/sagittarius/internal/storage"
 	"github.com/undeadindustries/sagittarius/pkg/protocol"
 	"github.com/undeadindustries/sagittarius/pkg/protocol/jsonrpc"
 )
@@ -22,6 +24,7 @@ const (
 
 type daemonStagedUpload struct {
 	id         string
+	ws         storage.Workspace
 	wsKey      string
 	isRemote   bool
 	ownerKey   string
@@ -87,14 +90,14 @@ func (s *Server) canonicalUploadWSKey(ref protocol.FSRef) (string, bool, error) 
 	return ws.Key(), false, nil
 }
 
-func (s *Server) openBackendForUploadBegin(ctx context.Context, ref protocol.FSRef) (fsservice.Backend, string, bool, error) {
+func (s *Server) openBackendForUploadBegin(ctx context.Context, ref protocol.FSRef) (fsservice.Backend, storage.Workspace, string, bool, error) {
 	ws, err := s.resolveWorkspaceArg(ref.HostID, ref.Root, "ref.root")
 	if err != nil {
-		return nil, "", false, err
+		return nil, storage.Workspace{}, "", false, err
 	}
 	if !ws.IsRemote() {
 		if err := s.requireAuthorizedWorkspace(ws); err != nil {
-			return nil, "", false, err
+			return nil, storage.Workspace{}, "", false, err
 		}
 		wsKey := ws.Key()
 		s.maybeScheduleTrashSweep(ref, wsKey, ws.Root)
@@ -102,31 +105,31 @@ func (s *Server) openBackendForUploadBegin(ctx context.Context, ref protocol.FSR
 			policy := s.hostPolicyFor(wsKey)
 			lease, lErr := s.sudoPool.Acquire(ctx, ws.Root, runAsUser, policy)
 			if lErr != nil {
-				return nil, "", false, lErr
+				return nil, storage.Workspace{}, "", false, lErr
 			}
 			b, oErr := fsservice.OpenHostWithDir(ctx, ws.Root, policy.ProjectDirName, lease, lease.Release)
 			if oErr != nil {
-				return nil, "", false, enrichPermissionError(oErr, ws, "")
+				return nil, storage.Workspace{}, "", false, enrichPermissionError(oErr, ws, "")
 			}
-			return b, wsKey, true, nil
+			return b, ws, wsKey, true, nil
 		}
 		b, oErr := fsservice.OpenLocalWithDir(ws.Root, s.resolveProjectDirName(wsKey), nil)
 		if oErr != nil {
-			return nil, "", false, enrichPermissionError(oErr, ws, "")
+			return nil, storage.Workspace{}, "", false, enrichPermissionError(oErr, ws, "")
 		}
-		return b, wsKey, false, nil
+		return b, ws, wsKey, false, nil
 	}
 
 	prof, resolvedID, err := s.lookupRemoteProfile(ws.HostID)
 	if err != nil {
-		return nil, "", false, err
+		return nil, storage.Workspace{}, "", false, err
 	}
 	ws.HostID = resolvedID
 	if err := s.requireAuthorizedWorkspace(ws); err != nil {
-		return nil, "", false, err
+		return nil, storage.Workspace{}, "", false, err
 	}
 	if err := s.ensureRemoteBinary(ctx, ws.HostID, prof); err != nil {
-		return nil, "", false, err
+		return nil, storage.Workspace{}, "", false, err
 	}
 	wsKey := ws.Key()
 	policy := s.hostPolicyFor(wsKey)
@@ -138,16 +141,58 @@ func (s *Server) openBackendForUploadBegin(ctx context.Context, ref protocol.FSR
 		Policy:    policy,
 	})
 	if err != nil {
-		return nil, "", false, err
+		return nil, storage.Workspace{}, "", false, err
 	}
 	s.maybeScheduleTrashSweep(ref, wsKey, "")
 	b, oErr := fsservice.OpenHostWithDir(ctx, ws.Root, policy.ProjectDirName, lease, func() {
 		lease.Release()
 	})
 	if oErr != nil {
-		return nil, "", false, enrichPermissionError(oErr, ws, "")
+		return nil, storage.Workspace{}, "", false, enrichPermissionError(oErr, ws, "")
 	}
-	return b, wsKey, true, nil
+	return b, ws, wsKey, true, nil
+}
+
+// abortFSUploadsForWorkspace closes and removes all staged uploads targeting
+// wsKey so elevation changes or project/forget never leave stale handles open.
+func (s *Server) abortFSUploadsForWorkspace(wsKey string) {
+	if s == nil || strings.TrimSpace(wsKey) == "" {
+		return
+	}
+	var matched []*daemonStagedUpload
+	s.mu.Lock()
+	for id, up := range s.fsUploads {
+		if workspaceKeysMatch(up.wsKey, wsKey) {
+			matched = append(matched, up)
+			delete(s.fsUploads, id)
+		}
+	}
+	s.mu.Unlock()
+	for _, up := range matched {
+		up.abortAndClose()
+	}
+}
+
+// abortFSUploadsForHost closes and removes all staged uploads targeting remote
+// hostID when that host profile is removed.
+func (s *Server) abortFSUploadsForHost(hostID string) {
+	id := strings.TrimSpace(hostID)
+	if s == nil || id == "" {
+		return
+	}
+	prefix := "ssh://" + id + "/"
+	var matched []*daemonStagedUpload
+	s.mu.Lock()
+	for upID, up := range s.fsUploads {
+		if strings.HasPrefix(up.wsKey, prefix) {
+			matched = append(matched, up)
+			delete(s.fsUploads, upID)
+		}
+	}
+	s.mu.Unlock()
+	for _, up := range matched {
+		up.abortAndClose()
+	}
 }
 
 func (s *Server) sweepExpiredFSUploads(now time.Time) {
@@ -187,7 +232,7 @@ func (s *Server) handleFSWriteBegin(ctx context.Context, raw json.RawMessage) (a
 		}
 	}
 
-	b, wsKey, isRemote, err := s.openBackendForUploadBegin(ctx, in.Ref)
+	b, ws, wsKey, isRemote, err := s.openBackendForUploadBegin(ctx, in.Ref)
 	if err != nil {
 		return nil, err
 	}
@@ -203,7 +248,7 @@ func (s *Server) handleFSWriteBegin(ctx context.Context, raw json.RawMessage) (a
 	upSess, err := b.BeginUpload(ctx, in)
 	if err != nil {
 		_ = b.Close()
-		return nil, err
+		return nil, enrichPermissionError(err, ws, in.Path)
 	}
 
 	id, err := newFSUploadID()
@@ -215,6 +260,7 @@ func (s *Server) handleFSWriteBegin(ctx context.Context, raw json.RawMessage) (a
 
 	entry := &daemonStagedUpload{
 		id:       id,
+		ws:       ws,
 		wsKey:    wsKey,
 		isRemote: isRemote,
 		ownerKey: principalUploadOwner(ctx),
@@ -294,7 +340,7 @@ func (s *Server) handleFSWriteChunk(ctx context.Context, raw json.RawMessage) (a
 		return nil, &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: "upload is already finalized"}
 	}
 	if err := up.session.WriteChunk(ctx, in.Offset, in.Data); err != nil {
-		return nil, err
+		return nil, enrichPermissionError(err, up.ws, up.relPath)
 	}
 	up.touch(time.Now())
 	return protocol.OKResult{OK: true}, nil
@@ -345,7 +391,7 @@ func (s *Server) handleFSWriteCommit(ctx context.Context, raw json.RawMessage) (
 	_ = up.backend.Close()
 	up.mu.Unlock()
 	if cErr != nil {
-		return nil, cErr
+		return nil, enrichPermissionError(cErr, up.ws, up.relPath)
 	}
 
 	recordAbs := res.AbsPath

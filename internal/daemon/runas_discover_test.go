@@ -9,11 +9,13 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 
 	"github.com/undeadindustries/sagittarius/internal/config"
 	"github.com/undeadindustries/sagittarius/internal/remote"
 	"github.com/undeadindustries/sagittarius/internal/storage"
+	"github.com/undeadindustries/sagittarius/internal/tools"
 	"github.com/undeadindustries/sagittarius/pkg/client"
 	"github.com/undeadindustries/sagittarius/pkg/protocol"
 	"github.com/undeadindustries/sagittarius/pkg/protocol/jsonrpc"
@@ -318,5 +320,322 @@ func TestFSReadPermissionErrorCarriesStructuredData(t *testing.T) {
 	}
 	if perm.Kind != "permission" || perm.Path != "locked.txt" || perm.Root != ref.Root {
 		t.Fatalf("PermissionErrorData = %+v, want kind=permission path=locked.txt root=%s", perm, ref.Root)
+	}
+}
+
+func TestRemoteDiscoverGCPValidation(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("SAGITTARIUS_HOME", home)
+	t.Setenv("HOME", home)
+	t.Setenv("GOOGLE_CLOUD_PROJECT", "")
+	t.Setenv("GCLOUD_PROJECT", "")
+	t.Setenv("CLOUDSDK_CORE_PROJECT", "")
+	t.Setenv("CLOUDSDK_CONFIG", filepath.Join(home, "no-gcloud"))
+
+	called := false
+	_, cli := startTestServerClient(t, ServerOptions{
+		DiscoverGCPFunc: func(_ context.Context, _ string, _ *config.GCPIAPConfig) ([]remote.DiscoveredGCEInstance, error) {
+			called = true
+			return nil, nil
+		},
+	})
+	ctx := context.Background()
+
+	cases := []struct {
+		name   string
+		params protocol.RemoteDiscoverGCPParams
+	}{
+		{name: "project traversal", params: protocol.RemoteDiscoverGCPParams{Project: "../evil"}},
+		{name: "project query injection", params: protocol.RemoteDiscoverGCPParams{Project: "demo?foo=bar"}},
+		{name: "account leading dash", params: protocol.RemoteDiscoverGCPParams{Project: "demo-proj", Account: "-flag@example.com"}},
+		{name: "account missing at", params: protocol.RemoteDiscoverGCPParams{Project: "demo-proj", Account: "notanemail"}},
+		{name: "credentialsFile NUL", params: protocol.RemoteDiscoverGCPParams{Project: "demo-proj", CredentialsFile: "/tmp/a\x00.json"}},
+		{name: "credentialsFile newline", params: protocol.RemoteDiscoverGCPParams{Project: "demo-proj", CredentialsFile: "/tmp/a\n.json"}},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := cli.RemoteDiscoverGCP(ctx, tc.params)
+			if !client.IsRPCErrorCode(err, jsonrpc.ErrInvalidParams) {
+				t.Fatalf("RemoteDiscoverGCP(%+v) err = %v, want ErrInvalidParams", tc.params, err)
+			}
+			if called {
+				t.Fatalf("DiscoverGCPFunc was invoked despite invalid params %+v", tc.params)
+			}
+		})
+	}
+}
+
+func TestPermissionErrorEnrichmentWireMapAndConfinement(t *testing.T) {
+	t.Parallel()
+
+	// Wire-unmarshaled map[string]any with kind=permission preserves path & suggestedUser
+	// while attaching workspace Root and HostID.
+	wirePerm := &jsonrpc.RPCError{
+		Code:    protocol.ErrCodePermissionDenied,
+		Message: "permission denied",
+		Data: map[string]any{
+			"kind":          "permission",
+			"path":          "etc/app.conf",
+			"suggestedUser": "www-data",
+		},
+	}
+	got := enrichPermissionError(wirePerm, storage.Workspace{HostID: "prod", Root: "/srv/app"}, "")
+	var rpcGot *jsonrpc.RPCError
+	if !errors.As(got, &rpcGot) {
+		t.Fatalf("expected *jsonrpc.RPCError, got %T", got)
+	}
+	permData, ok := rpcGot.Data.(protocol.PermissionErrorData)
+	if !ok {
+		t.Fatalf("Data type = %T, want protocol.PermissionErrorData", rpcGot.Data)
+	}
+	if permData.Kind != "permission" || permData.Path != "etc/app.conf" || permData.SuggestedUser != "www-data" ||
+		permData.Root != "/srv/app" || permData.HostID != "prod" {
+		t.Fatalf("enriched wire permission data = %+v", permData)
+	}
+
+	// kind=confinement must NOT be treated as a sudo-recoverable permission error.
+	wireConfine := &jsonrpc.RPCError{
+		Code:    protocol.ErrCodePermissionDenied,
+		Message: "path escapes workspace",
+		Data: map[string]any{
+			"kind": "confinement",
+			"path": "../secret",
+		},
+	}
+	gotConfine := enrichPermissionError(wireConfine, storage.Workspace{Root: "/tmp/repo"}, "../secret")
+	if gotConfine != wireConfine {
+		t.Fatalf("confinement error was unexpectedly modified: %+v", gotConfine)
+	}
+}
+
+func TestCanonicalizeReadablePrefixResolvesSymlinkedAncestor(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlink test requires Unix")
+	}
+	base := t.TempDir()
+	realBase, err := filepath.EvalSymlinks(base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	realDir := filepath.Join(realBase, "real")
+	if err := os.MkdirAll(realDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	linkDir := filepath.Join(realBase, "link")
+	if err := os.Symlink(realDir, linkDir); err != nil {
+		t.Fatal(err)
+	}
+	got := canonicalizeReadablePrefix(filepath.Join(linkDir, "nonexistent-locked", "repo"))
+	want := filepath.Join(realDir, "nonexistent-locked", "repo")
+	if got != want {
+		t.Fatalf("canonicalizeReadablePrefix = %q, want %q", got, want)
+	}
+}
+
+func TestFSCopyAcrossDeclinesElevatedLocalWorkspace(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("local sudo -u is unsupported on Windows")
+	}
+	home := t.TempDir()
+	t.Setenv("SAGITTARIUS_HOME", home)
+	t.Setenv("HOME", home)
+
+	srv, cli := startTestServerClient(t, ServerOptions{})
+	ctx := context.Background()
+
+	src := t.TempDir()
+	dst := t.TempDir()
+	srcRef, err := cli.ProjectOpen(ctx, src)
+	if err != nil {
+		t.Fatalf("ProjectOpen src: %v", err)
+	}
+	dstRef, err := cli.ProjectOpen(ctx, dst)
+	if err != nil {
+		t.Fatalf("ProjectOpen dst: %v", err)
+	}
+
+	if _, _, err := srv.storeReg.Global().Mutate(0, func(gs *config.Settings) error {
+		return gs.SetRunAsUserForWorkspace(srcRef.Root, "www-data")
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	_, err = cli.FSCopyAcross(ctx, protocol.FSCopyAcrossParams{
+		SrcRef:   protocol.FSRef{Root: srcRef.Root},
+		DstRef:   protocol.FSRef{Root: dstRef.Root},
+		SrcPaths: []string{"a.txt"},
+		Mode:     "copy",
+	})
+	if !client.IsRPCErrorCode(err, jsonrpc.ErrMethodNotFound) {
+		t.Fatalf("FSCopyAcross on elevated local workspace err = %v, want ErrMethodNotFound fallback", err)
+	}
+}
+
+func TestDaemonHostedAppSudoAndLifecycleCleanup(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("local sudo -u is unsupported on Windows")
+	}
+	home := t.TempDir()
+	t.Setenv("SAGITTARIUS_HOME", home)
+	t.Setenv("HOME", home)
+
+	srv, cli := startTestServerClient(t, ServerOptions{})
+	ctx := context.Background()
+
+	repo := t.TempDir()
+	ref, err := cli.ProjectOpen(ctx, repo)
+	if err != nil {
+		t.Fatalf("ProjectOpen: %v", err)
+	}
+	sess, err := cli.SessionNew(ctx, protocol.SessionNewParams{Root: ref.Root})
+	if err != nil {
+		t.Fatalf("SessionNew: %v", err)
+	}
+
+	// Register a synthetic staged upload for repo to verify abortFSUploadsForWorkspace.
+	up := &daemonStagedUpload{id: "u-test-1", wsKey: ref.Root}
+	srv.mu.Lock()
+	if srv.fsUploads == nil {
+		srv.fsUploads = make(map[string]*daemonStagedUpload)
+	}
+	srv.fsUploads[up.id] = up
+	ms := srv.sessions[sess.SessionID]
+	srv.mu.Unlock()
+
+	// Active turn must block /sudo via ops/invoke as well.
+	ms.mu.Lock()
+	ms.activeTurnID = "turn-1"
+	ms.mu.Unlock()
+	_, err = cli.OpsInvoke(ctx, protocol.OpsInvokeParams{
+		SessionID: sess.SessionID,
+		Path:      []string{"sudo"},
+		Args:      "appuser",
+	})
+	if !client.IsRPCErrorCode(err, protocol.ErrCodeTurnInProgress) {
+		t.Fatalf("ops/invoke /sudo during active turn err = %v, want ErrCodeTurnInProgress", err)
+	}
+	ms.mu.Lock()
+	ms.activeTurnID = ""
+	ms.mu.Unlock()
+
+	// Idle /sudo via ops/invoke routes through daemon setRunAsForWorkspace,
+	// persists runAsUser, detaches the session, and aborts workspace uploads.
+	opRes, err := cli.OpsInvoke(ctx, protocol.OpsInvokeParams{
+		SessionID: sess.SessionID,
+		Path:      []string{"sudo"},
+		Args:      "appuser",
+	})
+	if err != nil {
+		t.Fatalf("ops/invoke /sudo appuser: %v", err)
+	}
+	if !strings.Contains(opRes.Messages, "appuser") {
+		t.Fatalf("ops/invoke /sudo messages = %q, want appuser", opRes.Messages)
+	}
+	if got := srv.resolveRunAsUser(ref.Root); got != "appuser" {
+		t.Fatalf("resolveRunAsUser = %q, want appuser", got)
+	}
+	srv.mu.Lock()
+	_, stillLive := srv.sessions[sess.SessionID]
+	_, uploadStillTracked := srv.fsUploads[up.id]
+	srv.mu.Unlock()
+	if stillLive {
+		t.Fatal("expected session to be detached after ops/invoke /sudo")
+	}
+	if uploadStillTracked {
+		t.Fatal("expected workspace staged upload to be aborted on setRunAs")
+	}
+
+	// project/forget clears persisted runAsUser for the forgotten workspace.
+	if _, err := cli.ProjectForget(ctx, protocol.ProjectForgetParams{Root: ref.Root}); err != nil {
+		t.Fatalf("ProjectForget: %v", err)
+	}
+	if got := srv.resolveRunAsUser(ref.Root); got != "" {
+		t.Fatalf("resolveRunAsUser after ProjectForget = %q, want empty", got)
+	}
+}
+
+func TestRemoteRemoveClearsRunAsUserAndUploads(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("SAGITTARIUS_HOME", home)
+	t.Setenv("HOME", home)
+
+	srv, cli := startTestServerClient(t, ServerOptions{})
+	ctx := context.Background()
+
+	if _, _, err := srv.storeReg.Global().Mutate(0, func(gs *config.Settings) error {
+		if err := gs.SetRemoteHost("box1", config.RemoteHostProfile{SSH: "user@box1.example"}); err != nil {
+			return err
+		}
+		if err := gs.SetRunAsUserForWorkspace("ssh://box1/srv/app", "deploy"); err != nil {
+			return err
+		}
+		return gs.SetRunAsUserForWorkspace("ssh://box2/srv/app", "keepme")
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	up1 := &daemonStagedUpload{id: "u-box1", wsKey: "ssh://box1/srv/app"}
+	up2 := &daemonStagedUpload{id: "u-box2", wsKey: "ssh://box2/srv/app"}
+	srv.mu.Lock()
+	if srv.fsUploads == nil {
+		srv.fsUploads = make(map[string]*daemonStagedUpload)
+	}
+	srv.fsUploads[up1.id] = up1
+	srv.fsUploads[up2.id] = up2
+	srv.mu.Unlock()
+
+	if err := cli.RemoteRemove(ctx, "box1"); err != nil {
+		t.Fatalf("RemoteRemove(box1): %v", err)
+	}
+	if got := srv.resolveRunAsUser("ssh://box1/srv/app"); got != "" {
+		t.Fatalf("box1 runAsUser after RemoteRemove = %q, want empty", got)
+	}
+	if got := srv.resolveRunAsUser("ssh://box2/srv/app"); got != "keepme" {
+		t.Fatalf("unrelated box2 runAsUser = %q, want keepme", got)
+	}
+	srv.mu.Lock()
+	_, box1Up := srv.fsUploads[up1.id]
+	_, box2Up := srv.fsUploads[up2.id]
+	srv.mu.Unlock()
+	if box1Up || !box2Up {
+		t.Fatalf("fsUploads after RemoteRemove = (box1:%v, box2:%v), want (false, true)", box1Up, box2Up)
+	}
+}
+
+type fakeLocalSudoProjectHost struct {
+	tools.LocalHost
+	readCalls int
+}
+
+func (f *fakeLocalSudoProjectHost) ReadFile(p string) ([]byte, error) {
+	f.readCalls++
+	return os.ReadFile(p)
+}
+
+func TestEditorLSPEnabledForUsesProjectFSForLocalSudo(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("SAGITTARIUS_HOME", home)
+	t.Setenv("HOME", home)
+
+	srv, _ := startTestServerClient(t, ServerOptions{})
+	repo := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(repo, ".sagittarius"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, ".sagittarius", "settings.json"), []byte(`{"sagittarius":{"editorLsp":{"enabled":false}}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	host := &fakeLocalSudoProjectHost{}
+	enabled, err := srv.editorLSPEnabledFor(storage.Workspace{Root: repo}, host)
+	if err != nil {
+		t.Fatalf("editorLSPEnabledFor: %v", err)
+	}
+	if enabled {
+		t.Fatal("editorLSPEnabledFor = true, want false from project override")
+	}
+	if host.readCalls == 0 {
+		t.Fatal("expected editorLSPEnabledFor to read local sudo project settings via host ProjectFS")
 	}
 }

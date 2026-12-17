@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { TERMINAL_ACK_THRESHOLD_BYTES, bytesToBase64 } from "../src/terminal_model.ts";
 import { TerminalTab } from "../src/terminal_tab.ts";
 
 class FakeClassList {
@@ -311,6 +312,181 @@ test("TerminalTab coalesces rapid onData keystrokes while a write is in flight a
     capturedOnData("z");
     await new Promise((r) => setTimeout(r, 0));
     assert.deepEqual(writes, ["a", "bc"]);
+  } finally {
+    dom.restore();
+  }
+});
+
+test("TerminalTab skips acks for small output chunks (< 32 KiB) and sends one batched ack at threshold", async () => {
+  const dom = installFakeDom();
+  try {
+    const acks = [];
+    const termInfo = { id: "term-ack-1", title: "zsh", cwd: "/repo", running: true };
+    const fakeClient = {
+      currentWorkspaceKey: () => "/repo",
+      currentRef: () => ({ hostId: "", root: "/repo" }),
+      currentEpoch: () => 1,
+      isEpochCurrent: (e) => e === 1,
+      setWorkspace: () => {},
+      list: async () => [termInfo],
+      create: async () => null,
+      attach: async () => ({ terminal: termInfo, replay: "" }),
+      detach: async () => {},
+      ack: (termId, bytes) => {
+        acks.push({ termId, bytes });
+      },
+      resize: async () => {},
+      writeText: async () => {},
+      kill: async () => {},
+    };
+
+    const tab = new TerminalTab(
+      {
+        isMac: true,
+        onShowToast: () => {},
+        onPromptRename: async () => null,
+      },
+      fakeClient,
+    );
+    tab["loadXtermModule"] = async () => ({
+      mountXtermInstance: () => ({
+        fit: () => ({ rows: 24, cols: 80 }),
+        dimensions: () => ({ rows: 24, cols: 80 }),
+        write: (_data, cb) => {
+          if (cb) cb();
+        },
+        reset: () => {},
+        clear: () => {},
+        focus: () => {},
+        dispose: () => {},
+        findNext: () => false,
+        findPrevious: () => false,
+        clearSearch: () => {},
+        syncThemeAndFont: () => {},
+      }),
+    });
+
+    const host = document.createElement("div");
+    dom.body.appendChild(host);
+    tab.render(host);
+    tab["terminals"] = [termInfo];
+    tab["activeTermId"] = termInfo.id;
+    await tab["mountAndAttach"](termInfo);
+
+    // Send several small interactive chunks well below 32 KiB and wait > 30ms.
+    const smallChunk = bytesToBase64(new Uint8Array(1024));
+    for (let i = 0; i < 4; i++) {
+      tab.handleDaemonEvent({
+        type: "terminal_output",
+        root: "/repo",
+        termId: termInfo.id,
+        termData: smallChunk,
+      });
+    }
+    await new Promise((r) => setTimeout(r, 45));
+    assert.deepEqual(acks, [], "interactive output < 32 KiB must emit zero terminal/ack calls");
+
+    // Crossing the 32 KiB threshold emits a single batched ack with total consumed bytes.
+    const bigChunk = bytesToBase64(new Uint8Array(TERMINAL_ACK_THRESHOLD_BYTES - 4096));
+    tab.handleDaemonEvent({
+      type: "terminal_output",
+      root: "/repo",
+      termId: termInfo.id,
+      termData: bigChunk,
+    });
+    assert.deepEqual(acks, [{ termId: termInfo.id, bytes: TERMINAL_ACK_THRESHOLD_BYTES }]);
+
+    tab.dispose();
+  } finally {
+    dom.restore();
+  }
+});
+
+test("TerminalTab clears buffered pendingInput when writeText rejects so stale keystrokes do not ambush later input", async () => {
+  const dom = installFakeDom();
+  try {
+    const writes = [];
+    let rejectFirstWrite;
+    let capturedOnData = null;
+
+    const termInfo = { id: "term-err-1", title: "bash", cwd: "/repo", running: true };
+    const fakeClient = {
+      currentWorkspaceKey: () => "/repo",
+      currentRef: () => ({ hostId: "", root: "/repo" }),
+      currentEpoch: () => 1,
+      isEpochCurrent: (e) => e === 1,
+      setWorkspace: () => {},
+      list: async () => [termInfo],
+      create: async () => null,
+      attach: async () => ({ terminal: termInfo, replay: "" }),
+      detach: async () => {},
+      ack: () => {},
+      resize: async () => {},
+      writeText: async (_termId, text) => {
+        writes.push(text);
+        if (writes.length === 1) {
+          await new Promise((_res, rej) => {
+            rejectFirstWrite = rej;
+          });
+        }
+      },
+      kill: async () => {},
+    };
+
+    const tab = new TerminalTab(
+      {
+        isMac: true,
+        onShowToast: () => {},
+        onPromptRename: async () => null,
+      },
+      fakeClient,
+    );
+    tab["loadXtermModule"] = async () => ({
+      mountXtermInstance: (_hostEl, opts) => {
+        capturedOnData = opts.onData;
+        return {
+          fit: () => ({ rows: 24, cols: 80 }),
+          dimensions: () => ({ rows: 24, cols: 80 }),
+          write: (_data, cb) => {
+            if (cb) cb();
+          },
+          reset: () => {},
+          clear: () => {},
+          focus: () => {},
+          dispose: () => {},
+          findNext: () => false,
+          findPrevious: () => false,
+          clearSearch: () => {},
+          syncThemeAndFont: () => {},
+        };
+      },
+    });
+
+    const host = document.createElement("div");
+    dom.body.appendChild(host);
+    tab.render(host);
+    tab["terminals"] = [termInfo];
+    tab["activeTermId"] = termInfo.id;
+    await tab["mountAndAttach"](termInfo);
+
+    assert.equal(typeof capturedOnData, "function");
+
+    // First write stays in flight while dangerous buffered keystrokes (including \r) arrive.
+    capturedOnData("rm -rf /tmp/foo");
+    capturedOnData(" && bad\r");
+    assert.deepEqual(writes, ["rm -rf /tmp/foo"]);
+
+    // Reject the in-flight write: buffered pendingInput must be discarded.
+    rejectFirstWrite(new Error("pty disconnected"));
+    await new Promise((r) => setTimeout(r, 0));
+    assert.deepEqual(writes, ["rm -rf /tmp/foo"]);
+
+    // Subsequent onData must send ONLY the new keystroke, never prepending stale buffered input.
+    capturedOnData("ls\r");
+    await new Promise((r) => setTimeout(r, 0));
+    assert.deepEqual(writes, ["rm -rf /tmp/foo", "ls\r"]);
+
+    tab.dispose();
   } finally {
     dom.restore();
   }

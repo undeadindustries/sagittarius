@@ -175,6 +175,12 @@ func (s *Server) execFSCopyAcross(
 	if err := s.requireAuthorizedWorkspace(dstWS); err != nil {
 		return nil, err
 	}
+	if s.resolveRunAsUser(srcWS.Key()) != "" || s.resolveRunAsUser(dstWS.Key()) != "" {
+		return nil, &jsonrpc.RPCError{
+			Code:    jsonrpc.ErrMethodNotFound,
+			Message: "fs/copyAcross fast path does not run for elevated sudo -u workspaces",
+		}
+	}
 
 	s.maybeScheduleTrashSweep(in.SrcRef, srcWS.Key(), srcWS.Root)
 	s.maybeScheduleTrashSweep(in.DstRef, dstWS.Key(), dstWS.Root)

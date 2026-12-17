@@ -115,7 +115,12 @@ import { SideQuestionTab } from "./side_question_tab.ts";
 import { QuickOpenController } from "./quick_open.ts";
 import { openRunAsUserModal } from "./dialogs_remote.ts";
 import { openRowMenu, type RowMenuItem, type RowMenuPosition } from "./rowmenu.ts";
-import { extractPermissionDeniedInfo, parseSkewError, skewPrompt } from "./remote_status.ts";
+import {
+  extractPermissionDeniedInfo,
+  isValidPosixUsername,
+  parseSkewError,
+  skewPrompt,
+} from "./remote_status.ts";
 import { rpc } from "./rpc.ts";
 import {
   addComposerChip,
@@ -190,6 +195,7 @@ import type {
   PanelUIState,
   PlanRespondParams,
   ProjectRef,
+  ProjectSetRunAsResult,
   PromptsListResult,
   SkillInfoItem,
   WorkspacePanelState,
@@ -309,6 +315,48 @@ export function classifyRunSlashInput(trimmed: string): "usage" | "bang" | "none
     return "bang";
   }
   return "none";
+}
+
+export type SudoSlashAction =
+  | { kind: "modal" }
+  | { kind: "status" }
+  | { kind: "off" }
+  | { kind: "set"; user: string }
+  | { kind: "usage" };
+
+/**
+ * Parses `/sudo`, `/sudo status`, `/sudo off` (or `clear`), and `/sudo <user>`
+ * from a normalized slash op path and trimmed argument string so the desktop
+ * frontend routes every elevation change through `project/setRunAs` instead of
+ * `ops/invoke`.
+ */
+export function parseSudoSlashOp(cleanOp: string, trimmedArgs: string): SudoSlashAction | null {
+  const lowerOp = cleanOp.toLowerCase();
+  if (lowerOp === "sudo status") {
+    return trimmedArgs === "" ? { kind: "status" } : { kind: "usage" };
+  }
+  if (lowerOp === "sudo off") {
+    return trimmedArgs === "" ? { kind: "off" } : { kind: "usage" };
+  }
+  if (lowerOp !== "sudo") {
+    return null;
+  }
+  if (trimmedArgs === "") {
+    return { kind: "modal" };
+  }
+  const fields = trimmedArgs.split(/\s+/).filter(Boolean);
+  if (fields.length !== 1) {
+    return { kind: "usage" };
+  }
+  const arg = fields[0] ?? "";
+  const lowerArg = arg.toLowerCase();
+  if (lowerArg === "status") {
+    return { kind: "status" };
+  }
+  if (lowerArg === "off" || lowerArg === "clear") {
+    return { kind: "off" };
+  }
+  return { kind: "set", user: arg };
 }
 
 /** Filters sorted active models by case-insensitive substring across provider and model labels. */
@@ -1043,6 +1091,26 @@ export class WorkspaceController {
   private readonly composerDraftTimers = new Map<string, ReturnType<typeof setTimeout>>();
   /** In-flight composerDraftSave promises keyed by sessionId so quit flush can await them. */
   private readonly composerDraftInFlight = new Map<string, Promise<void>>();
+  /**
+   * Active session + composer draft captured when `project/setRunAs` closes a
+   * workspace's live sessions (`session_closed` with `text === "run_as_changed"`),
+   * so both the initiating window and secondary / pinned chat windows resume
+   * the same conversation without blanking out or losing unsent input.
+   */
+  private pendingRunAsResume: {
+    wsKey: string;
+    root: string;
+    hostId: string;
+    sessionRef: string;
+    draftText: string;
+    draftChips: ComposerSlashChip[];
+    draftImages: ContentBlock[];
+    fallbackTimer: ReturnType<typeof setTimeout> | null;
+  } | null = null;
+  /** Workspace keys whose `project/setRunAs` RPC was initiated directly by `/sudo` in this window. */
+  private readonly runAsLocalUpdateKeys = new Set<string>();
+  /** In-flight post-runAs reconnect promises keyed by workspace key to avoid double resumes. */
+  private readonly activeRunAsResumePromise = new Map<string, Promise<void>>();
 
   constructor(rootEl: HTMLElement, callbacks: WorkspaceCallbacks) {
     this.rootEl = rootEl;
@@ -1206,24 +1274,193 @@ export class WorkspaceController {
     return this.projectDirName;
   }
 
+  private resolveWorkspaceRunAsUser(
+    root: string,
+    hostId: string,
+    cur?: SessionViewState | null,
+  ): string {
+    const matchesCur = Boolean(
+      cur &&
+        cur.handle.root === root &&
+        (cur.handle.hostId ?? cur.handle.status.hostId ?? "") === hostId,
+    );
+    const projRef = this.projects.find((p) => p.root === root && (p.hostId ?? "") === hostId);
+    return (
+      (matchesCur ? cur?.handle.status.runAsUser || cur?.handle.runAsUser : "") ||
+      projRef?.runAsUser ||
+      ""
+    );
+  }
+
+  private captureActiveRunAsResume(
+    root: string,
+    hostId: string,
+  ): {
+    sessionRef: string;
+    draftText: string;
+    draftChips: ComposerSlashChip[];
+    draftImages: ContentBlock[];
+  } | null {
+    const cur = this.getActiveSession();
+    if (!cur) return null;
+    const curHostId = cur.handle.hostId ?? cur.handle.status.hostId ?? "";
+    if (cur.handle.root !== root || curHostId !== hostId) return null;
+    const isTemp = this.isTemporarySession(cur.handle.sessionId);
+    const summary = this.sessionSummaries.find((s) => s.sessionId === cur.handle.sessionId);
+    const sessionRef = isTemp ? "" : summary?.recordId || cur.handle.sessionId;
+    return {
+      sessionRef,
+      draftText: this.composerInput.value,
+      draftChips: [...this.composerChips],
+      draftImages: [...this.attachedImages],
+    };
+  }
+
+  private clearPendingRunAsResume(): void {
+    if (this.pendingRunAsResume?.fallbackTimer !== null && this.pendingRunAsResume?.fallbackTimer !== undefined) {
+      clearTimeout(this.pendingRunAsResume.fallbackTimer);
+    }
+    this.pendingRunAsResume = null;
+  }
+
+  private restoreSavedComposerDraft(draft: {
+    draftText: string;
+    draftChips: ComposerSlashChip[];
+    draftImages: ContentBlock[];
+  }): void {
+    if (
+      draft.draftText === "" &&
+      draft.draftChips.length === 0 &&
+      draft.draftImages.length === 0
+    ) {
+      return;
+    }
+    if (draft.draftChips.length > 0 && this.composerChips.length === 0) {
+      this.composerChips = [...draft.draftChips];
+      if (this.activeSessionId) {
+        this.sessionComposerChips.set(this.activeSessionId, [...this.composerChips]);
+      }
+      this.renderComposerChips();
+    }
+    if (draft.draftText !== "" || draft.draftImages.length > 0) {
+      this.restoreToComposer(draft.draftText, draft.draftImages);
+    } else {
+      this.noteActiveComposerChanged();
+      this.renderComposerControls();
+    }
+  }
+
+  private async runRunAsReconnect(
+    wsKey: string,
+    root: string,
+    hostId: string,
+    saved: {
+      sessionRef: string;
+      draftText: string;
+      draftChips: ComposerSlashChip[];
+      draftImages: ContentBlock[];
+    } | null,
+  ): Promise<void> {
+    const existing = this.activeRunAsResumePromise.get(wsKey);
+    if (existing) {
+      await existing;
+      return;
+    }
+    const task = (async () => {
+      this.lastTopbarSig = "";
+      await this.refreshLists();
+      let resumed = false;
+      if (saved?.sessionRef) {
+        resumed = await this.resumeAndActivate(root, saved.sessionRef, hostId, {
+          allowChatRebind: true,
+          silentNotFound: true,
+        });
+      }
+      if (!resumed && this.windowSpec.kind !== "chat") {
+        await this.openAndSelectProject(root, hostId);
+      }
+      if (saved) {
+        this.restoreSavedComposerDraft(saved);
+      }
+      void this.fileTree.refreshAllExpanded();
+    })().finally(() => {
+      if (this.activeRunAsResumePromise.get(wsKey) === task) {
+        this.activeRunAsResumePromise.delete(wsKey);
+      }
+    });
+    this.activeRunAsResumePromise.set(wsKey, task);
+    await task;
+  }
+
+  private async flushPendingRunAsResume(): Promise<void> {
+    const pending = this.pendingRunAsResume;
+    if (!pending) return;
+    this.clearPendingRunAsResume();
+    await this.runRunAsReconnect(pending.wsKey, pending.root, pending.hostId, pending);
+  }
+
+  private async finishRunAsUpdate(
+    res: ProjectSetRunAsResult,
+    opts: {
+      root: string;
+      hostId: string;
+      reopenOnSuccess?: boolean;
+      savedResume: {
+        sessionRef: string;
+        draftText: string;
+        draftChips: ComposerSlashChip[];
+        draftImages: ContentBlock[];
+      } | null;
+      onUpdated?: () => void;
+    },
+  ): Promise<void> {
+    const { root, hostId } = opts;
+    const wsKey = projectWorkspaceKey(hostId, root);
+    this.lastTopbarSig = "";
+    this.showToast(
+      res.user
+        ? `Workspace now runs as sudo -u ${res.user}.`
+        : "Disabled sudo -u elevation for workspace.",
+      false,
+    );
+
+    const inflight = this.activeRunAsResumePromise.get(wsKey);
+    if (inflight) {
+      await inflight;
+    } else if (this.pendingRunAsResume?.wsKey === wsKey) {
+      const pending = this.pendingRunAsResume;
+      this.clearPendingRunAsResume();
+      const effectiveSaved = pending.sessionRef ? pending : (opts.savedResume ?? pending);
+      await this.runRunAsReconnect(wsKey, root, hostId, effectiveSaved);
+    } else {
+      const shouldReopen =
+        opts.reopenOnSuccess === true ||
+        (opts.reopenOnSuccess !== false &&
+          root === this.getActiveRoot() &&
+          hostId === this.getActiveHostId());
+      if (shouldReopen) {
+        await this.runRunAsReconnect(wsKey, root, hostId, opts.savedResume);
+      } else {
+        await this.refreshLists();
+        this.scheduleRender();
+      }
+    }
+    opts.onUpdated?.();
+  }
+
   public openRunAsModal(opts: {
     root: string;
     hostId?: string;
     suggestedUser?: string;
     reopenOnSuccess?: boolean;
+    onUpdated?: () => void;
   }): void {
     const root = opts.root.trim();
     if (!root) return;
     const hostId = opts.hostId?.trim() ?? "";
     const cur = this.getActiveSession();
-    const matchesActive = Boolean(
-      cur && cur.handle.root === root && (cur.handle.hostId ?? "") === hostId,
-    );
-    const projRef = this.projects.find((p) => p.root === root && (p.hostId ?? "") === hostId);
-    const currentUser =
-      (matchesActive ? cur?.handle.status.runAsUser || cur?.handle.runAsUser : "") ||
-      projRef?.runAsUser ||
-      "";
+    const currentUser = this.resolveWorkspaceRunAsUser(root, hostId, cur);
+    const savedResume = this.captureActiveRunAsResume(root, hostId);
     const hostLabel = hostId
       ? (this.remoteHosts.find((h) => h.id === hostId)?.label || hostId)
       : "";
@@ -1234,25 +1471,13 @@ export class WorkspaceController {
       ...(currentUser ? { currentUser } : {}),
       ...(opts.suggestedUser ? { suggestedUser: opts.suggestedUser } : {}),
       onUpdated: async (res) => {
-        this.lastTopbarSig = "";
-        await this.refreshLists();
-        this.showToast(
-          res.user
-            ? `Workspace now runs as sudo -u ${res.user}.`
-            : "Disabled sudo -u elevation for workspace.",
-          false,
-        );
-        const shouldReopen =
-          opts.reopenOnSuccess === true ||
-          (opts.reopenOnSuccess !== false &&
-            root === this.getActiveRoot() &&
-            hostId === this.getActiveHostId());
-        if (shouldReopen) {
-          await this.openAndSelectProject(root, hostId);
-          void this.fileTree.refreshAllExpanded();
-        } else {
-          this.scheduleRender();
-        }
+        await this.finishRunAsUpdate(res, {
+          root,
+          hostId,
+          ...(opts.reopenOnSuccess !== undefined ? { reopenOnSuccess: opts.reopenOnSuccess } : {}),
+          savedResume,
+          ...(opts.onUpdated ? { onUpdated: opts.onUpdated } : {}),
+        });
       },
     });
   }
@@ -1291,7 +1516,7 @@ export class WorkspaceController {
     );
   }
 
-  private showPermissionAwareToast(
+  public showPermissionAwareToast(
     msg: string,
     isError: boolean,
     err?: unknown,
@@ -1518,6 +1743,7 @@ export class WorkspaceController {
         this.sshAliases = remRes.sshAliases ?? [];
       }
       this.renderSidebar();
+      this.scheduleRender();
     } catch (err) {
       this.showToast(`Refresh failed: ${formatError(err)}`, true);
     }
@@ -1702,11 +1928,20 @@ export class WorkspaceController {
   }
 
   /** Resumes (or re-attaches) a session and makes it active. Resolves true on success. */
-  public async resumeAndActivate(root: string, ref: string, hostId = ""): Promise<boolean> {
+  public async resumeAndActivate(
+    root: string,
+    ref: string,
+    hostId = "",
+    opts?: { allowChatRebind?: boolean; silentNotFound?: boolean },
+  ): Promise<boolean> {
+    const matchesChatWorkspace =
+      (!this.windowSpec.root || root === this.windowSpec.root) &&
+      hostId === (this.windowSpec.hostId ?? "");
     const outOfScopeChat =
       this.windowSpec.kind === "chat" &&
       Boolean(this.windowSpec.sessionId) &&
-      ref !== this.windowSpec.sessionId;
+      ref !== this.windowSpec.sessionId &&
+      !(opts?.allowChatRebind && matchesChatWorkspace);
     const outOfScopeProject =
       this.windowSpec.kind === "project" &&
       Boolean(this.windowSpec.root) &&
@@ -1732,10 +1967,13 @@ export class WorkspaceController {
           ...(hostId ? { hostId } : {}),
         }),
       );
+      if (this.windowSpec.kind === "chat" && opts?.allowChatRebind) {
+        this.windowSpec = { ...this.windowSpec, sessionId: handle.sessionId };
+      }
       await this.attachAndActivate(handle);
       activated = true;
     } catch (err) {
-      if (!(err instanceof RemoteSkewCancelled)) {
+      if (!(err instanceof RemoteSkewCancelled) && !(opts?.silentNotFound && isUnknownSessionError(err))) {
         this.showPermissionAwareToast(`Resume session failed: ${formatError(err)}`, true, err, {
           root,
           hostId,
@@ -1916,6 +2154,10 @@ export class WorkspaceController {
     }
 
     const cleanOp = normalizeOpPath(op);
+    const sudoAction = parseSudoSlashOp(cleanOp, trimmedArgs);
+    if (sudoAction !== null) {
+      return await this.handleSudoSlashOp(cur, sudoAction, opts);
+    }
     if (cleanOp === "btw") {
       await this.handleBtwSubmission(cur, trimmedArgs, []);
       return true;
@@ -2029,6 +2271,105 @@ export class WorkspaceController {
       // An op that started no turn would otherwise strand prompts queued
       // while it ran; turn-starting ops drain on their turn_done instead.
       if (!cur.activeTurnId) void this.drainQueue(cur);
+    }
+  }
+
+  /**
+   * Handles `/sudo`, `/sudo status`, `/sudo off`, and `/sudo <user>` directly
+   * via `project/setRunAs` instead of `ops/invoke` so the daemon tears down
+   * and recreates the workspace `ToolHost` cleanly and the topbar pill stays
+   * synchronized with the live elevation state.
+   */
+  private async handleSudoSlashOp(
+    cur: SessionViewState,
+    action: SudoSlashAction,
+    opts?: { onError?: (msg: string) => void },
+  ): Promise<boolean> {
+    const root = cur.handle.root.trim();
+    const hostId = cur.handle.hostId ?? cur.handle.status.hostId ?? "";
+    if (!root) {
+      const msg = "Open a project before configuring sudo -u.";
+      opts?.onError?.(msg);
+      this.showToast(msg, true);
+      return false;
+    }
+
+    if (action.kind === "usage") {
+      const usageMsg = "Usage: /sudo <user> | off | status";
+      opts?.onError?.(usageMsg);
+      this.showToast(usageMsg, true);
+      return false;
+    }
+
+    if (action.kind === "status") {
+      const currentUser = this.resolveWorkspaceRunAsUser(root, hostId, cur);
+      this.showToast(
+        currentUser
+          ? `Workspace runs as sudo -u ${currentUser}.`
+          : "Workspace sudo -u elevation is off.",
+        false,
+      );
+      return true;
+    }
+
+    if (action.kind === "modal") {
+      if (this.isHostWindows(hostId)) {
+        const msg = "sudo -u is not supported on Windows";
+        opts?.onError?.(msg);
+        this.showToast(msg, true);
+        return false;
+      }
+      this.openRunAsModal({ root, hostId });
+      return true;
+    }
+
+    if (action.kind === "set") {
+      if (this.isHostWindows(hostId)) {
+        const msg = "sudo -u is not supported on Windows";
+        opts?.onError?.(msg);
+        this.showToast(msg, true);
+        return false;
+      }
+      if (!isValidPosixUsername(action.user)) {
+        const msg =
+          "Enter a valid POSIX username (lowercase a-z or _, followed by a-z, 0-9, _, or -, up to 32 characters).";
+        opts?.onError?.(msg);
+        this.showToast(msg, true);
+        return false;
+      }
+    }
+
+    const targetUser = action.kind === "set" ? action.user : "";
+    const wsKey = projectWorkspaceKey(hostId, root);
+    const savedResume = this.captureActiveRunAsResume(root, hostId);
+    this.runAsLocalUpdateKeys.add(wsKey);
+    cur.pendingOpLabel = targetUser ? `Switching to sudo -u ${targetUser}…` : "Disabling sudo -u…";
+    cur.pendingOpStartedAtMs = Date.now();
+    this.scheduleRender();
+
+    try {
+      const res = await rpc.projectSetRunAs({
+        root,
+        ...(hostId ? { hostId } : {}),
+        user: targetUser,
+      });
+      await this.finishRunAsUpdate(res, {
+        root,
+        hostId,
+        reopenOnSuccess: true,
+        savedResume,
+      });
+      return true;
+    } catch (err) {
+      const msg = formatError(err);
+      opts?.onError?.(msg);
+      this.showToast(msg, true);
+      return false;
+    } finally {
+      this.runAsLocalUpdateKeys.delete(wsKey);
+      cur.pendingOpLabel = "";
+      cur.pendingOpStartedAtMs = 0;
+      this.scheduleRender();
     }
   }
 
@@ -2608,6 +2949,19 @@ export class WorkspaceController {
   private handleDaemonEvent(ev: DaemonEvent): void {
     if (ev.type === "settings_changed") {
       void this.refreshUIPrefs();
+      if (this.pendingRunAsResume) {
+        const pending = this.pendingRunAsResume;
+        const matchesPending =
+          !ev.root ||
+          (ev.root === pending.root && (ev.hostId ?? "") === pending.hostId);
+        if (matchesPending) {
+          void this.flushPendingRunAsResume();
+          return;
+        }
+      }
+      if (ev.scope === "global" || ev.root) {
+        void this.refreshLists();
+      }
       // Capture the session now: the user may switch sessions before the
       // snapshot resolves, and its handle must not land on the new one.
       const sid = this.activeSessionId;
@@ -2695,7 +3049,33 @@ export class WorkspaceController {
       this.mapServerDialog(effects.openDialog);
     }
     if (effects.sessionClosed) {
-      this.forgetLocalSession(effects.sessionClosed);
+      const closedSid = effects.sessionClosed;
+      const closedRoot = state.handle.root;
+      const closedHostId = state.handle.hostId ?? state.handle.status.hostId ?? "";
+      const closedWsKey = closedRoot ? projectWorkspaceKey(closedHostId, closedRoot) : "";
+      if (
+        ev.text === "run_as_changed" &&
+        closedSid === this.activeSessionId &&
+        closedRoot &&
+        !this.runAsLocalUpdateKeys.has(closedWsKey)
+      ) {
+        const captured = this.captureActiveRunAsResume(closedRoot, closedHostId);
+        this.clearPendingRunAsResume();
+        const fallbackTimer = setTimeout(() => {
+          void this.flushPendingRunAsResume();
+        }, 250);
+        this.pendingRunAsResume = {
+          wsKey: closedWsKey,
+          root: closedRoot,
+          hostId: closedHostId,
+          sessionRef: captured?.sessionRef ?? "",
+          draftText: captured?.draftText ?? this.composerInput.value,
+          draftChips: captured?.draftChips ?? [...this.composerChips],
+          draftImages: captured?.draftImages ?? [...this.attachedImages],
+          fallbackTimer,
+        };
+      }
+      this.forgetLocalSession(closedSid);
       void this.refreshLists();
     } else if (ev.type === "turn_done") {
       if (state.handle.root) {
@@ -7252,7 +7632,7 @@ export class WorkspaceController {
     }
   }
 
-  private isHostWindows(hostId: string): boolean {
+  public isHostWindows(hostId: string): boolean {
     if (hostId) {
       const host = this.remoteHosts.find((h) => h.id === hostId);
       return (host?.remoteOS ?? "").toLowerCase() === "windows";
@@ -7332,8 +7712,8 @@ export class WorkspaceController {
 
     const topbarSig = JSON.stringify([
       cur?.handle.sessionId ?? "",
-      curHostId,
-      cur?.handle.root ?? "",
+      cur ? curHostId : this.activeHostId,
+      cur?.handle.root || this.activeRoot,
       curProjLabel,
       curBranch,
       cur?.handle.status.temporary ? 1 : 0,
@@ -7961,7 +8341,12 @@ export class WorkspaceController {
         // place (see liveItemPatch); rebuilding per frame drops focus/clicks.
         const outputKey = isLiveShell(t) ? "live" : String(t.outputRev);
         const liveStatusKey = isLiveSubagent(t) ? "live" : t.liveStatus;
-        return `t:${t.state}:${t.badge}:${t.summary}:${liveStatusKey}:${outputKey}:${t.resultText.length}:${t.diff.length}:${t.exitCode ?? ""}`;
+        const curHostId = cur.handle.hostId ?? cur.handle.status.hostId ?? "";
+        const runAsKey =
+          t.state === "error"
+            ? `${this.resolveWorkspaceRunAsUser(cur.handle.root, curHostId, cur)}:${this.isHostWindows(curHostId) ? 1 : 0}`
+            : "";
+        return `t:${t.state}:${t.badge}:${t.summary}:${liveStatusKey}:${outputKey}:${t.resultText.length}:${t.diff.length}:${t.exitCode ?? ""}:${runAsKey}`;
       }
       case "plan": {
         const st = planCardState(item.id, cur.items);
@@ -8166,6 +8551,35 @@ export class WorkspaceController {
         const headerRight: HTMLElement[] = [
           el("span", { className: badgeClass, text: stateLabel }),
         ];
+        const curRoot = cur.handle.root;
+        const curHostId = cur.handle.hostId ?? cur.handle.status.hostId ?? "";
+        const curRunAsUser = this.resolveWorkspaceRunAsUser(curRoot, curHostId, cur);
+        if (
+          t.state === "error" &&
+          curRoot &&
+          !curRunAsUser &&
+          !this.isHostWindows(curHostId)
+        ) {
+          const perm =
+            extractPermissionDeniedInfo(t.resultText) ?? extractPermissionDeniedInfo(t.output);
+          if (perm) {
+            headerRight.unshift(
+              btn(
+                "Run as user (sudo -u)…",
+                "btn btn-sm btn-warning py-0 flex-shrink-0",
+                (ev) => {
+                  ev.stopPropagation();
+                  this.openRunAsModal({
+                    root: curRoot,
+                    hostId: curHostId,
+                    ...(perm.suggestedUser ? { suggestedUser: perm.suggestedUser } : {}),
+                    reopenOnSuccess: true,
+                  });
+                },
+              ),
+            );
+          }
+        }
         const isFileEditTool =
           t.toolName === "write_file" || t.toolName === "edit" || t.toolName === "replace";
         if (t.state === "done" && isFileEditTool && sessionId === this.activeSessionId) {
@@ -9363,7 +9777,13 @@ export class WorkspaceController {
       this.applySessionHandleUpdate(res.session, toastMsg);
       void this.refreshSessionModelsList(sessionId);
     } catch (err) {
-      this.showToast(`Switch model failed: ${formatError(err)}`, true);
+      const live = this.sessions.get(sessionId);
+      const root = live?.handle.root || this.getActiveRoot();
+      const hostId = live?.handle.hostId ?? live?.handle.status.hostId ?? this.getActiveHostId();
+      this.showPermissionAwareToast(`Switch model failed: ${formatError(err)}`, true, err, {
+        root,
+        hostId,
+      });
     }
   }
 
@@ -9432,7 +9852,13 @@ export class WorkspaceController {
       }
       void this.refreshSessionModelsList(sessionId);
     } catch (err) {
-      this.showToast(`Set reasoning effort failed: ${formatError(err)}`, true);
+      const live = this.sessions.get(sessionId);
+      const root = live?.handle.root || this.getActiveRoot();
+      const hostId = live?.handle.hostId ?? live?.handle.status.hostId ?? this.getActiveHostId();
+      this.showPermissionAwareToast(`Set reasoning effort failed: ${formatError(err)}`, true, err, {
+        root,
+        hostId,
+      });
     }
   }
 
@@ -9713,7 +10139,13 @@ export class WorkspaceController {
       }
       this.scheduleRender();
     } catch (err) {
-      this.showToast(`Select system prompt failed: ${formatError(err)}`, true);
+      const live = this.sessions.get(sessionId);
+      const root = live?.handle.root || this.getActiveRoot();
+      const hostId = live?.handle.hostId ?? live?.handle.status.hostId ?? this.getActiveHostId();
+      this.showPermissionAwareToast(`Select system prompt failed: ${formatError(err)}`, true, err, {
+        root,
+        hostId,
+      });
     }
   }
 

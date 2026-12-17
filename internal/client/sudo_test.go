@@ -3,13 +3,17 @@ package client_test
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/undeadindustries/sagittarius/internal/client"
+	"github.com/undeadindustries/sagittarius/internal/config"
+	"github.com/undeadindustries/sagittarius/internal/daemon"
 	"github.com/undeadindustries/sagittarius/internal/slash"
 	"github.com/undeadindustries/sagittarius/internal/ui"
 	pkgclient "github.com/undeadindustries/sagittarius/pkg/client"
@@ -53,14 +57,17 @@ func TestAttachedAppSudoRPCAndStatusPropagation(t *testing.T) {
 	cli := pkgclient.New(c2)
 
 	var (
-		rpcMu      sync.Mutex
-		setCalls   []protocol.ProjectSetRunAsParams
-		opsCalls   int
-		currentRun = "initialuser"
+		rpcMu       sync.Mutex
+		setCalls    []protocol.ProjectSetRunAsParams
+		resumeCalls []protocol.SessionResumeParams
+		attachCalls []string
+		opsCalls    int
+		currentRun  = "initialuser"
+		currentSess = "sess-sudo-1"
+		reattachSeq = 1
 	)
 
 	const (
-		sessID = "sess-sudo-1"
 		root   = "/srv/webapp"
 		hostID = "web-01"
 	)
@@ -68,10 +75,11 @@ func TestAttachedAppSudoRPCAndStatusPropagation(t *testing.T) {
 	srv.Handle(protocol.MethodSessionSnapshot, func(_ context.Context, _ json.RawMessage) (any, error) {
 		rpcMu.Lock()
 		u := currentRun
+		sid := currentSess
 		rpcMu.Unlock()
 		return protocol.SessionSnapshotResult{
 			Session: protocol.SessionHandle{
-				SessionID: sessID,
+				SessionID: sid,
 				Root:      root,
 				HostID:    hostID,
 				Mode:      "agent",
@@ -101,8 +109,40 @@ func TestAttachedAppSudoRPCAndStatusPropagation(t *testing.T) {
 		}
 		return protocol.OpsListResult{Operations: ops}, nil
 	})
-	srv.Handle(protocol.MethodSessionAttach, func(_ context.Context, _ json.RawMessage) (any, error) {
+	srv.Handle(protocol.MethodSessionAttach, func(_ context.Context, raw json.RawMessage) (any, error) {
+		var p protocol.SessionAttachParams
+		_ = json.Unmarshal(raw, &p)
+		rpcMu.Lock()
+		attachCalls = append(attachCalls, p.SessionID)
+		rpcMu.Unlock()
 		return protocol.SessionAttachResult{}, nil
+	})
+	srv.Handle(protocol.MethodSessionResume, func(_ context.Context, raw json.RawMessage) (any, error) {
+		var p protocol.SessionResumeParams
+		if err := json.Unmarshal(raw, &p); err != nil {
+			return nil, err
+		}
+		rpcMu.Lock()
+		resumeCalls = append(resumeCalls, p)
+		reattachSeq++
+		currentSess = fmt.Sprintf("sess-sudo-%d", reattachSeq)
+		sid := currentSess
+		u := currentRun
+		rpcMu.Unlock()
+		return protocol.SessionHandle{
+			SessionID: sid,
+			Root:      p.Root,
+			HostID:    p.HostID,
+			Mode:      "agent",
+			RunAsUser: u,
+			Status: protocol.StatusSnapshot{
+				Mode:      "agent",
+				Left:      "/srv/webapp",
+				Right:     "mock - mock-model",
+				RunAsUser: u,
+			},
+			LatestSeq: 1,
+		}, nil
 	})
 	srv.Handle(protocol.MethodOpsInvoke, func(_ context.Context, _ json.RawMessage) (any, error) {
 		rpcMu.Lock()
@@ -135,7 +175,7 @@ func TestAttachedAppSudoRPCAndStatusPropagation(t *testing.T) {
 	})
 
 	recUI := newRecordingStatusUI()
-	app, _, err := client.AttachSession(ctx, cli, sessID, "tui-test", recUI)
+	app, _, err := client.AttachSession(ctx, cli, "sess-sudo-1", "tui-test", recUI)
 	if err != nil {
 		t.Fatalf("AttachSession: %v", err)
 	}
@@ -204,7 +244,7 @@ func TestAttachedAppSudoRPCAndStatusPropagation(t *testing.T) {
 	}
 	rpcMu.Unlock()
 
-	// 5. /sudo www-data invokes ProjectSetRunAs and updates statusCache + UI.
+	// 5. /sudo www-data invokes ProjectSetRunAs, re-attaches new session, and updates statusCache + UI.
 	info, errText = drain("/sudo www-data")
 	if errText != "" {
 		t.Fatalf("/sudo www-data error = %q", errText)
@@ -215,6 +255,9 @@ func TestAttachedAppSudoRPCAndStatusPropagation(t *testing.T) {
 	if got := app.Status().RunAsUser; got != "www-data" {
 		t.Fatalf("Status().RunAsUser = %q, want www-data", got)
 	}
+	if got := app.SessionID(); got != "sess-sudo-2" {
+		t.Fatalf("SessionID() after /sudo www-data = %q, want sess-sudo-2", got)
+	}
 	select {
 	case st := <-recUI.gotCh:
 		if st.RunAsUser != "www-data" {
@@ -224,7 +267,7 @@ func TestAttachedAppSudoRPCAndStatusPropagation(t *testing.T) {
 		t.Fatal("timed out waiting for SetStatus after /sudo www-data")
 	}
 
-	// 6. /sudo off calls ProjectSetRunAs with empty User.
+	// 6. /sudo off calls ProjectSetRunAs with empty User and re-attaches again.
 	info, errText = drain("/sudo off")
 	if errText != "" || !strings.Contains(info, "disabled") {
 		t.Fatalf("/sudo off = (%q, %q), want disabled", info, errText)
@@ -232,10 +275,13 @@ func TestAttachedAppSudoRPCAndStatusPropagation(t *testing.T) {
 	if got := app.Status().RunAsUser; got != "" {
 		t.Fatalf("Status().RunAsUser after /sudo off = %q, want empty", got)
 	}
+	if got := app.SessionID(); got != "sess-sudo-3" {
+		t.Fatalf("SessionID() after /sudo off = %q, want sess-sudo-3", got)
+	}
 
-	// 7. Daemon EventStatus notification propagates RunAsUser onto ui.StatusBar.
+	// 7. Daemon EventStatus notification on the re-attached session propagates RunAsUser.
 	if err := srv.Notify(ctx, protocol.NotifyEvent, protocol.Event{
-		SessionID: sessID,
+		SessionID: app.SessionID(),
 		Seq:       2,
 		Type:      protocol.EventStatus,
 		Status: &protocol.StatusSnapshot{
@@ -272,10 +318,125 @@ verifiedEvent:
 	if len(setCalls) != 2 {
 		t.Fatalf("project/setRunAs calls = %d, want 2 (%+v)", len(setCalls), setCalls)
 	}
+	if len(resumeCalls) != 2 {
+		t.Fatalf("session/resume calls = %d, want 2 (%+v)", len(resumeCalls), resumeCalls)
+	}
+	if len(attachCalls) != 3 || attachCalls[2] != "sess-sudo-3" {
+		t.Fatalf("session/attach calls = %v, want 3 ending with sess-sudo-3", attachCalls)
+	}
 	if setCalls[0] != (protocol.ProjectSetRunAsParams{Root: root, HostID: hostID, User: "www-data"}) {
 		t.Fatalf("first project/setRunAs params = %+v", setCalls[0])
 	}
 	if setCalls[1] != (protocol.ProjectSetRunAsParams{Root: root, HostID: hostID, User: ""}) {
 		t.Fatalf("second project/setRunAs params = %+v", setCalls[1])
+	}
+}
+
+// TestAttachedAppSudoRealDaemonReattach exercises a real daemon.Server closing
+// the live session on project/setRunAs (Reconnected=1) and verifies AttachedApp
+// re-attaches cleanly so subsequent commands and status queries succeed.
+func TestAttachedAppSudoRealDaemonReattach(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("local sudo -u is unsupported on Windows")
+	}
+
+	home := t.TempDir()
+	t.Setenv("SAGITTARIUS_HOME", home)
+	t.Setenv("HOME", home)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	srv, err := daemon.NewServer(daemon.ServerOptions{SkipLoginShellEnv: true})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	cConn, sConn := net.Pipe()
+	go srv.ServeStream(ctx, sConn)
+
+	cli := pkgclient.New(cConn)
+	go func() { _ = cli.Serve(ctx) }()
+	t.Cleanup(func() {
+		cancel()
+		_ = cli.Close()
+		_ = srv.Close()
+	})
+
+	if _, err := cli.Initialize(ctx, protocol.PeerInfo{Name: "test-tui", Version: "1"}); err != nil {
+		t.Fatalf("Initialize: %v", err)
+	}
+
+	repo := t.TempDir()
+	ref, err := cli.ProjectOpen(ctx, repo)
+	if err != nil {
+		t.Fatalf("ProjectOpen: %v", err)
+	}
+	handle, err := cli.SessionNew(ctx, protocol.SessionNewParams{Root: ref.Root})
+	if err != nil {
+		t.Fatalf("SessionNew: %v", err)
+	}
+
+	recUI := newRecordingStatusUI()
+	app, _, err := client.AttachSession(ctx, cli, handle.SessionID, "tui-real", recUI)
+	if err != nil {
+		t.Fatalf("AttachSession: %v", err)
+	}
+	defer app.Close()
+
+	// Seed a persisted runAsUser after session start so /sudo off exercises
+	// real daemon session close (Reconnected=1) and re-open without needing a
+	// passwordless sudo binary on the test host.
+	loader, err := config.NewLoader()
+	if err != nil {
+		t.Fatalf("NewLoader: %v", err)
+	}
+	gs, err := config.NewGlobalStore(loader)
+	if err != nil {
+		t.Fatalf("NewGlobalStore: %v", err)
+	}
+	_, _, _ = gs.Mutate(0, func(s *config.Settings) error {
+		return s.SetRunAsUserForWorkspace(ref.Root, "appuser")
+	})
+
+	drain := func(input string) (string, string) {
+		t.Helper()
+		ch, hErr := app.HandleInput(ctx, input)
+		if hErr != nil {
+			t.Fatalf("HandleInput(%q): %v", input, hErr)
+		}
+		var infos, errs strings.Builder
+		for ev := range ch {
+			switch ev.Type {
+			case ui.StreamInfo:
+				infos.WriteString(ev.Text)
+			case ui.StreamError:
+				if ev.Err != nil {
+					errs.WriteString(ev.Err.Error())
+				} else {
+					errs.WriteString(ev.Text)
+				}
+			}
+		}
+		return infos.String(), errs.String()
+	}
+
+	info, errText := drain("/sudo off")
+	if errText != "" {
+		t.Fatalf("/sudo off error = %q (info=%q)", errText, info)
+	}
+	if !strings.Contains(info, "reconnected 1 session") {
+		t.Fatalf("/sudo off info = %q, want reconnected 1 session", info)
+	}
+	if got := app.Status().RunAsUser; got != "" {
+		t.Fatalf("Status().RunAsUser after /sudo off = %q, want empty", got)
+	}
+
+	// Subsequent slash command (/mode show) must succeed on the re-attached session.
+	info, errText = drain("/mode show")
+	if errText != "" {
+		t.Fatalf("/mode show after /sudo reattach failed: %q", errText)
+	}
+	if !strings.Contains(strings.ToLower(info), "agent") {
+		t.Fatalf("/mode show info = %q, want agent mode", info)
 	}
 }

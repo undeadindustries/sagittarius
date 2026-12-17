@@ -43,7 +43,8 @@ jobs:
           args: release --clean
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          HOMEBREW_TAP_GITHUB_TOKEN: ${{ secrets.HOMEBREW_TAP_GITHUB_TOKEN }}
+          # Homebrew tap upload is deferred to publish-homebrew.yml on
+          # release: types: [published] because GoReleaser creates a draft release.
 
   # The desktop GUI needs cgo against GTK4/WebKitGTK 6 on Linux, so each
   # architecture builds natively. Assets are attached to the GoReleaser release.

@@ -557,23 +557,38 @@ func TestBuildRemoteProxyCommand(t *testing.T) {
 			wantNot: []string{"sudo -n -u"},
 		},
 		{
-			name:      "default with runAsUser prefers PATH before HOME",
+			name:      "default with runAsUser stages HOME binary before PATH with -H",
 			proxyPath: "",
 			root:      "/srv/my app",
 			runAsUser: []string{"www-data"},
 			wantContains: []string{
-				`if p="$(command -v sagittarius 2>/dev/null)"; then exec sudo -n -u 'www-data' -- "$p" proxy --root '/srv/my app'`,
-				`elif [ -x "$HOME/.sagittarius/bin/sagittarius" ]; then exec sudo -n -u 'www-data' -- "$HOME/.sagittarius/bin/sagittarius" proxy --root '/srv/my app'`,
-				`else exec sudo -n -u 'www-data' -- sagittarius proxy --root '/srv/my app'`,
+				`src="$HOME/.sagittarius/bin/sagittarius"`,
+				`for base in /var/tmp /tmp; do`,
+				`[ -d "$d" ] && [ -O "$d" ] && [ ! -L "$d" ]`,
+				`! cmp -s "$src" "$cand" 2>/dev/null`,
+				`cp "$src" "$tmp" && chmod 755 "$tmp" && mv -f "$tmp" "$cand"`,
+				`exec sudo -n -H -u 'www-data' -- "$dst" proxy --root '/srv/my app'`,
+				`elif p="$(command -v sagittarius 2>/dev/null)"; then exec sudo -n -H -u 'www-data' -- "$p" proxy --root '/srv/my app'`,
+				`else exec sudo -n -H -u 'www-data' -- sagittarius proxy --root '/srv/my app'`,
 			},
+			wantNot: []string{`sudo -n -u`},
 		},
 		{
-			name:      "custom proxyPath with runAsUser",
+			name:      "custom proxyPath with runAsUser passes -H",
 			proxyPath: "/usr/local/bin/sagittarius",
 			root:      "/srv/app",
 			runAsUser: []string{"appuser"},
 			wantContains: []string{
-				`exec sudo -n -u 'appuser' -- '/usr/local/bin/sagittarius' proxy --root '/srv/app'`,
+				`exec sudo -n -H -u 'appuser' -- '/usr/local/bin/sagittarius' proxy --root '/srv/app'`,
+			},
+		},
+		{
+			name:      "root with quotes and shell metacharacters safely quoted",
+			proxyPath: "",
+			root:      "/srv/a'b$(id)/app",
+			runAsUser: []string{"www-data"},
+			wantContains: []string{
+				`--root '/srv/a'\''b$(id)/app'`,
 			},
 		},
 		{
@@ -623,5 +638,232 @@ func TestBuildRemoteProxyCommand(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestBuildRemoteProxyCommand_StagesHomeBinaryAndReusesUnchanged(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX shell staging test")
+	}
+
+	tmp := t.TempDir()
+	fakeHome := filepath.Join(tmp, "home")
+	homeBinDir := filepath.Join(fakeHome, ".sagittarius", "bin")
+	if err := os.MkdirAll(homeBinDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	homeBin := filepath.Join(homeBinDir, "sagittarius")
+	if err := os.WriteFile(homeBin, []byte("#!/bin/sh\necho HOME_V1\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// Put a stale sagittarius earlier in PATH alongside a fake sudo shim that
+	// prints its argv so we verify -H and staged binary precedence.
+	shimDir := filepath.Join(tmp, "shims")
+	if err := os.MkdirAll(shimDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(shimDir, "sagittarius"), []byte("#!/bin/sh\necho STALE_PATH\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	fakeSudo := "#!/bin/sh\nprintf '%s\\n' \"$@\"\n"
+	if err := os.WriteFile(filepath.Join(shimDir, "sudo"), []byte(fakeSudo), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	cmdStr, err := remote.BuildRemoteProxyCommand("", "/srv/my app", "www-data")
+	if err != nil {
+		t.Fatalf("BuildRemoteProxyCommand: %v", err)
+	}
+	runCmd := func() []string {
+		t.Helper()
+		c := exec.Command("sh", "-c", cmdStr)
+		c.Env = []string{
+			"HOME=" + fakeHome,
+			"PATH=" + shimDir + ":/usr/bin:/bin",
+		}
+		out, runErr := c.CombinedOutput()
+		if runErr != nil {
+			t.Fatalf("sh -c failed: %v\noutput: %s", runErr, string(out))
+		}
+		return strings.Split(strings.TrimSpace(string(out)), "\n")
+	}
+
+	args1 := runCmd()
+	// Expect: -n, -H, -u, www-data, --, <staged-dst>, proxy, --root, /srv/my app
+	if len(args1) != 9 || args1[0] != "-n" || args1[1] != "-H" || args1[2] != "-u" || args1[3] != "www-data" || args1[4] != "--" || args1[6] != "proxy" || args1[7] != "--root" || args1[8] != "/srv/my app" {
+		t.Fatalf("unexpected sudo argv: %q", args1)
+	}
+	stagedPath := args1[5]
+	if strings.HasPrefix(stagedPath, fakeHome) {
+		t.Fatalf("staged binary %q must live outside 0700 $HOME %q", stagedPath, fakeHome)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(filepath.Dir(stagedPath)) })
+
+	gotBytes, err := os.ReadFile(stagedPath)
+	if err != nil || !strings.Contains(string(gotBytes), "HOME_V1") {
+		t.Fatalf("staged binary contents = %q, %v; want HOME_V1", string(gotBytes), err)
+	}
+	st1, err := os.Stat(stagedPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st1.Mode().Perm() != 0o755 {
+		t.Fatalf("staged binary mode = %o, want 0755", st1.Mode().Perm())
+	}
+
+	// Second run with unchanged binary must reuse the staged file (same inode/mtime).
+	args2 := runCmd()
+	if args2[5] != stagedPath {
+		t.Fatalf("second run staged path = %q, want %q", args2[5], stagedPath)
+	}
+	st2, err := os.Stat(stagedPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !os.SameFile(st1, st2) {
+		t.Fatal("unchanged binary was unnecessarily re-copied on second run")
+	}
+
+	// Updating $HOME/.sagittarius/bin/sagittarius must refresh the staged copy.
+	if err := os.WriteFile(homeBin, []byte("#!/bin/sh\necho HOME_V2\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	_ = runCmd()
+	gotBytes2, err := os.ReadFile(stagedPath)
+	if err != nil || !strings.Contains(string(gotBytes2), "HOME_V2") {
+		t.Fatalf("updated staged binary contents = %q, %v; want HOME_V2", string(gotBytes2), err)
+	}
+}
+
+func TestSSHStreamFormatError_SudoExecErrorsAvoidMisleadingSSHHint(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX sh test")
+	}
+
+	cases := []struct {
+		name   string
+		stderr string
+		want   string
+	}{
+		{
+			name:   "sudo unable to execute",
+			stderr: "sudo: unable to execute /home/alice/.sagittarius/bin/sagittarius: Permission denied",
+			want:   "could not execute the remote sagittarius binary",
+		},
+		{
+			name:   "sudo generic permission denied",
+			stderr: "sudo: /opt/private/sagittarius: permission denied",
+			want:   "could not execute the remote sagittarius binary",
+		},
+		{
+			name:   "sudo nopasswd required",
+			stderr: "sudo: a password is required",
+			want:   "NOPASSWD sudoers permission",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			tmp := t.TempDir()
+			fakeSSH := filepath.Join(tmp, "fake-ssh.sh")
+			script := fmt.Sprintf("#!/bin/sh\necho %q >&2\nexit 1\n", tc.stderr)
+			if err := os.WriteFile(fakeSSH, []byte(script), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			stream, err := remote.StartSSH(context.Background(), remote.SSHDialOptions{
+				Destination:   "alice@devbox",
+				RemoteCommand: "true",
+				SSHBinary:     fakeSSH,
+				RunAsUser:     "www-data",
+			})
+			if err != nil {
+				t.Fatalf("StartSSH: %v", err)
+			}
+			waitErr := stream.Wait()
+			_ = stream.Close()
+			formatted := stream.FormatError(waitErr)
+			if formatted == nil {
+				t.Fatal("FormatError returned nil")
+			}
+			msg := formatted.Error()
+			if !strings.Contains(msg, tc.want) {
+				t.Fatalf("FormatError = %q, want substring %q", msg, tc.want)
+			}
+			if strings.Contains(msg, "run `ssh ") {
+				t.Fatalf("FormatError leaked misleading ssh hint: %q", msg)
+			}
+		})
+	}
+}
+
+func TestResolveAndCreateRemoteDir_RunAsUser(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX sh fake-ssh test")
+	}
+
+	tmp := t.TempDir()
+	cmdLog := filepath.Join(tmp, "cmd.log")
+	fakeSSH := filepath.Join(tmp, "fake-ssh.sh")
+	// Fake ssh logs the remote command (last arg after -- <dest>) and echoes /srv/app.
+	script := fmt.Sprintf(`#!/bin/sh
+while [ "$#" -gt 0 ]; do
+  if [ "$1" = "--" ]; then
+    shift 2
+    break
+  fi
+  shift
+done
+printf '%%s\n' "$*" > %q
+printf '/srv/app\n'
+`, cmdLog)
+	if err := os.WriteFile(fakeSSH, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	f := false
+	opts := remote.ProbeOptions{
+		Profile: config.RemoteHostProfile{
+			SSH:           "alice@devbox",
+			ControlMaster: &f,
+		},
+		BatchMode: true,
+		SSHBinary: fakeSSH,
+		RunAsUser: "www-data",
+	}
+
+	resolved, err := remote.ResolveRemoteDir(context.Background(), opts, "/srv/app")
+	if err != nil || resolved != "/srv/app" {
+		t.Fatalf("ResolveRemoteDir = (%q, %v), want (/srv/app, nil)", resolved, err)
+	}
+	logged, err := os.ReadFile(cmdLog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(strings.TrimSpace(string(logged)), "sudo -n -H -u 'www-data' -- sh -c ") {
+		t.Fatalf("ResolveRemoteDir remote command = %q, want sudo -n -H -u 'www-data' -- sh -c ...", string(logged))
+	}
+
+	created, err := remote.CreateRemoteDir(context.Background(), opts, "/srv/new app", true)
+	if err != nil || created != "/srv/app" {
+		t.Fatalf("CreateRemoteDir = (%q, %v), want (/srv/app, nil)", created, err)
+	}
+	logged, err = os.ReadFile(cmdLog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmdText := strings.TrimSpace(string(logged))
+	if !strings.HasPrefix(cmdText, "sudo -n -H -u 'www-data' -- sh -c ") || !strings.Contains(cmdText, "mkdir -p --") || !strings.Contains(cmdText, "git init -q --") {
+		t.Fatalf("CreateRemoteDir remote command = %q, want wrapped mkdir + git init", cmdText)
+	}
+
+	// Invalid RunAsUser must fail before touching SSH.
+	badOpts := opts
+	badOpts.RunAsUser = "-evil;id"
+	if _, err := remote.ResolveRemoteDir(context.Background(), badOpts, "/srv/app"); err == nil {
+		t.Fatal("ResolveRemoteDir accepted invalid RunAsUser")
+	}
+	if _, err := remote.CreateRemoteDir(context.Background(), badOpts, "/srv/app", false); err == nil {
+		t.Fatal("CreateRemoteDir accepted invalid RunAsUser")
 	}
 }

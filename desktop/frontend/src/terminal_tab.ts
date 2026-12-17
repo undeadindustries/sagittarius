@@ -11,6 +11,7 @@ import type { PanelBodyTab } from "./right_panel.ts";
 import { TerminalClient, TerminalHostUpgradeError } from "./terminal_client.ts";
 import {
   AckBatcher,
+  TERMINAL_ACK_THRESHOLD_BYTES,
   base64ToBytes,
   formatTerminalExitBadge,
   formatTerminalLabel,
@@ -576,9 +577,13 @@ export class TerminalTab implements PanelBodyTab {
     this.stageEl.appendChild(hostEl);
 
     const termId = info.id;
-    const ackBatcher = new AckBatcher((n) => {
-      this.client.ack(termId, n, ref);
-    });
+    const ackBatcher = new AckBatcher(
+      (n) => {
+        this.client.ack(termId, n, ref);
+      },
+      TERMINAL_ACK_THRESHOLD_BYTES,
+      0,
+    );
 
     const entryRef: { current: MountedTerminalEntry | null } = { current: null };
     const xterm = mod.mountXtermInstance(hostEl, {
@@ -597,7 +602,9 @@ export class TerminalTab implements PanelBodyTab {
               await this.client.writeText(termId, batch);
             }
           } catch {
-            // Best-effort; exit event handles broken terminals.
+            // Discard buffered keystrokes on write failure so stale input
+            // (including \r) cannot ambush a subsequent keystroke.
+            cur.pendingInput = "";
           } finally {
             cur.writeFlushing = false;
           }

@@ -784,3 +784,55 @@ func TestGCEResolverListInstances(t *testing.T) {
 		}
 	}
 }
+
+func TestGCEResolverListInstances_RejectsInvalidInputsBeforeAuthOrHTTP(t *testing.T) {
+	var (
+		mu   sync.Mutex
+		hits int
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		hits++
+		mu.Unlock()
+		http.Error(w, "should not be reached", http.StatusInternalServerError)
+	}))
+	defer srv.Close()
+
+	// Empty token provider with no cached token and explicit bogus credentials
+	// ensures validation must fail before touching credentials or HTTP.
+	resolver := NewGCEResolver(NewGCPTokenProvider())
+	resolver.computeEndpoint = srv.URL + "/"
+
+	cases := []struct {
+		name    string
+		project string
+		cfg     *config.GCPIAPConfig
+	}{
+		{name: "dotdot project", project: ".."},
+		{name: "traversal project", project: "demo/../other"},
+		{name: "dot project", project: "."},
+		{name: "flag-like project", project: "-proj"},
+		{name: "query injection project", project: "demo-proj?alt=json"},
+		{name: "flag-like account", project: "demo-proj", cfg: &config.GCPIAPConfig{Account: "-bad"}},
+		{name: "flag-like account with at", project: "demo-proj", cfg: &config.GCPIAPConfig{Account: "-bad@example.com"}},
+		{name: "whitespace in account", project: "demo-proj", cfg: &config.GCPIAPConfig{Account: "alice bob@example.com"}},
+		{name: "control char in account", project: "demo-proj", cfg: &config.GCPIAPConfig{Account: "alice@example.com\n"}},
+		{name: "nul in credentialsFile", project: "demo-proj", cfg: &config.GCPIAPConfig{CredentialsFile: "/tmp/sa\x00.json"}},
+		{name: "newline in credentialsFile", project: "demo-proj", cfg: &config.GCPIAPConfig{CredentialsFile: "/tmp/sa\n.json"}},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := resolver.ListInstances(context.Background(), tc.project, tc.cfg); err == nil {
+				t.Fatalf("ListInstances(%q, %+v) succeeded, want validation error", tc.project, tc.cfg)
+			}
+		})
+	}
+
+	mu.Lock()
+	gotHits := hits
+	mu.Unlock()
+	if gotHits != 0 {
+		t.Fatalf("HTTP endpoint received %d requests for invalid inputs, want 0", gotHits)
+	}
+}

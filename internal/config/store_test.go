@@ -2,6 +2,9 @@ package config_test
 
 import (
 	"errors"
+	"io/fs"
+	"os"
+	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -160,5 +163,190 @@ func TestProjectStoreConcurrentWritesAndOptimisticLocking(t *testing.T) {
 	})
 	if !errors.Is(err, config.ErrSettingsConflict) {
 		t.Fatalf("MutateProjectIfVersion(stale) = %v, want ErrSettingsConflict", err)
+	}
+}
+
+type failingProjectFS struct {
+	err error
+}
+
+func (f *failingProjectFS) ReadFile(string) ([]byte, error)             { return nil, f.err }
+func (f *failingProjectFS) WriteFile(string, []byte, fs.FileMode) error { return f.err }
+func (f *failingProjectFS) MkdirAll(string, fs.FileMode) error          { return f.err }
+func (f *failingProjectFS) Remove(string) error                         { return f.err }
+func (f *failingProjectFS) Rename(string, string) error                 { return f.err }
+
+func TestProjectStoreSetProjectFSResetAndReload(t *testing.T) {
+	t.Setenv("SAGITTARIUS_HOME", t.TempDir())
+
+	repo := t.TempDir()
+	localSettingsPath := config.ResolveProjectSettingsPath(repo)
+	if err := os.MkdirAll(filepath.Dir(localSettingsPath), 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	if err := os.WriteFile(localSettingsPath, []byte(`{"sagittarius":{"defaultMode":"ask"}}`), 0o600); err != nil {
+		t.Fatalf("WriteFile local: %v", err)
+	}
+
+	// Start with an unreadable ProjectFS (modeling EACCES before a sudo lease is attached).
+	unreadable := &failingProjectFS{err: fs.ErrPermission}
+	ps, err := config.NewProjectStoreWithFS(repo, repo, unreadable)
+	if err != nil {
+		t.Fatalf("NewProjectStoreWithFS: %v", err)
+	}
+	if snap, _ := ps.Snapshot(); snap != nil {
+		t.Fatalf("expected nil snapshot on EACCES initial load, got %+v", snap)
+	}
+	if ps.ProjectFS() != unreadable {
+		t.Fatal("ProjectFS() did not return initial ProjectFS")
+	}
+
+	var events atomic.Int64
+	unsub := ps.Subscribe(func(config.ChangeEvent) {
+		events.Add(1)
+	})
+	defer unsub()
+
+	// Transition to a readable ProjectFS (modeling attaching a LocalSudoLease):
+	// store must reload off-lock and publish the newly readable project settings.
+	sudoFS := newMemProjectFS()
+	sudoFS.files[filepath.Clean(localSettingsPath)] = []byte(`{"sagittarius":{"defaultMode":"plan"}}`)
+	ps.SetProjectFS(sudoFS)
+
+	if ps.ProjectFS() != sudoFS {
+		t.Fatal("ProjectFS() did not update to sudoFS")
+	}
+	snap, ver := ps.Snapshot()
+	if snap == nil || snap.Sagittarius == nil || snap.Sagittarius.DefaultMode != "plan" {
+		t.Fatalf("after SetProjectFS(sudoFS), snapshot = %+v, want defaultMode=plan", snap)
+	}
+	if ver < 2 {
+		t.Fatalf("version = %d, want >= 2 after ProjectFS reload", ver)
+	}
+
+	// Setting the exact same ProjectFS again must be a no-op (no spurious reload/event).
+	prevVer := ver
+	prevEvents := events.Load()
+	ps.SetProjectFS(sudoFS)
+	if _, gotVer := ps.Snapshot(); gotVer != prevVer {
+		t.Fatalf("idempotent SetProjectFS bumped version %d -> %d", prevVer, gotVer)
+	}
+	if events.Load() != prevEvents {
+		t.Fatalf("idempotent SetProjectFS emitted ChangeEvent (%d -> %d)", prevEvents, events.Load())
+	}
+
+	// Transitioning back to nil (disabling sudo -u) must clear p.projectFS and
+	// reload from the local OS filesystem instead of keeping sudoFS pinned.
+	ps.SetProjectFS(nil)
+	if ps.ProjectFS() != nil {
+		t.Fatalf("ProjectFS() after SetProjectFS(nil) = %#v, want nil", ps.ProjectFS())
+	}
+	snap, _ = ps.Snapshot()
+	if snap == nil || snap.Sagittarius == nil || snap.Sagittarius.DefaultMode != "ask" {
+		t.Fatalf("after SetProjectFS(nil), snapshot = %+v, want local OS defaultMode=ask", snap)
+	}
+}
+
+func TestProjectStoreReloadFromNilToReadableProjectFS(t *testing.T) {
+	t.Setenv("SAGITTARIUS_HOME", t.TempDir())
+
+	// Local directory has no settings.json (or is unreadable to the local user).
+	repo := t.TempDir()
+	reg, err := config.NewStoreRegistry(nil)
+	if err != nil {
+		t.Fatalf("NewStoreRegistry: %v", err)
+	}
+
+	docs, release, err := reg.OpenDocuments(repo)
+	if err != nil {
+		t.Fatalf("OpenDocuments: %v", err)
+	}
+	defer release()
+
+	if docs.Project != nil {
+		t.Fatalf("expected nil initial project settings, got %+v", docs.Project)
+	}
+
+	// Attaching a readable ProjectFS via ProjectWithHost must transition nil -> pfs
+	// and reload settings so existing subscribed Documents immediately see them.
+	sudoFS := newMemProjectFS()
+	settingsPath := config.ResolveProjectSettingsPath(repo)
+	sudoFS.files[filepath.Clean(settingsPath)] = []byte(`{"sagittarius":{"defaultMode":"debug"}}`)
+
+	ps, err := reg.ProjectWithHost(repo, repo, "", sudoFS)
+	if err != nil {
+		t.Fatalf("ProjectWithHost(sudoFS): %v", err)
+	}
+	if ps.ProjectFS() != sudoFS {
+		t.Fatal("ProjectStore did not adopt sudoFS")
+	}
+	if got := docs.Merged().Sagittarius.DefaultMode; got != "debug" {
+		t.Fatalf("subscribed Documents DefaultMode = %q, want debug", got)
+	}
+
+	// Opening a new Documents view with nil pfs must mirror the store's active ProjectFS.
+	docs2, release2, err := reg.OpenDocumentsWithHost(repo, repo, "", nil)
+	if err != nil {
+		t.Fatalf("OpenDocumentsWithHost(nil): %v", err)
+	}
+	defer release2()
+	if docs2.ProjectFS() != sudoFS {
+		t.Fatalf("docs2.ProjectFS() = %#v, want mirrored sudoFS", docs2.ProjectFS())
+	}
+}
+
+func TestStoreRegistryEvictProjectExactAndAlias(t *testing.T) {
+	t.Setenv("SAGITTARIUS_HOME", t.TempDir())
+
+	realRepo := filepath.Join(t.TempDir(), "real-repo")
+	if err := os.MkdirAll(realRepo, 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	linkRepo := filepath.Join(t.TempDir(), "link-repo")
+	if err := os.Symlink(realRepo, linkRepo); err != nil {
+		t.Fatalf("Symlink: %v", err)
+	}
+
+	reg, err := config.NewStoreRegistry(nil)
+	if err != nil {
+		t.Fatalf("NewStoreRegistry: %v", err)
+	}
+
+	// 1. Exact eviction removes cached store so next lookup constructs a fresh one.
+	pfsA := newMemProjectFS()
+	settingsPath := config.ResolveProjectSettingsPath(realRepo)
+	pfsA.files[filepath.Clean(settingsPath)] = []byte(`{"sagittarius":{"defaultMode":"plan"}}`)
+
+	ps1, err := reg.ProjectWithHost(realRepo, realRepo, "", pfsA)
+	if err != nil {
+		t.Fatalf("ProjectWithHost 1: %v", err)
+	}
+	reg.EvictProject(realRepo)
+
+	pfsB := newMemProjectFS()
+	pfsB.files[filepath.Clean(settingsPath)] = []byte(`{"sagittarius":{"defaultMode":"debug"}}`)
+	ps2, err := reg.ProjectWithHost(realRepo, realRepo, "", pfsB)
+	if err != nil {
+		t.Fatalf("ProjectWithHost 2: %v", err)
+	}
+	if ps1 == ps2 {
+		t.Fatal("EvictProject(exact) returned same ProjectStore pointer")
+	}
+	if snap, _ := ps2.Snapshot(); snap == nil || snap.Sagittarius == nil || snap.Sagittarius.DefaultMode != "debug" {
+		t.Fatalf("fresh ProjectStore snapshot = %+v, want defaultMode=debug", snap)
+	}
+
+	// 2. Alias eviction via symlink path removes the store cached under realRepo.
+	reg.EvictProject(linkRepo + string(os.PathSeparator))
+
+	ps3, err := reg.ProjectWithHost(realRepo, realRepo, "", nil)
+	if err != nil {
+		t.Fatalf("ProjectWithHost 3: %v", err)
+	}
+	if ps3 == ps2 {
+		t.Fatal("EvictProject(symlink alias) did not evict cached store")
+	}
+	if ps3.ProjectFS() != nil {
+		t.Fatalf("after eviction and nil pfs reload, ProjectFS() = %#v, want nil", ps3.ProjectFS())
 	}
 }

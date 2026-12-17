@@ -115,17 +115,27 @@ func (sub *fsWatchSub) close() {
 	sub.cancel()
 }
 
+// fsWatchLease captures the optional fs.watch methods implemented by pooled
+// ToolHost leases (remote SSH leases and elevated local sudo leases).
+type fsWatchLease interface {
+	SupportsFSWatch() bool
+	WatchFS(ctx context.Context, params protocol.HostFSWatchParams) (protocol.HostFSWatchResult, error)
+	UnwatchFS(ctx context.Context) error
+	Release()
+}
+
 type workspaceWatch struct {
 	mgr  *fsWatchManager
 	key  string
 	ws   storage.Workspace
-	kind string // "local" | "ssh" | "brain-remote"
+	kind string // "local" | "local-sudo" | "ssh" | "brain-remote"
 
 	// opMu serializes backend creation, target reconciliation, and teardown for
 	// this workspace. It is never acquired by event broadcast callbacks.
 	opMu         sync.Mutex
 	localWatcher *fswatch.Watcher
 	lease        *remote.Lease
+	sudoLease    fsWatchLease
 	unsubLease   func()
 	dead         bool
 
@@ -243,6 +253,14 @@ func (ww *workspaceWatch) teardownBackendLocked() {
 		cancel()
 		l.Release()
 	}
+	if ww.sudoLease != nil {
+		l := ww.sudoLease
+		ww.sudoLease = nil
+		ctx, cancel := context.WithTimeout(context.Background(), fsWatchUnwatchTimeout)
+		_ = l.UnwatchFS(ctx)
+		cancel()
+		l.Release()
+	}
 	ww.subsMu.Lock()
 	p := ww.peer
 	ww.peer = nil
@@ -268,6 +286,11 @@ func (ww *workspaceWatch) dropLeaseLocked() {
 	if ww.lease != nil {
 		l := ww.lease
 		ww.lease = nil
+		l.Release()
+	}
+	if ww.sudoLease != nil {
+		l := ww.sudoLease
+		ww.sudoLease = nil
 		l.Release()
 	}
 }
@@ -359,6 +382,8 @@ func (m *fsWatchManager) Watch(ctx context.Context, conn *jsonrpc.Conn, in proto
 		} else {
 			kind = "ssh"
 		}
+	} else if m.srv.resolveRunAsUser(ws.Key()) != "" {
+		kind = "local-sudo"
 	}
 
 	if kind != "brain-remote" {
@@ -482,6 +507,61 @@ func (m *fsWatchManager) applyWatch(
 			Mode:        "fsnotify",
 			WatchedDirs: st.WatchedDirs,
 			Partial:     st.Partial || capped,
+		}, false, nil
+
+	case "local-sudo":
+		if ww.sudoLease != nil && !ww.sudoLease.SupportsFSWatch() {
+			ww.dropLeaseLocked()
+		}
+		if ww.sudoLease == nil {
+			wsKey := ww.ws.Key()
+			runAsUser := m.srv.resolveRunAsUser(wsKey)
+			if runAsUser == "" || m.srv.sudoPool == nil {
+				detachSub()
+				return protocol.FSWatchResult{Active: false, Mode: "poll"}, false, nil
+			}
+			rawLease, aErr := m.srv.sudoPool.Acquire(ctx, ww.ws.Root, runAsUser, m.srv.hostPolicyFor(wsKey))
+			if aErr != nil {
+				rollback()
+				return protocol.FSWatchResult{}, false, aErr
+			}
+			wl, ok := any(rawLease).(fsWatchLease)
+			if !ok || !wl.SupportsFSWatch() {
+				rawLease.Release()
+				detachSub()
+				return protocol.FSWatchResult{Active: false, Mode: "poll"}, false, nil
+			}
+			ww.sudoLease = wl
+			if subber, ok := any(rawLease).(interface {
+				SubscribeFSWatch(func(protocol.HostEvent)) func()
+			}); ok {
+				ww.unsubLease = subber.SubscribeFSWatch(ww.onRemoteHostEvent)
+			} else if setter, ok := any(rawLease).(interface {
+				SetFSWatchHandler(func(protocol.HostEvent))
+			}); ok {
+				setter.SetFSWatchHandler(ww.onRemoteHostEvent)
+				ww.unsubLease = func() { setter.SetFSWatchHandler(nil) }
+			}
+		}
+		hRes, hErr := ww.sudoLease.WatchFS(ctx, protocol.HostFSWatchParams{
+			Dirs:     dirs,
+			Files:    files,
+			WatchGit: watchGit,
+		})
+		if hErr != nil {
+			if client.IsRPCErrorCode(hErr, jsonrpc.ErrMethodNotFound) {
+				detachSub()
+				return protocol.FSWatchResult{Active: false, Mode: "poll"}, false, nil
+			}
+			rollback()
+			return protocol.FSWatchResult{}, false, hErr
+		}
+		ww.opMu.Unlock()
+		return protocol.FSWatchResult{
+			Active:      true,
+			Mode:        "fsnotify",
+			WatchedDirs: hRes.WatchedDirs,
+			Partial:     hRes.Partial || capped,
 		}, false, nil
 
 	case "ssh":
@@ -658,6 +738,14 @@ func (m *fsWatchManager) detachConnFromWorkspace(ctx context.Context, ww *worksp
 		if ww.localWatcher != nil {
 			_, _ = ww.localWatcher.SetTargets(dirs, files, watchGit)
 		}
+	case "local-sudo":
+		if ww.sudoLease != nil {
+			_, _ = ww.sudoLease.WatchFS(ctx, protocol.HostFSWatchParams{
+				Dirs:     dirs,
+				Files:    files,
+				WatchGit: watchGit,
+			})
+		}
 	case "ssh":
 		if ww.lease != nil {
 			_, _ = ww.lease.WatchFS(ctx, protocol.HostFSWatchParams{
@@ -688,12 +776,15 @@ func (m *fsWatchManager) CloseWorkspace(key string) {
 		return
 	}
 	m.mu.Lock()
-	ww := m.workspaces[key]
-	if ww != nil {
-		delete(m.workspaces, key)
+	var targets []*workspaceWatch
+	for k, ww := range m.workspaces {
+		if workspaceKeysMatch(k, key) {
+			targets = append(targets, ww)
+			delete(m.workspaces, k)
+		}
 	}
 	m.mu.Unlock()
-	if ww != nil {
+	for _, ww := range targets {
 		ww.closeAll()
 	}
 }

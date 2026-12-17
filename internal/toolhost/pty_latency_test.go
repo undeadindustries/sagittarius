@@ -1,14 +1,20 @@
 package toolhost
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"io"
 	"net"
+	"os"
+	"runtime"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/undeadindustries/sagittarius/internal/tools"
 	"github.com/undeadindustries/sagittarius/pkg/protocol"
 	"github.com/undeadindustries/sagittarius/pkg/protocol/jsonrpc"
 )
@@ -204,5 +210,132 @@ func TestRemoteStreamPipe_BatchesAckThreshold(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("timed out waiting for batched ACK at threshold")
+	}
+}
+
+// TestServerProcWrite_DoesNotBlockAckOrOtherNotifications verifies that
+// flooding stdin of a PTY process that is not draining input never blocks
+// jsonrpc.Conn's single FIFO notifyCh worker, so both host/proc.ack credit
+// replenishment (>1 MiB output) and other host/proc.write notifications on the
+// same Server continue flowing without deadlocking.
+func TestServerProcWrite_DoesNotBlockAckOrOtherNotifications(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX PTY/sh deadlock regression test")
+	}
+	t.Parallel()
+
+	wsRoot := t.TempDir()
+	srv, err := NewServer(ServerOptions{
+		Root:        wsRoot,
+		BaseEnv:     os.Environ(),
+		HostVersion: "v2.0.0-test",
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+
+	clientPipe, serverPipe := net.Pipe()
+	ctx, cancel := context.WithCancel(context.Background())
+	serveDone := make(chan struct{})
+	go func() {
+		defer close(serveDone)
+		_ = srv.Serve(ctx, serverPipe)
+		_ = serverPipe.Close()
+	}()
+
+	rh, err := Connect(ctx, clientPipe, RemoteOptions{
+		HostID: "pty-deadlock-test",
+		Policy: protocol.HostPolicy{BoundaryEnforced: true},
+	})
+	if err != nil {
+		cancel()
+		_ = clientPipe.Close()
+		<-serveDone
+		_ = srv.Close()
+		t.Fatalf("Connect: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = rh.Close()
+		cancel()
+		_ = clientPipe.Close()
+		<-serveDone
+		_ = srv.Close()
+	})
+
+	// Proc 1: PTY process that never drains stdin (and disables echo so its
+	// kernel PTY input buffer fills immediately on write).
+	wedged, err := rh.StartPTY(ctx, tools.ProcessSpec{
+		Path: "sh",
+		Args: []string{"-c", "stty -echo 2>/dev/null || true; echo READY; exec sleep 30"},
+		Dir:  wsRoot,
+		Rows: 24,
+		Cols: 80,
+	})
+	if err != nil {
+		t.Fatalf("StartPTY wedged: %v", err)
+	}
+	defer func() {
+		_ = wedged.KillGroup()
+		_ = wedged.Close()
+	}()
+	readyBuf := make([]byte, 64)
+	if _, rErr := wedged.Read(readyBuf); rErr != nil {
+		t.Fatalf("read wedged READY: %v", rErr)
+	}
+
+	// Flood wedged's stdin well past the kernel PTY input buffer (~1-4 KiB).
+	chunk := bytes.Repeat([]byte("A"), 4096)
+	for range 32 {
+		if _, wErr := wedged.Write(chunk); wErr != nil {
+			t.Fatalf("wedged.Write: %v", wErr)
+		}
+	}
+
+	// Proc 2: interactive PTY on the same Server that both emits >1.2 MiB
+	// (exceeding the 1 MiB credit window, requiring host/proc.ack) and then
+	// reads a line from stdin (delivered via Notify host/proc.write).
+	const marker = "PING_AFTER_FLOOD_98765"
+	burstScript := `dd if=/dev/zero bs=4096 count=320 2>/dev/null | tr '\000' 'X'; echo ""; read line; echo "GOT:$line"`
+	active, err := rh.StartPTY(ctx, tools.ProcessSpec{
+		Path: "sh",
+		Args: []string{"-c", burstScript},
+		Dir:  wsRoot,
+		Rows: 24,
+		Cols: 80,
+	})
+	if err != nil {
+		t.Fatalf("StartPTY active: %v", err)
+	}
+	defer func() { _ = active.Close() }()
+
+	if _, wErr := active.Write([]byte(marker + "\n")); wErr != nil {
+		t.Fatalf("active.Write: %v", wErr)
+	}
+
+	done := make(chan struct{})
+	var (
+		out     bytes.Buffer
+		waitErr error
+	)
+	go func() {
+		defer close(done)
+		_, _ = io.Copy(&out, active)
+		waitErr = active.Wait()
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		_ = active.KillGroup()
+		t.Fatalf("deadlock: active PTY did not finish while wedged PTY stdin was full (read %d bytes)", out.Len())
+	}
+	if waitErr != nil {
+		t.Fatalf("active.Wait: %v", waitErr)
+	}
+	if out.Len() < protocol.ToolHostStreamCreditBytes {
+		t.Fatalf("active output len = %d, want >= %d (credit window replenishment)", out.Len(), protocol.ToolHostStreamCreditBytes)
+	}
+	if !strings.Contains(out.String(), "GOT:"+marker) {
+		t.Fatalf("active PTY output missing echoed stdin marker %q (notifyCh was blocked)", marker)
 	}
 }

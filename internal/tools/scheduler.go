@@ -686,11 +686,15 @@ func (s *Scheduler) executeOne(
 			case VerdictReadOnly:
 				needsConfirm = false
 			case VerdictUnknown:
-				// YOLO settles interactive approval prompts while hard-deny
-				// floors (VerdictMutating, non-plan writes) stay enforced.
-				// Keep confirmation active when autoDenyConfirmReason is set
-				// (e.g. /btw) so read-only side questions still fail closed.
-				if s.policy.Mode != ApprovalYolo || s.autoDenyConfirmReason != "" {
+				// YOLO settles interactive approval prompts in ModePlan/ModeAsk
+				// while hard-deny floors (VerdictMutating, non-plan writes) stay
+				// enforced. Stricter read-only policies (PolicyShellInspect for
+				// headless code_task/batch_fix write-lease enforcement, and
+				// PolicyInspect for /readonly on) and autoDenyConfirmReason
+				// (e.g. /btw) always escalate VerdictUnknown even under YOLO so
+				// unclassifiable shell commands fail closed.
+				strictPolicy := s.readOnlyPolicy != nil && shellVerdictEscalates(s.readOnlyPolicy())
+				if s.policy.Mode != ApprovalYolo || s.autoDenyConfirmReason != "" || strictPolicy {
 					needsConfirm = true
 					isEscalation = true
 					oneShotOnly = true
@@ -975,7 +979,9 @@ func (s *Scheduler) recordFileAccess(name string, args map[string]any, mutAbs, s
 
 // isReadOnlyShellEnforced reports whether run_shell_command must classify
 // commands via ClassifyShellReadOnly (auto-allowing VerdictReadOnly and
-// escalating VerdictUnknown as one-shot approvals even under --yolo).
+// escalating VerdictUnknown as one-shot approvals: always under
+// PolicyInspect/PolicyShellInspect or autoDenyConfirmReason — even with
+// --yolo — and under ModePlan/ModeAsk whenever approval is not ApprovalYolo).
 func (s *Scheduler) isReadOnlyShellEnforced() bool {
 	if s.readOnlyPolicy != nil && shellVerdictEscalates(s.readOnlyPolicy()) {
 		return true

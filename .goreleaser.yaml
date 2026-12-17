@@ -46,7 +46,10 @@ brews:
       owner: undeadindustries
       name: homebrew-tap
       token: "{{ .Env.HOMEBREW_TAP_GITHUB_TOKEN }}"
-    skip_upload: "{{ not .Env.HOMEBREW_TAP_GITHUB_TOKEN }}"
+    # release.draft: true keeps release asset URLs HTTP 404 until the release is
+    # published; .github/workflows/publish-homebrew.yml updates the tap on
+    # release: types: [published] after verifying all archive URLs return 200.
+    skip_upload: true
     directory: Formula
     homepage: "https://github.com/undeadindustries/sagittarius"
     description: "Go AI agent CLI for building large projects, adminning systems, or personal assistance"

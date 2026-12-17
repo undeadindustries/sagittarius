@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io/fs"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"time"
@@ -113,6 +114,67 @@ func (s *Server) broadcastRemoteHostState(hostID, root string, state remote.Conn
 	}
 }
 
+// canonicalizeReadablePrefix resolves symlinks on the longest readable ancestor
+// prefix of absPath and rejoins the remaining tail segments verbatim. It is
+// used when EvalSymlinks on the full path fails with EACCES (for example a
+// mode-0700 directory owned by a sudo -u target user beneath /var -> /private/var
+// on macOS).
+func canonicalizeReadablePrefix(absPath string) string {
+	clean := filepath.Clean(absPath)
+	var tail []string
+	cur := clean
+	for {
+		resolved, err := filepath.EvalSymlinks(cur)
+		if err == nil {
+			if len(tail) == 0 {
+				return filepath.Clean(resolved)
+			}
+			parts := make([]string, 0, 1+len(tail))
+			parts = append(parts, resolved)
+			for i := len(tail) - 1; i >= 0; i-- {
+				parts = append(parts, tail[i])
+			}
+			return filepath.Clean(filepath.Join(parts...))
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return clean
+		}
+		tail = append(tail, filepath.Base(cur))
+		cur = parent
+	}
+}
+
+// workspaceKeysMatch reports whether two workspace keys refer to the same
+// workspace, accounting for symlinks, trailing slashes, and Windows case folding.
+func workspaceKeysMatch(a, b string) bool {
+	ta := strings.TrimSpace(a)
+	tb := strings.TrimSpace(b)
+	if ta == "" || tb == "" {
+		return false
+	}
+	if ta == tb {
+		return true
+	}
+	if storage.IsRemoteWorkspaceKey(ta) || storage.IsRemoteWorkspaceKey(tb) {
+		wa, errA := storage.ParseWorkspace(ta)
+		wb, errB := storage.ParseWorkspace(tb)
+		if errA != nil || errB != nil {
+			return false
+		}
+		return wa.Key() == wb.Key()
+	}
+	ca := canonicalizeReadablePrefix(ta)
+	cb := canonicalizeReadablePrefix(tb)
+	if ca == cb {
+		return true
+	}
+	if runtime.GOOS == "windows" {
+		return strings.EqualFold(ca, cb)
+	}
+	return false
+}
+
 func (s *Server) resolveWorkspaceArg(rawHostID, rawRoot, what string) (storage.Workspace, error) {
 	hostID := strings.TrimSpace(rawHostID)
 	root := strings.TrimSpace(rawRoot)
@@ -121,11 +183,13 @@ func (s *Server) resolveWorkspaceArg(rawHostID, rawRoot, what string) (storage.W
 		if err != nil {
 			// When a local workspace is configured with runAsUser, the daemon's
 			// unprivileged user may lack execute permission on a parent folder
-			// during EvalSymlinks. Fall back to the cleaned path so subsequent
-			// operations route through the sudo -n -u ToolHost.
+			// during EvalSymlinks. Canonicalize the longest readable ancestor
+			// prefix before falling back so symlinks like /var -> /private/var
+			// resolve consistently and subsequent operations route through the
+			// sudo -n -u ToolHost.
 			if errors.Is(err, fs.ErrPermission) && filepath.IsAbs(root) {
-				clean := filepath.Clean(root)
-				if s.resolveRunAsUser(clean) != "" {
+				clean := canonicalizeReadablePrefix(root)
+				if s.resolveRunAsUser(clean) != "" || s.resolveRunAsUser(filepath.Clean(root)) != "" {
 					return storage.Workspace{Root: clean}, nil
 				}
 			}
@@ -458,10 +522,21 @@ func (s *Server) handleRemoteRemove(_ context.Context, raw json.RawMessage) (any
 		return nil, &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: "id is required"}
 	}
 	var prevProf config.RemoteHostProfile
+	prefix := "ssh://" + id + "/"
 	_, _, err := s.storeReg.Global().Mutate(0, func(gs *config.Settings) error {
 		hosts, _ := gs.RemoteHosts()
 		prevProf = hosts[id]
-		return gs.RemoveRemoteHost(id)
+		if err := gs.RemoveRemoteHost(id); err != nil {
+			return err
+		}
+		for wsKey := range gs.GetPaths().RunAsUserByWorkspace {
+			if strings.HasPrefix(wsKey, prefix) {
+				if cErr := gs.ClearRunAsUserForWorkspace(wsKey); cErr != nil {
+					return cErr
+				}
+			}
+		}
+		return nil
 	})
 	if err != nil {
 		return nil, err
@@ -469,6 +544,14 @@ func (s *Server) handleRemoteRemove(_ context.Context, raw json.RawMessage) (any
 	if prevProf.IsGCPIAP() {
 		remote.EvictIAPClient(prevProf.IAP, prevProf.Port)
 	}
+	if s.fsWatchMgr != nil {
+		s.fsWatchMgr.CloseRemoteHost(id)
+	}
+	if s.termMgr != nil {
+		s.termMgr.KillHost(id)
+	}
+	s.editorLSP.StopRemoteHost(id)
+	s.abortFSUploadsForHost(id)
 	s.evictBrainHost(id)
 	s.forgetRemoteHost(id)
 	return protocol.OKResult{OK: true}, nil
@@ -522,6 +605,23 @@ func (s *Server) handleRemoteDiscoverGCP(ctx context.Context, raw json.RawMessag
 	if project == "" {
 		project = defaultProject
 	}
+	account := strings.TrimSpace(in.Account)
+	credsFile := strings.TrimSpace(in.CredentialsFile)
+	validateProject := project
+	if validateProject == "" {
+		validateProject = "discover-probe"
+	}
+	if err := config.ValidateGCPIAPConfig(&config.GCPIAPConfig{
+		Project:         validateProject,
+		Instance:        "discover-probe",
+		Account:         account,
+		CredentialsFile: credsFile,
+	}); err != nil {
+		return nil, &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: err.Error()}
+	}
+	if strings.ContainsAny(credsFile, "\r\n") {
+		return nil, &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: "invalid gcp-iap credentialsFile"}
+	}
 	if project == "" {
 		return &protocol.RemoteDiscoverGCPResult{
 			DefaultProject: "",
@@ -531,8 +631,8 @@ func (s *Server) handleRemoteDiscoverGCP(ctx context.Context, raw json.RawMessag
 
 	cfg := &config.GCPIAPConfig{
 		Project:         project,
-		Account:         strings.TrimSpace(in.Account),
-		CredentialsFile: strings.TrimSpace(in.CredentialsFile),
+		Account:         account,
+		CredentialsFile: credsFile,
 	}
 	var (
 		discovered []remote.DiscoveredGCEInstance

@@ -341,8 +341,11 @@ export class DialogController {
           ? "skills"
           : "mcp";
 
-    const onNotify = (msg: string, isError = false): void => {
-      ws.showToast(msg, isError);
+    const onNotify = (msg: string, isError = false, err?: unknown): void => {
+      ws.showPermissionAwareToast(msg, isError, err, {
+        root: ws.getActiveRoot(),
+        hostId: ws.getActiveHostId(),
+      });
     };
 
     this.settingsShell = renderSettingsTabShell(
@@ -1735,10 +1738,10 @@ export class DialogController {
     const showError = (msg: string, err?: unknown, targetPath = "", hostId = ""): void => {
       clearNode(errBox);
       const perm = err !== undefined ? extractPermissionDeniedInfo(err) : null;
-      const canOfferSudo = Boolean(perm && (hostId || !isWindows) && (perm.root || targetPath));
+      const sudoRoot = perm?.root || targetPath;
+      const sudoHost = perm?.hostId ?? hostId;
+      const canOfferSudo = Boolean(perm && !ws.isHostWindows(sudoHost) && sudoRoot);
       if (perm && canOfferSudo) {
-        const sudoRoot = perm.root || targetPath;
-        const sudoHost = perm.hostId ?? hostId;
         errBox.appendChild(
           el(
             "div",
@@ -1755,6 +1758,9 @@ export class DialogController {
                   hostId: sudoHost,
                   ...(perm.suggestedUser ? { suggestedUser: perm.suggestedUser } : {}),
                   reopenOnSuccess: false,
+                  onUpdated: () => {
+                    clearNode(errBox);
+                  },
                 });
               }),
             ],

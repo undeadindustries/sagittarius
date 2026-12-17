@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 
@@ -30,6 +31,7 @@ import (
 	"github.com/undeadindustries/sagittarius/internal/session"
 	"github.com/undeadindustries/sagittarius/internal/slash"
 	"github.com/undeadindustries/sagittarius/internal/storage"
+	"github.com/undeadindustries/sagittarius/internal/toolhost"
 	"github.com/undeadindustries/sagittarius/internal/tools"
 	"github.com/undeadindustries/sagittarius/internal/trajectory"
 	"github.com/undeadindustries/sagittarius/internal/ui"
@@ -1203,6 +1205,7 @@ func runInteractive(screenReader bool, debug bool, opts runnerOptions) int {
 		RuntimeProviderID: runtimeProviderID,
 		ScreenReader:      screenReader,
 		RemoteHostState:   opts.remoteStateFn,
+		RunAsUser:         opts.runAsUser,
 	})
 
 	var notice string
@@ -1365,6 +1368,7 @@ func runGoogleChatOnly(debug bool, opts runnerOptions) int {
 		SessionID:         sessID,
 		BaseProviderID:    baseProviderID,
 		RuntimeProviderID: runtimeProviderID,
+		RunAsUser:         opts.runAsUser,
 	})
 
 	gcUI, err := buildGoogleChatUI(ctx, docs)
@@ -1397,6 +1401,7 @@ type runnerOptions struct {
 	tlsServerName  string
 	proxyBinary    string
 	remoteStateFn  func() string
+	runAsUser      string
 	modelOverride  string
 	interactive    bool
 	resume         string
@@ -1423,6 +1428,11 @@ func openCLISessionWithState(ctx context.Context, opts *runnerOptions) (*engine.
 		}
 		opts.remoteStateFn = func() string {
 			return string(lease.State().State)
+		}
+		if loader, lErr := config.NewLoader(); lErr == nil {
+			if global, gErr := loader.Load(); gErr == nil {
+				opts.runAsUser = config.ResolveRunAsUser(global, opts.sshTarget.Workspace.Key())
+			}
 		}
 		if _, sErr := engine.SweepTemporaryForProject(opts.sshTarget.Workspace.Key(), nil); sErr != nil {
 			slog.Debug("temporary session sweep failed", "workspace", opts.sshTarget.Workspace.Key(), "err", sErr)
@@ -1457,7 +1467,33 @@ func openCLISessionWithState(ctx context.Context, opts *runnerOptions) (*engine.
 	if _, sErr := engine.SweepTemporaryForProject(opts.root, nil); sErr != nil {
 		slog.Debug("temporary session sweep failed", "workspace", opts.root, "err", sErr)
 	}
-	return engine.OpenSession(ctx, engine.Options{
+	var host tools.Host
+	var onClose func()
+	if runtime.GOOS != "windows" {
+		var global *config.Settings
+		if loader, lErr := config.NewLoader(); lErr == nil {
+			global, _ = loader.Load()
+		}
+		if runAsUser := config.ResolveRunAsUser(global, opts.root); runAsUser != "" {
+			policy := protocol.HostPolicy{
+				BoundaryEnforced: config.ProjectBoundaryEnforced(global, nil),
+				ProjectDirName:   config.ResolveProjectDirName(global, opts.root),
+			}
+			sudoPool := toolhost.NewLocalSudoPool()
+			lease, lErr := sudoPool.Acquire(ctx, opts.root, runAsUser, policy)
+			if lErr != nil {
+				_ = sudoPool.Close()
+				return nil, lErr
+			}
+			opts.runAsUser = runAsUser
+			host = lease
+			onClose = func() {
+				lease.Release()
+				_ = sudoPool.Close()
+			}
+		}
+	}
+	sess, err := engine.OpenSession(ctx, engine.Options{
 		Root:          opts.root,
 		SessionID:     persistentSessionID(),
 		Interactive:   opts.interactive,
@@ -1468,7 +1504,16 @@ func openCLISessionWithState(ctx context.Context, opts *runnerOptions) (*engine.
 		ModeOverride:  opts.modeOverride,
 		ReadOnly:      opts.readOnly,
 		LogVerbose:    opts.logVerbose,
+		Host:          host,
+		OnClose:       onClose,
 	})
+	if err != nil {
+		if onClose != nil {
+			onClose()
+		}
+		return nil, err
+	}
+	return sess, nil
 }
 
 // resumeWindow bounds how long ago the most recent session may have been

@@ -34,6 +34,7 @@ import (
 	"github.com/undeadindustries/sagittarius/internal/session"
 	"github.com/undeadindustries/sagittarius/internal/skills"
 	"github.com/undeadindustries/sagittarius/internal/slash"
+	"github.com/undeadindustries/sagittarius/internal/storage"
 	"github.com/undeadindustries/sagittarius/internal/toolkit"
 	"github.com/undeadindustries/sagittarius/internal/tools"
 	"github.com/undeadindustries/sagittarius/internal/trajectory"
@@ -72,6 +73,13 @@ type AppConfig struct {
 	// RemoteHostState optionally returns the live SSH connection state for remote
 	// workspaces so the TUI composer status row reflects drops/reconnects.
 	RemoteHostState func() string
+	// RunAsUser optionally records the active sudo -u user bound to the session's
+	// live ToolHost so the footer badge stays truthful to the executing Host.
+	RunAsUser string
+	// SetRunAsUser optionally overrides the default /sudo mutation handler so
+	// daemon-hosted sessions delegate through project/setRunAs instead of
+	// mutating settings behind the daemon's ToolHost lifecycle.
+	SetRunAsUser func(ctx context.Context, user string) (string, error)
 }
 
 // App implements the optional ui.Completer, ui.MentionCompleter, and
@@ -123,6 +131,7 @@ type App struct {
 	// workspace. nil until the first CompleteMention call.
 	mentions        *atmention.Index
 	remoteHostState func() string
+	customSetRunAs  func(ctx context.Context, user string) (string, error)
 	// readOnlySettingMu guards readOnlySetting, the last sagittarius.readOnly
 	// value RebuildRunner observed. RebuildRunner also fires on mode switches and
 	// model picks, so it applies the setting to the live posture only when the
@@ -160,6 +169,7 @@ func NewApp(cfg AppConfig) *App {
 		runtimeProviderID: config.NormalizeProviderID(cfg.RuntimeProviderID),
 		providerDisplay:   cfg.ProviderLabel,
 		remoteHostState:   cfg.RemoteHostState,
+		customSetRunAs:    cfg.SetRunAsUser,
 		status: ui.StatusBar{
 			Left:  workspaceLeft(cfg.Runner),
 			Right: providerModelLabel(cfg.ProviderLabel, cfg.Model),
@@ -181,7 +191,15 @@ func NewApp(cfg AppConfig) *App {
 		}
 	}
 	app.status.Detail = systemPromptStatusDetail(cfg.Runner, app.effectiveSettings())
-	app.status.RunAsUser = app.runAsUser()
+	if runAs := strings.TrimSpace(cfg.RunAsUser); runAs != "" {
+		app.status.RunAsUser = runAs
+	} else if cfg.Runner != nil {
+		if h := cfg.Runner.Host(); h != nil {
+			if _, isLocal := h.(tools.LocalHost); !isLocal {
+				app.status.RunAsUser = app.runAsUser()
+			}
+		}
+	}
 	app.readOnlySetting = config.ResolveReadOnly(app.effectiveSettings(), false)
 	app.deps.Hooks = &appHooks{app: app}
 	app.deps.GetRunAsUser = app.runAsUser
@@ -227,9 +245,15 @@ func (a *App) runAsUser() string {
 }
 
 // setRunAsUser validates and persists the per-workspace sudo -u target user in
-// global settings, updates the live status bar badge, and returns a confirmation
-// message for /sudo.
-func (a *App) setRunAsUser(_ context.Context, user string) (string, error) {
+// global settings and returns a confirmation message for /sudo. When a host
+// callback (customSetRunAs, e.g. daemon project/setRunAs) is configured, it
+// delegates directly so live ToolHosts and sessions recycle cleanly. In
+// standalone mode the live session's Host is not recycled in place, so
+// a.status.RunAsUser remains truthful to the active Host until restart.
+func (a *App) setRunAsUser(ctx context.Context, user string) (string, error) {
+	if a.customSetRunAs != nil {
+		return a.customSetRunAs(ctx, user)
+	}
 	cleanUser, err := config.ValidateRunAsUser(user)
 	if err != nil {
 		return "", err
@@ -237,6 +261,9 @@ func (a *App) setRunAsUser(_ context.Context, user string) (string, error) {
 	wsKey := a.workspaceKey()
 	if wsKey == "" {
 		return "", fmt.Errorf("set workspace sudo user: workspace directory is not available")
+	}
+	if cleanUser != "" && runtime.GOOS == "windows" && !storage.IsRemoteWorkspaceKey(wsKey) {
+		return "", errors.New("sudo -u is not supported on Windows")
 	}
 	if err := a.persistGlobal(func(s *config.Settings) error {
 		if cleanUser == "" {
@@ -246,9 +273,6 @@ func (a *App) setRunAsUser(_ context.Context, user string) (string, error) {
 	}); err != nil {
 		return "", fmt.Errorf("save workspace sudo user: %w", err)
 	}
-	a.statusMu.Lock()
-	a.status.RunAsUser = cleanUser
-	a.statusMu.Unlock()
 	if cleanUser == "" {
 		return "Workspace sudo elevation cleared in global settings. Restart or reopen this session for standalone tools to pick up the change.", nil
 	}
@@ -1444,7 +1468,7 @@ func (h *appHooks) ReloadHooks(ctx context.Context) (string, error) {
 	}
 	host := h.app.runner.Host()
 	if hostID == "" && host != nil {
-		if info, err := host.Info(ctx); err == nil {
+		if info, err := host.Info(ctx); err == nil && info.IsRemote {
 			hostID = strings.TrimSpace(info.HostID)
 		}
 	}
