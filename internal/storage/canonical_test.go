@@ -4,8 +4,17 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"runtime"
+	"strings"
 	"testing"
 )
+
+func registryKeyForOS(p string) string {
+	if runtime.GOOS == "windows" {
+		return strings.ToLower(p)
+	}
+	return p
+}
 
 // realTempDir returns a symlink-free temp dir (macOS t.TempDir lives under the
 // /var -> /private/var symlink).
@@ -148,8 +157,9 @@ func TestProjectSlugKeepsLegacySymlinkSlug(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ListProjects: %v", err)
 	}
-	if len(projects) != 1 || projects[target] != legacySlug {
-		t.Fatalf("ListProjects = %v, want only %q -> %q", projects, target, legacySlug)
+	wantTarget := registryKeyForOS(target)
+	if len(projects) != 1 || projects[wantTarget] != legacySlug {
+		t.Fatalf("ListProjects = %v, want only %q -> %q", projects, wantTarget, legacySlug)
 	}
 }
 
@@ -181,7 +191,8 @@ func TestListProjectsPrefersCanonicalEntry(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ListProjects: %v", err)
 	}
-	if len(projects) != 1 || projects[target] != "repo" {
-		t.Fatalf("ListProjects = %v, want only %q -> repo", projects, target)
+	wantTarget := registryKeyForOS(target)
+	if len(projects) != 1 || projects[wantTarget] != "repo" {
+		t.Fatalf("ListProjects = %v, want only %q -> repo", projects, wantTarget)
 	}
 }

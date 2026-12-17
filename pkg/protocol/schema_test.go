@@ -38,6 +38,7 @@ func TestGenerateSchemaMatchesCommittedV2(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read %s: %v", schemaPath, err)
 	}
+	want = bytes.ReplaceAll(want, []byte("\r\n"), []byte("\n"))
 	if !bytes.Equal(bytes.TrimSpace(got), bytes.TrimSpace(want)) {
 		t.Fatalf("committed schema %s drifted from protocol.GenerateSchema()", schemaPath)
 	}

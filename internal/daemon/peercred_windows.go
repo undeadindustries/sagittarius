@@ -5,6 +5,7 @@ package daemon
 import (
 	"fmt"
 	"io/fs"
+	"math"
 	"net"
 	"os"
 	"unsafe"
@@ -56,6 +57,9 @@ func verifyPeer(conn net.Conn, expectedUID int) error {
 }
 
 // peerPID asks the AF_UNIX provider for the peer's process ID.
+// Windows builds/drivers vary: afunix.sys can leave bytesReturned == 0 even
+// when it wrote the PID, and some 64-bit builds expect an 8-byte ULONG_PTR
+// buffer instead of a 4-byte ULONG. Try 4 bytes first, then fall back to 8.
 func peerPID(conn net.Conn) (uint32, error) {
 	uc, ok := conn.(*net.UnixConn)
 	if !ok {
@@ -68,12 +72,26 @@ func peerPID(conn net.Conn) (uint32, error) {
 	var pid uint32
 	var ioctlErr error
 	if ctrlErr := raw.Control(func(fd uintptr) {
-		var returned uint32
-		ioctlErr = windows.WSAIoctl(windows.Handle(fd), sioAFUnixGetPeerPID, nil, 0,
-			(*byte)(unsafe.Pointer(&pid)), uint32(unsafe.Sizeof(pid)), &returned, nil, 0)
-		if ioctlErr == nil && returned != uint32(unsafe.Sizeof(pid)) {
-			ioctlErr = fmt.Errorf("SIO_AF_UNIX_GETPEERPID returned %d bytes", returned)
+		var pid32 uint32
+		var br32 uint32
+		err32 := windows.WSAIoctl(windows.Handle(fd), sioAFUnixGetPeerPID, nil, 0,
+			(*byte)(unsafe.Pointer(&pid32)), uint32(unsafe.Sizeof(pid32)), &br32, nil, 0)
+		if err32 == nil && pid32 != 0 && (br32 == 0 || br32 == uint32(unsafe.Sizeof(pid32))) {
+			pid = pid32
+			return
 		}
+
+		var pid64 uint64
+		var br64 uint32
+		err64 := windows.WSAIoctl(windows.Handle(fd), sioAFUnixGetPeerPID, nil, 0,
+			(*byte)(unsafe.Pointer(&pid64)), uint32(unsafe.Sizeof(pid64)), &br64, nil, 0)
+		if err64 == nil && pid64 != 0 && pid64 <= math.MaxUint32 && (br64 == 0 || br64 == 4 || br64 == 8) {
+			pid = uint32(pid64)
+			return
+		}
+
+		ioctlErr = fmt.Errorf("4B: pid=%d br=%d err=%v; 8B: pid=%d br=%d err=%v",
+			pid32, br32, err32, pid64, br64, err64)
 	}); ctrlErr != nil {
 		return 0, fmt.Errorf("socket control: %w", ctrlErr)
 	}

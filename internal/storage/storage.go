@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
+	"strings"
 
 	"github.com/undeadindustries/sagittarius/internal/config"
 )
@@ -102,7 +104,7 @@ func ListProjects() (map[string]string, error) {
 		if cErr != nil {
 			canonical = root
 		}
-		isExact := canonical == root
+		isExact := canonical == root || (runtime.GOOS == "windows" && strings.EqualFold(canonical, root))
 		if prev, ok := out[canonical]; ok && (exact[canonical] || (!isExact && prev < slug)) {
 			continue
 		}

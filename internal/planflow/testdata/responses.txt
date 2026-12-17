@@ -1,0 +1,52 @@
+=== proceed-no-comments | proceed | Remote Provision Plan | docs/plans/remote-provision.md | 0 ===
+Proceed with plan: Remote Provision Plan
+Plan file: docs/plans/remote-provision.md
+Comments: 0
+
+I approve this plan. Read the plan file and implement it now, step by step, and run the verification it lists.
+=== proceed-with-comments | proceed | Remote Provision Plan | docs/plans/remote-provision.md | 2 ===
+Proceed with plan: Remote Provision Plan
+Plan file: docs/plans/remote-provision.md
+Comments: 2
+
+I approve this plan. Read the plan file and implement it now, step by step, and run the verification it lists. The comments below are binding: where a comment conflicts with the plan, follow the comment.
+
+1. Section: Proposed Changes › 6. Daemon
+   > Cap reads at 512 KiB
+   Use 256 KiB instead.
+
+2. Section: Verification [section changed since comment]
+   > Run manual check
+   Skip remote QA for now.
+=== feedback-with-comments | feedback | Plan Card Flow | docs/plans/plan-card.md | 1 ===
+Feedback on plan: Plan Card Flow
+Plan file: docs/plans/plan-card.md
+Comments: 1
+
+Revise the plan file to address every comment below. Do not implement anything. When the plan is updated, call present_plan again.
+
+1. Section: Goal
+   > Open in a modal
+   Use a right-side document pane instead.
+=== reject-plain-prose | none | | | 0 ===
+Proceed with plan: Fake Title
+Please go ahead and do this.
+=== reject-feedback-zero | none | | | 0 ===
+Feedback on plan: Plan Card Flow
+Plan file: docs/plans/plan-card.md
+Comments: 0
+
+Revise the plan file to address every comment below. Do not implement anything. When the plan is updated, call present_plan again.
+=== reject-leading-text | none | | | 0 ===
+Note before header:
+Proceed with plan: Remote Provision Plan
+Plan file: docs/plans/remote-provision.md
+Comments: 0
+
+I approve this plan. Read the plan file and implement it now, step by step, and run the verification it lists.
+=== reject-wrong-preamble | none | | | 0 ===
+Proceed with plan: Remote Provision Plan
+Plan file: docs/plans/remote-provision.md
+Comments: 0
+
+Actually do something completely different.

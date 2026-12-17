@@ -36,6 +36,7 @@ coverage.html
 
 # Temporary files and logs
 *.txt
+!internal/planflow/testdata/*.txt
 *.json
 !internal/config/testdata/*.json
 !internal/trajectory/testdata/*.json

@@ -11,10 +11,22 @@ func processAlive(pid int) bool {
 }
 
 // killProcess sends SIGKILL to the process group when pgid is known, so
-// children the process spawned die with it, and to pid alone otherwise.
+// children the process spawned die with it, and falls back to pid alone when
+// the process group is gone or not a group leader. Already-exited processes
+// (ESRCH) are treated as killed.
 func killProcess(pid, pgid int) error {
 	if pgid > 0 {
-		return syscall.Kill(-pgid, syscall.SIGKILL)
+		err := syscall.Kill(-pgid, syscall.SIGKILL)
+		if err == nil {
+			return nil
+		}
+		if err != syscall.ESRCH {
+			return err
+		}
 	}
-	return syscall.Kill(pid, syscall.SIGKILL)
+	err := syscall.Kill(pid, syscall.SIGKILL)
+	if err == syscall.ESRCH {
+		return nil
+	}
+	return err
 }

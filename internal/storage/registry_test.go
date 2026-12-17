@@ -54,8 +54,9 @@ func TestProjectSlugCreatesMarkers(t *testing.T) {
 			t.Fatalf("read marker %q: %v", marker, err)
 		}
 		abs, _ := filepath.Abs(projectRoot)
-		if string(raw) != abs {
-			t.Errorf("marker %q = %q, want %q", marker, string(raw), abs)
+		wantMarker := registryKeyForOS(abs)
+		if string(raw) != wantMarker {
+			t.Errorf("marker %q = %q, want %q", marker, string(raw), wantMarker)
 		}
 	}
 
@@ -173,10 +174,10 @@ func TestForgetProjectRemovesEntryAndKeepsSlugRecoverable(t *testing.T) {
 	}
 	canonKeep, _ := CanonicalRoot(keep)
 	canonDrop, _ := CanonicalRoot(drop)
-	if _, ok := projects[canonDrop]; ok {
+	if _, ok := projects[registryKeyForOS(canonDrop)]; ok {
 		t.Fatalf("forgotten project still listed: %v", projects)
 	}
-	if _, ok := projects[canonKeep]; !ok {
+	if _, ok := projects[registryKeyForOS(canonKeep)]; !ok {
 		t.Fatalf("unrelated project dropped: %v", projects)
 	}
 	if _, err := os.Stat(chatsDir); err != nil {

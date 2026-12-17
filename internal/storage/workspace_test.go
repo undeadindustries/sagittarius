@@ -2,6 +2,7 @@ package storage_test
 
 import (
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/undeadindustries/sagittarius/internal/storage"
@@ -48,7 +49,7 @@ func TestWorkspaceIdentityAndSlugs(t *testing.T) {
 		if err != nil {
 			t.Fatalf("ProjectSlug local: %v", err)
 		}
-		remoteKey := "ssh://devbox" + filepath.ToSlash(localDir)
+		remoteKey := "ssh://devbox/" + strings.TrimPrefix(filepath.ToSlash(localDir), "/")
 		remoteSlug, err := storage.ProjectSlug(remoteKey)
 		if err != nil {
 			t.Fatalf("ProjectSlug remote: %v", err)
