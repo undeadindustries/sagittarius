@@ -2,9 +2,12 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   HOST_VERSION_SKEW_CODE,
+  PERMISSION_DENIED_CODE,
   binaryStatusOf,
   describeProvisionOutcome,
   describeTestResult,
+  extractPermissionDeniedInfo,
+  isValidPosixUsername,
   parseSkewError,
   skewPrompt,
 } from "../src/remote_status.ts";
@@ -429,4 +432,71 @@ test("resolveWorkingIndicator shows Reconnecting to <endpoint> during idle, pend
     turnId: "turn-1",
   });
   assert.equal(resolveWorkingIndicator(st, "GPU Box", 30_000).visible, false);
+});
+
+test("extractPermissionDeniedInfo parses structured PermissionErrorData and plain permission errors", () => {
+  // Structured object cause
+  const structuredObj = Object.assign(new Error("permission denied"), {
+    cause: {
+      code: PERMISSION_DENIED_CODE,
+      message: "open /var/www: permission denied",
+      data: {
+        kind: "permission",
+        path: "/var/www/index.php",
+        suggestedUser: "www-data",
+        root: "/var/www",
+        hostId: "web-1",
+      },
+    },
+  });
+  assert.deepEqual(extractPermissionDeniedInfo(structuredObj), {
+    kind: "permission",
+    path: "/var/www/index.php",
+    suggestedUser: "www-data",
+    root: "/var/www",
+    hostId: "web-1",
+  });
+
+  // Structured JSON-string cause (Wails transport shape)
+  const structuredStr = Object.assign(new Error("denied"), {
+    cause: JSON.stringify({
+      code: PERMISSION_DENIED_CODE,
+      message: "denied",
+      data: { kind: "permission", suggestedUser: "nginx", root: "/srv/site" },
+    }),
+  });
+  assert.deepEqual(extractPermissionDeniedInfo(structuredStr), {
+    kind: "permission",
+    suggestedUser: "nginx",
+    root: "/srv/site",
+  });
+
+  // Plain text / Error patterns
+  assert.deepEqual(extractPermissionDeniedInfo(new Error("mkdir /var/www/.sagittarius: permission denied")), {
+    kind: "permission",
+  });
+  assert.deepEqual(extractPermissionDeniedInfo("EACCES: cannot open file"), {
+    kind: "permission",
+  });
+  assert.deepEqual(extractPermissionDeniedInfo(new Error("operation failed: EPERM")), {
+    kind: "permission",
+  });
+
+  // Unrelated errors return null
+  assert.equal(extractPermissionDeniedInfo(new Error("network timeout")), null);
+  assert.equal(extractPermissionDeniedInfo("file not found"), null);
+  assert.equal(extractPermissionDeniedInfo(null), null);
+});
+
+test("isValidPosixUsername enforces POSIX username rules", () => {
+  assert.equal(isValidPosixUsername("www-data"), true);
+  assert.equal(isValidPosixUsername("_apt"), true);
+  assert.equal(isValidPosixUsername("a"), true);
+  assert.equal(isValidPosixUsername("a".repeat(32)), true);
+  assert.equal(isValidPosixUsername(""), false);
+  assert.equal(isValidPosixUsername("Root"), false);
+  assert.equal(isValidPosixUsername("0user"), false);
+  assert.equal(isValidPosixUsername("-flag"), false);
+  assert.equal(isValidPosixUsername("a".repeat(33)), false);
+  assert.equal(isValidPosixUsername("user;id"), false);
 });

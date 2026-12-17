@@ -113,8 +113,9 @@ import {
 } from "./side_question_model.ts";
 import { SideQuestionTab } from "./side_question_tab.ts";
 import { QuickOpenController } from "./quick_open.ts";
+import { openRunAsUserModal } from "./dialogs_remote.ts";
 import { openRowMenu, type RowMenuItem, type RowMenuPosition } from "./rowmenu.ts";
-import { parseSkewError, skewPrompt } from "./remote_status.ts";
+import { extractPermissionDeniedInfo, parseSkewError, skewPrompt } from "./remote_status.ts";
 import { rpc } from "./rpc.ts";
 import {
   addComposerChip,
@@ -1205,7 +1206,62 @@ export class WorkspaceController {
     return this.projectDirName;
   }
 
-  public showToast(msg: string, isError = false): void {
+  public openRunAsModal(opts: {
+    root: string;
+    hostId?: string;
+    suggestedUser?: string;
+    reopenOnSuccess?: boolean;
+  }): void {
+    const root = opts.root.trim();
+    if (!root) return;
+    const hostId = opts.hostId?.trim() ?? "";
+    const cur = this.getActiveSession();
+    const matchesActive = Boolean(
+      cur && cur.handle.root === root && (cur.handle.hostId ?? "") === hostId,
+    );
+    const projRef = this.projects.find((p) => p.root === root && (p.hostId ?? "") === hostId);
+    const currentUser =
+      (matchesActive ? cur?.handle.status.runAsUser || cur?.handle.runAsUser : "") ||
+      projRef?.runAsUser ||
+      "";
+    const hostLabel = hostId
+      ? (this.remoteHosts.find((h) => h.id === hostId)?.label || hostId)
+      : "";
+    openRunAsUserModal({
+      root,
+      ...(hostId ? { hostId } : {}),
+      ...(hostLabel ? { hostLabel } : {}),
+      ...(currentUser ? { currentUser } : {}),
+      ...(opts.suggestedUser ? { suggestedUser: opts.suggestedUser } : {}),
+      onUpdated: async (res) => {
+        this.lastTopbarSig = "";
+        await this.refreshLists();
+        this.showToast(
+          res.user
+            ? `Workspace now runs as sudo -u ${res.user}.`
+            : "Disabled sudo -u elevation for workspace.",
+          false,
+        );
+        const shouldReopen =
+          opts.reopenOnSuccess === true ||
+          (opts.reopenOnSuccess !== false &&
+            root === this.getActiveRoot() &&
+            hostId === this.getActiveHostId());
+        if (shouldReopen) {
+          await this.openAndSelectProject(root, hostId);
+          void this.fileTree.refreshAllExpanded();
+        } else {
+          this.scheduleRender();
+        }
+      },
+    });
+  }
+
+  public showToast(
+    msg: string,
+    isError = false,
+    action?: { label: string; onClick: () => void },
+  ): void {
     clearNode(this.toastBannerEl);
     if (!msg) {
       this.toastBannerEl.hidden = true;
@@ -1215,12 +1271,54 @@ export class WorkspaceController {
     this.toastBannerEl.className = isError
       ? "alert alert-danger py-1 px-3 mb-0 rounded-0 small sag-toast-banner"
       : "alert alert-info py-1 px-3 mb-0 rounded-0 small sag-toast-banner";
-    this.toastBannerEl.append(
-      el("span", { text: msg }),
+    const rightControls: HTMLElement[] = [];
+    if (action) {
+      rightControls.push(
+        btn(action.label, "btn btn-sm btn-warning py-0", () => {
+          this.toastBannerEl.hidden = true;
+          action.onClick();
+        }),
+      );
+    }
+    rightControls.push(
       btn("Dismiss", "btn btn-sm btn-link text-reset py-0", () => {
         this.toastBannerEl.hidden = true;
       }),
     );
+    this.toastBannerEl.append(
+      el("span", { text: msg }),
+      el("div", { className: "d-flex align-items-center gap-2 flex-shrink-0" }, rightControls),
+    );
+  }
+
+  private showPermissionAwareToast(
+    msg: string,
+    isError: boolean,
+    err?: unknown,
+    target?: { root: string; hostId?: string; reopenOnSuccess?: boolean },
+  ): void {
+    if (!isError) {
+      this.showToast(msg, false);
+      return;
+    }
+    const perm = extractPermissionDeniedInfo(err !== undefined ? err : msg);
+    const root = perm?.root || target?.root || this.getActiveRoot();
+    const hostId = perm?.hostId ?? target?.hostId ?? this.getActiveHostId();
+    if (perm && root && !this.isHostWindows(hostId)) {
+      this.showToast(msg, true, {
+        label: "Run as user (sudo -u)…",
+        onClick: () => {
+          this.openRunAsModal({
+            root,
+            hostId,
+            ...(perm.suggestedUser ? { suggestedUser: perm.suggestedUser } : {}),
+            reopenOnSuccess: target?.reopenOnSuccess ?? true,
+          });
+        },
+      });
+      return;
+    }
+    this.showToast(msg, true);
   }
 
   public async start(): Promise<void> {
@@ -1536,7 +1634,11 @@ export class WorkspaceController {
       }
     } catch (err) {
       if (err instanceof RemoteSkewCancelled) return;
-      this.showToast(`Open project failed: ${formatError(err)}`, true);
+      this.showPermissionAwareToast(`Open project failed: ${formatError(err)}`, true, err, {
+        root,
+        hostId,
+        reopenOnSuccess: true,
+      });
     }
   }
 
@@ -1585,7 +1687,11 @@ export class WorkspaceController {
       activated = true;
     } catch (err) {
       if (!(err instanceof RemoteSkewCancelled)) {
-        this.showToast(`New session failed: ${formatError(err)}`, true);
+        this.showPermissionAwareToast(`New session failed: ${formatError(err)}`, true, err, {
+          root: targetRoot,
+          hostId: targetHostId,
+          reopenOnSuccess: true,
+        });
       }
     } finally {
       done();
@@ -1630,7 +1736,11 @@ export class WorkspaceController {
       activated = true;
     } catch (err) {
       if (!(err instanceof RemoteSkewCancelled)) {
-        this.showToast(`Resume session failed: ${formatError(err)}`, true);
+        this.showPermissionAwareToast(`Resume session failed: ${formatError(err)}`, true, err, {
+          root,
+          hostId,
+          reopenOnSuccess: true,
+        });
       }
     } finally {
       done();
@@ -3831,7 +3941,12 @@ export class WorkspaceController {
       onRemapWorkspacePaths: (wsKey, fromRel, toRel) => {
         this.remapWorkspaceFileEditors(wsKey, fromRel, toRel);
       },
-      onToast: (msg, isErr) => this.showToast(msg, Boolean(isErr)),
+      onToast: (msg, isErr, err) =>
+        this.showPermissionAwareToast(msg, Boolean(isErr), err, {
+          root: this.getActiveRoot(),
+          hostId: this.getActiveHostId(),
+          reopenOnSuccess: true,
+        }),
     });
     this.quickOpen = new QuickOpenController({
       fsClient: this.fsClient,
@@ -5226,6 +5341,15 @@ export class WorkspaceController {
         onSelect: () => this.toggleShowArchived(projKey),
       });
     }
+    if (!this.isHostWindows(hostId)) {
+      items.push({
+        label: "Run as user (sudo -u)…",
+        separatorBefore: true,
+        onSelect: () => {
+          this.openRunAsModal({ root, hostId });
+        },
+      });
+    }
     if (this.windowSpec.kind !== "project") {
       items.push({
         label: "Remove from list…",
@@ -6082,8 +6206,12 @@ export class WorkspaceController {
         }
         return "cancel";
       },
-      onToast: (msg, isErr) => {
-        this.showToast(msg, Boolean(isErr));
+      onToast: (msg, isErr, err) => {
+        this.showPermissionAwareToast(msg, Boolean(isErr), err, {
+          root: pinnedRef.root,
+          ...(pinnedRef.hostId ? { hostId: pinnedRef.hostId } : {}),
+          reopenOnSuccess: true,
+        });
       },
     });
     docMap.set(relPath, doc);
@@ -6576,11 +6704,24 @@ export class WorkspaceController {
               createOnly,
             });
           } catch (overwriteErr) {
-            this.showToast(`Save failed: ${formatError(overwriteErr)}`, true);
+            this.showPermissionAwareToast(
+              `Save failed: ${formatError(overwriteErr)}`,
+              true,
+              overwriteErr,
+              {
+                root: ref.root,
+                ...(ref.hostId ? { hostId: ref.hostId } : {}),
+                reopenOnSuccess: true,
+              },
+            );
             return false;
           }
         } else {
-          this.showToast(`Save failed: ${msg}`, true);
+          this.showPermissionAwareToast(`Save failed: ${msg}`, true, err, {
+            root: ref.root,
+            ...(ref.hostId ? { hostId: ref.hostId } : {}),
+            reopenOnSuccess: true,
+          });
           return false;
         }
       }
@@ -7111,13 +7252,16 @@ export class WorkspaceController {
     }
   }
 
-  private isTargetHostWindows(): boolean {
-    const hid = this.getActiveHostId();
-    if (hid) {
-      const host = this.remoteHosts.find((h) => h.id === hid);
+  private isHostWindows(hostId: string): boolean {
+    if (hostId) {
+      const host = this.remoteHosts.find((h) => h.id === hostId);
       return (host?.remoteOS ?? "").toLowerCase() === "windows";
     }
     return (this.initInfo?.hostOS ?? "").toLowerCase() === "windows";
+  }
+
+  private isTargetHostWindows(): boolean {
+    return this.isHostWindows(this.getActiveHostId());
   }
 
   public insertAtMentionsIntoComposer(relPaths: readonly string[]): void {
@@ -7176,6 +7320,16 @@ export class WorkspaceController {
       void rpc.setWindowTitle(desiredTitle).catch(() => undefined);
     }
 
+    const activeProj = cur
+      ? this.projects.find((p) => p.root === cur.handle.root && (p.hostId ?? "") === curHostId)
+      : this.activeRoot
+        ? this.projects.find(
+            (p) => p.root === this.activeRoot && (p.hostId ?? "") === this.activeHostId,
+          )
+        : undefined;
+    const curRunAsUser =
+      cur?.handle.status.runAsUser || cur?.handle.runAsUser || activeProj?.runAsUser || "";
+
     const topbarSig = JSON.stringify([
       cur?.handle.sessionId ?? "",
       curHostId,
@@ -7183,6 +7337,7 @@ export class WorkspaceController {
       curProjLabel,
       curBranch,
       cur?.handle.status.temporary ? 1 : 0,
+      curRunAsUser,
       curTitle,
       this.windowSpec.kind,
       this.isMac ? 1 : 0,
@@ -7244,6 +7399,28 @@ export class WorkspaceController {
     const controls = el("div", {
       className: "d-flex flex-wrap align-items-center gap-2 sag-no-drag",
     });
+
+    if (curRunAsUser && (cur?.handle.root || this.activeRoot)) {
+      const targetRoot = cur?.handle.root || this.activeRoot;
+      const targetHost = cur ? curHostId : this.activeHostId;
+      controls.append(
+        btn(
+          `sudo -u ${curRunAsUser}`,
+          "btn btn-sm sag-sudo-pill font-monospace",
+          () => {
+            this.openRunAsModal({
+              root: targetRoot,
+              hostId: targetHost,
+              reopenOnSuccess: true,
+            });
+          },
+          {
+            title: `Workspace runs file operations and shell commands as ${curRunAsUser} via sudo -u. Click to configure or disable.`,
+            "aria-label": `Configure sudo -u ${curRunAsUser}`,
+          },
+        ),
+      );
+    }
 
     if (cur?.handle.status.temporary) {
       controls.append(
@@ -8106,11 +8283,34 @@ export class WorkspaceController {
           text: item.text,
         });
 
-      case "error":
+      case "error": {
+        const perm = extractPermissionDeniedInfo(item.text);
+        const curHostId = cur.handle.hostId ?? "";
+        if (perm && cur.handle.root && !this.isHostWindows(curHostId)) {
+          return el(
+            "div",
+            {
+              className:
+                "alert alert-danger py-2 px-3 small font-monospace d-flex flex-wrap align-items-center justify-content-between gap-2",
+            },
+            [
+              el("span", { className: "pre-wrap", text: item.text }),
+              btn("Run as user (sudo -u)…", "btn btn-sm btn-warning py-0 flex-shrink-0", () => {
+                this.openRunAsModal({
+                  root: cur.handle.root,
+                  hostId: curHostId,
+                  ...(perm.suggestedUser ? { suggestedUser: perm.suggestedUser } : {}),
+                  reopenOnSuccess: true,
+                });
+              }),
+            ],
+          );
+        }
         return el("div", {
           className: "alert alert-danger py-2 px-3 small font-monospace",
           text: item.text,
         });
+      }
     }
   }
 

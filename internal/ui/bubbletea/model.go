@@ -480,8 +480,9 @@ func newModel(opts ui.Options, app ui.App, term *Terminal) *model {
 	idleStatus := opts.InitialStatus
 	if idleStatus.Left == "" && idleStatus.Right == "" {
 		idleStatus = ui.StatusBar{
-			Left:  "ready",
-			Right: "Ctrl+C or /quit to exit",
+			Left:      "ready",
+			Right:     "Ctrl+C or /quit to exit",
+			RunAsUser: idleStatus.RunAsUser,
 		}
 	}
 	if idleStatus.Right == "" {
@@ -750,6 +751,10 @@ func (m *model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 	case statusMsg:
 		m.status = msg.status
+		m.idleStatus = msg.status
+		if msg.status.Mode != "" {
+			m.syncInputPrompt(msg.status.Mode)
+		}
 		return m, nil
 	case spinner.TickMsg:
 		// Keep the working indicator animating for the whole busy period; the
@@ -2857,7 +2862,11 @@ func (m *model) handleStreamGen(gen uint64, ev ui.StreamEvent) (tea.Model, tea.C
 	case ui.StreamToolResult:
 		if c := m.toolCardFor(ev); c != nil {
 			if c.planCard == nil || ev.IsError {
-				c.body = ev.Text
+				if ev.IsError {
+					c.body = appendSudoPermissionTip(ev.Text, m.status.RunAsUser)
+				} else {
+					c.body = ev.Text
+				}
 			}
 			c.exitCode = ev.ExitCode
 			if ev.IsError {
@@ -2875,10 +2884,14 @@ func (m *model) handleStreamGen(gen uint64, ev ui.StreamEvent) (tea.Model, tea.C
 		// Tool finished; the model will be queried again next.
 		m.setWorkingLabel(m.busyLabel())
 	case ui.StreamError:
+		var errText string
 		if ev.Err != nil {
-			m.addBlock(roleError, ev.Err.Error())
-		} else if ev.Text != "" {
-			m.addBlock(roleError, ev.Text)
+			errText = ev.Err.Error()
+		} else {
+			errText = ev.Text
+		}
+		if errText != "" {
+			m.addBlock(roleError, appendSudoPermissionTip(errText, m.status.RunAsUser))
 		}
 		m.activeCard = nil
 		m.runningTool = ""
@@ -2928,7 +2941,7 @@ func (m *model) refreshIdleStatus() {
 		return
 	}
 	s := provider.Status()
-	if s.Left == "" && s.Right == "" {
+	if s.Left == "" && s.Right == "" && s.RunAsUser == "" {
 		return
 	}
 	if s.Right == "" {
@@ -4040,18 +4053,64 @@ func footerDetailWithSettings(detail, settings string) string {
 	return settings + "  ·  " + detail
 }
 
+const sudoPermissionTip = "Tip: run /sudo <user> to execute workspace tools as another user."
+
+// isPermissionDeniedText reports whether errText indicates a POSIX permission
+// failure (permission denied or EACCES) that per-workspace sudo elevation may fix.
+func isPermissionDeniedText(errText string) bool {
+	lower := strings.ToLower(errText)
+	return strings.Contains(lower, "permission denied") || strings.Contains(lower, "eacces")
+}
+
+// appendSudoPermissionTip appends a one-line /sudo recovery hint to errText
+// when a permission failure occurs while workspace sudo elevation is inactive.
+func appendSudoPermissionTip(errText, runAsUser string) string {
+	if strings.TrimSpace(runAsUser) != "" {
+		return errText
+	}
+	if !isPermissionDeniedText(errText) || strings.Contains(errText, "/sudo ") {
+		return errText
+	}
+	trimmed := strings.TrimRight(errText, "\n")
+	if trimmed == "" {
+		return errText
+	}
+	return trimmed + "\n" + sudoPermissionTip
+}
+
 func renderFooter(status ui.StatusBar, th theme.Theme, width int) string {
 	// Fit the parts to the terminal width before styling. An over-wide footer
 	// line soft-wraps and corrupts Bubble Tea's frame accounting, leaving ghost
 	// footer/status rows; keep the right-aligned model+usage segment intact.
-	left, right := fitLeftRight(status.Left, status.Right, width)
+	badge := ""
+	if runAs := strings.TrimSpace(status.RunAsUser); runAs != "" {
+		badge = "sudo:" + runAs
+	}
+	rawLeft := status.Left
+	if badge != "" {
+		if rawLeft != "" {
+			rawLeft = badge + " · " + rawLeft
+		} else {
+			rawLeft = badge
+		}
+	}
+
+	left, right := fitLeftRight(rawLeft, status.Right, width)
 
 	// Measure raw string widths before injecting ANSI so the gap is accurate.
 	// fitLeftRight leaves a gap whenever a left side remains; with it dropped
 	// the right side may fill the row, so the gap can be 0.
 	gap := max(width-lipgloss.Width(left)-lipgloss.Width(right), 0)
 
-	leftRendered := th.Secondary.Render(left)
+	var leftRendered string
+	switch {
+	case badge != "" && left != "" && strings.HasPrefix(left, badge):
+		leftRendered = th.Warning.Render(badge) + th.Secondary.Render(left[len(badge):])
+	case badge != "" && left != "":
+		leftRendered = th.Warning.Render(left)
+	default:
+		leftRendered = th.Secondary.Render(left)
+	}
 	var rightRendered string
 	if len(th.TitleGradient) > 0 && right != "" {
 		rightRendered = th.GradientText(right, th.Secondary, th.TitleGradient)

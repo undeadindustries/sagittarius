@@ -27,6 +27,7 @@ import {
 import {
   ADD_SSH_HOST_VALUE,
   addSshHostOption,
+  extractPermissionDeniedInfo,
   formatRemoteHostTarget,
   remotePathSource,
   renderInlineAddHostForm,
@@ -1731,9 +1732,43 @@ export class DialogController {
     });
     gitCb.checked = true;
     const errBox = el("div");
-    const showError = (msg: string): void => {
+    const showError = (msg: string, err?: unknown, targetPath = "", hostId = ""): void => {
       clearNode(errBox);
-      errBox.appendChild(el("div", { className: "alert alert-danger py-2 small", text: msg }));
+      const perm = err !== undefined ? extractPermissionDeniedInfo(err) : null;
+      const canOfferSudo = Boolean(perm && (hostId || !isWindows) && (perm.root || targetPath));
+      if (perm && canOfferSudo) {
+        const sudoRoot = perm.root || targetPath;
+        const sudoHost = perm.hostId ?? hostId;
+        errBox.appendChild(
+          el(
+            "div",
+            {
+              className:
+                "alert alert-danger py-2 small d-flex flex-wrap align-items-center justify-content-between gap-2",
+              attrs: { role: "alert" },
+            },
+            [
+              el("span", { text: msg }),
+              btn("Run as user (sudo -u)…", "btn btn-sm btn-warning py-0 flex-shrink-0", () => {
+                ws.openRunAsModal({
+                  root: sudoRoot,
+                  hostId: sudoHost,
+                  ...(perm.suggestedUser ? { suggestedUser: perm.suggestedUser } : {}),
+                  reopenOnSuccess: false,
+                });
+              }),
+            ],
+          ),
+        );
+        return;
+      }
+      errBox.appendChild(
+        el("div", {
+          className: "alert alert-danger py-2 small",
+          attrs: { role: "alert" },
+          text: msg,
+        }),
+      );
     };
 
     // project/create needs an absolute path; the daemon does not expand "~".
@@ -1766,13 +1801,14 @@ export class DialogController {
       const chosenHost = activeHost;
       creating = true;
       createBtn.disabled = true;
+      let resolvedTarget = raw;
       try {
-        const target = await resolvePath(raw, chosenHost);
-        const proj = await rpc.projectCreate(target, gitCb.checked, chosenHost);
+        resolvedTarget = await resolvePath(raw, chosenHost);
+        const proj = await rpc.projectCreate(resolvedTarget, gitCb.checked, chosenHost);
         this.close();
         await ws.openAndSelectProject(proj.root, proj.hostId ?? chosenHost);
       } catch (e) {
-        showError(formatError(e));
+        showError(formatError(e), e, resolvedTarget, chosenHost);
       } finally {
         creating = false;
         createBtn.disabled = false;

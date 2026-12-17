@@ -33,10 +33,11 @@ const (
 	MethodDaemonTLSReload = "daemon/tls.reload"
 	MethodAppCheckUpdate  = "app/checkUpdate"
 
-	MethodProjectList   = "project/list"
-	MethodProjectOpen   = "project/open"
-	MethodProjectCreate = "project/create"
-	MethodProjectForget = "project/forget"
+	MethodProjectList     = "project/list"
+	MethodProjectOpen     = "project/open"
+	MethodProjectCreate   = "project/create"
+	MethodProjectForget   = "project/forget"
+	MethodProjectSetRunAs = "project/setRunAs"
 
 	MethodSessionList     = "session/list"
 	MethodSessionNew      = "session/new"
@@ -131,6 +132,7 @@ const (
 	MethodRemoteTest             = "remote/test"
 	MethodRemoteProvision        = "remote/provision"
 	MethodRemoteBrowse           = "remote/browse"
+	MethodRemoteDiscoverGCP      = "remote/discoverGCP"
 	MethodRemoteImportComputeINI = "remote/importComputeIni"
 	// MethodRemoteAcceptSkew records, for the daemon's lifetime, that the user
 	// chose to keep an outdated remote binary for host id instead of updating.

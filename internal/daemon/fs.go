@@ -71,7 +71,11 @@ func (s *Server) handleFSList(ctx context.Context, raw json.RawMessage) (any, er
 		return nil, err
 	}
 	defer func() { _ = b.Close() }()
-	return b.List(ctx, in)
+	res, err := b.List(ctx, in)
+	if err != nil {
+		return nil, s.enrichFSError(in.Ref, in.Path, err)
+	}
+	return res, nil
 }
 
 func (s *Server) handleFSStat(ctx context.Context, raw json.RawMessage) (any, error) {
@@ -87,7 +91,11 @@ func (s *Server) handleFSStat(ctx context.Context, raw json.RawMessage) (any, er
 		return nil, err
 	}
 	defer func() { _ = b.Close() }()
-	return b.Stat(ctx, in)
+	res, err := b.Stat(ctx, in)
+	if err != nil {
+		return nil, s.enrichFSError(in.Ref, in.Path, err)
+	}
+	return res, nil
 }
 
 func (s *Server) handleFSStatBatch(ctx context.Context, raw json.RawMessage) (any, error) {
@@ -103,7 +111,11 @@ func (s *Server) handleFSStatBatch(ctx context.Context, raw json.RawMessage) (an
 		return nil, err
 	}
 	defer func() { _ = b.Close() }()
-	return b.StatBatch(ctx, in)
+	res, err := b.StatBatch(ctx, in)
+	if err != nil {
+		return nil, s.enrichFSError(in.Ref, "", err)
+	}
+	return res, nil
 }
 
 func (s *Server) handleFSRead(ctx context.Context, raw json.RawMessage) (any, error) {
@@ -119,7 +131,11 @@ func (s *Server) handleFSRead(ctx context.Context, raw json.RawMessage) (any, er
 		return nil, err
 	}
 	defer func() { _ = b.Close() }()
-	return b.Read(ctx, in)
+	res, err := b.Read(ctx, in)
+	if err != nil {
+		return nil, s.enrichFSError(in.Ref, in.Path, err)
+	}
+	return res, nil
 }
 
 func (s *Server) handleFSIndex(ctx context.Context, raw json.RawMessage) (any, error) {
@@ -135,7 +151,11 @@ func (s *Server) handleFSIndex(ctx context.Context, raw json.RawMessage) (any, e
 		return nil, err
 	}
 	defer func() { _ = b.Close() }()
-	return b.Index(ctx)
+	res, err := b.Index(ctx)
+	if err != nil {
+		return nil, s.enrichFSError(in.Ref, "", err)
+	}
+	return res, nil
 }
 
 func (s *Server) handleFSGitStatus(ctx context.Context, raw json.RawMessage) (any, error) {
@@ -151,7 +171,11 @@ func (s *Server) handleFSGitStatus(ctx context.Context, raw json.RawMessage) (an
 		return nil, err
 	}
 	defer func() { _ = b.Close() }()
-	return b.GitStatus(ctx)
+	res, err := b.GitStatus(ctx)
+	if err != nil {
+		return nil, s.enrichFSError(in.Ref, "", err)
+	}
+	return res, nil
 }
 
 func (s *Server) handleFSGitDiff(ctx context.Context, raw json.RawMessage) (any, error) {
@@ -167,7 +191,11 @@ func (s *Server) handleFSGitDiff(ctx context.Context, raw json.RawMessage) (any,
 		return nil, err
 	}
 	defer func() { _ = b.Close() }()
-	return b.GitDiff(ctx, in.Path, in.Staged)
+	res, err := b.GitDiff(ctx, in.Path, in.Staged)
+	if err != nil {
+		return nil, s.enrichFSError(in.Ref, in.Path, err)
+	}
+	return res, nil
 }
 
 func (s *Server) handleFSGitBranches(ctx context.Context, raw json.RawMessage) (any, error) {
@@ -183,7 +211,11 @@ func (s *Server) handleFSGitBranches(ctx context.Context, raw json.RawMessage) (
 		return nil, err
 	}
 	defer func() { _ = b.Close() }()
-	return b.GitBranches(ctx)
+	res, err := b.GitBranches(ctx)
+	if err != nil {
+		return nil, s.enrichFSError(in.Ref, "", err)
+	}
+	return res, nil
 }
 
 func (s *Server) handleFSGitCheckout(ctx context.Context, raw json.RawMessage) (any, error) {
@@ -213,7 +245,7 @@ func (s *Server) handleFSGitCheckout(ctx context.Context, raw json.RawMessage) (
 		s.emitWorkspaceGitChanged(in.Ref)
 	}
 	if err != nil {
-		return nil, err
+		return nil, s.enrichFSError(in.Ref, "", err)
 	}
 	return res, nil
 }
@@ -233,7 +265,7 @@ func (s *Server) handleFSCreate(ctx context.Context, raw json.RawMessage) (any, 
 	defer func() { _ = b.Close() }()
 	res, err := b.Create(ctx, in)
 	if err != nil {
-		return nil, err
+		return nil, s.enrichFSError(in.Ref, in.Path, err)
 	}
 	s.emitWorkspaceFilesChanged(in.Ref, []string{res.Entry.Path})
 	return res, nil
@@ -271,7 +303,7 @@ func (s *Server) handleFSWrite(ctx context.Context, raw json.RawMessage) (any, e
 
 	res, err := b.Write(ctx, in)
 	if err != nil {
-		return nil, err
+		return nil, s.enrichFSError(in.Ref, in.Path, err)
 	}
 	recordAbs := res.AbsPath
 	if recordAbs == "" {
@@ -352,7 +384,7 @@ func (s *Server) handleFSRename(ctx context.Context, raw json.RawMessage) (any, 
 	defer func() { _ = b.Close() }()
 	res, err := b.Rename(ctx, in)
 	if err != nil {
-		return nil, err
+		return nil, s.enrichFSError(in.Ref, in.To, err)
 	}
 	s.emitWorkspaceFilesChanged(in.Ref, []string{in.From, res.Entry.Path})
 	return res, nil
@@ -373,7 +405,7 @@ func (s *Server) handleFSCopy(ctx context.Context, raw json.RawMessage) (any, er
 	defer func() { _ = b.Close() }()
 	res, err := b.Copy(ctx, in)
 	if err != nil {
-		return nil, err
+		return nil, s.enrichFSError(in.Ref, in.To, err)
 	}
 	s.emitWorkspaceFilesChanged(in.Ref, []string{res.Entry.Path})
 	return res, nil
@@ -394,7 +426,7 @@ func (s *Server) handleFSTrash(ctx context.Context, raw json.RawMessage) (any, e
 	defer func() { _ = b.Close() }()
 	res, err := b.Trash(ctx, in)
 	if err != nil {
-		return nil, err
+		return nil, s.enrichFSError(in.Ref, "", err)
 	}
 	paths := make([]string, 0, len(res.Items))
 	for _, it := range res.Items {
@@ -419,7 +451,7 @@ func (s *Server) handleFSRestore(ctx context.Context, raw json.RawMessage) (any,
 	defer func() { _ = b.Close() }()
 	res, err := b.Restore(ctx, in)
 	if err != nil {
-		return nil, err
+		return nil, s.enrichFSError(in.Ref, "", err)
 	}
 	if len(res.Restored) > 0 {
 		paths := make([]string, 0, len(res.Restored))
@@ -444,7 +476,11 @@ func (s *Server) handleFSTrashList(ctx context.Context, raw json.RawMessage) (an
 		return nil, err
 	}
 	defer func() { _ = b.Close() }()
-	return b.TrashList(ctx)
+	res, err := b.TrashList(ctx)
+	if err != nil {
+		return nil, s.enrichFSError(in.Ref, "", err)
+	}
+	return res, nil
 }
 
 func (s *Server) handleFSTrashPurge(ctx context.Context, raw json.RawMessage) (any, error) {
@@ -460,7 +496,26 @@ func (s *Server) handleFSTrashPurge(ctx context.Context, raw json.RawMessage) (a
 		return nil, err
 	}
 	defer func() { _ = b.Close() }()
-	return b.TrashPurge(ctx, in)
+	res, err := b.TrashPurge(ctx, in)
+	if err != nil {
+		return nil, s.enrichFSError(in.Ref, "", err)
+	}
+	return res, nil
+}
+
+func (s *Server) enrichFSError(ref protocol.FSRef, targetPath string, err error) error {
+	if err == nil {
+		return nil
+	}
+	ws, wErr := s.resolveWorkspaceArg(ref.HostID, ref.Root, "ref.root")
+	if wErr != nil {
+		ws = storage.Workspace{HostID: strings.TrimSpace(ref.HostID), Root: strings.TrimSpace(ref.Root)}
+	} else if ws.HostID != "" {
+		if _, resolvedID, lErr := s.lookupRemoteProfile(ws.HostID); lErr == nil {
+			ws.HostID = resolvedID
+		}
+	}
+	return enrichPermissionError(err, ws, targetPath)
 }
 
 func (s *Server) openFSBackend(ctx context.Context, ref protocol.FSRef, needGitEnv bool) (fsservice.Backend, error) {
@@ -472,12 +527,29 @@ func (s *Server) openFSBackend(ctx context.Context, ref protocol.FSRef, needGitE
 		if err := s.requireAuthorizedWorkspace(ws); err != nil {
 			return nil, err
 		}
-		s.maybeScheduleTrashSweep(ref, ws.Key(), ws.Root)
+		wsKey := ws.Key()
+		s.maybeScheduleTrashSweep(ref, wsKey, ws.Root)
+		if runAsUser := s.resolveRunAsUser(wsKey); runAsUser != "" {
+			policy := s.hostPolicyFor(wsKey)
+			lease, lErr := s.sudoPool.Acquire(ctx, ws.Root, runAsUser, policy)
+			if lErr != nil {
+				return nil, lErr
+			}
+			b, bErr := fsservice.OpenHostWithDir(ctx, ws.Root, policy.ProjectDirName, lease, lease.Release)
+			if bErr != nil {
+				return nil, enrichPermissionError(bErr, ws, "")
+			}
+			return b, nil
+		}
 		var baseEnv []string
 		if needGitEnv && !s.opts.SkipLoginShellEnv && s.envCache != nil {
 			baseEnv, _ = s.envCache.Get(ctx, ws.Root)
 		}
-		return fsservice.OpenLocalWithDir(ws.Root, s.resolveProjectDirName(ws.Key()), baseEnv)
+		b, bErr := fsservice.OpenLocalWithDir(ws.Root, s.resolveProjectDirName(wsKey), baseEnv)
+		if bErr != nil {
+			return nil, enrichPermissionError(bErr, ws, "")
+		}
+		return b, nil
 	}
 
 	prof, resolvedID, err := s.lookupRemoteProfile(ws.HostID)
@@ -492,27 +564,33 @@ func (s *Server) openFSBackend(ctx context.Context, ref protocol.FSRef, needGitE
 		return nil, err
 	}
 
-	releaseSem, err := s.acquireRemoteFSSlot(ctx, ws.Key())
+	wsKey := ws.Key()
+	releaseSem, err := s.acquireRemoteFSSlot(ctx, wsKey)
 	if err != nil {
 		return nil, &jsonrpc.RPCError{Code: jsonrpc.ErrInternal, Message: err.Error()}
 	}
 
-	policy := s.hostPolicyFor(ws.Key())
+	policy := s.hostPolicyFor(wsKey)
 	lease, err := s.remotePool.Acquire(ctx, remote.AcquireRequest{
-		HostID:  ws.HostID,
-		Root:    ws.Root,
-		Profile: prof,
-		Policy:  policy,
+		HostID:    ws.HostID,
+		Root:      ws.Root,
+		RunAsUser: s.resolveRunAsUser(wsKey),
+		Profile:   prof,
+		Policy:    policy,
 	})
 	if err != nil {
 		releaseSem()
 		return nil, err
 	}
-	s.maybeScheduleTrashSweep(ref, ws.Key(), "")
-	return fsservice.OpenHostWithDir(ctx, ws.Root, policy.ProjectDirName, lease, func() {
+	s.maybeScheduleTrashSweep(ref, wsKey, "")
+	b, bErr := fsservice.OpenHostWithDir(ctx, ws.Root, policy.ProjectDirName, lease, func() {
 		lease.Release()
 		releaseSem()
 	})
+	if bErr != nil {
+		return nil, enrichPermissionError(bErr, ws, "")
+	}
+	return b, nil
 }
 
 func (s *Server) maybeScheduleTrashSweep(ref protocol.FSRef, wsKey, localRoot string) {
@@ -578,7 +656,20 @@ func (s *Server) openFSBackendNoSweep(ctx context.Context, ref protocol.FSRef) (
 		if err := s.requireAuthorizedWorkspace(ws); err != nil {
 			return nil, err
 		}
-		return fsservice.OpenLocalWithDir(ws.Root, s.resolveProjectDirName(ws.Key()), nil)
+		wsKey := ws.Key()
+		if runAsUser := s.resolveRunAsUser(wsKey); runAsUser != "" {
+			policy := s.hostPolicyFor(wsKey)
+			lease, lErr := s.sudoPool.Acquire(ctx, ws.Root, runAsUser, policy)
+			if lErr != nil {
+				return nil, lErr
+			}
+			b, bErr := fsservice.OpenHostWithDir(ctx, ws.Root, policy.ProjectDirName, lease, lease.Release)
+			if bErr != nil {
+				return nil, bErr
+			}
+			return b, nil
+		}
+		return fsservice.OpenLocalWithDir(ws.Root, s.resolveProjectDirName(wsKey), nil)
 	}
 	prof, resolvedID, err := s.lookupRemoteProfile(ws.HostID)
 	if err != nil {
@@ -591,16 +682,18 @@ func (s *Server) openFSBackendNoSweep(ctx context.Context, ref protocol.FSRef) (
 	if err := s.ensureRemoteBinary(ctx, ws.HostID, prof); err != nil {
 		return nil, err
 	}
-	releaseSem, err := s.acquireRemoteFSSlot(ctx, ws.Key())
+	wsKey := ws.Key()
+	releaseSem, err := s.acquireRemoteFSSlot(ctx, wsKey)
 	if err != nil {
 		return nil, err
 	}
-	policy := s.hostPolicyFor(ws.Key())
+	policy := s.hostPolicyFor(wsKey)
 	lease, err := s.remotePool.Acquire(ctx, remote.AcquireRequest{
-		HostID:  ws.HostID,
-		Root:    ws.Root,
-		Profile: prof,
-		Policy:  policy,
+		HostID:    ws.HostID,
+		Root:      ws.Root,
+		RunAsUser: s.resolveRunAsUser(wsKey),
+		Profile:   prof,
+		Policy:    policy,
 	})
 	if err != nil {
 		releaseSem()

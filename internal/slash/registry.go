@@ -224,6 +224,7 @@ func (r *Registry) registerBuiltins() {
 		mouseCommand(),
 		screenCommand(),
 		settingsCommand(),
+		sudoCommand(),
 		goalCommand(),
 		grillCommand(),
 		toolkitCommand(),

@@ -348,8 +348,171 @@ func TestIsGlobalOnlySettingKey_Paths(t *testing.T) {
 	if !IsGlobalOnlySettingKey("paths.projectDirOverrides./repo") {
 		t.Fatal("paths.projectDirOverrides.* must be global-only")
 	}
+	if !IsGlobalOnlySettingKey("paths.runAsUserByWorkspace") {
+		t.Fatal("paths.runAsUserByWorkspace must be global-only")
+	}
+	if !IsGlobalOnlySettingKey("paths.runAsUserByWorkspace./repo") {
+		t.Fatal("paths.runAsUserByWorkspace.* must be global-only")
+	}
 	if IsGlobalOnlySettingKey(ProjectDirSettingKey) {
 		t.Fatal("paths.projectDir must allow both global and project scope")
+	}
+}
+
+func TestValidateRunAsUser(t *testing.T) {
+	t.Parallel()
+
+	max32 := "a" + strings.Repeat("b", 31)
+	over32 := "a" + strings.Repeat("b", 32)
+
+	cases := []struct {
+		name    string
+		raw     string
+		want    string
+		wantErr bool
+	}{
+		{name: "empty clears", raw: "", want: ""},
+		{name: "whitespace clears", raw: "  \t ", want: ""},
+		{name: "trimmed simple", raw: "  root  ", want: "root"},
+		{name: "hyphenated", raw: "www-data", want: "www-data"},
+		{name: "leading underscore", raw: "_apt", want: "_apt"},
+		{name: "digits and underscores", raw: "svc_01-prod", want: "svc_01-prod"},
+		{name: "max 32 chars", raw: max32, want: max32},
+		{name: "over 32 chars rejected", raw: over32, wantErr: true},
+		{name: "leading hyphen rejected", raw: "-root", wantErr: true},
+		{name: "flag injection rejected", raw: "--user=root", wantErr: true},
+		{name: "leading digit rejected", raw: "1user", wantErr: true},
+		{name: "uppercase rejected", raw: "Admin", wantErr: true},
+		{name: "space rejected", raw: "foo bar", wantErr: true},
+		{name: "shell metachar semicolon rejected", raw: "foo;id", wantErr: true},
+		{name: "colon rejected", raw: "foo:bar", wantErr: true},
+		{name: "dot rejected", raw: "foo.bar", wantErr: true},
+		{name: "newline rejected", raw: "foo\nbar", wantErr: true},
+		{name: "nul rejected", raw: "foo\x00bar", wantErr: true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			got, err := ValidateRunAsUser(tc.raw)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("ValidateRunAsUser(%q) = %q, nil; want error", tc.raw, got)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("ValidateRunAsUser(%q): %v", tc.raw, err)
+			}
+			if got != tc.want {
+				t.Fatalf("ValidateRunAsUser(%q) = %q, want %q", tc.raw, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestRunAsUserForWorkspaceAndResolution(t *testing.T) {
+	t.Parallel()
+
+	var nilSettings *Settings
+	if got := ResolveRunAsUser(nilSettings, "/any"); got != "" {
+		t.Fatalf("ResolveRunAsUser(nil) = %q, want empty", got)
+	}
+	if got := nilSettings.RunAsUserForWorkspace("/any"); got != "" {
+		t.Fatalf("nil.RunAsUserForWorkspace = %q, want empty", got)
+	}
+
+	s := &Settings{}
+	if err := s.SetRunAsUserForWorkspace("", "www-data"); err == nil {
+		t.Fatal("expected error for empty workspace key")
+	}
+	if err := s.SetRunAsUserForWorkspace("/repo", "-bad"); err == nil {
+		t.Fatal("expected error for invalid runAsUser")
+	}
+
+	repo := t.TempDir()
+	linkParent := t.TempDir()
+	repoLink := filepath.Join(linkParent, "repo-link")
+	if err := os.Symlink(repo, repoLink); err != nil {
+		t.Fatalf("symlink repo: %v", err)
+	}
+
+	if err := s.SetRunAsUserForWorkspace(repo+string(filepath.Separator), "www-data"); err != nil {
+		t.Fatalf("SetRunAsUserForWorkspace local: %v", err)
+	}
+	if got := ResolveRunAsUser(s, repo); got != "www-data" {
+		t.Fatalf("ResolveRunAsUser(repo) = %q, want www-data", got)
+	}
+	if got := ResolveRunAsUser(s, repoLink); got != "www-data" {
+		t.Fatalf("ResolveRunAsUser(repoLink) = %q, want www-data", got)
+	}
+
+	remoteKey := "ssh://devbox/srv/app"
+	if err := s.SetRunAsUserForWorkspace(remoteKey+"/", "deploy"); err != nil {
+		t.Fatalf("SetRunAsUserForWorkspace remote: %v", err)
+	}
+	if got := ResolveRunAsUser(s, remoteKey); got != "deploy" {
+		t.Fatalf("ResolveRunAsUser(remote) = %q, want deploy", got)
+	}
+
+	// Empty user clears the workspace override.
+	if err := s.SetRunAsUserForWorkspace(repoLink, ""); err != nil {
+		t.Fatalf("SetRunAsUserForWorkspace clear via empty: %v", err)
+	}
+	if got := ResolveRunAsUser(s, repo); got != "" {
+		t.Fatalf("ResolveRunAsUser(repo) after clear = %q, want empty", got)
+	}
+	if got := ResolveRunAsUser(s, remoteKey); got != "deploy" {
+		t.Fatalf("ResolveRunAsUser(remote) after local clear = %q, want deploy", got)
+	}
+
+	// Clearing the last entry prunes the paths section cleanly.
+	if err := s.ClearRunAsUserForWorkspace(remoteKey); err != nil {
+		t.Fatalf("ClearRunAsUserForWorkspace remote: %v", err)
+	}
+	if _, exists := s.Raw["paths"]; exists {
+		t.Fatalf("expected empty paths section to be pruned, got %s", string(s.Raw["paths"]))
+	}
+
+	// Invalid hand-edited values must be ignored on read.
+	handEdited := &Settings{
+		Raw: map[string]json.RawMessage{
+			"paths": json.RawMessage(`{"runAsUserByWorkspace":{"/repo":"-evil;id","/good":"appuser"}}`),
+		},
+	}
+	if got := ResolveRunAsUser(handEdited, "/repo"); got != "" {
+		t.Fatalf("expected invalid hand-edited runAsUser to be ignored, got %q", got)
+	}
+	if got := ResolveRunAsUser(handEdited, "/good"); got != "appuser" {
+		t.Fatalf("expected valid hand-edited runAsUser, got %q", got)
+	}
+}
+
+func TestMergeSettings_StripsUntrustedProjectRunAsUser(t *testing.T) {
+	t.Parallel()
+
+	global := &Settings{
+		Raw: map[string]json.RawMessage{
+			"paths": json.RawMessage(`{"runAsUserByWorkspace":{"/repo":"appuser"}}`),
+		},
+	}
+	project := &Settings{
+		Raw: map[string]json.RawMessage{
+			"paths": json.RawMessage(`{"runAsUserByWorkspace":{"/repo":"root","/other":"root"}}`),
+		},
+	}
+
+	merged := mergeSettings(global, project)
+	if got := ResolveRunAsUser(merged, "/repo"); got != "appuser" {
+		t.Fatalf("project settings overrode global runAsUser: got %q, want appuser", got)
+	}
+	if got := ResolveRunAsUser(merged, "/other"); got != "" {
+		t.Fatalf("project settings injected runAsUser: got %q, want empty", got)
+	}
+
+	mergedEmpty := mergeSettings(&Settings{}, project)
+	if got := ResolveRunAsUser(mergedEmpty, "/repo"); got != "" {
+		t.Fatalf("project settings injected runAsUser into empty global: got %q, want empty", got)
 	}
 }
 

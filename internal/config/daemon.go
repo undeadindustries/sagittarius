@@ -49,6 +49,7 @@ func IsGlobalOnlySettingKey(key string) bool {
 		key == EditorMinimapKey ||
 		key == GlobalDirSettingKey ||
 		strings.HasPrefix(key, "paths.projectDirOverrides") ||
+		strings.HasPrefix(key, "paths.runAsUserByWorkspace") ||
 		strings.HasPrefix(key, "daemon.")
 }
 

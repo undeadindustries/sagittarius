@@ -3,7 +3,10 @@ package daemon
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io/fs"
+	"path/filepath"
 	"sort"
 	"strings"
 	"time"
@@ -28,6 +31,7 @@ func (s *Server) registerRemoteHandlers(conn *jsonrpc.Conn) {
 	s.registerGuarded(conn, protocol.MethodRemoteTest, s.handleRemoteTest)
 	s.registerGuarded(conn, protocol.MethodRemoteProvision, s.handleRemoteProvision)
 	s.registerGuarded(conn, protocol.MethodRemoteBrowse, s.handleRemoteBrowse)
+	s.registerGuarded(conn, protocol.MethodRemoteDiscoverGCP, s.handleRemoteDiscoverGCP)
 	s.registerGuarded(conn, protocol.MethodRemoteAcceptSkew, s.handleRemoteAcceptSkew)
 	s.registerGuarded(conn, protocol.MethodRemoteImportComputeINI, s.handleRemoteImportComputeINI)
 }
@@ -115,6 +119,16 @@ func (s *Server) resolveWorkspaceArg(rawHostID, rawRoot, what string) (storage.W
 	if hostID == "" && !storage.IsRemoteWorkspaceKey(root) {
 		canonical, err := canonicalProjectRoot(root, what)
 		if err != nil {
+			// When a local workspace is configured with runAsUser, the daemon's
+			// unprivileged user may lack execute permission on a parent folder
+			// during EvalSymlinks. Fall back to the cleaned path so subsequent
+			// operations route through the sudo -n -u ToolHost.
+			if errors.Is(err, fs.ErrPermission) && filepath.IsAbs(root) {
+				clean := filepath.Clean(root)
+				if s.resolveRunAsUser(clean) != "" {
+					return storage.Workspace{Root: clean}, nil
+				}
+			}
 			return storage.Workspace{}, err
 		}
 		return storage.Workspace{Root: canonical}, nil
@@ -494,6 +508,91 @@ func (s *Server) handleRemoteBrowse(ctx context.Context, raw json.RawMessage) (a
 		return nil, err
 	}
 	return remote.BrowseRemoteDir(ctx, s.probeOpts(prof), in.Path)
+}
+
+func (s *Server) handleRemoteDiscoverGCP(ctx context.Context, raw json.RawMessage) (any, error) {
+	var in protocol.RemoteDiscoverGCPParams
+	if len(raw) > 0 {
+		if err := json.Unmarshal(raw, &in); err != nil {
+			return nil, &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: err.Error()}
+		}
+	}
+	defaultProject := remote.DefaultGCPProject()
+	project := strings.TrimSpace(in.Project)
+	if project == "" {
+		project = defaultProject
+	}
+	if project == "" {
+		return &protocol.RemoteDiscoverGCPResult{
+			DefaultProject: "",
+			Instances:      []protocol.RemoteGCPInstance{},
+		}, nil
+	}
+
+	cfg := &config.GCPIAPConfig{
+		Project:         project,
+		Account:         strings.TrimSpace(in.Account),
+		CredentialsFile: strings.TrimSpace(in.CredentialsFile),
+	}
+	var (
+		discovered []remote.DiscoveredGCEInstance
+		err        error
+	)
+	if s.opts.DiscoverGCPFunc != nil {
+		discovered, err = s.opts.DiscoverGCPFunc(ctx, project, cfg)
+	} else {
+		resolver := s.gceResolver
+		if resolver == nil {
+			resolver = remote.NewGCEResolver(nil)
+		}
+		discovered, err = resolver.ListInstances(ctx, project, cfg)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("remote/discoverGCP: %w", err)
+	}
+
+	var hosts map[string]config.RemoteHostProfile
+	if gSnap := s.globalSettings(); gSnap != nil {
+		hosts, _ = gSnap.RemoteHosts()
+	}
+
+	items := make([]protocol.RemoteGCPInstance, 0, len(discovered))
+	for _, inst := range discovered {
+		items = append(items, protocol.RemoteGCPInstance{
+			Name:              inst.Name,
+			Zone:              inst.Zone,
+			Project:           inst.Project,
+			Status:            inst.Status,
+			MachineType:       inst.MachineType,
+			InternalIP:        inst.InternalIP,
+			ExternalIP:        inst.ExternalIP,
+			AlreadyConfigured: isGCPInstanceConfigured(hosts, inst),
+		})
+	}
+	return &protocol.RemoteDiscoverGCPResult{
+		Project:        project,
+		DefaultProject: defaultProject,
+		Instances:      items,
+	}, nil
+}
+
+func isGCPInstanceConfigured(hosts map[string]config.RemoteHostProfile, inst remote.DiscoveredGCEInstance) bool {
+	for _, prof := range hosts {
+		if prof.EffectiveTransport() != config.TransportGCPIAP || prof.IAP == nil {
+			continue
+		}
+		if !strings.EqualFold(strings.TrimSpace(prof.IAP.Project), strings.TrimSpace(inst.Project)) {
+			continue
+		}
+		if strings.TrimSpace(prof.IAP.Instance) != strings.TrimSpace(inst.Name) {
+			continue
+		}
+		zone := strings.TrimSpace(prof.IAP.Zone)
+		if zone == "" || zone == strings.TrimSpace(inst.Zone) {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *Server) handleRemoteProvision(ctx context.Context, raw json.RawMessage) (any, error) {

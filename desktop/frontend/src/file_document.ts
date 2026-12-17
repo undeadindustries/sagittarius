@@ -191,7 +191,7 @@ export interface FileDocumentOptions {
   onExternalDelete?(): void;
   onExternalRestore?(): void;
   onConfirmCloseDirty?(relPath: string): Promise<"save" | "discard" | "cancel">;
-  onToast?(message: string, isError?: boolean): void;
+  onToast?(message: string, isError?: boolean, err?: unknown): void;
   /** Optional timer injection for deterministic unit tests. */
   setTimer?(fn: () => void, ms: number): ReturnType<typeof setTimeout>;
   clearTimer?(id: ReturnType<typeof setTimeout>): void;
@@ -920,7 +920,7 @@ export class FileDocument {
       if (quiet) {
         this.setStatusNotice(`Autosave failed: ${msg}`, true);
       } else {
-        this.opts.onToast?.(`Save failed: ${msg}`, true);
+        this.opts.onToast?.(`Save failed: ${msg}`, true, err);
       }
       return false;
     }

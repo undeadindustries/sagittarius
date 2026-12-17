@@ -115,10 +115,11 @@ var daemonMethodPolicies = map[string]methodPolicy{
 	protocol.MethodDaemonTLSReload: {kind: policyLocalOnly},
 	protocol.MethodAppCheckUpdate:  {kind: policyCap, cap: tlsca.CapRead},
 
-	protocol.MethodProjectList:   {kind: policyCap, cap: tlsca.CapRead},
-	protocol.MethodProjectOpen:   {kind: policyCap, cap: tlsca.CapPrompt},
-	protocol.MethodProjectCreate: {kind: policyCap, cap: tlsca.CapApprove},
-	protocol.MethodProjectForget: {kind: policyCap, cap: tlsca.CapAdmin},
+	protocol.MethodProjectList:     {kind: policyCap, cap: tlsca.CapRead},
+	protocol.MethodProjectOpen:     {kind: policyCap, cap: tlsca.CapPrompt},
+	protocol.MethodProjectCreate:   {kind: policyCap, cap: tlsca.CapApprove},
+	protocol.MethodProjectForget:   {kind: policyCap, cap: tlsca.CapAdmin},
+	protocol.MethodProjectSetRunAs: {kind: policyCap, cap: tlsca.CapAdmin},
 
 	protocol.MethodSessionList:     {kind: policyCap, cap: tlsca.CapRead},
 	protocol.MethodSessionNew:      {kind: policyCap, cap: tlsca.CapPrompt},
@@ -215,6 +216,7 @@ var daemonMethodPolicies = map[string]methodPolicy{
 	protocol.MethodRemoteTest:             {kind: policyCap, cap: tlsca.CapApprove},
 	protocol.MethodRemoteProvision:        {kind: policyCap, cap: tlsca.CapAdmin},
 	protocol.MethodRemoteBrowse:           {kind: policyCap, cap: tlsca.CapApprove},
+	protocol.MethodRemoteDiscoverGCP:      {kind: policyCap, cap: tlsca.CapAdmin},
 	protocol.MethodRemoteAcceptSkew:       {kind: policyCap, cap: tlsca.CapApprove},
 	protocol.MethodRemoteImportComputeINI: {kind: policyCap, cap: tlsca.CapAdmin},
 
@@ -468,6 +470,17 @@ func (s *Server) requiredCapsForCall(method string, base tlsca.Cap, raw json.Raw
 
 	case protocol.MethodProjectForget:
 		var in protocol.ProjectForgetParams
+		if len(raw) > 0 {
+			if err := json.Unmarshal(raw, &in); err != nil {
+				return nil, &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: err.Error()}
+			}
+		}
+		if isRemoteWorkspaceRef(in.HostID, in.Root) {
+			require(tlsca.CapApprove)
+		}
+
+	case protocol.MethodProjectSetRunAs:
+		var in protocol.ProjectSetRunAsParams
 		if len(raw) > 0 {
 			if err := json.Unmarshal(raw, &in); err != nil {
 				return nil, &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: err.Error()}

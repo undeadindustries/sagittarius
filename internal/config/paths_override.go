@@ -54,9 +54,10 @@ type HomePointer struct {
 // PathsConfig models the top-level "paths" object in global settings.json.
 // Project settings files are never allowed to supply or override this section.
 type PathsConfig struct {
-	GlobalDir           string            `json:"globalDir,omitempty"`
-	ProjectDir          string            `json:"projectDir,omitempty"`
-	ProjectDirOverrides map[string]string `json:"projectDirOverrides,omitempty"`
+	GlobalDir            string            `json:"globalDir,omitempty"`
+	ProjectDir           string            `json:"projectDir,omitempty"`
+	ProjectDirOverrides  map[string]string `json:"projectDirOverrides,omitempty"`
+	RunAsUserByWorkspace map[string]string `json:"runAsUserByWorkspace,omitempty"`
 }
 
 // CanonicalSagittariusDir returns the default global Sagittarius directory
@@ -439,6 +440,17 @@ func (s *Settings) GetPaths() *PathsConfig {
 			out.ProjectDirOverrides = nil
 		}
 	}
+	if len(cfg.RunAsUserByWorkspace) > 0 {
+		out.RunAsUserByWorkspace = make(map[string]string, len(cfg.RunAsUserByWorkspace))
+		for k, v := range cfg.RunAsUserByWorkspace {
+			if tk, tv := strings.TrimSpace(k), strings.TrimSpace(v); tk != "" && tv != "" {
+				out.RunAsUserByWorkspace[tk] = tv
+			}
+		}
+		if len(out.RunAsUserByWorkspace) == 0 {
+			out.RunAsUserByWorkspace = nil
+		}
+	}
 	return out
 }
 
@@ -625,6 +637,148 @@ func ResolveProjectDirName(global *Settings, wsKey string) string {
 		}
 	}
 	return SagittariusDir
+}
+
+// ValidateRunAsUser validates a target POSIX username for per-workspace
+// `sudo -u <user>` elevation. An empty string is valid and clears the override.
+// Only standard POSIX login names (`^[a-z_][a-z0-9_-]{0,31}$`) are accepted so
+// flags, whitespace, colons, or shell metacharacters can never reach sudo.
+func ValidateRunAsUser(raw string) (string, error) {
+	u := strings.TrimSpace(raw)
+	if u == "" {
+		return "", nil
+	}
+	if len(u) > 32 {
+		return "", fmt.Errorf("invalid runAsUser %q: exceeds 32 characters", raw)
+	}
+	for i := 0; i < len(u); i++ {
+		c := u[i]
+		isLower := c >= 'a' && c <= 'z'
+		isDigit := c >= '0' && c <= '9'
+		if i == 0 {
+			if !isLower && c != '_' {
+				return "", fmt.Errorf("invalid runAsUser %q: must start with a lowercase letter or '_'", raw)
+			}
+			continue
+		}
+		if !isLower && !isDigit && c != '_' && c != '-' {
+			return "", fmt.Errorf("invalid runAsUser %q: allowed characters are lowercase letters, digits, '_', and '-'", raw)
+		}
+	}
+	return u, nil
+}
+
+// RunAsUserForWorkspace returns the configured sudo -u target user for wsKey
+// from global paths.runAsUserByWorkspace, matching exact, cleaned, and
+// symlink-resolved workspace keys. Invalid hand-edited values are ignored.
+func (s *Settings) RunAsUserForWorkspace(wsKey string) string {
+	if s == nil || strings.TrimSpace(wsKey) == "" {
+		return ""
+	}
+	overrides := s.GetPaths().RunAsUserByWorkspace
+	if len(overrides) == 0 {
+		return ""
+	}
+	if v, ok := overrides[wsKey]; ok {
+		if clean, err := ValidateRunAsUser(v); err == nil && clean != "" {
+			return clean
+		}
+	}
+	canon := canonicalWorkspaceKey(wsKey)
+	if canon != "" && canon != wsKey {
+		if v, ok := overrides[canon]; ok {
+			if clean, err := ValidateRunAsUser(v); err == nil && clean != "" {
+				return clean
+			}
+		}
+	}
+	for k, v := range overrides {
+		if workspaceKeysMatch(k, wsKey) {
+			if clean, err := ValidateRunAsUser(v); err == nil && clean != "" {
+				return clean
+			}
+		}
+	}
+	return ""
+}
+
+// ResolveRunAsUser returns the effective global-only sudo -u user for wsKey,
+// or "" when workspace elevation is not enabled.
+func ResolveRunAsUser(global *Settings, wsKey string) string {
+	if global == nil {
+		return ""
+	}
+	return global.RunAsUserForWorkspace(wsKey)
+}
+
+// SetRunAsUserForWorkspace validates user and stores it under global
+// paths.runAsUserByWorkspace[wsKey]. Passing an empty string clears it.
+func (s *Settings) SetRunAsUserForWorkspace(wsKey, user string) error {
+	canonKey := canonicalWorkspaceKey(wsKey)
+	if canonKey == "" {
+		return errors.New("set runAsUser: workspace key is required")
+	}
+	cleanUser, err := ValidateRunAsUser(user)
+	if err != nil {
+		return err
+	}
+	if cleanUser == "" {
+		return s.ClearRunAsUserForWorkspace(wsKey)
+	}
+	return s.mutatePathsSection(func(m map[string]json.RawMessage) error {
+		overrides := make(map[string]string)
+		if raw, ok := m["runAsUserByWorkspace"]; ok && len(raw) > 0 {
+			if err := json.Unmarshal(raw, &overrides); err != nil {
+				return fmt.Errorf("parse paths.runAsUserByWorkspace: %w", err)
+			}
+		}
+		for existing := range overrides {
+			if existing != canonKey && workspaceKeysMatch(existing, canonKey) {
+				delete(overrides, existing)
+			}
+		}
+		overrides[canonKey] = cleanUser
+		encoded, err := json.Marshal(overrides)
+		if err != nil {
+			return fmt.Errorf("encode paths.runAsUserByWorkspace: %w", err)
+		}
+		m["runAsUserByWorkspace"] = encoded
+		return nil
+	})
+}
+
+// ClearRunAsUserForWorkspace removes any per-workspace sudo -u user matching
+// wsKey from paths.runAsUserByWorkspace, pruning empty maps and sections.
+func (s *Settings) ClearRunAsUserForWorkspace(wsKey string) error {
+	canonKey := canonicalWorkspaceKey(wsKey)
+	if canonKey == "" {
+		return nil
+	}
+	return s.mutatePathsSection(func(m map[string]json.RawMessage) error {
+		raw, ok := m["runAsUserByWorkspace"]
+		if !ok || len(raw) == 0 {
+			return nil
+		}
+		overrides := make(map[string]string)
+		if err := json.Unmarshal(raw, &overrides); err != nil {
+			return fmt.Errorf("parse paths.runAsUserByWorkspace: %w", err)
+		}
+		for existing := range overrides {
+			if workspaceKeysMatch(existing, canonKey) {
+				delete(overrides, existing)
+			}
+		}
+		if len(overrides) == 0 {
+			delete(m, "runAsUserByWorkspace")
+			return nil
+		}
+		encoded, err := json.Marshal(overrides)
+		if err != nil {
+			return fmt.Errorf("encode paths.runAsUserByWorkspace: %w", err)
+		}
+		m["runAsUserByWorkspace"] = encoded
+		return nil
+	})
 }
 
 func (s *Settings) mutatePathsSection(fn func(m map[string]json.RawMessage) error) error {

@@ -145,6 +145,25 @@ func (c *Client) RemoteAcceptSkew(ctx context.Context, id string) error {
 	return c.conn.Call(ctx, protocol.MethodRemoteAcceptSkew, protocol.RemoteIDParams{ID: id}, nil)
 }
 
+// RemoteDiscoverGCP lists GCE VM instances in a GCP project using the user's
+// standard GCP credentials (ADC, gcloud config, or stored OAuth account).
+func (c *Client) RemoteDiscoverGCP(ctx context.Context, p protocol.RemoteDiscoverGCPParams) (*protocol.RemoteDiscoverGCPResult, error) {
+	var out protocol.RemoteDiscoverGCPResult
+	if err := c.conn.Call(ctx, protocol.MethodRemoteDiscoverGCP, p, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// ProjectSetRunAs configures or clears per-workspace `sudo -u <user>` elevation.
+func (c *Client) ProjectSetRunAs(ctx context.Context, p protocol.ProjectSetRunAsParams) (*protocol.ProjectSetRunAsResult, error) {
+	var out protocol.ProjectSetRunAsResult
+	if err := c.conn.Call(ctx, protocol.MethodProjectSetRunAs, p, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
 // RemoteImportComputeINI imports GCP IAP host profiles from compute.ini text.
 func (c *Client) RemoteImportComputeINI(ctx context.Context, p protocol.RemoteImportComputeINIParams) (*protocol.RemoteImportComputeINIResult, error) {
 	var out protocol.RemoteImportComputeINIResult

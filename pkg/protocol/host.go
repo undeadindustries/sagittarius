@@ -345,6 +345,33 @@ type RemoteSaveParams struct {
 	CreateOnly bool `json:"createOnly,omitempty"`
 }
 
+// RemoteDiscoverGCPParams queries Google Compute Engine for VM instances in a
+// GCP project using the user's standard GCP credentials (ADC, gcloud, or OAuth).
+type RemoteDiscoverGCPParams struct {
+	Project         string `json:"project,omitempty"`
+	Account         string `json:"account,omitempty"`
+	CredentialsFile string `json:"credentialsFile,omitempty"`
+}
+
+// RemoteGCPInstance describes one GCE VM returned by remote/discoverGCP.
+type RemoteGCPInstance struct {
+	Name              string `json:"name"`
+	Zone              string `json:"zone"`
+	Project           string `json:"project"`
+	Status            string `json:"status,omitempty"`
+	MachineType       string `json:"machineType,omitempty"`
+	InternalIP        string `json:"internalIp,omitempty"`
+	ExternalIP        string `json:"externalIp,omitempty"`
+	AlreadyConfigured bool   `json:"alreadyConfigured,omitempty"`
+}
+
+// RemoteDiscoverGCPResult lists GCE instances discovered for IAP setup.
+type RemoteDiscoverGCPResult struct {
+	Project        string              `json:"project,omitempty"`
+	DefaultProject string              `json:"defaultProject,omitempty"`
+	Instances      []RemoteGCPInstance `json:"instances"`
+}
+
 // MaxComputeINIBytes bounds remote/importComputeIni payloads (256 KiB).
 const MaxComputeINIBytes = 256 * 1024
 

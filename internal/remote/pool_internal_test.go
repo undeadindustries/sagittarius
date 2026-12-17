@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -14,27 +15,27 @@ import (
 
 func TestHostSnapshotDeterministicPriorityAndTieBreak(t *testing.T) {
 	p := NewPool(PoolOptions{})
-	p.entries[poolKey("spark1", "/home/rob")] = &poolEntry{
+	p.entries[poolKey("spark1", "/home/rob", "")] = &poolEntry{
 		pool:   p,
 		hostID: "spark1",
 		root:   "/home/rob",
 		state:  StateReady,
 	}
-	p.entries[poolKey("spark1", "/home/rob/src")] = &poolEntry{
+	p.entries[poolKey("spark1", "/home/rob/src", "")] = &poolEntry{
 		pool:    p,
 		hostID:  "spark1",
 		root:    "/home/rob/src",
 		state:   StateDown,
 		lastErr: "connection refused",
 	}
-	p.entries[poolKey("5090s", "/srv/b")] = &poolEntry{
+	p.entries[poolKey("5090s", "/srv/b", "")] = &poolEntry{
 		pool:    p,
 		hostID:  "5090s",
 		root:    "/srv/b",
 		state:   StateDown,
 		lastErr: "err-b",
 	}
-	p.entries[poolKey("5090s", "/srv/a")] = &poolEntry{
+	p.entries[poolKey("5090s", "/srv/a", "")] = &poolEntry{
 		pool:    p,
 		hostID:  "5090s",
 		root:    "/srv/a",
@@ -75,7 +76,7 @@ func TestPoolCloseWakesSleepingReconnectLoopPromptly(t *testing.T) {
 	f := false
 	e := &poolEntry{
 		pool:     p,
-		key:      poolKey("spark1", "/home/rob/src"),
+		key:      poolKey("spark1", "/home/rob/src", ""),
 		hostID:   "spark1",
 		root:     "/home/rob/src",
 		profile:  config.RemoteHostProfile{SSH: "rob@spark1", ControlMaster: &f},
@@ -131,7 +132,7 @@ func TestReleaseEntryClosesClosedChAndWakesReconnectLoop(t *testing.T) {
 	f := false
 	e := &poolEntry{
 		pool:     p,
-		key:      poolKey("spark1", "/home/rob/src"),
+		key:      poolKey("spark1", "/home/rob/src", ""),
 		hostID:   "spark1",
 		root:     "/home/rob/src",
 		profile:  config.RemoteHostProfile{SSH: "rob@spark1", ControlMaster: &f},
@@ -207,7 +208,7 @@ func TestTryReconnectHostRecoversFromStateDown(t *testing.T) {
 	// Simulate an already-acquired entry that fell into StateDown after drop.
 	e := &poolEntry{
 		pool:     p,
-		key:      poolKey("spark1", "/home/rob/src"),
+		key:      poolKey("spark1", "/home/rob/src", ""),
 		hostID:   "spark1",
 		root:     "/home/rob/src",
 		profile:  config.RemoteHostProfile{SSH: "rob@spark1", ControlMaster: &f},
@@ -276,7 +277,7 @@ func TestEnsureConnectedEmitsReconnectingAndWakesSleepingLoop(t *testing.T) {
 	f := false
 	e := &poolEntry{
 		pool:         p,
-		key:          poolKey("devbox", "/srv/repo"),
+		key:          poolKey("devbox", "/srv/repo", ""),
 		hostID:       "devbox",
 		root:         "/srv/repo",
 		profile:      config.RemoteHostProfile{SSH: "dev@devbox", ControlMaster: &f},
@@ -328,5 +329,110 @@ func TestEnsureConnectedEmitsReconnectingAndWakesSleepingLoop(t *testing.T) {
 	case <-loopDone:
 	case <-time.After(2 * time.Second):
 		t.Fatal("reconnectLoop did not finish after wake")
+	}
+}
+
+func TestPoolKeyAndEvictWorkspace(t *testing.T) {
+	t.Parallel()
+
+	kDefault := poolKey("devbox", "/srv/app/", "")
+	kClean := poolKey("devbox", "/srv/app", "")
+	kUserA := poolKey("devbox", "/srv/app", "appuser")
+	kUserB := poolKey("devbox", "/srv/app", "root")
+	kOther := poolKey("devbox", "/srv/other", "appuser")
+
+	if kDefault != kClean {
+		t.Fatalf("poolKey trailing slash mismatch: %q vs %q", kDefault, kClean)
+	}
+	if kDefault == kUserA || kUserA == kUserB {
+		t.Fatalf("poolKey did not isolate runAsUser: default=%q userA=%q userB=%q", kDefault, kUserA, kUserB)
+	}
+
+	p := NewPool(PoolOptions{})
+	mkEntry := func(key, hostID, root, user string) *poolEntry {
+		e := &poolEntry{
+			pool:      p,
+			key:       key,
+			hostID:    hostID,
+			root:      CleanRemotePath(root),
+			runAsUser: user,
+			state:     StateReady,
+			closedCh:  make(chan struct{}),
+			refs:      1,
+		}
+		e.cond = sync.NewCond(&e.mu)
+		p.entries[key] = e
+		return e
+	}
+
+	eDefault := mkEntry(kDefault, "devbox", "/srv/app", "")
+	eUserA := mkEntry(kUserA, "devbox", "/srv/app", "appuser")
+	eOther := mkEntry(kOther, "devbox", "/srv/other", "appuser")
+
+	p.EvictWorkspace("devbox", "/srv/app/")
+
+	if !eDefault.isClosed() || !eUserA.isClosed() {
+		t.Fatal("expected EvictWorkspace to close all entries for (devbox, /srv/app)")
+	}
+	if eOther.isClosed() {
+		t.Fatal("EvictWorkspace must not close unrelated workspace /srv/other")
+	}
+	p.mu.Lock()
+	remaining := len(p.entries)
+	p.mu.Unlock()
+	if remaining != 1 {
+		t.Fatalf("remaining pool entries = %d, want 1", remaining)
+	}
+}
+
+func TestSSHStreamFormatError_SudoHint(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name      string
+		runAsUser string
+		stderr    string
+		wantHint  bool
+	}{
+		{
+			name:      "password required",
+			runAsUser: "www-data",
+			stderr:    "sudo: a password is required",
+			wantHint:  true,
+		},
+		{
+			name:      "not allowed to execute",
+			runAsUser: "appuser",
+			stderr:    "Sorry, user bob is not allowed to execute '/usr/local/bin/sagittarius proxy --root /srv' as appuser",
+			wantHint:  true,
+		},
+		{
+			name:      "ordinary ssh error without runAsUser",
+			runAsUser: "",
+			stderr:    "sudo: a password is required",
+			wantHint:  false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			rb := newRingBuffer(1024)
+			_, _ = rb.Write([]byte(tc.stderr))
+			st := &SSHStream{
+				stderr:    rb,
+				dest:      "bob@devbox",
+				runAsUser: tc.runAsUser,
+			}
+			formatted := st.FormatError(os.ErrClosed)
+			msg := formatted.Error()
+			hasHint := strings.Contains(msg, "NOPASSWD") && strings.Contains(msg, "ALL=("+tc.runAsUser+")")
+			if tc.wantHint && !hasHint {
+				t.Fatalf("FormatError = %q, want NOPASSWD sudoers hint", msg)
+			}
+			if !tc.wantHint && strings.Contains(msg, "NOPASSWD") {
+				t.Fatalf("FormatError = %q, unexpected NOPASSWD hint", msg)
+			}
+		})
 	}
 }

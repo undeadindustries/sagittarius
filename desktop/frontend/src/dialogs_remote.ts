@@ -11,12 +11,22 @@ import {
   binaryStatusOf,
   describeProvisionOutcome,
   describeTestResult,
+  extractPermissionDeniedInfo,
   findExistingHostForAlias,
+  isValidPosixUsername,
   type StatusTone,
 } from "./remote_status.ts";
 import { rpc } from "./rpc.ts";
-import type { RemoteBrowseResult, RemoteHostItem, RemoteTestResult } from "./types.ts";
+import type {
+  ProjectSetRunAsResult,
+  RemoteBrowseResult,
+  RemoteGCPInstance,
+  RemoteHostItem,
+  RemoteTestResult,
+} from "./types.ts";
 import type { WorkspaceController } from "./workspace.ts";
+
+export { extractPermissionDeniedInfo, isValidPosixUsername };
 
 /**
  * Per-host Test / Install progress. It lives outside the list render so a
@@ -142,7 +152,7 @@ function openRemoteHostModal(opts: RemoteHostModalOptions): void {
 
   const dlg = el("dialog", {
     className: "sag-dialog-prov shadow-lg",
-    attrs: { "aria-label": editing ? `Edit SSH Host ${editing.id}` : "Add SSH Host" },
+    attrs: { "aria-label": editing ? `Edit Remote Host ${editing.id}` : "Add Remote Host" },
   });
   document.body.appendChild(dlg);
   dlg.addEventListener("close", () => {
@@ -460,7 +470,7 @@ function openRemoteHostModal(opts: RemoteHostModalOptions): void {
     el("div", { className: "sag-prov-modal-title-wrap" }, [
       el("h3", {
         className: "h6 mb-0 fw-semibold",
-        text: editing ? `Edit SSH Host "${editing.id}"` : "Add SSH Host",
+        text: editing ? `Edit Remote Host "${editing.id}"` : "Add Remote Host",
       }),
     ]),
     closeBtn,
@@ -874,48 +884,30 @@ export async function renderRemoteHostsBody(
       });
     };
 
-    const iniFileInp = el("input", {
-      className: "d-none",
-      attrs: { type: "file", accept: ".ini,text/plain" },
-    });
-    iniFileInp.addEventListener("change", () => {
-      const file = iniFileInp.files?.[0];
-      iniFileInp.value = "";
-      if (!file) return;
-      void (async () => {
-        try {
-          const content = await file.text();
-          const res = await rpc.remoteImportComputeIni({ content, overwrite: false });
+    const openDiscoverModal = (): void => {
+      openDiscoverGCPModal({
+        onAdded: async (added) => {
           await ws.refreshLists();
-          const parts: string[] = [`Imported ${res.imported.length} GCP IAP host(s).`];
-          if (res.skipped && res.skipped.length > 0) {
-            parts.push(`Skipped ${res.skipped.length} existing.`);
-          }
-          if (res.warnings && res.warnings.length > 0) {
-            parts.push(`Warnings: ${res.warnings.join(" | ")}`);
-          }
-          await load(parts.join(" "), res.imported.length === 0 && (res.warnings?.length ?? 0) > 0);
-        } catch (e) {
-          await load(`Import compute.ini failed: ${formatError(e)}`, true);
-        }
-      })();
-    });
+          const noun = added.length === 1 ? "host" : "hosts";
+          await load(`Added ${added.length} Google Cloud IAP ${noun}.`);
+        },
+      });
+    };
 
     bodyEl.appendChild(
       el("div", { className: "sag-prov-header" }, [
         el("div", undefined, [
-          el("h3", { className: "sag-prov-title", text: "SSH Hosts" }),
+          el("h3", { className: "sag-prov-title", text: "Remote Hosts" }),
           el("p", {
             className: "sag-prov-subtitle",
             text: "Manage remote workspaces over OpenSSH or native Google Cloud IAP.",
           }),
         ]),
         el("div", { className: "sag-prov-header-actions d-flex gap-2" }, [
-          iniFileInp,
-          btn("Import compute.ini…", "btn btn-sm btn-outline-secondary", () => {
-            iniFileInp.click();
+          btn("Discover GCP VMs…", "btn btn-sm btn-outline-info", () => {
+            openDiscoverModal();
           }),
-          btn("+ Add SSH Host", "btn btn-sm btn-primary", () => {
+          btn("+ Add Remote Host", "btn btn-sm btn-primary", () => {
             openHostModal(null);
           }),
         ]),
@@ -933,14 +925,19 @@ export async function renderRemoteHostsBody(
 
     if (hosts.length === 0) {
       const emptyChildren: HTMLElement[] = [
-        el("div", { className: "fw-semibold mb-1", text: "No SSH hosts configured yet" }),
+        el("div", { className: "fw-semibold mb-1", text: "No remote hosts configured yet" }),
         el("p", {
           className: "small text-secondary mb-3",
-          text: "Run tools on a remote Linux or macOS machine over system OpenSSH while keeping your LLM API keys and turn loop on this machine.",
+          text: "Run tools on a remote Linux or macOS machine over OpenSSH or native Google Cloud IAP while keeping your LLM API keys and turn loop on this machine.",
         }),
-        btn("+ Add SSH Host", "btn btn-sm btn-primary", () => {
-          openHostModal(null);
-        }),
+        el("div", { className: "d-flex flex-wrap justify-content-center gap-2" }, [
+          btn("+ Add Remote Host", "btn btn-sm btn-primary", () => {
+            openHostModal(null);
+          }),
+          btn("Discover GCP VMs…", "btn btn-sm btn-outline-info", () => {
+            openDiscoverModal();
+          }),
+        ]),
       ];
       if (aliases.length > 0) {
         const quickChips = el("div", {
@@ -1078,6 +1075,663 @@ export async function renderRemoteHostsBody(
   await load();
 }
 
+/** Options for openDiscoverGCPModal. */
+export interface DiscoverGCPModalOptions {
+  /** Optional GCP project ID to prefill before listing VMs. */
+  initialProject?: string;
+  /** Runs after one or more selected VMs are saved as gcp-iap host profiles. */
+  onAdded: (added: RemoteHostItem[]) => void | Promise<void>;
+}
+
+const DUPLICATE_HOST_RE = /already exists|duplicate|conflict/i;
+
+const GCP_AUTH_GUIDANCE =
+  "Sign in with Google Cloud credentials first: run `gcloud auth application-default login`, or save a credentials JSON file with `sagittarius remote gcp-auth <account> --file <json>`.";
+
+function instanceSelectionKey(inst: Pick<RemoteGCPInstance, "project" | "zone" | "name">): string {
+  return `${inst.project}/${inst.zone}/${inst.name}`;
+}
+
+/**
+ * Opens a stacked modal that discovers Google Compute Engine VMs in a GCP
+ * project using standard ADC / gcloud / stored OAuth credentials and adds
+ * selected VMs as native `gcp-iap` remote host profiles.
+ */
+export function openDiscoverGCPModal(opts: DiscoverGCPModalOptions): void {
+  const dlg = el("dialog", {
+    className: "sag-dialog-prov shadow-lg",
+    attrs: { "aria-label": "Discover Google Cloud VMs" },
+  });
+  document.body.appendChild(dlg);
+  dlg.addEventListener("close", () => {
+    dlg.remove();
+  });
+
+  const inputCls =
+    "form-control form-control-sm bg-black text-light border-secondary font-monospace";
+  const projectInp = el("input", {
+    id: "gcp-discover-project",
+    className: inputCls,
+    attrs: {
+      type: "text",
+      value: opts.initialProject?.trim() ?? "",
+      placeholder: "my-gcp-project-id",
+    },
+  });
+  const accountInp = el("input", {
+    id: "gcp-discover-account",
+    className: inputCls,
+    attrs: {
+      type: "text",
+      placeholder: "you@company.com (optional Google account)",
+    },
+  });
+  const credFileInp = el("input", {
+    id: "gcp-discover-credfile",
+    className: inputCls,
+    attrs: {
+      type: "text",
+      placeholder: "optional path to credentials / ADC JSON file",
+    },
+  });
+
+  const errEl = el("div", {
+    className: "alert alert-danger py-2 px-3 small mb-3 pre-wrap",
+    attrs: { role: "alert" },
+  });
+  errEl.hidden = true;
+
+  const setError = (msg: string, includeAuthHint = false): void => {
+    clearNode(errEl);
+    if (!msg) {
+      errEl.hidden = true;
+      return;
+    }
+    errEl.hidden = false;
+    errEl.appendChild(el("div", { text: msg }));
+    if (includeAuthHint) {
+      errEl.appendChild(el("div", { className: "mt-1 text-light opacity-75", text: GCP_AUTH_GUIDANCE }));
+    }
+  };
+
+  let instances: RemoteGCPInstance[] = [];
+  const selectedKeys = new Set<string>();
+  const rowCheckboxes = new Map<string, HTMLInputElement>();
+  let loading = false;
+  let saving = false;
+
+  const toolbarEl = el("div", {
+    className: "d-flex flex-wrap align-items-center justify-content-between gap-2 mb-2",
+  });
+  toolbarEl.hidden = true;
+  const countLabel = el("span", { className: "small text-secondary" });
+  const listEl = el("div", { className: "list-group sag-gcp-vm-list mb-2" });
+  const footerStatusEl = el("span", { className: "small text-secondary" });
+
+  const closeBtn = btn(
+    "Close (Esc)",
+    "btn btn-sm btn-outline-secondary py-0",
+    () => {
+      if (!saving) dlg.close();
+    },
+    { "aria-label": "Close Discover GCP VMs modal" },
+  );
+  const cancelBtn = btn("Cancel", "btn btn-sm btn-outline-secondary", () => {
+    if (!saving) dlg.close();
+  });
+  const listBtn = btn("List VMs", "btn btn-sm btn-outline-light text-nowrap", () => {
+    void discover(false);
+  });
+  const addBtn = btn("Add Selected (0)", "btn btn-sm btn-primary", () => {
+    void addSelected();
+  });
+  addBtn.disabled = true;
+
+  const syncSelectionUI = (): void => {
+    const count = selectedKeys.size;
+    addBtn.textContent = saving ? "Adding..." : `Add Selected (${count})`;
+    addBtn.disabled = saving || loading || count === 0;
+    footerStatusEl.textContent =
+      count > 0 ? `${count} ${count === 1 ? "VM" : "VMs"} selected` : "";
+  };
+
+  const selectRunningBtn = btn("Select Running", "btn btn-sm btn-outline-secondary py-0", () => {
+    for (const inst of instances) {
+      if (inst.alreadyConfigured) continue;
+      const key = instanceSelectionKey(inst);
+      const isRunning = (inst.status ?? "").toUpperCase() === "RUNNING";
+      if (isRunning) {
+        selectedKeys.add(key);
+        const cb = rowCheckboxes.get(key);
+        if (cb) cb.checked = true;
+      }
+    }
+    syncSelectionUI();
+  });
+
+  const clearSelBtn = btn("Clear", "btn btn-sm btn-outline-secondary py-0", () => {
+    selectedKeys.clear();
+    for (const cb of rowCheckboxes.values()) {
+      cb.checked = false;
+    }
+    syncSelectionUI();
+  });
+
+  toolbarEl.append(
+    countLabel,
+    el("div", { className: "d-flex gap-1" }, [selectRunningBtn, clearSelBtn]),
+  );
+
+  const renderInstances = (resolvedProject: string): void => {
+    clearNode(listEl);
+    rowCheckboxes.clear();
+    const validKeys = new Set<string>();
+    for (const inst of instances) {
+      if (!inst.alreadyConfigured) validKeys.add(instanceSelectionKey(inst));
+    }
+    for (const k of [...selectedKeys]) {
+      if (!validKeys.has(k)) selectedKeys.delete(k);
+    }
+
+    if (instances.length === 0) {
+      toolbarEl.hidden = true;
+      const msg = resolvedProject
+        ? `No Compute Engine VMs found in project "${resolvedProject}".`
+        : "Enter a GCP Project ID above and click List VMs.";
+      listEl.appendChild(
+        el("div", {
+          className: "list-group-item bg-dark text-secondary border-secondary small py-3 text-center",
+          text: msg,
+        }),
+      );
+      syncSelectionUI();
+      return;
+    }
+
+    toolbarEl.hidden = false;
+    const alreadyCount = instances.filter((i) => i.alreadyConfigured).length;
+    const selectableCount = instances.length - alreadyCount;
+    countLabel.textContent =
+      alreadyCount > 0
+        ? `${instances.length} VMs found (${selectableCount} selectable · ${alreadyCount} already added)`
+        : `${instances.length} ${instances.length === 1 ? "VM" : "VMs"} found`;
+
+    for (const inst of instances) {
+      const key = instanceSelectionKey(inst);
+      const isAlready = Boolean(inst.alreadyConfigured);
+      const isRunning = (inst.status ?? "").toUpperCase() === "RUNNING";
+      const cb = el("input", {
+        className: "form-check-input mt-0 flex-shrink-0",
+        attrs: {
+          type: "checkbox",
+          ...(isAlready ? { disabled: "disabled" } : {}),
+          "aria-label": `Select VM ${inst.name} in ${inst.zone}`,
+        },
+      });
+      cb.checked = !isAlready && selectedKeys.has(key);
+      cb.addEventListener("change", () => {
+        if (cb.checked) selectedKeys.add(key);
+        else selectedKeys.delete(key);
+        syncSelectionUI();
+      });
+      rowCheckboxes.set(key, cb);
+
+      const metaParts: string[] = [inst.zone];
+      if (inst.machineType) metaParts.push(inst.machineType);
+      if (inst.internalIp) metaParts.push(inst.internalIp);
+
+      const badges: HTMLElement[] = [];
+      if (inst.status) {
+        badges.push(
+          el("span", {
+            className: isRunning ? "badge text-bg-success" : "badge text-bg-secondary",
+            text: inst.status,
+          }),
+        );
+      }
+      if (isAlready) {
+        badges.push(el("span", { className: "badge text-bg-secondary", text: "Already added" }));
+      }
+
+      const row = el(
+        "label",
+        {
+          className:
+            "list-group-item bg-dark text-light border-secondary d-flex align-items-center gap-2 py-2",
+        },
+        [
+          cb,
+          el("div", { className: "min-w-0 flex-grow-1" }, [
+            el("div", { className: "d-flex align-items-center gap-2 flex-wrap" }, [
+              el("span", { className: "fw-semibold font-monospace small", text: inst.name }),
+              ...badges,
+            ]),
+            el("div", {
+              className: "small text-secondary font-monospace text-truncate",
+              text: metaParts.join(" · "),
+            }),
+          ]),
+        ],
+      );
+      listEl.appendChild(row);
+    }
+    syncSelectionUI();
+  };
+
+  let discoverSeq = 0;
+  const discover = async (isInitial: boolean): Promise<void> => {
+    const seq = ++discoverSeq;
+    const project = projectInp.value.trim();
+    const account = accountInp.value.trim();
+    const credentialsFile = credFileInp.value.trim();
+
+    if (!isInitial && !project) {
+      setError("Enter a GCP Project ID to list Compute Engine VMs.");
+      projectInp.focus();
+      return;
+    }
+
+    loading = true;
+    listBtn.disabled = true;
+    listBtn.textContent = "Listing...";
+    setError("");
+    clearNode(listEl);
+    listEl.appendChild(
+      el("div", {
+        className: "list-group-item bg-dark text-secondary border-secondary small py-3 text-center",
+        attrs: { role: "status" },
+        text: project ? `Listing VMs in ${project}...` : "Checking default Google Cloud project...",
+      }),
+    );
+    syncSelectionUI();
+
+    try {
+      const res = await rpc.remoteDiscoverGCP({
+        ...(project ? { project } : {}),
+        ...(account ? { account } : {}),
+        ...(credentialsFile ? { credentialsFile } : {}),
+      });
+      if (seq !== discoverSeq) return;
+      const resolved = (res.project || res.defaultProject || project).trim();
+      if (!projectInp.value.trim() && resolved) {
+        projectInp.value = resolved;
+      }
+      instances = res.instances ?? [];
+      selectedKeys.clear();
+      renderInstances(resolved);
+    } catch (e) {
+      if (seq !== discoverSeq) return;
+      instances = [];
+      selectedKeys.clear();
+      clearNode(listEl);
+      toolbarEl.hidden = true;
+      setError(formatError(e), true);
+      listEl.appendChild(
+        el("div", {
+          className: "list-group-item bg-dark text-secondary border-secondary small py-3 text-center",
+          text: "Could not list VMs. Check your project ID and Google Cloud credentials above.",
+        }),
+      );
+      syncSelectionUI();
+    } finally {
+      if (seq === discoverSeq) {
+        loading = false;
+        listBtn.disabled = false;
+        listBtn.textContent = "List VMs";
+        syncSelectionUI();
+      }
+    }
+  };
+
+  const addSelected = async (): Promise<void> => {
+    if (saving || selectedKeys.size === 0) return;
+    const chosen = instances.filter(
+      (i) => !i.alreadyConfigured && selectedKeys.has(instanceSelectionKey(i)),
+    );
+    if (chosen.length === 0) return;
+
+    const account = accountInp.value.trim();
+    const credentialsFile = credFileInp.value.trim();
+    saving = true;
+    listBtn.disabled = true;
+    cancelBtn.disabled = true;
+    closeBtn.disabled = true;
+    setError("");
+    syncSelectionUI();
+
+    const added: RemoteHostItem[] = [];
+    const errors: string[] = [];
+
+    for (const inst of chosen) {
+      const buildParams = (id: string) => ({
+        id,
+        transport: "gcp-iap" as const,
+        ssh: "",
+        iap: {
+          project: inst.project,
+          zone: inst.zone,
+          instance: inst.name,
+          ...(account ? { account } : {}),
+          ...(credentialsFile ? { credentialsFile } : {}),
+        },
+        createOnly: true,
+      });
+      try {
+        const saved = await rpc.remoteSave(buildParams(inst.name));
+        added.push(saved);
+        inst.alreadyConfigured = true;
+        selectedKeys.delete(instanceSelectionKey(inst));
+      } catch (firstErr) {
+        const firstMsg = formatError(firstErr);
+        if (DUPLICATE_HOST_RE.test(firstMsg) && inst.zone) {
+          try {
+            const saved = await rpc.remoteSave(buildParams(`${inst.name}-${inst.zone}`));
+            added.push(saved);
+            inst.alreadyConfigured = true;
+            selectedKeys.delete(instanceSelectionKey(inst));
+            continue;
+          } catch (retryErr) {
+            errors.push(`${inst.name} (${inst.zone}): ${formatError(retryErr)}`);
+            continue;
+          }
+        }
+        errors.push(`${inst.name} (${inst.zone}): ${firstMsg}`);
+      }
+    }
+
+    saving = false;
+    listBtn.disabled = false;
+    cancelBtn.disabled = false;
+    closeBtn.disabled = false;
+
+    if (errors.length === 0 && added.length > 0) {
+      dlg.close();
+      await opts.onAdded(added);
+      return;
+    }
+
+    if (added.length > 0) {
+      await opts.onAdded(added);
+    }
+    renderInstances(projectInp.value.trim());
+    if (errors.length > 0) {
+      setError(`Some VMs could not be added:\n${errors.join("\n")}`);
+    }
+  };
+
+  dlg.addEventListener("cancel", (ev) => {
+    if (saving) ev.preventDefault();
+  });
+  dlg.addEventListener("click", (ev) => {
+    if (ev.target === dlg && !saving) dlg.close();
+  });
+
+  const credDetails = el("details", { className: "mb-3" }, [
+    el("summary", {
+      className: "small text-secondary mb-2",
+      text: "Optional GCP Account / Credentials",
+    }),
+    el("div", { className: "row g-2 mt-1" }, [
+      el("div", { className: "col-12 col-md-5" }, [
+        el("label", {
+          className: "form-label small mb-1",
+          text: "Google Account",
+          attrs: { for: "gcp-discover-account" },
+        }),
+        accountInp,
+      ]),
+      el("div", { className: "col-12 col-md-7" }, [
+        el("label", {
+          className: "form-label small mb-1",
+          text: "Credentials / ADC JSON File",
+          attrs: { for: "gcp-discover-credfile" },
+        }),
+        credFileInp,
+      ]),
+    ]),
+    el("div", {
+      className: "form-text text-secondary small mt-1",
+      text: "Leave blank to use Application Default Credentials or gcloud CLI login.",
+    }),
+  ]);
+
+  const headEl = el("div", { className: "sag-prov-modal-head" }, [
+    el("div", { className: "sag-prov-modal-title-wrap" }, [
+      el("h3", { className: "h6 mb-0 fw-semibold", text: "Discover Google Cloud VMs" }),
+    ]),
+    closeBtn,
+  ]);
+
+  const bodyEl = el("div", { className: "sag-prov-modal-body" }, [
+    errEl,
+    el("div", { className: "mb-2" }, [
+      el("label", {
+        className: "form-label small mb-1",
+        text: "GCP Project ID",
+        attrs: { for: "gcp-discover-project" },
+      }),
+      el("div", { className: "d-flex gap-2" }, [projectInp, listBtn]),
+    ]),
+    credDetails,
+    toolbarEl,
+    listEl,
+  ]);
+
+  bodyEl.addEventListener("keydown", (ev) => {
+    if (
+      ev.key === "Enter" &&
+      ev.target instanceof HTMLInputElement &&
+      ev.target.type !== "checkbox" &&
+      !ev.defaultPrevented
+    ) {
+      ev.preventDefault();
+      void discover(false);
+    }
+  });
+
+  const footerEl = el("div", { className: "sag-prov-modal-footer" }, [
+    el("div", { className: "d-flex align-items-center gap-2" }, [footerStatusEl]),
+    el("div", { className: "d-flex align-items-center gap-2" }, [cancelBtn, addBtn]),
+  ]);
+
+  dlg.append(headEl, bodyEl, footerEl);
+  dlg.showModal();
+  requestAnimationFrame(() => projectInp.focus());
+  void discover(true);
+}
+
+/** Options for openRunAsUserModal. */
+export interface RunAsUserModalOptions {
+  /** Workspace directory root path. */
+  root: string;
+  /** Remote host ID, or empty/omitted for local workspaces. */
+  hostId?: string;
+  /** Optional display label for the remote host. */
+  hostLabel?: string;
+  /** Currently configured sudo -u target user, if elevated. */
+  currentUser?: string;
+  /** Optional suggested POSIX username from a PermissionErrorData payload. */
+  suggestedUser?: string;
+  /** Called after project/setRunAs succeeds so the caller can refresh and reconnect. */
+  onUpdated: (res: ProjectSetRunAsResult) => void | Promise<void>;
+}
+
+/**
+ * Opens a stacked modal to configure, update, or disable per-workspace
+ * `sudo -u <user>` elevation for a local or remote Unix workspace.
+ */
+export function openRunAsUserModal(opts: RunAsUserModalOptions): void {
+  const hostId = opts.hostId?.trim() ?? "";
+  const currentUser = opts.currentUser?.trim() ?? "";
+  const initialUser = opts.suggestedUser?.trim() || currentUser;
+
+  const dlg = el("dialog", {
+    className: "sag-dialog-prov shadow-lg",
+    attrs: { "aria-label": "Run Workspace as User (sudo -u)" },
+  });
+  document.body.appendChild(dlg);
+  dlg.addEventListener("close", () => {
+    dlg.remove();
+  });
+
+  const errEl = el("div", {
+    className: "alert alert-danger py-2 px-3 small mb-3 pre-wrap",
+    attrs: { role: "alert" },
+  });
+  errEl.hidden = true;
+  const setErr = (msg: string): void => {
+    errEl.textContent = msg;
+    errEl.hidden = !msg;
+  };
+
+  const userInp = el("input", {
+    id: "run-as-user-input",
+    className: "form-control form-control-sm bg-black text-light border-secondary font-monospace",
+    attrs: {
+      type: "text",
+      value: initialUser,
+      placeholder: "e.g. www-data",
+      autocomplete: "off",
+    },
+  });
+
+  let submitting = false;
+  const closeBtn = btn(
+    "Close (Esc)",
+    "btn btn-sm btn-outline-secondary py-0",
+    () => {
+      if (!submitting) dlg.close();
+    },
+    { "aria-label": "Close Run as user modal" },
+  );
+  const cancelBtn = btn("Cancel", "btn btn-sm btn-outline-secondary", () => {
+    if (!submitting) dlg.close();
+  });
+  const applyBtn = btn("Apply & Reconnect", "btn btn-sm btn-primary", () => {
+    void submit(userInp.value.trim(), false);
+  });
+  const disableBtn = currentUser
+    ? btn("Disable sudo -u", "btn btn-sm btn-outline-warning", () => {
+        void submit("", true);
+      })
+    : null;
+
+  const setBusy = (busy: boolean, disabling: boolean): void => {
+    submitting = busy;
+    applyBtn.disabled = busy;
+    applyBtn.textContent = busy && !disabling ? "Applying..." : "Apply & Reconnect";
+    if (disableBtn) {
+      disableBtn.disabled = busy;
+      disableBtn.textContent = busy && disabling ? "Disabling..." : "Disable sudo -u";
+    }
+    cancelBtn.disabled = busy;
+    closeBtn.disabled = busy;
+  };
+
+  const submit = async (targetUser: string, disabling: boolean): Promise<void> => {
+    if (submitting) return;
+    if (!disabling) {
+      if (!targetUser || !isValidPosixUsername(targetUser)) {
+        setErr(
+          "Enter a valid POSIX username (lowercase a-z or _, followed by a-z, 0-9, _, or -, up to 32 characters).",
+        );
+        userInp.focus();
+        return;
+      }
+    }
+    setErr("");
+    setBusy(true, disabling);
+    try {
+      const res = await rpc.projectSetRunAs({
+        root: opts.root,
+        ...(hostId ? { hostId } : {}),
+        user: disabling ? "" : targetUser,
+      });
+      dlg.close();
+      await opts.onUpdated(res);
+    } catch (e) {
+      setErr(formatError(e));
+      setBusy(false, false);
+    }
+  };
+
+  userInp.addEventListener("keydown", (ev) => {
+    if (ev.key === "Enter" && !ev.defaultPrevented) {
+      ev.preventDefault();
+      void submit(userInp.value.trim(), false);
+    }
+  });
+  dlg.addEventListener("cancel", (ev) => {
+    if (submitting) ev.preventDefault();
+  });
+  dlg.addEventListener("click", (ev) => {
+    if (ev.target === dlg && !submitting) dlg.close();
+  });
+
+  const targetBadges: HTMLElement[] = [
+    el("span", {
+      className: hostId ? "badge text-bg-info text-dark" : "badge text-bg-secondary",
+      text: hostId ? opts.hostLabel || hostId : "Local",
+    }),
+  ];
+  if (currentUser) {
+    targetBadges.push(
+      el("span", {
+        className: "badge text-bg-warning text-dark font-monospace",
+        text: `sudo -u ${currentUser}`,
+      }),
+    );
+  }
+
+  const headEl = el("div", { className: "sag-prov-modal-head" }, [
+    el("div", { className: "sag-prov-modal-title-wrap" }, [
+      el("h3", { className: "h6 mb-0 fw-semibold", text: "Run Workspace as User (sudo -u)" }),
+    ]),
+    closeBtn,
+  ]);
+
+  const bodyEl = el("div", { className: "sag-prov-modal-body" }, [
+    errEl,
+    el("div", { className: "sag-inline-panel mb-3" }, [
+      el("div", { className: "d-flex align-items-center gap-2 flex-wrap mb-1" }, targetBadges),
+      el("div", {
+        className: "small font-monospace text-light text-break",
+        text: opts.root,
+      }),
+    ]),
+    el("p", { className: "small text-secondary mb-3" }, [
+      "Runs this workspace's file operations, ",
+      el("code", { text: ".sagittarius" }),
+      " setup, and shell commands as another user via ",
+      el("code", { text: "sudo -n -u <user>" }),
+      " (requires NOPASSWD sudoers permission).",
+    ]),
+    el("div", { className: "mb-2" }, [
+      el("label", {
+        className: "form-label small mb-1",
+        text: "Target POSIX Username",
+        attrs: { for: "run-as-user-input" },
+      }),
+      userInp,
+      el("div", {
+        className: "form-text text-secondary small",
+        text: "Stored in global settings only so project repos cannot escalate themselves.",
+      }),
+    ]),
+  ]);
+
+  const footerEl = el("div", { className: "sag-prov-modal-footer" }, [
+    el("div", { className: "d-flex align-items-center gap-2" }, [
+      ...(disableBtn ? [disableBtn] : []),
+    ]),
+    el("div", { className: "d-flex align-items-center gap-2" }, [cancelBtn, applyBtn]),
+  ]);
+
+  dlg.append(headEl, bodyEl, footerEl);
+  dlg.showModal();
+  requestAnimationFrame(() => userInp.focus());
+}
+
 /** Provisioning policies offered in the host form, in display order. */
 const PROVISIONING_CHOICES: ReadonlyArray<readonly [string, string]> = [
   ["ask", "Ask before installing or updating (default)"],
@@ -1137,6 +1791,8 @@ export function renderInlineAddHostForm(opts: InlineAddHostOptions): HTMLElement
       className: mono ? `${inputCls} font-monospace` : inputCls,
       attrs: { type, placeholder },
     });
+  let transportMode: "ssh" | "gcp-iap" = "ssh";
+
   const sshInp = field("inline-host-ssh", "user@hostname or ~/.ssh/config alias");
   sshInp.setAttribute("list", "inline-host-aliases");
   const aliasList = el(
@@ -1144,7 +1800,11 @@ export function renderInlineAddHostForm(opts: InlineAddHostOptions): HTMLElement
     { id: "inline-host-aliases" },
     opts.aliases.map((a) => el("option", { attrs: { value: a } })),
   );
-  const idInp = field("inline-host-id", "optional, taken from the SSH host");
+  const iapProjectInp = field("inline-iap-project", "my-gcp-project-id");
+  const iapInstanceInp = field("inline-iap-instance", "gce-vm-name");
+  const iapZoneInp = field("inline-iap-zone", "us-central1-a (optional, auto-detected)");
+  const iapSshUserInp = field("inline-iap-ssh-user", "optional POSIX user override");
+  const idInp = field("inline-host-id", "optional, derived from host or instance");
   const portInp = field("inline-host-port", "22", "number");
   const labelInp = field("inline-host-label", "optional display name", "text", false);
   const rootInp = field("inline-host-root", "/home/you/projects (optional)");
@@ -1190,6 +1850,7 @@ export function renderInlineAddHostForm(opts: InlineAddHostOptions): HTMLElement
 
   const showError = (msg: string): void => {
     clearNode(errBox);
+    if (!msg) return;
     errBox.appendChild(el("div", { className: "alert alert-danger py-2 small mb-2", text: msg }));
   };
 
@@ -1199,20 +1860,49 @@ export function renderInlineAddHostForm(opts: InlineAddHostOptions): HTMLElement
   });
   const save = async (): Promise<void> => {
     if (saving) return;
+    const isIAP = transportMode === "gcp-iap";
     const ssh = sshInp.value.trim();
-    if (!ssh) {
+    const project = iapProjectInp.value.trim();
+    const instance = iapInstanceInp.value.trim();
+    const zone = iapZoneInp.value.trim();
+    const sshUser = iapSshUserInp.value.trim();
+
+    if (isIAP) {
+      if (!project) {
+        showError("Enter a GCP Project ID for Google Cloud IAP.");
+        iapProjectInp.focus();
+        return;
+      }
+      if (!instance) {
+        showError("Enter a GCE VM Instance name for Google Cloud IAP.");
+        iapInstanceInp.focus();
+        return;
+      }
+    } else if (!ssh) {
       showError("Enter an SSH destination or a host alias.");
       sshInp.focus();
       return;
     }
     const parsedPort = Number.parseInt(portInp.value.trim(), 10);
     const port = Number.isFinite(parsedPort) && parsedPort > 0 ? parsedPort : undefined;
+    showError("");
     saving = true;
     saveBtn.disabled = true;
     try {
       const saved = await rpc.remoteSave({
         id: idInp.value.trim(),
-        ssh,
+        transport: isIAP ? "gcp-iap" : "ssh",
+        ssh: isIAP ? "" : ssh,
+        ...(isIAP
+          ? {
+              iap: {
+                project,
+                instance,
+                ...(zone ? { zone } : {}),
+                ...(sshUser ? { sshUser } : {}),
+              },
+            }
+          : {}),
         ...(port !== undefined ? { port } : {}),
         label: labelInp.value.trim(),
         defaultRoot: rootInp.value.trim(),
@@ -1234,15 +1924,95 @@ export function renderInlineAddHostForm(opts: InlineAddHostOptions): HTMLElement
       input,
     ]);
 
-  const panel = el("div", { className: "sag-inline-panel mb-2" }, [
-    el("div", { className: "small fw-semibold text-info mb-2", text: "Add SSH Host" }),
-    errBox,
-    chips,
+  const sshSection = el("div", undefined, [
+    ...(chips.childNodes.length > 0 ? [chips] : []),
     aliasList,
+    el("div", { className: "mb-2" }, [
+      el("label", {
+        className: "form-label small mb-1",
+        text: "SSH Host / Alias",
+        attrs: { for: "inline-host-ssh" },
+      }),
+      sshInp,
+    ]),
+  ]);
+
+  const discoverBtn = btn("Discover GCP VMs…", "btn btn-sm btn-outline-info", () => {
+    openDiscoverGCPModal({
+      ...(iapProjectInp.value.trim() ? { initialProject: iapProjectInp.value.trim() } : {}),
+      onAdded: async (added) => {
+        const first = added[0];
+        if (first) {
+          await opts.onSaved(first);
+        }
+      },
+    });
+  });
+
+  const iapSection = el("div", undefined, [
+    el("div", { className: "d-flex justify-content-between align-items-center mb-2" }, [
+      el("span", { className: "small text-secondary", text: "Native Google Cloud IAP tunnel" }),
+      discoverBtn,
+    ]),
     el("div", { className: "row g-2 mb-2" }, [
-      col("col-12 col-md-6", "SSH Host / Alias", "inline-host-ssh", sshInp),
-      col("col-8 col-md-4", "Profile ID", "inline-host-id", idInp),
-      col("col-4 col-md-2", "Port", "inline-host-port", portInp),
+      col("col-12 col-md-6", "GCP Project", "inline-iap-project", iapProjectInp),
+      col("col-12 col-md-6", "Instance Name", "inline-iap-instance", iapInstanceInp),
+    ]),
+    el("div", { className: "row g-2 mb-2" }, [
+      col("col-12 col-md-6", "Zone (optional)", "inline-iap-zone", iapZoneInp),
+      col("col-12 col-md-6", "SSH User (optional)", "inline-iap-ssh-user", iapSshUserInp),
+    ]),
+  ]);
+
+  const sshToggleBtn = btn(
+    "OpenSSH",
+    "btn btn-sm btn-primary",
+    () => {
+      setTransport("ssh");
+    },
+    { id: "inline-transport-ssh", "aria-pressed": "true" },
+  );
+  const iapToggleBtn = btn(
+    "Google Cloud IAP",
+    "btn btn-sm btn-outline-secondary",
+    () => {
+      setTransport("gcp-iap");
+    },
+    { id: "inline-transport-iap", "aria-pressed": "false" },
+  );
+
+  const setTransport = (next: "ssh" | "gcp-iap"): void => {
+    transportMode = next;
+    const isIAP = next === "gcp-iap";
+    sshSection.hidden = isIAP;
+    iapSection.hidden = !isIAP;
+    sshToggleBtn.className = isIAP ? "btn btn-sm btn-outline-secondary" : "btn btn-sm btn-primary";
+    iapToggleBtn.className = isIAP ? "btn btn-sm btn-primary" : "btn btn-sm btn-outline-secondary";
+    sshToggleBtn.setAttribute("aria-pressed", isIAP ? "false" : "true");
+    iapToggleBtn.setAttribute("aria-pressed", isIAP ? "true" : "false");
+    showError("");
+  };
+  setTransport("ssh");
+
+  const panel = el("div", { className: "sag-inline-panel mb-2" }, [
+    el("div", { className: "small fw-semibold text-info mb-2", text: "Add Remote Host" }),
+    errBox,
+    el("div", { className: "mb-2" }, [
+      el("div", { className: "form-label small mb-1", text: "Connection Type" }),
+      el(
+        "div",
+        {
+          className: "btn-group btn-group-sm",
+          attrs: { role: "group", "aria-label": "Connection Type" },
+        },
+        [sshToggleBtn, iapToggleBtn],
+      ),
+    ]),
+    sshSection,
+    iapSection,
+    el("div", { className: "row g-2 mb-2" }, [
+      col("col-8 col-md-8", "Profile ID", "inline-host-id", idInp),
+      col("col-4 col-md-4", "Port", "inline-host-port", portInp),
     ]),
     el("div", { className: "row g-2 mb-2" }, [
       col("col-12 col-md-5", "Display Label", "inline-host-label", labelInp),
@@ -1425,7 +2195,7 @@ export async function renderRemoteBrowseBody(
     bodyEl.append(
       el("p", {
         className: "small text-secondary mb-2",
-        text: "No SSH hosts yet. Add one to browse its folders.",
+        text: "No remote hosts yet. Add an OpenSSH or Google Cloud IAP host to browse its folders.",
       }),
       renderInlineAddHostForm({ aliases, existingHosts: hosts, onSaved: reopenWith }),
     );

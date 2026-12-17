@@ -94,6 +94,15 @@ to later phases — see [Deferred commands](#deferred-commands).
   and `recommend` (whether the agent should suggest an answer) — see
   `/settings`.
 
+### `/sudo`
+
+- **Description:** Configure, inspect, or disable per-workspace `sudo -u <user>` elevation for local or remote Unix workspaces owned by another account (such as `www-data`).
+- **Usage:**
+  - `/sudo`: Show whether `sudo -u` elevation is active for the current workspace.
+  - `/sudo <user>`: Run this workspace's file operations, `.sagittarius` setup, and shell commands as `<user>` via `sudo -n -u <user>` (requires `NOPASSWD` sudoers permission for `<user>`).
+  - `/sudo off`: Disable elevation and return to your login user.
+- **Security:** Elevation is saved only in client global `~/.sagittarius/settings.json` and is never honored from `<repo>/.sagittarius/settings.json`. See [remote.md](../remote.md#per-workspace-elevation-sudo--u-user).
+
 ### `/update`
 
 - **Description:** Check for and install Sagittarius updates.
@@ -1185,7 +1194,7 @@ Implemented: `/about`, `/agent`, `/ask`, `/chat`, `/clear`, `/compress`,
 `/mode` (show, switch), `/modes` (override, clear headlessly), `/model`, `/models`, `/mouse`, `/plan`, `/proceed`, `/reasoning`,
 `/resume`, `/screen` (fullscreen, inline), `/settings` (curated browser), `/skills` (list, reload), `/agents`
 (list, reload), `/stats`, `/subagents` (show, set, clear, reset headlessly),
-`/system-prompt`, `/theme`, `/tools` (list, desc,
+`/system-prompt`, `/sudo`, `/theme`, `/tools` (list, desc,
 enable/disable), `/undo`, `activate_skill` tool, `ask_user` tool, `save_memory` tool,
 `run_script` tool (opt-in via `sagittarius.scriptToolEnabled`), `task` and
 `code_task` tools (opt-in via `sagittarius.subagents.research.enabled` and

@@ -463,3 +463,95 @@ func TestReadAttachmentBlocksClassifiesAllFileKinds(t *testing.T) {
 		t.Fatalf("block[3] (bin) = %+v", blocks[3])
 	}
 }
+
+func TestRemoteDiscoverGCPAndProjectSetRunAs(t *testing.T) {
+	t.Parallel()
+
+	t.Run("RemoteDiscoverGCP forwards params and returns instances", func(t *testing.T) {
+		t.Parallel()
+		var gotParams protocol.RemoteDiscoverGCPParams
+		want := protocol.RemoteDiscoverGCPResult{
+			Project:        "my-proj",
+			DefaultProject: "my-proj",
+			Instances: []protocol.RemoteGCPInstance{
+				{
+					Name:              "vm-1",
+					Zone:              "us-central1-a",
+					Project:           "my-proj",
+					Status:            "RUNNING",
+					MachineType:       "e2-standard-4",
+					InternalIP:        "10.0.0.2",
+					AlreadyConfigured: false,
+				},
+			},
+		}
+		ctx, svc := newOpsFixture(t, protocol.MethodRemoteDiscoverGCP, func(_ context.Context, raw json.RawMessage) (any, error) {
+			if err := json.Unmarshal(raw, &gotParams); err != nil {
+				return nil, err
+			}
+			return want, nil
+		})
+		res, err := svc.RemoteDiscoverGCP(ctx, protocol.RemoteDiscoverGCPParams{
+			Project: "my-proj",
+			Account: "alice@example.com",
+		})
+		if err != nil {
+			t.Fatalf("RemoteDiscoverGCP: %v", err)
+		}
+		if gotParams.Project != "my-proj" || gotParams.Account != "alice@example.com" {
+			t.Fatalf("forwarded params = %+v", gotParams)
+		}
+		if res.Project != want.Project || len(res.Instances) != 1 || res.Instances[0].Name != "vm-1" {
+			t.Fatalf("RemoteDiscoverGCP = %+v, want %+v", res, want)
+		}
+	})
+
+	t.Run("ProjectSetRunAs broadcasts EventListsChanged on success only", func(t *testing.T) {
+		t.Parallel()
+		cases := []struct {
+			name          string
+			rpcCode       int
+			wantBroadcast bool
+		}{
+			{name: "success broadcasts", rpcCode: 0, wantBroadcast: true},
+			{name: "rpc error does not broadcast", rpcCode: protocol.ErrCodePermissionDenied, wantBroadcast: false},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				var gotParams protocol.ProjectSetRunAsParams
+				ctx, svc, host, _ := newOpsFixtureWithHost(t, protocol.MethodProjectSetRunAs, func(_ context.Context, raw json.RawMessage) (any, error) {
+					if err := json.Unmarshal(raw, &gotParams); err != nil {
+						return nil, err
+					}
+					if tc.rpcCode != 0 {
+						return nil, &jsonrpc.RPCError{Code: tc.rpcCode, Message: "denied"}
+					}
+					return protocol.ProjectSetRunAsResult{
+						Root:        gotParams.Root,
+						HostID:      gotParams.HostID,
+						User:        gotParams.User,
+						Reconnected: 1,
+					}, nil
+				})
+				res, err := svc.ProjectSetRunAs(ctx, protocol.ProjectSetRunAsParams{
+					Root:   "/var/www/app",
+					HostID: "prod-vm",
+					User:   "www-data",
+				})
+				if (err != nil) != (tc.rpcCode != 0) {
+					t.Fatalf("ProjectSetRunAs err = %v, wantCode %d", err, tc.rpcCode)
+				}
+				if err == nil && (res.User != "www-data" || res.Reconnected != 1) {
+					t.Fatalf("ProjectSetRunAs = %+v", res)
+				}
+				host.mu.Lock()
+				broadcasted := slices.Contains(host.events, bridge.EventListsChanged)
+				host.mu.Unlock()
+				if broadcasted != tc.wantBroadcast {
+					t.Fatalf("EventListsChanged broadcasted=%v, want %v", broadcasted, tc.wantBroadcast)
+				}
+			})
+		}
+	})
+}

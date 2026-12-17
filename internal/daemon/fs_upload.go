@@ -96,12 +96,25 @@ func (s *Server) openBackendForUploadBegin(ctx context.Context, ref protocol.FSR
 		if err := s.requireAuthorizedWorkspace(ws); err != nil {
 			return nil, "", false, err
 		}
-		s.maybeScheduleTrashSweep(ref, ws.Key(), ws.Root)
-		b, oErr := fsservice.OpenLocalWithDir(ws.Root, s.resolveProjectDirName(ws.Key()), nil)
-		if oErr != nil {
-			return nil, "", false, oErr
+		wsKey := ws.Key()
+		s.maybeScheduleTrashSweep(ref, wsKey, ws.Root)
+		if runAsUser := s.resolveRunAsUser(wsKey); runAsUser != "" {
+			policy := s.hostPolicyFor(wsKey)
+			lease, lErr := s.sudoPool.Acquire(ctx, ws.Root, runAsUser, policy)
+			if lErr != nil {
+				return nil, "", false, lErr
+			}
+			b, oErr := fsservice.OpenHostWithDir(ctx, ws.Root, policy.ProjectDirName, lease, lease.Release)
+			if oErr != nil {
+				return nil, "", false, enrichPermissionError(oErr, ws, "")
+			}
+			return b, wsKey, true, nil
 		}
-		return b, ws.Key(), false, nil
+		b, oErr := fsservice.OpenLocalWithDir(ws.Root, s.resolveProjectDirName(wsKey), nil)
+		if oErr != nil {
+			return nil, "", false, enrichPermissionError(oErr, ws, "")
+		}
+		return b, wsKey, false, nil
 	}
 
 	prof, resolvedID, err := s.lookupRemoteProfile(ws.HostID)
@@ -115,24 +128,26 @@ func (s *Server) openBackendForUploadBegin(ctx context.Context, ref protocol.FSR
 	if err := s.ensureRemoteBinary(ctx, ws.HostID, prof); err != nil {
 		return nil, "", false, err
 	}
-	policy := s.hostPolicyFor(ws.Key())
+	wsKey := ws.Key()
+	policy := s.hostPolicyFor(wsKey)
 	lease, err := s.remotePool.Acquire(ctx, remote.AcquireRequest{
-		HostID:  ws.HostID,
-		Root:    ws.Root,
-		Profile: prof,
-		Policy:  policy,
+		HostID:    ws.HostID,
+		Root:      ws.Root,
+		RunAsUser: s.resolveRunAsUser(wsKey),
+		Profile:   prof,
+		Policy:    policy,
 	})
 	if err != nil {
 		return nil, "", false, err
 	}
-	s.maybeScheduleTrashSweep(ref, ws.Key(), "")
+	s.maybeScheduleTrashSweep(ref, wsKey, "")
 	b, oErr := fsservice.OpenHostWithDir(ctx, ws.Root, policy.ProjectDirName, lease, func() {
 		lease.Release()
 	})
 	if oErr != nil {
-		return nil, "", false, oErr
+		return nil, "", false, enrichPermissionError(oErr, ws, "")
 	}
-	return b, ws.Key(), true, nil
+	return b, wsKey, true, nil
 }
 
 func (s *Server) sweepExpiredFSUploads(now time.Time) {

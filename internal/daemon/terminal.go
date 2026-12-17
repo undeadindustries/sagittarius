@@ -769,7 +769,16 @@ func (s *Server) resolveTerminalWorkspace(ref protocol.FSRef) (storage.Workspace
 }
 
 func (s *Server) openTerminalHost(ctx context.Context, ws storage.Workspace, prof config.RemoteHostProfile) (tools.Host, func(), <-chan struct{}, error) {
+	wsKey := ws.Key()
+	runAsUser := s.resolveRunAsUser(wsKey)
 	if !ws.IsRemote() {
+		if runAsUser != "" {
+			lease, err := s.sudoPool.Acquire(ctx, ws.Root, runAsUser, s.hostPolicyFor(wsKey))
+			if err != nil {
+				return nil, nil, nil, err
+			}
+			return lease, lease.Release, lease.HostDone(), nil
+		}
 		if s.envCache != nil {
 			return s.envCache.HostFor(ws.Root), nil, nil, nil
 		}
@@ -779,10 +788,11 @@ func (s *Server) openTerminalHost(ctx context.Context, ws storage.Workspace, pro
 		return nil, nil, nil, err
 	}
 	lease, err := s.remotePool.Acquire(ctx, remote.AcquireRequest{
-		HostID:  ws.HostID,
-		Root:    ws.Root,
-		Profile: prof,
-		Policy:  s.hostPolicyFor(ws.Key()),
+		HostID:    ws.HostID,
+		Root:      ws.Root,
+		RunAsUser: runAsUser,
+		Profile:   prof,
+		Policy:    s.hostPolicyFor(wsKey),
 	})
 	if err != nil {
 		return nil, nil, nil, err

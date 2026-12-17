@@ -523,3 +523,105 @@ func readLoggedPIDs(t *testing.T, pidLog string) []int {
 	}
 	return out
 }
+
+func TestBuildRemoteProxyCommand(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name         string
+		proxyPath    string
+		root         string
+		runAsUser    []string
+		wantContains []string
+		wantNot      []string
+		wantErr      bool
+	}{
+		{
+			name:      "default without runAsUser",
+			proxyPath: "",
+			root:      "/srv/app",
+			wantContains: []string{
+				`if [ -x "$HOME/.sagittarius/bin/sagittarius" ]`,
+				`proxy --root '/srv/app'`,
+			},
+			wantNot: []string{"sudo -n -u"},
+		},
+		{
+			name:      "custom proxyPath without runAsUser",
+			proxyPath: "/opt/bin/sagittarius",
+			root:      "/srv/app",
+			runAsUser: []string{""},
+			wantContains: []string{
+				`exec '/opt/bin/sagittarius' proxy --root '/srv/app'`,
+			},
+			wantNot: []string{"sudo -n -u"},
+		},
+		{
+			name:      "default with runAsUser prefers PATH before HOME",
+			proxyPath: "",
+			root:      "/srv/my app",
+			runAsUser: []string{"www-data"},
+			wantContains: []string{
+				`if p="$(command -v sagittarius 2>/dev/null)"; then exec sudo -n -u 'www-data' -- "$p" proxy --root '/srv/my app'`,
+				`elif [ -x "$HOME/.sagittarius/bin/sagittarius" ]; then exec sudo -n -u 'www-data' -- "$HOME/.sagittarius/bin/sagittarius" proxy --root '/srv/my app'`,
+				`else exec sudo -n -u 'www-data' -- sagittarius proxy --root '/srv/my app'`,
+			},
+		},
+		{
+			name:      "custom proxyPath with runAsUser",
+			proxyPath: "/usr/local/bin/sagittarius",
+			root:      "/srv/app",
+			runAsUser: []string{"appuser"},
+			wantContains: []string{
+				`exec sudo -n -u 'appuser' -- '/usr/local/bin/sagittarius' proxy --root '/srv/app'`,
+			},
+		},
+		{
+			name:      "invalid runAsUser rejected",
+			proxyPath: "",
+			root:      "/srv/app",
+			runAsUser: []string{"root;id"},
+			wantErr:   true,
+		},
+		{
+			name:      "flag-like runAsUser rejected",
+			proxyPath: "",
+			root:      "/srv/app",
+			runAsUser: []string{"-u"},
+			wantErr:   true,
+		},
+		{
+			name:      "multiple runAsUser args rejected",
+			proxyPath: "",
+			root:      "/srv/app",
+			runAsUser: []string{"a", "b"},
+			wantErr:   true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			got, err := remote.BuildRemoteProxyCommand(tc.proxyPath, tc.root, tc.runAsUser...)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("BuildRemoteProxyCommand() = %q, nil; want error", got)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("BuildRemoteProxyCommand(): %v", err)
+			}
+			for _, sub := range tc.wantContains {
+				if !strings.Contains(got, sub) {
+					t.Errorf("command %q missing %q", got, sub)
+				}
+			}
+			for _, sub := range tc.wantNot {
+				if strings.Contains(got, sub) {
+					t.Errorf("command %q unexpectedly contains %q", got, sub)
+				}
+			}
+		})
+	}
+}

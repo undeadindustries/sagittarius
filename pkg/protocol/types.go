@@ -98,10 +98,11 @@ type AppCheckUpdateResult struct {
 
 // ProjectRef describes one registered workspace project.
 type ProjectRef struct {
-	Root     string `json:"root"`
-	HostID   string `json:"hostId,omitempty"`
-	Slug     string `json:"slug,omitempty"`
-	Sessions int    `json:"sessions"`
+	Root      string `json:"root"`
+	HostID    string `json:"hostId,omitempty"`
+	Slug      string `json:"slug,omitempty"`
+	Sessions  int    `json:"sessions"`
+	RunAsUser string `json:"runAsUser,omitempty"`
 }
 
 // ProjectListResult is the reply to project/list.
@@ -121,6 +122,32 @@ type ProjectOpenParams struct {
 type ProjectForgetParams struct {
 	Root   string `json:"root"`
 	HostID string `json:"hostId,omitempty"`
+}
+
+// ProjectSetRunAsParams configures or clears per-workspace `sudo -u <user>`
+// elevation in global settings. An empty User clears elevation.
+type ProjectSetRunAsParams struct {
+	Root   string `json:"root"`
+	HostID string `json:"hostId,omitempty"`
+	User   string `json:"user"`
+}
+
+// ProjectSetRunAsResult confirms the effective per-workspace elevation user.
+type ProjectSetRunAsResult struct {
+	Root        string `json:"root"`
+	HostID      string `json:"hostId,omitempty"`
+	User        string `json:"user,omitempty"`
+	Reconnected int    `json:"reconnected,omitempty"`
+}
+
+// PermissionErrorData is attached to ErrCodePermissionDenied RPC errors so UIs
+// can offer a one-click `sudo -u <suggestedUser>` recovery option.
+type PermissionErrorData struct {
+	Kind          string `json:"kind"`
+	Path          string `json:"path,omitempty"`
+	SuggestedUser string `json:"suggestedUser,omitempty"`
+	Root          string `json:"root,omitempty"`
+	HostID        string `json:"hostId,omitempty"`
 }
 
 // SessionDeleteParams is the payload for session/delete. SessionID must
@@ -170,6 +197,7 @@ type SessionSummary struct {
 	ParentSessionID     string `json:"parentSessionId,omitempty"`
 	BranchedFromPreview string `json:"branchedFromPreview,omitempty"`
 	BranchedDuringTurn  bool   `json:"branchedDuringTurn,omitempty"`
+	RunAsUser           string `json:"runAsUser,omitempty"`
 }
 
 // CheckpointSummary describes a saved /chat checkpoint in session/list.
@@ -291,6 +319,7 @@ type StatusSnapshot struct {
 	HostID                 string                  `json:"hostId,omitempty"`
 	HostState              string                  `json:"hostState,omitempty"`
 	BrainRemote            bool                    `json:"brainRemote,omitempty"`
+	RunAsUser              string                  `json:"runAsUser,omitempty"`
 	Metrics                *SessionMetricsSnapshot `json:"metrics,omitempty"`
 	// Branch is the git branch (or short SHA when detached) of a local
 	// workspace, read from .git/HEAD. Empty for remote hosts and non-repos.
@@ -349,6 +378,7 @@ type SessionHandle struct {
 	ParentSessionID     string `json:"parentSessionId,omitempty"`
 	BranchedFromPreview string `json:"branchedFromPreview,omitempty"`
 	BranchedDuringTurn  bool   `json:"branchedDuringTurn,omitempty"`
+	RunAsUser           string `json:"runAsUser,omitempty"`
 }
 
 // SessionAttachParams subscribes the connection to a live session's event

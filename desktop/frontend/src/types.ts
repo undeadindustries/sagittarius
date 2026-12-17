@@ -43,6 +43,28 @@ export interface ProjectRef {
   hostId?: string;
   slug?: string;
   sessions: number;
+  runAsUser?: string;
+}
+
+export interface ProjectSetRunAsParams {
+  root: string;
+  hostId?: string;
+  user: string;
+}
+
+export interface ProjectSetRunAsResult {
+  root: string;
+  hostId?: string;
+  user?: string;
+  reconnected?: number;
+}
+
+export interface PermissionErrorData {
+  kind: string;
+  path?: string | undefined;
+  suggestedUser?: string | undefined;
+  root?: string | undefined;
+  hostId?: string | undefined;
 }
 
 export interface ProjectListResult {
@@ -68,6 +90,7 @@ export interface SessionSummary {
   parentSessionId?: string;
   branchedFromPreview?: string;
   branchedDuringTurn?: boolean;
+  runAsUser?: string;
 }
 
 export interface SessionListParams {
@@ -131,6 +154,7 @@ export interface StatusSnapshot {
   hostId?: string;
   hostState?: string;
   brainRemote?: boolean;
+  runAsUser?: string;
   metrics?: SessionMetricsSnapshot;
   branch?: string;
   runningBgProcs?: number;
@@ -170,6 +194,7 @@ export interface SessionHandle {
   parentSessionId?: string;
   branchedFromPreview?: string;
   branchedDuringTurn?: boolean;
+  runAsUser?: string;
 }
 
 export interface SessionForkParams {
@@ -817,6 +842,29 @@ export interface RemoteSaveParams {
   brainRemoteEnabled?: boolean;
   grantBrainConsent?: boolean;
   createOnly?: boolean;
+}
+
+export interface RemoteDiscoverGCPParams {
+  project?: string;
+  account?: string;
+  credentialsFile?: string;
+}
+
+export interface RemoteGCPInstance {
+  name: string;
+  zone: string;
+  project: string;
+  status?: string;
+  machineType?: string;
+  internalIp?: string;
+  externalIp?: string;
+  alreadyConfigured?: boolean;
+}
+
+export interface RemoteDiscoverGCPResult {
+  project?: string;
+  defaultProject?: string;
+  instances: RemoteGCPInstance[];
 }
 
 export interface RemoteImportComputeINIParams {

@@ -1,6 +1,14 @@
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
 import test from "node:test";
-import { renderRemoteBrowseBody, renderRemoteHostsBody } from "../src/dialogs_remote.ts";
+import {
+  openDiscoverGCPModal,
+  openRunAsUserModal,
+  renderInlineAddHostForm,
+  renderRemoteBrowseBody,
+  renderRemoteHostsBody,
+} from "../src/dialogs_remote.ts";
 import { rpc } from "../src/rpc.ts";
 
 class FakeElement {
@@ -55,6 +63,7 @@ class FakeElement {
   }
   setAttribute(k, v) {
     this.attrs[k] = String(v);
+    if (k === "id") this.id = String(v);
     if (k === "value") this.value = String(v);
     if (k === "type") this.type = String(v);
     if (k === "disabled") this.disabled = true;
@@ -346,4 +355,354 @@ test("renderRemoteBrowseBody resolves blank and tilde paths before calling onOpe
     .findAll((n) => n.className.includes("alert-danger") && n.textContent.includes("ssh unreachable"))
     .at(0);
   assert.ok(errAlert, "expected inline error alert in entriesList");
+});
+
+test("renderRemoteHostsBody shows Discover GCP VMs and has no compute.ini UI", async (t) => {
+  const body = installFakeDOM(t);
+  const prevRemoteList = rpc.remoteList;
+  t.after(() => {
+    rpc.remoteList = prevRemoteList;
+  });
+
+  const ws = {
+    setRemoteHosts: () => {},
+    refreshLists: async () => {},
+  };
+
+  // 1. Empty state: header and empty card both offer Discover GCP VMs, no compute.ini anywhere.
+  rpc.remoteList = async () => ({ hosts: [], sshAliases: [] });
+  const emptyContainer = new FakeElement("div");
+  body.appendChild(emptyContainer);
+  await renderRemoteHostsBody(emptyContainer, ws, () => {});
+
+  const emptyDiscoverBtns = emptyContainer.findAll(
+    (n) => n.tagName === "BUTTON" && n.textContent === "Discover GCP VMs…",
+  );
+  assert.equal(emptyDiscoverBtns.length, 2, "expected Discover GCP VMs in header and empty state");
+  assert.equal(
+    emptyContainer.findAll((n) => n.textContent.toLowerCase().includes("compute.ini")).length,
+    0,
+    "must not render any compute.ini UI",
+  );
+  assert.equal(
+    emptyContainer.findAll((n) => n.tagName === "INPUT" && n.type === "file").length,
+    0,
+    "must not render hidden compute.ini file input",
+  );
+
+  // 2. Populated state: header has Discover GCP VMs and no compute.ini button.
+  rpc.remoteList = async () => ({
+    hosts: [{ id: "dev", transport: "ssh", ssh: "dev.example.com" }],
+    sshAliases: [],
+  });
+  const popContainer = new FakeElement("div");
+  body.appendChild(popContainer);
+  await renderRemoteHostsBody(popContainer, ws, () => {});
+
+  const popDiscoverBtns = popContainer.findAll(
+    (n) => n.tagName === "BUTTON" && n.textContent === "Discover GCP VMs…",
+  );
+  assert.equal(popDiscoverBtns.length, 1);
+  assert.equal(
+    popContainer.findAll((n) => n.textContent.toLowerCase().includes("compute.ini")).length,
+    0,
+  );
+});
+
+test("openDiscoverGCPModal lists VMs, skips alreadyConfigured, and saves selected as gcp-iap", async (t) => {
+  const body = installFakeDOM(t);
+  const prevDiscover = rpc.remoteDiscoverGCP;
+  const prevSave = rpc.remoteSave;
+  t.after(() => {
+    rpc.remoteDiscoverGCP = prevDiscover;
+    rpc.remoteSave = prevSave;
+  });
+
+  const discoverCalls = [];
+  const savedPayloads = [];
+  rpc.remoteDiscoverGCP = async (params) => {
+    discoverCalls.push(params);
+    return {
+      project: params.project || "default-proj",
+      defaultProject: "default-proj",
+      instances: [
+        {
+          name: "web-1",
+          zone: "us-central1-a",
+          project: "default-proj",
+          status: "RUNNING",
+          machineType: "e2-standard-4",
+          internalIp: "10.0.0.5",
+          alreadyConfigured: false,
+        },
+        {
+          name: "dup-vm",
+          zone: "us-east1-b",
+          project: "default-proj",
+          status: "RUNNING",
+          alreadyConfigured: false,
+        },
+        {
+          name: "existing-vm",
+          zone: "us-central1-a",
+          project: "default-proj",
+          status: "RUNNING",
+          alreadyConfigured: true,
+        },
+        {
+          name: "stopped-vm",
+          zone: "us-west1-a",
+          project: "default-proj",
+          status: "TERMINATED",
+          alreadyConfigured: false,
+        },
+      ],
+    };
+  };
+  rpc.remoteSave = async (params) => {
+    savedPayloads.push(params);
+    if (params.id === "dup-vm") {
+      throw new Error("remote host id \"dup-vm\" already exists");
+    }
+    return {
+      id: params.id,
+      transport: params.transport,
+      ssh: params.ssh,
+      iap: params.iap,
+    };
+  };
+
+  let addedHosts = [];
+  openDiscoverGCPModal({
+    onAdded: async (added) => {
+      addedHosts = added;
+    },
+  });
+  await flushMicrotasks();
+
+  assert.equal(discoverCalls.length, 1);
+  const dlg = body.findAll((n) => n.tagName === "DIALOG").at(-1);
+  assert.ok(dlg, "expected Discover GCP VMs modal");
+
+  const projectInp = dlg.findAll((n) => n.id === "gcp-discover-project").at(0);
+  assert.equal(projectInp.value, "default-proj", "expected defaultProject auto-fill");
+
+  const checkboxes = dlg.findAll((n) => n.tagName === "INPUT" && n.type === "checkbox");
+  assert.equal(checkboxes.length, 4);
+  assert.equal(checkboxes[2].disabled, true, "alreadyConfigured VM checkbox must be disabled");
+  assert.ok(
+    dlg.findAll((n) => n.textContent === "Already added").length === 1,
+    "expected Already added badge",
+  );
+
+  // Select Running selects web-1 and dup-vm only (skips existing-vm and stopped-vm).
+  const selectRunningBtn = dlg
+    .findAll((n) => n.tagName === "BUTTON" && n.textContent === "Select Running")
+    .at(0);
+  assert.ok(selectRunningBtn);
+  selectRunningBtn.click();
+
+  const addBtn = dlg
+    .findAll((n) => n.tagName === "BUTTON" && n.textContent.startsWith("Add Selected"))
+    .at(0);
+  assert.ok(addBtn);
+  assert.equal(addBtn.textContent, "Add Selected (2)");
+  assert.equal(addBtn.disabled, false);
+
+  addBtn.click();
+  await flushMicrotasks(20);
+
+  // web-1 saved directly; dup-vm hit duplicate and retried with dup-vm-us-east1-b.
+  assert.equal(savedPayloads.length, 3);
+  assert.deepEqual(savedPayloads[0], {
+    id: "web-1",
+    transport: "gcp-iap",
+    ssh: "",
+    iap: { project: "default-proj", zone: "us-central1-a", instance: "web-1" },
+    createOnly: true,
+  });
+  assert.equal(savedPayloads[1].id, "dup-vm");
+  assert.equal(savedPayloads[2].id, "dup-vm-us-east1-b");
+  assert.equal(addedHosts.length, 2);
+  assert.equal(addedHosts[1].id, "dup-vm-us-east1-b");
+  assert.equal(dlg.open, false, "modal should close after adding selected VMs");
+});
+
+test("openDiscoverGCPModal surfaces auth guidance when credentials are missing", async (t) => {
+  const body = installFakeDOM(t);
+  const prevDiscover = rpc.remoteDiscoverGCP;
+  t.after(() => {
+    rpc.remoteDiscoverGCP = prevDiscover;
+  });
+
+  rpc.remoteDiscoverGCP = async () => {
+    throw new Error("could not find default credentials");
+  };
+
+  openDiscoverGCPModal({ onAdded: () => {} });
+  await flushMicrotasks();
+
+  const dlg = body.findAll((n) => n.tagName === "DIALOG").at(-1);
+  assert.ok(dlg);
+  const alertEl = dlg.findAll((n) => n.className.includes("alert-danger") && !n.hidden).at(0);
+  assert.ok(alertEl, "expected visible error alert");
+  const allText = alertEl.findAll(() => true).map((n) => n.textContent).join(" ");
+  assert.match(allText, /gcloud auth application-default login/);
+  assert.match(allText, /sagittarius remote gcp-auth/);
+});
+
+test("renderInlineAddHostForm toggles to Google Cloud IAP and saves an IAP host", async (t) => {
+  const body = installFakeDOM(t);
+  const prevSave = rpc.remoteSave;
+  t.after(() => {
+    rpc.remoteSave = prevSave;
+  });
+
+  const savedPayloads = [];
+  let onSavedHost = null;
+  rpc.remoteSave = async (params) => {
+    savedPayloads.push(params);
+    return {
+      id: params.id || params.iap?.instance || "vm",
+      transport: params.transport,
+      ssh: params.ssh,
+      iap: params.iap,
+    };
+  };
+
+  const panel = renderInlineAddHostForm({
+    aliases: ["devbox"],
+    existingHosts: [],
+    onSaved: (h) => {
+      onSavedHost = h;
+    },
+  });
+  body.appendChild(panel);
+
+  // Panel title updated to Add Remote Host.
+  assert.ok(panel.findAll((n) => n.textContent === "Add Remote Host").length === 1);
+
+  const iapToggle = panel.findAll((n) => n.id === "inline-transport-iap").at(0);
+  assert.ok(iapToggle, "expected Google Cloud IAP toggle button");
+  iapToggle.click();
+  assert.equal(iapToggle.getAttribute("aria-pressed"), "true");
+
+  // Discover GCP VMs button is available inside IAP mode.
+  const discoverBtn = panel
+    .findAll((n) => n.tagName === "BUTTON" && n.textContent === "Discover GCP VMs…")
+    .at(0);
+  assert.ok(discoverBtn, "expected Discover GCP VMs button in inline IAP form");
+
+  const projectInp = panel.findAll((n) => n.id === "inline-iap-project").at(0);
+  const instanceInp = panel.findAll((n) => n.id === "inline-iap-instance").at(0);
+  const zoneInp = panel.findAll((n) => n.id === "inline-iap-zone").at(0);
+  const sshUserInp = panel.findAll((n) => n.id === "inline-iap-ssh-user").at(0);
+  projectInp.value = "acme-prod";
+  instanceInp.value = "api-node-1";
+  zoneInp.value = "us-central1-a";
+  sshUserInp.value = "deploy";
+
+  const addBtn = panel
+    .findAll((n) => n.tagName === "BUTTON" && n.textContent === "Add Host")
+    .at(0);
+  addBtn.click();
+  await flushMicrotasks();
+
+  assert.equal(savedPayloads.length, 1);
+  assert.equal(savedPayloads[0].transport, "gcp-iap");
+  assert.equal(savedPayloads[0].ssh, "");
+  assert.deepEqual(savedPayloads[0].iap, {
+    project: "acme-prod",
+    instance: "api-node-1",
+    zone: "us-central1-a",
+    sshUser: "deploy",
+  });
+  assert.equal(onSavedHost?.id, "api-node-1");
+});
+
+test("openRunAsUserModal validates POSIX usernames, applies projectSetRunAs, and disables sudo -u", async (t) => {
+  const body = installFakeDOM(t);
+  const prevSetRunAs = rpc.projectSetRunAs;
+  t.after(() => {
+    rpc.projectSetRunAs = prevSetRunAs;
+  });
+
+  const calls = [];
+  const updated = [];
+  rpc.projectSetRunAs = async (params) => {
+    calls.push(params);
+    return { root: params.root, hostId: params.hostId, user: params.user, reconnected: 1 };
+  };
+
+  // 1. Validate invalid username rejected before RPC, then valid username applied.
+  openRunAsUserModal({
+    root: "/var/www/site",
+    hostId: "prod-vm",
+    hostLabel: "Prod VM",
+    suggestedUser: "www-data",
+    onUpdated: (res) => {
+      updated.push(res);
+    },
+  });
+
+  const dlg = body.findAll((n) => n.tagName === "DIALOG").at(-1);
+  assert.ok(dlg);
+  const userInp = dlg.findAll((n) => n.id === "run-as-user-input").at(0);
+  assert.equal(userInp.value, "www-data", "expected suggestedUser prefill");
+
+  const applyBtn = dlg
+    .findAll((n) => n.tagName === "BUTTON" && n.textContent === "Apply & Reconnect")
+    .at(0);
+  assert.ok(applyBtn);
+
+  // Invalid usernames must fail client-side without invoking RPC.
+  for (const bad of ["Root", "-bad", "has space", "a".repeat(33), ""]) {
+    userInp.value = bad;
+    applyBtn.click();
+    await flushMicrotasks();
+    assert.equal(calls.length, 0, `expected "${bad}" to be rejected client-side`);
+    const errAlert = dlg
+      .findAll((n) => (n.className ?? "").includes("alert-danger") && !n.hidden)
+      .at(0);
+    assert.ok(errAlert, `expected validation alert for "${bad}"`);
+  }
+
+  // Valid username invokes RPC and closes modal.
+  userInp.value = "www-data";
+  applyBtn.click();
+  await flushMicrotasks();
+  assert.deepEqual(calls, [{ root: "/var/www/site", hostId: "prod-vm", user: "www-data" }]);
+  assert.equal(updated.length, 1);
+  assert.equal(dlg.open, false);
+
+  // 2. When currentUser is set, Disable sudo -u clears elevation with user: "".
+  openRunAsUserModal({
+    root: "/var/www/site",
+    hostId: "prod-vm",
+    currentUser: "www-data",
+    onUpdated: (res) => {
+      updated.push(res);
+    },
+  });
+  const dlg2 = body.findAll((n) => n.tagName === "DIALOG").at(-1);
+  const disableBtn = dlg2
+    .findAll((n) => n.tagName === "BUTTON" && n.textContent === "Disable sudo -u")
+    .at(0);
+  assert.ok(disableBtn, "expected Disable sudo -u button when currently elevated");
+  disableBtn.click();
+  await flushMicrotasks();
+
+  assert.deepEqual(calls[1], { root: "/var/www/site", hostId: "prod-vm", user: "" });
+  assert.equal(updated.length, 2);
+  assert.equal(dlg2.open, false);
+});
+
+test("dialogs_remote.ts and remote_status.ts honor no-innerHTML, no-any, and no-em-dash rules", () => {
+  for (const rel of ["../src/dialogs_remote.ts", "../src/remote_status.ts"]) {
+    const abs = path.resolve(import.meta.dirname, rel);
+    const src = fs.readFileSync(abs, "utf8");
+    assert.equal(src.includes("innerHTML"), false, `${rel} must not use innerHTML`);
+    assert.equal(src.includes("\u2014"), false, `${rel} must not contain em dashes`);
+    assert.equal(/:\s*any\b|\bas\s+any\b/.test(src), false, `${rel} must not use any`);
+  }
 });

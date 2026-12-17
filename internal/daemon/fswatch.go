@@ -497,11 +497,13 @@ func (m *fsWatchManager) applyWatch(
 				rollback()
 				return protocol.FSWatchResult{}, false, bErr
 			}
+			wsKey := ww.ws.Key()
 			lease, aErr := m.srv.remotePool.Acquire(ctx, remote.AcquireRequest{
-				HostID:  ww.ws.HostID,
-				Root:    ww.ws.Root,
-				Profile: prof,
-				Policy:  m.srv.hostPolicyFor(ww.ws.Key()),
+				HostID:    ww.ws.HostID,
+				Root:      ww.ws.Root,
+				RunAsUser: m.srv.resolveRunAsUser(wsKey),
+				Profile:   prof,
+				Policy:    m.srv.hostPolicyFor(wsKey),
 			})
 			if aErr != nil {
 				rollback()

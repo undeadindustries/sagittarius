@@ -229,8 +229,9 @@ const (
 
 // StatusBar holds footer metadata shown below the input area.
 type StatusBar struct {
-	Left   string // transient UI state (e.g. "confirm tool", "mode"); empty when idle
-	Right  string // "{provider} - {model}" plus usage stats (footer line 1, right)
-	Detail string // system-prompt preset label + session totals (footer line 2)
-	Mode   string // interaction mode id for the input prompt (agent, plan, ask, debug)
+	Left      string // transient UI state (e.g. "confirm tool", "mode"); empty when idle
+	Right     string // "{provider} - {model}" plus usage stats (footer line 1, right)
+	Detail    string // system-prompt preset label + session totals (footer line 2)
+	Mode      string // interaction mode id for the input prompt (agent, plan, ask, debug)
+	RunAsUser string // active per-workspace sudo -u target user; empty when elevation is off
 }

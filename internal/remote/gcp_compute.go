@@ -14,6 +14,8 @@ import (
 	"os"
 	"os/user"
 	"path/filepath"
+	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -31,12 +33,213 @@ import (
 )
 
 const (
-	gceMetadataCacheTTL = 5 * time.Minute
-	gceKeyTTL           = 24 * time.Hour
-	gceSSHKeyDirName    = "ssh"
-	gceSSHKeyFileName   = "gcp_ed25519"
-	gceKnownHostsName   = "gcp_known_hosts"
+	gceMetadataCacheTTL       = 5 * time.Minute
+	gceKeyTTL                 = 24 * time.Hour
+	gceSSHKeyDirName          = "ssh"
+	gceSSHKeyFileName         = "gcp_ed25519"
+	gceKnownHostsName         = "gcp_known_hosts"
+	maxDiscoveredGCEInstances = 500
+	gceListInstancesTimeout   = 30 * time.Second
 )
+
+// errDiscoveryLimitReached stops AggregatedList pagination cleanly once
+// maxDiscoveredGCEInstances VMs have been collected.
+var errDiscoveryLimitReached = errors.New("gce discovery limit reached")
+
+// DiscoveredGCEInstance summarizes one Compute Engine VM returned by
+// GCEResolver.ListInstances for generic IAP host discovery.
+type DiscoveredGCEInstance struct {
+	Name        string
+	Zone        string
+	Project     string
+	Status      string
+	MachineType string
+	InternalIP  string
+	ExternalIP  string
+}
+
+// DefaultGCPProject resolves a default GCP project ID from standard
+// environment variables (`GOOGLE_CLOUD_PROJECT`, `GCLOUD_PROJECT`,
+// `CLOUDSDK_CORE_PROJECT`) or the user's active gcloud configuration file
+// (`~/.config/gcloud/configurations/config_<active>`). It never reads
+// machine-specific or custom INI files.
+func DefaultGCPProject() string {
+	for _, envKey := range []string{"GOOGLE_CLOUD_PROJECT", "GCLOUD_PROJECT", "CLOUDSDK_CORE_PROJECT"} {
+		if v := strings.TrimSpace(os.Getenv(envKey)); v != "" {
+			return v
+		}
+	}
+	gcloudDir := resolveGcloudConfigDir()
+	if gcloudDir == "" {
+		return ""
+	}
+	activeName := strings.TrimSpace(os.Getenv("CLOUDSDK_ACTIVE_CONFIG_NAME"))
+	if activeName == "" {
+		if raw, err := os.ReadFile(filepath.Join(gcloudDir, "active_config")); err == nil {
+			activeName = strings.TrimSpace(string(raw))
+		}
+	}
+	if activeName == "" {
+		activeName = "default"
+	}
+	if !isSafeGcloudConfigName(activeName) {
+		return ""
+	}
+	return parseGcloudConfigProject(filepath.Join(gcloudDir, "configurations", "config_"+activeName))
+}
+
+func resolveGcloudConfigDir() string {
+	if envDir := strings.TrimSpace(os.Getenv("CLOUDSDK_CONFIG")); envDir != "" {
+		return filepath.Clean(envDir)
+	}
+	if home, err := os.UserHomeDir(); err == nil && strings.TrimSpace(home) != "" {
+		cand := filepath.Join(home, ".config", "gcloud")
+		if info, statErr := os.Stat(cand); statErr == nil && info.IsDir() {
+			return cand
+		}
+	}
+	if runtime.GOOS == "windows" {
+		if appData := strings.TrimSpace(os.Getenv("APPDATA")); appData != "" {
+			cand := filepath.Join(appData, "gcloud")
+			if info, statErr := os.Stat(cand); statErr == nil && info.IsDir() {
+				return cand
+			}
+		}
+	}
+	return ""
+}
+
+func isSafeGcloudConfigName(name string) bool {
+	if name == "" || name == "." || name == ".." || strings.ContainsAny(name, `/\:`) {
+		return false
+	}
+	for i := 0; i < len(name); i++ {
+		if name[i] < 0x20 || name[i] == 0x7f {
+			return false
+		}
+	}
+	return true
+}
+
+func parseGcloudConfigProject(cfgPath string) string {
+	f, err := os.Open(cfgPath)
+	if err != nil {
+		return ""
+	}
+	defer func() {
+		// Read-only configuration probe; close errors do not affect parsed value.
+		_ = f.Close()
+	}()
+	sc := bufio.NewScanner(f)
+	inCore := false
+	for sc.Scan() {
+		line := strings.TrimSpace(sc.Text())
+		if line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, ";") {
+			continue
+		}
+		if strings.HasPrefix(line, "[") && strings.HasSuffix(line, "]") {
+			section := strings.TrimSpace(line[1 : len(line)-1])
+			inCore = strings.EqualFold(section, "core")
+			continue
+		}
+		if !inCore {
+			continue
+		}
+		k, v, ok := strings.Cut(line, "=")
+		if !ok {
+			continue
+		}
+		if strings.EqualFold(strings.TrimSpace(k), "project") {
+			return strings.TrimSpace(v)
+		}
+	}
+	return ""
+}
+
+// ListInstances lists Compute Engine VMs across all zones in project using the
+// caller's standard GCP credentials. Results are bounded to 500 instances and
+// sorted deterministically with RUNNING instances first, then by Name and Zone.
+func (r *GCEResolver) ListInstances(ctx context.Context, project string, cfg *config.GCPIAPConfig) ([]DiscoveredGCEInstance, error) {
+	proj := strings.TrimSpace(project)
+	if proj == "" {
+		return nil, errors.New("GCP project ID is required to discover Compute Engine instances")
+	}
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, gceListInstancesTimeout)
+		defer cancel()
+	}
+
+	svc, err := r.newComputeService(ctx, cfg)
+	if err != nil {
+		return nil, fmt.Errorf("init Compute Engine client: %w", err)
+	}
+
+	req := svc.Instances.AggregatedList(proj).
+		ReturnPartialSuccess(true).
+		Context(ctx)
+
+	out := make([]DiscoveredGCEInstance, 0, 32)
+	err = req.Pages(ctx, func(list *compute.InstanceAggregatedList) error {
+		if list == nil {
+			return nil
+		}
+		for scope, scoped := range list.Items {
+			for _, inst := range scoped.Instances {
+				if inst == nil || strings.TrimSpace(inst.Name) == "" {
+					continue
+				}
+				zone := zoneBasename(inst.Zone)
+				if zone == "" {
+					zone = strings.TrimPrefix(scope, "zones/")
+				}
+				var internalIP, externalIP string
+				if len(inst.NetworkInterfaces) > 0 && inst.NetworkInterfaces[0] != nil {
+					ni := inst.NetworkInterfaces[0]
+					internalIP = strings.TrimSpace(ni.NetworkIP)
+					for _, ac := range ni.AccessConfigs {
+						if ac != nil && strings.TrimSpace(ac.NatIP) != "" {
+							externalIP = strings.TrimSpace(ac.NatIP)
+							break
+						}
+					}
+				}
+				out = append(out, DiscoveredGCEInstance{
+					Name:        strings.TrimSpace(inst.Name),
+					Zone:        zone,
+					Project:     proj,
+					Status:      strings.TrimSpace(inst.Status),
+					MachineType: zoneBasename(inst.MachineType),
+					InternalIP:  internalIP,
+					ExternalIP:  externalIP,
+				})
+				if len(out) >= maxDiscoveredGCEInstances {
+					return errDiscoveryLimitReached
+				}
+			}
+		}
+		return nil
+	})
+	if err != nil && !errors.Is(err, errDiscoveryLimitReached) {
+		return nil, fmt.Errorf("list Compute Engine instances in project %q: %w", proj, err)
+	}
+
+	slices.SortFunc(out, func(a, b DiscoveredGCEInstance) int {
+		aRun := strings.EqualFold(a.Status, "RUNNING")
+		bRun := strings.EqualFold(b.Status, "RUNNING")
+		if aRun != bRun {
+			if aRun {
+				return -1
+			}
+			return 1
+		}
+		if c := strings.Compare(a.Name, b.Name); c != 0 {
+			return c
+		}
+		return strings.Compare(a.Zone, b.Zone)
+	})
+	return out, nil
+}
 
 // resolvedGCEInstance captures resolved Compute Engine instance routing, auth
 // posture, and host verification keys for one IAP target.

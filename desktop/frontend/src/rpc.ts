@@ -110,6 +110,8 @@ import type {
   TerminalWriteParams,
   ProjectListResult,
   ProjectRef,
+  ProjectSetRunAsParams,
+  ProjectSetRunAsResult,
   PromptAttachmentsDroppedEvent,
   PromptsGetResult,
   PromptsListResult,
@@ -119,6 +121,8 @@ import type {
   ProvidersTestResult,
   ReasoningCycleResult,
   RemoteBrowseResult,
+  RemoteDiscoverGCPParams,
+  RemoteDiscoverGCPResult,
   RemoteHostItem,
   RemoteImportComputeINIParams,
   RemoteImportComputeINIResult,
@@ -314,6 +318,10 @@ export const rpc = {
   projectForget(root: string, hostId = ""): Promise<OKResult> {
     return invoke<OKResult>("ProjectForget", hostId, root);
   },
+  /** Configures or clears per-workspace sudo -u elevation. */
+  projectSetRunAs(params: ProjectSetRunAsParams): Promise<ProjectSetRunAsResult> {
+    return invoke<ProjectSetRunAsResult>("ProjectSetRunAs", params);
+  },
   sessionSnapshot(sessionId: string): Promise<SessionSnapshotResult> {
     return invoke<SessionSnapshotResult>("SessionSnapshot", sessionId);
   },
@@ -415,6 +423,9 @@ export const rpc = {
   },
   remoteBrowse(id: string, path = ""): Promise<RemoteBrowseResult> {
     return invoke<RemoteBrowseResult>("RemoteBrowse", id, path);
+  },
+  remoteDiscoverGCP(params: RemoteDiscoverGCPParams): Promise<RemoteDiscoverGCPResult> {
+    return invoke<RemoteDiscoverGCPResult>("RemoteDiscoverGCP", params);
   },
   remoteImportComputeIni(params: RemoteImportComputeINIParams): Promise<RemoteImportComputeINIResult> {
     return invoke<RemoteImportComputeINIResult>("RemoteImportComputeINI", params);

@@ -1467,6 +1467,21 @@ func (s *Service) ProjectForget(ctx context.Context, hostID, root string) (*prot
 	return res, err
 }
 
+// ProjectSetRunAs configures or clears per-workspace `sudo -u <user>` elevation
+// in global settings and notifies all open windows to refresh their badges and
+// project lists.
+func (s *Service) ProjectSetRunAs(ctx context.Context, p protocol.ProjectSetRunAsParams) (*protocol.ProjectSetRunAsResult, error) {
+	cli, _, err := s.ensureClient(ctx)
+	if err != nil {
+		return nil, err
+	}
+	res, err := cli.ProjectSetRunAs(ctx, p)
+	if err == nil {
+		s.emitBroadcast(EventListsChanged, nil)
+	}
+	return res, err
+}
+
 // SessionDelete permanently deletes a saved session by exact ID. The daemon
 // refuses while the session is live, so callers close it first.
 func (s *Service) SessionDelete(ctx context.Context, hostID, root, sessionID string) (*protocol.OKResult, error) {
@@ -2304,6 +2319,16 @@ func (s *Service) RemoteBrowse(ctx context.Context, id, path string) (*protocol.
 		return nil, err
 	}
 	return cli.RemoteBrowse(ctx, id, path)
+}
+
+// RemoteDiscoverGCP lists GCE VM instances in a GCP project using the user's
+// standard Google Cloud credentials (ADC, gcloud config, or stored OAuth account).
+func (s *Service) RemoteDiscoverGCP(ctx context.Context, p protocol.RemoteDiscoverGCPParams) (*protocol.RemoteDiscoverGCPResult, error) {
+	cli, _, err := s.ensureClient(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return cli.RemoteDiscoverGCP(ctx, p)
 }
 
 func (s *Service) RemoteImportComputeINI(ctx context.Context, p protocol.RemoteImportComputeINIParams) (*protocol.RemoteImportComputeINIResult, error) {

@@ -78,16 +78,17 @@ type PoolOptions struct {
 
 // AcquireRequest describes a workspace connection requested from Pool.Acquire.
 type AcquireRequest struct {
-	HostID  string
-	Root    string
-	Profile config.RemoteHostProfile
-	Policy  protocol.HostPolicy
+	HostID    string
+	Root      string
+	RunAsUser string
+	Profile   config.RemoteHostProfile
+	Policy    protocol.HostPolicy
 }
 
 // Pool manages refcounted SSH `sagittarius proxy` connections keyed by
-// `(hostID, cleanRoot)` so multiple sessions on the same remote project share
-// one multiplexed JSON-RPC link and automatically reconnect after transient
-// network drops.
+// `(hostID, cleanRoot, runAsUser)` so multiple sessions on the same remote
+// project share one multiplexed JSON-RPC link and automatically reconnect after
+// transient network drops.
 type Pool struct {
 	opts PoolOptions
 
@@ -97,12 +98,13 @@ type Pool struct {
 }
 
 type poolEntry struct {
-	pool    *Pool
-	key     string
-	hostID  string
-	root    string
-	profile config.RemoteHostProfile
-	policy  protocol.HostPolicy
+	pool      *Pool
+	key       string
+	hostID    string
+	root      string
+	runAsUser string
+	profile   config.RemoteHostProfile
+	policy    protocol.HostPolicy
 
 	mu            sync.Mutex
 	cond          *sync.Cond
@@ -140,8 +142,31 @@ func NewPool(opts PoolOptions) *Pool {
 	}
 }
 
-func poolKey(hostID, root string) string {
-	return hostID + "\x00" + CleanRemotePath(root)
+func poolKey(hostID, root, runAsUser string) string {
+	return hostID + "\x00" + CleanRemotePath(root) + "\x00" + strings.TrimSpace(runAsUser)
+}
+
+// EvictWorkspace closes and removes all pooled connections for (hostID, root)
+// regardless of runAsUser so switching per-workspace elevation forces fresh
+// proxy connections under the new user.
+func (p *Pool) EvictWorkspace(hostID, root string) {
+	if p == nil {
+		return
+	}
+	cleanRoot := CleanRemotePath(root)
+	p.mu.Lock()
+	var evicted []*poolEntry
+	for k, e := range p.entries {
+		if e.hostID == hostID && e.root == cleanRoot {
+			evicted = append(evicted, e)
+			delete(p.entries, k)
+		}
+	}
+	p.mu.Unlock()
+
+	for _, e := range evicted {
+		e.shutdown()
+	}
 }
 
 // HostSnapshot returns the deterministic aggregate state for every active or
@@ -196,8 +221,12 @@ func (p *Pool) TryReconnectHost(hostID string) {
 // Lease.Release decrements the reference count and closes the SSH link when the
 // last session on `(hostID, root)` closes.
 func (p *Pool) Acquire(ctx context.Context, req AcquireRequest) (*Lease, error) {
+	runAsUser, err := config.ValidateRunAsUser(req.RunAsUser)
+	if err != nil {
+		return nil, fmt.Errorf("acquire remote host: %w", err)
+	}
 	cleanRoot := CleanRemotePath(req.Root)
-	key := poolKey(req.HostID, cleanRoot)
+	key := poolKey(req.HostID, cleanRoot, runAsUser)
 
 	p.mu.Lock()
 	if p.closed {
@@ -207,15 +236,16 @@ func (p *Pool) Acquire(ctx context.Context, req AcquireRequest) (*Lease, error) 
 	e, ok := p.entries[key]
 	if !ok {
 		e = &poolEntry{
-			pool:     p,
-			key:      key,
-			hostID:   req.HostID,
-			root:     cleanRoot,
-			profile:  req.Profile,
-			policy:   req.Policy,
-			state:    StateIdle,
-			closedCh: make(chan struct{}),
-			wakeCh:   make(chan struct{}, 1),
+			pool:      p,
+			key:       key,
+			hostID:    req.HostID,
+			root:      cleanRoot,
+			runAsUser: runAsUser,
+			profile:   req.Profile,
+			policy:    req.Policy,
+			state:     StateIdle,
+			closedCh:  make(chan struct{}),
+			wakeCh:    make(chan struct{}, 1),
 		}
 		e.cond = sync.NewCond(&e.mu)
 		p.entries[key] = e
@@ -452,7 +482,7 @@ func (e *poolEntry) dialOnce(ctx context.Context) (*toolhost.RemoteHost, *SSHStr
 	policy := e.policy
 	e.mu.Unlock()
 
-	remoteCmd, err := BuildRemoteProxyCommand(prof.ProxyPath, e.root)
+	remoteCmd, err := BuildRemoteProxyCommand(prof.ProxyPath, e.root, e.runAsUser)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -483,6 +513,7 @@ func (e *poolEntry) dialOnce(ctx context.Context) (*toolhost.RemoteHost, *SSHStr
 		ControlDir:    e.pool.opts.ControlDir,
 		SSHBinary:     e.pool.opts.SSHBinary,
 		BaseEnv:       e.pool.opts.BaseEnv,
+		RunAsUser:     e.runAsUser,
 	})
 	if err != nil {
 		return nil, nil, err

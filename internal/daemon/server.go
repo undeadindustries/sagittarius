@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"log/slog"
 	"net"
 	"os"
@@ -33,6 +34,7 @@ import (
 	"github.com/undeadindustries/sagittarius/internal/storage"
 	"github.com/undeadindustries/sagittarius/internal/termservice"
 	"github.com/undeadindustries/sagittarius/internal/tlsca"
+	"github.com/undeadindustries/sagittarius/internal/toolhost"
 	"github.com/undeadindustries/sagittarius/internal/tools"
 	"github.com/undeadindustries/sagittarius/internal/ui"
 	"github.com/undeadindustries/sagittarius/internal/version"
@@ -109,6 +111,9 @@ type ServerOptions struct {
 	// CheckUpdateFunc optionally overrides GitHub release probing in app/checkUpdate
 	// (used by deterministic unit tests).
 	CheckUpdateFunc func(ctx context.Context) (protocol.AppCheckUpdateResult, error)
+	// DiscoverGCPFunc optionally overrides GCEResolver.ListInstances in
+	// remote/discoverGCP (used by deterministic unit tests).
+	DiscoverGCPFunc func(ctx context.Context, project string, cfg *config.GCPIAPConfig) ([]remote.DiscoveredGCEInstance, error)
 }
 
 const (
@@ -135,10 +140,12 @@ type Server struct {
 	homeDir   string
 	expectedU int
 
-	storeReg   *config.StoreRegistry
-	envCache   *tools.EnvCache
-	lspPools   *projectLSPPools
-	remotePool *remote.Pool
+	storeReg    *config.StoreRegistry
+	envCache    *tools.EnvCache
+	lspPools    *projectLSPPools
+	remotePool  *remote.Pool
+	sudoPool    *toolhost.LocalSudoPool
+	gceResolver *remote.GCEResolver
 
 	exePath string
 	exeHash [32]byte
@@ -234,6 +241,8 @@ func NewServer(opts ServerOptions) (*Server, error) {
 		BaseEnv:       opts.SSHBaseEnv,
 		OnStateChange: s.onRemoteStateChange,
 	})
+	s.sudoPool = toolhost.NewLocalSudoPool()
+	s.gceResolver = remote.NewGCEResolver(nil)
 	s.termMgr = termservice.NewManager(termservice.ManagerOptions{
 		OnTerminalExitHook: func(info termservice.Info) {
 			s.emitWorkspaceFilesChanged(protocol.FSRef{HostID: info.HostID, Root: info.Root}, []string{""})
@@ -471,6 +480,9 @@ func (s *Server) Close() error {
 	s.lspPools.CloseAll()
 	if s.remotePool != nil {
 		_ = s.remotePool.Close()
+	}
+	if s.sudoPool != nil {
+		_ = s.sudoPool.Close()
 	}
 	s.bgWg.Wait()
 	return nil
@@ -820,6 +832,7 @@ func (s *Server) registerHandlers(conn *jsonrpc.Conn, connID string) {
 	s.registerGuarded(conn, protocol.MethodProjectOpen, s.handleProjectOpen)
 	s.registerGuarded(conn, protocol.MethodProjectCreate, s.handleProjectCreate)
 	s.registerGuarded(conn, protocol.MethodProjectForget, s.handleProjectForget)
+	s.registerGuarded(conn, protocol.MethodProjectSetRunAs, s.handleProjectSetRunAs)
 
 	s.registerGuarded(conn, protocol.MethodSessionList, s.handleSessionList)
 	s.registerGuarded(conn, protocol.MethodSessionNew, s.handleSessionNew)
@@ -978,10 +991,11 @@ func (s *Server) handleProjectList(_ context.Context, _ json.RawMessage) (any, e
 			}
 		}
 		out = append(out, protocol.ProjectRef{
-			Root:     ws.Root,
-			HostID:   ws.HostID,
-			Slug:     projects[key],
-			Sessions: count,
+			Root:      ws.Root,
+			HostID:    ws.HostID,
+			Slug:      projects[key],
+			Sessions:  count,
+			RunAsUser: s.resolveRunAsUser(key),
 		})
 	}
 	return protocol.ProjectListResult{Projects: out}, nil
@@ -994,6 +1008,10 @@ func (s *Server) handleProjectOpen(ctx context.Context, raw json.RawMessage) (an
 	}
 	ws, err := s.resolveWorkspaceArg(in.HostID, in.Root, "project root")
 	if err != nil {
+		if strings.TrimSpace(in.HostID) == "" && !storage.IsRemoteWorkspaceKey(in.Root) && errors.Is(err, fs.ErrPermission) {
+			clean := filepath.Clean(strings.TrimSpace(in.Root))
+			return nil, enrichPermissionError(err, storage.Workspace{Root: clean}, clean)
+		}
 		return nil, err
 	}
 	if ws.IsRemote() {
@@ -1018,17 +1036,31 @@ func (s *Server) handleProjectOpen(ctx context.Context, raw json.RawMessage) (an
 			if sErr != nil {
 				return nil, sErr
 			}
-			return protocol.ProjectRef{Root: ws.Root, HostID: ws.HostID, Slug: slug, Sessions: ref.Sessions}, nil
+			return protocol.ProjectRef{Root: ws.Root, HostID: ws.HostID, Slug: slug, Sessions: ref.Sessions, RunAsUser: ref.RunAsUser}, nil
 		}
 		resolvedRoot, rErr := remote.ResolveRemoteDir(ctx, s.probeOpts(prof), ws.Root)
 		if rErr != nil {
-			return nil, rErr
+			return nil, enrichPermissionError(rErr, ws, ws.Root)
 		}
 		ws.Root = resolvedRoot
 	} else {
-		info, sErr := os.Stat(ws.Root)
+		runAsUser := s.resolveRunAsUser(ws.Key())
+		var (
+			info os.FileInfo
+			sErr error
+		)
+		if runAsUser != "" {
+			lease, lErr := s.sudoPool.Acquire(ctx, ws.Root, runAsUser, s.hostPolicyFor(ws.Key()))
+			if lErr != nil {
+				return nil, lErr
+			}
+			info, sErr = lease.Stat(ws.Root)
+			lease.Release()
+		} else {
+			info, sErr = os.Stat(ws.Root)
+		}
 		if sErr != nil {
-			return nil, sErr
+			return nil, enrichPermissionError(sErr, ws, ws.Root)
 		}
 		if !info.IsDir() {
 			return nil, fmt.Errorf("project/open: %q is not a directory", ws.Root)
@@ -1046,7 +1078,13 @@ func (s *Server) handleProjectOpen(ctx context.Context, raw json.RawMessage) (an
 			count = len(session.FilterSessions(infos, session.ListFilter{IncludeArchived: true}))
 		}
 	}
-	return protocol.ProjectRef{Root: ws.Root, HostID: ws.HostID, Slug: slug, Sessions: count}, nil
+	return protocol.ProjectRef{
+		Root:      ws.Root,
+		HostID:    ws.HostID,
+		Slug:      slug,
+		Sessions:  count,
+		RunAsUser: s.resolveRunAsUser(wsKey),
+	}, nil
 }
 
 func (s *Server) handleProjectCreate(ctx context.Context, raw json.RawMessage) (any, error) {
@@ -1080,18 +1118,18 @@ func (s *Server) handleProjectCreate(ctx context.Context, raw json.RawMessage) (
 			if sErr != nil {
 				return nil, sErr
 			}
-			return protocol.ProjectRef{Root: ws.Root, HostID: ws.HostID, Slug: slug, Sessions: ref.Sessions}, nil
+			return protocol.ProjectRef{Root: ws.Root, HostID: ws.HostID, Slug: slug, Sessions: ref.Sessions, RunAsUser: ref.RunAsUser}, nil
 		}
 		resolvedRoot, err := remote.CreateRemoteDir(ctx, s.probeOpts(prof), ws.Root, in.GitInit)
 		if err != nil {
-			return nil, err
+			return nil, enrichPermissionError(err, ws, ws.Root)
 		}
 		ws.Root = resolvedRoot
 		slug, err := storage.ProjectSlug(ws.Key())
 		if err != nil {
 			return nil, err
 		}
-		return protocol.ProjectRef{Root: ws.Root, HostID: ws.HostID, Slug: slug, Sessions: 0}, nil
+		return protocol.ProjectRef{Root: ws.Root, HostID: ws.HostID, Slug: slug, Sessions: 0, RunAsUser: s.resolveRunAsUser(ws.Key())}, nil
 	}
 	path := strings.TrimSpace(in.Path)
 	if path == "" || !filepath.IsAbs(path) {
@@ -1099,7 +1137,7 @@ func (s *Server) handleProjectCreate(ctx context.Context, raw json.RawMessage) (
 	}
 	clean := filepath.Clean(path)
 	if err := os.MkdirAll(clean, 0o755); err != nil {
-		return nil, fmt.Errorf("project/create: %w", err)
+		return nil, enrichPermissionError(fmt.Errorf("project/create: %w", err), storage.Workspace{Root: clean}, clean)
 	}
 	if in.GitInit {
 		cmd := exec.CommandContext(ctx, "git", "init", "-q", clean)
@@ -1116,7 +1154,141 @@ func (s *Server) handleProjectCreate(ctx context.Context, raw json.RawMessage) (
 		return nil, err
 	}
 	s.warmProjectEnvAsync(root)
-	return protocol.ProjectRef{Root: root, Slug: slug, Sessions: 0}, nil
+	return protocol.ProjectRef{Root: root, Slug: slug, Sessions: 0, RunAsUser: s.resolveRunAsUser(root)}, nil
+}
+
+// handleProjectSetRunAs persists or clears a per-workspace `sudo -u <user>`
+// elevation target in global settings, evicts existing pooled ToolHost leases,
+// and closes live idle sessions for that workspace so clients reconnect under
+// the new user identity.
+func (s *Server) handleProjectSetRunAs(ctx context.Context, raw json.RawMessage) (any, error) {
+	var in protocol.ProjectSetRunAsParams
+	if err := json.Unmarshal(raw, &in); err != nil {
+		return nil, &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: err.Error()}
+	}
+	cleanUser, err := config.ValidateRunAsUser(in.User)
+	if err != nil {
+		return nil, &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: err.Error()}
+	}
+	ws, err := s.resolveWorkspaceArg(in.HostID, in.Root, "root")
+	if err != nil {
+		// Allow setting runAsUser on a local workspace whose parent directory is
+		// currently inaccessible to the unprivileged daemon user.
+		if strings.TrimSpace(in.HostID) == "" && !storage.IsRemoteWorkspaceKey(in.Root) &&
+			errors.Is(err, fs.ErrPermission) && filepath.IsAbs(strings.TrimSpace(in.Root)) {
+			ws = storage.Workspace{Root: filepath.Clean(strings.TrimSpace(in.Root))}
+		} else {
+			return nil, err
+		}
+	}
+	if ws.IsRemote() {
+		prof, resolvedID, pErr := s.lookupRemoteProfile(ws.HostID)
+		if pErr != nil {
+			return nil, pErr
+		}
+		ws.HostID = resolvedID
+		if prof.BrainRemote.Enabled {
+			peer, bErr := s.getBrainPeer(ctx, ws.HostID, prof)
+			if bErr != nil {
+				return nil, bErr
+			}
+			res, fErr := peer.cli.ProjectSetRunAs(ctx, protocol.ProjectSetRunAsParams{
+				Root: ws.Root,
+				User: cleanUser,
+			})
+			if fErr != nil {
+				return nil, fErr
+			}
+			res.HostID = ws.HostID
+			return *res, nil
+		}
+	} else if cleanUser != "" && runtime.GOOS == "windows" {
+		return nil, &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: "sudo -u is not supported on Windows"}
+	}
+
+	wsKey := ws.Key()
+	s.pathMigrateMu.Lock()
+	var matching []*managedSession
+	s.mu.Lock()
+	for _, ms := range s.sessions {
+		if ms != nil && ms.workspaceKey() == wsKey {
+			matching = append(matching, ms)
+		}
+	}
+	s.mu.Unlock()
+
+	for _, ms := range matching {
+		if ms.HasActiveTurn() {
+			s.pathMigrateMu.Unlock()
+			return nil, &jsonrpc.RPCError{
+				Code:    protocol.ErrCodeTurnInProgress,
+				Message: "cannot change runAsUser while an agent turn is active in this workspace",
+			}
+		}
+	}
+
+	_, ver, err := s.storeReg.Global().Mutate(0, func(gs *config.Settings) error {
+		if cleanUser == "" {
+			return gs.ClearRunAsUserForWorkspace(wsKey)
+		}
+		return gs.SetRunAsUserForWorkspace(wsKey, cleanUser)
+	})
+	if err != nil {
+		s.pathMigrateMu.Unlock()
+		return nil, fmt.Errorf("project/setRunAs: %w", err)
+	}
+
+	// Detach idle workspace sessions while holding pathMigrateMu so no new turn
+	// can start on a session bound to the old ToolHost identity.
+	closing := make([]*managedSession, 0, len(matching))
+	s.mu.Lock()
+	for _, ms := range matching {
+		if cur, ok := s.sessions[ms.id]; ok && cur == ms {
+			delete(s.sessions, ms.id)
+			closing = append(closing, ms)
+		}
+	}
+	conns := make([]*jsonrpc.Conn, 0, len(s.conns))
+	for c := range s.conns {
+		conns = append(conns, c)
+	}
+	s.mu.Unlock()
+	s.pathMigrateMu.Unlock()
+
+	for _, ms := range closing {
+		_ = ms.Close("run_as_changed")
+	}
+	if s.termMgr != nil {
+		s.termMgr.KillWorkspace(wsKey)
+	}
+	if s.fsWatchMgr != nil {
+		s.fsWatchMgr.CloseWorkspace(wsKey)
+	}
+	if ws.IsRemote() {
+		if s.remotePool != nil {
+			s.remotePool.EvictWorkspace(ws.HostID, ws.Root)
+		}
+	} else if s.sudoPool != nil {
+		s.sudoPool.EvictRoot(ws.Root)
+	}
+
+	evMsg := protocol.Event{
+		Type:        protocol.EventSettingsChanged,
+		Scope:       config.ScopeGlobal.String(),
+		HostID:      ws.HostID,
+		Root:        ws.Root,
+		SettingsVer: ver,
+	}
+	for _, c := range conns {
+		_ = c.Notify(context.Background(), protocol.NotifyEvent, evMsg)
+	}
+
+	return protocol.ProjectSetRunAsResult{
+		Root:        ws.Root,
+		HostID:      ws.HostID,
+		User:        cleanUser,
+		Reconnected: len(closing),
+	}, nil
 }
 
 func (s *Server) handleSessionList(ctx context.Context, raw json.RawMessage) (any, error) {
@@ -1339,6 +1511,7 @@ func (s *Server) handleSessionList(ctx context.Context, raw json.RawMessage) (an
 				ParentSessionID:     parentID,
 				BranchedFromPreview: preview,
 				BranchedDuringTurn:  duringTurn,
+				RunAsUser:           s.resolveRunAsUser(projKey),
 			})
 		}
 	}
@@ -1398,6 +1571,7 @@ func (s *Server) handleSessionList(ctx context.Context, raw json.RawMessage) (an
 			ParentSessionID:     parentID,
 			BranchedFromPreview: preview,
 			BranchedDuringTurn:  duringTurn,
+			RunAsUser:           s.resolveRunAsUser(msKey),
 		})
 	}
 	for id, ps := range proxiedLive {
@@ -1438,6 +1612,7 @@ func (s *Server) handleSessionList(ctx context.Context, raw json.RawMessage) (an
 			ParentSessionID:     h.ParentSessionID,
 			BranchedFromPreview: h.BranchedFromPreview,
 			BranchedDuringTurn:  h.BranchedDuringTurn,
+			RunAsUser:           s.resolveRunAsUser(psKey),
 		})
 	}
 	var checkpoints []protocol.CheckpointSummary
@@ -1707,6 +1882,7 @@ func (s *Server) openManagedSession(ctx context.Context, p openManagedParams) (*
 	leasedRoot := ws.Root
 	initialHostState := ""
 
+	runAsUser := ""
 	if ws.IsRemote() {
 		prof, resolvedID, pErr := s.lookupRemoteProfile(ws.HostID)
 		if pErr != nil {
@@ -1720,12 +1896,15 @@ func (s *Server) openManagedSession(ctx context.Context, p openManagedParams) (*
 		if gErr := s.ensureRemoteBinary(ctx, ws.HostID, prof); gErr != nil {
 			return nil, false, gErr
 		}
-		policy := s.hostPolicyFor(ws.Key())
+		wsKey := ws.Key()
+		runAsUser = s.resolveRunAsUser(wsKey)
+		policy := s.hostPolicyFor(wsKey)
 		lease, lErr := s.remotePool.Acquire(ctx, remote.AcquireRequest{
-			HostID:  ws.HostID,
-			Root:    ws.Root,
-			Profile: prof,
-			Policy:  policy,
+			HostID:    ws.HostID,
+			Root:      ws.Root,
+			RunAsUser: runAsUser,
+			Profile:   prof,
+			Policy:    policy,
 		})
 		if lErr != nil {
 			return nil, false, lErr
@@ -1734,6 +1913,15 @@ func (s *Server) openManagedSession(ctx context.Context, p openManagedParams) (*
 		remoteConn = lease
 		releaseLease = lease.Release
 		initialHostState = string(lease.State().State)
+		hostEnv, _ = lease.Env(ctx)
+	} else if localRunAs := s.resolveRunAsUser(ws.Key()); localRunAs != "" {
+		runAsUser = localRunAs
+		lease, lErr := s.sudoPool.Acquire(ctx, ws.Root, runAsUser, s.hostPolicyFor(ws.Key()))
+		if lErr != nil {
+			return nil, false, lErr
+		}
+		host = lease
+		releaseLease = lease.Release
 		hostEnv, _ = lease.Env(ctx)
 	} else if s.opts.SkipLoginShellEnv {
 		host = tools.LocalHost{}
@@ -1836,6 +2024,7 @@ func (s *Server) openManagedSession(ctx context.Context, p openManagedParams) (*
 		hostState:       initialHostState,
 		remoteConn:      remoteConn,
 		remoteHostLabel: remoteHostLabel,
+		runAsUser:       runAsUser,
 		parentCtx:       context.Background(),
 		logger:          sessLogger,
 		ringMaxEvents:   s.opts.RingMaxEvents,
@@ -2190,12 +2379,14 @@ func (s *Server) openSettingsDocs(ctx context.Context, scope config.SettingScope
 			return nil, storage.Workspace{}, nil, pErr
 		}
 		ws.HostID = resolvedID
-		policy := s.hostPolicyFor(ws.Key())
+		wsKey := ws.Key()
+		policy := s.hostPolicyFor(wsKey)
 		lease, lErr := s.remotePool.Acquire(ctx, remote.AcquireRequest{
-			HostID:  ws.HostID,
-			Root:    ws.Root,
-			Profile: prof,
-			Policy:  policy,
+			HostID:    ws.HostID,
+			Root:      ws.Root,
+			RunAsUser: s.resolveRunAsUser(wsKey),
+			Profile:   prof,
+			Policy:    policy,
 		})
 		if lErr != nil {
 			return nil, storage.Workspace{}, nil, lErr
@@ -2486,14 +2677,110 @@ func (s *Server) anyActiveTurn() bool {
 	return false
 }
 
+// globalSettings returns the current global settings snapshot, or nil when the
+// store registry is unavailable.
+func (s *Server) globalSettings() *config.Settings {
+	if s == nil || s.storeReg == nil || s.storeReg.Global() == nil {
+		return nil
+	}
+	gSnap, _ := s.storeReg.Global().Snapshot()
+	return gSnap
+}
+
+// resolveRunAsUser returns the configured per-workspace sudo -u user for wsKey
+// from global settings, or "" when elevation is disabled.
+func (s *Server) resolveRunAsUser(wsKey string) string {
+	return config.ResolveRunAsUser(s.globalSettings(), wsKey)
+}
+
 // resolveProjectDirName returns the effective project directory name for wsKey
 // from the current global settings snapshot.
 func (s *Server) resolveProjectDirName(wsKey string) string {
-	if s == nil || s.storeReg == nil || s.storeReg.Global() == nil {
-		return config.SagittariusDir
+	return config.ResolveProjectDirName(s.globalSettings(), wsKey)
+}
+
+// enrichPermissionError decorates permission-denied filesystem and project
+// errors with structured protocol.PermissionErrorData (including SuggestedUser
+// on local Unix hosts) so clients can offer one-click `sudo -u <user>` recovery.
+func enrichPermissionError(err error, ws storage.Workspace, targetPath string) error {
+	if err == nil {
+		return nil
 	}
-	gSnap, _ := s.storeReg.Global().Snapshot()
-	return config.ResolveProjectDirName(gSnap, wsKey)
+	lookupLocalSuggested := func(pathHint string) string {
+		if ws.IsRemote() {
+			return ""
+		}
+		statTarget := strings.TrimSpace(pathHint)
+		if statTarget == "" {
+			statTarget = ws.Root
+		} else if !filepath.IsAbs(statTarget) && ws.Root != "" {
+			statTarget = filepath.Join(ws.Root, filepath.FromSlash(statTarget))
+		}
+		if user := toolhost.LookupOwnerUsername(statTarget); user != "" {
+			return user
+		}
+		if ws.Root != "" && statTarget != ws.Root {
+			return toolhost.LookupOwnerUsername(ws.Root)
+		}
+		return ""
+	}
+
+	var rpcErr *jsonrpc.RPCError
+	if errors.As(err, &rpcErr) {
+		if rpcErr.Code != protocol.ErrCodePermissionDenied {
+			return err
+		}
+		var data protocol.PermissionErrorData
+		switch d := rpcErr.Data.(type) {
+		case protocol.PermissionErrorData:
+			data = d
+		case *protocol.PermissionErrorData:
+			if d != nil {
+				data = *d
+			}
+		default:
+			return err
+		}
+		if data.Kind != "permission" {
+			return err
+		}
+		if data.Path == "" {
+			data.Path = targetPath
+		}
+		data.Root = ws.Root
+		data.HostID = ws.HostID
+		if data.SuggestedUser == "" {
+			data.SuggestedUser = lookupLocalSuggested(data.Path)
+		}
+		return &jsonrpc.RPCError{
+			Code:    rpcErr.Code,
+			Message: rpcErr.Message,
+			Data:    data,
+		}
+	}
+
+	if errors.Is(err, fs.ErrPermission) || (ws.IsRemote() && isRemotePermissionDenied(err)) {
+		return &jsonrpc.RPCError{
+			Code:    protocol.ErrCodePermissionDenied,
+			Message: err.Error(),
+			Data: protocol.PermissionErrorData{
+				Kind:          "permission",
+				Path:          targetPath,
+				SuggestedUser: lookupLocalSuggested(targetPath),
+				Root:          ws.Root,
+				HostID:        ws.HostID,
+			},
+		}
+	}
+	return err
+}
+
+func isRemotePermissionDenied(err error) bool {
+	if err == nil {
+		return false
+	}
+	lower := strings.ToLower(err.Error())
+	return strings.Contains(lower, "permission denied")
 }
 
 // hostPolicyFor builds the remote ToolHost confinement policy for wsKey from

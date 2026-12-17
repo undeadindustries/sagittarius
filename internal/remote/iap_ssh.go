@@ -366,11 +366,12 @@ func startIAPSSHWithPool(ctx context.Context, pool *iapSSHPool, opts SSHDialOpti
 	}
 
 	return &SSHStream{
-		sess:   sess,
-		stdin:  stdin,
-		stdout: io.NopCloser(stdout),
-		stderr: stderr,
-		dest:   fmt.Sprintf("iap://%s/%s/%s", opts.IAP.Project, opts.IAP.Zone, opts.IAP.Instance),
+		sess:      sess,
+		stdin:     stdin,
+		stdout:    io.NopCloser(stdout),
+		stderr:    stderr,
+		dest:      fmt.Sprintf("iap://%s/%s/%s", opts.IAP.Project, opts.IAP.Zone, opts.IAP.Instance),
+		runAsUser: strings.TrimSpace(opts.RunAsUser),
 	}, nil
 }
 

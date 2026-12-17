@@ -96,13 +96,33 @@ SAGITTARIUS_SESSION_ID=deploy-1 sagittarius --ssh buildbox:/srv/app --slash "/un
 
 Desktop GUI (macOS, Linux, and Windows):
 
-- Click the host selector in the top-left sidebar header (`Local` by default) to add, test, or provision an OpenSSH or Google Cloud IAP host (or import a `compute.ini` file).
+- Click the host selector in the top-left sidebar header (`Local` by default) to add, test, or provision an OpenSSH or Google Cloud IAP host, or click **Discover GCP VMs...** to pick Compute Engine VMs directly from a GCP project.
 - Select the remote host, then click **Open Project** or **New...** to browse remote directories without blocking the UI.
 - Or hand off directly from a terminal: `sagittarius --gui --ssh buildbox:/srv/app`.
 
 ## Google Cloud IAP TCP Forwarding (`transport: "gcp-iap"`)
 
 Sagittarius includes a built-in Google Cloud Identity-Aware Proxy (IAP) v4 WebSocket tunnel and in-process SSH client for Compute Engine VMs without public IP addresses. No external `gcloud` proxy subprocess is needed at connection time.
+
+### Authenticate with Google Cloud
+
+IAP discovery and tunneling use standard Google Cloud credentials in this order:
+
+1. Credentials stored for a named account via `sagittarius remote gcp-auth`:
+   ```bash
+   sagittarius remote gcp-auth alice@example.com --file ~/adc.json
+   sagittarius remote gcp-auth alice@example.com --clear
+   ```
+2. A per-host `credentialsFile` path (`authorized_user` or `service_account` JSON).
+3. Application Default Credentials (`gcloud auth application-default login` or `GOOGLE_APPLICATION_CREDENTIALS`).
+
+Ephemeral OS Login SSH keys are provisioned automatically unless `--ssh-user` (`iap.sshUser`) overrides the POSIX user.
+
+### Discover GCP VMs (Desktop GUI)
+
+Open **Settings -> SSH Hosts** and click **Discover GCP VMs...** (or switch **Connection Type** to **Google Cloud IAP** inside **Open Remote Project -> + Add New SSH Host...** and click **Discover GCP VMs...**). Sagittarius pre-fills your default `gcloud` project when configured, lists Compute Engine VMs with zone, status, machine type, and internal IP, skips already-configured hosts, and saves selected VMs as `gcp-iap` profiles.
+
+### Manual IAP setup (CLI)
 
 Save an IAP host profile (zone is optional and auto-discovered when omitted):
 
@@ -118,19 +138,30 @@ sagittarius --ssh iap://my-gcp-project/us-central1-a/dev-vm:/srv/app
 sagittarius --ssh iap://alice@example.com@my-gcp-project/dev-vm:/srv/app
 ```
 
-Import `[instance]` sections (`project`, `zone`, `username`, `connection=iap`, `ssh_user`, `default_root`) from an existing `compute.ini` file:
+## Per-Workspace Elevation (`sudo -u <user>`)
 
-```bash
-sagittarius remote import-compute-ini ~/compute.ini --dry-run
-sagittarius remote import-compute-ini ~/compute.ini
+When a local or remote Unix workspace is owned by a service account (such as `www-data` or `nginx`), running as your login user can fail with `permission denied` on file writes, `.sagittarius` setup, or shell commands. Sagittarius supports per-workspace user switching via non-interactive `sudo -n -u <user>`.
+
+### Sudoers requirement
+
+Because background tool calls and daemon workers have no interactive password prompt, your login user needs `NOPASSWD` sudoers permission for the target account on the machine where the workspace lives. Edit sudoers with `visudo -f /etc/sudoers.d/sagittarius-www-data`:
+
+```sudoers
+# Allow alice to run Sagittarius workspace operations as www-data without a password.
+alice ALL=(www-data) NOPASSWD: ALL
 ```
 
-Store or clear Google Cloud credentials JSON (`authorized_user` or `service_account`) in secure storage for a named Google account (otherwise IAP uses `credentialsFile` or Application Default Credentials, and provisions ephemeral OS Login SSH keys automatically unless `--ssh-user` overrides OS Login):
+### Security model
 
-```bash
-sagittarius remote gcp-auth alice@example.com --file ~/adc.json
-sagittarius remote gcp-auth alice@example.com --clear
-```
+Per-workspace elevation is stored strictly in your client global `~/.sagittarius/settings.json` and is never read from `<repo>/.sagittarius/settings.json`. An untrusted repository cannot escalate itself or choose a target user.
+
+### Enabling or disabling elevation
+
+- **TUI:** Run `/sudo <user>` to enable elevation for the active workspace, `/sudo` to inspect the active user, or `/sudo off` to return to your login user.
+- **Desktop GUI:**
+  - Click **Run as user (sudo -u)...** from a project's `...` menu in the sidebar.
+  - When a workspace is elevated, an amber **`sudo -u <user>`** pill appears in the topbar. Click it at any time to switch users or disable elevation.
+  - If opening a workspace, creating a project, editing a file, or running a session hits a permission-denied error on a Unix host, click the inline **Run as user (sudo -u)...** action next to the error banner to apply elevation and reconnect.
 
 ## Settings Precedence and Placement Rules
 

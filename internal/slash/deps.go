@@ -242,4 +242,11 @@ type Deps struct {
 	// ScreenReader is set for --screen-reader sessions. /screen refuses,
 	// because that mode stays in the plain terminal.
 	ScreenReader bool
+	// GetRunAsUser returns the effective per-workspace sudo -u target user, or
+	// "" when elevation is disabled. Optional and nil-safe for tests.
+	GetRunAsUser func() string
+	// SetRunAsUser persists (and applies when supported by the host) the
+	// per-workspace sudo -u target user. An empty user clears elevation.
+	// Optional and nil-safe for tests.
+	SetRunAsUser func(ctx context.Context, user string) (string, error)
 }

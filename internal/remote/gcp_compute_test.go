@@ -582,3 +582,205 @@ func TestGCEHostKeyCallbackFailsClosedOnUnreadableOrMalformedKnownHosts(t *testi
 		}
 	})
 }
+
+func TestDefaultGCPProject(t *testing.T) {
+	clearEnv := func(t *testing.T) {
+		t.Helper()
+		t.Setenv("GOOGLE_CLOUD_PROJECT", "")
+		t.Setenv("GCLOUD_PROJECT", "")
+		t.Setenv("CLOUDSDK_CORE_PROJECT", "")
+		t.Setenv("CLOUDSDK_ACTIVE_CONFIG_NAME", "")
+		t.Setenv("CLOUDSDK_CONFIG", "")
+		t.Setenv("HOME", t.TempDir())
+		if runtime.GOOS == "windows" {
+			t.Setenv("APPDATA", t.TempDir())
+		}
+	}
+
+	t.Run("empty when nothing configured", func(t *testing.T) {
+		clearEnv(t)
+		if got := DefaultGCPProject(); got != "" {
+			t.Fatalf("DefaultGCPProject() = %q, want empty", got)
+		}
+	})
+
+	t.Run("env precedence", func(t *testing.T) {
+		clearEnv(t)
+		t.Setenv("CLOUDSDK_CORE_PROJECT", "core-proj")
+		if got := DefaultGCPProject(); got != "core-proj" {
+			t.Fatalf("CLOUDSDK_CORE_PROJECT = %q, want core-proj", got)
+		}
+		t.Setenv("GCLOUD_PROJECT", "gcloud-proj")
+		if got := DefaultGCPProject(); got != "gcloud-proj" {
+			t.Fatalf("GCLOUD_PROJECT = %q, want gcloud-proj", got)
+		}
+		t.Setenv("GOOGLE_CLOUD_PROJECT", "google-proj")
+		if got := DefaultGCPProject(); got != "google-proj" {
+			t.Fatalf("GOOGLE_CLOUD_PROJECT = %q, want google-proj", got)
+		}
+	})
+
+	t.Run("standard gcloud config_default and active_config", func(t *testing.T) {
+		clearEnv(t)
+		gcloudDir := filepath.Join(t.TempDir(), "gcloud")
+		cfgDir := filepath.Join(gcloudDir, "configurations")
+		if err := os.MkdirAll(cfgDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("CLOUDSDK_CONFIG", gcloudDir)
+
+		defaultINI := "# comment\n[compute]\nzone = us-central1-a\n\n[core]\naccount = alice@example.com\nproject = default-proj\n"
+		if err := os.WriteFile(filepath.Join(cfgDir, "config_default"), []byte(defaultINI), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if got := DefaultGCPProject(); got != "default-proj" {
+			t.Fatalf("config_default = %q, want default-proj", got)
+		}
+
+		// active_config file switches configuration.
+		workINI := "[core]\nproject = work-proj\n"
+		if err := os.WriteFile(filepath.Join(cfgDir, "config_work"), []byte(workINI), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(gcloudDir, "active_config"), []byte("work\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if got := DefaultGCPProject(); got != "work-proj" {
+			t.Fatalf("active_config work = %q, want work-proj", got)
+		}
+
+		// CLOUDSDK_ACTIVE_CONFIG_NAME overrides active_config file.
+		stagingINI := "[core]\nproject = staging-proj\n"
+		if err := os.WriteFile(filepath.Join(cfgDir, "config_staging"), []byte(stagingINI), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("CLOUDSDK_ACTIVE_CONFIG_NAME", "staging")
+		if got := DefaultGCPProject(); got != "staging-proj" {
+			t.Fatalf("CLOUDSDK_ACTIVE_CONFIG_NAME = %q, want staging-proj", got)
+		}
+
+		// Traversal in active config name must be rejected cleanly.
+		t.Setenv("CLOUDSDK_ACTIVE_CONFIG_NAME", "../evil")
+		if got := DefaultGCPProject(); got != "" {
+			t.Fatalf("unsafe active config = %q, want empty", got)
+		}
+	})
+}
+
+func TestGCEResolverListInstances(t *testing.T) {
+	var (
+		mu    sync.Mutex
+		pages int
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path != "/projects/demo-proj/aggregated/instances" {
+			http.NotFound(w, r)
+			return
+		}
+		mu.Lock()
+		pages++
+		mu.Unlock()
+		switch r.URL.Query().Get("pageToken") {
+		case "":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"nextPageToken": "page-2",
+				"items": map[string]any{
+					"zones/us-west1-b": map[string]any{
+						"instances": []map[string]any{
+							{
+								"name":        "z-stopped",
+								"zone":        "https://www.googleapis.com/compute/v1/projects/demo-proj/zones/us-west1-b",
+								"status":      "TERMINATED",
+								"machineType": "https://www.googleapis.com/compute/v1/projects/demo-proj/zones/us-west1-b/machineTypes/e2-medium",
+								"networkInterfaces": []map[string]any{
+									{"networkIP": "10.0.0.2"},
+								},
+							},
+							{
+								"name":        "beta-vm",
+								"zone":        "https://www.googleapis.com/compute/v1/projects/demo-proj/zones/us-west1-b",
+								"status":      "RUNNING",
+								"machineType": "https://www.googleapis.com/compute/v1/projects/demo-proj/zones/us-west1-b/machineTypes/n2-standard-4",
+								"networkInterfaces": []map[string]any{
+									{
+										"networkIP":     "10.0.0.3",
+										"accessConfigs": []map[string]any{{"natIP": "34.1.2.3"}},
+									},
+								},
+							},
+						},
+					},
+				},
+			})
+		case "page-2":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"items": map[string]any{
+					"zones/us-central1-a": map[string]any{
+						"instances": []map[string]any{
+							{
+								"name":        "alpha-vm",
+								"zone":        "https://www.googleapis.com/compute/v1/projects/demo-proj/zones/us-central1-a",
+								"status":      "RUNNING",
+								"machineType": "https://www.googleapis.com/compute/v1/projects/demo-proj/zones/us-central1-a/machineTypes/g2-standard-8",
+								"networkInterfaces": []map[string]any{
+									{"networkIP": "10.1.0.5"},
+								},
+							},
+							{
+								"name":        "alpha-vm",
+								"zone":        "https://www.googleapis.com/compute/v1/projects/demo-proj/zones/europe-west4-a",
+								"status":      "RUNNING",
+								"machineType": "https://www.googleapis.com/compute/v1/projects/demo-proj/zones/europe-west4-a/machineTypes/g2-standard-8",
+							},
+						},
+					},
+				},
+			})
+		default:
+			http.Error(w, "bad token", http.StatusBadRequest)
+		}
+	}))
+	defer srv.Close()
+
+	tp := NewGCPTokenProvider()
+	tp.storeCache(gcpTokenCacheKey(&config.GCPIAPConfig{}), cachedGCPToken{token: "test-token"})
+	resolver := NewGCEResolver(tp)
+	resolver.computeEndpoint = srv.URL + "/"
+
+	if _, err := resolver.ListInstances(context.Background(), "   ", nil); err == nil {
+		t.Fatal("expected error for empty GCP project")
+	}
+
+	got, err := resolver.ListInstances(context.Background(), "demo-proj", nil)
+	if err != nil {
+		t.Fatalf("ListInstances: %v", err)
+	}
+	mu.Lock()
+	gotPages := pages
+	mu.Unlock()
+	if gotPages != 2 {
+		t.Fatalf("pages fetched = %d, want 2", gotPages)
+	}
+	if len(got) != 4 {
+		t.Fatalf("got %d instances, want 4: %+v", len(got), got)
+	}
+
+	// Deterministic sort: RUNNING first, then Name, then Zone.
+	wantOrder := []struct {
+		name, zone, status, mt, intIP, extIP string
+	}{
+		{"alpha-vm", "europe-west4-a", "RUNNING", "g2-standard-8", "", ""},
+		{"alpha-vm", "us-central1-a", "RUNNING", "g2-standard-8", "10.1.0.5", ""},
+		{"beta-vm", "us-west1-b", "RUNNING", "n2-standard-4", "10.0.0.3", "34.1.2.3"},
+		{"z-stopped", "us-west1-b", "TERMINATED", "e2-medium", "10.0.0.2", ""},
+	}
+	for i, w := range wantOrder {
+		g := got[i]
+		if g.Name != w.name || g.Zone != w.zone || g.Project != "demo-proj" ||
+			g.Status != w.status || g.MachineType != w.mt ||
+			g.InternalIP != w.intIP || g.ExternalIP != w.extIP {
+			t.Errorf("instance[%d] = %+v, want %+v", i, g, w)
+		}
+	}
+}

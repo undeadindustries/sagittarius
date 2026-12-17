@@ -60,7 +60,7 @@ func newInProcessWatchEntry(t *testing.T) (*poolEntry, *toolhost.RemoteHost) {
 	p := NewPool(PoolOptions{})
 	e := &poolEntry{
 		pool:     p,
-		key:      poolKey("spark1", root),
+		key:      poolKey("spark1", root, ""),
 		hostID:   "spark1",
 		root:     root,
 		state:    StateReady,

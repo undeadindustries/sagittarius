@@ -4300,6 +4300,30 @@
       },
       "type": "object"
     },
+    "PermissionErrorData": {
+      "additionalProperties": false,
+      "properties": {
+        "hostId": {
+          "type": "string"
+        },
+        "kind": {
+          "type": "string"
+        },
+        "path": {
+          "type": "string"
+        },
+        "root": {
+          "type": "string"
+        },
+        "suggestedUser": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "kind"
+      ],
+      "type": "object"
+    },
     "PlanCard": {
       "additionalProperties": false,
       "properties": {
@@ -4525,6 +4549,9 @@
         "root": {
           "type": "string"
         },
+        "runAsUser": {
+          "type": "string"
+        },
         "sessions": {
           "type": "integer"
         },
@@ -4535,6 +4562,46 @@
       "required": [
         "root",
         "sessions"
+      ],
+      "type": "object"
+    },
+    "ProjectSetRunAsParams": {
+      "additionalProperties": false,
+      "properties": {
+        "hostId": {
+          "type": "string"
+        },
+        "root": {
+          "type": "string"
+        },
+        "user": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "root",
+        "user"
+      ],
+      "type": "object"
+    },
+    "ProjectSetRunAsResult": {
+      "additionalProperties": false,
+      "properties": {
+        "hostId": {
+          "type": "string"
+        },
+        "reconnected": {
+          "type": "integer"
+        },
+        "root": {
+          "type": "string"
+        },
+        "user": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "root"
       ],
       "type": "object"
     },
@@ -5208,6 +5275,77 @@
       ],
       "type": "object"
     },
+    "RemoteDiscoverGCPParams": {
+      "additionalProperties": false,
+      "properties": {
+        "account": {
+          "type": "string"
+        },
+        "credentialsFile": {
+          "type": "string"
+        },
+        "project": {
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "RemoteDiscoverGCPResult": {
+      "additionalProperties": false,
+      "properties": {
+        "defaultProject": {
+          "type": "string"
+        },
+        "instances": {
+          "items": {
+            "$ref": "#/$defs/RemoteGCPInstance"
+          },
+          "type": "array"
+        },
+        "project": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "instances"
+      ],
+      "type": "object"
+    },
+    "RemoteGCPInstance": {
+      "additionalProperties": false,
+      "properties": {
+        "alreadyConfigured": {
+          "type": "boolean"
+        },
+        "externalIp": {
+          "type": "string"
+        },
+        "internalIp": {
+          "type": "string"
+        },
+        "machineType": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "project": {
+          "type": "string"
+        },
+        "status": {
+          "type": "string"
+        },
+        "zone": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "project",
+        "zone"
+      ],
+      "type": "object"
+    },
     "RemoteHostItem": {
       "additionalProperties": false,
       "properties": {
@@ -5670,6 +5808,9 @@
         "root": {
           "type": "string"
         },
+        "runAsUser": {
+          "type": "string"
+        },
         "sessionId": {
           "type": "string"
         },
@@ -6027,6 +6168,9 @@
           "type": "string"
         },
         "root": {
+          "type": "string"
+        },
+        "runAsUser": {
           "type": "string"
         },
         "sessionId": {
@@ -6420,6 +6564,9 @@
           "type": "string"
         },
         "right": {
+          "type": "string"
+        },
+        "runAsUser": {
           "type": "string"
         },
         "runningBgProcs": {

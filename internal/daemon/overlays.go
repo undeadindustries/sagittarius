@@ -139,6 +139,7 @@ func (ms *managedSession) statusSnapshot() protocol.StatusSnapshot {
 		TitleNotice:            strings.ReplaceAll(cs.TitleAnnouncementText, "Ctrl+E rename", "/chat rename"),
 		HostID:                 ms.eng.Workspace.HostID,
 		HostState:              ms.hostState(),
+		RunAsUser:              ms.runAsUser,
 	}
 	if ms.eng != nil {
 		if ms.eng.Workspace.HostID == "" {

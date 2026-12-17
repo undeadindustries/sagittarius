@@ -97,24 +97,59 @@ func ValidateSSHDestination(dest string) error {
 
 // BuildRemoteProxyCommand constructs the POSIX shell command executed on the
 // remote host to launch `sagittarius proxy --root <remoteRoot>`.
-// When proxyPath is empty, it tries `~/.sagittarius/bin/sagittarius` first and
-// falls back to `sagittarius` on PATH.
-func BuildRemoteProxyCommand(proxyPath, remoteRoot string) (string, error) {
+// When proxyPath is empty and no runAsUser is set, it tries
+// `~/.sagittarius/bin/sagittarius` first and falls back to `sagittarius` on PATH.
+// When an optional runAsUser is provided, it validates the POSIX username,
+// launches the proxy via non-interactive `sudo -n -u <user> -- ...`, and prefers
+// `command -v sagittarius` on PATH before `$HOME/.sagittarius/bin/sagittarius`
+// because `$HOME` is commonly 0700 and inaccessible to `<user>`.
+func BuildRemoteProxyCommand(proxyPath, remoteRoot string, runAsUser ...string) (string, error) {
+	if len(runAsUser) > 1 {
+		return "", errors.New("build remote proxy command: at most one runAsUser may be specified")
+	}
+	rawUser := ""
+	if len(runAsUser) == 1 {
+		rawUser = runAsUser[0]
+	}
+	cleanUser, err := config.ValidateRunAsUser(rawUser)
+	if err != nil {
+		return "", fmt.Errorf("validate runAsUser: %w", err)
+	}
 	quotedRoot, err := ShellQuote(remoteRoot)
 	if err != nil {
 		return "", fmt.Errorf("quote remote root: %w", err)
 	}
 	custom := strings.TrimSpace(proxyPath)
-	if custom != "" && !strings.HasPrefix(custom, "local:") {
+	hasCustom := custom != "" && !strings.HasPrefix(custom, "local:")
+
+	if cleanUser == "" {
+		if hasCustom {
+			quotedBin, qErr := ShellQuote(custom)
+			if qErr != nil {
+				return "", fmt.Errorf("quote proxy path: %w", qErr)
+			}
+			return fmt.Sprintf("exec %s proxy --root %s", quotedBin, quotedRoot), nil
+		}
+		return fmt.Sprintf(
+			`if [ -x "$HOME/.sagittarius/bin/sagittarius" ]; then exec "$HOME/.sagittarius/bin/sagittarius" proxy --root %s; else exec sagittarius proxy --root %s; fi`,
+			quotedRoot, quotedRoot,
+		), nil
+	}
+
+	quotedUser, err := ShellQuote(cleanUser)
+	if err != nil {
+		return "", fmt.Errorf("quote runAsUser: %w", err)
+	}
+	if hasCustom {
 		quotedBin, qErr := ShellQuote(custom)
 		if qErr != nil {
 			return "", fmt.Errorf("quote proxy path: %w", qErr)
 		}
-		return fmt.Sprintf("exec %s proxy --root %s", quotedBin, quotedRoot), nil
+		return fmt.Sprintf("exec sudo -n -u %s -- %s proxy --root %s", quotedUser, quotedBin, quotedRoot), nil
 	}
 	return fmt.Sprintf(
-		`if [ -x "$HOME/.sagittarius/bin/sagittarius" ]; then exec "$HOME/.sagittarius/bin/sagittarius" proxy --root %s; else exec sagittarius proxy --root %s; fi`,
-		quotedRoot, quotedRoot,
+		`if p="$(command -v sagittarius 2>/dev/null)"; then exec sudo -n -u %s -- "$p" proxy --root %s; elif [ -x "$HOME/.sagittarius/bin/sagittarius" ]; then exec sudo -n -u %s -- "$HOME/.sagittarius/bin/sagittarius" proxy --root %s; else exec sudo -n -u %s -- sagittarius proxy --root %s; fi`,
+		quotedUser, quotedRoot, quotedUser, quotedRoot, quotedUser, quotedRoot,
 	), nil
 }
 
@@ -161,6 +196,7 @@ type SSHDialOptions struct {
 	ControlDir    string
 	SSHBinary     string
 	BaseEnv       []string
+	RunAsUser     string
 }
 
 // BuildSSHArgs validates opts and builds the `ssh` argument vector (excluding
@@ -253,6 +289,7 @@ type SSHStream struct {
 	stdout    io.ReadCloser
 	stderr    *ringBuffer
 	dest      string
+	runAsUser string
 	closeOnce sync.Once
 	waitOnce  sync.Once
 	waitErr   error
@@ -292,11 +329,12 @@ func StartSSH(ctx context.Context, opts SSHDialOptions) (*SSHStream, error) {
 	}
 
 	return &SSHStream{
-		cmd:    cmd,
-		stdin:  stdin,
-		stdout: stdout,
-		stderr: stderr,
-		dest:   strings.TrimSpace(opts.Destination),
+		cmd:       cmd,
+		stdin:     stdin,
+		stdout:    stdout,
+		stderr:    stderr,
+		dest:      strings.TrimSpace(opts.Destination),
+		runAsUser: strings.TrimSpace(opts.RunAsUser),
 	}, nil
 }
 
@@ -312,7 +350,7 @@ func (s *SSHStream) Stderr() string {
 }
 
 // FormatError decorates err with captured ssh stderr and actionable hints for
-// host-key or BatchMode authentication failures.
+// sudoers NOPASSWD, host-key, or BatchMode authentication failures.
 func (s *SSHStream) FormatError(err error) error {
 	if err == nil {
 		return nil
@@ -322,6 +360,12 @@ func (s *SSHStream) FormatError(err error) error {
 		return err
 	}
 	lower := strings.ToLower(stderr)
+	if s.runAsUser != "" && isSudoPermissionError(lower) {
+		return fmt.Errorf(
+			"sudo -n -u %s requires NOPASSWD sudoers permission on the host (example: <me> ALL=(%s) NOPASSWD: /usr/local/bin/sagittarius proxy *): %s: %w",
+			s.runAsUser, s.runAsUser, stderr, err,
+		)
+	}
 	if s.sess != nil {
 		return fmt.Errorf("%w: remote stderr: %s", err, stderr)
 	}
@@ -332,6 +376,11 @@ func (s *SSHStream) FormatError(err error) error {
 		hint = fmt.Sprintf(" (hint: run `ssh %s` in a terminal once to verify host keys and ssh-agent auth)", s.dest)
 	}
 	return fmt.Errorf("%w: ssh stderr: %s%s", err, stderr, hint)
+}
+
+func isSudoPermissionError(lowerStderr string) bool {
+	return strings.Contains(lowerStderr, "a password is required") ||
+		strings.Contains(lowerStderr, "is not allowed to execute")
 }
 
 // Close closes stdin, waits briefly for clean exit, and kills the ssh process

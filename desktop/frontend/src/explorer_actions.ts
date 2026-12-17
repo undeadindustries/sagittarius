@@ -42,7 +42,7 @@ export interface ExplorerActionsDeps {
   onOpenInTerminal?(dirRel: string): void;
   onDownloadPaths?(relPaths: string[]): void;
   onRemapWorkspacePaths?(wsKey: string, fromRel: string, toRel: string): void;
-  onToast(msg: string, isError?: boolean): void;
+  onToast(msg: string, isError?: boolean, err?: unknown): void;
 }
 
 interface InternalFileClipboard {
@@ -289,7 +289,7 @@ export class ExplorerActionsController {
           this.notifyUndoableOp(wsKey, pinnedRef, op, describeFileOp(op, "do"));
           return true;
         } catch (err) {
-          this.deps.onToast(`Create failed: ${formatError(err)}`, true);
+          this.deps.onToast(`Create failed: ${formatError(err)}`, true, err);
           return false;
         }
       },
@@ -320,7 +320,7 @@ export class ExplorerActionsController {
           this.notifyUndoableOp(wsKey, pinnedRef, op, describeFileOp(op, "do"));
           return true;
         } catch (err) {
-          this.deps.onToast(`Rename failed: ${formatError(err)}`, true);
+          this.deps.onToast(`Rename failed: ${formatError(err)}`, true, err);
           return false;
         }
       },
@@ -382,11 +382,11 @@ export class ExplorerActionsController {
           }
           this.deps.onToast(`Permanently deleted ${noun}.`);
         } catch (permErr) {
-          this.deps.onToast(`Permanent delete failed: ${formatError(permErr)}`, true);
+          this.deps.onToast(`Permanent delete failed: ${formatError(permErr)}`, true, permErr);
         }
         return;
       }
-      this.deps.onToast(`Delete failed: ${msg}`, true);
+      this.deps.onToast(`Delete failed: ${msg}`, true, err);
     }
   }
 
@@ -432,7 +432,7 @@ export class ExplorerActionsController {
           void this.deps.fileTree.refreshDirsForPaths(touched);
         }
       }
-      this.deps.onToast(`Duplicate failed: ${formatError(err)}`, true);
+      this.deps.onToast(`Duplicate failed: ${formatError(err)}`, true, err);
     }
   }
 
@@ -554,7 +554,7 @@ export class ExplorerActionsController {
       if (this.deps.getWorkspaceKey() === wsKey) {
         void this.deps.fileTree.refreshAllExpanded();
       }
-      this.deps.onToast(formatError(err), true);
+      this.deps.onToast(formatError(err), true, err);
       return true;
     }
   }
@@ -580,7 +580,7 @@ export class ExplorerActionsController {
       if (this.deps.getWorkspaceKey() === wsKey) {
         void this.deps.fileTree.refreshAllExpanded();
       }
-      this.deps.onToast(formatError(err), true);
+      this.deps.onToast(formatError(err), true, err);
     }
   }
 
@@ -604,7 +604,7 @@ export class ExplorerActionsController {
       if (this.deps.getWorkspaceKey() === wsKey) {
         void this.deps.fileTree.refreshAllExpanded();
       }
-      this.deps.onToast(formatError(err), true);
+      this.deps.onToast(formatError(err), true, err);
       return true;
     }
   }
@@ -687,7 +687,7 @@ export class ExplorerActionsController {
       if (this.deps.getWorkspaceKey() === wsKey) {
         void this.deps.fileTree.refreshAllExpanded();
       }
-      this.deps.onToast(`${copy ? "Copy" : "Move"} failed: ${formatError(err)}`, true);
+      this.deps.onToast(`${copy ? "Copy" : "Move"} failed: ${formatError(err)}`, true, err);
       return false;
     }
   }

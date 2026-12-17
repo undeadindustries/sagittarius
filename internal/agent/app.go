@@ -181,9 +181,78 @@ func NewApp(cfg AppConfig) *App {
 		}
 	}
 	app.status.Detail = systemPromptStatusDetail(cfg.Runner, app.effectiveSettings())
+	app.status.RunAsUser = app.runAsUser()
 	app.readOnlySetting = config.ResolveReadOnly(app.effectiveSettings(), false)
 	app.deps.Hooks = &appHooks{app: app}
+	app.deps.GetRunAsUser = app.runAsUser
+	app.deps.SetRunAsUser = app.setRunAsUser
 	return app
+}
+
+// workspaceKey returns the canonical workspace key used to look up and persist
+// per-workspace global settings (such as paths.runAsUserByWorkspace).
+func (a *App) workspaceKey() string {
+	if a == nil {
+		return ""
+	}
+	if a.docs != nil {
+		if key := strings.TrimSpace(a.docs.WorkspaceKey()); key != "" {
+			return key
+		}
+	}
+	if a.runner != nil {
+		return strings.TrimSpace(a.runner.WorkDir())
+	}
+	return ""
+}
+
+// globalSettingsSnapshot returns the global-tier settings snapshot for reading
+// global-only options that project settings files are forbidden to override.
+func (a *App) globalSettingsSnapshot() *config.Settings {
+	if a == nil {
+		return nil
+	}
+	if a.docs != nil {
+		if g := a.docs.GlobalSnapshot(); g != nil {
+			return g
+		}
+	}
+	return a.deps.Settings
+}
+
+// runAsUser returns the effective per-workspace sudo -u target user from global
+// settings, or "" when elevation is disabled.
+func (a *App) runAsUser() string {
+	return config.ResolveRunAsUser(a.globalSettingsSnapshot(), a.workspaceKey())
+}
+
+// setRunAsUser validates and persists the per-workspace sudo -u target user in
+// global settings, updates the live status bar badge, and returns a confirmation
+// message for /sudo.
+func (a *App) setRunAsUser(_ context.Context, user string) (string, error) {
+	cleanUser, err := config.ValidateRunAsUser(user)
+	if err != nil {
+		return "", err
+	}
+	wsKey := a.workspaceKey()
+	if wsKey == "" {
+		return "", fmt.Errorf("set workspace sudo user: workspace directory is not available")
+	}
+	if err := a.persistGlobal(func(s *config.Settings) error {
+		if cleanUser == "" {
+			return s.ClearRunAsUserForWorkspace(wsKey)
+		}
+		return s.SetRunAsUserForWorkspace(wsKey, cleanUser)
+	}); err != nil {
+		return "", fmt.Errorf("save workspace sudo user: %w", err)
+	}
+	a.statusMu.Lock()
+	a.status.RunAsUser = cleanUser
+	a.statusMu.Unlock()
+	if cleanUser == "" {
+		return "Workspace sudo elevation cleared in global settings. Restart or reopen this session for standalone tools to pick up the change.", nil
+	}
+	return fmt.Sprintf("Workspace sudo elevation set to %s in global settings. Restart or reopen this session for standalone tools to run as %s.", cleanUser, cleanUser), nil
 }
 
 func (a *App) oauthFlowManager() *mcp.OAuthFlowManager {
@@ -1069,10 +1138,11 @@ func (h *appHooks) RebuildRunner(ctx context.Context) (string, string, error) {
 	label := config.ProviderDisplayID(endpoint.ProviderID)
 
 	next := ui.StatusBar{
-		Left:   workspaceLeft(h.app.runner),
-		Right:  providerModelLabel(label, resolvedModel),
-		Detail: systemPromptStatusDetail(h.app.runner, effectiveSettings),
-		Mode:   h.app.runner.InteractionMode().String(),
+		Left:      workspaceLeft(h.app.runner),
+		Right:     providerModelLabel(label, resolvedModel),
+		Detail:    systemPromptStatusDetail(h.app.runner, effectiveSettings),
+		Mode:      h.app.runner.InteractionMode().String(),
+		RunAsUser: h.app.runAsUser(),
 	}
 	h.app.statusMu.Lock()
 	h.app.providerDisplay = label

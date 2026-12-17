@@ -587,7 +587,14 @@ func mapFSError(op, rel string, err error) error {
 	case errors.Is(err, fs.ErrNotExist), errors.Is(err, syscall.ENOTDIR):
 		return rpcErrWithKind(jsonrpc.ErrInvalidParams, "not_exist", fmt.Sprintf("%s %s: file does not exist", op, rel))
 	case errors.Is(err, fs.ErrPermission):
-		return rpcErrWithKind(protocol.ErrCodePermissionDenied, "permission", fmt.Sprintf("%s %s: permission denied", op, rel))
+		return &jsonrpc.RPCError{
+			Code:    protocol.ErrCodePermissionDenied,
+			Message: fmt.Sprintf("%s %s: permission denied", op, rel),
+			Data: protocol.PermissionErrorData{
+				Kind: "permission",
+				Path: rel,
+			},
+		}
 	case errors.Is(err, fs.ErrExist):
 		return rpcErrWithKind(protocol.ErrCodeFSConflict, "exist", fmt.Sprintf("%s %s: already exists", op, rel))
 	default:

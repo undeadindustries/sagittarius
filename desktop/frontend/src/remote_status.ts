@@ -2,13 +2,29 @@
 // UI copy. They live apart from the DOM code so node tests can cover every
 // branch of the install / update decision without a browser.
 
-import type { RemoteHostItem, RemoteSkewData, RemoteTestResult } from "./types.ts";
+import type {
+  PermissionErrorData,
+  RemoteHostItem,
+  RemoteSkewData,
+  RemoteTestResult,
+} from "./types.ts";
 
 /**
  * JSON-RPC code the daemon returns when a remote host's Sagittarius binary
  * is missing or does not match this app (protocol.ErrCodeHostVersionSkew).
  */
 export const HOST_VERSION_SKEW_CODE = -32011;
+
+/**
+ * JSON-RPC code the daemon returns on filesystem or workspace permission
+ * failures (protocol.ErrCodePermissionDenied).
+ */
+export const PERMISSION_DENIED_CODE = -32009;
+
+/** POSIX username syntax enforced by the daemon and sudo -u modal. */
+export const POSIX_USERNAME_RE = /^[a-z_][a-z0-9_-]{0,31}$/;
+
+const PERMISSION_DENIED_MSG_RE = /permission denied|\bEACCES\b|\bEPERM\b/i;
 
 /** Binary status values mirrored from protocol.RemoteBinary*. */
 export const REMOTE_BINARY_MISSING = "missing";
@@ -294,4 +310,53 @@ export function findExistingHostForAlias(
   const needle = alias.trim();
   if (!needle) return undefined;
   return hosts.find((h) => h.id === needle || h.ssh.trim() === needle);
+}
+
+/** Reports whether user is a valid lowercase POSIX username for sudo -u. */
+export function isValidPosixUsername(user: string): boolean {
+  return POSIX_USERNAME_RE.test(user);
+}
+
+/**
+ * Extracts structured PermissionErrorData from a rejected RPC error or detects
+ * plain permission-denied / EACCES / EPERM messages so the UI can offer a
+ * one-click "Run as user (sudo -u)..." recovery action.
+ */
+export function extractPermissionDeniedInfo(err: unknown): PermissionErrorData | null {
+  const outer = asRecord(err);
+  const rpcErr = asRecord(outer?.["cause"]) ?? outer;
+  const data = asRecord(rpcErr?.["data"]) ?? (outer?.["kind"] === "permission" ? outer : null);
+  if (data) {
+    const kind = optString(data["kind"]);
+    const suggestedUser = optString(data["suggestedUser"]);
+    const path = optString(data["path"]);
+    const root = optString(data["root"]);
+    const hostId = optString(data["hostId"]);
+    if (
+      kind === "permission" ||
+      (rpcErr?.["code"] === PERMISSION_DENIED_CODE && Boolean(suggestedUser))
+    ) {
+      return {
+        kind: "permission",
+        ...(path ? { path } : {}),
+        ...(suggestedUser ? { suggestedUser } : {}),
+        ...(root ? { root } : {}),
+        ...(hostId ? { hostId } : {}),
+      };
+    }
+  }
+  const msg =
+    typeof err === "string"
+      ? err
+      : err instanceof Error
+        ? err.message
+        : typeof rpcErr?.["message"] === "string"
+          ? rpcErr["message"]
+          : typeof outer?.["message"] === "string"
+            ? outer["message"]
+            : "";
+  if (msg && PERMISSION_DENIED_MSG_RE.test(msg)) {
+    return { kind: "permission" };
+  }
+  return null;
 }

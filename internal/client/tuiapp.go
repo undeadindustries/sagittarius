@@ -37,6 +37,8 @@ type AttachedApp struct {
 	client    *pkgclient.Client
 	sessionID string
 	clientID  string
+	root      string
+	hostID    string
 	targetUI  ui.UI
 	unsub     func()
 	closeOnce sync.Once
@@ -85,19 +87,16 @@ func AttachSession(ctx context.Context, c *pkgclient.Client, sessionID, clientID
 	}
 
 	app := &AttachedApp{
-		client:    c,
-		sessionID: sessionID,
-		clientID:  clientID,
-		targetUI:  targetUI,
-		latestSeq: snap.LatestSeq,
-		openOuts:  make(map[chan ui.StreamEvent]struct{}),
-		prompts:   make(map[string]openPrompt),
-		statusCache: ui.StatusBar{
-			Mode:   snap.Session.Status.Mode,
-			Left:   snap.Session.Status.Left,
-			Right:  snap.Session.Status.Right,
-			Detail: snap.Session.Status.Detail,
-		},
+		client:      c,
+		sessionID:   sessionID,
+		clientID:    clientID,
+		root:        snap.Session.Root,
+		hostID:      snap.Session.HostID,
+		targetUI:    targetUI,
+		latestSeq:   snap.LatestSeq,
+		openOuts:    make(map[chan ui.StreamEvent]struct{}),
+		prompts:     make(map[string]openPrompt),
+		statusCache: statusBarFromSnapshot(snap.Session.Status, snap.Session.RunAsUser),
 		statusSnap:  snap.Session.Status,
 		cachedOps:   opsRes.Operations,
 		deliverWake: make(chan struct{}, 1),
@@ -566,6 +565,10 @@ func (a *AttachedApp) invokeSlash(ctx context.Context, line string) (<-chan ui.S
 			out <- ui.StreamEvent{Type: ui.StreamDone}
 			return
 		}
+		if strings.EqualFold(fields[0], "sudo") {
+			a.invokeSudo(ctx, line, out)
+			return
+		}
 		path, args := a.matchOpPath(fields)
 		res, err := a.client.OpsInvoke(ctx, protocol.OpsInvokeParams{
 			SessionID: a.sessionID,
@@ -639,12 +642,7 @@ func (a *AttachedApp) onEvent(ev protocol.Event) {
 	out := a.turnOut
 	tUI := a.targetUI
 	if ev.Type == protocol.EventStatus && ev.Status != nil {
-		a.statusCache = ui.StatusBar{
-			Mode:   ev.Status.Mode,
-			Left:   ev.Status.Left,
-			Right:  ev.Status.Right,
-			Detail: ev.Status.Detail,
-		}
+		a.statusCache = statusBarFromSnapshot(*ev.Status, "")
 		a.statusSnap = *ev.Status
 	} else if ev.Type == protocol.EventRemoteState && ev.SessionID == a.sessionID && ev.HostID != "" {
 		a.statusSnap.HostID = ev.HostID
@@ -660,12 +658,7 @@ func (a *AttachedApp) onEvent(ev protocol.Event) {
 	switch ev.Type {
 	case protocol.EventStatus:
 		if ev.Status != nil && tUI != nil {
-			st := ui.StatusBar{
-				Mode:   ev.Status.Mode,
-				Left:   ev.Status.Left,
-				Right:  ev.Status.Right,
-				Detail: ev.Status.Detail,
-			}
+			st := statusBarFromSnapshot(*ev.Status, "")
 			a.enqueue(func() { _ = tUI.SetStatus(st) }, false)
 		}
 		return
@@ -711,6 +704,8 @@ func (a *AttachedApp) resync() {
 	if snap.LatestSeq > a.latestSeq {
 		a.latestSeq = snap.LatestSeq
 	}
+	st := statusBarFromSnapshot(snap.Session.Status, snap.Session.RunAsUser)
+	a.statusCache = st
 	a.statusSnap = snap.Session.Status
 	out := a.turnOut
 	tUI := a.targetUI
@@ -722,6 +717,8 @@ func (a *AttachedApp) resync() {
 	a.mu.Unlock()
 
 	if tUI != nil {
+		// Push refreshed status (including RunAsUser) before replaying scrollback.
+		_ = tUI.SetStatus(st)
 		_ = tUI.RenderStream(ui.StreamEvent{Type: ui.StreamClearScrollback})
 		for _, entry := range ScrollbackEntries(snap) {
 			_ = tUI.RenderStream(ui.StreamEvent{
@@ -1024,4 +1021,91 @@ func (a *AttachedApp) ComposerStatus() ui.ComposerStatus {
 		RemoteHostID:          st.HostID,
 		RemoteHostState:       st.HostState,
 	}
+}
+
+// statusBarFromSnapshot projects a wire StatusSnapshot onto ui.StatusBar,
+// falling back to fallbackRunAs when the snapshot itself omits RunAsUser.
+func statusBarFromSnapshot(st protocol.StatusSnapshot, fallbackRunAs string) ui.StatusBar {
+	runAs := strings.TrimSpace(st.RunAsUser)
+	if runAs == "" {
+		runAs = strings.TrimSpace(fallbackRunAs)
+	}
+	return ui.StatusBar{
+		Mode:      st.Mode,
+		Left:      st.Left,
+		Right:     st.Right,
+		Detail:    st.Detail,
+		RunAsUser: runAs,
+	}
+}
+
+// invokeSudo routes /sudo through the daemon's project/setRunAs RPC so the
+// daemon immediately recycles the workspace ToolHost, while reusing the slash
+// processor for argument parsing, validation, and status formatting.
+func (a *AttachedApp) invokeSudo(ctx context.Context, line string, out chan<- ui.StreamEvent) {
+	deps := slash.Deps{
+		GetRunAsUser: func() string {
+			a.mu.Lock()
+			defer a.mu.Unlock()
+			return a.statusCache.RunAsUser
+		},
+		SetRunAsUser: func(callCtx context.Context, user string) (string, error) {
+			res, err := a.client.ProjectSetRunAs(callCtx, protocol.ProjectSetRunAsParams{
+				Root:   a.root,
+				HostID: a.hostID,
+				User:   user,
+			})
+			if err != nil {
+				return "", fmt.Errorf("set workspace sudo user: %w", err)
+			}
+			a.applyRunAsUser(res.User)
+			return formatAttachedSudoConfirmation(res), nil
+		},
+	}
+	res := slash.NewProcessor().Process(ctx, line, deps)
+	for _, msg := range res.Messages {
+		out <- ui.StreamEvent{Type: ui.StreamInfo, Text: msg + "\n"}
+	}
+	if res.Err != nil {
+		out <- ui.StreamEvent{Type: ui.StreamError, Err: res.Err}
+	}
+	out <- ui.StreamEvent{Type: ui.StreamDone}
+}
+
+// applyRunAsUser updates the cached status bar and pushes it to targetUI so
+// the TUI footer reflects /sudo immediately without waiting for another turn.
+func (a *AttachedApp) applyRunAsUser(user string) {
+	clean := strings.TrimSpace(user)
+	a.mu.Lock()
+	a.statusCache.RunAsUser = clean
+	a.statusSnap.RunAsUser = clean
+	st := a.statusCache
+	tUI := a.targetUI
+	a.mu.Unlock()
+	if tUI != nil {
+		a.enqueue(func() {
+			// Best-effort status refresh; TUI also polls Status() on StreamDone.
+			_ = tUI.SetStatus(st)
+		}, false)
+	}
+}
+
+func formatAttachedSudoConfirmation(res *protocol.ProjectSetRunAsResult) string {
+	if res == nil {
+		return "Workspace sudo elevation updated."
+	}
+	unit := "sessions"
+	if res.Reconnected == 1 {
+		unit = "session"
+	}
+	if strings.TrimSpace(res.User) == "" {
+		if res.Reconnected > 0 {
+			return fmt.Sprintf("Workspace sudo elevation disabled (reconnected %d %s).", res.Reconnected, unit)
+		}
+		return "Workspace sudo elevation disabled."
+	}
+	if res.Reconnected > 0 {
+		return fmt.Sprintf("Workspace sudo elevation set to %s (reconnected %d %s).", res.User, res.Reconnected, unit)
+	}
+	return fmt.Sprintf("Workspace sudo elevation set to %s.", res.User)
 }

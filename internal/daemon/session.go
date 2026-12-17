@@ -118,6 +118,7 @@ type managedSession struct {
 	hostStateVal        string
 	remoteConn          remoteConnector
 	remoteHostLabel     string
+	runAsUser           string
 	sideQuestion        bool
 	parentSessionID     string
 	branchedFromPreview string
@@ -136,6 +137,7 @@ type sessionParams struct {
 	hostState       string
 	remoteConn      remoteConnector
 	remoteHostLabel string
+	runAsUser       string
 	parentCtx       context.Context
 	logger          *slog.Logger
 	ringMaxEvents   int
@@ -189,6 +191,7 @@ func newManagedSession(p sessionParams) *managedSession {
 		hostStateVal:    p.hostState,
 		remoteConn:      p.remoteConn,
 		remoteHostLabel: p.remoteHostLabel,
+		runAsUser:       p.runAsUser,
 	}
 	if p.eng != nil {
 		ms.sideQuestion = p.eng.SideQuestion
@@ -400,6 +403,7 @@ func (ms *managedSession) Handle() protocol.SessionHandle {
 		ParentSessionID:     parentID,
 		BranchedFromPreview: preview,
 		BranchedDuringTurn:  duringTurn,
+		RunAsUser:           ms.runAsUser,
 	}
 }
 

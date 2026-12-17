@@ -229,6 +229,12 @@ func TestAuthorizeMatrix(t *testing.T) {
 		{name: "admin+approve allows remote session/delete", ctx: tcpCtx(tlsca.CapAdmin, tlsca.CapApprove), method: protocol.MethodSessionDelete, params: protocol.SessionDeleteParams{HostID: "devbox", Root: "/srv/app", SessionID: "s-1"}, wantCode: 0},
 		{name: "admin without approve denied remote session/archive", ctx: tcpCtx(tlsca.CapAdmin), method: protocol.MethodSessionArchive, params: protocol.SessionArchiveParams{HostID: "devbox", Root: "/srv/app", SessionID: "s-1", Archived: true}, wantCode: protocol.ErrCodeCapabilityRequired},
 		{name: "admin+approve allows remote session/archive", ctx: tcpCtx(tlsca.CapAdmin, tlsca.CapApprove), method: protocol.MethodSessionArchive, params: protocol.SessionArchiveParams{HostID: "devbox", Root: "/srv/app", SessionID: "s-1", Archived: true}, wantCode: 0},
+		{name: "approve denied remote/discoverGCP", ctx: tcpCtx(tlsca.CapApprove), method: protocol.MethodRemoteDiscoverGCP, params: protocol.RemoteDiscoverGCPParams{Project: "demo"}, wantCode: protocol.ErrCodeCapabilityRequired},
+		{name: "admin allows remote/discoverGCP", ctx: tcpCtx(tlsca.CapAdmin), method: protocol.MethodRemoteDiscoverGCP, params: protocol.RemoteDiscoverGCPParams{Project: "demo"}, wantCode: 0},
+		{name: "approve denied local project/setRunAs", ctx: tcpCtx(tlsca.CapApprove), method: protocol.MethodProjectSetRunAs, params: protocol.ProjectSetRunAsParams{Root: "/tmp/p", User: "appuser"}, wantCode: protocol.ErrCodeCapabilityRequired},
+		{name: "admin allows local project/setRunAs", ctx: tcpCtx(tlsca.CapAdmin), method: protocol.MethodProjectSetRunAs, params: protocol.ProjectSetRunAsParams{Root: "/tmp/p", User: "appuser"}, wantCode: 0},
+		{name: "admin without approve denied remote project/setRunAs", ctx: tcpCtx(tlsca.CapAdmin), method: protocol.MethodProjectSetRunAs, params: protocol.ProjectSetRunAsParams{HostID: "devbox", Root: "/srv/app", User: "appuser"}, wantCode: protocol.ErrCodeCapabilityRequired},
+		{name: "admin+approve allows remote project/setRunAs", ctx: tcpCtx(tlsca.CapAdmin, tlsca.CapApprove), method: protocol.MethodProjectSetRunAs, params: protocol.ProjectSetRunAsParams{HostID: "devbox", Root: "/srv/app", User: "appuser"}, wantCode: 0},
 
 		// Finding 5: expired cert on live connection rejected immediately on next RPC.
 		{
