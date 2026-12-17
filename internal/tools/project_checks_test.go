@@ -3,6 +3,7 @@ package tools
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 
 	"github.com/undeadindustries/sagittarius/internal/modes"
@@ -129,6 +130,9 @@ func checkEntry(t *testing.T, res map[string]any, name string) map[string]any {
 // syntax error). A fake mypy on PATH echoes its arguments so the test sees the
 // exact argv; ruff is absent, so only mypy runs.
 func TestProjectChecksNarrowsPathsPerCheck(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("uses #!/bin/sh check scripts")
+	}
 	root := t.TempDir()
 	for name, body := range map[string]string{
 		"pyproject.toml": "[project]\nname = \"x\"\nrequires-python = \">=3.11\"\n",

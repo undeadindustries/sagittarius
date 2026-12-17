@@ -119,8 +119,9 @@ func TestProjectSlugMergesSplitSlugChats(t *testing.T) {
 			if after.Projects[link] != aliasSlug {
 				t.Fatalf("alias key rewritten: %v", after.Projects)
 			}
-			if after.Projects[target] != tc.wantPrimary {
-				t.Fatalf("canonical key = %q, want %q", after.Projects[target], tc.wantPrimary)
+			wantKey := registryKeyForOS(target)
+			if after.Projects[wantKey] != tc.wantPrimary && after.Projects[target] != tc.wantPrimary {
+				t.Fatalf("canonical key = %q (raw %q), want %q", after.Projects[wantKey], after.Projects[target], tc.wantPrimary)
 			}
 		})
 	}

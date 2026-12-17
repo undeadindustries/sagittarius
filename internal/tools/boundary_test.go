@@ -17,6 +17,9 @@ func newTestWorkspace(t *testing.T) *Workspace {
 }
 
 func TestProjectBoundaryAllow(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("uses POSIX /tmp/out.txt shell path assertions")
+	}
 	ws := newTestWorkspace(t)
 	outside := filepath.Join(filepath.Dir(ws.Root()), "escape.txt")
 	protected := filepath.Join(ws.Root(), ".sagittarius", "snapshots", "x.jsonl")
@@ -99,6 +102,9 @@ func TestProjectBoundaryAllow(t *testing.T) {
 }
 
 func TestShellMutatesOutsideRoot(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("uses POSIX /tmp/out.txt shell path assertions")
+	}
 	root := t.TempDir()
 	cases := []struct {
 		name    string

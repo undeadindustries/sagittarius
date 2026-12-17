@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/binary"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -112,6 +113,9 @@ func TestResolvePowerShell(t *testing.T) {
 }
 
 func TestShellToolTargetsHostOS(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("uses POSIX /virtual/workspace root")
+	}
 	tests := []struct {
 		name         string
 		goos         string

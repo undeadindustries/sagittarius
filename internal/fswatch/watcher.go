@@ -78,7 +78,7 @@ type Watcher struct {
 	fsw *fsnotify.Watcher
 
 	mu        sync.Mutex
-	watched   map[string]struct{} // abs dir -> struct{}
+	watched   map[string]os.FileInfo // abs dir -> stat info at watch time
 	closed    bool
 	doneCh    chan struct{}
 	closeOnce sync.Once
@@ -155,7 +155,7 @@ func New(cfg Config, onBatch func(Batch)) (*Watcher, error) {
 		maxDirEntries: maxEntries,
 		onBatch:       onBatch,
 		fsw:           fsw,
-		watched:       make(map[string]struct{}),
+		watched:       make(map[string]os.FileInfo),
 		doneCh:        make(chan struct{}),
 	}
 	go w.loop()
@@ -181,8 +181,16 @@ func (w *Watcher) SetTargets(dirs []string, files []string, watchGit bool) (Stat
 	for _, liveDir := range liveList {
 		liveSet[filepath.Clean(liveDir)] = struct{}{}
 	}
-	for trackedDir := range w.watched {
+	for trackedDir, prevInfo := range w.watched {
 		if _, alive := liveSet[trackedDir]; !alive {
+			delete(w.watched, trackedDir)
+			continue
+		}
+		// If the directory was deleted and recreated before fsnotify's loop
+		// processed IN_IGNORED, liveSet still lists the stale path pointing to
+		// the old inode. Detecting the inode change lets us drop and re-add.
+		if curInfo, statErr := os.Stat(trackedDir); statErr != nil || (prevInfo != nil && !os.SameFile(prevInfo, curInfo)) {
+			_ = w.fsw.Remove(trackedDir)
 			delete(w.watched, trackedDir)
 		}
 	}
@@ -272,7 +280,8 @@ func (w *Watcher) SetTargets(dirs []string, files []string, watchGit bool) (Stat
 			}
 			continue
 		}
-		w.watched[newDir] = struct{}{}
+		info, _ := os.Stat(newDir)
+		w.watched[newDir] = info
 	}
 
 	return Status{
@@ -287,7 +296,7 @@ func (w *Watcher) Close() error {
 	w.closeOnce.Do(func() {
 		w.mu.Lock()
 		w.closed = true
-		w.watched = make(map[string]struct{})
+		w.watched = make(map[string]os.FileInfo)
 		w.mu.Unlock()
 		closeErr = w.fsw.Close()
 		<-w.doneCh

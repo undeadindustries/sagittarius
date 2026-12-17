@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"sort"
 	"strings"
@@ -358,6 +359,9 @@ func (p *fakePTYProc) Wait() error {
 }
 
 func TestBuiltinToolsRouteThroughHost(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("uses POSIX /virtual/workspace root")
+	}
 	const virtualRoot = "/virtual/workspace"
 	fh := newFakeHost(virtualRoot)
 	ws, err := NewWorkspace(virtualRoot, fh)
@@ -508,6 +512,9 @@ func TestHostWorkspaceRejectsTraversalAndSymlinkEscape(t *testing.T) {
 }
 
 func TestLocalHostLookPathUsesProvidedEnvSlice(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("uses POSIX chmod 0755 executable without .exe/.cmd extension")
+	}
 	customDir := t.TempDir()
 	binPath := filepath.Join(customDir, "custom-host-tool")
 	if err := os.WriteFile(binPath, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {

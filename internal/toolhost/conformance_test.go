@@ -196,8 +196,9 @@ func TestServerWireErrorCode_PermissionDeniedIsMinus32009(t *testing.T) {
 	}
 
 	var readRes protocol.HostReadResult
+	outsidePath := filepath.Join(t.TempDir(), "outside.txt")
 	callErr := rawConn.Call(ctx, protocol.MethodHostFSRead, protocol.HostReadParams{
-		Path:   "/etc/hosts",
+		Path:   outsidePath,
 		Length: 64,
 	}, &readRes)
 	var rpcErr *jsonrpc.RPCError

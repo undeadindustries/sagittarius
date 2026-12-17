@@ -16,6 +16,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/undeadindustries/sagittarius/internal/diagnostics"
@@ -303,6 +304,9 @@ func (c *Client) call(ctx context.Context, method string, params any) (json.RawM
 	}()
 
 	if err := WriteFrame(c.in, b); err != nil {
+		if errors.Is(err, syscall.EPIPE) || errors.Is(err, os.ErrClosed) || !c.Alive() {
+			return nil, fmt.Errorf("%w: %v", ErrServerClosed, err)
+		}
 		return nil, err
 	}
 

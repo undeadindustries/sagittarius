@@ -7,7 +7,9 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
+	"strings"
 )
 
 // ChatsDirName is the per-project subdirectory of tmp/<slug> that holds
@@ -54,6 +56,14 @@ func (r *projectRegistry) mergeAliasSlugs(data *registryData) {
 			continue
 		}
 		primary, ok := data.Projects[canonical]
+		if !ok && runtime.GOOS == "windows" {
+			for _, root := range roots {
+				if strings.EqualFold(root, canonical) {
+					primary, ok = data.Projects[root], true
+					break
+				}
+			}
+		}
 		if !ok {
 			primary = slugs[0]
 			data.Projects[canonical] = primary

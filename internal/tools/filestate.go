@@ -21,7 +21,8 @@ type FileStateRegistry struct {
 	locks  map[string]*sync.Mutex
 
 	stateMu    sync.Mutex
-	reads      map[string]map[string]time.Time
+	seq        uint64
+	reads      map[string]map[string]uint64
 	writes     map[string]map[string]time.Time
 	lastWriter map[string]writeStamp
 }
@@ -29,13 +30,14 @@ type FileStateRegistry struct {
 type writeStamp struct {
 	agentID string
 	at      time.Time
+	seq     uint64
 }
 
 // NewFileStateRegistry returns an empty registry.
 func NewFileStateRegistry() *FileStateRegistry {
 	return &FileStateRegistry{
 		locks:      make(map[string]*sync.Mutex),
-		reads:      make(map[string]map[string]time.Time),
+		reads:      make(map[string]map[string]uint64),
 		writes:     make(map[string]map[string]time.Time),
 		lastWriter: make(map[string]writeStamp),
 	}
@@ -48,7 +50,8 @@ func (r *FileStateRegistry) RecordRead(agentID, absPath string) {
 	}
 	r.stateMu.Lock()
 	defer r.stateMu.Unlock()
-	stampLocked(r.reads, agentID, absPath, time.Now())
+	r.seq++
+	stampSeqLocked(r.reads, agentID, absPath, r.seq)
 }
 
 // RecordWrite notes that agentID wrote absPath at this moment. The writer's
@@ -60,9 +63,10 @@ func (r *FileStateRegistry) RecordWrite(agentID, absPath string) {
 	now := time.Now()
 	r.stateMu.Lock()
 	defer r.stateMu.Unlock()
-	r.lastWriter[absPath] = writeStamp{agentID: agentID, at: now}
+	r.seq++
+	r.lastWriter[absPath] = writeStamp{agentID: agentID, at: now, seq: r.seq}
 	stampLocked(r.writes, agentID, absPath, now)
-	stampLocked(r.reads, agentID, absPath, now)
+	stampSeqLocked(r.reads, agentID, absPath, r.seq)
 }
 
 // WrittenBy returns the paths agentID wrote, sorted. Unlike the last-writer
@@ -91,6 +95,15 @@ func stampLocked(m map[string]map[string]time.Time, agentID, absPath string, at 
 	byPath[absPath] = at
 }
 
+func stampSeqLocked(m map[string]map[string]uint64, agentID, absPath string, seq uint64) {
+	byPath := m[agentID]
+	if byPath == nil {
+		byPath = make(map[string]uint64)
+		m[agentID] = byPath
+	}
+	byPath[absPath] = seq
+}
+
 // CheckStale reports whether another agent wrote absPath after agentID last
 // read it, naming that agent. A path this agent never read is not stale: it
 // has no prior view to invalidate.
@@ -100,7 +113,7 @@ func (r *FileStateRegistry) CheckStale(agentID, absPath string) (string, bool) {
 	}
 	r.stateMu.Lock()
 	defer r.stateMu.Unlock()
-	readAt, ok := r.reads[agentID][absPath]
+	readSeq, ok := r.reads[agentID][absPath]
 	if !ok {
 		return "", false
 	}
@@ -108,7 +121,7 @@ func (r *FileStateRegistry) CheckStale(agentID, absPath string) (string, bool) {
 	if !ok || last.agentID == agentID {
 		return "", false
 	}
-	if last.at.After(readAt) {
+	if last.seq > readSeq {
 		return last.agentID, true
 	}
 	return "", false

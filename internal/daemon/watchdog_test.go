@@ -260,6 +260,9 @@ func TestWatchdogDrainingRefusesNewTurnsAndExitsAfterInFlightTurn(t *testing.T) 
 // rejects new session creation/resume on existing connections and exits as soon
 // as the in-flight turn completes.
 func TestWatchdogEvictionRefusesSessionsAndReleasesLockWhileDraining(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows cannot unlink an open lock file while the daemon holds it")
+	}
 	inTurn := make(chan struct{})
 	releaseTurn := make(chan struct{})
 	sockPath, done := startWatchedDaemonWithOpts(t, daemon.ServerOptions{

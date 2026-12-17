@@ -2,6 +2,7 @@ package tools
 
 import (
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -85,6 +86,9 @@ func TestValidateWindowsPath(t *testing.T) {
 }
 
 func TestResolvePathWindowsHostRejectsAliases(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("uses POSIX /virtual/workspace root")
+	}
 	const root = "/virtual/workspace"
 	tests := []struct {
 		name    string

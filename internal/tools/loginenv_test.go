@@ -16,6 +16,9 @@ import (
 )
 
 func TestCaptureLoginEnvStripsBannerAndPreservesMultilineValues(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX login shell capture test")
+	}
 	dir := t.TempDir()
 	fakeShell := filepath.Join(dir, "fake-login-shell.sh")
 	script := "#!/bin/sh\n" +

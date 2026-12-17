@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"time"
@@ -751,6 +752,11 @@ func (s *Server) requireAuthorizedWorkspace(ws storage.Workspace) error {
 	if err == nil {
 		if _, ok := projects[wantKey]; ok {
 			return nil
+		}
+		if runtime.GOOS == "windows" {
+			if _, ok := projects[strings.ToLower(wantKey)]; ok {
+				return nil
+			}
 		}
 	}
 	return &jsonrpc.RPCError{
