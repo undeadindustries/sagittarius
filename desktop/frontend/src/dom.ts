@@ -10,12 +10,46 @@ export interface ElementProps {
   attrs?: Record<string, string>;
 }
 
+const NON_TEXT_INPUT_TYPES = new Set([
+  "checkbox",
+  "radio",
+  "file",
+  "hidden",
+  "range",
+  "color",
+  "button",
+  "submit",
+  "reset",
+  "image",
+]);
+
+function applyLiteralTextDefaults(
+  tag: string,
+  node: HTMLElement,
+  attrs?: Record<string, string>,
+): void {
+  if (tag === "input") {
+    const inputType = (attrs?.type ?? "text").trim().toLowerCase();
+    if (!NON_TEXT_INPUT_TYPES.has(inputType)) {
+      node.setAttribute("autocapitalize", "none");
+      node.setAttribute("autocorrect", "off");
+      node.setAttribute("spellcheck", "false");
+    }
+    return;
+  }
+  if (tag === "textarea") {
+    node.setAttribute("autocapitalize", "none");
+    node.setAttribute("autocorrect", "off");
+  }
+}
+
 export function el<K extends keyof HTMLElementTagNameMap>(
   tag: K,
   props?: ElementProps,
   children?: readonly (Node | string)[],
 ): HTMLElementTagNameMap[K] {
   const node = document.createElement(tag);
+  applyLiteralTextDefaults(tag, node, props?.attrs);
   if (props) {
     if (props.className) node.className = props.className;
     if (props.id) node.id = props.id;
