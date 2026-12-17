@@ -56,6 +56,8 @@ sagittarius remote provision buildbox --yes --proxy-binary /tmp/sagittarius-linu
 
 Every provisioning path verifies the SHA-256 digest on the remote host before atomically renaming the binary into place (`0700` directory, `0755` executable). Set `--provisioning never` on hosts managed exclusively by configuration management tools.
 
+When both exist on a remote host, SSH prefers `~/.sagittarius/bin/sagittarius` over a system install such as `/usr/local/bin/sagittarius`. If only `/usr/local/bin/sagittarius` is installed and up to date, SSH uses it directly; if it is outdated and you approve an update, Sagittarius installs the new version into `~/.sagittarius/bin/sagittarius` without needing `sudo` or modifying `/usr/local/bin`.
+
 ### Keeping the remote binary current
 
 Before the first remote session on a host, Sagittarius checks the installed binary. It compares the version first, then the SHA-256 digest, so rebuilding the same version is still detected. The result is one of:

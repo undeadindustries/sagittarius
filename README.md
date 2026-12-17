@@ -58,12 +58,14 @@ sudo mv sagittarius /usr/local/bin/
 sagittarius --version
 ```
 
-To pin a version, set `VERSION` by hand (for example `VERSION=v0.25.0`) and skip the first command.
+To pin a version, set `VERSION` by hand (for example `VERSION=v0.30.1`) and skip the first command. If you only plan to connect to a Linux or macOS server over SSH from your laptop, you do not need to install Sagittarius on the server manually — SSH sessions install and update a helper binary in `~/.sagittarius/bin/sagittarius` automatically (see [docs/remote.md](docs/remote.md)).
 
-The macOS binaries are not signed with an Apple Developer account, so Gatekeeper blocks the first run. Remove the quarantine flag after you install:
+The macOS CLI and desktop app are not signed with an Apple Developer account, so Gatekeeper blocks the first run. Remove the quarantine flag after you install:
 
 ```bash
 sudo xattr -d com.apple.quarantine /usr/local/bin/sagittarius
+# For the desktop app:
+xattr -dr com.apple.quarantine /Applications/Sagittarius.app
 ```
 
 ### Desktop app
@@ -72,7 +74,7 @@ There is also a desktop app for macOS, Linux (`.deb` and `.tar.gz`), and Windows
 
 ### From source
 
-Building from source needs Go 1.27.4 or later ([go.dev/dl](https://go.dev/dl/)).
+Building from source needs Go 1.27.5 or later ([go.dev/dl](https://go.dev/dl/)).
 
 ```bash
 make build
