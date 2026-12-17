@@ -119,11 +119,12 @@ func (p *fakePTY) Resize(rows, cols uint16) error {
 
 type fakeHost struct {
 	tools.LocalHost
-	info      tools.HostInfo
-	env       []string
-	lookPaths map[string]string
-	statOK    map[string]bool
-	evalMap   map[string]string
+	info         tools.HostInfo
+	env          []string
+	lookPaths    map[string]string
+	statOK       map[string]bool
+	confinedRoot string
+	evalMap      map[string]string
 
 	mu       sync.Mutex
 	lastSpec tools.ProcessSpec
@@ -155,6 +156,9 @@ func (f fakeFileInfo) Sys() any           { return nil }
 func (h *fakeHost) Stat(p string) (fs.FileInfo, error) {
 	if isDir, ok := h.statOK[p]; ok {
 		return fakeFileInfo{name: filepath.Base(p), dir: isDir}, nil
+	}
+	if h.confinedRoot != "" && !strings.HasPrefix(p, h.confinedRoot) {
+		return nil, fs.ErrPermission
 	}
 	return os.Stat(p)
 }
@@ -238,6 +242,159 @@ func TestShellAndEnvResolution(t *testing.T) {
 		}
 		if info.Title != "pwsh" || host.lastSpec.Path != `C:\Program Files\PowerShell\7\pwsh.exe` || !slices.Equal(host.lastSpec.Args, []string{"-NoLogo"}) {
 			t.Fatalf("unexpected windows shell: info=%+v spec=%+v", info, host.lastSpec)
+		}
+		for _, e := range host.lastSpec.Env {
+			if strings.HasPrefix(e, "SHELL=") {
+				t.Fatalf("Windows PTY must not inject Unix SHELL env: %v", host.lastSpec.Env)
+			}
+		}
+	})
+
+	t.Run("Confined remote Linux host resolves /bin/bash via LookPath and stamps SHELL", func(t *testing.T) {
+		t.Parallel()
+		root := t.TempDir()
+		host := &fakeHost{
+			info:         tools.HostInfo{OS: "linux", Shell: "/bin/bash"},
+			env:          []string{"PATH=/usr/local/bin:/usr/bin:/bin"},
+			confinedRoot: root,
+			lookPaths:    map[string]string{"/bin/bash": "/bin/bash"},
+		}
+		mgr := termservice.NewManager(termservice.ManagerOptions{})
+		defer func() { _ = mgr.Close() }()
+
+		info, err := mgr.Create(context.Background(), termservice.CreateSpec{
+			WorkspaceKey: root,
+			Root:         root,
+			Host:         host,
+		})
+		if err != nil {
+			t.Fatalf("Create: %v", err)
+		}
+		if info.Title != "bash" || info.Shell != "bash" {
+			t.Fatalf("unexpected info: %+v", info)
+		}
+		if host.lastSpec.Path != "/bin/bash" || !slices.Equal(host.lastSpec.Args, []string{"-l"}) {
+			t.Fatalf("shell spec = %q %v, want /bin/bash [-l]", host.lastSpec.Path, host.lastSpec.Args)
+		}
+		if !slices.Contains(host.lastSpec.Env, "SHELL=/bin/bash") {
+			t.Fatalf("expected SHELL=/bin/bash in env, got %v", host.lastSpec.Env)
+		}
+	})
+
+	t.Run("Confined remote macOS host resolves /bin/zsh via LookPath", func(t *testing.T) {
+		t.Parallel()
+		root := t.TempDir()
+		host := &fakeHost{
+			info:         tools.HostInfo{OS: "darwin", Shell: "/bin/zsh"},
+			env:          []string{"PATH=/opt/homebrew/bin:/usr/bin:/bin"},
+			confinedRoot: root,
+			lookPaths:    map[string]string{"/bin/zsh": "/bin/zsh"},
+		}
+		mgr := termservice.NewManager(termservice.ManagerOptions{})
+		defer func() { _ = mgr.Close() }()
+
+		info, err := mgr.Create(context.Background(), termservice.CreateSpec{
+			WorkspaceKey: root,
+			Root:         root,
+			Host:         host,
+		})
+		if err != nil {
+			t.Fatalf("Create: %v", err)
+		}
+		if info.Title != "zsh" || info.Shell != "zsh" {
+			t.Fatalf("unexpected info: %+v", info)
+		}
+		if host.lastSpec.Path != "/bin/zsh" || !slices.Equal(host.lastSpec.Args, []string{"-l"}) {
+			t.Fatalf("shell spec = %q %v, want /bin/zsh [-l]", host.lastSpec.Path, host.lastSpec.Args)
+		}
+		if !slices.Contains(host.lastSpec.Env, "SHELL=/bin/zsh") {
+			t.Fatalf("expected SHELL=/bin/zsh in env, got %v", host.lastSpec.Env)
+		}
+	})
+
+	t.Run("Skips nologin and false from info.Shell and env SHELL", func(t *testing.T) {
+		t.Parallel()
+		root := t.TempDir()
+		host := &fakeHost{
+			info:         tools.HostInfo{OS: "linux", Shell: "/usr/sbin/nologin"},
+			env:          []string{"PATH=/usr/bin:/bin", "SHELL=/bin/false"},
+			confinedRoot: root,
+			lookPaths:    map[string]string{"/bin/bash": "/bin/bash"},
+		}
+		mgr := termservice.NewManager(termservice.ManagerOptions{})
+		defer func() { _ = mgr.Close() }()
+
+		info, err := mgr.Create(context.Background(), termservice.CreateSpec{
+			WorkspaceKey: root,
+			Root:         root,
+			Host:         host,
+		})
+		if err != nil {
+			t.Fatalf("Create: %v", err)
+		}
+		if info.Title != "bash" || host.lastSpec.Path != "/bin/bash" || !slices.Equal(host.lastSpec.Args, []string{"-l"}) {
+			t.Fatalf("shell spec = %q %v (info=%+v), want /bin/bash [-l]", host.lastSpec.Path, host.lastSpec.Args, info)
+		}
+		if !slices.Contains(host.lastSpec.Env, "SHELL=/bin/bash") {
+			t.Fatalf("expected SHELL=/bin/bash overriding /bin/false, got %v", host.lastSpec.Env)
+		}
+	})
+
+	t.Run("Uses env SHELL when info.Shell is empty", func(t *testing.T) {
+		t.Parallel()
+		root := t.TempDir()
+		host := &fakeHost{
+			info:         tools.HostInfo{OS: "linux"},
+			env:          []string{"PATH=/usr/bin:/bin", "SHELL=/usr/bin/zsh"},
+			confinedRoot: root,
+			lookPaths:    map[string]string{"/usr/bin/zsh": "/usr/bin/zsh"},
+		}
+		mgr := termservice.NewManager(termservice.ManagerOptions{})
+		defer func() { _ = mgr.Close() }()
+
+		info, err := mgr.Create(context.Background(), termservice.CreateSpec{
+			WorkspaceKey: root,
+			Root:         root,
+			Host:         host,
+		})
+		if err != nil {
+			t.Fatalf("Create: %v", err)
+		}
+		if info.Title != "zsh" || host.lastSpec.Path != "/usr/bin/zsh" || !slices.Equal(host.lastSpec.Args, []string{"-l"}) {
+			t.Fatalf("shell spec = %q %v (info=%+v), want /usr/bin/zsh [-l]", host.lastSpec.Path, host.lastSpec.Args, info)
+		}
+		if !slices.Contains(host.lastSpec.Env, "SHELL=/usr/bin/zsh") {
+			t.Fatalf("expected SHELL=/usr/bin/zsh in env, got %v", host.lastSpec.Env)
+		}
+	})
+
+	t.Run("HasTerminal reports live workspace terminals without false positives", func(t *testing.T) {
+		t.Parallel()
+		root := t.TempDir()
+		host := &fakeHost{
+			info:         tools.HostInfo{OS: "linux", Shell: "/bin/bash"},
+			confinedRoot: root,
+			lookPaths:    map[string]string{"/bin/bash": "/bin/bash"},
+		}
+		mgr := termservice.NewManager(termservice.ManagerOptions{})
+		defer func() { _ = mgr.Close() }()
+
+		info, err := mgr.Create(context.Background(), termservice.CreateSpec{
+			WorkspaceKey: root,
+			Root:         root,
+			Host:         host,
+		})
+		if err != nil {
+			t.Fatalf("Create: %v", err)
+		}
+		if !mgr.HasTerminal(root, info.ID) {
+			t.Fatalf("HasTerminal(%q, %q) = false, want true", root, info.ID)
+		}
+		if mgr.HasTerminal("other-ws", info.ID) {
+			t.Fatalf("HasTerminal(other-ws, %q) = true, want false", info.ID)
+		}
+		if mgr.HasTerminal(root, "unknown-term") {
+			t.Fatalf("HasTerminal(%q, unknown-term) = true, want false", root)
 		}
 	})
 }

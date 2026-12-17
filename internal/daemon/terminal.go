@@ -524,6 +524,12 @@ func (s *Server) handleTerminalWrite(ctx context.Context, raw json.RawMessage) (
 			Message: fmt.Sprintf("terminal input exceeds %d bytes", protocol.MaxTerminalWriteBytes),
 		}
 	}
+	if wsFast, fastErr := s.resolveWorkspaceArg(in.Ref.HostID, in.Ref.Root, "ref.root"); fastErr == nil && s.termMgr.HasTerminal(wsFast.Key(), termID) {
+		if err := s.termMgr.Write(wsFast.Key(), termID, in.Data); err != nil {
+			return nil, mapTermServiceErr(err)
+		}
+		return protocol.OKResult{OK: true}, nil
+	}
 	ws, prof, isBrain, err := s.resolveTerminalWorkspace(in.Ref)
 	if err != nil {
 		return nil, err
@@ -624,6 +630,15 @@ func (s *Server) handleTerminalAck(ctx context.Context, connID string, raw json.
 	termID := strings.TrimSpace(in.TermID)
 	if termID == "" {
 		return nil, &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: "termId is required"}
+	}
+	if wsFast, fastErr := s.resolveWorkspaceArg(in.Ref.HostID, in.Ref.Root, "ref.root"); fastErr == nil && s.termMgr.HasTerminal(wsFast.Key(), termID) {
+		if err := s.termMgr.Ack(wsFast.Key(), termID, terminalSubID(connID, termID), in.Bytes); err != nil {
+			if errors.Is(err, termservice.ErrNotFound) {
+				return protocol.OKResult{OK: true}, nil
+			}
+			return nil, mapTermServiceErr(err)
+		}
+		return protocol.OKResult{OK: true}, nil
 	}
 	ws, prof, isBrain, err := s.resolveTerminalWorkspace(in.Ref)
 	if err != nil {

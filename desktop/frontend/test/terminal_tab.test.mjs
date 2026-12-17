@@ -224,3 +224,94 @@ test("TerminalTab disables toolbar when empty, hides exit banner immediately on 
     dom.restore();
   }
 });
+
+test("TerminalTab coalesces rapid onData keystrokes while a write is in flight and stops on dispose", async () => {
+  const dom = installFakeDom();
+  try {
+    const writes = [];
+    let releaseFirstWrite;
+    let capturedOnData = null;
+
+    const termInfo = { id: "term-1", title: "bash", cwd: "/repo", running: true };
+    const fakeClient = {
+      currentWorkspaceKey: () => "ssh:box:/repo",
+      currentRef: () => ({ hostId: "box", root: "/repo" }),
+      currentEpoch: () => 1,
+      isEpochCurrent: (e) => e === 1,
+      setWorkspace: () => {},
+      list: async () => [termInfo],
+      create: async () => null,
+      attach: async () => ({ terminal: termInfo, replay: "" }),
+      detach: async () => {},
+      ack: () => {},
+      resize: async () => {},
+      writeText: async (_termId, text) => {
+        writes.push(text);
+        if (writes.length === 1) {
+          await new Promise((r) => {
+            releaseFirstWrite = r;
+          });
+        }
+      },
+      kill: async () => {},
+    };
+
+    const tab = new TerminalTab(
+      {
+        isMac: true,
+        onShowToast: () => {},
+        onPromptRename: async () => null,
+      },
+      fakeClient,
+    );
+    tab["loadXtermModule"] = async () => ({
+      mountXtermInstance: (_hostEl, opts) => {
+        capturedOnData = opts.onData;
+        return {
+          fit: () => ({ rows: 24, cols: 80 }),
+          dimensions: () => ({ rows: 24, cols: 80 }),
+          write: (_data, cb) => {
+            if (cb) cb();
+          },
+          reset: () => {},
+          clear: () => {},
+          focus: () => {},
+          dispose: () => {},
+          findNext: () => false,
+          findPrevious: () => false,
+          clearSearch: () => {},
+          syncThemeAndFont: () => {},
+        };
+      },
+    });
+
+    const host = document.createElement("div");
+    dom.body.appendChild(host);
+    tab.render(host);
+
+    tab["terminals"] = [termInfo];
+    tab["activeTermId"] = termInfo.id;
+    await tab["mountAndAttach"](termInfo);
+
+    assert.equal(typeof capturedOnData, "function", "expected onData callback to be wired");
+
+    // Rapid keystrokes while the first write is still in flight must coalesce
+    // into a single subsequent writeText call rather than chaining per key.
+    capturedOnData("a");
+    capturedOnData("b");
+    capturedOnData("c");
+    assert.deepEqual(writes, ["a"]);
+
+    releaseFirstWrite();
+    await new Promise((r) => setTimeout(r, 0));
+    assert.deepEqual(writes, ["a", "bc"]);
+
+    // Keystrokes after dispose must be ignored.
+    tab.dispose();
+    capturedOnData("z");
+    await new Promise((r) => setTimeout(r, 0));
+    assert.deepEqual(writes, ["a", "bc"]);
+  } finally {
+    dom.restore();
+  }
+});

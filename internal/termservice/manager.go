@@ -392,9 +392,8 @@ func (m *Manager) Create(ctx context.Context, spec CreateSpec) (Info, error) {
 		release()
 		return Info{}, fmt.Errorf("terminal host env: %w", err)
 	}
-	env := buildTerminalEnv(baseEnv)
-
-	shellPath, shellArgs, defaultTitle := resolveInteractiveShell(spec.Host, hostInfo, env)
+	shellPath, shellArgs, defaultTitle := resolveInteractiveShell(spec.Host, hostInfo, baseEnv)
+	env := buildTerminalEnv(baseEnv, shellPath, isWindows)
 	title := sanitizeTitle(spec.Title)
 	if title == "" {
 		title = defaultTitle
@@ -700,6 +699,19 @@ func (m *Manager) killMatching(match func(t *managedTerminal) bool) {
 		// goroutine still records the exit and releases the host lease.
 		_ = m.killTerminal(t, "killed")
 	}
+}
+
+// HasTerminal reports whether termID is currently registered under wsKey.
+// The daemon uses it as a hot-path check on terminal/write and terminal/ack to
+// avoid re-reading projects.json or remote host settings on every keystroke.
+func (m *Manager) HasTerminal(wsKey, termID string) bool {
+	if m == nil || termID == "" {
+		return false
+	}
+	m.mu.Lock()
+	t, ok := m.terms[termID]
+	m.mu.Unlock()
+	return ok && t.wsKey == wsKey
 }
 
 // Write forwards raw input bytes to termID's PTY master.
@@ -1226,11 +1238,16 @@ func isASCIIAlpha(b byte) bool {
 	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
 }
 
-func buildTerminalEnv(base []string) []string {
+func buildTerminalEnv(base []string, shellPath string, isWindows bool) []string {
 	overrides := map[string]string{
 		"TERM":         "xterm-256color",
 		"COLORTERM":    "truecolor",
 		"TERM_PROGRAM": "Sagittarius",
+	}
+	overrideOrder := []string{"TERM", "COLORTERM", "TERM_PROGRAM"}
+	if !isWindows && strings.TrimSpace(shellPath) != "" {
+		overrides["SHELL"] = shellPath
+		overrideOrder = append(overrideOrder, "SHELL")
 	}
 	out := make([]string, 0, len(base)+len(overrides))
 	seen := make(map[string]bool, len(overrides))
@@ -1252,12 +1269,26 @@ func buildTerminalEnv(base []string) []string {
 		}
 		out = append(out, entry)
 	}
-	for _, k := range []string{"TERM", "COLORTERM", "TERM_PROGRAM"} {
+	for _, k := range overrideOrder {
 		if !seen[k] {
 			out = append(out, k+"="+overrides[k])
 		}
 	}
 	return out
+}
+
+func isNonInteractiveShell(shellPath string) bool {
+	base := strings.ToLower(path.Base(strings.TrimSpace(shellPath)))
+	return base == "nologin" || base == "false"
+}
+
+func lookupEnvValue(env []string, key string) string {
+	for _, entry := range env {
+		if k, v, ok := strings.Cut(entry, "="); ok && k == key {
+			return strings.TrimSpace(v)
+		}
+	}
+	return ""
 }
 
 func resolveInteractiveShell(host tools.Host, info tools.HostInfo, env []string) (shellPath string, args []string, title string) {
@@ -1270,26 +1301,41 @@ func resolveInteractiveShell(host tools.Host, info tools.HostInfo, env []string)
 		return "powershell.exe", []string{"-NoLogo"}, "powershell"
 	}
 
-	candidates := make([]string, 0, 5)
-	if sh := strings.TrimSpace(info.Shell); sh != "" {
-		candidates = append(candidates, sh)
+	candidates := make([]string, 0, 6)
+	addCandidate := func(c string) {
+		c = strings.TrimSpace(c)
+		if c == "" || isNonInteractiveShell(c) || slices.Contains(candidates, c) {
+			return
+		}
+		candidates = append(candidates, c)
 	}
+	addCandidate(info.Shell)
+	addCandidate(lookupEnvValue(env, "SHELL"))
 	if strings.EqualFold(info.OS, "darwin") {
-		candidates = append(candidates, "/bin/zsh", "/bin/bash", "/bin/sh")
+		addCandidate("/bin/zsh")
+		addCandidate("/bin/bash")
+		addCandidate("/bin/sh")
 	} else {
-		candidates = append(candidates, "/bin/bash", "/bin/zsh", "/bin/sh")
+		addCandidate("/bin/bash")
+		addCandidate("/bin/zsh")
+		addCandidate("/bin/sh")
 	}
 
+	// Probe via host.LookPath rather than host.Stat: on remote SSH/IAP and
+	// local sudo -u workspaces, host.Stat is *os.Root-confined to the workspace
+	// directory and rejects /bin/bash or /bin/zsh, whereas host.LookPath checks
+	// host executable paths outside the workspace root.
 	chosen := ""
 	for _, c := range candidates {
+		if p, err := host.LookPath(env, c); err == nil && p != "" {
+			chosen = p
+			break
+		}
 		if strings.HasPrefix(c, "/") {
 			if fi, err := host.Stat(c); err == nil && !fi.IsDir() {
 				chosen = c
 				break
 			}
-		} else if p, err := host.LookPath(env, c); err == nil && p != "" {
-			chosen = p
-			break
 		}
 	}
 	if chosen == "" {

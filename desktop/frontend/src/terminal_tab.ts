@@ -39,7 +39,9 @@ interface MountedTerminalEntry {
   attaching: boolean;
   pendingLive: Uint8Array[];
   pendingExitNotice: string | null;
-  writeChain: Promise<void>;
+  pendingInput: string;
+  writeFlushing: boolean;
+  disposed: boolean;
 }
 
 export class TerminalTab implements PanelBodyTab {
@@ -583,10 +585,23 @@ export class TerminalTab implements PanelBodyTab {
       isMac: this.cb.isMac,
       onData: (data) => {
         const cur = entryRef.current;
-        if (!cur) return;
-        cur.writeChain = cur.writeChain
-          .then(() => this.client.writeText(termId, data))
-          .catch(() => {});
+        if (!cur || cur.disposed || !data) return;
+        cur.pendingInput += data;
+        if (cur.writeFlushing) return;
+        cur.writeFlushing = true;
+        void (async () => {
+          try {
+            while (cur.pendingInput.length > 0 && !cur.disposed) {
+              const batch = cur.pendingInput;
+              cur.pendingInput = "";
+              await this.client.writeText(termId, batch);
+            }
+          } catch {
+            // Best-effort; exit event handles broken terminals.
+          } finally {
+            cur.writeFlushing = false;
+          }
+        })();
       },
       onResize: (rows, cols) => {
         const curInfo = this.terminals.find((t) => t.id === termId);
@@ -606,7 +621,9 @@ export class TerminalTab implements PanelBodyTab {
       attaching: false,
       pendingLive: [],
       pendingExitNotice: null,
-      writeChain: Promise.resolve(),
+      pendingInput: "",
+      writeFlushing: false,
+      disposed: false,
     };
     entryRef.current = entry;
     this.mounted.set(termId, entry);
@@ -702,6 +719,8 @@ export class TerminalTab implements PanelBodyTab {
     this.mounting.delete(victimId);
     const entry = this.mounted.get(victimId);
     if (entry) {
+      entry.disposed = true;
+      entry.pendingInput = "";
       entry.ackBatcher.dispose();
       entry.xterm.dispose();
       entry.hostEl.remove();
@@ -869,6 +888,8 @@ export class TerminalTab implements PanelBodyTab {
   private detachAndDisposeAllMounted(sendDetach = true): void {
     this.mounting.clear();
     for (const entry of this.mounted.values()) {
+      entry.disposed = true;
+      entry.pendingInput = "";
       entry.ackBatcher.dispose();
       if (sendDetach && (entry.attached || entry.attaching)) {
         void this.client.detach(entry.termId, entry.ref);

@@ -945,13 +945,15 @@ func (p *remotePTYProcess) Write(b []byte) (int, error) {
 	if len(b) == 0 {
 		return 0, nil
 	}
+	// Use a one-way FIFO JSON-RPC notification instead of a blocking Call so
+	// interactive keystrokes stream over high-latency VPN/SSH/IAP links without
+	// stalling character N+1 behind character N's round-trip reply.
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	var ok protocol.OKResult
-	err := p.host.conn.Call(ctx, protocol.MethodHostProcWrite, protocol.HostProcWriteParams{
+	err := p.host.conn.Notify(ctx, protocol.MethodHostProcWrite, protocol.HostProcWriteParams{
 		ProcID: p.procID,
 		Data:   slices.Clone(b),
-	}, &ok)
+	})
 	if err != nil {
 		return 0, p.host.mapError("pty.write", p.procID, err)
 	}
@@ -1094,7 +1096,10 @@ func (s *remoteStreamPipe) Read(p []byte) (int, error) {
 		s.pendingAck += n
 		var ackBytes int
 		procID := s.procID
-		if procID != "" && (s.pendingAck >= ackBatchThreshold || s.buf.Len() == 0) {
+		// Only replenish remote stream credit once ackBatchThreshold (64 KiB)
+		// has been consumed from the 1 MiB credit window, avoiding a round-trip
+		// ACK frame on every single echoed keystroke during interactive typing.
+		if procID != "" && s.pendingAck >= ackBatchThreshold {
 			ackBytes = s.pendingAck
 			s.pendingAck = 0
 		}
@@ -1118,12 +1123,11 @@ func (s *remoteStreamPipe) sendAck(procID string, n int) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	var ok protocol.OKResult
-	_ = s.host.conn.Call(ctx, protocol.MethodHostProcAck, protocol.HostProcAckParams{
+	_ = s.host.conn.Notify(ctx, protocol.MethodHostProcAck, protocol.HostProcAckParams{
 		ProcID: procID,
 		Stream: s.stream,
 		Bytes:  n,
-	}, &ok)
+	})
 }
 
 type remoteFileInfo struct {
