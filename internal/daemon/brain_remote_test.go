@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -35,6 +36,9 @@ func shortTempSocketDir(t *testing.T) string {
 }
 
 func TestBrainRemote_ConsentEnforcementAndEndToEndDaemonBridge(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX remote workspace test")
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 

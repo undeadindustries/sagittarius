@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -342,6 +343,9 @@ func toolCallChunk(id, name, argsJSON string) map[string]any {
 }
 
 func TestDaemonRemoteSession_TurnDiffUndoAD174AndPlacements(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX remote workspace test")
+	}
 	clientHome := t.TempDir()
 	remoteHome := filepath.Join(t.TempDir(), "remote-home")
 	if err := os.MkdirAll(remoteHome, 0o755); err != nil {

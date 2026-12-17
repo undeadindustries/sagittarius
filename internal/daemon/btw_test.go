@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -607,6 +608,9 @@ func TestSessionForkTemporaryParentInheritsCleanup(t *testing.T) {
 }
 
 func TestSessionForkBrainRemoteProxiedSession(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX remote workspace test")
+	}
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
 

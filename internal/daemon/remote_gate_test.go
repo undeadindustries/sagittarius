@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sync"
 	"testing"
 
@@ -84,6 +85,9 @@ func (f *fakeBinaryState) provision(_ context.Context, _ string, prof config.Rem
 
 func startGateDaemon(t *testing.T, fake *fakeBinaryState) (*client.Client, string) {
 	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX remote workspace test")
+	}
 	clientHome := t.TempDir()
 	remoteHome := filepath.Join(t.TempDir(), "remote-home")
 	if err := os.MkdirAll(filepath.Join(remoteHome, "proj"), 0o755); err != nil {
