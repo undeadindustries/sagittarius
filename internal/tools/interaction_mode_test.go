@@ -299,8 +299,8 @@ func TestSchedulerPlanAndAskShellGating(t *testing.T) {
 				}
 			})
 
-			t.Run("VerdictUnknown triggers OneShotOnly confirmation even under ApprovalYolo and refuses ConfirmSession", func(t *testing.T) {
-				scheduler := NewScheduler(registry, Policy{Mode: ApprovalYolo}, true, func() modes.Mode {
+			t.Run("VerdictUnknown triggers OneShotOnly confirmation under ApprovalDefault and refuses ConfirmSession", func(t *testing.T) {
+				scheduler := NewScheduler(registry, Policy{Mode: ApprovalDefault}, true, func() modes.Mode {
 					return mode
 				}, ws)
 				var confirms int
@@ -333,8 +333,33 @@ func TestSchedulerPlanAndAskShellGating(t *testing.T) {
 				}
 			})
 
-			t.Run("VerdictUnknown fails closed when non-interactive even under ApprovalYolo", func(t *testing.T) {
-				scheduler := NewScheduler(registry, Policy{Mode: ApprovalYolo}, false, func() modes.Mode {
+			t.Run("VerdictUnknown auto-runs under ApprovalYolo without prompting", func(t *testing.T) {
+				scheduler := NewScheduler(registry, Policy{Mode: ApprovalYolo}, true, func() modes.Mode {
+					return mode
+				}, ws)
+				var confirms int
+				responses, err := scheduler.Execute(t.Context(), []provider.ToolCall{{
+					Name: ShellToolName,
+					Args: map[string]any{ShellParamCommand: "python3 -c 'print(123)'"},
+				}}, func(ev ui.StreamEvent) {
+					if ev.Type == ui.StreamToolConfirm {
+						confirms++
+						ev.ConfirmReply <- ui.ConfirmDeny
+					}
+				})
+				if err != nil {
+					t.Fatalf("Execute: %v", err)
+				}
+				if confirms != 0 {
+					t.Fatalf("confirms = %d, want 0 under ApprovalYolo", confirms)
+				}
+				if responses[0].Response["error"] != nil {
+					t.Fatalf("unexpected error under ApprovalYolo: %#v", responses[0].Response)
+				}
+			})
+
+			t.Run("VerdictUnknown fails closed when non-interactive under ApprovalDefault", func(t *testing.T) {
+				scheduler := NewScheduler(registry, Policy{Mode: ApprovalDefault}, false, func() modes.Mode {
 					return mode
 				}, ws)
 				responses, err := scheduler.Execute(t.Context(), []provider.ToolCall{{
@@ -346,6 +371,22 @@ func TestSchedulerPlanAndAskShellGating(t *testing.T) {
 				}
 				if responses[0].Response["error"] == nil {
 					t.Fatalf("expected non-interactive denial error, got %#v", responses[0].Response)
+				}
+			})
+
+			t.Run("VerdictUnknown still fails closed with WithAutoDenyConfirmations even under ApprovalYolo", func(t *testing.T) {
+				scheduler := NewScheduler(registry, Policy{Mode: ApprovalYolo}, false, func() modes.Mode {
+					return mode
+				}, ws, WithAutoDenyConfirmations("side question read-only"))
+				responses, err := scheduler.Execute(t.Context(), []provider.ToolCall{{
+					Name: ShellToolName,
+					Args: map[string]any{ShellParamCommand: "python3 -c 'print(123)'"},
+				}}, func(ui.StreamEvent) {})
+				if err != nil {
+					t.Fatalf("Execute: %v", err)
+				}
+				if responses[0].Response["error"] == nil {
+					t.Fatalf("expected auto-deny error, got %#v", responses[0].Response)
 				}
 			})
 		})

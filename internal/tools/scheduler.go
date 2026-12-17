@@ -686,16 +686,22 @@ func (s *Scheduler) executeOne(
 			case VerdictReadOnly:
 				needsConfirm = false
 			case VerdictUnknown:
-				needsConfirm = true
-				isEscalation = true
-				oneShotOnly = true
-				tokens := strings.Fields(cmd)
-				if len(tokens) > 0 {
-					base := commandBase(tokens[0])
-					if base == "sudo" && len(tokens) > 1 {
-						base = "sudo " + commandBase(tokens[1])
+				// YOLO settles interactive approval prompts while hard-deny
+				// floors (VerdictMutating, non-plan writes) stay enforced.
+				// Keep confirmation active when autoDenyConfirmReason is set
+				// (e.g. /btw) so read-only side questions still fail closed.
+				if s.policy.Mode != ApprovalYolo || s.autoDenyConfirmReason != "" {
+					needsConfirm = true
+					isEscalation = true
+					oneShotOnly = true
+					tokens := strings.Fields(cmd)
+					if len(tokens) > 0 {
+						base := commandBase(tokens[0])
+						if base == "sudo" && len(tokens) > 1 {
+							base = "sudo " + commandBase(tokens[1])
+						}
+						grantKey = "escalation:" + base
 					}
-					grantKey = "escalation:" + base
 				}
 			}
 		}

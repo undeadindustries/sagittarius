@@ -16,8 +16,8 @@ policy** for destructive tools.
 | Mode | Purpose |
 |------|---------|
 | **agent** | Normal operation (default). Uses global default model, then provider default. |
-| **plan** | Read-only exploration plus plan writes under `docs/plans/` and `present_plan`. Safe read-only inspection shell commands run directly; unverified commands prompt once; mutating commands and other writes are blocked. Optional model override. |
-| **ask** | Read-only Q&A: read-only built-ins, read-only MCP tools, and read-only inspection shell commands (mutating commands blocked; unverified commands prompt once). Optional model override. |
+| **plan** | Read-only exploration plus plan writes under `docs/plans/` and `present_plan`. Safe read-only inspection shell commands run directly; unverified commands prompt once (or auto-run under YOLO); mutating commands and other writes are always blocked. Optional model override. |
+| **ask** | Read-only Q&A: read-only built-ins, read-only MCP tools, and read-only inspection shell commands (mutating commands are always blocked; unverified commands prompt once unless YOLO is enabled). Optional model override. |
 | **debug** | Extra verbose structured logging via `slog`; optional model override. Full tool access (same as agent). |
 
 When `sagittarius.defaultMode` is unset, new sessions start in **agent** mode.
