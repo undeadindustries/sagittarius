@@ -147,6 +147,9 @@ func TestWatchdogRebindsWhenSocketFileRemoved(t *testing.T) {
 // parent directory is gone, the daemon drains and exits rather than recreating
 // deleted directories.
 func TestWatchdogExitsWhenSocketDirRemoved(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows cannot unlink an open lock file while the daemon holds it")
+	}
 	sockPath, done := startWatchedDaemon(t, 0)
 	assertRunning(t, done, 3*watchTestInterval, "while its socket dir exists")
 	if err := os.RemoveAll(filepath.Dir(sockPath)); err != nil {
@@ -158,6 +161,9 @@ func TestWatchdogExitsWhenSocketDirRemoved(t *testing.T) {
 // TestWatchdogExitsWhenSocketAndLockRemoved ensures the daemon never rebinds
 // without still owning <sock>.lock at its on-disk path.
 func TestWatchdogExitsWhenSocketAndLockRemoved(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows cannot unlink an open lock file while the daemon holds it")
+	}
 	sockPath, done := startWatchedDaemon(t, 0)
 	if err := os.Remove(sockPath); err != nil {
 		t.Fatal(err)

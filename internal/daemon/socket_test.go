@@ -6,6 +6,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -35,8 +36,10 @@ func TestListenPermissionsLiveConflictAndPeerCredentials(t *testing.T) {
 	if err != nil {
 		t.Fatalf("stat dir: %v", err)
 	}
-	if got := dirInfo.Mode().Perm(); got != 0o700 {
-		t.Fatalf("dir perm = %04o, want 0700", got)
+	if runtime.GOOS != "windows" {
+		if got := dirInfo.Mode().Perm(); got != 0o700 {
+			t.Fatalf("dir perm = %04o, want 0700", got)
+		}
 	}
 
 	sockInfo, err := os.Lstat(sockPath)
@@ -46,8 +49,10 @@ func TestListenPermissionsLiveConflictAndPeerCredentials(t *testing.T) {
 	if sockInfo.Mode()&fs.ModeSocket == 0 {
 		t.Fatalf("expected socket mode, got %v", sockInfo.Mode())
 	}
-	if got := sockInfo.Mode().Perm(); got != 0o600 {
-		t.Fatalf("socket perm = %04o, want 0600", got)
+	if runtime.GOOS != "windows" {
+		if got := sockInfo.Mode().Perm(); got != 0o600 {
+			t.Fatalf("socket perm = %04o, want 0600", got)
+		}
 	}
 
 	// A second Listen while the first is live must return ErrDaemonAlreadyRunning.
