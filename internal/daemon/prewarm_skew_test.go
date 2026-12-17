@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -180,7 +182,11 @@ func TestPrewarmRegisteredProjectsCapsCountConcurrencyAndAwaitsClose(t *testing.
 	if len(captured) != 12 {
 		t.Fatalf("captured project count = %d, want 12", len(captured))
 	}
-	if captured[roots[0]] != 1 {
+	wantRoot0 := roots[0]
+	if runtime.GOOS == "windows" {
+		wantRoot0 = strings.ToLower(roots[0])
+	}
+	if captured[wantRoot0] != 1 {
 		t.Fatalf("expected project #0 with freshest chat to be prewarmed, captured=%v", captured)
 	}
 	if captured[goneCanon] != 0 {
@@ -233,6 +239,9 @@ func TestServerCloseCancelsInFlightPrewarmPromptly(t *testing.T) {
 }
 
 func TestSessionNewDefersWarmupAndPopulatesLiveSessionSummary(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("uses POSIX sleep/touch SessionStart hook")
+	}
 	home := t.TempDir()
 	t.Setenv("SAGITTARIUS_HOME", home)
 	t.Setenv("SAGITTARIUS_FORCE_FILE_STORAGE", "true")

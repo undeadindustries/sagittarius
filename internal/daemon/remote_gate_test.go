@@ -93,7 +93,7 @@ func startGateDaemon(t *testing.T, fake *fakeBinaryState) (*client.Client, strin
 	t.Setenv("SAGITTARIUS_HOME", clientHome)
 	t.Setenv("SAGITTARIUS_FORCE_FILE_STORAGE", "true")
 
-	sockDir, err := os.MkdirTemp("/tmp", "sag-gate-")
+	sockDir, err := os.MkdirTemp("", "sag-gate-")
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -444,7 +444,7 @@ func TestDaemonRemoteSession_TurnDiffUndoAD174AndPlacements(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	sockDir, err := os.MkdirTemp("/tmp", "sag-drem-")
+	sockDir, err := os.MkdirTemp("", "sag-drem-")
 	if err != nil {
 		t.Fatal(err)
 	}

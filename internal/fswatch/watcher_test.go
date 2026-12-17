@@ -233,9 +233,14 @@ func TestWatcherRewatchesDeletedAndRecreatedDir(t *testing.T) {
 	}
 
 	// Remove and recreate the watched directory (kernel drops the old watch).
+	// Wait for the delete event first so fsnotify's loop processes IN_IGNORED
+	// before recreating the directory (which on ext4/tmpfs can reuse the same inode).
 	if err := os.RemoveAll(sub); err != nil {
 		t.Fatal(err)
 	}
+	waitBatch(t, batches, 2*time.Second, func(b Batch) bool {
+		return slices.Contains(b.Paths, "dist")
+	})
 	if err := os.MkdirAll(sub, 0o755); err != nil {
 		t.Fatal(err)
 	}

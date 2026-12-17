@@ -1154,7 +1154,7 @@ func (s *Server) handleSessionList(ctx context.Context, raw json.RawMessage) (an
 		if err != nil {
 			return nil, err
 		}
-		if slug, ok := allProjects[key]; ok {
+		if slug, ok := lookupProjectSlug(allProjects, key); ok {
 			projects[key] = slug
 		}
 		filterKey = key

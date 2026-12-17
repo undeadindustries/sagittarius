@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"path/filepath"
+	"runtime"
+	"strings"
 	"testing"
 	"time"
 
@@ -123,13 +125,17 @@ func TestSessionDeleteAndProjectForget(t *testing.T) {
 	if err := client.Call(ctx, protocol.MethodSessionClose, protocol.SessionIDParams{SessionID: live.SessionID}, &map[string]bool{}); err != nil {
 		t.Fatalf("SessionClose: %v", err)
 	}
-	if !listedRoots(t, ctx, client)[repo] {
+	wantRepo := repo
+	if runtime.GOOS == "windows" {
+		wantRepo = strings.ToLower(repo)
+	}
+	if !listedRoots(t, ctx, client)[wantRepo] {
 		t.Fatalf("project missing before forget")
 	}
 	if err := client.Call(ctx, protocol.MethodProjectForget, protocol.ProjectForgetParams{Root: repo}, &ok); err != nil {
 		t.Fatalf("ProjectForget: %v", err)
 	}
-	if listedRoots(t, ctx, client)[repo] {
+	if listedRoots(t, ctx, client)[wantRepo] {
 		t.Fatalf("forgotten project still listed")
 	}
 	// Forget is idempotent.

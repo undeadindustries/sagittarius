@@ -26,7 +26,7 @@ import (
 
 func shortTempSocketDir(t *testing.T) string {
 	t.Helper()
-	dir, err := os.MkdirTemp("/tmp", "sag-br-*")
+	dir, err := os.MkdirTemp("", "sag-br-*")
 	if err != nil {
 		t.Fatalf("MkdirTemp: %v", err)
 	}

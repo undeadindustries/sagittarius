@@ -733,6 +733,19 @@ func (s *Server) maybeForwardBrainRemoteFS(ctx context.Context, method string, r
 	return resBytes, true, nil
 }
 
+// lookupProjectSlug finds key in a storage.ListProjects map, matching
+// case-insensitively on Windows where projectRegistry lowercases stored keys.
+func lookupProjectSlug(projects map[string]string, key string) (string, bool) {
+	if slug, ok := projects[key]; ok {
+		return slug, true
+	}
+	if runtime.GOOS == "windows" {
+		slug, ok := projects[strings.ToLower(key)]
+		return slug, ok
+	}
+	return "", false
+}
+
 // requireAuthorizedWorkspace rejects fs/* requests targeting arbitrary
 // directories that have neither an active session nor a registration in
 // projects.json (via project/open). This prevents CapRead clients or untrusted
@@ -750,13 +763,8 @@ func (s *Server) requireAuthorizedWorkspace(ws storage.Workspace) error {
 
 	projects, err := storage.ListProjects()
 	if err == nil {
-		if _, ok := projects[wantKey]; ok {
+		if _, ok := lookupProjectSlug(projects, wantKey); ok {
 			return nil
-		}
-		if runtime.GOOS == "windows" {
-			if _, ok := projects[strings.ToLower(wantKey)]; ok {
-				return nil
-			}
 		}
 	}
 	return &jsonrpc.RPCError{
