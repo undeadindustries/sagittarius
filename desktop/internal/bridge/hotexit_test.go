@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -43,8 +44,10 @@ func TestHotExitSaveListDeleteAndPermissions(t *testing.T) {
 	if err != nil {
 		t.Fatalf("stat wsDir: %v", err)
 	}
-	if perm := dirInfo.Mode().Perm(); perm != uiStateDirPerm {
-		t.Fatalf("wsDir perm = %o, want %o", perm, uiStateDirPerm)
+	if runtime.GOOS != "windows" {
+		if perm := dirInfo.Mode().Perm(); perm != uiStateDirPerm {
+			t.Fatalf("wsDir perm = %o, want %o", perm, uiStateDirPerm)
+		}
 	}
 
 	filePath := filepath.Join(wsDir, sha256Hex(rec.RelPath)+hotExitFileExt)
@@ -52,8 +55,10 @@ func TestHotExitSaveListDeleteAndPermissions(t *testing.T) {
 	if err != nil {
 		t.Fatalf("stat backup file: %v", err)
 	}
-	if perm := fileInfo.Mode().Perm(); perm != uiStateFilePerm {
-		t.Fatalf("backup file perm = %o, want %o", perm, uiStateFilePerm)
+	if runtime.GOOS != "windows" {
+		if perm := fileInfo.Mode().Perm(); perm != uiStateFilePerm {
+			t.Fatalf("backup file perm = %o, want %o", perm, uiStateFilePerm)
+		}
 	}
 
 	got, err := svc.HotExitList(ctx, wsKey)

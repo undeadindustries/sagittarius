@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -47,8 +48,10 @@ func TestComposerDraftSaveLoadDeleteAndPermissions(t *testing.T) {
 	if err != nil {
 		t.Fatalf("stat draftDir: %v", err)
 	}
-	if perm := dirInfo.Mode().Perm(); perm != uiStateDirPerm {
-		t.Fatalf("draftDir perm = %o, want %o", perm, uiStateDirPerm)
+	if runtime.GOOS != "windows" {
+		if perm := dirInfo.Mode().Perm(); perm != uiStateDirPerm {
+			t.Fatalf("draftDir perm = %o, want %o", perm, uiStateDirPerm)
+		}
 	}
 
 	filePath := filepath.Join(draftDir, sha256Hex(key)+composerDraftFileExt)
@@ -56,8 +59,10 @@ func TestComposerDraftSaveLoadDeleteAndPermissions(t *testing.T) {
 	if err != nil {
 		t.Fatalf("stat draft file: %v", err)
 	}
-	if perm := fileInfo.Mode().Perm(); perm != uiStateFilePerm {
-		t.Fatalf("draft file perm = %o, want %o", perm, uiStateFilePerm)
+	if runtime.GOOS != "windows" {
+		if perm := fileInfo.Mode().Perm(); perm != uiStateFilePerm {
+			t.Fatalf("draft file perm = %o, want %o", perm, uiStateFilePerm)
+		}
 	}
 
 	got, err = svc.ComposerDraftLoad(ctx, key)

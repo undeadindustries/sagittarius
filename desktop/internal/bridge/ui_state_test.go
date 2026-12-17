@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"slices"
 	"testing"
 
@@ -51,16 +52,20 @@ func TestUIStateRoundTripAndNormalization(t *testing.T) {
 	if err != nil {
 		t.Fatalf("stat state dir: %v", err)
 	}
-	if perm := dirInfo.Mode().Perm(); perm != uiStateDirPerm {
-		t.Fatalf("dir perm = %o, want %o", perm, uiStateDirPerm)
+	if runtime.GOOS != "windows" {
+		if perm := dirInfo.Mode().Perm(); perm != uiStateDirPerm {
+			t.Fatalf("dir perm = %o, want %o", perm, uiStateDirPerm)
+		}
 	}
 
 	info, err := os.Stat(filepath.Join(stateDir, desktopUIStateFile))
 	if err != nil {
 		t.Fatalf("stat state file: %v", err)
 	}
-	if perm := info.Mode().Perm(); perm != uiStateFilePerm {
-		t.Fatalf("file perm = %o, want %o", perm, uiStateFilePerm)
+	if runtime.GOOS != "windows" {
+		if perm := info.Mode().Perm(); perm != uiStateFilePerm {
+			t.Fatalf("file perm = %o, want %o", perm, uiStateFilePerm)
+		}
 	}
 	// Legacy files without "panel" keep Panel == nil so the frontend defaults to Collapsed: true.
 	if reloaded.Panel != nil {
@@ -153,15 +158,19 @@ func TestUIStateLegacyMigration(t *testing.T) {
 	if err != nil {
 		t.Fatalf("stat migrated dir: %v", err)
 	}
-	if perm := dirInfo.Mode().Perm(); perm != uiStateDirPerm {
-		t.Fatalf("migrated dir perm = %o, want %o", perm, uiStateDirPerm)
+	if runtime.GOOS != "windows" {
+		if perm := dirInfo.Mode().Perm(); perm != uiStateDirPerm {
+			t.Fatalf("migrated dir perm = %o, want %o", perm, uiStateDirPerm)
+		}
 	}
 	fileInfo, err := os.Stat(newPath)
 	if err != nil {
 		t.Fatalf("stat migrated file: %v", err)
 	}
-	if perm := fileInfo.Mode().Perm(); perm != uiStateFilePerm {
-		t.Fatalf("migrated file perm = %o, want %o", perm, uiStateFilePerm)
+	if runtime.GOOS != "windows" {
+		if perm := fileInfo.Mode().Perm(); perm != uiStateFilePerm {
+			t.Fatalf("migrated file perm = %o, want %o", perm, uiStateFilePerm)
+		}
 	}
 
 	// Legacy file must remain intact on disk.
