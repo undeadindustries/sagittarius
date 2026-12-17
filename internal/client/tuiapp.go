@@ -5,12 +5,15 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/undeadindustries/sagittarius/internal/planflow"
+	"github.com/undeadindustries/sagittarius/internal/selfupdate"
 	"github.com/undeadindustries/sagittarius/internal/slash"
 	"github.com/undeadindustries/sagittarius/internal/ui"
 	pkgclient "github.com/undeadindustries/sagittarius/pkg/client"
@@ -601,6 +604,10 @@ func (a *AttachedApp) invokeSlash(ctx context.Context, line string) (<-chan ui.S
 			out <- ui.StreamEvent{Type: ui.StreamDone}
 			return
 		}
+		if res.UpdateNeedsSudo != nil {
+			a.handleSudoUpdate(ctx, res.UpdateNeedsSudo, out)
+			return
+		}
 		if res.Quit {
 			out <- ui.StreamEvent{Type: ui.StreamQuit}
 			out <- ui.StreamEvent{Type: ui.StreamDone}
@@ -624,6 +631,83 @@ func (a *AttachedApp) invokeSlash(ctx context.Context, line string) (<-chan ui.S
 		out <- ui.StreamEvent{Type: ui.StreamDone}
 	}()
 	return out, nil
+}
+
+func (a *AttachedApp) handleSudoUpdate(ctx context.Context, info *protocol.UpdateSudoInfo, out chan<- ui.StreamEvent) {
+	bin := strings.TrimSpace(info.TargetPath)
+	if bin == "" {
+		bin = "sagittarius"
+	}
+	dir := strings.TrimSpace(info.Dir)
+	if dir == "" {
+		dir = filepath.Dir(bin)
+	}
+	// Never run local sudo when attached to a remote daemon (--tls or
+	// brain-remote proxy) or on Windows: surface the manual host command.
+	if runtime.GOOS == "windows" || !a.client.IsLocalUnix() || info.Remote {
+		out <- ui.StreamEvent{
+			Type: ui.StreamError,
+			Err:  fmt.Errorf("no write permission for %s on the daemon host; run on that host: sudo %s --self-update", dir, bin),
+		}
+		out <- ui.StreamEvent{Type: ui.StreamDone}
+		return
+	}
+	cleanPath, err := selfupdate.ValidateSudoTarget(bin)
+	if err != nil {
+		out <- ui.StreamEvent{
+			Type: ui.StreamError,
+			Err:  fmt.Errorf("no write permission for %s; re-run: sudo %s --self-update (%v)", dir, bin, err),
+		}
+		out <- ui.StreamEvent{Type: ui.StreamDone}
+		return
+	}
+	versionLabel := strings.TrimSpace(info.Version)
+	if versionLabel == "" {
+		versionLabel = "the latest update"
+	}
+	const callID = "self_update"
+	prompt := fmt.Sprintf(
+		"No write permission for %s.\nRun `sudo -- %s --self-update` interactively to install %s? (sudo will prompt for your password directly in the terminal.)",
+		dir, cleanPath, versionLabel,
+	)
+	replyCh := make(chan ui.ConfirmDecision, 1)
+	out <- ui.StreamEvent{
+		Type:         ui.StreamToolConfirm,
+		ToolName:     "self_update",
+		ToolCallID:   callID,
+		Text:         prompt,
+		ConfirmReply: replyCh,
+		OneShotOnly:  true,
+	}
+	var decision ui.ConfirmDecision
+	select {
+	case decision = <-replyCh:
+	case <-ctx.Done():
+		decision = ui.ConfirmDeny
+	}
+	if decision == ui.ConfirmOnce {
+		out <- ui.StreamEvent{
+			Type:          ui.StreamExecSudoUpdate,
+			ToolName:      "self_update",
+			ToolCallID:    callID,
+			Text:          cleanPath,
+			UpdateVersion: info.Version,
+		}
+		out <- ui.StreamEvent{Type: ui.StreamDone}
+		return
+	}
+	out <- ui.StreamEvent{
+		Type:       ui.StreamToolResult,
+		ToolName:   "self_update",
+		ToolCallID: callID,
+		IsError:    true,
+		Text:       "Update canceled.",
+	}
+	out <- ui.StreamEvent{
+		Type: ui.StreamInfo,
+		Text: fmt.Sprintf("Update canceled. You can run `sudo %s --self-update` manually.\n", cleanPath),
+	}
+	out <- ui.StreamEvent{Type: ui.StreamDone}
 }
 
 func (a *AttachedApp) matchOpPath(fields []string) ([]string, string) {

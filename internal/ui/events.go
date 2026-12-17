@@ -75,6 +75,10 @@ const (
 	// docs/plans/ and called present_plan. Plan carries the normalized card
 	// metadata so UIs can render a plan review card instead of a generic tool box.
 	StreamPlanReady
+	// StreamExecSudoUpdate asks the interactive TUI to suspend the terminal
+	// cleanly and run `sudo -- <Text> --self-update --skip-daemon-notify` so
+	// sudo prompts the user directly for their password on the real TTY.
+	StreamExecSudoUpdate
 )
 
 // AskOption is one selectable answer for a StreamAskUser prompt.
@@ -195,6 +199,8 @@ type StreamEvent struct {
 	// escalated unverified shell commands in read-only modes require approval
 	// every time they run.
 	OneShotOnly bool
+	// UpdateVersion carries the target release tag for StreamExecSudoUpdate.
+	UpdateVersion string
 }
 
 // SidebarAsker answers a question without disturbing the in-flight turn.

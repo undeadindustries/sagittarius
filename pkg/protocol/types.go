@@ -616,16 +616,28 @@ type OpsInvokeParams struct {
 	Args      string   `json:"args,omitempty"`
 }
 
+// UpdateSudoInfo describes a `/update install` permission failure on a host
+// where interactive `sudo` elevation can retry the update.
+type UpdateSudoInfo struct {
+	Dir        string `json:"dir"`
+	TargetPath string `json:"targetPath"`
+	Version    string `json:"version,omitempty"`
+	// Remote is true when the operation ran on a remote daemon (brain-remote),
+	// so TargetPath refers to the remote host rather than the local machine.
+	Remote bool `json:"remote,omitempty"`
+}
+
 // OpsInvokeResult returns the synchronous outcome of an operation invocation.
 type OpsInvokeResult struct {
-	Handled    bool   `json:"handled"`
-	Messages   string `json:"messages,omitempty"`
-	OpenDialog string `json:"openDialog,omitempty"`
-	Quit       bool   `json:"quit,omitempty"`
-	TurnID     string `json:"turnId,omitempty"`
-	ThemeName  string `json:"themeName,omitempty"`
-	Clipboard  string `json:"clipboard,omitempty"`
-	Deferred   bool   `json:"deferred,omitempty"`
+	Handled         bool            `json:"handled"`
+	Messages        string          `json:"messages,omitempty"`
+	OpenDialog      string          `json:"openDialog,omitempty"`
+	Quit            bool            `json:"quit,omitempty"`
+	TurnID          string          `json:"turnId,omitempty"`
+	ThemeName       string          `json:"themeName,omitempty"`
+	Clipboard       string          `json:"clipboard,omitempty"`
+	Deferred        bool            `json:"deferred,omitempty"`
+	UpdateNeedsSudo *UpdateSudoInfo `json:"updateNeedsSudo,omitempty"`
 }
 
 // CompleteParams requests slash or @mention completions for Input at Cursor.

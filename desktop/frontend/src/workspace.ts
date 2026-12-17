@@ -39,6 +39,7 @@ import {
 } from "./hot_exit_model.ts";
 import { TerminalTab } from "./terminal_tab.ts";
 import { isTerminalEscapeShortcut } from "./terminal_model.ts";
+import { buildSudoUpdateCommand, canRunSudoUpdateInTerminal } from "./update_sudo.ts";
 import { FileEditorTab } from "./editor.ts";
 import { parseMinimapMode, type MinimapMode } from "./minimap.ts";
 import { FileDocument } from "./file_document.ts";
@@ -1485,7 +1486,7 @@ export class WorkspaceController {
   public showToast(
     msg: string,
     isError = false,
-    action?: { label: string; onClick: () => void },
+    action?: { label: string; onClick: () => void } | Array<{ label: string; onClick: () => void }>,
   ): void {
     clearNode(this.toastBannerEl);
     if (!msg) {
@@ -1497,11 +1498,15 @@ export class WorkspaceController {
       ? "alert alert-danger py-1 px-3 mb-0 rounded-0 small sag-toast-banner"
       : "alert alert-info py-1 px-3 mb-0 rounded-0 small sag-toast-banner";
     const rightControls: HTMLElement[] = [];
-    if (action) {
+    const actions = action ? (Array.isArray(action) ? action : [action]) : [];
+    for (let i = 0; i < actions.length; i += 1) {
+      const act = actions[i];
+      if (!act) continue;
+      const variant = i === 0 ? "btn btn-sm btn-warning py-0" : "btn btn-sm btn-outline-light py-0";
       rightControls.push(
-        btn(action.label, "btn btn-sm btn-warning py-0", () => {
+        btn(act.label, variant, () => {
           this.toastBannerEl.hidden = true;
-          action.onClick();
+          act.onClick();
         }),
       );
     }
@@ -2203,6 +2208,10 @@ export class WorkspaceController {
 
     try {
       const res = await rpc.opsInvoke({ sessionId, op, args });
+      if (res.updateNeedsSudo) {
+        this.handleUpdateNeedsSudo(cur, res.updateNeedsSudo, opts);
+        return false;
+      }
       if (res.deferred) {
         const msg = (res.messages ?? "").trim();
         this.showToast(
@@ -3664,6 +3673,63 @@ export class WorkspaceController {
   public openNewTerminal(cwdRel?: string): void {
     this.terminalTab.queueCreateInCwd(cwdRel);
     this.rightPanel.openSurfaceTab(TERMINAL_TAB_ID);
+  }
+
+  /**
+   * Opens the Terminal tab and launches `command` in a fresh interactive PTY
+   * so prompts like `sudo` receive passwords directly from the user.
+   */
+  public openNewTerminalWithCommand(command: string): void {
+    this.terminalTab.runCommandInNewTerminal(command);
+    this.rightPanel.openSurfaceTab(TERMINAL_TAB_ID);
+  }
+
+  private handleUpdateNeedsSudo(
+    cur: SessionViewState,
+    info: NonNullable<import("./types.ts").OpsInvokeResult["updateNeedsSudo"]>,
+    opts?: { onError?: (msg: string) => void },
+  ): void {
+    const safeCmd = buildSudoUpdateCommand(info.targetPath);
+    const copyCmd = safeCmd ?? "sudo sagittarius --self-update";
+    const versionLabel = (info.version ?? "").trim() || "the latest update";
+    const dirLabel = info.dir.trim() || info.targetPath;
+    const msg = `No write permission for ${dirLabel}. Run \`${copyCmd}\` to install ${versionLabel}.`;
+    opts?.onError?.(msg);
+
+    const workspaceHostId = cur.handle.hostId ?? "";
+    const canRun = canRunSudoUpdateInTerminal(info, {
+      workspaceRoot: cur.handle.root,
+      workspaceHostId,
+      hostIsWindows: this.isHostWindows(workspaceHostId),
+    });
+
+    const actions: Array<{ label: string; onClick: () => void }> = [];
+    if (canRun && safeCmd) {
+      actions.push({
+        label: "Run in Terminal (sudo)…",
+        onClick: () => {
+          void confirmAction({
+            title: "Run elevated update in Terminal?",
+            body: `This will open a new Terminal tab and run:\n\n${safeCmd}\n\nsudo will prompt for your password directly in the terminal.`,
+            confirmLabel: "Run in Terminal",
+          }).then((ok) => {
+            if (ok) {
+              this.openNewTerminalWithCommand(safeCmd);
+            }
+          });
+        },
+      });
+    }
+    actions.push({
+      label: "Copy command",
+      onClick: () => {
+        void rpc.copyText(copyCmd).then(
+          () => this.showToast("Copied sudo update command to clipboard."),
+          (copyErr) => this.showToast(`Copy failed: ${formatError(copyErr)}`, true),
+        );
+      },
+    });
+    this.showToast(msg, true, actions);
   }
 
   private handleTerminalWorkspaceActivity(): void {

@@ -80,6 +80,9 @@ type AppConfig struct {
 	// daemon-hosted sessions delegate through project/setRunAs instead of
 	// mutating settings behind the daemon's ToolHost lifecycle.
 	SetRunAsUser func(ctx context.Context, user string) (string, error)
+	// DisableInteractiveSudo prevents `/update install` from offering a local
+	// TTY `sudo` elevation prompt (used by non-TTY bridges such as Google Chat).
+	DisableInteractiveSudo bool
 }
 
 // App implements the optional ui.Completer, ui.MentionCompleter, and
@@ -129,9 +132,10 @@ type App struct {
 	switchNotice      string
 	// mentions is the lazily-built "@path" completion index over the runner's
 	// workspace. nil until the first CompleteMention call.
-	mentions        *atmention.Index
-	remoteHostState func() string
-	customSetRunAs  func(ctx context.Context, user string) (string, error)
+	mentions               *atmention.Index
+	remoteHostState        func() string
+	customSetRunAs         func(ctx context.Context, user string) (string, error)
+	disableInteractiveSudo bool
 	// readOnlySettingMu guards readOnlySetting, the last sagittarius.readOnly
 	// value RebuildRunner observed. RebuildRunner also fires on mode switches and
 	// model picks, so it applies the setting to the live posture only when the
@@ -159,17 +163,18 @@ func NewApp(cfg AppConfig) *App {
 		mode = cfg.Runner.InteractionMode()
 	}
 	app := &App{
-		runner:            cfg.Runner,
-		runtime:           cfg.Runtime,
-		processor:         slash.NewProcessor(),
-		sessionID:         cfg.SessionID,
-		docs:              cfg.Documents,
-		generatorCache:    provider.NewGeneratorCache(),
-		baseProviderID:    config.NormalizeProviderID(cfg.BaseProviderID),
-		runtimeProviderID: config.NormalizeProviderID(cfg.RuntimeProviderID),
-		providerDisplay:   cfg.ProviderLabel,
-		remoteHostState:   cfg.RemoteHostState,
-		customSetRunAs:    cfg.SetRunAsUser,
+		runner:                 cfg.Runner,
+		runtime:                cfg.Runtime,
+		processor:              slash.NewProcessor(),
+		sessionID:              cfg.SessionID,
+		docs:                   cfg.Documents,
+		generatorCache:         provider.NewGeneratorCache(),
+		baseProviderID:         config.NormalizeProviderID(cfg.BaseProviderID),
+		runtimeProviderID:      config.NormalizeProviderID(cfg.RuntimeProviderID),
+		providerDisplay:        cfg.ProviderLabel,
+		remoteHostState:        cfg.RemoteHostState,
+		customSetRunAs:         cfg.SetRunAsUser,
+		disableInteractiveSudo: cfg.DisableInteractiveSudo,
 		status: ui.StatusBar{
 			Left:  workspaceLeft(cfg.Runner),
 			Right: providerModelLabel(cfg.ProviderLabel, cfg.Model),
@@ -988,6 +993,11 @@ func (a *App) emitSlashResult(ctx context.Context, result slash.Result, out chan
 	if result.CloseSession {
 		out <- ui.StreamEvent{Type: ui.StreamInfo, Text: "It stays open until you exit or switch.\n"}
 	}
+	if result.SudoUpdate != nil && a.canOfferInteractiveSudo() {
+		if a.handleInteractiveSudoUpdate(ctx, result.SudoUpdate, out) {
+			return
+		}
+	}
 	if result.Err != nil {
 		out <- ui.StreamEvent{Type: ui.StreamError, Err: result.Err}
 	}
@@ -1028,6 +1038,74 @@ func (a *App) emitSlashResult(ctx context.Context, result slash.Result, out chan
 		return
 	}
 	out <- ui.StreamEvent{Type: ui.StreamDone}
+}
+
+func (a *App) canOfferInteractiveSudo() bool {
+	return a != nil && !a.disableInteractiveSudo && a.runner != nil && a.runner.interactive
+}
+
+// handleInteractiveSudoUpdate validates the target binary, prompts the user
+// once via StreamToolConfirm, and emits StreamExecSudoUpdate on approval so
+// Bubble Tea can suspend the TTY and hand control directly to sudo. Returns
+// false when TargetPath fails validation so the caller falls back to the
+// original permission error without offering elevation.
+func (a *App) handleInteractiveSudoUpdate(ctx context.Context, req *slash.SudoUpdateRequest, out chan<- ui.StreamEvent) bool {
+	cleanPath, err := selfupdate.ValidateSudoTarget(req.TargetPath)
+	if err != nil {
+		return false
+	}
+	versionLabel := strings.TrimSpace(req.Version)
+	if versionLabel == "" {
+		versionLabel = "the latest update"
+	}
+	dirLabel := strings.TrimSpace(req.Dir)
+	if dirLabel == "" {
+		dirLabel = filepath.Dir(cleanPath)
+	}
+	const callID = "self_update"
+	prompt := fmt.Sprintf(
+		"No write permission for %s.\nRun `sudo -- %s --self-update` interactively to install %s? (sudo will prompt for your password directly in the terminal.)",
+		dirLabel, cleanPath, versionLabel,
+	)
+	replyCh := make(chan ui.ConfirmDecision, 1)
+	out <- ui.StreamEvent{
+		Type:         ui.StreamToolConfirm,
+		ToolName:     "self_update",
+		ToolCallID:   callID,
+		Text:         prompt,
+		ConfirmReply: replyCh,
+		OneShotOnly:  true,
+	}
+	var decision ui.ConfirmDecision
+	select {
+	case decision = <-replyCh:
+	case <-ctx.Done():
+		decision = ui.ConfirmDeny
+	}
+	if decision == ui.ConfirmOnce {
+		out <- ui.StreamEvent{
+			Type:          ui.StreamExecSudoUpdate,
+			ToolName:      "self_update",
+			ToolCallID:    callID,
+			Text:          cleanPath,
+			UpdateVersion: req.Version,
+		}
+		out <- ui.StreamEvent{Type: ui.StreamDone}
+		return true
+	}
+	out <- ui.StreamEvent{
+		Type:       ui.StreamToolResult,
+		ToolName:   "self_update",
+		ToolCallID: callID,
+		IsError:    true,
+		Text:       "Update canceled.",
+	}
+	out <- ui.StreamEvent{
+		Type: ui.StreamInfo,
+		Text: fmt.Sprintf("Update canceled. You can run `sudo %s --self-update` manually.\n", cleanPath),
+	}
+	out <- ui.StreamEvent{Type: ui.StreamDone}
+	return true
 }
 
 // ReloadMemoryAfterTurn re-reads AGENTS.md memory once a SubmitPrompt turn

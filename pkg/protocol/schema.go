@@ -57,6 +57,7 @@ func GenerateSchema() ([]byte, error) {
 		OpsListResult{},
 		OpsInvokeParams{},
 		OpsInvokeResult{},
+		UpdateSudoInfo{},
 		CompleteParams{},
 		CompleteResult{},
 		SettingsSchemaResult{},

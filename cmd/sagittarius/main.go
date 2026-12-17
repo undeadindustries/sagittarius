@@ -109,6 +109,7 @@ Flags:`)
 	showVersionShort := fs.Bool("v", false, "print version and exit")
 	daemonProtocol := fs.Bool(strings.TrimPrefix(client.DaemonProtocolFlag, "--"), false, "print the daemon protocol version this binary serves and exit (used by the desktop app to vet the CLI)")
 	selfUpdate := fs.Bool("self-update", false, "download and install the latest update, then exit")
+	skipDaemonNotify := fs.Bool("skip-daemon-notify", false, "skip notifying the background daemon after --self-update (used by interactive sudo handoff)")
 	screenReader := fs.Bool("screen-reader", false, "plain terminal mode for screen readers (reduced TUI)")
 	screenFlag := fs.String("screen", "", "terminal layout for this run: fullscreen|inline|auto (default: ui.screen, or fullscreen)")
 	prompt := fs.String("prompt", "", "non-interactive prompt; writes streamed text to stdout")
@@ -426,7 +427,7 @@ Flags:`)
 	}
 
 	if *selfUpdate {
-		return runSelfUpdate()
+		return runSelfUpdate(*skipDaemonNotify)
 	}
 
 	// Sweep stale shell log/pid artifacts once per CLI invocation rather than
@@ -1358,17 +1359,18 @@ func runGoogleChatOnly(debug bool, opts runnerOptions) int {
 		providerLabel = config.ProviderDisplayID(endpoint.ProviderID)
 	}
 	app := agent.NewApp(agent.AppConfig{
-		Runner:            runner,
-		Runtime:           runtime,
-		ProviderLabel:     providerLabel,
-		Model:             runner.Model(),
-		Loader:            docs.Loader(),
-		Settings:          docs.Global,
-		Documents:         docs,
-		SessionID:         sessID,
-		BaseProviderID:    baseProviderID,
-		RuntimeProviderID: runtimeProviderID,
-		RunAsUser:         opts.runAsUser,
+		Runner:                 runner,
+		Runtime:                runtime,
+		ProviderLabel:          providerLabel,
+		Model:                  runner.Model(),
+		Loader:                 docs.Loader(),
+		Settings:               docs.Global,
+		Documents:              docs,
+		SessionID:              sessID,
+		BaseProviderID:         baseProviderID,
+		RuntimeProviderID:      runtimeProviderID,
+		DisableInteractiveSudo: true,
+		RunAsUser:              opts.runAsUser,
 	})
 
 	gcUI, err := buildGoogleChatUI(ctx, docs)
@@ -1626,7 +1628,7 @@ func persistentSessionID() string {
 	return fmt.Sprintf("sagittarius-%d", os.Getpid())
 }
 
-func runSelfUpdate() int {
+func runSelfUpdate(skipDaemonNotify bool) int {
 	if version.Version == "dev" {
 		fmt.Fprintln(os.Stderr, "Cannot self-update a dev build.")
 		return 1
@@ -1652,6 +1654,11 @@ func runSelfUpdate() int {
 		}
 		fmt.Fprintf(os.Stderr, "Update failed: %v\n", err)
 		return 1
+	}
+
+	if skipDaemonNotify {
+		fmt.Printf("Successfully installed %s.\n", res.Version)
+		return 0
 	}
 
 	notifyCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)

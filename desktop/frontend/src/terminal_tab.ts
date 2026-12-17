@@ -69,6 +69,7 @@ export class TerminalTab implements PanelBodyTab {
   private supported = true;
   private workspaceLoadedKey = "";
   private pendingCreateCwd: string | null = null;
+  private pendingRunCommand: string | null = null;
   private terminals: TerminalInfo[] = [];
   private activeTermId: string | null = null;
   private readonly mounted = new Map<string, MountedTerminalEntry>();
@@ -277,19 +278,36 @@ export class TerminalTab implements PanelBodyTab {
    */
   public queueCreateInCwd(cwdRel?: string): void {
     this.pendingCreateCwd = cwdRel ?? "";
+    this.pendingRunCommand = null;
+  }
+
+  /**
+   * Queues a fresh terminal spawn that sends `command` to the new interactive
+   * PTY once attached. If the Terminal tab is already mounted and active,
+   * spawns immediately.
+   */
+  public runCommandInNewTerminal(command: string): void {
+    if (this.active && this.rootEl) {
+      void this.createAndActivate(undefined, command);
+      return;
+    }
+    this.pendingCreateCwd = "";
+    this.pendingRunCommand = command;
   }
 
   private async activateCurrentWorkspace(): Promise<void> {
     const epoch = this.client.currentEpoch();
     const pendingCwd = this.pendingCreateCwd;
-    if (pendingCwd !== null) {
+    const pendingCmd = this.pendingRunCommand;
+    if (pendingCwd !== null || pendingCmd !== null) {
       this.pendingCreateCwd = null;
+      this.pendingRunCommand = null;
       const wsKey = this.client.currentWorkspaceKey();
       if (this.workspaceLoadedKey !== wsKey || wsKey === "") {
         await this.ensureWorkspaceLoaded(false);
       }
       if (!this.active || !this.client.isEpochCurrent(epoch)) return;
-      await this.createAndActivate(pendingCwd || undefined);
+      await this.createAndActivate(pendingCwd || undefined, pendingCmd ?? undefined);
       return;
     }
 
@@ -354,7 +372,7 @@ export class TerminalTab implements PanelBodyTab {
   }
 
   /** Creates a new terminal (optionally inside a workspace-relative subdir) and activates it. */
-  public async createAndActivate(cwdRel?: string): Promise<void> {
+  public async createAndActivate(cwdRel?: string, initialCommand?: string): Promise<void> {
     if (!this.supported) {
       this.showStatusBanner("Update Sagittarius daemon to use the integrated terminal.");
       return;
@@ -379,6 +397,10 @@ export class TerminalTab implements PanelBodyTab {
       this.terminals = [...this.terminals.filter((t) => t.id !== created.id), created];
       this.workspaceLoadedKey = this.client.currentWorkspaceKey();
       await this.selectTerminal(created.id, true);
+      if (initialCommand && this.client.isEpochCurrent(epoch)) {
+        const line = initialCommand.endsWith("\n") ? initialCommand : `${initialCommand}\n`;
+        await this.client.writeText(created.id, line);
+      }
     } catch (err) {
       this.handleError(err);
     }
@@ -445,6 +467,7 @@ export class TerminalTab implements PanelBodyTab {
     this.active = false;
     this.workspaceLoadedKey = "";
     this.pendingCreateCwd = null;
+    this.pendingRunCommand = null;
     this.detachAndDisposeAllMounted();
     this.rootEl = null;
     this.pillsEl = null;

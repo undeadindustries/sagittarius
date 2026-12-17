@@ -484,6 +484,16 @@ func (u *UI) processTurnEvent(t *turnSession, ev ui.StreamEvent) {
 				Thread: t.makeThread(),
 			})
 		}
+
+	case ui.StreamExecSudoUpdate:
+		bin := ev.Text
+		if bin == "" {
+			bin = "sagittarius"
+		}
+		_, _ = u.cfg.Client.CreateMessage(context.Background(), t.space, &gcapi.Message{
+			Text:   fmt.Sprintf("Interactive `sudo` update requires a local terminal. Run `sudo %s --self-update` directly on the host.", bin),
+			Thread: t.makeThread(),
+		})
 	}
 }
 

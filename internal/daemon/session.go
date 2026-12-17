@@ -1357,6 +1357,16 @@ func (ms *managedSession) InvokeOperation(ctx context.Context, path []string, ar
 	}
 	prevMode := ms.eng.Runner.InteractionMode()
 	res := ms.app.InvokeOperation(ctx, path, args)
+	if res.SudoUpdate != nil {
+		return protocol.OpsInvokeResult{
+			Handled: true,
+			UpdateNeedsSudo: &protocol.UpdateSudoInfo{
+				Dir:        res.SudoUpdate.Dir,
+				TargetPath: res.SudoUpdate.TargetPath,
+				Version:    res.SudoUpdate.Version,
+			},
+		}, nil
+	}
 	if res.Err != nil {
 		return protocol.OpsInvokeResult{}, res.Err
 	}

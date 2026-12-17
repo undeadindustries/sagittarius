@@ -55,7 +55,8 @@ const (
 // Client speaks Protocol v2 over a bidirectional JSON-RPC 2.0 stream,
 // supporting multiplexed session subscriptions on a single connection.
 type Client struct {
-	conn *jsonrpc.Conn
+	conn      *jsonrpc.Conn
+	localUnix bool
 
 	subSeq  atomic.Uint64
 	subsMu  sync.RWMutex
@@ -94,8 +95,23 @@ func Dial(ctx context.Context, socketPath string) (*Client, error) {
 		return nil, err
 	}
 	c := New(rawConn)
+	c.localUnix = true
 	go func() { _ = c.Serve(context.Background()) }()
 	return c, nil
+}
+
+// IsLocalUnix reports whether this client is connected to a local per-user
+// daemon Unix domain socket (as opposed to a remote TLS/TCP or SSH stream).
+func (c *Client) IsLocalUnix() bool {
+	return c != nil && c.localUnix
+}
+
+// SetLocalUnix marks whether this client targets a local Unix daemon. Used by
+// tests constructing in-memory pipe clients.
+func (c *Client) SetLocalUnix(local bool) {
+	if c != nil {
+		c.localUnix = local
+	}
 }
 
 // DialStream wraps an arbitrary bidirectional stream (for example `ssh host

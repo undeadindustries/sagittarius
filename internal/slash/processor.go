@@ -88,6 +88,18 @@ type Result struct {
 	// ChangedPaths lists root-relative slash paths modified on disk by the
 	// command (set by /undo), so multi-client hosts can broadcast files_changed.
 	ChangedPaths []string
+	// SudoUpdate is set by `/update install` when replacing the binary fails
+	// with a Unix write-permission error so interactive local TTY/GUI surfaces
+	// can offer an explicit sudo elevation handoff.
+	SudoUpdate *SudoUpdateRequest
+}
+
+// SudoUpdateRequest carries the target metadata needed to offer an interactive
+// `sudo -- <TargetPath> --self-update` fallback after a permission failure.
+type SudoUpdateRequest struct {
+	Dir        string
+	TargetPath string
+	Version    string
 }
 
 // ScrollRole classifies a restored scrollback entry so the TUI can apply the

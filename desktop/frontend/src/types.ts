@@ -345,6 +345,13 @@ export interface OpsInvokeParams {
   args?: string;
 }
 
+export interface UpdateSudoInfo {
+  dir: string;
+  targetPath: string;
+  version?: string;
+  remote?: boolean;
+}
+
 export interface OpsInvokeResult {
   handled: boolean;
   messages?: string;
@@ -354,6 +361,7 @@ export interface OpsInvokeResult {
   themeName?: string;
   clipboard?: string;
   deferred?: boolean;
+  updateNeedsSudo?: UpdateSudoInfo;
 }
 
 export interface CompleteItem {

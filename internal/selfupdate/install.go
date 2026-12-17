@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -16,6 +17,94 @@ import (
 // signed macOS .app bundle, which would break code signing and leave the GUI
 // executable out of sync with its helper CLI.
 var ErrAppBundleTarget = errors.New("cannot self-update inside a macOS .app bundle; update Sagittarius.app (or via Homebrew) instead")
+
+// PermissionError reports that replacing TargetPath (or staging a temporary
+// file in its parent directory) was denied by OS permissions and requires
+// elevation. It unwraps to fs.ErrPermission so callers can check either
+// errors.Is(err, fs.ErrPermission) or errors.As(err, &permErr).
+type PermissionError struct {
+	Path       string
+	TargetPath string
+	Version    string
+	Err        error
+}
+
+func (e *PermissionError) Error() string {
+	bin := strings.TrimSpace(e.TargetPath)
+	if bin == "" {
+		bin = "sagittarius"
+	}
+	return fmt.Sprintf("no write permission for %s; re-run: sudo %s --self-update", e.Path, bin)
+}
+
+func (e *PermissionError) Unwrap() []error {
+	if e.Err != nil {
+		return []error{fs.ErrPermission, e.Err}
+	}
+	return []error{fs.ErrPermission}
+}
+
+// CheckWritable verifies that the current user can create and remove a staging
+// file inside targetPath's parent directory so Install can fail fast before
+// downloading the release archive.
+func CheckWritable(targetPath string) error {
+	if isMacAppBundlePath(targetPath) {
+		return ErrAppBundleTarget
+	}
+	dir := filepath.Dir(targetPath)
+	tmpf, err := os.CreateTemp(dir, ".sagittarius-permcheck-*")
+	if err != nil {
+		if os.IsPermission(err) {
+			return &PermissionError{Path: dir, TargetPath: targetPath, Err: err}
+		}
+		return fmt.Errorf("check write permission for %s: %w", dir, err)
+	}
+	tmpName := tmpf.Name()
+	_ = tmpf.Close() // best-effort cleanup of permission probe file
+	_ = os.Remove(tmpName)
+	return nil
+}
+
+// ValidateSudoTarget verifies that targetPath is a safe local sagittarius
+// executable before passing it to `sudo -- <targetPath> --self-update`.
+// Rejecting relative paths, symlinks, app bundles, non-sagittarius basenames,
+// and world-writable files prevents untrusted elevation targets.
+func ValidateSudoTarget(targetPath string) (string, error) {
+	if runtime.GOOS == "windows" {
+		return "", errors.New("sudo elevation is not supported on Windows")
+	}
+	if strings.TrimSpace(targetPath) == "" {
+		return "", errors.New("update target path is empty")
+	}
+	if strings.ContainsAny(targetPath, "\x00\r\n") {
+		return "", errors.New("update target path contains invalid control characters")
+	}
+	clean := filepath.Clean(targetPath)
+	if !filepath.IsAbs(clean) {
+		return "", fmt.Errorf("update target path must be absolute: %q", targetPath)
+	}
+	if isMacAppBundlePath(clean) {
+		return "", ErrAppBundleTarget
+	}
+	if filepath.Base(clean) != "sagittarius" {
+		return "", fmt.Errorf("refusing sudo elevation for unexpected binary name %q", filepath.Base(clean))
+	}
+	info, err := os.Lstat(clean)
+	if err != nil {
+		return "", fmt.Errorf("stat update target %s: %w", clean, err)
+	}
+	if !info.Mode().IsRegular() {
+		return "", fmt.Errorf("update target %s is not a regular file", clean)
+	}
+	perm := info.Mode().Perm()
+	if perm&0o111 == 0 {
+		return "", fmt.Errorf("update target %s is not executable", clean)
+	}
+	if perm&0o002 != 0 {
+		return "", fmt.Errorf("refusing sudo elevation for world-writable binary %s", clean)
+	}
+	return clean, nil
+}
 
 type CheckResult struct {
 	Available bool
@@ -53,7 +142,7 @@ func ReplaceBinary(newBinaryPath, targetPath string) error {
 	tmpf, err := os.CreateTemp(dir, ".sagittarius-new-*")
 	if err != nil {
 		if os.IsPermission(err) {
-			return fmt.Errorf("no write permission for %s; re-run: sudo sagittarius --self-update", dir)
+			return &PermissionError{Path: dir, TargetPath: targetPath, Err: err}
 		}
 		return fmt.Errorf("create temp replacement: %w", err)
 	}
@@ -86,7 +175,7 @@ func ReplaceBinary(newBinaryPath, targetPath string) error {
 	if err := os.Rename(tmpName, targetPath); err != nil {
 		_ = os.Remove(tmpName)
 		if os.IsPermission(err) {
-			return fmt.Errorf("no write permission for %s; re-run: sudo sagittarius --self-update", targetPath)
+			return &PermissionError{Path: targetPath, TargetPath: targetPath, Err: err}
 		}
 		return fmt.Errorf("replace binary: %w", err)
 	}
@@ -111,6 +200,15 @@ func Install(ctx context.Context, opts InstallOptions) (*InstallResult, error) {
 	}
 	if !IsNewer(opts.CurrentVersion, rel.TagName) {
 		return nil, fmt.Errorf("already at latest version")
+	}
+
+	// Fail fast on read-only install directories before downloading ~20 MB.
+	if err := CheckWritable(opts.TargetPath); err != nil {
+		var permErr *PermissionError
+		if errors.As(err, &permErr) {
+			permErr.Version = rel.TagName
+		}
+		return nil, err
 	}
 
 	assetName := AssetName(rel.TagName, runtime.GOOS, runtime.GOARCH)
@@ -164,6 +262,10 @@ func Install(ctx context.Context, opts InstallOptions) (*InstallResult, error) {
 
 	// Replace
 	if err := ReplaceBinary(newBin, opts.TargetPath); err != nil {
+		var permErr *PermissionError
+		if errors.As(err, &permErr) && permErr.Version == "" {
+			permErr.Version = rel.TagName
+		}
 		return nil, err
 	}
 

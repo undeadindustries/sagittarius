@@ -1,8 +1,12 @@
 package slash
 
 import (
+	"errors"
 	"fmt"
+	"runtime"
 	"strings"
+
+	"github.com/undeadindustries/sagittarius/internal/selfupdate"
 )
 
 func updateCommand() Command {
@@ -16,6 +20,18 @@ func updateCommand() Command {
 				Handler: func(ctx *Context) Result {
 					res, err := ctx.Deps.Hooks.InstallUpdate(ctx.Ctx)
 					if err != nil {
+						var permErr *selfupdate.PermissionError
+						if runtime.GOOS != "windows" && errors.As(err, &permErr) {
+							return Result{
+								Handled: true,
+								SudoUpdate: &SudoUpdateRequest{
+									Dir:        permErr.Path,
+									TargetPath: permErr.TargetPath,
+									Version:    permErr.Version,
+								},
+								Err: fmt.Errorf("update failed: %w", err),
+							}
+						}
 						return Result{Handled: true, Err: fmt.Errorf("update failed: %w", err)}
 					}
 					if res == nil {

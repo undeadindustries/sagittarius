@@ -141,6 +141,8 @@ func toolDisplayName(name string) string {
 		return "Search conversation"
 	case wireWaitUntil:
 		return "Wait"
+	case "self_update":
+		return "Self-update"
 	default:
 		return name
 	}

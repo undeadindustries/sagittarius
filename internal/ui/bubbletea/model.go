@@ -38,6 +38,7 @@ import (
 	"github.com/undeadindustries/sagittarius/internal/ui/systempromptdialog"
 	"github.com/undeadindustries/sagittarius/internal/ui/theme"
 	"github.com/undeadindustries/sagittarius/internal/ui/toolsdialog"
+	pkgclient "github.com/undeadindustries/sagittarius/pkg/client"
 )
 
 // providerDialogHost is implemented by an App that can supply the providers
@@ -167,6 +168,17 @@ func runToolkitScanCmd(app ui.App) tea.Cmd {
 
 type updateCheckMsg struct {
 	banner string
+}
+
+type sudoUpdateDoneMsg struct {
+	version    string
+	targetPath string
+	err        error
+}
+
+type sudoDaemonNotifiedMsg struct {
+	version      string
+	daemonStatus pkgclient.DaemonUpdateStatus
 }
 
 func runUpdateCheckCmd(app ui.App) tea.Cmd {
@@ -327,6 +339,12 @@ type model struct {
 	// showWorkingIndicator, not by this field.
 	workingLabel string
 	runningTool  string
+
+	// Interactive sudo self-update state (Bubble Tea tea.ExecProcess handoff).
+	sudoUpdateInFlight    bool
+	sudoUpdateCard        *toolCard
+	execSudoUpdateFn      func(targetPath, version string) tea.Cmd
+	notifyDaemonUpdatedFn func(ctx context.Context, targetPath string) pkgclient.DaemonUpdateStatus
 
 	// Thinking ("reasoning") box state. thinking accumulates the reasoning text
 	// streamed for the current turn (cleared on StreamDone). showThinking is the
@@ -499,33 +517,35 @@ func newModel(opts ui.Options, app ui.App, term *Terminal) *model {
 	}
 
 	m := &model{
-		opts:              opts,
-		app:               app,
-		term:              term,
-		th:                th,
-		welcome:           welcome,
-		openResponseIdx:   -1,
-		cardByID:          make(map[string]*toolCard),
-		input:             ti,
-		viewport:          vp,
-		spin:              newWorkingSpinner(th),
-		status:            idleStatus,
-		idleStatus:        idleStatus,
-		suggestionIdx:     -1,
-		history:           newInputHistory(),
-		followBottom:      true,
-		showThinking:      opts.ShowThinking,
-		pastes:            newPasteStore(),
-		mouseEnabled:      mouseDefaultOn(opts),
-		mouseWanted:       fullscreenMouseWanted(opts),
-		inline:            opts.Inline,
-		inlineBootPending: opts.Inline,
-		osc52Out:          io.Discard,
-		getenv:            os.Getenv,
-		localCopy:         clipboard.Copy,
-		hotExitEnabled:    hotExitEnabled,
-		draftDir:          draftDir,
-		draftIO:           &tuiDraftIO{},
+		opts:                  opts,
+		app:                   app,
+		term:                  term,
+		th:                    th,
+		welcome:               welcome,
+		openResponseIdx:       -1,
+		cardByID:              make(map[string]*toolCard),
+		input:                 ti,
+		viewport:              vp,
+		spin:                  newWorkingSpinner(th),
+		status:                idleStatus,
+		idleStatus:            idleStatus,
+		suggestionIdx:         -1,
+		history:               newInputHistory(),
+		followBottom:          true,
+		showThinking:          opts.ShowThinking,
+		pastes:                newPasteStore(),
+		mouseEnabled:          mouseDefaultOn(opts),
+		mouseWanted:           fullscreenMouseWanted(opts),
+		inline:                opts.Inline,
+		inlineBootPending:     opts.Inline,
+		osc52Out:              io.Discard,
+		getenv:                os.Getenv,
+		localCopy:             clipboard.Copy,
+		execSudoUpdateFn:      defaultExecSudoUpdateCmd,
+		notifyDaemonUpdatedFn: defaultNotifyDaemonUpdated,
+		hotExitEnabled:        hotExitEnabled,
+		draftDir:              draftDir,
+		draftIO:               &tuiDraftIO{},
 	}
 	// Focus after the textarea is stored on the model. Focus records a pointer
 	// to FocusedStyle; focusing the local copy would leave rendering reading
@@ -714,6 +734,10 @@ func (m *model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m.handleBtwStreamDone(msg)
 	case streamEventMsg:
 		return m.handleStreamGen(msg.gen, msg.event)
+	case sudoUpdateDoneMsg:
+		return m.handleSudoUpdateDone(msg)
+	case sudoDaemonNotifiedMsg:
+		return m.handleSudoDaemonNotified(msg)
 	case turnDrainDoneMsg:
 		return m.finishTurnDrain(msg)
 	case clipboardResultMsg:
@@ -858,6 +882,10 @@ func (m *model) updateOverlay(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 	case streamEventMsg:
 		return m.handleStreamGen(msg.gen, msg.event)
+	case sudoUpdateDoneMsg:
+		return m.handleSudoUpdateDone(msg)
+	case sudoDaemonNotifiedMsg:
+		return m.handleSudoDaemonNotified(msg)
 	case btwStreamEventMsg:
 		return m.handleBtwStreamEvent(msg)
 	case btwStreamDoneMsg:
@@ -2899,21 +2927,41 @@ func (m *model) handleStreamGen(gen uint64, ev ui.StreamEvent) (tea.Model, tea.C
 		m.clearAskState()
 		clearCmd = m.clearPtyFocus()
 		m.syncViewportContent()
+	case ui.StreamExecSudoUpdate:
+		m.sudoUpdateInFlight = true
+		m.busy = true
+		if c := m.toolCardFor(ev); c != nil {
+			c.phase = toolRunning
+			c.body = "Running sudo update in terminal…"
+			m.sudoUpdateCard = c
+		} else {
+			m.sudoUpdateCard = m.activeCard
+		}
+		m.syncViewportContent()
+		execCmd := m.execSudoUpdate(ev.Text, ev.UpdateVersion)
+		if m.stream != nil {
+			return m, tea.Batch(execCmd, waitStream(m.stream, gen))
+		}
+		return m, execCmd
 	case ui.StreamDone:
-		m.busy = false
 		m.turnInFlight = false
-		m.activeCard = nil
 		m.runningTool = ""
 		m.thinking = ""
 		m.clearAskState()
 		clearCmd = m.clearPtyFocus()
 		m.clearTurn()
-		m.syncViewportContent()
 		m.closeResponse()
 		m.copyHint = lastResponseCopyHint(m.blocks)
 		m.refreshIdleStatus()
-		m.status = m.idleStatus
 		m.stream = nil
+		if m.sudoUpdateInFlight {
+			m.syncViewportContent()
+			return m, clearCmd
+		}
+		m.busy = false
+		m.activeCard = nil
+		m.syncViewportContent()
+		m.status = m.idleStatus
 		// Submit any messages the user queued while this turn was running.
 		if cmd := m.flushQueue(); cmd != nil {
 			if clearCmd != nil {

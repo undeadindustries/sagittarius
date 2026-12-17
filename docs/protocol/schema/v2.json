@@ -4238,6 +4238,9 @@
         },
         "turnId": {
           "type": "string"
+        },
+        "updateNeedsSudo": {
+          "$ref": "#/$defs/UpdateSudoInfo"
         }
       },
       "required": [
@@ -7021,6 +7024,28 @@
       },
       "required": [
         "name"
+      ],
+      "type": "object"
+    },
+    "UpdateSudoInfo": {
+      "additionalProperties": false,
+      "properties": {
+        "dir": {
+          "type": "string"
+        },
+        "remote": {
+          "type": "boolean"
+        },
+        "targetPath": {
+          "type": "string"
+        },
+        "version": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "dir",
+        "targetPath"
       ],
       "type": "object"
     }

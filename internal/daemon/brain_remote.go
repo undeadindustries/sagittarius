@@ -527,10 +527,16 @@ func (ps *proxiedRemoteSession) forwardRPC(ctx context.Context, method string, r
 		}
 	case protocol.MethodOpsInvoke:
 		var oir protocol.OpsInvokeResult
-		if json.Unmarshal(res, &oir) == nil && oir.TurnID != "" {
-			ps.mu.Lock()
-			ps.activeTurnID = oir.TurnID
-			ps.mu.Unlock()
+		if json.Unmarshal(res, &oir) == nil {
+			if oir.TurnID != "" {
+				ps.mu.Lock()
+				ps.activeTurnID = oir.TurnID
+				ps.mu.Unlock()
+			}
+			if oir.UpdateNeedsSudo != nil {
+				oir.UpdateNeedsSudo.Remote = true
+				return oir, nil
+			}
 		}
 	case protocol.MethodProvidersSwitch:
 		var st protocol.StatusSnapshot
