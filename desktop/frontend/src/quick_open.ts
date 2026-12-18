@@ -1,4 +1,4 @@
-import { clearNode, el, formatError } from "./dom.ts";
+import { clearNode, el, formatError, isIMEComposing } from "./dom.ts";
 import { renderEntryIcon, renderPanelIcon } from "./file_icons.ts";
 import type { WorkspaceFSClient } from "./fs_client.ts";
 import { rankQuickOpenPaths, type FuzzyMatchResult } from "./fuzzy.ts";
@@ -236,6 +236,7 @@ export class QuickOpenController {
     });
 
     input.addEventListener("keydown", (ev) => {
+      if (isIMEComposing(ev)) return;
       if (ev.key === "ArrowDown" || (ev.ctrlKey && !ev.metaKey && ev.key.toLowerCase() === "n")) {
         ev.preventDefault();
         if (results.length > 0) {

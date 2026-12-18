@@ -4,7 +4,7 @@
  * on first activation, streams raw base64 PTY chunks with credit backpressure,
  * and supports Find, Clear, Rename, Restart, Kill, and folder-targeted spawns.
  */
-import { clearNode, el, formatError } from "./dom.ts";
+import { clearNode, el, formatError, isIMEComposing } from "./dom.ts";
 import { renderPanelIcon } from "./file_icons.ts";
 import { TERMINAL_TAB_ID } from "./panel_tabs.ts";
 import type { PanelBodyTab } from "./right_panel.ts";
@@ -202,12 +202,10 @@ export class TerminalTab implements PanelBodyTab {
     };
     findInput.addEventListener("input", () => runFind("next"));
     findInput.addEventListener("keydown", (ev) => {
+      if (isIMEComposing(ev)) return;
       if (ev.key === "Enter") {
         ev.preventDefault();
         runFind(ev.shiftKey ? "prev" : "next");
-      } else if (ev.key === "Escape") {
-        ev.preventDefault();
-        this.closeFindBar();
       }
     });
     prevBtn.addEventListener("click", () => runFind("prev"));
@@ -219,6 +217,14 @@ export class TerminalTab implements PanelBodyTab {
       { className: "sag-term-findbar", attrs: { hidden: "" } },
       [findInput, prevBtn, nextBtn, closeFindBtn],
     );
+    findBar.addEventListener("keydown", (ev) => {
+      if (isIMEComposing(ev)) return;
+      if (ev.key === "Escape") {
+        ev.preventDefault();
+        ev.stopPropagation();
+        this.closeFindBar();
+      }
+    });
 
     const statusBanner = el("div", {
       className: "sag-term-banner",
@@ -359,6 +365,10 @@ export class TerminalTab implements PanelBodyTab {
     for (const entry of this.mounted.values()) {
       entry.xterm.syncThemeAndFont();
     }
+  }
+
+  public focus(): void {
+    this.focusActive();
   }
 
   public focusActive(): void {

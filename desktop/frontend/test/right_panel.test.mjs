@@ -102,6 +102,9 @@ class FakeNode {
   removeChild(child) {
     const idx = this.childNodes.indexOf(child);
     if (idx >= 0) {
+      if (globalThis.document?.activeElement && child.contains(globalThis.document.activeElement)) {
+        globalThis.document.activeElement = globalThis.document.body ?? null;
+      }
       this.childNodes.splice(idx, 1);
       child.parentNode = null;
     }
@@ -150,6 +153,7 @@ class FakeElement extends FakeNode {
     this.attributes = new Map();
     this.classList = new FakeClassList();
     this.listeners = new Map();
+    this.scrollIntoViewCalls = [];
     this.clientWidth = 1440;
     this.clientHeight = 900;
     this.style = {
@@ -205,6 +209,14 @@ class FakeElement extends FakeNode {
   }
   focus() {
     globalThis.document.activeElement = this;
+  }
+  scrollIntoView(opts) {
+    this.scrollIntoViewCalls.push(opts);
+  }
+  dispatch(type, ev = {}) {
+    for (const fn of [...(this.listeners.get(type) ?? [])]) {
+      fn(ev);
+    }
   }
   getBoundingClientRect() {
     return { width: this.clientWidth, height: this.clientHeight, left: 0, top: 0 };
@@ -469,6 +481,158 @@ test("RightPanel reconciles tabs, close buttons, and breadcrumbs in place across
     assert.equal(crumbsAfter[0], crumbsBefore[0], "breadcrumb buttons must not detach on unchanged path");
     assert.equal(crumbsAfter[1], crumbsBefore[1], "folder breadcrumb button must stay mounted");
     assert.equal(root.querySelectorAll(".sag-rpanel-dirty-dot").length, 0);
+  } finally {
+    restore();
+  }
+});
+
+test("RightPanel requestCloseTab preserves tab-strip focus, restores body focus, and does not steal external focus", async () => {
+  const restore = installFakeDom();
+  try {
+    const { RightPanel } = await import("../src/right_panel.ts");
+    const shell = document.createElement("div");
+    const nav = document.createElement("nav");
+    nav.clientWidth = 296;
+    shell.appendChild(nav);
+
+    const panel = new RightPanel(shell, { isMac: true });
+    let changesFocused = 0;
+    let changesRoot = null;
+    const changesCtrl = {
+      id: CHANGES_TAB_ID,
+      title: "Changes",
+      render(container) {
+        changesRoot = document.createElement("div");
+        changesRoot.setAttribute("tabindex", "-1");
+        container.appendChild(changesRoot);
+      },
+      focus() {
+        changesFocused++;
+        changesRoot?.focus();
+      },
+      dispose() {},
+    };
+    panel.setChangesController(changesCtrl);
+
+    const tabAId = fileTabId("src/a.ts");
+    const tabBId = fileTabId("src/b.ts");
+    let tabAInner = null;
+    const tabACtrl = {
+      id: tabAId,
+      title: "a.ts",
+      render(container) {
+        tabAInner = document.createElement("textarea");
+        container.appendChild(tabAInner);
+      },
+      dispose() {},
+    };
+    let tabBInner = null;
+    const tabBCtrl = {
+      id: tabBId,
+      title: "b.ts",
+      render(container) {
+        tabBInner = document.createElement("textarea");
+        container.appendChild(tabBInner);
+      },
+      dispose() {},
+    };
+
+    panel.openSurfaceTab(CHANGES_TAB_ID);
+    panel.openBodyTab(
+      { id: tabAId, kind: "file", title: "a.ts", path: "src/a.ts", closable: true },
+      tabACtrl,
+      false,
+    );
+    panel.openBodyTab(
+      { id: tabBId, kind: "file", title: "b.ts", path: "src/b.ts", closable: true },
+      tabBCtrl,
+      false,
+    );
+
+    const root = panel.getElement();
+
+    // 1. Focus inside tabListEl (closing active tab B via tab-strip button or Delete) moves focus to new active tab A button.
+    const tabBBtn = root.querySelector(`[data-tab-id="${tabBId}"]`);
+    assert.ok(tabBBtn);
+    tabBBtn.focus();
+    assert.equal(await panel.requestCloseTab(tabBId), true);
+    const tabABtn = root.querySelector(`[data-tab-id="${tabAId}"]`);
+    assert.equal(document.activeElement, tabABtn, "closing from tabListEl must focus newly active tab button");
+
+    // 2. Focus inside tab A body (outside tabListEl) closes tab A and restores focus to remaining ChangesTab via focusGroupById.
+    assert.ok(tabAInner);
+    tabAInner.focus();
+    assert.equal(await panel.requestCloseTab(tabAId), true);
+    assert.equal(changesFocused, 1, "focusGroupById must delegate to ChangesTab.focus()");
+    assert.equal(document.activeElement, changesRoot, "focus must land inside remaining ChangesTab");
+
+    // 3. Reopen tab A, put focus OUTSIDE panelEl (e.g. composer), close tab A: must NOT steal external focus.
+    panel.openBodyTab(
+      { id: tabAId, kind: "file", title: "a.ts", path: "src/a.ts", closable: true },
+      makeStubController(tabAId, "a.ts"),
+      false,
+    );
+    const externalInput = document.createElement("textarea");
+    shell.appendChild(externalInput);
+    externalInput.focus();
+    assert.equal(await panel.requestCloseTab(tabAId), true);
+    assert.equal(document.activeElement, externalInput, "closing a tab must not steal focus from outside panel");
+  } finally {
+    restore();
+  }
+});
+
+test("RightPanel scrolls active tab into view on activation and keyboard navigation", async () => {
+  const restore = installFakeDom();
+  try {
+    const { RightPanel } = await import("../src/right_panel.ts");
+    const shell = document.createElement("div");
+    const nav = document.createElement("nav");
+    nav.clientWidth = 296;
+    shell.appendChild(nav);
+
+    const panel = new RightPanel(shell, { isMac: true });
+    const tabAId = fileTabId("src/a.ts");
+    const tabBId = fileTabId("src/b.ts");
+    panel.openBodyTab(
+      { id: tabAId, kind: "file", title: "a.ts", path: "src/a.ts", closable: true },
+      makeStubController(tabAId, "a.ts"),
+      false,
+    );
+    panel.openBodyTab(
+      { id: tabBId, kind: "file", title: "b.ts", path: "src/b.ts", closable: true },
+      makeStubController(tabBId, "b.ts"),
+      false,
+    );
+
+    const root = panel.getElement();
+    const tabABtn = root.querySelector(`[data-tab-id="${tabAId}"]`);
+    const tabBBtn = root.querySelector(`[data-tab-id="${tabBId}"]`);
+    assert.ok(tabABtn && tabBBtn);
+
+    assert.deepEqual(tabABtn.scrollIntoViewCalls.at(-1), { block: "nearest", inline: "nearest" });
+    assert.deepEqual(tabBBtn.scrollIntoViewCalls.at(-1), { block: "nearest", inline: "nearest" });
+
+    // Background dirty update on unchanged active tab must not re-scroll the tab strip.
+    const countBeforeDirty = tabBBtn.scrollIntoViewCalls.length;
+    panel.setTabDirty(tabBId, true);
+    assert.equal(tabBBtn.scrollIntoViewCalls.length, countBeforeDirty);
+
+    // Keyboard ArrowRight wraps from tab B to tab A, focusing and scrolling tab A into view.
+    const tabListEl = root.querySelector(".sag-rpanel-tabs");
+    assert.ok(tabListEl);
+    tabABtn.scrollIntoViewCalls.length = 0;
+    let prevented = false;
+    tabListEl.dispatch("keydown", {
+      key: "ArrowRight",
+      preventDefault() {
+        prevented = true;
+      },
+    });
+    assert.equal(prevented, true);
+    assert.equal(document.activeElement, tabABtn);
+    assert.ok(tabABtn.scrollIntoViewCalls.length >= 1);
+    assert.deepEqual(tabABtn.scrollIntoViewCalls.at(-1), { block: "nearest", inline: "nearest" });
   } finally {
     restore();
   }

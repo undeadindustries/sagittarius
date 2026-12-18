@@ -229,6 +229,17 @@ test("QuickOpenController skips restoring previous focus on accept, restores on 
     await ctrl.open();
     const input = dom.body.querySelector("#sag-quick-open-input");
     assert.ok(input);
+
+    // IME composition Enter/Escape must not accept or dismiss Quick Open.
+    const imeEnter = input.dispatch("keydown", { key: "Enter", isComposing: true, keyCode: 13 });
+    assert.equal(imeEnter.prevented, false);
+    assert.equal(ctrl.isOpen(), true);
+    assert.equal(opened.length, 2);
+
+    const imeEsc = input.dispatch("keydown", { key: "Escape", isComposing: false, keyCode: 229 });
+    assert.equal(imeEsc.prevented, false);
+    assert.equal(ctrl.isOpen(), true);
+
     input.dispatch("keydown", { key: "Escape" });
     assert.equal(ctrl.isOpen(), false);
     assert.equal(prevEl.focusCount, prevCountBeforeEsc + 1, "Escape must restore focus to previouslyFocused");

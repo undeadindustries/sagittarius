@@ -316,6 +316,16 @@ test("handleSideQuestionRootKeydown contains Escape inside docked SideQuestionTa
   assert.equal(enterEv.prevented, false);
   assert.equal(enterEv.stopped, false);
 
+  const imeComposingEsc = { ...mkEvent("Escape"), isComposing: true, keyCode: 27 };
+  assert.equal(handleSideQuestionRootKeydown(imeComposingEsc, false), false);
+  assert.equal(imeComposingEsc.prevented, false);
+  assert.equal(imeComposingEsc.stopped, false);
+
+  const imeKeyCode229Esc = { ...mkEvent("Escape"), isComposing: false, keyCode: 229 };
+  assert.equal(handleSideQuestionRootKeydown(imeKeyCode229Esc, false), false);
+  assert.equal(imeKeyCode229Esc.prevented, false);
+  assert.equal(imeKeyCode229Esc.stopped, false);
+
   const tabSrc = readFileSync(new URL("../src/side_question_tab.ts", import.meta.url), "utf8");
   assert.match(
     tabSrc,
@@ -572,7 +582,7 @@ test("SideQuestionTab preserves DOM nodes across streaming chunks and guards pro
 
     const tab = new SideQuestionTab({
       getState: () => state,
-      onSend: async () => {},
+      onSend: async () => true,
       onStop: async () => {},
       onRename: async () => {},
       onPromote: async () => {
@@ -632,6 +642,258 @@ test("SideQuestionTab preserves DOM nodes across streaming chunks and guards pro
     releasePromote();
     await new Promise((r) => setTimeout(r, 0));
     assert.equal(promoteBtn.disabled, false, "promoteBtn must re-enable in finally");
+
+    tab.dispose();
+  } finally {
+    for (const [k, v] of Object.entries(prev)) {
+      if (v === undefined) delete globalThis[k];
+      else globalThis[k] = v;
+    }
+  }
+});
+
+test("SideQuestionTab restores draft text when onSend fails and ignores IME Enter", async () => {
+  class MiniClassList {
+    constructor() {
+      this.set = new Set();
+    }
+    setFromString(raw) {
+      this.set.clear();
+      for (const p of String(raw || "").split(/\s+/)) if (p) this.set.add(p);
+    }
+    contains(n) {
+      return this.set.has(n);
+    }
+    toString() {
+      return [...this.set].join(" ");
+    }
+  }
+  class MiniNode {
+    constructor() {
+      this.parentNode = null;
+      this.childNodes = [];
+    }
+    get firstChild() {
+      return this.childNodes[0] ?? null;
+    }
+    appendChild(c) {
+      if (c.parentNode) c.parentNode.removeChild(c);
+      c.parentNode = this;
+      this.childNodes.push(c);
+      return c;
+    }
+    removeChild(c) {
+      const idx = this.childNodes.indexOf(c);
+      if (idx >= 0) {
+        this.childNodes.splice(idx, 1);
+        c.parentNode = null;
+      }
+      return c;
+    }
+    remove() {
+      if (this.parentNode) this.parentNode.removeChild(this);
+    }
+  }
+  class MiniText extends MiniNode {
+    constructor(text) {
+      super();
+      this.textContent = text;
+    }
+  }
+  class MiniEl extends MiniNode {
+    constructor(tag) {
+      super();
+      this.tagName = String(tag).toUpperCase();
+      this.id = "";
+      this.title = "";
+      this.value = "";
+      this.disabled = false;
+      this.scrollHeight = 40;
+      this.scrollTop = 0;
+      this.clientHeight = 100;
+      this.attributes = new Map();
+      this.classList = new MiniClassList();
+      this.listeners = new Map();
+      this.style = {};
+    }
+    get className() {
+      return this.classList.toString();
+    }
+    set className(v) {
+      this.classList.setFromString(v);
+    }
+    get hidden() {
+      return this.attributes.has("hidden");
+    }
+    set hidden(v) {
+      if (v) this.attributes.set("hidden", "");
+      else this.attributes.delete("hidden");
+    }
+    get textContent() {
+      return this.childNodes.map((c) => c.textContent ?? "").join("");
+    }
+    set textContent(v) {
+      this.childNodes = [];
+      if (v !== "" && v !== null && v !== undefined) this.appendChild(new MiniText(String(v)));
+    }
+    setAttribute(k, v) {
+      this.attributes.set(k, String(v));
+    }
+    getAttribute(k) {
+      return this.attributes.get(k) ?? null;
+    }
+    addEventListener(type, fn) {
+      const arr = this.listeners.get(type) ?? [];
+      arr.push(fn);
+      this.listeners.set(type, arr);
+    }
+    dispatch(type, ev = {}) {
+      let prevented = false;
+      let stopped = false;
+      const event = {
+        target: this,
+        preventDefault() {
+          prevented = true;
+        },
+        stopPropagation() {
+          stopped = true;
+        },
+        ...ev,
+      };
+      for (const fn of [...(this.listeners.get(type) ?? [])]) {
+        fn(event);
+      }
+      return { prevented, stopped };
+    }
+    click() {
+      if (this.disabled) return;
+      this.dispatch("click");
+    }
+    querySelectorAll(sel) {
+      const out = [];
+      const visit = (n) => {
+        for (const c of n.childNodes) {
+          if (!(c instanceof MiniEl)) continue;
+          if (sel.startsWith(".") ? c.classList.contains(sel.slice(1)) : c.tagName === sel.toUpperCase()) {
+            out.push(c);
+          }
+          visit(c);
+        }
+      };
+      visit(this);
+      return out;
+    }
+    querySelector(sel) {
+      return this.querySelectorAll(sel)[0] ?? null;
+    }
+  }
+
+  const body = new MiniEl("body");
+  const prev = {
+    window: globalThis.window,
+    document: globalThis.document,
+    Node: globalThis.Node,
+    HTMLElement: globalThis.HTMLElement,
+  };
+  globalThis.Node = MiniNode;
+  globalThis.HTMLElement = MiniEl;
+  globalThis.document = {
+    body,
+    createElement: (tag) => new MiniEl(tag),
+    createElementNS: (_ns, tag) => new MiniEl(tag),
+    createTextNode: (t) => new MiniText(t),
+    querySelector: () => null,
+  };
+  globalThis.window = {
+    setInterval: () => 1,
+    clearInterval: () => {},
+    setTimeout: () => 1,
+    getComputedStyle: () => ({ lineHeight: "20", paddingTop: "0", paddingBottom: "0" }),
+  };
+
+  try {
+    const state = {
+      sessionId: "",
+      title: "Side Question",
+      branchedDuringTurn: false,
+      branchedFromPreview: "",
+      running: false,
+      stopping: false,
+      startedAtMs: 0,
+      sessionView: null,
+    };
+
+    const sentTexts = [];
+    let nextResult = async () => false;
+
+    const tab = new SideQuestionTab({
+      getState: () => state,
+      onSend: async (text) => {
+        sentTexts.push(text);
+        return nextResult(text);
+      },
+      onStop: async () => {},
+      onRename: async () => {},
+      onPromote: async () => {},
+      onDelete: async () => {},
+      onRespondInteraction: async () => {},
+      onCopyText: async () => {},
+    });
+
+    const host = document.createElement("div");
+    body.appendChild(host);
+    tab.render(host);
+
+    const input = host.querySelector(".sag-btw-input");
+    const sendBtn = host.querySelector(".sag-btw-send-btn");
+    assert.ok(input && sendBtn);
+
+    // 1. IME Enter (keyCode 229 or isComposing) must NOT submit.
+    input.value = "にほんご";
+    input.dispatch("input");
+    const imeEv = input.dispatch("keydown", { key: "Enter", shiftKey: false, isComposing: false, keyCode: 229 });
+    assert.equal(imeEv.prevented, false);
+    assert.equal(sentTexts.length, 0);
+
+    // 2. Returning false from onSend restores draft text.
+    input.value = "Why did fork fail?";
+    input.dispatch("input");
+    nextResult = async () => false;
+    sendBtn.click();
+    await new Promise((r) => setTimeout(r, 0));
+    assert.deepEqual(sentTexts, ["Why did fork fail?"]);
+    assert.equal(input.value, "Why did fork fail?");
+
+    // 3. Returning false while user typed more text preserves both.
+    let resolveInFlight;
+    nextResult = () =>
+      new Promise((resolve) => {
+        resolveInFlight = resolve;
+      });
+    input.value = "Original question";
+    input.dispatch("input");
+    sendBtn.click();
+    assert.equal(input.value, "");
+    input.value = "follow-up draft";
+    resolveInFlight(false);
+    await new Promise((r) => setTimeout(r, 0));
+    assert.equal(input.value, "Original question\n\nfollow-up draft");
+
+    // 4. Rejecting onSend also restores draft text and leaves composer usable.
+    input.value = "Throws error";
+    input.dispatch("input");
+    nextResult = async () => {
+      throw new Error("network down");
+    };
+    sendBtn.click();
+    await new Promise((r) => setTimeout(r, 0));
+    assert.equal(input.value, "Throws error");
+
+    // 5. Returning true keeps composer cleared.
+    nextResult = async () => true;
+    sendBtn.click();
+    await new Promise((r) => setTimeout(r, 0));
+    assert.equal(input.value, "");
 
     tab.dispose();
   } finally {

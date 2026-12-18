@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { DialogController } from "../src/dialogs.ts";
+import { isBranchPopoverOpen, openBranchPopover } from "../src/branch_popover.ts";
+import { openRowMenu } from "../src/rowmenu.ts";
 import { renderMCPAndToolsTab } from "../src/dialogs_mcp_tools.ts";
 import { renderModelsSettingsTab } from "../src/dialogs_models_modes.ts";
 import {
@@ -31,6 +33,8 @@ class FakeElement {
     this.selected = false;
     this.scrollTop = 0;
     this.attrs = {};
+    this.style = {};
+    this.dataset = {};
     this.children = [];
     this.parentNode = null;
     this.listeners = new Map();
@@ -164,6 +168,9 @@ class FakeElement {
     this.dispatchEvent({ type: "click" });
   }
   focus() {}
+  getBoundingClientRect() {
+    return { left: 10, top: 10, right: 110, bottom: 30, width: 100, height: 20 };
+  }
   scrollIntoView() {}
   showModal() {
     this.open = true;
@@ -209,8 +216,12 @@ function installFakeDOM(t, { windowMode = "all" } = {}) {
   globalThis.document = {
     body,
     createElement: (tag) => new FakeElement(tag),
+    createElementNS: (_ns, tag) => new FakeElement(tag),
     createTextNode: (txt) => ({ nodeType: 3, textContent: txt }),
     createDocumentFragment: () => new FakeElement("#fragment"),
+    addEventListener: () => {},
+    removeEventListener: () => {},
+    querySelectorAll: () => [],
     querySelector: (sel) => {
       if (sel === "[data-window-mode]") {
         return { getAttribute: () => windowMode };
@@ -219,6 +230,10 @@ function installFakeDOM(t, { windowMode = "all" } = {}) {
     },
   };
   globalThis.window = {
+    innerWidth: 1024,
+    innerHeight: 768,
+    addEventListener: () => {},
+    removeEventListener: () => {},
     setInterval: (fn) => {
       const id = nextTimerId++;
       intervals.set(id, fn);
@@ -955,4 +970,70 @@ test("Memory & Hooks tabs: clear stale compaction preview, preserve failed Add i
     source: "project",
     command: "npm run lint",
   });
+});
+
+test("DialogController.open closes active rowmenu and branch_popover, and palette ignores IME composition", async (t) => {
+  const { body } = installFakeDOM(t);
+  const prevRAF = globalThis.requestAnimationFrame;
+  globalThis.requestAnimationFrame = (fn) => {
+    fn(0);
+    return 0;
+  };
+  t.after(() => {
+    globalThis.requestAnimationFrame = prevRAF;
+  });
+
+  const ws = {
+    getActiveSession: () => null,
+    getOperations: () => [{ command: "/help", description: "Help" }],
+    invokeSlashOp: async () => {},
+    openDialog: () => {},
+  };
+  const dc = new DialogController();
+  dc.bindWorkspace(ws);
+
+  const anchor = new FakeElement("button");
+  body.appendChild(anchor);
+
+  // 1. Open row menu -> DialogController.open closes it.
+  openRowMenu(anchor, [{ label: "Rename", onSelect: () => {} }]);
+  assert.equal(body.findAll((n) => n.className === "sag-row-menu").length, 1);
+  dc.open("command-palette");
+  assert.equal(
+    body.findAll((n) => n.className === "sag-row-menu").length,
+    0,
+    "DialogController.open must close active rowmenu",
+  );
+  dc.close();
+
+  // 2. Open branch popover -> DialogController.open closes it.
+  openBranchPopover({
+    anchor,
+    ref: { kind: "project", root: "/repo" },
+    projectLabel: "repo",
+    isWorkspaceBusy: () => false,
+    getUnsavedFiles: () => [],
+    loadBranches: async () => ({ current: "main", branches: [] }),
+    checkout: async () => ({ ok: true }),
+    onSwitched: () => {},
+  });
+  assert.equal(isBranchPopoverOpen(), true);
+  dc.open("command-palette");
+  assert.equal(isBranchPopoverOpen(), false, "DialogController.open must close active branch_popover");
+
+  // 3. Palette filterInput ignores IME composition on Enter / ArrowDown.
+  const dlg = body.findAll((n) => n.tagName === "DIALOG").at(-1);
+  const filterInp = dlg.findAll((n) => n.tagName === "INPUT").at(0);
+  assert.ok(filterInp);
+  let imePrevented = false;
+  filterInp.dispatchEvent({
+    type: "keydown",
+    key: "Enter",
+    isComposing: true,
+    preventDefault() {
+      imePrevented = true;
+    },
+  });
+  assert.equal(imePrevented, false, "IME Enter in palette filter must not be intercepted");
+  assert.equal(dlg.open, true, "IME Enter must not execute or close palette");
 });

@@ -126,3 +126,13 @@ export function shortPath(fullPath: string): string {
   const last = parts[parts.length - 1];
   return last && last.length > 0 ? last : fullPath;
 }
+
+/**
+ * Reports whether a keyboard event is part of an active IME composition
+ * session. Checks both the standard `isComposing` flag and legacy `keyCode 229`
+ * because macOS WKWebView can report `keyCode === 229` on Enter/Escape when
+ * confirming or cancelling CJK candidates.
+ */
+export function isIMEComposing(ev: Pick<KeyboardEvent, "isComposing" | "keyCode">): boolean {
+  return Boolean(ev.isComposing) || ev.keyCode === 229;
+}

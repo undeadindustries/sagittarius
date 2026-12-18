@@ -2,7 +2,7 @@
 // collapsible category cards, in-place row patching, and per-kind validation.
 
 import { confirmAction } from "./confirm.ts";
-import { btn, clearNode, el, formatError } from "./dom.ts";
+import { btn, clearNode, el, formatError, isIMEComposing } from "./dom.ts";
 import { rpc } from "./rpc.ts";
 import type { SettingValueRow, SettingsGetResult } from "./types.ts";
 
@@ -635,7 +635,50 @@ export async function renderGeneralSettingsTab(
       }
     };
 
+    let restoreFocusOnPatch = false;
+
+    const nodeContains = (root: HTMLElement, target: Element | null): boolean => {
+      if (!target) return false;
+      if (typeof root.contains === "function") {
+        return root.contains(target);
+      }
+      let cur: Node | null = target;
+      while (cur) {
+        if (cur === root) return true;
+        cur = cur.parentNode;
+      }
+      return false;
+    };
+
+    const captureControlFocus = (): void => {
+      const active = typeof document !== "undefined" ? document.activeElement : null;
+      restoreFocusOnPatch = nodeContains(controlSlot, active);
+    };
+
     const renderControl = (row: SettingValueRow): void => {
+      const activeEl = typeof document !== "undefined" ? document.activeElement : null;
+      const focusInSlot = nodeContains(controlSlot, activeEl);
+      const focusDroppedToBody =
+        activeEl === null ||
+        (typeof document !== "undefined" &&
+          (activeEl === document.body || activeEl === document.documentElement));
+      const shouldRestoreFocus = focusInSlot || (restoreFocusOnPatch && focusDroppedToBody);
+      restoreFocusOnPatch = false;
+
+      const mountControl = (content: HTMLElement, primaryControl: HTMLElement | null): void => {
+        controlSlot.appendChild(content);
+        if (!shouldRestoreFocus) return;
+        const target =
+          primaryControl ??
+          (typeof document !== "undefined" && typeof document.getElementById === "function"
+            ? document.getElementById(ctrlId)
+            : null) ??
+          (typeof controlSlot.querySelector === "function"
+            ? controlSlot.querySelector<HTMLElement>("input, select, button")
+            : null);
+        target?.focus({ preventScroll: true });
+      };
+
       clearNode(controlSlot);
 
       const isGlobalOnlyInProject = scope === "project" && (row.globalOnly || row.readOnly);
@@ -647,15 +690,20 @@ export async function renderGeneralSettingsTab(
             text: effVal,
           }),
         ];
+        let switchGlobalBtn: HTMLButtonElement | null = null;
         if (isGlobalOnlyInProject) {
-          items.push(
-            btn("Switch to Global", "btn btn-sm btn-link p-0 text-decoration-none", () => {
+          switchGlobalBtn = btn(
+            "Switch to Global",
+            "btn btn-sm btn-link p-0 text-decoration-none",
+            () => {
               void switchScope("global");
-            }),
+            },
           );
+          items.push(switchGlobalBtn);
         }
-        controlSlot.appendChild(
+        mountControl(
           el("div", { className: "d-flex flex-wrap align-items-center justify-content-end gap-2" }, items),
+          switchGlobalBtn,
         );
         return;
       }
@@ -676,6 +724,7 @@ export async function renderGeneralSettingsTab(
           resetBtn = btn("Reset", "btn btn-sm btn-outline-secondary", () => {
             const reqSeq = loadSeq;
             const reqScope = scope;
+            captureControlFocus();
             checkbox.disabled = true;
             if (resetBtn) resetBtn.disabled = true;
             void rpc
@@ -701,6 +750,7 @@ export async function renderGeneralSettingsTab(
                 }),
               )
               .catch((e) => {
+                restoreFocusOnPatch = false;
                 checkbox.disabled = false;
                 if (resetBtn) resetBtn.disabled = false;
                 const msg = formatError(e);
@@ -715,6 +765,7 @@ export async function renderGeneralSettingsTab(
           const reqSeq = loadSeq;
           const reqScope = scope;
           const nextVal = checkbox.checked ? "true" : "false";
+          captureControlFocus();
           checkbox.disabled = true;
           if (resetBtn) resetBtn.disabled = true;
           void rpc
@@ -741,6 +792,7 @@ export async function renderGeneralSettingsTab(
               }),
             )
             .catch((e) => {
+              restoreFocusOnPatch = false;
               checkbox.checked = curBool;
               checkbox.disabled = false;
               if (resetBtn) resetBtn.disabled = false;
@@ -750,8 +802,9 @@ export async function renderGeneralSettingsTab(
             });
         });
 
-        controlSlot.appendChild(
+        mountControl(
           el("div", { className: "d-flex align-items-center justify-content-end gap-2" }, controls),
+          checkbox,
         );
         return;
       }
@@ -782,6 +835,7 @@ export async function renderGeneralSettingsTab(
           resetBtn = btn("Reset", "btn btn-sm btn-outline-secondary", () => {
             const reqSeq = loadSeq;
             const reqScope = scope;
+            captureControlFocus();
             sel.disabled = true;
             if (resetBtn) resetBtn.disabled = true;
             void rpc
@@ -807,6 +861,7 @@ export async function renderGeneralSettingsTab(
                 }),
               )
               .catch((e) => {
+                restoreFocusOnPatch = false;
                 sel.disabled = false;
                 if (resetBtn) resetBtn.disabled = false;
                 const msg = formatError(e);
@@ -821,6 +876,7 @@ export async function renderGeneralSettingsTab(
           const reqSeq = loadSeq;
           const reqScope = scope;
           const nextVal = sel.value;
+          captureControlFocus();
           sel.disabled = true;
           if (resetBtn) resetBtn.disabled = true;
           void rpc
@@ -847,6 +903,7 @@ export async function renderGeneralSettingsTab(
               }),
             )
             .catch((e) => {
+              restoreFocusOnPatch = false;
               sel.value = effectiveChoice;
               sel.disabled = false;
               if (resetBtn) resetBtn.disabled = false;
@@ -856,7 +913,10 @@ export async function renderGeneralSettingsTab(
             });
         });
 
-        controlSlot.appendChild(el("div", { className: "d-flex gap-1 align-items-center" }, controls));
+        mountControl(
+          el("div", { className: "d-flex gap-1 align-items-center" }, controls),
+          sel,
+        );
         return;
       }
 
@@ -933,8 +993,14 @@ export async function renderGeneralSettingsTab(
           false,
         );
         if (confirmSpec) {
+          captureControlFocus();
           const confirmed = await confirmAction(confirmSpec);
-          if (!confirmed || reqSeq !== loadSeq || reqScope !== scope) return;
+          if (!confirmed || reqSeq !== loadSeq || reqScope !== scope) {
+            restoreFocusOnPatch = false;
+            return;
+          }
+        } else {
+          captureControlFocus();
         }
         showStatus("", false);
         setBusy(true);
@@ -967,6 +1033,7 @@ export async function renderGeneralSettingsTab(
             reqScope,
           });
         } catch (e) {
+          restoreFocusOnPatch = false;
           setBusy(false);
           const msg = formatError(e);
           showStatus(msg, true);
@@ -992,8 +1059,14 @@ export async function renderGeneralSettingsTab(
           true,
         );
         if (confirmSpec) {
+          captureControlFocus();
           const confirmed = await confirmAction(confirmSpec);
-          if (!confirmed || reqSeq !== loadSeq || reqScope !== scope) return;
+          if (!confirmed || reqSeq !== loadSeq || reqScope !== scope) {
+            restoreFocusOnPatch = false;
+            return;
+          }
+        } else {
+          captureControlFocus();
         }
         showStatus("", false);
         setBusy(true);
@@ -1027,6 +1100,7 @@ export async function renderGeneralSettingsTab(
             reqScope,
           });
         } catch (e) {
+          restoreFocusOnPatch = false;
           setBusy(false);
           const msg = formatError(e);
           showStatus(msg, true);
@@ -1052,6 +1126,7 @@ export async function renderGeneralSettingsTab(
       });
 
       inp.addEventListener("keydown", (ev: KeyboardEvent) => {
+        if (isIMEComposing(ev)) return;
         if (ev.key === "Enter") {
           ev.preventDefault();
           if (isDirty()) {
@@ -1060,6 +1135,7 @@ export async function renderGeneralSettingsTab(
           return;
         }
         if (ev.key === "Escape") {
+          if (!isDirty()) return;
           ev.preventDefault();
           ev.stopPropagation();
           inp.value = baseline;
@@ -1076,7 +1152,7 @@ export async function renderGeneralSettingsTab(
         saveBtn,
         ...(clearOrResetBtn ? [clearOrResetBtn] : []),
       ]);
-      controlSlot.appendChild(inputRow);
+      mountControl(inputRow, inp);
     };
 
     const patch = (nextRow: SettingValueRow): void => {

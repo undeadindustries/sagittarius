@@ -281,7 +281,7 @@ export class ChangesTab implements PanelBodyTab {
 
   /** Moves keyboard focus to the Changes container so j/k/a/r work immediately. */
   public focus(): void {
-    this.rootEl?.focus();
+    this.rootEl?.focus({ preventScroll: true });
   }
 
   public refresh(): void {
@@ -811,6 +811,35 @@ export class ChangesTab implements PanelBodyTab {
     );
   }
 
+  /**
+   * Runs a DOM re-render while keeping keyboard focus inside the Changes tab
+   * if `clearNode` detaches or hides the currently focused control. Never
+   * steals focus from the filter input or from elements outside the Changes tab.
+   */
+  private preserveFocusAcrossRender(
+    renderFn: () => void,
+    preferredTarget?: () => HTMLElement | null,
+  ): void {
+    const root = this.rootEl;
+    const activeEl = document.activeElement;
+    const hadFocus = Boolean(
+      root && activeEl && activeEl !== this.filterInput && root.contains(activeEl),
+    );
+    renderFn();
+    if (!hadFocus || !root) return;
+    const nextActive = document.activeElement;
+    const trappedInHiddenDiff = Boolean(
+      nextActive && this.diffView.root.hidden && this.diffView.root.contains(nextActive),
+    );
+    if (nextActive && root.contains(nextActive) && !trappedInHiddenDiff) return;
+    const target =
+      preferredTarget?.() ??
+      root.querySelector<HTMLElement>(".sag-changes-file-row.is-selected") ??
+      root.querySelector<HTMLElement>(".sag-changes-seg-btn.is-active") ??
+      root;
+    target.focus({ preventScroll: true });
+  }
+
   private renderAll(): void {
     this.renderHeader();
     this.renderList();
@@ -820,106 +849,122 @@ export class ChangesTab implements PanelBodyTab {
 
   private renderHeader(): void {
     if (!this.headerRowEl) return;
-    clearNode(this.headerRowEl);
+    const headerRowEl = this.headerRowEl;
+    this.preserveFocusAcrossRender(
+      () => {
+        clearNode(headerRowEl);
 
-    const seg = el("div", { className: "sag-changes-seg", attrs: { role: "tablist" } }, [
-      btn(
-        `Session (${this.files.length})`,
-        `sag-changes-seg-btn${this.source === "session" ? " is-active" : ""}`,
-        () => {
-          if (this.source === "session") return;
-          this.source = "session";
-          this.selectedPath = null;
-          this.inlineNotice = null;
-          void this.reloadAll();
-        },
-      ),
-      btn(
-        "Worktree",
-        `sag-changes-seg-btn${this.source === "worktree" ? " is-active" : ""}`,
-        () => {
-          if (this.source === "worktree") return;
-          this.source = "worktree";
-          this.selectedPath = null;
-          this.inlineNotice = null;
-          void this.reloadAll();
-        },
-        { title: "Read-only git diff HEAD plus untracked files" },
-      ),
-    ]);
+        const seg = el("div", { className: "sag-changes-seg", attrs: { role: "tablist" } }, [
+          btn(
+            `Session (${this.files.length})`,
+            `sag-changes-seg-btn${this.source === "session" ? " is-active" : ""}`,
+            () => {
+              if (this.source === "session") return;
+              this.source = "session";
+              this.selectedPath = null;
+              this.inlineNotice = null;
+              void this.reloadAll();
+            },
+          ),
+          btn(
+            "Worktree",
+            `sag-changes-seg-btn${this.source === "worktree" ? " is-active" : ""}`,
+            () => {
+              if (this.source === "worktree") return;
+              this.source = "worktree";
+              this.selectedPath = null;
+              this.inlineNotice = null;
+              void this.reloadAll();
+            },
+            { title: "Read-only git diff HEAD plus untracked files" },
+          ),
+        ]);
 
-    const controls = el("div", { className: "sag-changes-controls" });
-    if (this.source === "session") {
-      controls.appendChild(
-        btn(
-          this.groupBy === "file" ? "By file" : "By turn",
-          "sag-changes-ctrl-btn",
-          () => {
-            this.groupBy = this.groupBy === "file" ? "turn" : "file";
-            this.reconcileSelection();
-            this.renderHeader();
-            this.renderList();
-            void this.loadSelectedSessionDiff();
-          },
-          { title: "Toggle grouping by file or by turn" },
-        ),
-      );
-    } else {
-      controls.appendChild(
-        btn(
-          "Refresh",
-          "sag-changes-ctrl-btn",
-          () => void this.reloadAll(),
-          { title: "Re-run git diff HEAD" },
-        ),
-      );
-    }
+        const controls = el("div", { className: "sag-changes-controls" });
+        if (this.source === "session") {
+          controls.appendChild(
+            btn(
+              this.groupBy === "file" ? "By file" : "By turn",
+              "sag-changes-ctrl-btn",
+              () => {
+                this.groupBy = this.groupBy === "file" ? "turn" : "file";
+                this.reconcileSelection();
+                this.renderHeader();
+                this.renderList();
+                void this.loadSelectedSessionDiff();
+              },
+              { title: "Toggle grouping by file or by turn" },
+            ),
+          );
+        } else {
+          controls.appendChild(
+            btn(
+              "Refresh",
+              "sag-changes-ctrl-btn",
+              () => void this.reloadAll(),
+              { title: "Re-run git diff HEAD" },
+            ),
+          );
+        }
 
-    controls.appendChild(
-      btn(
-        this.viewMode === "unified" ? "Unified" : "Split",
-        "sag-changes-ctrl-btn",
-        () => {
-          this.viewMode = this.viewMode === "unified" ? "split" : "unified";
-          this.renderHeader();
-          this.syncDiffView();
-        },
-        { title: "Toggle unified or side-by-side split diff" },
-      ),
+        controls.appendChild(
+          btn(
+            this.viewMode === "unified" ? "Unified" : "Split",
+            "sag-changes-ctrl-btn",
+            () => {
+              this.viewMode = this.viewMode === "unified" ? "split" : "unified";
+              this.renderHeader();
+              this.syncDiffView();
+            },
+            { title: "Toggle unified or side-by-side split diff" },
+          ),
+        );
+
+        if (this.source === "session" && this.files.length > 0) {
+          controls.appendChild(
+            btn(
+              "Accept all",
+              "sag-changes-ctrl-btn sag-diff-accept-btn",
+              () => void this.handleAcceptAll(),
+              { title: "Mark all pending session changes reviewed without touching disk" },
+            ),
+          );
+        }
+
+        headerRowEl.append(seg, controls);
+      },
+      () => headerRowEl.querySelector<HTMLElement>(".sag-changes-seg-btn.is-active"),
     );
-
-    if (this.source === "session" && this.files.length > 0) {
-      controls.appendChild(
-        btn(
-          "Accept all",
-          "sag-changes-ctrl-btn sag-diff-accept-btn",
-          () => void this.handleAcceptAll(),
-          { title: "Mark all pending session changes reviewed without touching disk" },
-        ),
-      );
-    }
-
-    this.headerRowEl.append(seg, controls);
   }
 
   private renderList(): void {
     if (!this.listEl) return;
-    clearNode(this.listEl);
+    const listEl = this.listEl;
+    this.preserveFocusAcrossRender(
+      () => {
+        this.renderListBody(listEl);
+      },
+      () => listEl.querySelector<HTMLElement>(".sag-changes-file-row.is-selected"),
+    );
+  }
+
+  private renderListBody(listEl: HTMLElement): void {
+    clearNode(listEl);
 
     if (this.loadingList) {
-      this.listEl.appendChild(
+      listEl.appendChild(
         el("div", { className: "sag-changes-empty small text-secondary", text: "Loading changes…" }),
       );
       return;
     }
     if (this.hostUpgradeMessage) {
-      this.listEl.appendChild(
+      listEl.appendChild(
         el("div", { className: "sag-changes-empty small text-warning", text: this.hostUpgradeMessage }),
       );
       return;
     }
     if (this.listError) {
-      this.listEl.appendChild(
+      listEl.appendChild(
         el("div", { className: "sag-changes-empty small text-danger", text: this.listError }),
       );
       return;
@@ -927,7 +972,7 @@ export class ChangesTab implements PanelBodyTab {
 
     if (this.source === "worktree") {
       if (!this.worktreeIsRepo) {
-        this.listEl.appendChild(
+        listEl.appendChild(
           el("div", {
             className: "sag-changes-empty small text-secondary",
             text: "Not a Git repository.",
@@ -937,7 +982,7 @@ export class ChangesTab implements PanelBodyTab {
       }
       const list = filterWorktreeFiles(this.worktreeFiles, this.filterText);
       if (list.length === 0) {
-        this.listEl.appendChild(
+        listEl.appendChild(
           el("div", {
             className: "sag-changes-empty small text-secondary",
             text: this.worktreeFiles.length === 0 ? "Working tree is clean." : "No files match filter.",
@@ -946,7 +991,7 @@ export class ChangesTab implements PanelBodyTab {
         return;
       }
       if (this.worktreeTruncated) {
-        this.listEl.appendChild(
+        listEl.appendChild(
           el("div", {
             className: "sag-changes-trunc-note small text-warning",
             text: "Diff truncated to wire budget.",
@@ -954,7 +999,7 @@ export class ChangesTab implements PanelBodyTab {
         );
       }
       for (const wf of list) {
-        this.listEl.appendChild(
+        listEl.appendChild(
           this.renderFileRow(
             wf.path,
             wf.status,
@@ -976,7 +1021,7 @@ export class ChangesTab implements PanelBodyTab {
     }
 
     if (!this.snapshotsEnabled) {
-      this.listEl.appendChild(
+      listEl.appendChild(
         el("div", {
           className: "sag-changes-empty small text-secondary",
           text: "Snapshots are disabled in settings. Enable sagittarius.snapshots.enabled to review agent edits.",
@@ -988,7 +1033,7 @@ export class ChangesTab implements PanelBodyTab {
     if (this.groupBy === "turn") {
       const groups = groupFilesByTurn(this.turns, this.files, this.filterText);
       if (groups.length === 0) {
-        this.listEl.appendChild(
+        listEl.appendChild(
           el("div", {
             className: "sag-changes-empty small text-secondary",
             text: "No file edits recorded in this chat yet.",
@@ -1023,12 +1068,12 @@ export class ChangesTab implements PanelBodyTab {
           ]),
           rejectTurnBtn,
         ]);
-        this.listEl.appendChild(turnHdr);
+        listEl.appendChild(turnHdr);
 
         for (const f of g.files) {
           const isSel =
             this.selectedPath === f.path && this.selectedTurn === g.turn.turn;
-          this.listEl.appendChild(
+          listEl.appendChild(
             this.renderFileRow(
               f.path,
               f.status,
@@ -1050,7 +1095,7 @@ export class ChangesTab implements PanelBodyTab {
 
     const filtered = filterChangeFiles(this.files, this.filterText);
     if (filtered.length === 0) {
-      this.listEl.appendChild(
+      listEl.appendChild(
         el("div", {
           className: "sag-changes-empty small text-secondary",
           text:
@@ -1062,7 +1107,7 @@ export class ChangesTab implements PanelBodyTab {
       return;
     }
     for (const f of filtered) {
-      this.listEl.appendChild(
+      listEl.appendChild(
         this.renderFileRow(
           f.path,
           f.status,
@@ -1131,96 +1176,109 @@ export class ChangesTab implements PanelBodyTab {
 
   private renderDetailHeader(): void {
     if (!this.detailHeaderEl) return;
-    clearNode(this.detailHeaderEl);
-    if (!this.selectedPath) return;
+    const detailHeaderEl = this.detailHeaderEl;
+    this.preserveFocusAcrossRender(() => {
+      clearNode(detailHeaderEl);
+      if (!this.selectedPath) return;
 
-    const path = this.selectedPath;
-    const rightBtns = el("div", { className: "sag-changes-detail-actions" });
-    rightBtns.appendChild(
-      btn(
-        "Open file",
-        "sag-diff-action-btn",
-        () => this.cb.onOpenFile(path),
-        { title: `Open ${path} in editor` },
-      ),
-    );
-    if (this.source === "session" && this.groupBy === "file" && this.activeDiff?.pending) {
+      const path = this.selectedPath;
+      const rightBtns = el("div", { className: "sag-changes-detail-actions" });
       rightBtns.appendChild(
         btn(
-          "Accept file",
-          "sag-diff-action-btn sag-diff-accept-btn",
-          () => void this.handleAcceptFile(path),
-          { title: `Mark ${path} reviewed without touching disk` },
+          "Open file",
+          "sag-diff-action-btn",
+          () => this.cb.onOpenFile(path),
+          { title: `Open ${path} in editor` },
         ),
       );
-      if (!this.activeDiff.tooLarge) {
+      if (this.source === "session" && this.groupBy === "file" && this.activeDiff?.pending) {
         rightBtns.appendChild(
           btn(
-            "Reject file",
-            "sag-diff-action-btn sag-diff-reject-btn",
-            () => void this.handleRejectFile(path),
-            { title: `Revert all pending edits in ${path}` },
+            "Accept file",
+            "sag-diff-action-btn sag-diff-accept-btn",
+            () => void this.handleAcceptFile(path),
+            { title: `Mark ${path} reviewed without touching disk` },
           ),
         );
+        if (!this.activeDiff.tooLarge) {
+          rightBtns.appendChild(
+            btn(
+              "Reject file",
+              "sag-diff-action-btn sag-diff-reject-btn",
+              () => void this.handleRejectFile(path),
+              { title: `Revert all pending edits in ${path}` },
+            ),
+          );
+        }
+      } else if (this.source === "worktree") {
+        rightBtns.appendChild(
+          el("span", {
+            className: "badge text-bg-secondary",
+            text: "Read-only",
+            title: "Git worktree diff is read-only",
+          }),
+        );
       }
-    } else if (this.source === "worktree") {
-      rightBtns.appendChild(
-        el("span", {
-          className: "badge text-bg-secondary",
-          text: "Read-only",
-          title: "Git worktree diff is read-only",
-        }),
-      );
-    }
 
-    this.detailHeaderEl.append(
-      el("span", { className: "sag-changes-detail-path font-monospace", text: path, title: path }),
-      rightBtns,
-    );
+      detailHeaderEl.append(
+        el("span", { className: "sag-changes-detail-path font-monospace", text: path, title: path }),
+        rightBtns,
+      );
+    });
   }
 
   private renderBanner(): void {
     if (!this.bannerEl) return;
-    clearNode(this.bannerEl);
-    if (this.conflictPath) {
-      const cPath = this.conflictPath;
-      this.bannerEl.hidden = false;
-      this.bannerEl.append(
-        el("span", {
-          text: `This file (${cPath}) changed on disk since the agent wrote it.`,
-        }),
-        el("span", { className: "d-inline-flex gap-2 ms-2" }, [
-          btn("Reload diff", "sag-diff-action-btn", () => {
-            this.conflictPath = null;
-            void this.reloadAll();
+    const bannerEl = this.bannerEl;
+    this.preserveFocusAcrossRender(() => {
+      clearNode(bannerEl);
+      if (this.conflictPath) {
+        const cPath = this.conflictPath;
+        bannerEl.hidden = false;
+        bannerEl.append(
+          el("span", {
+            text: `This file (${cPath}) changed on disk since the agent wrote it.`,
           }),
-          btn("Open file", "sag-diff-action-btn", () => this.cb.onOpenFile(cPath)),
-        ]),
-      );
-      return;
-    }
-    if (this.inlineNotice) {
-      this.bannerEl.hidden = false;
-      this.bannerEl.append(
-        el("span", { text: this.inlineNotice }),
-        btn("Dismiss", "sag-diff-action-btn ms-2", () => {
-          this.inlineNotice = null;
-          this.renderBanner();
-        }),
-      );
-      return;
-    }
-    this.bannerEl.hidden = true;
+          el("span", { className: "d-inline-flex gap-2 ms-2" }, [
+            btn("Reload diff", "sag-diff-action-btn", () => {
+              this.conflictPath = null;
+              void this.reloadAll();
+            }),
+            btn("Open file", "sag-diff-action-btn", () => this.cb.onOpenFile(cPath)),
+          ]),
+        );
+        return;
+      }
+      if (this.inlineNotice) {
+        bannerEl.hidden = false;
+        bannerEl.append(
+          el("span", { text: this.inlineNotice }),
+          btn("Dismiss", "sag-diff-action-btn ms-2", () => {
+            this.inlineNotice = null;
+            this.renderBanner();
+          }),
+        );
+        return;
+      }
+      bannerEl.hidden = true;
+    });
   }
 
   private syncDiffView(): void {
     if (!this.diffHostEl) return;
-    const existingPlaceholder = this.diffHostEl.querySelector(".sag-changes-placeholder");
+    const diffHostEl = this.diffHostEl;
+    this.preserveFocusAcrossRender(() => {
+      this.syncDiffViewBody(diffHostEl);
+    });
+  }
+
+  private syncDiffViewBody(diffHostEl: HTMLElement): void {
+    const existingPlaceholder = diffHostEl.querySelector(".sag-changes-placeholder");
     if (existingPlaceholder) existingPlaceholder.remove();
 
     const showPlaceholder = (msg: string): void => {
       this.diffView.root.hidden = true;
-      this.diffHostEl?.appendChild(
+      diffHostEl.appendChild(
         el("div", { className: "sag-changes-placeholder small text-secondary", text: msg }),
       );
     };
@@ -1301,22 +1359,25 @@ export class ChangesTab implements PanelBodyTab {
 
   private renderToasts(): void {
     if (!this.toastStackEl) return;
-    clearNode(this.toastStackEl);
-    for (const item of this.undoStack) {
-      const toast = el("div", { className: "sag-changes-toast" }, [
-        el("span", { text: item.label }),
-        btn(
-          "Undo",
-          "sag-diff-action-btn",
-          () => void this.performUndoReject(item),
-          { title: "Revert this rejection (Cmd/Ctrl+Z)" },
-        ),
-        btn("×", "sag-diff-action-btn", () => {
-          this.undoStack = this.undoStack.filter((e) => e.seq !== item.seq);
-          this.renderToasts();
-        }),
-      ]);
-      this.toastStackEl.appendChild(toast);
-    }
+    const toastStackEl = this.toastStackEl;
+    this.preserveFocusAcrossRender(() => {
+      clearNode(toastStackEl);
+      for (const item of this.undoStack) {
+        const toast = el("div", { className: "sag-changes-toast" }, [
+          el("span", { text: item.label }),
+          btn(
+            "Undo",
+            "sag-diff-action-btn",
+            () => void this.performUndoReject(item),
+            { title: "Revert this rejection (Cmd/Ctrl+Z)" },
+          ),
+          btn("×", "sag-diff-action-btn", () => {
+            this.undoStack = this.undoStack.filter((e) => e.seq !== item.seq);
+            this.renderToasts();
+          }),
+        ]);
+        toastStackEl.appendChild(toast);
+      }
+    });
   }
 }

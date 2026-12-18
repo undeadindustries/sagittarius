@@ -12,8 +12,11 @@ import {
   forceStopAvailable,
   formatDeadline,
   hasFileEdits,
+  historyCursorOffset,
   notificationAuthToast,
   queuedPreview,
+  shouldNavigateHistoryDown,
+  shouldNavigateHistoryUp,
 } from "../src/composer.ts";
 import { buildInteractionCardDom, deadlineSpan } from "../src/interaction_card.ts";
 import {
@@ -323,4 +326,43 @@ test("Send button shares active mode pill color, gradient, and outline tokens ac
     assert.match(cssSrc, new RegExp(`\\.btn\\.sag-send-btn\\[data-mode="${mode}"\\]`));
   }
   assert.match(cssSrc, /\.sag-mode-pill\[aria-pressed="true"\],\s*\.btn\.sag-send-btn\s*\{/);
+});
+
+test("history navigation helpers enforce TUI caret parity and cursor placement", () => {
+  // ArrowUp only navigates history when the caret is collapsed at offset 0.
+  assert.equal(shouldNavigateHistoryUp(0, 0), true);
+  assert.equal(shouldNavigateHistoryUp(1, 1), false);
+  assert.equal(shouldNavigateHistoryUp(0, 4), false);
+  assert.equal(shouldNavigateHistoryUp(3, 5), false);
+
+  // ArrowDown only navigates history when the caret is collapsed at text.length.
+  assert.equal(shouldNavigateHistoryDown(0, 0, 0), true);
+  assert.equal(shouldNavigateHistoryDown(12, 12, 12), true);
+  assert.equal(shouldNavigateHistoryDown(12, 11, 11), false);
+  assert.equal(shouldNavigateHistoryDown(12, 0, 12), false);
+  assert.equal(shouldNavigateHistoryDown(12, 4, 12), false);
+
+  // Stepping up places caret at 0 so repeated ArrowUp steps straight back;
+  // stepping down places caret at end so repeated ArrowDown steps forward.
+  assert.equal(historyCursorOffset("up", "line 1\nline 2"), 0);
+  assert.equal(historyCursorOffset("up", ""), 0);
+  assert.equal(historyCursorOffset("down", "line 1\nline 2"), "line 1\nline 2".length);
+  assert.equal(historyCursorOffset("down", ""), 0);
+});
+
+test("workspace composer guards history isolation, double-send, completions, Escape repeat, and focus", () => {
+  const wsSrc = readFileSync(new URL("../src/workspace.ts", import.meta.url), "utf8");
+  assert.match(wsSrc, /private readonly sessionInputHistory = new Map<string, InputHistory>\(\);/);
+  assert.match(wsSrc, /this\.sessionInputHistory\.delete\(sessionId\);/);
+  assert.match(wsSrc, /if \(this\.submittingComposer\) return;/);
+  assert.match(wsSrc, /if \(isIMEComposing\(ev\) \|\| ev\.repeat\) return;/);
+  assert.match(
+    wsSrc,
+    /if \(reqSeq !== this\.completeSeq \|\| cur\.handle\.sessionId !== this\.activeSessionId\) return;/,
+  );
+  assert.match(wsSrc, /if \(cursor < this\.completionReplaceFrom\)/);
+  assert.match(
+    wsSrc,
+    /this\.composerInput\.focus\(\{\s*preventScroll:\s*true\s*\}\);/,
+  );
 });

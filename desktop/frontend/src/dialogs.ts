@@ -1,4 +1,5 @@
 import { renderAnsiInto } from "./ansi.ts";
+import { closeBranchPopover } from "./branch_popover.ts";
 import { confirmAction, promptInput } from "./confirm.ts";
 import {
   renderMCPAndToolsTab,
@@ -37,7 +38,15 @@ import {
   renderRemoteHostsBody,
   runWithRemoteBinaryCheck,
 } from "./dialogs_remote.ts";
-import { btn, clearNode, el, formatError, setTextIfChanged, shortPath } from "./dom.ts";
+import {
+  btn,
+  clearNode,
+  el,
+  formatError,
+  isIMEComposing,
+  setTextIfChanged,
+  shortPath,
+} from "./dom.ts";
 import {
   formatProviderModelLabel,
   projectWorkspaceKey,
@@ -50,6 +59,7 @@ import {
   splitPathForCompletion,
   type PathSource,
 } from "./path_autocomplete.ts";
+import { closeRowMenu } from "./rowmenu.ts";
 import { rpc } from "./rpc.ts";
 import {
   matchSlashOp,
@@ -218,6 +228,9 @@ export class DialogController {
   public open(name: DialogName): void {
     const ws = this.workspace;
     if (!ws) return;
+
+    closeRowMenu();
+    closeBranchPopover();
 
     const seq = ++this.openSeq;
     this.resetHeaderContext();
@@ -643,6 +656,7 @@ export class DialogController {
       renderRows();
     });
     filterInput.addEventListener("keydown", (ev) => {
+      if (isIMEComposing(ev)) return;
       if (ev.key === "ArrowDown") {
         if (visibleItems.length === 0) return;
         ev.preventDefault();
@@ -830,6 +844,7 @@ export class DialogController {
       renderList(false);
     });
     filterInput.addEventListener("keydown", (ev) => {
+      if (isIMEComposing(ev)) return;
       if (ev.key === "ArrowDown") {
         if (visibleItems.length === 0) return;
         ev.preventDefault();
@@ -1550,6 +1565,7 @@ export class DialogController {
       render(false);
     });
     filter.addEventListener("keydown", (ev) => {
+      if (isIMEComposing(ev)) return;
       if (ev.key === "ArrowDown") {
         if (visibleItems.length === 0) return;
         ev.preventDefault();
@@ -1852,6 +1868,7 @@ export class DialogController {
     // Registered after the autocomplete, so an Enter that accepted a
     // suggestion arrives here already defaultPrevented.
     pathInp.addEventListener("keydown", (ev) => {
+      if (isIMEComposing(ev)) return;
       if (ev.key === "Enter" && !ev.defaultPrevented) {
         ev.preventDefault();
         void create();

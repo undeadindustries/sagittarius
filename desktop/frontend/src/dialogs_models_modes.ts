@@ -3,7 +3,7 @@
 // .sag-prov-list, .sag-prov-row, .sag-dialog-prov) with CSP-safe DOM construction.
 
 import { confirmAction } from "./confirm.ts";
-import { btn, clearNode, el, formatError } from "./dom.ts";
+import { btn, clearNode, el, formatError, isIMEComposing } from "./dom.ts";
 import { formatProviderModelLabel, sortActiveModels } from "./format.ts";
 import { rpc } from "./rpc.ts";
 import type {
@@ -830,10 +830,12 @@ export async function renderModelsSettingsTab(
       syncDirty();
       inp.addEventListener("input", syncDirty);
       inp.addEventListener("keydown", (ev) => {
+        if (isIMEComposing(ev)) return;
         if (ev.key === "Enter") {
           ev.preventDefault();
           if (!saveBtn.disabled) saveBtn.click();
         } else if (ev.key === "Escape") {
+          if (inp.value === curVal && !dirtyDrafts.has(draftKey)) return;
           ev.preventDefault();
           ev.stopPropagation();
           inp.value = curVal;
@@ -916,10 +918,12 @@ export async function renderModelsSettingsTab(
       syncDirty();
       inp.addEventListener("input", syncDirty);
       inp.addEventListener("keydown", (ev) => {
+        if (isIMEComposing(ev)) return;
         if (ev.key === "Enter") {
           ev.preventDefault();
           if (!saveBtn.disabled) saveBtn.click();
         } else if (ev.key === "Escape") {
+          if (inp.value === curVal && !dirtyDrafts.has(draftKey)) return;
           ev.preventDefault();
           ev.stopPropagation();
           inp.value = curVal;
@@ -1454,6 +1458,7 @@ function openRouteModelPickerModal(opts: {
     });
 
     dlg.addEventListener("keydown", (ev) => {
+      if (isIMEComposing(ev)) return;
       if (flatOptions.length === 0) return;
       if (ev.key === "ArrowDown") {
         ev.preventDefault();
@@ -1482,8 +1487,8 @@ function openRouteModelPickerModal(opts: {
     });
 
     document.body.appendChild(dlg);
-    renderOptions();
     dlg.showModal();
+    renderOptions();
     searchInput.focus();
   });
 }

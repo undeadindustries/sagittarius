@@ -1,5 +1,5 @@
 import { chooseAction, confirmAction, type ChoiceButton } from "./confirm.ts";
-import { btn, clearNode, el, formatError } from "./dom.ts";
+import { btn, clearNode, el, formatError, isIMEComposing } from "./dom.ts";
 import { formatHostStateBadge } from "./format.ts";
 import {
   attachPathAutocomplete,
@@ -34,6 +34,25 @@ export { extractPermissionDeniedInfo, isValidPosixUsername };
 
 const SKEW_CHOICE_INSTALL = "install";
 const SKEW_CHOICE_ACCEPT = "accept";
+
+/**
+ * Dismisses a modal `<dialog>` on backdrop click only when both pointerdown
+ * and click occurred directly on the dialog backdrop, so dragging text inside
+ * the modal and releasing outside does not accidentally close it.
+ */
+function attachBackdropDismiss(dlg: HTMLDialogElement, onDismiss: () => void): void {
+  let pointerDownOnBackdrop = false;
+  dlg.addEventListener("pointerdown", (ev) => {
+    pointerDownOnBackdrop = ev.target === dlg;
+  });
+  dlg.addEventListener("click", (ev) => {
+    const shouldDismiss = pointerDownOnBackdrop && ev.target === dlg;
+    pointerDownOnBackdrop = false;
+    if (shouldDismiss) {
+      onDismiss();
+    }
+  });
+}
 
 /**
  * Raised when the user cancels a remote binary install or version-skew prompt
@@ -568,10 +587,8 @@ function openRemoteHostModal(opts: RemoteHostModalOptions): void {
       void requestClose();
     }
   });
-  dlg.addEventListener("click", (ev) => {
-    if (ev.target === dlg) {
-      void requestClose();
-    }
+  attachBackdropDismiss(dlg, () => {
+    void requestClose();
   });
 
   const closeBtn = btn(
@@ -871,6 +888,7 @@ function openRemoteHostModal(opts: RemoteHostModalOptions): void {
   };
 
   bodyEl.addEventListener("keydown", (ev) => {
+    if (isIMEComposing(ev)) return;
     if (ev.key === "Enter" && ev.target instanceof HTMLInputElement && ev.target.type !== "checkbox" && !ev.defaultPrevented) {
       ev.preventDefault();
       void handleSave();
@@ -970,23 +988,36 @@ export async function renderRemoteHostsBody(
     statusSlots.get(h.id)?.scrollIntoView({ block: "nearest" });
   };
 
+  let loadSeq = 0;
   const load = async (flash = "", isErr = false): Promise<void> => {
-    clearNode(bodyEl);
-    statusSlots.clear();
-    rowControls.clear();
+    const seq = ++loadSeq;
+    if (!bodyEl.firstChild) {
+      bodyEl.appendChild(
+        el("div", { className: "text-secondary small py-2", text: "Loading remote hosts..." }),
+      );
+    }
     let hosts: RemoteHostItem[] = [];
     let aliases: string[] = [];
     try {
       const res = await rpc.remoteList();
+      if (seq !== loadSeq || !bodyEl.isConnected) return;
       hosts = res.hosts ?? [];
       aliases = res.sshAliases ?? [];
       ws.setRemoteHosts(hosts, aliases);
     } catch (e) {
+      if (seq !== loadSeq || !bodyEl.isConnected) return;
+      clearNode(bodyEl);
+      statusSlots.clear();
+      rowControls.clear();
       bodyEl.appendChild(
         el("div", { className: "alert alert-danger small mb-0", text: formatError(e) }),
       );
       return;
     }
+
+    clearNode(bodyEl);
+    statusSlots.clear();
+    rowControls.clear();
 
     const openHostModal = (editing: RemoteHostItem | null, initialAlias?: string): void => {
       openRemoteHostModal({
@@ -1589,8 +1620,8 @@ export function openDiscoverGCPModal(opts: DiscoverGCPModalOptions): void {
   dlg.addEventListener("cancel", (ev) => {
     if (saving) ev.preventDefault();
   });
-  dlg.addEventListener("click", (ev) => {
-    if (ev.target === dlg && !saving) dlg.close();
+  attachBackdropDismiss(dlg, () => {
+    if (!saving) dlg.close();
   });
 
   const credDetails = el("details", { className: "mb-3" }, [
@@ -1648,6 +1679,7 @@ export function openDiscoverGCPModal(opts: DiscoverGCPModalOptions): void {
   ]);
 
   bodyEl.addEventListener("keydown", (ev) => {
+    if (isIMEComposing(ev)) return;
     if (
       ev.key === "Enter" &&
       ev.target instanceof HTMLInputElement &&
@@ -1786,6 +1818,7 @@ export function openRunAsUserModal(opts: RunAsUserModalOptions): void {
   };
 
   userInp.addEventListener("keydown", (ev) => {
+    if (isIMEComposing(ev)) return;
     if (ev.key === "Enter" && !ev.defaultPrevented) {
       ev.preventDefault();
       void submit(userInp.value.trim(), false);
@@ -1794,8 +1827,8 @@ export function openRunAsUserModal(opts: RunAsUserModalOptions): void {
   dlg.addEventListener("cancel", (ev) => {
     if (submitting) ev.preventDefault();
   });
-  dlg.addEventListener("click", (ev) => {
-    if (ev.target === dlg && !submitting) dlg.close();
+  attachBackdropDismiss(dlg, () => {
+    if (!submitting) dlg.close();
   });
 
   const targetBadges: HTMLElement[] = [
@@ -2212,6 +2245,7 @@ export function renderInlineAddHostForm(opts: InlineAddHostOptions): HTMLElement
   // Enter in any field saves; the panel sits inside other dialogs, so keep
   // the key from also triggering their own Enter handling.
   panel.addEventListener("keydown", (ev) => {
+    if (isIMEComposing(ev)) return;
     if (ev.key === "Enter" && ev.target instanceof HTMLInputElement && !ev.defaultPrevented) {
       ev.preventDefault();
       ev.stopPropagation();
@@ -2443,9 +2477,13 @@ export async function renderRemoteBrowseBody(
   const entriesList = el("div", { className: "list-group mt-2 mb-3" });
   let browseSeq = 0;
 
-  const loadDir = async (targetPath: string): Promise<void> => {
+  const loadDir = async (targetPath: string, syncInput = false): Promise<void> => {
     const seq = ++browseSeq;
     const reqHostId = activeHostId;
+    if (syncInput) {
+      pathInp.value = targetPath;
+    }
+    const before = pathInp.value;
     clearNode(entriesList);
     entriesList.appendChild(
       el("div", { className: "text-secondary small py-2", text: "Listing remote folder…" }),
@@ -2456,8 +2494,10 @@ export async function renderRemoteBrowseBody(
         return;
       }
       currentPath = res.path;
-      pathInp.value = res.path;
-      renderDirListing(entriesList, res, (next) => void loadDir(next));
+      if (pathInp.value === before) {
+        pathInp.value = res.path;
+      }
+      renderDirListing(entriesList, res, (next) => void loadDir(next, true));
     } catch (e) {
       if (seq !== browseSeq || reqHostId !== activeHostId) {
         return;
@@ -2476,7 +2516,7 @@ export async function renderRemoteBrowseBody(
     pathAc.setSource(remotePathSource(activeHostId));
     const picked = hosts.find((h) => h.id === activeHostId);
     currentPath = picked?.defaultRoot ?? "";
-    void loadDir(currentPath);
+    void loadDir(currentPath, true);
   };
 
   hostSel.addEventListener("change", () => {
@@ -2503,6 +2543,7 @@ export async function renderRemoteBrowseBody(
   // Registered after the autocomplete, so an Enter that accepted a
   // suggestion arrives here already defaultPrevented.
   pathInp.addEventListener("keydown", (ev) => {
+    if (isIMEComposing(ev)) return;
     if (ev.key === "Enter" && !ev.defaultPrevented) {
       ev.preventDefault();
       void loadDir(pathInp.value.trim());

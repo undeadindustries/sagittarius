@@ -176,7 +176,7 @@ export function openRowMenu(
   };
   const onPointer = (ev: MouseEvent): void => {
     const target = ev.target as Node | null;
-    if (!target || (!menu.contains(target) && !anchor.contains(target))) close();
+    if (!target || (!menu.contains(target) && (Boolean(pos) || !anchor.contains(target)))) close();
   };
   const onScroll = (ev: Event): void => {
     if (shouldCloseMenuOnScroll(ev.target, anchor)) {

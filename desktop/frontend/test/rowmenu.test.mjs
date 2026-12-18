@@ -185,3 +185,31 @@ test("openRowMenu switches cleanly to another anchor and repositions on right-cl
   assert.equal(body.children[0].style.left, "250px");
   assert.equal(body.children[0].style.top, "300px");
 });
+
+test("openRowMenu closes a right-click point-positioned menu when clicking inside anchor, but not inside menu", (t) => {
+  const { body, doc } = installFakeDom(t);
+  const anchor = new FakeElement("div");
+  const childInsideAnchor = new FakeElement("span");
+  anchor.appendChild(childInsideAnchor);
+  const items = [{ label: "Copy Path", onSelect: () => {} }];
+
+  openRowMenu(anchor, items, { x: 200, y: 150 });
+  assert.equal(body.children.length, 1);
+
+  // Mousedown inside the menu itself must keep it open so click can activate the item.
+  const menuEl = body.children[0];
+  const menuItemBtn = menuEl.children[0];
+  doc.dispatch("mousedown", { target: menuItemBtn });
+  assert.equal(body.children.length, 1, "mousedown inside menu item must not dismiss menu");
+
+  // Mousedown on a child inside the anchor must dismiss a right-click menu.
+  doc.dispatch("mousedown", { target: childInsideAnchor });
+  assert.equal(body.children.length, 0, "mousedown inside anchor must close right-click menu");
+  assert.equal(anchor.getAttribute("aria-expanded"), "false");
+
+  // Same for mousedown directly on anchor itself.
+  openRowMenu(anchor, items, { x: 200, y: 150 });
+  assert.equal(body.children.length, 1);
+  doc.dispatch("mousedown", { target: anchor });
+  assert.equal(body.children.length, 0, "mousedown directly on anchor must close right-click menu");
+});

@@ -1,4 +1,4 @@
-import { clearNode, el, formatError, setTextIfChanged } from "./dom.ts";
+import { clearNode, el, formatError, isIMEComposing, setTextIfChanged } from "./dom.ts";
 import { renderEntryIcon, renderPanelIcon } from "./file_icons.ts";
 import { joinRelPath, parentDirRel, splitBaseAndExt, validateEntryName } from "./file_naming.ts";
 import type { WorkspaceFSClient } from "./fs_client.ts";
@@ -434,6 +434,7 @@ export class FileTree {
 
     input.addEventListener("keydown", (ev) => {
       ev.stopPropagation();
+      if (isIMEComposing(ev)) return;
       if (ev.key === "Enter") {
         ev.preventDefault();
         void tryCommit();
@@ -568,6 +569,7 @@ export class FileTree {
 
     input.addEventListener("keydown", (ev) => {
       ev.stopPropagation();
+      if (isIMEComposing(ev)) return;
       if (ev.key === "Enter") {
         ev.preventDefault();
         void tryCommit();
@@ -597,13 +599,18 @@ export class FileTree {
   private async toggleDirectory(row: VisibleTreeRow): Promise<void> {
     if (!row.isExpandable) return;
     const nextOpen = !row.expanded;
-    if (!nextOpen && row.compactChain && row.compactChain.length > 1) {
-      this.model.setExpanded(row.compactChain[0]!, false);
+    const chainRoot = row.compactChain?.[0];
+    if (!nextOpen && row.compactChain && row.compactChain.length > 1 && chainRoot) {
+      this.model.setExpanded(chainRoot, false);
+      if (this.model.getFocusedPath() === row.path || this.model.isSelected(row.path)) {
+        this.model.selectSingle(chainRoot);
+      }
       this.cb.onExpandedChange?.(this.model.getExpandedPaths());
       this.scheduleRender();
       return;
     }
 
+    const reqEpoch = this.fsClient.epoch();
     this.model.setExpanded(row.path, nextOpen);
     this.scheduleRender();
     if (nextOpen) {
@@ -611,6 +618,7 @@ export class FileTree {
       if (!this.model.hasLoadedDir(cur)) {
         await this.loadDirectory(cur, false);
       }
+      if (reqEpoch !== this.fsClient.epoch()) return;
       // Auto-expand single-child folder chains (up to 5 hops) for compact folders.
       for (let hop = 0; hop < 5; hop++) {
         const singleSub = this.model.getSingleChildSubdir(cur);
@@ -619,7 +627,15 @@ export class FileTree {
         if (!this.model.hasLoadedDir(singleSub)) {
           await this.loadDirectory(singleSub, true);
         }
+        if (reqEpoch !== this.fsClient.epoch()) return;
         cur = singleSub;
+      }
+      if (
+        cur !== row.path &&
+        (this.model.getFocusedPath() === row.path || this.model.isSelected(row.path))
+      ) {
+        const targetPath = this.findVisibleEntryRow(cur)?.path ?? cur;
+        this.model.selectSingle(targetPath);
       }
     }
     this.cb.onExpandedChange?.(this.model.getExpandedPaths());
@@ -1098,6 +1114,13 @@ export class FileTree {
   private wireKeyboard(): void {
     this.scrollEl.addEventListener("keydown", (ev) => {
       if (this.inlineEditor) return;
+      if (
+        ev.target instanceof HTMLElement &&
+        ev.target !== this.scrollEl &&
+        ev.target.closest("button, input, textarea, select, a")
+      ) {
+        return;
+      }
       const rows = this.model.visibleRows().filter((r) => r.rowKind === "entry");
       if (rows.length === 0) return;
 

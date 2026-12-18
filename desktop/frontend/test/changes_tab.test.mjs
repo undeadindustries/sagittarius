@@ -58,6 +58,9 @@ class FakeNode {
   removeChild(c) {
     const i = this.childNodes.indexOf(c);
     if (i >= 0) {
+      if (globalThis.document?.activeElement && c.contains(globalThis.document.activeElement)) {
+        globalThis.document.activeElement = globalThis.document.body;
+      }
       this.childNodes.splice(i, 1);
       c.parentNode = null;
     }
@@ -65,6 +68,14 @@ class FakeNode {
   }
   remove() {
     if (this.parentNode) this.parentNode.removeChild(this);
+  }
+  contains(target) {
+    if (!target) return false;
+    if (target === this) return true;
+    for (const c of this.childNodes) {
+      if (c.contains(target)) return true;
+    }
+    return false;
   }
 }
 
@@ -138,13 +149,24 @@ class FakeElement extends FakeNode {
     }
   }
   scrollIntoView() {}
-  focus() {}
+  focus() {
+    if (globalThis.document) {
+      globalThis.document.activeElement = this;
+    }
+  }
   querySelectorAll(sel) {
     const out = [];
+    const matches = (el) => {
+      if (sel.startsWith(".")) {
+        const classes = sel.slice(1).split(".").filter(Boolean);
+        return classes.every((cls) => el.classList.contains(cls));
+      }
+      return el.tagName === sel.toUpperCase();
+    };
     const visit = (n) => {
       for (const c of n.childNodes) {
         if (!(c instanceof FakeElement)) continue;
-        if (sel.startsWith(".") ? c.classList.contains(sel.slice(1)) : c.tagName === sel.toUpperCase()) {
+        if (matches(c)) {
           out.push(c);
         }
         visit(c);
@@ -169,8 +191,8 @@ function installFakeDom() {
   const body = new FakeElement("body");
   globalThis.Node = FakeNode;
   globalThis.HTMLElement = FakeElement;
-  globalThis.HTMLInputElement = FakeElement;
-  globalThis.HTMLTextAreaElement = FakeElement;
+  globalThis.HTMLInputElement = class FakeInputElement {};
+  globalThis.HTMLTextAreaElement = class FakeTextAreaElement {};
   globalThis.document = {
     body,
     activeElement: null,
@@ -327,6 +349,133 @@ test("ChangesTab avoids blanking on background reload, enforces LIFO undo, and m
     tab.render(host);
     await new Promise((r) => setTimeout(r, 0));
     assert.equal(listCalls, callsBeforeDispose + 1, "re-rendering after dispose must trigger reload");
+    tab.dispose();
+  } finally {
+    dom.restore();
+  }
+});
+
+test("ChangesTab and DiffView preserve focus across button-driven re-renders without stealing filterInput focus", async () => {
+  const dom = installFakeDom();
+  try {
+    let remainingHunks = [
+      {
+        id: "h1",
+        oldStart: 1,
+        oldLines: 1,
+        newStart: 1,
+        newLines: 1,
+        lines: [
+          { op: "-", text: "old1" },
+          { op: "+", text: "new1" },
+        ],
+      },
+      {
+        id: "h2",
+        oldStart: 10,
+        oldLines: 1,
+        newStart: 10,
+        newLines: 1,
+        lines: [
+          { op: "-", text: "old2" },
+          { op: "+", text: "new2" },
+        ],
+      },
+    ];
+    let undoCalled = 0;
+
+    const transport = {
+      changesList: async () => ({
+        enabled: true,
+        files: [
+          { path: "src/a.ts", status: "modified", additions: 2, deletions: 2 },
+          { path: "src/b.ts", status: "modified", additions: 1, deletions: 1 },
+        ],
+        turns: [],
+      }),
+      changesDiff: async (p) => ({
+        path: p.path,
+        pending: true,
+        binary: false,
+        tooLarge: false,
+        newHash: `hash-${remainingHunks.length}`,
+        hunks: remainingHunks,
+      }),
+      changesAccept: async () => ({ ok: true }),
+      changesReject: async (p) => {
+        remainingHunks = remainingHunks.filter((h) => h.id !== p.hunkId);
+        return { seq: 1, count: 1, paths: [p.path ?? "src/a.ts"] };
+      },
+      changesRejectTurn: async () => ({ seq: 1, count: 1, paths: ["src/a.ts"] }),
+      changesUndo: async () => {
+        undoCalled++;
+        return { paths: ["src/a.ts"] };
+      },
+      fsGitDiff: async () => ({ isRepo: true, files: [], truncated: false }),
+    };
+
+    const tab = new ChangesTab({
+      isPanelOpen: () => true,
+      isFileDirty: () => false,
+      onOpenFile: () => {},
+      onBadgeCountChange: () => {},
+      onShowToast: () => {},
+      transport,
+    });
+
+    const host = document.createElement("div");
+    dom.body.appendChild(host);
+    tab.setContext("s1", { hostId: "", root: "/repo" });
+    tab.render(host);
+    await new Promise((r) => setTimeout(r, 0));
+
+    // 1. Clicking a file row destroys and rebuilds listEl; focus must land on the new selected row.
+    const secondRow = host.querySelectorAll(".sag-changes-file-row")[1];
+    assert.ok(secondRow);
+    secondRow.focus();
+    secondRow.click();
+    await new Promise((r) => setTimeout(r, 0));
+    assert.equal(tab.isFocused(), true, "ChangesTab must stay focused after clicking a file row");
+    assert.equal(
+      document.activeElement,
+      host.querySelector(".sag-changes-file-row.is-selected"),
+      "focus must move to the newly rendered selected file row",
+    );
+
+    // 2. Clicking a hunk Reject button inside DiffView destroys rowsHost; DiffView must restore focus to scroller.
+    const diffRows = host.querySelector(".sag-diff-rows");
+    const rejectBtn = diffRows?.querySelector(".sag-diff-reject-btn");
+    assert.ok(rejectBtn);
+    rejectBtn.focus();
+    rejectBtn.click();
+    await new Promise((r) => setTimeout(r, 0));
+    assert.equal(tab.isFocused(), true, "ChangesTab must remain focused after hunk Reject re-render");
+    const scroller = host.querySelector(".sag-diff-scroller");
+    assert.equal(scroller?.getAttribute("tabindex"), "-1");
+    assert.equal(document.activeElement, scroller, "DiffView must restore focus to scroller");
+    assert.equal(tab.handleUndoShortcut(), true, "Cmd/Ctrl+Z Undo must work immediately");
+    await new Promise((r) => setTimeout(r, 0));
+    assert.equal(undoCalled, 1);
+
+    // 3. Clicking a segmented tab button in headerRowEl preserves focus on the active segmented tab.
+    const worktreeBtn = host.querySelectorAll(".sag-changes-seg-btn")[1];
+    assert.ok(worktreeBtn);
+    worktreeBtn.focus();
+    worktreeBtn.click();
+    await new Promise((r) => setTimeout(r, 0));
+    assert.equal(tab.isFocused(), true, "ChangesTab must stay focused after switching to Worktree");
+    assert.equal(document.activeElement, host.querySelector(".sag-changes-seg-btn.is-active"));
+
+    // 4. Typing in filterInput triggers renderList(), which must NOT steal focus from filterInput.
+    const filterInput = host.querySelector(".sag-changes-filter");
+    assert.ok(filterInput);
+    filterInput.focus();
+    filterInput.value = "a.ts";
+    for (const fn of [...(filterInput.listeners.get("input") ?? [])]) {
+      fn({ target: filterInput });
+    }
+    assert.equal(document.activeElement, filterInput, "filterInput must keep focus while filtering");
+
     tab.dispose();
   } finally {
     dom.restore();

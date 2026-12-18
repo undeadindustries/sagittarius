@@ -491,3 +491,154 @@ test("TerminalTab clears buffered pendingInput when writeText rejects so stale k
     dom.restore();
   }
 });
+
+test("TerminalTab Find bar guards IME composition and closes on Escape from any find-bar control without bubbling", async () => {
+  const dom = installFakeDom();
+  try {
+    const findNextCalls = [];
+    const findPrevCalls = [];
+    let clearSearchCalls = 0;
+    let xtermFocusCalls = 0;
+    const termInfo = { id: "term-find-1", title: "zsh", cwd: "/repo", running: true };
+    const fakeClient = {
+      currentWorkspaceKey: () => "/repo",
+      currentRef: () => ({ hostId: "", root: "/repo" }),
+      currentEpoch: () => 1,
+      isEpochCurrent: (e) => e === 1,
+      setWorkspace: () => {},
+      list: async () => [termInfo],
+      create: async () => null,
+      attach: async () => ({ terminal: termInfo, replay: "" }),
+      detach: async () => {},
+      ack: () => {},
+      resize: async () => {},
+      writeText: async () => {},
+      kill: async () => {},
+    };
+
+    const tab = new TerminalTab(
+      {
+        isMac: true,
+        onShowToast: () => {},
+        onPromptRename: async () => null,
+      },
+      fakeClient,
+    );
+    tab["loadXtermModule"] = async () => ({
+      mountXtermInstance: () => ({
+        fit: () => ({ rows: 24, cols: 80 }),
+        dimensions: () => ({ rows: 24, cols: 80 }),
+        write: (_data, cb) => {
+          if (cb) cb();
+        },
+        reset: () => {},
+        clear: () => {},
+        focus: () => {
+          xtermFocusCalls++;
+        },
+        dispose: () => {},
+        findNext: (q) => {
+          findNextCalls.push(q);
+          return true;
+        },
+        findPrevious: (q) => {
+          findPrevCalls.push(q);
+          return true;
+        },
+        clearSearch: () => {
+          clearSearchCalls++;
+        },
+        syncThemeAndFont: () => {},
+      }),
+    });
+
+    const host = document.createElement("div");
+    let hostEscapeCount = 0;
+    host.addEventListener("keydown", (ev) => {
+      if (ev.key === "Escape") hostEscapeCount++;
+    });
+    dom.body.appendChild(host);
+    tab.render(host);
+    tab["terminals"] = [termInfo];
+    tab["activeTermId"] = termInfo.id;
+    await tab["mountAndAttach"](termInfo);
+
+    const dispatchKeydown = (target, init) => {
+      const ev = {
+        key: "",
+        shiftKey: false,
+        isComposing: false,
+        keyCode: 0,
+        target,
+        defaultPrevented: false,
+        propagationStopped: false,
+        preventDefault() {
+          this.defaultPrevented = true;
+        },
+        stopPropagation() {
+          this.propagationStopped = true;
+        },
+        ...init,
+      };
+      let cur = target;
+      while (cur && !ev.propagationStopped) {
+        for (const fn of [...(cur.listeners?.get("keydown") ?? [])]) {
+          fn(ev);
+        }
+        cur = cur.parentNode;
+      }
+      return ev;
+    };
+
+    tab["toggleFindBar"]();
+    const findBar = host.querySelector(".sag-term-findbar");
+    const findInput = host.querySelector(".sag-term-find-input");
+    const findButtons = findBar.querySelectorAll("button");
+    assert.ok(findBar && !findBar.hidden);
+    assert.ok(findInput);
+    assert.equal(findButtons.length, 3);
+    findInput.value = "error";
+
+    // IME composing Enter/Escape must not trigger find or close the find bar.
+    const imeEnter = dispatchKeydown(findInput, { key: "Enter", isComposing: true });
+    assert.equal(imeEnter.defaultPrevented, false);
+    assert.deepEqual(findNextCalls, []);
+
+    const imeKey229 = dispatchKeydown(findInput, { key: "Enter", keyCode: 229 });
+    assert.equal(imeKey229.defaultPrevented, false);
+    assert.deepEqual(findNextCalls, []);
+
+    const imeEsc = dispatchKeydown(findInput, { key: "Escape", isComposing: true });
+    assert.equal(findBar.hidden, false, "IME Escape must not close find bar");
+    assert.equal(imeEsc.defaultPrevented, false);
+
+    // Normal Enter and Shift+Enter run findNext / findPrevious.
+    dispatchKeydown(findInput, { key: "Enter" });
+    dispatchKeydown(findInput, { key: "Enter", shiftKey: true });
+    assert.deepEqual(findNextCalls, ["error"]);
+    assert.deepEqual(findPrevCalls, ["error"]);
+
+    // Escape from the Previous match (↑) button closes findBar and stops propagation before host.
+    hostEscapeCount = 0;
+    const prevBtn = findButtons[0];
+    const escOnBtn = dispatchKeydown(prevBtn, { key: "Escape" });
+    assert.equal(findBar.hidden, true, "Escape on find-bar button must close find bar");
+    assert.equal(escOnBtn.defaultPrevented, true);
+    assert.equal(escOnBtn.propagationStopped, true);
+    assert.equal(hostEscapeCount, 0, "Escape must not bubble to outer workspace handler");
+    assert.ok(clearSearchCalls >= 1);
+    assert.ok(xtermFocusCalls >= 1);
+
+    // Reopen and verify Escape from findInput also closes without bubbling.
+    tab["toggleFindBar"]();
+    assert.equal(findBar.hidden, false);
+    const escOnInput = dispatchKeydown(findInput, { key: "Escape" });
+    assert.equal(findBar.hidden, true);
+    assert.equal(escOnInput.propagationStopped, true);
+    assert.equal(hostEscapeCount, 0);
+
+    tab.dispose();
+  } finally {
+    dom.restore();
+  }
+});

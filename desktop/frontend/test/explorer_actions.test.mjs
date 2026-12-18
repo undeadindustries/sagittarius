@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { openBranchPopover, closeBranchPopover } from "../src/branch_popover.ts";
 import { ExplorerActionsController } from "../src/explorer_actions.ts";
 import { FileTree } from "../src/file_tree.ts";
 import { openRecentlyDeletedDialog } from "../src/recently_deleted_dialog.ts";
@@ -97,6 +98,9 @@ class FakeElement extends FakeNode {
     this.tagName = String(tag).toUpperCase();
     this.id = "";
     this.title = "";
+    this.value = "";
+    this.selectionStart = 0;
+    this.selectionEnd = 0;
     this.disabled = false;
     this.open = false;
     this.scrollTop = 0;
@@ -135,6 +139,45 @@ class FakeElement extends FakeNode {
   }
   get firstElementChild() {
     return this.children[0] ?? null;
+  }
+  get isConnected() {
+    let cur = this;
+    while (cur.parentNode) cur = cur.parentNode;
+    return cur === globalThis.document?.body;
+  }
+  after(node) {
+    if (!this.parentNode) return;
+    this.parentNode.insertBefore(node, this.nextSibling);
+  }
+  prepend(node) {
+    this.insertBefore(node, this.firstChild);
+  }
+  setSelectionRange(start, end) {
+    this.selectionStart = start;
+    this.selectionEnd = end;
+  }
+  closest(selector) {
+    const parts = selector
+      .split(",")
+      .map((s) => s.trim().toLowerCase())
+      .filter(Boolean);
+    let cur = this;
+    while (cur instanceof FakeElement) {
+      for (const p of parts) {
+        if (p.startsWith(".")) {
+          if (cur.classList.contains(p.slice(1))) return cur;
+        } else if (cur.tagName.toLowerCase() === p) {
+          return cur;
+        }
+      }
+      cur = cur.parentNode;
+    }
+    return null;
+  }
+  dispatch(type, ev = {}) {
+    for (const fn of [...(this.listeners.get(type) ?? [])]) {
+      fn(ev);
+    }
   }
   setAttribute(k, v) {
     if (k === "id") this.id = String(v);
@@ -217,14 +260,30 @@ function installFakeDom() {
     observe() {}
     disconnect() {}
   };
+  const docListeners = new Map();
   globalThis.document = {
     body,
     activeElement: null,
     createElement: (tag) => new FakeElement(tag),
     createElementNS: (_ns, tag) => new FakeElement(tag),
     createTextNode: (t) => new FakeText(t),
-    addEventListener: () => {},
-    removeEventListener: () => {},
+    addEventListener: (type, fn) => {
+      const arr = docListeners.get(type) ?? [];
+      arr.push(fn);
+      docListeners.set(type, arr);
+    },
+    removeEventListener: (type, fn) => {
+      const arr = docListeners.get(type);
+      if (!arr) return;
+      const i = arr.indexOf(fn);
+      if (i >= 0) arr.splice(i, 1);
+    },
+    dispatch: (type, ev = {}) => {
+      for (const fn of [...(docListeners.get(type) ?? [])]) {
+        fn(ev);
+      }
+    },
+    querySelectorAll: () => [],
   };
   globalThis.window = {
     innerWidth: 1440,
@@ -454,6 +513,219 @@ test("openRecentlyDeletedDialog disables actions while restore/reload is in flig
       .find((b) => b.textContent === "Restore");
     assert.equal(refreshedRestoreBtn?.disabled, false, "buttons re-enable after reload completes");
   } finally {
+    dom.restore();
+  }
+});
+
+test("FileTree tracks focus/selection across compact-folder expand & collapse, ignores child button keys, and guards IME", async () => {
+  const dom = installFakeDom();
+  try {
+    const dirData = {
+      "": [
+        { path: "a", name: "a", kind: "dir", size: 0, mtimeNano: 1, ignored: false },
+        { path: "z.ts", name: "z.ts", kind: "file", size: 1, mtimeNano: 1, ignored: false },
+      ],
+      a: [{ path: "a/b", name: "b", kind: "dir", size: 0, mtimeNano: 1, ignored: false }],
+      "a/b": [{ path: "a/b/c", name: "c", kind: "dir", size: 0, mtimeNano: 1, ignored: false }],
+      "a/b/c": [
+        { path: "a/b/c/one.ts", name: "one.ts", kind: "file", size: 1, mtimeNano: 1, ignored: false },
+        { path: "a/b/c/two.ts", name: "two.ts", kind: "file", size: 1, mtimeNano: 1, ignored: false },
+      ],
+    };
+    const fakeFsClient = {
+      epoch: () => 1,
+      list: async (rel) => ({
+        res: { entries: dirData[rel] ?? [], total: (dirData[rel] ?? []).length, truncated: false },
+      }),
+      getRef: () => ({ hostId: "", root: "/repo" }),
+    };
+
+    const openedFiles = [];
+    const host = document.createElement("div");
+    dom.body.appendChild(host);
+    const tree = new FileTree(host, fakeFsClient, {
+      isMac: true,
+      onOpenFile: (rel, pin) => openedFiles.push({ rel, pin }),
+    });
+    tree.model.setDirEntries("", dirData[""], 2, false);
+    tree.model.selectSingle("a");
+    tree.renderNow();
+
+    const scrollEl = host.querySelector(".sag-tree-scroll");
+    assert.ok(scrollEl);
+
+    // 1. Expanding "a" compacts a -> a/b -> a/b/c; focus and selection must track "a/b/c".
+    const rootRow = tree.model.visibleRows().find((r) => r.path === "a");
+    assert.ok(rootRow);
+    await tree["toggleDirectory"](rootRow);
+    assert.equal(tree.model.getFocusedPath(), "a/b/c", "expand must move focus to compacted leafPath");
+    assert.equal(tree.model.isSelected("a/b/c"), true, "expand must move selection to compacted leafPath");
+
+    // 2. Collapsing compacted "a/b/c" must move focus and selection back to chain root "a".
+    const compactRow = tree.model.visibleRows().find((r) => r.path === "a/b/c");
+    assert.ok(compactRow && compactRow.compactChain?.length === 3);
+    await tree["toggleDirectory"](compactRow);
+    assert.equal(tree.model.getFocusedPath(), "a", "collapse must move focus to compactChain[0]");
+    assert.equal(tree.model.isSelected("a"), true, "collapse must move selection to compactChain[0]");
+
+    // 3. Pressing Enter/Space while a child <button> inside scrollEl is focused must NOT be intercepted.
+    tree.model.selectSingle("z.ts");
+    tree.renderNow();
+    const hoverBtn = host.querySelector(".sag-tree-hover-actions")?.querySelector("button");
+    assert.ok(hoverBtn);
+    let prevented = false;
+    scrollEl.dispatch("keydown", {
+      key: "Enter",
+      target: hoverBtn,
+      preventDefault() {
+        prevented = true;
+      },
+    });
+    assert.equal(prevented, false, "wireKeyboard must not preventDefault on child button Enter");
+    assert.deepEqual(openedFiles, [], "wireKeyboard must not open focused tree row on child button Enter");
+
+    // Pressing Enter directly on scrollEl still opens the focused file.
+    scrollEl.dispatch("keydown", {
+      key: "Enter",
+      target: scrollEl,
+      preventDefault() {
+        prevented = true;
+      },
+    });
+    assert.equal(prevented, true);
+    assert.deepEqual(openedFiles, [{ rel: "z.ts", pin: true }]);
+
+    // 4. Inline create and inline rename guard IME composing Enter/Escape.
+    let createCommits = 0;
+    await tree.beginInlineCreate("", "file", false, async () => {
+      createCommits++;
+      return true;
+    });
+    const createInput = host.querySelector(".sag-tree-inline-input");
+    assert.ok(createInput);
+    createInput.value = "new.ts";
+    let stopped = false;
+    let createPrevented = false;
+    createInput.dispatch("keydown", {
+      key: "Enter",
+      isComposing: true,
+      stopPropagation() {
+        stopped = true;
+      },
+      preventDefault() {
+        createPrevented = true;
+      },
+    });
+    assert.equal(stopped, true);
+    assert.equal(createPrevented, false);
+    assert.equal(createCommits, 0);
+    assert.equal(tree.hasActiveInlineEdit(), true);
+
+    createInput.dispatch("keydown", {
+      key: "Escape",
+      keyCode: 229,
+      stopPropagation() {},
+      preventDefault() {},
+    });
+    assert.equal(tree.hasActiveInlineEdit(), true, "IME Escape (keyCode 229) must not cancel inline create");
+    tree.cancelInlineEdit();
+    assert.equal(tree.hasActiveInlineEdit(), false);
+
+    let renameCommits = 0;
+    await tree.beginInlineRename("z.ts", false, async () => {
+      renameCommits++;
+      return true;
+    });
+    const renameInput = host.querySelector(".sag-tree-inline-input");
+    assert.ok(renameInput);
+    renameInput.value = "renamed.ts";
+    renameInput.dispatch("keydown", {
+      key: "Enter",
+      keyCode: 229,
+      stopPropagation() {},
+      preventDefault() {},
+    });
+    assert.equal(renameCommits, 0, "IME Enter (keyCode 229) must not commit inline rename");
+    assert.equal(tree.hasActiveInlineEdit(), true);
+    tree.cancelInlineEdit();
+  } finally {
+    dom.restore();
+  }
+});
+
+test("openBranchPopover ignores IME composing keydown events in search and create inputs", async () => {
+  const dom = installFakeDom();
+  try {
+    const anchor = document.createElement("button");
+    dom.body.appendChild(anchor);
+    const checkoutCalls = [];
+    openBranchPopover({
+      anchor,
+      ref: { hostId: "", root: "/repo" },
+      projectLabel: "repo",
+      isWorkspaceBusy: () => false,
+      getUnsavedFiles: () => [],
+      loadBranches: async () => ({
+        isRepo: true,
+        current: "main",
+        detached: false,
+        dirty: false,
+        branches: [
+          { name: "main", current: true, remote: false },
+          { name: "feat/ime", current: false, remote: false },
+        ],
+      }),
+      checkout: async (p) => {
+        checkoutCalls.push(p);
+        return { branch: p.branch ?? "main" };
+      },
+      onSwitched: () => {},
+    });
+    await new Promise((r) => setTimeout(r, 0));
+
+    // IME Escape / Enter on document capture listener must not close popover or checkout branch.
+    let prevented = false;
+    document.dispatch("keydown", {
+      key: "Escape",
+      isComposing: true,
+      preventDefault() {
+        prevented = true;
+      },
+      stopPropagation() {},
+    });
+    assert.equal(prevented, false);
+    assert.ok(dom.body.querySelector(".sag-branch-popover"), "IME Escape must not close branch popover");
+
+    document.dispatch("keydown", {
+      key: "Enter",
+      keyCode: 229,
+      preventDefault() {
+        prevented = true;
+      },
+      stopPropagation() {},
+    });
+    assert.equal(checkoutCalls.length, 0);
+
+    // Open create form and verify IME Enter on createInput does not submit.
+    const createBtn = dom.body.querySelector(".sag-branch-create-btn");
+    assert.ok(createBtn);
+    createBtn.click();
+    const createInput = dom.body.querySelector(".sag-branch-create-form")?.querySelector("input");
+    assert.ok(createInput);
+    createInput.value = "feat/new-branch";
+    createInput.dispatch("keydown", {
+      key: "Enter",
+      isComposing: true,
+      preventDefault() {
+        prevented = true;
+      },
+    });
+    assert.equal(prevented, false);
+    assert.equal(checkoutCalls.length, 0, "IME Enter in createInput must not trigger checkout");
+
+    closeBranchPopover();
+  } finally {
+    closeBranchPopover();
     dom.restore();
   }
 });

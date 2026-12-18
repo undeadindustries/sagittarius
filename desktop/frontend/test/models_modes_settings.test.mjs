@@ -278,7 +278,11 @@ class FakeElement {
     }
     this.dispatchEvent({ type: "focus" });
   }
-  scrollIntoView() {}
+  scrollIntoView() {
+    let cur = this;
+    while (cur && cur.tagName !== "DIALOG") cur = cur.parentNode;
+    this.scrolledWhileDialogOpen = Boolean(cur && cur.open);
+  }
   showModal() {
     this.open = true;
   }
@@ -361,8 +365,15 @@ test("route picker modal only intercepts Enter on searchInput and syncs focusInd
     return dlg;
   };
 
-  // 1. Pressing Enter on Cancel or Close must NOT be intercepted by dlg's keydown listener.
+  // 1. Pressing Enter on Cancel or Close must NOT be intercepted by dlg's keydown listener,
+  //    and initial scrollIntoView runs after dlg.showModal() so the dialog is visible.
   const dlg1 = openPicker();
+  const dlg1Options = dlg1.findAll((n) => n.tagName === "BUTTON" && n.attrs.role === "option");
+  assert.equal(
+    dlg1Options[0].scrolledWhileDialogOpen,
+    true,
+    "initial scrollIntoView must run after dlg.showModal() opens the dialog",
+  );
   const cancelBtn = dlg1.findAll((n) => n.tagName === "BUTTON" && n.textContent === "Cancel").at(0);
   const closeBtn = dlg1.findAll((n) => n.tagName === "BUTTON" && n.textContent === "Close").at(0);
   assert.ok(cancelBtn && closeBtn);
@@ -392,10 +403,25 @@ test("route picker modal only intercepts Enter on searchInput and syncs focusInd
   assert.equal(modeWrites.length, 1);
   assert.equal(modeWrites[0].model, "gemini-2.5-pro");
 
-  // 3. Pressing ArrowDown + Enter while focused in searchInput selects the highlighted option.
+  // 3. Pressing ArrowDown + Enter while focused in searchInput selects the highlighted option,
+  //    while IME composition events (isComposing / keyCode 229) are ignored.
   const dlg3 = openPicker();
   const searchInput = dlg3.findAll((n) => n.tagName === "INPUT" && n.type === "search").at(0);
   assert.ok(searchInput);
+  const imeArrow = dlg3.dispatchEvent({
+    type: "keydown",
+    key: "ArrowDown",
+    target: searchInput,
+    isComposing: true,
+  });
+  assert.equal(imeArrow.defaultPrevented, false, "IME ArrowDown must not be intercepted");
+  const imeEnter = dlg3.dispatchEvent({
+    type: "keydown",
+    key: "Enter",
+    target: searchInput,
+    keyCode: 229,
+  });
+  assert.equal(imeEnter.defaultPrevented, false, "IME Enter must not select option");
   dlg3.dispatchEvent({ type: "keydown", key: "ArrowDown", target: searchInput });
   const searchEnter = dlg3.dispatchEvent({ type: "keydown", key: "Enter", target: searchInput });
   assert.equal(searchEnter.defaultPrevented, true, "Enter in searchInput should select highlighted option");
@@ -448,17 +474,40 @@ test("Escape in Models free-text effort and numeric inputs calls preventDefault 
   assert.ok(effortInput && effortInput.tagName === "INPUT", "expected free-text reasoningEffort input");
   assert.ok(tempInput && tempInput.tagName === "INPUT", "expected numeric temperature input");
 
+  // Clean inputs: Escape propagates so the enclosing <dialog> can close.
+  const cleanEffortEsc = effortInput.dispatchEvent({ type: "keydown", key: "Escape" });
+  assert.equal(cleanEffortEsc.defaultPrevented, false, "clean Escape in reasoning effort must propagate");
+  assert.equal(cleanEffortEsc.propagationStopped, false, "clean Escape in reasoning effort must not stopPropagation");
+  const cleanTempEsc = tempInput.dispatchEvent({ type: "keydown", key: "Escape" });
+  assert.equal(cleanTempEsc.defaultPrevented, false, "clean Escape in numeric input must propagate");
+  assert.equal(cleanTempEsc.propagationStopped, false, "clean Escape in numeric input must not stopPropagation");
+
+  // Dirty inputs: IME composition events are ignored.
   effortInput.value = "high";
+  const imeEffortEsc = effortInput.dispatchEvent({ type: "keydown", key: "Escape", isComposing: true });
+  assert.equal(imeEffortEsc.defaultPrevented, false);
+  assert.equal(effortInput.value, "high");
+
   const effortEsc = effortInput.dispatchEvent({ type: "keydown", key: "Escape" });
-  assert.equal(effortEsc.defaultPrevented, true, "Escape in reasoning effort input must call preventDefault()");
-  assert.equal(effortEsc.propagationStopped, true, "Escape in reasoning effort input must call stopPropagation()");
+  assert.equal(effortEsc.defaultPrevented, true, "Escape in dirty reasoning effort input must call preventDefault()");
+  assert.equal(effortEsc.propagationStopped, true, "Escape in dirty reasoning effort input must call stopPropagation()");
   assert.equal(effortInput.value, "medium", "Escape must revert reasoning effort draft");
 
+  const effortEscAfterRevert = effortInput.dispatchEvent({ type: "keydown", key: "Escape" });
+  assert.equal(effortEscAfterRevert.defaultPrevented, false, "second Escape after revert must propagate");
+
   tempInput.value = "0.9";
+  const imeTempEsc = tempInput.dispatchEvent({ type: "keydown", key: "Escape", keyCode: 229 });
+  assert.equal(imeTempEsc.defaultPrevented, false);
+  assert.equal(tempInput.value, "0.9");
+
   const tempEsc = tempInput.dispatchEvent({ type: "keydown", key: "Escape" });
-  assert.equal(tempEsc.defaultPrevented, true, "Escape in numeric input must call preventDefault()");
-  assert.equal(tempEsc.propagationStopped, true, "Escape in numeric input must call stopPropagation()");
+  assert.equal(tempEsc.defaultPrevented, true, "Escape in dirty numeric input must call preventDefault()");
+  assert.equal(tempEsc.propagationStopped, true, "Escape in dirty numeric input must call stopPropagation()");
   assert.equal(tempInput.value, "0.4", "Escape must revert temperature draft");
+
+  const tempEscAfterRevert = tempInput.dispatchEvent({ type: "keydown", key: "Escape" });
+  assert.equal(tempEscAfterRevert.defaultPrevented, false, "second Escape after revert must propagate");
 });
 
 test("Read-Only toggle in Modes notifies onModelsChanged and dialogs.ts wires it to workspace refresh", async (t) => {

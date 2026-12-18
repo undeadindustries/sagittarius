@@ -60,6 +60,8 @@ export interface PanelBodyTab {
   refresh?(): void;
   onActivate?(): void;
   onDeactivate?(): void;
+  /** Optional keyboard focus hook used when activating or restoring focus to a group. */
+  focus?(): void;
   /** Optional guard called before user-initiated tab close (e.g. unsaved buffer prompt). */
   canClose?(): Promise<boolean>;
   dispose?(): void;
@@ -141,6 +143,7 @@ interface GroupRecord {
   closeGroupBtn: HTMLButtonElement;
   bodyHostEl: HTMLDivElement;
   lastActivatedKey: string | null;
+  lastScrolledActiveTabId: string | null;
 }
 
 interface SplitDomNode {
@@ -721,13 +724,23 @@ export class RightPanel {
     }
 
     const activeId = group.store.getActiveId();
-    const box = this.bodyContainers.get(groupControllerKey(groupId, activeId));
+    const activeKey = groupControllerKey(groupId, activeId);
+    const activeCtrl = this.controllers.get(activeKey);
+    if (activeCtrl && typeof activeCtrl.focus === "function") {
+      activeCtrl.focus();
+      if (document.activeElement instanceof Node && this.panelEl.contains(document.activeElement)) {
+        return true;
+      }
+    }
+    const box = this.bodyContainers.get(activeKey);
     const focusTarget =
       box?.querySelector<HTMLElement>(".cm-content, textarea, [tabindex='0']") ??
+      box?.querySelector<HTMLElement>("[tabindex='-1']") ??
+      group.tabNodes.get(activeId)?.tabBtn ??
       group.tabListEl.querySelector<HTMLElement>(
         `[data-tab-id="${CSS.escape(activeId)}"]`,
       ) ??
-      group.containerEl;
+      this.panelEl;
     focusTarget?.focus({ preventScroll: true });
     return true;
   }
@@ -1286,11 +1299,30 @@ export class RightPanel {
     const desc = group.store.findTab(targetId);
     if (!desc || !desc.closable) return false;
 
+    const activeBeforeGuard = document.activeElement;
+    const wasInTabListBefore = Boolean(
+      activeBeforeGuard instanceof Node && group.tabListEl.contains(activeBeforeGuard),
+    );
+    const wasInPanelBefore = Boolean(
+      activeBeforeGuard instanceof Node && this.panelEl.contains(activeBeforeGuard),
+    );
+
     const ctrl = this.controllers.get(groupControllerKey(gId, targetId));
     if (ctrl?.canClose) {
       const ok = await ctrl.canClose();
       if (!ok) return false;
     }
+
+    const activeBeforeDispose = document.activeElement;
+    const focusDroppedToBody =
+      !activeBeforeDispose || (Boolean(document.body) && activeBeforeDispose === document.body);
+    const focusWasInTabList =
+      (activeBeforeDispose instanceof Node && group.tabListEl.contains(activeBeforeDispose)) ||
+      (wasInTabListBefore && focusDroppedToBody);
+    const focusWasInPanel =
+      (activeBeforeDispose instanceof Node && this.panelEl.contains(activeBeforeDispose)) ||
+      (wasInPanelBefore && focusDroppedToBody);
+
     const closeId = ctrl?.id || targetId;
     const closedFiles = desc.kind === "files";
     this.disposeTabController(gId, closeId);
@@ -1307,6 +1339,29 @@ export class RightPanel {
     this.afterTabStoreMutation();
     if (geomChanged) {
       this.emitGeometry();
+    }
+    if (!this.collapsed) {
+      if (focusWasInTabList) {
+        const survivingGroup = this.groups.get(gId);
+        const nextActiveId = survivingGroup?.store.getActiveId();
+        const nextTabBtn =
+          survivingGroup && nextActiveId
+            ? survivingGroup.tabNodes.get(nextActiveId)?.tabBtn ??
+              survivingGroup.tabListEl.querySelector<HTMLElement>(
+                `[data-tab-id="${CSS.escape(nextActiveId)}"]`,
+              )
+            : null;
+        if (nextTabBtn) {
+          nextTabBtn.focus({ preventScroll: true });
+        } else {
+          this.focusGroupById(this.effectiveFocusedGroupId());
+        }
+      } else if (
+        focusWasInPanel &&
+        (!(document.activeElement instanceof Node) || !this.panelEl.contains(document.activeElement))
+      ) {
+        this.focusGroupById(this.effectiveFocusedGroupId());
+      }
     }
     return true;
   }
@@ -1834,6 +1889,7 @@ export class RightPanel {
       closeGroupBtn,
       bodyHostEl,
       lastActivatedKey: null,
+      lastScrolledActiveTabId: null,
     };
     this.wireTabListKeyboard(record);
     this.wireTabListDropZone(record);
@@ -2369,6 +2425,16 @@ export class RightPanel {
       }
     }
     reconcileChildren(tabListEl, desiredWraps);
+
+    const activeEntry = activeId ? group.tabNodes.get(activeId) : undefined;
+    if (activeEntry && !this.collapsed && activeId !== group.lastScrolledActiveTabId) {
+      if (typeof activeEntry.tabBtn.scrollIntoView === "function") {
+        activeEntry.tabBtn.scrollIntoView({ block: "nearest", inline: "nearest" });
+      }
+      group.lastScrolledActiveTabId = activeId;
+    } else if (!activeId) {
+      group.lastScrolledActiveTabId = null;
+    }
   }
 
   private renderGroupBody(groupId: EditorGroupId, visible: boolean): void {
@@ -3030,7 +3096,12 @@ export class RightPanel {
           const btnEl = tabListEl.querySelector<HTMLElement>(
             `[data-tab-id="${CSS.escape(target.id)}"]`,
           );
-          btnEl?.focus({ preventScroll: true });
+          if (btnEl) {
+            btnEl.focus({ preventScroll: true });
+            if (typeof btnEl.scrollIntoView === "function") {
+              btnEl.scrollIntoView({ block: "nearest", inline: "nearest" });
+            }
+          }
         }
       }
     });

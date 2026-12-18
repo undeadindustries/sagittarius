@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { el } from "../src/dom.ts";
+import { el, isIMEComposing } from "../src/dom.ts";
 
 class FakeElement {
   constructor(tag) {
@@ -93,4 +93,12 @@ test("el allows caller attrs to override literal-text defaults", () => {
     assert.equal(inp.getAttribute("autocorrect"), "on");
     assert.equal(inp.getAttribute("spellcheck"), "true");
   });
+});
+
+test("isIMEComposing detects standard isComposing and WKWebView legacy keyCode 229", () => {
+  assert.equal(isIMEComposing({ isComposing: false, keyCode: 13 }), false);
+  assert.equal(isIMEComposing({ isComposing: false, keyCode: 27 }), false);
+  assert.equal(isIMEComposing({ isComposing: true, keyCode: 13 }), true);
+  assert.equal(isIMEComposing({ isComposing: false, keyCode: 229 }), true);
+  assert.equal(isIMEComposing({ isComposing: true, keyCode: 229 }), true);
 });

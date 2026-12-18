@@ -48,7 +48,7 @@ import { ExplorerActionsController } from "./explorer_actions.ts";
 import { FileTree } from "./file_tree.ts";
 import { WorkspaceFSClient } from "./fs_client.ts";
 import { classifyExternalChange } from "./fs_watch_model.ts";
-import { btn, clearNode, el, formatError, setTextIfChanged } from "./dom.ts";
+import { btn, clearNode, el, formatError, isIMEComposing, setTextIfChanged } from "./dom.ts";
 import {
   combineQueued,
   composerHeightPx,
@@ -57,8 +57,11 @@ import {
   formatDeadline,
   FORCE_STOP_DELAY_MS,
   hasFileEdits,
+  historyCursorOffset,
   notificationAuthToast,
   queuedPreview,
+  shouldNavigateHistoryDown,
+  shouldNavigateHistoryUp,
   type QueuedPrompt,
 } from "./composer.ts";
 import { buildInteractionCardDom } from "./interaction_card.ts";
@@ -475,6 +478,18 @@ function isLiveShell(t: { isShell: boolean; state: string }): boolean {
 /** A subagent tool still running patches its live status in place so Cancel stays clickable. */
 function isLiveSubagent(t: { isSubagent: boolean; state: string }): boolean {
   return t.isSubagent && t.state === "running";
+}
+
+const MODAL_SAFE_SHORTCUT_ACTIONS = new Set<string>(["zoom-in", "zoom-out", "zoom-reset"]);
+
+/**
+ * Reports whether a global shortcut or menu action is safe to run while a
+ * modal `<dialog open>` is visible. Only non-mutating font-zoom controls pass;
+ * workspace/navigation/session/mode shortcuts stay blocked so they cannot
+ * mutate state or wipe unsaved edits behind an open modal.
+ */
+export function isModalSafeShortcutAction(action: string): boolean {
+  return MODAL_SAFE_SHORTCUT_ACTIONS.has(action);
 }
 
 /** An assistant bubble belonging to the active turn patches reasoning/markdown in place. */
@@ -947,7 +962,9 @@ export class WorkspaceController {
   private windowSpec: WindowSpec = { name: "main", kind: "all" };
   private lastWindowTitle = "";
   private listsChangedTimer: number | null = null;
-  private readonly inputHistory = new InputHistory();
+  private readonly sessionInputHistory = new Map<string, InputHistory>();
+  private readonly fallbackInputHistory = new InputHistory();
+  private submittingComposer = false;
   private spinnerTimer: number | null = null;
   /** Polls bgproc/list while the BG pill shows; see syncBgPollTimer. */
   private bgPollTimer: number | null = null;
@@ -2883,6 +2900,8 @@ export class WorkspaceController {
 
     if (state.handle.needsOnboarding) {
       this.callbacks.openDialog("onboarding");
+    } else if (gen === this.attachGeneration && !document.querySelector("dialog[open]")) {
+      this.composerInput.focus({ preventScroll: true });
     }
   }
 
@@ -3283,6 +3302,9 @@ export class WorkspaceController {
   }
 
   private async handleMenuAction(action: string, source: ShortcutSource = "menu"): Promise<void> {
+    if (document.querySelector("dialog[open]") && !isModalSafeShortcutAction(action)) {
+      return;
+    }
     if (!this.shortcutDeduper.shouldRun(action, Date.now(), source)) return;
     switch (action) {
       case "new-session":
@@ -3876,6 +3898,27 @@ export class WorkspaceController {
     });
     this.composerInput.addEventListener("paste", (ev) => {
       this.onComposerPaste(ev);
+    });
+    this.composerInput.addEventListener("blur", (ev) => {
+      const nextFocus = ev.relatedTarget;
+      if (nextFocus instanceof Node && this.completionsEl.contains(nextFocus)) {
+        return;
+      }
+      this.completeSeq++;
+      this.hideCompletions();
+    });
+    this.composerInput.addEventListener("click", () => {
+      this.checkCompletionCaretBounds();
+    });
+    this.composerInput.addEventListener("keyup", (ev) => {
+      if (
+        ev.key === "ArrowLeft" ||
+        ev.key === "ArrowRight" ||
+        ev.key === "Home" ||
+        ev.key === "End"
+      ) {
+        this.checkCompletionCaretBounds();
+      }
     });
 
     this.composerBoxEl = el(
@@ -4509,6 +4552,9 @@ export class WorkspaceController {
       }
       const action = shortcutAction(keyDesc, this.isMac, inTextField);
       if (action) {
+        if (document.querySelector("dialog[open]") && !isModalSafeShortcutAction(action)) {
+          return;
+        }
         ev.preventDefault();
         void this.handleMenuAction(action, "keydown");
         return;
@@ -4546,12 +4592,13 @@ export class WorkspaceController {
         }
       }
       if (ev.key === "Escape" && !document.querySelector("dialog[open]")) {
+        if (isIMEComposing(ev) || ev.repeat) return;
         if (this.btwSelectionPillEl && !this.btwSelectionPillEl.hidden) {
           this.hideBtwSelectionPill();
         }
         if (this.planExecMenuCleanup) {
           ev.preventDefault();
-          this.closePlanExecModelMenu();
+          this.closePlanExecModelMenu({ restoreFocus: true });
           return;
         }
         if (this.openPopover) {
@@ -5742,6 +5789,7 @@ export class WorkspaceController {
     this.sessionComposerText.delete(sessionId);
     this.sessionComposerChips.delete(sessionId);
     this.sessionAttachedImages.delete(sessionId);
+    this.sessionInputHistory.delete(sessionId);
     this.sessionModelsList.delete(sessionId);
     this.selectedPlanExecModel.delete(sessionId);
     this.sessions.delete(sessionId);
@@ -5749,6 +5797,8 @@ export class WorkspaceController {
     this.clearSessionSideQuestions(sessionId);
     this.clearSessionDetailsState(sessionId);
     if (this.activeSessionId !== sessionId) return;
+    this.completeSeq++;
+    this.hideCompletions();
     this.hideBtwSelectionPill();
     this.closePlanExecModelMenu();
     this.activeSessionId = "";
@@ -9371,7 +9421,7 @@ export class WorkspaceController {
     kind: "model" | "prompt",
     nextMenu: HTMLElement,
     repositionSubmenu: (() => void) | null,
-    opts?: { focusSearch?: boolean; preserveScrollTop?: number },
+    opts?: { focusSearch?: boolean; focusFirstItem?: boolean; preserveScrollTop?: number },
   ): void {
     if (this.activePopoverCleanup) {
       const cleanup = this.activePopoverCleanup;
@@ -9404,6 +9454,11 @@ export class WorkspaceController {
     if (opts?.focusSearch && kind === "model" && !document.querySelector("dialog[open]")) {
       const searchInput = nextMenu.querySelector<HTMLInputElement>(".sag-popover-search");
       searchInput?.focus({ preventScroll: true });
+    } else if (opts?.focusFirstItem && !document.querySelector("dialog[open]")) {
+      const firstItem = nextMenu.querySelector<HTMLButtonElement>(
+        '.sag-popover-scroll button.sag-popover-row, button.sag-popover-row[role="menuitem"]',
+      );
+      firstItem?.focus({ preventScroll: true });
     }
   }
 
@@ -9458,7 +9513,9 @@ export class WorkspaceController {
           if (this.openPopover !== "prompt" || this.activeSessionId !== sid) return;
           this.popoverPromptsData = data;
           const loaded = this.buildPromptPopoverMenu(sid);
-          this.replaceActivePopoverMenu("prompt", loaded.menu, loaded.repositionSubmenu);
+          this.replaceActivePopoverMenu("prompt", loaded.menu, loaded.repositionSubmenu, {
+            focusFirstItem: true,
+          });
         })
         .catch((err) => {
           if (this.openPopover === "prompt") {
@@ -9555,6 +9612,7 @@ export class WorkspaceController {
     let rowEls: Array<{ key: string; item: ActiveModelItem; row: HTMLButtonElement }> = [];
     let openSubmenuTarget: { item: ActiveModelItem; key: string; row: HTMLButtonElement } | null =
       null;
+    let suppressSubmenuOnFocus = false;
 
     const hideSubmenu = (): void => {
       openSubmenuTarget = null;
@@ -9719,7 +9777,9 @@ export class WorkspaceController {
           showEffortSubmenu(item, rowKey, row);
         });
         row.addEventListener("focus", () => {
-          showEffortSubmenu(item, rowKey, row);
+          if (!suppressSubmenuOnFocus) {
+            showEffortSubmenu(item, rowKey, row);
+          }
         });
         row.addEventListener("click", (ev) => {
           ev.stopPropagation();
@@ -9744,11 +9804,15 @@ export class WorkspaceController {
     searchInput.addEventListener("click", (ev) => {
       ev.stopPropagation();
     });
+    searchInput.addEventListener("focus", () => {
+      hideSubmenu();
+    });
     searchInput.addEventListener("input", () => {
       this.modelPopoverFilter = searchInput.value;
       renderModelRows();
     });
     searchInput.addEventListener("keydown", (ev) => {
+      if (isIMEComposing(ev)) return;
       if (ev.key === "Escape") {
         ev.preventDefault();
         ev.stopPropagation();
@@ -9763,7 +9827,14 @@ export class WorkspaceController {
       }
       if (ev.key === "ArrowDown" && rowEls.length > 0) {
         ev.preventDefault();
+        ev.stopPropagation();
         rowEls[0]?.row.focus();
+        return;
+      }
+      if (ev.key === "ArrowUp" && rowEls.length > 0) {
+        ev.preventDefault();
+        ev.stopPropagation();
+        rowEls[rowEls.length - 1]?.row.focus();
         return;
       }
       if (ev.key === "Enter" && rowEls.length > 0) {
@@ -9815,6 +9886,9 @@ export class WorkspaceController {
     manageRow.addEventListener("mouseenter", () => {
       hideSubmenu();
     });
+    manageRow.addEventListener("focus", () => {
+      hideSubmenu();
+    });
     manageRow.addEventListener("click", (ev) => {
       ev.stopPropagation();
       this.closePopover();
@@ -9822,6 +9896,113 @@ export class WorkspaceController {
     });
     menu.appendChild(manageRow);
     menu.appendChild(submenuHost);
+
+    menu.addEventListener("keydown", (ev) => {
+      if (isIMEComposing(ev)) return;
+      const target = ev.target;
+      if (target === searchInput) return;
+
+      if (target instanceof HTMLButtonElement && submenuHost.contains(target)) {
+        const subBtns = Array.from(
+          submenuHost.querySelectorAll<HTMLButtonElement>("button.sag-popover-row"),
+        );
+        const subIdx = subBtns.indexOf(target);
+        if (ev.key === "ArrowDown" && subBtns.length > 0) {
+          ev.preventDefault();
+          ev.stopPropagation();
+          subBtns[(subIdx + 1) % subBtns.length]?.focus();
+          return;
+        }
+        if (ev.key === "ArrowUp" && subBtns.length > 0) {
+          ev.preventDefault();
+          ev.stopPropagation();
+          subBtns[(subIdx - 1 + subBtns.length) % subBtns.length]?.focus();
+          return;
+        }
+        if (ev.key === "ArrowLeft" || ev.key === "Escape") {
+          ev.preventDefault();
+          ev.stopPropagation();
+          const parentRow = openSubmenuTarget?.row ?? null;
+          hideSubmenu();
+          if (parentRow) {
+            suppressSubmenuOnFocus = true;
+            parentRow.focus();
+            suppressSubmenuOnFocus = false;
+          }
+          return;
+        }
+        return;
+      }
+
+      const rowIdx =
+        target instanceof HTMLButtonElement
+          ? rowEls.findIndex((entry) => entry.row === target)
+          : -1;
+      if (rowIdx >= 0) {
+        const entry = rowEls[rowIdx];
+        if (ev.key === "ArrowDown") {
+          ev.preventDefault();
+          ev.stopPropagation();
+          if (rowIdx < rowEls.length - 1) {
+            rowEls[rowIdx + 1]?.row.focus();
+          } else {
+            searchInput.focus();
+          }
+          return;
+        }
+        if (ev.key === "ArrowUp") {
+          ev.preventDefault();
+          ev.stopPropagation();
+          if (rowIdx > 0) {
+            rowEls[rowIdx - 1]?.row.focus();
+          } else {
+            searchInput.focus();
+          }
+          return;
+        }
+        if (ev.key === "ArrowRight" && entry) {
+          if (submenuHost.hidden || openSubmenuTarget?.row !== entry.row) {
+            showEffortSubmenu(entry.item, entry.key, entry.row);
+          }
+          if (!submenuHost.hidden) {
+            const firstOpt = submenuHost.querySelector<HTMLButtonElement>("button.sag-popover-row");
+            if (firstOpt) {
+              ev.preventDefault();
+              ev.stopPropagation();
+              firstOpt.focus();
+            }
+          }
+          return;
+        }
+        if (ev.key === "ArrowLeft" && !submenuHost.hidden) {
+          ev.preventDefault();
+          ev.stopPropagation();
+          hideSubmenu();
+          return;
+        }
+      } else if (target === manageRow) {
+        if (ev.key === "ArrowUp") {
+          ev.preventDefault();
+          ev.stopPropagation();
+          const last = rowEls[rowEls.length - 1];
+          if (last) last.row.focus();
+          else searchInput.focus();
+          return;
+        }
+        if (ev.key === "ArrowDown") {
+          ev.preventDefault();
+          ev.stopPropagation();
+          searchInput.focus();
+          return;
+        }
+      }
+
+      if (ev.key === "Escape") {
+        ev.preventDefault();
+        ev.stopPropagation();
+        this.closePopover({ restoreFocus: true });
+      }
+    });
 
     return { menu, repositionSubmenu: syncOpenSubmenuPosition };
   }
@@ -9966,8 +10147,14 @@ export class WorkspaceController {
       ? resolveEffectivePromptPopoverId(data, initialSession.handle.status)
       : (data.currentId ?? "").trim();
     const groups = groupPromptPresets(data.presets);
-    const rowEls: Array<{ personality: string; row: HTMLButtonElement }> = [];
+    const rowEls: Array<{
+      personality: string;
+      group: (typeof groups)[number];
+      row: HTMLButtonElement;
+    }> = [];
+    const mainRows: HTMLButtonElement[] = [];
     let openRowEl: HTMLButtonElement | null = null;
+    let suppressSubmenuOnFocus = false;
 
     const hideSubmenu = (): void => {
       openRowEl = null;
@@ -10094,7 +10281,9 @@ export class WorkspaceController {
         showVariantSubmenu(g, row);
       });
       row.addEventListener("focus", () => {
-        showVariantSubmenu(g, row);
+        if (!suppressSubmenuOnFocus) {
+          showVariantSubmenu(g, row);
+        }
       });
       row.addEventListener("click", (ev) => {
         ev.stopPropagation();
@@ -10108,7 +10297,8 @@ export class WorkspaceController {
           void this.selectPromptFromPopover(sessionId, data, targetId);
         }
       });
-      rowEls.push({ personality: g.personality, row });
+      rowEls.push({ personality: g.personality, group: g, row });
+      mainRows.push(row);
       scrollEl.appendChild(row);
     }
 
@@ -10135,10 +10325,14 @@ export class WorkspaceController {
         row.addEventListener("mouseenter", () => {
           hideSubmenu();
         });
+        row.addEventListener("focus", () => {
+          hideSubmenu();
+        });
         row.addEventListener("click", (ev) => {
           ev.stopPropagation();
           void this.selectPromptFromPopover(sessionId, data, cname);
         });
+        mainRows.push(row);
         scrollEl.appendChild(row);
       }
     }
@@ -10165,10 +10359,14 @@ export class WorkspaceController {
     resetRow.addEventListener("mouseenter", () => {
       hideSubmenu();
     });
+    resetRow.addEventListener("focus", () => {
+      hideSubmenu();
+    });
     resetRow.addEventListener("click", (ev) => {
       ev.stopPropagation();
       void this.selectPromptFromPopover(sessionId, data, "");
     });
+    mainRows.push(resetRow);
     menu.appendChild(resetRow);
 
     const manageRow = el(
@@ -10182,13 +10380,106 @@ export class WorkspaceController {
     manageRow.addEventListener("mouseenter", () => {
       hideSubmenu();
     });
+    manageRow.addEventListener("focus", () => {
+      hideSubmenu();
+    });
     manageRow.addEventListener("click", (ev) => {
       ev.stopPropagation();
       this.closePopover();
       this.callbacks.openDialog("prompts");
     });
+    mainRows.push(manageRow);
     menu.appendChild(manageRow);
     menu.appendChild(submenuHost);
+
+    menu.addEventListener("keydown", (ev) => {
+      if (isIMEComposing(ev)) return;
+      const target = ev.target;
+
+      if (target instanceof HTMLButtonElement && submenuHost.contains(target)) {
+        const subBtns = Array.from(
+          submenuHost.querySelectorAll<HTMLButtonElement>("button.sag-popover-row"),
+        );
+        const subIdx = subBtns.indexOf(target);
+        if (ev.key === "ArrowDown" && subBtns.length > 0) {
+          ev.preventDefault();
+          ev.stopPropagation();
+          subBtns[(subIdx + 1) % subBtns.length]?.focus();
+          return;
+        }
+        if (ev.key === "ArrowUp" && subBtns.length > 0) {
+          ev.preventDefault();
+          ev.stopPropagation();
+          subBtns[(subIdx - 1 + subBtns.length) % subBtns.length]?.focus();
+          return;
+        }
+        if (ev.key === "ArrowLeft" || ev.key === "Escape") {
+          ev.preventDefault();
+          ev.stopPropagation();
+          const parentRow = openRowEl;
+          hideSubmenu();
+          if (parentRow) {
+            suppressSubmenuOnFocus = true;
+            parentRow.focus();
+            suppressSubmenuOnFocus = false;
+          }
+          return;
+        }
+        return;
+      }
+
+      const mainIdx = target instanceof HTMLButtonElement ? mainRows.indexOf(target) : -1;
+      if (mainIdx >= 0) {
+        if (ev.key === "ArrowDown" && mainRows.length > 0) {
+          ev.preventDefault();
+          ev.stopPropagation();
+          mainRows[(mainIdx + 1) % mainRows.length]?.focus();
+          return;
+        }
+        if (ev.key === "ArrowUp" && mainRows.length > 0) {
+          ev.preventDefault();
+          ev.stopPropagation();
+          mainRows[(mainIdx - 1 + mainRows.length) % mainRows.length]?.focus();
+          return;
+        }
+        if (ev.key === "ArrowRight") {
+          const preset = rowEls.find((entry) => entry.row === target);
+          if (preset) {
+            if (submenuHost.hidden || openRowEl !== preset.row) {
+              showVariantSubmenu(preset.group, preset.row);
+            }
+            if (!submenuHost.hidden) {
+              const firstOpt = submenuHost.querySelector<HTMLButtonElement>(
+                "button.sag-popover-row",
+              );
+              if (firstOpt) {
+                ev.preventDefault();
+                ev.stopPropagation();
+                firstOpt.focus();
+              }
+            }
+          }
+          return;
+        }
+        if (ev.key === "ArrowLeft" && !submenuHost.hidden) {
+          ev.preventDefault();
+          ev.stopPropagation();
+          hideSubmenu();
+          return;
+        }
+      } else if (ev.key === "ArrowDown" && mainRows.length > 0) {
+        ev.preventDefault();
+        ev.stopPropagation();
+        mainRows[0]?.focus();
+        return;
+      }
+
+      if (ev.key === "Escape") {
+        ev.preventDefault();
+        ev.stopPropagation();
+        this.closePopover({ restoreFocus: true });
+      }
+    });
 
     return { menu, repositionSubmenu: syncOpenSubmenuPosition };
   }
@@ -10357,7 +10648,7 @@ export class WorkspaceController {
     void rpc
       .complete(cur.handle.sessionId, val, cursor)
       .then((res) => {
-        if (reqSeq !== this.completeSeq) return;
+        if (reqSeq !== this.completeSeq || cur.handle.sessionId !== this.activeSessionId) return;
         this.completionMode = "at";
         this.slashPopupItems = [];
         this.completions = res.items ?? [];
@@ -10366,7 +10657,9 @@ export class WorkspaceController {
         this.renderCompletions();
       })
       .catch(() => {
-        this.hideCompletions();
+        if (reqSeq === this.completeSeq) {
+          this.hideCompletions();
+        }
       });
   }
 
@@ -10461,6 +10754,26 @@ export class WorkspaceController {
     this.completionsEl.hidden = true;
   }
 
+  private checkCompletionCaretBounds(): void {
+    if (this.completionsEl.hidden || this.completionMode !== "at") return;
+    const cursor = this.composerInput.selectionStart ?? this.composerInput.value.length;
+    if (cursor < this.completionReplaceFrom) {
+      this.completeSeq++;
+      this.hideCompletions();
+    }
+  }
+
+  private activeInputHistory(): InputHistory {
+    const sid = this.activeSessionId;
+    if (!sid) return this.fallbackInputHistory;
+    let hist = this.sessionInputHistory.get(sid);
+    if (!hist) {
+      hist = new InputHistory();
+      this.sessionInputHistory.set(sid, hist);
+    }
+    return hist;
+  }
+
   private acceptCompletion(idx: number, mode: "execute" | "complete" = "execute"): void {
     if (this.completionMode === "slash") {
       const item = this.slashPopupItems[idx];
@@ -10506,6 +10819,10 @@ export class WorkspaceController {
     if (!item) return;
     const val = this.composerInput.value;
     const cursor = this.composerInput.selectionStart ?? val.length;
+    if (cursor < this.completionReplaceFrom) {
+      this.hideCompletions();
+      return;
+    }
     const prefix = val.slice(0, this.completionReplaceFrom);
     const suffix = val.slice(cursor);
     const insert = item.insert + (item.appendSpace ? " " : "");
@@ -10519,6 +10836,7 @@ export class WorkspaceController {
   }
 
   private onComposerKeyDown(ev: KeyboardEvent): void {
+    if (isIMEComposing(ev)) return;
     const activeCount =
       this.completionMode === "slash" ? this.slashPopupItems.length : this.completions.length;
     if (!this.completionsEl.hidden && activeCount > 0) {
@@ -10553,13 +10871,7 @@ export class WorkspaceController {
       }
     }
 
-    if (
-      !ev.isComposing &&
-      !ev.metaKey &&
-      !ev.ctrlKey &&
-      !ev.altKey &&
-      !ev.shiftKey
-    ) {
+    if (!ev.metaKey && !ev.ctrlKey && !ev.altKey && !ev.shiftKey) {
       const val = this.composerInput.value;
       const start = this.composerInput.selectionStart ?? 0;
       const end = this.composerInput.selectionEnd ?? 0;
@@ -10578,43 +10890,68 @@ export class WorkspaceController {
         this.noteActiveComposerChanged();
         return;
       }
-      if (
-        ev.key === "ArrowUp" &&
-        start === end &&
-        !val.slice(0, start).includes("\n")
-      ) {
-        const cur = this.getActiveSession();
-        if (val === "" && this.composerChips.length === 0 && cur && cur.queued.length > 0) {
-          ev.preventDefault();
-          this.editQueued(cur);
-          return;
-        }
-        if (this.composerChips.length === 0) {
-          const prev = this.inputHistory.up(val);
-          if (prev !== null) {
+      if (ev.key === "ArrowUp") {
+        if (shouldNavigateHistoryUp(start, end)) {
+          const cur = this.getActiveSession();
+          if (val === "" && this.composerChips.length === 0 && cur && cur.queued.length > 0) {
             ev.preventDefault();
-            this.composerInput.value = prev;
-            this.composerInput.setSelectionRange(prev.length, prev.length);
-            this.syncComposerHeight();
-            this.noteActiveComposerChanged();
+            this.editQueued(cur);
             return;
           }
+          if (this.composerChips.length === 0) {
+            const prev = this.activeInputHistory().up(val);
+            if (prev !== null) {
+              ev.preventDefault();
+              this.composerInput.value = prev;
+              const pos = historyCursorOffset("up", prev);
+              this.composerInput.setSelectionRange(pos, pos);
+              this.syncComposerHeight();
+              this.noteActiveComposerChanged();
+              return;
+            }
+          }
+        } else if (start === end) {
+          // Cross-platform fallback for Windows WebView2 / Linux where ArrowUp on
+          // visual row 0 leaves the caret unchanged instead of jumping to offset 0.
+          window.setTimeout(() => {
+            if (
+              document.activeElement === this.composerInput &&
+              this.composerInput.value === val &&
+              this.composerInput.selectionStart === start &&
+              this.composerInput.selectionEnd === end
+            ) {
+              this.composerInput.setSelectionRange(0, 0);
+            }
+          }, 0);
         }
       }
-      if (
-        ev.key === "ArrowDown" &&
-        start === end &&
-        !val.slice(end).includes("\n") &&
-        this.composerChips.length === 0
-      ) {
-        const next = this.inputHistory.down(val);
-        if (next !== null) {
-          ev.preventDefault();
-          this.composerInput.value = next;
-          this.composerInput.setSelectionRange(next.length, next.length);
-          this.syncComposerHeight();
-          this.noteActiveComposerChanged();
-          return;
+      if (ev.key === "ArrowDown") {
+        if (shouldNavigateHistoryDown(val.length, start, end)) {
+          if (this.composerChips.length === 0) {
+            const next = this.activeInputHistory().down(val);
+            if (next !== null) {
+              ev.preventDefault();
+              this.composerInput.value = next;
+              const pos = historyCursorOffset("down", next);
+              this.composerInput.setSelectionRange(pos, pos);
+              this.syncComposerHeight();
+              this.noteActiveComposerChanged();
+              return;
+            }
+          }
+        } else if (start === end) {
+          // Cross-platform fallback for Windows WebView2 / Linux where ArrowDown on
+          // the last visual row leaves the caret unchanged instead of jumping to end.
+          window.setTimeout(() => {
+            if (
+              document.activeElement === this.composerInput &&
+              this.composerInput.value === val &&
+              this.composerInput.selectionStart === start &&
+              this.composerInput.selectionEnd === end
+            ) {
+              this.composerInput.setSelectionRange(val.length, val.length);
+            }
+          }, 0);
         }
       }
     }
@@ -10731,6 +11068,7 @@ export class WorkspaceController {
   }
 
   private async submitComposer(): Promise<void> {
+    if (this.submittingComposer) return;
     const cur = this.getActiveSession();
     if (!cur) return;
 
@@ -10739,35 +11077,116 @@ export class WorkspaceController {
     const activeChips = [...this.composerChips];
     if (!trimmed && this.attachedImages.length === 0 && activeChips.length === 0) return;
 
-    this.hideCompletions();
-    if (trimmed) {
-      this.inputHistory.record(trimmed);
-    }
+    this.submittingComposer = true;
+    try {
+      this.hideCompletions();
+      if (trimmed) {
+        this.activeInputHistory().record(trimmed);
+      }
 
-    // Inline command and skill chips inside .sag-composer-box route here.
-    if (activeChips.length > 0) {
-      const sub = buildChipSubmission(activeChips, raw, this.attachedImages.length > 0);
-      if (sub.kind === "empty") return;
-      if (sub.kind === "error") {
-        this.showToast(sub.message);
-        return;
-      }
-      if (sub.kind === "mode_only") {
-        this.clearComposerChips(cur.handle.sessionId);
-        this.composerInput.value = "";
-        this.syncComposerHeight();
-        this.noteActiveComposerChanged();
-        await this.invokeSlashOp("mode", sub.modeTarget);
-        return;
-      }
-      if (sub.kind === "mode_and_prompt") {
-        const effectiveMode = (cur.handle.status.pending?.mode || cur.handle.mode).toLowerCase();
-        if (effectiveMode !== sub.modeTarget) {
-          const switched = await this.invokeSlashOp("mode", sub.modeTarget);
-          if (!switched) {
+      // Inline command and skill chips inside .sag-composer-box route here.
+      if (activeChips.length > 0) {
+        const sub = buildChipSubmission(activeChips, raw, this.attachedImages.length > 0);
+        if (sub.kind === "empty") return;
+        if (sub.kind === "error") {
+          this.showToast(sub.message);
+          return;
+        }
+        if (sub.kind === "mode_only") {
+          this.clearComposerChips(cur.handle.sessionId);
+          this.composerInput.value = "";
+          this.syncComposerHeight();
+          this.noteActiveComposerChanged();
+          await this.invokeSlashOp("mode", sub.modeTarget);
+          return;
+        }
+        if (sub.kind === "mode_and_prompt") {
+          const effectiveMode = (cur.handle.status.pending?.mode || cur.handle.mode).toLowerCase();
+          if (effectiveMode !== sub.modeTarget) {
+            const switched = await this.invokeSlashOp("mode", sub.modeTarget);
+            if (!switched) {
+              return;
+            }
+          }
+          const imgs = [...this.attachedImages];
+          this.clearComposerChips(cur.handle.sessionId);
+          this.composerInput.value = "";
+          this.attachedImages = [];
+          this.syncActiveAttachedImages();
+          this.syncComposerHeight();
+          this.sessionComposerText.set(cur.handle.sessionId, "");
+          if (cur.activeTurnId || cur.pendingOpLabel) {
+            cur.queued.push({ text: sub.text, images: imgs });
+            this.scheduleComposerDraftSync(cur.handle.sessionId);
+            this.renderComposerControls();
             return;
           }
+          this.scheduleComposerDraftSync(cur.handle.sessionId);
+          await this.sendPrompt(cur, { text: sub.text, images: imgs }, sub.text);
+          return;
         }
+        if (sub.kind === "slash_op") {
+          if (sub.op === "btw") {
+            const imgs = [...this.attachedImages];
+            this.clearComposerChips(cur.handle.sessionId);
+            this.composerInput.value = "";
+            this.attachedImages = [];
+            this.syncActiveAttachedImages();
+            this.syncComposerHeight();
+            this.sessionComposerText.set(cur.handle.sessionId, "");
+            this.scheduleComposerDraftSync(cur.handle.sessionId);
+            this.renderComposerControls();
+            await this.handleBtwSubmission(cur, sub.args, imgs);
+            return;
+          }
+          if (sub.op === "proceed" && sub.args === "") {
+            const pending = pendingPlanItem(cur.items);
+            if (pending?.kind === "plan") {
+              if (cur.activeTurnId || this.planRespondInFlight.has(cur.handle.sessionId)) {
+                if (cur.activeTurnId) {
+                  this.showToast("Wait for the current turn to finish before responding to the plan.", true);
+                }
+                return;
+              }
+              this.clearComposerChips(cur.handle.sessionId);
+              this.composerInput.value = "";
+              this.syncComposerHeight();
+              this.noteActiveComposerChanged();
+              await this.respondToPlan(cur.handle.sessionId, pending.plan.path, "proceed");
+              return;
+            }
+          }
+          if (
+            cur.activeTurnId &&
+            !isMidTurnModeInvoke(sub.op, sub.args) &&
+            !opAllowedMidTurn(sub.op, this.operations)
+          ) {
+            this.showToast(`Wait for the current turn to finish before running /${sub.op}.`, true);
+            return;
+          }
+          this.clearComposerChips(cur.handle.sessionId);
+          this.composerInput.value = "";
+          this.syncComposerHeight();
+          this.noteActiveComposerChanged();
+          await this.invokeSlashOp(sub.op, sub.args);
+          return;
+        }
+        if (sub.kind === "bang") {
+          this.clearComposerChips(cur.handle.sessionId);
+          this.composerInput.value = "";
+          this.syncComposerHeight();
+          this.sessionComposerText.set(cur.handle.sessionId, "");
+          if (cur.activeTurnId || cur.pendingOpLabel) {
+            cur.queued.push({ text: sub.text, images: [] });
+            this.scheduleComposerDraftSync(cur.handle.sessionId);
+            this.renderComposerControls();
+            return;
+          }
+          this.scheduleComposerDraftSync(cur.handle.sessionId);
+          await this.sendPrompt(cur, { text: sub.text, images: [] }, sub.text);
+          return;
+        }
+        // Skill chips only -> normal prompt with @skill:<name> prefixes.
         const imgs = [...this.attachedImages];
         this.clearComposerChips(cur.handle.sessionId);
         this.composerInput.value = "";
@@ -10785,203 +11204,127 @@ export class WorkspaceController {
         await this.sendPrompt(cur, { text: sub.text, images: imgs }, sub.text);
         return;
       }
-      if (sub.kind === "slash_op") {
-        if (sub.op === "btw") {
-          const imgs = [...this.attachedImages];
-          this.clearComposerChips(cur.handle.sessionId);
-          this.composerInput.value = "";
-          this.attachedImages = [];
-          this.syncActiveAttachedImages();
-          this.syncComposerHeight();
-          this.sessionComposerText.set(cur.handle.sessionId, "");
-          this.scheduleComposerDraftSync(cur.handle.sessionId);
-          this.renderComposerControls();
-          await this.handleBtwSubmission(cur, sub.args, imgs);
+
+      // /btw runs in an isolated Side Question tab without touching pendingOpLabel or queued prompts.
+      const rawBtwMatch = /^\/btw(?:\s+([\s\S]*))?$/i.exec(trimmed);
+      if (rawBtwMatch) {
+        const btwArgs = (rawBtwMatch[1] ?? "").trim();
+        const imgs = [...this.attachedImages];
+        this.composerInput.value = "";
+        this.attachedImages = [];
+        this.syncActiveAttachedImages();
+        this.lastComposerStartsWithBtw = false;
+        this.syncComposerHeight();
+        this.sessionComposerText.set(cur.handle.sessionId, "");
+        this.scheduleComposerDraftSync(cur.handle.sessionId);
+        this.renderComposerControls();
+        await this.handleBtwSubmission(cur, btwArgs, imgs);
+        return;
+      }
+
+      // /run <cmd> is a bang alias (slash.IsBangInput), not a slash.Registry op.
+      const runKind = classifyRunSlashInput(trimmed);
+      if (runKind === "usage") {
+        this.showToast("Usage: /run <command>");
+        return;
+      }
+
+      // Slash commands without attached images route through ops/invoke!
+      if (runKind !== "bang" && trimmed.startsWith("/") && this.attachedImages.length === 0) {
+        this.composerInput.value = "";
+        this.syncComposerHeight();
+        const withoutSlash = trimmed.slice(1).trim();
+        if (!withoutSlash) {
+          this.noteActiveComposerChanged();
           return;
         }
-        if (sub.op === "proceed" && sub.args === "") {
+
+        const match = matchSlashOp(withoutSlash, this.operations);
+        if (!match) {
+          this.noteActiveComposerChanged();
+          return;
+        }
+        if (match.op === "proceed" && match.args === "") {
           const pending = pendingPlanItem(cur.items);
           if (pending?.kind === "plan") {
             if (cur.activeTurnId || this.planRespondInFlight.has(cur.handle.sessionId)) {
+              this.composerInput.value = raw;
+              this.syncComposerHeight();
               if (cur.activeTurnId) {
                 this.showToast("Wait for the current turn to finish before responding to the plan.", true);
               }
               return;
             }
-            this.clearComposerChips(cur.handle.sessionId);
-            this.composerInput.value = "";
-            this.syncComposerHeight();
             this.noteActiveComposerChanged();
             await this.respondToPlan(cur.handle.sessionId, pending.plan.path, "proceed");
             return;
           }
         }
+        if (isCanonicalMode(match.op) && (cur.activeTurnId || cur.pendingOpLabel)) {
+          const targetMode = match.op.trim().toLowerCase() as CanonicalMode;
+          if (match.args === "") {
+            this.noteActiveComposerChanged();
+            await this.invokeSlashOp("mode", targetMode);
+            return;
+          }
+          const effectiveMode = (cur.handle.status.pending?.mode || cur.handle.mode).toLowerCase();
+          if (effectiveMode !== targetMode) {
+            const switched = await this.invokeSlashOp("mode", targetMode);
+            if (!switched) {
+              this.composerInput.value = raw;
+              this.syncComposerHeight();
+              return;
+            }
+          }
+          this.sessionComposerText.set(cur.handle.sessionId, "");
+          if (cur.activeTurnId || cur.pendingOpLabel) {
+            cur.queued.push({ text: match.args, images: [] });
+            this.scheduleComposerDraftSync(cur.handle.sessionId);
+            this.renderComposerControls();
+            return;
+          }
+          this.scheduleComposerDraftSync(cur.handle.sessionId);
+          await this.sendPrompt(cur, { text: match.args, images: [] }, match.args);
+          return;
+        }
         if (
           cur.activeTurnId &&
-          !isMidTurnModeInvoke(sub.op, sub.args) &&
-          !opAllowedMidTurn(sub.op, this.operations)
+          !isMidTurnModeInvoke(match.op, match.args) &&
+          !opAllowedMidTurn(match.op, this.operations)
         ) {
-          this.showToast(`Wait for the current turn to finish before running /${sub.op}.`, true);
+          // The daemon refuses these mid-turn too; keep the text so the user
+          // can send it once the turn ends.
+          this.composerInput.value = raw;
+          this.syncComposerHeight();
+          this.showToast(`Wait for the current turn to finish before running /${match.op}.`, true);
           return;
         }
-        this.clearComposerChips(cur.handle.sessionId);
-        this.composerInput.value = "";
-        this.syncComposerHeight();
         this.noteActiveComposerChanged();
-        await this.invokeSlashOp(sub.op, sub.args);
+        await this.invokeSlashOp(match.op, match.args);
         return;
       }
-      if (sub.kind === "bang") {
-        this.clearComposerChips(cur.handle.sessionId);
-        this.composerInput.value = "";
-        this.syncComposerHeight();
-        this.sessionComposerText.set(cur.handle.sessionId, "");
-        if (cur.activeTurnId || cur.pendingOpLabel) {
-          cur.queued.push({ text: sub.text, images: [] });
-          this.scheduleComposerDraftSync(cur.handle.sessionId);
-          this.renderComposerControls();
-          return;
-        }
-        this.scheduleComposerDraftSync(cur.handle.sessionId);
-        await this.sendPrompt(cur, { text: sub.text, images: [] }, sub.text);
-        return;
-      }
-      // Skill chips only -> normal prompt with @skill:<name> prefixes.
+
       const imgs = [...this.attachedImages];
-      this.clearComposerChips(cur.handle.sessionId);
       this.composerInput.value = "";
       this.attachedImages = [];
       this.syncActiveAttachedImages();
       this.syncComposerHeight();
       this.sessionComposerText.set(cur.handle.sessionId, "");
+
+      // Busy session: queue like the TUI does. Queued prompts are joined into
+      // one follow-up turn when the current turn finishes (drainQueue).
       if (cur.activeTurnId || cur.pendingOpLabel) {
-        cur.queued.push({ text: sub.text, images: imgs });
+        cur.queued.push({ text: trimmed, images: imgs });
         this.scheduleComposerDraftSync(cur.handle.sessionId);
         this.renderComposerControls();
         return;
       }
+
       this.scheduleComposerDraftSync(cur.handle.sessionId);
-      await this.sendPrompt(cur, { text: sub.text, images: imgs }, sub.text);
-      return;
+      await this.sendPrompt(cur, { text: trimmed, images: imgs }, raw);
+    } finally {
+      this.submittingComposer = false;
     }
-
-    // /btw runs in an isolated Side Question tab without touching pendingOpLabel or queued prompts.
-    const rawBtwMatch = /^\/btw(?:\s+([\s\S]*))?$/i.exec(trimmed);
-    if (rawBtwMatch) {
-      const btwArgs = (rawBtwMatch[1] ?? "").trim();
-      const imgs = [...this.attachedImages];
-      this.composerInput.value = "";
-      this.attachedImages = [];
-      this.syncActiveAttachedImages();
-      this.lastComposerStartsWithBtw = false;
-      this.syncComposerHeight();
-      this.sessionComposerText.set(cur.handle.sessionId, "");
-      this.scheduleComposerDraftSync(cur.handle.sessionId);
-      this.renderComposerControls();
-      await this.handleBtwSubmission(cur, btwArgs, imgs);
-      return;
-    }
-
-    // /run <cmd> is a bang alias (slash.IsBangInput), not a slash.Registry op.
-    const runKind = classifyRunSlashInput(trimmed);
-    if (runKind === "usage") {
-      this.showToast("Usage: /run <command>");
-      return;
-    }
-
-    // Slash commands without attached images route through ops/invoke!
-    if (runKind !== "bang" && trimmed.startsWith("/") && this.attachedImages.length === 0) {
-      this.composerInput.value = "";
-      this.syncComposerHeight();
-      const withoutSlash = trimmed.slice(1).trim();
-      if (!withoutSlash) {
-        this.noteActiveComposerChanged();
-        return;
-      }
-
-      const match = matchSlashOp(withoutSlash, this.operations);
-      if (!match) {
-        this.noteActiveComposerChanged();
-        return;
-      }
-      if (match.op === "proceed" && match.args === "") {
-        const pending = pendingPlanItem(cur.items);
-        if (pending?.kind === "plan") {
-          if (cur.activeTurnId || this.planRespondInFlight.has(cur.handle.sessionId)) {
-            this.composerInput.value = raw;
-            this.syncComposerHeight();
-            if (cur.activeTurnId) {
-              this.showToast("Wait for the current turn to finish before responding to the plan.", true);
-            }
-            return;
-          }
-          this.noteActiveComposerChanged();
-          await this.respondToPlan(cur.handle.sessionId, pending.plan.path, "proceed");
-          return;
-        }
-      }
-      if (isCanonicalMode(match.op) && (cur.activeTurnId || cur.pendingOpLabel)) {
-        const targetMode = match.op.trim().toLowerCase() as CanonicalMode;
-        if (match.args === "") {
-          this.noteActiveComposerChanged();
-          await this.invokeSlashOp("mode", targetMode);
-          return;
-        }
-        const effectiveMode = (cur.handle.status.pending?.mode || cur.handle.mode).toLowerCase();
-        if (effectiveMode !== targetMode) {
-          const switched = await this.invokeSlashOp("mode", targetMode);
-          if (!switched) {
-            this.composerInput.value = raw;
-            this.syncComposerHeight();
-            return;
-          }
-        }
-        this.sessionComposerText.set(cur.handle.sessionId, "");
-        if (cur.activeTurnId || cur.pendingOpLabel) {
-          cur.queued.push({ text: match.args, images: [] });
-          this.scheduleComposerDraftSync(cur.handle.sessionId);
-          this.renderComposerControls();
-          return;
-        }
-        this.scheduleComposerDraftSync(cur.handle.sessionId);
-        await this.sendPrompt(cur, { text: match.args, images: [] }, match.args);
-        return;
-      }
-      if (
-        cur.activeTurnId &&
-        !isMidTurnModeInvoke(match.op, match.args) &&
-        !opAllowedMidTurn(match.op, this.operations)
-      ) {
-        // The daemon refuses these mid-turn too; keep the text so the user
-        // can send it once the turn ends.
-        this.composerInput.value = raw;
-        this.syncComposerHeight();
-        this.showToast(`Wait for the current turn to finish before running /${match.op}.`, true);
-        return;
-      }
-      this.noteActiveComposerChanged();
-      await this.invokeSlashOp(match.op, match.args);
-      return;
-    }
-
-    const imgs = [...this.attachedImages];
-    this.composerInput.value = "";
-    this.attachedImages = [];
-    this.syncActiveAttachedImages();
-    this.syncComposerHeight();
-    this.sessionComposerText.set(cur.handle.sessionId, "");
-
-    // Busy session: queue like the TUI does. Queued prompts are joined into
-    // one follow-up turn when the current turn finishes (drainQueue).
-    if (cur.activeTurnId || cur.pendingOpLabel) {
-      cur.queued.push({ text: trimmed, images: imgs });
-      this.scheduleComposerDraftSync(cur.handle.sessionId);
-      this.renderComposerControls();
-      return;
-    }
-
-    this.scheduleComposerDraftSync(cur.handle.sessionId);
-    await this.sendPrompt(cur, { text: trimmed, images: imgs }, raw);
   }
 
   /**
@@ -11120,6 +11463,8 @@ export class WorkspaceController {
     if (prevSessionId === nextSessionId) return;
     this.closePopover();
     this.closePlanExecModelMenu();
+    this.completeSeq++;
+    this.hideCompletions();
     if (prevSessionId === "") {
       // Initial attach: keep anything the user already started typing or
       // attaching while the session spun up, and bind it to nextSessionId.
@@ -11639,12 +11984,16 @@ export class WorkspaceController {
     );
   }
 
-  private closePlanExecModelMenu(): void {
+  private closePlanExecModelMenu(opts?: { restoreFocus?: boolean }): void {
     if (this.planExecMenuCleanup) {
+      const anchor = this.planExecMenuAnchor;
       const cleanup = this.planExecMenuCleanup;
       this.planExecMenuCleanup = null;
       this.planExecMenuAnchor = null;
       cleanup();
+      if (opts?.restoreFocus && anchor?.isConnected) {
+        anchor.focus();
+      }
     }
   }
 
@@ -11816,12 +12165,24 @@ export class WorkspaceController {
       renderRows();
     });
     searchInput.addEventListener("keydown", (ev) => {
+      if (isIMEComposing(ev)) return;
       if (ev.key === "Escape") {
         ev.preventDefault();
         ev.stopPropagation();
-        this.closePlanExecModelMenu();
-        anchor.focus();
+        this.closePlanExecModelMenu({ restoreFocus: true });
         return;
+      }
+      if (ev.key === "ArrowDown" || ev.key === "ArrowUp") {
+        const enabled = Array.from(
+          listEl.querySelectorAll<HTMLButtonElement>(".sag-plan-model-row:not(:disabled)"),
+        );
+        if (enabled.length > 0) {
+          ev.preventDefault();
+          ev.stopPropagation();
+          const targetRow = ev.key === "ArrowDown" ? enabled[0] : enabled[enabled.length - 1];
+          targetRow?.focus();
+          return;
+        }
       }
       if (ev.key === "Enter") {
         const firstEnabled = listEl.querySelector<HTMLButtonElement>(
@@ -11832,6 +12193,39 @@ export class WorkspaceController {
           ev.stopPropagation();
           firstEnabled.click();
         }
+      }
+    });
+    menu.addEventListener("keydown", (ev) => {
+      if (isIMEComposing(ev)) return;
+      if (ev.target === searchInput) return;
+      const enabled = Array.from(
+        listEl.querySelectorAll<HTMLButtonElement>(".sag-plan-model-row:not(:disabled)"),
+      );
+      const idx = ev.target instanceof HTMLButtonElement ? enabled.indexOf(ev.target) : -1;
+      if (ev.key === "ArrowDown") {
+        ev.preventDefault();
+        ev.stopPropagation();
+        if (idx >= 0 && idx < enabled.length - 1) {
+          enabled[idx + 1]?.focus();
+        } else {
+          searchInput.focus();
+        }
+        return;
+      }
+      if (ev.key === "ArrowUp") {
+        ev.preventDefault();
+        ev.stopPropagation();
+        if (idx > 0) {
+          enabled[idx - 1]?.focus();
+        } else {
+          searchInput.focus();
+        }
+        return;
+      }
+      if (ev.key === "Escape") {
+        ev.preventDefault();
+        ev.stopPropagation();
+        this.closePlanExecModelMenu({ restoreFocus: true });
       }
     });
 
@@ -12328,9 +12722,7 @@ export class WorkspaceController {
         greyscaleSpinner:
           document.documentElement.getAttribute("data-sag-theme") === "greyscale",
       }),
-      onSend: async (text) => {
-        await this.sendSideQuestionPrompt(rec, text, []);
-      },
+      onSend: (text) => this.sendSideQuestionPrompt(rec, text, []),
       onStop: async (force) => {
         await this.stopSideQuestion(rec, force);
       },
@@ -12573,9 +12965,9 @@ export class WorkspaceController {
     rec: SideQuestionRecord,
     text: string,
     extraBlocks: ContentBlock[],
-  ): Promise<void> {
+  ): Promise<boolean> {
     const trimmed = text.trim();
-    if (!trimmed && extraBlocks.length === 0) return;
+    if (!trimmed && extraBlocks.length === 0) return false;
 
     const quote = formatQuotedSelectionForBtw(rec.quotedSnippet);
     const promptText = quote
@@ -12634,14 +13026,14 @@ export class WorkspaceController {
         rec.quotedSnippet = quote;
         this.showToast(`Side question failed: ${formatError(err)}`, true);
         rec.tab?.refresh();
-        return;
+        return false;
       }
     }
 
     if (!rec.sessionView) {
       await this.hydrateLiveSideQuestion(rec);
     }
-    if (!rec.sessionView) return;
+    if (!rec.sessionView) return false;
 
     const blocks: ContentBlock[] = [];
     if (promptText) {
@@ -12667,15 +13059,20 @@ export class WorkspaceController {
         activateTurn(rec.sessionView, turnId);
       }
       rec.tab?.refresh();
+      return true;
     } catch (err) {
       if (rec.sessionView) {
         removeTranscriptItem(rec.sessionView, optimisticId);
+      }
+      if (quote && !rec.quotedSnippet) {
+        rec.quotedSnippet = quote;
       }
       rec.running = false;
       rec.stopping = false;
       rec.cancelRequestedAtMs = 0;
       this.showToast(`Side question failed: ${formatError(err)}`, true);
       rec.tab?.refresh();
+      return false;
     }
   }
 

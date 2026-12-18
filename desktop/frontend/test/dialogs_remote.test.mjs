@@ -783,6 +783,246 @@ test("Create New Workspace suppresses sudo -u on remote Windows SSH hosts and cl
   assert.equal(remainingAlerts.length, 0, "errBox should be cleared after sudo -u succeeds");
 });
 
+function makeDeferred() {
+  let resolve;
+  let reject;
+  const promise = new Promise((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+test("remote modals ignore backdrop drag-release click, close on direct backdrop click, and ignore IME Enter", async (t) => {
+  const body = installFakeDOM(t);
+  const prevRemoteList = rpc.remoteList;
+  const prevDiscover = rpc.remoteDiscoverGCP;
+  const prevSetRunAs = rpc.projectSetRunAs;
+  t.after(() => {
+    rpc.remoteList = prevRemoteList;
+    rpc.remoteDiscoverGCP = prevDiscover;
+    rpc.projectSetRunAs = prevSetRunAs;
+  });
+
+  rpc.remoteList = async () => ({ hosts: [], sshAliases: [] });
+  rpc.remoteDiscoverGCP = async () => ({ project: "p", defaultProject: "p", instances: [] });
+  let runAsCalls = 0;
+  rpc.projectSetRunAs = async () => {
+    runAsCalls += 1;
+    return { ok: true };
+  };
+
+  // 1. openRemoteHostModal (opened via renderRemoteHostsBody "+ Add Remote Host")
+  const hostsPane = new FakeElement("div");
+  body.appendChild(hostsPane);
+  await renderRemoteHostsBody(
+    hostsPane,
+    { setRemoteHosts: () => {}, refreshLists: async () => {} },
+    () => {},
+  );
+  const addHostBtn = hostsPane
+    .findAll((n) => n.tagName === "BUTTON" && n.textContent === "+ Add Remote Host")
+    .at(0);
+  addHostBtn.click();
+  const hostDlg = body.findAll((n) => n.tagName === "DIALOG").at(-1);
+  assert.ok(hostDlg && hostDlg.open);
+  const hostInner = hostDlg.findAll((n) => n.tagName === "INPUT").at(0);
+  // Drag starting inside modal and releasing on backdrop must NOT close it.
+  hostDlg.dispatchEvent({ type: "pointerdown", target: hostInner });
+  hostDlg.dispatchEvent({ type: "click", target: hostDlg });
+  assert.equal(hostDlg.open, true, "openRemoteHostModal must stay open after drag-release onto backdrop");
+  // Direct click on backdrop closes it.
+  hostDlg.dispatchEvent({ type: "pointerdown", target: hostDlg });
+  hostDlg.dispatchEvent({ type: "click", target: hostDlg });
+  assert.equal(hostDlg.open, false, "openRemoteHostModal must close on direct backdrop click");
+
+  // 2. openDiscoverGCPModal
+  openDiscoverGCPModal({ onAdded: async () => {} });
+  await flushMicrotasks();
+  const gcpDlg = body.findAll((n) => n.tagName === "DIALOG").at(-1);
+  assert.ok(gcpDlg && gcpDlg.open);
+  const gcpInner = gcpDlg.findAll((n) => n.tagName === "INPUT").at(0);
+  gcpDlg.dispatchEvent({ type: "pointerdown", target: gcpInner });
+  gcpDlg.dispatchEvent({ type: "click", target: gcpDlg });
+  assert.equal(gcpDlg.open, true, "openDiscoverGCPModal must stay open after drag-release onto backdrop");
+  gcpDlg.dispatchEvent({ type: "pointerdown", target: gcpDlg });
+  gcpDlg.dispatchEvent({ type: "click", target: gcpDlg });
+  assert.equal(gcpDlg.open, false, "openDiscoverGCPModal must close on direct backdrop click");
+
+  // 3. openRunAsUserModal + IME Enter guard
+  openRunAsUserModal({ root: "/srv/app", onUpdated: async () => {} });
+  const runAsDlg = body.findAll((n) => n.tagName === "DIALOG").at(-1);
+  assert.ok(runAsDlg && runAsDlg.open);
+  const userInp = runAsDlg.findAll((n) => n.tagName === "INPUT" && n.type === "text").at(0);
+  assert.ok(userInp);
+  userInp.value = "deploy";
+  userInp.dispatchEvent({ type: "keydown", key: "Enter", isComposing: true });
+  userInp.dispatchEvent({ type: "keydown", key: "Enter", keyCode: 229 });
+  await flushMicrotasks();
+  assert.equal(runAsCalls, 0, "IME Enter in RunAs user input must not submit");
+
+  runAsDlg.dispatchEvent({ type: "pointerdown", target: userInp });
+  runAsDlg.dispatchEvent({ type: "click", target: runAsDlg });
+  assert.equal(runAsDlg.open, true, "openRunAsUserModal must stay open after drag-release onto backdrop");
+  runAsDlg.dispatchEvent({ type: "pointerdown", target: runAsDlg });
+  runAsDlg.dispatchEvent({ type: "click", target: runAsDlg });
+  assert.equal(runAsDlg.open, false, "openRunAsUserModal must close on direct backdrop click");
+});
+
+test("renderRemoteBrowseBody preserves user-typed pathInp across async remoteBrowse and updates on folder click", async (t) => {
+  const body = installFakeDOM(t);
+  const prevRemoteList = rpc.remoteList;
+  const prevRemoteBrowse = rpc.remoteBrowse;
+  t.after(() => {
+    rpc.remoteList = prevRemoteList;
+    rpc.remoteBrowse = prevRemoteBrowse;
+  });
+
+  const initialBrowse = makeDeferred();
+  let browseCalls = 0;
+  rpc.remoteList = async () => ({
+    hosts: [{ id: "dev", transport: "ssh", ssh: "dev.example.com" }],
+    sshAliases: [],
+  });
+  rpc.remoteBrowse = async (_id, target) => {
+    browseCalls += 1;
+    if (browseCalls === 1) return initialBrowse.promise;
+    return { path: target, home: "/home/alice", entries: [] };
+  };
+
+  const container = new FakeElement("div");
+  body.appendChild(container);
+  const renderPromise = renderRemoteBrowseBody(
+    container,
+    {
+      setRemoteHosts: () => {},
+      refreshLists: async () => {},
+      openRemoteHostsDialog: () => {},
+      openAndSelectProject: async () => {},
+    },
+    "dev",
+    () => {},
+  );
+  await flushMicrotasks();
+
+  const pathInp = container.findAll((n) => n.id === "rem-browse-path").at(0);
+  assert.ok(pathInp);
+
+  // User types a path while initial remoteBrowse is still pending.
+  pathInp.value = "/opt/my-repo";
+  // IME Enter must not trigger browse.
+  pathInp.dispatchEvent({ type: "keydown", key: "Enter", isComposing: true });
+  assert.equal(browseCalls, 1, "IME Enter in pathInp must not trigger remoteBrowse");
+
+  initialBrowse.resolve({
+    path: "/home/alice",
+    home: "/home/alice",
+    entries: [{ name: "src", path: "/home/alice/src", isDir: true }],
+  });
+  await renderPromise;
+
+  assert.equal(
+    pathInp.value,
+    "/opt/my-repo",
+    "async initial remoteBrowse must not overwrite user-typed pathInp",
+  );
+
+  // Explicitly clicking a directory row must update pathInp to the navigated folder.
+  const dirRow = container
+    .findAll((n) => n.tagName === "BUTTON" && n.findAll((c) => c.textContent?.includes("src/")).length > 0)
+    .at(0);
+  assert.ok(dirRow, "expected directory row button");
+  dirRow.click();
+  await flushMicrotasks();
+  assert.equal(pathInp.value, "/home/alice/src", "clicking directory row must update pathInp");
+});
+
+test("renderRemoteHostsBody serializes overlapping loads without duplicating UI", async (t) => {
+  const body = installFakeDOM(t);
+  const prevRemoteList = rpc.remoteList;
+  const prevRemoteRemove = rpc.remoteRemove;
+  const prevRemoteSave = rpc.remoteSave;
+  t.after(() => {
+    rpc.remoteList = prevRemoteList;
+    rpc.remoteRemove = prevRemoteRemove;
+    rpc.remoteSave = prevRemoteSave;
+  });
+
+  const listGates = [makeDeferred(), makeDeferred()];
+  let listCount = 0;
+  rpc.remoteList = async () => {
+    listCount += 1;
+    if (listCount === 1) {
+      return {
+        hosts: [
+          { id: "alpha", transport: "ssh", ssh: "alpha.example.com" },
+          { id: "beta", transport: "ssh", ssh: "beta.example.com" },
+        ],
+        sshAliases: [],
+      };
+    }
+    return listGates[listCount - 2].promise;
+  };
+  rpc.remoteRemove = async () => ({ ok: true });
+  rpc.remoteSave = async (p) => ({ id: p.id, transport: "ssh", ssh: p.ssh });
+
+  const container = new FakeElement("div");
+  body.appendChild(container);
+  await renderRemoteHostsBody(
+    container,
+    { setRemoteHosts: () => {}, refreshLists: async () => {} },
+    () => {},
+  );
+
+  // Trigger two overlapping reloads: Remove alpha (starts load #2) + Edit/Save beta (starts load #3).
+  const removeBtns = container.findAll((n) => n.tagName === "BUTTON" && n.textContent === "Remove");
+  const editBtns = container.findAll((n) => n.tagName === "BUTTON" && n.textContent === "Edit");
+  removeBtns[0].click();
+  const confirmDlg = body.findAll((n) => n.tagName === "DIALOG").at(-1);
+  confirmDlg.findAll((n) => n.tagName === "BUTTON" && n.textContent === "Remove Host").at(0).click();
+  await flushMicrotasks();
+  assert.equal(listCount, 2, "expected first reload in flight");
+
+  editBtns[1].click();
+  const editDlg = body.findAll((n) => n.tagName === "DIALOG").at(-1);
+  editDlg.findAll((n) => n.tagName === "BUTTON" && n.textContent === "Save Changes").at(0).click();
+  await flushMicrotasks();
+  assert.equal(listCount, 3, "expected overlapping second reload in flight");
+
+  // Resolve the newer load first, then the stale load.
+  listGates[1].resolve({
+    hosts: [{ id: "beta-latest", transport: "ssh", ssh: "beta.example.com" }],
+    sshAliases: [],
+  });
+  await flushMicrotasks();
+  listGates[0].resolve({
+    hosts: [{ id: "stale-host", transport: "ssh", ssh: "stale.example.com" }],
+    sshAliases: [],
+  });
+  await flushMicrotasks();
+
+  assert.equal(
+    container.findAll((n) => n.className === "sag-prov-header").length,
+    1,
+    "overlapping loads must not duplicate header",
+  );
+  assert.equal(
+    container.findAll((n) => n.className === "list-group mb-3").length,
+    1,
+    "overlapping loads must not duplicate host list",
+  );
+  assert.equal(
+    container.findAll((n) => n.textContent === "beta-latest").length,
+    1,
+    "latest load result must be rendered",
+  );
+  assert.equal(
+    container.findAll((n) => n.textContent === "stale-host").length,
+    0,
+    "stale load result must be ignored",
+  );
+});
+
 test("dialogs_remote.ts and remote_status.ts honor no-innerHTML, no-any, and no-em-dash rules", () => {
   for (const rel of ["../src/dialogs_remote.ts", "../src/remote_status.ts"]) {
     const abs = path.resolve(import.meta.dirname, rel);

@@ -3,7 +3,7 @@
 // classes with safe DOM construction and no inline style attributes.
 
 import { confirmAction } from "./confirm.ts";
-import { btn, clearNode, el, formatError } from "./dom.ts";
+import { btn, clearNode, el, formatError, isIMEComposing } from "./dom.ts";
 import { rpc } from "./rpc.ts";
 import type {
   AgentInfoItem,
@@ -580,6 +580,7 @@ function openMCPOAuthModal(opts: OpenMCPOAuthModalOptions): void {
   completeBtn.disabled = true;
 
   callbackInput.addEventListener("keydown", (ev) => {
+    if (isIMEComposing(ev)) return;
     if (ev.key === "Enter") {
       ev.preventDefault();
       void submitManualCallback();

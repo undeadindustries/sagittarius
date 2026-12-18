@@ -13,6 +13,7 @@ async function loadPendingHelpers() {
       contents: `export {
         isEffectivePopoverModel,
         isMidTurnModeInvoke,
+        isModalSafeShortcutAction,
         matchesPendingProvider,
         promptResetLabelForScope,
         resolveDisplayedFooterState,
@@ -36,6 +37,7 @@ async function loadPendingHelpers() {
 const {
   isEffectivePopoverModel,
   isMidTurnModeInvoke,
+  isModalSafeShortcutAction,
   matchesPendingProvider,
   promptResetLabelForScope,
   resolveDisplayedFooterState,
@@ -452,4 +454,34 @@ test("styles.css splits greyscale progress bar vendor pseudo-elements into separ
       `missing separate moz rule for greyscale .sag-mem-progress-${variant}`,
     );
   }
+});
+
+test("isModalSafeShortcutAction blocks mutating global shortcuts behind open dialogs", () => {
+  for (const allowed of ["zoom-in", "zoom-out", "zoom-reset"]) {
+    assert.equal(isModalSafeShortcutAction(allowed), true, allowed);
+  }
+  for (const blocked of [
+    "new-session",
+    "open-settings",
+    "open-providers",
+    "open-model-picker",
+    "command-palette",
+    "quick-open",
+    "file-save",
+    "edit-undo",
+    "edit-redo",
+    "mode-plan",
+    "next-model",
+    "toggle-yolo",
+  ]) {
+    assert.equal(isModalSafeShortcutAction(blocked), false, blocked);
+  }
+
+  const wsSrc = readFileSync(new URL("../src/workspace.ts", import.meta.url), "utf8");
+  assert.match(
+    wsSrc,
+    /if \(document\.querySelector\("dialog\[open\]"\) && !isModalSafeShortcutAction\(action\)\)/,
+  );
+  assert.match(wsSrc, /this\.closePlanExecModelMenu\(\{\s*restoreFocus:\s*true\s*\}\);/);
+  assert.match(wsSrc, /focusFirstItem:\s*true/);
 });

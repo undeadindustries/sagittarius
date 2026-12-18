@@ -9,7 +9,7 @@ import {
   forceStopAvailable,
 } from "./composer.ts";
 import { confirmAction } from "./confirm.ts";
-import { btn, clearNode, el, setTextIfChanged } from "./dom.ts";
+import { btn, clearNode, el, isIMEComposing, setTextIfChanged } from "./dom.ts";
 import {
   brailleSpinnerFrame,
   formatToolDisplay,
@@ -57,7 +57,7 @@ export interface SideQuestionTabOptions {
   /** Explicit tab key (without or with "btw:" prefix). Defaults to sessionId or "draft". */
   key?: string | undefined;
   getState: () => SideQuestionTabSnapshot;
-  onSend: (text: string) => Promise<void>;
+  onSend: (text: string) => Promise<boolean>;
   onStop: (force: boolean) => Promise<void>;
   onRename: (newTitle: string) => Promise<void>;
   onPromote: () => Promise<void>;
@@ -106,9 +106,13 @@ function toolStatusGlyph(state: "running" | "done" | "error"): string {
  * modal `<dialog open>` is currently open.
  */
 export function handleSideQuestionRootKeydown(
-  ev: Pick<KeyboardEvent, "key" | "preventDefault" | "stopPropagation">,
+  ev: Pick<KeyboardEvent, "key" | "preventDefault" | "stopPropagation"> &
+    Partial<Pick<KeyboardEvent, "isComposing" | "keyCode">>,
   hasOpenDialog: boolean,
 ): boolean {
+  if (isIMEComposing({ isComposing: Boolean(ev.isComposing), keyCode: ev.keyCode ?? 0 })) {
+    return false;
+  }
   if (ev.key === "Escape" && !hasOpenDialog) {
     ev.preventDefault();
     ev.stopPropagation();
@@ -217,6 +221,7 @@ export class SideQuestionTab implements PanelBodyTab {
       },
     });
     this.titleInputEl.addEventListener("keydown", (ev: KeyboardEvent) => {
+      if (isIMEComposing(ev)) return;
       if (ev.key === "Escape") {
         ev.preventDefault();
         ev.stopPropagation();
@@ -330,10 +335,11 @@ export class SideQuestionTab implements PanelBodyTab {
       this.insertTextAtSelection(escaped);
     });
     this.composerInputEl.addEventListener("keydown", (ev: KeyboardEvent) => {
+      if (isIMEComposing(ev)) return;
       if (handleSideQuestionRootKeydown(ev, Boolean(document.querySelector("dialog[open]")))) {
         return;
       }
-      if (ev.key === "Enter" && !ev.shiftKey && !ev.isComposing) {
+      if (ev.key === "Enter" && !ev.shiftKey) {
         ev.preventDefault();
         ev.stopPropagation();
         void this.submitComposer();
@@ -524,10 +530,18 @@ export class SideQuestionTab implements PanelBodyTab {
     this.composerInputEl.value = "";
     this.resizeComposer();
     this.syncSendButton(snap);
+    let sent = false;
     try {
-      await this.opts.onSend(text);
+      sent = await this.opts.onSend(text);
+    } catch {
+      sent = false;
     } finally {
       this.sending = false;
+      if (!sent && this.composerInputEl) {
+        const current = this.composerInputEl.value;
+        this.composerInputEl.value = current.trim() ? `${text}\n\n${current}` : text;
+        this.resizeComposer();
+      }
       if (this.mounted) {
         this.refresh();
       }

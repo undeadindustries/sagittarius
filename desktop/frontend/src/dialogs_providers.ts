@@ -1,4 +1,4 @@
-import { btn, clearNode, el, formatError } from "./dom.ts";
+import { btn, clearNode, el, formatError, isIMEComposing } from "./dom.ts";
 import {
   openAddProviderModal,
   openProviderConfigModal,
@@ -771,6 +771,7 @@ export async function renderOnboardingBody(
           };
 
           customModelInput.addEventListener("keydown", (ev) => {
+            if (isIMEComposing(ev)) return;
             if (ev.key === "Enter") {
               ev.preventDefault();
               submitOnboarding();
@@ -821,6 +822,7 @@ export async function renderOnboardingBody(
           };
 
           manualInput.addEventListener("keydown", (ev) => {
+            if (isIMEComposing(ev)) return;
             if (ev.key === "Enter") {
               ev.preventDefault();
               submitManual();

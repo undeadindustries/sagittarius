@@ -139,3 +139,39 @@ export function notificationAuthToast(granted: boolean, err?: unknown): string |
   }
   return null;
 }
+
+/**
+ * Reports whether pressing ArrowUp in the composer should step into input
+ * history (or edit queued prompts) instead of letting the native textarea move
+ * the caret upward. Matches TUI parity: only when the caret sits at offset 0
+ * with no active selection.
+ */
+export function shouldNavigateHistoryUp(
+  selectionStart: number,
+  selectionEnd: number,
+): boolean {
+  return selectionStart === 0 && selectionEnd === 0;
+}
+
+/**
+ * Reports whether pressing ArrowDown in the composer should step forward
+ * through input history instead of letting the native textarea move the caret
+ * downward. Matches TUI parity: only when the caret sits at the very end of
+ * the text with no active selection.
+ */
+export function shouldNavigateHistoryDown(
+  textLength: number,
+  selectionStart: number,
+  selectionEnd: number,
+): boolean {
+  return selectionStart === textLength && selectionEnd === textLength;
+}
+
+/**
+ * Returns the caret offset to apply after loading a history entry so repeated
+ * ArrowUp/ArrowDown presses continue stepping through history cleanly: offset 0
+ * when stepping up, and text.length when stepping down.
+ */
+export function historyCursorOffset(direction: "up" | "down", text: string): number {
+  return direction === "up" ? 0 : text.length;
+}

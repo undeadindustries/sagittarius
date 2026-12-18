@@ -392,16 +392,47 @@ class FakeElement {
     this.listeners.set(type, list);
   }
   dispatchEvent(ev) {
-    const event = { target: this, preventDefault() {}, stopPropagation() {}, ...ev };
+    let defaultPrevented = false;
+    let propagationStopped = false;
+    const event = {
+      target: this,
+      ...ev,
+      get defaultPrevented() {
+        return defaultPrevented;
+      },
+      get propagationStopped() {
+        return propagationStopped;
+      },
+      preventDefault() {
+        defaultPrevented = true;
+      },
+      stopPropagation() {
+        propagationStopped = true;
+      },
+    };
     for (const fn of this.listeners.get(event.type) ?? []) {
       fn(event);
     }
+    return event;
+  }
+  contains(node) {
+    let cur = node;
+    while (cur) {
+      if (cur === this) return true;
+      cur = cur.parentNode ?? null;
+    }
+    return false;
   }
   click() {
     if (this.disabled) return;
     this.dispatchEvent({ type: "click" });
   }
-  focus() {}
+  focus(opts) {
+    this.lastFocusOpts = opts;
+    if (globalThis.document) {
+      globalThis.document.activeElement = this;
+    }
+  }
   showModal() {
     this.open = true;
   }
@@ -952,6 +983,204 @@ test("renderGeneralSettingsTab confirms paths.globalDir Save and Reset, cancels 
     "Moved global files back to ~/.sagittarius. Restart Sagittarius to switch daemon socket.";
   assert.equal(restartAlert.textContent, expectedResetNotice);
   assert.deepEqual(notices.at(-1), { msg: expectedResetNotice, isError: false });
+});
+
+test("General Settings Escape propagates when clean, reverts when dirty, and ignores IME composition", async (t) => {
+  const prevDoc = globalThis.document;
+  const prevSettingsGet = rpc.settingsGet;
+  const prevSettingsSet = rpc.settingsSet;
+
+  const body = new FakeElement("body");
+  globalThis.document = {
+    body,
+    activeElement: null,
+    createElement: (tag) => new FakeElement(tag),
+    createTextNode: (txt) => ({ nodeType: 3, textContent: txt }),
+  };
+
+  let setCount = 0;
+  rpc.settingsGet = async () => ({
+    version: 1,
+    projectAvailable: false,
+    rows: [
+      { label: "Agent", kind: "header" },
+      {
+        key: "sagittarius.maxToolRounds",
+        label: "Max Tool Rounds",
+        kind: "int",
+        value: "25",
+        defaultValue: "25",
+        definedHere: true,
+      },
+    ],
+  });
+  rpc.settingsSet = async () => {
+    setCount += 1;
+    return { version: 2 };
+  };
+
+  t.after(() => {
+    globalThis.document = prevDoc;
+    rpc.settingsGet = prevSettingsGet;
+    rpc.settingsSet = prevSettingsSet;
+  });
+
+  const container = new FakeElement("div");
+  body.appendChild(container);
+  await renderGeneralSettingsTab(container, "sess-1");
+
+  const inp = container.findAll((n) => n.id === "set-sagittarius-maxToolRounds").at(0);
+  assert.ok(inp);
+
+  // Clean input: Escape must NOT call preventDefault or stopPropagation so <dialog> can close.
+  const cleanEsc = inp.dispatchEvent({ type: "keydown", key: "Escape" });
+  assert.equal(cleanEsc.defaultPrevented, false);
+  assert.equal(cleanEsc.propagationStopped, false);
+
+  // Dirty input: IME composition Enter/Escape must be ignored.
+  inp.value = "40";
+  inp.dispatchEvent({ type: "input" });
+  const imeEnter = inp.dispatchEvent({ type: "keydown", key: "Enter", isComposing: true });
+  assert.equal(imeEnter.defaultPrevented, false);
+  assert.equal(setCount, 0);
+  const imeEsc = inp.dispatchEvent({ type: "keydown", key: "Escape", keyCode: 229 });
+  assert.equal(imeEsc.defaultPrevented, false);
+  assert.equal(inp.value, "40");
+
+  // Dirty input: non-IME Escape reverts and stops propagation; next Escape propagates.
+  const dirtyEsc = inp.dispatchEvent({ type: "keydown", key: "Escape" });
+  assert.equal(dirtyEsc.defaultPrevented, true);
+  assert.equal(dirtyEsc.propagationStopped, true);
+  assert.equal(inp.value, "25");
+
+  const secondEsc = inp.dispatchEvent({ type: "keydown", key: "Escape" });
+  assert.equal(secondEsc.defaultPrevented, false);
+  assert.equal(secondEsc.propagationStopped, false);
+});
+
+test("General Settings restores focus after in-place row re-render without stealing moved focus", async (t) => {
+  const prevDoc = globalThis.document;
+  const prevSettingsGet = rpc.settingsGet;
+  const prevSettingsSet = rpc.settingsSet;
+
+  const body = new FakeElement("body");
+  globalThis.document = {
+    body,
+    activeElement: null,
+    createElement: (tag) => new FakeElement(tag),
+    createTextNode: (txt) => ({ nodeType: 3, textContent: txt }),
+  };
+
+  let boolVal = "false";
+  let enumVal = "auto";
+  let strVal = "initial";
+  let deferredRefresh = null;
+
+  const makeRows = () => [
+    { label: "Agent", kind: "header" },
+    {
+      key: "sagittarius.autoApprove",
+      label: "Auto Approve",
+      kind: "bool",
+      value: boolVal,
+      defaultValue: "false",
+      mergedValue: boolVal,
+      definedHere: boolVal === "true",
+    },
+    {
+      key: "sagittarius.theme",
+      label: "Theme",
+      kind: "enum",
+      value: enumVal,
+      defaultValue: "auto",
+      mergedValue: enumVal,
+      choices: ["auto", "dark", "light"],
+      definedHere: true,
+    },
+    {
+      key: "sagittarius.customTag",
+      label: "Custom Tag",
+      kind: "string",
+      value: strVal,
+      defaultValue: "",
+      mergedValue: strVal,
+      definedHere: true,
+    },
+  ];
+
+  let ver = 1;
+  rpc.settingsGet = async () => {
+    if (deferredRefresh) {
+      const gate = deferredRefresh;
+      deferredRefresh = null;
+      return gate.promise;
+    }
+    return { version: ver, projectAvailable: false, rows: makeRows() };
+  };
+  rpc.settingsSet = async (params) => {
+    ver += 1;
+    if (params.key === "sagittarius.autoApprove") boolVal = params.value;
+    if (params.key === "sagittarius.theme") enumVal = params.value;
+    if (params.key === "sagittarius.customTag") strVal = params.value;
+    return { version: ver };
+  };
+
+  t.after(() => {
+    globalThis.document = prevDoc;
+    rpc.settingsGet = prevSettingsGet;
+    rpc.settingsSet = prevSettingsSet;
+  });
+
+  const container = new FakeElement("div");
+  body.appendChild(container);
+  await renderGeneralSettingsTab(container, "sess-1");
+
+  // 1. Bool switch: simulates browser dropping focus to body when disabled during RPC.
+  const boolCtrl = container.findAll((n) => n.id === "set-sagittarius-autoApprove").at(0);
+  boolCtrl.focus();
+  boolCtrl.checked = true;
+  boolCtrl.dispatchEvent({ type: "change" });
+  globalThis.document.activeElement = body;
+  await flushMicrotasks();
+  const rebuiltBool = container.findAll((n) => n.id === "set-sagittarius-autoApprove").at(0);
+  assert.notEqual(rebuiltBool, boolCtrl);
+  assert.equal(globalThis.document.activeElement, rebuiltBool);
+  assert.deepEqual(rebuiltBool.lastFocusOpts, { preventScroll: true });
+
+  // 2. Enum select keeps focus across save.
+  const enumCtrl = container.findAll((n) => n.id === "set-sagittarius-theme").at(0);
+  enumCtrl.focus();
+  enumCtrl.value = "dark";
+  enumCtrl.dispatchEvent({ type: "change" });
+  await flushMicrotasks();
+  const rebuiltEnum = container.findAll((n) => n.id === "set-sagittarius-theme").at(0);
+  assert.notEqual(rebuiltEnum, enumCtrl);
+  assert.equal(globalThis.document.activeElement, rebuiltEnum);
+  assert.deepEqual(rebuiltEnum.lastFocusOpts, { preventScroll: true });
+
+  // 3. String input keeps focus across Enter save.
+  const strCtrl = container.findAll((n) => n.id === "set-sagittarius-customTag").at(0);
+  strCtrl.focus();
+  strCtrl.value = "updated";
+  strCtrl.dispatchEvent({ type: "input" });
+  strCtrl.dispatchEvent({ type: "keydown", key: "Enter" });
+  await flushMicrotasks();
+  const rebuiltStr = container.findAll((n) => n.id === "set-sagittarius-customTag").at(0);
+  assert.notEqual(rebuiltStr, strCtrl);
+  assert.equal(globalThis.document.activeElement, rebuiltStr);
+  assert.deepEqual(rebuiltStr.lastFocusOpts, { preventScroll: true });
+
+  // 4. If user tabs away to another control while RPC is in flight, focus must NOT be stolen.
+  const gate = makeDeferred();
+  deferredRefresh = gate;
+  rebuiltBool.focus();
+  rebuiltBool.checked = false;
+  rebuiltBool.dispatchEvent({ type: "change" });
+  await flushMicrotasks(2);
+  rebuiltStr.focus();
+  gate.resolve({ version: ver, projectAvailable: false, rows: makeRows() });
+  await flushMicrotasks();
+  assert.equal(globalThis.document.activeElement, rebuiltStr);
 });
 
 test("dialogs_settings_general.ts adheres to CSP, em-dash, and safe-DOM rules", () => {

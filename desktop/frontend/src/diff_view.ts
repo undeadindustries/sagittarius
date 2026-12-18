@@ -117,7 +117,7 @@ export class DiffView {
       "div",
       {
         className: "sag-diff-scroller",
-        attrs: { role: "region", "aria-label": "File diff" },
+        attrs: { role: "region", "aria-label": "File diff", tabindex: "-1" },
       },
       [this.topSpacer, this.rowsHost, this.bottomSpacer],
     );
@@ -247,6 +247,9 @@ export class DiffView {
     this.topSpacer.style.height = `${win.topPadPx}px`;
     this.bottomSpacer.style.height = `${win.bottomPadPx}px`;
 
+    const activeEl = document.activeElement;
+    const hadFocus = Boolean(activeEl && this.rowsHost.contains(activeEl));
+
     clearNode(this.rowsHost);
     const frag = document.createDocumentFragment();
     if (this.state.viewMode === "split") {
@@ -261,6 +264,10 @@ export class DiffView {
       }
     }
     this.rowsHost.appendChild(frag);
+
+    if (hadFocus && (!document.activeElement || !this.root.contains(document.activeElement))) {
+      this.scroller.focus({ preventScroll: true });
+    }
   }
 
   private renderGapRow(

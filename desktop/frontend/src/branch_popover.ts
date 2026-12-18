@@ -9,7 +9,7 @@ import {
   formatRelativeCommitTime,
   validateBranchNameInput,
 } from "./branch_picker_model.ts";
-import { clearNode, el } from "./dom.ts";
+import { clearNode, el, isIMEComposing } from "./dom.ts";
 import { renderGitBranchIcon } from "./file_icons.ts";
 import { closeRowMenu, shouldCloseMenuOnScroll } from "./rowmenu.ts";
 import type {
@@ -224,6 +224,7 @@ export function openBranchPopover(opts: BranchPopoverOptions): void {
   };
 
   const onKeyDown = (ev: KeyboardEvent): void => {
+    if (isIMEComposing(ev)) return;
     if (ev.key === "Escape") {
       ev.preventDefault();
       ev.stopPropagation();
@@ -576,6 +577,7 @@ export function openBranchPopover(opts: BranchPopoverOptions): void {
         submitBtn.disabled = !v.valid || blocked;
       });
       createInput.addEventListener("keydown", (ev) => {
+        if (isIMEComposing(ev)) return;
         if (ev.key === "Enter") {
           ev.preventDefault();
           triggerCreate();
