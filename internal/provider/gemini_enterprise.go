@@ -1207,6 +1207,7 @@ type enterpriseInlineAttachment struct {
 type enterprisePreparedRequest struct {
 	wire         streamAssistRequest
 	pendingFiles []enterpriseInlineAttachment
+	tools        []ToolDeclaration
 	model        string
 	sysHash      string
 	prefixHash   string
@@ -1308,7 +1309,7 @@ func (g *GeminiEnterpriseGenerator) GenerateContentStream(
 		err = runWithPreOutputRetry(ctx, g.providerID, ch, g.retryBackoffs, func() preOutputAttempt {
 			capturedSession = ""
 			poisonedSession = false
-			res := g.streamOnce(ctx, body, prep.shimActive, ch, &capturedSession, &poisonedSession)
+			res := g.streamOnce(ctx, body, prep.shimActive, prep.tools, ch, &capturedSession, &poisonedSession)
 			res.onTransportRetry = func() { closeIdleConnections(g.client) }
 			return res
 		})
@@ -1396,6 +1397,7 @@ func (g *GeminiEnterpriseGenerator) prepareRequest(req *GenerateRequest) (enterp
 				GenerationSpec: genSpec,
 			},
 			pendingFiles: collectEnterpriseInlineAttachments(deltaMessages),
+			tools:        req.Tools,
 			model:        model,
 			sysHash:      sysHash,
 			prefixHash:   fullPrefixHash,
@@ -1413,6 +1415,7 @@ func (g *GeminiEnterpriseGenerator) prepareRequest(req *GenerateRequest) (enterp
 			GenerationSpec: genSpec,
 		},
 		pendingFiles: collectEnterpriseInlineAttachments(req.Messages),
+		tools:        req.Tools,
 		model:        model,
 		sysHash:      sysHash,
 		prefixHash:   fullPrefixHash,
@@ -1902,6 +1905,7 @@ func (g *GeminiEnterpriseGenerator) streamOnce(
 	ctx context.Context,
 	body []byte,
 	shimActive bool,
+	tools []ToolDeclaration,
 	ch chan<- StreamResponse,
 	capturedSession *string,
 	poisonedSession *bool,
@@ -1952,7 +1956,7 @@ func (g *GeminiEnterpriseGenerator) streamOnce(
 
 	emitted := false
 	emittedNonWhitespaceText := false
-	var filter enterpriseToolStreamFilter
+	filter := newEnterpriseToolStreamFilter(tools)
 	var groundingSources []enterpriseGroundingSource
 	seenSourceKeys := make(map[string]struct{})
 
@@ -2048,7 +2052,18 @@ func (g *GeminiEnterpriseGenerator) streamOnce(
 	var hallucinated bool
 	if shimActive {
 		var trailingProse string
-		trailingProse, toolCalls, hallucinated = filter.finish()
+		var toolCallErr *EnterpriseToolCallError
+		trailingProse, toolCalls, hallucinated, toolCallErr = filter.finish()
+		if toolCallErr != nil {
+			*poisonedSession = true
+			slog.Warn("gemini enterprise rejected unrepairable or truncated tool call",
+				"provider", g.providerID,
+				"tool", toolCallErr.ToolName,
+				"truncated", toolCallErr.Truncated,
+				"err", toolCallErr.Cause,
+			)
+			return preOutputAttempt{emitted: true, err: toolCallErr}
+		}
 		if hallucinated {
 			*poisonedSession = true
 			slog.Warn("gemini enterprise stream truncated hallucinated continuation",
@@ -2343,6 +2358,7 @@ func truncateUTF8Bytes(s string, maxBytes int) string {
 // <sagittarius_tool_result> block instead of stopping after its tool calls.
 // Zero value is ready for use.
 type enterpriseToolStreamFilter struct {
+	schemas          enterpriseToolSchemaIndex
 	inTag            bool
 	sawValidToolCall bool
 	stopped          bool
@@ -2351,6 +2367,13 @@ type enterpriseToolStreamFilter struct {
 	notAtLineStart   bool
 	buf              string
 	parsedCalls      []ToolCall
+	toolCallErr      *EnterpriseToolCallError
+}
+
+func newEnterpriseToolStreamFilter(tools []ToolDeclaration) enterpriseToolStreamFilter {
+	return enterpriseToolStreamFilter{
+		schemas: newEnterpriseToolSchemaIndex(tools),
+	}
 }
 
 func (f *enterpriseToolStreamFilter) emitPreCall(dst *strings.Builder, s string) {
@@ -2384,9 +2407,19 @@ func (f *enterpriseToolStreamFilter) push(delta string) (string, bool) {
 			raw := f.buf[:closeIdx]
 			f.buf = f.buf[closeIdx+len(closeSagittariusToolCallTag):]
 			f.inTag = false
-			if tc, ok := parseEnterpriseToolCallJSON(raw); ok {
+			if tc, parseErr := parseEnterpriseToolCallJSONWithSchema(raw, true, f.schemas); parseErr == nil {
 				f.parsedCalls = append(f.parsedCalls, tc)
 				f.sawValidToolCall = true
+			} else if looksLikeAttemptedToolCallJSON(raw) {
+				f.toolCallErr = &EnterpriseToolCallError{
+					ToolName:  extractAttemptedToolName(raw),
+					Truncated: false,
+					Cause:     parseErr,
+				}
+				f.parsedCalls = nil
+				f.buf = ""
+				f.stopped = true
+				break
 			} else if !f.sawValidToolCall {
 				f.emitPreCall(&safe, openSagittariusToolCallTag+raw+closeSagittariusToolCallTag)
 			} else {
@@ -2515,12 +2548,77 @@ func findHallucinatedBoundaryOutsideStrings(buf string) int {
 	return -1
 }
 
-func (f *enterpriseToolStreamFilter) finish() (string, []ToolCall, bool) {
+func (f *enterpriseToolStreamFilter) finish() (string, []ToolCall, bool, *EnterpriseToolCallError) {
+	if f.toolCallErr != nil {
+		f.buf = ""
+		f.inTag = false
+		return "", nil, false, f.toolCallErr
+	}
 	var trailing string
-	if f.inTag {
-		if tc, ok := parseEnterpriseToolCallJSON(f.buf); ok {
+	for f.inTag {
+		// Odd-quote recovery: if an odd number of unescaped '"' inside a string
+		// caused findClosingToolTagOutsideStrings to miss </sagittarius_tool_call>,
+		// split on the genuine outer closing tag so closed-tag repair can run.
+		if raw, rest, found := splitClosedTagAtEOF(f.buf); found {
+			f.buf = rest
+			f.inTag = false
+			if tc, parseErr := parseEnterpriseToolCallJSONWithSchema(raw, true, f.schemas); parseErr == nil {
+				f.parsedCalls = append(f.parsedCalls, tc)
+				f.sawValidToolCall = true
+				trimmed := strings.TrimSpace(rest)
+				if strings.HasPrefix(trimmed, openSagittariusToolCallTag) {
+					openIdx := strings.Index(rest, openSagittariusToolCallTag)
+					f.buf = rest[openIdx+len(openSagittariusToolCallTag):]
+					f.inTag = true
+					continue
+				}
+				if trimmed != "" {
+					f.hallucinated = true
+				}
+				f.buf = ""
+				break
+			} else if looksLikeAttemptedToolCallJSON(raw) {
+				f.toolCallErr = &EnterpriseToolCallError{
+					ToolName:  extractAttemptedToolName(raw),
+					Truncated: false,
+					Cause:     parseErr,
+				}
+				f.parsedCalls = nil
+				f.buf = ""
+				return "", nil, false, f.toolCallErr
+			} else if !f.sawValidToolCall && !f.stopped {
+				trailing = openSagittariusToolCallTag + raw + closeSagittariusToolCallTag + rest
+				f.buf = ""
+				break
+			} else {
+				f.hallucinated = true
+				f.buf = ""
+				break
+			}
+		}
+
+		// Truly unclosed tag at EOF: allow ONLY strictly valid RFC 8259 JSON
+		// (closed=false disables jsonrepair/quote-repair so a cut-off write_file
+		// can never be auto-closed and write half a file to disk).
+		if tc, parseErr := parseEnterpriseToolCallJSONWithSchema(f.buf, false, f.schemas); parseErr == nil {
 			f.parsedCalls = append(f.parsedCalls, tc)
 			f.sawValidToolCall = true
+		} else if looksLikeAttemptedToolCallJSON(f.buf) {
+			if f.stopped && f.sawValidToolCall {
+				// Already cut short due to a hallucinated continuation after at
+				// least one valid tool call: keep the valid calls and reset chain.
+				f.hallucinated = true
+			} else {
+				f.toolCallErr = &EnterpriseToolCallError{
+					ToolName:  extractAttemptedToolName(f.buf),
+					Truncated: true,
+					Cause:     parseErr,
+				}
+				f.parsedCalls = nil
+				f.buf = ""
+				f.inTag = false
+				return "", nil, false, f.toolCallErr
+			}
 		} else if !f.sawValidToolCall && !f.stopped {
 			trailing = openSagittariusToolCallTag + f.buf
 		} else if strings.TrimSpace(f.buf) != "" {
@@ -2528,7 +2626,9 @@ func (f *enterpriseToolStreamFilter) finish() (string, []ToolCall, bool) {
 		}
 		f.buf = ""
 		f.inTag = false
-	} else if f.buf != "" {
+	}
+
+	if f.buf != "" {
 		if f.sawValidToolCall {
 			if strings.TrimSpace(f.buf) != "" {
 				f.hallucinated = true
@@ -2538,7 +2638,39 @@ func (f *enterpriseToolStreamFilter) finish() (string, []ToolCall, bool) {
 		}
 		f.buf = ""
 	}
-	return trailing, f.parsedCalls, f.hallucinated
+	return trailing, f.parsedCalls, f.hallucinated, nil
+}
+
+// splitClosedTagAtEOF finds an outer </sagittarius_tool_call> closing tag in
+// buf when streaming string tracking got out of sync due to an odd number of
+// unescaped double quotes inside a JSON string. A literal </sagittarius_tool_call>
+// inside a JSON string is followed by JSON characters (such as `\"` or `"`),
+// whereas a genuine outer closing tag is followed by EOF/whitespace, another
+// <sagittarius_tool_call>, or a hallucinated turn boundary.
+func splitClosedTagAtEOF(buf string) (raw, rest string, found bool) {
+	tagLen := len(closeSagittariusToolCallTag)
+	searchFrom := 0
+	for {
+		rel := strings.Index(buf[searchFrom:], closeSagittariusToolCallTag)
+		if rel < 0 {
+			return "", "", false
+		}
+		idx := searchFrom + rel
+		after := buf[idx+tagLen:]
+		trimmedAfter := strings.TrimSpace(after)
+		if trimmedAfter == "" ||
+			strings.HasPrefix(trimmedAfter, openSagittariusToolCallTag) ||
+			startsHallucinatedTurnMarker(trimmedAfter) {
+			return buf[:idx], after, true
+		}
+		searchFrom = idx + tagLen
+	}
+}
+
+func startsHallucinatedTurnMarker(trimmed string) bool {
+	return strings.HasPrefix(trimmed, enterpriseToolResultTagPrefix) ||
+		strings.HasPrefix(trimmed, "[User]") ||
+		strings.HasPrefix(trimmed, "[Assistant]")
 }
 
 func detectPostCallHallucination(buf string) bool {
@@ -2668,126 +2800,6 @@ func longestSuffixMatchingPrefix(s, prefix string) int {
 		}
 	}
 	return 0
-}
-
-type shimToolCallPayload struct {
-	Name      string         `json:"name"`
-	Arguments map[string]any `json:"arguments"`
-	Args      map[string]any `json:"args"`
-}
-
-func decodeEnterpriseToolCallPayload(raw string) (string, map[string]any, bool) {
-	cleaned := strings.TrimSpace(raw)
-	if strings.HasPrefix(cleaned, "```") {
-		if nl := strings.IndexByte(cleaned, '\n'); nl >= 0 {
-			cleaned = strings.TrimSpace(cleaned[nl+1:])
-		}
-		cleaned = strings.TrimSpace(strings.TrimSuffix(cleaned, "```"))
-	}
-	var payload shimToolCallPayload
-	if err := json.Unmarshal([]byte(cleaned), &payload); err != nil {
-		// Fallback for the text-based :streamAssist tool shim: models writing
-		// bash/Python scripts inside JSON strings frequently emit invalid RFC
-		// 8259 escapes (\$ or \') or literal control chars. Repair those inside
-		// JSON strings and retry once.
-		repaired := repairEnterpriseToolJSON(cleaned)
-		if rErr := json.Unmarshal([]byte(repaired), &payload); rErr != nil {
-			return "", nil, false
-		}
-	}
-	name := strings.TrimSpace(payload.Name)
-	if name == "" {
-		return "", nil, false
-	}
-	args := payload.Arguments
-	if args == nil {
-		args = payload.Args
-	}
-	if args == nil {
-		args = map[string]any{}
-	}
-	return name, args, true
-}
-
-func isEnterpriseHexByte(c byte) bool {
-	return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
-}
-
-// repairEnterpriseToolJSON fixes common non-RFC-8259 escapes (such as \$, \',
-// \d, or incomplete \u) and unescaped control characters inside JSON string
-// literals while leaving valid JSON escapes and structural tokens untouched.
-func repairEnterpriseToolJSON(raw string) string {
-	var b strings.Builder
-	b.Grow(len(raw) + 16)
-	inString := false
-	for i := 0; i < len(raw); i++ {
-		ch := raw[i]
-		if !inString {
-			if ch == '"' {
-				inString = true
-			}
-			b.WriteByte(ch)
-			continue
-		}
-		switch ch {
-		case '"':
-			inString = false
-			b.WriteByte(ch)
-		case '\\':
-			if i+1 >= len(raw) {
-				b.WriteString(`\\`)
-				continue
-			}
-			next := raw[i+1]
-			switch next {
-			case '"', '\\', '/', 'b', 'f', 'n', 'r', 't':
-				b.WriteByte('\\')
-				b.WriteByte(next)
-				i++
-			case 'u':
-				if i+5 < len(raw) &&
-					isEnterpriseHexByte(raw[i+2]) &&
-					isEnterpriseHexByte(raw[i+3]) &&
-					isEnterpriseHexByte(raw[i+4]) &&
-					isEnterpriseHexByte(raw[i+5]) {
-					b.WriteString(raw[i : i+6])
-					i += 5
-				} else {
-					b.WriteString(`\\u`)
-					i++
-				}
-			default:
-				b.WriteString(`\\`)
-				b.WriteByte(next)
-				i++
-			}
-		case '\n':
-			b.WriteString(`\n`)
-		case '\r':
-			b.WriteString(`\r`)
-		case '\t':
-			b.WriteString(`\t`)
-		default:
-			if ch < 0x20 {
-				fmt.Fprintf(&b, `\u%04x`, ch)
-			} else {
-				b.WriteByte(ch)
-			}
-		}
-	}
-	return b.String()
-}
-
-func parseEnterpriseToolCallJSON(raw string) (ToolCall, bool) {
-	name, args, ok := decodeEnterpriseToolCallPayload(raw)
-	if !ok {
-		return ToolCall{}, false
-	}
-	return ToolCall{
-		ID:   mintEnterpriseToolCallID(name),
-		Name: name,
-		Args: args,
-	}, true
 }
 
 func sanitizeToolCallIDSegment(name string) string {

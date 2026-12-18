@@ -1501,9 +1501,9 @@ func TestDecodeEnterpriseToolCallPayloadEscapeRepair(t *testing.T) {
 		raw := `{"name":"run_shell_command","arguments":{"command":"python3 - <<'EOF'\nprint(f\"price: \${val:.6f} it\'s ok\")\nEOF"}}`
 		var filter enterpriseToolStreamFilter
 		safe, stopped := filter.push(openSagittariusToolCallTag + raw + closeSagittariusToolCallTag)
-		trailing, calls, hallucinated := filter.finish()
-		if stopped || hallucinated {
-			t.Fatalf("unexpected stop/hallucination: stopped=%v hallucinated=%v", stopped, hallucinated)
+		trailing, calls, hallucinated, toolErr := filter.finish()
+		if stopped || hallucinated || toolErr != nil {
+			t.Fatalf("unexpected stop/hallucination/err: stopped=%v hallucinated=%v err=%v", stopped, hallucinated, toolErr)
 		}
 		if safe != "" || trailing != "" {
 			t.Fatalf("unexpected leaked text: safe=%q trailing=%q", safe, trailing)
@@ -1932,7 +1932,10 @@ func TestGeminiEnterpriseToolStreamFilterHallucinationTruncation(t *testing.T) {
 					break
 				}
 			}
-			trailing, calls, hallucinated := filter.finish()
+			trailing, calls, hallucinated, toolErr := filter.finish()
+			if toolErr != nil {
+				t.Fatalf("unexpected toolCallErr: %v", toolErr)
+			}
 			prose.WriteString(trailing)
 
 			if prose.String() != tc.wantProse {
@@ -2393,5 +2396,378 @@ func TestGeminiEnterpriseHistorySanitizationAndDebugWireAccuracy(t *testing.T) {
 	}
 	if !strings.HasSuffix(wire3.Session, "/s-1") || wire3.Query.Text != "third" {
 		t.Fatalf("pre-turn DebugWireRequest(req3) = %+v, want chained session /s-1 and delta query 'third'", wire3)
+	}
+}
+
+func TestEnterpriseToolRepairPipelineAndAntiTruncation(t *testing.T) {
+	t.Parallel()
+
+	writeFileDecl := ToolDeclaration{
+		Name: "write_file",
+		Parameters: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"file_path": map[string]any{"type": "string"},
+				"content":   map[string]any{"type": "string"},
+			},
+			"required": []string{"file_path", "content"},
+		},
+	}
+	shellDecl := ToolDeclaration{
+		Name: "run_shell_command",
+		Parameters: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"command": map[string]any{"type": "string"},
+			},
+			"required": []string{"command"},
+		},
+	}
+	decls := []ToolDeclaration{writeFileDecl, shellDecl}
+	schemas := newEnterpriseToolSchemaIndex(decls)
+
+	t.Run("recovers Record-425 write_file with unescaped shell flag quotes", func(t *testing.T) {
+		t.Parallel()
+		raw := `{"name":"write_file","arguments":{"content":"# Phase 4 Implementation Plan\n- Creates Cloud Scheduler job (` +
+			"`--location=us-central1 --schedule=\"0 8 * * 5\" --time-zone=\"America/New_York\"`" +
+			`)\n- Runs ` + "`--args=\"--config,config/test.yaml,--inject-forced-test-rows\"`" + `.\n","file_path":"docs/plans/phase-4-cloud-deployment-and-uat.md"}}`
+
+		filter := newEnterpriseToolStreamFilter(decls)
+		safe, stopped := filter.push(openSagittariusToolCallTag + raw + closeSagittariusToolCallTag)
+		trailing, calls, hallucinated, toolErr := filter.finish()
+		if stopped || hallucinated || toolErr != nil {
+			t.Fatalf("stopped=%v hallucinated=%v err=%v", stopped, hallucinated, toolErr)
+		}
+		if safe != "" || trailing != "" {
+			t.Fatalf("unexpected leaked text: safe=%q trailing=%q", safe, trailing)
+		}
+		if len(calls) != 1 || calls[0].Name != "write_file" {
+			t.Fatalf("calls = %+v, want 1 write_file", calls)
+		}
+		if got := calls[0].Args["file_path"]; got != "docs/plans/phase-4-cloud-deployment-and-uat.md" {
+			t.Fatalf("file_path = %q", got)
+		}
+		content, _ := calls[0].Args["content"].(string)
+		if !strings.Contains(content, `--schedule="0 8 * * 5" --time-zone="America/New_York"`) ||
+			!strings.Contains(content, `--args="--config,config/test.yaml,--inject-forced-test-rows"`) {
+			t.Fatalf("repaired content missing quoted shell flags: %q", content)
+		}
+	})
+
+	t.Run("recovers odd number of unescaped quotes across closing tag at EOF", func(t *testing.T) {
+		t.Parallel()
+		// 1 unescaped '"' inside content leaves findClosingToolTagOutsideStrings
+		// inString=true past </sagittarius_tool_call>; finish() must split & repair.
+		raw := `{"name":"write_file","arguments":{"content":"Use flag --note="hello without closing quote\n","file_path":"docs/plans/odd.md"}}`
+
+		filter := newEnterpriseToolStreamFilter(decls)
+		safe, stopped := filter.push(openSagittariusToolCallTag + raw + closeSagittariusToolCallTag)
+		trailing, calls, hallucinated, toolErr := filter.finish()
+		if stopped || hallucinated || toolErr != nil {
+			t.Fatalf("stopped=%v hallucinated=%v err=%v", stopped, hallucinated, toolErr)
+		}
+		if safe != "" || trailing != "" {
+			t.Fatalf("unexpected leaked text: safe=%q trailing=%q", safe, trailing)
+		}
+		if len(calls) != 1 || calls[0].Name != "write_file" {
+			t.Fatalf("calls = %+v, want 1 write_file", calls)
+		}
+		if got := calls[0].Args["file_path"]; got != "docs/plans/odd.md" {
+			t.Fatalf("file_path = %q", got)
+		}
+		content, _ := calls[0].Args["content"].(string)
+		if !strings.Contains(content, `--note="hello without closing quote`) {
+			t.Fatalf("content = %q", content)
+		}
+	})
+
+	t.Run("odd unescaped quote with embedded literal closing tag still finds outer closer", func(t *testing.T) {
+		t.Parallel()
+		raw := `{"name":"write_file","arguments":{"content":"Odd quote " and literal \"</sagittarius_tool_call>\" in docs","file_path":"docs/plans/tag.md"}}`
+		filter := newEnterpriseToolStreamFilter(decls)
+		safe, stopped := filter.push(openSagittariusToolCallTag + raw + closeSagittariusToolCallTag)
+		trailing, calls, hallucinated, toolErr := filter.finish()
+		if stopped || hallucinated || toolErr != nil {
+			t.Fatalf("stopped=%v hallucinated=%v err=%v", stopped, hallucinated, toolErr)
+		}
+		if safe != "" || trailing != "" {
+			t.Fatalf("unexpected leaked text: safe=%q trailing=%q", safe, trailing)
+		}
+		if len(calls) != 1 || calls[0].Args["file_path"] != "docs/plans/tag.md" {
+			t.Fatalf("calls = %+v, want write_file for docs/plans/tag.md", calls)
+		}
+		content, _ := calls[0].Args["content"].(string)
+		if !strings.Contains(content, "</sagittarius_tool_call>") {
+			t.Fatalf("content lost embedded closing tag: %q", content)
+		}
+	})
+
+	t.Run("recovers embedded JSON/YAML quotes inside write_file content via schema-aware fallback", func(t *testing.T) {
+		t.Parallel()
+		raw := `{"name":"write_file","arguments":{"content":"# Config\nExample JSON: {"host": "prod", "port": "443"}, done.\n","file_path":"docs/plans/cfg.md"}}`
+		name, args, repaired, err := decodeEnterpriseToolCallPayloadWithSchema(raw, true, schemas)
+		if err != nil || !repaired || name != "write_file" {
+			t.Fatalf("decode = (%q, %+v, repaired=%v, err=%v)", name, args, repaired, err)
+		}
+		if args["file_path"] != "docs/plans/cfg.md" {
+			t.Fatalf("file_path = %v", args["file_path"])
+		}
+		content, _ := args["content"].(string)
+		if !strings.Contains(content, `{"host": "prod", "port": "443"}`) {
+			t.Fatalf("content = %q", content)
+		}
+	})
+
+	t.Run("repairs trailing commas, Python literals, and combined shell escapes plus quotes", func(t *testing.T) {
+		t.Parallel()
+		cases := []struct {
+			name     string
+			raw      string
+			wantTool string
+			check    func(t *testing.T, args map[string]any)
+		}{
+			{
+				name:     "trailing comma",
+				raw:      `{"name":"run_shell_command","arguments":{"command":"git status",},}`,
+				wantTool: "run_shell_command",
+				check: func(t *testing.T, args map[string]any) {
+					if args["command"] != "git status" {
+						t.Fatalf("command = %v", args["command"])
+					}
+				},
+			},
+			{
+				name:     "combined shell dollar escape and unescaped quotes",
+				raw:      `{"name":"run_shell_command","arguments":{"command":"echo \${HOME} --flag="ok""}}`,
+				wantTool: "run_shell_command",
+				check: func(t *testing.T, args map[string]any) {
+					cmd, _ := args["command"].(string)
+					if !strings.Contains(cmd, `\${HOME}`) || !strings.Contains(cmd, `--flag="ok"`) {
+						t.Fatalf("command = %q", cmd)
+					}
+				},
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				name, args, repaired, err := decodeEnterpriseToolCallPayloadWithSchema(tc.raw, true, schemas)
+				if err != nil || !repaired || name != tc.wantTool {
+					t.Fatalf("decode = (%q, %+v, repaired=%v, err=%v)", name, args, repaired, err)
+				}
+				tc.check(t, args)
+			})
+		}
+	})
+
+	t.Run("CRITICAL anti-truncation: unclosed cut-off write_file NEVER auto-closes or executes", func(t *testing.T) {
+		t.Parallel()
+		// Cut off mid-content with no </sagittarius_tool_call> closing tag.
+		truncated := openSagittariusToolCallTag + `{"name":"write_file","arguments":{"file_path":"docs/plans/half.md","content":"# Phase 4\nHalf written plan`
+		filter := newEnterpriseToolStreamFilter(decls)
+		safe, stopped := filter.push(truncated)
+		trailing, calls, _, toolErr := filter.finish()
+		if stopped {
+			t.Fatal("truncated tag should wait until EOF before failing")
+		}
+		if safe != "" || trailing != "" {
+			t.Fatalf("must not leak raw truncated tool call into text: safe=%q trailing=%q", safe, trailing)
+		}
+		if len(calls) != 0 {
+			t.Fatalf("CRITICAL: truncated write_file must NEVER execute, got calls=%+v", calls)
+		}
+		if toolErr == nil || !toolErr.Truncated || toolErr.ToolName != "write_file" {
+			t.Fatalf("toolErr = %+v, want Truncated=true ToolName=write_file", toolErr)
+		}
+		msg := toolErr.Error()
+		if !strings.Contains(msg, "partial changes") || !strings.Contains(msg, "Ask mode") {
+			t.Fatalf("error message missing safety/Ask-mode guidance: %q", msg)
+		}
+	})
+
+	t.Run("unrepairable closed tool call fails closed with schema validation and does not leak raw JSON", func(t *testing.T) {
+		t.Parallel()
+		bad := openSagittariusToolCallTag + `{"name":"run_shell_command","arguments":{not valid json}` + closeSagittariusToolCallTag
+		filter := newEnterpriseToolStreamFilter(decls)
+		safe, stopped := filter.push(bad)
+		trailing, calls, _, toolErr := filter.finish()
+		if !stopped {
+			t.Fatal("expected filter to stop immediately on unrepairable closed JSON tool call")
+		}
+		if safe != "" || trailing != "" {
+			t.Fatalf("must not leak raw malformed tool call: safe=%q trailing=%q", safe, trailing)
+		}
+		if len(calls) != 0 {
+			t.Fatalf("unexpected tool calls: %+v", calls)
+		}
+		if toolErr == nil || toolErr.Truncated || toolErr.ToolName != "run_shell_command" {
+			t.Fatalf("toolErr = %+v, want Truncated=false ToolName=run_shell_command", toolErr)
+		}
+		if !strings.Contains(toolErr.Error(), "Ask mode") {
+			t.Fatalf("error message missing Ask-mode guidance: %q", toolErr.Error())
+		}
+	})
+
+	t.Run("second tool call truncated aborts entire round so first write does not partially land", func(t *testing.T) {
+		t.Parallel()
+		stream := openSagittariusToolCallTag + `{"name":"write_file","arguments":{"file_path":"a.md","content":"full"}}` + closeSagittariusToolCallTag + "\n" +
+			openSagittariusToolCallTag + `{"name":"write_file","arguments":{"file_path":"b.md","content":"half`
+		filter := newEnterpriseToolStreamFilter(decls)
+		_, _ = filter.push(stream)
+		_, calls, _, toolErr := filter.finish()
+		if len(calls) != 0 {
+			t.Fatalf("expected zero calls when second call is truncated, got %+v", calls)
+		}
+		if toolErr == nil || !toolErr.Truncated {
+			t.Fatalf("toolErr = %+v, want Truncated=true", toolErr)
+		}
+	})
+}
+
+func TestGeminiEnterpriseStreamRejectsTruncatedAndResetsChain(t *testing.T) {
+	t.Parallel()
+
+	var (
+		mu       sync.Mutex
+		requests []streamAssistRequest
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req streamAssistRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		mu.Lock()
+		requests = append(requests, req)
+		turn := len(requests)
+		mu.Unlock()
+
+		w.Header().Set("Content-Type", "application/json")
+		switch turn {
+		case 1:
+			// Clean turn establishes a server-side session chain.
+			_, _ = w.Write([]byte(`[{"sessionInfo":{"session":"projects/p/locations/global/collections/default_collection/engines/e/sessions/s-good"},"answer":{"state":"SUCCEEDED","replies":[{"groundedContent":{"content":{"text":"Ready."}}}]}}]`))
+		case 2:
+			// Truncated write_file tool call (cut off mid-content, no closing tag).
+			payload, _ := json.Marshal(streamAssistResponse{
+				SessionInfo: &streamAssistSessionInfo{Session: "projects/p/locations/global/collections/default_collection/engines/e/sessions/s-good"},
+				Answer: &streamAssistAnswer{
+					State: "SUCCEEDED",
+					Replies: []streamAssistReply{{
+						GroundedContent: &streamAssistGroundedContent{
+							Content: &streamAssistContent{
+								Text: openSagittariusToolCallTag + `{"name":"write_file","arguments":{"file_path":"docs/plans/p4.md","content":"# Half plan`,
+							},
+						},
+					}},
+				},
+			})
+			_, _ = w.Write([]byte("[" + string(payload) + "]"))
+		default:
+			// Next turn must arrive with Session == "" (fresh bootstrap after chain reset).
+			_, _ = w.Write([]byte(`[{"sessionInfo":{"session":"projects/p/locations/global/collections/default_collection/engines/e/sessions/s-fresh"},"answer":{"state":"SUCCEEDED","replies":[{"groundedContent":{"content":{"text":"Recovered."}}}]}}]`))
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	gen, err := NewGeminiEnterpriseGenerator(context.Background(), GeminiEnterpriseConfig{
+		Connection: GeminiEnterpriseConnection{
+			Project:    "p",
+			Location:   "global",
+			Collection: "default_collection",
+			Engine:     "e",
+			Assistant:  "default_assistant",
+			BaseURL:    srv.URL,
+		},
+		HTTPClient:   srv.Client(),
+		ToolsEnabled: true,
+	})
+	if err != nil {
+		t.Fatalf("NewGeminiEnterpriseGenerator: %v", err)
+	}
+
+	tools := []ToolDeclaration{{
+		Name: "write_file",
+		Parameters: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"file_path": map[string]any{"type": "string"},
+				"content":   map[string]any{"type": "string"},
+			},
+			"required": []string{"file_path", "content"},
+		},
+	}}
+
+	// Turn 1: establishes session s-good.
+	u1 := Message{Role: RoleUser, Parts: []Part{{Text: "hello"}}}
+	ch1, err := gen.GenerateContentStream(context.Background(), &GenerateRequest{
+		SystemInstruction: "Sys.",
+		Tools:             tools,
+		Messages:          []Message{u1},
+	})
+	if err != nil {
+		t.Fatalf("Turn 1: %v", err)
+	}
+	for sr := range ch1 {
+		if sr.Error != nil {
+			t.Fatalf("Turn 1 error: %v", sr.Error)
+		}
+	}
+
+	// Turn 2: truncated write_file must return *EnterpriseToolCallError, emit zero
+	// tool calls and zero leaked text, and NOT be retried by transport backoff.
+	m1 := Message{Role: RoleModel, Provider: string(config.BuiltInGeminiEnterprise), Parts: []Part{{Text: "Ready."}}}
+	u2 := Message{Role: RoleUser, Parts: []Part{{Text: "write plan"}}}
+	ch2, err := gen.GenerateContentStream(context.Background(), &GenerateRequest{
+		SystemInstruction: "Sys.",
+		Tools:             tools,
+		Messages:          []Message{u1, m1, u2},
+	})
+	if err != nil {
+		t.Fatalf("Turn 2: %v", err)
+	}
+	var gotErr error
+	var leakedText strings.Builder
+	var leakedCalls []ToolCall
+	for sr := range ch2 {
+		leakedText.WriteString(sr.TextDelta)
+		leakedCalls = append(leakedCalls, sr.ToolCalls...)
+		if sr.Error != nil {
+			gotErr = sr.Error
+		}
+	}
+	if leakedText.Len() != 0 || len(leakedCalls) != 0 {
+		t.Fatalf("Turn 2 leaked text=%q calls=%+v", leakedText.String(), leakedCalls)
+	}
+	var tcErr *EnterpriseToolCallError
+	if !errors.As(gotErr, &tcErr) || !tcErr.Truncated || tcErr.ToolName != "write_file" {
+		t.Fatalf("Turn 2 err = %v, want *EnterpriseToolCallError{Truncated:true, ToolName:write_file}", gotErr)
+	}
+
+	// Turn 3: chain must have been reset (Session == "") so server does not retain
+	// the truncated turn.
+	ch3, err := gen.GenerateContentStream(context.Background(), &GenerateRequest{
+		SystemInstruction: "Sys.",
+		Tools:             tools,
+		Messages:          []Message{u1, m1, u2},
+	})
+	if err != nil {
+		t.Fatalf("Turn 3: %v", err)
+	}
+	for sr := range ch3 {
+		if sr.Error != nil {
+			t.Fatalf("Turn 3 error: %v", sr.Error)
+		}
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(requests) != 3 {
+		t.Fatalf("total HTTP requests = %d, want 3 (no retry on malformed tool call)", len(requests))
+	}
+	if !strings.HasSuffix(requests[1].Session, "/s-good") {
+		t.Fatalf("Turn 2 session = %q, want /s-good", requests[1].Session)
+	}
+	if requests[2].Session != "" {
+		t.Fatalf("Turn 3 session = %q, want empty (fresh bootstrap after chain reset)", requests[2].Session)
 	}
 }
