@@ -449,6 +449,7 @@ func (t *shellTool) captureJobs(jobsPath, command, logPath string) {
 	if err != nil {
 		return
 	}
+	seen := make(map[int]struct{})
 	for _, line := range strings.Split(string(data), "\n") {
 		line = strings.TrimSpace(line)
 		if line == "" {
@@ -456,6 +457,10 @@ func (t *shellTool) captureJobs(jobsPath, command, logPath string) {
 		}
 		var pid int
 		if _, err := fmt.Sscanf(line, "%d", &pid); err == nil && pid > 0 {
+			if _, dup := seen[pid]; dup {
+				continue
+			}
+			seen[pid] = struct{}{}
 			t.bgMgr.Register(pid, 0, command+" (& child)", logPath)
 		}
 	}

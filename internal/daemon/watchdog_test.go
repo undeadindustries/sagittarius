@@ -363,7 +363,12 @@ func TestWatchdogIdleExitWaitsForBackgroundProcesses(t *testing.T) {
 		t.Fatalf("SessionNew: %v", err)
 	}
 	turnDone := make(chan struct{}, 1)
+	var eventsMu sync.Mutex
+	var events []protocol.Event
 	unsub := cli.SubscribeSession(sess.SessionID, func(ev protocol.Event) {
+		eventsMu.Lock()
+		events = append(events, ev)
+		eventsMu.Unlock()
 		if ev.Type == protocol.EventTurnDone {
 			select {
 			case turnDone <- struct{}{}:
@@ -388,7 +393,10 @@ func TestWatchdogIdleExitWaitsForBackgroundProcesses(t *testing.T) {
 
 	bg, err := cli.BgProcList(ctx, sess.SessionID)
 	if err != nil || len(bg.Processes) == 0 {
-		t.Fatalf("expected tracked background process, got %+v err=%v", bg, err)
+		eventsMu.Lock()
+		snapshot := append([]protocol.Event(nil), events...)
+		eventsMu.Unlock()
+		t.Fatalf("expected tracked background process, got %+v err=%v events=%+v", bg, err, snapshot)
 	}
 	pid := bg.Processes[0].PID
 	t.Cleanup(func() {

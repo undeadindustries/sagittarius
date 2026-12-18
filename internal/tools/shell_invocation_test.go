@@ -85,7 +85,7 @@ func TestPosixShellInvocationUnchanged(t *testing.T) {
 	if inv.Path != "bash" {
 		t.Fatalf("Path = %q, want bash", inv.Path)
 	}
-	want := []string{"-c", `trap 'jobs -p > "/tmp/jobs"' EXIT; echo hi`}
+	want := []string{"-c", `trap 'set +eu; { jobs -p; [ -n "$!" ] && kill -0 "$!" 2>/dev/null && printf "%s\n" "$!"; } > "/tmp/jobs"' EXIT; echo hi`}
 	if !slices.Equal(inv.Args, want) {
 		t.Fatalf("Args = %q, want %q", inv.Args, want)
 	}

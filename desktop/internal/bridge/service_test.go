@@ -107,7 +107,7 @@ func TestBridgeNotificationGatingAndApprovalLifecycle(t *testing.T) {
 	t.Parallel()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
+	t.Cleanup(cancel)
 
 	c1, c2 := net.Pipe()
 	serverConn := jsonrpc.New(c1)
@@ -145,8 +145,18 @@ func TestBridgeNotificationGatingAndApprovalLifecycle(t *testing.T) {
 		t.Fatalf("Notify(interaction_request): %v", err)
 	}
 
+	// Wait for both pending approval registration and async notification
+	// delivery: handleDaemonLifecycleEvent updates pendingApprovals before
+	// invoking maybeNotifyInteraction.
 	deadline := time.Now().Add(2 * time.Second)
-	for svc.PendingApprovalCount() != 1 && time.Now().Before(deadline) {
+	for time.Now().Before(deadline) {
+		host.mu.Lock()
+		n := len(host.notifications)
+		a := host.attentionCalls
+		host.mu.Unlock()
+		if svc.PendingApprovalCount() == 1 && n == 1 && a == 1 {
+			break
+		}
 		time.Sleep(10 * time.Millisecond)
 	}
 	if got := svc.PendingApprovalCount(); got != 1 {
@@ -272,7 +282,7 @@ func TestBridgeSurfacesNotificationAuthAndSendErrorsOnce(t *testing.T) {
 	t.Run("send failure still bounces dock and emits warning once", func(t *testing.T) {
 		t.Parallel()
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
+		t.Cleanup(cancel)
 
 		c1, c2 := net.Pipe()
 		serverConn := jsonrpc.New(c1)
@@ -307,7 +317,14 @@ func TestBridgeSurfacesNotificationAuthAndSendErrorsOnce(t *testing.T) {
 		}
 
 		deadline := time.Now().Add(2 * time.Second)
-		for svc.PendingApprovalCount() != 2 && time.Now().Before(deadline) {
+		for time.Now().Before(deadline) {
+			host.mu.Lock()
+			att := host.attentionCalls
+			warn := slices.Contains(host.events, bridge.EventNotificationWarning)
+			host.mu.Unlock()
+			if svc.PendingApprovalCount() == 2 && att == 2 && warn {
+				break
+			}
 			time.Sleep(10 * time.Millisecond)
 		}
 		if got := svc.PendingApprovalCount(); got != 2 {
@@ -415,7 +432,7 @@ func TestOpsInvokeBroadcastsListsChanged(t *testing.T) {
 			t.Parallel()
 
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			defer cancel()
+			t.Cleanup(cancel)
 
 			c1, c2 := net.Pipe()
 			sc := jsonrpc.New(c1)

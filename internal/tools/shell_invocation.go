@@ -66,11 +66,14 @@ func hostTargetOS(h Host) string {
 
 // posixShellInvocation wraps command so bash records the PIDs of any jobs it
 // left running into jobsPath on exit; captureJobs registers them with the
-// background-process manager.
+// background-process manager. In non-interactive bash (`bash -c`, job control
+// off), `jobs -p` inside an EXIT trap can miss the last asynchronous `&` job on
+// some Linux bash builds, so the trap also records `$!` when still alive; `set
+// +eu` prevents a user's `set -u` from failing when `$!` is unset.
 func posixShellInvocation(command, jobsPath string) shellInvocation {
 	return shellInvocation{
 		Path: "bash",
-		Args: []string{"-c", fmt.Sprintf(`trap 'jobs -p > %q' EXIT; %s`, jobsPath, command)},
+		Args: []string{"-c", fmt.Sprintf(`trap 'set +eu; { jobs -p; [ -n "$!" ] && kill -0 "$!" 2>/dev/null && printf "%%s\n" "$!"; } > %q' EXIT; %s`, jobsPath, command)},
 	}
 }
 

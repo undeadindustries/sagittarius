@@ -122,7 +122,7 @@ func TestMultiWindowSeparateConnectionsAndCloseIsolation(t *testing.T) {
 	var serverConns []*jsonrpc.Conn
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
+	t.Cleanup(cancel)
 
 	svc := bridge.New(bridge.LaunchFlags{}, "test")
 	host := newMultiWindowMockHost()
@@ -141,6 +141,7 @@ func TestMultiWindowSeparateConnectionsAndCloseIsolation(t *testing.T) {
 			}, nil
 		})
 		go func() { _ = sc.Serve(ctx) }()
+		t.Cleanup(func() { _ = sc.Close() })
 
 		srvMu.Lock()
 		serverConns = append(serverConns, sc)
@@ -148,6 +149,7 @@ func TestMultiWindowSeparateConnectionsAndCloseIsolation(t *testing.T) {
 
 		cli := client.New(c2)
 		go func() { _ = cli.Serve(ctx) }()
+		t.Cleanup(func() { _ = cli.Close() })
 		return cli, &protocol.InitializeResult{ProtocolVersion: protocol.ProtocolVersion}, nil
 	}, nil)
 
