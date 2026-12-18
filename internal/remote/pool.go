@@ -169,6 +169,33 @@ func (p *Pool) EvictWorkspace(hostID, root string) {
 	}
 }
 
+// EvictHost closes and removes all pooled connections for hostID across every
+// workspace and runAsUser so editing or removing a host profile stops any
+// active watchHost or reconnectLoop goroutines before stale credentials or
+// endpoints can be redialed.
+func (p *Pool) EvictHost(hostID string) {
+	if p == nil {
+		return
+	}
+	id := strings.TrimSpace(hostID)
+	if id == "" {
+		return
+	}
+	p.mu.Lock()
+	var evicted []*poolEntry
+	for k, e := range p.entries {
+		if e.hostID == id {
+			evicted = append(evicted, e)
+			delete(p.entries, k)
+		}
+	}
+	p.mu.Unlock()
+
+	for _, e := range evicted {
+		e.shutdown()
+	}
+}
+
 // HostSnapshot returns the deterministic aggregate state for every active or
 // cached host ID, prioritizing degraded/reconnecting states over ready/idle
 // ones and breaking ties by workspace root so map iteration order never leaks.
@@ -442,6 +469,17 @@ func (e *poolEntry) ensureConnected(ctx context.Context) (*toolhost.RemoteHost, 
 
 	e.mu.Lock()
 	e.reconnecting = false
+	if e.closed {
+		e.cond.Broadcast()
+		e.mu.Unlock()
+		if rh != nil {
+			_ = rh.Close()
+		}
+		if st != nil {
+			_ = st.Close()
+		}
+		return nil, toolhost.ErrHostUnavailable
+	}
 	if err != nil {
 		e.state = StateDown
 		e.lastErr = err.Error()

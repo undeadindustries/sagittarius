@@ -29,11 +29,13 @@ import {
   addSshHostOption,
   extractPermissionDeniedInfo,
   formatRemoteHostTarget,
+  RemoteSkewCancelled,
   remotePathSource,
   renderInlineAddHostForm,
   renderInlineRemoteFolderPicker,
   renderRemoteBrowseBody,
   renderRemoteHostsBody,
+  runWithRemoteBinaryCheck,
 } from "./dialogs_remote.ts";
 import { btn, clearNode, el, formatError, setTextIfChanged, shortPath } from "./dom.ts";
 import {
@@ -1670,6 +1672,10 @@ export class DialogController {
             selectHost(id);
             pathInp.focus();
           },
+          onNotice: (msg) => {
+            showNotice(msg);
+            ws.showToast?.(msg);
+          },
           onSaved: async (saved) => {
             await ws.refreshLists();
             hosts = ws.getRemoteHosts();
@@ -1735,6 +1741,17 @@ export class DialogController {
     });
     gitCb.checked = true;
     const errBox = el("div");
+    const showNotice = (msg: string): void => {
+      clearNode(errBox);
+      if (!msg) return;
+      errBox.appendChild(
+        el("div", {
+          className: "alert alert-info py-2 small",
+          attrs: { role: "status" },
+          text: msg,
+        }),
+      );
+    };
     const showError = (msg: string, err?: unknown, targetPath = "", hostId = ""): void => {
       clearNode(errBox);
       const perm = err !== undefined ? extractPermissionDeniedInfo(err) : null;
@@ -1810,14 +1827,26 @@ export class DialogController {
       let resolvedTarget = raw;
       try {
         resolvedTarget = await resolvePath(raw, chosenHost);
-        const proj = await rpc.projectCreate(resolvedTarget, gitCb.checked, chosenHost);
+        const proj = chosenHost
+          ? await runWithRemoteBinaryCheck(
+              ws,
+              () => rpc.projectCreate(resolvedTarget, gitCb.checked, chosenHost),
+              {
+                onStatus: (label) => {
+                  createBtn.textContent = label;
+                },
+              },
+            )
+          : await rpc.projectCreate(resolvedTarget, gitCb.checked, chosenHost);
         this.close();
         await ws.openAndSelectProject(proj.root, proj.hostId ?? chosenHost);
       } catch (e) {
+        if (e instanceof RemoteSkewCancelled) return;
         showError(formatError(e), e, resolvedTarget, chosenHost);
       } finally {
         creating = false;
         createBtn.disabled = false;
+        createBtn.textContent = "Create & Open Workspace";
       }
     };
     // Registered after the autocomplete, so an Enter that accepted a

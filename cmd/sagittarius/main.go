@@ -1193,20 +1193,22 @@ func runInteractive(screenReader bool, debug bool, opts runnerOptions) int {
 		}
 	}
 
+	resolvedChat := config.ResolveGoogleChat(docs.Global, docs.Project)
 	app := agent.NewApp(agent.AppConfig{
-		Runner:            runner,
-		Runtime:           runtime,
-		ProviderLabel:     providerLabel,
-		Model:             runner.Model(),
-		Loader:            docs.Loader(),
-		Settings:          docs.Global,
-		Documents:         docs,
-		SessionID:         sessID,
-		BaseProviderID:    baseProviderID,
-		RuntimeProviderID: runtimeProviderID,
-		ScreenReader:      screenReader,
-		RemoteHostState:   opts.remoteStateFn,
-		RunAsUser:         opts.runAsUser,
+		Runner:                 runner,
+		Runtime:                runtime,
+		ProviderLabel:          providerLabel,
+		Model:                  runner.Model(),
+		Loader:                 docs.Loader(),
+		Settings:               docs.Global,
+		Documents:              docs,
+		SessionID:              sessID,
+		BaseProviderID:         baseProviderID,
+		RuntimeProviderID:      runtimeProviderID,
+		ScreenReader:           screenReader,
+		RemoteHostState:        opts.remoteStateFn,
+		RunAsUser:              opts.runAsUser,
+		DisableInteractiveSudo: opts.googleChat || resolvedChat.Enabled,
 	})
 
 	var notice string
@@ -1267,7 +1269,6 @@ func runInteractive(screenReader bool, debug bool, opts runnerOptions) int {
 		InitialScrollback:         historyToScrollback(runner.History()),
 	})
 
-	resolvedChat := config.ResolveGoogleChat(docs.Global, docs.Project)
 	if opts.googleChat || resolvedChat.Enabled {
 		if opts.approvalMode == agent.ApprovalYolo {
 			fmt.Fprintln(os.Stderr, "sagittarius: yolo approval (--yolo or --approval-mode=yolo) is refused when Google Chat is enabled (interactive approval cards required for remote safety)")

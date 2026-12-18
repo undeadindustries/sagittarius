@@ -411,3 +411,210 @@ func TestProvisionGzipMissingExit43FallsBackToRawUpload(t *testing.T) {
 		t.Fatalf("installed binary mismatch after raw fallback")
 	}
 }
+
+func TestProvision_DownloadTimeoutFlagsStderrFallbackAndExpiredCtx(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX shell fake ssh test")
+	}
+
+	validArchive := buildFakeReleaseArchive(t, "v0.30.2")
+	sum := sha256.Sum256(validArchive)
+	validHash := hex.EncodeToString(sum[:])
+	assetName := selfupdate.AssetName("v0.30.2", runtime.GOOS, runtime.GOARCH)
+	checksumsBody := fmt.Sprintf("%s  %s\n", validHash, assetName)
+
+	var clientHits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		clientHits.Add(1)
+		switch r.URL.Path {
+		case "/v0.30.2/checksums.txt":
+			_, _ = w.Write([]byte(checksumsBody))
+		case "/v0.30.2/" + assetName:
+			_, _ = w.Write(validArchive)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	symlinkTools := func(t *testing.T, dir string, exclude ...string) {
+		t.Helper()
+		skip := make(map[string]bool, len(exclude))
+		for _, e := range exclude {
+			skip[e] = true
+		}
+		for _, tool := range []string{"sh", "uname", "awk", "tr", "cat", "mkdir", "chmod", "mv", "rm", "cp", "mktemp", "tar", "gzip", "gunzip", "sha256sum", "shasum", "printf", "sleep"} {
+			if skip[tool] {
+				continue
+			}
+			for _, pdir := range filepath.SplitList(os.Getenv("PATH")) {
+				cand := filepath.Join(pdir, tool)
+				if st, err := os.Stat(cand); err == nil && !st.IsDir() {
+					_ = os.Symlink(cand, filepath.Join(dir, tool))
+					break
+				}
+			}
+		}
+	}
+
+	t.Run("curl timeout flags and checksum stderr falls back to client upload", func(t *testing.T) {
+		remoteHome := t.TempDir()
+		binDir := t.TempDir()
+		symlinkTools(t, binDir, "curl", "wget")
+		argsLog := filepath.Join(t.TempDir(), "curl-args.txt")
+		fakeCurl := fmt.Sprintf("#!/bin/sh\necho \"$*\" >> %q\necho 'curl: (28) Connection timed out fetching checksums.txt' >&2\nexit 28\n", argsLog)
+		if err := os.WriteFile(filepath.Join(binDir, "curl"), []byte(fakeCurl), 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		sshBin := writeBareFakeSSH(t, t.TempDir(), remoteHome)
+		res, err := remote.Provision(t.Context(), remote.ProvisionOptions{
+			Profile:        config.RemoteHostProfile{SSH: "devbox"},
+			Confirm:        true,
+			ClientVersion:  "v0.30.2",
+			ReleaseBaseURL: srv.URL,
+			CacheDir:       t.TempDir(),
+			SSHBinary:      sshBin,
+			ControlDir:     t.TempDir(),
+			BaseEnv:        []string{"PATH=" + binDir, "HOME=" + remoteHome},
+		})
+		if err != nil {
+			t.Fatalf("Provision with no-NAT curl failure: %v", err)
+		}
+		if !res.OK || res.Method != "upload-cached-release" {
+			t.Fatalf("Provision result = %+v, want Method=upload-cached-release", res)
+		}
+		gotArgs, err := os.ReadFile(argsLog)
+		if err != nil {
+			t.Fatalf("read curl args log: %v", err)
+		}
+		for _, flag := range []string{"--connect-timeout 5", "--max-time 60", "--retry 1", "--retry-max-time 15"} {
+			if !strings.Contains(string(gotArgs), flag) {
+				t.Fatalf("curl args %q missing expected flag %q", string(gotArgs), flag)
+			}
+		}
+	})
+
+	t.Run("wget timeout flags and checksum stderr falls back to client upload", func(t *testing.T) {
+		remoteHome := t.TempDir()
+		binDir := t.TempDir()
+		symlinkTools(t, binDir, "curl", "wget")
+		argsLog := filepath.Join(t.TempDir(), "wget-args.txt")
+		fakeWget := fmt.Sprintf("#!/bin/sh\necho \"$*\" >> %q\necho 'wget: unable to resolve checksums.txt' >&2\nexit 4\n", argsLog)
+		if err := os.WriteFile(filepath.Join(binDir, "wget"), []byte(fakeWget), 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		sshBin := writeBareFakeSSH(t, t.TempDir(), remoteHome)
+		res, err := remote.Provision(t.Context(), remote.ProvisionOptions{
+			Profile:        config.RemoteHostProfile{SSH: "devbox"},
+			Confirm:        true,
+			ClientVersion:  "v0.30.2",
+			ReleaseBaseURL: srv.URL,
+			CacheDir:       t.TempDir(),
+			SSHBinary:      sshBin,
+			ControlDir:     t.TempDir(),
+			BaseEnv:        []string{"PATH=" + binDir, "HOME=" + remoteHome},
+		})
+		if err != nil {
+			t.Fatalf("Provision with no-NAT wget failure: %v", err)
+		}
+		if !res.OK || res.Method != "upload-cached-release" {
+			t.Fatalf("Provision result = %+v, want Method=upload-cached-release", res)
+		}
+		gotArgs, err := os.ReadFile(argsLog)
+		if err != nil {
+			t.Fatalf("read wget args log: %v", err)
+		}
+		for _, flag := range []string{"--dns-timeout=5", "--connect-timeout=5", "--read-timeout=30", "--tries=1"} {
+			if !strings.Contains(string(gotArgs), flag) {
+				t.Fatalf("wget args %q missing expected flag %q", string(gotArgs), flag)
+			}
+		}
+	})
+
+	t.Run("exit 42 returns ErrChecksumMismatch without upload fallback", func(t *testing.T) {
+		remoteHome := t.TempDir()
+		binDir := t.TempDir()
+		symlinkTools(t, binDir, "curl", "wget")
+		// Host curl serves an empty checksums.txt so the script exits 42.
+		fakeCurl := "#!/bin/sh\nout=''\nwhile [ $# -gt 0 ]; do\n  if [ \"$1\" = \"-o\" ]; then shift; out=\"$1\"; fi\n  shift\ndone\n: > \"$out\"\n"
+		if err := os.WriteFile(filepath.Join(binDir, "curl"), []byte(fakeCurl), 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		hitsBefore := clientHits.Load()
+		sshBin := writeBareFakeSSH(t, t.TempDir(), remoteHome)
+		_, err := remote.Provision(t.Context(), remote.ProvisionOptions{
+			Profile:        config.RemoteHostProfile{SSH: "devbox"},
+			Confirm:        true,
+			ClientVersion:  "v0.30.2",
+			ReleaseBaseURL: srv.URL,
+			CacheDir:       t.TempDir(),
+			SSHBinary:      sshBin,
+			ControlDir:     t.TempDir(),
+			BaseEnv:        []string{"PATH=" + binDir, "HOME=" + remoteHome},
+		})
+		if !errors.Is(err, remote.ErrChecksumMismatch) {
+			t.Fatalf("err = %v, want ErrChecksumMismatch", err)
+		}
+		if clientHits.Load() != hitsBefore {
+			t.Fatalf("expected no client upload fallback after exit 42, saw %d HTTP hits", clientHits.Load()-hitsBefore)
+		}
+	})
+
+	t.Run("expired context after host download aborts without client upload", func(t *testing.T) {
+		remoteHome := t.TempDir()
+		binDir := t.TempDir()
+		symlinkTools(t, binDir, "curl", "wget")
+		startedMarker := filepath.Join(t.TempDir(), "curl-started")
+		// Host curl signals that download-on-host has started, then hangs until
+		// the caller cancels ctx.
+		fakeCurl := fmt.Sprintf("#!/bin/sh\n: > %q\nexec sleep 30\n", startedMarker)
+		if err := os.WriteFile(filepath.Join(binDir, "curl"), []byte(fakeCurl), 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		hitsBefore := clientHits.Load()
+		sshBin := writeBareFakeSSH(t, t.TempDir(), remoteHome)
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+
+		doneWatcher := make(chan struct{})
+		go func() {
+			defer close(doneWatcher)
+			ticker := time.NewTicker(10 * time.Millisecond)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case <-ticker.C:
+					if _, err := os.Stat(startedMarker); err == nil {
+						cancel()
+						return
+					}
+				}
+			}
+		}()
+
+		_, err := remote.Provision(ctx, remote.ProvisionOptions{
+			Profile:        config.RemoteHostProfile{SSH: "devbox"},
+			Confirm:        true,
+			ClientVersion:  "v0.30.2",
+			ReleaseBaseURL: srv.URL,
+			CacheDir:       t.TempDir(),
+			SSHBinary:      sshBin,
+			ControlDir:     t.TempDir(),
+			BaseEnv:        []string{"PATH=" + binDir, "HOME=" + remoteHome},
+		})
+		cancel()
+		<-doneWatcher
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("err = %v, want context.Canceled", err)
+		}
+		if clientHits.Load() != hitsBefore {
+			t.Fatalf("expected no client upload fallback after ctx cancel, saw %d HTTP hits", clientHits.Load()-hitsBefore)
+		}
+	})
+}

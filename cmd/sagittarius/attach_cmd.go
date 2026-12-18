@@ -37,6 +37,10 @@ func runBrainRemoteInteractive(screenReader, debug bool, opts runnerOptions) int
 		writeStartupError(err)
 		return 1
 	}
+	if err := runCLIRemoteBinaryCheck(ctx, *opts.sshTarget, opts.proxyBinary, true); err != nil {
+		writeStartupError(err)
+		return 1
+	}
 
 	cli, _, stream, err := remote.DialBrainRemote(ctx, remote.BrainDialOptions{
 		HostID:        opts.sshTarget.Workspace.HostID,
@@ -383,20 +387,7 @@ func runAttach(attachRef string, screenReader, debug bool, opts runnerOptions) i
 			return 1
 		}
 	} else {
-		if opts.sshTarget != nil {
-			if err := ensureCLIBrainRemoteConsent(opts.sshTarget, true); err != nil {
-				writeStartupError(err)
-				return 1
-			}
-			attachRoot = opts.sshTarget.Workspace.Root
-			attachHostID = opts.sshTarget.Workspace.HostID
-			if opts.sshTarget.Ephemeral {
-				if err := ensureEphemeralRemoteSaved(*opts.sshTarget); err != nil {
-					writeStartupError(err)
-					return 1
-				}
-			}
-		} else if strings.TrimSpace(attachRoot) == "" {
+		if opts.sshTarget == nil && strings.TrimSpace(attachRoot) == "" {
 			fmt.Fprintln(os.Stderr, "sagittarius: cannot determine working directory:", opts.rootErr)
 			return 1
 		}
@@ -411,6 +402,21 @@ func runAttach(attachRef string, screenReader, debug bool, opts runnerOptions) i
 			return 1
 		}
 		defer func() { _ = cli.Close() }()
+
+		if opts.sshTarget != nil {
+			if err := ensureCLIBrainRemoteConsentWithClient(ctx, cli, opts.sshTarget, true); err != nil {
+				writeStartupError(err)
+				return 1
+			}
+			attachRoot = opts.sshTarget.Workspace.Root
+			attachHostID = opts.sshTarget.Workspace.HostID
+			if opts.sshTarget.Ephemeral {
+				if err := ensureEphemeralRemoteSavedWithClient(ctx, cli, *opts.sshTarget); err != nil {
+					writeStartupError(err)
+					return 1
+				}
+			}
+		}
 	}
 
 	handle, err := openAttachSessionHandle(ctx, cli, attachRef, attachRoot, attachHostID, opts)

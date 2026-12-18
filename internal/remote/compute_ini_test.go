@@ -158,3 +158,47 @@ default_root=~/../etc
 		t.Fatalf("expected invalid default_root warnings, got: %q", joined)
 	}
 }
+
+func TestParseComputeINIBareUsernameAndCrossProjectCollision(t *testing.T) {
+	t.Parallel()
+
+	sample := `
+[web-01]
+project=proj-alpha
+username=rob
+zone=us-central1-a
+connection=iap
+
+[web-01]
+project=proj-beta
+username=alice@example.com
+ssh_user=deploy
+zone=us-west1-b
+connection=iap
+`
+	got, err := ParseComputeINI(sample)
+	if err != nil {
+		t.Fatalf("ParseComputeINI: %v", err)
+	}
+	if len(got.Entries) != 2 {
+		t.Fatalf("Entries count = %d, want 2 (%+v)", len(got.Entries), got.Entries)
+	}
+
+	e0, e1 := got.Entries[0], got.Entries[1]
+	if e0.Profile.IAP.Account != "" || e0.Profile.IAP.SSHUser != "rob" {
+		t.Fatalf("bare username routing failed: Account=%q SSHUser=%q, want '' / 'rob'",
+			e0.Profile.IAP.Account, e0.Profile.IAP.SSHUser)
+	}
+	if e1.Profile.IAP.Account != "alice@example.com" || e1.Profile.IAP.SSHUser != "deploy" {
+		t.Fatalf("email username + ssh_user failed: Account=%q SSHUser=%q",
+			e1.Profile.IAP.Account, e1.Profile.IAP.SSHUser)
+	}
+	if e0.ID == e1.ID {
+		t.Fatalf("colliding [web-01] across different projects were not disambiguated: both got %q", e0.ID)
+	}
+	want0 := deriveIAPHostID("", "proj-alpha", "web-01")
+	want1 := deriveIAPHostID("alice@example.com", "proj-beta", "web-01")
+	if e0.ID != want0 || e1.ID != want1 {
+		t.Fatalf("disambiguated IDs = (%q, %q), want (%q, %q)", e0.ID, e1.ID, want0, want1)
+	}
+}

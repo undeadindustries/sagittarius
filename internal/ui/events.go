@@ -217,6 +217,13 @@ type BtwAsker interface {
 	AskBtw(ctx context.Context, question string) (<-chan StreamEvent, error)
 }
 
+// DaemonUpdateReconnector is optionally implemented by daemon-attached UI
+// apps (*client.AttachedApp) so the TUI can seamlessly reconnect to the
+// replacement daemon after an interactive sudo self-update restarts it.
+type DaemonUpdateReconnector interface {
+	ReconnectAfterDaemonRestart(ctx context.Context) error
+}
+
 // ConfirmDecision is the user's answer to a tool confirmation prompt.
 type ConfirmDecision int
 

@@ -67,3 +67,78 @@ func TestParseAdHocIAPTargetAccountAndProjectIsolation(t *testing.T) {
 		t.Fatalf("long ad-hoc IAP targets collided on HostID %q", long1.Workspace.HostID)
 	}
 }
+
+func TestParseSSHTargetBracketedIPv6(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name     string
+		spec     string
+		wantSSH  string
+		wantRoot string
+		wantErr  bool
+	}{
+		{
+			name:     "user and bracketed IPv6",
+			spec:     "user@[2001:db8::1]:/srv/app",
+			wantSSH:  "user@2001:db8::1",
+			wantRoot: "/srv/app",
+		},
+		{
+			name:     "loopback bracketed IPv6",
+			spec:     "[::1]:/srv/app",
+			wantSSH:  "::1",
+			wantRoot: "/srv/app",
+		},
+		{
+			name:     "zone-id bracketed IPv6",
+			spec:     "ops@[fe80::1%eth0]:/var/www",
+			wantSSH:  "ops@fe80::1%eth0",
+			wantRoot: "/var/www",
+		},
+		{
+			name:    "missing closing bracket",
+			spec:    "user@[2001:db8::1:/srv/app",
+			wantErr: true,
+		},
+		{
+			name:    "empty bracketed host",
+			spec:    "[]:/srv/app",
+			wantErr: true,
+		},
+		{
+			name:    "missing colon after closing bracket",
+			spec:    "[::1]/srv/app",
+			wantErr: true,
+		},
+		{
+			name:    "missing remote path after colon",
+			spec:    "[::1]:",
+			wantErr: true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			rt, err := ParseSSHTarget(tc.spec, nil)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("ParseSSHTarget(%q) succeeded (%+v), want error", tc.spec, rt)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("ParseSSHTarget(%q): %v", tc.spec, err)
+			}
+			if rt.Profile.SSH != tc.wantSSH {
+				t.Fatalf("Profile.SSH = %q, want %q", rt.Profile.SSH, tc.wantSSH)
+			}
+			if rt.Workspace.Root != tc.wantRoot {
+				t.Fatalf("Workspace.Root = %q, want %q", rt.Workspace.Root, tc.wantRoot)
+			}
+			if err := storage.ValidateHostID(rt.Workspace.HostID); err != nil {
+				t.Fatalf("ValidateHostID(%q): %v", rt.Workspace.HostID, err)
+			}
+		})
+	}
+}

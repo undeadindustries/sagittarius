@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 )
 
 // ErrSettingsConflict is returned when a conditional settings write specifies
@@ -49,14 +50,78 @@ func cloneSettingsSnapshot(s *Settings) (*Settings, error) {
 // ~/.sagittarius/settings.json document across concurrent daemon sessions,
 // preventing lost updates from stale per-session copies.
 type GlobalStore struct {
-	mu      sync.RWMutex
-	loader  *Loader
-	current *Settings
-	version uint64
+	mu          sync.RWMutex
+	loader      *Loader
+	current     *Settings
+	version     uint64
+	statModTime time.Time
+	statSize    int64
+	statExists  bool
 
 	subSeq atomic.Uint64
 	subsMu sync.RWMutex
 	subs   map[uint64]func(ChangeEvent)
+}
+
+func statFileMetadata(path string) (modTime time.Time, size int64, exists, ok bool) {
+	trimmed := strings.TrimSpace(path)
+	if trimmed == "" {
+		return time.Time{}, 0, false, false
+	}
+	info, err := os.Stat(trimmed)
+	if err == nil {
+		return info.ModTime(), info.Size(), true, true
+	}
+	if os.IsNotExist(err) {
+		return time.Time{}, 0, false, true
+	}
+	return time.Time{}, 0, false, false
+}
+
+func (g *GlobalStore) recordStatLocked() {
+	if g.loader == nil {
+		return
+	}
+	modTime, size, exists, ok := statFileMetadata(g.loader.Path())
+	if !ok {
+		return
+	}
+	g.statModTime = modTime
+	g.statSize = size
+	g.statExists = exists
+}
+
+// reloadIfChangedLocked refreshes g.current from disk when settings.json has
+// been modified or created/removed externally since the last load or save.
+// Callers must hold g.mu.Lock().
+func (g *GlobalStore) reloadIfChangedLocked() bool {
+	if g.loader == nil {
+		return false
+	}
+	modTime, size, exists, ok := statFileMetadata(g.loader.Path())
+	if !ok {
+		return false
+	}
+	if exists == g.statExists && (!exists || (modTime.Equal(g.statModTime) && size == g.statSize)) {
+		return false
+	}
+	loaded, err := g.loader.Load()
+	if err != nil && !errors.Is(err, ErrSecretsInSettings) {
+		slog.Warn("could not reload externally modified global settings", "path", g.loader.Path(), "error", err)
+		return false
+	}
+	if loaded == nil {
+		loaded = &Settings{Raw: map[string]json.RawMessage{}}
+	}
+	snap, err := cloneSettingsSnapshot(loaded)
+	if err != nil {
+		slog.Warn("could not snapshot reloaded global settings", "path", g.loader.Path(), "error", err)
+		return false
+	}
+	g.current = snap
+	g.version++
+	g.recordStatLocked()
+	return true
 }
 
 // NewGlobalStore loads the global settings file via loader (or NewLoader when
@@ -80,12 +145,14 @@ func NewGlobalStore(loader *Loader) (*GlobalStore, error) {
 	if err != nil {
 		return nil, fmt.Errorf("global store snapshot: %w", err)
 	}
-	return &GlobalStore{
+	gs := &GlobalStore{
 		loader:  loader,
 		current: snap,
 		version: 1,
 		subs:    make(map[uint64]func(ChangeEvent)),
-	}, nil
+	}
+	gs.recordStatLocked()
+	return gs, nil
 }
 
 // Loader returns the underlying settings Loader. Safe for concurrent use with
@@ -116,16 +183,34 @@ func (g *GlobalStore) SetLoaderPath(newPath string) {
 		path:     filepath.Clean(trimmed),
 		notifier: notifier,
 	}
+	g.statModTime = time.Time{}
+	g.statSize = 0
+	g.statExists = false
 	g.mu.Unlock()
 }
 
 // Snapshot returns an isolated copy of the current global Settings and its
-// monotonic version counter.
+// monotonic version counter, reloading from disk if settings.json was modified
+// externally.
 func (g *GlobalStore) Snapshot() (*Settings, uint64) {
 	g.mu.RLock()
+	var path string
+	if g.loader != nil {
+		path = g.loader.Path()
+	}
+	prevMod, prevSize, prevExists := g.statModTime, g.statSize, g.statExists
 	cur := g.current
 	ver := g.version
 	g.mu.RUnlock()
+
+	if modTime, size, exists, ok := statFileMetadata(path); ok &&
+		(exists != prevExists || (exists && (!modTime.Equal(prevMod) || size != prevSize))) {
+		g.mu.Lock()
+		g.reloadIfChangedLocked()
+		cur = g.current
+		ver = g.version
+		g.mu.Unlock()
+	}
 	cp, err := cloneSettingsSnapshot(cur)
 	if err != nil || cp == nil {
 		return &Settings{Raw: map[string]json.RawMessage{}}, ver
@@ -165,6 +250,7 @@ func (g *GlobalStore) Mutate(ifVersion uint64, fn func(*Settings) error) (*Setti
 		return nil, 0, fmt.Errorf("mutate global store: nil mutator")
 	}
 	g.mu.Lock()
+	g.reloadIfChangedLocked()
 	if ifVersion != 0 && g.version != ifVersion {
 		g.mu.Unlock()
 		return nil, 0, fmt.Errorf("%w: have %d, got ifVersion %d", ErrSettingsConflict, g.version, ifVersion)
@@ -192,6 +278,7 @@ func (g *GlobalStore) Mutate(ifVersion uint64, fn func(*Settings) error) (*Setti
 	}
 	g.current = committed
 	g.version++
+	g.recordStatLocked()
 	ver := g.version
 	retCopy, _ := cloneSettingsSnapshot(committed)
 	g.mu.Unlock()
@@ -738,6 +825,50 @@ func (r *StoreRegistry) EvictProject(workspaceKey string) {
 			return true
 		}
 		return cleaned != "" && workspaceKeysMatch(existingKey, cleaned)
+	}
+
+	var unsubs []func()
+	r.mu.Lock()
+	for existingKey := range r.projects {
+		if !matches(existingKey) {
+			continue
+		}
+		delete(r.projects, existingKey)
+		if unsub, ok := r.projectUnsubs[existingKey]; ok {
+			delete(r.projectUnsubs, existingKey)
+			unsubs = append(unsubs, unsub)
+		}
+	}
+	for existingKey, ld := range r.loading {
+		if !matches(existingKey) {
+			continue
+		}
+		ld.evicted = true
+		delete(r.loading, existingKey)
+	}
+	r.mu.Unlock()
+
+	for _, unsub := range unsubs {
+		unsub()
+	}
+}
+
+// EvictHostProjects removes every cached ProjectStore belonging to remote
+// hostID ("ssh://<hostID>/...") from r so editing or removing a remote host
+// profile does not retain stale ProjectFS handles or cached settings. Matching
+// in-flight singleflight loads are detached so they cannot re-populate the
+// cache.
+func (r *StoreRegistry) EvictHostProjects(hostID string) {
+	if r == nil {
+		return
+	}
+	id := strings.TrimSpace(hostID)
+	if id == "" {
+		return
+	}
+	prefix := sshWorkspacePrefix + id + "/"
+	matches := func(existingKey string) bool {
+		return strings.HasPrefix(canonicalWorkspaceKey(existingKey), prefix)
 	}
 
 	var unsubs []func()

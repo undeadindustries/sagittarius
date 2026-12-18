@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"sort"
 	"strings"
 	"time"
@@ -18,10 +19,89 @@ import (
 	"github.com/undeadindustries/sagittarius/internal/config"
 	"github.com/undeadindustries/sagittarius/internal/credentials"
 	"github.com/undeadindustries/sagittarius/internal/remote"
+	"github.com/undeadindustries/sagittarius/internal/storage"
 	"github.com/undeadindustries/sagittarius/internal/version"
 	"github.com/undeadindustries/sagittarius/pkg/client"
 	"github.com/undeadindustries/sagittarius/pkg/protocol"
 )
+
+const (
+	localDaemonDialTimeout = time.Second
+	remoteHomeProbeTimeout = 15 * time.Second
+)
+
+// tryDialRunningDaemon connects to an already-running local daemon without
+// auto-spawning one so CLI remote subcommands route mutations through the
+// daemon's live GlobalStore and transport pools. Returns nil when no daemon is
+// listening for the active global home.
+func tryDialRunningDaemon(ctx context.Context, clientName string) *client.Client {
+	dialCtx, cancel := context.WithTimeout(ctx, localDaemonDialTimeout)
+	defer cancel()
+
+	sockPath := strings.TrimSpace(os.Getenv("SAGITTARIUS_DAEMON_SOCKET"))
+	if sockPath == "" && strings.TrimSpace(os.Getenv("SAGITTARIUS_HOME")) != "" {
+		// When SAGITTARIUS_HOME isolates this process, never fall back to
+		// XDG_RUNTIME_DIR, LOCALAPPDATA, or /tmp where a user's unrelated live
+		// daemon may be listening.
+		homeDir, err := client.ResolveGlobalHomeDir()
+		if err != nil || homeDir == "" {
+			return nil
+		}
+		candidate := filepath.Join(homeDir, "run", "daemon.sock")
+		if len(candidate) >= client.UnixSocketPathLimit {
+			return nil
+		}
+		sockPath = candidate
+	}
+
+	cli, err := client.Dial(dialCtx, sockPath)
+	if err != nil {
+		return nil
+	}
+	if _, err := cli.Initialize(dialCtx, protocol.PeerInfo{
+		Name:    clientName,
+		Version: version.String(),
+	}); err != nil {
+		_ = cli.Close()
+		return nil
+	}
+	return cli
+}
+
+func protocolIAPFromConfig(cfg *config.GCPIAPConfig) *protocol.GCPIAPConfig {
+	if cfg == nil {
+		return nil
+	}
+	return &protocol.GCPIAPConfig{
+		Project:         cfg.Project,
+		Zone:            cfg.Zone,
+		Instance:        cfg.Instance,
+		Account:         cfg.Account,
+		SSHUser:         cfg.SSHUser,
+		NIC:             cfg.NIC,
+		CredentialsFile: cfg.CredentialsFile,
+	}
+}
+
+func remoteHostItemTargetSummary(item protocol.RemoteHostItem) string {
+	var iapCfg *config.GCPIAPConfig
+	if item.IAP != nil {
+		iapCfg = &config.GCPIAPConfig{
+			Project:         item.IAP.Project,
+			Zone:            item.IAP.Zone,
+			Instance:        item.IAP.Instance,
+			Account:         item.IAP.Account,
+			SSHUser:         item.IAP.SSHUser,
+			NIC:             item.IAP.NIC,
+			CredentialsFile: item.IAP.CredentialsFile,
+		}
+	}
+	return config.RemoteHostProfile{
+		Transport: item.Transport,
+		SSH:       item.SSH,
+		IAP:       iapCfg,
+	}.TargetSummary()
+}
 
 func runRemoteCommand(args []string) int {
 	if len(args) == 0 {
@@ -235,13 +315,65 @@ func runRemoteAdd(args []string) int {
 		return 2
 	}
 
+	previewProf := config.RemoteHostProfile{
+		Transport: config.TransportSSH,
+		SSH:       sshDest,
+	}
+	if iapCfg != nil {
+		previewProf = config.RemoteHostProfile{
+			Transport: config.TransportGCPIAP,
+			IAP:       iapCfg,
+		}
+	}
+	targetSummary := previewProf.TargetSummary()
+
+	if cli := tryDialRunningDaemon(context.Background(), "sagittarius-remote-add"); cli != nil {
+		defer func() { _ = cli.Close() }()
+		rpcCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+
+		existed := false
+		if list, lErr := cli.RemoteList(rpcCtx); lErr == nil && list != nil {
+			for _, h := range list.Hosts {
+				if h.ID == id {
+					existed = true
+					break
+				}
+			}
+		}
+		saveParams := protocol.RemoteSaveParams{
+			ID:           id,
+			Transport:    previewProf.Transport,
+			SSH:          sshDest,
+			IAP:          protocolIAPFromConfig(iapCfg),
+			Port:         *port,
+			Label:        strings.TrimSpace(*label),
+			DefaultRoot:  root,
+			ProxyPath:    strings.TrimSpace(*proxyPath),
+			Provisioning: strings.ToLower(strings.TrimSpace(*provisioning)),
+		}
+		if *brainRemote {
+			saveParams.BrainRemoteEnabled = new(true)
+			saveParams.GrantBrainConsent = *yes || *yesShort
+		}
+		if _, err := cli.RemoteSave(rpcCtx, saveParams); err != nil {
+			fmt.Fprintln(os.Stderr, "sagittarius remote add:", err)
+			return 1
+		}
+		if existed {
+			fmt.Printf("Updated remote host %q (%s).\n", id, targetSummary)
+		} else {
+			fmt.Printf("Saved remote host %q (%s).\n", id, targetSummary)
+		}
+		return 0
+	}
+
 	gs, err := config.NewGlobalStore(nil)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "sagittarius remote add:", err)
 		return 1
 	}
 	existed := false
-	var targetSummary string
 	_, _, err = gs.Mutate(0, func(s *config.Settings) error {
 		existing, _ := s.RemoteHosts()
 		prev, ok := existing[id]
@@ -321,6 +453,26 @@ func runRemoteImportComputeINI(args []string) int {
 			fmt.Printf("  %-24s %s\n", e.ID, e.Profile.TargetSummary())
 		}
 		fmt.Printf("Dry run: %d host(s) ready to import.\n", len(parsed.Entries))
+		return 0
+	}
+
+	if cli := tryDialRunningDaemon(context.Background(), "sagittarius-remote-import-ini"); cli != nil {
+		defer func() { _ = cli.Close() }()
+		rpcCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		res, err := cli.RemoteImportComputeINI(rpcCtx, protocol.RemoteImportComputeINIParams{
+			Content:   string(raw),
+			Overwrite: *overwrite,
+		})
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "sagittarius remote import-compute-ini:", err)
+			return 1
+		}
+		fmt.Printf("Imported %d GCP IAP host(s)", len(res.Imported))
+		if len(res.Skipped) > 0 {
+			fmt.Printf(" (%d skipped; pass --overwrite to update existing profiles)", len(res.Skipped))
+		}
+		fmt.Println(".")
 		return 0
 	}
 
@@ -431,6 +583,17 @@ func runRemoteRemove(args []string) int {
 		return 2
 	}
 	id := strings.TrimSpace(args[0])
+	if cli := tryDialRunningDaemon(context.Background(), "sagittarius-remote-remove"); cli != nil {
+		defer func() { _ = cli.Close() }()
+		rpcCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := cli.RemoteRemove(rpcCtx, id); err != nil {
+			fmt.Fprintln(os.Stderr, "sagittarius remote remove:", err)
+			return 1
+		}
+		fmt.Printf("Removed remote host %q.\n", id)
+		return 0
+	}
 	gs, err := config.NewGlobalStore(nil)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "sagittarius remote remove:", err)
@@ -610,15 +773,171 @@ func runRemoteProvision(args []string) int {
 	return 0
 }
 
+func resolveRemoteHomeDir(ctx context.Context, prof config.RemoteHostProfile) (string, error) {
+	controlMaster := true
+	if prof.ControlMaster != nil {
+		controlMaster = *prof.ControlMaster
+	}
+	stdout, stderr, err := remote.ExecSSH(ctx, remote.SSHDialOptions{
+		Destination:   prof.SSH,
+		IAP:           prof.IAP,
+		Port:          prof.Port,
+		RemoteCommand: `sh -c 'printf "%s\n" "${HOME:-}"'`,
+		BatchMode:     !term.IsTerminal(int(os.Stdin.Fd())),
+		ControlMaster: controlMaster,
+	}, nil)
+	if err != nil {
+		detail := strings.TrimSpace(stderr)
+		if detail != "" {
+			return "", fmt.Errorf("resolve remote home for %s: %w (%s)", prof.TargetSummary(), err, detail)
+		}
+		return "", fmt.Errorf("resolve remote home for %s: %w", prof.TargetSummary(), err)
+	}
+	home := strings.TrimSpace(stdout)
+	if home == "" || !strings.HasPrefix(home, "/") {
+		return "", fmt.Errorf("resolve remote home for %s: unexpected remote HOME %q", prof.TargetSummary(), home)
+	}
+	return remote.CleanRemotePath(home), nil
+}
+
+func isHomeRelativeRemotePath(p string) bool {
+	trimmed := strings.TrimSpace(p)
+	return trimmed == "~" || strings.HasPrefix(trimmed, "~/")
+}
+
+func expandRemoteTildePath(
+	rawPath string,
+	prof config.RemoteHostProfile,
+	homeFn func(context.Context, config.RemoteHostProfile) (string, error),
+) (string, error) {
+	norm, err := config.NormalizeRemoteDefaultRoot(rawPath)
+	if err != nil {
+		return "", err
+	}
+	if !isHomeRelativeRemotePath(norm) {
+		return norm, nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), remoteHomeProbeTimeout)
+	defer cancel()
+	home, err := homeFn(ctx, prof)
+	if err != nil {
+		return "", err
+	}
+	if norm == "~" {
+		return remote.CleanRemotePath(home), nil
+	}
+	after := strings.TrimPrefix(norm, "~/")
+	return remote.CleanRemotePath(strings.TrimRight(home, "/") + "/" + after), nil
+}
+
 func resolveCLISSHTarget(spec, proxyBinOverride string) (remote.ResolvedTarget, error) {
+	return resolveCLISSHTargetWithHome(spec, proxyBinOverride, resolveRemoteHomeDir)
+}
+
+func splitRemoteTargetSpec(raw string) (hostPart, pathPart string, hasColon bool) {
+	searchFrom := 0
+	if closeBracket := strings.LastIndexByte(raw, ']'); closeBracket >= 0 {
+		searchFrom = closeBracket + 1
+	}
+	idx := strings.IndexByte(raw[searchFrom:], ':')
+	if idx < 0 {
+		return strings.TrimSpace(raw), "", false
+	}
+	splitAt := searchFrom + idx
+	return strings.TrimSpace(raw[:splitAt]), strings.TrimSpace(raw[splitAt+1:]), true
+}
+
+func resolveCLISSHTargetWithHome(
+	spec, proxyBinOverride string,
+	homeFn func(context.Context, config.RemoteHostProfile) (string, error),
+) (remote.ResolvedTarget, error) {
 	var global *config.Settings
 	if loader, err := config.NewLoader(); err == nil {
 		global, _ = loader.Load()
 	}
-	target, err := remote.ParseSSHTarget(spec, global)
-	if err != nil {
-		return remote.ResolvedTarget{}, err
+
+	raw := strings.TrimSpace(spec)
+	var target remote.ResolvedTarget
+	var err error
+
+	switch {
+	case strings.HasPrefix(raw, "iap://"):
+		body := strings.TrimPrefix(raw, "iap://")
+		targetPart, pathPart, hasColon := strings.Cut(body, ":")
+		pathPart = strings.TrimSpace(pathPart)
+		if hasColon && isHomeRelativeRemotePath(pathPart) {
+			target, err = remote.ParseSSHTarget("iap://"+strings.TrimSpace(targetPart)+":/", global)
+			if err != nil {
+				return remote.ResolvedTarget{}, err
+			}
+			expanded, expErr := expandRemoteTildePath(pathPart, target.Profile, homeFn)
+			if expErr != nil {
+				return remote.ResolvedTarget{}, expErr
+			}
+			ws, wsErr := storage.NewRemoteWorkspace(target.Workspace.HostID, expanded)
+			if wsErr != nil {
+				return remote.ResolvedTarget{}, wsErr
+			}
+			target.Workspace = ws
+		} else {
+			target, err = remote.ParseSSHTarget(raw, global)
+			if err != nil {
+				return remote.ResolvedTarget{}, err
+			}
+		}
+	default:
+		hostPart, pathPart, hasColon := splitRemoteTargetSpec(raw)
+
+		var configured map[string]config.RemoteHostProfile
+		if global != nil {
+			configured, _ = global.RemoteHosts()
+		}
+		if prof, ok := configured[hostPart]; ok {
+			root := pathPart
+			if !hasColon || root == "" {
+				root = strings.TrimSpace(prof.DefaultRoot)
+			}
+			if isHomeRelativeRemotePath(root) {
+				expanded, expErr := expandRemoteTildePath(root, prof, homeFn)
+				if expErr != nil {
+					return remote.ResolvedTarget{}, expErr
+				}
+				ws, wsErr := storage.NewRemoteWorkspace(hostPart, expanded)
+				if wsErr != nil {
+					return remote.ResolvedTarget{}, wsErr
+				}
+				target = remote.ResolvedTarget{
+					Workspace: ws,
+					Profile:   prof,
+				}
+			} else {
+				target, err = remote.ParseSSHTarget(raw, global)
+				if err != nil {
+					return remote.ResolvedTarget{}, err
+				}
+			}
+		} else if hasColon && isHomeRelativeRemotePath(pathPart) {
+			target, err = remote.ParseSSHTarget(hostPart+":/", global)
+			if err != nil {
+				return remote.ResolvedTarget{}, err
+			}
+			expanded, expErr := expandRemoteTildePath(pathPart, target.Profile, homeFn)
+			if expErr != nil {
+				return remote.ResolvedTarget{}, expErr
+			}
+			ws, wsErr := storage.NewRemoteWorkspace(target.Workspace.HostID, expanded)
+			if wsErr != nil {
+				return remote.ResolvedTarget{}, wsErr
+			}
+			target.Workspace = ws
+		} else {
+			target, err = remote.ParseSSHTarget(raw, global)
+			if err != nil {
+				return remote.ResolvedTarget{}, err
+			}
+		}
 	}
+
 	if strings.TrimSpace(proxyBinOverride) != "" {
 		target.Profile.ProxyPath = "local:" + strings.TrimSpace(proxyBinOverride)
 	}
@@ -628,6 +947,12 @@ func resolveCLISSHTarget(spec, proxyBinOverride string) (remote.ResolvedTarget, 
 func ensureEphemeralRemoteSaved(target remote.ResolvedTarget) error {
 	if !target.Ephemeral {
 		return nil
+	}
+	if cli := tryDialRunningDaemon(context.Background(), "sagittarius-cli-remote-save"); cli != nil {
+		defer func() { _ = cli.Close() }()
+		rpcCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		return ensureEphemeralRemoteSavedWithClient(rpcCtx, cli, target)
 	}
 	gs, err := config.NewGlobalStore(nil)
 	if err != nil {
@@ -653,6 +978,58 @@ func ensureEphemeralRemoteSaved(target remote.ResolvedTarget) error {
 	return nil
 }
 
+func ensureEphemeralRemoteSavedWithClient(ctx context.Context, cli *client.Client, target remote.ResolvedTarget) error {
+	if !target.Ephemeral {
+		return nil
+	}
+	if cli == nil {
+		return ensureEphemeralRemoteSaved(target)
+	}
+	list, err := cli.RemoteList(ctx)
+	if err != nil {
+		return fmt.Errorf("list remote hosts for ephemeral target %q: %w", target.Workspace.HostID, err)
+	}
+	for _, h := range list.Hosts {
+		if h.ID == target.Workspace.HostID {
+			existingSummary := remoteHostItemTargetSummary(h)
+			if existingSummary != target.Profile.TargetSummary() {
+				return fmt.Errorf("ephemeral host ID %q conflicts with saved remote host pointing to %q (wanted %q); add an explicit profile with `sagittarius remote add`",
+					target.Workspace.HostID, existingSummary, target.Profile.TargetSummary())
+			}
+			return nil
+		}
+	}
+	_, err = cli.RemoteSave(ctx, protocol.RemoteSaveParams{
+		ID:           target.Workspace.HostID,
+		Transport:    target.Profile.EffectiveTransport(),
+		SSH:          target.Profile.SSH,
+		IAP:          protocolIAPFromConfig(target.Profile.IAP),
+		Port:         target.Profile.Port,
+		Label:        target.Profile.Label,
+		DefaultRoot:  target.Profile.DefaultRoot,
+		ProxyPath:    target.Profile.ProxyPath,
+		Provisioning: target.Profile.Provisioning,
+		CreateOnly:   true,
+	})
+	if err != nil {
+		return fmt.Errorf("save ephemeral remote host %q: %w", target.Workspace.HostID, err)
+	}
+	return nil
+}
+
+func runCLIRemoteBinaryCheck(ctx context.Context, target remote.ResolvedTarget, proxyBinOverride string, interactive bool) error {
+	isTTY := interactive && term.IsTerminal(int(os.Stdin.Fd()))
+	check := remoteBinaryCheck{
+		probe:         remote.ProbeHost,
+		provision:     remote.Provision,
+		in:            os.Stdin,
+		out:           os.Stderr,
+		isTTY:         isTTY,
+		clientVersion: version.Version,
+	}
+	return check.run(ctx, target.Workspace.HostID, target.Profile, proxyBinOverride)
+}
+
 func openRemoteHostLease(ctx context.Context, target remote.ResolvedTarget, proxyBinOverride string, interactive bool) (*remote.Lease, func(), error) {
 	isTTY := interactive && term.IsTerminal(int(os.Stdin.Fd()))
 	var global *config.Settings
@@ -675,15 +1052,7 @@ func openRemoteHostLease(ctx context.Context, target remote.ResolvedTarget, prox
 		Profile:   target.Profile,
 		Policy:    policy,
 	}
-	check := remoteBinaryCheck{
-		probe:         remote.ProbeHost,
-		provision:     remote.Provision,
-		in:            os.Stdin,
-		out:           os.Stderr,
-		isTTY:         isTTY,
-		clientVersion: version.Version,
-	}
-	if err := check.run(ctx, target.Workspace.HostID, target.Profile, proxyBinOverride); err != nil {
+	if err := runCLIRemoteBinaryCheck(ctx, target, proxyBinOverride, interactive); err != nil {
 		// Close only tears down an unused pool here; its error adds nothing
 		// to the binary-check failure being returned.
 		_ = pool.Close()
@@ -702,6 +1071,10 @@ func openRemoteHostLease(ctx context.Context, target remote.ResolvedTarget, prox
 }
 
 func ensureCLIBrainRemoteConsent(target *remote.ResolvedTarget, interactive bool) error {
+	return ensureCLIBrainRemoteConsentWithClient(context.Background(), nil, target, interactive)
+}
+
+func ensureCLIBrainRemoteConsentWithClient(ctx context.Context, cli *client.Client, target *remote.ResolvedTarget, interactive bool) error {
 	if target == nil || !target.Profile.BrainRemote.Enabled {
 		return nil
 	}
@@ -733,6 +1106,34 @@ func ensureCLIBrainRemoteConsent(target *remote.ResolvedTarget, interactive bool
 	}
 	target.Profile.BrainRemote.ConsentVersion = config.CurrentBrainRemoteConsentVersion
 	target.Profile.BrainRemote.ConsentedAt = time.Now().UTC().Format(time.RFC3339)
+
+	saveParams := protocol.RemoteSaveParams{
+		ID:                 target.Workspace.HostID,
+		Transport:          target.Profile.EffectiveTransport(),
+		SSH:                target.Profile.SSH,
+		IAP:                protocolIAPFromConfig(target.Profile.IAP),
+		Port:               target.Profile.Port,
+		Label:              target.Profile.Label,
+		DefaultRoot:        target.Profile.DefaultRoot,
+		ProxyPath:          target.Profile.ProxyPath,
+		Provisioning:       target.Profile.Provisioning,
+		BrainRemoteEnabled: new(true),
+		GrantBrainConsent:  true,
+	}
+	if cli != nil {
+		if _, err := cli.RemoteSave(ctx, saveParams); err != nil {
+			return fmt.Errorf("persist brain-remote consent for %q: %w", target.Workspace.HostID, err)
+		}
+		return nil
+	}
+	if liveCli := tryDialRunningDaemon(ctx, "sagittarius-cli-brain-consent"); liveCli != nil {
+		defer func() { _ = liveCli.Close() }()
+		rpcCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+		if _, err := liveCli.RemoteSave(rpcCtx, saveParams); err == nil {
+			return nil
+		}
+	}
 	if gs, err := config.NewGlobalStore(nil); err == nil {
 		_, _, _ = gs.Mutate(0, func(s *config.Settings) error {
 			return s.SetRemoteHost(target.Workspace.HostID, target.Profile)
@@ -781,6 +1182,10 @@ func runBrainRemoteHeadless(prompt string, opts runnerOptions, fmt_ outputFormat
 	defer cancel()
 
 	if err := ensureCLIBrainRemoteConsent(opts.sshTarget, false); err != nil {
+		writeStartupError(err)
+		return 1
+	}
+	if err := runCLIRemoteBinaryCheck(ctx, *opts.sshTarget, opts.proxyBinary, false); err != nil {
 		writeStartupError(err)
 		return 1
 	}
@@ -889,6 +1294,10 @@ func runBrainRemoteSlash(command string, opts runnerOptions) int {
 	defer cancel()
 
 	if err := ensureCLIBrainRemoteConsent(opts.sshTarget, false); err != nil {
+		writeStartupError(err)
+		return 1
+	}
+	if err := runCLIRemoteBinaryCheck(ctx, *opts.sshTarget, opts.proxyBinary, false); err != nil {
 		writeStartupError(err)
 		return 1
 	}

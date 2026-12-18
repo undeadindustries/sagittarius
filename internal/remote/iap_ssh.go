@@ -22,7 +22,21 @@ const (
 	iapSSHKeepAliveInterval = 15 * time.Second
 	iapSSHKeepAliveTimeout  = 10 * time.Second
 	iapSSHKeepAliveMaxMiss  = 3
+	maxIAPAuthSigners       = 4
 )
+
+var defaultMetadataRetryDelays = []time.Duration{
+	1500 * time.Millisecond,
+	2 * time.Second,
+	3 * time.Second,
+	4 * time.Second,
+}
+
+type iapDialCall struct {
+	done  chan struct{}
+	entry *iapSSHClientEntry
+	err   error
+}
 
 type iapSSHClientEntry struct {
 	key      string
@@ -39,12 +53,15 @@ type iapSSHPool struct {
 	resolver *GCEResolver
 	dialIAP  func(ctx context.Context, cfg IAPDialConfig) (net.Conn, error)
 
-	// Optional test overrides; default to package constants when <= 0.
-	keepAliveInterval time.Duration
-	keepAliveTimeout  time.Duration
+	// Optional test overrides; default to package constants/implementations when unset.
+	keepAliveInterval   time.Duration
+	keepAliveTimeout    time.Duration
+	metadataRetryDelays []time.Duration
+	collectAgentSigners func() ([]ssh.Signer, io.Closer)
 
-	mu      sync.Mutex
-	clients map[string]*iapSSHClientEntry
+	mu       sync.Mutex
+	clients  map[string]*iapSSHClientEntry
+	inflight map[string]*iapDialCall
 }
 
 var defaultIAPSSHPool = newIAPSSHPool()
@@ -56,6 +73,7 @@ func newIAPSSHPool() *iapSSHPool {
 		resolver: NewGCEResolver(tokens),
 		dialIAP:  DialIAP,
 		clients:  make(map[string]*iapSSHClientEntry),
+		inflight: make(map[string]*iapDialCall),
 	}
 }
 
@@ -78,39 +96,101 @@ func iapClientPoolKey(cfg *config.GCPIAPConfig, port int) string {
 
 func (p *iapSSHPool) acquireClient(ctx context.Context, cfg *config.GCPIAPConfig, port int) (*iapSSHClientEntry, error) {
 	key := iapClientPoolKey(cfg, port)
-	p.mu.Lock()
-	entry := p.clients[key]
-	if entry != nil {
-		select {
-		case <-entry.doneCh:
-			delete(p.clients, key)
-			entry = nil
-		default:
+	for {
+		p.mu.Lock()
+		entry := p.clients[key]
+		if entry != nil {
+			select {
+			case <-entry.doneCh:
+				delete(p.clients, key)
+				entry = nil
+			default:
+			}
 		}
-	}
-	p.mu.Unlock()
-	if entry != nil {
-		return entry, nil
-	}
+		if entry != nil {
+			p.mu.Unlock()
+			return entry, nil
+		}
+		if p.inflight == nil {
+			p.inflight = make(map[string]*iapDialCall)
+		}
+		if call, waiting := p.inflight[key]; waiting {
+			p.mu.Unlock()
+			select {
+			case <-call.done:
+				if call.err != nil {
+					if ctx.Err() == nil && (errors.Is(call.err, context.Canceled) || errors.Is(call.err, context.DeadlineExceeded)) {
+						continue
+					}
+					return nil, call.err
+				}
+				return call.entry, nil
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}
+		call := &iapDialCall{done: make(chan struct{})}
+		p.inflight[key] = call
+		p.mu.Unlock()
 
+		var dialEntry *iapSSHClientEntry
+		var dialErr error
+		func() {
+			defer func() {
+				call.entry = dialEntry
+				call.err = dialErr
+				p.mu.Lock()
+				if p.inflight[key] == call {
+					delete(p.inflight, key)
+				}
+				p.mu.Unlock()
+				close(call.done)
+			}()
+			dialEntry, dialErr = p.dialAndStoreClient(ctx, key, cfg, port)
+		}()
+		return dialEntry, dialErr
+	}
+}
+
+func (p *iapSSHPool) dialAndStoreClient(ctx context.Context, key string, cfg *config.GCPIAPConfig, port int) (*iapSSHClientEntry, error) {
 	resolved, err := p.resolver.Resolve(ctx, cfg)
 	if err != nil {
 		return nil, err
 	}
-	portNum := port
-	if portNum <= 0 {
-		portNum = 22
-	}
+	portNum := normalizeIAPPort(port)
 
 	client, err := p.dialSSHOverIAP(ctx, cfg, resolved, portNum, false)
 	if err != nil && !resolved.OSLoginEnabled && isSSHAuthFailed(err) {
 		// Legacy metadata mode fallback: push a 24-hour expiring google-ssh
-		// metadata key and retry once.
-		if pushErr := p.resolver.PushExpiringInstanceSSHKey(ctx, cfg, resolved); pushErr == nil {
+		// metadata key and poll with bounded backoff for guest-agent sync.
+		pushErr := p.resolver.PushExpiringInstanceSSHKey(ctx, cfg, resolved)
+		if pushErr != nil {
+			return nil, wrapIAPAuthError(err, pushErr, resolved.ProjectsGetErr)
+		}
+		delays := p.metadataRetryDelays
+		if len(delays) == 0 {
+			delays = defaultMetadataRetryDelays
+		}
+		for _, d := range delays {
+			if d > 0 {
+				timer := time.NewTimer(d)
+				select {
+				case <-timer.C:
+				case <-ctx.Done():
+					timer.Stop()
+					return nil, ctx.Err()
+				}
+			}
 			client, err = p.dialSSHOverIAP(ctx, cfg, resolved, portNum, true)
+			if err == nil || !isSSHAuthFailed(err) {
+				break
+			}
 		}
 	}
 	if err != nil {
+		if isSSHAuthFailed(err) && resolved.ProjectsGetErr != nil {
+			return nil, wrapIAPAuthError(err, nil, resolved.ProjectsGetErr)
+		}
 		return nil, err
 	}
 
@@ -122,6 +202,9 @@ func (p *iapSSHPool) acquireClient(ctx context.Context, cfg *config.GCPIAPConfig
 	go p.monitorClient(newEntry)
 
 	p.mu.Lock()
+	if p.clients == nil {
+		p.clients = make(map[string]*iapSSHClientEntry)
+	}
 	if cur := p.clients[key]; cur != nil {
 		select {
 		case <-cur.doneCh:
@@ -138,21 +221,28 @@ func (p *iapSSHPool) acquireClient(ctx context.Context, cfg *config.GCPIAPConfig
 	return newEntry, nil
 }
 
+func wrapIAPAuthError(authErr, pushErr, projectsGetErr error) error {
+	switch {
+	case pushErr != nil && projectsGetErr != nil:
+		return fmt.Errorf("%w (fallback metadata ssh-key push failed: %w; note: compute.projects.get also failed so project-level enable-oslogin could not be verified: %v)",
+			authErr, pushErr, projectsGetErr)
+	case pushErr != nil:
+		return fmt.Errorf("%w (fallback metadata ssh-key push failed: %w)", authErr, pushErr)
+	case projectsGetErr != nil:
+		return fmt.Errorf("%w (note: compute.projects.get failed so project-level enable-oslogin could not be verified: %v)",
+			authErr, projectsGetErr)
+	default:
+		return authErr
+	}
+}
+
 func (p *iapSSHPool) dialSSHOverIAP(
 	ctx context.Context,
 	cfg *config.GCPIAPConfig,
 	res *resolvedGCEInstance,
 	port int,
-	allowWait bool,
+	preferSagKey bool,
 ) (*ssh.Client, error) {
-	if allowWait {
-		// GCE accounts daemon usually syncs metadata ssh-keys within 1-2s.
-		select {
-		case <-time.After(1500 * time.Millisecond):
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		}
-	}
 	dialCtx, cancel := context.WithTimeout(ctx, iapSSHHandshakeTimeout)
 	defer cancel()
 
@@ -173,24 +263,24 @@ func (p *iapSSHPool) dialSSHOverIAP(
 		return nil, err
 	}
 
-	signers := append([]ssh.Signer(nil), res.Signers...)
-	if !res.OSLoginEnabled {
-		agentSigners, agentCloser := collectSSHAgentSigners()
-		if agentCloser != nil {
-			defer func() { _ = agentCloser.Close() }()
-		}
-		if len(agentSigners) > 0 {
-			signers = append(agentSigners, signers...)
-		}
+	collectAgent := p.collectAgentSigners
+	if collectAgent == nil {
+		collectAgent = collectSSHAgentSigners
 	}
+	agentSigners, agentCloser := collectAgent()
+	if agentCloser != nil {
+		defer func() { _ = agentCloser.Close() }()
+	}
+	signers := orderIAPAuthSigners(res, agentSigners, preferSagKey)
 
 	sshCfg := &ssh.ClientConfig{
 		User: res.SSHUser,
 		Auth: []ssh.AuthMethod{
 			ssh.PublicKeys(signers...),
 		},
-		HostKeyCallback: p.resolver.HostKeyCallback(res),
-		Timeout:         iapSSHHandshakeTimeout,
+		HostKeyAlgorithms: p.resolver.HostKeyAlgorithms(res, port),
+		HostKeyCallback:   p.resolver.HostKeyCallback(res, port),
+		Timeout:           iapSSHHandshakeTimeout,
 	}
 
 	targetAddr := net.JoinHostPort("compute."+res.InstanceID, strconv.Itoa(port))
@@ -213,6 +303,53 @@ func (p *iapSSHPool) dialSSHOverIAP(
 		return nil, fmt.Errorf("SSH handshake over IAP (%s/%s/%s as %s): %w", res.Project, res.Zone, res.Instance, res.SSHUser, err)
 	}
 	return ssh.NewClient(c, chans, reqs), nil
+}
+
+// orderIAPAuthSigners orders and deduplicates SSH signers deterministically and
+// caps the offered set at maxIAPAuthSigners so sshd's default MaxAuthTries=6
+// never disconnects before GCE keys are attempted.
+func orderIAPAuthSigners(res *resolvedGCEInstance, agentSigners []ssh.Signer, preferSagKey bool) []ssh.Signer {
+	if res == nil {
+		return nil
+	}
+	gceSigner := res.GCESigner
+	if gceSigner == nil && res.GCEPubKey != nil {
+		for _, as := range agentSigners {
+			if as != nil && keysEqual(as.PublicKey(), res.GCEPubKey) {
+				gceSigner = as
+				break
+			}
+		}
+	}
+
+	seen := make(map[string]struct{}, maxIAPAuthSigners)
+	out := make([]ssh.Signer, 0, maxIAPAuthSigners)
+	add := func(s ssh.Signer) {
+		if s == nil || s.PublicKey() == nil || len(out) >= maxIAPAuthSigners {
+			return
+		}
+		k := string(s.PublicKey().Marshal())
+		if _, exists := seen[k]; exists {
+			return
+		}
+		seen[k] = struct{}{}
+		out = append(out, s)
+	}
+
+	if preferSagKey || res.OSLoginEnabled {
+		add(res.SagSigner)
+		add(gceSigner)
+	} else {
+		add(gceSigner)
+		add(res.SagSigner)
+	}
+	for _, s := range res.Signers {
+		add(s)
+	}
+	for _, as := range agentSigners {
+		add(as)
+	}
+	return out
 }
 
 func (p *iapSSHPool) monitorClient(entry *iapSSHClientEntry) {
@@ -313,7 +450,9 @@ func isSSHAuthFailed(err error) bool {
 		return false
 	}
 	msg := strings.ToLower(err.Error())
-	return strings.Contains(msg, "unable to authenticate") || strings.Contains(msg, "no supported methods remain")
+	return strings.Contains(msg, "unable to authenticate") ||
+		strings.Contains(msg, "no supported methods remain") ||
+		strings.Contains(msg, "too many authentication failures")
 }
 
 func startIAPSSHWithPool(ctx context.Context, pool *iapSSHPool, opts SSHDialOptions) (*SSHStream, error) {

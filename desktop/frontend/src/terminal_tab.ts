@@ -397,7 +397,14 @@ export class TerminalTab implements PanelBodyTab {
       this.terminals = [...this.terminals.filter((t) => t.id !== created.id), created];
       this.workspaceLoadedKey = this.client.currentWorkspaceKey();
       await this.selectTerminal(created.id, true);
-      if (initialCommand && this.client.isEpochCurrent(epoch)) {
+      const entry = this.mounted.get(created.id);
+      if (
+        initialCommand &&
+        entry?.attached &&
+        !entry.disposed &&
+        this.activeTermId === created.id &&
+        this.client.isEpochCurrent(epoch)
+      ) {
         const line = initialCommand.endsWith("\n") ? initialCommand : `${initialCommand}\n`;
         await this.client.writeText(created.id, line);
       }

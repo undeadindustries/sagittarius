@@ -37,12 +37,14 @@ const (
 // drive a remote or local daemon session with zero Charm dependencies in
 // internal/client.
 type AttachedApp struct {
-	client    *pkgclient.Client
-	clientID  string
-	root      string
-	hostID    string
-	targetUI  ui.UI
-	closeOnce sync.Once
+	client       *pkgclient.Client
+	ownsClient   bool
+	dialDaemonFn func(ctx context.Context, opts pkgclient.DialOptions) (*pkgclient.Client, *protocol.InitializeResult, error)
+	clientID     string
+	root         string
+	hostID       string
+	targetUI     ui.UI
+	closeOnce    sync.Once
 
 	mu          sync.Mutex
 	closed      bool
@@ -126,6 +128,21 @@ func (a *AttachedApp) currentSessionID() string {
 	return a.sessionID
 }
 
+// currentClient returns the active daemon client safely under a.mu.
+func (a *AttachedApp) currentClient() *pkgclient.Client {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.client
+}
+
+// SetDaemonDialer overrides the function used by ReconnectAfterDaemonRestart to
+// dial the replacement local daemon. Passing nil restores pkgclient.DialOrStartDaemon.
+func (a *AttachedApp) SetDaemonDialer(fn func(ctx context.Context, opts pkgclient.DialOptions) (*pkgclient.Client, *protocol.InitializeResult, error)) {
+	a.mu.Lock()
+	a.dialDaemonFn = fn
+	a.mu.Unlock()
+}
+
 // SessionID returns the currently attached daemon session ID.
 func (a *AttachedApp) SessionID() string {
 	return a.currentSessionID()
@@ -139,9 +156,17 @@ func (a *AttachedApp) Close() {
 		a.closed = true
 		unsub := a.unsub
 		a.unsub = nil
+		var ownedCli *pkgclient.Client
+		if a.ownsClient {
+			ownedCli = a.client
+			a.ownsClient = false
+		}
 		a.mu.Unlock()
 		if unsub != nil {
 			unsub()
+		}
+		if ownedCli != nil {
+			_ = ownedCli.Close()
 		}
 		close(a.deliverStop)
 		<-a.deliverDone
@@ -277,7 +302,11 @@ func (a *AttachedApp) refreshOpsAsync() {
 func (a *AttachedApp) fetchOps() bool {
 	ctx, cancel := context.WithTimeout(context.Background(), backgroundRPCTimeout)
 	defer cancel()
-	res, err := a.client.OpsList(ctx, a.currentSessionID())
+	cli := a.currentClient()
+	if cli == nil {
+		return false
+	}
+	res, err := cli.OpsList(ctx, a.currentSessionID())
 	if err != nil || res == nil {
 		return false
 	}
@@ -329,7 +358,10 @@ func (a *AttachedApp) Complete(input string) ui.Completions {
 	}
 }
 
-var _ ui.BtwAsker = (*AttachedApp)(nil)
+var (
+	_ ui.BtwAsker                = (*AttachedApp)(nil)
+	_ ui.DaemonUpdateReconnector = (*AttachedApp)(nil)
+)
 
 // HandleInput implements ui.App.
 func (a *AttachedApp) HandleInput(ctx context.Context, input string) (<-chan ui.StreamEvent, error) {
@@ -370,11 +402,12 @@ func (a *AttachedApp) HandlePrompt(ctx context.Context, prompt ui.Prompt) (<-cha
 		return nil, errors.New("a turn is already in progress")
 	}
 	sid := a.sessionID
+	cli := a.client
 	a.turnOut = out
 	a.openOuts[out] = struct{}{}
 	a.mu.Unlock()
 
-	turnID, err := a.client.Prompt(ctx, sid, blocks)
+	turnID, err := cli.Prompt(ctx, sid, blocks)
 	if err != nil {
 		a.mu.Lock()
 		if a.turnOut == out {
@@ -392,10 +425,10 @@ func (a *AttachedApp) HandlePrompt(ctx context.Context, prompt ui.Prompt) (<-cha
 	go func() {
 		<-ctx.Done()
 		a.mu.Lock()
-		stillActive := a.activeTurn == turnID && a.sessionID == sid
+		stillActive := a.activeTurn == turnID && a.sessionID == sid && a.client == cli
 		a.mu.Unlock()
 		if stillActive {
-			_ = a.client.Cancel(context.Background(), sid, turnID)
+			_ = cli.Cancel(context.Background(), sid, turnID)
 		}
 	}()
 
@@ -413,7 +446,8 @@ func (a *AttachedApp) AskBtw(ctx context.Context, question string) (<-chan ui.St
 		return nil, errors.New("side question cannot be empty")
 	}
 
-	forkRes, err := a.client.SessionFork(ctx, protocol.SessionForkParams{
+	cli := a.currentClient()
+	forkRes, err := cli.SessionFork(ctx, protocol.SessionForkParams{
 		ParentSessionID:       a.currentSessionID(),
 		SideQuestion:          true,
 		AutoDenyConfirmations: true,
@@ -427,9 +461,9 @@ func (a *AttachedApp) AskBtw(ctx context.Context, question string) (<-chan ui.St
 	cleanupChild := func() {
 		cleanCtx, cancel := context.WithTimeout(context.Background(), backgroundRPCTimeout)
 		defer cancel()
-		_ = a.client.SessionClose(cleanCtx, childID)
+		_ = cli.SessionClose(cleanCtx, childID)
 		if !child.Status.Temporary {
-			_, _ = a.client.SessionDelete(cleanCtx, protocol.SessionDeleteParams{
+			_, _ = cli.SessionDelete(cleanCtx, protocol.SessionDeleteParams{
 				Root:      child.Root,
 				HostID:    child.HostID,
 				SessionID: childID,
@@ -450,13 +484,13 @@ func (a *AttachedApp) AskBtw(ctx context.Context, question string) (<-chan ui.St
 		}
 	}
 
-	unsub := a.client.SubscribeSession(childID, enqueue)
-	if _, err := a.client.SessionAttach(ctx, childID, 0); err != nil {
+	unsub := cli.SubscribeSession(childID, enqueue)
+	if _, err := cli.SessionAttach(ctx, childID, 0); err != nil {
 		unsub()
 		cleanupChild()
 		return nil, fmt.Errorf("attach side question: %w", err)
 	}
-	turnID, err := a.client.Prompt(ctx, childID, []protocol.ContentBlock{
+	turnID, err := cli.Prompt(ctx, childID, []protocol.ContentBlock{
 		{Type: protocol.ContentText, Text: q},
 	})
 	if err != nil {
@@ -484,7 +518,7 @@ func (a *AttachedApp) AskBtw(ctx context.Context, question string) (<-chan ui.St
 			select {
 			case <-ctx.Done():
 				cancelCtx, cancel := context.WithTimeout(context.Background(), backgroundRPCTimeout)
-				_ = a.client.Cancel(cancelCtx, childID, turnID)
+				_ = cli.Cancel(cancelCtx, childID, turnID)
 				cancel()
 				return
 			case <-wake:
@@ -594,7 +628,8 @@ func (a *AttachedApp) invokeSlash(ctx context.Context, line string) (<-chan ui.S
 			return
 		}
 		path, args := a.matchOpPath(fields)
-		res, err := a.client.OpsInvoke(ctx, protocol.OpsInvokeParams{
+		cli := a.currentClient()
+		res, err := cli.OpsInvoke(ctx, protocol.OpsInvokeParams{
 			SessionID: a.currentSessionID(),
 			Path:      path,
 			Args:      args,
@@ -644,7 +679,8 @@ func (a *AttachedApp) handleSudoUpdate(ctx context.Context, info *protocol.Updat
 	}
 	// Never run local sudo when attached to a remote daemon (--tls or
 	// brain-remote proxy) or on Windows: surface the manual host command.
-	if runtime.GOOS == "windows" || !a.client.IsLocalUnix() || info.Remote {
+	cli := a.currentClient()
+	if runtime.GOOS == "windows" || cli == nil || !cli.IsLocalUnix() || info.Remote {
 		out <- ui.StreamEvent{
 			Type: ui.StreamError,
 			Err:  fmt.Errorf("no write permission for %s on the daemon host; run on that host: sudo %s --self-update", dir, bin),
@@ -802,11 +838,15 @@ func (a *AttachedApp) resync() {
 	ctx, cancel := context.WithTimeout(context.Background(), backgroundRPCTimeout)
 	defer cancel()
 	sid := a.currentSessionID()
-	snap, err := TranscriptSnapshot(ctx, a.client, sid)
+	cli := a.currentClient()
+	if cli == nil {
+		return
+	}
+	snap, err := TranscriptSnapshot(ctx, cli, sid)
 	if err != nil {
 		return
 	}
-	if _, err := a.client.SessionAttach(ctx, sid, snap.LatestSeq); err != nil {
+	if _, err := cli.SessionAttach(ctx, sid, snap.LatestSeq); err != nil {
 		return
 	}
 
@@ -1051,7 +1091,9 @@ func (a *AttachedApp) takePrompt(interactionID string, release chan struct{}) bo
 func (a *AttachedApp) respond(p protocol.InteractionRespondParams) {
 	ctx, cancel := context.WithTimeout(context.Background(), backgroundRPCTimeout)
 	defer cancel()
-	_ = a.client.RespondInteraction(ctx, p)
+	if cli := a.currentClient(); cli != nil {
+		_ = cli.RespondInteraction(ctx, p)
+	}
 }
 
 // promptResolved releases the reply goroutine for a prompt resolved by the
@@ -1168,7 +1210,8 @@ func (a *AttachedApp) invokeSudo(ctx context.Context, line string, out chan<- ui
 			return a.statusCache.RunAsUser
 		},
 		SetRunAsUser: func(callCtx context.Context, user string) (string, error) {
-			res, err := a.client.ProjectSetRunAs(callCtx, protocol.ProjectSetRunAsParams{
+			cli := a.currentClient()
+			res, err := cli.ProjectSetRunAs(callCtx, protocol.ProjectSetRunAsParams{
 				Root:   a.root,
 				HostID: a.hostID,
 				User:   user,
@@ -1210,6 +1253,7 @@ func (a *AttachedApp) reattachAfterRunAs(ctx context.Context, runAsUser string) 
 	prevUnsub := a.unsub
 	a.unsub = nil
 	prevSnap := a.statusSnap
+	cli := a.client
 	a.mu.Unlock()
 
 	if prevUnsub != nil {
@@ -1221,7 +1265,7 @@ func (a *AttachedApp) reattachAfterRunAs(ctx context.Context, runAsUser string) 
 		resumeErr error
 	)
 	if !prevSnap.Temporary && prevSessID != "" {
-		newHandle, resumeErr = a.client.SessionResume(ctx, protocol.SessionResumeParams{
+		newHandle, resumeErr = cli.SessionResume(ctx, protocol.SessionResumeParams{
 			Root:     a.root,
 			HostID:   a.hostID,
 			Ref:      prevSessID,
@@ -1232,7 +1276,7 @@ func (a *AttachedApp) reattachAfterRunAs(ctx context.Context, runAsUser string) 
 	}
 	if newHandle == nil {
 		var newErr error
-		newHandle, newErr = a.client.SessionNew(ctx, protocol.SessionNewParams{
+		newHandle, newErr = cli.SessionNew(ctx, protocol.SessionNewParams{
 			Root:      a.root,
 			HostID:    a.hostID,
 			Mode:      prevSnap.Mode,
@@ -1248,7 +1292,7 @@ func (a *AttachedApp) reattachAfterRunAs(ctx context.Context, runAsUser string) 
 		}
 	}
 
-	newUnsub := a.client.SubscribeSession(newHandle.SessionID, a.onEvent)
+	newUnsub := cli.SubscribeSession(newHandle.SessionID, a.onEvent)
 	effectiveRunAs := strings.TrimSpace(newHandle.RunAsUser)
 	if effectiveRunAs == "" {
 		effectiveRunAs = strings.TrimSpace(newHandle.Status.RunAsUser)
@@ -1274,8 +1318,150 @@ func (a *AttachedApp) reattachAfterRunAs(ctx context.Context, runAsUser string) 
 	tUI := a.targetUI
 	a.mu.Unlock()
 
-	if _, err := a.client.SessionAttach(ctx, newHandle.SessionID, newHandle.LatestSeq); err != nil {
+	if _, err := cli.SessionAttach(ctx, newHandle.SessionID, newHandle.LatestSeq); err != nil {
 		return fmt.Errorf("attach reopened session after sudo change: %w", err)
+	}
+	if tUI != nil {
+		a.enqueue(func() {
+			_ = tUI.SetStatus(stBar)
+		}, false)
+	}
+	return nil
+}
+
+// ReconnectAfterDaemonRestart implements ui.DaemonUpdateReconnector by dialing
+// the replacement local daemon after an interactive sudo self-update restarts
+// it, resuming (or reopening) the workspace session, refreshing snapshot and
+// slash operations, swapping the active client and event subscription, and
+// closing the superseded daemon connection.
+func (a *AttachedApp) ReconnectAfterDaemonRestart(ctx context.Context) error {
+	a.mu.Lock()
+	if a.closed {
+		a.mu.Unlock()
+		return errors.New("attached session closed")
+	}
+	prevSessID := a.sessionID
+	prevSnap := a.statusSnap
+	dialFn := a.dialDaemonFn
+	a.mu.Unlock()
+
+	if dialFn == nil {
+		dialFn = pkgclient.DialOrStartDaemon
+	}
+
+	newCli, _, err := dialFn(ctx, pkgclient.DialOptions{
+		ClientName:          "sagittarius-tui-attach",
+		AutoSpawn:           true,
+		PreserveLiveSession: true,
+	})
+	if err != nil {
+		return fmt.Errorf("dial replacement daemon: %w", err)
+	}
+
+	closeNew := true
+	defer func() {
+		if closeNew {
+			_ = newCli.Close()
+		}
+	}()
+
+	var (
+		newHandle *protocol.SessionHandle
+		resumeErr error
+	)
+	if !prevSnap.Temporary && prevSessID != "" {
+		newHandle, resumeErr = newCli.SessionResume(ctx, protocol.SessionResumeParams{
+			Root:     a.root,
+			HostID:   a.hostID,
+			Ref:      prevSessID,
+			Mode:     prevSnap.Mode,
+			Model:    prevSnap.Model,
+			ReadOnly: prevSnap.ReadOnly,
+		})
+	}
+	if newHandle == nil {
+		var newErr error
+		newHandle, newErr = newCli.SessionNew(ctx, protocol.SessionNewParams{
+			Root:      a.root,
+			HostID:    a.hostID,
+			Mode:      prevSnap.Mode,
+			Model:     prevSnap.Model,
+			ReadOnly:  prevSnap.ReadOnly,
+			Temporary: prevSnap.Temporary,
+		})
+		if newErr != nil {
+			if resumeErr != nil {
+				return fmt.Errorf("reopen session after daemon restart (resume: %v; new: %w)", resumeErr, newErr)
+			}
+			return fmt.Errorf("reopen session after daemon restart: %w", newErr)
+		}
+	}
+
+	snap, err := newCli.SessionSnapshotWithParams(ctx, protocol.SessionSnapshotParams{
+		SessionID:      newHandle.SessionID,
+		OmitTranscript: true,
+	})
+	if err != nil {
+		return fmt.Errorf("snapshot reconnected session: %w", err)
+	}
+	opsRes, err := newCli.OpsList(ctx, newHandle.SessionID)
+	if err != nil {
+		return fmt.Errorf("list reconnected session operations: %w", err)
+	}
+
+	latestSeq := snap.LatestSeq
+	if latestSeq == 0 {
+		latestSeq = newHandle.LatestSeq
+	}
+	stSnap := snap.Session.Status
+	if stSnap.Mode == "" && newHandle.Status.Mode != "" {
+		stSnap = newHandle.Status
+	}
+	effectiveRunAs := strings.TrimSpace(snap.Session.RunAsUser)
+	if effectiveRunAs == "" {
+		effectiveRunAs = strings.TrimSpace(stSnap.RunAsUser)
+	}
+	if effectiveRunAs == "" {
+		effectiveRunAs = strings.TrimSpace(newHandle.RunAsUser)
+	}
+	if effectiveRunAs == "" {
+		effectiveRunAs = strings.TrimSpace(prevSnap.RunAsUser)
+	}
+	stSnap.RunAsUser = effectiveRunAs
+	stBar := statusBarFromSnapshot(stSnap, effectiveRunAs)
+
+	newUnsub := newCli.SubscribeSession(newHandle.SessionID, a.onEvent)
+
+	a.mu.Lock()
+	if a.closed {
+		a.mu.Unlock()
+		newUnsub()
+		return errors.New("attached session closed")
+	}
+	prevUnsub := a.unsub
+	prevCli := a.client
+	a.client = newCli
+	a.ownsClient = true
+	a.sessionID = newHandle.SessionID
+	a.unsub = newUnsub
+	a.latestSeq = latestSeq
+	a.statusSnap = stSnap
+	a.statusCache = stBar
+	a.cachedOps = opsRes.Operations
+	tUI := a.targetUI
+	a.mu.Unlock()
+
+	closeNew = false
+
+	if prevUnsub != nil {
+		prevUnsub()
+	}
+	if prevCli != nil && prevCli != newCli {
+		_ = prevCli.Close()
+	}
+
+	if _, err := newCli.SessionAttach(ctx, newHandle.SessionID, latestSeq); err != nil {
+		return fmt.Errorf("attach reconnected session: %w", err)
 	}
 	if tUI != nil {
 		a.enqueue(func() {

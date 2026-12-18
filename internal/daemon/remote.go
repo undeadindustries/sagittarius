@@ -358,7 +358,7 @@ func (s *Server) handleRemoteSave(_ context.Context, raw json.RawMessage) (any, 
 			return nil, &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: err.Error()}
 		}
 		if id == "" {
-			id = remote.DeriveHostID(iapCfg.Instance)
+			id = remote.DeriveIAPHostID(iapCfg.Account, iapCfg.Project, iapCfg.Instance)
 		}
 	} else {
 		if err := remote.ValidateSSHDestination(sshDest); err != nil {
@@ -368,16 +368,13 @@ func (s *Server) handleRemoteSave(_ context.Context, raw json.RawMessage) (any, 
 			id = remote.DeriveHostID(sshDest)
 		}
 	}
-	defaultRoot := strings.TrimSpace(in.DefaultRoot)
-	if defaultRoot != "" {
-		if !strings.HasPrefix(defaultRoot, "/") {
-			return nil, &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: "defaultRoot must be an absolute remote path"}
-		}
-		defaultRoot = remote.CleanRemotePath(defaultRoot)
+	defaultRoot, err := config.NormalizeRemoteDefaultRoot(in.DefaultRoot)
+	if err != nil {
+		return nil, &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: err.Error()}
 	}
 
 	var prevProf, savedProf config.RemoteHostProfile
-	_, _, err := s.storeReg.Global().Mutate(0, func(gs *config.Settings) error {
+	_, _, err = s.storeReg.Global().Mutate(0, func(gs *config.Settings) error {
 		existing, _ := gs.RemoteHosts()
 		if _, exists := existing[id]; exists && in.CreateOnly {
 			return fmt.Errorf("a host named %q already exists; select it from the list or choose another Profile ID", id)
@@ -423,28 +420,79 @@ func (s *Server) handleRemoteSave(_ context.Context, raw json.RawMessage) (any, 
 		prevProf.Port != savedProf.Port ||
 		prevProf.EffectiveTransport() != savedProf.EffectiveTransport() ||
 		iapCredentialsChanged(prevProf.IAP, savedProf.IAP)
+	proxyPathChanged := strings.TrimSpace(prevProf.ProxyPath) != strings.TrimSpace(savedProf.ProxyPath)
+	brainRemoteChanged := prevProf.BrainRemote.Enabled != savedProf.BrainRemote.Enabled
 	// If brain-remote consent was revoked or the endpoint changed, tear down
 	// any cached peer and active proxied sessions immediately.
 	if !savedProf.BrainRemote.HasValidConsent() || endpointChanged {
 		s.evictBrainHost(id)
 	}
-	if endpointChanged ||
-		strings.TrimSpace(prevProf.ProxyPath) != strings.TrimSpace(savedProf.ProxyPath) ||
-		prevProf.BrainRemote.Enabled != savedProf.BrainRemote.Enabled {
-		if endpointChanged && prevProf.IsGCPIAP() {
+	if endpointChanged || proxyPathChanged || brainRemoteChanged {
+		// Tear down sessions, pooled proxies, watchers, terminals, LSPs,
+		// uploads, and cached project stores BEFORE evicting the shared IAP
+		// client so watchHost/reconnectLoop cannot immediately redial stale
+		// targets.
+		s.evictRemoteHostTransport(id)
+		if prevProf.IsGCPIAP() {
 			remote.EvictIAPClient(prevProf.IAP, prevProf.Port)
 		}
-		// Terminals and watches bound to the old transport or mode must not
-		// outlive the profile change.
-		if s.fsWatchMgr != nil {
-			s.fsWatchMgr.CloseRemoteHost(id)
-		}
-		if s.termMgr != nil {
-			s.termMgr.KillHost(id)
+		if savedProf.IsGCPIAP() {
+			remote.EvictIAPClient(savedProf.IAP, savedProf.Port)
 		}
 	}
 	s.forgetRemoteHost(id)
 	return remoteHostItemFromProfile(id, savedProf, remote.StateEvent{}), nil
+}
+
+// closeRemoteHostSessions closes and removes every live local-brain session
+// bound to remote hostID so editing or removing the host profile releases all
+// pooled ToolHost leases before transport teardown.
+func (s *Server) closeRemoteHostSessions(hostID string) {
+	id := strings.TrimSpace(hostID)
+	if id == "" {
+		return
+	}
+	s.mu.Lock()
+	var victims []*managedSession
+	for sid, ms := range s.sessions {
+		if ms != nil && ms.eng != nil && ms.eng.Workspace.HostID == id {
+			victims = append(victims, ms)
+			delete(s.sessions, sid)
+		}
+	}
+	s.mu.Unlock()
+
+	reason := fmt.Sprintf("remote host %q updated or removed", id)
+	for _, ms := range victims {
+		_ = ms.Close(reason)
+	}
+}
+
+// evictRemoteHostTransport tears down every live session, pooled ToolHost,
+// watcher, terminal, LSP, staged upload, and cached project store bound to
+// hostID so reconnect loops stop before any underlying IAP tunnel is evicted.
+func (s *Server) evictRemoteHostTransport(hostID string) {
+	id := strings.TrimSpace(hostID)
+	if id == "" {
+		return
+	}
+	s.closeRemoteHostSessions(id)
+	if s.remotePool != nil {
+		s.remotePool.EvictHost(id)
+	}
+	if s.fsWatchMgr != nil {
+		s.fsWatchMgr.CloseRemoteHost(id)
+	}
+	if s.termMgr != nil {
+		s.termMgr.KillHost(id)
+	}
+	if s.editorLSP != nil {
+		s.editorLSP.StopRemoteHost(id)
+	}
+	s.abortFSUploadsForHost(id)
+	if s.storeReg != nil {
+		s.storeReg.EvictHostProjects(id)
+	}
 }
 
 func iapCredentialsChanged(a, b *config.GCPIAPConfig) bool {
@@ -499,15 +547,19 @@ func (s *Server) handleRemoteImportComputeINI(_ context.Context, raw json.RawMes
 	if err != nil {
 		return nil, &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: err.Error()}
 	}
+	for _, entry := range saved {
+		s.evictBrainHost(entry.ID)
+		s.evictRemoteHostTransport(entry.ID)
+		if entry.Profile.IsGCPIAP() {
+			remote.EvictIAPClient(entry.Profile.IAP, entry.Profile.Port)
+		}
+		s.forgetRemoteHost(entry.ID)
+		res.Imported = append(res.Imported, remoteHostItemFromProfile(entry.ID, entry.Profile, remote.StateEvent{}))
+	}
 	for _, prev := range evicted {
 		if prev.IsGCPIAP() {
 			remote.EvictIAPClient(prev.IAP, prev.Port)
 		}
-	}
-	for _, entry := range saved {
-		s.evictBrainHost(entry.ID)
-		s.forgetRemoteHost(entry.ID)
-		res.Imported = append(res.Imported, remoteHostItemFromProfile(entry.ID, entry.Profile, remote.StateEvent{}))
 	}
 	return res, nil
 }
@@ -541,18 +593,11 @@ func (s *Server) handleRemoteRemove(_ context.Context, raw json.RawMessage) (any
 	if err != nil {
 		return nil, err
 	}
+	s.evictBrainHost(id)
+	s.evictRemoteHostTransport(id)
 	if prevProf.IsGCPIAP() {
 		remote.EvictIAPClient(prevProf.IAP, prevProf.Port)
 	}
-	if s.fsWatchMgr != nil {
-		s.fsWatchMgr.CloseRemoteHost(id)
-	}
-	if s.termMgr != nil {
-		s.termMgr.KillHost(id)
-	}
-	s.editorLSP.StopRemoteHost(id)
-	s.abortFSUploadsForHost(id)
-	s.evictBrainHost(id)
 	s.forgetRemoteHost(id)
 	return protocol.OKResult{OK: true}, nil
 }
@@ -666,7 +711,7 @@ func (s *Server) handleRemoteDiscoverGCP(ctx context.Context, raw json.RawMessag
 			MachineType:       inst.MachineType,
 			InternalIP:        inst.InternalIP,
 			ExternalIP:        inst.ExternalIP,
-			AlreadyConfigured: isGCPInstanceConfigured(hosts, inst),
+			AlreadyConfigured: isGCPInstanceConfigured(hosts, inst, account, credsFile),
 		})
 	}
 	return &protocol.RemoteDiscoverGCPResult{
@@ -676,7 +721,9 @@ func (s *Server) handleRemoteDiscoverGCP(ctx context.Context, raw json.RawMessag
 	}, nil
 }
 
-func isGCPInstanceConfigured(hosts map[string]config.RemoteHostProfile, inst remote.DiscoveredGCEInstance) bool {
+func isGCPInstanceConfigured(hosts map[string]config.RemoteHostProfile, inst remote.DiscoveredGCEInstance, account, credsFile string) bool {
+	wantAccount := strings.TrimSpace(account)
+	wantCreds := strings.TrimSpace(credsFile)
 	for _, prof := range hosts {
 		if prof.EffectiveTransport() != config.TransportGCPIAP || prof.IAP == nil {
 			continue
@@ -685,6 +732,12 @@ func isGCPInstanceConfigured(hosts map[string]config.RemoteHostProfile, inst rem
 			continue
 		}
 		if strings.TrimSpace(prof.IAP.Instance) != strings.TrimSpace(inst.Name) {
+			continue
+		}
+		if !strings.EqualFold(strings.TrimSpace(prof.IAP.Account), wantAccount) {
+			continue
+		}
+		if strings.TrimSpace(prof.IAP.CredentialsFile) != wantCreds {
 			continue
 		}
 		zone := strings.TrimSpace(prof.IAP.Zone)

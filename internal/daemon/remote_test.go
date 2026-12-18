@@ -719,3 +719,153 @@ func TestDaemonRemoteSession_TurnDiffUndoAD174AndPlacements(t *testing.T) {
 		t.Fatalf("MCP runsOn:host marker HOME = %q, err = %v (want remote-home)", string(mcpHome), err)
 	}
 }
+
+func TestDaemonRemoteSaveAndRemoveCloseLiveSessionsAndEvictPool(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX remote workspace test")
+	}
+	clientHome := t.TempDir()
+	remoteHome := filepath.Join(t.TempDir(), "remote-home")
+	if err := os.MkdirAll(remoteHome, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	sshBin := installDaemonFakeSSH(t, t.TempDir(), remoteHome, "")
+
+	t.Setenv("SAGITTARIUS_HOME", clientHome)
+	t.Setenv("SAGITTARIUS_FORCE_FILE_STORAGE", "true")
+
+	sockDir, err := os.MkdirTemp("", "sag-devict-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+	sockPath := filepath.Join(sockDir, "d.sock")
+
+	srv, err := daemon.NewServer(daemon.ServerOptions{
+		SocketPath:        sockPath,
+		SkipLoginShellEnv: true,
+		SSHBinary:         sshBin,
+		SSHBaseEnv: []string{
+			"HOME=" + clientHome,
+			"PATH=" + os.Getenv("PATH"),
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	ln, err := daemon.Listen(sockPath)
+	if err != nil {
+		t.Fatalf("Listen: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_ = srv.ServeListener(ctx, ln)
+	}()
+	t.Cleanup(func() {
+		cancel()
+		_ = srv.Close()
+		<-done
+	})
+
+	cli, _, err := client.DialOrStartDaemon(ctx, client.DialOptions{
+		SocketPath:    sockPath,
+		ClientName:    "evict-test",
+		ClientVersion: "dev",
+	})
+	if err != nil {
+		t.Fatalf("DialOrStartDaemon: %v", err)
+	}
+	t.Cleanup(func() { _ = cli.Close() })
+
+	if _, err := cli.RemoteSave(ctx, protocol.RemoteSaveParams{
+		ID:          "devbox",
+		SSH:         "alice@box-v1",
+		DefaultRoot: "~/repo",
+	}); err != nil {
+		t.Fatalf("initial RemoteSave: %v", err)
+	}
+
+	projDir := filepath.Join(remoteHome, "repo")
+	if err := os.MkdirAll(projDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	handle1, err := cli.SessionNew(ctx, protocol.SessionNewParams{
+		Root:   projDir,
+		HostID: "devbox",
+	})
+	if err != nil {
+		t.Fatalf("SessionNew 1: %v", err)
+	}
+
+	closedCh1 := make(chan struct{}, 1)
+	unsub1 := cli.SubscribeSession(handle1.SessionID, func(ev protocol.Event) {
+		if ev.Type == protocol.EventSessionClosed {
+			select {
+			case closedCh1 <- struct{}{}:
+			default:
+			}
+		}
+	})
+	if _, err := cli.SessionAttach(ctx, handle1.SessionID, 0); err != nil {
+		t.Fatalf("SessionAttach 1: %v", err)
+	}
+
+	// Updating the endpoint must close live sessions and evict the pooled proxy.
+	if _, err := cli.RemoteSave(ctx, protocol.RemoteSaveParams{
+		ID:          "devbox",
+		SSH:         "alice@box-v2",
+		DefaultRoot: "~/repo",
+	}); err != nil {
+		t.Fatalf("RemoteSave endpoint change: %v", err)
+	}
+	select {
+	case <-closedCh1:
+	case <-time.After(3 * time.Second):
+		t.Fatal("expected RemoteSave endpoint change to close live remote session")
+	}
+	unsub1()
+
+	listAfterEdit, err := cli.RemoteList(ctx)
+	if err != nil {
+		t.Fatalf("RemoteList after edit: %v", err)
+	}
+	for _, h := range listAfterEdit.Hosts {
+		if h.ID == "devbox" && h.State != "idle" {
+			t.Fatalf("expected devbox pool evicted to idle after endpoint edit, got state=%q", h.State)
+		}
+	}
+
+	// Open a second session and verify RemoteRemove closes it and evicts the pool too.
+	handle2, err := cli.SessionNew(ctx, protocol.SessionNewParams{
+		Root:   projDir,
+		HostID: "devbox",
+	})
+	if err != nil {
+		t.Fatalf("SessionNew 2: %v", err)
+	}
+	closedCh2 := make(chan struct{}, 1)
+	unsub2 := cli.SubscribeSession(handle2.SessionID, func(ev protocol.Event) {
+		if ev.Type == protocol.EventSessionClosed {
+			select {
+			case closedCh2 <- struct{}{}:
+			default:
+			}
+		}
+	})
+	if _, err := cli.SessionAttach(ctx, handle2.SessionID, 0); err != nil {
+		t.Fatalf("SessionAttach 2: %v", err)
+	}
+
+	if err := cli.RemoteRemove(ctx, "devbox"); err != nil {
+		t.Fatalf("RemoteRemove: %v", err)
+	}
+	select {
+	case <-closedCh2:
+	case <-time.After(3 * time.Second):
+		t.Fatal("expected RemoteRemove to close live remote session")
+	}
+	unsub2()
+}

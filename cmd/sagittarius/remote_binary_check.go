@@ -47,15 +47,17 @@ func (c remoteBinaryCheck) run(ctx context.Context, hostID string, prof config.R
 		BatchMode:     !c.isTTY,
 	})
 	if err != nil || !res.OK {
-		c.printf("warning: could not check the sagittarius binary on %s: %s\n", prof.SSH, firstNonBlank(errText(err), res.Error, "probe failed"))
+		target := firstNonBlank(prof.TargetSummary(), hostID)
+		c.printf("warning: could not check the sagittarius binary on %s: %s\n", target, firstNonBlank(errText(err), res.Error, "probe failed"))
 		return nil
 	}
 	if !res.NeedsProvision {
 		return nil
 	}
+	target := firstNonBlank(prof.TargetSummary(), hostID)
 	missing := res.BinaryStatus == protocol.RemoteBinaryMissing || res.RemoteBinaryPath == ""
 	newer := res.BinaryStatus == protocol.RemoteBinaryNewer
-	summary := describeRemoteSkew(prof.SSH, res, missing)
+	summary := describeRemoteSkew(target, res, missing)
 
 	install := false
 	switch {
@@ -95,13 +97,13 @@ func (c remoteBinaryCheck) run(ctx context.Context, hostID string, prof config.R
 			BatchMode:           !c.isTTY,
 		})
 		if pErr != nil {
-			return fmt.Errorf("install sagittarius on %s: %w", prof.SSH, pErr)
+			return fmt.Errorf("install sagittarius on %s: %w", target, pErr)
 		}
 		c.printf("Installed %s at %s.\n", pres.Version, pres.InstalledPath)
 		return nil
 	}
 	if missing {
-		return fmt.Errorf("%w (%s)", errRemoteBinaryMissing, prof.SSH)
+		return fmt.Errorf("%w (%s)", errRemoteBinaryMissing, target)
 	}
 	c.printf("Continuing with the installed version; remote tools may misbehave if the versions disagree.\n")
 	return nil

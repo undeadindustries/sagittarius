@@ -1,10 +1,11 @@
-import { confirmAction } from "./confirm.ts";
+import { chooseAction, confirmAction, type ChoiceButton } from "./confirm.ts";
 import { btn, clearNode, el, formatError } from "./dom.ts";
 import { formatHostStateBadge } from "./format.ts";
 import {
   attachPathAutocomplete,
   expandLeadingTilde,
   REMOTE_DEBOUNCE_MS,
+  splitPathForCompletion,
   type PathSource,
 } from "./path_autocomplete.ts";
 import {
@@ -14,6 +15,8 @@ import {
   extractPermissionDeniedInfo,
   findExistingHostForAlias,
   isValidPosixUsername,
+  parseSkewError,
+  skewPrompt,
   type StatusTone,
 } from "./remote_status.ts";
 import { rpc } from "./rpc.ts";
@@ -22,11 +25,125 @@ import type {
   RemoteBrowseResult,
   RemoteGCPInstance,
   RemoteHostItem,
+  RemoteSkewData,
   RemoteTestResult,
 } from "./types.ts";
 import type { WorkspaceController } from "./workspace.ts";
 
 export { extractPermissionDeniedInfo, isValidPosixUsername };
+
+const SKEW_CHOICE_INSTALL = "install";
+const SKEW_CHOICE_ACCEPT = "accept";
+
+/**
+ * Raised when the user cancels a remote binary install or version-skew prompt
+ * so dialog callers can leave the form open without rendering a failure alert.
+ */
+export class RemoteSkewCancelled extends Error {
+  constructor() {
+    super("Remote binary install was cancelled.");
+    this.name = "RemoteSkewCancelled";
+  }
+}
+
+/** Minimal workspace hooks needed by runWithRemoteBinaryCheck. */
+export interface RemoteBinaryCheckHost {
+  getRemoteHosts(): RemoteHostItem[];
+  refreshLists?: () => Promise<void>;
+  showToast?: (msg: string, isError?: boolean) => void;
+}
+
+/**
+ * Runs a remote daemon RPC and, if the daemon reports a missing or mismatched
+ * remote Sagittarius binary (-32011), prompts the user to install, update, or
+ * accept skew and retries the call once.
+ */
+export async function runWithRemoteBinaryCheck<T>(
+  ws: RemoteBinaryCheckHost,
+  call: () => Promise<T>,
+  opts?: { onStatus?: (label: string) => void },
+): Promise<T> {
+  try {
+    return await call();
+  } catch (err) {
+    const skew = parseSkewError(err);
+    if (!skew) throw err;
+    await resolveRemoteSkewForDialog(ws, skew, opts?.onStatus);
+    return await call();
+  }
+}
+
+async function resolveRemoteSkewForDialog(
+  ws: RemoteBinaryCheckHost,
+  skew: RemoteSkewData,
+  onStatus: ((label: string) => void) | undefined,
+): Promise<void> {
+  const host = ws.getRemoteHosts().find((h) => h.id === skew.hostId);
+  const hostName = host?.label || skew.hostId;
+  const prompt = skewPrompt(skew, hostName);
+  const isUpdate = skew.reason !== "missing";
+  const choices: ChoiceButton[] = [];
+  if (prompt.installIsDestructive) {
+    if (prompt.canAcceptSkew) {
+      choices.push({
+        id: SKEW_CHOICE_ACCEPT,
+        label: "Connect Anyway",
+        className: "btn btn-sm btn-primary",
+      });
+    }
+    if (prompt.installLabel) {
+      choices.push({
+        id: SKEW_CHOICE_INSTALL,
+        label: prompt.installLabel,
+        className: "btn btn-sm btn-outline-warning",
+      });
+    }
+  } else {
+    if (prompt.installLabel) {
+      choices.push({
+        id: SKEW_CHOICE_INSTALL,
+        label: prompt.installLabel,
+        className: "btn btn-sm btn-primary",
+      });
+    }
+    if (prompt.canAcceptSkew) {
+      choices.push({
+        id: SKEW_CHOICE_ACCEPT,
+        label: "Connect Anyway",
+        className: "btn btn-sm btn-outline-secondary",
+      });
+    }
+  }
+  const choice = await chooseAction({ title: prompt.title, body: prompt.body, choices });
+  if (choice === SKEW_CHOICE_ACCEPT) {
+    await rpc.remoteAcceptSkew(skew.hostId);
+    return;
+  }
+  if (choice === SKEW_CHOICE_INSTALL) {
+    onStatus?.(isUpdate ? "Updating Sagittarius..." : "Installing Sagittarius...");
+    try {
+      await rpc.remoteProvision(skew.hostId, true);
+      ws.showToast?.(`${isUpdate ? "Updated" : "Installed"} Sagittarius on ${hostName}.`);
+    } catch (err) {
+      const msg = `${isUpdate ? "Update" : "Install"} on ${hostName} failed: ${formatError(err)}`;
+      ws.showToast?.(msg, true);
+      throw new Error(msg);
+    }
+    void ws.refreshLists?.();
+    return;
+  }
+  throw new RemoteSkewCancelled();
+}
+
+/**
+ * Normalizes a typed remote path before opening the inline folder picker:
+ * returns the completable directory prefix (matching Create New Workspace),
+ * or "" to fall back to the host's home directory for empty or relative values.
+ */
+export function normalizeRemoteBrowseStart(raw: string): string {
+  const parts = splitPathForCompletion(raw.trim());
+  return parts ? parts.dir : "";
+}
 
 /**
  * Per-host Test / Install progress. It lives outside the list render so a
@@ -523,7 +640,7 @@ function openRemoteHostModal(opts: RemoteHostModalOptions): void {
           folderPickerSlot.appendChild(
             renderInlineRemoteFolderPicker({
               hostId: editing.id,
-              initialPath: defaultRootInp.value.trim(),
+              initialPath: normalizeRemoteBrowseStart(defaultRootInp.value),
               onPick: (pickedPath) => {
                 defaultRootInp.value = pickedPath;
                 clearNode(folderPickerSlot);
@@ -878,6 +995,10 @@ export async function renderRemoteHostsBody(
         aliases,
         ...(initialAlias ? { initialAlias } : {}),
         onSaved: async (saved) => {
+          hostStatus.delete(saved.id);
+          if (editing && editing.id !== saved.id) {
+            hostStatus.delete(editing.id);
+          }
           await ws.refreshLists();
           await load(`Saved remote host "${saved.id}".`);
         },
@@ -1079,6 +1200,10 @@ export async function renderRemoteHostsBody(
 export interface DiscoverGCPModalOptions {
   /** Optional GCP project ID to prefill before listing VMs. */
   initialProject?: string;
+  /** Optional Google account email to prefill before listing VMs. */
+  initialAccount?: string;
+  /** Optional credentials or ADC JSON file path to prefill before listing VMs. */
+  initialCredentialsFile?: string;
   /** Runs after one or more selected VMs are saved as gcp-iap host profiles. */
   onAdded: (added: RemoteHostItem[]) => void | Promise<void>;
 }
@@ -1123,6 +1248,7 @@ export function openDiscoverGCPModal(opts: DiscoverGCPModalOptions): void {
     className: inputCls,
     attrs: {
       type: "text",
+      value: opts.initialAccount?.trim() ?? "",
       placeholder: "you@company.com (optional Google account)",
     },
   });
@@ -1131,6 +1257,7 @@ export function openDiscoverGCPModal(opts: DiscoverGCPModalOptions): void {
     className: inputCls,
     attrs: {
       type: "text",
+      value: opts.initialCredentialsFile?.trim() ?? "",
       placeholder: "optional path to credentials / ADC JSON file",
     },
   });
@@ -1494,6 +1621,9 @@ export function openDiscoverGCPModal(opts: DiscoverGCPModalOptions): void {
       text: "Leave blank to use Application Default Credentials or gcloud CLI login.",
     }),
   ]);
+  if (accountInp.value || credFileInp.value) {
+    credDetails.open = true;
+  }
 
   const headEl = el("div", { className: "sag-prov-modal-head" }, [
     el("div", { className: "sag-prov-modal-title-wrap" }, [
@@ -1773,6 +1903,8 @@ export interface InlineAddHostOptions {
   onSelectExisting?: (hostId: string) => void | Promise<void>;
   /** Runs after the daemon saved the profile; receives the stored host. */
   onSaved: (host: RemoteHostItem) => void | Promise<void>;
+  /** Optional status notice callback (e.g. when Discover GCP VMs adds multiple hosts). */
+  onNotice?: (message: string) => void;
   /** Shows a Cancel button when set. */
   onCancel?: () => void;
 }
@@ -1803,7 +1935,9 @@ export function renderInlineAddHostForm(opts: InlineAddHostOptions): HTMLElement
   const iapProjectInp = field("inline-iap-project", "my-gcp-project-id");
   const iapInstanceInp = field("inline-iap-instance", "gce-vm-name");
   const iapZoneInp = field("inline-iap-zone", "us-central1-a (optional, auto-detected)");
+  const iapAccountInp = field("inline-iap-account", "optional Google email (multi-account)");
   const iapSshUserInp = field("inline-iap-ssh-user", "optional POSIX user override");
+  const iapCredFileInp = field("inline-iap-credfile", "optional path to credentials / ADC JSON");
   const idInp = field("inline-host-id", "optional, derived from host or instance");
   const portInp = field("inline-host-port", "22", "number");
   const labelInp = field("inline-host-label", "optional display name", "text", false);
@@ -1853,6 +1987,17 @@ export function renderInlineAddHostForm(opts: InlineAddHostOptions): HTMLElement
     if (!msg) return;
     errBox.appendChild(el("div", { className: "alert alert-danger py-2 small mb-2", text: msg }));
   };
+  const showInfo = (msg: string): void => {
+    clearNode(errBox);
+    if (!msg) return;
+    errBox.appendChild(
+      el("div", {
+        className: "alert alert-info py-2 small mb-2",
+        attrs: { role: "status" },
+        text: msg,
+      }),
+    );
+  };
 
   let saving = false;
   const saveBtn = btn("Add Host", "btn btn-sm btn-primary", () => {
@@ -1865,7 +2010,9 @@ export function renderInlineAddHostForm(opts: InlineAddHostOptions): HTMLElement
     const project = iapProjectInp.value.trim();
     const instance = iapInstanceInp.value.trim();
     const zone = iapZoneInp.value.trim();
+    const account = iapAccountInp.value.trim();
     const sshUser = iapSshUserInp.value.trim();
+    const credentialsFile = iapCredFileInp.value.trim();
 
     if (isIAP) {
       if (!project) {
@@ -1899,7 +2046,9 @@ export function renderInlineAddHostForm(opts: InlineAddHostOptions): HTMLElement
                 project,
                 instance,
                 ...(zone ? { zone } : {}),
+                ...(account ? { account } : {}),
                 ...(sshUser ? { sshUser } : {}),
+                ...(credentialsFile ? { credentialsFile } : {}),
               },
             }
           : {}),
@@ -1938,12 +2087,26 @@ export function renderInlineAddHostForm(opts: InlineAddHostOptions): HTMLElement
   ]);
 
   const discoverBtn = btn("Discover GCP VMs…", "btn btn-sm btn-outline-info", () => {
+    const initialProject = iapProjectInp.value.trim();
+    const initialAccount = iapAccountInp.value.trim();
+    const initialCredentialsFile = iapCredFileInp.value.trim();
     openDiscoverGCPModal({
-      ...(iapProjectInp.value.trim() ? { initialProject: iapProjectInp.value.trim() } : {}),
+      ...(initialProject ? { initialProject } : {}),
+      ...(initialAccount ? { initialAccount } : {}),
+      ...(initialCredentialsFile ? { initialCredentialsFile } : {}),
       onAdded: async (added) => {
         const first = added[0];
-        if (first) {
-          await opts.onSaved(first);
+        if (!first) return;
+        const multiNote =
+          added.length > 1
+            ? `Added ${added.length} Google Cloud IAP hosts; selected "${first.label || first.id}" (${added.length - 1} more available in the host list).`
+            : "";
+        if (multiNote) {
+          opts.onNotice?.(multiNote);
+        }
+        await opts.onSaved(first);
+        if (multiNote && !opts.onNotice && panel.isConnected) {
+          showInfo(multiNote);
         }
       },
     });
@@ -1961,6 +2124,15 @@ export function renderInlineAddHostForm(opts: InlineAddHostOptions): HTMLElement
     el("div", { className: "row g-2 mb-2" }, [
       col("col-12 col-md-6", "Zone (optional)", "inline-iap-zone", iapZoneInp),
       col("col-12 col-md-6", "SSH User (optional)", "inline-iap-ssh-user", iapSshUserInp),
+    ]),
+    el("div", { className: "row g-2 mb-2" }, [
+      col("col-12 col-md-6", "Google Account (optional)", "inline-iap-account", iapAccountInp),
+      col(
+        "col-12 col-md-6",
+        "Credentials / ADC File (optional)",
+        "inline-iap-credfile",
+        iapCredFileInp,
+      ),
     ]),
   ]);
 
@@ -2144,9 +2316,25 @@ export function renderInlineRemoteFolderPicker(opts: InlineFolderPickerOptions):
       renderDirListing(list, res, (next) => void load(next));
     } catch (e) {
       if (mine !== seq) return;
+      current = "";
+      header.textContent = target || "Remote home (~)";
+      header.title = target || "";
       clearNode(list);
       list.appendChild(
-        el("div", { className: "alert alert-danger small py-2 mb-0", text: formatError(e) }),
+        el(
+          "div",
+          {
+            className:
+              "alert alert-danger small py-2 mb-0 d-flex flex-wrap align-items-center justify-content-between gap-2",
+            attrs: { role: "alert" },
+          },
+          [
+            el("span", { text: formatError(e) }),
+            btn("Browse Home (~)", "btn btn-sm btn-outline-light py-0 flex-shrink-0", () => {
+              void load("");
+            }),
+          ],
+        ),
       );
     }
   };
@@ -2169,6 +2357,7 @@ export async function renderRemoteBrowseBody(
   initialHostId: string,
   onOpened: () => void,
   temporary = false,
+  flash = "",
 ): Promise<void> {
   clearNode(bodyEl);
   let hosts: RemoteHostItem[] = [];
@@ -2185,10 +2374,18 @@ export async function renderRemoteBrowseBody(
     return;
   }
 
+  let pendingNotice = "";
+  const noteInlineAdd = (msg: string): void => {
+    pendingNotice = msg;
+    ws.showToast?.(msg);
+  };
+
   // After an inline add, rebuild the dialog with the new host selected.
   const reopenWith = async (saved: RemoteHostItem): Promise<void> => {
+    const nextFlash = pendingNotice;
+    pendingNotice = "";
     await ws.refreshLists();
-    await renderRemoteBrowseBody(bodyEl, ws, saved.id, onOpened, temporary);
+    await renderRemoteBrowseBody(bodyEl, ws, saved.id, onOpened, temporary, nextFlash);
   };
 
   if (hosts.length === 0) {
@@ -2197,7 +2394,12 @@ export async function renderRemoteBrowseBody(
         className: "small text-secondary mb-2",
         text: "No remote hosts yet. Add an OpenSSH or Google Cloud IAP host to browse its folders.",
       }),
-      renderInlineAddHostForm({ aliases, existingHosts: hosts, onSaved: reopenWith }),
+      renderInlineAddHostForm({
+        aliases,
+        existingHosts: hosts,
+        onNotice: noteInlineAdd,
+        onSaved: reopenWith,
+      }),
     );
     return;
   }
@@ -2285,6 +2487,7 @@ export async function renderRemoteBrowseBody(
           aliases,
           existingHosts: hosts,
           onSelectExisting: selectBrowseHost,
+          onNotice: noteInlineAdd,
           onSaved: reopenWith,
           onCancel: () => {
             clearNode(addHostSlot);
@@ -2351,6 +2554,15 @@ export async function renderRemoteBrowseBody(
   };
 
   bodyEl.append(
+    ...(flash
+      ? [
+          el("div", {
+            className: "alert alert-info py-2 small mb-2",
+            attrs: { role: "status" },
+            text: flash,
+          }),
+        ]
+      : []),
     el("div", { className: "mb-2" }, [
       el("label", { className: "form-label small mb-1", text: "Remote SSH Host", attrs: { for: "rem-browse-host" } }),
       hostSel,

@@ -678,15 +678,11 @@ func TestIAPStalePreReconnectACKIgnored(t *testing.T) {
 	}
 	_ = ws1
 
-	// Inject a stale gen=1 ACK with a smaller byte count than confirmed (18).
-	// Before the fix, sendLoop checked sig.code == -1 before sig.gen != gen and
-	// killed the reconnected tunnel with "out-of-order IAP ACK".
+	// Inject a stale pre-reconnect ACK with a smaller byte count than confirmed (18).
+	// recordServerAck advances monotonically via CAS so stale smaller ACKs are
+	// ignored without killing the reconnected tunnel.
 	ic := rawConn.(*iapConn)
-	select {
-	case ic.reconnectCh <- iapReconnectSignal{gen: 1, code: -1, err: ackUpdateErr(1)}:
-	case <-ctx.Done():
-		t.Fatal("timed out queueing stale gen=1 ACK")
-	}
+	ic.recordServerAck(1)
 
 	// Send and read back a frame on gen=2 to prove the tunnel is still alive.
 	want := []byte("post-reconnect-ok")
@@ -767,4 +763,297 @@ func TestIAPCloseCancelsInFlightReconnectPromptly(t *testing.T) {
 	if elapsed := time.Since(start); elapsed > 2*time.Second {
 		t.Fatalf("Close() blocked for %s waiting on in-flight reconnect (expected prompt cancel)", elapsed)
 	}
+}
+
+func TestIAPTunnelAckFloodDuringReconnectReplayNoDeadlock(t *testing.T) {
+	t.Parallel()
+
+	upgrader := websocket.Upgrader{
+		Subprotocols: []string{iapSubprotocol},
+		CheckOrigin:  func(*http.Request) bool { return true },
+	}
+
+	var (
+		mu          sync.Mutex
+		serverAcked uint64
+		reconnected = make(chan struct{})
+	)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ws, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer func() { _ = ws.Close() }()
+
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/v4/connect"):
+			_ = ws.WriteMessage(websocket.BinaryMessage, encodeIAPTestFrame(iapTagConnectSuccessSID, []byte("sid-ack-flood")))
+			// Read the first chunk, do NOT ack it, and drop the socket to force
+			// reconnect replay with unconfirmed data.
+			_, _, _ = ws.ReadMessage()
+			_ = ws.Close()
+
+		case strings.HasSuffix(r.URL.Path, "/v4/reconnect"):
+			var ackBuf [8]byte
+			binary.BigEndian.PutUint64(ackBuf[:], 0)
+			_ = ws.WriteMessage(websocket.BinaryMessage, encodeIAPTestFrame(iapTagReconnectSuccessAck, ackBuf[:]))
+			select {
+			case <-reconnected:
+			default:
+				close(reconnected)
+			}
+
+			var wsMu sync.Mutex
+			// Flood 300 inbound iapTagAck frames concurrently while reading
+			// replayed DATA frames — previously blocked readLoop on 1-buffered
+			// reconnectCh and deadlocked sendLoop.
+			for {
+				mt, payload, rErr := ws.ReadMessage()
+				if rErr != nil {
+					return
+				}
+				if mt != websocket.BinaryMessage || len(payload) < 2 {
+					continue
+				}
+				if binary.BigEndian.Uint16(payload[:2]) == iapTagData {
+					data, _, _ := decodeIAPVarBytes(payload[2:])
+					mu.Lock()
+					startAck := serverAcked
+					serverAcked += uint64(len(data))
+					endAck := serverAcked
+					mu.Unlock()
+
+					wsMu.Lock()
+					for step := uint64(1); step <= 300; step++ {
+						v := startAck + (uint64(len(data))*step)/300
+						if v > endAck {
+							v = endAck
+						}
+						var b [8]byte
+						binary.BigEndian.PutUint64(b[:], v)
+						_ = ws.WriteMessage(websocket.BinaryMessage, encodeIAPTestFrame(iapTagAck, b[:]))
+					}
+					_ = ws.WriteMessage(websocket.BinaryMessage, encodeIAPTestFrame(iapTagData, data))
+					wsMu.Unlock()
+				}
+			}
+		}
+	}))
+	defer srv.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	conn, err := DialIAP(ctx, IAPDialConfig{
+		Project:   "example-proj-123",
+		Zone:      "us-central1-a",
+		Instance:  "worker-vm-01",
+		Port:      22,
+		BaseURL:   "ws" + strings.TrimPrefix(srv.URL, "http") + "/v4",
+		TokenFunc: func(context.Context) (string, error) { return "tok", nil },
+	})
+	if err != nil {
+		t.Fatalf("DialIAP: %v", err)
+	}
+	defer func() { _ = conn.Close() }()
+
+	// Write several chunks (total > 64 KiB) that must be replayed on reconnect.
+	payload := bytes.Repeat([]byte("replay-flood-test-"), 4000)
+	if _, err := conn.Write(payload); err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+	select {
+	case <-reconnected:
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for reconnect")
+	}
+
+	_ = conn.SetReadDeadline(time.Now().Add(8 * time.Second))
+	got := make([]byte, len(payload))
+	if _, err := io.ReadFull(conn, got); err != nil {
+		t.Fatalf("ReadFull during ACK flood failed (deadlock?): %v", err)
+	}
+	if !bytes.Equal(got, payload) {
+		t.Fatalf("replayed payload mismatch (got %d bytes, want %d)", len(got), len(payload))
+	}
+}
+
+func TestIAPTunnelHTTP401SingleRetryInitialAndReconnect(t *testing.T) {
+	t.Parallel()
+
+	upgrader := websocket.Upgrader{
+		Subprotocols: []string{iapSubprotocol},
+		CheckOrigin:  func(*http.Request) bool { return true },
+	}
+
+	t.Run("initial dial retries once on HTTP 401 after InvalidateToken", func(t *testing.T) {
+		var attempts atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			attempts.Add(1)
+			if r.Header.Get("Authorization") != "Bearer fresh-token" {
+				http.Error(w, "expired", http.StatusUnauthorized)
+				return
+			}
+			ws, err := upgrader.Upgrade(w, r, nil)
+			if err != nil {
+				return
+			}
+			defer func() { _ = ws.Close() }()
+			_ = ws.WriteMessage(websocket.BinaryMessage, encodeIAPTestFrame(iapTagConnectSuccessSID, []byte("sid-401-ok")))
+			for {
+				if _, _, err := ws.ReadMessage(); err != nil {
+					return
+				}
+			}
+		}))
+		defer srv.Close()
+
+		var tokenVal atomic.Value
+		tokenVal.Store("stale-token")
+		var invalidated atomic.Int32
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		conn, err := DialIAP(ctx, IAPDialConfig{
+			Project:  "proj",
+			Zone:     "us-central1-a",
+			Instance: "vm-1",
+			BaseURL:  "ws" + strings.TrimPrefix(srv.URL, "http") + "/v4",
+			TokenFunc: func(context.Context) (string, error) {
+				return tokenVal.Load().(string), nil
+			},
+			InvalidateToken: func() {
+				invalidated.Add(1)
+				tokenVal.Store("fresh-token")
+			},
+		})
+		if err != nil {
+			t.Fatalf("DialIAP failed after 401 retry: %v", err)
+		}
+		_ = conn.Close()
+		if invalidated.Load() != 1 || attempts.Load() != 2 {
+			t.Fatalf("invalidated=%d attempts=%d, want 1 and 2", invalidated.Load(), attempts.Load())
+		}
+	})
+
+	t.Run("persistent HTTP 401 fails closed after single retry", func(t *testing.T) {
+		var attempts atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			attempts.Add(1)
+			http.Error(w, "always unauthorized", http.StatusUnauthorized)
+		}))
+		defer srv.Close()
+
+		var invalidated atomic.Int32
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_, err := DialIAP(ctx, IAPDialConfig{
+			Project:   "proj",
+			Zone:      "us-central1-a",
+			Instance:  "vm-1",
+			BaseURL:   "ws" + strings.TrimPrefix(srv.URL, "http") + "/v4",
+			TokenFunc: func(context.Context) (string, error) { return "still-bad", nil },
+			InvalidateToken: func() {
+				invalidated.Add(1)
+			},
+		})
+		if !errors.Is(err, ErrIAPAuthNonRetryable) {
+			t.Fatalf("expected ErrIAPAuthNonRetryable, got %v", err)
+		}
+		if invalidated.Load() != 1 || attempts.Load() != 2 {
+			t.Fatalf("invalidated=%d attempts=%d, want 1 and 2", invalidated.Load(), attempts.Load())
+		}
+	})
+
+	t.Run("reconnect retries once on HTTP 401 after InvalidateToken", func(t *testing.T) {
+		var reconnectAttempts atomic.Int32
+		reconnected := make(chan struct{})
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case strings.HasSuffix(r.URL.Path, "/v4/connect"):
+				ws, err := upgrader.Upgrade(w, r, nil)
+				if err != nil {
+					return
+				}
+				_ = ws.WriteMessage(websocket.BinaryMessage, encodeIAPTestFrame(iapTagConnectSuccessSID, []byte("sid-rec-401")))
+				// Drop immediately to trigger reconnect without 4004 (so initial token is still cached).
+				_ = ws.Close()
+			case strings.HasSuffix(r.URL.Path, "/v4/reconnect"):
+				reconnectAttempts.Add(1)
+				if r.Header.Get("Authorization") != "Bearer refreshed-tok" {
+					http.Error(w, "token expired", http.StatusUnauthorized)
+					return
+				}
+				ws, err := upgrader.Upgrade(w, r, nil)
+				if err != nil {
+					return
+				}
+				defer func() { _ = ws.Close() }()
+				var b [8]byte
+				_ = ws.WriteMessage(websocket.BinaryMessage, encodeIAPTestFrame(iapTagReconnectSuccessAck, b[:]))
+				select {
+				case <-reconnected:
+				default:
+					close(reconnected)
+				}
+				for {
+					mt, payload, err := ws.ReadMessage()
+					if err != nil {
+						return
+					}
+					if mt == websocket.BinaryMessage && len(payload) >= 2 && binary.BigEndian.Uint16(payload[:2]) == iapTagData {
+						data, _, _ := decodeIAPVarBytes(payload[2:])
+						_ = ws.WriteMessage(websocket.BinaryMessage, encodeIAPTestFrame(iapTagData, data))
+					}
+				}
+			}
+		}))
+		defer srv.Close()
+
+		var tok atomic.Value
+		tok.Store("initial-tok")
+		var invalidated atomic.Int32
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		conn, err := DialIAP(ctx, IAPDialConfig{
+			Project:  "proj",
+			Zone:     "us-central1-a",
+			Instance: "vm-1",
+			BaseURL:  "ws" + strings.TrimPrefix(srv.URL, "http") + "/v4",
+			TokenFunc: func(context.Context) (string, error) {
+				return tok.Load().(string), nil
+			},
+			InvalidateToken: func() {
+				invalidated.Add(1)
+				tok.Store("refreshed-tok")
+			},
+		})
+		if err != nil {
+			t.Fatalf("DialIAP: %v", err)
+		}
+		defer func() { _ = conn.Close() }()
+
+		select {
+		case <-reconnected:
+		case <-ctx.Done():
+			t.Fatal("timed out waiting for reconnect after HTTP 401 retry")
+		}
+		if invalidated.Load() != 1 || reconnectAttempts.Load() != 2 {
+			t.Fatalf("invalidated=%d reconnectAttempts=%d, want 1 and 2", invalidated.Load(), reconnectAttempts.Load())
+		}
+
+		want := []byte("alive-after-401")
+		if _, err := conn.Write(want); err != nil {
+			t.Fatalf("Write: %v", err)
+		}
+		_ = conn.SetReadDeadline(time.Now().Add(3 * time.Second))
+		buf := make([]byte, len(want))
+		if _, err := io.ReadFull(conn, buf); err != nil {
+			t.Fatalf("ReadFull: %v", err)
+		}
+		if !bytes.Equal(buf, want) {
+			t.Fatalf("got %q, want %q", buf, want)
+		}
+	})
 }

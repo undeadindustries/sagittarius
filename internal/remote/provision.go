@@ -151,6 +151,9 @@ func Provision(ctx context.Context, opts ProvisionOptions) (protocol.RemoteProvi
 		}
 	}
 
+	if err := ctx.Err(); err != nil {
+		return protocol.RemoteProvisionResult{}, err
+	}
 	return provisionViaClientUpload(ctx, opts, tag, assetURL, checksumsURL, assetName)
 }
 
@@ -166,9 +169,9 @@ fetch_file() {
   url="$1"
   dst="$2"
   if command -v curl >/dev/null 2>&1; then
-    curl -fsSL --retry 2 -o "$dst" "$url" || return 41
+    curl -fsSL --connect-timeout 5 --max-time 60 --retry 1 --retry-max-time 15 -o "$dst" "$url" || return 41
   elif command -v wget >/dev/null 2>&1; then
-    wget -q -O "$dst" "$url" || return 41
+    wget -q --dns-timeout=5 --connect-timeout=5 --read-timeout=30 --tries=1 -O "$dst" "$url" || return 41
   else
     return 41
   fi
@@ -254,8 +257,7 @@ func provisionDownloadOnHost(ctx context.Context, opts ProvisionOptions, assetUR
 		BaseEnv:       opts.BaseEnv,
 	}, nil)
 	if runErr != nil {
-		lower := strings.ToLower(stderr + " " + runErr.Error())
-		if isExitStatus(runErr, exitCodeBadChecksum) || strings.Contains(lower, "sha-256") || strings.Contains(lower, "checksum") {
+		if isExitStatus(runErr, exitCodeBadChecksum) {
 			return protocol.RemoteProvisionResult{}, fmt.Errorf("%w: %s", ErrChecksumMismatch, strings.TrimSpace(stderr)), false
 		}
 		if isExitStatus(runErr, exitCodeNoDownloader) {

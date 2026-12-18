@@ -2,8 +2,11 @@ package remote
 
 import (
 	"context"
+	"crypto/ecdsa"
 	"crypto/ed25519"
+	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/rsa"
 	"encoding/json"
 	"net"
 	"net/http"
@@ -11,8 +14,11 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -227,7 +233,7 @@ func TestGCEResolverMetadataPushAndHostKeyVerification(t *testing.T) {
 	badKey := testPublicKey(t)
 	resWithGuest := *res
 	resWithGuest.GuestHostKeys = []ssh.PublicKey{goodKey}
-	cbGuest := resolver.HostKeyCallback(&resWithGuest)
+	cbGuest := resolver.HostKeyCallback(&resWithGuest, 22)
 	addr := &net.TCPAddr{IP: net.ParseIP("127.0.0.1"), Port: 22}
 	if err := cbGuest("compute.777888999:22", addr, goodKey); err != nil {
 		t.Fatalf("guest key verify failed: %v", err)
@@ -237,7 +243,7 @@ func TestGCEResolverMetadataPushAndHostKeyVerification(t *testing.T) {
 	}
 
 	// 2. TOFU persistence in ~/.sagittarius/ssh/gcp_known_hosts accepts first key and rejects key swap.
-	cbTOFU := resolver.HostKeyCallback(res)
+	cbTOFU := resolver.HostKeyCallback(res, 22)
 	if err := cbTOFU("compute.777888999:22", addr, goodKey); err != nil {
 		t.Fatalf("initial TOFU failed: %v", err)
 	}
@@ -259,7 +265,7 @@ func TestGCEResolverMetadataPushAndHostKeyVerification(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(home, ".ssh", "google_compute_known_hosts"), []byte(line+"\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	cbGCE := resolver.HostKeyCallback(&gceRes)
+	cbGCE := resolver.HostKeyCallback(&gceRes, 22)
 	if err := cbGCE("compute.555666777:22", addr, otherKey); err != nil {
 		t.Fatalf("google_compute_known_hosts verification failed: %v", err)
 	}
@@ -291,7 +297,7 @@ func TestGCEHostKeyCallbackTOFUWithIAPAddr(t *testing.T) {
 		iapAddr{label: "iap://example-proj-123/us-central1-a/worker-vm-01:22"},
 	}
 
-	cb := resolver.HostKeyCallback(res)
+	cb := resolver.HostKeyCallback(res, 22)
 	// First-run TOFU persists into ~/.sagittarius/ssh/gcp_known_hosts.
 	if err := cb("compute.1234567890:22", addrs[0], goodKey); err != nil {
 		t.Fatalf("first-run TOFU with IAP addr failed: %v", err)
@@ -300,7 +306,7 @@ func TestGCEHostKeyCallbackTOFUWithIAPAddr(t *testing.T) {
 	// Second connection against the same gcp_known_hosts succeeds (even with a
 	// fresh GCEResolver and multi-colon remote addr).
 	resolver2 := NewGCEResolver(NewGCPTokenProvider())
-	cb2 := resolver2.HostKeyCallback(res)
+	cb2 := resolver2.HostKeyCallback(res, 22)
 	for _, a := range addrs {
 		if err := cb2("compute.1234567890:22", a, goodKey); err != nil {
 			t.Fatalf("second connection verification with remote %q failed: %v", a.String(), err)
@@ -466,7 +472,7 @@ func TestGCEHostKeyCallbackFailsClosedOnUnreadableOrMalformedKnownHosts(t *testi
 			Zone:       "us-central1-a",
 			Instance:   "vm-empty",
 			InstanceID: "111222333",
-		})
+		}, 22)
 		if err := cb("compute.111222333:22", addr, attackerKey); err != nil {
 			t.Fatalf("expected empty/comment-only known_hosts to allow TOFU, got: %v", err)
 		}
@@ -492,7 +498,7 @@ func TestGCEHostKeyCallbackFailsClosedOnUnreadableOrMalformedKnownHosts(t *testi
 			Zone:       "us-central1-a",
 			Instance:   "vm-malformed-gce",
 			InstanceID: "444555666",
-		})
+		}, 22)
 		if err := cb("compute.444555666:22", addr, attackerKey); err == nil {
 			t.Fatal("expected malformed google_compute_known_hosts to fail closed instead of falling through to TOFU")
 		}
@@ -517,7 +523,7 @@ func TestGCEHostKeyCallbackFailsClosedOnUnreadableOrMalformedKnownHosts(t *testi
 			Zone:       "us-central1-a",
 			Instance:   "vm-malformed-sag",
 			InstanceID: "777888999",
-		})
+		}, 22)
 		if err := cb("compute.777888999:22", addr, attackerKey); err == nil {
 			t.Fatal("expected malformed gcp_known_hosts to fail closed")
 		}
@@ -552,7 +558,7 @@ func TestGCEHostKeyCallbackFailsClosedOnUnreadableOrMalformedKnownHosts(t *testi
 			Zone:       "us-central1-a",
 			Instance:   "vm-unreadable-gce",
 			InstanceID: "999888777",
-		})
+		}, 22)
 		if err := cb("compute.999888777:22", addr, attackerKey); err == nil {
 			t.Fatal("expected unreadable google_compute_known_hosts to fail closed instead of TOFU-accepting attacker key")
 		}
@@ -834,5 +840,488 @@ func TestGCEResolverListInstances_RejectsInvalidInputsBeforeAuthOrHTTP(t *testin
 	mu.Unlock()
 	if gotHits != 0 {
 		t.Fatalf("HTTP endpoint received %d requests for invalid inputs, want 0", gotHits)
+	}
+}
+
+func testRSAPublicKey(t *testing.T) ssh.PublicKey {
+	t.Helper()
+	priv, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pk, err := ssh.NewPublicKey(&priv.PublicKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return pk
+}
+
+func testECDSAPublicKey(t *testing.T) ssh.PublicKey {
+	t.Helper()
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pk, err := ssh.NewPublicKey(&priv.PublicKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return pk
+}
+
+func TestGCEResolverHostKeyAlgorithmsCustomPortAndCertAuthority(t *testing.T) {
+	edKey := testPublicKey(t)
+	rsaKey := testRSAPublicKey(t)
+	ecdsaKey := testECDSAPublicKey(t)
+	otherKey := testPublicKey(t)
+	addr22 := &net.TCPAddr{IP: net.ParseIP("127.0.0.1"), Port: 22}
+	addr2222 := &net.TCPAddr{IP: net.ParseIP("127.0.0.1"), Port: 2222}
+
+	t.Run("TOFU default prefers OpenSSH order starting with ssh-ed25519", func(t *testing.T) {
+		home := t.TempDir()
+		t.Setenv("SAGITTARIUS_HOME", home)
+		t.Setenv("HOME", home)
+
+		r := NewGCEResolver(NewGCPTokenProvider())
+		res := &resolvedGCEInstance{Instance: "vm-tofu", InstanceID: "1001"}
+		got := r.HostKeyAlgorithms(res, 22)
+		want := []string{
+			ssh.KeyAlgoED25519,
+			ssh.KeyAlgoECDSA256,
+			ssh.KeyAlgoECDSA384,
+			ssh.KeyAlgoECDSA521,
+			ssh.KeyAlgoRSASHA512,
+			ssh.KeyAlgoRSASHA256,
+		}
+		if !slices.Equal(got, want) {
+			t.Fatalf("HostKeyAlgorithms TOFU = %v, want %v", got, want)
+		}
+	})
+
+	t.Run("GuestHostKeys RSA expands to rsa-sha2-512, rsa-sha2-256, ssh-rsa", func(t *testing.T) {
+		r := NewGCEResolver(NewGCPTokenProvider())
+		res := &resolvedGCEInstance{
+			Instance:      "vm-guest-rsa",
+			InstanceID:    "1002",
+			GuestHostKeys: []ssh.PublicKey{rsaKey, ecdsaKey},
+		}
+		got := r.HostKeyAlgorithms(res, 22)
+		want := []string{ssh.KeyAlgoRSASHA512, ssh.KeyAlgoRSASHA256, ssh.KeyAlgoRSA, ssh.KeyAlgoECDSA256}
+		if !slices.Equal(got, want) {
+			t.Fatalf("HostKeyAlgorithms GuestHostKeys = %v, want %v", got, want)
+		}
+	})
+
+	t.Run("google_compute_known_hosts hashed host and custom port 2222", func(t *testing.T) {
+		home := t.TempDir()
+		t.Setenv("SAGITTARIUS_HOME", home)
+		t.Setenv("HOME", home)
+
+		sshDir := filepath.Join(home, ".ssh")
+		if err := os.MkdirAll(sshDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		hashedHost := knownhosts.HashHostname("compute.2002")
+		lines := strings.Join([]string{
+			knownhosts.Line([]string{hashedHost}, edKey),
+			knownhosts.Line([]string{"[compute.2002]:2222"}, rsaKey),
+		}, "\n") + "\n"
+		if err := os.WriteFile(filepath.Join(sshDir, "google_compute_known_hosts"), []byte(lines), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		r := NewGCEResolver(NewGCPTokenProvider())
+		res := &resolvedGCEInstance{Instance: "vm-custom-port", InstanceID: "2002"}
+
+		if got := r.HostKeyAlgorithms(res, 22); !slices.Equal(got, []string{ssh.KeyAlgoED25519}) {
+			t.Fatalf("HostKeyAlgorithms(22) = %v, want [ssh-ed25519]", got)
+		}
+		if got := r.HostKeyAlgorithms(res, 2222); !slices.Equal(got, []string{ssh.KeyAlgoRSASHA512, ssh.KeyAlgoRSASHA256, ssh.KeyAlgoRSA}) {
+			t.Fatalf("HostKeyAlgorithms(2222) = %v, want rsa-sha2 expansion", got)
+		}
+
+		cb2222 := r.HostKeyCallback(res, 2222)
+		if err := cb2222("compute.2002:2222", addr2222, rsaKey); err != nil {
+			t.Fatalf("HostKeyCallback(2222) rejected pinned RSA key: %v", err)
+		}
+		if err := cb2222("compute.2002:2222", addr2222, otherKey); err == nil {
+			t.Fatal("HostKeyCallback(2222) accepted wrong key")
+		}
+
+		// Custom-port TOFU persists as [compute.<id>]:2222 in gcp_known_hosts.
+		resTOFU := &resolvedGCEInstance{Instance: "vm-tofu-2222", InstanceID: "2003"}
+		cbTOFU := r.HostKeyCallback(resTOFU, 2222)
+		if err := cbTOFU("compute.2003:2222", addr2222, edKey); err != nil {
+			t.Fatalf("TOFU port 2222 failed: %v", err)
+		}
+		khPath, err := sagittariusGCPKnownHostsPath()
+		if err != nil {
+			t.Fatal(err)
+		}
+		rawKH, err := os.ReadFile(khPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(string(rawKH), "[compute.2003]:2222 ") {
+			t.Fatalf("gcp_known_hosts missing [compute.2003]:2222 entry:\n%s", string(rawKH))
+		}
+		if err := cbTOFU("compute.2003:2222", addr2222, otherKey); err == nil {
+			t.Fatal("expected TOFU port 2222 to reject changed host key")
+		}
+	})
+
+	t.Run("cert-authority line does not fail plain host keys or poison HostKeyAlgorithms", func(t *testing.T) {
+		home := t.TempDir()
+		t.Setenv("SAGITTARIUS_HOME", home)
+		t.Setenv("HOME", home)
+
+		sshDir := filepath.Join(home, ".ssh")
+		if err := os.MkdirAll(sshDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		caLine := "@cert-authority compute.3003 " + strings.TrimSpace(string(ssh.MarshalAuthorizedKey(rsaKey))) + "\n"
+		if err := os.WriteFile(filepath.Join(sshDir, "google_compute_known_hosts"), []byte(caLine), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		r := NewGCEResolver(NewGCPTokenProvider())
+		res := &resolvedGCEInstance{Instance: "vm-ca", InstanceID: "3003"}
+
+		// CA-only entry must not pin RSA in HostKeyAlgorithms.
+		algos := r.HostKeyAlgorithms(res, 22)
+		if len(algos) == 0 || algos[0] != ssh.KeyAlgoED25519 {
+			t.Fatalf("HostKeyAlgorithms with CA-only line = %v, want TOFU default starting with ssh-ed25519", algos)
+		}
+
+		// Plain host key should fall through to Sagittarius TOFU instead of hard-failing.
+		cb := r.HostKeyCallback(res, 22)
+		if err := cb("compute.3003:22", addr22, edKey); err != nil {
+			t.Fatalf("plain host key failed against @cert-authority line: %v", err)
+		}
+		// Subsequent swap must still fail against the TOFU-pinned key.
+		if err := cb("compute.3003:22", addr22, otherKey); err == nil {
+			t.Fatal("expected changed key to fail after TOFU")
+		}
+	})
+}
+
+func TestGCEResolverOSLoginGetLoginProfileSkipImportFallbackAndQuotaProject(t *testing.T) {
+	t.Setenv("GOOGLE_CLOUD_QUOTA_PROJECT", "")
+
+	newBaseComputeServer := func(t *testing.T, onReq func(r *http.Request)) *httptest.Server {
+		t.Helper()
+		return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if onReq != nil {
+				onReq(r)
+			}
+			w.Header().Set("Content-Type", "application/json")
+			switch r.URL.Path {
+			case "/projects/proj-osl/zones/us-central1-a/instances/vm-osl":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"id":   "909090",
+					"name": "vm-osl",
+					"zone": "https://www.googleapis.com/compute/v1/projects/proj-osl/zones/us-central1-a",
+					"metadata": map[string]any{
+						"items": []map[string]any{
+							{"key": "enable-oslogin", "value": "TRUE"},
+						},
+					},
+				})
+			case "/projects/proj-osl":
+				_ = json.NewEncoder(w).Encode(map[string]any{"name": "proj-osl"})
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+	}
+
+	t.Run("skips ImportSshPublicKey when gcp_ed25519 already unexpired in GetLoginProfile and honors cfg.SSHUser", func(t *testing.T) {
+		home := t.TempDir()
+		t.Setenv("SAGITTARIUS_HOME", home)
+		t.Setenv("HOME", home)
+
+		_, _, pubLine, err := ensureGCPSshKeyPair()
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		var gotComputeQuota atomic.Value
+		computeSrv := newBaseComputeServer(t, func(r *http.Request) {
+			if qp := r.Header.Get("X-Goog-User-Project"); qp != "" {
+				gotComputeQuota.Store(qp)
+			}
+		})
+		defer computeSrv.Close()
+
+		var importCalls atomic.Int32
+		oslSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			if strings.Contains(r.URL.Path, "importSshPublicKey") {
+				importCalls.Add(1)
+				http.Error(w, "should not import", http.StatusInternalServerError)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"name": "alice@example.com",
+				"posixAccounts": []map[string]any{
+					{"username": "alice_default", "primary": true},
+				},
+				"sshPublicKeys": map[string]any{
+					"fp-1": map[string]any{
+						"key":                pubLine,
+						"expirationTimeUsec": strconv.FormatInt(time.Now().Add(time.Hour).UnixMicro(), 10),
+					},
+				},
+			})
+		}))
+		defer oslSrv.Close()
+
+		tp := NewGCPTokenProvider()
+		cfg := &config.GCPIAPConfig{
+			Project:  "proj-osl",
+			Zone:     "us-central1-a",
+			Instance: "vm-osl",
+			Account:  "alice@example.com",
+			SSHUser:  "custom_posix_user",
+		}
+		tp.storeCache(gcpTokenCacheKey(cfg), cachedGCPToken{
+			token:        "tok",
+			email:        "alice@example.com",
+			quotaProject: "quota-proj-7",
+		})
+
+		resolver := NewGCEResolver(tp)
+		resolver.computeEndpoint = computeSrv.URL + "/"
+		resolver.osloginEndpoint = oslSrv.URL + "/"
+
+		res, err := resolver.Resolve(context.Background(), cfg)
+		if err != nil {
+			t.Fatalf("Resolve: %v", err)
+		}
+		if importCalls.Load() != 0 {
+			t.Fatalf("ImportSshPublicKey called %d times, want 0", importCalls.Load())
+		}
+		if res.SSHUser != "custom_posix_user" {
+			t.Fatalf("SSHUser = %q, want custom_posix_user", res.SSHUser)
+		}
+		if qp, _ := gotComputeQuota.Load().(string); qp != "quota-proj-7" {
+			t.Fatalf("X-Goog-User-Project on Compute = %q, want quota-proj-7", qp)
+		}
+	})
+
+	t.Run("tolerates 403 on ImportSshPublicKey when GetLoginProfile succeeded with existing key and retries 32555940559 403 with project quota", func(t *testing.T) {
+		home := t.TempDir()
+		t.Setenv("SAGITTARIUS_HOME", home)
+		t.Setenv("HOME", home)
+
+		computeSrv := newBaseComputeServer(t, nil)
+		defer computeSrv.Close()
+
+		existingKey := strings.TrimSpace(string(ssh.MarshalAuthorizedKey(testPublicKey(t))))
+		var getCalls, importCalls atomic.Int32
+		oslSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			if strings.Contains(r.URL.Path, "importSshPublicKey") {
+				importCalls.Add(1)
+				w.WriteHeader(http.StatusForbidden)
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"error": map[string]any{"code": 403, "message": "caller lacks oslogin.importSshPublicKey"},
+				})
+				return
+			}
+			n := getCalls.Add(1)
+			if n == 1 && r.Header.Get("X-Goog-User-Project") == "" {
+				w.WriteHeader(http.StatusForbidden)
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"error": map[string]any{
+						"code":    403,
+						"message": "Cloud OS Login API has not been used in project 32555940559 before or it is disabled.",
+					},
+				})
+				return
+			}
+			if r.Header.Get("X-Goog-User-Project") != "proj-osl" {
+				http.Error(w, "expected X-Goog-User-Project=proj-osl on retry", http.StatusForbidden)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"name": "bob@example.com",
+				"posixAccounts": []map[string]any{
+					{"username": "bob_example_com", "primary": true},
+				},
+				"sshPublicKeys": map[string]any{
+					"existing-agent-key": map[string]any{
+						"key": existingKey,
+					},
+				},
+			})
+		}))
+		defer oslSrv.Close()
+
+		tp := NewGCPTokenProvider()
+		cfg := &config.GCPIAPConfig{
+			Project:  "proj-osl",
+			Zone:     "us-central1-a",
+			Instance: "vm-osl",
+			Account:  "bob@example.com",
+		}
+		tp.storeCache(gcpTokenCacheKey(cfg), cachedGCPToken{
+			token: "tok",
+			email: "bob@example.com",
+		})
+
+		resolver := NewGCEResolver(tp)
+		resolver.computeEndpoint = computeSrv.URL + "/"
+		resolver.osloginEndpoint = oslSrv.URL + "/"
+
+		res, err := resolver.Resolve(context.Background(), cfg)
+		if err != nil {
+			t.Fatalf("Resolve failed: %v", err)
+		}
+		if res.SSHUser != "bob_example_com" {
+			t.Fatalf("SSHUser = %q, want bob_example_com", res.SSHUser)
+		}
+		if getCalls.Load() != 2 || importCalls.Load() != 1 {
+			t.Fatalf("getCalls=%d importCalls=%d, want 2 and 1", getCalls.Load(), importCalls.Load())
+		}
+	})
+}
+
+func TestGCEResolverPushExpiringInstanceSSHKeyHTTP412Retry(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("SAGITTARIUS_HOME", home)
+	t.Setenv("HOME", home)
+
+	var getCalls, setCalls atomic.Int32
+	computeSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/projects/proj-412/zones/us-central1-a/instances/vm-412":
+			n := getCalls.Add(1)
+			fp := "fp-stale"
+			if n >= 2 {
+				fp = "fp-fresh"
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id":   "412412",
+				"name": "vm-412",
+				"metadata": map[string]any{
+					"fingerprint": fp,
+					"items":       []map[string]any{},
+				},
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/projects/proj-412/zones/us-central1-a/instances/vm-412/setMetadata":
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			n := setCalls.Add(1)
+			if n == 1 || body["fingerprint"] != "fp-fresh" {
+				w.WriteHeader(http.StatusPreconditionFailed)
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"error": map[string]any{"code": 412, "message": "fingerprint mismatch"},
+				})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"name": "op-412"})
+		case r.Method == http.MethodPost && r.URL.Path == "/projects/proj-412/zones/us-central1-a/operations/op-412/wait":
+			_ = json.NewEncoder(w).Encode(map[string]any{"status": "DONE"})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer computeSrv.Close()
+
+	_, _, pubLine, err := ensureGCPSshKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	tp := NewGCPTokenProvider()
+	cfg := &config.GCPIAPConfig{
+		Project:  "proj-412",
+		Zone:     "us-central1-a",
+		Instance: "vm-412",
+		Account:  "alice@example.com",
+	}
+	tp.storeCache(gcpTokenCacheKey(cfg), cachedGCPToken{token: "tok", email: "alice@example.com"})
+
+	resolver := NewGCEResolver(tp)
+	resolver.computeEndpoint = computeSrv.URL + "/"
+
+	res := &resolvedGCEInstance{
+		Project:     "proj-412",
+		Zone:        "us-central1-a",
+		Instance:    "vm-412",
+		SSHUser:     "alice",
+		PubKeyEntry: pubLine,
+	}
+	if err := resolver.PushExpiringInstanceSSHKey(context.Background(), cfg, res); err != nil {
+		t.Fatalf("PushExpiringInstanceSSHKey should succeed after 412 retry: %v", err)
+	}
+	if getCalls.Load() != 2 || setCalls.Load() != 2 {
+		t.Fatalf("getCalls=%d setCalls=%d, want 2 and 2", getCalls.Load(), setCalls.Load())
+	}
+}
+
+func TestDefaultGCPAccount(t *testing.T) {
+	t.Setenv("CLOUDSDK_CORE_ACCOUNT", "")
+	t.Setenv("CLOUDSDK_ACTIVE_CONFIG_NAME", "")
+	gcloudDir := filepath.Join(t.TempDir(), "gcloud")
+	cfgDir := filepath.Join(gcloudDir, "configurations")
+	if err := os.MkdirAll(cfgDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("CLOUDSDK_CONFIG", gcloudDir)
+
+	if err := os.WriteFile(filepath.Join(cfgDir, "config_default"), []byte("[core]\naccount = default@example.com\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := DefaultGCPAccount(); got != "default@example.com" {
+		t.Fatalf("config_default account = %q, want default@example.com", got)
+	}
+
+	t.Setenv("CLOUDSDK_CORE_ACCOUNT", "env@example.com")
+	if got := DefaultGCPAccount(); got != "env@example.com" {
+		t.Fatalf("CLOUDSDK_CORE_ACCOUNT = %q, want env@example.com", got)
+	}
+}
+
+func TestSanitizePosixUsernameAndEmailFallback(t *testing.T) {
+	t.Parallel()
+
+	userCases := []struct {
+		in   string
+		want string
+	}{
+		{"robs", "robs"},
+		{"CORP\\alice", "alice"},
+		{"DOMAIN\\SUB\\bob_1-dev", "bob_1-dev"},
+		{"CORP\\Alice.Smith", ""},
+		{"123numeric", ""},
+		{"has space", ""},
+		{strings.Repeat("a", 33), ""},
+		{strings.Repeat("a", 32), strings.Repeat("a", 32)},
+	}
+	for _, tc := range userCases {
+		t.Run("user/"+tc.in, func(t *testing.T) {
+			if got := sanitizePosixUsername(tc.in); got != tc.want {
+				t.Fatalf("sanitizePosixUsername(%q) = %q, want %q", tc.in, got, tc.want)
+			}
+		})
+	}
+
+	emailCases := []struct {
+		in   string
+		want string
+	}{
+		{"Alice.Smith+dev@example.com", "alice_smith_dev"},
+		{"123user@example.com", "_123user"},
+		{"", ""},
+		{strings.Repeat("x", 40) + "@example.com", strings.Repeat("x", 32)},
+	}
+	for _, tc := range emailCases {
+		t.Run("email/"+tc.in, func(t *testing.T) {
+			if got := sanitizeEmailToPosixUsername(tc.in); got != tc.want {
+				t.Fatalf("sanitizeEmailToPosixUsername(%q) = %q, want %q", tc.in, got, tc.want)
+			}
+		})
 	}
 }

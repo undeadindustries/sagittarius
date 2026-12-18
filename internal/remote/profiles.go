@@ -39,9 +39,10 @@ func ParseSSHTarget(spec string, settings *config.Settings) (ResolvedTarget, err
 		return parseAdHocIAPTarget(raw)
 	}
 
-	hostPart, pathPart, hasColon := strings.Cut(raw, ":")
-	hostPart = strings.TrimSpace(hostPart)
-	pathPart = strings.TrimSpace(pathPart)
+	hostPart, pathPart, hasColon, err := splitSSHTargetHostPath(raw, spec)
+	if err != nil {
+		return ResolvedTarget{}, err
+	}
 	if hostPart == "" {
 		return ResolvedTarget{}, fmt.Errorf("invalid --ssh target %q: missing host before ':'", spec)
 	}
@@ -87,6 +88,39 @@ func ParseSSHTarget(spec string, settings *config.Settings) (ResolvedTarget, err
 		},
 		Ephemeral: true,
 	}, nil
+}
+
+// splitSSHTargetHostPath splits `<host>[:<path>]` while preserving bracketed
+// IPv6 literals (`[::1]:/srv/app`, `user@[2001:db8::1]:/srv/app`) and stripping
+// brackets from the returned OpenSSH destination.
+func splitSSHTargetHostPath(raw, origSpec string) (hostPart, pathPart string, hasColon bool, err error) {
+	userPrefix := ""
+	rest := raw
+	if atIdx := strings.IndexByte(raw, '@'); atIdx >= 0 && atIdx+1 < len(raw) && raw[atIdx+1] == '[' && !strings.ContainsAny(raw[:atIdx], ":[]") {
+		userPrefix = strings.TrimSpace(raw[:atIdx]) + "@"
+		rest = raw[atIdx+1:]
+	}
+	if strings.HasPrefix(rest, "[") {
+		closeIdx := strings.IndexByte(rest, ']')
+		if closeIdx < 0 {
+			return "", "", false, fmt.Errorf("invalid --ssh target %q: missing closing ']'", origSpec)
+		}
+		innerHost := strings.TrimSpace(rest[1:closeIdx])
+		if innerHost == "" {
+			return "", "", false, fmt.Errorf("invalid --ssh target %q: empty bracketed host", origSpec)
+		}
+		hostPart = userPrefix + innerHost
+		after := rest[closeIdx+1:]
+		if after == "" {
+			return hostPart, "", false, nil
+		}
+		if !strings.HasPrefix(after, ":") {
+			return "", "", false, fmt.Errorf("invalid --ssh target %q: expected ':/abs/path' after ']'", origSpec)
+		}
+		return hostPart, strings.TrimSpace(after[1:]), true, nil
+	}
+	h, p, ok := strings.Cut(raw, ":")
+	return strings.TrimSpace(h), strings.TrimSpace(p), ok, nil
 }
 
 // parseAdHocIAPTarget parses `iap://[account@]project/[zone/]instance:/abs/path`.
@@ -164,6 +198,13 @@ func deriveIAPHostID(account, project, instance string) string {
 		return prefix + suffix
 	}
 	return DeriveHostID(raw)
+}
+
+// DeriveIAPHostID builds a collision-resistant workspace HostID for a Google
+// Cloud IAP target incorporating account, project, and instance so distinct
+// Google accounts or projects targeting identically named VMs never collide.
+func DeriveIAPHostID(account, project, instance string) string {
+	return deriveIAPHostID(account, project, instance)
 }
 
 // DeriveHostID converts an SSH destination like `alice@build-01.local` into a

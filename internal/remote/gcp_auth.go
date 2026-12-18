@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -23,24 +24,55 @@ import (
 )
 
 const (
-	gcpCloudPlatformScope   = "https://www.googleapis.com/auth/cloud-platform"
-	gcpTokenRefreshSkew     = 5 * time.Minute
-	gcpGcloudTokenTTL       = 50 * time.Minute
-	gcpGcloudCmdTimeout     = 15 * time.Second
-	gcpTokenInfoBaseURL     = "https://oauth2.googleapis.com/tokeninfo"
-	maxADCEmailCacheEntries = 64
+	gcpCloudPlatformScope    = "https://www.googleapis.com/auth/cloud-platform"
+	gcpUserInfoEmailScope    = "https://www.googleapis.com/auth/userinfo.email"
+	gcpTokenRefreshSkew      = 5 * time.Minute
+	gcpShortTokenRefreshSkew = 30 * time.Second
+	gcpGcloudFallbackTTL     = 4 * time.Minute
+	gcpGcloudCmdTimeout      = 15 * time.Second
+	gcpTokenInfoBaseURL      = "https://oauth2.googleapis.com/tokeninfo"
+	maxADCEmailCacheEntries  = 64
 )
 
 type cachedGCPToken struct {
-	token  string
-	email  string
-	expiry time.Time
+	token        string
+	email        string
+	quotaProject string
+	expiry       time.Time
+	refreshAt    time.Time
+}
+
+func computeTokenRefreshAt(now, expiry time.Time) time.Time {
+	if expiry.IsZero() {
+		return time.Time{}
+	}
+	rem := expiry.Sub(now)
+	if rem > 2*gcpTokenRefreshSkew {
+		return expiry.Add(-gcpTokenRefreshSkew)
+	}
+	if rem > gcpShortTokenRefreshSkew {
+		return expiry.Add(-gcpShortTokenRefreshSkew)
+	}
+	return expiry
+}
+
+func (c cachedGCPToken) isFresh(now time.Time) bool {
+	if c.token == "" {
+		return false
+	}
+	if c.expiry.IsZero() {
+		return true
+	}
+	if !c.refreshAt.IsZero() {
+		return c.refreshAt.After(now)
+	}
+	return c.expiry.After(now.Add(gcpTokenRefreshSkew))
 }
 
 // GCPTokenProvider resolves and caches OAuth2 access tokens across multiple
 // Google accounts using native credentials (CredentialsFile, OS keychain
-// account bundles, ADC) with an optional cached `gcloud auth print-access-token`
-// fallback for multi-account workstations.
+// account bundles, ADC) with an optional cached `gcloud config config-helper` /
+// `gcloud auth print-access-token` fallback for multi-account workstations.
 type GCPTokenProvider struct {
 	mu           sync.Mutex
 	cache        map[string]cachedGCPToken
@@ -52,7 +84,8 @@ type GCPTokenProvider struct {
 	// Test seams (default to real implementations).
 	detectDefault  func(opts *credentials.DetectOptions) (*auth.Credentials, error)
 	resolveStored  func(ctx context.Context, account string) (string, error)
-	gcloudTokenCmd func(ctx context.Context, account string) (string, error)
+	gcloudTokenCmd func(ctx context.Context, account string) (cachedGCPToken, error)
+	defaultAccount func() string
 }
 
 var (
@@ -90,6 +123,7 @@ func NewGCPTokenProvider() *GCPTokenProvider {
 		detectDefault:  credentials.DetectDefault,
 		resolveStored:  resolveStoredGCPAccount,
 		gcloudTokenCmd: execGcloudAccessToken,
+		defaultAccount: DefaultGCPAccount,
 	}
 }
 
@@ -114,6 +148,14 @@ func (p *GCPTokenProvider) Invalidate(cfg *config.GCPIAPConfig) {
 }
 
 func (p *GCPTokenProvider) Token(ctx context.Context, cfg *config.GCPIAPConfig) (string, error) {
+	entry, err := p.tokenEntry(ctx, cfg)
+	if err != nil {
+		return "", err
+	}
+	return entry.token, nil
+}
+
+func (p *GCPTokenProvider) tokenEntry(ctx context.Context, cfg *config.GCPIAPConfig) (cachedGCPToken, error) {
 	account := ""
 	credsFile := ""
 	if cfg != nil {
@@ -121,15 +163,14 @@ func (p *GCPTokenProvider) Token(ctx context.Context, cfg *config.GCPIAPConfig) 
 		credsFile = strings.TrimSpace(cfg.CredentialsFile)
 	}
 	if strings.HasPrefix(account, "-") {
-		return "", fmt.Errorf("%w: invalid gcp-iap account %q", ErrIAPAuthNonRetryable, cfg.Account)
+		return cachedGCPToken{}, fmt.Errorf("%w: invalid gcp-iap account %q", ErrIAPAuthNonRetryable, cfg.Account)
 	}
 	cacheKey := gcpTokenCacheKey(cfg)
 
 	p.mu.Lock()
-	if c, ok := p.cache[cacheKey]; ok && c.token != "" && (c.expiry.IsZero() || c.expiry.After(p.now().Add(gcpTokenRefreshSkew))) {
-		tok := c.token
+	if c, ok := p.cache[cacheKey]; ok && c.isFresh(p.now()) {
 		p.mu.Unlock()
-		return tok, nil
+		return c, nil
 	}
 	p.mu.Unlock()
 
@@ -144,13 +185,13 @@ func (p *GCPTokenProvider) Token(ctx context.Context, cfg *config.GCPIAPConfig) 
 	if credsFile != "" {
 		tok, err = p.tokenFromFile(ctx, expandTildePath(credsFile))
 		if err != nil {
-			return "", fmt.Errorf("%w: load credentials file %q: %v", ErrIAPAuthNonRetryable, credsFile, err)
+			return cachedGCPToken{}, fmt.Errorf("%w: load credentials file %q: %v", ErrIAPAuthNonRetryable, credsFile, err)
 		}
 		if tok.token == "" {
-			return "", fmt.Errorf("%w: load credentials file %q: empty access token", ErrIAPAuthNonRetryable, credsFile)
+			return cachedGCPToken{}, fmt.Errorf("%w: load credentials file %q: empty access token", ErrIAPAuthNonRetryable, credsFile)
 		}
 		p.storeCache(cacheKey, tok)
-		return tok.token, nil
+		return tok, nil
 	}
 
 	// 2. Per-account credential JSON stored in Sagittarius's OS keychain / encrypted store.
@@ -159,42 +200,101 @@ func (p *GCPTokenProvider) Token(ctx context.Context, cfg *config.GCPIAPConfig) 
 			tried = append(tried, "sagittarius-keychain")
 			tok, err = p.tokenFromJSON(ctx, []byte(raw))
 			if err == nil && tok.token != "" {
+				if tok.email == "" {
+					tok.email = account
+				}
 				p.storeCache(cacheKey, tok)
-				return tok.token, nil
+				return tok, nil
 			}
+		}
+	}
+
+	// Determine the user's active gcloud account when no explicit account,
+	// credentialsFile, or GOOGLE_APPLICATION_CREDENTIALS override is set so a
+	// stale ADC belonging to a different Google identity is not silently reused.
+	var defaultAcct string
+	if account == "" && credsFile == "" && strings.TrimSpace(os.Getenv("GOOGLE_APPLICATION_CREDENTIALS")) == "" {
+		fn := p.defaultAccount
+		if fn == nil {
+			fn = DefaultGCPAccount
+		}
+		if cand := strings.ToLower(strings.TrimSpace(fn())); cand != "" && !strings.HasPrefix(cand, "-") {
+			defaultAcct = cand
 		}
 	}
 
 	// 3. Standard Application Default Credentials when account is empty or matches ADC email.
 	tried = append(tried, "ADC")
 	adcTok, adcErr := p.tokenFromDetect(ctx, &credentials.DetectOptions{
-		Scopes: []string{gcpCloudPlatformScope},
+		Scopes: []string{gcpCloudPlatformScope, gcpUserInfoEmailScope},
 	})
 	if adcErr == nil && adcTok.token != "" {
-		if account == "" {
+		switch {
+		case account != "":
+			adcEmail := adcTok.email
+			if adcEmail == "" {
+				adcEmail = p.resolveEmailForToken(ctx, adcTok.token)
+			}
+			if strings.EqualFold(adcEmail, account) {
+				adcTok.email = adcEmail
+				p.storeCache(cacheKey, adcTok)
+				return adcTok, nil
+			}
+		case defaultAcct != "":
+			adcEmail := adcTok.email
+			if adcEmail == "" {
+				adcEmail = p.resolveEmailForToken(ctx, adcTok.token)
+			}
+			if adcEmail == "" || strings.EqualFold(adcEmail, defaultAcct) {
+				if adcEmail != "" {
+					adcTok.email = adcEmail
+				}
+				p.storeCache(cacheKey, adcTok)
+				return adcTok, nil
+			}
+			// ADC belongs to a different identity than the active gcloud account;
+			// route through Sagittarius's keychain / gcloud for defaultAcct below.
+		default:
 			p.storeCache(cacheKey, adcTok)
-			return adcTok.token, nil
-		}
-		adcEmail := p.resolveEmailForToken(ctx, adcTok.token)
-		if strings.EqualFold(adcEmail, account) {
-			adcTok.email = adcEmail
-			p.storeCache(cacheKey, adcTok)
-			return adcTok.token, nil
+			return adcTok, nil
 		}
 	}
 
-	// 4. Multi-account workstation fallback: cached `gcloud auth print-access-token <account>`.
+	// 3b. When ADC did not match DefaultGCPAccount(), try stored keychain bundle
+	// for DefaultGCPAccount() before shelling out to gcloud.
+	if account == "" && defaultAcct != "" && p.resolveStored != nil {
+		if raw, sErr := p.resolveStored(ctx, defaultAcct); sErr == nil && strings.TrimSpace(raw) != "" {
+			tried = append(tried, "sagittarius-keychain")
+			tok, err = p.tokenFromJSON(ctx, []byte(raw))
+			if err == nil && tok.token != "" {
+				if tok.email == "" {
+					tok.email = defaultAcct
+				}
+				p.storeCache(cacheKey, tok)
+				return tok, nil
+			}
+		}
+	}
+
+	// 4. Multi-account workstation fallback: cached `gcloud config config-helper`
+	// (falling back to `gcloud auth print-access-token`).
+	gcloudAccount := account
+	if gcloudAccount == "" {
+		gcloudAccount = defaultAcct
+	}
 	if p.gcloudTokenCmd != nil {
 		tried = append(tried, "gcloud")
-		gTok, gErr := p.gcloudTokenCmd(ctx, account)
-		if gErr == nil && strings.TrimSpace(gTok) != "" {
-			res := cachedGCPToken{
-				token:  strings.TrimSpace(gTok),
-				email:  account,
-				expiry: p.now().Add(gcpGcloudTokenTTL),
+		gTok, gErr := p.gcloudTokenCmd(ctx, gcloudAccount)
+		if gErr == nil && strings.TrimSpace(gTok.token) != "" {
+			gTok.token = strings.TrimSpace(gTok.token)
+			if gTok.email == "" {
+				gTok.email = gcloudAccount
 			}
-			p.storeCache(cacheKey, res)
-			return res.token, nil
+			if gTok.expiry.IsZero() {
+				gTok.expiry = p.now().Add(gcpGcloudFallbackTTL)
+			}
+			p.storeCache(cacheKey, gTok)
+			return gTok, nil
 		}
 		if gErr != nil {
 			err = gErr
@@ -204,12 +304,62 @@ func (p *GCPTokenProvider) Token(ctx context.Context, cfg *config.GCPIAPConfig) 
 	if err == nil {
 		err = adcErr
 	}
-	if account != "" {
-		return "", fmt.Errorf("%w: no Google Cloud credentials for account %q (tried %s): %v; run `gcloud auth login %s` or configure credentialsFile",
-			ErrIAPAuthNonRetryable, account, strings.Join(tried, ", "), err, account)
+	if gcloudAccount != "" {
+		return cachedGCPToken{}, fmt.Errorf("%w: no Google Cloud credentials for account %q (tried %s): %v; run `gcloud auth login %s` or configure credentialsFile",
+			ErrIAPAuthNonRetryable, gcloudAccount, strings.Join(tried, ", "), err, gcloudAccount)
 	}
-	return "", fmt.Errorf("%w: no Google Cloud credentials found (tried %s): %v; run `gcloud auth application-default login`",
+	return cachedGCPToken{}, fmt.Errorf("%w: no Google Cloud credentials found (tried %s): %v; run `gcloud auth application-default login`",
 		ErrIAPAuthNonRetryable, strings.Join(tried, ", "), err)
+}
+
+// QuotaProject returns the quota project ID associated with cfg from
+// GOOGLE_CLOUD_QUOTA_PROJECT or the resolved credential JSON / ADC metadata
+// without invoking network token refreshes or shelling out to gcloud.
+func (p *GCPTokenProvider) QuotaProject(ctx context.Context, cfg *config.GCPIAPConfig) string {
+	if qp := strings.TrimSpace(os.Getenv("GOOGLE_CLOUD_QUOTA_PROJECT")); qp != "" {
+		return qp
+	}
+	cacheKey := gcpTokenCacheKey(cfg)
+	p.mu.Lock()
+	c, ok := p.cache[cacheKey]
+	p.mu.Unlock()
+	if ok {
+		return strings.TrimSpace(c.quotaProject)
+	}
+	if cfg != nil {
+		if credsFile := strings.TrimSpace(cfg.CredentialsFile); credsFile != "" {
+			if raw, err := os.ReadFile(expandTildePath(credsFile)); err == nil {
+				_, qp := parseCredentialMetadata(raw)
+				return qp
+			}
+			return ""
+		}
+		if acc := strings.ToLower(strings.TrimSpace(cfg.Account)); acc != "" && p.resolveStored != nil {
+			if raw, err := p.resolveStored(ctx, acc); err == nil && strings.TrimSpace(raw) != "" {
+				_, qp := parseCredentialMetadata([]byte(raw))
+				if qp != "" {
+					return qp
+				}
+			}
+		}
+	}
+	detect := p.detectDefault
+	if detect == nil {
+		detect = credentials.DetectDefault
+	}
+	creds, err := detect(&credentials.DetectOptions{
+		Scopes: []string{gcpCloudPlatformScope, gcpUserInfoEmailScope},
+	})
+	if err != nil || creds == nil {
+		return ""
+	}
+	_, qp := parseCredentialMetadata(creds.JSON())
+	if qp == "" {
+		if detectedQP, qErr := creds.QuotaProjectID(ctx); qErr == nil {
+			qp = strings.TrimSpace(detectedQP)
+		}
+	}
+	return qp
 }
 
 // TokenSource returns a standard oauth2.TokenSource backed by p for cfg.
@@ -222,16 +372,20 @@ func (p *GCPTokenProvider) TokenSource(ctx context.Context, cfg *config.GCPIAPCo
 }
 
 // AccountEmail returns the email associated with the token resolved for cfg,
-// falling back to cfg.Account or querying OAuth tokeninfo once if needed.
+// preferring cfg.Account and cached credential metadata before querying OAuth
+// tokeninfo once if needed.
 func (p *GCPTokenProvider) AccountEmail(ctx context.Context, cfg *config.GCPIAPConfig) (string, error) {
 	if cfg != nil && strings.TrimSpace(cfg.Account) != "" {
 		return strings.TrimSpace(cfg.Account), nil
 	}
-	tok, err := p.Token(ctx, cfg)
+	entry, err := p.tokenEntry(ctx, cfg)
 	if err != nil {
 		return "", err
 	}
-	email := p.resolveEmailForToken(ctx, tok)
+	if email := strings.TrimSpace(entry.email); email != "" {
+		return email, nil
+	}
+	email := p.resolveEmailForToken(ctx, entry.token)
 	if email == "" {
 		return "", fmt.Errorf("could not determine Google account email for OS Login (set iap.account on the host profile)")
 	}
@@ -244,6 +398,20 @@ func (p *GCPTokenProvider) tokenFromFile(ctx context.Context, path string) (cach
 		return cachedGCPToken{}, fmt.Errorf("read credentialsFile %q: %w", path, err)
 	}
 	return p.tokenFromJSON(ctx, raw)
+}
+
+func parseCredentialMetadata(raw []byte) (clientEmail, quotaProject string) {
+	if len(raw) == 0 {
+		return "", ""
+	}
+	var meta struct {
+		ClientEmail    string `json:"client_email"`
+		QuotaProjectID string `json:"quota_project_id"`
+	}
+	if err := json.Unmarshal(raw, &meta); err != nil {
+		return "", ""
+	}
+	return strings.TrimSpace(meta.ClientEmail), strings.TrimSpace(meta.QuotaProjectID)
 }
 
 func (p *GCPTokenProvider) tokenFromJSON(ctx context.Context, raw []byte) (cachedGCPToken, error) {
@@ -260,7 +428,7 @@ func (p *GCPTokenProvider) tokenFromJSON(ctx context.Context, raw []byte) (cache
 		return cachedGCPToken{}, fmt.Errorf("unsupported GCP credential type %q (expected service_account or authorized_user)", envelope.Type)
 	}
 	c, err := credentials.NewCredentialsFromJSON(credType, raw, &credentials.DetectOptions{
-		Scopes: []string{gcpCloudPlatformScope},
+		Scopes: []string{gcpCloudPlatformScope, gcpUserInfoEmailScope},
 	})
 	if err != nil {
 		return cachedGCPToken{}, err
@@ -269,9 +437,17 @@ func (p *GCPTokenProvider) tokenFromJSON(ctx context.Context, raw []byte) (cache
 	if err != nil {
 		return cachedGCPToken{}, err
 	}
+	email, quotaProj := parseCredentialMetadata(raw)
+	if quotaProj == "" {
+		if qp, qErr := c.QuotaProjectID(ctx); qErr == nil {
+			quotaProj = strings.TrimSpace(qp)
+		}
+	}
 	return cachedGCPToken{
-		token:  tok.Value,
-		expiry: tok.Expiry,
+		token:        tok.Value,
+		email:        email,
+		quotaProject: quotaProj,
+		expiry:       tok.Expiry,
 	}, nil
 }
 
@@ -288,13 +464,24 @@ func (p *GCPTokenProvider) tokenFromDetect(ctx context.Context, opts *credential
 	if err != nil {
 		return cachedGCPToken{}, err
 	}
+	email, quotaProj := parseCredentialMetadata(c.JSON())
+	if quotaProj == "" {
+		if qp, qErr := c.QuotaProjectID(ctx); qErr == nil {
+			quotaProj = strings.TrimSpace(qp)
+		}
+	}
 	return cachedGCPToken{
-		token:  tok.Value,
-		expiry: tok.Expiry,
+		token:        tok.Value,
+		email:        email,
+		quotaProject: quotaProj,
+		expiry:       tok.Expiry,
 	}, nil
 }
 
 func (p *GCPTokenProvider) storeCache(key string, tok cachedGCPToken) {
+	if tok.refreshAt.IsZero() && !tok.expiry.IsZero() {
+		tok.refreshAt = computeTokenRefreshAt(p.now(), tok.expiry)
+	}
 	p.mu.Lock()
 	p.cache[key] = tok
 	p.mu.Unlock()
@@ -350,34 +537,179 @@ type gcpOAuthTokenSource struct {
 }
 
 func (s *gcpOAuthTokenSource) Token() (*oauth2.Token, error) {
-	val, err := s.provider.Token(s.ctx, s.cfg)
+	entry, err := s.provider.tokenEntry(s.ctx, s.cfg)
 	if err != nil {
 		return nil, err
 	}
 	return &oauth2.Token{
-		AccessToken: val,
+		AccessToken: entry.token,
 		TokenType:   "Bearer",
-		Expiry:      s.provider.now().Add(gcpGcloudTokenTTL),
+		Expiry:      entry.expiry,
 	}, nil
 }
 
-func execGcloudAccessToken(ctx context.Context, account string) (string, error) {
+// resolveGcloudBinary locates the gcloud CLI binary on PATH or in standard
+// macOS/Linux/Windows Google Cloud SDK install locations so desktop GUI apps
+// launched under launchd's minimal PATH still find gcloud.
+func resolveGcloudBinary() (string, error) {
+	return resolveGcloudBinaryWith(exec.LookPath, defaultGcloudCandidatePaths())
+}
+
+func resolveGcloudBinaryWith(lookPath func(string) (string, error), candidates []string) (string, error) {
+	if lookPath != nil {
+		if p, err := lookPath("gcloud"); err == nil && strings.TrimSpace(p) != "" {
+			return p, nil
+		}
+	}
+	for _, cand := range candidates {
+		if strings.TrimSpace(cand) == "" {
+			continue
+		}
+		info, err := os.Stat(cand)
+		if err != nil || info.IsDir() {
+			continue
+		}
+		if runtime.GOOS != "windows" && info.Mode()&0o111 == 0 {
+			continue
+		}
+		return cand, nil
+	}
+	return "", fmt.Errorf("gcloud CLI not found in PATH or standard Google Cloud SDK locations")
+}
+
+func defaultGcloudCandidatePaths() []string {
+	var paths []string
+	home, _ := os.UserHomeDir()
+	if runtime.GOOS == "windows" {
+		if localAppData := strings.TrimSpace(os.Getenv("LOCALAPPDATA")); localAppData != "" {
+			paths = append(paths, filepath.Join(localAppData, "Google", "Cloud SDK", "google-cloud-sdk", "bin", "gcloud.cmd"))
+		}
+		if pf86 := strings.TrimSpace(os.Getenv("ProgramFiles(x86)")); pf86 != "" {
+			paths = append(paths, filepath.Join(pf86, "Google", "Cloud SDK", "google-cloud-sdk", "bin", "gcloud.cmd"))
+		}
+		if pf := strings.TrimSpace(os.Getenv("ProgramFiles")); pf != "" {
+			paths = append(paths, filepath.Join(pf, "Google", "Cloud SDK", "google-cloud-sdk", "bin", "gcloud.cmd"))
+		}
+		if strings.TrimSpace(home) != "" {
+			paths = append(paths, filepath.Join(home, "google-cloud-sdk", "bin", "gcloud.cmd"))
+		}
+		return paths
+	}
+	if strings.TrimSpace(home) != "" {
+		paths = append(paths, filepath.Join(home, "google-cloud-sdk", "bin", "gcloud"))
+	}
+	paths = append(paths,
+		"/opt/homebrew/bin/gcloud",
+		"/opt/homebrew/share/google-cloud-sdk/bin/gcloud",
+		"/usr/local/bin/gcloud",
+		"/usr/local/share/google-cloud-sdk/bin/gcloud",
+		"/snap/bin/gcloud",
+	)
+	return paths
+}
+
+func execGcloudAccessToken(ctx context.Context, account string) (cachedGCPToken, error) {
 	trimmedAccount := strings.TrimSpace(account)
 	if strings.HasPrefix(trimmedAccount, "-") {
-		return "", fmt.Errorf("%w: invalid gcloud account %q", ErrIAPAuthNonRetryable, account)
+		return cachedGCPToken{}, fmt.Errorf("%w: invalid gcloud account %q", ErrIAPAuthNonRetryable, account)
 	}
-	if _, err := exec.LookPath("gcloud"); err != nil {
-		return "", fmt.Errorf("gcloud CLI not found in PATH")
+	gcloudBin, err := resolveGcloudBinary()
+	if err != nil {
+		return cachedGCPToken{}, err
 	}
+	env := filterGcloudEnv(os.Environ(), filepath.Dir(gcloudBin))
+
+	// Primary path: `gcloud config config-helper --format=json` returns the
+	// exact RFC3339 token_expiry alongside the access token and active account.
+	helperTok, helperErr := runGcloudConfigHelper(ctx, gcloudBin, env, trimmedAccount)
+	if helperErr == nil && helperTok.token != "" && !helperTok.expiry.IsZero() {
+		return helperTok, nil
+	}
+
+	// Fallback: `gcloud auth print-access-token` with a conservative 4-minute
+	// TTL so cached tokens never outlive their actual server-side lifetime.
+	fallbackTok, fallbackErr := runGcloudPrintAccessToken(ctx, gcloudBin, env, trimmedAccount)
+	if fallbackErr == nil {
+		return fallbackTok, nil
+	}
+	if helperErr == nil && helperTok.token != "" {
+		helperTok.expiry = time.Now().Add(gcpGcloudFallbackTTL)
+		return helperTok, nil
+	}
+	return cachedGCPToken{}, fallbackErr
+}
+
+func runGcloudConfigHelper(ctx context.Context, gcloudBin string, env []string, account string) (cachedGCPToken, error) {
+	cmdCtx, cancel := context.WithTimeout(ctx, gcpGcloudCmdTimeout)
+	defer cancel()
+
+	args := []string{"config", "config-helper", "--format=json"}
+	if account != "" {
+		args = append(args, "--account="+account)
+	}
+	cmd := exec.CommandContext(cmdCtx, gcloudBin, args...)
+	cmd.Env = env
+
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		msg := strings.TrimSpace(stderr.String())
+		if msg == "" {
+			msg = err.Error()
+		}
+		return cachedGCPToken{}, fmt.Errorf("gcloud config config-helper: %s", msg)
+	}
+
+	var resp struct {
+		Configuration struct {
+			Properties struct {
+				Core struct {
+					Account string `json:"account"`
+				} `json:"core"`
+			} `json:"properties"`
+		} `json:"configuration"`
+		Credential struct {
+			AccessToken string `json:"access_token"`
+			TokenExpiry string `json:"token_expiry"`
+		} `json:"credential"`
+	}
+	if err := json.Unmarshal(stdout.Bytes(), &resp); err != nil {
+		return cachedGCPToken{}, fmt.Errorf("parse gcloud config-helper JSON: %w", err)
+	}
+	tok := strings.TrimSpace(resp.Credential.AccessToken)
+	if tok == "" {
+		return cachedGCPToken{}, errors.New("gcloud config-helper returned an empty access token")
+	}
+	email := account
+	if email == "" {
+		email = strings.TrimSpace(resp.Configuration.Properties.Core.Account)
+	}
+	var expiry time.Time
+	if rawExp := strings.TrimSpace(resp.Credential.TokenExpiry); rawExp != "" {
+		if parsed, pErr := time.Parse(time.RFC3339Nano, rawExp); pErr == nil {
+			expiry = parsed
+		} else if parsed, pErr := time.Parse(time.RFC3339, rawExp); pErr == nil {
+			expiry = parsed
+		}
+	}
+	return cachedGCPToken{
+		token:  tok,
+		email:  email,
+		expiry: expiry,
+	}, nil
+}
+
+func runGcloudPrintAccessToken(ctx context.Context, gcloudBin string, env []string, account string) (cachedGCPToken, error) {
 	cmdCtx, cancel := context.WithTimeout(ctx, gcpGcloudCmdTimeout)
 	defer cancel()
 
 	args := []string{"auth", "print-access-token"}
-	if trimmedAccount != "" {
-		args = append(args, "--", trimmedAccount)
+	if account != "" {
+		args = append(args, "--", account)
 	}
-	cmd := exec.CommandContext(cmdCtx, "gcloud", args...)
-	cmd.Env = scrubbedGcloudEnv()
+	cmd := exec.CommandContext(cmdCtx, gcloudBin, args...)
+	cmd.Env = env
 
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
@@ -388,28 +720,58 @@ func execGcloudAccessToken(ctx context.Context, account string) (string, error) 
 			msg = err.Error()
 		}
 		if errors.Is(err, context.DeadlineExceeded) {
-			return "", fmt.Errorf("gcloud auth print-access-token timed out")
+			return cachedGCPToken{}, fmt.Errorf("gcloud auth print-access-token timed out")
 		}
-		return "", fmt.Errorf("gcloud auth print-access-token: %s", msg)
+		return cachedGCPToken{}, fmt.Errorf("gcloud auth print-access-token: %s", msg)
 	}
 	tok := strings.TrimSpace(stdout.String())
 	if tok == "" {
-		return "", errors.New("gcloud returned an empty access token")
+		return cachedGCPToken{}, errors.New("gcloud returned an empty access token")
 	}
-	return tok, nil
+	return cachedGCPToken{
+		token:  tok,
+		email:  account,
+		expiry: time.Now().Add(gcpGcloudFallbackTTL),
+	}, nil
 }
 
-func scrubbedGcloudEnv() []string {
-	out := make([]string, 0, 8)
-	for _, entry := range os.Environ() {
+func filterGcloudEnv(environ []string, extraPathDir string) []string {
+	out := make([]string, 0, 16)
+	pathIdx := -1
+	for _, entry := range environ {
 		k, _, ok := strings.Cut(entry, "=")
 		if !ok {
 			continue
 		}
-		switch k {
-		case "HOME", "PATH", "USER", "LOGNAME", "TMPDIR", "SYSTEMROOT",
-			"CLOUDSDK_CONFIG", "CLOUDSDK_PYTHON", "HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY":
-			out = append(out, entry)
+		upper := strings.ToUpper(k)
+		keep := strings.HasPrefix(upper, "CLOUDSDK_")
+		if !keep {
+			switch upper {
+			case "HOME", "PATH", "USER", "LOGNAME", "TMPDIR", "SYSTEMROOT",
+				"APPDATA", "LOCALAPPDATA", "USERPROFILE", "PATHEXT", "COMSPEC", "TEMP", "TMP",
+				"SSL_CERT_FILE", "SSL_CERT_DIR",
+				"HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY":
+				keep = true
+			}
+		}
+		if !keep {
+			continue
+		}
+		if upper == "PATH" {
+			pathIdx = len(out)
+		}
+		out = append(out, entry)
+	}
+	if dir := strings.TrimSpace(extraPathDir); dir != "" {
+		if pathIdx >= 0 {
+			k, v, _ := strings.Cut(out[pathIdx], "=")
+			if v == "" {
+				out[pathIdx] = k + "=" + dir
+			} else {
+				out[pathIdx] = k + "=" + dir + string(os.PathListSeparator) + v
+			}
+		} else {
+			out = append(out, "PATH="+dir)
 		}
 	}
 	return out

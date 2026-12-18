@@ -110,3 +110,99 @@ func TestRemoteBinaryCheck(t *testing.T) {
 		})
 	}
 }
+
+func TestRemoteBinaryCheck_IAPTargetSummaryFormatting(t *testing.T) {
+	iapProf := config.RemoteHostProfile{
+		Transport: config.TransportGCPIAP,
+		IAP: &config.GCPIAPConfig{
+			Project:  "demo-proj",
+			Zone:     "us-central1-b",
+			Instance: "vm-01",
+			Account:  "alice@example.com",
+		},
+		Provisioning: config.ProvisioningAsk,
+	}
+	wantTarget := "iap://alice@example.com@demo-proj/us-central1-b/vm-01"
+
+	t.Run("probe error uses IAP TargetSummary", func(t *testing.T) {
+		var out bytes.Buffer
+		check := remoteBinaryCheck{
+			probe: func(context.Context, remote.ProbeOptions) (protocol.RemoteTestResult, error) {
+				return protocol.RemoteTestResult{}, errors.New("tunnel down")
+			},
+			in:            strings.NewReader(""),
+			out:           &out,
+			clientVersion: "v1.0.0",
+		}
+		if err := check.run(context.Background(), "vm-01", iapProf, ""); err != nil {
+			t.Fatalf("unexpected err: %v", err)
+		}
+		if !strings.Contains(out.String(), wantTarget) {
+			t.Fatalf("probe warning %q missing IAP TargetSummary %q", out.String(), wantTarget)
+		}
+	})
+
+	t.Run("missing binary error and skew summary use IAP TargetSummary", func(t *testing.T) {
+		var out bytes.Buffer
+		check := remoteBinaryCheck{
+			probe: func(context.Context, remote.ProbeOptions) (protocol.RemoteTestResult, error) {
+				return protocol.RemoteTestResult{
+					OK: true, OS: "linux", Arch: "amd64", ClientVersion: "v1.0.0",
+					NeedsProvision: true, BinaryStatus: protocol.RemoteBinaryMissing,
+					Installable: true, ProvisionSource: "github-release",
+				}, nil
+			},
+			in:            strings.NewReader(""),
+			out:           &out,
+			clientVersion: "v1.0.0",
+		}
+		err := check.run(context.Background(), "vm-01", iapProf, "")
+		if !errors.Is(err, errRemoteBinaryMissing) || !strings.Contains(err.Error(), wantTarget) {
+			t.Fatalf("missing binary err = %v, want wrapping errRemoteBinaryMissing with %q", err, wantTarget)
+		}
+		if !strings.Contains(out.String(), wantTarget) {
+			t.Fatalf("skew summary %q missing IAP TargetSummary %q", out.String(), wantTarget)
+		}
+	})
+
+	t.Run("install failure uses IAP TargetSummary", func(t *testing.T) {
+		var out bytes.Buffer
+		autoProf := iapProf
+		autoProf.Provisioning = config.ProvisioningAuto
+		check := remoteBinaryCheck{
+			probe: func(context.Context, remote.ProbeOptions) (protocol.RemoteTestResult, error) {
+				return protocol.RemoteTestResult{
+					OK: true, OS: "linux", Arch: "amd64", ClientVersion: "v1.0.0",
+					NeedsProvision: true, BinaryStatus: protocol.RemoteBinaryMissing,
+					Installable: true, ProvisionSource: "github-release",
+				}, nil
+			},
+			provision: func(context.Context, remote.ProvisionOptions) (protocol.RemoteProvisionResult, error) {
+				return protocol.RemoteProvisionResult{}, errors.New("upload boom")
+			},
+			in:            strings.NewReader(""),
+			out:           &out,
+			clientVersion: "v1.0.0",
+		}
+		err := check.run(context.Background(), "vm-01", autoProf, "")
+		if err == nil || !strings.Contains(err.Error(), wantTarget) {
+			t.Fatalf("provision failure err = %v, want containing %q", err, wantTarget)
+		}
+	})
+
+	t.Run("falls back to hostID when TargetSummary is empty", func(t *testing.T) {
+		var out bytes.Buffer
+		check := remoteBinaryCheck{
+			probe: func(context.Context, remote.ProbeOptions) (protocol.RemoteTestResult, error) {
+				return protocol.RemoteTestResult{}, errors.New("boom")
+			},
+			in:            strings.NewReader(""),
+			out:           &out,
+			clientVersion: "v1.0.0",
+		}
+		_ = check.run(context.Background(), "fallback-host", config.RemoteHostProfile{}, "")
+		if !strings.Contains(out.String(), "fallback-host") {
+			t.Fatalf("output %q missing hostID fallback", out.String())
+		}
+	})
+}

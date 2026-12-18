@@ -2119,17 +2119,18 @@ func (s *Server) openManagedSession(ctx context.Context, p openManagedParams) (*
 
 	wsForSudo := engSess.Workspace
 	app := agent.NewApp(agent.AppConfig{
-		Runner:            engSess.Runner,
-		Runtime:           engSess.Runtime,
-		ProviderLabel:     provLabel,
-		Model:             engSess.Runner.Model(),
-		Loader:            engSess.Docs.Loader(),
-		Settings:          engSess.Docs.Global,
-		Documents:         engSess.Docs,
-		SessionID:         engSess.SessionID,
-		BaseProviderID:    engSess.BaseProviderID,
-		RuntimeProviderID: runtimeProv,
-		RunAsUser:         runAsUser,
+		Runner:                 engSess.Runner,
+		Runtime:                engSess.Runtime,
+		ProviderLabel:          provLabel,
+		Model:                  engSess.Runner.Model(),
+		Loader:                 engSess.Docs.Loader(),
+		Settings:               engSess.Docs.Global,
+		Documents:              engSess.Docs,
+		SessionID:              engSess.SessionID,
+		BaseProviderID:         engSess.BaseProviderID,
+		RuntimeProviderID:      runtimeProv,
+		RunAsUser:              runAsUser,
+		DisableInteractiveSudo: true,
 		SetRunAsUser: func(callCtx context.Context, user string) (string, error) {
 			res, sErr := s.setRunAsForWorkspace(callCtx, wsForSudo, user, handleID)
 			if sErr != nil {

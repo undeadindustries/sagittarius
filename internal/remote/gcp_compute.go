@@ -11,9 +11,11 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/http"
 	"os"
 	"os/user"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"slices"
 	"strconv"
@@ -25,6 +27,7 @@ import (
 	"golang.org/x/crypto/ssh/agent"
 	"golang.org/x/crypto/ssh/knownhosts"
 	"google.golang.org/api/compute/v1"
+	"google.golang.org/api/googleapi"
 	"google.golang.org/api/option"
 	"google.golang.org/api/oslogin/v1"
 
@@ -40,7 +43,27 @@ const (
 	gceKnownHostsName         = "gcp_known_hosts"
 	maxDiscoveredGCEInstances = 500
 	gceListInstancesTimeout   = 30 * time.Second
+	maxMetadataPushAttempts   = 2
+	gcloudClientQuotaNumber   = "32555940559"
+	maxKnownHostLineBytes     = 1024 * 1024
 )
+
+var (
+	validPosixUserRe    = regexp.MustCompile(`^[a-z_][a-z0-9_-]{0,31}$`)
+	nonGcloudUserCharRe = regexp.MustCompile(`[^a-z0-9_]`)
+)
+
+// staticProbeEd25519Key provides a deterministic dummy Ed25519 public key used
+// only to query golang.org/x/crypto/ssh/knownhosts.New for pinned key types
+// matching a host alias (including hashed |1|... and wildcard patterns).
+var staticProbeEd25519Key = sync.OnceValue(func() ssh.PublicKey {
+	priv := ed25519.NewKeyFromSeed(make([]byte, ed25519.SeedSize))
+	pk, err := ssh.NewPublicKey(priv.Public())
+	if err != nil {
+		panic(err)
+	}
+	return pk
+})
 
 // errDiscoveryLimitReached stops AggregatedList pagination cleanly once
 // maxDiscoveredGCEInstances VMs have been collected.
@@ -69,6 +92,20 @@ func DefaultGCPProject() string {
 			return v
 		}
 	}
+	return readGcloudActiveCoreValue("project")
+}
+
+// DefaultGCPAccount resolves the active Google Cloud account email from
+// `CLOUDSDK_CORE_ACCOUNT` or `[core] account` in the active gcloud
+// configuration (`~/.config/gcloud/configurations/config_<active>`).
+func DefaultGCPAccount() string {
+	if v := strings.TrimSpace(os.Getenv("CLOUDSDK_CORE_ACCOUNT")); v != "" {
+		return v
+	}
+	return readGcloudActiveCoreValue("account")
+}
+
+func readGcloudActiveCoreValue(key string) string {
 	gcloudDir := resolveGcloudConfigDir()
 	if gcloudDir == "" {
 		return ""
@@ -85,7 +122,7 @@ func DefaultGCPProject() string {
 	if !isSafeGcloudConfigName(activeName) {
 		return ""
 	}
-	return parseGcloudConfigProject(filepath.Join(gcloudDir, "configurations", "config_"+activeName))
+	return parseGcloudConfigCoreValue(filepath.Join(gcloudDir, "configurations", "config_"+activeName), key)
 }
 
 func resolveGcloudConfigDir() string {
@@ -121,7 +158,7 @@ func isSafeGcloudConfigName(name string) bool {
 	return true
 }
 
-func parseGcloudConfigProject(cfgPath string) string {
+func parseGcloudConfigCoreValue(cfgPath, key string) string {
 	f, err := os.Open(cfgPath)
 	if err != nil {
 		return ""
@@ -149,7 +186,7 @@ func parseGcloudConfigProject(cfgPath string) string {
 		if !ok {
 			continue
 		}
-		if strings.EqualFold(strings.TrimSpace(k), "project") {
+		if strings.EqualFold(strings.TrimSpace(k), key) {
 			return strings.TrimSpace(v)
 		}
 	}
@@ -179,10 +216,13 @@ func validateGCEListInputs(project string, cfg *config.GCPIAPConfig) (string, er
 		return "", fmt.Errorf("invalid gcp-iap project %q", project)
 	}
 	if cfg != nil {
+		if hasASCIIControl(cfg.Account) {
+			return "", fmt.Errorf("invalid gcp-iap account %q", cfg.Account)
+		}
 		if acc := strings.TrimSpace(cfg.Account); acc != "" && hasASCIIControlOrWhitespace(acc) {
 			return "", fmt.Errorf("invalid gcp-iap account %q", cfg.Account)
 		}
-		if creds := strings.TrimSpace(cfg.CredentialsFile); creds != "" && hasASCIIControl(creds) {
+		if hasASCIIControl(cfg.CredentialsFile) {
 			return "", fmt.Errorf("invalid gcp-iap credentialsFile")
 		}
 	}
@@ -305,8 +345,12 @@ type resolvedGCEInstance struct {
 	GuestAttributesEnable bool
 	OSLoginUser           string
 	PubKeyEntry           string
+	SagSigner             ssh.Signer
+	GCESigner             ssh.Signer
+	GCEPubKey             ssh.PublicKey
 	Signers               []ssh.Signer
 	GuestHostKeys         []ssh.PublicKey
+	ProjectsGetErr        error
 	FetchedAt             time.Time
 }
 
@@ -341,20 +385,49 @@ func (r *GCEResolver) newComputeService(ctx context.Context, cfg *config.GCPIAPC
 	opts := []option.ClientOption{
 		option.WithTokenSource(r.tokens.TokenSource(ctx, cfg)),
 	}
+	if qp := r.tokens.QuotaProject(ctx, cfg); qp != "" {
+		opts = append(opts, option.WithQuotaProject(qp))
+	}
 	if r.computeEndpoint != "" {
 		opts = append(opts, option.WithEndpoint(r.computeEndpoint))
 	}
 	return compute.NewService(ctx, opts...)
 }
 
-func (r *GCEResolver) newOSLoginService(ctx context.Context, cfg *config.GCPIAPConfig) (*oslogin.Service, error) {
+func (r *GCEResolver) newOSLoginService(ctx context.Context, cfg *config.GCPIAPConfig, quotaProjectOverride string) (*oslogin.Service, error) {
 	opts := []option.ClientOption{
 		option.WithTokenSource(r.tokens.TokenSource(ctx, cfg)),
+	}
+	qp := strings.TrimSpace(quotaProjectOverride)
+	if qp == "" {
+		qp = r.tokens.QuotaProject(ctx, cfg)
+	}
+	if qp != "" {
+		opts = append(opts, option.WithQuotaProject(qp))
 	}
 	if r.osloginEndpoint != "" {
 		opts = append(opts, option.WithEndpoint(r.osloginEndpoint))
 	}
 	return oslogin.NewService(ctx, opts...)
+}
+
+func isHTTPStatus(err error, code int) bool {
+	if err == nil {
+		return false
+	}
+	var gErr *googleapi.Error
+	return errors.As(err, &gErr) && gErr.Code == code
+}
+
+func isGcloudQuotaProject403(err error) bool {
+	if err == nil {
+		return false
+	}
+	var gErr *googleapi.Error
+	if errors.As(err, &gErr) && gErr.Code == http.StatusForbidden {
+		return strings.Contains(gErr.Message, gcloudClientQuotaNumber) || strings.Contains(gErr.Body, gcloudClientQuotaNumber)
+	}
+	return false
 }
 
 // gcpSSHKeyMu serializes first-run Ed25519 keypair reads/generation on
@@ -462,6 +535,11 @@ func (r *GCEResolver) Resolve(ctx context.Context, cfg *config.GCPIAPConfig) (*r
 	if err != nil {
 		return nil, err
 	}
+	gceSigner := loadUnencryptedGCESigner()
+	gcePubKey := loadGCEPublicKey()
+	if gcePubKey == nil && gceSigner != nil {
+		gcePubKey = gceSigner.PublicKey()
+	}
 
 	var guestKeys []ssh.PublicKey
 	if guestAttrsEnabled {
@@ -477,7 +555,11 @@ func (r *GCEResolver) Resolve(ctx context.Context, cfg *config.GCPIAPConfig) (*r
 		OSLoginEnabled:        osLoginEnabled,
 		GuestAttributesEnable: guestAttrsEnabled,
 		PubKeyEntry:           strings.TrimSpace(pubAuthorized),
+		SagSigner:             signer,
+		GCESigner:             gceSigner,
+		GCEPubKey:             gcePubKey,
 		GuestHostKeys:         guestKeys,
+		ProjectsGetErr:        projErr,
 		FetchedAt:             r.now(),
 	}
 
@@ -486,24 +568,53 @@ func (r *GCEResolver) Resolve(ctx context.Context, cfg *config.GCPIAPConfig) (*r
 		if eErr != nil {
 			return nil, eErr
 		}
-		oslSvc, oErr := r.newOSLoginService(ctx, cfg)
+		oslSvc, oErr := r.newOSLoginService(ctx, cfg, "")
 		if oErr != nil {
 			return nil, fmt.Errorf("init OS Login client: %w", oErr)
 		}
-		importResp, iErr := oslSvc.Users.ImportSshPublicKey("users/"+accountEmail, &oslogin.SshPublicKey{
-			Key:                res.PubKeyEntry,
-			ExpirationTimeUsec: r.now().Add(gceKeyTTL).UnixMicro(),
-		}).ProjectId(cfg.Project).Context(ctx).Do()
-		if iErr != nil {
-			return nil, fmt.Errorf("OS Login importSshPublicKey for %s: %w", accountEmail, iErr)
+		usedProjectQuota := false
+		profile, pErr := oslSvc.Users.GetLoginProfile("users/" + accountEmail).ProjectId(cfg.Project).Context(ctx).Do()
+		if isGcloudQuotaProject403(pErr) && strings.TrimSpace(cfg.Project) != "" {
+			if retrySvc, rErr := r.newOSLoginService(ctx, cfg, cfg.Project); rErr == nil {
+				oslSvc = retrySvc
+				usedProjectQuota = true
+				profile, pErr = oslSvc.Users.GetLoginProfile("users/" + accountEmail).ProjectId(cfg.Project).Context(ctx).Do()
+			}
 		}
-		posixUser := extractOSLoginUsername(importResp)
+
+		needImport := pErr != nil || !osLoginProfileHasUnexpiredKey(profile, r.now(), signer.PublicKey(), gcePubKey)
+		if needImport {
+			importKey := &oslogin.SshPublicKey{
+				Key:                res.PubKeyEntry,
+				ExpirationTimeUsec: r.now().Add(gceKeyTTL).UnixMicro(),
+			}
+			importResp, iErr := oslSvc.Users.ImportSshPublicKey("users/"+accountEmail, importKey).ProjectId(cfg.Project).Context(ctx).Do()
+			if isGcloudQuotaProject403(iErr) && !usedProjectQuota && strings.TrimSpace(cfg.Project) != "" {
+				if retrySvc, rErr := r.newOSLoginService(ctx, cfg, cfg.Project); rErr == nil {
+					oslSvc = retrySvc
+					importResp, iErr = oslSvc.Users.ImportSshPublicKey("users/"+accountEmail, importKey).ProjectId(cfg.Project).Context(ctx).Do()
+				}
+			}
+			if iErr != nil {
+				canFallback := isHTTPStatus(iErr, http.StatusForbidden) &&
+					pErr == nil && profile != nil &&
+					resolveOSLoginSSHUser(profile, cfg.SSHUser) != "" &&
+					(hasAnyUnexpiredOSLoginKey(profile, r.now()) || gceSigner != nil || gcePubKey != nil)
+				if !canFallback {
+					return nil, fmt.Errorf("OS Login importSshPublicKey for %s: %w", accountEmail, iErr)
+				}
+			} else if importResp != nil && importResp.LoginProfile != nil {
+				profile = importResp.LoginProfile
+			}
+		}
+
+		posixUser := resolveOSLoginSSHUser(profile, cfg.SSHUser)
 		if posixUser == "" {
 			return nil, fmt.Errorf("OS Login profile for %s has no POSIX username", accountEmail)
 		}
 		res.SSHUser = posixUser
 		res.OSLoginUser = posixUser
-		res.Signers = []ssh.Signer{signer}
+		res.Signers = collectOSLoginSigners(signer, gceSigner)
 	} else {
 		posixUser := strings.TrimSpace(cfg.SSHUser)
 		if posixUser == "" {
@@ -512,10 +623,20 @@ func (r *GCEResolver) Resolve(ctx context.Context, cfg *config.GCPIAPConfig) (*r
 			}
 		}
 		if posixUser == "" {
+			email := strings.TrimSpace(cfg.Account)
+			if email == "" {
+				email = DefaultGCPAccount()
+			}
+			if email == "" {
+				email, _ = r.tokens.AccountEmail(ctx, cfg)
+			}
+			posixUser = sanitizeEmailToPosixUsername(email)
+		}
+		if posixUser == "" {
 			return nil, fmt.Errorf("could not determine POSIX SSH username for non-OS-Login VM %s (set iap.sshUser)", cfg.Instance)
 		}
 		res.SSHUser = posixUser
-		res.Signers = collectNonOSLoginSigners(keyPath, signer)
+		res.Signers = collectNonOSLoginSigners(keyPath, signer, gceSigner)
 	}
 
 	r.mu.Lock()
@@ -526,7 +647,8 @@ func (r *GCEResolver) Resolve(ctx context.Context, cfg *config.GCPIAPConfig) (*r
 
 // PushExpiringInstanceSSHKey adds a 24-hour expiring google-ssh public key to
 // the instance's `ssh-keys` metadata when OS Login is disabled and existing
-// keys were rejected.
+// keys were rejected. It retries once on HTTP 412 fingerprint conflicts by
+// re-fetching the latest instance metadata.
 func (r *GCEResolver) PushExpiringInstanceSSHKey(ctx context.Context, cfg *config.GCPIAPConfig, res *resolvedGCEInstance) error {
 	if res == nil || res.OSLoginEnabled {
 		return nil
@@ -534,10 +656,6 @@ func (r *GCEResolver) PushExpiringInstanceSSHKey(ctx context.Context, cfg *confi
 	computeSvc, err := r.newComputeService(ctx, cfg)
 	if err != nil {
 		return fmt.Errorf("init Compute Engine client for metadata ssh key push: %w", err)
-	}
-	inst, err := computeSvc.Instances.Get(res.Project, res.Zone, res.Instance).Context(ctx).Do()
-	if err != nil {
-		return fmt.Errorf("re-fetch instance %s/%s/%s metadata: %w", res.Project, res.Zone, res.Instance, err)
 	}
 	ownerEmail := strings.TrimSpace(cfg.Account)
 	if ownerEmail == "" {
@@ -565,46 +683,143 @@ func (r *GCEResolver) PushExpiringInstanceSSHKey(ctx context.Context, cfg *confi
 	}
 	newEntry := fmt.Sprintf("%s:%s %s google-ssh %s", res.SSHUser, fields[0], fields[1], string(metaJSON))
 
-	md := inst.Metadata
-	if md == nil {
-		md = &compute.Metadata{}
-	}
-	updated := false
-	now := r.now().UTC()
-	for _, item := range md.Items {
-		if item.Key == "ssh-keys" {
-			existing := ""
-			if item.Value != nil {
-				existing = *item.Value
-			}
-			next := pruneAndAppendSSHKeys(existing, res.SSHUser, fields[0], fields[1], newEntry, now)
-			item.Value = &next
-			updated = true
-			break
+	for attempt := range maxMetadataPushAttempts {
+		inst, err := computeSvc.Instances.Get(res.Project, res.Zone, res.Instance).Context(ctx).Do()
+		if err != nil {
+			return fmt.Errorf("re-fetch instance %s/%s/%s metadata: %w", res.Project, res.Zone, res.Instance, err)
 		}
-	}
-	if !updated {
-		md.Items = append(md.Items, &compute.MetadataItems{
-			Key:   "ssh-keys",
-			Value: &newEntry,
-		})
-	}
-	op, err := computeSvc.Instances.SetMetadata(res.Project, res.Zone, res.Instance, md).Context(ctx).Do()
-	if err != nil {
-		return fmt.Errorf("compute instances.setMetadata ssh-keys: %w", err)
-	}
-	if op != nil && op.Name != "" {
-		waitCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
-		defer cancel()
-		_, _ = computeSvc.ZoneOperations.Wait(res.Project, res.Zone, op.Name).Context(waitCtx).Do()
+
+		md := inst.Metadata
+		if md == nil {
+			md = &compute.Metadata{}
+		}
+		updated := false
+		now := r.now().UTC()
+		for _, item := range md.Items {
+			if item.Key == "ssh-keys" {
+				existing := ""
+				if item.Value != nil {
+					existing = *item.Value
+				}
+				next := pruneAndAppendSSHKeys(existing, res.SSHUser, fields[0], fields[1], newEntry, now)
+				item.Value = &next
+				updated = true
+				break
+			}
+		}
+		if !updated {
+			md.Items = append(md.Items, &compute.MetadataItems{
+				Key:   "ssh-keys",
+				Value: &newEntry,
+			})
+		}
+		op, err := computeSvc.Instances.SetMetadata(res.Project, res.Zone, res.Instance, md).Context(ctx).Do()
+		if err != nil {
+			if attempt+1 < maxMetadataPushAttempts && isHTTPStatus(err, http.StatusPreconditionFailed) {
+				continue
+			}
+			return fmt.Errorf("compute instances.setMetadata ssh-keys: %w", err)
+		}
+		if op != nil && op.Name != "" {
+			waitCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+			defer cancel()
+			_, _ = computeSvc.ZoneOperations.Wait(res.Project, res.Zone, op.Name).Context(waitCtx).Do()
+		}
+		return nil
 	}
 	return nil
 }
 
+func normalizeIAPPort(port int) int {
+	if port <= 0 {
+		return 22
+	}
+	return port
+}
+
+// HostKeyAlgorithms selects the SSH host-key KEX algorithms for res at port so
+// servers offering multiple key types (for example Ubuntu 24.04 OpenSSH 9.6
+// offering ECDSA + Ed25519 + RSA) negotiate the key type pinned in Guest
+// Attributes, ~/.ssh/google_compute_known_hosts, or ~/.sagittarius/ssh/gcp_known_hosts.
+// When no key is pinned yet, it returns an OpenSSH-aligned preference order
+// with ssh-ed25519 first.
+func (r *GCEResolver) HostKeyAlgorithms(res *resolvedGCEInstance, port int) []string {
+	defaultAlgos := []string{
+		ssh.KeyAlgoED25519,
+		ssh.KeyAlgoECDSA256,
+		ssh.KeyAlgoECDSA384,
+		ssh.KeyAlgoECDSA521,
+		ssh.KeyAlgoRSASHA512,
+		ssh.KeyAlgoRSASHA256,
+	}
+	if res == nil {
+		return defaultAlgos
+	}
+
+	var pinnedTypes []string
+	if len(res.GuestHostKeys) > 0 {
+		for _, gk := range res.GuestHostKeys {
+			if gk != nil {
+				pinnedTypes = append(pinnedTypes, gk.Type())
+			}
+		}
+	} else {
+		port = normalizeIAPPort(port)
+		aliasAddr := net.JoinHostPort("compute."+res.InstanceID, strconv.Itoa(port))
+		if home, err := os.UserHomeDir(); err == nil && home != "" {
+			gKh := filepath.Join(home, ".ssh", "google_compute_known_hosts")
+			pinnedTypes = probeKnownHostKeyTypes(gKh, aliasAddr)
+		}
+		if len(pinnedTypes) == 0 {
+			r.hostKeyMu.Lock()
+			khPath, err := sagittariusGCPKnownHostsPath()
+			if err == nil {
+				pinnedTypes = probeKnownHostKeyTypes(khPath, aliasAddr)
+			}
+			r.hostKeyMu.Unlock()
+		}
+	}
+
+	if len(pinnedTypes) == 0 {
+		return defaultAlgos
+	}
+	return expandHostKeyAlgorithms(pinnedTypes)
+}
+
+func expandHostKeyAlgorithms(keyTypes []string) []string {
+	seen := make(map[string]struct{}, len(keyTypes)+2)
+	out := make([]string, 0, len(keyTypes)+2)
+	add := func(algo string) {
+		if algo == "" {
+			return
+		}
+		if _, exists := seen[algo]; exists {
+			return
+		}
+		seen[algo] = struct{}{}
+		out = append(out, algo)
+	}
+	for _, kt := range keyTypes {
+		switch kt {
+		case ssh.KeyAlgoRSA:
+			add(ssh.KeyAlgoRSASHA512)
+			add(ssh.KeyAlgoRSASHA256)
+			add(ssh.KeyAlgoRSA)
+		case ssh.KeyAlgoED25519:
+			add(ssh.KeyAlgoED25519)
+		default:
+			add(kt)
+		}
+	}
+	return out
+}
+
 // HostKeyCallback verifies the remote SSH server host key via (1) Compute Engine
 // Guest Attributes hostkeys/, (2) ~/.ssh/google_compute_known_hosts, or (3) TOFU
-// persistence in ~/.sagittarius/ssh/gcp_known_hosts keyed by immutable instanceID.
-func (r *GCEResolver) HostKeyCallback(res *resolvedGCEInstance) ssh.HostKeyCallback {
+// persistence in ~/.sagittarius/ssh/gcp_known_hosts keyed by immutable instanceID
+// and normalized port (`compute.<id>` for port 22, `[compute.<id>]:<port>` otherwise).
+func (r *GCEResolver) HostKeyCallback(res *resolvedGCEInstance, port int) ssh.HostKeyCallback {
+	port = normalizeIAPPort(port)
 	return func(hostname string, remote net.Addr, key ssh.PublicKey) error {
 		// 1. Authoritative Compute Guest Attributes host keys when present.
 		for _, gk := range res.GuestHostKeys {
@@ -616,8 +831,8 @@ func (r *GCEResolver) HostKeyCallback(res *resolvedGCEInstance) ssh.HostKeyCallb
 			return fmt.Errorf("host key mismatch for GCE instance %s (compute.%s): presented key does not match Guest Attributes hostkeys/", res.Instance, res.InstanceID)
 		}
 
-		aliasHost := "compute." + res.InstanceID
-		aliasAddr := net.JoinHostPort(aliasHost, "22")
+		aliasAddr := net.JoinHostPort("compute."+res.InstanceID, strconv.Itoa(port))
+		aliasHost := knownhosts.Normalize(aliasAddr)
 		// Pass a single-colon host:port net.Addr matching compute.<instanceID>
 		// so knownhosts.New always parses remote.String() via net.SplitHostPort
 		// and stays consistent with gcloud's google_compute_known_hosts format.
@@ -735,16 +950,19 @@ func fetchGuestAttributeHostKeys(ctx context.Context, svc *compute.Service, proj
 	return keys, nil
 }
 
-func extractOSLoginUsername(resp *oslogin.ImportSshPublicKeyResponse) string {
-	if resp == nil || resp.LoginProfile == nil {
+func resolveOSLoginSSHUser(profile *oslogin.LoginProfile, override string) string {
+	if trimmed := strings.TrimSpace(override); trimmed != "" {
+		return trimmed
+	}
+	if profile == nil {
 		return ""
 	}
-	for _, acc := range resp.LoginProfile.PosixAccounts {
+	for _, acc := range profile.PosixAccounts {
 		if acc != nil && acc.Primary && strings.TrimSpace(acc.Username) != "" {
 			return strings.TrimSpace(acc.Username)
 		}
 	}
-	for _, acc := range resp.LoginProfile.PosixAccounts {
+	for _, acc := range profile.PosixAccounts {
 		if acc != nil && strings.TrimSpace(acc.Username) != "" {
 			return strings.TrimSpace(acc.Username)
 		}
@@ -752,11 +970,84 @@ func extractOSLoginUsername(resp *oslogin.ImportSshPublicKeyResponse) string {
 	return ""
 }
 
+func osLoginProfileHasUnexpiredKey(profile *oslogin.LoginProfile, now time.Time, candidates ...ssh.PublicKey) bool {
+	if profile == nil || len(profile.SshPublicKeys) == 0 {
+		return false
+	}
+	nowUsec := now.UnixMicro()
+	for _, spk := range profile.SshPublicKeys {
+		if spk.ExpirationTimeUsec > 0 && spk.ExpirationTimeUsec <= nowUsec {
+			continue
+		}
+		pk, _, _, _, err := ssh.ParseAuthorizedKey([]byte(strings.TrimSpace(spk.Key)))
+		if err != nil {
+			continue
+		}
+		for _, cand := range candidates {
+			if cand != nil && keysEqual(pk, cand) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func hasAnyUnexpiredOSLoginKey(profile *oslogin.LoginProfile, now time.Time) bool {
+	if profile == nil || len(profile.SshPublicKeys) == 0 {
+		return false
+	}
+	nowUsec := now.UnixMicro()
+	for _, spk := range profile.SshPublicKeys {
+		if spk.ExpirationTimeUsec > 0 && spk.ExpirationTimeUsec <= nowUsec {
+			continue
+		}
+		if _, _, _, _, err := ssh.ParseAuthorizedKey([]byte(strings.TrimSpace(spk.Key))); err == nil {
+			return true
+		}
+	}
+	return false
+}
+
 func sanitizePosixUsername(u string) string {
-	if idx := strings.IndexByte(u, '\\'); idx >= 0 {
+	if idx := strings.LastIndexByte(u, '\\'); idx >= 0 {
 		u = u[idx+1:]
 	}
-	return strings.TrimSpace(u)
+	u = strings.TrimSpace(u)
+	if validPosixUserRe.MatchString(u) {
+		return u
+	}
+	return ""
+}
+
+// sanitizeEmailToPosixUsername derives a valid POSIX username from a Google
+// account email using gcloud's convention (lowercase local part, non-[a-z0-9_]
+// replaced with '_', leading digit prefixed with '_', capped at 32 chars).
+func sanitizeEmailToPosixUsername(email string) string {
+	local := strings.TrimSpace(email)
+	if local == "" {
+		return ""
+	}
+	if at := strings.IndexByte(local, '@'); at >= 0 {
+		local = local[:at]
+	}
+	local = strings.ToLower(strings.TrimSpace(local))
+	if local == "" {
+		return ""
+	}
+	sanitized := nonGcloudUserCharRe.ReplaceAllString(local, "_")
+	if sanitized == "" {
+		return ""
+	}
+	if sanitized[0] >= '0' && sanitized[0] <= '9' {
+		sanitized = "_" + sanitized
+	}
+	if len(sanitized) > 32 {
+		sanitized = sanitized[:32]
+	}
+	if validPosixUserRe.MatchString(sanitized) {
+		return sanitized
+	}
+	return ""
 }
 
 // pruneAndAppendSSHKeys removes expired `google-ssh` metadata lines (expireOn
@@ -905,21 +1196,59 @@ func writeFileAtomicMode(dst string, data []byte, perm os.FileMode) error {
 	return nil
 }
 
-func collectNonOSLoginSigners(sagPrivPath string, sagSigner ssh.Signer) []ssh.Signer {
-	var out []ssh.Signer
-
-	// 1. Standard gcloud GCE private key (~/.ssh/google_compute_engine) if unencrypted.
-	if home, err := os.UserHomeDir(); err == nil && home != "" {
-		gceKey := filepath.Join(home, ".ssh", "google_compute_engine")
-		if raw, err := os.ReadFile(gceKey); err == nil {
-			if s, pErr := ssh.ParsePrivateKey(raw); pErr == nil {
-				out = append(out, s)
-			}
-		}
+func loadUnencryptedGCESigner() ssh.Signer {
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return nil
 	}
+	gceKey := filepath.Join(home, ".ssh", "google_compute_engine")
+	raw, err := os.ReadFile(gceKey)
+	if err != nil {
+		return nil
+	}
+	s, err := ssh.ParsePrivateKey(raw)
+	if err != nil {
+		return nil
+	}
+	return s
+}
 
-	// 2. Dedicated Sagittarius key (~/.sagittarius/ssh/gcp_ed25519).
+// loadGCEPublicKey reads ~/.ssh/google_compute_engine.pub so a passphrase-protected
+// GCE private key unlocked inside ssh-agent can be matched and promoted ahead of
+// unrelated agent keys before sshd's MaxAuthTries=6 cutoff.
+func loadGCEPublicKey() ssh.PublicKey {
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return nil
+	}
+	raw, err := os.ReadFile(filepath.Join(home, ".ssh", "google_compute_engine.pub"))
+	if err != nil {
+		return nil
+	}
+	pk, _, _, _, err := ssh.ParseAuthorizedKey(raw)
+	if err != nil {
+		return nil
+	}
+	return pk
+}
+
+func collectOSLoginSigners(sagSigner, gceSigner ssh.Signer) []ssh.Signer {
+	var out []ssh.Signer
 	if sagSigner != nil {
+		out = append(out, sagSigner)
+	}
+	if gceSigner != nil && (sagSigner == nil || !keysEqual(sagSigner.PublicKey(), gceSigner.PublicKey())) {
+		out = append(out, gceSigner)
+	}
+	return out
+}
+
+func collectNonOSLoginSigners(sagPrivPath string, sagSigner, gceSigner ssh.Signer) []ssh.Signer {
+	var out []ssh.Signer
+	if gceSigner != nil {
+		out = append(out, gceSigner)
+	}
+	if sagSigner != nil && (gceSigner == nil || !keysEqual(gceSigner.PublicKey(), sagSigner.PublicKey())) {
 		out = append(out, sagSigner)
 	}
 	_ = sagPrivPath
@@ -988,11 +1317,97 @@ func checkKnownHostsFile(path, hostname string, remote net.Addr, key ssh.PublicK
 		return true, nil
 	}
 	var keyErr *knownhosts.KeyError
-	if errors.As(verifyErr, &keyErr) && len(keyErr.Want) == 0 {
-		// Unknown host in this file; allow caller to fall through / TOFU.
-		return false, nil
+	if errors.As(verifyErr, &keyErr) {
+		if len(keyErr.Want) == 0 {
+			// Unknown host in this file; allow caller to fall through / TOFU.
+			return false, nil
+		}
+		if _, isCert := key.(*ssh.Certificate); !isCert && allKnownKeysAreCertAuthority(path, keyErr.Want) {
+			// Only @cert-authority lines matched this hostname while verifying a
+			// plain host key; treat as unknown rather than a key mismatch.
+			return false, nil
+		}
 	}
 	return false, fmt.Errorf("SSH host key verification failed for %s (%s): %w", hostname, path, verifyErr)
+}
+
+func probeKnownHostKeyTypes(path, aliasAddr string) []string {
+	info, err := os.Stat(path)
+	if err != nil || !info.Mode().IsRegular() || info.Size() == 0 {
+		return nil
+	}
+	cb, err := knownhosts.New(path)
+	if err != nil {
+		return nil
+	}
+	probeKey := staticProbeEd25519Key()
+	verifyErr := cb(aliasAddr, iapAddr{label: aliasAddr}, probeKey)
+	if verifyErr == nil {
+		return []string{probeKey.Type()}
+	}
+	var keyErr *knownhosts.KeyError
+	if !errors.As(verifyErr, &keyErr) || len(keyErr.Want) == 0 {
+		return nil
+	}
+	var types []string
+	for _, w := range keyErr.Want {
+		if w.Key == nil {
+			continue
+		}
+		filePath := w.Filename
+		if filePath == "" {
+			filePath = path
+		}
+		if isCertAuthorityKnownHostLine(filePath, w.Line) {
+			continue
+		}
+		types = append(types, w.Key.Type())
+	}
+	return types
+}
+
+func allKnownKeysAreCertAuthority(defaultPath string, wants []knownhosts.KnownKey) bool {
+	if len(wants) == 0 {
+		return false
+	}
+	for _, w := range wants {
+		filePath := w.Filename
+		if filePath == "" {
+			filePath = defaultPath
+		}
+		if !isCertAuthorityKnownHostLine(filePath, w.Line) {
+			return false
+		}
+	}
+	return true
+}
+
+func isCertAuthorityKnownHostLine(path string, lineNum int) bool {
+	if lineNum <= 0 || strings.TrimSpace(path) == "" {
+		return false
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return false
+	}
+	defer func() {
+		// Read-only probe of known_hosts marker; close error does not alter result.
+		_ = f.Close()
+	}()
+	sc := bufio.NewScanner(f)
+	sc.Buffer(make([]byte, 0, 64*1024), maxKnownHostLineBytes)
+	for cur := 1; sc.Scan(); cur++ {
+		if cur != lineNum {
+			continue
+		}
+		trimmed := strings.TrimLeft(sc.Text(), " \t")
+		if !strings.HasPrefix(trimmed, "@cert-authority") {
+			return false
+		}
+		rest := trimmed[len("@cert-authority"):]
+		return len(rest) > 0 && (rest[0] == ' ' || rest[0] == '\t')
+	}
+	return false
 }
 
 func appendKnownHostLine(path, hostAlias string, key ssh.PublicKey) error {

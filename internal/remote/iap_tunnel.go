@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -110,6 +111,8 @@ type iapConn struct {
 	closeOnce   sync.Once
 	outboundCh  chan []byte
 	ackCh       chan struct{}
+	serverAck   atomic.Uint64
+	serverAckCh chan struct{}
 	reconnectCh chan iapReconnectSignal
 	sendDoneCh  chan struct{}
 }
@@ -149,6 +152,7 @@ func DialIAP(ctx context.Context, cfg IAPDialConfig) (net.Conn, error) {
 		closedCh:    make(chan struct{}),
 		outboundCh:  make(chan []byte, iapOutboundQueueCap),
 		ackCh:       make(chan struct{}, 1),
+		serverAckCh: make(chan struct{}, 1),
 		reconnectCh: make(chan iapReconnectSignal, 1),
 		sendDoneCh:  make(chan struct{}),
 	}
@@ -166,10 +170,6 @@ func openInitialIAPWebSocket(ctx context.Context, cfg IAPDialConfig) (*websocket
 	dialCtx, cancel := context.WithTimeout(ctx, iapDialHandshakeMax)
 	defer cancel()
 
-	token, err := cfg.TokenFunc(dialCtx)
-	if err != nil {
-		return nil, "", nil, fmt.Errorf("acquire IAP token: %w", err)
-	}
 	connectURL, err := buildIAPURL(cfg.BaseURL, "connect", url.Values{
 		"project":      {cfg.Project},
 		"zone":         {cfg.Zone},
@@ -182,18 +182,31 @@ func openInitialIAPWebSocket(ctx context.Context, cfg IAPDialConfig) (*websocket
 		return nil, "", nil, err
 	}
 
-	ws, err := dialIAPWS(dialCtx, cfg, connectURL, token)
-	if err != nil {
-		return nil, "", nil, err
-	}
+	retried401 := false
+	for {
+		token, err := cfg.TokenFunc(dialCtx)
+		if err != nil {
+			return nil, "", nil, fmt.Errorf("acquire IAP token: %w", err)
+		}
 
-	// Read frames until CONNECT_SUCCESS_SID arrives (or fail if closed/errored).
-	sid, extra, err := awaitIAPConnectSID(dialCtx, ws, cfg.Port)
-	if err != nil {
-		_ = ws.Close()
-		return nil, "", nil, err
+		ws, err := dialIAPWS(dialCtx, cfg, connectURL, token)
+		if err != nil {
+			if !retried401 && isIAPHTTPStatus(err, http.StatusUnauthorized) && cfg.InvalidateToken != nil {
+				retried401 = true
+				cfg.InvalidateToken()
+				continue
+			}
+			return nil, "", nil, err
+		}
+
+		// Read frames until CONNECT_SUCCESS_SID arrives (or fail if closed/errored).
+		sid, extra, err := awaitIAPConnectSID(dialCtx, ws, cfg.Port)
+		if err != nil {
+			_ = ws.Close()
+			return nil, "", nil, err
+		}
+		return ws, sid, extra, nil
 	}
-	return ws, sid, extra, nil
 }
 
 func dialIAPWS(ctx context.Context, cfg IAPDialConfig, wsURL, token string) (*websocket.Conn, error) {
@@ -287,20 +300,35 @@ func dialIAPWS(ctx context.Context, cfg IAPDialConfig, wsURL, token string) (*we
 	return ws, nil
 }
 
+type iapHTTPStatusError struct {
+	statusCode int
+	err        error
+}
+
+func (e iapHTTPStatusError) Error() string { return e.err.Error() }
+func (e iapHTTPStatusError) Unwrap() error { return e.err }
+
+func isIAPHTTPStatus(err error, statusCode int) bool {
+	var se iapHTTPStatusError
+	return errors.As(err, &se) && se.statusCode == statusCode
+}
+
 func classifyIAPHandshakeError(resp *http.Response, project, zone, instance string, err error) error {
 	if resp == nil {
 		return fmt.Errorf("connect IAP relay for %s/%s/%s: %w", project, zone, instance, err)
 	}
+	var wrapped error
 	switch resp.StatusCode {
 	case http.StatusUnauthorized, http.StatusForbidden:
-		return fmt.Errorf("%w (HTTP %d for %s/%s/%s — check IAM role roles/iap.tunnelResourceAccessor): %w",
+		wrapped = fmt.Errorf("%w (HTTP %d for %s/%s/%s — check IAM role roles/iap.tunnelResourceAccessor): %w",
 			ErrIAPAuthNonRetryable, resp.StatusCode, project, zone, instance, err)
 	case http.StatusBadRequest, http.StatusNotFound:
-		return fmt.Errorf("%w (HTTP %d for %s/%s/%s — verify project, zone, instance, and IAP permissions): %w",
+		wrapped = fmt.Errorf("%w (HTTP %d for %s/%s/%s — verify project, zone, instance, and IAP permissions): %w",
 			ErrIAPAuthNonRetryable, resp.StatusCode, project, zone, instance, err)
 	default:
-		return fmt.Errorf("connect IAP relay (HTTP %d) for %s/%s/%s: %w", resp.StatusCode, project, zone, instance, err)
+		wrapped = fmt.Errorf("connect IAP relay (HTTP %d) for %s/%s/%s: %w", resp.StatusCode, project, zone, instance, err)
 	}
+	return iapHTTPStatusError{statusCode: resp.StatusCode, err: wrapped}
 }
 
 func awaitIAPConnectSID(ctx context.Context, ws *websocket.Conn, port int) (string, []byte, error) {
@@ -475,18 +503,36 @@ func (c *iapConn) readLoop(ws *websocket.Conn, gen uint64) {
 				c.failFatal(fmt.Errorf("decode IAP ACK frame: %w", err))
 				return
 			}
-			select {
-			case c.reconnectCh <- iapReconnectSignal{gen: gen, code: -1, err: ackUpdateErr(ackBytes)}:
-			case <-c.closedCh:
-				return
-			}
+			c.recordServerAck(ackBytes)
 		}
 	}
 }
 
-type ackUpdateErr uint64
+// advanceServerAck monotonically raises c.serverAck to at least ackBytes and
+// reports whether the value actually advanced.
+func (c *iapConn) advanceServerAck(ackBytes uint64) bool {
+	for {
+		cur := c.serverAck.Load()
+		if ackBytes <= cur {
+			return false
+		}
+		if c.serverAck.CompareAndSwap(cur, ackBytes) {
+			return true
+		}
+	}
+}
 
-func (a ackUpdateErr) Error() string { return fmt.Sprintf("ack:%d", uint64(a)) }
+// recordServerAck updates c.serverAck monotonically and notifies sendLoop
+// without ever blocking readLoop on reconnect replay or TCP backpressure.
+func (c *iapConn) recordServerAck(ackBytes uint64) {
+	if !c.advanceServerAck(ackBytes) {
+		return
+	}
+	select {
+	case c.serverAckCh <- struct{}{}:
+	default:
+	}
+}
 
 func (c *iapConn) sendLoop(initialWS *websocket.Conn) {
 	defer func() {
@@ -567,6 +613,7 @@ func (c *iapConn) sendLoop(initialWS *websocket.Conn) {
 		deadline := time.Now().Add(iapReconnectMaxWait)
 		backoff := iapReconnectInit
 		lastErr := cause
+		retried401 := false
 		for {
 			select {
 			case <-c.closedCh:
@@ -587,6 +634,7 @@ func (c *iapConn) sendLoop(initialWS *websocket.Conn) {
 					c.failFatal(cErr)
 					return false
 				}
+				c.advanceServerAck(acked)
 				ws = newWS
 				gen++
 				go c.readLoop(ws, gen)
@@ -605,6 +653,11 @@ func (c *iapConn) sendLoop(initialWS *websocket.Conn) {
 					return true
 				}
 			} else {
+				if !retried401 && isIAPHTTPStatus(err, http.StatusUnauthorized) && c.cfg.InvalidateToken != nil {
+					retried401 = true
+					c.cfg.InvalidateToken()
+					continue
+				}
 				lastErr = err
 				if errors.Is(err, ErrIAPAuthNonRetryable) || errors.Is(err, ErrIAPFirewallOrPort) {
 					c.failFatal(err)
@@ -641,17 +694,17 @@ func (c *iapConn) sendLoop(initialWS *websocket.Conn) {
 			}
 			return
 
+		case <-c.serverAckCh:
+			ackVal := c.serverAck.Load()
+			if ackVal > confirmed {
+				if err := confirmUpTo(ackVal); err != nil {
+					c.failFatal(err)
+					return
+				}
+			}
+
 		case sig := <-c.reconnectCh:
 			if sig.gen != gen {
-				continue
-			}
-			if sig.code == -1 {
-				if ackVal, ok := sig.err.(ackUpdateErr); ok {
-					if err := confirmUpTo(uint64(ackVal)); err != nil {
-						c.failFatal(err)
-						return
-					}
-				}
 				continue
 			}
 			if !reconnect(sig.err, sig.code) {

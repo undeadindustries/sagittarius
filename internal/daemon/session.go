@@ -947,6 +947,17 @@ func (ms *managedSession) handleStreamEvent(turnCtx context.Context, turnID stri
 				},
 			})
 		}
+	case ui.StreamExecSudoUpdate:
+		bin := strings.TrimSpace(ev.Text)
+		if bin == "" {
+			bin = "sagittarius"
+		}
+		ms.emit(protocol.Event{
+			TurnID:  turnID,
+			Type:    protocol.EventError,
+			Text:    fmt.Sprintf("Interactive sudo self-update is not available in daemon sessions; run `sudo %s --self-update` manually on the host.", bin),
+			IsError: true,
+		})
 	}
 }
 

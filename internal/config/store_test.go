@@ -8,6 +8,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"golang.org/x/sync/errgroup"
 
@@ -348,5 +349,133 @@ func TestStoreRegistryEvictProjectExactAndAlias(t *testing.T) {
 	}
 	if ps3.ProjectFS() != nil {
 		t.Fatalf("after eviction and nil pfs reload, ProjectFS() = %#v, want nil", ps3.ProjectFS())
+	}
+}
+
+func TestGlobalStoreReloadsExternalEditsOnSnapshotAndMutate(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("SAGITTARIUS_HOME", home)
+
+	gs, err := config.NewGlobalStore(nil)
+	if err != nil {
+		t.Fatalf("NewGlobalStore: %v", err)
+	}
+	settingsPath := gs.Loader().Path()
+
+	if _, _, err := gs.Mutate(0, func(s *config.Settings) error {
+		return s.SetUITheme("default")
+	}); err != nil {
+		t.Fatalf("initial Mutate: %v", err)
+	}
+	_, verAfterInit := gs.Snapshot()
+
+	writeExternal := func(t *testing.T, raw string, bump time.Duration) {
+		t.Helper()
+		if err := os.WriteFile(settingsPath, []byte(raw), 0o600); err != nil {
+			t.Fatalf("external WriteFile: %v", err)
+		}
+		future := time.Now().Add(bump)
+		if err := os.Chtimes(settingsPath, future, future); err != nil {
+			t.Fatalf("Chtimes: %v", err)
+		}
+	}
+
+	// 1. External edit must be visible on Snapshot() with a bumped version.
+	writeExternal(t, `{"ui":{"theme":"default"},"remoteHosts":{"ext-1":{"ssh":"alice@box1"}}}`, 2*time.Second)
+
+	snap, verAfterExt := gs.Snapshot()
+	if verAfterExt <= verAfterInit {
+		t.Fatalf("Snapshot() version = %d, want > %d after external edit", verAfterExt, verAfterInit)
+	}
+	hosts, err := snap.RemoteHosts()
+	if err != nil {
+		t.Fatalf("RemoteHosts: %v", err)
+	}
+	if hosts["ext-1"].SSH != "alice@box1" {
+		t.Fatalf("Snapshot() missed external remote host: %+v", hosts)
+	}
+
+	// 2. Second external edit before Mutate(0, ...) must NOT be clobbered.
+	writeExternal(t, `{"ui":{"theme":"default"},"remoteHosts":{"ext-1":{"ssh":"alice@box1"},"ext-2":{"ssh":"bob@box2"}}}`, 4*time.Second)
+
+	afterMut, _, err := gs.Mutate(0, func(s *config.Settings) error {
+		return s.SetUITheme("greyscale")
+	})
+	if err != nil {
+		t.Fatalf("Mutate after external edit: %v", err)
+	}
+	if afterMut.UI().Theme != "greyscale" {
+		t.Fatalf("Mutate lost theme update: got %q", afterMut.UI().Theme)
+	}
+	mutHosts, err := afterMut.RemoteHosts()
+	if err != nil {
+		t.Fatalf("RemoteHosts after Mutate: %v", err)
+	}
+	if mutHosts["ext-2"].SSH != "bob@box2" {
+		t.Fatalf("Mutate clobbered external host ext-2: %+v", mutHosts)
+	}
+
+	// 3. Optimistic locking (ifVersion != 0) must reject stale version after an external edit.
+	_, preExtVer := gs.Snapshot()
+	writeExternal(t, `{"ui":{"theme":"greyscale"},"remoteHosts":{"ext-3":{"ssh":"carol@box3"}}}`, 6*time.Second)
+	if _, _, err := gs.Mutate(preExtVer, func(s *config.Settings) error {
+		return s.SetUITheme("default")
+	}); !errors.Is(err, config.ErrSettingsConflict) {
+		t.Fatalf("Mutate(stale after external edit) = %v, want ErrSettingsConflict", err)
+	}
+
+	// 4. SetLoaderPath resets cached stat metadata so a populated target file reloads cleanly.
+	altPath := filepath.Join(t.TempDir(), "alt-settings.json")
+	if err := os.WriteFile(altPath, []byte(`{"ui":{"theme":"light"}}`), 0o600); err != nil {
+		t.Fatalf("WriteFile alt: %v", err)
+	}
+	gs.SetLoaderPath(altPath)
+	altSnap, _ := gs.Snapshot()
+	if altSnap.UI().Theme != "light" {
+		t.Fatalf("Snapshot after SetLoaderPath = %q, want light", altSnap.UI().Theme)
+	}
+}
+
+func TestStoreRegistryEvictHostProjects(t *testing.T) {
+	t.Setenv("SAGITTARIUS_HOME", t.TempDir())
+	reg, err := config.NewStoreRegistry(nil)
+	if err != nil {
+		t.Fatalf("NewStoreRegistry: %v", err)
+	}
+
+	pfs := newMemProjectFS()
+	psA1, err := reg.ProjectWithHost("ssh://host-a/srv/app1", "/srv/app1", "host-a", pfs)
+	if err != nil {
+		t.Fatalf("ProjectWithHost host-a/app1: %v", err)
+	}
+	psA2, err := reg.ProjectWithHost("ssh://host-a/srv/app2", "/srv/app2", "host-a", pfs)
+	if err != nil {
+		t.Fatalf("ProjectWithHost host-a/app2: %v", err)
+	}
+	psOtherHost, err := reg.ProjectWithHost("ssh://host-a-extra/srv/app1", "/srv/app1", "host-a-extra", pfs)
+	if err != nil {
+		t.Fatalf("ProjectWithHost host-a-extra: %v", err)
+	}
+	localRepo := t.TempDir()
+	psLocal, err := reg.Project(localRepo)
+	if err != nil {
+		t.Fatalf("Project local: %v", err)
+	}
+
+	reg.EvictHostProjects("host-a")
+
+	gotA1, _ := reg.ProjectWithHost("ssh://host-a/srv/app1", "/srv/app1", "host-a", pfs)
+	gotA2, _ := reg.ProjectWithHost("ssh://host-a/srv/app2", "/srv/app2", "host-a", pfs)
+	gotOtherHost, _ := reg.ProjectWithHost("ssh://host-a-extra/srv/app1", "/srv/app1", "host-a-extra", pfs)
+	gotLocal, _ := reg.Project(localRepo)
+
+	if gotA1 == psA1 || gotA2 == psA2 {
+		t.Fatal("EvictHostProjects(host-a) did not evict cached stores for host-a")
+	}
+	if gotOtherHost != psOtherHost {
+		t.Fatal("EvictHostProjects(host-a) evicted unrelated host-a-extra")
+	}
+	if gotLocal != psLocal {
+		t.Fatal("EvictHostProjects(host-a) evicted unrelated local project store")
 	}
 }

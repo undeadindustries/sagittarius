@@ -179,6 +179,7 @@ type sudoUpdateDoneMsg struct {
 type sudoDaemonNotifiedMsg struct {
 	version      string
 	daemonStatus pkgclient.DaemonUpdateStatus
+	reconnectErr error
 }
 
 func runUpdateCheckCmd(app ui.App) tea.Cmd {
@@ -2928,6 +2929,10 @@ func (m *model) handleStreamGen(gen uint64, ev ui.StreamEvent) (tea.Model, tea.C
 		clearCmd = m.clearPtyFocus()
 		m.syncViewportContent()
 	case ui.StreamExecSudoUpdate:
+		m.confirmReply = nil
+		m.confirmChoice = 0
+		m.confirmOneShot = false
+		m.status.Left = ""
 		m.sudoUpdateInFlight = true
 		m.busy = true
 		if c := m.toolCardFor(ev); c != nil {

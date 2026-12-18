@@ -28,7 +28,9 @@ type ComputeINIImport struct {
 func ParseComputeINI(content string) (ComputeINIImport, error) {
 	type rawSection struct {
 		name     string
+		lineNum  int
 		project  string
+		account  string
 		username string
 		zone     string
 		conn     string
@@ -36,8 +38,7 @@ func ParseComputeINI(content string) (ComputeINIImport, error) {
 		root     string
 	}
 
-	var sections []*rawSection
-	byName := make(map[string]*rawSection)
+	var rawSections []*rawSection
 	var current *rawSection
 	var out ComputeINIImport
 
@@ -56,14 +57,8 @@ func ParseComputeINI(content string) (ComputeINIImport, error) {
 				current = nil
 				continue
 			}
-			if prev, exists := byName[name]; exists {
-				out.Warnings = append(out.Warnings, fmt.Sprintf("line %d: duplicate section [%s] merges with previous definition", lineNum, name))
-				current = prev
-				continue
-			}
-			sec := &rawSection{name: name}
-			byName[name] = sec
-			sections = append(sections, sec)
+			sec := &rawSection{name: name, lineNum: lineNum}
+			rawSections = append(rawSections, sec)
 			current = sec
 			continue
 		}
@@ -81,7 +76,9 @@ func ParseComputeINI(content string) (ComputeINIImport, error) {
 		switch key {
 		case "project":
 			current.project = val
-		case "username", "account":
+		case "account":
+			current.account = val
+		case "username":
 			current.username = val
 		case "zone":
 			current.zone = val
@@ -99,6 +96,48 @@ func ParseComputeINI(content string) (ComputeINIImport, error) {
 		return ComputeINIImport{}, fmt.Errorf("scan compute.ini: %w", err)
 	}
 
+	// Merge duplicate sections only when they target the same project (or the
+	// later block omits project= as a continuation). Colliding [section] names
+	// across different projects are kept distinct and disambiguated below.
+	var sections []*rawSection
+	byNameLast := make(map[string]*rawSection)
+	for _, sec := range rawSections {
+		if prev, exists := byNameLast[sec.name]; exists && (sec.project == "" || prev.project == "" || sec.project == prev.project) {
+			out.Warnings = append(out.Warnings, fmt.Sprintf("line %d: duplicate section [%s] merges with previous definition", sec.lineNum, sec.name))
+			if sec.project != "" {
+				prev.project = sec.project
+			}
+			if sec.account != "" {
+				prev.account = sec.account
+			}
+			if sec.username != "" {
+				prev.username = sec.username
+			}
+			if sec.zone != "" {
+				prev.zone = sec.zone
+			}
+			if sec.conn != "" {
+				prev.conn = sec.conn
+			}
+			if sec.sshUser != "" {
+				prev.sshUser = sec.sshUser
+			}
+			if sec.root != "" {
+				prev.root = sec.root
+			}
+			continue
+		}
+		sections = append(sections, sec)
+		byNameLast[sec.name] = sec
+	}
+
+	nameCounts := make(map[string]int, len(sections))
+	type parsedEntry struct {
+		sectionName string
+		profile     config.RemoteHostProfile
+	}
+	var parsed []parsedEntry
+
 	for _, sec := range sections {
 		if sec.project == "" {
 			out.Warnings = append(out.Warnings, fmt.Sprintf("[%s]: skipped (missing required project=)", sec.name))
@@ -114,12 +153,25 @@ func ParseComputeINI(content string) (ComputeINIImport, error) {
 			out.Warnings = append(out.Warnings, fmt.Sprintf("[%s]: connection=ssh without host address skipped (use standard SSH profile)", sec.name))
 			continue
 		}
+		// Route username= containing '@' as a Google account email; bare POSIX
+		// usernames without '@' map to IAP.SSHUser instead of polluting IAP.Account.
+		account := sec.account
+		sshUser := sec.sshUser
+		if sec.username != "" {
+			if strings.Contains(sec.username, "@") {
+				if account == "" {
+					account = sec.username
+				}
+			} else if sshUser == "" {
+				sshUser = sec.username
+			}
+		}
 		iapCfg := &config.GCPIAPConfig{
 			Project:  sec.project,
 			Zone:     sec.zone,
 			Instance: sec.name,
-			Account:  sec.username,
-			SSHUser:  sec.sshUser,
+			Account:  account,
+			SSHUser:  sshUser,
 		}
 		if err := config.ValidateGCPIAPConfig(iapCfg); err != nil {
 			out.Warnings = append(out.Warnings, fmt.Sprintf("[%s]: skipped (%v)", sec.name, err))
@@ -135,9 +187,21 @@ func ParseComputeINI(content string) (ComputeINIImport, error) {
 			IAP:         iapCfg,
 			DefaultRoot: cleanRoot,
 		}
+		nameCounts[sec.name]++
+		parsed = append(parsed, parsedEntry{
+			sectionName: sec.name,
+			profile:     prof,
+		})
+	}
+
+	for _, item := range parsed {
+		id := item.sectionName
+		if nameCounts[item.sectionName] > 1 {
+			id = deriveIAPHostID(item.profile.IAP.Account, item.profile.IAP.Project, item.profile.IAP.Instance)
+		}
 		out.Entries = append(out.Entries, ComputeINIEntry{
-			ID:      sec.name,
-			Profile: prof,
+			ID:      id,
+			Profile: item.profile,
 		})
 	}
 	return out, nil

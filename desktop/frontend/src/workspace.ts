@@ -3713,9 +3713,23 @@ export class WorkspaceController {
             body: `This will open a new Terminal tab and run:\n\n${safeCmd}\n\nsudo will prompt for your password directly in the terminal.`,
             confirmLabel: "Run in Terminal",
           }).then((ok) => {
-            if (ok) {
-              this.openNewTerminalWithCommand(safeCmd);
+            if (!ok) return;
+            const liveRoot = this.getActiveRoot();
+            const liveHostId = this.getActiveHostId();
+            const stillSameWorkspace = liveRoot === cur.handle.root && liveHostId === workspaceHostId;
+            const stillCanRun = canRunSudoUpdateInTerminal(info, {
+              workspaceRoot: liveRoot,
+              workspaceHostId: liveHostId,
+              hostIsWindows: this.isHostWindows(liveHostId),
+            });
+            if (!stillSameWorkspace || !stillCanRun) {
+              this.showToast(
+                "Active workspace changed before launching sudo update. Switch back to that workspace or copy the command instead.",
+                true,
+              );
+              return;
             }
+            this.openNewTerminalWithCommand(safeCmd);
           });
         },
       });

@@ -4,13 +4,16 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
 	"github.com/undeadindustries/sagittarius/internal/config"
 	"github.com/undeadindustries/sagittarius/internal/credentials"
+	"github.com/undeadindustries/sagittarius/internal/daemon"
 	"github.com/undeadindustries/sagittarius/internal/remote"
 	"github.com/undeadindustries/sagittarius/internal/storage"
+	"github.com/undeadindustries/sagittarius/pkg/client"
 )
 
 func TestRemoteSubcommands_AddListRemoveAndSSHTargetResolution(t *testing.T) {
@@ -303,5 +306,173 @@ func TestRemoteTestInstallHintIncludesYesFlag(t *testing.T) {
 	const want = "(run `sagittarius remote provision devbox --yes`)"
 	if !strings.Contains(stdout, want) {
 		t.Fatalf("remote test output missing %q:\n%s", want, stdout)
+	}
+}
+
+func TestResolveCLISSHTarget_ExpandsHomeRelativePaths(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("SAGITTARIUS_HOME", home)
+	t.Setenv("SAGITTARIUS_FORCE_FILE_STORAGE", "true")
+
+	if code := run([]string{"remote", "add", "tilde-home", "alice@box", "--default-root", "~"}); code != 0 {
+		t.Fatalf("remote add tilde-home exited %d", code)
+	}
+	if code := run([]string{"remote", "add", "tilde-repo", "alice@box", "--default-root", "~/src/app"}); code != 0 {
+		t.Fatalf("remote add tilde-repo exited %d", code)
+	}
+
+	fakeHome := func(_ context.Context, _ config.RemoteHostProfile) (string, error) {
+		return "/home/alice", nil
+	}
+
+	tests := []struct {
+		name     string
+		spec     string
+		wantHost string
+		wantRoot string
+		wantErr  bool
+	}{
+		{name: "profile defaultRoot bare tilde", spec: "tilde-home", wantHost: "tilde-home", wantRoot: "/home/alice"},
+		{name: "profile defaultRoot tilde subdir", spec: "tilde-repo", wantHost: "tilde-repo", wantRoot: "/home/alice/src/app"},
+		{name: "profile explicit tilde override", spec: "tilde-home:~/work", wantHost: "tilde-home", wantRoot: "/home/alice/work"},
+		{name: "ad-hoc ssh tilde subdir", spec: "bob@buildbox:~/repo", wantHost: "bob-buildbox", wantRoot: "/home/alice/repo"},
+		{name: "ad-hoc iap tilde subdir", spec: "iap://demo-proj/us-central1-a/vm-1:~/code", wantHost: "demo-proj-vm-1", wantRoot: "/home/alice/code"},
+		{name: "tilde parent traversal rejected", spec: "tilde-home:~/../etc", wantErr: true},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := resolveCLISSHTargetWithHome(tc.spec, "", fakeHome)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("resolveCLISSHTargetWithHome(%q) = %+v, want error", tc.spec, got)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("resolveCLISSHTargetWithHome(%q): %v", tc.spec, err)
+			}
+			if got.Workspace.HostID != tc.wantHost || got.Workspace.Root != tc.wantRoot {
+				t.Fatalf("workspace = %+v, want host=%q root=%q", got.Workspace, tc.wantHost, tc.wantRoot)
+			}
+		})
+	}
+}
+
+func TestRemoteSubcommands_RouteThroughLiveDaemon(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("unix socket daemon CLI routing test")
+	}
+	home := t.TempDir()
+	t.Setenv("SAGITTARIUS_HOME", home)
+	t.Setenv("SAGITTARIUS_FORCE_FILE_STORAGE", "true")
+
+	sockDir, err := os.MkdirTemp("", "sag-cli-rem-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+	sockPath := filepath.Join(sockDir, "d.sock")
+	t.Setenv("SAGITTARIUS_DAEMON_SOCKET", sockPath)
+
+	srv, err := daemon.NewServer(daemon.ServerOptions{
+		SocketPath:        sockPath,
+		SkipLoginShellEnv: true,
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	ln, err := daemon.Listen(sockPath)
+	if err != nil {
+		t.Fatalf("Listen: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_ = srv.ServeListener(ctx, ln)
+	}()
+	t.Cleanup(func() {
+		cancel()
+		_ = srv.Close()
+		<-done
+	})
+
+	cli, _, err := client.DialOrStartDaemon(ctx, client.DialOptions{
+		SocketPath:    sockPath,
+		ClientName:    "verify-cli-sync",
+		ClientVersion: "dev",
+	})
+	if err != nil {
+		t.Fatalf("DialOrStartDaemon: %v", err)
+	}
+	t.Cleanup(func() { _ = cli.Close() })
+
+	// 1. remote add must immediately appear in the live daemon's RemoteList.
+	if code := run([]string{"remote", "add", "livebox", "alice@livebox", "--default-root", "~/work"}); code != 0 {
+		t.Fatalf("remote add exited %d", code)
+	}
+	list1, err := cli.RemoteList(ctx)
+	if err != nil {
+		t.Fatalf("RemoteList after add: %v", err)
+	}
+	foundLivebox := false
+	for _, h := range list1.Hosts {
+		if h.ID == "livebox" && h.SSH == "alice@livebox" && h.DefaultRoot == "~/work" {
+			foundLivebox = true
+		}
+	}
+	if !foundLivebox {
+		t.Fatalf("live daemon did not see CLI remote add immediately: %+v", list1.Hosts)
+	}
+
+	// 2. remote import-compute-ini must immediately appear in the live daemon's RemoteList.
+	iniPath := filepath.Join(t.TempDir(), "compute.ini")
+	if err := os.WriteFile(iniPath, []byte("[ini-vm]\nproject=demo-proj-123\nusername=alice@example.com\nconnection=iap\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if code := run([]string{"remote", "import-compute-ini", iniPath}); code != 0 {
+		t.Fatalf("remote import-compute-ini exited %d", code)
+	}
+	list2, err := cli.RemoteList(ctx)
+	if err != nil {
+		t.Fatalf("RemoteList after import: %v", err)
+	}
+	foundINI := false
+	for _, h := range list2.Hosts {
+		if h.ID == "ini-vm" && h.Transport == config.TransportGCPIAP {
+			foundINI = true
+		}
+	}
+	if !foundINI {
+		t.Fatalf("live daemon did not see CLI import-compute-ini immediately: %+v", list2.Hosts)
+	}
+
+	// 3. ensureEphemeralRemoteSavedWithClient must save via RPC and detect conflicts.
+	ephem, err := resolveCLISSHTarget("ubuntu@ephem.internal:/srv/repo", "")
+	if err != nil {
+		t.Fatalf("resolveCLISSHTarget(ephem): %v", err)
+	}
+	if err := ensureEphemeralRemoteSavedWithClient(ctx, cli, ephem); err != nil {
+		t.Fatalf("ensureEphemeralRemoteSavedWithClient: %v", err)
+	}
+	conflict := ephem
+	conflict.Profile.SSH = "other@different.internal"
+	if err := ensureEphemeralRemoteSavedWithClient(ctx, cli, conflict); err == nil {
+		t.Fatal("expected conflict error from ensureEphemeralRemoteSavedWithClient")
+	}
+
+	// 4. remote remove must immediately disappear from the live daemon's RemoteList.
+	if code := run([]string{"remote", "remove", "livebox"}); code != 0 {
+		t.Fatalf("remote remove exited %d", code)
+	}
+	list3, err := cli.RemoteList(ctx)
+	if err != nil {
+		t.Fatalf("RemoteList after remove: %v", err)
+	}
+	for _, h := range list3.Hosts {
+		if h.ID == "livebox" {
+			t.Fatalf("live daemon still listed livebox after CLI remote remove: %+v", list3.Hosts)
+		}
 	}
 }
