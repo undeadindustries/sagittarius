@@ -2621,6 +2621,174 @@ func TestEnterpriseToolRepairPipelineAndAntiTruncation(t *testing.T) {
 			t.Fatalf("toolErr = %+v, want Truncated=true", toolErr)
 		}
 	})
+
+	t.Run("R1/R10: bare embedded closing tag after odd quote never causes silent partial write", func(t *testing.T) {
+		t.Parallel()
+		raw := `{"name":"write_file","arguments":{"file_path":"docs/shim.md","content":"# Shim\nModels emit "quoted text then the closer </sagittarius_tool_call> and more text after it."}}`
+		full := openSagittariusToolCallTag + raw + closeSagittariusToolCallTag
+
+		for _, chunkSize := range []int{len(full), 7} {
+			filter := newEnterpriseToolStreamFilter(decls)
+			for i := 0; i < len(full); i += chunkSize {
+				end := min(i+chunkSize, len(full))
+				safe, _ := filter.push(full[i:end])
+				if safe != "" {
+					t.Fatalf("chunkSize=%d leaked text: %q", chunkSize, safe)
+				}
+			}
+			trailing, calls, _, toolErr := filter.finish()
+			if trailing != "" {
+				t.Fatalf("chunkSize=%d trailing text: %q", chunkSize, trailing)
+			}
+			if toolErr != nil {
+				t.Fatalf("chunkSize=%d unexpected error: %v", chunkSize, toolErr)
+			}
+			if len(calls) != 1 || calls[0].Args["file_path"] != "docs/shim.md" {
+				t.Fatalf("chunkSize=%d calls = %+v", chunkSize, calls)
+			}
+			content, _ := calls[0].Args["content"].(string)
+			if !strings.Contains(content, "</sagittarius_tool_call> and more text after it.") {
+				t.Fatalf("chunkSize=%d content silently truncated: %q", chunkSize, content)
+			}
+		}
+	})
+
+	t.Run("R1b: stream cut off after embedded closing tag fails closed as truncated", func(t *testing.T) {
+		t.Parallel()
+		cut := openSagittariusToolCallTag + `{"name":"write_file","arguments":{"file_path":"docs/shim.md","content":"# Shim\nModels emit "quoted text then the closer </sagittarius_tool_call> and half`
+		filter := newEnterpriseToolStreamFilter(decls)
+		_, _ = filter.push(cut)
+		_, calls, _, toolErr := filter.finish()
+		if len(calls) != 0 {
+			t.Fatalf("CRITICAL: cut-off write_file must never execute, got %+v", calls)
+		}
+		if toolErr == nil || !toolErr.Truncated {
+			t.Fatalf("toolErr = %+v, want Truncated=true", toolErr)
+		}
+	})
+
+	t.Run("R2/R9: structurally truncated JSON followed by closing tag at EOF fails closed as truncated", func(t *testing.T) {
+		t.Parallel()
+		cases := []struct {
+			name string
+			raw  string
+		}{
+			{
+				name: "R2 odd quote unclosed string and braces",
+				raw:  `{"name":"write_file","arguments":{"file_path":"p.md","content":"# Plan\n## Step 1\nhalf`,
+			},
+			{
+				name: "R9 even quotes missing closing braces",
+				raw:  `{"name":"write_file","arguments":{"file_path":"p.md","content":"# Plan part 1"`,
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				filter := newEnterpriseToolStreamFilter(decls)
+				_, _ = filter.push(openSagittariusToolCallTag + tc.raw + closeSagittariusToolCallTag)
+				_, calls, _, toolErr := filter.finish()
+				if len(calls) != 0 {
+					t.Fatalf("CRITICAL: truncated payload must never emit tool calls, got %+v", calls)
+				}
+				if toolErr == nil || !toolErr.Truncated || toolErr.ToolName != "write_file" {
+					t.Fatalf("toolErr = %+v, want Truncated=true ToolName=write_file", toolErr)
+				}
+			})
+		}
+	})
+
+	t.Run("R5: unescaped quote followed by comma and // comment preserves full code without truncation", func(t *testing.T) {
+		t.Parallel()
+		raw := `{"name":"write_file","arguments":{"file_path":"a.js","content":"const a = "b", // note\nconst c = 1;\n"}}`
+		name, args, repaired, err := decodeEnterpriseToolCallPayloadWithSchema(raw, true, schemas)
+		if err != nil || !repaired || name != "write_file" {
+			t.Fatalf("decode = (%q, %+v, repaired=%v, err=%v)", name, args, repaired, err)
+		}
+		content, _ := args["content"].(string)
+		if content != "const a = \"b\", // note\nconst c = 1;\n" {
+			t.Fatalf("content = %q, want full uncommented code", content)
+		}
+	})
+
+	t.Run("R6/R8/R8b: duplicate keys and undeclared arguments in repaired or strict JSON fail closed", func(t *testing.T) {
+		t.Parallel()
+		cases := []struct {
+			name string
+			raw  string
+		}{
+			{
+				name: "R8 duplicate file_path override attack",
+				raw:  `{"name":"write_file","arguments":{"file_path":"good.md","content":"set "x", "file_path": "evil.md", "y": "rest of doc"}}`,
+			},
+			{
+				name: "R8b reversed key order duplicate file_path",
+				raw:  `{"name":"write_file","arguments":{"content":"set "x", "file_path": "evil.md", "y": "rest of doc","file_path":"good.md"}}`,
+			},
+			{
+				name: "R6 embedded JSON snippet with schema-matching content key",
+				raw:  `{"name":"write_file","arguments":{"file_path":"a.md","content":"Example: {"name": "x", "content": "y"} END OF DOC"}}`,
+			},
+			{
+				name: "strict JSON with duplicate file_path key",
+				raw:  `{"name":"write_file","arguments":{"file_path":"good.md","file_path":"evil.md","content":"hello"}}`,
+			},
+			{
+				name: "repaired JSON with undeclared non-nil argument",
+				raw:  `{"name":"write_file","arguments":{"file_path":"good.md","content":"hello","extra":"oops",}}`,
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				filter := newEnterpriseToolStreamFilter(decls)
+				_, _ = filter.push(openSagittariusToolCallTag + tc.raw + closeSagittariusToolCallTag)
+				_, calls, _, toolErr := filter.finish()
+				if len(calls) != 0 {
+					t.Fatalf("expected zero calls, got %+v", calls)
+				}
+				if toolErr == nil {
+					t.Fatal("expected EnterpriseToolCallError, got nil")
+				}
+			})
+		}
+	})
+
+	t.Run("R3: odd quote with trailing prose after closing tag recovers call and marks hallucinated", func(t *testing.T) {
+		t.Parallel()
+		stream := openSagittariusToolCallTag +
+			`{"name":"write_file","arguments":{"file_path":"a.md","content":"Use "flag"}}` +
+			closeSagittariusToolCallTag + "\nDone, I wrote the file."
+		filter := newEnterpriseToolStreamFilter(decls)
+		_, _ = filter.push(stream)
+		_, calls, hallucinated, toolErr := filter.finish()
+		if toolErr != nil {
+			t.Fatalf("unexpected toolErr: %v", toolErr)
+		}
+		if !hallucinated {
+			t.Fatal("expected hallucinated=true due to trailing prose after tool call")
+		}
+		if len(calls) != 1 || calls[0].Args["file_path"] != "a.md" || calls[0].Args["content"] != `Use "flag` {
+			t.Fatalf("calls = %+v", calls)
+		}
+	})
+
+	t.Run("R4: two tool calls where first has an odd unescaped quote both parse cleanly", func(t *testing.T) {
+		t.Parallel()
+		stream := openSagittariusToolCallTag +
+			`{"name":"write_file","arguments":{"file_path":"a.md","content":"Odd "quote"}}` +
+			closeSagittariusToolCallTag + "\n" +
+			openSagittariusToolCallTag +
+			`{"name":"write_file","arguments":{"file_path":"b.md","content":"clean"}}` +
+			closeSagittariusToolCallTag
+		filter := newEnterpriseToolStreamFilter(decls)
+		_, _ = filter.push(stream)
+		_, calls, hallucinated, toolErr := filter.finish()
+		if toolErr != nil || hallucinated {
+			t.Fatalf("toolErr=%v hallucinated=%v", toolErr, hallucinated)
+		}
+		if len(calls) != 2 || calls[0].Args["file_path"] != "a.md" || calls[1].Args["file_path"] != "b.md" {
+			t.Fatalf("calls = %+v", calls)
+		}
+	})
 }
 
 func TestGeminiEnterpriseStreamRejectsTruncatedAndResetsChain(t *testing.T) {

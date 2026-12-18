@@ -2405,12 +2405,25 @@ func (f *enterpriseToolStreamFilter) push(delta string) (string, bool) {
 				break
 			}
 			raw := f.buf[:closeIdx]
-			f.buf = f.buf[closeIdx+len(closeSagittariusToolCallTag):]
-			f.inTag = false
 			if tc, parseErr := parseEnterpriseToolCallJSONWithSchema(raw, true, f.schemas); parseErr == nil {
+				f.buf = f.buf[closeIdx+len(closeSagittariusToolCallTag):]
+				f.inTag = false
 				f.parsedCalls = append(f.parsedCalls, tc)
 				f.sawValidToolCall = true
 			} else if looksLikeAttemptedToolCallJSON(raw) {
+				// If raw does not end with '}' (e.g. an odd unescaped quote
+				// flipped string parity before a literal </sagittarius_tool_call>
+				// embedded inside file content, or the payload was cut off mid-value),
+				// wait until EOF so finish() can split on the real outer closing tag
+				// via LastIndex or report Truncated=true.
+				if !strings.HasSuffix(stripEnterpriseToolFence(raw), "}") {
+					if cutIdx := findHallucinatedBoundaryOutsideStrings(f.buf); cutIdx >= 0 {
+						f.buf = f.buf[:cutIdx]
+						f.hallucinated = true
+						f.stopped = true
+					}
+					break
+				}
 				f.toolCallErr = &EnterpriseToolCallError{
 					ToolName:  extractAttemptedToolName(raw),
 					Truncated: false,
@@ -2418,11 +2431,16 @@ func (f *enterpriseToolStreamFilter) push(delta string) (string, bool) {
 				}
 				f.parsedCalls = nil
 				f.buf = ""
+				f.inTag = false
 				f.stopped = true
 				break
 			} else if !f.sawValidToolCall {
+				f.buf = f.buf[closeIdx+len(closeSagittariusToolCallTag):]
+				f.inTag = false
 				f.emitPreCall(&safe, openSagittariusToolCallTag+raw+closeSagittariusToolCallTag)
 			} else {
+				f.buf = f.buf[closeIdx+len(closeSagittariusToolCallTag):]
+				f.inTag = false
 				f.hallucinated = true
 			}
 			continue
@@ -2580,7 +2598,7 @@ func (f *enterpriseToolStreamFilter) finish() (string, []ToolCall, bool, *Enterp
 			} else if looksLikeAttemptedToolCallJSON(raw) {
 				f.toolCallErr = &EnterpriseToolCallError{
 					ToolName:  extractAttemptedToolName(raw),
-					Truncated: false,
+					Truncated: isStructurallyTruncatedToolJSON(raw, f.schemas),
 					Cause:     parseErr,
 				}
 				f.parsedCalls = nil
@@ -2641,36 +2659,34 @@ func (f *enterpriseToolStreamFilter) finish() (string, []ToolCall, bool, *Enterp
 	return trailing, f.parsedCalls, f.hallucinated, nil
 }
 
-// splitClosedTagAtEOF finds an outer </sagittarius_tool_call> closing tag in
-// buf when streaming string tracking got out of sync due to an odd number of
-// unescaped double quotes inside a JSON string. A literal </sagittarius_tool_call>
-// inside a JSON string is followed by JSON characters (such as `\"` or `"`),
-// whereas a genuine outer closing tag is followed by EOF/whitespace, another
-// <sagittarius_tool_call>, or a hallucinated turn boundary.
+// splitClosedTagAtEOF finds the outer </sagittarius_tool_call> closing tag in
+// buf at stream end when streaming string tracking got out of sync due to an
+// odd number of unescaped double quotes inside a JSON string. For multi-call
+// streams it first splits on a closing tag immediately followed by whitespace
+// and another <sagittarius_tool_call> whose preceding payload ends with '}';
+// otherwise it uses strings.LastIndex so a literal </sagittarius_tool_call>
+// inside file content never shadows the real outer closer.
 func splitClosedTagAtEOF(buf string) (raw, rest string, found bool) {
 	tagLen := len(closeSagittariusToolCallTag)
 	searchFrom := 0
 	for {
 		rel := strings.Index(buf[searchFrom:], closeSagittariusToolCallTag)
 		if rel < 0 {
-			return "", "", false
+			break
 		}
 		idx := searchFrom + rel
 		after := buf[idx+tagLen:]
 		trimmedAfter := strings.TrimSpace(after)
-		if trimmedAfter == "" ||
-			strings.HasPrefix(trimmedAfter, openSagittariusToolCallTag) ||
-			startsHallucinatedTurnMarker(trimmedAfter) {
+		if strings.HasPrefix(trimmedAfter, openSagittariusToolCallTag) &&
+			strings.HasSuffix(stripEnterpriseToolFence(buf[:idx]), "}") {
 			return buf[:idx], after, true
 		}
 		searchFrom = idx + tagLen
 	}
-}
-
-func startsHallucinatedTurnMarker(trimmed string) bool {
-	return strings.HasPrefix(trimmed, enterpriseToolResultTagPrefix) ||
-		strings.HasPrefix(trimmed, "[User]") ||
-		strings.HasPrefix(trimmed, "[Assistant]")
+	if lastIdx := strings.LastIndex(buf, closeSagittariusToolCallTag); lastIdx >= 0 {
+		return buf[:lastIdx], buf[lastIdx+tagLen:], true
+	}
+	return "", "", false
 }
 
 func detectPostCallHallucination(buf string) bool {

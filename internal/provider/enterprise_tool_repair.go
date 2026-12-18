@@ -4,9 +4,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"strings"
-
-	"github.com/kaptinlin/jsonrepair"
 )
 
 const maxEnterpriseErrorToolNameLen = 64
@@ -29,7 +28,7 @@ func (e *EnterpriseToolCallError) Error() string {
 	if name := strings.TrimSpace(e.ToolName); name != "" {
 		toolLabel = fmt.Sprintf(" (%q)", name)
 	}
-	const guidance = "Gemini Enterprise does not support native tool calling—tools run on a best-effort basis and work most reliably in Ask mode. Retry the turn, break the change into smaller steps, or switch to Gemini API Key / Vertex AI for tool-heavy work."
+	const guidance = "Gemini Enterprise does not support native tool calling. Tools run on a best-effort basis and work most reliably in Ask mode. Retry the turn, break the change into smaller steps, or switch to Gemini API Key / Vertex AI for tool-heavy work."
 	if e.Truncated {
 		return "Gemini Enterprise cut off a tool call" + toolLabel + " before closing it, so Sagittarius refused to run it to avoid writing partial changes to disk. " + guidance
 	}
@@ -129,12 +128,9 @@ func (idx enterpriseToolSchemaIndex) validate(name string, args map[string]any, 
 			}
 		}
 		if repaired && len(schema.properties) > 0 {
-			for k, val := range args {
-				if val != nil {
-					continue
-				}
+			for k := range args {
 				if _, known := schema.properties[k]; !known {
-					return fmt.Errorf("repaired tool %q contains unknown nil argument %q", name, k)
+					return fmt.Errorf("repaired tool %q contains undeclared argument %q", name, k)
 				}
 			}
 		}
@@ -234,9 +230,85 @@ func extractAttemptedToolName(raw string) string {
 	return candidate
 }
 
+// checkNoDuplicateJSONKeys walks candidate with encoding/json's streaming
+// decoder and rejects any JSON object containing duplicate keys (at any depth)
+// or unexpected trailing tokens. This prevents a repair heuristic from splitting
+// embedded content into a duplicate "file_path" or "content" key that silently
+// overrides the real argument under json.Unmarshal's last-key-wins semantics.
+func checkNoDuplicateJSONKeys(candidate string) error {
+	dec := json.NewDecoder(strings.NewReader(candidate))
+	tok, err := dec.Token()
+	if err != nil {
+		return err
+	}
+	if err := walkJSONTokenForDuplicates(dec, tok); err != nil {
+		return err
+	}
+	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
+		return errors.New("unexpected trailing JSON data")
+	}
+	return nil
+}
+
+func walkJSONTokenForDuplicates(dec *json.Decoder, tok json.Token) error {
+	delim, ok := tok.(json.Delim)
+	if !ok {
+		return nil
+	}
+	switch delim {
+	case '{':
+		seen := make(map[string]struct{})
+		for dec.More() {
+			keyTok, err := dec.Token()
+			if err != nil {
+				return err
+			}
+			key, ok := keyTok.(string)
+			if !ok {
+				return fmt.Errorf("expected string object key, got %T", keyTok)
+			}
+			if _, dup := seen[key]; dup {
+				return fmt.Errorf("duplicate JSON key %q", key)
+			}
+			seen[key] = struct{}{}
+			valTok, err := dec.Token()
+			if err != nil {
+				return err
+			}
+			if err := walkJSONTokenForDuplicates(dec, valTok); err != nil {
+				return err
+			}
+		}
+		if _, err := dec.Token(); err != nil {
+			return err
+		}
+	case '[':
+		for dec.More() {
+			elemTok, err := dec.Token()
+			if err != nil {
+				return err
+			}
+			if err := walkJSONTokenForDuplicates(dec, elemTok); err != nil {
+				return err
+			}
+		}
+		if _, err := dec.Token(); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func unmarshalEnterpriseToolCall(candidate string, schemas enterpriseToolSchemaIndex, repaired bool) (string, map[string]any, error) {
+	if err := checkNoDuplicateJSONKeys(candidate); err != nil {
+		return "", nil, err
+	}
 	var payload shimToolCallPayload
-	if err := json.Unmarshal([]byte(candidate), &payload); err != nil {
+	dec := json.NewDecoder(strings.NewReader(candidate))
+	if repaired {
+		dec.DisallowUnknownFields()
+	}
+	if err := dec.Decode(&payload); err != nil {
 		return "", nil, err
 	}
 	name := strings.TrimSpace(payload.Name)
@@ -264,17 +336,22 @@ func decodeEnterpriseToolCallPayload(raw string) (string, map[string]any, bool) 
 }
 
 // decodeEnterpriseToolCallPayloadWithSchema parses a <sagittarius_tool_call>
-// JSON payload through a bounded, schema-validated repair pipeline:
+// JSON payload through a bounded, lossless, schema-validated repair pipeline
+// with zero external dependencies:
 //
-//  1. Strict RFC 8259 json.Unmarshal (runs for both closed and unclosed tags).
+//  1. Strict RFC 8259 JSON with duplicate-key rejection (runs for both closed
+//     and unclosed tags).
 //  2. If closed is false, stop immediately so truncated tool calls never get
-//     auto-closed by jsonrepair and write partial files to disk.
-//  3. Escape/control-char repair (preserves literal \$, \', \d, incomplete \u
-//     in bash/Python/regex strings).
-//  4. github.com/kaptinlin/jsonrepair (unescaped quotes, trailing commas,
-//     single-quoted keys, Python literals, etc.).
-//  5. Schema-aware inner-quote repair fallback for large markdown/code values
-//     containing embedded JSON/YAML quotes alongside commas or colons.
+//     repaired and write partial files to disk.
+//  3. Escape/control-char/trailing-comma repair (preserves literal \$, \', \d,
+//     incomplete \u in bash/Python/regex strings).
+//  4. Schema-aware inner-quote repair for large markdown/code values containing
+//     unescaped double quotes, followed by escape/control-char/trailing-comma
+//     repair.
+//
+// Every repaired candidate is gated by structural completeness (no open strings
+// or containers at EOF), duplicate-key rejection, lossless byte-length checks,
+// and strict schema validation (rejecting any undeclared key).
 func decodeEnterpriseToolCallPayloadWithSchema(
 	raw string,
 	closed bool,
@@ -285,66 +362,63 @@ func decodeEnterpriseToolCallPayloadWithSchema(
 		return "", nil, false, errors.New("empty tool call payload")
 	}
 
-	// Stage 1: strict RFC 8259 JSON.
+	// Stage 1: strict RFC 8259 JSON (still rejects duplicate keys).
 	if name, args, err = unmarshalEnterpriseToolCall(cleaned, schemas, false); err == nil {
 		return name, args, false, nil
 	}
 	strictErr := err
 
-	// Anti-truncation gate: never run permissive repair on an unclosed tag.
+	// Anti-truncation gate: never run repair on an unclosed tag.
 	if !closed {
 		return "", nil, false, strictErr
 	}
 
-	// Stage 2: preserve non-RFC-8259 backslash escapes (\$, \', \d) and raw
-	// control characters inside JSON strings before handing to jsonrepair.
-	escapeRepaired := repairEnterpriseToolJSON(cleaned)
-	if escapeRepaired != cleaned {
+	// Stage 2: preserve non-RFC-8259 backslash escapes (\$, \', \d), raw
+	// control characters inside JSON strings, and trailing commas before }/].
+	escapeRepaired, strippedCommas, complete := repairEnterpriseToolJSON(cleaned)
+	if complete && escapeRepaired != cleaned && len(escapeRepaired)+strippedCommas >= len(cleaned) {
 		if name, args, err = unmarshalEnterpriseToolCall(escapeRepaired, schemas, true); err == nil {
 			return name, args, true, nil
 		}
 	}
 
-	// Stage 3: general LLM JSON repair via kaptinlin/jsonrepair. Try the
-	// escape-repaired form first so shell/regex backslashes survive intact,
-	// then fall back to the raw cleaned string in case an unescaped quote threw
-	// off Stage 2's string state.
-	if jr, jErr := jsonrepair.Repair(escapeRepaired); jErr == nil {
-		if name, args, err = unmarshalEnterpriseToolCall(jr, schemas, true); err == nil {
-			return name, args, true, nil
-		}
-	}
-	if escapeRepaired != cleaned {
-		if jr, jErr := jsonrepair.Repair(cleaned); jErr == nil {
-			if name, args, err = unmarshalEnterpriseToolCall(jr, schemas, true); err == nil {
+	// Stage 3: schema-aware inner-quote repair for large string values (e.g.,
+	// write_file markdown/code) containing unescaped double quotes. Run on the
+	// raw cleaned input first so an unescaped quote does not throw off Stage 2's
+	// string state, then apply escape/control-char/trailing-comma repair.
+	knownKeys := schemas.knownKeysFor(extractAttemptedToolName(cleaned))
+	quoted, quotedComplete := repairEnterpriseUnescapedQuotes(cleaned, knownKeys)
+	if quotedComplete && len(quoted) >= len(cleaned) {
+		if quoted != cleaned {
+			if name, args, err = unmarshalEnterpriseToolCall(quoted, schemas, true); err == nil {
 				return name, args, true, nil
 			}
 		}
-	}
-
-	// Stage 4: schema-aware inner-quote repair for large string values (e.g.,
-	// write_file markdown/code) that embed JSON/YAML/shell quotes followed by
-	// commas or colons that generic heuristics can misread as structural ends.
-	knownKeys := schemas.knownKeysFor(extractAttemptedToolName(cleaned))
-	for _, src := range []string{escapeRepaired, cleaned} {
-		if src == "" {
-			continue
-		}
-		quoted := repairEnterpriseUnescapedQuotes(src, knownKeys)
-		if quoted == src {
-			continue
-		}
-		if name, args, err = unmarshalEnterpriseToolCall(quoted, schemas, true); err == nil {
-			return name, args, true, nil
-		}
-		if jr, jErr := jsonrepair.Repair(quoted); jErr == nil {
-			if name, args, err = unmarshalEnterpriseToolCall(jr, schemas, true); err == nil {
+		quotedEscaped, qStripped, qComplete := repairEnterpriseToolJSON(quoted)
+		if qComplete && quotedEscaped != quoted && len(quotedEscaped)+qStripped >= len(quoted) {
+			if name, args, err = unmarshalEnterpriseToolCall(quotedEscaped, schemas, true); err == nil {
 				return name, args, true, nil
 			}
 		}
 	}
 
 	return "", nil, false, strictErr
+}
+
+// isStructurallyTruncatedToolJSON reports whether raw inside a closed tag is
+// still structurally open (unclosed string or unclosed object/array container,
+// or missing its outer closing '}') even after lenient inner-quote scanning.
+func isStructurallyTruncatedToolJSON(raw string, schemas enterpriseToolSchemaIndex) bool {
+	cleaned := stripEnterpriseToolFence(raw)
+	if !strings.HasPrefix(cleaned, "{") {
+		return false
+	}
+	if !strings.HasSuffix(cleaned, "}") {
+		return true
+	}
+	knownKeys := schemas.knownKeysFor(extractAttemptedToolName(cleaned))
+	_, complete := repairEnterpriseUnescapedQuotes(cleaned, knownKeys)
+	return !complete
 }
 
 func parseEnterpriseToolCallJSONWithSchema(raw string, closed bool, schemas enterpriseToolSchemaIndex) (ToolCall, error) {
@@ -364,19 +438,39 @@ func isEnterpriseHexByte(c byte) bool {
 }
 
 // repairEnterpriseToolJSON fixes common non-RFC-8259 escapes (such as \$, \',
-// \d, or incomplete \u) and unescaped control characters inside JSON string
-// literals while leaving valid JSON escapes and structural tokens untouched.
-func repairEnterpriseToolJSON(raw string) string {
+// \d, or incomplete \u), unescaped control characters inside JSON string
+// literals, and trailing commas before '}' or ']' while leaving valid JSON
+// escapes and structural tokens untouched. It returns the repaired text, the
+// number of trailing commas stripped, and whether all strings and containers
+// were balanced at EOF.
+func repairEnterpriseToolJSON(raw string) (repaired string, strippedCommas int, complete bool) {
 	var b strings.Builder
 	b.Grow(len(raw) + 16)
 	inString := false
+	depth := 0
 	for i := 0; i < len(raw); i++ {
 		ch := raw[i]
 		if !inString {
-			if ch == '"' {
+			switch ch {
+			case '"':
 				inString = true
+				b.WriteByte(ch)
+			case '{', '[':
+				depth++
+				b.WriteByte(ch)
+			case '}', ']':
+				depth--
+				b.WriteByte(ch)
+			case ',':
+				next := skipJSONASCIIWhitespace(raw, i+1)
+				if next < len(raw) && (raw[next] == '}' || raw[next] == ']') {
+					strippedCommas++
+					continue
+				}
+				b.WriteByte(ch)
+			default:
+				b.WriteByte(ch)
 			}
-			b.WriteByte(ch)
 			continue
 		}
 		switch ch {
@@ -425,7 +519,7 @@ func repairEnterpriseToolJSON(raw string) string {
 			}
 		}
 	}
-	return b.String()
+	return b.String(), strippedCommas, !inString && depth == 0 && strings.HasSuffix(strings.TrimSpace(raw), "}")
 }
 
 type jsonContainerKind uint8
@@ -443,8 +537,9 @@ type jsonContainerState struct {
 // repairEnterpriseUnescapedQuotes escapes bare double quotes embedded inside
 // JSON string values by checking whether the characters following a quote form
 // a valid JSON structural continuation (using knownKeys to disambiguate object
-// member boundaries inside large markdown/code payloads).
-func repairEnterpriseUnescapedQuotes(raw string, knownKeys map[string]struct{}) string {
+// member boundaries inside large markdown/code payloads). It returns the
+// repaired string and whether all strings and containers were closed at EOF.
+func repairEnterpriseUnescapedQuotes(raw string, knownKeys map[string]struct{}) (repaired string, complete bool) {
 	var b strings.Builder
 	b.Grow(len(raw) + 32)
 	var stack []jsonContainerState
@@ -502,7 +597,7 @@ func repairEnterpriseUnescapedQuotes(raw string, knownKeys map[string]struct{}) 
 		}
 		b.WriteByte(ch)
 	}
-	return b.String()
+	return b.String(), !inString && !escaped && len(stack) == 0 && strings.HasSuffix(strings.TrimSpace(raw), "}")
 }
 
 func skipJSONASCIIWhitespace(s string, idx int) int {
