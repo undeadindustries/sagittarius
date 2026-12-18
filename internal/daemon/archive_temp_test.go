@@ -308,9 +308,20 @@ func TestTemporarySessionOrphanGraceAndReattach(t *testing.T) {
 	}
 	wantRPCCode(t, err, protocol.ErrCodeUnknownSession, "temp session after orphan grace")
 
-	entries, err := os.ReadDir(chatsDir)
-	if err != nil && !os.IsNotExist(err) {
-		t.Fatalf("ReadDir chatsDir: %v", err)
+	// SessionSnapshot sees ErrCodeUnknownSession as soon as the session is
+	// removed from s.sessions, while ms.Close() unlinks the temp JSONL file
+	// immediately afterward (noticeable under Windows NTFS handle release).
+	var entries []os.DirEntry
+	fileDeadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(fileDeadline) {
+		entries, err = os.ReadDir(chatsDir)
+		if err != nil && !os.IsNotExist(err) {
+			t.Fatalf("ReadDir chatsDir: %v", err)
+		}
+		if len(entries) == 0 {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
 	}
 	if len(entries) != 0 {
 		t.Fatalf("expected temp chat file deleted after orphan close, remaining: %d", len(entries))
