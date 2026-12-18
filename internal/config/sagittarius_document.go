@@ -26,6 +26,7 @@ var reservedSagittariusKeys = map[string]struct{}{
 	"grill":                        {},
 	"sessions":                     {},
 	"maxToolRounds":                {},
+	"modelSwitchConfirm":           {},
 	"modelSwitchConfirmTokens":     {},
 	"contextLimitPreferDiscovered": {},
 	"scriptToolEnabled":            {},
@@ -1157,6 +1158,12 @@ func unmarshalSagittarius(raw json.RawMessage) (*SagittariusSettings, error) {
 				return nil, fmt.Errorf("decode sagittarius.maxToolRounds: %w", err)
 			}
 			s.MaxToolRounds = &n
+		case "modelSwitchConfirm":
+			var b bool
+			if err := json.Unmarshal(val, &b); err != nil {
+				return nil, fmt.Errorf("decode sagittarius.modelSwitchConfirm: %w", err)
+			}
+			s.ModelSwitchConfirm = &b
 		case "modelSwitchConfirmTokens":
 			var n int
 			if err := json.Unmarshal(val, &n); err != nil {
@@ -1363,6 +1370,9 @@ func marshalSagittarius(s *SagittariusSettings) (json.RawMessage, error) {
 		obj["sessions"] = b
 	}
 	if err := add("maxToolRounds", s.MaxToolRounds); err != nil {
+		return nil, err
+	}
+	if err := add("modelSwitchConfirm", s.ModelSwitchConfirm); err != nil {
 		return nil, err
 	}
 	if err := add("modelSwitchConfirmTokens", s.ModelSwitchConfirmTokens); err != nil {

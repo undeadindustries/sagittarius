@@ -404,6 +404,7 @@ func TestApplyAndClearExpandedSettingsSchemaKeys(t *testing.T) {
 		key string
 		val string
 	}{
+		{"sagittarius.modelSwitchConfirm", "false"},
 		{"sagittarius.modelSwitchConfirmTokens", "50000"},
 		{"sagittarius.compression.model", "gemini-2.5-flash"},
 		{"sagittarius.update.autoCheck", "false"},

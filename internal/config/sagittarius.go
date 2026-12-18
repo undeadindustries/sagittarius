@@ -120,6 +120,10 @@ type SagittariusSettings struct {
 	// execute per turn. Nil means use the compiled-in default (100).
 	// 0 means no cap. Negative values are invalid.
 	MaxToolRounds *int `json:"maxToolRounds,omitempty"`
+	// ModelSwitchConfirm controls whether interactive model switches warn when
+	// live context exceeds ModelSwitchConfirmTokens and switching would reset
+	// the prompt cache. Nil defaults to true.
+	ModelSwitchConfirm *bool `json:"modelSwitchConfirm,omitempty"`
 	// ModelSwitchConfirmTokens sets the live-context threshold (in tokens)
 	// above which interactive TUI model switches ask for confirmation because
 	// the next request re-reads history uncached. Nil uses the default (100000);
@@ -375,6 +379,15 @@ func SessionsAutoTitle(global, project *Settings) AutoTitlePolicy {
 // DefaultModelSwitchConfirmTokens is the live-context threshold above which
 // TUI model switches warn about re-reading uncached context.
 const DefaultModelSwitchConfirmTokens = 100_000
+
+// ResolveModelSwitchConfirm reports whether large-context model-switch
+// prompt-cache alerts are enabled. Nil defaults to true.
+func ResolveModelSwitchConfirm(s *Settings) bool {
+	if s == nil || s.Sagittarius == nil || s.Sagittarius.ModelSwitchConfirm == nil {
+		return true
+	}
+	return *s.Sagittarius.ModelSwitchConfirm
+}
 
 // ResolveModelSwitchConfirmTokens returns the configured large-context switch
 // confirmation threshold in tokens. Nil yields DefaultModelSwitchConfirmTokens;

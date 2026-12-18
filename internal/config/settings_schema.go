@@ -107,9 +107,16 @@ func SettingsSchema(docs *Documents) []SettingDescriptor {
 			Kind:         KindInt,
 		},
 		{
+			Key:          "sagittarius.modelSwitchConfirm",
+			Label:        "Warn before model switch resets prompt cache",
+			Description:  "Ask for confirmation before switching models when live context exceeds the threshold and would reset the prompt cache",
+			DefaultValue: fmtSchemaBool(ResolveModelSwitchConfirm(nil)),
+			Kind:         KindBool,
+		},
+		{
 			Key:          "sagittarius.modelSwitchConfirmTokens",
-			Label:        "Model switch confirm threshold (tokens)",
-			Description:  "Live-context token threshold above which interactive model switches ask for confirmation (0 = disable)",
+			Label:        "Model switch cache warning threshold (tokens)",
+			Description:  "Live-context token threshold above which interactive model switches warn about resetting the prompt cache (0 = disable)",
 			DefaultValue: strconv.Itoa(DefaultModelSwitchConfirmTokens),
 			Kind:         KindInt,
 		},

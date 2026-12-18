@@ -10,8 +10,14 @@
     "defaultValue": "100"
   },
   {
+    "key": "sagittarius.modelSwitchConfirm",
+    "label": "Warn before model switch resets prompt cache",
+    "kind": "bool",
+    "defaultValue": "true"
+  },
+  {
     "key": "sagittarius.modelSwitchConfirmTokens",
-    "label": "Model switch confirm threshold (tokens)",
+    "label": "Model switch cache warning threshold (tokens)",
     "kind": "int",
     "defaultValue": "100000"
   },

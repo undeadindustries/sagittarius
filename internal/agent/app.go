@@ -3215,7 +3215,11 @@ func (a *App) ModelSwitchWarningFor(providerID, model string) string {
 	if providerID != "" && config.NormalizeProviderID(providerID) == curProv && strings.TrimSpace(model) == curModel {
 		return ""
 	}
-	threshold := config.ResolveModelSwitchConfirmTokens(a.effectiveSettings())
+	s := a.effectiveSettings()
+	if !config.ResolveModelSwitchConfirm(s) {
+		return ""
+	}
+	threshold := config.ResolveModelSwitchConfirmTokens(s)
 	if threshold <= 0 {
 		return ""
 	}

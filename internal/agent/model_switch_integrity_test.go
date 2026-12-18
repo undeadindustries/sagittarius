@@ -308,8 +308,24 @@ func TestModelSwitchConfirmThresholdAndSingleRebuild(t *testing.T) {
 		t.Fatalf("same-model warning = %q, want empty", warn)
 	}
 
+	// Boolean toggle disables the warning even when threshold is still > 0.
+	disabled := false
+	docs.Global.Sagittarius = &config.SagittariusSettings{ModelSwitchConfirm: &disabled}
+	if err := docs.Save(config.ScopeGlobal); err != nil {
+		t.Fatal(err)
+	}
+	docs.ReloadMerged()
+	if warn := app.ModelSwitchWarningFor(string(config.BuiltInGeminiAPIKey), "gemini-4-carbon"); warn != "" {
+		t.Fatalf("modelSwitchConfirm=false warning = %q, want empty", warn)
+	}
+
+	// Re-enabling the boolean restores the warning; threshold=0 still disables it.
+	enabled := true
 	zero := 0
-	docs.Global.Sagittarius = &config.SagittariusSettings{ModelSwitchConfirmTokens: &zero}
+	docs.Global.Sagittarius = &config.SagittariusSettings{
+		ModelSwitchConfirm:       &enabled,
+		ModelSwitchConfirmTokens: &zero,
+	}
 	if err := docs.Save(config.ScopeGlobal); err != nil {
 		t.Fatal(err)
 	}

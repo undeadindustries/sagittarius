@@ -170,6 +170,11 @@ func readSettingScopeValue(s *config.Settings, activeProviderID, key string) str
 		return s.GetPaths().ProjectDir
 	case "sagittarius.maxToolRounds":
 		return sagMaxRounds(s)
+	case "sagittarius.modelSwitchConfirm":
+		if sag := sagOf(s); sag != nil {
+			return fmtPtrBool(sag.ModelSwitchConfirm)
+		}
+		return ""
 	case "sagittarius.modelSwitchConfirmTokens":
 		if sag := sagOf(s); sag != nil {
 			return fmtPtrInt(sag.ModelSwitchConfirmTokens)
@@ -470,6 +475,15 @@ func applySettingValue(s *config.Settings, key, value string) error {
 			s.Sagittarius.Memory = &config.SagittariusMemoryConfig{}
 		}
 		s.Sagittarius.Memory.MaxRunes = &n
+	case "sagittarius.modelSwitchConfirm":
+		b, err := strconv.ParseBool(value)
+		if err != nil {
+			return fmt.Errorf("must be true/false: %w", err)
+		}
+		if s.Sagittarius == nil {
+			s.Sagittarius = &config.SagittariusSettings{}
+		}
+		s.Sagittarius.ModelSwitchConfirm = &b
 	case "sagittarius.contextLimitPreferDiscovered":
 		b, err := strconv.ParseBool(value)
 		if err != nil {
@@ -1077,6 +1091,10 @@ func clearSettingValue(s *config.Settings, key string) error {
 	case "sagittarius.memory.maxRunes":
 		if s.Sagittarius != nil && s.Sagittarius.Memory != nil {
 			s.Sagittarius.Memory.MaxRunes = nil
+		}
+	case "sagittarius.modelSwitchConfirm":
+		if s.Sagittarius != nil {
+			s.Sagittarius.ModelSwitchConfirm = nil
 		}
 	case "sagittarius.contextLimitPreferDiscovered":
 		if s.Sagittarius != nil {
