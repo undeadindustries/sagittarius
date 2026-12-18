@@ -217,14 +217,22 @@ func connectOne(ctx context.Context, name string, cfg ServerConfig, connector Co
 // ToolCount. Use for settings-only tool filter toggles, where connections are
 // unchanged.
 func (m *Manager) ApplyToolFilters(servers map[string]config.MCPServerConfig) {
+	m.ApplyToolFiltersChanged(servers)
+}
+
+// ApplyToolFiltersChanged behaves like ApplyToolFilters and reports whether the
+// active filtered tool set changed, allowing callers such as RebuildRunner to
+// skip rebuilding the tool registry when unrelated settings change.
+func (m *Manager) ApplyToolFiltersChanged(servers map[string]config.MCPServerConfig) bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.applyToolFiltersLocked(servers)
+	return m.applyToolFiltersLocked(servers)
 }
 
 // applyToolFiltersLocked recomputes m.tools from m.allTools and refreshes each
-// server's filter config + ToolCount. The caller must hold m.mu.
-func (m *Manager) applyToolFiltersLocked(servers map[string]config.MCPServerConfig) {
+// server's filter config + ToolCount. It reports whether the active m.tools
+// slice changed. The caller must hold m.mu.
+func (m *Manager) applyToolFiltersLocked(servers map[string]config.MCPServerConfig) bool {
 	counts := make(map[string]int)
 	filtered := make([]*DiscoveredTool, 0, len(m.allTools))
 	for _, dt := range m.allTools {
@@ -232,6 +240,15 @@ func (m *Manager) applyToolFiltersLocked(servers map[string]config.MCPServerConf
 		if toolNameAllowed(dt.toolName, cfg.IncludeTools, cfg.ExcludeTools) {
 			filtered = append(filtered, dt)
 			counts[dt.serverName]++
+		}
+	}
+	changed := len(filtered) != len(m.tools)
+	if !changed {
+		for i := range filtered {
+			if filtered[i] != m.tools[i] {
+				changed = true
+				break
+			}
 		}
 	}
 	m.tools = filtered
@@ -244,6 +261,7 @@ func (m *Manager) applyToolFiltersLocked(servers map[string]config.MCPServerConf
 			st.ToolCount = counts[st.Name]
 		}
 	}
+	return changed
 }
 
 // toolNameAllowed reports whether a tool passes a server's include/exclude

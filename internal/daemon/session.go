@@ -110,21 +110,24 @@ type managedSession struct {
 	activeTurnID         string
 	turnCancel           context.CancelFunc
 	rebuildPending       bool
-	// pendingMCPReload is the MCP reload an OAuth sign-in staged while a turn
-	// was running (swapping the tool registry mid-turn is unsafe). The
-	// supervised-turn teardown runs it under opMu; nil means none is staged.
-	pendingMCPReload    func(context.Context) (string, error)
-	leasedRoot          string
-	hostStateVal        string
-	remoteConn          remoteConnector
-	remoteHostLabel     string
-	runAsUser           string
-	sideQuestion        bool
-	parentSessionID     string
-	branchedFromPreview string
-	branchedDuringTurn  bool
-	orphanTimer         *time.Timer
-	changesTimer        *time.Timer
+	// pendingMCPReload is an MCP reload staged (after OAuth sign-in or a
+	// cross-session MCP reload/mutation) while a turn was running, because
+	// swapping the tool registry mid-turn is unsafe. The supervised-turn
+	// teardown runs it under opMu; nil means none is staged.
+	pendingMCPReload       func(context.Context) (string, error)
+	pendingMCPReloadReason string
+	mcpReloadWG            sync.WaitGroup
+	leasedRoot             string
+	hostStateVal           string
+	remoteConn             remoteConnector
+	remoteHostLabel        string
+	runAsUser              string
+	sideQuestion           bool
+	parentSessionID        string
+	branchedFromPreview    string
+	branchedDuringTurn     bool
+	orphanTimer            *time.Timer
+	changesTimer           *time.Timer
 }
 
 type sessionParams struct {
@@ -771,6 +774,7 @@ func (ms *managedSession) runSupervisedTurn(
 			}
 			ms.rebuildPending = false
 			ms.pendingMCPReload = nil
+			ms.pendingMCPReloadReason = ""
 			ms.mu.Unlock()
 
 			stack := string(debug.Stack())
@@ -814,6 +818,7 @@ func (ms *managedSession) runSupervisedTurn(
 		}
 		ms.rebuildPending = false
 		ms.pendingMCPReload = nil
+		ms.pendingMCPReloadReason = ""
 		ms.mu.Unlock()
 		ms.opMu.Unlock()
 
@@ -1569,6 +1574,7 @@ func (ms *managedSession) Close(reason string) error {
 	if ms.warmupDone != nil {
 		<-ms.warmupDone
 	}
+	ms.mcpReloadWG.Wait()
 	return ms.eng.Close()
 }
 

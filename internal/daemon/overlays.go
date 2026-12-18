@@ -1510,6 +1510,11 @@ func (s *Server) handleMCPSave(ctx context.Context, raw json.RawMessage) (any, e
 	}); err != nil {
 		return nil, err
 	}
+	fanoutScope := scope
+	if hasOrigScope && origScope == config.ScopeGlobal {
+		fanoutScope = config.ScopeGlobal
+	}
+	s.scheduleMCPReloadForOtherSessions(ms.id, fanoutScope, ms.workspaceKey())
 	return protocol.OKResult{OK: true}, nil
 }
 
@@ -1522,11 +1527,16 @@ func (s *Server) handleMCPRemove(ctx context.Context, raw json.RawMessage) (any,
 	if err != nil {
 		return nil, err
 	}
+	scope := config.ScopeGlobal
 	if err := ms.withIdleOp(func() error {
+		if ms.eng != nil && ms.eng.Docs != nil {
+			scope = ms.eng.Docs.MCPServerScope(in.Name)
+		}
 		return ms.app.MCPDialogDeps().RemoveServer(ctx, in.Name)
 	}); err != nil {
 		return nil, err
 	}
+	s.scheduleMCPReloadForOtherSessions(ms.id, scope, ms.workspaceKey())
 	return protocol.OKResult{OK: true}, nil
 }
 
@@ -1539,11 +1549,16 @@ func (s *Server) handleMCPToggle(ctx context.Context, raw json.RawMessage) (any,
 	if err != nil {
 		return nil, err
 	}
+	scope := config.ScopeGlobal
 	if err := ms.withIdleOp(func() error {
+		if ms.eng != nil && ms.eng.Docs != nil {
+			scope = ms.eng.Docs.MCPServerScope(in.Name)
+		}
 		return ms.app.MCPDialogDeps().SetDisabled(ctx, in.Name, in.Disabled)
 	}); err != nil {
 		return nil, err
 	}
+	s.scheduleMCPReloadForOtherSessions(ms.id, scope, ms.workspaceKey())
 	return protocol.OKResult{OK: true}, nil
 }
 
@@ -1558,12 +1573,16 @@ func (s *Server) handleMCPReload(ctx context.Context, raw json.RawMessage) (any,
 	}
 	var status string
 	if err := ms.withIdleOp(func() error {
+		if ms.eng != nil && ms.eng.Docs != nil {
+			ms.eng.Docs.Refresh()
+		}
 		var rErr error
 		status, rErr = ms.app.MCPDialogDeps().Reload(ctx)
 		return rErr
 	}); err != nil {
 		return nil, err
 	}
+	s.scheduleMCPReloadForOtherSessions(ms.id, config.ScopeGlobal, "")
 	return protocol.OKResult{OK: true, Info: status}, nil
 }
 
@@ -1592,7 +1611,12 @@ func (s *Server) handleMCPOAuthStart(ctx context.Context, raw json.RawMessage) (
 		// the flow's completion, and taking opMu there would deadlock against
 		// a dialog op that holds opMu while cancelling this server's flows.
 		start, err = starter.StartOAuthTarget(ctx, target, func(context.Context) error {
+			scope := config.ScopeGlobal
+			if ms.eng != nil && ms.eng.Docs != nil {
+				scope = ms.eng.Docs.MCPServerScope(in.Name)
+			}
 			ms.scheduleMCPOAuthReload(deps.Reload)
+			s.scheduleMCPReloadForOtherSessions(ms.id, scope, ms.workspaceKey())
 			return nil
 		})
 	} else {
@@ -1675,11 +1699,16 @@ func (s *Server) handleMCPOAuthLogout(ctx context.Context, raw json.RawMessage) 
 	if err != nil {
 		return nil, err
 	}
+	scope := config.ScopeGlobal
 	if err := ms.withIdleOp(func() error {
+		if ms.eng != nil && ms.eng.Docs != nil {
+			scope = ms.eng.Docs.MCPServerScope(in.Name)
+		}
 		return ms.app.MCPDialogDeps().LogoutOAuth(ctx, in.Name)
 	}); err != nil {
 		return nil, err
 	}
+	s.scheduleMCPReloadForOtherSessions(ms.id, scope, ms.workspaceKey())
 	return protocol.OKResult{OK: true}, nil
 }
 
@@ -1750,7 +1779,11 @@ func (s *Server) handleToolsToggle(ctx context.Context, raw json.RawMessage) (an
 		return nil, err
 	}
 	deps := ms.app.ToolsDialogDeps()
+	scope := config.ScopeGlobal
 	if err := ms.withIdleOp(func() error {
+		if ms.eng != nil && ms.eng.Docs != nil {
+			scope = ms.eng.Docs.MCPServerScope(in.Server)
+		}
 		if in.Enabled != nil {
 			if tErr := deps.SetToolEnabled(ctx, in.Server, in.Tool, *in.Enabled); tErr != nil {
 				return tErr
@@ -1765,6 +1798,12 @@ func (s *Server) handleToolsToggle(ctx context.Context, raw json.RawMessage) (an
 	}); err != nil {
 		return nil, err
 	}
+	if in.ReadOnly != nil {
+		// ReadOnly changes require re-constructing DiscoveredTools via ReloadMCP;
+		// Enabled-only filter toggles propagate automatically via onSettingsChanged
+		// -> RebuildRunner -> RefreshMCPToolFilters without reconnecting.
+		s.scheduleMCPReloadForOtherSessions(ms.id, scope, ms.workspaceKey())
+	}
 	return protocol.OKResult{OK: true}, nil
 }
 
@@ -1778,10 +1817,14 @@ func (s *Server) handleToolsReload(ctx context.Context, raw json.RawMessage) (an
 		return nil, err
 	}
 	if err := ms.withIdleOp(func() error {
+		if ms.eng != nil && ms.eng.Docs != nil {
+			ms.eng.Docs.Refresh()
+		}
 		return ms.app.ToolsDialogDeps().ReloadTools(ctx)
 	}); err != nil {
 		return nil, err
 	}
+	s.scheduleMCPReloadForOtherSessions(ms.id, config.ScopeGlobal, "")
 	return protocol.OKResult{OK: true}, nil
 }
 

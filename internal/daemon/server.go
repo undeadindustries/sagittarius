@@ -2437,7 +2437,14 @@ func (s *Server) handleOpsInvoke(ctx context.Context, raw json.RawMessage) (any,
 	if len(path) == 0 {
 		return nil, &jsonrpc.RPCError{Code: jsonrpc.ErrInvalidParams, Message: "op or path is required"}
 	}
-	return ms.InvokeOperation(ctx, path, in.Args)
+	res, err := ms.InvokeOperation(ctx, path, in.Args)
+	if err != nil {
+		return nil, err
+	}
+	if res.Handled && isMCPReloadOpPath(path) {
+		s.scheduleMCPReloadForOtherSessions(ms.id, config.ScopeGlobal, "")
+	}
+	return res, nil
 }
 
 func (s *Server) handleComplete(_ context.Context, raw json.RawMessage) (any, error) {

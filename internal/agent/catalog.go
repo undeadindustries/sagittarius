@@ -285,6 +285,20 @@ func (c *Catalog) RebuildRegistryWithFilters() (*tools.Registry, error) {
 	return c.BuildRegistry(), nil
 }
 
+// RefreshMCPToolFilters re-applies MCP server include/exclude tool filters from
+// the current settings to the already-discovered tool cache and reports whether
+// the active MCP tool set changed.
+func (c *Catalog) RefreshMCPToolFilters() bool {
+	if c == nil || c.mcp == nil {
+		return false
+	}
+	servers, err := c.mergeMCPServers()
+	if err != nil {
+		return false
+	}
+	return c.mcp.ApplyToolFiltersChanged(servers)
+}
+
 // Reload refreshes extensions, MCP servers, skills, and returns an assembled registry.
 func (c *Catalog) Reload(ctx context.Context) (*tools.Registry, error) {
 	if _, err := c.ReloadLocal(ctx); err != nil {

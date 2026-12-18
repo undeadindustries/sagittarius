@@ -238,3 +238,50 @@ func TestMCPDialogDepsSatisfyDaemonSeams(t *testing.T) {
 		t.Error("MCP dialog deps do not implement mcpNoKeychainLister")
 	}
 }
+
+func TestIsMCPReloadOpPath(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		path []string
+		want bool
+	}{
+		{[]string{"mcp", "reload"}, true},
+		{[]string{"MCP", "Reload"}, true},
+		{[]string{"mcp", "list"}, false},
+		{[]string{"mcp"}, false},
+		{[]string{"tools", "reload"}, false},
+		{nil, false},
+	}
+	for _, tc := range cases {
+		if got := isMCPReloadOpPath(tc.path); got != tc.want {
+			t.Errorf("isMCPReloadOpPath(%v) = %v, want %v", tc.path, got, tc.want)
+		}
+	}
+}
+
+func TestScheduleMCPReloadActiveTurnDefersWithReason(t *testing.T) {
+	t.Parallel()
+	ms := newMCPReloadTestSession(t, "sess-mcp-fanout-active")
+
+	ms.mu.Lock()
+	ms.activeTurnID = "turn-1"
+	ms.mu.Unlock()
+
+	var calls atomic.Int32
+	ms.runMCPReload(mcpReloadReasonCrossSession, countingReload(&calls, nil, errors.New("boom")))
+	if got := calls.Load(); got != 0 {
+		t.Fatalf("reload ran during active turn: calls=%d, want 0", got)
+	}
+
+	ms.opMu.Lock()
+	ms.flushPendingMCPReloadLocked()
+	ms.opMu.Unlock()
+
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("flushPendingMCPReloadLocked calls = %d, want 1", got)
+	}
+	errs := eventsOfType(ms, protocol.EventError)
+	if len(errs) != 1 || !strings.Contains(errs[0].Text, mcpReloadReasonCrossSession+": boom") {
+		t.Fatalf("error events = %+v, want reason %q", errs, mcpReloadReasonCrossSession+": boom")
+	}
+}

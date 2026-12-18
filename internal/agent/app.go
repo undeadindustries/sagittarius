@@ -1427,7 +1427,9 @@ func (a *App) refreshBuiltinToolToggles(s *config.Settings) {
 	if mgr := a.runtime.Catalog.MCPManager(); mgr != nil {
 		mgr.SetPruneToolSchemas(config.PruneToolSchemasEnabled(s, nil))
 	}
-	if !a.runtime.Catalog.RefreshBuiltinToggles(s) {
+	builtinChanged := a.runtime.Catalog.RefreshBuiltinToggles(s)
+	mcpFiltersChanged := a.runtime.Catalog.RefreshMCPToolFilters()
+	if !builtinChanged && !mcpFiltersChanged {
 		return
 	}
 	reg, err := a.runtime.RebuildToolRegistry()

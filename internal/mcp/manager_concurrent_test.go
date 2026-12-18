@@ -185,9 +185,15 @@ func TestApplyToolFiltersNoReconnect(t *testing.T) {
 	connectsAfterReload := atomic.LoadInt32(&conn.connects)
 
 	// Exclude one tool: the active set shrinks, no reconnect happens.
-	m.ApplyToolFilters(map[string]config.MCPServerConfig{
+	excludeCfg := map[string]config.MCPServerConfig{
 		"demo": {Command: "mock", ExcludeTools: []string{"danger"}},
-	})
+	}
+	if !m.ApplyToolFiltersChanged(excludeCfg) {
+		t.Fatal("ApplyToolFiltersChanged(exclude) = false, want true")
+	}
+	if m.ApplyToolFiltersChanged(excludeCfg) {
+		t.Fatal("ApplyToolFiltersChanged(unchanged exclude) = true, want false")
+	}
 	if got := len(m.Tools()); got != 1 {
 		t.Fatalf("after exclude: Tools() len = %d, want 1", got)
 	}
@@ -195,7 +201,12 @@ func TestApplyToolFiltersNoReconnect(t *testing.T) {
 	// Re-enable from cache: the previously excluded tool returns without a
 	// reconnect, proving the unfiltered cache (not a network round trip) backs
 	// the toggle.
-	m.ApplyToolFilters(servers)
+	if !m.ApplyToolFiltersChanged(servers) {
+		t.Fatal("ApplyToolFiltersChanged(re-enable) = false, want true")
+	}
+	if m.ApplyToolFiltersChanged(servers) {
+		t.Fatal("ApplyToolFiltersChanged(unchanged default) = true, want false")
+	}
 	if got := len(m.Tools()); got != 2 {
 		t.Fatalf("after re-enable: Tools() len = %d, want 2", got)
 	}
