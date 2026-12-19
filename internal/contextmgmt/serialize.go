@@ -1,8 +1,9 @@
 package contextmgmt
 
 import (
-	"bytes"
 	"encoding/json"
+	"encoding/json/jsontext"
+	jsonv2 "encoding/json/v2"
 )
 
 // jsContent mirrors the JS { role, parts } shape so contentCharCount produces
@@ -39,14 +40,11 @@ func contentCharCount(content Message) int {
 		jc.Parts = append(jc.Parts, toJSPart(content.Parts[i]))
 	}
 
-	var buf bytes.Buffer
-	enc := json.NewEncoder(&buf)
-	enc.SetEscapeHTML(false)
-	if err := enc.Encode(jc); err != nil {
+	var w byteCountWriter
+	if err := jsonv2.MarshalWrite(&w, jc, json.DefaultOptionsV1(), jsontext.EscapeForHTML(false)); err != nil {
 		return 0
 	}
-	// json.Encoder appends a trailing newline; exclude it from the count.
-	return buf.Len() - 1
+	return int(w)
 }
 
 func toJSPart(part Part) jsPart {

@@ -275,7 +275,7 @@ func findWindowsExecutable(candidate string, env []string) (string, bool) {
 	if filepath.Ext(candidate) != "" && isExecutableFile(candidate) == nil {
 		return candidate, true
 	}
-	for _, ext := range strings.Split(pathExt, ";") {
+	for ext := range strings.SplitSeq(pathExt, ";") {
 		if ext == "" {
 			continue
 		}

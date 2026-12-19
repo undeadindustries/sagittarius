@@ -123,17 +123,17 @@ func runModelEvaluator(ctx context.Context, objective string, gen provider.Conte
 		return Decision{}, fmt.Errorf("generate stream: %w", err)
 	}
 
-	var fullText string
+	var fullText strings.Builder
 	for ev := range ch {
 		if ev.Error != nil {
 			return Decision{}, fmt.Errorf("stream event: %w", ev.Error)
 		}
 		if ev.TextDelta != "" {
-			fullText += ev.TextDelta
+			fullText.WriteString(ev.TextDelta)
 		}
 	}
 
-	return ParseDecision(fullText)
+	return ParseDecision(fullText.String())
 }
 
 // EvaluatorUserPrompt builds the user message the judge sees: the objective,

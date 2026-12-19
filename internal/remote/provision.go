@@ -537,7 +537,7 @@ func parseProvisionOutput(stdout, method string) protocol.RemoteProvisionResult 
 		OK:     true,
 		Method: method,
 	}
-	for _, line := range strings.Split(stdout, "\n") {
+	for line := range strings.SplitSeq(stdout, "\n") {
 		line = strings.TrimSpace(line)
 		switch {
 		case strings.HasPrefix(line, "PATH="):

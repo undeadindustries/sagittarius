@@ -121,8 +121,7 @@ func isTransientTransportError(err error) bool {
 		return false
 	}
 
-	var stall *StallError
-	if errors.As(err, &stall) {
+	if _, ok := errors.AsType[*StallError](err); ok {
 		return false
 	}
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
@@ -136,21 +135,18 @@ func isTransientTransportError(err error) bool {
 		return false
 	}
 
-	var dnsErr *net.DNSError
-	if errors.As(err, &dnsErr) {
+	if _, ok := errors.AsType[*net.DNSError](err); ok {
 		return false
 	}
 	if isConnRefusedError(err) {
 		return false
 	}
 
-	var statusErr *httpStatusError
-	if errors.As(err, &statusErr) {
+	if statusErr, ok := errors.AsType[*httpStatusError](err); ok && statusErr != nil {
 		return isTransientHTTPStatus(statusErr.Status)
 	}
 
-	var apiErr genai.APIError
-	if errors.As(err, &apiErr) {
+	if apiErr, ok := errors.AsType[genai.APIError](err); ok {
 		return isTransientGeminiAPIError(apiErr)
 	}
 
@@ -160,13 +156,11 @@ func isTransientTransportError(err error) bool {
 
 	// Go's http.Client returns *url.Error wrapping io.EOF when the server
 	// closes an idle keep-alive connection as a POST is written.
-	var urlErr *url.Error
-	if errors.As(err, &urlErr) && errors.Is(urlErr.Err, io.EOF) {
+	if urlErr, ok := errors.AsType[*url.Error](err); ok && urlErr != nil && errors.Is(urlErr.Err, io.EOF) {
 		return true
 	}
 
-	var opErr *net.OpError
-	if errors.As(err, &opErr) {
+	if opErr, ok := errors.AsType[*net.OpError](err); ok {
 		return !isNonTransientNetOp(opErr)
 	}
 
@@ -201,8 +195,7 @@ func isNonTransientNetOp(opErr *net.OpError) bool {
 	if opErr == nil {
 		return true
 	}
-	var dnsErr *net.DNSError
-	if errors.As(opErr.Err, &dnsErr) {
+	if _, ok := errors.AsType[*net.DNSError](opErr.Err); ok {
 		return true
 	}
 	if isConnRefusedError(opErr.Err) {

@@ -2,9 +2,6 @@ package config
 
 import "strings"
 
-// floatPtr returns a pointer to v (helper for the small default tables).
-func floatPtr(v float64) *float64 { return &v }
-
 // isGeminiLevelFamily reports whether model belongs to the Gemini 3+ family,
 // which ignores custom sampling parameters and rejects them in upcoming releases.
 func isGeminiLevelFamily(model string) bool {
@@ -49,7 +46,7 @@ func ModelTemperatureRule(model string) (temp *float64, omit bool, matched bool)
 	case isClaudeTempOmitModel(m):
 		return nil, true, true
 	case strings.Contains(m, "qwen3-coder"):
-		return floatPtr(1.0), false, true
+		return new(1.0), false, true
 	default:
 		return nil, false, false
 	}
@@ -73,15 +70,15 @@ func isClaudeTempOmitModel(m string) bool {
 func PersonalityDefaultTemperature(personality string) *float64 {
 	switch personality {
 	case PersonalitySysadmin:
-		return floatPtr(0.25)
+		return new(0.25)
 	case PersonalityPersonalAssistant:
-		return floatPtr(0.55)
+		return new(0.55)
 	case PersonalityCreativeAssistant:
-		return floatPtr(0.85)
+		return new(0.85)
 	case PersonalityProgrammer:
-		return floatPtr(0.35)
+		return new(0.35)
 	default:
-		return floatPtr(0.35)
+		return new(0.35)
 	}
 }
 

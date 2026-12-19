@@ -91,6 +91,9 @@ type AcquireRequest struct {
 // transient network drops.
 type Pool struct {
 	opts PoolOptions
+	// dialFunc overrides poolEntry.dialOnce in tests so reconnect and eviction
+	// lifecycles can be tested deterministically without spawning ssh.
+	dialFunc func(ctx context.Context, e *poolEntry) (*toolhost.RemoteHost, *SSHStream, error)
 
 	mu      sync.Mutex
 	entries map[string]*poolEntry
@@ -108,6 +111,7 @@ type poolEntry struct {
 
 	mu            sync.Mutex
 	cond          *sync.Cond
+	wg            sync.WaitGroup
 	refs          int
 	state         ConnState
 	lastErr       string
@@ -336,9 +340,7 @@ func (p *Pool) releaseEntry(e *poolEntry) {
 	p.mu.Unlock()
 }
 
-func (e *poolEntry) snapshot() StateEvent {
-	e.mu.Lock()
-	defer e.mu.Unlock()
+func (e *poolEntry) snapshotLocked() StateEvent {
 	return StateEvent{
 		HostID:        e.hostID,
 		Root:          e.root,
@@ -350,11 +352,23 @@ func (e *poolEntry) snapshot() StateEvent {
 	}
 }
 
+func (e *poolEntry) snapshot() StateEvent {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.snapshotLocked()
+}
+
 func (e *poolEntry) notifyState() {
 	if e.pool.opts.OnStateChange == nil {
 		return
 	}
-	ev := e.snapshot()
+	e.notifyStateEvent(e.snapshot())
+}
+
+func (e *poolEntry) notifyStateEvent(ev StateEvent) {
+	if e.pool.opts.OnStateChange == nil {
+		return
+	}
 	e.pool.opts.OnStateChange(ev)
 }
 
@@ -397,6 +411,7 @@ func (e *poolEntry) shutdown() {
 	if st != nil {
 		_ = st.Close()
 	}
+	e.wg.Wait()
 }
 
 func (e *poolEntry) dialContext(timeout time.Duration) (context.Context, context.CancelFunc) {
@@ -404,7 +419,6 @@ func (e *poolEntry) dialContext(timeout time.Duration) (context.Context, context
 	if e.closedCh == nil {
 		return ctx, cancel
 	}
-	stop := context.AfterFunc(ctx, func() {})
 	done := make(chan struct{})
 	go func() {
 		select {
@@ -414,14 +428,23 @@ func (e *poolEntry) dialContext(timeout time.Duration) (context.Context, context
 		case <-done:
 		}
 	}()
+	var once sync.Once
 	return ctx, func() {
-		stop()
-		close(done)
-		cancel()
+		once.Do(func() {
+			close(done)
+			cancel()
+		})
 	}
 }
 
 func (e *poolEntry) ensureConnected(ctx context.Context) (*toolhost.RemoteHost, error) {
+	stop := context.AfterFunc(ctx, func() {
+		e.mu.Lock()
+		e.cond.Broadcast()
+		e.mu.Unlock()
+	})
+	defer stop()
+
 	e.mu.Lock()
 	for e.reconnecting && !e.closed {
 		if ctx.Err() != nil {
@@ -433,18 +456,7 @@ func (e *poolEntry) ensureConnected(ctx context.Context) (*toolhost.RemoteHost, 
 			return nil, ctx.Err()
 		}
 		e.signalWake()
-		done := make(chan struct{})
-		go func() {
-			select {
-			case <-ctx.Done():
-				e.mu.Lock()
-				e.cond.Broadcast()
-				e.mu.Unlock()
-			case <-done:
-			}
-		}()
 		e.cond.Wait()
-		close(done)
 	}
 	if e.closed {
 		e.mu.Unlock()
@@ -466,6 +478,10 @@ func (e *poolEntry) ensureConnected(ctx context.Context) (*toolhost.RemoteHost, 
 	e.notifyState()
 
 	rh, st, err := e.dialOnce(ctx)
+	var info tools.HostInfo
+	if err == nil && rh != nil {
+		info, _ = rh.Info(ctx)
+	}
 
 	e.mu.Lock()
 	e.reconnecting = false
@@ -488,7 +504,6 @@ func (e *poolEntry) ensureConnected(ctx context.Context) (*toolhost.RemoteHost, 
 		e.notifyState()
 		return nil, err
 	}
-	info, _ := rh.Info(ctx)
 	e.host = rh
 	e.stream = st
 	rh.SetFSWatchHandler(e.dispatchFSWatchEvent)
@@ -499,13 +514,22 @@ func (e *poolEntry) ensureConnected(ctx context.Context) (*toolhost.RemoteHost, 
 	e.remoteArch = info.Arch
 	e.remoteVersion = rh.HostVersion()
 	hasWatch := e.watchTargets != nil
+	ev := e.snapshotLocked()
 	e.cond.Broadcast()
-	e.mu.Unlock()
-	e.notifyState()
-	go e.watchHost(rh)
+	ready := make(chan struct{})
+	e.wg.Go(func() {
+		<-ready
+		e.watchHost(rh)
+	})
 	if hasWatch {
-		go e.reapplyFSWatchAfterReconnect(rh)
+		e.wg.Go(func() {
+			<-ready
+			e.reapplyFSWatchAfterReconnect(rh)
+		})
 	}
+	e.mu.Unlock()
+	defer close(ready)
+	e.notifyStateEvent(ev)
 	return rh, nil
 }
 
@@ -515,6 +539,9 @@ func (e *poolEntry) watchHost(rh *toolhost.RemoteHost) {
 }
 
 func (e *poolEntry) dialOnce(ctx context.Context) (*toolhost.RemoteHost, *SSHStream, error) {
+	if e.pool != nil && e.pool.dialFunc != nil {
+		return e.pool.dialFunc(ctx, e)
+	}
 	e.mu.Lock()
 	prof := e.profile
 	policy := e.policy
@@ -590,14 +617,19 @@ func (e *poolEntry) handleUnexpectedDrop(dropped *toolhost.RemoteHost, dropErr e
 	if dropErr != nil {
 		e.lastErr = dropErr.Error()
 	}
+	ev := e.snapshotLocked()
+	ready := make(chan struct{})
+	e.wg.Go(func() {
+		<-ready
+		e.reconnectLoop()
+	})
 	e.mu.Unlock()
+	defer close(ready)
 
 	if oldStream != nil {
 		_ = oldStream.Close()
 	}
-	e.notifyState()
-
-	go e.reconnectLoop()
+	e.notifyStateEvent(ev)
 }
 
 func (e *poolEntry) reconnectSettings() (initialDelay, maxDelay time.Duration, attempts int) {
@@ -624,10 +656,15 @@ func (e *poolEntry) tryAsyncReconnect() {
 	}
 	e.reconnecting = true
 	e.state = StateReconnecting
+	ev := e.snapshotLocked()
+	ready := make(chan struct{})
+	e.wg.Go(func() {
+		<-ready
+		e.reconnectOnceFromDown()
+	})
 	e.mu.Unlock()
-	e.notifyState()
-
-	go e.reconnectOnceFromDown()
+	defer close(ready)
+	e.notifyStateEvent(ev)
 }
 
 func (e *poolEntry) reconnectOnceFromDown() {
@@ -642,8 +679,12 @@ func (e *poolEntry) reconnectOnceFromDown() {
 			e.reconnecting = false
 			e.cond.Broadcast()
 			e.mu.Unlock()
-			_ = rh.Close()
-			_ = st.Close()
+			if rh != nil {
+				_ = rh.Close()
+			}
+			if st != nil {
+				_ = st.Close()
+			}
 			return
 		}
 		e.host = rh
@@ -656,11 +697,23 @@ func (e *poolEntry) reconnectOnceFromDown() {
 		e.remoteOS = info.OS
 		e.remoteArch = info.Arch
 		e.remoteVersion = rh.HostVersion()
+		hasWatch := e.watchTargets != nil
+		ev := e.snapshotLocked()
 		e.cond.Broadcast()
+		ready := make(chan struct{})
+		e.wg.Go(func() {
+			<-ready
+			e.watchHost(rh)
+		})
+		if hasWatch {
+			e.wg.Go(func() {
+				<-ready
+				e.reapplyFSWatchAfterReconnect(rh)
+			})
+		}
 		e.mu.Unlock()
-		e.notifyState()
-		go e.watchHost(rh)
-		go e.reapplyFSWatchAfterReconnect(rh)
+		defer close(ready)
+		e.notifyStateEvent(ev)
 		return
 	}
 
@@ -712,8 +765,12 @@ func (e *poolEntry) reconnectLoop() {
 				e.reconnecting = false
 				e.cond.Broadcast()
 				e.mu.Unlock()
-				_ = rh.Close()
-				_ = st.Close()
+				if rh != nil {
+					_ = rh.Close()
+				}
+				if st != nil {
+					_ = st.Close()
+				}
 				return
 			}
 			e.host = rh
@@ -726,11 +783,23 @@ func (e *poolEntry) reconnectLoop() {
 			e.remoteOS = info.OS
 			e.remoteArch = info.Arch
 			e.remoteVersion = rh.HostVersion()
+			hasWatch := e.watchTargets != nil
+			ev := e.snapshotLocked()
 			e.cond.Broadcast()
+			ready := make(chan struct{})
+			e.wg.Go(func() {
+				<-ready
+				e.watchHost(rh)
+			})
+			if hasWatch {
+				e.wg.Go(func() {
+					<-ready
+					e.reapplyFSWatchAfterReconnect(rh)
+				})
+			}
 			e.mu.Unlock()
-			e.notifyState()
-			go e.watchHost(rh)
-			go e.reapplyFSWatchAfterReconnect(rh)
+			defer close(ready)
+			e.notifyStateEvent(ev)
 			return
 		}
 

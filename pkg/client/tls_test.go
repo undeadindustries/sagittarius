@@ -112,6 +112,22 @@ func TestLoadIdentity_PermissionChecks(t *testing.T) {
 	if _, err := client.LoadIdentity(dir); err == nil {
 		t.Fatal("expected LoadIdentity to reject 0750 dir")
 	}
+	_ = os.Chmod(dir, 0o700)
+
+	// Escaping symlink for cert.pem must be rejected by os.OpenRoot.
+	outsideCert := filepath.Join(t.TempDir(), "outside-cert.pem")
+	if err := os.WriteFile(outsideCert, cliCertPEM, 0o600); err != nil {
+		t.Fatalf("write outside cert: %v", err)
+	}
+	if err := os.Remove(filepath.Join(dir, "cert.pem")); err != nil {
+		t.Fatalf("remove cert.pem: %v", err)
+	}
+	if err := os.Symlink(outsideCert, filepath.Join(dir, "cert.pem")); err != nil {
+		t.Fatalf("symlink cert.pem: %v", err)
+	}
+	if _, err := client.LoadIdentity(dir); err == nil {
+		t.Fatal("expected LoadIdentity to reject escaping symlink cert.pem")
+	}
 }
 
 func TestDialTLS_RejectsForeignServerCA(t *testing.T) {

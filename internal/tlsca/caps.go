@@ -63,7 +63,7 @@ func ParseCap(raw string) (Cap, error) {
 func ParseCaps(raw []string) ([]Cap, error) {
 	var parsed []Cap
 	for _, item := range raw {
-		for _, part := range strings.Split(item, ",") {
+		for part := range strings.SplitSeq(item, ",") {
 			part = strings.TrimSpace(part)
 			if part == "" {
 				continue

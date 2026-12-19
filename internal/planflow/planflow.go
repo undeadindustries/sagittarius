@@ -187,13 +187,13 @@ func renderPrompt(headerPrefix string, card Card, preamble string, comments []Co
 			}
 			b.WriteByte('\n')
 			if c.Quote != "" {
-				for _, line := range strings.Split(c.Quote, "\n") {
+				for line := range strings.SplitSeq(c.Quote, "\n") {
 					b.WriteString("   > ")
 					b.WriteString(line)
 					b.WriteByte('\n')
 				}
 			}
-			for _, line := range strings.Split(c.Body, "\n") {
+			for line := range strings.SplitSeq(c.Body, "\n") {
 				b.WriteString("   ")
 				b.WriteString(line)
 				b.WriteByte('\n')
@@ -278,7 +278,7 @@ func ParseResponse(text string) (kind string, card Card, commentCount int, ok bo
 func ExtractTitleFromMarkdown(content, fallbackPath string) string {
 	norm := normalizeNewlines(content)
 	inFence := false
-	for _, raw := range strings.Split(norm, "\n") {
+	for raw := range strings.SplitSeq(norm, "\n") {
 		trimmed := strings.TrimSpace(raw)
 		if strings.HasPrefix(trimmed, "```") || strings.HasPrefix(trimmed, "~~~") {
 			inFence = !inFence

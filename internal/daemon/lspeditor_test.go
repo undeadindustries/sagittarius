@@ -13,6 +13,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/undeadindustries/sagittarius/internal/lsp"
@@ -514,6 +515,20 @@ func TestEditorLSPClientResponseIsNotViolation(t *testing.T) {
 func TestEditorLSPCapAndLRUEviction(t *testing.T) {
 	m, _ := newTestLSPManager(t, fakeLSPBehavior{})
 	m.maxSessions = 2
+	var (
+		nowMu sync.Mutex
+		now   = time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	)
+	m.now = func() time.Time {
+		nowMu.Lock()
+		defer nowMu.Unlock()
+		return now
+	}
+	advanceNow := func(d time.Duration) {
+		nowMu.Lock()
+		now = now.Add(d)
+		nowMu.Unlock()
+	}
 	conn, events := newEventSinkConn(t)
 	root := t.TempDir()
 	ctx := context.Background()
@@ -522,15 +537,17 @@ func TestEditorLSPCapAndLRUEviction(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Start a: %v", err)
 	}
+	advanceNow(time.Second)
 	b, err := m.Start(ctx, lspTestSpawn(conn, "c1", root, "b", nil))
 	if err != nil {
 		t.Fatalf("Start b: %v", err)
 	}
 	// Reusing a makes b the least recently used idle server.
-	time.Sleep(2 * time.Millisecond)
+	advanceNow(time.Second)
 	if again, err := m.Start(ctx, lspTestSpawn(conn, "c1", root, "a", nil)); err != nil || again != a {
 		t.Fatalf("reuse a = %v, %v", again, err)
 	}
+	advanceNow(time.Second)
 	c, err := m.Start(ctx, lspTestSpawn(conn, "c1", root, "c", nil))
 	if err != nil {
 		t.Fatalf("Start c: %v", err)
@@ -546,8 +563,7 @@ func TestEditorLSPCapAndLRUEviction(t *testing.T) {
 	mustSend(t, a, didOpen(lspPathToURI(filepath.Join(root, "a.go"), runtime.GOOS == "windows")))
 	mustSend(t, c, didOpen(lspPathToURI(filepath.Join(root, "c.go"), runtime.GOOS == "windows")))
 	_, err = m.Start(ctx, lspTestSpawn(conn, "c1", root, "d", nil))
-	var rpcErr *jsonrpc.RPCError
-	if !errors.As(err, &rpcErr) || rpcErr.Code != protocol.ErrCodeLSPLimit {
+	if rpcErr, ok := errors.AsType[*jsonrpc.RPCError](err); !ok || rpcErr.Code != protocol.ErrCodeLSPLimit {
 		t.Fatalf("Start d err = %v, want ErrCodeLSPLimit", err)
 	}
 	if m.ActiveCount() != 2 {
@@ -556,24 +572,41 @@ func TestEditorLSPCapAndLRUEviction(t *testing.T) {
 }
 
 func TestEditorLSPIdleStop(t *testing.T) {
-	m, _ := newTestLSPManager(t, fakeLSPBehavior{})
-	m.idleTimeout = 200 * time.Millisecond
-	conn, events := newEventSinkConn(t)
 	root := t.TempDir()
-	sess, err := m.Start(context.Background(), lspTestSpawn(conn, "c1", root, "s", nil))
-	if err != nil {
-		t.Fatalf("Start: %v", err)
-	}
-	uri := lspPathToURI(filepath.Join(root, "a.go"), runtime.GOOS == "windows")
-	mustSend(t, sess, didOpen(uri))
-	time.Sleep(3 * m.idleTimeout)
-	if sess.isTerminating() {
-		t.Fatal("session with an open document went idle")
-	}
-	mustSend(t, sess, `{"jsonrpc":"2.0","method":"textDocument/didClose","params":{"textDocument":{"uri":"`+uri+`"}}}`)
-	if ev := waitLSPEvent(t, events, isLSPExit(sess.id)); ev.LSPReason != protocol.LSPExitIdle {
-		t.Fatalf("exit reason = %q, want idle", ev.LSPReason)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		m, _ := newTestLSPManager(t, fakeLSPBehavior{})
+		m.idleTimeout = 200 * time.Millisecond
+		conn, events := newEventSinkConn(t)
+		sess, err := m.Start(t.Context(), lspTestSpawn(conn, "c1", root, "s", nil))
+		if err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		uri := lspPathToURI(filepath.Join(root, "a.go"), runtime.GOOS == "windows")
+		mustSend(t, sess, didOpen(uri))
+		synctest.Wait()
+		time.Sleep(3 * m.idleTimeout)
+		synctest.Wait()
+		if sess.isTerminating() {
+			t.Fatal("session with an open document went idle")
+		}
+		mustSend(t, sess, `{"jsonrpc":"2.0","method":"textDocument/didClose","params":{"textDocument":{"uri":"`+uri+`"}}}`)
+		synctest.Wait()
+		time.Sleep(m.idleTimeout)
+		synctest.Wait()
+		for {
+			select {
+			case ev := <-events:
+				if isLSPExit(sess.id)(ev) {
+					if ev.LSPReason != protocol.LSPExitIdle {
+						t.Fatalf("exit reason = %q, want idle", ev.LSPReason)
+					}
+					return
+				}
+			default:
+				t.Fatal("did not receive idle lsp_exit event")
+			}
+		}
+	})
 }
 
 func TestEditorLSPStopConnAndOwnership(t *testing.T) {

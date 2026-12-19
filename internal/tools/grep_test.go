@@ -2,10 +2,12 @@ package tools
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 )
 
@@ -49,5 +51,87 @@ func TestGrepPatternStartingWithDash(t *testing.T) {
 		if pattern == "-beta" && !strings.Contains(matches, "-beta") {
 			t.Errorf("pattern %q found no match in %q", pattern, matches)
 		}
+	}
+}
+
+func TestLineCapWriter(t *testing.T) {
+	t.Parallel()
+
+	var cancels atomic.Int32
+	w := &lineCapWriter{
+		max: 3,
+		cancel: func() {
+			cancels.Add(1)
+		},
+	}
+
+	// Partial line followed by multi-line chunk crossing the cap.
+	n, err := w.Write([]byte("a:1:hel"))
+	if err != nil || n != 7 || w.Capped() {
+		t.Fatalf("first write: n=%d err=%v capped=%v", n, err, w.Capped())
+	}
+	chunk := []byte("lo\nb:2:two\nc:3:three\nd:4:four\ne:5:five\n")
+	n, err = w.Write(chunk)
+	if err != nil || n != len(chunk) {
+		t.Fatalf("second write: n=%d err=%v", n, err)
+	}
+	if !w.Capped() {
+		t.Fatal("expected writer to be capped after 3 newlines")
+	}
+	if cancels.Load() != 1 {
+		t.Fatalf("cancel calls = %d, want 1", cancels.Load())
+	}
+
+	// Subsequent writes must be discarded cleanly without re-invoking cancel.
+	extra := []byte("f:6:six\n")
+	n, err = w.Write(extra)
+	if err != nil || n != len(extra) {
+		t.Fatalf("third write: n=%d err=%v", n, err)
+	}
+	if cancels.Load() != 1 {
+		t.Fatalf("cancel calls after extra write = %d, want 1", cancels.Load())
+	}
+	want := "a:1:hello\nb:2:two\nc:3:three\n"
+	if got := w.String(); got != want {
+		t.Fatalf("buffered = %q, want %q", got, want)
+	}
+}
+
+func TestGrepTotalMaxMatchesCleanTruncation(t *testing.T) {
+	t.Parallel()
+	if _, err := exec.LookPath("rg"); err != nil {
+		t.Skip("ripgrep not installed")
+	}
+
+	root := t.TempDir()
+	// Write enough files and matching lines so rg continues streaming past the
+	// cap and is terminated cleanly via runCtx cancellation.
+	var body strings.Builder
+	for i := range 200 {
+		fmt.Fprintf(&body, "needle line %d\n", i)
+	}
+	for f := range 25 {
+		p := filepath.Join(root, fmt.Sprintf("f%02d.txt", f))
+		if err := os.WriteFile(p, []byte(body.String()), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	ws, err := NewWorkspace(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	g := newGrepTool(ws, "")
+	res, err := g.Execute(context.Background(), map[string]any{
+		ParamPattern:             "needle",
+		GrepParamTotalMaxMatches: 5,
+	})
+	if err != nil {
+		t.Fatalf("Execute capped grep returned error: %v", err)
+	}
+	matches, _ := res["matches"].(string)
+	lines := strings.Split(strings.TrimSpace(matches), "\n")
+	if len(lines) != 5 {
+		t.Fatalf("got %d lines, want 5: %q", len(lines), matches)
 	}
 }

@@ -1405,9 +1405,7 @@ func (s *Server) handleProcStart(ctx context.Context, conn *jsonrpc.Conn, raw js
 	streamReader := func(streamName string, rc io.ReadCloser) {
 		cs := newCreditStream(protocol.ToolHostStreamCreditBytes)
 		mp.streams[streamName] = cs
-		drainWG.Add(1)
-		go func() {
-			defer drainWG.Done()
+		drainWG.Go(func() {
 			defer func() { _ = rc.Close() }()
 			buf := make([]byte, streamReadChunkBytes)
 			for {
@@ -1433,7 +1431,7 @@ func (s *Server) handleProcStart(ctx context.Context, conn *jsonrpc.Conn, raw js
 					return
 				}
 			}
-		}()
+		})
 	}
 
 	if in.PTY {

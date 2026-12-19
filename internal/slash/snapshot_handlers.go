@@ -45,7 +45,7 @@ func handleUndo(ctx *Context) Result {
 	n := 1
 	force := false
 	seenN := false
-	for _, tok := range strings.Fields(ctx.Args) {
+	for tok := range strings.FieldsSeq(ctx.Args) {
 		switch tok {
 		case "--force", "-f":
 			force = true

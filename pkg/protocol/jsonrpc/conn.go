@@ -5,9 +5,12 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"encoding/json/jsontext"
+	jsonv2 "encoding/json/v2"
 	"errors"
 	"fmt"
 	"io"
+	"strconv"
 	"sync"
 	"sync/atomic"
 )
@@ -29,7 +32,21 @@ const (
 	// DefaultMaxConcurrentHandlers bounds in-flight incoming request goroutines
 	// per connection.
 	DefaultMaxConcurrentHandlers = 64
+
+	// readBufferSize is the bufio.Reader size used by Serve; frames within this
+	// size take the zero-copy ReadSlice fast path without allocating.
+	readBufferSize = 64 * 1024
+
+	// maxRetainedBufCap caps buffer capacity retained in writeBufPool and in
+	// Serve's spill scratch slice so rare multi-megabyte frames do not pin RAM.
+	maxRetainedBufCap = 256 * 1024
 )
+
+var writeBufPool = sync.Pool{
+	New: func() any {
+		return new(bytes.Buffer)
+	},
+}
 
 // Standard JSON-RPC 2.0 and transport error codes.
 const (
@@ -123,6 +140,15 @@ type rpcEnvelope struct {
 	Error   *RPCError       `json:"error,omitempty"`
 }
 
+// rpcOutboundRequest encodes an outgoing JSON-RPC request or notification in a
+// single pass without intermediate json.RawMessage marshaling of Params.
+type rpcOutboundRequest struct {
+	JSONRPC string          `json:"jsonrpc"`
+	ID      json.RawMessage `json:"id,omitempty"`
+	Method  string          `json:"method"`
+	Params  any             `json:"params,omitempty"`
+}
+
 type rpcResponse struct {
 	Result json.RawMessage
 	Error  *RPCError
@@ -188,14 +214,18 @@ func (c *Conn) Serve(ctx context.Context) error {
 		<-notifyDone
 		c.failAllPending(io.EOF)
 	}()
-	r := bufio.NewReaderSize(c.rw, 64*1024)
+	r := bufio.NewReaderSize(c.rw, readBufferSize)
+	var scratch []byte
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		line, tooLarge, err := readBoundedLine(r, c.maxFrameBytes)
+		line, tooLarge, err := readBoundedLine(r, &scratch, c.maxFrameBytes)
 		if tooLarge {
 			id := extractIDPrefix(line)
+			if cap(scratch) > maxRetainedBufCap {
+				scratch = nil
+			}
 			_ = c.writeResponse(id, nil, &RPCError{
 				Code:    ErrFrameTooLarge,
 				Message: fmt.Sprintf("frame exceeds maximum size (%d bytes)", c.maxFrameBytes),
@@ -214,34 +244,73 @@ func (c *Conn) Serve(ctx context.Context) error {
 				return dispErr
 			}
 		}
+		if cap(scratch) > maxRetainedBufCap {
+			scratch = nil
+		}
 		if errors.Is(err, io.EOF) {
 			return io.EOF
 		}
 	}
 }
 
-func readBoundedLine(r *bufio.Reader, maxBytes int) (line []byte, tooLarge bool, err error) {
-	var buf bytes.Buffer
+// readBoundedLine reads one newline-delimited frame bounded by maxBytes.
+// Frames fitting within r's internal buffer return a borrowed slice with zero
+// allocations; callers must finish consuming line before the next read on r.
+// Larger frames spill into *scratch, which Serve reuses across reads.
+func readBoundedLine(r *bufio.Reader, scratch *[]byte, maxBytes int) (line []byte, tooLarge bool, err error) {
+	frag, rErr := r.ReadSlice('\n')
+	if !errors.Is(rErr, bufio.ErrBufferFull) {
+		trimmed := stripLineEnding(frag)
+		if len(trimmed) > maxBytes {
+			return trimmed[:maxBytes], true, rErr
+		}
+		return trimmed, false, rErr
+	}
+
+	// Slow path: line exceeded r's buffer. Retain at most maxBytes+2 bytes so a
+	// trailing "\r\n" split across buffer boundaries does not falsely trip the
+	// maxBytes limit, while draining any remainder to '\n'.
+	buf := (*scratch)[:0]
+	limit := maxBytes + 2
+	overflow := false
 	for {
-		chunk, isPrefix, rErr := r.ReadLine()
-		if len(chunk) > 0 {
-			remaining := maxBytes - buf.Len()
-			if len(chunk) > remaining {
-				if remaining > 0 {
-					buf.Write(chunk[:remaining])
+		if !overflow && len(frag) > 0 {
+			rem := limit - len(buf)
+			if len(frag) > rem {
+				if rem > 0 {
+					buf = append(buf, frag[:rem]...)
 				}
-				tooLarge = true
-			} else if !tooLarge {
-				buf.Write(chunk)
+				overflow = true
+			} else {
+				buf = append(buf, frag...)
 			}
 		}
-		if rErr != nil {
-			return buf.Bytes(), tooLarge, rErr
+		if !errors.Is(rErr, bufio.ErrBufferFull) {
+			*scratch = buf
+			if overflow {
+				if len(buf) > maxBytes {
+					buf = buf[:maxBytes]
+				}
+				return buf, true, rErr
+			}
+			trimmed := stripLineEnding(buf)
+			if len(trimmed) > maxBytes {
+				return trimmed[:maxBytes], true, rErr
+			}
+			return trimmed, false, rErr
 		}
-		if !isPrefix {
-			return buf.Bytes(), tooLarge, nil
+		frag, rErr = r.ReadSlice('\n')
+	}
+}
+
+func stripLineEnding(b []byte) []byte {
+	if n := len(b); n > 0 && b[n-1] == '\n' {
+		b = b[:n-1]
+		if n := len(b); n > 0 && b[n-1] == '\r' {
+			b = b[:n-1]
 		}
 	}
+	return b
 }
 
 // extractIDPrefix attempts to recover a request "id" from the captured prefix
@@ -249,11 +318,11 @@ func readBoundedLine(r *bufio.Reader, maxBytes int) (line []byte, tooLarge bool,
 // "id" appeared near the start of the JSON object.
 func extractIDPrefix(prefix []byte) json.RawMessage {
 	const key = `"id":`
-	idx := bytes.Index(prefix, []byte(key))
-	if idx < 0 {
+	_, after, ok := bytes.Cut(prefix, []byte(key))
+	if !ok {
 		return json.RawMessage("null")
 	}
-	rest := bytes.TrimSpace(prefix[idx+len(key):])
+	rest := bytes.TrimSpace(after)
 	dec := json.NewDecoder(bytes.NewReader(rest))
 	var raw json.RawMessage
 	if err := dec.Decode(&raw); err != nil || len(raw) == 0 {
@@ -332,8 +401,7 @@ func (c *Conn) handleIncoming(ctx context.Context, msg rpcEnvelope) error {
 		}()
 		result, err := h(reqCtx, msg.Params)
 		if err != nil {
-			var rpcErr *RPCError
-			if errors.As(err, &rpcErr) {
+			if rpcErr, ok := errors.AsType[*RPCError](err); ok && rpcErr != nil {
 				_ = c.writeResponse(msg.ID, nil, rpcErr)
 				return
 			}
@@ -341,8 +409,7 @@ func (c *Conn) handleIncoming(ctx context.Context, msg rpcEnvelope) error {
 			return
 		}
 		if wErr := c.writeResponse(msg.ID, result, nil); wErr != nil {
-			var frameErr *RPCError
-			if errors.As(wErr, &frameErr) && frameErr.Code == ErrFrameTooLarge {
+			if frameErr, ok := errors.AsType[*RPCError](wErr); ok && frameErr != nil && frameErr.Code == ErrFrameTooLarge {
 				_ = c.writeResponse(msg.ID, nil, frameErr)
 			}
 		}
@@ -401,14 +468,8 @@ func (c *Conn) failAllPending(err error) {
 // ctx ends.
 func (c *Conn) Call(ctx context.Context, method string, params, result any) error {
 	idNum := c.nextID.Add(1)
-	idRaw, err := json.Marshal(idNum)
-	if err != nil {
-		return fmt.Errorf("jsonrpc: marshal id: %w", err)
-	}
-	rawParams, err := encodeRaw(params)
-	if err != nil {
-		return fmt.Errorf("jsonrpc: marshal params: %w", err)
-	}
+	var idBuf [24]byte
+	idRaw := json.RawMessage(strconv.AppendInt(idBuf[:0], idNum, 10))
 
 	key := string(idRaw)
 	ch := make(chan rpcResponse, 1)
@@ -421,11 +482,11 @@ func (c *Conn) Call(ctx context.Context, method string, params, result any) erro
 		c.pendingMu.Unlock()
 	}()
 
-	if err := c.writeJSON(rpcEnvelope{
+	if err := c.writeJSON(rpcOutboundRequest{
 		JSONRPC: jsonRPCVersion,
 		ID:      idRaw,
 		Method:  method,
-		Params:  rawParams,
+		Params:  normalizeParams(params),
 	}); err != nil {
 		return err
 	}
@@ -435,13 +496,11 @@ func (c *Conn) Call(ctx context.Context, method string, params, result any) erro
 		// Best-effort cancellation notification so the peer aborts the
 		// in-flight handler instead of running it to completion after the
 		// caller stopped waiting.
-		if cancelParams, mErr := json.Marshal(cancelRequestParams{ID: idRaw}); mErr == nil {
-			_ = c.writeJSON(rpcEnvelope{
-				JSONRPC: jsonRPCVersion,
-				Method:  methodCancelRequest,
-				Params:  cancelParams,
-			})
-		}
+		_ = c.writeJSON(rpcOutboundRequest{
+			JSONRPC: jsonRPCVersion,
+			Method:  methodCancelRequest,
+			Params:  cancelRequestParams{ID: idRaw},
+		})
 		return ctx.Err()
 	case resp := <-ch:
 		if resp.Error != nil {
@@ -462,14 +521,10 @@ func (c *Conn) Notify(ctx context.Context, method string, params any) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	rawParams, err := encodeRaw(params)
-	if err != nil {
-		return fmt.Errorf("jsonrpc: marshal params: %w", err)
-	}
-	return c.writeJSON(rpcEnvelope{
+	return c.writeJSON(rpcOutboundRequest{
 		JSONRPC: jsonRPCVersion,
 		Method:  method,
-		Params:  rawParams,
+		Params:  normalizeParams(params),
 	})
 }
 
@@ -503,31 +558,36 @@ func (c *Conn) writeResponse(id json.RawMessage, result any, rpcErr *RPCError) e
 }
 
 func (c *Conn) writeJSON(v any) error {
-	b, err := json.Marshal(v)
-	if err != nil {
+	buf := writeBufPool.Get().(*bytes.Buffer)
+	buf.Reset()
+	defer func() {
+		if buf.Cap() <= maxRetainedBufCap {
+			buf.Reset()
+			writeBufPool.Put(buf)
+		}
+	}()
+
+	if err := jsonv2.MarshalWrite(buf, v, json.DefaultOptionsV1(), jsontext.EscapeForHTML(false)); err != nil {
 		return fmt.Errorf("jsonrpc: marshal: %w", err)
 	}
-	if len(b) > c.maxFrameBytes {
+	if buf.Len() > c.maxFrameBytes {
 		return &RPCError{Code: ErrFrameTooLarge, Message: fmt.Sprintf("outbound frame exceeds maximum size (%d bytes)", c.maxFrameBytes)}
 	}
+	buf.WriteByte('\n')
+
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
-	if _, err := c.rw.Write(append(b, '\n')); err != nil {
+	if _, err := c.rw.Write(buf.Bytes()); err != nil {
 		return fmt.Errorf("jsonrpc: write: %w", err)
 	}
 	return nil
 }
 
-func encodeRaw(v any) (json.RawMessage, error) {
-	if v == nil {
-		return nil, nil
+// normalizeParams preserves the v1 omit-empty semantics for empty
+// json.RawMessage values when marshaled through an interface field.
+func normalizeParams(params any) any {
+	if raw, ok := params.(json.RawMessage); ok && len(raw) == 0 {
+		return nil
 	}
-	if raw, ok := v.(json.RawMessage); ok {
-		return raw, nil
-	}
-	b, err := json.Marshal(v)
-	if err != nil {
-		return nil, err
-	}
-	return b, nil
+	return params
 }

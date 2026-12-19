@@ -81,7 +81,6 @@ type prunablePart struct {
 	contentIndex int
 	partIndex    int
 	tokens       int
-	content      string
 }
 
 // Mask scans history backward, identifies prunable tool outputs beyond the
@@ -138,14 +137,13 @@ func (m *Masker) scanPrunable(history []Message, cfg ToolOutputMaskingConfig, es
 		parts := history[i].Parts
 		for j := len(parts) - 1; j >= 0; j-- {
 			fr := parts[j].FunctionResponse
-			if fr == nil {
+			if fr == nil || fr.Response == nil {
 				continue
 			}
 			if m.ExemptTools[fr.Name] {
 				continue
 			}
-			content := toolOutputContent(fr)
-			if content == "" || isAlreadyMasked(content) {
+			if out, ok := fr.Response["output"].(string); ok && isAlreadyMasked(out) {
 				continue
 			}
 			tokens := estimate([]Part{parts[j]})
@@ -154,12 +152,12 @@ func (m *Masker) scanPrunable(history []Message, cfg ToolOutputMaskingConfig, es
 				if cumulative > cfg.ProtectionThresholdTokens {
 					boundaryReached = true
 					total += tokens
-					prunable = append(prunable, prunablePart{i, j, tokens, content})
+					prunable = append(prunable, prunablePart{contentIndex: i, partIndex: j, tokens: tokens})
 				}
 				continue
 			}
 			total += tokens
-			prunable = append(prunable, prunablePart{i, j, tokens, content})
+			prunable = append(prunable, prunablePart{contentIndex: i, partIndex: j, tokens: tokens})
 		}
 	}
 	return prunable, total
@@ -172,17 +170,21 @@ func (m *Masker) maskPart(history []Message, item prunablePart, estimate Estimat
 	if fr == nil {
 		return 0, nil
 	}
+	rawContent := toolOutputContent(fr)
+	if rawContent == "" || isAlreadyMasked(rawContent) {
+		return 0, nil
+	}
 
 	toolName := fr.Name
 	if toolName == "" {
 		toolName = "unknown_tool"
 	}
-	filePath, err := m.writeOffload(outputDir, toolName, item.content)
+	filePath, err := m.writeOffload(outputDir, toolName, rawContent)
 	if err != nil {
 		return 0, err
 	}
 
-	preview := m.buildPreview(toolName, fr.Response, item.content)
+	preview := m.buildPreview(toolName, fr.Response, rawContent)
 	snippet := formatMaskedSnippet(preview, filePath)
 	maskedPart := Part{FunctionResponse: &FunctionResponse{
 		Name:     fr.Name,

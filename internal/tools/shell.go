@@ -450,7 +450,7 @@ func (t *shellTool) captureJobs(jobsPath, command, logPath string) {
 		return
 	}
 	seen := make(map[int]struct{})
-	for _, line := range strings.Split(string(data), "\n") {
+	for line := range strings.SplitSeq(string(data), "\n") {
 		line = strings.TrimSpace(line)
 		if line == "" {
 			continue

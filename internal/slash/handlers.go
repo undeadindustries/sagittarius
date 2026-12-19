@@ -134,7 +134,7 @@ const modelProjectFlag = "--project"
 func parseModelArgs(args string) (pick string, scope config.SettingScope, err error) {
 	scope = config.ScopeGlobal
 	var rest []string
-	for _, field := range strings.Fields(args) {
+	for field := range strings.FieldsSeq(args) {
 		if field == modelProjectFlag {
 			scope = config.ScopeProject
 			continue

@@ -2,14 +2,18 @@ package session
 
 import (
 	"bufio"
+	"bytes"
 	"errors"
 	"io"
-	"strings"
 )
 
 const (
 	// sessionReadBufferBytes sizes the streaming reader used for JSONL files.
 	sessionReadBufferBytes = 64 * 1024
+
+	// maxRetainedSessionScratchCap caps the reusable line scratch buffer kept
+	// across reads so rare multi-megabyte multimodal turns do not pin RAM.
+	maxRetainedSessionScratchCap = 256 * 1024
 
 	// sessionMaxLineBytes caps one JSONL record when loading or scanning a
 	// session transcript. Inline base64 images make multi-megabyte lines normal;
@@ -19,39 +23,64 @@ const (
 )
 
 // errLineTooLong marks a single JSONL line that exceeded the caller's byte cap.
-// Unlike bufio.Scanner's ErrTooLong, readBoundedLine drains the rest of the
-// oversized line so callers that only need metadata or search matches can skip
-// it and continue scanning subsequent records.
+// Unlike bufio.Scanner's ErrTooLong, readBoundedLineSlice drains the rest of
+// the oversized line so callers that only need metadata or search matches can
+// skip it and continue scanning subsequent records.
 var errLineTooLong = errors.New("session: line exceeds size limit")
 
-// readBoundedLine reads one newline-terminated line bounded by maxBytes.
-// When a line exceeds maxBytes, the remainder of that line is discarded so the
-// reader resumes cleanly at the next record boundary and errLineTooLong is
-// returned. On EOF after a partial trailing line without a newline, the line
-// and io.EOF are both returned.
-func readBoundedLine(r *bufio.Reader, maxBytes int) (string, error) {
-	var b strings.Builder
-	for {
-		chunk, err := r.ReadSlice('\n')
-		if err != nil && !errors.Is(err, bufio.ErrBufferFull) && !errors.Is(err, io.EOF) {
-			return "", err
+// readBoundedLineSlice reads one newline-terminated line bounded by maxBytes.
+// Lines fitting within r's internal buffer (<= 64 KiB) take the zero-copy
+// ReadSlice fast path and return a trimmed borrowed slice valid until the next
+// read on r. Larger lines spill into *scratch, which callers reuse across
+// iterations. When a line exceeds maxBytes, the remainder of that line is
+// discarded so the reader resumes cleanly at the next record boundary and
+// errLineTooLong is returned. On EOF after a partial trailing line without a
+// newline, both the line and io.EOF are returned.
+func readBoundedLineSlice(r *bufio.Reader, scratch *[]byte, maxBytes int) ([]byte, error) {
+	if cap(*scratch) > maxRetainedSessionScratchCap {
+		*scratch = nil
+	}
+
+	frag, err := r.ReadSlice('\n')
+	if !errors.Is(err, bufio.ErrBufferFull) {
+		if err != nil && !errors.Is(err, io.EOF) {
+			return nil, err
 		}
-		if b.Len()+len(chunk) > maxBytes {
+		if len(frag) > maxBytes {
+			return nil, errLineTooLong
+		}
+		return bytes.TrimSpace(frag), err
+	}
+
+	if len(frag) > maxBytes {
+		if dErr := discardLine(r); dErr != nil {
+			return nil, dErr
+		}
+		return nil, errLineTooLong
+	}
+
+	buf := (*scratch)[:0]
+	buf = append(buf, frag...)
+	for {
+		frag, err = r.ReadSlice('\n')
+		if err != nil && !errors.Is(err, bufio.ErrBufferFull) && !errors.Is(err, io.EOF) {
+			*scratch = buf
+			return nil, err
+		}
+		if len(buf)+len(frag) > maxBytes {
+			*scratch = buf
 			if errors.Is(err, bufio.ErrBufferFull) {
 				if dErr := discardLine(r); dErr != nil {
-					return "", dErr
+					return nil, dErr
 				}
 			}
-			return "", errLineTooLong
+			return nil, errLineTooLong
 		}
-		b.Write(chunk)
-		if errors.Is(err, bufio.ErrBufferFull) {
-			continue
+		buf = append(buf, frag...)
+		if !errors.Is(err, bufio.ErrBufferFull) {
+			*scratch = buf
+			return bytes.TrimSpace(buf), err
 		}
-		if err != nil {
-			return strings.TrimSpace(b.String()), err
-		}
-		return strings.TrimSpace(b.String()), nil
 	}
 }
 

@@ -1162,7 +1162,7 @@ func parseKV(s string) (map[string]string, error) {
 		return nil, nil
 	}
 	out := make(map[string]string)
-	for _, pair := range strings.Split(s, ",") {
+	for pair := range strings.SplitSeq(s, ",") {
 		pair = strings.TrimSpace(pair)
 		if pair == "" {
 			continue

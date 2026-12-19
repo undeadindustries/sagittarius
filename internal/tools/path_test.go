@@ -278,3 +278,51 @@ func TestWorkspacePOSIXRemoteHost(t *testing.T) {
 		})
 	}
 }
+
+func TestValidatePathString(t *testing.T) {
+	t.Parallel()
+
+	ok255 := strings.Repeat("a", maxComponentLength)
+	bad256 := strings.Repeat("a", maxComponentLength+1)
+
+	tests := []struct {
+		name        string
+		input       string
+		errContains string
+	}{
+		{name: "simple path", input: "internal/tools/path.go"},
+		{name: "windows separators", input: `internal\tools\path.go`},
+		{name: "component exactly 255", input: "dir/" + ok255 + "/file.go"},
+		{name: "component 256 slash", input: "dir/" + bad256 + "/file.go", errContains: "path component is too long"},
+		{name: "component 256 backslash", input: `dir\` + bad256 + `\file.go`, errContains: "path component is too long"},
+		{name: "empty", input: "   ", errContains: "non-empty"},
+		{name: "newline", input: "foo\nbar", errContains: "invalid characters"},
+		{name: "carriage return", input: "foo\rbar", errContains: "invalid characters"},
+		{name: "nul byte", input: "foo\x00bar", errContains: "invalid characters"},
+		{name: "tab", input: "foo\tbar", errContains: "invalid characters"},
+		{name: "log marker AssertionError start", input: "AssertionError: failed", errContains: "log fragment"},
+		{name: "log marker FAIL after slash", input: "dir/FAIL pkg", errContains: "log fragment"},
+		{name: "log marker checkmark after backslash", input: `dir\✓ passed`, errContains: "log fragment"},
+		{name: "log marker cross start", input: "× failed test", errContains: "log fragment"},
+		{name: "log marker TestingLibrary", input: "a/TestingLibraryElementError: oops", errContains: "log fragment"},
+		{name: "non-prefix AssertionError allowed", input: "myAssertionError:file.go"},
+		{name: "suspicious long quote path", input: `this/is/a/"quoted"/very-long-path.go`, errContains: "suspicious characters"},
+		{name: "path too long", input: strings.Repeat("a/", maxPathLength/2+2), errContains: "path is too long"},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			err := validatePathString(tc.input)
+			if tc.errContains == "" {
+				if err != nil {
+					t.Fatalf("validatePathString(%q) = %v, want nil", tc.input, err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tc.errContains) {
+				t.Fatalf("validatePathString(%q) = %v, want error containing %q", tc.input, err, tc.errContains)
+			}
+		})
+	}
+}

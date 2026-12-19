@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
+	"crypto/mldsa"
 	"crypto/rand"
 	"crypto/x509"
 	"crypto/x509/pkix"
@@ -360,5 +361,80 @@ func TestStoreRegistryPinningRevocationAndPermissions(t *testing.T) {
 	}
 	if !CertCoversSANs(newLeaf, []string{"127.0.0.1", "localhost", "100.64.0.9"}) {
 		t.Fatalf("renewed server cert missing SANs: dns=%v ips=%v", newLeaf.DNSNames, newLeaf.IPAddresses)
+	}
+}
+
+func TestCAIssueClientMLDSAAndAutoSerials(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 12, 5, 12, 0, 0, 0, time.UTC)
+	ca, err := InitCA("pq-ca", now)
+	if err != nil {
+		t.Fatalf("InitCA: %v", err)
+	}
+	if ca.Cert.SerialNumber == nil || ca.Cert.SerialNumber.Sign() <= 0 {
+		t.Fatalf("expected positive auto-generated CA serial, got %v", ca.Cert.SerialNumber)
+	}
+
+	_, _, srvCert, err := ca.IssueServer([]string{"localhost"}, now, DefaultServerTTL)
+	if err != nil {
+		t.Fatalf("IssueServer: %v", err)
+	}
+	if srvCert.SerialNumber == nil || srvCert.SerialNumber.Sign() <= 0 || srvCert.SerialNumber.Cmp(ca.Cert.SerialNumber) == 0 {
+		t.Fatalf("expected distinct positive server serial, got %v", srvCert.SerialNumber)
+	}
+
+	pqKey, err := mldsa.GenerateKey(mldsa.MLDSA65())
+	if err != nil {
+		t.Fatalf("mldsa.GenerateKey: %v", err)
+	}
+	csrDER, err := x509.CreateCertificateRequest(rand.Reader, &x509.CertificateRequest{
+		Subject: pkix.Name{CommonName: "pq-client"},
+	}, pqKey)
+	if err != nil {
+		t.Fatalf("CreateCertificateRequest(ML-DSA): %v", err)
+	}
+	csrPEM := pem.EncodeToMemory(&pem.Block{Type: pemTypeCSR, Bytes: csrDER})
+
+	_, clientCert, err := ca.IssueClient(csrPEM, "pq-client", []Cap{CapRead}, now, 24*time.Hour)
+	if err != nil {
+		t.Fatalf("IssueClient(ML-DSA): %v", err)
+	}
+	if clientCert.SerialNumber == nil || clientCert.SerialNumber.Sign() <= 0 {
+		t.Fatalf("expected positive client serial, got %v", clientCert.SerialNumber)
+	}
+	if _, ok := clientCert.PublicKey.(*mldsa.PublicKey); !ok {
+		t.Fatalf("clientCert.PublicKey = %T, want *mldsa.PublicKey", clientCert.PublicKey)
+	}
+}
+
+func TestStoreOpenRootBlocksSymlinkEscape(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX symlink test")
+	}
+	t.Parallel()
+	ctx := context.Background()
+	now := time.Date(2026, 12, 5, 12, 0, 0, 0, time.UTC)
+	dir := filepath.Join(t.TempDir(), "tls")
+	outside := filepath.Join(t.TempDir(), "outside.crt")
+	store := NewStore(dir, &memCAKeyStore{})
+	if _, err := store.Init(ctx, InitOptions{Name: "escape-ca", Now: now}); err != nil {
+		t.Fatalf("Init: %v", err)
+	}
+	// Move ca.crt outside the store dir and replace with an escaping symlink.
+	raw, err := os.ReadFile(store.CACertPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(outside, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(store.CACertPath()); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, store.CACertPath()); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := store.LoadCACert(); err == nil {
+		t.Fatal("expected LoadCACert to reject escaping symlink via os.OpenRoot")
 	}
 }

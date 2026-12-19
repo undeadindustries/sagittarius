@@ -2,10 +2,13 @@ package tlsca
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -91,8 +94,13 @@ func (s *Store) RegistryPath() string { return filepath.Join(s.dir, registryFile
 
 // Initialized reports whether ca.crt, server.crt, and server.key all exist.
 func (s *Store) Initialized() bool {
-	for _, p := range []string{s.CACertPath(), s.ServerCertPath(), s.ServerKeyPath()} {
-		if _, err := os.Stat(p); err != nil {
+	root, err := os.OpenRoot(s.dir)
+	if err != nil {
+		return false
+	}
+	defer func() { _ = root.Close() }()
+	for _, name := range []string{caCertFilename, serverCertFilename, serverKeyFilename} {
+		if _, err := root.Stat(name); err != nil {
 			return false
 		}
 	}
@@ -123,8 +131,12 @@ type InitResult struct {
 // true.
 func (s *Store) Init(ctx context.Context, opts InitOptions) (*InitResult, error) {
 	if !opts.ForceRotate {
-		if _, err := os.Stat(s.CACertPath()); err == nil {
-			return nil, ErrAlreadyInitialized
+		if root, err := os.OpenRoot(s.dir); err == nil {
+			_, statErr := root.Stat(caCertFilename)
+			_ = root.Close()
+			if statErr == nil {
+				return nil, ErrAlreadyInitialized
+			}
 		}
 	}
 	now := opts.Now
@@ -134,6 +146,11 @@ func (s *Store) Init(ctx context.Context, opts InitOptions) (*InitResult, error)
 	if err := ensureSecureDir(s.dir); err != nil {
 		return nil, err
 	}
+	root, err := os.OpenRoot(s.dir)
+	if err != nil {
+		return nil, fmt.Errorf("tlsca: open dir %q: %w", s.dir, err)
+	}
+	defer func() { _ = root.Close() }()
 
 	ca, err := InitCA(opts.Name, now)
 	if err != nil {
@@ -149,13 +166,13 @@ func (s *Store) Init(ctx context.Context, opts InitOptions) (*InitResult, error)
 	if err := s.keyStore.SetCAKey(ctx, string(ca.KeyPEM)); err != nil {
 		return nil, fmt.Errorf("tlsca: persist CA key: %w", err)
 	}
-	if err := writeFileAtomic0600(s.CACertPath(), ca.CertPEM); err != nil {
+	if err := writeFileAtomic0600InRoot(root, caCertFilename, ca.CertPEM); err != nil {
 		return nil, fmt.Errorf("tlsca: write ca.crt: %w", err)
 	}
-	if err := writeFileAtomic0600(s.ServerKeyPath(), srvKeyPEM); err != nil {
+	if err := writeFileAtomic0600InRoot(root, serverKeyFilename, srvKeyPEM); err != nil {
 		return nil, fmt.Errorf("tlsca: write server.key: %w", err)
 	}
-	if err := writeFileAtomic0600(s.ServerCertPath(), srvCertPEM); err != nil {
+	if err := writeFileAtomic0600InRoot(root, serverCertFilename, srvCertPEM); err != nil {
 		return nil, fmt.Errorf("tlsca: write server.crt: %w", err)
 	}
 	reg, err := OpenRegistry(s.RegistryPath())
@@ -183,7 +200,16 @@ func (s *Store) Init(ctx context.Context, opts InitOptions) (*InitResult, error)
 // LoadCACert loads and parses the public CA certificate without touching the CA
 // private key in secure storage.
 func (s *Store) LoadCACert() (*x509.Certificate, []byte, error) {
-	raw, err := os.ReadFile(s.CACertPath())
+	root, err := os.OpenRoot(s.dir)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil, nil, ErrNotInitialized
+		}
+		return nil, nil, fmt.Errorf("tlsca: open dir %q: %w", s.dir, err)
+	}
+	defer func() { _ = root.Close() }()
+
+	raw, err := root.ReadFile(caCertFilename)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
 			return nil, nil, ErrNotInitialized
@@ -219,22 +245,28 @@ func (s *Store) LoadCA(ctx context.Context) (*CA, error) {
 // LoadServerCertificate verifies permissions on server.key and loads the server
 // TLS keypair and parsed leaf certificate.
 func (s *Store) LoadServerCertificate() (tls.Certificate, *x509.Certificate, error) {
-	if err := verifyStrictKeyFile(s.ServerKeyPath()); err != nil {
+	root, err := os.OpenRoot(s.dir)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return tls.Certificate{}, nil, ErrNotInitialized
+		}
+		return tls.Certificate{}, nil, fmt.Errorf("tlsca: open dir %q: %w", s.dir, err)
+	}
+	defer func() { _ = root.Close() }()
+
+	keyPEM, err := readStrictKeyFileInRoot(root, serverKeyFilename, s.ServerKeyPath())
+	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
 			return tls.Certificate{}, nil, ErrNotInitialized
 		}
 		return tls.Certificate{}, nil, err
 	}
-	certPEM, err := os.ReadFile(s.ServerCertPath())
+	certPEM, err := root.ReadFile(serverCertFilename)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
 			return tls.Certificate{}, nil, ErrNotInitialized
 		}
 		return tls.Certificate{}, nil, fmt.Errorf("tlsca: read server.crt: %w", err)
-	}
-	keyPEM, err := os.ReadFile(s.ServerKeyPath())
-	if err != nil {
-		return tls.Certificate{}, nil, fmt.Errorf("tlsca: read server.key: %w", err)
 	}
 	pair, err := tls.X509KeyPair(certPEM, keyPEM)
 	if err != nil {
@@ -282,10 +314,18 @@ func (s *Store) MaybeRenewServerCert(ctx context.Context, requiredSANs []string,
 	if err != nil {
 		return false, err
 	}
-	if err := writeFileAtomic0600(s.ServerKeyPath(), keyPEM); err != nil {
+	if err := ensureSecureDir(s.dir); err != nil {
+		return false, err
+	}
+	root, err := os.OpenRoot(s.dir)
+	if err != nil {
+		return false, fmt.Errorf("tlsca: open dir %q: %w", s.dir, err)
+	}
+	defer func() { _ = root.Close() }()
+	if err := writeFileAtomic0600InRoot(root, serverKeyFilename, keyPEM); err != nil {
 		return false, fmt.Errorf("tlsca: write renewed server.key: %w", err)
 	}
-	if err := writeFileAtomic0600(s.ServerCertPath(), certPEM); err != nil {
+	if err := writeFileAtomic0600InRoot(root, serverCertFilename, certPEM); err != nil {
 		return false, fmt.Errorf("tlsca: write renewed server.crt: %w", err)
 	}
 	return true, nil
@@ -403,18 +443,37 @@ func ensureSecureDir(dir string) error {
 // secureDirMode is the POSIX mode for directories holding private keys.
 const secureDirMode = 0o700
 
-func verifyStrictKeyFile(path string) error {
-	info, err := os.Lstat(path)
+func readStrictKeyFileInRoot(root *os.Root, name, displayPath string) ([]byte, error) {
+	info, err := root.Lstat(name)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if info.Mode()&fs.ModeSymlink != 0 || !info.Mode().IsRegular() {
-		return fmt.Errorf("tlsca: key file %q must be a regular file", path)
+		return nil, fmt.Errorf("tlsca: key file %q must be a regular file", displayPath)
 	}
 	if runtime.GOOS != "windows" && info.Mode().Perm()&0o077 != 0 {
-		return fmt.Errorf("tlsca: key file %q has insecure permissions %04o (require 0600)", path, info.Mode().Perm())
+		return nil, fmt.Errorf("tlsca: key file %q has insecure permissions %04o (require 0600)", displayPath, info.Mode().Perm())
 	}
-	return nil
+	f, err := root.Open(name)
+	if err != nil {
+		return nil, fmt.Errorf("tlsca: read %s: %w", name, err)
+	}
+	defer func() { _ = f.Close() }()
+	fInfo, err := f.Stat()
+	if err != nil {
+		return nil, fmt.Errorf("tlsca: stat %s: %w", name, err)
+	}
+	if !fInfo.Mode().IsRegular() {
+		return nil, fmt.Errorf("tlsca: key file %q must be a regular file", displayPath)
+	}
+	if runtime.GOOS != "windows" && fInfo.Mode().Perm()&0o077 != 0 {
+		return nil, fmt.Errorf("tlsca: key file %q has insecure permissions %04o (require 0600)", displayPath, fInfo.Mode().Perm())
+	}
+	data, err := io.ReadAll(f)
+	if err != nil {
+		return nil, fmt.Errorf("tlsca: read %s: %w", name, err)
+	}
+	return data, nil
 }
 
 func writeFileAtomic0600(path string, data []byte) error {
@@ -422,15 +481,28 @@ func writeFileAtomic0600(path string, data []byte) error {
 	if err := ensureSecureDir(dir); err != nil {
 		return err
 	}
-	tmp, err := os.CreateTemp(dir, ".tmp-*")
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return fmt.Errorf("open dir %q: %w", dir, err)
+	}
+	defer func() { _ = root.Close() }()
+	return writeFileAtomic0600InRoot(root, filepath.Base(path), data)
+}
+
+func writeFileAtomic0600InRoot(root *os.Root, name string, data []byte) error {
+	var rnd [8]byte
+	if _, err := rand.Read(rnd[:]); err != nil {
+		return fmt.Errorf("generate temp filename: %w", err)
+	}
+	tmpName := ".tmp-" + hex.EncodeToString(rnd[:])
+	tmp, err := root.OpenFile(tmpName, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
 		return fmt.Errorf("create temp file: %w", err)
 	}
-	tmpPath := tmp.Name()
 	cleanup := true
 	defer func() {
 		if cleanup {
-			_ = os.Remove(tmpPath)
+			_ = root.Remove(tmpName)
 		}
 	}()
 
@@ -451,8 +523,8 @@ func writeFileAtomic0600(path string, data []byte) error {
 	if err := tmp.Close(); err != nil {
 		return fmt.Errorf("close temp file: %w", err)
 	}
-	if err := os.Rename(tmpPath, path); err != nil {
-		return fmt.Errorf("rename temp file to %q: %w", path, err)
+	if err := root.Rename(tmpName, name); err != nil {
+		return fmt.Errorf("rename temp file to %q: %w", name, err)
 	}
 	cleanup = false
 	return nil

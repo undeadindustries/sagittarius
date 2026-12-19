@@ -6,6 +6,7 @@ import (
 	"crypto/x509"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"net"
 	"os"
@@ -58,8 +59,24 @@ func LoadIdentity(dir string) (Identity, error) {
 		return Identity{}, fmt.Errorf("client: TLS identity dir %q has insecure permissions %04o (require 0700)", dir, dirInfo.Mode().Perm())
 	}
 
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return Identity{}, fmt.Errorf("client: open TLS identity dir %q: %w", dir, err)
+	}
+	defer func() { _ = root.Close() }()
+
+	if runtime.GOOS != "windows" {
+		rootInfo, sErr := root.Stat(".")
+		if sErr != nil {
+			return Identity{}, fmt.Errorf("client: stat TLS identity dir %q: %w", dir, sErr)
+		}
+		if rootInfo.Mode().Perm()&0o077 != 0 {
+			return Identity{}, fmt.Errorf("client: TLS identity dir %q has insecure permissions %04o (require 0700)", dir, rootInfo.Mode().Perm())
+		}
+	}
+
 	keyPath := filepath.Join(dir, clientKeyFile)
-	keyInfo, err := os.Lstat(keyPath)
+	keyInfo, err := root.Lstat(clientKeyFile)
 	if err != nil {
 		return Identity{}, fmt.Errorf("client: stat client key %q: %w", keyPath, err)
 	}
@@ -70,15 +87,30 @@ func LoadIdentity(dir string) (Identity, error) {
 		return Identity{}, fmt.Errorf("client: client key %q has insecure permissions %04o (require 0600)", keyPath, keyInfo.Mode().Perm())
 	}
 
-	keyPEM, err := os.ReadFile(keyPath)
+	keyFile, err := root.Open(clientKeyFile)
 	if err != nil {
 		return Identity{}, fmt.Errorf("client: read %q: %w", keyPath, err)
 	}
-	certPEM, err := os.ReadFile(filepath.Join(dir, clientCertFile))
+	defer func() { _ = keyFile.Close() }()
+	openKeyInfo, err := keyFile.Stat()
+	if err != nil {
+		return Identity{}, fmt.Errorf("client: stat client key %q: %w", keyPath, err)
+	}
+	if !openKeyInfo.Mode().IsRegular() {
+		return Identity{}, fmt.Errorf("client: client key %q must be a regular file", keyPath)
+	}
+	if runtime.GOOS != "windows" && openKeyInfo.Mode().Perm()&0o077 != 0 {
+		return Identity{}, fmt.Errorf("client: client key %q has insecure permissions %04o (require 0600)", keyPath, openKeyInfo.Mode().Perm())
+	}
+	keyPEM, err := io.ReadAll(keyFile)
+	if err != nil {
+		return Identity{}, fmt.Errorf("client: read %q: %w", keyPath, err)
+	}
+	certPEM, err := root.ReadFile(clientCertFile)
 	if err != nil {
 		return Identity{}, fmt.Errorf("client: read %q: %w", filepath.Join(dir, clientCertFile), err)
 	}
-	caPEM, err := os.ReadFile(filepath.Join(dir, clientCAFile))
+	caPEM, err := root.ReadFile(clientCAFile)
 	if err != nil {
 		return Identity{}, fmt.Errorf("client: read %q: %w", filepath.Join(dir, clientCAFile), err)
 	}

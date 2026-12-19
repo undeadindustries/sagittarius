@@ -223,12 +223,13 @@ func DiscoverAnthropicModels(
 	if err != nil {
 		return nil, fmt.Errorf("parse Anthropic models URL: %w", err)
 	}
+	baseQuery := base.Query()
 
 	var all []ModelInfo
 	afterID := ""
 	for {
-		u := *base
-		q := u.Query()
+		u := base.Clone()
+		q := baseQuery.Clone()
 		q.Set("limit", "1000")
 		if afterID != "" {
 			q.Set("after_id", afterID)
@@ -388,13 +389,14 @@ func fetchGeminiModels(ctx context.Context, listURL string, client *http.Client)
 	if err != nil {
 		return nil, fmt.Errorf("parse Gemini models URL: %w", err)
 	}
+	baseQuery := base.Query()
 
 	var all []ModelInfo
 	token := ""
 	for {
 		// Build the page URL by cloning the base and setting the token cleanly.
-		u := *base
-		q := u.Query()
+		u := base.Clone()
+		q := baseQuery.Clone()
 		if token != "" {
 			q.Set("pageToken", token)
 		} else {

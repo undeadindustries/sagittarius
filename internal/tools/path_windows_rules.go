@@ -37,7 +37,7 @@ func validateWindowsPath(p string) error {
 	if strings.Contains(rest, ":") {
 		return fmt.Errorf("path contains ':' outside the drive letter (NTFS alternate data stream), which is not allowed")
 	}
-	for _, component := range strings.Split(rest, "/") {
+	for component := range strings.SplitSeq(rest, "/") {
 		stem := strings.TrimRight(component, ". ")
 		if idx := strings.IndexByte(stem, '.'); idx >= 0 {
 			stem = stem[:idx]

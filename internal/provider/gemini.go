@@ -186,8 +186,7 @@ func (g *GeminiGenerator) GenerateContentStream(
 			return res
 		})
 		if err != nil {
-			var stall *StallError
-			if errors.As(err, &stall) {
+			if _, ok := errors.AsType[*StallError](err); ok {
 				sendOrDone(ctx, ch, StreamResponse{Error: err})
 				return
 			}

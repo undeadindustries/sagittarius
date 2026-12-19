@@ -173,3 +173,79 @@ func TestConnCancelRequestPropagatesToHandler(t *testing.T) {
 	_ = client.Close()
 	_ = server.Close()
 }
+
+func TestConnLargeFrameSpillAndParamsCompat(t *testing.T) {
+	t.Parallel()
+
+	c1, c2 := net.Pipe()
+	server := jsonrpc.New(c1, jsonrpc.WithMaxFrameBytes(512*1024))
+	client := jsonrpc.New(c2, jsonrpc.WithMaxFrameBytes(512*1024))
+
+	server.Handle("echo_len", func(_ context.Context, params json.RawMessage) (any, error) {
+		return map[string]any{"raw": string(params), "len": len(params)}, nil
+	})
+
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	go func() { _ = server.Serve(ctx) }()
+	go func() { _ = client.Serve(ctx) }()
+	t.Cleanup(func() {
+		_ = client.Close()
+		_ = server.Close()
+	})
+
+	// 1. Frame > 64 KiB (ReadSlice ErrBufferFull slow path) and > 256 KiB
+	// (scratch capacity trim path), followed by a small fast-path frame.
+	for _, size := range []int{80 * 1024, 300 * 1024, 128} {
+		payload := strings.Repeat("a", size)
+		var out map[string]any
+		if err := client.Call(ctx, "echo_len", map[string]string{"p": payload}, &out); err != nil {
+			t.Fatalf("Call(size=%d): %v", size, err)
+		}
+		if got := int(out["len"].(float64)); got != size+8 {
+			t.Fatalf("Call(size=%d) raw len = %d, want %d", size, got, size+8)
+		}
+	}
+
+	// 2. Empty json.RawMessage omits params; typed-nil pointer sends null.
+	var emptyOut map[string]any
+	if err := client.Call(ctx, "echo_len", json.RawMessage(nil), &emptyOut); err != nil {
+		t.Fatalf("Call(empty RawMessage): %v", err)
+	}
+	if emptyOut["raw"] != "" {
+		t.Fatalf("empty json.RawMessage sent %q, want omitted", emptyOut["raw"])
+	}
+
+	type sample struct{ X int }
+	var nilPtrOut map[string]any
+	if err := client.Call(ctx, "echo_len", (*sample)(nil), &nilPtrOut); err != nil {
+		t.Fatalf("Call(typed nil): %v", err)
+	}
+	if nilPtrOut["raw"] != "null" {
+		t.Fatalf("typed nil params sent %q, want \"null\"", nilPtrOut["raw"])
+	}
+
+	// 3. Oversized frame (> 64 KiB buffer AND > maxFrameBytes) recovers cleanly.
+	c3, c4 := net.Pipe()
+	smallSrv := jsonrpc.New(c3, jsonrpc.WithMaxFrameBytes(70*1024))
+	smallCli := jsonrpc.New(c4, jsonrpc.WithMaxFrameBytes(512*1024))
+	smallSrv.Handle("ping", func(_ context.Context, _ json.RawMessage) (any, error) {
+		return "ok", nil
+	})
+	go func() { _ = smallSrv.Serve(ctx) }()
+	go func() { _ = smallCli.Serve(ctx) }()
+	t.Cleanup(func() {
+		_ = smallCli.Close()
+		_ = smallSrv.Close()
+	})
+
+	var ignored any
+	err := smallCli.Call(ctx, "ping", map[string]string{"p": strings.Repeat("q", 90*1024)}, &ignored)
+	if rpcErr, ok := errors.AsType[*jsonrpc.RPCError](err); !ok || rpcErr.Code != jsonrpc.ErrFrameTooLarge {
+		t.Fatalf("oversized >64KiB frame err = %v, want ErrFrameTooLarge", err)
+	}
+	var pong string
+	if err := smallCli.Call(ctx, "ping", nil, &pong); err != nil || pong != "ok" {
+		t.Fatalf("Call after oversized >64KiB frame = (%q, %v), want (\"ok\", nil)", pong, err)
+	}
+}

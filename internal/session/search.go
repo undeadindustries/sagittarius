@@ -2,12 +2,15 @@ package session
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"os"
+	"slices"
 	"strings"
+	"unicode/utf8"
 )
 
 const (
@@ -28,11 +31,11 @@ const (
 )
 
 // Message-record markers used to identify a conversation line without paying
-// for a json.Unmarshal. Recorder.appendLineLocked writes with json.Marshal,
+// for a json.Unmarshal. Recorder.appendLinesLocked writes with json.Marshal,
 // which emits compact JSON, so the no-space form is exact.
-const (
-	userLineMarker  = `"type":"` + string(MessageTypeUser) + `"`
-	modelLineMarker = `"type":"` + string(MessageTypeModel) + `"`
+var (
+	userLineMarkerBytes  = []byte(`"type":"` + string(MessageTypeUser) + `"`)
+	modelLineMarkerBytes = []byte(`"type":"` + string(MessageTypeModel) + `"`)
 )
 
 // SearchRole filters matches by who said it.
@@ -116,20 +119,22 @@ func Search(path string, opts SearchOptions) (SearchResult, error) {
 	defer func() { _ = f.Close() }()
 
 	needle := strings.ToLower(query)
+	needleIsASCII := isASCII(needle)
 	reader := bufio.NewReaderSize(f, sessionReadBufferBytes)
+	var scratch []byte
 	result := SearchResult{}
 	turn := 0
 
 	for {
-		line, readErr := readBoundedLine(reader, searchMaxLineBytes)
+		line, readErr := readBoundedLineSlice(reader, &scratch, searchMaxLineBytes)
 
 		// The marker check is a plain substring scan on the raw line, so
-		// metadata and $set lines cost almost nothing and only conversation
-		// lines pay for the lowercase copy below.
-		if isMessageLine(line) {
+		// metadata and $set lines cost almost nothing and ASCII queries match
+		// in-place without allocating a lowercase copy.
+		if len(line) > 0 && isMessageLine(line) {
 			turn++
-			if strings.Contains(strings.ToLower(line), needle) {
-				if m, ok := matchLine(line, turn, query, needle, role); ok {
+			if rawLineMatches(line, needle, needleIsASCII) {
+				if m, ok := matchLine(line, turn, needle, needleIsASCII, role); ok {
 					result.Total++
 					result.Matches = append(result.Matches, m)
 				}
@@ -147,7 +152,7 @@ func Search(path string, opts SearchOptions) (SearchResult, error) {
 			if len(result.Matches) > limit {
 				result.Matches = result.Matches[len(result.Matches)-limit:]
 			}
-			reverseMatches(result.Matches)
+			slices.Reverse(result.Matches)
 			return result, nil
 		default:
 			return result, fmt.Errorf("session search: read %s: %w", path, readErr)
@@ -158,16 +163,182 @@ func Search(path string, opts SearchOptions) (SearchResult, error) {
 // isMessageLine reports whether a raw line is a user or model turn. Info, error,
 // and warning records are UI notices rather than conversation, and metadata and
 // $set lines carry no type at all.
-func isMessageLine(line string) bool {
-	return strings.Contains(line, userLineMarker) || strings.Contains(line, modelLineMarker)
+func isMessageLine(line []byte) bool {
+	return bytes.Contains(line, userLineMarkerBytes) || bytes.Contains(line, modelLineMarkerBytes)
+}
+
+func isASCII(s string) bool {
+	for i := range len(s) {
+		if s[i] >= utf8.RuneSelf {
+			return false
+		}
+	}
+	return true
+}
+
+func rawLineMatches(line []byte, lowerNeedle string, needleIsASCII bool) bool {
+	if needleIsASCII {
+		return containsFoldASCII(line, lowerNeedle)
+	}
+	return strings.Contains(strings.ToLower(string(line)), lowerNeedle)
+}
+
+// containsFoldASCII reports whether haystack contains lowerNeedle using
+// allocation-free ASCII case folding. lowerNeedle must be non-empty lowercase
+// ASCII.
+func containsFoldASCII(haystack []byte, lowerNeedle string) bool {
+	n := len(lowerNeedle)
+	if n == 0 {
+		return true
+	}
+	if n > len(haystack) {
+		return false
+	}
+	firstLower := lowerNeedle[0]
+	firstUpper := firstLower
+	if firstLower >= 'a' && firstLower <= 'z' {
+		firstUpper = firstLower - ('a' - 'A')
+	}
+	limit := len(haystack) - n
+	if firstLower == firstUpper {
+		for i := 0; i <= limit; {
+			off := bytes.IndexByte(haystack[i:limit+1], firstLower)
+			if off < 0 {
+				return false
+			}
+			i += off
+			if matchFoldASCIIBytes(haystack[i:i+n], lowerNeedle) {
+				return true
+			}
+			i++
+		}
+		return false
+	}
+	for i := 0; i <= limit; i++ {
+		b := haystack[i]
+		if b != firstLower && b != firstUpper {
+			continue
+		}
+		if matchFoldASCIIBytes(haystack[i:i+n], lowerNeedle) {
+			return true
+		}
+	}
+	return false
+}
+
+func matchFoldASCIIBytes(seg []byte, lowerNeedle string) bool {
+	for j := 1; j < len(lowerNeedle); j++ {
+		c := seg[j]
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		if c != lowerNeedle[j] {
+			return false
+		}
+	}
+	return true
+}
+
+// indexFoldASCIIString locates lowerNeedle (lowercase ASCII) in text without
+// allocating, returning a UTF-8 rune-aligned [start, end) byte span.
+func indexFoldASCIIString(text, lowerNeedle string) (start, end int, ok bool) {
+	n := len(lowerNeedle)
+	if n == 0 {
+		return 0, 0, true
+	}
+	if n > len(text) {
+		return 0, 0, false
+	}
+	firstLower := lowerNeedle[0]
+	firstUpper := firstLower
+	if firstLower >= 'a' && firstLower <= 'z' {
+		firstUpper = firstLower - ('a' - 'A')
+	}
+	limit := len(text) - n
+	if firstLower == firstUpper {
+		for i := 0; i <= limit; {
+			off := strings.IndexByte(text[i:limit+1], firstLower)
+			if off < 0 {
+				return 0, 0, false
+			}
+			i += off
+			if matchFoldASCIIString(text[i:i+n], lowerNeedle) {
+				return i, i + n, true
+			}
+			i++
+		}
+		return 0, 0, false
+	}
+	for i := 0; i <= limit; i++ {
+		b := text[i]
+		if b != firstLower && b != firstUpper {
+			continue
+		}
+		if matchFoldASCIIString(text[i:i+n], lowerNeedle) {
+			return i, i + n, true
+		}
+	}
+	return 0, 0, false
+}
+
+func matchFoldASCIIString(seg, lowerNeedle string) bool {
+	for j := 1; j < len(lowerNeedle); j++ {
+		c := seg[j]
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		if c != lowerNeedle[j] {
+			return false
+		}
+	}
+	return true
+}
+
+// indexFoldUnicode finds lowerNeedle (already lowercased via strings.ToLower)
+// inside text and maps the lowered byte span back to valid UTF-8 rune
+// boundaries in text, avoiding slice-offset drift when case folding changes
+// byte length (for example 'İ' U+0130: 2 bytes -> 3 bytes).
+func indexFoldUnicode(text, lowerNeedle string) (start, end int, ok bool) {
+	lower := strings.ToLower(text)
+	lowerStart := strings.Index(lower, lowerNeedle)
+	if lowerStart < 0 {
+		return 0, 0, false
+	}
+	lowerEnd := lowerStart + len(lowerNeedle)
+
+	start, end = -1, len(text)
+	lowerPos := 0
+	for pos := 0; pos < len(text); {
+		r, w := utf8.DecodeRuneInString(text[pos:])
+		var step int
+		if r < utf8.RuneSelf {
+			step = 1
+		} else {
+			step = len(strings.ToLower(text[pos : pos+w]))
+		}
+		nextLowerPos := lowerPos + step
+		if start < 0 && nextLowerPos > lowerStart {
+			start = pos
+		}
+		pos += w
+		lowerPos = nextLowerPos
+		if start >= 0 && lowerPos >= lowerEnd {
+			end = pos
+			break
+		}
+	}
+	if start < 0 {
+		return 0, 0, false
+	}
+	return start, end, true
 }
 
 // matchLine decodes a line whose raw text matched and extracts the excerpt. The
 // raw hit can be a false positive — the needle may have landed in an id or a
 // tool-call name — so the flattened text is re-checked here.
-func matchLine(line string, turn int, query, needle string, want SearchRole) (Match, bool) {
+func matchLine(line []byte, turn int, needle string, needleIsASCII bool, want SearchRole) (Match, bool) {
 	var rec MessageRecord
-	if err := json.Unmarshal([]byte(line), &rec); err != nil {
+	if err := json.Unmarshal(line, &rec); err != nil {
 		return Match{}, false
 	}
 	role := recordRole(rec)
@@ -176,8 +347,14 @@ func matchLine(line string, turn int, query, needle string, want SearchRole) (Ma
 	}
 
 	text := messageText(rec)
-	idx := strings.Index(strings.ToLower(text), needle)
-	if idx < 0 {
+	var matchStart, matchEnd int
+	var found bool
+	if needleIsASCII {
+		matchStart, matchEnd, found = indexFoldASCIIString(text, needle)
+	} else {
+		matchStart, matchEnd, found = indexFoldUnicode(text, needle)
+	}
+	if !found {
 		return Match{}, false
 	}
 
@@ -185,7 +362,7 @@ func matchLine(line string, turn int, query, needle string, want SearchRole) (Ma
 		TurnIndex: turn,
 		Role:      role,
 		Timestamp: rec.Timestamp,
-		Excerpt:   excerpt(text, idx, len(query)),
+		Excerpt:   excerpt(text, matchStart, matchEnd),
 	}, true
 }
 
@@ -239,28 +416,34 @@ func marshalCompact(v any) string {
 	return string(b)
 }
 
-// excerpt returns a rune-safe window around a byte offset, marking each cut.
-func excerpt(text string, byteIdx, matchLen int) string {
-	runes := []rune(text)
-	hit := len([]rune(text[:byteIdx]))
-	hitEnd := hit + len([]rune(text[byteIdx:min(byteIdx+matchLen, len(text))]))
+// excerpt returns a rune-safe window around [matchStart, matchEnd) without
+// converting the entire text to []rune, marking each cut with an ellipsis.
+func excerpt(text string, matchStart, matchEnd int) string {
+	start := matchStart
+	for range SearchWindowRunes {
+		if start <= 0 {
+			break
+		}
+		_, w := utf8.DecodeLastRuneInString(text[:start])
+		start -= w
+	}
 
-	start := max(hit-SearchWindowRunes, 0)
-	end := min(hitEnd+SearchWindowRunes, len(runes))
+	end := matchEnd
+	for range SearchWindowRunes {
+		if end >= len(text) {
+			break
+		}
+		_, w := utf8.DecodeRuneInString(text[end:])
+		end += w
+	}
 
 	var b strings.Builder
 	if start > 0 {
 		b.WriteString("…")
 	}
-	b.WriteString(strings.TrimSpace(string(runes[start:end])))
-	if end < len(runes) {
+	b.WriteString(strings.TrimSpace(text[start:end]))
+	if end < len(text) {
 		b.WriteString("…")
 	}
 	return b.String()
-}
-
-func reverseMatches(m []Match) {
-	for i, j := 0, len(m)-1; i < j; i, j = i+1, j-1 {
-		m[i], m[j] = m[j], m[i]
-	}
 }

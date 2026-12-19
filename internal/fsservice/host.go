@@ -329,8 +329,7 @@ func (b *HostBackend) StatBatch(ctx context.Context, in protocol.FSStatBatchPara
 		}
 		st, err := b.Stat(ctx, protocol.FSStatParams{Ref: in.Ref, Path: rel})
 		if err != nil {
-			var rpc *jsonrpc.RPCError
-			if errors.As(err, &rpc) && rpc.Code == jsonrpc.ErrInvalidParams {
+			if rpc, ok := errors.AsType[*jsonrpc.RPCError](err); ok && rpc.Code == jsonrpc.ErrInvalidParams {
 				out.Missing = append(out.Missing, rel)
 				continue
 			}

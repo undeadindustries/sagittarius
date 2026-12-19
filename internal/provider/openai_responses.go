@@ -130,8 +130,7 @@ func (g *OpenAIResponsesGenerator) GenerateContentStream(
 		err := runWithPreOutputRetry(ctx, g.providerID, ch, g.retryBackoffs, func() preOutputAttempt {
 			res := g.streamOnce(ctx, body, ch)
 			if !summaryFallbackUsed {
-				var rejected *reasoningSummaryRejectedError
-				if errors.As(res.err, &rejected) {
+				if _, ok := errors.AsType[*reasoningSummaryRejectedError](res.err); ok {
 					g.summaryUnsupported.Store(true)
 					summaryFallbackUsed = true
 					if nextBody, buildErr := g.buildRequestBody(req, model, true); buildErr == nil {
@@ -390,19 +389,20 @@ func scanResponsesSSE(
 	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
 
 	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
-		if line == "" || strings.HasPrefix(line, ":") {
+		line := bytes.TrimSpace(scanner.Bytes())
+		if len(line) == 0 || line[0] == ':' {
 			continue
 		}
-		if line == "data: [DONE]" {
+		if bytes.Equal(line, sseDataDoneLine) {
 			return nil
 		}
-		if !strings.HasPrefix(line, "data: ") {
+		payload, ok := bytes.CutPrefix(line, sseDataSpacePrefix)
+		if !ok {
 			continue
 		}
 
 		var event ResponsesSseEvent
-		if err := json.Unmarshal([]byte(line[6:]), &event); err != nil {
+		if err := json.Unmarshal(payload, &event); err != nil {
 			continue
 		}
 		if onOutput != nil && responsesEventIsOutput(event.Type) {

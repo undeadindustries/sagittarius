@@ -645,7 +645,14 @@ func hasFunctionCall(content Message) bool {
 }
 
 func flattenParts(history []Message) []Part {
-	var parts []Part
+	total := 0
+	for i := range history {
+		total += len(history[i].Parts)
+	}
+	if total == 0 {
+		return nil
+	}
+	parts := make([]Part, 0, total)
 	for i := range history {
 		parts = append(parts, history[i].Parts...)
 	}

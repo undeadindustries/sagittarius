@@ -6,248 +6,315 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"runtime"
 	"strconv"
+	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
+type fakeProcessOps struct {
+	mu      sync.Mutex
+	alive   map[int]bool
+	removed map[string]bool
+	polls   atomic.Int64
+}
+
+func newFakeProcessOps(pids ...int) *fakeProcessOps {
+	alive := make(map[int]bool, len(pids))
+	for _, pid := range pids {
+		alive[pid] = true
+	}
+	return &fakeProcessOps{
+		alive:   alive,
+		removed: make(map[string]bool),
+	}
+}
+
+func (f *fakeProcessOps) ops() ProcessOps {
+	return ProcessOps{
+		Alive: func(pid int) bool {
+			f.polls.Add(1)
+			f.mu.Lock()
+			defer f.mu.Unlock()
+			return f.alive[pid]
+		},
+		Kill: func(pid, _ int) error {
+			f.mu.Lock()
+			delete(f.alive, pid)
+			f.mu.Unlock()
+			return nil
+		},
+		Remove: func(path string) error {
+			f.mu.Lock()
+			f.removed[path] = true
+			f.mu.Unlock()
+			return nil
+		},
+	}
+}
+
+func (f *fakeProcessOps) setAlive(pid int, ok bool) {
+	f.mu.Lock()
+	if ok {
+		f.alive[pid] = true
+	} else {
+		delete(f.alive, pid)
+	}
+	f.mu.Unlock()
+}
+
+func (f *fakeProcessOps) isRemoved(path string) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.removed[path]
+}
+
 func TestManager(t *testing.T) {
-	mgr := NewManager()
+	synctest.Test(t, func(t *testing.T) {
+		fake := newFakeProcessOps(1001)
+		mgr := NewManagerWithOps(fake.ops())
+		t.Cleanup(func() { _ = mgr.Close() })
 
-	cmd := exec.Command("sleep", "2")
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	if err := cmd.Start(); err != nil {
-		t.Fatal(err)
-	}
-	go func() { _ = cmd.Wait() }()
+		mgr.Register(1001, 1001, "sleep 2", "")
 
-	mgr.Register(cmd.Process.Pid, cmd.Process.Pid, "sleep 2", "")
+		if err := mgr.Kill(1001); err != nil {
+			t.Fatal(err)
+		}
 
-	// kill it
-	if err := mgr.Kill(cmd.Process.Pid); err != nil {
-		t.Fatal(err)
-	}
+		// Advance the fake clock by one reaper tick so the background reaper runs.
+		time.Sleep(reaperInterval)
+		synctest.Wait()
 
-	time.Sleep(2 * time.Second) // wait for reaper
-
-	p, ok := mgr.Get(cmd.Process.Pid)
-	if !ok {
-		t.Fatal("expected proc to still be in registry")
-	}
-	if p.Status != StatusExited {
-		t.Fatalf("expected exited, got %s", p.Status)
-	}
+		p, ok := mgr.Get(1001)
+		if !ok {
+			t.Fatal("expected proc to still be in registry")
+		}
+		if p.Status != StatusExited {
+			t.Fatalf("expected exited, got %s", p.Status)
+		}
+	})
 }
 
 // TestReaperIsSingleGoroutineAndStops asserts that registering N processes
-// spawns one reaper goroutine (not one per PID, the old behavior) and that
-// Close() stops it. Goroutine counts are inherently noisy, so the assertions use
-// generous deltas and poll with timeouts rather than exact equality.
+// spawns a single reaper goroutine (one Alive poll per PID per tick, not N
+// pollers) and that Close() waits for it to stop cleanly.
 func TestReaperIsSingleGoroutineAndStops(t *testing.T) {
-	baseline := runtime.NumGoroutine()
+	synctest.Test(t, func(t *testing.T) {
+		const n = 5
+		pids := []int{2001, 2002, 2003, 2004, 2005}
+		fake := newFakeProcessOps(pids...)
+		mgr := NewManagerWithOps(fake.ops())
+		t.Cleanup(func() { _ = mgr.Close() })
 
-	mgr := NewManager()
-	const n = 5
-	for i := 0; i < n; i++ {
-		cmd := exec.Command("sleep", "0.05")
-		if err := cmd.Start(); err != nil {
-			t.Fatalf("start: %v", err)
+		for _, pid := range pids {
+			mgr.Register(pid, 0, "sleep", "")
 		}
-		pid := cmd.Process.Pid
-		// Wait so the PID is truly gone (reaped), exercising the reaper's
-		// exit-detection path without leaving zombies.
-		_ = cmd.Wait()
-		mgr.Register(pid, 0, "sleep", "")
-	}
+		if got := len(mgr.List()); got != n {
+			t.Fatalf("List() len = %d, want %d", got, n)
+		}
 
-	// Let the single reaper start. A goroutine-per-PID design would show a delta
-	// near n; a single reaper shows ~1 (allow slack for scheduler/runtime noise).
-	time.Sleep(50 * time.Millisecond)
-	if delta := runtime.NumGoroutine() - baseline; delta > 2 {
-		t.Fatalf("goroutine delta = %d after %d registers; expected a single reaper, not per-PID", delta, n)
-	}
+		// One tick with all N processes live should invoke Alive exactly N times.
+		// A per-PID reaper design would spawn N tickers; verify exact poll count.
+		time.Sleep(reaperInterval)
+		synctest.Wait()
+		if got := fake.polls.Load(); got != n {
+			t.Fatalf("Alive polls after 1 tick = %d, want %d (single reaper)", got, n)
+		}
 
-	if got := len(mgr.List()); got != n {
-		t.Fatalf("List() len = %d, want %d", got, n)
-	}
-
-	// The reaper should eventually mark the (dead) PIDs exited.
-	deadline := time.Now().Add(3 * time.Second)
-	for {
-		allExited := true
+		// Mark all processes dead and advance one tick.
+		for _, pid := range pids {
+			fake.setAlive(pid, false)
+		}
+		time.Sleep(reaperInterval)
+		synctest.Wait()
 		for _, p := range mgr.List() {
 			if p.Status != StatusExited {
-				allExited = false
+				t.Fatalf("pid %d status = %s, want exited", p.PID, p.Status)
 			}
 		}
-		if allExited {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("reaper did not mark registered processes exited")
-		}
-		time.Sleep(50 * time.Millisecond)
-	}
 
-	// Close stops the reaper goroutine; the count should return to baseline.
-	if err := mgr.Close(); err != nil {
-		t.Fatalf("Close: %v", err)
-	}
-	stopDeadline := time.Now().Add(2 * time.Second)
-	for runtime.NumGoroutine() > baseline+1 {
-		if time.Now().After(stopDeadline) {
-			t.Fatalf("reaper goroutine did not stop after Close (delta %d)", runtime.NumGoroutine()-baseline)
+		// Close stops and waits for the reaper goroutine; further ticks must not poll.
+		if err := mgr.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
 		}
-		time.Sleep(20 * time.Millisecond)
-	}
+		pollsAfterClose := fake.polls.Load()
+		time.Sleep(3 * reaperInterval)
+		synctest.Wait()
+		if got := fake.polls.Load(); got != pollsAfterClose {
+			t.Fatalf("reaper polled %d times after Close", got-pollsAfterClose)
+		}
+	})
 }
 
 func TestCloseRemovesExitedLogsKeepsRunning(t *testing.T) {
-	mgr := NewManager()
-	t.Cleanup(func() { _ = mgr.Close() })
+	synctest.Test(t, func(t *testing.T) {
+		const (
+			runningPID = 3001
+			deadPID    = 3002
+			runningLog = "/fake/running.log"
+			exitedLog  = "/fake/exited.log"
+		)
+		fake := newFakeProcessOps(runningPID)
+		mgr := NewManagerWithOps(fake.ops())
+		t.Cleanup(func() { _ = mgr.Close() })
 
-	running := exec.Command("sleep", "8")
-	if err := running.Start(); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() {
-		_ = running.Process.Kill()
-		_ = running.Wait()
-	})
+		mgr.Register(runningPID, runningPID, "sleep 8", runningLog)
+		mgr.Register(deadPID, 0, "true", exitedLog)
 
-	dir := t.TempDir()
-	runningLog := filepath.Join(dir, "running.log")
-	exitedLog := filepath.Join(dir, "exited.log")
-	for _, p := range []string{runningLog, exitedLog} {
-		if err := os.WriteFile(p, []byte("log"), 0o600); err != nil {
+		time.Sleep(reaperInterval)
+		synctest.Wait()
+
+		if err := mgr.Close(); err != nil {
 			t.Fatal(err)
 		}
-	}
-
-	dead := exec.Command("true")
-	if err := dead.Run(); err != nil {
-		t.Fatal(err)
-	}
-
-	mgr.Register(running.Process.Pid, running.Process.Pid, "sleep 8", runningLog)
-	mgr.Register(dead.Process.Pid, 0, "true", exitedLog)
-	mgr.reapOnce()
-
-	if err := mgr.Close(); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := os.Stat(exitedLog); !os.IsNotExist(err) {
-		t.Fatalf("exited log still present: %v", err)
-	}
-	if _, err := os.Stat(runningLog); err != nil {
-		t.Fatalf("running log was removed: %v", err)
-	}
-	p, ok := mgr.Get(dead.Process.Pid)
-	if !ok {
-		t.Fatal("exited process row missing from List")
-	}
-	if p.LogPath != "" {
-		t.Fatalf("exited LogPath = %q, want empty after Close", p.LogPath)
-	}
+		if !fake.isRemoved(exitedLog) {
+			t.Fatal("exited log was not removed on Close")
+		}
+		if fake.isRemoved(runningLog) {
+			t.Fatal("running log was removed on Close")
+		}
+		p, ok := mgr.Get(deadPID)
+		if !ok {
+			t.Fatal("exited process row missing from List")
+		}
+		if p.LogPath != "" {
+			t.Fatalf("exited LogPath = %q, want empty after Close", p.LogPath)
+		}
+	})
 }
 
 // TestSharedLogSurvivesParentExit covers the `&`-child case: captureJobs
 // registers the child with the parent shell's log path, so the parent exiting
 // must not unlink a log the live child is still writing to.
 func TestSharedLogSurvivesParentExit(t *testing.T) {
-	mgr := NewManager()
-	t.Cleanup(func() { _ = mgr.Close() })
+	synctest.Test(t, func(t *testing.T) {
+		const (
+			parentPID = 4001
+			childPID  = 4002
+			sharedLog = "/fake/shared.log"
+		)
+		fake := newFakeProcessOps(childPID)
+		mgr := NewManagerWithOps(fake.ops())
+		t.Cleanup(func() { _ = mgr.Close() })
 
-	child := exec.Command("sleep", "8")
-	if err := child.Start(); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() {
-		_ = child.Process.Kill()
-		_ = child.Wait()
+		mgr.Register(parentPID, parentPID, "sleep 8 &", sharedLog)
+		mgr.Register(childPID, 0, "sleep 8 & (& child)", sharedLog)
+
+		time.Sleep(reaperInterval)
+		synctest.Wait()
+
+		if fake.isRemoved(sharedLog) {
+			t.Fatal("shared log removed while the child is running")
+		}
+		if err := mgr.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if fake.isRemoved(sharedLog) {
+			t.Fatal("Close removed a log the running child still writes to")
+		}
+		live, ok := mgr.Get(childPID)
+		if !ok {
+			t.Fatal("child process row missing")
+		}
+		if live.LogPath != sharedLog {
+			t.Fatalf("child LogPath = %q, want %q", live.LogPath, sharedLog)
+		}
 	})
-
-	sharedLog := filepath.Join(t.TempDir(), "shared.log")
-	if err := os.WriteFile(sharedLog, []byte("log"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-
-	parent := exec.Command("true")
-	if err := parent.Run(); err != nil {
-		t.Fatal(err)
-	}
-
-	mgr.Register(parent.Process.Pid, parent.Process.Pid, "sleep 8 &", sharedLog)
-	mgr.Register(child.Process.Pid, 0, "sleep 8 & (& child)", sharedLog)
-	mgr.reapOnce()
-
-	if _, err := os.Stat(sharedLog); err != nil {
-		t.Fatalf("shared log removed while the child is running: %v", err)
-	}
-	if err := mgr.Close(); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := os.Stat(sharedLog); err != nil {
-		t.Fatalf("Close removed a log the running child still writes to: %v", err)
-	}
-	live, ok := mgr.Get(child.Process.Pid)
-	if !ok {
-		t.Fatal("child process row missing")
-	}
-	if live.LogPath != sharedLog {
-		t.Fatalf("child LogPath = %q, want %q", live.LogPath, sharedLog)
-	}
 }
 
 func TestRetainedLogsEvictOldest(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		fake := newFakeProcessOps()
+		mgr := NewManagerWithOps(fake.ops())
+		t.Cleanup(func() { _ = mgr.Close() })
+
+		n := maxRetainedLogs + 1
+		pids := make([]int, n)
+		logs := make([]string, n)
+		for i := range n {
+			pids[i] = 5000 + i
+			logs[i] = "/fake/log-" + strconv.Itoa(i) + ".log"
+			mgr.Register(pids[i], 0, "true", logs[i])
+		}
+
+		time.Sleep(reaperInterval)
+		synctest.Wait()
+
+		if !fake.isRemoved(logs[0]) {
+			t.Fatal("oldest log was not evicted")
+		}
+		oldest, ok := mgr.Get(pids[0])
+		if !ok {
+			t.Fatal("oldest process missing from List")
+		}
+		if oldest.LogPath != "" {
+			t.Fatalf("evicted LogPath = %q, want empty", oldest.LogPath)
+		}
+		if oldest.Status != StatusExited {
+			t.Fatalf("status = %s, want exited", oldest.Status)
+		}
+		for i := 1; i < n; i++ {
+			if fake.isRemoved(logs[i]) {
+				t.Fatalf("retained log %d was unexpectedly removed", i)
+			}
+			p, ok := mgr.Get(pids[i])
+			if !ok || p.LogPath != logs[i] {
+				t.Fatalf("pid %d LogPath = %q, want %q", pids[i], p.LogPath, logs[i])
+			}
+		}
+	})
+}
+
+// TestOSProcessKillAndReapOnce exercises the real OS processAlive, killProcess,
+// and os.Remove hooks with a single fast subprocess and direct reapOnce calls.
+func TestOSProcessKillAndReapOnce(t *testing.T) {
 	mgr := NewManager()
 	t.Cleanup(func() { _ = mgr.Close() })
 
-	dir := t.TempDir()
-	n := maxRetainedLogs + 1
-	pids := make([]int, n)
-	logs := make([]string, n)
-	seen := map[int]bool{}
-	for i := 0; i < n; i++ {
-		cmd := exec.Command("true")
-		if err := cmd.Run(); err != nil {
-			t.Fatal(err)
-		}
-		pids[i] = cmd.Process.Pid
-		if seen[pids[i]] {
-			t.Fatalf("PID %d reused; cannot test eviction", pids[i])
-		}
-		seen[pids[i]] = true
-		logs[i] = filepath.Join(dir, "log-"+strconv.Itoa(i)+".log")
-		if err := os.WriteFile(logs[i], []byte("x"), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		mgr.Register(pids[i], 0, "true", logs[i])
+	cmd := exec.Command("sleep", "30")
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
 	}
-	mgr.reapOnce()
+	pid := cmd.Process.Pid
+	waited := false
+	t.Cleanup(func() {
+		if !waited {
+			_ = cmd.Process.Kill()
+			_ = cmd.Wait()
+		}
+	})
 
-	if _, err := os.Stat(logs[0]); !os.IsNotExist(err) {
-		t.Fatalf("oldest log still present: %v", err)
+	logPath := filepath.Join(t.TempDir(), "proc.log")
+	if err := os.WriteFile(logPath, []byte("hello"), 0o600); err != nil {
+		t.Fatal(err)
 	}
-	oldest, ok := mgr.Get(pids[0])
-	if !ok {
-		t.Fatal("oldest process missing from List")
+
+	mgr.Register(pid, pid, "sleep 30", logPath)
+	mgr.reapOnce()
+	if p, ok := mgr.Get(pid); !ok || p.Status != StatusRunning {
+		t.Fatalf("live proc status = (%v, %v), want running", p.Status, ok)
 	}
-	if oldest.LogPath != "" {
-		t.Fatalf("evicted LogPath = %q, want empty", oldest.LogPath)
+
+	if err := mgr.Kill(pid); err != nil {
+		t.Fatalf("Kill: %v", err)
 	}
-	if oldest.Status != StatusExited {
-		t.Fatalf("status = %s, want exited", oldest.Status)
+	_ = cmd.Wait()
+	waited = true
+
+	mgr.reapOnce()
+	p, ok := mgr.Get(pid)
+	if !ok || p.Status != StatusExited {
+		t.Fatalf("killed proc status = (%v, %v), want exited", p.Status, ok)
 	}
-	for i := 1; i < n; i++ {
-		if _, err := os.Stat(logs[i]); err != nil {
-			t.Fatalf("retained log %d missing: %v", i, err)
-		}
-		p, ok := mgr.Get(pids[i])
-		if !ok || p.LogPath != logs[i] {
-			t.Fatalf("pid %d LogPath = %q, want %q", pids[i], p.LogPath, logs[i])
-		}
+
+	if err := mgr.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if _, err := os.Stat(logPath); !os.IsNotExist(err) {
+		t.Fatalf("exited log still present after Close: %v", err)
 	}
 }

@@ -4,11 +4,14 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/undeadindustries/sagittarius/internal/agent"
 	"github.com/undeadindustries/sagittarius/internal/config"
@@ -18,6 +21,7 @@ import (
 	"github.com/undeadindustries/sagittarius/internal/provider"
 	"github.com/undeadindustries/sagittarius/internal/session"
 	"github.com/undeadindustries/sagittarius/internal/tools"
+	"github.com/undeadindustries/sagittarius/internal/ui"
 )
 
 func withoutEnv(t *testing.T, key string) {
@@ -762,4 +766,99 @@ func TestWorktreeStubOmitsInternalJargon(t *testing.T) {
 	if !strings.Contains(stderr, "not yet implemented") {
 		t.Fatalf("runWorktreeStub expected 'not yet implemented', got: %q", stderr)
 	}
+}
+
+func TestIsSignalCanceled(t *testing.T) {
+	t.Parallel()
+
+	t.Run("active context", func(t *testing.T) {
+		t.Parallel()
+		if isSignalCanceled(context.Background()) {
+			t.Fatal("isSignalCanceled(Background) = true, want false")
+		}
+	})
+
+	t.Run("internal context.Canceled", func(t *testing.T) {
+		t.Parallel()
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		if isSignalCanceled(ctx) {
+			t.Fatal("isSignalCanceled(WithCancel) = true, want false")
+		}
+	})
+
+	t.Run("deadline exceeded", func(t *testing.T) {
+		t.Parallel()
+		ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+		defer cancel()
+		if isSignalCanceled(ctx) {
+			t.Fatal("isSignalCanceled(expired deadline) = true, want false")
+		}
+	})
+
+	t.Run("signal.NotifyContext stopped cleanly", func(t *testing.T) {
+		t.Parallel()
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+		stop()
+		if isSignalCanceled(ctx) {
+			t.Fatal("isSignalCanceled(stopped NotifyContext) = true, want false")
+		}
+	})
+
+	t.Run("signal cancel cause", func(t *testing.T) {
+		t.Parallel()
+		ctx, cancel := context.WithCancelCause(context.Background())
+		cancel(errors.New("interrupt signal received"))
+		if !isSignalCanceled(ctx) {
+			t.Fatal("isSignalCanceled(signal cause) = false, want true")
+		}
+	})
+}
+
+func TestConsumeHeadlessExitCodesOnCancelCause(t *testing.T) {
+	t.Run("json signal cancel exits 130", func(t *testing.T) {
+		ctx, cancel := context.WithCancelCause(context.Background())
+		cancel(errors.New("interrupt signal received"))
+		events := make(chan ui.StreamEvent)
+		if code := consumeHeadlessJSON(ctx, events, true); code != 130 {
+			t.Fatalf("consumeHeadlessJSON(signal) = %d, want 130", code)
+		}
+	})
+
+	t.Run("json internal cancel exits 1", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		events := make(chan ui.StreamEvent)
+		out := captureStdout(t, func() {
+			if code := consumeHeadlessJSON(ctx, events, true); code != 1 {
+				t.Fatalf("consumeHeadlessJSON(internal cancel) = %d, want 1", code)
+			}
+		})
+		if !strings.Contains(out, `"type":"error"`) {
+			t.Fatalf("expected JSON error line on internal cancel, got %q", out)
+		}
+	})
+
+	t.Run("bang text signal cancel exits 130", func(t *testing.T) {
+		ctx, cancel := context.WithCancelCause(context.Background())
+		cancel(errors.New("interrupt signal received"))
+		events := make(chan ui.StreamEvent)
+		if code := consumeHeadlessBangText(ctx, events); code != 130 {
+			t.Fatalf("consumeHeadlessBangText(signal) = %d, want 130", code)
+		}
+	})
+
+	t.Run("bang text internal cancel exits 1", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		events := make(chan ui.StreamEvent)
+		stderr := captureStderr(t, func() {
+			if code := consumeHeadlessBangText(ctx, events); code != 1 {
+				t.Fatalf("consumeHeadlessBangText(internal cancel) = %d, want 1", code)
+			}
+		})
+		if !strings.Contains(stderr, "context canceled") {
+			t.Fatalf("expected stderr error on internal cancel, got %q", stderr)
+		}
+	})
 }

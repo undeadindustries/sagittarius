@@ -1,9 +1,9 @@
 package tools
 
 import (
+	"bytes"
 	"context"
 	"fmt"
-	"strings"
 
 	"github.com/undeadindustries/sagittarius/internal/provider"
 )
@@ -70,7 +70,6 @@ func (t *readFileTool) Execute(ctx context.Context, args map[string]any) (map[st
 	if err != nil {
 		return nil, fmt.Errorf("read file: %w", err)
 	}
-	content := string(data)
 	start, hasStart, err := intArg(args, ReadFileParamStartLine)
 	if err != nil {
 		return nil, err
@@ -79,36 +78,69 @@ func (t *readFileTool) Execute(ctx context.Context, args map[string]any) (map[st
 	if err != nil {
 		return nil, err
 	}
+	var content string
 	if hasStart || hasEnd {
-		lines := strings.Split(content, "\n")
-		if hasStart && start < 1 {
-			return nil, fmt.Errorf("start_line must be >= 1")
+		sliced, err := sliceLines(data, start, hasStart, end, hasEnd)
+		if err != nil {
+			return nil, err
 		}
-		if hasEnd && end < 1 {
-			return nil, fmt.Errorf("end_line must be >= 1")
-		}
-		from := 1
-		if hasStart {
-			from = start
-		}
-		to := len(lines)
-		if hasEnd {
-			to = end
-		}
-		if from > len(lines) {
-			content = ""
-		} else {
-			if to > len(lines) {
-				to = len(lines)
-			}
-			if from > to {
-				return nil, fmt.Errorf("start_line cannot be greater than end_line")
-			}
-			content = strings.Join(lines[from-1:to], "\n")
-		}
+		content = string(sliced)
+	} else {
+		content = string(data)
 	}
 	return map[string]any{
 		"file_path": path,
 		"content":   content,
 	}, nil
+}
+
+// sliceLines extracts the 1-based inclusive [start, end] line window directly
+// from data using bytes.IndexByte so callers do not allocate a full-file string
+// or []string of every line. Semantics match strings.Split(string(data), "\n")
+// followed by strings.Join(lines[from-1:to], "\n").
+func sliceLines(data []byte, start int, hasStart bool, end int, hasEnd bool) ([]byte, error) {
+	if hasStart && start < 1 {
+		return nil, fmt.Errorf("start_line must be >= 1")
+	}
+	if hasEnd && end < 1 {
+		return nil, fmt.Errorf("end_line must be >= 1")
+	}
+	from := 1
+	if hasStart {
+		from = start
+	}
+
+	// Skip (from - 1) newlines to find the byte offset where line `from` starts.
+	startByte := 0
+	for line := 1; line < from; line++ {
+		idx := bytes.IndexByte(data[startByte:], '\n')
+		if idx < 0 {
+			// Fewer than `from` lines in data; mirrors `from > len(lines)` -> "".
+			return nil, nil
+		}
+		startByte += idx + 1
+	}
+
+	if !hasEnd {
+		return data[startByte:], nil
+	}
+	if from > end {
+		return nil, fmt.Errorf("start_line cannot be greater than end_line")
+	}
+
+	// Scan forward to the end of line `end` (stopping before the `end`-th '\n').
+	endByte := startByte
+	for line := from; line <= end; line++ {
+		idx := bytes.IndexByte(data[endByte:], '\n')
+		if idx < 0 {
+			endByte = len(data)
+			break
+		}
+		if line == end {
+			endByte += idx
+			break
+		}
+		endByte += idx + 1
+	}
+	return data[startByte:endByte], nil
 }

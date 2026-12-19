@@ -9,6 +9,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	jsonv2 "encoding/json/v2"
 	"errors"
 	"fmt"
 	"io"
@@ -110,6 +111,34 @@ var (
 		"\n" + enterpriseToolResultTagPrefix + " id=",
 		"\r\n" + enterpriseToolResultTagPrefix + " id=",
 	}
+
+	openSagittariusToolCallTagBytes           = []byte(openSagittariusToolCallTag)
+	closeSagittariusToolCallTagBytes          = []byte(closeSagittariusToolCallTag)
+	enterpriseInTagHallucinationSentinelBytes = func() [][]byte {
+		out := make([][]byte, len(enterpriseInTagHallucinationSentinels))
+		for i, s := range enterpriseInTagHallucinationSentinels {
+			out[i] = []byte(s)
+		}
+		return out
+	}()
+	// maxInTagLookback retains enough overlap before len(buf) so incremental
+	// scanning never advances past a closing tag or hallucination sentinel split
+	// across consecutive streaming deltas.
+	maxInTagLookback = func() int {
+		m := len(closeSagittariusToolCallTag)
+		for _, s := range enterpriseInTagHallucinationSentinels {
+			m = max(m, len(s))
+		}
+		return m - 1
+	}()
+
+	sseDataPrefix      = []byte("data:")
+	sseDataSpacePrefix = []byte("data: ")
+	sseDataDoneLine    = []byte("data: [DONE]")
+	sseDoneBytes       = []byte("[DONE]")
+	sseEventPrefix     = []byte("event:")
+	sseIDPrefix        = []byte("id:")
+	sseRetryPrefix     = []byte("retry:")
 
 	enterpriseSegmentRE  = regexp.MustCompile(`^[A-Za-z0-9._-]+$`)
 	enterpriseLocationRE = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]*[a-z0-9])?$`)
@@ -781,8 +810,7 @@ func DiscoverGeminiEnterpriseModels(ctx context.Context, ep *GeminiEnterpriseEnd
 
 	conn, err := ResolveGeminiEnterpriseConnection(ctx, ep)
 	if err != nil {
-		var incomplete enterpriseIncompleteConfigError
-		if errors.As(err, &incomplete) || errors.Is(err, creds.ErrAPIKeyMissing) {
+		if _, ok := errors.AsType[enterpriseIncompleteConfigError](err); ok || errors.Is(err, creds.ErrAPIKeyMissing) {
 			return defaultEnterpriseModelInfos(), nil
 		}
 		return nil, err
@@ -1865,8 +1893,12 @@ type canonicalPartDigest struct {
 }
 
 func hashEnterpriseMessages(messages []Message) string {
-	digests := make([]canonicalMessageDigest, 0, len(messages))
-	for _, m := range messages {
+	h := sha256.New()
+	_, _ = h.Write([]byte{'['})
+	for i, m := range messages {
+		if i > 0 {
+			_, _ = h.Write([]byte{','})
+		}
 		parts := make([]canonicalPartDigest, 0, len(m.Parts))
 		for _, p := range m.Parts {
 			var pd canonicalPartDigest
@@ -1887,18 +1919,18 @@ func hashEnterpriseMessages(messages []Message) string {
 			}
 			parts = append(parts, pd)
 		}
-		digests = append(digests, canonicalMessageDigest{
+		digest := canonicalMessageDigest{
 			Role:     m.Role,
 			Provider: config.NormalizeProviderID(m.Provider),
 			Parts:    parts,
-		})
+		}
+		if err := jsonv2.MarshalWrite(h, digest, json.DefaultOptionsV1()); err != nil {
+			return ""
+		}
 	}
-	raw, err := json.Marshal(digests)
-	if err != nil {
-		return ""
-	}
-	sum := sha256.Sum256(raw)
-	return hex.EncodeToString(sum[:])
+	_, _ = h.Write([]byte{']'})
+	var sum [sha256.Size]byte
+	return hex.EncodeToString(h.Sum(sum[:0]))
 }
 
 func (g *GeminiEnterpriseGenerator) streamOnce(
@@ -2262,11 +2294,11 @@ func decodeStreamAssistSSE(r io.Reader, onChunk func(streamAssistResponse) error
 	scanner.Buffer(make([]byte, 0, 64*1024), maxEnterpriseSSEScannerBytes)
 
 	var (
-		eventBuf      strings.Builder
+		eventBuf      bytes.Buffer
 		unexpectedBuf strings.Builder
 		sawData       bool
 	)
-	recordUnexpected := func(line string) {
+	recordUnexpected := func(line []byte) {
 		if unexpectedBuf.Len() >= maxEnterpriseUnexpectedPreviewBytes {
 			return
 		}
@@ -2275,51 +2307,54 @@ func decodeStreamAssistSSE(r io.Reader, onChunk func(streamAssistResponse) error
 		}
 		rem := maxEnterpriseUnexpectedPreviewBytes - unexpectedBuf.Len()
 		if rem > 0 {
-			unexpectedBuf.WriteString(truncateUTF8Bytes(line, rem))
+			unexpectedBuf.WriteString(truncateUTF8Bytes(string(line), rem))
 		}
 	}
 
 	flushEvent := func() error {
-		payload := strings.TrimSpace(eventBuf.String())
-		eventBuf.Reset()
-		if payload == "" || payload == "[DONE]" {
+		payload := bytes.TrimSpace(eventBuf.Bytes())
+		if len(payload) == 0 || bytes.Equal(payload, sseDoneBytes) {
+			eventBuf.Reset()
 			return nil
 		}
 		var chunk streamAssistResponse
-		if err := json.Unmarshal([]byte(payload), &chunk); err != nil {
+		err := json.Unmarshal(payload, &chunk)
+		eventBuf.Reset()
+		if err != nil {
 			return fmt.Errorf("decode streamAssist SSE data: %w", err)
 		}
 		return onChunk(chunk)
 	}
 
 	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
-		if line == "" {
+		line := bytes.TrimSpace(scanner.Bytes())
+		if len(line) == 0 {
 			if err := flushEvent(); err != nil {
 				return err
 			}
 			continue
 		}
-		if strings.HasPrefix(line, ":") {
+		if line[0] == ':' {
 			continue
 		}
-		if strings.HasPrefix(line, "event:") || strings.HasPrefix(line, "id:") || strings.HasPrefix(line, "retry:") {
+		if bytes.HasPrefix(line, sseEventPrefix) || bytes.HasPrefix(line, sseIDPrefix) || bytes.HasPrefix(line, sseRetryPrefix) {
 			continue
 		}
-		if !strings.HasPrefix(line, "data:") {
+		rawData, ok := bytes.CutPrefix(line, sseDataPrefix)
+		if !ok {
 			recordUnexpected(line)
 			continue
 		}
 		sawData = true
-		data := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
-		if data == "[DONE]" {
+		data := bytes.TrimSpace(rawData)
+		if bytes.Equal(data, sseDoneBytes) {
 			return flushEvent()
 		}
 		if eventBuf.Len() > 0 {
 			eventBuf.WriteByte('\n')
 		}
-		eventBuf.WriteString(data)
-		if json.Valid([]byte(eventBuf.String())) {
+		eventBuf.Write(data)
+		if json.Valid(eventBuf.Bytes()) {
 			if err := flushEvent(); err != nil {
 				return err
 			}
@@ -2365,7 +2400,10 @@ type enterpriseToolStreamFilter struct {
 	hallucinated     bool
 	inCodeFence      bool
 	notAtLineStart   bool
-	buf              string
+	buf              []byte
+	tagScanPos       int
+	tagInString      bool
+	tagEscaped       bool
 	parsedCalls      []ToolCall
 	toolCallErr      *EnterpriseToolCallError
 }
@@ -2374,6 +2412,28 @@ func newEnterpriseToolStreamFilter(tools []ToolDeclaration) enterpriseToolStream
 	return enterpriseToolStreamFilter{
 		schemas: newEnterpriseToolSchemaIndex(tools),
 	}
+}
+
+func (f *enterpriseToolStreamFilter) resetTagScan() {
+	f.tagScanPos = 0
+	f.tagInString = false
+	f.tagEscaped = false
+}
+
+func (f *enterpriseToolStreamFilter) consumeBufPrefix(n int) {
+	rem := len(f.buf) - n
+	if rem <= 0 {
+		f.buf = f.buf[:0]
+	} else {
+		copy(f.buf, f.buf[n:])
+		f.buf = f.buf[:rem]
+	}
+	f.resetTagScan()
+}
+
+func (f *enterpriseToolStreamFilter) clearBuf() {
+	f.buf = f.buf[:0]
+	f.resetTagScan()
 }
 
 func (f *enterpriseToolStreamFilter) emitPreCall(dst *strings.Builder, s string) {
@@ -2390,23 +2450,24 @@ func (f *enterpriseToolStreamFilter) push(delta string) (string, bool) {
 	if f.stopped || delta == "" {
 		return "", f.stopped
 	}
-	f.buf += delta
+	f.buf = append(f.buf, delta...)
 	var safe strings.Builder
 
 	for {
 		if f.inTag {
-			closeIdx := findClosingToolTagOutsideStrings(f.buf)
+			closeIdx, hallucIdx := f.scanInTag()
 			if closeIdx < 0 {
-				if cutIdx := findHallucinatedBoundaryOutsideStrings(f.buf); cutIdx >= 0 {
-					f.buf = f.buf[:cutIdx]
+				if hallucIdx >= 0 {
+					f.buf = f.buf[:hallucIdx]
+					f.resetTagScan()
 					f.hallucinated = true
 					f.stopped = true
 				}
 				break
 			}
-			raw := f.buf[:closeIdx]
+			raw := string(f.buf[:closeIdx])
 			if tc, parseErr := parseEnterpriseToolCallJSONWithSchema(raw, true, f.schemas); parseErr == nil {
-				f.buf = f.buf[closeIdx+len(closeSagittariusToolCallTag):]
+				f.consumeBufPrefix(closeIdx + len(closeSagittariusToolCallTag))
 				f.inTag = false
 				f.parsedCalls = append(f.parsedCalls, tc)
 				f.sawValidToolCall = true
@@ -2417,8 +2478,12 @@ func (f *enterpriseToolStreamFilter) push(delta string) (string, bool) {
 				// wait until EOF so finish() can split on the real outer closing tag
 				// via LastIndex or report Truncated=true.
 				if !strings.HasSuffix(stripEnterpriseToolFence(raw), "}") {
-					if cutIdx := findHallucinatedBoundaryOutsideStrings(f.buf); cutIdx >= 0 {
-						f.buf = f.buf[:cutIdx]
+					if hallucIdx < 0 {
+						hallucIdx = findHallucinatedBoundaryOutsideStrings(f.buf)
+					}
+					if hallucIdx >= 0 {
+						f.buf = f.buf[:hallucIdx]
+						f.resetTagScan()
 						f.hallucinated = true
 						f.stopped = true
 					}
@@ -2430,16 +2495,16 @@ func (f *enterpriseToolStreamFilter) push(delta string) (string, bool) {
 					Cause:     parseErr,
 				}
 				f.parsedCalls = nil
-				f.buf = ""
+				f.clearBuf()
 				f.inTag = false
 				f.stopped = true
 				break
 			} else if !f.sawValidToolCall {
-				f.buf = f.buf[closeIdx+len(closeSagittariusToolCallTag):]
+				f.consumeBufPrefix(closeIdx + len(closeSagittariusToolCallTag))
 				f.inTag = false
 				f.emitPreCall(&safe, openSagittariusToolCallTag+raw+closeSagittariusToolCallTag)
 			} else {
-				f.buf = f.buf[closeIdx+len(closeSagittariusToolCallTag):]
+				f.consumeBufPrefix(closeIdx + len(closeSagittariusToolCallTag))
 				f.inTag = false
 				f.hallucinated = true
 			}
@@ -2447,50 +2512,51 @@ func (f *enterpriseToolStreamFilter) push(delta string) (string, bool) {
 		}
 
 		if f.sawValidToolCall {
-			openIdx := strings.Index(f.buf, openSagittariusToolCallTag)
+			openIdx := bytes.Index(f.buf, openSagittariusToolCallTagBytes)
 			if openIdx >= 0 {
-				gap := f.buf[:openIdx]
+				gap := string(f.buf[:openIdx])
 				if detectPostCallHallucination(gap) {
-					f.buf = ""
+					f.clearBuf()
 					f.hallucinated = true
 					f.stopped = true
 					break
 				}
-				f.buf = f.buf[openIdx+len(openSagittariusToolCallTag):]
+				f.consumeBufPrefix(openIdx + len(openSagittariusToolCallTag))
 				f.inTag = true
 				continue
 			}
-			if detectPostCallHallucination(f.buf) {
-				f.buf = ""
+			if detectPostCallHallucination(string(f.buf)) {
+				f.clearBuf()
 				f.hallucinated = true
 				f.stopped = true
 			}
 			break
 		}
 
-		openIdx := strings.Index(f.buf, openSagittariusToolCallTag)
-		hallucIdx := findPreCallHallucinationOutsideCodeFence(f.buf, f.inCodeFence, !f.notAtLineStart)
+		bufStr := string(f.buf)
+		openIdx := bytes.Index(f.buf, openSagittariusToolCallTagBytes)
+		hallucIdx := findPreCallHallucinationOutsideCodeFence(bufStr, f.inCodeFence, !f.notAtLineStart)
 
 		if hallucIdx >= 0 && (openIdx < 0 || hallucIdx < openIdx) {
-			prefix := strings.TrimRight(f.buf[:hallucIdx], " \t\r\n")
+			prefix := strings.TrimRight(bufStr[:hallucIdx], " \t\r\n")
 			f.emitPreCall(&safe, prefix)
-			f.buf = ""
+			f.clearBuf()
 			f.hallucinated = true
 			f.stopped = true
 			break
 		}
 		if openIdx >= 0 {
-			f.emitPreCall(&safe, f.buf[:openIdx])
-			f.buf = f.buf[openIdx+len(openSagittariusToolCallTag):]
+			f.emitPreCall(&safe, bufStr[:openIdx])
+			f.consumeBufPrefix(openIdx + len(openSagittariusToolCallTag))
 			f.inTag = true
 			continue
 		}
 
-		keep := longestPreCallHoldback(f.buf, f.inCodeFence, !f.notAtLineStart)
+		keep := longestPreCallHoldback(bufStr, f.inCodeFence, !f.notAtLineStart)
 		emitLen := len(f.buf) - keep
 		if emitLen > 0 {
-			f.emitPreCall(&safe, f.buf[:emitLen])
-			f.buf = f.buf[emitLen:]
+			f.emitPreCall(&safe, bufStr[:emitLen])
+			f.consumeBufPrefix(emitLen)
 		}
 		break
 	}
@@ -2498,11 +2564,31 @@ func (f *enterpriseToolStreamFilter) push(delta string) (string, bool) {
 	return safe.String(), f.stopped
 }
 
-func findClosingToolTagOutsideStrings(buf string) int {
-	inString := false
-	escaped := false
-	tagLen := len(closeSagittariusToolCallTag)
-	for i := 0; i < len(buf); i++ {
+// scanInTag incrementally scans f.buf from the committed quote-parity cursor
+// (tagScanPos, tagInString, tagEscaped) for either </sagittarius_tool_call> or
+// a hallucinated turn boundary outside JSON string literals. When neither is
+// found it advances the cursor up to len(buf)-maxInTagLookback so subsequent
+// streaming chunks stay O(len(delta)) while still catching split boundaries.
+func (f *enterpriseToolStreamFilter) scanInTag() (closeIdx, hallucIdx int) {
+	hallucIdx = -1
+	buf := f.buf
+	n := len(buf)
+	if n == 0 || f.tagScanPos >= n {
+		return -1, -1
+	}
+
+	commitAt := max(n-maxInTagLookback, f.tagScanPos)
+	inString := f.tagInString
+	escaped := f.tagEscaped
+	newScanPos, newInString, newEscaped := f.tagScanPos, inString, escaped
+	committed := false
+	tagLen := len(closeSagittariusToolCallTagBytes)
+
+	for i := f.tagScanPos; i < n; i++ {
+		if !committed && i == commitAt {
+			newScanPos, newInString, newEscaped = i, inString, escaped
+			committed = true
+		}
 		ch := buf[i]
 		if inString {
 			if escaped {
@@ -2522,17 +2608,31 @@ func findClosingToolTagOutsideStrings(buf string) int {
 			inString = true
 			continue
 		}
-		if ch == '<' && i+tagLen <= len(buf) && buf[i:i+tagLen] == closeSagittariusToolCallTag {
-			return i
+		if ch == '<' && i+tagLen <= n && bytes.Equal(buf[i:i+tagLen], closeSagittariusToolCallTagBytes) {
+			return i, hallucIdx
+		}
+		if (ch == '\n' || ch == '\r') && hallucIdx < 0 {
+			for _, sentinel := range enterpriseInTagHallucinationSentinelBytes {
+				if bytes.HasPrefix(buf[i:], sentinel) {
+					hallucIdx = i
+					break
+				}
+			}
 		}
 	}
-	return -1
+
+	if hallucIdx < 0 && committed {
+		f.tagScanPos = newScanPos
+		f.tagInString = newInString
+		f.tagEscaped = newEscaped
+	}
+	return -1, hallucIdx
 }
 
 // findHallucinatedBoundaryOutsideStrings detects a fabricated [User] or
 // <sagittarius_tool_result id=...> boundary appended after an unclosed
 // <sagittarius_tool_call> tag outside JSON string literals.
-func findHallucinatedBoundaryOutsideStrings(buf string) int {
+func findHallucinatedBoundaryOutsideStrings(buf []byte) int {
 	inString := false
 	escaped := false
 	for i := 0; i < len(buf); i++ {
@@ -2556,8 +2656,8 @@ func findHallucinatedBoundaryOutsideStrings(buf string) int {
 			continue
 		}
 		if ch == '\n' || ch == '\r' {
-			for _, sentinel := range enterpriseInTagHallucinationSentinels {
-				if strings.HasPrefix(buf[i:], sentinel) {
+			for _, sentinel := range enterpriseInTagHallucinationSentinelBytes {
+				if bytes.HasPrefix(buf[i:], sentinel) {
 					return i
 				}
 			}
@@ -2568,17 +2668,19 @@ func findHallucinatedBoundaryOutsideStrings(buf string) int {
 
 func (f *enterpriseToolStreamFilter) finish() (string, []ToolCall, bool, *EnterpriseToolCallError) {
 	if f.toolCallErr != nil {
-		f.buf = ""
+		f.clearBuf()
 		f.inTag = false
 		return "", nil, false, f.toolCallErr
 	}
+	buf := string(f.buf)
+	f.clearBuf()
+
 	var trailing string
 	for f.inTag {
 		// Odd-quote recovery: if an odd number of unescaped '"' inside a string
-		// caused findClosingToolTagOutsideStrings to miss </sagittarius_tool_call>,
+		// caused scanInTag to miss </sagittarius_tool_call>,
 		// split on the genuine outer closing tag so closed-tag repair can run.
-		if raw, rest, found := splitClosedTagAtEOF(f.buf); found {
-			f.buf = rest
+		if raw, rest, found := splitClosedTagAtEOF(buf); found {
 			f.inTag = false
 			if tc, parseErr := parseEnterpriseToolCallJSONWithSchema(raw, true, f.schemas); parseErr == nil {
 				f.parsedCalls = append(f.parsedCalls, tc)
@@ -2586,14 +2688,14 @@ func (f *enterpriseToolStreamFilter) finish() (string, []ToolCall, bool, *Enterp
 				trimmed := strings.TrimSpace(rest)
 				if strings.HasPrefix(trimmed, openSagittariusToolCallTag) {
 					openIdx := strings.Index(rest, openSagittariusToolCallTag)
-					f.buf = rest[openIdx+len(openSagittariusToolCallTag):]
+					buf = rest[openIdx+len(openSagittariusToolCallTag):]
 					f.inTag = true
 					continue
 				}
 				if trimmed != "" {
 					f.hallucinated = true
 				}
-				f.buf = ""
+				buf = ""
 				break
 			} else if looksLikeAttemptedToolCallJSON(raw) {
 				f.toolCallErr = &EnterpriseToolCallError{
@@ -2602,15 +2704,14 @@ func (f *enterpriseToolStreamFilter) finish() (string, []ToolCall, bool, *Enterp
 					Cause:     parseErr,
 				}
 				f.parsedCalls = nil
-				f.buf = ""
 				return "", nil, false, f.toolCallErr
 			} else if !f.sawValidToolCall && !f.stopped {
 				trailing = openSagittariusToolCallTag + raw + closeSagittariusToolCallTag + rest
-				f.buf = ""
+				buf = ""
 				break
 			} else {
 				f.hallucinated = true
-				f.buf = ""
+				buf = ""
 				break
 			}
 		}
@@ -2618,43 +2719,41 @@ func (f *enterpriseToolStreamFilter) finish() (string, []ToolCall, bool, *Enterp
 		// Truly unclosed tag at EOF: allow ONLY strictly valid RFC 8259 JSON
 		// (closed=false disables jsonrepair/quote-repair so a cut-off write_file
 		// can never be auto-closed and write half a file to disk).
-		if tc, parseErr := parseEnterpriseToolCallJSONWithSchema(f.buf, false, f.schemas); parseErr == nil {
+		if tc, parseErr := parseEnterpriseToolCallJSONWithSchema(buf, false, f.schemas); parseErr == nil {
 			f.parsedCalls = append(f.parsedCalls, tc)
 			f.sawValidToolCall = true
-		} else if looksLikeAttemptedToolCallJSON(f.buf) {
+		} else if looksLikeAttemptedToolCallJSON(buf) {
 			if f.stopped && f.sawValidToolCall {
 				// Already cut short due to a hallucinated continuation after at
 				// least one valid tool call: keep the valid calls and reset chain.
 				f.hallucinated = true
 			} else {
 				f.toolCallErr = &EnterpriseToolCallError{
-					ToolName:  extractAttemptedToolName(f.buf),
+					ToolName:  extractAttemptedToolName(buf),
 					Truncated: true,
 					Cause:     parseErr,
 				}
 				f.parsedCalls = nil
-				f.buf = ""
 				f.inTag = false
 				return "", nil, false, f.toolCallErr
 			}
 		} else if !f.sawValidToolCall && !f.stopped {
-			trailing = openSagittariusToolCallTag + f.buf
-		} else if strings.TrimSpace(f.buf) != "" {
+			trailing = openSagittariusToolCallTag + buf
+		} else if strings.TrimSpace(buf) != "" {
 			f.hallucinated = true
 		}
-		f.buf = ""
+		buf = ""
 		f.inTag = false
 	}
 
-	if f.buf != "" {
+	if buf != "" {
 		if f.sawValidToolCall {
-			if strings.TrimSpace(f.buf) != "" {
+			if strings.TrimSpace(buf) != "" {
 				f.hallucinated = true
 			}
 		} else if !f.stopped {
-			trailing = f.buf
+			trailing = buf
 		}
-		f.buf = ""
 	}
 	return trailing, f.parsedCalls, f.hallucinated, nil
 }

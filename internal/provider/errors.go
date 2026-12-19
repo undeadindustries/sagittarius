@@ -76,8 +76,7 @@ func OverflowTokens(err error) (actual, limit int, ok bool) {
 	if err == nil {
 		return 0, 0, false
 	}
-	var overErr *ContextOverflowError
-	if errors.As(err, &overErr) && overErr != nil && (overErr.Actual > 0 || overErr.Limit > 0) {
+	if overErr, ok := errors.AsType[*ContextOverflowError](err); ok && overErr != nil && (overErr.Actual > 0 || overErr.Limit > 0) {
 		return overErr.Actual, overErr.Limit, true
 	}
 	actual, limit = parseOverflowTokens(err.Error())
@@ -204,8 +203,7 @@ func MapAPIError(err error) error {
 		return nil
 	}
 
-	var apiErr genai.APIError
-	if errors.As(err, &apiErr) {
+	if apiErr, ok := errors.AsType[genai.APIError](err); ok {
 		return mapAPIError(apiErr)
 	}
 

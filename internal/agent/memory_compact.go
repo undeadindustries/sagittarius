@@ -257,7 +257,7 @@ func parseCompactModelOutput(raw string, before []memoryLine) ([]memoryLine, err
 	}
 
 	var out []memoryLine
-	for _, line := range strings.Split(raw, "\n") {
+	for line := range strings.SplitSeq(raw, "\n") {
 		trimmed := strings.TrimSpace(line)
 		if trimmed == "" || !compactLineIsEntry(trimmed) {
 			continue

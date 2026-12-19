@@ -6,6 +6,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"os"
 	"os/signal"
@@ -96,7 +97,43 @@ Flags:
   --when-idle       wait for in-flight turns to finish before stopping`)
 }
 
+// configureDaemonLogging routes daemon structured logs to
+// ~/.sagittarius/logs/daemon.log. Interactive foreground runs fan out to both
+// stderr and daemon.log via slog.NewMultiHandler; auto-spawned runs already
+// have stderr redirected to daemon.log, so they write only via fileHandler to
+// avoid duplicating every log line.
+func configureDaemonLogging() func() error {
+	opts := &slog.HandlerOptions{Level: slog.LevelInfo}
+	var logFile *os.File
+	if dir, err := storage.EnsureGlobalHome(); err == nil {
+		logsDir := filepath.Join(dir, "logs")
+		if mkErr := os.MkdirAll(logsDir, 0o700); mkErr == nil {
+			if f, openErr := os.OpenFile(filepath.Join(logsDir, "daemon.log"),
+				os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600); openErr == nil {
+				logFile = f
+			}
+		}
+	}
+	interactive := os.Getenv(client.DaemonAutoSpawnedEnv) == ""
+	switch {
+	case logFile != nil && interactive:
+		stderrHandler := slog.NewTextHandler(os.Stderr, opts)
+		fileHandler := slog.NewTextHandler(logFile, opts)
+		slog.SetDefault(slog.New(slog.NewMultiHandler(stderrHandler, fileHandler)))
+		return logFile.Close
+	case logFile != nil:
+		slog.SetDefault(slog.New(slog.NewTextHandler(logFile, opts)))
+		return logFile.Close
+	default:
+		slog.SetDefault(slog.New(slog.NewTextHandler(os.Stderr, opts)))
+		return func() error { return nil }
+	}
+}
+
 func runDaemonForeground(sockPath string) int {
+	closeLog := configureDaemonLogging()
+	defer func() { _ = closeLog() }()
+
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
 

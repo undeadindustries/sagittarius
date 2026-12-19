@@ -17,8 +17,8 @@ func VerifySHA256(path, checksumsPath, assetName string) error {
 	}
 
 	expected := ""
-	lines := strings.Split(string(content), "\n")
-	for _, line := range lines {
+	lines := strings.SplitSeq(string(content), "\n")
+	for line := range lines {
 		parts := strings.Fields(line)
 		if len(parts) == 2 && parts[1] == assetName {
 			expected = parts[0]

@@ -1238,8 +1238,7 @@ func mapTermServiceErr(err error) error {
 	if err == nil {
 		return nil
 	}
-	var rpcErr *jsonrpc.RPCError
-	if errors.As(err, &rpcErr) {
+	if _, ok := errors.AsType[*jsonrpc.RPCError](err); ok {
 		return err
 	}
 	switch {

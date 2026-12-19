@@ -295,12 +295,11 @@ func (m *editorLSPManager) Start(ctx context.Context, spec editorLSPSpawn) (*edi
 	}
 	m.byID[sess.id] = sess
 	m.byKey[spec.key] = sess
-	// Count the session goroutines while holding m.mu and before the
-	// session becomes visible to CloseAll, so its wg.Wait can never race an
-	// Add from zero.
-	m.wg.Add(sess.goroutineCount())
+	// Spawn the session goroutines while holding m.mu and before the session
+	// becomes visible to CloseAll, so its wg.Wait can never race a Go from zero.
+	sess.startLoopsLocked()
 	m.mu.Unlock()
-	sess.run()
+	sess.noteDocs(sess.filter.OpenDocs())
 	return sess, nil
 }
 
@@ -485,42 +484,23 @@ func (s *editorLSPSession) discard() {
 	}
 }
 
-// goroutineCount is the number of manager-tracked goroutines run starts.
-func (s *editorLSPSession) goroutineCount() int {
-	if s.hostDone != nil {
-		return 4
-	}
-	return 3
-}
-
-// run starts the session goroutines and arms the idle timer (a server that
-// never receives a didOpen should not live until the connection drops). The
-// caller has already added goroutineCount to the manager WaitGroup.
-func (s *editorLSPSession) run() {
+// startLoopsLocked starts the session goroutines tracked by the manager's
+// WaitGroup. Caller must hold s.mgr.mu so WaitGroup.Go never races CloseAll's
+// WaitGroup.Wait.
+func (s *editorLSPSession) startLoopsLocked() {
 	m := s.mgr
-	go func() {
-		defer m.wg.Done()
-		s.writeLoop()
-	}()
-	go func() {
-		defer m.wg.Done()
-		s.readLoop()
-	}()
-	go func() {
-		defer m.wg.Done()
-		s.pump.run(m.ctx)
-	}()
+	m.wg.Go(s.writeLoop)
+	m.wg.Go(s.readLoop)
+	m.wg.Go(func() { s.pump.run(m.ctx) })
 	if s.hostDone != nil {
-		go func() {
-			defer m.wg.Done()
+		m.wg.Go(func() {
 			select {
 			case <-s.hostDone:
 				s.terminate(protocol.LSPExitDisconnected, "remote host connection lost", false, true)
 			case <-s.stopCh:
 			}
-		}()
+		})
 	}
-	s.noteDocs(s.filter.OpenDocs())
 }
 
 func (s *editorLSPSession) touch(now time.Time) {
@@ -944,8 +924,7 @@ func (p *lspEventPump) send(ctx context.Context, raw json.RawMessage) {
 	}
 	// Producers size-check events before queueing, so a frame-size error
 	// here is a backstop for an encoding mismatch, not an expected path.
-	var rpcErr *jsonrpc.RPCError
-	if errors.As(err, &rpcErr) && rpcErr.Code == jsonrpc.ErrFrameTooLarge && p.onOverflow != nil {
+	if rpcErr, ok := errors.AsType[*jsonrpc.RPCError](err); ok && rpcErr.Code == jsonrpc.ErrFrameTooLarge && p.onOverflow != nil {
 		p.onOverflow()
 	}
 	// Any other error means the connection is closing; StopConn reaps the

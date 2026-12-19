@@ -282,7 +282,7 @@ func resolveControlSocketPattern(explicitDir string) string {
 			}
 		}
 	}
-	uid := os.Getuid()
+	uid := os.Geteuid()
 	fallbackDir := filepath.Join("/tmp", fmt.Sprintf("sag-ssh-%d", uid))
 	cand := filepath.Join(fallbackDir, "cm-%C")
 	if len(cand) > maxControlPathPatternLen {
@@ -292,7 +292,7 @@ func resolveControlSocketPattern(explicitDir string) string {
 		return ""
 	}
 	info, err := os.Lstat(fallbackDir)
-	if err != nil || !info.IsDir() || info.Mode().Perm() != 0o700 {
+	if err != nil || !info.IsDir() || info.Mode().Perm() != 0o700 || !isOwnedByCurrentUser(info) {
 		return ""
 	}
 	return cand

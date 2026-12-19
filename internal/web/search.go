@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -12,6 +13,57 @@ import (
 
 	"golang.org/x/net/html"
 )
+
+const defaultBraveEndpoint = "https://api.search.brave.com/res/v1/web/search"
+
+var braveHTTPClient = newBraveHTTPClient(safeHTTPClient)
+
+func newBraveHTTPClient(base *http.Client) *http.Client {
+	c := *base
+	c.CheckRedirect = braveCheckRedirect
+	return &c
+}
+
+// braveCheckRedirect refuses cross-origin redirects and strips
+// X-Subscription-Token so a redirect to another host or scheme downgrade can
+// never leak the Brave API key.
+func braveCheckRedirect(req *http.Request, via []*http.Request) error {
+	if len(via) >= 10 {
+		return errors.New("stopped after 10 redirects")
+	}
+	if len(via) > 0 && !sameOrigin(via[0].URL, req.URL) {
+		req.Header.Del("X-Subscription-Token")
+		return fmt.Errorf("refusing cross-origin redirect from %s to %s", via[0].URL.Host, req.URL.Host)
+	}
+	return nil
+}
+
+func sameOrigin(a, b *url.URL) bool {
+	if a == nil || b == nil {
+		return false
+	}
+	if !strings.EqualFold(a.Scheme, b.Scheme) {
+		return false
+	}
+	if !strings.EqualFold(a.Hostname(), b.Hostname()) {
+		return false
+	}
+	return effectivePort(a) == effectivePort(b)
+}
+
+func effectivePort(u *url.URL) string {
+	if p := u.Port(); p != "" {
+		return p
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "http":
+		return "80"
+	case "https":
+		return "443"
+	default:
+		return ""
+	}
+}
 
 // MaxSearchHits is the maximum number of search results returned by backends.
 const MaxSearchHits = 8
@@ -87,6 +139,10 @@ func parseBraveResponse(body []byte) ([]SearchResult, error) {
 
 // SearchBrave performs an organic web search using the Brave Search API.
 func SearchBrave(ctx context.Context, query, apiKey string) ([]SearchResult, error) {
+	return searchBraveWith(ctx, braveHTTPClient, defaultBraveEndpoint, query, apiKey)
+}
+
+func searchBraveWith(ctx context.Context, client *http.Client, endpointURL, query, apiKey string) ([]SearchResult, error) {
 	query = strings.TrimSpace(query)
 	if query == "" {
 		return nil, fmt.Errorf("query cannot be empty")
@@ -96,7 +152,7 @@ func SearchBrave(ctx context.Context, query, apiKey string) ([]SearchResult, err
 		return nil, fmt.Errorf("brave api key cannot be empty")
 	}
 
-	endpoint, err := url.Parse("https://api.search.brave.com/res/v1/web/search")
+	endpoint, err := url.Parse(endpointURL)
 	if err != nil {
 		return nil, err
 	}
@@ -113,7 +169,7 @@ func SearchBrave(ctx context.Context, query, apiKey string) ([]SearchResult, err
 	req.Header.Set("X-Subscription-Token", apiKey)
 	req.Header.Set("User-Agent", "SagittariusBot/1.0 (+https://github.com/undeadindustries/sagittarius)")
 
-	resp, err := safeHTTPClient.Do(req)
+	resp, err := client.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("brave search request failed: %w", err)
 	}
@@ -181,7 +237,7 @@ func getAttr(n *html.Node, key string) string {
 
 func hasClass(n *html.Node, className string) bool {
 	classAttr := getAttr(n, "class")
-	for _, c := range strings.Fields(classAttr) {
+	for c := range strings.FieldsSeq(classAttr) {
 		if c == className {
 			return true
 		}

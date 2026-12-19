@@ -7,7 +7,6 @@ import (
 	"log/slog"
 	"regexp"
 	"slices"
-	"sort"
 	"strconv"
 	"strings"
 )
@@ -757,7 +756,7 @@ func MapAnthropicSseEvent(event AnthropicSseEvent, state *AnthropicSseMapperStat
 
 		// Flush any unstopped tool_use block defensively.
 		var extraCalls []ToolCall
-		sort.Ints(state.order)
+		slices.Sort(state.order)
 		modelParts := make([]Part, 0, len(state.order))
 		for _, idx := range state.order {
 			blk := state.blocks[idx]

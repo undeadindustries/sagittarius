@@ -20,15 +20,15 @@ func TestMergeSagittarius_ProjectScopedSections(t *testing.T) {
 	}{
 		{
 			name:    "readOnly project wins",
-			global:  &SagittariusSettings{ReadOnly: boolPtr(false)},
-			project: &SagittariusSettings{ReadOnly: boolPtr(true)},
-			want:    &SagittariusSettings{ReadOnly: boolPtr(true)},
+			global:  &SagittariusSettings{ReadOnly: new(false)},
+			project: &SagittariusSettings{ReadOnly: new(true)},
+			want:    &SagittariusSettings{ReadOnly: new(true)},
 		},
 		{
 			name:    "readOnly inherits global when project unset",
-			global:  &SagittariusSettings{ReadOnly: boolPtr(true)},
+			global:  &SagittariusSettings{ReadOnly: new(true)},
 			project: &SagittariusSettings{},
-			want:    &SagittariusSettings{ReadOnly: boolPtr(true)},
+			want:    &SagittariusSettings{ReadOnly: new(true)},
 		},
 		{
 			name:    "compression model project wins",
@@ -57,11 +57,11 @@ func TestMergeSagittarius_ProjectScopedSections(t *testing.T) {
 		{
 			name: "goal field-level overlay",
 			global: &SagittariusSettings{Goal: &SagittariusGoalConfig{
-				MaxTurns: intPtr(25), EvaluatorTimeout: intPtr(120), DefaultBudget: intPtr(1000),
+				MaxTurns: new(25), EvaluatorTimeout: new(120), DefaultBudget: new(1000),
 			}},
-			project: &SagittariusSettings{Goal: &SagittariusGoalConfig{DefaultBudget: intPtr(5000)}},
+			project: &SagittariusSettings{Goal: &SagittariusGoalConfig{DefaultBudget: new(5000)}},
 			want: &SagittariusSettings{Goal: &SagittariusGoalConfig{
-				MaxTurns: intPtr(25), EvaluatorTimeout: intPtr(120), DefaultBudget: intPtr(5000),
+				MaxTurns: new(25), EvaluatorTimeout: new(120), DefaultBudget: new(5000),
 			}},
 		},
 		{
@@ -77,35 +77,35 @@ func TestMergeSagittarius_ProjectScopedSections(t *testing.T) {
 			global: &SagittariusSettings{Goal: &SagittariusGoalConfig{
 				EvaluatorProvider: "openrouter", EvaluatorModel: "g-model",
 			}},
-			project: &SagittariusSettings{Goal: &SagittariusGoalConfig{MaxTurns: intPtr(5)}},
+			project: &SagittariusSettings{Goal: &SagittariusGoalConfig{MaxTurns: new(5)}},
 			want: &SagittariusSettings{Goal: &SagittariusGoalConfig{
-				EvaluatorProvider: "openrouter", EvaluatorModel: "g-model", MaxTurns: intPtr(5),
+				EvaluatorProvider: "openrouter", EvaluatorModel: "g-model", MaxTurns: new(5),
 			}},
 		},
 		{
 			name: "grill field-level overlay",
 			global: &SagittariusSettings{Grill: &SagittariusGrillConfig{
-				SpecDir: "docs/specs", MaxQuestions: intPtr(20), Recommend: boolPtr(true),
+				SpecDir: "docs/specs", MaxQuestions: new(20), Recommend: new(true),
 			}},
 			project: &SagittariusSettings{Grill: &SagittariusGrillConfig{
-				SpecDir: "docs/custom", Recommend: boolPtr(false),
+				SpecDir: "docs/custom", Recommend: new(false),
 			}},
 			want: &SagittariusSettings{Grill: &SagittariusGrillConfig{
-				SpecDir: "docs/custom", MaxQuestions: intPtr(20), Recommend: boolPtr(false),
+				SpecDir: "docs/custom", MaxQuestions: new(20), Recommend: new(false),
 			}},
 		},
 		{
 			name: "web field-level overlay",
 			global: &SagittariusSettings{Web: &SagittariusWebConfig{
-				SearchEnabled: boolPtr(true), FetchEnabled: boolPtr(true),
-				UtilityModel: "g-util", MaxFetchBytes: intPtr(1024),
+				SearchEnabled: new(true), FetchEnabled: new(true),
+				UtilityModel: "g-util", MaxFetchBytes: new(1024),
 			}},
 			project: &SagittariusSettings{Web: &SagittariusWebConfig{
-				FetchEnabled: boolPtr(false), DirectWebFetch: boolPtr(true),
+				FetchEnabled: new(false), DirectWebFetch: new(true),
 			}},
 			want: &SagittariusSettings{Web: &SagittariusWebConfig{
-				SearchEnabled: boolPtr(true), FetchEnabled: boolPtr(false), DirectWebFetch: boolPtr(true),
-				UtilityModel: "g-util", MaxFetchBytes: intPtr(1024),
+				SearchEnabled: new(true), FetchEnabled: new(false), DirectWebFetch: new(true),
+				UtilityModel: "g-util", MaxFetchBytes: new(1024),
 			}},
 		},
 	}
@@ -127,12 +127,12 @@ func TestMergeSagittarius_ProjectWebReachesResolvers(t *testing.T) {
 	t.Parallel()
 
 	global := &Settings{Sagittarius: &SagittariusSettings{
-		Web:      &SagittariusWebConfig{FetchEnabled: boolPtr(true)},
-		ReadOnly: boolPtr(false),
+		Web:      &SagittariusWebConfig{FetchEnabled: new(true)},
+		ReadOnly: new(false),
 	}}
 	project := &Settings{Sagittarius: &SagittariusSettings{
-		Web:      &SagittariusWebConfig{FetchEnabled: boolPtr(false)},
-		ReadOnly: boolPtr(true),
+		Web:      &SagittariusWebConfig{FetchEnabled: new(false)},
+		ReadOnly: new(true),
 	}}
 	merged := mergeSettings(global, project)
 	if WebFetchEnabled(merged, nil) {
@@ -148,8 +148,8 @@ func TestMergeSagittarius_ProjectWebReachesResolvers(t *testing.T) {
 func TestMergeSagittarius_DoesNotMutateInputs(t *testing.T) {
 	t.Parallel()
 
-	global := &SagittariusSettings{Web: &SagittariusWebConfig{FetchEnabled: boolPtr(true)}}
-	project := &SagittariusSettings{Web: &SagittariusWebConfig{SearchEnabled: boolPtr(false)}}
+	global := &SagittariusSettings{Web: &SagittariusWebConfig{FetchEnabled: new(true)}}
+	project := &SagittariusSettings{Web: &SagittariusWebConfig{SearchEnabled: new(false)}}
 	_ = mergeSagittarius(global, project)
 	if global.Web.SearchEnabled != nil {
 		t.Fatal("global.Web.SearchEnabled mutated by merge")

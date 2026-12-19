@@ -62,9 +62,11 @@ type Manager struct {
 	// One reaper goroutine watches every tracked PID, started lazily on the
 	// first Register and cancelled by Close — replacing the previous
 	// goroutine-per-PID pollers that never shut down on session teardown.
-	ctx  context.Context
-	stop context.CancelFunc
-	once sync.Once
+	ctx    context.Context
+	stop   context.CancelFunc
+	once   sync.Once
+	reapWG sync.WaitGroup
+	closed bool
 }
 
 // NewManager creates a new background process manager backed by local OS primitives.
@@ -110,14 +112,17 @@ func (m *Manager) Register(pid, pgid int, command, logPath string) {
 	}
 	m.processes[pid] = p
 	m.ordered = append(m.ordered, pid)
+	if !m.closed {
+		m.ensureReaperLocked()
+	}
 	m.mu.Unlock()
-
-	m.ensureReaper()
 }
 
-// ensureReaper starts the single reaper goroutine exactly once.
-func (m *Manager) ensureReaper() {
-	m.once.Do(func() { go m.reapLoop() })
+// ensureReaperLocked starts the single reaper goroutine exactly once.
+// Caller must hold m.mu and verify !m.closed so WaitGroup.Go never races with
+// Close's WaitGroup.Wait.
+func (m *Manager) ensureReaperLocked() {
+	m.once.Do(func() { m.reapWG.Go(m.reapLoop) })
 }
 
 // reapLoop polls all tracked PIDs until the manager is closed. A single
@@ -216,9 +221,15 @@ func (p *Process) markExited() {
 // staleArtifactAge. Safe to call multiple times; tracked process records
 // remain readable after close.
 func (m *Manager) Close() error {
-	if m.stop != nil {
-		m.stop()
+	m.mu.Lock()
+	m.closed = true
+	stop := m.stop
+	m.mu.Unlock()
+	if stop != nil {
+		stop()
 	}
+	m.reapWG.Wait()
+
 	var paths []string
 	m.mu.Lock()
 	for pid, p := range m.processes {

@@ -666,6 +666,9 @@ func runRemoteTest(args []string) int {
 		ClientVersion: version.Version,
 		BatchMode:     !isTTY,
 	})
+	if probeErr != nil && isSignalCanceled(ctx) {
+		return 130
+	}
 	if *jsonOut {
 		b, _ := json.MarshalIndent(res, "", "  ")
 		fmt.Println(string(b))
@@ -735,6 +738,9 @@ func runRemoteProvision(args []string) int {
 		BatchMode:     !isTTY,
 	})
 	if err != nil {
+		if isSignalCanceled(ctx) {
+			return 130
+		}
 		fmt.Fprintln(os.Stderr, "sagittarius remote provision:", err)
 		return 1
 	}
@@ -766,6 +772,9 @@ func runRemoteProvision(args []string) int {
 		BatchMode:           !isTTY,
 	})
 	if err != nil {
+		if isSignalCanceled(ctx) {
+			return 130
+		}
 		fmt.Fprintln(os.Stderr, "sagittarius remote provision:", err)
 		return 1
 	}
@@ -1298,6 +1307,9 @@ func runBrainRemoteSlash(command string, opts runnerOptions) int {
 		return 1
 	}
 	if err := runCLIRemoteBinaryCheck(ctx, *opts.sshTarget, opts.proxyBinary, false); err != nil {
+		if isSignalCanceled(ctx) {
+			return 130
+		}
 		writeStartupError(err)
 		return 1
 	}
@@ -1309,6 +1321,9 @@ func runBrainRemoteSlash(command string, opts runnerOptions) int {
 		BatchMode:     true,
 	})
 	if err != nil {
+		if isSignalCanceled(ctx) {
+			return 130
+		}
 		writeStartupError(err)
 		return 1
 	}
@@ -1319,6 +1334,9 @@ func runBrainRemoteSlash(command string, opts runnerOptions) int {
 
 	handle, err := openBrainRemoteSessionHandle(ctx, cli, opts.sshTarget.Workspace.Root, opts)
 	if err != nil {
+		if isSignalCanceled(ctx) {
+			return 130
+		}
 		writeStartupError(err)
 		return 1
 	}
@@ -1333,6 +1351,9 @@ func runBrainRemoteSlash(command string, opts runnerOptions) int {
 		Args:      strings.TrimSpace(strings.TrimPrefix(trimmed, fields[0])),
 	})
 	if err != nil {
+		if isSignalCanceled(ctx) {
+			return 130
+		}
 		fmt.Fprintln(os.Stderr, err.Error())
 		return 1
 	}

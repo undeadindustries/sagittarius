@@ -786,7 +786,7 @@ func validateHotExitRelPath(relPath string) error {
 	if strings.HasSuffix(relPath, "/") {
 		return errors.New("hot exit relative path must not end with a slash")
 	}
-	for _, seg := range strings.Split(relPath, "/") {
+	for seg := range strings.SplitSeq(relPath, "/") {
 		if seg == "" || seg == "." || seg == ".." {
 			return fmt.Errorf("hot exit relative path %q contains invalid segment %q", relPath, seg)
 		}

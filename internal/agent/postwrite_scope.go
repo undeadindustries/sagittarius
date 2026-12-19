@@ -66,7 +66,7 @@ func splitPreexistingFindings(findings []diagnostics.Finding, changed changedLin
 // whether every non-blank line is a location or tally line.
 func classifyFindingLines(message string, changed changedLinesFunc) (in, out []string, lineOriented bool) {
 	lineOriented = true
-	for _, line := range strings.Split(message, "\n") {
+	for line := range strings.SplitSeq(message, "\n") {
 		if strings.TrimSpace(line) == "" || findingSummaryRe.MatchString(line) {
 			continue
 		}

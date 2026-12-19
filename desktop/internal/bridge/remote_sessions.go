@@ -51,9 +51,7 @@ func listAllSessions(ctx context.Context, cli sessionLister) (*protocol.SessionL
 	results := make([][]protocol.SessionSummary, len(hosts))
 	var wg sync.WaitGroup
 	for i, hostID := range hosts {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			hctx, cancel := context.WithTimeout(ctx, remoteSessionListTimeout)
 			defer cancel()
 			res, lErr := cli.SessionListFiltered(hctx, protocol.SessionListParams{HostID: hostID, IncludeArchived: true})
@@ -62,7 +60,7 @@ func listAllSessions(ctx context.Context, cli sessionLister) (*protocol.SessionL
 				return
 			}
 			results[i] = res.Sessions
-		}()
+		})
 	}
 	wg.Wait()
 

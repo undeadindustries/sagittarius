@@ -136,7 +136,7 @@ type frontmatterMeta struct {
 
 func parseFrontmatter(content string) *frontmatterMeta {
 	name, desc := "", ""
-	for _, line := range strings.Split(content, "\n") {
+	for line := range strings.SplitSeq(content, "\n") {
 		trimmed := strings.TrimSpace(line)
 		if trimmed == "" {
 			continue

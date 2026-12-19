@@ -64,7 +64,7 @@ func LooksLikePlaceholderContent(text string) bool {
 }
 
 func countDiffPrefixLines(text string) (adds, dels, nonBlank int) {
-	for _, line := range strings.Split(text, "\n") {
+	for line := range strings.SplitSeq(text, "\n") {
 		trimmed := strings.TrimLeft(line, " \t")
 		if trimmed == "" {
 			continue

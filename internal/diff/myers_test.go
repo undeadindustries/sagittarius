@@ -3,7 +3,7 @@ package diff
 import (
 	"errors"
 	"fmt"
-	"math/rand"
+	"math/rand/v2"
 	"strings"
 	"testing"
 )
@@ -32,17 +32,17 @@ func TestMyersOptimalityAndRoundTrip(t *testing.T) {
 		return dp[0][0]
 	}
 
-	rng := rand.New(rand.NewSource(42))
+	rng := rand.New(rand.NewPCG(42, 0))
 	alphabet := []string{"a\n", "b\n", "c\n", "d\n", "e"}
 	for trial := 0; trial < 300; trial++ {
-		n := rng.Intn(18)
-		m := rng.Intn(18)
+		n := rng.IntN(18)
+		m := rng.IntN(18)
 		var sbA, sbB strings.Builder
 		for i := 0; i < n; i++ {
-			sbA.WriteString(alphabet[rng.Intn(len(alphabet))])
+			sbA.WriteString(alphabet[rng.IntN(len(alphabet))])
 		}
 		for j := 0; j < m; j++ {
-			sbB.WriteString(alphabet[rng.Intn(len(alphabet))])
+			sbB.WriteString(alphabet[rng.IntN(len(alphabet))])
 		}
 		before, after := sbA.String(), sbB.String()
 		a := splitRawLines(before)
@@ -153,9 +153,8 @@ func BenchmarkHunks50k(b *testing.B) {
 	before := strings.Join(linesA, "")
 	after := strings.Join(linesB, "")
 
-	b.ResetTimer()
 	b.ReportAllocs()
-	for i := 0; i < b.N; i++ {
+	for b.Loop() {
 		hunks, err := Hunks(before, after, DefaultContext)
 		if err != nil || len(hunks) != 6 {
 			b.Fatalf("unexpected result: len=%d err=%v", len(hunks), err)

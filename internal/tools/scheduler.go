@@ -549,7 +549,7 @@ func placeholderOrTemplate(text string) string {
 func stripCodeSpans(text string) string {
 	var b strings.Builder
 	inFence := false
-	for _, line := range strings.Split(text, "\n") {
+	for line := range strings.SplitSeq(text, "\n") {
 		if strings.HasPrefix(strings.TrimSpace(line), "```") {
 			inFence = !inFence
 			continue
@@ -1153,8 +1153,7 @@ func errorResponse(call provider.ToolCall, code ErrorCode, message string) *prov
 }
 
 func errorResponseFromErr(call provider.ToolCall, err error) *provider.FunctionResponse {
-	var te *ToolError
-	if errors.As(err, &te) {
+	if te, ok := errors.AsType[*ToolError](err); ok {
 		return &provider.FunctionResponse{
 			Name:     call.Name,
 			CallID:   call.ID,

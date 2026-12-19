@@ -7,11 +7,11 @@ package modes
 
 import (
 	"fmt"
+	"log/slog"
 	"strings"
 	"sync"
 
 	"github.com/undeadindustries/sagittarius/internal/config"
-	"github.com/undeadindustries/sagittarius/internal/log"
 )
 
 // Mode is a Sagittarius interaction mode.
@@ -273,7 +273,7 @@ func LogModeSelection(mode Mode, model, providerID, providerDefault string) {
 	if mode != ModeDebug {
 		return
 	}
-	log.Default.Info("interaction mode",
+	slog.Info("interaction mode",
 		"mode", mode.String(),
 		"resolved_model", model,
 		"provider_id", providerID,

@@ -33,7 +33,7 @@ func (ms *managedSession) scheduleMCPOAuthReload(reload mcpReloadFunc) {
 }
 
 // scheduleMCPReload spawns an asynchronous, turn-safe MCP reload tracked by
-// ms.mcpReloadWG so session teardown never races with an in-flight reconnect.
+// ms.bgWG so session teardown never races with an in-flight reconnect.
 func (ms *managedSession) scheduleMCPReload(reason string, reload mcpReloadFunc) {
 	if ms == nil || reload == nil {
 		return
@@ -43,13 +43,10 @@ func (ms *managedSession) scheduleMCPReload(reason string, reload mcpReloadFunc)
 		ms.mu.Unlock()
 		return
 	}
-	ms.mcpReloadWG.Add(1)
-	ms.mu.Unlock()
-
-	go func() {
-		defer ms.mcpReloadWG.Done()
+	ms.bgWG.Go(func() {
 		ms.runMCPReload(reason, reload)
-	}()
+	})
+	ms.mu.Unlock()
 }
 
 // runMCPOAuthReload applies a post-sign-in reload under opMu. Kept as a named

@@ -14,6 +14,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/undeadindustries/sagittarius/internal/termservice"
@@ -469,38 +470,36 @@ func TestReplayRingSplitUTF8AndOrderedAttach(t *testing.T) {
 	t.Parallel()
 
 	root := t.TempDir()
-	host := &fakeHost{
-		info:   tools.HostInfo{OS: "linux", Shell: "/bin/sh"},
-		statOK: map[string]bool{"/bin/sh": false},
-	}
-	mgr := termservice.NewManager(termservice.ManagerOptions{
-		ReplayBytes: 32, // small ring to test wrap-around
-	})
-	defer func() { _ = mgr.Close() }()
+	synctest.Test(t, func(t *testing.T) {
+		host := &fakeHost{
+			info:   tools.HostInfo{OS: "linux", Shell: "/bin/sh"},
+			statOK: map[string]bool{"/bin/sh": false},
+		}
+		mgr := termservice.NewManager(termservice.ManagerOptions{
+			ReplayBytes: 32, // small ring to test wrap-around
+		})
+		t.Cleanup(func() { _ = mgr.Close() })
 
-	info, err := mgr.Create(context.Background(), termservice.CreateSpec{
-		WorkspaceKey: root,
-		Root:         root,
-		Host:         host,
-	})
-	if err != nil {
-		t.Fatalf("Create: %v", err)
-	}
-	pty := host.ptys[0]
+		info, err := mgr.Create(t.Context(), termservice.CreateSpec{
+			WorkspaceKey: root,
+			Root:         root,
+			Host:         host,
+		})
+		if err != nil {
+			t.Fatalf("Create: %v", err)
+		}
+		pty := host.ptys[0]
 
-	// Emit a 3-byte UTF-8 box-drawing character '─' (0xE2 0x94 0x80) split
-	// across two reads, after overflowing the 32-byte ring.
-	pty.emit([]byte(strings.Repeat("A", 30)))
-	pty.emit([]byte{'B', 'C', 0xE2})
-	pty.emit([]byte{0x94, 0x80})
+		// Emit a 3-byte UTF-8 box-drawing character '─' (0xE2 0x94 0x80) split
+		// across two reads, after overflowing the 32-byte ring.
+		pty.emit([]byte(strings.Repeat("A", 30)))
+		pty.emit([]byte{'B', 'C', 0xE2})
+		pty.emit([]byte{0x94, 0x80})
+		synctest.Wait()
 
-	// Wait briefly for the reader goroutine to buffer those chunks.
-	deadline := time.Now().Add(2 * time.Second)
-	var attach termservice.AttachResult
-	var liveBuf bytes.Buffer
-	var liveMu sync.Mutex
-	for time.Now().Before(deadline) {
-		attach, err = mgr.Attach(root, info.ID, "conn-1", "sub-1", 0, 0, func(_ string, d []byte) {
+		var liveBuf bytes.Buffer
+		var liveMu sync.Mutex
+		attach, err := mgr.Attach(root, info.ID, "conn-1", "sub-1", 0, 0, func(_ string, d []byte) {
 			liveMu.Lock()
 			liveBuf.Write(d)
 			liveMu.Unlock()
@@ -508,253 +507,259 @@ func TestReplayRingSplitUTF8AndOrderedAttach(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Attach: %v", err)
 		}
-		if bytes.HasSuffix(attach.Replay, []byte{0xE2, 0x94, 0x80}) {
-			break
+		if len(attach.Replay) != 32 || !bytes.HasSuffix(attach.Replay, []byte("BC─")) {
+			t.Fatalf("replay = %x (%q), want 32 bytes ending in BC─", attach.Replay, string(attach.Replay))
 		}
+
+		// Emit live output after attach and verify exact delivery + exit ordering.
+		exitCh := make(chan termservice.Info, 1)
 		_ = mgr.Detach(root, info.ID, "sub-1")
-		time.Sleep(10 * time.Millisecond)
-	}
-	if len(attach.Replay) != 32 || !bytes.HasSuffix(attach.Replay, []byte("BC─")) {
-		t.Fatalf("replay = %x (%q), want 32 bytes ending in BC─", attach.Replay, string(attach.Replay))
-	}
-
-	// Emit live output after attach and verify exact delivery + exit ordering.
-	exitCh := make(chan termservice.Info, 1)
-	_ = mgr.Detach(root, info.ID, "sub-1")
-	_, err = mgr.Attach(root, info.ID, "conn-1", "sub-2", 40, 100, func(_ string, d []byte) {
-		liveMu.Lock()
-		liveBuf.Write(d)
-		liveMu.Unlock()
-	}, func(exitInfo termservice.Info) {
-		exitCh <- exitInfo
-	})
-	if err != nil {
-		t.Fatalf("re-Attach: %v", err)
-	}
-	pty.emit([]byte("final-line\r\n"))
-	pty.finish(0)
-
-	select {
-	case exited := <-exitCh:
-		if exited.Running || exited.ExitCode == nil || *exited.ExitCode != 0 {
-			t.Fatalf("unexpected exit info: %+v", exited)
+		_, err = mgr.Attach(root, info.ID, "conn-1", "sub-2", 40, 100, func(_ string, d []byte) {
+			liveMu.Lock()
+			liveBuf.Write(d)
+			liveMu.Unlock()
+		}, func(exitInfo termservice.Info) {
+			exitCh <- exitInfo
+		})
+		if err != nil {
+			t.Fatalf("re-Attach: %v", err)
 		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("timed out waiting for exit event")
-	}
+		pty.emit([]byte("final-line\r\n"))
+		pty.finish(0)
+		synctest.Wait()
 
-	liveMu.Lock()
-	gotLive := liveBuf.String()
-	liveMu.Unlock()
-	if !strings.Contains(gotLive, "final-line\r\n") {
-		t.Fatalf("live output missing final-line before exit: %q", gotLive)
-	}
+		select {
+		case exited := <-exitCh:
+			if exited.Running || exited.ExitCode == nil || *exited.ExitCode != 0 {
+				t.Fatalf("unexpected exit info: %+v", exited)
+			}
+		default:
+			t.Fatal("did not receive exit event")
+		}
+
+		liveMu.Lock()
+		gotLive := liveBuf.String()
+		liveMu.Unlock()
+		if !strings.Contains(gotLive, "final-line\r\n") {
+			t.Fatalf("live output missing final-line before exit: %q", gotLive)
+		}
+	})
 }
 
 func TestCreditBackpressureAndOrphanGraceReap(t *testing.T) {
 	t.Parallel()
 
 	root := t.TempDir()
-	host := &fakeHost{
-		info:   tools.HostInfo{OS: "linux", Shell: "/bin/sh"},
-		statOK: map[string]bool{"/bin/sh": false},
-	}
-	var released atomic.Bool
-	mgr := termservice.NewManager(termservice.ManagerOptions{
-		CreditBytes: 16,
-		OrphanGrace: 80 * time.Millisecond,
-	})
-	defer func() { _ = mgr.Close() }()
-
-	info, err := mgr.Create(context.Background(), termservice.CreateSpec{
-		WorkspaceKey: root,
-		Root:         root,
-		Host:         host,
-		OwnerConnID:  "conn-A",
-		ReleaseHost:  func() { released.Store(true) },
-	})
-	if err != nil {
-		t.Fatalf("Create: %v", err)
-	}
-	pty := host.ptys[0]
-
-	received := make(chan []byte, 16)
-	_, err = mgr.Attach(root, info.ID, "conn-A", "sub-A", 0, 0, func(_ string, d []byte) {
-		received <- d
-	}, nil)
-	if err != nil {
-		t.Fatalf("Attach: %v", err)
-	}
-
-	// Exhaust the 16-byte credit window.
-	pty.emit([]byte("0123456789abcdef"))
-	select {
-	case <-received:
-	case <-time.After(time.Second):
-		t.Fatal("did not receive first chunk")
-	}
-
-	// Queue a second chunk; reader should remain paused until Ack arrives.
-	pty.emit([]byte("AFTER_ACK"))
-	select {
-	case d := <-received:
-		t.Fatalf("expected backpressure pause before Ack, got %q", string(d))
-	case <-time.After(40 * time.Millisecond):
-	}
-
-	if err := mgr.Ack(root, info.ID, "sub-A", 16); err != nil {
-		t.Fatalf("Ack: %v", err)
-	}
-	select {
-	case d := <-received:
-		if string(d) != "AFTER_ACK" {
-			t.Fatalf("got %q, want AFTER_ACK", string(d))
+	synctest.Test(t, func(t *testing.T) {
+		host := &fakeHost{
+			info:   tools.HostInfo{OS: "linux", Shell: "/bin/sh"},
+			statOK: map[string]bool{"/bin/sh": false},
 		}
-	case <-time.After(time.Second):
-		t.Fatal("did not resume after Ack")
-	}
+		var released atomic.Bool
+		const orphanGrace = 80 * time.Millisecond
+		mgr := termservice.NewManager(termservice.ManagerOptions{
+			CreditBytes: 16,
+			OrphanGrace: orphanGrace,
+		})
+		t.Cleanup(func() { _ = mgr.Close() })
 
-	// Disconnect owner without graceful kill -> orphan grace timer reaps PTY and releases host.
-	mgr.DetachConn("conn-A")
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		if pty.killed.Load() && released.Load() && mgr.ActiveCount() == 0 {
-			return
+		info, err := mgr.Create(t.Context(), termservice.CreateSpec{
+			WorkspaceKey: root,
+			Root:         root,
+			Host:         host,
+			OwnerConnID:  "conn-A",
+			ReleaseHost:  func() { released.Store(true) },
+		})
+		if err != nil {
+			t.Fatalf("Create: %v", err)
 		}
-		time.Sleep(15 * time.Millisecond)
-	}
-	t.Fatalf("orphan terminal not reaped: killed=%v released=%v active=%d", pty.killed.Load(), released.Load(), mgr.ActiveCount())
+		pty := host.ptys[0]
+
+		received := make(chan []byte, 16)
+		_, err = mgr.Attach(root, info.ID, "conn-A", "sub-A", 0, 0, func(_ string, d []byte) {
+			received <- d
+		}, nil)
+		if err != nil {
+			t.Fatalf("Attach: %v", err)
+		}
+
+		// Exhaust the 16-byte credit window.
+		pty.emit([]byte("0123456789abcdef"))
+		synctest.Wait()
+		select {
+		case <-received:
+		default:
+			t.Fatal("did not receive first chunk")
+		}
+
+		// Queue a second chunk; reader must remain paused until Ack arrives.
+		pty.emit([]byte("AFTER_ACK"))
+		synctest.Wait()
+		select {
+		case d := <-received:
+			t.Fatalf("expected backpressure pause before Ack, got %q", string(d))
+		default:
+		}
+
+		if err := mgr.Ack(root, info.ID, "sub-A", 16); err != nil {
+			t.Fatalf("Ack: %v", err)
+		}
+		synctest.Wait()
+		select {
+		case d := <-received:
+			if string(d) != "AFTER_ACK" {
+				t.Fatalf("got %q, want AFTER_ACK", string(d))
+			}
+		default:
+			t.Fatal("did not resume after Ack")
+		}
+
+		// Disconnect owner without graceful kill -> orphan grace timer reaps PTY and releases host.
+		mgr.DetachConn("conn-A")
+		time.Sleep(orphanGrace)
+		synctest.Wait()
+		if !pty.killed.Load() || !released.Load() || mgr.ActiveCount() != 0 {
+			t.Fatalf("orphan terminal not reaped: killed=%v released=%v active=%d", pty.killed.Load(), released.Load(), mgr.ActiveCount())
+		}
+	})
 }
 
 func TestCapsAndHostDisconnect(t *testing.T) {
 	t.Parallel()
 
 	root := t.TempDir()
-	host := &fakeHost{
-		info:   tools.HostInfo{OS: "linux", Shell: "/bin/sh"},
-		statOK: map[string]bool{"/bin/sh": false},
-	}
-	mgr := termservice.NewManager(termservice.ManagerOptions{
-		MaxPerWorkspace: 2,
-		MaxTotal:        4,
-	})
-	defer func() { _ = mgr.Close() }()
-
-	hostDone := make(chan struct{})
-	t1, err := mgr.Create(context.Background(), termservice.CreateSpec{
-		WorkspaceKey: root,
-		Root:         root,
-		Host:         host,
-		HostDone:     hostDone,
-		OwnerConnID:  "conn-1",
-	})
-	if err != nil {
-		t.Fatalf("Create 1: %v", err)
-	}
-	t2, err := mgr.Create(context.Background(), termservice.CreateSpec{
-		WorkspaceKey: root,
-		Root:         root,
-		Host:         host,
-		OwnerConnID:  "conn-1",
-	})
-	if err != nil {
-		t.Fatalf("Create 2: %v", err)
-	}
-	if _, err := mgr.Create(context.Background(), termservice.CreateSpec{
-		WorkspaceKey: root,
-		Root:         root,
-		Host:         host,
-	}); !errors.Is(err, termservice.ErrLimitReached) {
-		t.Fatalf("Create 3 err = %v, want ErrLimitReached", err)
-	}
-
-	// Simulate SSH transport drop on t1.
-	exitCh := make(chan termservice.Info, 1)
-	if _, err := mgr.Attach(root, t1.ID, "conn-1", "s1", 0, 0, nil, func(info termservice.Info) {
-		exitCh <- info
-	}); err != nil {
-		t.Fatalf("Attach t1: %v", err)
-	}
-	close(hostDone)
-	select {
-	case ex := <-exitCh:
-		if ex.ExitReason != "disconnected" {
-			t.Fatalf("ExitReason = %q, want disconnected", ex.ExitReason)
+	synctest.Test(t, func(t *testing.T) {
+		host := &fakeHost{
+			info:   tools.HostInfo{OS: "linux", Shell: "/bin/sh"},
+			statOK: map[string]bool{"/bin/sh": false},
 		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("timed out waiting for disconnected exit")
-	}
+		mgr := termservice.NewManager(termservice.ManagerOptions{
+			MaxPerWorkspace: 2,
+			MaxTotal:        4,
+		})
+		t.Cleanup(func() { _ = mgr.Close() })
 
-	// Graceful app quit via KillConn terminates remaining owned terminal t2 immediately.
-	mgr.KillConn("conn-1")
-	if !host.ptys[1].killed.Load() {
-		t.Fatalf("expected KillConn to kill %s immediately", t2.ID)
-	}
-	if mgr.ActiveCount() != 0 {
-		t.Fatalf("ActiveCount = %d, want 0", mgr.ActiveCount())
-	}
+		hostDone := make(chan struct{})
+		t1, err := mgr.Create(t.Context(), termservice.CreateSpec{
+			WorkspaceKey: root,
+			Root:         root,
+			Host:         host,
+			HostDone:     hostDone,
+			OwnerConnID:  "conn-1",
+		})
+		if err != nil {
+			t.Fatalf("Create 1: %v", err)
+		}
+		t2, err := mgr.Create(t.Context(), termservice.CreateSpec{
+			WorkspaceKey: root,
+			Root:         root,
+			Host:         host,
+			OwnerConnID:  "conn-1",
+		})
+		if err != nil {
+			t.Fatalf("Create 2: %v", err)
+		}
+		if _, err := mgr.Create(t.Context(), termservice.CreateSpec{
+			WorkspaceKey: root,
+			Root:         root,
+			Host:         host,
+		}); !errors.Is(err, termservice.ErrLimitReached) {
+			t.Fatalf("Create 3 err = %v, want ErrLimitReached", err)
+		}
+
+		// Simulate SSH transport drop on t1.
+		exitCh := make(chan termservice.Info, 1)
+		if _, err := mgr.Attach(root, t1.ID, "conn-1", "s1", 0, 0, nil, func(info termservice.Info) {
+			exitCh <- info
+		}); err != nil {
+			t.Fatalf("Attach t1: %v", err)
+		}
+		close(hostDone)
+		synctest.Wait()
+		select {
+		case ex := <-exitCh:
+			if ex.ExitReason != "disconnected" {
+				t.Fatalf("ExitReason = %q, want disconnected", ex.ExitReason)
+			}
+		default:
+			t.Fatal("did not receive disconnected exit")
+		}
+
+		// Graceful app quit via KillConn terminates remaining owned terminal t2 immediately.
+		mgr.KillConn("conn-1")
+		if !host.ptys[1].killed.Load() {
+			t.Fatalf("expected KillConn to kill %s immediately", t2.ID)
+		}
+		if mgr.ActiveCount() != 0 {
+			t.Fatalf("ActiveCount = %d, want 0", mgr.ActiveCount())
+		}
+	})
 }
 
 func TestAckOverflowAndExitedEviction(t *testing.T) {
 	t.Parallel()
 
 	root := t.TempDir()
-	host := &fakeHost{
-		info:   tools.HostInfo{OS: "linux", Shell: "/bin/sh"},
-		statOK: map[string]bool{"/bin/sh": false},
-	}
-	mgr := termservice.NewManager(termservice.ManagerOptions{
-		CreditBytes: 16,
-		OrphanGrace: 20 * time.Millisecond,
-	})
-	defer func() { _ = mgr.Close() }()
-
-	info, err := mgr.Create(context.Background(), termservice.CreateSpec{
-		WorkspaceKey: root,
-		Root:         root,
-		Host:         host,
-		OwnerConnID:  "conn-A",
-	})
-	if err != nil {
-		t.Fatalf("Create: %v", err)
-	}
-
-	gotCh := make(chan []byte, 4)
-	exitCh := make(chan termservice.Info, 1)
-	if _, err := mgr.Attach(root, info.ID, "conn-A", "sub-A", 0, 0, func(_ string, d []byte) {
-		gotCh <- d
-	}, func(ex termservice.Info) {
-		exitCh <- ex
-	}); err != nil {
-		t.Fatalf("Attach: %v", err)
-	}
-
-	// Malicious huge Ack must clamp cleanly without signed integer overflow.
-	if err := mgr.Ack(root, info.ID, "sub-A", math.MaxInt); err != nil {
-		t.Fatalf("Ack(MaxInt): %v", err)
-	}
-	host.ptys[0].emit([]byte("still-flowing"))
-	select {
-	case chunk := <-gotCh:
-		if string(chunk) != "still-flowing" {
-			t.Fatalf("got %q, want still-flowing", string(chunk))
+	synctest.Test(t, func(t *testing.T) {
+		host := &fakeHost{
+			info:   tools.HostInfo{OS: "linux", Shell: "/bin/sh"},
+			statOK: map[string]bool{"/bin/sh": false},
 		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("Ack(MaxInt) overflowed credit and stalled output")
-	}
+		mgr := termservice.NewManager(termservice.ManagerOptions{
+			CreditBytes: 16,
+			OrphanGrace: 20 * time.Millisecond,
+		})
+		t.Cleanup(func() { _ = mgr.Close() })
 
-	// Natural exit leaves exited entry visible until owner disconnects.
-	host.ptys[0].finish(0)
-	select {
-	case <-exitCh:
-	case <-time.After(2 * time.Second):
-		t.Fatal("timed out waiting for natural exit")
-	}
-	if len(mgr.List(root)) != 1 {
-		t.Fatalf("expected exited terminal to stay listed while owner connected")
-	}
-	mgr.DetachConn("conn-A")
-	if got := mgr.List(root); len(got) != 0 {
-		t.Fatalf("expected exited terminal evicted after owner disconnect, got %d", len(got))
-	}
+		info, err := mgr.Create(t.Context(), termservice.CreateSpec{
+			WorkspaceKey: root,
+			Root:         root,
+			Host:         host,
+			OwnerConnID:  "conn-A",
+		})
+		if err != nil {
+			t.Fatalf("Create: %v", err)
+		}
+
+		gotCh := make(chan []byte, 4)
+		exitCh := make(chan termservice.Info, 1)
+		if _, err := mgr.Attach(root, info.ID, "conn-A", "sub-A", 0, 0, func(_ string, d []byte) {
+			gotCh <- d
+		}, func(ex termservice.Info) {
+			exitCh <- ex
+		}); err != nil {
+			t.Fatalf("Attach: %v", err)
+		}
+
+		// Malicious huge Ack must clamp cleanly without signed integer overflow.
+		if err := mgr.Ack(root, info.ID, "sub-A", math.MaxInt); err != nil {
+			t.Fatalf("Ack(MaxInt): %v", err)
+		}
+		host.ptys[0].emit([]byte("still-flowing"))
+		synctest.Wait()
+		select {
+		case chunk := <-gotCh:
+			if string(chunk) != "still-flowing" {
+				t.Fatalf("got %q, want still-flowing", string(chunk))
+			}
+		default:
+			t.Fatal("Ack(MaxInt) overflowed credit and stalled output")
+		}
+
+		// Natural exit leaves exited entry visible until owner disconnects.
+		host.ptys[0].finish(0)
+		synctest.Wait()
+		select {
+		case <-exitCh:
+		default:
+			t.Fatal("did not receive natural exit")
+		}
+		if len(mgr.List(root)) != 1 {
+			t.Fatalf("expected exited terminal to stay listed while owner connected")
+		}
+		mgr.DetachConn("conn-A")
+		if got := mgr.List(root); len(got) != 0 {
+			t.Fatalf("expected exited terminal evicted after owner disconnect, got %d", len(got))
+		}
+	})
 }

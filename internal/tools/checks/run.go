@@ -110,11 +110,15 @@ func defaultCommandRunner(ctx context.Context, dir string, env []string, command
 	if err == nil {
 		return 0, nil
 	}
-	var coder interface{ ExitCode() int }
-	if errors.As(err, &coder) {
+	if coder, ok := errors.AsType[exitCoder](err); ok {
 		return coder.ExitCode(), err
 	}
 	return -1, err
+}
+
+type exitCoder interface {
+	error
+	ExitCode() int
 }
 
 // resolveCommandInEnv resolves a bare command name against env's PATH before

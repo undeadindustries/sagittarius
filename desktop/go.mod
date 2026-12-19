@@ -20,3 +20,5 @@ require (
 )
 
 replace github.com/undeadindustries/sagittarius => ..
+
+ignore ./frontend

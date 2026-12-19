@@ -101,7 +101,7 @@ type agentMeta struct {
 
 func parseFrontmatter(content string) agentMeta {
 	var meta agentMeta
-	for _, line := range strings.Split(content, "\n") {
+	for line := range strings.SplitSeq(content, "\n") {
 		line = strings.TrimSpace(line)
 		switch {
 		case strings.HasPrefix(line, "name:"):

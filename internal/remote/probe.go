@@ -141,7 +141,7 @@ func ProbeHost(ctx context.Context, opts ProbeOptions) (protocol.RemoteTestResul
 		OK:            true,
 		ClientVersion: strings.TrimSpace(opts.ClientVersion),
 	}
-	for _, line := range strings.Split(stdout, "\n") {
+	for line := range strings.SplitSeq(stdout, "\n") {
 		line = strings.TrimSpace(line)
 		switch {
 		case strings.HasPrefix(line, "OS="):

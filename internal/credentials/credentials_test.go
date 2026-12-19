@@ -353,3 +353,52 @@ func TestProviderServiceName(t *testing.T) {
 		t.Errorf("got %q, want %q", got, want)
 	}
 }
+
+func TestFileStoreAtomicSaveAndPayloadParsing(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	path := filepath.Join(dir, fileCredentialsName)
+	key := make([]byte, 32)
+	for i := range key {
+		key[i] = byte(i + 1)
+	}
+	fs := &fileStore{service: "test-svc", path: path, key: key}
+	if err := fs.saveData(map[string]map[string]string{
+		"test-svc": {"acct": "secret-val"},
+	}); err != nil {
+		t.Fatalf("saveData: %v", err)
+	}
+
+	// No leftover atomic temp files in dir.
+	leftovers, err := filepath.Glob(filepath.Join(dir, ".sag-cred-*.tmp"))
+	if err != nil {
+		t.Fatalf("glob: %v", err)
+	}
+	if len(leftovers) != 0 {
+		t.Fatalf("leftover temp files: %v", leftovers)
+	}
+
+	// Format must remain iv:tag:ciphertext and round-trip cleanly.
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("ReadFile: %v", err)
+	}
+	loaded, err := fs.loadData()
+	if err != nil {
+		t.Fatalf("loadData: %v", err)
+	}
+	if got := loaded["test-svc"]["acct"]; got != "secret-val" {
+		t.Fatalf("loaded value = %q, want secret-val", got)
+	}
+	if _, err := decryptFilePayload(raw, key); err != nil {
+		t.Fatalf("decryptFilePayload(valid): %v", err)
+	}
+
+	// Malformed payloads with missing colons must fail cleanly.
+	for _, bad := range []string{"", "nocolons", "only:onecolon"} {
+		if _, err := decryptFilePayload([]byte(bad), key); err == nil {
+			t.Errorf("decryptFilePayload(%q) succeeded, want error", bad)
+		}
+	}
+}

@@ -62,29 +62,49 @@ func TruncateHistoryToFit(history []Message, targetTokens int, estimate Estimate
 	}
 	suffixStart := max(leadEnd, lastUserTextIndex(history))
 
-	leading := history[:leadEnd]
-	middle := history[leadEnd:suffixStart]
-	suffix := history[suffixStart:]
-	kept := func() []Message {
-		out := make([]Message, 0, len(leading)+len(middle)+len(suffix))
-		out = append(out, leading...)
-		out = append(out, middle...)
-		return append(out, suffix...)
+	currentTokens := estimateHistoryTokens(history, estimate)
+	if currentTokens <= targetTokens || leadEnd >= suffixStart {
+		return TruncationResult{
+			NewHistory:    cloneHistory(history),
+			DroppedCount:  0,
+			NewTokenCount: currentTokens,
+		}
 	}
 
+	midIdx := leadEnd
 	droppedCount := 0
-	currentTokens := estimateHistoryTokens(kept(), estimate)
-	for currentTokens > targetTokens && len(middle) > 0 {
-		n := leadingTurnLength(middle)
-		middle = middle[n:]
+	for currentTokens > targetTokens && midIdx < suffixStart {
+		n := leadingTurnLength(history[midIdx:suffixStart])
+		if estimate != nil {
+			for k := range n {
+				currentTokens -= estimate(history[midIdx+k].Parts)
+			}
+		}
+		midIdx += n
 		droppedCount += n
-		currentTokens = estimateHistoryTokens(kept(), estimate)
+	}
+
+	buildKept := func(from int) []Message {
+		out := make([]Message, 0, leadEnd+(len(history)-from))
+		out = append(out, history[:leadEnd]...)
+		return append(out, history[from:]...)
+	}
+
+	out := buildKept(midIdx)
+	finalTokens := estimateHistoryTokens(out, estimate)
+	// Account for any per-message floor rounding drift against full-history estimation.
+	for estimate != nil && finalTokens > targetTokens && midIdx < suffixStart {
+		n := leadingTurnLength(history[midIdx:suffixStart])
+		midIdx += n
+		droppedCount += n
+		out = buildKept(midIdx)
+		finalTokens = estimateHistoryTokens(out, estimate)
 	}
 
 	return TruncationResult{
-		NewHistory:    kept(),
+		NewHistory:    out,
 		DroppedCount:  droppedCount,
-		NewTokenCount: currentTokens,
+		NewTokenCount: finalTokens,
 	}
 }
 
@@ -118,11 +138,7 @@ func estimateHistoryTokens(history []Message, estimate EstimateFn) int {
 	if estimate == nil {
 		return conservativeMaxTokens
 	}
-	parts := make([]Part, 0, len(history))
-	for i := range history {
-		parts = append(parts, history[i].Parts...)
-	}
-	return estimate(parts)
+	return estimate(flattenParts(history))
 }
 
 func containsFunctionCall(content Message) bool {

@@ -3,6 +3,8 @@ package provider
 import (
 	"encoding/json"
 	"fmt"
+	"maps"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -466,17 +468,7 @@ func pendingToToolCall(p *pendingResponsesFunctionCall) ToolCall {
 }
 
 func flushPendingToolCalls(pending map[int]*pendingResponsesFunctionCall) []ToolCall {
-	indices := make([]int, 0, len(pending))
-	for idx := range pending {
-		indices = append(indices, idx)
-	}
-	for i := 0; i < len(indices); i++ {
-		for j := i + 1; j < len(indices); j++ {
-			if indices[j] < indices[i] {
-				indices[i], indices[j] = indices[j], indices[i]
-			}
-		}
-	}
+	indices := slices.Sorted(maps.Keys(pending))
 	out := make([]ToolCall, 0, len(indices))
 	for _, idx := range indices {
 		out = append(out, pendingToToolCall(pending[idx]))

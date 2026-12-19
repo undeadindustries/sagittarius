@@ -391,7 +391,7 @@ func (m *model) toolConfirmBody(c *toolCard, inner int) []string {
 // card shows a hint to type the answer in the main input box instead.
 func (m *model) toolAskBody(c *toolCard, inner int) []string {
 	var lines []string
-	for _, ln := range strings.Split(wrapText(strings.TrimSpace(c.askQuestion), max(inner, 1)), "\n") {
+	for ln := range strings.SplitSeq(wrapText(strings.TrimSpace(c.askQuestion), max(inner, 1)), "\n") {
 		lines = append(lines, m.th.Warning.Render(ln))
 	}
 	for i, opt := range c.askOptions {
@@ -423,7 +423,7 @@ func (m *model) toolAskBody(c *toolCard, inner int) []string {
 // wrapStyled wraps text to width and applies style to each resulting line.
 func (m *model) wrapStyled(text string, width int, style lipgloss.Style) []string {
 	var out []string
-	for _, line := range strings.Split(wrapText(text, max(width, 1)), "\n") {
+	for line := range strings.SplitSeq(wrapText(text, max(width, 1)), "\n") {
 		out = append(out, style.Render(line))
 	}
 	return out

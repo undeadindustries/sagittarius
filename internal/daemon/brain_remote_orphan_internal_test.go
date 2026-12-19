@@ -6,6 +6,7 @@ import (
 	"net"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/undeadindustries/sagittarius/internal/storage"
@@ -29,12 +30,12 @@ func newFakeBrainPeer(t *testing.T, onClose func(sessionID string)) *brainRemote
 		return protocol.OKResult{OK: true}, nil
 	})
 	go func() {
-		_ = srv.Serve(context.Background())
+		_ = srv.Serve(t.Context())
 	}()
 
 	cli := client.New(clientConn)
 	go func() {
-		_ = cli.Serve(context.Background())
+		_ = cli.Serve(t.Context())
 	}()
 	t.Cleanup(func() {
 		_ = cli.Close()
@@ -76,135 +77,150 @@ func TestProxiedRemoteSessionOrphanTimer(t *testing.T) {
 
 	t.Run("temporary_closes_remote_after_detach_grace", func(t *testing.T) {
 		t.Parallel()
-		closedRemote := make(chan string, 1)
-		deadLocal := make(chan string, 1)
-		peer := newFakeBrainPeer(t, func(sid string) { closedRemote <- sid })
+		synctest.Test(t, func(t *testing.T) {
+			const grace = 30 * time.Millisecond
+			closedRemote := make(chan string, 1)
+			deadLocal := make(chan string, 1)
+			peer := newFakeBrainPeer(t, func(sid string) { closedRemote <- sid })
 
-		ps := newProxiedRemoteSession(
-			peer,
-			protocol.SessionHandle{
-				SessionID: "br-temp-1",
-				Root:      ws.Root,
-				Status:    protocol.StatusSnapshot{Temporary: true},
-			},
-			ws, 64, 64*1024, 16, 0, 30*time.Millisecond,
-			func(id string) { deadLocal <- id },
-		)
-		defer func() { _ = ps.closeLocal() }()
+			ps := newProxiedRemoteSession(
+				peer,
+				protocol.SessionHandle{
+					SessionID: "br-temp-1",
+					Root:      ws.Root,
+					Status:    protocol.StatusSnapshot{Temporary: true},
+				},
+				ws, 64, 64*1024, 16, 0, grace,
+				func(id string) { deadLocal <- id },
+			)
+			t.Cleanup(func() { _ = ps.closeLocal() })
 
-		subConn := newDummySubConn(t)
-		ps.Attach(subConn, 0)
-		ps.Detach(subConn)
+			subConn := newDummySubConn(t)
+			ps.Attach(subConn, 0)
+			ps.Detach(subConn)
 
-		select {
-		case got := <-closedRemote:
-			if got != "br-temp-1" {
-				t.Fatalf("remote closed %q, want br-temp-1", got)
+			time.Sleep(grace)
+			synctest.Wait()
+
+			select {
+			case got := <-closedRemote:
+				if got != "br-temp-1" {
+					t.Fatalf("remote closed %q, want br-temp-1", got)
+				}
+			default:
+				t.Fatal("remote SessionClose did not fire on orphaned temp session")
 			}
-		case <-time.After(2 * time.Second):
-			t.Fatal("timed out waiting for remote SessionClose on orphaned temp session")
-		}
-		select {
-		case got := <-deadLocal:
-			if got != "br-temp-1" {
-				t.Fatalf("onSessionDead %q, want br-temp-1", got)
+			select {
+			case got := <-deadLocal:
+				if got != "br-temp-1" {
+					t.Fatalf("onSessionDead %q, want br-temp-1", got)
+				}
+			default:
+				t.Fatal("onSessionDead did not fire")
 			}
-		case <-time.After(2 * time.Second):
-			t.Fatal("timed out waiting for onSessionDead")
-		}
-		if !ps.isClosed() {
-			t.Fatal("expected proxiedRemoteSession to be closed locally")
-		}
+			if !ps.isClosed() {
+				t.Fatal("expected proxiedRemoteSession to be closed locally")
+			}
+		})
 	})
 
 	t.Run("reattach_within_grace_cancels_orphan_close", func(t *testing.T) {
 		t.Parallel()
-		var closes atomic.Int32
-		peer := newFakeBrainPeer(t, func(string) { closes.Add(1) })
+		synctest.Test(t, func(t *testing.T) {
+			var closes atomic.Int32
+			peer := newFakeBrainPeer(t, func(string) { closes.Add(1) })
 
-		ps := newProxiedRemoteSession(
-			peer,
-			protocol.SessionHandle{
-				SessionID: "br-temp-reattach",
-				Root:      ws.Root,
-				Status:    protocol.StatusSnapshot{Temporary: true},
-			},
-			ws, 64, 64*1024, 16, 0, 80*time.Millisecond,
-			nil,
-		)
-		defer func() { _ = ps.closeLocal() }()
+			ps := newProxiedRemoteSession(
+				peer,
+				protocol.SessionHandle{
+					SessionID: "br-temp-reattach",
+					Root:      ws.Root,
+					Status:    protocol.StatusSnapshot{Temporary: true},
+				},
+				ws, 64, 64*1024, 16, 0, 80*time.Millisecond,
+				nil,
+			)
+			t.Cleanup(func() { _ = ps.closeLocal() })
 
-		c1 := newDummySubConn(t)
-		c2 := newDummySubConn(t)
-		ps.Attach(c1, 0)
-		ps.Detach(c1)
-		time.Sleep(15 * time.Millisecond)
-		ps.Attach(c2, 0)
+			c1 := newDummySubConn(t)
+			c2 := newDummySubConn(t)
+			ps.Attach(c1, 0)
+			ps.Detach(c1)
+			time.Sleep(15 * time.Millisecond)
+			ps.Attach(c2, 0)
 
-		time.Sleep(150 * time.Millisecond)
-		if n := closes.Load(); n != 0 {
-			t.Fatalf("remote SessionClose called %d times after reattach, want 0", n)
-		}
+			time.Sleep(150 * time.Millisecond)
+			synctest.Wait()
+			if n := closes.Load(); n != 0 {
+				t.Fatalf("remote SessionClose called %d times after reattach, want 0", n)
+			}
+		})
 	})
 
 	t.Run("non_temporary_never_arms_orphan_timer", func(t *testing.T) {
 		t.Parallel()
-		var closes atomic.Int32
-		peer := newFakeBrainPeer(t, func(string) { closes.Add(1) })
+		synctest.Test(t, func(t *testing.T) {
+			var closes atomic.Int32
+			peer := newFakeBrainPeer(t, func(string) { closes.Add(1) })
 
-		ps := newProxiedRemoteSession(
-			peer,
-			protocol.SessionHandle{
-				SessionID: "br-perm-1",
-				Root:      ws.Root,
-				Status:    protocol.StatusSnapshot{Temporary: false},
-			},
-			ws, 64, 64*1024, 16, 0, 30*time.Millisecond,
-			nil,
-		)
-		defer func() { _ = ps.closeLocal() }()
+			ps := newProxiedRemoteSession(
+				peer,
+				protocol.SessionHandle{
+					SessionID: "br-perm-1",
+					Root:      ws.Root,
+					Status:    protocol.StatusSnapshot{Temporary: false},
+				},
+				ws, 64, 64*1024, 16, 0, 30*time.Millisecond,
+				nil,
+			)
+			t.Cleanup(func() { _ = ps.closeLocal() })
 
-		c1 := newDummySubConn(t)
-		ps.Attach(c1, 0)
-		ps.Detach(c1)
+			c1 := newDummySubConn(t)
+			ps.Attach(c1, 0)
+			ps.Detach(c1)
 
-		time.Sleep(100 * time.Millisecond)
-		if n := closes.Load(); n != 0 {
-			t.Fatalf("remote SessionClose called %d times for permanent session, want 0", n)
-		}
+			time.Sleep(100 * time.Millisecond)
+			synctest.Wait()
+			if n := closes.Load(); n != 0 {
+				t.Fatalf("remote SessionClose called %d times for permanent session, want 0", n)
+			}
+		})
 	})
 
 	t.Run("remote_chat_keep_cancels_orphan_close", func(t *testing.T) {
 		t.Parallel()
-		var closes atomic.Int32
-		peer := newFakeBrainPeer(t, func(string) { closes.Add(1) })
+		synctest.Test(t, func(t *testing.T) {
+			var closes atomic.Int32
+			peer := newFakeBrainPeer(t, func(string) { closes.Add(1) })
 
-		ps := newProxiedRemoteSession(
-			peer,
-			protocol.SessionHandle{
+			ps := newProxiedRemoteSession(
+				peer,
+				protocol.SessionHandle{
+					SessionID: "br-temp-keep",
+					Root:      ws.Root,
+					Status:    protocol.StatusSnapshot{Temporary: true},
+				},
+				ws, 64, 64*1024, 16, 0, 80*time.Millisecond,
+				nil,
+			)
+			t.Cleanup(func() { _ = ps.closeLocal() })
+
+			c1 := newDummySubConn(t)
+			ps.Attach(c1, 0)
+			ps.Detach(c1)
+
+			// Simulate remote /chat keep emitting a status update with Temporary=false.
+			ps.onRemoteEvent(protocol.Event{
 				SessionID: "br-temp-keep",
-				Root:      ws.Root,
-				Status:    protocol.StatusSnapshot{Temporary: true},
-			},
-			ws, 64, 64*1024, 16, 0, 80*time.Millisecond,
-			nil,
-		)
-		defer func() { _ = ps.closeLocal() }()
+				Type:      protocol.EventStatus,
+				Status:    &protocol.StatusSnapshot{Temporary: false},
+			})
 
-		c1 := newDummySubConn(t)
-		ps.Attach(c1, 0)
-		ps.Detach(c1)
-
-		// Simulate remote /chat keep emitting a status update with Temporary=false.
-		ps.onRemoteEvent(protocol.Event{
-			SessionID: "br-temp-keep",
-			Type:      protocol.EventStatus,
-			Status:    &protocol.StatusSnapshot{Temporary: false},
+			time.Sleep(150 * time.Millisecond)
+			synctest.Wait()
+			if n := closes.Load(); n != 0 {
+				t.Fatalf("remote SessionClose called %d times after /chat keep, want 0", n)
+			}
 		})
-
-		time.Sleep(150 * time.Millisecond)
-		if n := closes.Load(); n != 0 {
-			t.Fatalf("remote SessionClose called %d times after /chat keep, want 0", n)
-		}
 	})
 }

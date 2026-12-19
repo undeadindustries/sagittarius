@@ -133,12 +133,13 @@ jobs:
       - name: Build and zip
         run: |
           version="${GITHUB_REF_NAME#v}"
+          build_date="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
           mkdir -p dist/windows
           for arch in amd64 arm64; do
             stage="stage/sagittarius-desktop_${version}_windows_${arch}"
             mkdir -p "$stage"
             GOOS=windows GOARCH="$arch" CGO_ENABLED=0 go build -tags "$GO_TAGS" \
-              -ldflags "-s -w -X github.com/undeadindustries/sagittarius/internal/version.Version=${version}" \
+              -ldflags "-s -w -X github.com/undeadindustries/sagittarius/internal/version.Version=${version} -X github.com/undeadindustries/sagittarius/internal/version.Commit=${{ github.sha }} -X github.com/undeadindustries/sagittarius/internal/version.BuildDate=${build_date}" \
               -o "$stage/sagittarius.exe" ./cmd/sagittarius
             GOOS=windows GOARCH="$arch" CGO_ENABLED=0 go build -C desktop \
               -ldflags "-s -w -H=windowsgui -X main.BuildVersion=${GITHUB_REF_NAME}" \

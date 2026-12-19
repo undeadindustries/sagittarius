@@ -2,7 +2,10 @@ package web
 
 import (
 	"context"
+	"net/http"
+	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 )
 
@@ -200,4 +203,73 @@ func TestSearchValidation(t *testing.T) {
 	if _, err := SearchDuckDuckGo(ctx, ""); err == nil {
 		t.Error("expected error on empty query for SearchDuckDuckGo")
 	}
+}
+
+func TestSearchBraveRefusesCrossOriginRedirectAndProtectsToken(t *testing.T) {
+	t.Parallel()
+
+	var foreignHits atomic.Int32
+	var leakedToken atomic.Value
+	foreignSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		foreignHits.Add(1)
+		leakedToken.Store(r.Header.Get("X-Subscription-Token"))
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(sampleBraveJSON))
+	}))
+	defer foreignSrv.Close()
+
+	originSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/redirect-foreign":
+			http.Redirect(w, r, foreignSrv.URL+"/steal", http.StatusFound)
+		case "/redirect-same":
+			http.Redirect(w, r, "/final", http.StatusFound)
+		case "/final":
+			if got := r.Header.Get("X-Subscription-Token"); got != "secret-token" {
+				t.Errorf("same-origin redirect lost token: got %q", got)
+			}
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(sampleBraveJSON))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer originSrv.Close()
+
+	client := newBraveHTTPClient(originSrv.Client())
+
+	t.Run("cross-origin redirect refused without sending token", func(t *testing.T) {
+		_, err := searchBraveWith(context.Background(), client, originSrv.URL+"/redirect-foreign", "golang", "secret-token")
+		if err == nil {
+			t.Fatal("expected cross-origin redirect to fail")
+		}
+		if !strings.Contains(err.Error(), "cross-origin redirect") {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if foreignHits.Load() != 0 {
+			t.Fatalf("foreign server received %d requests (token=%v), want 0", foreignHits.Load(), leakedToken.Load())
+		}
+	})
+
+	t.Run("same-origin redirect succeeds", func(t *testing.T) {
+		hits, err := searchBraveWith(context.Background(), client, originSrv.URL+"/redirect-same", "golang", "secret-token")
+		if err != nil {
+			t.Fatalf("same-origin redirect failed: %v", err)
+		}
+		if len(hits) != 2 {
+			t.Fatalf("got %d hits, want 2", len(hits))
+		}
+	})
+
+	t.Run("checkRedirect strips token on scheme downgrade", func(t *testing.T) {
+		origReq, _ := http.NewRequest("GET", "https://api.search.brave.com/res/v1/web/search", nil)
+		nextReq, _ := http.NewRequest("GET", "http://api.search.brave.com/res/v1/web/search", nil)
+		nextReq.Header.Set("X-Subscription-Token", "secret-token")
+		if err := braveCheckRedirect(nextReq, []*http.Request{origReq}); err == nil {
+			t.Fatal("expected scheme downgrade redirect to be refused")
+		}
+		if got := nextReq.Header.Get("X-Subscription-Token"); got != "" {
+			t.Fatalf("X-Subscription-Token was not stripped: got %q", got)
+		}
+	})
 }

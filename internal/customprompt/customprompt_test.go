@@ -258,3 +258,36 @@ func TestDefaultStoreHonorsSagittariusHome(t *testing.T) {
 		t.Fatalf("DefaultStore dir = %q, want under %q ending in %q", s.Dir(), home, DirName)
 	}
 }
+
+func TestStoreOpenRootBlocksSymlinkEscape(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX symlink test")
+	}
+	t.Parallel()
+	dir := filepath.Join(t.TempDir(), DirName)
+	if err := os.MkdirAll(dir, dirPerm); err != nil {
+		t.Fatal(err)
+	}
+	outside := filepath.Join(t.TempDir(), "secret.md")
+	if err := os.WriteFile(outside, []byte("outside secret"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(dir, "escape.md")); err != nil {
+		t.Fatal(err)
+	}
+
+	s := NewStore(dir)
+	if s.Exists("escape") {
+		t.Fatal("Exists should be false for escaping symlink")
+	}
+	if _, err := s.Load("escape"); err == nil {
+		t.Fatal("Load should reject escaping symlink")
+	}
+	entries, err := s.List()
+	if err != nil {
+		t.Fatalf("List: %v", err)
+	}
+	if len(entries) != 0 {
+		t.Fatalf("List should skip symlinked prompt, got %+v", entries)
+	}
+}

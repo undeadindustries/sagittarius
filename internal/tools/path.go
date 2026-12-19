@@ -7,7 +7,6 @@ import (
 	"os"
 	"path"
 	"path/filepath"
-	"regexp"
 	"strings"
 	"sync"
 )
@@ -15,17 +14,6 @@ import (
 const (
 	maxPathLength      = 4096
 	maxComponentLength = 255
-)
-
-var (
-	invalidPathCharsRE = regexp.MustCompile(`[\n\r\0\t]`)
-	logMarkerREs       = []*regexp.Regexp{
-		regexp.MustCompile(`(^|[/\\])AssertionError:`),
-		regexp.MustCompile(`(^|[/\\])FAIL `),
-		regexp.MustCompile(`(^|[/\\])✓ `),
-		regexp.MustCompile(`(^|[/\\])× `),
-		regexp.MustCompile(`(^|[/\\])TestingLibraryElementError:`),
-	}
 )
 
 // Workspace is the trusted root directory and execution host for path
@@ -303,13 +291,11 @@ func validatePathString(pathStr string) error {
 	if pathStr == "" {
 		return fmt.Errorf("path must be a non-empty string")
 	}
-	if invalidPathCharsRE.MatchString(pathStr) {
+	if strings.ContainsAny(pathStr, "\n\r\x00\t") {
 		return fmt.Errorf("path contains invalid characters (newlines or control characters)")
 	}
-	for _, re := range logMarkerREs {
-		if re.MatchString(pathStr) {
-			return fmt.Errorf("path appears to be a misinterpreted log fragment")
-		}
+	if hasLogMarker(pathStr) {
+		return fmt.Errorf("path appears to be a misinterpreted log fragment")
 	}
 	if strings.Contains(pathStr, "\"") || strings.Contains(pathStr, "...") {
 		if len(pathStr) > 20 {
@@ -319,15 +305,60 @@ func validatePathString(pathStr string) error {
 	if len(pathStr) > maxPathLength {
 		return fmt.Errorf("path is too long (maximum %d characters)", maxPathLength)
 	}
-	for _, component := range splitPathComponents(pathStr) {
-		if len(component) > maxComponentLength {
-			return fmt.Errorf("path component is too long (maximum %d characters)", maxComponentLength)
-		}
+	if hasOversizedComponent(pathStr) {
+		return fmt.Errorf("path component is too long (maximum %d characters)", maxComponentLength)
 	}
 	return nil
 }
 
-func splitPathComponents(pathStr string) []string {
-	normalized := strings.ReplaceAll(pathStr, "\\", "/")
-	return strings.Split(normalized, "/")
+// hasLogMarker reports whether any slash- or backslash-delimited component of
+// pathStr starts with a known test-runner log prefix, catching model tool calls
+// that pass pasted log output as a path without running regular expressions.
+func hasLogMarker(pathStr string) bool {
+	for i := 0; i < len(pathStr); {
+		seg := pathStr[i:]
+		switch seg[0] {
+		case 'A':
+			if strings.HasPrefix(seg, "AssertionError:") {
+				return true
+			}
+		case 'F':
+			if strings.HasPrefix(seg, "FAIL ") {
+				return true
+			}
+		case 'T':
+			if strings.HasPrefix(seg, "TestingLibraryElementError:") {
+				return true
+			}
+		case 0xe2: // UTF-8 lead byte of '✓'
+			if strings.HasPrefix(seg, "✓ ") {
+				return true
+			}
+		case 0xc3: // UTF-8 lead byte of '×'
+			if strings.HasPrefix(seg, "× ") {
+				return true
+			}
+		}
+		next := strings.IndexAny(seg, `/\`)
+		if next < 0 {
+			break
+		}
+		i += next + 1
+	}
+	return false
+}
+
+// hasOversizedComponent scans path components delimited by '/' or '\\' in-place
+// without allocating a normalized string or component slice.
+func hasOversizedComponent(pathStr string) bool {
+	start := 0
+	for i := 0; i < len(pathStr); i++ {
+		if pathStr[i] == '/' || pathStr[i] == '\\' {
+			if i-start > maxComponentLength {
+				return true
+			}
+			start = i + 1
+		}
+	}
+	return len(pathStr)-start > maxComponentLength
 }

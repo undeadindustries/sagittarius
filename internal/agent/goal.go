@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"strings"
 	"time"
 
 	"github.com/undeadindustries/sagittarius/internal/goal"
@@ -117,7 +118,7 @@ func (r *Runner) GoalTranscript() string {
 	r.historyMu.RLock()
 	defer r.historyMu.RUnlock()
 
-	var out string
+	var out strings.Builder
 	// We might only want the last N turns.
 	start := 0
 	if len(r.history) > 20 {
@@ -126,24 +127,25 @@ func (r *Runner) GoalTranscript() string {
 	for i := start; i < len(r.history); i++ {
 		msg := r.history[i]
 		if msg.Role == provider.RoleUser {
-			out += "User:\n"
+			out.WriteString("User:\n")
 		} else {
-			out += "Assistant:\n"
+			out.WriteString("Assistant:\n")
 		}
 		for _, p := range msg.Parts {
 			if p.Text != "" {
-				out += p.Text + "\n"
+				out.WriteString(p.Text)
+				out.WriteByte('\n')
 			}
 			if p.FunctionCall != nil {
-				out += fmt.Sprintf("Tool Call: %s\n", p.FunctionCall.Name)
+				fmt.Fprintf(&out, "Tool Call: %s\n", p.FunctionCall.Name)
 			}
 			if p.FunctionResponse != nil {
-				out += fmt.Sprintf("Tool Result: %s\n", p.FunctionResponse.Name)
+				fmt.Fprintf(&out, "Tool Result: %s\n", p.FunctionResponse.Name)
 			}
 		}
-		out += "\n"
+		out.WriteByte('\n')
 	}
-	return out
+	return out.String()
 }
 
 func (r *Runner) Goal() *goal.Goal {

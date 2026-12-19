@@ -135,8 +135,7 @@ func (g *stallGuard) stop() {
 // cleanly, and that must not read as a finished reply. A user cancel of the
 // parent context is left as-is.
 func (g *stallGuard) classify(err error) error {
-	var stall *StallError
-	if errors.As(context.Cause(g.ctx), &stall) {
+	if stall, ok := errors.AsType[*StallError](context.Cause(g.ctx)); ok && stall != nil {
 		return stall
 	}
 	return err

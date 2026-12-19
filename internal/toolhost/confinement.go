@@ -36,8 +36,7 @@ func classifyFSError(op, p string, err error) error {
 	if err == nil {
 		return nil
 	}
-	var rpcErr *jsonrpc.RPCError
-	if errors.As(err, &rpcErr) {
+	if rpcErr, ok := errors.AsType[*jsonrpc.RPCError](err); ok {
 		return rpcErr
 	}
 	// Go's os.Root surfaces path/symlink escapes with "path escapes from parent".
@@ -198,24 +197,12 @@ func openSandbox(wsRoot, homeDir string, enforce bool, extraAllowedRoots []strin
 
 	// If <home>/.sagittarius/tmp could not be created (for example, service
 	// accounts like www-data whose home is root-owned /var/www 0755), fall back
-	// to a private per-UID scratch mount under os.TempDir().
+	// to a private per-UID scratch mount under os.TempDir() (or os.TempDir()
+	// directly on Windows).
 	if tempDir == "" {
-		logicalFallback := filepath.Clean(filepath.Join(os.TempDir(), fmt.Sprintf("sagittarius-%d", os.Geteuid())))
-		if err := os.MkdirAll(logicalFallback, 0o700); err == nil {
-			if fi, lErr := os.Lstat(logicalFallback); lErr == nil && fi.Mode()&os.ModeSymlink == 0 && fi.IsDir() {
-				if cErr := os.Chmod(logicalFallback, 0o700); cErr == nil {
-					if realFallback, rErr := filepath.EvalSymlinks(logicalFallback); rErr == nil {
-						if r, oErr := os.OpenRoot(realFallback); oErr == nil {
-							mounts = append(mounts, confinedMount{
-								abs:     realFallback,
-								aliases: mountAliases(logicalFallback, realFallback),
-								root:    r,
-							})
-							tempDir = realFallback
-						}
-					}
-				}
-			}
+		if m, ok := openFallbackScratchMount(); ok {
+			mounts = append(mounts, m)
+			tempDir = m.abs
 		}
 	}
 

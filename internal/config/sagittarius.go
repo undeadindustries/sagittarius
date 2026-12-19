@@ -501,7 +501,7 @@ type SagittariusSubagents struct {
 	// MaxConcurrent caps how many subagents run at once. Nil means the
 	// compiled-in default (8). 1 runs children serially. Valid range 1-16.
 	MaxConcurrent *int                                 `json:"maxConcurrent,omitempty"`
-	Default       SagittariusSubagentConfig            `json:"default,omitempty"`
+	Default       SagittariusSubagentConfig            `json:"default,omitzero"`
 	Named         map[string]SagittariusSubagentConfig `json:"-"`
 	Extra         map[string]json.RawMessage           `json:"-"`
 }

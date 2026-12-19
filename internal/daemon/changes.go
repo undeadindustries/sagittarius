@@ -427,8 +427,7 @@ func mapChangesError(err error) error {
 	if err == nil {
 		return nil
 	}
-	var rpcErr *jsonrpc.RPCError
-	if errors.As(err, &rpcErr) {
+	if rpcErr, ok := errors.AsType[*jsonrpc.RPCError](err); ok {
 		return rpcErr
 	}
 	switch {

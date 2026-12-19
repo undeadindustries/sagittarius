@@ -7,15 +7,12 @@ import (
 	"testing"
 )
 
-func boolPtr(b bool) *bool { return &b }
-func intPtr(i int) *int    { return &i }
-
 func TestProjectBoundaryEnforcedResolution(t *testing.T) {
 	enforced := &Settings{Security: &SecuritySettings{
-		ProjectBoundary: &ProjectBoundaryConfig{Enforce: boolPtr(true)},
+		ProjectBoundary: &ProjectBoundaryConfig{Enforce: new(true)},
 	}}
 	disabled := &Settings{Security: &SecuritySettings{
-		ProjectBoundary: &ProjectBoundaryConfig{Enforce: boolPtr(false)},
+		ProjectBoundary: &ProjectBoundaryConfig{Enforce: new(false)},
 	}}
 
 	cases := []struct {
@@ -47,10 +44,10 @@ func TestSnapshotResolution(t *testing.T) {
 	}
 
 	global := &Settings{Sagittarius: &SagittariusSettings{
-		Snapshots: &SagittariusSnapshotConfig{Enabled: boolPtr(true), MaxFileBytes: intPtr(1000)},
+		Snapshots: &SagittariusSnapshotConfig{Enabled: new(true), MaxFileBytes: new(1000)},
 	}}
 	project := &Settings{Sagittarius: &SagittariusSettings{
-		Snapshots: &SagittariusSnapshotConfig{Enabled: boolPtr(false)},
+		Snapshots: &SagittariusSnapshotConfig{Enabled: new(false)},
 	}}
 	if SnapshotsEnabled(global, project) {
 		t.Fatal("project should disable snapshots over global")
@@ -63,10 +60,10 @@ func TestSnapshotResolution(t *testing.T) {
 func TestSecuritySnapshotRoundTrip(t *testing.T) {
 	in := &Settings{
 		Security: &SecuritySettings{
-			ProjectBoundary: &ProjectBoundaryConfig{Enforce: boolPtr(true)},
+			ProjectBoundary: &ProjectBoundaryConfig{Enforce: new(true)},
 		},
 		Sagittarius: &SagittariusSettings{
-			Snapshots: &SagittariusSnapshotConfig{Enabled: boolPtr(true), MaxFileBytes: intPtr(4096)},
+			Snapshots: &SagittariusSnapshotConfig{Enabled: new(true), MaxFileBytes: new(4096)},
 		},
 		Raw: map[string]json.RawMessage{},
 	}
@@ -95,10 +92,10 @@ func TestVerifyResolution(t *testing.T) {
 	}
 
 	global := &Settings{Sagittarius: &SagittariusSettings{
-		Verify: &SagittariusVerifyConfig{AllowFix: boolPtr(false), SuggestAfterWrite: boolPtr(false)},
+		Verify: &SagittariusVerifyConfig{AllowFix: new(false), SuggestAfterWrite: new(false)},
 	}}
 	project := &Settings{Sagittarius: &SagittariusSettings{
-		Verify: &SagittariusVerifyConfig{AllowFix: boolPtr(true)},
+		Verify: &SagittariusVerifyConfig{AllowFix: new(true)},
 	}}
 	if !VerifyAllowFix(global, project) {
 		t.Fatal("project should enable allowFix over global")
@@ -111,7 +108,7 @@ func TestVerifyResolution(t *testing.T) {
 func TestVerifyConfigRoundTrip(t *testing.T) {
 	in := &Settings{
 		Sagittarius: &SagittariusSettings{
-			Verify: &SagittariusVerifyConfig{AllowFix: boolPtr(true), SuggestAfterWrite: boolPtr(true)},
+			Verify: &SagittariusVerifyConfig{AllowFix: new(true), SuggestAfterWrite: new(true)},
 		},
 		Raw: map[string]json.RawMessage{},
 	}

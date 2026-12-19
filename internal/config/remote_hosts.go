@@ -132,7 +132,7 @@ type RemoteHostProfile struct {
 	// ControlMaster controls managed OpenSSH connection multiplexing (nil = true).
 	ControlMaster *bool `json:"controlMaster,omitempty"`
 	// BrainRemote holds opt-in state and consent metadata for remote-daemon mode.
-	BrainRemote BrainRemoteConfig `json:"brainRemote,omitempty"`
+	BrainRemote BrainRemoteConfig `json:"brainRemote,omitzero"`
 	// Settings holds optional per-host settings overrides layered between
 	// client global settings and remote project .sagittarius/settings.json.
 	Settings json.RawMessage `json:"settings,omitempty"`

@@ -131,8 +131,7 @@ func (t *scriptTool) executeOp(ctx context.Context, op scriptOp, run NestedToolR
 	}
 	result, err := run(ctx, name, op.Args)
 	if err != nil {
-		var te *ToolError
-		if errors.As(err, &te) {
+		if te, ok := errors.AsType[*ToolError](err); ok {
 			out := te.ToResponse()
 			out["tool"] = name
 			return out

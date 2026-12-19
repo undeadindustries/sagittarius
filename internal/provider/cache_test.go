@@ -72,7 +72,7 @@ func TestGeneratorCacheInvalidatesOnStallTimeouts(t *testing.T) {
 
 		// Raising connectTimeout must produce a fresh generator with the new budget.
 		sConnect := customProviderSettings(t, "test-anthropic", config.WireFormatAnthropic, &config.ProviderInstanceConfig{
-			ConnectTimeout: intPtr(260),
+			ConnectTimeout: new(260),
 		})
 		g2, err := cache.GetOrCreate(ctx, sConnect)
 		if err != nil {
@@ -89,8 +89,8 @@ func TestGeneratorCacheInvalidatesOnStallTimeouts(t *testing.T) {
 
 		// Setting connectTimeout=0 (disabled) and firstTokenTimeout=900 must also miss.
 		sBoth := customProviderSettings(t, "test-anthropic", config.WireFormatAnthropic, &config.ProviderInstanceConfig{
-			ConnectTimeout:    intPtr(0),
-			FirstTokenTimeout: intPtr(900),
+			ConnectTimeout:    new(0),
+			FirstTokenTimeout: new(900),
 		})
 		g3, err := cache.GetOrCreate(ctx, sBoth)
 		if err != nil {
@@ -115,8 +115,8 @@ func TestGeneratorCacheInvalidatesOnStallTimeouts(t *testing.T) {
 			t.Fatalf("GetOrCreate(default): %v", err)
 		}
 		g2, err := cache.GetOrCreate(ctx, customProviderSettings(t, "test-chat", config.WireFormatOpenAIChat, &config.ProviderInstanceConfig{
-			ConnectTimeout:    intPtr(120),
-			FirstTokenTimeout: intPtr(600),
+			ConnectTimeout:    new(120),
+			FirstTokenTimeout: new(600),
 		}))
 		if err != nil {
 			t.Fatalf("GetOrCreate(updated): %v", err)
@@ -140,8 +140,8 @@ func TestGeneratorCacheInvalidatesOnStallTimeouts(t *testing.T) {
 			t.Fatalf("GetOrCreate(default): %v", err)
 		}
 		g2, err := cache.GetOrCreate(ctx, customProviderSettings(t, "test-resp", config.WireFormatOpenAIResponses, &config.ProviderInstanceConfig{
-			ConnectTimeout:    intPtr(90),
-			FirstTokenTimeout: intPtr(450),
+			ConnectTimeout:    new(90),
+			FirstTokenTimeout: new(450),
 		}))
 		if err != nil {
 			t.Fatalf("GetOrCreate(updated): %v", err)
@@ -174,7 +174,7 @@ func TestGeneratorCacheInvalidatesGeminiFirstTokenTimeout(t *testing.T) {
 	s2 := &config.Settings{
 		Providers: &config.ProvidersSettings{
 			Active:       string(config.BuiltInGeminiAPIKey),
-			GeminiAPIKey: &config.ProviderInstanceConfig{FirstTokenTimeout: intPtr(900)},
+			GeminiAPIKey: &config.ProviderInstanceConfig{FirstTokenTimeout: new(900)},
 		},
 	}
 	g2, err := cache.GetOrCreate(ctx, s2)

@@ -2,6 +2,7 @@ package provider
 
 import (
 	"fmt"
+	"net"
 	"net/url"
 	"strings"
 )
@@ -30,16 +31,18 @@ func ComposeCustomProviderBaseURL(hostOrURL, port string) (string, error) {
 			return "", fmt.Errorf("URL must include a host")
 		}
 		if u.Port() == "" && port != "" {
-			u.Host = u.Hostname() + ":" + port
+			u.Host = net.JoinHostPort(u.Hostname(), port)
 		}
 		return u.String(), nil
 	}
-	// Bare host: apply port with default.
+	// Bare host: apply port with default. Strip any user-supplied IPv6 brackets
+	// before net.JoinHostPort so "[::1]" does not become "[[::1]]:8000".
 	p := port
 	if p == "" {
 		p = "8000"
 	}
-	return fmt.Sprintf("http://%s:%s", hostOrURL, p), nil
+	host := strings.TrimPrefix(strings.TrimSuffix(hostOrURL, "]"), "[")
+	return "http://" + net.JoinHostPort(host, p), nil
 }
 
 // ParseCustomProviderEndpoint splits a stored base URL into a host-only URL
@@ -51,7 +54,11 @@ func ParseCustomProviderEndpoint(baseURL string) (hostOrURL, port string, err er
 	}
 	port = u.Port()
 	if port != "" {
-		u.Host = u.Hostname()
+		host := u.Hostname()
+		if strings.Contains(host, ":") {
+			host = "[" + host + "]"
+		}
+		u.Host = host
 	}
 	return u.String(), port, nil
 }

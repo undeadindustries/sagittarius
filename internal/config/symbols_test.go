@@ -94,7 +94,7 @@ func TestSymbolsEnabledDefaults(t *testing.T) {
 	}
 
 	off := &Settings{Sagittarius: &SagittariusSettings{
-		Symbols: &SagittariusSymbolsConfig{Enabled: boolPtr(false)},
+		Symbols: &SagittariusSymbolsConfig{Enabled: new(false)},
 	}}
 	if SymbolsEnabled(off, nil) {
 		t.Error("SymbolsEnabled should honor an explicit false")
@@ -102,10 +102,10 @@ func TestSymbolsEnabledDefaults(t *testing.T) {
 
 	// Project overrides global.
 	globalOff := &Settings{Sagittarius: &SagittariusSettings{
-		Symbols: &SagittariusSymbolsConfig{Enabled: boolPtr(false)},
+		Symbols: &SagittariusSymbolsConfig{Enabled: new(false)},
 	}}
 	projectOn := &Settings{Sagittarius: &SagittariusSettings{
-		Symbols: &SagittariusSymbolsConfig{Enabled: boolPtr(true)},
+		Symbols: &SagittariusSymbolsConfig{Enabled: new(true)},
 	}}
 	if !SymbolsEnabled(globalOff, projectOn) {
 		t.Error("project true should win over global false")

@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"maps"
 	"regexp"
+	"slices"
 	"strings"
 
 	"github.com/undeadindustries/sagittarius/internal/config"
@@ -585,18 +586,19 @@ func parseSSEStreamObserved(
 	state := &sseStreamState{pending: map[int]*pendingToolCall{}, requireArgs: requireArgs}
 
 	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
-		if line == "" || strings.HasPrefix(line, ":") {
+		line := bytes.TrimSpace(scanner.Bytes())
+		if len(line) == 0 || line[0] == ':' {
 			continue
 		}
-		if line == "data: [DONE]" {
+		if bytes.Equal(line, sseDataDoneLine) {
 			return flushSSEState(state, parseMode, onChunk)
 		}
-		if !strings.HasPrefix(line, "data: ") {
+		payload, ok := bytes.CutPrefix(line, sseDataSpacePrefix)
+		if !ok {
 			continue
 		}
 		var chunk openAIStreamChunk
-		if err := json.Unmarshal([]byte(line[6:]), &chunk); err != nil {
+		if err := json.Unmarshal(payload, &chunk); err != nil {
 			continue
 		}
 		if cfg.onOutput != nil && chatChunkIsOutput(&chunk) {
@@ -751,17 +753,7 @@ func deltaReasoning(delta openAIStreamDelta) string {
 }
 
 func pendingToToolCalls(pending map[int]*pendingToolCall) []ToolCall {
-	indices := make([]int, 0, len(pending))
-	for idx := range pending {
-		indices = append(indices, idx)
-	}
-	for i := 0; i < len(indices); i++ {
-		for j := i + 1; j < len(indices); j++ {
-			if indices[j] < indices[i] {
-				indices[i], indices[j] = indices[j], indices[i]
-			}
-		}
-	}
+	indices := slices.Sorted(maps.Keys(pending))
 	out := make([]ToolCall, 0, len(indices))
 	for _, idx := range indices {
 		tc := pending[idx]

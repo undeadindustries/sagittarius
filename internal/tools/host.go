@@ -118,6 +118,7 @@ type ProcessProbe interface {
 // allowing both stdlib *exec.ExitError and synthetic/remote process errors to
 // report non-zero exits uniformly.
 type ExitCoder interface {
+	error
 	ExitCode() int
 }
 
@@ -142,8 +143,7 @@ func ExitStatus(err error) (int, bool) {
 	if err == nil {
 		return 0, true
 	}
-	var coder ExitCoder
-	if errors.As(err, &coder) {
+	if coder, ok := errors.AsType[ExitCoder](err); ok {
 		return coder.ExitCode(), true
 	}
 	return -1, false
@@ -426,7 +426,7 @@ func matchWindowsExt(candidate string, env []string) (string, bool) {
 	if filepath.Ext(candidate) != "" && checkExecutable(candidate) == nil {
 		return candidate, true
 	}
-	for _, ext := range strings.Split(pathExt, ";") {
+	for ext := range strings.SplitSeq(pathExt, ";") {
 		if ext == "" {
 			continue
 		}

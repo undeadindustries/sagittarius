@@ -9,8 +9,6 @@ import (
 	"github.com/undeadindustries/sagittarius/internal/config"
 )
 
-func boolPtr(b bool) *bool { return &b }
-
 // TestToolIsReadOnly pins the two admission routes and, more importantly, what
 // they refuse. The MCP spec states annotations are hints that "are not
 // guaranteed to provide a faithful description of tool behavior" and that
@@ -112,7 +110,7 @@ func TestDiscoveredToolReadOnlyHint(t *testing.T) {
 	if err := manager.Reload(context.Background(), map[string]config.MCPServerConfig{
 		"demo": {
 			Command:       "mock",
-			Trust:         boolPtr(true),
+			Trust:         new(true),
 			ReadOnlyTools: []string{"vouched"},
 		},
 	}, false); err != nil {
@@ -151,7 +149,7 @@ func TestToolInventoryReportsReadOnlyProvenance(t *testing.T) {
 	if err := manager.Reload(context.Background(), map[string]config.MCPServerConfig{
 		"demo": {
 			Command:       "mock",
-			Trust:         boolPtr(true),
+			Trust:         new(true),
 			ReadOnlyTools: []string{"vouched"},
 		},
 	}, false); err != nil {

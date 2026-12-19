@@ -22,7 +22,7 @@ func inputContentLines(input textarea.Model) int {
 		return 1
 	}
 	lines := 0
-	for _, hard := range strings.Split(input.Value(), "\n") {
+	for hard := range strings.SplitSeq(input.Value(), "\n") {
 		lines += wordWrapLineCount(hard, w)
 	}
 	if lines < 1 {
@@ -78,7 +78,7 @@ func inputScrollToTop(input *textarea.Model) {
 	}
 	// viewport is an unexported field; NewAt is required to reach it.
 	field = reflect.NewAt(field.Type(), unsafe.Pointer(field.UnsafeAddr())).Elem()
-	vp, ok := field.Interface().(*viewport.Model)
+	vp, ok := reflect.TypeAssert[*viewport.Model](field)
 	if !ok || vp == nil {
 		return
 	}

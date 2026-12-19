@@ -3,10 +3,17 @@ package symbols
 import (
 	"bytes"
 	"strings"
+	"sync"
 
 	"github.com/odvcencio/gotreesitter"
 	"github.com/odvcencio/gotreesitter/grammars"
 )
+
+// taggerPools caches a *sync.Pool of *gotreesitter.Tagger per grammar name so
+// TagSource reuses compiled tags queries, parsers, and match buffers safely
+// across concurrent callers. A typed nil *sync.Pool entry memoizes grammars
+// whose tags query is empty or cannot compile.
+var taggerPools sync.Map // map[string]*sync.Pool
 
 // Quality reports how completely a source buffer could be analyzed.
 type Quality string
@@ -62,21 +69,18 @@ func TagSource(filename string, src []byte) ([]Tag, Quality, error) {
 	if entry == nil {
 		return nil, QualityNone, nil
 	}
-	query := grammars.ResolveTagsQuery(*entry)
-	if strings.TrimSpace(query) == "" {
-		return nil, QualityNone, nil
-	}
-	lang := entry.Language()
-	if lang == nil {
-		return nil, QualityNone, nil
-	}
-	tagger, err := gotreesitter.NewTagger(lang, query)
-	if err != nil {
-		// A grammar without a usable tags query is not a caller error; skip it.
+	var raw []gotreesitter.Tag
+	if pool := getTaggerPool(entry); pool != nil {
+		tagger, _ := pool.Get().(*gotreesitter.Tagger)
+		if tagger == nil {
+			return nil, QualityNone, nil
+		}
+		raw = tagger.Tag(src)
+		pool.Put(tagger)
+	} else {
 		return nil, QualityNone, nil
 	}
 
-	raw := tagger.Tag(src)
 	tags := make([]Tag, 0, len(raw))
 	for _, t := range raw {
 		kind, category := splitKind(t.Kind)
@@ -93,6 +97,60 @@ func TagSource(filename string, src []byte) ([]Tag, Quality, error) {
 		})
 	}
 	return tags, resolveQuality(entry), nil
+}
+
+// getTaggerPool returns the per-grammar *sync.Pool for entry, creating and
+// validating it on first use. Returns nil when the grammar has no usable tags
+// query.
+func getTaggerPool(entry *grammars.LangEntry) *sync.Pool {
+	if entry.Name != "" {
+		if v, ok := taggerPools.Load(entry.Name); ok {
+			return v.(*sync.Pool)
+		}
+	}
+
+	query := grammars.ResolveTagsQuery(*entry)
+	if strings.TrimSpace(query) == "" {
+		if entry.Name != "" {
+			taggerPools.LoadOrStore(entry.Name, (*sync.Pool)(nil))
+		}
+		return nil
+	}
+	lang := entry.Language()
+	if lang == nil {
+		if entry.Name != "" {
+			taggerPools.LoadOrStore(entry.Name, (*sync.Pool)(nil))
+		}
+		return nil
+	}
+	first, err := gotreesitter.NewTagger(lang, query)
+	if err != nil {
+		// A grammar without a usable tags query is not a caller error; skip it.
+		if entry.Name != "" {
+			taggerPools.LoadOrStore(entry.Name, (*sync.Pool)(nil))
+		}
+		return nil
+	}
+
+	pool := &sync.Pool{
+		New: func() any {
+			tg, err := gotreesitter.NewTagger(lang, query)
+			if err != nil {
+				return nil
+			}
+			return tg
+		},
+	}
+	if entry.Name == "" {
+		pool.Put(first)
+		return pool
+	}
+	actual, _ := taggerPools.LoadOrStore(entry.Name, pool)
+	got := actual.(*sync.Pool)
+	if got != nil {
+		got.Put(first)
+	}
+	return got
 }
 
 // splitKind maps a tree-sitter tag kind ("definition.function",

@@ -2,6 +2,8 @@ package session
 
 import (
 	"bufio"
+	"bytes"
+	"cmp"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -9,7 +11,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
-	"sort"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -35,15 +37,16 @@ func loadSessionWithLimit(filePath string, maxLineBytes int) (*ConversationRecor
 	var compaction *CompactionMarker
 
 	reader := bufio.NewReaderSize(f, sessionReadBufferBytes)
+	var scratch []byte
 	for {
-		line, readErr := readBoundedLine(reader, maxLineBytes)
+		line, readErr := readBoundedLineSlice(reader, &scratch, maxLineBytes)
 		if errors.Is(readErr, errLineTooLong) {
 			return nil, fmt.Errorf("session: %s: record exceeds %d bytes: %w", filePath, maxLineBytes, errLineTooLong)
 		}
 		if readErr != nil && !errors.Is(readErr, io.EOF) {
 			return nil, fmt.Errorf("session: read %s: %w", filePath, readErr)
 		}
-		if line != "" {
+		if len(line) > 0 {
 			parseLineWithEvents(line, &meta, &messages, &events, &compaction)
 		}
 		if errors.Is(readErr, io.EOF) {
@@ -114,73 +117,109 @@ func derefConstraints(p *[]string) []string {
 	return *p
 }
 
-// parseLineWithEvents interprets one JSONL line, updating meta, messages, events, and compaction.
-func parseLineWithEvents(line string, meta *MetadataRecord, messages *[]MessageRecord, events *[]EventRecord, compaction **CompactionMarker) {
-	var raw map[string]json.RawMessage
-	if err := json.Unmarshal([]byte(line), &raw); err != nil {
-		return // skip unparseable lines
-	}
+// controlLineRecord decodes $-prefixed JSONL control records in a single pass
+// without intermediate map[string]json.RawMessage allocations.
+type controlLineRecord struct {
+	Event    *EventRecord      `json:"$event"`
+	Compact  *CompactionMarker `json:"$compact"`
+	RewindTo *string           `json:"$rewindTo"`
+	Set      *MetadataRecord   `json:"$set"`
+}
 
-	// $event: lifecycle event.
-	if evRaw, ok := raw["$event"]; ok {
-		if events != nil {
-			var ev EventRecord
-			if err := json.Unmarshal(evRaw, &ev); err == nil && ev.Type != "" {
-				*events = append(*events, ev)
-			}
+var (
+	sessionIDKeyMarker = []byte(`"sessionId"`)
+	controlKeyMarker   = []byte(`"$`)
+)
+
+// looksLikeControlLine reports whether line begins with a $-prefixed JSON key
+// (e.g. {"$set":...}, {"$event":...}, {"$compact":...}, {"$rewindTo":...}).
+func looksLikeControlLine(line []byte) bool {
+	if len(line) < 4 || line[0] != '{' {
+		return false
+	}
+	i := 1
+	for i < len(line) && (line[i] == ' ' || line[i] == '\t') {
+		i++
+	}
+	return i+1 < len(line) && line[i] == '"' && line[i+1] == '$'
+}
+
+// applyControlLine decodes and applies one $-prefixed control record. Returns
+// true when line was a valid JSON object handled as a control record (or
+// failed JSON decoding so callers should skip it).
+func applyControlLine(line []byte, meta *MetadataRecord, messages *[]MessageRecord, events *[]EventRecord, compaction **CompactionMarker) bool {
+	var ctrl controlLineRecord
+	if err := json.Unmarshal(line, &ctrl); err != nil {
+		return true // skip unparseable lines
+	}
+	switch {
+	case ctrl.Event != nil:
+		if events != nil && ctrl.Event.Type != "" {
+			*events = append(*events, *ctrl.Event)
 		}
-		return
-	}
-
-	// $compact: context-compaction checkpoint marker.
-	if cmpRaw, ok := raw["$compact"]; ok {
+		return true
+	case ctrl.Compact != nil:
 		if compaction != nil {
-			var cm CompactionMarker
-			if err := json.Unmarshal(cmpRaw, &cm); err == nil {
-				if cm.Keep < 0 || (cm.Summary == "" && cm.Keep == 0) {
-					slog.Warn("session: ignoring malformed $compact marker", "keep", cm.Keep, "reason", cm.Reason)
-					return
-				}
-				cm.MessageIndex = len(*messages)
-				*compaction = &cm
+			cm := *ctrl.Compact
+			if cm.Keep < 0 || (cm.Summary == "" && cm.Keep == 0) {
+				slog.Warn("session: ignoring malformed $compact marker", "keep", cm.Keep, "reason", cm.Reason)
+				return true
 			}
+			cm.MessageIndex = len(*messages)
+			*compaction = &cm
 		}
-		return
-	}
-
-	// $rewindTo: remove messages from rewind point onwards.
-	if rwRaw, ok := raw["$rewindTo"]; ok {
-		var id string
-		if err := json.Unmarshal(rwRaw, &id); err == nil && id != "" {
-			applyRewind(messages, id)
+		return true
+	case ctrl.RewindTo != nil:
+		if *ctrl.RewindTo != "" {
+			applyRewind(messages, *ctrl.RewindTo)
 			if compaction != nil && *compaction != nil && len(*messages) < (*compaction).MessageIndex {
 				*compaction = nil
 			}
 		}
-		return
+		return true
+	case ctrl.Set != nil:
+		applyMetaUpdate(meta, ctrl.Set)
+		return true
+	default:
+		return false
 	}
+}
 
-	// $set: partial metadata update.
-	if setRaw, ok := raw["$set"]; ok {
-		var setMeta MetadataRecord
-		if err := json.Unmarshal(setRaw, &setMeta); err == nil {
-			applyMetaUpdate(meta, &setMeta)
-		}
-		return
-	}
-
-	// Metadata record (has sessionId but no id field).
-	if _, hasID := raw["id"]; !hasID {
-		if _, hasSID := raw["sessionId"]; hasSID {
-			_ = json.Unmarshal([]byte(line), meta)
+// parseLineWithEvents interprets one JSONL line in a single pass for regular
+// message and control records, updating meta, messages, events, and compaction.
+func parseLineWithEvents(line []byte, meta *MetadataRecord, messages *[]MessageRecord, events *[]EventRecord, compaction **CompactionMarker) {
+	if looksLikeControlLine(line) {
+		if applyControlLine(line, meta, messages, events, compaction) {
 			return
 		}
 	}
 
-	// Message record.
+	// Regular message record fast path: single json.Unmarshal pass.
 	var msg MessageRecord
-	if err := json.Unmarshal([]byte(line), &msg); err == nil && msg.ID != "" {
+	if err := json.Unmarshal(line, &msg); err != nil {
+		return // skip unparseable lines
+	}
+	if msg.ID != "" {
 		*messages = append(*messages, msg)
+		return
+	}
+
+	// Fallback for non-message lines: rare hand-edited control lines whose
+	// $-key was not first, or the initial MetadataRecord header (no id field).
+	if bytes.Contains(line, controlKeyMarker) {
+		if applyControlLine(line, meta, messages, events, compaction) {
+			return
+		}
+	}
+	if bytes.Contains(line, sessionIDKeyMarker) {
+		var header MetadataRecord
+		if err := json.Unmarshal(line, &header); err == nil && header.SessionID != "" {
+			if meta.SessionID == "" {
+				*meta = header
+			} else {
+				_ = json.Unmarshal(line, meta)
+			}
+		}
 	}
 }
 
@@ -261,13 +300,7 @@ func ListSessions(chatsDir, currentSessionID string) ([]SessionInfo, error) {
 		}
 
 		fullPath := filepath.Join(chatsDir, name)
-		fi, iErr := e.Info()
-		var sl *sessionLoad
-		if iErr == nil {
-			sl, err = loadSessionInfoCached(fullPath, fi.ModTime().UnixNano(), fi.Size(), currentSessionID)
-		} else {
-			sl, err = loadSessionInfo(fullPath, currentSessionID)
-		}
+		sl, err := loadDirEntryInfoCached(e, fullPath, currentSessionID)
 		if err != nil {
 			slog.Debug("session: skipping corrupted file", "file", name, "err", err)
 			continue
@@ -282,8 +315,8 @@ func ListSessions(chatsDir, currentSessionID string) ([]SessionInfo, error) {
 	loads = deduplicateLoads(loads)
 
 	// Sort oldest-first for stable numbering.
-	sort.Slice(loads, func(i, j int) bool {
-		return loads[i].info.StartTime < loads[j].info.StartTime
+	slices.SortFunc(loads, func(a, b sessionLoad) int {
+		return cmp.Compare(a.info.StartTime, b.info.StartTime)
 	})
 
 	infos := make([]SessionInfo, len(loads))
@@ -292,6 +325,15 @@ func ListSessions(chatsDir, currentSessionID string) ([]SessionInfo, error) {
 		infos[i] = sl.info
 	}
 	return infos, nil
+}
+
+// loadDirEntryInfoCached serves session metadata from sessionInfoCache keyed by
+// (path, mtime, size), falling back to an uncached scan if stat fails.
+func loadDirEntryInfoCached(e os.DirEntry, fullPath, currentSessionID string) (*sessionLoad, error) {
+	if fi, err := e.Info(); err == nil {
+		return loadSessionInfoCached(fullPath, fi.ModTime().UnixNano(), fi.Size(), currentSessionID)
+	}
+	return loadSessionInfo(fullPath, currentSessionID)
 }
 
 func loadSessionInfoCached(filePath string, modTimeNano, size int64, currentSessionID string) (*sessionLoad, error) {
@@ -429,8 +471,9 @@ func loadSessionInfoWithLimit(filePath, currentSessionID string, maxLineBytes in
 	var entries []metaEntry
 
 	reader := bufio.NewReaderSize(f, sessionReadBufferBytes)
+	var scratch []byte
 	for {
-		line, readErr := readBoundedLine(reader, maxLineBytes)
+		line, readErr := readBoundedLineSlice(reader, &scratch, maxLineBytes)
 		if errors.Is(readErr, errLineTooLong) {
 			slog.Warn("session: skipping oversized record during metadata scan",
 				"file", filepath.Base(filePath), "maxBytes", maxLineBytes)
@@ -439,8 +482,8 @@ func loadSessionInfoWithLimit(filePath, currentSessionID string, maxLineBytes in
 		if readErr != nil && !errors.Is(readErr, io.EOF) {
 			return nil, fmt.Errorf("session: read %s: %w", filePath, readErr)
 		}
-		if line != "" {
-			entries = scanMetaLine([]byte(line), &meta, entries)
+		if len(line) > 0 {
+			entries = scanMetaLine(line, &meta, entries)
 		}
 		if errors.Is(readErr, io.EOF) {
 			break
@@ -537,14 +580,11 @@ func DeleteSessionByID(chatsDir, sessionID string) (int, error) {
 	}
 	removed := 0
 	for _, e := range entries {
+		if !isSessionFile(e) {
+			continue
+		}
 		name := e.Name()
-		if e.IsDir() || !strings.HasPrefix(name, SessionFilePrefix) {
-			continue
-		}
-		if !strings.HasSuffix(name, ".jsonl") && !strings.HasSuffix(name, ".json") {
-			continue
-		}
-		sl, lErr := loadSessionInfo(filepath.Join(chatsDir, name), "")
+		sl, lErr := loadDirEntryInfoCached(e, filepath.Join(chatsDir, name), "")
 		if lErr != nil || sl.info.ID != sessionID {
 			continue
 		}
@@ -652,7 +692,7 @@ func SetArchivedByID(chatsDir, sessionID string, archived bool) (int, error) {
 			continue
 		}
 		fullPath := filepath.Join(chatsDir, name)
-		sl, lErr := loadSessionInfo(fullPath, "")
+		sl, lErr := loadDirEntryInfoCached(e, fullPath, "")
 		if lErr != nil || sl.info.ID != sessionID {
 			continue
 		}
@@ -859,7 +899,7 @@ func scanSessionTree(chatsDir string) (sessionTree, error) {
 		}
 		name := e.Name()
 		fullPath := filepath.Join(chatsDir, name)
-		sl, lErr := loadSessionInfo(fullPath, "")
+		sl, lErr := loadDirEntryInfoCached(e, fullPath, "")
 		if lErr != nil {
 			tree.unreadable++
 			slog.Warn("session: unreadable session file during tree scan", "file", name, "err", lErr)
@@ -987,18 +1027,9 @@ func applyMetaUpdate(dst, src *MetadataRecord) {
 	if src.BranchedDuringTurn {
 		dst.BranchedDuringTurn = true
 	}
-	if len(src.SessionGrants) > 0 {
-		for _, g := range src.SessionGrants {
-			found := false
-			for _, existing := range dst.SessionGrants {
-				if existing == g {
-					found = true
-					break
-				}
-			}
-			if !found {
-				dst.SessionGrants = append(dst.SessionGrants, g)
-			}
+	for _, g := range src.SessionGrants {
+		if !slices.Contains(dst.SessionGrants, g) {
+			dst.SessionGrants = append(dst.SessionGrants, g)
 		}
 	}
 }
@@ -1111,8 +1142,8 @@ func ListCheckpoints(chatsDir string) ([]CheckpointInfo, error) {
 		})
 	}
 
-	sort.Slice(out, func(i, j int) bool {
-		return out[i].Tag < out[j].Tag
+	slices.SortFunc(out, func(a, b CheckpointInfo) int {
+		return cmp.Compare(a.Tag, b.Tag)
 	})
 	return out, nil
 }

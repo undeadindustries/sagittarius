@@ -281,8 +281,7 @@ func (h *RemoteHost) mapError(op, path string, err error) error {
 	if errors.Is(err, io.EOF) || h.closed.Load() {
 		return fmt.Errorf("%s %s: %w", op, path, ErrHostUnavailable)
 	}
-	var rpcErr *jsonrpc.RPCError
-	if errors.As(err, &rpcErr) {
+	if rpcErr, ok := errors.AsType[*jsonrpc.RPCError](err); ok {
 		return &fs.PathError{Op: op, Path: path, Err: classifyRPCError(rpcErr)}
 	}
 	return err
@@ -763,35 +762,26 @@ func (h *RemoteHost) Command(ctx context.Context, spec tools.ProcessSpec) (tools
 
 	var copyWG sync.WaitGroup
 	if outPipe != nil {
-		copyWG.Add(1)
-		go func() {
-			defer copyWG.Done()
+		copyWG.Go(func() {
 			_, _ = io.Copy(spec.Stdout, outPipe)
-		}()
+		})
 	}
 	if errPipe != nil {
-		copyWG.Add(1)
-		go func() {
-			defer copyWG.Done()
+		copyWG.Go(func() {
 			_, _ = io.Copy(spec.Stderr, errPipe)
-		}()
+		})
 	}
 
-	stopCancelWatch := make(chan struct{})
-	go func() {
-		select {
-		case <-ctx.Done():
-			killCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			defer cancel()
-			var sigRes protocol.HostProcSignalResult
-			_ = h.conn.Call(killCtx, protocol.MethodHostProcSignal, protocol.HostProcSignalParams{
-				ProcID: procID,
-				Signal: int(syscall.SIGKILL),
-				Group:  true,
-			}, &sigRes)
-		case <-stopCancelWatch:
-		}
-	}()
+	stopCancelWatch := context.AfterFunc(ctx, func() {
+		killCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		var sigRes protocol.HostProcSignalResult
+		_ = h.conn.Call(killCtx, protocol.MethodHostProcSignal, protocol.HostProcSignalParams{
+			ProcID: procID,
+			Signal: int(syscall.SIGKILL),
+			Group:  true,
+		}, &sigRes)
+	})
 
 	return &remoteProcess{
 		host:            h,
@@ -877,7 +867,7 @@ type remoteProcess struct {
 	procID          string
 	state           *remoteProcState
 	copyWG          *sync.WaitGroup
-	stopCancelWatch chan struct{}
+	stopCancelWatch func() bool
 	ctx             context.Context
 	exitCode        int
 	waitOnce        sync.Once
@@ -886,7 +876,7 @@ type remoteProcess struct {
 
 func (p *remoteProcess) Wait() error {
 	p.waitOnce.Do(func() {
-		defer close(p.stopCancelWatch)
+		defer p.stopCancelWatch()
 		defer func() {
 			p.host.procsMu.Lock()
 			delete(p.host.procs, p.procID)

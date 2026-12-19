@@ -20,7 +20,7 @@ func TestModelTemperatureRule(t *testing.T) {
 		{"o3-mini", true, true, nil},
 		{"o4-mini", true, true, nil},
 		{"anthropic/claude-opus-4.8", true, true, nil},
-		{"qwen3-coder-next", true, false, floatPtr(1.0)},
+		{"qwen3-coder-next", true, false, new(1.0)},
 		{"gpt-4o", false, false, nil},
 		{"gpt-4o-mini", false, false, nil},
 		{"", false, false, nil},
@@ -38,7 +38,7 @@ func TestModelTemperatureRule(t *testing.T) {
 
 func TestResolveEffectiveTemperature(t *testing.T) {
 	t.Parallel()
-	pin := floatPtr(0.7)
+	pin := new(0.7)
 	settings := &Settings{
 		Providers: &ProvidersSettings{
 			Active: "openai",

@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"unicode/utf8"
 )
 
 const (
@@ -136,18 +137,31 @@ func capFunctionResponse(fr *FunctionResponse, maxChars, headChars, tailChars in
 	}
 }
 
+// runeHeadTail extracts a rune-safe head and tail slice when s exceeds maxChars
+// runes, walking only headChars from the front and tailChars from the back
+// instead of allocating a full []rune copy of s.
 func runeHeadTail(s string, maxChars, headChars, tailChars int) (head string, tail string, omitted int, capped bool) {
-	runes := []rune(s)
-	if len(runes) <= maxChars {
+	if len(s) <= maxChars {
 		return s, "", 0, false
 	}
-	if headChars+tailChars >= len(runes) {
+	totalRunes := utf8.RuneCountInString(s)
+	if totalRunes <= maxChars || headChars+tailChars >= totalRunes {
 		return s, "", 0, false
 	}
-	head = string(runes[:headChars])
-	tail = string(runes[len(runes)-tailChars:])
-	omitted = len(runes) - headChars - tailChars
-	return head, tail, omitted, true
+
+	headEnd := 0
+	for range headChars {
+		_, w := utf8.DecodeRuneInString(s[headEnd:])
+		headEnd += w
+	}
+
+	tailStart := len(s)
+	for range tailChars {
+		_, w := utf8.DecodeLastRuneInString(s[:tailStart])
+		tailStart -= w
+	}
+
+	return s[:headEnd], s[tailStart:], totalRunes - headChars - tailChars, true
 }
 
 // CapResult reports the result of CapOversizedMessages.
@@ -190,25 +204,23 @@ func CapOversizedMessages(history []Message, targetTokens int, estimate Estimate
 		newParts := make([]Part, len(msg.Parts))
 		msgCapped := false
 		for j, p := range msg.Parts {
-			if p.Text != "" && len([]rune(p.Text)) > capThresholdChars {
-				file, err := WriteOffloadFile(outputDir, sessionID, "text", p.Text)
-				if err == nil {
-					head, tail, omitted, _ := runeHeadTail(p.Text, capThresholdChars, keepHeadChars, keepTailChars)
-					newParts[j] = Part{
-						Text: fmt.Sprintf("Content too large. Showing first %s and last %s characters. For full content see: %s\n%s\n\n... [%s characters omitted] ...\n\n%s",
-							withThousands(keepHeadChars), withThousands(keepTailChars), file, head, withThousands(omitted), tail),
-						ThoughtSignature: p.ThoughtSignature,
+			if p.Text != "" {
+				if head, tail, omitted, capped := runeHeadTail(p.Text, capThresholdChars, keepHeadChars, keepTailChars); capped {
+					if file, err := WriteOffloadFile(outputDir, sessionID, "text", p.Text); err == nil {
+						newParts[j] = Part{
+							Text: fmt.Sprintf("Content too large. Showing first %s and last %s characters. For full content see: %s\n%s\n\n... [%s characters omitted] ...\n\n%s",
+								withThousands(keepHeadChars), withThousands(keepTailChars), file, head, withThousands(omitted), tail),
+							ThoughtSignature: p.ThoughtSignature,
+						}
+						msgCapped = true
+						continue
 					}
-					msgCapped = true
-					continue
 				}
 			}
 			if p.FunctionResponse != nil {
 				contentStr := functionResponseString(p.FunctionResponse)
-				if len([]rune(contentStr)) > capThresholdChars {
-					file, err := WriteOffloadFile(outputDir, sessionID, p.FunctionResponse.Name, contentStr)
-					if err == nil {
-						head, tail, omitted, _ := runeHeadTail(contentStr, capThresholdChars, keepHeadChars, keepTailChars)
+				if head, tail, omitted, capped := runeHeadTail(contentStr, capThresholdChars, keepHeadChars, keepTailChars); capped {
+					if file, err := WriteOffloadFile(outputDir, sessionID, p.FunctionResponse.Name, contentStr); err == nil {
 						truncatedMsg := fmt.Sprintf("Output too large. Showing first %s and last %s characters. For full output see: %s\n%s\n\n... [%s characters omitted] ...\n\n%s",
 							withThousands(keepHeadChars), withThousands(keepTailChars), file, head, withThousands(omitted), tail)
 						newParts[j] = Part{
@@ -227,10 +239,15 @@ func CapOversizedMessages(history []Message, targetTokens int, estimate Estimate
 			newParts[j] = p
 		}
 		if msgCapped {
+			oldMsgTokens := estimate(msg.Parts)
+			newMsgTokens := estimate(newParts)
 			out[i] = Message{Role: msg.Role, Parts: newParts, Provider: msg.Provider, Model: msg.Model, Wire: msg.Wire}
 			cappedCount++
-			currentTokens = estimateHistoryTokens(out, estimate)
+			currentTokens += newMsgTokens - oldMsgTokens
 		}
+	}
+	if cappedCount > 0 {
+		currentTokens = estimateHistoryTokens(out, estimate)
 	}
 
 	return CapResult{

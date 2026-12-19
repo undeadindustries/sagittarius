@@ -572,8 +572,7 @@ func mapFSError(op, rel string, err error) error {
 	if err == nil {
 		return nil
 	}
-	var rpc *jsonrpc.RPCError
-	if errors.As(err, &rpc) {
+	if rpc, ok := errors.AsType[*jsonrpc.RPCError](err); ok {
 		return rpc
 	}
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {

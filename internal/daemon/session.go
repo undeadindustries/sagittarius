@@ -16,8 +16,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
-
-	"github.com/google/uuid"
+	"uuid"
 
 	"github.com/undeadindustries/sagittarius/internal/agent"
 	"github.com/undeadindustries/sagittarius/internal/config"
@@ -57,7 +56,7 @@ type pendingInteraction struct {
 	confirmReply chan ui.ConfirmDecision
 	askReply     chan ui.AskAnswer
 	timer        *time.Timer
-	done         chan struct{}
+	stopCancel   func() bool
 	resolved     bool
 }
 
@@ -116,7 +115,7 @@ type managedSession struct {
 	// teardown runs it under opMu; nil means none is staged.
 	pendingMCPReload       func(context.Context) (string, error)
 	pendingMCPReloadReason string
-	mcpReloadWG            sync.WaitGroup
+	bgWG                   sync.WaitGroup
 	leasedRoot             string
 	hostStateVal           string
 	remoteConn             remoteConnector
@@ -729,7 +728,7 @@ func (ms *managedSession) startTurnOpWithHookLocked(
 		}
 		return "", &jsonrpc.RPCError{Code: protocol.ErrCodeTurnInProgress, Message: "a turn is already in progress"}
 	}
-	turnID := "turn-" + uuid.NewString()
+	turnID := "turn-" + uuid.New().String()
 	turnCtx, turnCancel := context.WithCancel(ms.ctx)
 	ms.activeTurnID = turnID
 	ms.turnCancel = turnCancel
@@ -967,7 +966,7 @@ func (ms *managedSession) handleStreamEvent(turnCtx context.Context, turnID stri
 }
 
 func (ms *managedSession) registerConfirmInteraction(turnCtx context.Context, turnID string, ev ui.StreamEvent) {
-	id := "int-" + uuid.NewString()
+	id := "int-" + uuid.New().String()
 	var deadlineStr string
 	if ms.confirmTimeout > 0 {
 		deadlineStr = time.Now().UTC().Add(ms.confirmTimeout).Format(time.RFC3339Nano)
@@ -986,7 +985,6 @@ func (ms *managedSession) registerConfirmInteraction(turnCtx context.Context, tu
 	pi := &pendingInteraction{
 		payload:      payload,
 		confirmReply: ev.ConfirmReply,
-		done:         make(chan struct{}),
 	}
 
 	ms.mu.Lock()
@@ -1023,17 +1021,21 @@ func (ms *managedSession) registerConfirmInteraction(turnCtx context.Context, tu
 		Interaction: &payload,
 	})
 
-	go func() {
-		select {
-		case <-pi.done:
-		case <-turnCtx.Done():
-			_ = ms.resolveConfirm(id, protocol.DecisionDeny, "canceled", false)
-		}
-	}()
+	stopCancel := context.AfterFunc(turnCtx, func() {
+		_ = ms.resolveConfirm(id, protocol.DecisionDeny, "canceled", false)
+	})
+	ms.mu.Lock()
+	if pi.resolved {
+		ms.mu.Unlock()
+		stopCancel()
+		return
+	}
+	pi.stopCancel = stopCancel
+	ms.mu.Unlock()
 }
 
 func (ms *managedSession) registerAskInteraction(turnCtx context.Context, turnID string, ev ui.StreamEvent) {
-	id := "int-" + uuid.NewString()
+	id := "int-" + uuid.New().String()
 	var deadlineStr string
 	if ms.confirmTimeout > 0 {
 		deadlineStr = time.Now().UTC().Add(ms.confirmTimeout).Format(time.RFC3339Nano)
@@ -1054,7 +1056,6 @@ func (ms *managedSession) registerAskInteraction(turnCtx context.Context, turnID
 	pi := &pendingInteraction{
 		payload:  payload,
 		askReply: ev.AskReply,
-		done:     make(chan struct{}),
 	}
 
 	ms.mu.Lock()
@@ -1090,13 +1091,17 @@ func (ms *managedSession) registerAskInteraction(turnCtx context.Context, turnID
 		Interaction: &payload,
 	})
 
-	go func() {
-		select {
-		case <-pi.done:
-		case <-turnCtx.Done():
-			_ = ms.resolveAsk(id, protocol.AskAnswerPayload{Index: -1}, "canceled", false)
-		}
-	}()
+	stopCancel := context.AfterFunc(turnCtx, func() {
+		_ = ms.resolveAsk(id, protocol.AskAnswerPayload{Index: -1}, "canceled", false)
+	})
+	ms.mu.Lock()
+	if pi.resolved {
+		ms.mu.Unlock()
+		stopCancel()
+		return
+	}
+	pi.stopCancel = stopCancel
+	ms.mu.Unlock()
 }
 
 // PendingInteractionKind returns the kind ("confirm" or "ask") of a currently
@@ -1141,13 +1146,15 @@ func (ms *managedSession) resolveConfirm(id, rawDecision, by string, timedOut bo
 	}
 	pi.resolved = true
 	delete(ms.interactions, id)
-	if pi.done != nil {
-		close(pi.done)
-	}
+	stopCancel := pi.stopCancel
+	timer := pi.timer
 	ms.mu.Unlock()
 
-	if pi.timer != nil {
-		pi.timer.Stop()
+	if stopCancel != nil {
+		stopCancel()
+	}
+	if timer != nil {
+		timer.Stop()
 	}
 
 	decision := ui.ConfirmDeny
@@ -1210,13 +1217,15 @@ func (ms *managedSession) resolveAsk(id string, ans protocol.AskAnswerPayload, b
 	}
 	pi.resolved = true
 	delete(ms.interactions, id)
-	if pi.done != nil {
-		close(pi.done)
-	}
+	stopCancel := pi.stopCancel
+	timer := pi.timer
 	ms.mu.Unlock()
 
-	if pi.timer != nil {
-		pi.timer.Stop()
+	if stopCancel != nil {
+		stopCancel()
+	}
+	if timer != nil {
+		timer.Stop()
 	}
 
 	if ms.logger != nil {
@@ -1275,6 +1284,24 @@ func (ms *managedSession) CancelTurn(turnID string) {
 type rebuildTarget struct {
 	scope   config.SettingScope
 	version uint64
+}
+
+// scheduleSettingsRebuild queues an asynchronous settings rebuild tracked by
+// ms.bgWG so session Close never races an in-flight rebuild. Calling bgWG.Go
+// while holding ms.mu guarantees Add never races Close's Wait.
+func (ms *managedSession) scheduleSettingsRebuild(target rebuildTarget) {
+	if ms == nil {
+		return
+	}
+	ms.mu.Lock()
+	if ms.closed || ms.ctx.Err() != nil {
+		ms.mu.Unlock()
+		return
+	}
+	ms.bgWG.Go(func() {
+		ms.rebuildForSettings(ms.ctx, target)
+	})
+	ms.mu.Unlock()
 }
 
 // rebuildForSettings rebuilds the runner so it picks up a settings change. It
@@ -1574,7 +1601,7 @@ func (ms *managedSession) Close(reason string) error {
 	if ms.warmupDone != nil {
 		<-ms.warmupDone
 	}
-	ms.mcpReloadWG.Wait()
+	ms.bgWG.Wait()
 	return ms.eng.Close()
 }
 

@@ -317,21 +317,22 @@ func scanAnthropicSSE(
 	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
 
 	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
-		if line == "" || strings.HasPrefix(line, ":") || strings.HasPrefix(line, "event:") {
+		line := bytes.TrimSpace(scanner.Bytes())
+		if len(line) == 0 || line[0] == ':' || bytes.HasPrefix(line, sseEventPrefix) {
 			continue
 		}
-		if !strings.HasPrefix(line, "data:") {
+		rawPayload, ok := bytes.CutPrefix(line, sseDataPrefix)
+		if !ok {
 			continue
 		}
-		payload := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
-		if payload == "" || payload == "[DONE]" {
+		payload := bytes.TrimSpace(rawPayload)
+		if len(payload) == 0 || bytes.Equal(payload, sseDoneBytes) {
 			continue
 		}
 
 		var event AnthropicSseEvent
-		if err := json.Unmarshal([]byte(payload), &event); err != nil {
-			preview := payload
+		if err := json.Unmarshal(payload, &event); err != nil {
+			preview := string(payload)
 			if len(preview) > 256 {
 				preview = preview[:256] + "..."
 			}

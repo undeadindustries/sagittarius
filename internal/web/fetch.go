@@ -7,6 +7,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"strings"
 	"sync"
@@ -25,8 +26,8 @@ const DefaultMaxBytes = 250 * 1024
 // ParsePrompt extracts all http/https URLs from a prompt text, matching
 // the heuristic logic from gemini-cli.
 func ParsePrompt(text string) (validUrls []string, errs []string) {
-	tokens := strings.Fields(text)
-	for _, token := range tokens {
+	tokens := strings.FieldsSeq(text)
+	for token := range tokens {
 		if strings.Contains(token, "://") {
 			u, err := url.Parse(token)
 			if err != nil {
@@ -53,10 +54,13 @@ func NormalizeURL(u string) string {
 	if strings.HasSuffix(parsed.Path, "/") && len(parsed.Path) > 1 {
 		parsed.Path = strings.TrimSuffix(parsed.Path, "/")
 	}
-	if parsed.Scheme == "http" && parsed.Port() == "80" {
-		parsed.Host = parsed.Hostname()
-	} else if parsed.Scheme == "https" && parsed.Port() == "443" {
-		parsed.Host = parsed.Hostname()
+	if (parsed.Scheme == "http" && parsed.Port() == "80") ||
+		(parsed.Scheme == "https" && parsed.Port() == "443") {
+		host := parsed.Hostname()
+		if strings.Contains(host, ":") {
+			host = "[" + host + "]"
+		}
+		parsed.Host = host
 	}
 	return parsed.String()
 }
@@ -138,54 +142,81 @@ func IsPrivateHost(host string) bool {
 	return false
 }
 
+var (
+	// cgnatPrefix covers RFC 6598 Shared Address Space (CGNAT / Tailscale).
+	cgnatPrefix = netip.MustParsePrefix("100.64.0.0/10")
+	// thisNetPrefix covers RFC 1122 "this network" addresses (0.0.0.0/8).
+	thisNetPrefix = netip.MustParsePrefix("0.0.0.0/8")
+	// benchmarkPrefix covers RFC 2544 IANA benchmark testing addresses.
+	benchmarkPrefix = netip.MustParsePrefix("198.18.0.0/15")
+)
+
 func isPrivateIP(ip net.IP) bool {
-	if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified() {
+	addr, ok := netip.AddrFromSlice(ip)
+	if !ok {
 		return true
 	}
-	// Check IANA benchmark testing range (198.18.0.0/15)
-	if ip4 := ip.To4(); ip4 != nil {
-		if ip4[0] == 198 && (ip4[1]&0xFE) == 18 {
-			return true
+	addr = addr.Unmap()
+	if addr.IsLoopback() ||
+		addr.IsPrivate() ||
+		addr.IsLinkLocalUnicast() ||
+		addr.IsLinkLocalMulticast() ||
+		addr.IsInterfaceLocalMulticast() ||
+		addr.IsMulticast() ||
+		addr.IsUnspecified() {
+		return true
+	}
+	return cgnatPrefix.Contains(addr) ||
+		thisNetPrefix.Contains(addr) ||
+		benchmarkPrefix.Contains(addr)
+}
+
+func safeDialContext(ctx context.Context, network, addr string) (net.Conn, error) {
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return nil, err
+	}
+
+	if strings.EqualFold(host, "localhost") {
+		return nil, fmt.Errorf("access to private IP blocked: %s", addr)
+	}
+
+	ips, err := net.DefaultResolver.LookupIP(ctx, "ip", host)
+	if err != nil {
+		return nil, err
+	}
+
+	var safeIP net.IP
+	for _, ip := range ips {
+		if isPrivateIP(ip) {
+			return nil, fmt.Errorf("access to private IP blocked: %s resolves to %s", host, ip.String())
+		}
+		if safeIP == nil {
+			safeIP = ip
 		}
 	}
-	return false
+
+	if safeIP == nil {
+		return nil, fmt.Errorf("no valid IP for host %s", host)
+	}
+
+	d := net.Dialer{
+		Timeout:   30 * time.Second,
+		KeepAlive: 30 * time.Second,
+	}
+	// Connect directly to the resolved safe IP to prevent DNS rebinding
+	return d.DialContext(ctx, network, net.JoinHostPort(safeIP.String(), port))
+}
+
+func newSafeTransport() *http.Transport {
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	tr.DialContext = safeDialContext
+	return tr
 }
 
 var safeHTTPClient = &http.Client{
-	Timeout: 10 * time.Second,
-	Transport: &http.Transport{
-		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-			host, port, err := net.SplitHostPort(addr)
-			if err != nil {
-				return nil, err
-			}
-
-			if host == "localhost" {
-				return nil, fmt.Errorf("access to private IP blocked: %s", addr)
-			}
-
-			ips, err := net.DefaultResolver.LookupIP(ctx, "ip", host)
-			if err != nil {
-				return nil, err
-			}
-
-			var safeIP net.IP
-			for _, ip := range ips {
-				if isPrivateIP(ip) {
-					return nil, fmt.Errorf("access to private IP blocked: %s resolves to %s", host, ip.String())
-				}
-				safeIP = ip
-			}
-
-			if safeIP == nil {
-				return nil, fmt.Errorf("no valid IP for host %s", host)
-			}
-
-			var d net.Dialer
-			// Connect directly to the resolved safe IP to prevent DNS rebinding
-			return d.DialContext(ctx, network, net.JoinHostPort(safeIP.String(), port))
-		},
-	},
+	Timeout:   10 * time.Second,
+	Transport: newSafeTransport(),
 }
 
 // FetchURL fetches a URL using the safe client, enforcing SSRF rules, rate limits,

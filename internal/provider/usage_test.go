@@ -34,17 +34,17 @@ func TestAnthropicUsageTotalInputNeverExceeds100PercentCacheHit(t *testing.T) {
 		Type: "message_start",
 		Message: &anthropicSseMessage{
 			Usage: &anthropicSseUsage{
-				InputTokens:              intPtr(10),
-				CacheReadInputTokens:     intPtr(900),
-				CacheCreationInputTokens: intPtr(90),
-				OutputTokens:             intPtr(1),
+				InputTokens:              new(10),
+				CacheReadInputTokens:     new(900),
+				CacheCreationInputTokens: new(90),
+				OutputTokens:             new(1),
 			},
 		},
 	}, state)
 	_, _ = MapAnthropicSseEvent(AnthropicSseEvent{
 		Type:  "message_delta",
 		Delta: &anthropicSseDelta{StopReason: "end_turn"},
-		Usage: &anthropicSseUsage{OutputTokens: intPtr(25)},
+		Usage: &anthropicSseUsage{OutputTokens: new(25)},
 	}, state)
 	chunks, err := MapAnthropicSseEvent(AnthropicSseEvent{Type: "message_stop"}, state)
 	if err != nil {
@@ -58,8 +58,6 @@ func TestAnthropicUsageTotalInputNeverExceeds100PercentCacheHit(t *testing.T) {
 		t.Fatalf("cache hit pct = %d%%, must not exceed 100%%", hitPct)
 	}
 }
-
-func intPtr(v int) *int { return &v }
 
 // TestOpenAIChatUsageParsed verifies that a standard OpenAI-chat stream with a
 // trailing usage object emits a StreamResponse with non-zero token counts.

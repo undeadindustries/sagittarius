@@ -240,8 +240,7 @@ func (s *Server) handleFSGitCheckout(ctx context.Context, raw json.RawMessage) (
 	res, err := b.GitCheckout(ctx, in)
 	// Always notify subscribers after a checkout attempt ran: a hook failure or
 	// timeout can still have updated HEAD or working-tree files.
-	var rpcErr *jsonrpc.RPCError
-	if err == nil || !errors.As(err, &rpcErr) || rpcErr.Code != jsonrpc.ErrInvalidParams {
+	if rpcErr, ok := errors.AsType[*jsonrpc.RPCError](err); err == nil || !ok || rpcErr.Code != jsonrpc.ErrInvalidParams {
 		s.emitWorkspaceGitChanged(in.Ref)
 	}
 	if err != nil {

@@ -82,8 +82,7 @@ func TestStagedUploadParityAndRawReadAcrossLocalAndProxyHost(t *testing.T) {
 				Path:      "uploads/bundle.bin",
 				Overwrite: false,
 			})
-			var rpcErr *jsonrpc.RPCError
-			if !errors.As(conflictErr, &rpcErr) || rpcErr.Code != protocol.ErrCodeFSConflict {
+			if rpcErr, ok := errors.AsType[*jsonrpc.RPCError](conflictErr); !ok || rpcErr.Code != protocol.ErrCodeFSConflict {
 				t.Fatalf("BeginUpload(Overwrite=false) err = %v, want ErrCodeFSConflict", conflictErr)
 			}
 

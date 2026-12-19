@@ -10,7 +10,7 @@ GOPATH := $(shell $(GO) env GOPATH)
 export PATH := $(GOPATH)/bin:$(PATH)
 
 GOLANGCI_LINT := github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.15.0
-GOVULNCHECK := golang.org/x/vuln/cmd/govulncheck@latest
+GOVULNCHECK := golang.org/x/vuln/cmd/govulncheck@v1.11.0
 
 BIN_DIR := bin
 BINARY := $(BIN_DIR)/sagittarius
@@ -18,7 +18,7 @@ MODULE := github.com/undeadindustries/sagittarius
 
 # Rebuild when any Go source or module metadata changes (avoid stale bin/sagittarius).
 GO_PKG := ./...
-GO_SOURCES := $(shell $(GO) list -f '{{range .GoFiles}}{{$$.Dir}}/{{.}} {{end}}' $(GO_PKG) 2>/dev/null)
+GO_SOURCES = $(shell $(GO) list -tags '$(BUILD_TAGS)' -f '{{range .GoFiles}}{{$$.Dir}}/{{.}} {{end}}' $(GO_PKG) 2>/dev/null)
 
 VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
 COMMIT ?= $(shell git rev-parse --short HEAD 2>/dev/null || echo none)
@@ -108,7 +108,8 @@ vet:
 	$(GO) vet -tags '$(BUILD_TAGS)' ./...
 
 lint:
-	$(GO) run $(GOLANGCI_LINT) run ./...
+	$(GO) run $(GOLANGCI_LINT) run --build-tags '$(BUILD_TAGS)' ./...
+	$(DESKTOP_ENV) $(GO) run -C desktop $(GOLANGCI_LINT) run ./...
 
 race:
 	$(GO) test -tags '$(BUILD_TAGS)' -race ./...
@@ -122,7 +123,8 @@ tools:
 	$(GO) install $(GOVULNCHECK)
 
 vulncheck:
-	$(GO) run $(GOVULNCHECK) ./...
+	$(GO) run $(GOVULNCHECK) -tags '$(BUILD_TAGS)' ./...
+	$(DESKTOP_ENV) $(GO) run $(GOVULNCHECK) -C desktop ./...
 
 release-snapshot:
 	goreleaser release --snapshot --clean

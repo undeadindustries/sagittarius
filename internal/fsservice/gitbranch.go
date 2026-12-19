@@ -85,7 +85,7 @@ func ValidateGitBranchName(name string) error {
 			return fmt.Errorf("branch name contains forbidden character %q", b)
 		}
 	}
-	for _, seg := range strings.Split(name, "/") {
+	for seg := range strings.SplitSeq(name, "/") {
 		if seg == "" || strings.HasPrefix(seg, ".") || strings.HasSuffix(seg, ".") || strings.HasSuffix(seg, ".lock") {
 			return fmt.Errorf("branch name contains invalid path component %q", seg)
 		}
@@ -113,7 +113,7 @@ func ParseAheadBehind(track string) (ahead, behind int) {
 	if trimmed == "" {
 		return 0, 0
 	}
-	for _, part := range strings.Split(trimmed, ",") {
+	for part := range strings.SplitSeq(trimmed, ",") {
 		fields := strings.Fields(strings.TrimSpace(part))
 		if len(fields) != 2 {
 			continue
@@ -316,8 +316,7 @@ func (b *LocalBackend) newLocalGitRunner(env []string) gitOpRunner {
 		cmd.WaitDelay = gitGracefulCancelWait
 		err := cmd.Run()
 		if err != nil {
-			var exitErr *exec.ExitError
-			if errors.As(err, &exitErr) {
+			if exitErr, ok := errors.AsType[*exec.ExitError](err); ok {
 				return out.buf.Bytes(), errBuf.buf.Bytes(), out.truncated, exitErr.ExitCode(), nil
 			}
 			return out.buf.Bytes(), errBuf.buf.Bytes(), out.truncated, -1, err

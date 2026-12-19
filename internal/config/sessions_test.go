@@ -2,8 +2,6 @@ package config
 
 import "testing"
 
-func strPtr(s string) *string { return &s }
-
 func TestSessionsAutoTitle(t *testing.T) {
 	tests := []struct {
 		name    string
@@ -14,25 +12,25 @@ func TestSessionsAutoTitle(t *testing.T) {
 		{name: "nil settings default prompt", global: nil, project: nil, want: AutoTitlePrompt},
 		{
 			name:    "global auto",
-			global:  &Settings{Sagittarius: &SagittariusSettings{Sessions: &SagittariusSessionsConfig{AutoTitle: strPtr("auto")}}},
+			global:  &Settings{Sagittarius: &SagittariusSettings{Sessions: &SagittariusSessionsConfig{AutoTitle: new("auto")}}},
 			project: nil,
 			want:    AutoTitleAuto,
 		},
 		{
 			name:    "global auto, project off wins",
-			global:  &Settings{Sagittarius: &SagittariusSettings{Sessions: &SagittariusSessionsConfig{AutoTitle: strPtr("auto")}}},
-			project: &Settings{Sagittarius: &SagittariusSettings{Sessions: &SagittariusSessionsConfig{AutoTitle: strPtr("off")}}},
+			global:  &Settings{Sagittarius: &SagittariusSettings{Sessions: &SagittariusSessionsConfig{AutoTitle: new("auto")}}},
+			project: &Settings{Sagittarius: &SagittariusSettings{Sessions: &SagittariusSessionsConfig{AutoTitle: new("off")}}},
 			want:    AutoTitleOff,
 		},
 		{
 			name:    "unrecognized value falls back to prompt",
-			global:  &Settings{Sagittarius: &SagittariusSettings{Sessions: &SagittariusSessionsConfig{AutoTitle: strPtr("bogus")}}},
+			global:  &Settings{Sagittarius: &SagittariusSettings{Sessions: &SagittariusSessionsConfig{AutoTitle: new("bogus")}}},
 			project: nil,
 			want:    AutoTitlePrompt,
 		},
 		{
 			name:    "empty string falls back to prompt",
-			global:  &Settings{Sagittarius: &SagittariusSettings{Sessions: &SagittariusSessionsConfig{AutoTitle: strPtr("")}}},
+			global:  &Settings{Sagittarius: &SagittariusSettings{Sessions: &SagittariusSessionsConfig{AutoTitle: new("")}}},
 			project: nil,
 			want:    AutoTitlePrompt,
 		},
@@ -80,8 +78,8 @@ func TestSessionsConfigRoundTrip(t *testing.T) {
 
 // TestSessionsMerge verifies project-over-global merge of the sessions block.
 func TestSessionsMerge(t *testing.T) {
-	global := &SagittariusSessionsConfig{AutoTitle: strPtr("auto"), RecordReasoning: boolPtr(false)}
-	project := &SagittariusSessionsConfig{AutoTitle: strPtr("off"), RecordReasoning: boolPtr(true)}
+	global := &SagittariusSessionsConfig{AutoTitle: new("auto"), RecordReasoning: new(false)}
+	project := &SagittariusSessionsConfig{AutoTitle: new("off"), RecordReasoning: new(true)}
 
 	if got := mergeSessionsConfig(global, project); got == nil || *got.AutoTitle != "off" || got.RecordReasoning == nil || !*got.RecordReasoning {
 		t.Errorf("merge project-over-global = %v, want off + recordReasoning:true", got)

@@ -51,6 +51,30 @@ func TestComposeCustomProviderBaseURL(t *testing.T) {
 			want:      "https://api.example.com/v1",
 		},
 		{
+			name:      "bare IPv6 host brackets with default port",
+			hostOrURL: "::1",
+			port:      "",
+			want:      "http://[::1]:8000",
+		},
+		{
+			name:      "bracketed bare IPv6 host with explicit port",
+			hostOrURL: "[::1]",
+			port:      "11434",
+			want:      "http://[::1]:11434",
+		},
+		{
+			name:      "full IPv6 URL without port receives port",
+			hostOrURL: "http://[::1]/v1",
+			port:      "9000",
+			want:      "http://[::1]:9000/v1",
+		},
+		{
+			name:      "full IPv6 URL with port ignores port field",
+			hostOrURL: "http://[2001:db8::1]:8000/v1",
+			port:      "9999",
+			want:      "http://[2001:db8::1]:8000/v1",
+		},
+		{
 			name:      "empty hostOrURL returns error",
 			hostOrURL: "",
 			port:      "",
@@ -112,6 +136,20 @@ func TestParseCustomProviderEndpoint(t *testing.T) {
 			baseURL:   "http://127.0.0.1:8000/v1",
 			wantHost:  "http://127.0.0.1/v1",
 			wantPort:  "8000",
+			wantNoErr: true,
+		},
+		{
+			name:      "IPv6 URL with port re-brackets host",
+			baseURL:   "http://[::1]:8000/v1",
+			wantHost:  "http://[::1]/v1",
+			wantPort:  "8000",
+			wantNoErr: true,
+		},
+		{
+			name:      "IPv6 URL without port preserves brackets",
+			baseURL:   "https://[2001:db8::1]/v1",
+			wantHost:  "https://[2001:db8::1]/v1",
+			wantPort:  "",
 			wantNoErr: true,
 		},
 	}

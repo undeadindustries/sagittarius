@@ -216,9 +216,26 @@ func TestDaemonFSWatchMultiClientUnionDisconnectAndForget(t *testing.T) {
 	waitPath("cli1", ch1, "a/one.txt")
 	waitPath("cli2", ch2, "a/one.txt")
 
-	// Disconnecting cli1 keeps cli2 subscribed on b/.
+	// Disconnecting cli1 detaches its subscription while keeping cli2 subscribed on b/.
 	_ = cli1.Close()
-	time.Sleep(50 * time.Millisecond)
+	detachDeadline := time.Now().Add(2 * time.Second)
+	for {
+		srv.fsWatchMgr.mu.Lock()
+		var subCount int
+		for _, ww := range srv.fsWatchMgr.workspaces {
+			ww.subsMu.Lock()
+			subCount += len(ww.subs)
+			ww.subsMu.Unlock()
+		}
+		srv.fsWatchMgr.mu.Unlock()
+		if subCount == 1 {
+			break
+		}
+		if time.Now().After(detachDeadline) {
+			t.Fatalf("fsWatch subscriber count = %d after cli1 close, want 1", subCount)
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
 	if srv.ActiveWorkspaceWatchCount() != 1 {
 		t.Fatalf("ActiveWorkspaceWatchCount() = %d after cli1 close, want 1", srv.ActiveWorkspaceWatchCount())
 	}

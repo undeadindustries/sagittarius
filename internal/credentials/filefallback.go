@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/user"
 	"path/filepath"
+	"strings"
 	"sync"
 
 	"github.com/undeadindustries/sagittarius/internal/config"
@@ -274,9 +275,36 @@ func (f *fileStore) saveData(data map[string]map[string]string) error {
 	if err != nil {
 		return err
 	}
-	if err := os.WriteFile(f.path, encrypted, 0o600); err != nil {
-		return fmt.Errorf("write credentials file: %w", err)
+	tmp, err := os.CreateTemp(dir, ".sag-cred-*.tmp")
+	if err != nil {
+		return fmt.Errorf("create temp credentials file: %w", err)
 	}
+	tmpPath := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("chmod temp credentials file: %w", err)
+	}
+	if _, err := tmp.Write(encrypted); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("write temp credentials file: %w", err)
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("sync temp credentials file: %w", err)
+	}
+	if err := tmp.Close(); err != nil {
+		return fmt.Errorf("close temp credentials file: %w", err)
+	}
+	if err := os.Rename(tmpPath, f.path); err != nil {
+		return fmt.Errorf("rename credentials file: %w", err)
+	}
+	cleanup = false
 	return nil
 }
 
@@ -301,19 +329,23 @@ func encryptFilePayload(plain, key []byte) ([]byte, error) {
 }
 
 func decryptFilePayload(raw, key []byte) ([]byte, error) {
-	parts := splitEncryptedPayload(string(raw))
-	if len(parts) != 3 {
+	ivHex, rest, ok := strings.Cut(string(raw), ":")
+	if !ok {
 		return nil, errors.New("invalid encrypted data format")
 	}
-	iv, err := hex.DecodeString(parts[0])
+	tagHex, encHex, ok := strings.Cut(rest, ":")
+	if !ok {
+		return nil, errors.New("invalid encrypted data format")
+	}
+	iv, err := hex.DecodeString(ivHex)
 	if err != nil {
 		return nil, fmt.Errorf("decode iv: %w", err)
 	}
-	authTag, err := hex.DecodeString(parts[1])
+	authTag, err := hex.DecodeString(tagHex)
 	if err != nil {
 		return nil, fmt.Errorf("decode auth tag: %w", err)
 	}
-	encrypted, err := hex.DecodeString(parts[2])
+	encrypted, err := hex.DecodeString(encHex)
 	if err != nil {
 		return nil, fmt.Errorf("decode ciphertext: %w", err)
 	}
@@ -331,48 +363,4 @@ func decryptFilePayload(raw, key []byte) ([]byte, error) {
 		return nil, errors.New("unable to authenticate data")
 	}
 	return plain, nil
-}
-
-func splitEncryptedPayload(s string) []string {
-	return []string{
-		segmentBefore(s, 0),
-		segmentBefore(s, 1),
-		segmentAfterSecondColon(s),
-	}
-}
-
-func segmentBefore(s string, idx int) string {
-	start := 0
-	for i := 0; i <= idx; i++ {
-		pos := indexFrom(s, ':', start)
-		if pos < 0 {
-			return ""
-		}
-		if i == idx {
-			return s[start:pos]
-		}
-		start = pos + 1
-	}
-	return ""
-}
-
-func segmentAfterSecondColon(s string) string {
-	start := 0
-	for i := 0; i < 2; i++ {
-		pos := indexFrom(s, ':', start)
-		if pos < 0 {
-			return ""
-		}
-		start = pos + 1
-	}
-	return s[start:]
-}
-
-func indexFrom(s string, sep byte, start int) int {
-	for i := start; i < len(s); i++ {
-		if s[i] == sep {
-			return i
-		}
-	}
-	return -1
 }

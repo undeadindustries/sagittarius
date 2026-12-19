@@ -137,7 +137,7 @@ func resolveInSlicePATH(command string, env []string) string {
 	if !ok {
 		return command
 	}
-	for _, dir := range strings.Split(pathEnv, string(os.PathListSeparator)) {
+	for dir := range strings.SplitSeq(pathEnv, string(os.PathListSeparator)) {
 		if dir == "" {
 			dir = "."
 		}

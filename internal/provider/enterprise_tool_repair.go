@@ -1,10 +1,9 @@
 package provider
 
 import (
-	"encoding/json"
+	jsonv2 "encoding/json/v2"
 	"errors"
 	"fmt"
-	"io"
 	"strings"
 )
 
@@ -230,85 +229,17 @@ func extractAttemptedToolName(raw string) string {
 	return candidate
 }
 
-// checkNoDuplicateJSONKeys walks candidate with encoding/json's streaming
-// decoder and rejects any JSON object containing duplicate keys (at any depth)
-// or unexpected trailing tokens. This prevents a repair heuristic from splitting
-// embedded content into a duplicate "file_path" or "content" key that silently
-// overrides the real argument under json.Unmarshal's last-key-wins semantics.
-func checkNoDuplicateJSONKeys(candidate string) error {
-	dec := json.NewDecoder(strings.NewReader(candidate))
-	tok, err := dec.Token()
-	if err != nil {
-		return err
-	}
-	if err := walkJSONTokenForDuplicates(dec, tok); err != nil {
-		return err
-	}
-	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
-		return errors.New("unexpected trailing JSON data")
-	}
-	return nil
-}
-
-func walkJSONTokenForDuplicates(dec *json.Decoder, tok json.Token) error {
-	delim, ok := tok.(json.Delim)
-	if !ok {
-		return nil
-	}
-	switch delim {
-	case '{':
-		seen := make(map[string]struct{})
-		for dec.More() {
-			keyTok, err := dec.Token()
-			if err != nil {
-				return err
-			}
-			key, ok := keyTok.(string)
-			if !ok {
-				return fmt.Errorf("expected string object key, got %T", keyTok)
-			}
-			if _, dup := seen[key]; dup {
-				return fmt.Errorf("duplicate JSON key %q", key)
-			}
-			seen[key] = struct{}{}
-			valTok, err := dec.Token()
-			if err != nil {
-				return err
-			}
-			if err := walkJSONTokenForDuplicates(dec, valTok); err != nil {
-				return err
-			}
-		}
-		if _, err := dec.Token(); err != nil {
-			return err
-		}
-	case '[':
-		for dec.More() {
-			elemTok, err := dec.Token()
-			if err != nil {
-				return err
-			}
-			if err := walkJSONTokenForDuplicates(dec, elemTok); err != nil {
-				return err
-			}
-		}
-		if _, err := dec.Token(); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
+// unmarshalEnterpriseToolCall decodes a shimmed tool-call JSON object in a
+// single pass via encoding/json/v2, which natively rejects duplicate keys at
+// any depth, invalid UTF-8, and unexpected trailing tokens.
 func unmarshalEnterpriseToolCall(candidate string, schemas enterpriseToolSchemaIndex, repaired bool) (string, map[string]any, error) {
-	if err := checkNoDuplicateJSONKeys(candidate); err != nil {
-		return "", nil, err
-	}
 	var payload shimToolCallPayload
-	dec := json.NewDecoder(strings.NewReader(candidate))
-	if repaired {
-		dec.DisallowUnknownFields()
-	}
-	if err := dec.Decode(&payload); err != nil {
+	if err := jsonv2.Unmarshal(
+		[]byte(candidate),
+		&payload,
+		jsonv2.RejectUnknownMembers(repaired),
+		jsonv2.MatchCaseInsensitiveNames(!repaired),
+	); err != nil {
 		return "", nil, err
 	}
 	name := strings.TrimSpace(payload.Name)

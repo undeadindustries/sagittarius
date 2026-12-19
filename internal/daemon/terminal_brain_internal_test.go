@@ -8,30 +8,17 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/undeadindustries/sagittarius/pkg/protocol"
 	"github.com/undeadindustries/sagittarius/pkg/protocol/jsonrpc"
 )
 
-const brainTermTestWait = 2 * time.Second
-
 // ackRecorder sums compensating TerminalAck credit sent by a brainTermSub.
 type ackRecorder struct{ total atomic.Int64 }
 
 func (r *ackRecorder) ack(_ context.Context, n int) { r.total.Add(int64(n)) }
-
-func (r *ackRecorder) waitFor(t *testing.T, want int64) {
-	t.Helper()
-	deadline := time.Now().Add(brainTermTestWait)
-	for time.Now().Before(deadline) {
-		if r.total.Load() == want {
-			return
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
-	t.Fatalf("acked bytes = %d, want %d", r.total.Load(), want)
-}
 
 // newEventSinkConn returns a jsonrpc.Conn whose notifications are decoded into
 // the returned channel, so tests can observe exactly what a client received.
@@ -79,85 +66,94 @@ func outputEvent(n int) protocol.Event {
 
 func TestBrainTermSubOverflowCreditsDropsAndKeepsExit(t *testing.T) {
 	t.Parallel()
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	synctest.Test(t, func(t *testing.T) {
+		ctx := t.Context()
 
-	const chunk = 100
-	const extra = 5
-	rec := &ackRecorder{}
-	conn, events := newEventSinkConn(t)
-	sub := newUnstartedBrainTermSub(ctx, conn, rec.ack)
+		const chunk = 100
+		const extra = 5
+		rec := &ackRecorder{}
+		conn, events := newEventSinkConn(t)
+		sub := newUnstartedBrainTermSub(ctx, conn, rec.ack)
 
-	for range brainTermSubQueueCap {
-		sub.enqueue(outputEvent(chunk))
-	}
-	for range extra {
-		sub.enqueue(outputEvent(chunk)) // queue full: dropped and credited
-	}
-	code := 0
-	sub.enqueue(protocol.Event{Type: protocol.EventTerminalExit, TermID: "t1", ExitCode: &code})
-	rec.waitFor(t, extra*chunk)
-
-	sub.closeAfterDrain()
-	go sub.pump(ctx)
-
-	outputs := 0
-	deadline := time.After(brainTermTestWait)
-	for {
-		select {
-		case ev := <-events:
-			switch ev.Type {
-			case protocol.EventTerminalOutput:
-				outputs++
-			case protocol.EventTerminalExit:
-				if outputs != brainTermSubQueueCap {
-					t.Fatalf("exit delivered after %d outputs, want %d", outputs, brainTermSubQueueCap)
-				}
-				return
-			}
-		case <-deadline:
-			t.Fatalf("terminal_exit never delivered (outputs=%d)", outputs)
+		for range brainTermSubQueueCap {
+			sub.enqueue(outputEvent(chunk))
 		}
-	}
+		for range extra {
+			sub.enqueue(outputEvent(chunk)) // queue full: dropped and credited
+		}
+		code := 0
+		sub.enqueue(protocol.Event{Type: protocol.EventTerminalExit, TermID: "t1", ExitCode: &code})
+		synctest.Wait()
+		if got := rec.total.Load(); got != extra*chunk {
+			t.Fatalf("acked bytes = %d, want %d", got, extra*chunk)
+		}
+
+		sub.closeAfterDrain()
+		go sub.pump(ctx)
+		synctest.Wait()
+
+		outputs := 0
+		for {
+			select {
+			case ev := <-events:
+				switch ev.Type {
+				case protocol.EventTerminalOutput:
+					outputs++
+				case protocol.EventTerminalExit:
+					if outputs != brainTermSubQueueCap {
+						t.Fatalf("exit delivered after %d outputs, want %d", outputs, brainTermSubQueueCap)
+					}
+					return
+				}
+			default:
+				t.Fatalf("terminal_exit never delivered (outputs=%d)", outputs)
+			}
+		}
+	})
 }
 
 func TestBrainTermSubCloseImmediateCreditsUndelivered(t *testing.T) {
 	t.Parallel()
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	synctest.Test(t, func(t *testing.T) {
+		ctx := t.Context()
 
-	const chunk = 64
-	const queued = 10
-	rec := &ackRecorder{}
-	conn, events := newEventSinkConn(t)
-	sub := newUnstartedBrainTermSub(ctx, conn, rec.ack)
-	for range queued {
+		const chunk = 64
+		const queued = 10
+		rec := &ackRecorder{}
+		conn, events := newEventSinkConn(t)
+		sub := newUnstartedBrainTermSub(ctx, conn, rec.ack)
+		for range queued {
+			sub.enqueue(outputEvent(chunk))
+		}
+		sub.closeImmediate()
+
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			sub.pump(ctx)
+		}()
+		synctest.Wait()
+
+		select {
+		case <-done:
+		default:
+			t.Fatal("pump did not exit after closeImmediate")
+		}
+		if got := rec.total.Load(); got != queued*chunk {
+			t.Fatalf("acked bytes = %d, want %d", got, queued*chunk)
+		}
+		select {
+		case ev := <-events:
+			t.Fatalf("event delivered after closeImmediate: %+v", ev)
+		default:
+		}
+		// Further enqueues after close are ignored and never credited twice.
 		sub.enqueue(outputEvent(chunk))
-	}
-	sub.closeImmediate()
-
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		sub.pump(ctx)
-	}()
-	select {
-	case <-done:
-	case <-time.After(brainTermTestWait):
-		t.Fatal("pump did not exit after closeImmediate")
-	}
-	rec.waitFor(t, queued*chunk)
-	select {
-	case ev := <-events:
-		t.Fatalf("event delivered after closeImmediate: %+v", ev)
-	default:
-	}
-	// Further enqueues after close are ignored and never credited twice.
-	sub.enqueue(outputEvent(chunk))
-	time.Sleep(20 * time.Millisecond)
-	if got := rec.total.Load(); got != queued*chunk {
-		t.Fatalf("acked bytes after post-close enqueue = %d, want %d", got, queued*chunk)
-	}
+		synctest.Wait()
+		if got := rec.total.Load(); got != queued*chunk {
+			t.Fatalf("acked bytes after post-close enqueue = %d, want %d", got, queued*chunk)
+		}
+	})
 }
 
 // TestBrainTermOrphanTimer covers the brain-side orphan grace for brain-remote
@@ -209,31 +205,34 @@ func TestBrainTermOrphanTimer(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			var (
-				mu     sync.Mutex
-				killed []brainTermOwned
-			)
-			s := &Server{}
-			s.brainOrphans.grace = grace
-			s.brainOrphans.expire = func(bt brainTermOwned) {
-				mu.Lock()
-				killed = append(killed, bt)
-				mu.Unlock()
-			}
-			tc.run(s)
-			time.Sleep(settle)
-
-			mu.Lock()
-			defer mu.Unlock()
-			if got := len(killed) > 0; got != tc.wantKill {
-				t.Fatalf("orphan kill fired = %v (%+v), want %v", got, killed, tc.wantKill)
-			}
-			if tc.wantKill {
-				want := brainTermOwned{hostID: "host1", root: "/srv/proj", termID: "t1"}
-				if len(killed) != 1 || killed[0] != want {
-					t.Fatalf("killed = %+v, want exactly [%+v]", killed, want)
+			synctest.Test(t, func(t *testing.T) {
+				var (
+					mu     sync.Mutex
+					killed []brainTermOwned
+				)
+				s := &Server{}
+				s.brainOrphans.grace = grace
+				s.brainOrphans.expire = func(bt brainTermOwned) {
+					mu.Lock()
+					killed = append(killed, bt)
+					mu.Unlock()
 				}
-			}
+				tc.run(s)
+				time.Sleep(settle)
+				synctest.Wait()
+
+				mu.Lock()
+				defer mu.Unlock()
+				if got := len(killed) > 0; got != tc.wantKill {
+					t.Fatalf("orphan kill fired = %v (%+v), want %v", got, killed, tc.wantKill)
+				}
+				if tc.wantKill {
+					want := brainTermOwned{hostID: "host1", root: "/srv/proj", termID: "t1"}
+					if len(killed) != 1 || killed[0] != want {
+						t.Fatalf("killed = %+v, want exactly [%+v]", killed, want)
+					}
+				}
+			})
 		})
 	}
 }

@@ -6,6 +6,7 @@ import (
 	"crypto/ecdsa"
 	"crypto/ed25519"
 	"crypto/elliptic"
+	"crypto/mldsa"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/sha256"
@@ -15,7 +16,6 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
-	"math/big"
 	"net"
 	"strings"
 	"time"
@@ -72,17 +72,14 @@ func InitCA(commonName string, now time.Time) (*CA, error) {
 	if err != nil {
 		return nil, fmt.Errorf("tlsca: generate CA key: %w", err)
 	}
-	serial, err := randomSerial()
-	if err != nil {
-		return nil, err
-	}
 	ski, err := subjectKeyID(&key.PublicKey)
 	if err != nil {
 		return nil, err
 	}
 
+	// SerialNumber is left nil so x509.CreateCertificate generates an RFC 5280
+	// compliant random 128-bit positive serial number.
 	tmpl := &x509.Certificate{
-		SerialNumber: serial,
 		Subject: pkix.Name{
 			CommonName:   commonName,
 			Organization: []string{"Sagittarius Local Daemon CA"},
@@ -174,10 +171,6 @@ func (ca *CA) IssueServer(sans []string, now time.Time, ttl time.Duration) (cert
 	if err != nil {
 		return nil, nil, nil, fmt.Errorf("tlsca: generate server key: %w", err)
 	}
-	serial, err := randomSerial()
-	if err != nil {
-		return nil, nil, nil, err
-	}
 	ski, err := subjectKeyID(&key.PublicKey)
 	if err != nil {
 		return nil, nil, nil, err
@@ -196,7 +189,6 @@ func (ca *CA) IssueServer(sans []string, now time.Time, ttl time.Duration) (cert
 	}
 
 	tmpl := &x509.Certificate{
-		SerialNumber: serial,
 		Subject: pkix.Name{
 			CommonName:   cn,
 			Organization: []string{"Sagittarius Daemon"},
@@ -300,10 +292,6 @@ func (ca *CA) IssueClient(csrPEM []byte, name string, caps []Cap, now time.Time,
 		return nil, nil, fmt.Errorf("tlsca: client TTL %s exceeds maximum %s", ttl, MaxClientTTL)
 	}
 
-	serial, err := randomSerial()
-	if err != nil {
-		return nil, nil, err
-	}
 	ski, err := subjectKeyID(csr.PublicKey)
 	if err != nil {
 		return nil, nil, err
@@ -315,7 +303,6 @@ func (ca *CA) IssueClient(csrPEM []byte, name string, caps []Cap, now time.Time,
 	}
 
 	tmpl := &x509.Certificate{
-		SerialNumber: serial,
 		Subject: pkix.Name{
 			CommonName:   name,
 			Organization: []string{"Sagittarius Client"},
@@ -503,7 +490,7 @@ func validatePublicKey(pub crypto.PublicKey) error {
 		default:
 			return fmt.Errorf("tlsca: unsupported ECDSA curve %s", k.Curve.Params().Name)
 		}
-	case ed25519.PublicKey:
+	case ed25519.PublicKey, *mldsa.PublicKey:
 		return nil
 	case *rsa.PublicKey:
 		if k.N.BitLen() < minRSAKeyBits {
@@ -519,7 +506,7 @@ func splitSANs(sans []string) (dnsNames []string, ips []net.IP, err error) {
 	seenDNS := make(map[string]bool)
 	seenIP := make(map[string]bool)
 	for _, raw := range sans {
-		for _, part := range strings.Split(raw, ",") {
+		for part := range strings.SplitSeq(raw, ",") {
 			s := strings.TrimSpace(part)
 			if s == "" {
 				continue
@@ -578,18 +565,6 @@ func CertCoversSANs(cert *x509.Certificate, sans []string) bool {
 		}
 	}
 	return true
-}
-
-func randomSerial() (*big.Int, error) {
-	var b [16]byte
-	if _, err := rand.Read(b[:]); err != nil {
-		return nil, fmt.Errorf("tlsca: generate serial number: %w", err)
-	}
-	// Clear the top bit so the ASN.1 integer is positive; set the LSB so it is
-	// guaranteed non-zero.
-	b[0] &= 0x7f
-	b[15] |= 0x01
-	return new(big.Int).SetBytes(b[:]), nil
 }
 
 func subjectKeyID(pub crypto.PublicKey) ([]byte, error) {

@@ -44,7 +44,7 @@ func TestDialogWrapsNarrow(t *testing.T) {
 	t.Parallel()
 	m := New("Fn in Terminal.app, Option in iTerm2, Shift in most others").SetSize(40, 24)
 	view := m.View()
-	for _, line := range strings.Split(view, "\n") {
+	for line := range strings.SplitSeq(view, "\n") {
 		if len([]rune(line)) > 80 {
 			t.Fatalf("line too long (%d runes): %q", len([]rune(line)), line)
 		}

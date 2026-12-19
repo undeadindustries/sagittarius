@@ -804,8 +804,8 @@ func (c *Client) SettingsClear(ctx context.Context, p protocol.SettingsClearPara
 
 // IsRPCErrorCode reports whether err is a *jsonrpc.RPCError with code.
 func IsRPCErrorCode(err error, code int) bool {
-	var rpcErr *jsonrpc.RPCError
-	return errors.As(err, &rpcErr) && rpcErr.Code == code
+	rpcErr, ok := errors.AsType[*jsonrpc.RPCError](err)
+	return ok && rpcErr.Code == code
 }
 
 // CallRaw invokes an arbitrary JSON-RPC method on the underlying connection and

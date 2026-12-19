@@ -2,10 +2,12 @@ package tools
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"fmt"
 	"path/filepath"
-	"sort"
+	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -255,9 +257,12 @@ func (t *findSymbolTool) collectFiles(ctx context.Context, searchPath string) ([
 		return nil, fmt.Errorf("find_symbol: list files: %w", err)
 	}
 
-	lines := strings.Split(strings.TrimSpace(stdout.String()), "\n")
-	files := make([]string, 0, len(lines))
-	for _, line := range lines {
+	raw := strings.TrimSpace(stdout.String())
+	if raw == "" {
+		return nil, nil
+	}
+	files := make([]string, 0, min(64, findSymbolMaxScanFiles))
+	for line := range strings.SplitSeq(raw, "\n") {
 		line = strings.TrimSpace(line)
 		if line == "" {
 			continue
@@ -275,6 +280,7 @@ func (t *findSymbolTool) collectFiles(ctx context.Context, searchPath string) ([
 func (t *findSymbolTool) tagFiles(ctx context.Context, files []string, symbolQuery, kind string) (int, []symbols.Tag) {
 	host := t.ws.Host()
 	lowerQuery := strings.ToLower(symbolQuery)
+	asciiQuery := isASCII(lowerQuery)
 	var scanned int
 	var out []symbols.Tag
 	for _, file := range files {
@@ -299,7 +305,7 @@ func (t *findSymbolTool) tagFiles(ctx context.Context, files []string, symbolQue
 			if !matchesKind(tg.Kind, kind) {
 				continue
 			}
-			if lowerQuery != "" && !strings.Contains(strings.ToLower(tg.Name), lowerQuery) {
+			if lowerQuery != "" && !containsFoldASCII(tg.Name, lowerQuery, asciiQuery) {
 				continue
 			}
 			tg.Path = rel
@@ -320,16 +326,81 @@ func (t *findSymbolTool) renderMatches(tags []symbols.Tag) string {
 	if len(tags) == 0 {
 		return "(no symbols found)"
 	}
-	lines := make([]string, 0, len(tags))
-	for _, tg := range tags {
+	var b strings.Builder
+	b.Grow(len(tags) * 48)
+	var numBuf [20]byte
+	for i, tg := range tags {
+		if i > 0 {
+			b.WriteByte('\n')
+		}
 		category := tg.Category
 		if category == "" {
 			category = "symbol"
 		}
-		lines = append(lines, fmt.Sprintf("%s:%d:%d: %s %s %s",
-			tg.Path, tg.Line, tg.Column, tg.Kind, category, tg.Name))
+		b.WriteString(tg.Path)
+		b.WriteByte(':')
+		b.Write(strconv.AppendInt(numBuf[:0], int64(tg.Line), 10))
+		b.WriteByte(':')
+		b.Write(strconv.AppendInt(numBuf[:0], int64(tg.Column), 10))
+		b.WriteString(": ")
+		b.WriteString(tg.Kind)
+		b.WriteByte(' ')
+		b.WriteString(category)
+		b.WriteByte(' ')
+		b.WriteString(tg.Name)
 	}
-	return strings.Join(lines, "\n")
+	return b.String()
+}
+
+// containsFoldASCII reports whether s contains lowerNeedle case-insensitively.
+// It avoids allocating a lowercased copy of s on the common ASCII path and
+// falls back to strings.ToLower for non-ASCII inputs so Unicode identifiers
+// match identically.
+func containsFoldASCII(s, lowerNeedle string, asciiNeedle bool) bool {
+	if lowerNeedle == "" {
+		return true
+	}
+	if !asciiNeedle || !isASCII(s) {
+		return strings.Contains(strings.ToLower(s), lowerNeedle)
+	}
+	n := len(lowerNeedle)
+	if n > len(s) {
+		return false
+	}
+	first := lowerNeedle[0]
+	last := len(s) - n
+	for i := 0; i <= last; i++ {
+		if asciiLowerByte(s[i]) != first {
+			continue
+		}
+		match := true
+		for j := 1; j < n; j++ {
+			if asciiLowerByte(s[i+j]) != lowerNeedle[j] {
+				match = false
+				break
+			}
+		}
+		if match {
+			return true
+		}
+	}
+	return false
+}
+
+func isASCII(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] >= 0x80 {
+			return false
+		}
+	}
+	return true
+}
+
+func asciiLowerByte(b byte) byte {
+	if b >= 'A' && b <= 'Z' {
+		return b + ('a' - 'A')
+	}
+	return b
 }
 
 func matchesKind(tagKind, want string) bool {
@@ -354,17 +425,12 @@ func countKinds(tags []symbols.Tag) (defs, refs int) {
 // sortTags orders tags deterministically by path, then line, then column, then
 // name so repeated calls and cross-process runs produce identical output.
 func sortTags(tags []symbols.Tag) {
-	sort.Slice(tags, func(i, j int) bool {
-		a, b := tags[i], tags[j]
-		if a.Path != b.Path {
-			return a.Path < b.Path
-		}
-		if a.Line != b.Line {
-			return a.Line < b.Line
-		}
-		if a.Column != b.Column {
-			return a.Column < b.Column
-		}
-		return a.Name < b.Name
+	slices.SortFunc(tags, func(a, b symbols.Tag) int {
+		return cmp.Or(
+			cmp.Compare(a.Path, b.Path),
+			cmp.Compare(a.Line, b.Line),
+			cmp.Compare(a.Column, b.Column),
+			cmp.Compare(a.Name, b.Name),
+		)
 	})
 }

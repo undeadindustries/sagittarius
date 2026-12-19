@@ -16,8 +16,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"uuid"
 
-	"github.com/google/uuid"
 	sdkauth "github.com/modelcontextprotocol/go-sdk/auth"
 	"github.com/modelcontextprotocol/go-sdk/oauthex"
 	"golang.org/x/oauth2"
@@ -532,7 +532,7 @@ func (m *OAuthFlowManager) StartFlow(
 	}
 	finishFlows(evicted, errOAuthFlowSuperseded)
 
-	flowID := "mcp-oauth-" + uuid.NewString()
+	flowID := "mcp-oauth-" + uuid.New().String()
 	flow := &pendingOAuthFlow{
 		id:           flowID,
 		serverName:   cfg.Name,

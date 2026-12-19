@@ -69,8 +69,8 @@ func assertRPCErrorCode(t *testing.T, err error, wantCode int) {
 	if err == nil {
 		t.Fatalf("expected RPC error %d, got nil", wantCode)
 	}
-	var rpcErr *jsonrpc.RPCError
-	if !errors.As(err, &rpcErr) {
+	rpcErr, ok := errors.AsType[*jsonrpc.RPCError](err)
+	if !ok {
 		t.Fatalf("expected *jsonrpc.RPCError (%d), got %T: %v", wantCode, err, err)
 	}
 	if rpcErr.Code != wantCode {

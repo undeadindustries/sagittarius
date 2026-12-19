@@ -14,7 +14,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
-	"time"
+	"testing/synctest"
 
 	"github.com/undeadindustries/sagittarius/pkg/client"
 	"github.com/undeadindustries/sagittarius/pkg/protocol"
@@ -70,8 +70,7 @@ func multiWSKey(ref protocol.FSRef) string {
 
 func newInMemMultiFSDaemon(t *testing.T) (*inMemMultiFSDaemon, *client.Client) {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	t.Cleanup(cancel)
+	ctx := t.Context()
 
 	d := &inMemMultiFSDaemon{
 		workspaces:    make(map[string]*multiFSWorkspace),
@@ -918,136 +917,148 @@ func TestFsCopyAcrossCutModeHashVerificationAndSafety(t *testing.T) {
 func TestFsCopyAcrossFailedDirReplaceRestoresOriginal(t *testing.T) {
 	t.Parallel()
 
-	daemon, cli := newInMemMultiFSDaemon(t)
-	srcRef := protocol.FSRef{Root: "/srv/src"}
-	dstRef := protocol.FSRef{HostID: "host1", Root: "/srv/dst"}
+	synctest.Test(t, func(t *testing.T) {
+		daemon, cli := newInMemMultiFSDaemon(t)
+		srcRef := protocol.FSRef{Root: "/srv/src"}
+		dstRef := protocol.FSRef{HostID: "host1", Root: "/srv/dst"}
 
-	srcWS := daemon.workspace(srcRef)
-	srcWS.dirs["pkg"] = true
-	srcWS.files["pkg/good.txt"] = []byte("new-good")
-	srcWS.files["pkg/bad.txt"] = []byte("new-bad")
+		srcWS := daemon.workspace(srcRef)
+		srcWS.dirs["pkg"] = true
+		srcWS.files["pkg/good.txt"] = []byte("new-good")
+		srcWS.files["pkg/bad.txt"] = []byte("new-bad")
 
-	dstWS := daemon.workspace(dstRef)
-	dstWS.dirs["pkg"] = true
-	dstWS.files["pkg/orig.txt"] = []byte("ORIGINAL-DIR-FILE")
+		dstWS := daemon.workspace(dstRef)
+		dstWS.dirs["pkg"] = true
+		dstWS.files["pkg/orig.txt"] = []byte("ORIGINAL-DIR-FILE")
 
-	daemon.failWritePath[multiWSKey(dstRef)+"|pkg/bad.txt"] = true
+		daemon.failWritePath[multiWSKey(dstRef)+"|pkg/bad.txt"] = true
 
-	svc := New(LaunchFlags{}, "test")
-	svc.AttachClientForTest(cli, protocol.InitializeResult{ProtocolVersion: 2})
+		svc := New(LaunchFlags{}, "test")
+		svc.AttachClientForTest(cli, protocol.InitializeResult{ProtocolVersion: 2})
 
-	res, err := svc.FsCopyAcross(t.Context(), FsCopyAcrossParams{
-		SrcRef:         srcRef,
-		SrcPaths:       []string{"pkg"},
-		DstRef:         dstRef,
-		Mode:           "copy",
-		ConflictPolicy: "replace",
+		res, err := svc.FsCopyAcross(t.Context(), FsCopyAcrossParams{
+			SrcRef:         srcRef,
+			SrcPaths:       []string{"pkg"},
+			DstRef:         dstRef,
+			Mode:           "copy",
+			ConflictPolicy: "replace",
+		})
+		if err != nil {
+			t.Fatalf("FsCopyAcross failed dir replace unexpected fatal err: %v", err)
+		}
+		if len(res.Errors) == 0 {
+			t.Fatal("expected error for pkg/bad.txt in res.Errors")
+		}
+		if len(res.CreatedPaths) != 0 {
+			t.Fatalf("CreatedPaths = %v, want empty on failed dir replace", res.CreatedPaths)
+		}
+		if len(res.ReplacedItems) != 0 {
+			t.Fatalf("ReplacedItems = %+v, want empty after rollback", res.ReplacedItems)
+		}
+
+		daemon.mu.Lock()
+		origData, origOK := dstWS.files["pkg/orig.txt"]
+		_, partialGoodExists := dstWS.files["pkg/good.txt"]
+		_, partialBadExists := dstWS.files["pkg/bad.txt"]
+		daemon.mu.Unlock()
+
+		if !origOK || string(origData) != "ORIGINAL-DIR-FILE" {
+			t.Fatalf("original dir file after rollback = %q (ok=%v), want ORIGINAL-DIR-FILE", string(origData), origOK)
+		}
+		if partialGoodExists || partialBadExists {
+			t.Fatalf("partial copied files leaked after rollback: good=%v bad=%v", partialGoodExists, partialBadExists)
+		}
 	})
-	if err != nil {
-		t.Fatalf("FsCopyAcross failed dir replace unexpected fatal err: %v", err)
-	}
-	if len(res.Errors) == 0 {
-		t.Fatal("expected error for pkg/bad.txt in res.Errors")
-	}
-	if len(res.CreatedPaths) != 0 {
-		t.Fatalf("CreatedPaths = %v, want empty on failed dir replace", res.CreatedPaths)
-	}
-	if len(res.ReplacedItems) != 0 {
-		t.Fatalf("ReplacedItems = %+v, want empty after rollback", res.ReplacedItems)
-	}
-
-	daemon.mu.Lock()
-	origData, origOK := dstWS.files["pkg/orig.txt"]
-	_, partialGoodExists := dstWS.files["pkg/good.txt"]
-	_, partialBadExists := dstWS.files["pkg/bad.txt"]
-	daemon.mu.Unlock()
-
-	if !origOK || string(origData) != "ORIGINAL-DIR-FILE" {
-		t.Fatalf("original dir file after rollback = %q (ok=%v), want ORIGINAL-DIR-FILE", string(origData), origOK)
-	}
-	if partialGoodExists || partialBadExists {
-		t.Fatalf("partial copied files leaked after rollback: good=%v bad=%v", partialGoodExists, partialBadExists)
-	}
 }
 
 func TestFsCopyAcrossCancelAbortsAndRollsBack(t *testing.T) {
 	t.Parallel()
 
-	daemon, cli := newInMemMultiFSDaemon(t)
-	srcRef := protocol.FSRef{Root: "/srv/src"}
-	dstRef := protocol.FSRef{HostID: "host1", Root: "/srv/dst"}
+	synctest.Test(t, func(t *testing.T) {
+		daemon, cli := newInMemMultiFSDaemon(t)
+		srcRef := protocol.FSRef{Root: "/srv/src"}
+		dstRef := protocol.FSRef{HostID: "host1", Root: "/srv/dst"}
 
-	srcWS := daemon.workspace(srcRef)
-	srcWS.files["first.txt"] = []byte("one")
-	srcWS.files["second.txt"] = bytes.Repeat([]byte("Z"), 64)
+		srcWS := daemon.workspace(srcRef)
+		srcWS.files["first.txt"] = []byte("one")
+		srcWS.files["second.txt"] = bytes.Repeat([]byte("Z"), 64)
 
-	dstWS := daemon.workspace(dstRef)
-	dstWS.files["first.txt"] = []byte("ORIGINAL-DST")
+		dstWS := daemon.workspace(dstRef)
+		dstWS.files["first.txt"] = []byte("ORIGINAL-DST")
 
-	daemon.chunkGateCh = make(chan struct{})
+		gate := make(chan struct{})
+		daemon.chunkGateCh = gate
+		var closeGateOnce sync.Once
+		t.Cleanup(func() { closeGateOnce.Do(func() { close(gate) }) })
 
-	svc := New(LaunchFlags{}, "test")
-	svc.AttachClientForTest(cli, protocol.InitializeResult{ProtocolVersion: 2})
+		svc := New(LaunchFlags{}, "test")
+		svc.AttachClientForTest(cli, protocol.InitializeResult{ProtocolVersion: 2})
 
-	type resultPair struct {
-		res *FsCopyAcrossResult
-		err error
-	}
-	doneCh := make(chan resultPair, 1)
-	go func() {
-		// Pause on the very first WriteChunk (for first.txt, after replace trashed ORIGINAL-DST).
-		res, err := svc.FsCopyAcross(t.Context(), FsCopyAcrossParams{
-			JobID:          "cancel-across",
-			SrcRef:         srcRef,
-			SrcPaths:       []string{"first.txt", "second.txt"},
-			DstRef:         dstRef,
-			Mode:           "cut",
-			ConflictPolicy: "replace",
-		})
-		doneCh <- resultPair{res: res, err: err}
-	}()
-
-	// Wait until daemon has an active staged upload, then cancel via FsCancelUpload.
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		daemon.mu.Lock()
-		n := len(daemon.uploads)
-		daemon.mu.Unlock()
-		if n > 0 {
-			break
+		type resultPair struct {
+			res *FsCopyAcrossResult
+			err error
 		}
-		time.Sleep(5 * time.Millisecond)
-	}
-	svc.FsCancelUpload("cancel-across")
-	close(daemon.chunkGateCh)
+		doneCh := make(chan resultPair, 1)
+		go func() {
+			// Pause on the very first WriteChunk (for first.txt, after replace trashed ORIGINAL-DST).
+			res, err := svc.FsCopyAcross(t.Context(), FsCopyAcrossParams{
+				JobID:          "cancel-across",
+				SrcRef:         srcRef,
+				SrcPaths:       []string{"first.txt", "second.txt"},
+				DstRef:         dstRef,
+				Mode:           "cut",
+				ConflictPolicy: "replace",
+			})
+			doneCh <- resultPair{res: res, err: err}
+		}()
 
-	got := <-doneCh
-	if got.err != nil {
-		t.Fatalf("cancelled FsCopyAcross returned error: %v", got.err)
-	}
-	if got.res == nil || !got.res.Cancelled {
-		t.Fatalf("res = %+v, want Cancelled=true", got.res)
-	}
-	if len(got.res.TrashedSources) != 0 {
-		t.Fatalf("TrashedSources = %v, want empty on cancel", got.res.TrashedSources)
-	}
+		// Wait until FsCopyAcross is durably blocked inside FSWriteChunk on <-gate.
+		synctest.Wait()
+		daemon.mu.Lock()
+		activeUploads := len(daemon.uploads)
+		daemon.mu.Unlock()
+		if activeUploads != 1 {
+			t.Fatalf("active uploads before cancel = %d, want 1", activeUploads)
+		}
 
-	daemon.mu.Lock()
-	aborted := len(daemon.abortedIDs)
-	restoredDst := string(dstWS.files["first.txt"])
-	_, src1StillThere := srcWS.files["first.txt"]
-	_, src2StillThere := srcWS.files["second.txt"]
-	daemon.mu.Unlock()
+		// Cancel without opening gate so $/cancelRequest deterministically cancels
+		// the in-flight FSWriteChunk handler before any commit can race it.
+		svc.FsCancelUpload("cancel-across")
+		synctest.Wait()
 
-	if aborted == 0 {
-		t.Fatal("expected open staged upload to be aborted on cancel")
-	}
-	if restoredDst != "ORIGINAL-DST" {
-		t.Fatalf("replaced dst file after cancel = %q, want ORIGINAL-DST restored", restoredDst)
-	}
-	if !src1StillThere || !src2StillThere {
-		t.Fatal("sources must remain untouched after cancelled cut")
-	}
+		var got resultPair
+		select {
+		case got = <-doneCh:
+		default:
+			t.Fatal("cancelled FsCopyAcross did not return")
+		}
+		if got.err != nil {
+			t.Fatalf("cancelled FsCopyAcross returned error: %v", got.err)
+		}
+		if got.res == nil || !got.res.Cancelled {
+			t.Fatalf("res = %+v, want Cancelled=true", got.res)
+		}
+		if len(got.res.TrashedSources) != 0 {
+			t.Fatalf("TrashedSources = %v, want empty on cancel", got.res.TrashedSources)
+		}
+
+		daemon.mu.Lock()
+		aborted := len(daemon.abortedIDs)
+		restoredDst := string(dstWS.files["first.txt"])
+		_, src1StillThere := srcWS.files["first.txt"]
+		_, src2StillThere := srcWS.files["second.txt"]
+		daemon.mu.Unlock()
+
+		if aborted == 0 {
+			t.Fatal("expected open staged upload to be aborted on cancel")
+		}
+		if restoredDst != "ORIGINAL-DST" {
+			t.Fatalf("replaced dst file after cancel = %q, want ORIGINAL-DST restored", restoredDst)
+		}
+		if !src1StillThere || !src2StillThere {
+			t.Fatal("sources must remain untouched after cancelled cut")
+		}
+	})
 }
 
 func TestFsCopyAcrossDaemonFastPathAndFallback(t *testing.T) {
@@ -1182,65 +1193,69 @@ func TestFsCopyAcrossDaemonFastPathAndFallback(t *testing.T) {
 
 	t.Run("cancelling fast path propagates cancel to daemon handler", func(t *testing.T) {
 		t.Parallel()
-		daemon, cli := newInMemMultiFSDaemon(t)
-		srcRef := protocol.FSRef{Root: "/srv/src"}
-		dstRef := protocol.FSRef{Root: "/srv/dst"}
+		synctest.Test(t, func(t *testing.T) {
+			daemon, cli := newInMemMultiFSDaemon(t)
+			srcRef := protocol.FSRef{Root: "/srv/src"}
+			dstRef := protocol.FSRef{Root: "/srv/dst"}
 
-		started := make(chan struct{})
-		daemonCancelled := make(chan struct{})
-		daemon.copyAcrossHandler = func(ctx context.Context, _ protocol.FSCopyAcrossParams) (*protocol.FSCopyAcrossResult, error) {
-			close(started)
-			<-ctx.Done()
-			close(daemonCancelled)
-			return nil, ctx.Err()
-		}
+			started := make(chan struct{})
+			daemonCancelled := make(chan struct{})
+			daemon.copyAcrossHandler = func(ctx context.Context, _ protocol.FSCopyAcrossParams) (*protocol.FSCopyAcrossResult, error) {
+				close(started)
+				<-ctx.Done()
+				close(daemonCancelled)
+				return nil, ctx.Err()
+			}
 
-		svc := New(LaunchFlags{}, "test")
-		svc.AttachClientForTest(cli, protocol.InitializeResult{
-			ProtocolVersion: 2,
-			Capabilities:    protocol.Capabilities{FS: true, FSCopyAcross: true},
-		})
-
-		type callOut struct {
-			res *FsCopyAcrossResult
-			err error
-		}
-		outCh := make(chan callOut, 1)
-		go func() {
-			r, err := svc.FsCopyAcross(t.Context(), FsCopyAcrossParams{
-				JobID:    "fast-cancel-1",
-				SrcRef:   srcRef,
-				SrcPaths: []string{"big"},
-				DstRef:   dstRef,
-				Mode:     "cut",
+			svc := New(LaunchFlags{}, "test")
+			svc.AttachClientForTest(cli, protocol.InitializeResult{
+				ProtocolVersion: 2,
+				Capabilities:    protocol.Capabilities{FS: true, FSCopyAcross: true},
 			})
-			outCh <- callOut{res: r, err: err}
-		}()
 
-		select {
-		case <-started:
-		case <-time.After(3 * time.Second):
-			t.Fatal("timed out waiting for daemon fs/copyAcross handler to start")
-		}
-
-		svc.FsCancelUpload("fast-cancel-1")
-
-		select {
-		case out := <-outCh:
-			if out.err != nil {
-				t.Fatalf("FsCopyAcross returned err = %v, want nil with Cancelled=true", out.err)
+			type callOut struct {
+				res *FsCopyAcrossResult
+				err error
 			}
-			if out.res == nil || !out.res.Cancelled {
-				t.Fatalf("FsCopyAcross result = %+v, want Cancelled=true", out.res)
-			}
-		case <-time.After(3 * time.Second):
-			t.Fatal("timed out waiting for cancelled FsCopyAcross to return")
-		}
+			outCh := make(chan callOut, 1)
+			go func() {
+				r, err := svc.FsCopyAcross(t.Context(), FsCopyAcrossParams{
+					JobID:    "fast-cancel-1",
+					SrcRef:   srcRef,
+					SrcPaths: []string{"big"},
+					DstRef:   dstRef,
+					Mode:     "cut",
+				})
+				outCh <- callOut{res: r, err: err}
+			}()
 
-		select {
-		case <-daemonCancelled:
-		case <-time.After(3 * time.Second):
-			t.Fatal("daemon fs/copyAcross handler context was not cancelled by $/cancelRequest")
-		}
+			synctest.Wait()
+			select {
+			case <-started:
+			default:
+				t.Fatal("daemon fs/copyAcross handler did not start")
+			}
+
+			svc.FsCancelUpload("fast-cancel-1")
+			synctest.Wait()
+
+			select {
+			case out := <-outCh:
+				if out.err != nil {
+					t.Fatalf("FsCopyAcross returned err = %v, want nil with Cancelled=true", out.err)
+				}
+				if out.res == nil || !out.res.Cancelled {
+					t.Fatalf("FsCopyAcross result = %+v, want Cancelled=true", out.res)
+				}
+			default:
+				t.Fatal("cancelled FsCopyAcross did not return")
+			}
+
+			select {
+			case <-daemonCancelled:
+			default:
+				t.Fatal("daemon fs/copyAcross handler context was not cancelled by $/cancelRequest")
+			}
+		})
 	})
 }

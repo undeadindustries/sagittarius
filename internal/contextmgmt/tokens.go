@@ -2,6 +2,8 @@ package contextmgmt
 
 import (
 	"encoding/json"
+	"encoding/json/jsontext"
+	jsonv2 "encoding/json/v2"
 	"math"
 
 	"github.com/undeadindustries/sagittarius/internal/provider"
@@ -103,21 +105,21 @@ func estimateFunctionResponseTokens(fr *provider.FunctionResponse) float64 {
 	return tokens
 }
 
+// byteCountWriter counts bytes written to it without allocating a buffer.
+type byteCountWriter int64
+
+func (w *byteCountWriter) Write(p []byte) (int, error) {
+	*w += byteCountWriter(len(p))
+	return len(p), nil
+}
+
 // jsonLen returns the length of the compact JSON encoding of v, or 0 when v is
 // not encodable. The encoder disables HTML escaping to mirror JS JSON.stringify
 // byte counts for typical payloads.
 func jsonLen(v any) float64 {
-	b, err := marshalCompact(v)
-	if err != nil {
+	var w byteCountWriter
+	if err := jsonv2.MarshalWrite(&w, v, json.DefaultOptionsV1(), jsontext.EscapeForHTML(false)); err != nil {
 		return 0
 	}
-	return float64(len(b))
-}
-
-func marshalCompact(v any) ([]byte, error) {
-	b, err := json.Marshal(v)
-	if err != nil {
-		return nil, err
-	}
-	return b, nil
+	return float64(w)
 }

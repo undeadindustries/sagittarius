@@ -380,9 +380,9 @@ func TestWatchdogIdleExitWaitsForBackgroundProcesses(t *testing.T) {
 		t.Fatalf("SessionAttach: %v", err)
 	}
 	if _, err := cli.Prompt(ctx, sess.SessionID, []protocol.ContentBlock{
-		{Type: protocol.ContentText, Text: "!nohup sleep 30 >/dev/null 2>&1 &"},
+		{Type: protocol.ContentText, Text: "!(trap '' HUP; exec sleep 30) >/dev/null 2>&1 &"},
 	}); err != nil {
-		t.Fatalf("SessionPrompt(!nohup sleep 30 &): %v", err)
+		t.Fatalf("SessionPrompt(background sleep): %v", err)
 	}
 	select {
 	case <-turnDone:

@@ -468,7 +468,7 @@ func (s *Service) closeService() error {
 			}
 			cli := d.cli
 			wg.Go(func() {
-				if _, err := cli.TerminalKillClient(closeCtx); err != nil && !hasRPCCode(err, jsonrpc.ErrMethodNotFound) {
+				if _, err := cli.TerminalKillClient(closeCtx); err != nil && !client.IsRPCErrorCode(err, jsonrpc.ErrMethodNotFound) {
 					slog.Warn("desktop: reap client terminals on exit failed", "error", err)
 				}
 			})
@@ -476,7 +476,7 @@ func (s *Service) closeService() error {
 		if primaryCli != nil {
 			for _, id := range tempIDs {
 				wg.Go(func() {
-					if err := primaryCli.SessionClose(closeCtx, id); err != nil && !hasRPCCode(err, protocol.ErrCodeUnknownSession) {
+					if err := primaryCli.SessionClose(closeCtx, id); err != nil && !client.IsRPCErrorCode(err, protocol.ErrCodeUnknownSession) {
 						slog.Warn("desktop: close temporary session on exit failed", "sessionId", id, "error", err)
 					}
 				})
@@ -1655,12 +1655,12 @@ func (s *Service) SessionDetach(ctx context.Context, sessionID string) error {
 		return err
 	}
 	err = cli.SessionDetach(ctx, sessionID)
-	if err == nil || hasRPCCode(err, protocol.ErrCodeUnknownSession) {
+	if err == nil || client.IsRPCErrorCode(err, protocol.ErrCodeUnknownSession) {
 		winName := s.windowName(ctx)
 		s.mu.Lock()
 		delete(s.slotLocked(winName).attachedSessions, sessionID)
 		s.mu.Unlock()
-		if hasRPCCode(err, protocol.ErrCodeUnknownSession) {
+		if client.IsRPCErrorCode(err, protocol.ErrCodeUnknownSession) {
 			s.clearSessionApprovals(sessionID)
 		} else {
 			s.clearSessionApprovalsIfUnattached(sessionID)
@@ -1673,7 +1673,7 @@ func (s *Service) SessionDetach(ctx context.Context, sessionID string) error {
 // reports that the daemon no longer knows it, so prompts from a session that
 // ended while this client was not listening do not stay on the badge.
 func (s *Service) forgetUnknownSession(sessionID string, err error) {
-	if hasRPCCode(err, protocol.ErrCodeUnknownSession) {
+	if client.IsRPCErrorCode(err, protocol.ErrCodeUnknownSession) {
 		s.clearSessionApprovals(sessionID)
 	}
 }
@@ -1688,7 +1688,7 @@ func (s *Service) SessionClose(ctx context.Context, sessionID string) error {
 		return err
 	}
 	err = cli.SessionClose(ctx, sessionID)
-	if err == nil || hasRPCCode(err, protocol.ErrCodeUnknownSession) {
+	if err == nil || client.IsRPCErrorCode(err, protocol.ErrCodeUnknownSession) {
 		s.clearSessionApprovals(sessionID)
 		s.mu.Lock()
 		delete(s.tempSessions, sessionID)
@@ -1786,14 +1786,8 @@ func (s *Service) RespondInteraction(ctx context.Context, p protocol.Interaction
 // interaction no longer exists on the daemon.
 func interactionSettled(err error) bool {
 	return err == nil ||
-		hasRPCCode(err, protocol.ErrCodeAlreadyResolved) ||
-		hasRPCCode(err, protocol.ErrCodeUnknownSession)
-}
-
-// hasRPCCode reports whether err carries a JSON-RPC error object with code.
-func hasRPCCode(err error, code int) bool {
-	var rpcErr *jsonrpc.RPCError
-	return errors.As(err, &rpcErr) && rpcErr.Code == code
+		client.IsRPCErrorCode(err, protocol.ErrCodeAlreadyResolved) ||
+		client.IsRPCErrorCode(err, protocol.ErrCodeUnknownSession)
 }
 
 func (s *Service) ShellInput(ctx context.Context, p protocol.ShellInputParams) error {

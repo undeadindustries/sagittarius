@@ -125,7 +125,7 @@ type MCPOAuthRecord struct {
 	AccessToken  string    `json:"accessToken"`
 	TokenType    string    `json:"tokenType,omitempty"`
 	RefreshToken string    `json:"refreshToken,omitempty"`
-	Expiry       time.Time `json:"expiry,omitempty"`
+	Expiry       time.Time `json:"expiry,omitzero"`
 }
 
 // ResolveMCPServerOAuth loads a stored OAuth 2.1 token bundle for an MCP server.

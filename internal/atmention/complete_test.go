@@ -1,9 +1,12 @@
 package atmention
 
 import (
+	"fmt"
 	"slices"
 	"testing"
 	"time"
+
+	"github.com/undeadindustries/sagittarius/internal/tools"
 )
 
 func waitForIndexFiles(t *testing.T, idx *Index) []string {
@@ -11,7 +14,11 @@ func waitForIndexFiles(t *testing.T, idx *Index) []string {
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
 		if files := idx.files(); len(files) > 0 {
-			return files
+			paths := make([]string, len(files))
+			for i, f := range files {
+				paths[i] = f.path
+			}
+			return paths
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
@@ -72,6 +79,103 @@ func TestCompleteSkipsCustomAndDefaultProjectDirs(t *testing.T) {
 		}
 		if !slices.Contains(files, ".custom/MEMORY.md") {
 			t.Fatalf("expected .custom/MEMORY.md visible after switching projectDir, got %v", files)
+		}
+	})
+}
+
+func makeBenchIndex(tb testing.TB, count int) *Index {
+	tb.Helper()
+	ws := newWorkspaceBench(tb)
+	paths := make([]string, count)
+	for i := range count {
+		paths[i] = fmt.Sprintf("internal/pkg%02d/sub%02d/File%05d.go", i%50, (i/50)%20, i)
+	}
+	idx := NewIndex(ws, nil)
+	projDir := idx.effectiveProjectDir()
+	idx.mu.Lock()
+	idx.cached = indexFiles(paths)
+	idx.cachedProjectDir = projDir
+	idx.cachedAt = time.Now().Add(time.Hour)
+	idx.mu.Unlock()
+	return idx
+}
+
+func newWorkspaceBench(tb testing.TB) *tools.Workspace {
+	tb.Helper()
+	ws, err := tools.NewWorkspace(tb.TempDir())
+	if err != nil {
+		tb.Fatalf("NewWorkspace: %v", err)
+	}
+	return ws
+}
+
+func TestCompleteNoAtZeroAllocs(t *testing.T) {
+	idx := makeBenchIndex(t, maxIndexEntries)
+	input := "explain how the scheduler executes tool calls in parallel"
+	allocs := testing.AllocsPerRun(100, func() {
+		if comp := idx.Complete(input, len(input)); len(comp.Items) != 0 {
+			t.Fatalf("expected no completions, got %d", len(comp.Items))
+		}
+	})
+	if allocs != 0 {
+		t.Fatalf("Complete(no-@) allocated %.1f allocs/op, want 0", allocs)
+	}
+}
+
+func TestMatchOrderPrefixBeforeContains(t *testing.T) {
+	t.Parallel()
+	ws := newWorkspaceBench(t)
+	idx := NewIndex(ws, nil)
+	projDir := idx.effectiveProjectDir()
+	idx.mu.Lock()
+	idx.cached = indexFiles([]string{
+		"z/alpha_long_contains.go",
+		"a/alpha.go",
+		"alpha_longer.go",
+		"ALPHA.go",
+		"b/sub/alpha.go",
+	})
+	idx.cachedProjectDir = projDir
+	idx.cachedAt = time.Now().Add(time.Hour)
+	idx.mu.Unlock()
+
+	got := idx.match("Alpha")
+	want := []string{
+		"ALPHA.go",
+		"alpha_longer.go",
+		"a/alpha.go",
+		"b/sub/alpha.go",
+		"z/alpha_long_contains.go",
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("match(Alpha) = %v, want %v", got, want)
+	}
+}
+
+func BenchmarkComplete20k(b *testing.B) {
+	idx := makeBenchIndex(b, maxIndexEntries)
+
+	b.Run("no-at", func(b *testing.B) {
+		input := "explain how the scheduler executes tool calls in parallel"
+		b.ReportAllocs()
+		for b.Loop() {
+			_ = idx.Complete(input, len(input))
+		}
+	})
+
+	b.Run("at-prefix", func(b *testing.B) {
+		input := "explain @internal/pkg05/sub01/"
+		b.ReportAllocs()
+		for b.Loop() {
+			_ = idx.Complete(input, len(input))
+		}
+	})
+
+	b.Run("at-substring-mixedcase", func(b *testing.B) {
+		input := "explain @File199"
+		b.ReportAllocs()
+		for b.Loop() {
+			_ = idx.Complete(input, len(input))
 		}
 	})
 }

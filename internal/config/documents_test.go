@@ -197,13 +197,13 @@ func TestMergeSettings_ModeOverride(t *testing.T) {
 func TestMergeSettings_SecurityBoundary(t *testing.T) {
 	global := &Settings{
 		Security: &SecuritySettings{
-			ProjectBoundary: &ProjectBoundaryConfig{Enforce: boolPtr(false)},
+			ProjectBoundary: &ProjectBoundaryConfig{Enforce: new(false)},
 		},
 		Raw: map[string]json.RawMessage{},
 	}
 	project := &Settings{
 		Security: &SecuritySettings{
-			ProjectBoundary: &ProjectBoundaryConfig{Enforce: boolPtr(true)},
+			ProjectBoundary: &ProjectBoundaryConfig{Enforce: new(true)},
 		},
 		Raw: map[string]json.RawMessage{},
 	}
@@ -216,13 +216,13 @@ func TestMergeSettings_SecurityBoundary(t *testing.T) {
 func TestMergeSettings_SnapshotMerge(t *testing.T) {
 	global := &Settings{
 		Sagittarius: &SagittariusSettings{
-			Snapshots: &SagittariusSnapshotConfig{Enabled: boolPtr(true), MaxFileBytes: intPtr(1024)},
+			Snapshots: &SagittariusSnapshotConfig{Enabled: new(true), MaxFileBytes: new(1024)},
 		},
 		Raw: map[string]json.RawMessage{},
 	}
 	project := &Settings{
 		Sagittarius: &SagittariusSettings{
-			Snapshots: &SagittariusSnapshotConfig{MaxFileBytes: intPtr(2048)},
+			Snapshots: &SagittariusSnapshotConfig{MaxFileBytes: new(2048)},
 		},
 		Raw: map[string]json.RawMessage{},
 	}

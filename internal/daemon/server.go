@@ -315,13 +315,11 @@ func (s *Server) ServeListener(ctx context.Context, ln net.Listener) error {
 	s.spawnBackground(func(_ context.Context) { s.sweepTemporaryAll() })
 	s.startConfiguredTCPListener(ctx)
 
-	go func() {
-		select {
-		case <-ctx.Done():
-			_ = s.Close()
-		case <-s.doneCh:
-		}
-	}()
+	stop := context.AfterFunc(ctx, func() {
+		s.logger.Info("daemon stopping", "cause", context.Cause(ctx))
+		_ = s.Close()
+	})
+	defer stop()
 
 	for {
 		rawConn, err := ln.Accept()
@@ -536,17 +534,15 @@ func (s *Server) PrewarmRegisteredProjects() {
 
 		workers := min(prewarmConcurrency, len(roots))
 		var wg sync.WaitGroup
-		wg.Add(workers)
 		for range workers {
-			go func() {
-				defer wg.Done()
+			wg.Go(func() {
 				for root := range ch {
 					if ctx.Err() != nil {
 						return
 					}
 					_, _ = s.envCache.Get(ctx, root)
 				}
-			}()
+			})
 		}
 		wg.Wait()
 	})
@@ -671,7 +667,7 @@ func (s *Server) onSettingsChanged(ev config.ChangeEvent) {
 		// Store notifications run synchronously on the writer's goroutine,
 		// which may be a slash operation holding this session's opMu, so the
 		// rebuild must not run inline.
-		go ms.rebuildForSettings(ms.ctx, target)
+		ms.scheduleSettingsRebuild(target)
 	}
 }
 
@@ -2906,8 +2902,7 @@ func enrichPermissionError(err error, ws storage.Workspace, targetPath string) e
 		return ""
 	}
 
-	var rpcErr *jsonrpc.RPCError
-	if errors.As(err, &rpcErr) {
+	if rpcErr, ok := errors.AsType[*jsonrpc.RPCError](err); ok {
 		if rpcErr.Code != protocol.ErrCodePermissionDenied {
 			return err
 		}

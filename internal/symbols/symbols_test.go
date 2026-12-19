@@ -1,6 +1,9 @@
 package symbols
 
-import "testing"
+import (
+	"sync"
+	"testing"
+)
 
 func hasDefinition(tags []Tag, name string) bool {
 	for _, t := range tags {
@@ -128,4 +131,55 @@ func TestTagSourceReportsLineAndCategory(t *testing.T) {
 	if !found {
 		t.Fatal("did not find greet definition")
 	}
+}
+
+func TestTagSourceConcurrent(t *testing.T) {
+	t.Parallel()
+
+	samples := []struct {
+		filename string
+		src      []byte
+		wantDef  string
+	}{
+		{
+			filename: "main.go",
+			src:      []byte("package main\n\nfunc alpha() {}\nfunc main() { alpha() }\n"),
+			wantDef:  "alpha",
+		},
+		{
+			filename: "app.py",
+			src:      []byte("def beta():\n    return 1\n\ndef main():\n    beta()\n"),
+			wantDef:  "beta",
+		},
+		{
+			filename: "app.js",
+			src:      []byte("function gamma() { return 1; }\nfunction main() { gamma(); }\n"),
+			wantDef:  "gamma",
+		},
+	}
+
+	const workers = 16
+	const iters = 25
+	var wg sync.WaitGroup
+	for g := range workers {
+		wg.Go(func() {
+			for i := range iters {
+				s := samples[(g+i)%len(samples)]
+				tags, quality, err := TagSource(s.filename, s.src)
+				if err != nil {
+					t.Errorf("TagSource(%s): %v", s.filename, err)
+					return
+				}
+				if quality == QualityNone {
+					t.Errorf("TagSource(%s): got QualityNone", s.filename)
+					return
+				}
+				if !hasDefinition(tags, s.wantDef) {
+					t.Errorf("TagSource(%s): missing definition %q", s.filename, s.wantDef)
+					return
+				}
+			}
+		})
+	}
+	wg.Wait()
 }

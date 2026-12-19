@@ -1,9 +1,10 @@
 package atmention
 
 import (
+	"cmp"
 	"context"
 	"path/filepath"
-	"sort"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -32,6 +33,13 @@ var skipDirs = map[string]bool{
 	".sagittarius": true,
 }
 
+// indexedFile pairs a workspace-relative path with its lowercased form so
+// per-keystroke completion matching avoids repeated strings.ToLower calls.
+type indexedFile struct {
+	path  string
+	lower string
+}
+
 // Index provides "@path" and "@skill:name" completion candidates, caching the
 // workspace file listing for a short interval so per-keystroke completion stays
 // fast.
@@ -41,7 +49,7 @@ type Index struct {
 
 	mu               sync.Mutex
 	projectDir       string
-	cached           []string
+	cached           []indexedFile
 	cachedProjectDir string
 	cachedAt         time.Time
 	refreshing       bool
@@ -111,42 +119,47 @@ func (idx *Index) Complete(input string, cursor int) ui.Completions {
 	if idx == nil {
 		return ui.Completions{}
 	}
-	b := []byte(input)
-	if cursor < 0 || cursor > len(b) {
-		cursor = len(b)
+	if cursor < 0 || cursor > len(input) {
+		cursor = len(input)
 	}
 
 	// Walk back to the start of the whitespace-delimited token at the cursor.
 	start := cursor
-	for start > 0 && !isSpaceByte(b[start-1]) {
+	for start > 0 && !isSpaceByte(input[start-1]) {
 		start--
 	}
-	if start >= cursor || b[start] != '@' {
+	if start >= cursor || input[start] != '@' {
 		return ui.Completions{}
 	}
 
 	contentStart := start + 1
 	// The raw token drives the "skill:" test and the replace offset; unescaping
 	// can change the byte length, which would misplace ReplaceFrom.
-	raw := string(b[contentStart:cursor])
+	raw := input[contentStart:cursor]
 	if hasSkillPrefix(raw) {
 		return idx.completeSkills(raw[len(skillPrefix):], contentStart+len(skillPrefix))
 	}
 
 	partial := unescape(raw)
-	items := make([]ui.Suggestion, 0, maxSuggestions+1)
+	matches := idx.match(partial)
+	hasSkillHint := isSkillPrefixTyped(partial)
+	if len(matches) == 0 && !hasSkillHint {
+		return ui.Completions{}
+	}
+	capItems := len(matches)
+	if hasSkillHint {
+		capItems++
+	}
+	items := make([]ui.Suggestion, 0, capItems)
 	// Surface "skill:" while the user is still typing it (and on a bare '@'),
 	// so skill mentions are discoverable without reading the docs.
-	if isSkillPrefixTyped(partial) {
+	if hasSkillHint {
 		items = append(items, ui.Suggestion{Label: skillPrefix, Description: "load a skill for this message", Insert: skillPrefix})
 	}
-	for _, m := range idx.match(partial) {
+	for _, m := range matches {
 		// AppendSpace clears the suggestion list and lets the user keep typing
 		// the rest of the prompt after the path is inserted.
 		items = append(items, ui.Suggestion{Label: m, Insert: escape(m), AppendSpace: true})
-	}
-	if len(items) == 0 {
-		return ui.Completions{}
 	}
 	return ui.Completions{Items: items, ReplaceFrom: contentStart}
 }
@@ -207,43 +220,92 @@ func matchNames(names []string, partial string) []string {
 // sortCaseInsensitive orders strings by lowercase value, breaking ties
 // byte-wise so the result is deterministic for names that differ only in case.
 func sortCaseInsensitive(names []string) {
-	sort.Slice(names, func(i, j int) bool {
-		li, lj := strings.ToLower(names[i]), strings.ToLower(names[j])
-		if li != lj {
-			return li < lj
-		}
-		return names[i] < names[j]
+	slices.SortFunc(names, func(a, b string) int {
+		return cmp.Or(
+			cmp.Compare(strings.ToLower(a), strings.ToLower(b)),
+			cmp.Compare(a, b),
+		)
 	})
 }
 
 // match returns workspace-relative file paths matching partial: prefix matches
-// first, then substring matches, capped at maxSuggestions.
+// first, then substring matches, capped at maxSuggestions. The cached slice is
+// pre-sorted by (len(path), path) and pre-lowercased during background refresh,
+// so matching performs zero per-file allocations and zero sorting.
 func (idx *Index) match(partial string) []string {
 	files := idx.files()
-	partial = strings.ToLower(partial)
+	if len(files) == 0 {
+		return nil
+	}
+	if partial == "" {
+		n := min(len(files), maxSuggestions)
+		out := make([]string, n)
+		for i := range n {
+			out[i] = files[i].path
+		}
+		return out
+	}
 
-	var prefix, contains []string
+	var lowerBuf [128]byte
+	lower := partial
+	if needsLower, ascii := inspectASCII(partial); needsLower {
+		if ascii && len(partial) <= len(lowerBuf) {
+			for i := 0; i < len(partial); i++ {
+				b := partial[i]
+				if b >= 'A' && b <= 'Z' {
+					b += 'a' - 'A'
+				}
+				lowerBuf[i] = b
+			}
+			lower = string(lowerBuf[:len(partial)])
+		} else {
+			lower = strings.ToLower(partial)
+		}
+	}
+
+	var prefixBuf [maxSuggestions]string
+	var containsBuf [maxSuggestions]string
+	prefix := prefixBuf[:0]
+	contains := containsBuf[:0]
+
 	for _, f := range files {
-		lf := strings.ToLower(f)
-		switch {
-		case partial == "":
-			prefix = append(prefix, f)
-		case strings.HasPrefix(lf, partial):
-			prefix = append(prefix, f)
-		case strings.Contains(lf, partial):
-			contains = append(contains, f)
+		if strings.HasPrefix(f.lower, lower) {
+			prefix = append(prefix, f.path)
+			if len(prefix) == maxSuggestions {
+				break
+			}
+			continue
 		}
-		if len(prefix) >= maxSuggestions && partial == "" {
-			break
+		if len(contains) < maxSuggestions-len(prefix) && strings.Contains(f.lower, lower) {
+			contains = append(contains, f.path)
 		}
 	}
-	sortPaths(prefix)
-	sortPaths(contains)
-	out := append(prefix, contains...)
-	if len(out) > maxSuggestions {
-		out = out[:maxSuggestions]
+
+	needContains := min(len(contains), maxSuggestions-len(prefix))
+	total := len(prefix) + needContains
+	if total == 0 {
+		return nil
 	}
+	out := make([]string, total)
+	copy(out, prefix)
+	copy(out[len(prefix):], contains[:needContains])
 	return out
+}
+
+// inspectASCII reports whether s requires case-folding and whether every byte
+// is ASCII.
+func inspectASCII(s string) (needsLower, ascii bool) {
+	ascii = true
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c >= 0x80 {
+			return true, false
+		}
+		if c >= 'A' && c <= 'Z' {
+			needsLower = true
+		}
+	}
+	return needsLower, ascii
 }
 
 // files returns the current cache without blocking, kicking off a background
@@ -253,7 +315,7 @@ func (idx *Index) match(partial string) []string {
 // The expensive walk runs off-lock — only the cache swap holds the lock — so a
 // large tree never freezes input. First call returns nil (one frame of no
 // suggestions) until the initial walk lands.
-func (idx *Index) files() []string {
+func (idx *Index) files() []indexedFile {
 	if idx.ws == nil {
 		return nil
 	}
@@ -298,10 +360,10 @@ func skipDirsFor(projectDir string) map[string]bool {
 
 // walkFiles lists workspace-relative file paths (forward-slashed), skipping
 // well-known noise directories (plus projectDir) and stopping after
-// maxIndexEntries. When host implements tools.Walker (LocalHost and remote
-// ToolHost accelerators), it runs in a single call; otherwise it walks via
-// host.ReadDir.
-func walkFiles(host tools.Host, root, projectDir string) []string {
+// maxIndexEntries. Results are pre-lowercased and pre-sorted by (len(path), path).
+// When host implements tools.Walker (LocalHost and remote ToolHost accelerators),
+// it runs in a single call; otherwise it walks via host.ReadDir.
+func walkFiles(host tools.Host, root, projectDir string) []indexedFile {
 	if host == nil {
 		host = tools.LocalHost{}
 	}
@@ -311,7 +373,7 @@ func walkFiles(host tools.Host, root, projectDir string) []string {
 	if walker, ok := host.(tools.Walker); ok {
 		files, err := walker.WalkFiles(ctx, root, skip, maxIndexEntries)
 		if err == nil {
-			return files
+			return indexFiles(files)
 		}
 	}
 	var out []string
@@ -344,18 +406,27 @@ func walkFiles(host tools.Host, root, projectDir string) []string {
 		}
 	}
 	walkDir(root, "")
-	return out
+	return indexFiles(out)
 }
 
-// sortPaths orders paths by ascending length then lexically, so the shortest
-// (usually most relevant) matches surface first.
-func sortPaths(paths []string) {
-	sort.Slice(paths, func(i, j int) bool {
-		if len(paths[i]) != len(paths[j]) {
-			return len(paths[i]) < len(paths[j])
+// indexFiles lowercases and orders paths by ascending length then lexically,
+// so the shortest (usually most relevant) matches surface first without
+// per-keystroke sorting or lowercasing.
+func indexFiles(paths []string) []indexedFile {
+	out := make([]indexedFile, len(paths))
+	for i, p := range paths {
+		out[i] = indexedFile{
+			path:  p,
+			lower: strings.ToLower(p),
 		}
-		return paths[i] < paths[j]
+	}
+	slices.SortFunc(out, func(a, b indexedFile) int {
+		return cmp.Or(
+			cmp.Compare(len(a.path), len(b.path)),
+			cmp.Compare(a.path, b.path),
+		)
 	})
+	return out
 }
 
 func isSpaceByte(c byte) bool {

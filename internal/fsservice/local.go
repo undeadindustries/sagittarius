@@ -283,8 +283,7 @@ func (b *LocalBackend) StatBatch(ctx context.Context, in protocol.FSStatBatchPar
 		}
 		st, err := b.Stat(ctx, protocol.FSStatParams{Ref: in.Ref, Path: rel})
 		if err != nil {
-			var rpc *jsonrpc.RPCError
-			if errors.As(err, &rpc) && rpc.Code == jsonrpc.ErrInvalidParams {
+			if rpc, ok := errors.AsType[*jsonrpc.RPCError](err); ok && rpc.Code == jsonrpc.ErrInvalidParams {
 				out.Missing = append(out.Missing, rel)
 				continue
 			}
@@ -505,8 +504,7 @@ func parseGitLsFilesNUL(raw []byte, byteTruncated bool, projectDir string) ([]st
 func (b *LocalBackend) classifySymlinkTarget(slashRel, osRel string) string {
 	resolved, _, rErr := b.resolveInRoot(slashRel, true)
 	if rErr != nil {
-		var rpc *jsonrpc.RPCError
-		if errors.As(rErr, &rpc) && rpc.Code == protocol.ErrCodePermissionDenied {
+		if rpc, ok := errors.AsType[*jsonrpc.RPCError](rErr); ok && rpc.Code == protocol.ErrCodePermissionDenied {
 			return "outside"
 		}
 		return "broken"

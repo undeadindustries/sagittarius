@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/undeadindustries/sagittarius/internal/provider"
@@ -188,10 +189,13 @@ func (t *grepTool) Execute(ctx context.Context, args map[string]any) (map[string
 	// header or a negative look-around) is not read as an rg flag.
 	rgArgs = append(rgArgs, "--", pattern, searchPath)
 
-	runCtx, cancel := context.WithTimeout(ctx, grepTimeout)
-	defer cancel()
+	timeoutCtx, timeoutCancel := context.WithTimeout(ctx, grepTimeout)
+	defer timeoutCancel()
+	runCtx, capCancel := context.WithCancel(timeoutCtx)
+	defer capCancel()
 
-	var stdout, stderr bytes.Buffer
+	stdout := lineCapWriter{max: totalMax, cancel: capCancel}
+	var stderr bytes.Buffer
 	proc, err := host.Command(runCtx, ProcessSpec{
 		Path:   rgPath,
 		Args:   rgArgs,
@@ -202,6 +206,12 @@ func (t *grepTool) Execute(ctx context.Context, args map[string]any) (map[string
 	})
 	if err == nil {
 		err = proc.Wait()
+	}
+
+	// Canceling runCtx once stdout hits totalMax lines is clean truncation, not
+	// a tool failure, provided neither the caller context nor grepTimeout fired.
+	if err != nil && stdout.Capped() && timeoutCtx.Err() == nil {
+		err = nil
 	}
 
 	output := strings.TrimSpace(stdout.String())
@@ -222,23 +232,30 @@ func (t *grepTool) Execute(ctx context.Context, args map[string]any) (map[string
 		return nil, fmt.Errorf("grep failed: %w", err)
 	}
 
-	lines := strings.Split(output, "\n")
-	if len(lines) > totalMax {
-		lines = lines[:totalMax]
-	}
-
-	relOutput := make([]string, 0, len(lines))
-	for _, line := range lines {
-		if idx := strings.Index(line, ":"); idx > 0 {
+	var relOut strings.Builder
+	relOut.Grow(len(output))
+	count := 0
+	for line := range strings.SplitSeq(output, "\n") {
+		if count >= totalMax {
+			break
+		}
+		if count > 0 {
+			relOut.WriteByte('\n')
+		}
+		if idx := strings.IndexByte(line, ':'); idx > 0 {
 			filePart := line[:idx]
 			if rel, err := filepath.Rel(t.ws.Root(), filePart); err == nil && !strings.HasPrefix(rel, "..") {
-				line = rel + line[idx:]
+				relOut.WriteString(rel)
+				relOut.WriteString(line[idx:])
+				count++
+				continue
 			}
 		}
-		relOutput = append(relOutput, line)
+		relOut.WriteString(line)
+		count++
 	}
 
-	matches := strings.Join(relOutput, "\n")
+	matches := relOut.String()
 	spill := maybeSpillOutputWithHost(host, matches, t.spillDir)
 	result := map[string]any{
 		"pattern": pattern,
@@ -246,4 +263,58 @@ func (t *grepTool) Execute(ctx context.Context, args map[string]any) (map[string
 	}
 	applySpillMeta(result, spill)
 	return result, nil
+}
+
+// lineCapWriter buffers at most max newline-terminated lines from rg stdout and
+// invokes cancel as soon as the cap is reached so large searches terminate early
+// instead of buffering megabytes of discarded output.
+type lineCapWriter struct {
+	mu     sync.Mutex
+	buf    bytes.Buffer
+	max    int
+	lines  int
+	capped bool
+	cancel context.CancelFunc
+}
+
+func (w *lineCapWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	if w.capped {
+		w.mu.Unlock()
+		return len(p), nil
+	}
+	remaining := p
+	var cancelFn context.CancelFunc
+	for len(remaining) > 0 {
+		idx := bytes.IndexByte(remaining, '\n')
+		if idx < 0 {
+			_, _ = w.buf.Write(remaining)
+			break
+		}
+		_, _ = w.buf.Write(remaining[:idx+1])
+		remaining = remaining[idx+1:]
+		w.lines++
+		if w.lines >= w.max {
+			w.capped = true
+			cancelFn = w.cancel
+			break
+		}
+	}
+	w.mu.Unlock()
+	if cancelFn != nil {
+		cancelFn()
+	}
+	return len(p), nil
+}
+
+func (w *lineCapWriter) String() string {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.buf.String()
+}
+
+func (w *lineCapWriter) Capped() bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.capped
 }

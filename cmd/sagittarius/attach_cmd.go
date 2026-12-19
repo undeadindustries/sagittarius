@@ -28,7 +28,8 @@ import (
 )
 
 func runBrainRemoteInteractive(screenReader, debug bool, opts runnerOptions) int {
-	configureInteractiveLogging(debug)
+	closeLog := configureInteractiveLogging(debug)
+	defer func() { _ = closeLog() }()
 
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer cancel()
@@ -276,7 +277,8 @@ func openAttachSessionHandle(ctx context.Context, cli *client.Client, attachRef,
 }
 
 func runAttachTLSHeadlessCommand(attachRef, query string, debug bool, opts runnerOptions) int {
-	configureInteractiveLogging(debug)
+	closeLog := configureInteractiveLogging(debug)
+	defer func() { _ = closeLog() }()
 
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer cancel()
@@ -356,12 +358,16 @@ func runAttachTLSHeadlessCommand(attachRef, query string, debug bool, opts runne
 		fmt.Fprintln(os.Stderr, "sagittarius attach: connection closed by daemon")
 		return 1
 	case <-ctx.Done():
-		return 130
+		if isSignalCanceled(ctx) {
+			return 130
+		}
+		return 1
 	}
 }
 
 func runAttach(attachRef string, screenReader, debug bool, opts runnerOptions) int {
-	configureInteractiveLogging(debug)
+	closeLog := configureInteractiveLogging(debug)
+	defer func() { _ = closeLog() }()
 
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer cancel()

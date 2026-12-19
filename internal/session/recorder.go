@@ -1,6 +1,7 @@
 package session
 
 import (
+	"bytes"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
@@ -12,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"uuid"
 
 	"github.com/undeadindustries/sagittarius/internal/goal"
 	"github.com/undeadindustries/sagittarius/internal/grill"
@@ -446,15 +448,26 @@ func (r *Recorder) RecordModelMessage(text string, calls []provider.ToolCall, te
 	if len(telemetry) > 0 && telemetry[0] != nil {
 		round = telemetry[0]
 	}
-	r.record(MessageRecord{
+	ts := now()
+	msg := MessageRecord{
 		ID:        newID(),
-		Timestamp: now(),
+		Timestamp: ts,
 		Type:      MessageTypeModel,
 		Round:     round,
 		Content:   parts,
 		ToolCalls: toolRecords,
-	})
-	r.updateLastUpdated()
+	}
+	var update lastUpdatedSet
+	update.Set.LastUpdated = ts
+
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.disabled {
+		return
+	}
+	if err := r.appendLinesLocked(msg, update); err != nil {
+		r.handleWriteError(err)
+	}
 }
 
 // RecordFunctionResponses appends tool responses as a user turn with optional tool result telemetry.
@@ -541,21 +554,12 @@ func (r *Recorder) record(msg MessageRecord) {
 	}
 }
 
-// updateLastUpdated appends a $set record to refresh the lastUpdated timestamp.
-func (r *Recorder) updateLastUpdated() {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if r.disabled {
-		return
-	}
-	update := map[string]interface{}{
-		"$set": map[string]string{
-			"lastUpdated": now(),
-		},
-	}
-	if err := r.appendLineLocked(update); err != nil {
-		r.handleWriteError(err)
-	}
+// lastUpdatedSet encodes the compact {"$set":{"lastUpdated":...}} control line
+// without allocating intermediate maps.
+type lastUpdatedSet struct {
+	Set struct {
+		LastUpdated string `json:"lastUpdated"`
+	} `json:"$set"`
 }
 
 func (r *Recorder) appendLine(v interface{}) error {
@@ -565,19 +569,45 @@ func (r *Recorder) appendLine(v interface{}) error {
 }
 
 func (r *Recorder) appendLineLocked(v interface{}) error {
-	line, err := json.Marshal(v)
-	if err != nil {
-		return fmt.Errorf("session: marshal record: %w", err)
+	return r.appendLinesLocked(v)
+}
+
+// appendLinesLocked marshals one or more records as newline-delimited JSON and
+// appends them in a single open/write/close cycle. Caller must hold r.mu.
+func (r *Recorder) appendLinesLocked(records ...any) error {
+	if len(records) == 0 {
+		return nil
 	}
-	line = append(line, '\n')
+	var payload []byte
+	if len(records) == 1 {
+		line, err := json.Marshal(records[0])
+		if err != nil {
+			return fmt.Errorf("session: marshal record: %w", err)
+		}
+		payload = append(line, '\n')
+	} else {
+		var buf bytes.Buffer
+		for _, v := range records {
+			line, err := json.Marshal(v)
+			if err != nil {
+				return fmt.Errorf("session: marshal record: %w", err)
+			}
+			buf.Write(line)
+			buf.WriteByte('\n')
+		}
+		payload = buf.Bytes()
+	}
 
 	f, err := os.OpenFile(r.filePath, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
 	if err != nil {
 		return fmt.Errorf("session: open file: %w", err)
 	}
-	defer func() { _ = f.Close() }()
-	_, err = f.Write(line)
-	return err
+	_, wErr := f.Write(payload)
+	cErr := f.Close()
+	if wErr != nil {
+		return wErr
+	}
+	return cErr
 }
 
 // RecordSessionGrant appends a $set record adding a tool to the session grants list.
@@ -883,22 +913,9 @@ func (r *Recorder) SetOutcome(outcome string) error {
 	return r.appendLineLocked(update)
 }
 
-// newID generates a random UUID v4 using crypto/rand.
+// newID generates a random UUID v4 using the Go standard library uuid package.
 func newID() string {
-	var b [16]byte
-	if _, err := rand.Read(b[:]); err != nil {
-		// Extremely unlikely; fall back to timestamp-based id.
-		return fmt.Sprintf("%d", time.Now().UnixNano())
-	}
-	b[6] = (b[6] & 0x0f) | 0x40 // version 4
-	b[8] = (b[8] & 0x3f) | 0x80 // variant RFC 4122
-	return fmt.Sprintf("%s-%s-%s-%s-%s",
-		hex.EncodeToString(b[0:4]),
-		hex.EncodeToString(b[4:6]),
-		hex.EncodeToString(b[6:8]),
-		hex.EncodeToString(b[8:10]),
-		hex.EncodeToString(b[10:16]),
-	)
+	return uuid.NewV4().String()
 }
 
 func now() string {

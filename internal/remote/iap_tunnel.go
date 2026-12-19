@@ -309,8 +309,8 @@ func (e iapHTTPStatusError) Error() string { return e.err.Error() }
 func (e iapHTTPStatusError) Unwrap() error { return e.err }
 
 func isIAPHTTPStatus(err error, statusCode int) bool {
-	var se iapHTTPStatusError
-	return errors.As(err, &se) && se.statusCode == statusCode
+	se, ok := errors.AsType[iapHTTPStatusError](err)
+	return ok && se.statusCode == statusCode
 }
 
 func classifyIAPHandshakeError(resp *http.Response, project, zone, instance string, err error) error {
@@ -381,8 +381,7 @@ func awaitIAPConnectSID(ctx context.Context, ws *websocket.Conn, port int) (stri
 }
 
 func classifyIAPCloseError(err error, port int, stage string) error {
-	var ce *websocket.CloseError
-	if errors.As(err, &ce) {
+	if ce, ok := errors.AsType[*websocket.CloseError](err); ok {
 		switch ce.Code {
 		case iapClosePortDenied:
 			return fmt.Errorf("%w (close 4003 reaching port %d: verify sshd is running and VPC ingress firewall allows 35.235.240.0/20 to TCP/%d): %s",
@@ -454,8 +453,7 @@ func (c *iapConn) readLoop(ws *websocket.Conn, gen uint64) {
 		mt, payload, err := ws.ReadMessage()
 		if err != nil {
 			code := 0
-			var ce *websocket.CloseError
-			if errors.As(err, &ce) {
+			if ce, ok := errors.AsType[*websocket.CloseError](err); ok {
 				code = ce.Code
 			}
 			select {

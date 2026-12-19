@@ -149,7 +149,7 @@ func TestOverlayRPCConformance(t *testing.T) {
 			ProviderID:   "local-vllm",
 			DisplayName:  "Local vLLM",
 			BaseURL:      llm.URL + "/v1",
-			APIKeyEnvVar: stringPtr("OVERLAY_TEST_KEY"),
+			APIKeyEnvVar: new("OVERLAY_TEST_KEY"),
 			WireFormat:   "openai-chat",
 			DefaultModel: "mock-alpha",
 			IsNew:        true,
@@ -177,7 +177,7 @@ func TestOverlayRPCConformance(t *testing.T) {
 		if _, err := cli.ProvidersSaveCustom(ctx, protocol.ProvidersSaveCustomParams{
 			SessionID:    sess.SessionID,
 			ProviderID:   "local-vllm",
-			APIKeyEnvVar: stringPtr(""),
+			APIKeyEnvVar: new(""),
 		}); err != nil {
 			t.Fatalf("ProvidersSaveCustom(clear env var): %v", err)
 		}
@@ -188,7 +188,7 @@ func TestOverlayRPCConformance(t *testing.T) {
 		if _, err := cli.ProvidersSaveCustom(ctx, protocol.ProvidersSaveCustomParams{
 			SessionID:    sess.SessionID,
 			ProviderID:   "local-vllm",
-			APIKeyEnvVar: stringPtr("OVERLAY_TEST_KEY"),
+			APIKeyEnvVar: new("OVERLAY_TEST_KEY"),
 		}); err != nil {
 			t.Fatalf("ProvidersSaveCustom(restore env var): %v", err)
 		}
@@ -311,7 +311,7 @@ func TestOverlayRPCConformance(t *testing.T) {
 			ProviderID:   "local-vllm-2",
 			DisplayName:  "Local vLLM 2",
 			BaseURL:      llm.URL + "/v1",
-			APIKeyEnvVar: stringPtr("OVERLAY_TEST_KEY"),
+			APIKeyEnvVar: new("OVERLAY_TEST_KEY"),
 			WireFormat:   "openai-chat",
 			DefaultModel: "mock-beta",
 			IsNew:        true,
@@ -346,7 +346,7 @@ func TestOverlayRPCConformance(t *testing.T) {
 			ProviderID:   "openrouter",
 			DisplayName:  "OpenRouter",
 			BaseURL:      "https://openrouter.ai/api/v1",
-			APIKeyEnvVar: stringPtr("OPENROUTER_TEST_UNSET_API_KEY"),
+			APIKeyEnvVar: new("OPENROUTER_TEST_UNSET_API_KEY"),
 			WireFormat:   "openai-chat",
 			DefaultModel: "openai/gpt-4o",
 			APIKey:       "",
@@ -871,9 +871,6 @@ func TestOverlayRPCConformance(t *testing.T) {
 		}
 	})
 }
-
-// stringPtr returns a pointer to v for the clearable *string protocol fields.
-func stringPtr(v string) *string { return &v }
 
 // customProviderEnvVar returns the apiKeyEnvVar the daemon reports for a custom
 // provider, failing the test when the provider or its definition is missing.

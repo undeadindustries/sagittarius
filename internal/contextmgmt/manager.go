@@ -532,11 +532,18 @@ func (m *Manager) PrepareTurnWithReport(ctx context.Context, history []Message, 
 		return history, rep, nil
 	}
 
-	history, rep.EjectedCount = m.applyEjection(history)
+	historyTokens := -1 // < 0 means uncomputed or invalidated by a history mutation
+	history, rep.EjectedCount, historyTokens = m.applyEjection(history, historyTokens)
 	history, rep.MaskedCount = m.applyMasking(history)
+	if rep.MaskedCount > 0 {
+		historyTokens = -1
+	}
 	history, rep.PrunedCount = m.applyReasoningPrune(history)
+	if rep.PrunedCount > 0 {
+		historyTokens = -1
+	}
 	var err error
-	history, rep.Compressed, rep.CompressionInfo, err = m.applyBudgetCompression(ctx, history, turnIndex)
+	history, rep.Compressed, rep.CompressionInfo, err = m.applyBudgetCompression(ctx, history, turnIndex, historyTokens)
 	return history, rep, err
 }
 
@@ -547,17 +554,19 @@ func (m *Manager) PrepareTurnWithReport(ctx context.Context, history []Message, 
 // before threshold compression, which triggers higher, at ProactiveCompressAt).
 const ejectionTriggerFraction = 0.6
 
-func (m *Manager) applyEjection(history []Message) ([]Message, int) {
+func (m *Manager) applyEjection(history []Message, historyTokens int) ([]Message, int, int) {
 	if !m.cfg.EjectionEnabled || m.cfg.WriteFileToolName == "" {
-		return history, 0
+		return history, 0, historyTokens
 	}
 	// Only eject under real budget pressure. With retaining headroom, write_file
 	// content keeps the model's recent writes visible and avoids needlessly
 	// mutating its prior tool calls.
 	if m.contextLimit() > 0 {
-		historyTokens := m.EstimateTokens(flattenParts(history))
+		if historyTokens < 0 {
+			historyTokens = m.EstimateTokens(flattenParts(history))
+		}
 		if float64(historyTokens) < ejectionTriggerFraction*float64(m.BudgetLimit()) {
-			return history, 0
+			return history, 0, historyTokens
 		}
 	}
 	res := EjectStaleWriteFileContent(history, WriteFileEjectionOptions{
@@ -571,8 +580,9 @@ func (m *Manager) applyEjection(history []Message) ([]Message, int) {
 	if res.EjectedCount > 0 {
 		m.logger.Debug("context: ejected stale write_file content",
 			"ejected", res.EjectedCount, "tokensSaved", res.TokensSaved)
+		historyTokens = -1
 	}
-	return res.NewHistory, res.EjectedCount
+	return res.NewHistory, res.EjectedCount, historyTokens
 }
 
 func (m *Manager) applyMasking(history []Message) ([]Message, int) {
@@ -656,12 +666,14 @@ func unproductive(info CompressionInfo) bool {
 	return false
 }
 
-func (m *Manager) applyBudgetCompression(ctx context.Context, history []Message, turnIndex int) ([]Message, bool, CompressionInfo, error) {
+func (m *Manager) applyBudgetCompression(ctx context.Context, history []Message, turnIndex, historyTokens int) ([]Message, bool, CompressionInfo, error) {
 	if m.compressor == nil {
 		return history, false, CompressionInfo{}, nil
 	}
 
-	historyTokens := m.EstimateTokens(flattenParts(history))
+	if historyTokens < 0 {
+		historyTokens = m.EstimateTokens(flattenParts(history))
+	}
 	overhead := m.requestOverhead()
 	promptTokens := historyTokens + overhead
 

@@ -12,8 +12,7 @@ import (
 	"strings"
 	"sync"
 	"time"
-
-	"github.com/google/uuid"
+	"uuid"
 
 	"github.com/undeadindustries/sagittarius/internal/agent"
 	"github.com/undeadindustries/sagittarius/internal/config"
@@ -254,7 +253,7 @@ func SweepTemporaryForProject(workspaceKey string, isLive func(string) bool) (in
 // NewSessionID generates a random UUIDv4 session identifier for multi-session
 // hosts that cannot key session ids off the OS process id.
 func NewSessionID() string {
-	return uuid.NewString()
+	return uuid.New().String()
 }
 
 // OpenSession constructs a session bound to opts.Root, optionally loading a

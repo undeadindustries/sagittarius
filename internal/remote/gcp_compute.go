@@ -415,16 +415,15 @@ func isHTTPStatus(err error, code int) bool {
 	if err == nil {
 		return false
 	}
-	var gErr *googleapi.Error
-	return errors.As(err, &gErr) && gErr.Code == code
+	gErr, ok := errors.AsType[*googleapi.Error](err)
+	return ok && gErr.Code == code
 }
 
 func isGcloudQuotaProject403(err error) bool {
 	if err == nil {
 		return false
 	}
-	var gErr *googleapi.Error
-	if errors.As(err, &gErr) && gErr.Code == http.StatusForbidden {
+	if gErr, ok := errors.AsType[*googleapi.Error](err); ok && gErr.Code == http.StatusForbidden {
 		return strings.Contains(gErr.Message, gcloudClientQuotaNumber) || strings.Contains(gErr.Body, gcloudClientQuotaNumber)
 	}
 	return false
@@ -1056,7 +1055,7 @@ func sanitizeEmailToPosixUsername(email string) string {
 // accumulate unbounded ssh-keys entries.
 func pruneAndAppendSSHKeys(existing, newUser, newKeyType, newKeyBlob, newEntry string, now time.Time) string {
 	var kept []string
-	for _, rawLine := range strings.Split(existing, "\n") {
+	for rawLine := range strings.SplitSeq(existing, "\n") {
 		line := strings.TrimSpace(strings.TrimRight(rawLine, "\r"))
 		if line == "" {
 			continue
@@ -1316,8 +1315,7 @@ func checkKnownHostsFile(path, hostname string, remote net.Addr, key ssh.PublicK
 	if verifyErr == nil {
 		return true, nil
 	}
-	var keyErr *knownhosts.KeyError
-	if errors.As(verifyErr, &keyErr) {
+	if keyErr, ok := errors.AsType[*knownhosts.KeyError](verifyErr); ok {
 		if len(keyErr.Want) == 0 {
 			// Unknown host in this file; allow caller to fall through / TOFU.
 			return false, nil
@@ -1345,8 +1343,8 @@ func probeKnownHostKeyTypes(path, aliasAddr string) []string {
 	if verifyErr == nil {
 		return []string{probeKey.Type()}
 	}
-	var keyErr *knownhosts.KeyError
-	if !errors.As(verifyErr, &keyErr) || len(keyErr.Want) == 0 {
+	keyErr, ok := errors.AsType[*knownhosts.KeyError](verifyErr)
+	if !ok || len(keyErr.Want) == 0 {
 		return nil
 	}
 	var types []string

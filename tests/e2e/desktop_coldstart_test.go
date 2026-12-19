@@ -83,7 +83,7 @@ func processesMentioning(t *testing.T, needle string) []socketOwner {
 		t.Fatalf("ps: %v", err)
 	}
 	var owners []socketOwner
-	for _, line := range strings.Split(string(out), "\n") {
+	for line := range strings.SplitSeq(string(out), "\n") {
 		line = strings.TrimSpace(line)
 		if !strings.Contains(line, needle) {
 			continue

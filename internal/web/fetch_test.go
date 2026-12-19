@@ -2,6 +2,7 @@ package web
 
 import (
 	"context"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -32,6 +33,9 @@ func TestNormalizeURL(t *testing.T) {
 		{"https://example.com:443/path/to/dir/", "https://example.com/path/to/dir"},
 		{"https://example.com:8443/", "https://example.com:8443/"},
 		{"https://example.com", "https://example.com"},
+		{"http://[2001:db8::1]:80/path/", "http://[2001:db8::1]/path"},
+		{"https://[2001:DB8::1]:443/dir/", "https://[2001:db8::1]/dir"},
+		{"https://[2001:DB8::1]:8443/", "https://[2001:db8::1]:8443/"},
 	}
 
 	for _, tt := range tests {
@@ -91,6 +95,79 @@ func TestIsPrivateHost(t *testing.T) {
 	}
 	if IsPrivateHost("example.com") {
 		t.Error("example.com should be public")
+	}
+}
+
+func TestIsPrivateIP(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		ip   string
+		want bool
+	}{
+		// CGNAT / Tailscale (100.64.0.0/10) and IPv4-mapped IPv6 form
+		{"100.64.0.1", true},
+		{"100.100.100.100", true},
+		{"100.127.255.254", true},
+		{"::ffff:100.64.0.1", true},
+		// RFC 1122 "this network" (0.0.0.0/8)
+		{"0.0.0.0", true},
+		{"0.1.2.3", true},
+		{"::ffff:0.1.2.3", true},
+		// Benchmark testing (198.18.0.0/15)
+		{"198.18.0.1", true},
+		{"198.19.255.254", true},
+		// Multicast (IPv4 and IPv6)
+		{"224.0.0.1", true},
+		{"239.255.255.250", true},
+		{"ff02::1", true},
+		{"ff05::1", true},
+		// Loopback, RFC1918, link-local
+		{"127.0.0.1", true},
+		{"::1", true},
+		{"10.0.0.1", true},
+		{"169.254.169.254", true},
+		{"::", true},
+		// Public addresses (including boundaries around blocked ranges)
+		{"8.8.8.8", false},
+		{"100.63.255.255", false},
+		{"100.128.0.0", false},
+		{"198.17.255.255", false},
+		{"198.20.0.0", false},
+		{"2606:4700:4700::1111", false},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.ip, func(t *testing.T) {
+			t.Parallel()
+			ip := net.ParseIP(tc.ip)
+			if ip == nil {
+				t.Fatalf("net.ParseIP(%q) returned nil", tc.ip)
+			}
+			if got := isPrivateIP(ip); got != tc.want {
+				t.Errorf("isPrivateIP(%s) = %v, want %v", tc.ip, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestSafeHTTPClientClonesDefaultTransport(t *testing.T) {
+	t.Parallel()
+	tr, ok := safeHTTPClient.Transport.(*http.Transport)
+	if !ok {
+		t.Fatalf("safeHTTPClient.Transport = %T, want *http.Transport", safeHTTPClient.Transport)
+	}
+	if !tr.ForceAttemptHTTP2 {
+		t.Error("expected cloned transport to preserve ForceAttemptHTTP2")
+	}
+	if tr.Proxy == nil {
+		t.Error("expected cloned transport to preserve ProxyFromEnvironment")
+	}
+	if tr.TLSHandshakeTimeout == 0 {
+		t.Error("expected cloned transport to preserve TLSHandshakeTimeout")
+	}
+	if tr.DialContext == nil {
+		t.Error("expected custom SSRF-safe DialContext")
 	}
 }
 

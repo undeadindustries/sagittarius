@@ -179,8 +179,7 @@ func TestLocalAndHostGitBranchesAndCheckout(t *testing.T) {
 			t.Fatalf("expected IsRepo=false for non-git dir")
 		}
 		_, err = b.GitCheckout(context.Background(), protocol.FSGitCheckoutParams{Branch: "main"})
-		var rpc *jsonrpc.RPCError
-		if !errors.As(err, &rpc) || rpc.Code != jsonrpc.ErrInvalidParams {
+		if rpc, ok := errors.AsType[*jsonrpc.RPCError](err); !ok || rpc.Code != jsonrpc.ErrInvalidParams {
 			t.Fatalf("checkout non-git err = %v, want ErrInvalidParams", err)
 		}
 	})
@@ -247,8 +246,7 @@ func TestLocalAndHostGitBranchesAndCheckout(t *testing.T) {
 
 		// 2. Duplicate create returns ErrCodeFSConflict.
 		_, err = b.GitCheckout(ctx, protocol.FSGitCheckoutParams{Branch: "feat/demo", Create: true})
-		var rpc *jsonrpc.RPCError
-		if !errors.As(err, &rpc) || rpc.Code != protocol.ErrCodeFSConflict {
+		if rpc, ok := errors.AsType[*jsonrpc.RPCError](err); !ok || rpc.Code != protocol.ErrCodeFSConflict {
 			t.Fatalf("duplicate create err = %v, want ErrCodeFSConflict", err)
 		}
 
@@ -265,7 +263,7 @@ func TestLocalAndHostGitBranchesAndCheckout(t *testing.T) {
 		}
 
 		_, err = b.GitCheckout(ctx, protocol.FSGitCheckoutParams{Branch: "main"})
-		if !errors.As(err, &rpc) || rpc.Code != protocol.ErrCodeFSConflict {
+		if rpc, ok := errors.AsType[*jsonrpc.RPCError](err); !ok || rpc.Code != protocol.ErrCodeFSConflict {
 			t.Fatalf("dirty conflict switch err = %v, want ErrCodeFSConflict", err)
 		}
 		// Local edit must still be intact on disk.
@@ -316,7 +314,7 @@ func TestLocalAndHostGitBranchesAndCheckout(t *testing.T) {
 			t.Fatalf("InProgressOp = %q, want merge", listMerge.InProgressOp)
 		}
 		_, err = b.GitCheckout(ctx, protocol.FSGitCheckoutParams{Branch: "main"})
-		if !errors.As(err, &rpc) || rpc.Code != protocol.ErrCodeFSConflict {
+		if rpc, ok := errors.AsType[*jsonrpc.RPCError](err); !ok || rpc.Code != protocol.ErrCodeFSConflict {
 			t.Fatalf("merge-in-progress checkout err = %v, want ErrCodeFSConflict", err)
 		}
 	})

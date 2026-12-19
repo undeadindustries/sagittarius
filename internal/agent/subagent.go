@@ -5,8 +5,7 @@ import (
 	"fmt"
 	"log/slog"
 	"strings"
-
-	"github.com/google/uuid"
+	"uuid"
 
 	"github.com/undeadindustries/sagittarius/internal/config"
 	"github.com/undeadindustries/sagittarius/internal/modes"

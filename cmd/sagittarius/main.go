@@ -7,7 +7,6 @@ import (
 	"errors"
 	"flag"
 	"fmt"
-	"io"
 	"log/slog"
 	"os"
 	"os/signal"
@@ -556,6 +555,9 @@ Flags:`)
 			ReadOnly:      *readOnlyFlag,
 			NewWindow:     *newWindowFlag,
 		}); err != nil {
+			if isSignalCanceled(ctx) {
+				return 130
+			}
 			fmt.Fprintln(os.Stderr, "sagittarius:", err)
 			return 1
 		}
@@ -879,6 +881,9 @@ func runHeadless(prompt string, opts runnerOptions, fmt_ outputFormat) int {
 
 	sess, err := openCLISessionWithState(ctx, &opts)
 	if err != nil {
+		if isSignalCanceled(ctx) {
+			return 130
+		}
 		writeStartupError(err)
 		return 1
 	}
@@ -888,6 +893,9 @@ func runHeadless(prompt string, opts runnerOptions, fmt_ outputFormat) int {
 		app := newCLIApp(sess)
 		events, err := app.HandleInput(ctx, prompt)
 		if err != nil {
+			if isSignalCanceled(ctx) {
+				return 130
+			}
 			fmt.Fprintln(os.Stderr, err.Error())
 			return 1
 		}
@@ -897,7 +905,7 @@ func runHeadless(prompt string, opts runnerOptions, fmt_ outputFormat) int {
 		case outputFormatStreamJSON:
 			return consumeHeadlessJSON(ctx, events, true)
 		default:
-			return consumeHeadlessBangText(events)
+			return consumeHeadlessBangText(ctx, events)
 		}
 	}
 
@@ -909,7 +917,7 @@ func runHeadless(prompt string, opts runnerOptions, fmt_ outputFormat) int {
 		exitCode = runHeadlessJSON(ctx, sess.Runner, prompt, true)
 	default:
 		if err := sess.Runner.RunHeadless(ctx, prompt, os.Stdout); err != nil {
-			if errors.Is(err, context.Canceled) {
+			if isSignalCanceled(ctx) {
 				return 130
 			}
 			fmt.Fprintln(os.Stderr, err.Error())
@@ -942,6 +950,9 @@ func runSlash(command string, opts runnerOptions) int {
 
 	sess, err := openCLISessionWithState(ctx, &opts)
 	if err != nil {
+		if isSignalCanceled(ctx) {
+			return 130
+		}
 		writeStartupError(err)
 		return 1
 	}
@@ -951,32 +962,52 @@ func runSlash(command string, opts runnerOptions) int {
 
 	events, err := app.HandleInput(ctx, command)
 	if err != nil {
+		if isSignalCanceled(ctx) {
+			return 130
+		}
 		fmt.Fprintln(os.Stderr, "sagittarius:", err)
 		return 1
 	}
 
 	exit := 0
-	for ev := range events {
-		switch ev.Type {
-		case ui.StreamInfo, ui.StreamTextDelta, ui.StreamToolResult:
-			fmt.Print(ev.Text)
-			if ev.Type == ui.StreamToolResult && ev.IsError {
+	for {
+		select {
+		case <-ctx.Done():
+			if isSignalCanceled(ctx) {
+				return 130
+			}
+			fmt.Fprintln(os.Stderr, "sagittarius:", ctx.Err())
+			return 1
+		case ev, ok := <-events:
+			if !ok {
+				if isSignalCanceled(ctx) {
+					return 130
+				}
+				return exit
+			}
+			if isSignalCanceled(ctx) {
+				return 130
+			}
+			switch ev.Type {
+			case ui.StreamInfo, ui.StreamTextDelta, ui.StreamToolResult:
+				fmt.Print(ev.Text)
+				if ev.Type == ui.StreamToolResult && ev.IsError {
+					exit = 1
+				}
+			case ui.StreamError:
+				switch {
+				case ev.Err != nil:
+					fmt.Fprintln(os.Stderr, "sagittarius:", ev.Err.Error())
+				case ev.Text != "":
+					fmt.Fprintln(os.Stderr, "sagittarius:", ev.Text)
+				}
 				exit = 1
+			case ui.StreamOpenDialog:
+				fmt.Fprintf(os.Stderr, "sagittarius: %q requires an interactive TUI and cannot run headlessly\n", command)
+				exit = 2
 			}
-		case ui.StreamError:
-			switch {
-			case ev.Err != nil:
-				fmt.Fprintln(os.Stderr, "sagittarius:", ev.Err.Error())
-			case ev.Text != "":
-				fmt.Fprintln(os.Stderr, "sagittarius:", ev.Text)
-			}
-			exit = 1
-		case ui.StreamOpenDialog:
-			fmt.Fprintf(os.Stderr, "sagittarius: %q requires an interactive TUI and cannot run headlessly\n", command)
-			exit = 2
 		}
 	}
-	return exit
 }
 
 // runHeadlessJSON emits events as JSON. streaming=true writes one JSON object
@@ -984,6 +1015,9 @@ func runSlash(command string, opts runnerOptions) int {
 func runHeadlessJSON(ctx context.Context, runner *agent.Runner, prompt string, streaming bool) int {
 	events, err := runner.RunTurn(ctx, prompt)
 	if err != nil {
+		if isSignalCanceled(ctx) {
+			return 130
+		}
 		writeJSONError(err, streaming)
 		return 1
 	}
@@ -1018,95 +1052,134 @@ func newCLIApp(sess *engine.Session) *agent.App {
 	return agent.NewApp(cfg)
 }
 
-func consumeHeadlessBangText(events <-chan ui.StreamEvent) int {
+// isSignalCanceled reports whether ctx was canceled by an OS signal via
+// signal.NotifyContext rather than an internal context.Canceled or deadline.
+func isSignalCanceled(ctx context.Context) bool {
+	if ctx == nil || ctx.Err() == nil {
+		return false
+	}
+	cause := context.Cause(ctx)
+	return !errors.Is(cause, context.Canceled) && !errors.Is(cause, context.DeadlineExceeded)
+}
+
+func consumeHeadlessBangText(ctx context.Context, events <-chan ui.StreamEvent) int {
 	exit := 0
-	for ev := range events {
-		switch ev.Type {
-		case ui.StreamToolResult:
-			fmt.Print(ev.Text)
-			if ev.Text != "" && !strings.HasSuffix(ev.Text, "\n") {
-				fmt.Println()
+	for {
+		select {
+		case <-ctx.Done():
+			if isSignalCanceled(ctx) {
+				return 130
 			}
-			if ev.IsError {
-				exit = 1
+			fmt.Fprintln(os.Stderr, ctx.Err().Error())
+			return 1
+		case ev, ok := <-events:
+			if !ok {
+				if isSignalCanceled(ctx) {
+					return 130
+				}
+				return exit
 			}
-			if ev.ExitCode != nil && *ev.ExitCode != 0 {
-				exit = *ev.ExitCode
-				if exit < 0 {
+			if isSignalCanceled(ctx) {
+				return 130
+			}
+			switch ev.Type {
+			case ui.StreamToolResult:
+				fmt.Print(ev.Text)
+				if ev.Text != "" && !strings.HasSuffix(ev.Text, "\n") {
+					fmt.Println()
+				}
+				if ev.IsError {
 					exit = 1
 				}
-			}
-		case ui.StreamInfo:
-			fmt.Print(ev.Text)
-		case ui.StreamThinkingBudget:
-			// Diagnostic, not part of the answer: keep it off stdout so a
-			// scripted `-p` caller's output stays clean.
-			fmt.Fprintln(os.Stderr, ev.Text)
-		case ui.StreamError:
-			switch {
-			case ev.Err != nil:
-				fmt.Fprintln(os.Stderr, ev.Err.Error())
-			case ev.Text != "":
+				if ev.ExitCode != nil && *ev.ExitCode != 0 {
+					exit = *ev.ExitCode
+					if exit < 0 {
+						exit = 1
+					}
+				}
+			case ui.StreamInfo:
+				fmt.Print(ev.Text)
+			case ui.StreamThinkingBudget:
+				// Diagnostic, not part of the answer: keep it off stdout so a
+				// scripted `-p` caller's output stays clean.
 				fmt.Fprintln(os.Stderr, ev.Text)
+			case ui.StreamError:
+				switch {
+				case ev.Err != nil:
+					fmt.Fprintln(os.Stderr, ev.Err.Error())
+				case ev.Text != "":
+					fmt.Fprintln(os.Stderr, ev.Text)
+				}
+				exit = 1
 			}
-			exit = 1
 		}
 	}
-	return exit
 }
 
 func consumeHeadlessJSON(ctx context.Context, events <-chan ui.StreamEvent, streaming bool) int {
 	var textBuf strings.Builder
-	for ev := range events {
+	for {
 		select {
 		case <-ctx.Done():
-			return 130
-		default:
-		}
-		switch ev.Type {
-		case ui.StreamTextDelta:
-			if streaming {
-				emitJSONLine(map[string]string{"type": "text", "text": ev.Text})
-			} else {
-				textBuf.WriteString(ev.Text)
+			if isSignalCanceled(ctx) {
+				return 130
 			}
-		case ui.StreamToolStart:
-			if streaming {
-				emitJSONLine(map[string]string{"type": "tool_start", "tool": ev.ToolName})
-			}
-		case ui.StreamToolResult:
-			if streaming {
-				emitJSONLine(map[string]string{"type": "tool_result", "tool": ev.ToolName, "text": ev.Text})
-			} else {
-				textBuf.WriteString(ev.Text)
-			}
-		case ui.StreamInfo:
-			if streaming {
-				emitJSONLine(map[string]string{"type": "info", "text": ev.Text})
-			} else {
-				textBuf.WriteString(ev.Text)
-			}
-		case ui.StreamThinkingBudget:
-			// Never buffered into textBuf: it is a diagnostic about the turn,
-			// not part of the model's answer.
-			if streaming {
-				emitJSONLine(map[string]string{"type": "info", "text": ev.Text})
-			}
-		case ui.StreamError:
-			if ev.Err != nil {
-				writeJSONError(ev.Err, streaming)
-				return 1
-			}
-			writeJSONError(fmt.Errorf("%s", ev.Text), streaming)
+			writeJSONError(ctx.Err(), streaming)
 			return 1
-		case ui.StreamDone:
-			if !streaming {
-				emitJSONLine(map[string]string{"type": "text", "text": textBuf.String()})
+		case ev, ok := <-events:
+			if !ok {
+				if isSignalCanceled(ctx) {
+					return 130
+				}
+				return 0
 			}
-			return 0
+			if isSignalCanceled(ctx) {
+				return 130
+			}
+			switch ev.Type {
+			case ui.StreamTextDelta:
+				if streaming {
+					emitJSONLine(map[string]string{"type": "text", "text": ev.Text})
+				} else {
+					textBuf.WriteString(ev.Text)
+				}
+			case ui.StreamToolStart:
+				if streaming {
+					emitJSONLine(map[string]string{"type": "tool_start", "tool": ev.ToolName})
+				}
+			case ui.StreamToolResult:
+				if streaming {
+					emitJSONLine(map[string]string{"type": "tool_result", "tool": ev.ToolName, "text": ev.Text})
+				} else {
+					textBuf.WriteString(ev.Text)
+				}
+			case ui.StreamInfo:
+				if streaming {
+					emitJSONLine(map[string]string{"type": "info", "text": ev.Text})
+				} else {
+					textBuf.WriteString(ev.Text)
+				}
+			case ui.StreamThinkingBudget:
+				// Never buffered into textBuf: it is a diagnostic about the turn,
+				// not part of the model's answer.
+				if streaming {
+					emitJSONLine(map[string]string{"type": "info", "text": ev.Text})
+				}
+			case ui.StreamError:
+				if ev.Err != nil {
+					writeJSONError(ev.Err, streaming)
+					return 1
+				}
+				writeJSONError(fmt.Errorf("%s", ev.Text), streaming)
+				return 1
+			case ui.StreamDone:
+				if !streaming {
+					emitJSONLine(map[string]string{"type": "text", "text": textBuf.String()})
+				}
+				return 0
+			}
 		}
 	}
-	return 0
 }
 
 // noColorEnv reports whether the NO_COLOR convention (any non-empty value)
@@ -1133,30 +1206,33 @@ func writeJSONError(err error, streaming bool) {
 // cancel-path error) is written to stderr and overwrites the bottom row of the
 // alt-screen, leaving stray artifacts like `error="...: context canceled"`.
 // Logs go to ~/.sagittarius/logs/sagittarius.log; if that cannot be opened we
-// fall back to io.Discard — never stderr — so the display stays clean.
-func configureInteractiveLogging(debug bool) {
+// fall back to slog.DiscardHandler — never stderr — so the display stays clean.
+// The returned closer releases the log file descriptor on shutdown.
+func configureInteractiveLogging(debug bool) func() error {
 	level := slog.LevelInfo
 	if debug {
 		level = slog.LevelDebug
 	}
-	w := io.Discard
 	if dir, err := storage.EnsureGlobalHome(); err == nil {
 		logsDir := filepath.Join(dir, "logs")
 		if mkErr := os.MkdirAll(logsDir, 0o700); mkErr == nil {
 			if f, openErr := os.OpenFile(filepath.Join(logsDir, "sagittarius.log"),
 				os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600); openErr == nil {
-				w = f
+				slog.SetDefault(slog.New(slog.NewTextHandler(f, &slog.HandlerOptions{Level: level})))
+				return f.Close
 			}
 		}
 	}
-	slog.SetDefault(slog.New(slog.NewTextHandler(w, &slog.HandlerOptions{Level: level})))
+	slog.SetDefault(slog.New(slog.DiscardHandler))
+	return func() error { return nil }
 }
 
 func runInteractive(screenReader bool, debug bool, opts runnerOptions) int {
 	if opts.sshTarget != nil && opts.sshTarget.Profile.BrainRemote.Enabled {
 		return runBrainRemoteInteractive(screenReader, debug, opts)
 	}
-	configureInteractiveLogging(debug)
+	closeLog := configureInteractiveLogging(debug)
+	defer func() { _ = closeLog() }()
 
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer cancel()

@@ -38,8 +38,7 @@ func (b *LocalBackend) GitDiff(ctx context.Context, relPath string, staged bool)
 		cmd.Stderr = io.Discard
 		err := cmd.Run()
 		if err != nil {
-			var exitErr *exec.ExitError
-			if errors.As(err, &exitErr) {
+			if exitErr, ok := errors.AsType[*exec.ExitError](err); ok {
 				return out.buf.Bytes(), out.truncated, exitErr.ExitCode(), nil
 			}
 			return out.buf.Bytes(), out.truncated, -1, err
@@ -194,7 +193,7 @@ func runGitDiff(ctx context.Context, reader Backend, run gitRunner, relPath stri
 		}
 		if lsErr == nil && lsCode == 0 && len(rawUntracked) > 0 {
 			untracked := make([]string, 0)
-			for _, tok := range bytes.Split(rawUntracked, []byte{0}) {
+			for tok := range bytes.SplitSeq(rawUntracked, []byte{0}) {
 				if len(tok) == 0 {
 					continue
 				}

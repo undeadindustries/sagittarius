@@ -512,7 +512,7 @@ func readLoggedPIDs(t *testing.T, pidLog string) []int {
 		return nil
 	}
 	var out []int
-	for _, line := range strings.Split(strings.TrimSpace(string(b)), "\n") {
+	for line := range strings.SplitSeq(strings.TrimSpace(string(b)), "\n") {
 		fields := strings.Fields(line)
 		if len(fields) == 0 {
 			continue

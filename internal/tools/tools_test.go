@@ -75,6 +75,95 @@ func TestReadFileTool(t *testing.T) {
 	}
 }
 
+func TestSliceLinesMatchesSplitJoin(t *testing.T) {
+	t.Parallel()
+
+	refSlice := func(data []byte, start int, hasStart bool, end int, hasEnd bool) (string, string) {
+		lines := strings.Split(string(data), "\n")
+		if hasStart && start < 1 {
+			return "", "start_line must be >= 1"
+		}
+		if hasEnd && end < 1 {
+			return "", "end_line must be >= 1"
+		}
+		from := 1
+		if hasStart {
+			from = start
+		}
+		to := len(lines)
+		if hasEnd {
+			to = end
+		}
+		if from > len(lines) {
+			return "", ""
+		}
+		if to > len(lines) {
+			to = len(lines)
+		}
+		if from > to {
+			return "", "start_line cannot be greater than end_line"
+		}
+		return strings.Join(lines[from-1:to], "\n"), ""
+	}
+
+	inputs := []string{
+		"",
+		"\n",
+		"\n\n",
+		"single",
+		"a\nb\n",
+		"line1\nline2\nline3",
+		"line1\r\nline2\r\nline3\r\n",
+	}
+	type rng struct {
+		start    int
+		hasStart bool
+		end      int
+		hasEnd   bool
+	}
+	ranges := []rng{
+		{0, true, 1, true},
+		{1, true, 0, true},
+		{1, true, 1, true},
+		{1, true, 2, true},
+		{1, true, 3, true},
+		{1, true, 10, true},
+		{2, true, 2, true},
+		{2, true, 3, true},
+		{2, true, 1, true},
+		{3, true, 3, true},
+		{3, true, 2, true},
+		{4, true, 4, true},
+		{10, true, 5, true},
+		{2, true, 0, false},
+		{10, true, 0, false},
+		{0, false, 1, true},
+		{0, false, 2, true},
+		{0, false, 10, true},
+	}
+
+	for _, in := range inputs {
+		data := []byte(in)
+		for _, r := range ranges {
+			want, wantErr := refSlice(data, r.start, r.hasStart, r.end, r.hasEnd)
+			gotBytes, err := sliceLines(data, r.start, r.hasStart, r.end, r.hasEnd)
+			if wantErr != "" {
+				if err == nil || err.Error() != wantErr {
+					t.Errorf("sliceLines(%q, %+v) err = %v, want %q", in, r, err, wantErr)
+				}
+				continue
+			}
+			if err != nil {
+				t.Errorf("sliceLines(%q, %+v) unexpected err = %v", in, r, err)
+				continue
+			}
+			if string(gotBytes) != want {
+				t.Errorf("sliceLines(%q, %+v) = %q, want %q", in, r, string(gotBytes), want)
+			}
+		}
+	}
+}
+
 func TestReadFileToolSpillPath(t *testing.T) {
 	t.Parallel()
 

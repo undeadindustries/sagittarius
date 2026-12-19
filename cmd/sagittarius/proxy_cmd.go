@@ -58,7 +58,7 @@ func runProxyCommand(args []string) int {
 		defer func() { _ = logFile.Close() }()
 		slog.SetDefault(slog.New(slog.NewTextHandler(logFile, &slog.HandlerOptions{Level: slog.LevelInfo})))
 	} else {
-		slog.SetDefault(slog.New(slog.NewTextHandler(io.Discard, nil)))
+		slog.SetDefault(slog.New(slog.DiscardHandler))
 	}
 
 	srv, err := toolhost.NewServer(toolhost.ServerOptions{

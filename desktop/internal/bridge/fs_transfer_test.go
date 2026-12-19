@@ -17,6 +17,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/undeadindustries/sagittarius/desktop/internal/bridge"
@@ -73,8 +74,7 @@ type inMemUpload struct {
 
 func newInMemFSDaemon(t *testing.T, root string) (*inMemFSDaemon, *client.Client) {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	t.Cleanup(cancel)
+	ctx := t.Context()
 
 	d := &inMemFSDaemon{
 		root:        root,
@@ -560,51 +560,62 @@ func TestCancelInFlightUploadAbortsDaemonStaging(t *testing.T) {
 	if err := os.WriteFile(bigFile, bytes.Repeat([]byte("Z"), 64*1024), 0o644); err != nil {
 		t.Fatal(err)
 	}
-
 	wsRoot := t.TempDir()
-	daemon, cli := newInMemFSDaemon(t, wsRoot)
-	daemon.chunkGateCh = make(chan struct{})
 
-	svc := bridge.New(bridge.LaunchFlags{}, "test")
-	shell := bridge.BindShell(svc)
-	shell.AttachHost(&transferMockHost{})
-	svc.AttachClientForTest(cli, protocol.InitializeResult{ProtocolVersion: 2})
+	synctest.Test(t, func(t *testing.T) {
+		daemon, cli := newInMemFSDaemon(t, wsRoot)
+		gate := make(chan struct{})
+		daemon.chunkGateCh = gate
+		var closeGateOnce sync.Once
+		t.Cleanup(func() { closeGateOnce.Do(func() { close(gate) }) })
 
-	tok := shell.HandleFilesDropped([]string{bigFile}, "")
-	doneCh := make(chan error, 1)
-	go func() {
-		_, err := svc.FsUploadDropped(context.Background(), bridge.FsUploadDroppedParams{
-			Token:     tok,
-			JobID:     "cancel-me",
-			Ref:       protocol.FSRef{Root: wsRoot},
-			TargetRel: "",
-		})
-		doneCh <- err
-	}()
+		svc := bridge.New(bridge.LaunchFlags{}, "test")
+		shell := bridge.BindShell(svc)
+		shell.AttachHost(&transferMockHost{})
+		svc.AttachClientForTest(cli, protocol.InitializeResult{ProtocolVersion: 2})
 
-	// Wait until daemon receives BeginUpload, then cancel via FsCancelUpload.
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
+		tok := shell.HandleFilesDropped([]string{bigFile}, "")
+		doneCh := make(chan error, 1)
+		go func() {
+			_, err := svc.FsUploadDropped(t.Context(), bridge.FsUploadDroppedParams{
+				Token:     tok,
+				JobID:     "cancel-me",
+				Ref:       protocol.FSRef{Root: wsRoot},
+				TargetRel: "",
+			})
+			doneCh <- err
+		}()
+
+		// Wait until FsUploadDropped has received FSWriteBeginResult and is
+		// durably blocked inside FSWriteChunk on <-gate.
+		synctest.Wait()
 		daemon.mu.Lock()
-		n := len(daemon.uploads)
+		activeUploads := len(daemon.uploads)
 		daemon.mu.Unlock()
-		if n > 0 {
-			break
+		if activeUploads != 1 {
+			t.Fatalf("active uploads before cancel = %d, want 1", activeUploads)
 		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	svc.FsCancelUpload("cancel-me")
-	close(daemon.chunkGateCh)
 
-	if err := <-doneCh; err == nil {
-		t.Fatal("cancelled upload returned nil error")
-	}
-	daemon.mu.Lock()
-	aborted := len(daemon.abortedIDs)
-	daemon.mu.Unlock()
-	if aborted != 1 {
-		t.Fatalf("daemon abortedIDs = %d, want 1", aborted)
-	}
+		// Cancel without opening gate so $/cancelRequest deterministically
+		// aborts the in-flight chunk rather than racing gate closure.
+		svc.FsCancelUpload("cancel-me")
+		synctest.Wait()
+
+		select {
+		case err := <-doneCh:
+			if err == nil {
+				t.Fatal("cancelled upload returned nil error")
+			}
+		default:
+			t.Fatal("cancelled upload did not return")
+		}
+		daemon.mu.Lock()
+		aborted := len(daemon.abortedIDs)
+		daemon.mu.Unlock()
+		if aborted != 1 {
+			t.Fatalf("daemon abortedIDs = %d, want 1", aborted)
+		}
+	})
 }
 
 func TestServiceDoesNotExportHostOnlyMethodsToWebView(t *testing.T) {

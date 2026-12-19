@@ -168,7 +168,7 @@ func isNewerSameMajorCompanion(companionVer, clientVer string) bool {
 // stampedVersion extracts the internal/version.Version value from a -ldflags
 // build setting, or "" when the binary was not stamped.
 func stampedVersion(ldflags string) string {
-	for _, field := range strings.Fields(ldflags) {
+	for field := range strings.FieldsSeq(ldflags) {
 		field = strings.Trim(field, `"'`)
 		if _, val, ok := strings.Cut(field, versionLDFlagSuffix); ok {
 			return val

@@ -183,3 +183,17 @@ func TestUnconfinedAllowsSymlinkedSagittariusMarkdown(t *testing.T) {
 		t.Fatalf("resolveMount = (%v, %q), want (nil, %q)", r, rel, linkPath)
 	}
 }
+
+func TestOpenFallbackScratchMount(t *testing.T) {
+	m, ok := openFallbackScratchMount()
+	if !ok {
+		t.Fatal("openFallbackScratchMount returned ok=false")
+	}
+	defer func() { _ = m.root.Close() }()
+	if m.abs == "" || m.root == nil {
+		t.Fatalf("unexpected fallback scratch mount: %+v", m)
+	}
+	if _, err := m.root.Stat("."); err != nil {
+		t.Fatalf("fallback root Stat(.): %v", err)
+	}
+}

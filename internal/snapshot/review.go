@@ -53,7 +53,7 @@ type FileChange struct {
 type TurnSummary struct {
 	Turn      int       `json:"turn"`
 	Label     string    `json:"label"`
-	Time      time.Time `json:"time,omitempty"`
+	Time      time.Time `json:"time,omitzero"`
 	Files     []string  `json:"files"`
 	CanReject bool      `json:"canReject"`
 	Additions int       `json:"additions"`

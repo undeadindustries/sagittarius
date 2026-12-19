@@ -66,8 +66,7 @@ func TestMapErrorPreservesRPCError(t *testing.T) {
 			if got == nil {
 				t.Fatal("mapError returned nil")
 			}
-			var pathErr *fs.PathError
-			if !errors.As(got, &pathErr) {
+			if _, ok := errors.AsType[*fs.PathError](got); !ok {
 				t.Fatalf("mapError = %T, want *fs.PathError", got)
 			}
 			if got.Error() != tc.wantText {
@@ -76,9 +75,9 @@ func TestMapErrorPreservesRPCError(t *testing.T) {
 			if tc.wantSentinel != nil && !errors.Is(got, tc.wantSentinel) {
 				t.Errorf("errors.Is(%v, %v) = false", got, tc.wantSentinel)
 			}
-			var rpcErr *jsonrpc.RPCError
-			if gotRPC := errors.As(got, &rpcErr); gotRPC != tc.wantRPC {
-				t.Fatalf("errors.As RPCError = %v, want %v", gotRPC, tc.wantRPC)
+			rpcErr, gotRPC := errors.AsType[*jsonrpc.RPCError](got)
+			if gotRPC != tc.wantRPC {
+				t.Fatalf("errors.AsType RPCError = %v, want %v", gotRPC, tc.wantRPC)
 			}
 			if tc.wantRPC && rpcErr.Code != tc.wantCode {
 				t.Errorf("RPCError.Code = %d, want %d", rpcErr.Code, tc.wantCode)

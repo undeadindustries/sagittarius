@@ -201,8 +201,8 @@ func TestServerWireErrorCode_PermissionDeniedIsMinus32009(t *testing.T) {
 		Path:   outsidePath,
 		Length: 64,
 	}, &readRes)
-	var rpcErr *jsonrpc.RPCError
-	if !errors.As(callErr, &rpcErr) || rpcErr.Code != protocol.ErrCodePermissionDenied {
+	rpcErr, ok := errors.AsType[*jsonrpc.RPCError](callErr)
+	if !ok || rpcErr.Code != protocol.ErrCodePermissionDenied {
 		t.Fatalf("raw host/fs.read outside root = %v, want RPCError code %d", callErr, protocol.ErrCodePermissionDenied)
 	}
 	dataMap, _ := rpcErr.Data.(map[string]any)
@@ -224,8 +224,8 @@ func TestServerWireErrorCode_PermissionDeniedIsMinus32009(t *testing.T) {
 			Path:   lockedFile,
 			Length: 64,
 		}, &readRes)
-		var osRPCErr *jsonrpc.RPCError
-		if !errors.As(permErr, &osRPCErr) || osRPCErr.Code != protocol.ErrCodePermissionDenied {
+		osRPCErr, ok := errors.AsType[*jsonrpc.RPCError](permErr)
+		if !ok || osRPCErr.Code != protocol.ErrCodePermissionDenied {
 			t.Fatalf("raw host/fs.read on 0000 file = %v, want RPCError code %d", permErr, protocol.ErrCodePermissionDenied)
 		}
 		osDataMap, _ := osRPCErr.Data.(map[string]any)

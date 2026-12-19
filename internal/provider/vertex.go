@@ -377,8 +377,8 @@ func TestVertexConnection(ctx context.Context, ep *VertexEndpoint, model string)
 // explainVertexError turns common Vertex AI failures into the fix the user
 // needs: the missing role, the disabled API, or the unavailable model.
 func explainVertexError(err error, conn VertexConnection) error {
-	var apiErr genai.APIError
-	if !errors.As(err, &apiErr) {
+	apiErr, ok := errors.AsType[genai.APIError](err)
+	if !ok {
 		return fmt.Errorf("vertex AI request failed: %w", err)
 	}
 	who := conn.Principal

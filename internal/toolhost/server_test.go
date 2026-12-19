@@ -80,8 +80,7 @@ func assertPermDeniedErr(t *testing.T, op string, err error) {
 	if !errors.Is(err, fs.ErrPermission) {
 		t.Fatalf("%s err = %v, want errors.Is(..., fs.ErrPermission)", op, err)
 	}
-	var rpcErr *jsonrpc.RPCError
-	if !errors.As(err, &rpcErr) || rpcErr.Code != protocol.ErrCodePermissionDenied {
+	if rpcErr, ok := errors.AsType[*jsonrpc.RPCError](err); !ok || rpcErr.Code != protocol.ErrCodePermissionDenied {
 		t.Fatalf("%s RPCError = %v, want code %d", op, err, protocol.ErrCodePermissionDenied)
 	}
 }

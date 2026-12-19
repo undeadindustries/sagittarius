@@ -3663,7 +3663,7 @@ func (m *model) renderScrollback(width int) string {
 func (m *model) renderScrollbackLines(width int) []scrollLine {
 	lines := make([]scrollLine, 0, len(m.blocks)+4)
 	if m.welcome != "" {
-		for _, l := range strings.Split(strings.TrimRight(m.welcome, "\n"), "\n") {
+		for l := range strings.SplitSeq(strings.TrimRight(m.welcome, "\n"), "\n") {
 			lines = append(lines, scrollLine{text: l})
 		}
 	}
@@ -3749,7 +3749,7 @@ func (m *model) renderBlockLines(blk scrollBlock, width int) []scrollLine {
 			out = append(out, row)
 		}
 	default:
-		for _, src := range strings.Split(blk.text, "\n") {
+		for src := range strings.SplitSeq(blk.text, "\n") {
 			wrapped := strings.Split(wrapText(src, max(width-gw, 1)), "\n")
 			joins := wrapJoins(src, wrapped)
 			for j, w := range wrapped {

@@ -161,7 +161,7 @@ type change struct {
 	AfterExisted *bool     `json:"afterExisted,omitempty"`
 	Skipped      bool      `json:"skipped,omitempty"`
 	Seq          int       `json:"seq,omitempty"`
-	Time         time.Time `json:"time,omitempty"`
+	Time         time.Time `json:"time,omitzero"`
 
 	// V2 metadata attached to write/reject entries.
 	Kind   string `json:"kind,omitempty"`
@@ -282,7 +282,7 @@ func (m *Manager) loadIndex() {
 		return
 	}
 	m.preexisting = true
-	for _, line := range strings.Split(string(data), "\n") {
+	for line := range strings.SplitSeq(string(data), "\n") {
 		line = strings.TrimSpace(line)
 		if line == "" {
 			continue

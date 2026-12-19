@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/undeadindustries/sagittarius/internal/provider"
 	"github.com/undeadindustries/sagittarius/internal/session"
@@ -269,4 +270,49 @@ func TestSearchNoMatches(t *testing.T) {
 	if res.Total != 0 || len(res.Matches) != 0 {
 		t.Errorf("Total = %d, Matches = %d, want none", res.Total, len(res.Matches))
 	}
+}
+
+// TestSearchUnicodeCaseFoldAlignment verifies that characters whose lowercase
+// UTF-8 encoding expands in byte length (such as 'İ' U+0130: 2 bytes -> 3 bytes)
+// never cause byte-offset misalignment, split UTF-8 runes, or out-of-bounds panics.
+func TestSearchUnicodeCaseFoldAlignment(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	rec := session.NewRecorder(dir, "search-unicode-test", session.ProjectHash(dir), "main")
+	// 25 copies of 'İ' grow by 25 bytes when lowercased; placing a short ASCII
+	// needle at the end previously panicked on text[:byteIdx].
+	rec.RecordUserMessage(strings.Repeat("İ", 25) + " TARGET")
+	rec.RecordModelMessage(strings.Repeat("İ", 400)+" CAFÉ "+strings.Repeat("İ", 400), nil)
+
+	t.Run("ascii_needle_after_dotted_I", func(t *testing.T) {
+		res, err := session.Search(rec.FilePath(), session.SearchOptions{Query: "target"})
+		if err != nil {
+			t.Fatalf("Search: %v", err)
+		}
+		if res.Total != 1 || len(res.Matches) != 1 {
+			t.Fatalf("Total=%d Matches=%d, want 1", res.Total, len(res.Matches))
+		}
+		ex := res.Matches[0].Excerpt
+		if !utf8.ValidString(ex) || !strings.Contains(ex, "TARGET") {
+			t.Fatalf("excerpt = %q, want valid UTF-8 containing TARGET", ex)
+		}
+	})
+
+	t.Run("unicode_needle_after_dotted_I_windowed", func(t *testing.T) {
+		res, err := session.Search(rec.FilePath(), session.SearchOptions{Query: "café"})
+		if err != nil {
+			t.Fatalf("Search: %v", err)
+		}
+		if res.Total != 1 || len(res.Matches) != 1 {
+			t.Fatalf("Total=%d Matches=%d, want 1", res.Total, len(res.Matches))
+		}
+		ex := res.Matches[0].Excerpt
+		if !utf8.ValidString(ex) || !strings.Contains(ex, "CAFÉ") {
+			t.Fatalf("excerpt = %q, want valid UTF-8 containing CAFÉ", ex)
+		}
+		if !strings.HasPrefix(ex, "…") || !strings.HasSuffix(ex, "…") {
+			t.Fatalf("excerpt = %q, want elision markers on both sides", ex)
+		}
+	})
 }

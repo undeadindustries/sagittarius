@@ -149,26 +149,30 @@ func userAgentsDir() (string, error) {
 
 // FormatSummary renders a reload summary for slash output.
 func FormatSummary(s ReloadSummary) string {
-	msg := fmt.Sprintf("Agents reloaded: %d total (%d local, %d remote)", s.TotalLoaded, s.LocalCount, s.RemoteCount)
+	var b strings.Builder
+	fmt.Fprintf(&b, "Agents reloaded: %d total (%d local, %d remote)", s.TotalLoaded, s.LocalCount, s.RemoteCount)
 	if len(s.NewAgents) > 0 {
-		msg += fmt.Sprintf("\nNew: %s", joinComma(s.NewAgents))
+		fmt.Fprintf(&b, "\nNew: %s", joinComma(s.NewAgents))
 	}
 	if len(s.Errors) > 0 {
-		msg += fmt.Sprintf("\nErrors: %d encountered during reload", len(s.Errors))
+		fmt.Fprintf(&b, "\nErrors: %d encountered during reload", len(s.Errors))
 		for _, e := range s.Errors {
-			msg += "\n  - " + e
+			b.WriteString("\n  - ")
+			b.WriteString(e)
 		}
 	}
-	return msg
+	return b.String()
 }
 
 func joinComma(items []string) string {
 	if len(items) == 0 {
 		return ""
 	}
-	out := items[0]
+	var b strings.Builder
+	b.WriteString(items[0])
 	for i := 1; i < len(items); i++ {
-		out += ", " + items[i]
+		b.WriteString(", ")
+		b.WriteString(items[i])
 	}
-	return out
+	return b.String()
 }

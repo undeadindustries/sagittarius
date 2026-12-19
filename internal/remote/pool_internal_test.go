@@ -2,15 +2,17 @@ package remote
 
 import (
 	"context"
+	"errors"
 	"os"
-	"path/filepath"
-	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/undeadindustries/sagittarius/internal/config"
+	"github.com/undeadindustries/sagittarius/internal/toolhost"
 )
 
 func TestHostSnapshotDeterministicPriorityAndTieBreak(t *testing.T) {
@@ -56,280 +58,307 @@ func TestHostSnapshotDeterministicPriorityAndTieBreak(t *testing.T) {
 }
 
 func TestPoolCloseWakesSleepingReconnectLoopPromptly(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("shell fake-ssh helper uses POSIX sh")
-	}
-	tmp := t.TempDir()
-	fakeSSH := filepath.Join(tmp, "fail-ssh")
-	if err := os.WriteFile(fakeSSH, []byte("#!/bin/sh\nexit 255\n"), 0o755); err != nil {
-		t.Fatalf("write fail-ssh: %v", err)
-	}
-
-	p := NewPool(PoolOptions{
-		BatchMode:             true,
-		SSHBinary:             fakeSSH,
-		InitialReconnectDelay: 30 * time.Second,
-		MaxReconnectDelay:     30 * time.Second,
-		MaxReconnectAttempts:  5,
-	})
-
-	f := false
-	e := &poolEntry{
-		pool:     p,
-		key:      poolKey("spark1", "/home/rob/src", ""),
-		hostID:   "spark1",
-		root:     "/home/rob/src",
-		profile:  config.RemoteHostProfile{SSH: "rob@spark1", ControlMaster: &f},
-		state:    StateReconnecting,
-		closedCh: make(chan struct{}),
-		refs:     1,
-	}
-	e.cond = sync.NewCond(&e.mu)
-	p.entries[e.key] = e
-
-	loopDone := make(chan struct{})
-	go func() {
-		defer close(loopDone)
-		e.reconnectLoop()
-	}()
-
-	// Give attempt 1 time to fail and enter the 30s timer select.
-	time.Sleep(80 * time.Millisecond)
-
-	start := time.Now()
-	if err := p.Close(); err != nil {
-		t.Fatalf("Pool.Close: %v", err)
-	}
-	select {
-	case <-loopDone:
-		if elapsed := time.Since(start); elapsed > 2*time.Second {
-			t.Fatalf("Pool.Close took %v to stop sleeping reconnectLoop", elapsed)
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		var dials atomic.Int32
+		p := NewPool(PoolOptions{
+			BatchMode:             true,
+			InitialReconnectDelay: 30 * time.Second,
+			MaxReconnectDelay:     30 * time.Second,
+			MaxReconnectAttempts:  5,
+		})
+		p.dialFunc = func(context.Context, *poolEntry) (*toolhost.RemoteHost, *SSHStream, error) {
+			dials.Add(1)
+			return nil, nil, errors.New("exit 255")
 		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("reconnectLoop did not exit promptly after Pool.Close")
-	}
+		t.Cleanup(func() { _ = p.Close() })
+
+		e := &poolEntry{
+			pool:     p,
+			key:      poolKey("spark1", "/home/rob/src", ""),
+			hostID:   "spark1",
+			root:     "/home/rob/src",
+			profile:  config.RemoteHostProfile{SSH: "rob@spark1", ControlMaster: new(false)},
+			state:    StateReconnecting,
+			closedCh: make(chan struct{}),
+			refs:     1,
+		}
+		e.cond = sync.NewCond(&e.mu)
+		p.entries[e.key] = e
+
+		loopDone := make(chan struct{})
+		e.mu.Lock()
+		e.wg.Go(func() {
+			defer close(loopDone)
+			e.reconnectLoop()
+		})
+		e.mu.Unlock()
+
+		// Let attempt 1 fail and block on the 30s backoff timer select.
+		synctest.Wait()
+		if got := dials.Load(); got != 1 {
+			t.Fatalf("dial count before Close = %d, want 1", got)
+		}
+
+		start := time.Now()
+		if err := p.Close(); err != nil {
+			t.Fatalf("Pool.Close: %v", err)
+		}
+		select {
+		case <-loopDone:
+			if elapsed := time.Since(start); elapsed != 0 {
+				t.Fatalf("Pool.Close advanced clock by %v waiting for sleeping reconnectLoop", elapsed)
+			}
+		default:
+			t.Fatal("reconnectLoop did not exit before Pool.Close returned")
+		}
+	})
 }
 
 func TestReleaseEntryClosesClosedChAndWakesReconnectLoop(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("shell fake-ssh helper uses POSIX sh")
-	}
-	tmp := t.TempDir()
-	fakeSSH := filepath.Join(tmp, "fail-ssh")
-	if err := os.WriteFile(fakeSSH, []byte("#!/bin/sh\nexit 255\n"), 0o755); err != nil {
-		t.Fatalf("write fail-ssh: %v", err)
-	}
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		var dials atomic.Int32
+		p := NewPool(PoolOptions{
+			BatchMode:             true,
+			InitialReconnectDelay: 30 * time.Second,
+			MaxReconnectDelay:     30 * time.Second,
+			MaxReconnectAttempts:  5,
+		})
+		p.dialFunc = func(context.Context, *poolEntry) (*toolhost.RemoteHost, *SSHStream, error) {
+			dials.Add(1)
+			return nil, nil, errors.New("exit 255")
+		}
+		t.Cleanup(func() { _ = p.Close() })
 
-	p := NewPool(PoolOptions{
-		BatchMode:             true,
-		SSHBinary:             fakeSSH,
-		InitialReconnectDelay: 30 * time.Second,
-		MaxReconnectDelay:     30 * time.Second,
-		MaxReconnectAttempts:  5,
+		e := &poolEntry{
+			pool:     p,
+			key:      poolKey("spark1", "/home/rob/src", ""),
+			hostID:   "spark1",
+			root:     "/home/rob/src",
+			profile:  config.RemoteHostProfile{SSH: "rob@spark1", ControlMaster: new(false)},
+			state:    StateReconnecting,
+			closedCh: make(chan struct{}),
+			refs:     1,
+		}
+		e.cond = sync.NewCond(&e.mu)
+		p.entries[e.key] = e
+
+		loopDone := make(chan struct{})
+		e.mu.Lock()
+		e.wg.Go(func() {
+			defer close(loopDone)
+			e.reconnectLoop()
+		})
+		e.mu.Unlock()
+
+		synctest.Wait()
+		if got := dials.Load(); got != 1 {
+			t.Fatalf("dial count before releaseEntry = %d, want 1", got)
+		}
+
+		start := time.Now()
+		p.releaseEntry(e)
+
+		select {
+		case <-e.closedCh:
+		default:
+			t.Fatal("closedCh was not closed by releaseEntry")
+		}
+		select {
+		case <-loopDone:
+			if elapsed := time.Since(start); elapsed != 0 {
+				t.Fatalf("releaseEntry advanced clock by %v waiting for reconnectLoop", elapsed)
+			}
+		default:
+			t.Fatal("reconnectLoop did not exit before releaseEntry returned")
+		}
 	})
-	defer func() { _ = p.Close() }()
-
-	f := false
-	e := &poolEntry{
-		pool:     p,
-		key:      poolKey("spark1", "/home/rob/src", ""),
-		hostID:   "spark1",
-		root:     "/home/rob/src",
-		profile:  config.RemoteHostProfile{SSH: "rob@spark1", ControlMaster: &f},
-		state:    StateReconnecting,
-		closedCh: make(chan struct{}),
-		refs:     1,
-	}
-	e.cond = sync.NewCond(&e.mu)
-	p.entries[e.key] = e
-
-	loopDone := make(chan struct{})
-	go func() {
-		defer close(loopDone)
-		e.reconnectLoop()
-	}()
-
-	time.Sleep(80 * time.Millisecond)
-
-	p.releaseEntry(e)
-
-	select {
-	case <-e.closedCh:
-	case <-time.After(time.Second):
-		t.Fatal("closedCh was not closed by releaseEntry")
-	}
-	select {
-	case <-loopDone:
-	case <-time.After(2 * time.Second):
-		t.Fatal("reconnectLoop did not exit promptly after releaseEntry")
-	}
 }
 
 func TestTryReconnectHostRecoversFromStateDown(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("shell fake-ssh helper uses POSIX sh")
-	}
-	// Delegate to an existing sagging-down entry whose fake-ssh starts failing,
-	// reaches StateDown, and then TryReconnectHost transitions it out of StateDown.
-	tmp := t.TempDir()
-	fakeSSH := filepath.Join(tmp, "fail-ssh")
-	if err := os.WriteFile(fakeSSH, []byte("#!/bin/sh\nexit 255\n"), 0o755); err != nil {
-		t.Fatalf("write fail-ssh: %v", err)
-	}
-
-	var (
-		mu     sync.Mutex
-		states []ConnState
-	)
-	p := NewPool(PoolOptions{
-		BatchMode:             true,
-		SSHBinary:             fakeSSH,
-		InitialReconnectDelay: 10 * time.Millisecond,
-		MaxReconnectDelay:     20 * time.Millisecond,
-		MaxReconnectAttempts:  2,
-		OnStateChange: func(ev StateEvent) {
-			mu.Lock()
-			states = append(states, ev.State)
-			mu.Unlock()
-		},
-	})
-	defer func() { _ = p.Close() }()
-
-	f := false
-	_, err := p.Acquire(context.Background(), AcquireRequest{
-		HostID:  "spark1",
-		Root:    "/home/rob/src",
-		Profile: config.RemoteHostProfile{SSH: "rob@spark1", ControlMaster: &f},
-	})
-	if err == nil {
-		t.Fatal("expected initial Acquire with failing ssh to error")
-	}
-
-	// Simulate an already-acquired entry that fell into StateDown after drop.
-	e := &poolEntry{
-		pool:     p,
-		key:      poolKey("spark1", "/home/rob/src", ""),
-		hostID:   "spark1",
-		root:     "/home/rob/src",
-		profile:  config.RemoteHostProfile{SSH: "rob@spark1", ControlMaster: &f},
-		state:    StateDown,
-		closedCh: make(chan struct{}),
-		refs:     1,
-	}
-	e.cond = sync.NewCond(&e.mu)
-	p.mu.Lock()
-	p.entries[e.key] = e
-	p.mu.Unlock()
-
-	mu.Lock()
-	states = nil
-	mu.Unlock()
-
-	p.TryReconnectHost("spark1")
-
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		mu.Lock()
-		n := len(states)
-		mu.Unlock()
-		if n >= 2 {
-			break
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		var (
+			mu     sync.Mutex
+			states []ConnState
+		)
+		p := NewPool(PoolOptions{
+			BatchMode:             true,
+			InitialReconnectDelay: 10 * time.Millisecond,
+			MaxReconnectDelay:     20 * time.Millisecond,
+			MaxReconnectAttempts:  2,
+			OnStateChange: func(ev StateEvent) {
+				mu.Lock()
+				states = append(states, ev.State)
+				mu.Unlock()
+			},
+		})
+		p.dialFunc = func(context.Context, *poolEntry) (*toolhost.RemoteHost, *SSHStream, error) {
+			return nil, nil, errors.New("exit 255")
 		}
-		time.Sleep(15 * time.Millisecond)
-	}
+		t.Cleanup(func() { _ = p.Close() })
 
-	mu.Lock()
-	gotStates := append([]ConnState(nil), states...)
-	mu.Unlock()
-	if len(gotStates) < 2 || gotStates[0] != StateReconnecting || gotStates[len(gotStates)-1] != StateDown {
-		t.Fatalf("TryReconnectHost transitions = %v, want [reconnecting ... down]", gotStates)
-	}
+		_, err := p.Acquire(t.Context(), AcquireRequest{
+			HostID:  "spark1",
+			Root:    "/home/rob/src",
+			Profile: config.RemoteHostProfile{SSH: "rob@spark1", ControlMaster: new(false)},
+		})
+		if err == nil {
+			t.Fatal("expected initial Acquire with failing dial to error")
+		}
+
+		// Simulate an already-acquired entry that fell into StateDown after drop.
+		e := &poolEntry{
+			pool:     p,
+			key:      poolKey("spark1", "/home/rob/src", ""),
+			hostID:   "spark1",
+			root:     "/home/rob/src",
+			profile:  config.RemoteHostProfile{SSH: "rob@spark1", ControlMaster: new(false)},
+			state:    StateDown,
+			closedCh: make(chan struct{}),
+			refs:     1,
+		}
+		e.cond = sync.NewCond(&e.mu)
+		p.mu.Lock()
+		p.entries[e.key] = e
+		p.mu.Unlock()
+
+		mu.Lock()
+		states = nil
+		mu.Unlock()
+
+		p.TryReconnectHost("spark1")
+		synctest.Wait()
+
+		mu.Lock()
+		gotStates := append([]ConnState(nil), states...)
+		mu.Unlock()
+		if len(gotStates) < 2 || gotStates[0] != StateReconnecting || gotStates[len(gotStates)-1] != StateDown {
+			t.Fatalf("TryReconnectHost transitions = %v, want [reconnecting ... down]", gotStates)
+		}
+	})
 }
 
 func TestEnsureConnectedEmitsReconnectingAndWakesSleepingLoop(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("shell fake-ssh helper uses POSIX sh")
-	}
-	tmp := t.TempDir()
-	fakeSSH := filepath.Join(tmp, "fail-ssh")
-	if err := os.WriteFile(fakeSSH, []byte("#!/bin/sh\necho 'connection refused' >&2\nexit 255\n"), 0o755); err != nil {
-		t.Fatalf("write fail-ssh: %v", err)
-	}
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		var (
+			mu     sync.Mutex
+			states []ConnState
+		)
+		p := NewPool(PoolOptions{
+			BatchMode:             true,
+			InitialReconnectDelay: 30 * time.Second,
+			MaxReconnectDelay:     30 * time.Second,
+			MaxReconnectAttempts:  2,
+			OnStateChange: func(ev StateEvent) {
+				mu.Lock()
+				states = append(states, ev.State)
+				mu.Unlock()
+			},
+		})
+		p.dialFunc = func(context.Context, *poolEntry) (*toolhost.RemoteHost, *SSHStream, error) {
+			return nil, nil, errors.New("connection refused")
+		}
+		t.Cleanup(func() { _ = p.Close() })
 
-	var (
-		mu     sync.Mutex
-		states []ConnState
-	)
-	p := NewPool(PoolOptions{
-		BatchMode:             true,
-		SSHBinary:             fakeSSH,
-		InitialReconnectDelay: 30 * time.Second,
-		MaxReconnectDelay:     30 * time.Second,
-		MaxReconnectAttempts:  2,
-		OnStateChange: func(ev StateEvent) {
-			mu.Lock()
-			states = append(states, ev.State)
-			mu.Unlock()
-		},
+		e := &poolEntry{
+			pool:         p,
+			key:          poolKey("devbox", "/srv/repo", ""),
+			hostID:       "devbox",
+			root:         "/srv/repo",
+			profile:      config.RemoteHostProfile{SSH: "dev@devbox", ControlMaster: new(false)},
+			state:        StateDown,
+			hasConnected: true,
+			closedCh:     make(chan struct{}),
+			wakeCh:       make(chan struct{}, 1),
+			refs:         1,
+		}
+		e.cond = sync.NewCond(&e.mu)
+		lease := &Lease{entry: e}
+		t.Cleanup(func() { e.shutdown() })
+
+		// 1. EnsureConnected from StateDown emits StateReconnecting (not StateConnecting)
+		// before returning the dial error and settling in StateDown.
+		err := lease.EnsureConnected(t.Context())
+		if err == nil {
+			t.Fatal("expected EnsureConnected with failing dial to error")
+		}
+		mu.Lock()
+		gotStates := append([]ConnState(nil), states...)
+		mu.Unlock()
+		if len(gotStates) < 2 || gotStates[0] != StateReconnecting || gotStates[len(gotStates)-1] != StateDown {
+			t.Fatalf("EnsureConnected from StateDown states = %v, want [reconnecting ... down]", gotStates)
+		}
+
+		// 2. While reconnectLoop is sleeping in a 30s backoff, EnsureConnected wakes it
+		// immediately instead of blocking for 30 seconds.
+		loopDone := make(chan struct{})
+		e.mu.Lock()
+		e.reconnecting = true
+		e.state = StateReconnecting
+		e.wg.Go(func() {
+			defer close(loopDone)
+			e.reconnectLoop()
+		})
+		e.mu.Unlock()
+
+		// Let attempt 1 fail and enter the 30s timer select.
+		synctest.Wait()
+
+		start := time.Now()
+		if err := lease.EnsureConnected(t.Context()); err == nil {
+			t.Fatal("expected EnsureConnected to return error when dial still fails")
+		}
+		if elapsed := time.Since(start); elapsed != 0 {
+			t.Fatalf("EnsureConnected advanced clock by %v; did not wake sleeping reconnectLoop promptly", elapsed)
+		}
+		synctest.Wait()
+		select {
+		case <-loopDone:
+		default:
+			t.Fatal("reconnectLoop did not finish after wake")
+		}
+
+		// 3. Context cancellation while waiting on an in-flight reconnect unblocks via AfterFunc.
+		dialStarted := make(chan struct{})
+		releaseDial := make(chan struct{})
+		p.dialFunc = func(ctx context.Context, _ *poolEntry) (*toolhost.RemoteHost, *SSHStream, error) {
+			close(dialStarted)
+			select {
+			case <-releaseDial:
+			case <-ctx.Done():
+			}
+			return nil, nil, errors.New("canceled")
+		}
+		e.mu.Lock()
+		e.reconnecting = true
+		e.state = StateReconnecting
+		e.lastErr = "previous failure"
+		e.wg.Go(e.reconnectOnceFromDown)
+		e.mu.Unlock()
+		<-dialStarted
+
+		waitCtx, cancelWait := context.WithCancel(t.Context())
+		errCh := make(chan error, 1)
+		go func() {
+			errCh <- lease.EnsureConnected(waitCtx)
+		}()
+		synctest.Wait()
+		cancelWait()
+		synctest.Wait()
+		select {
+		case waitErr := <-errCh:
+			if !errors.Is(waitErr, context.Canceled) {
+				t.Fatalf("EnsureConnected canceled err = %v, want context.Canceled", waitErr)
+			}
+		default:
+			t.Fatal("EnsureConnected did not wake on context cancellation")
+		}
+		close(releaseDial)
+		synctest.Wait()
 	})
-	defer func() { _ = p.Close() }()
-
-	f := false
-	e := &poolEntry{
-		pool:         p,
-		key:          poolKey("devbox", "/srv/repo", ""),
-		hostID:       "devbox",
-		root:         "/srv/repo",
-		profile:      config.RemoteHostProfile{SSH: "dev@devbox", ControlMaster: &f},
-		state:        StateDown,
-		hasConnected: true,
-		closedCh:     make(chan struct{}),
-		wakeCh:       make(chan struct{}, 1),
-		refs:         1,
-	}
-	e.cond = sync.NewCond(&e.mu)
-	lease := &Lease{entry: e}
-
-	// 1. EnsureConnected from StateDown emits StateReconnecting (not StateConnecting)
-	// before returning the dial error and settling in StateDown.
-	err := lease.EnsureConnected(context.Background())
-	if err == nil {
-		t.Fatal("expected EnsureConnected with failing ssh to error")
-	}
-	mu.Lock()
-	gotStates := append([]ConnState(nil), states...)
-	mu.Unlock()
-	if len(gotStates) < 2 || gotStates[0] != StateReconnecting || gotStates[len(gotStates)-1] != StateDown {
-		t.Fatalf("EnsureConnected from StateDown states = %v, want [reconnecting ... down]", gotStates)
-	}
-
-	// 2. While reconnectLoop is sleeping in a 30s backoff, EnsureConnected wakes it
-	// immediately instead of blocking for 30 seconds.
-	e.mu.Lock()
-	e.reconnecting = true
-	e.state = StateReconnecting
-	e.mu.Unlock()
-
-	loopDone := make(chan struct{})
-	go func() {
-		defer close(loopDone)
-		e.reconnectLoop()
-	}()
-	// Let attempt 1 fail and enter the 30s timer select.
-	time.Sleep(80 * time.Millisecond)
-
-	start := time.Now()
-	if err := lease.EnsureConnected(context.Background()); err == nil {
-		t.Fatal("expected EnsureConnected to return error when ssh still fails")
-	}
-	if elapsed := time.Since(start); elapsed > 3*time.Second {
-		t.Fatalf("EnsureConnected took %v; did not wake sleeping reconnectLoop promptly", elapsed)
-	}
-	select {
-	case <-loopDone:
-	case <-time.After(2 * time.Second):
-		t.Fatal("reconnectLoop did not finish after wake")
-	}
 }
 
 func TestPoolKeyAndEvictWorkspace(t *testing.T) {

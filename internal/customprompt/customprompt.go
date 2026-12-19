@@ -10,6 +10,9 @@
 package customprompt
 
 import (
+	"cmp"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -17,7 +20,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"sort"
+	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -127,10 +130,16 @@ func ValidateBody(body string) (string, error) {
 // List returns every stored prompt sorted by name. A missing directory is an
 // empty list, not an error.
 func (s *Store) List() ([]Entry, error) {
-	dirents, err := os.ReadDir(s.dir)
+	root, err := os.OpenRoot(s.dir)
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil, nil
 	}
+	if err != nil {
+		return nil, fmt.Errorf("list custom prompts in %s: %w", s.dir, err)
+	}
+	defer func() { _ = root.Close() }()
+
+	dirents, err := fs.ReadDir(root.FS(), ".")
 	if err != nil {
 		return nil, fmt.Errorf("list custom prompts in %s: %w", s.dir, err)
 	}
@@ -143,13 +152,13 @@ func (s *Store) List() ([]Entry, error) {
 		if n, err := NormalizeName(name); err != nil || n != name {
 			continue
 		}
-		info, err := d.Info()
+		info, err := root.Lstat(d.Name())
 		if err != nil || !info.Mode().IsRegular() {
 			continue
 		}
 		out = append(out, Entry{Name: name, Path: filepath.Join(s.dir, d.Name()), Size: info.Size(), ModTime: info.ModTime()})
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	slices.SortFunc(out, func(a, b Entry) int { return cmp.Compare(a.Name, b.Name) })
 	return out, nil
 }
 
@@ -159,7 +168,12 @@ func (s *Store) Exists(name string) bool {
 	if err != nil {
 		return false
 	}
-	info, err := os.Stat(s.path(n))
+	root, err := os.OpenRoot(s.dir)
+	if err != nil {
+		return false
+	}
+	defer func() { _ = root.Close() }()
+	info, err := root.Stat(n + FileExt)
 	return err == nil && info.Mode().IsRegular()
 }
 
@@ -169,7 +183,15 @@ func (s *Store) Load(name string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	body, err := readCapped(s.path(n))
+	root, err := os.OpenRoot(s.dir)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return "", fmt.Errorf("%w: %q", ErrNotFound, n)
+		}
+		return "", fmt.Errorf("load custom prompt %q: %w", n, err)
+	}
+	defer func() { _ = root.Close() }()
+	body, err := readCappedFromRoot(root, n+FileExt)
 	if errors.Is(err, fs.ErrNotExist) {
 		return "", fmt.Errorf("%w: %q", ErrNotFound, n)
 	}
@@ -257,13 +279,24 @@ func (s *Store) Rename(oldName, newName string) (string, error) {
 	if from == to {
 		return to, nil
 	}
-	if !s.Exists(from) {
+	root, err := os.OpenRoot(s.dir)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return "", fmt.Errorf("%w: %q", ErrNotFound, from)
+		}
+		return "", fmt.Errorf("rename custom prompt %q to %q: %w", from, to, err)
+	}
+	defer func() { _ = root.Close() }()
+
+	fromFile := from + FileExt
+	toFile := to + FileExt
+	if info, err := root.Stat(fromFile); err != nil || !info.Mode().IsRegular() {
 		return "", fmt.Errorf("%w: %q", ErrNotFound, from)
 	}
-	if s.Exists(to) {
+	if info, err := root.Stat(toFile); err == nil && info.Mode().IsRegular() {
 		return "", fmt.Errorf("%w: %q", ErrExists, to)
 	}
-	if err := os.Rename(s.path(from), s.path(to)); err != nil {
+	if err := root.Rename(fromFile, toFile); err != nil {
 		return "", fmt.Errorf("rename custom prompt %q to %q: %w", from, to, err)
 	}
 	return to, nil
@@ -275,7 +308,16 @@ func (s *Store) Delete(name string) error {
 	if err != nil {
 		return err
 	}
-	if err := os.Remove(s.path(n)); err != nil {
+	root, err := os.OpenRoot(s.dir)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return fmt.Errorf("%w: %q", ErrNotFound, n)
+		}
+		return fmt.Errorf("delete custom prompt %q: %w", n, err)
+	}
+	defer func() { _ = root.Close() }()
+
+	if err := root.Remove(n + FileExt); err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
 			return fmt.Errorf("%w: %q", ErrNotFound, n)
 		}
@@ -284,22 +326,28 @@ func (s *Store) Delete(name string) error {
 	return nil
 }
 
-func (s *Store) path(name string) string {
-	return filepath.Join(s.dir, name+FileExt)
-}
-
 func (s *Store) writeAtomic(name, text string) error {
 	if err := os.MkdirAll(s.dir, dirPerm); err != nil {
 		return fmt.Errorf("create %s: %w", s.dir, err)
 	}
-	tmp, err := os.CreateTemp(s.dir, "."+name+"-*.tmp")
+	root, err := os.OpenRoot(s.dir)
 	if err != nil {
 		return fmt.Errorf("save custom prompt %q: %w", name, err)
 	}
-	tmpPath := tmp.Name()
+	defer func() { _ = root.Close() }()
+
+	var rnd [8]byte
+	if _, err := rand.Read(rnd[:]); err != nil {
+		return fmt.Errorf("save custom prompt %q: %w", name, err)
+	}
+	tmpName := "." + name + "-" + hex.EncodeToString(rnd[:]) + ".tmp"
+	tmp, err := root.OpenFile(tmpName, os.O_WRONLY|os.O_CREATE|os.O_EXCL, filePerm)
+	if err != nil {
+		return fmt.Errorf("save custom prompt %q: %w", name, err)
+	}
 	cleanup := func() {
 		// Best effort: the temp file is never referenced again.
-		_ = os.Remove(tmpPath)
+		_ = root.Remove(tmpName)
 	}
 	if err := tmp.Chmod(filePerm); err != nil {
 		_ = tmp.Close()
@@ -320,7 +368,7 @@ func (s *Store) writeAtomic(name, text string) error {
 		cleanup()
 		return fmt.Errorf("save custom prompt %q: %w", name, err)
 	}
-	if err := os.Rename(tmpPath, s.path(name)); err != nil {
+	if err := root.Rename(tmpName, name+FileExt); err != nil {
 		cleanup()
 		return fmt.Errorf("save custom prompt %q: %w", name, err)
 	}
@@ -335,7 +383,20 @@ func readCapped(path string) (string, error) {
 		return "", err
 	}
 	defer func() { _ = f.Close() }()
-	b, err := io.ReadAll(io.LimitReader(f, MaxPromptBytes+1))
+	return readCappedReader(f)
+}
+
+func readCappedFromRoot(root *os.Root, name string) (string, error) {
+	f, err := root.Open(name)
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = f.Close() }()
+	return readCappedReader(f)
+}
+
+func readCappedReader(r io.Reader) (string, error) {
+	b, err := io.ReadAll(io.LimitReader(r, MaxPromptBytes+1))
 	if err != nil {
 		return "", err
 	}
