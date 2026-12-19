@@ -354,12 +354,8 @@ Flags:`)
 		return 2
 	}
 	if *isolatedFlag || subagentsOverride != nil {
-		switch {
-		case strings.TrimSpace(*attachFlag) != "" || strings.TrimSpace(*tlsFlag) != "":
-			fmt.Fprintln(os.Stderr, "sagittarius: --isolated and --subagents cannot be combined with --attach or --tls")
-			return 2
-		case *guiFlag || forceSubcmdGUI || *newWindowFlag:
-			fmt.Fprintln(os.Stderr, "sagittarius: --isolated and --subagents cannot be combined with --gui or --new-window")
+		if err := validateSessionOverrideFlags(*attachFlag, *tlsFlag, *guiFlag || forceSubcmdGUI, *newWindowFlag, sshTarget); err != nil {
+			fmt.Fprintln(os.Stderr, "sagittarius:", err)
 			return 2
 		}
 	}
@@ -1065,6 +1061,7 @@ func newCLIApp(sess *engine.Session) *agent.App {
 		SessionID:         sess.SessionID,
 		BaseProviderID:    sess.BaseProviderID,
 		RuntimeProviderID: runtimeProviderID,
+		SettingsOverlay:   sess.SettingsOverlay,
 	}
 	if sess.Docs != nil {
 		cfg.Loader = sess.Docs.Loader()
@@ -1299,6 +1296,7 @@ func runInteractive(screenReader bool, debug bool, opts runnerOptions) int {
 	}
 
 	resolvedChat := config.ResolveGoogleChat(docs.Global, docs.Project)
+	googleChatEnabled := opts.googleChat || (!opts.isolated && resolvedChat.Enabled)
 	app := agent.NewApp(agent.AppConfig{
 		Runner:                 runner,
 		Runtime:                runtime,
@@ -1313,7 +1311,8 @@ func runInteractive(screenReader bool, debug bool, opts runnerOptions) int {
 		ScreenReader:           screenReader,
 		RemoteHostState:        opts.remoteStateFn,
 		RunAsUser:              opts.runAsUser,
-		DisableInteractiveSudo: opts.googleChat || resolvedChat.Enabled,
+		DisableInteractiveSudo: googleChatEnabled,
+		SettingsOverlay:        sess.SettingsOverlay,
 	})
 
 	var notice string
@@ -1374,7 +1373,7 @@ func runInteractive(screenReader bool, debug bool, opts runnerOptions) int {
 		InitialScrollback:         historyToScrollback(runner.History()),
 	})
 
-	if opts.googleChat || resolvedChat.Enabled {
+	if googleChatEnabled {
 		if opts.approvalMode == agent.ApprovalYolo {
 			fmt.Fprintln(os.Stderr, "sagittarius: yolo approval (--yolo or --approval-mode=yolo) is refused when Google Chat is enabled (interactive approval cards required for remote safety)")
 			return 2
@@ -1477,6 +1476,7 @@ func runGoogleChatOnly(debug bool, opts runnerOptions) int {
 		RuntimeProviderID:      runtimeProviderID,
 		DisableInteractiveSudo: true,
 		RunAsUser:              opts.runAsUser,
+		SettingsOverlay:        sess.SettingsOverlay,
 	})
 
 	gcUI, err := buildGoogleChatUI(ctx, docs)
@@ -1524,6 +1524,24 @@ type runnerOptions struct {
 	noRedact          bool
 	isolated          bool
 	subagentsOverride *engine.SubagentsOverride
+}
+
+// validateSessionOverrideFlags rejects --isolated and --subagents on multi-client
+// daemon surfaces (--attach, --tls, --gui, --new-window, and brain-remote --ssh)
+// whose RPC session open calls do not carry per-invocation clean-room overrides.
+// Confined ToolHost --ssh (BrainRemote.Enabled == false) runs OpenSession locally
+// and is permitted.
+func validateSessionOverrideFlags(attachRef, tlsAddr string, forceGUI, newWindow bool, sshTarget *remote.ResolvedTarget) error {
+	switch {
+	case strings.TrimSpace(attachRef) != "" || strings.TrimSpace(tlsAddr) != "":
+		return fmt.Errorf("--isolated and --subagents cannot be combined with --attach or --tls")
+	case forceGUI || newWindow:
+		return fmt.Errorf("--isolated and --subagents cannot be combined with --gui or --new-window")
+	case sshTarget != nil && sshTarget.Profile.BrainRemote.Enabled:
+		return fmt.Errorf("--isolated and --subagents cannot be combined with brain-remote --ssh host %q (disable brain-remote on the host profile to use confined ToolHost SSH)", sshTarget.Workspace.HostID)
+	default:
+		return nil
+	}
 }
 
 // parseSubagentsFlag parses --subagents (empty = no override; "none" = all off;

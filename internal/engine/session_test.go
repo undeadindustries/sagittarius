@@ -15,6 +15,7 @@ import (
 	"github.com/undeadindustries/sagittarius/internal/modes"
 	"github.com/undeadindustries/sagittarius/internal/session"
 	"github.com/undeadindustries/sagittarius/internal/storage"
+	"github.com/undeadindustries/sagittarius/internal/version"
 )
 
 type emptyCredentialStore struct{}
@@ -424,6 +425,9 @@ func TestOpenSessionIsolatedAndSubagentsOverride(t *testing.T) {
 	// Global settings enable research + coding + reviewer by default.
 	settingsJSON := `{
   "sagittarius": {
+    "modes": {
+      "plan": { "provider": "alt", "model": "qwen3-plan" }
+    },
     "subagents": {
       "research": { "enabled": true },
       "coding": { "enabled": true },
@@ -439,6 +443,13 @@ func TestOpenSessionIsolatedAndSubagentsOverride(t *testing.T) {
         "apiKeyEnvVar": "TEST_ISO_KEY",
         "wireFormat": "openai-chat",
         "defaultModel": "qwen3-coder"
+      },
+      "alt": {
+        "displayName": "Alt",
+        "baseUrl": "http://127.0.0.1:9998/v1",
+        "apiKeyEnvVar": "TEST_ISO_KEY",
+        "wireFormat": "openai-chat",
+        "defaultModel": "qwen3-plan"
       }
     }
   }
@@ -495,5 +506,63 @@ func TestOpenSessionIsolatedAndSubagentsOverride(t *testing.T) {
 	// Global document must remain untouched in memory and on disk.
 	if !config.ResearchSubagentsEnabled(sess.Docs.Global, nil) || !config.ReviewSubagentsEnabled(sess.Docs.Global, nil) {
 		t.Fatal("SubagentsOverride mutated Docs.Global")
+	}
+
+	// ReloadSystemInstruction must preserve isolated discovery rather than
+	// pulling in global AGENTS.md or MEMORY.md.
+	if err := sess.Runner.ReloadSystemInstruction(); err != nil {
+		t.Fatalf("ReloadSystemInstruction: %v", err)
+	}
+	reloaded := sess.Runner.LoadedMemoryFiles()
+	if len(reloaded) != 1 || filepath.Clean(reloaded[0]) != filepath.Clean(wantAgents) {
+		t.Fatalf("LoadedMemoryFiles after ReloadSystemInstruction = %#v, want only %s", reloaded, wantAgents)
+	}
+	if strings.Contains(sess.Runner.SystemPrompt(), "PERSONAL_GLOBAL_RULES") || strings.Contains(sess.Runner.SystemPrompt(), "personal memory") {
+		t.Fatalf("global AGENTS.md or MEMORY.md leaked into SystemPrompt after reload:\n%s", sess.Runner.SystemPrompt())
+	}
+
+	// Wrapping in agent.App with SettingsOverlay must suppress startup update
+	// checks (even on non-dev versions) and preserve --isolated / --subagents
+	// across RebuildRunner when crossing mode-provider boundaries.
+	prevVer := version.Version
+	version.Version = "0.30.8"
+	t.Cleanup(func() { version.Version = prevVer })
+
+	app := agent.NewApp(agent.AppConfig{
+		Runner:          sess.Runner,
+		Runtime:         sess.Runtime,
+		Loader:          sess.Docs.Loader(),
+		Settings:        sess.Docs.Global,
+		Documents:       sess.Docs,
+		SessionID:       sess.SessionID,
+		BaseProviderID:  sess.BaseProviderID,
+		SettingsOverlay: sess.SettingsOverlay,
+	})
+	if banner := app.CheckForUpdate(); banner != "" {
+		t.Fatalf("CheckForUpdate() = %q, want empty in isolated mode", banner)
+	}
+	if sess.Docs.Global.UI().UpdateCheckedAt != "" {
+		t.Fatalf("CheckForUpdate mutated Docs.Global.UI.UpdateCheckedAt = %q in isolated mode", sess.Docs.Global.UI().UpdateCheckedAt)
+	}
+
+	// Switch to plan mode (configured on provider "alt" -> triggers RebuildRunner)
+	// and back to agent mode: Arm B overrides and isolated autoTitle must hold.
+	if _, err := app.SetInteractionMode(context.Background(), modes.ModePlan); err != nil {
+		t.Fatalf("SetInteractionMode(plan): %v", err)
+	}
+	if _, err := app.SetInteractionMode(context.Background(), modes.ModeAgent); err != nil {
+		t.Fatalf("SetInteractionMode(agent): %v", err)
+	}
+	if sess.Runtime.Catalog.ResearchSubagentsEnabled() {
+		t.Fatal("ResearchSubagentsEnabled reverted to true after RebuildRunner")
+	}
+	if !sess.Runtime.Catalog.CodingSubagentsEnabled() {
+		t.Fatal("CodingSubagentsEnabled reverted to false after RebuildRunner")
+	}
+	if config.ReviewSubagentsEnabled(sess.Runtime.Settings, nil) {
+		t.Fatal("ReviewSubagentsEnabled reverted to true after RebuildRunner")
+	}
+	if config.SessionsAutoTitle(sess.Runtime.Settings, nil) != config.AutoTitleOff {
+		t.Fatalf("SessionsAutoTitle after RebuildRunner = %q, want %q", config.SessionsAutoTitle(sess.Runtime.Settings, nil), config.AutoTitleOff)
 	}
 }

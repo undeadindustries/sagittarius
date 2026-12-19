@@ -281,7 +281,7 @@ def build_settings(
         "update": {"autoCheck": False},
     }
     if script_tool is not None:
-        sagittarius_cfg["script"] = {"enabled": bool(script_tool)}
+        sagittarius_cfg["scriptToolEnabled"] = bool(script_tool)
 
     subagents: dict[str, Any] = {}
     if subagent_max_concurrent is not None:

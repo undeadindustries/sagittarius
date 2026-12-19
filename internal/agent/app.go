@@ -83,6 +83,10 @@ type AppConfig struct {
 	// DisableInteractiveSudo prevents `/update install` from offering a local
 	// TTY `sudo` elevation prompt (used by non-TTY bridges such as Google Chat).
 	DisableInteractiveSudo bool
+	// SettingsOverlay re-applies per-session in-memory CLI overrides (such as
+	// --isolated and --subagents) onto merged settings snapshots so mid-session
+	// rebuilds and startup update checks preserve them without touching disk.
+	SettingsOverlay func(*config.Settings) *config.Settings
 }
 
 // App implements the optional ui.Completer, ui.MentionCompleter, and
@@ -136,6 +140,7 @@ type App struct {
 	remoteHostState        func() string
 	customSetRunAs         func(ctx context.Context, user string) (string, error)
 	disableInteractiveSudo bool
+	settingsOverlay        func(*config.Settings) *config.Settings
 	// readOnlySettingMu guards readOnlySetting, the last sagittarius.readOnly
 	// value RebuildRunner observed. RebuildRunner also fires on mode switches and
 	// model picks, so it applies the setting to the live posture only when the
@@ -175,6 +180,7 @@ func NewApp(cfg AppConfig) *App {
 		remoteHostState:        cfg.RemoteHostState,
 		customSetRunAs:         cfg.SetRunAsUser,
 		disableInteractiveSudo: cfg.DisableInteractiveSudo,
+		settingsOverlay:        cfg.SettingsOverlay,
 		status: ui.StatusBar{
 			Left:  workspaceLeft(cfg.Runner),
 			Right: providerModelLabel(cfg.ProviderLabel, cfg.Model),
@@ -463,11 +469,10 @@ func (a *App) ComposerStatus() ui.ComposerStatus {
 	return cs
 }
 
-// effectiveSettings returns the merged (global+project) view for runtime READS
-// (lists, pickers, autocomplete, resolution), overlaid with any temporary
-// mode-provider override. Writes must target a scope via Documents; never
-// mutate or persist through this pointer.
-func (a *App) effectiveSettings() *config.Settings {
+// mergedSettings returns the merged (global+project) view with any session-level
+// CLI overrides (--isolated, --subagents) applied, without the temporary
+// mode-provider override.
+func (a *App) mergedSettings() *config.Settings {
 	var s *config.Settings
 	if a.docs != nil {
 		s = a.docs.Merged()
@@ -475,6 +480,18 @@ func (a *App) effectiveSettings() *config.Settings {
 	if s == nil {
 		s = a.deps.Settings
 	}
+	if a.settingsOverlay != nil {
+		s = a.settingsOverlay(s)
+	}
+	return s
+}
+
+// effectiveSettings returns the merged (global+project) view for runtime READS
+// (lists, pickers, autocomplete, resolution), overlaid with any session-level
+// CLI overrides and temporary mode-provider override. Writes must target a
+// scope via Documents; never mutate or persist through this pointer.
+func (a *App) effectiveSettings() *config.Settings {
+	s := a.mergedSettings()
 	a.providerMu.RLock()
 	rt := a.runtimeProviderID
 	a.providerMu.RUnlock()
@@ -1173,8 +1190,10 @@ func (h *appHooks) RebuildRunner(ctx context.Context) (string, string, error) {
 			}
 			if reg := h.app.runner.HooksRegistry(); reg != nil {
 				var globalHooks, projectHooks *config.HooksConfig
-				if g := h.app.docs.GlobalSnapshot(); g != nil {
-					globalHooks = g.GetHooks()
+				if !h.app.runner.Isolated() {
+					if g := h.app.docs.GlobalSnapshot(); g != nil {
+						globalHooks = g.GetHooks()
+					}
 				}
 				if p := h.app.docs.ProjectSnapshot(); p != nil {
 					projectHooks = p.GetHooks()
@@ -1382,7 +1401,7 @@ func (h *appHooks) ReloadMCP(ctx context.Context) (string, error) {
 	// project-scoped server definitions that were added since startup.
 	if h.app.docs != nil {
 		h.app.docs.ReloadMerged()
-		h.app.runtime.SetSettings(h.app.docs.Merged())
+		h.app.runtime.SetSettings(h.app.mergedSettings())
 	}
 	reg, err := h.app.runtime.ReloadTools(ctx)
 	if err != nil {
@@ -1403,7 +1422,7 @@ func (a *App) rebuildToolRegistry() error {
 	}
 	if a.docs != nil {
 		a.docs.ReloadMerged()
-		a.runtime.SetSettings(a.docs.Merged())
+		a.runtime.SetSettings(a.mergedSettings())
 	}
 	reg, err := a.runtime.RebuildToolRegistry()
 	if err != nil {
@@ -3523,9 +3542,14 @@ func (h *appHooks) CheckForUpdate(ctx context.Context, force bool) (*selfupdate.
 		return nil, nil
 	}
 
-	effective := h.app.docs.Merged()
-	if !force && !config.UpdateAutoCheckEnabled(h.app.docs.GlobalSnapshot(), h.app.docs.ProjectSnapshot()) {
-		return nil, nil // Skipped because autoCheck is disabled
+	effective := h.app.mergedSettings()
+	if !force {
+		if h.app.runner != nil && h.app.runner.Isolated() {
+			return nil, nil // Skipped in isolated benchmark mode
+		}
+		if !config.UpdateAutoCheckEnabled(effective, nil) {
+			return nil, nil // Skipped because autoCheck is disabled
+		}
 	}
 
 	// Throttle to 24h if not forced
@@ -3979,7 +4003,14 @@ func (r *Runner) Registry() *tools.Registry {
 // prompt file, then recomposes the system prompt (personality or custom prompt
 // + memory + mode suffix).
 func (r *Runner) ReloadSystemInstruction() error {
-	memory, files, err := DiscoverSystemInstructionAndFilesWithHostAndDir(r.workDir, r.ProjectDirName(), r.hostOrLocal())
+	var memory string
+	var files []string
+	var err error
+	if r.isolated {
+		memory, files, err = DiscoverIsolatedSystemInstructionAndFilesWithHost(r.workDir, r.hostOrLocal())
+	} else {
+		memory, files, err = DiscoverSystemInstructionAndFilesWithHostAndDir(r.workDir, r.ProjectDirName(), r.hostOrLocal())
+	}
 	if err != nil {
 		return err
 	}

@@ -142,6 +142,10 @@ type Session struct {
 	// OpenSession was called with DeferWarmup. Idempotent and safe to omit
 	// when DeferWarmup is false.
 	Warmup func(ctx context.Context)
+	// SettingsOverlay re-applies per-session CLI overrides (--isolated,
+	// --subagents) onto fresh merged settings snapshots in agent.App without
+	// mutating shared settings.json documents. Nil when no override is active.
+	SettingsOverlay func(*config.Settings) *config.Settings
 
 	recorder    *session.Recorder
 	snapMgr     *snapshot.Manager
@@ -385,7 +389,11 @@ func OpenSession(ctx context.Context, opts Options) (*Session, error) {
 		}
 	}
 
-	settings := applySessionSettingsOverrides(docs.Merged(), opts.Isolated, opts.SubagentsOverride)
+	settingsOverlay := newSessionSettingsOverlay(opts.Isolated, opts.SubagentsOverride)
+	settings := docs.Merged()
+	if settingsOverlay != nil {
+		settings = settingsOverlay(settings)
+	}
 
 	// Resolve the initial mode and any --model / mode-provider override before
 	// checking NeedsProviderSetup, so -m <provider>/<model> targeting a
@@ -757,6 +765,7 @@ func OpenSession(ctx context.Context, opts Options) (*Session, error) {
 		BranchedFromPreview: branchedFromPreview,
 		BranchedDuringTurn:  branchedDuringTurn,
 		Warmup:              warmupFn,
+		SettingsOverlay:     settingsOverlay,
 		recorder:            sessRecorder,
 		snapMgr:             snapMgr,
 		docsRelease:         docsRelease,
@@ -873,6 +882,31 @@ func ResolveBoundaryAndSnapshotsWithWorkspace(merged *config.Settings, projectRo
 // from merged settings.
 func ResolveSymbolsFlags(merged *config.Settings) (enabled, preferGopls bool) {
 	return config.SymbolsEnabled(merged, nil), config.SymbolsPreferGopls(merged, nil)
+}
+
+// newSessionSettingsOverlay snapshots isolated and subagent overrides by value
+// and returns an immutable overlay function (or nil when no override is active).
+func newSessionSettingsOverlay(isolated bool, sub *SubagentsOverride) func(*config.Settings) *config.Settings {
+	if !isolated && (sub == nil || (sub.Research == nil && sub.Coding == nil && sub.Reviewer == nil)) {
+		return nil
+	}
+	var frozen *SubagentsOverride
+	if sub != nil {
+		cp := SubagentsOverride{}
+		if sub.Research != nil {
+			cp.Research = new(*sub.Research)
+		}
+		if sub.Coding != nil {
+			cp.Coding = new(*sub.Coding)
+		}
+		if sub.Reviewer != nil {
+			cp.Reviewer = new(*sub.Reviewer)
+		}
+		frozen = &cp
+	}
+	return func(base *config.Settings) *config.Settings {
+		return applySessionSettingsOverrides(base, isolated, frozen)
+	}
 }
 
 // applySessionSettingsOverrides clones only the touched Sagittarius settings

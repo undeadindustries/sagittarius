@@ -1054,6 +1054,11 @@ func (r *Runner) ResetModelScopedTelemetry() {
 	r.prefixDet.noteExpectedBreak("model-switch")
 }
 
+// Isolated reports whether clean-room benchmark isolation is active on this runner.
+func (r *Runner) Isolated() bool {
+	return r != nil && r.isolated
+}
+
 // ToolsEnabled reports whether client-side workspace tools are enabled for
 // outbound requests on this runner.
 func (r *Runner) ToolsEnabled() bool {

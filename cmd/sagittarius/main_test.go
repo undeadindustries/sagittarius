@@ -19,7 +19,9 @@ import (
 	"github.com/undeadindustries/sagittarius/internal/engine"
 	"github.com/undeadindustries/sagittarius/internal/modes"
 	"github.com/undeadindustries/sagittarius/internal/provider"
+	"github.com/undeadindustries/sagittarius/internal/remote"
 	"github.com/undeadindustries/sagittarius/internal/session"
+	"github.com/undeadindustries/sagittarius/internal/storage"
 	"github.com/undeadindustries/sagittarius/internal/tools"
 	"github.com/undeadindustries/sagittarius/internal/ui"
 )
@@ -913,6 +915,56 @@ func TestParseSubagentsFlag(t *testing.T) {
 				t.Fatalf("parseSubagentsFlag(%q) = (research=%v, coding=%v, reviewer=%v), want (%v, %v, %v)",
 					tc.raw, *got.Research, *got.Coding, *got.Reviewer,
 					tc.wantResearch, tc.wantCoding, tc.wantReviewer)
+			}
+		})
+	}
+}
+
+func TestValidateSessionOverrideFlags(t *testing.T) {
+	t.Parallel()
+
+	toolHostSSH := &remote.ResolvedTarget{
+		Workspace: storage.Workspace{HostID: "spark", Root: "/home/rob/bench"},
+		Profile:   config.RemoteHostProfile{SSH: "rob@spark"},
+	}
+	brainRemoteSSH := &remote.ResolvedTarget{
+		Workspace: storage.Workspace{HostID: "spark-brain", Root: "/home/rob/bench"},
+		Profile: config.RemoteHostProfile{
+			SSH:         "rob@spark",
+			BrainRemote: config.BrainRemoteConfig{Enabled: true},
+		},
+	}
+
+	tests := []struct {
+		name      string
+		attachRef string
+		tlsAddr   string
+		forceGUI  bool
+		newWindow bool
+		sshTarget *remote.ResolvedTarget
+		wantErr   string
+	}{
+		{name: "local CLI allowed"},
+		{name: "ToolHost SSH allowed", sshTarget: toolHostSSH},
+		{name: "attach rejected", attachRef: "latest", wantErr: "--attach or --tls"},
+		{name: "tls rejected", tlsAddr: "127.0.0.1:9443", wantErr: "--attach or --tls"},
+		{name: "gui rejected", forceGUI: true, wantErr: "--gui or --new-window"},
+		{name: "new-window rejected", newWindow: true, wantErr: "--gui or --new-window"},
+		{name: "brain-remote SSH rejected", sshTarget: brainRemoteSSH, wantErr: "brain-remote --ssh"},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			err := validateSessionOverrideFlags(tc.attachRef, tc.tlsAddr, tc.forceGUI, tc.newWindow, tc.sshTarget)
+			if tc.wantErr == "" {
+				if err != nil {
+					t.Fatalf("validateSessionOverrideFlags unexpected error: %v", err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("validateSessionOverrideFlags err = %v, want substring %q", err, tc.wantErr)
 			}
 		})
 	}

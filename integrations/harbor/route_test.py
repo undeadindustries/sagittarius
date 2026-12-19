@@ -109,7 +109,7 @@ class SettingsTest(unittest.TestCase):
             script_tool=False,
         )
         sag = settings["sagittarius"]
-        self.assertEqual(sag["script"], {"enabled": False})
+        self.assertIs(sag["scriptToolEnabled"], False)
         sub = sag["subagents"]
         self.assertEqual(sub["maxConcurrent"], 4)
         self.assertEqual(sub["maxAttempts"], 3)

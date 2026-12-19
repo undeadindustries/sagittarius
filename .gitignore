@@ -47,5 +47,9 @@ coverage.html
 desktop/frontend/node_modules/
 desktop/frontend/dist/
 
+# Python bytecode caches (Harbor integration tests)
+__pycache__/
+*.py[cod]
+
 # Sagittarius runtime (if we add local state later)
 .sagittarius/
