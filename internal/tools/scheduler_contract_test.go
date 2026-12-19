@@ -194,3 +194,77 @@ func TestBatchFinalizerCancellationPropagates(t *testing.T) {
 		t.Fatal("Execute with a canceled context must return the cancellation")
 	}
 }
+
+func TestSubagentDenialObserverReportsExactReasonCodes(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name     string
+		calls    []provider.ToolCall
+		wantCode string
+	}{
+		{
+			name: "missing shared contract",
+			calls: []provider.ToolCall{
+				contractCall("c1", "alpha", ""),
+				contractCall("c2", "beta", ""),
+			},
+			wantCode: SubagentDenialContractConflict,
+		},
+		{
+			name: "overlapping leases",
+			calls: []provider.ToolCall{
+				{
+					ID:   "c1",
+					Name: CodeTaskToolName,
+					Args: map[string]any{
+						TaskParamDescription:    "alpha",
+						TaskParamPrompt:         "implement alpha",
+						CodeTaskParamWritePaths: []any{"shared/**"},
+						CodeTaskParamContract:   "same contract",
+					},
+				},
+				{
+					ID:   "c2",
+					Name: CodeTaskToolName,
+					Args: map[string]any{
+						TaskParamDescription:    "beta",
+						TaskParamPrompt:         "implement beta",
+						CodeTaskParamWritePaths: []any{"shared/file.go"},
+						CodeTaskParamContract:   "same contract",
+					},
+				},
+			},
+			wantCode: SubagentDenialLeaseConflict,
+		},
+		{
+			name: "placeholder prompt",
+			calls: []provider.ToolCall{
+				{
+					ID:   "t1",
+					Name: TaskToolName,
+					Args: map[string]any{
+						TaskParamDescription: "research",
+						TaskParamPrompt:      "todo",
+					},
+				},
+			},
+			wantCode: SubagentDenialPromptPlaceholder,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var codes []string
+			stub := &codeTaskStub{}
+			s := contractScheduler(stub, WithSubagentDenialObserver(func(_ provider.ToolCall, reasonCode, _ string) {
+				codes = append(codes, reasonCode)
+			}))
+			_ = executeForTest(t, s, tc.calls)
+			if len(codes) != 1 || codes[0] != tc.wantCode {
+				t.Fatalf("observer codes = %v, want [%s] (once per rejected batch)", codes, tc.wantCode)
+			}
+		})
+	}
+}

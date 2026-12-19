@@ -41,6 +41,9 @@ func programmerLite(opts Options) string {
 		liteEditRules(),
 		liteShellSafety(opts.Interactive, opts.WaitUntilEnabled),
 	)
+	if del := subagentDelegationGuidance(opts.TaskEnabled, opts.CodeTaskEnabled, opts.SymbolsEnabled); del != "" {
+		sections = append(sections, del)
+	}
 	if opts.IsGitRepo {
 		sections = append(sections, liteGit())
 	}
@@ -122,6 +125,9 @@ func programmerFull(opts Options) string {
 	sections = append(sections,
 		fullPrimaryWorkflow(opts.Interactive, opts.SymbolsEnabled, opts.EditEnabled),
 		fullOperationalGuidelines(opts.EditEnabled, opts.MemoryEnabled, opts.ScratchpadEnabled, opts.WaitUntilEnabled))
+	if del := subagentDelegationGuidance(opts.TaskEnabled, opts.CodeTaskEnabled, opts.SymbolsEnabled); del != "" {
+		sections = append(sections, del)
+	}
 	if opts.IsGitRepo {
 		sections = append(sections, liteGit())
 	}
@@ -293,4 +299,27 @@ func availableTools(names []string) string {
 		return ""
 	}
 	return join(append([]string{"# Available Tools", ""}, cleaned...)...)
+}
+
+// subagentDelegationGuidance emits concise delegation heuristics only when the
+// corresponding subagent tool is actually registered in the active mode,
+// keeping default (subagents-off) prompts byte-identical.
+func subagentDelegationGuidance(taskEnabled, codeTaskEnabled, symbolsEnabled bool) string {
+	if !taskEnabled && !codeTaskEnabled {
+		return ""
+	}
+	lines := []string{"## Delegation", ""}
+	if taskEnabled {
+		inlineTools := "`" + tools.GrepToolName + "` and `" + tools.ReadFileToolName + "`"
+		if symbolsEnabled {
+			inlineTools = "`" + tools.GrepToolName + "`, `" + tools.FindSymbolToolName + "`, and `" + tools.ReadFileToolName + "`"
+		}
+		lines = append(lines,
+			"- **Research (`"+tools.TaskToolName+"`):** Use `"+tools.TaskToolName+"` as a context firewall for broad multi-file or multi-package exploration whose raw reads would bloat your context window; keep quick 1–3 file lookups inline with "+inlineTools+".")
+	}
+	if codeTaskEnabled {
+		lines = append(lines,
+			"- **Parallel Coding (`"+tools.CodeTaskToolName+"`):** When a multi-file change decomposes cleanly into 2+ disjoint file or module scopes, issue parallel `"+tools.CodeTaskToolName+"` calls in one turn with non-overlapping `write_paths` and an identical `contract` specifying shared types, function signatures, and error boundaries. Keep single-file edits and tight edit-test debugging loops inline — `"+tools.CodeTaskToolName+"` has a read-only shell and cannot run tests (run tests yourself via `"+tools.ShellToolName+"` after it returns).")
+	}
+	return join(lines...)
 }

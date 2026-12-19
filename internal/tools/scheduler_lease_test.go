@@ -56,8 +56,8 @@ func TestLeaseGateAllowsInsideAndDeniesOutside(t *testing.T) {
 	if !strings.Contains(errText, "outside this subagent's lease") {
 		t.Fatalf("expected lease denial, got %v", got)
 	}
-	if got["code"] != string(ErrCodeModeRestriction) {
-		t.Fatalf("code = %v, want MODE_RESTRICTION", got["code"])
+	if got["code"] != string(ErrCodeLeaseDenied) {
+		t.Fatalf("code = %v, want LEASE_DENIED", got["code"])
 	}
 	if _, err := os.Stat(filepath.Join(ws.Root(), "other/b.go")); !os.IsNotExist(err) {
 		t.Fatal("unleased write reached disk")
@@ -231,8 +231,8 @@ func TestLeaseGateDeniesProjectChecksFix(t *testing.T) {
 	if !strings.Contains(errText, "run_project_checks fix mode is not available") {
 		t.Fatalf("project checks fix=true was not denied under lease: %v", gotFix)
 	}
-	if gotFix["code"] != string(ErrCodeModeRestriction) {
-		t.Fatalf("code = %v, want MODE_RESTRICTION", gotFix["code"])
+	if gotFix["code"] != string(ErrCodeLeaseDenied) {
+		t.Fatalf("code = %v, want LEASE_DENIED", gotFix["code"])
 	}
 }
 

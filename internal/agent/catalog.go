@@ -37,6 +37,7 @@ type Catalog struct {
 	scriptToolEnabled  bool
 	scratchpadEnabled  bool
 	skillsEnabled      bool
+	isolated           bool
 }
 
 // CatalogConfig configures tool catalog assembly.
@@ -77,6 +78,9 @@ type CatalogConfig struct {
 	// SkillsEnabled toggles agent skills altogether (default true when nil;
 	// pointer so a zero-value CatalogConfig in tests stays enabled).
 	SkillsEnabled *bool
+	// Isolated suppresses global extensions and MCP servers for clean-room
+	// benchmark sessions.
+	Isolated bool
 }
 
 // ResearchSubagentsEnabled reports the catalog's current research-subagent
@@ -150,6 +154,7 @@ func NewCatalog(cfg CatalogConfig) (*Catalog, error) {
 		scriptToolEnabled:  cfg.ScriptToolEnabled,
 		scratchpadEnabled:  cfg.ScratchpadEnabled,
 		skillsEnabled:      skillsEnabled,
+		isolated:           cfg.Isolated,
 	}, nil
 }
 
@@ -311,6 +316,12 @@ func (c *Catalog) Reload(ctx context.Context) (*tools.Registry, error) {
 // external MCP servers. Callers using deferred warmup use it to make built-in
 // and skill tools available immediately, then follow up with ReloadMCP.
 func (c *Catalog) ReloadLocal(ctx context.Context) (*tools.Registry, error) {
+	if c.isolated {
+		if err := c.skills.Discover(ctx, nil); err != nil {
+			return nil, fmt.Errorf("reload skills: %w", err)
+		}
+		return c.BuildRegistry(), nil
+	}
 	if err := c.extensions.Reload(c.settings); err != nil {
 		return nil, fmt.Errorf("reload extensions: %w", err)
 	}
@@ -352,6 +363,9 @@ func (c *Catalog) WarmMCP(ctx context.Context) (*tools.Registry, error) {
 }
 
 func (c *Catalog) mergeMCPServers() (map[string]config.MCPServerConfig, error) {
+	if c.isolated {
+		return map[string]config.MCPServerConfig{}, nil
+	}
 	servers := make(map[string]config.MCPServerConfig)
 	if c.settings != nil {
 		fromSettings, err := c.settings.MCPServers()

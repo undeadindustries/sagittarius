@@ -30,6 +30,7 @@ type Manager struct {
 	syncer          func(skill Definition, dir string) (string, error)
 	trusted         bool
 	enabled         bool
+	skipUserSkills  bool
 	extensionSkills []Definition
 }
 
@@ -95,6 +96,18 @@ func (m *Manager) SetEnabled(enabled bool) {
 	m.enabled = enabled
 }
 
+// SetSkipUserSkills controls whether Discover skips user-global skill
+// directories (~/.sagittarius/skills and ~/.agents/skills) and scans only
+// workspace-local skills. Used by --isolated clean-room benchmark runs.
+func (m *Manager) SetSkipUserSkills(skip bool) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.skipUserSkills = skip
+}
+
 // Enabled reports whether skills are currently enabled on this manager.
 func (m *Manager) Enabled() bool {
 	if m == nil {
@@ -118,19 +131,21 @@ func (m *Manager) Discover(ctx context.Context, extensionSkills []Definition) er
 	if len(extensionSkills) > 0 {
 		ordered = append(ordered, extensionSkills)
 	}
-	userDir, userDirErr := UserSkillsDir()
-	if userDirErr == nil {
-		if skills, err := LoadFromDir(userDir); err == nil {
-			ordered = append(ordered, skills)
-		} else {
-			slog.Warn("user skills discovery failed", "error", err)
+	if !m.skipUserSkills {
+		userDir, userDirErr := UserSkillsDir()
+		if userDirErr == nil {
+			if skills, err := LoadFromDir(userDir); err == nil {
+				ordered = append(ordered, skills)
+			} else {
+				slog.Warn("user skills discovery failed", "error", err)
+			}
 		}
-	}
-	if agentDir, err := UserAgentSkillsDir(); err == nil && (userDirErr != nil || !sameSkillsDir(userDir, agentDir, osFS{})) {
-		if skills, err := LoadFromDir(agentDir); err == nil {
-			ordered = append(ordered, skills)
-		} else {
-			slog.Warn("user agent skills discovery failed", "error", err)
+		if agentDir, err := UserAgentSkillsDir(); err == nil && (userDirErr != nil || !sameSkillsDir(userDir, agentDir, osFS{})) {
+			if skills, err := LoadFromDir(agentDir); err == nil {
+				ordered = append(ordered, skills)
+			} else {
+				slog.Warn("user agent skills discovery failed", "error", err)
+			}
 		}
 	}
 	if m.trusted {

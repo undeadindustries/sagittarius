@@ -266,6 +266,50 @@ func FromSession(rec *session.ConversationRecord, children map[string]*session.C
 	}
 
 	stepCount := len(traj.Steps)
+	parentPrompt := totalPrompt
+	parentCompletion := totalCompletion
+	parentCached := totalCached
+	parentReasoning := totalReasoning
+	parentTok := totalTok
+	parentCost := totalCost
+	parentHasCost := hasCost
+
+	var subPrompt, subCompletion, subCached, subReasoning int
+	var subCost float64
+	var subHasCost bool
+	for i := range traj.SubagentTrajectories {
+		cfm := traj.SubagentTrajectories[i].FinalMetrics
+		if cfm == nil {
+			continue
+		}
+		if cfm.TotalPromptTokens != nil {
+			subPrompt += *cfm.TotalPromptTokens
+		}
+		if cfm.TotalCompletionTokens != nil {
+			subCompletion += *cfm.TotalCompletionTokens
+		}
+		if cfm.TotalCachedTokens != nil {
+			subCached += *cfm.TotalCachedTokens
+		}
+		if cfm.TotalCostUSD != nil {
+			subCost += *cfm.TotalCostUSD
+			subHasCost = true
+		}
+		subReasoning += extraInt(cfm.Extra, "reasoning_tokens")
+	}
+
+	if len(traj.SubagentTrajectories) > 0 {
+		totalPrompt += subPrompt
+		totalCompletion += subCompletion
+		totalCached += subCached
+		totalReasoning += subReasoning
+		totalTok = totalPrompt + totalCompletion
+		if subHasCost {
+			totalCost += subCost
+			hasCost = true
+		}
+	}
+
 	fmExtra := map[string]any{}
 	if rec.Outcome != "" {
 		fmExtra["outcome"] = rec.Outcome
@@ -275,6 +319,33 @@ func FromSession(rec *session.ConversationRecord, children map[string]*session.C
 	}
 	if totalTok > 0 {
 		fmExtra["total_tokens"] = totalTok
+	}
+	if len(traj.SubagentTrajectories) > 0 {
+		fmExtra["subagent_count"] = len(traj.SubagentTrajectories)
+		fmExtra["parent_prompt_tokens"] = parentPrompt
+		fmExtra["parent_completion_tokens"] = parentCompletion
+		fmExtra["parent_total_tokens"] = parentTok
+		if parentCached > 0 {
+			fmExtra["parent_cached_tokens"] = parentCached
+		}
+		if parentReasoning > 0 {
+			fmExtra["parent_reasoning_tokens"] = parentReasoning
+		}
+		if parentHasCost {
+			fmExtra["parent_cost_usd"] = parentCost
+		}
+		fmExtra["subagent_prompt_tokens"] = subPrompt
+		fmExtra["subagent_completion_tokens"] = subCompletion
+		fmExtra["subagent_total_tokens"] = subPrompt + subCompletion
+		if subCached > 0 {
+			fmExtra["subagent_cached_tokens"] = subCached
+		}
+		if subReasoning > 0 {
+			fmExtra["subagent_reasoning_tokens"] = subReasoning
+		}
+		if subHasCost {
+			fmExtra["subagent_cost_usd"] = subCost
+		}
 	}
 	fm := &FinalMetrics{
 		TotalPromptTokens:     &totalPrompt,
@@ -316,6 +387,12 @@ func agentExtra(rec *session.ConversationRecord) map[string]any {
 	extra := map[string]any{}
 	if rec.Kind != "" {
 		extra["kind"] = rec.Kind
+	}
+	if rec.SubagentClass != "" {
+		extra["subagent_class"] = rec.SubagentClass
+	}
+	if rec.ParentCallID != "" {
+		extra["parent_call_id"] = rec.ParentCallID
 	}
 	if rec.PersonaPreset != "" {
 		extra["persona_preset"] = rec.PersonaPreset
@@ -388,16 +465,41 @@ func foldObservation(msg session.MessageRecord, children map[string]*session.Con
 			}
 			obsRes.Extra = extra
 		}
-		for childSessID, childRec := range children {
-			if childRec != nil && childRec.ParentCallID == fr.ID {
-				obsRes.SubagentTrajectoryRef = []SubagentTrajectoryRef{{
-					TrajectoryID: childSessID,
-					SessionID:    childSessID,
-					Extra: map[string]any{
+		if fr.ID != "" && len(children) > 0 {
+			var matchedIDs []string
+			prefix := fr.ID + "#"
+			for childSessID, childRec := range children {
+				if childRec == nil {
+					continue
+				}
+				if childRec.ParentCallID == fr.ID || strings.HasPrefix(childRec.ParentCallID, prefix) {
+					matchedIDs = append(matchedIDs, childSessID)
+				}
+			}
+			if len(matchedIDs) > 0 {
+				sort.Slice(matchedIDs, func(a, b int) bool {
+					ca, cb := children[matchedIDs[a]], children[matchedIDs[b]]
+					if ca.StartTime != cb.StartTime {
+						return ca.StartTime < cb.StartTime
+					}
+					return matchedIDs[a] < matchedIDs[b]
+				})
+				refs := make([]SubagentTrajectoryRef, 0, len(matchedIDs))
+				for _, childSessID := range matchedIDs {
+					childRec := children[childSessID]
+					refExtra := map[string]any{
 						"subagent_class": childRec.SubagentClass,
-					},
-				}}
-				break
+					}
+					if childRec.ParentCallID != "" && childRec.ParentCallID != fr.ID {
+						refExtra["parent_call_id"] = childRec.ParentCallID
+					}
+					refs = append(refs, SubagentTrajectoryRef{
+						TrajectoryID: childSessID,
+						SessionID:    childSessID,
+						Extra:        refExtra,
+					})
+				}
+				obsRes.SubagentTrajectoryRef = refs
 			}
 		}
 		obs.Results = append(obs.Results, obsRes)

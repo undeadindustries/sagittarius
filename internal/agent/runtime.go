@@ -96,6 +96,9 @@ type RuntimeConfig struct {
 	// daemon callers can populate local tools first and finish MCP discovery
 	// asynchronously via WarmMCP.
 	DeferMCP bool
+	// Isolated enables benchmark clean-room mode: skips user-global skills,
+	// global extensions, and global MCP servers.
+	Isolated bool
 }
 
 // NewRuntime constructs and performs an initial tool catalog reload.
@@ -120,6 +123,7 @@ func NewRuntime(ctx context.Context, cfg RuntimeConfig) (*Runtime, error) {
 	extLoader := extensions.NewLoader()
 	skillMgr := skills.NewManagerWithFS(ws.Root(), cfg.Trusted, ws.Host())
 	skillMgr.SetProjectDirName(ws.ProjectDirName())
+	skillMgr.SetSkipUserSkills(cfg.Isolated)
 	skillMgr.SetSyncer(newHostSkillSyncer(ws.Host()))
 	bgMgr := bgproc.NewManagerWithOps(newHostBgProcOps(ws.Host()))
 	catalog, err := NewCatalog(CatalogConfig{
@@ -151,6 +155,7 @@ func NewRuntime(ctx context.Context, cfg RuntimeConfig) (*Runtime, error) {
 
 		ResearchSubagentsEnabled: cfg.ResearchSubagentsEnabled,
 		CodingSubagentsEnabled:   cfg.CodingSubagentsEnabled,
+		Isolated:                 cfg.Isolated,
 	})
 	if err != nil {
 		return nil, err

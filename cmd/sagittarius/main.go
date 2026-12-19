@@ -156,6 +156,10 @@ Flags:`)
 	compareFlag := fs.String("compare", "", "compare the trajectory from --analyze-trajectory against a second trajectory file")
 	noRedactFlag := fs.Bool("no-redact", false, "disable automatic secret redaction during ATIF export")
 
+	// Benchmark isolation and per-session subagent overrides.
+	isolatedFlag := fs.Bool("isolated", false, "clean-room benchmark mode: keep configured providers/credentials, but skip global/ancestor AGENTS.md, MEMORY.md, user skills, MCP servers, and global hooks")
+	subagentsFlag := fs.String("subagents", "", "override enabled subagent classes for this session without editing settings.json: none, all, or comma-separated research,coding,review (unlisted classes off)")
+
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return 0
@@ -344,25 +348,43 @@ Flags:`)
 		screenOverride = parsed
 	}
 
+	subagentsOverride, err := parseSubagentsFlag(*subagentsFlag)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "sagittarius:", err)
+		return 2
+	}
+	if *isolatedFlag || subagentsOverride != nil {
+		switch {
+		case strings.TrimSpace(*attachFlag) != "" || strings.TrimSpace(*tlsFlag) != "":
+			fmt.Fprintln(os.Stderr, "sagittarius: --isolated and --subagents cannot be combined with --attach or --tls")
+			return 2
+		case *guiFlag || forceSubcmdGUI || *newWindowFlag:
+			fmt.Fprintln(os.Stderr, "sagittarius: --isolated and --subagents cannot be combined with --gui or --new-window")
+			return 2
+		}
+	}
+
 	opts := runnerOptions{
-		root:           workDir,
-		rootErr:        cwdErr,
-		sshTarget:      sshTarget,
-		tlsAddr:        strings.TrimSpace(*tlsFlag),
-		tlsIdentity:    strings.TrimSpace(*identityFlag),
-		tlsServerName:  strings.TrimSpace(*tlsServerNameFlag),
-		proxyBinary:    strings.TrimSpace(*proxyBinaryFlag),
-		modelOverride:  modelOverride,
-		resume:         resume,
-		temporary:      *tempFlag,
-		approvalMode:   approvalMode,
-		modeOverride:   modeOverride,
-		screenOverride: screenOverride,
-		logVerbose:     *logVerbose,
-		readOnly:       readOnlyFlag,
-		googleChat:     *googleChatFlag,
-		atifOut:        *atifOutFlag,
-		noRedact:       *noRedactFlag,
+		root:              workDir,
+		rootErr:           cwdErr,
+		sshTarget:         sshTarget,
+		tlsAddr:           strings.TrimSpace(*tlsFlag),
+		tlsIdentity:       strings.TrimSpace(*identityFlag),
+		tlsServerName:     strings.TrimSpace(*tlsServerNameFlag),
+		proxyBinary:       strings.TrimSpace(*proxyBinaryFlag),
+		modelOverride:     modelOverride,
+		resume:            resume,
+		temporary:         *tempFlag,
+		approvalMode:      approvalMode,
+		modeOverride:      modeOverride,
+		screenOverride:    screenOverride,
+		logVerbose:        *logVerbose,
+		readOnly:          readOnlyFlag,
+		googleChat:        *googleChatFlag,
+		atifOut:           *atifOutFlag,
+		noRedact:          *noRedactFlag,
+		isolated:          *isolatedFlag,
+		subagentsOverride: subagentsOverride,
 	}
 
 	googleChat := *googleChatFlag
@@ -513,8 +535,8 @@ Flags:`)
 		uiLaunchPref = docs.Merged().UI().Launch
 	}
 	probe := launcher.ProbeHost()
-	// Google Chat alongside TUI (and CLI --temp) requires in-process TUI unless explicitly --gui.
-	forceTUI := *tuiFlag || googleChat || *screenReader || *tempFlag
+	// Google Chat alongside TUI, --temp, --isolated, and --subagents require in-process TUI unless explicitly --gui.
+	forceTUI := *tuiFlag || googleChat || *screenReader || *tempFlag || *isolatedFlag || subagentsOverride != nil
 	surface, surfErr := launcher.ResolveSurface(forceTUI, forceGUI, os.Getenv(launcher.EnvSagittariusUI), uiLaunchPref, probe)
 	if surfErr != nil {
 		fmt.Fprintln(os.Stderr, "sagittarius:", surfErr)
@@ -1479,27 +1501,74 @@ func runGoogleChatOnly(debug bool, opts runnerOptions) int {
 
 // runnerOptions carries the resolved CLI inputs openCLISession needs.
 type runnerOptions struct {
-	root           string
-	rootErr        error
-	sshTarget      *remote.ResolvedTarget
-	tlsAddr        string
-	tlsIdentity    string
-	tlsServerName  string
-	proxyBinary    string
-	remoteStateFn  func() string
-	runAsUser      string
-	modelOverride  string
-	interactive    bool
-	resume         string
-	temporary      bool
-	approvalMode   agent.ApprovalMode
-	modeOverride   *modes.Mode
-	logVerbose     bool
-	screenOverride string
-	readOnly       *bool
-	googleChat     bool
-	atifOut        string
-	noRedact       bool
+	root              string
+	rootErr           error
+	sshTarget         *remote.ResolvedTarget
+	tlsAddr           string
+	tlsIdentity       string
+	tlsServerName     string
+	proxyBinary       string
+	remoteStateFn     func() string
+	runAsUser         string
+	modelOverride     string
+	interactive       bool
+	resume            string
+	temporary         bool
+	approvalMode      agent.ApprovalMode
+	modeOverride      *modes.Mode
+	logVerbose        bool
+	screenOverride    string
+	readOnly          *bool
+	googleChat        bool
+	atifOut           string
+	noRedact          bool
+	isolated          bool
+	subagentsOverride *engine.SubagentsOverride
+}
+
+// parseSubagentsFlag parses --subagents (empty = no override; "none" = all off;
+// "all" = research+coding+review on; or comma-separated subset of
+// research, coding, review/reviewer with unlisted classes explicitly off).
+func parseSubagentsFlag(raw string) (*engine.SubagentsOverride, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil, nil
+	}
+	var research, coding, reviewer bool
+	seenNone := false
+	seenOther := false
+	for part := range strings.SplitSeq(trimmed, ",") {
+		tok := strings.ToLower(strings.TrimSpace(part))
+		if tok == "" {
+			return nil, fmt.Errorf("invalid --subagents %q: empty token (use: none, all, or comma-separated research,coding,review)", raw)
+		}
+		switch tok {
+		case "none":
+			seenNone = true
+		case "all":
+			research, coding, reviewer = true, true, true
+			seenOther = true
+		case "research":
+			research = true
+			seenOther = true
+		case "coding":
+			coding = true
+			seenOther = true
+		case "review", "reviewer":
+			reviewer = true
+			seenOther = true
+		default:
+			return nil, fmt.Errorf("unknown --subagents class %q (use: none, all, research, coding, review)", tok)
+		}
+	}
+	if seenNone && seenOther {
+		return nil, fmt.Errorf("invalid --subagents %q: cannot combine 'none' with other classes", raw)
+	}
+	return &engine.SubagentsOverride{
+		Research: new(research),
+		Coding:   new(coding),
+		Reviewer: new(reviewer),
+	}, nil
 }
 
 func openCLISession(ctx context.Context, opts runnerOptions) (*engine.Session, error) {
@@ -1524,19 +1593,21 @@ func openCLISessionWithState(ctx context.Context, opts *runnerOptions) (*engine.
 			slog.Debug("temporary session sweep failed", "workspace", opts.sshTarget.Workspace.Key(), "err", sErr)
 		}
 		sess, err := engine.OpenSession(ctx, engine.Options{
-			Root:          opts.sshTarget.Workspace.Root,
-			Workspace:     opts.sshTarget.Workspace,
-			SessionID:     persistentSessionID(),
-			Interactive:   opts.interactive,
-			ModelOverride: opts.modelOverride,
-			Resume:        opts.resume,
-			Temporary:     opts.temporary,
-			ApprovalMode:  opts.approvalMode,
-			ModeOverride:  opts.modeOverride,
-			ReadOnly:      opts.readOnly,
-			LogVerbose:    opts.logVerbose,
-			Host:          lease,
-			OnClose:       cleanup,
+			Root:              opts.sshTarget.Workspace.Root,
+			Workspace:         opts.sshTarget.Workspace,
+			SessionID:         persistentSessionID(),
+			Interactive:       opts.interactive,
+			ModelOverride:     opts.modelOverride,
+			Resume:            opts.resume,
+			Temporary:         opts.temporary,
+			ApprovalMode:      opts.approvalMode,
+			ModeOverride:      opts.modeOverride,
+			ReadOnly:          opts.readOnly,
+			LogVerbose:        opts.logVerbose,
+			Host:              lease,
+			OnClose:           cleanup,
+			Isolated:          opts.isolated,
+			SubagentsOverride: opts.subagentsOverride,
 		})
 		if err != nil {
 			cleanup()
@@ -1580,18 +1651,20 @@ func openCLISessionWithState(ctx context.Context, opts *runnerOptions) (*engine.
 		}
 	}
 	sess, err := engine.OpenSession(ctx, engine.Options{
-		Root:          opts.root,
-		SessionID:     persistentSessionID(),
-		Interactive:   opts.interactive,
-		ModelOverride: opts.modelOverride,
-		Resume:        opts.resume,
-		Temporary:     opts.temporary,
-		ApprovalMode:  opts.approvalMode,
-		ModeOverride:  opts.modeOverride,
-		ReadOnly:      opts.readOnly,
-		LogVerbose:    opts.logVerbose,
-		Host:          host,
-		OnClose:       onClose,
+		Root:              opts.root,
+		SessionID:         persistentSessionID(),
+		Interactive:       opts.interactive,
+		ModelOverride:     opts.modelOverride,
+		Resume:            opts.resume,
+		Temporary:         opts.temporary,
+		ApprovalMode:      opts.approvalMode,
+		ModeOverride:      opts.modeOverride,
+		ReadOnly:          opts.readOnly,
+		LogVerbose:        opts.logVerbose,
+		Host:              host,
+		OnClose:           onClose,
+		Isolated:          opts.isolated,
+		SubagentsOverride: opts.subagentsOverride,
 	})
 	if err != nil {
 		if onClose != nil {

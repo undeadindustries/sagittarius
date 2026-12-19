@@ -34,7 +34,8 @@ func registerSubagentTools(r *Runner, registry *tools.Registry, settings *config
 		return
 	}
 	if config.ResearchSubagentsEnabled(settings, nil) {
-		registry.Register(newTaskTool(r))
+		_, hasScript := registry.Lookup(tools.ScriptToolName)
+		registry.Register(newTaskTool(r, hasScript))
 	}
 	if config.CodingSubagentsEnabled(settings, nil) {
 		registry.Register(newCodeTaskTool(r))
@@ -142,9 +143,11 @@ func (t *codeTaskTool) ExecuteStream(ctx context.Context, args map[string]any, s
 	if err != nil {
 		if t.runner.sessionRecorder != nil {
 			t.runner.sessionRecorder.RecordEvent("subagent_denial", map[string]any{
+				"tool":        tools.CodeTaskToolName,
 				"class":       "coding",
 				"description": spec.description,
 				"lease":       spec.lease.Patterns,
+				"reason_code": tools.SubagentDenialMaxAttempts,
 				"reason":      err.Error(),
 			})
 		}

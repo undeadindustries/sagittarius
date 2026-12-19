@@ -1081,6 +1081,8 @@ These flags configure interactive launches, session management, and headless run
 | `--analyze-trajectory <file\|sessionID>` | Run efficiency, tool health, loop hazard, and hygiene diagnostics on an ATIF trajectory. |
 | `--compare <fileB>` | Compare `--analyze-trajectory` output against a second trajectory. |
 | `--no-redact` | Disable automatic secret redaction during CLI ATIF export (`--export-atif` or `-p --atif-out`). |
+| `--isolated` | Run in clean-room benchmark mode: keep configured providers and credentials, but skip global/ancestor `AGENTS.md`, `MEMORY.md`, user skills, MCP servers, global hooks, auto-title, and update checks. |
+| `--subagents <list>` | Override enabled subagent classes for this session without editing `settings.json`: `none`, `all`, or comma-separated `research`, `coding`, `review` (unlisted classes off). |
 | `--google-chat` | Attach the Google Chat DM bridge alongside the TUI. Refuses `--yolo`. See [google-chat.md](../google-chat.md). |
 | `--google-chat-only` | Run the headless Google Chat bridge without a terminal (for systemd or screen services). Refuses `--yolo`. |
 | `--slash <command>` | Run one slash command headlessly (for example `--slash "/mode show"`, `--slash "/diff"`, or `--slash "/undo"`) and exit. Mutually exclusive with `-p`. Interactive-only dialogs exit with status 2. |

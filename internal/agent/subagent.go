@@ -148,6 +148,7 @@ func (r *Runner) newSubagent(ctx context.Context, spec subagentSpec) (*subagent,
 		// child's lease admits read-only MCP tools and denies unbounded writes
 		// (AD-130). activate_skill is read-only and available to both.
 		ExtraTools: r.runtimeToolsForChild(spec.approval),
+		Isolated:   r.isolated,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("create subagent runner: %w", err)

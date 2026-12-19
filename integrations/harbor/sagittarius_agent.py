@@ -29,6 +29,7 @@ from integrations.harbor.route import (
     TRAJECTORY,
     VLLM,
     build_settings,
+    extract_subagent_metadata,
     release_asset,
     resolve_route,
 )
@@ -57,6 +58,50 @@ class SagittariusOptions(InstalledAgentOptions):
         default=None,
         description="Reasoning effort pin for the selected model.",
     )
+    research_subagents: bool | None = Field(
+        default=None,
+        description="Enable read-only research subagents (task tool).",
+    )
+    coding_subagents: bool | None = Field(
+        default=None,
+        description="Enable write-capable coding subagents (code_task tool).",
+    )
+    review_subagents: bool | None = Field(
+        default=None,
+        description="Explicitly toggle batch review after code_task (set false for Arm B without reviewer).",
+    )
+    max_fix_rounds: int | None = Field(
+        default=None,
+        description="Cap automatic fix rounds after a failed batch review (0-3).",
+    )
+    subagent_max_concurrent: int | None = Field(
+        default=None,
+        description="Cap parallel sibling subagents per batch (1-16).",
+    )
+    subagent_max_attempts: int | None = Field(
+        default=None,
+        description="Cap re-delegations of the same subagent task per session (0 = unlimited).",
+    )
+    subagent_model: str | None = Field(
+        default=None,
+        description="Default subagent model pin (Harbor model string or bare model id).",
+    )
+    research_model: str | None = Field(
+        default=None,
+        description="Research subagent (task) model pin.",
+    )
+    coding_model: str | None = Field(
+        default=None,
+        description="Coding subagent (code_task) model pin.",
+    )
+    reviewer_model: str | None = Field(
+        default=None,
+        description="Batch reviewer subagent model pin.",
+    )
+    script_tool: bool | None = Field(
+        default=None,
+        description="Toggle run_script tool registration.",
+    )
 
 
 class Sagittarius(BaseInstalledAgent):
@@ -71,7 +116,7 @@ class Sagittarius(BaseInstalledAgent):
 
     def _options(self) -> SagittariusOptions:
         if not isinstance(self.options, SagittariusOptions):
-            raise RuntimeError("Sagittarius options were not parsed")
+            raise TypeError("Sagittarius options were not parsed")
         return self.options
 
     def _route(self) -> tuple[str, str]:
@@ -96,6 +141,17 @@ class Sagittarius(BaseInstalledAgent):
             temperature=opts.temperature,
             reasoning_effort=opts.reasoning_effort,
             vllm_api_key_env=provider_id == VLLM and self._get_env("VLLM_API_KEY") is not None,
+            research_subagents=opts.research_subagents,
+            coding_subagents=opts.coding_subagents,
+            review_subagents=opts.review_subagents,
+            max_fix_rounds=opts.max_fix_rounds,
+            subagent_max_concurrent=opts.subagent_max_concurrent,
+            subagent_max_attempts=opts.subagent_max_attempts,
+            subagent_model=opts.subagent_model,
+            research_model=opts.research_model,
+            coding_model=opts.coding_model,
+            reviewer_model=opts.reviewer_model,
+            script_tool=opts.script_tool,
         )
         await self._write_settings(environment, settings)
         env = {
@@ -141,7 +197,6 @@ class Sagittarius(BaseInstalledAgent):
             data = json.loads(source.read_text(encoding="utf-8"))
             dest.write_text(json.dumps(data), encoding="utf-8")
             metrics = data.get("final_metrics") or {}
-            extra = metrics.get("extra") or {}
             prompt = metrics.get("total_prompt_tokens")
             cached = metrics.get("total_cached_tokens")
             completion = metrics.get("total_completion_tokens")
@@ -154,12 +209,12 @@ class Sagittarius(BaseInstalledAgent):
                 context.n_output_tokens = int(completion)
             if cost is not None:
                 context.cost_usd = float(cost)
-            outcome = extra.get("outcome")
-            if outcome:
+            meta = extract_subagent_metadata(data)
+            if meta:
                 if context.metadata is None:
                     context.metadata = {}
-                context.metadata["outcome"] = outcome
-        except Exception as exc:
+                context.metadata.update(meta)
+        except (OSError, json.JSONDecodeError, TypeError, ValueError) as exc:
             self.logger.warning("failed to record sagittarius trajectory: %s", exc)
 
     async def _write_settings(self, environment: BaseEnvironment, settings: dict) -> None:

@@ -83,6 +83,45 @@ func TestFindSymbolGuidanceGatedBySymbolsEnabled(t *testing.T) {
 	}
 }
 
+func TestSubagentDelegationGuidanceGated(t *testing.T) {
+	t.Parallel()
+
+	for _, variant := range []Variant{VariantFull, VariantLite} {
+		off := Build(Options{
+			Personality: PersonalityProgrammer,
+			Variant:     variant,
+		})
+		if strings.Contains(off, "## Delegation") || strings.Contains(off, "code_task") {
+			t.Errorf("%s prompt should not include delegation guidance when subagents are disabled", variant)
+		}
+
+		researchOnly := Build(Options{
+			Personality:    PersonalityProgrammer,
+			Variant:        variant,
+			TaskEnabled:    true,
+			SymbolsEnabled: false,
+		})
+		if !strings.Contains(researchOnly, "## Delegation") || !strings.Contains(researchOnly, "`task`") {
+			t.Errorf("%s prompt missing task delegation guidance when TaskEnabled", variant)
+		}
+		if strings.Contains(researchOnly, "code_task") {
+			t.Errorf("%s prompt should not mention code_task when CodeTaskEnabled is false", variant)
+		}
+		if strings.Contains(researchOnly, "find_symbol") {
+			t.Errorf("%s prompt should not mention find_symbol when SymbolsEnabled is false", variant)
+		}
+
+		codingOnly := Build(Options{
+			Personality:     PersonalityProgrammer,
+			Variant:         variant,
+			CodeTaskEnabled: true,
+		})
+		if !strings.Contains(codingOnly, "## Delegation") || !strings.Contains(codingOnly, "`code_task`") || !strings.Contains(codingOnly, "`contract`") {
+			t.Errorf("%s prompt missing code_task delegation guidance when CodeTaskEnabled", variant)
+		}
+	}
+}
+
 func TestProgrammerLiteAnchors(t *testing.T) {
 	t.Parallel()
 

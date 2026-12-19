@@ -862,3 +862,58 @@ func TestConsumeHeadlessExitCodesOnCancelCause(t *testing.T) {
 		}
 	})
 }
+
+func TestParseSubagentsFlag(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name         string
+		raw          string
+		wantNil      bool
+		wantResearch bool
+		wantCoding   bool
+		wantReviewer bool
+		wantErr      bool
+	}{
+		{name: "empty means no override", raw: "", wantNil: true},
+		{name: "none disables all three", raw: "none", wantResearch: false, wantCoding: false, wantReviewer: false},
+		{name: "all enables all three", raw: "all", wantResearch: true, wantCoding: true, wantReviewer: true},
+		{name: "research only", raw: "research", wantResearch: true},
+		{name: "coding arm B (no review)", raw: "coding", wantCoding: true},
+		{name: "coding arm C (with review)", raw: "coding,review", wantCoding: true, wantReviewer: true},
+		{name: "reviewer alias accepted", raw: "research, coding, reviewer", wantResearch: true, wantCoding: true, wantReviewer: true},
+		{name: "unknown token rejected", raw: "coding,bogus", wantErr: true},
+		{name: "none mixed with class rejected", raw: "none,coding", wantErr: true},
+		{name: "empty comma token rejected", raw: "coding,", wantErr: true},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			got, err := parseSubagentsFlag(tc.raw)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("parseSubagentsFlag(%q) succeeded (%+v), want error", tc.raw, got)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("parseSubagentsFlag(%q) err = %v", tc.raw, err)
+			}
+			if tc.wantNil {
+				if got != nil {
+					t.Fatalf("parseSubagentsFlag(%q) = %+v, want nil", tc.raw, got)
+				}
+				return
+			}
+			if got == nil || got.Research == nil || got.Coding == nil || got.Reviewer == nil {
+				t.Fatalf("parseSubagentsFlag(%q) = %+v, want all three pointers populated", tc.raw, got)
+			}
+			if *got.Research != tc.wantResearch || *got.Coding != tc.wantCoding || *got.Reviewer != tc.wantReviewer {
+				t.Fatalf("parseSubagentsFlag(%q) = (research=%v, coding=%v, reviewer=%v), want (%v, %v, %v)",
+					tc.raw, *got.Research, *got.Coding, *got.Reviewer,
+					tc.wantResearch, tc.wantCoding, tc.wantReviewer)
+			}
+		})
+	}
+}

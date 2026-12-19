@@ -140,7 +140,7 @@ func TestFailedLaunchReleasesAttempt(t *testing.T) {
 	}
 
 	code := newCodeTaskTool(h.parent)
-	research := newTaskTool(h.parent)
+	research := newTaskTool(h.parent, false)
 	for i := 0; i < 2; i++ {
 		_, err := code.Execute(context.Background(), codeTaskArgs("fix it", "PROMPT", "a/**"))
 		if err == nil || strings.Contains(err.Error(), "max attempts") {
@@ -153,6 +153,18 @@ func TestFailedLaunchReleasesAttempt(t *testing.T) {
 		if err == nil || strings.Contains(err.Error(), "max attempts") {
 			t.Fatalf("task call %d: err = %v, want the construction error, not the budget refusal", i+1, err)
 		}
+	}
+}
+
+func TestTaskToolDescriptionRunScriptHintGated(t *testing.T) {
+	t.Parallel()
+	withoutScript := newTaskTool(nil, false).Declaration().Description
+	if strings.Contains(withoutScript, "run_script") {
+		t.Fatalf("task description without run_script should not mention run_script: %q", withoutScript)
+	}
+	withScript := newTaskTool(nil, true).Declaration().Description
+	if !strings.Contains(withScript, "run_script") {
+		t.Fatalf("task description with run_script should mention run_script: %q", withScript)
 	}
 }
 

@@ -221,6 +221,10 @@ type RunnerConfig struct {
 	// built-ins, read-only MCP tools, and VerdictReadOnly shell commands without
 	// prompting, and immediately deny any other confirmation-requiring tool call.
 	AutoDenyConfirmations bool
+	// Isolated enables benchmark clean-room mode: skips global/ancestor
+	// AGENTS.md, all MEMORY.md files, and save_memory registration, loading only
+	// <WorkDir>/AGENTS.md when present.
+	Isolated bool
 }
 
 // Runner orchestrates conversation history and provider streaming for the agent loop.
@@ -304,6 +308,7 @@ type Runner struct {
 	metrics         *sessionMetrics
 	prefixDet       prefixDetector
 	projectBoundary bool
+	isolated        bool
 	snap            *snapshot.Manager
 	// writeLease is nil for the parent and non-nil for a coding subagent, whose
 	// file mutations are confined to the declared paths.
@@ -608,7 +613,13 @@ func NewRunner(cfg RunnerConfig) (*Runner, error) {
 		ws.SetProjectDirName(projectDir)
 	}
 
-	memory, memoryFiles, err := DiscoverSystemInstructionAndFilesWithHostAndDir(ws.Root(), ws.ProjectDirName(), ws.Host())
+	var memory string
+	var memoryFiles []string
+	if cfg.Isolated {
+		memory, memoryFiles, err = DiscoverIsolatedSystemInstructionAndFilesWithHost(ws.Root(), ws.Host())
+	} else {
+		memory, memoryFiles, err = DiscoverSystemInstructionAndFilesWithHostAndDir(ws.Root(), ws.ProjectDirName(), ws.Host())
+	}
 	if err != nil {
 		return nil, fmt.Errorf("agent runner: %w", err)
 	}
@@ -689,6 +700,7 @@ func NewRunner(cfg RunnerConfig) (*Runner, error) {
 		subagentCharter:       cfg.SubagentCharter,
 		sideQuestion:          cfg.SideQuestion,
 		autoDenyConfirmations: cfg.AutoDenyConfirmations,
+		isolated:              cfg.Isolated,
 		env:                   cfg.Environment,
 		newSubagentGenerator:  cfg.SubagentGenerator,
 		loadCustomPrompt:      loadStoredCustomPrompt,
@@ -741,7 +753,9 @@ func NewRunner(cfg RunnerConfig) (*Runner, error) {
 		registerSubagentTools(runner, registry, cfg.Settings)
 		registerWorkingMemoryTools(runner, registry, cfg.Settings)
 		registerWaitUntilTool(runner, registry)
-		registry.Register(newSaveMemoryTool(runner))
+		if !cfg.Isolated {
+			registry.Register(newSaveMemoryTool(runner))
+		}
 	}
 
 	policy := approvalToPolicy(mode)
@@ -2441,7 +2455,14 @@ func (r *Runner) flushDirtyMemoryIfNeeded() {
 	if !dirty {
 		return
 	}
-	memory, files, err := DiscoverSystemInstructionAndFilesWithHostAndDir(r.workDir, r.ProjectDirName(), r.hostOrLocal())
+	var memory string
+	var files []string
+	var err error
+	if r.isolated {
+		memory, files, err = DiscoverIsolatedSystemInstructionAndFilesWithHost(r.workDir, r.hostOrLocal())
+	} else {
+		memory, files, err = DiscoverSystemInstructionAndFilesWithHostAndDir(r.workDir, r.ProjectDirName(), r.hostOrLocal())
+	}
 	if err != nil {
 		slog.Warn("system: failed to reload dirty memory at rebuild point", "error", err)
 		return
@@ -2622,6 +2643,8 @@ func (r *Runner) rebuildBasePrompt() {
 		ScratchpadEnabled: containsString(toolNames, tools.UpdateScratchpadToolName),
 		WaitUntilEnabled:  containsString(toolNames, tools.WaitUntilToolName),
 		SkillsAvailable:   containsString(toolNames, tools.ActivateSkillToolName) && r.skillCount() > 0,
+		TaskEnabled:       containsString(toolNames, tools.TaskToolName),
+		CodeTaskEnabled:   containsString(toolNames, tools.CodeTaskToolName),
 		Environment:       r.environment(),
 	})
 
@@ -2875,6 +2898,16 @@ func (r *Runner) schedulerOptions() []tools.SchedulerOption {
 	if !r.isSubagent() {
 		opts = append(opts, tools.WithSubagentBatchFinalizer(r.runBatchReview))
 		opts = append(opts, tools.WithSubagentCancelRegistry(r.registerSubagentCancel))
+		opts = append(opts, tools.WithSubagentDenialObserver(func(call provider.ToolCall, reasonCode, detail string) {
+			if r.sessionRecorder != nil {
+				r.sessionRecorder.RecordEvent("subagent_denial", map[string]any{
+					"tool":        call.Name,
+					"call_id":     call.ID,
+					"reason_code": reasonCode,
+					"reason":      detail,
+				})
+			}
+		}))
 		opts = append(opts, tools.WithShellStdinRegistry(r.registerShellStdin))
 	}
 	if r.snap != nil {

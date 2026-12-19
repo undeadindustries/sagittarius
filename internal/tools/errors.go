@@ -11,6 +11,7 @@ const (
 	ErrCodeUserDenied       ErrorCode = "USER_DENIED"
 	ErrCodeApprovalTimeout  ErrorCode = "APPROVAL_TIMEOUT"
 	ErrCodeModeRestriction  ErrorCode = "MODE_RESTRICTION"
+	ErrCodeLeaseDenied      ErrorCode = "LEASE_DENIED"
 	ErrCodeProjectBoundary  ErrorCode = "PROJECT_BOUNDARY"
 	ErrCodeUnknownTool      ErrorCode = "UNKNOWN_TOOL"
 	ErrCodeHookDenied       ErrorCode = "HOOK_DENIED"

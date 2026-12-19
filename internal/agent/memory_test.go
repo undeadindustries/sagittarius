@@ -791,6 +791,133 @@ func TestDiscoverProjectMemoryPaths_StopsAtHome(t *testing.T) {
 	}
 }
 
+// TestDiscoverProjectMemoryPaths_GitBoundedWalk verifies the Hermes / DeepSeek /
+// OpenCode boundary rules:
+//   - Inside a git repo, walk stops hard at the nearest .git (dir or worktree file).
+//   - Outside any git repo, only <cwd>/AGENTS.md loads (never ~/src/AGENTS.md or /tmp/AGENTS.md).
+//   - Nested git repos inside a parent repo never inherit the parent repo's AGENTS.md.
+func TestDiscoverProjectMemoryPaths_GitBoundedWalk(t *testing.T) {
+	root := t.TempDir()
+	home := filepath.Join(root, "home")
+	t.Setenv("SAGITTARIUS_HOME", home)
+
+	writeAgents := func(dir, body string) {
+		t.Helper()
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatalf("MkdirAll(%s): %v", dir, err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, config.AgentsFileName), []byte(body), 0o644); err != nil {
+			t.Fatalf("write AGENTS.md in %s: %v", dir, err)
+		}
+	}
+
+	// Shared parent ~/src/AGENTS.md that must NOT leak into standalone or git repos.
+	srcDir := filepath.Join(home, "src")
+	writeAgents(srcDir, "SRC_PARENT")
+
+	// 1. Standalone ~/src/foo without .git: only ~/src/foo/AGENTS.md loads.
+	noGitFoo := filepath.Join(srcDir, "foo-nogit")
+	writeAgents(noGitFoo, "FOO_NOGIT")
+	paths, err := discoverProjectMemoryPaths(noGitFoo)
+	if err != nil {
+		t.Fatalf("discover(foo-nogit): %v", err)
+	}
+	if !slices.Equal(paths, []string{filepath.Join(noGitFoo, config.AgentsFileName)}) {
+		t.Fatalf("foo-nogit paths = %#v, want only foo-nogit/AGENTS.md", paths)
+	}
+
+	// 2. Git repo ~/src/mono/.git with nested subfolder services/api: loads mono + api, NOT ~/src.
+	monoDir := filepath.Join(srcDir, "mono")
+	apiDir := filepath.Join(monoDir, "services", "api")
+	if err := os.MkdirAll(filepath.Join(monoDir, ".git"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	writeAgents(monoDir, "MONO_ROOT")
+	writeAgents(apiDir, "MONO_API")
+	paths, err = discoverProjectMemoryPaths(apiDir)
+	if err != nil {
+		t.Fatalf("discover(mono/services/api): %v", err)
+	}
+	wantMono := []string{
+		filepath.Join(monoDir, config.AgentsFileName),
+		filepath.Join(apiDir, config.AgentsFileName),
+	}
+	if !slices.Equal(paths, wantMono) {
+		t.Fatalf("mono paths = %#v, want %#v", paths, wantMono)
+	}
+
+	// 3. Nested benchmark repo inside mono/.bench/trial1 with its own .git file (worktree/submodule)
+	// or .git dir: must NOT inherit mono/AGENTS.md.
+	trialDir := filepath.Join(monoDir, ".bench", "trial1")
+	writeAgents(trialDir, "TRIAL_ONLY")
+	if err := os.WriteFile(filepath.Join(trialDir, ".git"), []byte("gitdir: ../.git/worktrees/trial1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	paths, err = discoverProjectMemoryPaths(trialDir)
+	if err != nil {
+		t.Fatalf("discover(nested .git file): %v", err)
+	}
+	if !slices.Equal(paths, []string{filepath.Join(trialDir, config.AgentsFileName)}) {
+		t.Fatalf("nested git trial paths = %#v, want only trial/AGENTS.md", paths)
+	}
+
+	// 4. Scratch directory outside home (simulating /tmp/bench/trial) with parent AGENTS.md:
+	// no .git -> only trial's own AGENTS.md loads.
+	scratchParent := filepath.Join(root, "tmp-like")
+	scratchTrial := filepath.Join(scratchParent, "trial")
+	writeAgents(scratchParent, "POISONED_TMP_AGENTS")
+	writeAgents(scratchTrial, "SCRATCH_TRIAL")
+	paths, err = discoverProjectMemoryPaths(scratchTrial)
+	if err != nil {
+		t.Fatalf("discover(scratch): %v", err)
+	}
+	if !slices.Equal(paths, []string{filepath.Join(scratchTrial, config.AgentsFileName)}) {
+		t.Fatalf("scratch paths = %#v, want only scratchTrial/AGENTS.md", paths)
+	}
+}
+
+func TestDiscoverIsolatedSystemInstructionSkipsGlobalAndMemory(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("SAGITTARIUS_HOME", home)
+
+	if err := os.WriteFile(mustGlobalAgents(t), []byte("GLOBAL_SHOULD_SKIP\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	parentRepo := filepath.Join(home, "src", "outer")
+	trialDir := filepath.Join(parentRepo, ".bench", "run1")
+	if err := os.MkdirAll(filepath.Join(parentRepo, ".git"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(trialDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(parentRepo, config.AgentsFileName), []byte("OUTER_REPO_SHOULD_SKIP\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(trialDir, config.AgentsFileName), []byte("TRIAL_LOCAL_AGENTS\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	mustAdd(t, config.ScopeGlobal, trialDir, "GLOBAL_MEM_SHOULD_SKIP")
+	mustAdd(t, config.ScopeProject, trialDir, "PROJECT_MEM_SHOULD_SKIP")
+
+	instr, files, err := DiscoverIsolatedSystemInstructionAndFilesWithHost(trialDir, nil)
+	if err != nil {
+		t.Fatalf("DiscoverIsolatedSystemInstructionAndFilesWithHost: %v", err)
+	}
+	wantFiles := []string{filepath.Join(trialDir, config.AgentsFileName)}
+	if !slices.Equal(files, wantFiles) {
+		t.Fatalf("isolated files = %#v, want %#v", files, wantFiles)
+	}
+	if !strings.Contains(instr, "TRIAL_LOCAL_AGENTS") {
+		t.Fatalf("isolated instruction missing TRIAL_LOCAL_AGENTS:\n%s", instr)
+	}
+	for _, forbidden := range []string{"GLOBAL_SHOULD_SKIP", "OUTER_REPO_SHOULD_SKIP", "GLOBAL_MEM_SHOULD_SKIP", "PROJECT_MEM_SHOULD_SKIP"} {
+		if strings.Contains(instr, forbidden) {
+			t.Fatalf("isolated instruction leaked %q:\n%s", forbidden, instr)
+		}
+	}
+}
+
 func mustGlobalAgents(t *testing.T) string {
 	t.Helper()
 	path, err := config.ResolveGlobalAgentsPath()
@@ -981,6 +1108,7 @@ func TestDiscoverSystemInstructionWithRemoteHostPrecedenceAndDedupe(t *testing.T
 		},
 		files: map[string]string{
 			"/home/rob/.sagittarius/AGENTS.md":         "SPARK1_GLOBAL_AGENTS",
+			"/home/rob/src/.git":                       "",
 			"/home/rob/src/AGENTS.md":                  "SPARK1_ANCESTOR_AGENTS",
 			"/home/rob/src/app/AGENTS.md":              "SPARK1_PROJECT_AGENTS",
 			"/home/rob/src/app/.sagittarius/MEMORY.md": "- (2026-12-07) spark1 project memory\n",

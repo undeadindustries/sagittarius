@@ -73,13 +73,56 @@ func DiscoverSystemInstructionAndFilesWithHostAndDir(startDir, projectDir string
 	if err != nil {
 		return "", nil, err
 	}
+	return renderMemoryFiles(files), memoryFilePaths(files), nil
+}
+
+// DiscoverIsolatedSystemInstructionAndFilesWithHost loads only <startDir>/AGENTS.md
+// (when present and non-empty), skipping global ~/.sagittarius/AGENTS.md,
+// remote host global AGENTS.md, ancestor AGENTS.md files, and all MEMORY.md
+// files. Used by --isolated clean-room benchmark runs so user-level memory and
+// outer repo rules never contaminate trial prompts.
+func DiscoverIsolatedSystemInstructionAndFilesWithHost(startDir string, host tools.Host) (string, []string, error) {
+	if host == nil {
+		host = tools.LocalHost{}
+	}
+	startDir = strings.TrimSpace(startDir)
+	if startDir == "" {
+		return "", nil, fmt.Errorf("discover system instruction: start directory is required")
+	}
+	if !filepath.IsAbs(startDir) {
+		return "", nil, fmt.Errorf("discover system instruction: start directory %q must be an absolute path", startDir)
+	}
+	startDir = filepath.Clean(startDir)
+
+	var files []memoryFile
+	if p := agentsFileInDirWithHost(host, startDir); p != "" {
+		if content, ok := readMemoryFileWithHost(host, p); ok {
+			files = append(files, memoryFile{path: p, content: content})
+		}
+	}
+	return renderMemoryFiles(files), memoryFilePaths(files), nil
+}
+
+func renderMemoryFiles(files []memoryFile) string {
+	if len(files) == 0 {
+		return ""
+	}
 	sections := make([]string, 0, len(files))
-	paths := make([]string, 0, len(files))
 	for _, f := range files {
 		sections = append(sections, formatMemorySection(f))
+	}
+	return strings.Join(sections, "\n\n")
+}
+
+func memoryFilePaths(files []memoryFile) []string {
+	if len(files) == 0 {
+		return nil
+	}
+	paths := make([]string, 0, len(files))
+	for _, f := range files {
 		paths = append(paths, f.path)
 	}
-	return strings.Join(sections, "\n\n"), paths, nil
+	return paths
 }
 
 // DiscoverMemoryFiles returns the ordered paths of the files that contribute
@@ -230,26 +273,19 @@ func discoverProjectMemoryPathsWithHost(startDir string, host tools.Host) ([]str
 
 	var paths []string
 	seen := make(map[string]struct{})
+	ceiling := findAgentsWalkCeiling(startDir, stopHome, isRemote, host)
 	current := startDir
 
 	for {
-		isHome := stopHome != "" && (filepath.Clean(current) == filepath.Clean(stopHome) || (!isRemote && samePath(current, stopHome)))
-		if isHome && current != startDir {
-			// Home directory's ~/AGENTS.md is only loaded when the workspace
-			// itself is ~, never inherited into nested project subdirectories.
-			break
-		}
-		if path := agentsFileInDirWithHost(host, current); path != "" {
-			if _, ok := seen[path]; !ok {
-				seen[path] = struct{}{}
-				paths = append([]string{path}, paths...)
+		if p := agentsFileInDirWithHost(host, current); p != "" {
+			if _, ok := seen[p]; !ok {
+				seen[p] = struct{}{}
+				paths = append([]string{p}, paths...)
 			}
 		}
-
-		if isHome {
+		if sameWalkDir(current, ceiling, isRemote) {
 			break
 		}
-
 		parent := filepath.Dir(current)
 		if parent == current {
 			break
@@ -258,6 +294,44 @@ func discoverProjectMemoryPathsWithHost(startDir string, host tools.Host) ([]str
 	}
 
 	return paths, nil
+}
+
+// findAgentsWalkCeiling returns the highest directory whose AGENTS.md may load
+// for startDir:
+//   - Inside a git repository (nearest ancestor below stopHome containing .git,
+//     either a directory or a worktree/submodule .git file): that git root, so
+//     monorepo subdirectories inherit their repo's root AGENTS.md while nested
+//     git repositories never inherit a parent repo's AGENTS.md.
+//   - Outside any git repository (or when startDir itself is stopHome):
+//     startDir only, preventing leakage from parent folders like ~/src or /tmp.
+func findAgentsWalkCeiling(startDir, stopHome string, isRemote bool, host tools.Host) string {
+	if stopHome != "" && sameWalkDir(startDir, stopHome, isRemote) {
+		return startDir
+	}
+	current := startDir
+	for stopHome == "" || !sameWalkDir(current, stopHome, isRemote) {
+		if hasGitBoundaryWithHost(host, current) {
+			return current
+		}
+		parent := filepath.Dir(current)
+		if parent == current {
+			break
+		}
+		current = parent
+	}
+	return startDir
+}
+
+func sameWalkDir(a, b string, isRemote bool) bool {
+	if filepath.Clean(a) == filepath.Clean(b) {
+		return true
+	}
+	return !isRemote && samePath(a, b)
+}
+
+func hasGitBoundaryWithHost(host tools.Host, dir string) bool {
+	_, err := host.Stat(filepath.Join(dir, ".git"))
+	return err == nil
 }
 
 func agentsFileInDirWithHost(host tools.Host, dir string) string {

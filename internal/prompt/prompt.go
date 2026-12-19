@@ -114,6 +114,12 @@ type Options struct {
 	// one skill is discovered, so the prompt only asks the model to check skills
 	// when there are skills to check.
 	SkillsAvailable bool
+	// TaskEnabled reports whether the read-only research subagent tool (task)
+	// is registered in the active mode.
+	TaskEnabled bool
+	// CodeTaskEnabled reports whether the write-capable coding subagent tool
+	// (code_task) is registered in the active mode.
+	CodeTaskEnabled bool
 	// Environment is the session-start snapshot rendered as ## Environment;
 	// nil omits the section. It must stay byte-stable for the whole session:
 	// the system prompt is the cache prefix, so any change re-bills it.

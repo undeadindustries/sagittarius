@@ -400,3 +400,100 @@ func TestOpenSessionPartialFailureReleasesRuntimeAndLivenessLock(t *testing.T) {
 		t.Fatalf("liveness lock leaked after resume failure: Probe = %v, want ProbeFree", st)
 	}
 }
+
+func TestOpenSessionIsolatedAndSubagentsOverride(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("SAGITTARIUS_HOME", home)
+	t.Setenv("TEST_ISO_KEY", "secret")
+	withEmptyCredentials(t)
+
+	globalSagDir := filepath.Join(home, ".sagittarius")
+	userSkillDir := filepath.Join(globalSagDir, "skills", "personal-skill")
+	if err := os.MkdirAll(userSkillDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(globalSagDir, "AGENTS.md"), []byte("PERSONAL_GLOBAL_RULES\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(globalSagDir, "MEMORY.md"), []byte("- (2026-12-19) personal memory\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(userSkillDir, "SKILL.md"), []byte("---\nname: personal-skill\ndescription: personal\n---\nbody\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Global settings enable research + coding + reviewer by default.
+	settingsJSON := `{
+  "sagittarius": {
+    "subagents": {
+      "research": { "enabled": true },
+      "coding": { "enabled": true },
+      "reviewer": { "enabled": true }
+    }
+  },
+  "providers": {
+    "active": "local",
+    "custom": {
+      "local": {
+        "displayName": "Local",
+        "baseUrl": "http://127.0.0.1:9999/v1",
+        "apiKeyEnvVar": "TEST_ISO_KEY",
+        "wireFormat": "openai-chat",
+        "defaultModel": "qwen3-coder"
+      }
+    }
+  }
+}`
+	if err := os.WriteFile(filepath.Join(globalSagDir, "settings.json"), []byte(settingsJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "AGENTS.md"), []byte("BENCH_LOCAL_RULES\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Arm B override: coding=true, research=false, reviewer=false + Isolated=true.
+	sess, err := engine.OpenSession(context.Background(), engine.Options{
+		Root:      root,
+		SessionID: engine.NewSessionID(),
+		Isolated:  true,
+		SubagentsOverride: &engine.SubagentsOverride{
+			Research: new(false),
+			Coding:   new(true),
+			Reviewer: new(false),
+		},
+	})
+	if err != nil {
+		t.Fatalf("OpenSession(isolated + subagents): %v", err)
+	}
+	defer func() { _ = sess.Close() }()
+
+	loaded := sess.Runner.LoadedMemoryFiles()
+	wantAgents := filepath.Join(sess.Root, "AGENTS.md")
+	if len(loaded) != 1 || filepath.Clean(loaded[0]) != filepath.Clean(wantAgents) {
+		t.Fatalf("LoadedMemoryFiles = %#v, want only %s", loaded, wantAgents)
+	}
+	if len(sess.Runtime.Catalog.SkillManager().Skills()) != 0 {
+		t.Fatalf("expected personal global skills skipped in isolated mode, got %+v", sess.Runtime.Catalog.SkillManager().Skills())
+	}
+	if sess.Runtime.Catalog.ResearchSubagentsEnabled() {
+		t.Fatal("expected ResearchSubagentsEnabled == false under override")
+	}
+	if !sess.Runtime.Catalog.CodingSubagentsEnabled() {
+		t.Fatal("expected CodingSubagentsEnabled == true under override")
+	}
+	merged := sess.Runtime.Settings
+	if config.ReviewSubagentsEnabled(merged, nil) {
+		t.Fatal("expected ReviewSubagentsEnabled == false under Arm B override")
+	}
+	if config.SessionsAutoTitle(merged, nil) != config.AutoTitleOff {
+		t.Fatalf("SessionsAutoTitle = %q, want %q in isolated mode", config.SessionsAutoTitle(merged, nil), config.AutoTitleOff)
+	}
+	if config.UpdateAutoCheckEnabled(merged, nil) {
+		t.Fatal("expected UpdateAutoCheckEnabled == false in isolated mode")
+	}
+	// Global document must remain untouched in memory and on disk.
+	if !config.ResearchSubagentsEnabled(sess.Docs.Global, nil) || !config.ReviewSubagentsEnabled(sess.Docs.Global, nil) {
+		t.Fatal("SubagentsOverride mutated Docs.Global")
+	}
+}

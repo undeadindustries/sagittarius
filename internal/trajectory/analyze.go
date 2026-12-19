@@ -17,7 +17,42 @@ type Analysis struct {
 	TotalCost   float64         `json:"total_cost"`
 	Efficiency  EfficiencyStats `json:"efficiency"`
 	ToolHealth  ToolHealthStats `json:"tool_health"`
+	Subagents   *SubagentStats  `json:"subagents,omitempty"`
 	Findings    []Finding       `json:"findings"`
+}
+
+// SubagentClassStats summarizes execution and spend for one subagent class
+// (research, coding, reviewer, evaluator, etc.).
+type SubagentClassStats struct {
+	Runs            int     `json:"runs"`
+	Steps           int     `json:"steps"`
+	LLMCalls        int     `json:"llm_calls"`
+	TotalTokens     int     `json:"total_tokens"`
+	PromptTokens    int     `json:"prompt_tokens"`
+	CompTokens      int     `json:"completion_tokens"`
+	CachedTokens    int     `json:"cached_tokens"`
+	ReasoningTokens int     `json:"reasoning_tokens"`
+	CostUSD         float64 `json:"cost_usd"`
+	LeaseDenials    int     `json:"lease_denials,omitempty"`
+}
+
+// SubagentStats breaks down parent vs. subagent token/cost spend, delegation
+// adoption counts, batch review / fix activity, and pre-launch or lease denials.
+type SubagentStats struct {
+	ChildTrajectories   int                           `json:"child_trajectories"`
+	ParentTokens        int                           `json:"parent_tokens"`
+	ParentCostUSD       float64                       `json:"parent_cost_usd"`
+	ParentLLMCalls      int                           `json:"parent_llm_calls"`
+	SubagentTokens      int                           `json:"subagent_tokens"`
+	SubagentCostUSD     float64                       `json:"subagent_cost_usd"`
+	SubagentLLMCalls    int                           `json:"subagent_llm_calls"`
+	TaskCalls           int                           `json:"task_calls"`
+	CodeTaskCalls       int                           `json:"code_task_calls"`
+	ParallelCodeBatches int                           `json:"parallel_code_batches"`
+	BatchReviews        int                           `json:"batch_reviews"`
+	FixRuns             int                           `json:"fix_runs"`
+	Denials             map[string]int                `json:"denials,omitempty"`
+	ByClass             map[string]SubagentClassStats `json:"by_class,omitempty"`
 }
 
 type EfficiencyStats struct {
@@ -140,6 +175,12 @@ func Analyze(traj *Trajectory) *Analysis {
 	var truncEvents int
 	var prefixBreaks map[string]int
 
+	// Subagent adoption & denial trackers
+	var taskCalls int
+	var codeTaskCalls int
+	var parallelCodeBatches int
+	denials := make(map[string]int)
+
 	for _, step := range traj.Steps {
 		switch step.Source {
 		case StepSourceUser:
@@ -150,6 +191,17 @@ func Analyze(traj *Trajectory) *Analysis {
 			}
 			if strings.Contains(step.Message, "compaction") || strings.Contains(step.Message, "compression") {
 				compEvents++
+			}
+			if step.Extra != nil {
+				if evType, _ := step.Extra["event_type"].(string); evType == "subagent_denial" {
+					code := "unknown"
+					if evData, ok := step.Extra["event_data"].(map[string]any); ok {
+						if rc, _ := evData["reason_code"].(string); rc != "" {
+							code = rc
+						}
+					}
+					denials[code]++
+				}
 			}
 		case StepSourceAgent:
 			agentSteps++
@@ -186,10 +238,19 @@ func Analyze(traj *Trajectory) *Analysis {
 
 			// Tool loop detector within single step
 			seenInStep := make(map[toolSig]int)
+			codeTasksInStep := 0
 
 			for _, tc := range step.ToolCalls {
 				an.ToolHealth.TotalCalls++
 				an.ToolHealth.ToolCounts[tc.FunctionName]++
+
+				switch tc.FunctionName {
+				case "task":
+					taskCalls++
+				case "code_task":
+					codeTaskCalls++
+					codeTasksInStep++
+				}
 
 				argsJSON, err := json.Marshal(tc.Arguments)
 				if err != nil {
@@ -282,6 +343,10 @@ func Analyze(traj *Trajectory) *Analysis {
 				}
 			}
 
+			if codeTasksInStep >= 2 {
+				parallelCodeBatches++
+			}
+
 			for sig, count := range seenInStep {
 				if count > 1 {
 					an.Findings = append(an.Findings, Finding{
@@ -356,42 +421,169 @@ func Analyze(traj *Trajectory) *Analysis {
 		})
 	}
 
-	// Subagents
-	if len(traj.SubagentTrajectories) > 0 {
+	// Roll up subagent trajectories (including batch_review and batch_fix) so
+	// total tokens, cost, and LLM calls never make delegated runs look
+	// artificially cheap, while preserving parent vs. subagent breakdown.
+	parentTokens := promptTokens + compTokens
+	parentCost := totalCost
+	parentLLMCalls := llmCalls
+
+	var subPrompt, subComp, subCached, subReasoning, subLLMCalls int
+	var subCost float64
+	var childCount, batchReviews, fixRuns int
+	byClass := make(map[string]SubagentClassStats)
+
+	var walkSubagents func(children []Trajectory)
+	walkSubagents = func(children []Trajectory) {
+		for i := range children {
+			child := &children[i]
+			childCount++
+
+			class := subagentClassLabel(child)
+			parentCallID, _ := child.Agent.Extra["parent_call_id"].(string)
+			if strings.Contains(parentCallID, "#review-") {
+				batchReviews++
+			} else if strings.Contains(parentCallID, "#fix-") {
+				fixRuns++
+			}
+
+			cs := byClass[class]
+			cs.Runs++
+			cs.Steps += len(child.Steps)
+
+			for _, step := range child.Steps {
+				if step.Source != StepSourceAgent {
+					continue
+				}
+				calls := 1
+				if step.LLMCallCount != nil && *step.LLMCallCount > 0 {
+					calls = *step.LLMCallCount
+				}
+				cs.LLMCalls += calls
+				subLLMCalls += calls
+
+				if step.Metrics != nil {
+					if step.Metrics.PromptTokens != nil {
+						cs.PromptTokens += *step.Metrics.PromptTokens
+						subPrompt += *step.Metrics.PromptTokens
+					}
+					if step.Metrics.CompletionTokens != nil {
+						cs.CompTokens += *step.Metrics.CompletionTokens
+						subComp += *step.Metrics.CompletionTokens
+					}
+					if step.Metrics.CachedTokens != nil {
+						cs.CachedTokens += *step.Metrics.CachedTokens
+						subCached += *step.Metrics.CachedTokens
+					}
+					rt := extraInt(step.Metrics.Extra, "reasoning_tokens")
+					cs.ReasoningTokens += rt
+					subReasoning += rt
+					if step.Metrics.CostUSD != nil {
+						cs.CostUSD += *step.Metrics.CostUSD
+						subCost += *step.Metrics.CostUSD
+					}
+				}
+				if step.Observation != nil {
+					for _, res := range step.Observation.Results {
+						if code, _ := res.Extra["code"].(string); code == "LEASE_DENIED" {
+							cs.LeaseDenials++
+							denials["lease_denied"]++
+						}
+					}
+				}
+			}
+			cs.TotalTokens = cs.PromptTokens + cs.CompTokens
+			byClass[class] = cs
+
+			if len(child.SubagentTrajectories) > 0 {
+				walkSubagents(child.SubagentTrajectories)
+			}
+		}
+	}
+	walkSubagents(traj.SubagentTrajectories)
+
+	allPrompt := promptTokens + subPrompt
+	allComp := compTokens + subComp
+	allCached := cachedTokens + subCached
+	allReasoning := reasoningTokens + subReasoning
+	allCost := totalCost + subCost
+	allLLMCalls := parentLLMCalls + subLLMCalls
+	allTokens := allPrompt + allComp
+	subTokens := subPrompt + subComp
+
+	if childCount > 0 || taskCalls > 0 || codeTaskCalls > 0 || len(denials) > 0 {
+		stats := &SubagentStats{
+			ChildTrajectories:   childCount,
+			ParentTokens:        parentTokens,
+			ParentCostUSD:       parentCost,
+			ParentLLMCalls:      parentLLMCalls,
+			SubagentTokens:      subTokens,
+			SubagentCostUSD:     subCost,
+			SubagentLLMCalls:    subLLMCalls,
+			TaskCalls:           taskCalls,
+			CodeTaskCalls:       codeTaskCalls,
+			ParallelCodeBatches: parallelCodeBatches,
+			BatchReviews:        batchReviews,
+			FixRuns:             fixRuns,
+		}
+		if len(denials) > 0 {
+			stats.Denials = denials
+		}
+		if len(byClass) > 0 {
+			stats.ByClass = byClass
+		}
+		an.Subagents = stats
+	}
+
+	if childCount > 0 {
+		sharePct := 0.0
+		if allTokens > 0 {
+			sharePct = float64(subTokens) * 100 / float64(allTokens)
+		}
 		an.Findings = append(an.Findings, Finding{
 			Category: "subagents",
 			Severity: SeverityInfo,
 			Title:    "Subagent delegations utilized",
-			Detail:   fmt.Sprintf("%d child subagent trajectories recorded.", len(traj.SubagentTrajectories)),
-			Remedy:   "Monitor subagent token share and failure rates.",
+			Detail: fmt.Sprintf("%d child subagent trajectories recorded (%d subagent tokens, %.1f%% of %d total tokens; $%.4f subagent cost).",
+				childCount, subTokens, sharePct, allTokens, subCost),
+			Remedy: "Compare parent vs. subagent token share, batch reviews, and gate denials across benchmark arms.",
+		})
+	}
+	if len(denials) > 0 {
+		an.Findings = append(an.Findings, Finding{
+			Category: "subagents",
+			Severity: SeverityWarning,
+			Title:    "Subagent delegation or lease denials observed",
+			Detail:   fmt.Sprintf("Subagent gate denials recorded: %s.", formatCountMap(denials)),
+			Remedy:   "Inspect lease boundaries, shared contracts on parallel code_task batches, and delegation prompts.",
 		})
 	}
 
-	// Calculate final efficiency stats
+	// Calculate final efficiency stats (parent + subagents combined).
 	an.Efficiency = EfficiencyStats{
 		UserTurns:       userTurns,
 		AgentSteps:      agentSteps,
-		LLMCalls:        llmCalls,
-		TotalTokens:     promptTokens + compTokens,
-		PromptTokens:    promptTokens,
-		CompTokens:      compTokens,
-		CachedTokens:    cachedTokens,
-		ReasoningTokens: reasoningTokens,
-		TotalCostUSD:    totalCost,
+		LLMCalls:        allLLMCalls,
+		TotalTokens:     allTokens,
+		PromptTokens:    allPrompt,
+		CompTokens:      allComp,
+		CachedTokens:    allCached,
+		ReasoningTokens: allReasoning,
+		TotalCostUSD:    allCost,
 		PrefixBreaks:    prefixBreaks,
 	}
 	if userTurns > 0 {
 		an.Efficiency.StepsPerTurn = float64(agentSteps) / float64(userTurns)
 	}
-	if (promptTokens + cachedTokens) > 0 {
-		an.Efficiency.CacheHitRatio = float64(cachedTokens) / float64(promptTokens+cachedTokens)
+	if (allPrompt + allCached) > 0 {
+		an.Efficiency.CacheHitRatio = float64(allCached) / float64(allPrompt+allCached)
 	}
 	if an.ToolHealth.TotalCalls > 0 {
 		an.ToolHealth.FailureRate = float64(an.ToolHealth.FailedCalls) / float64(an.ToolHealth.TotalCalls)
 	}
 
 	an.TotalTokens = an.Efficiency.TotalTokens
-	an.TotalCost = totalCost
+	an.TotalCost = allCost
 
 	// Sort findings by severity
 	sort.SliceStable(an.Findings, func(i, j int) bool {
@@ -442,6 +634,29 @@ func Compare(a, b *Analysis) string {
 	printRow("Tool Calls", float64(a.ToolHealth.TotalCalls), float64(b.ToolHealth.TotalCalls), "%.0f", false)
 	printRow("Tool Failures", float64(a.ToolHealth.FailedCalls), float64(b.ToolHealth.FailedCalls), "%.0f", false)
 	printRow("Tool Failure Rate", a.ToolHealth.FailureRate*100, b.ToolHealth.FailureRate*100, "%.1f%%", false)
+	if a.Subagents != nil || b.Subagents != nil {
+		subCount := func(an *Analysis) float64 {
+			if an.Subagents == nil {
+				return 0
+			}
+			return float64(an.Subagents.ChildTrajectories)
+		}
+		subTok := func(an *Analysis) float64 {
+			if an.Subagents == nil {
+				return 0
+			}
+			return float64(an.Subagents.SubagentTokens)
+		}
+		subCost := func(an *Analysis) float64 {
+			if an.Subagents == nil {
+				return 0
+			}
+			return an.Subagents.SubagentCostUSD
+		}
+		printRow("Subagent Runs", subCount(a), subCount(b), "%.0f", false)
+		printRow("Subagent Tokens", subTok(a), subTok(b), "%.0f", false)
+		printRow("Subagent Cost ($)", subCost(a), subCost(b), "$%.4f", false)
+	}
 
 	fmt.Fprintf(&sb, "\nFindings count: %s has %d findings, %s has %d findings.\n",
 		a.SessionID, len(a.Findings), b.SessionID, len(b.Findings))
@@ -474,6 +689,27 @@ func RenderText(an *Analysis) string {
 	}
 	fmt.Fprintf(&sb, "Tool Calls: %d (Success: %d, Failed: %d, Failure Rate: %.1f%%)\n",
 		an.ToolHealth.TotalCalls, an.ToolHealth.SuccessCalls, an.ToolHealth.FailedCalls, an.ToolHealth.FailureRate*100)
+	if sa := an.Subagents; sa != nil {
+		fmt.Fprintf(&sb, "Subagents: %d runs (task: %d, code_task: %d, parallel batches: %d, reviews: %d, fixes: %d)\n",
+			sa.ChildTrajectories, sa.TaskCalls, sa.CodeTaskCalls, sa.ParallelCodeBatches, sa.BatchReviews, sa.FixRuns)
+		fmt.Fprintf(&sb, "  Spend Split: Parent %d tokens ($%.4f, %d LLM calls) | Subagents %d tokens ($%.4f, %d LLM calls)\n",
+			sa.ParentTokens, sa.ParentCostUSD, sa.ParentLLMCalls, sa.SubagentTokens, sa.SubagentCostUSD, sa.SubagentLLMCalls)
+		if len(sa.ByClass) > 0 {
+			classes := make([]string, 0, len(sa.ByClass))
+			for cls := range sa.ByClass {
+				classes = append(classes, cls)
+			}
+			sort.Strings(classes)
+			for _, cls := range classes {
+				cs := sa.ByClass[cls]
+				fmt.Fprintf(&sb, "  - %s: %d runs, %d LLM calls, %d tokens ($%.4f)\n",
+					cls, cs.Runs, cs.LLMCalls, cs.TotalTokens, cs.CostUSD)
+			}
+		}
+		if len(sa.Denials) > 0 {
+			fmt.Fprintf(&sb, "  Denials: %s\n", formatCountMap(sa.Denials))
+		}
+	}
 
 	if len(an.Findings) > 0 {
 		fmt.Fprintf(&sb, "\nFindings (%d):\n", len(an.Findings))
@@ -486,4 +722,30 @@ func RenderText(an *Analysis) string {
 	}
 
 	return sb.String()
+}
+
+func subagentClassLabel(child *Trajectory) string {
+	if child == nil || child.Agent.Extra == nil {
+		return "subagent"
+	}
+	if cls, _ := child.Agent.Extra["subagent_class"].(string); cls != "" {
+		return cls
+	}
+	if kind, _ := child.Agent.Extra["kind"].(string); kind != "" {
+		return kind
+	}
+	return "subagent"
+}
+
+func formatCountMap(m map[string]int) string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	parts := make([]string, 0, len(keys))
+	for _, k := range keys {
+		parts = append(parts, fmt.Sprintf("%s=%d", k, m[k]))
+	}
+	return strings.Join(parts, ", ")
 }

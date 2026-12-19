@@ -67,6 +67,11 @@ type Scheduler struct {
 	// for the child's lifetime (per-child cancel, AD-154). Nil disables it.
 	subagentCancelRegistry func(callID string, cancel context.CancelCauseFunc) (unregister func())
 
+	// subagentDenialObserver records pre-launch subagent batch gate denials
+	// (lease_conflict, contract_conflict, prompt_placeholder) for trajectory
+	// telemetry. Nil disables observation.
+	subagentDenialObserver SubagentDenialObserver
+
 	// shellStdinRegistry publishes an in-flight interactive shell tool's PTYStdin
 	// handle so the UI can route keystrokes into it. Nil disables it.
 	shellStdinRegistry func(callID string, stdin *PTYStdin) (unregister func())
@@ -85,6 +90,29 @@ type Scheduler struct {
 	// and immediately denies any other confirmation-requiring tool call with
 	// this reason instead of waiting on an interactive approval prompt.
 	autoDenyConfirmReason string
+}
+
+// Canonical reason codes reported by SubagentDenialObserver and subagent
+// attempt gates in session/ATIF telemetry.
+const (
+	SubagentDenialLeaseConflict     = "lease_conflict"
+	SubagentDenialContractConflict  = "contract_conflict"
+	SubagentDenialPromptPlaceholder = "prompt_placeholder"
+	SubagentDenialMaxAttempts       = "max_attempts"
+)
+
+// SubagentDenialObserver is notified once per rejected subagent batch when a
+// pre-launch gate (overlapping leases, missing/mismatched contract, or
+// placeholder prompt) denies the batch before any child starts.
+type SubagentDenialObserver func(call provider.ToolCall, reasonCode, detail string)
+
+// WithSubagentDenialObserver installs an observer for pre-launch subagent batch
+// denials so session transcripts and ATIF analyzers can distinguish gate
+// failures without scraping error prose.
+func WithSubagentDenialObserver(fn SubagentDenialObserver) SchedulerOption {
+	return func(s *Scheduler) {
+		s.subagentDenialObserver = fn
+	}
 }
 
 // BeforeToolHookFunc is called before executing a tool.
@@ -263,9 +291,12 @@ func (s *Scheduler) Execute(
 	// Parallel coders must also carry one identical design contract: siblings
 	// cannot see each other's work, so a decision that crosses a file boundary
 	// has to arrive as the same text in every charter.
+	conflictCode := ""
 	conflict := leaseConflict(calls)
-	if conflict == "" {
-		conflict = contractConflict(calls)
+	if conflict != "" {
+		conflictCode = SubagentDenialLeaseConflict
+	} else if conflict = contractConflict(calls); conflict != "" {
+		conflictCode = SubagentDenialContractConflict
 	}
 	// A delegation prompt that is a placeholder or carries an unexpanded
 	// template marker can only waste tokens: the child cannot resolve it.
@@ -280,6 +311,7 @@ func (s *Scheduler) Execute(
 	// out the user is away, so the remaining calls fail fast with
 	// ErrCodeApprovalTimeout instead of each waiting out its own prompt.
 	var approvalTimedOut atomic.Bool
+	recordedDenialCode := ""
 
 	for i, call := range calls {
 		i, call := i, call
@@ -287,10 +319,18 @@ func (s *Scheduler) Execute(
 			continue
 		}
 		deny := promptProblem
-		if deny == "" && conflict != "" && canonicalToolName(call.Name) == CodeTaskToolName {
+		denyCode := ""
+		if deny != "" {
+			denyCode = SubagentDenialPromptPlaceholder
+		} else if conflict != "" && canonicalToolName(call.Name) == CodeTaskToolName {
 			deny = conflict
+			denyCode = conflictCode
 		}
 		if deny != "" {
+			if s.subagentDenialObserver != nil && recordedDenialCode != denyCode {
+				recordedDenialCode = denyCode
+				s.subagentDenialObserver(call, denyCode, deny)
+			}
 			emit(ui.StreamEvent{
 				Type: ui.StreamToolResult, ToolName: call.Name, ToolCallID: call.ID,
 				Text: deny, IsError: true,
@@ -924,15 +964,15 @@ func (s *Scheduler) leaseAllow(name string, args map[string]any) (ErrorCode, str
 			if tool, ok := s.registry.Lookup(name); ok && toolIsReadOnly(tool) {
 				return "", "", true
 			}
-			return ErrCodeModeRestriction, fmt.Sprintf(
+			return ErrCodeLeaseDenied, fmt.Sprintf(
 				"subagent: MCP tool %q is not available because its effects cannot be bounded by a write lease; report what you need instead", name), false
 		}
 		if c == SaveMemoryToolName {
-			return ErrCodeModeRestriction, fmt.Sprintf(
+			return ErrCodeLeaseDenied, fmt.Sprintf(
 				"subagent: tool %q is not available because its effects cannot be bounded by a write lease; report what you need instead", name), false
 		}
 		if c == ProjectChecksToolName && projectChecksFixRequested(args) {
-			return ErrCodeModeRestriction, "subagent: run_project_checks fix mode is not available because formatter/fix mutations cannot be bounded by a write lease; run check-only (fix=false) or have the parent run checks with fix", false
+			return ErrCodeLeaseDenied, "subagent: run_project_checks fix mode is not available because formatter/fix mutations cannot be bounded by a write lease; run check-only (fix=false) or have the parent run checks with fix", false
 		}
 		return "", "", true
 	}
@@ -941,7 +981,7 @@ func (s *Scheduler) leaseAllow(name string, args map[string]any) (ErrorCode, str
 		return ErrCodeInvalidArgs, err.Error(), false
 	}
 	if s.workspace == nil {
-		return ErrCodeModeRestriction, "write lease: no workspace is configured, so no path can be verified against the lease", false
+		return ErrCodeLeaseDenied, "write lease: no workspace is configured, so no path can be verified against the lease", false
 	}
 	// A path that will not resolve inside the workspace is outside the lease by
 	// definition; reporting it as a lease denial keeps one message for one rule.
@@ -950,7 +990,7 @@ func (s *Scheduler) leaseAllow(name string, args map[string]any) (ErrorCode, str
 		rel = raw
 	}
 	if err != nil || !s.lease.Allows(rel) {
-		return ErrCodeModeRestriction, fmt.Sprintf(
+		return ErrCodeLeaseDenied, fmt.Sprintf(
 			"write lease: %s is outside this subagent's lease (%s). "+
 				"Do not work around this — report the change the parent needs to make and stop.",
 			rel, s.lease), false

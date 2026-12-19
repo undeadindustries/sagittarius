@@ -13,11 +13,12 @@ import (
 )
 
 type taskTool struct {
-	runner *Runner
+	runner        *Runner
+	scriptEnabled bool
 }
 
-func newTaskTool(r *Runner) tools.Tool {
-	return &taskTool{runner: r}
+func newTaskTool(r *Runner, scriptEnabled bool) tools.Tool {
+	return &taskTool{runner: r, scriptEnabled: scriptEnabled}
 }
 
 func callIDFromArgs(args map[string]any) string {
@@ -33,7 +34,11 @@ func callIDFromArgs(args map[string]any) string {
 func (t *taskTool) Name() string { return tools.TaskToolName }
 
 func (t *taskTool) Description() string {
-	return "Launch a new read-only agent to handle research, analysis, or codebase exploration autonomously. Use this to isolate context and prevent large searches or file reads from polluting your own context window. When run_script is available, prefer it for multi-step read-only research (grep, read, list) that does not need a nested agent — it collapses those calls into one turn."
+	base := "Launch a read-only research subagent to explore the codebase, trace cross-module behavior, or analyze many files autonomously. Use it as a context firewall so large searches and file reads do not pollute your own context window."
+	if t.scriptEnabled {
+		return base + " For small mechanical lookups (2–5 targeted grep/read/list calls whose output is compact), `run_script` collapses them into one turn without spawning a child agent."
+	}
+	return base
 }
 
 func (t *taskTool) Declaration() provider.ToolDeclaration {
@@ -88,8 +93,10 @@ func (t *taskTool) ExecuteStream(ctx context.Context, args map[string]any, sink 
 	if err != nil {
 		if t.runner.sessionRecorder != nil {
 			t.runner.sessionRecorder.RecordEvent("subagent_denial", map[string]any{
+				"tool":        tools.TaskToolName,
 				"class":       "research",
 				"description": desc,
+				"reason_code": tools.SubagentDenialMaxAttempts,
 				"reason":      err.Error(),
 			})
 		}

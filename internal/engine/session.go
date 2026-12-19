@@ -106,6 +106,22 @@ type Options struct {
 	// pre-seeded session grants execute without prompting, while calls that
 	// would require interactive confirmation are auto-denied.
 	AutoDenyConfirmations bool
+	// Isolated enables benchmark clean-room mode: keeps configured providers and
+	// credentials while skipping global/ancestor AGENTS.md, all MEMORY.md files,
+	// user-global skills, global MCP servers, global hooks, auto-title, and
+	// update checks.
+	Isolated bool
+	// SubagentsOverride applies per-session in-memory subagent class toggles
+	// (research, coding, reviewer) without mutating settings.json on disk.
+	SubagentsOverride *SubagentsOverride
+}
+
+// SubagentsOverride specifies in-memory enablement overrides for one session's
+// subagent classes. Non-nil pointers override the merged settings snapshot.
+type SubagentsOverride struct {
+	Research *bool
+	Coding   *bool
+	Reviewer *bool
 }
 
 // Session bundles a constructed Runner, Runtime, and settings Documents for one
@@ -369,7 +385,7 @@ func OpenSession(ctx context.Context, opts Options) (*Session, error) {
 		}
 	}
 
-	settings := docs.Merged()
+	settings := applySessionSettingsOverrides(docs.Merged(), opts.Isolated, opts.SubagentsOverride)
 
 	// Resolve the initial mode and any --model / mode-provider override before
 	// checking NeedsProviderSetup, so -m <provider>/<model> targeting a
@@ -468,6 +484,7 @@ func OpenSession(ctx context.Context, opts Options) (*Session, error) {
 		ScratchpadEnabled:        config.ScratchpadEnabled(settings, nil),
 		SkillsEnabled:            &skillsEnabled,
 		DeferMCP:                 opts.DeferWarmup,
+		Isolated:                 opts.Isolated,
 	})
 	if err != nil {
 		releaseDocs()
@@ -631,7 +648,7 @@ func OpenSession(ctx context.Context, opts Options) (*Session, error) {
 		HostExec:     agent.NewHostHookExec(host),
 	})
 	var globalHooks, projectHooks *config.HooksConfig
-	if docs.Global != nil {
+	if !opts.Isolated && docs.Global != nil {
 		globalHooks = docs.Global.GetHooks()
 	}
 	if docs.Project != nil {
@@ -672,6 +689,7 @@ func OpenSession(ctx context.Context, opts Options) (*Session, error) {
 		ScriptToolEnabled:     config.ScriptToolEnabled(settings, nil),
 		SideQuestion:          initialSideQuestion,
 		AutoDenyConfirmations: opts.AutoDenyConfirmations,
+		Isolated:              opts.Isolated,
 	}
 	if verboseLog != nil {
 		runnerCfg.VerboseLog = verboseLog
@@ -855,6 +873,74 @@ func ResolveBoundaryAndSnapshotsWithWorkspace(merged *config.Settings, projectRo
 // from merged settings.
 func ResolveSymbolsFlags(merged *config.Settings) (enabled, preferGopls bool) {
 	return config.SymbolsEnabled(merged, nil), config.SymbolsPreferGopls(merged, nil)
+}
+
+// applySessionSettingsOverrides clones only the touched Sagittarius settings
+// structs in memory so per-invocation --isolated / --subagents flags never
+// mutate shared GlobalStore/ProjectStore documents or touch settings.json.
+func applySessionSettingsOverrides(base *config.Settings, isolated bool, sub *SubagentsOverride) *config.Settings {
+	if !isolated && sub == nil {
+		return base
+	}
+	var cloned config.Settings
+	if base != nil {
+		cloned = *base
+	}
+	var sag config.SagittariusSettings
+	if cloned.Sagittarius != nil {
+		sag = *cloned.Sagittarius
+	}
+	cloned.Sagittarius = &sag
+
+	if isolated {
+		var sess config.SagittariusSessionsConfig
+		if sag.Sessions != nil {
+			sess = *sag.Sessions
+		}
+		sess.AutoTitle = new(string(config.AutoTitleOff))
+		sag.Sessions = &sess
+
+		var upd config.SagittariusUpdateConfig
+		if sag.Update != nil {
+			upd = *sag.Update
+		}
+		upd.AutoCheck = new(false)
+		sag.Update = &upd
+	}
+
+	if sub != nil {
+		var sa config.SagittariusSubagents
+		if sag.Subagents != nil {
+			sa = *sag.Subagents
+		}
+		if sub.Research != nil {
+			var r config.SagittariusSubagentClass
+			if sa.Research != nil {
+				r = *sa.Research
+			}
+			r.Enabled = new(*sub.Research)
+			sa.Research = &r
+		}
+		if sub.Coding != nil {
+			var c config.SagittariusSubagentClass
+			if sa.Coding != nil {
+				c = *sa.Coding
+			}
+			c.Enabled = new(*sub.Coding)
+			sa.Coding = &c
+		}
+		if sub.Reviewer != nil {
+			var rev config.SagittariusSubagentClass
+			if sa.Reviewer != nil {
+				rev = *sa.Reviewer
+			}
+			rev.Enabled = new(*sub.Reviewer)
+			sa.Reviewer = &rev
+		}
+		sag.Subagents = &sa
+	}
+
+	return &cloned
 }
 
 // ResolveWebFlags returns the google_web_search and web_fetch registration

@@ -3940,7 +3940,9 @@ func (r *Runner) SetRegistry(registry *tools.Registry) {
 	registerSubagentTools(r, registry, r.settingsSnapshot())
 	registerWorkingMemoryTools(r, registry, r.settingsSnapshot())
 	registerWaitUntilTool(r, registry)
-	registry.Register(newSaveMemoryTool(r))
+	if !r.isolated {
+		registry.Register(newSaveMemoryTool(r))
+	}
 
 	r.regMu.Lock()
 	r.mergeSchedulerGrantsLocked()
