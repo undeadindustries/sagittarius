@@ -1042,15 +1042,15 @@ func hasConnectionFields(inst *ProviderInstanceConfig) bool {
 // provider block. An undecodable block is dropped: endpoint resolution cannot
 // read it either, and passing it through would skip the check.
 func stripProjectConnectionRaw(providerID string, raw json.RawMessage) (json.RawMessage, bool) {
-	var inst ProviderInstanceConfig
-	if err := json.Unmarshal(raw, &inst); err != nil {
+	inst, err := decodeConfigFragment[ProviderInstanceConfig](raw)
+	if err != nil {
 		slog.Warn("ignoring undecodable project provider block", "provider", providerID, "error", err)
 		return nil, false
 	}
-	if !hasConnectionFields(&inst) {
+	if !hasConnectionFields(inst) {
 		return raw, true
 	}
-	out, err := json.Marshal(stripProjectConnection(providerID, &inst))
+	out, err := encodeConfigFragment(stripProjectConnection(providerID, inst))
 	if err != nil {
 		slog.Warn("ignoring project provider block", "provider", providerID, "error", err)
 		return nil, false
@@ -1096,14 +1096,15 @@ func mergeProvidersExtra(global, project map[string]json.RawMessage) map[string]
 // mergeProviderInstanceRaw overlays a project provider instance block onto a
 // global one, both still encoded as raw JSON.
 func mergeProviderInstanceRaw(gRaw, pRaw json.RawMessage) (json.RawMessage, error) {
-	var gInst, pInst ProviderInstanceConfig
-	if err := json.Unmarshal(gRaw, &gInst); err != nil {
+	gInst, err := decodeConfigFragment[ProviderInstanceConfig](gRaw)
+	if err != nil {
 		return nil, fmt.Errorf("decode global block: %w", err)
 	}
-	if err := json.Unmarshal(pRaw, &pInst); err != nil {
+	pInst, err := decodeConfigFragment[ProviderInstanceConfig](pRaw)
+	if err != nil {
 		return nil, fmt.Errorf("decode project block: %w", err)
 	}
-	mRaw, err := json.Marshal(mergeProviderInstance(&gInst, &pInst))
+	mRaw, err := encodeConfigFragment(mergeProviderInstance(gInst, pInst))
 	if err != nil {
 		return nil, fmt.Errorf("encode merged block: %w", err)
 	}
@@ -1270,6 +1271,7 @@ func mergeSagittarius(global, project *SagittariusSettings) *SagittariusSettings
 	// EditorLSP is project-overridable so one workspace can opt out of
 	// editor language servers while the global default stays on.
 	merged.EditorLSP = mergeEditorLSPSettings(global.EditorLSP, project.EditorLSP)
+	merged.Extra = mergeRaw(global.Extra, project.Extra)
 	return &merged
 }
 
@@ -1373,11 +1375,23 @@ func mergeSubagents(global, project *SagittariusSubagents) *SagittariusSubagents
 	merged.Enabled = overlayPtr(global.Enabled, project.Enabled)
 	merged.Research = mergeSubagentClass(global.Research, project.Research)
 	merged.Coding = mergeSubagentClass(global.Coding, project.Coding)
+	merged.Reviewer = mergeSubagentClass(global.Reviewer, project.Reviewer)
+	merged.MaxAttempts = overlayPtr(global.MaxAttempts, project.MaxAttempts)
+	merged.MaxConcurrent = overlayPtr(global.MaxConcurrent, project.MaxConcurrent)
 	if project.Default.Model != "" {
-		merged.Default = project.Default
+		merged.Default.Provider = project.Default.Provider
+		merged.Default.Model = project.Default.Model
 	}
+	merged.Default.Extra = mergeRaw(global.Default.Extra, project.Default.Extra)
 	if len(project.Named) > 0 {
-		merged.Named = project.Named
+		named := make(map[string]SagittariusSubagentConfig, len(global.Named)+len(project.Named))
+		for k, v := range global.Named {
+			named[k] = v
+		}
+		for k, v := range project.Named {
+			named[k] = v
+		}
+		merged.Named = named
 	}
 	return &merged
 }
@@ -1391,7 +1405,12 @@ func mergeSubagentClass(global, project *SagittariusSubagentClass) *SagittariusS
 	}
 	merged := *global
 	merged.Enabled = overlayPtr(global.Enabled, project.Enabled)
-	merged.Model = overlayStr(global.Model, project.Model)
+	if project.Model != "" {
+		merged.Provider = project.Provider
+		merged.Model = project.Model
+	}
+	merged.MaxFixRounds = overlayPtr(global.MaxFixRounds, project.MaxFixRounds)
+	merged.Extra = mergeRaw(global.Extra, project.Extra)
 	return &merged
 }
 
@@ -1404,6 +1423,7 @@ func mergeMCPConfig(global, project *SagittariusMCPConfig) *SagittariusMCPConfig
 	}
 	merged := *global
 	merged.PruneToolSchemas = overlayPtr(global.PruneToolSchemas, project.PruneToolSchemas)
+	merged.Extra = mergeRaw(global.Extra, project.Extra)
 	return &merged
 }
 
@@ -1419,6 +1439,7 @@ func mergeModes(global, project *SagittariusModes) *SagittariusModes {
 	merged.Plan = mergeModeConfig(global.Plan, project.Plan)
 	merged.Ask = mergeModeConfig(global.Ask, project.Ask)
 	merged.Debug = mergeModeConfig(global.Debug, project.Debug)
+	merged.Extra = mergeRaw(global.Extra, project.Extra)
 	return &merged
 }
 
@@ -1433,6 +1454,7 @@ func mergeModeConfig(global, project *SagittariusModeConfig) *SagittariusModeCon
 	merged.Model = overlayStr(global.Model, project.Model)
 	merged.Provider = overlayStr(global.Provider, project.Provider)
 	merged.SystemPromptSuffix = overlayStr(global.SystemPromptSuffix, project.SystemPromptSuffix)
+	merged.Extra = mergeRaw(global.Extra, project.Extra)
 	return &merged
 }
 
@@ -1453,6 +1475,7 @@ func mergeSystemPromptConfig(global, project *SagittariusSystemPromptConfig) *Sa
 		merged.Personality = project.Personality
 		merged.Variant = project.Variant
 	}
+	merged.Extra = mergeRaw(global.Extra, project.Extra)
 	return &merged
 }
 
@@ -1466,6 +1489,7 @@ func mergeSnapshotConfig(global, project *SagittariusSnapshotConfig) *Sagittariu
 	merged := *global
 	merged.Enabled = overlayPtr(global.Enabled, project.Enabled)
 	merged.MaxFileBytes = overlayPtr(global.MaxFileBytes, project.MaxFileBytes)
+	merged.Extra = mergeRaw(global.Extra, project.Extra)
 	return &merged
 }
 
@@ -1484,6 +1508,7 @@ func mergeVerifyConfig(global, project *SagittariusVerifyConfig) *SagittariusVer
 	merged.AutoCheckTimeoutSeconds = overlayPtr(global.AutoCheckTimeoutSeconds, project.AutoCheckTimeoutSeconds)
 	merged.RepoLocalTools = overlayPtr(global.RepoLocalTools, project.RepoLocalTools)
 	merged.EditLoopThreshold = overlayPtr(global.EditLoopThreshold, project.EditLoopThreshold)
+	merged.Extra = mergeRaw(global.Extra, project.Extra)
 	return &merged
 }
 
@@ -1509,6 +1534,7 @@ func mergeEditConfig(global, project *SagittariusEditConfig) *SagittariusEditCon
 	}
 	merged := *global
 	merged.Enabled = overlayPtr(global.Enabled, project.Enabled)
+	merged.Extra = mergeRaw(global.Extra, project.Extra)
 	return &merged
 }
 
@@ -1597,6 +1623,7 @@ func mergeSymbolsConfig(global, project *SagittariusSymbolsConfig) *SagittariusS
 	merged := *global
 	merged.Enabled = overlayPtr(global.Enabled, project.Enabled)
 	merged.PreferGopls = overlayPtr(global.PreferGopls, project.PreferGopls)
+	merged.Extra = mergeRaw(global.Extra, project.Extra)
 	return &merged
 }
 
@@ -1614,6 +1641,7 @@ func mergeSecurity(global, project *SecuritySettings) *SecuritySettings {
 		} else {
 			pb := *global.ProjectBoundary
 			pb.Enforce = overlayPtr(global.ProjectBoundary.Enforce, project.ProjectBoundary.Enforce)
+			pb.Extra = mergeRaw(global.ProjectBoundary.Extra, project.ProjectBoundary.Extra)
 			merged.ProjectBoundary = &pb
 		}
 	}

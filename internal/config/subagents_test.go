@@ -7,7 +7,7 @@ import (
 func TestSubagentsConfig(t *testing.T) {
 	// 1. Valid enabled
 	raw := []byte(`{"enabled": true}`)
-	s, err := unmarshalSubagents(raw)
+	s, err := decodeConfigFragment[SagittariusSubagents](raw)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -16,7 +16,7 @@ func TestSubagentsConfig(t *testing.T) {
 	}
 
 	// Round trip
-	b, err := marshalSubagents(s)
+	b, err := encodeConfigFragment(s)
 	if err != nil {
 		t.Fatalf("unexpected error marshaling: %v", err)
 	}
@@ -26,7 +26,7 @@ func TestSubagentsConfig(t *testing.T) {
 
 	// 2. Default and named
 	raw2 := []byte(`{"default": {"model": "foo"}, "researcher": {"model": "bar"}}`)
-	s2, err := unmarshalSubagents(raw2)
+	s2, err := decodeConfigFragment[SagittariusSubagents](raw2)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -39,7 +39,7 @@ func TestSubagentsConfig(t *testing.T) {
 
 	// 3. Invalid enabled (wrong type)
 	raw3 := []byte(`{"enabled": {"not": "a bool"}}`)
-	_, err = unmarshalSubagents(raw3)
+	_, err = decodeConfigFragment[SagittariusSubagents](raw3)
 	if err == nil {
 		t.Errorf("expected error decoding invalid enabled")
 	}
@@ -52,7 +52,7 @@ func TestSubagentClassesDoNotLeakIntoNamed(t *testing.T) {
 	t.Parallel()
 
 	raw := []byte(`{"research":{"enabled":true},"coding":{"enabled":true,"model":"qwen"},"investigator":{"model":"bar"}}`)
-	s, err := unmarshalSubagents(raw)
+	s, err := decodeConfigFragment[SagittariusSubagents](raw)
 	if err != nil {
 		t.Fatalf("unmarshal: %v", err)
 	}
@@ -72,11 +72,11 @@ func TestSubagentClassesDoNotLeakIntoNamed(t *testing.T) {
 		t.Error("arbitrary named entries must still round-trip")
 	}
 
-	b, err := marshalSubagents(s)
+	b, err := encodeConfigFragment(s)
 	if err != nil {
 		t.Fatalf("marshal: %v", err)
 	}
-	again, err := unmarshalSubagents(b)
+	again, err := decodeConfigFragment[SagittariusSubagents](b)
 	if err != nil {
 		t.Fatalf("re-unmarshal: %v", err)
 	}
@@ -250,7 +250,7 @@ func TestSubagentProviderRoundTrip(t *testing.T) {
 	t.Parallel()
 
 	raw := []byte(`{"default":{"provider":"cloud","model":"opus"},"research":{"provider":"local","model":"qwen"},"reviewer":{"enabled":true,"provider":"local","model":"gemma"}}`)
-	s, err := unmarshalSubagents(raw)
+	s, err := decodeConfigFragment[SagittariusSubagents](raw)
 	if err != nil {
 		t.Fatalf("unmarshal: %v", err)
 	}
@@ -266,11 +266,11 @@ func TestSubagentProviderRoundTrip(t *testing.T) {
 	if _, ok := s.Named["reviewer"]; ok {
 		t.Error("reviewer leaked into Named")
 	}
-	b, err := marshalSubagents(s)
+	b, err := encodeConfigFragment(s)
 	if err != nil {
 		t.Fatalf("marshal: %v", err)
 	}
-	again, err := unmarshalSubagents(b)
+	again, err := decodeConfigFragment[SagittariusSubagents](b)
 	if err != nil {
 		t.Fatalf("re-unmarshal: %v", err)
 	}
@@ -378,18 +378,18 @@ func TestSubagentMaxFixRoundsRoundTrip(t *testing.T) {
 	t.Parallel()
 
 	raw := []byte(`{"reviewer":{"enabled":true,"maxFixRounds":2}}`)
-	s, err := unmarshalSubagents(raw)
+	s, err := decodeConfigFragment[SagittariusSubagents](raw)
 	if err != nil {
 		t.Fatalf("unmarshal: %v", err)
 	}
 	if s.Reviewer == nil || s.Reviewer.MaxFixRounds == nil || *s.Reviewer.MaxFixRounds != 2 {
 		t.Fatalf("reviewer.maxFixRounds = %+v, want 2", s.Reviewer)
 	}
-	b, err := marshalSubagents(s)
+	b, err := encodeConfigFragment(s)
 	if err != nil {
 		t.Fatalf("marshal: %v", err)
 	}
-	again, err := unmarshalSubagents(b)
+	again, err := decodeConfigFragment[SagittariusSubagents](b)
 	if err != nil {
 		t.Fatalf("re-unmarshal: %v", err)
 	}
@@ -425,7 +425,7 @@ func TestSubagentMaxAttemptsRoundTrip(t *testing.T) {
 	t.Parallel()
 
 	raw := []byte(`{"maxAttempts":3,"research":{"model":"qwen"}}`)
-	s, err := unmarshalSubagents(raw)
+	s, err := decodeConfigFragment[SagittariusSubagents](raw)
 	if err != nil {
 		t.Fatalf("unmarshal: %v", err)
 	}
@@ -435,11 +435,11 @@ func TestSubagentMaxAttemptsRoundTrip(t *testing.T) {
 	if _, ok := s.Named["maxAttempts"]; ok {
 		t.Error("maxAttempts leaked into Named")
 	}
-	b, err := marshalSubagents(s)
+	b, err := encodeConfigFragment(s)
 	if err != nil {
 		t.Fatalf("marshal: %v", err)
 	}
-	again, err := unmarshalSubagents(b)
+	again, err := decodeConfigFragment[SagittariusSubagents](b)
 	if err != nil {
 		t.Fatalf("re-unmarshal: %v", err)
 	}
@@ -470,7 +470,7 @@ func TestSubagentMaxConcurrentResolution(t *testing.T) {
 	}
 
 	raw := []byte(`{"maxConcurrent":4}`)
-	s, err := unmarshalSubagents(raw)
+	s, err := decodeConfigFragment[SagittariusSubagents](raw)
 	if err != nil {
 		t.Fatalf("unmarshal: %v", err)
 	}
@@ -480,11 +480,11 @@ func TestSubagentMaxConcurrentResolution(t *testing.T) {
 	if _, ok := s.Named["maxConcurrent"]; ok {
 		t.Error("maxConcurrent leaked into Named")
 	}
-	b, err := marshalSubagents(s)
+	b, err := encodeConfigFragment(s)
 	if err != nil {
 		t.Fatalf("marshal: %v", err)
 	}
-	again, err := unmarshalSubagents(b)
+	again, err := decodeConfigFragment[SagittariusSubagents](b)
 	if err != nil {
 		t.Fatalf("re-unmarshal: %v", err)
 	}

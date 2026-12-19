@@ -2,6 +2,8 @@ package config
 
 import (
 	"encoding/json"
+	"encoding/json/jsontext"
+	jsonv2 "encoding/json/v2"
 	"fmt"
 	"strings"
 )
@@ -59,8 +61,8 @@ type SagittariusMCPConfig struct {
 	// PruneToolSchemas, when true, aggressively trims token usage by truncating
 	// MCP tool descriptions to 200 characters and stripping descriptions from
 	// parameter properties before sending schemas to the model.
-	PruneToolSchemas *bool                      `json:"pruneToolSchemas,omitempty"`
-	Extra            map[string]json.RawMessage `json:"-"`
+	PruneToolSchemas *bool                      `json:"pruneToolSchemas,omitzero"`
+	Extra            map[string]json.RawMessage `json:",embed"`
 }
 
 // SagittariusSettings holds Sagittarius-specific settings under the top-level
@@ -113,40 +115,49 @@ type SagittariusSettings struct {
 	// Grill configures the /grill interrogation mode parameters.
 	Grill *SagittariusGrillConfig `json:"grill,omitempty"`
 	// ReadOnly forces the agent into a read-only inspection mode.
-	ReadOnly *bool `json:"readOnly,omitempty"`
+	ReadOnly *bool `json:"readOnly,omitzero"`
 	// Sessions configures conversation metadata (auto-titling).
 	Sessions *SagittariusSessionsConfig `json:"sessions,omitempty"`
 	// MaxToolRounds caps how many tool-call/response cycles the agent may
 	// execute per turn. Nil means use the compiled-in default (100).
 	// 0 means no cap. Negative values are invalid.
-	MaxToolRounds *int `json:"maxToolRounds,omitempty"`
+	MaxToolRounds *int `json:"maxToolRounds,omitzero"`
 	// ModelSwitchConfirm controls whether interactive model switches warn when
 	// live context exceeds ModelSwitchConfirmTokens and switching would reset
 	// the prompt cache. Nil defaults to true.
-	ModelSwitchConfirm *bool `json:"modelSwitchConfirm,omitempty"`
+	ModelSwitchConfirm *bool `json:"modelSwitchConfirm,omitzero"`
 	// ModelSwitchConfirmTokens sets the live-context threshold (in tokens)
 	// above which interactive TUI model switches ask for confirmation because
 	// the next request re-reads history uncached. Nil uses the default (100000);
 	// 0 disables the confirmation.
-	ModelSwitchConfirmTokens *int `json:"modelSwitchConfirmTokens,omitempty"`
+	ModelSwitchConfirmTokens *int `json:"modelSwitchConfirmTokens,omitzero"`
 	// ContextLimitPreferDiscovered, when true, causes the API-reported context
 	// limits to be preferred over manual pins.
-	ContextLimitPreferDiscovered *bool `json:"contextLimitPreferDiscovered,omitempty"`
+	ContextLimitPreferDiscovered *bool `json:"contextLimitPreferDiscovered,omitzero"`
 	// ScriptToolEnabled toggles the run_script batch tool (default off).
-	ScriptToolEnabled *bool `json:"scriptToolEnabled,omitempty"`
+	ScriptToolEnabled *bool `json:"scriptToolEnabled,omitzero"`
 	// ScratchpadEnabled toggles the update_scratchpad working-memory tool
 	// (default on).
-	ScratchpadEnabled *bool `json:"scratchpadEnabled,omitempty"`
+	ScratchpadEnabled *bool `json:"scratchpadEnabled,omitzero"`
 	// SkillsEnabled toggles agent skills altogether — the activate_skill tool,
 	// the Skills prompt section, and @skill: mentions (default on).
-	SkillsEnabled *bool `json:"skillsEnabled,omitempty"`
+	SkillsEnabled *bool `json:"skillsEnabled,omitzero"`
 	// Memory configures the always-inject MEMORY.md tier.
 	Memory *SagittariusMemoryConfig `json:"memory,omitempty"`
 	// Chat configures external chat integrations (Google Chat, etc.).
 	Chat *SagittariusChatConfig `json:"chat,omitempty"`
 	// Debug configures developer/CI assertion flags.
 	Debug *SagittariusDebugConfig    `json:"debug,omitempty"`
-	Extra map[string]json.RawMessage `json:"-"`
+	Extra map[string]json.RawMessage `json:",embed"`
+}
+
+// UnmarshalJSONFrom decodes the sagittarius section and validates typed constraints.
+func (s *SagittariusSettings) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
+	type plain SagittariusSettings
+	if err := jsonv2.UnmarshalDecode(dec, (*plain)(s)); err != nil {
+		return fmt.Errorf("decode sagittarius section: %w", err)
+	}
+	return ValidateSagittariusSettings(s)
 }
 
 // SagittariusDebugConfig holds developer and CI assertion flags under
@@ -155,8 +166,8 @@ type SagittariusDebugConfig struct {
 	// AssertPromptCache, when true, fails the turn on any unexpected prompt-prefix
 	// break between consecutive rounds. Used by e2e-mock to guard against accidental
 	// cache invalidation.
-	AssertPromptCache *bool                      `json:"assertPromptCache,omitempty"`
-	Extra             map[string]json.RawMessage `json:"-"`
+	AssertPromptCache *bool                      `json:"assertPromptCache,omitzero"`
+	Extra             map[string]json.RawMessage `json:",embed"`
 }
 
 // ResolveAssertPromptCache reports whether strict prompt-cache prefix assertion
@@ -171,48 +182,48 @@ func ResolveAssertPromptCache(s *Settings) bool {
 // SagittariusChatConfig configures external chat platform bridges.
 type SagittariusChatConfig struct {
 	GoogleChat *SagittariusGoogleChatConfig `json:"googleChat,omitempty"`
-	Extra      map[string]json.RawMessage   `json:"-"`
+	Extra      map[string]json.RawMessage   `json:",embed"`
 }
 
 // SagittariusGoogleChatConfig configures the Google Chat bridge.
 type SagittariusGoogleChatConfig struct {
-	Enabled         *bool                      `json:"enabled,omitempty"`
+	Enabled         *bool                      `json:"enabled,omitzero"`
 	SpaceID         string                     `json:"spaceId,omitempty"`
 	AuthorizedUsers []string                   `json:"authorizedUsers,omitempty"`
 	ProjectID       string                     `json:"projectId,omitempty"`
 	SubscriptionID  string                     `json:"subscriptionId,omitempty"`
 	CredentialsFile string                     `json:"credentialsFile,omitempty"`
-	MaxResultRunes  *int                       `json:"maxResultRunes,omitempty"`
-	ConfirmTimeout  *int                       `json:"confirmTimeout,omitempty"`
-	Extra           map[string]json.RawMessage `json:"-"`
+	MaxResultRunes  *int                       `json:"maxResultRunes,omitzero"`
+	ConfirmTimeout  *int                       `json:"confirmTimeout,omitzero"`
+	Extra           map[string]json.RawMessage `json:",embed"`
 }
 
 // SagittariusUpdateConfig configures the self-update feature.
 type SagittariusUpdateConfig struct {
 	// AutoCheck controls the background startup update check. Default true.
-	AutoCheck *bool                      `json:"autoCheck,omitempty"`
-	Extra     map[string]json.RawMessage `json:"-"`
+	AutoCheck *bool                      `json:"autoCheck,omitzero"`
+	Extra     map[string]json.RawMessage `json:",embed"`
 }
 
 // SagittariusWebConfig configures the built-in google_web_search and web_fetch tools.
 // Pointers distinguish unset from explicit values.
 type SagittariusWebConfig struct {
-	SearchEnabled  *bool  `json:"searchEnabled,omitempty"`
-	FetchEnabled   *bool  `json:"fetchEnabled,omitempty"`
-	DirectWebFetch *bool  `json:"directWebFetch,omitempty"`
+	SearchEnabled  *bool  `json:"searchEnabled,omitzero"`
+	FetchEnabled   *bool  `json:"fetchEnabled,omitzero"`
+	DirectWebFetch *bool  `json:"directWebFetch,omitzero"`
 	UtilityModel   string `json:"utilityModel,omitempty"`
 	// RetryFetchErrors is reserved: it is parsed so existing settings files
 	// round-trip unchanged, but no fetch path consumes it yet, so it is
 	// deliberately absent from SettingsSchema rather than shown as a dead toggle.
-	RetryFetchErrors *bool                      `json:"retryFetchErrors,omitempty"`
-	MaxFetchBytes    *int                       `json:"maxFetchBytes,omitempty"`
-	Extra            map[string]json.RawMessage `json:"-"`
+	RetryFetchErrors *bool                      `json:"retryFetchErrors,omitzero"`
+	MaxFetchBytes    *int                       `json:"maxFetchBytes,omitzero"`
+	Extra            map[string]json.RawMessage `json:",embed"`
 }
 
 // SagittariusEditConfig configures the built-in edit tool.
 type SagittariusEditConfig struct {
-	Enabled *bool                      `json:"enabled,omitempty"`
-	Extra   map[string]json.RawMessage `json:"-"`
+	Enabled *bool                      `json:"enabled,omitzero"`
+	Extra   map[string]json.RawMessage `json:",embed"`
 }
 
 // SagittariusSymbolsConfig configures the built-in find_symbol tool. Pointers
@@ -220,12 +231,12 @@ type SagittariusEditConfig struct {
 type SagittariusSymbolsConfig struct {
 	// Enabled toggles registration of the find_symbol tool. Default true; set
 	// false to rely on an external code-intelligence MCP instead.
-	Enabled *bool `json:"enabled,omitempty"`
+	Enabled *bool `json:"enabled,omitzero"`
 	// PreferGopls, when true (the default), adds a note to the tool description
 	// pointing at gopls MCP tools on Go modules. It never couples the tools at
 	// runtime.
-	PreferGopls *bool                      `json:"preferGopls,omitempty"`
-	Extra       map[string]json.RawMessage `json:"-"`
+	PreferGopls *bool                      `json:"preferGopls,omitzero"`
+	Extra       map[string]json.RawMessage `json:",embed"`
 }
 
 // EditorLSPSettings configures the desktop editor's language-server relay.
@@ -233,23 +244,23 @@ type SagittariusSymbolsConfig struct {
 // explicit false.
 type EditorLSPSettings struct {
 	// Enabled toggles editor language features. Default true.
-	Enabled *bool                      `json:"enabled,omitempty"`
-	Extra   map[string]json.RawMessage `json:"-"`
+	Enabled *bool                      `json:"enabled,omitzero"`
+	Extra   map[string]json.RawMessage `json:",embed"`
 }
 
 // SagittariusGoalConfig configures the /goal autonomous mode parameters.
 type SagittariusGoalConfig struct {
 	// MaxTurns caps the goal loop (default 25).
-	MaxTurns *int `json:"maxTurns,omitempty"`
+	MaxTurns *int `json:"maxTurns,omitzero"`
 	// EvaluatorProvider overrides the provider used for goal completion checks.
 	EvaluatorProvider string `json:"evaluatorProvider,omitempty"`
 	// EvaluatorModel overrides the model used for goal completion checks.
 	EvaluatorModel string `json:"evaluatorModel,omitempty"`
 	// EvaluatorTimeout caps the evaluator call in seconds (default 120).
-	EvaluatorTimeout *int `json:"evaluatorTimeout,omitempty"`
+	EvaluatorTimeout *int `json:"evaluatorTimeout,omitzero"`
 	// DefaultBudget sets the token budget if not specified at creation.
-	DefaultBudget *int                       `json:"defaultBudget,omitempty"`
-	Extra         map[string]json.RawMessage `json:"-"`
+	DefaultBudget *int                       `json:"defaultBudget,omitzero"`
+	Extra         map[string]json.RawMessage `json:",embed"`
 }
 
 // SagittariusGrillConfig configures the /grill interrogation mode parameters.
@@ -259,11 +270,11 @@ type SagittariusGrillConfig struct {
 	SpecDir string `json:"specDir,omitempty"`
 	// MaxQuestions is a soft cap on questions per session; advisory only, the
 	// directive nudges the model to wrap up as it approaches this count.
-	MaxQuestions *int `json:"maxQuestions,omitempty"`
+	MaxQuestions *int `json:"maxQuestions,omitzero"`
 	// Recommend toggles whether the directive requires ask_user to always
 	// propose a recommended answer first (default true).
-	Recommend *bool                      `json:"recommend,omitempty"`
-	Extra     map[string]json.RawMessage `json:"-"`
+	Recommend *bool                      `json:"recommend,omitzero"`
+	Extra     map[string]json.RawMessage `json:",embed"`
 }
 
 // DefaultMaxFetchBytes is 250 KiB (water-fill across URLs in one turn).
@@ -278,18 +289,18 @@ const DefaultMaxExperimentalFetchBytes = 10 * 1024 * 1024
 type SagittariusVerifyConfig struct {
 	// SuggestAfterWrite, when true, makes the runner emit a one-line reminder to
 	// verify after a turn that wrote files. It never runs checks automatically.
-	SuggestAfterWrite *bool `json:"suggestAfterWrite,omitempty"`
+	SuggestAfterWrite *bool `json:"suggestAfterWrite,omitzero"`
 	// AllowFix, when true, permits run_project_checks to run mutating
 	// formatters/auto-fixers (fix=true). Default false because such rewrites are
 	// not captured by /undo.
-	AllowFix *bool `json:"allowFix,omitempty"`
+	AllowFix *bool `json:"allowFix,omitzero"`
 
-	AutoCheckAfterWrite     *bool                      `json:"autoCheckAfterWrite,omitempty"`
-	AutoCheckModuleWide     *bool                      `json:"autoCheckModuleWide,omitempty"`
-	AutoCheckTimeoutSeconds *int                       `json:"autoCheckTimeoutSeconds,omitempty"`
-	RepoLocalTools          *string                    `json:"repoLocalTools,omitempty"`
-	EditLoopThreshold       *int                       `json:"editLoopThreshold,omitempty"`
-	Extra                   map[string]json.RawMessage `json:"-"`
+	AutoCheckAfterWrite     *bool                      `json:"autoCheckAfterWrite,omitzero"`
+	AutoCheckModuleWide     *bool                      `json:"autoCheckModuleWide,omitzero"`
+	AutoCheckTimeoutSeconds *int                       `json:"autoCheckTimeoutSeconds,omitzero"`
+	RepoLocalTools          *string                    `json:"repoLocalTools,omitzero"`
+	EditLoopThreshold       *int                       `json:"editLoopThreshold,omitzero"`
+	Extra                   map[string]json.RawMessage `json:",embed"`
 }
 
 // RepoLocalToolsPolicy defines how repo-local tools are handled.
@@ -324,20 +335,20 @@ const DefaultMemoryMaxRunes = 8192
 type SagittariusMemoryConfig struct {
 	// MaxRunes caps one MEMORY.md file. Nil uses DefaultMemoryMaxRunes.
 	// 0 means no cap. Negative values are invalid.
-	MaxRunes *int                       `json:"maxRunes,omitempty"`
-	Extra    map[string]json.RawMessage `json:"-"`
+	MaxRunes *int                       `json:"maxRunes,omitzero"`
+	Extra    map[string]json.RawMessage `json:",embed"`
 }
 
 // SagittariusSessionsConfig configures conversation session metadata.
 type SagittariusSessionsConfig struct {
 	// AutoTitle controls session titling after the first exchange:
 	// "prompt" (default), "auto", or "off".
-	AutoTitle *string `json:"autoTitle,omitempty"`
+	AutoTitle *string `json:"autoTitle,omitzero"`
 	// RecordReasoning controls whether raw reasoning/thinking text is stored
 	// in session JSONL files (default false). When false, only token counts and
 	// hadReasoning flags are persisted.
-	RecordReasoning *bool                      `json:"recordReasoning,omitempty"`
-	Extra           map[string]json.RawMessage `json:"-"`
+	RecordReasoning *bool                      `json:"recordReasoning,omitzero"`
+	Extra           map[string]json.RawMessage `json:",embed"`
 }
 
 func parseRepoLocalToolsPolicy(s string) RepoLocalToolsPolicy {
@@ -444,7 +455,7 @@ type SagittariusSystemPromptConfig struct {
 	Custom      string                     `json:"custom,omitempty"`
 	Personality string                     `json:"personality,omitempty"`
 	Variant     string                     `json:"variant,omitempty"`
-	Extra       map[string]json.RawMessage `json:"-"`
+	Extra       map[string]json.RawMessage `json:",embed"`
 }
 
 // IsEmpty reports whether the config selects nothing, so lower tiers apply.
@@ -459,7 +470,7 @@ func (c *SagittariusSystemPromptConfig) IsEmpty() bool {
 // live mode-resolved model rather than a fixed override.
 type SagittariusUtilityConfig struct {
 	Model string                     `json:"model,omitempty"`
-	Extra map[string]json.RawMessage `json:"-"`
+	Extra map[string]json.RawMessage `json:",embed"`
 }
 
 // SagittariusModes holds per-interaction-mode overrides.
@@ -468,7 +479,7 @@ type SagittariusModes struct {
 	Ask   *SagittariusModeConfig     `json:"ask,omitempty"`
 	Debug *SagittariusModeConfig     `json:"debug,omitempty"`
 	Agent *SagittariusModeConfig     `json:"agent,omitempty"`
-	Extra map[string]json.RawMessage `json:"-"`
+	Extra map[string]json.RawMessage `json:",embed"`
 }
 
 // SagittariusModeConfig configures one interaction mode.
@@ -479,7 +490,7 @@ type SagittariusModeConfig struct {
 	// so the correct backend and wire-format are used.
 	Provider           string                     `json:"provider,omitempty"`
 	SystemPromptSuffix string                     `json:"systemPromptSuffix,omitempty"`
-	Extra              map[string]json.RawMessage `json:"-"`
+	Extra              map[string]json.RawMessage `json:",embed"`
 }
 
 // SagittariusSubagents holds subagent enablement and model routing.
@@ -490,41 +501,47 @@ type SagittariusModeConfig struct {
 type SagittariusSubagents struct {
 	// Enabled is the legacy single switch. It is the fallback for
 	// Research.Enabled only; it never grants write access.
-	Enabled  *bool                     `json:"enabled,omitempty"`
+	Enabled  *bool                     `json:"enabled,omitzero"`
 	Research *SagittariusSubagentClass `json:"research,omitempty"`
 	Coding   *SagittariusSubagentClass `json:"coding,omitempty"`
 	Reviewer *SagittariusSubagentClass `json:"reviewer,omitempty"`
 	// MaxAttempts caps how many times the same task (class + description +
 	// lease) may be delegated per session. Nil means the compiled-in default
 	// (2). 0 means no cap. Negative values are invalid.
-	MaxAttempts *int `json:"maxAttempts,omitempty"`
+	MaxAttempts *int `json:"maxAttempts,omitzero"`
 	// MaxConcurrent caps how many subagents run at once. Nil means the
 	// compiled-in default (8). 1 runs children serially. Valid range 1-16.
-	MaxConcurrent *int                                 `json:"maxConcurrent,omitempty"`
+	MaxConcurrent *int                                 `json:"maxConcurrent,omitzero"`
 	Default       SagittariusSubagentConfig            `json:"default,omitzero"`
-	Named         map[string]SagittariusSubagentConfig `json:"-"`
-	Extra         map[string]json.RawMessage           `json:"-"`
+	Named         map[string]SagittariusSubagentConfig `json:",embed"`
 }
 
 // SagittariusSubagentClass configures one subagent class (research, coding, or
 // reviewer). Provider qualifies Model the same way SagittariusModeConfig does:
 // the pair is written together by the picker and resolved together at launch.
 type SagittariusSubagentClass struct {
-	Enabled  *bool  `json:"enabled,omitempty"`
+	Enabled  *bool  `json:"enabled,omitzero"`
 	Provider string `json:"provider,omitempty"`
 	Model    string `json:"model,omitempty"`
 	// MaxFixRounds bounds the automatic fix-and-re-review loop after a failed
 	// batch review (reviewer class only). Nil means the compiled-in default
 	// (1). 0 means review without fixing. Valid range 0-3.
-	MaxFixRounds *int                       `json:"maxFixRounds,omitempty"`
-	Extra        map[string]json.RawMessage `json:"-"`
+	MaxFixRounds *int                       `json:"maxFixRounds,omitzero"`
+	Extra        map[string]json.RawMessage `json:",embed"`
 }
 
 // SagittariusSubagentConfig configures one subagent's model override.
 type SagittariusSubagentConfig struct {
 	Provider string                     `json:"provider,omitempty"`
 	Model    string                     `json:"model,omitempty"`
-	Extra    map[string]json.RawMessage `json:"-"`
+	Extra    map[string]json.RawMessage `json:",embed"`
+}
+
+// IsZero reports whether the subagent override has no provider, model, or
+// unknown keys so omitzero skips empty Default blocks even when Extra is an
+// initialized empty map.
+func (c SagittariusSubagentConfig) IsZero() bool {
+	return c.Provider == "" && c.Model == "" && len(c.Extra) == 0
 }
 
 var validInteractionModes = map[string]struct{}{

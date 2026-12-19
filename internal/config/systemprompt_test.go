@@ -9,9 +9,9 @@ func TestSystemPromptRoundTrip(t *testing.T) {
 	t.Parallel()
 
 	raw := json.RawMessage(`{"systemPrompt":{"personality":"sysadmin","variant":"lite","futureKnob":1}}`)
-	s, err := unmarshalSagittarius(raw)
+	s, err := decodeConfigFragment[SagittariusSettings](raw)
 	if err != nil {
-		t.Fatalf("unmarshalSagittarius: %v", err)
+		t.Fatalf("decodeConfigFragment: %v", err)
 	}
 	if s.SystemPrompt == nil {
 		t.Fatal("SystemPrompt is nil")
@@ -23,11 +23,11 @@ func TestSystemPromptRoundTrip(t *testing.T) {
 		t.Error("unknown systemPrompt key should round-trip via Extra")
 	}
 
-	out, err := marshalSagittarius(s)
+	out, err := encodeConfigFragment(s)
 	if err != nil {
-		t.Fatalf("marshalSagittarius: %v", err)
+		t.Fatalf("encodeConfigFragment: %v", err)
 	}
-	reloaded, err := unmarshalSagittarius(out)
+	reloaded, err := decodeConfigFragment[SagittariusSettings](out)
 	if err != nil {
 		t.Fatalf("reload: %v", err)
 	}
@@ -39,7 +39,7 @@ func TestSystemPromptRoundTrip(t *testing.T) {
 func TestSystemPromptRejectsBadVariant(t *testing.T) {
 	t.Parallel()
 
-	if _, err := unmarshalSagittarius(json.RawMessage(`{"systemPrompt":{"variant":"medium"}}`)); err == nil {
+	if _, err := decodeConfigFragment[SagittariusSettings]([]byte(`{"systemPrompt":{"variant":"medium"}}`)); err == nil {
 		t.Fatal("expected validation error for bad systemPrompt.variant")
 	}
 }
@@ -54,9 +54,9 @@ func TestProviderPersonalityAndModelsRoundTrip(t *testing.T) {
         "gpt-4o": { "personality": "assistant", "promptMode": "lite", "futureKnob": true }
       }
     }`)
-	cfg, err := unmarshalProviderInstance(raw)
+	cfg, err := decodeConfigFragment[ProviderInstanceConfig](raw)
 	if err != nil {
-		t.Fatalf("unmarshalProviderInstance: %v", err)
+		t.Fatalf("decodeConfigFragment: %v", err)
 	}
 	if cfg.Personality != "sysadmin" {
 		t.Errorf("personality = %q", cfg.Personality)
@@ -72,11 +72,11 @@ func TestProviderPersonalityAndModelsRoundTrip(t *testing.T) {
 		t.Error("unknown per-model key should round-trip via Extra")
 	}
 
-	out, err := marshalProviderInstance(cfg)
+	out, err := encodeConfigFragment(cfg)
 	if err != nil {
-		t.Fatalf("marshalProviderInstance: %v", err)
+		t.Fatalf("encodeConfigFragment: %v", err)
 	}
-	reloaded, err := unmarshalProviderInstance(out)
+	reloaded, err := decodeConfigFragment[ProviderInstanceConfig](out)
 	if err != nil {
 		t.Fatalf("reload: %v", err)
 	}
@@ -91,9 +91,9 @@ func TestProviderPersonalityAndModelsRoundTrip(t *testing.T) {
 func TestProviderModelsOmittedWhenEmpty(t *testing.T) {
 	t.Parallel()
 
-	out, err := marshalProviderInstance(&ProviderInstanceConfig{Model: "gpt-4o"})
+	out, err := encodeConfigFragment(&ProviderInstanceConfig{Model: "gpt-4o"})
 	if err != nil {
-		t.Fatalf("marshalProviderInstance: %v", err)
+		t.Fatalf("encodeConfigFragment: %v", err)
 	}
 	var obj map[string]json.RawMessage
 	if err := json.Unmarshal(out, &obj); err != nil {

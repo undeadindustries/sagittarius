@@ -98,9 +98,9 @@ func TestSagittariusSettingsRoundTrip(t *testing.T) {
 func TestDefaultModelsOmittedWhenEmpty(t *testing.T) {
 	t.Parallel()
 
-	raw, err := marshalSagittarius(&SagittariusSettings{DefaultModel: "only-global"})
+	raw, err := encodeConfigFragment(&SagittariusSettings{DefaultModel: "only-global"})
 	if err != nil {
-		t.Fatalf("marshalSagittarius: %v", err)
+		t.Fatalf("encodeConfigFragment: %v", err)
 	}
 	var obj map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &obj); err != nil {
@@ -117,7 +117,7 @@ func TestDefaultModelsOmittedWhenEmpty(t *testing.T) {
 func TestGrillConfigRoundTrip(t *testing.T) {
 	t.Parallel()
 
-	s, err := unmarshalSagittarius(json.RawMessage(`{
+	s, err := decodeConfigFragment[SagittariusSettings]([]byte(`{
   "grill": {
     "specDir": "docs/interrogations",
     "maxQuestions": 12,
@@ -125,7 +125,7 @@ func TestGrillConfigRoundTrip(t *testing.T) {
   }
 }`))
 	if err != nil {
-		t.Fatalf("unmarshalSagittarius: %v", err)
+		t.Fatalf("decodeConfigFragment: %v", err)
 	}
 	if s.Grill == nil {
 		t.Fatal("Grill is nil")
@@ -143,9 +143,9 @@ func TestGrillConfigRoundTrip(t *testing.T) {
 		t.Error("grill leaked into Extra instead of being parsed into Grill")
 	}
 
-	raw, err := marshalSagittarius(s)
+	raw, err := encodeConfigFragment(s)
 	if err != nil {
-		t.Fatalf("marshalSagittarius: %v", err)
+		t.Fatalf("encodeConfigFragment: %v", err)
 	}
 	var obj map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &obj); err != nil {
@@ -155,9 +155,9 @@ func TestGrillConfigRoundTrip(t *testing.T) {
 	if !ok {
 		t.Fatal("grill missing from serialized output")
 	}
-	reparsed, err := unmarshalGrillConfig(grillRaw)
+	reparsed, err := decodeConfigFragment[SagittariusGrillConfig](grillRaw)
 	if err != nil {
-		t.Fatalf("unmarshalGrillConfig(reserialized): %v", err)
+		t.Fatalf("decodeConfigFragment(grill): %v", err)
 	}
 	if reparsed.SpecDir != "docs/interrogations" {
 		t.Errorf("reserialized SpecDir = %q", reparsed.SpecDir)
@@ -236,13 +236,13 @@ func TestResolveMemoryMaxRunes(t *testing.T) {
 func TestValidateSagittariusSettingsMemoryMaxRunes(t *testing.T) {
 	t.Parallel()
 
-	if _, err := unmarshalSagittarius(json.RawMessage(`{"memory":{"maxRunes":0}}`)); err != nil {
+	if _, err := decodeConfigFragment[SagittariusSettings]([]byte(`{"memory":{"maxRunes":0}}`)); err != nil {
 		t.Fatalf("0 should be valid (unlimited): %v", err)
 	}
-	if _, err := unmarshalSagittarius(json.RawMessage(`{"memory":{"maxRunes":4096}}`)); err != nil {
+	if _, err := decodeConfigFragment[SagittariusSettings]([]byte(`{"memory":{"maxRunes":4096}}`)); err != nil {
 		t.Fatalf("4096 should be valid: %v", err)
 	}
-	if _, err := unmarshalSagittarius(json.RawMessage(`{"memory":{"maxRunes":-1}}`)); err == nil {
+	if _, err := decodeConfigFragment[SagittariusSettings]([]byte(`{"memory":{"maxRunes":-1}}`)); err == nil {
 		t.Fatal("expected validation error for negative memory.maxRunes")
 	}
 }
@@ -250,11 +250,11 @@ func TestValidateSagittariusSettingsMemoryMaxRunes(t *testing.T) {
 func TestMemoryMaxRunesRoundTrip(t *testing.T) {
 	t.Parallel()
 	n := 4096
-	raw, err := marshalSagittarius(&SagittariusSettings{Memory: &SagittariusMemoryConfig{MaxRunes: &n}})
+	raw, err := encodeConfigFragment(&SagittariusSettings{Memory: &SagittariusMemoryConfig{MaxRunes: &n}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	got, err := unmarshalSagittarius(raw)
+	got, err := decodeConfigFragment[SagittariusSettings](raw)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -269,13 +269,13 @@ func TestMemoryMaxRunesRoundTrip(t *testing.T) {
 func TestValidateSagittariusSettingsMaxToolRounds(t *testing.T) {
 	t.Parallel()
 
-	if _, err := unmarshalSagittarius(json.RawMessage(`{"maxToolRounds":0}`)); err != nil {
+	if _, err := decodeConfigFragment[SagittariusSettings]([]byte(`{"maxToolRounds":0}`)); err != nil {
 		t.Fatalf("0 should be valid (unlimited): %v", err)
 	}
-	if _, err := unmarshalSagittarius(json.RawMessage(`{"maxToolRounds":50}`)); err != nil {
+	if _, err := decodeConfigFragment[SagittariusSettings]([]byte(`{"maxToolRounds":50}`)); err != nil {
 		t.Fatalf("50 should be valid: %v", err)
 	}
-	if _, err := unmarshalSagittarius(json.RawMessage(`{"maxToolRounds":-1}`)); err == nil {
+	if _, err := decodeConfigFragment[SagittariusSettings]([]byte(`{"maxToolRounds":-1}`)); err == nil {
 		t.Fatal("expected validation error for negative maxToolRounds")
 	}
 }
@@ -283,7 +283,7 @@ func TestValidateSagittariusSettingsMaxToolRounds(t *testing.T) {
 func TestValidateSagittariusSettingsRejectsBadMode(t *testing.T) {
 	t.Parallel()
 
-	_, err := unmarshalSagittarius(json.RawMessage(`{"defaultMode":"yolo"}`))
+	_, err := decodeConfigFragment[SagittariusSettings]([]byte(`{"defaultMode":"yolo"}`))
 	if err == nil {
 		t.Fatal("expected validation error for bad defaultMode")
 	}
@@ -295,7 +295,7 @@ func TestValidateSagittariusSettingsRejectsBadMode(t *testing.T) {
 func TestValidateSuffixOnlyModeAccepted(t *testing.T) {
 	t.Parallel()
 
-	s, err := unmarshalSagittarius(json.RawMessage(`{"modes":{"plan":{"systemPromptSuffix":"Plan carefully."}}}`))
+	s, err := decodeConfigFragment[SagittariusSettings]([]byte(`{"modes":{"plan":{"systemPromptSuffix":"Plan carefully."}}}`))
 	if err != nil {
 		t.Fatalf("suffix-only mode rejected: %v", err)
 	}

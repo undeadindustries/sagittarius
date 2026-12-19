@@ -12,24 +12,24 @@ const DefaultSnapshotMaxFileBytes = 2 * 1024 * 1024
 // Unknown sub-keys round-trip via Extra.
 type SecuritySettings struct {
 	ProjectBoundary *ProjectBoundaryConfig     `json:"projectBoundary,omitempty"`
-	Extra           map[string]json.RawMessage `json:"-"`
+	Extra           map[string]json.RawMessage `json:",embed"`
 }
 
 // ProjectBoundaryConfig controls whether tools may mutate files outside the
 // project (workspace) root. Enforce is a pointer so "unset" is distinct from
 // an explicit false (needed for project-over-global resolution).
 type ProjectBoundaryConfig struct {
-	Enforce *bool                      `json:"enforce,omitempty"`
-	Extra   map[string]json.RawMessage `json:"-"`
+	Enforce *bool                      `json:"enforce,omitzero"`
+	Extra   map[string]json.RawMessage `json:",embed"`
 }
 
 // SagittariusSnapshotConfig toggles local file snapshots (powering /diff and
 // /undo) and bounds the per-file snapshot size. Pointers distinguish "unset"
 // from an explicit value for project-over-global resolution.
 type SagittariusSnapshotConfig struct {
-	Enabled      *bool                      `json:"enabled,omitempty"`
-	MaxFileBytes *int                       `json:"maxFileBytes,omitempty"`
-	Extra        map[string]json.RawMessage `json:"-"`
+	Enabled      *bool                      `json:"enabled,omitzero"`
+	MaxFileBytes *int                       `json:"maxFileBytes,omitzero"`
+	Extra        map[string]json.RawMessage `json:",embed"`
 }
 
 // ProjectBoundaryEnforced reports whether out-of-project file mutations should

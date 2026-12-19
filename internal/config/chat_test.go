@@ -105,7 +105,7 @@ func TestGoogleChatRoundTrip(t *testing.T) {
 		}
 	}`
 
-	cfg, err := unmarshalSagittarius(json.RawMessage(raw))
+	cfg, err := decodeConfigFragment[SagittariusSettings]([]byte(raw))
 	if err != nil {
 		t.Fatalf("unmarshal error: %v", err)
 	}
@@ -138,7 +138,7 @@ func TestGoogleChatRoundTrip(t *testing.T) {
 		t.Errorf("got confirmTimeout %v", gc.ConfirmTimeout)
 	}
 
-	marshaled, err := marshalSagittarius(cfg)
+	marshaled, err := encodeConfigFragment(cfg)
 	if err != nil {
 		t.Fatalf("marshal error: %v", err)
 	}

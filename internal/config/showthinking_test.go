@@ -96,11 +96,11 @@ func TestProviderModelConfigShowThinkingRoundTrip(t *testing.T) {
 func TestProviderInstanceShowThinkingRoundTrip(t *testing.T) {
 	t.Parallel()
 	fls := false
-	raw, err := marshalProviderInstance(&ProviderInstanceConfig{ShowThinking: &fls})
+	raw, err := encodeConfigFragment(&ProviderInstanceConfig{ShowThinking: &fls})
 	if err != nil {
 		t.Fatalf("marshal instance: %v", err)
 	}
-	got, err := unmarshalProviderInstance(raw)
+	got, err := decodeConfigFragment[ProviderInstanceConfig](raw)
 	if err != nil {
 		t.Fatalf("unmarshal instance: %v", err)
 	}

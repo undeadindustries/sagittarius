@@ -47,11 +47,11 @@ func TestScratchpadEnabled(t *testing.T) {
 // silently re-enable the tool.
 func TestScratchpadEnabledRoundTrip(t *testing.T) {
 	off := false
-	raw, err := marshalSagittarius(&SagittariusSettings{ScratchpadEnabled: &off})
+	raw, err := encodeConfigFragment(&SagittariusSettings{ScratchpadEnabled: &off})
 	if err != nil {
 		t.Fatal(err)
 	}
-	got, err := unmarshalSagittarius(raw)
+	got, err := decodeConfigFragment[SagittariusSettings](raw)
 	if err != nil {
 		t.Fatal(err)
 	}

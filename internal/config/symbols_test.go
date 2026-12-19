@@ -11,14 +11,14 @@ import (
 func TestSymbolsConfigRoundTrip(t *testing.T) {
 	t.Parallel()
 
-	s, err := unmarshalSagittarius(json.RawMessage(`{
+	s, err := decodeConfigFragment[SagittariusSettings]([]byte(`{
   "symbols": {
     "enabled": false,
     "preferGopls": false
   }
 }`))
 	if err != nil {
-		t.Fatalf("unmarshalSagittarius: %v", err)
+		t.Fatalf("decodeConfigFragment: %v", err)
 	}
 	if s.Symbols == nil {
 		t.Fatal("Symbols is nil")
@@ -33,9 +33,9 @@ func TestSymbolsConfigRoundTrip(t *testing.T) {
 		t.Error("symbols leaked into Extra instead of being parsed into Symbols")
 	}
 
-	raw, err := marshalSagittarius(s)
+	raw, err := encodeConfigFragment(s)
 	if err != nil {
-		t.Fatalf("marshalSagittarius: %v", err)
+		t.Fatalf("encodeConfigFragment: %v", err)
 	}
 	var obj map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &obj); err != nil {
@@ -45,9 +45,9 @@ func TestSymbolsConfigRoundTrip(t *testing.T) {
 	if !ok {
 		t.Fatal("symbols missing from serialized output")
 	}
-	reparsed, err := unmarshalSymbolsConfig(symRaw)
+	reparsed, err := decodeConfigFragment[SagittariusSymbolsConfig](symRaw)
 	if err != nil {
-		t.Fatalf("unmarshalSymbolsConfig(reserialized): %v", err)
+		t.Fatalf("decodeConfigFragment(symbols): %v", err)
 	}
 	if reparsed.Enabled == nil || *reparsed.Enabled != false {
 		t.Errorf("reserialized Enabled = %+v", reparsed.Enabled)
@@ -57,16 +57,16 @@ func TestSymbolsConfigRoundTrip(t *testing.T) {
 func TestSymbolsConfigExtraPassthrough(t *testing.T) {
 	t.Parallel()
 
-	cfg, err := unmarshalSymbolsConfig(json.RawMessage(`{"enabled":true,"future":"x"}`))
+	cfg, err := decodeConfigFragment[SagittariusSymbolsConfig]([]byte(`{"enabled":true,"future":"x"}`))
 	if err != nil {
-		t.Fatalf("unmarshalSymbolsConfig: %v", err)
+		t.Fatalf("decodeConfigFragment: %v", err)
 	}
 	if cfg.Extra["future"] == nil {
 		t.Error("unknown key should round-trip via Extra")
 	}
-	raw, err := marshalSymbolsConfig(cfg)
+	raw, err := encodeConfigFragment(cfg)
 	if err != nil {
-		t.Fatalf("marshalSymbolsConfig: %v", err)
+		t.Fatalf("encodeConfigFragment: %v", err)
 	}
 	var obj map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &obj); err != nil {

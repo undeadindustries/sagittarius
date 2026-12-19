@@ -37,11 +37,11 @@ func TestScriptToolEnabled(t *testing.T) {
 
 func TestScriptToolEnabledRoundTrip(t *testing.T) {
 	on := true
-	raw, err := marshalSagittarius(&SagittariusSettings{ScriptToolEnabled: &on})
+	raw, err := encodeConfigFragment(&SagittariusSettings{ScriptToolEnabled: &on})
 	if err != nil {
 		t.Fatal(err)
 	}
-	got, err := unmarshalSagittarius(raw)
+	got, err := decodeConfigFragment[SagittariusSettings](raw)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -49,9 +49,9 @@ func TestSessionsAutoTitle(t *testing.T) {
 // unmarshals with its typed field and unknown keys intact.
 func TestSessionsConfigRoundTrip(t *testing.T) {
 	in := `{"autoTitle":"off","futureKey":{"nested":1}}`
-	cfg, err := unmarshalSessionsConfig([]byte(in))
+	cfg, err := decodeConfigFragment[SagittariusSessionsConfig]([]byte(in))
 	if err != nil {
-		t.Fatalf("unmarshalSessionsConfig: %v", err)
+		t.Fatalf("decodeConfigFragment: %v", err)
 	}
 	if cfg.AutoTitle == nil || *cfg.AutoTitle != "off" {
 		t.Fatalf("AutoTitle = %v, want off", cfg.AutoTitle)
@@ -60,11 +60,11 @@ func TestSessionsConfigRoundTrip(t *testing.T) {
 		t.Fatalf("Extra = %v, want one unknown key", cfg.Extra)
 	}
 
-	out, err := marshalSessionsConfig(cfg)
+	out, err := encodeConfigFragment(cfg)
 	if err != nil {
-		t.Fatalf("marshalSessionsConfig: %v", err)
+		t.Fatalf("encodeConfigFragment: %v", err)
 	}
-	cfg2, err := unmarshalSessionsConfig(out)
+	cfg2, err := decodeConfigFragment[SagittariusSessionsConfig](out)
 	if err != nil {
 		t.Fatalf("re-unmarshal: %v", err)
 	}

@@ -28,26 +28,26 @@ const (
 type ProviderInstanceConfig struct {
 	Model        string `json:"model,omitempty"`
 	BaseURL      string `json:"baseUrl,omitempty"`
-	ContextLimit *int   `json:"contextLimit,omitempty"`
+	ContextLimit *int   `json:"contextLimit,omitzero"`
 	// ContextLimitUserSet marks contextLimit as an explicit user pin so the
 	// model-switch auto-discovery (provider.MaybeSetContextLimit) leaves it
 	// alone. Auto-discovered limits set ContextLimit without this flag.
-	ContextLimitUserSet  *bool      `json:"contextLimitUserSet,omitempty"`
-	CompressionThreshold *float64   `json:"compressionThreshold,omitempty"`
-	PreserveFraction     *float64   `json:"preserveFraction,omitempty"`
+	ContextLimitUserSet  *bool      `json:"contextLimitUserSet,omitzero"`
+	CompressionThreshold *float64   `json:"compressionThreshold,omitzero"`
+	PreserveFraction     *float64   `json:"preserveFraction,omitzero"`
 	PromptMode           PromptMode `json:"promptMode,omitempty"`
-	EnableTools          *bool      `json:"enableTools,omitempty"`
-	Timeout              *int       `json:"timeout,omitempty"`
+	EnableTools          *bool      `json:"enableTools,omitzero"`
+	Timeout              *int       `json:"timeout,omitzero"`
 	// ConnectTimeout and FirstTokenTimeout are stall budgets in seconds:
 	// waiting for response headers, then for the first model output. Nil
 	// uses the built-in default; an explicit 0 disables that stage.
-	ConnectTimeout       *int                `json:"connectTimeout,omitempty"`
-	FirstTokenTimeout    *int                `json:"firstTokenTimeout,omitempty"`
-	Temperature          *float64            `json:"temperature,omitempty"`
+	ConnectTimeout       *int                `json:"connectTimeout,omitzero"`
+	FirstTokenTimeout    *int                `json:"firstTokenTimeout,omitzero"`
+	Temperature          *float64            `json:"temperature,omitzero"`
 	ToolCallParsing      ToolCallParsingMode `json:"toolCallParsing,omitempty"`
 	SystemPromptOverride string              `json:"systemPromptOverride,omitempty"`
 	ReasoningEffort      string              `json:"reasoningEffort,omitempty"`
-	UseResponseChaining  *bool               `json:"useResponseChaining,omitempty"`
+	UseResponseChaining  *bool               `json:"useResponseChaining,omitzero"`
 	WireFormat           WireFormat          `json:"wireFormat,omitempty"`
 	WorkspaceID          string              `json:"workspaceId,omitempty"`
 	// Project, Location, and CredentialsFile configure Google Cloud providers
@@ -65,10 +65,10 @@ type ProviderInstanceConfig struct {
 	CredentialsFile string `json:"credentialsFile,omitempty"`
 	// WebGrounding toggles Discovery Engine toolsSpec.webGroundingSpec on
 	// gemini-enterprise (nil defaults to true).
-	WebGrounding *bool `json:"webGrounding,omitempty"`
+	WebGrounding *bool `json:"webGrounding,omitzero"`
 	// ShowThinking reveals the model reasoning box for this provider. Nil
 	// inherits the global ui.showThinking; per-model entries can override it.
-	ShowThinking *bool `json:"showThinking,omitempty"`
+	ShowThinking *bool `json:"showThinking,omitzero"`
 	// ReasoningHistory controls whether assistant reasoning_content is replayed
 	// in history and whether older reasoning is pruned ("auto", "keep",
 	// "keep-all", "none"). Empty defaults to "auto".
@@ -96,12 +96,12 @@ type ProviderInstanceConfig struct {
 	// mirror the fork local.* leaf keys; they live per-provider here because
 	// Sagittarius providers differ by config rather than a single local block
 	// (AD-003 / AD-015). Unset (nil) means "use the built-in default".
-	ToolOutputMaskingEnabled            *bool    `json:"toolOutputMaskingEnabled,omitempty"`
-	ToolOutputMaskingProtectionFraction *float64 `json:"toolOutputMaskingProtectionFraction,omitempty"`
-	ToolOutputMaskingPrunableFraction   *float64 `json:"toolOutputMaskingPrunableFraction,omitempty"`
-	ToolOutputMaskingProtectLatestTurn  *bool    `json:"toolOutputMaskingProtectLatestTurn,omitempty"`
+	ToolOutputMaskingEnabled            *bool    `json:"toolOutputMaskingEnabled,omitzero"`
+	ToolOutputMaskingProtectionFraction *float64 `json:"toolOutputMaskingProtectionFraction,omitzero"`
+	ToolOutputMaskingPrunableFraction   *float64 `json:"toolOutputMaskingPrunableFraction,omitzero"`
+	ToolOutputMaskingProtectLatestTurn  *bool    `json:"toolOutputMaskingProtectLatestTurn,omitzero"`
 
-	Extra map[string]json.RawMessage `json:"-"`
+	Extra map[string]json.RawMessage `json:",embed"`
 }
 
 // ProviderModelConfig holds per-model overrides under providers.<id>.models.<model>.
@@ -111,16 +111,16 @@ type ProviderModelConfig struct {
 	PromptMode  PromptMode `json:"promptMode,omitempty"`
 	// Temperature overrides the provider-level temperature for this model only.
 	// A nil value inherits the provider instance override (or the model-family rule).
-	Temperature *float64 `json:"temperature,omitempty"`
+	Temperature *float64 `json:"temperature,omitzero"`
 	// ContextLimit overrides the provider-level context window size for this
 	// model only. Nil inherits the provider instance value.
-	ContextLimit *int `json:"contextLimit,omitempty"`
+	ContextLimit *int `json:"contextLimit,omitzero"`
 	// ReasoningEffort overrides the provider-level reasoning effort for this
 	// model only (openai-responses wire only; empty inherits provider value).
 	ReasoningEffort string `json:"reasoningEffort,omitempty"`
 	// ShowThinking overrides the provider/global thinking-box visibility for
 	// this model only. Nil inherits the provider instance value.
-	ShowThinking *bool `json:"showThinking,omitempty"`
+	ShowThinking *bool `json:"showThinking,omitzero"`
 	// ReasoningHistory overrides the provider-level reasoningHistory policy for
 	// this model ("auto", "keep", "keep-all", "none"). Empty inherits provider.
 	ReasoningHistory string `json:"reasoningHistory,omitempty"`
@@ -132,11 +132,11 @@ type ProviderModelConfig struct {
 	// single round. It is advertised to the provider on every request; servers
 	// that understand it (llama.cpp reasoning_budget_tokens, Gemini
 	// ThinkingBudget) enforce it themselves. Nil or non-positive means unset.
-	ThinkingBudgetTokens *int `json:"thinkingBudgetTokens,omitempty"`
+	ThinkingBudgetTokens *int `json:"thinkingBudgetTokens,omitzero"`
 	// HardThinkingBudget enforces ThinkingBudgetTokens client-side for servers
 	// that ignore the advertised budget: the round is cut short and re-issued
 	// with thinking suppressed. Nil is false.
-	HardThinkingBudget *bool `json:"hardThinkingBudget,omitempty"`
+	HardThinkingBudget *bool `json:"hardThinkingBudget,omitzero"`
 	// ReasoningSupported and ReasoningMandatory cache a model's reasoning
 	// capability as discovered from the provider's models list (currently only
 	// OpenRouter reports this). They are written by
@@ -144,8 +144,8 @@ type ProviderModelConfig struct {
 	// both are nil until discovery runs at least once for this model. Neither
 	// field pins an effort itself — ReasoningEffort above remains the explicit
 	// user pin, which always wins over the discovered default.
-	ReasoningSupported *bool `json:"reasoningSupported,omitempty"`
-	ReasoningMandatory *bool `json:"reasoningMandatory,omitempty"`
+	ReasoningSupported *bool `json:"reasoningSupported,omitzero"`
+	ReasoningMandatory *bool `json:"reasoningMandatory,omitzero"`
 	// ReasoningEfforts is the provider-advertised list of valid effort levels
 	// for this model (e.g. OpenRouter supported_efforts, Anthropic capabilities.effort).
 	// Empty until discovery caches it at activation time. Used by /models and validation.
@@ -155,7 +155,7 @@ type ProviderModelConfig struct {
 	ThinkingTypes []string `json:"thinkingTypes,omitempty"`
 	// MaxOutputTokens caches the provider-advertised output token cap when
 	// known (e.g. Anthropic GET /v1/models max_tokens).
-	MaxOutputTokens *int `json:"maxOutputTokens,omitempty"`
+	MaxOutputTokens *int `json:"maxOutputTokens,omitzero"`
 	// ReasoningDefaultEffort is the provider-advertised default effort for this
 	// model (e.g. OpenRouter default_effort). Empty when unknown.
 	ReasoningDefaultEffort string `json:"reasoningDefaultEffort,omitempty"`
@@ -165,8 +165,8 @@ type ProviderModelConfig struct {
 	// model keeps ModelReasoningOptions known=false so the picker still offers
 	// an unverified custom entry, while ReasoningCapabilityKnown becomes true
 	// so we do not re-fetch the catalog on every save.
-	ReasoningProbed bool                       `json:"reasoningProbed,omitempty"`
-	Extra           map[string]json.RawMessage `json:"-"`
+	ReasoningProbed bool                       `json:"reasoningProbed,omitzero"`
+	Extra           map[string]json.RawMessage `json:",embed"`
 }
 
 // IsEmpty reports whether every field is at its zero value, meaning the entry
@@ -183,262 +183,39 @@ func (c ProviderModelConfig) IsEmpty() bool {
 		!c.ReasoningProbed && c.Extra == nil
 }
 
-// UnmarshalJSON decodes the known per-model fields and preserves unknown keys.
-func (c *ProviderModelConfig) UnmarshalJSON(data []byte) error {
-	var obj map[string]json.RawMessage
-	if err := json.Unmarshal(data, &obj); err != nil {
-		return err
-	}
-	c.Extra = make(map[string]json.RawMessage)
-	for key, val := range obj {
-		switch key {
-		case "personality":
-			if err := json.Unmarshal(val, &c.Personality); err != nil {
-				return err
-			}
-		case "promptMode":
-			if err := json.Unmarshal(val, &c.PromptMode); err != nil {
-				return err
-			}
-		case "temperature":
-			var f float64
-			if err := json.Unmarshal(val, &f); err != nil {
-				return err
-			}
-			c.Temperature = &f
-		case "contextLimit":
-			var n int
-			if err := json.Unmarshal(val, &n); err != nil {
-				return err
-			}
-			c.ContextLimit = &n
-		case "reasoningEffort":
-			if err := json.Unmarshal(val, &c.ReasoningEffort); err != nil {
-				return err
-			}
-		case "showThinking":
-			if err := json.Unmarshal(val, &c.ShowThinking); err != nil {
-				return err
-			}
-		case "reasoningHistory":
-			if err := json.Unmarshal(val, &c.ReasoningHistory); err != nil {
-				return err
-			}
-		case "chatTemplateKwargs":
-			if err := json.Unmarshal(val, &c.ChatTemplateKwargs); err != nil {
-				return err
-			}
-		case "thinkingBudgetTokens":
-			var n int
-			if err := json.Unmarshal(val, &n); err != nil {
-				return err
-			}
-			c.ThinkingBudgetTokens = &n
-		case "hardThinkingBudget":
-			if err := json.Unmarshal(val, &c.HardThinkingBudget); err != nil {
-				return err
-			}
-		case "reasoningSupported":
-			if err := json.Unmarshal(val, &c.ReasoningSupported); err != nil {
-				return err
-			}
-		case "reasoningMandatory":
-			if err := json.Unmarshal(val, &c.ReasoningMandatory); err != nil {
-				return err
-			}
-		case "reasoningEfforts":
-			if err := json.Unmarshal(val, &c.ReasoningEfforts); err != nil {
-				return err
-			}
-		case "thinkingTypes":
-			if err := json.Unmarshal(val, &c.ThinkingTypes); err != nil {
-				return err
-			}
-		case "maxOutputTokens":
-			var n int
-			if err := json.Unmarshal(val, &n); err != nil {
-				return err
-			}
-			c.MaxOutputTokens = &n
-		case "reasoningDefaultEffort":
-			if err := json.Unmarshal(val, &c.ReasoningDefaultEffort); err != nil {
-				return err
-			}
-		case "reasoningProbed":
-			if err := json.Unmarshal(val, &c.ReasoningProbed); err != nil {
-				return err
-			}
-		default:
-			c.Extra[key] = val
-		}
-	}
-	if len(c.Extra) == 0 {
-		c.Extra = nil
-	}
-	return nil
-}
-
-// MarshalJSON emits the known per-model fields plus any preserved unknown keys.
-func (c ProviderModelConfig) MarshalJSON() ([]byte, error) {
-	obj := make(map[string]json.RawMessage)
-	if c.Personality != "" {
-		b, err := json.Marshal(c.Personality)
-		if err != nil {
-			return nil, err
-		}
-		obj["personality"] = b
-	}
-	if c.PromptMode != "" {
-		b, err := json.Marshal(c.PromptMode)
-		if err != nil {
-			return nil, err
-		}
-		obj["promptMode"] = b
-	}
-	if c.Temperature != nil {
-		b, err := json.Marshal(*c.Temperature)
-		if err != nil {
-			return nil, err
-		}
-		obj["temperature"] = b
-	}
-	if c.ContextLimit != nil {
-		b, err := json.Marshal(*c.ContextLimit)
-		if err != nil {
-			return nil, err
-		}
-		obj["contextLimit"] = b
-	}
-	if c.ReasoningEffort != "" {
-		b, err := json.Marshal(c.ReasoningEffort)
-		if err != nil {
-			return nil, err
-		}
-		obj["reasoningEffort"] = b
-	}
-	if c.ShowThinking != nil {
-		b, err := json.Marshal(*c.ShowThinking)
-		if err != nil {
-			return nil, err
-		}
-		obj["showThinking"] = b
-	}
-	if c.ReasoningHistory != "" {
-		b, err := json.Marshal(c.ReasoningHistory)
-		if err != nil {
-			return nil, err
-		}
-		obj["reasoningHistory"] = b
-	}
-	if len(c.ChatTemplateKwargs) > 0 {
-		b, err := json.Marshal(c.ChatTemplateKwargs)
-		if err != nil {
-			return nil, err
-		}
-		obj["chatTemplateKwargs"] = b
-	}
-	if c.ThinkingBudgetTokens != nil {
-		b, err := json.Marshal(*c.ThinkingBudgetTokens)
-		if err != nil {
-			return nil, err
-		}
-		obj["thinkingBudgetTokens"] = b
-	}
-	if c.HardThinkingBudget != nil {
-		b, err := json.Marshal(*c.HardThinkingBudget)
-		if err != nil {
-			return nil, err
-		}
-		obj["hardThinkingBudget"] = b
-	}
-	if c.ReasoningSupported != nil {
-		b, err := json.Marshal(*c.ReasoningSupported)
-		if err != nil {
-			return nil, err
-		}
-		obj["reasoningSupported"] = b
-	}
-	if c.ReasoningMandatory != nil {
-		b, err := json.Marshal(*c.ReasoningMandatory)
-		if err != nil {
-			return nil, err
-		}
-		obj["reasoningMandatory"] = b
-	}
-	if len(c.ReasoningEfforts) > 0 {
-		b, err := json.Marshal(c.ReasoningEfforts)
-		if err != nil {
-			return nil, err
-		}
-		obj["reasoningEfforts"] = b
-	}
-	if len(c.ThinkingTypes) > 0 {
-		b, err := json.Marshal(c.ThinkingTypes)
-		if err != nil {
-			return nil, err
-		}
-		obj["thinkingTypes"] = b
-	}
-	if c.MaxOutputTokens != nil {
-		b, err := json.Marshal(*c.MaxOutputTokens)
-		if err != nil {
-			return nil, err
-		}
-		obj["maxOutputTokens"] = b
-	}
-	if c.ReasoningDefaultEffort != "" {
-		b, err := json.Marshal(c.ReasoningDefaultEffort)
-		if err != nil {
-			return nil, err
-		}
-		obj["reasoningDefaultEffort"] = b
-	}
-	if c.ReasoningProbed {
-		b, err := json.Marshal(c.ReasoningProbed)
-		if err != nil {
-			return nil, err
-		}
-		obj["reasoningProbed"] = b
-	}
-	for key, val := range c.Extra {
-		obj[key] = val
-	}
-	return json.Marshal(obj)
-}
-
 // CustomProviderDefinition is a user-defined OpenAI-compatible provider under
 // providers.custom.<id> (fork CustomProviderDefinition).
 type CustomProviderDefinition struct {
-	DisplayName         string                     `json:"displayName"`
-	BaseURL             string                     `json:"baseUrl"`
+	DisplayName         string                     `json:"displayName,omitempty"`
+	BaseURL             string                     `json:"baseUrl,omitempty"`
 	DefaultModel        string                     `json:"defaultModel,omitempty"`
-	DefaultContextLimit *int                       `json:"defaultContextLimit,omitempty"`
+	DefaultContextLimit *int                       `json:"defaultContextLimit,omitzero"`
 	APIKeyEnvVar        string                     `json:"apiKeyEnvVar,omitempty"`
 	WireFormat          WireFormat                 `json:"wireFormat,omitempty"`
 	WorkspaceID         string                     `json:"workspaceId,omitempty"`
-	Extra               map[string]json.RawMessage `json:"-"`
+	Extra               map[string]json.RawMessage `json:",embed"`
 }
 
 // ProvidersSettings is the typed providers.* subset from settings.json.
 type ProvidersSettings struct {
 	Active          string                              `json:"active,omitempty"`
-	OpenAI          *ProviderInstanceConfig             `json:"openai,omitempty"`
-	GeminiAPIKey    *ProviderInstanceConfig             `json:"gemini-apikey,omitempty"`
-	OpenAIResponses *ProviderInstanceConfig             `json:"openai-responses,omitempty"`
+	OpenAI          *ProviderInstanceConfig             `json:"openai,omitzero"`
+	GeminiAPIKey    *ProviderInstanceConfig             `json:"gemini-apikey,omitzero"`
+	OpenAIResponses *ProviderInstanceConfig             `json:"openai-responses,omitzero"`
 	Custom          map[string]CustomProviderDefinition `json:"custom,omitempty"`
-	// Extra holds other provider instance blocks (e.g. openai-responses, local-vllm)
+	// Extra holds other provider instance blocks (e.g. gemini-vertex, local-vllm)
 	// as raw JSON so round-trip does not drop keys Sagittarius does not model yet.
-	Extra map[string]json.RawMessage `json:"-"`
+	Extra map[string]json.RawMessage `json:",embed"`
 }
 
 // Settings is the in-memory view of settings.json with typed providers and
 // passthrough for all other top-level sections.
 type Settings struct {
-	Providers   *ProvidersSettings
-	Sagittarius *SagittariusSettings
-	Security    *SecuritySettings
+	Providers   *ProvidersSettings   `json:"providers,omitempty"`
+	Sagittarius *SagittariusSettings `json:"sagittarius,omitempty"`
+	Security    *SecuritySettings    `json:"security,omitempty"`
 	// Raw preserves untouched top-level JSON keys (ui, general, mcp, …).
-	Raw map[string]json.RawMessage
+	Raw map[string]json.RawMessage `json:",embed"`
 }
 
 // ActiveProvider returns the effective active provider id.
@@ -469,9 +246,8 @@ func (s *Settings) ProviderInstance(id string) *ProviderInstanceConfig {
 		return s.Providers.OpenAIResponses
 	default:
 		if raw, ok := s.Providers.Extra[NormalizeProviderID(id)]; ok {
-			var cfg ProviderInstanceConfig
-			if err := json.Unmarshal(raw, &cfg); err == nil {
-				return &cfg
+			if cfg, err := decodeConfigFragment[ProviderInstanceConfig](raw); err == nil {
+				return cfg
 			}
 		}
 		return nil

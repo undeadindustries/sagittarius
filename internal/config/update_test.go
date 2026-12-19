@@ -52,7 +52,7 @@ func TestUpdateAutoCheckEnabled(t *testing.T) {
 func TestUpdateConfigJSON(t *testing.T) {
 	data := []byte(`{"update": {"autoCheck": false, "unknownKey": "val"}}`)
 
-	s, err := unmarshalSagittarius(data)
+	s, err := decodeConfigFragment[SagittariusSettings](data)
 	if err != nil {
 		t.Fatalf("unmarshal error: %v", err)
 	}
@@ -66,7 +66,7 @@ func TestUpdateConfigJSON(t *testing.T) {
 		t.Errorf("expected unknownKey=val, got %s", s.Update.Extra["unknownKey"])
 	}
 
-	b, err := marshalSagittarius(s)
+	b, err := encodeConfigFragment(s)
 	if err != nil {
 		t.Fatalf("marshal error: %v", err)
 	}

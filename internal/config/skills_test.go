@@ -47,11 +47,11 @@ func TestSkillsEnabled(t *testing.T) {
 // re-enable skills.
 func TestSkillsEnabledRoundTrip(t *testing.T) {
 	off := false
-	raw, err := marshalSagittarius(&SagittariusSettings{SkillsEnabled: &off})
+	raw, err := encodeConfigFragment(&SagittariusSettings{SkillsEnabled: &off})
 	if err != nil {
 		t.Fatal(err)
 	}
-	got, err := unmarshalSagittarius(raw)
+	got, err := decodeConfigFragment[SagittariusSettings](raw)
 	if err != nil {
 		t.Fatal(err)
 	}

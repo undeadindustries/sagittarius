@@ -107,14 +107,14 @@ func TestMergeSystemPromptConfigSelectionUnit(t *testing.T) {
 func TestSystemPromptConfigCustomRoundTrip(t *testing.T) {
 	t.Parallel()
 	raw := json.RawMessage(`{"custom":"reviewer","futureKey":true}`)
-	cfg, err := unmarshalSystemPromptConfig(raw)
+	cfg, err := decodeConfigFragment[SagittariusSystemPromptConfig](raw)
 	if err != nil {
 		t.Fatalf("unmarshal: %v", err)
 	}
 	if cfg.Custom != "reviewer" {
 		t.Fatalf("Custom = %q", cfg.Custom)
 	}
-	out, err := marshalSystemPromptConfig(cfg)
+	out, err := encodeConfigFragment(cfg)
 	if err != nil {
 		t.Fatalf("marshal: %v", err)
 	}
@@ -122,7 +122,7 @@ func TestSystemPromptConfigCustomRoundTrip(t *testing.T) {
 	if !strings.Contains(s, `"custom":"reviewer"`) || !strings.Contains(s, `"futureKey":true`) {
 		t.Fatalf("round trip = %s", s)
 	}
-	if _, err := unmarshalSystemPromptConfig(json.RawMessage(`{"custom":5}`)); err == nil {
+	if _, err := decodeConfigFragment[SagittariusSystemPromptConfig]([]byte(`{"custom":5}`)); err == nil {
 		t.Fatal("expected error for non-string custom")
 	}
 }

@@ -1,6 +1,7 @@
 package config
 
 import (
+	"encoding/json"
 	"reflect"
 	"testing"
 )
@@ -156,5 +157,70 @@ func TestMergeSagittarius_DoesNotMutateInputs(t *testing.T) {
 	}
 	if project.Web.FetchEnabled != nil {
 		t.Fatal("project.Web.FetchEnabled mutated by merge")
+	}
+}
+
+func TestMergeSubagentsAndExtraNonAliasing(t *testing.T) {
+	t.Parallel()
+
+	global := &SagittariusSettings{
+		Subagents: &SagittariusSubagents{
+			MaxAttempts:   new(2),
+			MaxConcurrent: new(8),
+			Default:       SagittariusSubagentConfig{Provider: "openrouter", Model: "g-default"},
+			Research:      &SagittariusSubagentClass{Enabled: new(true), Provider: "openrouter", Model: "qwen"},
+			Reviewer:      &SagittariusSubagentClass{Enabled: new(true), MaxFixRounds: new(1)},
+			Named:         map[string]SagittariusSubagentConfig{"alpha": {Model: "g-alpha"}},
+		},
+		Extra: map[string]json.RawMessage{"gOnly": json.RawMessage(`1`), "shared": json.RawMessage(`"g"`)},
+	}
+	project := &SagittariusSettings{
+		Subagents: &SagittariusSubagents{
+			MaxAttempts:   new(4),
+			MaxConcurrent: new(3),
+			Default:       SagittariusSubagentConfig{Model: "p-default"},
+			Research:      &SagittariusSubagentClass{Model: "claude-sonnet-4"},
+			Reviewer:      &SagittariusSubagentClass{Enabled: new(false), MaxFixRounds: new(3)},
+			Named:         map[string]SagittariusSubagentConfig{"beta": {Model: "p-beta"}},
+		},
+		Extra: map[string]json.RawMessage{"pOnly": json.RawMessage(`2`), "shared": json.RawMessage(`"p"`)},
+	}
+
+	got := mergeSagittarius(global, project)
+	if got.Subagents == nil {
+		t.Fatal("Subagents is nil")
+	}
+	if got.Subagents.MaxAttempts == nil || *got.Subagents.MaxAttempts != 4 {
+		t.Errorf("MaxAttempts = %v, want 4", got.Subagents.MaxAttempts)
+	}
+	if got.Subagents.MaxConcurrent == nil || *got.Subagents.MaxConcurrent != 3 {
+		t.Errorf("MaxConcurrent = %v, want 3", got.Subagents.MaxConcurrent)
+	}
+	if got.Subagents.Default.Provider != "" || got.Subagents.Default.Model != "p-default" {
+		t.Errorf("Default = %+v, want provider cleared with project model", got.Subagents.Default)
+	}
+	if got.Subagents.Research.Provider != "" || got.Subagents.Research.Model != "claude-sonnet-4" {
+		t.Errorf("Research = %+v, want (provider, model) pair replaced atomically", got.Subagents.Research)
+	}
+	if got.Subagents.Reviewer == nil || got.Subagents.Reviewer.Enabled == nil || *got.Subagents.Reviewer.Enabled {
+		t.Errorf("Reviewer.Enabled = %+v, want false", got.Subagents.Reviewer)
+	}
+	if got.Subagents.Reviewer.MaxFixRounds == nil || *got.Subagents.Reviewer.MaxFixRounds != 3 {
+		t.Errorf("Reviewer.MaxFixRounds = %+v, want 3", got.Subagents.Reviewer)
+	}
+	if got.Subagents.Named["alpha"].Model != "g-alpha" || got.Subagents.Named["beta"].Model != "p-beta" {
+		t.Errorf("Named = %+v, want both alpha and beta merged", got.Subagents.Named)
+	}
+	if string(got.Extra["gOnly"]) != `1` || string(got.Extra["pOnly"]) != `2` || string(got.Extra["shared"]) != `"p"` {
+		t.Errorf("Extra = %v, want merged global+project", got.Extra)
+	}
+	// Mutating merged maps must not alias global inputs.
+	got.Extra["mutated"] = json.RawMessage(`true`)
+	got.Subagents.Named["mutated"] = SagittariusSubagentConfig{Model: "x"}
+	if _, leaked := global.Extra["mutated"]; leaked {
+		t.Error("merged.Extra aliased global.Extra")
+	}
+	if _, leaked := global.Subagents.Named["mutated"]; leaked {
+		t.Error("merged.Subagents.Named aliased global.Subagents.Named")
 	}
 }

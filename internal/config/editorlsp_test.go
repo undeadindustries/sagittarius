@@ -8,9 +8,9 @@ import (
 func TestEditorLSPSettingsRoundTrip(t *testing.T) {
 	t.Parallel()
 
-	s, err := unmarshalSagittarius(json.RawMessage(`{"editorLsp":{"enabled":false,"future":1}}`))
+	s, err := decodeConfigFragment[SagittariusSettings]([]byte(`{"editorLsp":{"enabled":false,"future":1}}`))
 	if err != nil {
-		t.Fatalf("unmarshalSagittarius: %v", err)
+		t.Fatalf("decodeConfigFragment: %v", err)
 	}
 	if s.EditorLSP == nil || s.EditorLSP.Enabled == nil || *s.EditorLSP.Enabled {
 		t.Fatalf("EditorLSP = %+v, want enabled=false", s.EditorLSP)
@@ -18,17 +18,17 @@ func TestEditorLSPSettingsRoundTrip(t *testing.T) {
 	if _, ok := s.Extra["editorLsp"]; ok {
 		t.Fatal("editorLsp leaked into Extra")
 	}
-	raw, err := marshalSagittarius(s)
+	raw, err := encodeConfigFragment(s)
 	if err != nil {
-		t.Fatalf("marshalSagittarius: %v", err)
+		t.Fatalf("encodeConfigFragment: %v", err)
 	}
 	var obj map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &obj); err != nil {
 		t.Fatalf("unmarshal serialized: %v", err)
 	}
-	reparsed, err := unmarshalEditorLSPSettings(obj["editorLsp"])
+	reparsed, err := decodeConfigFragment[EditorLSPSettings](obj["editorLsp"])
 	if err != nil {
-		t.Fatalf("unmarshalEditorLSPSettings: %v", err)
+		t.Fatalf("decodeConfigFragment(editorLsp): %v", err)
 	}
 	if reparsed == nil || reparsed.Enabled == nil || *reparsed.Enabled {
 		t.Fatalf("reserialized = %+v", reparsed)
@@ -40,12 +40,16 @@ func TestEditorLSPSettingsRoundTrip(t *testing.T) {
 
 func TestMarshalEditorLSPSettingsOmitsEmpty(t *testing.T) {
 	t.Parallel()
-	raw, err := marshalEditorLSPSettings(&EditorLSPSettings{})
+	raw, err := encodeConfigFragment(&SagittariusSettings{EditorLSP: &EditorLSPSettings{}})
 	if err != nil {
-		t.Fatalf("marshalEditorLSPSettings: %v", err)
+		t.Fatalf("encodeConfigFragment: %v", err)
 	}
-	if raw != nil {
-		t.Fatalf("raw = %s, want nil", raw)
+	var obj map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &obj); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if _, ok := obj["editorLsp"]; ok {
+		t.Fatalf("raw = %s, want empty editorLsp omitted", raw)
 	}
 }
 
