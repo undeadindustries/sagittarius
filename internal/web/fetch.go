@@ -147,8 +147,22 @@ var (
 	cgnatPrefix = netip.MustParsePrefix("100.64.0.0/10")
 	// thisNetPrefix covers RFC 1122 "this network" addresses (0.0.0.0/8).
 	thisNetPrefix = netip.MustParsePrefix("0.0.0.0/8")
+	// ietfProtoPrefix covers RFC 6890 IETF protocol assignments (192.0.0.0/24).
+	ietfProtoPrefix = netip.MustParsePrefix("192.0.0.0/24")
 	// benchmarkPrefix covers RFC 2544 IANA benchmark testing addresses.
 	benchmarkPrefix = netip.MustParsePrefix("198.18.0.0/15")
+	// reservedIPv4Prefix covers RFC 1112 reserved Class E + 255.255.255.255 broadcast (240.0.0.0/4).
+	reservedIPv4Prefix = netip.MustParsePrefix("240.0.0.0/4")
+	// ipv4CompatV6Prefix covers deprecated RFC 4291 §2.5.5.1 IPv4-compatible IPv6 (::/96).
+	ipv4CompatV6Prefix = netip.MustParsePrefix("::/96")
+	// nat64WellKnownPrefix covers RFC 6052 well-known IPv4/IPv6 translation (64:ff9b::/96).
+	nat64WellKnownPrefix = netip.MustParsePrefix("64:ff9b::/96")
+	// nat64LocalPrefix covers RFC 8215 local-use IPv4/IPv6 translation (64:ff9b:1::/48).
+	nat64LocalPrefix = netip.MustParsePrefix("64:ff9b:1::/48")
+	// sixToFourPrefix covers deprecated RFC 3056 / RFC 7526 6to4 addresses (2002::/16).
+	sixToFourPrefix = netip.MustParsePrefix("2002::/16")
+	// siteLocalV6Prefix covers deprecated RFC 3879 IPv6 site-local addresses (fec0::/10).
+	siteLocalV6Prefix = netip.MustParsePrefix("fec0::/10")
 )
 
 func isPrivateIP(ip net.IP) bool {
@@ -168,7 +182,14 @@ func isPrivateIP(ip net.IP) bool {
 	}
 	return cgnatPrefix.Contains(addr) ||
 		thisNetPrefix.Contains(addr) ||
-		benchmarkPrefix.Contains(addr)
+		ietfProtoPrefix.Contains(addr) ||
+		benchmarkPrefix.Contains(addr) ||
+		reservedIPv4Prefix.Contains(addr) ||
+		ipv4CompatV6Prefix.Contains(addr) ||
+		nat64WellKnownPrefix.Contains(addr) ||
+		nat64LocalPrefix.Contains(addr) ||
+		sixToFourPrefix.Contains(addr) ||
+		siteLocalV6Prefix.Contains(addr)
 }
 
 func safeDialContext(ctx context.Context, network, addr string) (net.Conn, error) {
@@ -210,6 +231,11 @@ func safeDialContext(ctx context.Context, network, addr string) (net.Conn, error
 
 func newSafeTransport() *http.Transport {
 	tr := http.DefaultTransport.(*http.Transport).Clone()
+	// Disable ambient HTTP(S)_PROXY so net/http always dials the target host
+	// through safeDialContext rather than tunneling unchecked private/metadata
+	// targets through an external proxy (or failing when a local proxy sits on
+	// 127.0.0.1 / RFC1918).
+	tr.Proxy = nil
 	tr.DialContext = safeDialContext
 	return tr
 }

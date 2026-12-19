@@ -1,6 +1,8 @@
 package contextmgmt
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -287,6 +289,38 @@ func TestMaskSkipsWhenMaskingInflates(t *testing.T) {
 	}
 	if res.MaskedCount != 0 {
 		t.Errorf("MaskedCount = %d, want 0", res.MaskedCount)
+	}
+	entries, err := os.ReadDir(filepath.Join(m.OutputDir, ToolOutputsDir))
+	if err == nil && len(entries) > 0 {
+		t.Errorf("expected no orphaned offload files when saved <= 0, found %d", len(entries))
+	}
+}
+
+func TestMaskAlreadyMaskedExcludedFromPrunableAndProtectionWindow(t *testing.T) {
+	t.Parallel()
+	m := newMasker(t, EstimateTokens)
+	maskedSnippet := formatMaskedSnippet(strings.Repeat("x", 1200), "/tmp/prior.txt")
+	history := []Message{
+		outMsg("old1", maskedSnippet),
+		outMsg("old2", maskedSnippet),
+		outMsg("old3", maskedSnippet),
+		outMsg("recent1", strings.Repeat("R", 8000)),
+		outMsg("recent2", strings.Repeat("R", 8000)),
+		{Role: RoleUser, Parts: []Part{{Text: "latest"}}},
+	}
+	// recent1 + recent2 = ~4,006 tokens. With ProtectionThresholdTokens = 2,500,
+	// recent2 (~2,003) + recent1 (~2,003) crosses the boundary on recent1, leaving
+	// only recent1 (~2,003) prunable because old1..old3 are skipped as already masked.
+	res, err := m.Mask(history, ToolOutputMaskingConfig{
+		ProtectionThresholdTokens:  2500,
+		MinPrunableThresholdTokens: 2500,
+		ProtectLatestTurn:          true,
+	})
+	if err != nil {
+		t.Fatalf("Mask: %v", err)
+	}
+	if res.MaskedCount != 0 {
+		t.Fatalf("MaskedCount = %d, want 0 (already-masked outputs must not inflate prunable total)", res.MaskedCount)
 	}
 }
 

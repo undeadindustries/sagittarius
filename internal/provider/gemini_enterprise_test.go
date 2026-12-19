@@ -2547,6 +2547,16 @@ func TestEnterpriseToolRepairPipelineAndAntiTruncation(t *testing.T) {
 					}
 				},
 			},
+			{
+				name:     "capitalized wrapper keys in repaired payload",
+				raw:      `{"Name":"write_file","Args":{"file_path":"a.txt","content":"echo \$HOME"}}`,
+				wantTool: "write_file",
+				check: func(t *testing.T, args map[string]any) {
+					if args["file_path"] != "a.txt" || args["content"] != `echo \$HOME` {
+						t.Fatalf("args = %+v", args)
+					}
+				},
+			},
 		}
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
@@ -2556,6 +2566,16 @@ func TestEnterpriseToolRepairPipelineAndAntiTruncation(t *testing.T) {
 				}
 				tc.check(t, args)
 			})
+		}
+
+		// Delimiter-mangled wrapper keys ("n-a-m-e", "a_r_g_s") must be rejected
+		// on the strict path rather than folded across '_' and '-'.
+		if name, args, _, err := decodeEnterpriseToolCallPayloadWithSchema(
+			`{"n-a-m-e":"run_shell_command","a_r_g_s":{"command":"ls"}}`,
+			true,
+			schemas,
+		); err == nil {
+			t.Fatalf("expected delimiter-mangled wrapper keys to fail, got (%q, %+v)", name, args)
 		}
 	})
 

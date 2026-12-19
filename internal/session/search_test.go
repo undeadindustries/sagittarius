@@ -273,19 +273,22 @@ func TestSearchNoMatches(t *testing.T) {
 }
 
 // TestSearchUnicodeCaseFoldAlignment verifies that characters whose lowercase
-// UTF-8 encoding expands in byte length (such as 'İ' U+0130: 2 bytes -> 3 bytes)
-// never cause byte-offset misalignment, split UTF-8 runes, or out-of-bounds panics.
+// UTF-8 encoding changes byte length ('İ' U+0130: 2 -> 1 byte; 'K' U+212A:
+// 3 -> 1 byte; 'Ⱥ' U+023A: 2 -> 3 bytes) match both ASCII and Unicode queries
+// without byte-offset misalignment, split UTF-8 runes, or out-of-bounds panics.
 func TestSearchUnicodeCaseFoldAlignment(t *testing.T) {
 	t.Parallel()
 
 	dir := t.TempDir()
 	rec := session.NewRecorder(dir, "search-unicode-test", session.ProjectHash(dir), "main")
-	// 25 copies of 'İ' grow by 25 bytes when lowercased; placing a short ASCII
-	// needle at the end previously panicked on text[:byteIdx].
-	rec.RecordUserMessage(strings.Repeat("İ", 25) + " TARGET")
-	rec.RecordModelMessage(strings.Repeat("İ", 400)+" CAFÉ "+strings.Repeat("İ", 400), nil)
+	// 25 copies of 'Ⱥ' (U+023A) grow from 2 bytes to 3 bytes ("ⱥ") when
+	// lowercased (+25 bytes); 'İ' (U+0130) shrinks from 2 bytes to 1 byte ("i").
+	rec.RecordUserMessage(strings.Repeat("Ⱥ", 25) + " TARGET")
+	rec.RecordModelMessage(strings.Repeat("Ⱥ", 400)+" CAFÉ "+strings.Repeat("Ⱥ", 400), nil)
+	rec.RecordUserMessage("Flight to İstanbul tomorrow")
+	rec.RecordModelMessage("Sensor reading 300 \u212a nominal", nil)
 
-	t.Run("ascii_needle_after_dotted_I", func(t *testing.T) {
+	t.Run("ascii_needle_after_expanding_unicode", func(t *testing.T) {
 		res, err := session.Search(rec.FilePath(), session.SearchOptions{Query: "target"})
 		if err != nil {
 			t.Fatalf("Search: %v", err)
@@ -299,7 +302,7 @@ func TestSearchUnicodeCaseFoldAlignment(t *testing.T) {
 		}
 	})
 
-	t.Run("unicode_needle_after_dotted_I_windowed", func(t *testing.T) {
+	t.Run("unicode_needle_after_expanding_unicode_windowed", func(t *testing.T) {
 		res, err := session.Search(rec.FilePath(), session.SearchOptions{Query: "café"})
 		if err != nil {
 			t.Fatalf("Search: %v", err)
@@ -313,6 +316,34 @@ func TestSearchUnicodeCaseFoldAlignment(t *testing.T) {
 		}
 		if !strings.HasPrefix(ex, "…") || !strings.HasSuffix(ex, "…") {
 			t.Fatalf("excerpt = %q, want elision markers on both sides", ex)
+		}
+	})
+
+	t.Run("ascii_query_matches_turkish_dotted_capital_I", func(t *testing.T) {
+		res, err := session.Search(rec.FilePath(), session.SearchOptions{Query: "istanbul"})
+		if err != nil {
+			t.Fatalf("Search: %v", err)
+		}
+		if res.Total != 1 || len(res.Matches) != 1 {
+			t.Fatalf("Total=%d Matches=%d, want 1", res.Total, len(res.Matches))
+		}
+		ex := res.Matches[0].Excerpt
+		if !utf8.ValidString(ex) || !strings.Contains(ex, "İstanbul") {
+			t.Fatalf("excerpt = %q, want valid UTF-8 containing İstanbul", ex)
+		}
+	})
+
+	t.Run("ascii_query_matches_kelvin_sign", func(t *testing.T) {
+		res, err := session.Search(rec.FilePath(), session.SearchOptions{Query: "300 k"})
+		if err != nil {
+			t.Fatalf("Search: %v", err)
+		}
+		if res.Total != 1 || len(res.Matches) != 1 {
+			t.Fatalf("Total=%d Matches=%d, want 1", res.Total, len(res.Matches))
+		}
+		ex := res.Matches[0].Excerpt
+		if !utf8.ValidString(ex) || !strings.Contains(ex, "300 \u212a") {
+			t.Fatalf("excerpt = %q, want valid UTF-8 containing 300 K", ex)
 		}
 	})
 }

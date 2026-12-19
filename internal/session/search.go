@@ -176,9 +176,31 @@ func isASCII(s string) bool {
 	return true
 }
 
+// UTF-8 byte sequences of the only two Unicode code points above U+007F whose
+// strings.ToLower mapping produces ASCII bytes in Go:
+//   - U+0130 'İ' (Latin Capital Letter I With Dot Above) -> "i" (2 -> 1 byte)
+//   - U+212A 'K' (Kelvin Sign) -> "k" (3 -> 1 byte)
+const (
+	utf8CapitalIDotted = "\xc4\xb0"
+	utf8KelvinSign     = "\xe2\x84\xaa"
+)
+
+func hasUnicodeToASCIIFoldBytes(b []byte) bool {
+	return bytes.Contains(b, []byte(utf8CapitalIDotted)) || bytes.Contains(b, []byte(utf8KelvinSign))
+}
+
+func hasUnicodeToASCIIFoldString(s string) bool {
+	return strings.Contains(s, utf8CapitalIDotted) || strings.Contains(s, utf8KelvinSign)
+}
+
 func rawLineMatches(line []byte, lowerNeedle string, needleIsASCII bool) bool {
 	if needleIsASCII {
-		return containsFoldASCII(line, lowerNeedle)
+		if containsFoldASCII(line, lowerNeedle) {
+			return true
+		}
+		if !hasUnicodeToASCIIFoldBytes(line) {
+			return false
+		}
 	}
 	return strings.Contains(strings.ToLower(string(line)), lowerNeedle)
 }
@@ -297,7 +319,7 @@ func matchFoldASCIIString(seg, lowerNeedle string) bool {
 // indexFoldUnicode finds lowerNeedle (already lowercased via strings.ToLower)
 // inside text and maps the lowered byte span back to valid UTF-8 rune
 // boundaries in text, avoiding slice-offset drift when case folding changes
-// byte length (for example 'İ' U+0130: 2 bytes -> 3 bytes).
+// byte length (for example 'İ' U+0130: 2 -> 1 byte, or 'Ⱥ' U+023A: 2 -> 3 bytes).
 func indexFoldUnicode(text, lowerNeedle string) (start, end int, ok bool) {
 	lower := strings.ToLower(text)
 	lowerStart := strings.Index(lower, lowerNeedle)
@@ -349,7 +371,7 @@ func matchLine(line []byte, turn int, needle string, needleIsASCII bool, want Se
 	text := messageText(rec)
 	var matchStart, matchEnd int
 	var found bool
-	if needleIsASCII {
+	if needleIsASCII && !hasUnicodeToASCIIFoldString(text) {
 		matchStart, matchEnd, found = indexFoldASCIIString(text, needle)
 	} else {
 		matchStart, matchEnd, found = indexFoldUnicode(text, needle)

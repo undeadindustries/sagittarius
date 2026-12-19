@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 )
 
@@ -128,6 +129,15 @@ func TestIsPrivateIP(t *testing.T) {
 		{"10.0.0.1", true},
 		{"169.254.169.254", true},
 		{"::", true},
+		// Reserved / special-purpose IPv4 & IPv6-embedded translation prefixes
+		{"192.0.0.1", true},
+		{"240.0.0.1", true},
+		{"255.255.255.255", true},
+		{"::a9fe:a9fe", true},
+		{"64:ff9b::a9fe:a9fe", true},
+		{"64:ff9b:1::a9fe:a9fe", true},
+		{"2002:a9fe:a9fe::1", true},
+		{"fec0::1", true},
 		// Public addresses (including boundaries around blocked ranges)
 		{"8.8.8.8", false},
 		{"100.63.255.255", false},
@@ -160,8 +170,8 @@ func TestSafeHTTPClientClonesDefaultTransport(t *testing.T) {
 	if !tr.ForceAttemptHTTP2 {
 		t.Error("expected cloned transport to preserve ForceAttemptHTTP2")
 	}
-	if tr.Proxy == nil {
-		t.Error("expected cloned transport to preserve ProxyFromEnvironment")
+	if tr.Proxy != nil {
+		t.Error("expected cloned transport to clear Proxy so HTTP(S)_PROXY cannot bypass SSRF checks")
 	}
 	if tr.TLSHandshakeTimeout == 0 {
 		t.Error("expected cloned transport to preserve TLSHandshakeTimeout")
@@ -191,6 +201,31 @@ func TestFetchURLBlocksPrivateIP(t *testing.T) {
 
 	if _, err := FetchURL(context.Background(), srv.URL, 1024); err == nil {
 		t.Fatal("expected fetch to fail due to private IP block, but it succeeded")
+	}
+}
+
+func TestFetchURLIgnoresEnvProxyForSSRF(t *testing.T) {
+	var proxyHits atomic.Int32
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		proxyHits.Add(1)
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("proxied metadata"))
+	}))
+	defer proxy.Close()
+
+	t.Setenv("HTTP_PROXY", proxy.URL)
+	t.Setenv("HTTPS_PROXY", proxy.URL)
+	t.Setenv("NO_PROXY", "")
+
+	_, err := FetchURL(context.Background(), "http://169.254.169.254/latest/meta-data/", 1024)
+	if err == nil {
+		t.Fatal("expected FetchURL to block 169.254.169.254 even when HTTP_PROXY is set")
+	}
+	if !strings.Contains(err.Error(), "access to private IP blocked") {
+		t.Fatalf("unexpected error %q, want private IP block", err.Error())
+	}
+	if got := proxyHits.Load(); got != 0 {
+		t.Fatalf("proxy received %d requests, want 0", got)
 	}
 }
 

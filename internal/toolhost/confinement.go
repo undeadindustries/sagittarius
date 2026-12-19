@@ -197,8 +197,7 @@ func openSandbox(wsRoot, homeDir string, enforce bool, extraAllowedRoots []strin
 
 	// If <home>/.sagittarius/tmp could not be created (for example, service
 	// accounts like www-data whose home is root-owned /var/www 0755), fall back
-	// to a private per-UID scratch mount under os.TempDir() (or os.TempDir()
-	// directly on Windows).
+	// to a dedicated owner-only scratch subdirectory under os.TempDir().
 	if tempDir == "" {
 		if m, ok := openFallbackScratchMount(); ok {
 			mounts = append(mounts, m)

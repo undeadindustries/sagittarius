@@ -1054,12 +1054,19 @@ func newCLIApp(sess *engine.Session) *agent.App {
 
 // isSignalCanceled reports whether ctx was canceled by an OS signal via
 // signal.NotifyContext rather than an internal context.Canceled or deadline.
+//
+// In Go's os/signal package, NotifyContext cancels with an unexported
+// signalError whose Is(context.Canceled) method returns true, while stop() and
+// context.WithCancel set the cause to the sentinel context.Canceled itself.
+// Checking cause != context.Canceled (with ctx.Err() == context.Canceled)
+// distinguishes a real OS signal from clean stop(), internal cancellation, and
+// expired deadlines.
 func isSignalCanceled(ctx context.Context) bool {
-	if ctx == nil || ctx.Err() == nil {
+	if ctx == nil || ctx.Err() != context.Canceled {
 		return false
 	}
 	cause := context.Cause(ctx)
-	return !errors.Is(cause, context.Canceled) && !errors.Is(cause, context.DeadlineExceeded)
+	return cause != nil && cause != context.Canceled && !errors.Is(cause, context.DeadlineExceeded)
 }
 
 func consumeHeadlessBangText(ctx context.Context, events <-chan ui.StreamEvent) int {

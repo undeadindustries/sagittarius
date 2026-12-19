@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 )
 
@@ -192,6 +193,16 @@ func TestOpenFallbackScratchMount(t *testing.T) {
 	defer func() { _ = m.root.Close() }()
 	if m.abs == "" || m.root == nil {
 		t.Fatalf("unexpected fallback scratch mount: %+v", m)
+	}
+	cleanTemp := filepath.Clean(os.TempDir())
+	if realTemp, err := filepath.EvalSymlinks(cleanTemp); err == nil {
+		cleanTemp = realTemp
+	}
+	if filepath.Clean(m.abs) == filepath.Clean(cleanTemp) {
+		t.Fatalf("fallback scratch mount %q must be a dedicated subdirectory, not os.TempDir() itself", m.abs)
+	}
+	if !strings.HasPrefix(strings.ToLower(filepath.Base(m.abs)), "sagittarius") {
+		t.Fatalf("fallback scratch mount base = %q, want prefix 'sagittarius'", filepath.Base(m.abs))
 	}
 	if _, err := m.root.Stat("."); err != nil {
 		t.Fatalf("fallback root Stat(.): %v", err)

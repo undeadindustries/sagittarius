@@ -71,40 +71,118 @@ func TruncateHistoryToFit(history []Message, targetTokens int, estimate Estimate
 		}
 	}
 
-	midIdx := leadEnd
-	droppedCount := 0
-	for currentTokens > targetTokens && midIdx < suffixStart {
-		n := leadingTurnLength(history[midIdx:suffixStart])
-		if estimate != nil {
-			for k := range n {
-				currentTokens -= estimate(history[midIdx+k].Parts)
-			}
-		}
-		midIdx += n
-		droppedCount += n
-	}
-
 	buildKept := func(from int) []Message {
 		out := make([]Message, 0, leadEnd+(len(history)-from))
 		out = append(out, history[:leadEnd]...)
 		return append(out, history[from:]...)
 	}
 
-	out := buildKept(midIdx)
-	finalTokens := estimateHistoryTokens(out, estimate)
-	// Account for any per-message floor rounding drift against full-history estimation.
-	for estimate != nil && finalTokens > targetTokens && midIdx < suffixStart {
-		n := leadingTurnLength(history[midIdx:suffixStart])
-		midIdx += n
-		droppedCount += n
-		out = buildKept(midIdx)
-		finalTokens = estimateHistoryTokens(out, estimate)
+	if estimate == nil {
+		out := buildKept(suffixStart)
+		return TruncationResult{
+			NewHistory:    out,
+			DroppedCount:  suffixStart - leadEnd,
+			NewTokenCount: conservativeMaxTokens,
+		}
+	}
+
+	// Partition middle [leadEnd, suffixStart) into whole-turn start boundaries,
+	// terminated by suffixStart so turnStarts[i]..turnStarts[i+1] is turn i.
+	turnStarts := make([]int, 0, 16)
+	for pos := leadEnd; pos < suffixStart; {
+		turnStarts = append(turnStarts, pos)
+		pos += leadingTurnLength(history[pos:suffixStart])
+	}
+	turnStarts = append(turnStarts, suffixStart)
+	k := len(turnStarts) - 1
+
+	// Fast O(N) scan using per-message estimates to find a tight starting turn
+	// index, then refine with galloping + binary search on exact
+	// estimateHistoryTokens so per-message floor/ceil rounding never drops extra
+	// turns or stops above targetTokens.
+	idx := 0
+	for currentTokens > targetTokens && idx < k {
+		for m := turnStarts[idx]; m < turnStarts[idx+1]; m++ {
+			currentTokens -= estimate(history[m].Parts)
+		}
+		idx++
+	}
+
+	probe := func(i int) ([]Message, int) {
+		cand := buildKept(turnStarts[i])
+		return cand, estimateHistoryTokens(cand, estimate)
+	}
+
+	idxOut, idxTok := probe(idx)
+	var hi int
+	var hiOut []Message
+	var hiTok int
+
+	if idxTok <= targetTokens {
+		lo := 0
+		hi, hiOut, hiTok = idx, idxOut, idxTok
+		for step := 1; hi-step > 0; step *= 2 {
+			p := hi - step
+			if pOut, pTok := probe(p); pTok <= targetTokens {
+				hi, hiOut, hiTok = p, pOut, pTok
+			} else {
+				lo = p
+				break
+			}
+		}
+		for hi-lo > 1 {
+			mid := lo + (hi-lo)/2
+			if mOut, mTok := probe(mid); mTok <= targetTokens {
+				hi, hiOut, hiTok = mid, mOut, mTok
+			} else {
+				lo = mid
+			}
+		}
+	} else {
+		if idx == k {
+			return TruncationResult{
+				NewHistory:    idxOut,
+				DroppedCount:  turnStarts[k] - leadEnd,
+				NewTokenCount: idxTok,
+			}
+		}
+		lo := idx
+		foundHi := false
+		for step := 1; lo+step < k; step *= 2 {
+			p := lo + step
+			if pOut, pTok := probe(p); pTok > targetTokens {
+				lo = p
+			} else {
+				hi, hiOut, hiTok = p, pOut, pTok
+				foundHi = true
+				break
+			}
+		}
+		if !foundHi {
+			kOut, kTok := probe(k)
+			if kTok > targetTokens {
+				return TruncationResult{
+					NewHistory:    kOut,
+					DroppedCount:  turnStarts[k] - leadEnd,
+					NewTokenCount: kTok,
+				}
+			}
+			hi, hiOut, hiTok = k, kOut, kTok
+		}
+		for hi-lo > 1 {
+			mid := lo + (hi-lo)/2
+			if mOut, mTok := probe(mid); mTok <= targetTokens {
+				hi, hiOut, hiTok = mid, mOut, mTok
+			} else {
+				lo = mid
+			}
+		}
 	}
 
 	return TruncationResult{
-		NewHistory:    out,
-		DroppedCount:  droppedCount,
-		NewTokenCount: finalTokens,
+		NewHistory:    hiOut,
+		DroppedCount:  turnStarts[hi] - leadEnd,
+		NewTokenCount: hiTok,
 	}
 }
 

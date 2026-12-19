@@ -199,3 +199,65 @@ func TestTruncateHistoryToFitDoesNotMutateInput(t *testing.T) {
 		t.Fatalf("input mutated: %q, want %q", got, before)
 	}
 }
+
+// TestTruncateHistoryToFitSubTokenFloorDrift guards against over-truncation
+// when individual short messages floor to 0 tokens under EstimateTokens
+// ("abc" = 0.75 -> 0) while their combined fractional sum contributes whole
+// tokens to the full-history estimate.
+func TestTruncateHistoryToFitSubTokenFloorDrift(t *testing.T) {
+	t.Parallel()
+	forty := strings.Repeat("a", 40) // 10 tokens
+	history := []Message{
+		msg("user", forty), msg("model", forty),
+	}
+	for range 8 {
+		history = append(history, msg("user", "abc"), msg("model", "abc"))
+	}
+	history = append(history, msg("user", forty))
+
+	full := EstimateTokens(flattenParts(history)) // 42 tokens
+	target := full - 1                            // 41 tokens: dropping 1 turn (1.5 -> 40) suffices
+
+	res := TruncateHistoryToFit(history, target, EstimateTokens)
+	if res.DroppedCount != 2 {
+		t.Fatalf("DroppedCount = %d, want 2 (1 short turn), tokens=%d", res.DroppedCount, res.NewTokenCount)
+	}
+	if res.NewTokenCount != 40 {
+		t.Fatalf("NewTokenCount = %d, want 40", res.NewTokenCount)
+	}
+}
+
+// TestTruncateHistoryToFitCalibratedCeilDrift verifies exact minimum-turn
+// truncation when Manager.EstimateTokens applies a >1.0 ceil calibration scale
+// (where per-message ceil sums exceed full-history ceil, causing the fast scan
+// to undershoot and require forward refinement).
+func TestTruncateHistoryToFitCalibratedCeilDrift(t *testing.T) {
+	t.Parallel()
+	m := NewManager(ManagerConfig{ContextLimit: 100_000})
+	m.SeedCalibration(1.7)
+
+	// Each 8-char message = 2 raw tokens -> ceil(2 * 1.7) = 4 per message,
+	// whereas 10 such messages together = 20 raw -> ceil(20 * 1.7) = 34 (< 40).
+	eight := "abcdefgh"
+	history := []Message{msg("user", eight), msg("model", eight)}
+	for range 6 {
+		history = append(history, msg("user", eight), msg("model", eight))
+	}
+	history = append(history, msg("user", eight))
+
+	full := m.EstimateTokens(flattenParts(history))
+	for target := 1; target <= full; target++ {
+		got := TruncateHistoryToFit(history, target, m.EstimateTokens)
+		// Verify minimality: if any middle turns were dropped, restoring one turn
+		// must strictly exceed target.
+		if got.DroppedCount > 0 {
+			prevFrom := 2 + got.DroppedCount - 2
+			prev := append([]Message{}, history[:2]...)
+			prev = append(prev, history[prevFrom:]...)
+			if prevTok := m.EstimateTokens(flattenParts(prev)); prevTok <= target {
+				t.Fatalf("target=%d: dropped %d msgs (tok=%d), but dropping %d already fit (tok=%d)",
+					target, got.DroppedCount, got.NewTokenCount, got.DroppedCount-2, prevTok)
+			}
+		}
+	}
+}

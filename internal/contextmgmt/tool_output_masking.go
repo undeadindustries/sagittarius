@@ -143,7 +143,7 @@ func (m *Masker) scanPrunable(history []Message, cfg ToolOutputMaskingConfig, es
 			if m.ExemptTools[fr.Name] {
 				continue
 			}
-			if out, ok := fr.Response["output"].(string); ok && isAlreadyMasked(out) {
+			if isResponseAlreadyMasked(fr) {
 				continue
 			}
 			tokens := estimate([]Part{parts[j]})
@@ -167,11 +167,11 @@ func (m *Masker) maskPart(history []Message, item prunablePart, estimate Estimat
 	content := history[item.contentIndex]
 	part := content.Parts[item.partIndex]
 	fr := part.FunctionResponse
-	if fr == nil {
+	if fr == nil || isResponseAlreadyMasked(fr) {
 		return 0, nil
 	}
 	rawContent := toolOutputContent(fr)
-	if rawContent == "" || isAlreadyMasked(rawContent) {
+	if rawContent == "" {
 		return 0, nil
 	}
 
@@ -194,6 +194,8 @@ func (m *Masker) maskPart(history []Message, item prunablePart, estimate Estimat
 
 	saved := item.tokens - estimate([]Part{maskedPart})
 	if saved <= 0 {
+		// Remove the unneeded offload file when masking does not shrink the part.
+		_ = os.Remove(filePath)
 		return 0, nil
 	}
 
@@ -239,6 +241,14 @@ func toolOutputContent(fr *FunctionResponse) string {
 		return ""
 	}
 	return string(b)
+}
+
+func isResponseAlreadyMasked(fr *FunctionResponse) bool {
+	if fr == nil || fr.Response == nil {
+		return false
+	}
+	out, ok := fr.Response["output"].(string)
+	return ok && isAlreadyMasked(out)
 }
 
 func isAlreadyMasked(content string) bool {

@@ -1,6 +1,7 @@
 package provider
 
 import (
+	"encoding/json"
 	jsonv2 "encoding/json/v2"
 	"errors"
 	"fmt"
@@ -200,9 +201,9 @@ func extractAttemptedToolName(raw string) string {
 	// Limit scan to the leading header so we never walk a multi-megabyte body.
 	limit := min(len(cleaned), 512)
 	head := cleaned[:limit]
-	idx := strings.Index(head, `"name"`)
+	idx := indexFoldASCIIKey(head, `"name"`)
 	if idx < 0 {
-		idx = strings.Index(head, `'name'`)
+		idx = indexFoldASCIIKey(head, `'name'`)
 		if idx < 0 {
 			return ""
 		}
@@ -229,16 +230,31 @@ func extractAttemptedToolName(raw string) string {
 	return candidate
 }
 
+func indexFoldASCIIKey(s, lowerASCII string) int {
+	n := len(lowerASCII)
+	if len(s) < n {
+		return -1
+	}
+	for i := 0; i <= len(s)-n; i++ {
+		if strings.EqualFold(s[i:i+n], lowerASCII) {
+			return i
+		}
+	}
+	return -1
+}
+
 // unmarshalEnterpriseToolCall decodes a shimmed tool-call JSON object in a
 // single pass via encoding/json/v2, which natively rejects duplicate keys at
-// any depth, invalid UTF-8, and unexpected trailing tokens.
+// any depth, invalid UTF-8, and unexpected trailing tokens while preserving
+// v1 strings.EqualFold wrapper-key matching (with strict '_' and '-' delimiters).
 func unmarshalEnterpriseToolCall(candidate string, schemas enterpriseToolSchemaIndex, repaired bool) (string, map[string]any, error) {
 	var payload shimToolCallPayload
 	if err := jsonv2.Unmarshal(
 		[]byte(candidate),
 		&payload,
 		jsonv2.RejectUnknownMembers(repaired),
-		jsonv2.MatchCaseInsensitiveNames(!repaired),
+		jsonv2.MatchCaseInsensitiveNames(true),
+		json.MatchCaseSensitiveDelimiter(true),
 	); err != nil {
 		return "", nil, err
 	}
@@ -635,8 +651,10 @@ func startsNextObjectKey(raw string, idx int, knownKeys map[string]struct{}) boo
 		return false
 	}
 	if len(knownKeys) > 0 {
-		_, ok := knownKeys[key]
-		return ok
+		if _, ok := knownKeys[key]; ok {
+			return true
+		}
+		return strings.EqualFold(key, "name") || strings.EqualFold(key, "arguments") || strings.EqualFold(key, "args")
 	}
 	return !strings.ContainsAny(key, " \t\r\n")
 }
