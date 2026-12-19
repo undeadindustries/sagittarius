@@ -2041,7 +2041,7 @@ func (r *Runner) runRoundCapWrapUp(
 		return
 	}
 
-	res, streamErr := r.consumeStream(streamCtx, respCh, out, hardBudget)
+	res, streamErr := r.consumeStreamWithOptions(streamCtx, respCh, out, hardBudget, true)
 	cancelStream()
 	if streamErr != nil {
 		if errors.Is(streamErr, errThinkingBudgetExceeded) {
@@ -3511,6 +3511,16 @@ func (r *Runner) consumeStream(
 	out chan<- ui.StreamEvent,
 	budget int,
 ) (streamResult, error) {
+	return r.consumeStreamWithOptions(ctx, respCh, out, budget, false)
+}
+
+func (r *Runner) consumeStreamWithOptions(
+	ctx context.Context,
+	respCh <-chan provider.StreamResponse,
+	out chan<- ui.StreamEvent,
+	budget int,
+	suppressErrors bool,
+) (streamResult, error) {
 	var modelText strings.Builder
 	var reasoningText strings.Builder
 	var res streamResult
@@ -3519,7 +3529,9 @@ func (r *Runner) consumeStream(
 	streamDone := false
 
 	fail := func(err error) (streamResult, error) {
-		out <- ui.StreamEvent{Type: ui.StreamError, Err: err}
+		if !suppressErrors {
+			out <- ui.StreamEvent{Type: ui.StreamError, Err: err}
+		}
 		return streamResult{HadReasoning: res.HadReasoning, Reasoning: reasoningText.String()}, err
 	}
 

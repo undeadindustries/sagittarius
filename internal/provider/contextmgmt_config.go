@@ -106,10 +106,8 @@ func ResolveContextManagement(settings *config.Settings, liveModel string) Conte
 		modelForLookup = endpoint.Model
 	}
 	fallbackLimit := config.ProviderDefaultContextLimit(endpoint.ProviderID)
-	if fallbackLimit == 0 {
-		if _, isCloudPreset := config.LookupProviderPreset(config.NormalizeProviderID(endpoint.ProviderID)); isCloudPreset && !isLocalEndpointURL(endpoint.BaseURL) {
-			fallbackLimit = StaticContextLimit(modelForLookup)
-		}
+	if fallbackLimit == 0 && isCloudStaticContextEndpoint(endpoint.ProviderID, endpoint.BaseURL) {
+		fallbackLimit = StaticContextLimit(modelForLookup)
 	}
 	if fallbackLimit == 0 {
 		fallbackLimit = DefaultLocalContextLimit
@@ -233,6 +231,29 @@ func isAnthropicDenseTokenizerModel(model string) bool {
 		}
 	}
 	return false
+}
+
+// CloudStaticContextLimit returns StaticContextLimit(modelID) only when
+// providerID resolves to a known cloud preset targeting a non-local URL. For
+// custom local servers (such as vLLM or llama-server) or private/loopback URLs
+// it returns 0 so callers never persist an open-weight theoretical 1M limit
+// over a smaller local --max-model-len.
+func CloudStaticContextLimit(settings *config.Settings, providerID, modelID string) int {
+	endpoint, err := ResolveEndpointForProvider(settings, providerID)
+	if err != nil {
+		return 0
+	}
+	if !isCloudStaticContextEndpoint(endpoint.ProviderID, endpoint.BaseURL) {
+		return 0
+	}
+	return StaticContextLimit(modelID)
+}
+
+func isCloudStaticContextEndpoint(providerID, baseURL string) bool {
+	if _, ok := config.LookupProviderPreset(config.NormalizeProviderID(providerID)); !ok {
+		return false
+	}
+	return !isLocalEndpointURL(baseURL)
 }
 
 // isLocalEndpointURL reports whether rawURL targets a loopback, RFC1918/ULA

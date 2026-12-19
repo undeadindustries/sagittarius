@@ -575,15 +575,26 @@ func StaticContextLimit(modelID string) int {
 	return 0
 }
 
-// ContextLimitForModel returns the context window for modelID: the discovered
-// value from the models list when present, otherwise the static OpenAI table.
-// 0 means unknown.
-func ContextLimitForModel(models []ModelInfo, modelID string) int {
+// DiscoveredContextLimit returns the discovered context window for modelID
+// from models, or 0 when absent. Unlike ContextLimitForModel, it never falls
+// back to StaticContextLimit so local servers without a declared limit do not
+// inherit static open-weight maximums.
+func DiscoveredContextLimit(models []ModelInfo, modelID string) int {
 	modelID = strings.TrimSpace(modelID)
 	for _, m := range models {
 		if m.ID == modelID && m.ContextLimit > 0 {
 			return m.ContextLimit
 		}
+	}
+	return 0
+}
+
+// ContextLimitForModel returns the context window for modelID: the discovered
+// value from the models list when present, otherwise the static OpenAI table.
+// 0 means unknown.
+func ContextLimitForModel(models []ModelInfo, modelID string) int {
+	if limit := DiscoveredContextLimit(models, modelID); limit > 0 {
+		return limit
 	}
 	return StaticContextLimit(modelID)
 }

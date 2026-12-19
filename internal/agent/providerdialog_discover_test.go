@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/undeadindustries/sagittarius/internal/config"
+	"github.com/undeadindustries/sagittarius/internal/provider"
 )
 
 func TestProviderDialogDiscoverModelsSurfacesErrors(t *testing.T) {
@@ -63,6 +64,76 @@ func TestProviderDialogDiscoverModelsSurfacesErrors(t *testing.T) {
 		}
 		if !strings.Contains(err.Error(), "wrkspc_") {
 			t.Fatalf("err = %q, want workspace id hint", err.Error())
+		}
+	})
+}
+
+func TestProviderDialogSetModelRespectsLocalVLLMLimits(t *testing.T) {
+	t.Run("prefers discovered max_model_len over 1M static entry", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"data":[{"id":"Qwen/Qwen4-35B-A3B","max_model_len":32768}]}`))
+		}))
+		t.Cleanup(srv.Close)
+
+		app, _ := scopeTestApp(t)
+		if err := app.persistGlobal(func(s *config.Settings) error {
+			s.Providers.Custom["vllm"] = config.CustomProviderDefinition{
+				DisplayName: "Local vLLM",
+				BaseURL:     srv.URL + "/v1/chat/completions",
+				WireFormat:  config.WireFormatOpenAIChat,
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		d := &providerDialogDeps{app: app}
+		if err := d.SetModel(t.Context(), "vllm", "Qwen/Qwen4-35B-A3B", config.ScopeGlobal); err != nil {
+			t.Fatalf("SetModel: %v", err)
+		}
+		inst := d.settings().ProviderInstance("vllm")
+		mc, ok := config.LookupModelConfig(inst, "Qwen/Qwen4-35B-A3B")
+		if !ok || mc.ContextLimit == nil || *mc.ContextLimit != 32_768 {
+			t.Fatalf("persisted ContextLimit = %v, want 32768", mc.ContextLimit)
+		}
+		if err := d.app.persistGlobal(func(s *config.Settings) error {
+			s.Providers.Active = "vllm"
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if cm := provider.ResolveContextManagement(d.settings(), "Qwen/Qwen4-35B-A3B"); cm.ContextLimit != 32_768 {
+			t.Fatalf("ResolveContextManagement ContextLimit = %d, want 32768", cm.ContextLimit)
+		}
+	})
+
+	t.Run("does not persist 1M static limit when local server omits max_model_len", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"data":[{"id":"Qwen/Qwen4-35B-A3B"}]}`))
+		}))
+		t.Cleanup(srv.Close)
+
+		app, _ := scopeTestApp(t)
+		if err := app.persistGlobal(func(s *config.Settings) error {
+			s.Providers.Custom["vllm"] = config.CustomProviderDefinition{
+				DisplayName: "Local vLLM",
+				BaseURL:     srv.URL + "/v1/chat/completions",
+				WireFormat:  config.WireFormatOpenAIChat,
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		d := &providerDialogDeps{app: app}
+		if err := d.SetModel(t.Context(), "vllm", "Qwen/Qwen4-35B-A3B", config.ScopeGlobal); err != nil {
+			t.Fatalf("SetModel: %v", err)
+		}
+		inst := d.settings().ProviderInstance("vllm")
+		if mc, ok := config.LookupModelConfig(inst, "Qwen/Qwen4-35B-A3B"); ok && mc.ContextLimit != nil {
+			t.Fatalf("expected nil ContextLimit on local endpoint without discovered limit, got %d", *mc.ContextLimit)
 		}
 	})
 }

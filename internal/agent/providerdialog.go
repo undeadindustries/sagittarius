@@ -727,15 +727,15 @@ func (d *providerDialogDeps) SetModel(ctx context.Context, id, model string, sco
 		return fmt.Errorf("settings not loaded")
 	}
 	// Prefetch catalog off the Documents write lock (MutateGlobal holds it).
-	limit := provider.StaticContextLimit(model)
-	needReasoning := !provider.ReasoningCapabilityKnown(d.settings(), id, model)
-	var infos []provider.ModelInfo
-	if limit == 0 || needReasoning {
-		infos, _ = discoverModelInfos(ctx, d.settings(), id)
-	}
+	// Query live discovery first so local vLLM / llama-server max_model_len
+	// wins over any static family fallback, and only apply StaticContextLimit
+	// on cloud presets targeting non-local endpoints.
+	infos, _ := discoverModelInfos(ctx, d.settings(), id)
+	limit := provider.DiscoveredContextLimit(infos, model)
 	if limit == 0 {
-		limit = provider.ContextLimitForModel(infos, model)
+		limit = provider.CloudStaticContextLimit(d.settings(), id, model)
 	}
+	needReasoning := !provider.ReasoningCapabilityKnown(d.settings(), id, model)
 	discovered := needReasoning && reasoningDiscoveryApplies(d.settings(), id) && len(infos) > 0
 	if err := d.app.persistScope(scope, func(s *config.Settings) error {
 		return provider.SetProviderModel(s, config.NormalizeProviderID(id), model)

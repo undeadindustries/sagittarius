@@ -240,7 +240,12 @@ func (r *Runner) reviewBatch(ctx context.Context, baseID string, round int, cont
 				finish(runErr.Error(), true)
 				return map[string]any{"verdict": reviewVerdictError, "findings": runErr.Error()}, nil
 			}
-			text = reviewer.finalText()
+			raw := strings.TrimSpace(reviewer.runner.LastAssistantText())
+			if raw == "" {
+				finish(runErr.Error(), true)
+				return map[string]any{"verdict": reviewVerdictError, "findings": runErr.Error()}, nil
+			}
+			text = raw
 			break
 		}
 		if parseReviewVerdict(text) != reviewVerdictUnknown {

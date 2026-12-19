@@ -314,4 +314,26 @@ func TestResolveContextManagementCloudStaticFallbackVsLocalSafety(t *testing.T) 
 			}
 		})
 	}
+
+	t.Run("CloudStaticContextLimit and DiscoveredContextLimit guard local endpoints", func(t *testing.T) {
+		t.Parallel()
+		or := mkCustom("openrouter", "https://openrouter.ai/api/v1/chat/completions", "qwen/qwen4-35b-a3b", 0)
+		if got := CloudStaticContextLimit(or, "openrouter", "qwen/qwen4-35b-a3b"); got != 1_048_576 {
+			t.Errorf("openrouter CloudStaticContextLimit = %d, want 1048576", got)
+		}
+		vllm := mkCustom("vllm", "http://127.0.0.1:8000/v1/chat/completions", "Qwen/Qwen4-35B-A3B", 0)
+		if got := CloudStaticContextLimit(vllm, "vllm", "Qwen/Qwen4-35B-A3B"); got != 0 {
+			t.Errorf("local vllm CloudStaticContextLimit = %d, want 0", got)
+		}
+		orLAN := mkCustom("openrouter", "http://192.168.1.50:8000/v1/chat/completions", "Qwen/Qwen4-35B-A3B", 0)
+		if got := CloudStaticContextLimit(orLAN, "openrouter", "Qwen/Qwen4-35B-A3B"); got != 0 {
+			t.Errorf("LAN-overridden openrouter CloudStaticContextLimit = %d, want 0", got)
+		}
+		if got := DiscoveredContextLimit([]ModelInfo{{ID: "Qwen/Qwen4-35B-A3B", ContextLimit: 32_768}}, "Qwen/Qwen4-35B-A3B"); got != 32_768 {
+			t.Errorf("DiscoveredContextLimit(present) = %d, want 32768", got)
+		}
+		if got := DiscoveredContextLimit(nil, "Qwen/Qwen4-35B-A3B"); got != 0 {
+			t.Errorf("DiscoveredContextLimit(absent) = %d, want 0 (must not fall back to static 1M)", got)
+		}
+	})
 }

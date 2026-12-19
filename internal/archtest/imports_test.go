@@ -30,69 +30,58 @@ var charmAllowedDirs = []string{
 	"internal/tools/", // shell.go/ptyrun.go use x/vt + x/ansi for PTY emulation
 }
 
-// skipNonModuleDir reports whether a directory encountered while walking from
-// root should be skipped because it is VCS/vendor/fixture state or a nested Go
-// module / nested git repository (such as desktop/, which has its own boundary
-// test, or an isolated worktree).
-func skipNonModuleDir(root, path, name string) bool {
-	switch name {
-	case ".git", "vendor", "testdata", "node_modules":
-		return true
-	}
-	if path != root {
-		if _, err := os.Lstat(filepath.Join(path, "go.mod")); err == nil {
-			return true
-		}
-		if _, err := os.Lstat(filepath.Join(path, ".git")); err == nil {
-			return true
-		}
-	}
-	return false
-}
-
-// TestNoCharmOutsideUI walks every Go file in the module and fails if any file
-// outside the allowed directories imports a charm package.
+// TestNoCharmOutsideUI walks every Go file in the root module and fails if any
+// file outside the allowed directories imports a charm package. (desktop/ is
+// guarded by TestNoCharmIn20Packages.)
 func TestNoCharmOutsideUI(t *testing.T) {
 	root := moduleRoot(t)
 	fset := token.NewFileSet()
+	scanDirs := []string{"cmd", "internal", "pkg", "tests", "scripts"}
 
-	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
-		if err != nil {
-			return err
+	for _, top := range scanDirs {
+		dir := filepath.Join(root, top)
+		if _, err := os.Stat(dir); err != nil {
+			continue
 		}
-		if d.IsDir() {
-			if skipNonModuleDir(root, path, d.Name()) {
-				return filepath.SkipDir
+		err := filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
+			if err != nil {
+				return err
 			}
-			return nil
-		}
-		if !strings.HasSuffix(path, ".go") {
-			return nil
-		}
-		rel, err := filepath.Rel(root, path)
-		if err != nil {
-			return err
-		}
-		rel = filepath.ToSlash(rel)
+			if d.IsDir() {
+				switch d.Name() {
+				case ".git", "vendor", "testdata", "node_modules":
+					return filepath.SkipDir
+				}
+				return nil
+			}
+			if !strings.HasSuffix(path, ".go") {
+				return nil
+			}
+			rel, err := filepath.Rel(root, path)
+			if err != nil {
+				return err
+			}
+			rel = filepath.ToSlash(rel)
 
-		f, err := parser.ParseFile(fset, path, nil, parser.ImportsOnly)
-		if err != nil {
-			t.Errorf("parse %s: %v", rel, err)
+			f, err := parser.ParseFile(fset, path, nil, parser.ImportsOnly)
+			if err != nil {
+				t.Errorf("parse %s: %v", rel, err)
+				return nil
+			}
+			for _, imp := range f.Imports {
+				ipath := strings.Trim(imp.Path.Value, `"`)
+				if !strings.HasPrefix(ipath, charmPrefix) {
+					continue
+				}
+				if !allowedCharmFile(rel) {
+					t.Errorf("forbidden charm import %q in %s: charm is only allowed under %s", ipath, rel, strings.Join(charmAllowedDirs, ", "))
+				}
+			}
 			return nil
+		})
+		if err != nil {
+			t.Fatalf("walk %s: %v", top, err)
 		}
-		for _, imp := range f.Imports {
-			ipath := strings.Trim(imp.Path.Value, `"`)
-			if !strings.HasPrefix(ipath, charmPrefix) {
-				continue
-			}
-			if !allowedCharmFile(rel) {
-				t.Errorf("forbidden charm import %q in %s: charm is only allowed under %s", ipath, rel, strings.Join(charmAllowedDirs, ", "))
-			}
-		}
-		return nil
-	})
-	if err != nil {
-		t.Fatalf("walk module: %v", err)
 	}
 }
 
@@ -163,75 +152,81 @@ func TestGoogleChatLeafBoundary(t *testing.T) {
 }
 
 // TestNoGetwdBelowCmd enforces that non-test production files outside cmd/
-// never reference os.Getwd (either called directly or stored as a function
-// value). Multi-project hosts pass explicit workspace roots instead.
+// (including desktop/) never reference os.Getwd (either called directly or
+// stored as a function value). Multi-project hosts pass explicit workspace
+// roots instead.
 func TestNoGetwdBelowCmd(t *testing.T) {
 	root := moduleRoot(t)
 	fset := token.NewFileSet()
+	scanDirs := []string{"internal", "pkg", "desktop"}
 
-	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
-		if err != nil {
-			return err
+	for _, top := range scanDirs {
+		dir := filepath.Join(root, top)
+		if _, err := os.Stat(dir); err != nil {
+			continue
 		}
-		if d.IsDir() {
-			if skipNonModuleDir(root, path, d.Name()) {
-				return filepath.SkipDir
+		err := filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
+			if err != nil {
+				return err
 			}
-			return nil
-		}
-		if !strings.HasSuffix(path, ".go") || strings.HasSuffix(path, "_test.go") {
-			return nil
-		}
-		rel, err := filepath.Rel(root, path)
-		if err != nil {
-			return err
-		}
-		rel = filepath.ToSlash(rel)
-		if strings.HasPrefix(rel, "cmd/") || strings.HasPrefix(rel, "tests/") {
-			return nil
-		}
-
-		f, err := parser.ParseFile(fset, path, nil, 0)
-		if err != nil {
-			t.Errorf("parse %s: %v", rel, err)
-			return nil
-		}
-
-		osAliases := map[string]bool{}
-		for _, imp := range f.Imports {
-			if strings.Trim(imp.Path.Value, `"`) != "os" {
-				continue
+			if d.IsDir() {
+				switch d.Name() {
+				case ".git", "vendor", "testdata", "node_modules":
+					return filepath.SkipDir
+				}
+				return nil
 			}
-			switch {
-			case imp.Name == nil:
-				osAliases["os"] = true
-			case imp.Name.Name == ".":
-				t.Errorf("dot import of \"os\" is forbidden in %s", rel)
-			case imp.Name.Name != "_":
-				osAliases[imp.Name.Name] = true
+			if !strings.HasSuffix(path, ".go") || strings.HasSuffix(path, "_test.go") {
+				return nil
 			}
-		}
-		if len(osAliases) == 0 {
-			return nil
-		}
+			rel, err := filepath.Rel(root, path)
+			if err != nil {
+				return err
+			}
+			rel = filepath.ToSlash(rel)
 
-		ast.Inspect(f, func(n ast.Node) bool {
-			sel, ok := n.(*ast.SelectorExpr)
-			if !ok || sel.Sel == nil || sel.Sel.Name != "Getwd" {
+			f, err := parser.ParseFile(fset, path, nil, 0)
+			if err != nil {
+				t.Errorf("parse %s: %v", rel, err)
+				return nil
+			}
+
+			osAliases := map[string]bool{}
+			for _, imp := range f.Imports {
+				if strings.Trim(imp.Path.Value, `"`) != "os" {
+					continue
+				}
+				switch {
+				case imp.Name == nil:
+					osAliases["os"] = true
+				case imp.Name.Name == ".":
+					t.Errorf("dot import of \"os\" is forbidden in %s", rel)
+				case imp.Name.Name != "_":
+					osAliases[imp.Name.Name] = true
+				}
+			}
+			if len(osAliases) == 0 {
+				return nil
+			}
+
+			ast.Inspect(f, func(n ast.Node) bool {
+				sel, ok := n.(*ast.SelectorExpr)
+				if !ok || sel.Sel == nil || sel.Sel.Name != "Getwd" {
+					return true
+				}
+				ident, ok := sel.X.(*ast.Ident)
+				if !ok || !osAliases[ident.Name] {
+					return true
+				}
+				pos := fset.Position(sel.Pos())
+				t.Errorf("forbidden %s.Getwd reference at %s:%d: pass an explicit workspace root instead", ident.Name, rel, pos.Line)
 				return true
-			}
-			ident, ok := sel.X.(*ast.Ident)
-			if !ok || !osAliases[ident.Name] {
-				return true
-			}
-			pos := fset.Position(sel.Pos())
-			t.Errorf("forbidden %s.Getwd reference at %s:%d: pass an explicit workspace root instead", ident.Name, rel, pos.Line)
-			return true
+			})
+			return nil
 		})
-		return nil
-	})
-	if err != nil {
-		t.Fatalf("walk module: %v", err)
+		if err != nil {
+			t.Fatalf("walk %s: %v", top, err)
+		}
 	}
 }
 

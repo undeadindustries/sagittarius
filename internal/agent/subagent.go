@@ -243,10 +243,13 @@ func (s *subagent) run(ctx context.Context, prompt string, sink tools.ToolOutput
 				}
 				return s.finalText(), nil
 			}
-			if ev.Type == ui.StreamError && failure == "" {
-				failure = streamErrorText(ev)
-				if strings.Contains(failure, roundCapMarker) {
+			if ev.Type == ui.StreamError {
+				msg := streamErrorText(ev)
+				if strings.Contains(msg, roundCapMarker) {
 					s.roundCapped = true
+				}
+				if failure == "" {
+					failure = msg
 				}
 			}
 			forwardSubagentProgress(ev, sink)

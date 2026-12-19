@@ -2,6 +2,7 @@ package agent
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -122,7 +123,7 @@ func TestResearchSubagentRoundCapGracefulWrapUpPreservesCacheAndTools(t *testing
 	if len(wrapReq.Tools) == 0 {
 		t.Fatal("wrap-up request stripped req.Tools; must preserve tool declarations for Anthropic validity and KV cache")
 	}
-	if !strings.Contains(wrapReq.SystemInstruction, "30") && !strings.Contains(wrapReq.SystemInstruction, "2 tool-call rounds") {
+	if !strings.Contains(wrapReq.SystemInstruction, "2 tool-call rounds") {
 		t.Errorf("child system prompt missing tool-round budget note:\n%s", wrapReq.SystemInstruction)
 	}
 	lastMsg := wrapReq.Messages[len(wrapReq.Messages)-1]
@@ -348,5 +349,146 @@ func TestParentRunnerWithoutWrapUpPromptMakesNoExtraCallOnRoundCap(t *testing.T)
 	defer gen.mu.Unlock()
 	if len(gen.reqs) != 1 {
 		t.Fatalf("parent LLM call count = %d, want 1 (no wrap-up call without RoundCapWrapUpPrompt)", len(gen.reqs))
+	}
+}
+
+func TestSubagentRoundCapAsyncWrapUpStreamErrorKeepsRoundCapped(t *testing.T) {
+	t.Parallel()
+
+	capOne := 1
+	settings := openAISettingsWithModelPins(map[string]int{"parent-model": 100_000})
+	settings.Sagittarius.Subagents = &config.SagittariusSubagents{
+		Research: &config.SagittariusSubagentClass{
+			Enabled:       new(true),
+			MaxToolRounds: &capOne,
+		},
+		Coding: &config.SagittariusSubagentClass{
+			Enabled:       new(true),
+			MaxToolRounds: &capOne,
+		},
+	}
+
+	h := newSubagentHarness(t, settings)
+	targetFile := filepath.Join(h.parent.WorkDir(), "fixme.go")
+	if err := os.WriteFile(targetFile, []byte("package fixme\n"), 0o644); err != nil {
+		t.Fatalf("write fixture: %v", err)
+	}
+
+	t.Run("research subagent stays incomplete and round_capped on async 503 wrap-up error", func(t *testing.T) {
+		h.parent.newSubagentGenerator = func(context.Context, *config.Settings) (provider.ContentGenerator, error) {
+			return &recordingRoundCapGen{
+				batches: [][]provider.StreamResponse{
+					{{ToolCalls: []provider.ToolCall{{ID: "c1", Name: tools.ReadFileToolName, Args: map[string]any{"file_path": "fixme.go"}}}}},
+					{{Error: errors.New("HTTP 503 upstream overloaded")}},
+				},
+			}, nil
+		}
+
+		got, err := newTaskTool(h.parent, false).Execute(context.Background(), map[string]any{
+			"description": "Audit fixme.go",
+			"prompt":      "Inspect fixme.go.",
+		})
+		if err != nil {
+			t.Fatalf("task.Execute returned error: %v", err)
+		}
+		if got["status"] != subagentStatusIncomplete {
+			t.Errorf("status = %v, want %q", got["status"], subagentStatusIncomplete)
+		}
+		if got["round_capped"] != true {
+			t.Errorf("round_capped = %v, want true", got["round_capped"])
+		}
+		if _, hasErr := got["error"]; hasErr {
+			t.Errorf("expected error key to be omitted on round_capped incomplete hand-off, got %v", got["error"])
+		}
+	})
+
+	t.Run("runBatchFix retains writtenPaths on async 503 wrap-up error", func(t *testing.T) {
+		h.parent.newSubagentGenerator = func(context.Context, *config.Settings) (provider.ContentGenerator, error) {
+			return &recordingRoundCapGen{
+				batches: [][]provider.StreamResponse{
+					{{ToolCalls: []provider.ToolCall{{ID: "f1", Name: tools.WriteFileToolName, Args: map[string]any{"file_path": "fixme.go", "content": "package fixme\n\nfunc Patched() {}\n"}}}}},
+					{{Error: errors.New("HTTP 503 upstream overloaded")}},
+				},
+			}, nil
+		}
+
+		changed, err := h.parent.runBatchFix(
+			context.Background(),
+			"call-err",
+			1,
+			"Provide Patched()",
+			[]string{"fixme.go"},
+			"fixme.go:1: missing Patched()",
+			[]string{"fixme.go"},
+			func(ui.StreamEvent) {},
+		)
+		if err != nil {
+			t.Fatalf("runBatchFix returned error despite writing leased file: %v", err)
+		}
+		if !reflect.DeepEqual(changed, []string{"fixme.go"}) {
+			t.Errorf("changed = %v, want [fixme.go]", changed)
+		}
+	})
+}
+
+func TestReviewBatchRoundCappedEmptyWrapUpReturnsError(t *testing.T) {
+	t.Parallel()
+
+	capOne := 1
+	settings := openAISettingsWithModelPins(map[string]int{"parent-model": 100_000})
+	settings.Sagittarius.Subagents = &config.SagittariusSubagents{
+		Reviewer: &config.SagittariusSubagentClass{
+			Enabled:       new(true),
+			MaxToolRounds: &capOne,
+		},
+	}
+
+	h := newSubagentHarness(t, settings)
+	targetFile := filepath.Join(h.parent.WorkDir(), "mod.go")
+	if err := os.WriteFile(targetFile, []byte("package mod\n"), 0o644); err != nil {
+		t.Fatalf("write fixture: %v", err)
+	}
+
+	launches := 0
+	h.parent.newSubagentGenerator = func(context.Context, *config.Settings) (provider.ContentGenerator, error) {
+		launches++
+		return &recordingRoundCapGen{
+			batches: [][]provider.StreamResponse{
+				{{ToolCalls: []provider.ToolCall{{ID: "r1", Name: tools.ReadFileToolName, Args: map[string]any{"file_path": "mod.go"}}}}},
+				{{Error: errors.New("HTTP 503 upstream overloaded")}},
+			},
+		}, nil
+	}
+
+	var resultEvent *ui.StreamEvent
+	res, err := h.parent.reviewBatch(
+		context.Background(),
+		"call-empty",
+		1,
+		"Expose NewClient()",
+		[]batchOutcome{{desc: "build mod", summary: "created mod.go"}},
+		[]string{"mod.go"},
+		func(ev ui.StreamEvent) {
+			if ev.Type == ui.StreamToolResult && ev.ToolName == "batch_review" {
+				cp := ev
+				resultEvent = &cp
+			}
+		},
+	)
+	if err != nil {
+		t.Fatalf("reviewBatch error: %v", err)
+	}
+	if launches != 1 {
+		t.Errorf("reviewer launches = %d, want 1", launches)
+	}
+	if res["verdict"] != reviewVerdictError {
+		t.Errorf("verdict = %v, want %q", res["verdict"], reviewVerdictError)
+	}
+	findings, _ := res["findings"].(string)
+	if !strings.Contains(findings, roundCapMarker) {
+		t.Errorf("findings = %q, want substring %q", findings, roundCapMarker)
+	}
+	if resultEvent == nil || !resultEvent.IsError {
+		t.Errorf("expected IsError=true batch_review card result, got %+v", resultEvent)
 	}
 }
