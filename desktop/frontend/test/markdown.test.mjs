@@ -1,0 +1,245 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import {
+  parseInlineTokens,
+  parseMarkdownBlocks,
+  patchMarkdownInto,
+  renderMarkdownBlock,
+  renderMathInProse,
+} from "../src/markdown.ts";
+
+class FakeText {
+  constructor(data) {
+    this.nodeType = 3;
+    this.textContent = String(data);
+  }
+}
+
+class FakeElement {
+  constructor(tag) {
+    this.nodeType = 1;
+    this.tagName = tag.toUpperCase();
+    this.className = "";
+    this.id = "";
+    this.title = "";
+    this.attrs = new Map();
+    this.childNodes = [];
+    this.listeners = new Map();
+  }
+  get firstChild() {
+    return this.childNodes[0] ?? null;
+  }
+  get lastChild() {
+    return this.childNodes[this.childNodes.length - 1] ?? null;
+  }
+  get textContent() {
+    return this.childNodes.map((c) => c.textContent).join("");
+  }
+  set textContent(v) {
+    this.childNodes = v === "" ? [] : [new FakeText(v)];
+  }
+  setAttribute(k, v) {
+    this.attrs.set(k, String(v));
+  }
+  getAttribute(k) {
+    return this.attrs.get(k) ?? null;
+  }
+  appendChild(child) {
+    this.childNodes.push(child);
+    return child;
+  }
+  removeChild(child) {
+    const idx = this.childNodes.indexOf(child);
+    if (idx >= 0) this.childNodes.splice(idx, 1);
+    return child;
+  }
+  addEventListener(type, fn) {
+    this.listeners.set(type, fn);
+  }
+}
+
+function installFakeDom(t) {
+  const prevDoc = globalThis.document;
+  globalThis.document = {
+    createElement: (tag) => new FakeElement(tag),
+    createTextNode: (text) => new FakeText(text),
+  };
+  t.after(() => {
+    if (prevDoc === undefined) delete globalThis.document;
+    else globalThis.document = prevDoc;
+  });
+}
+
+test("ordered lists with nested bullets, blockquotes, and blank lines stay one <ol> instead of 1. 1. 1.", (t) => {
+  installFakeDom(t);
+  const md = [
+    "1. **Why you are getting the DMARC emails**",
+    "   - `_dmarc.example.com` publishes `p=none`",
+    "",
+    "2. **What else goes to `postmaster@example.com` (Important!)**",
+    "   - Searching mail shows 23 messages",
+    "   > Quoted note inside item 2",
+    "",
+    "3. **Attachment Limitation & DNS Findings**",
+    "   - Limitation details",
+  ].join("\n");
+
+  const blocks = parseMarkdownBlocks(md);
+  assert.equal(blocks.length, 1);
+  assert.equal(blocks[0]?.kind, "list");
+  assert.equal(blocks[0]?.ordered, true);
+  assert.equal(blocks[0]?.start, undefined);
+  assert.equal(blocks[0]?.items.length, 3);
+  assert.equal(blocks[0]?.itemBlocks?.[0]?.[0]?.kind, "list");
+  assert.equal(blocks[0]?.itemBlocks?.[1]?.length, 2);
+  assert.equal(blocks[0]?.itemBlocks?.[1]?.[0]?.kind, "list");
+  assert.equal(blocks[0]?.itemBlocks?.[1]?.[1]?.kind, "blockquote");
+
+  const ol = renderMarkdownBlock(blocks[0], () => {});
+  assert.equal(ol.tagName, "OL");
+  assert.equal(ol.getAttribute("start"), null);
+  assert.equal(ol.childNodes.length, 3);
+  // Item 2 has bold with nested inline <code>, a nested <ul>, and a nested <blockquote>.
+  const li2 = ol.childNodes[1];
+  const strong2 = li2.childNodes[0];
+  assert.equal(strong2.tagName, "STRONG");
+  assert.ok(strong2.childNodes.some((n) => n.tagName === "CODE" && n.textContent === "postmaster@example.com"));
+  assert.ok(li2.childNodes.some((n) => n.tagName === "UL"));
+  assert.ok(li2.childNodes.some((n) => n.tagName === "BLOCKQUOTE"));
+});
+
+test("interrupted ordered lists preserve their starting number via <ol start=N>", (t) => {
+  installFakeDom(t);
+  const md = [
+    "1. First step",
+    "",
+    "### Interlude",
+    "",
+    "2. Second step",
+    "3. Third step",
+  ].join("\n");
+
+  const blocks = parseMarkdownBlocks(md);
+  assert.equal(blocks.length, 3);
+  assert.equal(blocks[0]?.kind, "list");
+  assert.equal(blocks[1]?.kind, "heading");
+  assert.equal(blocks[2]?.kind, "list");
+  assert.equal(blocks[2]?.ordered, true);
+  assert.equal(blocks[2]?.start, 2);
+  assert.deepEqual(blocks[2]?.items, ["Second step", "Third step"]);
+
+  const ol2 = renderMarkdownBlock(blocks[2], () => {});
+  assert.equal(ol2.tagName, "OL");
+  assert.equal(ol2.getAttribute("start"), "2");
+});
+
+test("patchMarkdownInto updates when nested list item content changes during streaming", (t) => {
+  installFakeDom(t);
+  const container = new FakeElement("div");
+  patchMarkdownInto(container, "1. Parent\n   - child v1", () => {});
+  assert.equal(container.childNodes.length, 1);
+  assert.match(container.textContent, /child v1/);
+
+  patchMarkdownInto(container, "1. Parent\n   - child v2", () => {});
+  assert.equal(container.childNodes.length, 1);
+  assert.match(container.textContent, /child v2/);
+});
+
+test("nested inline formatting parses bold+italic+code, bold+link, and code inside links", (t) => {
+  installFakeDom(t);
+  const p1 = parseMarkdownBlocks(
+    '**"No complaints for 10+ years" is *because* of `p=none`.**',
+  )[0];
+  const el1 = renderMarkdownBlock(p1, () => {});
+  assert.equal(el1.childNodes.length, 1);
+  const strong = el1.childNodes[0];
+  assert.equal(strong.tagName, "STRONG");
+  assert.ok(strong.childNodes.some((n) => n.tagName === "EM" && n.textContent === "because"));
+  assert.ok(strong.childNodes.some((n) => n.tagName === "CODE" && n.textContent === "p=none"));
+
+  const p2 = parseMarkdownBlocks(
+    "Read **[`markdown.ts`](https://en.wikipedia.org/wiki/DMARC_(email))** now.",
+  )[0];
+  const el2 = renderMarkdownBlock(p2, () => {});
+  const strong2 = el2.childNodes.find((n) => n.tagName === "STRONG");
+  assert.ok(strong2);
+  const link = strong2.childNodes.find((n) => n.tagName === "A");
+  assert.ok(link);
+  assert.equal(link.getAttribute("href"), "https://en.wikipedia.org/wiki/DMARC_(email)");
+  assert.equal(link.childNodes[0]?.tagName, "CODE");
+  assert.equal(link.childNodes[0]?.textContent, "markdown.ts");
+});
+
+test("pipe tables respect inline code pipes, escaped pipes, short dashes, and no-blank-line paragraphs", () => {
+  const md = [
+    "Summary:",
+    "| Type | Command | Notes |",
+    "| -- | -- | -- |",
+    "| `a | b` | `cmd | grep x` | foo \\| bar |",
+    "| only-one-cell |",
+    "After table",
+    "----",
+    "* * *",
+  ].join("\n");
+
+  const blocks = parseMarkdownBlocks(md);
+  assert.equal(blocks[0]?.kind, "paragraph");
+  assert.equal(blocks[0]?.text, "Summary:");
+  assert.equal(blocks[1]?.kind, "table");
+  assert.deepEqual(blocks[1]?.headers, ["Type", "Command", "Notes"]);
+  assert.deepEqual(blocks[1]?.rows[0], ["`a | b`", "`cmd | grep x`", "foo | bar"]);
+  assert.deepEqual(blocks[1]?.rows[1], ["only-one-cell", "", ""]);
+  assert.equal(blocks[2]?.kind, "paragraph");
+  assert.equal(blocks[2]?.text, "After table");
+  assert.equal(blocks[3]?.kind, "hr");
+  assert.equal(blocks[4]?.kind, "hr");
+});
+
+test("inline triple-backtick spans at line start do not open unclosed fenced code blocks", () => {
+  const md = [
+    "```inline code``` is not a fence",
+    "",
+    "Next paragraph stays a paragraph.",
+  ].join("\n");
+
+  const blocks = parseMarkdownBlocks(md);
+  assert.equal(blocks.length, 2);
+  assert.equal(blocks[0]?.kind, "paragraph");
+  assert.equal(blocks[1]?.kind, "paragraph");
+  const tokens = parseInlineTokens("Use `` `foo` `` for literal backticks.");
+  assert.ok(tokens.some((tok) => tok.kind === "code" && tok.text === "`foo`"));
+});
+
+test("blockquotes recursively render nested lists, headings, and paragraphs", (t) => {
+  installFakeDom(t);
+  const md = [
+    "> ### Note",
+    ">",
+    "> - First item",
+    "> - Second item",
+  ].join("\n");
+
+  const blocks = parseMarkdownBlocks(md);
+  assert.equal(blocks.length, 1);
+  assert.equal(blocks[0]?.kind, "blockquote");
+  const bq = renderMarkdownBlock(blocks[0], () => {});
+  assert.equal(bq.tagName, "BLOCKQUOTE");
+  assert.ok(bq.childNodes.some((n) => n.tagName === "H5" && n.textContent === "Note"));
+  assert.ok(bq.childNodes.some((n) => n.tagName === "UL" && n.childNodes.length === 2));
+});
+
+test("emphasis flanking rules prevent 2 * 3 * 4 false positives and honor backslash escapes", () => {
+  assert.deepEqual(parseInlineTokens("2 * 3 * 4"), [{ kind: "text", text: "2 * 3 * 4" }]);
+  assert.deepEqual(parseInlineTokens("\\*not italic\\*"), [{ kind: "text", text: "*not italic*" }]);
+});
+
+test("renderMathInProse preserves UNC paths, Windows path segments, and balanced-paren link URLs", () => {
+  assert.equal(renderMathInProse("\\\\fileserver\\share\\in\\top"), "\\\\fileserver\\share\\in\\top");
+  assert.equal(renderMathInProse("C:\\Users\\in\\top\\div"), "C:\\Users\\in\\top\\div");
+  assert.equal(
+    renderMathInProse("[DMARC](https://en.wikipedia.org/wiki/DMARC_(email)?a=$x)"),
+    "[DMARC](https://en.wikipedia.org/wiki/DMARC_(email)?a=$x)",
+  );
+  // Standalone LaTeX math and glyphs outside paths still render.
+  assert.equal(renderMathInProse("A \\rightarrow B and $x^2 + y^2$"), "A → B and x² + y²");
+});
