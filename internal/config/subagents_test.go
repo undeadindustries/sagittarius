@@ -499,3 +499,87 @@ func TestSubagentMaxConcurrentResolution(t *testing.T) {
 		}
 	}
 }
+
+func TestResolveSubagentMaxToolRoundsPrecedenceAndValidation(t *testing.T) {
+	t.Parallel()
+
+	if got := ResolveSubagentMaxToolRounds(SubagentResearch, nil); got != DefaultResearchSubagentMaxToolRounds {
+		t.Fatalf("nil research = %d, want %d", got, DefaultResearchSubagentMaxToolRounds)
+	}
+	if got := ResolveSubagentMaxToolRounds(SubagentCoding, nil); got != DefaultCodingSubagentMaxToolRounds {
+		t.Fatalf("nil coding = %d, want %d", got, DefaultCodingSubagentMaxToolRounds)
+	}
+	if got := ResolveSubagentMaxToolRounds(SubagentReviewer, nil); got != DefaultReviewerSubagentMaxToolRounds {
+		t.Fatalf("nil reviewer = %d, want %d", got, DefaultReviewerSubagentMaxToolRounds)
+	}
+
+	globalCap := 60
+	classCap := 15
+	zeroCap := 0
+	s := &SagittariusSettings{
+		Subagents: &SagittariusSubagents{
+			MaxToolRounds: &globalCap,
+			Research:      &SagittariusSubagentClass{MaxToolRounds: &classCap},
+			Reviewer:      &SagittariusSubagentClass{MaxToolRounds: &zeroCap},
+		},
+	}
+	if got := ResolveSubagentMaxToolRounds(SubagentResearch, s); got != 15 {
+		t.Errorf("class override = %d, want 15", got)
+	}
+	if got := ResolveSubagentMaxToolRounds(SubagentCoding, s); got != 60 {
+		t.Errorf("subagents fallback = %d, want 60", got)
+	}
+	if got := ResolveSubagentMaxToolRounds(SubagentReviewer, s); got != 0 {
+		t.Errorf("explicit 0 (unlimited) = %d, want 0", got)
+	}
+
+	// Project-over-global merge preserves and overrides both levels cleanly.
+	globalSettings, err := decodeSettingsDocument([]byte(`{"sagittarius":{"subagents":{"maxToolRounds":50,"coding":{"maxToolRounds":40}}}}`))
+	if err != nil {
+		t.Fatalf("decode global: %v", err)
+	}
+	projectSettings, err := decodeSettingsDocument([]byte(`{"sagittarius":{"subagents":{"maxToolRounds":75,"research":{"maxToolRounds":25}}}}`))
+	if err != nil {
+		t.Fatalf("decode project: %v", err)
+	}
+	merged := mergeSettings(globalSettings, projectSettings)
+	if got := ResolveSubagentMaxToolRounds(SubagentResearch, merged.Sagittarius); got != 25 {
+		t.Errorf("merged research = %d, want 25", got)
+	}
+	if got := ResolveSubagentMaxToolRounds(SubagentCoding, merged.Sagittarius); got != 40 {
+		t.Errorf("merged coding = %d, want 40 (inherited from global class)", got)
+	}
+	if got := ResolveSubagentMaxToolRounds(SubagentReviewer, merged.Sagittarius); got != 75 {
+		t.Errorf("merged reviewer = %d, want 75 (project subagents.maxToolRounds)", got)
+	}
+
+	// Clearing a model pin must not drop a per-class maxToolRounds pin.
+	pinned, err := decodeSettingsDocument([]byte(`{"sagittarius":{"subagents":{"research":{"model":"qwen","maxToolRounds":18}}}}`))
+	if err != nil {
+		t.Fatalf("decode pinned: %v", err)
+	}
+	ClearSubagentOverride(pinned, SubagentSlotResearch)
+	if got := ResolveSubagentMaxToolRounds(SubagentResearch, pinned.Sagittarius); got != 18 {
+		t.Errorf("ClearSubagentOverride dropped class maxToolRounds: got %d, want 18", got)
+	}
+
+	// Validation rejects negative values at both levels and never leaks into Named.
+	raw := []byte(`{"maxToolRounds":35,"research":{"maxToolRounds":12}}`)
+	frag, err := decodeConfigFragment[SagittariusSubagents](raw)
+	if err != nil {
+		t.Fatalf("decode fragment: %v", err)
+	}
+	if _, ok := frag.Named["maxToolRounds"]; ok {
+		t.Error("maxToolRounds leaked into Named")
+	}
+	for _, bad := range []*SagittariusSettings{
+		{Subagents: &SagittariusSubagents{MaxToolRounds: new(-1)}},
+		{Subagents: &SagittariusSubagents{Research: &SagittariusSubagentClass{MaxToolRounds: new(-2)}}},
+		{Subagents: &SagittariusSubagents{Coding: &SagittariusSubagentClass{MaxToolRounds: new(-1)}}},
+		{Subagents: &SagittariusSubagents{Reviewer: &SagittariusSubagentClass{MaxToolRounds: new(-1)}}},
+	} {
+		if err := ValidateSagittariusSettings(bad); err == nil {
+			t.Errorf("expected negative maxToolRounds validation error for %+v", bad.Subagents)
+		}
+	}
+}

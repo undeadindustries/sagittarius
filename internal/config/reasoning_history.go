@@ -99,6 +99,8 @@ func ModelReasoningHistoryRule(providerID, baseURL, model string) (wireKeep bool
 	switch {
 	case strings.Contains(leaf, "gpt-oss") || strings.Contains(m, "gpt-oss"):
 		return false, nil
+	case hasFamilyPrefix(leaf, "qwen4", "qwen-4"):
+		return true, nil
 	case hasFamilyPrefix(leaf, "qwen3.8", "qwen-3.8"):
 		return true, nil
 	case hasFamilyPrefix(leaf, "qwen3.6", "qwen-3.6"):

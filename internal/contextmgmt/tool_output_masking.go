@@ -3,8 +3,6 @@ package contextmgmt
 import (
 	"encoding/json"
 	"fmt"
-	"os"
-	"path/filepath"
 	"regexp"
 	"strings"
 )
@@ -85,9 +83,10 @@ type prunablePart struct {
 
 // Mask scans history backward, identifies prunable tool outputs beyond the
 // protection window, and — once the prunable buffer exceeds the trigger —
-// offloads them to disk and replaces each with a marker. The input history is
-// not mutated. It returns an error only when the offload directory cannot be
-// created or written.
+// replaces each with a compact preview marker. The input history is not
+// mutated. Full tool outputs remain persisted in the session JSONL rather than
+// duplicated into host temp files that workspace-confined read_file cannot
+// open.
 func (m *Masker) Mask(history []Message, cfg ToolOutputMaskingConfig) (MaskingResult, error) {
 	if len(history) == 0 {
 		return MaskingResult{NewHistory: history}, nil
@@ -102,18 +101,10 @@ func (m *Masker) Mask(history []Message, cfg ToolOutputMaskingConfig) (MaskingRe
 		return MaskingResult{NewHistory: history}, nil
 	}
 
-	outputDir := m.resolveOutputDir()
-	if err := os.MkdirAll(outputDir, 0o755); err != nil {
-		return MaskingResult{}, fmt.Errorf("create tool-output dir: %w", err)
-	}
-
 	newHistory := cloneHistory(history)
 	result := MaskingResult{NewHistory: newHistory}
 	for _, item := range prunable {
-		saved, err := m.maskPart(newHistory, item, estimate, outputDir)
-		if err != nil {
-			return MaskingResult{}, err
-		}
+		saved := m.maskPart(newHistory, item, estimate)
 		if saved > 0 {
 			result.MaskedCount++
 			result.TokensSaved += saved
@@ -163,29 +154,25 @@ func (m *Masker) scanPrunable(history []Message, cfg ToolOutputMaskingConfig, es
 	return prunable, total
 }
 
-func (m *Masker) maskPart(history []Message, item prunablePart, estimate EstimateFn, outputDir string) (int, error) {
+func (m *Masker) maskPart(history []Message, item prunablePart, estimate EstimateFn) int {
 	content := history[item.contentIndex]
 	part := content.Parts[item.partIndex]
 	fr := part.FunctionResponse
 	if fr == nil || isResponseAlreadyMasked(fr) {
-		return 0, nil
+		return 0
 	}
 	rawContent := toolOutputContent(fr)
 	if rawContent == "" {
-		return 0, nil
+		return 0
 	}
 
 	toolName := fr.Name
 	if toolName == "" {
 		toolName = "unknown_tool"
 	}
-	filePath, err := m.writeOffload(outputDir, toolName, rawContent)
-	if err != nil {
-		return 0, err
-	}
 
 	preview := m.buildPreview(toolName, fr.Response, rawContent)
-	snippet := formatMaskedSnippet(preview, filePath)
+	snippet := formatMaskedSnippet(preview)
 	maskedPart := Part{FunctionResponse: &FunctionResponse{
 		Name:     fr.Name,
 		CallID:   fr.CallID,
@@ -194,16 +181,14 @@ func (m *Masker) maskPart(history []Message, item prunablePart, estimate Estimat
 
 	saved := item.tokens - estimate([]Part{maskedPart})
 	if saved <= 0 {
-		// Remove the unneeded offload file when masking does not shrink the part.
-		_ = os.Remove(filePath)
-		return 0, nil
+		return 0
 	}
 
 	newParts := make([]Part, len(content.Parts))
 	copy(newParts, content.Parts)
 	newParts[item.partIndex] = maskedPart
 	history[item.contentIndex] = Message{Role: content.Role, Parts: newParts, Provider: content.Provider, Model: content.Model, Wire: content.Wire}
-	return saved, nil
+	return saved
 }
 
 func (m *Masker) buildPreview(toolName string, response map[string]any, content string) string {
@@ -214,22 +199,6 @@ func (m *Masker) buildPreview(toolName string, response map[string]any, content 
 		return content[:genericPreviewSlice] + "\n... [TRUNCATED] ...\n" + content[len(content)-genericPreviewSlice:]
 	}
 	return content
-}
-
-func (m *Masker) resolveOutputDir() string {
-	dir := m.OutputDir
-	if dir == "" {
-		dir = filepath.Join(os.TempDir(), "sagittarius")
-	}
-	dir = filepath.Join(dir, ToolOutputsDir)
-	if m.SessionID != "" {
-		dir = filepath.Join(dir, "session-"+sanitizeFilenamePart(m.SessionID))
-	}
-	return dir
-}
-
-func (m *Masker) writeOffload(dir, toolName, content string) (string, error) {
-	return WriteOffloadFile(m.OutputDir, m.SessionID, toolName, content)
 }
 
 func toolOutputContent(fr *FunctionResponse) string {
@@ -255,9 +224,9 @@ func isAlreadyMasked(content string) bool {
 	return strings.Contains(content, "<"+MaskingIndicatorTag)
 }
 
-func formatMaskedSnippet(preview, filePath string) string {
-	return fmt.Sprintf("<%s>\n%s\n\nOutput too large. Full output available at: %s\n</%s>",
-		MaskingIndicatorTag, preview, filePath, MaskingIndicatorTag)
+func formatMaskedSnippet(preview string) string {
+	return fmt.Sprintf("<%s>\n%s\n\n[Earlier tool output compacted to save context. Do not inspect internal temp or .sagittarius directories; if you need exact lines from a workspace file, call read_file with start_line/end_line.]\n</%s>",
+		MaskingIndicatorTag, preview, MaskingIndicatorTag)
 }
 
 func formatShellPreview(response map[string]any) string {

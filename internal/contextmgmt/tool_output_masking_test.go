@@ -299,7 +299,7 @@ func TestMaskSkipsWhenMaskingInflates(t *testing.T) {
 func TestMaskAlreadyMaskedExcludedFromPrunableAndProtectionWindow(t *testing.T) {
 	t.Parallel()
 	m := newMasker(t, EstimateTokens)
-	maskedSnippet := formatMaskedSnippet(strings.Repeat("x", 1200), "/tmp/prior.txt")
+	maskedSnippet := formatMaskedSnippet(strings.Repeat("x", 1200))
 	history := []Message{
 		outMsg("old1", maskedSnippet),
 		outMsg("old2", maskedSnippet),
@@ -347,6 +347,12 @@ func TestMaskNeverMasksExemptTools(t *testing.T) {
 	}
 	if !strings.Contains(outResponse(res.NewHistory[1]), MaskingIndicatorTag) {
 		t.Errorf("bulky_tool should be masked")
+	}
+	if strings.Contains(outResponse(res.NewHistory[1]), ToolOutputsDir) {
+		t.Errorf("masked output should not dangle a temp %s path: %s", ToolOutputsDir, outResponse(res.NewHistory[1]))
+	}
+	if entries, err := os.ReadDir(filepath.Join(m.OutputDir, ToolOutputsDir)); err == nil && len(entries) > 0 {
+		t.Errorf("expected Mask not to write unused offload files, found %d", len(entries))
 	}
 }
 

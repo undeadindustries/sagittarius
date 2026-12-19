@@ -432,6 +432,11 @@
     "defaultValue": "8"
   },
   {
+    "key": "sagittarius.subagents.maxToolRounds",
+    "label": "Subagent max tool rounds",
+    "kind": "int"
+  },
+  {
     "key": "sagittarius.subagents.enabled",
     "label": "Subagents (deprecated alias)",
     "kind": "bool",

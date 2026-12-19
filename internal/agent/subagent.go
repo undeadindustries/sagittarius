@@ -9,6 +9,7 @@ import (
 
 	"github.com/undeadindustries/sagittarius/internal/config"
 	"github.com/undeadindustries/sagittarius/internal/modes"
+	"github.com/undeadindustries/sagittarius/internal/prompt"
 	"github.com/undeadindustries/sagittarius/internal/provider"
 	"github.com/undeadindustries/sagittarius/internal/session"
 	"github.com/undeadindustries/sagittarius/internal/snapshot"
@@ -111,31 +112,46 @@ func (r *Runner) newSubagent(ctx context.Context, spec subagentSpec) (*subagent,
 		return nil, fmt.Errorf("subagent %s target %s/%s: generator: %w (see /subagents)", spec.class, effectiveProvider, target.Model, err)
 	}
 
+	maxRounds := config.ResolveSubagentMaxToolRounds(spec.class, r.sagittariusSettings())
+	charter := spec.charter
+	if maxRounds > 0 && charter != "" {
+		charter += prompt.SubagentBudgetNote(maxRounds)
+	}
+	wrapUpPrompt := ""
+	if maxRounds > 0 {
+		wrapUpPrompt = prompt.SubagentWrapUpPrompt(
+			spec.class == config.SubagentReviewer,
+			spec.class == config.SubagentCoding,
+		)
+	}
+
 	child, err := NewRunner(RunnerConfig{
 		Model: target.Model,
 		// Pinned so a mode override on the parent — which may route agent mode
 		// to an engine chosen for something else entirely — cannot capture the
 		// child through mode resolution.
-		ModelPinned:       true,
-		WorkDir:           root,
-		Host:              r.workspace.Host(),
-		ApprovalMode:      spec.approval,
-		Interactive:       false,
-		SessionRecorder:   rec,
-		Settings:          childSettings,
-		ProjectBoundary:   r.projectBoundary,
-		Snapshotter:       spec.snapshotter,
-		InitialMode:       spec.mode,
-		Runtime:           r.runtime,
-		SpillDir:          r.spillDir,
-		ScriptToolEnabled: config.ScriptToolEnabled(childSettings, nil),
-		Generator:         gen,
-		WriteLease:        spec.lease,
-		AgentID:           subID,
-		FileState:         r.fileState,
-		SubagentCharter:   spec.charter,
-		Environment:       r.environment(),
-		SubagentGenerator: r.newSubagentGenerator,
+		ModelPinned:           true,
+		WorkDir:               root,
+		Host:                  r.workspace.Host(),
+		ApprovalMode:          spec.approval,
+		Interactive:           false,
+		SessionRecorder:       rec,
+		Settings:              childSettings,
+		ProjectBoundary:       r.projectBoundary,
+		Snapshotter:           spec.snapshotter,
+		InitialMode:           spec.mode,
+		Runtime:               r.runtime,
+		SpillDir:              r.spillDir,
+		ScriptToolEnabled:     config.ScriptToolEnabled(childSettings, nil),
+		Generator:             gen,
+		WriteLease:            spec.lease,
+		AgentID:               subID,
+		FileState:             r.fileState,
+		SubagentCharter:       charter,
+		MaxToolRoundsOverride: &maxRounds,
+		RoundCapWrapUpPrompt:  wrapUpPrompt,
+		Environment:           r.environment(),
+		SubagentGenerator:     r.newSubagentGenerator,
 		// Standing session constraints bind children too: a "do not touch X"
 		// limit the user set must hold inside a leased write, not just in the
 		// parent's own turns. The scratchpad and history stay behind the

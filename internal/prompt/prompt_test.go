@@ -40,6 +40,8 @@ func TestProgrammerFullAnchors(t *testing.T) {
 		"No Post-Change Summaries",
 		"Execute, don't narrate",
 		"git rebase -i",
+		"Built-in Inspection Over Shell",
+		"Batch validation at cohesive milestones",
 	}
 	for _, a := range wantAnchors {
 		if !strings.Contains(out, a) {
@@ -133,7 +135,7 @@ func TestProgrammerLiteAnchors(t *testing.T) {
 		IsGitRepo:   false,
 	})
 
-	for _, a := range []string{"## Tool Usage", "## Workflow", "## Editing Rules", "grep_search", "git rebase -i", "npm init -y", "Execute, don't narrate"} {
+	for _, a := range []string{"## Tool Usage", "## Workflow", "## Editing Rules", "grep_search", "git rebase -i", "npm init -y", "Execute, don't narrate", "start_line", "cohesive set of changes"} {
 		if !strings.Contains(out, a) {
 			t.Errorf("lite prompt missing anchor %q", a)
 		}

@@ -533,6 +533,13 @@ func SettingsSchema(docs *Documents) []SettingDescriptor {
 			Kind:         KindInt,
 		},
 		{
+			Key:          "sagittarius.subagents.maxToolRounds",
+			Label:        "Subagent max tool rounds",
+			Description:  "Override max tool rounds for all subagents (0 = unlimited; unset uses per-class defaults: research 30, coding 45, reviewer 20)",
+			DefaultValue: "",
+			Kind:         KindInt,
+		},
+		{
 			Key:          "sagittarius.subagents.enabled",
 			Label:        "Subagents (deprecated alias)",
 			Description:  "Old single switch. It now only stands in for research subagents when the research row above is unset, and never enables coding subagents",

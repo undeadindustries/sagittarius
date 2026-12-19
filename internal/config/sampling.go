@@ -45,7 +45,9 @@ func ModelTemperatureRule(model string) (temp *float64, omit bool, matched bool)
 		return nil, true, true
 	case isClaudeTempOmitModel(m):
 		return nil, true, true
-	case strings.Contains(m, "qwen3-coder"):
+	case strings.Contains(m, "qwen3-coder"),
+		hasFamilyPrefix(m, "qwen4", "qwen-4"),
+		hasFamilyPrefix(m, "deepseek-v4"):
 		return new(1.0), false, true
 	default:
 		return nil, false, false

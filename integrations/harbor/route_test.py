@@ -104,6 +104,7 @@ class SettingsTest(unittest.TestCase):
             max_fix_rounds=0,
             subagent_max_concurrent=4,
             subagent_max_attempts=3,
+            subagent_max_tool_rounds=25,
             research_model="openrouter/qwen/qwen3-coder",
             coding_model="claude-sonnet-4-6",
             script_tool=False,
@@ -113,6 +114,7 @@ class SettingsTest(unittest.TestCase):
         sub = sag["subagents"]
         self.assertEqual(sub["maxConcurrent"], 4)
         self.assertEqual(sub["maxAttempts"], 3)
+        self.assertEqual(sub["maxToolRounds"], 25)
         self.assertEqual(
             sub["research"],
             {"enabled": True, "provider": OPENROUTER, "model": "qwen/qwen3-coder"},
@@ -133,6 +135,8 @@ class SettingsTest(unittest.TestCase):
             build_settings(GEMINI, "gemini-2.5-flash", subagent_max_concurrent=0)
         with self.assertRaises(RouteError):
             build_settings(GEMINI, "gemini-2.5-flash", subagent_max_attempts=-1)
+        with self.assertRaises(RouteError):
+            build_settings(GEMINI, "gemini-2.5-flash", subagent_max_tool_rounds=-1)
 
     def test_extract_subagent_metadata(self):
         meta = extract_subagent_metadata(

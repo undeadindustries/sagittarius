@@ -1,9 +1,20 @@
 package prompt
 
 import (
+	"fmt"
 	"strings"
 
 	"github.com/undeadindustries/sagittarius/internal/tools"
+)
+
+var subagentReadInspectionRule = join(
+	"- **Use built-in inspection tools in parallel, not shell slicing.** Prefer `"+tools.ReadFileToolName+"`",
+	"  (reading 200–400 line windows via `start_line`/`end_line` for large files), `"+tools.GrepToolName+"`,",
+	"  and `"+tools.ListDirectoryToolName+"` (plus `"+tools.FindSymbolToolName+"` when available), batching independent",
+	"  calls in parallel in one turn instead of stepping through files via `"+tools.ShellToolName+"`",
+	"  (`sed`, `awk`, `cat`, `head`, `tail`, `grep`). Reserve `"+tools.ShellToolName+"` for read-only",
+	"  commands built-in tools cannot run (such as `git log`, `git diff`, or `git blame`),",
+	"  and never inspect `.sagittarius/` or internal temp directories.",
 )
 
 // ResearchSubagentCharter is appended to a read-only research subagent's system
@@ -33,6 +44,7 @@ func ResearchSubagentCharter() string {
 		"  silence is not. NEVER fill a gap with a plausible guess.",
 		"- **Stop when the question is answered.** Do not expand into adjacent problems you",
 		"  noticed along the way.",
+		subagentReadInspectionRule,
 		subagentOutcomeRule,
 	)
 }
@@ -76,6 +88,9 @@ func CodingSubagentCharter(lease []string, contract string) string {
 		"  it may have moved since you last looked.",
 		"- **`" + tools.ShellToolName + "` is read-only for you.** Inspection commands run; anything that",
 		"  mutates is denied. Verify with `" + tools.ProjectChecksToolName + "` instead of running tests yourself.",
+		subagentReadInspectionRule,
+		"- **Do not re-read files you just wrote.** Trust the content you passed to `" + tools.WriteFileToolName + "`",
+		"  or `" + tools.EditToolName + "` unless `" + tools.ProjectChecksToolName + "` reports a diagnostic on specific lines.",
 		"- **Your final message is the entire deliverable.** Report what changed, one line per",
 		"  file, plus anything you deliberately left alone.",
 		"- **Finish the change or say why you could not.** A half-written file is worse than an",
@@ -128,6 +143,7 @@ func ReviewSubagentCharter() string {
 		"  flag. Praise is noise — omit it.",
 		"- **Your final message is the entire deliverable.** The parent never sees your tool",
 		"  calls. List each finding with a `path:line` location.",
+		subagentReadInspectionRule,
 		"- **Close with a verdict line.** The last line of your reply must be exactly one of:",
 		"  `VERDICT: PASS` (no blocking defects) or `VERDICT: FAIL` (at least one finding the",
 		"  parent must fix). Nothing may follow that line.",
@@ -147,5 +163,49 @@ func FixSubagentCharter(lease []string, contract string) string {
 		"within your lease and the contract. Do not refactor, rename, or restructure anything",
 		"the findings do not mention. If a finding is wrong or cannot be fixed inside your",
 		"lease, say so in your final message instead of working around it.",
+	)
+}
+
+// SubagentBudgetNote returns the charter note telling a child its tool-round
+// ceiling so it plans batched reads/edits and synthesizes before hitting the
+// cap. It returns an empty string when maxRounds <= 0 (unlimited).
+func SubagentBudgetNote(maxRounds int) string {
+	if maxRounds <= 0 {
+		return ""
+	}
+	return fmt.Sprintf(
+		"\n\n## Tool-Round Budget\n\nYou have a hard budget of %d tool-call rounds. Batch independent reads/searches in parallel and leave headroom to deliver your complete final report before reaching round %d.",
+		maxRounds, maxRounds,
+	)
+}
+
+// SubagentWrapUpPrompt returns the single-turn synthesis instruction injected
+// when a subagent reaches its tool-round cap. Reviewer children receive a
+// VERDICT-terminated prompt so batch_review can parse their findings without
+// triggering a redundant retry; research and coding children receive an
+// OUTCOME: partial prompt so buildSubagentResult preserves honest incomplete
+// status alongside a concrete hand-off summary.
+func SubagentWrapUpPrompt(isReviewer, isCoding bool) string {
+	if isReviewer {
+		return join(
+			"Tool-round budget reached. Do NOT call any more tools — further tool calls will be ignored.",
+			"Synthesize your review immediately from the diffs and files you have already inspected.",
+			"List every concrete finding with `path:line` (state any files you did not reach), and end",
+			"your reply with `VERDICT: FAIL` if you found any blocking defect or `VERDICT: PASS` if none.",
+		)
+	}
+	if isCoding {
+		return join(
+			"Tool-round budget reached. Do NOT call any more tools — further tool calls will be ignored.",
+			"Start your reply with `"+SubagentOutcomePrefix+" partial`, then report concisely:",
+			"1. Which leased files you created or modified and whether checks passed on them.",
+			"2. What remains unfinished or unverified so the parent agent can finish it directly.",
+		)
+	}
+	return join(
+		"Tool-round budget reached. Do NOT call any more tools — further tool calls will be ignored.",
+		"Start your reply with `"+SubagentOutcomePrefix+" partial`, then synthesize everything you",
+		"have already verified with exact `path:line` citations, followed by the specific open",
+		"questions you did not have rounds left to check.",
 	)
 }

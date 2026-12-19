@@ -511,7 +511,11 @@ type SagittariusSubagents struct {
 	MaxAttempts *int `json:"maxAttempts,omitzero"`
 	// MaxConcurrent caps how many subagents run at once. Nil means the
 	// compiled-in default (8). 1 runs children serially. Valid range 1-16.
-	MaxConcurrent *int                                 `json:"maxConcurrent,omitzero"`
+	MaxConcurrent *int `json:"maxConcurrent,omitzero"`
+	// MaxToolRounds caps tool-call rounds for all subagent classes unless
+	// overridden on a specific class. Nil uses the per-class compiled-in
+	// defaults (research 30, coding 45, reviewer 20). 0 means unlimited.
+	MaxToolRounds *int                                 `json:"maxToolRounds,omitzero"`
 	Default       SagittariusSubagentConfig            `json:"default,omitzero"`
 	Named         map[string]SagittariusSubagentConfig `json:",embed"`
 }
@@ -523,6 +527,10 @@ type SagittariusSubagentClass struct {
 	Enabled  *bool  `json:"enabled,omitzero"`
 	Provider string `json:"provider,omitempty"`
 	Model    string `json:"model,omitempty"`
+	// MaxToolRounds overrides the tool-round cap for this subagent class. Nil
+	// falls back to Subagents.MaxToolRounds, then the class default. 0 means
+	// unlimited.
+	MaxToolRounds *int `json:"maxToolRounds,omitzero"`
 	// MaxFixRounds bounds the automatic fix-and-re-review loop after a failed
 	// batch review (reviewer class only). Nil means the compiled-in default
 	// (1). 0 means review without fixing. Valid range 0-3.
@@ -603,6 +611,23 @@ func ValidateSagittariusSettings(s *SagittariusSettings) error {
 	}
 	if s.Subagents != nil && s.Subagents.MaxAttempts != nil && *s.Subagents.MaxAttempts < 0 {
 		return fmt.Errorf("sagittarius.subagents.maxAttempts must be >= 0 (0 = unlimited), got %d", *s.Subagents.MaxAttempts)
+	}
+	if s.Subagents != nil && s.Subagents.MaxToolRounds != nil && *s.Subagents.MaxToolRounds < 0 {
+		return fmt.Errorf("sagittarius.subagents.maxToolRounds must be >= 0 (0 = unlimited), got %d", *s.Subagents.MaxToolRounds)
+	}
+	if s.Subagents != nil {
+		for _, entry := range []struct {
+			name string
+			cls  *SagittariusSubagentClass
+		}{
+			{"research", s.Subagents.Research},
+			{"coding", s.Subagents.Coding},
+			{"reviewer", s.Subagents.Reviewer},
+		} {
+			if entry.cls != nil && entry.cls.MaxToolRounds != nil && *entry.cls.MaxToolRounds < 0 {
+				return fmt.Errorf("sagittarius.subagents.%s.maxToolRounds must be >= 0 (0 = unlimited), got %d", entry.name, *entry.cls.MaxToolRounds)
+			}
+		}
 	}
 	if s.Subagents != nil && s.Subagents.MaxConcurrent != nil &&
 		(*s.Subagents.MaxConcurrent < MinSubagentMaxConcurrent || *s.Subagents.MaxConcurrent > MaxSubagentMaxConcurrent) {

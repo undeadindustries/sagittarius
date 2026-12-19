@@ -102,3 +102,47 @@ func TestSubagentOutcomeRuleOnlyWhereParsed(t *testing.T) {
 		t.Error("review charter ends with a VERDICT line and must not ask for an OUTCOME line")
 	}
 }
+
+func TestSubagentChartersEnforceBuiltInInspectionAndBudgetHelpers(t *testing.T) {
+	t.Parallel()
+
+	for name, charter := range map[string]string{
+		"research": ResearchSubagentCharter(),
+		"coding":   CodingSubagentCharter([]string{"pkg/**"}, ""),
+		"review":   ReviewSubagentCharter(),
+	} {
+		for _, want := range []string{
+			"Use built-in inspection tools in parallel, not shell slicing.",
+			"start_line",
+			"end_line",
+			".sagittarius/",
+		} {
+			if !strings.Contains(charter, want) {
+				t.Errorf("%s charter missing %q", name, want)
+			}
+		}
+	}
+
+	if note := SubagentBudgetNote(0); note != "" {
+		t.Errorf("SubagentBudgetNote(0) = %q, want empty", note)
+	}
+	if note := SubagentBudgetNote(30); !strings.Contains(note, "30 tool-call rounds") {
+		t.Errorf("SubagentBudgetNote(30) = %q, want round count", note)
+	}
+
+	researchWrap := SubagentWrapUpPrompt(false, false)
+	if !strings.Contains(researchWrap, SubagentOutcomePrefix+" partial") || !strings.Contains(researchWrap, "path:line") {
+		t.Errorf("unexpected research wrap-up prompt: %s", researchWrap)
+	}
+	codingWrap := SubagentWrapUpPrompt(false, true)
+	if !strings.Contains(codingWrap, SubagentOutcomePrefix+" partial") || !strings.Contains(codingWrap, "leased files") {
+		t.Errorf("unexpected coding wrap-up prompt: %s", codingWrap)
+	}
+	reviewWrap := SubagentWrapUpPrompt(true, false)
+	if strings.Contains(reviewWrap, SubagentOutcomePrefix) {
+		t.Errorf("reviewer wrap-up must not ask for %s: %s", SubagentOutcomePrefix, reviewWrap)
+	}
+	if !strings.Contains(reviewWrap, "VERDICT: FAIL") || !strings.Contains(reviewWrap, "VERDICT: PASS") {
+		t.Errorf("reviewer wrap-up missing VERDICT options: %s", reviewWrap)
+	}
+}

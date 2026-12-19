@@ -207,6 +207,11 @@ type RunnerConfig struct {
 	// MaxToolRoundsOverride, when non-nil, replaces the global max-tool-rounds
 	// setting for this runner only.
 	MaxToolRoundsOverride *int
+	// RoundCapWrapUpPrompt, when non-empty, triggers a single non-executing
+	// synthesis turn right before OutcomeMaxRounds when a tool-using turn hits
+	// its round cap, preserving partial findings/progress without invalidating
+	// the prompt cache.
+	RoundCapWrapUpPrompt string
 	// OmitSessionTools skips goal/grill/task/save_memory registration. The
 	// goal evaluator must not mutate goal state or spawn children.
 	OmitSessionTools bool
@@ -441,6 +446,7 @@ type Runner struct {
 
 	systemPromptOverride     string
 	maxToolRoundsOverride    *int
+	roundCapWrapUpPrompt     string
 	evaluatorSelfJudgeWarned sync.Once
 
 	// sidebarMu guards pendingSidebar and sidebarCancel. It is never held
@@ -694,6 +700,7 @@ func NewRunner(cfg RunnerConfig) (*Runner, error) {
 		hooksRegistry:         cfg.HooksRegistry,
 		systemPromptOverride:  cfg.SystemPromptOverride,
 		maxToolRoundsOverride: cfg.MaxToolRoundsOverride,
+		roundCapWrapUpPrompt:  cfg.RoundCapWrapUpPrompt,
 		writeLease:            cfg.WriteLease,
 		agentID:               cfg.AgentID,
 		fileState:             cfg.FileState,
@@ -1950,12 +1957,192 @@ outerLoop:
 		}
 	}
 
+	if r.roundCapWrapUpPrompt != "" && ctx.Err() == nil && toolsRan {
+		r.runRoundCapWrapUp(ctx, gen, out, maxRounds, &turnReply)
+	}
 	r.fireAfterAgentHooks(ctx, userInput, turnReply.String(), out)
 	turnOutcome = session.OutcomeMaxRounds
 	r.setState(StateDone)
 	r.verboseLog.LogInfo("max tool rounds exceeded")
 	out <- ui.StreamEvent{Type: ui.StreamError, Text: "max tool rounds exceeded"}
 	out <- ui.StreamEvent{Type: ui.StreamDone}
+}
+
+// runRoundCapWrapUp executes one final synthesis stream after a subagent
+// exhausts maxRounds. It keeps req.Tools intact (avoiding Anthropic 400s on
+// tool_use history and preserving the prompt KV cache), resets OpenAI
+// Responses chaining so preceding function_call_output items are not dropped by
+// TrimInputForChaining, attaches the wrap-up prompt onto a cloned trailing
+// RoleUser message (keeping persisted FunctionResponse messages pure for ATIF),
+// and ignores any returned tool calls in Go so no orphan FunctionCall enters
+// history.
+func (r *Runner) runRoundCapWrapUp(
+	ctx context.Context,
+	gen provider.ContentGenerator,
+	out chan<- ui.StreamEvent,
+	maxRounds int,
+	turnReply *strings.Builder,
+) {
+	r.resetResponseChain()
+	r.prepareContext(ctx, out)
+
+	req := r.enforceRequestBudget(r.buildGenerateRequest(), out)
+	msgs := make([]provider.Message, len(req.Messages))
+	copy(msgs, req.Messages)
+	if n := len(msgs); n > 0 && msgs[n-1].Role == provider.RoleUser && len(msgs[n-1].Parts) > 0 {
+		lastParts := append([]provider.Part(nil), msgs[n-1].Parts...)
+		if lastParts[len(lastParts)-1].Text != "" {
+			lastParts[len(lastParts)-1].Text += "\n\n" + r.roundCapWrapUpPrompt
+		} else {
+			lastParts = append(lastParts, provider.Part{Text: r.roundCapWrapUpPrompt})
+		}
+		msgs[n-1].Parts = lastParts
+	} else {
+		msgs = append(msgs, provider.Message{
+			Role:  provider.RoleUser,
+			Parts: []provider.Part{{Text: r.roundCapWrapUpPrompt}},
+		})
+	}
+	req.Messages = msgs
+
+	if r.sessionRecorder != nil {
+		r.sessionRecorder.RecordHarnessMessage(r.roundCapWrapUpPrompt)
+	}
+
+	rawEstimatedInput := estimateMessageTokens(req.Messages) +
+		contextmgmt.EstimateRequestOverhead(req.SystemInstruction, req.Tools)
+	r.storeLastRequest(req)
+	prefixObs, obsErr := r.observeRoundPrefix(req)
+	if obsErr != nil {
+		r.verboseLog.LogError(obsErr)
+		return
+	}
+
+	currentModel := r.Model()
+	currentProvider := r.activeProviderID()
+	currentMode := r.InteractionMode().String()
+	hardBudget := 0
+	if tokens, hard := config.ResolveThinkingBudget(r.settingsSnapshot(), currentProvider, currentModel); hard {
+		hardBudget = tokens
+	}
+
+	streamCtx, cancelStream := context.WithCancel(ctx)
+	roundStart := time.Now()
+	respCh, err := gen.GenerateContentStream(streamCtx, req)
+	if err != nil {
+		cancelStream()
+		r.verboseLog.LogError(err)
+		if r.sessionRecorder != nil {
+			r.sessionRecorder.RecordEvent("subagent_round_cap", map[string]any{
+				"max_rounds":        maxRounds,
+				"wrap_up_succeeded": false,
+			})
+		}
+		return
+	}
+
+	res, streamErr := r.consumeStream(streamCtx, respCh, out, hardBudget)
+	cancelStream()
+	if streamErr != nil {
+		if errors.Is(streamErr, errThinkingBudgetExceeded) {
+			r.recordAbortedRoundUsage(req, currentProvider, currentModel, currentMode, res.Reasoning)
+		}
+		r.verboseLog.LogError(streamErr)
+		if r.sessionRecorder != nil {
+			r.sessionRecorder.RecordEvent("subagent_round_cap", map[string]any{
+				"max_rounds":        maxRounds,
+				"wrap_up_succeeded": false,
+			})
+		}
+		return
+	}
+
+	modelText := res.Text
+	streamUsage := res.Usage
+	uKey := usageKey{provider: currentProvider, model: currentModel, mode: currentMode, agentType: r.agentKind()}
+	inTok := 0
+	outTok := 0
+	cachedTok := 0
+	reasoningTok := 0
+	costUSD := 0.0
+	costKnown := false
+	usageEstimated := false
+	if streamUsage != nil {
+		r.metrics.recordTurnUsage(uKey, *streamUsage)
+		if streamUsage.InputTokens > 0 {
+			r.contextManager().ObserveUsage(rawEstimatedInput, streamUsage.InputTokens)
+		}
+		inTok = streamUsage.InputTokens
+		outTok = streamUsage.OutputTokens
+		cachedTok = streamUsage.CachedTokens
+		reasoningTok = streamUsage.ReasoningTokens
+		costUSD = streamUsage.CostUSD
+		costKnown = streamUsage.CostKnown
+	} else {
+		usageEstimated = true
+		inTok = estimateMessageTokens(req.Messages)
+		if modelText != "" {
+			outTok = contextmgmt.EstimateTokens([]provider.Part{{Text: modelText}})
+		}
+		r.metrics.recordTurnUsage(uKey, provider.Usage{InputTokens: inTok, OutputTokens: outTok})
+	}
+	if !res.FirstChunkAt.IsZero() && !res.LastChunkAt.IsZero() {
+		genTok := generatedTokensForDecode(streamUsage, modelText, res.Reasoning, nil, nil)
+		r.metrics.recordDecode(genTok, res.LastChunkAt.Sub(res.FirstChunkAt))
+	}
+
+	roundTelemReasoning := ""
+	if config.SessionsRecordReasoning(r.settingsSnapshot(), nil) {
+		roundTelemReasoning = res.Reasoning
+	}
+	roundTelem := &session.RoundTelemetry{
+		Provider:         currentProvider,
+		Model:            currentModel,
+		Mode:             currentMode,
+		AgentKind:        r.agentKind(),
+		InputTokens:      inTok,
+		OutputTokens:     outTok,
+		CachedTokens:     cachedTok,
+		ReasoningTokens:  reasoningTok,
+		CostUSD:          costUSD,
+		CostKnown:        costKnown,
+		UsageEstimated:   usageEstimated,
+		LatencyMs:        time.Since(roundStart).Milliseconds(),
+		LLMCalls:         1,
+		HadReasoning:     res.HadReasoning,
+		Reasoning:        roundTelemReasoning,
+		FinishReason:     res.FinishReason,
+		SystemPromptHash: prefixObs.SystemHash,
+		ToolsHash:        prefixObs.ToolsHash,
+	}
+	if mgr := r.contextManager(); mgr != nil && mgr.Enabled() {
+		roundTelem.EstimateScale = mgr.EstimateScale()
+	}
+	if prefixObs.Broken {
+		roundTelem.PrefixBreak = prefixObs.BreakIndex
+		roundTelem.PrefixBreakReason = prefixObs.Reason
+	}
+
+	wrapUpSucceeded := strings.TrimSpace(modelText) != ""
+	if wrapUpSucceeded {
+		turnReply.WriteString(modelText)
+		replayReasoning := ""
+		if req.KeepReasoningHistory {
+			replayReasoning = res.Reasoning
+		}
+		currentWire := config.ResolveProviderWireFormat(r.settingsSnapshot(), currentProvider)
+		r.appendModelMessageWithReasoning(modelText, replayReasoning, nil, currentProvider, currentModel, currentWire, roundTelem)
+	} else if r.sessionRecorder != nil {
+		r.sessionRecorder.RecordModelMessage("", nil, roundTelem)
+	}
+
+	if r.sessionRecorder != nil {
+		r.sessionRecorder.RecordEvent("subagent_round_cap", map[string]any{
+			"max_rounds":         maxRounds,
+			"wrap_up_succeeded":  wrapUpSucceeded,
+			"ignored_tool_calls": len(res.ToolCalls),
+		})
+	}
 }
 
 // prepareContext applies the local-context defenses (ejection, masking, and

@@ -75,6 +75,7 @@ print(json.dumps(build_settings(
     max_fix_rounds=2,
     subagent_max_concurrent=4,
     subagent_max_attempts=3,
+    subagent_max_tool_rounds=25,
     subagent_model="gemini/gemini-2.5-flash",
     research_model="openrouter/qwen/qwen3-coder",
     coding_model="claude-sonnet-4-6",
@@ -107,6 +108,9 @@ print(json.dumps(build_settings(
 	}
 	if s.Sagittarius.Subagents == nil || len(s.Sagittarius.Subagents.Named) != 0 {
 		t.Fatalf("unknown keys landed in Subagents.Named: %+v", s.Sagittarius.Subagents)
+	}
+	if got := ResolveSubagentMaxToolRounds(SubagentResearch, s.Sagittarius); got != 25 {
+		t.Fatalf("ResolveSubagentMaxToolRounds = %d, want 25", got)
 	}
 	if SessionsAutoTitle(&s, nil) != AutoTitleOff || UpdateAutoCheckEnabled(&s, nil) {
 		t.Fatalf("unexpected benchmark defaults: autoTitle=%q autoCheck=%v",

@@ -44,8 +44,11 @@ func TestManagerMaskingAppliedOnOpenAIChat(t *testing.T) {
 	if after >= before {
 		t.Fatalf("expected masking to reduce tokens: before=%d after=%d", before, after)
 	}
-	if !historyContains(got, "Output too large. Full output available at:") {
+	if !historyContains(got, "Earlier tool output compacted to save context.") {
 		t.Fatalf("expected a masked marker in history, got %+v", got)
+	}
+	if historyContains(got, ToolOutputsDir) {
+		t.Fatalf("masked marker must not dangle an unreadable temp path: %+v", got)
 	}
 }
 

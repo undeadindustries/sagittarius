@@ -82,6 +82,10 @@ class SagittariusOptions(InstalledAgentOptions):
         default=None,
         description="Cap re-delegations of the same subagent task per session (0 = unlimited).",
     )
+    subagent_max_tool_rounds: int | None = Field(
+        default=None,
+        description="Override max tool rounds for all subagents (0 = unlimited; unset uses per-class defaults).",
+    )
     subagent_model: str | None = Field(
         default=None,
         description="Default subagent model pin (Harbor model string or bare model id).",
@@ -147,6 +151,7 @@ class Sagittarius(BaseInstalledAgent):
             max_fix_rounds=opts.max_fix_rounds,
             subagent_max_concurrent=opts.subagent_max_concurrent,
             subagent_max_attempts=opts.subagent_max_attempts,
+            subagent_max_tool_rounds=opts.subagent_max_tool_rounds,
             subagent_model=opts.subagent_model,
             research_model=opts.research_model,
             coding_model=opts.coding_model,

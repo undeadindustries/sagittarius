@@ -1378,6 +1378,7 @@ func mergeSubagents(global, project *SagittariusSubagents) *SagittariusSubagents
 	merged.Reviewer = mergeSubagentClass(global.Reviewer, project.Reviewer)
 	merged.MaxAttempts = overlayPtr(global.MaxAttempts, project.MaxAttempts)
 	merged.MaxConcurrent = overlayPtr(global.MaxConcurrent, project.MaxConcurrent)
+	merged.MaxToolRounds = overlayPtr(global.MaxToolRounds, project.MaxToolRounds)
 	if project.Default.Model != "" {
 		merged.Default.Provider = project.Default.Provider
 		merged.Default.Model = project.Default.Model
@@ -1409,6 +1410,7 @@ func mergeSubagentClass(global, project *SagittariusSubagentClass) *SagittariusS
 		merged.Provider = project.Provider
 		merged.Model = project.Model
 	}
+	merged.MaxToolRounds = overlayPtr(global.MaxToolRounds, project.MaxToolRounds)
 	merged.MaxFixRounds = overlayPtr(global.MaxFixRounds, project.MaxFixRounds)
 	merged.Extra = mergeRaw(global.Extra, project.Extra)
 	return &merged

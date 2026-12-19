@@ -267,7 +267,7 @@ func ClearSubagentOverride(s *Settings, slot string) {
 	}
 	cls.Provider = ""
 	cls.Model = ""
-	if cls.Enabled == nil && cls.Extra == nil {
+	if cls.Enabled == nil && cls.MaxToolRounds == nil && cls.MaxFixRounds == nil && len(cls.Extra) == 0 {
 		switch SubagentClass(slot) {
 		case SubagentResearch:
 			s.Sagittarius.Subagents.Research = nil
@@ -353,6 +353,57 @@ func ResolveSubagentMaxConcurrent(s *SagittariusSettings, def int) int {
 	}
 	if n := *s.Subagents.MaxConcurrent; n >= MinSubagentMaxConcurrent && n <= MaxSubagentMaxConcurrent {
 		return n
+	}
+	return def
+}
+
+// Compiled-in per-class tool-round caps used when neither
+// sagittarius.subagents.<class>.maxToolRounds nor
+// sagittarius.subagents.maxToolRounds is set. Keeping subagents bounded
+// independently of sagittarius.maxToolRounds prevents runaway research/coding
+// loops when the parent is given a generous or unlimited round budget.
+const (
+	DefaultResearchSubagentMaxToolRounds = 30
+	DefaultCodingSubagentMaxToolRounds   = 45
+	DefaultReviewerSubagentMaxToolRounds = 20
+)
+
+// DefaultSubagentMaxToolRounds returns the compiled-in tool-round cap for
+// class, defaulting to DefaultResearchSubagentMaxToolRounds for unrecognized
+// classes.
+func DefaultSubagentMaxToolRounds(class SubagentClass) int {
+	switch class {
+	case SubagentCoding:
+		return DefaultCodingSubagentMaxToolRounds
+	case SubagentReviewer:
+		return DefaultReviewerSubagentMaxToolRounds
+	default:
+		return DefaultResearchSubagentMaxToolRounds
+	}
+}
+
+// ResolveSubagentMaxToolRounds resolves the effective tool-round cap for a
+// subagent class. Precedence:
+//  1. sagittarius.subagents.<class>.maxToolRounds (when non-nil and >= 0)
+//  2. sagittarius.subagents.maxToolRounds (when non-nil and >= 0)
+//  3. DefaultSubagentMaxToolRounds(class)
+//
+// 0 means unlimited, matching ResolveMaxToolRounds. Negative values are
+// ignored as corrupt; ValidateSagittariusSettings rejects them on load.
+func ResolveSubagentMaxToolRounds(class SubagentClass, s *SagittariusSettings) int {
+	def := DefaultSubagentMaxToolRounds(class)
+	if s == nil || s.Subagents == nil {
+		return def
+	}
+	if cls := subagentClass(s.Subagents, class); cls != nil && cls.MaxToolRounds != nil {
+		if n := *cls.MaxToolRounds; n >= 0 {
+			return n
+		}
+	}
+	if s.Subagents.MaxToolRounds != nil {
+		if n := *s.Subagents.MaxToolRounds; n >= 0 {
+			return n
+		}
 	}
 	return def
 }

@@ -190,6 +190,7 @@ already writing. See `docs/working-memory.md`.
 | `coding.enabled` | bool | `false` | Register the `code_task` tool: write-capable children that each declare the paths they may modify. Siblings run in parallel and overlapping leases are rejected before any child starts. |
 | `research.model` / `coding.model` | string | empty | Model for that class. Empty falls back to `default.model`, then the live model. |
 | `default.model` | string | empty | Model for any subagent class without its own pin. |
+| `maxToolRounds` | int | unset (`30` / `45` / `20`) | Override max tool rounds for all subagents (`0` = unlimited; unset uses per-class defaults: `research` 30, `coding` 45, `reviewer` 20). Per-class `<class>.maxToolRounds` overrides this when set. |
 | `enabled` | bool | `false` | Deprecated. Stands in for `research.enabled` when that key is unset; never enables coding subagents. |
 
 Both switches are live-toggled from `/settings`. See [subagents.md](../subagents.md)

@@ -30,6 +30,26 @@ var charmAllowedDirs = []string{
 	"internal/tools/", // shell.go/ptyrun.go use x/vt + x/ansi for PTY emulation
 }
 
+// skipNonModuleDir reports whether a directory encountered while walking from
+// root should be skipped because it is VCS/vendor/fixture state or a nested Go
+// module / nested git repository (such as desktop/, which has its own boundary
+// test, or an isolated worktree).
+func skipNonModuleDir(root, path, name string) bool {
+	switch name {
+	case ".git", "vendor", "testdata", "node_modules":
+		return true
+	}
+	if path != root {
+		if _, err := os.Lstat(filepath.Join(path, "go.mod")); err == nil {
+			return true
+		}
+		if _, err := os.Lstat(filepath.Join(path, ".git")); err == nil {
+			return true
+		}
+	}
+	return false
+}
+
 // TestNoCharmOutsideUI walks every Go file in the module and fails if any file
 // outside the allowed directories imports a charm package.
 func TestNoCharmOutsideUI(t *testing.T) {
@@ -41,8 +61,7 @@ func TestNoCharmOutsideUI(t *testing.T) {
 			return err
 		}
 		if d.IsDir() {
-			switch d.Name() {
-			case ".git", "vendor", "testdata", "node_modules":
+			if skipNonModuleDir(root, path, d.Name()) {
 				return filepath.SkipDir
 			}
 			return nil
@@ -155,8 +174,7 @@ func TestNoGetwdBelowCmd(t *testing.T) {
 			return err
 		}
 		if d.IsDir() {
-			switch d.Name() {
-			case ".git", "vendor", "testdata", "node_modules":
+			if skipNonModuleDir(root, path, d.Name()) {
 				return filepath.SkipDir
 			}
 			return nil

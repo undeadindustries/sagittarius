@@ -236,8 +236,12 @@ func (r *Runner) reviewBatch(ctx context.Context, baseID string, round int, cont
 			if ctx.Err() != nil {
 				return nil, runErr
 			}
-			finish(runErr.Error(), true)
-			return map[string]any{"verdict": reviewVerdictError, "findings": runErr.Error()}, nil
+			if !reviewer.roundCapped {
+				finish(runErr.Error(), true)
+				return map[string]any{"verdict": reviewVerdictError, "findings": runErr.Error()}, nil
+			}
+			text = reviewer.finalText()
+			break
 		}
 		if parseReviewVerdict(text) != reviewVerdictUnknown {
 			break
@@ -302,6 +306,12 @@ func (r *Runner) runBatchFix(ctx context.Context, baseID string, round int, cont
 		}
 		if ctx.Err() != nil {
 			return nil, runErr
+		}
+		if child.roundCapped {
+			if changed := child.runner.writtenPaths(); len(changed) > 0 {
+				finish(fmt.Sprintf("round-capped after changing %d file(s)", len(changed)), false)
+				return changed, nil
+			}
 		}
 		finish(runErr.Error(), true)
 		return nil, runErr

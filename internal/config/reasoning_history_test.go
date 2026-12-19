@@ -16,6 +16,30 @@ func TestModelReasoningHistoryRule(t *testing.T) {
 		wantKwargs map[string]any
 	}{
 		{
+			name:       "qwen4 keeps reasoning on local vllm with no extra kwargs",
+			providerID: "local-vllm",
+			baseURL:    "http://localhost:8000/v1",
+			model:      "Qwen/Qwen4-35B-A3B",
+			wantKeep:   true,
+			wantKwargs: nil,
+		},
+		{
+			name:       "qwen-4 keeps reasoning on local vllm",
+			providerID: "local-vllm",
+			baseURL:    "http://localhost:8000/v1",
+			model:      "qwen-4-35b",
+			wantKeep:   true,
+			wantKwargs: nil,
+		},
+		{
+			name:       "openrouter never keeps reasoning by default even for qwen4",
+			providerID: "openrouter",
+			baseURL:    "https://openrouter.ai/api/v1",
+			model:      "qwen/qwen4-35b-a3b",
+			wantKeep:   false,
+			wantKwargs: nil,
+		},
+		{
 			name:       "qwen3.8 keeps reasoning with no extra kwargs",
 			providerID: "local-vllm",
 			baseURL:    "http://localhost:8000/v1",

@@ -159,6 +159,9 @@ func buildSubagentResult(child *subagent, class config.SubagentClass, runErr err
 		"max_attempts":     maxAttempts,
 		"reported_outcome": outcome,
 	}
+	if child != nil && child.roundCapped {
+		result["round_capped"] = true
+	}
 	if resultErr != "" && status == subagentStatusFailed {
 		// A failed hand-off keeps the "error" key so the card renderer flags
 		// it (formatToolResult lets "error" win). An incomplete hand-off

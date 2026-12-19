@@ -63,18 +63,9 @@ func newCodeTaskTool(r *Runner) tools.Tool { return &codeTaskTool{runner: r} }
 func (t *codeTaskTool) Name() string { return tools.CodeTaskToolName }
 
 func (t *codeTaskTool) Description() string {
-	return "Launch a coding subagent that makes one bounded change and reports back. " +
-		"You must declare write_paths: the subagent can modify those paths and nothing else. " +
-		"Issue several calls in one turn to work on disjoint parts of the codebase in parallel; " +
-		"leases that overlap are rejected before any subagent starts. " +
-		"When you issue two or more calls in one turn, you must also pass each one the same " +
-		"contract: one short statement of the decisions every sibling must share — data " +
-		"representations (how values are stored and passed), validation and error-handling " +
-		"boundaries (which layer rejects bad input), the exact interfaces between the pieces " +
-		"(function and type signatures), and naming conventions. Subagents cannot see each " +
-		"other's work, so any decision that crosses a file boundary belongs in the contract, " +
-		"not in one sibling's prompt. " +
-		"The subagent's shell is read-only, so it verifies with run_project_checks and cannot run tests — run those yourself after it returns."
+	return "Launch a write-capable coding subagent to implement a bounded module or file set autonomously. " +
+		"Issue 2+ calls in one turn to build independent modules in parallel — each subagent owns its declared non-overlapping write_paths and verifies with run_project_checks, then you run tests yourself via run_shell_command once the batch returns. " +
+		"When launching 2+ parallel calls, pass every sibling the identical contract stating shared types, function signatures, data representations, and validation/error boundaries so siblings agree across file seams."
 }
 
 func (t *codeTaskTool) Declaration() provider.ToolDeclaration {

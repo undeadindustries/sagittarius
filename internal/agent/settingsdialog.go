@@ -324,6 +324,8 @@ func readSettingScopeValue(s *config.Settings, activeProviderID, key string) str
 		return subMaxAttempts(s)
 	case "sagittarius.subagents.maxConcurrent":
 		return subMaxConcurrent(s)
+	case "sagittarius.subagents.maxToolRounds":
+		return subMaxToolRounds(s)
 	case "sagittarius.subagents.enabled":
 		return subEnabled(s)
 	case "sagittarius.scriptToolEnabled":
@@ -874,6 +876,21 @@ func applySettingValue(s *config.Settings, key, value string) error {
 			s.Sagittarius.Subagents = &config.SagittariusSubagents{}
 		}
 		s.Sagittarius.Subagents.MaxConcurrent = &n
+	case "sagittarius.subagents.maxToolRounds":
+		n, err := strconv.Atoi(value)
+		if err != nil {
+			return fmt.Errorf("maxToolRounds must be an integer: %w", err)
+		}
+		if n < 0 {
+			return fmt.Errorf("maxToolRounds must be >= 0 (0 = unlimited)")
+		}
+		if s.Sagittarius == nil {
+			s.Sagittarius = &config.SagittariusSettings{}
+		}
+		if s.Sagittarius.Subagents == nil {
+			s.Sagittarius.Subagents = &config.SagittariusSubagents{}
+		}
+		s.Sagittarius.Subagents.MaxToolRounds = &n
 	case "sagittarius.edit.enabled":
 		b, err := strconv.ParseBool(value)
 		if err != nil {
@@ -1253,6 +1270,10 @@ func clearSettingValue(s *config.Settings, key string) error {
 	case "sagittarius.subagents.maxConcurrent":
 		if s.Sagittarius != nil && s.Sagittarius.Subagents != nil {
 			s.Sagittarius.Subagents.MaxConcurrent = nil
+		}
+	case "sagittarius.subagents.maxToolRounds":
+		if s.Sagittarius != nil && s.Sagittarius.Subagents != nil {
+			s.Sagittarius.Subagents.MaxToolRounds = nil
 		}
 	case "sagittarius.edit.enabled":
 		if s.Sagittarius != nil && s.Sagittarius.Edit != nil {
@@ -1714,6 +1735,13 @@ func subMaxAttempts(s *config.Settings) string {
 func subMaxConcurrent(s *config.Settings) string {
 	if sag := sagOf(s); sag != nil && sag.Subagents != nil {
 		return fmtPtrInt(sag.Subagents.MaxConcurrent)
+	}
+	return ""
+}
+
+func subMaxToolRounds(s *config.Settings) string {
+	if sag := sagOf(s); sag != nil && sag.Subagents != nil {
+		return fmtPtrInt(sag.Subagents.MaxToolRounds)
 	}
 	return ""
 }

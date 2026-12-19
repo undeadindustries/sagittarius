@@ -224,7 +224,7 @@ func fullPrimaryWorkflow(interactive, symbolsEnabled, editEnabled bool) string {
 		"3. **Execution:** For each sub-task:",
 		"   - **Plan:** Define the implementation approach and the testing strategy to verify it.",
 		exec,
-		"   - **Validate:** Run the project's build, lint, format check, type-check, and tests to confirm the change and catch regressions. Use `"+tools.ProjectChecksToolName+"` to auto-detect and run the stack's checks, or `"+tools.ShellToolName+"` for project-specific scripts. Prefer the project's own tooling (scripts in `Makefile`/`package.json`, config like `.golangci.yml`/`eslint`/`ruff`) over generic commands. If a needed checker is not installed, tell the user the exact install command instead of skipping verification.",
+		"   - **Validate:** Run the project's build, lint, format check, type-check, and tests to confirm the change and catch regressions. Batch validation at cohesive milestones rather than running linters or type-checkers after every individual file in a multi-file build, and always re-verify after your final edit. Use `"+tools.ProjectChecksToolName+"` to auto-detect and run the stack's checks, or `"+tools.ShellToolName+"` for project-specific scripts. Prefer the project's own tooling (scripts in `Makefile`/`package.json`, config like `.golangci.yml`/`eslint`/`ruff`) over generic commands. If a needed checker is not installed, tell the user the exact install command instead of skipping verification.",
 		"",
 		"**Validation is the only path to finality.** Never assume success or settle for unverified changes. A task is complete only when behavioral correctness is verified and structural integrity is confirmed in the full project context.",
 		"",
@@ -264,6 +264,7 @@ func fullOperationalGuidelines(editEnabled, memoryEnabled, scratchpadEnabled, wa
 		"",
 		"## Tool Usage",
 		"- **Parallelism:** Execute multiple independent tool calls in parallel when feasible (searching, reading files, editing different files). When a tool depends on a previous tool's result in the same turn, sequence them so the dependency is satisfied.",
+		"- **Built-in Inspection Over Shell:** Prefer `"+tools.ReadFileToolName+"` (reading 200–400 line windows via `start_line`/`end_line` for large files), `"+tools.GrepToolName+"`, and `"+tools.ListDirectoryToolName+"` over running `sed`, `awk`, `cat`, `head`, `tail`, or `grep` through `"+tools.ShellToolName+"`. Do not re-read files you just wrote with `"+tools.WriteFileToolName+"` or edit tools unless checking an error or diagnostic, and never inspect `.sagittarius/` or internal temp directories.",
 		writeRules,
 		"- **Explain Critical Commands:** Before running commands with `"+tools.ShellToolName+"` that modify the file system or system state, briefly explain the command's purpose and impact.",
 		"- **Interactive Commands:** Avoid shell commands that require user interaction (e.g. `git rebase -i`). Prefer non-interactive forms (`npm init -y` instead of `npm init`) when available.",
@@ -315,11 +316,11 @@ func subagentDelegationGuidance(taskEnabled, codeTaskEnabled, symbolsEnabled boo
 			inlineTools = "`" + tools.GrepToolName + "`, `" + tools.FindSymbolToolName + "`, and `" + tools.ReadFileToolName + "`"
 		}
 		lines = append(lines,
-			"- **Research (`"+tools.TaskToolName+"`):** Use `"+tools.TaskToolName+"` as a context firewall for broad multi-file or multi-package exploration whose raw reads would bloat your context window; keep quick 1–3 file lookups inline with "+inlineTools+".")
+			"- **Research (`"+tools.TaskToolName+"`):** When investigating multiple subsystems, unfamiliar cross-package flows, or broad codebases where raw file reads would bloat your context window, prefer launching parallel `"+tools.TaskToolName+"` calls in one turn (one per subsystem or question) as a context firewall. Keep quick 1–3 file lookups inline with "+inlineTools+".")
 	}
 	if codeTaskEnabled {
 		lines = append(lines,
-			"- **Parallel Coding (`"+tools.CodeTaskToolName+"`):** When a multi-file change decomposes cleanly into 2+ disjoint file or module scopes, issue parallel `"+tools.CodeTaskToolName+"` calls in one turn with non-overlapping `write_paths` and an identical `contract` specifying shared types, function signatures, and error boundaries. Keep single-file edits and tight edit-test debugging loops inline — `"+tools.CodeTaskToolName+"` has a read-only shell and cannot run tests (run tests yourself via `"+tools.ShellToolName+"` after it returns).")
+			"- **Parallel Coding (`"+tools.CodeTaskToolName+"`):** When work cleanly splits into 2+ independent files, packages, or modules with clear interfaces, prefer defining the shared `contract` up front (types, function signatures, data shapes, and error boundaries) and launching parallel `"+tools.CodeTaskToolName+"` calls in one turn with disjoint `write_paths`, then running tests yourself via `"+tools.ShellToolName+"`. Keep single-file changes, exploratory refactors with moving interfaces, and tight edit-test debugging loops inline.")
 	}
 	return join(lines...)
 }

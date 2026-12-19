@@ -174,6 +174,7 @@ self-report:
 | `files_changed` | Workspace-relative files the child wrote (from the file registry) |
 | `checks` | `{ran, ok}` from the child's last `run_project_checks` response |
 | `tool_calls` | How many tool calls the child made |
+| `round_capped` | `true` when the child reached its tool-round budget and wrapped up early (omitted otherwise) |
 | `provider`, `model` | The child's resolved pair |
 | `attempt`, `max_attempts` | Delegation budget accounting (below) |
 | `next_step` | Follow-up instruction for coding results with changed files |
@@ -202,6 +203,25 @@ Re-delegating the same task counts up. `sagittarius.subagents.maxAttempts`
 description plus lease — may be delegated per session. Past the cap the launch
 is refused before any child starts, with a message telling the parent to finish
 the task directly. `/clear` and session rotation reset the counts.
+
+## Tool-round budget
+
+Subagents do not inherit `sagittarius.maxToolRounds`, so raising or removing the
+parent's round cap never lets a child loop unchecked. Each class has its own
+compiled-in ceiling:
+
+- `research` (`task`): **30** rounds
+- `coding` (`code_task` and `batch_fix`): **45** rounds
+- `reviewer` (`batch_review`): **20** rounds
+
+`sagittarius.subagents.maxToolRounds` overrides the cap for every class (`0` =
+unlimited), and `sagittarius.subagents.<class>.maxToolRounds` overrides one
+class on top of that. When a child hits its cap after running tools, the harness
+runs one final non-executing synthesis call (keeping tool declarations and the
+prompt cache intact while ignoring any further tool calls) and hands the partial
+report back with `status: incomplete` and `round_capped: true`. A round-capped
+reviewer whose synthesis ends with `VERDICT: PASS` or `VERDICT: FAIL` keeps that
+verdict without triggering a retry.
 
 ## Concurrency
 

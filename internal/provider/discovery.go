@@ -552,6 +552,9 @@ var staticContextPrefixes = []struct {
 	{"claude-opus-4-5", 200_000},
 	{"claude-sonnet-4-5", 200_000},
 	{"claude-haiku-4-5", 200_000},
+	{"qwen4", 1_048_576},
+	{"qwen-4", 1_048_576},
+	{"deepseek-v4", 1_048_576},
 }
 
 // StaticContextLimit returns a known context window for an OpenAI-direct model

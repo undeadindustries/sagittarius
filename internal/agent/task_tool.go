@@ -34,7 +34,7 @@ func callIDFromArgs(args map[string]any) string {
 func (t *taskTool) Name() string { return tools.TaskToolName }
 
 func (t *taskTool) Description() string {
-	base := "Launch a read-only research subagent to explore the codebase, trace cross-module behavior, or analyze many files autonomously. Use it as a context firewall so large searches and file reads do not pollute your own context window."
+	base := "Launch a read-only research subagent to explore unfamiliar subsystems, trace cross-package flows, or analyze many files autonomously. Issue multiple calls in one turn to investigate independent areas in parallel while keeping bulky search and file-read output out of your own context window."
 	if t.scriptEnabled {
 		return base + " For small mechanical lookups (2–5 targeted grep/read/list calls whose output is compact), `run_script` collapses them into one turn without spawning a child agent."
 	}

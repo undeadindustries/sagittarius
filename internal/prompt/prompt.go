@@ -337,6 +337,7 @@ func liteToolUsage(symbolsEnabled, editEnabled, scratchpadEnabled bool) string {
 	if symbolsEnabled {
 		search += " When you know a symbol name (function, type, class) and want its definition or call sites, prefer `" + tools.FindSymbolToolName + "` over `" + tools.GrepToolName + "`."
 	}
+	search += " Prefer `" + tools.ReadFileToolName + "` (200–400 line `start_line`/`end_line` windows), `" + tools.GrepToolName + "`, and `" + tools.ListDirectoryToolName + "` over `" + tools.ShellToolName + "` (`sed`, `awk`, `cat`, `head`, `tail`, `grep`), do not re-read files you just wrote unless checking an error, and never inspect `.sagittarius/` or internal temp directories."
 	var write string
 	if editEnabled {
 		write = "**Always read before modifying.** If you are changing an existing file, prefer `edit` over `write_file` because it is faster and safer against truncation. Use `write_file` only to create new files or when intentionally rewriting the whole file. Read first to get the exact string."
@@ -375,9 +376,9 @@ func liteWorkflow() string {
 	)
 }
 
-// liteVerifyStep is shared by every lite workflow so the after-every-write
-// check mandate stays worded identically wherever it appears.
-const liteVerifyStep = "**Verify**: after EVERY write, re-run the project's checks (lint, format, typecheck, build, tests) on the final version of each changed file — `" + tools.ProjectChecksToolName + "`, or the project's own scripts (`make lint`, `npm test`). Discover the checker from the project's config before falling back to language defaults; if it is not installed, say so once with the install command rather than skipping. An earlier passing check does not cover later edits."
+// liteVerifyStep is shared by every lite workflow so the milestone and
+// final-edit verification rule stays worded identically wherever it appears.
+const liteVerifyStep = "**Verify**: after completing a cohesive set of changes — and always after your final edit before finishing — run the project's checks (lint, format, typecheck, build, tests) on the final version of each changed file — `" + tools.ProjectChecksToolName + "`, or the project's own scripts (`make lint`, `npm test`). Discover the checker from the project's config before falling back to language defaults; if it is not installed, say so once with the install command rather than skipping. An earlier passing check does not cover later edits."
 
 func liteShellSafety(interactive bool, waitUntilEnabled bool) string {
 	lines := []string{

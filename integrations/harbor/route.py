@@ -225,6 +225,7 @@ def build_settings(
     max_fix_rounds: int | None = None,
     subagent_max_concurrent: int | None = None,
     subagent_max_attempts: int | None = None,
+    subagent_max_tool_rounds: int | None = None,
     subagent_model: str | None = None,
     research_model: str | None = None,
     coding_model: str | None = None,
@@ -249,6 +250,10 @@ def build_settings(
     if subagent_max_attempts is not None and subagent_max_attempts < 0:
         raise RouteError(
             f"subagent_max_attempts={subagent_max_attempts} must be >= 0"
+        )
+    if subagent_max_tool_rounds is not None and subagent_max_tool_rounds < 0:
+        raise RouteError(
+            f"subagent_max_tool_rounds={subagent_max_tool_rounds} must be >= 0"
         )
 
     model_cfg: dict[str, Any] = {}
@@ -288,6 +293,8 @@ def build_settings(
         subagents["maxConcurrent"] = subagent_max_concurrent
     if subagent_max_attempts is not None:
         subagents["maxAttempts"] = subagent_max_attempts
+    if subagent_max_tool_rounds is not None:
+        subagents["maxToolRounds"] = subagent_max_tool_rounds
 
     def apply_pin(target: dict[str, Any], raw_pin: str) -> None:
         pin_provider, pin_model = resolve_subagent_pin(raw_pin, provider_id, base_url)

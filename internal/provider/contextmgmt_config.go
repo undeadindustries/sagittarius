@@ -1,6 +1,8 @@
 package provider
 
 import (
+	"net/netip"
+	"net/url"
 	"strings"
 
 	"github.com/undeadindustries/sagittarius/internal/config"
@@ -104,6 +106,11 @@ func ResolveContextManagement(settings *config.Settings, liveModel string) Conte
 		modelForLookup = endpoint.Model
 	}
 	fallbackLimit := config.ProviderDefaultContextLimit(endpoint.ProviderID)
+	if fallbackLimit == 0 {
+		if _, isCloudPreset := config.LookupProviderPreset(config.NormalizeProviderID(endpoint.ProviderID)); isCloudPreset && !isLocalEndpointURL(endpoint.BaseURL) {
+			fallbackLimit = StaticContextLimit(modelForLookup)
+		}
+	}
 	if fallbackLimit == 0 {
 		fallbackLimit = DefaultLocalContextLimit
 	}
@@ -224,6 +231,28 @@ func isAnthropicDenseTokenizerModel(model string) bool {
 		if strings.HasPrefix(m, prefix) {
 			return true
 		}
+	}
+	return false
+}
+
+// isLocalEndpointURL reports whether rawURL targets a loopback, RFC1918/ULA
+// private, link-local, or mDNS (.local) host (such as a local vLLM or
+// llama-server deployment whose --max-model-len may be smaller than the
+// model's theoretical maximum context window).
+func isLocalEndpointURL(rawURL string) bool {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil {
+		return false
+	}
+	host := strings.ToLower(strings.TrimSpace(u.Hostname()))
+	if host == "" {
+		return false
+	}
+	if host == "localhost" || strings.HasSuffix(host, ".local") {
+		return true
+	}
+	if ip, err := netip.ParseAddr(host); err == nil {
+		return ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsUnspecified()
 	}
 	return false
 }

@@ -217,3 +217,101 @@ func TestResolveContextManagementAnthropicReservedAndScale(t *testing.T) {
 		}
 	})
 }
+
+func TestResolveContextManagementCloudStaticFallbackVsLocalSafety(t *testing.T) {
+	t.Parallel()
+
+	mkCustom := func(id, baseURL, model string, pin int) *config.Settings {
+		inst := config.ProviderInstanceConfig{Model: model}
+		if pin > 0 {
+			inst.ContextLimit = &pin
+		}
+		s := &config.Settings{
+			Providers: &config.ProvidersSettings{
+				Active: id,
+				Custom: map[string]config.CustomProviderDefinition{
+					id: {
+						BaseURL:      baseURL,
+						WireFormat:   config.WireFormatOpenAIChat,
+						DefaultModel: model,
+					},
+				},
+			},
+		}
+		if err := setProviderInstance(s, id, &inst); err != nil {
+			t.Fatalf("setProviderInstance(%s): %v", id, err)
+		}
+		return s
+	}
+
+	tests := []struct {
+		name      string
+		provider  string
+		baseURL   string
+		model     string
+		pin       int
+		wantLimit int
+	}{
+		{
+			name:      "openrouter qwen4 uses 1M static window when unpinned",
+			provider:  "openrouter",
+			baseURL:   "https://openrouter.ai/api/v1/chat/completions",
+			model:     "qwen/qwen4-35b-a3b",
+			wantLimit: 1_048_576,
+		},
+		{
+			name:      "openrouter deepseek-v4.1 uses 1M static window when unpinned",
+			provider:  "openrouter",
+			baseURL:   "https://openrouter.ai/api/v1/chat/completions",
+			model:     "deepseek/deepseek-v4.1-flash",
+			wantLimit: 1_048_576,
+		},
+		{
+			name:      "deepseek direct API deepseek-v4 uses 1M static window",
+			provider:  "deepseek",
+			baseURL:   "https://api.deepseek.com/v1/chat/completions",
+			model:     "deepseek-v4-pro",
+			wantLimit: 1_048_576,
+		},
+		{
+			name:      "explicit pin beats cloud static fallback",
+			provider:  "openrouter",
+			baseURL:   "https://openrouter.ai/api/v1/chat/completions",
+			model:     "qwen/qwen4-35b-a3b",
+			pin:       131_072,
+			wantLimit: 131_072,
+		},
+		{
+			name:      "unknown openrouter model keeps 32k fallback",
+			provider:  "openrouter",
+			baseURL:   "https://openrouter.ai/api/v1/chat/completions",
+			model:     "some-vendor/unknown-32k-model",
+			wantLimit: DefaultLocalContextLimit,
+		},
+		{
+			name:      "custom local vllm serving qwen4 stays conservatively on 32k",
+			provider:  "vllm",
+			baseURL:   "http://127.0.0.1:8000/v1/chat/completions",
+			model:     "Qwen/Qwen4-35B-A3B",
+			wantLimit: DefaultLocalContextLimit,
+		},
+		{
+			name:      "cloud preset overridden to private LAN vllm stays on 32k",
+			provider:  "openrouter",
+			baseURL:   "http://192.168.1.50:8000/v1/chat/completions",
+			model:     "Qwen/Qwen4-35B-A3B",
+			wantLimit: DefaultLocalContextLimit,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			s := mkCustom(tt.provider, tt.baseURL, tt.model, tt.pin)
+			cm := ResolveContextManagement(s, tt.model)
+			if cm.ContextLimit != tt.wantLimit {
+				t.Errorf("ContextLimit = %d, want %d", cm.ContextLimit, tt.wantLimit)
+			}
+		})
+	}
+}
