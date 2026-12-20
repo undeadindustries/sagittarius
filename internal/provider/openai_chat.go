@@ -181,7 +181,14 @@ func (g *OpenAIChatGenerator) streamOnce(
 	guard.headersReceived()
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return preOutputAttempt{err: mapHTTPError(resp.StatusCode, readBodyPreview(resp.Body, 2048))}
+		preview := readBodyPreview(resp.Body, 2048)
+		mapped := mapHTTPError(resp.StatusCode, preview)
+		retryable, retryAfter := classifyRetryableHTTPStatus(resp.StatusCode, preview, resp.Header.Get("Retry-After"))
+		return preOutputAttempt{
+			retryable:  retryable,
+			retryAfter: retryAfter,
+			err:        mapped,
+		}
 	}
 
 	contentType := resp.Header.Get("Content-Type")

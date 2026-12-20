@@ -4,8 +4,16 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"strings"
 
 	"github.com/undeadindustries/sagittarius/internal/provider"
+)
+
+const (
+	readFileStreamThreshold = 256 * 1024
+	readFileChunkBytes      = 64 * 1024
+	maxReadLineBytes        = 128 * 1024
+	maxUnwindowedReadBytes  = 2 * 1024 * 1024
 )
 
 type readFileTool struct {
@@ -66,10 +74,6 @@ func (t *readFileTool) Execute(ctx context.Context, args map[string]any) (map[st
 		}
 		abs = spillAbs
 	}
-	data, err := t.ws.Host().ReadFile(abs)
-	if err != nil {
-		return nil, fmt.Errorf("read file: %w", err)
-	}
 	start, hasStart, err := intArg(args, ReadFileParamStartLine)
 	if err != nil {
 		return nil, err
@@ -77,6 +81,34 @@ func (t *readFileTool) Execute(ctx context.Context, args map[string]any) (map[st
 	end, hasEnd, err := intArg(args, ReadFileParamEndLine)
 	if err != nil {
 		return nil, err
+	}
+	if hasStart && start < 1 {
+		return nil, fmt.Errorf("start_line must be >= 1")
+	}
+	if hasEnd && end < 1 {
+		return nil, fmt.Errorf("end_line must be >= 1")
+	}
+	if hasStart && hasEnd && start > end {
+		return nil, fmt.Errorf("start_line cannot be greater than end_line")
+	}
+
+	if rr, ok := t.ws.Host().(RangeReader); ok {
+		info, statErr := t.ws.Host().Stat(abs)
+		if hasStart || hasEnd || (statErr == nil && info.Size() > readFileStreamThreshold) {
+			content, err := readFileStreaming(ctx, rr, abs, start, hasStart, end, hasEnd)
+			if err != nil {
+				return nil, fmt.Errorf("read file: %w", err)
+			}
+			return map[string]any{
+				"file_path": path,
+				"content":   content,
+			}, nil
+		}
+	}
+
+	data, err := t.ws.Host().ReadFile(abs)
+	if err != nil {
+		return nil, fmt.Errorf("read file: %w", err)
 	}
 	var content string
 	if hasStart || hasEnd {
@@ -92,6 +124,97 @@ func (t *readFileTool) Execute(ctx context.Context, args map[string]any) (map[st
 		"file_path": path,
 		"content":   content,
 	}, nil
+}
+
+// readFileStreaming extracts the requested 1-based [start, end] line window
+// using bounded ReadFileRange chunks so huge files never load fully into RAM
+// and single multi-megabyte lines cannot OOM the process.
+func readFileStreaming(
+	ctx context.Context,
+	rr RangeReader,
+	abs string,
+	start int, hasStart bool,
+	end int, hasEnd bool,
+) (string, error) {
+	from := 1
+	if hasStart {
+		from = start
+	}
+	var (
+		out         strings.Builder
+		offset      int64
+		lineNum     = 1
+		lineLen     int
+		lineClipped bool
+		truncated   bool
+		stopped     bool
+	)
+
+	writeByteToLine := func(b byte) {
+		if lineNum < from {
+			return
+		}
+		if !hasStart && !hasEnd && out.Len() >= maxUnwindowedReadBytes {
+			truncated = true
+			stopped = true
+			return
+		}
+		if lineClipped {
+			return
+		}
+		if lineLen >= maxReadLineBytes {
+			out.WriteString("... [line truncated]")
+			lineClipped = true
+			return
+		}
+		out.WriteByte(b)
+		lineLen++
+	}
+
+	for !stopped {
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
+		chunk, err := rr.ReadFileRange(abs, offset, readFileChunkBytes)
+		if err != nil {
+			return "", err
+		}
+		if len(chunk) == 0 {
+			break
+		}
+		offset += int64(len(chunk))
+		for _, b := range chunk {
+			if b == '\n' {
+				if lineNum >= from {
+					if hasEnd && lineNum == end {
+						stopped = true
+						break
+					}
+					if !hasStart && !hasEnd && out.Len() >= maxUnwindowedReadBytes {
+						truncated = true
+						stopped = true
+						break
+					}
+					out.WriteByte('\n')
+				}
+				lineNum++
+				lineLen = 0
+				lineClipped = false
+				continue
+			}
+			writeByteToLine(b)
+			if stopped {
+				break
+			}
+		}
+		if len(chunk) < readFileChunkBytes {
+			break
+		}
+	}
+	if truncated {
+		out.WriteString("\n[... file truncated at 2 MiB; pass start_line and end_line to read further ...]")
+	}
+	return out.String(), nil
 }
 
 // sliceLines extracts the 1-based inclusive [start, end] line window directly

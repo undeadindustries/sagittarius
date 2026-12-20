@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/undeadindustries/sagittarius/internal/provider"
 )
@@ -26,7 +27,7 @@ func (t *editTool) Name() string { return EditToolName }
 func (t *editTool) Description() string {
 	return `Replaces old_string with new_string in a file.
 Prefer this over write_file for modifying existing files, as it is much faster and reduces truncation risks.
-old_string must match exactly, including whitespace and indentation.`
+Matches exactly first, then falls back to Unicode-punctuation, line-trimmed, and whitespace-normalized matching when unique.`
 }
 
 func (t *editTool) Declaration() provider.ToolDeclaration {
@@ -42,7 +43,7 @@ func (t *editTool) Declaration() provider.ToolDeclaration {
 				},
 				EditParamOldString: map[string]any{
 					"type":        "string",
-					"description": "The exact string to replace. Must match the file contents perfectly (including indentation). If the file does not exist, leave this empty to create it.",
+					"description": "The text to replace. Exact matches are preferred; unique Unicode-punctuation, line-trimmed, or whitespace-normalized matches are also accepted. If the file does not exist, leave this empty to create it.",
 				},
 				EditParamNewString: map[string]any{
 					"type":        "string",
@@ -129,18 +130,49 @@ func (t *editTool) Execute(ctx context.Context, args map[string]any) (map[string
 		}, nil
 	}
 
-	// Line ending normalization. Detect file's ending, and normalize oldStr and newStr.
+	// Normalize incoming CRLF in oldStr/newStr to LF first so matching works
+	// cleanly even on mixed-ending files, then match against an LF-normalized view.
+	rawOld := strings.ReplaceAll(oldStr, "\r\n", "\n")
+	rawNew := strings.ReplaceAll(newStr, "\r\n", "\n")
 	hasCRLF := strings.Contains(content, "\r\n")
-	oldStr = normalizeLineEndings(oldStr, hasCRLF)
-	newStr = normalizeLineEndings(newStr, hasCRLF)
+	oldStr = normalizeLineEndings(rawOld, hasCRLF)
 
 	match, matchedOld, matchErr := findMatch(content, oldStr, replaceAll)
+	if !match && hasCRLF && (matchErr == nil || strings.Contains(matchErr.Error(), "could not find old_string")) {
+		// Mixed-ending files may contain LF-only regions even when CRLF appears
+		// elsewhere. Only retry with rawOld on a miss so ambiguity errors from
+		// the CRLF match are preserved.
+		match, matchedOld, matchErr = findMatch(content, rawOld, replaceAll)
+	}
 	if matchErr != nil {
+		if !match && strings.Contains(matchErr.Error(), "could not find old_string") {
+			if hint := buildEditMissHint(content, rawOld, rawNew); hint != "" {
+				return nil, fmt.Errorf("%w\n%s", matchErr, hint)
+			}
+		}
 		return nil, matchErr
 	}
 	if !match {
-		return nil, fmt.Errorf("could not find old_string in the file. It must match exactly, including whitespace, indentation, and line endings. Read the file with read_file and retry with the exact text")
+		msg := "could not find old_string in the file. Read the file with read_file and retry with the exact text"
+		if hint := buildEditMissHint(content, rawOld, rawNew); hint != "" {
+			msg += "\n" + hint
+		}
+		return nil, errors.New(msg)
 	}
+
+	// Preserve the matched region's line ending. Multi-line matches decide from
+	// their own newlines so LF-only regions in mixed files stay LF; single-line
+	// matches inspect their enclosing line and fall back to file-wide hasCRLF.
+	regionHasCRLF := hasCRLF
+	if strings.Contains(matchedOld, "\n") {
+		regionHasCRLF = strings.Contains(matchedOld, "\r\n")
+	} else if idx := strings.Index(content, matchedOld); idx >= 0 {
+		if nl := strings.IndexByte(content[idx+len(matchedOld):], '\n'); nl >= 0 {
+			endIdx := idx + len(matchedOld) + nl
+			regionHasCRLF = endIdx > 0 && content[endIdx-1] == '\r'
+		}
+	}
+	newStr = normalizeLineEndings(rawNew, regionHasCRLF)
 
 	// Apply
 	var newContent string
@@ -193,6 +225,11 @@ func findMatch(content, oldStr string, replaceAll bool) (bool, string, error) {
 		return true, oldStr, nil
 	}
 
+	// 1.5. Unicode-punctuation normalized match (smart quotes, dashes, exotic spaces)
+	if matched, ok := tryUnicodeNormalizedMatch(content, oldStr, replaceAll); ok {
+		return true, matched, nil
+	}
+
 	// 2. Line-trimmed match
 	if matched, ok := tryTrimmedMatch(content, oldStr, replaceAll); ok {
 		return true, matched, nil
@@ -203,7 +240,162 @@ func findMatch(content, oldStr string, replaceAll bool) (bool, string, error) {
 		return true, matched, nil
 	}
 
-	return false, "", fmt.Errorf("could not find old_string in the file. It must match exactly, including whitespace, indentation, and line endings. Read the file with read_file and retry with the exact text")
+	return false, "", fmt.Errorf("could not find old_string in the file. Read the file with read_file and retry with the exact text")
+}
+
+func normalizeUnicodePunct(r rune) rune {
+	switch r {
+	case '\u2018', '\u2019', '\u201A', '\u201B':
+		return '\''
+	case '\u201C', '\u201D', '\u201E', '\u201F':
+		return '"'
+	case '\u2010', '\u2011', '\u2012', '\u2013', '\u2014', '\u2015', '\u2212':
+		return '-'
+	case '\u00A0', '\u2000', '\u2001', '\u2002', '\u2003', '\u2004', '\u2005',
+		'\u2006', '\u2007', '\u2008', '\u2009', '\u200A', '\u202F', '\u205F', '\u3000':
+		return ' '
+	default:
+		return r
+	}
+}
+
+func unicodeNormWithOffsets(s string) (norm string, runeByteStarts []int) {
+	var b strings.Builder
+	b.Grow(len(s))
+	runeByteStarts = make([]int, 0, len(s)+1)
+	for idx, r := range s {
+		nr := normalizeUnicodePunct(r)
+		runeByteStarts = append(runeByteStarts, idx)
+		b.WriteRune(nr)
+	}
+	runeByteStarts = append(runeByteStarts, len(s))
+	return b.String(), runeByteStarts
+}
+
+func tryUnicodeNormalizedMatch(content, oldStr string, replaceAll bool) (string, bool) {
+	normContent, offsets := unicodeNormWithOffsets(content)
+	normOld, _ := unicodeNormWithOffsets(oldStr)
+	if normOld == "" || (normContent == content && normOld == oldStr) {
+		return "", false
+	}
+
+	// Build byte-offset -> rune-index lookup for normContent so we can slice
+	// back into the exact original bytes of content.
+	normByteToRune := make(map[int]int, len(offsets))
+	bytePos := 0
+	for ri, r := range normContent {
+		normByteToRune[bytePos] = ri
+		bytePos += utf8.RuneLen(r)
+	}
+	normByteToRune[bytePos] = len(offsets) - 1
+
+	var matches []string
+	searchFrom := 0
+	for {
+		rel := strings.Index(normContent[searchFrom:], normOld)
+		if rel < 0 {
+			break
+		}
+		startNormByte := searchFrom + rel
+		endNormByte := startNormByte + len(normOld)
+		startRune, ok1 := normByteToRune[startNormByte]
+		endRune, ok2 := normByteToRune[endNormByte]
+		if !ok1 || !ok2 || endRune >= len(offsets) {
+			return "", false
+		}
+		origStart := offsets[startRune]
+		origEnd := offsets[endRune]
+		matches = append(matches, content[origStart:origEnd])
+		searchFrom = endNormByte
+		if len(normOld) == 0 {
+			break
+		}
+	}
+	if len(matches) == 0 {
+		return "", false
+	}
+	if !replaceAll && len(matches) > 1 {
+		return "", false
+	}
+	uniqueMatch := matches[0]
+	for _, m := range matches[1:] {
+		if m != uniqueMatch {
+			return "", false
+		}
+	}
+	if isDisproportionateMatch(oldStr, uniqueMatch) {
+		return "", false
+	}
+	return uniqueMatch, true
+}
+
+const (
+	editMissHintMaxLines      = 10
+	editMissHintMaxLineRunes  = 200
+	editMissAlreadyAppliedMin = 20
+)
+
+func buildEditMissHint(content, oldStr, newStr string) string {
+	if len(strings.TrimSpace(newStr)) >= editMissAlreadyAppliedMin && strings.Contains(strings.ReplaceAll(content, "\r\n", "\n"), newStr) {
+		return "Hint: new_string already appears in the file; this edit may already be applied."
+	}
+
+	contentLines := strings.Split(strings.ReplaceAll(content, "\r\n", "\n"), "\n")
+	oldLines := strings.Split(oldStr, "\n")
+
+	indexByLine := make(map[string][]int, len(contentLines))
+	for i, line := range contentLines {
+		t := strings.TrimSpace(line)
+		if t == "" {
+			continue
+		}
+		indexByLine[t] = append(indexByLine[t], i)
+	}
+
+	votes := make(map[int]int)
+	nonEmptyOld := 0
+	for j, ol := range oldLines {
+		t := strings.TrimSpace(ol)
+		if t == "" {
+			continue
+		}
+		nonEmptyOld++
+		for _, ci := range indexByLine[t] {
+			start := ci - j
+			if start >= 0 && start < len(contentLines) {
+				votes[start]++
+			}
+		}
+	}
+	if nonEmptyOld == 0 || len(votes) == 0 {
+		return ""
+	}
+	bestStart, bestVotes := -1, 0
+	for start, count := range votes {
+		if count > bestVotes || (count == bestVotes && (bestStart < 0 || start < bestStart)) {
+			bestStart = start
+			bestVotes = count
+		}
+	}
+	minVotes := max(1, (nonEmptyOld+1)/2)
+	if nonEmptyOld >= 2 && minVotes < 2 {
+		minVotes = 2
+	}
+	if bestVotes < minVotes {
+		return ""
+	}
+
+	endIdx := min(bestStart+min(len(oldLines)+2, editMissHintMaxLines), len(contentLines))
+	var b strings.Builder
+	b.WriteString("Hint: closest region in file (check whitespace/text carefully):\n")
+	for i := bestStart; i < endIdx; i++ {
+		line := contentLines[i]
+		if utf8.RuneCountInString(line) > editMissHintMaxLineRunes {
+			line = string([]rune(line)[:editMissHintMaxLineRunes]) + "…"
+		}
+		fmt.Fprintf(&b, "%d: %s\n", i+1, line)
+	}
+	return strings.TrimSuffix(b.String(), "\n")
 }
 
 func tryTrimmedMatch(content, oldStr string, replaceAll bool) (string, bool) {

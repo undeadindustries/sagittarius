@@ -109,12 +109,17 @@ func (t *grepTool) Execute(ctx context.Context, args map[string]any) (map[string
 	if dir := optionalStringArg(args, ParamDirPath); dir != "" {
 		resolved, err := t.ws.ResolvePath(dir)
 		if err != nil {
-			return nil, err
+			spillAbs, ok := resolveSpillReadPathWithHost(t.ws.Host(), dir, t.spillDir)
+			if !ok {
+				return nil, err
+			}
+			searchPath = spillAbs
+		} else {
+			if IsProtectedWritePathFor(t.ws.Root(), resolved, projectDir) {
+				return nil, fmt.Errorf("grep cannot search internal Sagittarius directory %q", dir)
+			}
+			searchPath = resolved
 		}
-		if IsProtectedWritePathFor(t.ws.Root(), resolved, projectDir) {
-			return nil, fmt.Errorf("grep cannot search internal Sagittarius directory %q", dir)
-		}
-		searchPath = resolved
 	}
 
 	host := t.ws.Host()

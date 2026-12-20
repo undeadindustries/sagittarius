@@ -36,6 +36,10 @@ const backgroundStartGrace = 750 * time.Millisecond
 // synchronously as before; only genuinely long-lived processes are backgrounded.
 const defaultAutoBackgroundAfter = 30 * time.Second
 
+// maxShellTimeoutSeconds bounds explicit per-call foreground timeouts passed
+// via timeout_seconds.
+const maxShellTimeoutSeconds = 600
+
 // NestedAgentEnvVar marks a process started by the shell tool so a nested
 // sagittarius can tell it is running inside a tool call. Commands run in a PTY,
 // which makes stdin and stdout TTYs unconditionally, so the usual terminal
@@ -127,6 +131,13 @@ func (t *shellTool) Declaration() provider.ToolDeclaration {
 						"Use for servers and other processes that never exit on their own. " +
 						"Output is streamed to a log file whose path is returned.",
 				},
+				ShellParamTimeoutSeconds: map[string]any{
+					"type":    "integer",
+					"minimum": 1,
+					"maximum": maxShellTimeoutSeconds,
+					"description": "Optional explicit timeout in seconds for a foreground command (1–600). " +
+						"When set, overrides the default 30s auto-background threshold and kills the command if it exceeds this duration.",
+				},
 			},
 			"required": []string{ShellParamCommand},
 		},
@@ -156,14 +167,28 @@ func (t *shellTool) ExecuteStream(ctx context.Context, args map[string]any, sink
 	if err != nil {
 		return nil, err
 	}
+	timeoutSecs, hasTimeout, err := intArg(args, ShellParamTimeoutSeconds)
+	if err != nil {
+		return nil, err
+	}
+	if hasTimeout && (timeoutSecs < 1 || timeoutSecs > maxShellTimeoutSeconds) {
+		return nil, fmt.Errorf("%s must be between 1 and %d", ShellParamTimeoutSeconds, maxShellTimeoutSeconds)
+	}
 
 	grace := t.autoBackgroundAfter
+	var hardTimeout time.Duration
 	if background {
 		grace = backgroundStartGrace
+	} else if hasTimeout {
+		grace = 0
+		hardTimeout = time.Duration(timeoutSecs) * time.Second
 	}
 	stdin := ptyStdinFrom(ctx)
-	result, err := t.run(ctx, command, background, grace, sink, stdin)
+	result, err := t.run(ctx, command, background, grace, hardTimeout, sink, stdin)
 	if err != nil && errors.Is(err, context.DeadlineExceeded) {
+		if _, isToolErr := errors.AsType[*ToolError](err); isToolErr {
+			return nil, err
+		}
 		return nil, &ToolError{Code: ErrCodeExecutionTimeout, Message: "command timed out"}
 	}
 	return result, err
@@ -185,7 +210,7 @@ func (t *shellTool) ExecuteUser(ctx context.Context, command string, sink ToolOu
 			Message: fmt.Sprintf("command blocked by safety policy: %s", command),
 		}
 	}
-	return t.run(ctx, command, false, userShellWaitForever, sink, stdin)
+	return t.run(ctx, command, false, userShellWaitForever, 0, sink, stdin)
 }
 
 // run starts command with stdout+stderr redirected to a temp log file, then
@@ -201,7 +226,7 @@ func (t *shellTool) ExecuteUser(ctx context.Context, command string, sink ToolOu
 // returns without risking SIGPIPE on the writer or leaking a copy goroutine.
 // The process is started under context.Background, not ctx, so a backgrounded
 // process outlives the agent turn; cancellation is handled explicitly below.
-func (t *shellTool) run(ctx context.Context, command string, explicitBackground bool, grace time.Duration, sink ToolOutputSink, stdin *PTYStdin) (map[string]any, error) {
+func (t *shellTool) run(ctx context.Context, command string, explicitBackground bool, grace, hardTimeout time.Duration, sink ToolOutputSink, stdin *PTYStdin) (map[string]any, error) {
 	host := t.ws.Host()
 	baseEnv, err := host.Env(ctx)
 	if err != nil {
@@ -320,9 +345,11 @@ func (t *shellTool) run(ctx context.Context, command string, explicitBackground 
 		}
 	}()
 
+	var shellExited atomic.Bool
 	waitErr := make(chan error, 1)
 	go func() {
 		err := ptyProc.Wait()
+		shellExited.Store(true)
 		// Give the PTY read loop a brief moment to flush OS buffers before
 		// we close the master and potentially drop unread data. When no orphan
 		// process holds the slave FD open, the read loop reaches EOF and closes
@@ -385,11 +412,60 @@ func (t *shellTool) run(ctx context.Context, command string, explicitBackground 
 	}
 
 	if grace <= 0 {
+		if hardTimeout <= 0 {
+			select {
+			case err = <-waitErr:
+				return onComplete(err)
+			case <-ctx.Done():
+				return onCancel()
+			}
+		}
+		timer := time.NewTimer(hardTimeout)
+		defer timer.Stop()
 		select {
 		case err = <-waitErr:
 			return onComplete(err)
 		case <-ctx.Done():
 			return onCancel()
+		case <-timer.C:
+			select {
+			case err = <-waitErr:
+				return onComplete(err)
+			default:
+			}
+			// Snapshot shellExited BEFORE killing the process group; KillGroup
+			// forces ptyProc.Wait() to return and would otherwise always flip
+			// shellExited to true.
+			exitedBeforeKill := shellExited.Load()
+			if exitedBeforeKill {
+				graceWait := time.NewTimer(100 * time.Millisecond)
+				select {
+				case err = <-waitErr:
+					graceWait.Stop()
+					return onComplete(err)
+				case <-graceWait.C:
+				}
+			}
+			isDone.Store(true)
+			if tailCancel != nil {
+				tailCancel()
+			}
+			_ = ptyProc.KillGroup()
+			_ = ptyProc.Close()
+			waitDrain(ioDone, logPath)
+			snapshot := readLogSnapshot(logPath)
+			_ = os.Remove(logPath)
+			secs := max(int(hardTimeout/time.Second), 1)
+			msg := fmt.Sprintf("command timed out after %ds", secs)
+			if exitedBeforeKill {
+				msg = fmt.Sprintf("command timed out after %ds (shell exited, but a background child process kept stdout/stderr open)", secs)
+			}
+			output, _ := applyLogWriteStatus(snapshot, storedErr(&logWriteErr))
+			spill := maybeSpillOutputWithHost(t.ws.Host(), output, t.spillDir)
+			if strings.TrimSpace(spill.output) != "" {
+				msg += "\nPartial output before timeout:\n" + spill.output
+			}
+			return nil, &ToolError{Code: ErrCodeExecutionTimeout, Message: msg}
 		}
 	}
 

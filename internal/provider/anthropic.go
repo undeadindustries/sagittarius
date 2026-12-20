@@ -9,13 +9,8 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"strconv"
 	"strings"
 	"time"
-)
-
-const (
-	anthropicMaxRetryAfter = 10 * time.Second
 )
 
 // AnthropicGenerator streams content from the native Anthropic Messages API.
@@ -212,10 +207,10 @@ func (g *AnthropicGenerator) streamOnce(
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		preview := readBodyPreview(resp.Body, 2048)
 		mapped := mapHTTPError(resp.StatusCode, preview)
-		if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == 529 {
+		if retryable, retryAfter := classifyRetryableHTTPStatus(resp.StatusCode, preview, resp.Header.Get("Retry-After")); retryable {
 			return preOutputAttempt{
 				retryable:  true,
-				retryAfter: parseRetryAfterHeader(resp.Header.Get("Retry-After")),
+				retryAfter: retryAfter,
 				err:        mapped,
 			}, ""
 		}
@@ -244,10 +239,11 @@ func (g *AnthropicGenerator) streamOnce(
 		// An SSE overloaded_error before any visible output is equivalent to a
 		// pre-stream HTTP 529 and is safe to retry cleanly without duplicating
 		// deltas to the consumer.
+		retryable, retryAfter := classifyRetryableHTTPStatus(529, err.Error(), resp.Header.Get("Retry-After"))
 		return preOutputAttempt{
 			emitted:    false,
-			retryable:  true,
-			retryAfter: parseRetryAfterHeader(resp.Header.Get("Retry-After")),
+			retryable:  retryable,
+			retryAfter: retryAfter,
 			err:        err,
 		}, ""
 	}
@@ -281,21 +277,6 @@ func postAnthropicSSE(
 		return nil, mapHTTPTransportError(err)
 	}
 	return resp, nil
-}
-
-func parseRetryAfterHeader(raw string) time.Duration {
-	raw = strings.TrimSpace(raw)
-	if raw == "" {
-		return 0
-	}
-	if secs, err := strconv.Atoi(raw); err == nil && secs > 0 {
-		d := time.Duration(secs) * time.Second
-		if d > anthropicMaxRetryAfter {
-			return anthropicMaxRetryAfter
-		}
-		return d
-	}
-	return 0
 }
 
 func anthropicEventIsOutput(eventType string) bool {

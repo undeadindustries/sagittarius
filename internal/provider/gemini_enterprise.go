@@ -1983,7 +1983,12 @@ func (g *GeminiEnterpriseGenerator) streamOnce(
 		if len(rawErr) == 0 && readErr != nil {
 			rawErr = []byte(readErr.Error())
 		}
-		return preOutputAttempt{err: explainEnterpriseHTTPError(resp.StatusCode, rawErr, g.conn)}
+		retryable, retryAfter := classifyRetryableHTTPStatus(resp.StatusCode, string(rawErr), resp.Header.Get("Retry-After"))
+		return preOutputAttempt{
+			retryable:  retryable,
+			retryAfter: retryAfter,
+			err:        explainEnterpriseHTTPError(resp.StatusCode, rawErr, g.conn),
+		}
 	}
 
 	emitted := false

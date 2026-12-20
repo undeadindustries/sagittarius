@@ -618,3 +618,42 @@ func TestAnthropicHeadersPreStreamRetryAndCancel(t *testing.T) {
 		}
 	})
 }
+
+func TestAnthropicErrorToolResultPrecedesSiblingImage(t *testing.T) {
+	t.Parallel()
+	plan := BuildAnthropicRequestPlan(&GenerateRequest{
+		Model: "claude-opus-5-5",
+		Messages: []Message{
+			{Role: RoleModel, Parts: []Part{{FunctionCall: &ToolCall{ID: "toolu_1", Name: "read_file", Args: map[string]any{"file_path": "a.png"}}}}},
+			{Role: RoleUser, Parts: []Part{
+				{InlineData: &InlineData{MIMEType: "image/png", Data: []byte{0x89, 0x50, 0x4e, 0x47}}},
+				{FunctionResponse: &FunctionResponse{CallID: "toolu_1", Name: "read_file", Response: map[string]any{"error": "boom"}}},
+			}},
+		},
+	}, AnthropicPlanOptions{ToolsEnabled: true})
+	if len(plan.Body.Messages) != 2 || len(plan.Body.Messages[1].Content) != 2 {
+		t.Fatalf("unexpected anthropic messages: %#v", plan.Body.Messages)
+	}
+	first := plan.Body.Messages[1].Content[0]
+	second := plan.Body.Messages[1].Content[1]
+	if first.Type != "tool_result" || !first.IsError || second.Type != "image" {
+		t.Fatalf("want [error tool_result, image], got [%+v, %+v]", first, second)
+	}
+}
+
+func TestAnthropicWireNormalizesToolCallIDsDirectly(t *testing.T) {
+	t.Parallel()
+	badID := "fc_123|rs_" + strings.Repeat("z", 120)
+	plan := BuildAnthropicRequestPlan(&GenerateRequest{
+		Model: "claude-opus-5-5",
+		Messages: []Message{
+			{Role: RoleModel, Parts: []Part{{FunctionCall: &ToolCall{ID: badID, Name: "read_file", Args: map[string]any{"file_path": "a.go"}}}}},
+			{Role: RoleUser, Parts: []Part{{FunctionResponse: &FunctionResponse{CallID: badID, Name: "read_file", Response: map[string]any{"output": "ok"}}}}},
+		},
+	}, AnthropicPlanOptions{ToolsEnabled: true})
+	callID := plan.Body.Messages[0].Content[0].ID
+	respID := plan.Body.Messages[1].Content[0].ToolUseID
+	if !isAnthropicSafeToolID(callID) || callID != respID {
+		t.Fatalf("wire normalization failed: callID=%q respID=%q", callID, respID)
+	}
+}

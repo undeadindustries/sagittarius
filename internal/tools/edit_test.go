@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -176,4 +177,131 @@ func TestTryWhitespaceNormalizedMatch_BoundsLargeInput(t *testing.T) {
 	if _, ok := tryWhitespaceNormalizedMatch(string(big), string(big), false); ok {
 		t.Fatal("expected oversized oldStr to be rejected by tryWhitespaceNormalizedMatch")
 	}
+}
+
+func TestEditToolUnicodeMatchAndMissHints(t *testing.T) {
+	t.Parallel()
+
+	t.Run("matches smart quotes and em dashes verbatim", func(t *testing.T) {
+		t.Parallel()
+		dir := t.TempDir()
+		p := filepath.Join(dir, "doc.txt")
+		if err := os.WriteFile(p, []byte("msg := \u201chello \u2014 world\u201d\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		ws, err := NewWorkspace(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tool := newEditTool(ws)
+		_, err = tool.Execute(context.Background(), map[string]any{
+			ParamFilePath:      "doc.txt",
+			EditParamOldString: `msg := "hello - world"`,
+			EditParamNewString: `msg := "updated"`,
+		})
+		if err != nil {
+			t.Fatalf("expected unicode normalized edit to succeed: %v", err)
+		}
+		got, err := os.ReadFile(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(got) != "msg := \"updated\"\n" {
+			t.Fatalf("content = %q, want updated", string(got))
+		}
+	})
+
+	t.Run("miss hint detects already applied edit", func(t *testing.T) {
+		t.Parallel()
+		dir := t.TempDir()
+		p := filepath.Join(dir, "file.go")
+		if err := os.WriteFile(p, []byte("func alreadyUpdatedFunction() { return }\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		ws, err := NewWorkspace(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tool := newEditTool(ws)
+		_, err = tool.Execute(context.Background(), map[string]any{
+			ParamFilePath:      "file.go",
+			EditParamOldString: "func oldMissingFunction() { return }",
+			EditParamNewString: "func alreadyUpdatedFunction() { return }",
+		})
+		if err == nil || !strings.Contains(err.Error(), "already be applied") {
+			t.Fatalf("expected already-applied hint, got %v", err)
+		}
+	})
+
+	t.Run("miss hint votes closest region", func(t *testing.T) {
+		t.Parallel()
+		dir := t.TempDir()
+		p := filepath.Join(dir, "app.go")
+		content := "line one\nalpha := 1\nbeta := 2\ngamma := 3\nomega := 4\n"
+		if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		ws, err := NewWorkspace(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tool := newEditTool(ws)
+		_, err = tool.Execute(context.Background(), map[string]any{
+			ParamFilePath:      "app.go",
+			EditParamOldString: "alpha := 1\nbeta := 999\ngamma := 3",
+			EditParamNewString: "alpha := 10",
+		})
+		if err == nil || !strings.Contains(err.Error(), "closest region") || !strings.Contains(err.Error(), "3: beta := 2") {
+			t.Fatalf("expected voting miss hint showing line 3, got %v", err)
+		}
+	})
+
+	t.Run("single-line edit on CRLF file preserves CRLF in multi-line replacement", func(t *testing.T) {
+		t.Parallel()
+		dir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(dir, "crlf_single.txt"), []byte("foo\r\nbar\r\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		ws, err := NewWorkspace(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tool := newEditTool(ws)
+		_, err = tool.Execute(context.Background(), map[string]any{
+			ParamFilePath:      "crlf_single.txt",
+			EditParamOldString: "foo",
+			EditParamNewString: "foo\nbaz",
+		})
+		if err != nil {
+			t.Fatalf("Execute: %v", err)
+		}
+		got, err := os.ReadFile(filepath.Join(dir, "crlf_single.txt"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(got) != "foo\r\nbaz\r\nbar\r\n" {
+			t.Fatalf("got %q, want CRLF preserved", string(got))
+		}
+	})
+
+	t.Run("ambiguous match on CRLF file preserves multiple-matches error", func(t *testing.T) {
+		t.Parallel()
+		dir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(dir, "crlf_dup.txt"), []byte("x := 1\r\ny := 2\r\nx := 1\r\ny := 2\r\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		ws, err := NewWorkspace(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tool := newEditTool(ws)
+		_, err = tool.Execute(context.Background(), map[string]any{
+			ParamFilePath:      "crlf_dup.txt",
+			EditParamOldString: "x := 1\ny := 2",
+			EditParamNewString: "x := 9\ny := 9",
+		})
+		if err == nil || !strings.Contains(err.Error(), "found multiple matches") {
+			t.Fatalf("expected multiple-matches error on CRLF file, got %v", err)
+		}
+	})
 }

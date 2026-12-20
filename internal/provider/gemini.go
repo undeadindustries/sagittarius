@@ -229,7 +229,16 @@ func (g *GeminiGenerator) streamOnce(
 			if stall := guard.classify(nil); stall != nil {
 				return preOutputAttempt{emitted: emitted, err: stall}
 			}
-			return preOutputAttempt{emitted: emitted, err: err}
+			retryable, retryAfter := false, time.Duration(0)
+			if !emitted {
+				retryable, retryAfter = classifyRetryableGeminiError(err)
+			}
+			return preOutputAttempt{
+				emitted:    emitted,
+				retryable:  retryable,
+				retryAfter: retryAfter,
+				err:        err,
+			}
 		}
 		if resp == nil {
 			continue

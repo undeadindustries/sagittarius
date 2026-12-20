@@ -135,3 +135,43 @@ func TestGrepTotalMaxMatchesCleanTruncation(t *testing.T) {
 		t.Fatalf("got %d lines, want 5: %q", len(lines), matches)
 	}
 }
+
+func TestGrepAllowsSpillFileAndRejectsArbitraryOutsideFile(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	spillDir := t.TempDir()
+	outsideDir := t.TempDir()
+
+	spillPath := filepath.Join(spillDir, spillFilePrefix+"abc123"+spillFileSuffix)
+	if err := os.WriteFile(spillPath, []byte("first line\nneedle-in-spill\nlast line\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	outsidePath := filepath.Join(outsideDir, "secret.txt")
+	if err := os.WriteFile(outsidePath, []byte("needle-outside\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	ws, err := NewWorkspace(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	g := newGrepTool(ws, spillDir)
+	res, err := g.Execute(context.Background(), map[string]any{
+		ParamPattern: "needle-in-spill",
+		ParamDirPath: spillPath,
+	})
+	if err != nil {
+		t.Fatalf("grep on spill file failed: %v", err)
+	}
+	matches, _ := res["matches"].(string)
+	if !strings.Contains(matches, "needle-in-spill") {
+		t.Fatalf("expected spill match, got %q", matches)
+	}
+
+	if _, err := g.Execute(context.Background(), map[string]any{
+		ParamPattern: "needle-outside",
+		ParamDirPath: outsidePath,
+	}); err == nil {
+		t.Fatal("expected grep on arbitrary outside file to be rejected")
+	}
+}

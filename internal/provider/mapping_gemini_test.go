@@ -121,3 +121,29 @@ func TestThoughtSignatureMultiStepHistory(t *testing.T) {
 		t.Errorf("step2 signature = %q, want %q", got, sig2)
 	}
 }
+
+func TestClampMaxOutputTokens(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name      string
+		window    int
+		estInput  int
+		requested int
+		want      int
+	}{
+		{name: "unknown window unchanged", window: 0, estInput: 5000, requested: 8192, want: 8192},
+		{name: "fits comfortably", window: 200000, estInput: 10000, requested: 32000, want: 32000},
+		{name: "large window applies 15% input margin", window: 200000, estInput: 150000, requested: 40000, want: 27500},
+		{name: "tight room (<32k) relaxes to 4096 margin", window: 32768, estInput: 20000, requested: 16000, want: 8672},
+		{name: "never drops below MinAnswerOutputTokens when room permits", window: 32768, estInput: 30000, requested: 8192, want: MinAnswerOutputTokens},
+		{name: "over budget returns MinAnswerOutputTokens floor", window: 32768, estInput: 35000, requested: 8192, want: MinAnswerOutputTokens},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			if got := ClampMaxOutputTokens(tc.window, tc.estInput, tc.requested); got != tc.want {
+				t.Fatalf("ClampMaxOutputTokens(%d, %d, %d) = %d, want %d", tc.window, tc.estInput, tc.requested, got, tc.want)
+			}
+		})
+	}
+}

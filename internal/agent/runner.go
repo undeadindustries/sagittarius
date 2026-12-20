@@ -69,6 +69,10 @@ const emptyReasoningReplyMsg = "The model produced internal reasoning but return
 // nudge. The work is done, so this is information, not an error.
 const emptySummaryNotice = "The model finished without a summary. The tool results above show what it did."
 
+// truncatedToolCallErrorMsg is returned to the model in place of executing tool
+// calls emitted alongside an output-token-limit finish reason (length / MAX_TOKENS).
+const truncatedToolCallErrorMsg = "Tool call was not executed because the model response hit the output token limit (truncated arguments). Retry with a shorter call or split the change into smaller steps."
+
 // maxTransientFinishRetries is how many times a turn resends a request that
 // ended in a transient finish (MALFORMED_RESPONSE, MALFORMED_FUNCTION_CALL)
 // with no text and no tool call. Two covers the usual one-shot glitch without
@@ -1653,6 +1657,7 @@ func (r *Runner) runAgentLoop(ctx context.Context, userInput string, out chan<- 
 	// followed immediately by another; a normal round clears it again.
 	thinkingCutPending := false
 	transientFinishRetries := 0
+	var repeatTracker repeatToolTracker
 
 	emit := func(ev ui.StreamEvent) {
 		select {
@@ -1753,6 +1758,67 @@ outerLoop:
 				// skip the suppressed retry entirely.
 				round--
 				continue
+			}
+			if errors.Is(streamErr, errRunawayRepetition) {
+				if r.sessionRecorder != nil {
+					r.sessionRecorder.RecordEvent("runaway_repetition_cut", map[string]any{
+						"round": round,
+					})
+				}
+				partialOut := res.Reasoning + res.Text
+				r.recordAbortedRoundUsage(req, currentProvider, currentModel, currentMode, partialOut)
+				estInTok := estimateMessageTokens(req.Messages)
+				estOutTok := contextmgmt.EstimateTokens([]provider.Part{{Text: partialOut}})
+				usageEstimated := true
+				var cachedTok, reasoningTok int
+				var costUSD float64
+				var costKnown bool
+				if res.Usage != nil {
+					estInTok = res.Usage.InputTokens
+					estOutTok = res.Usage.OutputTokens
+					cachedTok = res.Usage.CachedTokens
+					reasoningTok = res.Usage.ReasoningTokens
+					costUSD = res.Usage.CostUSD
+					costKnown = res.Usage.CostKnown
+					usageEstimated = false
+				}
+				abortTelem := &session.RoundTelemetry{
+					Provider:         currentProvider,
+					Model:            currentModel,
+					Mode:             currentMode,
+					AgentKind:        r.agentKind(),
+					InputTokens:      estInTok,
+					OutputTokens:     estOutTok,
+					CachedTokens:     cachedTok,
+					ReasoningTokens:  reasoningTok,
+					CostUSD:          costUSD,
+					CostKnown:        costKnown,
+					UsageEstimated:   usageEstimated,
+					LatencyMs:        time.Since(roundStart).Milliseconds(),
+					LLMCalls:         llmCalls,
+					HadReasoning:     res.HadReasoning,
+					FinishReason:     "repetition_loop",
+					SystemPromptHash: prefixObs.SystemHash,
+					ToolsHash:        prefixObs.ToolsHash,
+				}
+				currentWire := config.ResolveProviderWireFormat(r.settingsSnapshot(), currentProvider)
+				r.appendModelMessageWithReasoning(runawayRepetitionPlaceholder, "", nil, currentProvider, currentModel, currentWire, abortTelem)
+				emit(ui.StreamEvent{Type: ui.StreamInfo, Text: runawayRepetitionPlaceholder})
+				if !toolsRan {
+					turnOutcome = session.OutcomeError
+					emit(ui.StreamEvent{Type: ui.StreamError, Err: streamErr})
+					r.setState(StateDone)
+					out <- ui.StreamEvent{Type: ui.StreamDone}
+					return
+				}
+				if r.evaluateGoalTurn(ctx, out, runawayRepetitionPlaceholder) {
+					continue outerLoop
+				}
+				r.maybeAutoTitle(ctx, r.firstUserText(), turnReply.String())
+				r.fireAfterAgentHooks(ctx, userInput, turnReply.String(), out)
+				r.setState(StateDone)
+				out <- ui.StreamEvent{Type: ui.StreamDone}
+				return
 			}
 			if streamErr != nil {
 				if provider.IsContextOverflow(streamErr) && strings.TrimSpace(res.Text) == "" && len(res.ToolCalls) == 0 {
@@ -2033,6 +2099,43 @@ outerLoop:
 				return
 			}
 
+			if len(toolCalls) > 0 && provider.IsOutputLimitFinish(res.FinishReason) {
+				r.setState(StateAwaitingTools)
+				responses := make([]provider.FunctionResponse, len(toolCalls))
+				for i, tc := range toolCalls {
+					responses[i] = provider.FunctionResponse{
+						CallID:   tc.ID,
+						Name:     tc.Name,
+						Response: map[string]any{"error": truncatedToolCallErrorMsg},
+					}
+					r.verboseLog.LogToolResult(responses[i])
+				}
+				r.metrics.recordTools(len(toolCalls), len(toolCalls))
+				r.appendFunctionResponses(responses)
+				toolsRan = true
+				emit(ui.StreamEvent{
+					Type: ui.StreamInfo,
+					Text: "Skipped truncated tool call(s) after output token limit; asking the model to retry.",
+				})
+				if reminder := repeatTracker.Observe(toolCalls, responses); reminder != "" {
+					r.historyMu.Lock()
+					r.history = append(r.history, provider.Message{
+						Role:  provider.RoleUser,
+						Parts: []provider.Part{{Text: reminder}},
+					})
+					r.historyMu.Unlock()
+					if r.sessionRecorder != nil {
+						r.sessionRecorder.RecordHarnessMessage(reminder)
+					}
+					emit(ui.StreamEvent{
+						Type: ui.StreamInfo,
+						Text: "Repeated identical tool call detected; nudging model to change approach.",
+					})
+				}
+				r.setState(StateStreaming)
+				continue
+			}
+
 			r.setState(StateAwaitingTools)
 
 			responses, err := r.toolScheduler().Execute(ctx, toolCalls, emit)
@@ -2048,6 +2151,21 @@ outerLoop:
 			r.metrics.recordTools(len(toolCalls), countToolFailures(responses))
 			r.appendFunctionResponses(responses)
 			toolsRan = true
+			if reminder := repeatTracker.Observe(toolCalls, responses); reminder != "" {
+				r.historyMu.Lock()
+				r.history = append(r.history, provider.Message{
+					Role:  provider.RoleUser,
+					Parts: []provider.Part{{Text: reminder}},
+				})
+				r.historyMu.Unlock()
+				if r.sessionRecorder != nil {
+					r.sessionRecorder.RecordHarnessMessage(reminder)
+				}
+				emit(ui.StreamEvent{
+					Type: ui.StreamInfo,
+					Text: "Repeated identical tool call detected; nudging model to change approach.",
+				})
+			}
 			if containsSuccessfulWrite(responses) || containsSuccessfulCodeTaskWrite(responses) {
 				wroteInTurn = true
 			}
@@ -2620,14 +2738,16 @@ func (r *Runner) buildGenerateRequest() *provider.GenerateRequest {
 		Messages:          messages,
 		Tools:             reqTools,
 	}
-	if targetWire == config.WireFormatAnthropic && settings != nil {
+	if settings != nil {
 		if inst := settings.ProviderInstance(providerID); inst != nil {
 			if mc, ok := config.LookupModelConfig(inst, model); ok {
 				if mc.MaxOutputTokens != nil && *mc.MaxOutputTokens > 0 {
 					req.ModelMaxOutputTokens = *mc.MaxOutputTokens
 				}
-				req.ModelThinkingTypes = mc.ThinkingTypes
-				req.ModelSupportedEfforts = mc.ReasoningEfforts
+				if targetWire == config.WireFormatAnthropic {
+					req.ModelThinkingTypes = mc.ThinkingTypes
+					req.ModelSupportedEfforts = mc.ReasoningEfforts
+				}
 			}
 		}
 	}
@@ -2673,6 +2793,24 @@ func (r *Runner) buildGenerateRequest() *provider.GenerateRequest {
 			}
 		} else {
 			req.SuppressThinking = true
+		}
+	}
+	effectiveMaxOut := 0
+	if req.MaxOutputTokens != nil && *req.MaxOutputTokens > 0 {
+		effectiveMaxOut = int(*req.MaxOutputTokens)
+	} else if req.ModelMaxOutputTokens > 0 {
+		effectiveMaxOut = req.ModelMaxOutputTokens
+	} else if targetWire == config.WireFormatAnthropic {
+		effectiveMaxOut = provider.AnthropicDefaultMaxTokens
+	}
+	if effectiveMaxOut > 0 {
+		if mgr := r.contextManager(); mgr != nil && mgr.ContextLimit() > 0 {
+			estIn := r.estimateMessages(req.Messages) + r.estimateRequestOverhead(req.SystemInstruction, req.Tools)
+			clamped := provider.ClampMaxOutputTokens(mgr.ContextLimit(), estIn, effectiveMaxOut)
+			if clamped > 0 && clamped < effectiveMaxOut {
+				v := int32(clamped)
+				req.MaxOutputTokens = &v
+			}
 		}
 	}
 	return req
@@ -3668,6 +3806,7 @@ func (r *Runner) consumeStreamWithOptions(
 	var res streamResult
 	toolsEnabled := r.toolsEnabled()
 	watch := newThinkingBudgetWatch(budget)
+	var repWatch runawayStreamWatch
 	streamDone := false
 
 	fail := func(err error) (streamResult, error) {
@@ -3714,6 +3853,17 @@ func (r *Runner) consumeStreamWithOptions(
 			}
 			if resp.TextDelta != "" {
 				modelText.WriteString(resp.TextDelta)
+				if repWatch.Add(resp.TextDelta) {
+					return streamResult{
+						Text:         modelText.String(),
+						HadReasoning: res.HadReasoning,
+						Reasoning:    reasoningText.String(),
+						Usage:        res.Usage,
+						FirstChunkAt: res.FirstChunkAt,
+						LastChunkAt:  res.LastChunkAt,
+						FinishReason: "repetition_loop",
+					}, errRunawayRepetition
+				}
 			}
 			if resp.Usage != nil {
 				res.Usage = resp.Usage

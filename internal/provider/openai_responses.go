@@ -201,7 +201,12 @@ func (g *OpenAIResponsesGenerator) streamOnce(ctx context.Context, body []byte, 
 		if g.rejectedSummary(resp.StatusCode, preview) {
 			return preOutputAttempt{err: &reasoningSummaryRejectedError{err: mapped}}
 		}
-		return preOutputAttempt{err: mapped}
+		retryable, retryAfter := classifyRetryableHTTPStatus(resp.StatusCode, preview, resp.Header.Get("Retry-After"))
+		return preOutputAttempt{
+			retryable:  retryable,
+			retryAfter: retryAfter,
+			err:        mapped,
+		}
 	}
 
 	contentType := resp.Header.Get("Content-Type")

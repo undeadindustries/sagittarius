@@ -103,4 +103,34 @@ func TestFilterHistoryForTarget(t *testing.T) {
 			}
 		}
 	})
+
+	t.Run("long or pipe-delimited tool call IDs normalized consistently for anthropic without mutation", func(t *testing.T) {
+		t.Parallel()
+		longID := "call_abc|fc_" + "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+		hist := []Message{
+			{
+				Role:     RoleModel,
+				Provider: "openai",
+				Wire:     config.WireFormatOpenAIResponses,
+				Parts:    []Part{{FunctionCall: &ToolCall{ID: longID, Name: "read_file", Args: map[string]any{"file_path": "a.go"}}}},
+			},
+			{
+				Role: RoleUser,
+				Parts: []Part{{FunctionResponse: &FunctionResponse{
+					CallID:   longID,
+					Name:     "read_file",
+					Response: map[string]any{"content": "ok"},
+				}}},
+			},
+		}
+		filtered := FilterHistoryForTarget(hist, "anthropic", "claude-opus-5-5", config.WireFormatAnthropic)
+		gotCallID := filtered[0].Parts[0].FunctionCall.ID
+		gotRespID := filtered[1].Parts[0].FunctionResponse.CallID
+		if gotCallID == longID || gotCallID != gotRespID || !isAnthropicSafeToolID(gotCallID) {
+			t.Fatalf("normalized IDs mismatch/unsafe: call=%q resp=%q", gotCallID, gotRespID)
+		}
+		if hist[0].Parts[0].FunctionCall.ID != longID || hist[1].Parts[0].FunctionResponse.CallID != longID {
+			t.Fatal("input history FunctionCall/FunctionResponse mutated in place")
+		}
+	})
 }

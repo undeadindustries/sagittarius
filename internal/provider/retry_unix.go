@@ -15,6 +15,11 @@ func isTransientSyscallError(err error) bool {
 		errors.Is(err, syscall.ETIMEDOUT)
 }
 
+func isUnreachableNetworkError(err error) bool {
+	return errors.Is(err, syscall.EHOSTUNREACH) ||
+		errors.Is(err, syscall.ENETUNREACH)
+}
+
 func isConnRefusedError(err error) bool {
 	return errors.Is(err, syscall.ECONNREFUSED)
 }

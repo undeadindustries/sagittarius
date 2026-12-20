@@ -62,6 +62,19 @@ func IsTransientFinish(reason string) bool {
 	}
 }
 
+// IsOutputLimitFinish reports whether reason indicates the response stopped at
+// the output token limit (OpenAI/OpenRouter "length", Gemini/Anthropic "max_tokens").
+// Tool calls emitted alongside this finish reason may have silently truncated
+// arguments even when JSON salvage succeeds, so callers should not execute them.
+func IsOutputLimitFinish(reason string) bool {
+	switch strings.ToLower(strings.TrimSpace(reason)) {
+	case "length", "max_tokens":
+		return true
+	default:
+		return false
+	}
+}
+
 // geminiFinishIsAbnormal reports whether a Gemini finish reason means the reply
 // did not end naturally. Everything except STOP and the unspecified default is
 // abnormal, so a reason Google adds later is reported rather than hidden.

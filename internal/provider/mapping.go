@@ -197,6 +197,12 @@ func BuildGenerateContentConfig(req *GenerateRequest) *genai.GenerateContentConf
 		}
 		applyReasoningToThinkingConfig(tc, req.Reasoning, req.Model)
 		applyThinkingBudgetToThinkingConfig(tc, req)
+		if cfg.MaxOutputTokens > 0 && tc.ThinkingBudget != nil && *tc.ThinkingBudget > 0 &&
+			int(cfg.MaxOutputTokens) <= int(*tc.ThinkingBudget) &&
+			int(cfg.MaxOutputTokens) > 1024+MinAnswerOutputTokens {
+			clamped := cfg.MaxOutputTokens - int32(MinAnswerOutputTokens)
+			tc.ThinkingBudget = &clamped
+		}
 		cfg.ThinkingConfig = tc
 	}
 	return cfg
@@ -705,4 +711,37 @@ func applyThinkingBudgetToChatRequest(body *openAIChatRequest, req *GenerateRequ
 		body.ReasoningBudgetTokens = &budget
 		body.ReasoningBudgetMessage = ThinkingBudgetMessage
 	}
+}
+
+const (
+	// MinAnswerOutputTokens guarantees room remains for a usable model answer
+	// when clamping max_tokens or thinking budgets against a context ceiling.
+	MinAnswerOutputTokens      = 1024
+	outputSafetyMarginMin      = 4096
+	outputSafetyMarginPct      = 15
+	outputSafetyRelaxThreshold = 32768
+)
+
+// ClampMaxOutputTokens clamps a requested output-token ceiling to fit inside
+// contextWindow - estimatedInput with a safety margin for proxy tokenizer
+// drift (e.g. OpenRouter counting higher than the upstream model). When room is
+// tight (< 32,768 tokens), the margin relaxes to the fixed 4,096 floor so small
+// local windows remain usable.
+func ClampMaxOutputTokens(contextWindow, estimatedInput, requested int) int {
+	if contextWindow <= 0 || requested <= 0 {
+		return requested
+	}
+	room := contextWindow - estimatedInput
+	if room <= 0 {
+		return min(requested, MinAnswerOutputTokens)
+	}
+	margin := max(outputSafetyMarginMin, estimatedInput*outputSafetyMarginPct/100)
+	if room < outputSafetyRelaxThreshold {
+		margin = outputSafetyMarginMin
+	}
+	available := room - margin
+	if available < MinAnswerOutputTokens {
+		available = min(room, MinAnswerOutputTokens)
+	}
+	return min(requested, available)
 }

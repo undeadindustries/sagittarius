@@ -19,6 +19,10 @@ const (
 	// preserved thinking blocks survive legitimate system/mode prompt updates.
 	AnthropicThinkingBindingBeta = "thinking-binding-controls-2026-08-01"
 
+	// AnthropicDefaultMaxTokens is the fallback max_tokens budget sent to
+	// Anthropic when neither the request nor model capabilities specify one.
+	AnthropicDefaultMaxTokens = anthropicDefaultMaxTokens
+
 	anthropicDefaultMaxTokens          = 32_000
 	anthropicDefaultThinkingBudget     = 10_000
 	anthropicMinThinkingBudget         = 1024
@@ -180,7 +184,11 @@ func BuildAnthropicRequestPlan(req *GenerateRequest, opts AnthropicPlanOptions) 
 		maxTokens = int(*req.MaxOutputTokens)
 	}
 	if thinking != nil && thinking.BudgetTokens > 0 && maxTokens <= thinking.BudgetTokens {
-		maxTokens = thinking.BudgetTokens + anthropicThinkingAnswerHeadroom
+		if req.MaxOutputTokens != nil && *req.MaxOutputTokens > 0 && maxTokens > anthropicMinThinkingBudget+MinAnswerOutputTokens {
+			thinking.BudgetTokens = maxTokens - MinAnswerOutputTokens
+		} else {
+			maxTokens = thinking.BudgetTokens + anthropicThinkingAnswerHeadroom
+		}
 	}
 
 	return AnthropicRequestPlan{
@@ -360,6 +368,10 @@ func clampAnthropicEffort(effort string, supported []string) string {
 }
 
 func messagesToAnthropicMessages(messages []Message, keepReasoningHistory bool) []anthropicMessage {
+	// Normalize non-Anthropic tool-call IDs here as well as in FilterHistoryForTarget
+	// so auxiliary paths (compression summarizer, memory_compact, goal evaluation)
+	// that bypass runner.buildGenerateRequest never send invalid tool_use.id values.
+	messages = normalizeToolCallIDsForAnthropic(messages)
 	lastUserTextIdx := -1
 	for i, msg := range messages {
 		if msg.Role != RoleUser {

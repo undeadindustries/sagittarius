@@ -69,6 +69,28 @@ func TestIsTransientFinish(t *testing.T) {
 	}
 }
 
+func TestIsOutputLimitFinish(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		reason string
+		want   bool
+	}{
+		{"length", true},
+		{" LENGTH ", true},
+		{"MAX_TOKENS", true},
+		{"max_tokens", true},
+		{"stop", false},
+		{"tool_use", false},
+		{"", false},
+	}
+	for _, tt := range tests {
+		if got := IsOutputLimitFinish(tt.reason); got != tt.want {
+			t.Errorf("IsOutputLimitFinish(%q) = %v, want %v", tt.reason, got, tt.want)
+		}
+	}
+}
+
 func TestGeminiFinishIsAbnormal(t *testing.T) {
 	t.Parallel()
 

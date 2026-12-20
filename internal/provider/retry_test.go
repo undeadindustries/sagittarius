@@ -2,6 +2,7 @@ package provider
 
 import (
 	"context"
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"io"
@@ -604,4 +605,319 @@ func TestNewProviderTransportConfiguresHTTP2HealthPingsAndIdleTimeout(t *testing
 	if tr.HTTP2 == nil || tr.HTTP2.SendPingTimeout != providerH2SendPingTimeout || tr.HTTP2.PingTimeout != providerH2PingTimeout {
 		t.Fatalf("HTTP2 = %+v, want SendPingTimeout=%v PingTimeout=%v", tr.HTTP2, providerH2SendPingTimeout, providerH2PingTimeout)
 	}
+}
+
+func TestIsTLSCertErrorStopsRetries(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{name: "unknown authority", err: x509.UnknownAuthorityError{}, want: true},
+		{name: "certificate invalid", err: x509.CertificateInvalidError{}, want: true},
+		{name: "hostname mismatch", err: x509.HostnameError{}, want: true},
+		{name: "wrapped x509 string", err: errors.New("tls: failed to verify certificate: x509: certificate signed by unknown authority"), want: true},
+		{name: "expired cert string", err: errors.New("certificate has expired or is not yet valid"), want: true},
+		{name: "reset by peer", err: errors.New("connection reset by peer"), want: false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			if got := isTLSCertError(tc.err); got != tc.want {
+				t.Fatalf("isTLSCertError(%v) = %v, want %v", tc.err, got, tc.want)
+			}
+			if tc.want && isTransientTransportError(tc.err) {
+				t.Fatalf("isTransientTransportError(%v) = true, want false for TLS cert error", tc.err)
+			}
+		})
+	}
+}
+
+func TestClassifyRetryableHTTPStatus(t *testing.T) {
+	t.Parallel()
+	futureDate := time.Now().Add(5 * time.Second).UTC().Format(http.TimeFormat)
+	cases := []struct {
+		name       string
+		status     int
+		body       string
+		retryAfter string
+		wantRetry  bool
+		wantMinDur time.Duration
+		wantMaxDur time.Duration
+	}{
+		{name: "transient 429 no header", status: 429, body: `{"error":{"message":"rate limit"}}`, wantRetry: true},
+		{name: "429 Retry-After seconds", status: 429, body: "slow down", retryAfter: "7", wantRetry: true, wantMinDur: 7 * time.Second, wantMaxDur: 7 * time.Second},
+		{name: "429 Retry-After HTTP-date", status: 429, body: "slow down", retryAfter: futureDate, wantRetry: true, wantMinDur: time.Second, wantMaxDur: 6 * time.Second},
+		{name: "429 Retry-After clamped to maxRetryAfterWait", status: 429, body: "slow down", retryAfter: "90", wantRetry: true, wantMinDur: maxRetryAfterWait, wantMaxDur: maxRetryAfterWait},
+		{name: "429 Retry-After bailout", status: 429, body: "slow down", retryAfter: "600", wantRetry: false},
+		{name: "429 insufficient_quota", status: 429, body: `{"error":{"code":"insufficient_quota","message":"quota exhausted"}}`, wantRetry: false},
+		{name: "429 credit balance", status: 429, body: `credit balance is too low`, wantRetry: false},
+		{name: "429 plan limit", status: 429, body: `FreeUsageLimitError: plan limit reached`, wantRetry: false},
+		{name: "529 overloaded", status: 529, body: `overloaded`, retryAfter: "2", wantRetry: true, wantMinDur: 2 * time.Second, wantMaxDur: 2 * time.Second},
+		{name: "400 bad request", status: 400, body: `bad request`, wantRetry: false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			gotRetry, gotDur := classifyRetryableHTTPStatus(tc.status, tc.body, tc.retryAfter)
+			if gotRetry != tc.wantRetry {
+				t.Fatalf("classifyRetryableHTTPStatus retry = %v, want %v", gotRetry, tc.wantRetry)
+			}
+			if gotDur < tc.wantMinDur || gotDur > tc.wantMaxDur {
+				t.Fatalf("classifyRetryableHTTPStatus retryAfter = %v, want [%v, %v]", gotDur, tc.wantMinDur, tc.wantMaxDur)
+			}
+		})
+	}
+}
+
+func TestClassifyRetryableGeminiError(t *testing.T) {
+	t.Parallel()
+	if ok, _ := classifyRetryableGeminiError(genai.APIError{Code: 429, Status: "RESOURCE_EXHAUSTED", Message: "Please retry in a few seconds"}); !ok {
+		t.Fatal("expected transient Gemini 429 to be retryable")
+	}
+	if ok, delay := classifyRetryableGeminiError(genai.APIError{
+		Code:    429,
+		Status:  "RESOURCE_EXHAUSTED",
+		Message: "You exceeded your current quota, please check your plan and billing details. Quota exceeded for metric: generate_content_free_tier_requests, limit: 15. Please retry in 18.5s.",
+	}); !ok || delay != 18500*time.Millisecond {
+		t.Fatalf("Gemini RPM 429 = (%v, %v), want (true, 18.5s)", ok, delay)
+	}
+	if ok, _ := classifyRetryableGeminiError(genai.APIError{
+		Code:    429,
+		Status:  "RESOURCE_EXHAUSTED",
+		Message: "You exceeded your current quota. Quota exceeded for metric: generate_content_free_tier_requests, limit: 0.",
+	}); ok {
+		t.Fatal("expected Gemini limit: 0 quota exhaustion not to be retryable")
+	}
+	if ok, _ := classifyRetryableGeminiError(genai.APIError{
+		Code:    429,
+		Status:  "RESOURCE_EXHAUSTED",
+		Message: "Quota exceeded for quota metric PerDay",
+	}); ok {
+		t.Fatal("expected Gemini PerDay quota exhaustion not to be retryable")
+	}
+	if ok, _ := classifyRetryableGeminiError(genai.APIError{
+		Code:    429,
+		Status:  "RESOURCE_EXHAUSTED",
+		Message: "Please retry in 180s",
+	}); ok {
+		t.Fatal("expected Gemini retry delay > 2m to bail out")
+	}
+	if ok, _ := classifyRetryableGeminiError(genai.APIError{Code: 429, Status: "RESOURCE_EXHAUSTED", Message: "You exceeded your current quota"}); ok {
+		t.Fatal("expected Gemini hard quota exhaustion not to be retryable")
+	}
+	if ok, _ := classifyRetryableGeminiError(genai.APIError{Code: 400, Status: "INVALID_ARGUMENT", Message: "bad"}); ok {
+		t.Fatal("expected Gemini 400 not to be retryable")
+	}
+}
+
+func TestUnreachableNetworkExtendedRetryBudget(t *testing.T) {
+	t.Parallel()
+	var calls atomic.Int32
+	ch := make(chan StreamResponse, 8)
+	err := runWithPreOutputRetry(context.Background(), "openai-chat", ch, []time.Duration{time.Millisecond}, func() preOutputAttempt {
+		if calls.Add(1) <= 4 {
+			return preOutputAttempt{
+				err: &net.OpError{Op: "dial", Net: "tcp", Err: os.NewSyscallError("connect", syscall.ENETUNREACH)},
+			}
+		}
+		return preOutputAttempt{}
+	})
+	if err != nil {
+		t.Fatalf("expected unreachable network to recover within extended budget, got %v", err)
+	}
+	if calls.Load() != 5 {
+		t.Fatalf("calls = %d, want 5 (4 retries + success)", calls.Load())
+	}
+}
+
+func TestAllHTTPAdaptersRetryTransient429(t *testing.T) {
+	t.Parallel()
+
+	t.Run("openai-chat retries transient 429 and bails on insufficient_quota", func(t *testing.T) {
+		t.Parallel()
+		var attempts atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			if attempts.Add(1) == 1 {
+				w.Header().Set("Retry-After", "0")
+				w.WriteHeader(http.StatusTooManyRequests)
+				_, _ = w.Write([]byte(`{"error":{"message":"rate limit exceeded"}}`))
+				return
+			}
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = w.Write([]byte(sseResponse(`{"choices":[{"delta":{"content":"recovered"},"finish_reason":"stop"}]}`)))
+		}))
+		t.Cleanup(srv.Close)
+
+		gen, err := NewOpenAIChatGenerator(OpenAIChatConfig{BaseURL: srv.URL, Model: "m", ProviderID: "openrouter"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		gen.retryBackoffs = []time.Duration{time.Millisecond}
+		ch, err := gen.GenerateContentStream(context.Background(), &GenerateRequest{
+			Model:    "m",
+			Messages: []Message{{Role: RoleUser, Parts: []Part{{Text: "hi"}}}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var gotText string
+		var gotNotice string
+		for ev := range ch {
+			if ev.Error != nil {
+				t.Fatalf("unexpected error: %v", ev.Error)
+			}
+			if ev.RetryNotice != "" {
+				gotNotice = ev.RetryNotice
+			}
+			gotText += ev.TextDelta
+		}
+		if attempts.Load() != 2 || gotText != "recovered" || !strings.Contains(gotNotice, "rate-limited") {
+			t.Fatalf("attempts=%d text=%q notice=%q", attempts.Load(), gotText, gotNotice)
+		}
+
+		// Hard quota exhaustion must NOT retry.
+		var quotaAttempts atomic.Int32
+		srvQuota := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			quotaAttempts.Add(1)
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = w.Write([]byte(`{"error":{"code":"insufficient_quota","message":"You exceeded your current quota"}}`))
+		}))
+		t.Cleanup(srvQuota.Close)
+		genQ, err := NewOpenAIChatGenerator(OpenAIChatConfig{BaseURL: srvQuota.URL, Model: "m", ProviderID: "openrouter"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		genQ.retryBackoffs = []time.Duration{time.Millisecond}
+		chQ, err := genQ.GenerateContentStream(context.Background(), &GenerateRequest{
+			Model:    "m",
+			Messages: []Message{{Role: RoleUser, Parts: []Part{{Text: "hi"}}}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var gotErr error
+		for ev := range chQ {
+			if ev.Error != nil {
+				gotErr = ev.Error
+			}
+		}
+		if quotaAttempts.Load() != 1 || !errors.Is(gotErr, ErrQuotaExceeded) {
+			t.Fatalf("quotaAttempts=%d err=%v, want 1 and ErrQuotaExceeded", quotaAttempts.Load(), gotErr)
+		}
+	})
+
+	t.Run("openai-responses retries transient 429 and bails on Retry-After 600", func(t *testing.T) {
+		t.Parallel()
+		var attempts atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			if attempts.Add(1) == 1 {
+				w.WriteHeader(http.StatusTooManyRequests)
+				_, _ = w.Write([]byte(`{"error":{"message":"slow down"}}`))
+				return
+			}
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = w.Write([]byte("event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"ok\"}\n\n" +
+				"event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"status\":\"completed\"}}\n\n"))
+		}))
+		t.Cleanup(srv.Close)
+		gen, err := NewOpenAIResponsesGenerator(OpenAIResponsesConfig{BaseURL: srv.URL, Model: "gpt-5", ProviderID: "openai"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		gen.retryBackoffs = []time.Duration{time.Millisecond}
+		ch, err := gen.GenerateContentStream(context.Background(), &GenerateRequest{
+			Model:    "gpt-5",
+			Messages: []Message{{Role: RoleUser, Parts: []Part{{Text: "hi"}}}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var gotText string
+		for ev := range ch {
+			if ev.Error != nil {
+				t.Fatalf("unexpected error: %v", ev.Error)
+			}
+			gotText += ev.TextDelta
+		}
+		if attempts.Load() != 2 || gotText != "ok" {
+			t.Fatalf("attempts=%d text=%q, want 2 and ok", attempts.Load(), gotText)
+		}
+
+		// Long Retry-After must bail out without retrying.
+		var bailAttempts atomic.Int32
+		srvBail := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			bailAttempts.Add(1)
+			w.Header().Set("Retry-After", "600")
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = w.Write([]byte(`{"error":{"message":"rate limit"}}`))
+		}))
+		t.Cleanup(srvBail.Close)
+		genB, err := NewOpenAIResponsesGenerator(OpenAIResponsesConfig{BaseURL: srvBail.URL, Model: "gpt-5", ProviderID: "openai"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		genB.retryBackoffs = []time.Duration{time.Millisecond}
+		chB, err := genB.GenerateContentStream(context.Background(), &GenerateRequest{
+			Model:    "gpt-5",
+			Messages: []Message{{Role: RoleUser, Parts: []Part{{Text: "hi"}}}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var gotErr error
+		for ev := range chB {
+			if ev.Error != nil {
+				gotErr = ev.Error
+			}
+		}
+		if bailAttempts.Load() != 1 || !errors.Is(gotErr, ErrQuotaExceeded) {
+			t.Fatalf("bailAttempts=%d err=%v, want 1 and ErrQuotaExceeded", bailAttempts.Load(), gotErr)
+		}
+	})
+
+	t.Run("gemini retries transient 429 RESOURCE_EXHAUSTED before output", func(t *testing.T) {
+		t.Parallel()
+		streamer := &scriptGeminiStreamer{
+			fn: func(attempt int32) iter.Seq2[*genai.GenerateContentResponse, error] {
+				return func(yield func(*genai.GenerateContentResponse, error) bool) {
+					if attempt == 1 {
+						yield(nil, genai.APIError{Code: 429, Status: "RESOURCE_EXHAUSTED", Message: "rate limit"})
+						return
+					}
+					yield(geminiTextChunk("gemini-ok"), nil)
+				}
+			},
+		}
+		gen := &GeminiGenerator{streamer: streamer, model: "gemini-2.5-flash", providerID: "gemini-apikey", retryBackoffs: []time.Duration{time.Millisecond}}
+		ch, err := gen.GenerateContentStream(context.Background(), &GenerateRequest{
+			Model:    "gemini-2.5-flash",
+			Messages: []Message{{Role: RoleUser, Parts: []Part{{Text: "hi"}}}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var gotText string
+		for ev := range ch {
+			if ev.Error != nil {
+				t.Fatalf("unexpected error: %v", ev.Error)
+			}
+			gotText += ev.TextDelta
+		}
+		if streamer.attempts.Load() != 2 || gotText != "gemini-ok" {
+			t.Fatalf("attempts=%d text=%q, want 2 and gemini-ok", streamer.attempts.Load(), gotText)
+		}
+	})
+
+	t.Run("jitteredBackoff stays within +-20%", func(t *testing.T) {
+		t.Parallel()
+		base := time.Second
+		for range 50 {
+			got := jitteredBackoff(base)
+			if got < 800*time.Millisecond || got > 1200*time.Millisecond {
+				t.Fatalf("jitteredBackoff(%v) = %v, out of [800ms, 1200ms]", base, got)
+			}
+		}
+	})
 }

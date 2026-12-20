@@ -77,8 +77,9 @@ const (
 	FindSymbolParamKind       = "kind"
 	FindSymbolParamMaxResults = "max_results"
 
-	ShellParamCommand      = "command"
-	ShellParamIsBackground = "is_background"
+	ShellParamCommand        = "command"
+	ShellParamIsBackground   = "is_background"
+	ShellParamTimeoutSeconds = "timeout_seconds"
 
 	WaitUntilParamCommand     = "command"
 	WaitUntilParamInterval    = "interval_seconds"

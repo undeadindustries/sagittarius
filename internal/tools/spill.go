@@ -94,7 +94,7 @@ func assemble(head, tail, marker string) string {
 func spillOmittedMarker(omitted, totalLines int, spillPath string) string {
 	if spillPath != "" {
 		return fmt.Sprintf(
-			"[... %d bytes omitted (%d lines total). Full output: %s — read_file it with start_line/end_line ...]",
+			"[... %d bytes omitted (%d lines total). Full output: %s — read_file (start_line/end_line) or grep_search it ...]",
 			omitted, totalLines, spillPath,
 		)
 	}

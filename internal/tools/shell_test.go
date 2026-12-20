@@ -4,6 +4,7 @@ package tools
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -842,4 +843,66 @@ func TestShellAutoBackgroundPausedWhileFocused(t *testing.T) {
 	if !processAlive(pid) {
 		t.Fatalf("pid %d not alive; auto-backgrounded process should still run", pid)
 	}
+}
+
+func TestShellToolTimeoutSeconds(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	ws, err := NewWorkspace(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sh := newShellTool(ws, nil, dir).(*shellTool)
+	sh.autoBackgroundAfter = 100 * time.Millisecond
+
+	t.Run("rejects out of range timeout_seconds", func(t *testing.T) {
+		t.Parallel()
+		for _, bad := range []int{0, 601} {
+			if _, err := sh.Execute(context.Background(), map[string]any{
+				ShellParamCommand:        "echo hi",
+				ShellParamTimeoutSeconds: bad,
+			}); err == nil {
+				t.Fatalf("expected error for timeout_seconds=%d", bad)
+			}
+		}
+	})
+
+	t.Run("overrides auto-background threshold and completes synchronously", func(t *testing.T) {
+		t.Parallel()
+		res, err := sh.Execute(context.Background(), map[string]any{
+			ShellParamCommand:        "sleep 0.25 && echo sync-ok",
+			ShellParamTimeoutSeconds: 5,
+		})
+		if err != nil {
+			t.Fatalf("Execute: %v", err)
+		}
+		if res["background"] != false {
+			t.Fatalf("background = %v, want false", res["background"])
+		}
+		out, _ := res["output"].(string)
+		if !strings.Contains(out, "sync-ok") {
+			t.Fatalf("output = %q, want sync-ok", out)
+		}
+	})
+
+	t.Run("kills command exceeding timeout_seconds", func(t *testing.T) {
+		t.Parallel()
+		_, err := sh.Execute(context.Background(), map[string]any{
+			ShellParamCommand:        "echo partial-before-timeout; sleep 10",
+			ShellParamTimeoutSeconds: 1,
+		})
+		if err == nil {
+			t.Fatal("expected timeout error")
+		}
+		toolErr, ok := errors.AsType[*ToolError](err)
+		if !ok || toolErr.Code != ErrCodeExecutionTimeout {
+			t.Fatalf("err = %#v, want ToolError(%s)", err, ErrCodeExecutionTimeout)
+		}
+		if strings.Contains(toolErr.Message, "shell exited, but a background child") {
+			t.Fatalf("hung shell misdiagnosed as exited-shell orphan child: %q", toolErr.Message)
+		}
+		if !strings.Contains(toolErr.Message, "partial-before-timeout") {
+			t.Fatalf("timeout error dropped partial output: %q", toolErr.Message)
+		}
+	})
 }

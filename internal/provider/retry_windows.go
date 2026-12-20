@@ -23,6 +23,11 @@ func isTransientSyscallError(err error) bool {
 		errors.Is(err, syscall.ERROR_BROKEN_PIPE)
 }
 
+func isUnreachableNetworkError(err error) bool {
+	return errors.Is(err, wsaenetunreach) ||
+		errors.Is(err, wsaehostunreach)
+}
+
 func isConnRefusedError(err error) bool {
 	return errors.Is(err, wsaeconnrefused)
 }
