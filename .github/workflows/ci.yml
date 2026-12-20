@@ -22,10 +22,10 @@ jobs:
     name: Test & Vet
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Set up Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
           go-version: ${{ env.GO_VERSION }}
           cache: true
@@ -39,6 +39,9 @@ jobs:
       - name: Race detector
         run: go test -race -tags "$GO_TAGS" ./...
 
+      - name: Subprocess mock E2E
+        run: make e2e-mock
+
       - name: Cross-compile CLI
         run: |
           for target in linux/amd64 linux/arm64 darwin/arm64 windows/amd64 windows/arm64; do
@@ -50,10 +53,10 @@ jobs:
     name: Desktop (Linux, GTK4/WebKitGTK 6)
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Set up Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
           go-version: ${{ env.GO_VERSION }}
           cache: true
@@ -62,7 +65,7 @@ jobs:
             desktop/go.sum
 
       - name: Set up Node
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: ${{ env.NODE_VERSION }}
           cache: npm
@@ -77,6 +80,9 @@ jobs:
       - name: Desktop tests
         run: make desktop-test
 
+      - name: Frontend dependency audit
+        run: npm --prefix desktop/frontend audit --audit-level=high
+
       - name: Build CLI and desktop
         run: make build desktop-build
 
@@ -89,17 +95,14 @@ jobs:
       - name: Bootstrap smoke test
         run: xvfb-run -a ./bin/sagittarius-desktop --smoke-bootstrap
 
-  windows:
-    name: Windows
-    runs-on: windows-latest
-    defaults:
-      run:
-        shell: bash
+  desktop-macos:
+    name: Desktop (macOS arm64)
+    runs-on: macos-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Set up Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
           go-version: ${{ env.GO_VERSION }}
           cache: true
@@ -108,7 +111,43 @@ jobs:
             desktop/go.sum
 
       - name: Set up Node
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: desktop/frontend/package-lock.json
+
+      - name: macOS Go tests
+        run: |
+          go test -tags "$GO_TAGS" ./cmd/sagittarius ./internal/clipboard \
+            ./internal/daemon ./internal/launcher ./internal/remote ./internal/tools
+
+      - name: Desktop tests
+        run: make desktop-test
+
+      - name: Build and verify Sagittarius.app
+        run: make desktop-app
+
+  windows:
+    name: Windows
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Set up Go
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: true
+          cache-dependency-path: |
+            go.sum
+            desktop/go.sum
+
+      - name: Set up Node
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: ${{ env.NODE_VERSION }}
           cache: npm
@@ -120,6 +159,8 @@ jobs:
       - name: Build desktop
         run: |
           npm --prefix desktop/frontend ci
+          npm --prefix desktop/frontend run typecheck
+          npm --prefix desktop/frontend test
           npm --prefix desktop/frontend run build
           CGO_ENABLED=0 go build -C desktop -ldflags "-H=windowsgui" -o ../bin/sagittarius-desktop.exe .
 
@@ -144,10 +185,10 @@ jobs:
     name: golangci-lint
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Set up Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
           go-version: ${{ env.GO_VERSION }}
           cache: true
@@ -171,10 +212,10 @@ jobs:
     name: govulncheck
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Set up Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
           go-version: ${{ env.GO_VERSION }}
           cache: true
