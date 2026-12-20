@@ -40,6 +40,7 @@ type UI struct {
 	activeAsks     map[string]chan ui.AskAnswer
 
 	runCancel context.CancelFunc
+	turnWg    sync.WaitGroup
 }
 
 // New constructs a Google Chat UI adapter.
@@ -89,6 +90,11 @@ func (u *UI) Run(ctx context.Context, app ui.App) error {
 	u.runCancel = runCancel
 	subscriber := u.cfg.Subscriber
 	u.mu.Unlock()
+
+	defer func() {
+		runCancel()
+		u.turnWg.Wait()
+	}()
 
 	if subscriber == nil {
 		return fmt.Errorf("google chat ui: subscriber is required")
@@ -160,7 +166,9 @@ func (u *UI) handleInboundEvent(ctx context.Context, ev *gcapi.Event) error {
 		}
 
 		// Process user prompt asynchronously so subscriber loop stays responsive
-		go u.dispatchInboundTurn(ctx, ev.Space, ev.Message.Thread, text)
+		u.turnWg.Go(func() {
+			u.dispatchInboundTurn(ctx, ev.Space, ev.Message.Thread, text)
+		})
 		return nil
 
 	case gcapi.EventCardClicked:

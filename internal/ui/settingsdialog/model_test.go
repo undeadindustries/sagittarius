@@ -104,7 +104,14 @@ func TestActivateCurrentUnsetDefaultTrueWritesFalse(t *testing.T) {
 		}},
 	}
 	m, _ := New(context.Background(), deps)
-	_, _ = m.activateCurrent("enter")
+	m, cmd := m.activateCurrent("enter")
+	if cmd == nil {
+		t.Fatal("expected async save cmd")
+	}
+	if deps.lastKey != "" {
+		t.Fatalf("SetValue ran synchronously in Update (%s)", deps.lastKey)
+	}
+	_, _ = m.Update(cmd())
 	if deps.lastKey != "sagittarius.edit.enabled" || deps.lastVal != "false" {
 		t.Fatalf("saved %s=%s, want sagittarius.edit.enabled=false", deps.lastKey, deps.lastVal)
 	}
@@ -184,7 +191,11 @@ func TestSaveSecretNeverEchoesValue(t *testing.T) {
 
 	m, _ = m.startEdit(m.entries[0])
 	m.input.SetValue(secret)
-	m, _ = m.commitEdit()
+	m, cmd := m.commitEdit()
+	if cmd == nil {
+		t.Fatal("expected async save cmd")
+	}
+	m, _ = m.Update(cmd())
 
 	if deps.lastVal != secret {
 		t.Fatalf("saved value = %q, want the typed secret", deps.lastVal)
@@ -209,13 +220,17 @@ func TestSaveSecretReprobesStatus(t *testing.T) {
 
 	m, _ = m.startEdit(m.entries[0])
 	m.input.SetValue("key")
-	m, cmd := m.commitEdit()
-	if cmd == nil {
-		t.Fatal("commitEdit returned no re-probe command, so the row would stay stale")
+	m, saveCmd := m.commitEdit()
+	if saveCmd == nil {
+		t.Fatal("commitEdit returned no save command")
 	}
 
 	deps.statusFor["secrets.braveApiKey"] = "stored securely"
-	m, _ = m.Update(cmd())
+	m, probeCmd := m.Update(saveCmd())
+	if probeCmd == nil {
+		t.Fatal("settingWriteMsg returned no re-probe command, so the row would stay stale")
+	}
+	m, _ = m.Update(probeCmd())
 	if got := m.entries[0].StatusText; got != "stored securely" {
 		t.Fatalf("StatusText = %q after save, want the re-probed value", got)
 	}
@@ -245,15 +260,22 @@ func TestClearSecretRemovesFromStore(t *testing.T) {
 	deps := secretDeps("stored securely")
 	m, _ := New(context.Background(), deps)
 
-	m, cmd := m.clearCurrent()
+	m, clearCmd := m.clearCurrent()
+	if clearCmd == nil {
+		t.Fatal("clearCurrent returned no async command")
+	}
+	if len(deps.clearedKeys) != 0 {
+		t.Fatalf("ClearValue ran synchronously in Update: %v", deps.clearedKeys)
+	}
+	m, probeCmd := m.Update(clearCmd())
 	if len(deps.clearedKeys) != 1 || deps.clearedKeys[0] != "secrets.braveApiKey" {
 		t.Fatalf("cleared %v, want [secrets.braveApiKey]", deps.clearedKeys)
 	}
 	if !strings.Contains(m.info, "secure storage") {
 		t.Fatalf("info = %q, want it to name secure storage", m.info)
 	}
-	if cmd == nil {
-		t.Fatal("clearCurrent returned no re-probe command")
+	if probeCmd == nil {
+		t.Fatal("clearCurrent result returned no re-probe command")
 	}
 }
 

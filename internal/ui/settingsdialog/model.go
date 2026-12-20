@@ -40,8 +40,19 @@ type Model struct {
 
 	info   string
 	errMsg string
+	saving bool
 	done   bool
 	status string
+}
+
+// settingWriteMsg carries the result of an off-thread SetValue or ClearValue.
+type settingWriteMsg struct {
+	key    string
+	value  string
+	scope  config.SettingScope
+	secret bool
+	clear  bool
+	err    error
 }
 
 // statusChecking is shown on a secret row until its probe returns.
@@ -139,6 +150,33 @@ func (m Model) Update(msg tea.Msg) (Model, tea.Cmd) {
 	if status, ok := msg.(secretStatusMsg); ok {
 		m.applySecretStatuses(status)
 		return m, nil
+	}
+	if w, ok := msg.(settingWriteMsg); ok {
+		m.saving = false
+		if w.err != nil {
+			m.errMsg = w.err.Error()
+			m.info = ""
+			return m, nil
+		}
+		if w.clear {
+			if w.secret {
+				m.info = fmt.Sprintf("Removed %s from secure storage.", w.key)
+			} else {
+				m.info = fmt.Sprintf("Cleared %s from %s settings.", w.key, w.scope)
+			}
+		} else {
+			if w.secret {
+				// Never render the secret, and never claim a scope: credentials live in
+				// one store shared by both scopes.
+				m.info = fmt.Sprintf("Saved %s to secure storage.", w.key)
+			} else {
+				m.info = fmt.Sprintf("Saved %s = %s (%s).", w.key, w.value, w.scope)
+			}
+		}
+		m.errMsg = ""
+		m.entries = m.deps.ListSettings(m.scopeSel.EffectiveScope())
+		m.restoreSecretStatuses()
+		return m, m.reprobeIfSecret(w.secret)
 	}
 	if _, ok := msg.(scopedialog.ScopeChangedMsg); ok {
 		m.entries = m.deps.ListSettings(m.scopeSel.EffectiveScope())
@@ -293,45 +331,39 @@ func (m Model) commitEdit() (Model, tea.Cmd) {
 }
 
 func (m Model) saveValue(key, value string) (Model, tea.Cmd) {
-	scope := m.scopeSel.EffectiveScope()
-	if err := m.deps.SetValue(m.ctx, scope, key, value); err != nil {
-		m.errMsg = err.Error()
+	if m.saving {
 		return m, nil
 	}
+	scope := m.scopeSel.EffectiveScope()
 	secret := m.kindOf(key) == KindSecret
-	if secret {
-		// Never render the secret, and never claim a scope: credentials live in
-		// one store shared by both scopes.
-		m.info = fmt.Sprintf("Saved %s to secure storage.", key)
-	} else {
-		m.info = fmt.Sprintf("Saved %s = %s (%s).", key, value, scope)
-	}
+	m.saving = true
+	m.info = "Saving…"
 	m.errMsg = ""
-	m.entries = m.deps.ListSettings(scope)
-	m.restoreSecretStatuses()
-	return m, m.reprobeIfSecret(secret)
+	ctx, deps := m.ctx, m.deps
+	return m, func() tea.Msg {
+		err := deps.SetValue(ctx, scope, key, value)
+		return settingWriteMsg{key: key, value: value, scope: scope, secret: secret, err: err}
+	}
 }
 
 func (m Model) clearCurrent() (Model, tea.Cmd) {
+	if m.saving {
+		return m, nil
+	}
 	e, ok := m.currentEntry()
 	if !ok {
 		return m, nil
 	}
 	scope := m.scopeSel.EffectiveScope()
-	if err := m.deps.ClearValue(m.ctx, scope, e.Key); err != nil {
-		m.errMsg = err.Error()
-		return m, nil
-	}
 	secret := e.Kind == KindSecret
-	if secret {
-		m.info = fmt.Sprintf("Removed %s from secure storage.", e.Key)
-	} else {
-		m.info = fmt.Sprintf("Cleared %s from %s settings.", e.Key, scope)
-	}
+	m.saving = true
+	m.info = "Clearing…"
 	m.errMsg = ""
-	m.entries = m.deps.ListSettings(scope)
-	m.restoreSecretStatuses()
-	return m, m.reprobeIfSecret(secret)
+	ctx, deps, key := m.ctx, m.deps, e.Key
+	return m, func() tea.Msg {
+		err := deps.ClearValue(ctx, scope, key)
+		return settingWriteMsg{key: key, scope: scope, secret: secret, clear: true, err: err}
+	}
 }
 
 // reprobeIfSecret re-reads secret rows after a write so the row stops showing

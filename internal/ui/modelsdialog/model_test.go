@@ -220,7 +220,11 @@ func TestReasoningPickerSelectInheritClears(t *testing.T) {
 		},
 	}
 	m := openReasoningPicker(t, deps)
-	m, _ = m.Update(keyMsg(tea.KeyEnter)) // select default (inherit)
+	m, cmd := m.Update(keyMsg(tea.KeyEnter)) // select default (inherit)
+	if cmd == nil {
+		t.Fatal("expected async clear cmd")
+	}
+	m, _ = m.Update(cmd())
 	if m.screen != screenSetting {
 		t.Fatalf("screen = %v, want screenSetting", m.screen)
 	}
@@ -241,7 +245,14 @@ func TestReasoningPickerSelectLevelSets(t *testing.T) {
 	m := openReasoningPicker(t, deps)
 	m, _ = m.Update(keyMsg(tea.KeyDown)) // skip inherit
 	m, _ = m.Update(keyMsg(tea.KeyDown)) // skip low → medium
-	_, _ = m.Update(keyMsg(tea.KeyEnter))
+	m, cmd := m.Update(keyMsg(tea.KeyEnter))
+	if cmd == nil {
+		t.Fatal("expected async set cmd")
+	}
+	if got := deps.settings["openrouter/anthropic/claude-4/reasoningEffort"]; got != "" {
+		t.Fatalf("SetModelSetting ran synchronously in Update: %q", got)
+	}
+	_, _ = m.Update(cmd())
 	if got := deps.settings["openrouter/anthropic/claude-4/reasoningEffort"]; got != "medium" {
 		t.Fatalf("reasoningEffort = %q, want medium", got)
 	}

@@ -83,10 +83,12 @@ func (d *Deduplicator) SeenOrAdd(id string) bool {
 	// Clean up expired entries if cache is growing
 	if t, exists := d.entries[id]; exists {
 		if now.Sub(t) < d.ttl {
+			d.moveToTailLocked(id)
 			return true // seen and valid
 		}
-		// Expired: update timestamp and treat as fresh
+		// Expired: update timestamp, refresh LRU position, and treat as fresh.
 		d.entries[id] = now
+		d.moveToTailLocked(id)
 		return false
 	}
 
@@ -100,4 +102,15 @@ func (d *Deduplicator) SeenOrAdd(id string) bool {
 	d.entries[id] = now
 	d.order = append(d.order, id)
 	return false
+}
+
+func (d *Deduplicator) moveToTailLocked(id string) {
+	for i, existing := range d.order {
+		if existing == id {
+			d.order = append(d.order[:i], d.order[i+1:]...)
+			d.order = append(d.order, id)
+			return
+		}
+	}
+	d.order = append(d.order, id)
 }

@@ -9,6 +9,7 @@ import (
 	"io"
 	"maps"
 	"os"
+	"os/exec"
 	"slices"
 	"strings"
 	"sync"
@@ -184,7 +185,8 @@ func (r *Runner) ExecuteHook(ctx context.Context, config HookConfig, event HookE
 }
 
 func localCommandExec(ctx context.Context, dir string, env []string, cmdStr string, stdin io.Reader, stdout, stderr io.Writer) (int, error) {
-	cmd := newHookCommand(ctx, cmdStr)
+	bin, args := hookShellCommand(cmdStr)
+	cmd := exec.CommandContext(ctx, bin, args...)
 	if dir != "" {
 		cmd.Dir = dir
 	}

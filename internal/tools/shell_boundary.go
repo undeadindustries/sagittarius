@@ -297,14 +297,22 @@ func isEnvAssignment(tok string) bool {
 	name := tok[:eq]
 	for idx, r := range name {
 		if idx == 0 {
-			if !((r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || r == '_') {
+			if !isIdentStart(r) {
 				return false
 			}
-		} else if !((r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '_') {
+		} else if !isIdentChar(r) {
 			return false
 		}
 	}
 	return true
+}
+
+func isIdentStart(r rune) bool {
+	return (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || r == '_'
+}
+
+func isIdentChar(r rune) bool {
+	return isIdentStart(r) || (r >= '0' && r <= '9')
 }
 
 // stripRedirections removes output redirection operators and their target words

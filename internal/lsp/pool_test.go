@@ -3,6 +3,7 @@ package lsp
 import (
 	"bytes"
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"sync"
@@ -105,5 +106,45 @@ func TestPoolGetOrCreatePerRootKeys(t *testing.T) {
 
 	if got := countLines(t, logPath); got != 2 {
 		t.Fatalf("server start count = %d, want exactly 2 (one per root)", got)
+	}
+}
+
+func TestPoolGetOrCreateHonorsContextCancelAndClose(t *testing.T) {
+	t.Parallel()
+	started := make(chan struct{})
+	release := make(chan struct{})
+	pool := NewPoolWithOptions(PoolOptions{
+		StartProcess: func(ctx context.Context, rootDir string, env []string, command string, args []string) (*ProcessHandle, error) {
+			close(started)
+			<-release
+			return nil, context.Canceled
+		},
+	})
+
+	root := t.TempDir()
+	spec := &diagnostics.ServerSpec{Command: "fake-lsp"}
+
+	firstDone := make(chan struct{})
+	go func() {
+		defer close(firstDone)
+		_, _ = pool.GetOrCreate(context.Background(), root, spec)
+	}()
+	<-started
+
+	// Second caller waiting on entry.ready must unblock immediately when ctx cancels.
+	waitCtx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	if _, err := pool.GetOrCreate(waitCtx, root, spec); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("GetOrCreate with cancelled ctx err = %v, want context.DeadlineExceeded", err)
+	}
+
+	close(release)
+	<-firstDone
+
+	// Pool.Close is idempotent and rejects subsequent GetOrCreate calls without panicking.
+	pool.Close()
+	pool.Close()
+	if _, err := pool.GetOrCreate(context.Background(), root, spec); !errors.Is(err, ErrServerClosed) {
+		t.Fatalf("GetOrCreate after Close err = %v, want ErrServerClosed", err)
 	}
 }

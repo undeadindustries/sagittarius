@@ -132,11 +132,24 @@ type Model struct {
 	// offer it when discovery returns nothing.
 	defaultModel string
 	loading      bool
+	saving       bool
 	models       []string
 	modelsErr    string
 	listOffset   int
 
 	input textinput.Model
+}
+
+type prepareDoneMsg struct {
+	id             string
+	clearVertexKey bool
+	err            error
+}
+
+type completeSetupDoneMsg struct {
+	targetID string
+	model    string
+	err      error
 }
 
 // New constructs the onboarding dialog at the provider-choice screen.
@@ -193,6 +206,27 @@ func (m Model) contentWidth() int {
 
 func (m Model) Update(msg tea.Msg) (Model, tea.Cmd) {
 	switch msg := msg.(type) {
+	case prepareDoneMsg:
+		m.saving = false
+		if msg.err != nil {
+			m.errMsg = msg.err.Error()
+			m.info = ""
+			return m, nil
+		}
+		if msg.clearVertexKey {
+			m.vertexKey = ""
+		}
+		return m.beginDiscover(msg.id)
+	case completeSetupDoneMsg:
+		m.saving = false
+		if msg.err != nil {
+			m.errMsg = msg.err.Error()
+			m.info = ""
+			return m, nil
+		}
+		m.status = fmt.Sprintf("Connected to %s with model %s.", msg.targetID, msg.model)
+		m.done = true
+		return m, nil
 	case modelsLoadedMsg:
 		return m.handleModelsLoaded(msg), nil
 	case tea.KeyMsg:
@@ -387,13 +421,17 @@ func (m Model) activate() (Model, tea.Cmd) {
 		m.syncInputWidth()
 		return m, nil
 	case screenVertexProject:
-		id, err := m.deps.PrepareVertex(m.ctx, m.vertexKey, strings.TrimSpace(m.input.Value()))
-		if err != nil {
-			m.errMsg = err.Error()
+		if m.saving {
 			return m, nil
 		}
-		m.vertexKey = ""
-		return m.beginDiscover(id)
+		m.saving = true
+		m.errMsg = ""
+		m.info = "Saving provider configuration…"
+		ctx, deps, vKey, proj := m.ctx, m.deps, m.vertexKey, strings.TrimSpace(m.input.Value())
+		return m, func() tea.Msg {
+			id, err := deps.PrepareVertex(ctx, vKey, proj)
+			return prepareDoneMsg{id: id, clearVertexKey: true, err: err}
+		}
 	case screenEnterpriseProject:
 		proj := strings.TrimSpace(m.input.Value())
 		if proj == "" {
@@ -426,18 +464,23 @@ func (m Model) activate() (Model, tea.Cmd) {
 		m.syncInputWidth()
 		return m, nil
 	case screenEnterpriseEngine:
+		if m.saving {
+			return m, nil
+		}
 		eng := strings.TrimSpace(m.input.Value())
 		if eng == "" {
 			m.errMsg = "App / Engine ID is required."
 			return m, nil
 		}
 		m.enterpriseEngine = eng
-		id, err := m.deps.PrepareGeminiEnterprise(m.ctx, m.enterpriseProject, m.enterpriseLocation, eng)
-		if err != nil {
-			m.errMsg = err.Error()
-			return m, nil
+		m.saving = true
+		m.errMsg = ""
+		m.info = "Saving provider configuration…"
+		ctx, deps, proj, loc := m.ctx, m.deps, m.enterpriseProject, m.enterpriseLocation
+		return m, func() tea.Msg {
+			id, err := deps.PrepareGeminiEnterprise(ctx, proj, loc, eng)
+			return prepareDoneMsg{id: id, err: err}
 		}
-		return m.beginDiscover(id)
 	case screenModels:
 		return m.selectModel()
 	case screenManualModel:
@@ -447,18 +490,22 @@ func (m Model) activate() (Model, tea.Cmd) {
 }
 
 func (m Model) submitManualModel() (Model, tea.Cmd) {
+	if m.saving {
+		return m, nil
+	}
 	name := strings.TrimSpace(m.input.Value())
 	if name == "" {
 		m.errMsg = "Model name is required."
 		return m, nil
 	}
-	if err := m.deps.CompleteSetup(m.ctx, m.targetID, name); err != nil {
-		m.errMsg = err.Error()
-		return m, nil
+	m.saving = true
+	m.errMsg = ""
+	m.info = "Completing setup…"
+	ctx, deps, targetID := m.ctx, m.deps, m.targetID
+	return m, func() tea.Msg {
+		err := deps.CompleteSetup(ctx, targetID, name)
+		return completeSetupDoneMsg{targetID: targetID, model: name, err: err}
 	}
-	m.status = fmt.Sprintf("Connected to %s with model %s.", m.targetID, name)
-	m.done = true
-	return m, nil
 }
 
 // vertexKeyInfo explains the Vertex AI sign-in choices on the key step.
@@ -486,33 +533,44 @@ func (m Model) presetKeyInfo() string {
 }
 
 func (m Model) submitAPIKey() (Model, tea.Cmd) {
+	if m.saving {
+		return m, nil
+	}
 	key := strings.TrimSpace(m.input.Value())
-	var id string
-	var err error
-	switch m.choice.kind {
-	case choiceKindGemini:
-		id, err = m.deps.PrepareGemini(m.ctx, key)
-	case choiceKindPreset:
-		id, err = m.deps.PreparePreset(m.ctx, m.choice.presetID, key)
-	default:
+	kind, presetID := m.choice.kind, m.choice.presetID
+	if kind != choiceKindGemini && kind != choiceKindPreset {
 		m.errMsg = "unexpected provider choice"
 		return m, nil
 	}
-	if err != nil {
-		m.errMsg = err.Error()
-		return m, nil
+	m.saving = true
+	m.errMsg = ""
+	m.info = "Saving provider configuration…"
+	ctx, deps := m.ctx, m.deps
+	return m, func() tea.Msg {
+		var id string
+		var err error
+		if kind == choiceKindGemini {
+			id, err = deps.PrepareGemini(ctx, key)
+		} else {
+			id, err = deps.PreparePreset(ctx, presetID, key)
+		}
+		return prepareDoneMsg{id: id, err: err}
 	}
-	return m.beginDiscover(id)
 }
 
 func (m Model) submitCustomKey() (Model, tea.Cmd) {
-	key := strings.TrimSpace(m.input.Value())
-	id, err := m.deps.PrepareCustom(m.ctx, m.customURL, key)
-	if err != nil {
-		m.errMsg = err.Error()
+	if m.saving {
 		return m, nil
 	}
-	return m.beginDiscover(id)
+	key := strings.TrimSpace(m.input.Value())
+	m.saving = true
+	m.errMsg = ""
+	m.info = "Saving provider configuration…"
+	ctx, deps, rawURL := m.ctx, m.deps, m.customURL
+	return m, func() tea.Msg {
+		id, err := deps.PrepareCustom(ctx, rawURL, key)
+		return prepareDoneMsg{id: id, err: err}
+	}
 }
 
 func (m Model) beginDiscover(id string) (Model, tea.Cmd) {
@@ -530,20 +588,21 @@ func (m Model) beginDiscover(id string) (Model, tea.Cmd) {
 }
 
 func (m Model) selectModel() (Model, tea.Cmd) {
-	if m.loading || len(m.models) == 0 {
+	if m.loading || m.saving || len(m.models) == 0 {
 		return m, nil
 	}
 	if m.cursor < 0 || m.cursor >= len(m.models) {
 		return m, nil
 	}
 	model := m.models[m.cursor]
-	if err := m.deps.CompleteSetup(m.ctx, m.targetID, model); err != nil {
-		m.errMsg = err.Error()
-		return m, nil
+	m.saving = true
+	m.errMsg = ""
+	m.info = "Completing setup…"
+	ctx, deps, targetID := m.ctx, m.deps, m.targetID
+	return m, func() tea.Msg {
+		err := deps.CompleteSetup(ctx, targetID, model)
+		return completeSetupDoneMsg{targetID: targetID, model: model, err: err}
 	}
-	m.status = fmt.Sprintf("Connected to %s with model %s.", m.targetID, model)
-	m.done = true
-	return m, nil
 }
 
 func discoverCmd(ctx context.Context, deps Deps, id string) tea.Cmd {

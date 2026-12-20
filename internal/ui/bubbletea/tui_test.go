@@ -527,3 +527,20 @@ func TestNoSuggestionsForPlainText(t *testing.T) {
 		t.Fatal("expected submit for plain text")
 	}
 }
+
+func TestActiveStreamGenConcurrentReadWriteRaceFree(t *testing.T) {
+	t.Parallel()
+	m := newModel(ui.Options{}, quitApp{}, NewTerminal(ui.Options{}))
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := range uint64(500) {
+			m.activeStreamGen.Store(i)
+			m.activeStreamGen.Add(1)
+		}
+	}()
+	for range 500 {
+		_ = m.activeStreamGen.Load()
+	}
+	<-done
+}

@@ -81,7 +81,11 @@ func TestSubmitAPIKeyDiscoversModels(t *testing.T) {
 	m.choice = onboardChoice{kind: choiceKindGemini}
 	m.input.SetValue("secret-key")
 
-	next, cmd := m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	next, prepCmd := m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	if prepCmd == nil {
+		t.Fatal("expected async prepare command")
+	}
+	next, cmd := next.Update(prepCmd())
 	if cmd == nil {
 		t.Fatal("expected discover command")
 	}
@@ -147,7 +151,14 @@ func TestSelectPresetPreparesByID(t *testing.T) {
 		t.Fatalf("screen = %v, want screenAPIKey", m.screen)
 	}
 	m.input.SetValue("sk-test")
-	next, cmd := m.activate()
+	next, prepCmd := m.activate()
+	if prepCmd == nil {
+		t.Fatal("expected async prepare command after preset key")
+	}
+	if deps.presetID != "" {
+		t.Fatalf("PreparePreset ran synchronously in Update (%q)", deps.presetID)
+	}
+	next, cmd := next.Update(prepCmd())
 	if cmd == nil {
 		t.Fatal("expected discover command after preset key")
 	}
@@ -185,7 +196,11 @@ func TestVertexOnboardingKeyThenProject(t *testing.T) {
 				t.Fatalf("screen = %v, want project step", m.screen)
 			}
 			m.input.SetValue(tc.project)
-			next, cmd := m.activate()
+			next, prepCmd := m.activate()
+			if prepCmd == nil {
+				t.Fatal("expected async PrepareVertex cmd")
+			}
+			next, cmd := next.Update(prepCmd())
 			if cmd == nil || next.screen != screenModels {
 				t.Fatalf("screen = %v cmd nil = %v, want discovery", next.screen, cmd == nil)
 			}
@@ -271,7 +286,11 @@ func TestGeminiEnterpriseOnboardingFlow(t *testing.T) {
 			}
 
 			m.input.SetValue(tc.engine)
-			next, cmd := m.activate()
+			next, prepCmd := m.activate()
+			if prepCmd == nil {
+				t.Fatal("expected async PrepareGeminiEnterprise cmd")
+			}
+			next, cmd := next.Update(prepCmd())
 			if cmd == nil || next.screen != screenModels {
 				t.Fatalf("screen=%v cmd nil=%v, want discovery", next.screen, cmd == nil)
 			}
@@ -293,7 +312,11 @@ func TestSelectModelCompletesSetup(t *testing.T) {
 	m.models = deps.models
 	m.loading = false
 
-	next, _ := m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	next, cmd := m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	if cmd == nil {
+		t.Fatal("expected async CompleteSetup cmd")
+	}
+	next, _ = next.Update(cmd())
 	if !next.Done() {
 		t.Fatal("expected dialog done after model selection")
 	}

@@ -216,21 +216,40 @@ export class HotExitScheduler {
     for (const u of updates) {
       this.entries.delete(u.oldKey);
     }
+    const prevInFlights: Promise<void>[] = [];
+    let releaseRenameBarrier = () => {};
+    const renameBarrier = new Promise<void>((resolve) => {
+      releaseRenameBarrier = resolve;
+    });
     for (const u of updates) {
+      if (u.entry.inFlight) {
+        prevInFlights.push(u.entry.inFlight.catch(() => undefined));
+      }
+      // Chain renameBarrier onto entry.inFlight synchronously BEFORE any
+      // queued saveEntryNow can wake up and write under newRel, so
+      // renameRecord(fromRel -> toRel) always runs before later saves to newRel.
+      u.entry.inFlight = renameBarrier;
       u.entry.snap = { ...u.entry.snap, relPath: u.newRel };
       this.entries.set(u.newKey, u.entry);
     }
-    for (const u of updates) {
-      while (u.entry.inFlight) {
-        await u.entry.inFlight.catch(() => undefined);
+    try {
+      if (prevInFlights.length > 0) {
+        await Promise.all(prevInFlights);
       }
-    }
-    if (this.deps.renameRecord) {
-      try {
-        await this.deps.renameRecord(wsKey, fromRel, toRel);
-      } catch {
-        // Non-fatal: next debounced save writes under the new path.
+      if (this.deps.renameRecord) {
+        try {
+          await this.deps.renameRecord(wsKey, fromRel, toRel);
+        } catch {
+          // Non-fatal: next debounced save writes under the new path.
+        }
       }
+    } finally {
+      for (const u of updates) {
+        if (u.entry.inFlight === renameBarrier) {
+          u.entry.inFlight = null;
+        }
+      }
+      releaseRenameBarrier();
     }
   }
 

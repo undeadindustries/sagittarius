@@ -80,8 +80,16 @@ type Model struct {
 	pickTitle   string
 	pickOptions []pickOption
 
+	saving bool
 	errMsg string
 	info   string
+}
+
+type modelSettingWriteMsg struct {
+	info            string
+	setStatus       bool
+	returnToSetting bool
+	err             error
 }
 
 // settingsMenu returns the ordered per-model settings rows.
@@ -143,6 +151,26 @@ func (m Model) SetTheme(th theme.Theme) Model {
 
 // Update advances the settings editor for one message.
 func (m Model) Update(msg tea.Msg) (Model, tea.Cmd) {
+	if w, ok := msg.(modelSettingWriteMsg); ok {
+		m.saving = false
+		if w.err != nil {
+			m.errMsg = w.err.Error()
+			m.info = ""
+			return m, nil
+		}
+		m.reloadValues()
+		m.info = w.info
+		m.errMsg = ""
+		if w.setStatus {
+			m.status = w.info
+		}
+		if w.returnToSetting {
+			m.screen = screenSetting
+			m.cursor = 0
+			m.input.Blur()
+		}
+		return m, nil
+	}
 	if _, ok := msg.(scopedialog.ScopeChangedMsg); ok {
 		m.reloadValues()
 		return m, nil
@@ -284,36 +312,42 @@ func (m Model) openReasoningPicker() (Model, tea.Cmd) {
 }
 
 func (m Model) selectPickOption() (Model, tea.Cmd) {
-	if m.cursor < 0 || m.cursor >= len(m.pickOptions) {
+	if m.saving || m.cursor < 0 || m.cursor >= len(m.pickOptions) {
 		return m, nil
 	}
 	opt := m.pickOptions[m.cursor]
 	scope := m.scopeSel.EffectiveScope()
 	switch opt.value {
 	case pickInheritValue:
-		if err := m.deps.ClearModelSetting(m.ctx, m.targetProvider, m.targetModel, m.pickKey, scope); err != nil {
-			m.errMsg = err.Error()
-			return m, nil
+		m.saving = true
+		m.info = "Saving…"
+		m.errMsg = ""
+		ctx, deps, prov, model, key := m.ctx, m.deps, m.targetProvider, m.targetModel, m.pickKey
+		return m, func() tea.Msg {
+			err := deps.ClearModelSetting(ctx, prov, model, key, scope)
+			return modelSettingWriteMsg{
+				info:            fmt.Sprintf("%s → default (inherit)", key),
+				setStatus:       true,
+				returnToSetting: true,
+				err:             err,
+			}
 		}
-		m.reloadValues()
-		m.info = fmt.Sprintf("%s → default (inherit)", m.pickKey)
-		m.status = m.info
-		m.screen = screenSetting
-		m.cursor = 0
-		return m, nil
 	case pickCustomValue:
 		return m.openEditField(settingItem{label: "reasoningEffort (unverified)", key: "reasoningEffort"})
 	default:
-		if err := m.deps.SetModelSetting(m.ctx, m.targetProvider, m.targetModel, m.pickKey, opt.value, scope); err != nil {
-			m.errMsg = err.Error()
-			return m, nil
+		m.saving = true
+		m.info = "Saving…"
+		m.errMsg = ""
+		ctx, deps, prov, model, key, val := m.ctx, m.deps, m.targetProvider, m.targetModel, m.pickKey, opt.value
+		return m, func() tea.Msg {
+			err := deps.SetModelSetting(ctx, prov, model, key, val, scope)
+			return modelSettingWriteMsg{
+				info:            fmt.Sprintf("%s → %s", key, val),
+				setStatus:       true,
+				returnToSetting: true,
+				err:             err,
+			}
 		}
-		m.reloadValues()
-		m.info = fmt.Sprintf("%s → %s", m.pickKey, opt.value)
-		m.status = m.info
-		m.screen = screenSetting
-		m.cursor = 0
-		return m, nil
 	}
 }
 
@@ -343,36 +377,44 @@ func (m Model) handleEditFieldKey(key tea.KeyMsg) (Model, tea.Cmd) {
 }
 
 func (m Model) commitEditField() (Model, tea.Cmd) {
-	value := m.input.Value()
-	if err := m.deps.SetModelSetting(m.ctx, m.targetProvider, m.targetModel, m.editKey, value, m.scopeSel.EffectiveScope()); err != nil {
-		m.errMsg = err.Error()
+	if m.saving {
 		return m, nil
 	}
-	m.reloadValues()
-	m.info = fmt.Sprintf("%s → %s", m.editKey, value)
-	m.status = m.info
-	m.screen = screenSetting
-	m.cursor = 0
-	m.input.Blur()
-	return m, nil
+	value := m.input.Value()
+	m.saving = true
+	m.info = "Saving…"
+	m.errMsg = ""
+	ctx, deps, prov, model, key, scope := m.ctx, m.deps, m.targetProvider, m.targetModel, m.editKey, m.scopeSel.EffectiveScope()
+	return m, func() tea.Msg {
+		err := deps.SetModelSetting(ctx, prov, model, key, value, scope)
+		return modelSettingWriteMsg{
+			info:            fmt.Sprintf("%s → %s", key, value),
+			setStatus:       true,
+			returnToSetting: true,
+			err:             err,
+		}
+	}
 }
 
 func (m Model) clearCurrentSetting() (Model, tea.Cmd) {
-	if m.cursor < 0 || m.cursor >= len(m.settingItems) {
+	if m.saving || m.cursor < 0 || m.cursor >= len(m.settingItems) {
 		return m, nil
 	}
 	item := m.settingItems[m.cursor]
 	if item.key == "back" {
 		return m, nil
 	}
-	if err := m.deps.ClearModelSetting(m.ctx, m.targetProvider, m.targetModel, item.key, m.scopeSel.EffectiveScope()); err != nil {
-		m.errMsg = err.Error()
-		return m, nil
-	}
-	m.reloadValues()
-	m.info = fmt.Sprintf("%s reset to default.", item.key)
+	m.saving = true
+	m.info = "Resetting…"
 	m.errMsg = ""
-	return m, nil
+	ctx, deps, prov, model, key, scope := m.ctx, m.deps, m.targetProvider, m.targetModel, item.key, m.scopeSel.EffectiveScope()
+	return m, func() tea.Msg {
+		err := deps.ClearModelSetting(ctx, prov, model, key, scope)
+		return modelSettingWriteMsg{
+			info: fmt.Sprintf("%s reset to default.", key),
+			err:  err,
+		}
+	}
 }
 
 // reloadValues re-reads the target model's values for the selected scope, plus

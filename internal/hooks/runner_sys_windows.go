@@ -3,19 +3,18 @@
 package hooks
 
 import (
-	"context"
 	"os/exec"
 	"syscall"
 )
 
-func newHookCommand(ctx context.Context, cmdStr string) *exec.Cmd {
+func hookShellCommand(cmdStr string) (string, []string) {
 	// Prefer a POSIX sh (e.g. Git Bash) when present on PATH so POSIX hook
 	// commands work identically across OSes; fall back to cmd.exe on native
 	// Windows hosts without sh.
 	if shPath, err := exec.LookPath("sh"); err == nil {
-		return exec.CommandContext(ctx, shPath, "-c", cmdStr)
+		return shPath, []string{"-c", cmdStr}
 	}
-	return exec.CommandContext(ctx, "cmd.exe", "/C", cmdStr)
+	return "cmd.exe", []string{"/C", cmdStr}
 }
 
 func setSysProcAttr(cmd *exec.Cmd) {

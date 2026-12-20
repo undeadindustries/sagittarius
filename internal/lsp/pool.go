@@ -22,6 +22,7 @@ type PoolOptions struct {
 // Pool manages a collection of LSP clients, keyed by root directory and command.
 type Pool struct {
 	mu           sync.Mutex
+	closed       bool
 	closeWg      sync.WaitGroup
 	clients      map[string]*poolEntry
 	env          []string
@@ -79,6 +80,10 @@ func (p *Pool) GetOrCreate(ctx context.Context, rootDir string, spec *diagnostic
 	key := fmt.Sprintf("%s:%s", spec.Command, rootDir)
 
 	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		return nil, ErrServerClosed
+	}
 	if entry, ok := p.clients[key]; ok {
 		entry.last = time.Now()
 		p.mu.Unlock()
@@ -93,6 +98,10 @@ func (p *Pool) GetOrCreate(ctx context.Context, rootDir string, spec *diagnostic
 		// Evict a dead or failed pooled server so the next attempt respawns cleanly.
 		var evicted *Client
 		p.mu.Lock()
+		if p.closed {
+			p.mu.Unlock()
+			return nil, ErrServerClosed
+		}
 		if p.clients[key] == entry {
 			delete(p.clients, key)
 			evicted = entry.client
@@ -129,9 +138,19 @@ func (p *Pool) GetOrCreate(ctx context.Context, rootDir string, spec *diagnostic
 			delete(p.clients, key)
 		}
 		p.mu.Unlock()
+		return nil, err
 	}
 
-	return client, err
+	p.mu.Lock()
+	if p.closed {
+		delete(p.clients, key)
+		p.mu.Unlock()
+		_ = client.Close()
+		return nil, ErrServerClosed
+	}
+	p.mu.Unlock()
+
+	return client, nil
 }
 
 // evictOldestReadyLocked closes and removes the least-recently-used client
@@ -170,6 +189,11 @@ func (p *Pool) evictOldestReadyLocked() {
 // Close shuts down all managed clients and waits for in-flight shutdowns to finish.
 func (p *Pool) Close() {
 	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		return
+	}
+	p.closed = true
 	entries := make([]*poolEntry, 0, len(p.clients))
 	for k, entry := range p.clients {
 		entries = append(entries, entry)

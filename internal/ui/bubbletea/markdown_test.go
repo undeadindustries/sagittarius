@@ -254,6 +254,16 @@ func TestSplitTableRow_PreservesPipesInCodeSpans(t *testing.T) {
 			line: `| a \| b | c |`,
 			want: []string{"a | b", "c"},
 		},
+		{
+			name: "escaped backtick does not open code span",
+			line: "| \\` | backtick |",
+			want: []string{"\\`", "backtick"},
+		},
+		{
+			name: "unmatched literal backtick does not swallow columns",
+			line: "| char ` | desc |",
+			want: []string{"char `", "desc"},
+		},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {

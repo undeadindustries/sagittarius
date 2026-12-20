@@ -44,6 +44,42 @@ func NewRESTClient(httpClient *http.Client, baseURL string) *RESTClient {
 	}
 }
 
+// validateSpaceResource validates a Google Chat space resource name
+// ("spaces/<id>") and rejects traversal, query/fragment injection, or extra
+// path segments.
+func validateSpaceResource(space string) (string, error) {
+	clean := strings.TrimPrefix(strings.TrimSpace(space), "/")
+	parts := strings.Split(clean, "/")
+	if len(parts) != 2 || parts[0] != "spaces" || !isValidResourceSegment(parts[1]) {
+		return "", fmt.Errorf("invalid space resource name %q", space)
+	}
+	return "spaces/" + url.PathEscape(parts[1]), nil
+}
+
+// validateMessageResource validates a Google Chat message resource name
+// ("spaces/<spaceID>/messages/<messageID>").
+func validateMessageResource(name string) (string, error) {
+	clean := strings.TrimPrefix(strings.TrimSpace(name), "/")
+	parts := strings.Split(clean, "/")
+	if len(parts) != 4 || parts[0] != "spaces" || parts[2] != "messages" ||
+		!isValidResourceSegment(parts[1]) || !isValidResourceSegment(parts[3]) {
+		return "", fmt.Errorf("invalid message resource name %q", name)
+	}
+	return "spaces/" + url.PathEscape(parts[1]) + "/messages/" + url.PathEscape(parts[3]), nil
+}
+
+func isValidResourceSegment(seg string) bool {
+	if seg == "" || seg == "." || seg == ".." {
+		return false
+	}
+	for _, r := range seg {
+		if r <= 0x20 || r == '/' || r == '\\' || r == '?' || r == '#' || r == '%' {
+			return false
+		}
+	}
+	return true
+}
+
 // CreateMessage creates a new message in the specified space (e.g. "spaces/AAAA...").
 func (c *RESTClient) CreateMessage(ctx context.Context, space string, msg *Message) (*Message, error) {
 	if space == "" {
@@ -53,8 +89,11 @@ func (c *RESTClient) CreateMessage(ctx context.Context, space string, msg *Messa
 		return nil, fmt.Errorf("create message: msg is required")
 	}
 
-	space = strings.TrimPrefix(space, "/")
-	targetURL := fmt.Sprintf("%s/%s/messages", c.baseURL, space)
+	safeSpace, err := validateSpaceResource(space)
+	if err != nil {
+		return nil, fmt.Errorf("create message: %w", err)
+	}
+	targetURL := fmt.Sprintf("%s/%s/messages", c.baseURL, safeSpace)
 
 	u, err := url.Parse(targetURL)
 	if err != nil {
@@ -114,8 +153,11 @@ func (c *RESTClient) PatchMessage(ctx context.Context, name string, msg *Message
 		return nil, fmt.Errorf("patch message: msg is required")
 	}
 
-	name = strings.TrimPrefix(name, "/")
-	targetURL := fmt.Sprintf("%s/%s", c.baseURL, name)
+	safeName, err := validateMessageResource(name)
+	if err != nil {
+		return nil, fmt.Errorf("patch message: %w", err)
+	}
+	targetURL := fmt.Sprintf("%s/%s", c.baseURL, safeName)
 
 	u, err := url.Parse(targetURL)
 	if err != nil {
@@ -167,8 +209,11 @@ func (c *RESTClient) DeleteMessage(ctx context.Context, name string) error {
 		return fmt.Errorf("delete message: name is required")
 	}
 
-	name = strings.TrimPrefix(name, "/")
-	targetURL := fmt.Sprintf("%s/%s", c.baseURL, name)
+	safeName, err := validateMessageResource(name)
+	if err != nil {
+		return fmt.Errorf("delete message: %w", err)
+	}
+	targetURL := fmt.Sprintf("%s/%s", c.baseURL, safeName)
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodDelete, targetURL, nil)
 	if err != nil {

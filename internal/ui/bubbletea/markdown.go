@@ -225,9 +225,7 @@ func isTableSeparator(line string) ([]colAlign, bool) {
 // backtick code spans and trims cell contents.
 func splitTableRow(line string) []string {
 	line = strings.TrimSpace(line)
-	if strings.HasPrefix(line, "|") {
-		line = line[1:]
-	}
+	line = strings.TrimPrefix(line, "|")
 	// Trim a trailing unescaped pipe.
 	if strings.HasSuffix(line, "|") && !hasOddTrailingBackslashes(line[:len(line)-1]) {
 		line = line[:len(line)-1]
@@ -240,6 +238,21 @@ func splitTableRow(line string) []string {
 	n := len(line)
 	for i := 0; i < n; {
 		ch := line[i]
+		if ch == '\\' && i+1 < n {
+			next := line[i+1]
+			if next == '|' {
+				// GFM treats \| as a literal pipe both inside and outside code spans.
+				cur.WriteByte('|')
+				i += 2
+				continue
+			}
+			if next == '`' && codeTicks == 0 {
+				// Escaped backtick outside a code span does not open one.
+				cur.WriteString(line[i : i+2])
+				i += 2
+				continue
+			}
+		}
 		if ch == '`' {
 			j := i
 			for j < n && line[j] == '`' {
@@ -248,17 +261,15 @@ func splitTableRow(line string) []string {
 			run := j - i
 			cur.WriteString(line[i:j])
 			if codeTicks == 0 {
-				codeTicks = run
+				// Only enter a code span if a matching closing backtick run of
+				// exact length `run` exists later in the line (CommonMark rule).
+				if hasMatchingBacktickRun(line[j:], run) {
+					codeTicks = run
+				}
 			} else if run == codeTicks {
 				codeTicks = 0
 			}
 			i = j
-			continue
-		}
-		if ch == '\\' && i+1 < n && line[i+1] == '|' {
-			// GFM treats \| as a literal pipe both inside and outside code spans.
-			cur.WriteByte('|')
-			i += 2
 			continue
 		}
 		if ch == '|' && codeTicks == 0 {
@@ -272,6 +283,25 @@ func splitTableRow(line string) []string {
 	}
 	cells = append(cells, strings.TrimSpace(cur.String()))
 	return cells
+}
+
+func hasMatchingBacktickRun(rest string, want int) bool {
+	n := len(rest)
+	for i := 0; i < n; {
+		if rest[i] != '`' {
+			i++
+			continue
+		}
+		j := i
+		for j < n && rest[j] == '`' {
+			j++
+		}
+		if j-i == want {
+			return true
+		}
+		i = j
+	}
+	return false
 }
 
 func hasOddTrailingBackslashes(s string) bool {

@@ -94,11 +94,16 @@ type notifyMsg struct {
 
 type responseMsg struct {
 	JSONRPC string           `json:"jsonrpc"`
-	ID      int64            `json:"id"`
+	ID      json.RawMessage  `json:"id,omitempty"`
 	Result  json.RawMessage  `json:"result,omitempty"`
 	Error   *json.RawMessage `json:"error,omitempty"`
 	Method  string           `json:"method,omitempty"`
 	Params  json.RawMessage  `json:"params,omitempty"`
+}
+
+func hasJSONRPCID(raw json.RawMessage) bool {
+	trimmed := strings.TrimSpace(string(raw))
+	return trimmed != "" && trimmed != "null"
 }
 
 type diagParam struct {
@@ -121,7 +126,11 @@ func resolveInEnvPATH(command string, env []string) string {
 	}
 	var pathEnv string
 	for _, entry := range env {
-		if after, ok := strings.CutPrefix(entry, "PATH="); ok {
+		if runtime.GOOS == "windows" {
+			if len(entry) >= 5 && strings.EqualFold(entry[:5], "PATH=") {
+				pathEnv = entry[5:]
+			}
+		} else if after, ok := strings.CutPrefix(entry, "PATH="); ok {
 			pathEnv = after
 		}
 	}
@@ -131,7 +140,11 @@ func resolveInEnvPATH(command string, env []string) string {
 		}
 		candidates := []string{filepath.Join(dir, command)}
 		if runtime.GOOS == "windows" && filepath.Ext(command) == "" {
-			candidates = append(candidates, filepath.Join(dir, command+".exe"))
+			candidates = append(candidates,
+				filepath.Join(dir, command+".exe"),
+				filepath.Join(dir, command+".cmd"),
+				filepath.Join(dir, command+".bat"),
+			)
 		}
 		for _, candidate := range candidates {
 			info, err := os.Stat(candidate)
@@ -376,15 +389,15 @@ func (c *Client) notify(method string, params any) error {
 	return c.writeFrame(b)
 }
 
-func (c *Client) replyServerRequest(id int64, method string) {
+func (c *Client) replyServerRequest(id json.RawMessage, method string) {
 	var result any
 	if method == "workspace/configuration" {
 		result = []any{}
 	}
 	payload, err := json.Marshal(struct {
-		JSONRPC string `json:"jsonrpc"`
-		ID      int64  `json:"id"`
-		Result  any    `json:"result"`
+		JSONRPC string          `json:"jsonrpc"`
+		ID      json.RawMessage `json:"id"`
+		Result  any             `json:"result"`
 	}{
 		JSONRPC: "2.0",
 		ID:      id,
@@ -418,23 +431,26 @@ func (c *Client) readLoop() {
 			continue
 		}
 
-		if res.ID != 0 && res.Method != "" {
+		if hasJSONRPCID(res.ID) && res.Method != "" {
 			// Server-to-client request (e.g. workspace/configuration,
 			// client/registerCapability): reply asynchronously so readLoop
 			// cannot deadlock if stdin fills and the server never hangs.
 			go c.replyServerRequest(res.ID, res.Method)
-		} else if res.ID != 0 {
-			c.mu.Lock()
-			ch, ok := c.pending[res.ID]
-			c.mu.Unlock()
-			if ok {
-				// Non-blocking: the channel is buffered (size 1) so the
-				// first response always lands. A duplicate/late response
-				// for an id whose caller already gave up must never block
-				// the read loop while holding no lock.
-				select {
-				case ch <- &res:
-				default:
+		} else if hasJSONRPCID(res.ID) {
+			var respID int64
+			if err := json.Unmarshal(res.ID, &respID); err == nil {
+				c.mu.Lock()
+				ch, ok := c.pending[respID]
+				c.mu.Unlock()
+				if ok {
+					// Non-blocking: the channel is buffered (size 1) so the
+					// first response always lands. A duplicate/late response
+					// for an id whose caller already gave up must never block
+					// the read loop while holding no lock.
+					select {
+					case ch <- &res:
+					default:
+					}
 				}
 			}
 		} else if res.Method == "textDocument/publishDiagnostics" {

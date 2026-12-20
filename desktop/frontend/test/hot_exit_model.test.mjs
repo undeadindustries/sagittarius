@@ -306,3 +306,67 @@ test("remapPaths awaits in-flight save before calling renameRecord", async () =>
   await remapPromise;
   assert.deepEqual(events, ["save-start:a.ts", "save-end:a.ts", "rename:a.ts->b.ts"]);
 });
+
+test("remapPaths orders renameRecord before queued v2 save so stale v1 cannot overwrite v2", async () => {
+  const clock = createFakeClock();
+  const events = [];
+  let releaseFirstSave = () => {};
+  let saveCalls = 0;
+  const sched = new HotExitScheduler({
+    debounceMs: 100,
+    maxWaitMs: 500,
+    setTimer: clock.setTimer,
+    clearTimer: clock.clearTimer,
+    saveRecord: async (rec) => {
+      saveCalls++;
+      events.push(`save-start:${rec.relPath}:${rec.text}`);
+      if (saveCalls === 1) {
+        await new Promise((resolve) => {
+          releaseFirstSave = resolve;
+        });
+      }
+      events.push(`save-end:${rec.relPath}:${rec.text}`);
+    },
+    deleteRecord: async () => {},
+    renameRecord: async (_ws, fromRel, toRel) => {
+      events.push(`rename:${fromRel}->${toRel}`);
+    },
+  });
+
+  sched.markDirty({
+    wsKey: "/repo",
+    root: "/repo",
+    relPath: "a.ts",
+    text: "v1",
+    eol: "lf",
+    bom: false,
+    baseHash: "h1",
+    baseMtimeNano: 1,
+  });
+  await clock.advance(100);
+  assert.deepEqual(events, ["save-start:a.ts:v1"]);
+
+  // Queue a second save ("v2") while save 1 is still in flight.
+  sched.markDirty({
+    wsKey: "/repo",
+    root: "/repo",
+    relPath: "a.ts",
+    text: "v2",
+    eol: "lf",
+    bom: false,
+    baseHash: "h1",
+    baseMtimeNano: 1,
+  });
+  const flushPromise = sched.flushAll();
+  const remapPromise = sched.remapPaths("/repo", "a.ts", "b.ts");
+
+  releaseFirstSave();
+  await Promise.all([flushPromise, remapPromise]);
+  assert.deepEqual(events, [
+    "save-start:a.ts:v1",
+    "save-end:a.ts:v1",
+    "rename:a.ts->b.ts",
+    "save-start:b.ts:v2",
+    "save-end:b.ts:v2",
+  ]);
+});

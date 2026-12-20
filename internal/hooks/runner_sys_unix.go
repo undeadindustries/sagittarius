@@ -3,13 +3,12 @@
 package hooks
 
 import (
-	"context"
 	"os/exec"
 	"syscall"
 )
 
-func newHookCommand(ctx context.Context, cmdStr string) *exec.Cmd {
-	return exec.CommandContext(ctx, "sh", "-c", cmdStr)
+func hookShellCommand(cmdStr string) (string, []string) {
+	return "sh", []string{"-c", cmdStr}
 }
 
 func setSysProcAttr(cmd *exec.Cmd) {

@@ -802,3 +802,34 @@ func TestGoogleChatUI_RenderStreamToolConfirmNoPanic(t *testing.T) {
 		t.Fatalf("timed out waiting for ConfirmDeny")
 	}
 }
+
+func TestGoogleChatUI_CardClickedDeduplicated(t *testing.T) {
+	t.Parallel()
+	fakeClient := gcapi.NewFakeClient()
+	fakeSub := gcapi.NewFakeSubscriber()
+	u := New(Config{
+		SpaceID:         "spaces/DM123",
+		AuthorizedUsers: []string{"users/user1"},
+		Client:          fakeClient,
+		Subscriber:      fakeSub,
+	})
+
+	ev := &gcapi.Event{
+		Type:      gcapi.EventCardClicked,
+		EventTime: "2026-12-20T01:00:00Z",
+		Space:     &gcapi.Space{Name: "spaces/DM123", SingleUserBotDm: true},
+		User:      &gcapi.User{Name: "users/user1"},
+		Message:   &gcapi.Message{Name: "spaces/DM123/messages/msg-1"},
+		Action:    &gcapi.FormAction{ActionMethodName: "confirm_tool"},
+	}
+	key := cardClickDedupeKey(ev)
+	if key == "" {
+		t.Fatal("expected non-empty cardClickDedupeKey")
+	}
+	if u.cfg.Deduplicator.SeenOrAdd(key) {
+		t.Fatal("first card click should not be seen")
+	}
+	if !u.cfg.Deduplicator.SeenOrAdd(key) {
+		t.Fatal("duplicate card click should be deduplicated")
+	}
+}
