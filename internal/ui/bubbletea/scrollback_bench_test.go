@@ -34,9 +34,23 @@ func TestRenderScrollbackLinesCacheInvalidation(t *testing.T) {
 
 	// Theme change invalidates and re-renders.
 	m.th = theme.Greyscale()
-	_ = m.renderScrollbackLines(40)
+	afterTheme := m.renderScrollbackLines(40)
 	if m.blocks[1].cachedTheme != m.th.Name {
 		t.Fatalf("cachedTheme = %q after theme switch, want %q", m.blocks[1].cachedTheme, m.th.Name)
+	}
+	if len(afterTheme) == 0 {
+		t.Fatal("expected non-empty rendered lines after theme switch")
+	}
+
+	// Text mutation invalidates and produces updated rendered lines.
+	m.blocks[1].text = "updated content\nsecond line"
+	afterText := m.renderScrollbackLines(40)
+	joined := make([]string, len(afterText))
+	for i, l := range afterText {
+		joined[i] = stripANSI(l.text)
+	}
+	if !strings.Contains(strings.Join(joined, "\n"), "second line") {
+		t.Fatalf("rendered lines did not reflect text mutation: %q", strings.Join(joined, "\n"))
 	}
 }
 

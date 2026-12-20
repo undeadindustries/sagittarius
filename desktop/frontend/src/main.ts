@@ -12,20 +12,29 @@ function boot(): void {
 
   const loadDialogs = (): Promise<DialogController> => {
     if (!dialogsPromise) {
-      dialogsPromise = import("./dialogs.ts").then(({ DialogController: Ctor }) => {
-        const ctrl = new Ctor();
-        if (workspace) {
-          ctrl.bindWorkspace(workspace);
-        }
-        return ctrl;
-      });
+      dialogsPromise = import("./dialogs.ts")
+        .then(({ DialogController: Ctor }) => {
+          const ctrl = new Ctor();
+          if (workspace) {
+            ctrl.bindWorkspace(workspace);
+          }
+          return ctrl;
+        })
+        .catch((err: unknown) => {
+          dialogsPromise = null;
+          throw err;
+        });
     }
     return dialogsPromise;
   };
 
   workspace = new WorkspaceController(rootEl, {
     openDialog: (name) => {
-      void loadDialogs().then((ctrl) => ctrl.open(name));
+      void loadDialogs()
+        .then((ctrl) => ctrl.open(name))
+        .catch((err: unknown) => {
+          console.error(`failed to load dialog "${name}":`, err);
+        });
     },
   });
 

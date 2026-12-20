@@ -1514,6 +1514,8 @@ function markdownBlockKey(block: MarkdownBlock): string {
   }
 }
 
+const renderedMarkdownText = new WeakMap<HTMLElement, string>();
+
 export function renderMarkdownInto(
   container: HTMLElement,
   markdown: string,
@@ -1525,9 +1527,8 @@ export function renderMarkdownInto(
     container.appendChild(renderMarkdownBlock(block, onCopy));
   }
   renderedBlockKeys.set(container, blocks.map(markdownBlockKey));
+  renderedMarkdownText.set(container, markdown);
 }
-
-const renderedMarkdownText = new WeakMap<HTMLElement, string>();
 
 /**
  * Incrementally patches parsed markdown blocks inside `container`, preserving

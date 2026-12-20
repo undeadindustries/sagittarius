@@ -2785,8 +2785,12 @@ func (m *model) handleStreamGen(gen uint64, ev ui.StreamEvent) (tea.Model, tea.C
 		// the thoughts so far. The buffer is cleared when the model stops
 		// reasoning for a step — at the first tool start or answer-text delta
 		// (see startToolCard/addResponseDelta) — and again at StreamDone.
+		wasVisible := m.thinkingBoxVisible()
 		m.thinking += ev.Text
-		m.setWorkingLabel(m.busyLabel())
+		nextLabel := m.busyLabel()
+		if nextLabel != m.workingLabel || m.thinkingBoxVisible() != wasVisible {
+			m.setWorkingLabel(nextLabel)
+		}
 	case ui.StreamInfo:
 		m.addBlock(roleInfo, ev.Text)
 	case ui.StreamThinkingBudget:

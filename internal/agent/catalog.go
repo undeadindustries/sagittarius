@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"sync"
 
 	"github.com/undeadindustries/sagittarius/internal/bgproc"
 	"github.com/undeadindustries/sagittarius/internal/config"
@@ -16,28 +17,29 @@ import (
 
 // Catalog assembles built-in, MCP, and skill tools into one registry.
 type Catalog struct {
-	ws                 *tools.Workspace
-	mcp                *mcp.Manager
-	skills             *skills.Manager
-	extensions         *extensions.Loader
-	settings           *config.Settings
-	bgMgr              *bgproc.Manager
-	allowFix           bool
-	researchSubagents  bool
-	codingSubagents    bool
-	editEnabled        bool
-	symbolsEnabled     bool
-	symbolsPreferGopls bool
-	webSearchEnabled   bool
-	webFetchEnabled    bool
-	webDirectFetch     bool
-	webMaxFetchBytes   int
-	webUtilityClient   *provider.GeminiUtilityClient
-	spillDir           string
-	scriptToolEnabled  bool
-	scratchpadEnabled  bool
-	skillsEnabled      bool
-	isolated           bool
+	ws                   *tools.Workspace
+	mcp                  *mcp.Manager
+	skills               *skills.Manager
+	extensions           *extensions.Loader
+	settings             *config.Settings
+	bgMgr                *bgproc.Manager
+	allowFix             bool
+	researchSubagents    bool
+	codingSubagents      bool
+	editEnabled          bool
+	symbolsEnabled       bool
+	symbolsPreferGopls   bool
+	webSearchEnabled     bool
+	webFetchEnabled      bool
+	webDirectFetch       bool
+	webMaxFetchBytes     int
+	webUtilityClientOnce sync.Once
+	webUtilityClient     *provider.GeminiUtilityClient
+	spillDir             string
+	scriptToolEnabled    bool
+	scratchpadEnabled    bool
+	skillsEnabled        bool
+	isolated             bool
 }
 
 // CatalogConfig configures tool catalog assembly.
@@ -111,20 +113,6 @@ func NewCatalog(cfg CatalogConfig) (*Catalog, error) {
 	if cfg.Extensions == nil {
 		cfg.Extensions = extensions.NewLoader()
 	}
-	var webUtilityClient *provider.GeminiUtilityClient
-	if cfg.WebSearchEnabled || cfg.WebFetchEnabled {
-		// A missing Gemini key is an expected configuration, not a failure: the
-		// registry skips google_web_search when the client is nil and web_fetch
-		// falls back to its key-free Go HTTP path. Log at debug so the reason is
-		// still recoverable when a user asks why search is absent.
-		client, err := provider.NewWebUtilityClient(context.Background(), cfg.Settings,
-			config.WebUtilityModel(cfg.Settings, nil))
-		if err != nil {
-			slog.Debug("web tools: gemini utility client unavailable", "error", err)
-		} else {
-			webUtilityClient = client
-		}
-	}
 	directFetch := config.WebDirectFetch(cfg.Settings, nil)
 	skillsEnabled := config.SkillsEnabled(cfg.Settings, nil)
 	if cfg.SkillsEnabled != nil {
@@ -149,7 +137,6 @@ func NewCatalog(cfg CatalogConfig) (*Catalog, error) {
 		webFetchEnabled:    cfg.WebFetchEnabled,
 		webDirectFetch:     directFetch,
 		webMaxFetchBytes:   config.WebMaxFetchBytes(cfg.Settings, nil, directFetch),
-		webUtilityClient:   webUtilityClient,
 		spillDir:           cfg.SpillDir,
 		scriptToolEnabled:  cfg.ScriptToolEnabled,
 		scratchpadEnabled:  cfg.ScratchpadEnabled,
@@ -249,6 +236,22 @@ func (c *Catalog) applyToggles(t builtinToggles) {
 	c.skills.SetEnabled(t.skillsEnabled)
 }
 
+func (c *Catalog) getWebUtilityClient() *provider.GeminiUtilityClient {
+	if !c.webSearchEnabled && !c.webFetchEnabled {
+		return nil
+	}
+	c.webUtilityClientOnce.Do(func() {
+		client, err := provider.NewWebUtilityClient(context.Background(), c.settings,
+			config.WebUtilityModel(c.settings, nil))
+		if err != nil {
+			slog.Debug("web tools: gemini utility client unavailable", "error", err)
+			return
+		}
+		c.webUtilityClient = client
+	})
+	return c.webUtilityClient
+}
+
 // BuildRegistry assembles the current registry without reconnecting MCP servers.
 // Built-in tool toggles come from the fields RefreshBuiltinToggles maintains, so
 // a /settings change takes effect on the next rebuild without a restart.
@@ -261,7 +264,7 @@ func (c *Catalog) BuildRegistry() *tools.Registry {
 		tools.WithWebTools(
 			c.webSearchEnabled,
 			c.webFetchEnabled,
-			c.webUtilityClient,
+			c.getWebUtilityClient(),
 			c.webDirectFetch,
 			c.webMaxFetchBytes,
 		),

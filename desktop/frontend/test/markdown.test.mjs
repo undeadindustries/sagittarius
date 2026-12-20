@@ -5,6 +5,7 @@ import {
   parseMarkdownBlocks,
   patchMarkdownInto,
   renderMarkdownBlock,
+  renderMarkdownInto,
   renderMathInProse,
 } from "../src/markdown.ts";
 
@@ -242,4 +243,21 @@ test("renderMathInProse preserves UNC paths, Windows path segments, and balanced
   );
   // Standalone LaTeX math and glyphs outside paths still render.
   assert.equal(renderMathInProse("A \\rightarrow B and $x^2 + y^2$"), "A → B and x² + y²");
+});
+
+test("patchMarkdownInto stays coherent with renderMarkdownInto cache updates", (t) => {
+  installFakeDom(t);
+  const container = new FakeElement("div");
+  patchMarkdownInto(container, "Alpha", () => {});
+  assert.equal(container.textContent, "Alpha");
+  // Same text hits WeakMap fast path without replacing child node.
+  const firstChild = container.childNodes[0];
+  patchMarkdownInto(container, "Alpha", () => {});
+  assert.equal(container.childNodes[0], firstChild);
+  // Interleaving renderMarkdownInto must update renderedMarkdownText so patching
+  // back to "Alpha" does not leave "Beta" stuck in the DOM.
+  renderMarkdownInto(container, "Beta", () => {});
+  assert.equal(container.textContent, "Beta");
+  patchMarkdownInto(container, "Alpha", () => {});
+  assert.equal(container.textContent, "Alpha");
 });
