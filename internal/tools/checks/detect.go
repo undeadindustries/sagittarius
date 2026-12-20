@@ -34,6 +34,10 @@ type Check struct {
 	// FailOnOutput marks checks whose exit code is 0 even on findings (e.g.
 	// `gofmt -l`); the runner treats non-empty output as a failure.
 	FailOnOutput bool
+	// Advisory marks style-only checks whose failure is still reported in the
+	// check list (`ok: false`, `advisory: true`) without flipping `all_ok` to
+	// false on read-only verification runs.
+	Advisory bool
 }
 
 // Plan is the ordered set of checks for a detected stack. Stack is empty when
@@ -205,7 +209,7 @@ func pythonPlan(fix bool) Plan {
 	if fix {
 		lint = Check{Name: "lint", Command: "ruff", Args: []string{"check", "--fix", "."}, FileScoped: true, Extensions: ruffExtensions, Mutates: true}
 	}
-	format := Check{Name: "format", Command: "ruff", Args: []string{"format", "--check", "."}, FileScoped: true, Extensions: ruffExtensions}
+	format := Check{Name: "format", Command: "ruff", Args: []string{"format", "--check", "."}, FileScoped: true, Extensions: ruffExtensions, Advisory: true}
 	if fix {
 		format = Check{Name: "format", Command: "ruff", Args: []string{"format", "."}, FileScoped: true, Extensions: ruffExtensions, Mutates: true}
 	}

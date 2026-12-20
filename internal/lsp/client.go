@@ -213,6 +213,11 @@ func StartWithOptions(ctx context.Context, rootDir string, opts ClientOptions, c
 			"textDocument": map[string]any{
 				"publishDiagnostics": map[string]any{},
 			},
+			"workspace": map[string]any{
+				"didChangeWatchedFiles": map[string]any{
+					"dynamicRegistration": false,
+				},
+			},
 		},
 	})
 	if err != nil {
@@ -530,6 +535,43 @@ func uriToPath(uri string) string {
 	return filepath.FromSlash(p)
 }
 
+// FileChangeType encodes an LSP 3.17 FileChangeType value for
+// workspace/didChangeWatchedFiles notifications.
+type FileChangeType int
+
+const (
+	// FileChangeCreated reports a newly created file on disk.
+	FileChangeCreated FileChangeType = 1
+	// FileChangeChanged reports an updated file on disk.
+	FileChangeChanged FileChangeType = 2
+	// FileChangeDeleted reports a deleted file on disk.
+	FileChangeDeleted FileChangeType = 3
+)
+
+// DidChangeWatchedFiles sends a workspace/didChangeWatchedFiles notification
+// so language servers (Pyright, gopls, typescript-language-server) refresh
+// their workspace file graph for files created, modified, or deleted on disk.
+func (c *Client) DidChangeWatchedFiles(absPaths []string, changeType FileChangeType) error {
+	if len(absPaths) == 0 {
+		return nil
+	}
+	changes := make([]map[string]any, 0, len(absPaths))
+	for _, p := range absPaths {
+		if uri := pathToURI(p); uri != "" {
+			changes = append(changes, map[string]any{
+				"uri":  uri,
+				"type": int(changeType),
+			})
+		}
+	}
+	if len(changes) == 0 {
+		return nil
+	}
+	return c.notify("workspace/didChangeWatchedFiles", map[string]any{
+		"changes": changes,
+	})
+}
+
 // DidOpen tells the server a file was opened.
 func (c *Client) DidOpen(path string, text string) error {
 	return c.notify("textDocument/didOpen", map[string]any{
@@ -589,6 +631,18 @@ func (c *Client) Diagnostics(ctx context.Context, absPaths []string) ([]diagnost
 	// second, redundant publish could arrive after a later round had
 	// already cleared diags[uri] for its own wait, resurrecting a stale
 	// finding that the earlier round's edit had already fixed.
+	var newlyCreated []string
+	c.mu.Lock()
+	for i, uri := range uris {
+		if uri != "" && c.docVersions[uri] == 0 {
+			newlyCreated = append(newlyCreated, absPaths[i])
+		}
+	}
+	c.mu.Unlock()
+	if len(newlyCreated) > 0 {
+		_ = c.DidChangeWatchedFiles(newlyCreated, FileChangeCreated)
+	}
+
 	for i, uri := range uris {
 		readFn := c.readFile
 		if readFn == nil {

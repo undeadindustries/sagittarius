@@ -4,9 +4,11 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime/pprof"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -154,5 +156,68 @@ func TestPoolGetOrCreateHonorsContextCancelAndClose(t *testing.T) {
 		var buf bytes.Buffer
 		_ = prof.WriteTo(&buf, 2)
 		t.Fatalf("goroutineleak profile reported %d leaked goroutines:\n%s", prof.Count(), buf.String())
+	}
+}
+
+func TestPoolNotifyFilesChangedAndDiagnosticsWatchedFiles(t *testing.T) {
+	watchedLog := filepath.Join(t.TempDir(), "watched.log")
+	t.Setenv("LSP_FAKE_SERVER", "1")
+	t.Setenv("LSP_FAKE_WATCHED_LOG", watchedLog)
+
+	pool := NewPool()
+	t.Cleanup(pool.Close)
+
+	rootA := t.TempDir()
+	rootB := t.TempDir()
+	fileA1 := filepath.Join(rootA, "finance.py")
+	fileA2 := filepath.Join(rootA, "server.py")
+	fileB1 := filepath.Join(rootB, "unrelated.py")
+	for _, f := range []string{fileA1, fileA2, fileB1} {
+		if err := os.WriteFile(f, []byte("x = 1\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// NotifyFilesChanged on an empty pool must be a no-op (never spawns servers).
+	pool.NotifyFilesChanged([]string{fileA1}, FileChangeCreated)
+	if _, err := os.Stat(watchedLog); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("NotifyFilesChanged spawned or wrote to watched log when pool was empty")
+	}
+
+	spec := &diagnostics.ServerSpec{Command: os.Args[0], Args: []string{"-test.run=^$"}}
+	clientA, err := pool.GetOrCreate(context.Background(), rootA, spec)
+	if err != nil {
+		t.Fatalf("GetOrCreate(rootA): %v", err)
+	}
+
+	// First Diagnostics call on fileA2 (version == 0) sends didChangeWatchedFiles(Created) before didOpen;
+	// second call (didChange) does not duplicate the Created watched-file event.
+	if _, err := clientA.Diagnostics(context.Background(), []string{fileA2}); err != nil {
+		t.Fatalf("Diagnostics #1: %v", err)
+	}
+	if _, err := clientA.Diagnostics(context.Background(), []string{fileA2}); err != nil {
+		t.Fatalf("Diagnostics #2: %v", err)
+	}
+
+	// Pool.NotifyFilesChanged forwards fileA1 (under rootA) and ignores fileB1 (outside rootA).
+	pool.NotifyFilesChanged([]string{fileA1, fileB1}, FileChangeCreated)
+	// Close flushes stdin and waits for fake server exit so watchedLog is fully written.
+	pool.Close()
+
+	raw, err := os.ReadFile(watchedLog)
+	if err != nil {
+		t.Fatalf("read watchedLog: %v", err)
+	}
+	got := string(raw)
+	wantA1 := fmt.Sprintf("1 %s", pathToURI(fileA1))
+	wantA2 := fmt.Sprintf("1 %s", pathToURI(fileA2))
+	if strings.Count(got, wantA2) != 1 {
+		t.Fatalf("watchedLog = %q, want %q once (first Diagnostics only)", got, wantA2)
+	}
+	if strings.Count(got, wantA1) != 1 {
+		t.Fatalf("watchedLog = %q, want %q once from NotifyFilesChanged", got, wantA1)
+	}
+	if strings.Contains(got, pathToURI(fileB1)) {
+		t.Fatalf("watchedLog = %q, must not include out-of-root %s", got, fileB1)
 	}
 }

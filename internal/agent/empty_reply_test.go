@@ -104,3 +104,157 @@ func TestEmptyReplyAfterToolWork(t *testing.T) {
 		})
 	}
 }
+
+func TestEmptyReplyCodingSubagentZeroWritesNudgeAndFail(t *testing.T) {
+	t.Parallel()
+
+	readRound := []provider.StreamResponse{
+		{ToolCalls: []provider.ToolCall{{
+			Name: tools.ReadFileToolName,
+			Args: map[string]any{tools.ParamFilePath: "seed.txt"},
+		}}},
+		{Done: true},
+	}
+	writeRound := []provider.StreamResponse{
+		{ToolCalls: []provider.ToolCall{{
+			Name: tools.WriteFileToolName,
+			Args: map[string]any{
+				tools.ParamFilePath:         "out.txt",
+				tools.WriteFileParamContent: "delivered",
+			},
+		}}},
+		{Done: true},
+	}
+	empty := []provider.StreamResponse{{Done: true}}
+	reasoningOnly := []provider.StreamResponse{{ReasoningDelta: "thinking through layout...", Done: true}}
+
+	newLeasedChild := func(t *testing.T, root string, batches [][]provider.StreamResponse) (*subagent, *fakeGenerator) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(root, "seed.txt"), []byte("seed"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		lease, err := tools.ParseWriteLease([]string{"out.txt"})
+		if err != nil {
+			t.Fatalf("ParseWriteLease: %v", err)
+		}
+		gen := &fakeGenerator{batches: batches}
+		runner, err := NewRunner(RunnerConfig{
+			Generator:    gen,
+			Model:        "test-model",
+			WorkDir:      root,
+			ApprovalMode: ApprovalYolo,
+			Interactive:  false,
+			WriteLease:   &lease,
+			AgentID:      "sub-1",
+		})
+		if err != nil {
+			t.Fatalf("NewRunner: %v", err)
+		}
+		return &subagent{runner: runner, id: "sub-1", desc: "write out.txt"}, gen
+	}
+
+	t.Run("plain empty reply after read_file nudges continuation and recovers", func(t *testing.T) {
+		t.Parallel()
+		child, gen := newLeasedChild(t, t.TempDir(), [][]provider.StreamResponse{
+			readRound,
+			empty,
+			writeRound,
+			{{TextDelta: "OUTCOME: completed\nWrote out.txt."}, {Done: true}},
+		})
+		if _, err := child.run(testContext(t), "build out.txt", func(string) {}); err != nil {
+			t.Fatalf("child.run: %v", err)
+		}
+		if got := gen.calls(); got != 4 {
+			t.Fatalf("generator calls = %d, want 4", got)
+		}
+		res := buildSubagentResult(child, "coding", nil, 1, 2)
+		if res["status"] != subagentStatusCompleted {
+			t.Fatalf("status = %v, want completed (%v)", res["status"], res)
+		}
+		files := stringList(res["files_changed"])
+		if len(files) != 1 || files[0] != "out.txt" {
+			t.Fatalf("files_changed = %v, want [out.txt]", files)
+		}
+	})
+
+	t.Run("reasoning-only reply with zero writes nudges continuation instead of exiting", func(t *testing.T) {
+		t.Parallel()
+		child, gen := newLeasedChild(t, t.TempDir(), [][]provider.StreamResponse{
+			reasoningOnly,
+			writeRound,
+			{{TextDelta: "OUTCOME: completed\nWrote out.txt."}, {Done: true}},
+		})
+		if _, err := child.run(testContext(t), "build out.txt", func(string) {}); err != nil {
+			t.Fatalf("child.run: %v", err)
+		}
+		if got := gen.calls(); got != 3 {
+			t.Fatalf("generator calls = %d, want 3", got)
+		}
+		res := buildSubagentResult(child, "coding", nil, 1, 2)
+		if res["status"] != subagentStatusCompleted {
+			t.Fatalf("status = %v, want completed (%v)", res["status"], res)
+		}
+	})
+
+	t.Run("leased child that already wrote a file still gets emptySummaryNudge", func(t *testing.T) {
+		t.Parallel()
+		child, gen := newLeasedChild(t, t.TempDir(), [][]provider.StreamResponse{
+			writeRound,
+			empty,
+			{{TextDelta: "OUTCOME: completed\nWrote out.txt."}, {Done: true}},
+		})
+		if _, err := child.run(testContext(t), "build out.txt", func(string) {}); err != nil {
+			t.Fatalf("child.run: %v", err)
+		}
+		// Inspect history to confirm emptySummaryNudge (not emptyCodingContinueNudge) was sent after writeRound.
+		foundSummaryNudge := false
+		for _, m := range child.runner.History() {
+			if m.Role == provider.RoleUser && len(m.Parts) > 0 && m.Parts[0].Text == emptySummaryNudge {
+				foundSummaryNudge = true
+			}
+		}
+		if !foundSummaryNudge {
+			t.Fatalf("expected emptySummaryNudge when files were already written (calls=%d)", gen.calls())
+		}
+	})
+
+	t.Run("silent zero-write coding subagent is classified as failed", func(t *testing.T) {
+		t.Parallel()
+		child, gen := newLeasedChild(t, t.TempDir(), [][]provider.StreamResponse{
+			readRound,
+			empty,
+			empty,
+		})
+		if _, err := child.run(testContext(t), "build out.txt", func(string) {}); err != nil {
+			t.Fatalf("child.run: %v", err)
+		}
+		last := gen.lastRequest().Messages
+		if final := last[len(last)-1]; final.Role != provider.RoleUser || final.Parts[0].Text != emptyCodingContinueNudge {
+			t.Fatalf("last request ends on %+v, want emptyCodingContinueNudge", final)
+		}
+		res := buildSubagentResult(child, "coding", nil, 1, 2)
+		if res["status"] != subagentStatusFailed {
+			t.Fatalf("status = %v, want failed (%v)", res["status"], res)
+		}
+		if errText, _ := res["error"].(string); errText == "" {
+			t.Fatalf("expected non-empty error field on failed zero-write handoff: %v", res)
+		}
+		if next, _ := res["next_step"].(string); !strings.Contains(next, "without writing any files") {
+			t.Fatalf("next_step = %q, want explicit recovery instruction", next)
+		}
+	})
+
+	t.Run("non-empty explanation with zero writes remains completed", func(t *testing.T) {
+		t.Parallel()
+		child, _ := newLeasedChild(t, t.TempDir(), [][]provider.StreamResponse{
+			{{TextDelta: "Already implemented; nothing to change."}, {Done: true}},
+		})
+		if _, err := child.run(testContext(t), "build out.txt", func(string) {}); err != nil {
+			t.Fatalf("child.run: %v", err)
+		}
+		res := buildSubagentResult(child, "coding", nil, 1, 2)
+		if res["status"] != subagentStatusCompleted {
+			t.Fatalf("status = %v, want completed when non-empty explanation given (%v)", res["status"], res)
+		}
+	})
+}

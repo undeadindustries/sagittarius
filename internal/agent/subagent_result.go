@@ -132,6 +132,10 @@ func buildSubagentResult(child *subagent, class config.SubagentClass, runErr err
 		if summary == "" || summary == "(subagent finished without producing text)" {
 			summary = resultErr
 		}
+	} else if class == config.SubagentCoding && len(filesChanged) == 0 && strings.TrimSpace(summary) == "" && outcome == reportedOutcomeUnreported {
+		status = subagentStatusFailed
+		resultErr = "coding subagent finished with no files written and no final response"
+		summary = resultErr
 	} else {
 		status = applyReportedOutcome(status, outcome)
 		if status == subagentStatusFailed {
@@ -171,6 +175,8 @@ func buildSubagentResult(child *subagent, class config.SubagentClass, runErr err
 	}
 	if next := subagentNextStep(class, status, filesChanged, checksRan, checksOK); next != "" {
 		result["next_step"] = next
+	} else if class == config.SubagentCoding && status == subagentStatusFailed && len(filesChanged) == 0 {
+		result["next_step"] = "The coding subagent exited without writing any files. Implement the change yourself or re-delegate with narrower instructions."
 	} else if status == subagentStatusCompleted && outcome == reportedOutcomeUnreported {
 		result["next_step"] = unreportedOutcomeNextStep
 	}

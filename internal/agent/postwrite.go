@@ -36,8 +36,14 @@ func (r *Runner) runPostWriteChecks(ctx context.Context, emit func(ui.StreamEven
 	}
 	timeout := time.Duration(timeoutSecs) * time.Second
 
+	// Leased coding subagents write in parallel with siblings whose files may
+	// not exist on disk yet; skip cross-file workspace LSP and module-wide
+	// checks inside leased children so they run fast single-file syntax/lint
+	// checks without hitting phantom unresolved-import loops.
+	skipCrossFile := r.writeLease != nil
+
 	var diagnoser diagnostics.Diagnoser
-	if r.runtime != nil && r.runtime.LSPPool != nil {
+	if !skipCrossFile && r.runtime != nil && r.runtime.LSPPool != nil {
 		diagnoser = lsp.NewPoolDiagnoser(r.runtime.LSPPool)
 	}
 
@@ -51,7 +57,8 @@ func (r *Runner) runPostWriteChecks(ctx context.Context, emit func(ui.StreamEven
 	opts := diagnostics.Options{
 		Root:             r.workDir,
 		Paths:            paths,
-		ModuleWide:       config.VerifyAutoCheckModuleWide(settings, nil),
+		ModuleWide:       !skipCrossFile && config.VerifyAutoCheckModuleWide(settings, nil),
+		SkipCrossFile:    skipCrossFile,
 		Timeout:          timeout,
 		LSP:              diagnoser,
 		RepoLocalPolicy:  diagnostics.RepoLocalPolicy(config.VerifyRepoLocalTools(settings, nil)),

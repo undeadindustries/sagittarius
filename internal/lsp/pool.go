@@ -4,7 +4,9 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -37,10 +39,11 @@ type Pool struct {
 // (and possibly err) have been set, so concurrent callers requesting the same
 // key can wait for the in-flight Start instead of racing to start their own.
 type poolEntry struct {
-	client *Client
-	err    error
-	ready  chan struct{}
-	last   time.Time
+	rootDir string
+	client  *Client
+	err     error
+	ready   chan struct{}
+	last    time.Time
 }
 
 // NewPool creates a new LSP client pool.
@@ -119,7 +122,7 @@ func (p *Pool) GetOrCreate(ctx context.Context, rootDir string, spec *diagnostic
 		p.evictOldestReadyLocked()
 	}
 
-	entry := &poolEntry{ready: make(chan struct{}), last: time.Now()}
+	entry := &poolEntry{rootDir: rootDir, ready: make(chan struct{}), last: time.Now()}
 	p.clients[key] = entry
 	cOpts := ClientOptions{
 		Env:          p.env,
@@ -211,6 +214,75 @@ func (p *Pool) Close() {
 	}
 	p.mu.Unlock()
 	p.closeWg.Wait()
+}
+
+// NotifyFilesChanged forwards workspace/didChangeWatchedFiles notifications to
+// every already-running, live LSP client in the pool whose rootDir encloses
+// one or more of absPaths. It never spawns a new language server and releases
+// the pool mutex before performing stdio writes.
+func (p *Pool) NotifyFilesChanged(absPaths []string, changeType FileChangeType) {
+	if p == nil || len(absPaths) == 0 {
+		return
+	}
+	type liveTarget struct {
+		client  *Client
+		rootDir string
+	}
+
+	p.mu.Lock()
+	if p.closed || len(p.clients) == 0 {
+		p.mu.Unlock()
+		return
+	}
+	targets := make([]liveTarget, 0, len(p.clients))
+	for _, entry := range p.clients {
+		select {
+		case <-entry.ready:
+		default:
+			continue
+		}
+		if entry.err == nil && entry.client != nil && entry.client.Alive() {
+			targets = append(targets, liveTarget{client: entry.client, rootDir: entry.rootDir})
+		}
+	}
+	p.mu.Unlock()
+
+	for _, t := range targets {
+		var matched []string
+		for _, path := range absPaths {
+			if isPathWithinRoot(t.rootDir, path) {
+				matched = append(matched, path)
+			}
+		}
+		if len(matched) == 0 {
+			continue
+		}
+		if err := t.client.DidChangeWatchedFiles(matched, changeType); err != nil {
+			slog.Debug("lsp pool: notify watched files failed", slog.String("root", t.rootDir), slog.Any("error", err))
+		}
+	}
+}
+
+func isPathWithinRoot(rootDir, targetPath string) bool {
+	if rootDir == "" || targetPath == "" {
+		return false
+	}
+	// Remote POSIX paths (even when running on a Windows client).
+	if strings.HasPrefix(rootDir, "/") && !strings.ContainsRune(rootDir, '\\') &&
+		strings.HasPrefix(targetPath, "/") && !strings.ContainsRune(targetPath, '\\') {
+		cleanRoot := strings.TrimRight(rootDir, "/")
+		if cleanRoot == "" {
+			return true
+		}
+		return targetPath == cleanRoot || strings.HasPrefix(targetPath, cleanRoot+"/")
+	}
+	cleanRoot := filepath.Clean(rootDir)
+	cleanTarget := filepath.Clean(targetPath)
+	rel, err := filepath.Rel(cleanRoot, cleanTarget)
+	if err != nil {
+		return false
+	}
+	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)))
 }
 
 // PoolDiagnoser implements diagnostics.Diagnoser by resolving the correct

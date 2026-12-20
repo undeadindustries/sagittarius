@@ -230,3 +230,41 @@ func TestProjectChecksVisibleInPlanAsk(t *testing.T) {
 	assertHasTool(t, registry.ListDeclarationsForMode(modes.ModePlan), ProjectChecksToolName)
 	assertHasTool(t, registry.ListDeclarationsForMode(modes.ModeAsk), ProjectChecksToolName)
 }
+
+func TestProjectChecksRuffFormatIsAdvisory(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("uses #!/bin/sh check scripts")
+	}
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "pyproject.toml"), []byte("[project]\nname = \"x\"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "app.py"), []byte("x=1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	bin := t.TempDir()
+	// ruff check passes (exit 0), ruff format --check fails (exit 1).
+	ruffScript := "#!/bin/sh\nif [ \"$1\" = \"format\" ]; then\n  echo \"Would reformat: app.py\"\n  exit 1\nfi\nexit 0\n"
+	if err := os.WriteFile(filepath.Join(bin, "ruff"), []byte(ruffScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin)
+
+	ws, err := NewWorkspace(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tool := newProjectChecksTool(ws, false)
+	res, err := tool.Execute(t.Context(), map[string]any{})
+	if err != nil {
+		t.Fatalf("Execute: %v", err)
+	}
+	if res["all_ok"] != true {
+		t.Fatalf("all_ok = %v, want true when only advisory ruff format fails (%#v)", res["all_ok"], res["checks"])
+	}
+	fmtEntry := checkEntry(t, res, "format")
+	if fmtEntry == nil || fmtEntry["ok"] != false || fmtEntry["advisory"] != true {
+		t.Fatalf("format entry = %#v, want ok=false and advisory=true", fmtEntry)
+	}
+}

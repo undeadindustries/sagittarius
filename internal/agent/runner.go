@@ -51,6 +51,12 @@ const emptyModelReplyMsg = "The model returned no content. This often means the 
 // tool work, so the user learns what was done.
 const emptySummaryNudge = "Your last reply was empty. In a few sentences, summarize what you did and the result."
 
+// emptyCodingContinueNudge nudges a leased coding subagent that produced an
+// empty (or reasoning-only) reply before writing any files to continue
+// implementing its assigned deliverables instead of asking for a summary of
+// nonexistent work.
+const emptyCodingContinueNudge = "Your last reply was empty and you have not written any files yet. Continue executing your assigned task and write the required files inside your write lease, or report the blocker starting with OUTCOME: failed: <reason>."
+
 // emptySummaryNotice ends a turn whose model stayed silent even after the
 // nudge. The work is done, so this is information, not an error.
 const emptySummaryNotice = "The model finished without a summary. The tool results above show what it did."
@@ -1849,31 +1855,46 @@ outerLoop:
 			}
 
 			if len(toolCalls) == 0 {
-				if strings.TrimSpace(modelText) == "" && !hadReasoning {
-					switch {
-					case !toolsRan && res.FinishReason != "":
-						// FinishNotice already named the stop. The context-window
-						// line is a guess for a silent 200, and it is wrong when
-						// the provider said the reply was malformed or filtered.
-					case !toolsRan:
-						out <- ui.StreamEvent{Type: ui.StreamError, Text: emptyModelReplyMsg}
-						r.setState(StateDone)
-						out <- ui.StreamEvent{Type: ui.StreamDone}
-						return
-					case !emptyNudged && ctx.Err() == nil:
+				if strings.TrimSpace(modelText) == "" {
+					if r.writeLease != nil && len(r.writtenPaths()) == 0 && (toolsRan || hadReasoning) && res.FinishReason == "" && !emptyNudged && ctx.Err() == nil {
 						emptyNudged = true
 						r.historyMu.Lock()
 						r.history = append(r.history, provider.Message{
 							Role:  provider.RoleUser,
-							Parts: []provider.Part{{Text: emptySummaryNudge}},
+							Parts: []provider.Part{{Text: emptyCodingContinueNudge}},
 						})
 						r.historyMu.Unlock()
 						if r.sessionRecorder != nil {
-							r.sessionRecorder.RecordHarnessMessage(emptySummaryNudge)
+							r.sessionRecorder.RecordHarnessMessage(emptyCodingContinueNudge)
 						}
 						continue
-					default:
-						out <- ui.StreamEvent{Type: ui.StreamInfo, Text: emptySummaryNotice}
+					}
+					if !hadReasoning {
+						switch {
+						case !toolsRan && res.FinishReason != "":
+							// FinishNotice already named the stop. The context-window
+							// line is a guess for a silent 200, and it is wrong when
+							// the provider said the reply was malformed or filtered.
+						case !toolsRan:
+							out <- ui.StreamEvent{Type: ui.StreamError, Text: emptyModelReplyMsg}
+							r.setState(StateDone)
+							out <- ui.StreamEvent{Type: ui.StreamDone}
+							return
+						case !emptyNudged && ctx.Err() == nil:
+							emptyNudged = true
+							r.historyMu.Lock()
+							r.history = append(r.history, provider.Message{
+								Role:  provider.RoleUser,
+								Parts: []provider.Part{{Text: emptySummaryNudge}},
+							})
+							r.historyMu.Unlock()
+							if r.sessionRecorder != nil {
+								r.sessionRecorder.RecordHarnessMessage(emptySummaryNudge)
+							}
+							continue
+						default:
+							out <- ui.StreamEvent{Type: ui.StreamInfo, Text: emptySummaryNotice}
+						}
 					}
 				}
 				if pendingBatchID != "" && !batchReminded && ctx.Err() == nil {

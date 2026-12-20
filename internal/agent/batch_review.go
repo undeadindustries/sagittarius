@@ -5,10 +5,12 @@ import (
 	"errors"
 	"fmt"
 	"path"
+	"path/filepath"
 	"strings"
 	"unicode/utf8"
 
 	"github.com/undeadindustries/sagittarius/internal/config"
+	"github.com/undeadindustries/sagittarius/internal/lsp"
 	"github.com/undeadindustries/sagittarius/internal/modes"
 	"github.com/undeadindustries/sagittarius/internal/prompt"
 	"github.com/undeadindustries/sagittarius/internal/tools"
@@ -58,6 +60,8 @@ type batchOutcome struct {
 // bounded fix-and-re-review loop; a batch that still fails is handed to the
 // parent as needs_changes with the findings attached.
 func (r *Runner) runBatchReview(ctx context.Context, batch []tools.SubagentBatchItem, emit func(ui.StreamEvent)) error {
+	r.notifyLSPBatchFiles(batch)
+
 	if !config.ReviewSubagentsEnabled(r.settingsSnapshot(), nil) {
 		return nil
 	}
@@ -130,6 +134,51 @@ func (r *Runner) runBatchReview(ctx context.Context, batch []tools.SubagentBatch
 	return nil
 }
 
+// notifyLSPBatchFiles informs any already-running workspace LSP servers in the
+// shared pool about files created or updated across a code_task batch (and any
+// subsequent batch_fix round) so cross-file symbol resolution sees new sibling
+// modules immediately when the batch settles.
+func (r *Runner) notifyLSPBatchFiles(batch []tools.SubagentBatchItem) {
+	if r == nil || r.runtime == nil || r.runtime.LSPPool == nil {
+		return
+	}
+	seen := make(map[string]bool)
+	var absPaths []string
+	for _, item := range batch {
+		resp := item.Response.Response
+		if resp == nil {
+			continue
+		}
+		for _, rel := range stringList(resp["files_changed"]) {
+			if rel == "" || seen[rel] {
+				continue
+			}
+			seen[rel] = true
+			if abs := r.resolveBatchFileAbs(rel); abs != "" {
+				absPaths = append(absPaths, abs)
+			}
+		}
+	}
+	if len(absPaths) > 0 {
+		r.runtime.LSPPool.NotifyFilesChanged(absPaths, lsp.FileChangeCreated)
+	}
+}
+
+func (r *Runner) resolveBatchFileAbs(rel string) string {
+	if r.workspace != nil {
+		if abs, err := r.workspace.ResolvePath(rel); err == nil {
+			return abs
+		}
+	}
+	if r.workDir == "" {
+		return ""
+	}
+	if strings.HasPrefix(r.workDir, "/") && !strings.ContainsRune(r.workDir, '\\') {
+		return path.Join(r.workDir, strings.ReplaceAll(rel, "\\", "/"))
+	}
+	return filepath.Join(r.workDir, rel)
+}
+
 // reviewAndFix runs the reviewer, then the bounded fix-and-re-review loop
 // while the verdict is FAIL. The returned map is the batch_review block
 // attached to the hand-off.
@@ -158,6 +207,17 @@ func (r *Runner) reviewAndFix(ctx context.Context, baseID, contract string, outc
 		}
 		fixFiles = unionStrings(fixFiles, fixed)
 		files = unionStrings(files, fixed)
+		if r.runtime != nil && r.runtime.LSPPool != nil && len(fixed) > 0 {
+			absFixed := make([]string, 0, len(fixed))
+			for _, f := range fixed {
+				if abs := r.resolveBatchFileAbs(f); abs != "" {
+					absFixed = append(absFixed, abs)
+				}
+			}
+			if len(absFixed) > 0 {
+				r.runtime.LSPPool.NotifyFilesChanged(absFixed, lsp.FileChangeChanged)
+			}
+		}
 		review, err = r.reviewBatchWithDelta(ctx, baseID, fixRounds+1, contract, outcomes, files, findings, fixed, emit)
 		if err != nil {
 			return map[string]any{"verdict": reviewVerdictError, "findings": err.Error()}

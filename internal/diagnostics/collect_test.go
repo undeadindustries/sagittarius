@@ -793,3 +793,61 @@ func TestCollectClassifiesCheckTimeoutsAsExecutionErrors(t *testing.T) {
 		t.Fatalf("expected ExecutionErrors to record timed-out check")
 	}
 }
+
+type funcDiagnoser func(ctx context.Context, root string, absPaths []string) ([]Finding, error)
+
+func (f funcDiagnoser) Diagnostics(ctx context.Context, root string, absPaths []string) ([]Finding, error) {
+	return f(ctx, root, absPaths)
+}
+
+func TestCollectSkipCrossFileSkipsLSPMypyAndModuleChecks(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("uses #!/bin/sh check scripts")
+	}
+	ws := t.TempDir()
+	if err := os.WriteFile(filepath.Join(ws, "pyproject.toml"), []byte("[tool.mypy]\nstrict = true\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(ws, "server.py"), []byte("import finance\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	binDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(binDir, "ruff"), []byte("#!/bin/sh\nif [ \"$1\" = \"check\" ]; then\n  echo \"server.py:1:1: F401 unused\"\n  exit 1\nfi\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(binDir, "mypy"), []byte("#!/bin/sh\necho \"server.py:1: error: Cannot find implementation or library stub for module named finance\"\nexit 1\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	lspCalled := false
+	fakeLSP := funcDiagnoser(func(ctx context.Context, root string, absPaths []string) ([]Finding, error) {
+		lspCalled = true
+		return []Finding{{Tool: "Pyright", Severity: SeverityError, Message: "server.py:1 finance is unknown import symbol"}}, nil
+	})
+
+	rep, err := Collect(context.Background(), Options{
+		Root:            ws,
+		Paths:           []string{"server.py"},
+		ModuleWide:      true,
+		SkipCrossFile:   true,
+		Timeout:         5 * time.Second,
+		LSP:             fakeLSP,
+		RepoLocalPolicy: RepoLocalAllow,
+		Env:             []string{"PATH=" + binDir + ":/bin:/usr/bin"},
+	})
+	if err != nil {
+		t.Fatalf("Collect: %v", err)
+	}
+	if lspCalled {
+		t.Fatal("SkipCrossFile=true must not invoke LSP diagnoser")
+	}
+	for _, f := range rep.Findings {
+		if f.Tool == "mypy" || f.Tool == "Pyright" {
+			t.Fatalf("SkipCrossFile=true leaked cross-file finding: %+v", f)
+		}
+	}
+	if len(rep.Findings) != 1 || rep.Findings[0].Tool != "ruff" {
+		t.Fatalf("expected single-file ruff check to run under SkipCrossFile=true, got %+v", rep.Findings)
+	}
+}

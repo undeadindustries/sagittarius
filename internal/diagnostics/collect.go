@@ -92,11 +92,12 @@ func (osProbeFS) LookPath(env []string, name string) (string, error) {
 
 // Options configure the behavior of a diagnostics run.
 type Options struct {
-	Root       string
-	Paths      []string // relative to Root, or absolute
-	ModuleWide bool
-	Timeout    time.Duration
-	LSP        Diagnoser // nil when unavailable
+	Root          string
+	Paths         []string // relative to Root, or absolute
+	ModuleWide    bool
+	SkipCrossFile bool // skip LSP, ModuleChecks, and CrossFile FileChecks (e.g. inside parallel write-leased children)
+	Timeout       time.Duration
+	LSP           Diagnoser // nil when unavailable
 
 	// RepoLocalPolicy governs whether a tool binary resolved from inside Root
 	// may run. Defaults to RepoLocalPrompt.
@@ -131,6 +132,7 @@ type Tool struct {
 	Command        string
 	Args           []string
 	FailOnOutput   bool
+	CrossFile      bool // true when the tool resolves cross-file imports (e.g. mypy)
 	Severity       Severity
 	Precondition   func(root string) bool
 	PreconditionFS func(root string, fsys ProbeFS) bool
@@ -423,7 +425,7 @@ var registry = []Language{
 		FileChecks: []Tool{
 			{Name: "ruff", Command: "ruff", Args: []string{"check"}, Severity: SeverityWarning, InstallHint: "pip install ruff", Fallback: &Tool{Name: "py_compile", Command: "python3", Args: []string{"-m", "py_compile"}, Severity: SeverityError, InstallHint: "install python"}},
 			{Name: "ruff format", Command: "ruff", Args: []string{"format", "--check"}, Severity: SeverityStyle, InstallHint: "pip install ruff"},
-			{Name: "mypy", Command: "mypy", Args: []string{}, Severity: SeverityError, Precondition: hasMypyConfig, PreconditionFS: hasMypyConfigFS, InstallHint: "pip install mypy"},
+			{Name: "mypy", Command: "mypy", Args: []string{}, CrossFile: true, Severity: SeverityError, Precondition: hasMypyConfig, PreconditionFS: hasMypyConfigFS, InstallHint: "pip install mypy"},
 		},
 		Server: &ServerSpec{
 			Command:     "pyright-langserver",
@@ -792,7 +794,7 @@ func Collect(ctx context.Context, opts Options) (Report, error) {
 		// bounded slice of the overall timeout so a wedged language server can
 		// never starve fast CLI file checks like ruff or gofmt.
 		lspHandled := false
-		if opts.LSP != nil && t.Lang.Server != nil && runCtx.Err() == nil {
+		if !opts.SkipCrossFile && opts.LSP != nil && t.Lang.Server != nil && runCtx.Err() == nil {
 			lspCtx, lspCancel := lspSubContext(runCtx, opts.Timeout)
 			findings, err := opts.LSP.Diagnostics(lspCtx, runDir, t.Files)
 			lspCancel()
@@ -806,6 +808,9 @@ func Collect(ctx context.Context, opts Options) (Report, error) {
 
 		// File checks (lint, format) always run
 		for _, check := range t.Lang.FileChecks {
+			if opts.SkipCrossFile && check.CrossFile {
+				continue
+			}
 			if err := runCtx.Err(); err != nil {
 				r.ExecutionErrors = append(r.ExecutionErrors, fmt.Sprintf("[%s] check timed out before running (%v)", check.Name, err))
 				break
@@ -864,7 +869,7 @@ func Collect(ctx context.Context, opts Options) (Report, error) {
 		}
 
 		// Module checks (vet, build) run if enabled and not subsumed by LSP
-		if opts.ModuleWide && !lspHandled && t.Root != "" {
+		if !opts.SkipCrossFile && opts.ModuleWide && !lspHandled && t.Root != "" {
 			for _, check := range t.Lang.ModuleChecks {
 				if err := runCtx.Err(); err != nil {
 					r.ExecutionErrors = append(r.ExecutionErrors, fmt.Sprintf("[%s] check timed out before running (%v)", check.Name, err))

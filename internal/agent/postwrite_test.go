@@ -2,13 +2,16 @@ package agent
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/undeadindustries/sagittarius/internal/diagnostics"
+	"github.com/undeadindustries/sagittarius/internal/lsp"
 	"github.com/undeadindustries/sagittarius/internal/provider"
+	"github.com/undeadindustries/sagittarius/internal/tools"
 	"github.com/undeadindustries/sagittarius/internal/ui"
 )
 
@@ -375,5 +378,45 @@ func TestExtractWrittenPathsFromHistory_NormalizesAndDedupes(t *testing.T) {
 		if paths[i] != want[i] {
 			t.Errorf("paths[%d] = %q, want %q", i, paths[i], want[i])
 		}
+	}
+}
+
+func TestRunPostWriteChecksSkipsLSPInsideWriteLease(t *testing.T) {
+	t.Parallel()
+	r := newPostWriteTestRunner(t)
+	root := r.Workspace().Root()
+	if err := os.WriteFile(filepath.Join(root, "pyproject.toml"), []byte("[project]\nname = \"demo\"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "server.py"), []byte("import finance\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var lspStarts int
+	pool := lsp.NewPoolWithOptions(lsp.PoolOptions{
+		StartProcess: func(ctx context.Context, rootDir string, env []string, command string, args []string) (*lsp.ProcessHandle, error) {
+			lspStarts++
+			return nil, fmt.Errorf("unexpected LSP start")
+		},
+	})
+	t.Cleanup(pool.Close)
+	r.runtime = &Runtime{LSPPool: pool}
+
+	lease, err := tools.ParseWriteLease([]string{"server.py"})
+	if err != nil {
+		t.Fatalf("ParseWriteLease: %v", err)
+	}
+	r.writeLease = &lease
+
+	_ = r.runPostWriteChecks(context.Background(), func(ui.StreamEvent) {}, []string{"server.py"})
+	if lspStarts != 0 {
+		t.Fatalf("leased subagent started LSP %d times during runPostWriteChecks, want 0", lspStarts)
+	}
+
+	// Clearing writeLease (parent runner) allows LSP pool lookup to proceed.
+	r.writeLease = nil
+	_ = r.runPostWriteChecks(context.Background(), func(ui.StreamEvent) {}, []string{"server.py"})
+	if lspStarts == 0 {
+		t.Fatal("parent runner with writeLease == nil should query LSPPool during runPostWriteChecks")
 	}
 }

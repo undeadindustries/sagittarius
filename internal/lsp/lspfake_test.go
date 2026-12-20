@@ -103,7 +103,33 @@ func runFakeServer() {
 			os.Exit(0)
 		case "textDocument/didOpen", "textDocument/didChange":
 			handleFakeDidChange(write, msg.Params)
+		case "workspace/didChangeWatchedFiles":
+			handleFakeWatchedFiles(msg.Params)
 		}
+	}
+}
+
+func handleFakeWatchedFiles(params json.RawMessage) {
+	logPath := os.Getenv("LSP_FAKE_WATCHED_LOG")
+	if logPath == "" {
+		return
+	}
+	var p struct {
+		Changes []struct {
+			URI  string `json:"uri"`
+			Type int    `json:"type"`
+		} `json:"changes"`
+	}
+	if err := json.Unmarshal(params, &p); err != nil {
+		return
+	}
+	f, err := os.OpenFile(logPath, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
+	if err != nil {
+		return
+	}
+	defer func() { _ = f.Close() }()
+	for _, ch := range p.Changes {
+		_, _ = fmt.Fprintf(f, "%d %s\n", ch.Type, ch.URI)
 	}
 }
 

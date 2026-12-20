@@ -155,7 +155,7 @@ func (t *projectChecksTool) Execute(ctx context.Context, args map[string]any) (m
 
 		argv := checks.Argv(check, targets)
 		ok, exitCode, output := checks.RunWith(runCtx, t.ws.Root(), env, runner, check, argv)
-		if !ok {
+		if !ok && !check.Advisory {
 			allOK = false
 		}
 		entry := map[string]any{
@@ -163,6 +163,9 @@ func (t *projectChecksTool) Execute(ctx context.Context, args map[string]any) (m
 			"command": strings.Join(append([]string{check.Command}, argv...), " "),
 			"ok":      ok,
 			"output":  output,
+		}
+		if check.Advisory {
+			entry["advisory"] = true
 		}
 		if exitCode != 0 {
 			entry["exit_code"] = exitCode
