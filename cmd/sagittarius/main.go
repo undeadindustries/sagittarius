@@ -1085,6 +1085,7 @@ func isSignalCanceled(ctx context.Context) bool {
 		return false
 	}
 	cause := context.Cause(ctx)
+	//nolint:errorlint // Go 1.27 signal.NotifyContext wraps context.Canceled; exact identity distinguishes OS signals from plain cancel.
 	return cause != nil && cause != context.Canceled && !errors.Is(cause, context.DeadlineExceeded)
 }
 

@@ -573,17 +573,19 @@ func TestGoogleChatUI_StopControlCancelsAllLiveTurns(t *testing.T) {
 
 	turn1Started := make(chan struct{})
 	turn2Started := make(chan struct{})
-	var turn1Ctx, turn2Ctx context.Context
+	turn1Canceled := make(chan struct{})
+	turn2Canceled := make(chan struct{})
+	var turnCount int
 	var mu sync.Mutex
 
 	app := &fakeApp{
 		handlerFn: func(ctx context.Context, input string) (<-chan ui.StreamEvent, error) {
 			mu.Lock()
-			if turn1Ctx == nil {
-				turn1Ctx = ctx
+			turnCount++
+			idx := turnCount
+			if idx == 1 {
 				close(turn1Started)
 			} else {
-				turn2Ctx = ctx
 				close(turn2Started)
 			}
 			mu.Unlock()
@@ -591,6 +593,11 @@ func TestGoogleChatUI_StopControlCancelsAllLiveTurns(t *testing.T) {
 			ch := make(chan ui.StreamEvent, 1)
 			go func() {
 				<-ctx.Done()
+				if idx == 1 {
+					close(turn1Canceled)
+				} else {
+					close(turn2Canceled)
+				}
 				ch <- ui.StreamEvent{Type: ui.StreamDone}
 				close(ch)
 			}()
@@ -642,13 +649,13 @@ func TestGoogleChatUI_StopControlCancelsAllLiveTurns(t *testing.T) {
 
 	// Both turns should be cancelled
 	select {
-	case <-turn1Ctx.Done():
+	case <-turn1Canceled:
 	case <-time.After(500 * time.Millisecond):
 		t.Fatalf("turn 1 context was not cancelled by /stop")
 	}
 
 	select {
-	case <-turn2Ctx.Done():
+	case <-turn2Canceled:
 	case <-time.After(500 * time.Millisecond):
 		t.Fatalf("turn 2 context was not cancelled by /stop")
 	}

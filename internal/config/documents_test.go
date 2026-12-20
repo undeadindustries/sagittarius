@@ -453,7 +453,7 @@ func TestDocuments_MutateGlobalPropagatesError(t *testing.T) {
 		t.Fatalf("LoadDocuments: %v", err)
 	}
 	sentinel := errSentinel("boom")
-	if err := docs.MutateGlobal(func(*Settings) error { return sentinel }); err != sentinel {
+	if err := docs.MutateGlobal(func(*Settings) error { return sentinel }); !errors.Is(err, sentinel) {
 		t.Fatalf("MutateGlobal err = %v, want %v", err, sentinel)
 	}
 }

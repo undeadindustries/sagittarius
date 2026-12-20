@@ -185,7 +185,7 @@ func (p *GCPTokenProvider) tokenEntry(ctx context.Context, cfg *config.GCPIAPCon
 	if credsFile != "" {
 		tok, err = p.tokenFromFile(ctx, expandTildePath(credsFile))
 		if err != nil {
-			return cachedGCPToken{}, fmt.Errorf("%w: load credentials file %q: %v", ErrIAPAuthNonRetryable, credsFile, err)
+			return cachedGCPToken{}, fmt.Errorf("%w: load credentials file %q: %w", ErrIAPAuthNonRetryable, credsFile, err)
 		}
 		if tok.token == "" {
 			return cachedGCPToken{}, fmt.Errorf("%w: load credentials file %q: empty access token", ErrIAPAuthNonRetryable, credsFile)
@@ -305,10 +305,10 @@ func (p *GCPTokenProvider) tokenEntry(ctx context.Context, cfg *config.GCPIAPCon
 		err = adcErr
 	}
 	if gcloudAccount != "" {
-		return cachedGCPToken{}, fmt.Errorf("%w: no Google Cloud credentials for account %q (tried %s): %v; run `gcloud auth login %s` or configure credentialsFile",
+		return cachedGCPToken{}, fmt.Errorf("%w: no Google Cloud credentials for account %q (tried %s): %w; run `gcloud auth login %s` or configure credentialsFile",
 			ErrIAPAuthNonRetryable, gcloudAccount, strings.Join(tried, ", "), err, gcloudAccount)
 	}
-	return cachedGCPToken{}, fmt.Errorf("%w: no Google Cloud credentials found (tried %s): %v; run `gcloud auth application-default login`",
+	return cachedGCPToken{}, fmt.Errorf("%w: no Google Cloud credentials found (tried %s): %w; run `gcloud auth application-default login`",
 		ErrIAPAuthNonRetryable, strings.Join(tried, ", "), err)
 }
 

@@ -2,6 +2,7 @@ package hub
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 	"testing"
@@ -132,10 +133,10 @@ func TestHubFanOut(t *testing.T) {
 		t.Errorf("child2 missed SetStatus")
 	}
 
-	if len(child1.errors) != 1 || child1.errors[0] != testErr {
+	if len(child1.errors) != 1 || !errors.Is(child1.errors[0], testErr) {
 		t.Errorf("child1 missed ShowError")
 	}
-	if len(child2.errors) != 1 || child2.errors[0] != testErr {
+	if len(child2.errors) != 1 || !errors.Is(child2.errors[0], testErr) {
 		t.Errorf("child2 missed ShowError")
 	}
 }
@@ -261,7 +262,7 @@ func TestHubQueueCapAndSerialization(t *testing.T) {
 
 	// 6th turn should be rejected with ErrQueueFull
 	_, err6 := childApp.HandleInput(context.Background(), "turn-6-overflow")
-	if err6 != ErrQueueFull {
+	if !errors.Is(err6, ErrQueueFull) {
 		t.Errorf("turn 6 got error %v, want %v", err6, ErrQueueFull)
 	}
 

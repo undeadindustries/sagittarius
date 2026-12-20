@@ -308,7 +308,7 @@ func FetchURL(ctx context.Context, u string, maxBytes int) ([]byte, error) {
 
 		return readCapped(resp.Body, maxBytes)
 	}
-	return nil, fmt.Errorf("fetch failed after 3 attempts: %v", lastErr)
+	return nil, fmt.Errorf("fetch failed after 3 attempts: %w", lastErr)
 }
 
 // readCapped reads at most maxBytes from r, truncating anything beyond it. A

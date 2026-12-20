@@ -221,6 +221,9 @@ func dialIAPWS(ctx context.Context, cfg IAPDialConfig, wsURL, token string) (*we
 		Subprotocols: []string{iapSubprotocol},
 	}
 	ws, resp, err := websocket.Dial(ctx, wsURL, opts)
+	if resp != nil && resp.Body != nil {
+		defer func() { _ = resp.Body.Close() }()
+	}
 	if err != nil {
 		return nil, classifyIAPHandshakeError(resp, cfg.Project, cfg.Zone, cfg.Instance, err)
 	}

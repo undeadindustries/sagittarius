@@ -52,7 +52,7 @@ func ParseServiceAccountJSON(raw []byte) (ServiceAccount, error) {
 	}
 	var sa compactServiceAccount
 	if err := json.Unmarshal(trimmed, &sa); err != nil {
-		return ServiceAccount{}, fmt.Errorf("%w: not a JSON object: %v", ErrInvalidServiceAccount, err)
+		return ServiceAccount{}, fmt.Errorf("%w: not a JSON object: %w", ErrInvalidServiceAccount, err)
 	}
 	if sa.Type != serviceAccountType {
 		return ServiceAccount{}, fmt.Errorf("%w: type is %q, want %q (create a key under IAM > Service Accounts > Keys)",

@@ -98,7 +98,7 @@ func TestCopySinkWritesOSC52(t *testing.T) {
 			if res.osc52 != tc.wantOSC {
 				t.Fatalf("osc52 = %v, want %v", res.osc52, tc.wantOSC)
 			}
-			if !errors.Is(res.err, tc.wantLocal) && res.err != tc.wantLocal {
+			if !errors.Is(res.err, tc.wantLocal) {
 				t.Fatalf("err = %v, want %v", res.err, tc.wantLocal)
 			}
 			wrote := strings.Contains(buf.String(), clipboard.OSC52Sequence("hello"))

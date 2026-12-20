@@ -345,7 +345,7 @@ func (c *Client) call(ctx context.Context, method string, params any) (json.RawM
 
 	if err := c.writeFrame(b); err != nil {
 		if errors.Is(err, syscall.EPIPE) || errors.Is(err, os.ErrClosed) || !c.Alive() {
-			return nil, fmt.Errorf("%w: %v", ErrServerClosed, err)
+			return nil, fmt.Errorf("%w: %w", ErrServerClosed, err)
 		}
 		return nil, err
 	}

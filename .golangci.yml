@@ -7,7 +7,12 @@ run:
 linters:
   default: standard
   enable:
+    - bodyclose
+    - durationcheck
+    - errorlint
+    - fatcontext
     - misspell
+    - sloglint
     - unconvert
   exclusions:
     generated: lax

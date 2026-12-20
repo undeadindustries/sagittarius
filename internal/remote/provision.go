@@ -304,7 +304,7 @@ func provisionViaClientUpload(ctx context.Context, opts ProvisionOptions, tag, a
 		}
 		if err := selfupdate.VerifySHA256(tmpArchive, checksumsPath, assetName); err != nil {
 			_ = os.Remove(tmpArchive)
-			return protocol.RemoteProvisionResult{}, fmt.Errorf("%w: %v", ErrChecksumMismatch, err)
+			return protocol.RemoteProvisionResult{}, fmt.Errorf("%w: %w", ErrChecksumMismatch, err)
 		}
 		if err := os.Rename(tmpArchive, archivePath); err != nil {
 			_ = os.Remove(tmpArchive)

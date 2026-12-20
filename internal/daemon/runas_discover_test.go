@@ -404,7 +404,7 @@ func TestPermissionErrorEnrichmentWireMapAndConfinement(t *testing.T) {
 		},
 	}
 	gotConfine := enrichPermissionError(wireConfine, storage.Workspace{Root: "/tmp/repo"}, "../secret")
-	if gotConfine != wireConfine {
+	if !errors.Is(gotConfine, wireConfine) {
 		t.Fatalf("confinement error was unexpectedly modified: %+v", gotConfine)
 	}
 }

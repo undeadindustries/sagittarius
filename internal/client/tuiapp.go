@@ -692,7 +692,7 @@ func (a *AttachedApp) handleSudoUpdate(ctx context.Context, info *protocol.Updat
 	if err != nil {
 		out <- ui.StreamEvent{
 			Type: ui.StreamError,
-			Err:  fmt.Errorf("no write permission for %s; re-run: sudo %s --self-update (%v)", dir, bin, err),
+			Err:  fmt.Errorf("no write permission for %s; re-run: sudo %s --self-update (%w)", dir, bin, err),
 		}
 		out <- ui.StreamEvent{Type: ui.StreamDone}
 		return
@@ -1286,7 +1286,7 @@ func (a *AttachedApp) reattachAfterRunAs(ctx context.Context, runAsUser string) 
 		})
 		if newErr != nil {
 			if resumeErr != nil {
-				return fmt.Errorf("re-attach session after sudo change (resume: %v; new: %w)", resumeErr, newErr)
+				return fmt.Errorf("re-attach session after sudo change (resume: %w; new: %w)", resumeErr, newErr)
 			}
 			return fmt.Errorf("re-attach session after sudo change: %w", newErr)
 		}
@@ -1391,7 +1391,7 @@ func (a *AttachedApp) ReconnectAfterDaemonRestart(ctx context.Context) error {
 		})
 		if newErr != nil {
 			if resumeErr != nil {
-				return fmt.Errorf("reopen session after daemon restart (resume: %v; new: %w)", resumeErr, newErr)
+				return fmt.Errorf("reopen session after daemon restart (resume: %w; new: %w)", resumeErr, newErr)
 			}
 			return fmt.Errorf("reopen session after daemon restart: %w", newErr)
 		}

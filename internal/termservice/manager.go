@@ -1151,7 +1151,7 @@ func resolveConfinedCwd(host tools.Host, root, cwdRel string, isWindows bool) (a
 	candidate := joinHostPath(canonRoot, cleanRel, isWindows)
 	resolved, err := host.EvalSymlinks(candidate)
 	if err != nil {
-		return "", "", fmt.Errorf("%w: cwd %q: %v", ErrPermissionDenied, cleanRel, err)
+		return "", "", fmt.Errorf("%w: cwd %q: %w", ErrPermissionDenied, cleanRel, err)
 	}
 	resolved = cleanHostPath(resolved, isWindows)
 	if !isWithinRoot(canonRoot, resolved, isWindows) {
@@ -1159,7 +1159,7 @@ func resolveConfinedCwd(host tools.Host, root, cwdRel string, isWindows bool) (a
 	}
 	fi, err := host.Stat(resolved)
 	if err != nil {
-		return "", "", fmt.Errorf("%w: stat cwd %q: %v", ErrInvalidArg, cleanRel, err)
+		return "", "", fmt.Errorf("%w: stat cwd %q: %w", ErrInvalidArg, cleanRel, err)
 	}
 	if !fi.IsDir() {
 		return "", "", fmt.Errorf("%w: cwd %q is not a directory", ErrInvalidArg, cleanRel)

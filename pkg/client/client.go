@@ -155,7 +155,7 @@ func DialRawDaemonConn(ctx context.Context, socketPath, binaryPath string) (net.
 		return conn, nil
 	}
 	if spawnErr := spawnDaemonBackground(ctx, binaryPath, sockPath); spawnErr != nil {
-		return nil, fmt.Errorf("spawn daemon: %w (initial dial: %v)", spawnErr, err)
+		return nil, fmt.Errorf("spawn daemon: %w (initial dial: %w)", spawnErr, err)
 	}
 	backoff := 20 * time.Millisecond
 	for {
@@ -211,7 +211,7 @@ func DialOrStartDaemon(ctx context.Context, opts DialOptions) (*Client, *protoco
 			return nil, nil, err
 		}
 		if spawnErr := spawnDaemonBackground(dialCtx, opts.BinaryPath, sockPath); spawnErr != nil {
-			return nil, nil, fmt.Errorf("spawn daemon: %w (initial dial: %v)", spawnErr, err)
+			return nil, nil, fmt.Errorf("spawn daemon: %w (initial dial: %w)", spawnErr, err)
 		}
 		c, err = waitForDaemon(dialCtx, sockPath)
 		if err != nil {

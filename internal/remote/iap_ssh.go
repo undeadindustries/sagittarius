@@ -224,12 +224,12 @@ func (p *iapSSHPool) dialAndStoreClient(ctx context.Context, key string, cfg *co
 func wrapIAPAuthError(authErr, pushErr, projectsGetErr error) error {
 	switch {
 	case pushErr != nil && projectsGetErr != nil:
-		return fmt.Errorf("%w (fallback metadata ssh-key push failed: %w; note: compute.projects.get also failed so project-level enable-oslogin could not be verified: %v)",
+		return fmt.Errorf("%w (fallback metadata ssh-key push failed: %w; note: compute.projects.get also failed so project-level enable-oslogin could not be verified: %w)",
 			authErr, pushErr, projectsGetErr)
 	case pushErr != nil:
 		return fmt.Errorf("%w (fallback metadata ssh-key push failed: %w)", authErr, pushErr)
 	case projectsGetErr != nil:
-		return fmt.Errorf("%w (note: compute.projects.get failed so project-level enable-oslogin could not be verified: %v)",
+		return fmt.Errorf("%w (note: compute.projects.get failed so project-level enable-oslogin could not be verified: %w)",
 			authErr, projectsGetErr)
 	default:
 		return authErr

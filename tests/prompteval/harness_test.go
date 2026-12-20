@@ -48,7 +48,7 @@ func sagittariusBin(t *testing.T) string {
 		var stderr bytes.Buffer
 		cmd.Stderr = &stderr
 		if err := cmd.Run(); err != nil {
-			builtBinErr = fmt.Errorf("%v: %s", err, stderr.String())
+			builtBinErr = fmt.Errorf("%w: %s", err, stderr.String())
 			return
 		}
 		builtBinPath = out

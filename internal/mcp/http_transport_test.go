@@ -33,8 +33,13 @@ func TestNewOAuthHTTPClientBlocksPrivateIPForRemoteServer(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewRequest: %v", err)
 	}
-	if _, err := remoteClient.Do(req); !errors.Is(err, errOAuthSSRFBlocked) {
+	if resp, err := remoteClient.Do(req); !errors.Is(err, errOAuthSSRFBlocked) {
+		if resp != nil {
+			_ = resp.Body.Close()
+		}
 		t.Fatalf("remote OAuth client Do(loopback) err = %v, want errOAuthSSRFBlocked", err)
+	} else if resp != nil {
+		_ = resp.Body.Close()
 	}
 
 	// Localhost MCP server -> OAuth client allows dialing localhost.

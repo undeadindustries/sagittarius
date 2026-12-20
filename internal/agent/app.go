@@ -2770,7 +2770,7 @@ func (a *App) SwitchToAgentForPlan(ctx context.Context, providerID, model string
 	}
 	normProv, normModel, err := provider.ValidateModelSelection(merged, providerID, model)
 	if err != nil {
-		return nil, fmt.Errorf("%w: %v", ErrPlanExecRejected, err)
+		return nil, fmt.Errorf("%w: %w", ErrPlanExecRejected, err)
 	}
 	if !a.ProviderToolsEnabled(normProv) {
 		return nil, fmt.Errorf("%w: provider %q has client-side tools disabled; enable tools or choose another execution model", ErrPlanExecRejected, config.ProviderDisplayID(normProv))

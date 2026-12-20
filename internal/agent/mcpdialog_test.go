@@ -2,6 +2,7 @@ package agent
 
 import (
 	"context"
+	"errors"
 	"slices"
 	"sync"
 	"testing"
@@ -612,7 +613,7 @@ func TestMCPOAuthFormSaveRenameLogoutAndBrowserGuard(t *testing.T) {
 			return "10.0.0.1 55555 10.0.0.2 22"
 		}
 		return ""
-	}); err != mcpdialog.ErrBrowserUnavailable {
+	}); !errors.Is(err, mcpdialog.ErrBrowserUnavailable) {
 		t.Fatalf("openSystemBrowser(SSH) = %v, want ErrBrowserUnavailable", err)
 	}
 }

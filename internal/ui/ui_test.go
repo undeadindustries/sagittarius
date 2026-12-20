@@ -77,7 +77,7 @@ func TestStreamEventRender(t *testing.T) {
 
 	rec.mu.Lock()
 	defer rec.mu.Unlock()
-	if len(rec.events) != 4 || rec.events[3].Err != testErr {
+	if len(rec.events) != 4 || !errors.Is(rec.events[3].Err, testErr) {
 		t.Fatal("ShowError did not append StreamError event")
 	}
 }
