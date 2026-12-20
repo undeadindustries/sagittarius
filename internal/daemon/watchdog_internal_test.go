@@ -164,11 +164,14 @@ func TestCheckLifecycleSocketReplacement(t *testing.T) {
 		t.Fatalf("unchanged socket = (%q, %v), want empty/false", reason, evict)
 	}
 
-	// Replace the file at sockPath with a fresh inode.
-	if err := os.Remove(sockPath); err != nil {
+	// Replace the file at sockPath with a fresh inode by creating the
+	// replacement before unlinking the original so the OS cannot reuse the
+	// freed inode number.
+	replacementPath := sockPath + ".new"
+	if err := os.WriteFile(replacementPath, []byte("second"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(sockPath, []byte("second"), 0o600); err != nil {
+	if err := os.Rename(replacementPath, sockPath); err != nil {
 		t.Fatal(err)
 	}
 	if reason, evict := s.checkLifecycle(dl, now, &idleSince); reason == "" || !evict {
