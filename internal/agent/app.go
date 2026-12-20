@@ -924,7 +924,7 @@ func (a *App) cycleModel(ctx context.Context, step int) (<-chan ui.StreamEvent, 
 	out := make(chan ui.StreamEvent, 4)
 	go func() {
 		defer close(out)
-		resolvedModel, shadowNotice, switchErr := a.selectLiveModel(ctx, next.ProviderID, next.Model, config.ScopeGlobal)
+		resolvedModel, shadowNotice, switchErr := a.selectLiveModel(ctx, next.ProviderID, next.Model, config.ScopeGlobal, true)
 		if switchErr != nil {
 			out <- ui.StreamEvent{Type: ui.StreamError, Err: switchErr}
 			out <- ui.StreamEvent{Type: ui.StreamDone}
@@ -1157,6 +1157,10 @@ type appHooks struct {
 }
 
 func (h *appHooks) RebuildRunner(ctx context.Context) (string, string, error) {
+	return h.rebuildRunner(ctx, true)
+}
+
+func (h *appHooks) rebuildRunner(ctx context.Context, syncModeProvider bool) (string, string, error) {
 	if h.app == nil || h.app.runner == nil {
 		return "", "", fmt.Errorf("runner not available")
 	}
@@ -1172,6 +1176,9 @@ func (h *appHooks) RebuildRunner(ctx context.Context) (string, string, error) {
 	}
 	if !h.app.runner.ModelPinned() && h.app.coerceLiveModel() && h.app.docs != nil {
 		h.app.docs.ReloadMerged()
+	}
+	if syncModeProvider {
+		h.app.syncRuntimeProviderForMode()
 	}
 	effectiveSettings := h.app.effectiveSettings()
 
@@ -2878,7 +2885,7 @@ func (h *appHooks) SetInteractionMode(ctx context.Context, mode modes.Mode) (str
 				nextRuntime = target
 			}
 			h.app.setRuntimeProvider(nextRuntime)
-			if _, _, err := h.RebuildRunner(ctx); err != nil {
+			if _, _, err := h.rebuildRunner(ctx, false); err != nil {
 				h.app.setRuntimeProvider(prevRuntime)
 				h.app.runner.SetAgentExecModelOverride(prevOverrideProv, prevOverrideModel)
 				return "", fmt.Errorf("mode %s: rebuild runner: %w", mode.String(), err)
@@ -3206,6 +3213,9 @@ func (a *App) syncRuntimeProviderForMode() {
 	if a == nil || a.runner == nil || a.runner.ModelPinned() {
 		return
 	}
+	if p, m := a.runner.AgentExecModelOverride(); p != "" || m != "" {
+		return
+	}
 	var sag *config.SagittariusSettings
 	if merged := a.mergedSettings(); merged != nil {
 		sag = merged.Sagittarius
@@ -3254,7 +3264,7 @@ func (a *App) pauseOrchestratorIfActive(scope config.SettingScope) error {
 
 // selectCurrentModel validates a pick and routes through selectLiveModel.
 func (a *App) selectCurrentModel(ctx context.Context, providerID, model string, scope config.SettingScope) (string, error) {
-	resolvedModel, shadowNotice, err := a.selectLiveModel(ctx, providerID, model, scope)
+	resolvedModel, shadowNotice, err := a.selectLiveModel(ctx, providerID, model, scope, true)
 	if err != nil {
 		return "", err
 	}
@@ -3268,8 +3278,9 @@ func (a *App) selectCurrentModel(ctx context.Context, providerID, model string, 
 // (Ctrl+/, /model, model picker, /providers switch, onboarding, fallback).
 // It writes to the owning scope so a project override never shadows a global
 // switch silently, updates baseProviderID, clears any temporary mode-provider
-// override, unpins --model when the provider changes, and rebuilds the runner.
-func (a *App) selectLiveModel(ctx context.Context, providerID, model string, scope config.SettingScope) (resolvedModel, shadowNotice string, err error) {
+// override, unpins --model when the provider changes, optionally pauses
+// Orchestrator auto-routing for explicit user switches, and rebuilds the runner.
+func (a *App) selectLiveModel(ctx context.Context, providerID, model string, scope config.SettingScope, pauseOrchestrator bool) (resolvedModel, shadowNotice string, err error) {
 	providerID = config.NormalizeProviderID(providerID)
 	model = strings.TrimSpace(model)
 	if model != "" {
@@ -3331,8 +3342,10 @@ func (a *App) selectLiveModel(ctx context.Context, providerID, model string, sco
 		}
 	}
 
-	if err := a.pauseOrchestratorIfActive(scope); err != nil {
-		return "", "", err
+	if pauseOrchestrator {
+		if err := a.pauseOrchestratorIfActive(scope); err != nil {
+			return "", "", err
+		}
 	}
 
 	a.setProvidersState(providerID, "")

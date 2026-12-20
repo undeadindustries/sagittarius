@@ -129,7 +129,7 @@ func TestCycleModelUpdatesBaseProviderAcrossModeSwitches(t *testing.T) {
 func TestGlobalPickUnderProjectShadowUpdatesOwningTierAndWarns(t *testing.T) {
 	app, docs := setupSwitchIntegrityApp(t, true)
 
-	resolved, shadowNotice, err := app.selectLiveModel(context.Background(), string(config.BuiltInGeminiAPIKey), "gemini-4-carbon", config.ScopeGlobal)
+	resolved, shadowNotice, err := app.selectLiveModel(context.Background(), string(config.BuiltInGeminiAPIKey), "gemini-4-carbon", config.ScopeGlobal, true)
 	if err != nil {
 		t.Fatalf("selectLiveModel: %v", err)
 	}
@@ -148,7 +148,7 @@ func TestProviderMatchedModeOverrideAndNoInPlaceMergedMutation(t *testing.T) {
 	app, docs := setupSwitchIntegrityApp(t, false)
 	// Switch base to gemini before configuring mode overrides (selecting a
 	// concrete model while Orchestrator is active pauses Orchestrator).
-	if _, _, err := app.selectLiveModel(context.Background(), string(config.BuiltInGeminiAPIKey), "gemini-4-carbon", config.ScopeGlobal); err != nil {
+	if _, _, err := app.selectLiveModel(context.Background(), string(config.BuiltInGeminiAPIKey), "gemini-4-carbon", config.ScopeGlobal, true); err != nil {
 		t.Fatal(err)
 	}
 	docs.Global.Sagittarius = &config.SagittariusSettings{
@@ -178,7 +178,7 @@ func TestProviderMatchedModeOverrideAndNoInPlaceMergedMutation(t *testing.T) {
 	}
 
 	// While in plan mode, switching to gemini must NOT apply plan's anthropic model to gemini.
-	if _, _, err := app.selectLiveModel(context.Background(), string(config.BuiltInGeminiAPIKey), "gemini-4-carbon", config.ScopeGlobal); err != nil {
+	if _, _, err := app.selectLiveModel(context.Background(), string(config.BuiltInGeminiAPIKey), "gemini-4-carbon", config.ScopeGlobal, true); err != nil {
 		t.Fatal(err)
 	}
 	if got := app.runner.Model(); got != "gemini-4-carbon" {
@@ -201,7 +201,7 @@ func TestReasoningEffortPersistsPerModelAcrossSwitchesAndMatchesFooterAndSlash(t
 	}
 
 	// Switch to gemini-4-carbon: set effort low.
-	if _, _, err := app.selectLiveModel(context.Background(), string(config.BuiltInGeminiAPIKey), "gemini-4-carbon", config.ScopeGlobal); err != nil {
+	if _, _, err := app.selectLiveModel(context.Background(), string(config.BuiltInGeminiAPIKey), "gemini-4-carbon", config.ScopeGlobal, true); err != nil {
 		t.Fatal(err)
 	}
 	if got := app.ComposerStatus().ReasoningEffort; got != "" {
@@ -216,7 +216,7 @@ func TestReasoningEffortPersistsPerModelAcrossSwitchesAndMatchesFooterAndSlash(t
 	}
 
 	// Switch back to anthropic claude-opus-5-5: high must be restored, and /reasoning show agrees.
-	if _, _, err := app.selectLiveModel(context.Background(), "anthropic", "claude-opus-5-5", config.ScopeGlobal); err != nil {
+	if _, _, err := app.selectLiveModel(context.Background(), "anthropic", "claude-opus-5-5", config.ScopeGlobal, true); err != nil {
 		t.Fatal(err)
 	}
 	if got := app.ComposerStatus().ReasoningEffort; got != "high" {
@@ -517,7 +517,7 @@ func TestPinnedCLIModelSurvivesModeSwitchAndUnpinsOnModelPick(t *testing.T) {
 	}
 
 	// An explicit same-provider /model pick releases the CLI pin.
-	if _, _, err := app.selectLiveModel(context.Background(), "anthropic", "claude-opus-5-5", config.ScopeGlobal); err != nil {
+	if _, _, err := app.selectLiveModel(context.Background(), "anthropic", "claude-opus-5-5", config.ScopeGlobal, true); err != nil {
 		t.Fatalf("selectLiveModel(same provider): %v", err)
 	}
 	if app.runner.ModelPinned() {

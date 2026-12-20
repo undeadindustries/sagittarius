@@ -4018,6 +4018,9 @@
         "codingEnabled": {
           "type": "boolean"
         },
+        "codingProjectOwned": {
+          "type": "boolean"
+        },
         "modes": {
           "items": {
             "$ref": "#/$defs/ModeRouteItem"
@@ -4039,7 +4042,13 @@
         "researchEnabled": {
           "type": "boolean"
         },
+        "researchProjectOwned": {
+          "type": "boolean"
+        },
         "reviewerEnabled": {
+          "type": "boolean"
+        },
+        "reviewerProjectOwned": {
           "type": "boolean"
         },
         "subagents": {
@@ -4054,8 +4063,11 @@
       },
       "required": [
         "activeModels",
+        "codingEnabled",
         "modes",
         "projectAvailable",
+        "researchEnabled",
+        "reviewerEnabled",
         "subagents"
       ],
       "type": "object"

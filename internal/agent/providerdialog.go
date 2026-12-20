@@ -502,7 +502,7 @@ func (d *providerDialogDeps) SwitchProvider(ctx context.Context, id string, scop
 	if d.app == nil || d.settings() == nil {
 		return fmt.Errorf("settings not loaded")
 	}
-	_, _, err := d.app.selectLiveModel(ctx, id, "", scope)
+	_, _, err := d.app.selectLiveModel(ctx, id, "", scope, true)
 	return err
 }
 
@@ -567,7 +567,7 @@ func (d *providerDialogDeps) RemoveCustomProvider(ctx context.Context, id string
 		// new provider is added.
 		return nil
 	}
-	if _, _, err := d.app.selectLiveModel(ctx, fallback.ProviderID, fallback.Model, config.ScopeGlobal); err != nil {
+	if _, _, err := d.app.selectLiveModel(ctx, fallback.ProviderID, fallback.Model, config.ScopeGlobal, false); err != nil {
 		return fmt.Errorf("removed provider but rebuilding with fallback %s failed: %w",
 			config.ProviderDisplayID(fallback.ProviderID), err)
 	}

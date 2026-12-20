@@ -15,7 +15,7 @@ func TestOrchestratorToggleAndSingleModelSwitchPreservesOverrides(t *testing.T) 
 
 	// With no routing overrides, selecting a concrete model must NOT write
 	// sagittarius.orchestrator.enabled=false into settings.json.
-	if _, _, err := app.selectLiveModel(ctx, string(config.BuiltInGeminiAPIKey), "gemini-4-carbon", config.ScopeGlobal); err != nil {
+	if _, _, err := app.selectLiveModel(ctx, string(config.BuiltInGeminiAPIKey), "gemini-4-carbon", config.ScopeGlobal, true); err != nil {
 		t.Fatalf("selectLiveModel without overrides: %v", err)
 	}
 	if docs.Global.Sagittarius != nil && docs.Global.Sagittarius.Orchestrator != nil {
@@ -50,7 +50,7 @@ func TestOrchestratorToggleAndSingleModelSwitchPreservesOverrides(t *testing.T) 
 	}
 
 	// Picking a concrete model switches to Single-Model mode WITHOUT erasing overrides.
-	if _, _, err := app.selectLiveModel(ctx, string(config.BuiltInGeminiAPIKey), "gemini-4-carbon", config.ScopeGlobal); err != nil {
+	if _, _, err := app.selectLiveModel(ctx, string(config.BuiltInGeminiAPIKey), "gemini-4-carbon", config.ScopeGlobal, true); err != nil {
 		t.Fatalf("selectLiveModel while active: %v", err)
 	}
 	active, configured, _, _ = app.OrchestratorStatus()
@@ -114,5 +114,88 @@ func TestAuxEvaluatorTargetRespectsOrchestratorToggle(t *testing.T) {
 	s.Sagittarius.Orchestrator = &config.SagittariusOrchestratorConfig{Enabled: new(false)}
 	if p, m := auxEvaluatorTarget(s); p != "" || m != "" {
 		t.Fatalf("auxEvaluatorTarget disabled = (%q, %q), want empty", p, m)
+	}
+}
+
+func TestOrchestratorSettingsSetRebuildResyncsModeProvider(t *testing.T) {
+	app, docs := setupSwitchIntegrityApp(t, false)
+	ctx := context.Background()
+
+	// Base provider -> gemini-apikey, Plan -> anthropic/claude-opus-5-5.
+	if _, _, err := app.selectLiveModel(ctx, string(config.BuiltInGeminiAPIKey), "gemini-4-carbon", config.ScopeGlobal, true); err != nil {
+		t.Fatalf("selectLiveModel(gemini): %v", err)
+	}
+	if err := app.setModeOverride(ctx, "plan", "anthropic", "claude-opus-5-5", config.ScopeGlobal); err != nil {
+		t.Fatalf("setModeOverride(plan): %v", err)
+	}
+	if m, err := app.SetInteractionMode(ctx, modes.ModePlan); err != nil || m != "claude-opus-5-5" {
+		t.Fatalf("SetInteractionMode(plan) = (%q, %v), want claude-opus-5-5", m, err)
+	}
+	if got := app.runner.ActiveProviderID(); got != "anthropic" {
+		t.Fatalf("plan provider = %q, want anthropic", got)
+	}
+
+	// Simulate Desktop General tab / external settings.set disabling Orchestrator,
+	// followed only by RebuildRunner (no SetOrchestratorEnabled or SetInteractionMode).
+	if _, err := ApplyScopedSettingWithResult(ctx, docs, config.ScopeGlobal, 0, "sagittarius.orchestrator.enabled", "false"); err != nil {
+		t.Fatalf("ApplyScopedSettingWithResult(false): %v", err)
+	}
+	if _, resolved, err := app.RebuildRunner(ctx); err != nil {
+		t.Fatalf("RebuildRunner after disable: %v", err)
+	} else if resolved != "gemini-4-carbon" {
+		t.Fatalf("resolved model after disable = %q, want gemini-4-carbon", resolved)
+	}
+	if got := app.runner.ActiveProviderID(); got != string(config.BuiltInGeminiAPIKey) {
+		t.Fatalf("provider after disable = %q, want gemini-apikey", got)
+	}
+	if right := app.Status().Right; strings.HasPrefix(right, "Orchestrator · ") {
+		t.Fatalf("Status.Right after disable = %q, want no Orchestrator prefix", right)
+	}
+
+	// Re-enabling via generic settings.set + RebuildRunner immediately restores
+	// anthropic/claude-opus-5-5 in Plan mode.
+	if _, err := ApplyScopedSettingWithResult(ctx, docs, config.ScopeGlobal, 0, "sagittarius.orchestrator.enabled", "true"); err != nil {
+		t.Fatalf("ApplyScopedSettingWithResult(true): %v", err)
+	}
+	if _, resolved, err := app.RebuildRunner(ctx); err != nil {
+		t.Fatalf("RebuildRunner after re-enable: %v", err)
+	} else if resolved != "claude-opus-5-5" {
+		t.Fatalf("resolved model after re-enable = %q, want claude-opus-5-5", resolved)
+	}
+	if got := app.runner.ActiveProviderID(); got != "anthropic" {
+		t.Fatalf("provider after re-enable = %q, want anthropic", got)
+	}
+	if right := app.Status().Right; !strings.HasPrefix(right, "Orchestrator · ") {
+		t.Fatalf("Status.Right after re-enable = %q, want Orchestrator prefix", right)
+	}
+}
+
+func TestRemoveActiveCustomProviderPreservesOrchestrator(t *testing.T) {
+	app, docs := setupSwitchIntegrityApp(t, false)
+	ctx := context.Background()
+
+	// Configure a surviving routing override on gemini-apikey while anthropic is active.
+	if err := app.setSubagentOverride("coding", string(config.BuiltInGeminiAPIKey), "gemini-4-carbon", config.ScopeGlobal); err != nil {
+		t.Fatalf("setSubagentOverride(coding): %v", err)
+	}
+	active, configured, _, _ := app.OrchestratorStatus()
+	if !active || !configured {
+		t.Fatalf("initial OrchestratorStatus = (active=%v, configured=%v), want (true, true)", active, configured)
+	}
+
+	// Removing the active custom provider triggers an automatic fallback to
+	// gemini-apikey, which must NOT pause Orchestrator auto-routing.
+	if err := app.ProviderDialogDeps().RemoveCustomProvider(ctx, "anthropic"); err != nil {
+		t.Fatalf("RemoveCustomProvider(anthropic): %v", err)
+	}
+	if got := app.runner.ActiveProviderID(); got != string(config.BuiltInGeminiAPIKey) {
+		t.Fatalf("fallback provider = %q, want gemini-apikey", got)
+	}
+	active, configured, _, _ = app.OrchestratorStatus()
+	if !active || !configured {
+		t.Fatalf("OrchestratorStatus after RemoveCustomProvider = (active=%v, configured=%v), want (true, true)", active, configured)
+	}
+	if orch := docs.Global.Sagittarius.Orchestrator; orch != nil && orch.Enabled != nil && !*orch.Enabled {
+		t.Fatalf("RemoveCustomProvider wrote orchestrator.enabled=false: %+v", orch)
 	}
 }

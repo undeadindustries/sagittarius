@@ -560,6 +560,9 @@ export interface ModesGetResult {
   researchEnabled?: boolean;
   codingEnabled?: boolean;
   reviewerEnabled?: boolean;
+  researchProjectOwned?: boolean;
+  codingProjectOwned?: boolean;
+  reviewerProjectOwned?: boolean;
   subagentsHeader?: string;
   modes: ModeRouteItem[];
   subagents: ModeRouteItem[];

@@ -1241,6 +1241,10 @@ func (s *Server) handleModesGet(_ context.Context, raw json.RawMessage) (any, er
 	ms.opMu.Lock()
 	defer ms.opMu.Unlock()
 
+	if ms.eng != nil && ms.eng.Docs != nil {
+		ms.eng.Docs.Refresh()
+	}
+
 	mDeps := ms.app.ModesDialogDeps()
 	subDeps := ms.app.SubagentsDialogDeps()
 
@@ -1304,6 +1308,9 @@ func (s *Server) handleModesGet(_ context.Context, raw json.RawMessage) (any, er
 		ResearchEnabled:        config.ResearchSubagentsEnabled(mergedSub, nil),
 		CodingEnabled:          config.CodingSubagentsEnabled(mergedSub, nil),
 		ReviewerEnabled:        config.ReviewSubagentsEnabled(mergedSub, nil),
+		ResearchProjectOwned:   config.SubagentClassExplicitlySet(projectSettings, config.SubagentResearch),
+		CodingProjectOwned:     config.SubagentClassExplicitlySet(projectSettings, config.SubagentCoding),
+		ReviewerProjectOwned:   config.SubagentClassExplicitlySet(projectSettings, config.SubagentReviewer),
 		SubagentsHeader:        header,
 		Modes:                  modeItems,
 		Subagents:              subItems,

@@ -20,7 +20,8 @@ async function loadPendingHelpers() {
         resolveDisplayedFooterState,
         resolveEffectiveModelPopoverSelection,
         resolveEffectivePromptPopoverId,
-      } from "./workspace.ts";`,
+      } from "./workspace.ts";
+      export { resolveSubagentSwitchWriteScope } from "./dialogs_models_modes.ts";`,
       resolveDir: fileURLToPath(new URL("../src", import.meta.url)),
       loader: "ts",
     },
@@ -45,6 +46,7 @@ const {
   resolveDisplayedFooterState,
   resolveEffectiveModelPopoverSelection,
   resolveEffectivePromptPopoverId,
+  resolveSubagentSwitchWriteScope,
 } = await loadPendingHelpers();
 
 function baseHandle(overrides = {}) {
@@ -201,6 +203,23 @@ test("resolveDisplayedFooterState reflects live and pending Orchestrator routing
   assert.equal(matchesOrchestratorFilter("orch"), true);
   assert.equal(matchesOrchestratorFilter("auto"), true);
   assert.equal(matchesOrchestratorFilter("deepseek"), false);
+
+  assert.deepEqual(resolveSubagentSwitchWriteScope("global", true, true), {
+    writeScope: "project",
+    redirected: true,
+  });
+  assert.deepEqual(resolveSubagentSwitchWriteScope("global", true, false), {
+    writeScope: "global",
+    redirected: false,
+  });
+  assert.deepEqual(resolveSubagentSwitchWriteScope("global", false, true), {
+    writeScope: "global",
+    redirected: false,
+  });
+  assert.deepEqual(resolveSubagentSwitchWriteScope("project", true, true), {
+    writeScope: "project",
+    redirected: false,
+  });
 });
 
 test("state.ts preserves status.pending during turn and clears it on status update or turn_done", () => {

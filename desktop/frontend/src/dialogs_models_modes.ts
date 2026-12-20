@@ -36,6 +36,17 @@ export interface SubagentEnablementChip {
   enabled: boolean;
 }
 
+export function resolveSubagentSwitchWriteScope(
+  selectedScope: SettingsScope,
+  projectOwned: boolean,
+  projectAvailable: boolean,
+): { writeScope: SettingsScope; redirected: boolean } {
+  if (selectedScope === "global" && projectOwned && projectAvailable) {
+    return { writeScope: "project", redirected: true };
+  }
+  return { writeScope: selectedScope, redirected: false };
+}
+
 const PER_MODEL_KEYS = [
   "temperature",
   "contextLimit",
@@ -1731,6 +1742,7 @@ export async function renderModesAndSubagentsTab(
       label: string;
       description: string;
       enabled: boolean;
+      projectOwned: boolean;
     }> = [
       {
         id: "sag-sub-research",
@@ -1738,6 +1750,7 @@ export async function renderModesAndSubagentsTab(
         label: "Research subagents (task)",
         description: "Read-only parallel investigation children",
         enabled: latestData.researchEnabled ?? chipMap.get("research") ?? false,
+        projectOwned: Boolean(latestData.researchProjectOwned),
       },
       {
         id: "sag-sub-coding",
@@ -1745,6 +1758,7 @@ export async function renderModesAndSubagentsTab(
         label: "Coding subagents (code_task)",
         description: "Parallel write-capable children with disjoint file leases",
         enabled: latestData.codingEnabled ?? chipMap.get("coding") ?? false,
+        projectOwned: Boolean(latestData.codingProjectOwned),
       },
       {
         id: "sag-sub-reviewer",
@@ -1752,6 +1766,7 @@ export async function renderModesAndSubagentsTab(
         label: "Batch reviewer",
         description: "Cross-file contract review after a coding batch writes files",
         enabled: latestData.reviewerEnabled ?? chipMap.get("reviewer") ?? false,
+        projectOwned: Boolean(latestData.reviewerProjectOwned),
       },
     ];
 
@@ -1768,15 +1783,27 @@ export async function renderModesAndSubagentsTab(
       input.disabled = busy;
       input.addEventListener("change", () => {
         const next = input.checked;
+        const { writeScope, redirected } = resolveSubagentSwitchWriteScope(
+          scope,
+          item.projectOwned,
+          Boolean(latestData?.projectAvailable),
+        );
         void runModesMutation(item.key, async () => {
-          await rpc.settingsSet({
-            scope,
+          const res = await rpc.settingsSet({
+            scope: writeScope,
             ...(callbacks?.root ? { root: callbacks.root } : {}),
             ...(callbacks?.hostId ? { hostId: callbacks.hostId } : {}),
             key: item.key,
             value: String(next),
           });
-          return `${item.label} ${next ? "enabled" : "disabled"} (${scope}).`;
+          const verb = next ? "enabled" : "disabled";
+          let msg = redirected
+            ? `${item.label} ${verb} (project settings own this toggle; updated project).`
+            : `${item.label} ${verb} (${writeScope}).`;
+          if (res.notice) {
+            msg += ` ${res.notice}`;
+          }
+          return msg;
         });
       });
 
@@ -1786,9 +1813,17 @@ export async function renderModesAndSubagentsTab(
         attrs: { for: item.id },
       });
 
+      const labelRow =
+        item.projectOwned && scope === "global"
+          ? el("div", { className: "d-flex flex-wrap align-items-center gap-2" }, [
+              labelEl,
+              el("span", { className: "badge text-bg-secondary", text: "Project override" }),
+            ])
+          : labelEl;
+
       return el("div", { className: "d-flex align-items-center justify-content-between gap-3 py-1" }, [
         el("div", undefined, [
-          labelEl,
+          labelRow,
           el("div", { className: "small text-secondary", text: item.description }),
         ]),
         el("div", { className: "form-check form-switch m-0 flex-shrink-0" }, [input]),

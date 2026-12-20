@@ -448,6 +448,11 @@ Screen reader mode stays in the plain terminal and refuses the switch.
   providers' activated models. Each entry is displayed as `{Provider}/{Model}`.
   Selecting one atomically switches the active provider and its live model in a
   single step, then rebuilds the runner.
+- **Orchestrator row:** When any mode, subagent, or goal evaluator override is
+  configured, `/model` (and the Desktop model popover) lists an **Orchestrator**
+  row at the top. Selecting a concrete model pauses Orchestrator auto-routing in
+  single-model mode without erasing saved overrides; selecting the
+  **Orchestrator** row resumes per-role routing.
 - **Direct argument:** `/model gemini/gemini-2.5-pro` switches directly and
   saves globally. `/model --project gemini/gemini-2.5-pro` saves the pick to
   this project's settings file only. The picker opens on Project; press Tab to
@@ -465,6 +470,26 @@ Screen reader mode stays in the plain terminal and refuses the switch.
   conversation is fitted on the next turn, not at the switch, so when the
   history is already too large for it you get one line telling you it will be
   compressed or truncated.
+
+### `/orchestrator`
+
+- **Description:** Inspect or toggle multi-model **Orchestrator** auto-routing
+  across interaction modes, subagent slots, and the `/goal` evaluator without
+  modifying saved overrides.
+- **Usage:**
+  - `/orchestrator` or `/orchestrator status`: Print whether Orchestrator
+    routing is active, paused (single-model mode), or unconfigured, along with
+    the configured role overrides.
+  - `/orchestrator on [global|project]`: Resume Orchestrator auto-routing using
+    saved overrides in `/modes`, `/subagents`, and
+    `sagittarius.goal.evaluatorModel`. Unpins `--model` if pinned and switches to
+    the active mode's configured route.
+  - `/orchestrator off [global|project]`: Pause Orchestrator routing and run on
+    the single live model everywhere while preserving all saved overrides.
+- **Settings key:** Persists `sagittarius.orchestrator.enabled` (default on when
+  unset; auto-paused on explicit single-model switches while active). When the
+  project settings file owns `sagittarius.orchestrator.enabled`, a global toggle
+  redirects to project scope so the project setting stays consistent.
 
 ### `/models`
 

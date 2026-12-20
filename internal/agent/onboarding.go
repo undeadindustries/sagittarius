@@ -219,7 +219,7 @@ func (d *onboardingDeps) CompleteSetup(ctx context.Context, providerID, model st
 	}); err != nil {
 		return err
 	}
-	_, _, err := d.inner.app.selectLiveModel(ctx, providerID, model, config.ScopeGlobal)
+	_, _, err := d.inner.app.selectLiveModel(ctx, providerID, model, config.ScopeGlobal, true)
 	return err
 }
 

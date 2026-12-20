@@ -319,9 +319,12 @@ type ModesGetResult struct {
 	OrchestratorEnabled    bool              `json:"orchestratorEnabled,omitempty"`
 	OrchestratorConfigured bool              `json:"orchestratorConfigured,omitempty"`
 	OrchestratorSummary    string            `json:"orchestratorSummary,omitempty"`
-	ResearchEnabled        bool              `json:"researchEnabled,omitempty"`
-	CodingEnabled          bool              `json:"codingEnabled,omitempty"`
-	ReviewerEnabled        bool              `json:"reviewerEnabled,omitempty"`
+	ResearchEnabled        bool              `json:"researchEnabled"`
+	CodingEnabled          bool              `json:"codingEnabled"`
+	ReviewerEnabled        bool              `json:"reviewerEnabled"`
+	ResearchProjectOwned   bool              `json:"researchProjectOwned,omitempty"`
+	CodingProjectOwned     bool              `json:"codingProjectOwned,omitempty"`
+	ReviewerProjectOwned   bool              `json:"reviewerProjectOwned,omitempty"`
 	SubagentsHeader        string            `json:"subagentsHeader,omitempty"`
 	Modes                  []ModeRouteItem   `json:"modes"`
 	Subagents              []ModeRouteItem   `json:"subagents"`

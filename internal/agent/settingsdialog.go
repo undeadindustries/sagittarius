@@ -406,10 +406,7 @@ func (d *settingsDialogDeps) SetValue(ctx context.Context, scope config.SettingS
 	}); err != nil {
 		return err
 	}
-	if key == "sagittarius.orchestrator.enabled" {
-		d.app.syncRuntimeProviderForMode()
-	}
-	// Rebuild so UI changes (theme, showThinking) take effect immediately.
+	// Rebuild so UI changes (theme, showThinking, orchestrator) take effect immediately.
 	if d.app.deps.Hooks != nil {
 		_, _, _ = d.app.deps.Hooks.RebuildRunner(ctx)
 	}
@@ -441,9 +438,6 @@ func (d *settingsDialogDeps) ClearValue(ctx context.Context, scope config.Settin
 		return clearSettingValue(target, key)
 	}); err != nil {
 		return err
-	}
-	if key == "sagittarius.orchestrator.enabled" {
-		d.app.syncRuntimeProviderForMode()
 	}
 	if d.app.deps.Hooks != nil {
 		_, _, _ = d.app.deps.Hooks.RebuildRunner(ctx)

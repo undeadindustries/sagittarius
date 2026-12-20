@@ -450,6 +450,13 @@ func subagentClassEnabled(s *Settings, class SubagentClass) (bool, bool) {
 	return *cls.Enabled, true
 }
 
+// SubagentClassExplicitlySet reports whether s explicitly defines
+// sagittarius.subagents.<class>.enabled (non-nil), regardless of its boolean value.
+func SubagentClassExplicitlySet(s *Settings, cls SubagentClass) bool {
+	_, ok := subagentClassEnabled(s, cls)
+	return ok
+}
+
 func legacySubagentsEnabled(s *Settings) (bool, bool) {
 	if s == nil || s.Sagittarius == nil || s.Sagittarius.Subagents == nil {
 		return false, false
