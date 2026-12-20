@@ -12,7 +12,10 @@ import (
 	"time"
 )
 
-const defaultDiscoveryTimeout = 10 * time.Second
+const (
+	defaultDiscoveryTimeout   = 10 * time.Second
+	maxDiscoveryResponseBytes = 16 << 20 // 16 MiB cap on model catalog responses
+)
 
 // geminiModelsAPIRoot is the Google AI Gemini API base used for models.list.
 // See https://ai.google.dev/api/models — GET /v1beta/models
@@ -101,7 +104,7 @@ func DiscoverModelsWithError(
 		return nil, fmt.Errorf("HTTP %d", resp.StatusCode)
 	}
 
-	raw, err := io.ReadAll(resp.Body)
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxDiscoveryResponseBytes))
 	if err != nil {
 		return nil, fmt.Errorf("read models response: %w", err)
 	}
@@ -258,7 +261,7 @@ func DiscoverAnthropicModels(
 			cancel()
 			return nil, mapHTTPTransportError(doErr)
 		}
-		raw, readErr := io.ReadAll(resp.Body)
+		raw, readErr := io.ReadAll(io.LimitReader(resp.Body, maxDiscoveryResponseBytes))
 		_ = resp.Body.Close()
 		cancel()
 		if readErr != nil {
@@ -418,7 +421,7 @@ func fetchGeminiModels(ctx context.Context, listURL string, client *http.Client)
 			cancel()
 			return nil, fmt.Errorf("list Gemini models: %w", err)
 		}
-		raw, readErr := io.ReadAll(resp.Body)
+		raw, readErr := io.ReadAll(io.LimitReader(resp.Body, maxDiscoveryResponseBytes))
 		_ = resp.Body.Close()
 		cancel()
 		if readErr != nil {

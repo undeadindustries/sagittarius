@@ -81,7 +81,7 @@ type iapReconnectSignal struct {
 
 // iapConn implements net.Conn over Google Cloud's Identity-Aware Proxy v4
 // WebSocket relay (`relay.tunnel.cloudproxy.app`). It maintains a single
-// dedicated writer goroutine so Gorilla WebSocket write serialization is
+// dedicated writer goroutine so WebSocket write serialization is
 // guaranteed, buffers unconfirmed outbound DATA payloads for lossless
 // `/v4/reconnect` replay, and exposes standard net.Conn deadlines.
 type iapConn struct {

@@ -73,11 +73,11 @@ func Copy(text string) error {
 	defer cancel()
 	cmd := exec.CommandContext(ctx, bin, args...)
 	cmd.Stdin = strings.NewReader(text)
-	if out, err := cmd.CombinedOutput(); err != nil {
-		msg := strings.TrimSpace(string(out))
-		if msg != "" {
-			return fmt.Errorf("write clipboard (%s): %w: %s", bin, err, msg)
-		}
+	// Leave Stdout/Stderr nil so os/exec binds them to /dev/null. On Linux/X11,
+	// xclip forks a background child holding the selection that inherits open
+	// stdout/stderr pipes; CombinedOutput() would block indefinitely waiting for
+	// pipe EOF even after the parent exits.
+	if err := cmd.Run(); err != nil {
 		return fmt.Errorf("write clipboard (%s): %w", bin, err)
 	}
 	return nil

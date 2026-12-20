@@ -172,14 +172,37 @@ func (r *projectRegistry) save(data registryData) error {
 	if err != nil {
 		return fmt.Errorf("marshal project registry: %w", err)
 	}
-	tmp := r.registryPath + ".tmp"
-	if err := os.WriteFile(tmp, out, 0o600); err != nil {
+	dir := filepath.Dir(r.registryPath)
+	tmpFile, err := os.CreateTemp(dir, ".projects-*.tmp")
+	if err != nil {
+		return fmt.Errorf("create temp project registry: %w", err)
+	}
+	tmp := tmpFile.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmp)
+		}
+	}()
+	if err := tmpFile.Chmod(0o600); err != nil {
+		_ = tmpFile.Close()
+		return fmt.Errorf("chmod project registry: %w", err)
+	}
+	if _, err := tmpFile.Write(out); err != nil {
+		_ = tmpFile.Close()
 		return fmt.Errorf("write project registry: %w", err)
 	}
+	if err := tmpFile.Sync(); err != nil {
+		_ = tmpFile.Close()
+		return fmt.Errorf("sync project registry: %w", err)
+	}
+	if err := tmpFile.Close(); err != nil {
+		return fmt.Errorf("close project registry: %w", err)
+	}
 	if err := os.Rename(tmp, r.registryPath); err != nil {
-		_ = os.Remove(tmp)
 		return fmt.Errorf("rename project registry: %w", err)
 	}
+	cleanup = false
 	return nil
 }
 

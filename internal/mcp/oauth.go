@@ -534,6 +534,7 @@ func (m *OAuthFlowManager) StartFlow(
 	}
 	finishFlows(evicted, errOAuthFlowSuperseded)
 
+	oauthClient := newOAuthHTTPClient(serverURL, m.httpClient.Transport)
 	flowID := "mcp-oauth-" + uuid.New().String()
 	flow := &pendingOAuthFlow{
 		id:           flowID,
@@ -544,7 +545,7 @@ func (m *OAuthFlowManager) StartFlow(
 		requireIss:   issRequired && asm.Issuer != "",
 		state:        rand.Text(),
 		codeVerifier: oauth2.GenerateVerifier(),
-		httpClient:   m.httpClient,
+		httpClient:   oauthClient,
 		onSuccess:    onSuccess,
 		done:         make(chan struct{}),
 	}
@@ -559,7 +560,7 @@ func (m *OAuthFlowManager) StartFlow(
 	}
 	redirectURL := callback.redirectURL
 
-	clientID, clientSecret, authStyle, err := resolveOAuthClient(ctx, m.httpClient, cfg, asm, redirectURL)
+	clientID, clientSecret, authStyle, err := resolveOAuthClient(ctx, oauthClient, cfg, asm, redirectURL)
 	if err != nil {
 		callback.close()
 		return nil, err

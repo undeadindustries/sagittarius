@@ -163,21 +163,25 @@ func safeOAuthDialContext(ctx context.Context, network, addr string) (net.Conn, 
 	if err != nil {
 		return nil, err
 	}
-	var safeIP net.IP
+	if len(ips) == 0 {
+		return nil, fmt.Errorf("mcp oauth: no valid IP for host %s", host)
+	}
 	for _, ip := range ips {
 		if isPrivateOAuthIP(ip) {
 			return nil, fmt.Errorf("%w: %s resolves to %s", errOAuthSSRFBlocked, host, ip.String())
 		}
-		if safeIP == nil {
-			safeIP = ip
-		}
-	}
-	if safeIP == nil {
-		return nil, fmt.Errorf("mcp oauth: no valid IP for host %s", host)
 	}
 	d := net.Dialer{
 		Timeout:   mcpDialTimeout,
 		KeepAlive: 30 * time.Second,
 	}
-	return d.DialContext(ctx, network, net.JoinHostPort(safeIP.String(), port))
+	var lastErr error
+	for _, ip := range ips {
+		conn, dialErr := d.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
+		if dialErr == nil {
+			return conn, nil
+		}
+		lastErr = dialErr
+	}
+	return nil, lastErr
 }

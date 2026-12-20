@@ -1822,7 +1822,9 @@ func runSelfUpdate(skipDaemonNotify bool) int {
 	}
 
 	fmt.Printf("Checking for updates (current: %s)...\n", version.Version)
-	res, err := selfupdate.Install(context.Background(), opts)
+	updateCtx, stopSignals := signal.NotifyContext(context.Background(), os.Interrupt)
+	defer stopSignals()
+	res, err := selfupdate.Install(updateCtx, opts)
 	if err != nil {
 		if err.Error() == "already at latest version" {
 			fmt.Println("Sagittarius is up to date.")

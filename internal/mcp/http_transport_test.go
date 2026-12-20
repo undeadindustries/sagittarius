@@ -7,6 +7,8 @@ import (
 	"net/http/httptest"
 	"testing"
 	"time"
+
+	"github.com/modelcontextprotocol/go-sdk/oauthex"
 )
 
 func TestNewMCPStreamTransportLeavesClientTimeoutZero(t *testing.T) {
@@ -49,4 +51,17 @@ func TestNewOAuthHTTPClientBlocksPrivateIPForRemoteServer(t *testing.T) {
 		t.Fatalf("local OAuth client Do(loopback) err = %v, want nil", err)
 	}
 	_ = resp.Body.Close()
+
+	// Dynamic client registration against a loopback endpoint for a remote HTTPS
+	// MCP server must be blocked by the SSRF-guarded OAuth client.
+	_, _, _, regErr := resolveOAuthClient(
+		context.Background(),
+		remoteClient,
+		ServerConfig{Name: "remote-mcp", URL: "https://mcp.example.com/sse"},
+		&oauthex.AuthServerMeta{RegistrationEndpoint: srv.URL + "/register"},
+		"http://127.0.0.1:12345/callback",
+	)
+	if !errors.Is(regErr, errOAuthSSRFBlocked) {
+		t.Fatalf("resolveOAuthClient(loopback registration_endpoint) err = %v, want errOAuthSSRFBlocked", regErr)
+	}
 }

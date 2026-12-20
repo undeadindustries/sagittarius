@@ -3088,7 +3088,7 @@ func scrollbackRoleToRole(r ui.ScrollbackRole) scrollRole {
 }
 
 // copyToClipboard returns a command that copies text to the local clipboard off
-// the UI goroutine. atotto shells out to xclip/wl-copy/pbcopy, which can block,
+// the UI goroutine. internal/clipboard shells out to xclip/wl-copy/pbcopy/clip, which can block,
 // so the copy runs inside the command and reports back via clipboardResultMsg
 // rather than blocking Update.
 func (m *model) copyToClipboard(text string) tea.Cmd {
