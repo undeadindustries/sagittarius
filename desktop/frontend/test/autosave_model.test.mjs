@@ -230,3 +230,43 @@ test("AutoSaveController defers saves during agent turn and flushes on turn_done
   await Promise.resolve();
   assert.deepEqual(saves, ["/ws:src/other.ts", "/ws:src/app.ts"]);
 });
+
+test("onAgentTurnDone defers clearing while a sibling session on the same workspace is busy", async () => {
+  const saves = [];
+  let siblingBusy = true;
+  const ctrl = new AutoSaveController({
+    isWorkspaceAgentBusy: () => siblingBusy,
+    getBufferState: () => ({
+      dirty: true,
+      conflict: false,
+      readOnly: false,
+      truncated: false,
+      binary: false,
+      restoredUnconfirmed: false,
+      hostConnected: true,
+      agentWroteThisTurn: ctrl.isAgentWritingPath("/ws", "a.ts"),
+    }),
+    saveBuffer: async (_ws, rel) => {
+      saves.push(rel);
+      return true;
+    },
+  });
+  ctrl.setWorkspaceConfig("/ws", "onFocusChange", 1000);
+  ctrl.markAgentWrote("/ws", ["a.ts"]);
+  ctrl.onEditorBlur("/ws", "a.ts");
+  await Promise.resolve();
+  assert.deepEqual(saves, []);
+
+  // First session finishes while sibling is still busy -> do not clear or flush yet.
+  ctrl.onAgentTurnDone("/ws");
+  await Promise.resolve();
+  assert.equal(ctrl.isAgentWritingPath("/ws", "a.ts"), true);
+  assert.deepEqual(saves, []);
+
+  // Sibling session finishes -> clears and flushes deferred save.
+  siblingBusy = false;
+  ctrl.onAgentTurnDone("/ws");
+  await Promise.resolve();
+  assert.equal(ctrl.isAgentWritingPath("/ws", "a.ts"), false);
+  assert.deepEqual(saves, ["a.ts"]);
+});

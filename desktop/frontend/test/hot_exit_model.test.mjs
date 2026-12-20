@@ -261,3 +261,48 @@ test("HotExitScheduler persists untitled metadata and skips untitled entries dur
   assert.ok(renamed);
   assert.equal(renamed.untitled, undefined);
 });
+
+test("remapPaths awaits in-flight save before calling renameRecord", async () => {
+  const clock = createFakeClock();
+  const events = [];
+  let releaseSave = () => {};
+  const sched = new HotExitScheduler({
+    debounceMs: 100,
+    maxWaitMs: 500,
+    setTimer: clock.setTimer,
+    clearTimer: clock.clearTimer,
+    saveRecord: async (rec) => {
+      events.push(`save-start:${rec.relPath}`);
+      await new Promise((resolve) => {
+        releaseSave = resolve;
+      });
+      events.push(`save-end:${rec.relPath}`);
+    },
+    deleteRecord: async () => {},
+    renameRecord: async (_ws, fromRel, toRel) => {
+      events.push(`rename:${fromRel}->${toRel}`);
+    },
+  });
+
+  sched.markDirty({
+    wsKey: "/repo",
+    root: "/repo",
+    relPath: "a.ts",
+    text: "v1",
+    eol: "lf",
+    bom: false,
+    baseHash: "h1",
+    baseMtimeNano: 1,
+  });
+  await clock.advance(100);
+  assert.deepEqual(events, ["save-start:a.ts"]);
+
+  const remapPromise = sched.remapPaths("/repo", "a.ts", "b.ts");
+  await Promise.resolve();
+  // renameRecord must not have fired while saveRecord("a.ts") is still in flight.
+  assert.deepEqual(events, ["save-start:a.ts"]);
+
+  releaseSave();
+  await remapPromise;
+  assert.deepEqual(events, ["save-start:a.ts", "save-end:a.ts", "rename:a.ts->b.ts"]);
+});

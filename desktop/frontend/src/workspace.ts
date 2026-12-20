@@ -1143,6 +1143,15 @@ export class WorkspaceController {
       },
     });
     this.autoSave = new AutoSaveController({
+      isWorkspaceAgentBusy: (wsKey) => {
+        for (const sess of this.sessions.values()) {
+          if (!sess.activeTurnId || !sess.handle.root) continue;
+          if (projectWorkspaceKey(sess.handle.hostId ?? "", sess.handle.root) === wsKey) {
+            return true;
+          }
+        }
+        return false;
+      },
       getBufferState: (wsKey, relPath) => {
         const doc = this.workspaceFileDocs.get(wsKey)?.get(relPath);
         if (!doc || doc.isUntitled()) return null;

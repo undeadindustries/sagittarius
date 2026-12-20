@@ -167,11 +167,28 @@ func (u *UI) handleInboundEvent(ctx context.Context, ev *gcapi.Event) error {
 		if ev.Action == nil {
 			return nil
 		}
+		if key := cardClickDedupeKey(ev); key != "" && u.cfg.Deduplicator.SeenOrAdd(key) {
+			return nil
+		}
 		u.handleCardClicked(ctx, ev)
 		return nil
 	}
 
 	return nil
+}
+
+func cardClickDedupeKey(ev *gcapi.Event) string {
+	if ev == nil || ev.Action == nil {
+		return ""
+	}
+	msgName := ""
+	if ev.Message != nil {
+		msgName = ev.Message.Name
+	}
+	if msgName == "" && ev.EventTime == "" {
+		return ""
+	}
+	return "card:" + msgName + "|" + ev.EventTime + "|" + ev.Action.ActionMethodName
 }
 
 func (u *UI) stopActiveTurn() int {

@@ -74,6 +74,7 @@ export interface AutoSaveWorkspaceConfig {
 export interface AutoSaveControllerDeps {
   getBufferState(wsKey: string, relPath: string): AutoSaveBufferState | null;
   saveBuffer(wsKey: string, relPath: string): Promise<boolean>;
+  isWorkspaceAgentBusy?: ((wsKey: string) => boolean) | undefined;
   setTimer?: ((fn: () => void, ms: number) => TimerHandle) | undefined;
   clearTimer?: ((id: TimerHandle) => void) | undefined;
 }
@@ -168,6 +169,9 @@ export class AutoSaveController {
   }
 
   public onAgentTurnDone(wsKey: string): void {
+    if (this.deps.isWorkspaceAgentBusy?.(wsKey)) {
+      return;
+    }
     this.agentWrittenByWs.delete(wsKey);
     const deferred = this.deferredByWs.get(wsKey);
     if (!deferred || deferred.size === 0) return;

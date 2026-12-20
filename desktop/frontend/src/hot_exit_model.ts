@@ -220,6 +220,11 @@ export class HotExitScheduler {
       u.entry.snap = { ...u.entry.snap, relPath: u.newRel };
       this.entries.set(u.newKey, u.entry);
     }
+    for (const u of updates) {
+      while (u.entry.inFlight) {
+        await u.entry.inFlight.catch(() => undefined);
+      }
+    }
     if (this.deps.renameRecord) {
       try {
         await this.deps.renameRecord(wsKey, fromRel, toRel);
@@ -319,7 +324,7 @@ export class HotExitScheduler {
   }
 
   private async saveEntryNow(entry: TrackedEntry): Promise<void> {
-    if (entry.inFlight) {
+    while (entry.inFlight) {
       await entry.inFlight.catch(() => undefined);
     }
     const key = entryKey(entry.snap.wsKey, entry.snap.relPath);

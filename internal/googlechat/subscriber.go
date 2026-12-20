@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"sync"
 
 	"cloud.google.com/go/pubsub/v2"
@@ -88,8 +89,10 @@ func (s *PubSubSubscriber) Receive(ctx context.Context, handler func(ctx context
 	err = sub.Receive(ctx, func(msgCtx context.Context, msg *pubsub.Message) {
 		ev, decErr := DecodeEvent(msg.Data)
 		if decErr != nil {
-			// Malformed message: nack or ack to avoid poison pill
-			msg.Nack()
+			// Permanently malformed payload: Ack so Pub/Sub does not redeliver
+			// the poison pill in an infinite loop.
+			slog.Warn("googlechat: dropping malformed pubsub event", "id", msg.ID, "err", decErr)
+			msg.Ack()
 			return
 		}
 
