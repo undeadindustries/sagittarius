@@ -601,6 +601,7 @@ func TestProvision_DownloadTimeoutFlagsStderrFallbackAndExpiredCtx(t *testing.T)
 		_, err := remote.Provision(ctx, remote.ProvisionOptions{
 			Profile:        config.RemoteHostProfile{SSH: "devbox"},
 			Confirm:        true,
+			BatchMode:      true,
 			ClientVersion:  "v0.30.2",
 			ReleaseBaseURL: srv.URL,
 			CacheDir:       t.TempDir(),
