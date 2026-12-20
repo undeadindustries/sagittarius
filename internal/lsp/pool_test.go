@@ -200,7 +200,19 @@ func TestPoolNotifyFilesChangedAndDiagnosticsWatchedFiles(t *testing.T) {
 	}
 
 	// Pool.NotifyFilesChanged forwards fileA1 (under rootA) and ignores fileB1 (outside rootA).
-	pool.NotifyFilesChanged([]string{fileA1, fileB1}, FileChangeCreated)
+	// Also verify already-open fileA2 receives an updated didChange when modified on disk.
+	if err := os.WriteFile(fileA2, []byte("TRIGGER_DIAG\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	pool.NotifyFilesChanged([]string{fileA1, fileA2, fileB1}, FileChangeCreated)
+
+	clientA.mu.Lock()
+	verAfterSync := clientA.docVersions[pathToURI(fileA2)]
+	clientA.mu.Unlock()
+	if verAfterSync != 3 {
+		t.Fatalf("docVersions[fileA2] after NotifyFilesChanged = %d, want 3 (didOpen=1, didChange=2, sync=3)", verAfterSync)
+	}
+
 	// Close flushes stdin and waits for fake server exit so watchedLog is fully written.
 	pool.Close()
 
@@ -211,13 +223,16 @@ func TestPoolNotifyFilesChangedAndDiagnosticsWatchedFiles(t *testing.T) {
 	got := string(raw)
 	wantA1 := fmt.Sprintf("1 %s", pathToURI(fileA1))
 	wantA2 := fmt.Sprintf("1 %s", pathToURI(fileA2))
-	if strings.Count(got, wantA2) != 1 {
-		t.Fatalf("watchedLog = %q, want %q once (first Diagnostics only)", got, wantA2)
+	if strings.Count(got, wantA2) != 2 {
+		t.Fatalf("watchedLog = %q, want %q twice (first Diagnostics + NotifyFilesChanged)", got, wantA2)
 	}
 	if strings.Count(got, wantA1) != 1 {
 		t.Fatalf("watchedLog = %q, want %q once from NotifyFilesChanged", got, wantA1)
 	}
 	if strings.Contains(got, pathToURI(fileB1)) {
 		t.Fatalf("watchedLog = %q, must not include out-of-root %s", got, fileB1)
+	}
+	if isPathWithinRoot("/ws/app", "/ws/app/../other/a.py") {
+		t.Fatal("isPathWithinRoot must reject uncleaned POSIX traversal path")
 	}
 }

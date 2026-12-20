@@ -267,4 +267,21 @@ func TestProjectChecksRuffFormatIsAdvisory(t *testing.T) {
 	if fmtEntry == nil || fmtEntry["ok"] != false || fmtEntry["advisory"] != true {
 		t.Fatalf("format entry = %#v, want ok=false and advisory=true", fmtEntry)
 	}
+
+	// Failing ruff check (lint) must still flip all_ok to false and not be advisory.
+	failLintScript := "#!/bin/sh\nif [ \"$1\" = \"check\" ]; then\n  echo \"app.py:1:1: F401 unused\"\n  exit 1\nfi\nexit 0\n"
+	if err := os.WriteFile(filepath.Join(bin, "ruff"), []byte(failLintScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	res2, err := tool.Execute(t.Context(), map[string]any{})
+	if err != nil {
+		t.Fatalf("Execute(fail lint): %v", err)
+	}
+	if res2["all_ok"] != false {
+		t.Fatalf("all_ok = %v, want false when ruff check fails (%#v)", res2["all_ok"], res2["checks"])
+	}
+	lintEntry := checkEntry(t, res2, "lint")
+	if lintEntry == nil || lintEntry["ok"] != false || lintEntry["advisory"] != nil {
+		t.Fatalf("lint entry = %#v, want ok=false without advisory=true", lintEntry)
+	}
 }

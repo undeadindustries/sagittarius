@@ -100,6 +100,7 @@ func applyReportedOutcome(harnessStatus, outcome string) string {
 // prompts and card formatters keep working.
 func buildSubagentResult(child *subagent, class config.SubagentClass, runErr error, attempt, maxAttempts int) map[string]any {
 	summary := ""
+	finalTurnText := ""
 	filesChanged := []string{}
 	checksRan := false
 	checksOK := false
@@ -108,6 +109,7 @@ func buildSubagentResult(child *subagent, class config.SubagentClass, runErr err
 	childModel := ""
 	if child != nil && child.runner != nil {
 		summary = child.runner.LastAssistantText()
+		finalTurnText = child.runner.FinalAssistantTurnText()
 		filesChanged = child.runner.writtenPaths()
 		checksRan, checksOK = lastChecksOutcome(child.runner.History())
 		toolCalls = countHistoryToolCalls(child.runner.History())
@@ -132,9 +134,13 @@ func buildSubagentResult(child *subagent, class config.SubagentClass, runErr err
 		if summary == "" || summary == "(subagent finished without producing text)" {
 			summary = resultErr
 		}
-	} else if class == config.SubagentCoding && len(filesChanged) == 0 && strings.TrimSpace(summary) == "" && outcome == reportedOutcomeUnreported {
+	} else if class == config.SubagentCoding && len(filesChanged) == 0 && strings.TrimSpace(finalTurnText) == "" && outcome == reportedOutcomeUnreported {
 		status = subagentStatusFailed
 		resultErr = "coding subagent finished with no files written and no final response"
+		summary = resultErr
+	} else if class == config.SubagentResearch && strings.TrimSpace(finalTurnText) == "" && outcome == reportedOutcomeUnreported {
+		status = subagentStatusFailed
+		resultErr = "research subagent finished with no final response"
 		summary = resultErr
 	} else {
 		status = applyReportedOutcome(status, outcome)

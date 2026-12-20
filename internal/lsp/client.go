@@ -572,6 +572,53 @@ func (c *Client) DidChangeWatchedFiles(absPaths []string, changeType FileChangeT
 	})
 }
 
+// SyncWatchedFiles sends workspace/didChangeWatchedFiles for absPaths and, for
+// any path already open in this LSP client (docVersions[uri] > 0), also pushes
+// an updated textDocument/didChange from disk so open buffers never shadow
+// edits made by parallel coding subagents or batch_fix.
+func (c *Client) SyncWatchedFiles(absPaths []string, changeType FileChangeType) error {
+	if err := c.DidChangeWatchedFiles(absPaths, changeType); err != nil {
+		return err
+	}
+	if changeType == FileChangeDeleted {
+		return nil
+	}
+	readFn := c.readFile
+	if readFn == nil {
+		readFn = os.ReadFile
+	}
+	var firstErr error
+	for _, p := range absPaths {
+		uri := pathToURI(p)
+		if uri == "" {
+			continue
+		}
+		c.mu.Lock()
+		ver := c.docVersions[uri]
+		c.mu.Unlock()
+		if ver == 0 {
+			continue
+		}
+		b, err := readFn(p)
+		if err != nil {
+			continue
+		}
+		nextVer := ver + 1
+		if err := c.DidChange(p, string(b), nextVer); err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
+		c.mu.Lock()
+		if c.docVersions[uri] < nextVer {
+			c.docVersions[uri] = nextVer
+		}
+		c.mu.Unlock()
+	}
+	return firstErr
+}
+
 // DidOpen tells the server a file was opened.
 func (c *Client) DidOpen(path string, text string) error {
 	return c.notify("textDocument/didOpen", map[string]any{
@@ -640,7 +687,9 @@ func (c *Client) Diagnostics(ctx context.Context, absPaths []string) ([]diagnost
 	}
 	c.mu.Unlock()
 	if len(newlyCreated) > 0 {
-		_ = c.DidChangeWatchedFiles(newlyCreated, FileChangeCreated)
+		if err := c.DidChangeWatchedFiles(newlyCreated, FileChangeCreated); err != nil {
+			slog.Debug("lsp: notify watched files before didOpen failed", slog.Any("error", err))
+		}
 	}
 
 	for i, uri := range uris {

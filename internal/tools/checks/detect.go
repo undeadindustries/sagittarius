@@ -160,7 +160,7 @@ var (
 )
 
 func goPlan(fix bool) Plan {
-	format := Check{Name: "format", Command: "gofmt", Args: []string{"-l", "."}, FileScoped: true, Extensions: goExtensions, FailOnOutput: true}
+	format := Check{Name: "format", Command: "gofmt", Args: []string{"-l", "."}, FileScoped: true, Extensions: goExtensions, FailOnOutput: true, Advisory: true}
 	if fix {
 		format = Check{Name: "format", Command: "gofmt", Args: []string{"-w", "."}, FileScoped: true, Extensions: goExtensions, Mutates: true}
 	}
@@ -192,7 +192,7 @@ func nodePlanWithStat(fix bool, has func(string) bool) Plan {
 	if fix {
 		lint = Check{Name: "lint", Command: "eslint", Args: []string{"--fix", "."}, FileScoped: true, Extensions: scriptExtensions, Mutates: true}
 	}
-	format := Check{Name: "format", Command: "prettier", Args: []string{"--check", "."}, FileScoped: true, Extensions: prettierExtensions}
+	format := Check{Name: "format", Command: "prettier", Args: []string{"--check", "."}, FileScoped: true, Extensions: prettierExtensions, Advisory: true}
 	if fix {
 		format = Check{Name: "format", Command: "prettier", Args: []string{"--write", "."}, FileScoped: true, Extensions: prettierExtensions, Mutates: true}
 	}
@@ -224,7 +224,7 @@ func pythonPlan(fix bool) Plan {
 }
 
 func rustPlan(fix bool) Plan {
-	format := Check{Name: "format", Command: "cargo", Args: []string{"fmt", "--check"}}
+	format := Check{Name: "format", Command: "cargo", Args: []string{"fmt", "--check"}, Advisory: true}
 	if fix {
 		format = Check{Name: "format", Command: "cargo", Args: []string{"fmt"}, Mutates: true}
 	}

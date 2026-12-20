@@ -850,4 +850,36 @@ func TestCollectSkipCrossFileSkipsLSPMypyAndModuleChecks(t *testing.T) {
 	if len(rep.Findings) != 1 || rep.Findings[0].Tool != "ruff" {
 		t.Fatalf("expected single-file ruff check to run under SkipCrossFile=true, got %+v", rep.Findings)
 	}
+
+	// Go project with ModuleChecks (go vet / go build): SkipCrossFile=true must
+	// skip ModuleChecks even when ModuleWide=true and LSP=nil.
+	goWS := t.TempDir()
+	if err := os.WriteFile(filepath.Join(goWS, "go.mod"), []byte("module demo\n\ngo 1.27\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(goWS, "main.go"), []byte("package main\nfunc main() {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	goBin := t.TempDir()
+	if err := os.WriteFile(filepath.Join(goBin, "go"), []byte("#!/bin/sh\necho \"module check should not run\"\nexit 1\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(goBin, "gofmt"), []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	goRep, err := Collect(context.Background(), Options{
+		Root:            goWS,
+		Paths:           []string{"main.go"},
+		ModuleWide:      true,
+		SkipCrossFile:   true,
+		Timeout:         5 * time.Second,
+		RepoLocalPolicy: RepoLocalAllow,
+		Env:             []string{"PATH=" + goBin + ":/bin:/usr/bin"},
+	})
+	if err != nil {
+		t.Fatalf("Collect(go): %v", err)
+	}
+	if len(goRep.Findings) != 0 {
+		t.Fatalf("SkipCrossFile=true leaked Go ModuleChecks findings: %+v", goRep.Findings)
+	}
 }

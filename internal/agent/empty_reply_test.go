@@ -257,4 +257,62 @@ func TestEmptyReplyCodingSubagentZeroWritesNudgeAndFail(t *testing.T) {
 			t.Fatalf("status = %v, want completed when non-empty explanation given (%v)", res["status"], res)
 		}
 	})
+
+	t.Run("preamble text on earlier tool round does not mask silent zero-write failure", func(t *testing.T) {
+		t.Parallel()
+		preambleRead := []provider.StreamResponse{
+			{TextDelta: "Let me inspect seed.txt first."},
+			{ToolCalls: []provider.ToolCall{{
+				Name: tools.ReadFileToolName,
+				Args: map[string]any{tools.ParamFilePath: "seed.txt"},
+			}}},
+			{Done: true},
+		}
+		child, _ := newLeasedChild(t, t.TempDir(), [][]provider.StreamResponse{
+			preambleRead,
+			empty,
+			empty,
+		})
+		if _, err := child.run(testContext(t), "build out.txt", func(string) {}); err != nil {
+			t.Fatalf("child.run: %v", err)
+		}
+		res := buildSubagentResult(child, "coding", nil, 1, 2)
+		if res["status"] != subagentStatusFailed {
+			t.Fatalf("status = %v, want failed when final turn is empty despite earlier preamble (%v)", res["status"], res)
+		}
+	})
+
+	t.Run("research subagent reasoning-only empty reply is nudged and fails if still empty", func(t *testing.T) {
+		t.Parallel()
+		root := t.TempDir()
+		gen := &fakeGenerator{batches: [][]provider.StreamResponse{
+			reasoningOnly,
+			empty,
+		}}
+		runner, err := NewRunner(RunnerConfig{
+			Generator:    gen,
+			Model:        "test-model",
+			WorkDir:      root,
+			ApprovalMode: ApprovalYolo,
+			Interactive:  false,
+			AgentID:      "research-1",
+		})
+		if err != nil {
+			t.Fatalf("NewRunner: %v", err)
+		}
+		child := &subagent{runner: runner, id: "research-1", desc: "investigate"}
+		if _, err := child.run(testContext(t), "check layout", func(string) {}); err != nil {
+			t.Fatalf("child.run: %v", err)
+		}
+		if got := gen.calls(); got != 2 {
+			t.Fatalf("generator calls = %d, want 2 (reasoning-only + summary nudge)", got)
+		}
+		res := buildSubagentResult(child, "research", nil, 1, 2)
+		if res["status"] != subagentStatusFailed {
+			t.Fatalf("research empty status = %v, want failed (%v)", res["status"], res)
+		}
+		if errText, _ := res["error"].(string); !strings.Contains(errText, "no final response") {
+			t.Fatalf("research empty error = %q, want no final response", errText)
+		}
+	})
 }

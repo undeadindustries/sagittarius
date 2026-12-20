@@ -1869,13 +1869,26 @@ outerLoop:
 						}
 						continue
 					}
+					if r.isSubagent() && (toolsRan || hadReasoning) && res.FinishReason == "" && !emptyNudged && ctx.Err() == nil {
+						emptyNudged = true
+						r.historyMu.Lock()
+						r.history = append(r.history, provider.Message{
+							Role:  provider.RoleUser,
+							Parts: []provider.Part{{Text: emptySummaryNudge}},
+						})
+						r.historyMu.Unlock()
+						if r.sessionRecorder != nil {
+							r.sessionRecorder.RecordHarnessMessage(emptySummaryNudge)
+						}
+						continue
+					}
 					if !hadReasoning {
 						switch {
 						case !toolsRan && res.FinishReason != "":
 							// FinishNotice already named the stop. The context-window
 							// line is a guess for a silent 200, and it is wrong when
 							// the provider said the reply was malformed or filtered.
-						case !toolsRan:
+						case !toolsRan && !emptyNudged:
 							out <- ui.StreamEvent{Type: ui.StreamError, Text: emptyModelReplyMsg}
 							r.setState(StateDone)
 							out <- ui.StreamEvent{Type: ui.StreamDone}
@@ -4005,6 +4018,29 @@ func (r *Runner) LastAssistantText() string {
 	r.historyMu.RLock()
 	defer r.historyMu.RUnlock()
 	return lastAssistantText(r.history)
+}
+
+// FinalAssistantTurnText returns the text of the final message in history when
+// it is a model turn, or "" when the turn ended without appending assistant
+// text (for example after an empty reply following a tool call or harness
+// nudge). Used by subagent hand-off classification so preamble text emitted
+// alongside an earlier tool call cannot mask an empty closing reply.
+func (r *Runner) FinalAssistantTurnText() string {
+	r.historyMu.RLock()
+	defer r.historyMu.RUnlock()
+	if len(r.history) == 0 || r.history[len(r.history)-1].Role != provider.RoleModel {
+		return ""
+	}
+	var b strings.Builder
+	for _, p := range r.history[len(r.history)-1].Parts {
+		if p.Text != "" {
+			if b.Len() > 0 {
+				b.WriteString("\n")
+			}
+			b.WriteString(p.Text)
+		}
+	}
+	return b.String()
 }
 
 // firstUserText returns the text of the first user message in history, used as

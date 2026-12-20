@@ -494,7 +494,7 @@ var registry = []Language{
 		RootMarkers: []string{"compile_commands.json", "compile_flags.txt", "CMakeLists.txt", "Makefile"},
 		FileChecks: []Tool{
 			{Name: "clang-format", Command: "clang-format", Args: []string{"--dry-run", "-Werror"}, Severity: SeverityStyle, InstallHint: "install clang-format"},
-			{Name: "clang-tidy", Command: "clang-tidy", Args: []string{}, Severity: SeverityWarning, Precondition: func(root string) bool { return exists(root, "compile_commands.json") }, PreconditionFS: anyExistsFS("compile_commands.json"), InstallHint: "install clang-tidy"},
+			{Name: "clang-tidy", Command: "clang-tidy", Args: []string{}, CrossFile: true, Severity: SeverityWarning, Precondition: func(root string) bool { return exists(root, "compile_commands.json") }, PreconditionFS: anyExistsFS("compile_commands.json"), InstallHint: "install clang-tidy"},
 		},
 		Server: &ServerSpec{
 			Command: "clangd",
@@ -642,7 +642,7 @@ var registry = []Language{
 		Extensions:  []string{".tf"},
 		RootMarkers: []string{".terraform"},
 		FileChecks: []Tool{
-			{Name: "terraform validate", Command: "terraform", Args: []string{"validate"}, Severity: SeverityError, Precondition: func(root string) bool { return exists(root, ".terraform") }, PreconditionFS: anyExistsFS(".terraform"), InstallHint: "install terraform"},
+			{Name: "terraform validate", Command: "terraform", Args: []string{"validate"}, CrossFile: true, Severity: SeverityError, Precondition: func(root string) bool { return exists(root, ".terraform") }, PreconditionFS: anyExistsFS(".terraform"), InstallHint: "install terraform"},
 			{Name: "tflint", Command: "tflint", Args: []string{}, Severity: SeverityWarning, Precondition: func(root string) bool { return exists(root, ".tflint.hcl") }, PreconditionFS: anyExistsFS(".tflint.hcl"), InstallHint: "install tflint"},
 		},
 	},

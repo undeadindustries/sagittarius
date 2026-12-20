@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"path"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -257,7 +258,7 @@ func (p *Pool) NotifyFilesChanged(absPaths []string, changeType FileChangeType) 
 		if len(matched) == 0 {
 			continue
 		}
-		if err := t.client.DidChangeWatchedFiles(matched, changeType); err != nil {
+		if err := t.client.SyncWatchedFiles(matched, changeType); err != nil {
 			slog.Debug("lsp pool: notify watched files failed", slog.String("root", t.rootDir), slog.Any("error", err))
 		}
 	}
@@ -270,11 +271,12 @@ func isPathWithinRoot(rootDir, targetPath string) bool {
 	// Remote POSIX paths (even when running on a Windows client).
 	if strings.HasPrefix(rootDir, "/") && !strings.ContainsRune(rootDir, '\\') &&
 		strings.HasPrefix(targetPath, "/") && !strings.ContainsRune(targetPath, '\\') {
-		cleanRoot := strings.TrimRight(rootDir, "/")
-		if cleanRoot == "" {
+		cleanRoot := path.Clean(rootDir)
+		cleanTarget := path.Clean(targetPath)
+		if cleanRoot == "/" {
 			return true
 		}
-		return targetPath == cleanRoot || strings.HasPrefix(targetPath, cleanRoot+"/")
+		return cleanTarget == cleanRoot || strings.HasPrefix(cleanTarget, cleanRoot+"/")
 	}
 	cleanRoot := filepath.Clean(rootDir)
 	cleanTarget := filepath.Clean(targetPath)
