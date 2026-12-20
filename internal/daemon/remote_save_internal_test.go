@@ -17,7 +17,7 @@ func TestHandleRemoteSaveCreateOnly(t *testing.T) {
 	t.Setenv("SAGITTARIUS_HOME", home)
 	t.Setenv("SAGITTARIUS_FORCE_FILE_STORAGE", "true")
 
-	srv, err := NewServer(ServerOptions{})
+	srv, err := NewServer(ServerOptions{SkipLoginShellEnv: true})
 	if err != nil {
 		t.Fatalf("NewServer: %v", err)
 	}

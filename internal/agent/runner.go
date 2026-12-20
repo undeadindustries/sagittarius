@@ -281,6 +281,9 @@ type Runner struct {
 	// loadCustomPrompt reads a custom prompt by name. Set once at
 	// construction; tests replace it to avoid touching the user's home.
 	loadCustomPrompt func(name string) (string, error)
+	// transientBackoffFn overrides transientFinishBackoff in tests so retry
+	// logic runs without multi-second sleeps. Nil uses transientFinishBackoff.
+	transientBackoffFn func(attempt int) time.Duration
 	// approvalMu guards approval, which Alt+Y swaps at runtime. It may be
 	// taken while regMu is held, never the reverse.
 	approvalMu sync.RWMutex
@@ -3480,7 +3483,11 @@ func (r *Runner) retryTransientFinish(
 		return false, true
 	case out <- notice:
 	}
-	timer := time.NewTimer(transientFinishBackoff(*retries))
+	backoffFn := r.transientBackoffFn
+	if backoffFn == nil {
+		backoffFn = transientFinishBackoff
+	}
+	timer := time.NewTimer(backoffFn(*retries))
 	defer timer.Stop()
 	select {
 	case <-ctx.Done():

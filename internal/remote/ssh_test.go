@@ -867,3 +867,58 @@ printf '/srv/app\n'
 		t.Fatal("CreateRemoteDir accepted invalid RunAsUser")
 	}
 }
+
+func TestExecSSH_CancelKillsProcessGroup(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX process-group cancellation test")
+	}
+
+	tmp := t.TempDir()
+	started := filepath.Join(tmp, "started")
+	fakeSSH := filepath.Join(tmp, "fake-ssh.sh")
+	// Spawn a background grandchild holding stdout/stderr open for 30s so a
+	// single-PID Kill would leave ExecSSH blocked waiting for pipe EOF.
+	script := "#!/bin/sh\nsleep 30 &\n: > " + started + "\nwait\n"
+	if err := os.WriteFile(fakeSSH, []byte(script), 0o755); err != nil {
+		t.Fatalf("write fake-ssh: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		ticker := time.NewTicker(10 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				if _, err := os.Stat(started); err == nil {
+					cancel()
+					return
+				}
+			}
+		}
+	}()
+
+	start := time.Now()
+	_, _, err := remote.ExecSSH(ctx, remote.SSHDialOptions{
+		Destination:   "alice@devbox",
+		RemoteCommand: "echo hi",
+		BatchMode:     true,
+		SSHBinary:     fakeSSH,
+	}, nil)
+	elapsed := time.Since(start)
+	cancel()
+	<-done
+
+	if err == nil {
+		t.Fatal("ExecSSH succeeded after context cancellation, want error")
+	}
+	if elapsed > 2*time.Second {
+		t.Fatalf("ExecSSH took %v to cancel with grandchild holding pipes, want < 2s", elapsed)
+	}
+}

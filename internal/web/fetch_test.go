@@ -2,12 +2,14 @@ package web
 
 import (
 	"context"
+	"errors"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func TestParsePrompt(t *testing.T) {
@@ -199,8 +201,16 @@ func TestFetchURLBlocksPrivateIP(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	if _, err := FetchURL(context.Background(), srv.URL, 1024); err == nil {
+	start := time.Now()
+	_, err := FetchURL(context.Background(), srv.URL, 1024)
+	if err == nil {
 		t.Fatal("expected fetch to fail due to private IP block, but it succeeded")
+	}
+	if !errors.Is(err, errPrivateIPBlocked) {
+		t.Fatalf("err = %v, want errPrivateIPBlocked", err)
+	}
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Fatalf("FetchURL took %v on private IP block, want immediate fail without retry backoff", elapsed)
 	}
 }
 
@@ -217,12 +227,19 @@ func TestFetchURLIgnoresEnvProxyForSSRF(t *testing.T) {
 	t.Setenv("HTTPS_PROXY", proxy.URL)
 	t.Setenv("NO_PROXY", "")
 
+	start := time.Now()
 	_, err := FetchURL(context.Background(), "http://169.254.169.254/latest/meta-data/", 1024)
 	if err == nil {
 		t.Fatal("expected FetchURL to block 169.254.169.254 even when HTTP_PROXY is set")
 	}
+	if !errors.Is(err, errPrivateIPBlocked) {
+		t.Fatalf("err = %v, want errPrivateIPBlocked", err)
+	}
 	if !strings.Contains(err.Error(), "access to private IP blocked") {
 		t.Fatalf("unexpected error %q, want private IP block", err.Error())
+	}
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Fatalf("FetchURL took %v on metadata IP block, want immediate fail without retry backoff", elapsed)
 	}
 	if got := proxyHits.Load(); got != 0 {
 		t.Fatalf("proxy received %d requests, want 0", got)

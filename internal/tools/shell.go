@@ -324,8 +324,15 @@ func (t *shellTool) run(ctx context.Context, command string, explicitBackground 
 	go func() {
 		err := ptyProc.Wait()
 		// Give the PTY read loop a brief moment to flush OS buffers before
-		// we close the master and potentially drop unread data.
-		time.Sleep(50 * time.Millisecond)
+		// we close the master and potentially drop unread data. When no orphan
+		// process holds the slave FD open, the read loop reaches EOF and closes
+		// ioDone immediately, avoiding a fixed 50ms sleep per command.
+		drainTimer := time.NewTimer(50 * time.Millisecond)
+		select {
+		case <-ioDone:
+			drainTimer.Stop()
+		case <-drainTimer.C:
+		}
 		_ = ptyProc.Close() // Close PTY after wait to unblock Read
 		waitErr <- err
 		if backgrounded.Load() {

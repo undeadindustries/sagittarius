@@ -3,6 +3,7 @@ package web
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -192,6 +193,11 @@ func isPrivateIP(ip net.IP) bool {
 		siteLocalV6Prefix.Contains(addr)
 }
 
+// errPrivateIPBlocked is returned by safeDialContext when a target hostname or
+// resolved IP falls in a private, loopback, link-local, or reserved range.
+// FetchURL treats it as a permanent SSRF rejection and skips retry backoff.
+var errPrivateIPBlocked = errors.New("access to private IP blocked")
+
 func safeDialContext(ctx context.Context, network, addr string) (net.Conn, error) {
 	host, port, err := net.SplitHostPort(addr)
 	if err != nil {
@@ -199,7 +205,7 @@ func safeDialContext(ctx context.Context, network, addr string) (net.Conn, error
 	}
 
 	if strings.EqualFold(host, "localhost") {
-		return nil, fmt.Errorf("access to private IP blocked: %s", addr)
+		return nil, fmt.Errorf("%w: %s", errPrivateIPBlocked, addr)
 	}
 
 	ips, err := net.DefaultResolver.LookupIP(ctx, "ip", host)
@@ -210,7 +216,7 @@ func safeDialContext(ctx context.Context, network, addr string) (net.Conn, error
 	var safeIP net.IP
 	for _, ip := range ips {
 		if isPrivateIP(ip) {
-			return nil, fmt.Errorf("access to private IP blocked: %s resolves to %s", host, ip.String())
+			return nil, fmt.Errorf("%w: %s resolves to %s", errPrivateIPBlocked, host, ip.String())
 		}
 		if safeIP == nil {
 			safeIP = ip
@@ -282,6 +288,9 @@ func FetchURL(ctx context.Context, u string, maxBytes int) ([]byte, error) {
 
 		resp, err := safeHTTPClient.Do(req)
 		if err != nil {
+			if errors.Is(err, errPrivateIPBlocked) || ctx.Err() != nil {
+				return nil, err
+			}
 			lastErr = err
 			continue
 		}

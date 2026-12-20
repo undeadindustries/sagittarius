@@ -26,7 +26,25 @@ func newTransientRunner(t *testing.T, gen *fakeGenerator) *Runner {
 	if err != nil {
 		t.Fatalf("NewRunner: %v", err)
 	}
+	runner.transientBackoffFn = func(int) time.Duration { return time.Millisecond }
 	return runner
+}
+
+func TestTransientFinishBackoffSchedule(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		attempt int
+		want    time.Duration
+	}{
+		{attempt: 1, want: transientFinishBackoffFirst},
+		{attempt: 2, want: transientFinishBackoffSecond},
+		{attempt: 3, want: transientFinishBackoffSecond},
+	}
+	for _, tc := range tests {
+		if got := transientFinishBackoff(tc.attempt); got != tc.want {
+			t.Errorf("transientFinishBackoff(%d) = %v, want %v", tc.attempt, got, tc.want)
+		}
+	}
 }
 
 func userMessages(t *testing.T, runner *Runner) int {
@@ -129,6 +147,7 @@ func TestTransientFinishCancelDuringBackoff(t *testing.T) {
 		{{TextDelta: "should not run"}, {Done: true}},
 	}}
 	runner := newTransientRunner(t, gen)
+	runner.transientBackoffFn = func(int) time.Duration { return 5 * time.Second }
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	events, err := runner.RunTurn(ctx, "load the model")

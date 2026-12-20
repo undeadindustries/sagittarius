@@ -477,6 +477,7 @@ func ExecSSH(ctx context.Context, opts SSHDialOptions, stdin io.Reader) (stdout 
 	}
 	bin := resolveSSHBinary(opts.SSHBinary)
 	cmd := exec.CommandContext(ctx, bin, argv...)
+	configureExecSSHProc(cmd)
 	cmd.Env = ScrubbedSSHEnv(opts.BaseEnv)
 	cmd.Stdin = stdin
 
