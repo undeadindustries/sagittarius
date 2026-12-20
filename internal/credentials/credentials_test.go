@@ -363,7 +363,9 @@ func TestFileStoreAtomicSaveAndPayloadParsing(t *testing.T) {
 	for i := range key {
 		key[i] = byte(i + 1)
 	}
-	fs := &fileStore{service: "test-svc", path: path, key: key}
+	ks := &fileKeyState{}
+	ks.primaryOnce.Do(func() { ks.primaryKey = key })
+	fs := &fileStore{service: "test-svc", path: path, keys: ks}
 	if err := fs.saveData(map[string]map[string]string{
 		"test-svc": {"acct": "secret-val"},
 	}); err != nil {

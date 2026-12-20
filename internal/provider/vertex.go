@@ -218,7 +218,7 @@ func (conn VertexConnection) newClientWithHTTP(ctx context.Context) (*genai.Clie
 		}
 		built, err := httptransport.NewClient(&httptransport.Options{
 			Credentials:      conn.credentials,
-			BaseRoundTripper: newProviderTransport(),
+			BaseRoundTripper: sharedProviderTransport(),
 			Headers:          hdr,
 		})
 		if err != nil {

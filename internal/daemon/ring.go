@@ -292,7 +292,11 @@ func (s *subscriber) pump() {
 				break
 			}
 			ev := s.queue[0]
+			s.queue[0] = protocol.Event{}
 			s.queue = s.queue[1:]
+			if len(s.queue) == 0 {
+				s.queue = s.queue[:0]
+			}
 			isResync := ev.Type == protocol.EventResyncRequired
 			s.mu.Unlock()
 

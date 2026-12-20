@@ -56,6 +56,13 @@ type Tag struct {
 	Column int
 }
 
+// SupportsFile reports whether filename maps to a supported tree-sitter grammar.
+// Directory scanners can call this before Stat/ReadFile to skip binary, data,
+// and unsupported files without disk I/O.
+func SupportsFile(filename string) bool {
+	return grammars.DetectLanguage(filename) != nil
+}
+
 // TagSource extracts definitions and references from src, using filename only
 // to detect the language. It never returns a hard error for an unrecognized or
 // binary buffer: such inputs yield (nil, QualityNone, nil) so directory scans

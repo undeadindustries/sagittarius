@@ -9,6 +9,7 @@ import (
 	"runtime"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/undeadindustries/sagittarius/internal/diff"
@@ -141,7 +142,39 @@ func runGitDiff(ctx context.Context, reader Backend, run gitRunner, relPath stri
 		diffArgs = append(diffArgs, "--", ".")
 	}
 
-	rawDiff, diffTrunc, diffCode, diffErr := run(cmdCtx, protocol.MaxFSGitDiffBytes, diffArgs...)
+	var (
+		rawDiff   []byte
+		diffTrunc bool
+		diffCode  int
+		diffErr   error
+
+		rawUntracked []byte
+		lsTrunc      bool
+		lsCode       int
+		lsErr        error
+	)
+
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		rawDiff, diffTrunc, diffCode, diffErr = run(cmdCtx, protocol.MaxFSGitDiffBytes, diffArgs...)
+	})
+	if !staged {
+		lsArgs := []string{
+			"-c", "core.quotepath=off",
+			"-c", "core.fsmonitor=false",
+			"ls-files", "--others", "--exclude-standard", "-z",
+		}
+		if cleanPath != "" {
+			lsArgs = append(lsArgs, "--", cleanPath)
+		} else {
+			lsArgs = append(lsArgs, "--", ".")
+		}
+		wg.Go(func() {
+			rawUntracked, lsTrunc, lsCode, lsErr = run(cmdCtx, maxGitIndexBytes, lsArgs...)
+		})
+	}
+	wg.Wait()
+
 	if ctx.Err() != nil {
 		return nil, mapFSError("gitDiff", cleanPath, ctx.Err())
 	}
@@ -177,17 +210,6 @@ func runGitDiff(ctx context.Context, reader Backend, run gitRunner, relPath stri
 	// Include untracked files in unstaged worktree view so newly created files
 	// show up alongside tracked diffs.
 	if !staged && !truncated {
-		lsArgs := []string{
-			"-c", "core.quotepath=off",
-			"-c", "core.fsmonitor=false",
-			"ls-files", "--others", "--exclude-standard", "-z",
-		}
-		if cleanPath != "" {
-			lsArgs = append(lsArgs, "--", cleanPath)
-		} else {
-			lsArgs = append(lsArgs, "--", ".")
-		}
-		rawUntracked, lsTrunc, lsCode, lsErr := run(cmdCtx, maxGitIndexBytes, lsArgs...)
 		if lsTrunc {
 			truncated = true
 		}

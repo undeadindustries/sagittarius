@@ -6,9 +6,12 @@ import (
 	"context"
 	"fmt"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/undeadindustries/sagittarius/internal/provider"
@@ -276,31 +279,42 @@ func (t *findSymbolTool) collectFiles(ctx context.Context, searchPath string) ([
 }
 
 // tagFiles parses each candidate and returns the matching tags plus the number
-// of files that produced usable symbols.
+// of files that produced usable symbols. Candidates are pre-filtered by
+// supported tree-sitter language before Stat/ReadFile and parsed across a
+// bounded worker pool while preserving deterministic input-order output.
 func (t *findSymbolTool) tagFiles(ctx context.Context, files []string, symbolQuery, kind string) (int, []symbols.Tag) {
+	candidates := make([]string, 0, len(files))
+	for _, file := range files {
+		if symbols.SupportsFile(file) {
+			candidates = append(candidates, file)
+		}
+	}
+	if len(candidates) == 0 {
+		return 0, nil
+	}
+
 	host := t.ws.Host()
 	lowerQuery := strings.ToLower(symbolQuery)
 	asciiQuery := isASCII(lowerQuery)
-	var scanned int
-	var out []symbols.Tag
-	for _, file := range files {
+
+	parseOne := func(file string) (bool, []symbols.Tag) {
 		if ctx.Err() != nil {
-			break
+			return false, nil
 		}
 		info, err := host.Stat(file)
 		if err != nil || info.IsDir() || info.Size() > findSymbolMaxFileBytes {
-			continue
+			return false, nil
 		}
 		src, err := host.ReadFile(file)
 		if err != nil {
-			continue
+			return false, nil
 		}
 		tags, quality, err := symbols.TagSource(file, src)
 		if err != nil || quality == symbols.QualityNone {
-			continue
+			return false, nil
 		}
-		scanned++
 		rel := t.relPath(file)
+		var matched []symbols.Tag
 		for _, tg := range tags {
 			if !matchesKind(tg.Kind, kind) {
 				continue
@@ -309,7 +323,58 @@ func (t *findSymbolTool) tagFiles(ctx context.Context, files []string, symbolQue
 				continue
 			}
 			tg.Path = rel
-			out = append(out, tg)
+			matched = append(matched, tg)
+		}
+		return true, matched
+	}
+
+	workers := min(runtime.GOMAXPROCS(0), 8, len(candidates))
+	if workers <= 1 {
+		var scanned int
+		var out []symbols.Tag
+		for _, file := range candidates {
+			if ctx.Err() != nil {
+				break
+			}
+			ok, tags := parseOne(file)
+			if ok {
+				scanned++
+				out = append(out, tags...)
+			}
+		}
+		return scanned, out
+	}
+
+	type fileResult struct {
+		ok   bool
+		tags []symbols.Tag
+	}
+	results := make([]fileResult, len(candidates))
+	var nextIdx atomic.Int64
+	var wg sync.WaitGroup
+	for range workers {
+		wg.Go(func() {
+			for {
+				if ctx.Err() != nil {
+					return
+				}
+				idx := int(nextIdx.Add(1) - 1)
+				if idx >= len(candidates) {
+					return
+				}
+				ok, tags := parseOne(candidates[idx])
+				results[idx] = fileResult{ok: ok, tags: tags}
+			}
+		})
+	}
+	wg.Wait()
+
+	var scanned int
+	var out []symbols.Tag
+	for _, r := range results {
+		if r.ok {
+			scanned++
+			out = append(out, r.tags...)
 		}
 	}
 	return scanned, out

@@ -674,7 +674,7 @@ func loadEnterpriseCredentialsFile(rawPath string, opts *credentials.DetectOptio
 func (conn GeminiEnterpriseConnection) NewHTTPClient(ctx context.Context) (*http.Client, error) {
 	baseRT := conn.transport
 	if baseRT == nil {
-		baseRT = newProviderTransport()
+		baseRT = sharedProviderTransport()
 	}
 	if conn.credentials == nil {
 		if conn.transport != nil {

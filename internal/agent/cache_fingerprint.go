@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	jsonv2 "encoding/json/v2"
 	"hash/fnv"
 	"sync"
 
@@ -117,9 +118,9 @@ func fingerprintRequest(req *provider.GenerateRequest) requestFingerprint {
 		fp.SystemHash = hex.EncodeToString(sum[:])
 	}
 	if len(req.Tools) > 0 {
-		if raw, err := json.Marshal(req.Tools); err == nil {
-			sum := sha256.Sum256(raw)
-			fp.ToolsHash = hex.EncodeToString(sum[:])
+		h := sha256.New()
+		if err := jsonv2.MarshalWrite(h, req.Tools, json.DefaultOptionsV1()); err == nil {
+			fp.ToolsHash = hex.EncodeToString(h.Sum(nil))
 		}
 	}
 	if len(req.Messages) > 0 {
@@ -151,17 +152,13 @@ func hashMessageWithReasoning(m provider.Message, keepReasoning bool) uint64 {
 		if p.FunctionCall != nil {
 			writeHashStr(h, p.FunctionCall.ID)
 			writeHashStr(h, p.FunctionCall.Name)
-			if raw, err := json.Marshal(p.FunctionCall.Args); err == nil {
-				_, _ = h.Write(raw)
-			}
+			_ = jsonv2.MarshalWrite(h, p.FunctionCall.Args, json.DefaultOptionsV1())
 			_, _ = h.Write([]byte{0xfe})
 		}
 		if p.FunctionResponse != nil {
 			writeHashStr(h, p.FunctionResponse.CallID)
 			writeHashStr(h, p.FunctionResponse.Name)
-			if raw, err := json.Marshal(p.FunctionResponse.Response); err == nil {
-				_, _ = h.Write(raw)
-			}
+			_ = jsonv2.MarshalWrite(h, p.FunctionResponse.Response, json.DefaultOptionsV1())
 			_, _ = h.Write([]byte{0xfd})
 		}
 	}
