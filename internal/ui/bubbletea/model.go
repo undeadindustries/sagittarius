@@ -155,7 +155,7 @@ type toolkitScanMsg struct {
 
 func runToolkitScanCmd(app ui.App) tea.Cmd {
 	return func() tea.Msg {
-		// App implements Hooks host interface in app_hooks.go (actually app.go).
+		// App implements slash.Hooks via appHooks (internal/agent/app_hooks.go).
 		// We'll extract it using a defined interface.
 		type toolkitScanner interface {
 			ToolkitReport() string
