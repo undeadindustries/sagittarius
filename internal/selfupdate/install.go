@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"time"
 )
 
 // ErrAppBundleTarget reports an attempt to overwrite an executable inside a
@@ -272,6 +273,12 @@ func Install(ctx context.Context, opts InstallOptions) (*InstallResult, error) {
 	return &InstallResult{Version: rel.TagName}, nil
 }
 
+const maxReleaseDownloadBytes = 256 << 20
+
+var selfupdateDownloadHTTPClient = &http.Client{
+	Timeout: 5 * time.Minute,
+}
+
 func downloadFile(ctx context.Context, url, path string) error {
 	req, err := http.NewRequestWithContext(ctx, "GET", url, nil)
 	if err != nil {
@@ -279,7 +286,7 @@ func downloadFile(ctx context.Context, url, path string) error {
 	}
 	req.Header.Set("User-Agent", "SagittariusBot/1.0 (+https://github.com/undeadindustries/sagittarius)")
 
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := selfupdateDownloadHTTPClient.Do(req)
 	if err != nil {
 		return err
 	}
@@ -295,8 +302,12 @@ func downloadFile(ctx context.Context, url, path string) error {
 	}
 	defer func() { _ = f.Close() }()
 
-	if _, err := io.Copy(f, resp.Body); err != nil {
+	n, err := io.Copy(f, io.LimitReader(resp.Body, maxReleaseDownloadBytes+1))
+	if err != nil {
 		return err
+	}
+	if n > maxReleaseDownloadBytes {
+		return fmt.Errorf("release download exceeded %d byte cap", maxReleaseDownloadBytes)
 	}
 	return nil
 }

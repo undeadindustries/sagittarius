@@ -11,10 +11,14 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 )
 
 // DefaultBaseURL is the Google Chat REST API v1 endpoint.
-const DefaultBaseURL = "https://chat.googleapis.com/v1"
+const (
+	DefaultBaseURL       = "https://chat.googleapis.com/v1"
+	maxChatResponseBytes = 4 << 20
+)
 
 // Client is the interface for Google Chat REST API operations.
 type Client interface {
@@ -32,7 +36,7 @@ type RESTClient struct {
 // NewRESTClient constructs a RESTClient with the given HTTP client and optional base URL.
 func NewRESTClient(httpClient *http.Client, baseURL string) *RESTClient {
 	if httpClient == nil {
-		httpClient = http.DefaultClient
+		httpClient = &http.Client{Timeout: 30 * time.Second}
 	}
 	baseURL = strings.TrimRight(baseURL, "/")
 	if baseURL == "" {
@@ -128,7 +132,7 @@ func (c *RESTClient) CreateMessage(ctx context.Context, space string, msg *Messa
 	}
 	defer func() { _ = resp.Body.Close() }()
 
-	respBody, err := io.ReadAll(resp.Body)
+	respBody, err := io.ReadAll(io.LimitReader(resp.Body, maxChatResponseBytes))
 	if err != nil {
 		return nil, fmt.Errorf("read response body: %w", err)
 	}
@@ -187,7 +191,7 @@ func (c *RESTClient) PatchMessage(ctx context.Context, name string, msg *Message
 	}
 	defer func() { _ = resp.Body.Close() }()
 
-	respBody, err := io.ReadAll(resp.Body)
+	respBody, err := io.ReadAll(io.LimitReader(resp.Body, maxChatResponseBytes))
 	if err != nil {
 		return nil, fmt.Errorf("read response body: %w", err)
 	}
@@ -227,7 +231,7 @@ func (c *RESTClient) DeleteMessage(ctx context.Context, name string) error {
 	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		body, _ := io.ReadAll(resp.Body)
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, maxChatResponseBytes))
 		return fmt.Errorf("chat api delete message error (status %d): %s", resp.StatusCode, string(body))
 	}
 	return nil

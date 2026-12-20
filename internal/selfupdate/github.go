@@ -4,8 +4,16 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
+	"time"
 )
+
+const maxGitHubReleaseJSONBytes = 4 << 20
+
+var selfupdateAPIHTTPClient = &http.Client{
+	Timeout: 30 * time.Second,
+}
 
 type Asset struct {
 	Name               string `json:"name"`
@@ -30,7 +38,7 @@ func CheckLatest(ctx context.Context, repo string) (*Release, error) {
 	req.Header.Set("Accept", "application/vnd.github.v3+json")
 	req.Header.Set("User-Agent", "SagittariusBot/1.0 (+https://github.com/undeadindustries/sagittarius)")
 
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := selfupdateAPIHTTPClient.Do(req)
 	if err != nil {
 		return nil, err
 	}
@@ -41,7 +49,7 @@ func CheckLatest(ctx context.Context, repo string) (*Release, error) {
 	}
 
 	var rel Release
-	if err := json.NewDecoder(resp.Body).Decode(&rel); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, maxGitHubReleaseJSONBytes)).Decode(&rel); err != nil {
 		return nil, err
 	}
 

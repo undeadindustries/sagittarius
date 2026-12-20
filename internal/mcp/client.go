@@ -160,18 +160,15 @@ func buildHTTPTransport(ctx context.Context, cfg ServerConfig, url string, baseE
 	// server's own origin. Token refresh and SSE message endpoints may live on
 	// other origins, and a malicious or compromised metadata document must not
 	// be able to harvest the server's credentials.
-	baseRT := http.RoundTripper(newOriginHeaderRoundTripper(http.DefaultTransport, headers, url))
+	streamBaseRT := newMCPStreamTransport(cfg.Timeout)
+	baseRT := http.RoundTripper(newOriginHeaderRoundTripper(streamBaseRT, headers, url))
 
 	var oauthHandler *silentOAuthHandler
 	if !hasStaticAuth {
-		oauthHTTPClient := &http.Client{
-			Timeout:   oauthMetadataTimeout,
-			Transport: baseRT,
-		}
 		oauthHandler = &silentOAuthHandler{
 			serverName: cfg.Name,
 			serverURL:  url,
-			httpClient: oauthHTTPClient,
+			httpClient: newOAuthHTTPClient(url, baseRT),
 		}
 	}
 
@@ -179,12 +176,14 @@ func buildHTTPTransport(ctx context.Context, cfg ServerConfig, url string, baseE
 	if oauthHandler != nil {
 		sseRT = oauthRoundTripper{base: baseRT, handler: oauthHandler}
 	}
+	// Do NOT set http.Client.Timeout on persistent SSE / Streamable HTTP
+	// transports: Client.Timeout caps total body read duration and kills
+	// long-lived SSE streams mid-session. Connection, TLS, and response-header
+	// deadlines are enforced on streamBaseRT, and individual RPCs use ctx.
 	sseClient := &http.Client{
-		Timeout:   cfg.Timeout,
 		Transport: sseRT,
 	}
 	streamableClient := &http.Client{
-		Timeout:   cfg.Timeout,
 		Transport: baseRT,
 	}
 

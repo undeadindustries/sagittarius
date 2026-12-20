@@ -71,7 +71,7 @@ func DiscoverModelsWithError(
 	client *http.Client,
 ) ([]ModelInfo, error) {
 	if client == nil {
-		client = &http.Client{Timeout: defaultDiscoveryTimeout, Transport: newProviderTransport()}
+		client = &http.Client{Timeout: defaultDiscoveryTimeout, Transport: sharedProviderTransport()}
 	}
 	modelsURL := ModelsURL(baseURL)
 
@@ -217,7 +217,7 @@ func DiscoverAnthropicModels(
 	client *http.Client,
 ) ([]ModelInfo, error) {
 	if client == nil {
-		client = &http.Client{Timeout: defaultDiscoveryTimeout, Transport: newProviderTransport()}
+		client = &http.Client{Timeout: defaultDiscoveryTimeout, Transport: sharedProviderTransport()}
 	}
 	base, err := url.Parse(ModelsURL(baseURL))
 	if err != nil {
@@ -371,7 +371,7 @@ func DiscoverGeminiModels(ctx context.Context, apiKey string, client *http.Clien
 		return nil, fmt.Errorf("no Gemini API key configured — set one in /providers first")
 	}
 	if client == nil {
-		client = &http.Client{Timeout: defaultDiscoveryTimeout, Transport: newProviderTransport()}
+		client = &http.Client{Timeout: defaultDiscoveryTimeout, Transport: sharedProviderTransport()}
 	}
 
 	u := geminiModelsAPIRoot + "/v1beta/models?key=" + url.QueryEscape(apiKey)
@@ -380,7 +380,7 @@ func DiscoverGeminiModels(ctx context.Context, apiKey string, client *http.Clien
 
 func fetchGeminiModels(ctx context.Context, listURL string, client *http.Client) ([]ModelInfo, error) {
 	if client == nil {
-		client = &http.Client{Timeout: defaultDiscoveryTimeout, Transport: newProviderTransport()}
+		client = &http.Client{Timeout: defaultDiscoveryTimeout, Transport: sharedProviderTransport()}
 	}
 
 	// Parse the base URL once so we can Set (not append) pageToken on each

@@ -501,12 +501,14 @@ func (m *OAuthFlowManager) StartFlow(
 	if err != nil {
 		return nil, fmt.Errorf("resolve headers for %q: %w", cfg.Name, err)
 	}
-	metaClient := &http.Client{
-		Timeout: oauthMetadataTimeout,
-		// Discovery documents may point at authorization servers on other
-		// origins; configured headers stay with the MCP server's origin.
-		Transport: newOriginHeaderRoundTripper(m.httpClient.Transport, probeHeaders, serverURL),
-	}
+	// Discovery documents may point at authorization servers on other
+	// origins; configured headers stay with the MCP server's origin, and
+	// remote HTTPS MCP servers cannot redirect OAuth metadata/token fetches
+	// onto private/loopback/metadata IPs.
+	metaClient := newOAuthHTTPClient(
+		serverURL,
+		newOriginHeaderRoundTripper(m.httpClient.Transport, probeHeaders, serverURL),
+	)
 
 	challenges := probeWWWAuthenticate(ctx, metaClient, serverURL, cfg.Type)
 	prm, err := discoverProtectedResourceMetadata(ctx, metaClient, challenges, serverURL)

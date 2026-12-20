@@ -13,6 +13,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 
 	"golang.org/x/crypto/ssh"
 
@@ -288,7 +289,7 @@ func provisionViaClientUpload(ctx context.Context, opts ProvisionOptions, tag, a
 
 	httpCli := opts.HTTPClient
 	if httpCli == nil {
-		httpCli = http.DefaultClient
+		httpCli = &http.Client{Timeout: 5 * time.Minute}
 	}
 
 	if err := downloadURLToFile(ctx, httpCli, checksumsURL, checksumsPath); err != nil {
