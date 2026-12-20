@@ -216,15 +216,16 @@ func (conn VertexConnection) newClientWithHTTP(ctx context.Context) (*genai.Clie
 		if quotaProjectID != "" {
 			hdr = http.Header{"X-Goog-User-Project": []string{quotaProjectID}}
 		}
+		baseRT := sharedProviderTransport()
 		built, err := httptransport.NewClient(&httptransport.Options{
 			Credentials:      conn.credentials,
-			BaseRoundTripper: sharedProviderTransport(),
+			BaseRoundTripper: baseRT,
 			Headers:          hdr,
 		})
 		if err != nil {
 			return nil, nil, fmt.Errorf("create Vertex AI HTTP client: %w", err)
 		}
-		hc = wrapHTTPClientForStreamErrors(built)
+		hc = wrapHTTPClientForStreamErrorsWithIdleCloser(built, baseRT)
 	}
 	client, err := genai.NewClient(ctx, &genai.ClientConfig{
 		Backend:     genai.BackendVertexAI,

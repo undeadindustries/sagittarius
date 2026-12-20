@@ -10,6 +10,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"cloud.google.com/go/auth/httptransport"
 )
 
 type scriptedBody struct {
@@ -255,6 +257,24 @@ func TestGeminiStreamBodyErr(t *testing.T) {
 		closeIdleConnections(wrapped1)
 		if got := rt.closedIdleCount.Load(); got != 1 {
 			t.Fatalf("CloseIdleConnections calls = %d, want 1", got)
+		}
+	})
+
+	t.Run("vertex httptransport fallback forwards CloseIdleConnections to base transport", func(t *testing.T) {
+		t.Parallel()
+		rt := &scriptedRoundTripper{}
+		built, err := httptransport.NewClient(&httptransport.Options{
+			DisableAuthentication: true,
+			BaseRoundTripper:      rt,
+			Headers:               http.Header{"X-Goog-User-Project": []string{"test-proj"}},
+		})
+		if err != nil {
+			t.Fatalf("httptransport.NewClient: %v", err)
+		}
+		wrapped := wrapHTTPClientForStreamErrorsWithIdleCloser(built, rt)
+		closeIdleConnections(wrapped)
+		if got := rt.closedIdleCount.Load(); got != 1 {
+			t.Fatalf("CloseIdleConnections calls through httptransport = %d, want 1", got)
 		}
 	})
 }

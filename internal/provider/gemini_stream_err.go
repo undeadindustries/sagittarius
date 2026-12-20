@@ -49,11 +49,20 @@ func (s *geminiStreamErrSlot) load() error {
 	return s.err
 }
 
+type idleConnectionCloser interface {
+	CloseIdleConnections()
+}
+
 type streamBodyErrTransport struct {
-	base http.RoundTripper
+	base               http.RoundTripper
+	fallbackIdleCloser idleConnectionCloser
 }
 
 func wrapHTTPClientForStreamErrors(hc *http.Client) *http.Client {
+	return wrapHTTPClientForStreamErrorsWithIdleCloser(hc, nil)
+}
+
+func wrapHTTPClientForStreamErrorsWithIdleCloser(hc *http.Client, fallback idleConnectionCloser) *http.Client {
 	if hc == nil {
 		return nil
 	}
@@ -61,11 +70,22 @@ func wrapHTTPClientForStreamErrors(hc *http.Client) *http.Client {
 	if base == nil {
 		base = sharedProviderTransport()
 	}
-	if _, already := base.(*streamBodyErrTransport); already {
-		return hc
+	if existing, already := base.(*streamBodyErrTransport); already {
+		if fallback == nil || existing.fallbackIdleCloser != nil {
+			return hc
+		}
+		cp := *hc
+		cp.Transport = &streamBodyErrTransport{
+			base:               existing.base,
+			fallbackIdleCloser: fallback,
+		}
+		return &cp
 	}
 	cp := *hc
-	cp.Transport = &streamBodyErrTransport{base: base}
+	cp.Transport = &streamBodyErrTransport{
+		base:               base,
+		fallbackIdleCloser: fallback,
+	}
 	return &cp
 }
 
@@ -86,11 +106,16 @@ func (t *streamBodyErrTransport) RoundTrip(req *http.Request) (*http.Response, e
 }
 
 // CloseIdleConnections forwards idle-socket eviction to the underlying
-// transport so pre-output transport retries still flush stale connections.
+// transport (or the fallback closer when an auth wrapper such as
+// httptransport.authTransport hides CloseIdleConnections) so pre-output
+// transport retries still flush stale connections.
 func (t *streamBodyErrTransport) CloseIdleConnections() {
-	type idleCloser interface{ CloseIdleConnections() }
-	if c, ok := t.base.(idleCloser); ok {
+	if c, ok := t.base.(idleConnectionCloser); ok {
 		c.CloseIdleConnections()
+		return
+	}
+	if t.fallbackIdleCloser != nil {
+		t.fallbackIdleCloser.CloseIdleConnections()
 	}
 }
 
