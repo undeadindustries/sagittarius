@@ -156,6 +156,17 @@ func TestGrepAllowsSpillFileAndRejectsArbitraryOutsideFile(t *testing.T) {
 		t.Fatal(err)
 	}
 	g := newGrepTool(ws, spillDir)
+	if _, err := g.Execute(context.Background(), map[string]any{
+		ParamPattern: "needle-outside",
+		ParamDirPath: outsidePath,
+	}); err == nil {
+		t.Fatal("expected grep on arbitrary outside file to be rejected")
+	}
+
+	if _, err := exec.LookPath("rg"); err != nil {
+		t.Skip("ripgrep not installed")
+	}
+
 	res, err := g.Execute(context.Background(), map[string]any{
 		ParamPattern: "needle-in-spill",
 		ParamDirPath: spillPath,
@@ -166,12 +177,5 @@ func TestGrepAllowsSpillFileAndRejectsArbitraryOutsideFile(t *testing.T) {
 	matches, _ := res["matches"].(string)
 	if !strings.Contains(matches, "needle-in-spill") {
 		t.Fatalf("expected spill match, got %q", matches)
-	}
-
-	if _, err := g.Execute(context.Background(), map[string]any{
-		ParamPattern: "needle-outside",
-		ParamDirPath: outsidePath,
-	}); err == nil {
-		t.Fatal("expected grep on arbitrary outside file to be rejected")
 	}
 }
