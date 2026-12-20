@@ -295,3 +295,38 @@ func TestParseMode(t *testing.T) {
 		}
 	}
 }
+
+func TestOrchestratorDisabledBypassesModeOverrides(t *testing.T) {
+	t.Parallel()
+
+	cfg := &config.SagittariusSettings{
+		Orchestrator: &config.SagittariusOrchestratorConfig{Enabled: new(false)},
+		Modes: &config.SagittariusModes{
+			Plan: &config.SagittariusModeConfig{
+				Provider:           "gemini-apikey",
+				Model:              "gemini-4-neon",
+				SystemPromptSuffix: "Always list rollback steps.",
+			},
+			Agent: &config.SagittariusModeConfig{
+				Provider: "gemini-apikey",
+				Model:    "gemini-4-carbon",
+			},
+		},
+	}
+
+	if prov, model := ResolveModeOverride(ModePlan, cfg); prov != "" || model != "" {
+		t.Fatalf("ResolveModeOverride(ModePlan) = (%q, %q), want empty when orchestrator disabled", prov, model)
+	}
+	if got := ResolveModel(ModePlan, cfg, "gemini-apikey", "live-default"); got != "live-default" {
+		t.Fatalf("ResolveModel(ModePlan) = %q, want live-default", got)
+	}
+	if got := ResolveModel(ModeAgent, cfg, "gemini-apikey", "live-default"); got != "live-default" {
+		t.Fatalf("ResolveModel(ModeAgent) = %q, want live-default", got)
+	}
+
+	// Read-only mode guidance and custom systemPromptSuffix must remain active.
+	suffix := SystemPromptSuffix(ModePlan, cfg)
+	if !strings.Contains(suffix, "CRITICAL") || !strings.Contains(suffix, "Always list rollback steps.") {
+		t.Fatalf("SystemPromptSuffix(ModePlan) lost safety/custom suffix: %q", suffix)
+	}
+}

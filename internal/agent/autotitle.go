@@ -161,7 +161,8 @@ func (r *Runner) generateTitle(ctx context.Context, userText, assistantText stri
 // main model. Falls back to the active provider/model when unconfigured.
 func (r *Runner) auxAttribution() (string, string) {
 	settings := r.settingsSnapshot()
-	if settings != nil && settings.Sagittarius != nil && settings.Sagittarius.Goal != nil {
+	if settings != nil && settings.Sagittarius != nil && settings.Sagittarius.Goal != nil &&
+		config.OrchestratorEnabled(settings.Sagittarius) {
 		g := settings.Sagittarius.Goal
 		prov := g.EvaluatorProvider
 		model := g.EvaluatorModel

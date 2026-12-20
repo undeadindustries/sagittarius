@@ -122,6 +122,13 @@ export function filterActiveModels(
   });
 }
 
+/** Reports whether the pinned Orchestrator row should appear for the current popover filter. */
+export function matchesOrchestratorFilter(query: string): boolean {
+  const needle = query.trim().toLowerCase();
+  if (!needle) return true;
+  return "orchestrator auto routing".includes(needle);
+}
+
 /**
  * Computes the vertical `top` offset (px, relative to `menu`) for a cascading
  * popover submenu so it aligns with `row` while never extending below `menu`'s
@@ -366,6 +373,7 @@ export interface DisplayedFooterState {
   liveMode: CanonicalMode;
   pendingMode: CanonicalMode | null;
   composerMode: CanonicalMode;
+  orchestratorActive: boolean;
   modelName: string;
   modelEffort: string;
   modelPending: boolean;
@@ -402,7 +410,12 @@ export function resolveDisplayedFooterState(handle: SessionHandle): DisplayedFoo
   const pendingProviderVal = normalizeProviderDisplayId(pending?.provider);
   const hasPendingModel = pendingModelVal !== "";
   const hasPendingEffort = pending?.reasoningEffort !== undefined;
-  const modelPending = hasPendingModel || hasPendingEffort;
+  const hasPendingOrchestrator = pending?.orchestrator !== undefined;
+  const orchestratorActive = hasPendingOrchestrator
+    ? Boolean(pending?.orchestrator)
+    : Boolean(handle.status.orchestratorEnabled);
+  const orchSummary = (handle.status.orchestratorSummary ?? "").trim();
+  const modelPending = hasPendingModel || hasPendingEffort || hasPendingOrchestrator;
 
   let modelName: string;
   let modelEffort: string;
@@ -426,15 +439,27 @@ export function resolveDisplayedFooterState(handle: SessionHandle): DisplayedFoo
     } else {
       modelEffort = "";
     }
-    modelTitle = liveFull
-      ? `Queued for next turn (currently running ${liveFull})`
+    const orchPendingNote = hasPendingOrchestrator
+      ? pending?.orchestrator
+        ? "Orchestrator queued for next turn"
+        : "Single-model mode queued for next turn"
       : "Queued for next turn";
+    modelTitle = liveFull
+      ? `${orchPendingNote} (currently running ${liveFull})`
+      : orchPendingNote;
   } else {
     modelName = liveFull || "Select Model";
     modelEffort = formatEffortLabel(liveEffortRaw);
-    modelTitle = liveFull
-      ? `Model: ${liveFull}${modelEffort ? ` (${modelEffort})` : ""}. Click to switch model or reasoning effort.`
-      : "Select model and reasoning effort";
+    if (orchestratorActive) {
+      const summaryPart = orchSummary ? ` (${orchSummary})` : "";
+      modelTitle = liveFull
+        ? `Orchestrator active${summaryPart}. Current: ${liveFull}${modelEffort ? ` (${modelEffort})` : ""}. Click to switch to a single model or configure routes.`
+        : `Orchestrator active${summaryPart}. Click to configure routes or switch models.`;
+    } else {
+      modelTitle = liveFull
+        ? `Model: ${liveFull}${modelEffort ? ` (${modelEffort})` : ""}. Click to switch model or reasoning effort.`
+        : "Select model and reasoning effort";
+    }
   }
 
   const promptPending =
@@ -460,6 +485,7 @@ export function resolveDisplayedFooterState(handle: SessionHandle): DisplayedFoo
     liveMode,
     pendingMode,
     composerMode,
+    orchestratorActive,
     modelName,
     modelEffort,
     modelPending,
@@ -662,6 +688,76 @@ export function createDocIconSvg(className: string): SVGSVGElement {
   l2.setAttribute("d", "M5.5 10.75h3.5");
 
   svg.append(page, fold, l1, l2);
+  return svg;
+}
+
+/** Crisp 14px routing-nodes icon for the Orchestrator badge and popover row. */
+export function createOrchestratorIconSvg(className = ""): SVGSVGElement {
+  const ns = "http://www.w3.org/2000/svg";
+  const svg = document.createElementNS(ns, "svg");
+  svg.setAttribute("viewBox", "0 0 16 16");
+  svg.setAttribute("width", "13");
+  svg.setAttribute("height", "13");
+  svg.setAttribute("fill", "none");
+  svg.setAttribute("stroke", "currentColor");
+  svg.setAttribute("stroke-width", "1.45");
+  svg.setAttribute("stroke-linecap", "round");
+  svg.setAttribute("stroke-linejoin", "round");
+  svg.setAttribute("aria-hidden", "true");
+  if (className) svg.setAttribute("class", className);
+
+  const cTop = document.createElementNS(ns, "circle");
+  cTop.setAttribute("cx", "3.25");
+  cTop.setAttribute("cy", "8");
+  cTop.setAttribute("r", "1.75");
+  const cRightTop = document.createElementNS(ns, "circle");
+  cRightTop.setAttribute("cx", "12.75");
+  cRightTop.setAttribute("cy", "3.75");
+  cRightTop.setAttribute("r", "1.75");
+  const cRightBot = document.createElementNS(ns, "circle");
+  cRightBot.setAttribute("cx", "12.75");
+  cRightBot.setAttribute("cy", "12.25");
+  cRightBot.setAttribute("r", "1.75");
+  const branchTop = document.createElementNS(ns, "path");
+  branchTop.setAttribute("d", "M5 7.25 C7.5 7.25, 7.5 3.75, 11 3.75");
+  const branchBot = document.createElementNS(ns, "path");
+  branchBot.setAttribute("d", "M5 8.75 C7.5 8.75, 7.5 12.25, 11 12.25");
+
+  svg.append(branchTop, branchBot, cTop, cRightTop, cRightBot);
+  return svg;
+}
+
+/** Crisp 14px sliders/configure icon for opening Modes & Subagents from the Model popover. */
+export function createGearIconSvg(className = ""): SVGSVGElement {
+  const ns = "http://www.w3.org/2000/svg";
+  const svg = document.createElementNS(ns, "svg");
+  svg.setAttribute("viewBox", "0 0 16 16");
+  svg.setAttribute("width", "14");
+  svg.setAttribute("height", "14");
+  svg.setAttribute("fill", "none");
+  svg.setAttribute("stroke", "currentColor");
+  svg.setAttribute("stroke-width", "1.4");
+  svg.setAttribute("stroke-linecap", "round");
+  svg.setAttribute("stroke-linejoin", "round");
+  svg.setAttribute("aria-hidden", "true");
+  if (className) svg.setAttribute("class", className);
+
+  const l1 = document.createElementNS(ns, "path");
+  l1.setAttribute("d", "M2.5 4.25h11");
+  const c1 = document.createElementNS(ns, "circle");
+  c1.setAttribute("cx", "6");
+  c1.setAttribute("cy", "4.25");
+  c1.setAttribute("r", "1.5");
+  c1.setAttribute("fill", "var(--sag-bg-elevated, #1d1a28)");
+  const l2 = document.createElementNS(ns, "path");
+  l2.setAttribute("d", "M2.5 11.75h11");
+  const c2 = document.createElementNS(ns, "circle");
+  c2.setAttribute("cx", "10.5");
+  c2.setAttribute("cy", "11.75");
+  c2.setAttribute("r", "1.5");
+  c2.setAttribute("fill", "var(--sag-bg-elevated, #1d1a28)");
+
+  svg.append(l1, c1, l2, c2);
   return svg;
 }
 

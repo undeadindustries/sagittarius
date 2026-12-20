@@ -132,6 +132,8 @@ import {
   grillBadgeChoices,
   hostCollapseKey,
   isCanonicalMode,
+  createGearIconSvg,
+  createOrchestratorIconSvg,
   isEffectivePopoverModel,
   isLiveAssistant,
   isLiveShell,
@@ -139,6 +141,7 @@ import {
   isMidTurnModeInvoke,
   isModalSafeShortcutAction,
   isUnknownSessionError,
+  matchesOrchestratorFilter,
   matchesPendingProvider,
   normalizeCanonicalMode,
   normalizeProviderDisplayId,
@@ -171,6 +174,7 @@ export {
   isEffectivePopoverModel,
   isMidTurnModeInvoke,
   isModalSafeShortcutAction,
+  matchesOrchestratorFilter,
   matchesPendingProvider,
   normalizeCanonicalMode,
   normalizeProviderDisplayId,
@@ -278,6 +282,7 @@ import type {
   SessionAttachResult,
   SessionHandle,
   SessionSummary,
+  StatusSnapshot,
   WindowSpec,
 } from "./types.ts";
 
@@ -494,6 +499,7 @@ export class WorkspaceController {
   private readonly modePillRefs = new Map<CanonicalMode, ModePillRefs>();
   private modelAnchorEl!: HTMLElement;
   private modelTriggerBtn!: HTMLButtonElement;
+  private modelOrchSpan!: HTMLElement;
   private modelNameSpan!: HTMLElement;
   private modelEffortSpan!: HTMLElement;
   private modelPendingSpan!: HTMLElement;
@@ -3464,7 +3470,15 @@ export class WorkspaceController {
       modeGroup.appendChild(pillBtn);
     }
 
-    this.modelNameSpan = el("span", { text: "Select Model" });
+    this.modelOrchSpan = el("span", { className: "sag-orch-pill" }, [
+      createOrchestratorIconSvg(),
+      el("span", { text: "Orchestrator" }),
+    ]);
+    this.modelOrchSpan.hidden = true;
+    this.modelNameSpan = el("span", {
+      className: "sag-trigger-model-name",
+      text: "Select Model",
+    });
     this.modelEffortSpan = el("span", { className: "sag-trigger-sub" });
     this.modelEffortSpan.hidden = true;
     this.modelPendingSpan = el("span", { className: "sag-pending-pill", text: "Next" });
@@ -3485,7 +3499,13 @@ export class WorkspaceController {
           "aria-expanded": "false",
         },
       },
-      [this.modelNameSpan, this.modelEffortSpan, this.modelPendingSpan, modelCaretSpan],
+      [
+        this.modelOrchSpan,
+        this.modelNameSpan,
+        this.modelEffortSpan,
+        this.modelPendingSpan,
+        modelCaretSpan,
+      ],
     );
     this.modelTriggerBtn.addEventListener("click", (ev) => {
       ev.stopPropagation();
@@ -8774,6 +8794,7 @@ export class WorkspaceController {
     if (this.modelTriggerBtn.title !== footer.modelTitle) {
       this.modelTriggerBtn.title = footer.modelTitle;
     }
+    this.modelOrchSpan.hidden = !footer.orchestratorActive;
     setTextIfChanged(this.modelNameSpan, footer.modelName);
     setTextIfChanged(this.modelEffortSpan, footer.modelEffort);
     this.modelEffortSpan.hidden = footer.modelEffort === "";
@@ -9174,6 +9195,103 @@ export class WorkspaceController {
     };
 
     const sortedModels = sortActiveModels(data.models);
+    const orchSection = el("div", { className: "sag-orch-section" });
+    let orchRowEl: HTMLButtonElement | null = null;
+
+    const resolveEffectiveOrchestrator = (status: StatusSnapshot): boolean => {
+      if (status.pending?.orchestrator !== undefined) {
+        return Boolean(status.pending.orchestrator);
+      }
+      return Boolean(data.orchestratorEnabled || status.orchestratorEnabled);
+    };
+
+    const renderOrchestratorRow = (status: StatusSnapshot): void => {
+      clearNode(orchSection);
+      orchRowEl = null;
+      if (!matchesOrchestratorFilter(this.modelPopoverFilter)) {
+        orchSection.hidden = true;
+        return;
+      }
+      orchSection.hidden = false;
+      const configured = Boolean(data.orchestratorConfigured || status.orchestratorConfigured);
+      const active = configured && resolveEffectiveOrchestrator(status);
+      const summary =
+        (data.orchestratorSummary ?? status.orchestratorSummary ?? "").trim() ||
+        "Auto-route modes & subagents (configure routes)";
+
+      const titleParts: Node[] = [
+        createOrchestratorIconSvg("sag-orch-icon"),
+        el("span", { text: "Orchestrator" }),
+        el("span", {
+          className: "sag-trigger-sub",
+          text: active ? "Auto" : configured ? "Paused" : "Setup",
+        }),
+      ];
+      const metaParts: HTMLElement[] = [];
+      if (active) {
+        metaParts.push(el("span", { className: "sag-popover-check", text: "✓" }));
+      }
+      const orchBtn = el(
+        "button",
+        {
+          className: "sag-popover-row sag-orch-row",
+          attrs: {
+            type: "button",
+            role: "menuitemradio",
+            "aria-checked": active ? "true" : "false",
+          },
+        },
+        [
+          el("span", { className: "sag-orch-row-body" }, [
+            el("span", { className: "sag-orch-row-title" }, titleParts),
+            el("span", { className: "sag-orch-row-sub", text: summary }),
+          ]),
+          el("span", { className: "sag-popover-row-meta" }, metaParts),
+        ],
+      );
+      orchBtn.addEventListener("mouseenter", () => {
+        hideSubmenu();
+      });
+      orchBtn.addEventListener("focus", () => {
+        hideSubmenu();
+      });
+      orchBtn.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        if (!configured) {
+          this.closePopover();
+          this.callbacks.openDialog("modes");
+          return;
+        }
+        void this.selectOrchestratorFromPopover(sessionId, data, true);
+      });
+
+      const cfgBtn = el(
+        "button",
+        {
+          className: "sag-orch-config-btn",
+          title: "Configure Modes & Subagents",
+          attrs: {
+            type: "button",
+            "aria-label": "Configure Orchestrator routing",
+          },
+        },
+        [createGearIconSvg()],
+      );
+      cfgBtn.addEventListener("mouseenter", () => {
+        hideSubmenu();
+      });
+      cfgBtn.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        this.closePopover();
+        this.callbacks.openDialog("modes");
+      });
+
+      orchRowEl = orchBtn;
+      orchSection.appendChild(
+        el("div", { className: "sag-orch-row-wrap" }, [orchBtn, cfgBtn]),
+      );
+      orchSection.appendChild(el("div", { className: "sag-popover-divider" }));
+    };
 
     const renderModelRows = (): void => {
       hideSubmenu();
@@ -9181,6 +9299,10 @@ export class WorkspaceController {
       rowEls = [];
       const liveSession = this.sessions.get(sessionId);
       if (!liveSession) return;
+      renderOrchestratorRow(liveSession.handle.status);
+      const orchActive =
+        Boolean(data.orchestratorConfigured || liveSession.handle.status.orchestratorConfigured) &&
+        resolveEffectiveOrchestrator(liveSession.handle.status);
       if (sortedModels.length === 0) {
         scrollEl.appendChild(
           el("div", {
@@ -9193,12 +9315,14 @@ export class WorkspaceController {
       const filtered = filterActiveModels(sortedModels, this.modelPopoverFilter);
 
       if (filtered.length === 0) {
-        scrollEl.appendChild(
-          el("div", {
-            className: "sag-popover-heading",
-            text: "No models match filter.",
-          }),
-        );
+        if (orchSection.hidden) {
+          scrollEl.appendChild(
+            el("div", {
+              className: "sag-popover-heading",
+              text: "No models match filter.",
+            }),
+          );
+        }
         return;
       }
 
@@ -9227,7 +9351,7 @@ export class WorkspaceController {
         }
 
         const metaParts: HTMLElement[] = [];
-        if (isSelected) {
+        if (isSelected && !orchActive) {
           metaParts.push(el("span", { className: "sag-popover-check", text: "✓" }));
         }
         if (effortOpts.length > 0) {
@@ -9297,24 +9421,37 @@ export class WorkspaceController {
         }
         return;
       }
-      if (ev.key === "ArrowDown" && rowEls.length > 0) {
+      if (ev.key === "ArrowDown" && (orchRowEl || rowEls.length > 0)) {
         ev.preventDefault();
         ev.stopPropagation();
-        rowEls[0]?.row.focus();
+        if (orchRowEl) orchRowEl.focus();
+        else rowEls[0]?.row.focus();
         return;
       }
-      if (ev.key === "ArrowUp" && rowEls.length > 0) {
+      if (ev.key === "ArrowUp" && (rowEls.length > 0 || orchRowEl)) {
         ev.preventDefault();
         ev.stopPropagation();
-        rowEls[rowEls.length - 1]?.row.focus();
+        if (rowEls.length > 0) rowEls[rowEls.length - 1]?.row.focus();
+        else orchRowEl?.focus();
         return;
       }
-      if (ev.key === "Enter" && rowEls.length > 0) {
+      if (ev.key === "Enter" && (rowEls.length > 0 || orchRowEl)) {
         ev.preventDefault();
         ev.stopPropagation();
-        const first = rowEls[0];
-        if (first) {
-          void this.selectModelFromPopover(sessionId, data, first.item);
+        if (this.modelPopoverFilter.trim() && rowEls.length > 0) {
+          const first = rowEls[0];
+          if (first) {
+            void this.selectModelFromPopover(sessionId, data, first.item);
+          }
+        } else if (orchRowEl && this.modelPopoverFilter.trim() && rowEls.length === 0) {
+          orchRowEl.click();
+        } else if (rowEls.length > 0) {
+          const first = rowEls[0];
+          if (first) {
+            void this.selectModelFromPopover(sessionId, data, first.item);
+          }
+        } else if (orchRowEl) {
+          orchRowEl.click();
         }
       }
     });
@@ -9345,6 +9482,7 @@ export class WorkspaceController {
     renderModelRows();
 
     menu.appendChild(headerRow);
+    menu.appendChild(orchSection);
     menu.appendChild(scrollEl);
     menu.appendChild(el("div", { className: "sag-popover-divider" }));
     const manageRow = el(
@@ -9410,7 +9548,21 @@ export class WorkspaceController {
         target instanceof HTMLButtonElement
           ? rowEls.findIndex((entry) => entry.row === target)
           : -1;
-      if (rowIdx >= 0) {
+      if (target === orchRowEl) {
+        if (ev.key === "ArrowDown") {
+          ev.preventDefault();
+          ev.stopPropagation();
+          if (rowEls.length > 0) rowEls[0]?.row.focus();
+          else manageRow.focus();
+          return;
+        }
+        if (ev.key === "ArrowUp") {
+          ev.preventDefault();
+          ev.stopPropagation();
+          searchInput.focus();
+          return;
+        }
+      } else if (rowIdx >= 0) {
         const entry = rowEls[rowIdx];
         if (ev.key === "ArrowDown") {
           ev.preventDefault();
@@ -9427,6 +9579,8 @@ export class WorkspaceController {
           ev.stopPropagation();
           if (rowIdx > 0) {
             rowEls[rowIdx - 1]?.row.focus();
+          } else if (orchRowEl) {
+            orchRowEl.focus();
           } else {
             searchInput.focus();
           }
@@ -9477,6 +9631,42 @@ export class WorkspaceController {
     });
 
     return { menu, repositionSubmenu: syncOpenSubmenuPosition };
+  }
+
+  private async selectOrchestratorFromPopover(
+    sessionId: string,
+    data: ModelsListResult,
+    enabled: boolean,
+  ): Promise<void> {
+    const scope = this.effectivePopoverScope(data.projectAvailable);
+    this.closePopover();
+    if (!this.sessions.has(sessionId)) return;
+    this.popoverScopePinnedForWs = this.currentWorkspaceKey() || "__pinned__";
+    try {
+      const res = await rpc.modelsSelect({
+        sessionId,
+        orchestrator: enabled,
+        scope,
+      });
+      this.selectedPlanExecModel.delete(sessionId);
+      const defaultMsg = res.deferred
+        ? enabled
+          ? "Orchestrator queued for next turn"
+          : "Single-model mode queued for next turn"
+        : enabled
+          ? "Orchestrator auto-routing enabled"
+          : "Switched to single-model mode";
+      this.applySessionHandleUpdate(res.session, res.notice || defaultMsg);
+      void this.refreshSessionModelsList(sessionId);
+    } catch (err) {
+      const live = this.sessions.get(sessionId);
+      const root = live?.handle.root || this.getActiveRoot();
+      const hostId = live?.handle.hostId ?? live?.handle.status.hostId ?? this.getActiveHostId();
+      this.showPermissionAwareToast(`Toggle Orchestrator failed: ${formatError(err)}`, true, err, {
+        root,
+        hostId,
+      });
+    }
   }
 
   private async selectModelFromPopover(

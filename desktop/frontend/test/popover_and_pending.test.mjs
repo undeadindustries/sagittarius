@@ -14,6 +14,7 @@ async function loadPendingHelpers() {
         isEffectivePopoverModel,
         isMidTurnModeInvoke,
         isModalSafeShortcutAction,
+        matchesOrchestratorFilter,
         matchesPendingProvider,
         promptResetLabelForScope,
         resolveDisplayedFooterState,
@@ -38,6 +39,7 @@ const {
   isEffectivePopoverModel,
   isMidTurnModeInvoke,
   isModalSafeShortcutAction,
+  matchesOrchestratorFilter,
   matchesPendingProvider,
   promptResetLabelForScope,
   resolveDisplayedFooterState,
@@ -142,6 +144,63 @@ test("resolveDisplayedFooterState overlays pending mode, model, effort, and syst
   );
   assert.equal(effortCleared.modelEffort, "Medium");
   assert.equal(effortCleared.modelPending, true);
+});
+
+test("resolveDisplayedFooterState reflects live and pending Orchestrator routing", () => {
+  const active = resolveDisplayedFooterState(
+    baseHandle({
+      status: {
+        mode: "agent",
+        provider: "gemini",
+        model: "gemini-4-carbon",
+        orchestratorEnabled: true,
+        orchestratorConfigured: true,
+        orchestratorSummary: "Plan: gemini-4-neon · Agent: gemini-4-carbon",
+      },
+    }),
+  );
+  assert.equal(active.orchestratorActive, true);
+  assert.equal(active.modelPending, false);
+  assert.match(active.modelTitle, /Orchestrator active/);
+  assert.match(active.modelTitle, /Plan: gemini-4-neon/);
+
+  const stagedPause = resolveDisplayedFooterState(
+    baseHandle({
+      status: {
+        mode: "agent",
+        provider: "gemini",
+        model: "gemini-4-carbon",
+        orchestratorEnabled: true,
+        orchestratorConfigured: true,
+        pending: { orchestrator: false },
+      },
+    }),
+  );
+  assert.equal(stagedPause.orchestratorActive, false);
+  assert.equal(stagedPause.modelPending, true);
+  assert.match(stagedPause.modelTitle, /Single-model mode queued for next turn/);
+
+  const stagedEnable = resolveDisplayedFooterState(
+    baseHandle({
+      status: {
+        mode: "plan",
+        provider: "gemini",
+        model: "gemini-4-carbon",
+        orchestratorEnabled: false,
+        orchestratorConfigured: true,
+        pending: { orchestrator: true, model: "gemini-4-neon" },
+      },
+    }),
+  );
+  assert.equal(stagedEnable.orchestratorActive, true);
+  assert.equal(stagedEnable.modelPending, true);
+  assert.equal(stagedEnable.modelName, "gemini/gemini-4-neon");
+  assert.match(stagedEnable.modelTitle, /Orchestrator queued for next turn/);
+
+  assert.equal(matchesOrchestratorFilter(""), true);
+  assert.equal(matchesOrchestratorFilter("orch"), true);
+  assert.equal(matchesOrchestratorFilter("auto"), true);
+  assert.equal(matchesOrchestratorFilter("deepseek"), false);
 });
 
 test("state.ts preserves status.pending during turn and clears it on status update or turn_done", () => {

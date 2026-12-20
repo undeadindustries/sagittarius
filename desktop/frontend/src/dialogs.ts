@@ -399,6 +399,8 @@ export class DialogController {
                 modesSubTab = next;
               },
               {
+                root: ws.getActiveRoot(),
+                hostId: ws.getActiveHostId(),
                 onOpenTab: (t) => {
                   void shell.selectTab(t);
                 },

@@ -18,6 +18,8 @@ import type {
 export type SettingsScope = "global" | "project";
 
 export interface ModelsModesCallbacks {
+  root?: string;
+  hostId?: string;
   onOpenTab?: (tab: "providers" | "general") => void;
   onRegisterUnsavedGuard?: (fn: (() => boolean) | null) => void;
   onNotify?: (msg: string, isError?: boolean) => void;
@@ -453,12 +455,6 @@ function groupModelsByProvider(
     grp.items.push(m);
   }
   return [...groups.values()];
-}
-
-function formatChipName(raw: string): string {
-  const trimmed = raw.trim();
-  if (!trimmed) return "";
-  return trimmed.charAt(0).toUpperCase() + trimmed.slice(1);
 }
 
 // ---------------------------------------------------------------------------
@@ -1526,6 +1522,7 @@ export async function renderModesAndSubagentsTab(
 
   const headerSlot = el("div");
   const subTabSlot = el("div");
+  const orchestratorSlot = el("div");
   const flashSlot = el("div");
   const readOnlySlot = el("div");
   const subagentStatusSlot = el("div");
@@ -1536,6 +1533,7 @@ export async function renderModesAndSubagentsTab(
   container.append(
     headerSlot,
     subTabSlot,
+    orchestratorSlot,
     flashSlot,
     readOnlySlot,
     subagentStatusSlot,
@@ -1641,47 +1639,177 @@ export async function renderModesAndSubagentsTab(
     );
   };
 
-  const renderSubagentChips = (headerText: string): void => {
-    clearNode(subagentStatusSlot);
-    if (subTab !== "subagents") return;
+  const renderOrchestratorCard = (): void => {
+    clearNode(orchestratorSlot);
+    if (!latestData) return;
 
-    const chips = parseSubagentEnablementSummary(headerText);
-    const chipNodes = chips.map((chip) =>
-      el("span", { className: "badge text-bg-dark border border-secondary d-inline-flex align-items-center gap-1" }, [
-        el("span", {
-          className: chip.enabled ? "sag-prov-dot" : "sag-prov-dot sag-prov-dot-warn",
-          attrs: { "aria-hidden": "true" },
-        }),
-        el("span", {
-          text: `${formatChipName(chip.name)}: ${chip.enabled ? "On" : "Off"}`,
-        }),
-      ]),
-    );
+    const configured = Boolean(latestData.orchestratorConfigured);
+    const active = Boolean(latestData.orchestratorEnabled);
+    const summary = (latestData.orchestratorSummary ?? "").trim();
 
-    const configBtn = btn("Configure in General", "btn btn-sm btn-outline-light", () => {
-      callbacks?.onOpenTab?.("general");
-    });
-    configBtn.disabled = busy;
+    const badgeText = active
+      ? "Active"
+      : configured
+        ? "Paused (Single Model)"
+        : "Not Configured";
+    const badgeClass = active
+      ? "badge text-bg-info"
+      : "badge text-bg-secondary";
 
-    subagentStatusSlot.appendChild(
+    const descText = active
+      ? summary
+        ? `Automatically routes roles: ${summary}`
+        : "Mode and subagent overrides are active."
+      : configured
+        ? `Saved overrides (${summary}) are preserved while running single-model mode.`
+        : "Assign any interaction mode or subagent override below to activate multi-model routing.";
+
+    const actions: HTMLElement[] = [];
+    if (configured) {
+      const nextEnabled = !active;
+      const toggleLabel = active ? "Pause (Single Model)" : "Enable Orchestrator";
+      const toggleBtn = btn(
+        toggleLabel,
+        active ? "btn btn-sm btn-outline-secondary" : "btn btn-sm btn-primary",
+        () => {
+          void runModesMutation("__orchestrator__", async () => {
+            const res = await rpc.modelsSelect({
+              sessionId,
+              orchestrator: nextEnabled,
+              scope,
+            });
+            if (res.deferred) {
+              return nextEnabled
+                ? "Orchestrator auto-routing queued for next turn."
+                : "Single-model mode queued for next turn.";
+            }
+            return nextEnabled
+              ? "Orchestrator auto-routing enabled."
+              : "Orchestrator paused (single-model mode; saved overrides preserved).";
+          });
+        },
+      );
+      if (busy && busySlot === "__orchestrator__") {
+        setButtonBusy(toggleBtn, true, "Updating...", toggleLabel);
+      } else {
+        toggleBtn.disabled = busy;
+      }
+      actions.push(toggleBtn);
+    }
+
+    orchestratorSlot.appendChild(
       el("div", { className: "sag-prov-list mb-3" }, [
         el("div", { className: "sag-prov-row" }, [
           el("div", { className: "sag-prov-row-info" }, [
-            el("div", { className: "sag-prov-row-name", text: "Subagent Enablement" }),
-            el(
-              "div",
-              { className: "d-flex flex-wrap align-items-center gap-2 mt-1" },
-              chipNodes.length > 0
-                ? chipNodes
-                : [
-                    el("span", {
-                      className: "small text-secondary",
-                      text: "Manage subagent switches in General settings.",
-                    }),
-                  ],
-            ),
+            el("div", { className: "d-flex flex-wrap align-items-center gap-2" }, [
+              el("span", {
+                className: "sag-prov-row-name",
+                text: "Orchestrator Auto-Routing",
+              }),
+              el("span", { className: badgeClass, text: badgeText }),
+            ]),
+            el("div", { className: "sag-prov-row-meta", text: descText }),
           ]),
-          configBtn,
+          ...(actions.length > 0
+            ? [el("div", { className: "d-flex align-items-center gap-2 flex-shrink-0" }, actions)]
+            : []),
+        ]),
+      ]),
+    );
+  };
+
+  const renderSubagentSwitches = (): void => {
+    clearNode(subagentStatusSlot);
+    if (subTab !== "subagents" || !latestData) return;
+
+    const fallbackChips = parseSubagentEnablementSummary(latestData.subagentsHeader ?? "");
+    const chipMap = new Map(fallbackChips.map((c) => [c.name, c.enabled]));
+
+    const toggles: Array<{
+      id: string;
+      key: string;
+      label: string;
+      description: string;
+      enabled: boolean;
+    }> = [
+      {
+        id: "sag-sub-research",
+        key: "sagittarius.subagents.research.enabled",
+        label: "Research subagents (task)",
+        description: "Read-only parallel investigation children",
+        enabled: latestData.researchEnabled ?? chipMap.get("research") ?? false,
+      },
+      {
+        id: "sag-sub-coding",
+        key: "sagittarius.subagents.coding.enabled",
+        label: "Coding subagents (code_task)",
+        description: "Parallel write-capable children with disjoint file leases",
+        enabled: latestData.codingEnabled ?? chipMap.get("coding") ?? false,
+      },
+      {
+        id: "sag-sub-reviewer",
+        key: "sagittarius.subagents.reviewer.enabled",
+        label: "Batch reviewer",
+        description: "Cross-file contract review after a coding batch writes files",
+        enabled: latestData.reviewerEnabled ?? chipMap.get("reviewer") ?? false,
+      },
+    ];
+
+    const switchRows = toggles.map((item) => {
+      const input = el("input", {
+        className: "form-check-input",
+        attrs: {
+          type: "checkbox",
+          role: "switch",
+          id: item.id,
+        },
+      });
+      input.checked = item.enabled;
+      input.disabled = busy;
+      input.addEventListener("change", () => {
+        const next = input.checked;
+        void runModesMutation(item.key, async () => {
+          await rpc.settingsSet({
+            scope,
+            ...(callbacks?.root ? { root: callbacks.root } : {}),
+            ...(callbacks?.hostId ? { hostId: callbacks.hostId } : {}),
+            key: item.key,
+            value: String(next),
+          });
+          return `${item.label} ${next ? "enabled" : "disabled"} (${scope}).`;
+        });
+      });
+
+      const labelEl = el("label", {
+        className: "form-check-label small fw-semibold text-light",
+        text: item.label,
+        attrs: { for: item.id },
+      });
+
+      return el("div", { className: "d-flex align-items-center justify-content-between gap-3 py-1" }, [
+        el("div", undefined, [
+          labelEl,
+          el("div", { className: "small text-secondary", text: item.description }),
+        ]),
+        el("div", { className: "form-check form-switch m-0 flex-shrink-0" }, [input]),
+      ]);
+    });
+
+    const limitsBtn = btn("Advanced limits...", "btn btn-sm btn-outline-secondary", () => {
+      callbacks?.onOpenTab?.("general");
+    });
+    limitsBtn.disabled = busy;
+
+    subagentStatusSlot.appendChild(
+      el("div", { className: "sag-prov-list mb-3" }, [
+        el("div", { className: "sag-prov-row align-items-start" }, [
+          el("div", { className: "sag-prov-row-info" }, [
+            el("div", { className: "d-flex flex-wrap align-items-center justify-content-between gap-2 mb-2" }, [
+              el("div", { className: "sag-prov-row-name", text: "Subagent Enablement" }),
+              limitsBtn,
+            ]),
+            ...switchRows,
+          ]),
         ]),
       ]),
     );
@@ -1770,7 +1898,11 @@ export async function renderModesAndSubagentsTab(
             model: selection.model,
             scope,
           });
-          return `Updated ${meta.label} (${scope}) to ${formatProviderModelLabel(selection.providerId, selection.model)}.`;
+          const pausedNote =
+            latestData?.orchestratorConfigured && !latestData?.orchestratorEnabled
+              ? " (Orchestrator is paused; click Enable Orchestrator above to activate.)"
+              : "";
+          return `Updated ${meta.label} (${scope}) to ${formatProviderModelLabel(selection.providerId, selection.model)}.${pausedNote}`;
         });
       });
     });
@@ -1870,8 +2002,9 @@ export async function renderModesAndSubagentsTab(
       ]),
     );
 
+    renderOrchestratorCard();
     renderReadOnlyCard();
-    renderSubagentChips(latestData.subagentsHeader ?? "");
+    renderSubagentSwitches();
 
     // Empty models banner
     const pickerModels = choicesToActiveModelItems(latestData.activeModels);

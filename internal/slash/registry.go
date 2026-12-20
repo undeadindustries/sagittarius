@@ -204,6 +204,7 @@ func (r *Registry) registerBuiltins() {
 		modelsCommand(),
 		systemPromptCommand(),
 		modesCommand(),
+		orchestratorCommand(),
 		subagentsCommand(),
 		agentCommand(),
 		planCommand(),

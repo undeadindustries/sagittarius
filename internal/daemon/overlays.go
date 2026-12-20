@@ -120,6 +120,8 @@ func (ms *managedSession) statusSnapshot() protocol.StatusSnapshot {
 		}
 	}
 
+	orchActive, orchConfigured, _, orchFullSummary := ms.app.OrchestratorStatus()
+
 	snap := protocol.StatusSnapshot{
 		Mode:                   st.Mode,
 		Left:                   st.Left,
@@ -127,6 +129,9 @@ func (ms *managedSession) statusSnapshot() protocol.StatusSnapshot {
 		Detail:                 st.Detail,
 		Provider:               provLabel,
 		Model:                  modelName,
+		OrchestratorEnabled:    orchActive,
+		OrchestratorConfigured: orchConfigured,
+		OrchestratorSummary:    orchFullSummary,
 		ReasoningEffort:        cs.ReasoningEffort,
 		DefaultReasoningEffort: defaultEffort,
 		SystemPromptID:         promptID,
@@ -1032,14 +1037,18 @@ func (s *Server) handleModelsList(_ context.Context, raw json.RawMessage) (any, 
 		})
 	}
 	agentProv, agentModel, agentFromMode := ms.app.ResolveAgentExecutionTarget()
+	orchActive, orchConfigured, orchSummary, _ := ms.app.OrchestratorStatus()
 	return protocol.ModelsListResult{
-		CurrentProviderID:     pickDeps.CurrentProviderID(),
-		CurrentModel:          pickDeps.CurrentModel(),
-		AgentTargetProviderID: agentProv,
-		AgentTargetModel:      agentModel,
-		AgentTargetFromMode:   agentFromMode,
-		ProjectAvailable:      projAvail,
-		Models:                items,
+		CurrentProviderID:      pickDeps.CurrentProviderID(),
+		CurrentModel:           pickDeps.CurrentModel(),
+		OrchestratorEnabled:    orchActive,
+		OrchestratorConfigured: orchConfigured,
+		OrchestratorSummary:    orchSummary,
+		AgentTargetProviderID:  agentProv,
+		AgentTargetModel:       agentModel,
+		AgentTargetFromMode:    agentFromMode,
+		ProjectAvailable:       projAvail,
+		Models:                 items,
 	}, nil
 }
 
@@ -1062,6 +1071,26 @@ func (s *Server) handleModelsSelect(ctx context.Context, raw json.RawMessage) (a
 		return nil, err
 	}
 	defer ms.opMu.Unlock()
+
+	if in.Orchestrator != nil && strings.TrimSpace(in.ProviderID) == "" && strings.TrimSpace(in.Model) == "" {
+		enabled := *in.Orchestrator
+		if busy {
+			ms.stagePending(pendingEntry{
+				kind:    pendingKindOrchestrator,
+				enabled: enabled,
+				scope:   scope,
+			})
+			ms.emitCurrentStatus()
+			return protocol.ModelsSelectResult{Deferred: true, Session: ms.Handle()}, nil
+		}
+		ms.applyPendingNextTurnLocked(ctx)
+		if _, oErr := ms.app.SetOrchestratorEnabled(ctx, enabled, scope); oErr != nil {
+			return nil, oErr
+		}
+		notice := deps.ContextFitNotice()
+		ms.emitCurrentStatus()
+		return protocol.ModelsSelectResult{Notice: notice, Session: ms.Handle()}, nil
+	}
 
 	if busy {
 		normProv, normModel, vErr := provider.ValidateModelSelection(ms.effectiveSettingsSnapshot(), in.ProviderID, in.Model)
@@ -1262,12 +1291,23 @@ func (s *Server) handleModesGet(_ context.Context, raw json.RawMessage) (any, er
 			IsClear:    c.IsClear,
 		})
 	}
+	orchActive, orchConfigured, orchSummary, _ := ms.app.OrchestratorStatus()
+	var mergedSub *config.Settings
+	if ms.eng != nil && ms.eng.Docs != nil {
+		mergedSub = ms.eng.Docs.Merged()
+	}
 	return protocol.ModesGetResult{
-		ProjectAvailable: mDeps.ProjectAvailable(),
-		SubagentsHeader:  header,
-		Modes:            modeItems,
-		Subagents:        subItems,
-		ActiveModels:     activeChoices,
+		ProjectAvailable:       mDeps.ProjectAvailable(),
+		OrchestratorEnabled:    orchActive,
+		OrchestratorConfigured: orchConfigured,
+		OrchestratorSummary:    orchSummary,
+		ResearchEnabled:        config.ResearchSubagentsEnabled(mergedSub, nil),
+		CodingEnabled:          config.CodingSubagentsEnabled(mergedSub, nil),
+		ReviewerEnabled:        config.ReviewSubagentsEnabled(mergedSub, nil),
+		SubagentsHeader:        header,
+		Modes:                  modeItems,
+		Subagents:              subItems,
+		ActiveModels:           activeChoices,
 	}, nil
 }
 

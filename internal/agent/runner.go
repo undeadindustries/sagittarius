@@ -1320,9 +1320,13 @@ func settingsForTarget(settings *config.Settings, providerID, model string) (*co
 }
 
 // auxEvaluatorTarget reports the configured off-band evaluator provider/model,
-// both empty when the user has not configured one.
+// both empty when the user has not configured one or Orchestrator routing is
+// disabled.
 func auxEvaluatorTarget(settings *config.Settings) (providerID, model string) {
 	if settings == nil || settings.Sagittarius == nil || settings.Sagittarius.Goal == nil {
+		return "", ""
+	}
+	if !config.OrchestratorEnabled(settings.Sagittarius) {
 		return "", ""
 	}
 	return settings.Sagittarius.Goal.EvaluatorProvider, settings.Sagittarius.Goal.EvaluatorModel

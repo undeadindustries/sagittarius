@@ -201,6 +201,7 @@ func NewApp(cfg AppConfig) *App {
 			}
 		}
 	}
+	app.status.Right = statusRightLabel(cfg.ProviderLabel, cfg.Model, app.effectiveSettings())
 	app.status.Detail = systemPromptStatusDetail(cfg.Runner, app.effectiveSettings())
 	if runAs := strings.TrimSpace(cfg.RunAsUser); runAs != "" {
 		app.status.RunAsUser = runAs
@@ -388,6 +389,16 @@ func providerModelLabel(providerDisplay, model string) string {
 	default:
 		return providerDisplay + " - " + model
 	}
+}
+
+// statusRightLabel decorates providerModelLabel with an "Orchestrator · "
+// prefix when multi-model auto-routing is actively governing the session.
+func statusRightLabel(providerDisplay, model string, s *config.Settings) string {
+	base := providerModelLabel(providerDisplay, model)
+	if base == "" || s == nil || !config.OrchestratorActive(s.Sagittarius) {
+		return base
+	}
+	return "Orchestrator · " + base
 }
 
 // providerDisplayLabel returns the current provider's display id under statusMu
@@ -1260,7 +1271,7 @@ func (h *appHooks) RebuildRunner(ctx context.Context) (string, string, error) {
 
 	next := ui.StatusBar{
 		Left:      workspaceLeft(h.app.runner),
-		Right:     providerModelLabel(label, resolvedModel),
+		Right:     statusRightLabel(label, resolvedModel, effectiveSettings),
 		Detail:    systemPromptStatusDetail(h.app.runner, effectiveSettings),
 		Mode:      h.app.runner.InteractionMode().String(),
 		RunAsUser: h.app.runAsUser(),
@@ -2838,13 +2849,12 @@ func (h *appHooks) SetInteractionMode(ctx context.Context, mode modes.Mode) (str
 	if !h.app.runner.ModelPinned() {
 		settings := h.app.effectiveSettings()
 
-		// Resolve this mode's provider override, if any.
+		// Resolve this mode's provider override, if any (returns "" when
+		// Orchestrator auto-routing is disabled).
 		modeProvider := ""
-		if settings != nil && settings.Sagittarius != nil && settings.Sagittarius.Modes != nil {
-			mc := modeConfigForMode(settings.Sagittarius.Modes, mode)
-			if mc != nil {
-				modeProvider = config.NormalizeProviderID(mc.Provider)
-			}
+		if settings != nil {
+			mp, _ := modes.ResolveModeOverride(mode, settings.Sagittarius)
+			modeProvider = config.NormalizeProviderID(mp)
 		}
 		currentActive := ""
 		if settings != nil {
@@ -2878,19 +2888,14 @@ func (h *appHooks) SetInteractionMode(ctx context.Context, mode modes.Mode) (str
 
 	model := h.app.runner.SetInteractionMode(mode)
 	h.app.runner.SyncRecorderPersonaPreset()
-	detail := systemPromptStatusDetail(h.app.runner, h.app.effectiveSettings())
+	effSettings := h.app.effectiveSettings()
+	detail := systemPromptStatusDetail(h.app.runner, effSettings)
 	h.app.statusMu.Lock()
-	h.app.status.Right = providerModelLabel(h.app.providerDisplay, model)
+	h.app.status.Right = statusRightLabel(h.app.providerDisplay, model, effSettings)
 	h.app.status.Detail = detail
 	h.app.status.Mode = mode.String()
 	h.app.statusMu.Unlock()
 	return model, nil
-}
-
-// modeConfigForMode returns the SagittariusModeConfig for the given mode, or nil.
-// It delegates to config.ModeConfig so reads and writes share one mode→slot switch.
-func modeConfigForMode(m *config.SagittariusModes, mode modes.Mode) *config.SagittariusModeConfig {
-	return config.ModeConfig(m, mode.String())
 }
 
 func (h *appHooks) InteractionMode() (modes.Mode, string) {
@@ -3121,6 +3126,132 @@ func (h *appHooks) SelectCurrentModel(ctx context.Context, providerID, model str
 	return h.app.selectCurrentModel(ctx, providerID, model, scope)
 }
 
+func (h *appHooks) SetOrchestratorEnabled(ctx context.Context, enabled bool, scope config.SettingScope) (string, error) {
+	if h.app == nil || h.app.runner == nil {
+		return "", fmt.Errorf("runner not available")
+	}
+	return h.app.SetOrchestratorEnabled(ctx, enabled, scope)
+}
+
+func (h *appHooks) OrchestratorStatus() (active, configured bool, compactSummary, fullSummary string) {
+	if h.app == nil {
+		return false, false, "", ""
+	}
+	return h.app.OrchestratorStatus()
+}
+
+// SetOrchestratorEnabled toggles sagittarius.orchestrator.enabled in scope
+// without modifying any saved mode or subagent overrides, then re-resolves the
+// active mode's provider/model and rebuilds the runner.
+func (a *App) SetOrchestratorEnabled(ctx context.Context, enabled bool, scope config.SettingScope) (string, error) {
+	if a == nil || a.docs == nil {
+		return "", fmt.Errorf("settings not loaded")
+	}
+	if scope == config.ScopeProject && !a.docs.ProjectAvailable() {
+		return "", fmt.Errorf("save project settings: %w", config.ErrNoProjectScope)
+	}
+
+	prevProvider := ""
+	prevModel := ""
+	if a.runner != nil {
+		prevProvider = config.NormalizeProviderID(a.runner.ActiveProviderID())
+		prevModel = a.runner.Model()
+	}
+
+	targetScope := scope
+	shadowNotice := ""
+	if scope == config.ScopeGlobal {
+		if proj := a.docs.ProjectSnapshot(); proj != nil && proj.Sagittarius != nil &&
+			proj.Sagittarius.Orchestrator != nil && proj.Sagittarius.Orchestrator.Enabled != nil {
+			targetScope = config.ScopeProject
+			shadowNotice = " (project settings own orchestrator.enabled; updated project setting)"
+		}
+	}
+
+	if err := a.persistScope(targetScope, func(s *config.Settings) error {
+		config.SetOrchestratorEnabled(s, enabled)
+		return nil
+	}); err != nil {
+		return "", err
+	}
+
+	if a.runner != nil {
+		a.runner.SetAgentExecModelOverride("", "")
+		if enabled {
+			a.runner.UnpinModel()
+		}
+	}
+	a.syncRuntimeProviderForMode()
+
+	_, resolvedModel, err := a.deps.Hooks.RebuildRunner(ctx)
+	if err != nil {
+		return "", err
+	}
+	if a.runner != nil {
+		curProv := config.NormalizeProviderID(a.runner.ActiveProviderID())
+		if (prevProvider != "" && prevProvider != curProv) || (prevModel != "" && prevModel != resolvedModel) {
+			a.runner.ResetModelScopedTelemetry()
+		}
+	}
+	if shadowNotice != "" {
+		a.setSwitchNotice(strings.TrimSpace(shadowNotice))
+	}
+	return resolvedModel, nil
+}
+
+// syncRuntimeProviderForMode updates runtimeProviderID so it reflects the
+// active interaction mode's provider override (or "" when Orchestrator routing
+// is paused or the mode uses the base provider).
+func (a *App) syncRuntimeProviderForMode() {
+	if a == nil || a.runner == nil || a.runner.ModelPinned() {
+		return
+	}
+	var sag *config.SagittariusSettings
+	if merged := a.mergedSettings(); merged != nil {
+		sag = merged.Sagittarius
+	}
+	modeProv, _ := modes.ResolveModeOverride(a.runner.InteractionMode(), sag)
+	modeProv = config.NormalizeProviderID(modeProv)
+	base := a.baseProvider()
+	if modeProv != "" && modeProv != base {
+		a.setRuntimeProvider(modeProv)
+		return
+	}
+	a.setRuntimeProvider("")
+}
+
+// OrchestratorStatus reports the active Orchestrator routing state and compact
+// / full route summaries from the current merged settings.
+func (a *App) OrchestratorStatus() (active, configured bool, compactSummary, fullSummary string) {
+	merged := a.mergedSettings()
+	if merged == nil {
+		return false, false, "", ""
+	}
+	sag := merged.Sagittarius
+	return config.OrchestratorActive(sag),
+		config.HasRoutingOverrides(sag),
+		config.OrchestratorSummary(sag),
+		config.OrchestratorFullSummary(sag)
+}
+
+func (a *App) pauseOrchestratorIfActive(scope config.SettingScope) error {
+	merged := a.mergedSettings()
+	if merged == nil || !config.OrchestratorActive(merged.Sagittarius) {
+		return nil
+	}
+	targetScope := scope
+	if scope == config.ScopeGlobal && a.docs != nil {
+		if proj := a.docs.ProjectSnapshot(); proj != nil && proj.Sagittarius != nil &&
+			proj.Sagittarius.Orchestrator != nil && proj.Sagittarius.Orchestrator.Enabled != nil {
+			targetScope = config.ScopeProject
+		}
+	}
+	return a.persistScope(targetScope, func(s *config.Settings) error {
+		config.SetOrchestratorEnabled(s, false)
+		return nil
+	})
+}
+
 // selectCurrentModel validates a pick and routes through selectLiveModel.
 func (a *App) selectCurrentModel(ctx context.Context, providerID, model string, scope config.SettingScope) (string, error) {
 	resolvedModel, shadowNotice, err := a.selectLiveModel(ctx, providerID, model, scope)
@@ -3198,6 +3329,10 @@ func (a *App) selectLiveModel(ctx context.Context, providerID, model string, sco
 		if err := a.persistScope(scope, writeFn); err != nil {
 			return "", "", err
 		}
+	}
+
+	if err := a.pauseOrchestratorIfActive(scope); err != nil {
+		return "", "", err
 	}
 
 	a.setProvidersState(providerID, "")

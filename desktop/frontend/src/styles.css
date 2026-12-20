@@ -642,6 +642,105 @@ body {
   font-weight: 600;
 }
 
+.sag-orch-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.28rem;
+  padding: 0.04rem 0.4rem;
+  border-radius: 999px;
+  font-size: 0.68rem;
+  font-weight: 600;
+  line-height: 1.3;
+  letter-spacing: 0.01em;
+  color: var(--sag-purple-light);
+  background-color: color-mix(in srgb, var(--sag-purple) 18%, transparent);
+  border: 1px solid color-mix(in srgb, var(--sag-purple) 45%, transparent);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+[data-sag-theme="greyscale"] .sag-orch-pill {
+  color: var(--bs-body-color);
+  background-color: rgba(255, 255, 255, 0.1);
+  border-color: rgba(255, 255, 255, 0.3);
+}
+
+.sag-orch-section {
+  display: flex;
+  flex-direction: column;
+}
+
+.sag-orch-row-wrap {
+  display: flex;
+  align-items: center;
+  gap: 0.2rem;
+}
+
+.sag-orch-row {
+  flex: 1 1 auto;
+  min-width: 0;
+  align-items: flex-start;
+  padding: 0.46rem 0.6rem;
+}
+
+.sag-orch-row-body {
+  display: flex;
+  flex-direction: column;
+  gap: 0.16rem;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.sag-orch-row-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.38rem;
+  font-weight: 600;
+  color: #e6edf3;
+}
+
+.sag-orch-icon {
+  color: var(--sag-purple-light);
+  flex-shrink: 0;
+}
+
+[data-sag-theme="greyscale"] .sag-orch-icon {
+  color: var(--bs-body-color);
+}
+
+.sag-orch-row-sub {
+  font-size: 0.74rem;
+  color: var(--bs-secondary-color);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sag-orch-config-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  flex-shrink: 0;
+  border: 0;
+  border-radius: 0.4rem;
+  background: transparent;
+  color: var(--bs-secondary-color);
+  cursor: pointer;
+}
+
+.sag-orch-config-btn:hover,
+.sag-orch-config-btn:focus-visible {
+  background-color: rgba(255, 255, 255, 0.1);
+  color: #e6edf3;
+  outline: none;
+}
+
+.sag-orch-config-btn:focus-visible {
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--sag-purple) 65%, transparent);
+}
+
 .sag-popover-submenu {
   position: absolute;
   left: calc(100% + 0.45rem);
@@ -1327,7 +1426,7 @@ dialog.sag-dialog.sag-dialog-wide .sag-dialog-body {
 
 .sag-gradient-text,
 .sag-metrics-strip,
-.sag-trigger-model > span:first-child {
+.sag-trigger-model > .sag-trigger-model-name {
   background: var(--sag-title-gradient);
   -webkit-background-clip: text;
   background-clip: text;

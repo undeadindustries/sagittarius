@@ -282,6 +282,9 @@ func LogModeSelection(mode Mode, model, providerID, providerDefault string) {
 }
 
 func modeModel(cfg *config.SagittariusSettings, mode Mode, activeProvider string) string {
+	if !config.OrchestratorEnabled(cfg) {
+		return ""
+	}
 	mc := modeConfig(cfg, mode)
 	if mc == nil {
 		return ""
@@ -298,6 +301,9 @@ func modeModel(cfg *config.SagittariusSettings, mode Mode, activeProvider string
 // may be empty even when a model is set (backwards-compatible: model-only
 // overrides apply against the active provider).
 func ResolveModeOverride(mode Mode, cfg *config.SagittariusSettings) (providerID, model string) {
+	if !config.OrchestratorEnabled(cfg) {
+		return "", ""
+	}
 	mc := modeConfig(cfg, mode)
 	if mc == nil {
 		return "", ""

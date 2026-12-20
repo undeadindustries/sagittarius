@@ -23,16 +23,27 @@ func (m Model) View() string {
 
 func (m Model) rows() []string {
 	dim := m.th.Dim
-	if len(m.entries) == 0 {
+	if len(m.entries) == 0 && !m.orchConfigured {
 		return []string{dim.Render("No active models. Open /providers and activate some first.")}
 	}
-	rows := make([]string, len(m.entries))
+	rows := make([]string, 0, m.rowCount())
+	if m.orchConfigured {
+		label := "Orchestrator (Auto Routing)"
+		if m.orchActive {
+			label += dim.Render("  — active")
+		}
+		if m.orchSummary != "" {
+			label += dim.Render("  (" + m.orchSummary + ")")
+		}
+		rows = append(rows, overlay.Row(m.th, label, m.cursor == 0))
+	}
+	offset := m.entryOffset()
 	for i, e := range m.entries {
 		label := fmt.Sprintf("%s/%s", e.DisplayID, e.Model)
-		if e.ProviderID == m.curProvider && e.Model == m.curModel {
+		if !m.orchActive && e.ProviderID == m.curProvider && e.Model == m.curModel {
 			label += dim.Render("  — current")
 		}
-		rows[i] = overlay.Row(m.th, label, i == m.cursor)
+		rows = append(rows, overlay.Row(m.th, label, i+offset == m.cursor))
 	}
 	return rows
 }

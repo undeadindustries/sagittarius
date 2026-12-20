@@ -491,6 +491,13 @@ func SettingsSchema(docs *Documents) []SettingDescriptor {
 
 		{Label: "Subagents", Kind: KindHeader},
 		{
+			Key:          "sagittarius.orchestrator.enabled",
+			Label:        "Orchestrator (multi-model auto-routing)",
+			Description:  "Use configured per-mode, subagent, and utility model overrides automatically; turn off to run all roles on the active single model without erasing saved overrides (default on)",
+			DefaultValue: fmtSchemaBool(OrchestratorEnabled(nil)),
+			Kind:         KindBool,
+		},
+		{
 			Key:          "sagittarius.subagents.research.enabled",
 			Label:        "Research subagents (task)",
 			Description:  "Enable the task tool for launching read-only context-isolated research subagents (default off)",

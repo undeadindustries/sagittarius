@@ -134,6 +134,9 @@ func ResolveSubagentMaxFixRounds(s *SagittariusSettings, def int) int {
 func ResolveSubagentTarget(class SubagentClass, cfg *SagittariusSettings, liveProvider, liveModel string) SubagentTarget {
 	liveProvider = strings.TrimSpace(liveProvider)
 	liveModel = strings.TrimSpace(liveModel)
+	if !OrchestratorEnabled(cfg) {
+		return SubagentTarget{Provider: liveProvider, Model: liveModel, Source: SubagentTargetLive}
+	}
 	if cfg != nil && cfg.Subagents != nil {
 		if cls := subagentClass(cfg.Subagents, class); cls != nil {
 			if m := strings.TrimSpace(cls.Model); m != "" {

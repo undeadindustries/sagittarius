@@ -26,6 +26,7 @@ const (
 	pendingKindPrompt
 	pendingKindModelSetting
 	pendingKindModeRoute
+	pendingKindOrchestrator
 )
 
 // pendingDefaultReasoningSentinel marks a staged reasoning-effort reset in
@@ -48,6 +49,7 @@ type pendingEntry struct {
 	target     string // "modes" | "subagents"
 	slot       string
 	resetAll   bool
+	enabled    bool
 }
 
 func (e pendingEntry) slotKey() string {
@@ -71,6 +73,8 @@ func (e pendingEntry) slotKey() string {
 			return fmt.Sprintf("modeRoute:%s:*:%s", e.target, e.scope.String())
 		}
 		return fmt.Sprintf("modeRoute:%s:%s:%s", e.target, e.slot, e.scope.String())
+	case pendingKindOrchestrator:
+		return "orchestrator"
 	default:
 		return ""
 	}
@@ -163,6 +167,17 @@ func (ms *managedSession) applyPendingEntriesLocked(ctx context.Context, entries
 				ms.emit(protocol.Event{Type: protocol.EventInfo, Text: notice + "\n"})
 			}
 
+		case pendingKindOrchestrator:
+			if _, err := ms.app.SetOrchestratorEnabled(ctx, e.enabled, e.scope); err != nil {
+				ms.emitPendingApplyError("orchestrator routing", err)
+				continue
+			}
+			if deps := ms.app.ModelPickDialogDeps(); deps != nil {
+				if notice := strings.TrimSpace(deps.ContextFitNotice()); notice != "" {
+					ms.emit(protocol.Event{Type: protocol.EventInfo, Text: notice + "\n"})
+				}
+			}
+
 		case pendingKindModelSetting:
 			deps := ms.app.ModelsDialogDeps()
 			var err error
@@ -237,6 +252,7 @@ type nextTurnSimulation struct {
 	hasMode         bool
 	hasModel        bool
 	hasPrompt       bool
+	hasOrchestrator bool
 	hasTargetEffort bool
 }
 
@@ -323,7 +339,7 @@ func (ms *managedSession) simulateNextTurn() nextTurnSimulation {
 		}
 	}
 
-	var hasMode, hasModel, hasPrompt bool
+	var hasMode, hasModel, hasPrompt, hasOrchestrator bool
 	for _, e := range entries {
 		switch e.kind {
 		case pendingKindMode:
@@ -359,11 +375,36 @@ func (ms *managedSession) simulateNextTurn() nextTurnSimulation {
 			} else {
 				withTargetDoc(e.scope, writeFn)
 			}
+			if m := mergedView(); m != nil && config.OrchestratorActive(m.Sagittarius) {
+				targetScope := e.scope
+				if e.scope == config.ScopeGlobal && simProject != nil && simProject.Sagittarius != nil &&
+					simProject.Sagittarius.Orchestrator != nil && simProject.Sagittarius.Orchestrator.Enabled != nil {
+					targetScope = config.ScopeProject
+				}
+				withTargetDoc(targetScope, func(s *config.Settings) {
+					config.SetOrchestratorEnabled(s, false)
+				})
+			}
 			simBaseProv = config.NormalizeProviderID(e.providerID)
 			simRuntimeProv = ""
 			if e.model != "" || (liveProvID != "" && liveProvID != simBaseProv) {
 				simPinned = false
 			}
+
+		case pendingKindOrchestrator:
+			hasOrchestrator = true
+			targetScope := e.scope
+			if e.scope == config.ScopeGlobal && simProject != nil && simProject.Sagittarius != nil &&
+				simProject.Sagittarius.Orchestrator != nil && simProject.Sagittarius.Orchestrator.Enabled != nil {
+				targetScope = config.ScopeProject
+			}
+			withTargetDoc(targetScope, func(s *config.Settings) {
+				config.SetOrchestratorEnabled(s, e.enabled)
+			})
+			if e.enabled {
+				simPinned = false
+			}
+			updateModeRuntimeProvider(simMode)
 
 		case pendingKindModelSetting:
 			withTargetDoc(e.scope, func(s *config.Settings) {
@@ -450,6 +491,7 @@ func (ms *managedSession) simulateNextTurn() nextTurnSimulation {
 		hasMode:         hasMode,
 		hasModel:        hasModel,
 		hasPrompt:       hasPrompt,
+		hasOrchestrator: hasOrchestrator,
 		hasTargetEffort: hasTargetEffort,
 	}
 }
@@ -499,6 +541,15 @@ func (ms *managedSession) computePendingConfig(liveProvID, liveModel, liveDetail
 	if sim.hasPrompt || (nextPromptDetail != "" && nextPromptDetail != liveDetail) {
 		pc.SystemPromptID = nextPromptID
 		pc.SystemPromptDetail = nextPromptDetail
+	}
+
+	liveOrch, _, _, _ := ms.app.OrchestratorStatus()
+	nextOrch := false
+	if sim.effective != nil {
+		nextOrch = config.OrchestratorActive(sim.effective.Sagittarius)
+	}
+	if sim.hasOrchestrator || nextOrch != liveOrch {
+		pc.Orchestrator = new(nextOrch)
 	}
 
 	return pc

@@ -68,6 +68,8 @@ type mockHooks struct {
 	appliedSystemPromptScope config.SettingScope
 	lastModeScope            config.SettingScope
 	lastSubagentScope        config.SettingScope
+	setOrchestratorFn        func(enabled bool, scope config.SettingScope) (string, error)
+	orchestratorStatusFn     func() (bool, bool, string, string)
 	lastResetSubagentScope   config.SettingScope
 	noProjectScope           bool
 	// constraints backs AddConstraint()/ListConstraints()/ClearConstraints()
@@ -291,6 +293,20 @@ func (m *mockHooks) SnapshotUndo(n int, force bool) ([]string, error) {
 
 func (m *mockHooks) SelectCurrentModel(context.Context, string, string, config.SettingScope) (string, error) {
 	return "gpt-4o-mini", nil
+}
+
+func (m *mockHooks) SetOrchestratorEnabled(_ context.Context, enabled bool, scope config.SettingScope) (string, error) {
+	if m.setOrchestratorFn != nil {
+		return m.setOrchestratorFn(enabled, scope)
+	}
+	return "gpt-4o-mini", nil
+}
+
+func (m *mockHooks) OrchestratorStatus() (bool, bool, string, string) {
+	if m.orchestratorStatusFn != nil {
+		return m.orchestratorStatusFn()
+	}
+	return false, false, "", ""
 }
 
 func (m *mockHooks) AllActiveModels() []provider.ProviderModelPair { return m.activeModels }

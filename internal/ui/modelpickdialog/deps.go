@@ -40,3 +40,12 @@ type Deps interface {
 	// switching to (providerID, model), or "" when no confirmation is needed.
 	ModelSwitchWarning(providerID, model string) string
 }
+
+// OrchestratorDeps is an optional extension to Deps that surfaces Orchestrator
+// multi-model auto-routing as the top selectable row in the /model picker.
+type OrchestratorDeps interface {
+	OrchestratorActive() bool
+	OrchestratorConfigured() bool
+	OrchestratorSummary() string
+	SelectOrchestrator(ctx context.Context, scope config.SettingScope) error
+}

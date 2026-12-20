@@ -139,6 +139,9 @@ export interface StatusSnapshot {
   detail?: string;
   provider?: string;
   model?: string;
+  orchestratorEnabled?: boolean;
+  orchestratorConfigured?: boolean;
+  orchestratorSummary?: string;
   reasoningEffort?: string;
   defaultReasoningEffort?: string;
   systemPromptId?: string;
@@ -171,6 +174,7 @@ export interface PendingConfig {
   mode?: string;
   provider?: string;
   model?: string;
+  orchestrator?: boolean;
   reasoningEffort?: string;
   systemPromptId?: string;
   systemPromptDetail?: string;
@@ -508,6 +512,9 @@ export interface ActiveModelItem {
 export interface ModelsListResult {
   currentProviderId?: string;
   currentModel?: string;
+  orchestratorEnabled?: boolean;
+  orchestratorConfigured?: boolean;
+  orchestratorSummary?: string;
   agentTargetProviderId?: string;
   agentTargetModel?: string;
   agentTargetFromMode?: boolean;
@@ -547,6 +554,12 @@ export interface ModeModelChoice {
 
 export interface ModesGetResult {
   projectAvailable: boolean;
+  orchestratorEnabled?: boolean;
+  orchestratorConfigured?: boolean;
+  orchestratorSummary?: string;
+  researchEnabled?: boolean;
+  codingEnabled?: boolean;
+  reviewerEnabled?: boolean;
   subagentsHeader?: string;
   modes: ModeRouteItem[];
   subagents: ModeRouteItem[];

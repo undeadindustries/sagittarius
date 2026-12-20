@@ -1246,6 +1246,7 @@ func mergeSagittarius(global, project *SagittariusSettings) *SagittariusSettings
 	merged.ScratchpadEnabled = overlayPtr(global.ScratchpadEnabled, project.ScratchpadEnabled)
 	merged.SkillsEnabled = overlayPtr(global.SkillsEnabled, project.SkillsEnabled)
 	merged.Memory = mergeMemoryConfig(global.Memory, project.Memory)
+	merged.Orchestrator = mergeOrchestratorConfig(global.Orchestrator, project.Orchestrator)
 	merged.Modes = mergeModes(global.Modes, project.Modes)
 	merged.Subagents = mergeSubagents(global.Subagents, project.Subagents)
 	merged.MCP = mergeMCPConfig(global.MCP, project.MCP)
@@ -1271,6 +1272,21 @@ func mergeSagittarius(global, project *SagittariusSettings) *SagittariusSettings
 	// EditorLSP is project-overridable so one workspace can opt out of
 	// editor language servers while the global default stays on.
 	merged.EditorLSP = mergeEditorLSPSettings(global.EditorLSP, project.EditorLSP)
+	merged.Extra = mergeRaw(global.Extra, project.Extra)
+	return &merged
+}
+
+// mergeOrchestratorConfig overlays a project orchestrator block field-by-field
+// so an unset project Enabled inherits global.
+func mergeOrchestratorConfig(global, project *SagittariusOrchestratorConfig) *SagittariusOrchestratorConfig {
+	if project == nil {
+		return global
+	}
+	if global == nil {
+		return project
+	}
+	merged := *global
+	merged.Enabled = overlayPtr(global.Enabled, project.Enabled)
 	merged.Extra = mergeRaw(global.Extra, project.Extra)
 	return &merged
 }

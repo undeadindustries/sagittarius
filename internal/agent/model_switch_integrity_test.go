@@ -146,6 +146,11 @@ func TestGlobalPickUnderProjectShadowUpdatesOwningTierAndWarns(t *testing.T) {
 
 func TestProviderMatchedModeOverrideAndNoInPlaceMergedMutation(t *testing.T) {
 	app, docs := setupSwitchIntegrityApp(t, false)
+	// Switch base to gemini before configuring mode overrides (selecting a
+	// concrete model while Orchestrator is active pauses Orchestrator).
+	if _, _, err := app.selectLiveModel(context.Background(), string(config.BuiltInGeminiAPIKey), "gemini-4-carbon", config.ScopeGlobal); err != nil {
+		t.Fatal(err)
+	}
 	docs.Global.Sagittarius = &config.SagittariusSettings{
 		Modes: &config.SagittariusModes{
 			Plan: &config.SagittariusModeConfig{
@@ -159,10 +164,6 @@ func TestProviderMatchedModeOverrideAndNoInPlaceMergedMutation(t *testing.T) {
 	}
 	docs.ReloadMerged()
 
-	// Switch base to gemini.
-	if _, _, err := app.selectLiveModel(context.Background(), string(config.BuiltInGeminiAPIKey), "gemini-4-carbon", config.ScopeGlobal); err != nil {
-		t.Fatal(err)
-	}
 	// Mode plan has provider=anthropic, so entering plan sets runtimeProviderID=anthropic
 	// without mutating docs.Global.Providers.Active!
 	m, err := app.deps.Hooks.SetInteractionMode(context.Background(), modes.ModePlan)

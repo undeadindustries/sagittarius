@@ -396,6 +396,12 @@
     "kind": "header"
   },
   {
+    "key": "sagittarius.orchestrator.enabled",
+    "label": "Orchestrator (multi-model auto-routing)",
+    "kind": "bool",
+    "defaultValue": "true"
+  },
+  {
     "key": "sagittarius.subagents.research.enabled",
     "label": "Research subagents (task)",
     "kind": "bool",

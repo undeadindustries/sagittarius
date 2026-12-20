@@ -88,6 +88,11 @@ type Hooks interface {
 	// live model or an error (config.ErrNoProjectScope when scope is Project
 	// and the session has no project file).
 	SelectCurrentModel(ctx context.Context, providerID, model string, scope config.SettingScope) (string, error)
+	// SetOrchestratorEnabled toggles multi-model auto-routing in scope without
+	// erasing saved overrides and returns the newly resolved active model.
+	SetOrchestratorEnabled(ctx context.Context, enabled bool, scope config.SettingScope) (string, error)
+	// OrchestratorStatus reports the current Orchestrator state and route summaries.
+	OrchestratorStatus() (active, configured bool, compactSummary, fullSummary string)
 	// AllActiveModels returns every curated (provider, model) pair across all
 	// providers, for the /model picker and autocomplete.
 	AllActiveModels() []provider.ProviderModelPair

@@ -134,3 +134,74 @@ func TestModelPickScopeByProjectAvailability(t *testing.T) {
 		})
 	}
 }
+
+type fakeOrchModelPickDeps struct {
+	fakeModelPickDeps
+	orchConfigured  bool
+	orchActive      bool
+	orchSummary     string
+	selectOrchCalls int
+	selectOrchScope config.SettingScope
+}
+
+func (f *fakeOrchModelPickDeps) OrchestratorActive() bool     { return f.orchActive }
+func (f *fakeOrchModelPickDeps) OrchestratorConfigured() bool { return f.orchConfigured }
+func (f *fakeOrchModelPickDeps) OrchestratorSummary() string  { return f.orchSummary }
+func (f *fakeOrchModelPickDeps) SelectOrchestrator(_ context.Context, scope config.SettingScope) error {
+	f.selectOrchCalls++
+	f.selectOrchScope = scope
+	f.orchActive = true
+	return nil
+}
+
+func TestModelPickOrchestratorRow(t *testing.T) {
+	deps := &fakeOrchModelPickDeps{
+		fakeModelPickDeps: fakeModelPickDeps{
+			curProvider: "gemini-apikey",
+			curModel:    "gemini-4-carbon",
+			entries: []ModelEntry{
+				{ProviderID: "gemini-apikey", DisplayID: "gemini", Model: "gemini-4-carbon"},
+				{ProviderID: "anthropic", DisplayID: "anthropic", Model: "claude-opus-5-5"},
+			},
+		},
+		orchConfigured: true,
+		orchActive:     false,
+		orchSummary:    "Plan: claude-opus-5-5 · Agent: gemini-4-carbon",
+	}
+
+	m := New(context.Background(), deps).SetSize(90, 24)
+	if m.cursor != 1 {
+		t.Fatalf("initial cursor when paused = %d, want 1 (first concrete model)", m.cursor)
+	}
+	if !strings.Contains(m.View(), "Orchestrator (Auto Routing)") {
+		t.Fatalf("expected Orchestrator row in view:\n%s", m.View())
+	}
+
+	// Move up to row 0 (Orchestrator) and press Enter.
+	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyUp})
+	var cmd tea.Cmd
+	m, cmd = m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	for _, msg := range runBatchMsgs(cmd) {
+		if _, ok := msg.(applyResultMsg); ok {
+			m, _ = m.Update(msg)
+		}
+	}
+	if deps.selectOrchCalls != 1 {
+		t.Fatalf("SelectOrchestrator calls = %d, want 1", deps.selectOrchCalls)
+	}
+	if !m.orchActive || !strings.Contains(m.View(), "— active") {
+		t.Fatalf("expected Orchestrator marked active after selection:\n%s", m.View())
+	}
+
+	// Move down to concrete model row and select -> pauses Orchestrator.
+	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyDown})
+	m, cmd = m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	for _, msg := range runBatchMsgs(cmd) {
+		if _, ok := msg.(applyResultMsg); ok {
+			m, _ = m.Update(msg)
+		}
+	}
+	if deps.selectCalls != 1 || m.orchActive {
+		t.Fatalf("expected single-model switch to clear orchActive: calls=%d active=%v", deps.selectCalls, m.orchActive)
+	}
+}

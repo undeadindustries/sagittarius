@@ -312,6 +312,11 @@ func readSettingScopeValue(s *config.Settings, activeProviderID, key string) str
 			return fmtPtrInt(sag.Web.MaxFetchBytes)
 		}
 		return ""
+	case "sagittarius.orchestrator.enabled":
+		if sag := sagOf(s); sag != nil && sag.Orchestrator != nil {
+			return fmtPtrBool(sag.Orchestrator.Enabled)
+		}
+		return ""
 	case "sagittarius.subagents.research.enabled":
 		return subResearchEnabled(s)
 	case "sagittarius.subagents.coding.enabled":
@@ -401,6 +406,9 @@ func (d *settingsDialogDeps) SetValue(ctx context.Context, scope config.SettingS
 	}); err != nil {
 		return err
 	}
+	if key == "sagittarius.orchestrator.enabled" {
+		d.app.syncRuntimeProviderForMode()
+	}
 	// Rebuild so UI changes (theme, showThinking) take effect immediately.
 	if d.app.deps.Hooks != nil {
 		_, _, _ = d.app.deps.Hooks.RebuildRunner(ctx)
@@ -433,6 +441,9 @@ func (d *settingsDialogDeps) ClearValue(ctx context.Context, scope config.Settin
 		return clearSettingValue(target, key)
 	}); err != nil {
 		return err
+	}
+	if key == "sagittarius.orchestrator.enabled" {
+		d.app.syncRuntimeProviderForMode()
 	}
 	if d.app.deps.Hooks != nil {
 		_, _, _ = d.app.deps.Hooks.RebuildRunner(ctx)
@@ -818,6 +829,12 @@ func applySettingValue(s *config.Settings, key, value string) error {
 			return fmt.Errorf("must be a positive integer: %w", err)
 		}
 		ensureGoogleChat(s).ConfirmTimeout = &n
+	case "sagittarius.orchestrator.enabled":
+		b, err := strconv.ParseBool(value)
+		if err != nil {
+			return fmt.Errorf("enabled must be true/false: %w", err)
+		}
+		config.SetOrchestratorEnabled(s, b)
 	case "sagittarius.subagents.enabled":
 		b, err := strconv.ParseBool(value)
 		if err != nil {
@@ -1243,6 +1260,8 @@ func clearSettingValue(s *config.Settings, key string) error {
 		if gc := gcOf(s); gc != nil {
 			gc.ConfirmTimeout = nil
 		}
+	case "sagittarius.orchestrator.enabled":
+		config.ClearOrchestratorEnabled(s)
 	case "sagittarius.subagents.enabled":
 		if s.Sagittarius != nil && s.Sagittarius.Subagents != nil {
 			s.Sagittarius.Subagents.Enabled = nil

@@ -241,21 +241,26 @@ type ActiveModelItem struct {
 // with the live session selection and the resolved agent-mode execution target
 // used as the default when approving a pending plan.
 type ModelsListResult struct {
-	CurrentProviderID     string            `json:"currentProviderId,omitempty"`
-	CurrentModel          string            `json:"currentModel,omitempty"`
-	AgentTargetProviderID string            `json:"agentTargetProviderId,omitempty"`
-	AgentTargetModel      string            `json:"agentTargetModel,omitempty"`
-	AgentTargetFromMode   bool              `json:"agentTargetFromMode,omitempty"`
-	ProjectAvailable      bool              `json:"projectAvailable"`
-	Models                []ActiveModelItem `json:"models"`
+	CurrentProviderID      string            `json:"currentProviderId,omitempty"`
+	CurrentModel           string            `json:"currentModel,omitempty"`
+	OrchestratorEnabled    bool              `json:"orchestratorEnabled,omitempty"`
+	OrchestratorConfigured bool              `json:"orchestratorConfigured,omitempty"`
+	OrchestratorSummary    string            `json:"orchestratorSummary,omitempty"`
+	AgentTargetProviderID  string            `json:"agentTargetProviderId,omitempty"`
+	AgentTargetModel       string            `json:"agentTargetModel,omitempty"`
+	AgentTargetFromMode    bool              `json:"agentTargetFromMode,omitempty"`
+	ProjectAvailable       bool              `json:"projectAvailable"`
+	Models                 []ActiveModelItem `json:"models"`
 }
 
-// ModelsSelectParams switches the active provider and model in Scope.
+// ModelsSelectParams switches the active provider and model in Scope, or
+// toggles Orchestrator multi-model auto-routing when Orchestrator is non-nil.
 type ModelsSelectParams struct {
-	SessionID  string `json:"sessionId"`
-	ProviderID string `json:"providerId"`
-	Model      string `json:"model"`
-	Scope      string `json:"scope,omitempty"`
+	SessionID    string `json:"sessionId"`
+	ProviderID   string `json:"providerId,omitempty"`
+	Model        string `json:"model,omitempty"`
+	Orchestrator *bool  `json:"orchestrator,omitempty"`
+	Scope        string `json:"scope,omitempty"`
 }
 
 // ModelsSelectResult returns the updated session handle and any context-window
@@ -310,11 +315,17 @@ type ModeModelChoice struct {
 // ModesGetResult returns current routing overrides for both interaction modes
 // and subagent slots.
 type ModesGetResult struct {
-	ProjectAvailable bool              `json:"projectAvailable"`
-	SubagentsHeader  string            `json:"subagentsHeader,omitempty"`
-	Modes            []ModeRouteItem   `json:"modes"`
-	Subagents        []ModeRouteItem   `json:"subagents"`
-	ActiveModels     []ModeModelChoice `json:"activeModels"`
+	ProjectAvailable       bool              `json:"projectAvailable"`
+	OrchestratorEnabled    bool              `json:"orchestratorEnabled,omitempty"`
+	OrchestratorConfigured bool              `json:"orchestratorConfigured,omitempty"`
+	OrchestratorSummary    string            `json:"orchestratorSummary,omitempty"`
+	ResearchEnabled        bool              `json:"researchEnabled,omitempty"`
+	CodingEnabled          bool              `json:"codingEnabled,omitempty"`
+	ReviewerEnabled        bool              `json:"reviewerEnabled,omitempty"`
+	SubagentsHeader        string            `json:"subagentsHeader,omitempty"`
+	Modes                  []ModeRouteItem   `json:"modes"`
+	Subagents              []ModeRouteItem   `json:"subagents"`
+	ActiveModels           []ModeModelChoice `json:"activeModels"`
 }
 
 // ModesSetParams sets, clears, or resets routing overrides for Target ("modes"

@@ -304,6 +304,9 @@ type StatusSnapshot struct {
 	Detail                 string                  `json:"detail,omitempty"`
 	Provider               string                  `json:"provider,omitempty"`
 	Model                  string                  `json:"model,omitempty"`
+	OrchestratorEnabled    bool                    `json:"orchestratorEnabled,omitempty"`
+	OrchestratorConfigured bool                    `json:"orchestratorConfigured,omitempty"`
+	OrchestratorSummary    string                  `json:"orchestratorSummary,omitempty"`
 	ReasoningEffort        string                  `json:"reasoningEffort,omitempty"`
 	DefaultReasoningEffort string                  `json:"defaultReasoningEffort,omitempty"`
 	SystemPromptID         string                  `json:"systemPromptId,omitempty"`
@@ -350,6 +353,7 @@ type PendingConfig struct {
 	Mode               string `json:"mode,omitempty"`
 	Provider           string `json:"provider,omitempty"`
 	Model              string `json:"model,omitempty"`
+	Orchestrator       *bool  `json:"orchestrator,omitempty"`
 	ReasoningEffort    string `json:"reasoningEffort,omitempty"`
 	SystemPromptID     string `json:"systemPromptId,omitempty"`
 	SystemPromptDetail string `json:"systemPromptDetail,omitempty"`

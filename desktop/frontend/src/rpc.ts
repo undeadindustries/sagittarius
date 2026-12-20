@@ -526,8 +526,9 @@ export const rpc = {
   },
   modelsSelect(params: {
     sessionId: string;
-    providerId: string;
-    model: string;
+    providerId?: string;
+    model?: string;
+    orchestrator?: boolean;
     scope?: string;
   }): Promise<ModelsSelectResult> {
     return invoke<ModelsSelectResult>("ModelsSelect", params);

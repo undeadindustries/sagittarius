@@ -23,9 +23,12 @@ type Model struct {
 	width  int
 	height int
 
-	entries     []ModelEntry
-	curProvider string
-	curModel    string
+	entries        []ModelEntry
+	curProvider    string
+	curModel       string
+	orchConfigured bool
+	orchActive     bool
+	orchSummary    string
 
 	cursor   int
 	scopeSel scopedialog.ScopeSelector
@@ -43,11 +46,12 @@ type Model struct {
 // applyResultMsg carries the outcome of an off-Update SelectCurrentModel call so
 // a cold provider switch (DNS/TLS/genai client build) never blocks the UI loop.
 type applyResultMsg struct {
-	providerID string
-	displayID  string
-	model      string
-	scope      config.SettingScope
-	err        error
+	orchestrator bool
+	providerID   string
+	displayID    string
+	model        string
+	scope        config.SettingScope
+	err          error
 }
 
 // New constructs the global model picker.
@@ -62,11 +66,31 @@ func New(ctx context.Context, deps Deps) Model {
 	m.entries = deps.AllActiveModels()
 	m.curProvider = deps.CurrentProviderID()
 	m.curModel = deps.CurrentModel()
-	m.cursor = currentIndex(m.entries, m.curProvider, m.curModel)
-	if len(m.entries) == 0 {
+	if od, ok := deps.(OrchestratorDeps); ok {
+		m.orchConfigured = od.OrchestratorConfigured()
+		m.orchActive = od.OrchestratorActive()
+		m.orchSummary = od.OrchestratorSummary()
+	}
+	if m.orchConfigured && m.orchActive {
+		m.cursor = 0
+	} else {
+		m.cursor = m.entryOffset() + currentIndex(m.entries, m.curProvider, m.curModel)
+	}
+	if len(m.entries) == 0 && !m.orchConfigured {
 		m.errMsg = "No active models. Open /providers, select a provider, then activate models."
 	}
 	return m
+}
+
+func (m Model) entryOffset() int {
+	if m.orchConfigured {
+		return 1
+	}
+	return 0
+}
+
+func (m Model) rowCount() int {
+	return len(m.entries) + m.entryOffset()
 }
 
 // Done reports whether the dialog has finished and should be removed.
@@ -139,19 +163,19 @@ func (m Model) Update(msg tea.Msg) (Model, tea.Cmd) {
 		}
 	case "up", "k":
 		m.confirmingSwitch = false
-		m.cursor = wrapDec(m.cursor, len(m.entries))
+		m.cursor = wrapDec(m.cursor, m.rowCount())
 		return m, nil
 	case "down", "j":
 		m.confirmingSwitch = false
-		m.cursor = wrapInc(m.cursor, len(m.entries))
+		m.cursor = wrapInc(m.cursor, m.rowCount())
 		return m, nil
 	case "enter":
 		if m.confirmingSwitch {
 			m.confirmingSwitch = false
 			return m.selectCurrent()
 		}
-		if m.cursor >= 0 && m.cursor < len(m.entries) {
-			e := m.entries[m.cursor]
+		if idx := m.cursor - m.entryOffset(); idx >= 0 && idx < len(m.entries) {
+			e := m.entries[idx]
 			if warn := m.deps.ModelSwitchWarning(e.ProviderID, e.Model); warn != "" {
 				m.confirmingSwitch = true
 				m.info = warn + " Enter/y to switch, Esc/n to cancel."
@@ -165,10 +189,33 @@ func (m Model) Update(msg tea.Msg) (Model, tea.Cmd) {
 }
 
 func (m Model) selectCurrent() (Model, tea.Cmd) {
-	if m.cursor < 0 || m.cursor >= len(m.entries) {
+	if m.orchConfigured && m.cursor == 0 {
+		od, ok := m.deps.(OrchestratorDeps)
+		if !ok {
+			return m, nil
+		}
+		scope := m.scopeSel.EffectiveScope()
+		ctx := m.ctx
+		m.applying = true
+		m.errMsg = ""
+		m.info = "Enabling Orchestrator auto-routing…"
+		return m, tea.Batch(
+			m.spin.Tick,
+			func() tea.Msg {
+				err := od.SelectOrchestrator(ctx, scope)
+				return applyResultMsg{
+					orchestrator: true,
+					scope:        scope,
+					err:          err,
+				}
+			},
+		)
+	}
+	idx := m.cursor - m.entryOffset()
+	if idx < 0 || idx >= len(m.entries) {
 		return m, nil
 	}
-	e := m.entries[m.cursor]
+	e := m.entries[idx]
 	scope := m.scopeSel.EffectiveScope()
 	ctx := m.ctx
 	deps := m.deps
@@ -197,9 +244,17 @@ func (m Model) handleApplyResult(msg applyResultMsg) (Model, tea.Cmd) {
 		m.info = ""
 		return m, nil
 	}
-	m.curProvider = msg.providerID
-	m.curModel = msg.model
-	m.status = fmt.Sprintf("Model → %s/%s. (%s)", msg.displayID, msg.model, msg.scope)
+	if msg.orchestrator {
+		m.orchActive = true
+		m.curProvider = m.deps.CurrentProviderID()
+		m.curModel = m.deps.CurrentModel()
+		m.status = fmt.Sprintf("Orchestrator → active (%s).", msg.scope)
+	} else {
+		m.orchActive = false
+		m.curProvider = msg.providerID
+		m.curModel = msg.model
+		m.status = fmt.Sprintf("Model → %s/%s. (%s)", msg.displayID, msg.model, msg.scope)
+	}
 	if notice := m.deps.ContextFitNotice(); notice != "" {
 		m.status += "\n" + notice
 	}

@@ -76,11 +76,12 @@ type SagittariusSettings struct {
 	// It is the provider-scoped successor to DefaultModel and sits just below the
 	// per-mode override, so it beats the raw provider instance / built-in default
 	// while still yielding to an explicit mode model (see modes.ResolveModel).
-	DefaultModels map[string]string     `json:"defaultModels,omitempty"`
-	DefaultMode   string                `json:"defaultMode,omitempty"`
-	Modes         *SagittariusModes     `json:"modes,omitempty"`
-	Subagents     *SagittariusSubagents `json:"subagents,omitempty"`
-	MCP           *SagittariusMCPConfig `json:"mcp,omitempty"`
+	DefaultModels map[string]string              `json:"defaultModels,omitempty"`
+	DefaultMode   string                         `json:"defaultMode,omitempty"`
+	Orchestrator  *SagittariusOrchestratorConfig `json:"orchestrator,omitempty"`
+	Modes         *SagittariusModes              `json:"modes,omitempty"`
+	Subagents     *SagittariusSubagents          `json:"subagents,omitempty"`
+	MCP           *SagittariusMCPConfig          `json:"mcp,omitempty"`
 	// Compression overrides the model used for context compression /
 	// summarization. Empty Model means it follows the live mode-resolved model.
 	Compression *SagittariusUtilityConfig `json:"compression,omitempty"`

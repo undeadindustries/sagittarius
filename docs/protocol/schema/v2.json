@@ -3912,6 +3912,15 @@
           },
           "type": "array"
         },
+        "orchestratorConfigured": {
+          "type": "boolean"
+        },
+        "orchestratorEnabled": {
+          "type": "boolean"
+        },
+        "orchestratorSummary": {
+          "type": "string"
+        },
         "projectAvailable": {
           "type": "boolean"
         }
@@ -3928,6 +3937,9 @@
         "model": {
           "type": "string"
         },
+        "orchestrator": {
+          "type": "boolean"
+        },
         "providerId": {
           "type": "string"
         },
@@ -3939,8 +3951,6 @@
         }
       },
       "required": [
-        "model",
-        "providerId",
         "sessionId"
       ],
       "type": "object"
@@ -4005,13 +4015,31 @@
           },
           "type": "array"
         },
+        "codingEnabled": {
+          "type": "boolean"
+        },
         "modes": {
           "items": {
             "$ref": "#/$defs/ModeRouteItem"
           },
           "type": "array"
         },
+        "orchestratorConfigured": {
+          "type": "boolean"
+        },
+        "orchestratorEnabled": {
+          "type": "boolean"
+        },
+        "orchestratorSummary": {
+          "type": "string"
+        },
         "projectAvailable": {
+          "type": "boolean"
+        },
+        "researchEnabled": {
+          "type": "boolean"
+        },
+        "reviewerEnabled": {
           "type": "boolean"
         },
         "subagents": {
@@ -4287,6 +4315,9 @@
         },
         "model": {
           "type": "string"
+        },
+        "orchestrator": {
+          "type": "boolean"
         },
         "provider": {
           "type": "string"
@@ -6549,6 +6580,15 @@
           "type": "string"
         },
         "model": {
+          "type": "string"
+        },
+        "orchestratorConfigured": {
+          "type": "boolean"
+        },
+        "orchestratorEnabled": {
+          "type": "boolean"
+        },
+        "orchestratorSummary": {
           "type": "string"
         },
         "pending": {

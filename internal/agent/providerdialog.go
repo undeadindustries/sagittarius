@@ -1481,6 +1481,26 @@ func (d *modelPickDialogDeps) SelectCurrentModel(ctx context.Context, providerID
 	return err
 }
 
+func (d *modelPickDialogDeps) OrchestratorActive() bool {
+	active, _, _, _ := d.app.OrchestratorStatus()
+	return active
+}
+
+func (d *modelPickDialogDeps) OrchestratorConfigured() bool {
+	_, configured, _, _ := d.app.OrchestratorStatus()
+	return configured
+}
+
+func (d *modelPickDialogDeps) OrchestratorSummary() string {
+	_, _, summary, _ := d.app.OrchestratorStatus()
+	return summary
+}
+
+func (d *modelPickDialogDeps) SelectOrchestrator(ctx context.Context, scope config.SettingScope) error {
+	_, err := d.app.SetOrchestratorEnabled(ctx, true, scope)
+	return err
+}
+
 // ModesDialogDeps returns the side-effect adapter the /modes editor uses.
 func (a *App) ModesDialogDeps() modesdialog.Deps {
 	return &modesDialogDeps{baseDialogDeps{app: a}}
@@ -1577,6 +1597,20 @@ func (d *modesDialogDeps) ResetAllOverrides(ctx context.Context, scope config.Se
 		return "", fmt.Errorf("settings not loaded")
 	}
 	return d.app.resetModeOverrides(ctx, scope)
+}
+
+// Header summarizes Orchestrator routing status for /modes. It satisfies
+// modesdialog.HeaderProvider.
+func (d *modesDialogDeps) Header() string {
+	active, configured, _, _ := d.app.OrchestratorStatus()
+	switch {
+	case active:
+		return "Orchestrator: active — /orchestrator off to pause"
+	case configured:
+		return "Orchestrator: paused (single model) — /orchestrator on to resume"
+	default:
+		return "Assign overrides below to activate Orchestrator auto-routing"
+	}
 }
 
 // SubagentsDialogDeps returns the side-effect adapter the /subagents routing
