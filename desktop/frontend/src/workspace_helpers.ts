@@ -1,0 +1,679 @@
+import type { QueuedPrompt } from "./composer.ts";
+import type { ChoiceButton } from "./confirm.ts";
+import { formatError } from "./dom.ts";
+import {
+  describeSystemPrompt,
+  formatEffortLabel,
+  formatProviderModelLabel,
+} from "./format.ts";
+import { utf8ByteLength } from "./hot_exit_model.ts";
+import type { PlanCardStatus } from "./plan_card.ts";
+import { encodeComposerDraftText, type ComposerSlashChip } from "./slash_chips_model.ts";
+import { normalizeOpPath } from "./slashops.ts";
+import type { SessionViewState, TranscriptItem } from "./state.ts";
+import type {
+  ActiveModelItem,
+  ComposerDraftRecord,
+  ContentBlock,
+  ModelsListResult,
+  PromptsListResult,
+  SessionHandle,
+  StatusSnapshot,
+} from "./types.ts";
+
+/** Mirrors maxComposerDraftBytes (4 MiB) and maxComposerDraftQueueItems in desktop/internal/bridge/composer_draft.go. */
+const MAX_COMPOSER_DRAFT_BYTES = 4 * 1024 * 1024;
+export const MAX_COMPOSER_DRAFT_QUEUE_ITEMS = 128;
+
+export function composerDraftKey(sessionId: string): string {
+  return `session:${sessionId}`;
+}
+
+/**
+ * Returns whether unsent composer drafts may be persisted to disk for a session.
+ * Temporary chats must never write plaintext drafts to `~/.sagittarius/composer-drafts/`.
+ */
+export function canPersistSessionComposerDraft(
+  hotExitMode: "off" | "onExit",
+  isTemporary: boolean,
+): boolean {
+  return hotExitMode === "onExit" && !isTemporary;
+}
+
+/**
+ * Classifies `/run` input to mirror Go's slash.IsBangInput:
+ * - "usage": bare `/run` (missing command)
+ * - "bang": `/run <command>` (routes through sendPrompt / HandleBang, not ops/invoke)
+ * - "none": any other input (such as `/runner` or `/help`)
+ */
+export function classifyRunSlashInput(trimmed: string): "usage" | "bang" | "none" {
+  const lower = trimmed.toLowerCase();
+  if (lower === "/run") return "usage";
+  if (
+    lower.startsWith("/run ") ||
+    lower.startsWith("/run\t") ||
+    lower.startsWith("/run\n")
+  ) {
+    return "bang";
+  }
+  return "none";
+}
+
+export type SudoSlashAction =
+  | { kind: "modal" }
+  | { kind: "status" }
+  | { kind: "off" }
+  | { kind: "set"; user: string }
+  | { kind: "usage" };
+
+/**
+ * Parses `/sudo`, `/sudo status`, `/sudo off` (or `clear`), and `/sudo <user>`
+ * from a normalized slash op path and trimmed argument string so the desktop
+ * frontend routes every elevation change through `project/setRunAs` instead of
+ * `ops/invoke`.
+ */
+export function parseSudoSlashOp(cleanOp: string, trimmedArgs: string): SudoSlashAction | null {
+  const lowerOp = cleanOp.toLowerCase();
+  if (lowerOp === "sudo status") {
+    return trimmedArgs === "" ? { kind: "status" } : { kind: "usage" };
+  }
+  if (lowerOp === "sudo off") {
+    return trimmedArgs === "" ? { kind: "off" } : { kind: "usage" };
+  }
+  if (lowerOp !== "sudo") {
+    return null;
+  }
+  if (trimmedArgs === "") {
+    return { kind: "modal" };
+  }
+  const fields = trimmedArgs.split(/\s+/).filter(Boolean);
+  if (fields.length !== 1) {
+    return { kind: "usage" };
+  }
+  const arg = fields[0] ?? "";
+  const lowerArg = arg.toLowerCase();
+  if (lowerArg === "status") {
+    return { kind: "status" };
+  }
+  if (lowerArg === "off" || lowerArg === "clear") {
+    return { kind: "off" };
+  }
+  return { kind: "set", user: arg };
+}
+
+/** Filters sorted active models by case-insensitive substring across provider and model labels. */
+export function filterActiveModels(
+  models: readonly ActiveModelItem[],
+  query: string,
+): ActiveModelItem[] {
+  const needle = query.trim().toLowerCase();
+  if (!needle) return [...models];
+  return models.filter((item) => {
+    const label = formatProviderModelLabel(
+      item.displayId || item.providerId,
+      item.model,
+    ).toLowerCase();
+    const dispName = (item.displayName ?? "").toLowerCase();
+    return (
+      label.includes(needle) ||
+      dispName.includes(needle) ||
+      item.providerId.toLowerCase().includes(needle)
+    );
+  });
+}
+
+/**
+ * Computes the vertical `top` offset (px, relative to `menu`) for a cascading
+ * popover submenu so it aligns with `row` while never extending below `menu`'s
+ * bottom edge or above the viewport's 8px top margin.
+ */
+export function clampPopoverSubmenuTop(
+  menuTop: number,
+  menuHeight: number,
+  rowTop: number,
+  submenuHeight: number,
+): number {
+  const desiredTop = rowTop - menuTop;
+  const maxTop = menuHeight - submenuHeight;
+  const minTop = 8 - menuTop;
+  return Math.round(Math.max(minTop, Math.min(desiredTop, maxTop)));
+}
+
+/** Builds action choices for an active `/goal` posture strip badge. */
+export function goalBadgeChoices(goalText: string, busy = false): ChoiceButton[] {
+  if (busy) {
+    return [{ id: "pause", label: "Pause", className: "btn btn-sm btn-outline-light" }];
+  }
+  const lower = goalText.toLowerCase();
+  const isPausedOrBlocked = lower.includes("paused") || lower.includes("blocked");
+  return [
+    isPausedOrBlocked
+      ? { id: "resume", label: "Resume", className: "btn btn-sm btn-primary" }
+      : { id: "pause", label: "Pause", className: "btn btn-sm btn-outline-light" },
+    { id: "done", label: "Mark Done", className: "btn btn-sm btn-outline-success" },
+    { id: "clear", label: "Clear Goal", className: "btn btn-sm btn-outline-danger" },
+  ];
+}
+
+/** Builds action choices for an active `/grill` posture strip badge. */
+export function grillBadgeChoices(grillText: string, busy = false): ChoiceButton[] {
+  if (busy) {
+    return [{ id: "pause", label: "Pause", className: "btn btn-sm btn-outline-light" }];
+  }
+  const isPaused = grillText.toLowerCase().includes("paused");
+  return [
+    isPaused
+      ? { id: "resume", label: "Resume", className: "btn btn-sm btn-primary" }
+      : { id: "pause", label: "Pause", className: "btn btn-sm btn-outline-light" },
+    { id: "done", label: "Finish & Write Spec", className: "btn btn-sm btn-outline-success" },
+    { id: "clear", label: "Clear Grill", className: "btn btn-sm btn-outline-danger" },
+  ];
+}
+
+/**
+ * Builds a validated ComposerDraftRecord, returning `"empty"` when both text
+ * and queue are empty (caller deletes any saved draft) or `"oversize"` when
+ * the payload exceeds the 4 MiB cap.
+ */
+export function buildComposerDraftRecord(
+  sessionId: string,
+  text: string,
+  rawQueue: readonly string[],
+  savedAt: string,
+  rawChips: readonly ComposerSlashChip[] = [],
+): { kind: "empty" } | { kind: "oversize" } | { kind: "record"; record: ComposerDraftRecord } {
+  const queue = rawQueue
+    .filter((t) => t.length > 0)
+    .slice(0, MAX_COMPOSER_DRAFT_QUEUE_ITEMS);
+  const encodedText = encodeComposerDraftText(text, rawChips);
+  if (encodedText === "" && queue.length === 0) {
+    return { kind: "empty" };
+  }
+  let totalBytes = utf8ByteLength(encodedText);
+  for (const q of queue) {
+    totalBytes += utf8ByteLength(q);
+  }
+  if (totalBytes > MAX_COMPOSER_DRAFT_BYTES) {
+    return { kind: "oversize" };
+  }
+  return {
+    kind: "record",
+    record: {
+      v: 1,
+      key: composerDraftKey(sessionId),
+      text: encodedText,
+      ...(queue.length > 0 ? { queue } : {}),
+      savedAt,
+    },
+  };
+}
+
+/** A shell tool still running owns a live PTY screen patched in place. */
+export function isLiveShell(t: { isShell: boolean; state: string }): boolean {
+  return t.isShell && t.state === "running";
+}
+
+/** A subagent tool still running patches its live status in place so Cancel stays clickable. */
+export function isLiveSubagent(t: { isSubagent: boolean; state: string }): boolean {
+  return t.isSubagent && t.state === "running";
+}
+
+const MODAL_SAFE_SHORTCUT_ACTIONS = new Set<string>(["zoom-in", "zoom-out", "zoom-reset"]);
+
+/**
+ * Reports whether a global shortcut or menu action is safe to run while a
+ * modal `<dialog open>` is visible. Only non-mutating font-zoom controls pass;
+ * workspace/navigation/session/mode shortcuts stay blocked so they cannot
+ * mutate state or wipe unsaved edits behind an open modal.
+ */
+export function isModalSafeShortcutAction(action: string): boolean {
+  return MODAL_SAFE_SHORTCUT_ACTIONS.has(action);
+}
+
+/** An assistant bubble belonging to the active turn patches reasoning/markdown in place. */
+export function isLiveAssistant(
+  cur: Pick<SessionViewState, "activeTurnId">,
+  item: Extract<TranscriptItem, { kind: "assistant" }>,
+): boolean {
+  return Boolean(cur.activeTurnId && item.turnId === cur.activeTurnId);
+}
+
+/** Deterministic view-state signature for the queued-prompt pill. */
+export function computeQueuedSignature(
+  sessionId: string,
+  queued: readonly QueuedPrompt[],
+): string {
+  if (!sessionId || queued.length === 0) return "";
+  return JSON.stringify([
+    sessionId,
+    queued.map((q) => [q.text, q.images.length]),
+  ]);
+}
+
+/** Deterministic view-state signature for the composer attachment chip strip. */
+export function computeAttachmentsSignature(images: readonly ContentBlock[]): string {
+  if (images.length === 0) return "";
+  return JSON.stringify(
+    images.map((img, idx) => [
+      idx,
+      img.type,
+      img.mimeType ?? "",
+      img.uri ?? "",
+      img.text ?? "",
+      (img.data ?? "").length,
+      (img.data ?? "").slice(0, 16),
+    ]),
+  );
+}
+
+/**
+ * Reconciles keyed card elements inside `container` without clearing existing
+ * nodes whose keys remain present, preserving focused inputs and in-flight clicks.
+ */
+export function reconcileKeyedCards<T>(
+  container: HTMLElement,
+  nodes: Map<string, HTMLElement>,
+  items: readonly T[],
+  keyOf: (item: T) => string,
+  build: (item: T) => HTMLElement,
+): void {
+  const activeKeys = new Set<string>();
+  for (const item of items) {
+    activeKeys.add(keyOf(item));
+  }
+  for (const [key, node] of nodes) {
+    if (!activeKeys.has(key)) {
+      node.remove();
+      nodes.delete(key);
+    }
+  }
+  for (const item of items) {
+    const key = keyOf(item);
+    if (!nodes.has(key)) {
+      const card = build(item);
+      nodes.set(key, card);
+      container.appendChild(card);
+    }
+  }
+}
+
+/** Collapse key for the local machine's sidebar group (matches the host filter sentinel). */
+const LOCAL_HOST_COLLAPSE_KEY = "local";
+
+/** Maps a project's hostId to its persisted server-group collapse key. */
+export function hostCollapseKey(hostId: string): string {
+  return hostId || LOCAL_HOST_COLLAPSE_KEY;
+}
+
+/**
+ * Returns the default bottom-bar popover scope for a workspace. When a project
+ * workspace is open, Model and System Prompt picks default to `"project"` so
+ * multi-project GUI sessions stay isolated from one another; without an open
+ * workspace, picks fall back to `"global"`.
+ */
+export function defaultPopoverScopeForWorkspace(
+  wsKey: string,
+  pinnedForWs: string,
+  currentScope: "global" | "project",
+): "global" | "project" {
+  if (!wsKey) return "global";
+  if (pinnedForWs === wsKey) return currentScope;
+  return "project";
+}
+
+export type CanonicalMode = "agent" | "plan" | "ask" | "debug";
+
+/** Reports whether `raw` names one of the four interaction modes. */
+export function isCanonicalMode(raw: string | undefined): raw is CanonicalMode {
+  const m = (raw ?? "").trim().toLowerCase();
+  return m === "agent" || m === "plan" || m === "ask" || m === "debug";
+}
+
+/** Normalizes any mode string to one of the four canonical footer modes. */
+export function normalizeCanonicalMode(raw: string | undefined): CanonicalMode {
+  const m = (raw ?? "").trim().toLowerCase();
+  return m === "plan" || m === "ask" || m === "debug" ? m : "agent";
+}
+
+/** Reports whether a slash op invocation is a `/mode <target>` switch allowed mid-turn. */
+export function isMidTurnModeInvoke(op: string, args: string): boolean {
+  return normalizeOpPath(op).toLowerCase() === "mode" && isCanonicalMode(args);
+}
+
+/** Maps built-in provider IDs to their short display IDs (`gemini-apikey` -> `gemini`). */
+export function normalizeProviderDisplayId(provider: string | undefined): string {
+  const p = (provider ?? "").trim();
+  const lower = p.toLowerCase();
+  if (lower === "gemini-apikey") return "gemini";
+  if (lower === "gemini-vertex") return "vertex";
+  if (lower === "gemini-enterprise") return "enterprise";
+  return p;
+}
+
+/** Matches a `PendingConfig.provider` value (either `providerId` or `displayId`) against an `ActiveModelItem`. */
+export function matchesPendingProvider(
+  pendingProvider: string | undefined,
+  item: Pick<ActiveModelItem, "providerId" | "displayId">,
+): boolean {
+  const p = (pendingProvider ?? "").trim().toLowerCase();
+  if (!p) return false;
+  if (p === item.providerId.toLowerCase()) return true;
+  const itemDisp = (item.displayId || normalizeProviderDisplayId(item.providerId)).toLowerCase();
+  return p === itemDisp || normalizeProviderDisplayId(p).toLowerCase() === itemDisp;
+}
+
+export interface DisplayedFooterState {
+  liveMode: CanonicalMode;
+  pendingMode: CanonicalMode | null;
+  composerMode: CanonicalMode;
+  modelName: string;
+  modelEffort: string;
+  modelPending: boolean;
+  modelTitle: string;
+  promptLabel: string;
+  promptVariantBadge: string;
+  promptPending: boolean;
+  promptTitle: string;
+}
+
+/**
+ * Computes the bottom-bar mode, model/effort, and system-prompt display state
+ * from a session handle, overlaying `status.pending` when changes are staged
+ * for the next turn while keeping `liveMode` truthful to the active turn.
+ */
+export function resolveDisplayedFooterState(handle: SessionHandle): DisplayedFooterState {
+  const pending = handle.status.pending;
+  const liveMode = normalizeCanonicalMode(handle.mode || handle.status.mode);
+  const rawPendingMode = (pending?.mode ?? "").trim().toLowerCase();
+  const pendingMode: CanonicalMode | null =
+    isCanonicalMode(rawPendingMode) && rawPendingMode !== liveMode ? rawPendingMode : null;
+  const composerMode: CanonicalMode = pendingMode ?? liveMode;
+
+  const liveProvider = normalizeProviderDisplayId(handle.provider ?? handle.status.provider);
+  const liveModel = (handle.model ?? handle.status.model ?? "").trim();
+  const liveFull = formatProviderModelLabel(liveProvider, liveModel);
+  const liveEffortRaw = (
+    handle.status.reasoningEffort ||
+    handle.status.defaultReasoningEffort ||
+    ""
+  ).trim();
+
+  const pendingModelVal = (pending?.model ?? "").trim();
+  const pendingProviderVal = normalizeProviderDisplayId(pending?.provider);
+  const hasPendingModel = pendingModelVal !== "";
+  const hasPendingEffort = pending?.reasoningEffort !== undefined;
+  const modelPending = hasPendingModel || hasPendingEffort;
+
+  let modelName: string;
+  let modelEffort: string;
+  let modelTitle: string;
+  if (modelPending) {
+    const dispProvider = hasPendingModel ? pendingProviderVal || liveProvider : liveProvider;
+    const dispModel = hasPendingModel ? pendingModelVal : liveModel;
+    const dispFull = formatProviderModelLabel(dispProvider, dispModel);
+    modelName = dispFull || "Select Model";
+    if (hasPendingEffort) {
+      const rawEff = (pending?.reasoningEffort ?? "").trim();
+      if (rawEff === "" || rawEff.toLowerCase() === "default") {
+        modelEffort = !hasPendingModel
+          ? formatEffortLabel(handle.status.defaultReasoningEffort)
+          : "";
+      } else {
+        modelEffort = formatEffortLabel(rawEff);
+      }
+    } else if (dispProvider === liveProvider && dispModel === liveModel) {
+      modelEffort = formatEffortLabel(liveEffortRaw);
+    } else {
+      modelEffort = "";
+    }
+    modelTitle = liveFull
+      ? `Queued for next turn (currently running ${liveFull})`
+      : "Queued for next turn";
+  } else {
+    modelName = liveFull || "Select Model";
+    modelEffort = formatEffortLabel(liveEffortRaw);
+    modelTitle = liveFull
+      ? `Model: ${liveFull}${modelEffort ? ` (${modelEffort})` : ""}. Click to switch model or reasoning effort.`
+      : "Select model and reasoning effort";
+  }
+
+  const promptPending =
+    pending?.systemPromptId !== undefined ||
+    Boolean((pending?.systemPromptDetail ?? "").trim());
+  const desc = promptPending
+    ? describeSystemPrompt(pending?.systemPromptId, pending?.systemPromptDetail)
+    : describeSystemPrompt(handle.status.systemPromptId, handle.status.detail);
+  const promptLabel = desc.label;
+  const promptVariantBadge =
+    desc.variant === "lite" ? "Lite" : desc.variant === "custom" ? "Custom" : "";
+  const variantSuffix =
+    desc.variant === "lite"
+      ? " (Lite)"
+      : desc.variant === "custom"
+        ? " (Custom)"
+        : " (Normal)";
+  const promptTitle = promptPending
+    ? "Queued for next turn"
+    : `System Prompt: ${desc.label}${variantSuffix}`;
+
+  return {
+    liveMode,
+    pendingMode,
+    composerMode,
+    modelName,
+    modelEffort,
+    modelPending,
+    modelTitle,
+    promptLabel,
+    promptVariantBadge,
+    promptPending,
+    promptTitle,
+  };
+}
+
+export interface EffectiveModelPopoverSelection {
+  providerId: string;
+  model: string;
+  effort: string;
+  hasPendingEffort: boolean;
+  isPending: boolean;
+}
+
+/**
+ * Resolves the effective `(providerId, model, effort)` to highlight inside the
+ * Model popover or advance from in `Ctrl+/`, preferring `status.pending` when a
+ * next-turn selection is staged.
+ */
+export function resolveEffectiveModelPopoverSelection(
+  data: Pick<ModelsListResult, "currentProviderId" | "currentModel" | "models">,
+  status: StatusSnapshot,
+): EffectiveModelPopoverSelection {
+  const pending = status.pending;
+  const pendingModel = (pending?.model ?? "").trim();
+  const hasPendingEffort = pending?.reasoningEffort !== undefined;
+  const normalizeStagedEffort = (raw: string | undefined): string => {
+    const trimmed = (raw ?? "").trim();
+    return trimmed.toLowerCase() === "default" ? "" : trimmed;
+  };
+
+  if (pendingModel) {
+    const matched = data.models.find(
+      (item) =>
+        item.model === pendingModel &&
+        (!pending?.provider || matchesPendingProvider(pending.provider, item)),
+    );
+    const providerId =
+      matched?.providerId ??
+      (pending?.provider ?? "").trim() ??
+      (data.currentProviderId ?? "");
+    const sameAsLive =
+      providerId === (data.currentProviderId ?? "") &&
+      pendingModel === (data.currentModel ?? "");
+    const effort = hasPendingEffort
+      ? normalizeStagedEffort(pending?.reasoningEffort)
+      : sameAsLive
+        ? (status.reasoningEffort ?? "").trim()
+        : "";
+    return {
+      providerId,
+      model: pendingModel,
+      effort,
+      hasPendingEffort,
+      isPending: true,
+    };
+  }
+
+  if (hasPendingEffort) {
+    return {
+      providerId: data.currentProviderId ?? "",
+      model: data.currentModel ?? "",
+      effort: normalizeStagedEffort(pending?.reasoningEffort),
+      hasPendingEffort: true,
+      isPending: true,
+    };
+  }
+
+  return {
+    providerId: data.currentProviderId ?? "",
+    model: data.currentModel ?? "",
+    effort: (status.reasoningEffort ?? "").trim(),
+    hasPendingEffort: false,
+    isPending: false,
+  };
+}
+
+/**
+ * Returns true when `item` already matches the effective Model popover
+ * selection (including any mid-turn staged model), so applying a reasoning
+ * effort for `item` does not need a preceding `models/select` call.
+ */
+export function isEffectivePopoverModel(
+  data: Pick<ModelsListResult, "currentProviderId" | "currentModel" | "models">,
+  status: StatusSnapshot,
+  item: Pick<ActiveModelItem, "providerId" | "model">,
+): boolean {
+  const sel = resolveEffectiveModelPopoverSelection(data, status);
+  return item.providerId === sel.providerId && item.model === sel.model;
+}
+
+/**
+ * Records a newly forked Side Question key into the per-parent tab restore map
+ * when the user switched away from `parentSessionId` while `sessionFork` was in
+ * flight, so it does not open inside another session's Right Panel and restores
+ * cleanly when returning to `parentSessionId`.
+ */
+export function recordDeferredParentBtwTab(
+  stateMap: Map<string, { openKeys: string[]; activeKey: string | null }>,
+  parentSessionId: string,
+  key: string,
+): void {
+  if (!parentSessionId || !key) return;
+  const existing = stateMap.get(parentSessionId);
+  if (existing) {
+    if (!existing.openKeys.includes(key)) {
+      existing.openKeys.push(key);
+    }
+    existing.activeKey = key;
+    return;
+  }
+  stateMap.set(parentSessionId, {
+    openKeys: [key],
+    activeKey: key,
+  });
+}
+
+const REVERSE_BUILTIN_PROMPT_IDS: Readonly<Record<string, string>> = {
+  programmer: "programmer",
+  "system administrator": "sysadmin",
+  "personal assistant": "personal-assistant",
+  "creative assistant": "creative-assistant",
+};
+
+/**
+ * Resolves the effective system prompt ID to highlight with `✓` inside the
+ * System Prompt popover, preferring `status.pending` when staged.
+ */
+export function resolveEffectivePromptPopoverId(
+  data: Pick<PromptsListResult, "currentId">,
+  status: StatusSnapshot,
+): string {
+  const pending = status.pending;
+  if (pending?.systemPromptId !== undefined) {
+    const trimmed = pending.systemPromptId.trim();
+    if (trimmed !== "" && trimmed.toLowerCase() !== "default") {
+      return trimmed;
+    }
+  }
+  if (
+    pending?.systemPromptId !== undefined ||
+    Boolean((pending?.systemPromptDetail ?? "").trim())
+  ) {
+    const desc = describeSystemPrompt(pending?.systemPromptId, pending?.systemPromptDetail);
+    if (desc.variant === "custom") {
+      return desc.label;
+    }
+    const baseId = REVERSE_BUILTIN_PROMPT_IDS[desc.label.toLowerCase()] ?? "programmer";
+    return desc.variant === "lite" ? `${baseId}-lite` : baseId;
+  }
+  return (data.currentId || status.systemPromptId || "").trim();
+}
+
+/** Returns the scope-aware reset action label for the System Prompt popover. */
+export function promptResetLabelForScope(scope: "global" | "project"): string {
+  return scope === "project"
+    ? "Clear Project Override (Use Global)"
+    : "Reset Global to Default";
+}
+
+export function planStatusLabel(status: PlanCardStatus): string {
+  switch (status) {
+    case "proceeded":
+      return "Proceeded";
+    case "feedback":
+      return "Feedback sent";
+    case "superseded":
+      return "Superseded";
+    default:
+      return "Pending";
+  }
+}
+
+export function createDocIconSvg(className: string): SVGSVGElement {
+  const ns = "http://www.w3.org/2000/svg";
+  const svg = document.createElementNS(ns, "svg");
+  svg.setAttribute("viewBox", "0 0 16 16");
+  svg.setAttribute("width", "15");
+  svg.setAttribute("height", "15");
+  svg.setAttribute("fill", "none");
+  svg.setAttribute("stroke", "currentColor");
+  svg.setAttribute("stroke-width", "1.4");
+  svg.setAttribute("stroke-linecap", "round");
+  svg.setAttribute("stroke-linejoin", "round");
+  svg.setAttribute("aria-hidden", "true");
+  svg.setAttribute("class", className);
+
+  const page = document.createElementNS(ns, "path");
+  page.setAttribute("d", "M4 2.25h5.25L12.75 5.75v8a1 1 0 0 1-1 1h-7.75a1 1 0 0 1-1-1v-10.5a1 1 0 0 1 1-1Z");
+  const fold = document.createElementNS(ns, "path");
+  fold.setAttribute("d", "M9.25 2.25v3.5h3.5");
+  const l1 = document.createElementNS(ns, "path");
+  l1.setAttribute("d", "M5.5 8.25h5");
+  const l2 = document.createElementNS(ns, "path");
+  l2.setAttribute("d", "M5.5 10.75h3.5");
+
+  svg.append(page, fold, l1, l2);
+  return svg;
+}
+
+/**
+ * Returns true when an RPC error is the daemon's ErrCodeUnknownSession (-32002),
+ * which occurs when deleting a live chat that never persisted a JSONL file on
+ * disk (such as a temporary chat or an empty new chat).
+ */
+export function isUnknownSessionError(err: unknown): boolean {
+  if (err && typeof err === "object" && "code" in err && err.code === -32002) {
+    return true;
+  }
+  const msg = formatError(err);
+  return msg.includes("-32002") || /unknown session/i.test(msg);
+}
