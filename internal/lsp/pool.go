@@ -22,6 +22,7 @@ type PoolOptions struct {
 // Pool manages a collection of LSP clients, keyed by root directory and command.
 type Pool struct {
 	mu           sync.Mutex
+	closeWg      sync.WaitGroup
 	clients      map[string]*poolEntry
 	env          []string
 	startProcess StartProcessFunc
@@ -81,7 +82,11 @@ func (p *Pool) GetOrCreate(ctx context.Context, rootDir string, spec *diagnostic
 	if entry, ok := p.clients[key]; ok {
 		entry.last = time.Now()
 		p.mu.Unlock()
-		<-entry.ready
+		select {
+		case <-entry.ready:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
 		if entry.err == nil && entry.client != nil && entry.client.Alive() {
 			return entry.client, nil
 		}
@@ -93,11 +98,11 @@ func (p *Pool) GetOrCreate(ctx context.Context, rootDir string, spec *diagnostic
 			evicted = entry.client
 		}
 		if evicted != nil {
-			go func(c *Client) {
-				if err := c.Close(); err != nil {
+			p.closeWg.Go(func() {
+				if err := evicted.Close(); err != nil {
 					slog.Debug("lsp pool: close evicted dead client", slog.String("key", key), slog.Any("error", err))
 				}
-			}(evicted)
+			})
 		}
 	}
 
@@ -153,32 +158,35 @@ func (p *Pool) evictOldestReadyLocked() {
 		old := p.clients[oldestKey].client
 		delete(p.clients, oldestKey)
 		if old != nil {
-			go func() {
+			p.closeWg.Go(func() {
 				if err := old.Close(); err != nil {
 					slog.Debug("lsp: close evicted client", "error", err)
 				}
-			}()
+			})
 		}
 	}
 }
 
-// Close shuts down all managed clients.
+// Close shuts down all managed clients and waits for in-flight shutdowns to finish.
 func (p *Pool) Close() {
 	p.mu.Lock()
-	defer p.mu.Unlock()
-
+	entries := make([]*poolEntry, 0, len(p.clients))
 	for k, entry := range p.clients {
-		entry := entry
+		entries = append(entries, entry)
 		delete(p.clients, k)
-		go func() {
+	}
+	for _, entry := range entries {
+		p.closeWg.Go(func() {
 			<-entry.ready
 			if entry.client != nil {
 				if err := entry.client.Close(); err != nil {
 					slog.Debug("lsp: close pooled client", "error", err)
 				}
 			}
-		}()
+		})
 	}
+	p.mu.Unlock()
+	p.closeWg.Wait()
 }
 
 // PoolDiagnoser implements diagnostics.Diagnoser by resolving the correct

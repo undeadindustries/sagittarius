@@ -169,9 +169,11 @@ func (r *Registry) Lookup(fingerprint string, now time.Time) (ClientEntry, error
 		return ClientEntry{}, ErrNotEnrolled
 	}
 
+	// Stat outside the lock so disk I/O never blocks concurrent readers/writers.
+	info, statErr := os.Stat(r.path)
+
 	// Fast path under read lock if file stat matches cache.
 	r.mu.RLock()
-	info, statErr := os.Stat(r.path)
 	cacheHit := false
 	if statErr == nil && r.loaded && info.ModTime().Equal(r.modTime) && info.Size() == r.size {
 		cacheHit = true

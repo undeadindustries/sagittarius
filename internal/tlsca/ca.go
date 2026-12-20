@@ -440,9 +440,10 @@ func DecodeBundlePEM(bundle []byte) (keyPEM, certPEM, caPEM []byte, err error) {
 		}
 		encoded := pem.EncodeToMemory(&pem.Block{Type: pemTypeCertificate, Bytes: cblk.Bytes})
 		if parsed.IsCA {
-			if caPEM == nil {
-				caPEM = encoded
+			if caPEM != nil {
+				return nil, nil, nil, errors.New("tlsca: bundle contains multiple CA certificates")
 			}
+			caPEM = encoded
 		} else {
 			if certPEM != nil {
 				return nil, nil, nil, errors.New("tlsca: bundle contains multiple client certificates")

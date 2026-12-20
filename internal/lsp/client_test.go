@@ -182,3 +182,39 @@ func TestStartFailsPromptlyOnNonLSPCommandEOF(t *testing.T) {
 		t.Fatalf("Start took %v on immediate stdout EOF; expected prompt failure (<2s)", elapsed)
 	}
 }
+
+func TestPathToURIAndURIToPath(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name     string
+		in       string
+		wantURI  string
+		wantPath string
+	}{
+		{
+			name:     "posix path with space and hash",
+			in:       "/home/dev/my project/file#1.go",
+			wantURI:  "file:///home/dev/my%20project/file%231.go",
+			wantPath: filepath.FromSlash("/home/dev/my project/file#1.go"),
+		},
+		{
+			name:     "rfc8089 windows drive uri decode",
+			in:       "",
+			wantURI:  "file:///C:/Users/dev/main.go",
+			wantPath: filepath.FromSlash("C:/Users/dev/main.go"),
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			if tc.in != "" {
+				if got := pathToURI(tc.in); got != tc.wantURI {
+					t.Errorf("pathToURI(%q) = %q, want %q", tc.in, got, tc.wantURI)
+				}
+			}
+			if got := uriToPath(tc.wantURI); got != tc.wantPath {
+				t.Errorf("uriToPath(%q) = %q, want %q", tc.wantURI, got, tc.wantPath)
+			}
+		})
+	}
+}

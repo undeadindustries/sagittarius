@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -63,6 +64,10 @@ type Client struct {
 	doneCh   chan struct{}
 
 	reqID atomic.Int64
+
+	writeMu   sync.Mutex
+	closeOnce sync.Once
+	closeErr  error
 
 	mu       sync.Mutex
 	closed   bool
@@ -124,9 +129,18 @@ func resolveInEnvPATH(command string, env []string) string {
 		if dir == "" {
 			dir = "."
 		}
-		candidate := filepath.Join(dir, command)
-		if info, err := os.Stat(candidate); err == nil && !info.IsDir() && info.Mode()&0o111 != 0 {
-			return candidate
+		candidates := []string{filepath.Join(dir, command)}
+		if runtime.GOOS == "windows" && filepath.Ext(command) == "" {
+			candidates = append(candidates, filepath.Join(dir, command+".exe"))
+		}
+		for _, candidate := range candidates {
+			info, err := os.Stat(candidate)
+			if err != nil || info.IsDir() {
+				continue
+			}
+			if runtime.GOOS == "windows" || info.Mode()&0o111 != 0 {
+				return candidate
+			}
 		}
 	}
 	return command
@@ -161,7 +175,7 @@ func StartWithOptions(ctx context.Context, rootDir string, opts ClientOptions, c
 		readFile = os.ReadFile
 	}
 
-	rootURI := "file://" + filepath.ToSlash(rootDir)
+	rootURI := pathToURI(rootDir)
 
 	c := &Client{
 		proc:        proc,
@@ -251,32 +265,45 @@ const closeTimeout = 2 * time.Second
 // on an orderly exit. If the server doesn't exit within closeTimeout, the
 // process context is canceled to force-kill it.
 func (c *Client) Close() error {
-	shutdownCtx, cancelShutdown := context.WithTimeout(context.Background(), closeTimeout)
-	_, _ = c.call(shutdownCtx, "shutdown", nil) // best effort
-	cancelShutdown()
-	_ = c.notify("exit", nil) // best effort
-	_ = c.in.Close()
+	c.closeOnce.Do(func() {
+		shutdownCtx, cancelShutdown := context.WithTimeout(context.Background(), closeTimeout)
+		_, _ = c.call(shutdownCtx, "shutdown", nil) // best effort
+		cancelShutdown()
+		_ = c.notify("exit", nil) // best effort
+		c.writeMu.Lock()
+		_ = c.in.Close()
+		c.writeMu.Unlock()
 
-	waitErr := make(chan error, 1)
-	go func() {
-		if c.proc != nil && c.proc.Wait != nil {
-			waitErr <- c.proc.Wait()
-			return
-		}
-		waitErr <- nil
-	}()
+		waitErr := make(chan error, 1)
+		go func() {
+			if c.proc != nil && c.proc.Wait != nil {
+				waitErr <- c.proc.Wait()
+				return
+			}
+			waitErr <- nil
+		}()
 
-	select {
-	case err := <-waitErr:
-		c.cancel()
-		return err
-	case <-time.After(closeTimeout):
-		c.cancel()
-		if c.proc != nil && c.proc.Kill != nil {
-			_ = c.proc.Kill()
+		timer := time.NewTimer(closeTimeout)
+		defer timer.Stop()
+		select {
+		case err := <-waitErr:
+			c.cancel()
+			c.closeErr = err
+		case <-timer.C:
+			c.cancel()
+			if c.proc != nil && c.proc.Kill != nil {
+				_ = c.proc.Kill()
+			}
+			c.closeErr = <-waitErr
 		}
-		return <-waitErr
-	}
+	})
+	return c.closeErr
+}
+
+func (c *Client) writeFrame(payload []byte) error {
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+	return WriteFrame(c.in, payload)
 }
 
 func (c *Client) call(ctx context.Context, method string, params any) (json.RawMessage, error) {
@@ -303,7 +330,7 @@ func (c *Client) call(ctx context.Context, method string, params any) (json.RawM
 		c.mu.Unlock()
 	}()
 
-	if err := WriteFrame(c.in, b); err != nil {
+	if err := c.writeFrame(b); err != nil {
 		if errors.Is(err, syscall.EPIPE) || errors.Is(err, os.ErrClosed) || !c.Alive() {
 			return nil, fmt.Errorf("%w: %v", ErrServerClosed, err)
 		}
@@ -346,7 +373,27 @@ func (c *Client) notify(method string, params any) error {
 	if err != nil {
 		return err
 	}
-	return WriteFrame(c.in, b)
+	return c.writeFrame(b)
+}
+
+func (c *Client) replyServerRequest(id int64, method string) {
+	var result any
+	if method == "workspace/configuration" {
+		result = []any{}
+	}
+	payload, err := json.Marshal(struct {
+		JSONRPC string `json:"jsonrpc"`
+		ID      int64  `json:"id"`
+		Result  any    `json:"result"`
+	}{
+		JSONRPC: "2.0",
+		ID:      id,
+		Result:  result,
+	})
+	if err != nil {
+		return
+	}
+	_ = c.writeFrame(payload)
 }
 
 func (c *Client) readLoop() {
@@ -371,7 +418,12 @@ func (c *Client) readLoop() {
 			continue
 		}
 
-		if res.ID != 0 {
+		if res.ID != 0 && res.Method != "" {
+			// Server-to-client request (e.g. workspace/configuration,
+			// client/registerCapability): reply asynchronously so readLoop
+			// cannot deadlock if stdin fills and the server never hangs.
+			go c.replyServerRequest(res.ID, res.Method)
+		} else if res.ID != 0 {
 			c.mu.Lock()
 			ch, ok := c.pending[res.ID]
 			c.mu.Unlock()
@@ -426,11 +478,27 @@ func (c *Client) handleDiagnostics(p diagParam) {
 }
 
 func pathToURI(p string) string {
-	abs, err := filepath.Abs(p)
-	if err != nil {
+	if p == "" {
 		return ""
 	}
-	return "file://" + filepath.ToSlash(abs)
+	// Preserve POSIX absolute paths (including remote Unix workspace paths on a
+	// Windows client) without calling local filepath.Abs.
+	var uriPath string
+	if strings.HasPrefix(p, "/") && !strings.ContainsRune(p, '\\') {
+		uriPath = p
+	} else {
+		abs, err := filepath.Abs(p)
+		if err != nil {
+			return ""
+		}
+		slashed := filepath.ToSlash(abs)
+		if !strings.HasPrefix(slashed, "/") {
+			// Windows drive-letter path (e.g. C:/foo) -> RFC 8089 /C:/foo.
+			slashed = "/" + slashed
+		}
+		uriPath = slashed
+	}
+	return (&url.URL{Scheme: "file", Path: uriPath}).String()
 }
 
 func uriToPath(uri string) string {
@@ -438,7 +506,12 @@ func uriToPath(uri string) string {
 	if err != nil || u.Scheme != "file" {
 		return uri // fallback
 	}
-	return filepath.FromSlash(u.Path)
+	p := u.Path
+	// Strip RFC 8089 leading slash before a Windows drive letter (/C:/foo -> C:/foo).
+	if len(p) >= 3 && p[0] == '/' && ((p[1] >= 'A' && p[1] <= 'Z') || (p[1] >= 'a' && p[1] <= 'z')) && p[2] == ':' {
+		p = p[1:]
+	}
+	return filepath.FromSlash(p)
 }
 
 // DidOpen tells the server a file was opened.

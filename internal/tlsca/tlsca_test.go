@@ -438,3 +438,37 @@ func TestStoreOpenRootBlocksSymlinkEscape(t *testing.T) {
 		t.Fatal("expected LoadCACert to reject escaping symlink via os.OpenRoot")
 	}
 }
+
+func TestDecodeBundlePEM_RejectsDuplicateCACert(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	now := time.Date(2026, 12, 5, 12, 0, 0, 0, time.UTC)
+	store := NewStore(filepath.Join(t.TempDir(), "tls"), &memCAKeyStore{})
+	if _, err := store.Init(ctx, InitOptions{Name: "dup-ca", Now: now}); err != nil {
+		t.Fatalf("Init: %v", err)
+	}
+	enr, err := store.Enroll(ctx, EnrollOptions{
+		Name: "client-1",
+		Caps: []Cap{CapRead},
+		TTL:  24 * time.Hour,
+		Now:  now,
+	})
+	if err != nil {
+		t.Fatalf("Enroll: %v", err)
+	}
+	_, caPEM, err := store.LoadCACert()
+	if err != nil {
+		t.Fatalf("LoadCACert: %v", err)
+	}
+
+	// Duplicate CERTIFICATE blocks that are both IsCA must be rejected.
+	var dupBundle []byte
+	dupBundle = append(dupBundle, enr.KeyPEM...)
+	dupBundle = append(dupBundle, enr.CertPEM...)
+	dupBundle = append(dupBundle, caPEM...)
+	dupBundle = append(dupBundle, caPEM...)
+
+	if _, _, _, err := DecodeBundlePEM(dupBundle); err == nil {
+		t.Fatal("expected DecodeBundlePEM to reject bundle containing duplicate CA certificates")
+	}
+}

@@ -277,9 +277,9 @@ func (p *Process) Close() error {
 		job := p.job
 		p.job = 0
 		p.mu.Unlock()
-		if hpc != 0 {
-			windows.ClosePseudoConsole(hpc)
-		}
+		// Close the host-side pipes BEFORE ClosePseudoConsole: Microsoft's
+		// ConPTY contract warns that ClosePseudoConsole can block indefinitely
+		// if the output pipe buffer is full and no reader is draining p.out.
 		var errs []error
 		for _, f := range []*os.File{p.in, p.out} {
 			if f == nil {
@@ -288,6 +288,9 @@ func (p *Process) Close() error {
 			if err := f.Close(); err != nil && !errors.Is(err, os.ErrClosed) {
 				errs = append(errs, err)
 			}
+		}
+		if hpc != 0 {
+			windows.ClosePseudoConsole(hpc)
 		}
 		for _, h := range []windows.Handle{proc, job} {
 			if h == 0 {
