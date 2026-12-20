@@ -2,10 +2,9 @@ package clipboard
 
 import (
 	"encoding/base64"
+	"errors"
 	"strings"
 	"testing"
-
-	atotto "github.com/atotto/clipboard"
 )
 
 func TestOSC52Sequence(t *testing.T) {
@@ -150,9 +149,12 @@ func TestWriteOSC52(t *testing.T) {
 	}
 }
 
-func TestAvailableMatchesAtotto(t *testing.T) {
-	t.Parallel()
-	if got, want := Available(), !atotto.Unsupported; got != want {
-		t.Fatalf("Available() = %v, want %v", got, want)
+func TestCopyUnavailableWhenPATHIsEmpty(t *testing.T) {
+	t.Setenv("PATH", t.TempDir())
+	if Available() {
+		t.Fatal("Available() = true with empty PATH, want false")
+	}
+	if err := Copy("hello"); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("Copy() err = %v, want ErrUnavailable", err)
 	}
 }

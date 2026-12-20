@@ -398,6 +398,6 @@ func (e *collisionError) Error() string {
 }
 
 func isCollision(err error) bool {
-	var c *collisionError
-	return errors.As(err, &c)
+	_, ok := errors.AsType[*collisionError](err)
+	return ok
 }

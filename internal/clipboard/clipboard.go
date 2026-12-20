@@ -1,17 +1,20 @@
 // Package clipboard copies text to the system clipboard, preferring a local
-// clipboard mechanism (pbcopy/xclip/wl-copy/clip.exe via atotto/clipboard) and
+// clipboard mechanism (pbcopy/wl-copy/xclip/xsel/clip.exe via os/exec) and
 // exposing an OSC 52 terminal escape sequence for remote sessions, where the
 // local mechanism (if any) belongs to the wrong machine.
 package clipboard
 
 import (
+	"context"
 	"encoding/base64"
 	"errors"
 	"fmt"
 	"io"
+	"os"
+	"os/exec"
+	"runtime"
 	"strings"
-
-	"github.com/atotto/clipboard"
+	"time"
 )
 
 // ErrUnavailable indicates no local clipboard mechanism is available; callers
@@ -22,19 +25,60 @@ var ErrUnavailable = errors.New("no local clipboard mechanism available")
 // DCS string; longer payloads are split across consecutive DCS strings.
 const screenChunkSize = 76
 
+const clipboardWriteTimeout = 5 * time.Second
+
+func resolveClipboardCommand() (string, []string, bool) {
+	switch runtime.GOOS {
+	case "darwin":
+		if p, err := exec.LookPath("pbcopy"); err == nil {
+			return p, nil, true
+		}
+	case "windows":
+		if p, err := exec.LookPath("clip.exe"); err == nil {
+			return p, nil, true
+		}
+		if p, err := exec.LookPath("clip"); err == nil {
+			return p, nil, true
+		}
+	default:
+		if os.Getenv("WAYLAND_DISPLAY") != "" {
+			if p, err := exec.LookPath("wl-copy"); err == nil {
+				return p, nil, true
+			}
+		}
+		if p, err := exec.LookPath("xclip"); err == nil {
+			return p, []string{"-in", "-selection", "clipboard"}, true
+		}
+		if p, err := exec.LookPath("xsel"); err == nil {
+			return p, []string{"--input", "--clipboard"}, true
+		}
+	}
+	return "", nil, false
+}
+
 // Available reports whether a local clipboard mechanism is present.
 func Available() bool {
-	return !clipboard.Unsupported
+	_, _, ok := resolveClipboardCommand()
+	return ok
 }
 
 // Copy writes text to the local system clipboard. It returns ErrUnavailable
 // when no local mechanism exists, so the caller can fall back to OSC 52.
 func Copy(text string) error {
-	if clipboard.Unsupported {
+	bin, args, ok := resolveClipboardCommand()
+	if !ok {
 		return ErrUnavailable
 	}
-	if err := clipboard.WriteAll(text); err != nil {
-		return fmt.Errorf("write clipboard: %w", err)
+	ctx, cancel := context.WithTimeout(context.Background(), clipboardWriteTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, bin, args...)
+	cmd.Stdin = strings.NewReader(text)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		msg := strings.TrimSpace(string(out))
+		if msg != "" {
+			return fmt.Errorf("write clipboard (%s): %w: %s", bin, err, msg)
+		}
+		return fmt.Errorf("write clipboard (%s): %w", bin, err)
 	}
 	return nil
 }

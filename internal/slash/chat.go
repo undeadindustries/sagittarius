@@ -291,8 +291,7 @@ func handleChatResume(ctx *Context) Result {
 	}
 	summary, history, err := ctx.Deps.Hooks.ResumeSession(ctx.Ctx, ref)
 	if err != nil {
-		var invalid *session.ErrInvalidSessionIdentifier
-		if errors.As(err, &invalid) || errors.Is(err, session.ErrNoSessions) {
+		if _, ok := errors.AsType[*session.ErrInvalidSessionIdentifier](err); ok || errors.Is(err, session.ErrNoSessions) {
 			return ErrorResult(fmt.Errorf("no checkpoint or session matches %q (see /chat list, or /chat resume for the menu)", ref))
 		}
 		return ErrorResult(err)

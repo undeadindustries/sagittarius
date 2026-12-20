@@ -16,7 +16,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/gorilla/websocket"
+	"github.com/coder/websocket"
 
 	"github.com/undeadindustries/sagittarius/internal/version"
 )
@@ -63,7 +63,7 @@ type IAPDialConfig struct {
 	BaseURL         string // optional override for offline tests (e.g. ws://127.0.0.1:.../v4)
 	TokenFunc       func(ctx context.Context) (string, error)
 	InvalidateToken func() // optional callback invoked before reconnecting after close 4004
-	Dialer          *websocket.Dialer
+	HTTPClient      *http.Client
 }
 
 type iapAddr struct {
@@ -202,7 +202,7 @@ func openInitialIAPWebSocket(ctx context.Context, cfg IAPDialConfig) (*websocket
 		// Read frames until CONNECT_SUCCESS_SID arrives (or fail if closed/errored).
 		sid, extra, err := awaitIAPConnectSID(dialCtx, ws, cfg.Port)
 		if err != nil {
-			_ = ws.Close()
+			_ = ws.CloseNow()
 			return nil, "", nil, err
 		}
 		return ws, sid, extra, nil
@@ -210,93 +210,21 @@ func openInitialIAPWebSocket(ctx context.Context, cfg IAPDialConfig) (*websocket
 }
 
 func dialIAPWS(ctx context.Context, cfg IAPDialConfig, wsURL, token string) (*websocket.Conn, error) {
-	dialer := cfg.Dialer
-	if dialer == nil {
-		dialer = &websocket.Dialer{
-			Proxy:            http.ProxyFromEnvironment,
-			HandshakeTimeout: iapDialHandshakeMax,
-			Subprotocols:     []string{iapSubprotocol},
-		}
-	} else {
-		cp := *dialer
-		if len(cp.Subprotocols) == 0 {
-			cp.Subprotocols = []string{iapSubprotocol}
-		}
-		dialer = &cp
-	}
-
 	headers := http.Header{}
 	headers.Set("Authorization", "Bearer "+token)
 	headers.Set("Origin", iapOriginHeader)
 	headers.Set("User-Agent", cfg.UserAgent)
 
-	// gorilla/websocket only honors ctx.Deadline() (not ctx cancellation) once
-	// the underlying TCP socket is open and reading the HTTP upgrade response.
-	// Track the dialed net.Conn and close it via context.AfterFunc so cancelling
-	// ctx (e.g. from iapConn.Close) aborts an in-flight handshake immediately.
-	var (
-		connMu     sync.Mutex
-		dialedConn net.Conn
-	)
-	stopCancel := context.AfterFunc(ctx, func() {
-		connMu.Lock()
-		nc := dialedConn
-		connMu.Unlock()
-		if nc != nil {
-			_ = nc.Close()
-		}
-	})
-	trackConn := func(nc net.Conn) net.Conn {
-		connMu.Lock()
-		dialedConn = nc
-		connMu.Unlock()
-		if ctx.Err() != nil {
-			_ = nc.Close()
-		}
-		return nc
+	opts := &websocket.DialOptions{
+		HTTPClient:   cfg.HTTPClient,
+		HTTPHeader:   headers,
+		Subprotocols: []string{iapSubprotocol},
 	}
-	baseNetDial := dialer.NetDialContext
-	if baseNetDial == nil {
-		if dialer.NetDial != nil {
-			nd := dialer.NetDial
-			baseNetDial = func(_ context.Context, network, addr string) (net.Conn, error) {
-				return nd(network, addr)
-			}
-		} else {
-			baseNetDial = (&net.Dialer{}).DialContext
-		}
-	}
-	dialer.NetDialContext = func(dCtx context.Context, network, addr string) (net.Conn, error) {
-		nc, err := baseNetDial(dCtx, network, addr)
-		if err != nil {
-			return nil, err
-		}
-		return trackConn(nc), nil
-	}
-	if dialer.NetDialTLSContext != nil {
-		baseTLSDial := dialer.NetDialTLSContext
-		dialer.NetDialTLSContext = func(dCtx context.Context, network, addr string) (net.Conn, error) {
-			nc, err := baseTLSDial(dCtx, network, addr)
-			if err != nil {
-				return nil, err
-			}
-			return trackConn(nc), nil
-		}
-	}
-
-	ws, resp, err := dialer.DialContext(ctx, wsURL, headers)
-	if !stopCancel() {
-		if ws != nil {
-			_ = ws.Close()
-		}
-		if err == nil {
-			err = ctx.Err()
-		}
-		return nil, classifyIAPHandshakeError(resp, cfg.Project, cfg.Zone, cfg.Instance, err)
-	}
+	ws, resp, err := websocket.Dial(ctx, wsURL, opts)
 	if err != nil {
 		return nil, classifyIAPHandshakeError(resp, cfg.Project, cfg.Zone, cfg.Instance, err)
 	}
+	ws.SetReadLimit(1 << 20)
 	return ws, nil
 }
 
@@ -332,26 +260,16 @@ func classifyIAPHandshakeError(resp *http.Response, project, zone, instance stri
 }
 
 func awaitIAPConnectSID(ctx context.Context, ws *websocket.Conn, port int) (string, []byte, error) {
-	if deadline, ok := ctx.Deadline(); ok {
-		_ = ws.SetReadDeadline(deadline)
-	}
-	defer func() { _ = ws.SetReadDeadline(time.Time{}) }()
-
-	stopCancel := context.AfterFunc(ctx, func() {
-		_ = ws.Close()
-	})
-	defer stopCancel()
-
 	var buffered []byte
 	for {
-		mt, payload, err := ws.ReadMessage()
+		mt, payload, err := ws.Read(ctx)
 		if err != nil {
 			if ctx.Err() != nil {
 				return "", nil, classifyIAPCloseError(ctx.Err(), port, "await CONNECT_SUCCESS_SID")
 			}
 			return "", nil, classifyIAPCloseError(err, port, "await CONNECT_SUCCESS_SID")
 		}
-		if mt != websocket.BinaryMessage {
+		if mt != websocket.MessageBinary {
 			continue
 		}
 		tag, body, err := decodeIAPTag(payload)
@@ -363,9 +281,6 @@ func awaitIAPConnectSID(ctx context.Context, ws *websocket.Conn, port int) (stri
 			sidBytes, _, err := decodeIAPVarBytes(body)
 			if err != nil {
 				return "", nil, fmt.Errorf("invalid CONNECT_SUCCESS_SID frame: %w", err)
-			}
-			if !stopCancel() {
-				return "", nil, classifyIAPCloseError(ctx.Err(), port, "await CONNECT_SUCCESS_SID")
 			}
 			return string(sidBytes), buffered, nil
 		case iapTagData:
@@ -381,15 +296,15 @@ func awaitIAPConnectSID(ctx context.Context, ws *websocket.Conn, port int) (stri
 }
 
 func classifyIAPCloseError(err error, port int, stage string) error {
-	if ce, ok := errors.AsType[*websocket.CloseError](err); ok {
-		switch ce.Code {
+	if ce, ok := errors.AsType[websocket.CloseError](err); ok {
+		switch int(ce.Code) {
 		case iapClosePortDenied:
 			return fmt.Errorf("%w (close 4003 reaching port %d: verify sshd is running and VPC ingress firewall allows 35.235.240.0/20 to TCP/%d): %s",
-				ErrIAPFirewallOrPort, port, port, ce.Text)
+				ErrIAPFirewallOrPort, port, port, ce.Reason)
 		case iapCloseReauthReq:
-			return fmt.Errorf("IAP relay requested reauthentication (close 4004): %s", ce.Text)
+			return fmt.Errorf("IAP relay requested reauthentication (close 4004): %s", ce.Reason)
 		}
-		return fmt.Errorf("%s: IAP WebSocket closed (%d %s)", stage, ce.Code, ce.Text)
+		return fmt.Errorf("%s: IAP WebSocket closed (%d %s)", stage, ce.Code, ce.Reason)
 	}
 	return fmt.Errorf("%s: %w", stage, err)
 }
@@ -450,11 +365,11 @@ func decodeIAPUint64(raw []byte) (uint64, []byte, error) {
 
 func (c *iapConn) readLoop(ws *websocket.Conn, gen uint64) {
 	for {
-		mt, payload, err := ws.ReadMessage()
+		mt, payload, err := ws.Read(c.connCtx)
 		if err != nil {
 			code := 0
-			if ce, ok := errors.AsType[*websocket.CloseError](err); ok {
-				code = ce.Code
+			if ce, ok := errors.AsType[websocket.CloseError](err); ok {
+				code = int(ce.Code)
 			}
 			select {
 			case c.reconnectCh <- iapReconnectSignal{gen: gen, code: code, err: err}:
@@ -462,7 +377,7 @@ func (c *iapConn) readLoop(ws *websocket.Conn, gen uint64) {
 			}
 			return
 		}
-		if mt != websocket.BinaryMessage {
+		if mt != websocket.MessageBinary {
 			continue
 		}
 		tag, body, err := decodeIAPTag(payload)
@@ -573,8 +488,9 @@ func (c *iapConn) sendLoop(initialWS *websocket.Conn) {
 	}
 
 	writeFrame := func(frame []byte) error {
-		_ = ws.SetWriteDeadline(time.Now().Add(iapWriteWait))
-		return ws.WriteMessage(websocket.BinaryMessage, frame)
+		wCtx, cancel := context.WithTimeout(c.connCtx, iapWriteWait)
+		defer cancel()
+		return ws.Write(wCtx, websocket.MessageBinary, frame)
 	}
 
 	sendAckIfNeeded := func() error {
@@ -598,11 +514,11 @@ func (c *iapConn) sendLoop(initialWS *websocket.Conn) {
 
 	reconnect := func(cause error, code int) bool {
 		if ws != nil {
-			_ = ws.Close()
+			_ = ws.CloseNow()
 			ws = nil
 		}
 		if code == iapClosePortDenied {
-			c.failFatal(classifyIAPCloseError(&websocket.CloseError{Code: code}, c.cfg.Port, "tunnel"))
+			c.failFatal(classifyIAPCloseError(websocket.CloseError{Code: websocket.StatusCode(code)}, c.cfg.Port, "tunnel"))
 			return false
 		}
 		if code == iapCloseReauthReq && c.cfg.InvalidateToken != nil {
@@ -628,7 +544,7 @@ func (c *iapConn) sendLoop(initialWS *websocket.Conn) {
 			rCancel()
 			if err == nil {
 				if cErr := confirmUpTo(acked); cErr != nil {
-					_ = newWS.Close()
+					_ = newWS.CloseNow()
 					c.failFatal(cErr)
 					return false
 				}
@@ -642,7 +558,7 @@ func (c *iapConn) sendLoop(initialWS *websocket.Conn) {
 					if wErr := writeFrame(encodeIAPDataFrame(chunk)); wErr != nil {
 						lastErr = wErr
 						replayOK = false
-						_ = ws.Close()
+						_ = ws.CloseNow()
 						ws = nil
 						break
 					}
@@ -687,8 +603,7 @@ func (c *iapConn) sendLoop(initialWS *websocket.Conn) {
 		select {
 		case <-c.closedCh:
 			if ws != nil {
-				_ = ws.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseNormalClosure, ""), time.Now().Add(time.Second))
-				_ = ws.Close()
+				_ = ws.Close(websocket.StatusNormalClosure, "")
 			}
 			return
 
@@ -760,31 +675,22 @@ func (c *iapConn) dialReconnect(ctx context.Context) (*websocket.Conn, uint64, e
 		return nil, 0, err
 	}
 
-	if deadline, ok := ctx.Deadline(); ok {
-		_ = ws.SetReadDeadline(deadline)
-	}
-	defer func() { _ = ws.SetReadDeadline(time.Time{}) }()
-
-	stopCancel := context.AfterFunc(ctx, func() {
-		_ = ws.Close()
-	})
 	keepWS := false
 	defer func() {
 		if !keepWS {
-			stopCancel()
-			_ = ws.Close()
+			_ = ws.CloseNow()
 		}
 	}()
 
 	for {
-		mt, payload, err := ws.ReadMessage()
+		mt, payload, err := ws.Read(ctx)
 		if err != nil {
 			if ctx.Err() != nil {
 				return nil, 0, classifyIAPCloseError(ctx.Err(), c.cfg.Port, "reconnect")
 			}
 			return nil, 0, classifyIAPCloseError(err, c.cfg.Port, "reconnect")
 		}
-		if mt != websocket.BinaryMessage {
+		if mt != websocket.MessageBinary {
 			continue
 		}
 		tag, body, err := decodeIAPTag(payload)
@@ -795,9 +701,6 @@ func (c *iapConn) dialReconnect(ctx context.Context) (*websocket.Conn, uint64, e
 			acked, _, err := decodeIAPUint64(body)
 			if err != nil {
 				return nil, 0, fmt.Errorf("invalid RECONNECT_SUCCESS_ACK: %w", err)
-			}
-			if !stopCancel() {
-				return nil, 0, classifyIAPCloseError(ctx.Err(), c.cfg.Port, "reconnect")
 			}
 			keepWS = true
 			return ws, acked, nil

@@ -205,8 +205,7 @@ func Install(ctx context.Context, opts InstallOptions) (*InstallResult, error) {
 
 	// Fail fast on read-only install directories before downloading ~20 MB.
 	if err := CheckWritable(opts.TargetPath); err != nil {
-		var permErr *PermissionError
-		if errors.As(err, &permErr) {
+		if permErr, ok := errors.AsType[*PermissionError](err); ok {
 			permErr.Version = rel.TagName
 		}
 		return nil, err
@@ -263,8 +262,7 @@ func Install(ctx context.Context, opts InstallOptions) (*InstallResult, error) {
 
 	// Replace
 	if err := ReplaceBinary(newBin, opts.TargetPath); err != nil {
-		var permErr *PermissionError
-		if errors.As(err, &permErr) && permErr.Version == "" {
+		if permErr, ok := errors.AsType[*PermissionError](err); ok && permErr.Version == "" {
 			permErr.Version = rel.TagName
 		}
 		return nil, err

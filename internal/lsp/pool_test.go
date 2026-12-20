@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime/pprof"
 	"sync"
 	"testing"
 	"time"
@@ -146,5 +147,12 @@ func TestPoolGetOrCreateHonorsContextCancelAndClose(t *testing.T) {
 	pool.Close()
 	if _, err := pool.GetOrCreate(context.Background(), root, spec); !errors.Is(err, ErrServerClosed) {
 		t.Fatalf("GetOrCreate after Close err = %v, want ErrServerClosed", err)
+	}
+	// When Go 1.27's experimental goroutineleak profile is enabled
+	// (GOEXPERIMENT=goroutineleakprofile), confirm Pool.Close leaves zero leaked goroutines.
+	if prof := pprof.Lookup("goroutineleak"); prof != nil && prof.Count() > 0 {
+		var buf bytes.Buffer
+		_ = prof.WriteTo(&buf, 2)
+		t.Fatalf("goroutineleak profile reported %d leaked goroutines:\n%s", prof.Count(), buf.String())
 	}
 }

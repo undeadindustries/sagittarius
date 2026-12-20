@@ -548,13 +548,26 @@ func loadSessionInfoWithLimit(filePath, currentSessionID string, maxLineBytes in
 	}, nil
 }
 
-// DeleteSession removes the session file from chatsDir.
+// DeleteSession removes the session file from chatsDir using os.OpenRoot so
+// symlinks or traversal segments in fileName cannot escape chatsDir.
 func DeleteSession(chatsDir, fileName string) error {
+	if fileName == "" || strings.ContainsAny(fileName, `/\`) || fileName == "." || fileName == ".." {
+		return fmt.Errorf("session: delete: invalid session file name %q", fileName)
+	}
 	target := filepath.Join(chatsDir, fileName)
 	sessionInfoCacheMu.Lock()
 	delete(sessionInfoCache, target)
 	sessionInfoCacheMu.Unlock()
-	if err := os.Remove(target); err != nil && !os.IsNotExist(err) {
+
+	root, err := os.OpenRoot(chatsDir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return fmt.Errorf("session: open chats dir %s: %w", chatsDir, err)
+	}
+	defer func() { _ = root.Close() }()
+	if err := root.Remove(fileName); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("session: delete %s: %w", fileName, err)
 	}
 	return nil

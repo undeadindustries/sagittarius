@@ -203,8 +203,10 @@ func localCommandExec(ctx context.Context, dir string, env []string, cmdStr stri
 	if waitErr == nil {
 		return ExitCodeSuccess, nil
 	}
-	var exitErr interface{ ExitCode() int }
-	if errors.As(waitErr, &exitErr) {
+	if exitErr, ok := errors.AsType[interface {
+		error
+		ExitCode() int
+	}](waitErr); ok {
 		return exitErr.ExitCode(), waitErr
 	}
 	return -1, waitErr

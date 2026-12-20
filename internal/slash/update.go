@@ -20,8 +20,7 @@ func updateCommand() Command {
 				Handler: func(ctx *Context) Result {
 					res, err := ctx.Deps.Hooks.InstallUpdate(ctx.Ctx)
 					if err != nil {
-						var permErr *selfupdate.PermissionError
-						if runtime.GOOS != "windows" && errors.As(err, &permErr) {
+						if permErr, ok := errors.AsType[*selfupdate.PermissionError](err); runtime.GOOS != "windows" && ok {
 							return Result{
 								Handled: true,
 								SudoUpdate: &SudoUpdateRequest{

@@ -18,11 +18,45 @@ import (
 	"testing"
 	"time"
 
-	"github.com/gorilla/websocket"
+	"github.com/coder/websocket"
 	"golang.org/x/crypto/ssh"
 
 	"github.com/undeadindustries/sagittarius/internal/config"
 )
+
+// testWSConn adapts coder/websocket.Conn to a compact helper for mock IAP
+// relay servers in this test file.
+type testWSConn struct {
+	*websocket.Conn
+}
+
+func (c *testWSConn) ReadMessage() (websocket.MessageType, []byte, error) {
+	return c.Read(context.Background())
+}
+
+func (c *testWSConn) WriteMessage(mt websocket.MessageType, data []byte) error {
+	return c.Write(context.Background(), mt, data)
+}
+
+func (c *testWSConn) Close() error {
+	return c.CloseNow()
+}
+
+type testWSUpgrader struct {
+	Subprotocols []string
+}
+
+func (u testWSUpgrader) Upgrade(w http.ResponseWriter, r *http.Request, _ http.Header) (*testWSConn, error) {
+	ws, err := websocket.Accept(w, r, &websocket.AcceptOptions{
+		Subprotocols:       u.Subprotocols,
+		InsecureSkipVerify: true,
+	})
+	if err != nil {
+		return nil, err
+	}
+	ws.SetReadLimit(1 << 20)
+	return &testWSConn{Conn: ws}, nil
+}
 
 func encodeIAPTestFrame(tag uint16, payload []byte) []byte {
 	switch tag {
@@ -138,9 +172,8 @@ func TestIAPDialAndReconnectReplayWithMultiplexedSSH(t *testing.T) {
 
 	// Mock IAP v4 relay bridging to backendListener; after 1st auth & first command
 	// we force a 4004 close to exercise token invalidation + /v4/reconnect + frame replay.
-	upgrader := websocket.Upgrader{
+	upgrader := testWSUpgrader{
 		Subprotocols: []string{iapSubprotocol},
-		CheckOrigin:  func(*http.Request) bool { return true },
 	}
 
 	var (
@@ -153,7 +186,7 @@ func TestIAPDialAndReconnectReplayWithMultiplexedSSH(t *testing.T) {
 		reconnectCount atomic.Int32
 		invalidated    atomic.Int32
 		wsMu           sync.Mutex
-		activeWS       *websocket.Conn
+		activeWS       *testWSConn
 	)
 
 	relaySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -184,11 +217,11 @@ func TestIAPDialAndReconnectReplayWithMultiplexedSSH(t *testing.T) {
 			mu.Unlock()
 
 			wsMu.Lock()
-			_ = ws.WriteMessage(websocket.BinaryMessage, encodeIAPTestFrame(iapTagConnectSuccessSID, []byte("sid-test-1")))
+			_ = ws.WriteMessage(websocket.MessageBinary, encodeIAPTestFrame(iapTagConnectSuccessSID, []byte("sid-test-1")))
 			wsMu.Unlock()
 
 			// Forward backend -> client.
-			go func(curWS *websocket.Conn) {
+			go func(curWS *testWSConn) {
 				buf := make([]byte, 8192)
 				for {
 					n, rErr := bc.Read(buf)
@@ -200,7 +233,7 @@ func TestIAPDialAndReconnectReplayWithMultiplexedSSH(t *testing.T) {
 						totalToClient += uint64(len(chunk))
 						mu.Unlock()
 						if targetWS != nil {
-							_ = targetWS.WriteMessage(websocket.BinaryMessage, encodeIAPTestFrame(iapTagData, chunk))
+							_ = targetWS.WriteMessage(websocket.MessageBinary, encodeIAPTestFrame(iapTagData, chunk))
 						}
 						wsMu.Unlock()
 					}
@@ -216,7 +249,7 @@ func TestIAPDialAndReconnectReplayWithMultiplexedSSH(t *testing.T) {
 				if rErr != nil {
 					return
 				}
-				if mt != websocket.BinaryMessage || len(payload) < 2 {
+				if mt != websocket.MessageBinary || len(payload) < 2 {
 					continue
 				}
 				tag := binary.BigEndian.Uint16(payload[:2])
@@ -231,7 +264,7 @@ func TestIAPDialAndReconnectReplayWithMultiplexedSSH(t *testing.T) {
 					var ackBuf [8]byte
 					binary.BigEndian.PutUint64(ackBuf[:], ackedNow)
 					wsMu.Lock()
-					_ = ws.WriteMessage(websocket.BinaryMessage, encodeIAPTestFrame(iapTagAck, ackBuf[:]))
+					_ = ws.WriteMessage(websocket.MessageBinary, encodeIAPTestFrame(iapTagAck, ackBuf[:]))
 					wsMu.Unlock()
 				case iapTagAck:
 					val, _, _ := decodeIAPUint64(payload[2:])
@@ -265,7 +298,7 @@ func TestIAPDialAndReconnectReplayWithMultiplexedSSH(t *testing.T) {
 			var ackBuf [8]byte
 			binary.BigEndian.PutUint64(ackBuf[:], acked)
 			wsMu.Lock()
-			_ = ws.WriteMessage(websocket.BinaryMessage, encodeIAPTestFrame(iapTagReconnectSuccessAck, ackBuf[:]))
+			_ = ws.WriteMessage(websocket.MessageBinary, encodeIAPTestFrame(iapTagReconnectSuccessAck, ackBuf[:]))
 			wsMu.Unlock()
 
 			for {
@@ -273,7 +306,7 @@ func TestIAPDialAndReconnectReplayWithMultiplexedSSH(t *testing.T) {
 				if rErr != nil {
 					return
 				}
-				if mt != websocket.BinaryMessage || len(payload) < 2 {
+				if mt != websocket.MessageBinary || len(payload) < 2 {
 					continue
 				}
 				tag := binary.BigEndian.Uint16(payload[:2])
@@ -288,7 +321,7 @@ func TestIAPDialAndReconnectReplayWithMultiplexedSSH(t *testing.T) {
 					var b [8]byte
 					binary.BigEndian.PutUint64(b[:], ackedNow)
 					wsMu.Lock()
-					_ = ws.WriteMessage(websocket.BinaryMessage, encodeIAPTestFrame(iapTagAck, b[:]))
+					_ = ws.WriteMessage(websocket.MessageBinary, encodeIAPTestFrame(iapTagAck, b[:]))
 					wsMu.Unlock()
 				case iapTagAck:
 					val, _, _ := decodeIAPUint64(payload[2:])
@@ -374,8 +407,7 @@ func TestIAPDialAndReconnectReplayWithMultiplexedSSH(t *testing.T) {
 	curWS := activeWS
 	mu.Unlock()
 	if curWS != nil {
-		_ = curWS.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(iapCloseReauthReq, "token expired"), time.Now().Add(time.Second))
-		_ = curWS.Close()
+		_ = curWS.Conn.Close(websocket.StatusCode(iapCloseReauthReq), "token expired")
 	}
 	wsMu.Unlock()
 
@@ -465,17 +497,15 @@ func TestIAPErrorClassification(t *testing.T) {
 	}
 
 	// WS 4003 during handshake -> ErrIAPFirewallOrPort.
-	upgrader := websocket.Upgrader{
+	upgrader := testWSUpgrader{
 		Subprotocols: []string{iapSubprotocol},
-		CheckOrigin:  func(*http.Request) bool { return true },
 	}
 	denySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		ws, uErr := upgrader.Upgrade(w, r, nil)
 		if uErr != nil {
 			return
 		}
-		_ = ws.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(iapClosePortDenied, "port refused"), time.Now().Add(time.Second))
-		_ = ws.Close()
+		_ = ws.Conn.Close(websocket.StatusCode(iapClosePortDenied), "port refused")
 	}))
 	defer denySrv.Close()
 
@@ -495,9 +525,8 @@ func TestIAPErrorClassification(t *testing.T) {
 func TestIAPConnRemoteAddrValidHostPort(t *testing.T) {
 	t.Parallel()
 
-	upgrader := websocket.Upgrader{
+	upgrader := testWSUpgrader{
 		Subprotocols: []string{iapSubprotocol},
-		CheckOrigin:  func(*http.Request) bool { return true },
 	}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		ws, err := upgrader.Upgrade(w, r, nil)
@@ -505,7 +534,7 @@ func TestIAPConnRemoteAddrValidHostPort(t *testing.T) {
 			return
 		}
 		defer func() { _ = ws.Close() }()
-		_ = ws.WriteMessage(websocket.BinaryMessage, encodeIAPTestFrame(iapTagConnectSuccessSID, []byte("sid-addr")))
+		_ = ws.WriteMessage(websocket.MessageBinary, encodeIAPTestFrame(iapTagConnectSuccessSID, []byte("sid-addr")))
 		for {
 			if _, _, err := ws.ReadMessage(); err != nil {
 				return
@@ -575,16 +604,15 @@ func TestIAPConnRemoteAddrValidHostPort(t *testing.T) {
 func TestIAPStalePreReconnectACKIgnored(t *testing.T) {
 	t.Parallel()
 
-	upgrader := websocket.Upgrader{
+	upgrader := testWSUpgrader{
 		Subprotocols: []string{iapSubprotocol},
-		CheckOrigin:  func(*http.Request) bool { return true },
 	}
 
 	reconnected := make(chan struct{})
 	var (
 		mu          sync.Mutex
 		serverAcked uint64
-		ws1         *websocket.Conn
+		ws1         *testWSConn
 	)
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -599,13 +627,13 @@ func TestIAPStalePreReconnectACKIgnored(t *testing.T) {
 			mu.Lock()
 			ws1 = ws
 			mu.Unlock()
-			_ = ws.WriteMessage(websocket.BinaryMessage, encodeIAPTestFrame(iapTagConnectSuccessSID, []byte("sid-stale-ack")))
+			_ = ws.WriteMessage(websocket.MessageBinary, encodeIAPTestFrame(iapTagConnectSuccessSID, []byte("sid-stale-ack")))
 			for {
 				mt, payload, rErr := ws.ReadMessage()
 				if rErr != nil {
 					return
 				}
-				if mt != websocket.BinaryMessage || len(payload) < 2 {
+				if mt != websocket.MessageBinary || len(payload) < 2 {
 					continue
 				}
 				if binary.BigEndian.Uint16(payload[:2]) == iapTagData {
@@ -616,7 +644,7 @@ func TestIAPStalePreReconnectACKIgnored(t *testing.T) {
 					mu.Unlock()
 					var ackBuf [8]byte
 					binary.BigEndian.PutUint64(ackBuf[:], acked)
-					_ = ws.WriteMessage(websocket.BinaryMessage, encodeIAPTestFrame(iapTagAck, ackBuf[:]))
+					_ = ws.WriteMessage(websocket.MessageBinary, encodeIAPTestFrame(iapTagAck, ackBuf[:]))
 					// Drop the first socket right after accepting the initial payload.
 					_ = ws.Close()
 					return
@@ -629,7 +657,7 @@ func TestIAPStalePreReconnectACKIgnored(t *testing.T) {
 			mu.Unlock()
 			var ackBuf [8]byte
 			binary.BigEndian.PutUint64(ackBuf[:], acked)
-			_ = ws.WriteMessage(websocket.BinaryMessage, encodeIAPTestFrame(iapTagReconnectSuccessAck, ackBuf[:]))
+			_ = ws.WriteMessage(websocket.MessageBinary, encodeIAPTestFrame(iapTagReconnectSuccessAck, ackBuf[:]))
 			select {
 			case <-reconnected:
 			default:
@@ -641,12 +669,12 @@ func TestIAPStalePreReconnectACKIgnored(t *testing.T) {
 				if rErr != nil {
 					return
 				}
-				if mt != websocket.BinaryMessage || len(payload) < 2 {
+				if mt != websocket.MessageBinary || len(payload) < 2 {
 					continue
 				}
 				if binary.BigEndian.Uint16(payload[:2]) == iapTagData {
 					data, _, _ := decodeIAPVarBytes(payload[2:])
-					_ = ws.WriteMessage(websocket.BinaryMessage, encodeIAPTestFrame(iapTagData, data))
+					_ = ws.WriteMessage(websocket.MessageBinary, encodeIAPTestFrame(iapTagData, data))
 				}
 			}
 		}
@@ -702,9 +730,8 @@ func TestIAPStalePreReconnectACKIgnored(t *testing.T) {
 func TestIAPCloseCancelsInFlightReconnectPromptly(t *testing.T) {
 	t.Parallel()
 
-	upgrader := websocket.Upgrader{
+	upgrader := testWSUpgrader{
 		Subprotocols: []string{iapSubprotocol},
-		CheckOrigin:  func(*http.Request) bool { return true },
 	}
 
 	reconnectStarted := make(chan struct{})
@@ -718,7 +745,7 @@ func TestIAPCloseCancelsInFlightReconnectPromptly(t *testing.T) {
 			if err != nil {
 				return
 			}
-			_ = ws.WriteMessage(websocket.BinaryMessage, encodeIAPTestFrame(iapTagConnectSuccessSID, []byte("sid-cancel-close")))
+			_ = ws.WriteMessage(websocket.MessageBinary, encodeIAPTestFrame(iapTagConnectSuccessSID, []byte("sid-cancel-close")))
 			// Close immediately to force sendLoop into reconnect().
 			_ = ws.Close()
 		case strings.HasSuffix(r.URL.Path, "/v4/reconnect"):
@@ -768,9 +795,8 @@ func TestIAPCloseCancelsInFlightReconnectPromptly(t *testing.T) {
 func TestIAPTunnelAckFloodDuringReconnectReplayNoDeadlock(t *testing.T) {
 	t.Parallel()
 
-	upgrader := websocket.Upgrader{
+	upgrader := testWSUpgrader{
 		Subprotocols: []string{iapSubprotocol},
-		CheckOrigin:  func(*http.Request) bool { return true },
 	}
 
 	var (
@@ -788,7 +814,7 @@ func TestIAPTunnelAckFloodDuringReconnectReplayNoDeadlock(t *testing.T) {
 
 		switch {
 		case strings.HasSuffix(r.URL.Path, "/v4/connect"):
-			_ = ws.WriteMessage(websocket.BinaryMessage, encodeIAPTestFrame(iapTagConnectSuccessSID, []byte("sid-ack-flood")))
+			_ = ws.WriteMessage(websocket.MessageBinary, encodeIAPTestFrame(iapTagConnectSuccessSID, []byte("sid-ack-flood")))
 			// Read the first chunk, do NOT ack it, and drop the socket to force
 			// reconnect replay with unconfirmed data.
 			_, _, _ = ws.ReadMessage()
@@ -797,7 +823,7 @@ func TestIAPTunnelAckFloodDuringReconnectReplayNoDeadlock(t *testing.T) {
 		case strings.HasSuffix(r.URL.Path, "/v4/reconnect"):
 			var ackBuf [8]byte
 			binary.BigEndian.PutUint64(ackBuf[:], 0)
-			_ = ws.WriteMessage(websocket.BinaryMessage, encodeIAPTestFrame(iapTagReconnectSuccessAck, ackBuf[:]))
+			_ = ws.WriteMessage(websocket.MessageBinary, encodeIAPTestFrame(iapTagReconnectSuccessAck, ackBuf[:]))
 			select {
 			case <-reconnected:
 			default:
@@ -813,7 +839,7 @@ func TestIAPTunnelAckFloodDuringReconnectReplayNoDeadlock(t *testing.T) {
 				if rErr != nil {
 					return
 				}
-				if mt != websocket.BinaryMessage || len(payload) < 2 {
+				if mt != websocket.MessageBinary || len(payload) < 2 {
 					continue
 				}
 				if binary.BigEndian.Uint16(payload[:2]) == iapTagData {
@@ -832,9 +858,9 @@ func TestIAPTunnelAckFloodDuringReconnectReplayNoDeadlock(t *testing.T) {
 						}
 						var b [8]byte
 						binary.BigEndian.PutUint64(b[:], v)
-						_ = ws.WriteMessage(websocket.BinaryMessage, encodeIAPTestFrame(iapTagAck, b[:]))
+						_ = ws.WriteMessage(websocket.MessageBinary, encodeIAPTestFrame(iapTagAck, b[:]))
 					}
-					_ = ws.WriteMessage(websocket.BinaryMessage, encodeIAPTestFrame(iapTagData, data))
+					_ = ws.WriteMessage(websocket.MessageBinary, encodeIAPTestFrame(iapTagData, data))
 					wsMu.Unlock()
 				}
 			}
@@ -881,9 +907,8 @@ func TestIAPTunnelAckFloodDuringReconnectReplayNoDeadlock(t *testing.T) {
 func TestIAPTunnelHTTP401SingleRetryInitialAndReconnect(t *testing.T) {
 	t.Parallel()
 
-	upgrader := websocket.Upgrader{
+	upgrader := testWSUpgrader{
 		Subprotocols: []string{iapSubprotocol},
-		CheckOrigin:  func(*http.Request) bool { return true },
 	}
 
 	t.Run("initial dial retries once on HTTP 401 after InvalidateToken", func(t *testing.T) {
@@ -899,7 +924,7 @@ func TestIAPTunnelHTTP401SingleRetryInitialAndReconnect(t *testing.T) {
 				return
 			}
 			defer func() { _ = ws.Close() }()
-			_ = ws.WriteMessage(websocket.BinaryMessage, encodeIAPTestFrame(iapTagConnectSuccessSID, []byte("sid-401-ok")))
+			_ = ws.WriteMessage(websocket.MessageBinary, encodeIAPTestFrame(iapTagConnectSuccessSID, []byte("sid-401-ok")))
 			for {
 				if _, _, err := ws.ReadMessage(); err != nil {
 					return
@@ -975,7 +1000,7 @@ func TestIAPTunnelHTTP401SingleRetryInitialAndReconnect(t *testing.T) {
 				if err != nil {
 					return
 				}
-				_ = ws.WriteMessage(websocket.BinaryMessage, encodeIAPTestFrame(iapTagConnectSuccessSID, []byte("sid-rec-401")))
+				_ = ws.WriteMessage(websocket.MessageBinary, encodeIAPTestFrame(iapTagConnectSuccessSID, []byte("sid-rec-401")))
 				// Drop immediately to trigger reconnect without 4004 (so initial token is still cached).
 				_ = ws.Close()
 			case strings.HasSuffix(r.URL.Path, "/v4/reconnect"):
@@ -990,7 +1015,7 @@ func TestIAPTunnelHTTP401SingleRetryInitialAndReconnect(t *testing.T) {
 				}
 				defer func() { _ = ws.Close() }()
 				var b [8]byte
-				_ = ws.WriteMessage(websocket.BinaryMessage, encodeIAPTestFrame(iapTagReconnectSuccessAck, b[:]))
+				_ = ws.WriteMessage(websocket.MessageBinary, encodeIAPTestFrame(iapTagReconnectSuccessAck, b[:]))
 				select {
 				case <-reconnected:
 				default:
@@ -1001,9 +1026,9 @@ func TestIAPTunnelHTTP401SingleRetryInitialAndReconnect(t *testing.T) {
 					if err != nil {
 						return
 					}
-					if mt == websocket.BinaryMessage && len(payload) >= 2 && binary.BigEndian.Uint16(payload[:2]) == iapTagData {
+					if mt == websocket.MessageBinary && len(payload) >= 2 && binary.BigEndian.Uint16(payload[:2]) == iapTagData {
 						data, _, _ := decodeIAPVarBytes(payload[2:])
-						_ = ws.WriteMessage(websocket.BinaryMessage, encodeIAPTestFrame(iapTagData, data))
+						_ = ws.WriteMessage(websocket.MessageBinary, encodeIAPTestFrame(iapTagData, data))
 					}
 				}
 			}
