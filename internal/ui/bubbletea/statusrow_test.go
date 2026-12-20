@@ -377,11 +377,12 @@ func TestCopyHintLifecycle(t *testing.T) {
 	t.Parallel()
 	m := newTestModel()
 	m.streamGen++
-	m.activeStreamGen = m.streamGen
+	m.activeStreamGen.Store(m.streamGen)
+	gen := m.activeStreamGen.Load()
 	const reply = "Run this:\n```bash\nsudo systemctl restart nginx\n```\n"
-	updated, _ := m.Update(streamEventMsg{gen: m.activeStreamGen, event: ui.StreamEvent{Type: ui.StreamTextDelta, Text: reply}})
+	updated, _ := m.Update(streamEventMsg{gen: gen, event: ui.StreamEvent{Type: ui.StreamTextDelta, Text: reply}})
 	m = updated.(*model)
-	updated, _ = m.Update(streamEventMsg{gen: m.activeStreamGen, event: ui.StreamEvent{Type: ui.StreamDone}})
+	updated, _ = m.Update(streamEventMsg{gen: gen, event: ui.StreamEvent{Type: ui.StreamDone}})
 	m = updated.(*model)
 
 	if m.copyHint != "/copy reply · /copy code" {

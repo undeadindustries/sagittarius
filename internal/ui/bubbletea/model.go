@@ -8,6 +8,7 @@ import (
 	"os"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -331,7 +332,7 @@ type model struct {
 	turnCanceled    bool
 	turnInFlight    bool
 	streamGen       uint64
-	activeStreamGen uint64
+	activeStreamGen atomic.Uint64
 	// spin drives the animated working/thinking indicator shown above the input
 	// while a turn is in flight. It only ticks while busy.
 	spin spinner.Model
@@ -722,7 +723,7 @@ func (m *model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case submitMsg:
 		return m.handleSubmit(msg)
 	case concurrentStreamEventMsg:
-		if msg.gen != m.activeStreamGen {
+		if msg.gen != m.activeStreamGen.Load() {
 			return m, nil
 		}
 		m, cmd := m.handleStream(msg.event)
@@ -2239,7 +2240,7 @@ func isConcurrentSafeSlash(line string) bool {
 }
 
 func (m *model) runConcurrentSlash(line string) tea.Cmd {
-	gen := m.activeStreamGen
+	gen := m.activeStreamGen.Load()
 	return func() tea.Msg {
 		// Run in background context so it doesn't get canceled if the turn cancels.
 		events, err := m.app.HandleInput(context.Background(), line)
@@ -2656,7 +2657,7 @@ func (m *model) forceAbandonTurn() tea.Cmd {
 	m.syncViewportContent()
 	m.status = m.idleStatus
 	// Invalidate any streamEventMsg already queued in the Bubble Tea loop.
-	m.activeStreamGen++
+	m.activeStreamGen.Add(1)
 	if len(m.queue) > 0 {
 		m.queue = nil
 		m.addBlock(roleInfo, "Queued messages discarded after force stop.")
@@ -2729,7 +2730,7 @@ func (m *model) handleSubmit(msg submitMsg) (tea.Model, tea.Cmd) {
 	m.busy = true
 	m.turnInFlight = true
 	m.streamGen++
-	m.activeStreamGen = m.streamGen
+	m.activeStreamGen.Store(m.streamGen)
 	m.setWorkingLabel(m.busyLabel())
 
 	base := m.ctx
@@ -2751,18 +2752,18 @@ func (m *model) handleSubmit(msg submitMsg) (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 	m.stream = events
-	gen := m.activeStreamGen
+	gen := m.activeStreamGen.Load()
 	return m, tea.Batch(waitStream(events, gen), m.spin.Tick)
 }
 
 // handleStream applies ev to the current turn. Tests call this directly; live
 // events arrive via handleStreamGen with an explicit generation tag.
 func (m *model) handleStream(ev ui.StreamEvent) (tea.Model, tea.Cmd) {
-	return m.handleStreamGen(m.activeStreamGen, ev)
+	return m.handleStreamGen(m.activeStreamGen.Load(), ev)
 }
 
 func (m *model) handleStreamGen(gen uint64, ev ui.StreamEvent) (tea.Model, tea.Cmd) {
-	if gen != m.activeStreamGen {
+	if gen != m.activeStreamGen.Load() {
 		return m, nil
 	}
 	var clearCmd tea.Cmd
@@ -3490,8 +3491,8 @@ func (m *model) startAppStream(events <-chan ui.StreamEvent, err error, statusLe
 	m.status.Left = statusLeft
 	m.stream = events
 	m.streamGen++
-	m.activeStreamGen = m.streamGen
-	return m, waitStream(events, m.activeStreamGen)
+	m.activeStreamGen.Store(m.streamGen)
+	return m, waitStream(events, m.activeStreamGen.Load())
 }
 
 func (m *model) tryModelCycle(step int) (tea.Model, tea.Cmd) {

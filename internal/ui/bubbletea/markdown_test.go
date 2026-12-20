@@ -231,3 +231,42 @@ func TestMarkdownNestedMarkdownFenceKeepsRawDocument(t *testing.T) {
 		t.Errorf("outer fence marker should be hidden:\n%s", joined)
 	}
 }
+
+func TestSplitTableRow_PreservesPipesInCodeSpans(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name string
+		line string
+		want []string
+	}{
+		{
+			name: "pipe inside single backtick code span",
+			line: "| `a | b` | desc |",
+			want: []string{"`a | b`", "desc"},
+		},
+		{
+			name: "pipe inside double backtick code span",
+			line: "| ``a | `b` | c`` | ok |",
+			want: []string{"``a | `b` | c``", "ok"},
+		},
+		{
+			name: "escaped pipe outside code span",
+			line: `| a \| b | c |`,
+			want: []string{"a | b", "c"},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			got := splitTableRow(tc.line)
+			if len(got) != len(tc.want) {
+				t.Fatalf("splitTableRow(%q) = %#v, want %#v", tc.line, got, tc.want)
+			}
+			for i := range tc.want {
+				if got[i] != tc.want[i] {
+					t.Errorf("cell[%d] = %q, want %q", i, got[i], tc.want[i])
+				}
+			}
+		})
+	}
+}

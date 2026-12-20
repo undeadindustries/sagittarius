@@ -133,7 +133,7 @@ func (t *Terminal) RenderStream(delta ui.StreamEvent) error {
 	}
 	gen := uint64(0)
 	if m != nil {
-		gen = m.activeStreamGen
+		gen = m.activeStreamGen.Load()
 	}
 	p.Send(streamEventMsg{gen: gen, event: delta})
 	return nil

@@ -221,22 +221,65 @@ func isTableSeparator(line string) ([]colAlign, bool) {
 	return aligns, true
 }
 
-// splitTableRow splits a table row line by unescaped pipes and trims cell contents.
+// splitTableRow splits a table row line by unescaped pipes outside inline
+// backtick code spans and trims cell contents.
 func splitTableRow(line string) []string {
 	line = strings.TrimSpace(line)
-	const pipePlaceholder = "\x00"
-	escaped := strings.ReplaceAll(line, `\|`, pipePlaceholder)
-
-	escaped = strings.TrimPrefix(escaped, "|")
-	escaped = strings.TrimSuffix(escaped, "|")
-
-	parts := strings.Split(escaped, "|")
-	cells := make([]string, len(parts))
-	for i, p := range parts {
-		cell := strings.ReplaceAll(p, pipePlaceholder, "|")
-		cells[i] = strings.TrimSpace(cell)
+	if strings.HasPrefix(line, "|") {
+		line = line[1:]
 	}
+	// Trim a trailing unescaped pipe.
+	if strings.HasSuffix(line, "|") && !hasOddTrailingBackslashes(line[:len(line)-1]) {
+		line = line[:len(line)-1]
+	}
+
+	var cells []string
+	var cur strings.Builder
+	codeTicks := 0 // >0 while inside an inline code span opened by codeTicks backticks
+
+	n := len(line)
+	for i := 0; i < n; {
+		ch := line[i]
+		if ch == '`' {
+			j := i
+			for j < n && line[j] == '`' {
+				j++
+			}
+			run := j - i
+			cur.WriteString(line[i:j])
+			if codeTicks == 0 {
+				codeTicks = run
+			} else if run == codeTicks {
+				codeTicks = 0
+			}
+			i = j
+			continue
+		}
+		if ch == '\\' && i+1 < n && line[i+1] == '|' {
+			// GFM treats \| as a literal pipe both inside and outside code spans.
+			cur.WriteByte('|')
+			i += 2
+			continue
+		}
+		if ch == '|' && codeTicks == 0 {
+			cells = append(cells, strings.TrimSpace(cur.String()))
+			cur.Reset()
+			i++
+			continue
+		}
+		cur.WriteByte(ch)
+		i++
+	}
+	cells = append(cells, strings.TrimSpace(cur.String()))
 	return cells
+}
+
+func hasOddTrailingBackslashes(s string) bool {
+	count := 0
+	for i := len(s) - 1; i >= 0 && s[i] == '\\'; i-- {
+		count++
+	}
+	return count%2 == 1
 }
 
 // collectTable consumes a contiguous GFM table block starting at line i.

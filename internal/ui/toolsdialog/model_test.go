@@ -271,9 +271,16 @@ func TestSpaceOnBuiltinIsNoop(t *testing.T) {
 func TestReloadKey(t *testing.T) {
 	deps := newFake()
 	m := New(context.Background(), deps)
-	_, _ = m.Update(keyRunes("r"))
+	m, cmd := m.Update(keyRunes("r"))
+	if cmd == nil {
+		t.Fatal("expected async reload cmd")
+	}
+	m, _ = m.Update(cmd())
 	if deps.reloaded != 1 {
 		t.Fatalf("reload count = %d, want 1", deps.reloaded)
+	}
+	if m.info != "Tools reloaded." {
+		t.Fatalf("info = %q, want Tools reloaded.", m.info)
 	}
 }
 
@@ -323,5 +330,39 @@ func TestLongInventoryScrolls(t *testing.T) {
 	}
 	if strings.Contains(view, "tool_00") {
 		t.Fatal("first tool should not render when scrolled down")
+	}
+}
+
+func TestReloadRunsAsAsyncCmd(t *testing.T) {
+	t.Parallel()
+	f := newFake()
+	m := New(context.Background(), f)
+
+	// Pressing 'r' must not invoke ReloadTools synchronously inside Update.
+	m, cmd := m.Update(keyRunes("r"))
+	if cmd == nil {
+		t.Fatal("expected async tea.Cmd from reload key")
+	}
+	if f.reloaded != 0 {
+		t.Fatalf("ReloadTools called %d times synchronously in Update, want 0", f.reloaded)
+	}
+	if !strings.Contains(m.info, "Reloading") {
+		t.Fatalf("info = %q, want reloading feedback", m.info)
+	}
+
+	// Duplicate 'r' while in flight is ignored.
+	m, dupCmd := m.Update(keyRunes("r"))
+	if dupCmd != nil {
+		t.Fatal("expected nil cmd on duplicate reload while already reloading")
+	}
+
+	// Running the tea.Cmd executes ReloadTools and delivers reloadResultMsg.
+	msg := cmd()
+	if f.reloaded != 1 {
+		t.Fatalf("ReloadTools called %d times after cmd(), want 1", f.reloaded)
+	}
+	m, _ = m.Update(msg)
+	if m.info != "Tools reloaded." || m.errMsg != "" {
+		t.Fatalf("after reloadResultMsg: info=%q err=%q", m.info, m.errMsg)
 	}
 }

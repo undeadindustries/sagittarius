@@ -118,7 +118,7 @@ func TestModelStreamPump(t *testing.T) {
 	events <- ui.StreamEvent{Type: ui.StreamDone}
 	close(events)
 	m.stream = events
-	m.activeStreamGen = 1
+	m.activeStreamGen.Store(1)
 
 	cmd := waitStream(events, 1)
 	msg := cmd()

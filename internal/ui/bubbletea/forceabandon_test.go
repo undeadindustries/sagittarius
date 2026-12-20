@@ -31,13 +31,13 @@ func TestForceAbandonClearsQueue(t *testing.T) {
 func TestForceAbandonInvalidatesStaleStreamEvents(t *testing.T) {
 	t.Parallel()
 	m := newTestModel()
-	m.activeStreamGen = 1
+	m.activeStreamGen.Store(1)
 	m.turnInFlight = true
 
 	_, _ = m.handleStreamGen(1, ui.StreamEvent{Type: ui.StreamTextDelta, Text: "before"})
 	m.forceAbandonTurn()
-	if m.activeStreamGen != 2 {
-		t.Fatalf("activeStreamGen = %d, want 2 after abandon", m.activeStreamGen)
+	if got := m.activeStreamGen.Load(); got != 2 {
+		t.Fatalf("activeStreamGen = %d, want 2 after abandon", got)
 	}
 
 	before := len(m.blocks)

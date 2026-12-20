@@ -49,9 +49,14 @@ type Model struct {
 
 	done        bool
 	openServers bool
+	reloading   bool
 	status      string
 	errMsg      string
 	info        string
+}
+
+type reloadResultMsg struct {
+	err error
 }
 
 // New constructs the tool inventory overlay.
@@ -170,6 +175,18 @@ func (m *Model) moveCursor(dir int) {
 
 // Update advances the inventory for one message.
 func (m Model) Update(msg tea.Msg) (Model, tea.Cmd) {
+	if res, ok := msg.(reloadResultMsg); ok {
+		m.reloading = false
+		if res.err != nil {
+			m.errMsg = res.err.Error()
+			m.info = ""
+			return m, nil
+		}
+		m.info = "Tools reloaded."
+		m.errMsg = ""
+		m.rebuild()
+		return m, nil
+	}
 	key, ok := msg.(tea.KeyMsg)
 	if !ok {
 		return m, nil
@@ -289,12 +306,15 @@ func (m Model) activate() (Model, tea.Cmd) {
 }
 
 func (m Model) reload() (Model, tea.Cmd) {
-	if err := m.deps.ReloadTools(m.ctx); err != nil {
-		m.errMsg = err.Error()
+	if m.reloading {
 		return m, nil
 	}
-	m.info = "Tools reloaded."
+	m.reloading = true
+	m.info = "Reloading tools…"
 	m.errMsg = ""
-	m.rebuild()
-	return m, nil
+	deps := m.deps
+	ctx := m.ctx
+	return m, func() tea.Msg {
+		return reloadResultMsg{err: deps.ReloadTools(ctx)}
+	}
 }
