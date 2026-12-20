@@ -170,13 +170,12 @@ jobs:
             ./internal/daemon/... ./internal/tools/... ./internal/toolhost/... \
             ./internal/tlsca/... ./internal/storage/... ./internal/launcher/... ./pkg/...
 
-      # internal/remote is excluded: its tests drive OpenSSH and POSIX signals.
-      - name: go test (Windows-specific packages)
+      # internal/remote is excluded (drives OpenSSH and POSIX signals); tests/*
+      # are excluded because mock E2E runs in the Linux test job.
+      - name: go test (Windows-compatible packages)
         run: |
-          go test -tags "$GO_TAGS" ./internal/winsec/... ./internal/winpty/... \
-            ./internal/daemon/... ./internal/tools/... ./internal/toolhost/... \
-            ./internal/tlsca/... ./internal/storage/... ./internal/launcher/... \
-            ./internal/prompt/... ./internal/archtest/... ./pkg/...
+          pkgs=$(go list -tags "$GO_TAGS" ./... | grep -vE '/internal/remote($|/)|/tests/')
+          go test -tags "$GO_TAGS" $pkgs
 
       - name: Desktop Go tests
         run: CGO_ENABLED=0 go test -C desktop ./...
