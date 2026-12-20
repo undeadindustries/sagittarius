@@ -2,6 +2,8 @@ package tools
 
 import (
 	"context"
+	"errors"
+	"strings"
 	"testing"
 
 	"github.com/undeadindustries/sagittarius/internal/config"
@@ -62,7 +64,7 @@ func TestWebSearchRegistersWithoutClient(t *testing.T) {
 
 // TestWebSearchTool_Execute_Validation guards against empty or invalid queries.
 func TestWebSearchTool_Execute_Validation(t *testing.T) {
-	tool := newGoogleWebSearchTool(nil)
+	tool := newGoogleWebSearchTool(nil, config.WebSearchBackendAuto)
 
 	if _, err := tool.Execute(context.Background(), map[string]interface{}{}); err == nil {
 		t.Error("expected error for missing query")
@@ -74,16 +76,136 @@ func TestWebSearchTool_Execute_Validation(t *testing.T) {
 
 // TestWebSearchTool_Execute_BraveFallback tests that a failing Brave key falls through to DDG.
 func TestWebSearchTool_Execute_BraveFallback(t *testing.T) {
-	t.Setenv("BRAVE_API_KEY", "invalid-brave-key-for-test")
-	tool := newGoogleWebSearchTool(nil)
+	tool := newGoogleWebSearchTool(nil, config.WebSearchBackendAuto)
+	tool.braveKeyFn = func(context.Context) (string, error) { return "test-key", nil }
+	tool.braveSearchFn = func(context.Context, string, string) ([]web.SearchResult, error) {
+		return nil, errors.New("brave offline")
+	}
+	tool.ddgSearchFn = func(context.Context, string) ([]web.SearchResult, error) {
+		return []web.SearchResult{{Title: "DDG Hit", URL: "https://example.com"}}, nil
+	}
 
 	res, err := tool.Execute(context.Background(), map[string]interface{}{ParamQuery: "golang testing"})
 	if err != nil {
 		t.Fatalf("Execute returned unexpected fatal error: %v", err)
 	}
-	resultsStr, ok := res["results"].(string)
-	if !ok || resultsStr == "" {
-		t.Errorf("expected string results from cascade, got %#v", res)
+	resultsStr, _ := res["results"].(string)
+	if !strings.Contains(resultsStr, "DuckDuckGo") || !strings.Contains(resultsStr, "DDG Hit") {
+		t.Errorf("expected DuckDuckGo fallback results, got %#v", res)
+	}
+}
+
+func TestWebSearchTool_BackendSelection(t *testing.T) {
+	t.Parallel()
+
+	t.Run("auto prefers gemini when available", func(t *testing.T) {
+		t.Parallel()
+		tool := newGoogleWebSearchTool(nil, config.WebSearchBackendAuto)
+		tool.geminiSearchFn = func(_ context.Context, q string) (string, error) {
+			return "gemini:" + q, nil
+		}
+		tool.braveKeyFn = func(context.Context) (string, error) {
+			t.Fatal("brave should not run when gemini succeeds in auto mode")
+			return "", nil
+		}
+		res, err := tool.Execute(context.Background(), map[string]interface{}{ParamQuery: "go"})
+		if err != nil || res["results"] != "gemini:go" {
+			t.Fatalf("got (%#v, %v), want gemini:go", res, err)
+		}
+	})
+
+	t.Run("brave bypasses gemini and does not fall back to ddg", func(t *testing.T) {
+		t.Parallel()
+		tool := newGoogleWebSearchTool(nil, config.WebSearchBackendBrave)
+		tool.geminiSearchFn = func(context.Context, string) (string, error) {
+			t.Fatal("gemini must not be called when backend=brave")
+			return "", nil
+		}
+		tool.ddgSearchFn = func(context.Context, string) ([]web.SearchResult, error) {
+			t.Fatal("ddg must not be called when backend=brave")
+			return nil, nil
+		}
+		tool.braveKeyFn = func(context.Context) (string, error) { return "", nil }
+
+		res, err := tool.Execute(context.Background(), map[string]interface{}{ParamQuery: "go"})
+		if err != nil {
+			t.Fatalf("unexpected fatal err: %v", err)
+		}
+		got, _ := res["results"].(string)
+		if !strings.Contains(got, "no Brave API key") {
+			t.Fatalf("expected explicit brave key error, got %q", got)
+		}
+
+		tool.braveKeyFn = func(context.Context) (string, error) { return "k", nil }
+		tool.braveSearchFn = func(context.Context, string, string) ([]web.SearchResult, error) {
+			return []web.SearchResult{{Title: "Brave Hit", URL: "https://brave.example"}}, nil
+		}
+		res, err = tool.Execute(context.Background(), map[string]interface{}{ParamQuery: "go"})
+		if err != nil {
+			t.Fatalf("unexpected fatal err: %v", err)
+		}
+		if got, _ := res["results"].(string); !strings.Contains(got, "Brave Search") {
+			t.Fatalf("expected Brave Search output, got %q", got)
+		}
+	})
+
+	t.Run("duckduckgo bypasses gemini and brave", func(t *testing.T) {
+		t.Parallel()
+		tool := newGoogleWebSearchTool(nil, config.WebSearchBackendDuckDuckGo)
+		tool.geminiSearchFn = func(context.Context, string) (string, error) {
+			t.Fatal("gemini must not be called when backend=duckduckgo")
+			return "", nil
+		}
+		tool.braveKeyFn = func(context.Context) (string, error) {
+			t.Fatal("brave must not be called when backend=duckduckgo")
+			return "", nil
+		}
+		tool.ddgSearchFn = func(context.Context, string) ([]web.SearchResult, error) {
+			return []web.SearchResult{{Title: "DDG Only", URL: "https://ddg.example"}}, nil
+		}
+		res, err := tool.Execute(context.Background(), map[string]interface{}{ParamQuery: "go"})
+		if err != nil {
+			t.Fatalf("unexpected fatal err: %v", err)
+		}
+		if got, _ := res["results"].(string); !strings.Contains(got, "DDG Only") {
+			t.Fatalf("expected DDG output, got %q", got)
+		}
+	})
+
+	t.Run("gemini requires gemini client and does not fall back", func(t *testing.T) {
+		t.Parallel()
+		tool := newGoogleWebSearchTool(nil, config.WebSearchBackendGemini)
+		tool.braveKeyFn = func(context.Context) (string, error) {
+			t.Fatal("brave must not be called when backend=gemini")
+			return "", nil
+		}
+		tool.ddgSearchFn = func(context.Context, string) ([]web.SearchResult, error) {
+			t.Fatal("ddg must not be called when backend=gemini")
+			return nil, nil
+		}
+		res, err := tool.Execute(context.Background(), map[string]interface{}{ParamQuery: "go"})
+		if err != nil {
+			t.Fatalf("unexpected fatal err: %v", err)
+		}
+		if got, _ := res["results"].(string); !strings.Contains(got, "searchBackend=gemini") {
+			t.Fatalf("expected explicit gemini unavailable message, got %q", got)
+		}
+	})
+}
+
+func TestWithWebSearchBackendOptionWiresTool(t *testing.T) {
+	ws := newTestWorkspace(t)
+	reg := NewBuiltinRegistry(ws,
+		WithWebTools(true, false, nil, false, 0),
+		WithWebSearchBackend(config.WebSearchBackendDuckDuckGo),
+	)
+	tool, ok := reg.Lookup(GoogleWebSearchToolName)
+	if !ok {
+		t.Fatal("google_web_search not registered")
+	}
+	wst, ok := tool.(*webSearchTool)
+	if !ok || wst.searchBackend != config.WebSearchBackendDuckDuckGo {
+		t.Fatalf("searchBackend = %#v, want duckduckgo", tool)
 	}
 }
 

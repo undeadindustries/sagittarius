@@ -936,10 +936,11 @@ func runHeadless(prompt string, opts runnerOptions, fmt_ outputFormat) int {
 	default:
 		if err := sess.Runner.RunHeadless(ctx, prompt, os.Stdout); err != nil {
 			if isSignalCanceled(ctx) {
-				return 130
+				exitCode = 130
+			} else {
+				fmt.Fprintln(os.Stderr, err.Error())
+				exitCode = 1
 			}
-			fmt.Fprintln(os.Stderr, err.Error())
-			return 1
 		}
 	}
 
@@ -1039,6 +1040,13 @@ func runHeadlessJSON(ctx context.Context, runner *agent.Runner, prompt string, s
 		writeJSONError(err, streaming)
 		return 1
 	}
+	// Always drain events until runAgentLoop's defer finishes writing session
+	// outcome metadata and closes the channel, including on ctx cancellation,
+	// so exportSessionATIF never races in-flight JSONL writes.
+	defer func() {
+		for range events {
+		}
+	}()
 	return consumeHeadlessJSON(ctx, events, streaming)
 }
 
@@ -1145,23 +1153,31 @@ func consumeHeadlessBangText(ctx context.Context, events <-chan ui.StreamEvent) 
 
 func consumeHeadlessJSON(ctx context.Context, events <-chan ui.StreamEvent, streaming bool) int {
 	var textBuf strings.Builder
+	exitCode := 0
+	emitted := false
 	for {
 		select {
 		case <-ctx.Done():
 			if isSignalCanceled(ctx) {
 				return 130
 			}
-			writeJSONError(ctx.Err(), streaming)
-			return 1
+			if !emitted {
+				writeJSONError(ctx.Err(), streaming)
+				exitCode = 1
+			}
+			return exitCode
 		case ev, ok := <-events:
 			if !ok {
 				if isSignalCanceled(ctx) {
 					return 130
 				}
-				return 0
+				return exitCode
 			}
 			if isSignalCanceled(ctx) {
 				return 130
+			}
+			if emitted {
+				continue
 			}
 			switch ev.Type {
 			case ui.StreamTextDelta:
@@ -1195,15 +1211,17 @@ func consumeHeadlessJSON(ctx context.Context, events <-chan ui.StreamEvent, stre
 			case ui.StreamError:
 				if ev.Err != nil {
 					writeJSONError(ev.Err, streaming)
-					return 1
+				} else {
+					writeJSONError(fmt.Errorf("%s", ev.Text), streaming)
 				}
-				writeJSONError(fmt.Errorf("%s", ev.Text), streaming)
-				return 1
+				exitCode = 1
+				emitted = true
 			case ui.StreamDone:
 				if !streaming {
 					emitJSONLine(map[string]string{"type": "text", "text": textBuf.String()})
 				}
-				return 0
+				exitCode = 0
+				emitted = true
 			}
 		}
 	}

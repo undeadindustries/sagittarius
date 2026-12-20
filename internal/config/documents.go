@@ -1371,6 +1371,7 @@ func mergeWebConfig(global, project *SagittariusWebConfig) *SagittariusWebConfig
 	}
 	merged := *global
 	merged.SearchEnabled = overlayPtr(global.SearchEnabled, project.SearchEnabled)
+	merged.SearchBackend = overlayStr(global.SearchBackend, project.SearchBackend)
 	merged.FetchEnabled = overlayPtr(global.FetchEnabled, project.FetchEnabled)
 	merged.DirectWebFetch = overlayPtr(global.DirectWebFetch, project.DirectWebFetch)
 	merged.UtilityModel = overlayStr(global.UtilityModel, project.UtilityModel)
@@ -1399,6 +1400,7 @@ func mergeSubagents(global, project *SagittariusSubagents) *SagittariusSubagents
 		merged.Default.Provider = project.Default.Provider
 		merged.Default.Model = project.Default.Model
 	}
+	merged.Default.ReasoningEffort = overlayStr(global.Default.ReasoningEffort, project.Default.ReasoningEffort)
 	merged.Default.Extra = mergeRaw(global.Default.Extra, project.Default.Extra)
 	if len(project.Named) > 0 {
 		named := make(map[string]SagittariusSubagentConfig, len(global.Named)+len(project.Named))
@@ -1426,6 +1428,7 @@ func mergeSubagentClass(global, project *SagittariusSubagentClass) *SagittariusS
 		merged.Provider = project.Provider
 		merged.Model = project.Model
 	}
+	merged.ReasoningEffort = overlayStr(global.ReasoningEffort, project.ReasoningEffort)
 	merged.MaxToolRounds = overlayPtr(global.MaxToolRounds, project.MaxToolRounds)
 	merged.MaxFixRounds = overlayPtr(global.MaxFixRounds, project.MaxFixRounds)
 	merged.Extra = mergeRaw(global.Extra, project.Extra)

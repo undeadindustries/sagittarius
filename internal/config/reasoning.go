@@ -31,6 +31,38 @@ const (
 	ReasoningMechanismAnthropic ReasoningMechanism = "anthropic"
 )
 
+// ValidReasoningEffortLevels lists accepted reasoning effort values across
+// every supported model family. Used to validate config-level overrides
+// where a subagent slot may target any provider or model.
+var ValidReasoningEffortLevels = []string{
+	"none",
+	"minimal",
+	"low",
+	"medium",
+	"high",
+	"xhigh",
+	"max",
+}
+
+// SubagentReasoningEffortDefault is the explicit settings value that tells a
+// subagent slot to inherit its resolved model/provider reasoningEffort rather
+// than a parent scope or subagents.default.reasoningEffort fallback.
+const SubagentReasoningEffortDefault = "default"
+
+// IsValidReasoningEffort reports whether level is an accepted reasoning effort
+// level (case-insensitive, surrounding whitespace ignored).
+func IsValidReasoningEffort(level string) bool {
+	return slices.Contains(ValidReasoningEffortLevels, strings.ToLower(strings.TrimSpace(level)))
+}
+
+// IsValidSubagentReasoningEffort reports whether level is valid for a subagent
+// reasoningEffort slot: either SubagentReasoningEffortDefault ("default") or
+// one of ValidReasoningEffortLevels.
+func IsValidSubagentReasoningEffort(level string) bool {
+	norm := strings.ToLower(strings.TrimSpace(level))
+	return norm == SubagentReasoningEffortDefault || slices.Contains(ValidReasoningEffortLevels, norm)
+}
+
 // ReasoningProfile describes what a model family supports for reasoning.
 type ReasoningProfile struct {
 	Mechanism ReasoningMechanism
@@ -230,8 +262,8 @@ func ResolveReasoningRequest(settings *Settings, providerID, model, sessionOverr
 		return nil
 	}
 
-	if override := strings.TrimSpace(sessionOverride); override != "" {
-		return &ReasoningResolution{Effort: override, Enabled: true}
+	if override := strings.ToLower(strings.TrimSpace(sessionOverride)); override != "" && override != SubagentReasoningEffortDefault {
+		return clampReasoningOverride(settings, providerID, model, override)
 	}
 
 	inst := settings.ProviderInstance(providerID)
@@ -269,6 +301,108 @@ func ResolveReasoningRequest(settings *Settings, providerID, model, sessionOverr
 	}
 
 	return nil
+}
+
+// clampReasoningOverride adapts a model-agnostic override (such as a per-slot
+// subagent reasoningEffort) to what (providerID, model) actually supports so
+// cross-model/cross-provider routing never emits an unsupported effort value.
+func clampReasoningOverride(settings *Settings, providerID, model, override string) *ReasoningResolution {
+	efforts, _, mandatory, known := ModelReasoningOptions(settings, providerID, model)
+	wireFormat := resolveWireFormat(settings, providerID)
+
+	if !known {
+		if wireFormat == WireFormatGemini || wireFormat == WireFormatOpenAIResponses {
+			return nil
+		}
+		return &ReasoningResolution{Effort: override, Enabled: true}
+	}
+	if len(efforts) == 0 && !mandatory {
+		if inst := settings.ProviderInstance(providerID); inst != nil {
+			if mc, ok := lookupModelConfig(inst, model); ok && mc.ReasoningSupported != nil && !*mc.ReasoningSupported {
+				return nil
+			}
+		}
+		return &ReasoningResolution{Effort: override, Enabled: true}
+	}
+
+	if override == "none" || override == "off" {
+		if mandatory {
+			if lowest := lowestPositiveEffort(efforts); lowest != "" {
+				return &ReasoningResolution{Effort: lowest, Enabled: true}
+			}
+			return &ReasoningResolution{Enabled: true}
+		}
+		if wireFormat == WireFormatOpenAIResponses && len(efforts) > 0 && !slices.Contains(efforts, "none") {
+			return &ReasoningResolution{Effort: efforts[0], Enabled: true}
+		}
+		return &ReasoningResolution{Effort: override, Enabled: true}
+	}
+
+	if len(efforts) == 0 || slices.Contains(efforts, override) {
+		return &ReasoningResolution{Effort: override, Enabled: true}
+	}
+	if clamped := nearestPositiveEffort(efforts, override); clamped != "" {
+		return &ReasoningResolution{Effort: clamped, Enabled: true}
+	}
+	return &ReasoningResolution{Effort: override, Enabled: true}
+}
+
+func reasoningEffortRank(effort string) int {
+	switch strings.ToLower(strings.TrimSpace(effort)) {
+	case "minimal":
+		return 1
+	case "low":
+		return 2
+	case "medium":
+		return 3
+	case "high":
+		return 4
+	case "xhigh":
+		return 5
+	case "max":
+		return 6
+	default:
+		return 0
+	}
+}
+
+func lowestPositiveEffort(efforts []string) string {
+	best := ""
+	bestRank := 999
+	for _, e := range efforts {
+		r := reasoningEffortRank(e)
+		if r > 0 && r < bestRank {
+			best = e
+			bestRank = r
+		}
+	}
+	return best
+}
+
+func nearestPositiveEffort(efforts []string, target string) string {
+	reqRank := reasoningEffortRank(target)
+	if reqRank == 0 {
+		return ""
+	}
+	best := ""
+	bestRank := 0
+	bestDiff := 999
+	for _, cand := range efforts {
+		cRank := reasoningEffortRank(cand)
+		if cRank == 0 {
+			continue
+		}
+		diff := cRank - reqRank
+		if diff < 0 {
+			diff = -diff
+		}
+		if diff < bestDiff || (diff == bestDiff && cRank < bestRank) {
+			best = cand
+			bestRank = cRank
+			bestDiff = diff
+		}
+	}
+	return best
 }
 
 // ModelReasoningOptions returns the effort levels a model is known to accept,

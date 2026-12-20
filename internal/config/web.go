@@ -1,5 +1,9 @@
 package config
 
+import (
+	"strings"
+)
+
 // Resolvers for sagittarius.web.*, all with project-over-global precedence.
 //
 // Key resolution lives in the caller (internal/credentials owns that), so
@@ -64,6 +68,20 @@ func WebMaxFetchBytes(global, project *Settings, directWebFetch bool) int {
 		}
 	}
 	return fallback
+}
+
+// WebSearchBackendSetting resolves sagittarius.web.searchBackend with
+// project-over-global precedence, defaulting to WebSearchBackendAuto.
+func WebSearchBackendSetting(global, project *Settings) WebSearchBackend {
+	for _, s := range []*Settings{project, global} {
+		if s == nil || s.Sagittarius == nil || s.Sagittarius.Web == nil {
+			continue
+		}
+		if raw := strings.ToLower(strings.TrimSpace(s.Sagittarius.Web.SearchBackend)); IsValidWebSearchBackend(raw) {
+			return WebSearchBackend(raw)
+		}
+	}
+	return WebSearchBackendAuto
 }
 
 // WebUtilityModel resolves sagittarius.web.utilityModel, the Gemini model the

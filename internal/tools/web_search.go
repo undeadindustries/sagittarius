@@ -6,20 +6,37 @@ import (
 	"log/slog"
 	"strings"
 
+	"github.com/undeadindustries/sagittarius/internal/config"
 	"github.com/undeadindustries/sagittarius/internal/credentials"
 	"github.com/undeadindustries/sagittarius/internal/provider"
 	"github.com/undeadindustries/sagittarius/internal/web"
 )
 
-// newGoogleWebSearchTool implements the google_web_search tool using a cascade:
-// Gemini native grounding first, then the Brave Search API when a key is
-// configured, falling back to DuckDuckGo HTML search.
-func newGoogleWebSearchTool(client *provider.GeminiUtilityClient) *webSearchTool {
-	return &webSearchTool{utilityClient: client}
+// newGoogleWebSearchTool implements the google_web_search tool. Under
+// config.WebSearchBackendAuto (or empty) it cascades: Gemini native grounding
+// first, then the Brave Search API when a key is configured, falling back to
+// DuckDuckGo HTML search. An explicit backend forces that backend only.
+func newGoogleWebSearchTool(client *provider.GeminiUtilityClient, backend config.WebSearchBackend) *webSearchTool {
+	if !config.IsValidWebSearchBackend(string(backend)) {
+		backend = config.WebSearchBackendAuto
+	} else {
+		backend = config.WebSearchBackend(strings.ToLower(strings.TrimSpace(string(backend))))
+	}
+	return &webSearchTool{
+		utilityClient: client,
+		searchBackend: backend,
+	}
 }
 
 type webSearchTool struct {
 	utilityClient *provider.GeminiUtilityClient
+	searchBackend config.WebSearchBackend
+
+	// Test seams (nil uses production implementations).
+	geminiSearchFn func(context.Context, string) (string, error)
+	braveKeyFn     func(context.Context) (string, error)
+	braveSearchFn  func(context.Context, string, string) ([]web.SearchResult, error)
+	ddgSearchFn    func(context.Context, string) ([]web.SearchResult, error)
 }
 
 func (w *webSearchTool) Name() string {
@@ -65,44 +82,109 @@ func (w *webSearchTool) Execute(ctx context.Context, args map[string]interface{}
 	}
 	query = strings.TrimSpace(query)
 
-	// 1. Gemini native grounding backend (best quality with citations)
-	if w.utilityClient != nil {
-		text, meta, err := w.utilityClient.Search(ctx, query)
+	backend := w.searchBackend
+	if backend == "" {
+		backend = config.WebSearchBackendAuto
+	}
+
+	switch backend {
+	case config.WebSearchBackendGemini:
+		if !w.hasGeminiSearch() {
+			return map[string]interface{}{
+				"results": "Error performing web search: gemini backend selected (sagittarius.web.searchBackend=gemini), but Gemini grounding is unavailable (configure a Gemini API key, Vertex AI, or Gemini Enterprise with webGrounding)",
+			}, nil
+		}
+		return w.runGeminiSearch(ctx, query), nil
+
+	case config.WebSearchBackendBrave:
+		res, err := w.runBraveSearch(ctx, query)
 		if err != nil {
 			return map[string]interface{}{
 				"results": fmt.Sprintf("Error performing web search: %v", err),
 			}, nil
 		}
-		formatted := web.FormatSearchResult(query, text, meta)
-		return map[string]interface{}{
-			"results": formatted,
-		}, nil
-	}
+		return res, nil
 
-	// 2. Brave Search API (BRAVE_API_KEY, or a key stored via /settings)
-	braveKey, err := resolveBraveAPIKey(ctx)
-	if err != nil {
-		slog.Debug("web search: brave key lookup failed", "error", err)
-	}
-	if braveKey != "" {
-		hits, err := web.SearchBrave(ctx, query, braveKey)
-		if err == nil {
-			return map[string]interface{}{
-				"results": web.FormatOrganicResults(query, "Brave Search", hits),
-			}, nil
+	case config.WebSearchBackendDuckDuckGo:
+		return w.runDDGSearch(ctx, query), nil
+
+	default:
+		// Auto cascade: Gemini -> Brave -> DuckDuckGo.
+		if w.hasGeminiSearch() {
+			return w.runGeminiSearch(ctx, query), nil
 		}
-		slog.Debug("web search: brave search failed, falling back to duckduckgo", "error", err)
+		if res, err := w.runBraveSearch(ctx, query); err == nil {
+			return res, nil
+		} else {
+			slog.Debug("web search: brave backend unavailable, falling back to duckduckgo", "error", err)
+		}
+		return w.runDDGSearch(ctx, query), nil
 	}
+}
 
-	// 3. DuckDuckGo HTML fallback
-	hits, err := web.SearchDuckDuckGo(ctx, query)
+func (w *webSearchTool) hasGeminiSearch() bool {
+	return w.geminiSearchFn != nil || w.utilityClient != nil
+}
+
+func (w *webSearchTool) runGeminiSearch(ctx context.Context, query string) map[string]interface{} {
+	if w.geminiSearchFn != nil {
+		formatted, err := w.geminiSearchFn(ctx, query)
+		if err != nil {
+			return map[string]interface{}{
+				"results": fmt.Sprintf("Error performing web search: %v", err),
+			}
+		}
+		return map[string]interface{}{"results": formatted}
+	}
+	text, meta, err := w.utilityClient.Search(ctx, query)
 	if err != nil {
 		return map[string]interface{}{
 			"results": fmt.Sprintf("Error performing web search: %v", err),
-		}, nil
+		}
 	}
+	return map[string]interface{}{
+		"results": web.FormatSearchResult(query, text, meta),
+	}
+}
 
+func (w *webSearchTool) runBraveSearch(ctx context.Context, query string) (map[string]interface{}, error) {
+	keyFn := resolveBraveAPIKey
+	if w.braveKeyFn != nil {
+		keyFn = w.braveKeyFn
+	}
+	braveKey, err := keyFn(ctx)
+	if err != nil {
+		slog.Debug("web search: brave key lookup failed", "error", err)
+		return nil, fmt.Errorf("brave search API key lookup failed: %w", err)
+	}
+	if strings.TrimSpace(braveKey) == "" {
+		return nil, fmt.Errorf("brave search selected (sagittarius.web.searchBackend=brave), but no Brave API key is configured (set BRAVE_API_KEY or store it via /settings)")
+	}
+	searchFn := web.SearchBrave
+	if w.braveSearchFn != nil {
+		searchFn = w.braveSearchFn
+	}
+	hits, err := searchFn(ctx, query, braveKey)
+	if err != nil {
+		return nil, err
+	}
+	return map[string]interface{}{
+		"results": web.FormatOrganicResults(query, "Brave Search", hits),
+	}, nil
+}
+
+func (w *webSearchTool) runDDGSearch(ctx context.Context, query string) map[string]interface{} {
+	searchFn := web.SearchDuckDuckGo
+	if w.ddgSearchFn != nil {
+		searchFn = w.ddgSearchFn
+	}
+	hits, err := searchFn(ctx, query)
+	if err != nil {
+		return map[string]interface{}{
+			"results": fmt.Sprintf("Error performing web search: %v", err),
+		}
+	}
 	return map[string]interface{}{
 		"results": web.FormatOrganicResults(query, "DuckDuckGo", hits),
-	}, nil
+	}
 }

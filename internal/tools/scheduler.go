@@ -565,10 +565,20 @@ func delegationPromptProblem(calls []provider.ToolCall) string {
 // delegationPlaceholderRE matches a prompt that is nothing but a placeholder.
 var delegationPlaceholderRE = regexp.MustCompile(`^(todo|tbd|task\s*\d+)$`)
 
-// delegationTemplateRE matches an unexpanded template marker: two or more
-// words inside angle or curly brackets. One-word forms (<div>, {id}) are
-// common in real text and stay legal.
-var delegationTemplateRE = regexp.MustCompile(`<[A-Za-z][A-Za-z0-9]*(?:[ _-][A-Za-z0-9]+)+>|\{[A-Za-z][A-Za-z0-9]*(?:[ _-][A-Za-z0-9]+)+\}`)
+// delegationTemplateRE matches unexpanded template markers in prose:
+//   - multi-word space-separated markers: {module name}, <file path>, <insert schema here>
+//   - explicit uppercase placeholder sentinels: {TODO_...}, {TBD_...}, {FIXME_...},
+//     {YOUR_...}, {REPLACE_...}, {PLACEHOLDER_...} (and angle-bracket equivalents)
+//
+// Ordinary {snake_case} / {kebab-case} identifiers (REST route params like
+// /api/workflows/{workflow_id}, Python f-strings like http://{host}:{bound_port},
+// and /api/todos/{todo_id}) stay legal without backticks.
+var delegationTemplateRE = regexp.MustCompile(
+	`<[A-Za-z][A-Za-z0-9]*(?: +[A-Za-z0-9]+)+>` +
+		`|\{[A-Za-z][A-Za-z0-9]*(?: +[A-Za-z0-9]+)+\}` +
+		`|<(?:TODO|TBD|FIXME|YOUR|REPLACE|PLACEHOLDER)(?:[ _-][A-Za-z0-9]+)*>` +
+		`|\{(?:TODO|TBD|FIXME|YOUR|REPLACE|PLACEHOLDER)(?:[ _-][A-Za-z0-9]+)*\}`,
+)
 
 // inlineCodeSpanRE matches a single-line inline code span.
 var inlineCodeSpanRE = regexp.MustCompile("`[^`\n]+`")

@@ -57,6 +57,14 @@ const emptySummaryNudge = "Your last reply was empty. In a few sentences, summar
 // nonexistent work.
 const emptyCodingContinueNudge = "Your last reply was empty and you have not written any files yet. Continue executing your assigned task and write the required files inside your write lease, or report the blocker starting with OUTCOME: failed: <reason>."
 
+// emptyParentContinueNudge nudges a solo parent runner whose last reply
+// produced only internal reasoning or empty output before completing its task.
+const emptyParentContinueNudge = "Your last turn produced no visible text or tool calls (only internal reasoning or an empty response). Continue executing the requested task — call tools if work remains — or provide your final text response."
+
+// emptyReasoningReplyMsg ends a turn when a model repeatedly produces only
+// internal reasoning without any visible response or tool calls.
+const emptyReasoningReplyMsg = "The model produced internal reasoning but returned no visible response or tool calls after retrying."
+
 // emptySummaryNotice ends a turn whose model stayed silent even after the
 // nudge. The work is done, so this is information, not an error.
 const emptySummaryNotice = "The model finished without a summary. The tool results above show what it did."
@@ -210,6 +218,10 @@ type RunnerConfig struct {
 	// base prompt (and skips the mode suffix). Used by the goal evaluator so
 	// the judge gets its own stance instead of the ask-mode worker persona.
 	SystemPromptOverride string
+	// ReasoningEffortOverride, when non-empty, overrides the resolved
+	// reasoning effort level for every turn on this runner without mutating
+	// shared settings (used for per-subagent-slot reasoningEffort overrides).
+	ReasoningEffortOverride string
 	// MaxToolRoundsOverride, when non-nil, replaces the global max-tool-rounds
 	// setting for this runner only.
 	MaxToolRoundsOverride *int
@@ -454,6 +466,7 @@ type Runner struct {
 	hookSkipWarned sync.Map
 
 	systemPromptOverride     string
+	reasoningEffortOverride  string
 	maxToolRoundsOverride    *int
 	roundCapWrapUpPrompt     string
 	evaluatorSelfJudgeWarned sync.Once
@@ -670,56 +683,57 @@ func NewRunner(cfg RunnerConfig) (*Runner, error) {
 	}
 
 	runner := &Runner{
-		runtime:               cfg.Runtime,
-		gen:                   cfg.Generator,
-		model:                 cfg.Model,
-		providerDefaultModel:  providerDefault,
-		modelPinned:           cfg.ModelPinned,
-		toolsDisabled:         toolsDisabled,
-		settings:              cfg.Settings,
-		modeState:             modes.NewState(cfg.InitialMode),
-		memory:                memory,
-		approval:              mode,
-		initialApproval:       mode,
-		interactive:           cfg.Interactive,
-		workDir:               ws.Root(),
-		workspace:             ws,
-		spillDir:              cfg.SpillDir,
-		registry:              registry,
-		ctxMgr:                cfg.ContextManager,
-		state:                 StateIdle,
-		sessionRecorder:       cfg.SessionRecorder,
-		history:               history,
-		metrics:               newSessionMetrics(),
-		projectBoundary:       cfg.ProjectBoundary,
-		snap:                  cfg.Snapshotter,
-		editStats:             make(map[string]int),
-		nudgedPaths:           make(map[string]bool),
-		repoLocalGrants:       make(map[string]bool),
-		subagentAttempts:      make(map[string]int),
-		subagentCancels:       make(map[string]context.CancelCauseFunc),
-		shellStdins:           make(map[string]*tools.PTYStdin),
-		goplsHintPending:      needsGoplsHintWithHost(cfg.Settings, ws.Root(), ws.Host()),
-		loadedMemoryFiles:     memoryFiles,
-		initialSessionGrants:  cfg.InitialSessionGrants,
-		verboseLog:            newVerboseLog(cfg.VerboseLog),
-		livenessRelease:       cfg.LivenessRelease,
-		livenessDir:           cfg.LivenessDir,
-		livenessKey:           cfg.LivenessKey,
-		hooksRegistry:         cfg.HooksRegistry,
-		systemPromptOverride:  cfg.SystemPromptOverride,
-		maxToolRoundsOverride: cfg.MaxToolRoundsOverride,
-		roundCapWrapUpPrompt:  cfg.RoundCapWrapUpPrompt,
-		writeLease:            cfg.WriteLease,
-		agentID:               cfg.AgentID,
-		fileState:             cfg.FileState,
-		subagentCharter:       cfg.SubagentCharter,
-		sideQuestion:          cfg.SideQuestion,
-		autoDenyConfirmations: cfg.AutoDenyConfirmations,
-		isolated:              cfg.Isolated,
-		env:                   cfg.Environment,
-		newSubagentGenerator:  cfg.SubagentGenerator,
-		loadCustomPrompt:      loadStoredCustomPrompt,
+		runtime:                 cfg.Runtime,
+		gen:                     cfg.Generator,
+		model:                   cfg.Model,
+		providerDefaultModel:    providerDefault,
+		modelPinned:             cfg.ModelPinned,
+		toolsDisabled:           toolsDisabled,
+		settings:                cfg.Settings,
+		modeState:               modes.NewState(cfg.InitialMode),
+		memory:                  memory,
+		approval:                mode,
+		initialApproval:         mode,
+		interactive:             cfg.Interactive,
+		workDir:                 ws.Root(),
+		workspace:               ws,
+		spillDir:                cfg.SpillDir,
+		registry:                registry,
+		ctxMgr:                  cfg.ContextManager,
+		state:                   StateIdle,
+		sessionRecorder:         cfg.SessionRecorder,
+		history:                 history,
+		metrics:                 newSessionMetrics(),
+		projectBoundary:         cfg.ProjectBoundary,
+		snap:                    cfg.Snapshotter,
+		editStats:               make(map[string]int),
+		nudgedPaths:             make(map[string]bool),
+		repoLocalGrants:         make(map[string]bool),
+		subagentAttempts:        make(map[string]int),
+		subagentCancels:         make(map[string]context.CancelCauseFunc),
+		shellStdins:             make(map[string]*tools.PTYStdin),
+		goplsHintPending:        needsGoplsHintWithHost(cfg.Settings, ws.Root(), ws.Host()),
+		loadedMemoryFiles:       memoryFiles,
+		initialSessionGrants:    cfg.InitialSessionGrants,
+		verboseLog:              newVerboseLog(cfg.VerboseLog),
+		livenessRelease:         cfg.LivenessRelease,
+		livenessDir:             cfg.LivenessDir,
+		livenessKey:             cfg.LivenessKey,
+		hooksRegistry:           cfg.HooksRegistry,
+		systemPromptOverride:    cfg.SystemPromptOverride,
+		reasoningEffortOverride: strings.TrimSpace(cfg.ReasoningEffortOverride),
+		maxToolRoundsOverride:   cfg.MaxToolRoundsOverride,
+		roundCapWrapUpPrompt:    cfg.RoundCapWrapUpPrompt,
+		writeLease:              cfg.WriteLease,
+		agentID:                 cfg.AgentID,
+		fileState:               cfg.FileState,
+		subagentCharter:         cfg.SubagentCharter,
+		sideQuestion:            cfg.SideQuestion,
+		autoDenyConfirmations:   cfg.AutoDenyConfirmations,
+		isolated:                cfg.Isolated,
+		env:                     cfg.Environment,
+		newSubagentGenerator:    cfg.SubagentGenerator,
+		loadCustomPrompt:        loadStoredCustomPrompt,
 	}
 	if runner.agentID == "" {
 		runner.agentID = parentAgentID
@@ -1535,32 +1549,43 @@ func (r *Runner) RunHeadless(ctx context.Context, prompt string, out io.Writer) 
 		return err
 	}
 
+	var runErr error
 	for ev := range events {
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		default:
+		if ctx.Err() != nil {
+			if runErr == nil {
+				runErr = ctx.Err()
+			}
+			// Keep draining until runAgentLoop exits and closes events so
+			// SetOutcome and interrupted tool-response writes finish before
+			// callers export ATIF or close the session.
+			continue
 		}
 
 		switch ev.Type {
 		case ui.StreamTextDelta:
-			if _, err := io.WriteString(out, ev.Text); err != nil {
-				return fmt.Errorf("write headless output: %w", err)
+			if _, err := io.WriteString(out, ev.Text); err != nil && runErr == nil {
+				runErr = fmt.Errorf("write headless output: %w", err)
 			}
 		case ui.StreamError:
-			if ev.Err != nil {
-				return ev.Err
+			if runErr == nil {
+				switch {
+				case ev.Err != nil:
+					runErr = ev.Err
+				case ev.Text != "":
+					runErr = fmt.Errorf("%s", ev.Text)
+				default:
+					runErr = fmt.Errorf("stream error")
+				}
 			}
-			if ev.Text != "" {
-				return fmt.Errorf("%s", ev.Text)
-			}
-			return fmt.Errorf("stream error")
 		case ui.StreamDone:
 			// Continue draining until runAgentLoop's defer clears turnActive,
 			// flushes session outcome metadata, and closes events.
 		}
 	}
-	return nil
+	if runErr == nil && ctx.Err() != nil {
+		return ctx.Err()
+	}
+	return runErr
 }
 
 // runAgentLoop drives one turn to completion. userInput is this turn's prompt,
@@ -1619,8 +1644,10 @@ func (r *Runner) runAgentLoop(ctx context.Context, userInput string, out chan<- 
 	overflowRetried := false
 	// toolsRan marks that this turn already did tool work, so an empty reply
 	// afterwards is a model with nothing left to say, not an overflowed
-	// request. emptyNudged limits the follow-up summary request to one.
-	toolsRan, emptyNudged := false, false
+	// request. wroteInTurn tracks per-turn workspace mutations for solo parents.
+	// emptyNudged limits the follow-up empty-reply nudge to one.
+	toolsRan, wroteInTurn := false, false
+	emptyNudged, emptyNudgedFromReasoning := false, false
 	// True while the next round is the suppressed retry after a budget cut. It
 	// disables the budget for exactly that round, so a cut can never be
 	// followed immediately by another; a normal round clears it again.
@@ -1780,6 +1807,8 @@ outerLoop:
 				outTok := 0
 				if modelText != "" {
 					outTok = contextmgmt.EstimateTokens([]provider.Part{{Text: modelText}})
+				} else if res.Reasoning != "" {
+					outTok = contextmgmt.EstimateTokens([]provider.Part{{Text: res.Reasoning}})
 				}
 				r.metrics.recordTurnUsage(uKey, provider.Usage{InputTokens: inTok, OutputTokens: outTok})
 			}
@@ -1810,6 +1839,8 @@ outerLoop:
 				inTok = estimateMessageTokens(req.Messages)
 				if modelText != "" {
 					outTok = contextmgmt.EstimateTokens([]provider.Part{{Text: modelText}})
+				} else if res.Reasoning != "" {
+					outTok = contextmgmt.EstimateTokens([]provider.Part{{Text: res.Reasoning}})
 				}
 			}
 			roundTelemReasoning := ""
@@ -1886,31 +1917,94 @@ outerLoop:
 						}
 						continue
 					}
-					if !hadReasoning {
+					if r.isSubagent() {
+						if !hadReasoning {
+							switch {
+							case !toolsRan && res.FinishReason != "":
+								// FinishNotice already named the stop.
+							case !toolsRan && !emptyNudged:
+								turnOutcome = session.OutcomeError
+								out <- ui.StreamEvent{Type: ui.StreamError, Text: emptyModelReplyMsg}
+								r.setState(StateDone)
+								out <- ui.StreamEvent{Type: ui.StreamDone}
+								return
+							case !emptyNudged && ctx.Err() == nil:
+								emptyNudged = true
+								r.historyMu.Lock()
+								r.history = append(r.history, provider.Message{
+									Role:  provider.RoleUser,
+									Parts: []provider.Part{{Text: emptySummaryNudge}},
+								})
+								r.historyMu.Unlock()
+								if r.sessionRecorder != nil {
+									r.sessionRecorder.RecordHarnessMessage(emptySummaryNudge)
+								}
+								continue
+							default:
+								out <- ui.StreamEvent{Type: ui.StreamInfo, Text: emptySummaryNotice}
+							}
+						}
+					} else {
 						switch {
-						case !toolsRan && res.FinishReason != "":
-							// FinishNotice already named the stop. The context-window
-							// line is a guess for a silent 200, and it is wrong when
-							// the provider said the reply was malformed or filtered.
-						case !toolsRan && !emptyNudged:
+						case res.FinishReason != "":
+							if toolsRan && !hadReasoning {
+								if !emptyNudged && ctx.Err() == nil {
+									emptyNudged = true
+									r.historyMu.Lock()
+									r.history = append(r.history, provider.Message{
+										Role:  provider.RoleUser,
+										Parts: []provider.Part{{Text: emptySummaryNudge}},
+									})
+									r.historyMu.Unlock()
+									if r.sessionRecorder != nil {
+										r.sessionRecorder.RecordHarnessMessage(emptySummaryNudge)
+									}
+									continue
+								}
+								out <- ui.StreamEvent{Type: ui.StreamInfo, Text: emptySummaryNotice}
+							}
+						case !toolsRan && !hadReasoning && !emptyNudged:
+							turnOutcome = session.OutcomeError
 							out <- ui.StreamEvent{Type: ui.StreamError, Text: emptyModelReplyMsg}
 							r.setState(StateDone)
 							out <- ui.StreamEvent{Type: ui.StreamDone}
 							return
 						case !emptyNudged && ctx.Err() == nil:
 							emptyNudged = true
+							nudge := emptySummaryNudge
+							if hadReasoning {
+								emptyNudgedFromReasoning = true
+								mode := r.InteractionMode()
+								writesAllowed := (mode == modes.ModeAgent || mode == modes.ModeDebug) && r.readOnlyPolicy() == tools.PolicyNone
+								if !toolsRan || (writesAllowed && !wroteInTurn) {
+									nudge = emptyParentContinueNudge
+								}
+							}
 							r.historyMu.Lock()
 							r.history = append(r.history, provider.Message{
 								Role:  provider.RoleUser,
-								Parts: []provider.Part{{Text: emptySummaryNudge}},
+								Parts: []provider.Part{{Text: nudge}},
 							})
 							r.historyMu.Unlock()
 							if r.sessionRecorder != nil {
-								r.sessionRecorder.RecordHarnessMessage(emptySummaryNudge)
+								r.sessionRecorder.RecordHarnessMessage(nudge)
 							}
 							continue
 						default:
-							out <- ui.StreamEvent{Type: ui.StreamInfo, Text: emptySummaryNotice}
+							if ctx.Err() != nil {
+								turnOutcome = session.OutcomeCanceled
+								emit(ui.StreamEvent{Type: ui.StreamError, Err: ctx.Err()})
+								r.setState(StateDone)
+								return
+							} else if !toolsRan || ((emptyNudgedFromReasoning || hadReasoning) && !wroteInTurn) {
+								turnOutcome = session.OutcomeError
+								out <- ui.StreamEvent{Type: ui.StreamError, Text: emptyReasoningReplyMsg}
+								r.setState(StateDone)
+								out <- ui.StreamEvent{Type: ui.StreamDone}
+								return
+							} else {
+								out <- ui.StreamEvent{Type: ui.StreamInfo, Text: emptySummaryNotice}
+							}
 						}
 					}
 				}
@@ -1954,6 +2048,9 @@ outerLoop:
 			r.metrics.recordTools(len(toolCalls), countToolFailures(responses))
 			r.appendFunctionResponses(responses)
 			toolsRan = true
+			if containsSuccessfulWrite(responses) || containsSuccessfulCodeTaskWrite(responses) {
+				wroteInTurn = true
+			}
 			if id, findings := needsChangesBatch(responses); id != "" {
 				pendingBatchID, pendingBatchFindings = id, findings
 				batchReminded = false
@@ -2543,7 +2640,7 @@ func (r *Runner) buildGenerateRequest() *provider.GenerateRequest {
 	// Resolve adaptive/fixed reasoning defaults per round so a mid-session
 	// model or /reasoning change takes effect on the very next request; see
 	// config.ResolveReasoningRequest for the precedence order.
-	if resolution := config.ResolveReasoningRequest(settings, providerID, model, ""); resolution != nil {
+	if resolution := config.ResolveReasoningRequest(settings, providerID, model, r.reasoningEffortOverride); resolution != nil {
 		req.Reasoning = &provider.ReasoningRequest{Effort: resolution.Effort, Enabled: resolution.Enabled}
 	}
 	// Ask for readable reasoning text whenever reasoning is actually enabled for
@@ -3797,6 +3894,12 @@ func (r *Runner) appendModelMessageWithReasoning(
 		parts = append(parts, provider.Part{FunctionCall: &callCopy})
 	}
 	if len(parts) == 0 {
+		// Preserve round telemetry (tokens, reasoning count, latency, cost) in
+		// the session recorder even when nothing replayable goes into r.history
+		// (e.g. reasoning-only turn with KeepReasoningHistory == false).
+		if r.sessionRecorder != nil && len(telemetry) > 0 && telemetry[0] != nil {
+			r.sessionRecorder.RecordModelMessage(text, toolCalls, telemetry...)
+		}
 		return
 	}
 	r.historyMu.Lock()
@@ -3845,6 +3948,12 @@ func (r *Runner) appendModelParts(
 	telemetry ...*session.RoundTelemetry,
 ) {
 	if len(parts) == 0 {
+		// Preserve round telemetry (tokens, reasoning count, latency, cost) in
+		// the session recorder even when nothing replayable goes into r.history
+		// (e.g. reasoning-only turn with KeepReasoningHistory == false).
+		if r.sessionRecorder != nil && len(telemetry) > 0 && telemetry[0] != nil {
+			r.sessionRecorder.RecordModelMessage(text, toolCalls, telemetry...)
+		}
 		return
 	}
 	r.historyMu.Lock()
@@ -4266,6 +4375,23 @@ func containsSuccessfulWrite(responses []provider.FunctionResponse) bool {
 			continue
 		}
 		if _, failed := responses[i].Response["error"]; !failed {
+			return true
+		}
+	}
+	return false
+}
+
+// containsSuccessfulCodeTaskWrite reports whether any code_task response
+// recorded modified files in the workspace.
+func containsSuccessfulCodeTaskWrite(responses []provider.FunctionResponse) bool {
+	for i := range responses {
+		if responses[i].Name != tools.CodeTaskToolName {
+			continue
+		}
+		if _, failed := responses[i].Response["error"]; failed {
+			continue
+		}
+		if len(stringList(responses[i].Response["files_changed"])) > 0 {
 			return true
 		}
 	}

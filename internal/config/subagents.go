@@ -270,7 +270,7 @@ func ClearSubagentOverride(s *Settings, slot string) {
 	}
 	cls.Provider = ""
 	cls.Model = ""
-	if cls.Enabled == nil && cls.MaxToolRounds == nil && cls.MaxFixRounds == nil && len(cls.Extra) == 0 {
+	if cls.Enabled == nil && cls.ReasoningEffort == "" && cls.MaxToolRounds == nil && cls.MaxFixRounds == nil && len(cls.Extra) == 0 {
 		switch SubagentClass(slot) {
 		case SubagentResearch:
 			s.Sagittarius.Subagents.Research = nil
@@ -383,6 +383,31 @@ func DefaultSubagentMaxToolRounds(class SubagentClass) int {
 	default:
 		return DefaultResearchSubagentMaxToolRounds
 	}
+}
+
+// ResolveSubagentReasoningEffort returns the explicit reasoningEffort override
+// for class (`sagittarius.subagents.<class>.reasoningEffort`), falling back to
+// `sagittarius.subagents.default.reasoningEffort`, or "" when unset so the
+// child inherits its resolved model/provider default. An explicit "default" on
+// a class slot stops fallback to subagents.default.reasoningEffort and returns
+// "" so project scope can override a global pin back to the model default.
+func ResolveSubagentReasoningEffort(class SubagentClass, s *SagittariusSettings) string {
+	if s == nil || s.Subagents == nil {
+		return ""
+	}
+	if cls := subagentClass(s.Subagents, class); cls != nil {
+		if eff := strings.ToLower(strings.TrimSpace(cls.ReasoningEffort)); eff != "" {
+			if eff == SubagentReasoningEffortDefault {
+				return ""
+			}
+			return eff
+		}
+	}
+	eff := strings.ToLower(strings.TrimSpace(s.Subagents.Default.ReasoningEffort))
+	if eff == SubagentReasoningEffortDefault {
+		return ""
+	}
+	return eff
 }
 
 // ResolveSubagentMaxToolRounds resolves the effective tool-round cap for a

@@ -206,10 +206,42 @@ type SagittariusUpdateConfig struct {
 	Extra     map[string]json.RawMessage `json:",embed"`
 }
 
+// WebSearchBackend selects the backend used by google_web_search.
+type WebSearchBackend string
+
+const (
+	// WebSearchBackendAuto cascades Gemini grounding -> Brave Search -> DuckDuckGo.
+	WebSearchBackendAuto WebSearchBackend = "auto"
+	// WebSearchBackendGemini requires Gemini web grounding without falling back.
+	WebSearchBackendGemini WebSearchBackend = "gemini"
+	// WebSearchBackendBrave forces the Brave Search API without falling back.
+	WebSearchBackendBrave WebSearchBackend = "brave"
+	// WebSearchBackendDuckDuckGo forces DuckDuckGo HTML search without keys.
+	WebSearchBackendDuckDuckGo WebSearchBackend = "duckduckgo"
+)
+
+// ValidWebSearchBackends lists valid sagittarius.web.searchBackend values.
+var ValidWebSearchBackends = []string{
+	string(WebSearchBackendAuto),
+	string(WebSearchBackendGemini),
+	string(WebSearchBackendBrave),
+	string(WebSearchBackendDuckDuckGo),
+}
+
+// IsValidWebSearchBackend reports whether v names a supported search backend.
+func IsValidWebSearchBackend(v string) bool {
+	switch WebSearchBackend(strings.ToLower(strings.TrimSpace(v))) {
+	case WebSearchBackendAuto, WebSearchBackendGemini, WebSearchBackendBrave, WebSearchBackendDuckDuckGo:
+		return true
+	}
+	return false
+}
+
 // SagittariusWebConfig configures the built-in google_web_search and web_fetch tools.
 // Pointers distinguish unset from explicit values.
 type SagittariusWebConfig struct {
 	SearchEnabled  *bool  `json:"searchEnabled,omitzero"`
+	SearchBackend  string `json:"searchBackend,omitempty"`
 	FetchEnabled   *bool  `json:"fetchEnabled,omitzero"`
 	DirectWebFetch *bool  `json:"directWebFetch,omitzero"`
 	UtilityModel   string `json:"utilityModel,omitempty"`
@@ -525,9 +557,10 @@ type SagittariusSubagents struct {
 // reviewer). Provider qualifies Model the same way SagittariusModeConfig does:
 // the pair is written together by the picker and resolved together at launch.
 type SagittariusSubagentClass struct {
-	Enabled  *bool  `json:"enabled,omitzero"`
-	Provider string `json:"provider,omitempty"`
-	Model    string `json:"model,omitempty"`
+	Enabled         *bool  `json:"enabled,omitzero"`
+	Provider        string `json:"provider,omitempty"`
+	Model           string `json:"model,omitempty"`
+	ReasoningEffort string `json:"reasoningEffort,omitempty"`
 	// MaxToolRounds overrides the tool-round cap for this subagent class. Nil
 	// falls back to Subagents.MaxToolRounds, then the class default. 0 means
 	// unlimited.
@@ -541,16 +574,17 @@ type SagittariusSubagentClass struct {
 
 // SagittariusSubagentConfig configures one subagent's model override.
 type SagittariusSubagentConfig struct {
-	Provider string                     `json:"provider,omitempty"`
-	Model    string                     `json:"model,omitempty"`
-	Extra    map[string]json.RawMessage `json:",embed"`
+	Provider        string                     `json:"provider,omitempty"`
+	Model           string                     `json:"model,omitempty"`
+	ReasoningEffort string                     `json:"reasoningEffort,omitempty"`
+	Extra           map[string]json.RawMessage `json:",embed"`
 }
 
-// IsZero reports whether the subagent override has no provider, model, or
-// unknown keys so omitzero skips empty Default blocks even when Extra is an
-// initialized empty map.
+// IsZero reports whether the subagent override has no provider, model,
+// reasoningEffort, or unknown keys so omitzero skips empty Default blocks even
+// when Extra is an initialized empty map.
 func (c SagittariusSubagentConfig) IsZero() bool {
-	return c.Provider == "" && c.Model == "" && len(c.Extra) == 0
+	return c.Provider == "" && c.Model == "" && c.ReasoningEffort == "" && len(c.Extra) == 0
 }
 
 var validInteractionModes = map[string]struct{}{
@@ -625,9 +659,20 @@ func ValidateSagittariusSettings(s *SagittariusSettings) error {
 			{"coding", s.Subagents.Coding},
 			{"reviewer", s.Subagents.Reviewer},
 		} {
-			if entry.cls != nil && entry.cls.MaxToolRounds != nil && *entry.cls.MaxToolRounds < 0 {
+			if entry.cls == nil {
+				continue
+			}
+			if entry.cls.MaxToolRounds != nil && *entry.cls.MaxToolRounds < 0 {
 				return fmt.Errorf("sagittarius.subagents.%s.maxToolRounds must be >= 0 (0 = unlimited), got %d", entry.name, *entry.cls.MaxToolRounds)
 			}
+			if eff := strings.TrimSpace(entry.cls.ReasoningEffort); eff != "" && !IsValidSubagentReasoningEffort(eff) {
+				return fmt.Errorf("sagittarius.subagents.%s.reasoningEffort %q: want %s or one of %s",
+					entry.name, eff, SubagentReasoningEffortDefault, strings.Join(ValidReasoningEffortLevels, ", "))
+			}
+		}
+		if eff := strings.TrimSpace(s.Subagents.Default.ReasoningEffort); eff != "" && !IsValidSubagentReasoningEffort(eff) {
+			return fmt.Errorf("sagittarius.subagents.default.reasoningEffort %q: want %s or one of %s",
+				eff, SubagentReasoningEffortDefault, strings.Join(ValidReasoningEffortLevels, ", "))
 		}
 	}
 	if s.Subagents != nil && s.Subagents.MaxConcurrent != nil &&
@@ -642,6 +687,11 @@ func ValidateSagittariusSettings(s *SagittariusSettings) error {
 	}
 	if s.Memory != nil && s.Memory.MaxRunes != nil && *s.Memory.MaxRunes < 0 {
 		return fmt.Errorf("sagittarius.memory.maxRunes must be >= 0 (0 = unlimited), got %d", *s.Memory.MaxRunes)
+	}
+	if s.Web != nil {
+		if sb := strings.TrimSpace(s.Web.SearchBackend); sb != "" && !IsValidWebSearchBackend(sb) {
+			return fmt.Errorf("sagittarius.web.searchBackend %q: want auto, gemini, brave, or duckduckgo", sb)
+		}
 	}
 	return nil
 }

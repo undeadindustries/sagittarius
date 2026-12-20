@@ -369,6 +369,18 @@
     "defaultValue": "true"
   },
   {
+    "key": "sagittarius.web.searchBackend",
+    "label": "Web search backend",
+    "kind": "enum",
+    "defaultValue": "auto",
+    "choices": [
+      "auto",
+      "gemini",
+      "brave",
+      "duckduckgo"
+    ]
+  },
+  {
     "key": "sagittarius.web.fetchEnabled",
     "label": "Web fetch (web_fetch)",
     "kind": "bool",
@@ -424,6 +436,70 @@
     "label": "Batch review fix rounds",
     "kind": "int",
     "defaultValue": "1"
+  },
+  {
+    "key": "sagittarius.subagents.default.reasoningEffort",
+    "label": "Default subagent reasoning effort",
+    "kind": "enum",
+    "defaultValue": "default",
+    "choices": [
+      "default",
+      "none",
+      "minimal",
+      "low",
+      "medium",
+      "high",
+      "xhigh",
+      "max"
+    ]
+  },
+  {
+    "key": "sagittarius.subagents.research.reasoningEffort",
+    "label": "Research subagent reasoning effort",
+    "kind": "enum",
+    "defaultValue": "default",
+    "choices": [
+      "default",
+      "none",
+      "minimal",
+      "low",
+      "medium",
+      "high",
+      "xhigh",
+      "max"
+    ]
+  },
+  {
+    "key": "sagittarius.subagents.coding.reasoningEffort",
+    "label": "Coding subagent reasoning effort",
+    "kind": "enum",
+    "defaultValue": "default",
+    "choices": [
+      "default",
+      "none",
+      "minimal",
+      "low",
+      "medium",
+      "high",
+      "xhigh",
+      "max"
+    ]
+  },
+  {
+    "key": "sagittarius.subagents.reviewer.reasoningEffort",
+    "label": "Batch reviewer reasoning effort",
+    "kind": "enum",
+    "defaultValue": "default",
+    "choices": [
+      "default",
+      "none",
+      "minimal",
+      "low",
+      "medium",
+      "high",
+      "xhigh",
+      "max"
+    ]
   },
   {
     "key": "sagittarius.subagents.maxAttempts",

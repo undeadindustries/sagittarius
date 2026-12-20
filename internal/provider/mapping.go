@@ -262,7 +262,7 @@ func applyReasoningToThinkingConfig(tc *genai.ThinkingConfig, reasoning *Reasoni
 			tc.ThinkingLevel = ""
 		case "none", "off":
 			tc.ThinkingLevel = lowestGeminiThinkingLevel(model)
-		case "minimal", "low", "medium", "high", "xhigh":
+		case "minimal", "low", "medium", "high", "xhigh", "max":
 			tc.ThinkingLevel = clampGeminiThinkingLevel(model, effort)
 		default:
 			if level, ok := geminiThinkingLevel(effort); ok {
@@ -279,7 +279,7 @@ func applyReasoningToThinkingConfig(tc *genai.ThinkingConfig, reasoning *Reasoni
 	case "none", "off":
 		budget := int32(0)
 		tc.ThinkingBudget = &budget
-	case "minimal", "low", "medium", "high":
+	case "minimal", "low", "medium", "high", "xhigh", "max":
 		budget := int32(-1)
 		tc.ThinkingBudget = &budget
 	}
@@ -364,11 +364,18 @@ func lowestGeminiThinkingLevel(model string) genai.ThinkingLevel {
 // clampGeminiThinkingLevel clamps an effort string to the nearest supported thinking level
 // for the given model. If the model is unknown, it passes the effort through.
 func clampGeminiThinkingLevel(model, effort string) genai.ThinkingLevel {
-	reqLevel, ok := geminiThinkingLevel(effort)
+	norm := strings.ToLower(strings.TrimSpace(effort))
+	supported := geminiSupportedLevels(model)
+	if norm == "max" {
+		if len(supported) > 0 {
+			return supported[len(supported)-1]
+		}
+		return genai.ThinkingLevelHigh
+	}
+	reqLevel, ok := geminiThinkingLevel(norm)
 	if !ok {
 		return ""
 	}
-	supported := geminiSupportedLevels(model)
 	if len(supported) == 0 {
 		return reqLevel
 	}
@@ -655,7 +662,11 @@ func BuildOpenAIChatRequest(req *GenerateRequest, model string, parseMode config
 		body.Stop = append([]string(nil), req.StopSequences...)
 	}
 	if req.Reasoning != nil && req.Reasoning.Enabled {
-		body.Reasoning = &openAIReasoning{Effort: req.Reasoning.Effort, Enabled: true}
+		if effortSuppressesReasoning(req.Reasoning.Effort) {
+			body.Reasoning = &openAIReasoning{Enabled: false}
+		} else {
+			body.Reasoning = &openAIReasoning{Effort: req.Reasoning.Effort, Enabled: true}
+		}
 	}
 	if len(req.ChatTemplateKwargs) > 0 {
 		kwargs := make(map[string]any, len(req.ChatTemplateKwargs))

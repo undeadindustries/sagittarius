@@ -172,3 +172,92 @@ func TestSubagentGeneratorErrorIsFailLoud(t *testing.T) {
 		t.Errorf("failing factory still recorded %d calls", len(h.captured))
 	}
 }
+
+func TestSubagentReasoningEffortOverridePerSlot(t *testing.T) {
+	t.Parallel()
+
+	on := true
+	settings := &config.Settings{
+		Providers: &config.ProvidersSettings{
+			Active: "openrouter",
+			Custom: map[string]config.CustomProviderDefinition{
+				"openrouter": {WireFormat: config.WireFormatOpenAIChat, BaseURL: "https://openrouter.ai/api/v1"},
+			},
+		},
+		Sagittarius: &config.SagittariusSettings{
+			Subagents: &config.SagittariusSubagents{
+				Default:  config.SagittariusSubagentConfig{ReasoningEffort: "medium"},
+				Research: &config.SagittariusSubagentClass{Enabled: &on},
+				Reviewer: &config.SagittariusSubagentClass{Enabled: &on, ReasoningEffort: "high"},
+			},
+		},
+	}
+	if err := provider.SetModelReasoningEffort(settings, "openrouter", "deepseek/deepseek-v4.1-flash-1214", "low"); err != nil {
+		t.Fatalf("SetModelReasoningEffort: %v", err)
+	}
+
+	parent, err := NewRunner(RunnerConfig{
+		Generator:    &fakeGenerator{},
+		Model:        "deepseek/deepseek-v4.1-flash-1214",
+		WorkDir:      t.TempDir(),
+		ApprovalMode: ApprovalYolo,
+		Interactive:  false,
+		Settings:     settings,
+		InitialMode:  modes.ModeAgent,
+		SubagentGenerator: func(context.Context, *config.Settings) (provider.ContentGenerator, error) {
+			return &fakeGenerator{}, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewRunner: %v", err)
+	}
+	t.Cleanup(func() { _ = parent.Close() })
+
+	// Parent uses per-model "low".
+	if req := parent.buildGenerateRequest(); req.Reasoning == nil || req.Reasoning.Effort != "low" {
+		t.Fatalf("parent req.Reasoning = %#v, want Effort=low", req.Reasoning)
+	}
+
+	// Reviewer uses explicit slot override "high" on the exact same model.
+	reviewer, err := parent.newSubagent(context.Background(), subagentSpec{
+		description: "review",
+		mode:        modes.ModeAsk,
+		class:       config.SubagentReviewer,
+		approval:    ApprovalYolo,
+	})
+	if err != nil {
+		t.Fatalf("newSubagent(reviewer): %v", err)
+	}
+	if req := reviewer.runner.buildGenerateRequest(); req.Reasoning == nil || req.Reasoning.Effort != "high" {
+		t.Fatalf("reviewer req.Reasoning = %#v, want Effort=high", req.Reasoning)
+	}
+
+	// Research falls back to subagents.default.reasoningEffort ("medium").
+	research, err := parent.newSubagent(context.Background(), subagentSpec{
+		description: "research",
+		mode:        modes.ModeAsk,
+		class:       config.SubagentResearch,
+		approval:    ApprovalYolo,
+	})
+	if err != nil {
+		t.Fatalf("newSubagent(research): %v", err)
+	}
+	if req := research.runner.buildGenerateRequest(); req.Reasoning == nil || req.Reasoning.Effort != "medium" {
+		t.Fatalf("research req.Reasoning = %#v, want Effort=medium", req.Reasoning)
+	}
+
+	// Without subagents.default.reasoningEffort, coding inherits parent model's "low".
+	settings.Sagittarius.Subagents.Default.ReasoningEffort = ""
+	coding, err := parent.newSubagent(context.Background(), subagentSpec{
+		description: "coding",
+		mode:        modes.ModeAgent,
+		class:       config.SubagentCoding,
+		approval:    ApprovalYolo,
+	})
+	if err != nil {
+		t.Fatalf("newSubagent(coding): %v", err)
+	}
+	if req := coding.runner.buildGenerateRequest(); req.Reasoning == nil || req.Reasoning.Effort != "low" {
+		t.Fatalf("coding req.Reasoning = %#v, want inherited Effort=low", req.Reasoning)
+	}
+}

@@ -345,3 +345,155 @@ func TestAnthropicModelConfigFieldsRoundTrip(t *testing.T) {
 		t.Fatalf("MaxOutputTokens = %v, want 64000", got.MaxOutputTokens)
 	}
 }
+
+func TestSubagentReasoningEffortResolutionValidationAndPreserve(t *testing.T) {
+	t.Parallel()
+
+	global := &Settings{
+		Sagittarius: &SagittariusSettings{
+			Subagents: &SagittariusSubagents{
+				Default:  SagittariusSubagentConfig{ReasoningEffort: "medium"},
+				Reviewer: &SagittariusSubagentClass{Provider: "openrouter", Model: "deepseek-v4.1-flash", ReasoningEffort: "high"},
+				Coding:   &SagittariusSubagentClass{ReasoningEffort: "low"},
+			},
+		},
+	}
+	project := &Settings{
+		Sagittarius: &SagittariusSettings{
+			Subagents: &SagittariusSubagents{
+				Coding: &SagittariusSubagentClass{ReasoningEffort: "xhigh"},
+			},
+		},
+	}
+	merged := mergeSettings(global, project)
+
+	if got := ResolveSubagentReasoningEffort(SubagentReviewer, merged.Sagittarius); got != "high" {
+		t.Errorf("reviewer effort = %q, want high", got)
+	}
+	if got := ResolveSubagentReasoningEffort(SubagentCoding, merged.Sagittarius); got != "xhigh" {
+		t.Errorf("coding effort (project override) = %q, want xhigh", got)
+	}
+	if got := ResolveSubagentReasoningEffort(SubagentResearch, merged.Sagittarius); got != "medium" {
+		t.Errorf("research effort (default fallback) = %q, want medium", got)
+	}
+	if got := ResolveSubagentReasoningEffort(SubagentResearch, nil); got != "" {
+		t.Errorf("nil settings effort = %q, want empty", got)
+	}
+
+	// Clearing model routing must preserve ReasoningEffort on the class block.
+	ClearSubagentOverride(merged, SubagentSlotReviewer)
+	if merged.Sagittarius.Subagents.Reviewer == nil || merged.Sagittarius.Subagents.Reviewer.ReasoningEffort != "high" {
+		t.Fatalf("ClearSubagentOverride dropped Reviewer.ReasoningEffort: %+v", merged.Sagittarius.Subagents.Reviewer)
+	}
+	if merged.Sagittarius.Subagents.Reviewer.Model != "" || merged.Sagittarius.Subagents.Reviewer.Provider != "" {
+		t.Fatalf("ClearSubagentOverride failed to clear provider/model: %+v", merged.Sagittarius.Subagents.Reviewer)
+	}
+
+	// Validation rejects unknown effort values.
+	bad := &SagittariusSettings{
+		Subagents: &SagittariusSubagents{
+			Reviewer: &SagittariusSubagentClass{ReasoningEffort: "turbo"},
+		},
+	}
+	if err := ValidateSagittariusSettings(bad); err == nil {
+		t.Fatal("expected ValidateSagittariusSettings error for invalid subagent reasoningEffort")
+	}
+	badDefault := &SagittariusSettings{
+		Subagents: &SagittariusSubagents{
+			Default: SagittariusSubagentConfig{ReasoningEffort: "invalid"},
+		},
+	}
+	if err := ValidateSagittariusSettings(badDefault); err == nil {
+		t.Fatal("expected ValidateSagittariusSettings error for invalid subagents.default.reasoningEffort")
+	}
+
+	// Explicit "default" on a class slot overrides global and stops fallback to subagents.default.
+	projReset := &Settings{
+		Sagittarius: &SagittariusSettings{
+			Subagents: &SagittariusSubagents{
+				Reviewer: &SagittariusSubagentClass{ReasoningEffort: SubagentReasoningEffortDefault},
+			},
+		},
+	}
+	mergedReset := mergeSettings(global, projReset)
+	if err := ValidateSagittariusSettings(mergedReset.Sagittarius); err != nil {
+		t.Fatalf("ValidateSagittariusSettings rejected explicit default: %v", err)
+	}
+	if got := ResolveSubagentReasoningEffort(SubagentReviewer, mergedReset.Sagittarius); got != "" {
+		t.Fatalf("explicit default on reviewer resolved to %q, want empty (model default)", got)
+	}
+}
+
+func TestResolveReasoningRequestClampsModelAgnosticOverride(t *testing.T) {
+	t.Parallel()
+
+	respSettings := &Settings{Providers: &ProvidersSettings{
+		Active:          string(BuiltInOpenAIResponses),
+		OpenAIResponses: &ProviderInstanceConfig{},
+	}}
+	gemSettings := &Settings{Providers: &ProvidersSettings{
+		Active:       string(BuiltInGeminiAPIKey),
+		GeminiAPIKey: &ProviderInstanceConfig{},
+	}}
+	anthSettings := &Settings{Providers: &ProvidersSettings{
+		Active: "anthropic",
+		Custom: map[string]CustomProviderDefinition{
+			"anthropic": {WireFormat: WireFormatAnthropic},
+		},
+	}}
+	orSettings := &Settings{Providers: &ProvidersSettings{
+		Active: "openrouter",
+		Custom: map[string]CustomProviderDefinition{
+			"openrouter": {WireFormat: WireFormatOpenAIChat},
+		},
+		Extra: map[string]json.RawMessage{
+			"openrouter": json.RawMessage(`{"models":{
+				"no-think":{"reasoningSupported":false},
+				"two-level":{"reasoningSupported":true,"reasoningEfforts":["low","high"]}
+			}}`),
+		},
+	}}
+
+	cases := []struct {
+		name     string
+		settings *Settings
+		provider string
+		model    string
+		override string
+		wantNil  bool
+		wantEff  string
+	}{
+		{"gpt-5.4 clamps max to xhigh", respSettings, string(BuiltInOpenAIResponses), "gpt-5.4", "max", false, "xhigh"},
+		{"gpt-5.4 clamps minimal to low (not none)", respSettings, string(BuiltInOpenAIResponses), "gpt-5.4", "minimal", false, "low"},
+		{"gpt-5.4 keeps none", respSettings, string(BuiltInOpenAIResponses), "gpt-5.4", "none", false, "none"},
+		{"gpt-5.2 clamps xhigh to high", respSettings, string(BuiltInOpenAIResponses), "gpt-5.2", "xhigh", false, "high"},
+		{"gpt-5-pro mandatory clamps none to high", respSettings, string(BuiltInOpenAIResponses), "gpt-5-pro", "none", false, "high"},
+		{"o3 clamps none to low", respSettings, string(BuiltInOpenAIResponses), "o3", "none", false, "low"},
+		{"o3 clamps max to high", respSettings, string(BuiltInOpenAIResponses), "o3", "max", false, "high"},
+		{"gpt-4o non-reasoning responses omits", respSettings, string(BuiltInOpenAIResponses), "gpt-4o", "high", true, ""},
+		{"gemini-4-hydrogen clamps max to xhigh", gemSettings, string(BuiltInGeminiAPIKey), "gemini-4-hydrogen", "max", false, "xhigh"},
+		{"gemini-4-carbon clamps max to high", gemSettings, string(BuiltInGeminiAPIKey), "gemini-4-carbon", "max", false, "high"},
+		{"gemini-2.5-flash clamps xhigh to high", gemSettings, string(BuiltInGeminiAPIKey), "gemini-2.5-flash", "xhigh", false, "high"},
+		{"gemini-2.0-flash non-thinking omits", gemSettings, string(BuiltInGeminiAPIKey), "gemini-2.0-flash", "high", true, ""},
+		{"anthropic opus-5-5 mandatory clamps none to low", anthSettings, "anthropic", "claude-opus-5-5", "none", false, "low"},
+		{"openrouter discovered non-reasoning omits", orSettings, "openrouter", "no-think", "high", true, ""},
+		{"openrouter discovered discrete clamps max to high", orSettings, "openrouter", "two-level", "max", false, "high"},
+		{"openrouter unknown passes through", orSettings, "openrouter", "deepseek/deepseek-v4.1-flash-1214", "high", false, "high"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			got := ResolveReasoningRequest(tc.settings, tc.provider, tc.model, tc.override)
+			if tc.wantNil {
+				if got != nil {
+					t.Fatalf("got %#v, want nil", got)
+				}
+				return
+			}
+			if got == nil || !got.Enabled || got.Effort != tc.wantEff {
+				t.Fatalf("got %#v, want enabled Effort=%q", got, tc.wantEff)
+			}
+		})
+	}
+}

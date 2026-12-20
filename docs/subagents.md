@@ -130,6 +130,12 @@ matters when the mode you are in routes to a model that handles tool calls
 poorly — pin the subagents to one that does not. A legacy model-only pin keeps
 working and resolves against the live provider.
 
+You can also set `sagittarius.subagents.<class>.reasoningEffort` (or
+`sagittarius.subagents.default.reasoningEffort`) to override the reasoning
+effort level per slot (`none`, `minimal`, `low`, `medium`, `high`, `xhigh`,
+`max`). That lets one session run the same model at `low` for the parent and
+`medium` or `high` for `coding` or `reviewer` children.
+
 `/subagents` edits the five routing slots — default, research, coding,
 reviewer, utility — with the same `{Provider}/{Model}` picker `/model` uses
 (first row clears back to default). `R` resets every slot in the selected scope

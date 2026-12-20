@@ -30,6 +30,7 @@ type Catalog struct {
 	symbolsEnabled       bool
 	symbolsPreferGopls   bool
 	webSearchEnabled     bool
+	webSearchBackend     config.WebSearchBackend
 	webFetchEnabled      bool
 	webDirectFetch       bool
 	webMaxFetchBytes     int
@@ -134,6 +135,7 @@ func NewCatalog(cfg CatalogConfig) (*Catalog, error) {
 		symbolsEnabled:     cfg.SymbolsEnabled,
 		symbolsPreferGopls: cfg.SymbolsPreferGopls,
 		webSearchEnabled:   cfg.WebSearchEnabled,
+		webSearchBackend:   config.WebSearchBackendSetting(cfg.Settings, nil),
 		webFetchEnabled:    cfg.WebFetchEnabled,
 		webDirectFetch:     directFetch,
 		webMaxFetchBytes:   config.WebMaxFetchBytes(cfg.Settings, nil, directFetch),
@@ -174,6 +176,7 @@ type builtinToggles struct {
 	symbolsEnabled     bool
 	symbolsPreferGopls bool
 	webSearchEnabled   bool
+	webSearchBackend   config.WebSearchBackend
 	webFetchEnabled    bool
 	webDirectFetch     bool
 	webMaxFetchBytes   int
@@ -192,6 +195,7 @@ func (c *Catalog) resolveToggles(s *config.Settings) builtinToggles {
 		symbolsEnabled:     config.SymbolsEnabled(s, nil),
 		symbolsPreferGopls: config.SymbolsPreferGopls(s, nil),
 		webSearchEnabled:   config.WebSearchEnabled(s, nil),
+		webSearchBackend:   config.WebSearchBackendSetting(s, nil),
 		webFetchEnabled:    config.WebFetchEnabled(s, nil),
 		webDirectFetch:     directFetch,
 		webMaxFetchBytes:   config.WebMaxFetchBytes(s, nil, directFetch),
@@ -210,6 +214,7 @@ func (c *Catalog) toggles() builtinToggles {
 		symbolsEnabled:     c.symbolsEnabled,
 		symbolsPreferGopls: c.symbolsPreferGopls,
 		webSearchEnabled:   c.webSearchEnabled,
+		webSearchBackend:   c.webSearchBackend,
 		webFetchEnabled:    c.webFetchEnabled,
 		webDirectFetch:     c.webDirectFetch,
 		webMaxFetchBytes:   c.webMaxFetchBytes,
@@ -227,6 +232,7 @@ func (c *Catalog) applyToggles(t builtinToggles) {
 	c.symbolsEnabled = t.symbolsEnabled
 	c.symbolsPreferGopls = t.symbolsPreferGopls
 	c.webSearchEnabled = t.webSearchEnabled
+	c.webSearchBackend = t.webSearchBackend
 	c.webFetchEnabled = t.webFetchEnabled
 	c.webDirectFetch = t.webDirectFetch
 	c.webMaxFetchBytes = t.webMaxFetchBytes
@@ -252,10 +258,21 @@ func (c *Catalog) getWebUtilityClient() *provider.GeminiUtilityClient {
 	return c.webUtilityClient
 }
 
+func (c *Catalog) needsWebUtilityClient() bool {
+	if c.webFetchEnabled {
+		return true
+	}
+	return c.webSearchEnabled && (c.webSearchBackend == config.WebSearchBackendAuto || c.webSearchBackend == config.WebSearchBackendGemini)
+}
+
 // BuildRegistry assembles the current registry without reconnecting MCP servers.
 // Built-in tool toggles come from the fields RefreshBuiltinToggles maintains, so
 // a /settings change takes effect on the next rebuild without a restart.
 func (c *Catalog) BuildRegistry() *tools.Registry {
+	var utilityClient *provider.GeminiUtilityClient
+	if c.needsWebUtilityClient() {
+		utilityClient = c.getWebUtilityClient()
+	}
 	reg := tools.NewBuiltinRegistry(c.ws,
 		tools.WithAllowFix(c.allowFix),
 		tools.WithBackgroundManager(c.bgMgr),
@@ -264,10 +281,11 @@ func (c *Catalog) BuildRegistry() *tools.Registry {
 		tools.WithWebTools(
 			c.webSearchEnabled,
 			c.webFetchEnabled,
-			c.getWebUtilityClient(),
+			utilityClient,
 			c.webDirectFetch,
 			c.webMaxFetchBytes,
 		),
+		tools.WithWebSearchBackend(c.webSearchBackend),
 		tools.WithSpillDir(c.spillDir),
 		tools.WithScriptTool(c.scriptToolEnabled),
 	)

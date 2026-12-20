@@ -89,6 +89,37 @@ func TestBuildOpenAIChatRequestReasoning(t *testing.T) {
 	if !strings.Contains(string(raw), `"reasoning":{"effort":"high","enabled":true}`) {
 		t.Fatalf("unexpected wire shape: %s", raw)
 	}
+
+	// Effort="none" suppresses reasoning cleanly with enabled=false and no effort.
+	suppressed := *base
+	suppressed.Reasoning = &ReasoningRequest{Enabled: true, Effort: "none"}
+	suppressedBody := BuildOpenAIChatRequest(&suppressed, "openrouter/model", config.ToolCallParsingLenient, nil)
+	if suppressedBody.Reasoning == nil || suppressedBody.Reasoning.Enabled || suppressedBody.Reasoning.Effort != "" {
+		t.Fatalf("suppressed Reasoning = %+v, want {Enabled:false Effort:\"\"}", suppressedBody.Reasoning)
+	}
+
+	// Gemini ThinkingConfig clamps "max" (and "xhigh"/"max" on 2.5) instead of dropping.
+	tcHydrogen := BuildGenerateContentConfig(&GenerateRequest{
+		Model:     "gemini-4-hydrogen",
+		Reasoning: &ReasoningRequest{Enabled: true, Effort: "max"},
+	})
+	if tcHydrogen.ThinkingConfig == nil || tcHydrogen.ThinkingConfig.ThinkingLevel != geminiThinkingLevelXHigh {
+		t.Fatalf("gemini-4-hydrogen max ThinkingConfig = %+v, want XHIGH", tcHydrogen.ThinkingConfig)
+	}
+	tcCarbon := BuildGenerateContentConfig(&GenerateRequest{
+		Model:     "gemini-4-carbon",
+		Reasoning: &ReasoningRequest{Enabled: true, Effort: "max"},
+	})
+	if tcCarbon.ThinkingConfig == nil || tcCarbon.ThinkingConfig.ThinkingLevel != "HIGH" {
+		t.Fatalf("gemini-4-carbon max ThinkingConfig = %+v, want HIGH", tcCarbon.ThinkingConfig)
+	}
+	tc25 := BuildGenerateContentConfig(&GenerateRequest{
+		Model:     "gemini-2.5-flash",
+		Reasoning: &ReasoningRequest{Enabled: true, Effort: "max"},
+	})
+	if tc25.ThinkingConfig == nil || tc25.ThinkingConfig.ThinkingBudget == nil || *tc25.ThinkingConfig.ThinkingBudget != -1 {
+		t.Fatalf("gemini-2.5-flash max ThinkingConfig = %+v, want budget -1", tc25.ThinkingConfig)
+	}
 }
 
 func sseResponse(chunks ...string) string {

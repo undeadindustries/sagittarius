@@ -1,13 +1,20 @@
 package agent
 
 import (
+	"bytes"
+	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/undeadindustries/sagittarius/internal/config"
+	"github.com/undeadindustries/sagittarius/internal/modes"
 	"github.com/undeadindustries/sagittarius/internal/provider"
+	"github.com/undeadindustries/sagittarius/internal/session"
 	"github.com/undeadindustries/sagittarius/internal/tools"
+	"github.com/undeadindustries/sagittarius/internal/trajectory"
 	"github.com/undeadindustries/sagittarius/internal/ui"
 )
 
@@ -315,4 +322,344 @@ func TestEmptyReplyCodingSubagentZeroWritesNudgeAndFail(t *testing.T) {
 			t.Fatalf("research empty error = %q, want no final response", errText)
 		}
 	})
+}
+
+func TestSoloParentReasoningOnlyEmptyReply(t *testing.T) {
+	t.Parallel()
+
+	autoTitleOff := string(config.AutoTitleOff)
+	newSoloRunner := func(t *testing.T, root string, batches [][]provider.StreamResponse) (*Runner, *fakeGenerator) {
+		t.Helper()
+		gen := &fakeGenerator{batches: batches}
+		rec := session.NewRecorder(t.TempDir(), "solo-"+strings.ReplaceAll(t.Name(), "/", "_"), "hash", "main")
+		settings := &config.Settings{
+			Providers: &config.ProvidersSettings{
+				Active: "openrouter",
+				Custom: map[string]config.CustomProviderDefinition{
+					"openrouter": {WireFormat: config.WireFormatOpenAIChat, BaseURL: "https://openrouter.ai/api/v1"},
+				},
+				Extra: nil,
+			},
+			Sagittarius: &config.SagittariusSettings{
+				Sessions: &config.SagittariusSessionsConfig{AutoTitle: &autoTitleOff},
+			},
+		}
+		// Explicitly disable replay reasoning history so KeepReasoningHistory == false.
+		if err := provider.SetProviderReasoningHistory(settings, "openrouter", string(config.ReasoningHistoryNone)); err != nil {
+			t.Fatalf("SetProviderReasoningHistory: %v", err)
+		}
+		runner, err := NewRunner(RunnerConfig{
+			Generator:       gen,
+			Model:           "qwen/qwen4-35b-a3b",
+			WorkDir:         root,
+			ApprovalMode:    ApprovalYolo,
+			Interactive:     false,
+			InitialMode:     modes.ModeAgent,
+			SessionRecorder: rec,
+			Settings:        settings,
+		})
+		if err != nil {
+			t.Fatalf("NewRunner: %v", err)
+		}
+		t.Cleanup(func() { _ = runner.Close() })
+		return runner, gen
+	}
+
+	reasoningOnlyWithUsage := func(inTok, outTok, reasonTok int, cost float64) []provider.StreamResponse {
+		return []provider.StreamResponse{
+			{ReasoningDelta: "planning the changes internally..."},
+			{Usage: &provider.Usage{
+				InputTokens:     inTok,
+				OutputTokens:    outTok,
+				ReasoningTokens: reasonTok,
+				CostUSD:         cost,
+				CostKnown:       true,
+			}},
+			{Done: true},
+		}
+	}
+
+	writeRound := []provider.StreamResponse{
+		{ToolCalls: []provider.ToolCall{{
+			ID:   "call-write-1",
+			Name: tools.WriteFileToolName,
+			Args: map[string]any{
+				tools.ParamFilePath:         "out.txt",
+				tools.WriteFileParamContent: "ok",
+			},
+		}}},
+		{Done: true},
+	}
+
+	readWithPreambleRound := []provider.StreamResponse{
+		{TextDelta: "Let me inspect input.txt first."},
+		{ToolCalls: []provider.ToolCall{{
+			ID:   "call-read-1",
+			Name: tools.ReadFileToolName,
+			Args: map[string]any{tools.ParamFilePath: "input.txt"},
+		}}},
+		{Done: true},
+	}
+
+	t.Run("turn-1 reasoning-only nudges and preserves round-1 ATIF telemetry on recovery", func(t *testing.T) {
+		t.Parallel()
+		root := t.TempDir()
+		runner, gen := newSoloRunner(t, root, [][]provider.StreamResponse{
+			reasoningOnlyWithUsage(120, 45, 45, 0.0025),
+			writeRound,
+			{{TextDelta: "Created out.txt."}, {Done: true}},
+		})
+
+		var stdout bytes.Buffer
+		if err := runner.RunHeadless(testContext(t), "write out.txt", &stdout); err != nil {
+			t.Fatalf("RunHeadless: %v", err)
+		}
+		if gen.calls() != 3 {
+			t.Fatalf("calls = %d, want 3", gen.calls())
+		}
+		// Verify round-1 KeepReasoningHistory was false and round-2 saw emptyParentContinueNudge.
+		foundNudge := false
+		for _, m := range runner.History() {
+			if m.Role == provider.RoleUser && len(m.Parts) > 0 && m.Parts[0].Text == emptyParentContinueNudge {
+				foundNudge = true
+			}
+		}
+		if !foundNudge {
+			t.Fatal("expected emptyParentContinueNudge in runner history")
+		}
+
+		loaded, err := session.LoadSession(runner.SessionFilePath())
+		if err != nil {
+			t.Fatalf("LoadSession: %v", err)
+		}
+		if loaded.Outcome != session.OutcomeDone {
+			t.Fatalf("Outcome = %q, want %q", loaded.Outcome, session.OutcomeDone)
+		}
+		traj, err := trajectory.FromSession(loaded, nil, trajectory.Options{})
+		if err != nil {
+			t.Fatalf("FromSession: %v", err)
+		}
+		if errs := trajectory.Validate(traj); len(errs) > 0 {
+			t.Fatalf("trajectory.Validate errors: %+v", errs)
+		}
+		if traj.FinalMetrics == nil || traj.FinalMetrics.TotalCompletionTokens == nil || *traj.FinalMetrics.TotalCompletionTokens < 45 {
+			t.Fatalf("FinalMetrics lost round-1 completion tokens: %+v", traj.FinalMetrics)
+		}
+		if traj.FinalMetrics.TotalCostUSD == nil || *traj.FinalMetrics.TotalCostUSD < 0.0025 {
+			t.Fatalf("FinalMetrics lost round-1 cost: %+v", traj.FinalMetrics)
+		}
+		if got, _ := traj.FinalMetrics.Extra["reasoning_tokens"].(int); got < 45 {
+			t.Fatalf("FinalMetrics reasoning_tokens = %v, want >= 45", traj.FinalMetrics.Extra)
+		}
+	})
+
+	t.Run("turn-1 reasoning-only staying empty fails headless RunTurn and records ATIF error outcome", func(t *testing.T) {
+		t.Parallel()
+		root := t.TempDir()
+		runner, gen := newSoloRunner(t, root, [][]provider.StreamResponse{
+			reasoningOnlyWithUsage(100, 30, 30, 0.0010),
+			reasoningOnlyWithUsage(140, 20, 20, 0.0008),
+		})
+
+		var stdout bytes.Buffer
+		err := runner.RunHeadless(testContext(t), "write out.txt", &stdout)
+		if err == nil {
+			t.Fatal("RunHeadless returned nil, want non-nil error after empty reasoning retries exhausted")
+		}
+		if !strings.Contains(err.Error(), emptyReasoningReplyMsg) {
+			t.Fatalf("err = %v, want %q", err, emptyReasoningReplyMsg)
+		}
+		if gen.calls() != 2 {
+			t.Fatalf("calls = %d, want 2", gen.calls())
+		}
+
+		loaded, err := session.LoadSession(runner.SessionFilePath())
+		if err != nil {
+			t.Fatalf("LoadSession: %v", err)
+		}
+		if loaded.Outcome != session.OutcomeError {
+			t.Fatalf("Outcome = %q, want %q", loaded.Outcome, session.OutcomeError)
+		}
+		traj, err := trajectory.FromSession(loaded, nil, trajectory.Options{})
+		if err != nil {
+			t.Fatalf("FromSession: %v", err)
+		}
+		if errs := trajectory.Validate(traj); len(errs) > 0 {
+			t.Fatalf("trajectory.Validate errors: %+v", errs)
+		}
+		if got, _ := traj.FinalMetrics.Extra["outcome"].(string); got != session.OutcomeError {
+			t.Fatalf("ATIF outcome = %v, want %q", got, session.OutcomeError)
+		}
+		if traj.FinalMetrics.TotalPromptTokens == nil || *traj.FinalMetrics.TotalPromptTokens != 240 {
+			t.Fatalf("TotalPromptTokens = %v, want 240 (100+140)", traj.FinalMetrics.TotalPromptTokens)
+		}
+		if traj.FinalMetrics.TotalCompletionTokens == nil || *traj.FinalMetrics.TotalCompletionTokens != 50 {
+			t.Fatalf("TotalCompletionTokens = %v, want 50 (30+20)", traj.FinalMetrics.TotalCompletionTokens)
+		}
+		if traj.FinalMetrics.TotalCostUSD == nil || *traj.FinalMetrics.TotalCostUSD < 0.0017 {
+			t.Fatalf("TotalCostUSD = %v, want ~0.0018", traj.FinalMetrics.TotalCostUSD)
+		}
+	})
+
+	t.Run("post-exploration zero-write reasoning-only collapses get continue nudge and fail if silent", func(t *testing.T) {
+		t.Parallel()
+		root := t.TempDir()
+		if err := os.WriteFile(filepath.Join(root, "input.txt"), []byte("hello"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		runner, gen := newSoloRunner(t, root, [][]provider.StreamResponse{
+			readWithPreambleRound,
+			reasoningOnlyWithUsage(200, 60, 60, 0.003),
+			reasoningOnlyWithUsage(240, 25, 25, 0.001),
+		})
+		events, err := runner.RunTurn(testContext(t), "modify input.txt")
+		if err != nil {
+			t.Fatalf("RunTurn: %v", err)
+		}
+		var errText string
+		for _, ev := range collectEvents(t, events) {
+			if ev.Type == ui.StreamError {
+				errText = ev.Text
+			}
+		}
+		if errText != emptyReasoningReplyMsg {
+			t.Fatalf("StreamError = %q, want %q", errText, emptyReasoningReplyMsg)
+		}
+		if gen.calls() != 3 {
+			t.Fatalf("calls = %d, want 3", gen.calls())
+		}
+		last := gen.lastRequest().Messages
+		if final := last[len(last)-1]; final.Role != provider.RoleUser || final.Parts[0].Text != emptyParentContinueNudge {
+			t.Fatalf("last nudge = %+v, want emptyParentContinueNudge", final)
+		}
+		if got := loadedSessionOutcome(t, runner); got != session.OutcomeError {
+			t.Fatalf("Outcome = %q, want %q", got, session.OutcomeError)
+		}
+	})
+
+	t.Run("turn-1 reasoning-only recovers with write and then ends silently without false error", func(t *testing.T) {
+		t.Parallel()
+		root := t.TempDir()
+		runner, _ := newSoloRunner(t, root, [][]provider.StreamResponse{
+			reasoningOnlyWithUsage(100, 30, 30, 0.001),
+			writeRound,
+			{{Done: true}},
+		})
+		events, err := runner.RunTurn(testContext(t), "write out.txt")
+		if err != nil {
+			t.Fatalf("RunTurn: %v", err)
+		}
+		sawNotice := false
+		for _, ev := range collectEvents(t, events) {
+			if ev.Type == ui.StreamError {
+				t.Fatalf("unexpected StreamError after successful file write: %+v", ev)
+			}
+			if ev.Type == ui.StreamInfo && ev.Text == emptySummaryNotice {
+				sawNotice = true
+			}
+		}
+		if !sawNotice {
+			t.Fatal("expected emptySummaryNotice after write + silent close")
+		}
+		if got := loadedSessionOutcome(t, runner); got != session.OutcomeDone {
+			t.Fatalf("Outcome = %q, want %q", got, session.OutcomeDone)
+		}
+	})
+
+	t.Run("multi-turn isolates wroteInTurn so turn 2 without writes still fails on reasoning collapse", func(t *testing.T) {
+		t.Parallel()
+		root := t.TempDir()
+		runner, _ := newSoloRunner(t, root, [][]provider.StreamResponse{
+			writeRound,
+			{{TextDelta: "Turn 1 done."}, {Done: true}},
+			readWithPreambleRound,
+			reasoningOnlyWithUsage(150, 40, 40, 0.002),
+			reasoningOnlyWithUsage(180, 20, 20, 0.001),
+		})
+		if err := runner.RunHeadless(testContext(t), "write out.txt", &bytes.Buffer{}); err != nil {
+			t.Fatalf("Turn 1 RunHeadless: %v", err)
+		}
+		err := runner.RunHeadless(testContext(t), "now inspect and fix", &bytes.Buffer{})
+		if err == nil || !strings.Contains(err.Error(), emptyReasoningReplyMsg) {
+			t.Fatalf("Turn 2 RunHeadless err = %v, want %q", err, emptyReasoningReplyMsg)
+		}
+		if got := loadedSessionOutcome(t, runner); got != session.OutcomeError {
+			t.Fatalf("Turn 2 Outcome = %q, want %q", got, session.OutcomeError)
+		}
+	})
+
+	t.Run("ModeDebug recovers with file write and silent close without false error", func(t *testing.T) {
+		t.Parallel()
+		root := t.TempDir()
+		runner, _ := newSoloRunner(t, root, [][]provider.StreamResponse{
+			reasoningOnlyWithUsage(100, 30, 30, 0.001),
+			writeRound,
+			{{Done: true}},
+		})
+		runner.SetInteractionMode(modes.ModeDebug)
+		events, err := runner.RunTurn(testContext(t), "fix bug in out.txt")
+		if err != nil {
+			t.Fatalf("RunTurn: %v", err)
+		}
+		sawNotice := false
+		for _, ev := range collectEvents(t, events) {
+			if ev.Type == ui.StreamError {
+				t.Fatalf("unexpected StreamError in ModeDebug after write: %+v", ev)
+			}
+			if ev.Type == ui.StreamInfo && ev.Text == emptySummaryNotice {
+				sawNotice = true
+			}
+		}
+		if !sawNotice {
+			t.Fatal("expected emptySummaryNotice in ModeDebug after write + silent close")
+		}
+		if got := loadedSessionOutcome(t, runner); got != session.OutcomeDone {
+			t.Fatalf("Outcome = %q, want %q", got, session.OutcomeDone)
+		}
+	})
+
+	t.Run("canceled empty reasoning round returns context error and drains cleanly", func(t *testing.T) {
+		t.Parallel()
+		root := t.TempDir()
+		ctx, cancel := context.WithCancel(testContext(t))
+		// Emit >8 reasoning deltas (filling out cap=8) then Done, canceling ctx mid-stream.
+		gen := &cancelOnEmptyGen{cancel: cancel}
+		rec := session.NewRecorder(t.TempDir(), "solo-cancel-empty", "hash", "main")
+		runner, err := NewRunner(RunnerConfig{
+			Generator:       gen,
+			Model:           "qwen/qwen4-35b-a3b",
+			WorkDir:         root,
+			ApprovalMode:    ApprovalYolo,
+			Interactive:     false,
+			InitialMode:     modes.ModeAgent,
+			SessionRecorder: rec,
+		})
+		if err != nil {
+			t.Fatalf("NewRunner: %v", err)
+		}
+		t.Cleanup(func() { _ = runner.Close() })
+
+		err = runner.RunHeadless(ctx, "do work", &bytes.Buffer{})
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("RunHeadless err = %v, want context.Canceled", err)
+		}
+		if runner.turnActive.Load() {
+			t.Fatal("turnActive still true after RunHeadless returned (runAgentLoop leaked)")
+		}
+	})
+}
+
+type cancelOnEmptyGen struct {
+	cancel context.CancelFunc
+}
+
+func (g *cancelOnEmptyGen) GenerateContentStream(_ context.Context, _ *provider.GenerateRequest) (<-chan provider.StreamResponse, error) {
+	ch := make(chan provider.StreamResponse, 16)
+	for range 12 {
+		ch <- provider.StreamResponse{ReasoningDelta: "thinking..."}
+	}
+	ch <- provider.StreamResponse{Done: true}
+	close(ch)
+	g.cancel()
+	return ch, nil
 }

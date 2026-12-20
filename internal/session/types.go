@@ -128,6 +128,10 @@ const (
 	OutcomeDone = "done"
 	// OutcomeMaxRounds is a turn stopped because it exhausted max tool rounds.
 	OutcomeMaxRounds = "max_rounds"
+	// OutcomeCanceled is a turn stopped by context cancellation.
+	OutcomeCanceled = "canceled"
+	// OutcomeError is a turn that ended in a runtime or empty-response failure.
+	OutcomeError = "error"
 )
 
 // MetadataRecord is the first line of each JSONL file and any $set update.

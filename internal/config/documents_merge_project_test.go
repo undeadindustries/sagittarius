@@ -128,16 +128,19 @@ func TestMergeSagittarius_ProjectWebReachesResolvers(t *testing.T) {
 	t.Parallel()
 
 	global := &Settings{Sagittarius: &SagittariusSettings{
-		Web:      &SagittariusWebConfig{FetchEnabled: new(true)},
+		Web:      &SagittariusWebConfig{FetchEnabled: new(true), SearchBackend: "gemini"},
 		ReadOnly: new(false),
 	}}
 	project := &Settings{Sagittarius: &SagittariusSettings{
-		Web:      &SagittariusWebConfig{FetchEnabled: new(false)},
+		Web:      &SagittariusWebConfig{FetchEnabled: new(false), SearchBackend: "duckduckgo"},
 		ReadOnly: new(true),
 	}}
 	merged := mergeSettings(global, project)
 	if WebFetchEnabled(merged, nil) {
 		t.Fatal("WebFetchEnabled(merged) = true, want project override false")
+	}
+	if got := WebSearchBackendSetting(merged, nil); got != WebSearchBackendDuckDuckGo {
+		t.Fatalf("WebSearchBackendSetting(merged) = %q, want duckduckgo", got)
 	}
 	if !ResolveReadOnly(merged, false) {
 		t.Fatal("ResolveReadOnly(merged) = false, want project override true")

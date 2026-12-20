@@ -189,13 +189,26 @@ already writing. See `docs/working-memory.md`.
 | `research.enabled` | bool | `false` | Register the `task` tool: read-only children that explore and summarize, isolating a large search from your context window. |
 | `coding.enabled` | bool | `false` | Register the `code_task` tool: write-capable children that each declare the paths they may modify. Siblings run in parallel and overlapping leases are rejected before any child starts. |
 | `research.model` / `coding.model` | string | empty | Model for that class. Empty falls back to `default.model`, then the live model. |
+| `research.reasoningEffort` / `coding.reasoningEffort` / `reviewer.reasoningEffort` | string | unset (`default`) | Optional reasoning effort override for that subagent class (`none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`). Unset falls back to `default.reasoningEffort`, then the child's resolved model setting. |
 | `default.model` | string | empty | Model for any subagent class without its own pin. |
+| `default.reasoningEffort` | string | unset | Fallback reasoning effort override for subagent classes without their own `reasoningEffort`. |
 | `maxToolRounds` | int | unset (`30` / `45` / `20`) | Override max tool rounds for all subagents (`0` = unlimited; unset uses per-class defaults: `research` 30, `coding` 45, `reviewer` 20). Per-class `<class>.maxToolRounds` overrides this when set. |
 | `enabled` | bool | `false` | Deprecated. Stands in for `research.enabled` when that key is unset; never enables coding subagents. |
 
 Both switches are live-toggled from `/settings`. See [subagents.md](../subagents.md)
 for the lease format, what a coding subagent cannot do, and why approval is a
 single up-front prompt.
+
+### Web tools (`sagittarius.web.*`)
+
+| Key | Type | Default | Purpose |
+|-----|------|---------|---------|
+| `searchEnabled` | bool | `true` | Enable the built-in `google_web_search` tool. |
+| `searchBackend` | string | `auto` | Backend for `google_web_search`: `auto` (Gemini -> Brave -> DuckDuckGo), `gemini`, `brave`, or `duckduckgo`. |
+| `fetchEnabled` | bool | `true` | Enable the built-in `web_fetch` tool. |
+| `directWebFetch` | bool | `false` | Return raw converted page text from `web_fetch` without LLM summarization. |
+| `utilityModel` | string | empty | Optional Gemini model override for web utility calls. |
+| `maxFetchBytes` | int | `256000` | Per-request download cap in bytes for Go HTTP `web_fetch`. |
 
 ### Goal evaluator (`sagittarius.goal.*`)
 

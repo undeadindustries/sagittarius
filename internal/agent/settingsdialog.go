@@ -292,6 +292,11 @@ func readSettingScopeValue(s *config.Settings, activeProviderID, key string) str
 			return fmtPtrBool(sag.Web.SearchEnabled)
 		}
 		return ""
+	case "sagittarius.web.searchBackend":
+		if sag := sagOf(s); sag != nil && sag.Web != nil {
+			return sag.Web.SearchBackend
+		}
+		return ""
 	case "sagittarius.web.fetchEnabled":
 		if sag := sagOf(s); sag != nil && sag.Web != nil {
 			return fmtPtrBool(sag.Web.FetchEnabled)
@@ -325,6 +330,17 @@ func readSettingScopeValue(s *config.Settings, activeProviderID, key string) str
 		return subReviewerEnabled(s)
 	case "sagittarius.subagents.reviewer.maxFixRounds":
 		return subMaxFixRounds(s)
+	case "sagittarius.subagents.default.reasoningEffort":
+		if sag := sagOf(s); sag != nil && sag.Subagents != nil {
+			return sag.Subagents.Default.ReasoningEffort
+		}
+		return ""
+	case "sagittarius.subagents.research.reasoningEffort":
+		return subReasoningEffort(s, config.SubagentResearch)
+	case "sagittarius.subagents.coding.reasoningEffort":
+		return subReasoningEffort(s, config.SubagentCoding)
+	case "sagittarius.subagents.reviewer.reasoningEffort":
+		return subReasoningEffort(s, config.SubagentReviewer)
 	case "sagittarius.subagents.maxAttempts":
 		return subMaxAttempts(s)
 	case "sagittarius.subagents.maxConcurrent":
@@ -857,6 +873,38 @@ func applySettingValue(s *config.Settings, key, value string) error {
 			return fmt.Errorf("maxFixRounds must be %d-%d", config.MinSubagentMaxFixRounds, config.MaxSubagentMaxFixRounds)
 		}
 		subagentClassSlot(s, key).MaxFixRounds = &n
+	case "sagittarius.subagents.default.reasoningEffort":
+		eff := strings.ToLower(strings.TrimSpace(value))
+		if eff == "" {
+			if s.Sagittarius != nil && s.Sagittarius.Subagents != nil {
+				s.Sagittarius.Subagents.Default.ReasoningEffort = ""
+			}
+			return nil
+		}
+		if !config.IsValidSubagentReasoningEffort(eff) {
+			return fmt.Errorf("reasoningEffort %q: want %s or one of %s",
+				eff, config.SubagentReasoningEffortDefault, strings.Join(config.ValidReasoningEffortLevels, ", "))
+		}
+		if s.Sagittarius == nil {
+			s.Sagittarius = &config.SagittariusSettings{}
+		}
+		if s.Sagittarius.Subagents == nil {
+			s.Sagittarius.Subagents = &config.SagittariusSubagents{}
+		}
+		s.Sagittarius.Subagents.Default.ReasoningEffort = eff
+	case "sagittarius.subagents.research.reasoningEffort", "sagittarius.subagents.coding.reasoningEffort", "sagittarius.subagents.reviewer.reasoningEffort":
+		eff := strings.ToLower(strings.TrimSpace(value))
+		if eff == "" {
+			if cls := existingSubagentClass(s, subagentClassForKey(key)); cls != nil {
+				cls.ReasoningEffort = ""
+			}
+			return nil
+		}
+		if !config.IsValidSubagentReasoningEffort(eff) {
+			return fmt.Errorf("reasoningEffort %q: want %s or one of %s",
+				eff, config.SubagentReasoningEffortDefault, strings.Join(config.ValidReasoningEffortLevels, ", "))
+		}
+		subagentClassSlot(s, key).ReasoningEffort = eff
 	case "sagittarius.subagents.maxAttempts":
 		n, err := strconv.Atoi(value)
 		if err != nil {
@@ -1051,6 +1099,12 @@ func applySettingValue(s *config.Settings, key, value string) error {
 			return fmt.Errorf("web.searchEnabled must be true/false: %w", err)
 		}
 		ensureWebConfig(s).SearchEnabled = &b
+	case "sagittarius.web.searchBackend":
+		v := strings.ToLower(strings.TrimSpace(value))
+		if !config.IsValidWebSearchBackend(v) {
+			return fmt.Errorf("web.searchBackend %q: want auto, gemini, brave, or duckduckgo", value)
+		}
+		ensureWebConfig(s).SearchBackend = v
 	case "sagittarius.web.fetchEnabled":
 		b, err := strconv.ParseBool(value)
 		if err != nil {
@@ -1276,6 +1330,22 @@ func clearSettingValue(s *config.Settings, key string) error {
 		if cls := existingSubagentClass(s, config.SubagentReviewer); cls != nil {
 			cls.MaxFixRounds = nil
 		}
+	case "sagittarius.subagents.default.reasoningEffort":
+		if s.Sagittarius != nil && s.Sagittarius.Subagents != nil {
+			s.Sagittarius.Subagents.Default.ReasoningEffort = ""
+		}
+	case "sagittarius.subagents.research.reasoningEffort":
+		if cls := existingSubagentClass(s, config.SubagentResearch); cls != nil {
+			cls.ReasoningEffort = ""
+		}
+	case "sagittarius.subagents.coding.reasoningEffort":
+		if cls := existingSubagentClass(s, config.SubagentCoding); cls != nil {
+			cls.ReasoningEffort = ""
+		}
+	case "sagittarius.subagents.reviewer.reasoningEffort":
+		if cls := existingSubagentClass(s, config.SubagentReviewer); cls != nil {
+			cls.ReasoningEffort = ""
+		}
 	case "sagittarius.subagents.maxAttempts":
 		if s.Sagittarius != nil && s.Sagittarius.Subagents != nil {
 			s.Sagittarius.Subagents.MaxAttempts = nil
@@ -1371,6 +1441,10 @@ func clearSettingValue(s *config.Settings, key string) error {
 	case "sagittarius.web.searchEnabled":
 		if s.Sagittarius != nil && s.Sagittarius.Web != nil {
 			s.Sagittarius.Web.SearchEnabled = nil
+		}
+	case "sagittarius.web.searchBackend":
+		if s.Sagittarius != nil && s.Sagittarius.Web != nil {
+			s.Sagittarius.Web.SearchBackend = ""
 		}
 	case "sagittarius.web.fetchEnabled":
 		if s.Sagittarius != nil && s.Sagittarius.Web != nil {
@@ -1738,6 +1812,24 @@ func subMaxFixRounds(s *config.Settings) string {
 	return ""
 }
 
+func subReasoningEffort(s *config.Settings, class config.SubagentClass) string {
+	if cls := existingSubagentClass(s, class); cls != nil {
+		return cls.ReasoningEffort
+	}
+	return ""
+}
+
+func subagentClassForKey(key string) config.SubagentClass {
+	switch {
+	case strings.HasPrefix(key, "sagittarius.subagents.coding."):
+		return config.SubagentCoding
+	case strings.HasPrefix(key, "sagittarius.subagents.reviewer."):
+		return config.SubagentReviewer
+	default:
+		return config.SubagentResearch
+	}
+}
+
 func subMaxAttempts(s *config.Settings) string {
 	if sag := sagOf(s); sag != nil && sag.Subagents != nil {
 		return fmtPtrInt(sag.Subagents.MaxAttempts)
@@ -1786,22 +1878,23 @@ func subagentClassSlot(s *config.Settings, key string) *config.SagittariusSubage
 		s.Sagittarius.Subagents = &config.SagittariusSubagents{}
 	}
 	subs := s.Sagittarius.Subagents
-	if key == "sagittarius.subagents.coding.enabled" {
+	switch subagentClassForKey(key) {
+	case config.SubagentCoding:
 		if subs.Coding == nil {
 			subs.Coding = &config.SagittariusSubagentClass{}
 		}
 		return subs.Coding
-	}
-	if key == "sagittarius.subagents.reviewer.enabled" || key == "sagittarius.subagents.reviewer.maxFixRounds" {
+	case config.SubagentReviewer:
 		if subs.Reviewer == nil {
 			subs.Reviewer = &config.SagittariusSubagentClass{}
 		}
 		return subs.Reviewer
+	default:
+		if subs.Research == nil {
+			subs.Research = &config.SagittariusSubagentClass{}
+		}
+		return subs.Research
 	}
-	if subs.Research == nil {
-		subs.Research = &config.SagittariusSubagentClass{}
-	}
-	return subs.Research
 }
 
 func scriptEnabled(s *config.Settings) string {

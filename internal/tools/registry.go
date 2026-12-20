@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	"github.com/undeadindustries/sagittarius/internal/bgproc"
+	"github.com/undeadindustries/sagittarius/internal/config"
 	"github.com/undeadindustries/sagittarius/internal/modes"
 	"github.com/undeadindustries/sagittarius/internal/provider"
 )
@@ -78,6 +79,7 @@ type registryConfig struct {
 	symbolsEnabled     bool
 	symbolsPreferGopls bool
 	webSearchEnabled   bool
+	webSearchBackend   config.WebSearchBackend
 	webFetchEnabled    bool
 	webUtilityClient   *provider.GeminiUtilityClient
 	webDirectFetch     bool
@@ -137,6 +139,13 @@ func WithWebTools(searchEnabled, fetchEnabled bool, client *provider.GeminiUtili
 	}
 }
 
+// WithWebSearchBackend configures the backend selection policy for google_web_search.
+func WithWebSearchBackend(backend config.WebSearchBackend) RegistryOption {
+	return func(c *registryConfig) {
+		c.webSearchBackend = backend
+	}
+}
+
 // NewBuiltinRegistry registers all core built-in tools for a workspace.
 func NewBuiltinRegistry(ws *Workspace, opts ...RegistryOption) *Registry {
 	// find_symbol is on by default; a caller must opt out via WithSymbols(false, …).
@@ -167,7 +176,7 @@ func NewBuiltinRegistry(ws *Workspace, opts ...RegistryOption) *Registry {
 	// google_web_search uses Gemini grounding when available, else Brave Search API
 	// or DuckDuckGo fallback. It registers whenever webSearchEnabled is true.
 	if cfg.webSearchEnabled {
-		r.Register(newGoogleWebSearchTool(cfg.webUtilityClient))
+		r.Register(newGoogleWebSearchTool(cfg.webUtilityClient, cfg.webSearchBackend))
 	}
 	if cfg.webFetchEnabled {
 		r.Register(newWebFetchTool(cfg.webUtilityClient, cfg.webDirectFetch, cfg.webMaxFetchBytes))

@@ -414,6 +414,7 @@ func TestApplyAndClearExpandedSettingsSchemaKeys(t *testing.T) {
 		{"sagittarius.grill.maxQuestions", "12"},
 		{"sagittarius.grill.recommend", "false"},
 		{"sagittarius.web.searchEnabled", "false"},
+		{"sagittarius.web.searchBackend", "duckduckgo"},
 		{"sagittarius.web.fetchEnabled", "false"},
 		{"sagittarius.web.directWebFetch", "true"},
 		{"sagittarius.web.utilityModel", "gemini-2.5-flash"},
@@ -523,6 +524,114 @@ func TestScopedSettingsEditorMinimapGlobalOnly(t *testing.T) {
 	}
 	if minimapEntry.MergedValue != config.EditorMinimapNever || !minimapEntry.Inherited {
 		t.Fatalf("project minimap = %+v, want inherited %q", minimapEntry, config.EditorMinimapNever)
+	}
+}
+
+func TestSubagentReasoningEffortSettingsRoundTrip(t *testing.T) {
+	keys := []string{
+		"sagittarius.subagents.default.reasoningEffort",
+		"sagittarius.subagents.research.reasoningEffort",
+		"sagittarius.subagents.coding.reasoningEffort",
+		"sagittarius.subagents.reviewer.reasoningEffort",
+	}
+	for _, key := range keys {
+		t.Run(key, func(t *testing.T) {
+			s := &config.Settings{}
+			// Clearing on an empty document must not fabricate a class block.
+			if err := clearSettingValue(s, key); err != nil {
+				t.Fatalf("clear(%s) on empty: %v", key, err)
+			}
+			if s.Sagittarius != nil && s.Sagittarius.Subagents != nil &&
+				(s.Sagittarius.Subagents.Research != nil || s.Sagittarius.Subagents.Coding != nil || s.Sagittarius.Subagents.Reviewer != nil) {
+				t.Fatalf("clear(%s) fabricated empty class block: %+v", key, s.Sagittarius.Subagents)
+			}
+			if err := applySettingValue(s, key, "HIGH"); err != nil {
+				t.Fatalf("apply(%s=HIGH): %v", key, err)
+			}
+			if got := readSettingScopeValue(s, "", key); got != "high" {
+				t.Fatalf("read(%s) = %q, want high", key, got)
+			}
+			if err := applySettingValue(s, key, "bogus"); err == nil {
+				t.Fatalf("expected error for invalid reasoningEffort on %s", key)
+			}
+			// Explicit "default" persists so Project scope can override Global pins
+			// and TUI enum cycling can step past "default" to none..medium.
+			if err := applySettingValue(s, key, "default"); err != nil {
+				t.Fatalf("apply(%s=default): %v", key, err)
+			}
+			if got := readSettingScopeValue(s, "", key); got != "default" {
+				t.Fatalf("read(%s=default) = %q, want default", key, got)
+			}
+			if err := clearSettingValue(s, key); err != nil {
+				t.Fatalf("clear(%s): %v", key, err)
+			}
+			if got := readSettingScopeValue(s, "", key); got != "" {
+				t.Fatalf("read after clear = %q, want empty", got)
+			}
+		})
+	}
+
+	t.Run("project default overrides global high in scoped settings", func(t *testing.T) {
+		docs := loadEmptyDocs(t)
+		key := "sagittarius.subagents.reviewer.reasoningEffort"
+		if _, err := ApplyScopedSetting(t.Context(), docs, config.ScopeGlobal, 0, key, "high"); err != nil {
+			t.Fatalf("global apply: %v", err)
+		}
+		if _, err := ApplyScopedSetting(t.Context(), docs, config.ScopeProject, 0, key, "default"); err != nil {
+			t.Fatalf("project apply(default): %v", err)
+		}
+		entry := mustEntry(t, listSettings(docs, config.ScopeProject), key)
+		if !entry.DefinedHere || entry.Value != "default" || entry.EffectiveValue() != "default" {
+			t.Fatalf("project entry = %+v, want DefinedHere=true Value=default", entry)
+		}
+		if got := config.ResolveSubagentReasoningEffort(config.SubagentReviewer, docs.Merged().Sagittarius); got != "" {
+			t.Fatalf("resolved reviewer effort = %q, want empty (model default)", got)
+		}
+	})
+}
+
+func TestCatalogRefreshDetectsWebSearchBackendChange(t *testing.T) {
+	ws, err := tools.NewWorkspace(t.TempDir(), nil)
+	if err != nil {
+		t.Fatalf("NewWorkspace: %v", err)
+	}
+	cat, err := NewCatalog(CatalogConfig{
+		Workspace:        ws,
+		WebSearchEnabled: true,
+		Settings: &config.Settings{
+			Sagittarius: &config.SagittariusSettings{
+				Web: &config.SagittariusWebConfig{
+					SearchBackend: "gemini",
+					FetchEnabled:  new(false),
+				},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewCatalog: %v", err)
+	}
+	if cat.webSearchBackend != config.WebSearchBackendGemini {
+		t.Fatalf("initial webSearchBackend = %q, want gemini", cat.webSearchBackend)
+	}
+	if !cat.needsWebUtilityClient() {
+		t.Fatal("needsWebUtilityClient should be true when searchBackend=gemini")
+	}
+	changed := cat.RefreshBuiltinToggles(&config.Settings{
+		Sagittarius: &config.SagittariusSettings{
+			Web: &config.SagittariusWebConfig{
+				SearchBackend: "brave",
+				FetchEnabled:  new(false),
+			},
+		},
+	})
+	if !changed {
+		t.Fatal("RefreshBuiltinToggles did not detect searchBackend change")
+	}
+	if cat.webSearchBackend != config.WebSearchBackendBrave {
+		t.Fatalf("updated webSearchBackend = %q, want brave", cat.webSearchBackend)
+	}
+	if cat.needsWebUtilityClient() {
+		t.Fatal("needsWebUtilityClient should be false when searchBackend=brave and webFetch=false")
 	}
 }
 

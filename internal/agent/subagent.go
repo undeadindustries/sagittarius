@@ -113,6 +113,7 @@ func (r *Runner) newSubagent(ctx context.Context, spec subagentSpec) (*subagent,
 	}
 
 	maxRounds := config.ResolveSubagentMaxToolRounds(spec.class, r.sagittariusSettings())
+	reasoningEffort := config.ResolveSubagentReasoningEffort(spec.class, r.sagittariusSettings())
 	charter := spec.charter
 	if maxRounds > 0 && charter != "" {
 		charter += prompt.SubagentBudgetNote(maxRounds)
@@ -130,28 +131,29 @@ func (r *Runner) newSubagent(ctx context.Context, spec subagentSpec) (*subagent,
 		// Pinned so a mode override on the parent — which may route agent mode
 		// to an engine chosen for something else entirely — cannot capture the
 		// child through mode resolution.
-		ModelPinned:           true,
-		WorkDir:               root,
-		Host:                  r.workspace.Host(),
-		ApprovalMode:          spec.approval,
-		Interactive:           false,
-		SessionRecorder:       rec,
-		Settings:              childSettings,
-		ProjectBoundary:       r.projectBoundary,
-		Snapshotter:           spec.snapshotter,
-		InitialMode:           spec.mode,
-		Runtime:               r.runtime,
-		SpillDir:              r.spillDir,
-		ScriptToolEnabled:     config.ScriptToolEnabled(childSettings, nil),
-		Generator:             gen,
-		WriteLease:            spec.lease,
-		AgentID:               subID,
-		FileState:             r.fileState,
-		SubagentCharter:       charter,
-		MaxToolRoundsOverride: &maxRounds,
-		RoundCapWrapUpPrompt:  wrapUpPrompt,
-		Environment:           r.environment(),
-		SubagentGenerator:     r.newSubagentGenerator,
+		ModelPinned:             true,
+		WorkDir:                 root,
+		Host:                    r.workspace.Host(),
+		ApprovalMode:            spec.approval,
+		Interactive:             false,
+		SessionRecorder:         rec,
+		Settings:                childSettings,
+		ProjectBoundary:         r.projectBoundary,
+		Snapshotter:             spec.snapshotter,
+		InitialMode:             spec.mode,
+		Runtime:                 r.runtime,
+		SpillDir:                r.spillDir,
+		ScriptToolEnabled:       config.ScriptToolEnabled(childSettings, nil),
+		Generator:               gen,
+		WriteLease:              spec.lease,
+		AgentID:                 subID,
+		FileState:               r.fileState,
+		SubagentCharter:         charter,
+		ReasoningEffortOverride: reasoningEffort,
+		MaxToolRoundsOverride:   &maxRounds,
+		RoundCapWrapUpPrompt:    wrapUpPrompt,
+		Environment:             r.environment(),
+		SubagentGenerator:       r.newSubagentGenerator,
 		// Standing session constraints bind children too: a "do not touch X"
 		// limit the user set must hold inside a leased write, not just in the
 		// parent's own turns. The scratchpad and history stay behind the
@@ -174,9 +176,19 @@ func (r *Runner) newSubagent(ctx context.Context, spec subagentSpec) (*subagent,
 		subID, child.RecordUsage, child.OnWillCompress); mgr != nil {
 		child.SetContextManager(mgr)
 	}
-	slog.Info("launching subagent", "description", spec.description, "sessionID", subID,
-		"class", spec.class, "mode", spec.mode,
-		"provider", effectiveProvider, "model", target.Model, "source", string(target.Source))
+	logArgs := []any{
+		"description", spec.description,
+		"sessionID", subID,
+		"class", spec.class,
+		"mode", spec.mode,
+		"provider", effectiveProvider,
+		"model", target.Model,
+		"source", string(target.Source),
+	}
+	if reasoningEffort != "" {
+		logArgs = append(logArgs, "reasoningEffort", reasoningEffort)
+	}
+	slog.Info("launching subagent", logArgs...)
 	return &subagent{runner: child, id: subID, desc: spec.description}, nil
 }
 

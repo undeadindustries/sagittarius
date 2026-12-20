@@ -21,6 +21,7 @@ You can customize the web tools in your `settings.json`:
   "sagittarius": {
     "web": {
       "searchEnabled": true,
+      "searchBackend": "auto",
       "fetchEnabled": true,
       "directWebFetch": false,
       "utilityModel": "gemini-2.5-flash",
@@ -31,6 +32,7 @@ You can customize the web tools in your `settings.json`:
 ```
 
 - **`searchEnabled`**: Controls whether the `google_web_search` tool is registered (default: `true`).
+- **`searchBackend`**: Backend selection policy for `google_web_search`: `auto` (default cascade: Gemini -> Brave -> DuckDuckGo), `gemini` (require Gemini grounding), `brave` (require Brave Search API, bypassing Gemini), or `duckduckgo` (force key-free DuckDuckGo HTML search).
 - **`fetchEnabled`**: Controls whether the `web_fetch` tool is registered (default: `true`).
 - **`directWebFetch`**: By default, `web_fetch` expects a prompt containing URLs and uses an LLM to summarize the fetched content based on the prompt. Enabling `directWebFetch` changes the tool to accept a single URL parameter and return the raw, converted text without LLM summarization. This is useful for building agents that need to parse raw text themselves.
 - **`utilityModel`**: The Gemini model to use for the utility client (default: `gemini-2.5-flash`).

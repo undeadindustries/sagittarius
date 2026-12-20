@@ -104,3 +104,22 @@ func TestWebUtilityModel(t *testing.T) {
 		t.Errorf("project utilityModel = %q; want gemini-2.5-pro", got)
 	}
 }
+
+func TestWebSearchBackendSettingAndValidation(t *testing.T) {
+	if got := WebSearchBackendSetting(nil, nil); got != WebSearchBackendAuto {
+		t.Errorf("default backend = %q, want auto", got)
+	}
+	global := webSettings(&SagittariusWebConfig{SearchBackend: "brave"})
+	if got := WebSearchBackendSetting(global, nil); got != WebSearchBackendBrave {
+		t.Errorf("global backend = %q, want brave", got)
+	}
+	project := webSettings(&SagittariusWebConfig{SearchBackend: "DUCKDUCKGO"})
+	if got := WebSearchBackendSetting(global, project); got != WebSearchBackendDuckDuckGo {
+		t.Errorf("project backend = %q, want duckduckgo", got)
+	}
+	if err := ValidateSagittariusSettings(&SagittariusSettings{
+		Web: &SagittariusWebConfig{SearchBackend: "bing"},
+	}); err == nil {
+		t.Fatal("expected ValidateSagittariusSettings error for unknown searchBackend")
+	}
+}
