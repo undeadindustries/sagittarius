@@ -1,0 +1,273 @@
+[
+  {
+    "Name": "read_file",
+    "Description": "Reads and returns the content of a specified file. If the file is large, the content will be truncated. The tool's response will clearly indicate if truncation has occurred and will provide details on how to read more of the file using the 'start_line' and 'end_line' parameters.",
+    "Parameters": {
+      "properties": {
+        "end_line": {
+          "description": "Optional: The 1-based line number to end reading at (inclusive).",
+          "minimum": 1,
+          "type": "integer"
+        },
+        "file_path": {
+          "description": "The path to the file to read.",
+          "type": "string"
+        },
+        "start_line": {
+          "description": "Optional: The 1-based line number to start reading from.",
+          "minimum": 1,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "file_path"
+      ],
+      "type": "object"
+    }
+  },
+  {
+    "Name": "write_file",
+    "Description": "Writes content to a specified file in the local filesystem. This tool completely OVERWRITES the file. You MUST provide the ENTIRE file content. NEVER use placeholders, truncation, or elision like '// ... existing code ...'. The user has the ability to modify `content`. If modified, this will be stated in the response.",
+    "Parameters": {
+      "properties": {
+        "content": {
+          "description": "The ENTIRE, complete content to write to the file. Do not truncate.",
+          "type": "string"
+        },
+        "file_path": {
+          "description": "The path to the file to write to.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "file_path",
+        "content"
+      ],
+      "type": "object"
+    }
+  },
+  {
+    "Name": "list_directory",
+    "Description": "Lists the names of files and subdirectories directly within a specified directory path. Can optionally ignore entries matching provided glob patterns.",
+    "Parameters": {
+      "properties": {
+        "dir_path": {
+          "description": "The path to the directory to list",
+          "type": "string"
+        },
+        "ignore": {
+          "description": "List of glob patterns to ignore",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "dir_path"
+      ],
+      "type": "object"
+    }
+  },
+  {
+    "Name": "run_shell_command",
+    "Description": "Executes a given shell command as `bash -c \u003ccommand\u003e`. Command is executed as a subprocess that leads its own process group. For long-running processes that do not exit on their own (e.g. dev servers like `python3 -m http.server`, `npm run dev`, `node server.js`), set is_background=true: the command is started, observed briefly to catch immediate failures, then left running while the tool returns its PID and a log-file path. Do NOT append `\u0026` yourself — use is_background instead. A foreground command that runs too long is automatically moved to the background so the turn is never blocked indefinitely.",
+    "Parameters": {
+      "properties": {
+        "command": {
+          "description": "Exact bash command to execute as `bash -c \u003ccommand\u003e`",
+          "type": "string"
+        },
+        "is_background": {
+          "description": "Run the command in the background and return immediately. Use for servers and other processes that never exit on their own. Output is streamed to a log file whose path is returned.",
+          "type": "boolean"
+        },
+        "timeout_seconds": {
+          "description": "Optional explicit timeout in seconds for a foreground command (1–600). When set, overrides the default 30s auto-background threshold and kills the command if it exceeds this duration.",
+          "maximum": 600,
+          "minimum": 1,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "command"
+      ],
+      "type": "object"
+    }
+  },
+  {
+    "Name": "grep_search",
+    "Description": "Searches for a regular expression pattern within file contents using ripgrep (rg).",
+    "Parameters": {
+      "properties": {
+        "after": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "before": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "case_sensitive": {
+          "description": "Case-sensitive search.",
+          "type": "boolean"
+        },
+        "context": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "dir_path": {
+          "description": "Directory or file to search. Defaults to workspace root.",
+          "type": "string"
+        },
+        "exclude_pattern": {
+          "description": "Regex pattern to exclude from results.",
+          "type": "string"
+        },
+        "fixed_strings": {
+          "description": "Treat pattern as literal string.",
+          "type": "boolean"
+        },
+        "include_pattern": {
+          "description": "Glob pattern to filter files (e.g., '*.ts').",
+          "type": "string"
+        },
+        "max_matches_per_file": {
+          "minimum": 1,
+          "type": "integer"
+        },
+        "names_only": {
+          "description": "If true, return only file paths.",
+          "type": "boolean"
+        },
+        "no_ignore": {
+          "type": "boolean"
+        },
+        "pattern": {
+          "description": "The pattern to search for.",
+          "type": "string"
+        },
+        "total_max_matches": {
+          "minimum": 1,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "pattern"
+      ],
+      "type": "object"
+    }
+  },
+  {
+    "Name": "run_project_checks",
+    "Description": "Detects the project's language stack (Go, Node/TypeScript, Python, Rust) from root marker files and runs its read-only verification checks (lint, format check, type check, build, test). Returns a structured report of each check's pass/fail plus any missing tools with an install hint. Use after editing code to confirm it is clean before declaring a task done. Set fix=true only when the user wants formatters/auto-fixers to rewrite files.",
+    "Parameters": {
+      "properties": {
+        "fix": {
+          "description": "Optional: run mutating formatters/auto-fixers instead of check-only. Disabled unless allowed by configuration; not permitted in plan or ask mode.",
+          "type": "boolean"
+        },
+        "paths": {
+          "description": "Optional: limit file-scoped checks (lint, format, typecheck) to these workspace-relative files or directories. Each check only gets the file types it reads (mypy never sees pyproject.toml); a check with no matching paths is reported as skipped. Build, vet, and test still run on the whole module.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "type": "object"
+    }
+  },
+  {
+    "Name": "edit",
+    "Description": "Replaces old_string with new_string in a file.\nPrefer this over write_file for modifying existing files, as it is much faster and reduces truncation risks.\nMatches exactly first, then falls back to Unicode-punctuation, line-trimmed, and whitespace-normalized matching when unique.",
+    "Parameters": {
+      "properties": {
+        "file_path": {
+          "description": "The absolute or workspace-relative path to the file to edit.",
+          "type": "string"
+        },
+        "new_string": {
+          "description": "The string to replace old_string with.",
+          "type": "string"
+        },
+        "old_string": {
+          "description": "The text to replace. Exact matches are preferred; unique Unicode-punctuation, line-trimmed, or whitespace-normalized matches are also accepted. If the file does not exist, leave this empty to create it.",
+          "type": "string"
+        },
+        "replace_all": {
+          "description": "If true, replaces all occurrences of old_string. If false (default), the match must be unique in the file.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "file_path",
+        "old_string",
+        "new_string"
+      ],
+      "type": "object"
+    }
+  },
+  {
+    "Name": "find_symbol",
+    "Description": "Finds where code symbols (functions, types, classes, methods, etc.) are defined or referenced across source files, using a syntax-aware parser. Prefer this over grep_search when you know a symbol name and want its definition or call sites. With no 'symbol', it returns an outline of all definitions in the given file or directory. Works on source code across many languages; it does not analyze prose or plain-text files.",
+    "Parameters": {
+      "properties": {
+        "dir_path": {
+          "description": "File or directory to search. Defaults to the workspace root.",
+          "type": "string"
+        },
+        "kind": {
+          "description": "Which occurrences to return: 'definition', 'reference', or 'all'. Defaults to 'definition'.",
+          "enum": [
+            "definition",
+            "reference",
+            "all"
+          ],
+          "type": "string"
+        },
+        "max_results": {
+          "minimum": 1,
+          "type": "integer"
+        },
+        "symbol": {
+          "description": "Symbol name to match (case-insensitive substring). Omit to outline all definitions.",
+          "type": "string"
+        }
+      },
+      "type": "object"
+    }
+  },
+  {
+    "Name": "google_web_search",
+    "Description": "Search the web for up-to-date information on any topic.",
+    "Parameters": {
+      "properties": {
+        "query": {
+          "description": "The search query. Be specific to get the best results.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "query"
+      ],
+      "type": "object"
+    }
+  },
+  {
+    "Name": "web_fetch",
+    "Description": "Fetch content from a specified URL. Use this to retrieve information from webpages to answer user questions or provide context.",
+    "Parameters": {
+      "properties": {
+        "url": {
+          "description": "The URL to fetch. Must be a valid http or https URL.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "url"
+      ],
+      "type": "object"
+    }
+  }
+]
