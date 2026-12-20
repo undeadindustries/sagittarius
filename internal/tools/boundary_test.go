@@ -129,6 +129,19 @@ func TestShellMutatesOutsideRoot(t *testing.T) {
 		{"stderr to dev null", "ls /opt 2>/dev/null", false},
 		{"stderr dup to stdout", "go build ./... 2>&1 | tail -5", false},
 		{"bash >&file outside", "make >& /tmp/build.log", true},
+		{"semicolon no space", "echo hi;rm /etc/hosts", true},
+		{"newline separator", "echo hi\nrm /etc/hosts", true},
+		{"redirect no space", "echo hi>/tmp/out.txt", true},
+		{"env assignment prefix", "FOO=1 rm /etc/hosts", true},
+		{"sudo wrapper with user flag", "sudo -u root rm -rf /etc/hosts", true},
+		{"env wrapper with assignment", "env PATH=/bin rm /etc/hosts", true},
+		{"mv source outside dest inside", "mv /etc/hosts ./hosts", true},
+		{"cp target directory short flag", "cp -t /tmp ./local.txt", true},
+		{"cp target directory long flag", "cp --target-directory=/tmp ./local.txt", true},
+		{"dd of outside", "dd if=/dev/zero of=/tmp/out.bin bs=1 count=1", true},
+		{"dd of dev null", "dd if=/dev/zero of=/dev/null bs=1 count=1", false},
+		{"cp outside with dev null redirect", "cp local.txt /tmp/out.txt >/dev/null", true},
+		{"quoted redirect harmless string", `echo "rm /etc/hosts"`, false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

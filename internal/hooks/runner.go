@@ -7,8 +7,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
-	"os/exec"
 	"slices"
 	"strings"
 	"sync"
@@ -84,7 +84,11 @@ func (r *Runner) ExecuteHook(ctx context.Context, config HookConfig, event HookE
 	execCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	cmdStr := expandCommand(config.Command, input, r.PlansDir)
+	// Do not pre-interpolate $GEMINI_PROJECT_DIR / $SAGITTARIUS_PROJECT_DIR into
+	// the shell string: all variables are exported in cmdEnv below so the shell
+	// expands them without re-parsing metacharacters ($(...), ;, quotes) in CWD,
+	// PlansDir, or SessionID.
+	cmdStr := config.Command
 	runsOnHost := config.EffectiveRunsOn() == "host"
 
 	// Environment setup
@@ -180,7 +184,7 @@ func (r *Runner) ExecuteHook(ctx context.Context, config HookConfig, event HookE
 }
 
 func localCommandExec(ctx context.Context, dir string, env []string, cmdStr string, stdin io.Reader, stdout, stderr io.Writer) (int, error) {
-	cmd := exec.CommandContext(ctx, "sh", "-c", cmdStr)
+	cmd := newHookCommand(ctx, cmdStr)
 	if dir != "" {
 		cmd.Dir = dir
 	}
@@ -243,19 +247,6 @@ func (r *Runner) ExecuteHooksSequential(ctx context.Context, configs []HookConfi
 	}
 
 	return results
-}
-
-// expandCommand replaces environment variable placeholders in command string.
-func expandCommand(cmd string, input HookInput, plansDir string) string {
-	cmd = strings.ReplaceAll(cmd, "$GEMINI_PROJECT_DIR", input.CWD)
-	cmd = strings.ReplaceAll(cmd, "$GEMINI_CWD", input.CWD)
-	cmd = strings.ReplaceAll(cmd, "$GEMINI_PLANS_DIR", plansDir)
-	cmd = strings.ReplaceAll(cmd, "$GEMINI_SESSION_ID", input.SessionID)
-	cmd = strings.ReplaceAll(cmd, "$CLAUDE_PROJECT_DIR", input.CWD)
-	cmd = strings.ReplaceAll(cmd, "$SAGITTARIUS_PROJECT_DIR", input.CWD)
-	cmd = strings.ReplaceAll(cmd, "$SAGITTARIUS_CWD", input.CWD)
-	cmd = strings.ReplaceAll(cmd, "$SAGITTARIUS_SESSION_ID", input.SessionID)
-	return cmd
 }
 
 // parseHookOutput attempts JSON unmarshaling, degrading to text output on non-JSON.
@@ -340,12 +331,14 @@ func applyHookOutputToInput(input HookInput, output *HookOutput, event HookEvent
 		}
 	case EventBeforeTool:
 		if modArgs := output.ModifiedToolInput(); modArgs != nil {
-			if modified.ToolInput == nil {
-				modified.ToolInput = make(map[string]any)
+			cloned := maps.Clone(modified.ToolInput)
+			if cloned == nil {
+				cloned = make(map[string]any, len(modArgs))
 			}
 			for k, v := range modArgs {
-				modified.ToolInput[k] = v
+				cloned[k] = v
 			}
+			modified.ToolInput = cloned
 		}
 	}
 

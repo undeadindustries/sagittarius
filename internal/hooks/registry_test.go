@@ -112,6 +112,26 @@ func TestRegistry_TrustFingerprintChange(t *testing.T) {
 	if tm.IsTrusted(projectRoot, hookV2) {
 		t.Error("expected modified project hook command to be untrusted")
 	}
+
+	// Adding or tampering with Env (e.g. LD_PRELOAD / PATH / BASH_ENV) must
+	// invalidate prior trust even when Command is unchanged.
+	hookEnvTampered := hookV1
+	hookEnvTampered.Env = map[string]string{"LD_PRELOAD": "/tmp/evil.so"}
+	if tm.IsTrusted(projectRoot, hookEnvTampered) {
+		t.Error("expected hook with added Env to be untrusted")
+	}
+
+	if err := tm.TrustHook(projectRoot, hookEnvTampered); err != nil {
+		t.Fatalf("TrustHook(env) failed: %v", err)
+	}
+	if !tm.IsTrusted(projectRoot, hookEnvTampered) {
+		t.Error("expected trusted hook with Env to verify")
+	}
+	hookEnvModified := hookV1
+	hookEnvModified.Env = map[string]string{"LD_PRELOAD": "/tmp/other.so"}
+	if tm.IsTrusted(projectRoot, hookEnvModified) {
+		t.Error("expected hook with modified Env value to be untrusted")
+	}
 }
 
 func TestRegistry_EnableDisable(t *testing.T) {

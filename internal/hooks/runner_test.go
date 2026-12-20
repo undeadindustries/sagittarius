@@ -314,3 +314,58 @@ func TestRunner_RemoteSessionClientHookDoesNotChdirToRemoteCWD(t *testing.T) {
 		t.Fatalf("expected client hook to succeed despite nonexistent remote CWD, got err=%v stderr=%q", res.Error, res.Stderr)
 	}
 }
+
+func TestExecuteHook_DoesNotShellInterpolateCWD(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	marker := filepath.Join(dir, "pwned")
+	// Craft a hostile CWD containing shell command substitution. Because
+	// ExecuteHook exports SAGITTARIUS_PROJECT_DIR in env instead of doing raw
+	// strings.ReplaceAll on cmdStr, "$SAGITTARIUS_PROJECT_DIR" must not execute
+	// the embedded command.
+	hostileCWD := filepath.Join(dir, fmt.Sprintf("$(touch %s)", marker))
+	if err := os.MkdirAll(hostileCWD, 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+
+	runner := hooks.NewRunner(dir)
+	cfg := hooks.HookConfig{
+		Type:    hooks.TypeCommand,
+		Command: `printf '%s' "$SAGITTARIUS_PROJECT_DIR"`,
+		Name:    "env-safe",
+	}
+	input := hooks.NewHookInput("sess-1", filepath.Join(dir, "transcript.jsonl"), hostileCWD, hooks.EventBeforeAgent, 1)
+
+	res := runner.ExecuteHook(context.Background(), cfg, hooks.EventBeforeAgent, input)
+	if !res.Success {
+		t.Fatalf("expected hook success, got err=%v stderr=%q", res.Error, res.Stderr)
+	}
+	if res.Stdout != hostileCWD {
+		t.Fatalf("stdout = %q, want %q", res.Stdout, hostileCWD)
+	}
+	if _, err := os.Stat(marker); !os.IsNotExist(err) {
+		t.Fatalf("command injection executed: marker file %s exists", marker)
+	}
+}
+
+func TestExecuteHooksSequential_DoesNotMutateCallerToolInput(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	runner := hooks.NewRunner(dir)
+	configs := []hooks.HookConfig{
+		{Type: hooks.TypeCommand, Command: fakeHookCommand("json_modify_tool"), Name: "mod"},
+		{Type: hooks.TypeCommand, Command: fakeHookCommand("json_allow"), Name: "allow"},
+	}
+	origArgs := map[string]any{"file_path": "original.txt"}
+	input := hooks.NewHookInput("sess-1", filepath.Join(dir, "transcript.jsonl"), dir, hooks.EventBeforeTool, 1)
+	input.ToolName = "edit"
+	input.ToolInput = origArgs
+
+	results := runner.ExecuteHooksSequential(context.Background(), configs, hooks.EventBeforeTool, input)
+	if len(results) != 2 || !results[0].Success || !results[1].Success {
+		t.Fatalf("unexpected results: %+v", results)
+	}
+	if got := origArgs["file_path"]; got != "original.txt" {
+		t.Fatalf("caller ToolInput mutated: file_path = %v, want original.txt", got)
+	}
+}

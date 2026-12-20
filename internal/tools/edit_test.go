@@ -135,3 +135,45 @@ func TestEditTool(t *testing.T) {
 		})
 	}
 }
+
+func TestEditTool_ZeroByteExistingFileWithEmptyOldString(t *testing.T) {
+	t.Parallel()
+	wsDir := t.TempDir()
+	ws, err := NewWorkspace(wsDir)
+	if err != nil {
+		t.Fatalf("NewWorkspace: %v", err)
+	}
+	tool := newEditTool(ws)
+
+	absPath := filepath.Join(wsDir, "empty.txt")
+	if err := os.WriteFile(absPath, nil, 0o644); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+
+	_, err = tool.Execute(context.Background(), map[string]any{
+		ParamFilePath:      "empty.txt",
+		EditParamOldString: "",
+		EditParamNewString: "populated\n",
+	})
+	if err != nil {
+		t.Fatalf("edit 0-byte file with empty old_string: %v", err)
+	}
+	got, err := os.ReadFile(absPath)
+	if err != nil {
+		t.Fatalf("ReadFile: %v", err)
+	}
+	if string(got) != "populated\n" {
+		t.Fatalf("content = %q, want %q", string(got), "populated\n")
+	}
+}
+
+func TestTryWhitespaceNormalizedMatch_BoundsLargeInput(t *testing.T) {
+	t.Parallel()
+	big := make([]byte, maxWhitespaceMatchBytes+100)
+	for i := range big {
+		big[i] = 'a'
+	}
+	if _, ok := tryWhitespaceNormalizedMatch(string(big), string(big), false); ok {
+		t.Fatal("expected oversized oldStr to be rejected by tryWhitespaceNormalizedMatch")
+	}
+}

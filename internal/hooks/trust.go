@@ -5,8 +5,10 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"time"
 )
@@ -41,11 +43,27 @@ func (m *TrustManager) filePath() string {
 	return filepath.Join(m.globalHome, "trusted_hooks.json")
 }
 
-// Fingerprint calculates a SHA256 hex hash for a project hook.
+// Fingerprint calculates a SHA256 hex hash for a project hook, covering the
+// project root, hook key, command, effective execution side, and sorted env
+// overrides so tampering with LD_PRELOAD/PATH/BASH_ENV or runsOn invalidates
+// prior trust.
 func Fingerprint(projectRoot string, hook HookConfig) string {
 	h := sha256.New()
 	key := hook.Key()
-	_, _ = fmt.Fprintf(h, "%s|%s|%s", projectRoot, key, hook.Command)
+	writeField := func(s string) {
+		_, _ = fmt.Fprintf(h, "%d:%s\x00", len(s), s)
+	}
+	writeField(projectRoot)
+	writeField(key)
+	writeField(hook.Command)
+	writeField(hook.EffectiveRunsOn())
+	if len(hook.Env) > 0 {
+		keys := slices.Sorted(maps.Keys(hook.Env))
+		for _, k := range keys {
+			writeField(k)
+			writeField(hook.Env[k])
+		}
+	}
 	return hex.EncodeToString(h.Sum(nil))
 }
 
@@ -145,9 +163,35 @@ func (m *TrustManager) saveLocked(tf trustFile) error {
 	if err != nil {
 		return err
 	}
-	tmp := p + ".tmp"
-	if err := os.WriteFile(tmp, b, 0o600); err != nil {
+	f, err := os.CreateTemp(filepath.Dir(p), ".trusted_hooks-*.tmp")
+	if err != nil {
 		return err
 	}
-	return os.Rename(tmp, p)
+	tmp := f.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmp)
+		}
+	}()
+	if err := f.Chmod(0o600); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if _, err := f.Write(b); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, p); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
 }

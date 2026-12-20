@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"path"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -96,7 +97,7 @@ func (t *editTool) Execute(ctx context.Context, args map[string]any) (map[string
 				return nil, fmt.Errorf("file %q does not exist, but old_string is not empty. To create a new file, old_string must be empty", relPath)
 			}
 			// Create new file
-			if err := host.MkdirAll(filepath.Dir(absPath), 0o755); err != nil {
+			if err := host.MkdirAll(hostDir(absPath), 0o755); err != nil {
 				return nil, fmt.Errorf("create parent directories: %w", err)
 			}
 			if err := host.WriteFile(absPath, []byte(newStr), 0o644); err != nil {
@@ -113,8 +114,19 @@ func (t *editTool) Execute(ctx context.Context, args map[string]any) (map[string
 
 	content := string(contentBytes)
 
-	if content != "" && oldStr == "" {
-		return nil, fmt.Errorf("old_string is empty but the file exists and is not empty. Use write_file if you intend to completely replace the file's contents, or provide the exact old_string to replace")
+	if oldStr == "" {
+		if content != "" {
+			return nil, fmt.Errorf("old_string is empty but the file exists and is not empty. Use write_file if you intend to completely replace the file's contents, or provide the exact old_string to replace")
+		}
+		// Existing 0-byte file with empty old_string: write new_string directly.
+		if err := host.WriteFile(absPath, []byte(newStr), 0o644); err != nil {
+			return nil, fmt.Errorf("failed to write file: %w", err)
+		}
+		return map[string]any{
+			"file_path": relPath,
+			"status":    "ok",
+			"message":   "File edited successfully.",
+		}, nil
 	}
 
 	// Line ending normalization. Detect file's ending, and normalize oldStr and newStr.
@@ -247,9 +259,28 @@ func tryTrimmedMatch(content, oldStr string, replaceAll bool) (string, bool) {
 	return uniqueMatch, true
 }
 
+const (
+	// maxWhitespaceMatchBytes and maxWhitespaceMatchFields bound the NFA size
+	// compiled by tryWhitespaceNormalizedMatch on large old_string inputs.
+	maxWhitespaceMatchBytes  = 32 * 1024
+	maxWhitespaceMatchFields = 1024
+)
+
+// hostDir returns the parent directory of an absolute workspace path while
+// preserving POSIX '/' separators for remote Unix paths even on a Windows client.
+func hostDir(p string) string {
+	if strings.HasPrefix(p, "/") && !strings.ContainsRune(p, '\\') {
+		return path.Dir(p)
+	}
+	return filepath.Dir(p)
+}
+
 func tryWhitespaceNormalizedMatch(content, oldStr string, replaceAll bool) (string, bool) {
+	if len(oldStr) > maxWhitespaceMatchBytes {
+		return "", false
+	}
 	fields := strings.Fields(oldStr)
-	if len(fields) == 0 {
+	if len(fields) == 0 || len(fields) > maxWhitespaceMatchFields {
 		return "", false
 	}
 
