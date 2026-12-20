@@ -219,6 +219,13 @@ type scrollBlock struct {
 	text      string
 	card      *toolCard
 	taskGroup *taskGroupBlock
+
+	// Per-block rendered line cache for text blocks (roleUser, roleResponse,
+	// roleInfo, roleError), keyed by (cachedWidth, cachedTheme, cachedText).
+	cachedWidth int
+	cachedTheme string
+	cachedText  string
+	cachedLines []scrollLine
 }
 
 type model struct {
@@ -3668,15 +3675,36 @@ func (m *model) renderScrollbackLines(width int) []scrollLine {
 			lines = append(lines, scrollLine{text: l})
 		}
 	}
-	for i, blk := range m.blocks {
+	for i := range m.blocks {
+		blk := &m.blocks[i]
 		// Separate turns visually: a blank line before each user prompt except
 		// the first block, giving the conversation a readable rhythm.
 		if blk.role == roleUser && i > 0 {
 			lines = append(lines, scrollLine{})
 		}
-		lines = append(lines, m.renderBlockLines(blk, width)...)
+		if isCacheableTextRole(blk.role) {
+			if blk.cachedLines != nil &&
+				blk.cachedWidth == width &&
+				blk.cachedTheme == m.th.Name &&
+				blk.cachedText == blk.text {
+				lines = append(lines, blk.cachedLines...)
+				continue
+			}
+			rendered := m.renderBlockLines(*blk, width)
+			blk.cachedWidth = width
+			blk.cachedTheme = m.th.Name
+			blk.cachedText = blk.text
+			blk.cachedLines = rendered
+			lines = append(lines, rendered...)
+			continue
+		}
+		lines = append(lines, m.renderBlockLines(*blk, width)...)
 	}
 	return lines
+}
+
+func isCacheableTextRole(role scrollRole) bool {
+	return role == roleUser || role == roleResponse || role == roleInfo || role == roleError
 }
 
 // roleStyle returns the prefix glyph plus the prefix and body styles for a role.

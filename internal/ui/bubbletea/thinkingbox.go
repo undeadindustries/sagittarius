@@ -2,6 +2,7 @@ package bubbletea
 
 import (
 	"strings"
+	"unicode/utf8"
 
 	"github.com/charmbracelet/bubbles/spinner"
 	"github.com/charmbracelet/lipgloss"
@@ -52,11 +53,31 @@ func (m *model) renderThinkingBox() string {
 // spinner and a "Thinking" label, wrapping the last few lines of the streamed
 // reasoning. The spinner in the border doubles as the activity indicator, so the
 // separate working line is suppressed while the box is shown.
+// maxThinkingTailBytes bounds how much of a long reasoning trace is sanitized
+// and wrapped for the 5-row thinking box on every spinner tick.
+const maxThinkingTailBytes = 4096
+
+// tailThinkingWindow returns the tail of s capped to maxThinkingTailBytes on a
+// UTF-8 rune (and preferably newline) boundary.
+func tailThinkingWindow(s string) string {
+	if len(s) <= maxThinkingTailBytes {
+		return s
+	}
+	cut := len(s) - maxThinkingTailBytes
+	for cut < len(s) && !utf8.RuneStart(s[cut]) {
+		cut++
+	}
+	if nl := strings.IndexByte(s[cut:], '\n'); nl >= 0 && nl < 256 {
+		cut += nl + 1
+	}
+	return s[cut:]
+}
+
 func renderThinkingBox(s spinner.Model, thinking string, th theme.Theme, width int) string {
 	if width < 8 {
 		width = 8
 	}
-	thinking = sanitizeDisplayText(thinking)
+	thinking = sanitizeDisplayText(tailThinkingWindow(thinking))
 
 	inner := width - 4 // "│ " + content + " │"
 	if inner < 1 {

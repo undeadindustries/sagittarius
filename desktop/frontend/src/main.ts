@@ -1,5 +1,4 @@
-import "bootstrap";
-import { DialogController } from "./dialogs.ts";
+import type { DialogController } from "./dialogs.ts";
 import { WorkspaceController } from "./workspace.ts";
 
 function boot(): void {
@@ -8,11 +7,27 @@ function boot(): void {
     throw new Error("missing #app-root container");
   }
 
-  const dialogs = new DialogController();
-  const workspace = new WorkspaceController(rootEl, {
-    openDialog: (name) => dialogs.open(name),
+  let dialogsPromise: Promise<DialogController> | null = null;
+  let workspace: WorkspaceController | null = null;
+
+  const loadDialogs = (): Promise<DialogController> => {
+    if (!dialogsPromise) {
+      dialogsPromise = import("./dialogs.ts").then(({ DialogController: Ctor }) => {
+        const ctrl = new Ctor();
+        if (workspace) {
+          ctrl.bindWorkspace(workspace);
+        }
+        return ctrl;
+      });
+    }
+    return dialogsPromise;
+  };
+
+  workspace = new WorkspaceController(rootEl, {
+    openDialog: (name) => {
+      void loadDialogs().then((ctrl) => ctrl.open(name));
+    },
   });
-  dialogs.bindWorkspace(workspace);
 
   void workspace.start();
 }

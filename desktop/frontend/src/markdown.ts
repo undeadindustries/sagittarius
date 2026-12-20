@@ -1527,6 +1527,8 @@ export function renderMarkdownInto(
   renderedBlockKeys.set(container, blocks.map(markdownBlockKey));
 }
 
+const renderedMarkdownText = new WeakMap<HTMLElement, string>();
+
 /**
  * Incrementally patches parsed markdown blocks inside `container`, preserving
  * unchanged prefix blocks (such as already-completed code blocks and their
@@ -1537,15 +1539,23 @@ export function patchMarkdownInto(
   markdown: string,
   onCopy: (code: string) => Promise<boolean> | void,
 ): void {
+  const prevKeys = renderedBlockKeys.get(container);
+  if (
+    prevKeys &&
+    container.childNodes.length === prevKeys.length &&
+    renderedMarkdownText.get(container) === markdown
+  ) {
+    return;
+  }
   const blocks = parseMarkdownBlocks(markdown);
   const nextKeys = blocks.map(markdownBlockKey);
-  const prevKeys = renderedBlockKeys.get(container);
   if (!prevKeys || container.childNodes.length !== prevKeys.length) {
     clearNode(container);
     for (const block of blocks) {
       container.appendChild(renderMarkdownBlock(block, onCopy));
     }
     renderedBlockKeys.set(container, nextKeys);
+    renderedMarkdownText.set(container, markdown);
     return;
   }
   let firstDiff = 0;
@@ -1557,6 +1567,7 @@ export function patchMarkdownInto(
     firstDiff++;
   }
   if (firstDiff === prevKeys.length && firstDiff === nextKeys.length) {
+    renderedMarkdownText.set(container, markdown);
     return;
   }
   while (container.childNodes.length > firstDiff) {
@@ -1571,6 +1582,7 @@ export function patchMarkdownInto(
     }
   }
   renderedBlockKeys.set(container, nextKeys);
+  renderedMarkdownText.set(container, markdown);
 }
 
 export interface DiffLine {
