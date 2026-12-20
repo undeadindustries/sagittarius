@@ -64,7 +64,7 @@ func (t *codeTaskTool) Name() string { return tools.CodeTaskToolName }
 
 func (t *codeTaskTool) Description() string {
 	return "Launch a write-capable coding subagent to implement a bounded module or file set autonomously. " +
-		"Issue 2+ calls in one turn to build independent modules in parallel — each subagent owns its declared non-overlapping write_paths and verifies with run_project_checks, then you run tests yourself via run_shell_command once the batch returns. " +
+		"For multi-module builds or features spanning 3+ independent components/files (e.g. data, domain, API, UI), write the minimal shared foundation/types first if needed, then issue 2+ parallel calls in one turn — each subagent owns its declared non-overlapping write_paths and verifies with run_project_checks, then you run tests yourself via run_shell_command once the batch returns. " +
 		"When launching 2+ parallel calls, pass every sibling the identical contract stating shared types, function signatures, data representations, and validation/error boundaries so siblings agree across file seams."
 }
 

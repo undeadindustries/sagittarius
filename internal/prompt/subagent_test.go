@@ -75,12 +75,21 @@ func TestReviewSubagentCharterRulesAppearOnce(t *testing.T) {
 	got := ReviewSubagentCharter()
 	for _, phrase := range []string{
 		"You cannot modify anything.",
+		"Keep reviews fast (1–3 turns).",
 		"Close with a verdict line.",
 		"VERDICT: PASS",
 		"VERDICT: FAIL",
 	} {
 		if n := strings.Count(got, phrase); n != 1 {
 			t.Errorf("phrase %q appears %d times, want exactly 1", phrase, n)
+		}
+	}
+	for name, charter := range map[string]string{
+		"research": ResearchSubagentCharter(),
+		"coding":   CodingSubagentCharter([]string{"a.go"}, ""),
+	} {
+		if strings.Contains(charter, "Keep reviews fast") {
+			t.Errorf("%s charter must not contain review-only turn rule", name)
 		}
 	}
 }

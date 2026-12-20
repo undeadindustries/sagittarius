@@ -123,6 +123,7 @@ func NewGeminiGenerator(ctx context.Context, cfg GeminiConfig) (*GeminiGenerator
 		if hc == nil {
 			hc = newProviderHTTPClient()
 		}
+		hc = wrapHTTPClientForStreamErrors(hc)
 		client, err := genai.NewClient(ctx, &genai.ClientConfig{
 			Backend:    genai.BackendGeminiAPI,
 			APIKey:     cfg.APIKey,
@@ -215,7 +216,7 @@ func (g *GeminiGenerator) streamOnce(
 	guard := newStallGuard(streamCtx, g.providerID, 0, g.firstTokenTimeout)
 	defer guard.stop()
 	guard.headersReceived()
-	streamCtx = guard.ctx
+	streamCtx, errSlot := withGeminiStreamErrSlot(guard.ctx)
 
 	stream := g.streamer.GenerateContentStream(streamCtx, model, contents, cfg)
 	var lastUsageMeta *genai.GenerateContentResponseUsageMetadata
@@ -292,6 +293,12 @@ func (g *GeminiGenerator) streamOnce(
 	}
 	if stall := guard.classify(nil); stall != nil {
 		return preOutputAttempt{emitted: emitted, err: stall}
+	}
+	if bodyErr := errSlot.load(); bodyErr != nil {
+		if ctx.Err() != nil && errors.Is(bodyErr, context.Canceled) {
+			return preOutputAttempt{emitted: emitted, err: ctx.Err()}
+		}
+		return preOutputAttempt{emitted: emitted, err: bodyErr}
 	}
 	// Emit provider-reported usage before Done (cost is not available from
 	// the Gemini API natively so CostKnown remains false). The complete

@@ -320,7 +320,7 @@ func subagentDelegationGuidance(taskEnabled, codeTaskEnabled, symbolsEnabled boo
 	}
 	if codeTaskEnabled {
 		lines = append(lines,
-			"- **Parallel Coding (`"+tools.CodeTaskToolName+"`):** When work cleanly splits into 2+ independent files, packages, or modules with clear interfaces, prefer defining the shared `contract` up front (types, function signatures, data shapes, and error boundaries) and launching parallel `"+tools.CodeTaskToolName+"` calls in one turn with disjoint `write_paths`, then running tests yourself via `"+tools.ShellToolName+"`. Keep single-file changes, exploratory refactors with moving interfaces, and tight edit-test debugging loops inline.")
+			"- **Parallel Coding (`"+tools.CodeTaskToolName+"`):** For multi-module builds or features spanning 3+ independent components/files (e.g. separate data, domain, API, and UI layers) — or any work that cleanly splits into 2+ independent files or packages with clear interfaces — write the minimal shared foundation/types first if needed, then fan out the independent modules in one parallel `"+tools.CodeTaskToolName+"` turn with disjoint `write_paths` and an identical `contract` (types, function signatures, data shapes, and error boundaries), and run tests yourself via `"+tools.ShellToolName+"`. Keep single-file changes, exploratory refactors with moving interfaces, and tight edit-test debugging loops inline.")
 	}
 	return join(lines...)
 }

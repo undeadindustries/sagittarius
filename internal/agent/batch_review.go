@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"path"
 	"strings"
 	"unicode/utf8"
 
@@ -28,12 +29,12 @@ const (
 const reviewFindingsRunes = 4000
 
 // reviewDiffRunes caps the per-file diff handed to the reviewer.
-const reviewDiffRunes = 6000
+const reviewDiffRunes = 12000
 
 // batchReviewTotalDiffRunes caps the combined diff text for one review. Past
 // it the reviewer gets a file list to read itself rather than a truncated
 // wall of diffs that hides the seams it exists to check.
-const batchReviewTotalDiffRunes = 24000
+const batchReviewTotalDiffRunes = 64000
 
 // batchReviewRequestRunes caps the user's request text handed to the reviewer
 // and fix children. The request is what the contract is checked against, so
@@ -157,7 +158,7 @@ func (r *Runner) reviewAndFix(ctx context.Context, baseID, contract string, outc
 		}
 		fixFiles = unionStrings(fixFiles, fixed)
 		files = unionStrings(files, fixed)
-		review, err = r.reviewBatch(ctx, baseID, fixRounds+1, contract, outcomes, files, emit)
+		review, err = r.reviewBatchWithDelta(ctx, baseID, fixRounds+1, contract, outcomes, files, findings, fixed, emit)
 		if err != nil {
 			return map[string]any{"verdict": reviewVerdictError, "findings": err.Error()}
 		}
@@ -184,10 +185,18 @@ func (r *Runner) reviewAndFix(ctx context.Context, baseID, contract string, outc
 // start or fails mid-run is reported as verdict "error", never fatal to the
 // hand-off.
 func (r *Runner) reviewBatch(ctx context.Context, baseID string, round int, contract string, outcomes []batchOutcome, files []string, emit func(ui.StreamEvent)) (map[string]any, error) {
+	return r.reviewBatchWithDelta(ctx, baseID, round, contract, outcomes, files, "", nil, emit)
+}
+
+func (r *Runner) reviewBatchWithDelta(ctx context.Context, baseID string, round int, contract string, outcomes []batchOutcome, files []string, priorFindings string, fixFiles []string, emit func(ui.StreamEvent)) (map[string]any, error) {
 	cardID := fmt.Sprintf("%s#review-%d", baseID, round)
+	reviewFileCount := len(files)
+	if round > 1 && len(fixFiles) > 0 {
+		reviewFileCount = len(fixFiles)
+	}
 	emit(ui.StreamEvent{
 		Type: ui.StreamToolStart, ToolName: "batch_review", ToolCallID: cardID,
-		Text:  fmt.Sprintf("Batch review, round %d (%d files)", round, len(files)),
+		Text:  fmt.Sprintf("Batch review, round %d (%d files)", round, reviewFileCount),
 		Badge: subagentBadge(r, config.SubagentReviewer),
 	})
 	finish := func(text string, isErr bool) {
@@ -202,7 +211,12 @@ func (r *Runner) reviewBatch(ctx context.Context, baseID string, round int, cont
 	defer cancel(nil)
 	defer unregister()
 
-	reviewPrompt := r.batchReviewPrompt(contract, outcomes, files)
+	var reviewPrompt string
+	if round > 1 && len(fixFiles) > 0 && strings.TrimSpace(priorFindings) != "" {
+		reviewPrompt = r.batchReReviewPrompt(round, contract, priorFindings, fixFiles, files)
+	} else {
+		reviewPrompt = r.batchReviewPrompt(contract, outcomes, files)
+	}
 	// A reviewer that returns no verdict gives the batch nothing: an empty
 	// deliverable (a reasoning-only reply ends a child turn cleanly) or a
 	// missing verdict line both land here. Retry once with an explicit nudge
@@ -357,6 +371,46 @@ func (r *Runner) batchReviewPrompt(contract string, outcomes []batchOutcome, fil
 	return b.String()
 }
 
+// batchReReviewPrompt scopes round 2+ re-reviews strictly to the prior
+// findings and the files modified by batch_fix so verification finishes in
+// 1–2 turns instead of re-auditing the entire unchanged batch.
+func (r *Runner) batchReReviewPrompt(round int, contract, priorFindings string, fixFiles, allFiles []string) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "Review this finished batch (verification round %d after automatic fix). Verify ONLY whether the prior findings below were resolved in the fixed files without introducing regressions — do not re-audit untouched files.\n\n", round)
+	if req := strings.TrimSpace(r.turnRequest); req != "" {
+		fmt.Fprintf(&b, "The user asked for:\n%s\n\n", capRunes(req, batchReviewRequestRunes))
+	}
+	if strings.TrimSpace(contract) != "" {
+		fmt.Fprintf(&b, "Shared design contract (binding on every sibling):\n%s\n\n", contract)
+	}
+	fmt.Fprintf(&b, "Prior findings to verify:\n%s\n\n", priorFindings)
+	b.WriteString("Files modified by the fix:\n")
+	for _, f := range fixFiles {
+		fmt.Fprintf(&b, "- %s\n", f)
+	}
+	if len(allFiles) > len(fixFiles) {
+		fixedSet := make(map[string]bool, len(fixFiles))
+		for _, f := range fixFiles {
+			fixedSet[f] = true
+		}
+		var untouched []string
+		for _, f := range allFiles {
+			if !fixedSet[f] {
+				untouched = append(untouched, f)
+			}
+		}
+		if len(untouched) > 0 {
+			fmt.Fprintf(&b, "\nOther files in batch (untouched by fix; inspect only if needed to check a seam): %s\n", strings.Join(untouched, ", "))
+		}
+	}
+	if diffs := r.batchReviewDiffs(fixFiles); diffs != "" {
+		fmt.Fprintf(&b, "\nDiffs for fixed files:\n%s\n", diffs)
+	} else {
+		b.WriteString("\nNo diffs are attached (snapshotting is off). Read the modified files yourself.\n")
+	}
+	return b.String()
+}
+
 // batchFixPrompt tells the fix child exactly what to repair and nothing more.
 func batchFixPrompt(contract, findings string, files []string, request string) string {
 	var b strings.Builder
@@ -376,15 +430,17 @@ func batchFixPrompt(contract, findings string, files []string, request string) s
 }
 
 // batchReviewDiffs renders per-file unified diffs from the session snapshot
-// index, capped per file and in total. Past the total cap the reviewer gets
-// the remaining file names to read itself.
+// index, capped per file and in total. Code files are prioritized ahead of
+// static assets/stylesheets/docs so cross-file logic seams fit inline first.
+// Past the total cap the reviewer gets the remaining file names to read itself.
 func (r *Runner) batchReviewDiffs(files []string) string {
 	if r.snap == nil {
 		return ""
 	}
+	ordered := prioritizeReviewFiles(files)
 	var b strings.Builder
 	total := 0
-	for i, f := range files {
+	for i, f := range ordered {
 		d, err := r.snap.Diff(f)
 		if err != nil || strings.TrimSpace(d) == "" {
 			continue
@@ -393,13 +449,43 @@ func (r *Runner) batchReviewDiffs(files []string) string {
 		n := utf8.RuneCountInString(d)
 		if total+n > batchReviewTotalDiffRunes {
 			fmt.Fprintf(&b, "(diffs omitted for size; read these files yourself: %s)\n",
-				strings.Join(files[i:], ", "))
+				strings.Join(ordered[i:], ", "))
 			break
 		}
 		b.WriteString(d + "\n")
 		total += n
 	}
 	return strings.TrimRight(b.String(), "\n")
+}
+
+// prioritizeReviewFiles returns a copy of files with logic/source files ahead
+// of bulky stylesheets, markup, data fixtures, and documentation while
+// preserving relative order within each group.
+func prioritizeReviewFiles(files []string) []string {
+	if len(files) <= 1 {
+		return files
+	}
+	primary := make([]string, 0, len(files))
+	secondary := make([]string, 0, len(files))
+	for _, f := range files {
+		if isLowPriorityReviewAsset(f) {
+			secondary = append(secondary, f)
+		} else {
+			primary = append(primary, f)
+		}
+	}
+	return append(primary, secondary...)
+}
+
+func isLowPriorityReviewAsset(p string) bool {
+	ext := strings.ToLower(path.Ext(strings.ReplaceAll(p, "\\", "/")))
+	switch ext {
+	case ".css", ".scss", ".sass", ".less", ".html", ".htm", ".svg",
+		".md", ".markdown", ".txt", ".json", ".lock", ".yaml", ".yml", ".toml", ".xml":
+		return true
+	default:
+		return false
+	}
 }
 
 // cardSink adapts a UI emit function to the ToolOutputSink a child reports

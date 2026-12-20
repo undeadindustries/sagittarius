@@ -220,6 +220,20 @@ func TestBatchReviewFailFixPass(t *testing.T) {
 	if got := gen.turns("Review this finished batch"); got != 2 {
 		t.Errorf("reviewer ran %d times, want 2 (fail, re-review)", got)
 	}
+	// Round 2 re-review must scope strictly to the prior findings and fixed file.
+	reReviewPrompt := gen.promptFor("Review this finished batch", 1)
+	if !strings.Contains(reReviewPrompt, "verification round 2") {
+		t.Errorf("round 2 prompt missing verification round header:\n%s", reReviewPrompt)
+	}
+	if !strings.Contains(reReviewPrompt, "disagree on the amount type") {
+		t.Errorf("round 2 prompt missing prior findings:\n%s", reReviewPrompt)
+	}
+	if !strings.Contains(reReviewPrompt, "Diffs for fixed files:") || !strings.Contains(reReviewPrompt, "alpha-fixed") {
+		t.Errorf("round 2 prompt missing diff for fixed file:\n%s", reReviewPrompt)
+	}
+	if strings.Contains(reReviewPrompt, "beta-after") {
+		t.Errorf("round 2 prompt should not re-inline diffs for untouched file beta/b.txt:\n%s", reReviewPrompt)
+	}
 	// The fix child generates twice: once to write, once to report.
 	if got := gen.turns("A review of the batch"); got != 2 {
 		t.Errorf("fix child generated %d turns, want 2 (write, report)", got)
@@ -441,5 +455,36 @@ func TestBatchReviewSkippedWhenDisabledOrClean(t *testing.T) {
 	}
 	if gen2.turns("Review this finished batch") != 0 {
 		t.Error("reviewer launched with nothing to review")
+	}
+}
+
+func TestPrioritizeReviewFiles(t *testing.T) {
+	t.Parallel()
+	in := []string{
+		"static/styles.css",
+		"static/index.html",
+		"app/finance.py",
+		"README.md",
+		"app/server.py",
+		"data/schema.json",
+		"pkg/handler.go",
+	}
+	got := prioritizeReviewFiles(in)
+	want := []string{
+		"app/finance.py",
+		"app/server.py",
+		"pkg/handler.go",
+		"static/styles.css",
+		"static/index.html",
+		"README.md",
+		"data/schema.json",
+	}
+	if len(got) != len(want) {
+		t.Fatalf("len(got) = %d, want %d (%v)", len(got), len(want), got)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("prioritizeReviewFiles[%d] = %q, want %q (full=%v)", i, got[i], want[i], got)
+		}
 	}
 }

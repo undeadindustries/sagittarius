@@ -224,7 +224,7 @@ func (conn VertexConnection) newClientWithHTTP(ctx context.Context) (*genai.Clie
 		if err != nil {
 			return nil, nil, fmt.Errorf("create Vertex AI HTTP client: %w", err)
 		}
-		hc = built
+		hc = wrapHTTPClientForStreamErrors(built)
 	}
 	client, err := genai.NewClient(ctx, &genai.ClientConfig{
 		Backend:     genai.BackendVertexAI,

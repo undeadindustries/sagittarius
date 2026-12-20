@@ -121,6 +121,9 @@ func TestSubagentDelegationGuidanceGated(t *testing.T) {
 		if !strings.Contains(codingOnly, "## Delegation") || !strings.Contains(codingOnly, "`code_task`") || !strings.Contains(codingOnly, "`contract`") {
 			t.Errorf("%s prompt missing code_task delegation guidance when CodeTaskEnabled", variant)
 		}
+		if !strings.Contains(codingOnly, "minimal shared foundation/types") {
+			t.Errorf("%s prompt missing two-phase greenfield/multi-module guidance when CodeTaskEnabled", variant)
+		}
 	}
 }
 
