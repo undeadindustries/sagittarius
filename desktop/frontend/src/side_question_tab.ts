@@ -563,13 +563,31 @@ export class SideQuestionTab implements PanelBodyTab {
   private resizeComposer(): void {
     const input = this.composerInputEl;
     if (!input) return;
-    input.style.height = "auto";
-    const computed = window.getComputedStyle(input);
-    const lineHeight = Number.parseFloat(computed.lineHeight) || 20;
-    const padTop = Number.parseFloat(computed.paddingTop) || 0;
-    const padBottom = Number.parseFloat(computed.paddingBottom) || 0;
-    const h = composerHeightPx(input.scrollHeight, lineHeight, padTop + padBottom);
-    input.style.height = `${h}px`;
+    const wrap = input.parentElement;
+    const prevWrapH = wrap ? wrap.offsetHeight : 0;
+    const scroll = this.scrollEl;
+    const pinnedBottom =
+      scroll !== null &&
+      scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight < 90;
+    if (wrap && prevWrapH > 0) {
+      wrap.style.minHeight = `${prevWrapH}px`;
+    }
+    try {
+      input.style.height = "auto";
+      const computed = window.getComputedStyle(input);
+      const lineHeight = Number.parseFloat(computed.lineHeight) || 20;
+      const padTop = Number.parseFloat(computed.paddingTop) || 0;
+      const padBottom = Number.parseFloat(computed.paddingBottom) || 0;
+      const h = composerHeightPx(input.scrollHeight, lineHeight, padTop + padBottom);
+      input.style.height = `${h}px`;
+    } finally {
+      if (wrap && prevWrapH > 0) {
+        wrap.style.minHeight = "";
+      }
+    }
+    if (pinnedBottom && this.scrollEl) {
+      this.scrollEl.scrollTop = this.scrollEl.scrollHeight;
+    }
   }
 
   private syncHeaderButtons(snap: SideQuestionTabSnapshot, nowMs: number): void {

@@ -4281,6 +4281,15 @@ export class WorkspaceController {
       return;
     }
 
+    const wasHidden = this.workingEl.hidden;
+    const nearBottom =
+      wasHidden &&
+      Boolean(this.transcriptEl) &&
+      this.transcriptEl.scrollHeight -
+        this.transcriptEl.scrollTop -
+        this.transcriptEl.clientHeight <
+        90;
+
     this.workingEl.classList.toggle("is-error", indicator.isError);
     if (indicator.spinning) {
       this.workingGlyphEl.textContent = frame;
@@ -4291,6 +4300,9 @@ export class WorkspaceController {
     }
     this.workingTextEl.textContent = indicator.text;
     this.workingEl.hidden = false;
+    if (nearBottom) {
+      this.transcriptEl.scrollTop = this.transcriptEl.scrollHeight;
+    }
   }
 
   private renderSidebar(): void {
@@ -11629,15 +11641,38 @@ export class WorkspaceController {
   private syncComposerHeight(): void {
     const ta = this.composerInput;
     if (!ta) return;
-    ta.style.height = "auto";
-    const cs = getComputedStyle(ta);
-    const lineHeight = Number.parseFloat(cs.lineHeight) || 20;
-    const padding =
-      (Number.parseFloat(cs.paddingTop) || 0) +
-      (Number.parseFloat(cs.paddingBottom) || 0) +
-      (Number.parseFloat(cs.borderTopWidth) || 0) +
-      (Number.parseFloat(cs.borderBottomWidth) || 0);
-    ta.style.height = `${composerHeightPx(ta.scrollHeight, lineHeight, padding)}px`;
+    const wrap =
+      this.composerBoxEl?.closest<HTMLElement>(".sag-composer-wrap") ?? this.composerBoxEl;
+    const prevWrapH = wrap ? wrap.offsetHeight : 0;
+    const pinnedBottom =
+      Boolean(this.transcriptEl) &&
+      this.transcriptEl.scrollHeight -
+        this.transcriptEl.scrollTop -
+        this.transcriptEl.clientHeight <
+        90;
+    if (wrap && prevWrapH > 0) {
+      // Lock wrapper min-height across the `height: auto` measurement so the
+      // transcript above does not expand and clamp scrollTop upward on 3+ lines.
+      wrap.style.minHeight = `${prevWrapH}px`;
+    }
+    try {
+      ta.style.height = "auto";
+      const cs = getComputedStyle(ta);
+      const lineHeight = Number.parseFloat(cs.lineHeight) || 20;
+      const padding =
+        (Number.parseFloat(cs.paddingTop) || 0) +
+        (Number.parseFloat(cs.paddingBottom) || 0) +
+        (Number.parseFloat(cs.borderTopWidth) || 0) +
+        (Number.parseFloat(cs.borderBottomWidth) || 0);
+      ta.style.height = `${composerHeightPx(ta.scrollHeight, lineHeight, padding)}px`;
+    } finally {
+      if (wrap && prevWrapH > 0) {
+        wrap.style.minHeight = "";
+      }
+    }
+    if (pinnedBottom && this.transcriptEl) {
+      this.transcriptEl.scrollTop = this.transcriptEl.scrollHeight;
+    }
   }
 
   private planDraftKey(sessionId: string, path: string): string {
