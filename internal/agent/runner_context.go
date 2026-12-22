@@ -359,9 +359,13 @@ func (r *Runner) buildGenerateRequest() *provider.GenerateRequest {
 				if mc.MaxOutputTokens != nil && *mc.MaxOutputTokens > 0 {
 					req.ModelMaxOutputTokens = *mc.MaxOutputTokens
 				}
-				if targetWire == config.WireFormatAnthropic {
+				switch targetWire {
+				case config.WireFormatAnthropic:
 					req.ModelThinkingTypes = mc.ThinkingTypes
 					req.ModelSupportedEfforts = mc.ReasoningEfforts
+				case config.WireFormatOpenAIChat:
+					req.ModelSupportedEfforts = mc.ReasoningEfforts
+					req.ModelReasoningSupportsMaxTokens = mc.ReasoningSupportsMaxTokens
 				}
 			}
 		}

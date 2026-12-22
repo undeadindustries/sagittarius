@@ -670,6 +670,16 @@ func BuildOpenAIChatRequest(req *GenerateRequest, model string, parseMode config
 	if req.Reasoning != nil && req.Reasoning.Enabled {
 		if effortSuppressesReasoning(req.Reasoning.Effort) {
 			body.Reasoning = &openAIReasoning{Enabled: false}
+		} else if req.ModelReasoningSupportsMaxTokens && len(req.ModelSupportedEfforts) == 0 {
+			budget := req.ThinkingBudgetTokens
+			if budget <= 0 {
+				budget = openRouterEffortToMaxTokens(req.Reasoning.Effort)
+			}
+			if budget > 0 {
+				body.Reasoning = &openAIReasoning{MaxTokens: budget, Enabled: true}
+			} else {
+				body.Reasoning = &openAIReasoning{Enabled: true}
+			}
 		} else {
 			body.Reasoning = &openAIReasoning{Effort: req.Reasoning.Effort, Enabled: true}
 		}
@@ -683,6 +693,26 @@ func BuildOpenAIChatRequest(req *GenerateRequest, model string, parseMode config
 	}
 	applyThinkingBudgetToChatRequest(&body, req)
 	return body
+}
+
+// openRouterEffortToMaxTokens maps discrete reasoning effort levels to token
+// budgets for OpenRouter models that advertise reasoning.supports_max_tokens
+// without discrete supported_efforts.
+func openRouterEffortToMaxTokens(effort string) int {
+	switch strings.ToLower(strings.TrimSpace(effort)) {
+	case "minimal":
+		return 1024
+	case "low":
+		return 2048
+	case "medium":
+		return 8192
+	case "high":
+		return 16384
+	case "xhigh", "max":
+		return 32768
+	default:
+		return 0
+	}
 }
 
 // applyThinkingBudgetToChatRequest sets the thinking-budget and

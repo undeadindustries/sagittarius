@@ -41,13 +41,15 @@ func ModelTemperatureRule(model string) (temp *float64, omit bool, matched bool)
 	switch {
 	case isGeminiLevelFamily(m), strings.Contains(m, "gemini-2.5"):
 		return nil, true, true
-	case strings.HasPrefix(m, "gpt-5"), strings.HasPrefix(m, "o3"), strings.HasPrefix(m, "o4"):
+	case strings.HasPrefix(m, "gpt-5"), strings.HasPrefix(m, "o1"), strings.HasPrefix(m, "o3"), strings.HasPrefix(m, "o4"):
 		return nil, true, true
 	case isClaudeTempOmitModel(m):
 		return nil, true, true
 	case strings.Contains(m, "qwen3-coder"),
+		hasFamilyPrefix(m, "qwen3.8", "qwen-3.8"),
 		hasFamilyPrefix(m, "qwen4", "qwen-4"),
-		hasFamilyPrefix(m, "deepseek-v4"):
+		hasFamilyPrefix(m, "deepseek-v4"),
+		hasFamilyPrefix(m, "mistral-5"):
 		return new(1.0), false, true
 	default:
 		return nil, false, false
@@ -63,8 +65,9 @@ func isClaudeTempOmitModel(m string) bool {
 	}
 	return strings.Contains(m, "4.7") || strings.Contains(m, "4-7") ||
 		strings.Contains(m, "4.8") || strings.Contains(m, "4-8") ||
-		strings.Contains(m, "-5") || strings.Contains(m, ".5") ||
-		strings.Contains(m, "fable-") || strings.Contains(m, "mythos")
+		strings.Contains(m, "opus-5") || strings.Contains(m, "sonnet-5") ||
+		strings.Contains(m, "haiku-5") || strings.Contains(m, "fable-5") ||
+		strings.Contains(m, "mythos")
 }
 
 // PersonalityDefaultTemperature returns the recommended generic temperature for

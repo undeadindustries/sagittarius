@@ -178,8 +178,9 @@ type openAIChatRequest struct {
 // Enabled has no omitempty because "enabled": false is the payload that turns
 // reasoning off; omitting it would silently mean "no opinion" instead.
 type openAIReasoning struct {
-	Effort  string `json:"effort,omitempty"`
-	Enabled bool   `json:"enabled"`
+	Effort    string `json:"effort,omitempty"`
+	MaxTokens int    `json:"max_tokens,omitempty"`
+	Enabled   bool   `json:"enabled"`
 }
 
 type streamOptions struct {
@@ -256,21 +257,33 @@ type openAIModelsResponse struct {
 
 type openAIModelEntry struct {
 	ID string `json:"id"`
-	// ContextLength is OpenRouter's per-model window; MaxModelLen is the
-	// vLLM/OpenAI-compat field. Either may be absent (0).
-	ContextLength int `json:"context_length"`
-	MaxModelLen   int `json:"max_model_len"`
+	// ContextLength is OpenRouter's per-model window; ContextWindow is Groq's;
+	// MaxContextLength is Mistral's; MaxModelLen is vLLM/OpenAI-compat's.
+	ContextLength    int                `json:"context_length"`
+	ContextWindow    int                `json:"context_window"`
+	MaxContextLength int                `json:"max_context_length"`
+	MaxModelLen      int                `json:"max_model_len"`
+	TopProvider      *openAITopProvider `json:"top_provider,omitempty"`
 	// Reasoning is OpenRouter's per-model reasoning capability object. Other
 	// OpenAI-compat servers omit this field entirely, which unmarshals as nil.
 	Reasoning *openAIModelReasoning `json:"reasoning,omitempty"`
 }
 
+// openAITopProvider mirrors OpenRouter's `top_provider` object, which reports
+// the routed backend's effective context length and completion cap when smaller
+// than the model family's theoretical maximum.
+type openAITopProvider struct {
+	ContextLength       int `json:"context_length"`
+	MaxCompletionTokens int `json:"max_completion_tokens"`
+}
+
 // openAIModelReasoning mirrors OpenRouter's GET /v1/models `reasoning` object.
 type openAIModelReasoning struct {
-	SupportedEfforts []string `json:"supported_efforts,omitempty"`
-	DefaultEffort    string   `json:"default_effort,omitempty"`
-	DefaultEnabled   bool     `json:"default_enabled,omitempty"`
-	Mandatory        bool     `json:"mandatory,omitempty"`
+	SupportedEfforts  []string `json:"supported_efforts,omitempty"`
+	DefaultEffort     string   `json:"default_effort,omitempty"`
+	DefaultEnabled    bool     `json:"default_enabled,omitempty"`
+	Mandatory         bool     `json:"mandatory,omitempty"`
+	SupportsMaxTokens bool     `json:"supports_max_tokens,omitempty"`
 }
 
 const (

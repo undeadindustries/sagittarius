@@ -222,19 +222,22 @@ func TestMaybeSetReasoningCapability(t *testing.T) {
 		}
 	})
 
-	t.Run("does not overwrite a user pin", func(t *testing.T) {
+	t.Run("caches metadata without overwriting a user pin", func(t *testing.T) {
 		t.Parallel()
 		s := &config.Settings{Providers: &config.ProvidersSettings{Active: string(config.BuiltInOpenAI), OpenAI: &config.ProviderInstanceConfig{
 			Models: map[string]config.ProviderModelConfig{"some/model": {ReasoningEffort: "high"}},
 		}}}
-		info := &ModelReasoningInfo{DefaultEnabled: true}
+		info := &ModelReasoningInfo{DefaultEnabled: true, SupportedEfforts: []string{"low", "high"}}
 		changed, err := MaybeSetReasoningCapability(s, string(config.BuiltInOpenAI), "some/model", info)
-		if err != nil || changed {
-			t.Fatalf("expected no change (pinned), got changed=%v err=%v", changed, err)
+		if err != nil || !changed {
+			t.Fatalf("expected metadata cached without clearing pin, got changed=%v err=%v", changed, err)
 		}
 		mc, _ := config.LookupModelConfig(s.Providers.OpenAI, "some/model")
-		if mc.ReasoningSupported != nil {
-			t.Fatalf("ReasoningSupported should remain unset when pinned: %+v", mc)
+		if mc.ReasoningEffort != "high" {
+			t.Fatalf("user ReasoningEffort pin overwritten: got %q, want high", mc.ReasoningEffort)
+		}
+		if mc.ReasoningSupported == nil || !*mc.ReasoningSupported || len(mc.ReasoningEfforts) != 2 {
+			t.Fatalf("ReasoningSupported/Efforts not cached alongside pin: %+v", mc)
 		}
 	})
 

@@ -118,9 +118,10 @@ type GenerateRequest struct {
 	// Optional per-request Anthropic model capabilities (resolved per round
 	// by Runner for req.Model so a cached generator never leaks an earlier
 	// model's output limit, thinking types, or supported effort levels).
-	ModelMaxOutputTokens  int
-	ModelThinkingTypes    []string
-	ModelSupportedEfforts []string
+	ModelMaxOutputTokens            int
+	ModelThinkingTypes              []string
+	ModelSupportedEfforts           []string
+	ModelReasoningSupportsMaxTokens bool
 	// OneShot marks auxiliary/stateless utility requests (context summarization,
 	// auto-title, memory compaction, goal evaluation) that share a cached
 	// ContentGenerator instance so stateful adapters never read or mutate the

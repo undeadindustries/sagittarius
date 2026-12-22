@@ -1295,7 +1295,7 @@ func settingsForTarget(settings *config.Settings, providerID, model string) (*co
 		}
 	}
 	clone.Providers = &prov
-	return &clone, nil
+	return clone.WithPinnedActiveProvider(active), nil
 }
 
 // auxEvaluatorTarget reports the configured off-band evaluator provider/model,

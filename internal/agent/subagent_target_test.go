@@ -181,7 +181,7 @@ func TestSubagentReasoningEffortOverridePerSlot(t *testing.T) {
 		Providers: &config.ProvidersSettings{
 			Active: "openrouter",
 			Custom: map[string]config.CustomProviderDefinition{
-				"openrouter": {WireFormat: config.WireFormatOpenAIChat, BaseURL: "https://openrouter.ai/api/v1"},
+				"openrouter": {WireFormat: config.WireFormatOpenAIChat, BaseURL: "https://openrouter.example/api/v1"},
 			},
 		},
 		Sagittarius: &config.SagittariusSettings{

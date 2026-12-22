@@ -323,6 +323,9 @@ func (r *Runner) newBtwRunner(ctx context.Context) (*Runner, error) {
 		func() string { return child.InteractionMode().String() },
 		subID, child.RecordUsage, child.OnWillCompress); mgr != nil {
 		child.SetContextManager(mgr)
+		if parentMgr := r.contextManager(); parentMgr != nil && parentMgr.Enabled() {
+			mgr.SeedCalibration(parentMgr.EstimateScale())
+		}
 	}
 	return child, nil
 }

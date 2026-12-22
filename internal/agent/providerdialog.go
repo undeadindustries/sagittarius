@@ -511,6 +511,7 @@ func (d *providerDialogDeps) SetAPIKey(ctx context.Context, id, key string) erro
 		return err
 	}
 	d.credCache().invalidateProvider(id)
+	provider.InvalidateCatalogCache(id)
 	if d.ActiveProviderID() == config.NormalizeProviderID(id) {
 		_, _, err := d.app.deps.Hooks.RebuildRunner(ctx)
 		return err
@@ -533,6 +534,7 @@ func (d *providerDialogDeps) AddCustomProvider(ctx context.Context, id string, d
 		}
 	}
 	d.credCache().invalidateProvider(id)
+	provider.InvalidateCatalogCache(id)
 	return nil
 }
 
@@ -550,6 +552,7 @@ func (d *providerDialogDeps) RemoveCustomProvider(ctx context.Context, id string
 	// Best-effort credential cleanup; ignore errors (key may not be stored).
 	_ = credentials.DeleteProviderAPIKey(ctx, id)
 	d.credCache().invalidateProvider(id)
+	provider.InvalidateCatalogCache(id)
 
 	if !wasActive {
 		return nil
@@ -620,10 +623,10 @@ func discoverModelInfos(ctx context.Context, settings *config.Settings, id strin
 		if endpoint.Bearer != "" {
 			return endpoint.Bearer
 		}
-		if endpoint.RequiresAPIKey {
-			if key, kerr := credentials.ResolveProviderAPIKey(ctx, endpoint.ProviderID); kerr == nil {
-				return key
-			}
+		// Always attempt keychain/env lookup best-effort even when APIKeyEnvVar
+		// is blank so authenticated local endpoints (e.g. oMLX) receive Bearer auth.
+		if key, kerr := credentials.ResolveProviderAPIKey(ctx, endpoint.ProviderID); kerr == nil && key != "" {
+			return key
 		}
 		return ""
 	}
@@ -665,43 +668,86 @@ func reasoningDiscoveryApplies(settings *config.Settings, providerID string) boo
 }
 
 // discoverReasoningInfosIfNeeded fetches the provider's model catalog once when
-// any of the selected models lack a cached reasoning capability and the wire
-// format has no static family table (openai-chat). Returns infos and
+// any of the selected models lack a cached context limit or (for wires without
+// a static reasoning table) a cached reasoning capability. Returns infos and
 // discovered=true only when the catalog call succeeded with a non-empty list.
 // Network I/O only — does not mutate settings.
 func discoverReasoningInfosIfNeeded(ctx context.Context, settings *config.Settings, providerID string, models []string) (infos []provider.ModelInfo, discovered bool) {
 	if settings == nil || len(models) == 0 {
 		return nil, false
 	}
-	if !reasoningDiscoveryApplies(settings, providerID) {
-		return nil, false
-	}
+	checkReasoning := reasoningDiscoveryApplies(settings, providerID)
+	needFetch := false
 	for _, m := range models {
-		if !provider.ReasoningCapabilityKnown(settings, providerID, m) {
-			infos, err := discoverModelInfos(ctx, settings, providerID)
-			if err != nil || len(infos) == 0 {
-				return nil, false
-			}
-			return infos, true
+		if !provider.HasCachedModelContextLimit(settings, providerID, m) {
+			needFetch = true
+			break
+		}
+		if checkReasoning && !provider.ReasoningCapabilityKnown(settings, providerID, m) {
+			needFetch = true
+			break
 		}
 	}
-	return nil, false
+	if !needFetch {
+		return nil, false
+	}
+	infos, err := discoverModelInfos(ctx, settings, providerID)
+	if err != nil || len(infos) == 0 {
+		return nil, false
+	}
+	return infos, true
 }
 
-// applyReasoningInfos caches discovered reasoning capability for the selected
-// models only. When discovered is true and a model has no reasoning block in
-// infos, writes ReasoningProbed so we do not re-fetch on every save while still
-// leaving ModelReasoningOptions known=false. Does not persist.
+// lookupModelFacts performs a TTL-cached, singleflight-deduplicated catalog
+// lookup for a single (providerID, model) when its context limit is not yet
+// cached in settings. Returns ok=false on cache hit, network error, or miss.
+func lookupModelFacts(ctx context.Context, settings *config.Settings, providerID, model string) (provider.ModelInfo, bool) {
+	model = strings.TrimSpace(model)
+	if settings == nil || model == "" {
+		return provider.ModelInfo{}, false
+	}
+	if provider.HasCachedModelContextLimit(settings, providerID, model) {
+		return provider.ModelInfo{}, false
+	}
+	endpoint, err := provider.ResolveEndpointForProvider(settings, providerID)
+	if err != nil {
+		return provider.ModelInfo{}, false
+	}
+	bearer := endpoint.Bearer
+	if bearer == "" {
+		if key, kerr := credentials.ResolveProviderAPIKey(ctx, endpoint.ProviderID); kerr == nil && key != "" {
+			bearer = key
+		}
+	}
+	return provider.LookupDiscoveredModel(ctx, endpoint, bearer, model)
+}
+
+// applyReasoningInfos caches discovered context limits, output-token caps,
+// thinking types, and reasoning capabilities for every selected model. When
+// discovered is true and a model has no reasoning block in infos, writes
+// ReasoningProbed so we do not re-fetch on every save while still leaving
+// ModelReasoningOptions known=false. Does not persist.
 func applyReasoningInfos(settings *config.Settings, providerID string, models []string, infos []provider.ModelInfo, discovered bool) {
 	if settings == nil || len(models) == 0 {
 		return
 	}
+	checkReasoning := reasoningDiscoveryApplies(settings, providerID)
 	for _, m := range models {
+		limit := provider.DiscoveredContextLimit(infos, m)
+		if limit == 0 {
+			limit = provider.CloudStaticContextLimit(settings, providerID, m)
+		}
+		if limit > 0 {
+			_, _ = provider.MaybeSetModelContextLimit(settings, providerID, m, limit)
+		}
 		for _, info := range infos {
 			if info.ID == m {
 				_, _ = provider.MaybeSetModelCapabilities(settings, providerID, m, info.MaxOutputTokens, info.ThinkingTypes)
 				break
 			}
+		}
+		if !checkReasoning {
+			continue
 		}
 		if reasoning := provider.ReasoningInfoForModel(infos, m); reasoning != nil {
 			_, _ = provider.MaybeSetReasoningCapability(settings, providerID, m, reasoning)

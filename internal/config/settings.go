@@ -159,6 +159,10 @@ type ProviderModelConfig struct {
 	// ReasoningDefaultEffort is the provider-advertised default effort for this
 	// model (e.g. OpenRouter default_effort). Empty when unknown.
 	ReasoningDefaultEffort string `json:"reasoningDefaultEffort,omitempty"`
+	// ReasoningSupportsMaxTokens caches OpenRouter's reasoning.supports_max_tokens
+	// flag, indicating that the model throttles thinking via reasoning.max_tokens
+	// rather than discrete reasoning.effort strings.
+	ReasoningSupportsMaxTokens bool `json:"reasoningSupportsMaxTokens,omitzero"`
 	// ReasoningProbed is true when activation-time discovery queried the
 	// provider catalog for this model and found no reasoning block. Distinct
 	// from ReasoningSupported=false (explicitly not capable): a probed-only
@@ -180,7 +184,7 @@ func (c ProviderModelConfig) IsEmpty() bool {
 		c.ReasoningSupported == nil && c.ReasoningMandatory == nil &&
 		len(c.ReasoningEfforts) == 0 && len(c.ThinkingTypes) == 0 &&
 		c.MaxOutputTokens == nil && c.ReasoningDefaultEffort == "" &&
-		!c.ReasoningProbed && c.Extra == nil
+		!c.ReasoningSupportsMaxTokens && !c.ReasoningProbed && c.Extra == nil
 }
 
 // CustomProviderDefinition is a user-defined OpenAI-compatible provider under
@@ -216,11 +220,38 @@ type Settings struct {
 	Security    *SecuritySettings    `json:"security,omitempty"`
 	// Raw preserves untouched top-level JSON keys (ui, general, mcp, …).
 	Raw map[string]json.RawMessage `json:",embed"`
+	// activeProviderPinned marks Providers.Active as an explicit in-process
+	// routing override (subagents, mode switches, --model, aux evaluator) so
+	// GEMINI_PROVIDER cannot hijack isolated provider targets.
+	activeProviderPinned bool
+}
+
+// WithPinnedActiveProvider returns a shallow copy of s whose ActiveProvider is
+// pinned to providerID, taking precedence over GEMINI_PROVIDER for targeted
+// in-process callers (subagents, mode overrides, --model, aux evaluator).
+func (s *Settings) WithPinnedActiveProvider(providerID string) *Settings {
+	if s == nil {
+		return nil
+	}
+	cp := *s
+	if s.Providers != nil {
+		ps := *s.Providers
+		ps.Active = providerID
+		cp.Providers = &ps
+	} else {
+		cp.Providers = &ProvidersSettings{Active: providerID}
+	}
+	cp.activeProviderPinned = true
+	return &cp
 }
 
 // ActiveProvider returns the effective active provider id.
-// GEMINI_PROVIDER env var overrides providers.active (fork config.ts / settingsSchema).
+// Explicit in-process pins (WithPinnedActiveProvider) win over GEMINI_PROVIDER;
+// otherwise GEMINI_PROVIDER overrides providers.active (fork config.ts / settingsSchema).
 func (s *Settings) ActiveProvider() string {
+	if s != nil && s.activeProviderPinned && s.Providers != nil && strings.TrimSpace(s.Providers.Active) != "" {
+		return s.Providers.Active
+	}
 	if v := strings.TrimSpace(os.Getenv("GEMINI_PROVIDER")); v != "" {
 		return v
 	}

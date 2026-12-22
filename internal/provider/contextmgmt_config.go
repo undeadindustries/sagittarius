@@ -14,6 +14,18 @@ import (
 const DefaultLocalContextLimit = 32_768
 
 const (
+	// largeContextWindowThreshold separates small local windows (where early
+	// 0.45 compression and adaptive tightening protect against OOM/overflow)
+	// from large cloud windows (128k–1M) where those thresholds waste most of
+	// the context window.
+	largeContextWindowThreshold = 128_000
+	// largeContextCompressionThreshold is the default unpinned compression
+	// trigger for windows >= largeContextWindowThreshold (with the 0.85 safety
+	// factor this fires at ~55% of raw window instead of ~38%).
+	largeContextCompressionThreshold = 0.65
+)
+
+const (
 	// anthropicDenseTokenizerScale is the cold-start multiplier applied to
 	// chars/4 estimates for Anthropic models using the Opus 4.7+/5.x tokenizer
 	// (~2.5 chars/token vs 4 chars/token) before live usage calibrates it.
@@ -45,6 +57,10 @@ type ContextManagementConfig struct {
 
 	// ContextLimit is the model context window in tokens.
 	ContextLimit int
+	// ContextLimitIsFallback is true only when ContextLimit fell all the way
+	// through to DefaultLocalContextLimit with no pinned, discovered, static,
+	// custom, or preset limit available.
+	ContextLimitIsFallback bool
 	// ReservedResponseTokens is the output-token reservation subtracted from
 	// the message budget (0 means use the caller's default). Anthropic sets
 	// this from the model's max_tokens because Anthropic counts input +
@@ -82,6 +98,7 @@ type ContextManagementConfig struct {
 func ResolveContextManagement(settings *config.Settings, liveModel string) ContextManagementConfig {
 	cm := ContextManagementConfig{
 		ContextLimit:             DefaultLocalContextLimit,
+		ContextLimitIsFallback:   true,
 		EstimateScale:            1.0,
 		MaskingEnabled:           true,
 		MaskingProtectLatestTurn: true,
@@ -96,7 +113,6 @@ func ResolveContextManagement(settings *config.Settings, liveModel string) Conte
 	cm.Enabled = endpoint.WireFormat == config.WireFormatOpenAIChat ||
 		endpoint.WireFormat == config.WireFormatGemini ||
 		endpoint.WireFormat == config.WireFormatAnthropic
-	cm.Adaptive = endpoint.WireFormat == config.WireFormatOpenAIChat
 
 	providerID := endpoint.ProviderID
 	// Use the caller-supplied live model for per-model lookup; fall back to the
@@ -105,14 +121,16 @@ func ResolveContextManagement(settings *config.Settings, liveModel string) Conte
 	if modelForLookup == "" {
 		modelForLookup = endpoint.Model
 	}
-	fallbackLimit := config.ProviderDefaultContextLimit(endpoint.ProviderID)
-	if fallbackLimit == 0 && isCloudStaticContextEndpoint(endpoint.ProviderID, endpoint.BaseURL) {
-		fallbackLimit = StaticContextLimit(modelForLookup)
+	staticLimit := 0
+	if isCloudStaticContextEndpoint(endpoint.ProviderID, endpoint.BaseURL) {
+		staticLimit = StaticContextLimit(modelForLookup)
 	}
-	if fallbackLimit == 0 {
-		fallbackLimit = DefaultLocalContextLimit
-	}
-	cm.ContextLimit = resolveContextLimit(settings, providerID, modelForLookup, fallbackLimit)
+	providerDefault := config.ProviderDefaultContextLimit(endpoint.ProviderID)
+	cm.ContextLimit, cm.ContextLimitIsFallback = resolveContextLimit(settings, providerID, modelForLookup, staticLimit, providerDefault)
+	// Adaptive tightening is tuned for small local windows; disable it on
+	// large-context (>= 128k) cloud models so weak tool-heavy compressions do
+	// not prematurely crush usable context down to 30%.
+	cm.Adaptive = endpoint.WireFormat == config.WireFormatOpenAIChat && cm.ContextLimit < largeContextWindowThreshold
 	if endpoint.WireFormat == config.WireFormatGemini {
 		cm.EstimateScale = geminiColdStartTokenizerScale
 	}
@@ -127,24 +145,25 @@ func ResolveContextManagement(settings *config.Settings, liveModel string) Conte
 		if endpoint.WireFormat == config.WireFormatGemini {
 			cm.CompressionThreshold = 0.5
 		} else {
-			// Seed an unpinned threshold from the system-prompt variant so lite
-			// presets compress earlier. UserSet stays false so adaptive tightening
-			// still applies on top of this base.
+			// Seed an unpinned threshold from the system-prompt variant and
+			// resolved context size so small local presets compress earlier
+			// while 128k+ windows retain most of their context before summarizing.
 			variant := config.ResolveVariant(settings, providerID, modelForLookup)
-			cm.CompressionThreshold = config.VariantCompressionThreshold(variant)
+			if cm.ContextLimit >= largeContextWindowThreshold && config.CanonicalVariant(variant) != config.VariantLite {
+				cm.CompressionThreshold = largeContextCompressionThreshold
+			} else {
+				cm.CompressionThreshold = config.VariantCompressionThreshold(variant)
+			}
 		}
 	}
 	return cm
 }
 
-func resolveContextLimit(settings *config.Settings, providerID, model string, fallback int) int {
+func resolveContextLimit(settings *config.Settings, providerID, model string, staticLimit, providerDefault int) (int, bool) {
 	inst := providerInstance(settings, providerID)
 	var modelLimit, instLimit int
+	instUserSet := false
 	if inst != nil {
-		// Always consider a per-model pin when present. A stale provider-wide
-		// pin from a larger sibling (the OpenRouter 1M / Kimi case) must not
-		// win: take the smaller of the two so an over-large limit cannot
-		// produce hard 400s.
 		if model != "" {
 			if mc, ok := config.LookupModelConfig(inst, model); ok && mc.ContextLimit != nil && *mc.ContextLimit > 0 {
 				modelLimit = *mc.ContextLimit
@@ -152,24 +171,35 @@ func resolveContextLimit(settings *config.Settings, providerID, model string, fa
 		}
 		if inst.ContextLimit != nil && *inst.ContextLimit > 0 {
 			instLimit = *inst.ContextLimit
+			instUserSet = inst.ContextLimitUserSet != nil && *inst.ContextLimitUserSet
 		}
 	}
+	preferDiscovered := config.ResolveContextLimitPreferDiscovered(settings)
 	switch {
-	case modelLimit > 0 && instLimit > 0:
-		return min(modelLimit, instLimit)
+	case modelLimit > 0 && instLimit > 0 && instUserSet && !preferDiscovered:
+		return min(modelLimit, instLimit), false
 	case modelLimit > 0:
-		return modelLimit
+		// Per-model discovered/pinned limits override stale non-user-set
+		// provider-wide limits so smaller siblings never cap larger ones.
+		return modelLimit, false
 	case instLimit > 0:
-		return instLimit
+		return instLimit, false
+	case staticLimit > 0:
+		// Per-model static cloud limits beat broad provider defaults (e.g.
+		// Claude 4.5 200k vs Anthropic 1M; GPT-5 400k vs OpenAI 128k).
+		return staticLimit, false
 	}
 	if settings.Providers != nil {
 		if custom, ok := settings.Providers.Custom[providerID]; ok {
 			if custom.DefaultContextLimit != nil && *custom.DefaultContextLimit > 0 {
-				return *custom.DefaultContextLimit
+				return *custom.DefaultContextLimit, false
 			}
 		}
 	}
-	return fallback
+	if providerDefault > 0 {
+		return providerDefault, false
+	}
+	return DefaultLocalContextLimit, true
 }
 
 func applyInstanceContextKnobs(cm *ContextManagementConfig, inst *config.ProviderInstanceConfig) {

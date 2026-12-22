@@ -93,6 +93,13 @@ func NewContextManager(
 			}
 			return provider.ResolveContextManagement(settings, liveModelFn()).ContextLimit
 		},
+		ContextLimitIsFallback: cm.ContextLimitIsFallback,
+		ContextLimitIsFallbackFn: func() bool {
+			if liveModelFn == nil {
+				return cm.ContextLimitIsFallback
+			}
+			return provider.ResolveContextManagement(settings, liveModelFn()).ContextLimitIsFallback
+		},
 		DefaultEstimateScale: cm.EstimateScale,
 		DefaultEstimateScaleFn: func() float64 {
 			if liveModelFn == nil {
@@ -142,9 +149,21 @@ func NewContextManager(
 			}
 			return resolveReserved(provider.ResolveContextManagement(settings, liveModelFn()))
 		},
-		ProactiveCompressAt:         proactiveCompressAt,
-		AdaptiveEnabled:             cm.Adaptive,
-		CompressionThreshold:        cm.CompressionThreshold,
+		ProactiveCompressAt: proactiveCompressAt,
+		AdaptiveEnabled:     cm.Adaptive,
+		AdaptiveEnabledFn: func() bool {
+			if liveModelFn == nil {
+				return cm.Adaptive
+			}
+			return provider.ResolveContextManagement(settings, liveModelFn()).Adaptive
+		},
+		CompressionThreshold: cm.CompressionThreshold,
+		CompressionThresholdFn: func() float64 {
+			if liveModelFn == nil {
+				return 0
+			}
+			return provider.ResolveContextManagement(settings, liveModelFn()).CompressionThreshold
+		},
 		CompressionThresholdUserSet: cm.CompressionThresholdUserSet,
 		PreserveFraction:            cm.PreserveFraction,
 		WriteFileToolName:           tools.WriteFileToolName,

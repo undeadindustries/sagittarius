@@ -28,6 +28,13 @@ type ManagerConfig struct {
 	// cases, which is how a large-window conversation reached a small-window
 	// model unfitted. A non-positive result falls back to ContextLimit.
 	ContextLimitFn func() int
+	// ContextLimitIsFallback reports whether ContextLimit came from the generic
+	// local fallback rather than a pinned, discovered, static, or preset limit.
+	// Only fallback limits may be raised upward by ObserveReportedContextLimit.
+	ContextLimitIsFallback bool
+	// ContextLimitIsFallbackFn, when set, dynamically reports whether the live
+	// model's context limit came from the generic local fallback.
+	ContextLimitIsFallbackFn func() bool
 	// SessionID keys adaptive state and offload directories.
 	SessionID string
 	// OutputDir is the base directory for offloaded tool output.
@@ -70,6 +77,9 @@ type ManagerConfig struct {
 
 	// AdaptiveEnabled toggles adaptive threshold tightening.
 	AdaptiveEnabled bool
+	// AdaptiveEnabledFn, when set, resolves adaptive tightening for the live
+	// model on every read so mid-session mode/model switches stay accurate.
+	AdaptiveEnabledFn func() bool
 	// AdaptiveCooldownTurns overrides the default cooldown when > 0.
 	AdaptiveCooldownTurns int
 	// AdaptiveFloor overrides the default floor when > 0.
@@ -77,6 +87,9 @@ type ManagerConfig struct {
 
 	// CompressionThreshold is the base compression trigger fraction.
 	CompressionThreshold float64
+	// CompressionThresholdFn, when set, resolves the base compression trigger
+	// fraction for the live model on every read.
+	CompressionThresholdFn func() float64
 	// CompressionThresholdUserSet disables adaptation when the user pinned it.
 	CompressionThresholdUserSet bool
 	// PreserveFraction is the fraction of recent history kept raw after compression.
@@ -127,6 +140,9 @@ type Manager struct {
 	calibMu      sync.Mutex
 	calibScale   float64
 	calibSampled bool
+
+	limitMu       sync.Mutex
+	reportedLimit int
 }
 
 const (
@@ -194,12 +210,45 @@ func (m *Manager) ContextLimit() int {
 // contextLimit resolves the window of the model that is active right now. It
 // assumes the manager is enabled; every caller checks that first.
 func (m *Manager) contextLimit() int {
+	base := m.cfg.ContextLimit
 	if m.cfg.ContextLimitFn != nil {
 		if limit := m.cfg.ContextLimitFn(); limit > 0 {
-			return limit
+			base = limit
 		}
 	}
-	return m.cfg.ContextLimit
+	m.limitMu.Lock()
+	rep := m.reportedLimit
+	m.limitMu.Unlock()
+	if rep > 0 && (base <= 0 || rep < base || m.contextLimitIsFallback()) {
+		return rep
+	}
+	return base
+}
+
+func (m *Manager) contextLimitIsFallback() bool {
+	if m.cfg.ContextLimitIsFallbackFn != nil {
+		return m.cfg.ContextLimitIsFallbackFn()
+	}
+	return m.cfg.ContextLimitIsFallback
+}
+
+// ObserveReportedContextLimit records a real context window reported by the
+// provider in an error response so subsequent budget checks and output-token
+// clamps stop using a stale estimate.
+func (m *Manager) ObserveReportedContextLimit(limit int) {
+	if m == nil || !m.cfg.Enabled || limit <= 0 {
+		return
+	}
+	m.limitMu.Lock()
+	if m.reportedLimit == 0 || limit < m.reportedLimit {
+		m.reportedLimit = limit
+	}
+	m.limitMu.Unlock()
+}
+
+// ReservedResponseTokens returns the live output-token reservation.
+func (m *Manager) ReservedResponseTokens() int {
+	return m.reservedResponseTokens()
 }
 
 // BudgetLimit returns ContextLimit scaled by EstimateSafetyFactor. Callers that
@@ -338,8 +387,9 @@ func (m *Manager) EstimateScale() float64 {
 	return m.estimateScale()
 }
 
-// ResetCalibration clears learned tokenizer calibration so the next estimate
-// uses the active model's cold-start scale (call on model/provider switches).
+// ResetCalibration clears learned tokenizer calibration and any provider-reported
+// context window override so the next estimate reflects the active model
+// (call on model/provider switches).
 func (m *Manager) ResetCalibration() {
 	if m == nil {
 		return
@@ -348,6 +398,9 @@ func (m *Manager) ResetCalibration() {
 	m.calibScale = 0
 	m.calibSampled = false
 	m.calibMu.Unlock()
+	m.limitMu.Lock()
+	m.reportedLimit = 0
+	m.limitMu.Unlock()
 }
 
 // EstimateTokens scales raw chars/4 estimation by the manager's active
@@ -724,7 +777,7 @@ func (m *Manager) applyBudgetCompression(ctx context.Context, history []Message,
 		m.setFailedCompression(true)
 	}
 
-	if m.cfg.AdaptiveEnabled {
+	if m.adaptiveEnabled() && (res.Info.Status == Compressed || res.Info.Status == CompressionFailedInflatedTokenCount) {
 		m.adaptive.RecordCompressionResult(m.cfg.SessionID,
 			res.Info.OriginalTokenCount, res.Info.NewTokenCount, turnIndex)
 	}
@@ -736,12 +789,24 @@ func (m *Manager) applyBudgetCompression(ctx context.Context, history []Message,
 	return history, false, res.Info, nil
 }
 
+func (m *Manager) adaptiveEnabled() bool {
+	if m.cfg.AdaptiveEnabledFn != nil {
+		return m.cfg.AdaptiveEnabledFn()
+	}
+	return m.cfg.AdaptiveEnabled
+}
+
 func (m *Manager) effectiveThreshold(turnIndex int) float64 {
 	base := m.cfg.CompressionThreshold
+	if m.cfg.CompressionThresholdFn != nil {
+		if live := m.cfg.CompressionThresholdFn(); live > 0 {
+			base = live
+		}
+	}
 	if base <= 0 {
 		base = DefaultLocalCompressionThreshold
 	}
-	if !m.cfg.AdaptiveEnabled {
+	if !m.adaptiveEnabled() {
 		return base
 	}
 	return m.adaptive.EffectiveCompressionThreshold(base, EffectiveThresholdOptions{

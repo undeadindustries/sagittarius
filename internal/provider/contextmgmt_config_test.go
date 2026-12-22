@@ -24,8 +24,9 @@ func TestResolveContextManagementGating(t *testing.T) {
 		// openai/openai-responses resolve through their AD-073 provider presets
 		// (internal/config/provider_presets.go), which declare a real
 		// DefaultContextLimit (128k / 400k) rather than falling back to the
-		// generic DefaultLocalContextLimit placeholder.
-		{"openai-chat is enabled and adaptive", string(config.BuiltInOpenAI), true, true, 128_000},
+		// generic DefaultLocalContextLimit placeholder. Adaptive tightening is
+		// disabled on >= 128k windows and enabled on small local windows.
+		{"openai-chat cloud 128k is enabled and not adaptive", string(config.BuiltInOpenAI), true, false, 128_000},
 		{"gemini-native is enabled but not adaptive", string(config.BuiltInGeminiAPIKey), true, false, 1_048_576},
 		{"anthropic is enabled but not adaptive", "anthropic", true, false, 1_000_000},
 		{"openai-responses is not masked", string(config.BuiltInOpenAIResponses), false, false, 400_000},

@@ -157,11 +157,6 @@ func MaybeSetReasoningCapability(settings *config.Settings, providerID, model st
 		return false, nil
 	}
 	canonical := config.NormalizeProviderID(providerID)
-	if inst := providerInstance(settings, canonical); inst != nil {
-		if mc, ok := config.LookupModelConfig(inst, model); ok && mc.ReasoningEffort != "" {
-			return false, nil
-		}
-	}
 	cfg, err := ensureProviderInstance(settings, canonical)
 	if err != nil {
 		return false, err
@@ -169,6 +164,9 @@ func MaybeSetReasoningCapability(settings *config.Settings, providerID, model st
 	if cfg.Models == nil {
 		cfg.Models = make(map[string]config.ProviderModelConfig)
 	}
+	// Cache discovered capability metadata even when the user already pinned an
+	// explicit ReasoningEffort so ModelReasoningOptions stays known=true; the
+	// user's ReasoningEffort field itself is never modified here.
 	mc := cfg.Models[model]
 	supported := info.DefaultEnabled
 	mandatory := info.Mandatory
@@ -177,13 +175,15 @@ func MaybeSetReasoningCapability(settings *config.Settings, providerID, model st
 	if mc.ReasoningSupported != nil && *mc.ReasoningSupported == supported &&
 		mc.ReasoningMandatory != nil && *mc.ReasoningMandatory == mandatory &&
 		slices.Equal(mc.ReasoningEfforts, efforts) &&
-		mc.ReasoningDefaultEffort == defaultEffort {
+		mc.ReasoningDefaultEffort == defaultEffort &&
+		mc.ReasoningSupportsMaxTokens == info.SupportsMaxTokens {
 		return false, nil
 	}
 	mc.ReasoningSupported = &supported
 	mc.ReasoningMandatory = &mandatory
 	mc.ReasoningEfforts = efforts
 	mc.ReasoningDefaultEffort = defaultEffort
+	mc.ReasoningSupportsMaxTokens = info.SupportsMaxTokens
 	mc.ReasoningProbed = false // real capability supersedes a silent probe
 	cfg.Models[model] = mc
 	return true, setProviderInstance(settings, canonical, cfg)

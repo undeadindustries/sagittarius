@@ -265,18 +265,10 @@ func WithActiveProvider(settings *config.Settings, providerID string) *config.Se
 		return nil
 	}
 	norm := config.NormalizeProviderID(providerID)
-	if norm == "" || config.NormalizeProviderID(settings.ActiveProvider()) == norm {
+	if norm == "" {
 		return settings
 	}
-	cp := *settings
-	if settings.Providers != nil {
-		ps := *settings.Providers
-		ps.Active = norm
-		cp.Providers = &ps
-	} else {
-		cp.Providers = &config.ProvidersSettings{Active: norm}
-	}
-	return &cp
+	return settings.WithPinnedActiveProvider(norm)
 }
 
 // PruneModelOverrides clears every stale (provider, model) pin in settings,

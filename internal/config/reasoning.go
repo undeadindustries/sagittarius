@@ -424,11 +424,23 @@ func ModelReasoningOptions(settings *Settings, providerID, model string) (effort
 		if inst := settings.ProviderInstance(providerID); inst != nil {
 			if mc, ok := lookupModelConfig(inst, model); ok && (len(mc.ThinkingTypes) > 0 || len(mc.ReasoningEfforts) > 0) {
 				mandatory = len(mc.ThinkingTypes) > 0 && !slices.Contains(mc.ThinkingTypes, "disabled")
-				out := make([]string, 0, 1+len(mc.ReasoningEfforts))
-				if !mandatory && !slices.Contains(mc.ReasoningEfforts, "none") {
+				discoveredEfforts := mc.ReasoningEfforts
+				if len(discoveredEfforts) == 0 {
+					// Claude 4.5 models advertise thinking.types (budget-based)
+					// without effort capabilities; fall back to the static family
+					// effort levels so low/medium/high remain selectable.
+					discoveredEfforts = anthropicStaticReasoningProfile(strings.ToLower(strings.TrimSpace(model))).ValidEfforts
+				}
+				out := make([]string, 0, 1+len(discoveredEfforts))
+				if !mandatory && !slices.Contains(discoveredEfforts, "none") {
 					out = append(out, "none")
 				}
-				out = append(out, mc.ReasoningEfforts...)
+				for _, e := range discoveredEfforts {
+					if mandatory && e == "none" {
+						continue
+					}
+					out = append(out, e)
+				}
 				return out, mc.ReasoningDefaultEffort, mandatory, true
 			}
 		}
@@ -450,6 +462,13 @@ func ModelReasoningOptions(settings *Settings, providerID, model string) (effort
 	mandatory = mc.ReasoningMandatory != nil && *mc.ReasoningMandatory
 	if !*mc.ReasoningSupported {
 		return nil, "", mandatory, true
+	}
+	if len(mc.ReasoningEfforts) == 0 && mc.ReasoningSupportsMaxTokens {
+		efforts := []string{"none", "minimal", "low", "medium", "high", "xhigh"}
+		if mandatory {
+			efforts = efforts[1:]
+		}
+		return efforts, mc.ReasoningDefaultEffort, mandatory, true
 	}
 	return append([]string(nil), mc.ReasoningEfforts...), mc.ReasoningDefaultEffort, mandatory, true
 }

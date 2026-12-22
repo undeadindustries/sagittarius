@@ -2,11 +2,15 @@ package agent
 
 import (
 	"context"
+	"net/http"
+	"net/http/httptest"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/undeadindustries/sagittarius/internal/config"
+	"github.com/undeadindustries/sagittarius/internal/credentials"
+	"github.com/undeadindustries/sagittarius/internal/provider"
 )
 
 func TestCustomCredentialStatus(t *testing.T) {
@@ -239,5 +243,79 @@ func TestWarmCredentialCachePreventsProbesInListProviders(t *testing.T) {
 	if apiCalls.Load() != warmAPICalls || saCalls.Load() != warmSACalls {
 		t.Fatalf("ListProviders triggered extra probes after warm: api %d->%d, sa %d->%d",
 			warmAPICalls, apiCalls.Load(), warmSACalls, saCalls.Load())
+	}
+}
+
+func TestDiscoverModelsSendsStoredKeyWithoutEnvVar(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("SAGITTARIUS_HOME", home)
+	t.Setenv("SAGITTARIUS_FORCE_FILE_STORAGE", "true")
+	credentials.ResetForTesting()
+	provider.ResetCatalogCacheForTest()
+	t.Cleanup(func() {
+		credentials.ResetForTesting()
+		provider.ResetCatalogCacheForTest()
+	})
+
+	const wantKey = "secret-omlx-key"
+	var sawAuth atomic.Value
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		auth := r.Header.Get("Authorization")
+		sawAuth.Store(auth)
+		if auth == "" {
+			http.Error(w, `{"error":{"message":"API key required"}}`, http.StatusUnauthorized)
+			return
+		}
+		if auth != "Bearer "+wantKey {
+			http.Error(w, `{"error":{"message":"Invalid API key"}}`, http.StatusUnauthorized)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"data":[{"id":"omlx-model","context_length":131072}]}`))
+	}))
+	t.Cleanup(srv.Close)
+
+	for _, wf := range []config.WireFormat{config.WireFormatOpenAIChat, config.WireFormatOpenAIResponses} {
+		t.Run(string(wf), func(t *testing.T) {
+			provID := "omlx-" + string(wf)
+			ctx := context.Background()
+			if err := credentials.SetProviderAPIKey(ctx, provID, wantKey); err != nil {
+				t.Fatalf("SetProviderAPIKey: %v", err)
+			}
+			settings := &config.Settings{
+				Providers: &config.ProvidersSettings{
+					Active: provID,
+					Custom: map[string]config.CustomProviderDefinition{
+						provID: {
+							BaseURL:      srv.URL + "/v1",
+							WireFormat:   wf,
+							APIKeyEnvVar: "",
+						},
+					},
+				},
+			}
+
+			sawAuth.Store("")
+			infos, err := discoverModelInfos(ctx, settings, provID)
+			if err != nil {
+				t.Fatalf("discoverModelInfos(%s): %v", wf, err)
+			}
+			if got, _ := sawAuth.Load().(string); got != "Bearer "+wantKey {
+				t.Fatalf("discoverModelInfos Authorization = %q, want %q", got, "Bearer "+wantKey)
+			}
+			if len(infos) != 1 || infos[0].ID != "omlx-model" {
+				t.Fatalf("discoverModelInfos returned %+v, want [omlx-model]", infos)
+			}
+
+			sawAuth.Store("")
+			provider.ResetCatalogCacheForTest()
+			info, ok := lookupModelFacts(ctx, settings, provID, "omlx-model")
+			if !ok || info.ContextLimit != 131_072 {
+				t.Fatalf("lookupModelFacts(%s) = (%+v, %v), want 131072/true", wf, info, ok)
+			}
+			if got, _ := sawAuth.Load().(string); got != "Bearer "+wantKey {
+				t.Fatalf("lookupModelFacts Authorization = %q, want %q", got, "Bearer "+wantKey)
+			}
+		})
 	}
 }

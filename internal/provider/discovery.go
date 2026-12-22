@@ -44,10 +44,11 @@ type ModelInfo struct {
 // a provider's models list (see openAIModelReasoning for the OpenRouter wire
 // shape this is parsed from).
 type ModelReasoningInfo struct {
-	SupportedEfforts []string
-	DefaultEffort    string
-	DefaultEnabled   bool
-	Mandatory        bool
+	SupportedEfforts  []string
+	DefaultEffort     string
+	DefaultEnabled    bool
+	Mandatory         bool
+	SupportsMaxTokens bool
 }
 
 // DiscoverModels queries GET {baseUrl}/v1/models best-effort.
@@ -121,9 +122,29 @@ func DiscoverModelsWithError(
 		}
 		limit := entry.ContextLength
 		if limit <= 0 {
+			limit = entry.ContextWindow
+		}
+		if limit <= 0 {
+			limit = entry.MaxContextLength
+		}
+		if limit <= 0 {
 			limit = entry.MaxModelLen
 		}
-		out = append(out, ModelInfo{ID: id, ContextLimit: limit, Reasoning: reasoningInfoFromWire(entry.Reasoning)})
+		maxOut := 0
+		if entry.TopProvider != nil {
+			if entry.TopProvider.ContextLength > 0 && (limit <= 0 || entry.TopProvider.ContextLength < limit) {
+				limit = entry.TopProvider.ContextLength
+			}
+			if entry.TopProvider.MaxCompletionTokens > 0 {
+				maxOut = entry.TopProvider.MaxCompletionTokens
+			}
+		}
+		out = append(out, ModelInfo{
+			ID:              id,
+			ContextLimit:    limit,
+			MaxOutputTokens: maxOut,
+			Reasoning:       reasoningInfoFromWire(entry.Reasoning),
+		})
 	}
 	sortModelInfos(out)
 	return out, nil
@@ -136,10 +157,11 @@ func reasoningInfoFromWire(w *openAIModelReasoning) *ModelReasoningInfo {
 		return nil
 	}
 	return &ModelReasoningInfo{
-		SupportedEfforts: append([]string(nil), w.SupportedEfforts...),
-		DefaultEffort:    w.DefaultEffort,
-		DefaultEnabled:   w.DefaultEnabled,
-		Mandatory:        w.Mandatory,
+		SupportedEfforts:  append([]string(nil), w.SupportedEfforts...),
+		DefaultEffort:     w.DefaultEffort,
+		DefaultEnabled:    w.DefaultEnabled,
+		Mandatory:         w.Mandatory,
+		SupportsMaxTokens: w.SupportsMaxTokens,
 	}
 }
 
@@ -557,7 +579,34 @@ var staticContextPrefixes = []struct {
 	{"claude-haiku-4-5", 200_000},
 	{"qwen4", 1_048_576},
 	{"qwen-4", 1_048_576},
+	{"qwen3.8", 262_144},
+	{"qwen-3.8", 262_144},
+	{"qwen3.6", 262_144},
+	{"qwen-3.6", 262_144},
+	{"qwen3-coder", 262_144},
+	{"qwen3", 262_144},
+	{"qwen-3", 262_144},
 	{"deepseek-v4", 1_048_576},
+	{"deepseek-v3", 131_072},
+	{"deepseek-chat", 131_072},
+	{"deepseek-reasoner", 131_072},
+	{"deepseek-r1", 131_072},
+	{"mistral-5", 262_144},
+	{"mistral-large", 262_144},
+	{"mistral-medium", 262_144},
+	{"mistral-small", 262_144},
+	{"devstral", 262_144},
+	{"codestral", 262_144},
+	{"magistral", 262_144},
+	{"grok-4", 256_000},
+	{"grok-3", 131_072},
+	{"glm-5", 131_072},
+	{"glm-4", 131_072},
+	{"kimi-k3", 262_144},
+	{"kimi-k2", 262_144},
+	{"gemini-4", 1_048_576},
+	{"gemini-3", 1_048_576},
+	{"gemini-2.5", 1_048_576},
 }
 
 // StaticContextLimit returns a known context window for an OpenAI-direct model

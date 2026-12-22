@@ -87,6 +87,13 @@ func (r *Runner) newSubagent(ctx context.Context, spec subagentSpec) (*subagent,
 	if effectiveProvider == "" {
 		effectiveProvider = r.activeProviderID()
 	}
+	if !provider.HasCachedModelContextLimit(childSettings, effectiveProvider, target.Model) {
+		if info, ok := lookupModelFacts(ctx, childSettings, effectiveProvider, target.Model); ok {
+			clone := provider.CloneSettingsForModelFacts(childSettings, effectiveProvider)
+			provider.ApplyModelFacts(clone, effectiveProvider, target.Model, info)
+			childSettings = clone
+		}
+	}
 
 	var rec *session.Recorder
 	if r.sessionRecorder != nil {

@@ -68,6 +68,9 @@ func (r *Runner) truncateHistoryForOverflow(req *provider.GenerateRequest, rawEs
 	actual, reportedLimit, hasCounts := provider.OverflowTokens(overErr)
 	mgr := r.contextManager()
 	if hasCounts && mgr != nil && mgr.Enabled() {
+		if reportedLimit > 0 {
+			mgr.ObserveReportedContextLimit(reportedLimit)
+		}
 		switch {
 		case actual > 0:
 			mgr.ObserveOverflow(rawEstimatedInput, actual)
@@ -83,7 +86,7 @@ func (r *Runner) truncateHistoryForOverflow(req *provider.GenerateRequest, rawEs
 	if hasCounts && (actual > 0 || reportedLimit > 0) && mgr != nil && mgr.Enabled() {
 		budget := mgr.MessageBudget(overhead)
 		if reportedLimit > 0 && reportedLimit < mgr.ContextLimit() {
-			effectiveBudget := int(float64(reportedLimit)*overflowReportedLimitSafety) - overhead - reservedResponseTokens
+			effectiveBudget := int(float64(reportedLimit)*overflowReportedLimitSafety) - overhead - mgr.ReservedResponseTokens()
 			if effectiveBudget < 1 {
 				effectiveBudget = 1
 			}

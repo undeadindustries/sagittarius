@@ -196,7 +196,7 @@ func TestContextFitNoticeEmptyHistory(t *testing.T) {
 func TestContextLimitIgnoresConstructionTimeModel(t *testing.T) {
 	t.Parallel()
 
-	runner := contextLimitRunner(t, "gemini-3.8-flash", "small-model", map[string]int{
+	runner := contextLimitRunner(t, "unpinned-origin-model", "small-model", map[string]int{
 		"small-model": 65_000,
 	})
 

@@ -1025,6 +1025,15 @@ func (a *App) selectLiveModel(ctx context.Context, providerID, model string, sco
 		}
 	}
 
+	if model != "" {
+		if info, ok := lookupModelFacts(ctx, a.effectiveSettings(), providerID, model); ok {
+			_ = a.persistGlobal(func(s *config.Settings) error {
+				applyReasoningInfos(s, providerID, []string{model}, []provider.ModelInfo{info}, true)
+				return nil
+			})
+		}
+	}
+
 	_, resolvedModel, err = a.deps.Hooks.RebuildRunner(ctx)
 	if err != nil {
 		return "", "", err
