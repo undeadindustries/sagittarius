@@ -113,6 +113,15 @@ func TestRenderMathInProse(t *testing.T) {
 		{"blackboard C", `$\mathbb{C}$`, "ℂ"},
 		{"logic and or", `$A \wedge B \vee C$`, "A ∧ B ∨ C"},
 		{"therefore", `$A \therefore B$`, "A ∴ B"},
+
+		// Currency + parenthesized math & orphan bare LaTeX unit regressions
+		{"escaped dollar before math", `\$98,100 and $8\text{h}$`, "$98,100 and 8h"},
+		{"currency before parenthesized math", `Revenue is $98,100 ($\text{weekdays} \times 8\text{h}$)`, "Revenue is $98,100 (weekdays × 8h)"},
+		{"dollar symbol in parens before math", `Lost Revenue ($) uses ($\text{weekdays} \times 8\text{h}$)`, "Lost Revenue ($) uses (weekdays × 8h)"},
+		{"dollar slash unit before math", `P&L $/Visit with $8\text{h}$ cap`, "P&L $/Visit with 8h cap"},
+		{"bare digit text unit with orphan closing dollar", `weekdays times 8\text{h}$. Next sentence.`, "weekdays times 8h. Next sentence."},
+		{"windows path with latex-named segments", `C:\Users\in\top\div`, `C:\Users\in\top\div`},
+		{"unc path with latex-named segments", `\\fileserver\share\in\top`, `\\fileserver\share\in\top`},
 	}
 
 	for _, tc := range tests {

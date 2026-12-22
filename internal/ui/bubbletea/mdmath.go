@@ -121,20 +121,45 @@ func renderMathInProse(s string) string {
 	runes := []rune(s)
 	var b strings.Builder
 	b.Grow(len(s))
+	expandedBareLatex := false
 	for i := 0; i < len(runes); {
 		if n := copyCodeSpan(runes, i, &b); n > 0 {
 			i += n
+			expandedBareLatex = false
+			continue
+		}
+		if runes[i] == '\\' && i+1 < len(runes) && runes[i+1] == '$' && (i == 0 || runes[i-1] != '\\') {
+			b.WriteRune('$')
+			i += 2
+			expandedBareLatex = false
 			continue
 		}
 		if inner, end, ok := scanInlineMath(runes, i); ok {
 			b.WriteString(expandLatexCommands(inner))
 			i = end
+			expandedBareLatex = false
 			continue
 		}
-		if glyph, end, ok := consumeLatexCommand(runes, i); ok {
+		if expandedBareLatex && runes[i] == '$' && i > 0 && !unicode.IsSpace(runes[i-1]) {
+			after := rune(0)
+			if i+1 < len(runes) {
+				after = runes[i+1]
+			}
+			if after == 0 || (!unicode.IsLetter(after) && !unicode.IsDigit(after) && after != '_') {
+				i++
+				expandedBareLatex = false
+				continue
+			}
+		}
+		if glyph, end, ok := consumeLatexCommandWithContext(runes, i, false); ok {
 			b.WriteString(glyph)
 			i = end
+			expandedBareLatex = true
 			continue
+		}
+		switch runes[i] {
+		case '.', ',', ';', ':', '!', '?', '\n':
+			expandedBareLatex = false
 		}
 		b.WriteRune(runes[i])
 		i++
@@ -190,29 +215,42 @@ func canOpenDollar(runes []rune, i int) bool {
 	if i+1 >= len(runes) {
 		return false
 	}
-	return !unicode.IsSpace(runes[i+1])
+	next := runes[i+1]
+	if unicode.IsSpace(next) {
+		return false
+	}
+	switch next {
+	case ')', ']', '}', ',', ';', ':', '/', '%':
+		return false
+	}
+	return true
 }
 
 func scanDollarMath(runes []rune, i int) (string, int, bool) {
 	for j := i + 1; j < len(runes); j++ {
+		if runes[j] == '\\' && j+1 < len(runes) && runes[j+1] == '$' {
+			j++
+			continue
+		}
 		if runes[j] == '`' {
 			if _, end, ok := scanCodeSpan(runes, j); ok {
 				j = end - 1
 				continue
 			}
 		}
-		if runes[j] != '$' || unicode.IsSpace(runes[j-1]) {
+		if runes[j] != '$' {
 			continue
 		}
 		if j == i+1 {
-			continue
+			return "", i, false
 		}
-		// Pandoc's tex_math_dollars rule: a closing $ immediately followed by
-		// a letter, digit, or _ starts the next shell/PHP variable rather than
-		// ending math. Without this, "$new && !empty($last_customer_thread)"
-		// loses its $ signs to a bogus "new && !empty(" span.
-		if j+1 < len(runes) && (unicode.IsLetter(runes[j+1]) || unicode.IsDigit(runes[j+1]) || runes[j+1] == '_') {
-			continue
+		prev := runes[j-1]
+		hasIdentAfter := j+1 < len(runes) && (unicode.IsLetter(runes[j+1]) || unicode.IsDigit(runes[j+1]) || runes[j+1] == '_')
+		// An unescaped $ inside single-dollar math either closes this span or
+		// starts a separate variable/currency/math token (proving runes[i] was
+		// an unclosed prose $ such as "$98,100 ... ($8\text{h}$)").
+		if unicode.IsSpace(prev) || (j > i+2 && (prev == '(' || prev == '[')) || hasIdentAfter {
+			return "", i, false
 		}
 		inner := string(runes[i+1 : j])
 		if unicode.IsDigit(runes[i+1]) && !looksLikeMathInner(inner) {
@@ -224,8 +262,12 @@ func scanDollarMath(runes []rune, i int) (string, int, bool) {
 }
 
 // looksLikeMathInner reports whether a $-span that starts with a digit is
-// actually math ($90^{\circ}$, $2 \times 3$) rather than currency ($100$).
+// actually math ($90^{\circ}$, $2 \times 3$, $8\text{h}$) rather than currency
+// ($100$, $98,100 in revenue).
 func looksLikeMathInner(s string) bool {
+	if startsWithCurrencyThenProseWord(s) {
+		return false
+	}
 	if strings.Contains(s, `\`) {
 		return true
 	}
@@ -237,6 +279,25 @@ func looksLikeMathInner(s string) bool {
 	return false
 }
 
+func startsWithCurrencyThenProseWord(s string) bool {
+	runes := []rune(s)
+	idx := 0
+	for idx < len(runes) && (unicode.IsDigit(runes[idx]) || runes[idx] == ',' || runes[idx] == '.') {
+		idx++
+	}
+	if idx == 0 || idx >= len(runes) || !unicode.IsSpace(runes[idx]) {
+		return false
+	}
+	for idx < len(runes) && unicode.IsSpace(runes[idx]) {
+		idx++
+	}
+	letters := 0
+	for idx+letters < len(runes) && unicode.IsLetter(runes[idx+letters]) {
+		letters++
+	}
+	return letters >= 2
+}
+
 func scanParenMath(runes []rune, i int) (string, int, bool) {
 	return scanDelimited(runes, i+2, []rune(`\)`))
 }
@@ -244,6 +305,10 @@ func scanParenMath(runes []rune, i int) (string, int, bool) {
 func scanDelimited(runes []rune, start int, close []rune) (string, int, bool) {
 	n := len(close)
 	for j := start; j+n <= len(runes); j++ {
+		if runes[j] == '\\' && j+1 < len(runes) && runes[j+1] == '$' && len(close) > 0 && close[0] == '$' {
+			j++
+			continue
+		}
 		if matchRunes(runes[j:], close) {
 			return string(runes[start:j]), j + n, true
 		}
@@ -368,24 +433,54 @@ func consumeScript(runes []rune, i int) (string, int, bool) {
 	return string(op) + "(" + expandedArg + ")", nextI, true
 }
 
+func tokenLooksLikePathBefore(runes []rune, slashIdx int) bool {
+	start := slashIdx
+	for start > 0 && !unicode.IsSpace(runes[start-1]) {
+		start--
+	}
+	for k := start; k < slashIdx; k++ {
+		if runes[k] == '\\' || runes[k] == '/' || runes[k] == ':' {
+			return true
+		}
+	}
+	return false
+}
+
 func consumeLatexCommand(runes []rune, i int) (string, int, bool) {
-	if i >= len(runes) || runes[i] != '\\' {
+	return consumeLatexCommandWithContext(runes, i, true)
+}
+
+func consumeLatexCommandWithContext(runes []rune, i int, inMath bool) (string, int, bool) {
+	if i >= len(runes) || runes[i] != '\\' || i+1 >= len(runes) {
 		return "", i, false
 	}
-	if i+1 >= len(runes) {
-		return "", i, false
-	}
-	if runes[i+1] == '\\' {
-		return " ", i + 2, true
-	}
-	if runes[i+1] == '{' || runes[i+1] == '}' {
-		return string(runes[i+1]), i + 2, true
-	}
-	if runes[i+1] == '|' {
-		return "‖", i + 2, true
-	}
-	if space, ok := latexSpaceCmds[string(runes[i+1])]; ok && !unicode.IsLetter(runes[i+1]) {
-		return space, i + 2, true
+	c1 := runes[i+1]
+	if inMath {
+		if c1 == '\\' {
+			return " ", i + 2, true
+		}
+		switch c1 {
+		case '{', '}', '$', '%', '&', '#', '_':
+			return string(c1), i + 2, true
+		case '|':
+			return "‖", i + 2, true
+		}
+		if space, ok := latexSpaceCmds[string(c1)]; ok && !unicode.IsLetter(c1) {
+			return space, i + 2, true
+		}
+	} else {
+		if c1 == '{' || c1 == '}' {
+			return string(c1), i + 2, true
+		}
+		if i > 0 {
+			prev := runes[i-1]
+			if prev == '\\' || prev == ':' || prev == '/' || unicode.IsLetter(prev) {
+				return "", i, false
+			}
+			if unicode.IsDigit(prev) && tokenLooksLikePathBefore(runes, i) {
+				return "", i, false
+			}
+		}
 	}
 	end := i + 1
 	for end < len(runes) && unicode.IsLetter(runes[end]) {

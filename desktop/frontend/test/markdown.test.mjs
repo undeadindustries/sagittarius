@@ -243,6 +243,39 @@ test("renderMathInProse preserves UNC paths, Windows path segments, and balanced
   );
   // Standalone LaTeX math and glyphs outside paths still render.
   assert.equal(renderMathInProse("A \\rightarrow B and $x^2 + y^2$"), "A → B and x² + y²");
+  // Currency, ($) / $/Visit symbols, escaped \$, digit-prefixed \text{h}, and orphan closing $.
+  assert.equal(renderMathInProse("\\$98,100 and $8\\text{h}$"), "$98,100 and 8h");
+  assert.equal(
+    renderMathInProse("Revenue is $98,100 ($\\text{weekdays} \\times 8\\text{h}$)."),
+    "Revenue is $98,100 (weekdays × 8h).",
+  );
+  assert.equal(
+    renderMathInProse("Lost Revenue ($) and P&L $/Visit use ($\\text{weekdays} \\times 8\\text{h}$)."),
+    "Lost Revenue ($) and P&L $/Visit use (weekdays × 8h).",
+  );
+  assert.equal(
+    renderMathInProse("weekdays times 8\\text{h}$. A therapist who over-billed"),
+    "weekdays times 8h. A therapist who over-billed",
+  );
+});
+
+test("multi-line inline and display math inside paragraphs renders across line breaks", (t) => {
+  installFakeDom(t);
+  const md = [
+    "Schedule Open = $\\text{weekdays}",
+    "\\times 8\\text{h}$. Next sentence.",
+    "",
+    "$$",
+    "\\text{Lost Hours} = \\text{weekdays} \\times 8\\text{h}",
+    "$$",
+  ].join("\n");
+  const blocks = parseMarkdownBlocks(md);
+  assert.equal(blocks.length, 2);
+  const p1 = renderMarkdownBlock(blocks[0], () => {});
+  assert.ok(p1.childNodes.some((n) => n.tagName === "BR"));
+  assert.equal(p1.textContent, "Schedule Open = weekdays× 8h. Next sentence.");
+  const p2 = renderMarkdownBlock(blocks[1], () => {});
+  assert.equal(p2.textContent, "Lost Hours = weekdays × 8h");
 });
 
 test("patchMarkdownInto stays coherent with renderMarkdownInto cache updates", (t) => {

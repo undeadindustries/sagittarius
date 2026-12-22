@@ -222,6 +222,10 @@ function scanDelimitedMath(
   close: readonly string[],
 ): { inner: string; end: number; ok: boolean } {
   for (let j = start; j + close.length <= chars.length; j++) {
+    if (chars[j] === "\\" && chars[j + 1] === "$" && close[0] === "$") {
+      j++;
+      continue;
+    }
     if (matchCharsAt(chars, j, close)) {
       return { inner: chars.slice(start, j).join(""), end: j + close.length, ok: true };
     }
@@ -230,6 +234,11 @@ function scanDelimitedMath(
 }
 
 function looksLikeMathInner(s: string): boolean {
+  // Reject currency spans like "$98,100 in revenue" where leading digits/commas
+  // are followed by whitespace and a multi-letter prose word rather than math.
+  if (/^\d[\d,.]*\s+[A-Za-z]{2,}/.test(s)) {
+    return false;
+  }
   if (s.includes("\\")) return true;
   for (const ch of s) {
     if (isLetterChar(ch)) return true;
@@ -237,11 +246,24 @@ function looksLikeMathInner(s: string): boolean {
   return false;
 }
 
+const NON_MATH_DOLLAR_NEXT = new Set([")", "]", "}", ",", ";", ":", "/", "%"]);
+
+function canOpenDollarAt(chars: readonly string[], i: number): boolean {
+  const nextCh = chars[i + 1] ?? "";
+  if (!nextCh || isSpaceChar(nextCh)) return false;
+  if (NON_MATH_DOLLAR_NEXT.has(nextCh)) return false;
+  return true;
+}
+
 function scanDollarMath(
   chars: readonly string[],
   i: number,
 ): { inner: string; end: number; ok: boolean } {
   for (let j = i + 1; j < chars.length; j++) {
+    if (chars[j] === "\\" && chars[j + 1] === "$") {
+      j++;
+      continue;
+    }
     if (chars[j] === "`") {
       const sp = scanBacktickCodeSpan(chars, j);
       if (sp.ok) {
@@ -249,14 +271,21 @@ function scanDollarMath(
         continue;
       }
     }
-    const prev = chars[j - 1] ?? "";
-    if (chars[j] !== "$" || isSpaceChar(prev)) {
+    if (chars[j] !== "$") {
       continue;
     }
-    if (j === i + 1) continue;
+    if (j === i + 1) return { inner: "", end: i, ok: false };
+    const prev = chars[j - 1] ?? "";
     const after = chars[j + 1] ?? "";
-    if (after && (isLetterChar(after) || isDigitChar(after) || after === "_")) {
-      continue;
+    // An unescaped $ inside single-dollar math either closes this span or
+    // starts a separate currency/variable/math token (which proves chars[i]
+    // was an unclosed prose $ such as "$98,100 ... ($8\text{h}$)").
+    if (
+      isSpaceChar(prev) ||
+      (j > i + 2 && (prev === "(" || prev === "[")) ||
+      (after !== "" && (isLetterChar(after) || isDigitChar(after) || after === "_"))
+    ) {
+      return { inner: "", end: i, ok: false };
     }
     const inner = chars.slice(i + 1, j).join("");
     const first = chars[i + 1] ?? "";
@@ -280,8 +309,7 @@ function scanInlineMath(
   }
   if (ch !== "$") return { inner: "", end: i, ok: false };
   if (chars[i + 1] === "$") return scanDelimitedMath(chars, i + 2, ["$", "$"]);
-  const nextCh = chars[i + 1] ?? "";
-  if (!nextCh || isSpaceChar(nextCh)) return { inner: "", end: i, ok: false };
+  if (!canOpenDollarAt(chars, i)) return { inner: "", end: i, ok: false };
   return scanDollarMath(chars, i);
 }
 
@@ -422,6 +450,15 @@ function consumeScript(
   return { glyph: `${op}(${expanded})`, end: argRes.end, ok: true };
 }
 
+function tokenLooksLikePathBefore(chars: readonly string[], slashIdx: number): boolean {
+  let start = slashIdx;
+  while (start > 0 && !isSpaceChar(chars[start - 1] ?? "")) {
+    start--;
+  }
+  const prefix = chars.slice(start, slashIdx).join("");
+  return prefix.includes("\\") || prefix.includes("/") || prefix.includes(":");
+}
+
 function consumeLatexCommand(
   chars: readonly string[],
   i: number,
@@ -433,18 +470,27 @@ function consumeLatexCommand(
   const c1 = chars[i + 1] ?? "";
   if (inMath) {
     if (c1 === "\\") return { glyph: " ", end: i + 2, ok: true };
-    if (c1 === "{" || c1 === "}") return { glyph: c1, end: i + 2, ok: true };
+    if (c1 === "{" || c1 === "}" || c1 === "$" || c1 === "%" || c1 === "&" || c1 === "#" || c1 === "_") {
+      return { glyph: c1, end: i + 2, ok: true };
+    }
     if (c1 === "|") return { glyph: "‖", end: i + 2, ok: true };
     const sp = LATEX_SPACE_CMDS[c1];
     if (sp !== undefined && !isLetterChar(c1)) {
       return { glyph: sp, end: i + 2, ok: true };
     }
-  } else if (i > 0) {
-    // Outside math delimiters, do not rewrite path segments like C:\Users\in\top
-    // or UNC paths like \\server\share.
-    const prev = chars[i - 1] ?? "";
-    if (prev === "\\" || prev === ":" || prev === "/" || isLetterChar(prev) || isDigitChar(prev)) {
-      return { glyph: "", end: i, ok: false };
+  } else {
+    if (c1 === "{" || c1 === "}") return { glyph: c1, end: i + 2, ok: true };
+    if (i > 0) {
+      // Outside math delimiters, preserve Windows/UNC path segments like
+      // C:\Users\in\top or \\server\share\in, while allowing digit-prefixed
+      // units/expressions like 8\text{h} or 2\pi when not inside a path token.
+      const prev = chars[i - 1] ?? "";
+      if (prev === "\\" || prev === ":" || prev === "/" || isLetterChar(prev)) {
+        return { glyph: "", end: i, ok: false };
+      }
+      if (isDigitChar(prev) && tokenLooksLikePathBefore(chars, i)) {
+        return { glyph: "", end: i, ok: false };
+      }
     }
   }
   let end = i + 1;
@@ -586,14 +632,23 @@ export function renderMathInProse(s: string): string {
   }
   const chars = Array.from(s);
   let out = "";
+  let expandedBareLatex = false;
   for (let i = 0; i < chars.length; ) {
     if (chars[i] === "`") {
       const sp = scanBacktickCodeSpan(chars, i);
       if (sp.ok) {
         out += chars.slice(i, sp.end).join("");
         i = sp.end;
+        expandedBareLatex = false;
         continue;
       }
+    }
+    // Escaped literal dollar (\$100) renders as $ and never opens math mode.
+    if (chars[i] === "\\" && chars[i + 1] === "$" && (i === 0 || chars[i - 1] !== "\\")) {
+      out += "$";
+      i += 2;
+      expandedBareLatex = false;
+      continue;
     }
     // Preserve markdown link destination URLs verbatim (including balanced parens
     // such as Wikipedia URLs) so query params like $a aren't rewritten.
@@ -616,6 +671,7 @@ export function renderMathInProse(s: string): string {
       if (closeIdx > i + 2) {
         out += chars.slice(i, closeIdx + 1).join("");
         i = closeIdx + 1;
+        expandedBareLatex = false;
         continue;
       }
     }
@@ -623,15 +679,32 @@ export function renderMathInProse(s: string): string {
     if (math.ok) {
       out += expandLatexCommands(math.inner);
       i = math.end;
+      expandedBareLatex = false;
       continue;
+    }
+    // Strip an orphan closing $ immediately terminating a half-delimited bare
+    // LaTeX expression (e.g. model typo "times 8\text{h}$."), without touching
+    // currency ($50) or shell variables ($PATH).
+    if (expandedBareLatex && chars[i] === "$" && i > 0 && !isSpaceChar(chars[i - 1] ?? "")) {
+      const after = chars[i + 1] ?? "";
+      if (after === "" || (!isLetterChar(after) && !isDigitChar(after) && after !== "_")) {
+        i++;
+        expandedBareLatex = false;
+        continue;
+      }
     }
     const cmd = consumeLatexCommand(chars, i, false);
     if (cmd.ok) {
       out += cmd.glyph;
       i = cmd.end;
+      expandedBareLatex = true;
       continue;
     }
-    out += chars[i] ?? "";
+    const cur = chars[i] ?? "";
+    if (cur === "." || cur === "," || cur === ";" || cur === ":" || cur === "!" || cur === "?" || cur === "\n") {
+      expandedBareLatex = false;
+    }
+    out += cur;
     i++;
   }
   return out;
@@ -1320,12 +1393,12 @@ function renderTokensInto(parent: HTMLElement, tokens: readonly InlineToken[]): 
 }
 
 function renderInlineInto(parent: HTMLElement, text: string): void {
-  const lines = text.split("\n");
+  const lines = renderMathInProse(text).split("\n");
   lines.forEach((line, idx) => {
     if (idx > 0) {
       parent.appendChild(document.createElement("br"));
     }
-    renderTokensInto(parent, parseInlineTokens(line));
+    renderTokensInto(parent, tokenizeInline(line, true));
   });
 }
 

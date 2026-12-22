@@ -84,9 +84,45 @@ func renderMarkdownLines(text string, width int, th theme.Theme) []mdLine {
 			i = nextI - 1
 			continue
 		}
+		if joined, endIdx, ok := collectMultiLineDisplayMath(lines, i); ok {
+			out = append(out, renderProseRows(joined, width, th)...)
+			i = endIdx
+			continue
+		}
 		out = append(out, renderProseRows(line.Text, width, th)...)
 	}
 	return out
+}
+
+// collectMultiLineDisplayMath joins a multi-line $$...$$ or \[...\] block across
+// consecutive LineProse rows so display formulas do not leak raw delimiters.
+func collectMultiLineDisplayMath(lines []mdfence.Line, start int) (string, int, bool) {
+	first := strings.TrimSpace(lines[start].Text)
+	var closeMarker string
+	switch {
+	case strings.HasPrefix(first, "$$") && strings.Count(first, "$$") == 1:
+		closeMarker = "$$"
+	case strings.HasPrefix(first, `\[`) && !strings.Contains(first, `\]`):
+		closeMarker = `\]`
+	default:
+		return "", start, false
+	}
+	var parts []string
+	parts = append(parts, strings.TrimSpace(lines[start].Text))
+	for j := start + 1; j < len(lines); j++ {
+		if lines[j].Kind != mdfence.LineProse {
+			return "", start, false
+		}
+		t := strings.TrimSpace(lines[j].Text)
+		if t == "" {
+			return "", start, false
+		}
+		parts = append(parts, t)
+		if strings.Contains(t, closeMarker) {
+			return strings.Join(parts, " "), j, true
+		}
+	}
+	return "", start, false
 }
 
 // renderMarkdown converts assistant text into styled, width-wrapped lines.
