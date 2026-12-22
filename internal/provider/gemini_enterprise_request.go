@@ -215,6 +215,11 @@ func (g *GeminiEnterpriseGenerator) GenerateContentStream(
 			}, body)
 		}
 
+		targetURL := g.url
+		if len(wire.FileIDs) > 0 && g.alphaURL != "" {
+			targetURL = g.alphaURL
+		}
+
 		var (
 			capturedSession string
 			poisonedSession bool
@@ -222,7 +227,7 @@ func (g *GeminiEnterpriseGenerator) GenerateContentStream(
 		err = runWithPreOutputRetry(ctx, g.providerID, ch, g.retryBackoffs, func() preOutputAttempt {
 			capturedSession = ""
 			poisonedSession = false
-			res := g.streamOnce(ctx, body, prep.shimActive, prep.tools, ch, &capturedSession, &poisonedSession)
+			res := g.streamOnce(ctx, targetURL, body, prep.shimActive, prep.tools, ch, &capturedSession, &poisonedSession)
 			res.onTransportRetry = func() { closeIdleConnections(g.client) }
 			return res
 		})

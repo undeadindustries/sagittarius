@@ -1548,6 +1548,7 @@ func TestGeminiEnterpriseGroundingCitationsAndContextFiles(t *testing.T) {
 		engineProbes   int
 		uploadPaths    []string
 		uploadRequests []addContextFileRequest
+		assistPaths    []string
 		assistRequests []streamAssistRequest
 	)
 
@@ -1574,6 +1575,7 @@ func TestGeminiEnterpriseGroundingCitationsAndContextFiles(t *testing.T) {
 				fileID,
 			)
 		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, ":streamAssist"):
+			assistPaths = append(assistPaths, r.URL.Path)
 			var req streamAssistRequest
 			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 				http.Error(w, err.Error(), http.StatusBadRequest)
@@ -1670,11 +1672,14 @@ func TestGeminiEnterpriseGroundingCitationsAndContextFiles(t *testing.T) {
 	if len(uploadPaths) != 2 {
 		t.Fatalf("uploadPaths = %v, want 2 uploads", uploadPaths)
 	}
-	if !strings.HasSuffix(uploadPaths[0], "/sessions/-:addContextFile") {
-		t.Fatalf("uploadPaths[0] = %q, want .../sessions/-:addContextFile", uploadPaths[0])
+	if !strings.HasPrefix(uploadPaths[0], "/v1alpha/") || !strings.HasSuffix(uploadPaths[0], "/sessions/-:addContextFile") {
+		t.Fatalf("uploadPaths[0] = %q, want /v1alpha/.../sessions/-:addContextFile", uploadPaths[0])
 	}
-	if !strings.HasSuffix(uploadPaths[1], "/sessions/sess-upload:addContextFile") {
-		t.Fatalf("uploadPaths[1] = %q, want .../sessions/sess-upload:addContextFile", uploadPaths[1])
+	if !strings.HasPrefix(uploadPaths[1], "/v1alpha/") || !strings.HasSuffix(uploadPaths[1], "/sessions/sess-upload:addContextFile") {
+		t.Fatalf("uploadPaths[1] = %q, want /v1alpha/.../sessions/sess-upload:addContextFile", uploadPaths[1])
+	}
+	if len(assistPaths) != 1 || !strings.HasPrefix(assistPaths[0], "/v1alpha/") {
+		t.Fatalf("assistPaths = %v, want 1 /v1alpha/ :streamAssist call when fileIds present", assistPaths)
 	}
 	if uploadRequests[0].MimeType != "image/png" || uploadRequests[1].MimeType != "application/pdf" {
 		t.Fatalf("uploadRequests = %+v", uploadRequests)
@@ -1697,6 +1702,40 @@ func TestGeminiEnterpriseGroundingCitationsAndContextFiles(t *testing.T) {
 		gotDS[0].DataStore != "projects/987654321098/locations/global/collections/default_collection/dataStores/drive-ds" ||
 		gotDS[1].DataStore != "projects/111222333444/locations/global/collections/default_collection/dataStores/explicit-ds" {
 		t.Fatalf("DataStoreSpecs = %+v", gotDS)
+	}
+}
+
+func TestExplainEnterpriseHTTPErrorMethodNotFound(t *testing.T) {
+	t.Parallel()
+	conn := GeminiEnterpriseConnection{
+		Project:   "team-gemini-enterprise",
+		Location:  "global",
+		Engine:    "rob-harness-app",
+		Assistant: "default_assistant",
+	}
+
+	methodErr := explainEnterpriseHTTPError(
+		http.StatusNotFound,
+		[]byte(`{"error":{"code":404,"message":"Method not found.","status":"NOT_FOUND"}}`),
+		conn,
+	)
+	if errors.Is(methodErr, ErrModelNotFound) {
+		t.Fatalf("Method not found error should not wrap ErrModelNotFound: %v", methodErr)
+	}
+	if strings.Contains(methodErr.Error(), "was not found in project") {
+		t.Fatalf("Method not found error should not blame Engine ID: %v", methodErr)
+	}
+	if !strings.Contains(methodErr.Error(), "API method not found") {
+		t.Fatalf("unexpected error text: %v", methodErr)
+	}
+
+	engineErr := explainEnterpriseHTTPError(
+		http.StatusNotFound,
+		[]byte(`{"error":{"code":404,"message":"Engine not found","status":"NOT_FOUND"}}`),
+		conn,
+	)
+	if !errors.Is(engineErr, ErrModelNotFound) {
+		t.Fatalf("missing engine 404 should wrap ErrModelNotFound: %v", engineErr)
 	}
 }
 

@@ -226,6 +226,17 @@ func EngineURL(baseURL, project, location, collection, engine string) (string, e
 // after validating every resource path segment. When baseURL is non-empty (for
 // local test servers or private gateways), it replaces the default Google host.
 func StreamAssistURL(baseURL, project, location, collection, engine, assistant string) (string, error) {
+	return streamAssistURLForVersion("v1", baseURL, project, location, collection, engine, assistant)
+}
+
+// StreamAssistAlphaURL constructs the Discovery Engine v1alpha :streamAssist
+// endpoint URL used when attaching session context files via fileIds (which
+// Discovery Engine exposes on v1alpha alongside :addContextFile, not v1).
+func StreamAssistAlphaURL(baseURL, project, location, collection, engine, assistant string) (string, error) {
+	return streamAssistURLForVersion("v1alpha", baseURL, project, location, collection, engine, assistant)
+}
+
+func streamAssistURLForVersion(apiVersion, baseURL, project, location, collection, engine, assistant string) (string, error) {
 	host, engineResource, err := enterpriseEngineBaseAndPath(baseURL, project, location, collection, engine)
 	if err != nil {
 		return "", err
@@ -233,7 +244,7 @@ func StreamAssistURL(baseURL, project, location, collection, engine, assistant s
 	if err := ValidateEnterpriseSegment("assistant", assistant); err != nil {
 		return "", err
 	}
-	return fmt.Sprintf("%s/v1/%s/assistants/%s:streamAssist", host, engineResource, strings.TrimSpace(assistant)), nil
+	return fmt.Sprintf("%s/%s/%s/assistants/%s:streamAssist", host, apiVersion, engineResource, strings.TrimSpace(assistant)), nil
 }
 
 // GeminiEnterpriseConnection is a resolved Gemini Enterprise Discovery Engine
@@ -262,7 +273,13 @@ func (conn GeminiEnterpriseConnection) StreamAssistURL() (string, error) {
 	return StreamAssistURL(conn.BaseURL, conn.Project, conn.Location, conn.Collection, conn.Engine, conn.Assistant)
 }
 
-// AddContextFileURL returns the Discovery Engine v1 :addContextFile endpoint
+// StreamAssistAlphaURL returns the validated v1alpha :streamAssist endpoint URL
+// for conn, required when referencing uploaded context files via fileIds.
+func (conn GeminiEnterpriseConnection) StreamAssistAlphaURL() (string, error) {
+	return StreamAssistAlphaURL(conn.BaseURL, conn.Project, conn.Location, conn.Collection, conn.Engine, conn.Assistant)
+}
+
+// AddContextFileURL returns the Discovery Engine v1alpha :addContextFile endpoint
 // URL for sessionResource (a full projects/.../sessions/{id} resource name, or
 // empty / "-" to auto-create a new session on the server).
 func (conn GeminiEnterpriseConnection) AddContextFileURL(sessionResource string) (string, error) {
@@ -272,7 +289,7 @@ func (conn GeminiEnterpriseConnection) AddContextFileURL(sessionResource string)
 	}
 	sess := strings.TrimSpace(sessionResource)
 	if sess == "" || sess == "-" {
-		return fmt.Sprintf("%s/v1/%s/sessions/-:addContextFile", host, engineResource), nil
+		return fmt.Sprintf("%s/v1alpha/%s/sessions/-:addContextFile", host, engineResource), nil
 	}
 	sess = strings.TrimPrefix(sess, "/")
 	segs := strings.Split(sess, "/")
@@ -292,7 +309,7 @@ func (conn GeminiEnterpriseConnection) AddContextFileURL(sessionResource string)
 			return "", err
 		}
 	}
-	return fmt.Sprintf("%s/v1/%s:addContextFile", host, sess), nil
+	return fmt.Sprintf("%s/v1alpha/%s:addContextFile", host, sess), nil
 }
 
 type enterpriseIncompleteConfigError string
@@ -751,6 +768,7 @@ type GeminiEnterpriseGenerator struct {
 	conn                 GeminiEnterpriseConnection
 	client               *http.Client
 	url                  string
+	alphaURL             string
 	model                string
 	timeout              time.Duration
 	systemPromptOverride string
@@ -782,6 +800,10 @@ func NewGeminiEnterpriseGenerator(ctx context.Context, cfg GeminiEnterpriseConfi
 	if err != nil {
 		return nil, err
 	}
+	alphaURL, err := cfg.Connection.StreamAssistAlphaURL()
+	if err != nil {
+		return nil, err
+	}
 	hc := cfg.HTTPClient
 	if hc == nil {
 		hc, err = cfg.Connection.NewHTTPClient(ctx)
@@ -805,6 +827,7 @@ func NewGeminiEnterpriseGenerator(ctx context.Context, cfg GeminiEnterpriseConfi
 		conn:                 cfg.Connection,
 		client:               hc,
 		url:                  targetURL,
+		alphaURL:             alphaURL,
 		model:                model,
 		timeout:              cfg.Timeout,
 		systemPromptOverride: strings.TrimSpace(cfg.SystemPromptOverride),

@@ -32,6 +32,7 @@ var (
 
 func (g *GeminiEnterpriseGenerator) streamOnce(
 	ctx context.Context,
+	targetURL string,
 	body []byte,
 	shimActive bool,
 	tools []ToolDeclaration,
@@ -59,7 +60,7 @@ func (g *GeminiEnterpriseGenerator) streamOnce(
 	reqCtx, cancelReq := context.WithCancel(streamCtx)
 	defer cancelReq()
 
-	httpReq, err := http.NewRequestWithContext(reqCtx, http.MethodPost, g.url, bytes.NewReader(body))
+	httpReq, err := http.NewRequestWithContext(reqCtx, http.MethodPost, targetURL, bytes.NewReader(body))
 	if err != nil {
 		return preOutputAttempt{err: fmt.Errorf("create Gemini Enterprise request: %w", err)}
 	}
@@ -594,6 +595,14 @@ func explainEnterpriseAPIError(
 		return fmt.Errorf(
 			"%w: Gemini Enterprise rejected the OAuth/ADC credentials (%s). Re-authenticate with `gcloud auth application-default login`",
 			ErrInvalidAPIKey, msg,
+		)
+
+	case (httpStatus == http.StatusNotFound || strings.EqualFold(apiStatus, "NOT_FOUND")) &&
+		strings.Contains(combinedLower, "method not found"):
+		return fmt.Errorf(
+			"gemini enterprise API method not found (HTTP %d): %s. "+
+				"The requested Discovery Engine endpoint or API version is not enabled for engine %q in project %s",
+			httpStatus, msg, conn.Engine, conn.Project,
 		)
 
 	case httpStatus == http.StatusNotFound || strings.EqualFold(apiStatus, "NOT_FOUND"):
