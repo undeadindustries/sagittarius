@@ -57,7 +57,12 @@ $(VERSION_STAMP): FORCE
 
 $(BINARY): go.mod go.sum $(GO_SOURCES) $(VERSION_STAMP)
 	@mkdir -p $(BIN_DIR)
-	CGO_ENABLED=0 $(GO) build -tags '$(BUILD_TAGS)' $(LDFLAGS) -o $(BINARY) ./cmd/sagittarius
+	@tmp="$(BINARY).tmp.$$$$"; \
+	if CGO_ENABLED=0 $(GO) build -tags '$(BUILD_TAGS)' $(LDFLAGS) -o "$$tmp" ./cmd/sagittarius; then \
+		mv -f "$$tmp" $(BINARY); \
+	else \
+		rm -f "$$tmp"; exit 1; \
+	fi
 
 # Remote-host companions. Dev builds have no GitHub release to download, so
 # the daemon uploads a build of the same version to SSH hosts instead
@@ -73,7 +78,12 @@ remote-binaries: $(REMOTE_BINARIES)
 
 $(REMOTE_BIN_DIR)/sagittarius-%: go.mod go.sum $(GO_SOURCES) $(VERSION_STAMP)
 	@mkdir -p $(REMOTE_BIN_DIR)
-	CGO_ENABLED=0 GOOS=$(word 1,$(subst -, ,$*)) GOARCH=$(word 2,$(subst -, ,$*)) $(GO) build -tags '$(BUILD_TAGS)' $(REMOTE_LDFLAGS) -o $@ ./cmd/sagittarius
+	@tmp="$@.tmp.$$$$"; \
+	if CGO_ENABLED=0 GOOS=$(word 1,$(subst -, ,$*)) GOARCH=$(word 2,$(subst -, ,$*)) $(GO) build -tags '$(BUILD_TAGS)' $(REMOTE_LDFLAGS) -o "$$tmp" ./cmd/sagittarius; then \
+		mv -f "$$tmp" $@; \
+	else \
+		rm -f "$$tmp"; exit 1; \
+	fi
 
 test:
 	$(GO) test -tags '$(BUILD_TAGS)' ./...

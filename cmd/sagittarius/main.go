@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"syscall"
 	"time"
 
 	"golang.org/x/term"
@@ -736,8 +737,38 @@ func exportSessionATIF(projectRoot, sessionID, outPath string, redactSecrets boo
 	if !filepath.IsAbs(outPath) {
 		outPath = filepath.Join(projectRoot, outPath)
 	}
-	if err := os.WriteFile(outPath, b, 0644); err != nil {
+	if err := writeFileAtomic(outPath, b, 0o644); err != nil {
 		return fmt.Errorf("write atif: %w", err)
+	}
+	return nil
+}
+
+// writeFileAtomic writes data to a sibling temp file and renames it into place
+// so an abrupt SIGKILL after SIGTERM can never leave a half-written ATIF file.
+func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
+	f, err := os.CreateTemp(filepath.Dir(path), ".sagittarius-atif-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpPath := f.Name()
+	cleanup := func() { _ = os.Remove(tmpPath) }
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
+		cleanup()
+		return err
+	}
+	if err := f.Chmod(perm); err != nil {
+		_ = f.Close()
+		cleanup()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		cleanup()
+		return err
+	}
+	if err := os.Rename(tmpPath, path); err != nil {
+		cleanup()
+		return err
 	}
 	return nil
 }
@@ -894,55 +925,61 @@ func runHeadless(prompt string, opts runnerOptions, fmt_ outputFormat) int {
 	if opts.sshTarget != nil && opts.sshTarget.Profile.BrainRemote.Enabled {
 		return runBrainRemoteHeadless(prompt, opts, fmt_)
 	}
-	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt)
+	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
 
 	sess, err := openCLISessionWithState(ctx, &opts)
 	if err != nil {
 		if isSignalCanceled(ctx) {
-			return 130
+			return signalExitCode(ctx)
 		}
 		writeStartupError(err)
 		return 1
 	}
 	defer func() { _ = sess.Close() }()
 
+	exitCode := 0
 	if slash.IsBangInput(prompt) {
 		app := newCLIApp(sess)
 		events, err := app.HandleInput(ctx, prompt)
 		if err != nil {
 			if isSignalCanceled(ctx) {
-				return 130
-			}
-			fmt.Fprintln(os.Stderr, err.Error())
-			return 1
-		}
-		switch fmt_ {
-		case outputFormatJSON:
-			return consumeHeadlessJSON(ctx, events, false)
-		case outputFormatStreamJSON:
-			return consumeHeadlessJSON(ctx, events, true)
-		default:
-			return consumeHeadlessBangText(ctx, events)
-		}
-	}
-
-	exitCode := 0
-	switch fmt_ {
-	case outputFormatJSON:
-		exitCode = runHeadlessJSON(ctx, sess.Runner, prompt, false)
-	case outputFormatStreamJSON:
-		exitCode = runHeadlessJSON(ctx, sess.Runner, prompt, true)
-	default:
-		if err := sess.Runner.RunHeadless(ctx, prompt, os.Stdout); err != nil {
-			if isSignalCanceled(ctx) {
-				exitCode = 130
+				exitCode = signalExitCode(ctx)
 			} else {
 				fmt.Fprintln(os.Stderr, err.Error())
 				exitCode = 1
 			}
+		} else {
+			switch fmt_ {
+			case outputFormatJSON:
+				exitCode = consumeHeadlessJSON(ctx, events, false)
+			case outputFormatStreamJSON:
+				exitCode = consumeHeadlessJSON(ctx, events, true)
+			default:
+				exitCode = consumeHeadlessBangText(ctx, events)
+			}
+		}
+	} else {
+		switch fmt_ {
+		case outputFormatJSON:
+			exitCode = runHeadlessJSON(ctx, sess.Runner, prompt, false)
+		case outputFormatStreamJSON:
+			exitCode = runHeadlessJSON(ctx, sess.Runner, prompt, true)
+		default:
+			if err := sess.Runner.RunHeadless(ctx, prompt, os.Stdout); err != nil {
+				if isSignalCanceled(ctx) {
+					exitCode = signalExitCode(ctx)
+				} else {
+					fmt.Fprintln(os.Stderr, err.Error())
+					exitCode = 1
+				}
+			}
 		}
 	}
+
+	// Restore default signal disposition before teardown so a second SIGTERM or
+	// SIGINT exits immediately if ATIF export or session close ever stalls.
+	cancel()
 
 	if opts.atifOut != "" {
 		if err := exportSessionATIF(sess.Workspace.Key(), sess.SessionID, opts.atifOut, !opts.noRedact); err != nil {
@@ -1035,7 +1072,7 @@ func runHeadlessJSON(ctx context.Context, runner *agent.Runner, prompt string, s
 	events, err := runner.RunTurn(ctx, prompt)
 	if err != nil {
 		if isSignalCanceled(ctx) {
-			return 130
+			return signalExitCode(ctx)
 		}
 		writeJSONError(err, streaming)
 		return 1
@@ -1097,25 +1134,42 @@ func isSignalCanceled(ctx context.Context) bool {
 	return cause != nil && cause != context.Canceled && !errors.Is(cause, context.DeadlineExceeded)
 }
 
+const (
+	exitCodeSIGINT  = 130
+	exitCodeSIGTERM = 143
+)
+
+// signalExitCode maps a signal-canceled NotifyContext to its POSIX shell exit
+// status (143 for SIGTERM, 130 for SIGINT / other caught signals).
+func signalExitCode(ctx context.Context) int {
+	if ctx == nil {
+		return exitCodeSIGINT
+	}
+	if cause := context.Cause(ctx); cause != nil && strings.Contains(cause.Error(), syscall.SIGTERM.String()) {
+		return exitCodeSIGTERM
+	}
+	return exitCodeSIGINT
+}
+
 func consumeHeadlessBangText(ctx context.Context, events <-chan ui.StreamEvent) int {
 	exit := 0
 	for {
 		select {
 		case <-ctx.Done():
 			if isSignalCanceled(ctx) {
-				return 130
+				return signalExitCode(ctx)
 			}
 			fmt.Fprintln(os.Stderr, ctx.Err().Error())
 			return 1
 		case ev, ok := <-events:
 			if !ok {
 				if isSignalCanceled(ctx) {
-					return 130
+					return signalExitCode(ctx)
 				}
 				return exit
 			}
 			if isSignalCanceled(ctx) {
-				return 130
+				return signalExitCode(ctx)
 			}
 			switch ev.Type {
 			case ui.StreamToolResult:
@@ -1159,7 +1213,7 @@ func consumeHeadlessJSON(ctx context.Context, events <-chan ui.StreamEvent, stre
 		select {
 		case <-ctx.Done():
 			if isSignalCanceled(ctx) {
-				return 130
+				return signalExitCode(ctx)
 			}
 			if !emitted {
 				writeJSONError(ctx.Err(), streaming)
@@ -1169,12 +1223,12 @@ func consumeHeadlessJSON(ctx context.Context, events <-chan ui.StreamEvent, stre
 		case ev, ok := <-events:
 			if !ok {
 				if isSignalCanceled(ctx) {
-					return 130
+					return signalExitCode(ctx)
 				}
 				return exitCode
 			}
 			if isSignalCanceled(ctx) {
-				return 130
+				return signalExitCode(ctx)
 			}
 			if emitted {
 				continue
